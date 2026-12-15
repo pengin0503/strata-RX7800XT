@@ -83,9 +83,12 @@ bool MtpDrafter::capture_prefill(int T, std::string& err) {
     if (!eager && prefill_exec_[T]) return true;
     using namespace strata::kernels;
     if (!eager && cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) { err = "mtp: begin capture"; return false; }
-    copy_i32_from_mapped(tok_, m_tok_, T, cs_);
-    copy_i32_from_mapped(step_, m_step_, (int64_t) T * 4, cs_);
-    copy_i32_from_mapped(pos_, m_pos_, (int64_t) T * g_->n_head, cs_);
+    const MappedCopy inputs[] = {
+        {tok_, m_tok_, T},
+        {step_, m_step_, (int64_t) T * 4},
+        {pos_, m_pos_, (int64_t) T * g_->n_head},
+    };
+    copy_from_mapped_multi(inputs, 3, cs_);
     const bool ok = record_forward(T, -1, cs_, err);   // K/V only, rows [0, T)
     if (eager) return ok;
     return finish_capture(cs_, ok, prefill_exec_[T], "prefill", err);
@@ -121,16 +124,18 @@ bool MtpDrafter::capture_round(int T, bool coupled, std::string& err) {
     // one graph per step (`capture_step`) so the host can stop it when a draft is unlikely
     const int ra = 2 * max_t_ - 1;
     const int64_t N = g_->n_embd, NH = g_->n_head;
-    // the draft round's seven inputs in one launch (STRATA_MTP_MULTI_COPY=0 keeps the separate copies)
-    const MappedCopy in[7] = {{tok_, m_tok_, T}, {step_, m_step_, (int64_t) 2 * T * 4}, {pos_, m_pos_, 2 * T * NH},
+    // record_front reads [0,T), record_rest reads ra. capture_step stages
+    // each later row itself. Copying 2*T included ra twice at full width.
+    const MappedCopy in[7] = {{tok_, m_tok_, T}, {step_, m_step_, (int64_t) T * 4}, {pos_, m_pos_, T * NH},
                               {row_, m_row_, 2}, {Rin_, window_R_, T * HCN}, {step_ + ra * 4, m_step_ + ra * 4, 4},
                               {pos_ + ra * NH, m_pos_ + ra * NH, NH}};
     copy_from_mapped_multi(in, 7, cs_);
     ok = record_front(T, 0, cs_, err);
     if (ok) {
         if (T > 1) {
-            copy_row_to_first(row_, R_, HCN, inj_, g_->hc, mixed_, N, cs_);
-            native_quantize_q8_1(mixed_, xq_, (int) N, 1, cs_);
+            // K and V already consumed these Q8_1 rows. Q is the next
+            // reader and mixed_ is overwritten before its next use.
+            copy_mtp_row_to_first(row_, R_, HCN, inj_, g_->hc, xq_, native_q8_1_bytes((int) N), cs_);
         }
         coupled_rec_ = coupled;
         coupled_j_ = 0;

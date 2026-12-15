@@ -287,10 +287,10 @@ void stage_token(const ModelGeometry& g, int64_t pos, int32_t pos_base, SessionS
     QsaState& q0 = s.qsa_states[s.qsa_ord0];
     qsa_step_fill(q0.host_step, pos, sh);
     std::fill_n(q0.host_pos, n_head, p);
+    const strata::kernels::QsaTokenLayout token(g.n_head);
     for (int64_t j = 1; j < s.qsa_alloc; ++j) {
         QsaState& q = s.qsa_states[s.qsa_ord0 + j];
-        std::memcpy(q.host_step, q0.host_step, (size_t) strata::kernels::kStepCount * sizeof(int32_t));
-        std::fill_n(q.host_pos, n_head, p);
+        std::memcpy(q.host_pos, q0.host_pos, token.words * sizeof(int32_t));
     }
 }
 

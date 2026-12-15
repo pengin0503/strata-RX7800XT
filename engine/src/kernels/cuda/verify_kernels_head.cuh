@@ -116,20 +116,23 @@ __device__ __forceinline__ void copy_row_to_first_buf(float* buf, int64_t n, int
 }
 
 __global__ void STRATA_VK_LAUNCH_BOUNDS(256, 2) copy_row_to_first_kernel(const int32_t* __restrict__ row_dev, float* a, int64_t a_n, float* b,
-                                         int64_t b_n, float* c, int64_t c_n) {
+                                         int64_t b_n, uint32_t* q, int64_t q_words) {
     const int64_t row = *row_dev;
     if (row <= 0) return;
     const int64_t i0 = (int64_t) blockIdx.x * blockDim.x + threadIdx.x, st = (int64_t) gridDim.x * blockDim.x;
     copy_row_to_first_buf(a, a_n, row, i0, st);
     copy_row_to_first_buf(b, b_n, row, i0, st);
-    copy_row_to_first_buf(c, c_n, row, i0, st);
+    // Q8_1 blocks are 36 bytes. Even odd block counts have aligned
+    // 32-bit words, but a float4 load could be misaligned.
+    for (int64_t i = i0; i < q_words; i += st) q[i] = q[row * q_words + i];
 }
 }  // namespace
 
-void copy_row_to_first(const int32_t* row_dev, float* a, int64_t a_n, float* b, int64_t b_n, float* c, int64_t c_n,
-                       void* stream) {
-    copy_row_to_first_kernel<<<16, 256, 0, (cudaStream_t) stream>>>(row_dev, a, a_n, b, b_n, c, c_n);
-    check("copy_row_to_first");
+void copy_mtp_row_to_first(const int32_t* row_dev, float* a, int64_t a_n, float* b, int64_t b_n,
+                           uint8_t* q, int64_t q_bytes, void* stream) {
+    copy_row_to_first_kernel<<<16, 256, 0, (cudaStream_t) stream>>>(
+        row_dev, a, a_n, b, b_n, reinterpret_cast<uint32_t*>(q), q_bytes / 4);
+    check("copy_mtp_row_to_first");
 }
 
 void mtp_select(const float* R_src, int64_t R_stride, const int32_t* ids, const int32_t* row_dev, float* R_dst,

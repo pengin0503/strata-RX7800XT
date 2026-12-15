@@ -343,9 +343,12 @@
                             hflag_out_d_, cs, g_test_drop > 0 ? hdrop_d_ : nullptr);   // the test word only with the hook on
             return true;
         }
-        copy_from_mapped(hout, R_, (int64_t) T * HC * N, cs);
-        copy_from_mapped(hout + (size_t) T * HC * N, bo_, (int64_t) T * N, cs);
-        copy_from_mapped(hout + (size_t) T * (HC + 1) * N, inj2_, (int64_t) T * HC, cs);
+        const MappedCopy handoff[] = {
+            {hout, R_, T * HC * N},
+            {hout + T * HC * N, bo_, T * N},
+            {hout + T * (HC + 1) * N, inj2_, T * HC},
+        };
+        copy_from_mapped_multi(handoff, 3, cs);
         return true;
     }
 

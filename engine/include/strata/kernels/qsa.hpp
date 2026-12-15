@@ -165,6 +165,14 @@ enum QsaStep : int {
     kStepCount = 4,
 };
 
+/// Fixed graph input on both host and device. The host-only return word
+/// follows the step array and is never included in the upload.
+struct QsaTokenLayout {
+    int64_t step_offset, words;
+    explicit constexpr QsaTokenLayout(int64_t heads)
+        : step_offset((heads + 3) & ~int64_t{3}), words(step_offset + kStepCount) {}
+};
+
 /// Whole scorer batches inside this prefix need no scores, because the
 /// reference selector emits [0,n_kv) without reading them. The per-row
 /// guard also excludes malformed widths and never writes beyond the stride.

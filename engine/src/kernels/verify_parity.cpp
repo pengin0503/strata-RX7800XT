@@ -5,6 +5,7 @@
 // one it stands in for, on random inputs that include -0.0, denormals, NaN, -inf and large values.  The tests
 // follow eddoursul's fork (MIT; verify_parity.cpp), ported to this tree's kernels.
 #include "strata/kernels/elementwise.hpp"
+#include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/f16_bits.hpp"
 #include "strata/kernels/quantize_act.hpp"
 #include "strata/kernels/sampler.hpp"
@@ -162,6 +163,48 @@ int test_mapped_multi(std::mt19937& rng, cudaStream_t s) {
     return bad;
 }
 
+// Compare the catch-up row with the original single-row quantization.
+// Include non-vector-aligned Q8_1 row strides and a residual larger than one grid pass.
+int test_mtp_catchup(std::mt19937& rng, cudaStream_t s) {
+    using namespace strata::kernels;
+    constexpr int rows = 8, hc = 5;
+    int bad = 0;
+    auto* selected = dev<int32_t>(1);
+    for (int n : {32, 96, 2048, 4096}) {
+        const size_t bytes = native_q8_1_bytes(n);
+        std::vector<float> mixed(rows * n), residual(rows * hc * n), inject(rows * hc);
+        for (auto* buf : {&mixed, &residual, &inject})
+            for (float& v : *buf) v = (static_cast<int>(rng() % 2049) - 1024) / 128.0f;
+        auto* x = dev<float>(mixed.size());
+        auto* r = dev<float>(residual.size());
+        auto* b = dev<float>(inject.size());
+        auto* q = dev<uint8_t>(rows * bytes);
+        auto* ref = dev<uint8_t>(bytes);
+        up(x, mixed);
+        for (int row = 0; row < rows; ++row) {
+            up(r, residual);
+            up(b, inject);
+            up(selected, std::vector<int32_t>{row});
+            native_quantize_q8_1(x, q, n, rows, s);
+            native_quantize_q8_1(x + row * n, ref, n, 1, s);
+            copy_mtp_row_to_first(selected, r, hc * n, b, hc, q, bytes, s);
+            check(cudaStreamSynchronize(s), "mtp catch-up");
+            const auto got_r = down(r, hc * n);
+            const auto got_b = down(b, hc);
+            if (down(q, bytes) != down(ref, bytes) ||
+                !std::equal(got_r.begin(), got_r.end(), residual.begin() + row * hc * n) ||
+                !std::equal(got_b.begin(), got_b.end(), inject.begin() + row * hc)) {
+                std::printf("mtp catch-up mismatch n=%d row=%d\n", n, row);
+                ++bad;
+            }
+        }
+        (void) cudaFree(x); (void) cudaFree(r); (void) cudaFree(b);
+        (void) cudaFree(q); (void) cudaFree(ref);
+    }
+    (void) cudaFree(selected);
+    return bad;
+}
+
 int test_quantize_q8_0_scaled(std::mt19937& rng, cudaStream_t s) {
     using namespace strata::kernels;
     int bad = 0;
@@ -275,6 +318,7 @@ int main(int argc, char** argv) {
     bad += test_argmax(rng, s);
     bad += test_mapped_multi(rng, s);
     bad += test_quantize_q8_0_scaled(rng, s);
+    bad += test_mtp_catchup(rng, s);
     if (do_bench && bad == 0) bench_head_ops(s);
     (void) cudaStreamDestroy(s);
     std::printf("verify_parity: %s\n", bad ? "FAIL" : "PASS");

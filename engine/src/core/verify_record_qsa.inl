@@ -94,13 +94,13 @@
                         bf16_gemv_fp32_mmvf(mixed_ + t * N, (const uint16_t*) wik->data, idx_raw + t * ID, (int) N, (int) ID, ns);
                 };
                 auto idx_snap = [&](cudaStream_t ns) {
-                    if (batch_rec_) {   // snapshot each slot's indexer tail before its first proposed row
-                        for (int t = tb; t < te && !keep_rows; ++t)
-                            if (t == tb || brow_[t] != brow_[t - 1])
-                                copy_from_mapped(tail_snap_b_ + ((size_t) brow_[t] * nQall + qi) * TS,
-                                                 slot_ss(t).qsa_states[qi].idx_tail, TS, ns);
-                    } else
-                    if (grp == 0) copy_from_mapped(tail_snap_ + (size_t) qi * TS, st.idx_tail, TS, ns);
+                    if (batch_rec_) {
+                        if (!keep_rows)
+                            copy_tail_snapshots(brow_, tb, te, nQall, qi, TS, tail_snap_b_,
+                                                [&](int t) { return slot_ss(t).qsa_states[qi].idx_tail; }, ns);
+                    } else if (grp == 0) {
+                        copy_from_mapped(tail_snap_ + (size_t) qi * TS, st.idx_tail, TS, ns);
+                    }
                 };
                 auto idx_append = [&](cudaStream_t ns) {
                     if (dec_batch && !g_no_batch_kv && !batch_rec_) {

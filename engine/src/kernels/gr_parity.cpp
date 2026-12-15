@@ -19,6 +19,7 @@
 //      rounding from reduction order, and graph replay must preserve the precision chosen at capture.
 //   6. `gr_write`'s `2*sigmoid`, which centres the gate on 1 so a ZERO injection is a plain residual add.
 //      Asserted as a property, not as a value, because that is what the source comment claims.
+#include "strata/core/geometry.hpp"
 #include "strata/kernels/gr.hpp"
 #include "strata/kernels/fused_gr.hpp"
 #include "strata/kernels/native_mmvq.hpp"
@@ -287,7 +288,8 @@ int scalar_activation_contract() {
 int fused_multi_lds_parity(const float* d_norm, const uint16_t* d_down, const uint16_t* d_up,
                            const uint16_t* d_inject, float eps) {
     using namespace strata::kernels;
-    constexpr int N = 2560, HC = 4, LR = 320, D = N * HC, T = kFusedGrMaxT;
+    constexpr auto geom = strata::core::kCompiledGeometry;
+    constexpr int N = geom.n_embd, HC = geom.hc, LR = geom.hc_lr, D = N * HC, T = kFusedGrMaxT;
     std::mt19937 rng(0x6f8a);
     std::normal_distribution<float> normal(0.0f, 0.3f);
     std::vector<float> r((size_t) T * D), bo((size_t) T * N), inj((size_t) T * HC);
@@ -378,7 +380,7 @@ int fused_multi_lds_parity(const float* d_norm, const uint16_t* d_down, const ui
     check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "multi stream");
     // the uploads above (and the caller's weights) run on the legacy stream, which the non-blocking `stream` does not wait for
     check(cudaDeviceSynchronize(), "multi setup");
-    // Max T forces the HIP kernel's full dynamic-LDS request: 8 * 1280 * sizeof(float) = 40 KiB.
+    // Max T exercises the full dynamic-LDS request for this geometry.
     fused_gr_read_multi(args.data(), T, d_xn, stream);
     check(cudaStreamSynchronize(stream), "multi max-T sync");
     const Snapshot multi = snapshot();
@@ -1021,10 +1023,11 @@ int main(int argc, char** argv) {
                 streams_ok ? "yes" : "*** NO ***", worst_stream);
     if (!streams_ok) ++bad;
 
-    // ---- THE REAL DIMENSIONS. Exercise all activation/projection variants at n_embd=2560, hc=4, hc_lr=320.
+    // ---- THE REAL DIMENSIONS. Exercise all activation/projection variants at the compiled dimensions.
     // Workspace sizing and every full weight row must agree with the model geometry.
     {
-        const long long rn = 2560, rhc = 4, rlr = 320, rdim = rhc * rn;
+        constexpr auto geom = strata::core::kCompiledGeometry;
+        constexpr long long rn = geom.n_embd, rhc = geom.hc, rlr = geom.hc_lr, rdim = rhc * rn;
         std::mt19937 rrng(99);
         std::normal_distribution<float> rg(0.0f, 1.0f);
         auto rbf16 = [&](size_t n, float sigma) {
@@ -1080,7 +1083,7 @@ int main(int argc, char** argv) {
             reference(rR, rnorm, rdown, rup, rinj, eps, rn, rhc, rlr, precision, wm, wi);
             const double rm = rel_diff(wm, gm), ri = rel_diff(wi, gi);
             const bool ok = rm <= 1e-4 && ri <= 1e-4;
-            std::printf("\n  real dims 2560/4/320 %s %s (mixed %.3e, inject %.3e)\n",
+            std::printf("\n  real dims %lld/%lld/%lld %s %s (mixed %.3e, inject %.3e)\n", rn, rhc, rlr,
                         activation_mode_name(mode), ok ? "pass" : "*** FAIL ***", rm, ri);
             if (!ok) ++bad;
         }

@@ -11,6 +11,7 @@
 
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/core/hip_wave32_primitives.cuh"
+#include "mmvq_env.hpp"
 #include "../mmvq_fused_plan.hpp"
 #include "strata/kernels/dense_i8_tc.hpp"
 #include "strata/kernels/dp4a.hpp"
@@ -139,13 +140,21 @@ bool try_qsa_gate_q8_1(const float* attn, const float* q_full, const float* stag
         dev_class() != 4 || !mmvq_env_flag("STRATA_Q81_VEC4", true) ||
         !mmvq_env_flag("STRATA_QSA_GATE_Q8", true)) return false;
     const int count = heads * rows * (head_dim / Q8K);
-    const unsigned blocks = (unsigned(count) * 8 + QUANT_THREADS - 1) / QUANT_THREADS;
+    // A single 24-head row otherwise exposes just 3 or 6 workgroups.
+    // Each wave packs four independent Q8_1 blocks without shared memory.
     auto* out = static_cast<Q81Block*>(packed);
     auto cs = static_cast<cudaStream_t>(stream);
-    if (head_dim == 128)
-        qsa_gate_vec4_kernel<128><<<blocks, QUANT_THREADS, 0, cs>>>(attn, q_full, out, count);
+    auto launch = [&]<int threads>() {
+        const unsigned blocks = (unsigned(count) * 8 + threads - 1) / threads;
+        if (head_dim == 128)
+            qsa_gate_vec4_kernel<128, threads><<<blocks, threads, 0, cs>>>(attn, q_full, out, count);
+        else
+            qsa_gate_vec4_kernel<256, threads><<<blocks, threads, 0, cs>>>(attn, q_full, out, count);
+    };
+    if (mmvq_env_flag("STRATA_QSA_GATE_WAVE32", false))
+        launch.operator()<32>();
     else
-        qsa_gate_vec4_kernel<256><<<blocks, QUANT_THREADS, 0, cs>>>(attn, q_full, out, count);
+        launch.operator()<QUANT_THREADS>();
     launch_check();
     return true;
 }

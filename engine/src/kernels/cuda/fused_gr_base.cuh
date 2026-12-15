@@ -302,7 +302,12 @@ __global__ void __launch_bounds__(THREADS, 4) gr_up_kernel(FusedGrArgs a) {
                 rv = fmaf(bo, s_gw[c], rv);
                 a.R_out[i] = rv;                       // this block owns column d0+t of every stream
             }
-            s = __fadd_rn(s, __fmul_rn(rv * __ldg(a.w_norm + i) * s_rs[c], g[c][t]));
+            float term = __fmul_rn(rv * __ldg(a.w_norm + i) * s_rs[c], g[c][t]);
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1101__)
+            // Multi-token GR rounds each gated contribution into LDS before summing.
+            asm("" : "+v"(term));
+#endif
+            s = __fadd_rn(s, term);
         }
         a.mixed[d0 + t] = s / (float) HC;
     }
@@ -313,6 +318,11 @@ struct GrMulti {
     FusedGrArgs a[kFusedGrMaxT];
     float* xn;
     int T;
+    bool vec4_sum = false;
+
+    __device__ bool use_vec4_sum(int token) const {
+        return vec4_sum && (reinterpret_cast<uintptr_t>(a[token].mixed) & 15u) == 0;
+    }
 };
 
 template <int NT_THREADS, int MAX_T_ROWS>
@@ -334,8 +344,23 @@ __device__ __forceinline__ void gr_stage_lo_vec4(const GrMulti& m, float (&lo)[M
 // d = amax / 127, roundf(x / d), ds = (d, sum) - the bytes the separate launch writes.
 struct GrQ81 { half2 ds; int8_t qs[32]; };
 static_assert(2 * 16 == 32, "two up blocks per q8_1 group");
-__device__ __forceinline__ void gr_quantize_q8_1_warp(float xi, void* q8_mixed, int blk_idx, int lane) {
-    const float amax = warp_max(fabsf(xi)), sum = warp_sum(xi);
+__device__ __forceinline__ void gr_quantize_q8_1_warp(float xi, void* q8_mixed, int blk_idx, int lane, bool vec4_sum) {
+    const float amax = warp_max(fabsf(xi));
+    float sum = xi;
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1101__)
+    if (vec4_sum) {
+        // Match store_q81_vec4: sum adjacent float4s locally, then XOR 4,2,1
+        // across eight groups. Reordering can change the packed half sum.
+        sum += strata::core::wave32_shfl_xor_f32_sum<1>(sum);
+        sum += strata::core::wave32_shfl_xor_f32_sum<2>(sum);
+        sum += strata::core::wave32_shfl_xor_f32_sum<16>(sum);
+        sum += strata::core::wave32_shfl_xor_f32_sum<8>(sum);
+        sum += strata::core::wave32_shfl_xor_f32_sum<4>(sum);
+    } else
+#endif
+    {
+        sum = warp_sum(xi);
+    }
     const float d = q8_1_finite(q81_div(amax, 127.0f));   // #606: as native_quantize_q8_1_kernel - finite blocks bit for bit
     const int8_t q = q8_1_quant(xi, d, amax);
     GrQ81* y = reinterpret_cast<GrQ81*>(q8_mixed) + blk_idx;
@@ -359,7 +384,7 @@ __device__ __forceinline__ void gr_q8_tail_n(const GrMulti& m, int d0) {
     if (warp >= m.T) return;
     const int c0 = d0 & ~31;
     const float xi = *reinterpret_cast<const volatile float*>(m.a[warp].mixed + c0 + lane);
-    gr_quantize_q8_1_warp(xi, m.a[warp].q8_mixed, c0 >> 5, lane);
+    gr_quantize_q8_1_warp(xi, m.a[warp].q8_mixed, c0 >> 5, lane, m.use_vec4_sum(warp));
 }
 __device__ __forceinline__ void gr_q8_tail(const GrMulti& m, int d0) { gr_q8_tail_n<2>(m, d0); }
 // Step 1 of `gr_down_kernel`, one block per token, same threads and reduction order: rs[t] and xn[t] to global.
@@ -726,7 +751,7 @@ __global__ void __launch_bounds__(Q32_THREADS, MAX_T <= 4 ? 2 : 1) gr_up_q32_ker
     // the block owns the whole q8_1 group (32 columns): quantize it here, no counter, no fence.  One warp a token, the
     // quantizer of gr_q8_tail (native_quantize_q8_1's: XOR-tree max and sum, d = amax / 127, roundf(x / d)).
     if (warp < T) {
-        gr_quantize_q8_1_warp(mixed_s[warp][lane], m.a[warp].q8_mixed, d0 >> 5, lane);
+        gr_quantize_q8_1_warp(mixed_s[warp][lane], m.a[warp].q8_mixed, d0 >> 5, lane, m.use_vec4_sum(warp));
     }
 }
 

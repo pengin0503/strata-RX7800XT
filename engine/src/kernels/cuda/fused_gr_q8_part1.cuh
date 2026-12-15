@@ -334,13 +334,7 @@ __global__ void __launch_bounds__(Q32_THREADS, 1) gr_up_q8_q32_kernel(GrMulti m,
     gr_lds_barrier();
     // the block owns the whole q8_1 group (32 columns): quantize it here (gr_up_q32_kernel's tail), no counter, no fence
     if (m.a[0].q8_mixed != nullptr && warp < T) {
-        const float xi = mixed_s[warp][lane];
-        const float amax = warp_max(fabsf(xi)), sum = warp_sum(xi);
-        const float d = q8_1_finite(q81_div(amax, 127.0f));
-        const int8_t q = q8_1_quant(xi, d, amax);
-        GrQ81* y = reinterpret_cast<GrQ81*>(m.a[warp].q8_mixed) + d0 / 32;
-        y->qs[lane] = q;
-        if (lane == 0) y->ds = q8_1_ds(d, sum);
+        gr_quantize_q8_1_warp(mixed_s[warp][lane], m.a[warp].q8_mixed, d0 / 32, lane, m.use_vec4_sum(warp));
     }
 }
 

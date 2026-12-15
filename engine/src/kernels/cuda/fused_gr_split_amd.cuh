@@ -409,13 +409,8 @@ bool norm_fast_on(GrReadDevice device) {
 
 // STRATA_QFUSE_HC_LOCAL=0 puts the atomic-tail up kernel back under STRATA_QFUSE_HC (default: the 32-column kernel)
 bool qfuse_hc_local() {
-    static std::atomic<int> cached{-2};
-    int v = cached.load(std::memory_order_relaxed);
-    if (v == -2) {
-        v = fgr_env_bool_tri("STRATA_QFUSE_HC_LOCAL");
-        cached.store(v, std::memory_order_relaxed);
-    }
-    return v != 0;
+    // The caller can switch counter ownership between captures.
+    return fgr_env_bool_tri("STRATA_QFUSE_HC_LOCAL") != 0;
 }
 // Turing: gr_up75_kernel for 3+ tokens (bitwise gr_up_multi_kernel; fused_gr_bench cold on an RTX 2080 Ti, up incl. a
 // stamp: T 3 27.3 -> 24.6 us, T 4 33.2 -> 28.7, T 6 46.6 -> 36.6); STRATA_GR_UP75=0 / 1 forces it off / on
@@ -723,6 +718,7 @@ void launch_multi(const GrMulti& m, int variant, cudaStream_t st, unsigned long 
         } else {
             c.xn = m.xn + (size_t) c0 * D;
             c.T = ct;
+            c.vec4_sum = m.vec4_sum;
             for (int k = 0; k < ct; ++k) c.a[k] = m.a[c0 + k];
         }
         const size_t smem = (size_t) ct * per_tok;

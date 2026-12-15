@@ -126,6 +126,10 @@ __global__ void norm_rope_kernel(const float* x, int in_stride, const float* __r
     const float x_tid = (tid < n_cols) ? in_row[tid] : 0.0f;
     const float x_hi = (tid < half_rot) ? in_row[tid + half_rot] : 0.0f;
     float partial = x_tid * x_tid;
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1101__)
+    // Round the square before the first wave reduction, as in norm_kernel's loop.
+    asm("" : "+v"(partial));
+#endif
     __shared__ __align__(16) float sums[kWarps];
     static_assert(sizeof(sums) <= kGfx1101MaxLdsBytes, "norm_rope_kernel LDS exceeds gfx1101 64 KB/CU");
     partial = warp_sum(partial);

@@ -126,9 +126,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
     if (m.ids_identity != nullptr) mmq::iota(m.ids_identity, (int64_t) mmq_ids_rows((size_t) m.T), m.cs);
     const bool ple_on = tokens != nullptr && ss.ple.ready() && LB <= 1 && 1 < LE;
     const bool ple_batch_env = ple_batch_enabled();
+    const bool ple_recompute = ple_on && ple_batch_env && ple_prefill_recompute_enabled(m.device);
     const bool ple_batch = ple_on && ple_batch_env && strata::kernels::ple_native_postops_enabled() &&
                            (ss.ple.w.key_bf16 != nullptr || ss.ple.w.key_native_data != nullptr) &&
-                           m.region_bytes / ((uint64_t) (3 * strata::kernels::NG_HC_DIM + N + 4) * 4 + (uint64_t) N * 2 + 4096) >= 64;
+                           ple_batch_budget_ok(m.region_bytes, ple_recompute && bf16x2(m.f16_io), ple_recompute);
     const int32_t prev0[2] = {prev[0], prev[1]};
     const bool ple_probe = ple_on && env_cfg::is_true_token(std::getenv("STRATA_PLE_TRANSFER_PROBE"));
 #if defined(STRATA_USE_HIP)
@@ -279,7 +280,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
     // Adapt that contract to Strata's existing HIP identity writer; other
     // architectures, stages and diagnostic routes stay on their old path.
 #if defined(STRATA_USE_HIP)
-    const bool run_dense_qsa_elide = !run_sel_overlap && !run_select_old && !run_qsa_dump && !m.pp &&
+    const bool run_dense_qsa_elide = !run_sel_overlap && !run_select_old && !run_qsa_dump && !run_idx_fp16_check && !m.pp &&
             LB == 0 && LE == g.n_layers && env_cfg::is_true_token(std::getenv("STRATA_SHELF_QSA_DENSE")) && [&] {
                 cudaDeviceProp prop;
                 return cached_device_properties(m.device, prop) &&
@@ -287,6 +288,15 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             }();
 #else
     constexpr bool run_dense_qsa_elide = false;
+#endif
+#if defined(STRATA_USE_HIP)
+    const bool run_skip_attn_mix_store =
+        env_cfg::is_true_token(std::getenv("STRATA_PF_SKIP_ATTN_MIX_STORE")) && [&] {
+            cudaDeviceProp prop;
+            return cached_device_properties(m.device, prop) && strata::kernels::gfx_arch_is(prop.gcnArchName, "gfx1101");
+        }();
+#else
+    constexpr bool run_skip_attn_mix_store = false;
 #endif
     uint64_t n_dense_qsa_batches = 0, n_dense_qsa_rows = 0;
     const char* const run_dbg_feat_path = env_cfg::dbg_feat_path();
@@ -362,7 +372,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     ~PleReadGuard() { if (active) (void) cudaStreamSynchronize(stream); }
                 } ple_read_guard{cs, ple_used_side_generic};
                 PleImageStats images;
-                if (!run_ple_block(m, ss.ple.hist, ss.ple.w, ss.ple.scratch, T, ple_batch, cs, pt, stats_.ms_ple, err,
+                if (!run_ple_block(m, ss.ple.hist, ss.ple.w, ss.ple.scratch, T, ple_batch, ple_recompute, cs, pt, stats_.ms_ple, err,
                                    ple_q8_chunk, ple_q8_image, ple_probe ? &images : nullptr))
                     return false;
                 // T4-4: m.ple_emb is read only by run_ple_block at layer 1; release it immediately on m.cs so the
@@ -445,6 +455,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 if (!hcd && !hdown && !bf16_proj(m.gemm, wd, m.xn16, m.lo, T, sd, err, 0, m.xn16_lo, ldx != D ? ldx : 0, m.cs, xf16)) return false;
                 if (!hcd_silu) gr_silu(m.lo, m.lo16, T, m.cs, m.lo16_lo);
                 pt.mark(kPfHcUp, cs);
+                // The GDN/QSA half reads only mixed_h/mixed_bf; the FP32 copy is consumed by the FFN
+                // half, a block-input tap, or the upmix check. Passing nullptr skips that store.
+                const bool need_mixed = !run_skip_attn_mix_store || half != 0 || (tap_block_input_ && tap_rows > 0 && tap_slot[(size_t) l] >= 0) ||
+                                        run_hc_upmix_checks > 0;
+                float* const mixed_out = need_mixed ? m.mixed : nullptr;
                 bool upmixed = false;
                 if (wu->q8_scale == nullptr && (run_hc_upmix || run_pf_hc_fuse) && T >= std::max(run_pf_switch_min_t, hc_upmix_min_t()) && !run_gr_unfused && !m.lo16_lo && !m.mixed_bf_lo &&
                     wu->kind == core::WeightKind::Bf16InF32 && wu->data && wu->ne0 == LR && wu->ne1 == D) {
@@ -457,7 +472,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         std::vector<float> ref((size_t) T * N), got((size_t) T * N);
                         (void) cudaMemcpyAsync(ref.data(), m.mixed, ref.size() * 4, cudaMemcpyDeviceToHost, m.cs);
                         upmixed = gr_upmix(m.lo16, (const uint16_t*) wu->data, m.R, m.grs, (const float*) wn->data,
-                                           m.mixed, m.mixed_bf, m.mixed_h, T, m.cs);
+                                           mixed_out, m.mixed_bf, m.mixed_h, T, m.cs);
                         (void) cudaMemcpyAsync(got.data(), m.mixed, got.size() * 4, cudaMemcpyDeviceToHost, m.cs);
                         (void) cudaStreamSynchronize(m.cs);
                         double e2 = 0, r2 = 0, emax = 0;
@@ -470,7 +485,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                      std::sqrt(e2 / std::max(r2, 1e-30)), emax, upmixed ? "upmix" : "upmix refused");
                     } else {
                         upmixed = gr_upmix(m.lo16, (const uint16_t*) wu->data, m.R, m.grs, (const float*) wn->data,
-                                           m.mixed, m.mixed_bf, m.mixed_h, T, m.cs);
+                                           mixed_out, m.mixed_bf, m.mixed_h, T, m.cs);
                     }
                 }
                 if (!upmixed && !bf16_proj(m.gemm, wu, m.lo16, m.gated, T, su, err, 0, m.lo16_lo, 0, m.cs)) return false;
@@ -479,9 +494,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 pt.mark(kPfHcMix, cs);
                 if (!upmixed) {
                     if (run_gr_unfused) {
-                        gr_mix(m.xn, m.gated, m.mixed, m.mixed_bf, T, m.cs, m.mixed_h, m.mixed_bf_lo);
+                        gr_mix(m.xn, m.gated, mixed_out, m.mixed_bf, T, m.cs, m.mixed_h, m.mixed_bf_lo);
                     } else {
-                        gr_mix_r(m.R, m.grs, (const float*) wn->data, m.gated, m.mixed, m.mixed_bf, T, m.cs, m.mixed_h,
+                        gr_mix_r(m.R, m.grs, (const float*) wn->data, m.gated, mixed_out, m.mixed_bf, T, m.cs, m.mixed_h,
                                  m.mixed_bf_lo);
                     }
                 }

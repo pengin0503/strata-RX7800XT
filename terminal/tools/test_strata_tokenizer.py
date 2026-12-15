@@ -376,6 +376,117 @@ class PieceCache(unittest.TestCase):
         t.encode(" ".join("w%d" % i for i in range(100)))
         self.assertLessEqual(len(t._piece_ids), 5)
 
+    def test_encode_count_matches_encode_with_specials_and_plain(self):
+        rng = random.Random(9)
+        for tk, specials in ((byte_tokenizer(["<a>", "<ab>"]), ["<a>", "<ab>"]), (toy(), [])):
+            for _ in range(100):
+                text = random_text(rng, 25, specials)
+                self.assertEqual(tk.encode_count(text, parse_special=False),
+                                 len(tk.encode(text, parse_special=False)))
+                self.assertEqual(tk.encode_count(text, parse_special=True),
+                                 len(tk.encode(text, parse_special=True)))
+                plain = tuple((m.start(), m.end()) for m in __import__("re").finditer("<a>", text))
+                for parse_special in (False, True):
+                    self.assertEqual(tk.encode_count(text, parse_special=parse_special, plain=plain),
+                                     len(tk.encode(text, parse_special=parse_special, plain=plain)))
+
+    def test_prompt_encoder_count_with_native_tokenizer(self):
+        tk = toy()
+        enc = ST.PromptEncoder(tk)
+        text = "the strategy of the tokenizer " * 20
+        self.assertEqual(enc.count(text), len(tk.encode(text, parse_special=True)))
+        self.assertEqual(enc.entries, [])
+        ids = enc.encode(text)
+        longer = text + " and more tokens"
+        self.assertEqual(enc.count(longer), len(tk.encode(longer, parse_special=True)))
+        self.assertEqual(enc.entries[0][2], ids)
+
+    def test_two_zone_cache_promotes_on_reference_and_evicts_trial_first(self):
+        t = toy()
+        t.PIECE_CACHE_MAX = 4
+        t.encode("alpha beta gamma delta")
+        self.assertEqual(len(t._piece_ids), 4)
+        t.encode("alpha")
+        self.assertIn("alpha", t._piece_hot)
+        self.assertNotIn("alpha", t._piece_trial)
+        t.encode("epsilon")
+        self.assertEqual(len(t._piece_ids), 4)
+        self.assertIn("alpha", t._piece_ids)
+        self.assertIn("epsilon", t._piece_ids)
+        self.assertNotIn(" beta", t._piece_ids)
+        t.clear_caches()
+        self.assertEqual(len(t._piece_ids), 0)
+        self.assertEqual(len(t._piece_trial), 0)
+        self.assertEqual(len(t._piece_hot), 0)
+
+    def test_hot_entries_evict_when_no_trial_entries_remain(self):
+        t = toy()
+        t.PIECE_CACHE_MAX = 1
+        t.encode("alpha")
+        t.encode("alpha")
+        self.assertEqual(set(t._piece_hot), {"alpha"})
+        t.encode("beta")
+        self.assertEqual(set(t._piece_ids), {"beta"})
+        self.assertEqual(set(t._piece_trial), {"beta"})
+        self.assertEqual(len(t._piece_hot), 0)
+
+    def test_concurrent_identical_misses_do_not_evict_another_piece(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Barrier
+        from unittest.mock import patch
+
+        t = toy()
+        t.PIECE_CACHE_MAX = 2
+        t.encode("alpha")
+        oracle = toy().encode("beta")
+        bpe = t._bpe
+        both_missed = Barrier(2)
+
+        def merge(word):
+            both_missed.wait(timeout=5)
+            return bpe(word)
+
+        with patch.object(t, "_bpe", side_effect=merge), ThreadPoolExecutor(2) as pool:
+            self.assertEqual(list(pool.map(t.encode, ("beta", "beta"))), [oracle, oracle])
+        self.assertEqual(set(t._piece_ids), {"alpha", "beta"})
+
+    def test_clear_during_shared_encode_and_count_keeps_cache_consistent(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Barrier
+        from time import sleep
+
+        t = toy()
+        t.PIECE_CACHE_MAX = 5
+        texts = [f"the {n} 日本語 def" for n in range(24)]
+        oracle = [toy().encode(s) for s in texts]
+        start = Barrier(7)
+
+        def client(n):
+            start.wait(timeout=5)
+            for i in range(500):
+                j = (i + n) % len(texts)
+                if n % 2:
+                    self.assertEqual(t.encode_count(texts[j]), len(oracle[j]))
+                else:
+                    self.assertEqual(t.encode(texts[j]), oracle[j])
+
+        def unload():
+            start.wait(timeout=5)
+            for i in range(500):
+                t.clear_caches()
+                if i % 8 == 0:
+                    sleep(0)  # keep clearing while the requests are still encoding
+
+        with ThreadPoolExecutor(7) as pool:
+            clearing = pool.submit(unload)
+            for _ in pool.map(client, range(6)):
+                pass
+            clearing.result()
+        trial, hot = set(t._piece_trial), set(t._piece_hot)
+        self.assertFalse(trial & hot)
+        self.assertEqual(set(t._piece_ids), trial | hot)
+        self.assertLessEqual(len(t._piece_ids), t.PIECE_CACHE_MAX)
+
 
 class ByteCache(unittest.TestCase):
     def test_decode_before_encode_cold_and_warm(self):

@@ -215,6 +215,17 @@ void sustained() {
 int main() {
     {
         using namespace strata::kernels;
+        // Single-sequence graph dispatch agrees with the per-row selector at the tail boundary.
+        for (int t = 1; t <= 32; ++t) {
+            for (int end = 2047; end <= 2055; ++end) {
+                assert(qsa_dense_contiguous_window(end - t, t, 2051) == (end <= 2051));
+            }
+        }
+        assert(!qsa_dense_contiguous_window(-1, 1, 2051));
+        assert(!qsa_dense_contiguous_window(0, 0, 2051));
+        assert(!qsa_dense_contiguous_window(INT64_MAX, 32, 2051));
+        assert(!qsa_dense_contiguous_window(0, 2, 1));
+        assert(!qsa_dense_contiguous_window(0, 1, INT64_MIN));
         std::vector<int32_t> steps(2070 * kStepCount, 0);
         for (int i = 0; i < 2070; ++i) {
             auto* row = steps.data() + i * kStepCount;

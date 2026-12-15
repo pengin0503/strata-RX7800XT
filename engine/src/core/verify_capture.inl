@@ -17,7 +17,7 @@ void Verifier::refresh_ar() {
 
 bool Verifier::capture(int T, std::string& err) {
     const auto cap_t0 = std::chrono::steady_clock::now();
-    cudaGraphExec_t& exec_t = ar_off_ ? exec_nr_[sel_long_][T] : exec_[sel_long_][T];
+    cudaGraphExec_t& exec_t = ar_off_ ? exec_nr_[sel_variant()][T] : exec_[sel_variant()][T];
     if (exec_t != nullptr) return true;
     {   // said before the capture: a process that exits inside it (#1275: Windows, 313 MiB free) leaves this line as the trace
         size_t free_b = 0, total_b = 0;
@@ -239,7 +239,7 @@ bool Verifier::capture_commit(std::string& err) {
     }
     bool ok = true;
     try {
-        copy_i32_from_mapped(commit_, m_commit_, 2 + MT, cs_);
+        copy_i32_from_mapped(commit_, m_commit_, verify_commit_word_count(MT, ple_history_log_), cs_);
         int64_t qsa_index = 0, gdn_index = 0;
         for (int64_t l = 0; l < lb_; ++l) (is_qsa_layer(g, l) ? qsa_index : gdn_index) += 1;
         // engine-latency (STRATA_COMMIT_BATCH, default on; =0 keeps the per-layer loop): every GDN layer's conv history and
@@ -335,7 +335,12 @@ bool Verifier::capture_commit(std::string& err) {
                 ++qsa_index;
             }
         }
-        if (ok && ss.ple.ready() && ple_stage()) copy_indexed(ss.ple.hist, hist_snap_, HS, commit_ + 1, HS, cs_);
+        if (ok && ss.ple.ready() && ple_stage()) {
+            if (ple_history_log_)
+                ple_history_restore(ss.ple.hist, hist_snap_, commit_, commit_ + verify_commit_window_index(MT), cs_);
+            else
+                copy_indexed(ss.ple.hist, hist_snap_, HS, commit_ + 1, HS, cs_);
+        }
     } catch (const std::exception& e) {
         err = std::string("verify commit: ") + e.what();
         ok = false;
@@ -511,9 +516,12 @@ bool Verifier::chain_overlap() const {
 bool Verifier::prelaunch(int T, const int32_t* tokens, int64_t pos0, VerifyPrelaunchGate& gate, std::string& err) {
     const OnDevice on_device(device_);
     prelaunched_ = 0;
-    sel_long_ = select_long_on() && pos0 + T >= select_long_at() ? 1 : 0;   // the variant the previous stage captured
-    cudaGraphExec_t exec_t = ar_off_ ? exec_nr_[sel_long_][T] : exec_[sel_long_][T];   // #871: the variant the previous stage refreshed
-    if (T < 1 || T > max_t_ || exec_t == nullptr) { err = "verify: prelaunch before the window was captured"; return false; }
+    if (T < 1 || T > max_t_) { err = "verify: prelaunch window size out of range"; return false; }
+    const int variant = verify_select_variant(pos0, T, cap_, false);  // split prelaunch never uses the dense variant
+    sel_dense_ = variant == 2;
+    sel_long_ = variant == 1;
+    cudaGraphExec_t exec_t = ar_off_ ? exec_nr_[variant][T] : exec_[variant][T];   // #871: the variant the previous stage refreshed
+    if (exec_t == nullptr) { err = "verify: prelaunch before the window was captured"; return false; }
     if (released_.load()) { err = "verify: an earlier window never finished on the GPU (#267); restart the engine"; return false; }
     if (pos0 + T > ss_->qsa_states[ss_->qsa_primary()].max_cells) { err = "verify: the window runs past the context"; return false; }
     const Clock::time_point t0 = Clock::now();
@@ -540,6 +548,4 @@ bool Verifier::prelaunch(int T, const int32_t* tokens, int64_t pos0, VerifyPrela
     prelaunched_ = T;
     return true;
 }
-
-
 

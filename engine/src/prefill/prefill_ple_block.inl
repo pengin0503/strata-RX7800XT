@@ -1,4 +1,16 @@
 // Shared by chunk-major and layer-major prefill. Only the former can supply direct Q8_0 rows.
+constexpr uint64_t ple_batch_token_bytes(bool low, bool recompute) {
+    constexpr uint64_t hd = strata::kernels::NG_HC_DIM;
+    // key, query/normalized, optional gated, value, gates, and one or two half planes.
+    return ((recompute ? 2 : 3) * hd + N + 4) * sizeof(float) + uint64_t(N) * (low ? 4 : 2) + 4096;
+}
+
+constexpr bool ple_batch_budget_ok(uint64_t bytes, bool low, bool recompute) {
+    // Keep the established default eligibility threshold, with only the experimental mode
+    // requiring a full 64 rows at its actual low-plane setting. Both carve their real width.
+    return bytes / ple_batch_token_bytes(recompute && low, recompute) >= 64;
+}
+
 struct PleImageStats {
     int64_t expanded = 0, fused = 0, tokens = 0;
     bool low = false;
@@ -6,7 +18,7 @@ struct PleImageStats {
 
 template <typename ImplT>
 bool run_ple_block(ImplT& m, float* ple_hist, const strata::kernels::PleWeights& pw, void* ple_scratch, int64_t T,
-                   bool ple_batch, cudaStream_t cs, PfTimer& pt, double& ms_ple, std::string& err, bool packed_q8 = false,
+                   bool ple_batch, bool recompute, cudaStream_t cs, PfTimer& pt, double& ms_ple, std::string& err, bool packed_q8 = false,
                    bool fuse_q8 = false, PleImageStats* images = nullptr) {
     if (images) *images = {};
     if (packed_q8 && !ple_batch) {
@@ -17,7 +29,8 @@ bool run_ple_block(ImplT& m, float* ple_hist, const strata::kernels::PleWeights&
     const auto tp = Clock::now();
     if (ple_batch) {
         constexpr int64_t HD = strata::kernels::NG_HC_DIM;
-        const uint64_t per_token = (uint64_t) (3 * HD + N + 4) * 4 + (uint64_t) N * (bf16x2(m.f16_io) ? 4 : 2) + 4096;
+        const bool low = bf16x2(m.f16_io);
+        const uint64_t per_token = ple_batch_token_bytes(low, recompute);
         const int64_t SB = std::min<int64_t>(T, (int64_t) (m.region_bytes / per_token));
         if (T > 0 && SB <= 0) {
             err = "prefill PLE: scratch region too small for batched PLE";
@@ -29,11 +42,11 @@ bool run_ple_block(ImplT& m, float* ple_hist, const strata::kernels::PleWeights&
             auto carve_f = [&](size_t nn) { float* p = (float*) q; q += (nn * 4 + 255) & ~(size_t) 255; return p; };
             float* key = carve_f((size_t) nb * HD);
             float* qn = carve_f((size_t) nb * HD);
-            float* gated = carve_f((size_t) nb * HD);
+            float* gated = recompute ? nullptr : carve_f((size_t) nb * HD);
             float* val = carve_f((size_t) nb * N);
             float* gate = carve_f((size_t) nb * 4);
             uint16_t* e16 = (uint16_t*) carve_f(((size_t) nb * N + 1) / 2);
-            uint16_t* e16_lo = bf16x2(m.f16_io) ? (uint16_t*) carve_f(((size_t) nb * N + 1) / 2) : nullptr;
+            uint16_t* e16_lo = low ? (uint16_t*) carve_f(((size_t) nb * N + 1) / 2) : nullptr;
             const float* emb = m.ple_emb + s0 * N;
             const bool fused = packed_q8 && fuse_q8;
             // The native key and value can use different formats. qn is not live until postops,
@@ -79,8 +92,12 @@ bool run_ple_block(ImplT& m, float* ple_hist, const strata::kernels::PleWeights&
             m.gemm.bf16(e16, pw.value_bf16, val, nb, N, N);
             if (e16_lo) m.gemm.bf16(e16_lo, pw.value_bf16, val, nb, N, N, 0, 1.0f);
             try {
-                strata::kernels::native_ple_postops_batch(key, m.R + s0 * D, val, ple_hist, pw, qn, gated,
-                                                          gate, (int) nb, cs);
+                if (recompute)
+                    strata::kernels::native_ple_postops_batch_recompute(key, m.R + s0 * D, val, ple_hist, pw, qn, gate,
+                                                                       (int) nb, cs);
+                else
+                    strata::kernels::native_ple_postops_batch(key, m.R + s0 * D, val, ple_hist, pw, qn, gated,
+                                                            gate, (int) nb, cs);
             } catch (const std::exception& e) { err = std::string("prefill PLE: ") + e.what(); return false; }
         }
     } else {

@@ -409,30 +409,60 @@ def literal_tags(controls) -> dict[str, str]:
     return dict(sorted(tags.items(), key=lambda t: -len(t[0])))
 
 
+def _tag_first_chars(tags: dict[str, str]) -> tuple[str, ...]:
+    # The control literals come from the tokenizer, so they are not all '<'-prefixed.  Check the first characters of
+    # the tags in use instead of assuming a prefix.
+    return tuple({tag[0] for tag in tags if tag})
+
+
+def _may_contain_tag(text: str, tags: dict[str, str], first_chars: tuple[str, ...], has_empty: bool) -> bool:
+    return has_empty or any(c in text for c in first_chars)
+
+
 def _mark(text: str, tags: dict[str, str] = LITERAL_TAGS) -> str:
+    if not _may_contain_tag(text, tags, _tag_first_chars(tags), "" in tags):
+        return text
     for tag, mark in tags.items():
         text = text.replace(tag, mark)
     return text
 
 
 def _mark_deep(v, tags: dict[str, str] = LITERAL_TAGS):
-    if isinstance(v, str):
-        return _mark(v, tags)
-    if isinstance(v, dict):
-        return {k: _mark_deep(x, tags) for k, x in v.items()}
-    if isinstance(v, list):
-        return [_mark_deep(x, tags) for x in v]
-    return v
+    first_chars = _tag_first_chars(tags)
+    has_empty = "" in tags
+
+    def mark(value):
+        if isinstance(value, str):
+            if not _may_contain_tag(value, tags, first_chars, has_empty):
+                return value
+            for tag, mark_value in tags.items():
+                value = value.replace(tag, mark_value)
+            return value
+        if isinstance(value, dict):
+            return {k: mark(x) for k, x in value.items()}
+        if isinstance(value, list):
+            return [mark(x) for x in value]
+        return value
+
+    return mark(v)
 
 
 def _has_tag(v, tags: dict[str, str] = LITERAL_TAGS) -> bool:
-    if isinstance(v, str):
-        return any(tag in v for tag in tags)
-    if isinstance(v, dict):
-        return any(_has_tag(x, tags) for x in v.values())
-    if isinstance(v, list):
-        return any(_has_tag(x, tags) for x in v)
-    return False
+    first_chars = _tag_first_chars(tags)
+    has_empty = "" in tags
+
+    def has(value):
+        if isinstance(value, str):
+            if not _may_contain_tag(value, tags, first_chars, has_empty):
+                return False
+            return has_empty or any(tag in value for tag in tags)
+        if isinstance(value, dict):
+            return any(has(x) for x in value.values())
+        if isinstance(value, list):
+            return any(has(x) for x in value)
+        return False
+
+    return has(v)
 
 
 _TOOL_RESULT_OPEN, _TOOL_RESULT_CLOSE = "<tool_response>", "</tool_response>"
@@ -2282,6 +2312,7 @@ class OutputParser:
         self.spname = None
         self.sraw_pname = ""
         self.svstart = 0
+        self.sraw_checked = 0        # characters of the current raw value checked for an end tag
 
     def _restore_scan_body(self) -> None:
         """Put compacted call text back before a structural walk or the final parse."""
@@ -2369,7 +2400,9 @@ class OutputParser:
             if s:
                 out.append(Event("tool_args", s, call=self.scall))
         while True:
-            rest = self.buf[self.sp:]
+            # The raw scanner can rule out a closer in the new tail before
+            # copying the held value. Other states already need the suffix.
+            rest = self.buf[self.sp:] if self.ss != "raw" else ""
             if self.ss == "name":
                 a = rest.find("<function=")
                 b = rest.find(">", a + 10) if a >= 0 else -1
@@ -2463,6 +2496,7 @@ class OutputParser:
                         self.ss, self.sval_started = "str", False
                     else:
                         self.ss = "raw"
+                        self.sraw_checked = 0
                 elif stripped.startswith("</function>"):
                     self.sp += len("</function>")
                     self.ss = "function_done"
@@ -2501,10 +2535,27 @@ class OutputParser:
                 return out
             elif self.ss == "raw":
                 declared = self.sdeclared.get(self.sraw_pname)
+                closers = (PARAM_END, self.scloser) if self.scloser else (PARAM_END,)
+                if not self._final:
+                    # A raw (non-string) value is held until its end tag. Check only the new
+                    # tail (with enough overlap for a split tag); a candidate runs the full
+                    # structural walk below, so ambiguous nesting and finish behave as before.
+                    overlap = max(len(c) for c in closers) - 1
+                    search_from = self.sp + max(0, self.sraw_checked - overlap)
+                    if all(self.buf.find(c, search_from) < 0 for c in closers):
+                        self.sraw_checked = len(self.buf) - self.sp
+                        return out
+                rest = self.buf[self.sp:]
                 end = param_end(rest, self._final, name=self.spname,         # the rule of parse_tool_call (#5493)
                                 allow_reopen=(declared is None or _declares(declared, "string")), names=self.snames,
                                 closer=self.scloser)
                 if end < 0:
+                    if not self._final:
+                        if end == -2:
+                            positions = [p for c in closers if (p := self.buf.find(c, self.sp)) >= 0]
+                            self.sraw_checked = max(0, min(positions) - self.sp) if positions else 0
+                        else:
+                            self.sraw_checked = len(self.buf) - self.sp
                     return out
                 value = rest[:end]
                 if value.startswith("\n"):
@@ -2520,6 +2571,7 @@ class OutputParser:
                     self.sset.add(self.sraw_pname)
                 self.sp += end + close_len(rest, end, self.scloser)
                 self.ss = "between"
+                self.sraw_checked = 0
             else:
                 return out
 
@@ -2641,7 +2693,10 @@ class OutputParser:
             delta, self._held = self._held + delta, ""
         self.buf += delta
         if self.schemas and delta:
+            raw_len = len(self.buf)
             self._held = self._prefixed(len(delta))
+            if self.ss == "raw" and len(self.buf) != raw_len:
+                self.sraw_checked = 0          # a rewritten prefix moved the raw value's tail
         return self._feed()
 
     def _feed(self) -> list[Event]:

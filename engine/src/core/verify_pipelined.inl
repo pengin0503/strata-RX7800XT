@@ -34,13 +34,18 @@ bool Verifier::capture_all(std::string& err) {
         explicit NoEvict(bool& flag) : f(flag) { f = true; }
         ~NoEvict() { f = false; }
     } no_evict(no_window_eviction_);
-    // STRATA_SELECT_LONG: both select variants (see select_long_at): pl_launch takes the one its window's context
-    // needs, and nothing can be captured once pipelined windows are in flight.  Without it only [0]
-    for (int sl = 0; sl < (select_long_on() ? 2 : 1); ++sl) {
-        sel_long_ = sl;
+    // Both select variants (plus the dense identity variant): pl_launch takes the one its window's context
+    // needs, and nothing can be captured once pipelined windows are in flight.
+    const bool long_on = select_long_on();
+    for (int mode = 0; mode < 3; ++mode) {
+        if (mode == 1 && !long_on) continue;
+        if (mode == 2 && (lb_ != 0 || next_ != nullptr || !verify_dense_qsa_candidate())) continue;
+        sel_dense_ = mode == 2;
+        sel_long_ = mode == 1;
         for (int T = 1; T <= max_t_; ++T)
             if (!capture(T, err)) return false;
     }
+    sel_dense_ = false;
     sel_long_ = 0;
     if (!capture_commit(err)) return false;
     if ((ev_done_ == nullptr && cudaEventCreateWithFlags(&ev_done_, cudaEventDisableTiming) != cudaSuccess) ||
@@ -105,7 +110,9 @@ bool Verifier::pl_launch(int T, const int32_t* tokens, int64_t pos0, std::string
         err = "verify: the window runs past the context";
         return false;
     }
-    const int sl = select_long_on() && pos0 + T >= select_long_at() ? 1 : 0;   // the variant this window's context pays off with
+    const int sl = verify_select_variant(pos0, T, cap_, lb_ == 0 && next_ == nullptr && verify_dense_qsa_candidate());   // the variant this window's context pays off with
+    sel_dense_ = sl == 2;
+    sel_long_ = sl == 1;
     if (exec_[sl][T] == nullptr || commit_exec_ == nullptr || ev_done_ == nullptr || pl_ple_rows_.empty()) {
         err = "verify: pipelined window not prepared (capture_all)";
         return false;
@@ -321,7 +328,7 @@ bool Verifier::pl_commit_async(int n_keep, std::string& err) {
         while ((q = cudaEventQuery(ev_commit_)) == cudaErrorNotReady) strata_cpu_pause();
         if (q != cudaSuccess) { err = std::string("verify: commit: ") + cudaGetErrorString(q); return false; }
     }
-    prepare_verify_commit_words(h_commit_, max_t_, n_keep, last_pos0_, false);
+    prepare_verify_commit_words(h_commit_, max_t_, n_keep, last_t_, last_pos0_, false, ple_history_log_);
     std::atomic_thread_fence(std::memory_order_seq_cst);
 #if defined(__HIP_PLATFORM_AMD__) || defined(STRATA_USE_HIP)
     strata_store_fence();
@@ -346,4 +353,3 @@ void Verifier::absorb_stats(Verifier& o) {
     prof_windows_ += o.prof_windows_;
     o.prof_windows_ = 0;
 }
-

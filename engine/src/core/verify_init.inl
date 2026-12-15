@@ -438,6 +438,26 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     const uint64_t TS = (uint64_t) (s.idx_block - 1) * ID;
     const int max_in = (int) std::max<uint64_t>(std::max<uint64_t>(N, ZV), NH * HD);
 
+#if defined(STRATA_USE_HIP)
+    int gfx1101_cached = -1;
+    auto is_gfx1101 = [&]() -> bool {
+        if (gfx1101_cached < 0) {
+            cudaDeviceProp props{};
+            gfx1101_cached = (cudaGetDeviceProperties(&props, device_) == cudaSuccess &&
+                              strata::kernels::gfx_arch_is(props.gcnArchName, "gfx1101")) ? 1 : 0;
+        }
+        return gfx1101_cached != 0;
+    };
+#endif
+    ple_history_log_ = false;
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+    if (ss.ple.ready() && ple_stage() && env_opt_bool("STRATA_PLE_HISTORY_LOG") == 1) {
+        ple_history_log_ = is_gfx1101();
+        (void) cudaGetLastError();
+        if (ple_history_log_) strata::dispatch::note("verify: compact PLE history eviction log enabled");
+    }
+#endif
+
     // ---- mapped staging: coalesce all 17 staging buffers into one 64-byte cache-line-aligned allocation
     // (saves 16 ROCm GPUVM mappings and keeps handshake flags on separate cache lines on Ryzen 7 9700X).
     {
@@ -445,7 +465,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
             mb.take(T * 4, h_tok_, m_tok_);
             mb.take(T * strata::kernels::kStepCount * 4, h_step_, m_step_);
             mb.take(T * (NH + NKV + IQ) * 4, h_pos_, m_pos_);
-            mb.take((2 + T) * 4 + 16, h_commit_, m_commit_);
+            mb.take(verify_commit_word_count(T, ple_history_log_) * 4 + 16, h_commit_, m_commit_);
             mb.take(T * N * 4, h_ple_, m_ple_);
             mb.take(T * 4 + 16, h_out_, m_out_);
             mb.take((size_t) strata::kernels::kVerifyLongT * strata::kernels::kNonfiniteBlocks * 4, h_nf_, m_nf_);
@@ -719,17 +739,6 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         if (device_hits_) device_plan_ = false;
     }
     bool mall_trace = false;
-#if defined(STRATA_USE_HIP)
-    int gfx1101_cached = -1;
-    auto is_gfx1101 = [&]() -> bool {
-        if (gfx1101_cached < 0) {
-            cudaDeviceProp props{};
-            gfx1101_cached = (cudaGetDeviceProperties(&props, device_) == cudaSuccess &&
-                              strata::kernels::gfx_arch_is(props.gcnArchName, "gfx1101")) ? 1 : 0;
-        }
-        return gfx1101_cached != 0;
-    };
-#endif
 #if defined(STRATA_USE_HIP) && defined(__linux__)
     // A cold-only request must not silently fall back to the old unconditional arm.
     swift_mall_ = false;
@@ -770,7 +779,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     // ---- the device arena: the same sequence counted, then carved (coalescing all small scratch cudaMallocs)
     auto carve = [&](Bump& b) {
         tok_ = b.take<int32_t>(T); step_ = b.take<int32_t>(T * strata::kernels::kStepCount);
-        pos_ = b.take<int32_t>(T * (NH + NKV + IQ)); commit_ = b.take<int32_t>(2 + T);
+        pos_ = b.take<int32_t>(T * (NH + NKV + IQ)); commit_ = b.take<int32_t>(verify_commit_word_count(T, ple_history_log_));
         ple_ = b.take<float>(T * N); emb_ = b.take<float>(T * N); R_ = b.take<float>(T * HC * N);
         mixed_ = b.take<float>(T * N); bo_ = b.take<float>(T * N);
         inj_ = b.take<float>(T * HC); inj2_ = b.take<float>(T * HC);
@@ -915,4 +924,3 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
 }
 
 const float* Verifier::final_R(int t) const { return R_ + (size_t) t * (size_t) (g_->hc * g_->n_embd); }
-

@@ -29,16 +29,20 @@ static ReadCounts proc_reads() {
  return out;
 }
 int main(int argc,char**argv) {
-    if(argc!=4) return 64;
+    if(argc!=4 && argc!=6) return 64;
     const int len=std::atoi(argv[2]), align=std::atoi(argv[3]);
-    if (len < 1 || len > 4096 || align < 1 || align > 4096) return 64;
-    const size_t stride=(len+align-1)/align*align, rows=4096, size=rows*stride;
+    const int rows=argc==6 ? std::atoi(argv[4]) : 4096;
+    const int anchor=argc==6 ? std::atoi(argv[5]) : 0;
+    if (len < 1 || len > 65536 || align < 1 || align > 4096 ||
+        rows < 1 || rows > 4096 || anchor < 0 || anchor > (4<<20)) return 64;
+    const size_t stride=(len+align-1)/align*align, size=anchor+rows*stride;
     const std::filesystem::path dir=argv[1];
     if(!std::filesystem::create_directory(dir)) return 65; // Never overwrite a previous fixture.
     std::vector<unsigned char> file(size),arena(size,0xcd);
     for(size_t i=0;i<file.size();++i) file[i]=static_cast<unsigned char>(i*13+i/32);
-    {std::ofstream idx(dir/"index.txt"); idx<<"# align 256 pool "<<size<<" tensors 4096\n";
-     for(size_t i=0;i<rows;++i) idx<<"row"<<i<<" 0 0 "<<i*stride<<" "<<len<<" "<<i*stride<<" "<<len<<" 1 1 0 0 0 0 0 0 0 0 0 0\n";}
+    {std::ofstream idx(dir/"index.txt"); idx<<"# align 256 pool "<<size<<" tensors "<<(rows+(anchor>0))<<"\n";
+     if (anchor) idx<<"anchor 0 0 0 "<<anchor<<" 0 "<<anchor<<" 1 1 0 0 0 0 0 0 0 0 0 0\n";
+     for(int i=0;i<rows;++i) idx<<"row"<<i<<" 0 0 "<<anchor+i*stride<<" "<<len<<" "<<anchor+i*stride<<" "<<len<<" 1 1 0 0 0 0 0 0 0 0 0 0\n";}
     {std::ofstream out(dir/"dense.bin",std::ios::binary);out.write(reinterpret_cast<const char*>(file.data()),size);}
     strata::core::WeightTable t; std::string e;
     const auto before=proc_reads();
@@ -48,7 +52,7 @@ int main(int argc,char**argv) {
     const auto after=proc_reads();
     uint64_t hash=0;
     for(size_t i=0;i<size;++i) {
-     if(arena[i]!=(i%stride<static_cast<size_t>(len)?file[i]:0xcd)) return 2;
+     if(arena[i]!=((i<static_cast<size_t>(anchor) || (i-anchor)%stride<static_cast<size_t>(len)) ? file[i] : 0xcd)) return 2;
      hash=hash*31+arena[i];
     }
     std::printf("stride=%zu len=%d seeks=%u fread=%u pread=%u asked=%llu h2d=%zu hash=%llx os_reads=%llu os_read_bytes=%llu disk=%llu elapsed_us=%lld\n",

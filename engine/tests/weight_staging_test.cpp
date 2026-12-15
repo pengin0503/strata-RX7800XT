@@ -6,6 +6,7 @@
 #include "strata/platform/memory.hpp"
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <filesystem>
@@ -42,7 +43,10 @@ int main() {
     CHECK(fs::create_directory(dir));
     struct Cleanup {
         fs::path path;
-        ~Cleanup() { fs::remove(path / "index.txt"); fs::remove(path / "dense.bin"); fs::remove(path); }
+        ~Cleanup() {
+            fs::remove(path / "index.txt"); fs::remove(path / "dense.bin");
+            fs::remove(path / "embd.bin"); fs::remove(path);
+        }
     } cleanup{dir};
 
     using Bytes = std::vector<unsigned char>;
@@ -70,7 +74,8 @@ int main() {
     wide.front() = 42;
     wide[5] = wide[chunk + 5] = 60;
     CHECK(load("w 0 0 0 4194312 0 8388620 1 1 0 0 0 0 0 4 8388616 0 1 0\n", wide, 2 * chunk + 12));
-    CHECK(copies == 3 && pinned == 5 * chunk);
+    // CPU-only conversion input is never DMA-visible; only the two upload slots are pinned.
+    CHECK(copies == 3 && pinned == 4 * chunk);
     CHECK(arena[0] == 42 && arena[6] == 128 && arena[7] == 63);
     CHECK(arena[2 * chunk + 6] == 128 && arena[2 * chunk + 7] == 63);
     std::printf("widened: %zu pinned bytes, %zu uploads\n", pinned, copies);
@@ -131,6 +136,46 @@ int main() {
     CHECK(load(index, packed, packed.size()));
     std::printf("small tensors: %zu pinned bytes, %zu uploads\n", pinned, copies);
     CHECK(arena == reversed && pinned == 512 && copies == 5 && queue.empty());
+    // A large slot plus two contiguous 32 KiB copies reaches the
+    // positional-read threshold on Linux. The same boundary tests the
+    // transactional upload guarantee when the last byte is unavailable.
+    Bytes grouped(3 * 65536);
+    for (size_t i = 0; i < grouped.size(); ++i) grouped[i] = (unsigned char)(i * 19 + i / 307);
+    const std::string large_spans =
+        "anchor 0 0 0 131072 0 131072 1 1 0 0 0 0 0 0 0 0 0 0\n"
+        "first 0 0 131072 32768 131072 32768 1 1 0 0 0 0 0 0 0 0 0 0\n"
+        "last 0 0 163840 32768 163840 32768 1 1 0 0 0 0 0 0 0 0 0 0\n";
+    CHECK(load(large_spans, grouped, grouped.size()));
+    CHECK(arena == grouped && copies == 2 && queue.empty());
+    grouped.pop_back();
+    err.clear();
+    CHECK(!load(large_spans, grouped, grouped.size() + 1));
+    CHECK(copies == 1 && err.find("short read") != std::string::npos && queue.empty());
+    CHECK(std::equal(grouped.begin(), grouped.begin() + 131072, arena.begin()));
+    CHECK(std::all_of(arena.begin() + 131072, arena.end(), [](auto x) { return x == 0xcd; }));
+
+    // Contiguous arena offsets cannot hide a hole in the source.
+    CHECK(load("first 0 0 0 2 0 2 1 1 0 0 0 0 0 0 0 0 0 0\n"
+               "next 0 0 4 2 2 2 1 1 0 0 0 0 0 0 0 0 0 0\n", {1,2,99,99,3,4}, 4));
+    CHECK(arena == Bytes({1,2,3,4}) && copies == 1);
+    // Pending bytes belong to that open file, even when the next file's
+    // offset and destination could be mistaken for its continuation.
+    std::ofstream(dir / "embd.bin", std::ios::binary).write("\x05\x06\x07\x08", 4);
+    CHECK(load("first 0 0 0 2 0 2 1 1 0 0 0 0 0 0 0 0 0 0\n"
+               "next 1 0 2 2 2 2 1 1 0 0 0 0 0 0 0 0 0 0\n", {1,2,99,99}, 4));
+    CHECK(arena == Bytes({1,2,7,8}) && copies == 2);
+    CHECK(fs::remove(dir / "embd.bin"));
+
+    // HC consumes its raw Copy immediately and must not see an unfilled
+    // slot. Place a pending plain Copy on each side in one DMA batch.
+    const std::string hc_in_copy_run = "head 0 0 0 16 0 16 1 1 0 0 0 0 0 0 0 0 0 0\n"
+        "blk.0.hc_attn_up.weight 0 4 16 16 16 16 8 1 0 0 0 0 0 0 0 0 0 0\n"
+        "tail 0 0 32 16 32 16 1 1 0 0 0 0 0 0 0 0 0 0\n";
+    Bytes hc_pack(48, 0x22);
+    std::copy(hw.begin(), hw.end(), hc_pack.begin() + 16);
+    CHECK(load(hc_in_copy_run, hc_pack, hc_pack.size(), nullptr, true));
+    std::copy(hh.begin(), hh.end(), hc_pack.begin() + 16);
+    CHECK(arena == hc_pack && copies == 1 && table.report().hc_fp16_tensors == 1 && queue.empty());
     fail_record = true;
     CHECK(!load(mixed, src, expected.size()) && copies == 1 && queue.empty());
     fail_record = false;

@@ -1,5 +1,5 @@
 // src/kernels/q8_wave_parity.cpp - STRATA_Q8_WAVE's dense Q8_0 GEMV (native_q8_0_wave_mmvq: one wave32 per row)
-// Windows + gfx1101 fixed: clears both STRATA_Q8_WAVE and STRATA_Q8_PACKED, uses g_stream consistently, destroys events/stream.
+// Explicitly disables Wave/Packed dispatch for the pre-Wave reference, even if the runtime default changes.
 #include "strata/kernels/native_mmvq.hpp"
 
 #include <cuda_fp16.h>
@@ -14,6 +14,12 @@
 #include <string>
 #include <vector>
 
+// The explicit candidate launch is private to the kernel TU and this fixture. Avoid testing
+// through a dispatch entry point that could silently fall back to the reference.
+namespace strata::kernels {
+bool native_q8_0_wave_mmvq(const void* weights, const void* x_q8_1, float* y,
+                           int n_in, int n_out, int ncols, void* stream);
+}
 namespace k = strata::kernels;
 
 namespace {
@@ -22,7 +28,7 @@ cudaStream_t g_stream = nullptr;
 
 void ck(cudaError_t e, const char* w) {
     if (e != cudaSuccess) {
-        std::fprintf(stderr, "CUDA error in %s: %s\n", w, cudaGetErrorString(e));
+        std::fprintf(stderr, "GPU error in %s: %s\n", w, cudaGetErrorString(e));
         std::exit(2);
     }
 }
@@ -46,23 +52,34 @@ struct Shape { int n_in, n_out; };
 
 double time_us(bool wave, const std::vector<void*>& ws, const void* xq, float* y, Shape s, int ncols) {
     cudaEvent_t a, b;
-    cudaEventCreate(&a);
-    cudaEventCreate(&b);
+    ck(cudaEventCreate(&a), "create start event");
+    ck(cudaEventCreate(&b), "create stop event");
     auto run = [&](int i) {
-        if (wave) k::native_q8_0_wave_mmvq(ws[i % ws.size()], xq, y, s.n_in, s.n_out, ncols, g_stream);
-        else k::native_q8_0_mmvq(ws[i % ws.size()], xq, y, s.n_in, s.n_out, ncols, g_stream);
+        const void* w = ws[i % ws.size()];
+        if (wave) {
+            if (!k::native_q8_0_wave_mmvq(w, xq, y, s.n_in, s.n_out, ncols, g_stream)) {
+                std::fprintf(stderr, "q8_wave_parity: Wave candidate declined a timed launch\n");
+                std::exit(2);
+            }
+        } else {
+            k::native_q8_0_mmvq(w, xq, y, s.n_in, s.n_out, ncols, g_stream);
+        }
     };
     for (int i = 0; i < 20; ++i) run(i);
     ck(cudaDeviceSynchronize(), "warm");
     const int iters = 500;
-    cudaEventRecord(a, g_stream);
+    ck(cudaEventRecord(a, g_stream), "record start event");
     for (int i = 0; i < iters; ++i) run(i);
-    cudaEventRecord(b, g_stream);
+    ck(cudaEventRecord(b, g_stream), "record stop event");
     ck(cudaEventSynchronize(b), "time");
     float ms = 0;
-    cudaEventElapsedTime(&ms, a, b);
-    cudaEventDestroy(a);
-    cudaEventDestroy(b);
+    ck(cudaEventElapsedTime(&ms, a, b), "elapsed time");
+    ck(cudaEventDestroy(a), "destroy start event");
+    ck(cudaEventDestroy(b), "destroy stop event");
+    if (!(ms > 0) || !std::isfinite(ms)) {
+        std::fprintf(stderr, "q8_wave_parity: invalid elapsed GPU time\n");
+        std::exit(2);
+    }
     return 1000.0 * ms / iters;
 }
 
@@ -70,18 +87,33 @@ double time_us(bool wave, const std::vector<void*>& ws, const void* xq, float* y
 
 int main(int argc, char** argv) {
     const bool bench = argc > 1 && std::string(argv[1]) == "--bench";
-#if defined(_WIN32)
-    _putenv("STRATA_Q8_WAVE=");
-    _putenv("STRATA_Q8_PACKED=");
+    int devices = 0;
+    const auto device_status = cudaGetDeviceCount(&devices);
+#if defined(__HIP_PLATFORM_AMD__)
+    constexpr auto no_device = hipErrorNoDevice;
 #else
-    unsetenv("STRATA_Q8_WAVE");
-    unsetenv("STRATA_Q8_PACKED");
+    constexpr auto no_device = cudaErrorNoDevice;
 #endif
+    if (device_status == no_device || (device_status == cudaSuccess && devices == 0)) {
+        std::puts("SKIP q8_wave_parity: no GPU available");
+        return 77;
+    }
+    ck(device_status, "device count");
+#if defined(_WIN32)
+    const bool reference_env = _putenv_s("STRATA_Q8_WAVE", "0") == 0 && _putenv_s("STRATA_Q8_PACKED", "0") == 0;
+#else
+    const bool reference_env = setenv("STRATA_Q8_WAVE", "0", 1) == 0 && setenv("STRATA_Q8_PACKED", "0", 1) == 0;
+#endif
+    if (!reference_env) {
+        std::fprintf(stderr, "q8_wave_parity: cannot isolate pre-Wave reference dispatch\n");
+        return 2;
+    }
     ck(cudaStreamCreate(&g_stream), "stream");
     const Shape shapes[] = {{512, 2048}, {2048, 512}, {2048, 4096}, {2048, 8192}, {4096, 2048}, {2560, 640}, {6144, 2560}};
     std::mt19937 rng(1234);
     int fail = 0;
     for (const Shape s : shapes) {
+        const int prior_failures = fail;
         const int nb = s.n_in / 32;
         std::vector<uint8_t> hw(size_t(s.n_out) * nb * 34);
         for (size_t blk = 0; blk < size_t(s.n_out) * nb; ++blk) {
@@ -149,7 +181,7 @@ int main(int argc, char** argv) {
             std::printf("%s %5d -> %5d  ncols %d: %d of %d outputs differ, %d off double ref (worst %.2e)\n",
                         ok ? "ok  " : "FAIL", s.n_in, s.n_out, ncols, diff, ncols * s.n_out, bad, worst);
         }
-        if (bench) {
+        if (bench && fail == prior_failures) {
             const size_t bytes = hw.size();
             std::vector<void*> ws{dw};
             for (size_t tot = bytes; tot < (size_t(256) << 20); tot += bytes) {
@@ -160,14 +192,18 @@ int main(int argc, char** argv) {
             }
             for (int ncols = 1; ncols <= 3; ++ncols) {
                 const double t0 = time_us(false, ws, dq, y0, s, ncols), t1 = time_us(true, ws, dq, y1, s, ncols);
-                std::printf("     %5d -> %5d  ncols %d: default %7.2f us (%4.0f GB/s), wave %7.2f us (%4.0f GB/s)\n",
+                std::printf("     %5d -> %5d  ncols %d: reference %7.2f us (%4.0f GB/s), wave %7.2f us (%4.0f GB/s)\n",
                             s.n_in, s.n_out, ncols, t0, bytes / t0 / 1e3, t1, bytes / t1 / 1e3);
             }
-            for (size_t i = 1; i < ws.size(); ++i) cudaFree(ws[i]);
+            for (size_t i = 1; i < ws.size(); ++i) ck(cudaFree(ws[i]), "free weight copy");
         }
-        cudaFree(dw); cudaFree(dx); cudaFree(dq); cudaFree(y0); cudaFree(y1);
+        ck(cudaFree(dw), "free weights");
+        ck(cudaFree(dx), "free activations");
+        ck(cudaFree(dq), "free Q8_1 activations");
+        ck(cudaFree(y0), "free reference");
+        ck(cudaFree(y1), "free candidate");
     }
-    cudaStreamDestroy(g_stream);
+    ck(cudaStreamDestroy(g_stream), "destroy stream");
     std::printf(fail ? "q8_wave_parity: %d FAILURES\n" : "q8_wave_parity OK\n", fail);
     return fail ? 1 : 0;
 }

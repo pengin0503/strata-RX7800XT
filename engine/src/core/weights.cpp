@@ -20,6 +20,7 @@
 
 #if !defined(_WIN32)
 #include <fcntl.h>
+#include <unistd.h>
 #endif
 
 namespace strata::core {
@@ -242,19 +243,33 @@ bool read_at(std::FILE* f, uint64_t off, void* dst, size_t n, std::string& err, 
         return false;
     }
     if (n == 0) return true;
-#if defined(_WIN32)
+#if !defined(_WIN32)
+    if (off > (uint64_t) (std::numeric_limits<off_t>::max)()) {
+        err = std::string(what) + ": seek offset overflow";
+        return false;
+    }
+    const int fd = ::fileno(f);
+    if (fd < 0) { err = std::string(what) + ": invalid file descriptor"; return false; }
+    uint8_t* out = static_cast<uint8_t*>(dst);
+    size_t done = 0;
+    while (done < n) {
+        errno = 0;
+        const ssize_t got = ::pread(fd, out + done, n - done, (off_t) (off + done));
+        if (got > 0) {
+            done += (size_t) got;
+            continue;
+        }
+        if (got < 0 && errno == EINTR) continue;
+        err = std::string(what) + ": short read";
+        return false;
+    }
+    return true;
+#else
     if (off > (uint64_t) (std::numeric_limits<long long>::max)()) {
         err = std::string(what) + ": seek offset overflow";
         return false;
     }
     if (_fseeki64(f, (long long) off, SEEK_SET) != 0) { err = std::string(what) + ": seek failed"; return false; }
-#else
-    if (off > (uint64_t) (std::numeric_limits<off_t>::max)()) {
-        err = std::string(what) + ": seek offset overflow";
-        return false;
-    }
-    if (fseeko(f, (off_t) off, SEEK_SET) != 0) { err = std::string(what) + ": seek failed"; return false; }
-#endif
     uint8_t* out = static_cast<uint8_t*>(dst);
     size_t done = 0;
     while (done < n) {
@@ -270,6 +285,7 @@ bool read_at(std::FILE* f, uint64_t off, void* dst, size_t n, std::string& err, 
         return false;
     }
     return true;
+#endif
 }
 
 // The price walk needs only the first seven fields. Keep its permissive parser

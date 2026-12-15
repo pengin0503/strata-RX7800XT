@@ -575,7 +575,7 @@ static uint64_t bytes_needed_raw(const core::ModelGeometry& g, const core::Sessi
         f((size_t) strata::kernels::NG_HC_DIM);
     }
     strata::kernels::KvHostPools stage;
-    take_stage(o, ss, s, stage, ok);
+    take_stage(o, ss, s, stage, paged_kv_on(g, ss, s), T, ok);
     return o.used + (8u << 20);
 }
 

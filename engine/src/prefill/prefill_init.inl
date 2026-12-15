@@ -190,7 +190,8 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
             std::fprintf(stderr, "prefill: STRATA_PLE_COPY_STREAM=1: the upload stream could not be created, the PLE rows go up on the compute stream\n");
         }
     }
-    if (ss.qsa_states[ss.qsa_primary()].kv_mode == 1) {   // KV streaming: async identity page table upload on m.cs
+    m.kv_paged = paged_kv_on(g, ss, core::qsa_shapes(g));
+    if (!m.kv_paged && ss.qsa_states[ss.qsa_primary()].kv_mode == 1) {   // KV streaming: async identity page table upload on m.cs
         const int64_t pages = ss.qsa_states[ss.qsa_primary()].n_pages;
         std::vector<int32_t> ident((size_t) pages);
         for (int64_t i = 0; i < pages; ++i) ident[(size_t) i] = (int32_t) i;
@@ -212,7 +213,7 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
             m.i8_rec = nullptr;
             (void) hipGetLastError();
         }
-        if (env_cfg::kv_prefetch()) {
+        if (!m.kv_paged && env_cfg::kv_prefetch()) {
             if ((!m.kv_copy && hipStreamCreateWithFlags(&m.kv_copy, hipStreamNonBlocking) != hipSuccess) ||
                 (!m.kv_released && hipEventCreateWithFlags(&m.kv_released, hipEventDisableTiming) != hipSuccess) ||
                 (!m.kv_ready && hipEventCreateWithFlags(&m.kv_ready, hipEventDisableTiming) != hipSuccess)) {
@@ -484,7 +485,8 @@ bool Prefill::carve(size_t T, void* alloc) {
         m.ple_emb = nullptr;
         m.ple_norm = nullptr;
     }
-    take_stage(o, ss, s, m.stage, ok);
+    m.stage = {};
+    take_stage(o, ss, s, m.stage, m.kv_paged, T, ok);
     m.T = (int64_t) T;
     m.group_cap = pf_group_scratch() && !m.fused_bufs ? group_cap_rows(T, m.g->n_expert) : 0;
     if (m.group_cap > 0 || hcr) {

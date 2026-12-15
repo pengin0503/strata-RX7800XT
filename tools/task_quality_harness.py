@@ -3,7 +3,8 @@
 task_quality_harness.py — 18-Task Quality + Token Efficiency Evaluator
 Evaluates JA naturalness & ZH/Kanji leak (LPFchan LoRA trigger), executable Python pass@1,
 reasoning accuracy, thinking/answer token breakdown, TTFT, wall time, and 31 JPY/kWh cost.
-Stdlib-only.
+Stdlib-only. Pair saved results offline with
+--compare-reports BASE.json CANDIDATE.json [--dataset TASKS.json].
 """
 from __future__ import annotations
 
@@ -22,6 +23,11 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+
+# Advance when report comparability or task scoring semantics change.
+REPORT_VERSION = 1
+TASK_DOMAINS = ("ja", "code", "reason")
+
 
 ZH_FUNC_WORDS = (
     "没有", "不是", "可以", "我们", "因为", "所以", "但是", "如果", "已经", "非常", "怎么", "什么", "为什么",
@@ -294,6 +300,8 @@ def aggregate_summary(
     temperature: float = 0.0,
     seed: int = 42,
     repeats: int = 1,
+    thinking: bool = True,
+    stream: bool = True,
 ) -> Dict[str, Any]:
     ja_items = [x for x in results if x["category"] == "ja"]
     code_items = [x for x in results if x["category"] == "code"]
@@ -340,6 +348,7 @@ def aggregate_summary(
     server_auto_cap = compute_server_auto_cap(max_tokens, eff_budget)
 
     summary: Dict[str, Any] = {
+        "report_version": REPORT_VERSION,
         "arm": arm,
         "bench_sha256": dataset_sha256[:16],
         "conditions": {
@@ -351,6 +360,8 @@ def aggregate_summary(
             "temperature": temperature,
             "seed": seed,
             "repeats": rep_scale,
+            "thinking": thinking,
+            "stream": stream,
             "dataset_sha256": dataset_sha256,
             "server_auto_cap": server_auto_cap,
         },
@@ -392,9 +403,94 @@ def aggregate_summary(
     return summary
 
 
+def compare_task_reports(base: Dict[str, Any], candidate: Dict[str, Any],
+                         dataset_bytes: bytes) -> Dict[str, Any]:
+    """Pair already-scored results; never run either model or the grader."""
+    dataset = json.loads(dataset_bytes)
+    if not isinstance(dataset, dict) or not isinstance(dataset.get("items"), list):
+        raise ValueError("invalid task dataset")
+    suite = {}
+    for item in dataset["items"]:
+        if not isinstance(item, dict):
+            raise ValueError("invalid task dataset item")
+        iid, domain = item.get("id"), item.get("category")
+        if not isinstance(iid, str) or not iid or iid in suite or domain not in TASK_DOMAINS:
+            raise ValueError("dataset needs unique task IDs and supported domains")
+        suite[iid] = domain
+    if not suite:
+        raise ValueError("empty task dataset")
+    digest = hashlib.sha256(dataset_bytes).hexdigest()
+
+    def read_arm(report, label):
+        if (not isinstance(report, dict) or type(report.get("report_version")) is not int
+                or report["report_version"] != REPORT_VERSION):
+            raise ValueError(f"{label}: report version missing or unsupported; collect a fresh run")
+        c = report.get("conditions")
+        if not isinstance(c, dict) or c.get("dataset_sha256") != digest:
+            raise ValueError(f"{label}: dataset SHA-256 differs from --dataset")
+        if (any(type(c.get(key)) is not int for key in ("max_tokens", "seed", "repeats"))
+                or c["max_tokens"] < 1 or c["repeats"] < 1
+                or any(type(c.get(key)) is not bool for key in ("thinking", "stream"))
+                or type(c.get("temperature")) not in (float, int) or not math.isfinite(c["temperature"])):
+            raise ValueError(f"{label}: missing or invalid generation conditions")
+        for key in ("reasoning_budget", "server_auto_cap"):
+            if key not in c or (c[key] is not None and (type(c[key]) is not int or c[key] < 1)):
+                raise ValueError(f"{label}: missing or invalid {key}")
+        if c["server_auto_cap"] != compute_server_auto_cap(c["max_tokens"], c["reasoning_budget"]):
+            raise ValueError(f"{label}: inconsistent server_auto_cap")
+
+        raw = report.get("items")
+        # Check count before building keys (including for a malformed repeats value).
+        if not isinstance(raw, list) or len(raw) != len(suite) * c["repeats"]:
+            raise ValueError(f"{label}: incomplete task/repeat results")
+        rows = {}
+        for item in raw:
+            if not isinstance(item, dict):
+                raise ValueError(f"{label}: invalid item result")
+            iid, repeat = item.get("id"), item.get("repeat", 1 if c["repeats"] == 1 else None)
+            if (not isinstance(iid, str) or iid not in suite or suite[iid] != item.get("category")
+                    or type(repeat) is not int or not 1 <= repeat <= c["repeats"]
+                    or type(item.get("pass")) is not bool):
+                raise ValueError(f"{label}: invalid task, repeat, category or pass result")
+            if (iid, repeat) in rows:
+                raise ValueError(f"{label}: duplicate task/repeat {iid!r}/{repeat}")
+            rows[iid, repeat] = item["pass"]
+        return c, rows
+
+    a, before = read_arm(base, "baseline")
+    b, after = read_arm(candidate, "candidate")
+    rule_keys = ("dataset_sha256", "max_tokens", "reasoning_budget", "server_auto_cap",
+                 "temperature", "seed", "thinking", "stream", "repeats")
+    changed = [key for key in rule_keys if a[key] != b[key]]
+    if changed:
+        raise ValueError("generation conditions differ: " + ", ".join(changed))
+
+    domains = {domain: {"pairs": 0, "baseline_passed": 0, "candidate_passed": 0,
+                       "improvements": [], "regressions": []} for domain in TASK_DOMAINS}
+    for (iid, repeat), old in sorted(before.items()):
+        new = after[iid, repeat]   # Both arms cover exactly the same required keys.
+        entry = domains[suite[iid]]
+        entry["pairs"] += 1
+        entry["baseline_passed"] += old
+        entry["candidate_passed"] += new
+        if old != new:
+            direction = "improvements" if new else "regressions"
+            entry[direction].append({"id": iid, "repeat": repeat})
+    return {
+        "report_version": REPORT_VERSION,
+        "baseline": {key: a.get(key) for key in ("arm", "model")},
+        "candidate": {key: b.get(key) for key in ("arm", "model")},
+        "conditions": {key: a[key] for key in rule_keys},
+        "domains": domains,
+    }
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Strata 18-Task Quality & Token Efficiency Harness")
-    ap.add_argument("--self-test", action="store_true")
+    mode = ap.add_mutually_exclusive_group()
+    mode.add_argument("--self-test", action="store_true")
+    mode.add_argument("--compare-reports", nargs=2, type=Path, metavar=("BASE", "CANDIDATE"),
+                      help="Compare two saved reports against --dataset, without requests or code execution")
     ap.add_argument("--endpoint", default="http://127.0.0.1:8095/v1/chat/completions")
     ap.add_argument("--model", default="qwen4-35b-a3b")
     ap.add_argument("--arm", default="baseline")
@@ -411,6 +507,16 @@ def main() -> int:
 
     if args.self_test:
         _self_test()
+        return 0
+
+    if args.compare_reports:
+        try:
+            base, cand = (json.loads(path.read_bytes()) for path in args.compare_reports)
+            comparison = compare_task_reports(base, cand, args.dataset.read_bytes())
+        except (ValueError, OSError, OverflowError) as exc:
+            print(f"Cannot compare: {exc}", file=sys.stderr)
+            return 2
+        print(json.dumps(comparison, ensure_ascii=False, indent=2))
         return 0
 
     if args.repeats < 1:
@@ -487,6 +593,8 @@ def main() -> int:
         temperature=args.temperature,
         seed=args.seed,
         repeats=args.repeats,
+        thinking=not args.no_thinking,
+        stream=not args.no_stream,
     )
     if args.out_json:
         args.out_json.parent.mkdir(parents=True, exist_ok=True)

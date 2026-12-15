@@ -2,6 +2,7 @@
 // grid on the same Q8_1 bytes, including non-zero output offsets and odd tail rows.
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/kernels/native_mmvq.hpp"
+#include "strata/kernels/shared_expert.hpp"
 
 #include <hip/hip_runtime.h>
 
@@ -90,6 +91,107 @@ static void compare(hipStream_t s, int cols, std::array<int, 3> type, std::array
     }
 }
 
+// The ordinary completion path is one target row even when native IQ is
+// loaded with a verifier capacity (--spec) of at least two.
+static void compare_shared(hipStream_t s, int n_in, int rows, bool fused, bool io_alias) {
+    constexpr int guard = 64;
+    std::mt19937 rng(0x1101u + n_in + rows);
+    const size_t wb = native_mmvq_weight_bytes(8, n_in, rows);
+    const size_t xb = native_q8_1_bytes(n_in);
+    const size_t yb = native_q8_1_bytes(rows);
+    Device wg, wu, ax, xq, gate, up, tmp, actual, ref;
+    wg.alloc(wb); wu.alloc(wb); ax.alloc(size_t(n_in) * sizeof(float)); xq.alloc(xb + 2 * guard);
+    gate.alloc(size_t(rows) * sizeof(float)); up.alloc(size_t(rows) * sizeof(float));
+    tmp.alloc(size_t(rows) * sizeof(float) + 2 * guard);
+    actual.alloc(yb + 2 * guard); ref.alloc(yb);
+    std::vector<unsigned char> data(wb);
+    for (auto* w : {wg.ptr, wu.ptr}) {
+        for (auto& v : data) v = rng();
+        for (size_t j = 0; j < wb; j += 34) {
+            // finite varying signed half scales; include signed zero scales.
+            if (j % (34 * 11) == 0) { data[j] = 0; data[j + 1] = 0x80; }
+            else data[j + 1] = (j % 3 == 0 ? 0x98 : 0x18);
+        }
+        check(hipMemcpy(w, data.data(), wb, hipMemcpyHostToDevice));
+    }
+    std::vector<float> input(n_in);
+    for (int i = 0; i < n_in; ++i)
+        input[i] = i < 32 ? 0.0f : float(int(rng() % 4096) - 2048) / 1024.0f;
+    const auto src = static_cast<unsigned char*>(xq.ptr) + guard;
+    const auto dst = io_alias ? src : static_cast<unsigned char*>(actual.ptr) + guard;
+    check(hipMemcpy(ax.ptr, input.data(), input.size() * sizeof(float), hipMemcpyHostToDevice));
+    check(hipMemsetAsync(xq.ptr, 0xa5, xb + 2 * guard, s));
+    check(hipMemsetAsync(actual.ptr, 0xa5, yb + 2 * guard, s));
+    check(hipMemsetAsync(tmp.ptr, 0xa5, size_t(rows) * sizeof(float) + 2 * guard, s));
+    auto* product = reinterpret_cast<float*>(static_cast<unsigned char*>(tmp.ptr) + guard);
+    native_quantize_q8_1(static_cast<float*>(ax.ptr), src, n_in, 1, s);
+    native_mmvq(8, wg.ptr, src, static_cast<float*>(gate.ptr), n_in, rows, 1, s);
+    native_mmvq(8, wu.ptr, src, static_cast<float*>(up.ptr), n_in, rows, 1, s);
+    native_swiglu_quantize_q8_1(static_cast<float*>(gate.ptr), static_cast<float*>(up.ptr), ref.ptr, rows, 1, s);
+    std::vector<unsigned char> before(xb + 2 * guard);
+    check(hipStreamSynchronize(s));
+    check(hipMemcpy(before.data(), xq.ptr, before.size(), hipMemcpyDeviceToHost));
+    // A non-integral output Q8_1 block must decline without any submission.
+    if (native_q8_0_shared_swiglu(wg.ptr, wu.ptr, src, product, dst, n_in, rows - 1, s) ||
+        native_q8_0_shared_swiglu(wg.ptr, wu.ptr, src, product, dst, 992, rows, s) ||
+        native_q8_0_shared_swiglu(wg.ptr, wu.ptr, src, product, dst, n_in, rows, nullptr)) {
+        std::fprintf(stderr, "shared Q8_0 SwiGLU accepted an unsupported shape or stream\n");
+        std::exit(1);
+    }
+    const bool used = native_q8_0_shared_swiglu(wg.ptr, wu.ptr, src, product, dst, n_in, rows, s);
+    if (used != fused) {
+        std::fprintf(stderr, "shared Q8_0 SwiGLU dispatch was %d, expected %d\n", int(used), int(fused));
+        std::exit(1);
+    }
+    check(hipStreamSynchronize(s));
+    if (!io_alias) before.assign(yb + 2 * guard, 0xa5);
+    std::vector<unsigned char> got(before.size()), want(yb);
+    check(hipMemcpy(got.data(), io_alias ? xq.ptr : actual.ptr, got.size(), hipMemcpyDeviceToHost));
+    check(hipMemcpy(want.data(), ref.ptr, yb, hipMemcpyDeviceToHost));
+    if (used) std::memcpy(before.data() + guard, want.data(), yb);
+    std::vector<unsigned char> t(size_t(rows) * sizeof(float) + 2 * guard);
+    check(hipMemcpy(t.data(), tmp.ptr, t.size(), hipMemcpyDeviceToHost));
+    const size_t tmp_end = used ? guard : t.size() - guard;
+    for (size_t i = 0; i < t.size(); ++i)
+        if ((!used || i < tmp_end || i >= t.size()-guard) && t[i] != 0xa5) {
+            std::fprintf(stderr, "shared Q8_0 SwiGLU scratch overrun or declined write at %zu\n", i);
+            std::exit(1);
+        }
+    if (got != before) {
+        std::fprintf(stderr, "shared Q8_0 SwiGLU mismatch for %dx%d aliased=%d\n", n_in, rows, int(io_alias));
+        std::exit(1);
+    }
+
+    // A successful low-level fixture must also be reachable through the engine
+    // call: the down projection consumes the packed product, and the high path
+    // must not subsequently rerun the two old projections (which write 'up').
+    if (n_in != 2048 || rows != 512) return;
+    Device down, out, expected_out;
+    const size_t db = native_mmvq_weight_bytes(8, rows, n_in);
+    down.alloc(db); out.alloc(input.size() * sizeof(float)); expected_out.alloc(input.size() * sizeof(float));
+    check(hipMemcpy(down.ptr, data.data(), db, hipMemcpyHostToDevice)); // same block count as either projection
+    native_mmvq(8, down.ptr, ref.ptr, static_cast<float*>(expected_out.ptr), rows, n_in, 1, s);
+    native_quantize_q8_1(static_cast<float*>(ax.ptr), src, n_in, 1, s);   // repair the intentional alias
+    check(hipMemsetAsync(up.ptr, 0xa5, size_t(rows) * sizeof(float), s));
+    NativeSharedWeights nw{};
+    nw.gate_type = nw.up_type = nw.down_type = 8;
+    nw.gate_data = wg.ptr; nw.up_data = wu.ptr; nw.down_data = down.ptr;
+    nw.q8_1 = dst;
+    shared_expert_multi(1, static_cast<float*>(ax.ptr), nullptr, nw, nullptr, product,
+                        static_cast<float*>(up.ptr), nullptr, static_cast<float*>(out.ptr), n_in, rows, s, src, 1);
+    check(hipStreamSynchronize(s));
+    std::vector<unsigned char> o(input.size() * sizeof(float)), r(o.size()),
+                               up_bytes(size_t(rows) * sizeof(float));
+    check(hipMemcpy(o.data(), out.ptr, o.size(), hipMemcpyDeviceToHost));
+    check(hipMemcpy(r.data(), expected_out.ptr, r.size(), hipMemcpyDeviceToHost));
+    check(hipMemcpy(up_bytes.data(), up.ptr, up_bytes.size(), hipMemcpyDeviceToHost));
+    if (o != r || ((up_bytes == std::vector<unsigned char>(up_bytes.size(), 0xa5)) != used)) {
+        std::fprintf(stderr, "shared expert integration produced a different down output or wrong fallback\n");
+        std::exit(1);
+    }
+
+}
+
 int main(int argc, char** argv) {
     int n = 0;
     const auto e = hipGetDeviceCount(&n);
@@ -103,6 +205,17 @@ int main(int argc, char** argv) {
     if (argc == 2 && !std::strcmp(argv[1], "--expect-fallback")) {
         compare(s, 3, {13,13,13}, {5,7,9}, 0);
         check(hipStreamDestroy(s));
+        return 0;
+    }
+    if (argc == 2 && (!std::strcmp(argv[1], "--shared-swiglu") ||
+                      !std::strcmp(argv[1], "--shared-swiglu-off") ||
+                      !std::strcmp(argv[1], "--shared-swiglu-wave"))) {
+        const bool on = !std::strcmp(argv[1], "--shared-swiglu");
+        const bool wave = !std::strcmp(argv[1], "--shared-swiglu-wave");
+        for (auto shape : {std::array{1024,32}, std::array{1056,160}, std::array{2048,512}, std::array{3072,512}})
+            for (bool alias : {false, true}) compare_shared(s, shape[0], shape[1], on || (wave && shape[0] == 2048), alias);
+        check(hipStreamDestroy(s));
+        std::puts("shared Q8_0 SwiGLU: parity, dispatch and guards PASS");
         return 0;
     }
     for (int c = 2; c <= 8; ++c) {

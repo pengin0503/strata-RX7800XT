@@ -34,7 +34,7 @@ jobs:
       - name: Swift A/B runner integration tests
         run: |
           python3 -m unittest -v tools.test_bench_swift_q4lite tools.test_capture_swift_profile \
-            tools.test_swift_compute_profile tools.test_swift_vram_profile tools.test_verify_kld_gate
+            tools.test_swift_compute_profile tools.test_swift_vram_profile tools.test_verify_kld_gate tools.test_task_quality_harness
 
   hardware-free-tests:
     name: Shell, Python, C++ ASan/UBSan & Schema Checks

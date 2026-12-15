@@ -43,7 +43,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
     double host_sync_ms = 0, host_chunk_ms = 0, host_setup_ms = 0;
     strata::kernels::QsaShapes s = core::qsa_shapes(g);
     // STRATA_KV_PREFETCH=1/0: the next streamed layer's KV prefix is staged on its own stream (dynamically read per run)
-    const bool kv_prefetch = env_cfg::kv_prefetch();
+    const bool kv_prefetch = !m.kv_paged && env_cfg::kv_prefetch();
     if (kv_prefetch) {
         if ((!m.kv_copy && cudaStreamCreateWithFlags(&m.kv_copy, cudaStreamNonBlocking) != cudaSuccess) ||
             (!m.kv_released && cudaEventCreateWithFlags(&m.kv_released, cudaEventDisableTiming) != cudaSuccess) ||
@@ -144,10 +144,19 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
 #endif
     const bool ple_direct_q8 = (ple_probe || ple_q8_transfer) && ss.ple.table->mode() == strata::kernels::PleIo::Direct &&
                                std::strcmp(ss.ple.table->format(), "Q8_0") == 0;
+    const int64_t warm_c = ple_on ? ple_warm_chunk() : 0;
+    auto chunk_len_at = [C, n, warm_c](int64_t c0) -> int64_t {
+        if (c0 == 0 && warm_c > 0 && warm_c < C && n > warm_c) return std::min(warm_c, n);
+        return std::min(C, n - c0);
+    };
     bool ple_packed[2] = {};  // Each slot is published by its own future, exactly like m.ple_compact.
-    auto ple_gather = [&m, &ss, tokens, prev0, &ple_packed, pack = ple_q8_transfer && ple_direct_q8]
-                      (int64_t c0, int64_t T, int buf, std::string& e) -> bool {
-        ple_packed[buf] = false;
+    int64_t ple_keys_at[2] = {-1, -1};  // One gather owns both CPU-only key slots, not both upload slots.
+    const bool ple_chunk_hints = ple_q8_transfer && ple_direct_q8 &&
+        env_cfg::is_true_token(std::getenv("STRATA_PLE_COMPACT_PLAN")) &&
+        env_cfg::is_true_token(std::getenv("STRATA_PLE_LOOKAHEAD")) &&
+        !env_cfg::is_true_token(std::getenv("STRATA_PLE_STREAM_GATHER"));
+    auto ple_keys = [&m, &ss, tokens, prev0, &ple_keys_at](int64_t c0, int64_t T, int buf) {
+        if (ple_keys_at[buf] == c0) return;
         auto at = [&](int64_t i) { return i < 2 ? prev0[i] : (int32_t) tokens[i - 2]; };
         int32_t pv[2] = {at(c0), at(c0 + 1)};
         for (int64_t t = 0; t < T; ++t) {
@@ -157,6 +166,14 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             pv[0] = pv[1];
             pv[1] = tok;
         }
+        ple_keys_at[buf] = c0;
+    };
+    auto ple_gather = [&m, &ss, &ple_keys, &ple_keys_at, &chunk_len_at, n, ple_chunk_hints, &ple_packed,
+                       pack = ple_q8_transfer && ple_direct_q8]
+                      (int64_t c0, int64_t T, int buf, std::string& e) -> bool {
+        const bool accept_hint = ple_chunk_hints && ple_keys_at[buf] == c0;
+        ple_packed[buf] = false;
+        ple_keys(c0, T, buf);
         if (ple_compact_on() && m.ple_pageable[buf].empty() && m.ple_raw_dev != nullptr &&
             ss.ple.table->gather_raw_iq4nl(m.ple_rows[buf].data(), (size_t) T, (uint8_t*) m.ple_emb_host[buf])) {
             m.ple_compact[buf] = true;
@@ -164,17 +181,20 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         }
         m.ple_compact[buf] = false;
         const bool request_q8 = pack && T >= 4096 && m.ple_pageable[buf].empty();
+        const int64_t next_T = request_q8 && ple_chunk_hints && T >= 16384 && c0 + T < n
+            ? chunk_len_at(c0 + T) : 0;
+        const uint32_t* next_rows = nullptr;
+        if (next_T >= 4096) {
+            ple_keys(c0 + T, next_T, buf ^ 1);
+            next_rows = m.ple_rows[buf ^ 1].data();
+        }
         return ss.ple.table->gather_batch(m.ple_rows[buf].data(), (size_t) T, m.ple_emb_host[buf], e,
-                                           request_q8 ? &ple_packed[buf] : nullptr);
+                                           request_q8 ? &ple_packed[buf] : nullptr, next_rows, (size_t)next_T,
+                                           accept_hint);
     };
     std::string ple_next_err;
     std::future<bool> ple_next;
     int ple_buf = 0;
-    const int64_t warm_c = ple_on ? ple_warm_chunk() : 0;
-    auto chunk_len_at = [C, n, warm_c](int64_t c0) -> int64_t {
-        if (c0 == 0 && warm_c > 0 && warm_c < C && n > warm_c) return std::min(warm_c, n);
-        return std::min(C, n - c0);
-    };
     if (ple_on && ple_preissue_on() && n > 0) {
         const int64_t T0 = chunk_len_at(0);
         ple_next = std::async(std::launch::async, [&ple_gather, &ple_next_err, T0, b = ple_buf] {
@@ -283,9 +303,13 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
     std::vector<size_t> seq_start;
     std::vector<Stager::Job> stager_jobs;
     int64_t last_warm_T = -1;
+    const char* kv_compare = std::getenv("STRATA_PF_KV_AB_PROBE");
+    const bool kv_compare_chunks = kv_compare && std::strcmp(kv_compare, "1") == 0;
+    std::vector<int64_t> kv_chunk_shape;
 
     for (int64_t c0 = 0, T = 0; c0 < n; c0 += T) {
         #include "prefill_run_chunk_setup.inl"
+        if (kv_compare_chunks) kv_chunk_shape.push_back(T);
         #include "prefill_run_issuer.inl"
         auto pf_step = [&](const char* what, int64_t layer) {
             if (!step_sync) return;

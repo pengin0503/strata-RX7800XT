@@ -640,7 +640,7 @@ void pa_launch(dim3 grid, cudaStream_t st, const float* q, const QsaAttnPools& p
 
 bool launch_wmma(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps, int64_t cap,
                  const QsaShapes& s, float* attn, int64_t n_q, cudaStream_t st, const float* gate_qf = nullptr,
-                 uint16_t* gate_o16 = nullptr, int64_t gate_ld = 0) {
+                 uint16_t* gate_o16 = nullptr, int64_t gate_ld = 0, int64_t policy_rows = 0) {
     {   // STRATA_QSA_STAT=1 (diagnostic): how much consecutive queries' selections overlap
         const bool stat_on = pa_stat_env();
         static std::atomic<int> stat_calls{0};
@@ -672,6 +672,7 @@ bool launch_wmma(const float* q, const QsaAttnPools& pools, const int32_t* ids, 
     const float scale_log2 = 1.4426950408889634f / sqrtf((float) HD);
     const bool fast = pa_fast_env();
     const int64_t min_t = pa_switch_min_t_env();
+    const int64_t logical_rows = policy_rows > 0 ? policy_rows : n_q;
     for (int64_t q0 = 0; q0 < n_q; q0 += 65535) {
         const int64_t nb = n_q - q0 < 65535 ? n_q - q0 : 65535;
         const dim3 grid((unsigned) nb, (unsigned) s.n_head_kv);
@@ -681,11 +682,11 @@ bool launch_wmma(const float* q, const QsaAttnPools& pools, const int32_t* ids, 
         if (gate_qf != nullptr) {   // STRATA_QSA_FUSE_GATE: the gated FP16 image straight from the epilogue
             const float* qfq = gate_qf + (size_t) q0 * s.n_head * 2 * HD;
             uint16_t* o16q = gate_o16 + (size_t) q0 * gate_ld;
-            if (fast && n_q >= min_t)
+            if (fast && logical_rows >= min_t)
                 pa_launch<false, true>(grid, st, qq, pools, idq, stq, (int) s.n_head_kv, (int) s.page_size, scale_log2, nullptr, (int) cap, qfq, o16q, gate_ld);
             else
                 pa_launch<true, true>(grid, st, qq, pools, idq, stq, (int) s.n_head_kv, (int) s.page_size, scale_log2, nullptr, (int) cap, qfq, o16q, gate_ld);
-        } else if (fast && n_q >= min_t)
+        } else if (fast && logical_rows >= min_t)
             pa_launch<false, false>(grid, st, qq, pools, idq, stq, (int) s.n_head_kv, (int) s.page_size, scale_log2, attn + q0 * s.n_head * HD, (int) cap, nullptr, nullptr, 0);
         else
             pa_launch<true, false>(grid, st, qq, pools, idq, stq, (int) s.n_head_kv, (int) s.page_size, scale_log2, attn + q0 * s.n_head * HD, (int) cap, nullptr, nullptr, 0);

@@ -585,6 +585,42 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
     return true;
 }
 
+bool MtpDrafter::lookup_context(const float* verified_R, const int32_t* outputs, int n_keep, int64_t pos,
+                                const int32_t* lookahead, int n_lookahead, std::string& err) {
+    if (!g_ || !verified_R || !outputs || n_keep < 1 || pos < 0 || pos >= st_.max_cells ||
+        n_keep > st_.max_cells - pos || n_lookahead < 0 || (n_lookahead && !lookahead) || chain_live_) {
+        err = "mtp lookup: invalid committed span";
+        return false;
+    }
+    const OnDevice on_device(device_);
+    // A prior draft can return as soon as mapped IDs arrive. The old graph
+    // must have finished with h_tok_/h_step_/h_pos_ before prefill uses them.
+    if (!mtp_tail_wait(this, &err)) return false;
+    // Match draft_long's partition of accepted rows, including the
+    // last one-row pass after a wide lookup, to keep projection shapes.
+    if (n_keep <= max_t_) {
+        if (!prefill(verified_R, outputs, n_keep, pos, err, true)) return false;
+    } else {
+        const int before_last = n_keep - 1;
+        if (!prefill(verified_R, outputs, before_last, pos, err, true) ||
+            !prefill(verified_R + (size_t) before_last * g_->hc * g_->n_embd,
+                     outputs + before_last, 1, pos + before_last, err, true)) return false;
+    }
+    SessionState* const pss = ple_ss_ ? ple_ss_ : ss_;
+    if (n_lookahead > 0 && pss && pss->ple.ready() && pss->ple.table != nullptr) {
+        int32_t prev[2] = {pss->ple_prev[0], pss->ple_prev[1]};
+        for (int i = -1; i < n_lookahead; ++i) {
+            const int32_t tok = i < 0 ? outputs[n_keep - 1] : lookahead[i];
+            uint32_t rows16[strata::kernels::PLE_N_HEADS];
+            strata::kernels::ngram_rows(&tok, prev, 1, pss->ple.consts, rows16);
+            prev[0] = prev[1];
+            prev[1] = tok;
+            pss->ple.table->prefetch_rows(rows16);
+        }
+    }
+    return true;
+}
+
 bool MtpDrafter::draft_long(int T, const int32_t* tokens, int64_t p, int a, int32_t* drafts, std::string& err,
                             float* probs, float min_p, int* n_drafts, DraftResult* result) {
     if (g_ == nullptr || tokens == nullptr || drafts == nullptr) {

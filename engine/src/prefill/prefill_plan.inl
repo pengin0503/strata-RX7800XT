@@ -43,15 +43,46 @@ bool stage_own() {
     static std::atomic<int> cached{-1};
     return pf_env::cached_set(cached, "STRATA_KV_STAGE_OWN");
 }
+bool paged_kv_state(const core::QsaState& st, const strata::kernels::QsaShapes& s) {
+    return st.kv_mode == 1 && st.kv_int8 && !st.kv_q4 && !st.kv_hybrid && !st.host.cold.active() &&
+           st.host.k_q && st.host.v_q && st.host.k_scale && st.host.v_scale &&
+           st.k_q && st.v_q && st.k_scale && st.v_scale && st.map.ctl &&
+           st.map.page_table && st.map.page_table == st.page_table &&
+           st.map.n_slots == st.n_slots && st.map.n_blocks == st.n_pages &&
+           st.map.slot_block && st.map.slot_stamp && st.map.slot_ref && st.map.miss_block && st.map.miss_slot &&
+           s.n_head_kv == 2 && s.head_dim == 256 &&
+           paged_kv_supported(st.n_slots, strata::kernels::qsa_selection_width(strata::kernels::kTopkMaxCells, s),
+                              s.page_size, s.idx_block);
+}
+bool paged_kv_on(const core::ModelGeometry& g, const core::SessionState& ss, const strata::kernels::QsaShapes& s) {
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+    const char* e = std::getenv("STRATA_PF_KV_PAGED");
+    if (!e || std::strcmp(e, "1") != 0 || ss.qsa_alloc < 1 || ss.layer_lo != 0 || ss.layer_hi != g.n_layers || stage_own()) return false;
+    // Four-byte page mapping is shared with decode, but this prefill scheduling
+    // candidate has only been packaged for gfx1101.
+    int dev = 0;
+    cudaDeviceProp prop{};
+    if (cudaGetDevice(&dev) != cudaSuccess) { (void) cudaGetLastError(); return false; }
+    if (!cached_device_properties(dev, prop) || !strata::kernels::gfx_arch_is(prop.gcnArchName, "gfx1101")) return false;
+    for (int64_t i = ss.qsa_ord0; i < ss.qsa_ord0 + ss.qsa_alloc; ++i)
+        if (!paged_kv_state(ss.qsa_states[i], s)) return false;
+    return true;
+#else
+    (void) g; (void) ss; (void) s;
+    return false;
+#endif
+}
 void take_stage(Alloc& o_borrowed, const core::SessionState& ss, const strata::kernels::QsaShapes& s,
-                strata::kernels::KvHostPools& st, bool& ok) {
+                strata::kernels::KvHostPools& st, bool paged, size_t chunk, bool& ok) {
+    if (paged && (!env_cfg::kv_host_dma() || chunk < (size_t) s.page_size)) return;
     const core::QsaState& q0 = ss.qsa_states[ss.qsa_primary()];
     if (q0.kv_mode != 1) return;
     if (stage_own() && o_borrowed.count_only) return;
     Alloc own;
     own.owned = o_borrowed.owned;
     Alloc& o = stage_own() ? own : o_borrowed;
-    const size_t rows = (size_t) q0.n_pages * s.n_head_kv * s.page_size;
+    const size_t pages = paged ? chunk / (size_t) s.page_size : (size_t) q0.n_pages;
+    const size_t rows = pages * s.n_head_kv * s.page_size;
     if (q0.kv_hybrid) {   // K8V4: the three runs of kKvHybrid; pools_of() then reads as the hybrid pools (mode 3)
         st.k_q = o.take<int8_t>(rows * s.head_dim, ok);
         st.k_scale = o.take<uint16_t>(rows * (s.head_dim / 64), ok);

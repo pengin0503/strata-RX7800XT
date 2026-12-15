@@ -522,6 +522,62 @@ new.replace(src)
         with self.assertRaises(ValueError):
             check(cold + stream, "A")
 
+    def test_paged_prefill_requires_real_resolve_with_matched_dma(self):
+        a, b = bench.arm_env("kv-paged-prefill")
+        self.assertEqual(a["STRATA_KV_HOST_DMA"], "1")
+        self.assertEqual(b["STRATA_KV_HOST_DMA"], "1")
+        self.assertEqual(a["STRATA_PF_KV_PAGED"], "0")
+        self.assertEqual(b["STRATA_PF_KV_PAGED"], "1")
+        self.paths["tokens"].write_text("2 " * 16400)
+        cmd = ("--dry-run", "--arm", "kv-paged-prefill", "--kv-resident", "8192")
+        self.assertNotEqual(self.run_bench(*cmd), 0)
+        self.assertNotEqual(self.run_bench(*cmd, "--expert-cache-slots", "4001"), 0)
+        self.assertEqual(self.run_bench(*cmd, "--expert-cache-slots", "4000"), 0)
+        planned = json.loads(self.stdout.getvalue())
+        self.assertTrue(all(c[c.index("--expert-cache") + 1] == "4000" and "--no-prefill-borrow" in c
+                            for c in planned["commands"].values()))
+        self.assertEqual(bench.prefill_chunk_shape(
+            "strata prefill: KV comparison chunks=8192,8192,15\n", 16400), [8192, 8192, 15])
+        for line in ("", "strata prefill: KV comparison chunks=8192,8192,0\n",
+                     "strata prefill: KV comparison chunks=8192,8192,14\n"):
+            with self.assertRaises(ValueError):
+                bench.prefill_chunk_shape(line, 16400)
+        stream = "strata generate: KV streaming: 8192 of 32768 cells per QSA layer in VRAM\n"
+        marker = ("strata prefill: paged KV (no full-prefix staging), "
+                  "resident-map cumulative misses=512 lookups=2048 calls=8\n")
+
+        def evidence(log, side):
+            return bench.kv_evidence(log, "kv-paged-prefill", side, 8192, 32768, 16400)
+
+        self.assertEqual(evidence(stream, "A")["paged_prefill"], None)
+        self.assertEqual(evidence(stream + marker, "B")["paged_prefill"],
+                         dict(misses=512, lookups=2048, calls=8))
+        for invalid, side in ((stream, "B"), (stream + marker, "A"),
+                              (stream + marker.replace("calls=8", "calls=0"), "B"),
+                              (stream + marker.replace("misses=512", "misses=2148"), "B"),
+                              (stream + marker + marker, "B"),
+                              (stream + marker.replace("calls=8", "calls=bad") + marker, "B")):
+            with self.subTest(log=invalid, side=side), self.assertRaises(ValueError):
+                evidence(invalid, side)
+
+    def test_architecture_path_must_do_work(self):
+        log = "  ple io: 65536 rows, 3.0% row-cache hits, 62421 SSD reads, compact plans=3\n"
+        self.assertEqual(bench.ple_compact_evidence(log, "B"), 3)
+        absent = log.replace(", compact plans=3", "")
+        self.assertEqual(bench.ple_compact_evidence(absent, "A"), 0)
+        for text, side in ((absent, "B"), (log, "A"), (log + log, "B"),
+                           (log.replace("plans=3", "plans=0"), "B")):
+            with self.assertRaises(ValueError):
+                bench.ple_compact_evidence(text, side)
+        log = "strata MTP lookup: 19 neural rounds bypassed (generate)\n"
+        self.assertEqual(bench.mtp_handoff_evidence(log, "B", True), 19)
+        no_hit = log.replace("19", "0")
+        self.assertEqual(bench.mtp_handoff_evidence(no_hit, "B", False), 0)
+        self.assertEqual(bench.mtp_handoff_evidence("", "A", True), 0)
+        for text, side in ((log, "A"), ("", "B"), (no_hit, "B"), (log + log, "B")):
+            with self.assertRaises(ValueError):
+                bench.mtp_handoff_evidence(text, side, True)
+
     def test_compute_profile_wraps_only_explicit_treatment(self):
         self.assertNotEqual(self.run_bench("--dry-run", "--arm", "compute-profile"), 0)
         self.assertNotEqual(self.run_bench("--dry-run", "--arm", "compute-profile", "--compute-card", "../card2"), 0)
@@ -718,11 +774,13 @@ print(f"strata PLE image: offset=0 tokens=4096 native=1 f16=0 low=0 expanded={3*
                 opts.extend(["--compute-card", "card2"])
             if arm == "nibble-layer":
                 opts.extend(["--nibble-layer", "4"])
-            if arm in ("ple-copy", "ple-q8-transfer", "ple-q8-image"):
+            if arm in ("ple-copy", "ple-q8-transfer", "ple-q8-image", "ple-compact-plan", "mtp-lookup-handoff"):
                 self.paths["tokens"].write_text("2 " * 16386)
             if arm in bench.STREAMED_KV_ARMS:
                 self.paths["tokens"].write_text("2 " * 16386)
                 opts.extend(["--kv-resident", "8192"])
+            if arm == "kv-paged-prefill":
+                opts.extend(["--expert-cache-slots", "4000"])
             self.assertEqual(self.run_bench(*opts), 0, arm)
             plan = json.loads(self.stdout.getvalue())
             a, b = (plan["commands"][side] for side in "AB")

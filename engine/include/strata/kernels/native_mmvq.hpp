@@ -53,6 +53,15 @@ bool try_qsa_gate_q8_1(const float* attn, const float* q_full, const float* stag
 void native_swiglu_quantize_q8_1(const float* gate, const float* up, void* x_q8_1,
                                  int n_in, int ncols, void* stream);
 
+/// gfx1101 experiment STRATA_SHARED_Q8_SWIGLU=1. Two native Q8_0 projections
+/// of one Q8_1 input feed SwiGLU in the same grid; quantize the product using
+/// the normal Q8_1 encoder. product is the caller's aligned gate scratch;
+/// x_q8_1 and output_q8_1 may overlap (the second grid follows the first).
+/// Other buffers must not overlap. Only use for the fused SwiGLU rounding
+/// contract, with baseline gate/up buffers both 16-byte aligned.
+bool native_q8_0_shared_swiglu(const void* gate, const void* up, const void* x_q8_1,
+                               float* product, void* output_q8_1, int n_in, int n_out, void* stream);
+
 void native_q5_k_mmvq(const void* weights, const void* x_q8_1, float* y,
                       int n_in, int n_out, int ncols, void* stream);
 

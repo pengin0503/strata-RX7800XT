@@ -26,8 +26,9 @@ namespace strata::kernels {
 
 /// Same arguments and output as `qsa_decode_attn_batch` minus the scratch. Returns false (nothing launched) when the
 /// geometry is not 24 heads / 2 KV heads / 256: the caller then uses the old kernel.
+/// policy_rows is the logical chunk size for HIP dispatch only, when n_q is a residency-bounded subset of it.
 bool qsa_prompt_attn_batch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
-                           int64_t cap, const QsaShapes& s, float* attn, int64_t n_q, void* stream);
+                           int64_t cap, const QsaShapes& s, float* attn, int64_t n_q, void* stream, int64_t policy_rows = 0);
 
 /// HIP only (false in every other build and for every pool/device the matrix-core kernel does not take): the same attention
 /// with the layer's output gate applied in the epilogue - o16[t * ld16 + h * 256 + d] = half(attn * sigmoid(gate)) with
@@ -35,7 +36,7 @@ bool qsa_prompt_attn_batch(const float* q, const QsaAttnPools& pools, const int3
 /// prefill's gate_attn gives (STRATA_QSA_FUSE_GATE).  Nothing is launched on false; the caller runs the two-step path.
 bool qsa_prompt_attn_batch_gated(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
                                  int64_t cap, const QsaShapes& s, const float* qf, uint16_t* o16, int64_t ld16, int64_t n_q,
-                                 void* stream);
+                                 void* stream, int64_t policy_rows = 0);
 
 /// HIP only (false in every other build): the prompt attention runs on the RDNA4 matrix cores on the current device -
 /// the default on gfx12 (STRATA_HIP_WMMA=0 turns it off), STRATA_HIP_WMMA=1 on gfx11 as well.  The prompt path sizes its

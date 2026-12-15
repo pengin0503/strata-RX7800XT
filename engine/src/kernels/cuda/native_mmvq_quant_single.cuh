@@ -1030,18 +1030,25 @@ __device__ __forceinline__ float small_q8_dot(const Q50Block* __restrict__ w,
     return d * (sumi * ds.x - 8 * ds.y);
 }
 
+__device__ __forceinline__ int small_q8_i8dot(uint64_t v64, uint64_t u64) {
+    const int lo = mmvq_dp4a(static_cast<int>(static_cast<uint32_t>(v64)),
+                             static_cast<int>(static_cast<uint32_t>(u64)), 0);
+    return mmvq_dp4a(static_cast<int>(static_cast<uint32_t>(v64 >> 32)),
+                     static_cast<int>(static_cast<uint32_t>(u64 >> 32)), lo);
+}
+
+template<bool NT>
+__device__ __forceinline__ float small_q8_preloaded_dot(const Q80Block* __restrict__ w,
+                                                        uint64_t u64, float d1, int iqs) {
+    const uint64_t v64 = load_u64_b2_nt<NT>(w->qs, iqs);
+    const float d0 = load_half_nt<NT>(&w->d);
+    return d0 * d1 * float(small_q8_i8dot(v64, u64));
+}
+
 template<bool NT = false>
 __device__ __forceinline__ float small_q8_dot(const Q80Block* __restrict__ w,
                                              const Q81Block* __restrict__ x, int iqs) {
-    const uint64_t v64 = load_u64_b2_nt<NT>(w->qs, iqs);
-    const uint64_t u64 = load_u64_b2(x->qs, iqs);
-    int sumi = mmvq_dp4a(static_cast<int>(static_cast<uint32_t>(v64)),
-                         static_cast<int>(static_cast<uint32_t>(u64)), 0);
-    sumi = mmvq_dp4a(static_cast<int>(static_cast<uint32_t>(v64 >> 32)),
-                     static_cast<int>(static_cast<uint32_t>(u64 >> 32)), sumi);
-    const float d0 = load_half_nt<NT>(&w->d);
-    const float d1 = __low2float(x->ds);
-    return d0 * d1 * float(sumi);
+    return small_q8_preloaded_dot<NT>(w, load_u64_b2(x->qs, iqs), __low2float(x->ds), iqs);
 }
 
 template<bool NT = false>

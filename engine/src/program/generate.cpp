@@ -77,6 +77,7 @@
 #include "strata/core/layer.hpp"
 #include "strata/core/kv_grow_rules.hpp"
 #include "strata/core/layout.hpp"
+#include "strata/core/session_rope_policy.hpp"
 #include "strata/core/session.hpp"
 #include "strata/core/alesha_v3_loop.hpp"
 #include "strata/kernels/alesha_v3_kernels.hpp"
@@ -160,6 +161,8 @@
 #include "strata/core/phase_sampling.hpp"
 #include "strata/spec/draft_vocab.hpp"
 #include "strata/spec/window_rule.hpp"
+#include "strata/spec/mtp_lookup_handoff.hpp"
+#include "strata/spec/wide_lookup_chain.hpp"
 #include "strata/spec/draft_source.hpp"
 #include "strata/spec/suffix_drafter.hpp"
 #include "strata/spec/spec_start.hpp"
@@ -793,6 +796,25 @@ bool resident_stage_swaps(strata::core::FileExpertSource& src, const std::vector
 }
 
 // Options, load_script_ban_file(), and usage() live in generate_cli.hpp.
+
+// A chain beyond the old seven-token cap is explicit and experimental.
+bool wide_lookup_chain_build(const Options& o) {
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+    return strata::kernels::kVerifyMaxT > strata::kernels::kVerifyNarrowT &&
+           o.lookup_chain > strata::spec::kLegacyLookupChain &&
+           o.lookup_max_t > strata::kernels::kVerifyNarrowT &&
+           o.suffix_draft > 0 && o.batch == 0 && o.pipeline_windows < 2;
+#else
+    (void) o;
+    return false;
+#endif
+}
+
+void report_wide_lookup_chain(const strata::spec::WideLookupChainUse& u) {
+    if (u.windows == 0) return;
+    std::fprintf(stderr, "strata wide lookup chain: %lld windows max_T=%d extra_offered=%lld extra_committed=%lld\n",
+                 (long long) u.windows, u.max_width, (long long) u.offered_beyond_legacy, (long long) u.committed_beyond_legacy);
+}
 
 // --lookup-chain: the context's last tokens for the draft sources (at most 64), the MTP's pending drafts last
 // The window sizes the draft policy may give a lookup or chained window: every size up to --spec, unless
@@ -2923,6 +2945,45 @@ private:
     int configured_;
 };
 
+// The experiment uses deterministic lookup in place of neural MTP, not
+// a draft-dependent change to a probabilistic proposal law. Keep capture,
+// force, depth tuning and alternate drafters on the legacy path.
+bool mtp_lookup_enabled() {
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+    const char* e = std::getenv("STRATA_MTP_LOOKUP_HANDOFF");
+    return e && std::strcmp(e, "1") == 0 &&
+           !std::getenv("STRATA_MTP_DISTILL_CAPTURE") &&
+           !std::getenv("STRATA_MTP_TOP2") &&
+           !std::getenv("STRATA_MTP_ADAPTIVE_SPEC") &&
+           !std::getenv("STRATA_MTP_CATCHUP_ALL");
+#else
+    return false;
+#endif
+}
+
+template<class Draw>
+bool draft_or_lookup(strata::spec::MtpLookupHandoff& h, int mtp_rows, int lookup_room, int probe_cap, int64_t p, int n_keep,
+                     strata::spec::SuffixDrafter& sfx, const strata::spec::DraftPolicy& policy, int32_t* sbuf,
+                     strata::core::MtpDrafter& mtp, const float* verified_R, const int32_t* out,
+                     std::vector<float>& dprob, std::string& err, Draw draw) {
+    using H = strata::spec::MtpLookupHandoff;
+    return h.prepare(true, false, mtp_rows, lookup_room,
+                     [&] {
+                         const int k = sfx.propose(probe_cap, sbuf);
+                         return H::Probe{k, sfx.last_match(), sfx.last_source()};
+                     },
+                     [&](int k, int match) {
+                         const auto pk = policy.choose(mtp_rows, k, match);
+                         return H::Pick{pk.lookup ? pk.t : 0, pk.pad};
+                     },
+                     [&](int rows) {
+                         if (!mtp.lookup_context(verified_R, out, n_keep, p, sbuf, rows - 1, err)) return false;
+                         std::fill(dprob.begin(), dprob.end(), 0.0f);   // no neural probabilities for this lookup
+                         return true;
+                     },
+                     draw);
+}
+
 // Prepare one gated window from the last successful producer result. Context room
 // is fixed before consulting D; the producer was already capped before drawing.
 // No max_new/output-cap shortening: the ordinary emission loop owns that limit.
@@ -3485,7 +3546,7 @@ int main(int argc, char** argv) {
         else if (a == "--mtp-max-t") o.mtp_max_t = std::max(0, next_int("--mtp-max-t"));
         else if (a == "--lookup-max-t") o.lookup_max_t = std::max(0, next_int("--lookup-max-t"));
         else if (a == "--lookup-sizes") o.lookup_sizes = next("--lookup-sizes");
-        else if (a == "--lookup-chain") o.lookup_chain = std::clamp(next_int("--lookup-chain"), 0, 7);
+        else if (a == "--lookup-chain") o.lookup_chain = std::clamp(next_int("--lookup-chain"), 0, strata::kernels::kVerifyLongT - 1);
         else if (a == "--lookup-chain-min") o.lookup_chain_min = std::max(3, next_int("--lookup-chain-min"));
         else if (a == "--mtp-hnorm") {
             const std::string v = next("--mtp-hnorm");
@@ -4500,7 +4561,9 @@ int main(int argc, char** argv) {
     if (o.lookup_chain > 0 && o.spec >= 2) {
         if (o.mtp_max_t == 0) o.mtp_max_t = o.spec;
         const int chain_base = o.spec;
-        o.spec = std::max(chain_base, std::min(std::max(chain_base, o.mtp_max_t), 8 - o.lookup_chain) + o.lookup_chain);  // kVerifyNarrowT
+        constexpr int narrow = strata::kernels::kVerifyNarrowT;
+        const int narrow_k = std::min(o.lookup_chain, strata::spec::kLegacyLookupChain);
+        o.spec = std::max(chain_base, std::min(std::max(chain_base, o.mtp_max_t), narrow - narrow_k) + narrow_k);
     }
     // A speculative (solo) window holds at most kVerifyNarrowT rows: the hand-offs, the penalty history and the drafters'
     // buffers are sized for that.  Only a plain --batch forms the wider windows of a build with kVerifyMaxT > 8.
@@ -5196,6 +5259,21 @@ int main(int argc, char** argv) {
                              rope_cfg.type == RST::YaRN ? "YaRN" : "--yarn-attn-factor", rope_cfg.mscale());
         }
     }
+    // Before the first price estimate as well as every allocation. All native prompt, verify and
+    // MTP routes already use device angles when STRATA_ROPE_TABLE is not requested.
+    const bool session_with_rope = [&] {
+#if defined(STRATA_USE_HIP) && !defined(_WIN32)
+        const char* omit = std::getenv("STRATA_QSA_OMIT_ROPE_TABLE");
+        const bool keep = strata::core::session_with_rope_table(g, !o.native_preset.empty() && !o.vision,
+            o.native_rope, o.native_qsa_indexer, omit, std::getenv("STRATA_ROPE_TABLE"));
+        if (keep && strata::core::session_rope_omission_requested(omit))
+            std::fprintf(stderr, "strata generate: STRATA_QSA_OMIT_ROPE_TABLE kept the angle table "
+                                 "(requires native text QSA without STRATA_ROPE_TABLE)\n");
+        return keep;
+#else
+        return true;
+#endif
+    }();
     strata::core::NativeEmbed native_embed;
     if (native_pack) {
         if (o.native_preset.empty() || o.spec < 2 || o.keep_canonical ||
@@ -5282,7 +5360,7 @@ int main(int argc, char** argv) {
             std::vector<int> devs{primary_device};
             devs.insert(devs.end(), split_devs.begin(), split_devs.end());
             const int nd = (int) devs.size();
-            wm.session_mib = (int64_t) (strata::core::session_bytes(g, o.max_context, K, 0, (g.n_layers + nd - 1) / nd) >> 20);
+            wm.session_mib = (int64_t) (strata::core::session_bytes(g, o.max_context, K, 0, (g.n_layers + nd - 1) / nd, session_with_rope) >> 20);
             if (!o.native_head_gguf.empty()) wm.head_mib = 410;   // the Q5_K head of this model family (0.41 GiB); the exact figure is read once the head loads
             wm.drafter_mib = (!o.mtp.empty() || o.draft == "dflash2") ? mtp_drafter_mib : 0;
             wm.slot_mib = 3;
@@ -5304,7 +5382,7 @@ int main(int argc, char** argv) {
             }
             // FEWER CARDS (step 6): when even the whole walk (the drafter and the head moved off) does not pay for every layer on these cards, the card with the least room is left
             // out, one at a time, said plainly; with only CUDA0 left the start is the single card's, with its own walk and the rest of the experts in RAM.
-            const int64_t per_layer_f = (wm.dense_mib + (int64_t) (strata::core::session_bytes(g, o.max_context, K, 0, g.n_layers) >> 20)) / std::max<int64_t>(g.n_layers, 1);
+            const int64_t per_layer_f = (wm.dense_mib + (int64_t) (strata::core::session_bytes(g, o.max_context, K, 0, g.n_layers, session_with_rope) >> 20)) / std::max<int64_t>(g.n_layers, 1);
             auto base_room_of = [&](int i) {
                 return free_mib[(size_t) i] - sw::kContextMib - (i == 0 ? (int64_t) o.vram_reserve_mib : later_reserve) - sw::kStageLateAllocMib;
             };
@@ -5499,7 +5577,7 @@ int main(int argc, char** argv) {
         strata::program::split_walk::Model wm;
         wm.dense_mib = (int64_t) ((pool_bytes + (o.native_dense_gguf.empty() ? 0 : native_dense.weight_bytes())) >> 20);
         const int ns_w = (int) split_devs.size() + 1;
-        wm.session_mib = (int64_t) (strata::core::session_bytes(g, o.max_context, K, 0, (g.n_layers + ns_w - 1) / ns_w) >> 20);
+        wm.session_mib = (int64_t) (strata::core::session_bytes(g, o.max_context, K, 0, (g.n_layers + ns_w - 1) / ns_w, session_with_rope) >> 20);
         if (const strata::core::WeightRef* wo_w = wt.find("output.weight"); wo_w != nullptr && !o.native_head_gguf.empty())
             wm.head_mib = (int64_t) (((uint64_t) wo_w->ne1 * (uint64_t) (g.n_embd / 256) * 176ull) >> 20);   // Q5_K: 176 bytes per 256 values
         wm.drafter_mib = (!o.mtp.empty() || o.draft == "dflash2") ? mtp_drafter_mib : 0;
@@ -5958,7 +6036,7 @@ int main(int argc, char** argv) {
                                            : (int64_t) lay.max_blob;
             size_t fb = 0, tb = 0;
             cudaMemGetInfo(&fb, &tb);
-            const int64_t session = (int64_t) strata::core::session_bytes(g, o.max_context, K, 0, g.n_layers);
+            const int64_t session = (int64_t) strata::core::session_bytes(g, o.max_context, K, 0, g.n_layers, session_with_rope);
             const int64_t held_back = session + (((int64_t) o.vram_reserve_mib + mtp_drafter_mib + 96) << 20);   // + drafter/head, windows
             const int64_t room = (int64_t) fb - held_back;
             cudaDeviceProp dp{};
@@ -6470,7 +6548,7 @@ int main(int argc, char** argv) {
         std::vector<int64_t> cap((size_t) ns), used((size_t) ns);
         // what stage i has left for experts if it runs [lb, le): its room, minus its session and (a later stage) its weights
         auto stage_left = [&](int i, int64_t lb, int64_t le) -> int64_t {
-            return cap[(size_t) i] - (int64_t) strata::core::session_bytes(g, o.max_context, K, lb, le) -
+            return cap[(size_t) i] - (int64_t) strata::core::session_bytes(g, o.max_context, K, lb, le, session_with_rope) -
                    (i == 0 ? 0 : (int64_t) carve_bytes(lb, le));
         };
         std::vector<double> layer_ms((size_t) ns);
@@ -7240,13 +7318,18 @@ int main(int argc, char** argv) {
             strata::core::qsa_set_kv_elastic(on, iv != nullptr && std::atoll(iv) > 0 ? std::atoll(iv) : 16384);
             strata::core::ExpertCache::set_vmm(on);
         }
-        if (cudaMalloc(&sbuf, strata::core::session_bytes(g, o.max_context, K, 0, hi0)) != cudaSuccess) {
+        if (cudaMalloc(&sbuf, strata::core::session_bytes(g, o.max_context, K, 0, hi0, session_with_rope)) != cudaSuccess) {
             std::fprintf(stderr, "strata generate: session state allocation failed\n");
             return 1;
         }
-        if (strata::core::session_init(g, o.max_context, K, sbuf, ss, 0, hi0) == 0) {
+        if (strata::core::session_init(g, o.max_context, K, sbuf, ss, 0, hi0, session_with_rope) == 0) {
             std::fprintf(stderr, "strata generate: session_init failed\n");
             return 1;
+        }
+        if (!session_with_rope && ss.qsa_alloc > 0) {
+            const uint64_t bytes = (uint64_t) o.max_context * (g.n_rot / 2) * 2 * sizeof(float);
+            std::fprintf(stderr, "strata generate: QSA device angles, omitted %llu bytes of RoPE tables per session arena\n",
+                         (unsigned long long) bytes);
         }
         if (cold_q4 && (g.n_qsa_layers() == 0 || !ss.qsa_states[ss.qsa_primary()].host.cold.active())) {
             std::fprintf(stderr, "strata: requested cold Q4_64 did not activate; check context and residency limits\n");
@@ -7280,8 +7363,8 @@ int main(int argc, char** argv) {
         GpuStage& st = *stages[i];
         const strata::core::OnDevice on(st.dev);
         void* sbuf_s = nullptr;
-        if (cudaMalloc(&sbuf_s, strata::core::session_bytes(g, o.max_context, K, st.lb, st.le)) != cudaSuccess ||
-            strata::core::session_init(g, o.max_context, K, sbuf_s, st.ss, st.lb, st.le) == 0) {
+        if (cudaMalloc(&sbuf_s, strata::core::session_bytes(g, o.max_context, K, st.lb, st.le, session_with_rope)) != cudaSuccess ||
+            strata::core::session_init(g, o.max_context, K, sbuf_s, st.ss, st.lb, st.le, session_with_rope) == 0) {
             std::fprintf(stderr, "strata generate: layer split, CUDA%d: the session state failed\n", st.dev);
             return 1;
         }
@@ -7583,12 +7666,12 @@ int main(int argc, char** argv) {
             const int64_t lo = k == 0 ? 0 : stages[k - 1]->lb;
             const int64_t hi = k == 0 ? (multi_gpu ? split_at[0] : -1) : stages[k - 1]->le;
             const strata::core::OnDevice on_k(dev);
-            const uint64_t bytes = strata::core::session_bytes(g, o.max_context, K, lo, hi);
+            const uint64_t bytes = strata::core::session_bytes(g, o.max_context, K, lo, hi, session_with_rope);
             if (k == 0) bytes0 = bytes;
             for (int b = 0; b < fit; ++b) {
                 auto u = std::make_unique<strata::core::SessionState>();
                 void* buf = nullptr;
-                if (cudaMalloc(&buf, bytes) != cudaSuccess || strata::core::session_init(g, o.max_context, K, buf, *u, lo, hi) == 0) {
+                if (cudaMalloc(&buf, bytes) != cudaSuccess || strata::core::session_init(g, o.max_context, K, buf, *u, lo, hi, session_with_rope) == 0) {
                     cudaGetLastError();
                     if (buf != nullptr) cudaFree(buf);
                     size_t fb = 0, tb = 0;
@@ -9000,7 +9083,7 @@ int main(int argc, char** argv) {
             const int64_t need_b = (((int64_t) at_reserve + prefill_mib) << 20) + mtp_bind + pipe_first + min_slots * blob;
             const int64_t short_mib = std::max<int64_t>(1, (need_b - (int64_t) free_b + (1LL << 20) - 1) >> 20);
             const int64_t session_mib =
-                (int64_t) (strata::core::session_bytes(g, o.max_context, K, 0, g.n_layers) >> 20);
+                (int64_t) (strata::core::session_bytes(g, o.max_context, K, 0, g.n_layers, session_with_rope) >> 20);
             const std::string reserve_tip =
                 o.vram_reserve_given && o.vram_reserve_mib > kSmallReserveMib
                     ? ", a smaller --vram-reserve-mib (" + std::to_string(o.vram_reserve_mib) + " now; " +
@@ -21385,9 +21468,18 @@ int main(int argc, char** argv) {
             // the older checkpoint against 4 of 16 without it, #4677; it changes no emitted token, only which accepted rows the
             // session keeps); STRATA_SERVE_STOP_BOUND=0 turns it off
             const bool stop_bound = strata::core::serve_stop_bound_on(std::getenv("STRATA_SERVE_STOP_BOUND"));
+            const bool chain_wide = wide_lookup_chain_build(o) && native_pack && !multi_gpu && n_stages == 1 &&
+                use_mtp && !use_df2 && req_sp.greedy && !req_phase.enabled && !mtp.coupled() && stop_bound && fol == nullptr;
+            strata::spec::WideLookupChainUse wide_chain_use;
             // a window that finishes after the server's STOP is dropped whole (no commit, no tokens): the session ends at the rows the
             // client was sent.  Research switch, on by default; STRATA_SERVE_STOP_SKIP=0 turns it off (serve_stop_bound.hpp)
             const bool stop_skip = strata::core::serve_stop_skip_on(std::getenv("STRATA_SERVE_STOP_SKIP"));
+            const bool mtp_lookup_on = mtp_lookup_enabled() && native_pack && use_mtp && !use_df2 && !multi_gpu &&
+                n_stages == 1 && o.batch == 0 && o.pipeline_windows < 2 && o.suffix_draft > 0 && o.lookup_chain == 0 &&
+                !gated_proposal && !mtp.coupled() && req_sp.greedy && !req_phase.enabled && stop_bound &&
+                !spec_cost && mtp_cum_thresh <= 0.0 && req_spec_min_p <= 0.0 &&
+                !dc_learning && !dc_calib && !policy.learning() && fol == nullptr && df2_trace == nullptr && !trace_nopick;
+            strata::spec::MtpLookupHandoff mtp_lookup;
             int64_t chain_windows = 0, chain_drafts = 0, chain_ok = 0;   // --lookup-chain's own counts
             int64_t t2_rej[8] = {}, t2_hit[8] = {};   // STRATA_MTP_TOP2: rejections inside the MTP drafts by depth, runner-up hits
             int64_t dp_tested[8] = {}, dp_ok[8] = {};   // STRATA_SPEC_DEPTH=1: MTP drafts tested / accepted by depth
@@ -22348,7 +22440,14 @@ int main(int argc, char** argv) {
                     }
                 }
 #endif
-                if (gated_proposal) {
+                if (mtp_lookup.kv_only_rows() > 0) {
+                    T = mtp_lookup.kv_only_rows(); from_sfx = true; sfx_match = mtp_lookup.probe().match;
+                    if (o.lookup_max_t > 0) {
+                        const int t = graph_fits(T);
+                        if (t < 0) { std::printf("ERR %s\n", err.c_str()); return 1; }
+                        T = t;
+                    }
+                } else if (gated_proposal) {
                     const int room = (int) std::min<int64_t>(S, o.max_context - p);
                     source_policy.apply_costs(p);   // held round times whose draws are all committed now
                     if (!prepare_gated_window(proposal, generation, sfx, source_policy, o.suffix_draft > 0,
@@ -22375,8 +22474,9 @@ int main(int argc, char** argv) {
                     // a repeat of earlier context (prompt lookup) where the MTP's own first guess agrees: the policy takes it
                     // when its expected tokens per ms, from the measured acceptance and window costs, beat the MTP window's
                     if (o.suffix_draft > 0 && !first_window) {
-                        const int k = sfx.propose(look_room - 1, sbuf.data());
-                        sfx_match = sfx.last_match();
+                        const auto cached = mtp_lookup.probe();
+                        const int k = cached.count >= 0 ? cached.count : sfx.propose(look_room - 1, sbuf.data());
+                        sfx_match = cached.count >= 0 ? cached.match : sfx.last_match();
                         if (df2_trace != nullptr) {
                             tr_k = std::min(k, 16);
                             tr_match = sfx_match;
@@ -22429,13 +22529,17 @@ int main(int argc, char** argv) {
                 }
                 std::copy(dprob.begin(), dprob.begin() + (std::ptrdiff_t) std::min<size_t>(dprob.size(), 8), dwin_s.begin());
                 if (df2_trace != nullptr) std::copy(drafts.begin(), drafts.begin() + (std::ptrdiff_t) std::min<size_t>(drafts.size(), 8), tr_d.begin());
+                // Only an actually generated neural prefix may seed a wide
+                // continuation. Zero-filled slots are not proposals.
+                if (chain_wide && !first_window && !from_sfx)
+                    T = std::min(T, 1 + generation.generated);
                 // --lookup-chain: what followed an earlier occurrence of the context + the MTP's drafts, after them
                 int chain_n = 0, cm = 0;
                 if (o.lookup_chain > 0 && !first_window && !from_sfx && T < look_room) {
                     int csrc = -1;
                     const int nt = chain_tail(sfx, drafts.data(), T - 1, ctail);
                     chain_n = strata::spec::propose_from_sources(lookup_src, ctail.data(), nt, T - 1,
-                                                                 std::min(o.lookup_chain, look_room - T), o.lookup_chain_min,
+                                                                 strata::spec::lookup_chain_budget(o.lookup_chain, T, look_room, chain_wide && T > 1), o.lookup_chain_min,
                                                                  cbuf.data(), &cm, &csrc);
                     // the policy keeps the chained tokens that pay at this machine's measured window costs
                     if (chain_n > 0 && !chain_fixed) {
@@ -22716,6 +22820,7 @@ int main(int argc, char** argv) {
                     }) - 1;
                 if (req_phase.enabled && !merged)
                     a = req_phase.bound_accepted(a + 1, outv.data()) - 1;
+                if (mtp_lookup_on) mtp_lookup.observe(from_sfx, a + 1);
                 if (from_sfx) { ++sfx_windows; sfx_drafts += T - 1; sfx_ok += a; }
                 if (chain_n > 0) { ++chain_windows; chain_drafts += chain_n; chain_ok += std::max(0, a - (T_mtp - 1)); }
                 if (!from_sfx && !first_window)
@@ -22775,6 +22880,7 @@ int main(int argc, char** argv) {
                     draft_offered += T - 1;
                     draft_accepted += a;
                 }
+                wide_chain_use.record(T_mtp, chain_n, a + 1);
                 const bool initial_round = first_window;   // a single-row window: no proposal to learn from
                 first_window = false;
                 bool eos = false;
@@ -22821,9 +22927,28 @@ int main(int argc, char** argv) {
                 }
 #endif
                 const GatedDraftLimit draft_limit(mtp, gated_proposal, S_mtp, p + a + 1, o.max_context);
-                const bool drafted = !draft_on || eos || produced_n >= cap_now() ||
-                                     (req_df2 ? ((!merged && defer_df2(a)) || draft_df2(a)) : mtp.draft_long(T, outv.data(), p, a, drafts.data(), err, dprob.data(), (float) req_spec_min_p,
-                                                                               nullptr, gated_proposal ? &generation : nullptr));
+                const auto neural_draft = [&] {
+                    return req_df2 ? ((!merged && defer_df2(a)) || draft_df2(a))
+                         : mtp.draft_long(T, outv.data(), p, a, drafts.data(), err, dprob.data(), (float) req_spec_min_p,
+                                          nullptr, (gated_proposal || chain_wide) ? &generation : nullptr);
+                };
+                bool drafted = true;
+                if (draft_on && !eos && produced_n < cap_now()) {
+                    if (mtp_lookup_on && !stop_req.load()) {
+                        const int next_room = strata::spec::verify_room(S_look, p + a + 1, o.max_context);
+                        drafted = draft_or_lookup(mtp_lookup, S_mtp, next_room, next_room - 1,
+                                                 p, a + 1, sfx, policy, sbuf.data(), mtp, ver.final_R_all(), outv.data(),
+                                                 dprob, err, neural_draft);
+                    } else {
+                        drafted = neural_draft();
+                    }
+                } else if (mtp_lookup.requires_final_upkeep(o.prompt_cache > 0 && req_ckpt) ||
+                           wide_chain_use.requires_final_upkeep(o.prompt_cache > 0 && req_ckpt)) {
+                    // Reusable serial GEN at EOS/length: the last verified
+                    // prefix remains part of the next request's MTP context.
+                    // The pending output is used for its embedding only.
+                    drafted = mtp.lookup_context(ver.final_R_all(), outv.data(), a + 1, p, nullptr, 0, err);
+                }
                 {
                     const Clock::time_point tw3 = Clock::now();
                     auto msd = [](Clock::time_point a0, Clock::time_point b0) { return std::chrono::duration<double, std::milli>(b0 - a0).count(); };
@@ -22902,6 +23027,9 @@ int main(int argc, char** argv) {
                 x = outv[(size_t) a];
                 p += a + 1;
             }
+            report_wide_lookup_chain(wide_chain_use);
+            if (mtp_lookup_on)
+                std::fprintf(stderr, "strata MTP lookup: %lld neural rounds bypassed (serve)\n", (long long) mtp_lookup.bypasses());
             // GEN hold=N:ID reached (ID not emitted): the server wraps up the thinking or asks for more
             // (a --batch admission is a GEN of one token whose hold may be that one token: the slot must not start then)
             if (hold_on && std::strcmp(finish, "length") == 0 && produced_n >= req_hold_n && (produced_n < max_new || admit_slot >= 0)) finish = "hold";
@@ -24589,6 +24717,15 @@ int main(int argc, char** argv) {
         int32_t dfr_anchor = 0;
         const bool wait_commit_first = env_is_set("STRATA_DF2_WAITCOMMIT");   // measurement: no overlap with the async commit
 #endif
+        const bool chain_wide = wide_lookup_chain_build(o) && native_pack && !multi_gpu &&
+            use_mtp && !spec_uses_df2 && sp.greedy && !cli_phase.enabled && !mtp.coupled() &&
+            o.spec_corrupt <= 0 && t_cycle.empty() && follow.empty();
+        strata::spec::WideLookupChainUse wide_chain_use;
+        const bool mtp_lookup_on = mtp_lookup_enabled() && native_pack && use_mtp && !multi_gpu &&
+            o.batch == 0 && o.pipeline_windows < 2 && !spec_uses_df2 && o.suffix_draft > 0 && o.lookup_chain == 0 &&
+            !gated_proposal && !mtp.coupled() && sp.greedy && !cli_phase.enabled && follow.empty() && o.spec_corrupt <= 0 &&
+            !spec_cost && mtp_cum_thresh <= 0.0 && o.spec_min_p <= 0.0 && t_cycle.empty();
+        strata::spec::MtpLookupHandoff mtp_lookup;
         const bool cli_chain_fixed = env_is_set("STRATA_LOOKUP_CHAIN_FIXED");
         const char* const cli_dump_first_logits = std::getenv("STRATA_DUMP_FIRST_LOGITS");
         // the next round's drafts after a commit: the MTP chain, or the DFlash2 block from the committed rows' taps
@@ -24634,7 +24771,7 @@ int main(int argc, char** argv) {
             }
 #endif
             return mtp.draft_long(T_, outv.data(), p, a_, drafts.data(), err, dprob.data(), (float) o.spec_min_p,
-                                  nullptr, gated_proposal ? &generation : nullptr);
+                                  nullptr, (gated_proposal || chain_wide) ? &generation : nullptr);
         };
         int win_cap = o.spec;   // the widest window the VRAM allows (lowered on an out-of-memory capture, see below)
 #if defined(STRATA_USE_HIP) && defined(__linux__)
@@ -24685,7 +24822,10 @@ int main(int argc, char** argv) {
             policy.set_context(p);
             bool from_sfx = false;
             int sfx_match = 0;
-            if (gated_proposal) {
+            if (mtp_lookup.kv_only_rows() > 0) {
+                T = mtp_lookup.kv_only_rows(); from_sfx = true; sfx_match = mtp_lookup.probe().match;
+                std::fill(dwin.begin(), dwin.end(), 0.0f);
+            } else if (gated_proposal) {
                 source_policy.apply_costs(p);   // held round times whose draws are all committed now
                 if (!prepare_gated_window(proposal, generation, sfx, source_policy, o.suffix_draft > 0, first_window,
                                           (int) std::min<int64_t>(win_cap, o.max_context - p), S_mtp, (int) ver.vocab(),
@@ -24711,8 +24851,9 @@ int main(int argc, char** argv) {
             std::copy(dprob.begin(), dprob.begin() + (std::ptrdiff_t) o.spec, dwin.begin());
             if (!t_cycle.empty() && !first_window) T = t_cycle[(size_t) (rounds % (int64_t) t_cycle.size())];
             if (o.suffix_draft > 0 && !first_window) {
-                const int k = sfx.propose(o.spec - 1, sbuf.data());
-                sfx_match = sfx.last_match();
+                const auto cached = mtp_lookup.probe();
+                const int k = cached.count >= 0 ? cached.count : sfx.propose(o.spec - 1, sbuf.data());
+                sfx_match = cached.count >= 0 ? cached.match : sfx.last_match();
                 // a probabilistic window must not condition the source on the draw: the policy copy fixed at the start chooses, and the
                 // lookup is taken without asking whether the MTP's first guess agrees
                 const bool probabilistic = use_mtp && !spec_uses_df2 && mtp.prob();   // DFlash2's candidates are not draws from the MTP's q
@@ -24732,13 +24873,15 @@ int main(int argc, char** argv) {
             // full window can overrun)
             const int room = strata::spec::verify_room(win_cap, p, o.max_context);
             T = std::min(T, room);
+            if (chain_wide && !first_window && !from_sfx)
+                T = std::min(T, 1 + generation.generated);
             // --lookup-chain: what followed an earlier occurrence of the context + the MTP's drafts, after them
             int chain_n = 0, cm = 0;
             if (o.lookup_chain > 0 && draft_on && !first_window && !from_sfx && T < room) {
                 int csrc = -1;
                 const int nt = chain_tail(sfx, drafts.data(), T - 1, ctail);
                 chain_n = strata::spec::propose_from_sources(lookup_src, ctail.data(), nt, T - 1,
-                                                             std::min(o.lookup_chain, room - T), o.lookup_chain_min,
+                                                             strata::spec::lookup_chain_budget(o.lookup_chain, T, room, chain_wide && T > 1), o.lookup_chain_min,
                                                              cbuf.data(), &cm, &csrc);
                 if (chain_n > 0 && !cli_chain_fixed) {
                     double p_mtp = 1.0;
@@ -24851,6 +24994,14 @@ int main(int argc, char** argv) {
             while (a < T - 1 && window[(size_t) a + 1] == outv[(size_t) a]) ++a;
             if (cli_phase.enabled)
                 a = cli_phase.bound_accepted(a + 1, outv.data()) - 1;
+            if (mtp_lookup_on || (chain_wide && chain_n > 0)) {
+                // As in serial serving: accepted rows beyond a terminal
+                // output are not part of the committed session.
+                a = strata::core::serve_stop_bound(a + 1, max_new - (int64_t) produced.size(), outv.data(), [&](int32_t t) {
+                    return o.stop_eos && std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) t) != o.eos_ids.end();
+                }) - 1;
+            }
+            if (mtp_lookup_on) mtp_lookup.observe(from_sfx, a + 1);
             const bool initial_round = first_window;   // a single-row window: no proposal to learn from
             if (first_window) {
                 first_window = false;
@@ -24887,6 +25038,7 @@ int main(int argc, char** argv) {
             drafts_total += T - 1;
             drafts_ok += a;
             ++accepted_hist[(size_t) a];
+            wide_chain_use.record(T_mtp, chain_n, a + 1);
             if (from_sfx) { ++sfx_windows; sfx_drafts += T - 1; sfx_ok += a; }
             if (chain_n > 0) { ++chain_windows; chain_drafts += chain_n; chain_ok += std::max(0, a - (T_mtp - 1)); }
             bool eos = false;
@@ -24914,7 +25066,12 @@ int main(int argc, char** argv) {
             }
             generation = {};
             const GatedDraftLimit draft_limit(mtp, gated_proposal, S_mtp, p + a + 1, o.max_context);
-            const bool drafted = !draft_on || (int64_t) produced.size() >= max_new || draft_next(T, a);
+            const bool drafted = !draft_on || (int64_t) produced.size() >= max_new ||
+                (mtp_lookup_on
+                    ? draft_or_lookup(mtp_lookup, S_mtp, strata::spec::verify_room(win_cap, p + a + 1, o.max_context),
+                                      o.spec - 1, p, a + 1, sfx, policy, sbuf.data(), mtp, ver.final_R_all(), outv.data(), dprob, err,
+                                      [&] { return draft_next(T, a); })
+                    : draft_next(T, a));
             if (adapt_thr.joinable()) adapt_thr.join();
             if (!adapt_ok) return 1;
             if (!drafted) {
@@ -24957,6 +25114,9 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata generate: %s\n", err.c_str());
             return 1;
         }
+        report_wide_lookup_chain(wide_chain_use);
+        if (mtp_lookup_on)
+            std::fprintf(stderr, "strata MTP lookup: %lld neural rounds bypassed (generate)\n", (long long) mtp_lookup.bypasses());
         hashes.close();
         spec_trace.close();
         std::printf("%-24s %lld rounds of %d, drafts accepted %lld of %lld (%.3f), %.2f tokens per round\n",

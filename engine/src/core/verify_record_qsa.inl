@@ -16,6 +16,10 @@
                     }
                 }
                 const QsaState& st = ss.qsa_states[qi];
+                if (!nat_rope && (!st.cos_tab || !st.sin_tab)) {
+                    err = "verify: legacy RoPE needs a session angle table";
+                    return false;
+                }
                 const WeightRef *wik = need(v, "indexer.k_proj.weight", err), *wq = need(v, "attn_q.weight", err),
                                 *wk = need(v, "attn_k.weight", err), *wv = need(v, "attn_v.weight", err),
                                 *wo = need(v, "attn_output.weight", err), *wiq = need(v, "indexer.q_proj.weight", err),

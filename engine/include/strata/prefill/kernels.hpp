@@ -170,9 +170,16 @@ void gate_attn(const float* attn, const float* q_full, uint16_t* out16, int64_t 
 void kv_append(const float* K, const float* V, int64_t T, int64_t pos0, const int32_t* page_table, int64_t page_size,
                uint16_t* k_pool, uint16_t* v_pool, int8_t* k_q, int8_t* v_q, uint16_t* k_scale, uint16_t* v_scale,
                void* stream, const strata::kernels::KvHostPools* host = nullptr,
-               const strata::kernels::KvHostPools* stage = nullptr);
+               const strata::kernels::KvHostPools* stage = nullptr, int64_t stage_page0 = 0);
 
 #if defined(STRATA_USE_HIP)
+/// Paged prefill: preserve both partial boundary pages; only fully new pages go through
+/// the chunk-local DMA buffer. The caller owns at least floor(T/page_size) scratch pages.
+/// Returns false without launching if this layout has no supported bulk append.
+bool kv_append_paged_dma(const float* K, const float* V, int64_t T, int64_t pos0,
+                         const int32_t* page_table, const strata::kernels::KvHostPools& cache,
+                         const strata::kernels::KvHostPools& host, const strata::kernels::KvHostPools& stage, const strata::kernels::QsaShapes& s, void* stream);
+
 /// n elements (whole 34-byte GGUF Q8_0 blocks) to act16, optional BF16 residual and optional
 /// saturated FP16 native key in one enqueue. Outputs must be disjoint, 8-byte aligned and separate
 /// from raw. No synchronization. Failure is terminal for the subbatch, not a request to re-enqueue.

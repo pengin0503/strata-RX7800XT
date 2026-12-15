@@ -176,10 +176,6 @@ bool same_scaling(const RopeScaling& a, const RopeScaling& b) {
            a.orig_ctx == b.orig_ctx && a.ext_factor == b.ext_factor && a.attn_factor == b.attn_factor &&
            a.beta_fast == b.beta_fast && a.beta_slow == b.beta_slow;
 }
-bool rope_table_enabled() {
-    const char* e = std::getenv("STRATA_ROPE_TABLE");
-    return e != nullptr && e[0] == '1';
-}
 struct RopeLaunchCtx { float theta_scale; RopeKernelArgs k; RopeTab rt; const int32_t* mtab; cudaStream_t st; };
 RopeLaunchCtx make_rope_ctx(const RopeScaling& scaling, int n_rot, void* stream) {
     return {powf((float) scaling.freq_base, -2.0f / n_rot), scaling.kernel_args(n_rot),
@@ -197,7 +193,7 @@ void rope_table_release(const float* cos_tab) {
         if (cos_tab != nullptr && r.tab.cos == cos_tab) r = RopeReg{};
 }
 RopeTab rope_table_for(const RopeScaling& scaling) {
-    if (!rope_table_enabled()) return {};
+    if (!rope_table_requested(std::getenv("STRATA_ROPE_TABLE"))) return {};
     const RopeReg& r = rope_tab[mrope_dev()];
     return r.tab.cos != nullptr && same_scaling(r.scaling, scaling) ? r.tab : RopeTab{};
 }

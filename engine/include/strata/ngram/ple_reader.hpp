@@ -41,6 +41,8 @@ struct ReaderStats {
     double keepalive_us_max = 0;  ///< the slowest of them
     std::vector<float> read_us;   ///< last <= 65,536 read latencies, for percentiles
     uint64_t retired_page_hits = 0; ///< row-cache misses served by completed I/O slots (not included in cache_hits)
+    uint64_t compact_plans = 0;  ///< cold/mixed prompt tickets planned with compact keys
+    uint64_t lookahead_hits = 0; ///< rows supplied from the previous prompt chunk, not row-cache hits
     double percentile(double q) const;
 };
 
@@ -74,7 +76,12 @@ public:
 
     /// Start fetching `n` rows; row i's raw bytes land at `out_raw + row_bytes * i`. `out_raw` must stay valid
     /// until `collect` returns. Out-of-range rows produce zero bytes (the mmap path's behaviour).
-    Ticket issue(const uint32_t* rows, size_t n, uint8_t* out_raw);
+    // Optional bounded lookahead: these IDs are read only during issue().
+    // It can copy rows already present in current demand reads, never submit
+    // speculative I/O. Only the next chunk in the same run should set
+    // accept_hint. No pointer other than out_raw is retained.
+    Ticket issue(const uint32_t* rows, size_t n, uint8_t* out_raw,
+                 const uint32_t* next_rows = nullptr, size_t next_n = 0, bool accept_hint = false);
 
     /// Block until every row of the ticket is in `out_raw`. Returns false on an I/O error (message in `err`).
     bool collect(Ticket t, std::string& err);

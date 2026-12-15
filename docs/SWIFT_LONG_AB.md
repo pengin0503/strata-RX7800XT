@@ -39,6 +39,103 @@ matches a separate synchronized ROCm capture against this completed suite.
 It also describes the independent scorer parity check and two-build test.
 Never mix profiler timings into this suite.
 
+### Rebaseline plain vs speculative decode and fresh 8K prefill
+
+Use the same executable and artifacts for both sides. This is a controlled
+decode-mode contrast, not a before/after optimization result. Use an
+independent, pretokenized prompt of exactly 8,192 IDs for the fresh-input
+case; it must allow at least 256 generated tokens without EOS.
+
+```bash
+args=("${common[@]}" --binary "$PWD/build-swift-gfx1101/strata"
+      --plain-vs-spec --prefill-8k "$swift/new-input-8192.ids"
+      --expert-cache-slots "$MATCHED_SWIFT_SLOTS" --out results/swift-dispatch)
+python3 tools/bench_swift_long.py "${args[@]}" --dry-run > swift-dispatch-plan.json
+python3 tools/bench_swift_long.py "${args[@]}" --require-plan swift-dispatch-plan.json
+```
+
+Set `MATCHED_SWIFT_SLOTS` to the total slots both modes can actually fit,
+a multiple of 40 for this layout. The suite never auto-reduces the request.
+Both sides use the same verified expert ranking, fixed per-layer allocation,
+RAM complement, INT8 KV and Q8_0 direct PLE; adaptive exchanges and prompt
+borrowing from the expert cache are disabled to match placement. This is
+not the automatic-cache stock preset. If exact placement is unavailable
+under the common budget, do not compare unmatched results. The runner
+requires actual expert-cache capacity, full profile fill, resident RAM
+amount and lock mode, a single gfx1101 RX 7800 XT engine banner and matching
+prefill chunk counts. It does not infer achieved residency from the flags.
+
+- A does **not** issue `--spec 1` (unsupported for native IQ), run a fake
+  oracle draft or merely reject draft output. It uses
+  `--spec 5 --mtp-max-t 1 --suffix-draft 0 --lookup-max-t 0` without loading
+  any draft assets. The verifier capacity is five, but every performed
+  window must contain exactly one row. Runtime totals must show zero
+  drafts offered and accepted, and one round per emitted ID; traced
+  launches check every row.
+- B uses `--spec 3 --suffix-draft 3 --lookup-max-t 0` (effective capacity
+  five), the same target weights and normal greedy target verification.
+  Every timed B sample must show real MTP offers after subtracting suffix
+  offers. Per-run totals and the accepted-length histogram distinguish
+  looked-at drafts, accepted drafts and actually emitted tokens. The
+  final accepted burst can be cropped at the requested output length.
+  Traced runs cross-check the histogram and suffix counts and report
+  conditional acceptance per draft depth, with no rate for untested depths.
+- The 8K case uses a fresh process, no prompt/session cache, and exactly
+  8,192 input IDs. The prefill-only metric times 8,191 conditioning
+  positions. Separately report `prompt_through_first_token_tok_s` =
+  8,192 / TTFT in seconds, including the final position/first-token head
+  and startup work inside the engine's TTFT interval. Neither counts
+  tokens read from a reused prefix. Filesystem cache is **not** flushed.
+- This mode adds one untraced 8K-input case to the two short and four
+  long measurements below. Default: **56** engine launches, eight
+  committed logit positions per quality pair, full greedy-ID equality
+  elsewhere. Traced bins remain diagnostic rather than throughput gates.
+  All input bytes, including PLE and MTP, are hashed outside timing.
+
+This mode is fail-closed for the listed engine diagnostics but they are
+engine-reported, not independent hardware attestation. Record actual ROCm,
+power/clocks, memory and build provenance externally. Quality parity is not
+held-out intelligence, Needle, or evidence for intentional weight changes.
+Evaluate those separately against fixed references under the architecture
+protocol. No 1M run, 24h stability or first-objective achievement is claimed.
+
+#### Exercise the context ceiling, not merely the arena cap
+
+Without `--long-at-cap`, changing `--max-context` allocates a larger
+context budget but **does not increase** the normal 32,768-token input.
+To exercise the actual 1M boundary, use `--plain-vs-spec --long-at-cap`
+and replace the length/path arguments in `args`. Use a new output directory:
+
+```bash
+# Keep the other common and matched-dispatch arguments as above,
+# but REPLACE --long, --max-context and --out; don't repeat flags.
+--long /data/prompts/1m-minus-8k.ids --max-context 1048576 \
+--long-at-cap --long-max-new 8192 --out results/swift-context-1m
+```
+
+The runner requires **1,040,384 untrimmed input IDs + 8,192 actual committed
+output IDs** in the 1M case. The companion shorter continuation uses that
+same prompt and exactly 2,048 output IDs. Both budgets have a separate
+untraced and traced comparison. Optionally test 32,768 or 131,072 output
+IDs with an accordingly shorter input (1,015,808 or 917,504 IDs). The
+8K/32K/128K budget choices do not infer missing higher-budget cases.
+Prepare long documents with content appropriate to the workload; the
+harness will not pad, recycle cached prefixes, or validate accuracy from
+the token count. Keep full output parity and the existing short KLD and
+spill gates. Prefer a tmpfs or appropriate scratch output directory if
+retaining repeated full prompt/output text and traces is expensive.
+
+The actual trunk must identify qwen4exp and declare at least the requested
+`qwen4exp.context_length`. An active GGUF or runtime RoPE extension, or
+an original context shorter than the target, blocks the native-context
+claim. The measured report adds exact observed input/output counts; the
+dry-run report only validates the plan and metadata. Exact length and
+matching greedy tokens do not establish 1M retrieval or reasoning
+quality, stability, throughput, or whether that context fits the stock
+memory budget. This mode only tests the same resident INT8 KV route;
+it cannot silently fall back to streaming/cold KV. Native timing runs
+may exceed the existing 30-minute per-process timeout on slower paths.
+
 ### Comparing two revisions instead of two settings
 
 Build the two native `q4_lite` executables separately using matching CMake

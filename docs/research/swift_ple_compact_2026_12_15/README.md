@@ -1,0 +1,186 @@
+# Compact direct PLE prompt plan
+
+Status: opt-in host experiment, not native RX 7800 XT performance evidence.
+Baseline: ab3bbb6 (same GPU and PLE model/layout in both arms). Q8_0 weights and
+every row's output offset stay unchanged. Direct I/O only; RAM/CP2, decode-size
+tickets and the existing GPU image/transfer options are unaffected.
+
+## What the path removes
+
+The old large plan indexed each start page, attached a heap-backed array of
+uses to every repeated page, sorted the ~72-byte jobs (or their indices), and
+moved/combined them for the pair-pages arm. The new path builds one flat fan-out:
+8-byte (row, original output row) keys, sorted by row with four byte passes and
+constant digits skipped. Each ordered DirectFile request carries bounds into
+that key array. Completion scatters directly from the same 4/8 KiB slot into
+the caller's original positions. A full-row short-read check uses the highest
+referenced byte before publishing any of its rows. If a straddling row already
+needs both pages, reuse its tail page for other rows that fit; do not read a
+third page or an unrequested gap. Explicit pairing can still combine two
+required 4 KiB pages. The stronger existing pair-pages control already covers
+that tail reuse, so do not double-count it as extra I/O savings against pairing.
+
+Enable STRATA_PLE_COMPACT_PLAN=1. Range: 4,096–1,048,576 requested **rows** per
+ticket (256–65,536 Swift tokens). A second uncollected compact ticket falls back
+to the old planner rather than borrow mutable state. Above the ceiling it also
+falls back; 1M total tokens were exercised as 32 chunks, not a gigantic ticket.
+All cache hits and out-of-range zero rows can avoid the plan entirely. The two
+key arrays' requested capacity is bounded by 16 MiB per reader on the tested
+libstdc++ build (2 MiB at 8K and 8 MiB at 32K when all rows miss, if initialized
+from empty). This is in addition to the queue, not a total memory cap. The I/O
+slab, row cache, queue depth, GPU memory and file contents are unchanged. No
+spill/temp artifact in engine runtime. Old overlapping-ticket fallback may
+retain its own planner arrays; measure process RSS before adoption.
+
+## Reproduce without an RX 7800 XT
+
+From repo root; GCC/Linux. Use an isolated scratch directory/bin paths.
+The real direct probe **requires /tmp on tmpfs**, writes only sentinel rows,
+and unlinks its 20.27 GiB *logical-length* sparse file. Do not point it at an SSD
+or time its results as NVMe. No root, cache eviction for the host, or model
+download is required.
+
+    SRC=docs/research/swift_ple_compact_2026_12_15
+    g++ -std=c++17 -O3 -pthread -Wall -Wextra -Werror -Iengine/include \
+        "$SRC/plan_probe.cpp" engine/src/ngram/ple_reader.cpp \
+        -Wl,--wrap=_Znwm -o /tmp/ple-plan-probe
+    /tmp/ple-plan-probe > ple-plan.csv
+    g++ -std=c++17 -O3 -pthread -Wall -Wextra -Werror -Iengine/include \
+        "$SRC/direct_probe.cpp" engine/src/ngram/ple_reader.cpp \
+        engine/src/platform/direct_file.cpp -o /tmp/ple-direct-probe
+    /tmp/ple-direct-probe
+
+The first probe uses a mock DirectFile with constant-time requests, a fixed
+completions array and zero-filled read slots. CPU wall time, allocator traffic
+(sum of bytes requested from scalar operator new, not peak RSS), and I/O
+*request counts* only. Geometry: 16 × 136 bytes/token, 160,001,536 rows, 192-byte
+file offset, depth 256, 1,048,576 cache rows, synthetic inputs. Cold = a newly
+opened reader, not a cache drop. Patterns: uniform, repeated 2,185-token-sized
+motif mixed with unique tails, 1,024 reusable rows, and near-clustered. Order:
+0/1/2/3/3/2/1/0 (bit 0 pair-pages, bit 1 compact; index sort on both). The
+second probe uses native Linux DirectFile with POSIX pread of **all** rows as
+oracle, unaligned file offset, random/repeated rows, nonzero sentinels on
+2/4 GiB boundaries and a short EOF page. It repeats the same 8/32K queries
+twice per fresh reader, separate worker/caller modes, ABBA.
+
+On a pinned Dot cloud Intel 8370C vCPU, comparisons against the strong
+**indexed + pair-pages** arm (issue medians, two runs per arm):
+
+| Tokens / cache / pattern | Old → compact issue (ms) | Reads both arms |
+|---|---:|---:|
+| 8K cold / uniform | 47.28 → 18.62 | 126,436 |
+| 8K cold / repeated + random | 25.38 → 5.39 | 58,969 |
+| 8K mixed next / repeated + random | 18.22 → 13.67 | 24,782 |
+| 8K warm / reusable | 3.18 → 3.34 | 0 |
+| 32K cold / uniform | 249.87 → 52.93 | 457,606 |
+| 32K cold / clustered | 116.20 → 14.77 | 38,802 |
+| 32K mixed next / uniform | 149.80 → 32.26 | 456,116 |
+| 32K warm / reusable | 22.11 → 17.26 | 0 |
+| 1M, later 32K chunks / uniform | 149.31 → 39.06 | 455,058 median |
+| 1M, later 32K chunks / repeated + random | 83.65 → 32.20 | 97,348 median |
+
+The 1M entries summarize 62 later chunk samples per arm from two complete
+1M sequences (the first 32K chunk is excluded). This tests planner memory
+reuse, not GPU context support. The native DirectFile probe bit-matched every
+row in all 32 runs (including warm and worker), with equal read counts and byte
+volumes between paired arms. Cold worker issue medians 70.20 → 23.68 ms at 8K
+and 290.83 → 90.18 ms at 32K are local tmpfs measurements, not target-machine
+predictions.
+
+8K cold uniform: allocation count 4,676 → 39; requested bytes 40,108,924 →
+22,533,116. All fully warm probe arms recorded no compact plan; differences
+there are timing variation, not gains. With **pair-pages OFF**, exact free
+tail reuse lowered 8K uniform 129,439 → 129,333 reads and 546,615,296 →
+546,181,120 requested bytes; 32K 499,275 → 497,807 reads and 2,111,590,400 →
+2,105,577,472 bytes. A no-pair cold trial can ask for somewhat more cumulative
+allocator bytes despite many fewer allocs. Exact IDs/data parity is verified
+separately, not concluded from mock timings. Sanitized hardware-free tests
+cover reverse completions, still-outstanding old/new tickets, zero rows,
+short/failed reads, short submits, the over-budget fallback and completed-page
+reuse. No GPU math, effective SSD latency, TTFT or model quality metric is
+measured here.
+
+## Target-hardware gate (not yet satisfied)
+
+Use the **same** Swift model, native binary, Q8_0 sidecar, Direct I/O, 16/32K
+chunk settings, PLE cache, warm/cold procedure and CPU/GPU clocks. Keep
+STRATA_PLE_PAIR_PAGES=1 and STRATA_PLE_INDEXED_JOB_ORDER=1 in *both* arms to
+isolate the flat plan; toggle only STRATA_PLE_COMPACT_PLAN=0/1. Verify that
+the actual engine logs a positive “compact plans=” counter for B long inputs,
+and no activation on short decode windows. Keep the Q8 image/transfer flags
+identical. The existing Swift runner strips inherited STRATA_* flags, so a
+manual environment prefix must go on the native process, not around a runner
+that does not expose this arm. Follow the repository architecture experiment
+protocol; capture startup separately from new-prompt prefill, TTFT, 24h and
+short/long decode (JA / code), actual reads and bytes, p95/p99, RSS, and NVMe
+statistics. Use alternating runs and exact generated IDs/logits plus the
+required quality/no-swap/no-unintended-spill gates. Benchmark warm buffers as
+well as new prompts; a fully cached batch cannot gain from this planner.
+
+For the sole 12,000 tok/s ordinary-8K target, the synthetic cold-uniform 8K
+strong arm still requests 126,436 I/Os / 546.2 MB over the entire prompt.
+Even with every millisecond of its 0.683 s budget available for I/O that is
+about 185,000 IOPS / 800 MB/s. That is an explicit workload calculation, not
+this SSD's capabilities or an extrapolation from historical 97k rows/s;
+dispatch/computation/TTFT still require physical evidence. Cold uniform
+speed cannot be doubled just by reorganizing already-deduplicated pages.
+
+## Separate read-only experiment: same-prompt chunk lookahead
+
+Set STRATA_PLE_LOOKAHEAD=1 only for this comparison. Keep the compact
+planner, pair-pages, indexed order and the packed Q8 prefill transfer on in
+both arms. Native integration requires Direct, packed Q8_0, the existing
+copy-stream/buffer admission, a current chunk of at least 16,384 tokens
+and a next chunk of at least 4,096 tokens; streamed generic gather and
+short/decode paths do not qualify. Chunk boundaries use the same scheduler as
+the foreground gather. The producer precomputes only the next CPU key array
+in the spare index slot, not the next host/DMA output buffer. The recipient
+must explicitly accept the hint in the **same** prompt. An intervening ticket,
+error, changed prompt or close drops readiness; changed/missing row IDs cannot
+substitute another row's bytes.
+
+An exact bitmap of this chunk's demanded pages filters the next chunk's
+rows. High cache-hit cases, page density below 5%, more than 8,388,608 table
+pages and fewer than 4,096 distinct candidate rows skip staging. When planning
+continuous extents, only rows wholly contained in a *real demand read* are
+selected; optional tail short reads are discarded, not confused with demand
+failures. No read for a candidate is ever queued. Already cached/currently
+demanded rows are not duplicated into lookahead when using the normal row
+cache. A separate one-shot store, capped at 8 MiB of raw bytes plus an at-most
+1 MiB bitmap and bounded key/validity arrays, does not displace the main CLOCK
+cache's payload. An allocation failure in optional staging drops the hint
+before queuing any of the foreground work. Queue jobs reuse the same-size
+inline metadata (x86-64); no additional I/O or device buffer. Successful
+issued row hits are reported separately as “lookahead rows=N”.
+
+Use each probe's --lookahead option with the commands above. The mock uses
+eight distinct 32K chunks, ABBA (arm 3 compact-only, arm 7 lookahead), strong
+CLOCK/pair baseline retained. The native probe tests two distinct 32K chunks
+on tmpfs (first as before, second independent random IDs including hits);
+both arms are checked against POSIX pread on all demand rows, both modes,
+including for complete cancellation/replacement/reset in hardware-free
+failure fixtures. This does not implement a speculative SSD queue.
+
+- **Uniform**, later 32K chunks, 14 samples/arm in the final mock: 455,226 →
+  420,091 reads (−7.72%), 2,092,650,496 → 1,923,309,568 bytes (−8.10%),
+  43,435 hinted logical rows median. First chunk read counts unchanged.
+  CPU issue medians 40.41 → 61.70 ms later; first 84.52 → 98.47 ms. Overhead
+  is real work, not an effective NVMe timing; same-model TTFT and total time
+  still have to win. At fixed profiling counters, avoid assuming that all
+  the saved I/O time lies on the exposed path.
+- **Mixed repeats**, **fully warm**, and the **narrow clustered** input did
+  not activate under the measured density/warm gates. Later read counts
+  97,181, zero, and 36,401 respectively were unchanged. These are negative
+  controls, not evidence of gains on ordinary held-out prompts.
+- Native Linux DirectFile fixture (tmpfs, no physical SSD): uniform second
+  chunk 456,529 → 417,895 reads, 2,099,613,696 → 1,913,118,720 bytes and
+  47,886 hinted rows, exact bytes in both modes. The current chunk's demand
+  never adds requests. Native GPU wrapper compiles to a host object with
+  official ROCm 7.1 headers; no GPU launch, target throughput or quality
+  improvement is claimed.
+
+Because both experiments are off by default, absence of a “lookahead rows”
+marker is a non-reached candidate, not a successful speed comparison. The
+real machine's 8K and warm repeats remain controls and must not regress.
+For the longer cases record density, reachability, TTFT, full prompt time,
+peak host RAM and actual physical NVMe counters before considering adoption.

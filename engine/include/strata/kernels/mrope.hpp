@@ -37,6 +37,9 @@ struct RopeTab {
     const float* sin = nullptr;
     int max_pos = 0;
 };
+/// Keep the arena policy and native dispatch's environment interpretation identical.
+constexpr bool rope_table_requested(const char* value) noexcept { return value != nullptr && value[0] == '1'; }
+
 /// Registers the table the session just built with `scaling` (the latest one of the device wins).
 void rope_table_set(const float* cos_tab, const float* sin_tab, int max_pos, const RopeScaling& scaling);
 /// Forgets the table `cos_tab` (on every device) - before the memory that holds it is freed (session_release).

@@ -72,6 +72,9 @@ namespace {
 constexpr size_t LATENCY_RING = 65536;
 constexpr uint32_t WAYS = 8;
 constexpr uint32_t EMPTY = 0xFFFFFFFFu;
+constexpr uint32_t COMPACT_MAX_ROWS = 1u << 20;
+constexpr size_t LOOKAHEAD_BYTES = 8u << 20;
+constexpr size_t LOOKAHEAD_MIN_HITS = 4096;
 
 inline bool env_flag_eq1(const char* name) noexcept {
     const char* v = std::getenv(name);
@@ -383,14 +386,14 @@ struct RowCache {
         }
         return mask;
     }
-    const uint8_t* find(uint32_t row) const {
+    const uint8_t* find(uint32_t row, bool touch = true) const {
         if (sets == 0 || row == EMPTY) return nullptr;
         const size_t s = set_index(row);
         const size_t base = s * WAYS;
         const uint32_t hit_mask = match_mask_8(&keys[base], row);
         if (hit_mask != 0u) {
             const uint32_t w = ctz32(hit_mask);
-            ref_bits[s] |= static_cast<uint8_t>(1u << w);
+            if (touch) ref_bits[s] |= static_cast<uint8_t>(1u << w);
             return &data[(base + w) * rb];
         }
         return nullptr;
@@ -444,10 +447,15 @@ struct Job {
     uint64_t offset = 0;   // aligned file offset
     uint32_t length = 0;   // PAGE or 2 * PAGE (a straddling row or a requested pair)
     uint32_t ticket = 0;
-    Use inline_use{};      // fast path for 1-row-per-page reads (zero heap alloc)
+    struct CompactRanges { uint32_t first, end, hint_first, hint_end; };
+    union {
+        Use inline_use{};          // one-row-per-page fast path (zero heap allocation)
+        CompactRanges ranges;      // flat arrays owned by the compact ticket
+    };
     std::vector<Use> extra_uses;
     double issued_us = 0;
     bool has_inline_use = false;
+    bool compact = false;
     bool keepalive = false;// no rows and no ticket: it only keeps the SSD awake (`set_keepalive`)
 
     void reserve_uses(size_t count) {
@@ -602,6 +610,15 @@ struct PleReader::Impl {
     std::vector<Job> scratch_jobs;        // reusable batch job buffer (zero-alloc steady state)
     std::vector<PleJobOrderEntry> scratch_order;
     bool indexed_job_order = false;
+    bool compact_plan = false;
+    uint32_t compact_ticket = 0;
+    uint8_t* compact_out = nullptr;
+    std::vector<uint64_t> compact_keys, compact_sort;
+    bool lookahead_enabled = false;
+    bool lookahead_ready = false;
+    std::vector<uint64_t> lookahead_pages;
+    std::vector<uint32_t> lookahead_want, lookahead_keys;
+    std::vector<uint8_t> lookahead_raw, lookahead_valid;
     uint32_t next_ticket = 1;
     RowCache cache;
     std::unique_ptr<PleRetiredPages> retired_pages;  // indexes only free, completed I/O slots
@@ -639,6 +656,14 @@ struct PleReader::Impl {
     }
 
     void erase_ticket(TicketSlot* ts) noexcept {
+        if (ts->id == compact_ticket) {
+            compact_ticket = 0;
+            compact_out = nullptr;
+            compact_keys.clear();
+            const uint32_t successor = ts->id == UINT32_MAX ? 1u : ts->id + 1u;
+            lookahead_ready = !lookahead_keys.empty() && error.empty() && next_ticket == successor;
+            if (!lookahead_ready) clear_lookahead();
+        }
         const size_t idx = static_cast<size_t>(ts - tickets.data());
         if (idx + 1 < tickets.size()) tickets[idx] = tickets.back();
         tickets.pop_back();
@@ -740,6 +765,217 @@ struct PleReader::Impl {
         queue.push_back(std::move(j));
     }
 
+    void clear_lookahead() noexcept {
+        lookahead_ready = false;
+        lookahead_keys.clear();
+        lookahead_valid.clear();
+        lookahead_raw.clear();
+    }
+
+    // Filter next-chunk IDs using the exact union of required pages. A row
+    // straddling two independently requested pages is still only kept if
+    // a single actual queued extent contains it. Nothing here extends I/O.
+    size_t plan_lookahead(size_t requests, const uint32_t* rows, size_t n) {
+        lookahead_want.clear();
+        if (!lookahead_enabled || !rows || n < LOOKAHEAD_MIN_HITS || n > COMPACT_MAX_ROWS ||
+            requests < (1u << 18) || compact_keys.size() < requests / 3) return 0;
+        const size_t max_rows = LOOKAHEAD_BYTES / row_bytes;
+        if (max_rows < LOOKAHEAD_MIN_HITS) return 0;
+        const uint64_t base_page = table_offset / PAGE;
+        const uint64_t pages = (table_offset + n_rows * row_bytes - 1) / PAGE - base_page + 1;
+        if (pages > (1u << 23)) return 0;  // at most 1 MiB of page bitmap
+        lookahead_pages.assign((size_t)((pages + 63) / 64), 0);
+        size_t covered_pages = 0;
+        const auto set = [&](uint64_t p) {
+            p -= base_page;
+            uint64_t& bits = lookahead_pages[(size_t)(p / 64)];
+            const uint64_t bit = uint64_t{1} << (p % 64);
+            covered_pages += (bits & bit) == 0;
+            bits |= bit;
+        };
+        const auto has = [&](uint64_t p) {
+            p -= base_page;
+            return (lookahead_pages[(size_t)(p / 64)] >> (p % 64)) & 1u;
+        };
+        uint32_t prev = EMPTY;
+        for (const uint64_t key : compact_keys) {
+            const uint32_t row = (uint32_t)(key >> 32);
+            if (prev == row) continue;
+            prev = row;
+            const uint64_t at = table_offset + (uint64_t)row * row_bytes;
+            set(at / PAGE);
+            set((at + row_bytes - 1) / PAGE);
+        }
+        // Diffuse sparse/mixed prompts did not justify scanning the next
+        // keys. Keep this read-only experiment for dense demand windows.
+        if (covered_pages * 20 < pages) return 0;
+        const size_t cap = std::min(n, max_rows * 2);
+        for (size_t i = 0; i < n && lookahead_want.size() < cap; ++i) {
+            if (rows[i] >= n_rows) continue;
+            const uint64_t at = table_offset + (uint64_t)rows[i] * row_bytes;
+            if (has(at / PAGE) && has((at + row_bytes - 1) / PAGE) && !cache.find(rows[i], false))
+                lookahead_want.push_back(rows[i]);
+        }
+        if (lookahead_want.size() < LOOKAHEAD_MIN_HITS) return 0;
+        std::sort(lookahead_want.begin(), lookahead_want.end());
+        lookahead_want.erase(std::unique(lookahead_want.begin(), lookahead_want.end()), lookahead_want.end());
+        // Exact current demands already enter the normal cache. Spend this
+        // separate budget on other rows on those pages, not copies of hits.
+        if (cache.sets) {
+            size_t i = 0, kept = 0;
+            for (const uint32_t row : lookahead_want) {
+                while (i < compact_keys.size() && (compact_keys[i] >> 32) < row) ++i;
+                if (i == compact_keys.size() || (compact_keys[i] >> 32) != row)
+                    lookahead_want[kept++] = row;
+            }
+            lookahead_want.resize(kept);
+        }
+        return lookahead_want.size() >= LOOKAHEAD_MIN_HITS ? std::min(max_rows, lookahead_want.size()) : 0;
+    }
+
+    void use_lookahead(uint8_t* out) {
+        if (!lookahead_ready) return;
+        size_t h = 0, kept = 0;
+        for (const uint64_t key : compact_keys) {
+            const uint32_t row = (uint32_t)(key >> 32);
+            while (h < lookahead_keys.size() && lookahead_keys[h] < row) ++h;
+            if (h < lookahead_keys.size() && lookahead_keys[h] == row && lookahead_valid[h]) {
+                const size_t dst = static_cast<size_t>(static_cast<uint32_t>(key)) * row_bytes;
+                std::memcpy(out + dst, lookahead_raw.data() + h * row_bytes, row_bytes);
+                ++stats.lookahead_hits;
+            } else {
+                compact_keys[kept++] = key;
+            }
+        }
+        compact_keys.resize(kept);
+        clear_lookahead();
+    }
+
+    // Only large cold/mixed gathers use this path. Pack row and original
+    // output index into 8 bytes instead of a per-page vector of 16-byte Uses.
+    uint32_t plan_compact(uint32_t id, const uint32_t* rows, size_t n, uint8_t* out,
+                          const uint32_t* next_rows, size_t next_n) {
+        const uint32_t rb = row_bytes;
+        auto& keys = compact_keys;
+        for (size_t i = 0; i < n; ++i) {
+            uint8_t* const dst = out + i * rb;
+            const uint32_t row = rows[i];
+            ++stats.requests;
+            if (row >= n_rows) { std::memset(dst, 0, rb); continue; }
+            if (const uint8_t* hit = cache.find(row)) {
+                std::memcpy(dst, hit, rb);
+                ++stats.cache_hits;
+                continue;
+            }
+            const uint64_t at = table_offset + static_cast<uint64_t>(row) * rb;
+            if (retired_pages && retired_pages->copy_row(at, rb, dst)) {
+                ++stats.retired_page_hits;
+                cache.insert(row, dst);
+                continue;
+            }
+            // Keep array capacities within the same per-ticket ceiling
+            // even when an earlier (mostly warm) prompt grew only partway.
+            if (keys.size() == keys.capacity())
+                keys.reserve(std::min(n, std::max<size_t>(256, keys.size() * 2)));
+            keys.push_back((static_cast<uint64_t>(row) << 32) | i);
+        }
+        if (keys.empty()) { clear_lookahead(); return 0; }
+        // Stable radix on the row (monotone in file address). Retain request
+        // order within any repeated row. Skip constant digits.
+        if (keys.size() < 256) {
+            std::sort(keys.begin(), keys.end());
+        } else if (!std::is_sorted(keys.begin(), keys.end())) {
+            uint32_t counts[4][256]{};
+            for (const uint64_t key : keys)
+                for (unsigned p = 0; p < 4; ++p) ++counts[p][(key >> (32 + p * 8)) & 255u];
+            if (compact_sort.capacity() < keys.size()) compact_sort.reserve(keys.size());
+            compact_sort.resize(keys.size());
+            for (unsigned p = 0; p < 4; ++p) {
+                auto* count = counts[p];
+                if (std::any_of(count, count + 256, [&](uint32_t x) { return x == keys.size(); })) continue;
+                uint32_t pos = 0;
+                for (unsigned b = 0; b < 256; ++b) {
+                    const uint32_t size = count[b];
+                    count[b] = pos;
+                    pos += size;
+                }
+                for (const uint64_t key : keys) compact_sort[count[(key >> (32 + p * 8)) & 255u]++] = key;
+                keys.swap(compact_sort);
+            }
+        }
+        use_lookahead(out);
+        if (keys.empty()) return 0;
+        size_t lookahead_limit = 0, lookahead_pos = 0;
+        if (next_rows) {
+            try {
+                lookahead_limit = plan_lookahead(n, next_rows, next_n);
+                if (lookahead_limit) {
+                    lookahead_keys.reserve(lookahead_limit);
+                    const size_t bytes = lookahead_limit * rb;
+                    if (lookahead_raw.capacity() < bytes) lookahead_raw.reserve(bytes);
+                    lookahead_raw.resize(bytes);
+                    lookahead_valid.assign(lookahead_limit, 0);
+                }
+            } catch (const std::bad_alloc&) {
+                // None of the current demand has been queued. Dropping
+                // optional state cannot change the foreground request.
+                lookahead_limit = 0;
+                clear_lookahead();
+            }
+        }
+        const auto addr = [&](size_t k) { return table_offset + (keys[k] >> 32) * rb; };
+        const auto first_page = [&](size_t k) { return addr(k) / PAGE * PAGE; };
+        const auto group_end = [&](size_t i, uint64_t page) {
+            while (i < keys.size() && first_page(i) == page) ++i;
+            return i;
+        };
+        compact_ticket = id;
+        compact_out = out;
+        ++stats.compact_plans;
+        const size_t queue_begin = queue.size();
+        for (size_t i = 0; i < keys.size();) {
+            const uint64_t first = first_page(i);
+            size_t end = group_end(i + 1, first);
+            uint64_t last = addr(end - 1) + rb - 1;
+            stats.dedup_rows += end - i - 1;
+            // If a row already requires the second page, use its bytes
+            // without issuing the same page independently. Otherwise this
+            // is a two-page gather only when the existing pair flag is on.
+            if (end < keys.size() && first_page(end) - first == PAGE &&
+                (pair_pages || last - first >= PAGE)) {
+                const size_t next = group_end(end + 1, first_page(end));
+                const uint64_t next_last = addr(next - 1) + rb - 1;
+                if (next_last - first < 2 * PAGE) {
+                    stats.dedup_rows += next - end - 1;
+                    end = next;
+                    last = next_last;
+                }
+            }
+            Job j;
+            j.offset = first;
+            j.length = (uint32_t)((last - first) / PAGE + 1) * PAGE;
+            j.ticket = id;
+            j.compact = true;
+            j.ranges = Job::CompactRanges{(uint32_t)i, (uint32_t)end, (uint32_t)lookahead_keys.size(), 0};
+            if (lookahead_limit) {
+                // Hints borrow actual demand extents. Keep their byte-range
+                // check separate; an optional short row must not fail demand.
+                while (lookahead_pos < lookahead_want.size() && lookahead_keys.size() < lookahead_limit) {
+                    const uint32_t row = lookahead_want[lookahead_pos];
+                    const uint64_t at = table_offset + static_cast<uint64_t>(row) * rb;
+                    if (at < first) { ++lookahead_pos; continue; }
+                    if (at - first >= j.length || rb > j.length - (at - first)) break;
+                    lookahead_keys.push_back(row);
+                    ++lookahead_pos;
+                }
+            }
+            j.ranges.hint_end = (uint32_t)lookahead_keys.size();
+            queue.push_back(std::move(j));
+            i = end;
+        }
+        return static_cast<uint32_t>(queue.size() - queue_begin);
+    }
+
     bool finish(const Completion& c) {
         const uint32_t s = (uint32_t) c.tag;
         if (s >= inflight.size()) {
@@ -771,7 +1007,9 @@ struct PleReader::Impl {
         record_latency(now_us() - j.issued_us);
         stats.bytes += c.bytes;
         const uint8_t* buf = slot_buf(s);
-        bool short_read = (j.has_inline_use && j.inline_use.in_page + row_bytes > c.bytes);
+        const uint64_t compact_last = j.compact
+            ? table_offset + (compact_keys[j.ranges.end - 1] >> 32) * row_bytes - j.offset + row_bytes : 0;
+        bool short_read = compact_last > c.bytes || (j.has_inline_use && j.inline_use.in_page + row_bytes > c.bytes);
         if (!short_read) {
             for (const Use& u : j.extra_uses) {
                 if (u.in_page + row_bytes > c.bytes) { short_read = true; break; }
@@ -787,7 +1025,26 @@ struct PleReader::Impl {
         }
         if (retired_pages) retired_pages->publish(j.offset, buf, std::min(c.bytes, j.length));
         uint32_t last_cached = EMPTY;
-        if (j.has_inline_use) {
+        if (j.compact) {
+            // Success validated the maximum end offset, even on the last
+            // (short) file page. A single slot owns the whole requested row.
+            for (uint32_t k = j.ranges.first; k < j.ranges.end; ++k) {
+                const uint64_t key = compact_keys[k];
+                const uint32_t row = static_cast<uint32_t>(key >> 32);
+                const uint64_t src = table_offset + static_cast<uint64_t>(row) * row_bytes - j.offset;
+                const size_t dst = static_cast<size_t>(static_cast<uint32_t>(key)) * row_bytes;
+                std::memcpy(compact_out + dst, buf + src, row_bytes);
+                if (row != last_cached) cache.insert(row, buf + src);
+                last_cached = row;
+            }
+            for (uint32_t h = j.ranges.hint_first; h < j.ranges.hint_end; ++h) {
+                const uint64_t src = table_offset + static_cast<uint64_t>(lookahead_keys[h]) * row_bytes - j.offset;
+                if (src + row_bytes <= c.bytes) {
+                    std::memcpy(lookahead_raw.data() + static_cast<size_t>(h) * row_bytes, buf + src, row_bytes);
+                    lookahead_valid[h] = 1;
+                }
+            }
+        } else if (j.has_inline_use) {
             std::memcpy(j.inline_use.dst, buf + j.inline_use.in_page, row_bytes);
             cache.insert(j.inline_use.row, buf + j.inline_use.in_page);
             last_cached = j.inline_use.row;
@@ -1176,6 +1433,8 @@ bool PleReader::open(const std::string& path, uint64_t table_offset, uint64_t n_
 #if defined(__linux__)
     impl_->pair_pages = env_flag_eq1("STRATA_PLE_PAIR_PAGES");
     impl_->indexed_job_order = env_flag_eq1("STRATA_PLE_INDEXED_JOB_ORDER");
+    impl_->compact_plan = env_flag_eq1("STRATA_PLE_COMPACT_PLAN");
+    impl_->lookahead_enabled = impl_->compact_plan && env_flag_eq1("STRATA_PLE_LOOKAHEAD");
     impl_->keep_demand_only = env_flag_eq1("STRATA_PLE_KEEPALIVE_DEMAND_ONLY");
     // DirectFile native AIO accepts up to 128 requests in one syscall.
     // Keep the 32-request baseline until target NVMe latency is measured.
@@ -1264,6 +1523,16 @@ void PleReader::close() {
     std::vector<Job>().swap(m.queue);
     m.queue_head = 0;
     m.tickets.clear();
+    m.compact_ticket = 0;
+    m.compact_out = nullptr;
+    std::vector<uint64_t>().swap(m.compact_keys);
+    std::vector<uint64_t>().swap(m.compact_sort);
+    m.clear_lookahead();
+    std::vector<uint64_t>().swap(m.lookahead_pages);
+    std::vector<uint32_t>().swap(m.lookahead_want);
+    std::vector<uint32_t>().swap(m.lookahead_keys);
+    std::vector<uint8_t>().swap(m.lookahead_raw);
+    std::vector<uint8_t>().swap(m.lookahead_valid);
     m.scratch_by_page.clear();
     std::vector<Job>().swap(m.scratch_jobs);
     std::vector<PleJobOrderEntry>().swap(m.scratch_order);
@@ -1291,7 +1560,8 @@ const uint8_t* PleReader::ram_row_ptr(uint32_t row) const {
 }
 uint32_t PleReader::row_bytes() const { return impl_->row_bytes; }
 
-PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_raw) {
+PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_raw,
+                                  const uint32_t* next_rows, size_t next_n, bool accept_hint) {
     Impl& m = *impl_;
     std::unique_lock<std::mutex> lk(m.mu, std::defer_lock);
     if (m.shared) lk.lock();
@@ -1318,6 +1588,7 @@ PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_
     if (!is_open()) return reject("PleReader: reader is not open");
     if (n > 0 && (rows == nullptr || out_raw == nullptr)) return reject("PleReader: null rows or output buffer");
     if (n > UINT32_MAX) return reject("PleReader: more than UINT32_MAX rows in one issue");
+    if (m.lookahead_ready && (!accept_hint || n < 4096 || n > COMPACT_MAX_ROWS)) m.clear_lookahead();
     if (m.cp2_table != nullptr) {
         const uint8_t* cp2 = m.cp2_table;
         const uint64_t n_rows = m.n_rows;
@@ -1476,6 +1747,8 @@ PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_
             for (; k < end; ++k) j.add_use(Use{misses[k].row, misses[k].in_page, misses[k].dst});
             queue_page(std::move(j));
         }
+    } else if (m.compact_plan && n >= 4096 && n <= COMPACT_MAX_ROWS && !m.compact_ticket) {
+        n_jobs = m.plan_compact(id, rows, n, out_raw, next_rows, next_n);
     } else {
         auto& by_page = m.scratch_by_page;                // aligned offset -> index in `jobs`
         // Reuse a drained queue's larger allocation on the next prompt.

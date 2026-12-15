@@ -401,7 +401,11 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                             rms_rows(m.Kc, (const float*) wkn->data, T * 2, 256, 256, EPS, cs);
                             rope(m.Kc, T, 2, 256, 512, p0, strata::kernels::rope_scaling(), cs);
                         }
-                        const bool staged = st.kv_mode == 1;
+                        const bool staged = !m.kv_paged && st.kv_mode == 1;
+                        if (m.kv_paged && !paged_kv_state(st, s)) {
+                            err = "prefill (layer-major): a segment did not provide the planned paged KV layout";
+                            return false;
+                        }
                         if (staged) {
                             pt.mark(kPfKvStage, cs);
                             strata::kernels::kv_stage_from_host(pools_of(m.stage, m.ident_table), st.host,
@@ -430,20 +434,25 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                                                                            : core::qsa_attn_pools(st);
                         pt.mark(kPfQsaAttn, cs);
                         const bool old_attn = lm_prompt_attn_old;
-                        const bool gated = !old_attn && !st.kv_rot && !st.kv_hybrid && lm_qsa_fuse_gate &&
-                                           strata::kernels::qsa_prompt_attn_batch_gated(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s,
-                                                                                        m.Qf, m.attn_h, ZV, T, cs);
-                        if (!gated && (old_attn || !strata::kernels::qsa_prompt_attn_batch(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s,
-                                                                                            m.attn, T, cs)))
-                            for (int64_t q0 = 0; q0 < T; q0 += m.attn_batch) {
-                                const int64_t nb = std::min(m.attn_batch, T - q0);
-                                strata::kernels::qsa_decode_attn_batch(m.q + q0 * kQW, pools, m.sel_ids + q0 * m.cap,
-                                                                       m.steps_dev + q0 * strata::kernels::kStepCount, m.cap,
-                                                                       s, m.attn_scratch, m.attn + q0 * kQW, nb, cs);
-                            }
-                        if (st.kv_rot || st.kv_hybrid) strata::kernels::fwht256_inplace_cuda(m.attn, T * kNHead, cs);
-                        pt.mark(kPfQsa, cs);
-                        if (!gated) gate_attn(m.attn, m.Qf, m.attn_h, T, cs);
+                        if (m.kv_paged) {
+                            if (!run_qsa_paged_attn(m, st, s, T, 0, old_attn, lm_qsa_fuse_gate, false, cs, err)) return false;
+                            pt.mark(kPfQsa, cs);
+                        } else {
+                            const bool gated = !old_attn && !st.kv_rot && !st.kv_hybrid && lm_qsa_fuse_gate &&
+                                               strata::kernels::qsa_prompt_attn_batch_gated(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s,
+                                                                                            m.Qf, m.attn_h, ZV, T, cs);
+                            if (!gated && (old_attn || !strata::kernels::qsa_prompt_attn_batch(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s,
+                                                                                                m.attn, T, cs)))
+                                for (int64_t q0 = 0; q0 < T; q0 += m.attn_batch) {
+                                    const int64_t nb = std::min(m.attn_batch, T - q0);
+                                    strata::kernels::qsa_decode_attn_batch(m.q + q0 * kQW, pools, m.sel_ids + q0 * m.cap,
+                                                                           m.steps_dev + q0 * strata::kernels::kStepCount, m.cap,
+                                                                           s, m.attn_scratch, m.attn + q0 * kQW, nb, cs);
+                                }
+                            if (st.kv_rot || st.kv_hybrid) strata::kernels::fwht256_inplace_cuda(m.attn, T * kNHead, cs);
+                            pt.mark(kPfQsa, cs);
+                            if (!gated) gate_attn(m.attn, m.Qf, m.attn_h, T, cs);
+                        }
                         if (!native_proj(m.gemm, wo, m.attn_h, m.bo, T, v.name("attn_output.weight"), err)) return false;
                         ++qsa_index;
                     } else {
@@ -530,6 +539,10 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
     if (const cudaError_t cst = cudaStreamSynchronize(m.copy); cst != cudaSuccess) {
         err = std::string("prefill: expert copy stream: ") + cudaGetErrorString(cst);
         return false;
+    }
+    if (m.kv_paged) {
+        for (size_t i = 0; i < segs.size(); ++i)
+            if (!check_paged_kv(*ss_of(i), err)) return false;
     }
     stats_.ms_total += ms_since(t_start);
     std::fprintf(stderr, "strata prefill: layer-major (layers %lld..%lld): %lld tokens in %lld super-chunk(s) of up to %lld (R in %s, %lld MiB VRAM free before), "

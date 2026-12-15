@@ -16,7 +16,7 @@
 namespace {
 constexpr unsigned kDepth = 256, kRow = 136, kOffset = 192;
 constexpr unsigned kCount = kDepth * 16 + 13;  // final submit is short, not padded
-enum class Mode { Normal, Delayed, ReadFailure, SubmitFailure };
+enum class Mode { Normal, Delayed, ReadFailure, SubmitFailure, ShortRead, ShortHint };
 Mode mode;
 unsigned calls, accepted, peak, max_batch;
 std::vector<uint64_t> submission_order;
@@ -50,7 +50,9 @@ int DirectFile::submit_batch(const ReadReq* req, int count, std::string& err) {
         auto* p = static_cast<uint8_t*>(r.buffer);
         for (unsigned j = 0; j < r.length; ++j) p[j] = pattern(r.offset + j);
         const bool ok = mode != Mode::ReadFailure || accepted != 16;
-        impl_->pending.push_back({r.tag, r.length, ok});
+        const unsigned bytes = accepted == 0 && mode == Mode::ShortRead ? 4096 :
+                               accepted == 0 && mode == Mode::ShortHint ? kOffset + kRow : r.length;
+        impl_->pending.push_back({r.tag, bytes, ok});
         ++accepted;
     }
     peak = std::max(peak, static_cast<unsigned>(impl_->pending.size()));
@@ -289,6 +291,159 @@ int main() {
         reader.close();
     }
     unsetenv("STRATA_PLE_RETIRED_PAGES");
+    // Cold long gather: one row straddles pages 0 and 1; page 1 must
+    // not be read again. Preserve request order, including repeated rows,
+    // and bound the compact buffer to just one live ticket.
+    for (bool worker : {false, true}) {
+        setenv("STRATA_PLE_COMPACT_PLAN", "1", 1);
+        for (auto m : {Mode::Normal, Mode::ReadFailure, Mode::SubmitFailure, Mode::ShortRead}) {
+            mode = m;
+            calls = accepted = peak = max_batch = 0;
+            std::string err;
+            strata::ngram::PleReader reader;
+            CHECK(reader.open("mock", kOffset, 160001536, kDepth, 0, err, worker, kRow));
+            std::vector<uint32_t> want(8192);
+            for (size_t i = 0; i < want.size(); ++i) {
+                const uint64_t page = (i % 1024) * 8 + (i % 2);
+                // Part of the first group straddles; another starts in its
+                // tail page, and other groups are far enough not to merge.
+                want[i] = i % 1024 < 4 ? (i % 2 ? 29u : 28u)
+                    : (uint32_t)((page * 4096 + 256 - kOffset) / kRow);
+            }
+            std::mt19937 rng(27);
+            std::shuffle(want.begin(), want.end(), rng);
+            want.back() = 160001536;  // OOB remains a zero row.
+            std::vector<uint8_t> raw(want.size() * kRow, 0xcd);
+            auto long_ticket = reader.issue(want.data(), want.size(), raw.data());
+            if (mode == Mode::Normal) {
+                const uint32_t probe = 160001535;
+                std::vector<uint32_t> overlap(4096, probe);
+                std::vector<uint8_t> second(overlap.size() * kRow);
+                auto other = reader.issue(overlap.data(), overlap.size(), second.data());
+                CHECK(reader.collect(other, err));
+                CHECK(reader.collect(long_ticket, err));
+                for (size_t j = 0; j < second.size(); ++j)
+                    CHECK(second[j] == pattern(kOffset + (uint64_t) probe * kRow + j % kRow));
+                const auto stats = reader.snapshot();
+                CHECK(stats.requests == want.size() + overlap.size());
+                CHECK(stats.compact_plans == 1);
+                CHECK(stats.reads == 1022);
+                for (size_t i = 0; i < want.size(); ++i)
+                    for (size_t j = 0; j < kRow; ++j)
+                        CHECK(raw[i * kRow + j] == (want[i] == 160001536 ? 0
+                            : pattern(kOffset + (uint64_t) want[i] * kRow + j)));
+            } else {
+                CHECK(!reader.collect(long_ticket, err));
+                CHECK(!err.empty());
+                if (mode == Mode::ShortRead) CHECK(err.find("short read") != std::string::npos);
+            }
+            reader.close();
+        }
+        unsetenv("STRATA_PLE_COMPACT_PLAN");
+    }
+    {
+        // Over-budget plans and all-resident requests don't allocate the
+        // compact ticket. Use 1-byte rows to keep this boundary test small.
+        setenv("STRATA_PLE_COMPACT_PLAN", "1", 1);
+        setenv("STRATA_PLE_RETIRED_PAGES", "1", 1);
+        std::string err;
+        mode = Mode::Normal;
+        calls = accepted = peak = max_batch = 0;
+        strata::ngram::PleReader reader;
+        CHECK(reader.open("mock", 0, 128, kDepth, 0, err, false, 1));
+        std::vector<uint32_t> ids((1u << 20) + 1, 128u);
+        std::vector<uint8_t> raw(ids.size(), 0xcd);
+        ids.back() = 30;
+        CHECK(reader.collect(reader.issue(ids.data(), ids.size(), raw.data()), err));
+        CHECK(raw.back() == pattern(30));
+        CHECK(std::all_of(raw.begin(), raw.end() - 1, [](uint8_t x) { return x == 0; }));
+        CHECK(reader.snapshot().compact_plans == 0 && accepted == 1);
+        std::fill_n(ids.begin(), 8192, 80u);
+        CHECK(reader.collect(reader.issue(ids.data(), 8192, raw.data()), err));
+        CHECK(reader.snapshot().compact_plans == 0 && accepted == 1);
+        CHECK(reader.snapshot().retired_page_hits == 8192);
+        CHECK(std::all_of(raw.begin(), raw.begin() + 8192, [](uint8_t x) { return x == pattern(80); }));
+        reader.close();
+        unsetenv("STRATA_PLE_COMPACT_PLAN");
+        unsetenv("STRATA_PLE_RETIRED_PAGES");
+    }
+    for (bool worker : {false, true}) {
+        setenv("STRATA_PLE_COMPACT_PLAN", "1", 1);
+        setenv("STRATA_PLE_LOOKAHEAD", "1", 1);
+        mode = Mode::Normal;
+        calls = accepted = peak = max_batch = 0;
+        std::string err;
+        strata::ngram::PleReader reader;
+        CHECK(reader.open("mock", kOffset, 550000, kDepth, 1u << 20, err, worker, kRow));
+        constexpr size_t distinct = 4096;
+        std::vector<uint32_t> current(1u << 18), next(distinct);
+        for (size_t i = 0; i < distinct; ++i) {
+            const uint32_t first = (i * 4 * 4096 + 256 - kOffset) / kRow;
+            next[i] = first + 1;
+            for (size_t k = i; k < current.size(); k += distinct) current[k] = first;
+        }
+        std::reverse(next.begin(), next.end());
+        const auto original_next = next;
+        std::vector<uint8_t> now(current.size() * kRow), later(next.size() * kRow);
+        const auto t = reader.issue(current.data(), current.size(), now.data(), next.data(), next.size());
+        CHECK(reader.collect(t, err));
+        CHECK(accepted == distinct);
+        CHECK(reader.collect(reader.issue(next.data(), next.size(), later.data(), nullptr, 0, true), err));
+        CHECK(accepted == distinct);
+        CHECK(reader.snapshot().lookahead_hits == distinct);
+        for (size_t i = 0; i < next.size(); ++i)
+            for (size_t j = 0; j < kRow; ++j)
+                CHECK(later[i * kRow + j] == pattern(kOffset + (uint64_t) next[i] * kRow + j));
+        // Hints are one-shot and separate from the permanent row cache.
+        CHECK(reader.collect(reader.issue(next.data(), next.size(), later.data()), err));
+        CHECK(accepted == 2 * distinct);
+        reader.close();
+        CHECK(reader.open("mock", kOffset, 550000, kDepth, 0, err, worker, kRow));
+        CHECK(reader.collect(reader.issue(next.data(), next.size(), later.data()), err));
+        CHECK(accepted == 3 * distinct && reader.snapshot().lookahead_hits == 0);
+        reader.close();
+
+        // A partial optional row is not a foreground read failure. Then
+        // replace another anticipated key (plus OOB): exact IDs, not the
+        // same ordinal in the next request, determine a reusable row.
+        mode = Mode::ShortHint;
+        calls = accepted = peak = max_batch = 0;
+        CHECK(reader.open("mock", kOffset, 550000, kDepth, 0, err, worker, kRow));
+        CHECK(reader.collect(reader.issue(current.data(), current.size(), now.data(), next.data(), next.size()), err));
+        next[0] = 530000;
+        next[1] = 550000;
+        CHECK(reader.collect(reader.issue(next.data(), next.size(), later.data(), nullptr, 0, true), err));
+        CHECK(accepted == distinct + 2 && reader.snapshot().lookahead_hits == distinct - 3);
+        for (size_t i = 0; i < next.size(); ++i)
+            for (size_t j = 0; j < kRow; ++j)
+                CHECK(later[i * kRow + j] ==
+                      (next[i] >= 550000 ? 0 : pattern(kOffset + (uint64_t)next[i] * kRow + j)));
+        reader.close();
+
+        // A request that does not accept hints may belong to a fresh
+        // prompt, even if IDs happen to repeat. Accepting on a later
+        // request cannot revive expired state. Also exercise cancellation
+        // when a compact job carries both jobs' fan-out ranges.
+        next = original_next;
+        calls = accepted = peak = max_batch = 0;
+        mode = Mode::Normal;
+        CHECK(reader.open("mock", kOffset, 550000, kDepth, 0, err, worker, kRow));
+        CHECK(reader.collect(reader.issue(current.data(), current.size(), now.data(), next.data(), next.size()), err));
+        CHECK(reader.collect(reader.issue(next.data(), next.size(), later.data()), err));
+        CHECK(accepted == 2 * distinct && reader.snapshot().lookahead_hits == 0);
+        CHECK(reader.collect(reader.issue(next.data(), next.size(), later.data(), nullptr, 0, true), err));
+        CHECK(accepted == 3 * distinct && reader.snapshot().lookahead_hits == 0);
+        reader.close();
+        mode = Mode::SubmitFailure;
+        calls = accepted = peak = max_batch = 0;
+        CHECK(reader.open("mock", kOffset, 550000, kDepth, 0, err, worker, kRow));
+        CHECK(!reader.collect(reader.issue(current.data(), current.size(), now.data(), next.data(), next.size()), err));
+        CHECK(!reader.collect(reader.issue(next.data(), next.size(), later.data(), nullptr, 0, true), err));
+        CHECK(reader.snapshot().lookahead_hits == 0);
+        reader.close();
+        unsetenv("STRATA_PLE_LOOKAHEAD");
+        unsetenv("STRATA_PLE_COMPACT_PLAN");
+    }
     // Real reader against mocked DirectFile, bounded chunks with a short tail.
     for (bool indexed : {false, true}) for (bool worker : {false, true}) {
         if (indexed) setenv("STRATA_PLE_INDEXED_JOB_ORDER", "1", 1);

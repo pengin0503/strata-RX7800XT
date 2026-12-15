@@ -555,6 +555,7 @@ struct Prefill::Impl {
     }(), max_blocks = 0;
     float* attn_scratch = nullptr;
     int64_t attn_batch = 32, cap = 0;
+    bool kv_paged = false; // do not materialize a full per-layer KV prefix in the prompt arena
     // MoE
     float *logits = nullptr, *w = nullptr, *GU = nullptr, *Dm = nullptr, *sgate = nullptr, *sup = nullptr,
           *shared = nullptr, *sg = nullptr;

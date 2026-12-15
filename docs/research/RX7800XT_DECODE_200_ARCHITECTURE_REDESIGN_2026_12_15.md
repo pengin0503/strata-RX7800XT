@@ -180,3 +180,6 @@ API/tokenizer/startup/prefill の改善には独立した価値があるが、�
 関連: [次期ロードマップ](SWIFT_NEXT_OPTIMIZATION_ROADMAP_2026_12_13.md)、[Astra 137案レビュー](SWIFT_ASTRA_137_CANDIDATE_REVIEW_2026_12_14.md)。本資料はこれらの追加候補集ではなく、局所最適化から構造改革へ移行するための優先順位と判定原則を定める。
 
 2026-12-15 更新（品質向上の共同第一目標を含む）は文書のみ。新規 GPU 測定、コード実装、性能向上の実証は行っていない。旧ファイル名は既存リンク保全のため保持した。本文の第一目標が優先される。
+
+
+実装と検証結果は[測定台帳のハードウェア未計測欄](../RX7800XT_MEASURED_LEDGER.md#2026-12-15-architecture-implementations--hardware-free-evidence-only)を参照。この仕様の数値・品質ゲート・第一目標は変更しない。実機未計測の候補は既定化しない。

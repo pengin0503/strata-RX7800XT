@@ -622,3 +622,28 @@ Linux `DirectFile` can submit up to 128 native AIO requests at once; `PleReader:
 
 - `STRATA_VERIFY_HANDOFF_MULTI=1` (Linux HIP, default OFF, profiling/trace off, respects existing global multi-copy disable) batches three aligned R/bo/inj payloads on each ordinary send/receive stream with existing multi-copy kernel. Preserve original packed offsets, 16-byte alignment requirements and separate-copy fallback; overlap publication stays on handoff_publish with its existing synchronization. Receive wait/timeout unchanged. Ordinary split boundary: 6 -> 2 copy launches (-66.7%), overlapped boundary: 3 -> 1 receive copy launches, publication unchanged. Identical payload, no extra RAM/VRAM/streams, no single-GPU impact. At hypothetical 2-5 us per removed launch, 8-20 us per ordinary boundary before bandwidth/occupancy effects; no measured throughput claim.
 - Local host descriptor test against minimal matching kernel API mock RED (legacy separate launches exit 134), GREEN O2 -Wall -Wextra -Werror and ASan/UBSan; 16 geometry combinations, both directions and modes, guard words, alignment fallback and stream identity. Actual GPU kernels, split replay and full integration not tested locally.
+
+
+## 2026-12-15 architecture implementations — hardware-free evidence only
+
+Design/control revision `ab3bbb6d93540e50bfcad0ff82bb880884f16ec1`.
+Keep the sole [performance and quality objectives](research/RX7800XT_DECODE_200_ARCHITECTURE_REDESIGN_2026_12_15.md) unchanged.
+No new RX 7800 XT speed, full-context, KLD/Needle, task quality or 24-hour stability figures.
+
+| Runtime path | Verified scope | Remaining decision |
+|---|---|---|
+| [Shared Q8 direct SwiGLU](research/RX7800XT_SHARED_Q8_DIRECT_SWIGLU_2026_12_15.md) | Single-row dispatch changes three launches to two, avoiding 160 KiB of intermediate requests over forty layers; physical traffic not measured. CPU dot-order replay and gfx1101 objects. | Measure ordinary native Swift with no drafts against the strongest existing Wave32 control; record VGPR impact and whether the dispatch executes. |
+| [Native MTP lookup handoff](research/SWIFT_MTP_LOOKUP_HANDOFF_2026_12_15.md) | Keeps target verification, uses K/V upkeep when the existing lookup has a strong witness. Large reduction in full MTP work in synthetic copying; historical continuation had a small increase in verify rounds. | Pair copy/edit with novel thinking, require actual bypass counts and compare total wall time and retained state. |
+| [Wide witnessed lookup chain](research/SWIFT_WIDE_LOOKUP_CHAIN_2026_12_15.md) | Replayed 2 MTP candidates plus 13 witnessed continuation IDs (16 real rows, not padding). Checked 1,664 reject/EOS/limit combinations on CPU. | Record committed extra rows, exact continuation and latency on GPU; 16 rows do not guarantee adequate acceptance or 1,000 tok/s. |
+| [Selected-page INT8 prefill](research/SWIFT_KV_HOT_WINDOW.md#selected-page-prompt-attention-on-gfx1101) | 1M configured arena: 1,056 MiB full-layer stage replaced by 8.25 MiB at 8K chunks with DMA, or no append-stage payload with direct mirror. CPU page oracle and gfx1101 compile. | Measure real cache misses/traffic and chunk-dependent launch cost. Capacity arithmetic is not proof that a whole Swift run fits. |
+| [Native QSA RoPE table omission](research/RX7800XT_QSA_ROPE_ARENA_2026_12_15.md) | 256 MiB less session pricing at 1M when native device angles are already used; same gfx1101 angle-kernel bytes. | Verify actual allocations and exact same-artifact outputs; the FP64-generated reference-table control remains available. |
+| [Compact Direct PLE](research/swift_ple_compact_2026_12_15/README.md) | Flatter planned fan-out with byte-identical rows against POSIX pread on Dot tmpfs. Against strong pairing the sampled cold-uniform I/O count is unchanged; planning CPU time falls. | Measure cold and warm NVMe IOPS/p95/p99 and latency under fixed target settings; don't treat tmpfs as NVMe. |
+| [Direct PLE next-chunk reuse](research/swift_ple_compact_2026_12_15/README.md#separate-read-only-experiment-same-prompt-chunk-lookahead) | Reused already-read pages in a Linux DirectFile 32K→32K tmpfs probe: 456,529→417,895 logical read requests, exact bytes in every output row. Additional host work; not an NVMe or GPU speed result. | Pair against the compact planner with the same CLOCK and locality; reject if sparse lookup or CPU overhead dominates. |
+| [Exact HC weight-format controls](research/hc_exact_io_2026_12_15/README.md) | Byte-exact reconstruction on 16.78M public weight values, but the tested lossless format increases gfx1101 dot instruction pressure. No replacement enabled. | Test exact FP16/FMA-mix as a separate computation candidate; it does not reduce weight bytes. |
+| [Same-size Q8_0 PLE fit](research/swift_ple_q8_fit_2026_12_15.md) | Held-out BF16 weight reconstruction SSE down 15.91% versus published Q8_0 rows. Identical serialized budget and native reader, not proof of better answers. | Build only from matching source; independently compare held-out task scores and fidelity to each target reference. |
+
+The [paired runner](SWIFT_LONG_AB.md) separates actual single-row ordinary decode
+from MTP, uncached 8K prefill, and continuation bins. Native Swift GGUF metadata
+declares 1,048,576; the runner budgets input **and** real output. The cloud run
+validated a synthetic 1M dry-run and a separate shorter synthetic live
+harness case, not physical 1M inference.

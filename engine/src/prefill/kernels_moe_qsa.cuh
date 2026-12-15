@@ -305,10 +305,11 @@ __global__ void __launch_bounds__(256, 4) gate_attn_kernel(const float* __restri
 
 // one block per (token, kv head, 64-value group); 64 threads. KV streaming: the pool page only if the block is
 // resident (table >= 0), and the host copy and the prompt path's staging pool (both identity layout) when given.
+template <bool ChunkLocalStage>
 __global__ void __launch_bounds__(64, 8) kv_append_kernel(const float* __restrict__ K, const float* __restrict__ V, int64_t pos0,
                                  const int32_t* __restrict__ table, int64_t page_size, uint16_t* k_pool,
                                  uint16_t* v_pool, int8_t* k_q, int8_t* v_q, uint16_t* k_scale, uint16_t* v_scale,
-                                 strata::kernels::KvHostPools host, strata::kernels::KvHostPools stage) {
+                                 strata::kernels::KvHostPools host, strata::kernels::KvHostPools stage, int64_t stage_page0) {
     const int64_t t = blockIdx.x;
     const int kvh = blockIdx.y, g = blockIdx.z >> 1;
     const bool is_v = (blockIdx.z & 1) != 0;
@@ -320,11 +321,12 @@ __global__ void __launch_bounds__(64, 8) kv_append_kernel(const float* __restric
     const int64_t page = table[pg_idx];
     const int64_t row = (page * 2 + kvh) * page_size + pg_off;
     const int64_t row_id = (pg_idx * 2 + kvh) * page_size + pg_off;
+    const int64_t row_stage = ChunkLocalStage ? row_id - stage_page0 * 2 * page_size : row_id;
     if (k_pool != nullptr) {
         const uint16_t h = hf(x);
         if (page >= 0) (is_v ? v_pool : k_pool)[row * 256 + d] = h;
         if (host.k_pool != nullptr) (is_v ? host.v_pool : host.k_pool)[row_id * 256 + d] = h;
-        if (stage.k_pool != nullptr) (is_v ? stage.v_pool : stage.k_pool)[row_id * 256 + d] = h;
+        if (stage.k_pool != nullptr) (is_v ? stage.v_pool : stage.k_pool)[row_stage * 256 + d] = h;
         return;
     }
     float a = fabsf(x);
@@ -348,8 +350,8 @@ __global__ void __launch_bounds__(64, 8) kv_append_kernel(const float* __restric
         if (threadIdx.x == 0) (is_v ? host.v_scale : host.k_scale)[row_id * 4 + g] = sb;
     }
     if (stage.k_q != nullptr) {
-        (is_v ? stage.v_q : stage.k_q)[row_id * 256 + d] = (int8_t) q;
-        if (threadIdx.x == 0) (is_v ? stage.v_scale : stage.k_scale)[row_id * 4 + g] = sb;
+        (is_v ? stage.v_q : stage.k_q)[row_stage * 256 + d] = (int8_t) q;
+        if (threadIdx.x == 0) (is_v ? stage.v_scale : stage.k_scale)[row_stage * 4 + g] = sb;
     }
 }
 __global__ void __launch_bounds__(256, 4) to_f16_kernel(const float* __restrict__ x, uint16_t* __restrict__ y, int64_t n) {

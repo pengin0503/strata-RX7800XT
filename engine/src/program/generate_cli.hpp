@@ -409,7 +409,7 @@ inline void usage() {
                  "  --lookup-sizes A,B   lookup window sizes past MTP's\n"
                  "  --spec N             MTP verify window size\n"
                  "  --spec-min-p P       min draft probability to extend verify window\n"
-                 "  --lookup-chain K     append up to K prompt-lookup drafts after MTP (default 0)\n"
+                 "  --lookup-chain K     append lookup drafts after MTP (0 default; >7 needs wide solo greedy HIP)\n"
                  "  --lookup-chain-min M shortest match for --lookup-chain (default 3)\n"
                  "  --mtp-hnorm pooled|stream  MTP hidden-input norm mode (default pooled)\n"
                  "  --mtp-q4 all|proj|head  4-bit MTP projections and/or draft head\n"

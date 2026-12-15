@@ -1,6 +1,9 @@
 // Hardware-free regressions for native core, speculative decode and Q4 host sampling.
 #include "strata/core/expert_cache.hpp"
+#include "strata/core/serve_stop_bound.hpp"
 #include "strata/spec/window_rule.hpp"
+#include "strata/spec/mtp_lookup_handoff.hpp"
+#include "strata/spec/wide_lookup_chain.hpp"
 #include "strata/core/mtp_distill.hpp"
 #include "../src/core/verify_logprob_rows.hpp"
 #include "../src/q4lite/q4_sampling.hpp"
@@ -105,6 +108,138 @@ bool window_checks() {
             }
     return true;
 }
+bool mtp_lookup_handoff_checks() {
+    using strata::spec::MtpLookupHandoff;
+    MtpLookupHandoff h;
+    int probes = 0, neural = 0, kv_only = 0;
+    auto prep = [&](bool enabled, bool stopped, int room, int n, int m,
+                    int source, int picked, int pad, bool catchup_ok = true) {
+        return h.prepare(enabled, stopped, 3, room,
+                         [&] { ++probes; return MtpLookupHandoff::Probe{n, m, source}; },
+                         [&](int, int) { return MtpLookupHandoff::Pick{picked, pad}; },
+                         [&](int rows) { ++kv_only; return rows == picked && catchup_ok; },
+                         [&] { ++neural; return true; });
+    };
+    CHECK(prep(false, false, 8, 7, 40, 1, 8, 0) && neural == 1 && probes == 0);
+    CHECK(prep(true, false, 8, 7, 7, 1, 8, 0) && neural == 2 && probes == 1);
+    CHECK(prep(true, false, 8, 7, 40, 2, 8, 0) && neural == 3);   // numerical proposal
+    CHECK(prep(true, false, 8, 7, 40, 1, 2, 0) && neural == 4);   // smaller than MTP
+    CHECK(prep(true, false, 8, 7, 40, 1, 0, 0) && neural == 5);   // policy chose MTP
+    CHECK(prep(true, false, 8, 6, 40, 1, 8, 1) && neural == 6);   // padding
+    CHECK(prep(true, false, 8, 6, 40, 1, 8, 0) && neural == 7);   // insufficient IDs
+    CHECK(prep(true, false, 7, 7, 40, 3, 8, 0) && neural == 8);   // does not fit
+    CHECK(prep(true, false, 8, 7, 40, 3, 8, 0) && h.kv_only_rows() == 8 &&
+          h.probe().count == 7 && kv_only == 1 && h.bypasses() == 1 && neural == 8);
+    CHECK(!prep(true, false, 8, 7, 40, 1, 8, 0, false) && h.kv_only_rows() == 0 &&
+          kv_only == 2 && h.bypasses() == 1 && neural == 8);
+    CHECK(prep(true, true, 8, 7, 40, 1, 8, 0) && h.kv_only_rows() == 0 &&
+          h.probe().count < 0 && neural == 8 && probes == 9);
+    // One false witness must fall back until a real MTP-backed lookup
+    // verifies at least its first proposal. Plain MTP success is not evidence.
+    CHECK(prep(true, false, 8, 7, 40, 1, 8, 0));
+    h.observe(true, 1);
+    CHECK(prep(true, false, 8, 7, 40, 1, 8, 0) && h.kv_only_rows() == 0);
+    h.observe(false, 3);
+    CHECK(prep(true, false, 8, 7, 40, 1, 8, 0) && h.kv_only_rows() == 0);
+    h.observe(true, 2);
+    CHECK(prep(true, false, 8, 7, 40, 1, 8, 0) && h.kv_only_rows() == 8);
+    return true;
+}
+// Deterministic target: its next output is the input+1, but a wrong
+// proposed row is not part of the committed history and must not leak
+// into the next MTP window. Exercise a neural -> lookup -> neural handoff.
+bool mtp_lookup_replay_checks() {
+    using Handoff = strata::spec::MtpLookupHandoff;
+    for (int depth = 0; depth < 8; ++depth)
+        for (int cap = 1; cap <= 12; ++cap)
+            for (int eos : {103, 106, 110, -1})
+                for (bool stop : {false, true}) {
+                    Handoff h;
+                    std::vector<int> in{100}, target_state, mtp_state, output;
+                    int next = 100;
+                    bool stopped = false, saw_eos = false;
+                    for (int round = 0; (int) output.size() < cap && !saw_eos && !stopped; ++round) {
+                        std::vector<int> y;
+                        for (int x : in) y.push_back(x + 1);
+                        const bool lookup = h.kv_only_rows() > 0;
+                        int accepted = 1;
+                        while (accepted < (int) in.size() && in[accepted] == y[accepted - 1]) ++accepted;
+                        if (round == 1 && lookup && stop) {
+                            // STOP between verify and commit owns no part of the lookup.
+                            CHECK(target_state == mtp_state && target_state.size() == 1);
+                            stopped = true;
+                            continue;
+                        }
+                        accepted = strata::core::serve_stop_bound(accepted, cap - (int) output.size(), y.data(),
+                                                                   [&](int tok) { return tok == eos; });
+                        CHECK(in[0] == next && accepted >= 1);
+                        output.insert(output.end(), y.begin(), y.begin() + accepted);
+                        target_state.insert(target_state.end(), in.begin(), in.begin() + accepted);
+                        saw_eos = output.back() == eos;
+                        h.observe(lookup, accepted);
+                        const bool finished = saw_eos || (int) output.size() == cap;
+                        next = output.back();
+                        std::vector<int> next_window{next};
+                        auto refresh = [&] {
+                            mtp_state.insert(mtp_state.end(), in.begin(), in.begin() + accepted);
+                            return mtp_state == target_state;
+                        };
+                        CHECK(h.prepare(round == 0, finished, 3, 8,
+                                        [] { return Handoff::Probe{7, 12, 1}; },
+                                        [](int, int) { return Handoff::Pick{8, 0}; },
+                                        [&](int rows) {
+                                            for (int j = 1; j < rows; ++j)
+                                                next_window.push_back(next + j + (j > depth ? 999 : 0));
+                                            return refresh();
+                                        },
+                                        [&] {
+                                            next_window.push_back(next + 1);
+                                            next_window.push_back(next + 2);
+                                            return refresh();
+                                        }));
+                        in = std::move(next_window);
+                    }
+                    const int expected = stopped ? 1 : eos > 0 ? std::min(cap, eos - 100) : cap;
+                    CHECK((int) output.size() == expected);
+                    CHECK(target_state.size() == output.size());
+                    for (int i = 0; i < expected; ++i)
+                        CHECK(target_state[i] == 100 + i && output[i] == 101 + i);
+                    CHECK(!h.requires_final_upkeep(false));
+                    CHECK(h.requires_final_upkeep(true) == (cap > 1));
+                    // The last output remains pending; upkeep never consumes
+                    // it, or the speculative rows of a discarded STOP window.
+                    if (h.requires_final_upkeep(true)) {
+                        mtp_state.insert(mtp_state.end(), target_state.begin() + (long) mtp_state.size(), target_state.end());
+                        CHECK(mtp_state == target_state);
+                    }
+                    CHECK(mtp_state.size() <= target_state.size());
+                    CHECK(std::equal(mtp_state.begin(), mtp_state.end(), target_state.begin()));
+                }
+    return true;
+}
+bool wide_lookup_chain_checks() {
+    using namespace strata::spec;
+    for (int cap = 1; cap <= 16; ++cap)
+        for (int actual = 0; actual <= cap; ++actual)
+            for (int prefix = 1; prefix <= 8; ++prefix)
+                for (int requested = 0; requested <= 18; ++requested) {
+                    const int old = std::max(0, std::min({requested, 7, actual - prefix}));
+                    const int expanded = std::max(0, std::min(requested, actual - prefix));
+                    CHECK(lookup_chain_budget(requested, prefix, actual, false) == old);
+                    CHECK(lookup_chain_budget(requested, prefix, actual, true) == expanded);
+                }
+    CHECK(lookup_chain_budget(13, 3, 16, true) == 13);
+    CHECK(lookup_chain_budget(13, 3, 16, false) == 7);
+    WideLookupChainUse s;
+    CHECK(!s.requires_final_upkeep(true));
+    for (int kept = 1; kept <= 16; ++kept) s.record(3, 13, kept);
+    CHECK(s.windows == 16 && s.max_width == 16);
+    CHECK(s.requires_final_upkeep(true) && !s.requires_final_upkeep(false));
+    CHECK(s.offered_beyond_legacy == 96 && s.committed_beyond_legacy == 21);
+    s.record(8, 7, 15);
+    CHECK(s.windows == 16 && s.offered_beyond_legacy == 96 && s.committed_beyond_legacy == 21);
+    return true;
+}
 bool q4_sampling_checks() {
     using namespace strata::q4lite;
     SpecSampling q;
@@ -182,7 +317,8 @@ int main() {
         ("strata-native-core-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     if (!fs::create_directory(dir)) return 1;
     const auto path = (dir / "test.bin").string();
-    const bool ok = profile_checks(path) && distill_checks(path) && score_checks() && window_checks() && q4_sampling_checks();
+    const bool ok = profile_checks(path) && distill_checks(path) && score_checks() && window_checks() && q4_sampling_checks() && mtp_lookup_handoff_checks() &&
+                    mtp_lookup_replay_checks() && wide_lookup_chain_checks();
     fs::remove_all(dir);
     return ok ? 0 : 1;
 }

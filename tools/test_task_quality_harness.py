@@ -2,8 +2,14 @@
 """Unit tests for tools/task_quality_harness.py."""
 from __future__ import annotations
 
+import hashlib
+import io
+import json
 import sys
+import tempfile
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from unittest.mock import patch
 from pathlib import Path
 
 TOOLS_DIR = Path(__file__).resolve().parent
@@ -153,6 +159,92 @@ class TestTaskQualityHarness(unittest.TestCase):
         self.assertEqual(summary["aggregate_output_tok_s"], 260.0)
         self.assertEqual(summary["item_pass_rates"]["ja_01"], 0.5)
         self.assertEqual(summary["item_pass_rates"]["code_01"], 1.0)
+
+
+class TestOfflineTaskComparison(unittest.TestCase):
+    """Synthetic report fixtures, no generated code or requests."""
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.dataset = self.root / "suite.json"
+        # The report pair will have the same net pass count. The comparison
+        # must expose a Python regression despite a reasoning improvement.
+        self.dataset_items = [{"id": "jp", "category": "ja", "prompt": "fixed A"},
+                              {"id": "py", "category": "code", "prompt": "fixed B"},
+                              {"id": "rs", "category": "reason", "prompt": "fixed C"}]
+        self.dataset.write_text(json.dumps({"items": self.dataset_items}))
+        self.sha = hashlib.sha256(self.dataset.read_bytes()).hexdigest()
+
+    def report(self, arm):
+        rows = []
+        for rep in (1, 2):
+            for item in self.dataset_items:
+                iid = item["id"]
+                passed = True
+                if rep == 2:
+                    passed = iid != ("rs" if arm == "base" else "py")
+                rows.append({"id": iid, "category": item["category"], "repeat": rep,
+                             "pass": passed, "score": 100 if passed else 0,
+                             "think_tokens": 0, "answer_tokens": 5, "wall_s": 0.1})
+        report = tqh.aggregate_summary(rows, arm=arm, endpoint="http://not-contacted.invalid",
+                                       model=arm, dataset_sha256=self.sha, repeats=2)
+        return report
+
+    def compare(self, base, cand):
+        a, b = self.root / "a.json", self.root / "b.json"
+        a.write_text(json.dumps(base))
+        b.write_text(json.dumps(cand))
+        with patch.object(sys, "argv", ["task_quality_harness.py", "--dataset", str(self.dataset),
+                                        "--compare-reports", str(a), str(b)]), \
+                patch.object(tqh, "call_endpoint", side_effect=AssertionError("offline only")), \
+                patch.object(tqh, "run_code_tests", side_effect=AssertionError("no code evaluation")), \
+                redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()) as err:
+            rc = tqh.main()
+        return rc, out.getvalue(), err.getvalue()
+
+    def test_paired_domains_use_item_outcomes_not_summaries_or_position(self):
+        base, cand = self.report("base"), self.report("fit")
+        cand["items"].reverse()
+        cand["category_pass_counts"]["code"]["passed"] = 500
+        rc, out, err = self.compare(base, cand)
+        self.assertEqual(rc, 0, err)
+        result = json.loads(out)
+        self.assertEqual(result["domains"]["code"]["baseline_passed"], 2)
+        self.assertEqual(result["domains"]["code"]["candidate_passed"], 1)
+        self.assertEqual(result["domains"]["code"]["regressions"], [{"id": "py", "repeat": 2}])
+        self.assertEqual(result["domains"]["reason"]["improvements"], [{"id": "rs", "repeat": 2}])
+        self.assertEqual(result["domains"]["ja"]["pairs"], 2)
+
+    def test_missing_changed_or_incomplete_evidence_is_not_compared(self):
+        for name in ("thinking", "stream", "seed", "budget", "missing", "duplicate", "type", "suite", "short_both"):
+            with self.subTest(name=name):
+                base, cand = self.report("base"), self.report("fit")
+                if name == "thinking":
+                    cand["conditions"]["thinking"] = False
+                elif name == "stream":
+                    cand["conditions"].pop("stream", None)
+                elif name == "seed":
+                    cand["conditions"]["seed"] = 43
+                elif name == "budget":
+                    cand["conditions"]["max_tokens"] += 1
+                elif name == "missing":
+                    cand["items"].pop()
+                elif name == "duplicate":
+                    cand["items"].append(dict(cand["items"][0]))
+                elif name == "type":
+                    cand["items"][0]["pass"] = "false"
+                elif name == "suite":
+                    self.dataset.write_text(self.dataset.read_text() + "\n")
+                elif name == "short_both":
+                    base["items"].pop()
+                    cand["items"].pop()
+                rc, out, err = self.compare(base, cand)
+                self.assertEqual(rc, 2, err)
+                self.assertFalse(out)
+                self.assertIn("Cannot compare", err)
+                if name == "suite":
+                    self.dataset.write_text(json.dumps({"items": self.dataset_items}))
 
 
 if __name__ == "__main__":

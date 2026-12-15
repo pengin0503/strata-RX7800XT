@@ -40,6 +40,7 @@ else:
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "terminal" / "tools"))
 from gguf_reader import GGUFFile  # noqa: E402
 
+PLAIN_SPEC = "plain-vs-spec"  # long suite: same build, no drafter vs MTP+suffix
 VALID_CAP_MIBS = (DISPLAY_CAP_MIB, HEADLESS_CAP_MIB)
 MALL_SAFE_CAP_MIB = 52
 # Presence-only flags checked via `getenv(...) != nullptr` in the engine:
@@ -84,6 +85,8 @@ ARMS = {
     "dpp": ("ATTN_RDNA3_DPP", "0", "1", {}),
     # The Q8_0 PLE uses the generic upload branch, not the IQ4_NL compact layout.
     "ple-copy": ("PLE_COPY_STREAM_GENERIC", "0", "1", {"PLE_COMPACT": "0"}),
+    "ple-compact-plan": ("PLE_COMPACT_PLAN", "0", "1", {"PLE_PAIR_PAGES": "1", "PLE_INDEXED_JOB_ORDER": "1"}),
+    "mtp-lookup-handoff": ("MTP_LOOKUP_HANDOFF", "0", "1", {}),
     "ple-q8-transfer": ("PLE_Q8_TRANSFER", "0", "1", {"PLE_TRANSFER_PROBE": "1", "PLE_BATCH": "1",
                                                       "PLE_COPY_STREAM_GENERIC": "1", "PLE_COMPACT": "0"}),
     "ple-q8-image": ("PLE_Q8_IMAGE", "0", "1", {"PLE_Q8_TRANSFER": "1", "PLE_TRANSFER_PROBE": "1",
@@ -95,6 +98,7 @@ ARMS = {
     "topk-mass": ("SWIFT_TOPK_MASS", None, "0.92", {"VERIFY_DEVICE_HITS": "1"}),
     "resident-router": ("SWIFT_RESIDENT_MARGIN", None, "0.125", {"VERIFY_DEVICE_HITS": "1"}),
     "nibble-layer": ("HIP_NIBBLE_LAYER", None, "0", {}),
+    "kv-paged-prefill": ("PF_KV_PAGED", "0", "1", {"KV_HOST_DMA": "1", "PF_KV_AB_PROBE": "1"}),
     "kv-hot": ("KV_HOT_RECENT", None, "8192", {"KV_HOT_SINK": "16"}),
     "kv-cold-q4": ("KV_COLD_Q4", None, "1", {"KV_HOT_RECENT": "8192", "KV_HOT_SINK": "16"}),
     "compute-profile": (None, None, None, {}),
@@ -109,7 +113,7 @@ ARMS = {
     "profile": (None, None, None, {}),
 }
 PARTIAL_DEVICE_HITS_ARMS = {"topk-mid", "topk-mass", "resident-router", "mall-cold"}
-STREAMED_KV_ARMS = {"kv-hot", "kv-cold-q4"}
+STREAMED_KV_ARMS = {"kv-hot", "kv-cold-q4", "kv-paged-prefill"}
 COMPUTE_WRAPPER = Path(__file__).with_name("RUN-WITH-GFX1101-COMPUTE-PROFILE.sh")
 LIMIT = 0.006
 
@@ -146,9 +150,8 @@ def clean_env():
 def arm_env(arm, cap_mib=DISPLAY_CAP_MIB):
     require(not isinstance(cap_mib, bool) and cap_mib in VALID_CAP_MIBS,
             f"invalid VRAM cap: {cap_mib} (expected {DISPLAY_CAP_MIB} display or {HEADLESS_CAP_MIB} headless)")
-    # Only the long suite accepts a binary contrast. No switch or other
-    # prerequisite may differ when the executable itself is the treatment.
-    flag, a, b, extra = (None, None, None, {}) if arm == "binary" else ARMS[arm]
+    # Long-suite contrasts use the same controlled environment for both sides.
+    flag, a, b, extra = (None, None, None, {}) if arm in {"binary", PLAIN_SPEC} else ARMS[arm]
     if flag in PRESENCE_ONLY_FLAGS:
         require(a is None, f"presence-only flag {flag} must be unset (None) in baseline arm A, not {a!r}")
     for key, val in extra.items():
@@ -399,7 +402,7 @@ def validate_assets(a, prompts, arm=None, candidate=None, *, hash_cache=None):
     }
     for path, expected in digests.items():
         require(input_hash(path, stamps[path], hash_cache) == expected, f"stale or mismatched iq_pack digest: {path}")
-    if candidate_binary:
+    if candidate_binary or arm == PLAIN_SPEC:
         # Pin even large PLE/MTP files to the exact bytes in this comparison.
         # These hashes identify inputs, not proof of upstream provenance.
         digests.update(binary_hashes)
@@ -460,10 +463,70 @@ def kv_evidence(text, arm, side, resident, context, prompt_tokens):
                 "missing or inconsistent Swift cold Q4_64 host evidence")
     else:
         require(not cold, "unexpected cold Q4_64 host storage")
-    return {"resident": rounded, "context": context, "cold_bytes_per_layer": saved}
+    result = {"resident": rounded, "context": context, "cold_bytes_per_layer": saved}
+    if arm == "kv-paged-prefill":
+        rows = [line for line in text.splitlines() if line.startswith("strata prefill: paged KV ")]
+        require(len(rows) == int(side == "B"), "missing or unexpected paged KV prefill evidence")
+        result["paged_prefill"] = None
+        if rows:
+            stats = re.fullmatch(r"strata prefill: paged KV \(no full-prefix staging\), "
+                                 r"resident-map cumulative misses=(\d+) lookups=(\d+) calls=(\d+)", rows[0])
+            require(stats, "malformed paged KV prefill evidence")
+            misses, lookups, calls = map(int, stats.groups())
+            require(0 < calls <= lookups and 0 < misses <= lookups, "paged KV prefill did not resolve pages")
+            result["paged_prefill"] = dict(misses=misses, lookups=lookups, calls=calls)
+    return result
 
+
+def ple_compact_evidence(text, side):
+    rows = [row for row in text.splitlines() if row.startswith("  ple io: ")]
+    require(len(rows) == 1, "missing or duplicate Direct PLE report")
+    plans = re.findall(r", compact plans=([1-9][0-9]*)(?=,|$)", rows[0])
+    require(len(plans) == int(side == "B") and rows[0].count("compact plans=") == len(plans),
+            "unexpected or inactive compact Direct PLE plan")
+    return int(plans[0]) if plans else 0
+
+
+def mtp_handoff_evidence(text, side, timed):
+    lines = [row for row in text.splitlines() if row.startswith("strata MTP lookup: ")]
+    require(len(lines) == int(side == "B"), "missing or unexpected native MTP lookup handoff")
+    if not lines:
+        return 0
+    stat = re.fullmatch(r"strata MTP lookup: ([0-9]+) neural rounds bypassed \(generate\)", lines[0])
+    require(stat, "malformed native MTP lookup handoff count")
+    count = int(stat[1])
+    require(not timed or count > 0, "timed prompt did not exercise the MTP lookup handoff")
+    return count
+
+
+def prefill_chunk_shape(text, prompt_tokens):
+    raw = counter(text, r"strata prefill: KV comparison chunks=([0-9]+(?:,[0-9]+)*)$")
+    chunks = [int(n) for n in raw.split(",")]
+    require(all(chunks) and sum(chunks) == prompt_tokens - 1,
+            "prefill chunk evidence does not cover the fresh prompt")
+    return chunks
+
+
+def expert_placement(text, slots):
+    # Startup profiles and placement can differ without changing model bytes.
+    # In this contrast, hold the real VRAM allocation and RAM complement fixed.
+    actual, gpu_gib = counter(text, r"strata generate: expert cache (\d+) slots, ([\d.]+) GiB of VRAM; policy is$")
+    filled, capacity = counter(text, r"strata generate: pre-filled (\d+) of (\d+) slots from the profile in ")
+    require(int(actual) == int(filled) == int(capacity) == slots and 0 < float(gpu_gib) < math.inf,
+            "expert cache allocation or profile fill changed")
+    ram_gib, lock, resident = counter(
+        text, r"strata generate: resident RAM mode: ([\d.]+) GiB of experts in RAM "
+              r"\((page-locked|locked|pageable)\), (\d+) in the GPU cache; adaptive swaps off$")
+    require(0 < float(ram_gib) < math.inf and int(resident) == slots, "resident expert complement changed")
+    return dict(slots=slots, gpu_gib=float(gpu_gib), ram_gib=float(ram_gib), ram_mode=lock)
 
 def validate(a, *, hash_cache=None):
+    slots = getattr(a, "expert_cache_slots", None)
+    if a.arm == "kv-paged-prefill":
+        require(slots is not None, "paged KV comparison requires --expert-cache-slots")
+    if slots is not None:
+        require(40 <= slots <= 40 * 256 and slots % 40 == 0,
+                "--expert-cache-slots must give 1..256 slots per layer across all 40 layers")
     require((a.arm == "lt-warm") == bool(a.lt_tuning), "--lt-tuning is required only for --arm lt-warm")
     require((a.arm == "compute-profile") == bool(a.compute_card),
             "--compute-card is required only for --arm compute-profile")
@@ -490,6 +553,7 @@ def validate(a, *, hash_cache=None):
     require(a.arm != "kv-cold-q4" or _cold_bytes_per_layer(len(prompt)) > 0,
             "cold KV needs a whole page between the sink and recent window")
     require(a.arm != "ple-copy" or len(prompt) - 1 > 16384, "PLE overlap needs multiple prefill chunks")
+    require(a.arm != "ple-compact-plan" or len(prompt) - 1 >= 256, "compact Direct PLE needs at least 4,096 rows")
     require(a.arm not in {"ple-q8-transfer", "ple-q8-image"} or len(prompt) - 1 >= 4096, "PLE transfer requires >=4096 prefill tokens")
     require(a.decode_bin_tokens == 0 or a.decode_bin_tokens >= 8, "--decode-bin-tokens must be 0 or >= 8")
     require(a.arm not in SPEC_ARMS or not a.decode_bin_tokens,
@@ -498,26 +562,41 @@ def validate(a, *, hash_cache=None):
     return stamps, prompt, vocab, draft, digests
 
 
-def engine_command(a, profile, extra, *, spec=3):
+def engine_command(a, profile, extra, *, spec=3, plain=False):
+    draft = [] if plain else ["--mtp", a.mtp, "--mtp-draft-vocab", a.vocab]
+    cache = getattr(a, "expert_cache_slots", None) or "auto"
     resident = getattr(a, "kv_resident", 0)
     kv = ["--kv-resident", resident] if resident else []
     return list(map(str, (a.binary, "--pack", a.pack, "--native", a.native,
                           "--ple-gguf", a.ple, "--ple-io", "direct",
-                          "--expert-profile", profile, "--expert-cache", "auto",
+                          "--expert-profile", profile, "--expert-cache", cache,
                           "--expert-cache-per-layer", "--resident-experts", "--kv", "int8",
-                          "--mtp", a.mtp, "--mtp-draft-vocab", a.vocab, "--spec", spec, *extra,
+                          *draft, "--spec", spec, *extra,
                           "--prefill", 16384, "--max-context", getattr(a, "max_context", 32768), *kv, "--greedy")))
 
 
 def command(a, side):
     profile = a.candidate_profile if side == "B" and a.arm == "profile" else a.profile
     spec, suffix = spec_settings(a.arm, side)
+    plain = a.arm == PLAIN_SPEC and side == "A"
+    # Native IQ rejects --spec 1. Keep the same five-row verifier capacity
+    # while the plain path uses a single row and never loads a drafter.
+    if plain:
+        spec, suffix = 5, 0
     extra = ["--suffix-draft", suffix]
+    if plain:
+        extra += ["--mtp-max-t", 1]
+    if a.arm == PLAIN_SPEC:
+        extra += ["--lookup-max-t", 0, "--adapt-every", 0, "--adapt-swaps", 0, "--no-prefill-borrow"]
     if a.arm == "q4-packed" or (side == "B" and a.arm == "q4-head"):
         extra += ["--mtp-q4", "head"]
     if a.arm in PARTIAL_DEVICE_HITS_ARMS:
         extra += ["--pcie-frac", 0]
-    cmd = engine_command(a, profile, extra, spec=spec) + ["--tokens-file", str(a.tokens), "--max-new", str(a.max_new)]
+    if a.arm == "ple-compact-plan":
+        extra += ["--stats"]
+    if a.arm == "kv-paged-prefill":
+        extra += ["--no-prefill-borrow"]
+    cmd = engine_command(a, profile, extra, spec=spec, plain=plain) + ["--tokens-file", str(a.tokens), "--max-new", str(a.max_new)]
     if a.arm == "compute-profile" and side == "B":
         # Time-limit the engine inside the wrapper, not the wrapper itself.
         # subprocess.run(timeout=...) would SIGKILL the restoration trap.
@@ -660,7 +739,57 @@ def spec_totals(text, count):
     return dict(rounds=rounds, width=width, accepted=accepted, drafts=drafts)
 
 
-def decode_bins(path, text, count, step, decode_ms, *, context_left=None, windows=None):
+def mode_evidence(text, totals, count, plain, quality):
+    rounds, width, offered, accepted = (totals[k] for k in ("rounds", "width", "drafts", "accepted"))
+    fields = counter(text, r"accepted per round +([^\n]+)$").split()
+    hist = []
+    for depth, entry in enumerate(fields):
+        value = re.fullmatch(rf"{depth}:(\d+)", entry)
+        require(value, "malformed accepted per round histogram")
+        hist.append(int(value[1]))
+    require(len(hist) == width and hist[0] >= 1 and sum(hist) == rounds
+            and sum(d * v for d, v in enumerate(hist)) == accepted, "inconsistent accepted per round histogram")
+    metrics = {"accepted_per_round": hist}
+    if plain:
+        require(rounds == count and offered == accepted == 0
+                and not re.search(r"^(suffix drafts|lookup chain|follow) +", text, re.M),
+                "plain run did not use only single rows")
+        return metrics
+    sfx_rounds, sfx_accepted, sfx_offered = map(int, counter(
+        text, r"suffix drafts +(\d+) windows, drafts accepted (\d+) of (\d+)$"))
+    require(0 <= sfx_rounds < rounds and sfx_accepted <= min(sfx_offered, accepted)
+            and sfx_offered <= min(sfx_rounds * (width - 1), offered), "inconsistent suffix drafts")
+    mtp_offered, mtp_accepted = offered - sfx_offered, accepted - sfx_accepted
+    require(mtp_accepted <= mtp_offered <= 2 * (rounds - 1 - sfx_rounds), "inconsistent MTP drafts")
+    require(quality or mtp_offered > 0, "no MTP draft proposals in the speculative sample")
+    metrics["draft_sources"] = {"suffix": {"rounds": sfx_rounds, "offered": sfx_offered, "accepted": sfx_accepted},
+                               "mtp": {"offered": mtp_offered, "accepted": mtp_accepted}}
+    return metrics
+
+
+def check_mode_trace(windows, metrics, plain):
+    hist = [0] * len(metrics["accepted_per_round"])
+    hist[0] = 1  # First TTFT window is not in the trace.
+    suffix = dict(rounds=0, offered=0, accepted=0)
+    tested, kept = [0] * (len(hist) - 1), [0] * (len(hist) - 1)
+    for _, rows, accepted, sfx in windows:
+        hist[accepted] += 1
+        if sfx:
+            suffix["rounds"] += 1
+            suffix["offered"] += rows - 1
+            suffix["accepted"] += accepted
+        # A depth counts as tested only if all preceding proposals passed.
+        for j in range(min(rows - 1, accepted + 1)):
+            tested[j] += 1
+            kept[j] += j < accepted
+    require(hist == metrics["accepted_per_round"]
+            and (plain or suffix == metrics["draft_sources"]["suffix"]),
+            "trace disagrees with accepted lengths or suffix drafts")
+    return [dict(depth=i, prefix_tested=n, prefix_accepted=k, conditional_acceptance=k/n if n else None)
+            for i, (n, k) in enumerate(zip(tested, kept), 1)]
+
+
+def decode_bins(path, text, count, step, decode_ms, *, context_left=None, windows=None, plain=False):
     """Single-run native STRATA_SPEC_TRACE, not --serve. Keep each round's full cost
     and emitted burst together, reporting actual 1-based boundaries instead of
     interpolating across them. Token 1 belongs to TTFT and has no trace record.
@@ -681,6 +810,7 @@ def decode_bins(path, text, count, step, decode_ms, *, context_left=None, window
             t, a = int(t), int(a)
             require(emitted < count and 0 <= a < t <= width and sfx in ("0", "1")
                     and (sfx == "1" or t <= 3), "invalid trace window")
+            require(not plain or (t == 1 and sfx == "0"), "non-plain dispatch in single-row trace")
             stamp = re.fullmatch(r"([0-9]+)(?:\.([0-9]{1,3}))?", duration)
             require(stamp, "invalid trace timing")
             us = int(stamp[1]) * 1000 + int((stamp[2] or "").ljust(3, "0"))
@@ -855,7 +985,12 @@ def run(a, *, hash_cache=None, dump_dir=None, check_run=None, pinned_inputs=None
         diagnostic = err.read_text(errors="replace")
         require("STRATA_LOGITS_DUMP copy failed" not in diagnostic
                 and "STRATA_LOGITS_DUMP write failed" not in diagnostic, f"{label}: LOGS capture failed")
-        require(f"draft head over {draft} tokens " in diagnostic, "draft subset not confirmed")
+        plain = a.arm == PLAIN_SPEC and side == "A"
+        if plain:
+            require(not re.search(r"^strata mtp:|^strata generate: DFlash2 drafter on", diagnostic, re.M),
+                    "plain run loaded a drafter")
+        else:
+            require(f"draft head over {draft} tokens " in diagnostic, "draft subset not confirmed")
         if "--mtp-q4" in report["commands"][side]:
             require("tokens as Q4_0" in diagnostic and ("Q4_0 packed Wave32" in diagnostic) ==
                     (a.arm == "q4-packed" and side == "B"), "wrong draft head path")
@@ -888,12 +1023,20 @@ def run(a, *, hash_cache=None, dump_dir=None, check_run=None, pinned_inputs=None
         check_inputs()
         output = log.read_text()
         ids, metrics = parse(output, prompt, count)
+        if a.arm == "ple-compact-plan":
+            metrics["compact_ple_plans"] = ple_compact_evidence(output, side)
         if a.arm in SPEC_ARMS:
             metrics["speculation"] = read_speculation(output, spec_settings(a.arm, side)[0], count=count)
         else:
             totals = spec_totals(output, count)
             require(totals["width"] == 5, "expected --spec 3 with two suffix rows")
             metrics["speculation"] = totals
+            if a.arm == PLAIN_SPEC:
+                metrics.update(mode_evidence(output, totals, count, plain, quality=dump is not None))
+        if a.arm == "mtp-lookup-handoff":
+            n = mtp_handoff_evidence(diagnostic, side, not dump)
+            require(n <= metrics["speculation"]["rounds"] - 1, "more MTP bypasses than possible rounds")
+            metrics["mtp_lookup_bypasses"] = n
         if not dump and a.arm == "early-ple":
             mode = counter(diagnostic, r"strata verify: Swift early PLE graph mode=([12])$")
             require(mode == env["STRATA_VERIFY_EARLY_PLE_FLAG"], "wrong early PLE path")
@@ -911,10 +1054,24 @@ def run(a, *, hash_cache=None, dump_dir=None, check_run=None, pinned_inputs=None
             metrics["shelf_ngram"] = shelf_ngram_evidence(diagnostic, side, a.arm)
         if a.arm in STREAMED_KV_ARMS:
             metrics["kv"] = kv_evidence(diagnostic, a.arm, side, a.kv_resident, a.max_context, len(prompt))
+        if a.arm == "kv-paged-prefill":
+            require("strata generate: prompt path allocates its own buffers (no cache slots to borrow)" in diagnostic
+                    and "strata generate: prompt path borrows" not in diagnostic,
+                    "prefill borrowed resident experts in a matched KV comparison")
+            chunks = prefill_chunk_shape(diagnostic, len(prompt))
+            require(report.setdefault("prefill_chunk_tokens", chunks) == chunks,
+                    "paged KV comparison used different prompt chunks")
+        if getattr(a, "expert_cache_slots", None) is not None:
+            placement = expert_placement(diagnostic, a.expert_cache_slots)
+            require(report.setdefault("expert_placement", placement) == placement,
+                    "expert placement differs across the comparison")
         if trace:
+            windows = [] if a.arm == PLAIN_SPEC else None
             metrics["decode_bins"] = decode_bins(
                 trace, output, count, a.decode_bin_tokens, metrics["decode_ms"],
-                context_left=a.max_context - len(prompt))
+                context_left=a.max_context - len(prompt), windows=windows, plain=plain)
+            if windows is not None:
+                metrics["traced_acceptance_by_depth"] = check_mode_trace(windows, metrics, plain)
         # Process wall time includes init and shutdown, unlike engine TTFT.
         require(math.isfinite(elapsed) and elapsed > 0, "invalid process elapsed seconds")
         metrics["process_seconds"] = elapsed
@@ -963,7 +1120,8 @@ def run(a, *, hash_cache=None, dump_dir=None, check_run=None, pinned_inputs=None
         require(ids == reference, "quality pair output mismatch")
         rows.append(committed(dump, len(prompt) - 1, n, vocab, q_metrics["speculation"]))
     report["quality_runs"] = quality_runs
-    exact = a.arm in {"lt-warm", "ple-q8-transfer", "ple-q8-image", "shelf-qsa-dense", "shelf-qsa-wave"}
+    exact = a.arm in {"lt-warm", "ple-q8-transfer", "ple-q8-image", "shelf-qsa-dense", "shelf-qsa-wave",
+                      "ple-compact-plan", "kv-paged-prefill"}
     report["quality_kl"] = [quality_kl(x, y, exact) for x, y in zip(*rows, strict=True)]
     if dump_dir is not None:
         # Reclaim suite tmpfs pages before the measured runs.
@@ -1030,6 +1188,7 @@ def parse_args(argv):
     parser.add_argument("--max-new", type=int, default=256)
     parser.add_argument("--max-context", type=int, default=32768)
     parser.add_argument("--kv-resident", type=int, default=0, help="explicit K/V streaming window, in cells")
+    parser.add_argument("--expert-cache-slots", type=int, help="verify identical per-layer allocation; required for kv-paged-prefill")
     parser.add_argument("--lt-tuning", type=Path, help="gfx1101 calibration shared by both lt-warm runs")
     parser.add_argument("--compute-card", help="explicit cardN for the compute-profile arm only (may require privileges)")
     parser.add_argument("--nibble-layer", type=int, help="explicit 0..39 for the optional Swift HIP nibble build")

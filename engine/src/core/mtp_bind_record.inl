@@ -327,6 +327,8 @@ void MtpDrafter::prepare_heads(HeadKind kind, int tokens, const int32_t* positio
                 if (native) native_rope_apply(row, row, heads, dim, rot, rope_scaling(), pos, cs);
                 else {
                     const auto& state = states ? *states[t] : st_;
+                    if (!state.cos_tab || !state.sin_tab)
+                        throw std::runtime_error("legacy MTP RoPE needs a session angle table");
                     rope_neox_apply(row, row, heads, dim, rot, state.cos_tab, state.sin_tab, pos, cs);
                 }
             }

@@ -253,7 +253,7 @@ uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_ro
 }
 
 uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, QsaState& st,
-                        const QsaState* share_rope, int64_t ring_cells) {
+                        const QsaState* share_rope, int64_t ring_cells, bool with_rope) {
     const QsaShapes s = qsa_shapes(g);
     const KvPlan p = kv_plan(s, max_cells, ring_cells);
     const int64_t pages = p.pages;
@@ -374,13 +374,12 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     st.idx_pooled_allocation = st.idx_pooled;
     st.idx_pooled_allocation_bytes = (size_t) (c.used - idx_pooled_begin);
     st.idx_block_pos = c.take<int32_t>(1);
-    if (share_rope != nullptr) {
-        st.cos_tab = share_rope->cos_tab;
-        st.sin_tab = share_rope->sin_tab;
-    } else {
-        st.cos_tab = c.take<float>((uint64_t) max_cells * (s.n_rot / 2));
-        st.sin_tab = c.take<float>((uint64_t) max_cells * (s.n_rot / 2));
-    }
+    const bool build_rope = with_rope && share_rope == nullptr;
+    st.owns_rope = false;
+    st.cos_tab = build_rope ? c.take<float>((uint64_t) max_cells * (s.n_rot / 2))
+                            : (share_rope ? share_rope->cos_tab : nullptr);
+    st.sin_tab = build_rope ? c.take<float>((uint64_t) max_cells * (s.n_rot / 2))
+                            : (share_rope ? share_rope->sin_tab : nullptr);
     const strata::kernels::QsaTokenLayout token(s.n_head);
     st.pos_dev = c.take<int32_t>(token.words);
     st.step = st.pos_dev + token.step_offset;
@@ -446,10 +445,10 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
             st.host.v_pool = hc.take<uint16_t>(hrows * s.head_dim);
         }
     }
-    // THE ROPE TABLE IS BUILT ON THE HOST IN FLOAT64 and uploaded once asynchronously on init_stream.
+    // If needed, the RoPE table is built in float64 on the host and copied once on init_stream.
     // Stage cos/sin and identity page_table in a single temporary pinned buffer (falling back to pageable vectors
     // if the pin budget declines) so init_stream transfers run as true async SDMA copies.
-    const size_t rope_elems = share_rope == nullptr ? (size_t) max_cells * (size_t) (s.n_rot / 2) : 0u;
+    const size_t rope_elems = build_rope ? (size_t) max_cells * (size_t) (s.n_rot / 2) : 0u;
     const size_t rope_bytes = rope_elems * sizeof(float);
     const size_t tab_bytes = p.mode == 0 ? (size_t) pages * sizeof(int32_t) : 0u;
     const size_t stage_bytes = align_up16(rope_bytes) + align_up16(rope_bytes) + tab_bytes;
@@ -468,7 +467,7 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     };
     std::vector<float> hc, hs;
     std::vector<int32_t> tab;
-    if (share_rope == nullptr) {
+    if (build_rope) {
         float* hc_ptr = nullptr;
         float* hs_ptr = nullptr;
         if (pinned_stage != nullptr) {

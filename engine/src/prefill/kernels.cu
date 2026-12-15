@@ -1,6 +1,7 @@
 // src/prefill/kernels.cu - see include/strata/prefill/kernels.hpp.
 // Supports AMD RX 7800 XT (gfx1101, Wave32, 60 CUs, 64 MiB Infinity Cache, ROCm 10.2 / HIP) and NVIDIA CUDA (sm_86 / sm_80+ / sm_70).
 #include "strata/prefill/kernels.hpp"
+#include "strata/prefill/paged_kv.hpp"
 #include "strata/kernels/f16_bits.hpp"
 #include "strata/core/hip_wave32_primitives.cuh"
 #if !defined(__HIPCC__)
@@ -121,13 +122,52 @@ inline unsigned blocks_capped(int64_t n, int64_t cap) {
 
 void kv_append(const float* K, const float* V, int64_t T, int64_t pos0, const int32_t* page_table, int64_t page_size,
                uint16_t* k_pool, uint16_t* v_pool, int8_t* k_q, int8_t* v_q, uint16_t* k_scale, uint16_t* v_scale,
-               void* stream, const strata::kernels::KvHostPools* host, const strata::kernels::KvHostPools* stage) {
+               void* stream, const strata::kernels::KvHostPools* host, const strata::kernels::KvHostPools* stage, int64_t stage_page0) {
     if (T <= 0) return;
-    kv_append_kernel<<<dim3((unsigned) T, 2, 8), 64, 0, (GpuStream) stream>>>(
-        K, V, pos0, page_table, page_size, k_pool, v_pool, k_q, v_q, k_scale, v_scale,
-        host ? *host : strata::kernels::KvHostPools{}, stage ? *stage : strata::kernels::KvHostPools{});
+    const dim3 grid((unsigned) T, 2, 8);
+    const auto h = host ? *host : strata::kernels::KvHostPools{};
+    const auto s = stage ? *stage : strata::kernels::KvHostPools{};
+    if (stage_page0 > 0)
+        kv_append_kernel<true><<<grid, 64, 0, (GpuStream) stream>>>(
+            K, V, pos0, page_table, page_size, k_pool, v_pool, k_q, v_q, k_scale, v_scale, h, s, stage_page0);
+    else
+        kv_append_kernel<false><<<grid, 64, 0, (GpuStream) stream>>>(
+            K, V, pos0, page_table, page_size, k_pool, v_pool, k_q, v_q, k_scale, v_scale, h, s, 0);
     check("kv_append");
 }
+
+#if defined(STRATA_USE_HIP)
+bool kv_append_paged_dma(const float* K, const float* V, int64_t T, int64_t pos0,
+                         const int32_t* page_table, const strata::kernels::KvHostPools& cache,
+                         const strata::kernels::KvHostPools& host, const strata::kernels::KvHostPools& stage, const strata::kernels::QsaShapes& s, void* stream) {
+    const auto a = paged_kv_append_span(pos0, T, s.page_size);
+    if (!K || !V || s.n_head_kv != 2 || s.head_dim != 256 || s.page_size != 4 ||
+        a.body == 0 || T > INT32_MAX || pos0 > INT32_MAX - T ||
+        !page_table || !cache.k_q || !cache.v_q || !cache.k_scale || !cache.v_scale ||
+        !host.k_q || !host.v_q || !host.k_scale || !host.v_scale || host.cold.active() ||
+        !stage.k_q || !stage.v_q || !stage.k_scale || !stage.v_scale)
+        return false;
+    const int64_t stride = s.n_head_kv * s.head_dim;
+    auto append = [&](int64_t start, int64_t n, bool bulk) {
+        if (n <= 0) return;
+        kv_append(K + start * stride, V + start * stride, n, pos0 + start, page_table, s.page_size,
+                  nullptr, nullptr, cache.k_q, cache.v_q, cache.k_scale, cache.v_scale, stream,
+                  bulk ? nullptr : &host, bulk ? &stage : nullptr, bulk ? (pos0 + start) / s.page_size : 0);
+    };
+    append(0, a.left, false);
+    append(a.left, a.body, true);
+    append(a.left + a.body, a.right, false);
+    // Slice forward within each pool; never construct a pointer before an allocation.
+    auto tail = host;
+    const uint64_t first = uint64_t(pos0 + a.left) * s.n_head_kv;
+    tail.k_q += first * s.head_dim; tail.v_q += first * s.head_dim;
+    tail.k_scale += first * (s.head_dim / 64); tail.v_scale += first * (s.head_dim / 64);
+    strata::kernels::QsaAttnPools source;
+    source.k_q = stage.k_q; source.v_q = stage.v_q; source.k_scale = stage.k_scale; source.v_scale = stage.v_scale;
+    strata::kernels::kv_unstage_to_host(source, tail, strata::kernels::kKvInt8, 0, a.body / s.page_size, s, stream);
+    return true;
+}
+#endif
 
 void set_act_f16(bool on) {
 #if !defined(__HIPCC__)

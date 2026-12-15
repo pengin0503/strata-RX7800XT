@@ -348,6 +348,13 @@ void run_qsa_kv_append(ImplT& m, const core::QsaState& st, const strata::kernels
             strata::kernels::fwht256_inplace_cuda(m.Kc, T * 2, cs);
             strata::kernels::fwht256_inplace_cuda(m.Vc, T * 2, cs);
         }
+#if defined(STRATA_USE_HIP)
+        if (m.kv_paged && m.stage.present() && kv_host_dma) {
+            strata::kernels::KvHostPools cache;
+            cache.k_q = st.k_q; cache.v_q = st.v_q; cache.k_scale = st.k_scale; cache.v_scale = st.v_scale;
+            if (kv_append_paged_dma(m.Kc, m.Vc, T, p0, st.page_table, cache, st.host, m.stage, s, cs)) return;
+        }
+#endif
         if (st.kv_q4)
             strata::kernels::kv_append_q4(st.k_q4, st.v_q4, st.page_table, p0, T, m.Kc, m.Vc, s, cs,
                                           host_w, staged ? &m.stage : nullptr);
@@ -360,6 +367,89 @@ void run_qsa_kv_append(ImplT& m, const core::QsaState& st, const strata::kernels
         strata::kernels::kv_unstage_to_host(pools_of(m.stage, m.ident_table), st.host,
                                             core::qsa_kv_format(st), p0 / s.page_size,
                                             (p0 + T + s.page_size - 1) / s.page_size, s, cs);
+}
+
+// The source rows were appended into the pinned authoritative image and into
+// already-resident pages on cs. Resolve a bounded union, finish reading it,
+// then allow the next union to evict it. No full-prefix image or DMA.
+template <typename ImplT>
+bool run_qsa_paged_attn(ImplT& m, const core::QsaState& st, const strata::kernels::QsaShapes& s,
+                        int64_t T, int64_t ld, bool old_attn, bool fuse_gate, bool allow_pattn,
+                        cudaStream_t cs, std::string& err) {
+    using namespace strata::kernels;
+    if (!paged_kv_state(st, s) || m.attn_batch <= 0) {
+        err = "prefill: the paged KV layout or slot capacity changed";
+        return false;
+    }
+    const QsaAttnPools pools = core::qsa_attn_pools(st);
+    const bool rotate = st.kv_rot;
+    const int64_t ld16 = ld > 0 ? ld : ZV;
+    const uint64_t scratch = uint64_t(m.attn_batch) * qsa_decode_attn_scratch_floats(m.cap, s);
+    for (int64_t at = 0; at < T;) {
+        const PagedKvSpan span = paged_kv_span(m.steps_host.data() + at * kStepCount, T - at,
+                                              st.n_slots, m.cap, s.page_size);
+        if (span.rows <= 0) {
+            err = "prefill: cannot cover the requested QSA pages in the resident KV pool";
+            return false;
+        }
+        const int64_t begin = at + span.resolve_first;
+        core::qsa_kv_resolve(st, *m.g, m.sel_ids + begin * m.cap, m.steps_dev + begin * kStepCount,
+                              span.resolve_rows, m.cap, cs);
+        auto* q = m.q + at * kQW;
+        auto* out = m.attn + at * kQW;
+        auto* qf = m.Qf + at * kQFull;
+        auto* output16 = m.attn_h + at * ld16;
+        auto* ids = m.sel_ids + at * m.cap;
+        auto* steps = m.steps_dev + at * kStepCount;
+        const bool gated = !old_attn && !rotate && fuse_gate &&
+            qsa_prompt_attn_batch_gated(q, pools, ids, steps, m.cap, s, qf, output16, ld16, span.rows, cs, T);
+        if (!gated) {
+            const bool tensor = !old_attn &&
+                qsa_prompt_attn_batch(q, pools, ids, steps, m.cap, s, out, span.rows, cs, T);
+            bool pattn = false;
+#if !defined(STRATA_GPU_METAL)
+            pattn = !tensor && allow_pattn && pattn_mode() != 0 &&
+                qsa_pattn_batch(q, pools, ids, steps, m.cap, s, m.attn_scratch, scratch, out, span.rows, cs);
+#else
+            (void) allow_pattn;
+            (void) scratch;
+#endif
+            if (!tensor && !pattn)
+                for (int64_t sub = 0; sub < span.rows; sub += m.attn_batch) {
+                    const int64_t nr = std::min(m.attn_batch, span.rows - sub);
+                    qsa_decode_attn_batch(q + sub * kQW, pools, ids + sub * m.cap, steps + sub * kStepCount,
+                                          m.cap, s, m.attn_scratch, out + sub * kQW, nr, cs);
+                }
+            if (rotate) fwht256_inplace_cuda(out, span.rows * kNHead, cs);
+            gate_attn(out, qf, output16, span.rows, cs, ld);
+        }
+        at += span.rows;
+    }
+    return true;
+}
+
+// Call after the existing request synchronization, before exposing a result.
+// Overflow is sticky; a missing D2H transfer is not evidence of success.
+inline bool check_paged_kv(const core::SessionState& ss, std::string& err) {
+    uint64_t misses = 0, lookups = 0, calls = 0;
+    for (int64_t i = ss.qsa_ord0; i < ss.qsa_ord0 + ss.qsa_alloc; ++i) {
+        const auto& map = ss.qsa_states[i].map;
+        uint64_t ctl[strata::kernels::kKvCtlInts / 2]{};
+        if (!map.ctl || cudaMemcpy(ctl, map.ctl, sizeof(ctl), cudaMemcpyDeviceToHost) != cudaSuccess) {
+            err = "prefill: cannot check the paged KV residency counters";
+            return false;
+        }
+        int32_t overflow = 0;
+        std::memcpy(&overflow, reinterpret_cast<const uint8_t*>(ctl) + 3 * sizeof(int32_t), sizeof(overflow));
+        if (overflow != 0) {
+            err = "prefill: paged KV residency overflow; result refused";
+            return false;
+        }
+        misses += ctl[2]; lookups += ctl[3]; calls += ctl[4];
+    }
+    std::fprintf(stderr, "strata prefill: paged KV (no full-prefix staging), resident-map cumulative misses=%llu lookups=%llu calls=%llu\n",
+                 (unsigned long long) misses, (unsigned long long) lookups, (unsigned long long) calls);
+    return true;
 }
 
 template <typename ImplT>

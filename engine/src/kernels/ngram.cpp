@@ -853,7 +853,8 @@ bool PleTable::collect(float* out2560, std::string& err) {
     return true;
 }
 
-bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, std::string& err, bool* packed_q8) {
+bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, std::string& err, bool* packed_q8,
+                            const uint32_t* next_rows, size_t next_tokens, bool accept_hint) {
     if (packed_q8) *packed_q8 = false;
     if (n_tokens == 0) return true;
     if (rows == nullptr || out == nullptr) { err = "PleTable::gather_batch: null buffer"; return false; }
@@ -978,7 +979,9 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
             prompt_raw.resize(n * impl_->rb);
             raw = prompt_raw.data();
         }
-        const auto ticket = impl_->reader.issue(rows, n, raw);
+        const bool with_hint = direct_q8 && next_rows && next_tokens <= ((1u << 20) / PLE_N_HEADS);
+        const auto ticket = impl_->reader.issue(rows, n, raw, with_hint ? next_rows : nullptr,
+                                                with_hint ? next_tokens * PLE_N_HEADS : 0, direct_q8 && accept_hint);
         if (!impl_->reader.collect(ticket, err)) return false;
         if (direct_q8) {
             impl_->bytes_read += (uint64_t) n * impl_->rb;
@@ -1161,6 +1164,16 @@ std::string PleTable::io_report() const {
     if (s.retired_page_hits > 0 && n > 0 && n < (int) sizeof buf) {
         const int added = std::snprintf(buf + n, sizeof buf - (size_t) n, ", %llu rows reused from completed I/O slots",
                                         (unsigned long long) s.retired_page_hits);
+        if (added > 0) n += added;
+    }
+    if (s.compact_plans > 0 && n > 0 && n < (int) sizeof buf) {
+        const int added = std::snprintf(buf + n, sizeof buf - (size_t) n, ", compact plans=%llu",
+                                        (unsigned long long)s.compact_plans);
+        if (added > 0) n += added;
+    }
+    if (s.lookahead_hits > 0 && n > 0 && n < (int) sizeof buf) {
+        const int added = std::snprintf(buf + n, sizeof buf - (size_t)n, ", lookahead rows=%llu",
+                                        (unsigned long long)s.lookahead_hits);
         if (added > 0) n += added;
     }
     if (s.keepalive_reads > 0 && n > 0 && n < (int) sizeof buf)

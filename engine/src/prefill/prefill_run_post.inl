@@ -34,6 +34,15 @@
         std::fprintf(stderr, "strata KV prefetch: %lld layer prefixes, single existing staging pool\n",
                      (long long) kv_prefetches);
     }
+    if (m.kv_paged && !check_paged_kv(ss, err)) return false;
+    if (kv_compare_chunks && !kv_chunk_shape.empty()) {
+        std::string seq;
+        for (int64_t t : kv_chunk_shape) {
+            if (!seq.empty()) seq += ',';
+            seq += std::to_string(t);
+        }
+        std::fprintf(stderr, "strata prefill: KV comparison chunks=%s\n", seq.c_str());
+    }
     stats_.ms_total += ms_since(t_start);
 #if !defined(STRATA_GPU_METAL)
     if (strata::kernels::qsa_two_pass_on()) {   // STRATA_SELECT_TWO_PASS: what the two-pass scorer did in this prompt

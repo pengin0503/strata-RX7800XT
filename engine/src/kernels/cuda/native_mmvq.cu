@@ -573,6 +573,7 @@ static int dense_i8_tc_min_t() {
     return (e != nullptr && e[0] != '\0' && !mmvq_env_disabled(e)) ? std::max(1, std::atoi(e)) : 9;
 }
 
+#include "native_shared_q8_swiglu.cuh"
 #include "native_mmvq_fused.cuh"
 
 void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* y,

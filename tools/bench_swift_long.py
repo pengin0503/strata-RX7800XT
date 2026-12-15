@@ -3,7 +3,7 @@
 
 Use --candidate-binary for build B, or --arm for a single-build flag contrast.
 See docs/SWIFT_LONG_AB.md. This is a timing screen,
-never an adoption verdict. Only the standard native --spec 3 + suffix path.
+never an adoption verdict. Compare a flag or build on the native speculative path, or plain T=1 vs MTP+suffix.
 """
 import argparse
 import hashlib
@@ -26,6 +26,8 @@ else:
 require = bench.require
 BIN = 1024
 LONG = 32768
+MAX_NATIVE_CONTEXT = 1048576
+PREFILL_8K = 8192
 # Qwen4 IDs in terminal/tools/qwen4_intake.py and engine/src/program/generate_cli.hpp.
 EOS = {248044, 248046}
 THINK = (248045, 74455, 198, 248068)  # <|im_start|>assistant\n<think>
@@ -156,25 +158,60 @@ def trace_summary(runs, count, untraced):
     }
 
 
+def declared_unscaled_context(path, needed):
+    # Use model metadata, not the CLI's requested arena size or a name.
+    # For a native-context claim, do not disable a model's built-in scaling
+    # with an override or count an unvalidated extrapolated position.
+    md = bench.GGUFFile(path).metadata
+    require(md.get("general.architecture") == "qwen4exp", "missing qwen4exp GGUF architecture")
+    limit = md.get("qwen4exp.context_length")
+    require(type(limit) is int and limit >= needed, "missing or insufficient qwen4exp.context_length")
+    rope_type = md.get("qwen4exp.rope.scaling.type", "none")
+    factor = md.get("qwen4exp.rope.scaling.factor", 1)
+    origin = md.get("qwen4exp.rope.scaling.original_context_length", limit)
+    require(rope_type in ("", "none") and type(factor) in (int, float) and 0 < factor <= 1
+            and type(origin) is int and origin >= needed,
+            "RoPE extension or unverified original context; not a native capacity result")
+    return limit
+
+
 def prepare(a, cache):
-    require(40960 <= a.max_context <= 1048576, "need --max-context >= 40960 for 32K + 8K")
+    require(40960 <= a.max_context <= MAX_NATIVE_CONTEXT, "need --max-context >= 40960 (ceiling 1048576)")
     require(a.repeats >= 3, "need at least three timed pairs")
     # "strata" as argv[0] would search PATH, not necessarily launch the
     # executable whose bytes were validated in this working directory.
     a.binary = a.binary.absolute()
     if a.arm == "binary":
         a.candidate_binary = a.candidate_binary.absolute()
+    modes = a.arm == bench.PLAIN_SPEC
+    require(modes == (a.prefill_8k is not None) == (a.expert_cache_slots is not None),
+            "--prefill-8k and --expert-cache-slots are required only with --plain-vs-spec")
     paths = {"ja": a.ja, "code": a.code, "long": a.long}
+    if modes:
+        require(40 <= a.expert_cache_slots <= 40 * 256 and a.expert_cache_slots % 40 == 0,
+                "--expert-cache-slots must give 1..256 slots per layer across all 40 layers")
+        paths["prefill_8192"] = a.prefill_8k
+    require(not a.long_at_cap or modes, "--long-at-cap requires matched --plain-vs-spec runs")
+    require(a.long_max_new is None or a.long_at_cap, "--long-max-new requires --long-at-cap")
+    long_new = a.long_max_new or 8192
+    long_prompt = a.max_context - long_new if a.long_at_cap else LONG
+    require(long_prompt >= LONG, "need at least 32768 input IDs in addition to the output budget")
     stamps, vocab, draft, digests = bench.validate_assets(a, paths.values(), a.arm, hash_cache=cache)
+    context = None
+    if a.long_at_cap:
+        context = dict(gguf_declared_context=declared_unscaled_context(a.native, a.max_context),
+                       max_new=long_new, prompt_tokens=long_prompt, input_plus_output=a.max_context)
     binaries = {"A": a.binary, "B": a.candidate_binary if a.arm == "binary" else a.binary}
     hashes = {side: bench.input_hash(path, stamps[path], cache) for side, path in binaries.items()}
     require(vocab == 248320 and draft == 95324, "expected Swift Qwen4 and 95,324 draft IDs")
-    prompts = {k: bench.read_prompt(p, vocab, 8192 if k == "long" else 256, a.max_context)
+    prompts = {k: bench.read_prompt(p, vocab, long_new if k == "long" else 256, a.max_context)
                for k, p in paths.items()}
     require(len(prompts["ja"]) <= 2048 and len(prompts["code"]) <= 2048 and prompts["ja"] != prompts["code"],
             "JA and code need distinct 2..2048-token inputs")
+    if modes:
+        require(len(prompts["prefill_8192"]) == PREFILL_8K, "8K prefill needs exactly 8192 novel prompt IDs")
     ids = prompts["long"]
-    require(len(ids) == LONG, "long input must be exactly 32768 IDs; no truncation or padding")
+    require(len(ids) == long_prompt, f"long input must be exactly {long_prompt} IDs; no truncation or padding")
     if a.workload == "thinking":
         require(tuple(ids[-4:]) == THINK or tuple(ids[-5:]) == THINK + (198,),
                 "thinking needs a final Qwen4 assistant turn opening <think>")
@@ -183,9 +220,11 @@ def prepare(a, cache):
     env = dict(zip("AB", bench.arm_env(a.arm, vram["cap_mib"])))
     plan = []
     cases = []
-    for role, count, step in (("ja", 256, 0), ("code", 256, 0),
-                              ("long", 2048, 0), ("long", 2048, BIN),
-                              ("long", 8192, 0), ("long", 8192, BIN)):
+    matrix = [("ja", 256, 0), ("code", 256, 0)]
+    if modes:
+        matrix.append(("prefill_8192", 256, 0))
+    matrix += [("long", 2048, 0), ("long", 2048, BIN), ("long", long_new, 0), ("long", long_new, BIN)]
+    for role, count, step in matrix:
         key = f"long_{count}" if role == "long" else role
         name = key + ("_trace" if step else "")
         case = argparse.Namespace(**vars(a))
@@ -202,6 +241,9 @@ def prepare(a, cache):
         plan.append(dict(name=name, prompt_tokens=len(prompts[role]), max_new=count,
                          decode_bin_tokens=step, commands=commands))
     return stamps, cases, {
+        **({"context_at_cap": context} if context is not None else {}),
+        **({"decode_modes": {"A": "plain native T=1", "B": "native MTP+suffix"},
+            "expert_cache_slots_requested": a.expert_cache_slots} if modes else {}),
         "status": "dry-run" if a.dry_run else "incomplete", "adoption": False,
         "binary_sha256": hashes["A"], "binary_sha256_by_side": hashes,
         "input_sha256": {str(f): digests[f] for f in stamps if f in digests},
@@ -213,6 +255,7 @@ def prepare(a, cache):
         "vram": vram, "env": env,
         "device_filters": {key: os.environ.get(key) for key in DEVICE_FILTERS},
         "launch_scope": {"process": "fresh exec per sample after separate quality pair",
+                         **({"prompt_state": "fresh; no prompt or session reuse"} if modes else {}),
                          "cpu_page_cache": "uncontrolled after input hashing and quality launches",
                          "storage_cold_measured": False, "warm_process_measured": False},
         "quality_scope": "8 generated positions only; full greedy IDs checked separately, no corpus KLD or Needle",
@@ -220,11 +263,15 @@ def prepare(a, cache):
     }
 
 
-def screen(cases):
+def screen(cases, *, modes=False, long_new=8192):
     # Zero tolerance by design. A median observation is not statistical
     # significance. Never average a short regression away with long wins.
-    require(set(cases) == {"ja", "code", "long_2048", "long_8192"}
-            and all("trace" in cases[k] for k in ("long_2048", "long_8192")),
+    long_cases = ("long_2048", f"long_{long_new}")
+    expected = {"ja", "code", *long_cases}
+    if modes:
+        expected.add("prefill_8192")
+    require(set(cases) == expected
+            and all("trace" in cases[k] for k in long_cases),
             "incomplete suite: need both controls and traced/untraced long pairs")
     regressions = []
     trace_slowdowns = []
@@ -270,9 +317,11 @@ def screen(cases):
                 rule="paired medians; zero tolerance, not statistical significance; traces diagnostic only")
 
 
+
 def run(a):
-    require(not a.require_plan or (not a.dry_run and a.arm == "binary"),
-            "--require-plan is for live binary comparisons only")
+    modes = a.arm == bench.PLAIN_SPEC
+    require(not a.require_plan or (not a.dry_run and (a.arm == "binary" or modes)),
+            "--require-plan is for live fully hashed comparisons only")
     cache = {}
     stamps, cases, result = prepare(a, cache)
     if a.require_plan:
@@ -295,6 +344,7 @@ def run(a):
     runtime = result["runtime"] = dict(host_os=host.sysname, kernel_release=host.release,
                                        machine=host.machine, python=sys.version.split()[0], hip_version=None)
     reference = None
+    prefill_chunks = {}
     for (key, case), planned in zip(cases, result["plan"], strict=True):
         unchanged()
         long = case.tokens == a.long
@@ -303,10 +353,24 @@ def run(a):
             pack = bench.counter(diagnostic, r"strata generate: native pack: (.*) experts \(largest blob ")
             ple = bench.counter(diagnostic, r"strata generate: PLE on, table [1-9]\d* rows of (.+)$")
             require(pack == str(a.pack) and ple == str(a.ple), "wrong runtime native pack or PLE table")
+            if a.long_at_cap:
+                require(not re.search(r"^strata generate: (rope scaling|WARNING: --max-context .* is past)", diagnostic, re.M),
+                        "engine reported RoPE extension or a context beyond the trained length")
             require(metrics["zero_ssd_pass"], "missing or failed swap / spill evidence")
             check_times(metrics)
             gpu = native_diagnostics(diagnostic, planned["prompt_tokens"], metrics)
             inner = "inner_prefill_ms" in metrics
+            if modes:
+                require(gpu and inner, "missing RX 7800 XT or inner prefill evidence")
+                placement = bench.expert_placement(diagnostic, a.expert_cache_slots)
+                require(runtime.setdefault("expert_placement", placement) == placement,
+                        "expert cache or resident RAM placement changed")
+                metrics["expert_placement"] = placement
+                chunks = metrics["prefill_chunks"]
+                require(prefill_chunks.setdefault(key, chunks) == chunks, "prefill chunk count changed")
+                # First-token latency includes observing the final prompt
+                # position; don't count it as a position in kernel prefill.
+                metrics["prompt_through_first_token_tok_s"] = planned["prompt_tokens"] * 1000 / metrics["ttft_ms"]
             require(runtime.setdefault("engine_gpu", gpu) == gpu
                     and runtime.setdefault("inner_prefill_reported", inner) == inner,
                     f"{planned['name']} {metrics['label']}: native diagnostics changed")
@@ -338,12 +402,16 @@ def run(a):
             fields = ("prefill_ms", "prefill", "ttft_ms", "decode_ms", "decode", "process_seconds")
             if runtime["inner_prefill_reported"]:
                 fields += ("inner_prefill_ms", "inner_prefill_tok_s", "prefill_chunks")
+            if modes:
+                fields += ("prompt_through_first_token_tok_s",)
             result["cases"][key] = {
                 "output_sha256_le_i32": id_digest(ids),
+                **({"prompt_tokens": planned["prompt_tokens"], "committed_output_tokens": len(ids),
+                    "input_plus_output": planned["prompt_tokens"] + len(ids)} if a.long_at_cap else {}),
                 "untraced": {m: paired(runs, lambda r: r[m]) for m in fields},
             }
     unchanged()
-    result["screen"] = screen(result["cases"])
+    result["screen"] = screen(result["cases"], modes=modes, long_new=a.long_max_new or 8192)
     result["screen"]["missing_native_diagnostics"] = [
         key for key, present in (("engine_gpu", runtime["engine_gpu"]),
                                  ("inner_prefill", runtime["inner_prefill_reported"])) if not present]
@@ -361,10 +429,17 @@ def argument_parser(description=__doc__):
         parser.add_argument("--" + arg, type=Path, required=True)
     contrast = parser.add_mutually_exclusive_group(required=True)
     contrast.add_argument("--arm", choices=ARMS)
+    contrast.add_argument("--plain-vs-spec", action="store_true", help="compare native T=1 without a drafter against MTP+suffix")
+    parser.add_argument("--prefill-8k", type=Path, help="8192 IDs of fresh input for --plain-vs-spec")
+    parser.add_argument("--long-at-cap", action="store_true",
+                        help="test native context exactly filled by --long plus the longest continuation")
+    parser.add_argument("--long-max-new", type=int, choices=(8192, 32768, 131072),
+                        help="longest continuation at cap (default 8192); keep a 2048-token control")
+    parser.add_argument("--expert-cache-slots", type=int, help="matched per-layer allocation (total slots) for --plain-vs-spec")
     contrast.add_argument("--candidate-binary", type=Path,
                           help="compare --binary (A) with this executable (B), no flag contrast")
     parser.add_argument("--require-plan", type=Path,
-                        help="live binary comparison: require an exact --dry-run JSON match before launch")
+                        help="live fully hashed comparison: require an exact --dry-run JSON match before launch")
     parser.add_argument("--max-context", type=int, default=40960)
     parser.add_argument("--repeats", type=int, default=3)
     parser.add_argument("--vram-profile", choices=("display", "auto"), default="display")
@@ -377,6 +452,8 @@ def main(argv=None):
     args = argument_parser().parse_args(argv)
     if args.candidate_binary:
         args.arm = "binary"
+    elif args.plain_vs_spec:
+        args.arm = bench.PLAIN_SPEC
     try:
         result = run(args)
         print(json.dumps(result if args.dry_run else result["screen"], indent=2, allow_nan=False))

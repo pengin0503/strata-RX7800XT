@@ -211,7 +211,10 @@ public:
     /// With packed_q8, a direct GGUF Q8_0 prompt may instead return the original 34-byte blocks in
     /// the same full-sized output buffer. Only a successful collect sets *packed_q8; otherwise FP32
     /// on success, or no usable output on failure. Decode windows always retain the FP32 contract.
-    bool gather_batch(const uint32_t* rows, size_t n_tokens, float* out, std::string& err, bool* packed_q8 = nullptr);
+    // Optional next-chunk hints are used only on the packed Direct branch.
+    // The reader borrows their IDs during this call, not their output slab.
+    bool gather_batch(const uint32_t* rows, size_t n_tokens, float* out, std::string& err, bool* packed_q8 = nullptr,
+                      const uint32_t* next_rows = nullptr, size_t next_tokens = 0, bool accept_hint = false);
     /// STRATA_PLE_COMPACT: the same rows as their raw IQ4_NL bytes (n_tokens x 16 rows of PLE_ROW_BYTES; a row past the
     /// table: scale 0 and code 8 everywhere, which decode to the +0.0f gather_batch writes) for ple_iq4nl_dequant on the device.  False (nothing
     /// written) unless the table is in memory (--ple-io ram / mmap) and IQ4_NL.

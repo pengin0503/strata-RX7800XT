@@ -68,6 +68,43 @@ print(f'prefill  {len(prompt)-1} tokens in 1.0 ms  ->  {(len(prompt)-1)*1000}.00
 '''
 
 
+# Real subprocess; synthetic shape/counters, never physical GPU evidence.
+MODE_ENGINE = ENGINE.replace(
+    "print('strata mtp: draft head over 95324 tokens (1.1 MiB)', file=sys.stderr)",
+    """plain = '--mtp' not in sys.argv
+assert not any(k in os.environ for k in ('STRATA_SPEC_T_CYCLE', 'STRATA_SPEC_COST'))
+assert int(arg('--lookup-max-t')) == 0
+assert arg('--adapt-swaps') == '0' and arg('--adapt-every') == '0'
+assert '--no-prefill-borrow' in sys.argv
+if plain:
+    assert arg('--spec') == '5' and arg('--mtp-max-t') == '1' and arg('--suffix-draft') == '0'
+    assert '--mtp-draft-vocab' not in sys.argv
+else:
+    assert arg('--spec') == '3' and arg('--suffix-draft') == '3'
+    print('strata mtp: draft head over 95324 tokens (1.1 MiB)', file=sys.stderr)
+slots = int(arg('--expert-cache'))
+print(f'strata generate: expert cache {slots} slots, 4.00 GiB of VRAM; policy is', file=sys.stderr)
+print(f'strata generate: pre-filled {slots} of {slots} slots from the profile in 1.0 s (4000 MB/s); slot 0 verified', file=sys.stderr)
+print(f'strata generate: resident RAM mode: 6.00 GiB of experts in RAM (page-locked), {slots} in the GPU cache; adaptive swaps off', file=sys.stderr)
+print('strata generate: GPU 0: AMD Radeon RX 7800 XT (gfx1101)', file=sys.stderr)
+print(f'strata generate: prefill {len(prompt)-1} tokens in {1} chunks, 1.0 ms ({(len(prompt)-1)*1000}.0 tok/s); experts fake', file=sys.stderr)
+""").replace(
+    "treatment = os.environ['STRATA_VERIFY_FUSED_GUARD'] == '1'", "treatment = not plain"
+).replace(
+    "width = 1 if quality else min(3, n - emitted + 1)",
+    "width = 1 if plain or quality else min(3, n - emitted + 1)"
+).replace(
+    "lines = []", "lines = []\nhistogram = [1, 0, 0, 0, 0]"
+).replace(
+    "drafts += width - 1", "drafts += width - 1\n    histogram[width - 1] += 1"
+).replace(
+    "print('resident RAM", """if not plain:
+    print(f'suffix drafts {0} windows, drafts accepted {0} of {0}')
+print('accepted per round', *(f'{i}:{v}' for i, v in enumerate(histogram)))
+print('resident RAM"""
+)
+
+
 class SwiftLong(fixtures.SwiftFiles):
     def setUp(self):
         super().setUp()
@@ -139,6 +176,187 @@ class SwiftLong(fixtures.SwiftFiles):
         self.assertEqual(state['state'], 'pending-needle')
         self.assertEqual(set(state['reports']), set(queue.CASES))
         self.assertFalse(list(p['out'].rglob('*.logs.bin')))
+
+    def mode_args(self):
+        p = self.paths
+        p["binary"].write_text(MODE_ENGINE)
+        prefill = p["ja"].with_name("prefill-8192.ids")
+        prefill.write_text("1 " * 8191 + "2")
+        args = self.args[:-2] + ["--plain-vs-spec", "--prefill-8k", str(prefill),
+                                "--expert-cache-slots", "4000"]
+        return prefill, args
+
+    def test_plain_vs_spec_cli_keeps_single_row_and_8k_separate(self):
+        prefill, args = self.mode_args()
+        p = self.paths
+
+        def invoke(*extra):
+            return subprocess.run([sys.executable, "-B", suite.__file__, *args, *extra],
+                                  capture_output=True, text=True, timeout=120)
+
+        preview = invoke("--dry-run")
+        self.assertEqual(preview.returncode, 0, preview.stderr)
+        plan = json.loads(preview.stdout)
+        self.assertEqual(plan["arm"], "plain-vs-spec")
+        self.assertEqual(plan["input_sha256"][str(prefill)], suite.bench.sha(prefill))
+        self.assertEqual(plan["input_sha256"][str(p["mtp"] / "experts.bin")],
+                         suite.bench.sha(p["mtp"] / "experts.bin"))
+        pinned = prefill.with_name("preview.json")
+        pinned.write_text(preview.stdout)
+        ple = p["ple"].read_bytes()
+        p["ple"].write_bytes(ple[:-1] + bytes([ple[-1] ^ 1]))
+        blocked = invoke("--require-plan", str(pinned))
+        self.assertIn("differ from the dry-run plan", blocked.stderr)
+        self.assertFalse(p["out"].exists())
+        p["ple"].write_bytes(ple)
+        live = invoke("--require-plan", str(pinned))
+        self.assertEqual(live.returncode, 0, live.stderr)
+        data = json.loads((p["out"] / "suite.json").read_text())
+        self.assertFalse(data["adoption"])
+        self.assertEqual(data["launch_scope"]["prompt_state"], "fresh; no prompt or session reuse")
+        self.assertIn("prefill_8192", data["cases"])
+        evidence = data["cases"]["prefill_8192"]["untraced"]
+        self.assertEqual(evidence["prompt_through_first_token_tok_s"]["A"]["median"], 8192 / 0.0016)
+        self.assertEqual(evidence["prefill"]["A"]["median"], 8191000)
+        self.assertEqual(data["runtime"]["expert_placement"]["slots"], 4000)
+        for item in data["plan"]:
+            log = json.loads((p["out"] / item["name"] / "report.json").read_text())
+            self.assertEqual(log["quality_kl"], [0.0] * 8)
+            a_spec = next(r["speculation"] for r in log["runs"] if r["side"] == "A")
+            self.assertEqual((a_spec["rounds"], a_spec["drafts"], a_spec["accepted"]),
+                             (item["max_new"], 0, 0))
+            b_spec = next(r["speculation"] for r in log["runs"] if r["side"] == "B")
+            self.assertGreater(b_spec["drafts"], 0)
+            b_run = next(r for r in log["runs"] if r["side"] == "B")
+            self.assertEqual(b_run["draft_sources"]["mtp"]["offered"], b_spec["drafts"])
+            self.assertEqual(sum(b_run["accepted_per_round"]), b_spec["rounds"])
+            if item["decode_bin_tokens"]:
+                depth = b_run["traced_acceptance_by_depth"]
+                self.assertEqual(depth[0]["conditional_acceptance"], 1.0)
+                self.assertEqual(depth[1]["conditional_acceptance"], 1.0)
+                self.assertIsNone(depth[2]["conditional_acceptance"])
+        self.assertEqual(len(data["cases"]["long_8192"]["trace"]["bins"]), 8)
+        self.assertFalse(list(p["out"].rglob("*.logs.bin")))
+
+    def test_plain_vs_spec_blocks_incomplete_or_unmatched_evidence(self):
+        prefill, args = self.mode_args()
+        p = self.paths
+        for old, new, reason in (
+            ("expert cache {slots} slots", "expert cache {slots-1} slots", "expert cache"),
+            ("(gfx1101)", "(gfx1100)", "RX 7800 XT"),
+            ("min(3, n - emitted + 1)", "1", "draft proposals"),
+            ("1 if plain or quality else", "1 if quality else", "plain"),
+            ("prefill expert file bytes: 0", "old file counter", "swap / spill"),
+            ("{0} windows, drafts accepted {0} of {0}",
+             "{rounds} windows, drafts accepted {drafts} of {drafts}", "suffix"),
+            ("enumerate(histogram)", "enumerate([0, 0, 0, 0, 0])", "accepted per round"),
+            ("in {1} chunks", "in {1 if plain else 2} chunks", "prefill chunk"),
+            ("{width-1} 0 {duration", "{width-1} {0 if plain else 1} {duration", "trace disagrees"),
+        ):
+            with self.subTest(reason=reason):
+                p["binary"].write_text(MODE_ENGINE.replace(old, new))
+                self.assertNotEqual(p["binary"].read_text(), MODE_ENGINE)
+                out = p["out"].with_name(reason.replace("/", "_"))
+                trial = args.copy()
+                trial[trial.index("--out") + 1] = str(out)
+                self.stderr.seek(0)
+                self.stderr.truncate()
+                self.assertEqual(suite.main(trial), 1)
+                self.assertFalse((out / "suite.json").exists())
+                self.assertIn(reason, self.stderr.getvalue())
+        prefill.write_text("1 " * 8191)
+        self.assertEqual(suite.main(args + ["--dry-run"]), 1)
+        self.assertIn("8192", self.stderr.getvalue())
+        self.assertFalse(p["out"].exists())
+
+    def with_context_metadata(self, cap, *, scaling=None):
+        p = self.paths
+        native = self.original_native
+        entries = [("general.architecture", "qwen4exp")]
+        if cap is not None:
+            entries.append(("qwen4exp.context_length", cap))
+        if scaling:
+            entries.append(("qwen4exp.rope.scaling.type", scaling))
+        data = bytearray(native[:24])
+        struct.pack_into("<Q", data, 16, len(entries))
+        for key, value in entries:
+            data.extend(struct.pack("<Q", len(key)) + key.encode())
+            if type(value) is int:
+                data.extend(struct.pack("<II", 4, value))
+            else:
+                data.extend(struct.pack("<IQ", 8, len(value)) + value.encode())
+        data.extend(native[24:])
+        p["native"].write_bytes(data)
+        for name in ("experts.bin.src.json", "conversions.json"):
+            path = p["pack"] / name
+            obj = json.loads(path.read_text())
+            obj["source_sha256"] = [hashlib.sha256(data).hexdigest()]
+            obj["shards" if name.startswith("experts") else "source_shards"][0]["size"] = len(data)
+            path.write_text(json.dumps(obj))
+
+    def test_at_cap_1m_cli_plan_binds_header_and_output_headroom(self):
+        _, args = self.mode_args()
+        p = self.paths
+        self.original_native = p["native"].read_bytes()
+        cap, n = 1048576, 131072
+
+        def invoke(*extra):
+            return subprocess.run([sys.executable, "-B", suite.__file__, *args,
+                                   "--long-at-cap", "--long-max-new", str(n),
+                                   "--max-context", str(cap), "--dry-run", *extra],
+                                  capture_output=True, text=True, timeout=45)
+
+        n_prompt = cap - n
+        p["long"].write_text("2 " * (n_prompt - 4) + "248045 74455 198 248068")
+        self.assertIn("qwen4exp GGUF architecture", invoke().stderr)
+        for bad in (None, cap - 1, str(cap)):
+            with self.subTest(context_length=bad):
+                self.with_context_metadata(bad)
+                self.assertIn("context_length", invoke().stderr)
+        self.with_context_metadata(cap, scaling="yarn")
+        self.assertIn("RoPE", invoke().stderr)
+        self.with_context_metadata(cap)
+        result = invoke()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        plan = json.loads(result.stdout)
+        self.assertEqual(plan["context_at_cap"]["gguf_declared_context"], cap)
+        self.assertEqual(plan["context_at_cap"]["max_new"], n)
+        self.assertEqual(plan["context_at_cap"]["prompt_tokens"], n_prompt)
+        self.assertEqual(plan["context_at_cap"]["input_plus_output"], cap)
+        self.assertEqual(plan["status"], "dry-run")
+        self.assertFalse(plan["adoption"])
+        self.assertIn("long_131072_trace", [r["name"] for r in plan["plan"]])
+        self.assertFalse(p["out"].exists())
+        with p["long"].open("a") as file:
+            file.write(" 198")
+        result = invoke()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("generation/context length", result.stderr)
+
+    def test_at_cap_live_smaller_workload_binds_measured_tokens(self):
+        _, args = self.mode_args()
+        p = self.paths
+        self.original_native = p["native"].read_bytes()
+        self.with_context_metadata(1048576)
+        cap, n = 49152, 8192
+        p["long"].write_text("2 " * (cap - n - 4) + "248045 74455 198 248068")
+        trial = args + ["--long-at-cap", "--max-context", str(cap)]
+        result = subprocess.run([sys.executable, "-B", suite.__file__, *trial],
+                                capture_output=True, text=True, timeout=120)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        result = json.loads((p["out"] / "suite.json").read_text())
+        self.assertEqual(result["context_at_cap"]["input_plus_output"], cap)
+        self.assertEqual(result["cases"]["long_8192"]["committed_output_tokens"], n)
+        self.assertEqual(result["cases"]["long_8192"]["input_plus_output"], cap)
+        self.assertEqual(len(result["cases"]["long_8192"]["trace"]["bins"]), 8)
+        p["binary"].write_text(MODE_ENGINE +
+            "\nprint('strata generate: rope scaling yarn, factor 4', file=sys.stderr)\n")
+        alternate = trial.copy()
+        blocked = p["out"].with_name("runtime-extension")
+        alternate[alternate.index("--out") + 1] = str(blocked)
+        self.assertEqual(suite.main(alternate), 1)
+        self.assertIn("engine reported RoPE extension", self.stderr.getvalue())
+        self.assertFalse((blocked / "suite.json").exists())
 
     def binary_pair(self):
         a = self.paths["binary"]

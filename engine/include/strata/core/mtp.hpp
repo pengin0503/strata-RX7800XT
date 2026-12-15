@@ -145,6 +145,11 @@ public:
     bool draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* drafts, std::string& err,
                float* probs = nullptr, float min_p = 0.0f, int* n_drafts = nullptr, DraftResult* result = nullptr);
 
+    /// Update the MTP's committed K/V without producing draft logits. The
+    /// next verifier will try a deterministic lookup; lookahead is for PLE
+    /// prefetch only, never for a write into the MTP's cache.
+    bool lookup_context(const float* verified_R, const int32_t* outputs, int n_keep, int64_t pos,
+                        const int32_t* lookahead, int n_lookahead, std::string& err);
     /// --lookup-max-t: draft() for a window of up to kVerifyLongT rows (T may pass max_t()).  When the last accepted
     /// row is past max_t() rows, rows 0..a-1 are caught up as prefill() does and row a runs as a one-row round, so the
     /// drafter's K/V holds every accepted cell and its graphs keep max_t() rows.

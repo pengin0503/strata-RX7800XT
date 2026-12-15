@@ -261,7 +261,6 @@ __global__ void __launch_bounds__(256) rms_rope_rows_kernel(const float* in, int
                                                             float ext_factor, float mscale, const int32_t* __restrict__ mtab,
                                                             strata::kernels::RopeTab rt) {
     __shared__ __align__(16) float sh[32];
-    __shared__ __align__(16) float sv[256];
     const int64_t row = blockIdx.x;             // t * heads + h
     const int64_t t = row / heads, h = row - t * heads;
     const int tid = threadIdx.x;
@@ -275,18 +274,18 @@ __global__ void __launch_bounds__(256) rms_rope_rows_kernel(const float* in, int
     asm volatile("" : "+v"(ss));
 #endif
     const float sc = rsqrtf(block_sum(ss, sh) / (float) dim + eps);
-    if (tid < dim) sv[tid] = sc * x * w[tid];
-    qsa_lds_barrier();
     float* o = out + t * out_ts + h * dim;
     if (tid < 32) {                             // rope_kernel: one thread a (pair, pair + 32)
         const int pair = tid;
+        // Read the partner before either half writes, so in-place (in == out) stays safe.
+        const float partner = in[t * in_ts + h * in_hs + pair + 32];
         float c, s;
         rope_pair_cs<TAB>(rt, mtab, (int) (pos0 + t), pair, theta_scale, freq_scale, corr_low, corr_high, ext_factor, mscale, c, s);
-        const float a = sv[pair], b = sv[pair + 32];
+        const float a = sc * x * w[pair], b = sc * partner * w[pair + 32];
         o[pair] = a * c - b * s;
         o[pair + 32] = a * s + b * c;
     } else if (tid >= 64 && tid < dim) {
-        o[tid] = sv[tid];
+        o[tid] = sc * x * w[tid];
     }
 }
 __global__ void __launch_bounds__(256, 4) split_q_kernel(const float* __restrict__ qf, float* __restrict__ q, int64_t T) {
@@ -477,7 +476,7 @@ __global__ void __launch_bounds__(512) gr_upmix_kernel(const uint16_t* __restric
             s = fmaf(x, sigm(acc[c][i]), s);
         }
         s /= (float) HC;
-        mixed[t * N + d] = s;
+        if (mixed) mixed[t * N + d] = s;
         if (mixed16) mixed16[t * N + d] = act16(s);
         if (mixed_h) mixed_h[t * N + d] = hf(s);
     }
@@ -592,7 +591,7 @@ __global__ void __launch_bounds__(256, 2) gr_upmix_cuda_kernel(const uint16_t* _
                 }
                 sm[0] /= (float) HC;
                 sm[1] /= (float) HC;
-                *reinterpret_cast<float2*>(mixed + t * N + d) = make_float2(sm[0], sm[1]);
+                if (mixed) *reinterpret_cast<float2*>(mixed + t * N + d) = make_float2(sm[0], sm[1]);
                 if (mixed16)
                     *reinterpret_cast<uint32_t*>(mixed16 + t * N + d) =
                         (uint32_t) act16(sm[0]) | ((uint32_t) act16(sm[1]) << 16);

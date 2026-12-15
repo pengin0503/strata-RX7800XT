@@ -2660,7 +2660,10 @@ class OutputParser:
             delta, self._held = self._held + delta, ""
         self.buf += delta
         if self.schemas and delta:
+            raw_len = len(self.buf)
             self._held = self._prefixed(len(delta))
+            if self.ss == "raw" and len(self.buf) != raw_len:
+                self.sraw_checked = 0          # a rewritten prefix moved the raw value's tail
         return self._feed()
 
     def _feed(self) -> list[Event]:

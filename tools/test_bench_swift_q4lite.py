@@ -182,7 +182,24 @@ if wave or {mode!r} != 'silent':
         # Existing fake engine provides exact greedy output and KLD fixtures.
         self.assertNotEqual(self.run_bench("--arm", "spec-2", "--dry-run", "--decode-bin-tokens", "8"), 0)
         self.assertNotEqual(self.run_bench("--arm", "spec-2", "--out", str(path.parent / "missing-spec")), 0)
-        path.write_text(original + '\nimport sys\nwidth = sys.argv[sys.argv.index("--spec") + 1]\n'
+        fixed = "print('speculation  2 rounds of 5, drafts accepted 0 of 0 (0.000), 1.00 tokens per round')\n"
+        self.assertIn(fixed, original)
+        dump_block = """if 'STRATA_LOGITS_DUMP' in os.environ:
+    with open(os.environ['STRATA_LOGITS_DUMP'], 'wb') as dump:
+        for seq in range(2):
+            dump.write(struct.pack('<4iq', 0x53474F4C, 1, 4, seq, 2 + seq))
+            dump.write(struct.pack('<4f', 2, 0, 1, 0))
+"""
+        spec_dump = """if 'STRATA_LOGITS_DUMP' in os.environ:
+    with open(os.environ['STRATA_LOGITS_DUMP'], 'wb') as dump:
+        dump.write(struct.pack('<4iq', 0x53474F4C, 1, 4, 0, 2))
+        dump.write(struct.pack('<4f', 2, 0, 1, 0))
+        dump.write(struct.pack('<4iq', 0x53474F4C, 2, 4, 1, 3))
+        dump.write(struct.pack('<8f', 2, 0, 1, 0, 2, 0, 1, 0))
+"""
+        self.assertIn(dump_block, original)
+        path.write_text(original.replace(fixed, "").replace(dump_block, spec_dump) +
+                        '\nimport sys\nwidth = sys.argv[sys.argv.index("--spec") + 1]\n'
                         'print(f"speculation  2 rounds of {width}, drafts accepted 1 of 1 (1.000), 1.50 tokens per round")\n')
         self.assertEqual(self.run_bench("--arm", "spec-2"), 0, self.stderr.getvalue())
         report = json.loads((self.paths["out"] / "report.json").read_text())

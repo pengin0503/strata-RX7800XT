@@ -813,3 +813,37 @@ Path('needle.ids').write_text(' '.join(map(str,ids)))
 7. **18-Task Quality Evaluation (`tools/task_quality_harness.py`, `swift-heretic-iq3xxs-q8ple`, `seed=42, temp=0`):**
    - Baseline (`--no-thinking`, `max-tokens 512`, [report](bench-results/swift-quality-18task-base-20261215.json)): **`GOLD` (`16/18`, 88.89%)** — `JA 6/6` (mean `93.3`, hard leaks `0`, soft leaks `3`), `Code 5/6`, `Reason 5/6`, `111.55 tok/s` aggregate (`32.69s`), `0-SSD PASS`.
    - Thinking ON (`--reasoning-budget 512`, `max-tokens 1024`, [report](bench-results/swift-quality-18task-think512-20261215.json)): **`Reason 6/6` (100%)** (`reason_01_mod_exp` fixed; `ja_01/03/06` lifted), but `ja_02` had 1 hard leak and `code_03` hit 1024-token truncation (`15/18`, `121.28 tok/s` aggregate). Actionable takeaway: task-adaptive thinking policy + true `output.weight` (`2048×248320`) JA-fix LoRA / PLE projection-fit repack.
+
+
+---
+
+### 2026-12-15 (Session 3) — Lean 4 Formal Proofs, Top-K-First `router_top10`, Low-VGPR `native_gu_lds_n1/n2`, `mtp-heretic` & VRAM Cap Headroom Recovery
+
+**Environment:** Ubuntu 24.04.5 LTS, apt ROCm 10.2 (`gfx1101`, RX 7800 XT display `15360 MiB`, `pp_power_profile_mode=5 COMPUTE`), `STRATA_HC_Q8=0`, `STRATA_KV_FP8=0`, `STRATA_DRIVE_TEMP` UNSET, `0-SSD PASS` (`pswpin=0`, `pswpout=0`). Target: Swift Heretic `GSQ-RCO-IQ3_XXS` + `PLE-Q8_0` (`--ple-io direct`) + `expert-profile-swift-heretic.bin` + `mtp-heretic` + `draft_vocab_ja_code_95k.bin`.
+
+1. **Lean 4 (`v4.37.0`) Formal Verification ([`proofs/lean/StrataOptProofs.lean`](../proofs/lean/StrataOptProofs.lean)):**
+   - Mechanically proved (zero `sorry`, zero warnings) three decode optimization invariants:
+     - `router_renorm_floor_never_triggers` & `router_denom_cancellation`: for `n_expert <= 256` with any finite logit, `sum_topk / tot >= 2^-8 >> 2^-14` (`kRouterRenormFloor`), proving exact algebraic cancellation of the 256-element softmax denominator during top-k renormalization.
+     - `gu_lds_chunk_bounds`: exhaustive partition coverage of `[e0, e1)` for low-VGPR `cn = 1/2` split kernels.
+     - `wide_spec_commit_invariant`: commit/rollback bounds for speculative windows `2 <= w <= 16`.
+2. **Top-K-First `router_top10_w32_256_kernel` (`engine/src/kernels/cuda/router_top10.cu`, HIP default ON):**
+   - Eliminated 248/256 slow (1/16-rate on RDNA3) FP64 `exp()` calls and 24 VGPRs/lane by selecting Top-K in monotonic logit space and evaluating FP64 `exp()` only on the `k` selected lanes.
+   - `rocprofv3`: `router_top10_w32_256_kernel<true>` `11.40 -> 7.16 us/call` (`0.479 -> 0.305 ms/rnd`, **`-36.3%`**).
+   - Plain decode (`--spec 2 --suffix-draft 0`): `72.52 -> 75.13 tok/s` (`+3.60%`, `-0.48 ms/tok`).
+3. **Low-VGPR `native_gu_lds_n1_kernel` & `native_gu_lds_n2_kernel` (`iq_kernels_amd_lds.cuh`, `iq_kernels.cu`, HIP default ON, `STRATA_GU_LDS_LOWVGPR=2`):**
+   - Split single-token (`cap_entries <= 8`) and 2-token-paired (`T >= 2`) MoE Gate/Up kernels out of the 128–144 VGPR `dispatch_ntc4` monolithic kernel.
+   - `rocprofv3`: MoE Gate/Up `1.183 -> 1.071 ms/rnd` (`-9.5%`); combined with `native_down_lds_n16_kernel` (`0.775 -> 0.614 ms/rnd`, `-20.8%`).
+4. **VRAM Cap Double-Reserve Recovery (`--vram-reserve-mib 64`) + `STRATA_HIP_GRAPH=1` + `STRATA_VERIFY_DEVICE_HITS=1` + `mtp-heretic`:**
+   - Under `STRATA_VRAM_FIT_MODE=cap` (`15360 MiB`), lowering redundant `--vram-reserve-mib 512 -> 64` reclaimed `+400` GPU expert slots (`8,160 -> 8,560`, Plain `8,760 -> 9,160`) strictly inside the `15360 MiB` cap, cutting PCIe misses `0.38 -> 0.24-0.25/L` (`fetch_blobs_kernel` `1.015 -> 0.484 ms/rnd`, `-52.3%`).
+   - Switching from base `mtp-rt-q4` to Swift-matched `mtp-heretic` (`draft_vocab_ja_code_95k.bin`, bit-exact target hash `51db8196917e`): Code Spec `147.17 -> 156.03 tok/s` (`+6.02%`, accept `2.29 -> 2.42 tok/rnd`).
+5. **3-Run Median & 32K Needle 3/3 Verification (Full Winning Stack, `--pcie-frac 1`, `0-SSD PASS`):**
+   - **Code Spec `T=3` (256 tok, 3-run median):** **`156.06 tok/s`** (`155.77 / 156.06 / 156.09`, 3/3 bit-exact `hash=51db8196917e`, `+22.2%` vs Session 2 base `127.68`).
+   - **JA Spec `T=3` (256 tok, 3-run median):** **`127.67 tok/s`** (`127.58 / 127.67 / 127.78`, 3/3 bit-exact `hash=c4b8f32d9b5c`, `+12.9%` vs `113.13`).
+   - **32K Needle (`32,767 tok`, `--max-context 33280`):** Prefill **`3,793.80 tok/s`** (`+7.85%` vs `3,517.63`), post-32K decode `111.99 tok/s`, **Needle `3/3` PASS** (`TQ-81736`, `OX-49215`, `SZ-63084`), `0-SSD PASS`.
+   - **CI & Proofs:** `lean proofs/lean/StrataOptProofs.lean` PASS, `python3 tools/ci_hardware_free_all.py --quick` `8/8 PASS`.
+6. **Confirmed Rejections (Session 3, Do Not Repeat Unchanged):**
+   - `STRATA_HC_Q8=1` (`148.91 -> 147.96 tok/s`, output drift + slower) and `+ STRATA_GR_FUSED=1` (`147.20 tok/s`): **REJECTED**.
+   - `STRATA_RDNA_GR_STREAM=1` (`141.43 tok/s`), `STRATA_RDNA_GR_FINE_UP=1` (`147.62 tok/s`), and experimental `rdna_gr_up_w32` 32-row serial wave kernel (`146.53 -> 133.82 tok/s`, reverted due to lower MLP): **REJECTED**.
+   - `draft_vocab_ja_code_48k.bin` (`156.03 -> 106.59 tok/s`, accept `2.42 -> 1.66`), `--expert-cache-per-layer` off (`148.91 -> 132.23 tok/s`), `STRATA_VERIFY_DEVICE_PLAN=1` (`146.03 -> 143.85 tok/s`), `--spec 4/5/6` with current 1-layer MTP (`139.42 / 127.95 / 114.87 tok/s` due to 4th+ token acceptance drop & PCIe miss growth): **REJECTED**.
+7. **Remaining Gap to First-Target Spec (`260 tok/s` Plain / `1,000 tok/s` Spec):**
+   - Current verified peaks remain far below `260 / 1,000 tok/s`. Breaking past `200–1,000 tok/s` without degrading quality requires: (a) deeper/higher-acceptance Swift drafter (DFlash2 / self-distilled multi-step drafter for `spec 6..12`), (b) Dense MMVQ + BF16 GEMV (`3.73 ms/rnd`) and HC (`2.21 ms/rnd`) structural fusion, and (c) headless iGPU display (`15872 MiB`) to approach 100% expert VRAM residency.

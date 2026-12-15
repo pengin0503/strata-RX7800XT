@@ -611,13 +611,34 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     const bool lds_gu = !nib_layout(L) && (em0 == 5 || em0 == 6 || em0 == 7 || em0 == 8) && ((kExpLds16 && L.gu_type == 16) || L.gu_type == 18 || L.gu_type == 21 || L.gu_type == 22 || L.gu_type == 23);
     if (lds_gu) {
         const dim3 gl((unsigned) ((2 * L.n_ff + LDS_RB - 1) / LDS_RB), (unsigned) cap_groups);
-        const size_t sh = (size_t) LDS_NT * (size_t) (L.n_embd / 32) * sizeof(block_q8_1);
-        switch (L.gu_type) {
-            case 16: if (em0 >= 7) native_gu_lds_kernel<16, 1, true><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); else if (em0 == 6) native_gu_lds_kernel<16, 1><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); else native_gu_lds_kernel<16, 0><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); break;
-            case 18: if (em0 >= 7) native_gu_lds_kernel<18, 1, true><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); else if (em0 == 6) native_gu_lds_kernel<18, 1><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); else native_gu_lds_kernel<18, 0><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); break;
-            case 21: if (em0 >= 7) native_gu_lds_kernel<21, 1, true><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); else if (em0 == 6) native_gu_lds_kernel<21, 1><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); else native_gu_lds_kernel<21, 0><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); break;
-            case 23: if (em0 >= 7) native_gu_lds_kernel<23, 1, true><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); else native_gu_lds_kernel<23, 1><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); break;
-            default: if (em0 >= 7) native_gu_lds_kernel<22, 1, true><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); else if (em0 == 6) native_gu_lds_kernel<22, 1><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); else native_gu_lds_kernel<22, 0><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); break;
+        static const int gu_lowvgpr = env_int_or("STRATA_GU_LDS_LOWVGPR", 2);
+        if (em0 >= 7 && gu_lowvgpr >= 1 && cap_entries <= 8) {
+            const size_t sh1 = (size_t) (L.n_embd / 32) * sizeof(block_q8_1);
+            switch (L.gu_type) {
+                case 16: native_gu_lds_n1_kernel<16, 1><<<gl, 256, sh1, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); break;
+                case 18: native_gu_lds_n1_kernel<18, 1><<<gl, 256, sh1, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); break;
+                case 21: native_gu_lds_n1_kernel<21, 1><<<gl, 256, sh1, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); break;
+                case 23: native_gu_lds_n1_kernel<23, 1><<<gl, 256, sh1, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); break;
+                default: native_gu_lds_n1_kernel<22, 1><<<gl, 256, sh1, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); break;
+            }
+        } else if (em0 >= 7 && gu_lowvgpr >= 2) {
+            const size_t sh2 = 2u * (size_t) (L.n_embd / 32) * sizeof(block_q8_1);
+            switch (L.gu_type) {
+                case 16: native_gu_lds_n2_kernel<16, 1><<<gl, 256, sh2, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); break;
+                case 18: native_gu_lds_n2_kernel<18, 1><<<gl, 256, sh2, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); break;
+                case 21: native_gu_lds_n2_kernel<21, 1><<<gl, 256, sh2, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); break;
+                case 23: native_gu_lds_n2_kernel<23, 1><<<gl, 256, sh2, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); break;
+                default: native_gu_lds_n2_kernel<22, 1><<<gl, 256, sh2, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); break;
+            }
+        } else {
+            const size_t sh = (size_t) LDS_NT * (size_t) (L.n_embd / 32) * sizeof(block_q8_1);
+            switch (L.gu_type) {
+                case 16: if (em0 >= 7) native_gu_lds_kernel<16, 1, true><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); else if (em0 == 6) native_gu_lds_kernel<16, 1><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); else native_gu_lds_kernel<16, 0><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); break;
+                case 18: if (em0 >= 7) native_gu_lds_kernel<18, 1, true><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); else if (em0 == 6) native_gu_lds_kernel<18, 1><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); else native_gu_lds_kernel<18, 0><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); break;
+                case 21: if (em0 >= 7) native_gu_lds_kernel<21, 1, true><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); else if (em0 == 6) native_gu_lds_kernel<21, 1><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); else native_gu_lds_kernel<21, 0><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); break;
+                case 23: if (em0 >= 7) native_gu_lds_kernel<23, 1, true><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); else native_gu_lds_kernel<23, 1><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); break;
+                default: if (em0 >= 7) native_gu_lds_kernel<22, 1, true><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); else if (em0 == 6) native_gu_lds_kernel<22, 1><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); else native_gu_lds_kernel<22, 0><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); break;
+            }
         }
     } else {
     const int em = em0 >= 5 ? kExpFallback : em0;

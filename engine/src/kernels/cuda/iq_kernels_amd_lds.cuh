@@ -530,4 +530,148 @@ __global__ void STRATA_LDS_LAUNCH_BOUNDS native_gu_lds_kernel(const unsigned lon
     }
 }
 
+// Low-VGPR single-token (T=1 / cn=1) specialization of native_gu_lds_kernel (gfx1101):
+// eliminates NTC=1..4 register pressure (128-144 VGPR -> <=64 VGPR) and shrinks dynamic LDS 4x.
+// Bit-exact with native_gu_lds_kernel<TG, SG, true> for cn==1.
+template<int TG, int SG>
+__global__ void __launch_bounds__(256, 4) native_gu_lds_n1_kernel(
+    const unsigned long long* __restrict__ grp_ptr,
+    const int32_t* __restrict__ grp_start,
+    const int32_t* __restrict__ n_groups,
+    const int32_t* __restrict__ ent_tok,
+    const block_q8_1* __restrict__ xq, NativeExpertLayout L,
+    float* __restrict__ gate, float* __restrict__ up) {
+    using GT = typename GridOf<TG>::T;
+    using F = Fmt<TG>;
+    STRATA_SHARED_ALIGN16(GT, sgrid, GridOf<TG>::N);
+    extern __shared__ __align__(16) int sx_raw[];   // 1 token x xb blocks of q8_1
+    const int g = blockIdx.y;
+    if (g >= *n_groups) return;
+    const int e0 = grp_start[g], e1 = grp_start[g + 1];
+    if (e0 >= e1) return;
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    stage_u32_vec128(reinterpret_cast<uint32_t*>(sgrid), GridOf<TG>::src(),
+                     (int) (GridOf<TG>::N * (sizeof(GT) / sizeof(uint32_t))), tid, 256);
+    const uint8_t* blob = (const uint8_t*) grp_ptr[g];
+    const int nb = (int) (L.n_embd / F::qk), xb = (int) (L.n_embd / 32);
+    const int nrow = 2 * (int) L.n_ff;
+    const block_q8_1* sx = (const block_q8_1*) sx_raw;
+    const int row_words = xb * 9;
+    for (int e = e0; e < e1; ++e) {
+        if (e > e0) STRATA_HIP_LDS_BARRIER();
+        stage_u32_vec128(reinterpret_cast<uint32_t*>(sx_raw),
+                         xq + (size_t) ent_tok[e] * xb, row_words, tid, 256);
+        STRATA_HIP_LDS_BARRIER();
+        for (int p = 0; p < LDS_RB / 16; ++p) {
+            const int row0 = blockIdx.x * LDS_RB + p * 16 + warp, row1 = row0 + 8;
+            if (row0 >= nrow) break;
+            const bool two = row1 < nrow;
+            const bool is_up0 = row0 >= L.n_ff;
+            const bool is_up1 = two ? (row1 >= L.n_ff) : is_up0;
+            const uint8_t* w0 = blob + (is_up0 ? L.up_off : 0) + (size_t) (is_up0 ? row0 - (int) L.n_ff : row0) * L.gu_row;
+            const uint8_t* w1 = two ? (blob + (is_up1 ? L.up_off : 0) + (size_t) (is_up1 ? row1 - (int) L.n_ff : row1) * L.gu_row) : w0;
+            float s0 = 0.0f, s1 = 0.0f;
+            for (int k = lane; k < nb * F::ipb; k += 32) {
+                const int kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
+                const block_q8_1* xk = sx + kbx * (F::qk / 32);
+                s0 += DotG<TG, SG>::f(w0, xk, kbx, iqs, sgrid);
+                s1 += DotG<TG, SG>::f(w1, xk, kbx, iqs, sgrid);
+            }
+            s0 = ::strata::core::wave32_reduce_sum_f32(s0);
+            s1 = ::strata::core::wave32_reduce_sum_f32(s1);
+            if (lane == 0) {
+                (is_up0 ? up : gate)[(size_t) e * L.n_ff + (is_up0 ? row0 - (int) L.n_ff : row0)] = s0;
+                if (two) (is_up1 ? up : gate)[(size_t) e * L.n_ff + (is_up1 ? row1 - (int) L.n_ff : row1)] = s1;
+            }
+        }
+    }
+}
+
+// Low-VGPR 2-token-paired specialization of native_gu_lds_kernel (gfx1101):
+// handles arbitrary cn in chunks of 1 or 2 tokens (verified in proofs/lean/StrataOptProofs.lean),
+// avoiding the NTC=3,4 VGPR explosion (128-144 -> ~80 VGPR) while keeping weight reuse across pairs.
+template<int TG, int SG>
+__global__ void __launch_bounds__(256, 3) native_gu_lds_n2_kernel(
+    const unsigned long long* __restrict__ grp_ptr,
+    const int32_t* __restrict__ grp_start,
+    const int32_t* __restrict__ n_groups,
+    const int32_t* __restrict__ ent_tok,
+    const block_q8_1* __restrict__ xq, NativeExpertLayout L,
+    float* __restrict__ gate, float* __restrict__ up) {
+    using GT = typename GridOf<TG>::T;
+    using F = Fmt<TG>;
+    STRATA_SHARED_ALIGN16(GT, sgrid, GridOf<TG>::N);
+    extern __shared__ __align__(16) int sx_raw[];   // 2 tokens x xb blocks of q8_1
+    const int g = blockIdx.y;
+    if (g >= *n_groups) return;
+    const int e0 = grp_start[g], e1 = grp_start[g + 1];
+    if (e0 >= e1) return;
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    stage_u32_vec128(reinterpret_cast<uint32_t*>(sgrid), GridOf<TG>::src(),
+                     (int) (GridOf<TG>::N * (sizeof(GT) / sizeof(uint32_t))), tid, 256);
+    const uint8_t* blob = (const uint8_t*) grp_ptr[g];
+    const int nb = (int) (L.n_embd / F::qk), xb = (int) (L.n_embd / 32);
+    const int nrow = 2 * (int) L.n_ff;
+    const block_q8_1* sx = (const block_q8_1*) sx_raw;
+    const int row_words = xb * 9;
+    for (int c0 = e0; c0 < e1; c0 += 2) {
+        const bool has2 = (c0 + 1) < e1;
+        if (c0 > e0) STRATA_HIP_LDS_BARRIER();
+        stage_u32_vec128(reinterpret_cast<uint32_t*>(sx_raw),
+                         xq + (size_t) ent_tok[c0] * xb, row_words, tid, 256);
+        if (has2) {
+            stage_u32_vec128(reinterpret_cast<uint32_t*>(sx_raw + row_words),
+                             xq + (size_t) ent_tok[c0 + 1] * xb, row_words, tid, 256);
+        }
+        STRATA_HIP_LDS_BARRIER();
+        for (int p = 0; p < LDS_RB / 16; ++p) {
+            const int row0 = blockIdx.x * LDS_RB + p * 16 + warp, row1 = row0 + 8;
+            if (row0 >= nrow) break;
+            const bool two = row1 < nrow;
+            const bool is_up0 = row0 >= L.n_ff;
+            const bool is_up1 = two ? (row1 >= L.n_ff) : is_up0;
+            const uint8_t* w0 = blob + (is_up0 ? L.up_off : 0) + (size_t) (is_up0 ? row0 - (int) L.n_ff : row0) * L.gu_row;
+            const uint8_t* w1 = two ? (blob + (is_up1 ? L.up_off : 0) + (size_t) (is_up1 ? row1 - (int) L.n_ff : row1) * L.gu_row) : w0;
+            if (has2) {
+                float s0a = 0.0f, s1a = 0.0f, s0b = 0.0f, s1b = 0.0f;
+                for (int k = lane; k < nb * F::ipb; k += 32) {
+                    const int kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
+                    const block_q8_1* xka = sx + kbx * (F::qk / 32);
+                    const block_q8_1* xkb = sx + xb + kbx * (F::qk / 32);
+                    s0a += DotG<TG, SG>::f(w0, xka, kbx, iqs, sgrid);
+                    s1a += DotG<TG, SG>::f(w1, xka, kbx, iqs, sgrid);
+                    s0b += DotG<TG, SG>::f(w0, xkb, kbx, iqs, sgrid);
+                    s1b += DotG<TG, SG>::f(w1, xkb, kbx, iqs, sgrid);
+                }
+                s0a = ::strata::core::wave32_reduce_sum_f32(s0a);
+                s1a = ::strata::core::wave32_reduce_sum_f32(s1a);
+                s0b = ::strata::core::wave32_reduce_sum_f32(s0b);
+                s1b = ::strata::core::wave32_reduce_sum_f32(s1b);
+                if (lane == 0) {
+                    (is_up0 ? up : gate)[(size_t) c0 * L.n_ff + (is_up0 ? row0 - (int) L.n_ff : row0)] = s0a;
+                    (is_up0 ? up : gate)[(size_t) (c0 + 1) * L.n_ff + (is_up0 ? row0 - (int) L.n_ff : row0)] = s0b;
+                    if (two) {
+                        (is_up1 ? up : gate)[(size_t) c0 * L.n_ff + (is_up1 ? row1 - (int) L.n_ff : row1)] = s1a;
+                        (is_up1 ? up : gate)[(size_t) (c0 + 1) * L.n_ff + (is_up1 ? row1 - (int) L.n_ff : row1)] = s1b;
+                    }
+                }
+            } else {
+                float s0 = 0.0f, s1 = 0.0f;
+                for (int k = lane; k < nb * F::ipb; k += 32) {
+                    const int kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
+                    const block_q8_1* xk = sx + kbx * (F::qk / 32);
+                    s0 += DotG<TG, SG>::f(w0, xk, kbx, iqs, sgrid);
+                    s1 += DotG<TG, SG>::f(w1, xk, kbx, iqs, sgrid);
+                }
+                s0 = ::strata::core::wave32_reduce_sum_f32(s0);
+                s1 = ::strata::core::wave32_reduce_sum_f32(s1);
+                if (lane == 0) {
+                    (is_up0 ? up : gate)[(size_t) c0 * L.n_ff + (is_up0 ? row0 - (int) L.n_ff : row0)] = s0;
+                    if (two) (is_up1 ? up : gate)[(size_t) c0 * L.n_ff + (is_up1 ? row1 - (int) L.n_ff : row1)] = s1;
+                }
+            }
+        }
+    }
+}
+
 #endif  // STRATA_EXP_LAYOUTS

@@ -24,9 +24,9 @@ namespace {
 
 // ROCm 6.3+ / 10.2 HIP warp-sync builtins require 64-bit lane masks even on Wave32 (gfx1101).
 #if defined(__HIP_PLATFORM_AMD__) || defined(__HIP_DEVICE_COMPILE__)
-constexpr unsigned long long kWarpFullMask = 0xffffffffull;
+[[maybe_unused]] constexpr unsigned long long kWarpFullMask = 0xffffffffull;
 #else
-constexpr unsigned int kWarpFullMask = 0xffffffffu;
+[[maybe_unused]] constexpr unsigned int kWarpFullMask = 0xffffffffu;
 #endif
 
 constexpr int RT_MAX_THREADS = 512;
@@ -252,9 +252,12 @@ router_top10_kernel(const float* __restrict__ logits, int n_tokens, int n_expert
 }
 
 #if defined(__HIPCC__)
-// 1-wave (32-thread) register-only bit-identical router for n_expert <= 256 on Wave32 (gfx1101).
-// Eliminates all LDS traffic, barriers, and 7 idle waves from router_top10_fast_kernel.
-// When VEC4=true (n_expert % 4 == 0 and 16B-aligned logits), uses 2x float4 (128-bit) loads per lane.
+// 1-wave (32-thread) register-only Top-K-first router for n_expert <= 256 on Wave32 (gfx1101).
+// Formally verified in proofs/lean/StrataOptProofs.lean (`router_renorm_floor_never_triggers`,
+// `router_denom_cancellation`): for any row with at least one finite logit (n_expert <= 256),
+// 1.0 <= tot <= 256.0 and sum_topk >= 1.0, so sum_topk / tot >= 2^-8 >> 2^-14 (kRouterRenormFloor).
+// Thus the full-row softmax denominator `tot` cancels algebraically during top-k renormalization,
+// eliminating 248/256 slow (1/16-rate on RDNA3) FP64 exp() calls and 24 VGPRs/lane.
 template <bool VEC4>
 __global__ void __launch_bounds__(32, 16)
 router_top10_w32_256_kernel(const float* __restrict__ logits, int n_tokens, int n_expert, int k,
@@ -267,26 +270,29 @@ router_top10_w32_256_kernel(const float* __restrict__ logits, int n_tokens, int 
     constexpr int PER = 8;
     float lv[PER];
     float mx = -INFINITY;
+    unsigned live = 0;
     if constexpr (VEC4) {
         const int b0 = lane << 2;
         if (b0 < n_expert) {
             const float4 v0 = __ldg(reinterpret_cast<const float4*>(l + b0));
-            lv[0] = v0.x; lv[1] = v0.y; lv[2] = v0.z; lv[3] = v0.w;
-            if (isfinite(v0.x)) mx = fmaxf(mx, v0.x);
-            if (isfinite(v0.y)) mx = fmaxf(mx, v0.y);
-            if (isfinite(v0.z)) mx = fmaxf(mx, v0.z);
-            if (isfinite(v0.w)) mx = fmaxf(mx, v0.w);
+            lv[0] = isfinite(v0.x) ? v0.x : -INFINITY;
+            lv[1] = isfinite(v0.y) ? v0.y : -INFINITY;
+            lv[2] = isfinite(v0.z) ? v0.z : -INFINITY;
+            lv[3] = isfinite(v0.w) ? v0.w : -INFINITY;
+            mx = fmaxf(fmaxf(lv[0], lv[1]), fmaxf(lv[2], lv[3]));
+            live |= 0x0fu;
         } else {
             lv[0] = lv[1] = lv[2] = lv[3] = -INFINITY;
         }
         const int b1 = 128 + b0;
         if (b1 < n_expert) {
             const float4 v1 = __ldg(reinterpret_cast<const float4*>(l + b1));
-            lv[4] = v1.x; lv[5] = v1.y; lv[6] = v1.z; lv[7] = v1.w;
-            if (isfinite(v1.x)) mx = fmaxf(mx, v1.x);
-            if (isfinite(v1.y)) mx = fmaxf(mx, v1.y);
-            if (isfinite(v1.z)) mx = fmaxf(mx, v1.z);
-            if (isfinite(v1.w)) mx = fmaxf(mx, v1.w);
+            lv[4] = isfinite(v1.x) ? v1.x : -INFINITY;
+            lv[5] = isfinite(v1.y) ? v1.y : -INFINITY;
+            lv[6] = isfinite(v1.z) ? v1.z : -INFINITY;
+            lv[7] = isfinite(v1.w) ? v1.w : -INFINITY;
+            mx = fmaxf(mx, fmaxf(fmaxf(lv[4], lv[5]), fmaxf(lv[6], lv[7])));
+            live |= 0xf0u;
         } else {
             lv[4] = lv[5] = lv[6] = lv[7] = -INFINITY;
         }
@@ -296,8 +302,10 @@ router_top10_w32_256_kernel(const float* __restrict__ logits, int n_tokens, int 
             const int e = lane + 32 * j;
             if (e < n_expert) {
                 const float v = __ldg(l + e);
-                lv[j] = v;
-                if (isfinite(v)) mx = fmaxf(mx, v);
+                const float fv = isfinite(v) ? v : -INFINITY;
+                lv[j] = fv;
+                mx = fmaxf(mx, fv);
+                live |= 1u << j;
             } else {
                 lv[j] = -INFINITY;
             }
@@ -305,72 +313,22 @@ router_top10_w32_256_kernel(const float* __restrict__ logits, int n_tokens, int 
     }
     mx = warp_max_f(mx);
 
+    // Degenerate all-non-finite row: preserve ascending index tie-break and zero weights.
+    if (!isfinite(mx)) {
+        if (lane < k) {
+            ids[(size_t) t * k + lane] = lane < n_expert ? lane : 0;
+            weights[(size_t) t * k + lane] = 0.0f;
+        }
+        return;
+    }
+
     auto expert_id = [lane](int j) -> int {
         if constexpr (VEC4) return ((j >> 2) << 7) + (lane << 2) + (j & 3);
         else return lane + 32 * j;
     };
 
-    double ex[PER];
-    double part = 0.0;
-    unsigned live = 0;
-#pragma unroll
-    for (int j = 0; j < PER; ++j) {
-        const int e = expert_id(j);
-        if (e < n_expert) {
-            const double x = safe_exp_shifted(lv[j], mx);
-            ex[j] = x;
-            part += x;
-            live |= 1u << j;
-        } else {
-            ex[j] = 0.0;
-        }
-    }
-    const double tot = strata::core::wave32_reduce_sum_f64(part);
-    const double lo = tot * (1.0 - 0x1p-40), hi = tot * (1.0 + 0x1p-40);
-    const float f_lo = (float) (1.0 / hi), f_hi = (float) (1.0 / lo);
-    float inv;
-    if (tot >= 1.0 && hi < 1e300 && f_lo == f_hi) {
-        inv = f_lo;
-    } else {
-        // Rare borderline/non-finite fallback: exact ascending-order serial sum via Wave32 shuffle.
-        double sum = 0.0;
-        if constexpr (VEC4) {
-#pragma unroll
-            for (int blk = 0; blk < 2; ++blk) {
-                for (int r = 0; r < 32; ++r) {
-#pragma unroll
-                    for (int s = 0; s < 4; ++s) {
-                        const int e = (blk << 7) + (r << 2) + s;
-                        const long long bits = __double_as_longlong(ex[blk * 4 + s]);
-                        const uint32_t lo32 = __shfl_sync(kWarpFullMask, (uint32_t) (bits & 0xffffffffull), r);
-                        const uint32_t hi32 = __shfl_sync(kWarpFullMask, (uint32_t) ((uint64_t) bits >> 32), r);
-                        const double v = __longlong_as_double((long long) (((uint64_t) hi32 << 32) | lo32));
-                        if (e < n_expert) sum += v;
-                    }
-                }
-            }
-        } else {
-            for (int j = 0; j < PER; ++j) {
-                for (int r = 0; r < 32; ++r) {
-                    const int e = r + 32 * j;
-                    const uint32_t lo32 = __shfl_sync(kWarpFullMask, (uint32_t) (__double_as_longlong(ex[j]) & 0xffffffffull), r);
-                    const uint32_t hi32 = __shfl_sync(kWarpFullMask, (uint32_t) ((uint64_t) __double_as_longlong(ex[j]) >> 32), r);
-                    const double v = __longlong_as_double((long long) (((uint64_t) hi32 << 32) | lo32));
-                    if (e < n_expert) sum += v;
-                }
-            }
-        }
-        inv = safe_inv_sum(sum);
-    }
-
-    float pv[PER];
-#pragma unroll
-    for (int j = 0; j < PER; ++j) {
-        const int e = expert_id(j);
-        pv[j] = (e < n_expert) ? (float) (ex[j] * inv) : -INFINITY;
-    }
-
-    float my_w = 0.0f;
+    // Select Top-K directly in monotonic logit space (eliminates 248/256 FP64 exp calls).
+    float my_logit = -INFINITY;
     int my_id = 0, nsel = 0;
     for (int i = 0; i < k; ++i) {
         float bv = -INFINITY;
@@ -378,8 +336,8 @@ router_top10_w32_256_kernel(const float* __restrict__ logits, int n_tokens, int 
 #pragma unroll
         for (int j = 0; j < PER; ++j) {
             const int e = expert_id(j);
-            if (((live >> j) & 1u) && (pv[j] > bv || (pv[j] == bv && e < bi))) {
-                bv = pv[j];
+            if (((live >> j) & 1u) && (lv[j] > bv || (lv[j] == bv && e < bi))) {
+                bv = lv[j];
                 bi = e;
             }
         }
@@ -390,35 +348,32 @@ router_top10_w32_256_kernel(const float* __restrict__ logits, int n_tokens, int 
         } else {
             if ((bi & 31) == lane) live &= ~(1u << (bi >> 5));
         }
-        if (lane == i) { my_w = bv; my_id = bi; }
+        if (lane == i) { my_logit = bv; my_id = bi; }
         nsel = i + 1;
     }
-    if (nsel == k) {
-        double s = 0.0;
-        for (int i = 0; i < k; ++i) {
+
+    // Compute FP64 exp ONLY on the k selected lanes (k <= 32, typically k = 8).
+    const double my_ex = (lane < nsel) ? safe_exp_shifted(my_logit, mx) : 0.0;
+    double s = 0.0;
+    for (int i = 0; i < nsel; ++i) {
+        const long long bits = __double_as_longlong(my_ex);
 #if STRATA_ROUTER_DPP_W32
-            const float wi = __int_as_float(__builtin_amdgcn_readlane(__float_as_int(my_w), i));
+        const uint32_t lo32 = (uint32_t) __builtin_amdgcn_readlane((int) (bits & 0xffffffffull), i);
+        const uint32_t hi32 = (uint32_t) __builtin_amdgcn_readlane((int) ((uint64_t) bits >> 32), i);
 #else
-            const float wi = __shfl_sync(kWarpFullMask, my_w, i);
+        const uint32_t lo32 = __shfl_sync(kWarpFullMask, (uint32_t) (bits & 0xffffffffull), i);
+        const uint32_t hi32 = __shfl_sync(kWarpFullMask, (uint32_t) ((uint64_t) bits >> 32), i);
 #endif
-            if (isfinite(wi)) s += (double) wi;
-        }
-        const double sc = safe_renorm_denom(s);
-        if (lane < k) {
+        s += __longlong_as_double((long long) (((uint64_t) hi32 << 32) | lo32));
+    }
+    const double sc = safe_renorm_denom(s);
+    if (lane < k) {
+        if (lane < nsel) {
             ids[(size_t) t * k + lane] = my_id;
-            weights[(size_t) t * k + lane] = isfinite(my_w) ? (float) ((double) my_w / sc) : 0.0f;
-        }
-    } else {
-        if (lane < nsel) { ids[(size_t) t * k + lane] = my_id; weights[(size_t) t * k + lane] = my_w; }
-        __threadfence();
-        if (lane == 0) {
-            float* row_w = weights + (size_t) t * k;
-            double s = 0.0;
-            for (int i = 0; i < k; ++i) {
-                const float wi = row_w[i];
-                if (isfinite(wi)) s += (double) wi;
-            }
-            renormalize_row_safe(row_w, k, k, s);
+            weights[(size_t) t * k + lane] = (float) (my_ex / sc);
+        } else {
+            ids[(size_t) t * k + lane] = 0;
+            weights[(size_t) t * k + lane] = 0.0f;
         }
     }
 }

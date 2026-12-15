@@ -1176,6 +1176,16 @@ std::string PleTable::io_report() const {
                                         (unsigned long long)s.lookahead_hits);
         if (added > 0) n += added;
     }
+    if (s.compact_streamed_plans > 0 && n > 0 && n < (int)sizeof buf) {
+        const int added = std::snprintf(buf + n, sizeof buf - (size_t)n, ", streamed compact plans=%llu",
+            (unsigned long long)s.compact_streamed_plans);
+        if (added > 0) n += added;
+    }
+    if (s.subpage_plans > 0 && n > 0 && n < (int)sizeof buf) {
+        const int added = std::snprintf(buf + n, sizeof buf - (size_t)n, ", subpage plans=%llu trimmed=%llu B",
+            (unsigned long long)s.subpage_plans, (unsigned long long)s.subpage_bytes_trimmed);
+        if (added > 0) n += added;
+    }
     if (s.keepalive_reads > 0 && n > 0 && n < (int) sizeof buf)
         std::snprintf(buf + n, sizeof buf - (size_t) n, ", SSD kept awake by %llu reads (slowest %.1f ms)",
                       (unsigned long long) s.keepalive_reads, s.keepalive_us_max / 1000.0);

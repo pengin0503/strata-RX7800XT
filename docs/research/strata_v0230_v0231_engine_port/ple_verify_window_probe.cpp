@@ -31,6 +31,7 @@ void DirectFile::close() { impl_->active = false; }
 bool DirectFile::is_open() const { return impl_->active; }
 uint64_t DirectFile::size() const { return 64000000000ull; }
 uint32_t DirectFile::sector_alignment() const { return 4096; }
+uint32_t DirectFile::enable_subpage_reads() { return 0; }
 int DirectFile::submit_batch(const ReadReq* r, int n, std::string&) {
     for (int i = 0; i < n; ++i) {
         assert(impl_->pending < (int) depth);

@@ -27,6 +27,7 @@
 // logits.  Python wrote the manifest and already parses it correctly.
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <map>
 #include <set>
@@ -97,6 +98,10 @@ struct WeightRef {
     /// Plan v0.3 P1: false when the loader SKIPPED this tensor's canonical bytes because another form serves it
     /// (native GGUF projections, the native head).  The metadata above stays valid; `data` is null.
     bool resident = true;
+    /// A validated exact alternate encoding for a resident HC matrix. This
+    /// does not change the canonical (pack) WeightKind. Raw BF16 readers must
+    /// obtain a materialized view or refuse before inspecting these bytes.
+    bool hc_fp16 = false;
     /// STRATA_HC_Q8 (experiment): non-null when `data` holds int8 codes [ne1][ne0] of a BF16 hyper-connection
     /// projection quantized Q8_0-style (one fp32 scale per 32 contiguous values, `q8_scale[ne1][ne0 / 32]`).
     const float* q8_scale = nullptr;
@@ -109,6 +114,8 @@ struct LoadReport {
     uint64_t bytes_saved = 0;     ///< what those conversions saved against the pack
     double read_ms = 0.0;
     double upload_ms = 0.0;
+    size_t hc_fp16_tensors = 0;        ///< resident exact-FP16 HC matrices
+    size_t hc_fp16_max_elements = 0;   ///< per-matrix prefill view limit
 };
 
 /// A single auto-split search's compact arena costs. Each lookup first checks the
@@ -157,7 +164,7 @@ public:
     /// With `skip`, the named tensors are not read: their rows keep their metadata with `data == nullptr` and
     /// `resident == false`, and the other tensors are packed into the compacted arena `pool_bytes` sized.
     bool load(const std::string& pack_dir, void* arena_base, uint64_t arena_bytes, std::string& err,
-              const std::set<std::string>* skip = nullptr);
+              const std::set<std::string>* skip = nullptr, bool exact_hc_fp16 = false);
 
     /// A SKIPPED bf16 tensor's values read back from the pack file (the promoted-f32 and the raw 16-bit forms), for
     /// the host-side Q8_0 quantizer of STRATA_HC_Q8 (the tensor then has no copy in the arena).

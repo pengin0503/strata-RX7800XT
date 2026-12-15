@@ -2,6 +2,8 @@
 // device compiler's exp approximation, shuffle or barrier implementation.
 #include "strata/kernels/gdn_rolling_layout.hpp"
 #include "strata/kernels/gdn_conv_fusion.hpp"
+#include "strata/kernels/gdn_commit_log.hpp"
+#include "strata/core/serve_stop_bound.hpp"
 
 #include <array>
 #include <cmath>
@@ -79,6 +81,64 @@ void reference(Column& s, const float* k, float v, float g, float beta) {
     for (int i = 0; i < 128; ++i) s[i] = std::fma(g, s[i], k[i] * delta);
 }
 
+// Verify writes factors, not state. Test invalidated windows, each
+// prefix, and then another window produced from the committed result.
+int check_recorded_factors() {
+    namespace factors = strata::kernels::gdn_commit_log;
+    constexpr int hv = 4, rows = 16, head = 2, col = 31;
+    std::array<Column, rows> keys;
+    for (int t = 0; t < rows; ++t)
+        for (int i = 0; i < 128; ++i) keys[t][i] = float((t * 137 + i * 117) % 919 - 459) / 256;
+    std::vector<float> log(2 * rows * factors::stride(hv));
+    Column initial{};
+    for (int i = 0; i < 128; ++i) initial[i] = float(i - 62) / 4096;
+    int cases = 0;
+    for (int win : {1, 2, 3, 5, 8, 12, 16}) {
+        auto verify = initial;
+        std::array<Column, rows + 1> control{};
+        control[0] = initial;
+        for (int t = 0; t < win; ++t) {
+            const float g = std::exp(-0.137f * (t + 1)), b = 0.021f * (t + 3), v = 0.23f * (t - 5);
+            float sum[4]{};
+            for (int i = 0; i < 128; ++i) sum[i / 32] = std::fma(verify[i], keys[t][i], sum[i / 32]);
+            const float d = (v - g * (sum[0] + sum[1] + sum[2] + sum[3])) * b;
+            log[factors::delta_word(t, hv, head, col)] = d;
+            log[factors::decay_word(t, hv, head)] = g;
+            for (int i = 0; i < 128; ++i) verify[i] = factors::apply(verify[i], g, keys[t][i], d);
+            control[t + 1] = control[t];
+            reference(control[t + 1], keys[t].data(), v, g, b);
+            CHECK(std::memcmp(control[t + 1].data(), verify.data(), sizeof(verify)) == 0);
+        }
+        std::array<int, rows> emitted{};
+        for (int t = 0; t < win; ++t) emitted[t] = 100 + t;
+        for (int matched = 1; matched <= win; ++matched)
+            for (int budget = 1; budget <= win; ++budget)
+                for (int eos : {-1, 100, 101, 103, 115})
+                    for (bool stop : {false, true}) {
+                        auto got = initial;
+                        const int kept = stop ? 0 : strata::core::serve_stop_bound(matched, budget, emitted.data(),
+                                                                                  [&](int tok) { return tok == eos; });
+                        // n=0 is a discarded STOP window; n=1 rejects every draft.
+                        for (int t = 0; t < kept; ++t)
+                            for (int r = 0; r < 128; ++r) got[r] = factors::apply(got[r],
+                                log[factors::decay_word(t, hv, head)], keys[t][r], log[factors::delta_word(t, hv, head, col)]);
+                        CHECK(std::memcmp(control[kept].data(), got.data(), sizeof(got)) == 0);
+
+                        // Following window rewrites its factors against the
+                        // retained base, not the discarded verify trajectory.
+                        float sum[4]{};
+                        for (int i = 0; i < 128; ++i) sum[i / 32] = std::fma(got[i], keys[win - 1][i], sum[i / 32]);
+                        constexpr float g = 0.92f, b = 0.07f, v = -0.345f;
+                        const float d = (v - g * (sum[0] + sum[1] + sum[2] + sum[3])) * b;
+                        for (int r = 0; r < 128; ++r) got[r] = factors::apply(got[r], g, keys[win - 1][r], d);
+                        auto expected = control[kept];
+                        reference(expected, keys[win - 1].data(), v, g, b);
+                        CHECK(std::memcmp(expected.data(), got.data(), sizeof(got)) == 0);
+                        ++cases;
+                    }
+    }
+    return cases;
+}
 int check(int hk, int hv) {
     constexpr int max_t = 16;
     const int channels = (2 * hk + hv) * 128 + 7;
@@ -133,10 +193,11 @@ int check(int hk, int hv) {
 
 int main() {
     check_guard();
+    const int logged_cases = check_recorded_factors();
     check_history(1, 384);
     check_history(6, 1281);
     check_history(32, 16384);
     check_history(48, 10240);
     const int columns = check(1, 1) + check(2, 6) + check(16, 32) + check(16, 48);
-    std::printf("%d bitwise host column-prefix comparisons OK\n", columns);
+    std::printf("%d bitwise host column-prefix comparisons, %d recorded-prefix/successor cases OK\n", columns, logged_cases);
 }

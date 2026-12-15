@@ -14,7 +14,9 @@ For BF16 source checkpoints (e.g. Swift), --format q8_0-fit writes ordinary
 Q8_0 with fitted block scales; --format q8_0 uses the max/127 control. Both
 emit the same tensor geometry and payload size, for --ple-gguf PATH. Use
 --target-gguf with the matching model shard to omit unreachable trailing
-allocation rows, matching the shipped Swift sidecar's size.
+allocation rows, matching the shipped Swift sidecar's size. With the same
+matching target, --format q8_0-project-fit adds an offline, source K/V
+projection guard. Inference still reads the same Q8_0 format.
 """
 import argparse
 import json
@@ -24,6 +26,7 @@ import re
 import struct
 import sys
 import tempfile
+from bisect import bisect_right
 
 GGUF_TYPE_STRING, GGUF_TYPE_F32, GGUF_TYPE_U32 = 8, 6, 4
 GGML_TYPE_I8, GGML_TYPE_Q8_0 = 24, 8
@@ -58,7 +61,7 @@ def kv_f32(key, val):
     return gguf_string(key) + struct.pack("<I", GGUF_TYPE_F32) + struct.pack("<f", val)
 
 
-def _target_ple_rows(gguf, dim):
+def _target_ple_layout(gguf, dim):
     if __package__:
         from .gguf_reader import GGUFFile
     else:
@@ -80,19 +83,93 @@ def _target_ple_rows(gguf, dim):
             or any(type(v) is not int or v <= 0 for v in vocabs)
             or meta.get(f"{arch}.embedding_length") != len(vocabs) * dim):
         raise ValueError("target GGUF lacks compatible PLE hash metadata")
+    ends = []
     end = 0
     for off, size in zip(offsets, vocabs):
         if off != end:
             raise ValueError("target PLE heads do not cover a contiguous row prefix")
         end += size
-    return end
+        ends.append(end)
+    return ends, mult
 
 
-def pack_bf16_q8_0(model, out, weight_map, *, fit, target=None):
+def _check_source_hash_layout(model, weights, prefix, ends, mult):
+    pfx = prefix.removesuffix(".ngram_embedding")
+    offsets = [0] + ends[:-1]
+    expected = {
+        "layer_multipliers": mult,
+        "ngram_heads_offsets": offsets,
+        "ngram_heads_vocab_sizes": [hi - lo for lo, hi in zip(offsets, ends)],
+    }
+    for field, target in expected.items():
+        name = f"{pfx}.{field}"
+        if name not in weights:
+            raise ValueError(f"projection fitting requires source hash metadata {name}")
+        path = model / weights[name]
+        h, base = safetensors_header(path)
+        tensor = h.get(name, {})
+        span = tensor.get("data_offsets")
+        n = len(target) * 8
+        if (tensor.get("dtype") != "I64" or tensor.get("shape") != [len(target)]
+                or not isinstance(span, list) or len(span) != 2
+                or any(type(x) is not int for x in span) or span[0] < 0
+                or span[1] - span[0] != n or base + span[1] > path.stat().st_size):
+            raise ValueError(f"{name}: invalid source hash layout")
+        with path.open("rb") as f:
+            f.seek(base + span[0])
+            raw = f.read(n)
+        if len(raw) != n or list(struct.unpack(f"<{len(target)}q", raw)) != target:
+            raise ValueError(f"{name}: source and target PLE hash layouts differ")
+
+
+def _projection_panel(model, weights, prefix, ends, dim):
     if __package__:
-        from .ple_q8_fit import encode_bf16_q8_0
+        from .ple_q8_fit import projection_grams
     else:
-        from ple_q8_fit import encode_bf16_q8_0
+        from ple_q8_fit import projection_grams
+    heads, hidden = len(ends), len(ends) * dim
+    suffix = ".ple_embedding.ngram_embedding"
+    if not prefix.endswith(suffix):
+        raise ValueError("projection fitting requires a matching source PLE module")
+    module = prefix.removesuffix(suffix)
+    result = []
+    for kind in ("key", "value"):
+        name = f"{module}.{kind}_proj.weight"
+        if name not in weights:
+            raise ValueError(f"projection fitting requires {name}")
+        source = model / weights[name]
+        header, base = safetensors_header(source)
+        tensor = header.get(name, {})
+        shape, data = tensor.get("shape"), tensor.get("data_offsets")
+        if (tensor.get("dtype") != "BF16" or not isinstance(shape, list) or len(shape) != 2
+                or type(shape[0]) is not int or shape[0] <= 0 or shape[1] != hidden
+                or shape[0] % hidden or (kind == "value" and shape[0] != hidden)
+                or not isinstance(data, list) or len(data) != 2
+                or any(type(i) is not int for i in data)
+                or data[0] < 0 or data[1] - data[0] != shape[0] * hidden * 2
+                or base + data[1] > source.stat().st_size):
+            raise ValueError(f"{name}: incompatible BF16 projection shape or payload")
+        with source.open("rb") as f:
+            f.seek(base + data[0])
+            def chunks():
+                left = data[1] - data[0]
+                step = max(1, (1 << 20) // (hidden * 2)) * hidden * 2
+                while left:
+                    n = min(left, step)
+                    raw = f.read(n)
+                    if len(raw) != n:
+                        raise ValueError(f"short projection read in {source}")
+                    left -= n
+                    yield raw
+            result.append(projection_grams(chunks(), heads, dim))
+    return result
+
+
+def pack_bf16_q8_0(model, out, weight_map, *, fit, target=None, projected=False):
+    if __package__:
+        from .ple_q8_fit import encode_bf16_q8_0, encode_projected_q8_0
+    else:
+        from ple_q8_fit import encode_bf16_q8_0, encode_projected_q8_0
 
     shards = {}
     prefixes = set()
@@ -112,9 +189,12 @@ def pack_bf16_q8_0(model, out, weight_map, *, fit, target=None):
 
     rows, dim = 0, None
     parts, headers = [], {}
-    if out.exists() and (out.samefile(model / "model.safetensors.index.json") or
-                         (target is not None and out.samefile(target))):
-        raise ValueError("PLE output cannot overwrite the checkpoint index or target GGUF")
+    if out.exists():
+        sources = (model / path for path in set(weight_map.values()))
+        if (out.samefile(model / "model.safetensors.index.json") or
+                (target is not None and out.samefile(target)) or
+                any(source.exists() and out.samefile(source) for source in sources)):
+            raise ValueError("PLE output cannot overwrite a checkpoint input or target GGUF")
     for i in range(len(shards)):
         name = shards[i]
         path = model / weight_map[name]
@@ -133,18 +213,22 @@ def pack_bf16_q8_0(model, out, weight_map, *, fit, target=None):
         if (width % 32 or (dim is not None and width != dim) or lo < 0
                 or hi - lo != n * width * 2 or base + hi > path.stat().st_size):
             raise ValueError(f"{name}: inconsistent shape or data offsets")
-        if out.exists() and out.samefile(path):
-            raise ValueError("PLE output cannot overwrite a checkpoint shard")
         parts.append((path, base + lo, hi - lo))
         dim, rows = width, rows + n
 
+    if projected and target is None:
+        raise ValueError("projection fitting requires --target-gguf")
     if target is not None:
-        needed = _target_ple_rows(target, dim)
+        ends, mult = _target_ple_layout(target, dim)
+        needed = ends[-1]
         if needed > rows:
             raise ValueError(f"target PLE references {needed:,} rows, source has only {rows:,}")
         if needed != rows:
             print(f"omitting {rows - needed:,} trailing rows outside the target PLE hash range")
         rows = needed
+    if projected:
+        _check_source_hash_layout(model, weight_map, prefix, ends, mult)
+        key, value = _projection_panel(model, weight_map, prefix, ends, dim)
 
     # Match the published sidecar's aligned Direct-read data start.
     align = 4096
@@ -152,7 +236,8 @@ def pack_bf16_q8_0(model, out, weight_map, *, fit, target=None):
            gguf_string("general.alignment") + struct.pack("<II", GGUF_TYPE_U32, align),
            kv_string("general.name", "PLE n-gram table, BF16 to Q8_0"),
            kv_string("strata.ple.source", model.name),
-           kv_string("strata.ple.quantizer", "q8_0-fit-v1" if fit else "q8_0-max-v1")]
+           kv_string("strata.ple.quantizer", "q8_0-project-fit-v1" if projected else
+                     ("q8_0-fit-v1" if fit else "q8_0-max-v1"))]
     head = b"GGUF" + struct.pack("<IQQ", 3, 1, len(kvs)) + b"".join(kvs)
     head += gguf_string("per_layer_token_embd.weight") + struct.pack("<IQQIQ", 2, dim, rows, GGML_TYPE_Q8_0, 0)
     head += b"\0" * ((-len(head)) % align)
@@ -163,7 +248,9 @@ def pack_bf16_q8_0(model, out, weight_map, *, fit, target=None):
         with tempfile.NamedTemporaryFile("wb", prefix=".ple-", suffix=".part", dir=out.parent, delete=False) as w:
             tmp = pathlib.Path(w.name)
             w.write(head)
-            left = rows * dim * 2
+            row_bytes = dim * 2
+            left = rows * row_bytes
+            row = 0
             for path, off, nbytes in parts:
                 if left == 0:
                     break
@@ -172,11 +259,21 @@ def pack_bf16_q8_0(model, out, weight_map, *, fit, target=None):
                 with path.open("rb") as f:
                     f.seek(off)
                     while nbytes:
-                        size = min(1 << 20, nbytes)  # BF16 blocks of 64 source bytes
+                        if projected:
+                            head_id = bisect_right(ends, row)
+                            batch_rows = min(max(1, (1 << 20) // row_bytes),
+                                             nbytes // row_bytes, ends[head_id] - row)
+                            size = batch_rows * row_bytes
+                        else:
+                            size = min(1 << 20, nbytes)  # BF16 blocks of 64 source bytes
                         raw = f.read(size)
                         if len(raw) != size:
                             raise ValueError(f"short read in {path}")
-                        w.write(encode_bf16_q8_0(raw, fit=fit))
+                        if projected:
+                            w.write(encode_projected_q8_0(raw, key[head_id], value[head_id]))
+                            row += batch_rows
+                        else:
+                            w.write(encode_bf16_q8_0(raw, fit=fit))
                         nbytes -= size
             if w.tell() != len(head) + rows * (dim // 32) * 34:
                 raise ValueError("Q8_0 output size check failed")
@@ -186,14 +283,15 @@ def pack_bf16_q8_0(model, out, weight_map, *, fit, target=None):
     finally:
         if tmp is not None:
             tmp.unlink(missing_ok=True)
-    print(f"wrote {out} ({rows:,} x {dim} Q8_0, {'fitted' if fit else 'max/127'})")
+    mode = "projection fit" if projected else ("fitted" if fit else "max/127")
+    print(f"wrote {out} ({rows:,} x {dim} Q8_0, {mode})")
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--model", required=True, help="the checkpoint directory (model.safetensors.index.json)")
     ap.add_argument("--out", required=True)
-    ap.add_argument("--format", choices=("fp8", "q8_0", "q8_0-fit"), default="fp8")
+    ap.add_argument("--format", choices=("fp8", "q8_0", "q8_0-fit", "q8_0-project-fit"), default="fp8")
     ap.add_argument("--target-gguf", type=pathlib.Path, help="matching model shard for Q8 PLE hash extent")
     a = ap.parse_args()
     if a.target_gguf is not None and a.format == "fp8":
@@ -203,7 +301,8 @@ def main():
 
     if a.format != "fp8":
         try:
-            pack_bf16_q8_0(model, out, wmap, fit=a.format == "q8_0-fit", target=a.target_gguf)
+            pack_bf16_q8_0(model, out, wmap, fit=a.format != "q8_0",
+                           target=a.target_gguf, projected=a.format == "q8_0-project-fit")
         except (ValueError, OSError, ImportError) as exc:
             ap.exit(1, f"PLE Q8_0: {exc}\n")
         return

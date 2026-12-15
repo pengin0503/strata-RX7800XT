@@ -333,6 +333,11 @@ inline int qsa_kv_format(const QsaState& st) {
 }
 uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, QsaState& st,
                         const QsaState* share_rope = nullptr, int64_t ring_cells = 0, bool with_rope = true);
+/// The draft layer has ordinary window attention, with its own per-token buffers.
+/// A draft K/V arena never allocates a QSA indexer or plain-QSA launch staging.
+uint64_t mtp_kv_state_bytes(const ModelGeometry& g, int64_t max_cells, int64_t ring_cells);
+uint64_t mtp_kv_state_init(const ModelGeometry& g, int64_t max_cells, void* base, QsaState& st,
+                           const QsaState& rope_source, int64_t ring_cells);
 /// KV streaming: the pools a reader sees (the VRAM slots) and, when streamed, make the selection's blocks resident.
 strata::kernels::QsaAttnPools qsa_attn_pools(const QsaState& st);
 void qsa_kv_resolve(const QsaState& st, const ModelGeometry& g, const int32_t* ids, const int32_t* steps, int64_t n_q,

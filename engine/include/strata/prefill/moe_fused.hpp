@@ -70,7 +70,8 @@ void quantize_act(const float* x, int64_t rows, int64_t cols, void* xa, void* st
 /// The routing `ids` [n = tokens * k] -> per expert its rows (counts, offsets, the 64-row tile list, in `scratch`,
 /// group_bytes(n, n_expert)), `slot[i]` = the row of pair i (the row of the per-slot outputs the combine reads) and
 /// `src[row]` = its token (i / k).  The order of the rows within an expert is not fixed; no output depends on it.
-void group(const int32_t* ids, int64_t n, int k, int n_expert, void* scratch, int32_t* slot, int32_t* src,
+/// Returns true if the optional gfx1101 CTA-local route planner launched.
+bool group(const int32_t* ids, int64_t n, int k, int n_expert, void* scratch, int32_t* slot, int32_t* src,
            void* stream);
 /// The tables of one GATHERED group (the layer-major walk's): its experts get the local indices 0..n_expert-1, expert e
 /// the rows [bounds[e], bounds[e + 1]) of the group (`bounds` on the device, n_expert + 1 ints, bounds[0] = 0, rows

@@ -23,9 +23,9 @@ struct Completion {
 };
 
 struct ReadReq {
-    uint64_t offset = 0;   ///< byte offset in file (multiple of `sector_alignment()`)
+    uint64_t offset = 0;   ///< file offset (sector_alignment(), or explicitly enabled data alignment)
     void* buffer = nullptr;///< aligned destination buffer
-    uint32_t length = 0;   ///< byte length (non-zero multiple of `sector_alignment()`)
+    uint32_t length = 0;   ///< length (non-zero, same data alignment as offset)
     uint64_t tag = 0;      ///< caller tag echoed in `Completion::tag`; WAKE_TAG is reserved
 };
 
@@ -38,6 +38,13 @@ constexpr uint32_t round_up_sector_alignment(uint32_t logical_sector, uint32_t a
     uint32_t p2 = 4096u;
     while (p2 < need && p2 < (1u << 20)) p2 <<= 1;
     return p2;
+}
+
+// Accept only an explicit Linux DIO alignment report. Keep buffer alignment
+// at 4 KiB, even on files that permit smaller offset/length multiples.
+constexpr uint32_t direct_subpage_alignment(uint32_t data, uint32_t memory) noexcept {
+    return data >= 512u && data < 4096u && (data & (data - 1u)) == 0 &&
+           memory && memory <= 4096u && (memory & (memory - 1u)) == 0 ? data : 0u;
 }
 
 class DirectFile {
@@ -54,6 +61,10 @@ public:
     static constexpr uint32_t alignment() { return 4096; }
     /// Dynamic hardware sector alignment of the open file (>= 4096; handles 8K/16K Dev Drive / ReFS / RAID volumes).
     uint32_t sector_alignment() const;
+    /// Optional Linux subpage data alignment. Call once after open, before
+    /// submitting any reads. Unknown/unsupported capability => 0 and no
+    /// change. Pointers still use sector_alignment(); close resets this mode.
+    uint32_t enable_subpage_reads();
 
     /// Queue one read. Returns false (and sets `err`) if the request could not be queued; a queued request
     /// always produces exactly one completion.

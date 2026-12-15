@@ -560,6 +560,31 @@ new.replace(src)
             with self.subTest(log=invalid, side=side), self.assertRaises(ValueError):
                 evidence(invalid, side)
 
+    def test_compact_prompt_scorer_requires_real_tiled_execution(self):
+        log = ("strata prefill: compact QSA score slab cells=16777344 reference=67109376 "
+               "tiles=96 peak_pitch=262146\n")
+        self.assertEqual(bench.qsa_score_slab_evidence(log, "B", 1048576),
+                         dict(cells=16777344, reference=67109376, tiles=96, peak_pitch=262146))
+        self.assertIsNone(bench.qsa_score_slab_evidence("", "A", 1048576))
+        for bad, side in (("", "B"), (log, "A"), (log + log, "B"), (log.replace("tiles=96", "tiles=0"), "B"),
+                          (log.replace("262146", "262147"), "B"), (log.replace("16777344", "16777345"), "B")):
+            with self.subTest(side=side, log=bad), self.assertRaises(ValueError):
+                bench.qsa_score_slab_evidence(bad, side, 1048576)
+        a, b = bench.arm_env("qsa-score-slab")
+        self.assertEqual(a["STRATA_PF_QSA_SCORE_COMPACT"], "0")
+        self.assertEqual(b["STRATA_PF_QSA_SCORE_COMPACT"], "1")
+        self.assertNotIn("STRATA_SELECT_SIMT", b)
+
+    def test_recorded_gdn_factors_demand_real_commits(self):
+        log = "strata GDN: recorded-factor multi-row decode commits=8\n"
+        self.assertEqual(bench.gdn_factor_evidence(log, "B", timed=True, rounds=40), 8)
+        self.assertEqual(bench.gdn_factor_evidence("", "A", timed=True, rounds=40), 0)
+        self.assertEqual(bench.gdn_factor_evidence(log.replace("=8", "=0"), "B", timed=False, rounds=2), 0)
+        for text, side in ((log, "A"), ("", "B"), (log+log, "B"),
+                           (log.replace("=8", "=0"), "B"), (log.replace("=8", "=41"), "B")):
+            with self.subTest(log=text, side=side), self.assertRaises(ValueError):
+                bench.gdn_factor_evidence(text, side, timed=True, rounds=40)
+
     def test_architecture_path_must_do_work(self):
         log = "  ple io: 65536 rows, 3.0% row-cache hits, 62421 SSD reads, compact plans=3\n"
         self.assertEqual(bench.ple_compact_evidence(log, "B"), 3)
@@ -774,13 +799,15 @@ print(f"strata PLE image: offset=0 tokens=4096 native=1 f16=0 low=0 expanded={3*
                 opts.extend(["--compute-card", "card2"])
             if arm == "nibble-layer":
                 opts.extend(["--nibble-layer", "4"])
-            if arm in ("ple-copy", "ple-q8-transfer", "ple-q8-image", "ple-compact-plan", "mtp-lookup-handoff"):
+            if arm in ("ple-copy", "ple-q8-transfer", "ple-q8-image", "ple-compact-plan", "mtp-lookup-handoff", "qsa-pair-reload"):
                 self.paths["tokens"].write_text("2 " * 16386)
             if arm in bench.STREAMED_KV_ARMS:
                 self.paths["tokens"].write_text("2 " * 16386)
                 opts.extend(["--kv-resident", "8192"])
             if arm == "kv-paged-prefill":
                 opts.extend(["--expert-cache-slots", "4000"])
+            if arm == "qsa-score-slab":
+                opts.extend(["--expert-cache-slots", "4000", "--max-context", "131072"])
             self.assertEqual(self.run_bench(*opts), 0, arm)
             plan = json.loads(self.stdout.getvalue())
             a, b = (plan["commands"][side] for side in "AB")

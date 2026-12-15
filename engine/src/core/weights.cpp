@@ -4,6 +4,7 @@
 #include <cmath>
 
 #include "strata/kernels/f16_bits.hpp"
+#include "strata/kernels/hc_fp16.hpp"
 #include "strata/platform/memory.hpp"
 
 #include <cinttypes>
@@ -490,7 +491,7 @@ bool WeightTable::read_bf16_host(const std::string& name, std::vector<uint16_t>&
 }
 
 bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t arena_bytes, std::string& err,
-                       const std::set<std::string>* skip) {
+                       const std::set<std::string>* skip, bool exact_hc_fp16) {
     // A retry may target the very same arena: exposing the old table
     // after a failed partial upload would be just as unsafe as the new one.
     table_.clear();
@@ -901,6 +902,22 @@ bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t a
                     }
                 }
 
+                // Operate inside the already populated pinned slot, before
+                // exposing it to asynchronous DMA. Oversized / partial or
+                // promoted-F32 matrices are not part of this path.
+                if (exact_hc_fp16 && r.raw16 && r.kind == WeightKind::Bf16InF32 &&
+                    r.n_segs == 1 && s.conv == Conv::Copy && done == 0 && n == r.src_bytes &&
+                    n == r.dst_bytes && r.ne0 > 0 && r.ne0 % 8 == 0 && r.ne1 > 0 &&
+                    (reinterpret_cast<uintptr_t>(dst_base + write_off) & 15u) == 0 &&
+                    kernels::hc_fp16::matrix_name(r.name)) {
+                    auto& ref = next.table_.at(r.name);
+                    if (ref.resident && ref.elements > 0 && uint64_t(ref.elements) == n / 2 && (n & 1u) == 0 &&
+                        kernels::hc_fp16::convert_matrix(sout, size_t(ref.elements))) {
+                        ref.hc_fp16 = true;
+                        ++next.report_.hc_fp16_tensors;
+                        next.report_.hc_fp16_max_elements = std::max(next.report_.hc_fp16_max_elements, size_t(ref.elements));
+                    }
+                }
                 batch_bytes += out_bytes;
                 // Keep full-chunk DMA overlapped with the next CPU conversion.
                 if ((n == CHUNK || batch_bytes == stride) && !flush()) return false;

@@ -19,6 +19,7 @@
 
 #include "strata/kernels/window_limits.hpp"
 
+#include <cstddef>
 #include <cstdint>
 
 namespace strata::kernels {
@@ -27,6 +28,9 @@ struct FusedGrArgs {
     const float* R = nullptr;          ///< (hc, n_embd), read by `down`; `up` updates it in place when apply
     float* R_out = nullptr;            ///< == R for the in-place update
     bool apply = false;                ///< fold the previous half's gr_write
+    // In the alignment padding after apply. Only the RDNA Up reader
+    // accepts this storage tag, shared by all rows of a verify window.
+    bool up_fp16 = false;
     const float* bo_prev = nullptr;    ///< that half's block output, n_embd
     const float* inj_prev = nullptr;   ///< that half's injection, hc
     const float* w_norm = nullptr;     ///< (hc * n_embd) f32
@@ -53,10 +57,17 @@ struct FusedGrArgs {
     const float* s_up = nullptr;
 };
 
+static_assert(offsetof(FusedGrArgs, bo_prev) == 3 * sizeof(void*));  // FP16 tag stays in the existing alignment padding
+
 bool fused_gr_supported(int64_t n_embd, int64_t hc, int64_t hc_lr);
+bool rdna_gr_enabled();
+/// Current device can consume an exact-FP16 Up alias in its RDNA GR reader.
+bool rdna_gr_up_fp16_supported();
 /// STRATA_HC_Q8: n int8 codes with one fp32 scale per 32 -> bf16 (the prompt path's GEMMs take bf16).
 void hc_q8_to_bf16(const void* codes, const float* scales, uint16_t* out, long long n, void* stream);
 void fused_gr_read(const FusedGrArgs& a, void* stream);
+/// Materialize an exact-HC FP16 matrix into caller-owned BF16 scratch.
+void hc_exact_fp16_to_bf16(const uint16_t* src, uint16_t* dst, size_t elements, void* stream);
 /// STRATA_HC_Q8 on a bf16 pack: `out` (n_blocks * 34 bytes) = the Q8_0 blocks (fp16 d = amax / 127, round(x / d), ggml's
 /// reference rounding) of `n_blocks * 32` bf16 values on the device.
 /// The inverse for a path with no Q8 kernel: bf16 (round to nearest even) of d * q for `n_blocks` Q8_0 blocks.

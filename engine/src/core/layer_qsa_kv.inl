@@ -234,7 +234,8 @@ int64_t qsa_kv_resident_min() {
 }
 uint64_t qsa_kv_host_bytes() { return g_kv_host_bytes; }
 
-uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_rope, int64_t ring_cells) {
+static uint64_t qsa_state_bytes_impl(const ModelGeometry& g, int64_t max_cells, bool with_rope,
+                                      int64_t ring_cells, bool full_qsa) {
     const QsaShapes s = qsa_shapes(g);
     const KvPlan p = kv_plan(s, max_cells, ring_cells);
     uint64_t n = 0;
@@ -243,17 +244,27 @@ uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_ro
                            g_kv_int8 || g_kv_hybrid) + 4 * 16;   // K/V pools (the VRAM slots)
     n += (uint64_t) p.pages * 4;                                               // page_table
     if (p.mode == 1) n += strata::kernels::kv_stream_map_bytes(p.slots) + 6 * 16;   // the residency map
-    n += (uint64_t) (s.idx_block - 1) * s.idx_dim * 4;                         // tail
-    n += (uint64_t) s.idx_dim * 4;                                             // dead
-    n += (uint64_t) p.pooled_rows * s.idx_dim * 4;                             // pooled
-    n += 16;                                                                   // block_pos
+    if (full_qsa) {
+        n += (uint64_t) (s.idx_block - 1) * s.idx_dim * 4;                     // tail
+        n += (uint64_t) s.idx_dim * 4;                                         // dead
+        n += (uint64_t) p.pooled_rows * s.idx_dim * 4;                         // pooled
+        n += 16;                                                               // block_pos
+        n += strata::kernels::QsaTokenLayout(s.n_head).words * sizeof(int32_t) + 16; // token input + status
+    }
     if (with_rope) n += (uint64_t) max_cells * (s.n_rot / 2) * 4 * 2;          // cos + sin tables
-    n += strata::kernels::QsaTokenLayout(s.n_head).words * sizeof(int32_t) + 16; // token input + status
     return align_up16(n) + 256;
 }
 
-uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, QsaState& st,
-                        const QsaState* share_rope, int64_t ring_cells, bool with_rope) {
+uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_rope, int64_t ring_cells) {
+    return qsa_state_bytes_impl(g, max_cells, with_rope, ring_cells, /*full_qsa=*/true);
+}
+
+uint64_t mtp_kv_state_bytes(const ModelGeometry& g, int64_t max_cells, int64_t ring_cells) {
+    return qsa_state_bytes_impl(g, max_cells, /*with_rope=*/false, ring_cells, /*full_qsa=*/false);
+}
+
+static uint64_t qsa_state_init_impl(const ModelGeometry& g, int64_t max_cells, void* base, QsaState& st,
+                                    const QsaState* share_rope, int64_t ring_cells, bool with_rope, bool full_qsa) {
     const QsaShapes s = qsa_shapes(g);
     const KvPlan p = kv_plan(s, max_cells, ring_cells);
     const int64_t pages = p.pages;
@@ -366,34 +377,38 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
         st.map.miss_slot = c.take<int32_t>((uint64_t) p.slots);
         st.map.ctl = c.take<int32_t>((uint64_t) strata::kernels::kKvCtlInts);
     }
-    st.idx_tail = c.take<float>((uint64_t) (s.idx_block - 1) * s.idx_dim);
-    st.idx_dead = c.take<float>((uint64_t) s.idx_dim);
-    st.idx_pooled_rows = p.pooled_rows;
-    const uint64_t idx_pooled_begin = c.used;
-    st.idx_pooled = c.take<float>((uint64_t) p.pooled_rows * s.idx_dim);
-    st.idx_pooled_allocation = st.idx_pooled;
-    st.idx_pooled_allocation_bytes = (size_t) (c.used - idx_pooled_begin);
-    st.idx_block_pos = c.take<int32_t>(1);
+    if (full_qsa) {
+        st.idx_tail = c.take<float>((uint64_t) (s.idx_block - 1) * s.idx_dim);
+        st.idx_dead = c.take<float>((uint64_t) s.idx_dim);
+        st.idx_pooled_rows = p.pooled_rows;
+        const uint64_t idx_pooled_begin = c.used;
+        st.idx_pooled = c.take<float>((uint64_t) p.pooled_rows * s.idx_dim);
+        st.idx_pooled_allocation = st.idx_pooled;
+        st.idx_pooled_allocation_bytes = (size_t) (c.used - idx_pooled_begin);
+        st.idx_block_pos = c.take<int32_t>(1);
+    }
     const bool build_rope = with_rope && share_rope == nullptr;
     st.owns_rope = false;
     st.cos_tab = build_rope ? c.take<float>((uint64_t) max_cells * (s.n_rot / 2))
                             : (share_rope ? share_rope->cos_tab : nullptr);
     st.sin_tab = build_rope ? c.take<float>((uint64_t) max_cells * (s.n_rot / 2))
                             : (share_rope ? share_rope->sin_tab : nullptr);
-    const strata::kernels::QsaTokenLayout token(s.n_head);
-    st.pos_dev = c.take<int32_t>(token.words);
-    st.step = st.pos_dev + token.step_offset;
-    st.attention_status = c.take<int32_t>(1);
-    st.host_step = nullptr;
-    st.host_pos = nullptr;
-    if (strata::core::host_alloc_guarded((void**) &st.host_pos, (token.words + 1) * sizeof(int32_t),
-                                         cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
-        rollback_init();
-        return 0;
+    if (full_qsa) {
+        const strata::kernels::QsaTokenLayout token(s.n_head);
+        st.pos_dev = c.take<int32_t>(token.words);
+        st.step = st.pos_dev + token.step_offset;
+        st.attention_status = c.take<int32_t>(1);
+        st.host_step = nullptr;
+        st.host_pos = nullptr;
+        if (strata::core::host_alloc_guarded((void**) &st.host_pos, (token.words + 1) * sizeof(int32_t),
+                                             cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
+            rollback_init();
+            return 0;
+        }
+        // Initialize padding once. Replays update only the active fields.
+        std::memset(st.host_pos, 0, (token.words + 1) * sizeof(int32_t));
+        st.host_step = st.host_pos + token.step_offset;
     }
-    // Initialize padding once. Replays update only the active fields.
-    std::memset(st.host_pos, 0, (token.words + 1) * sizeof(int32_t));
-    st.host_step = st.host_pos + token.step_offset;
     // KV streaming: the authoritative K/V of every cell, pinned and device-mapped, in the identity layout
     st.host = strata::kernels::KvHostPools{};
     st.host_cpu_base = nullptr;
@@ -525,6 +540,17 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     return c.used;
 }
 
+uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, QsaState& st,
+                        const QsaState* share_rope, int64_t ring_cells, bool with_rope) {
+    return qsa_state_init_impl(g, max_cells, base, st, share_rope, ring_cells, with_rope, /*full_qsa=*/true);
+}
+
+uint64_t mtp_kv_state_init(const ModelGeometry& g, int64_t max_cells, void* base, QsaState& st,
+                           const QsaState& rope_source, int64_t ring_cells) {
+    return qsa_state_init_impl(g, max_cells, base, st, &rope_source, ring_cells,
+                               /*with_rope=*/false, /*full_qsa=*/false);
+}
+
 void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream) {
     const QsaShapes s = qsa_shapes(g);
     cudaStream_t cs = (cudaStream_t) stream;
@@ -553,9 +579,11 @@ void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream) {
     // conversation): no reader names a cell before this sequence has written it, and a block copied in whole
     // carries the unwritten cells past the end, which nothing reads.
     if (st.kv_mode == 1) strata::kernels::kv_stream_reset(st.map, stream);
-    cudaMemsetAsync(st.idx_tail, 0, (size_t) (s.idx_block - 1) * s.idx_dim * 4, cs);
-    cudaMemsetAsync(st.idx_dead, 0, (size_t) s.idx_dim * 4, cs);
-    cudaMemsetAsync(st.idx_pooled, 0, (size_t) st.idx_pooled_rows * s.idx_dim * 4, cs);
+    if (st.idx_pooled_rows > 0) {
+        cudaMemsetAsync(st.idx_tail, 0, (size_t) (s.idx_block - 1) * s.idx_dim * 4, cs);
+        cudaMemsetAsync(st.idx_dead, 0, (size_t) s.idx_dim * 4, cs);
+        cudaMemsetAsync(st.idx_pooled, 0, (size_t) st.idx_pooled_rows * s.idx_dim * 4, cs);
+    }
 }
 
 strata::kernels::QsaAttnPools qsa_attn_pools(const QsaState& st) {

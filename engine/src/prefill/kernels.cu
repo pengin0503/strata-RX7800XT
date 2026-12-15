@@ -2,6 +2,7 @@
 // Supports AMD RX 7800 XT (gfx1101, Wave32, 60 CUs, 64 MiB Infinity Cache, ROCm 10.2 / HIP) and NVIDIA CUDA (sm_86 / sm_80+ / sm_70).
 #include "strata/prefill/kernels.hpp"
 #include "strata/prefill/paged_kv.hpp"
+#include "strata/prefill/qsa_rope_layout.hpp"
 #include "strata/kernels/f16_bits.hpp"
 #include "strata/core/hip_wave32_primitives.cuh"
 #if !defined(__HIPCC__)
@@ -1008,10 +1009,28 @@ void rope(float* x, int64_t T, int64_t heads, int64_t dim, int64_t ld, int64_t p
     check("rope");
 }
 
-void rms_rope_rows(const float* in, int64_t in_ts, int64_t in_hs, float* out, int64_t out_ts, const float* w, int64_t T,
+#if defined(__HIPCC__) && defined(__linux__)
+static bool qsa_pair_reload_gfx1101() {
+    const char* opt = std::getenv("STRATA_PF_QSA_PAIR_RELOAD");
+    if (!opt || std::strcmp(opt, "1") != 0) return false;
+    int dev = 0;
+    if (hipGetDevice(&dev) != hipSuccess || dev < 0 || dev >= 64) { (void) hipGetLastError(); return false; }
+    static std::atomic<int> capable[64]{};
+    int v = capable[dev].load(std::memory_order_relaxed);
+    if (v == 0) {
+        hipDeviceProp_t p{};
+        if (hipGetDeviceProperties(&p, dev) != hipSuccess) { (void) hipGetLastError(); return false; }
+        v = strata::kernels::gfx_arch_is(p.gcnArchName, "gfx1101") ? 1 : -1;
+        capable[dev].store(v, std::memory_order_relaxed);
+    }
+    return v == 1;
+}
+#endif
+
+QsaRopeRowsPath rms_rope_rows(const float* in, int64_t in_ts, int64_t in_hs, float* out, int64_t out_ts, const float* w, int64_t T,
                    int64_t heads, int64_t dim, float eps, int64_t pos0, const strata::kernels::RopeScaling& scaling,
                    void* stream) {
-    if (T <= 0 || heads <= 0) return;
+    if (T <= 0 || heads <= 0) return QsaRopeRowsPath::None;
     if (dim < 64 || dim > 256) {
         std::fprintf(stderr, "prefill rms_rope_rows: dim %lld is outside 64..256\n", (long long) dim);
         std::exit(1);
@@ -1023,6 +1042,20 @@ void rms_rope_rows(const float* in, int64_t in_ts, int64_t in_hs, float* out, in
     const float theta_scale = powf((float) scaling.freq_base, -2.0f / 64.0f);
     const strata::kernels::RopeKernelArgs k = scaling.kernel_args(64);
     const strata::kernels::RopeTab rt = strata::kernels::rope_table_for(scaling);
+#if defined(__HIPCC__) && defined(__linux__)
+    if (rt.cos == nullptr && strata::kernels::mrope_table() == nullptr && qsa_pair_reload_gfx1101() &&
+        qsa_pair_reload_layout(reinterpret_cast<uintptr_t>(in), reinterpret_cast<uintptr_t>(out),
+                               T, heads, in_ts, in_hs, out_ts, dim)) {
+        rms_rope_rows_kernel<false, true><<<(unsigned) (T * heads), 256, 0, (GpuStream) stream>>>(
+            in, in_ts, in_hs, out, out_ts, w, heads, dim, eps, pos0, theta_scale, k.freq_scale, k.corr_low, k.corr_high,
+            k.ext_factor, k.attn_factor, nullptr, rt);
+        check("rms_rope_rows pair reload");
+        static std::atomic<bool> reported{false};
+        if (!reported.exchange(true, std::memory_order_relaxed))
+            std::fprintf(stderr, "strata prefill: gfx1101 QSA RMS/RoPE pair reload\n");
+        return QsaRopeRowsPath::PairReload;
+    }
+#endif
     if (rt.cos != nullptr)
         rms_rope_rows_kernel<true><<<(unsigned) (T * heads), 256, 0, (GpuStream) stream>>>(
             in, in_ts, in_hs, out, out_ts, w, heads, dim, eps, pos0, theta_scale, k.freq_scale, k.corr_low, k.corr_high,
@@ -1032,6 +1065,7 @@ void rms_rope_rows(const float* in, int64_t in_ts, int64_t in_hs, float* out, in
             in, in_ts, in_hs, out, out_ts, w, heads, dim, eps, pos0, theta_scale, k.freq_scale, k.corr_low, k.corr_high,
             k.ext_factor, k.attn_factor, strata::kernels::mrope_table(), rt);
     check("rms_rope_rows");
+    return QsaRopeRowsPath::Staged;
 }
 
 void split_q(const float* q_full, float* q, int64_t T, void* stream) {

@@ -6,6 +6,7 @@
 #include "strata/core/hip_wave32_primitives.cuh"
 #include "strata/kernels/swift_mall_cold.hpp"
 #include "strata/kernels/gdn_rolling_layout.hpp"
+#include "strata/kernels/gdn_commit_log.hpp"
 #include "strata/kernels/gdn_conv_fusion.hpp"
 #include "strata/kernels/guarded_head.hpp"
 #include "strata/kernels/verify_kernels.hpp"

@@ -100,3 +100,38 @@ GPUなしでの最初の反例は `terminal/serve/test_prompt_encoder.py`、`tes
 - S03: [`terminal/tools/strata_tokenizer.py`](https://github.com/pengin0503/strata-RX7800XT/blob/828ae1294fa806558c47ee17c6ffc040c1a19ac7/terminal/tools/strata_tokenizer.py#L591-L643)
 
 参考: [AMD ROCm Programming Guide](https://rocm-handbook.amd.com/projects/amd-rocm-programming-guide/en/docs-10.2.0/)、[Linux cgroup v2](https://docs.kernel.org/admin-guide/cgroup-v2.html)、[Linux PSI](https://docs.kernel.org/accounting/psi.html)。
+
+## 12月15日: PR #39のR06とR09を個別に再検証
+
+**R06を選択採用。** [PR #39 の 4b2f0d7](https://github.com/pengin0503/strata-RX7800XT/commit/4b2f0d78045f0a51ce55ce72b32c60ceaa481898) の発案から、同じ開いた dense.bin のサイズとテンソル範囲・型・行幅・重複を転送前に検証する部分を通常経路に採用した。STRATA_MTP_DENSE_STREAM=1 でのみ16 MiBのpageable窓を使う。Q4投影変換（proj/all）は元データを保持するため従来通り、headのみは適用対象。追加のpinはない。窓ごとに同期して再利用するため、総H2Dバイトが同じでも起動時の転送回数は原則1→ceil(file bytes / 16 MiB)。実機で起動時間を確認するまでは既定化しない。
+
+疎な合成ファイルのCPU再生では各3回、読んだ全バイトのハッシュが一致。1 MiB +13 BはRSS不変、48 MiB +13 Bで50,688→17,920 KiB、80 MiB +13 Bで83,456→17,920 KiB。RSSは再生プロセスのみで、実エンジンのRAMや物理SSDの読み出し・推論速度の測定ではない。再生は [mtp_rss_probe.cpp](pr39_runtime_io/mtp_rss_probe.cpp) をLinuxのC++17で -Iengine/include を付けてビルドし、同じ合成ファイルに old / bounded の引数を渡す。回帰テストは HOST の mtp_dense_io_test。
+
+**R09は不採用。** [2401a6f](https://github.com/pengin0503/strata-RX7800XT/commit/2401a6fe200c8006320bb3089ddff7e1f239283f) と [0d82694](https://github.com/pengin0503/strata-RX7800XT/commit/0d82694e4a4f158c5b91d06df5915609df5a240d) だけを c502110 の WeightTable に適用し、4,096行で比較。同じ転送先・送信回数・ハッシュにもかかわらず、stdio先読みを外して下表のLinux read系システムコール数が増加した。32 B／256 B整列に限り穴を飛ばすことでOS→プロセスのバイト数は1,276,485→358,981 B。ほか3件は同量。物理I/Oは全件0 B（tmpfsに生成）。
+
+| 1行の有効バイト／格納stride | 旧 → #39のread系syscall |
+| --- | ---: |
+| 32 / 32 | 90 → 570 |
+| 32 / 256 | 315 → 4,155 |
+| 256 / 256 | 317 → 4,157 |
+| 2,048 / 2,048 | 2,113 → 4,161 |
+
+再現: 両PRコミットを取得済みのリポジトリルートで、次をLinux＋GCC/glibcで実行する。tmpは十分な空きのあるRAM-backed領域を使う。プロセスの /proc/self/io 差分のため、indexやその計測用読み取りも数に含む。
+
+```bash
+tmp=$(mktemp -d)
+git show c502110:engine/src/core/weights.cpp > "$tmp/base.cpp"
+cp "$tmp/base.cpp" "$tmp/pr39.cpp"
+for rev in 2401a6f 0d82694; do
+  git show --format= "$rev" -- engine/src/core/weights.cpp | patch "$tmp/pr39.cpp"
+done
+for arm in base pr39; do
+  g++ -std=c++20 -O2 -Iengine/tests/weight_staging_mock -Iengine/include \
+    -Wl,--wrap=fseeko -Wl,--wrap=fread -Wl,--wrap=pread \
+    docs/research/pr39_runtime_io/pack_read_probe.cpp "$tmp/$arm.cpp" -o "$tmp/$arm"
+  "$tmp/$arm" "$tmp/$arm-32-tight" 32 32
+  "$tmp/$arm" "$tmp/$arm-32-pad" 32 256
+  "$tmp/$arm" "$tmp/$arm-256" 256 256
+  "$tmp/$arm" "$tmp/$arm-2048" 2048 256
+done
+```

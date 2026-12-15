@@ -1,6 +1,7 @@
 // Device-only parity. Capture both real dispatches, verify that the
 // state kernel changed, then vary the kept prefix *without* recapturing.
 #include "strata/kernels/verify_kernels.hpp"
+#include "strata/kernels/gdn_commit_log.hpp"
 #include <hip/hip_runtime.h>
 #include <algorithm>
 #include <cmath>
@@ -199,16 +200,94 @@ void benchmark(hipStream_t stream) {
         std::printf(" median_us=%.3f\n", samples[trains / 2]);
     }
 }
+// Two captured equal-state verifiers and two captured commits. Change
+// n_keep after capture, advance across requests, and keep no row on
+// selected windows. A missing recorded factor is poisoned, not zeroed.
+void run_recorded(int t, bool split, hipStream_t stream) {
+    constexpr int hk = 16, hv = 32, layers = 2, max_t = 16;
+    constexpr int c = 128 * (2 * hk + hv), conv = 128 * hv * 128, stride = conv + 3 * c;
+    constexpr int hs = max_t * c, gb = max_t * hv, y_words = max_t * hv * 128;
+    constexpr size_t state_words = stride * layers, log_words = max_t * k::gdn_commit_log::stride(hv);
+    const size_t bytes = state_words * sizeof(float);
+    Buffer h(hs * layers, 1), qkv(hs * layers, 11), gate(gb * layers, 12), beta(gb * layers, 3);
+    Buffer initial(state_words, 19), a(state_words, 41), b(state_words, 57);
+    Buffer z(y_words, 67), gamma(128, 71), out_a(y_words * layers, 77), out_b(y_words * layers, 83);
+    Buffer log(log_words * layers, 89);
+    CHECK(setenv("STRATA_GDN_SPLIT", split ? "1" : "0", 1) == 0);
+    CHECK(setenv("STRATA_GDN_ROLLING_COMMIT", "1", 1) == 0);
+    CHECK(setenv("STRATA_GDN_FUSE_HISTORY", "1", 1) == 0);
+    int32_t* keep;
+    HIP_OK(hipMalloc((void**) &keep, sizeof(int32_t)));
+    Capture commit[2];
+    hipGraph_t verify[2] = {};
+    hipGraphExec_t verify_exec[2] = {};
+    for (int arm = 0; arm < 2; ++arm) {
+        float* st = arm ? b.p : a.p;
+        float* y = arm ? out_b.p : out_a.p;
+        HIP_OK(hipStreamBeginCapture(stream, hipStreamCaptureModeGlobal));
+        for (int layer = 0; layer < layers; ++layer) {
+            // Split window with a final group of one row: this takes the
+            // generic producer even when the first group took split.
+            const int start_second = split && t > 2 ? t - 1 : 0;
+            const auto record = [&](int first, int end) {
+                k::gdn_step_norm_multi(st + layer * stride, h.p + layer * hs, c, gate.p + layer * gb, beta.p + layer * gb,
+                                       z.p, gamma.p, 1e-6f, y + layer * y_words, hk, hv, end, nullptr, stream, first,
+                                       nullptr, arm ? log.p + layer * log_words : nullptr);
+            };
+            if (start_second > 0) record(0, start_second);
+            record(start_second, t);
+        }
+        HIP_OK(hipStreamEndCapture(stream, &verify[arm]));
+        HIP_OK(hipGraphInstantiateWithFlags(&verify_exec[arm], verify[arm], 0));
+        bool selected = !arm;
+        HIP_OK(hipStreamBeginCapture(stream, hipStreamCaptureModeGlobal));
+        CHECK(k::gdn_commit_layers(st, stride, conv, qkv.p, hs, h.p, hs, gate.p, beta.p, gb,
+                                   c, hk, hv, max_t, layers, keep, stream, arm ? log.p : nullptr, &selected));
+        CHECK(selected == (arm != 0));
+        commit[arm].finish(stream, layers, hv, true);
+    }
+    CHECK(commit[0].step != commit[1].step);
+    HIP_OK(hipMemcpyAsync(a.p, initial.p, bytes, hipMemcpyDeviceToDevice, stream));
+    HIP_OK(hipMemcpyAsync(b.p, initial.p, bytes, hipMemcpyDeviceToDevice, stream));
+    std::vector<float> ref(state_words), got(state_words), out_ref(y_words), out_got(y_words);
+    for (int epoch = 0; epoch <= t + 4; ++epoch) {
+        const int n = epoch <= t ? epoch : (epoch == t + 1 ? 0 : epoch == t + 2 ? -1 : epoch == t + 3 ? max_t + 1 : t);
+        HIP_OK(hipMemsetAsync(log.p, 0xff, log_words * layers * sizeof(float), stream));
+        HIP_OK(hipGraphLaunch(verify_exec[0], stream));
+        HIP_OK(hipGraphLaunch(verify_exec[1], stream));
+        HIP_OK(hipStreamSynchronize(stream));
+        for (int layer = 0; layer < layers; ++layer) {
+            const size_t y_bytes = size_t(t) * hv * 128 * sizeof(float);
+            HIP_OK(hipMemcpy(out_ref.data(), out_a.p + layer * y_words, y_bytes, hipMemcpyDeviceToHost));
+            HIP_OK(hipMemcpy(out_got.data(), out_b.p + layer * y_words, y_bytes, hipMemcpyDeviceToHost));
+            CHECK(std::memcmp(out_ref.data(), out_got.data(), y_bytes) == 0);
+        }
+        HIP_OK(hipMemcpyAsync(keep, &n, sizeof(n), hipMemcpyHostToDevice, stream));
+        HIP_OK(hipGraphLaunch(commit[0].exec, stream));
+        HIP_OK(hipGraphLaunch(commit[1].exec, stream));
+        HIP_OK(hipStreamSynchronize(stream));
+        HIP_OK(hipMemcpy(ref.data(), a.p, bytes, hipMemcpyDeviceToHost));
+        HIP_OK(hipMemcpy(got.data(), b.p, bytes, hipMemcpyDeviceToHost));
+        for (float x : got) CHECK(std::isfinite(x));
+        CHECK(std::memcmp(ref.data(), got.data(), bytes) == 0);
+    }
+    for (int arm = 0; arm < 2; ++arm) {
+        HIP_OK(hipGraphExecDestroy(verify_exec[arm]));
+        HIP_OK(hipGraphDestroy(verify[arm]));
+    }
+    HIP_OK(hipFree(keep));
+}
 }  // namespace
 
 int main(int argc, char** argv) {
     CHECK(argc == 2 || argc == 3);
+    const bool recorded = std::strcmp(argv[1], "recorded") == 0;
     const bool fuse = std::strcmp(argv[1], "fused") == 0;
     const bool bench = argc == 3;
     CHECK(!bench || (fuse && std::strcmp(argv[2], "--bench") == 0));
     const bool layers = fuse || std::strcmp(argv[1], "layers") == 0;
     const bool split = std::strcmp(argv[1], "split") == 0;
-    CHECK(layers || split || std::strcmp(argv[1], "step") == 0);
+    CHECK(recorded || layers || split || std::strcmp(argv[1], "step") == 0);
     CHECK(setenv("STRATA_GDN_SPLIT", split ? "1" : "0", 1) == 0);
     CHECK(setenv("STRATA_GDN_COMMIT_SPLIT", "1", 1) == 0);
     CHECK(setenv("STRATA_DBG_GDN", "0", 1) == 0);
@@ -224,6 +303,13 @@ int main(int argc, char** argv) {
     CHECK(std::strncmp(props.gcnArchName, "gfx1101", 7) == 0 && props.warpSize == 32);
     hipStream_t stream;
     HIP_OK(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking));
+    if (recorded) {
+        for (int t : {1, 3, 5, 8, 16})
+            for (bool group_split : {false, true}) run_recorded(t, group_split, stream);
+        HIP_OK(hipStreamDestroy(stream));
+        std::puts("recorded GDN factors: outputs and all committed/rejected prefixes bitwise equal");
+        return 0;
+    }
     run(1, 1, layers ? 3 : 1, 1, stream, fuse);
     run(2, 6, layers ? 3 : 1, 8, stream, fuse);
     run(16, 32, layers ? 2 : 1, 9, stream, fuse);

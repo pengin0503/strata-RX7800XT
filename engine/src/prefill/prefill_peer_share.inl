@@ -521,6 +521,7 @@ static uint64_t bytes_needed_raw(const core::ModelGeometry& g, const core::Sessi
     o.take<uint16_t>((size_t) GEMM_SCRATCH, ok);
     o.take<uint8_t>(GEMM_WS, ok);
     if (gemm_dequant_side()) o.take<uint16_t>((size_t) GEMM_SCRATCH, ok);
+    if (ss.hc_fp16_view_elements) o.take<uint16_t>(ss.hc_fp16_view_elements, ok);
     auto f = [&](size_t n) { o.take<float>(n, ok); };
     if (ring_bytes_on()) {
         f(T * N); f(T * D);
@@ -540,7 +541,9 @@ static uint64_t bytes_needed_raw(const core::ModelGeometry& g, const core::Sessi
     strata::kernels::QsaShapes s = core::qsa_shapes(g);
     const int64_t cap = strata::kernels::qsa_selection_width(strata::kernels::kTopkMaxCells, s);
     const int64_t max_blocks = ss.qsa_states[ss.qsa_primary()].max_cells / s.idx_block + 2;
-    o.take<uint8_t>((size_t) std::max({gdn_set_bytes(T), qsa_set_bytes(T, cap, max_blocks, 256, 32, s),
+    const auto score_slab = qsa_score_slab(max_blocks, qsa_selection_rows(), compact_score_slab(max_blocks, s));
+    if (!score_slab.cells) return 1ull << 50;
+    o.take<uint8_t>((size_t) std::max({gdn_set_bytes(T), qsa_set_bytes(T, cap, score_slab.cells, 32, s),
                                        moe_set_bytes(T, g.n_expert, fused_layout(T, src), tail),
                                        hcr ? hc_set_bytes(T, f16_io) : (uint64_t) 0}), ok);
     if (fp16_bufs(mmq_plan())) {

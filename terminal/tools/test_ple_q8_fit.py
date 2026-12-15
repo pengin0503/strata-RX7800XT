@@ -111,6 +111,82 @@ class PleFit(unittest.TestCase):
         np.testing.assert_allclose(got[:2], 0.125, atol=1e-5, rtol=0)
         np.testing.assert_allclose(got[2:], 0.03125, atol=1e-5, rtol=0)
 
+    def test_projected_fit_guards_raw_and_both_projected_errors_across_heads(self):
+        rng = np.random.default_rng(641)
+        src = to_bf16(rng.normal(0, 0.1, (88, 128)))
+        # The switch of projection columns is inside a shard, not on its boundary.
+        self.shard(1, src[37:])
+        self.shard(0, src[:37])
+        pfx = PREFIX.removesuffix(".ple_embedding.ngram_embedding")
+        weights = []
+        for kind, count in (("key", 1024), ("value", 256)):
+            tensor = f"{pfx}.{kind}_proj.weight"
+            raw = to_bf16(rng.normal(0, 0.02, (count, 256)))
+            weights.append(from_bf16(raw).astype(np.float64))
+            h = json.dumps({tensor: {"shape": [count, 256], "dtype": "BF16",
+                                     "data_offsets": [0, raw.nbytes]}}).encode()
+            name = f"{kind}.safetensors"
+            (self.root / name).write_bytes(struct.pack("<Q", len(h)) + h + raw.tobytes())
+            self.index[tensor] = name
+        for field, values in (("layer_multipliers", [1, 3, 5]), ("ngram_heads_offsets", [0, 41]),
+                              ("ngram_heads_vocab_sizes", [41, 47])):
+            tensor = f"{pfx}.ple_embedding.{field}"
+            raw = struct.pack(f"<{len(values)}q", *values)
+            header = json.dumps({tensor: {"shape": [len(values)], "dtype": "I64",
+                                         "data_offsets": [0, len(raw)]}}).encode()
+            (self.root / field).write_bytes(struct.pack("<Q", len(header)) + header + raw)
+            self.index[tensor] = field
+        (self.root / "model.safetensors.index.json").write_text(json.dumps({"weight_map": self.index}))
+        target = self.root / "target.gguf"
+        writer = GGUFWriter()
+        writer.add("general.architecture", "qwen4exp")
+        writer.add("qwen4exp.embedding_length", 256)
+        writer.add("qwen4exp.ple.heads_per_ngram", 1)
+        writer.add("qwen4exp.ple.ngram_size", 3)
+        writer.add("qwen4exp.ple.head_offsets", [0, 41])
+        writer.add("qwen4exp.ple.head_vocab_sizes", [41, 47])
+        writer.add("qwen4exp.ple.layer_multipliers", [1, 3, 5])
+        writer.write(target)
+
+        a, p = self.encode("q8_0-fit", "unweighted.gguf")
+        b, q = self.encode("q8_0-project-fit", "projected.gguf", "--target-gguf", str(target))
+        self.assertEqual(a.returncode, 0, a.stderr)
+        self.assertEqual(b.returncode, 0, b.stderr)
+        self.assertEqual(p.stat().st_size, q.stat().st_size)
+        x = from_bf16(src).astype(np.float64)
+        old, new = self.parse(p), self.parse(q)
+
+        def bf16_rne(a):
+            # Independent BF16 image oracle: tie-to-even on FP32 mantissas.
+            bits = a.view("<u4")
+            head, tail = bits >> 16, bits & 0xffff
+            inc = (tail > 0x8000) | ((tail == 0x8000) & ((head & 1) != 0))
+            return ((head + inc.astype(np.uint32)) << 16).view("<f4")
+
+        for a, b in ((old - x, new - x), (bf16_rne(old) - x, bf16_rne(new) - x)):
+            for i, rows in enumerate((slice(0, 41), slice(41, 88))):
+                for mat in (np.eye(128), *(w[:, i * 128:(i + 1) * 128] for w in weights)):
+                    prior = ((a[rows] @ mat.T) ** 2).sum(1)
+                    after = ((b[rows] @ mat.T) ** 2).sum(1)
+                    self.assertTrue(np.all(after <= prior + 1e-14))
+                    self.assertLess(after.sum(), prior.sum())
+
+        # A missing checkpoint projection cannot silently select an unguarded fit
+        # or overwrite a previously published artifact.
+        digest = q.read_bytes()
+        bad, _ = self.encode("q8_0-project-fit", "value.safetensors", "--target-gguf", str(target))
+        self.assertIn("cannot overwrite", bad.stderr)
+        writer.add("qwen4exp.ple.layer_multipliers", [1, 3, 7])
+        writer.write(target)
+        bad, _ = self.encode("q8_0-project-fit", "projected.gguf", "--target-gguf", str(target))
+        self.assertIn("source and target PLE hash layouts differ", bad.stderr)
+        writer.add("qwen4exp.ple.layer_multipliers", [1, 3, 5])
+        writer.write(target)
+        (self.root / "value.safetensors").unlink()
+        bad, _ = self.encode("q8_0-project-fit", "projected.gguf", "--target-gguf", str(target))
+        self.assertIn("value.safetensors", bad.stderr)
+        self.assertEqual(q.read_bytes(), digest)
+
     def test_unscaled_bf16_required(self):
         self.shard(0, np.zeros((1, 128), dtype="<u2"))
         idx = self.root / "model.safetensors.index.json"

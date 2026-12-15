@@ -1,4 +1,5 @@
 #include "strata/platform/direct_file.hpp"
+#include <algorithm>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
@@ -19,6 +20,15 @@ int main(int argc, char** argv) {
     if (fd < 0) return 1;
     close(fd);
     static_assert(strata::platform::round_up_sector_alignment(512, 4096) == 4096);
+    static_assert(strata::platform::direct_subpage_alignment(512,4096) == 512);
+    static_assert(strata::platform::direct_subpage_alignment(1024,512) == 1024);
+    static_assert(strata::platform::direct_subpage_alignment(2048,4096) == 2048);
+    static_assert(strata::platform::direct_subpage_alignment(256,512) == 0);
+    static_assert(strata::platform::direct_subpage_alignment(0,4096) == 0);
+    static_assert(strata::platform::direct_subpage_alignment(4096,512) == 0);
+    static_assert(strata::platform::direct_subpage_alignment(1024,8192) == 0);
+    static_assert(strata::platform::direct_subpage_alignment(512,768) == 0);
+    static_assert(strata::platform::direct_subpage_alignment(2048,0) == 0);
     static_assert(strata::platform::round_up_sector_alignment(8192, 4096) == 8192);
     static_assert(strata::platform::round_up_sector_alignment(4096, 12288) == 16384);
     void* memory = DirectFile::alloc_aligned(4096 * 18);
@@ -56,11 +66,22 @@ int main(int argc, char** argv) {
         std::jthread waker([&] { f.wake(); });
         Completion c; check(f.wait(&c, 1, 5000) == 1 && c.tag == DirectFile::WAKE_TAG, "wake lost");
         waker.join();
+        check(!f.submit(512, memory, 512, 900, error), "relaxed I/O active before opt-in");
+        if (const uint32_t narrow = f.enable_subpage_reads()) {
+            check(!f.submit(narrow, static_cast<char*>(memory)+1, narrow, 901, error), "odd memory accepted");
+            check(!f.submit(narrow+1, memory, narrow, 901, error), "odd data offset accepted");
+            check(!f.submit(narrow, memory, narrow-1, 901, error), "odd byte count accepted");
+            check(f.submit(narrow, memory, narrow, 901, error), error.c_str());
+            check(f.wait(&c, 1, 5000) == 1 && c.ok && c.bytes == narrow && c.tag == 901, "subpage read failed");
+            check(std::all_of((char*)memory, (char*)memory+narrow, [](char x) { return x == 'x'; }),
+                  "subpage read differed");
+        }
         check(f.submit(0, memory, 4096, 99, error), error.c_str());
         f.close(); // Must drain outstanding buffer writes before returning.
         std::memset(memory, 0, 4096);
         check(f.open(name, error), error.c_str());
         check(f.wait(&c, 1, 0) == 0, "stale completion on reopen");
+        check(!f.submit(512, memory, 512, 900, error), "relaxed I/O carried across reopen");
         check(f.submit(0, memory, 4096, 100, error), error.c_str());
         check(f.wait(&c, 1, 5000) == 1 && c.ok && c.tag == 100, "reopened read failed");
         f.close();

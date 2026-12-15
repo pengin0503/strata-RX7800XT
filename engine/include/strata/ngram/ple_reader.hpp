@@ -43,6 +43,9 @@ struct ReaderStats {
     uint64_t retired_page_hits = 0; ///< row-cache misses served by completed I/O slots (not included in cache_hits)
     uint64_t compact_plans = 0;  ///< cold/mixed prompt tickets planned with compact keys
     uint64_t lookahead_hits = 0; ///< rows supplied from the previous prompt chunk, not row-cache hits
+    uint64_t subpage_plans = 0;         ///< number of narrower compact demand extents planned
+    uint64_t subpage_bytes_trimmed = 0; ///< request bytes removed relative to the same full-page extents
+    uint64_t compact_streamed_plans = 0; ///< compact tickets that emit jobs as real I/O slots become free
     double percentile(double q) const;
 };
 

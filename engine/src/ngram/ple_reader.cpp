@@ -611,6 +611,12 @@ struct PleReader::Impl {
     std::vector<PleJobOrderEntry> scratch_order;
     bool indexed_job_order = false;
     bool compact_plan = false;
+    bool compact_streamed = false;
+    // A virtual queue head, used only with no older materialized jobs.
+    // A sentinel counts as pending until the cursor reaches the end.
+    bool compact_in_queue = false;
+    size_t compact_cursor = 0;
+    uint32_t subpage_align = 0;
     uint32_t compact_ticket = 0;
     uint8_t* compact_out = nullptr;
     std::vector<uint64_t> compact_keys, compact_sort;
@@ -647,6 +653,7 @@ struct PleReader::Impl {
 
     uint8_t* slot_buf(uint32_t s) { return slab + (size_t) s * 2 * PAGE; }
     bool busy() const { return free_slots.size() < max_inflight || !delayed.empty(); }
+    bool has_work() const { return compact_in_queue || queue_head < queue.size(); }
 
     TicketSlot* find_ticket(uint32_t id) noexcept {
         for (TicketSlot& ts : tickets) {
@@ -673,7 +680,15 @@ struct PleReader::Impl {
         if (TicketSlot* ts = find_ticket(id); ts != nullptr && ts->pending > 0) --ts->pending;
     }
 
+    void stop_compact_queue() noexcept {
+        if (compact_in_queue) {
+            compact_in_queue = false;
+            dec_ticket_pending(compact_ticket);
+        }
+    }
+
     void cancel_queued() {
+        stop_compact_queue();
         for (size_t i = queue_head; i < queue.size(); ++i) dec_ticket_pending(queue[i].ticket);
         queue.clear();
         queue_head = 0;
@@ -687,8 +702,9 @@ struct PleReader::Impl {
 
     bool pump() {
         constexpr int kMaxBatch = 128;
-        while (queue_head < queue.size() && !free_slots.empty()) {
-            if (queue[queue_head].keepalive) {
+        while (has_work() && !free_slots.empty()) {
+            const bool stream_compact = compact_in_queue;
+            if (!stream_compact && queue[queue_head].keepalive) {
                 const uint32_t s = free_slots.back();
                 free_slots.pop_back();
                 if (retired_pages) retired_pages->forget(inflight[s].offset, slot_buf(s));
@@ -708,15 +724,22 @@ struct PleReader::Impl {
             }
             strata::platform::ReadReq batch[kMaxBatch];
             uint32_t slots[kMaxBatch];
+            const size_t available_jobs = stream_compact ? compact_keys.size() - compact_cursor
+                                                         : queue.size() - queue_head;
             const size_t avail = std::min<size_t>(
-                std::min<size_t>((size_t) submit_batch_limit, queue.size() - queue_head), free_slots.size());
+                std::min<size_t>((size_t) submit_batch_limit, available_jobs), free_slots.size());
             int n = 0;
-            while (n < (int) avail && !queue[queue_head + (size_t) n].keepalive) {
+            while (n < (int) avail) {
+                if (stream_compact ? compact_cursor == compact_keys.size() : queue[queue_head + (size_t)n].keepalive)
+                    break;
                 const uint32_t s = free_slots.back();
                 free_slots.pop_back();
                 if (retired_pages) retired_pages->forget(inflight[s].offset, slot_buf(s));
                 slots[n] = s;
-                const Job& qj = queue[queue_head + (size_t) n];
+                // In the streamed case the future in-flight slot is the
+                // only Job storage; retain its payload even on partial submit.
+                if (stream_compact) inflight[s] = next_compact_job(compact_cursor);
+                const Job& qj = stream_compact ? inflight[s] : queue[queue_head + (size_t)n];
                 batch[n] = strata::platform::ReadReq{qj.offset, slot_buf(s), qj.length, s};
                 ++n;
             }
@@ -727,9 +750,14 @@ struct PleReader::Impl {
                 last_read_us = t0;
                 stats.submit_us += t1 - t0;
                 stats.reads += (uint64_t) submitted;
+                if (stream_compact) {
+                    // The cursor's sentinel protects compact_keys and out
+                    // while there may be zero accepted jobs between refills.
+                    if (TicketSlot* ts = find_ticket(compact_ticket)) ts->pending += (uint32_t)submitted;
+                }
                 for (int i = 0; i < submitted; ++i) {
                     const uint32_t s = slots[i];
-                    inflight[s] = std::move(queue[queue_head++]);
+                    if (!stream_compact) inflight[s] = std::move(queue[queue_head++]);
                     inflight[s].issued_us = t0;
                 }
             }
@@ -738,6 +766,7 @@ struct PleReader::Impl {
                 cancel_queued();
                 return false;
             }
+            if (stream_compact && compact_cursor == compact_keys.size()) stop_compact_queue();
         }
         if (queue_head == queue.size()) {
             queue.clear();
@@ -851,6 +880,57 @@ struct PleReader::Impl {
         clear_lookahead();
     }
 
+    Job next_compact_job(size_t& i) {
+        const auto& keys = compact_keys;
+        const uint32_t rb = row_bytes;
+        const auto addr = [&](size_t k) { return table_offset + (keys[k] >> 32) * rb; };
+        const auto first_page = [&](size_t k) { return addr(k) / PAGE * PAGE; };
+        const auto group_end = [&](size_t i, uint64_t page) {
+            while (i < keys.size() && first_page(i) == page) ++i;
+            return i;
+        };
+        const uint64_t first = first_page(i);
+        size_t end = group_end(i + 1, first);
+        uint64_t last = addr(end - 1) + rb - 1;
+        stats.dedup_rows += end - i - 1;
+        // If a row already requires the second page, use its bytes
+        // without issuing the same page independently. Otherwise this
+        // is a two-page gather only when the existing pair flag is on.
+        if (end < keys.size() && first_page(end) - first == PAGE &&
+            (pair_pages || last - first >= PAGE)) {
+            const size_t next = group_end(end + 1, first_page(end));
+            const uint64_t next_last = addr(next - 1) + rb - 1;
+            if (next_last - first < 2 * PAGE) {
+                stats.dedup_rows += next - end - 1;
+                end = next;
+                last = next_last;
+            }
+        }
+        Job j;
+        j.offset = first;
+        j.length = (uint32_t)((last - first) / PAGE + 1) * PAGE;
+        if (subpage_align) {
+            // Page deduplication/optional pairing is already final.
+            // Round only demand's enclosing interval; keep the same
+            // aligned I/O destination, slot and submission order.
+            const uint32_t mask = subpage_align - 1;
+            const uint32_t begin = (uint32_t)(addr(i) - first) & ~mask;
+            const uint32_t limit = ((uint32_t)(last - first) | mask) + 1;
+            const uint32_t bytes = limit - begin;
+            if (bytes < j.length) {
+                ++stats.subpage_plans;
+                stats.subpage_bytes_trimmed += j.length - bytes;
+                j.offset = first + begin;
+                j.length = bytes;
+            }
+        }
+        j.ticket = compact_ticket;
+        j.compact = true;
+        j.ranges = Job::CompactRanges{(uint32_t)i, (uint32_t)end, 0, 0};
+        i = end;
+        return j;
+    }
+
     // Only large cold/mixed gathers use this path. Pack row and original
     // output index into 8 bytes instead of a per-page vector of 16-byte Uses.
     uint32_t plan_compact(uint32_t id, const uint32_t* rows, size_t n, uint8_t* out,
@@ -923,55 +1003,36 @@ struct PleReader::Impl {
                 clear_lookahead();
             }
         }
-        const auto addr = [&](size_t k) { return table_offset + (keys[k] >> 32) * rb; };
-        const auto first_page = [&](size_t k) { return addr(k) / PAGE * PAGE; };
-        const auto group_end = [&](size_t i, uint64_t page) {
-            while (i < keys.size() && first_page(i) == page) ++i;
-            return i;
-        };
         compact_ticket = id;
         compact_out = out;
         ++stats.compact_plans;
+        // A warm/mixed prompt with few misses is cheap to materialize; do
+        // not move work onto the completion worker in that case.
+        if (compact_streamed && !lookahead_limit && queue.empty() &&
+            keys.size() >= std::max<size_t>(4096, n / 2)) {
+            compact_cursor = 0;
+            compact_in_queue = true;
+            ++stats.compact_streamed_plans;
+            return 1;  // virtual queue head; pump adds submitted jobs
+        }
         const size_t queue_begin = queue.size();
         for (size_t i = 0; i < keys.size();) {
-            const uint64_t first = first_page(i);
-            size_t end = group_end(i + 1, first);
-            uint64_t last = addr(end - 1) + rb - 1;
-            stats.dedup_rows += end - i - 1;
-            // If a row already requires the second page, use its bytes
-            // without issuing the same page independently. Otherwise this
-            // is a two-page gather only when the existing pair flag is on.
-            if (end < keys.size() && first_page(end) - first == PAGE &&
-                (pair_pages || last - first >= PAGE)) {
-                const size_t next = group_end(end + 1, first_page(end));
-                const uint64_t next_last = addr(next - 1) + rb - 1;
-                if (next_last - first < 2 * PAGE) {
-                    stats.dedup_rows += next - end - 1;
-                    end = next;
-                    last = next_last;
-                }
-            }
-            Job j;
-            j.offset = first;
-            j.length = (uint32_t)((last - first) / PAGE + 1) * PAGE;
-            j.ticket = id;
-            j.compact = true;
-            j.ranges = Job::CompactRanges{(uint32_t)i, (uint32_t)end, (uint32_t)lookahead_keys.size(), 0};
+            Job j = next_compact_job(i);
+            j.ranges.hint_first = (uint32_t)lookahead_keys.size();
             if (lookahead_limit) {
                 // Hints borrow actual demand extents. Keep their byte-range
                 // check separate; an optional short row must not fail demand.
                 while (lookahead_pos < lookahead_want.size() && lookahead_keys.size() < lookahead_limit) {
                     const uint32_t row = lookahead_want[lookahead_pos];
                     const uint64_t at = table_offset + static_cast<uint64_t>(row) * rb;
-                    if (at < first) { ++lookahead_pos; continue; }
-                    if (at - first >= j.length || rb > j.length - (at - first)) break;
+                    if (at < j.offset) { ++lookahead_pos; continue; }
+                    if (at - j.offset >= j.length || rb > j.length - (at - j.offset)) break;
                     lookahead_keys.push_back(row);
                     ++lookahead_pos;
                 }
             }
             j.ranges.hint_end = (uint32_t)lookahead_keys.size();
             queue.push_back(std::move(j));
-            i = end;
         }
         return static_cast<uint32_t>(queue.size() - queue_begin);
     }
@@ -1066,7 +1127,7 @@ struct PleReader::Impl {
     // offered one slot at a time, reducing Linux io_submit to a syscall per
     // page on long prompts. Never wait for more completions to form a batch.
     bool refill() {
-        return !error.empty() || queue_head == queue.size() || pump();
+        return !error.empty() || !has_work() || pump();
     }
 
     /// Completions (or wake packets) just returned by `file.wait`, applying fault injection.
@@ -1123,7 +1184,7 @@ struct PleReader::Impl {
         std::unique_lock<std::mutex> lk(mu);
         for (;;) {
             // Idle: wait for work. While rows are being asked for, the wait ends in time for a keep-alive read.
-            while (!(stop || queue_head < queue.size() || busy())) {
+            while (!(stop || has_work() || busy())) {
                 const double now = now_us();
                 const double due = keepalive_due(now);
                 if (due < 0) cv_work.wait(lk);
@@ -1434,6 +1495,7 @@ bool PleReader::open(const std::string& path, uint64_t table_offset, uint64_t n_
     impl_->pair_pages = env_flag_eq1("STRATA_PLE_PAIR_PAGES");
     impl_->indexed_job_order = env_flag_eq1("STRATA_PLE_INDEXED_JOB_ORDER");
     impl_->compact_plan = env_flag_eq1("STRATA_PLE_COMPACT_PLAN");
+    impl_->compact_streamed = impl_->compact_plan && env_flag_eq1("STRATA_PLE_LAZY_COMPACT");
     impl_->lookahead_enabled = impl_->compact_plan && env_flag_eq1("STRATA_PLE_LOOKAHEAD");
     impl_->keep_demand_only = env_flag_eq1("STRATA_PLE_KEEPALIVE_DEMAND_ONLY");
     // DirectFile native AIO accepts up to 128 requests in one syscall.
@@ -1441,6 +1503,13 @@ bool PleReader::open(const std::string& path, uint64_t table_offset, uint64_t n_
     impl_->submit_batch_limit = env_flag_eq1("STRATA_PLE_WIDE_SUBMIT") ? 128u : 32u;
 #endif
     if (!impl_->file.open(path, err)) return false;
+#if defined(__linux__)
+    if (impl_->compact_plan && env_flag_eq1("STRATA_PLE_SUBPAGE_READ")) {
+        const uint32_t narrow = impl_->file.enable_subpage_reads();
+        if (narrow >= 512 && narrow < PAGE && (narrow & (narrow - 1)) == 0)
+            impl_->subpage_align = narrow;
+    }
+#endif
     const uint64_t fsz = impl_->file.size();
     if (table_offset > fsz || total_bytes > fsz - table_offset) {
         err = "PleReader: the table extends past the end of " + path;
@@ -1488,8 +1557,7 @@ void PleReader::close() {
         {
             std::lock_guard<std::mutex> lk(m.mu);
             m.stop = true;
-            m.queue.clear();                       // unsubmitted work is dropped; in-flight reads still drain
-            m.queue_head = 0;
+            m.cancel_queued(); // unsubmitted work is dropped; in-flight reads still drain
         }
         m.cv_work.notify_all();
         m.file.wake();
@@ -1509,6 +1577,9 @@ void PleReader::close() {
         }
     }
     m.file.close();
+    m.subpage_align = 0;
+    m.compact_in_queue = false;
+    m.compact_cursor = 0;
     m.retired_pages.reset();  // discard borrowed pointers before releasing their backing slab
     DirectFile::free_aligned(m.slab);
     m.slab = nullptr;

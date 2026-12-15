@@ -442,7 +442,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, bool& bitplane, std::string
     const int qil_env = vr_env_qil();
     const bool qil_enabled = mmvq_il && (qil_env >= 0 ? qil_env != 0 : device_is_sm75());
 #endif
-    const bool mk_window_ok = g_megakernel() && mk_counters_ != nullptr && lb_ == 0 && le_ == g.n_layers &&
+    const bool mk_window_ok = gdn_commit_log_ == nullptr && g_megakernel() && mk_counters_ != nullptr && lb_ == 0 && le_ == g.n_layers &&
                               next_ == nullptr && !br && !sidem && !side_proj && !batch_rec_ && !self_commit;
     const bool fuse_ab_window = fuse_convab_on() && !br && !batch_rec_ && !prof_on_ && !sidem;
     const bool batch_qsa_stream_opt = batch_rec_ && batch_qsa_stream_opt_on();
@@ -594,6 +594,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, bool& bitplane, std::string
                 a.bo_prev = bo_ + t * N; a.inj_prev = inj_prev + t * HC;
                 a.w_norm = w_norm_p; a.w_down = w_down_p;
                 a.w_up = w_up_p; a.w_inject = w_inj_p;
+                a.up_fp16 = wu[half]->hc_fp16;
                 a.q8_down = q8_down_p; a.q8_up = q8_up_p;
                 a.q8_inject = q8_inj_p;
                 a.s_down = s_down_v; a.s_up = s_up_v;
@@ -805,7 +806,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, bool& bitplane, std::string
                     }
                 } else
                 gdn_step_norm_multi(state, hb, (int) C, gate, beta, z_, (const float*) wnm->data, EPS, y_, (int) HK,
-                                    (int) HV, te, self_commit ? one_ : nullptr, cs, tb, qfuse ? (void*) xq_ : nullptr);
+                                    (int) HV, te, self_commit ? one_ : nullptr, cs, tb, qfuse ? (void*) xq_ : nullptr,
+                                    gdn_commit_log_ && !self_commit ? gdn_commit_log_ + (size_t) gi * MT * (ZV + HV) : nullptr);
                 stamp(l, 6, grp);
                 // STRATA_QFUSE: done above by gdn_step_norm_multi - but a batch's per-slot recurrence passes it no q8_1
                 // destination (#1139: the out-projection read stale bytes), so that case quantizes here as without it

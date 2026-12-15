@@ -241,24 +241,44 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
             if (!is) { err = "mtp: malformed dense.txt line: " + line; return false; }
             tensors_.push_back(std::move(t));
         }
-        std::vector<uint8_t> blob;
-        if (!read_file(rt_dir + "/dense.bin", blob)) { err = "mtp: cannot read dense.bin"; return false; }
-        const cudaError_t alloc = cudaMalloc((void**) &dense_, blob.size());
+        // Size/validate and read the same opened file, even if its directory entry is replaced.
+        FileCloser dense_file{std::fopen((rt_dir + "/dense.bin").c_str(), "rb")};
+        uint64_t dense_bytes = 0;
+        if (!dense_file.f || !opened_file_size(dense_file.f, dense_bytes)) {
+            err = "mtp: cannot read dense.bin";
+            return false;
+        }
+        if (!mtp_dense_io::validate(tensors_, dense_bytes, err)) return false;
+        const cudaError_t alloc = cudaMalloc((void**) &dense_, (size_t) dense_bytes);
         if (alloc != cudaSuccess) {
             size_t free_bytes = 0, total_bytes = 0;
             const cudaError_t info = cudaMemGetInfo(&free_bytes, &total_bytes);
             err = "mtp: dense weights allocation failed (" + std::string(cudaGetErrorString(alloc)) +
-                  "), requested " + std::to_string(blob.size() >> 20) + " MiB, GPU free " +
+                  "), requested " + std::to_string(dense_bytes >> 20) + " MiB, GPU free " +
                   (info == cudaSuccess ? std::to_string(free_bytes >> 20) + " MiB" : "unknown");
             return false;
         }
-        if (cudaMemcpyAsync(dense_, blob.data(), blob.size(), cudaMemcpyHostToDevice, cs_) != cudaSuccess ||
-            cudaStreamSynchronize(cs_) != cudaSuccess) {
+        // The bounded uploader is an opt-in until its per-window synchronization
+        // is measured on hardware. Q4 projection requantization needs all source bytes.
+        const bool bounded_dense = !q4_ && env_flag_1("STRATA_MTP_DENSE_STREAM");
+        std::vector<uint8_t> blob;
+        if (!bounded_dense) blob.resize((size_t) dense_bytes);
+#if !defined(_WIN32)
+        strata::platform::advise_willneed(fileno(dense_file.f), 0,
+            bounded_dense ? std::min<uint64_t>(dense_bytes, mtp_dense_io::kWindowBytes) : dense_bytes);
+#endif
+        // Pay no extra pin budget. Keep the source alive through each
+        // synchronous completion on this drafter's own stream.
+        auto upload = [&](const void* src, size_t off, size_t n) {
+            const auto copied = cudaMemcpyAsync(dense_ + off, src, n, cudaMemcpyHostToDevice, cs_);
+            const auto completed = cudaStreamSynchronize(cs_);
+            if (copied == cudaSuccess && completed == cudaSuccess) return true;
             (void) cudaGetLastError();
-            err = "mtp: dense weights upload failed";
             return false;
-        }
-        vram_ += blob.size();
+        };
+        if (!mtp_dense_io::read_chunks(dense_file.f, (size_t) dense_bytes,
+                                       bounded_dense ? nullptr : blob.data(), upload, err)) return false;
+        vram_ += dense_bytes;
         if (q4_ && !make_q4_dense(blob, err)) return false;
     }
     // ---- the 512 routed experts, one blob each (legacy S2 Q2_0 unless rt_dir/experts.txt declares native GGUF)
@@ -441,9 +461,9 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
         } else if (kv_guard.hybrid) {
             qsa_set_kv_int8(true);   // the drafter under --kv k8v4: plain INT8
         }
-        sb = qsa_state_bytes(g, max_cells, false, ring);
+        sb = mtp_kv_state_bytes(g, max_cells, ring);
         if (cudaMalloc(&state_arena_, sb) != cudaSuccess) { err = "mtp: the K/V state does not fit"; return false; }
-        if (qsa_state_init(g, max_cells, state_arena_, st_, &ss.qsa_states[ss.qsa_primary()], ring) == 0) {
+        if (mtp_kv_state_init(g, max_cells, state_arena_, st_, ss.qsa_states[ss.qsa_primary()], ring) == 0) {
             if (st_.kv_mode == 0) { err = "mtp: state init failed"; return false; }
             std::fprintf(stderr, "strata mtp: no pinned RAM left for the draft layer's K/V copy; keeping it in VRAM\n");
             cudaGetLastError();
@@ -451,9 +471,9 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
             state_arena_ = nullptr;
             st_ = QsaState{};
             ring = -1;   // fully resident
-            sb = qsa_state_bytes(g, max_cells, false, ring);
+            sb = mtp_kv_state_bytes(g, max_cells, ring);
             if (cudaMalloc(&state_arena_, sb) != cudaSuccess) { err = "mtp: the K/V state does not fit"; return false; }
-            if (qsa_state_init(g, max_cells, state_arena_, st_, &ss.qsa_states[ss.qsa_primary()], ring) == 0) { err = "mtp: state init failed"; return false; }
+            if (mtp_kv_state_init(g, max_cells, state_arena_, st_, ss.qsa_states[ss.qsa_primary()], ring) == 0) { err = "mtp: state init failed"; return false; }
         }
     }
     qsa_state_zero(st_, g, cs_);

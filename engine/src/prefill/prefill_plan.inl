@@ -43,6 +43,35 @@ bool stage_own() {
     static std::atomic<int> cached{-1};
     return pf_env::cached_set(cached, "STRATA_KV_STAGE_OWN");
 }
+int64_t qsa_selection_rows() {
+    static const int64_t configured = [] {
+        const int b = pf_env::parse_int(std::getenv("STRATA_QSA_SEL_BATCH"), 256);
+        return b >= 16 && b <= 256 ? b : 256;
+    }();
+    return configured;
+}
+
+bool compact_score_slab(int64_t blocks, const strata::kernels::QsaShapes& s) {
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+    const char* e = std::getenv("STRATA_PF_QSA_SCORE_COMPACT");
+    if (!e || std::strcmp(e, "1") != 0 || blocks < 32768 ||
+        s.idx_block != 4 || s.idx_dim != 128 || s.idx_n_head != 4)
+        return false;
+    // Keep alternative algorithms and diagnostic replays in their stock layout.
+    // They may interpret launch shape, row pitch and intermediate scores differently.
+    for (const char* flag : {"STRATA_SELECT_TWO_PASS", "STRATA_SELECT_SIMT", "STRATA_SELECT_WMMA",
+                             "STRATA_IDX_FP16_CHECK", "STRATA_QSA_INDEXER_INT8"})
+        if (std::getenv(flag)) return false;
+    int dev = 0;
+    cudaDeviceProp prop{};
+    if (cudaGetDevice(&dev) != cudaSuccess) { (void) cudaGetLastError(); return false; }
+    return cached_device_properties(dev, prop) && strata::kernels::gfx_arch_is(prop.gcnArchName, "gfx1101");
+#else
+    (void) blocks; (void) s;
+    return false;
+#endif
+}
+
 bool paged_kv_state(const core::QsaState& st, const strata::kernels::QsaShapes& s) {
     return st.kv_mode == 1 && st.kv_int8 && !st.kv_q4 && !st.kv_hybrid && !st.host.cold.active() &&
            st.host.k_q && st.host.v_q && st.host.k_scale && st.host.v_scale &&
@@ -220,14 +249,14 @@ uint64_t gdn_set_bytes(size_t T) {
     a.take<uint16_t>(T * (ZV + (pf_pad() ? ZV_PAD : 0)), ok);
     return a.used;
 }
-uint64_t qsa_set_bytes(size_t T, int64_t cap, int64_t max_blocks, int64_t sel_batch, int64_t attn_batch,
+uint64_t qsa_set_bytes(size_t T, int64_t cap, int64_t score_cells, int64_t attn_batch,
                        const strata::kernels::QsaShapes& s) {
     Alloc a; a.count_only = true; bool ok = true;
     a.take<float>(T * kKvW, ok); a.take<float>(T * kKvW, ok); a.take<float>(T * kQFull, ok); a.take<float>(T * kQW, ok);
     a.take<float>(T * kIdxK, ok); a.take<float>(T * kIdxQW, ok); a.take<float>(T * kQW, ok);
     a.take<uint16_t>(T * (ZV + (pf_pad() ? ZV_PAD : 0)), ok);
     a.take<int32_t>(T * (size_t) cap, ok);
-    a.take<float>((size_t) sel_batch * (size_t) max_blocks, ok);
+    a.take<float>((size_t) score_cells, ok);
     a.take<float>((size_t) attn_batch * strata::kernels::qsa_decode_attn_scratch_floats(cap, s), ok);
     return a.used;
 }

@@ -74,7 +74,7 @@ bool native_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* X, float* Y
 bool bf16_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* X, float* Y, int64_t T, const std::string& name,
                std::string& err, int64_t ldy = 0, const uint16_t* X_lo = nullptr, int64_t ldx = 0,
                void* stream = nullptr, bool x_f16 = false) {
-    if (w->kind != core::WeightKind::Bf16InF32 || !w->data) { err = "prefill: " + name + " is not a resident BF16 tensor"; return false; }
+    if (w->kind != core::WeightKind::Bf16InF32 || !w->data || w->hc_fp16) { err = "prefill: " + name + " is not a resident BF16 tensor"; return false; }
     const uint16_t* wb = (const uint16_t*) w->data;
     std::unique_lock<std::mutex> scratch_lock;
     if (w->q8_scale != nullptr) {
@@ -263,20 +263,32 @@ bool try_batched_embed_gather(ImplT& m, const core::ModelGeometry& g, const int6
 
 #include "prefill_ple_block.inl"
 
-inline bool hc_acquire_q8_views(const core::WeightRef*& wd, const core::WeightRef*& wu,
-                                core::WeightRef& wd_q8, core::WeightRef& wu_q8,
-                                cudaStream_t cs, std::string& err) {
+inline bool hc_acquire_views(const core::WeightRef*& wd, const core::WeightRef*& wu,
+                            core::WeightRef& wd_view, core::WeightRef& wu_view,
+                            uint16_t* up, uint64_t capacity, cudaStream_t cs, std::string& err) {
+    if (wu->hc_fp16) {
+        if (!up || !wu->data || wu->elements <= 0 || uint64_t(wu->elements) > capacity) {
+            err = "prefill: exact HC FP16 Up view exceeds the planned scratch";
+            return false;
+        }
+        strata::kernels::hc_exact_fp16_to_bf16(static_cast<const uint16_t*>(wu->data), up, size_t(wu->elements), cs);
+        wu_view = *wu;
+        wu_view.data = up;
+        wu_view.hc_fp16 = false;
+        wu = &wu_view;
+        return true;
+    }
     if (!wd->data && wd->hc_q8 && !wu->data && wu->hc_q8) {
-        wd_q8 = *wd;
-        wu_q8 = *wu;
-        wd_q8.data = core::NativeDense::hc_bf16_view(*wd, cs, 0, 0);
-        wu_q8.data = core::NativeDense::hc_bf16_view(*wu, cs, 1, 0);
-        if (!wd_q8.data || !wu_q8.data) {
+        wd_view = *wd;
+        wu_view = *wu;
+        wd_view.data = core::NativeDense::hc_bf16_view(*wd, cs, 0, 0);
+        wu_view.data = core::NativeDense::hc_bf16_view(*wu, cs, 1, 0);
+        if (!wd_view.data || !wu_view.data) {
             err = "prefill: the Q8_0 hyper-connection projections could not be dequantized";
             return false;
         }
-        wd = &wd_q8;
-        wu = &wu_q8;
+        wd = &wd_view;
+        wu = &wu_view;
     }
     return true;
 }
@@ -367,6 +379,13 @@ void run_qsa_kv_append(ImplT& m, const core::QsaState& st, const strata::kernels
         strata::kernels::kv_unstage_to_host(pools_of(m.stage, m.ident_table), st.host,
                                             core::qsa_kv_format(st), p0 / s.page_size,
                                             (p0 + T + s.page_size - 1) / s.page_size, s, cs);
+}
+
+inline void report_qsa_score_slab(const QsaScoreSlab& slab, int64_t tiles, int64_t peak_pitch) {
+    if (slab.compact && tiles > 0)
+        std::fprintf(stderr, "strata prefill: compact QSA score slab cells=%lld reference=%lld tiles=%lld peak_pitch=%lld\n",
+                     (long long) slab.cells, (long long)(slab.rows_max * slab.pitch_max),
+                     (long long) tiles, (long long) peak_pitch);
 }
 
 // The source rows were appended into the pinned authoritative image and into

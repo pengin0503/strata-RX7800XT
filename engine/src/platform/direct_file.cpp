@@ -100,22 +100,26 @@ int io_threads(int dflt) {
 }
 
 // Branchless power-of-2 O_DIRECT alignment check (avoids integer division on every read req).
-inline bool valid_read_req(uint64_t offset, const void* buffer, uint32_t length, uint32_t align) noexcept {
+inline bool valid_read_req(uint64_t offset, const void* buffer, uint32_t length,
+                           uint32_t align, uint32_t narrow_align) noexcept {
     if (buffer == nullptr || length == 0 || align == 0) return false;
     if (offset > static_cast<uint64_t>((std::numeric_limits<int64_t>::max)()) - static_cast<uint64_t>(length)) return false;
     if ((align & (align - 1u)) == 0u) {
         const uint64_t mask = static_cast<uint64_t>(align - 1u);
-        return ((offset | static_cast<uint64_t>(length) | static_cast<uint64_t>(reinterpret_cast<uintptr_t>(buffer))) & mask) == 0u;
+        const uint64_t data_mask = narrow_align ? (uint64_t)narrow_align - 1 : mask;
+        const uint64_t data = offset | static_cast<uint64_t>(length);
+        const uint64_t address = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(buffer));
+        return ((data & data_mask) | (address & mask)) == 0u;
     }
     return (offset % align) == 0 && (length % align) == 0 &&
            (reinterpret_cast<uintptr_t>(buffer) % align) == 0;
 }
-const char* batch_error(const ReadReq* reqs, int count, uint32_t align) noexcept {
+const char* batch_error(const ReadReq* reqs, int count, uint32_t align, uint32_t narrow_align = 0) noexcept {
     if (reqs == nullptr) return "DirectFile: null batch";
     for (int i = 0; i < count; ++i) {
         const ReadReq& req = reqs[i];
         if (req.tag == DirectFile::WAKE_TAG) return "DirectFile: reserved wake tag";
-        if (!valid_read_req(req.offset, req.buffer, req.length, align)) return "DirectFile: unaligned request";
+        if (!valid_read_req(req.offset, req.buffer, req.length, align, narrow_align)) return "DirectFile: unaligned request";
     }
     return nullptr;
 }
@@ -317,6 +321,7 @@ void DirectFile::close() {
 bool DirectFile::is_open() const { return impl_->file != INVALID_HANDLE_VALUE; }
 uint64_t DirectFile::size() const { return impl_->size; }
 uint32_t DirectFile::sector_alignment() const { return impl_->sector_align; }
+uint32_t DirectFile::enable_subpage_reads() { return 0; }
 
 int DirectFile::submit_batch(const ReadReq* reqs, int count, std::string& err) {
     if (count <= 0) return 0;
@@ -414,6 +419,8 @@ struct DirectFile::Impl {
     int fd = -1;
     uint64_t size = 0;
     uint32_t sector_align = 4096;
+    uint32_t subpage_cap = 0;
+    uint32_t subpage_align = 0;
 
 #if defined(__linux__)
     bool use_aio = false;
@@ -625,9 +632,22 @@ bool DirectFile::open(const std::string& path, std::string& err) {
     impl_->size = static_cast<uint64_t>(st.st_size);
 #if defined(__linux__) && defined(STATX_DIOALIGN)
     struct statx stx{};
-    if (statx(impl_->fd, "", AT_EMPTY_PATH, STATX_DIOALIGN, &stx) == 0 &&
-        (stx.stx_mask & STATX_DIOALIGN) != 0) {
+    unsigned statx_mask = STATX_DIOALIGN;
+#if defined(STATX_DIO_READ_ALIGN)
+    statx_mask |= STATX_DIO_READ_ALIGN;
+#endif
+    int rc = statx(impl_->fd, "", AT_EMPTY_PATH, statx_mask, &stx);
+    if (rc != 0 && statx_mask != STATX_DIOALIGN)
+        rc = statx(impl_->fd, "", AT_EMPTY_PATH, STATX_DIOALIGN, &stx);
+    if (rc == 0 && (stx.stx_mask & STATX_DIOALIGN) != 0) {
         impl_->sector_align = round_up_sector_alignment(stx.stx_dio_offset_align, stx.stx_dio_mem_align);
+        uint32_t read_align = stx.stx_dio_offset_align;
+#if defined(STATX_DIO_READ_ALIGN)
+        if ((stx.stx_mask & STATX_DIO_READ_ALIGN) && stx.stx_dio_read_offset_align)
+            read_align = stx.stx_dio_read_offset_align;
+#endif
+        if (impl_->sector_align == alignment())
+            impl_->subpage_cap = direct_subpage_alignment(read_align, stx.stx_dio_mem_align);
     } else {
         impl_->sector_align = alignment();
     }
@@ -653,6 +673,7 @@ void DirectFile::close() {
     impl_->fd = -1;
     impl_->size = 0;
     impl_->sector_align = alignment();
+    impl_->subpage_cap = impl_->subpage_align = 0;
     impl_->done.clear();
     impl_->queue.clear();
 }
@@ -660,11 +681,15 @@ void DirectFile::close() {
 bool DirectFile::is_open() const { return impl_->fd >= 0; }
 uint64_t DirectFile::size() const { return impl_->size; }
 uint32_t DirectFile::sector_alignment() const { return impl_->sector_align; }
+uint32_t DirectFile::enable_subpage_reads() {
+    impl_->subpage_align = impl_->subpage_cap;
+    return impl_->subpage_align;
+}
 
 int DirectFile::submit_batch(const ReadReq* reqs, int count, std::string& err) {
     if (count <= 0) return 0;
     if (!is_open()) { err = "DirectFile: not open"; return 0; }
-    if (const char* reason = batch_error(reqs, count, impl_->sector_align)) {
+    if (const char* reason = batch_error(reqs, count, impl_->sector_align, impl_->subpage_align)) {
         err = reason;
         return 0;
     }

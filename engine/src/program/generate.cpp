@@ -5542,11 +5542,29 @@ int main(int argc, char** argv) {
         load_t0 = t;
         return s;
     };
+    // The exact alias is an arena storage format, selected only when the
+    // actual reader is our single-device native verifier and prefiller.
+    const bool hc_fp16_requested = env_atoi_ne0("STRATA_HC_EXACT_FP16");
+    bool hc_fp16 = false;
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+    hc_fp16 = hc_fp16_requested && !o.serve && o.batch == 0 && split_devs.empty() &&
+        split_at.empty() && !multi_gpu && o.peer_device < 0 && !o.vram_elastic &&
+        native_pack && !o.native_dense_gguf.empty() && !o.keep_canonical &&
+        !hc_q8 && !strata::core::NativeDense::hc_q8_requested() &&
+        g.n_embd == 2048 && g.hc == 4 && g.hc_lr == 256 &&
+        strata::kernels::fused_gr_supported(g.n_embd, g.hc, g.hc_lr) &&
+        strata::kernels::rdna_gr_up_fp16_supported();
+#endif
+    if (hc_fp16_requested && !hc_fp16)
+        std::fprintf(stderr, "strata hc: exact FP16 inactive (needs native single gfx1101 generate + RDNA GR; no split, HC Q8 or serve)\n");
     strata::core::WeightTable wt;
-    if (!wt.load(o.pack, arena, pool_bytes, err, skip.empty() ? nullptr : &skip)) {
+    if (!wt.load(o.pack, arena, pool_bytes, err, skip.empty() ? nullptr : &skip, hc_fp16)) {
         std::fprintf(stderr, "strata generate: %s\n", err.c_str());
         return 1;
     }
+    if (hc_fp16)
+        std::fprintf(stderr, "strata hc: exact FP16 resident=%zu prefill_view_elements=%zu\n",
+                     wt.report().hc_fp16_tensors, wt.report().hc_fp16_max_elements);
     if (hc_q8) {
         uint64_t qb = 0;
         if (!wt.load_hc_q8(o.pack, qb, err)) { std::fprintf(stderr, "strata generate: %s\n", err.c_str()); return 1; }
@@ -7326,6 +7344,7 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata generate: session_init failed\n");
             return 1;
         }
+        ss.hc_fp16_view_elements = wt.report().hc_fp16_max_elements;
         if (!session_with_rope && ss.qsa_alloc > 0) {
             const uint64_t bytes = (uint64_t) o.max_context * (g.n_rot / 2) * 2 * sizeof(float);
             std::fprintf(stderr, "strata generate: QSA device angles, omitted %llu bytes of RoPE tables per session arena\n",
@@ -13257,6 +13276,8 @@ int main(int argc, char** argv) {
         if (use_df2) ver.set_taps(df2.tap_layers(), o.draft_tap == "block-input");
         if (batch_df2) ver.set_batch_taps(true);
 #endif
+        ver.allow_gdn_commit_log(native_pack && use_mtp && !use_df2 && !multi_gpu && n_stages == 1 &&
+                                 !pipe && o.batch == 0 && o.pipeline_windows < 2);
         if (!ver.init(wt, g, ss, vh, native_head.loaded() || prefill_head_alias_bound ? &native_head : nullptr,
                       batch_max_t(), err) ||
             (use_mtp && !prefill_head_alias_bound && !mtp.bind(last_st && !mtp_first ? last_st->wt : wt, last_st ? &last_st->head : &native_head,
@@ -22410,6 +22431,7 @@ int main(int argc, char** argv) {
             auto draft_df2 = [](int) -> bool { return false; };
 #endif
             if (df2_trace != nullptr) std::fprintf(df2_trace, "# request prompt %lld df2 %d spec %d\n", (long long) n, req_df2 ? 1 : 0, S_mtp);
+            const auto gdn_log_start = ver.recorded_gdn_commits();
             while (!pl_ran && !cancelled && produced_n < cap_now()) {
                 // Admission leaves eight spare cells, not necessarily the
                 // full 12/16 of a wide lookup. Limit the proposal, learning
@@ -23027,6 +23049,8 @@ int main(int argc, char** argv) {
                 x = outv[(size_t) a];
                 p += a + 1;
             }
+            if (const auto logged = ver.recorded_gdn_commits() - gdn_log_start; logged > 0)
+                std::fprintf(stderr, "strata GDN: recorded-factor multi-row decode commits=%llu\n", (unsigned long long) logged);
             report_wide_lookup_chain(wide_chain_use);
             if (mtp_lookup_on)
                 std::fprintf(stderr, "strata MTP lookup: %lld neural rounds bypassed (serve)\n", (long long) mtp_lookup.bypasses());
@@ -24328,6 +24352,8 @@ int main(int argc, char** argv) {
 #if defined(STRATA_HAVE_DFLASH2)
         if (use_df2) ver.set_taps(df2.tap_layers(), o.draft_tap == "block-input");
 #endif
+        ver.allow_gdn_commit_log(native_pack && !o.mtp.empty() && !use_df2 && !multi_gpu &&
+                                 o.batch == 0 && o.pipeline_windows < 2);
         if (!ver.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, o.spec, err)) {
             std::fprintf(stderr, "strata generate: %s\n", err.c_str());
             return 1;
@@ -24789,6 +24815,7 @@ int main(int argc, char** argv) {
         strata::core::SwiftPhases phases(phase_id);
         auto drain = [] { return cudaDeviceSynchronize() == cudaSuccess; };
 #endif
+        const auto gdn_log_start = ver.recorded_gdn_commits();
         while ((int64_t) produced.size() < max_new) {
 #if defined(STRATA_USE_HIP) && defined(__linux__)
             if (phase_id && !phases.begin(produced.size(), drain)) {
@@ -25114,6 +25141,8 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata generate: %s\n", err.c_str());
             return 1;
         }
+        if (const auto logged = ver.recorded_gdn_commits() - gdn_log_start; logged > 0)
+            std::fprintf(stderr, "strata GDN: recorded-factor multi-row decode commits=%llu\n", (unsigned long long) logged);
         report_wide_lookup_chain(wide_chain_use);
         if (mtp_lookup_on)
             std::fprintf(stderr, "strata MTP lookup: %lld neural rounds bypassed (generate)\n", (long long) mtp_lookup.bypasses());

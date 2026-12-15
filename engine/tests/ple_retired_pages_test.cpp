@@ -32,6 +32,16 @@ int main() {
     assert(!c.copy_row(UINT64_MAX-10,136,out.data()));
     assert(!c.copy_row(off,0,out.data()));
     assert(!c.copy_row(off,P+1,out.data()));
+    // A short direct extent can contain one complete *interior* page.
+    // Its data pointer is shifted relative to the aligned slot start, and
+    // forgetting that slot must remove this entry before the slab is reused.
+    c.publish(off + 512, a.data(), P + 128);
+    assert(!c.copy_row(off + P, 136, out.data()));
+    c.publish(off + 512, a.data(), 2 * P - 512);
+    assert(!c.copy_row(off + 600, 136, out.data()));
+    assert(c.copy_row(off + P + 12, 136, out.data()) && !memcmp(out.data(), a.data() + P - 512 + 12, 136));
+    c.forget(off + 512, a.data());
+    assert(!c.copy_row(off + P + 12, 136, out.data()));
     // Collisions must never return the wrong offset, even when data pointers match.
     c.publish(off,a.data(),P);
     for(unsigned i=1;i<1024;++i) c.publish(off+uint64_t(i)*P,b.data(),P);

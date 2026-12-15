@@ -434,6 +434,10 @@ public:
     /// Plan v0.3 P6: split the window into two token groups and pipeline the CPU experts of one with the GPU work
     /// of the other (default on).  Set before the first `run`.
     void set_split(bool on) { split_ = on; }
+    /// Only for a single serial verifier (before init). Separate from the
+    /// experimental env switch; the caller asserts there is no slot/pipeline.
+    void allow_gdn_commit_log(bool on) { gdn_commit_log_allowed_ = on; }
+    uint64_t recorded_gdn_commits() const { return recorded_gdn_commits_; }  // multi-row windows only
     /// Plan v0.3 P6: how the PCIe share of the misses reaches the GPU: 0 = DMA into staging (the copy engine works
     /// beside the CPU; best when the CPU is compute-bound, the i-quants), 1 = the grouped kernel reads the mapped
     /// arena directly, 2 = a copy kernel stages it inside the graph (no API calls on the pool's thread; best when
@@ -797,6 +801,10 @@ private:
     uint8_t* xil_ = nullptr;                                  // fork F4: the interleaved copy of xq_'s 2-4 columns
     uint8_t* sh_xq_ = nullptr;                                // T columns of q8_1 for shared expert branch
     float *qkv_L_ = nullptr, *h_L_ = nullptr, *gate_L_ = nullptr, *beta_L_ = nullptr;   // per GDN layer
+    float* gdn_commit_log_ = nullptr;
+    bool gdn_commit_log_allowed_ = false;
+    bool gdn_commit_log_used_ = false;
+    uint64_t recorded_gdn_commits_ = 0;
     float *z_ = nullptr, *y_ = nullptr, *y_dummy_ = nullptr;
     float *qfull_ = nullptr, *qcur_ = nullptr, *kcur_ = nullptr, *vcur_ = nullptr, *idx_raw_L_ = nullptr;
     float *qidx_ = nullptr, *scores_ = nullptr, *attn_ = nullptr, *attn32_ = nullptr, *attn_scratch_ = nullptr;

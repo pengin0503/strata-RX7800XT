@@ -11,6 +11,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
     };
     core::SessionState* ssp = ss_of(0);
     const bool multi = segs.size() > 1;
+    int64_t qsa_score_tiles = 0, qsa_score_peak_pitch = 0;
     int64_t n = 0;
     for (const Seg& sg : segs) n += sg.n;
     const int64_t pos0 = segs[0].pos0;
@@ -350,7 +351,8 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                                           *wu = need(v, su.c_str(), err), *wi = need(v, si.c_str(), err);
                     if (!wn || !wd || !wu || !wi) return false;
                     core::WeightRef wd_q8, wu_q8;
-                    if (!hc_acquire_q8_views(wd, wu, wd_q8, wu_q8, cs, err)) return false;
+                    if (!hc_acquire_views(wd, wu, wd_q8, wu_q8,
+                                           m.hc_fp16_up, m.ss->hc_fp16_view_elements, cs, err)) return false;
                     pt.mark(kPfHc, cs);
                     if (lm_gr_unfused) gr_norm(m.R, (const float*) wn->data, EPS, m.xn, m.xn16, T, cs, m.xn16_lo);
                     else if (!normed) gr_norm_rs(m.R, (const float*) wn->data, EPS, m.grs, m.xn16, T, cs, m.xn16_lo);
@@ -362,7 +364,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                     if (lm_gr_unfused) gr_mix(m.xn, m.gated, m.mixed, m.mixed_bf, T, cs, m.mixed_h, m.mixed_bf_lo);
                     else gr_mix_r(m.R, m.grs, (const float*) wn->data, m.gated, m.mixed, m.mixed_bf, T, cs, m.mixed_h,
                                   m.mixed_bf_lo);
-                    if (wd_q8.data) {
+                    if (wd_q8.data && wd_q8.hc_q8) {
                         core::NativeDense::hc_bf16_release(cs, 0, 0);
                         core::NativeDense::hc_bf16_release(cs, 1, 0);
                     }
@@ -416,18 +418,27 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                         run_qsa_kv_append(m, st, s, T, p0, staged, cs);
                         if (!run_qsa_q_and_indexer_prep(m, st, s, wqn, wiqn, wikn, T, p0, cs, pt, err)) return false;
                         pt.mark(kPfQsaSel, cs);
-                        for (int64_t q0 = 0; q0 < T; q0 += m.sel_batch) {
-                            const int64_t nb = std::min(m.sel_batch, T - q0);
+                        for (int64_t next = 0; next < T;) {
+                            const int64_t q0 = next;
+                            const auto tile = qsa_score_batch(m.score_slab, m.steps_host.data(), T, q0);
+                            if (tile.rows < 1) { err = "prefill (layer-major): invalid QSA score slab"; return false; }
+                            const int64_t nb = tile.rows;
+                            const int64_t pitch = tile.pitch;
+                            if (m.score_slab.compact) {
+                                ++qsa_score_tiles;
+                                qsa_score_peak_pitch = std::max(qsa_score_peak_pitch, pitch);
+                            }
+                            next += nb;
                             const int32_t* steps0 = m.steps_dev + q0 * strata::kernels::kStepCount;
                             const int64_t active = (int64_t) m.steps_host[(size_t) ((q0 + nb - 1) * strata::kernels::kStepCount +
                                                                                     strata::kernels::kStepNBid)] + 1;
                             const bool old_sel = lm_select_old;
                             if (old_sel || !strata::kernels::qsa_block_scores_tc(st.idx_pooled, st.idx_dead, m.q_idx + q0 * 512,
-                                                                                 steps0, nb, m.max_blocks, s, m.sel_scores,
+                                                                                 steps0, nb, pitch, s, m.sel_scores,
                                                                                  cs, active))
                                 strata::kernels::qsa_block_scores(st.idx_pooled, st.idx_dead, m.q_idx + q0 * 512, steps0, nb,
-                                                                  m.max_blocks, s, m.sel_scores, cs, active);
-                            strata::kernels::qsa_block_topk(m.sel_scores, steps0, nb, m.max_blocks, m.cap, s,
+                                                                  pitch, s, m.sel_scores, cs, active);
+                            strata::kernels::qsa_block_topk(m.sel_scores, steps0, nb, pitch, m.cap, s,
                                                             m.sel_ids + q0 * m.cap, cs, active);
                         }
                         const strata::kernels::QsaAttnPools pools = staged ? pools_of(m.stage, m.ident_table)
@@ -540,6 +551,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
         err = std::string("prefill: expert copy stream: ") + cudaGetErrorString(cst);
         return false;
     }
+    report_qsa_score_slab(m.score_slab, qsa_score_tiles, qsa_score_peak_pitch);
     if (m.kv_paged) {
         for (size_t i = 0; i < segs.size(); ++i)
             if (!check_paged_kv(*ss_of(i), err)) return false;

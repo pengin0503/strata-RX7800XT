@@ -62,6 +62,8 @@ ARMS = {
                     {"GDN_SPLIT": "0", "GDN_COMMIT_SPLIT": "1", "COMMIT_BATCH": "1", "GDN_FUSE_HISTORY": "0"}),
     "gdn-history": ("GDN_FUSE_HISTORY", "0", "1",
                     {"GDN_SPLIT": "0", "GDN_COMMIT_SPLIT": "1", "COMMIT_BATCH": "1", "GDN_ROLLING_COMMIT": "1"}),
+    "gdn-commit-factors": ("GDN_COMMIT_FACTORS", "0", "1",
+                           {"GDN_ROLLING_COMMIT": "1", "GDN_FUSE_HISTORY": "1", "COMMIT_BATCH": "1"}),
     "shelf-qsa-dense": ("SHELF_QSA_DENSE", "0", "1", {"SHELF_QSA_PROBE": "1"}),
     "shelf-ngram": ("SHELF_NGRAM", "0", "1", {"SHELF_NGRAM_PROBE": "1"}),
     "shelf-periodic": ("SHELF_PERIODIC", "0", "1", {"SHELF_NGRAM_PROBE": "1"}),
@@ -99,6 +101,8 @@ ARMS = {
     "resident-router": ("SWIFT_RESIDENT_MARGIN", None, "0.125", {"VERIFY_DEVICE_HITS": "1"}),
     "nibble-layer": ("HIP_NIBBLE_LAYER", None, "0", {}),
     "kv-paged-prefill": ("PF_KV_PAGED", "0", "1", {"KV_HOST_DMA": "1", "PF_KV_AB_PROBE": "1"}),
+    "qsa-score-slab": ("PF_QSA_SCORE_COMPACT", "0", "1", {"PF_KV_AB_PROBE": "1"}),
+    "qsa-pair-reload": ("PF_QSA_PAIR_RELOAD", "0", "1", {"QSA_FUSE_NR": "1"}),
     "kv-hot": ("KV_HOT_RECENT", None, "8192", {"KV_HOT_SINK": "16"}),
     "kv-cold-q4": ("KV_COLD_Q4", None, "1", {"KV_HOT_RECENT": "8192", "KV_HOT_SINK": "16"}),
     "compute-profile": (None, None, None, {}),
@@ -114,6 +118,7 @@ ARMS = {
 }
 PARTIAL_DEVICE_HITS_ARMS = {"topk-mid", "topk-mass", "resident-router", "mall-cold"}
 STREAMED_KV_ARMS = {"kv-hot", "kv-cold-q4", "kv-paged-prefill"}
+PREFILL_LAYOUT_ARMS = {"kv-paged-prefill", "qsa-score-slab"}
 COMPUTE_WRAPPER = Path(__file__).with_name("RUN-WITH-GFX1101-COMPUTE-PROFILE.sh")
 LIMIT = 0.006
 
@@ -499,6 +504,34 @@ def mtp_handoff_evidence(text, side, timed):
     return count
 
 
+def gdn_factor_evidence(text, side, timed, rounds):
+    prefix = "strata GDN: recorded-factor multi-row decode commits="
+    lines = [line for line in text.splitlines() if line.startswith(prefix)]
+    require(len(lines) == int(side == "B"), "missing or unexpected GDN recorded-factor path")
+    if not lines:
+        return 0
+    m = re.fullmatch(re.escape(prefix) + r"([0-9]+)", lines[0])
+    require(m, "malformed GDN recorded-factor commit count")
+    n = int(m[1])
+    require(int(timed) <= n <= rounds, "inactive or impossible GDN recorded-factor commit count")
+    return n
+
+
+def qsa_score_slab_evidence(text, side, context):
+    rows = [row for row in text.splitlines() if row.startswith("strata prefill: compact QSA score slab ")]
+    require(len(rows) == int(side == "B"), "missing or unexpected compact QSA score prefill")
+    if not rows:
+        return None
+    match = re.fullmatch(r"strata prefill: compact QSA score slab cells=([0-9]+) reference=([0-9]+) "
+                         r"tiles=([0-9]+) peak_pitch=([0-9]+)", rows[0])
+    require(match, "malformed QSA score allocation evidence")
+    cells, reference, tiles, pitch = map(int, match.groups())
+    blocks = context // 4 + 2
+    require(cells == 64 * blocks and reference == 256 * blocks and tiles > 0 and 0 < pitch <= blocks,
+            "incorrect QSA score allocation or inactive tile dispatch")
+    return dict(cells=cells, reference=reference, tiles=tiles, peak_pitch=pitch)
+
+
 def prefill_chunk_shape(text, prompt_tokens):
     raw = counter(text, r"strata prefill: KV comparison chunks=([0-9]+(?:,[0-9]+)*)$")
     chunks = [int(n) for n in raw.split(",")]
@@ -522,8 +555,10 @@ def expert_placement(text, slots):
 
 def validate(a, *, hash_cache=None):
     slots = getattr(a, "expert_cache_slots", None)
-    if a.arm == "kv-paged-prefill":
-        require(slots is not None, "paged KV comparison requires --expert-cache-slots")
+    if a.arm in PREFILL_LAYOUT_ARMS:
+        require(slots is not None, "matched prefill arena comparison requires --expert-cache-slots")
+    if a.arm == "qsa-score-slab":
+        require(a.max_context >= 131072, "compact QSA score comparison needs at least 128K context capacity")
     if slots is not None:
         require(40 <= slots <= 40 * 256 and slots % 40 == 0,
                 "--expert-cache-slots must give 1..256 slots per layer across all 40 layers")
@@ -554,6 +589,7 @@ def validate(a, *, hash_cache=None):
             "cold KV needs a whole page between the sink and recent window")
     require(a.arm != "ple-copy" or len(prompt) - 1 > 16384, "PLE overlap needs multiple prefill chunks")
     require(a.arm != "ple-compact-plan" or len(prompt) - 1 >= 256, "compact Direct PLE needs at least 4,096 rows")
+    require(a.arm != "qsa-pair-reload" or len(prompt) - 1 >= 512, "QSA pair-reload needs batched prefill")
     require(a.arm not in {"ple-q8-transfer", "ple-q8-image"} or len(prompt) - 1 >= 4096, "PLE transfer requires >=4096 prefill tokens")
     require(a.decode_bin_tokens == 0 or a.decode_bin_tokens >= 8, "--decode-bin-tokens must be 0 or >= 8")
     require(a.arm not in SPEC_ARMS or not a.decode_bin_tokens,
@@ -594,7 +630,7 @@ def command(a, side):
         extra += ["--pcie-frac", 0]
     if a.arm == "ple-compact-plan":
         extra += ["--stats"]
-    if a.arm == "kv-paged-prefill":
+    if a.arm in PREFILL_LAYOUT_ARMS:
         extra += ["--no-prefill-borrow"]
     cmd = engine_command(a, profile, extra, spec=spec, plain=plain) + ["--tokens-file", str(a.tokens), "--max-new", str(a.max_new)]
     if a.arm == "compute-profile" and side == "B":
@@ -1033,6 +1069,9 @@ def run(a, *, hash_cache=None, dump_dir=None, check_run=None, pinned_inputs=None
             metrics["speculation"] = totals
             if a.arm == PLAIN_SPEC:
                 metrics.update(mode_evidence(output, totals, count, plain, quality=dump is not None))
+        if a.arm == "gdn-commit-factors":
+            metrics["recorded_gdn_commits"] = gdn_factor_evidence(diagnostic, side, not dump,
+                                                                  metrics["speculation"]["rounds"])
         if a.arm == "mtp-lookup-handoff":
             n = mtp_handoff_evidence(diagnostic, side, not dump)
             require(n <= metrics["speculation"]["rounds"] - 1, "more MTP bypasses than possible rounds")
@@ -1054,13 +1093,20 @@ def run(a, *, hash_cache=None, dump_dir=None, check_run=None, pinned_inputs=None
             metrics["shelf_ngram"] = shelf_ngram_evidence(diagnostic, side, a.arm)
         if a.arm in STREAMED_KV_ARMS:
             metrics["kv"] = kv_evidence(diagnostic, a.arm, side, a.kv_resident, a.max_context, len(prompt))
-        if a.arm == "kv-paged-prefill":
+        if a.arm in PREFILL_LAYOUT_ARMS:
             require("strata generate: prompt path allocates its own buffers (no cache slots to borrow)" in diagnostic
                     and "strata generate: prompt path borrows" not in diagnostic,
-                    "prefill borrowed resident experts in a matched KV comparison")
+                    "prefill borrowed resident experts in a matched arena comparison")
             chunks = prefill_chunk_shape(diagnostic, len(prompt))
             require(report.setdefault("prefill_chunk_tokens", chunks) == chunks,
-                    "paged KV comparison used different prompt chunks")
+                    "prefill arena comparison used different prompt chunks")
+        if a.arm == "qsa-score-slab":
+            metrics["qsa_score_slab"] = qsa_score_slab_evidence(diagnostic, side, a.max_context)
+        if a.arm == "qsa-pair-reload":
+            marker = "strata prefill: gfx1101 QSA RMS/RoPE pair reload"
+            matched = [row for row in diagnostic.splitlines() if row == marker]
+            require(len(matched) == int(side == "B"), "missing or unexpected QSA RMS/RoPE pair reload")
+            metrics["qsa_pair_reload"] = bool(matched)
         if getattr(a, "expert_cache_slots", None) is not None:
             placement = expert_placement(diagnostic, a.expert_cache_slots)
             require(report.setdefault("expert_placement", placement) == placement,
@@ -1121,7 +1167,7 @@ def run(a, *, hash_cache=None, dump_dir=None, check_run=None, pinned_inputs=None
         rows.append(committed(dump, len(prompt) - 1, n, vocab, q_metrics["speculation"]))
     report["quality_runs"] = quality_runs
     exact = a.arm in {"lt-warm", "ple-q8-transfer", "ple-q8-image", "shelf-qsa-dense", "shelf-qsa-wave",
-                      "ple-compact-plan", "kv-paged-prefill"}
+                      "ple-compact-plan", "kv-paged-prefill", "qsa-score-slab", "qsa-pair-reload", "gdn-commit-factors"}
     report["quality_kl"] = [quality_kl(x, y, exact) for x, y in zip(*rows, strict=True)]
     if dump_dir is not None:
         # Reclaim suite tmpfs pages before the measured runs.

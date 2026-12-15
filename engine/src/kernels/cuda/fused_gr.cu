@@ -11,6 +11,7 @@
 #include "strata/core/bw_dense_defaults.hpp"
 #include "strata/kernels/fused_gr.hpp"
 #include "strata/kernels/bf16_bits.hpp"
+#include "strata/kernels/f16_bits.hpp"
 #include "strata/kernels/verify_kernels.hpp"
 #include "strata/kernels/gfx_arch.hpp"
 #include "s26_tsum.cuh"
@@ -234,10 +235,17 @@ static bool fused_gr_read_multi_slice(const FusedGrArgs* a, int n_tok, float* xn
         if (!x.R || !x.w_norm || !((x.w_down && x.w_up) || (x.q8_down && x.q8_up)) || !x.lo || !x.rs || !x.mixed || (x.w_inject && !x.inject_out) ||
             (x.apply && (!x.bo_prev || !x.inj_prev || !x.R_out)) || x.w_down != a[0].w_down || x.w_up != a[0].w_up ||
             x.w_inject != a[0].w_inject || x.w_norm != a[0].w_norm || x.q8_down != a[0].q8_down ||
-            x.q8_up != a[0].q8_up || x.q8_inject != a[0].q8_inject) {
+            x.q8_up != a[0].q8_up || x.q8_inject != a[0].q8_inject ||
+            x.up_fp16 != a[0].up_fp16) {
             std::fprintf(stderr, "fused_gr_read_multi: invalid arguments for token %d\n", t);
             std::exit(1);
         }
+    }
+    if (a[0].up_fp16 && (!rdna_gr_up_fp16_supported() ||
+        a[0].s_down || a[0].s_up || a[0].q8_down || a[0].q8_up ||
+        (reinterpret_cast<uintptr_t>(a[0].w_down) & 15u) || (reinterpret_cast<uintptr_t>(a[0].w_up) & 15u))) {
+        std::fprintf(stderr, "fused_gr_read_multi: unhandled exact HC FP16 layout/policy\n");
+        std::exit(1);
     }
     // S26 STRATA_QFUSE: every token needs its q8_1 destination; gr_up_q32_kernel / gr_up_q8_q32_kernel own whole 32-col
     // groups and need no atomic counter buffer (q8_cnt is only used when STRATA_QFUSE_HC_LOCAL=0 or STRATA_HC_REQ8)
@@ -494,12 +502,29 @@ void fused_gr_quantize_q8_0(const uint16_t* bf16, uint8_t* out, int64_t n_blocks
     gr_quantize_q8_0_kernel<<<(unsigned) ((n_blocks + 7) / 8), 256, 0, (cudaStream_t) stream>>>(bf16, out, n_blocks);
 }
 
+__global__ void hc_exact_fp16_to_bf16_kernel(const uint16_t* __restrict__ src,
+                                               uint16_t* __restrict__ dst, size_t n) {
+    const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < n) {
+        // Bit conversion preserves FP16 subnormals and signed zero even
+        // under a backend GEMM's flush-to-zero mode. They were verified to
+        // be exactly representable in BF16 by the load-time encoder.
+        dst[i] = uint16_t(__float_as_uint(f32_from_f16(src[i])) >> 16);
+    }
+}
+
+void hc_exact_fp16_to_bf16(const uint16_t* src, uint16_t* dst, size_t n, void* stream) {
+    if (!n) return;
+    hc_exact_fp16_to_bf16_kernel<<<unsigned((n - 1) / 256 + 1), 256, 0, (cudaStream_t) stream>>>(src, dst, n);
+    check_fgr_launch("hc_exact_fp16_to_bf16");
+}
+
 bool fused_gr_supported(int64_t n_embd, int64_t hc, int64_t hc_lr) {
     return n_embd == N && hc == HC && hc_lr == LR;
 }
 
 void fused_gr_read(const FusedGrArgs& a, void* stream) {
-    if (!a.R || !a.w_norm || !a.w_down || !a.w_up || !a.lo || !a.rs || !a.mixed ||
+    if (a.up_fp16 || !a.R || !a.w_norm || !a.w_down || !a.w_up || !a.lo || !a.rs || !a.mixed ||
         (a.w_inject && !a.inject_out) || (a.apply && (!a.bo_prev || !a.inj_prev || !a.R_out)) ||
         (a.apply && a.inj_prev == a.inject_out)) {
         std::fprintf(stderr, "fused_gr_read: invalid arguments\n");

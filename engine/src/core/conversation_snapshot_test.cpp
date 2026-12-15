@@ -79,11 +79,13 @@ struct Fixture {
             cuda_check(cudaMalloc(&raw, n)); device.push_back(raw); p = static_cast<T*>(raw);
         }
     }
-    Fixture(int fmt, int mode, bool single_host = false) {
+    Fixture(int fmt, int mode, bool single_host = false, bool index = true) {
         auto& st = state;
         st.kv_mode = mode; st.kv_int8 = fmt==kKvInt8; st.kv_q4 = fmt==kKvQ4; st.kv_hybrid = fmt==3;
         st.n_pages = 24; st.n_slots = mode ? 4 : st.n_pages;
-        st.max_cells = st.n_pages * 4; st.idx_pooled_rows = mode==2 ? 2 : st.max_cells/4+2;
+        st.max_cells = st.n_pages * 4;
+        // Mode 2 is the draft ring, which has no index.
+        st.idx_pooled_rows = index && mode!=2 ? st.max_cells/4+2 : 0;
         const size_t per = fmt==kKvQ4 ? kv_q4_bytes_per_head((int)g.head_dim) : g.head_dim*((st.kv_int8 || st.kv_hybrid) ? 1:2);
         const size_t rows = st.max_cells*g.n_head_kv, slot_rows = st.n_slots*4*g.n_head_kv;
         sizes = {rows*per, rows*per, fmt==kKvInt8 ? rows*(g.head_dim/64)*2:0,
@@ -356,8 +358,8 @@ void full_swap(int fmt, size_t a_tokens, size_t b_tokens) {
           "failure restoring B after exchange is fatal, not a fallback");
 }
 
-void full_session(int fmt, int mode, int experts) {
-    Fixture main(fmt,mode), draft(fmt==3?kKvInt8:fmt,2);
+void full_session(int fmt, int mode, int experts, int draft_mode = 2) {
+    Fixture main(fmt,mode), draft(fmt==3?kKvInt8:fmt,draft_mode,false);
     auto& g=main.g;
     g.n_layers=4; g.n_expert=experts;
     g.ssm_state_size=2; g.ssm_v_heads=2; g.ssm_conv_channels=8;
@@ -692,5 +694,6 @@ int main() {
     for (int fmt : {kKvF16,kKvInt8,kKvQ4}) for (int mode : {0,1}) for (int experts : {256,512})
         full_session(fmt,mode,experts);
     for (int experts : {256,512}) full_session(3,0,experts);
+    full_session(kKvInt8,0,256,0);   // Full-resident MTP fallback, also without an index.
     std::printf("conversation_snapshot_test: %d checks passed\n",checks);
 }

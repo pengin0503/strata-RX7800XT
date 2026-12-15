@@ -15,15 +15,10 @@ public:
     static constexpr size_t capacity = 256;
     void clear() noexcept { entries_.fill({}); }
     void forget(uint64_t offset, const uint8_t* slot) noexcept {
-        erase(offset, slot);
-        if (offset <= (std::numeric_limits<uint64_t>::max)() - page)
-            erase(offset + page, slot + page);
+        full_pages(offset, slot, 2 * page, [&](uint64_t off, const uint8_t* data) { erase(off, data); });
     }
     void publish(uint64_t offset, const uint8_t* slot, size_t bytes) noexcept {
-        // The existing slot is two pages. Never index an incomplete page.
-        if (bytes >= page) put(offset, slot);
-        if (bytes >= 2 * page && offset <= (std::numeric_limits<uint64_t>::max)() - page)
-            put(offset + page, slot + page);
+        full_pages(offset, slot, bytes, [&](uint64_t off, const uint8_t* data) { put(off, data); });
     }
     bool copy_row(uint64_t at, size_t n, uint8_t* dst) const noexcept {
         if (!n || n > page || at > (std::numeric_limits<uint64_t>::max)() - (n - 1)) return false;
@@ -39,6 +34,19 @@ public:
         return true;
     }
 private:
+    // Disk position, not slot alignment, determines the indexable page.
+    // A narrow read can begin inside page 0 yet include all of page 1.
+    template <class Fn>
+    static void full_pages(uint64_t offset, const uint8_t* slot, size_t bytes, Fn fn) noexcept {
+        const size_t skip = (page - offset % page) % page;
+        const uint64_t limit = (std::numeric_limits<uint64_t>::max)();
+        if (!slot || bytes < skip + page || offset > limit - skip) return;
+        const uint64_t first = offset + skip;
+        fn(first, slot + skip);
+        if (bytes >= skip + 2 * page && first <= limit - page)
+            fn(first + page, slot + skip + page);
+    }
+
     struct Entry { uint64_t offset = 0; const uint8_t* data = nullptr; };
     std::array<Entry, capacity> entries_{};
     static size_t index(uint64_t offset) noexcept {

@@ -19,6 +19,7 @@ constexpr unsigned kCount = kDepth * 16 + 13;  // final submit is short, not pad
 enum class Mode { Normal, Delayed, ReadFailure, SubmitFailure, ShortRead, ShortHint };
 Mode mode;
 unsigned calls, accepted, peak, max_batch;
+unsigned mock_subpage = 0;
 std::vector<uint64_t> submission_order;
 bool track_order;
 std::atomic<uint64_t> clock_us{1};
@@ -37,6 +38,7 @@ void DirectFile::close() { impl_->opened = false; }
 bool DirectFile::is_open() const { return impl_->opened; }
 uint64_t DirectFile::size() const { return 64000000000ull; }
 uint32_t DirectFile::sector_alignment() const { return 4096; }
+uint32_t DirectFile::enable_subpage_reads() { return mock_subpage; }
 int DirectFile::submit_batch(const ReadReq* req, int count, std::string& err) {
     ++calls;
     max_batch = std::max(max_batch, static_cast<unsigned>(count));
@@ -370,6 +372,7 @@ int main() {
     for (bool worker : {false, true}) {
         setenv("STRATA_PLE_COMPACT_PLAN", "1", 1);
         setenv("STRATA_PLE_LOOKAHEAD", "1", 1);
+        setenv("STRATA_PLE_LAZY_COMPACT", "1", 1);
         mode = Mode::Normal;
         calls = accepted = peak = max_batch = 0;
         std::string err;
@@ -388,6 +391,7 @@ int main() {
         const auto t = reader.issue(current.data(), current.size(), now.data(), next.data(), next.size());
         CHECK(reader.collect(t, err));
         CHECK(accepted == distinct);
+        CHECK(reader.snapshot().compact_streamed_plans == 0); // active next-row staging retains eager planning
         CHECK(reader.collect(reader.issue(next.data(), next.size(), later.data(), nullptr, 0, true), err));
         CHECK(accepted == distinct);
         CHECK(reader.snapshot().lookahead_hits == distinct);
@@ -442,6 +446,139 @@ int main() {
         CHECK(reader.snapshot().lookahead_hits == 0);
         reader.close();
         unsetenv("STRATA_PLE_LOOKAHEAD");
+        unsetenv("STRATA_PLE_LAZY_COMPACT");
+        unsetenv("STRATA_PLE_COMPACT_PLAN");
+    }
+    // A 512-byte capable file uses only the entire required sector
+    // interval. Preserve page grouping, QD, request order and payload.
+    std::vector<uint32_t> compact_rows(4096, 160001536);
+    compact_rows[0] = 28; // byte 4000, crosses a 4 KiB boundary
+    compact_rows[1] = 29; // covered by the same demand extent
+    compact_rows[2] = 170; // unrelated page
+    compact_rows[3] = 2; // forms the head of the first extent
+    compact_rows[4] = 170; // fan-out
+    for (bool worker : {false, true}) for (unsigned align : {0u, 512u, 1024u, 2048u, 4096u}) {
+        setenv("STRATA_PLE_COMPACT_PLAN", "1", 1);
+        setenv("STRATA_PLE_SUBPAGE_READ", "1", 1);
+        setenv("STRATA_PLE_PAIR_PAGES", "1", 1);
+        mock_subpage = align;
+        bool narrow = align && align < 4096;
+        mode = Mode::Normal;
+        calls = accepted = peak = max_batch = 0;
+        std::string err;
+        strata::ngram::PleReader reader;
+        CHECK(reader.open("mock", kOffset, 160001536, kDepth, 0, err, worker, kRow));
+        std::vector<uint8_t> exact(compact_rows.size() * kRow, 0xcd);
+        CHECK(reader.collect(reader.issue(compact_rows.data(), compact_rows.size(), exact.data()), err));
+        const auto stats = reader.snapshot();
+        const auto span = [align](uint64_t a, uint64_t b) {
+            return ((b + (uint64_t)align - 1) / align - a / align) * align;
+        };
+        CHECK(stats.reads == 2);
+        const uint64_t reduced = narrow ? span(464, 4272) + span(23312, 23448) : 12288;
+        CHECK(stats.bytes == reduced);
+        for (size_t i = 0; i < compact_rows.size(); ++i)
+            for (size_t j = 0; j < kRow; ++j)
+                CHECK(exact[i*kRow + j] == (compact_rows[i] == 160001536 ? 0 :
+                      pattern(kOffset + (uint64_t)compact_rows[i] * kRow + j)));
+        const uint32_t short_row = 170;
+        uint8_t short_raw[kRow];
+        const uint64_t before = reader.snapshot().bytes;
+        CHECK(reader.collect(reader.issue(&short_row, 1, short_raw), err));
+        CHECK(reader.snapshot().bytes - before == 4096);   // decode stays on the old path
+        reader.close();
+        if (align == 512) {
+            mode = Mode::ShortRead;  // loses the last 176 bytes of first demand
+            calls = accepted = peak = max_batch = 0;
+            CHECK(reader.open("mock", kOffset, 160001536, kDepth, 0, err, worker, kRow));
+            CHECK(!reader.collect(reader.issue(compact_rows.data(), compact_rows.size(), exact.data()), err));
+            CHECK(err.find("short read") != std::string::npos);
+            reader.close();
+        }
+        unsetenv("STRATA_PLE_COMPACT_PLAN");
+        unsetenv("STRATA_PLE_SUBPAGE_READ");
+        unsetenv("STRATA_PLE_PAIR_PAGES");
+        mock_subpage = 0;
+    }
+    // The long ticket materializes no whole Job queue. Later callers
+    // still stay behind the unsubmitted early ticket, including failures.
+    for (bool worker : {false, true}) for (auto m : {Mode::Normal, Mode::ReadFailure, Mode::SubmitFailure}) {
+        setenv("STRATA_PLE_COMPACT_PLAN", "1", 1);
+        setenv("STRATA_PLE_LAZY_COMPACT", "1", 1);
+        const bool narrow = worker && m == Mode::Normal;
+        if (narrow) {
+            mock_subpage = 512;
+            setenv("STRATA_PLE_SUBPAGE_READ", "1", 1);
+        }
+        mode = m;
+        calls = accepted = peak = max_batch = 0;
+        submission_order.clear();
+        track_order = true;
+        std::string err;
+        strata::ngram::PleReader reader;
+        CHECK(reader.open("mock", kOffset, 160001536, kDepth, 0, err, worker, kRow));
+        std::vector<uint8_t> actual(kCount * kRow, 0xcc);
+        const auto t = reader.issue(rows.data(), rows.size(), actual.data());
+        uint8_t tiny[kRow];
+        const uint32_t early_page = 0;
+        const auto other = reader.issue(&early_page, 1, tiny);
+        if (m == Mode::Normal) {
+            CHECK(reader.collect(other, err));
+            CHECK(reader.collect(t, err));
+            CHECK(accepted == kCount + 1);
+            CHECK(std::is_sorted(submission_order.begin(), submission_order.end() - 1));
+            CHECK(submission_order.back() == 0);
+            CHECK(reader.snapshot().compact_streamed_plans == 1);
+            CHECK((reader.snapshot().subpage_plans > 0) == narrow);
+            for (size_t i = 0; i < kCount; ++i)
+                for (size_t j = 0; j < kRow; ++j)
+                    CHECK(actual[i * kRow + j] == pattern(kOffset + rows[i] * kRow + j));
+            for (size_t j = 0; j < kRow; ++j) CHECK(tiny[j] == pattern(kOffset + j));
+        } else {
+            CHECK(!reader.collect(other, err));
+            CHECK(!reader.collect(t, err));
+            CHECK(!err.empty());
+        }
+        reader.close();
+        // Closing with a partly emitted batch must drain the submitted
+        // slots and must not reuse its cursor or ticket at reopen.
+        mode = Mode::Normal;
+        CHECK(reader.open("mock", kOffset, 160001536, kDepth, 0, err, worker, kRow));
+        const auto stale = reader.issue(rows.data(), rows.size(), actual.data());
+        reader.close();
+        CHECK(reader.open("mock", kOffset, 160001536, kDepth, 0, err, worker, kRow));
+        CHECK(!reader.collect(stale, err));
+        CHECK(reader.collect(reader.issue(&early_page, 1, tiny), err));
+        CHECK(reader.snapshot().compact_streamed_plans == 0);
+        reader.close();
+        track_order = false;
+        mock_subpage = 0;
+        unsetenv("STRATA_PLE_SUBPAGE_READ");
+        unsetenv("STRATA_PLE_COMPACT_PLAN");
+        unsetenv("STRATA_PLE_LAZY_COMPACT");
+    }
+    // Keep predominantly hot work on the eager path even with enough
+    // misses to fill many I/O batches.
+    {
+        setenv("STRATA_PLE_COMPACT_PLAN", "1", 1);
+        setenv("STRATA_PLE_LAZY_COMPACT", "1", 1);
+        mode = Mode::Normal;
+        calls = accepted = peak = max_batch = 0;
+        std::string err;
+        strata::ngram::PleReader reader;
+        CHECK(reader.open("mock", kOffset, 160001536, 64, 8192, err, false, kRow));
+        const uint32_t hot = 0;
+        uint8_t raw[kRow];
+        CHECK(reader.collect(reader.issue(&hot, 1, raw), err));
+        std::vector<uint32_t> ids(16384, hot);
+        std::copy_n(rows.begin(), 4096, ids.begin() + 12288);
+        std::vector<uint8_t> out(ids.size() * kRow);
+        CHECK(reader.collect(reader.issue(ids.data(), ids.size(), out.data()), err));
+        const auto stats = reader.snapshot();
+        CHECK(stats.cache_hits == 12288 && stats.reads == 4097);
+        CHECK(stats.compact_plans == 1 && stats.compact_streamed_plans == 0);
+        reader.close();
+        unsetenv("STRATA_PLE_LAZY_COMPACT");
         unsetenv("STRATA_PLE_COMPACT_PLAN");
     }
     // Real reader against mocked DirectFile, bounded chunks with a short tail.

@@ -253,7 +253,7 @@ __global__ void __launch_bounds__(32, 8) rope_kernel(float* __restrict__ x, int6
 // Idea: halo-box/strix-llama.cpp #213 ("fused RMS norm + multi-section RoPE", MIT, The ggml authors); the kernel is ours.
 // in[t * in_ts + h * in_hs + d] -> out[t * out_ts + h * dim + d]; in and out may be the same buffer (a block reads its whole
 // row before it writes).  dim <= 256 and >= 64; the first 64 dims are rotated (pair, pair + 32).
-template <bool TAB>
+template <bool TAB, bool PairReload = false>
 __global__ void __launch_bounds__(256) rms_rope_rows_kernel(const float* in, int64_t in_ts, int64_t in_hs, float* out,
                                                             int64_t out_ts, const float* __restrict__ w, int64_t heads,
                                                             int64_t dim, float eps, int64_t pos0, float theta_scale,
@@ -275,18 +275,31 @@ __global__ void __launch_bounds__(256) rms_rope_rows_kernel(const float* in, int
     asm volatile("" : "+v"(ss));
 #endif
     const float sc = rsqrtf(block_sum(ss, sh) / (float) dim + eps);
-    if (tid < dim) sv[tid] = sc * x * w[tid];
-    qsa_lds_barrier();
+    if constexpr (!PairReload) {
+        if (tid < dim) sv[tid] = sc * x * w[tid];
+        qsa_lds_barrier();
+    }
     float* o = out + t * out_ts + h * dim;
     if (tid < 32) {                             // rope_kernel: one thread a (pair, pair + 32)
         const int pair = tid;
         float c, s;
         rope_pair_cs<TAB>(rt, mtab, (int) (pos0 + t), pair, theta_scale, freq_scale, corr_low, corr_high, ext_factor, mscale, c, s);
-        const float a = sv[pair], b = sv[pair + 32];
+        float a, b;
+        if constexpr (PairReload) {
+            // This lane is the only writer for both columns. All initial RMS
+            // reads precede block_sum's barrier. No other lane overwrites the
+            // partner; exact same-layout in-place transforms are valid.
+            const float partner = in[t * in_ts + h * in_hs + pair + 32];
+            a = sc * x * w[pair];
+            b = sc * partner * w[pair + 32];
+        } else {
+            a = sv[pair]; b = sv[pair + 32];
+        }
         o[pair] = a * c - b * s;
         o[pair + 32] = a * s + b * c;
     } else if (tid >= 64 && tid < dim) {
-        o[tid] = sv[tid];
+        if constexpr (PairReload) o[tid] = sc * x * w[tid];
+        else o[tid] = sv[tid];
     }
 }
 __global__ void __launch_bounds__(256, 4) split_q_kernel(const float* __restrict__ qf, float* __restrict__ q, int64_t T) {

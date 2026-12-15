@@ -839,6 +839,7 @@ bool NativeDense::add_hc_skip(const std::string& pack_dir, std::set<std::string>
 }
 
 const uint16_t* NativeDense::hc_bf16_view(const WeightRef& w, void* stream, int slot, int cls) {
+    if (w.hc_fp16) return nullptr; // only a scoped prefiller view may materialize exact FP16
     if (w.data != nullptr) return (const uint16_t*) w.data;
     if (w.hc_q8 == nullptr || w.elements <= 0 || w.elements % 32 != 0) return nullptr;
     // the device's scratch (allocated at load, one pair per device): the prompt path and the single-token read run one

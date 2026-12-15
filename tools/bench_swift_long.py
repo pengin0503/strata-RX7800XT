@@ -33,9 +33,13 @@ EOS = {248044, 248046}
 THINK = (248045, 74455, 198, 248068)  # <|im_start|>assistant\n<think>
 DEVICE_FILTERS = ("ROCR_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES", "CUDA_VISIBLE_DEVICES", "GPU_DEVICE_ORDINAL")
 # Only contrasts that can run on both short and long prompts with common
-# inputs. No privileged wrappers, width changes or streamed-only experiments.
-ARMS = sorted(k for k, (flag, *_) in bench.ARMS.items()
-              if flag and k not in bench.STREAMED_KV_ARMS | {"ple-copy", "ple-q8-transfer", "ple-q8-image", "lt-warm", "nibble-layer", "shelf-qsa-dense"})
+# inputs. Use bench_swift_q4lite.py alone for fixed-placement prefill arenas,
+# minimum-prompt dispatches, or branches that require a witnessed copy hit.
+STANDALONE_ARMS = bench.STREAMED_KV_ARMS | bench.PREFILL_LAYOUT_ARMS | {
+    "ple-copy", "ple-q8-transfer", "ple-q8-image", "lt-warm", "nibble-layer", "shelf-qsa-dense",
+    "qsa-pair-reload", "ple-compact-plan", "mtp-lookup-handoff",
+}
+ARMS = sorted(k for k, (flag, *_) in bench.ARMS.items() if flag and k not in STANDALONE_ARMS)
 
 
 def check_ids(ids, count, thinking, reference):
@@ -176,6 +180,8 @@ def declared_unscaled_context(path, needed):
 
 
 def prepare(a, cache):
+    require(a.arm in ARMS or a.arm in {"binary", bench.PLAIN_SPEC},
+            "this case-specific contrast requires the standalone Swift A/B runner")
     require(40960 <= a.max_context <= MAX_NATIVE_CONTEXT, "need --max-context >= 40960 (ceiling 1048576)")
     require(a.repeats >= 3, "need at least three timed pairs")
     # "strata" as argv[0] would search PATH, not necessarily launch the

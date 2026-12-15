@@ -14,7 +14,8 @@
 constexpr uint32_t N=160001536, W=136, A=192;
 int main(int argc, char** argv) {
     const bool hints = argc == 2 && std::strcmp(argv[1], "--lookahead") == 0;
-    if (argc > 1 && !hints) return 1;
+    const bool lazy = argc == 2 && std::strcmp(argv[1], "--lazy") == 0;
+    if (argc > 1 && !hints && !lazy) return 1;
     char path[]="/tmp/arch-ple-fixture-XXXXXX";
     const int fd=mkstemp(path);
     if (fd < 0) { std::perror("mkstemp"); return 2; }
@@ -62,10 +63,12 @@ int main(int argc, char** argv) {
             if (pread(fd, &expected_next[i * W], W, A + (uint64_t)next[i] * W) != W) return 3;
         }
         for (bool worker:{false,true}) for (bool treatment:{false,true,true,false}) {
-            const bool compact = hints || treatment;
+            const bool compact = hints || lazy || treatment;
             const bool prepare = hints && treatment;
             setenv("STRATA_PLE_COMPACT_PLAN",compact?"1":"0",1);
             setenv("STRATA_PLE_LOOKAHEAD", prepare ? "1" : "0", 1);
+            setenv("STRATA_PLE_LAZY_COMPACT", lazy && treatment ? "1" : "0", 1);
+            setenv("STRATA_PLE_SUBPAGE_READ", "0", 1);
             setenv("STRATA_PLE_PAIR_PAGES","1",1);
             setenv("STRATA_PLE_INDEXED_JOB_ORDER","1",1);
             setenv("STRATA_PLE_WIDE_SUBMIT","1",1);
@@ -86,12 +89,12 @@ int main(int argc, char** argv) {
                 if (!r.collect(ticket,e) || actual!=truth) { puts(e.c_str()); return 5; }
                 const auto end=tick();
                 const auto s=r.snapshot();
-                printf("tokens=%zu worker=%d compact=%d lookahead=%d repeat=%u issue=%.3fms gather=%.3fms reads=%llu bytes=%llu hit=%llu plans=%llu hint_hits=%llu\n",
+                printf("tokens=%zu worker=%d compact=%d lookahead=%d repeat=%u issue=%.3fms gather=%.3fms reads=%llu bytes=%llu hit=%llu plans=%llu hint_hits=%llu streamed=%llu\n",
                         t,worker,compact,prepare,repeat,std::chrono::duration<double,std::milli>(issued-start).count(),
                         std::chrono::duration<double,std::milli>(end-start).count(),
                         (unsigned long long)s.reads,(unsigned long long)s.bytes,
                         (unsigned long long)s.cache_hits,(unsigned long long)s.compact_plans,
-                        (unsigned long long)s.lookahead_hits);
+                        (unsigned long long)s.lookahead_hits,(unsigned long long)s.compact_streamed_plans);
             }
         }
     }

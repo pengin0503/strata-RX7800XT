@@ -81,20 +81,29 @@
                     // the scores on tensor cores (3xTF32: FP32-level, not bitwise), below sm_80 the FP32 tiled kernel with STRATA_SELECT_SIMT=1;
                     // STRATA_SELECT_OLD=1: the warp kernel
                     const bool old_sel = run_select_old;
-                    for (int64_t t0 = 0; t0 < T; t0 += m.sel_batch) {
-                        const int64_t nb = std::min(m.sel_batch, T - t0);
+                    for (int64_t next = 0; next < T;) {
+                        const int64_t t0 = next;
+                        const auto tile = qsa_score_batch(m.score_slab, m.steps_host.data(), T, t0);
+                        if (tile.rows < 1) { err = "prefill: QSA scores do not fit the planned slab"; return false; }
+                        const int64_t nb = tile.rows;
+                        const int64_t pitch = tile.pitch;
+                        next += nb;
                         const int32_t* steps0 = m.steps_dev + t0 * strata::kernels::kStepCount;
 #if defined(STRATA_USE_HIP)
                         if (t0 + nb <= dense_qsa_prefix && !tp_on) {
                             // The guarded reference identity path writes only the live
                             // cells. It does not even compute a pointer into scores.
-                            strata::kernels::qsa_block_topk_ref(nullptr, steps0, nb, m.max_blocks,
+                            strata::kernels::qsa_block_topk_ref(nullptr, steps0, nb, pitch,
                                                                 m.cap, s, m.sel_ids + t0 * m.cap, m.cs);
                             ++n_dense_qsa_batches;
                             n_dense_qsa_rows += (uint64_t) nb;
                             continue;
                         }
 #endif
+                        if (m.score_slab.compact) {
+                            ++qsa_score_tiles;
+                            qsa_score_peak_pitch = std::max(qsa_score_peak_pitch, pitch);
+                        }
                         // C-1: the grid reaches the batch's last query's n_bid (they rise with the position)
                         const int64_t active = (int64_t) m.steps_host[(size_t) ((t0 + nb - 1) * strata::kernels::kStepCount +
                                                                                 strata::kernels::kStepNBid)] + 1;
@@ -102,15 +111,15 @@
 #if !defined(STRATA_GPU_METAL)
                         tp_call = tp_ok && !old_sel && active >= tp_min &&
                                   strata::kernels::qsa_block_scores_two_pass(st.idx_pooled, st.idx_dead, m.q_idx + t0 * kIdxQW,
-                                                                             steps0, nb, m.sel_batch, m.max_blocks, s,
+                                                                             steps0, nb, m.sel_batch, pitch, s,
                                                                              m.sel_scores, m.attn, tp_bytes, m.cs, active);
 #endif
                         if (!tp_call && (old_sel || !strata::kernels::qsa_block_scores_tc(st.idx_pooled, st.idx_dead, m.q_idx + t0 * kIdxQW,
-                                                                             steps0, nb, m.max_blocks, s, m.sel_scores,
+                                                                             steps0, nb, pitch, s, m.sel_scores,
                                                                              m.cs, active)))
                             strata::kernels::qsa_block_scores(st.idx_pooled, st.idx_dead, m.q_idx + t0 * kIdxQW, steps0, nb,
-                                                              m.max_blocks, s, m.sel_scores, m.cs, active);
-                        strata::kernels::qsa_block_topk(m.sel_scores, steps0, nb, m.max_blocks, m.cap, s,
+                                                              pitch, s, m.sel_scores, m.cs, active);
+                        strata::kernels::qsa_block_topk(m.sel_scores, steps0, nb, pitch, m.cap, s,
                                                         m.sel_ids + t0 * m.cap, m.cs, active);
 #if !defined(STRATA_GPU_METAL)
                         // STRATA_SELECT_TWO_PASS_CHECK=1 (diagnostic, one GPU): today's scores and ids for the same
@@ -118,8 +127,8 @@
                         // rest of m.attn past the two-pass scratch when it is large enough (the attention below writes
                         // m.attn after the comparison), else the stage's own buffers on its own card (freed with m.owned)
                         if (tp_call && tp_check) {
-                            const size_t want_sc = (size_t) m.sel_batch * (size_t) m.max_blocks, want_ids = (size_t) m.sel_batch * (size_t) m.cap;
-                            const uint64_t at = (strata::kernels::qsa_two_pass_scratch_bytes(m.sel_batch, m.max_blocks) + 255u) & ~uint64_t(255u);
+                            const size_t want_sc = (size_t) m.sel_batch * (size_t) pitch, want_ids = (size_t) m.sel_batch * (size_t) m.cap;
+                            const uint64_t at = (strata::kernels::qsa_two_pass_scratch_bytes(m.sel_batch, pitch) + 255u) & ~uint64_t(255u);
                             const uint64_t at_ids = at + (((uint64_t) want_sc * 4u + 255u) & ~uint64_t(255u));
                             float* ref_sc = nullptr;
                             int32_t* ref_ids = nullptr;
@@ -148,13 +157,13 @@
                                 ref_ids = m.tp_ref_ids;
                             }
                             if (!strata::kernels::qsa_block_scores_tc(st.idx_pooled, st.idx_dead, m.q_idx + t0 * kIdxQW, steps0, nb,
-                                                                      m.max_blocks, s, ref_sc, m.cs, active)) {
+                                                                      pitch, s, ref_sc, m.cs, active)) {
                                 err = "STRATA_SELECT_TWO_PASS_CHECK: the tensor-core scorer did not run";
                                 return false;
                             }
-                            strata::kernels::qsa_block_topk(ref_sc, steps0, nb, m.max_blocks, m.cap, s, ref_ids, m.cs, active);
+                            strata::kernels::qsa_block_topk(ref_sc, steps0, nb, pitch, m.cap, s, ref_ids, m.cs, active);
                             strata::kernels::qsa_two_pass_check(m.sel_scores, m.sel_ids + t0 * m.cap, ref_sc, ref_ids, steps0, nb,
-                                                                m.sel_batch, m.max_blocks, m.cap, m.attn, m.cs);
+                                                                m.sel_batch, pitch, m.cap, m.attn, m.cs);
                         }
 #endif
                     }

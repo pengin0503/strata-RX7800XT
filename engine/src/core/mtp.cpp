@@ -1,5 +1,6 @@
 // src/core/mtp.cpp - see include/strata/core/mtp.hpp.
 #include "strata/core/mtp.hpp"
+#include "strata/core/mtp_dense_io.hpp"
 #include "strata/core/zero_sync_decode.hpp"
 #include "strata/core/format_agnostic_opt.hpp"
 #include "strata/core/mtp_head_rule.hpp"
@@ -171,6 +172,20 @@ struct FileCloser {
     FILE* f;
     ~FileCloser() { if (f != nullptr) std::fclose(f); }
 };
+
+bool opened_file_size(FILE* f, uint64_t& n) {
+#if defined(__linux__)
+    struct stat st{};
+    if (fstat(fileno(f), &st) != 0 || st.st_size < 0 || !S_ISREG(st.st_mode)) return false;
+    n = (uint64_t) st.st_size;
+#else
+    if (STRATA_FILE_SEEK64(f, 0, SEEK_END) != 0) return false;
+    const long long end = (long long) STRATA_FILE_TELL64(f);
+    if (end < 0 || STRATA_FILE_SEEK64(f, 0, SEEK_SET) != 0) return false;
+    n = (uint64_t) end;
+#endif
+    return true;
+}
 
 bool read_file(const std::string& path, std::vector<uint8_t>& out) {
     FILE* f = std::fopen(path.c_str(), "rb");

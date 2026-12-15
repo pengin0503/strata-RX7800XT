@@ -524,6 +524,7 @@ struct Prefill::Impl {
     float *emb = nullptr, *R = nullptr, *xn = nullptr, *lo = nullptr, *gated = nullptr, *inj = nullptr;
     float* grs = nullptr;                    // F-1: the hyper-connection read's row scales (T x 4)
     uint16_t *xn16 = nullptr, *lo16 = nullptr;
+    uint16_t* hc_fp16_up = nullptr;           // one Up matrix on cs, only when needed
     float* mixed = nullptr;
     uint16_t *mixed_bf = nullptr, *mixed_h = nullptr;
     bool f16_io = false;   // HIP, STRATA_HIP_PROMPT_F16=1: this stage's 16-bit GEMMs run FP16 in and out (set in init)
@@ -540,19 +541,12 @@ struct Prefill::Impl {
     std::vector<int32_t> steps_host;
     PinnedUpload steps_up;
     int32_t* sel_ids = nullptr;
-    float* sel_scores = nullptr;          // [sel_batch, max_blocks]
+    float* sel_scores = nullptr;          // score_slab.cells, reused between query tiles
     float* tp_ref_sc = nullptr;           // STRATA_SELECT_TWO_PASS_CHECK=1 when m.attn is too small: today's row and ids
     int32_t* tp_ref_ids = nullptr;
     size_t tp_ref_sc_n = 0, tp_ref_ids_n = 0;
-    int64_t sel_batch = [] {
-        static std::atomic<int64_t> cached{0};
-        int64_t v = cached.load(std::memory_order_acquire);
-        if (v > 0) return v;
-        const int b = pf_env::parse_int(std::getenv("STRATA_QSA_SEL_BATCH"), 256);
-        v = (b >= 16 && b <= 256) ? (int64_t) b : (int64_t) 256;
-        cached.store(v, std::memory_order_release);
-        return v;
-    }(), max_blocks = 0;
+    int64_t sel_batch = 256, max_blocks = 0;
+    QsaScoreSlab score_slab;
     float* attn_scratch = nullptr;
     int64_t attn_batch = 32, cap = 0;
     bool kv_paged = false; // do not materialize a full per-layer KV prefix in the prompt arena

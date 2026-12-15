@@ -753,6 +753,20 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         ? strata::kernels::native_expert_scratch_bytes((int64_t) (T * K), g.n_ff)
         : strata::kernels::moe_hit_grouped_scratch_bytes((int64_t) (T * K), g.n_embd, g.n_ff);
 
+    bool record_gdn_commit = false;
+#if defined(__linux__) && defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+    if (gdn_commit_log_allowed_ && env_opt_bool("STRATA_GDN_COMMIT_FACTORS") == 1 &&
+        env_opt_bool("STRATA_GDN_ROLLING_COMMIT") == 1 && env_opt_bool("STRATA_GDN_FUSE_HISTORY") == 1 &&
+        env_opt_bool("STRATA_COMMIT_BATCH") != 0 && !g_megakernel() && !env_nonzero("STRATA_DBG_GDN") &&
+        (env_opt_bool("STRATA_GDN_COMMIT_SPLIT") != 0 || env_opt_bool("STRATA_GDN_SPLIT") == 1) &&
+        g.ssm_state_size == kernels::gdn_commit_log::kState && g.ssm_d_conv == 4 &&
+        ZV == HV * kernels::gdn_commit_log::kState && C <= 512 * HV) {
+        cudaDeviceProp p{};
+        const auto ce = cudaGetDeviceProperties(&p, device_);
+        if (ce != cudaSuccess) (void) cudaGetLastError();
+        record_gdn_commit = ce == cudaSuccess && std::strncmp(p.gcnArchName, "gfx1101", 7) == 0;
+    }
+#endif
     // ---- the device arena: the same sequence counted, then carved (coalescing all small scratch cudaMallocs)
     auto carve = [&](Bump& b) {
         tok_ = b.take<int32_t>(T); step_ = b.take<int32_t>(T * strata::kernels::kStepCount);
@@ -768,6 +782,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         xil_ = b.take<uint8_t>(strata::kernels::native_q8_1_il_bytes(max_in, std::max(4, qcols)));   // 147-verify: 5-8 columns too
         qkv_L_ = b.take<float>(nG * T * C); h_L_ = b.take<float>(nG * T * C);
         gate_L_ = b.take<float>(nG * T * HV); beta_L_ = b.take<float>(nG * T * HV);
+        gdn_commit_log_ = record_gdn_commit ? b.take<float>(nG * T * (ZV + HV)) : nullptr;
         z_ = b.take<float>(T * ZV); y_ = b.take<float>(T * ZV); y_dummy_ = b.take<float>(T * ZV);
         qfull_ = b.take<float>(T * NH * 2 * HD); qcur_ = b.take<float>(T * NH * HD);
         kcur_ = b.take<float>(T * NKV * HD); vcur_ = b.take<float>(T * NKV * HD);

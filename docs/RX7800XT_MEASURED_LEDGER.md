@@ -647,3 +647,23 @@ from MTP, uncached 8K prefill, and continuation bins. Native Swift GGUF metadata
 declares 1,048,576; the runner budgets input **and** real output. The cloud run
 validated a synthetic 1M dry-run and a separate shorter synthetic live
 harness case, not physical 1M inference.
+
+
+### Further structural cuts from `c502110` (no new GPU measurements)
+
+| Path | Verified change and important limit |
+|---|---|
+| [GDN factors](research/SWIFT_GDN_RECORDED_COMMIT_2026_12_15.md) | In the 30-GDN-layer Swift geometry, three accepted rows avoid 47.19M repeated KᵀS FMA at commit. The gfx1101 commit kernel's static LDS falls from 1,024 B to 0, but verification writes additional scratch and uses more registers. Test elapsed time for each actual accepted width, especially T1 and a rejected first proposal. |
+| [HC Up exact FP16](research/RX7800XT_HC_UP_EXACT_FP16_2026_12_15.md) | Uses the same 2-byte resident values and only converts a fully representable matrix. The existing Up path uses FMA_MIX without changing the FP32 reduction. Down lost occupancy and was rejected. On actual hardware require a positive native verifier dispatch and compare both the startup and prefill conversion costs. |
+| [QSA slab + H09](research/RX7800XT_QSA_PREFILL_SCORE_SLAB_2026_12_15.md) | The 1M-configured score slab payload falls from 256 to 64 MiB without shortening context. More tile launches are possible. The opt-in pair-local RMS/RoPE port removes 1,024 B LDS and one barrier, but performs a partner load; the original path stays available. |
+| [MTP KV-only arena](research/RX7800XT_MTP_KV_ONLY_ARENA_2026_12_15.md) | Size/carve parity without the unused indexer: 134,220,912 B less per fully resident 1M drafter; only 3,184 B in an already-ringed drafter. The actual prompt/quality/control model is unchanged. |
+| [Streamed MoE route grouping](research/SWIFT_GFX1101_PREFILL_ROUTE_LOCAL.md) | One eligible 8K chunk on one eligible layer avoids 65,536 global placement atomics and adds bounded per-tile scratch traffic. Rank-order combine and layer coverage are explicit; don't extrapolate this to every Swift layer. |
+| [Direct PLE](research/swift_ple_compact_2026_12_15/README.md) | A 512 B-reporting alignment mock cut requested 8K cold bytes 546.2→95.2 MB at identical I/O count. Actual KFD/NVMe rates remain unknown. Bounded demand-job emission also starts reads earlier with standard page alignment. For this uniform 8K workload even unlimited gap-free coalescing could save only 0.19% of the requests, so the IOPS limit remains. |
+| [Projection-guarded PLE fit](research/swift_ple_projection_fit_2026_12_15.md) | At identical Q8_0 bytes, isolated held-out source channels' aggregate K/V error improves 2.09%/1.44% versus the previous fit. Some individual held-out rows worsen; real task scores are not measured. |
+
+PR #39 was not merged wholesale (eight conflicts against `c502110`, failed
+hardware-free checks and premature GPU defaults). Preserve its provenance
+for the isolated H09 and MTP dense startup contributions. The bounded dense
+transfer is optional; the range validation is independent. Its R09 `pread`
+approach was not adopted because the tested packed controls increased the
+number of actual read syscalls.

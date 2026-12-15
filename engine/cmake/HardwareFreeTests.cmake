@@ -88,6 +88,8 @@ if(STRATA_BUILD_HARDWARE_FREE_TESTS)
     batch_graph_key_test
     native_core_review_test
     prefill_paged_kv_test
+    prefill_qsa_score_slab_test
+    prefill_route_tiles_test
     memory_plan_test
     slot_sample_runs_test
     verify_mapped_test
@@ -100,6 +102,7 @@ if(STRATA_BUILD_HARDWARE_FREE_TESTS)
     greedy_split_test
     split_pool_index_test
     mtp_q4_packed_test
+    mtp_dense_io_test
     gdn_rolling_test
   )
 

@@ -35,6 +35,7 @@
                      (long long) kv_prefetches);
     }
     if (m.kv_paged && !check_paged_kv(ss, err)) return false;
+    report_qsa_score_slab(m.score_slab, qsa_score_tiles, qsa_score_peak_pitch);
     if (kv_compare_chunks && !kv_chunk_shape.empty()) {
         std::string seq;
         for (int64_t t : kv_chunk_shape) {

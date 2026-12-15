@@ -20,6 +20,7 @@
 #include "strata/prefill/moe_fused.hpp"
 #include "strata/core/hip_wave32_primitives.cuh"
 #include "strata/prefill/pf_fused_override.hpp"
+#include "strata/prefill/route_tiles.hpp"
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/core/emulate.hpp"
 
@@ -312,6 +313,84 @@ place_kernel(const int32_t* __restrict__ ids, int64_t n, int k, int E, Tables tb
     slot[i] = p;
     src[p] = (int32_t) (i / k);
 }
+
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+// Group the same routes by expert without a global placement atomic. A CTA
+// owns one stream of ID tiles. Its histogram becomes a disjoint row range
+// per expert, so only that CTA needs an insertion cursor for those rows.
+__global__ void __launch_bounds__(kQuantThreads, 4)
+route_tile_hist_kernel(const int32_t* __restrict__ ids, int64_t n, RouteTiles plan,
+                       int32_t* __restrict__ offsets) {
+    extern __shared__ __align__(16) int32_t local[];
+    for (int e = threadIdx.x; e < plan.experts; e += blockDim.x) local[e] = 0;
+    STRATA_HIP_LDS_BARRIER();
+    for (int64_t at = plan.first(blockIdx.x); at < n; at += plan.stride()) {
+        for (int j = threadIdx.x; j < kRouteTile; j += blockDim.x) {
+            const int64_t i = at + j;
+            if (i >= n) break;
+            const int e = ids[i];
+            if ((unsigned)e < (unsigned)plan.experts) atomicAdd(&local[e], 1);
+        }
+    }
+    STRATA_HIP_LDS_BARRIER();
+    for (int e = threadIdx.x; e < plan.experts; e += blockDim.x)
+        offsets[blockIdx.x * plan.experts + e] = local[e];
+}
+
+__global__ void __launch_bounds__(512, 1)
+route_tile_scan_kernel(RouteTiles plan, int32_t* __restrict__ offsets, Tables tb) {
+    __shared__ __align__(16) int sh[32];
+    const int e = threadIdx.x;
+    int c = 0;
+    if (e < plan.experts) {
+        for (int b = 0; b < plan.tiles; ++b) {
+            int32_t& count = offsets[b * plan.experts + e];
+            const int next = c + count;
+            count = c;   // in-place exclusive scan across CTAs for this expert
+            c = next;
+        }
+    }
+    const int nt = (c + kTileRows - 1LL) / kTileRows;
+    int rows = 0, tiles = 0;
+    const int o = block_excl_sum(c, &rows, sh), to = block_excl_sum(nt, &tiles, sh);
+    if (e < plan.experts) {
+        tb.cnt[e] = c;
+        write_expert_tiles(tb, e, o, o + c, to, nt);
+    }
+    if (e == 0) { tb.off[plan.experts] = rows; tb.ts[plan.experts] = tiles; }
+}
+
+template<int K>
+__global__ void __launch_bounds__(kQuantThreads, 4)
+route_tile_place_kernel(const int32_t* __restrict__ ids, int64_t n, int k, RouteTiles plan,
+                        const int32_t* __restrict__ offsets, const int32_t* __restrict__ off,
+                        int32_t* __restrict__ slot, int32_t* __restrict__ src) {
+    extern __shared__ __align__(16) int32_t cursor[];
+    for (int e = threadIdx.x; e < plan.experts; e += blockDim.x)
+        cursor[e] = off[e] + offsets[blockIdx.x * plan.experts + e];
+    STRATA_HIP_LDS_BARRIER();
+    for (int64_t at = plan.first(blockIdx.x); at < n; at += plan.stride()) {
+        for (int j = threadIdx.x; j < kRouteTile; j += blockDim.x) {
+            const int64_t i = at + j;
+            if (i >= n) break;
+            const int e = ids[i];
+            if ((unsigned)e >= (unsigned)plan.experts) { slot[i] = 0; continue; }
+            const int row = atomicAdd(&cursor[e], 1);
+            slot[i] = row;
+            src[row] = route_source<K>(static_cast<int32_t>(i), k);
+        }
+    }
+}
+
+bool route_tile_requested() {
+    // Arena sizing and execution must agree for the lifetime of the process.
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_PF_ROUTE_LOCAL");
+        return v && v[0] == '1' && v[1] == '\0';
+    }();
+    return on;
+}
+#endif
 
 // ---- the expert products
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
@@ -740,6 +819,7 @@ expert_w11_kernel(const Batch b, const Tables tb, const uint8_t* __restrict__ ac
 unsigned blocks(int64_t n, int per) { return (unsigned) ((n + per - 1) / per); }
 
 struct DevInfo {
+    bool route_gfx1101 = false;
     int cc = 0, sms = 0, occ_gu = 0, occ_d = 0;
 };
 std::mutex g_mu;
@@ -788,6 +868,7 @@ void init_dev_info(int dev, DevInfo& d) {
             hipOccupancyMaxActiveBlocksPerMultiprocessor(&d.occ_d, expert_w11_kernel<false>, W_THREADS, 0) != hipSuccess)
             d.occ_gu = d.occ_d = 0;
         d.cc = d.occ_gu >= 1 && d.occ_d >= 1 ? 80 : 0;
+        d.route_gfx1101 = prop.warpSize == 32 && strata::kernels::gfx_arch_is(prop.gcnArchName, "gfx1101");
         cudaGetLastError();
         return;
     }
@@ -879,8 +960,17 @@ bool requested() {
 }
 
 size_t act_bytes(int64_t rows, int64_t cols) { return (size_t) rows * (size_t) (cols / 64) * AB; }
-size_t group_bytes(int64_t n, int n_expert) {
+namespace {
+size_t group_base_bytes(int64_t n, int n_expert) {
     return tiles_at(n_expert) + ((size_t) (n + kTileRows - 1) / kTileRows + (size_t) n_expert) * sizeof(int2);
+}
+}
+size_t group_bytes(int64_t n, int n_expert) {
+    size_t bytes = group_base_bytes(n, n_expert);
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+    if (route_tile_requested()) bytes += route_tiles(n, n_expert).bytes();
+#endif
+    return bytes;
 }
 
 void quantize_act(const float* x, int64_t rows, int64_t cols, void* xa, void* stream) {
@@ -890,7 +980,7 @@ void quantize_act(const float* x, int64_t rows, int64_t cols, void* xa, void* st
     ck(cudaGetLastError(), "quantize_act");
 }
 
-void group(const int32_t* ids, int64_t n, int k, int n_expert, void* scratch, int32_t* slot, int32_t* src,
+bool group(const int32_t* ids, int64_t n, int k, int n_expert, void* scratch, int32_t* slot, int32_t* src,
            void* stream) {
     if (n_expert < 1 || n_expert > 1024) {
         std::fprintf(stderr, "prefill fused experts: %d experts (the grouping takes 1 to 1024)\n", n_expert);
@@ -898,6 +988,27 @@ void group(const int32_t* ids, int64_t n, int k, int n_expert, void* scratch, in
     }
     const cudaStream_t s = (cudaStream_t) stream;
     const Tables tb = tables(scratch, n_expert);
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+    const auto plan = route_tiles(n, n_expert);
+    if (route_tile_requested() && plan.tiles > 0 && dev_info().route_gfx1101) {
+        auto* offsets = reinterpret_cast<int32_t*>(static_cast<uint8_t*>(scratch) + group_base_bytes(n, n_expert));
+        const size_t lds = n_expert * sizeof(int32_t);
+        route_tile_hist_kernel<<<plan.tiles, kQuantThreads, lds, s>>>(ids, n, plan, offsets);
+        ck(cudaGetLastError(), "route tile histogram");
+        route_tile_scan_kernel<<<1, (n_expert + 31) / 32 * 32, 0, s>>>(plan, offsets, tb);
+        ck(cudaGetLastError(), "route tile scan");
+        if (k == 8)
+            route_tile_place_kernel<8><<<plan.tiles, kQuantThreads, lds, s>>>(ids, n, k, plan, offsets, tb.off, slot, src);
+        else
+            route_tile_place_kernel<0><<<plan.tiles, kQuantThreads, lds, s>>>(ids, n, k, plan, offsets, tb.off, slot, src);
+        ck(cudaGetLastError(), "route tile placement");
+        static std::atomic<bool> told{false};
+        if (!told.exchange(true, std::memory_order_relaxed))
+            std::fprintf(stderr, "strata prefill: CTA-local fused MoE routing (%lld entries, %d experts, %d tiles)\n",
+                         (long long)n, n_expert, plan.tiles);
+        return true;
+    }
+#endif
     ck(cudaMemsetAsync(tb.cnt, 0, (size_t) n_expert * 4, s), "group memset");
     if (n > 0) {
         const unsigned nb = std::min<unsigned>(blocks(n, 1024), 4u * (unsigned) std::max(dev_info().sms, 1));
@@ -906,6 +1017,7 @@ void group(const int32_t* ids, int64_t n, int k, int n_expert, void* scratch, in
     scan_kernel<<<1, (unsigned) ((n_expert + 31) / 32 * 32), 0, s>>>(tb, n_expert);
     if (n > 0) place_kernel<<<blocks(n, 256), 256, 0, s>>>(ids, n, k, n_expert, tb, slot, src);
     ck(cudaGetLastError(), "group");
+    return false;
 }
 
 void group_bounds(const int32_t* bounds, int n_expert, void* scratch, void* stream) {

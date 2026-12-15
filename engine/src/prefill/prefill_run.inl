@@ -306,6 +306,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
     const char* kv_compare = std::getenv("STRATA_PF_KV_AB_PROBE");
     const bool kv_compare_chunks = kv_compare && std::strcmp(kv_compare, "1") == 0;
     std::vector<int64_t> kv_chunk_shape;
+    int64_t qsa_score_tiles = 0, qsa_score_peak_pitch = 0;
 
     for (int64_t c0 = 0, T = 0; c0 < n; c0 += T) {
         #include "prefill_run_chunk_setup.inl"
@@ -406,9 +407,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 const core::WeightRef *wn = need(v, sn.c_str(), err), *wd = need(v, sd.c_str(), err),
                                       *wu = need(v, su.c_str(), err), *wi = need(v, si.c_str(), err);
                 if (!wn || !wd || !wu || !wi) return false;
-                // STRATA_HC_Q8=0 preserved: hc_acquire_q8_views is a no-op when Q8 HC is off
+                // Scratch only when the resident HC layout needs a BF16 view here.
                 core::WeightRef wd_q8, wu_q8;
-                if (!hc_acquire_q8_views(wd, wu, wd_q8, wu_q8, m.cs, err)) return false;
+                if (!hc_acquire_views(wd, wu, wd_q8, wu_q8,
+                                           m.hc_fp16_up, m.ss->hc_fp16_view_elements, m.cs, err)) return false;
                 pt.mark(kPfHc, cs);
                 const int64_t ldx = run_hc_pad && T >= std::max<int64_t>(run_pf_switch_min_t, 64) && !run_gr_unfused &&
                                             !m.xn16_lo ? D + XN_PAD : D;
@@ -484,7 +486,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     }
                 }
 
-                if (wd_q8.data) {
+                if (wd_q8.data && wd_q8.hc_q8) {
                     core::NativeDense::hc_bf16_release(m.cs, 0, 0);
                     core::NativeDense::hc_bf16_release(m.cs, 1, 0);
                 }

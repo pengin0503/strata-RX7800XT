@@ -262,7 +262,9 @@ bool Verifier::capture_commit(std::string& err) {
                     (int64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size, qkv_L_ + (size_t) gdn_index * MT * C,
                     MT * C, h_L_ + (size_t) gdn_index * MT * C, MT * C, gate_L_ + (size_t) gdn_index * MT * HV,
                     beta_L_ + (size_t) gdn_index * MT * HV, MT * HV, (int) C, (int) g.ssm_k_heads, (int) HV, (int) MT,
-                    (int) n_gdn, commit_, cs_);
+                    (int) n_gdn, commit_, cs_,
+                    gdn_commit_log_ ? gdn_commit_log_ + (size_t) gdn_index * MT * gdn_commit_log::stride((int) HV) : nullptr,
+                    &gdn_commit_log_used_);
         }
         // the QSA layers' tail restore + indexer append, one launch for all of them (one block per layer)
         bool qsa_batched = false;

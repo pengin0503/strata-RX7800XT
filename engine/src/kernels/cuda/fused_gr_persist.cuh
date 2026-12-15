@@ -481,7 +481,7 @@ void fused_gr_persist_init() {
 }
 
 bool fused_gr_read_persist(const FusedGrArgs* a, int n_tok, void* stream) {
-    if (!hcp::env_on() || n_tok < 1) return false;
+    if (!a || n_tok < 1 || a[0].up_fp16 || !hcp::env_on()) return false;
     int dev = 0;
     cudaGetDevice(&dev);
     if (dev < 0 || dev >= 64) return false;

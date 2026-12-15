@@ -1,5 +1,8 @@
 // Exercise the production loader with deferred host copies instead of a GPU.
 #include "strata/core/weights.hpp"
+#include "strata/kernels/bf16_bits.hpp"
+#include "strata/kernels/f16_bits.hpp"
+#include "strata/kernels/hc_fp16.hpp"
 #include "strata/platform/memory.hpp"
 #include <cuda_runtime.h>
 
@@ -20,6 +23,20 @@ int main() {
     namespace fs = std::filesystem;
     using namespace staging_mock;
     std::string err;
+    unsigned exact = 0;
+    for (unsigned bits = 0; bits < 65536; ++bits) {
+        using namespace strata::kernels;
+        const auto b = static_cast<uint16_t>(bits);
+        const auto candidate = f16_from_f32(f32_from_bf16(b));
+        const bool finite = (b & 0x7f80u) != 0x7f80u;
+        const bool expected = finite && bf16_from_f32(f32_from_f16(candidate)) == b;
+        CHECK(hc_fp16::representable(b) == expected);
+        if (expected) {
+            CHECK(hc_fp16::convert_exact(b) == candidate);
+            ++exact;
+        }
+    }
+    CHECK(exact == 8704);
     const auto dir = fs::temp_directory_path() / ("strata-staging-" +
         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     CHECK(fs::create_directory(dir));
@@ -31,12 +48,12 @@ int main() {
     using Bytes = std::vector<unsigned char>;
     strata::core::WeightTable table;
     Bytes arena;
-    auto load = [&](const std::string& index, const Bytes& src, size_t size, const std::set<std::string>* skip = nullptr) {
+    auto load = [&](const std::string& index, const Bytes& src, size_t size, const std::set<std::string>* skip = nullptr, bool hc_fp16 = false) {
         std::ofstream(dir / "index.txt") << "# align 256 pool " << size << " tensors 1\n" << index;
         std::ofstream(dir / "dense.bin", std::ios::binary).write(reinterpret_cast<const char*>(src.data()), src.size());
         pinned = copies = done = 0;
         arena.assign(size, 0xcd);
-        return table.load(dir.string(), arena.data(), size, err, skip);
+        return table.load(dir.string(), arena.data(), size, err, skip, hc_fp16);
     };
     // Three contiguous verbatim planes cross two chunk boundaries.
     constexpr size_t chunk = 4U << 20;
@@ -71,6 +88,28 @@ int main() {
     CHECK(arena == expected && copies == 1 && pinned <= 4096);
     CHECK(table.find("wide")->data == arena.data() + 6 && table.find("fp")->data == arena.data() + 2);
     CHECK(table.report().re_rounded == 2 && table.report().tensors == 4);
+    const std::string hc = "blk.0.hc_attn_up.weight 0 4 0 16 0 16 8 1 0 0 0 0 0 0 0 0 0 0\n";
+    const Bytes hw{0x80,0x3f, 0x00,0xbf, 0x00,0x80, 0x80,0x33, 0x80,0x37, 0,0, 0,0, 0,0};
+    const Bytes hh{0x00,0x3c, 0x00,0xb8, 0x00,0x80, 0x01,0x00, 0x00,0x01, 0,0, 0,0, 0,0};
+    CHECK(load(hc, hw, hw.size()));
+    CHECK(arena == hw && table.report().hc_fp16_tensors == 0);
+    CHECK(load(hc, hw, hw.size(), nullptr, true));
+    CHECK(arena == hh && pinned == 512 && copies == 1 && table.report().hc_fp16_tensors == 1);
+    CHECK(table.report().hc_fp16_max_elements == 8 && table.find("blk.0.hc_attn_up.weight")->hc_fp16);
+    for (const Bytes& tail : {Bytes{0x01,0x00}, Bytes{0x80,0x7f}, Bytes{0xc0,0x7f}, Bytes{0x80,0x47}, Bytes{0x00,0x33}}) {
+        auto bad = hw;
+        bad[14] = tail[0]; bad[15] = tail[1];
+        CHECK(load(hc, bad, bad.size(), nullptr, true));
+        CHECK(arena == bad && !table.find("blk.0.hc_attn_up.weight")->hc_fp16 && table.report().hc_fp16_tensors == 0);
+    }
+    CHECK(load("blk.0.hc_attn_inject.weight 0 4 0 16 0 16 8 1 0 0 0 0 0 0 0 0 0 0\n",
+               hw, hw.size(), nullptr, true));
+    CHECK(arena == hw && table.report().hc_fp16_tensors == 0);
+    CHECK(load("blk.0.hc_attn_down.weight 0 4 0 16 0 16 8 1 0 0 0 0 0 0 0 0 0 0\n",
+               hw, hw.size(), nullptr, true));
+    CHECK(arena == hw && table.report().hc_fp16_tensors == 0);
+    CHECK(load("blk.0.hc_attn_up.weight 0 4 0 16 2 16 8 1 0 0 0 0 0 0 0 0 0 0\n", hw, 18, nullptr, true));
+    CHECK(table.report().hc_fp16_tensors == 0 && arena == Bytes({0xcd,0xcd,0x80,0x3f,0,0xbf,0,0x80,0x80,0x33,0x80,0x37,0,0,0,0,0,0}));
     // A gap in the destination must stay untouched. The CPU float writer
     // must also restart at an aligned slot even with byte-aligned pack codes.
     CHECK(load("x 0 0 0 1 0 1 1 1 0 0 0 0 0 0 0 0 0 0\n"

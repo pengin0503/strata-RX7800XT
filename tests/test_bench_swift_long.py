@@ -106,6 +106,11 @@ print('resident RAM"""
 
 
 class SwiftLong(fixtures.SwiftFiles):
+    def test_standalone_prefill_and_forced_hit_arms_are_not_advertised(self):
+        for arm in ("qsa-score-slab", "qsa-pair-reload", "kv-paged-prefill", "ple-compact-plan", "mtp-lookup-handoff"):
+            self.assertNotIn(arm, suite.ARMS)
+        self.assertIn("gdn-commit-factors", suite.ARMS)
+
     def setUp(self):
         super().setUp()
         p = self.paths

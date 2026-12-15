@@ -7,6 +7,7 @@
 // 1 .. 8191 with several start positions, so a tile or row that is not written shows up.  Exit 77 when there is no GPU.
 //   qsa_nr_parity           the checks;   qsa_nr_parity --bench   and the timings at T = 2048 / 8191
 #include "strata/kernels/rope_scaling.hpp"
+#include "strata/kernels/gfx_arch.hpp"
 #include "strata/prefill/kernels.hpp"
 
 #include <cuda_runtime.h>
@@ -65,6 +66,18 @@ int main(int argc, char** argv) {
         return 77;
     }
     const bool bench = argc > 1 && std::string(argv[1]) == "--bench";
+    const bool pair = argc > 1 && std::string(argv[1]) == "--pair-reload";
+    if (pair) {
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+        cudaDeviceProp prop{};
+        if (!ck(cudaGetDeviceProperties(&prop, 0), "device properties")) return 2;
+        if (!strata::kernels::gfx_arch_is(prop.gcnArchName, "gfx1101")) return 77;
+        if (setenv("STRATA_PF_QSA_PAIR_RELOAD", "1", 1) != 0 ||
+            setenv("STRATA_ROPE_TABLE", "0", 1) != 0) return 2;
+#else
+        return 77;
+#endif
+    }
     const strata::kernels::RopeScaling& rs = strata::kernels::rope_scaling();
     const int64_t TMAX = 8191;
     std::mt19937 rng(12345);
@@ -88,7 +101,7 @@ int main(int argc, char** argv) {
     const float eps = 1e-6f;
     int fails = 0;
     const int64_t Ts[] = {1, 2, 7, 31, 33, 64, 257, 1000, 2048, 4093, 8191};
-    const int64_t P0s[] = {0, 5, 4093, 131071};
+    const int64_t P0s[] = {0, 5, 4093, 131071, 1040385};
     for (int64_t T : Ts) {
         for (int64_t p0 : P0s) {
             // old chain
@@ -106,9 +119,14 @@ int main(int argc, char** argv) {
             rms_rows(di0, dwi, T * 4, 128, 128, eps, nullptr);
             rope(di0, T, 4, 128, 512, p0, rs, nullptr);
             // fused
-            rms_rope_rows(dqf, 24 * 512, 512, dq1, 6144, dwq, T, 24, 256, eps, p0, rs, nullptr);
-            rms_rope_rows(dk1, 512, 256, dk1, 512, dwk, T, 2, 256, eps, p0, rs, nullptr);
-            rms_rope_rows(di1, 512, 128, di1, 512, dwi, T, 4, 128, eps, p0, rs, nullptr);
+            const auto qpath = rms_rope_rows(dqf, 24 * 512, 512, dq1, 6144, dwq, T, 24, 256, eps, p0, rs, nullptr);
+            const auto kpath = rms_rope_rows(dk1, 512, 256, dk1, 512, dwk, T, 2, 256, eps, p0, rs, nullptr);
+            const auto ipath = rms_rope_rows(di1, 512, 128, di1, 512, dwi, T, 4, 128, eps, p0, rs, nullptr);
+            if (pair && (qpath != QsaRopeRowsPath::PairReload || kpath != QsaRopeRowsPath::PairReload ||
+                         ipath != QsaRopeRowsPath::PairReload)) {
+                std::fputs("FAIL: requested pair-reload path did not run\n", stderr);
+                return 1;
+            }
             if (!ck(cudaDeviceSynchronize(), "sync")) return 1;
             size_t f0 = 0, f1 = 0, f2 = 0;
             const size_t nq = diffs(download(dq0, (size_t) T * 24 * 256), download(dq1, (size_t) T * 24 * 256), f0);
@@ -123,6 +141,27 @@ int main(int argc, char** argv) {
             std::printf("T %5lld p0 %6lld  q diff %zu (first %lld)  k diff %zu (first %lld)  idx diff %zu (first %lld)  NaN %zu  %s\n",
                         (long long) T, (long long) p0, nq, (long long) f0, nk, (long long) f1, ni, (long long) f2, nan, ok ? "OK" : "FAIL");
         }
+    }
+    if (pair) {
+        constexpr int64_t H = 16, D = 256, in_ts = 2 * H * D, out_ts = H * D;
+        for (const int64_t T : {1, 33, 257, 8191}) {
+            // Swift's own Q layout, not just the 24-head Flash-Next control above.
+            const int64_t p0 = 1048576 - T;
+            std::vector<float> h(size_t(T * out_ts));
+            for (int64_t j = 0; j < T * H; ++j)
+                std::copy_n(hqf.data() + j * 2 * D, D, h.data() + j * D);
+            if (!ck(cudaMemcpy(dq0, h.data(), h.size() * sizeof(float), cudaMemcpyHostToDevice), "Swift Q reference")) return 1;
+            rms_rows(dq0, dwq, T * H, D, D, eps, nullptr);
+            rope(dq0, T, H, D, out_ts, p0, rs, nullptr);
+            if (rms_rope_rows(dqf, in_ts, 2 * D, dq1, out_ts, dwq, T, H, D, eps, p0, rs, nullptr) !=
+                QsaRopeRowsPath::PairReload || !ck(cudaDeviceSynchronize(), "Swift Q sync")) return 1;
+            size_t first = 0;
+            if (diffs(download(dq0, h.size()), download(dq1, h.size()), first) != 0) ++fails;
+        }
+        // Shifted overlap is not declared a disjoint fast-path transform.
+        if (!ck(cudaMemcpy(dk1, hk.data(), 256 * sizeof(float), cudaMemcpyHostToDevice), "overlap reference")) return 1;
+        if (rms_rope_rows(dk1, 256, 256, dk1 + 1, 256, dwk, 1, 1, 256, eps, 0, rs, nullptr) !=
+            QsaRopeRowsPath::Staged || !ck(cudaDeviceSynchronize(), "staged overlap sync")) return 1;
     }
     if (bench) {
         cudaEvent_t a, b;

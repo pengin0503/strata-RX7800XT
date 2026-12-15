@@ -184,3 +184,138 @@ marker is a non-reached candidate, not a successful speed comparison. The
 real machine's 8K and warm repeats remain controls and must not regress.
 For the longer cases record density, reachability, TTFT, full prompt time,
 peak host RAM and actual physical NVMe counters before considering adoption.
+
+## Subpage request envelopes, without different model data
+
+With the compact reader enabled, STRATA_PLE_SUBPAGE_READ=1 narrows the
+**one already-planned demand interval** to the exact enclosing file-data
+alignment (512, 1024 or 2048 bytes). Linux must report it explicitly via
+[statx DIO alignment](https://man7.org/linux/man-pages/man2/statx.2.html).
+Where the libc/kernel report the distinct read-alignment field, prefer it
+over overall DIO data alignment. Missing, ambiguous or >=4 KiB reports
+leave the path unchanged; no alignment probe or buffered fallback that
+would introduce page-cache residency. Buffers are still 4 KiB aligned
+and use the same slot depth. Pages are still deduplicated and sorted in
+exactly the same order; the compact reader only then rounds its actual
+first/last row bytes. A valid short EOF counts only actual returned bytes;
+insufficient demand rows still trigger sticky error. Completed partial
+pages are never published, but an entirely valid interior page can be
+borrowed and invalidated at the exact shifted slot address. Lookahead is
+limited to the **narrowed demand envelope** when both options are enabled.
+
+With the plan probe, use --subpage (arms 3/11, compact+indexed+pair+normal
+CLOCK in both, narrow metadata simulated as 512 only in arm 11). Example,
+cold requests, 2 repetitions each, requests equal within every pair:
+
+| Prompt/pattern | Full-page requests | Bytes before → after |
+|---|---:|---:|
+| 8K uniform | 126,436 | 546,181,120 → 95,162,368 |
+| 8K mixed repeats | 58,969 | 251,797,504 → 40,701,952 |
+| 8K clustered | 9,677 | 74,117,120 → 65,698,304 |
+| 32K uniform | 457,606 | 2,105,577,472 → 491,533,312 |
+
+This removes 82.6% of *requested* bytes in the 8K uniform example but does
+not remove the corresponding 126,436 I/Os. At 12,000 tok/s, that example
+would still need about 185,000 IOPS for the PLE component alone in its full
+0.683 s budget. Request bandwidth falls from ~800 to ~139 MB/s; physical
+controller/NAND reads may not shrink, and warm retired-page hits can be
+lower because fewer full pages are read. A compact row-cache hit or a short
+decode request needs no new logic.
+
+For a read-only capability/byte-oracle test on the intended volume, pass an
+existing non-sensitive file there (at least 64 KiB) to this utility. It
+never writes to that file or creates a dataset.
+
+    g++ -std=c++20 -O2 -pthread -Iengine/include "$SRC/sector_read_probe.cpp" \
+        engine/src/platform/direct_file.cpp -o /tmp/ple-sector-probe
+    /tmp/ple-sector-probe "$READ_ONLY_FILE"
+    STRATA_AIO_DISABLE=1 /tmp/ple-sector-probe "$READ_ONLY_FILE"
+
+Exit 77 = no reported sector support. Dot's inspected ext4 file reported
+4,096 byte data alignment and exited 77; the hardware-free tests exercised
+512/1024/2048/4096 and unknown capabilities, short reads, cross-page rows
+and shifted retired slot invalidation. No claim of kernel subpage reach on
+that volume or NVMe speed. On the target, compare both arms with unchanged
+model, cache and flags; B must report subpage plans > 0, log read p95/p99,
+bytes, prefill/TTFT and exact outputs. Leave default off without that evidence.
+
+## Stream the demand plan rather than materializing another queue
+
+STRATA_PLE_LAZY_COMPACT=1 keeps the same sorted compact (row, original
+ordinal) array but materializes a Job only when an actual available I/O slot
+can take it. The cursor is a virtual queue head, not extra read-ahead. The
+first depth-limited batch can be submitted without constructing every Job
+for the prompt. The same production extent builder is used by both arms,
+including the optional verified subpage envelope. The same ordered requests,
+QD, actual bytes and outputs should result in a matched cold run. Newer
+tickets may enqueue behind it but cannot get ahead of that virtual head.
+
+A pending sentinel keeps the input keys/output alive even between reaps when
+no physical read is outstanding. Accepted reads add their own obligations;
+a failed/partial submit removes only the remaining cursor and ordinary queued
+work, never the already issued completions. Closing cancels the virtual head
+before releasing its backing state. The active lookahead-preparation route,
+an older materialized queue, fewer than 4,096 misses or a mostly hit ticket
+(under half misses) still uses the eager plan. Both short requests and
+resident memory modes are unchanged. No additional worker, GPU allocation
+or file writes. An eager fallback may still retain its original queue
+allocation.
+
+Use --lazy on both probes described above. Mock arms 3/19: compact + pair +
+indexed order + full row cache in both; neither subpage nor lookahead enabled.
+Positive streamed compact plans is the reachability gate. The first-submit
+column measures CPU wall time to entering the mock DirectFile submission
+method in caller mode, **not** time to physical I/O, and includes sorting
+the real key array. It deliberately does not count resubmitting a speculative
+page as a saved operation.
+
+- 8K uniform cold: both 126,436 requests / 546,181,120 requested bytes; 39 →
+  28 scalar allocations and 22,533,116 → 3,667,964 cumulative allocated bytes.
+  Two pinned cloud mock ABBA trials gave median time to first submit
+  19.09 → 6.78 ms and 47.11 → 14.70 ms (different competing load).
+- Native DirectFile /tmp sparse data: 32/32 byte-exact against independent
+  POSIX pread. In the 8K worker cold fixture, both 126,429 reads /
+  545,636,544 returned bytes. Local issue medians 18.44 → 7.98 ms,
+  completed gather 220.63 → 212.54 ms; this is a tmpfs/run-order observation,
+  not NVMe or TTFT. No model or GPU was launched.
+- Do not infer a whole-prompt gain from earlier submission alone. The
+  initial 1M uniform mock experiment reduced later-chunk first-submit
+  medians 37.26 → 26.41 ms but its mock completion median went
+  202.12 → 214.44 ms. The extra slot-by-slot scheduling work can move into
+  completion handling. Selection is off by default; confirm real 8K and
+  32K–1M throughput, warm/p95 controls and exact output on the target.
+
+CPU/AddressSanitizer/UBSan fixtures verify FIFO across a later ticket, reverse
+completion, partial submission/read fault, close/drain/reopen, combined
+narrow extents and eager fallback with active lookahead or many RAM hits.
+Scheduler evidence and read-amplification evidence are independent: the
+two flags may be combined only after separate isolated measurements.
+
+Neither option alone proves the 12,000 tok/s objective. Further grouping
+across holes exchanges fewer IOPS for extra demand bytes and fewer large
+aligned extents per fixed slab. Fully warming the same Q8_0 source (existing
+STRATA_PLE_RAM_NOPIN=1) avoids SSD requests on inference, but needs about
+20.27 GiB for PLE alone at this geometry. Keep the existing headroom and
+cgroup gates and verify coexistence with the model, context and no swap;
+do not raise the RAM budget to make these cache-free comparisons look fast.
+
+With the same uniform RNG/geometry as the strong compact controls,
+--page-bound enumerates the exact union of demanded 4 KiB pages. It computes
+an optimistic lower bound for aligned, gap-free reads with up to K pages as
+the sum of ceil(run_length / K) over contiguous page runs. That bound ignores
+straddle placement constraints, so an implementation may need **more**
+requests, not fewer without reading unneeded pages.
+
+| Cold prompt | Unique required pages | 2-page lower bound | 4-page | 16-page | Unlimited contiguous width |
+|---|---:|---:|---:|---:|---:|
+| 8K uniform | 133,342 | 126,434 | 126,198 | 126,198 | 126,198 |
+| 32K uniform | 514,018 | 457,486 | 451,088 | 451,007 | 451,007 |
+
+The existing compact + pair path submits 126,436 / 457,606 requests for
+these shapes. Even arbitrarily large gap-free extents would save at most
+238 requests (0.19%) in cold uniform 8K and 6,599 (1.44%) in 32K. That
+rejects bigger gap-free slots as an answer to this workload's cold IOPS
+wall, especially under a fixed slab budget. It is not a general rejection
+of clustered workloads or coalescing over gaps with measured storage
+headroom. It also does not bound deliberate RAM placement. Do not reuse it
+as a measured property of the user's prompts, filesystem, or SSD.

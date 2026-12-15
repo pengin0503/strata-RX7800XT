@@ -342,6 +342,46 @@ gdn_fused_commit_kernel(float* __restrict__ state, long long state_stride, long 
     gdn_rolling_state(layer, hbuf + z * h_stride, C, gate + z * gb_stride, beta + z * gb_stride, h_k, h_v, n);
 }
 
+// The verifier already paid for K^T S, exp(gate) and (V-g K^T S)*beta.
+// This kernel has no reduction or LDS. It reuses the fused control's
+// state/conv ownership and updates only the kept prefix, in time order.
+__global__ void __launch_bounds__(32 * RG, 2)
+gdn_recorded_commit_kernel(float* __restrict__ state, long long state_stride, long long conv_off,
+                           const float* __restrict__ qkv, long long qkv_stride,
+                           const float* __restrict__ hbuf, long long h_stride, int C,
+                           const float* __restrict__ commit_log, int h_k, int h_v,
+                           const int32_t* __restrict__ n_keep, int n_max) {
+    const int n = *n_keep;
+    if (n <= 0 || n > n_max) return;
+    const long long z = blockIdx.z;
+    float* layer = state + z * state_stride;
+    const auto ch = gdn_rolling::channel(blockIdx.x, blockIdx.y, threadIdx.y, threadIdx.x);
+    gdn_rolling::append_history(layer + conv_off, qkv + z * qkv_stride, C, ch, n);
+    const int head = blockIdx.x, lane = threadIdx.x, rg = threadIdx.y;
+    const auto layout = gdn_rolling::locate(head, blockIdx.y, rg, lane, h_k, h_v);
+    const float* keys = hbuf + z * h_stride + layout.k;
+    const float* log = commit_log + (size_t) z * n_max * gdn_commit_log::stride(h_v);
+    float* const base = layer + layout.base;
+    float s[RPG];
+#pragma unroll
+    for (int r = 0; r < RPG; ++r) s[r] = base[r * layout.stride + layout.col];
+#pragma unroll 1
+    for (int t = 0; t < n; ++t) {
+        const float key = __ldg(keys + (size_t) t * C);
+        const float g = __ldg(log + gdn_commit_log::decay_word(t, h_v, head));
+        const float d = __ldg(log + gdn_commit_log::delta_word(t, h_v, head, layout.col));
+#pragma unroll
+        for (int r = 0; r < RPG; ++r)
+            s[r] = gdn_commit_log::apply(s[r], g, gdn_key_lane(key, r), d);
+    }
+    int write_col = layout.col;
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN__)
+    asm volatile("" : "+v"(write_col));
+#endif
+#pragma unroll
+    for (int r = 0; r < RPG; ++r) base[r * layout.stride + write_col] = s[r];
+}
+
 template<bool Fuse = false>
 inline bool gdn_rolling_env() {
     const char* e = std::getenv(Fuse ? "STRATA_GDN_FUSE_HISTORY" : "STRATA_GDN_ROLLING_COMMIT");
@@ -427,7 +467,7 @@ __device__ __forceinline__ void gdn_q8_1_store(GdnQ81* __restrict__ xq, size_t i
     if ((idx & 31) == 0) xq[idx >> 5].ds = q8_1_ds(d, sum);   // #606: clamped (the QFUSE path bypassed the finite helper)
 }
 
-template <bool ALL_OUT, bool Q>
+template <bool ALL_OUT, bool Q, bool Record = false>
 __global__ void STRATA_GDN_STEP_LB gdn_step_norm_multi_kernel(float* __restrict__ state,
                                                                      const float* __restrict__ hbuf, int C,
                                                                      const float* __restrict__ gate,
@@ -436,7 +476,8 @@ __global__ void STRATA_GDN_STEP_LB gdn_step_norm_multi_kernel(float* __restrict_
                                                                      const float* __restrict__ gamma, float eps,
                                                                      float* __restrict__ y, int h_k, int h_v, int T,
                                                                      const int32_t* __restrict__ n_keep, int t_out_begin,
-                                                                     GdnQ81* __restrict__ xq, GdnGroups grp = {}) {
+                                                                     GdnQ81* __restrict__ xq, GdnGroups grp = {},
+                                                                     float* __restrict__ commit_log = nullptr) {
     if (grp.n > 0) {   // group blockIdx.y - its slot's state and its rows of the window's buffers
         const int gi = blockIdx.y, f = grp.first[gi];
         state = grp.state[gi];
@@ -499,6 +540,12 @@ __global__ void STRATA_GDN_STEP_LB gdn_step_norm_multi_kernel(float* __restrict_
         gdn_lds_barrier();
         const float kv_col = red_kv[0][col] + red_kv[1][col] + red_kv[2][col] + red_kv[3][col];
         const float delta = (__ldg(ht + 2 * qk + out_col_off) - g * kv_col) * __ldg(beta_h);
+        if constexpr (Record) {
+            if (need_out && rg == 0) {
+                commit_log[gdn_commit_log::delta_word(t, h_v, head, col)] = delta;
+                if (col == 0) commit_log[gdn_commit_log::decay_word(t, h_v, head)] = g;
+            }
+        }
         if (!need_out) {
 #pragma unroll
             for (int r = 0; r < RPG; ++r) s[r] = fmaf(g, s[r], sk[cur][rg * RPG + r] * delta);
@@ -553,13 +600,14 @@ __global__ void STRATA_GDN_STEP_LB gdn_step_norm_multi_kernel(float* __restrict_
 // norm kernel below has the old kernel's code shape (S x RG threads, rg 0 holding oc), which makes it bitwise equal -
 // the 128-thread version differed from the old kernel by 1 ulp in ~7% of the outputs.
 constexpr int GS_COLS = 32;
+template <bool Record>
 __global__ void __launch_bounds__(GS_COLS * RG, 2) gdn_step_split_kernel(float* __restrict__ state,
                                                                       const float* __restrict__ hbuf, int C,
                                                                       const float* __restrict__ gate,
                                                                       const float* __restrict__ beta,
                                                                       float* __restrict__ y, int h_k, int h_v, int T,
                                                                       const int32_t* __restrict__ n_keep,
-                                                                      int t_out_begin) {
+                                                                      int t_out_begin, float* __restrict__ commit_log = nullptr) {
     const int head = blockIdx.x;
     const int c0 = blockIdx.y * GS_COLS;
     const int lc = threadIdx.x;                 // local column
@@ -616,6 +664,12 @@ __global__ void __launch_bounds__(GS_COLS * RG, 2) gdn_step_split_kernel(float* 
         gdn_lds_barrier();
         const float kv_col = red_kv[buf][0][lc] + red_kv[buf][1][lc] + red_kv[buf][2][lc] + red_kv[buf][3][lc];
         const float delta = (val - g * kv_col) * b;
+        if constexpr (Record) {
+            if (t >= t_out_begin && rg == 0) {
+                commit_log[gdn_commit_log::delta_word(t, h_v, head, col)] = delta;
+                if (col == 0) commit_log[gdn_commit_log::decay_word(t, h_v, head)] = g;
+            }
+        }
         if (t < t_out_begin) {
 #pragma unroll
             for (int r = 0; r < RPG; ++r)
@@ -898,7 +952,12 @@ void gdn_conv_commit(float* history, const float* qkv, int channels, const int32
 
 bool gdn_commit_layers(float* state, int64_t state_stride, int64_t conv_off, const float* qkv, int64_t qkv_stride,
                        const float* h, int64_t h_stride, const float* gate, const float* beta, int64_t gb_stride,
-                       int conv_channels, int h_k, int h_v, int n_max, int n_layers, const int32_t* n_keep, void* stream) {
+                       int conv_channels, int h_k, int h_v, int n_max, int n_layers, const int32_t* n_keep, void* stream,
+                       const float* commit_log, bool* used_log) {
+    if (used_log) *used_log = false;
+#if !defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)
+    (void) commit_log;
+#endif
     // the per-layer commit's kernel choice (gdn_step_norm_multi below): only its state-only kernel is batched here.
     // On RDNA3/4 HIP, rolling commit already supersedes gdn_state_replay_kernel, so allow batched all-layer commit
     // (including fused conv-history) even when STRATA_GDN_SPLIT=1 is active.
@@ -918,6 +977,19 @@ bool gdn_commit_layers(float* state, int64_t state_stride, int64_t conv_off, con
     if (rolling && gdn_rolling_env<true>() &&
         gdn_rolling::can_fuse(state, state_stride, conv_off, qkv, qkv_stride, h, h_stride, gate, beta, gb_stride,
                               conv_channels, h_k, h_v, n_max, n_layers, n_keep)) {
+        const int64_t words = n_max * int64_t(gdn_commit_log::stride(h_v));
+        const auto span = gdn_rolling::span(commit_log, n_layers, words, words);
+        if (span.separate(gdn_rolling::span(state, n_layers, state_stride, conv_off + 3LL * conv_channels)) &&
+            span.separate(gdn_rolling::span(qkv, n_layers, qkv_stride, int64_t(n_max) * conv_channels)) &&
+            span.separate(gdn_rolling::span(h, n_layers, h_stride, int64_t(n_max) * conv_channels)) &&
+            span.separate(gdn_rolling::span(n_keep, 1, 1, 1))) {
+            gdn_recorded_commit_kernel<<<dim3((unsigned) h_v, 4u, (unsigned) n_layers), dim3(32, RG), 0, st>>>(
+                state, state_stride, conv_off, qkv, qkv_stride, h, h_stride, conv_channels, commit_log,
+                h_k, h_v, n_keep, n_max);
+            check("gdn_recorded_commit");
+            if (used_log) *used_log = true;
+            return true;
+        }
         gdn_fused_commit_kernel<<<dim3((unsigned) h_v, 4u, (unsigned) n_layers), dim3(32, RG), 0, st>>>(
             state, state_stride, conv_off, qkv, qkv_stride, h, h_stride, conv_channels, gate, beta, gb_stride,
             h_k, h_v, n_keep, n_max);
@@ -991,7 +1063,7 @@ void gdn_step_norm_groups(const GdnGroups& groups, const float* h, int conv_chan
 
 void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const float* gate, const float* beta,
                          const float* z, const float* gamma, float eps, float* y, int h_k, int h_v, int n_tok,
-                         const int32_t* n_keep, void* stream, int t_out_begin, void* xq_out) {
+                         const int32_t* n_keep, void* stream, int t_out_begin, void* xq_out, float* commit_log) {
     GdnQ81* const xq = static_cast<GdnQ81*>(xq_out);   // S26: non-null = also the outputs' q8_1 (STRATA_QFUSE)
     // n_tok: up to kVerifyLongT (a long window's second token group replays the state from its first token); the
     // default kernels loop over the tokens, the STRATA_GDN_SPLIT ones hold kVerifyMaxT per thread
@@ -1024,8 +1096,14 @@ void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const 
                 gdn_state_replay_kernel<kVerifyNarrowT><<<grid, block, 0, (cudaStream_t) stream>>>(
                     state, h, conv_channels, gate, beta, h_k, h_v, n_tok, n_keep);
         } else {
-            gdn_step_split_kernel<<<grid, block, 0, (cudaStream_t) stream>>>(
-                state, h, conv_channels, gate, beta, y, h_k, h_v, n_tok, n_keep, t_out_begin);
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+            if (commit_log && !n_keep)
+                gdn_step_split_kernel<true><<<grid, block, 0, (cudaStream_t) stream>>>(
+                    state, h, conv_channels, gate, beta, y, h_k, h_v, n_tok, nullptr, t_out_begin, commit_log);
+            else
+#endif
+                gdn_step_split_kernel<false><<<grid, block, 0, (cudaStream_t) stream>>>(
+                    state, h, conv_channels, gate, beta, y, h_k, h_v, n_tok, n_keep, t_out_begin);
             const dim3 ng((unsigned) h_v, (unsigned) (n_tok - t_out_begin));
             const bool gdn_verify_rdna3 = gdn_verify_rdna3_env();
             if (gdn_verify_rdna3) {
@@ -1050,6 +1128,24 @@ void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const 
     }
     const dim3 g1((unsigned) h_v), b1(S, RG);
     const bool all_out = n_keep == nullptr && t_out_begin <= 0;
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+    if (commit_log && !n_keep) {
+        // The generic producer must cover T=1 and a final split group
+        // of one row too; its factors always index the entire window.
+        if (xq && all_out) gdn_step_norm_multi_kernel<true, true, true><<<g1, b1, 0, (cudaStream_t) stream>>>(
+            state, h, conv_channels, gate, beta, z, gamma, eps, y, h_k, h_v, n_tok, nullptr, 0, xq, {}, commit_log);
+        else if (all_out) gdn_step_norm_multi_kernel<true, false, true><<<g1, b1, 0, (cudaStream_t) stream>>>(
+            state, h, conv_channels, gate, beta, z, gamma, eps, y, h_k, h_v, n_tok, nullptr, 0, nullptr, {}, commit_log);
+        else if (xq) gdn_step_norm_multi_kernel<false, true, true><<<g1, b1, 0, (cudaStream_t) stream>>>(
+            state, h, conv_channels, gate, beta, z, gamma, eps, y, h_k, h_v, n_tok, nullptr, t_out_begin, xq, {}, commit_log);
+        else gdn_step_norm_multi_kernel<false, false, true><<<g1, b1, 0, (cudaStream_t) stream>>>(
+            state, h, conv_channels, gate, beta, z, gamma, eps, y, h_k, h_v, n_tok, nullptr, t_out_begin, nullptr, {}, commit_log);
+        check("gdn_step_norm_multi (commit log)");
+        return;
+    }
+#else
+    (void) commit_log;
+#endif
     if (xq && t_out_begin < n_tok) {
         if (all_out) gdn_step_norm_multi_kernel<true, true><<<g1, b1, 0, (cudaStream_t) stream>>>(
             state, h, conv_channels, gate, beta, z, gamma, eps, y, h_k, h_v, n_tok, nullptr, 0, xq);

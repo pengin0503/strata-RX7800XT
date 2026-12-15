@@ -93,6 +93,14 @@ int main() {
     CHECK(load(index, packed, packed.size()));
     std::printf("small tensors: %zu pinned bytes, %zu uploads\n", pinned, copies);
     CHECK(arena == reversed && pinned == 512 && copies == 5 && queue.empty());
+    // Contiguous source and destination Copy runs share one positional read.
+    const Bytes contiguous{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
+    const std::string grouped =
+        "g0 0 0 0 4 0 4 1 1 0 0 0 0 0 0 0 0 0 0\n"
+        "g1 0 0 4 4 4 4 1 1 0 0 0 0 0 0 0 0 0 0\n"
+        "g2 0 0 8 4 8 4 1 1 0 0 0 0 0 0 0 0 0 0\n";
+    CHECK(load(grouped, contiguous, contiguous.size()));
+    CHECK(arena == contiguous && copies == 1);
     fail_record = true;
     CHECK(!load(mixed, src, expected.size()) && copies == 1 && queue.empty());
     fail_record = false;

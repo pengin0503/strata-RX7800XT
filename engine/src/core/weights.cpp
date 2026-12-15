@@ -726,7 +726,23 @@ bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t a
     // boundaries. No CPU repack, extra pinned memory or writes to arena padding.
     uint64_t batch_off = 0, batch_bytes = 0;
     const IndexRow* batch_first = nullptr;
+    // Consecutive Copy chunks whose source and staging destinations are contiguous
+    // are read with one positional read instead of one seek/read pair per chunk.
+    bool pending_copy = false;
+    uint64_t pending_src = 0, pending_bytes = 0;
+    uint8_t* pending_dst = nullptr;
+    std::string pending_name;
+    auto flush_pending = [&]() -> bool {
+        if (!pending_copy) return true;
+        pending_copy = false;
+        if (!read_at(cur.f, pending_src, pending_dst, (size_t) pending_bytes, err, pending_name.c_str())) {
+            (void) upload_stream.sync();
+            return false;
+        }
+        return true;
+    };
     auto flush = [&]() {
+        if (!flush_pending()) return false;
         if (!batch_bytes) return true;
         const double u0 = now_ms();
         if (cudaMemcpyAsync(dst_base + batch_off, stage + cur_slot * stride, (size_t) batch_bytes,
@@ -836,9 +852,25 @@ bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t a
                     err = r.name + ": source read offset overflow";
                     return false;
                 }
-                if (!read_at(cur.f, read_off2, sin, (size_t) n, err, r.name.c_str())) {
-                    (void) upload_stream.sync();
-                    return false;
+                if (s.conv == Conv::Copy) {
+                    const uintptr_t dst_end = reinterpret_cast<uintptr_t>(pending_dst) + pending_bytes;
+                    if (pending_copy && read_off2 >= pending_src && read_off2 - pending_src == pending_bytes &&
+                        reinterpret_cast<uintptr_t>(sout) == dst_end && pending_bytes + n <= stride) {
+                        pending_bytes += n;
+                    } else {
+                        if (!flush_pending()) return false;
+                        pending_copy = true;
+                        pending_src = read_off2;
+                        pending_bytes = n;
+                        pending_dst = sout;
+                        pending_name = r.name;
+                    }
+                } else {
+                    if (!flush_pending()) return false;
+                    if (!read_at(cur.f, read_off2, sin, (size_t) n, err, r.name.c_str())) {
+                        (void) upload_stream.sync();
+                        return false;
+                    }
                 }
                 const uint8_t* src = sin;
 

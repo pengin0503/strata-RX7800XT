@@ -52,6 +52,12 @@ namespace strata::kernels {
 bool rdna_q6k_mmvq(const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream);
 bool rdna_kq_mmvq(int type, const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream);
 bool rdna_q80_wmma_mmvq(const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream);
+bool rdna_shelf_mmvq_opt_enabled();
+bool rdna_mmvq_fused_launch(int type,
+                            const void* w0, float* y0, int n_out0,
+                            const void* w1, float* y1, int n_out1,
+                            const void* w2, float* y2, int n_out2,
+                            const void* xq, int n_in, int ncols, void* stream);
 
 #include "native_mmvq_quant_single.cuh"
 #include "native_mmvq_multi.cuh"
@@ -480,15 +486,94 @@ __global__ void q8_wave32_kernel(const Q80Block* __restrict__ w, const Q81Block*
             for (int i = 0; i < R; ++i)
                 if (row0 + i < n_out) y[std::size_t(j) * n_out + row0 + i] = out[j][i];
 }
-template <int BPR, int R>
+
+// Shelf VGPR-bounded streaming variant of q8_wave32_kernel (<= 60 VGPR -> 16 waves/SIMD on gfx1101):
+// Avoids pre-loading v[R][4][NIT][2] + d[R][4][NIT] (which exceeds 96 VGPR at BPR=128 R=2 and BPR=192)
+// while preserving the exact vw -> it accumulation order for bitwise parity.
+template <int BPR, int NC, int R>
+STRATA_Q8_WAVE32_BOUNDS
+__global__ void q8_wave32_stream_kernel(const Q80Block* __restrict__ w, const Q81Block* __restrict__ x, float* __restrict__ y, int n_out) {
+    constexpr int NIT = (BPR + 31) / 32;
+    const int lane = int(threadIdx.x) & 31;
+    const int row0 = (int(blockIdx.x) * (int(blockDim.x) >> 5) + (int(threadIdx.x) >> 5)) * R;
+    if (row0 >= n_out) return;
+    const int kqs = 2 * (lane & 3);
+    float s_acc[NC][R];
+#pragma unroll
+    for (int j = 0; j < NC; ++j)
+#pragma unroll
+        for (int i = 0; i < R; ++i) s_acc[j][i] = 0.0f;
+#pragma unroll 1
+    for (int vw = 0; vw < 4; ++vw) {
+        float t_acc[NC][R];
+#pragma unroll
+        for (int j = 0; j < NC; ++j)
+#pragma unroll
+            for (int i = 0; i < R; ++i) t_acc[j][i] = 0.0f;
+#pragma unroll 1
+        for (int it = 0; it < NIT; ++it) {
+            const int kbx = 8 * vw + (lane >> 2) + 32 * it;
+            if (kbx < BPR) {
+                int v0[R], v1[R];
+                float dw[R];
+#pragma unroll
+                for (int i = 0; i < R; ++i) {
+                    if (row0 + i < n_out) {
+                        const Q80Block* b = w + std::size_t(row0 + i) * BPR + kbx;
+                        const uint64_t v64 = load_u64_b2(b->qs, kqs);
+                        v0[i] = static_cast<int>(static_cast<uint32_t>(v64));
+                        v1[i] = static_cast<int>(static_cast<uint32_t>(v64 >> 32));
+                        dw[i] = __half2float(b->d);
+                    }
+                }
+#pragma unroll
+                for (int j = 0; j < NC; ++j) {
+                    const Q81Block* xb = x + std::size_t(j) * BPR + kbx;
+                    const uint64_t u64 = load_u64_b2(xb->qs, kqs);
+                    const int u0 = static_cast<int>(static_cast<uint32_t>(u64));
+                    const int u1 = static_cast<int>(static_cast<uint32_t>(u64 >> 32));
+                    const float d1 = __low2float(xb->ds);
+#pragma unroll
+                    for (int i = 0; i < R; ++i) {
+                        int sumi = mmvq_dp4a(v0[i], u0, 0);
+                        sumi = mmvq_dp4a(v1[i], u1, sumi);
+                        t_acc[j][i] = fmaf(dw[i] * d1, float(sumi), t_acc[j][i]);
+                    }
+                }
+            }
+        }
+#pragma unroll
+        for (int j = 0; j < NC; ++j)
+#pragma unroll
+            for (int i = 0; i < R; ++i) s_acc[j][i] = (vw == 0) ? t_acc[j][i] : (s_acc[j][i] + t_acc[j][i]);
+    }
+#pragma unroll
+    for (int j = 0; j < NC; ++j)
+#pragma unroll
+        for (int i = 0; i < R; ++i) {
+            const float sum = warp_sum(s_acc[j][i]);
+            if (lane == 0 && row0 + i < n_out) y[std::size_t(j) * n_out + row0 + i] = sum;
+        }
+}
+
+template <int BPR, int R, bool STREAM = false>
 void q8_wave_launch(const Q80Block* w, const Q81Block* x, float* y, int n_out, int ncols, cudaStream_t s) {
     constexpr int NW = 4;
     const unsigned blocks = unsigned((n_out + NW * R - 1) / (NW * R));
-    switch (ncols) {
-        case 1: q8_wave32_kernel<BPR, 1, R><<<blocks, 32 * NW, 0, s>>>(w, x, y, n_out); break;
-        case 2: q8_wave32_kernel<BPR, 2, R><<<blocks, 32 * NW, 0, s>>>(w, x, y, n_out); break;
-        case 3: q8_wave32_kernel<BPR, 3, R><<<blocks, 32 * NW, 0, s>>>(w, x, y, n_out); break;
-        default: q8_wave32_kernel<BPR, 4, R><<<blocks, 32 * NW, 0, s>>>(w, x, y, n_out); break;
+    if constexpr (STREAM) {
+        switch (ncols) {
+            case 1: q8_wave32_stream_kernel<BPR, 1, R><<<blocks, 32 * NW, 0, s>>>(w, x, y, n_out); break;
+            case 2: q8_wave32_stream_kernel<BPR, 2, R><<<blocks, 32 * NW, 0, s>>>(w, x, y, n_out); break;
+            case 3: q8_wave32_stream_kernel<BPR, 3, R><<<blocks, 32 * NW, 0, s>>>(w, x, y, n_out); break;
+            default: q8_wave32_stream_kernel<BPR, 4, R><<<blocks, 32 * NW, 0, s>>>(w, x, y, n_out); break;
+        }
+    } else {
+        switch (ncols) {
+            case 1: q8_wave32_kernel<BPR, 1, R><<<blocks, 32 * NW, 0, s>>>(w, x, y, n_out); break;
+            case 2: q8_wave32_kernel<BPR, 2, R><<<blocks, 32 * NW, 0, s>>>(w, x, y, n_out); break;
+            case 3: q8_wave32_kernel<BPR, 3, R><<<blocks, 32 * NW, 0, s>>>(w, x, y, n_out); break;
+            default: q8_wave32_kernel<BPR, 4, R><<<blocks, 32 * NW, 0, s>>>(w, x, y, n_out); break;
+        }
     }
 }
 }  // namespace
@@ -506,12 +591,22 @@ bool native_q8_0_wave_mmvq(const void* weights, const void* x_q8_1, float* y, in
     const auto* w = static_cast<const Q80Block*>(weights);
     const auto* x = static_cast<const Q81Block*>(x_q8_1);
     const auto s = static_cast<cudaStream_t>(stream);
+    const bool shelf_opt = (dev_class() == 4) && mmvq_env_flag("STRATA_SHELF_MMVQ_OPT", true);
     switch (n_in / 32) {
         case 16: q8_wave_launch<16, 2>(w, x, y, n_out, ncols, s); break;
-        case 64: q8_wave_launch<64, 1>(w, x, y, n_out, ncols, s); break;
+        case 64:
+            if (shelf_opt && ncols >= 2) q8_wave_launch<64, 2, true>(w, x, y, n_out, ncols, s);
+            else q8_wave_launch<64, 1>(w, x, y, n_out, ncols, s);
+            break;
         case 80: q8_wave_launch<80, 1>(w, x, y, n_out, ncols, s); break;
-        case 128: if (ncols == 1) q8_wave_launch<128, 1>(w, x, y, n_out, ncols, s); else q8_wave_launch<128, 2>(w, x, y, n_out, ncols, s); break;
-        case 192: q8_wave_launch<192, 1>(w, x, y, n_out, ncols, s); break;
+        case 128:
+            if (shelf_opt) { if (ncols == 1) q8_wave_launch<128, 1, true>(w, x, y, n_out, ncols, s); else q8_wave_launch<128, 2, true>(w, x, y, n_out, ncols, s); }
+            else { if (ncols == 1) q8_wave_launch<128, 1>(w, x, y, n_out, ncols, s); else q8_wave_launch<128, 2>(w, x, y, n_out, ncols, s); }
+            break;
+        case 192:
+            if (shelf_opt) q8_wave_launch<192, 1, true>(w, x, y, n_out, ncols, s);
+            else q8_wave_launch<192, 1>(w, x, y, n_out, ncols, s);
+            break;
         default: return false;
     }
     launch_check();

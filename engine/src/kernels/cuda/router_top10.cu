@@ -54,6 +54,7 @@ struct RouterEnvConfig {
     int dec_k1 = 0;
     int dec_k2 = 0;
     bool hip_router_old = false;
+    bool shelf_moe_opt = false;
 };
 
 RouterEnvConfig load_router_env_config() noexcept {
@@ -66,6 +67,12 @@ RouterEnvConfig load_router_env_config() noexcept {
     if (const char* v_k1 = std::getenv("STRATA_MOE_DECOUPLED_K1")) cfg.dec_k1 = static_cast<int>(std::strtol(v_k1, nullptr, 10));
     if (const char* v_k2 = std::getenv("STRATA_MOE_DECOUPLED_K2")) cfg.dec_k2 = static_cast<int>(std::strtol(v_k2, nullptr, 10));
     cfg.hip_router_old = (std::getenv("STRATA_HIP_ROUTER_OLD") != nullptr);
+    const char* s_opt = std::getenv("STRATA_SHELF_MOE_OPT");
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
+    cfg.shelf_moe_opt = (s_opt == nullptr) ? true : (s_opt[0] != '0');
+#else
+    cfg.shelf_moe_opt = (s_opt != nullptr && s_opt[0] != '0');
+#endif
     uint32_t expected = 0u;
     if (s_state.compare_exchange_strong(expected, 1u, std::memory_order_acq_rel)) {
         s_cfg = cfg;
@@ -423,6 +430,120 @@ router_top10_w32_256_kernel(const float* __restrict__ logits, int n_tokens, int 
     }
 }
 
+// Lane 14 (Shelf Issue #30 port): pure-FP32 Wave32 dual-accumulator (lo/hi) 256-expert router.
+// Eliminates RDNA3 gfx1101's 1/32-rate FP64 exp() bottleneck and packs 8 tokens/CTA when n_tokens > 16.
+// Preserves lowest-expert-ID tie-breaking and 2^-14 renormalization floor.
+template <bool VEC4, int RowsPerCta>
+__global__ void __launch_bounds__(32 * RowsPerCta, RowsPerCta == 1 ? 8 : 2)
+router_top10_shelf_w32_256_kernel(const float* __restrict__ logits, int n_tokens, int n_expert, int k,
+                                  int* __restrict__ ids, float* __restrict__ weights) {
+    constexpr int PER = 8;
+    const int lane = int(threadIdx.x) & 31;
+    const int local_row = (RowsPerCta == 1) ? 0 : (int(threadIdx.x) >> 5);
+    const int t = int(blockIdx.x) * RowsPerCta + local_row;
+    if (t >= n_tokens) return;
+    const float* l = logits + static_cast<size_t>(t) * static_cast<size_t>(n_expert);
+
+    float lv[PER];
+    float mx = -INFINITY;
+    if constexpr (VEC4) {
+        const float4* l4 = reinterpret_cast<const float4*>(l);
+        const int n4 = n_expert >> 2;
+        if (lane < n4) {
+            const float4 v0 = __ldg(l4 + lane);
+            lv[0] = v0.x; lv[1] = v0.y; lv[2] = v0.z; lv[3] = v0.w;
+            if (isfinite(v0.x)) mx = fmaxf(mx, v0.x);
+            if (isfinite(v0.y)) mx = fmaxf(mx, v0.y);
+            if (isfinite(v0.z)) mx = fmaxf(mx, v0.z);
+            if (isfinite(v0.w)) mx = fmaxf(mx, v0.w);
+        } else {
+            lv[0] = lv[1] = lv[2] = lv[3] = -INFINITY;
+        }
+        if (lane + 32 < n4) {
+            const float4 v1 = __ldg(l4 + lane + 32);
+            lv[4] = v1.x; lv[5] = v1.y; lv[6] = v1.z; lv[7] = v1.w;
+            if (isfinite(v1.x)) mx = fmaxf(mx, v1.x);
+            if (isfinite(v1.y)) mx = fmaxf(mx, v1.y);
+            if (isfinite(v1.z)) mx = fmaxf(mx, v1.z);
+            if (isfinite(v1.w)) mx = fmaxf(mx, v1.w);
+        } else {
+            lv[4] = lv[5] = lv[6] = lv[7] = -INFINITY;
+        }
+    } else {
+#pragma unroll
+        for (int j = 0; j < PER; ++j) {
+            const int e = lane + 32 * j;
+            if (e < n_expert) {
+                const float v = __ldg(l + e);
+                lv[j] = v;
+                if (isfinite(v)) mx = fmaxf(mx, v);
+            } else {
+                lv[j] = -INFINITY;
+            }
+        }
+    }
+    mx = warp_max_f(mx);
+    const bool finite_mx = isfinite(mx);
+
+    auto expert_id = [lane](int j) -> int {
+        if constexpr (VEC4) return ((j >> 2) << 7) + (lane << 2) + (j & 3);
+        else return lane + 32 * j;
+    };
+
+    // Shelf dual-accumulator FP32 softmax sum (lo/hi).
+    float lo_sum = 0.0f, hi_sum = 0.0f;
+    unsigned live = 0u;
+#pragma unroll
+    for (int j = 0; j < PER; j += 2) {
+        const int e0 = expert_id(j), e1 = expert_id(j + 1);
+        const float p0 = (e0 < n_expert && finite_mx && isfinite(lv[j])) ? expf(lv[j] - mx) : 0.0f;
+        const float p1 = (e1 < n_expert && finite_mx && isfinite(lv[j + 1])) ? expf(lv[j + 1] - mx) : 0.0f;
+        lv[j] = p0;
+        lv[j + 1] = p1;
+        lo_sum += p0;
+        hi_sum += p1;
+        if (e0 < n_expert) live |= (1u << j);
+        if (e1 < n_expert) live |= (1u << (j + 1));
+    }
+    const float total = strata::core::wave32_reduce_sum_f32(lo_sum + hi_sum);
+    const float inv = (total > 0.0f && isfinite(total)) ? (1.0f / total) : 0.0f;
+#pragma unroll
+    for (int j = 0; j < PER; ++j) {
+        lv[j] = ((live >> j) & 1u) ? (lv[j] * inv) : -INFINITY;
+    }
+
+    float my_w = 0.0f;
+    int my_id = 0;
+    float sel_sum = 0.0f;
+    for (int i = 0; i < k; ++i) {
+        float bv = -INFINITY;
+        int bi = n_expert;
+#pragma unroll
+        for (int j = 0; j < PER; ++j) {
+            const int e = expert_id(j);
+            if (((live >> j) & 1u) && (lv[j] > bv || (lv[j] == bv && e < bi))) {
+                bv = lv[j];
+                bi = e;
+            }
+        }
+        warp_argmax_xor(bv, bi);
+        if (bi >= n_expert) break;
+        if constexpr (VEC4) {
+            if (((bi & 127) >> 2) == lane) { live &= ~(1u << (((bi >> 7) << 2) | (bi & 3))); sel_sum += bv; }
+        } else {
+            if ((bi & 31) == lane) { live &= ~(1u << (bi >> 5)); sel_sum += bv; }
+        }
+        if (lane == i) { my_w = bv; my_id = bi; }
+    }
+    const float denom = fmaxf(strata::core::wave32_reduce_sum_f32(sel_sum), static_cast<float>(kRouterRenormFloor));
+    const float inv_denom = 1.0f / denom;
+    if (lane < k) {
+        ids[static_cast<size_t>(t) * static_cast<size_t>(k) + lane] = my_id;
+        const float w = my_w * inv_denom;
+        weights[static_cast<size_t>(t) * static_cast<size_t>(k) + lane] = isfinite(w) ? w : 0.0f;
+    }
+}
+
 // Bit-identical router without serial bottlenecks on Wave32 (gfx1101).
 // Uses a certified FP64 bracket for `inv = (float)(1.0 / sum)` (falling back to the serial sum on borderline or
 // non-finite rows), Wave32 register butterfly argmax on wave 0, and register-order renormalization.
@@ -648,12 +769,31 @@ void launch_generic(const float* logits, int n_tokens, int n_expert, int k, int*
     if (mode == 1) {
         if (n_expert <= 256) {
             const bool vec4_ok = ((n_expert & 3) == 0) && ((reinterpret_cast<uintptr_t>(logits) & 15u) == 0u);
-            if (vec4_ok) {
-                router_top10_w32_256_kernel<true><<<(unsigned) n_tokens, 32, 0, (cudaStream_t) stream>>>(
-                    logits, n_tokens, n_expert, k, ids, weights);
+            const bool shelf_opt = load_router_env_config().shelf_moe_opt;
+            if (shelf_opt) {
+                if (n_tokens > 16) {
+                    const unsigned grid = static_cast<unsigned>((n_tokens + 7) / 8);
+                    if (vec4_ok)
+                        router_top10_shelf_w32_256_kernel<true, 8><<<grid, 256, 0, (cudaStream_t) stream>>>(
+                            logits, n_tokens, n_expert, k, ids, weights);
+                    else
+                        router_top10_shelf_w32_256_kernel<false, 8><<<grid, 256, 0, (cudaStream_t) stream>>>(
+                            logits, n_tokens, n_expert, k, ids, weights);
+                } else if (vec4_ok) {
+                    router_top10_shelf_w32_256_kernel<true, 1><<<(unsigned) n_tokens, 32, 0, (cudaStream_t) stream>>>(
+                        logits, n_tokens, n_expert, k, ids, weights);
+                } else {
+                    router_top10_shelf_w32_256_kernel<false, 1><<<(unsigned) n_tokens, 32, 0, (cudaStream_t) stream>>>(
+                        logits, n_tokens, n_expert, k, ids, weights);
+                }
             } else {
-                router_top10_w32_256_kernel<false><<<(unsigned) n_tokens, 32, 0, (cudaStream_t) stream>>>(
-                    logits, n_tokens, n_expert, k, ids, weights);
+                if (vec4_ok) {
+                    router_top10_w32_256_kernel<true><<<(unsigned) n_tokens, 32, 0, (cudaStream_t) stream>>>(
+                        logits, n_tokens, n_expert, k, ids, weights);
+                } else {
+                    router_top10_w32_256_kernel<false><<<(unsigned) n_tokens, 32, 0, (cudaStream_t) stream>>>(
+                        logits, n_tokens, n_expert, k, ids, weights);
+                }
             }
             return;
         }

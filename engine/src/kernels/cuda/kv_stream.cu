@@ -216,15 +216,15 @@ __device__ __forceinline__ void resolve_body(KvStreamMap m, const int32_t* __res
         }
         const int raw_width = steps[q * kStepCount + kStepWidth];
         const int width = raw_width < 0 ? 0 : (raw_width > cap ? cap : raw_width);
-        const int32_t* qi = ids + (long long) q * cap;
+        const int32_t* qi = ids ? (ids + (long long) q * cap) : nullptr;
         const bool ps4 = (page_size == 4);
         for (int i = threadIdx.x; i < width; i += RT) {
-            const int cell = qi[i];
+            const int cell = qi ? qi[i] : i;
             if (cell < 0) continue;
             const int b = ps4 ? (cell >> 2) : (cell / page_size);
             if (b >= m.n_blocks) continue;
             if (i > 0) {
-                const int prev = qi[i - 1];
+                const int prev = qi ? qi[i - 1] : (i - 1);
                 if (prev >= 0 && (ps4 ? (prev >> 2) : (prev / page_size)) == b) continue;   // ids are ascending: one lookup per block
             }
             ++lookups;
@@ -345,7 +345,7 @@ __global__ void STRATA_KVS_LB(RT, 1) resolve_groups_kernel(KvResolveMapGroups mg
     const KvStreamMap m = mg.map[g];
     const int first = mg.first[g];
     const int n_q = mg.ntok[g];
-    resolve_body<Hot>(m, ids + (long long) first * cap, steps + (long long) first * kStepCount, n_q, cap, page_size);
+    resolve_body<Hot>(m, ids ? (ids + (long long) first * cap) : nullptr, steps + (long long) first * kStepCount, n_q, cap, page_size);
 }
 
 // Bit-exact lookup table matching kv_q4_expand(0..15) in kv_cold_q4.hpp (eliminates branch + /7 per nibble).

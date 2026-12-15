@@ -16,6 +16,7 @@
 #include "strata/core/geometry.hpp"
 #include "strata/core/hip_wave32_primitives.cuh"
 #include "strata/kernels/dp4a.hpp"
+#include "strata/kernels/gfx_arch.hpp"
 #include "strata/kernels/f16_bits.hpp"
 
 #include "strata/kernels/quantize_act.hpp"
@@ -95,6 +96,27 @@ bool old_kernels() {
     if (s >= 0) return s != 0;
     const char* e = std::getenv("STRATA_OLD_GROUPED");
     return e != nullptr && e[0] == '1';
+}
+
+bool s2_shelf_opt_on() {
+#if defined(__HIP_PLATFORM_AMD__)
+    static std::atomic<int> cached{-1};  // -1 unknown, 0 off, 1 on
+    int v = cached.load(std::memory_order_acquire);
+    if (v >= 0) return v != 0;
+    const char* e = std::getenv("STRATA_SHELF_MMVQ_OPT");
+    if (e != nullptr && e[0] != '\0') {
+        v = (e[0] == '0' || e[0] == 'f' || e[0] == 'F') ? 0 : 1;
+    } else {
+        int dev = 0;
+        cudaDeviceProp p{};
+        v = (cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&p, dev) == cudaSuccess &&
+             strata::kernels::gfx_arch_is(p.gcnArchName, "gfx1101") && p.warpSize == 32) ? 1 : 0;
+    }
+    cached.store(v, std::memory_order_release);
+    return v != 0;
+#else
+    return false;
+#endif
 }
 
 long long pair_min_hits() {
@@ -190,6 +212,14 @@ void launch_hit_down(bool fast, const uint8_t* blob_base, const int32_t* slot_in
     const int warps = THREADS / 32;
     if (fast) {
         const long long pairs = cap * (long long) (H / 2);
+        if constexpr (FF / 32 <= 16) {
+            if (s2_shelf_opt_on()) {
+                const int half_warps = THREADS / 16;
+                down_pair_w32_half_kernel<<<(unsigned) ((pairs + half_warps - 1) / half_warps), THREADS, 0, cs>>>(
+                    blob_base, slot_index, dst_index, blob_bytes, h_q8_0, h_scales, out, (int) cap, d_count);
+                return;
+            }
+        }
         down_pair_kernel<<<(unsigned) ((pairs + warps - 1) / warps), THREADS, 0, cs>>>(
             blob_base, slot_index, dst_index, blob_bytes, h_q8_0, h_scales, out, (int) cap, d_count);
     } else {
@@ -241,9 +271,25 @@ void grouped_s2_impl(const unsigned long long* grp_ptr, const int32_t* grp_start
     const GroupedScratchView sv = carve_grouped_scratch(scratch, cap_entries);
     const bool fast = new_grouped(x_q8_0, scratch);
     const bool single_entry = cap_entries <= 16 && !second;
+    const bool shelf_opt = fast && s2_shelf_opt_on();
+    const bool quad_entry = !single_entry && max_group <= 4;
     {
         const dim3 grid((unsigned) (2 * FF / GU_ROWS), (unsigned) cap_groups);
-        if (fast) {
+        if (shelf_opt) {
+            if (single_entry)
+                gu_grouped_t_packed_kernel<0, 1><<<grid, THREADS, 0, cs>>>(grp_ptr, grp_start, n_groups, ent_tok, x_q8_0,
+                                                                           x_scales, sv.gate_up, (int) cap_entries);
+            else if (quad_entry)
+                gu_grouped_t_packed_kernel<0, 4><<<grid, THREADS, 0, cs>>>(grp_ptr, grp_start, n_groups, ent_tok, x_q8_0,
+                                                                           x_scales, sv.gate_up, (int) cap_entries);
+            else
+                gu_grouped_t_packed_kernel<0, GMAX><<<grid, THREADS, 0, cs>>>(grp_ptr, grp_start, n_groups, ent_tok, x_q8_0,
+                                                                              x_scales, sv.gate_up, (int) cap_entries);
+            if constexpr (kWide)
+                if (second)
+                    gu_grouped_t_packed_kernel<GMAX, GMAX><<<grid, THREADS, 0, cs>>>(grp_ptr, grp_start, n_groups, ent_tok, x_q8_0,
+                                                                                     x_scales, sv.gate_up, (int) cap_entries);
+        } else if (fast) {
             if (single_entry)
                 gu_grouped_t_kernel<0, 1><<<grid, THREADS, 0, cs>>>(grp_ptr, grp_start, n_groups, ent_tok, x_q8_0,
                                                                     x_scales, sv.gate_up, (int) cap_entries);
@@ -269,6 +315,25 @@ void grouped_s2_impl(const unsigned long long* grp_ptr, const int32_t* grp_start
     {
         const dim3 grid((unsigned) (H / D_ROWS), (unsigned) cap_groups);
         const float* hs = x_scales != nullptr ? sv.h_scales : nullptr;
+        if constexpr (FF / 32 <= 16) {
+            if (shelf_opt) {
+                if (single_entry)
+                    down_grouped_t_half_kernel<0, 1><<<grid, THREADS, 0, cs>>>(grp_ptr, grp_start, n_groups, ent_dst,
+                                                                               sv.h_q8_0, hs, out);
+                else if (quad_entry)
+                    down_grouped_t_half_kernel<0, 4><<<grid, THREADS, 0, cs>>>(grp_ptr, grp_start, n_groups, ent_dst,
+                                                                               sv.h_q8_0, hs, out);
+                else
+                    down_grouped_t_half_kernel<0, GMAX><<<grid, THREADS, 0, cs>>>(grp_ptr, grp_start, n_groups, ent_dst,
+                                                                                  sv.h_q8_0, hs, out);
+                if constexpr (kWide)
+                    if (second)
+                        down_grouped_t_half_kernel<GMAX, GMAX><<<grid, THREADS, 0, cs>>>(grp_ptr, grp_start, n_groups, ent_dst,
+                                                                                         sv.h_q8_0, hs, out);
+                check("moe_grouped_s2/down", stream);
+                return;
+            }
+        }
         if (fast) {
             if (single_entry)
                 down_grouped_t_kernel<0, 1><<<grid, THREADS, 0, cs>>>(grp_ptr, grp_start, n_groups, ent_dst,

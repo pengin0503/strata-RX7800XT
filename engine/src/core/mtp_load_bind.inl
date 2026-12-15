@@ -370,7 +370,29 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
 #if defined(POSIX_FADV_SEQUENTIAL)
         (void) posix_fadvise(fileno(f), 0, 0, POSIX_FADV_SEQUENTIAL);
 #endif
-        strata::platform::advise_willneed(fileno(f), 0, bytes);
+        uint64_t mtp_advised_end = 0;
+        uint64_t mtp_unconsumed = 0;
+        auto mtp_top_up_willneed = [&]() {
+            if (mtp_advised_end >= bytes) return;
+            const uint64_t granted = strata::platform::advise_willneed_budgeted(
+                fileno(f), mtp_advised_end, bytes - mtp_advised_end);
+            mtp_advised_end += granted;
+            mtp_unconsumed += granted;
+        };
+        auto mtp_consume_willneed = [&](uint64_t n) {
+            const uint64_t rel = std::min<uint64_t>(n, mtp_unconsumed);
+            if (rel > 0) {
+                strata::platform::willneed_consume(rel);
+                mtp_unconsumed -= rel;
+            }
+        };
+        struct MtpWillneedGuard {
+            uint64_t& rem;
+            ~MtpWillneedGuard() {
+                if (rem > 0) { strata::platform::willneed_consume(rem); rem = 0; }
+            }
+        } mtp_willneed_guard{mtp_unconsumed};
+        mtp_top_up_willneed();
 #endif
         // Coalesced double-buffered pinned staging (2 x 16 MiB) overlaps NVMe fread with PCIe H2D DMA on cs_.
         constexpr uint64_t kSlotBytes = 16u << 20;
@@ -390,7 +412,13 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
             std::vector<uint8_t> chunk(32u << 20);
             for (uint64_t off = 0; off < bytes;) {
                 const uint64_t n = std::min<uint64_t>(chunk.size(), bytes - off);
+#if !defined(_WIN32)
+                mtp_top_up_willneed();
+#endif
                 if (std::fread(chunk.data(), 1, (size_t) n, f) != (size_t) n) { err = "mtp: experts.bin is truncated"; return false; }
+#if !defined(_WIN32)
+                mtp_consume_willneed(n);
+#endif
                 if (cudaMemcpyAsync(experts_ + off, chunk.data(), (size_t) n, cudaMemcpyHostToDevice, cs_) != cudaSuccess ||
                     cudaStreamSynchronize(cs_) != cudaSuccess) {
                     (void) cudaGetLastError();
@@ -412,11 +440,17 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
                 }
                 busy[slot] = false;
                 uint8_t* buf = stage.ptr + (size_t) slot * kSlotBytes;
+#if !defined(_WIN32)
+                mtp_top_up_willneed();
+#endif
                 if (std::fread(buf, 1, (size_t) n, f) != (size_t) n) {
                     (void) cudaStreamSynchronize(cs_);
                     err = "mtp: experts.bin is truncated";
                     return false;
                 }
+#if !defined(_WIN32)
+                mtp_consume_willneed(n);
+#endif
                 if (cudaMemcpyAsync(experts_ + off, buf, (size_t) n, cudaMemcpyHostToDevice, cs_) != cudaSuccess ||
                     cudaEventRecord(stage.ev[slot], cs_) != cudaSuccess) {
                     (void) cudaGetLastError();

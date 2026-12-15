@@ -775,6 +775,22 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         scores_ = b.take<float>(T * (uint64_t) max_blocks_); sel_ = b.take<int32_t>(T * (uint64_t) cap_);
         if (select_long_on() && strata::kernels::qsa_topk_multi_scratch_ints(T) > 0)   // STRATA_SELECT_LONG only
             topk_scratch_ = b.take<int32_t>((uint64_t) strata::kernels::qsa_topk_multi_scratch_ints(T));
+        bound_max_groups_ = (max_blocks_ + strata::kernels::kQsaBoundGroupBlocks - 1) /
+                            strata::kernels::kQsaBoundGroupBlocks;
+        bound_prune_ = strata::kernels::qsa_bound_prune_on() && bound_max_groups_ > 24;
+        if (bound_prune_) {
+            const uint64_t gtot = nQ * (uint64_t) bound_max_groups_;
+            bound_min_       = b.take<float>(gtot * ID);
+            bound_max_       = b.take<float>(gtot * ID);
+            bound_valid_     = b.take<uint8_t>(gtot);
+            bound_built_     = b.take<int32_t>(nQ);
+            bound_sig_       = b.take<uint64_t>(nQ);
+            bound_ub_        = b.take<float>(T * (uint64_t) bound_max_groups_);
+            bound_seed_mask_ = b.take<uint8_t>(T * (uint64_t) bound_max_groups_);
+            bound_tau_key_   = b.take<uint32_t>(T);
+            bound_active_    = b.take<int32_t>(T);
+            if (strata::kernels::qsa_bound_stats_on()) bound_stats_ = b.take<unsigned long long>(2);
+        }
         attn_ = b.take<float>(T * NH * HD); attn32_ = b.take<float>(T * NH * HD);
         attn_scratch_ = b.take<float>(T * (uint64_t) attn_scratch_floats_);
         tail_snap_ = b.take<float>(nQ * TS);

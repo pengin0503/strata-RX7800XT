@@ -374,7 +374,20 @@ bool Prefill::carve(size_t T, void* alloc) {
         m.q = b.take<float>(T * kQW, ok); m.idx_raw = b.take<float>(T * kIdxK, ok); m.q_idx = b.take<float>(T * kIdxQW, ok);
         m.attn = b.take<float>(T * ZV, ok); m.attn_h = b.take<uint16_t>(T * (ZV + (pf_pad() ? ZV_PAD : 0)), ok);
         m.sel_ids = b.take<int32_t>(T * (size_t) m.cap, ok);
-        m.sel_scores = b.take<float>((size_t) m.sel_batch * (size_t) m.max_blocks, ok);
+        const uint64_t stream_bytes =
+            (strata::kernels::qsa_stream_select_on() && !strata::kernels::qsa_two_pass_on() &&
+             m.max_blocks >= strata::kernels::qsa_stream_select_min_blocks())
+                ? strata::kernels::qsa_stream_select_scratch_bytes(m.sel_batch, m.cap)
+                : 0ull;
+        if (stream_bytes > 0) {
+            m.sel_stream_scratch = b.take<uint8_t>((size_t) stream_bytes, ok);
+            m.sel_stream_bytes = stream_bytes;
+            m.sel_stream_on = (m.sel_stream_scratch != nullptr);
+            m.sel_scores = nullptr;
+        } else {
+            m.sel_stream_scratch = nullptr; m.sel_stream_bytes = 0; m.sel_stream_on = false;
+            m.sel_scores = b.take<float>((size_t) m.sel_batch * (size_t) m.max_blocks, ok);
+        }
         m.attn_scratch = b.take<float>((size_t) m.attn_batch * strata::kernels::qsa_decode_attn_scratch_floats(m.cap, s), ok);
         Alloc c;
         c.base = base; c.cap = region; c.owned = &m.owned;

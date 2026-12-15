@@ -603,6 +603,7 @@ bool drain_universal_h2d_if_active(std::string& err);
 }  // namespace
 
 void ExpertCache::close() {
+    abort_profile_fill();
     {
         std::string drain_err;
         // The first failed handoff already attempts a copy-stream drain.
@@ -694,6 +695,7 @@ int32_t ExpertCache::admit(int64_t layer, int64_t expert) {
     }
     if (next_free_ < 0 || next_free_ >= live_slots_ || next_free_ > (std::numeric_limits<int32_t>::max)()) return kNotResident;   // full: no eviction, deliberately - see the header
     residency_[at] = (int32_t) next_free_;
+    ++admitted_;
     return (int32_t) next_free_++;
 }
 
@@ -809,6 +811,218 @@ bool ExpertCache::fill_slot_blocking(int32_t slot, const uint8_t* host_blob, std
         return false;
     }
     ++fills_;
+    return true;
+}
+
+bool ExpertCache::profile_fill_pipeline_enabled() noexcept {
+    const char* v = std::getenv("STRATA_PROFILE_FILL_PIPELINE");
+    if (v == nullptr || v[0] == '\0') return false;
+    return std::strcmp(v, "1") == 0 || std::strcmp(v, "true") == 0 ||
+           std::strcmp(v, "TRUE") == 0 || std::strcmp(v, "on") == 0 ||
+           std::strcmp(v, "ON") == 0;
+}
+
+void ExpertCache::publish_slot(int64_t layer, int64_t expert, int32_t slot) {
+    if (layer < 0 || layer >= n_layers_ || expert < 0 || expert >= n_expert_) return;
+    const size_t at = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
+    if (at >= residency_.size()) return;
+    if (residency_[at] == kNotResident) {
+        residency_[at] = slot;
+        ++admitted_;
+    }
+    ++fills_;
+}
+
+int32_t ExpertCache::reserve_slot(int64_t layer, int64_t expert) {
+    if (sealed_ || base_ == nullptr) return kNotResident;
+    if (layer < 0 || layer >= n_layers_ || expert < 0 || expert >= n_expert_) return kNotResident;
+    const size_t at = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
+    if (at >= residency_.size()) return kNotResident;
+    if (residency_[at] != kNotResident) {
+        return (residency_[at] >= 0 && residency_[at] < live_slots_) ? residency_[at] : kNotResident;
+    }
+    for (int b = 0; b < 2; ++b) {
+        if (pipe_in_flight_[b] && pipe_pending_[b].layer == layer && pipe_pending_[b].expert == expert) {
+            return pipe_pending_[b].slot;
+        }
+    }
+    if (per_layer_) {
+        if ((size_t) layer >= layer_next_.size()) return kNotResident;
+        int64_t lo = 0, hi = 0;
+        layer_slot_range(layer, lo, hi);
+        const int64_t effective_hi = std::min(hi, live_slots_);
+        if ((int64_t) layer_next_[(size_t) layer] >= effective_hi) return kNotResident;
+        return layer_next_[(size_t) layer]++;
+    }
+    if (next_free_ < 0 || next_free_ >= live_slots_ || next_free_ > (std::numeric_limits<int32_t>::max)()) return kNotResident;
+    return (int32_t) next_free_++;
+}
+
+void ExpertCache::release_profile_fill_resources(bool sync_stream, bool already_synced) {
+    bool safe_to_free_pinned = already_synced || !pipe_dma_issued_;
+    if (pipe_stream_ != nullptr && sync_stream && pipe_dma_issued_) {
+        if (cudaStreamSynchronize((cudaStream_t) pipe_stream_) == cudaSuccess) {
+            safe_to_free_pinned = true;
+        }
+    }
+    for (int b = 0; b < 2; ++b) {
+        if (pipe_ev_[b] != nullptr) {
+            (void) cudaEventDestroy((cudaEvent_t) pipe_ev_[b]);
+            pipe_ev_[b] = nullptr;
+        }
+        pipe_in_flight_[b] = false;
+        pipe_pending_[b] = {};
+    }
+    if (pipe_stream_ != nullptr) {
+        (void) cudaStreamDestroy((cudaStream_t) pipe_stream_);
+        pipe_stream_ = nullptr;
+    }
+    if (pipe_raw_ != nullptr && safe_to_free_pinned) {
+        (void) cudaFreeHost(pipe_raw_);
+    }
+    pipe_raw_ = nullptr;
+    pipe_buf_[0] = nullptr;
+    pipe_buf_[1] = nullptr;
+    pipe_buf_bytes_ = 0;
+    pipe_next_ = 0;
+    pipe_active_ = false;
+    pipe_dma_issued_ = false;
+}
+
+void ExpertCache::abort_profile_fill() {
+    if (!pipe_active_ && pipe_raw_ == nullptr && pipe_stream_ == nullptr &&
+        pipe_ev_[0] == nullptr && pipe_ev_[1] == nullptr) return;
+    release_profile_fill_resources(/*sync_stream=*/true, /*already_synced=*/false);
+}
+
+bool ExpertCache::begin_profile_fill(std::string& err) {
+    if (sealed_) sealed_write("begin_profile_fill", -1);
+    if (base_ == nullptr || blob_ <= 0) {
+        err = "ExpertCache::begin_profile_fill: cache is not open";
+        return false;
+    }
+    abort_profile_fill();
+    const std::size_t raw_blob = (std::size_t) blob_;
+    if (raw_blob > (std::numeric_limits<std::size_t>::max)() / 2u - 128u) {
+        err = "ExpertCache::begin_profile_fill: staging size overflow";
+        return false;
+    }
+    const std::size_t stride = (raw_blob + 63u) & ~std::size_t(63u);
+    const std::size_t total = 2u * stride + 63u;
+    void* alloc = nullptr;
+    cudaError_t e = cudaHostAlloc(&alloc, total, cudaHostAllocDefault);
+    if (e != cudaSuccess) {
+        err = std::string("ExpertCache::begin_profile_fill: pinned staging alloc: ") + cudaGetErrorString(e);
+        return false;
+    }
+    pipe_raw_ = static_cast<uint8_t*>(alloc);
+    const std::size_t skip = (64u - (reinterpret_cast<uintptr_t>(pipe_raw_) & 63u)) & 63u;
+    pipe_buf_[0] = pipe_raw_ + skip;
+    pipe_buf_[1] = pipe_buf_[0] + stride;
+    pipe_buf_bytes_ = stride;
+
+    cudaStream_t s = nullptr;
+    e = cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking);
+    if (e == cudaSuccess) pipe_stream_ = (void*) s;
+    for (int b = 0; b < 2 && e == cudaSuccess; ++b) {
+        cudaEvent_t ev = nullptr;
+        e = cudaEventCreateWithFlags(&ev, cudaEventDisableTiming);
+        if (e == cudaSuccess) pipe_ev_[b] = (void*) ev;
+    }
+    if (e != cudaSuccess) {
+        release_profile_fill_resources(/*sync_stream=*/false, /*already_synced=*/true);
+        err = std::string("ExpertCache::begin_profile_fill: stream/event creation: ") + cudaGetErrorString(e);
+        return false;
+    }
+    pipe_next_ = 0;
+    pipe_active_ = true;
+    pipe_dma_issued_ = false;
+    return true;
+}
+
+bool ExpertCache::enqueue_profile_fill(int64_t layer, int64_t expert, int32_t slot,
+                                       const uint8_t* host_blob, int64_t bytes, std::string& err) {
+    if (sealed_) sealed_write("enqueue_profile_fill", slot);
+    if (!pipe_active_ || pipe_stream_ == nullptr || pipe_buf_[0] == nullptr || pipe_buf_[1] == nullptr) {
+        err = "ExpertCache::enqueue_profile_fill: pipeline is not active";
+        return false;
+    }
+    if (layer < 0 || layer >= n_layers_ || expert < 0 || expert >= n_expert_) {
+        abort_profile_fill();
+        err = "ExpertCache::enqueue_profile_fill: layer/expert out of range";
+        return false;
+    }
+    const size_t cap = slot_capacity(slot);
+    uint8_t* dst = device_slot(slot);
+    size_t n = 0;
+    if (!validate_slot_fill(dst, cap, slot, slots_, host_blob, bytes, "enqueue_profile_fill", n, err)) {
+        abort_profile_fill();
+        return false;
+    }
+    if (n > pipe_buf_bytes_) {
+        abort_profile_fill();
+        err = "ExpertCache::enqueue_profile_fill: blob exceeds 2-buffer staging capacity";
+        return false;
+    }
+
+    const int b = pipe_next_;
+    if (pipe_in_flight_[b]) {
+        const cudaError_t se = cudaEventSynchronize((cudaEvent_t) pipe_ev_[b]);
+        if (se != cudaSuccess) {
+            abort_profile_fill();
+            err = std::string("ExpertCache::enqueue_profile_fill: staging reuse sync failed: ") + cudaGetErrorString(se);
+            return false;
+        }
+        // Buffer b's DMA and tail-guard memset are now complete on the GPU: publish its slot.
+        publish_slot(pipe_pending_[b].layer, pipe_pending_[b].expert, pipe_pending_[b].slot);
+        pipe_in_flight_[b] = false;
+        pipe_pending_[b] = {};
+    }
+
+#if defined(__GNUC__) || defined(__clang__)
+    for (std::size_t pf = 0; pf < n && pf < 256u; pf += 64u) __builtin_prefetch(host_blob + pf, 0, 1);
+#endif
+    std::memcpy(pipe_buf_[b], host_blob, n);
+
+    cudaError_t e = cudaMemcpyAsync(dst, pipe_buf_[b], n, cudaMemcpyHostToDevice, (cudaStream_t) pipe_stream_);
+    if (e == cudaSuccess) pipe_dma_issued_ = true;
+    if (e == cudaSuccess && n < cap) {
+        e = cudaMemsetAsync(dst + n, 0, std::min<size_t>(512, cap - n), (cudaStream_t) pipe_stream_);
+    }
+    if (e == cudaSuccess) {
+        e = cudaEventRecord((cudaEvent_t) pipe_ev_[b], (cudaStream_t) pipe_stream_);
+    }
+    if (e != cudaSuccess) {
+        abort_profile_fill();
+        err = std::string("ExpertCache::enqueue_profile_fill: ") + cudaGetErrorString(e);
+        return false;
+    }
+    pipe_pending_[b] = {layer, expert, slot};
+    pipe_in_flight_[b] = true;
+    pipe_next_ ^= 1;
+    return true;
+}
+
+bool ExpertCache::finish_profile_fill(std::string& err) {
+    if (!pipe_active_) return true;
+    const cudaError_t e = cudaStreamSynchronize((cudaStream_t) pipe_stream_);
+    if (e != cudaSuccess) {
+        // Do NOT publish uncompleted slots and do NOT free pinned staging on unfenced failure.
+        release_profile_fill_resources(/*sync_stream=*/false, /*already_synced=*/false);
+        err = std::string("ExpertCache::finish_profile_fill: stream sync failed: ") + cudaGetErrorString(e);
+        return false;
+    }
+    // Publish remaining in-flight slots in submission order.
+    const int first = pipe_next_;
+    for (int k = 0; k < 2; ++k) {
+        const int b = first ^ k;
+        if (pipe_in_flight_[b]) {
+            publish_slot(pipe_pending_[b].layer, pipe_pending_[b].expert, pipe_pending_[b].slot);
+            pipe_in_flight_[b] = false;
+            pipe_pending_[b] = {};
+        }
+    }
+    release_profile_fill_resources(/*sync_stream=*/false, /*already_synced=*/true);
     return true;
 }
 

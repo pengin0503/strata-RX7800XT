@@ -1,16 +1,19 @@
 // Exercise the production loader with deferred host copies instead of a GPU.
 #include "strata/core/weights.hpp"
+#include "strata/kernels/f16_bits.hpp"
 #include "strata/platform/memory.hpp"
 #include <cuda_runtime.h>
 
 #include <chrono>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <vector>
 
 namespace strata::platform {
 uint64_t total_physical_memory() { return 0; }
+bool read_ahead_enabled() { return true; }
 void advise_willneed(int, uint64_t, uint64_t) {}
 }  // namespace strata::platform
 
@@ -34,7 +37,7 @@ int main() {
     auto load = [&](const std::string& index, const Bytes& src, size_t size, const std::set<std::string>* skip = nullptr) {
         std::ofstream(dir / "index.txt") << "# align 256 pool " << size << " tensors 1\n" << index;
         std::ofstream(dir / "dense.bin", std::ios::binary).write(reinterpret_cast<const char*>(src.data()), src.size());
-        pinned = copies = done = 0;
+        reset();
         arena.assign(size, 0xcd);
         return table.load(dir.string(), arena.data(), size, err, skip);
     };
@@ -46,20 +49,53 @@ int main() {
     CHECK(load(multi, raw, raw.size()));
     CHECK(arena == raw && queue.empty());
     std::printf("verbatim: %zu pinned bytes, %zu uploads\n", pinned, copies);
-    CHECK(pinned == 2 * chunk && copies == 3);
+    CHECK(pinned == 2 * chunk && copies == 3 && widens == 0);
 
-    // A scale plane larger than CHUNK exercises the full two-slot bound.
+    // R07: A scale plane larger than CHUNK offloads WidenF16 to GPU: 16-bit H2D cuts pinned
+    // staging and PCIe transfer in half (2*CHUNK pinned instead of 4*CHUNK).
     Bytes wide(chunk + 8, 0);
     wide.front() = 42;
     wide[5] = wide[chunk + 5] = 60;
     CHECK(load("w 0 0 0 4194312 0 8388620 1 1 0 0 0 0 0 4 8388616 0 1 0\n", wide, 2 * chunk + 12));
-    // The conversion input is pageable, so only the two DMA output slots are pinned.
-    CHECK(copies == 3 && pinned == 4 * chunk);
+    CHECK(copies == 3 && widens == 2 && pinned == 2 * chunk && h2d_bytes == chunk + 8);
     CHECK(arena[0] == 42 && arena[6] == 128 && arena[7] == 63);
     CHECK(arena[2 * chunk + 6] == 128 && arena[2 * chunk + 7] == 63);
-    std::printf("widened: %zu pinned bytes, %zu uploads\n", pinned, copies);
+    std::printf("widened (GPU R07): %zu pinned bytes, %zu uploads, %zu gpu widens, %zu H2D bytes\n",
+                pinned, copies, widens, h2d_bytes);
 
-    // Mixed FP32 -> BF16, FP32 -> FP16, raw16, widened FP16 scales, offsets.
+    // R07: Exhaustive 65,536-value FP16 -> FP32 bit-exact verification (normals, subnormals, +-0, +-inf, sNaN/qNaN).
+    {
+        constexpr size_t kAllF16 = 65536;
+        Bytes all_src(4 + kAllF16 * 2, 0);
+        all_src[0] = 0x5A;
+        for (size_t i = 0; i < kAllF16; ++i) {
+            const uint16_t h = static_cast<uint16_t>(i);
+            std::memcpy(all_src.data() + 4 + i * 2, &h, 2);
+        }
+        const size_t dst_total = 4 + kAllF16 * 4;
+        CHECK(load("all65536 0 0 0 131076 0 262148 1 1 0 0 0 0 0 4 262144 0 1 0\n", all_src, dst_total));
+        CHECK(widens == 1 && copies == 2 && h2d_bytes == all_src.size() && queue.empty());
+        CHECK(arena[0] == 0x5A);
+        for (size_t i = 0; i < kAllF16; ++i) {
+            const float ref = strata::kernels::f32_from_f16(static_cast<uint16_t>(i));
+            uint32_t ref_bits = 0, got_bits = 0;
+            std::memcpy(&ref_bits, &ref, 4);
+            std::memcpy(&got_bits, arena.data() + 4 + i * 4, 4);
+            CHECK(got_bits == ref_bits);
+        }
+        std::printf("widened (65536 bit-exact): PASS\n");
+    }
+
+    // R07: Graceful CPU fallback when device scratch allocation fails (VRAM OOM).
+    fail_dev_malloc = true;
+    CHECK(load("w 0 0 0 4194312 0 8388620 1 1 0 0 0 0 0 4 8388616 0 1 0\n", wide, 2 * chunk + 12));
+    fail_dev_malloc = false;
+    CHECK(copies == 3 && widens == 0 && pinned == 4 * chunk && h2d_bytes == 2 * chunk + 12);
+    CHECK(arena[0] == 42 && arena[6] == 128 && arena[7] == 63);
+    CHECK(arena[2 * chunk + 6] == 128 && arena[2 * chunk + 7] == 63);
+    std::printf("widened (OOM CPU fallback): %zu pinned bytes, %zu uploads\n", pinned, copies);
+
+    // Mixed FP32 -> BF16, FP32 -> FP16, raw16, widened FP16 scales (< 64 KiB stays on CPU), offsets.
     const std::string mixed =
         "bf 0 1 0 4 0 2 1 1 0 0 0 0 0 0 0 0 0 0\n"
         "fp 0 3 4 4 2 2 1 1 0 0 0 0 0 0 0 0 0 0\n"
@@ -69,7 +105,7 @@ int main() {
     const Bytes expected{128,63, 0,64, 1,2, 3,4, 0,0,128,63, 5,6};
     CHECK(load(mixed, src, expected.size()));
     std::printf("mixed: %zu pinned bytes, %zu uploads\n", pinned, copies);
-    CHECK(arena == expected && copies == 1 && pinned <= 4096);
+    CHECK(arena == expected && copies == 1 && widens == 0 && pinned <= 4096);
     CHECK(table.find("wide")->data == arena.data() + 6 && table.find("fp")->data == arena.data() + 2);
     CHECK(table.report().re_rounded == 2 && table.report().tensors == 4);
     // A gap in the destination must stay untouched. The CPU float writer
@@ -78,7 +114,7 @@ int main() {
                "y 0 0 1 1 4 1 1 1 0 0 0 0 0 0 0 0 0 0\n", {5,6}, 5));
     CHECK(arena == Bytes({5,0xcd,0xcd,0xcd,6}) && copies == 2);
     CHECK(load("odd 0 0 0 3 0 5 1 1 0 0 0 0 0 1 4 0 1 0\n", {9,0,60}, 5));
-    CHECK(arena == Bytes({9,0,0,128,63}) && copies == 2);
+    CHECK(arena == Bytes({9,0,0,128,63}) && copies == 2 && widens == 0);
     // Many small aligned tensors: wrap both 256-byte upload slots repeatedly,
     // then flush the last partial slot. Source order need not match device order.
     std::string index;
@@ -104,6 +140,10 @@ int main() {
     fail_record = true;
     CHECK(!load(mixed, src, expected.size()) && copies == 1 && queue.empty());
     fail_record = false;
+    fail_widen = true;
+    CHECK(!load("w 0 0 0 4194312 0 8388620 1 1 0 0 0 0 0 4 8388616 0 1 0\n", wide, 2 * chunk + 12));
+    CHECK(queue.empty() && err.find("GPU WidenF16") != std::string::npos);
+    fail_widen = false;
     const std::set<std::string> skip{"bf", "fp", "wide"};
     CHECK(load(mixed, src, 256, &skip));
     CHECK(copies == 1 && arena[0] == 1 && arena[1] == 2 && !table.find("wide")->resident);

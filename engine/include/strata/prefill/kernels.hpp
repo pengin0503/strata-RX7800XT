@@ -58,6 +58,10 @@ void gr_broadcast(const float* e, float* R, int64_t T, void* stream);
 // ---- GDN (state 128, 16 k heads, 48 v heads, 10240 conv channels, 4 taps)
 /// gate[t,h] = softplus(ab[t,h] + dt[h]) * ssm_a[h];  beta[t,h] = sigmoid(ab[t, 48 + h])  (ab: [T, 96])
 void gdn_gates(const float* ab, const float* dt, const float* ssm_a, float* gate, float* beta, int64_t T, void* stream);
+/// H08 (opt-in STRATA_GDN_AB_FUSE=1, HIP gfx11): fuse the ssm_alpha + ssm_beta projections and gdn_gates into
+/// one Wave32 WMMA kernel without writing m.ab.  Returns false (nothing launched) when disabled or unsupported.
+bool gdn_ab_gates_fused(const uint16_t* x, const uint16_t* wa, const uint16_t* wb,
+                        const float* dt, const float* ssm_a, float* gate, float* beta, int64_t T, void* stream);
 /// The 4-tap causal conv + SiLU over the chunk (history [C][3] in, updated to the chunk's last three inputs), then
 /// the L2 norm of the q and k heads of every token.  h: [T, C].
 void gdn_conv(float* history, const float* qkv, const float* conv_w, float* h, int64_t T, float eps, void* stream);

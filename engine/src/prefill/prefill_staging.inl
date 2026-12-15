@@ -541,6 +541,9 @@ struct Prefill::Impl {
     PinnedUpload steps_up;
     int32_t* sel_ids = nullptr;
     float* sel_scores = nullptr;          // [sel_batch, max_blocks]
+    void* sel_stream_scratch = nullptr;   // 3-K01: chunked score-and-merge scratch (STRATA_QSA_STREAM_SELECT=1)
+    uint64_t sel_stream_bytes = 0;
+    bool sel_stream_on = false;
     float* tp_ref_sc = nullptr;           // STRATA_SELECT_TWO_PASS_CHECK=1 when m.attn is too small: today's row and ids
     int32_t* tp_ref_ids = nullptr;
     size_t tp_ref_sc_n = 0, tp_ref_ids_n = 0;

@@ -585,7 +585,7 @@ std::vector<std::string> apply_arch_defaults(const char* gcn_arch, bool integrat
                     strata::core::kCompiledGeometry.n_expert == 256 && strata::core::kCompiledGeometry.hc_lr == 256,
                 strata::qwen_defaults_026(), kWinHost));
             if (!swift11.empty()) {
-                std::fprintf(stderr, "strata: gfx11 Swift q4_lite: %zu additional fast switches on by default "
+                std::fprintf(stderr, "strata: gfx11 Swift q4_lite: %zu Wave 1+2 fast switches on by default "
                                      "(STRATA_GFX1101_SWIFT_DEFAULTS=0, STRATA_GFX11_WMMA_DEFAULTS=0 or STRATA_GFX11_DEFAULTS=0 "
                                      "turns them off; NAME=0 turns one off): ",
                              swift11.size());

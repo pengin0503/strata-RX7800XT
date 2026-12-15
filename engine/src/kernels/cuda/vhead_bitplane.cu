@@ -125,6 +125,11 @@ int lm_head_nt_stream_tristate() noexcept {
     return cached_env_tristate(cache, "STRATA_LM_HEAD_NT_STREAM");
 }
 
+int shelf_sampler_opt_tristate() noexcept {
+    static std::atomic<int> cache{-2};
+    return cached_env_tristate(cache, "STRATA_SHELF_SAMPLER_OPT");
+}
+
 template <typename T>
 __device__ __forceinline__ T vhead_load_scalar_nt(const T* ptr) {
 #if defined(__HIP_DEVICE_COMPILE__)
@@ -794,6 +799,137 @@ __global__ void STRATA_VHEAD_STAGE1_LB vhead_stage1_wave32_kernel(
 #endif
 }
 
+// Dedicated T == 1 Wave32 Stage-1 kernel for single-token AR decode on gfx1101:
+// 4x smaller LDS footprint (~336 B vs ~1.5+ KiB), zero dead zero-fill branches,
+// and __launch_bounds__(128, 4) for higher CU occupancy on 248K vocab.
+template <bool IS_Q6K, bool NT>
+__global__ void __launch_bounds__(128, 4) vhead_stage1_wave32_t1_kernel(
+    const void* __restrict__ hi_tiled, const uint16_t* __restrict__ d_tiled, const float* __restrict__ rho,
+    const Q81Block* __restrict__ xq, const float* __restrict__ x_norm, const float* __restrict__ x_sum,
+    int n_in, int n_out,
+    int32_t* __restrict__ d_max_lo, float* __restrict__ d_tile_hi, uint32_t* __restrict__ d_nonfinite) {
+#if STRATA_VHEAD_HIP_WAVE32
+    constexpr int WARPS = 4;
+    const int tid = (int) threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int g = lane >> 2;
+    const int tig = lane & 3;
+    const int nb32 = n_in >> 5;
+    const int n_scales = IS_Q6K ? (n_in >> 4) : nb32;
+    const int n_tiles = (n_out + 15) >> 4;
+    const int tile = (int) blockIdx.x * WARPS + warp;
+    const bool tile_valid = tile < n_tiles;
+
+    __shared__ alignas(16) int8_t s_xq[256];
+    __shared__ __align__(16) float s_dx[8];
+    __shared__ __align__(16) float s_xsum[IS_Q6K ? 16 : 8];
+    __shared__ __align__(16) float s_xnorm[1];
+    __shared__ __align__(16) float s_cta_lo[WARPS][1];
+
+    if (tid == 0) s_xnorm[0] = x_norm[0];
+
+    const int r_base = tile << 4;
+    const int r0 = r_base + g;
+    const int r1 = r_base + 8 + g;
+    const bool v0 = tile_valid && (r0 < n_out);
+    const bool v1 = tile_valid && (r1 < n_out);
+
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
+
+    const size_t safe_tile = tile_valid ? (size_t) tile : 0u;
+    const uint2* hi2_base = reinterpret_cast<const uint2*>(hi_tiled) + safe_tile * nb32 * 32u + lane;
+    const uint32_t* hi1_base = reinterpret_cast<const uint32_t*>(hi_tiled) + safe_tile * n_scales * 32u + lane;
+    const uint16_t* dt_base = d_tiled + safe_tile * n_scales * 16u;
+
+    for (int k_blk0 = 0; k_blk0 < nb32; k_blk0 += 8) {
+        if (tid < 8) {
+            const Q81Block& blk = xq[k_blk0 + tid];
+            const float dx = __low2float(blk.ds);
+            s_dx[tid] = IS_Q6K ? (4.0f * dx) : (16.0f * dx);
+            if constexpr (IS_Q6K) {
+                s_xsum[2 * tid + 0] = 2.0f * x_sum[(k_blk0 + tid) * 2 + 0];
+                s_xsum[2 * tid + 1] = 2.0f * x_sum[(k_blk0 + tid) * 2 + 1];
+            } else {
+                s_xsum[tid] = 8.0f * x_sum[k_blk0 + tid];
+            }
+            uint4* dst4 = reinterpret_cast<uint4*>(s_xq + tid * 32);
+            const uint32_t* src32 = reinterpret_cast<const uint32_t*>(blk.qs);
+            dst4[0] = make_uint4(__ldg(src32 + 0), __ldg(src32 + 1), __ldg(src32 + 2), __ldg(src32 + 3));
+            dst4[1] = make_uint4(__ldg(src32 + 4), __ldg(src32 + 5), __ldg(src32 + 6), __ldg(src32 + 7));
+        }
+        STRATA_HIP_LDS_BARRIER();
+
+        if (tile_valid) {
+            if constexpr (!IS_Q6K) {
+#pragma unroll
+                for (int b = 0; b < 8; ++b) {
+                    const uint2 pk = vhead_ld_u2<NT>(hi2_base + (size_t) (k_blk0 + b) * 32u);
+                    const int a0 = (int) unpack_s4x4((uint16_t) (pk.x & 0xFFFFu));
+                    const int a1 = (int) unpack_s4x4((uint16_t) (pk.x >> 16));
+                    const int a2 = (int) unpack_s4x4((uint16_t) (pk.y & 0xFFFFu));
+                    const int a3 = (int) unpack_s4x4((uint16_t) (pk.y >> 16));
+                    const uint16_t* db = dt_base + (size_t) (k_blk0 + b) * 16u;
+                    const float dw0 = __half2float(__ushort_as_half(vhead_ld<NT>(db + g)));
+                    const float dw1 = __half2float(__ushort_as_half(vhead_ld<NT>(db + 8 + g)));
+                    const int8_t* x_ptr = s_xq + b * 32 + tig * 4;
+                    const int x0 = *reinterpret_cast<const int*>(x_ptr);
+                    const int x1 = *reinterpret_cast<const int*>(x_ptr + 16);
+                    int dot0 = STRATA_DP4A(a0, x0, 0);
+                    dot0 = STRATA_DP4A(a2, x1, dot0);
+                    int dot1 = STRATA_DP4A(a1, x0, 0);
+                    dot1 = STRATA_DP4A(a3, x1, dot1);
+                    dot0 += strata::core::wave32_shfl_xor_i32<1>(dot0);
+                    dot0 += strata::core::wave32_shfl_xor_i32<2>(dot0);
+                    dot1 += strata::core::wave32_shfl_xor_i32<1>(dot1);
+                    dot1 += strata::core::wave32_shfl_xor_i32<2>(dot1);
+                    if (tig == 0) {
+                        acc0 = fmaf(dw0, fmaf(s_dx[b], (float) dot0, s_xsum[b]), acc0);
+                        acc1 = fmaf(dw1, fmaf(s_dx[b], (float) dot1, s_xsum[b]), acc1);
+                    }
+                }
+            } else {
+#pragma unroll
+                for (int sb = 0; sb < 16; ++sb) {
+                    const int b = sb >> 1;
+                    const int half16 = sb & 1;
+                    const int gsub = k_blk0 * 2 + sb;
+                    const uint32_t pk = vhead_ld<NT>(hi1_base + (size_t) gsub * 32u);
+                    const int a0 = (int) unpack_s4x4((uint16_t) (pk & 0xFFFFu));
+                    const int a1 = (int) unpack_s4x4((uint16_t) (pk >> 16));
+                    const uint16_t* db = dt_base + (size_t) gsub * 16u;
+                    const float dw0 = __half2float(__ushort_as_half(vhead_ld<NT>(db + g)));
+                    const float dw1 = __half2float(__ushort_as_half(vhead_ld<NT>(db + 8 + g)));
+                    const int x0 = *reinterpret_cast<const int*>(s_xq + b * 32 + half16 * 16 + tig * 4);
+                    int dot0 = STRATA_DP4A(a0, x0, 0);
+                    int dot1 = STRATA_DP4A(a1, x0, 0);
+                    dot0 += strata::core::wave32_shfl_xor_i32<1>(dot0);
+                    dot0 += strata::core::wave32_shfl_xor_i32<2>(dot0);
+                    dot1 += strata::core::wave32_shfl_xor_i32<1>(dot1);
+                    dot1 += strata::core::wave32_shfl_xor_i32<2>(dot1);
+                    if (tig == 0) {
+                        acc0 = fmaf(dw0, fmaf(s_dx[b], (float) dot0, s_xsum[sb]), acc0);
+                        acc1 = fmaf(dw1, fmaf(s_dx[b], (float) dot1, s_xsum[sb]), acc1);
+                    }
+                }
+            }
+        }
+        if (k_blk0 + 8 < nb32) STRATA_HIP_LDS_BARRIER();
+    }
+
+    const float rho0 = v0 ? vhead_ld<NT>(rho + r0) : 0.0f;
+    const float rho1 = v1 ? vhead_ld<NT>(rho + r1) : 0.0f;
+    vhead_commit_tile_bounds<1>(tig, 1, g, warp, tile, n_tiles, tile_valid, v0, v1,
+                                acc0, acc1, rho0, rho1, s_xnorm,
+                                s_cta_lo, d_tile_hi, d_nonfinite);
+    vhead_cta_reduce_max_lo<1>(warp, lane, 1, s_cta_lo, d_max_lo);
+#else
+    (void) hi_tiled; (void) d_tiled; (void) rho; (void) xq; (void) x_norm; (void) x_sum;
+    (void) n_in; (void) n_out; (void) d_max_lo; (void) d_tile_hi; (void) d_nonfinite;
+#endif
+}
+
 // ---- Exact dot helpers for Stage 2 ----
 template <bool NT>
 __device__ __forceinline__ float exact_dot_q8_0_warp(const uint8_t* __restrict__ raw_w, int row,
@@ -807,12 +943,22 @@ __device__ __forceinline__ float exact_dot_q8_0_warp(const uint8_t* __restrict__
         const float dx = __low2float(xt[b].ds);
         const int* x4 = reinterpret_cast<const int*>(xt[b].qs);
         int dot = 0;
+        // Shelf INT8 W32 packed 32-bit load idiom: odd Q8_0 blocks have 4-byte aligned `qs`
+        // (since 34 * b + 2 ≡ 0 mod 4 for odd b), halving global load instructions.
+        const uint8_t* qs = blk + 2;
+        if ((reinterpret_cast<uintptr_t>(qs) & 3u) == 0u) {
+            const uint32_t* qs32 = reinterpret_cast<const uint32_t*>(qs);
 #pragma unroll
-        for (int j = 0; j < 8; ++j) {
-            const uint32_t lo16 = vhead_ld<NT>(blk16 + 1 + j * 2);
-            const uint32_t hi16 = vhead_ld<NT>(blk16 + 2 + j * 2);
-            const int wv = (int) (lo16 | (hi16 << 16));
-            dot = STRATA_DP4A(wv, __ldg(x4 + j), dot);
+            for (int j = 0; j < 8; ++j) {
+                dot = STRATA_DP4A((int) vhead_ld<NT>(qs32 + j), __ldg(x4 + j), dot);
+            }
+        } else {
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const uint32_t lo16 = vhead_ld<NT>(blk16 + 1 + j * 2);
+                const uint32_t hi16 = vhead_ld<NT>(blk16 + 2 + j * 2);
+                dot = STRATA_DP4A((int) (lo16 | (hi16 << 16)), __ldg(x4 + j), dot);
+            }
         }
         sum = fmaf(dw * dx, (float) dot, sum);
     }
@@ -963,7 +1109,11 @@ int current_cc() {
 template <bool IS_Q6K, bool NT>
 void launch_stage1_dispatch(BitplaneHeadHandle* h, const Q81Block* xq, int T, unsigned grid_s1, cudaStream_t s) {
 #if STRATA_VHEAD_HIP_WAVE32
-    if (T <= 4) {
+    if (T == 1) {
+        vhead_stage1_wave32_t1_kernel<IS_Q6K, NT><<<grid_s1, 128, 0, s>>>(
+            h->hi_tiled, h->d_tiled, h->rho, xq, h->d_x_norm, h->d_x_sum,
+            h->n_in, h->n_out, h->d_max_lo, h->d_tile_hi, h->d_nonfinite);
+    } else if (T <= 4) {
         vhead_stage1_wave32_kernel<IS_Q6K, 4, NT><<<grid_s1, 128, 0, s>>>(
             h->hi_tiled, h->d_tiled, h->rho, xq, h->d_x_norm, h->d_x_sum,
             h->n_in, h->n_out, T, h->d_max_lo, h->d_tile_hi, h->d_nonfinite);
@@ -992,12 +1142,16 @@ void launch_stage1_dispatch(BitplaneHeadHandle* h, const Q81Block* xq, int T, un
 }  // namespace
 
 bool lm_head_nt_stream_enabled() noexcept {
-    return lm_head_nt_stream_tristate() == 1;
+    const int v = lm_head_nt_stream_tristate();
+    if (v >= 0) return v == 1;
+    return STRATA_VHEAD_HIP_WAVE32 && (shelf_sampler_opt_tristate() != 0);
 }
 
 bool lm_head_wave32_opt_enabled() noexcept {
     static std::atomic<int> cache{-2};
-    return cached_env_tristate(cache, "STRATA_LM_HEAD_WAVE32_OPT") == 1;
+    const int v = cached_env_tristate(cache, "STRATA_LM_HEAD_WAVE32_OPT");
+    if (v >= 0) return v == 1;
+    return STRATA_VHEAD_HIP_WAVE32 && (shelf_sampler_opt_tristate() != 0);
 }
 
 bool vhead_bitplane_fast_enabled() noexcept {
@@ -1011,8 +1165,13 @@ bool vhead_bitplane_supported() {
 
 bool vhead_bitplane_enabled() {
     static std::atomic<int> cache{-2};
-    return (cached_env_tristate(cache, "STRATA_VHEAD_BITPLANE") == 1 || vhead_bitplane_fast_enabled()) &&
-           vhead_bitplane_supported();
+    if (!vhead_bitplane_supported()) return false;
+    const int v = cached_env_tristate(cache, "STRATA_VHEAD_BITPLANE");
+    if (v == 0) return false;
+    if (v == 1 || vhead_bitplane_fast_enabled()) return true;
+    // Default ON on HIP Wave32 (gfx1101) unless STRATA_SHELF_SAMPLER_OPT=0;
+    // NativeHead::load enforces strict VRAM headroom before allocating planes.
+    return STRATA_VHEAD_HIP_WAVE32 && (shelf_sampler_opt_tristate() != 0);
 }
 
 BitplaneHeadHandle* vhead_bitplane_create(int ggml_type, const void* d_weights, int n_in, int n_out) {

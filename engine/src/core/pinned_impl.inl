@@ -236,52 +236,18 @@ bool pwrite_exact(int fd, const void* buf, size_t n, off_t off) {
     return true;
 }
 
-// MemAvailable and, in a cgroup v2 group with a limit, the room left under it; ~0 when neither can be read
+// R08: MemAvailable bounded by every visible ancestor cgroup limit (v2 memory.max/memory.high, v1 limit_in_bytes,
+// operator --memory-limit-mib, ZFS ARC) via conversation_memory::sample_host_memory(), minus short-lived uncommitted
+// in-flight pin/tmpfs claims; ~0 when telemetry cannot be read without an operator cap (0 fail-closed when capped).
+uint64_t raw_free_ram_room() {
+    if (const auto reading = strata::core::sample_host_memory()) {
+        return reading->available;
+    }
+    return strata::core::memory_limit_bytes() != 0 ? 0 : ~uint64_t{0};
+}
+
 uint64_t free_ram_room() {
-    uint64_t room = ~uint64_t{0};
-    if (std::FILE* f = std::fopen("/proc/meminfo", "r")) {
-        char line[256];
-        while (std::fgets(line, sizeof line, f) != nullptr) {
-            unsigned long long kb = 0;
-            if (std::sscanf(line, "MemAvailable: %llu kB", &kb) == 1) {
-                room = (uint64_t) kb > UINT64_MAX / 1024ull ? UINT64_MAX : (uint64_t) kb * 1024ull;
-                break;
-            }
-        }
-        std::fclose(f);
-    }
-    char cg[512] = {0};
-    if (std::FILE* f = std::fopen("/proc/self/cgroup", "r")) {
-        char line[512];
-        while (std::fgets(line, sizeof line, f) != nullptr) {
-            if (std::strncmp(line, "0::", 3) == 0) {
-                std::snprintf(cg, sizeof cg, "%s", line + 3);
-                break;
-            }
-        }
-        std::fclose(f);
-    }
-    size_t cgl = std::strlen(cg);
-    while (cgl > 0 && (cg[cgl - 1] == '\n' || cg[cgl - 1] == '\r')) cg[--cgl] = '\0';
-    if (cgl > 0) {
-        unsigned long long lim = 0, cur = 0;
-        bool have_lim = false;
-        char path[640];
-        std::snprintf(path, sizeof path, "/sys/fs/cgroup%s/memory.max", cg);
-        if (std::FILE* f = std::fopen(path, "r")) {
-            have_lim = std::fscanf(f, "%llu", &lim) == 1;   // ("max" does not parse: no limit)
-            std::fclose(f);
-        }
-        if (have_lim) {
-            std::snprintf(path, sizeof path, "/sys/fs/cgroup%s/memory.current", cg);
-            if (std::FILE* f = std::fopen(path, "r")) {
-                if (std::fscanf(f, "%llu", &cur) != 1) cur = 0;
-                std::fclose(f);
-            }
-            room = std::min<uint64_t>(room, lim > cur ? (uint64_t) (lim - cur) : 0);
-        }
-    }
-    return room;
+    return strata::core::pin_effective_room(raw_free_ram_room());
 }
 
 // bytes in free blocks of 2 MiB or more (/proc/buddyinfo, order >= 9): what MADV_HUGEPAGE can get without compaction
@@ -579,10 +545,14 @@ void* reserve(uint64_t bytes, PageBacking& got, std::string& note, const std::st
                 struct stat st2{};
                 const uint64_t have = (fstat(fd, &st2) == 0 && st2.st_blocks > 0) ? (uint64_t) st2.st_blocks * 512u : 0;
                 const uint64_t need = file_bytes > have ? file_bytes - have : 0;
+                // R08: hold a short-lived uncommitted claim across posix_fallocate() so concurrent startup
+                // allocations cannot double-spend the same MemAvailable / parent-cgroup room.
+                strata::core::PinClaimScope tmpfs_claim;
                 if (need > 0) {
-                    const uint64_t room = free_ram_room();
-                    if (room != ~uint64_t{0} &&
-                        (need > UINT64_MAX - (2ull << 30) || need + (2ull << 30) > room)) {
+                    const uint64_t raw_room = raw_free_ram_room();
+                    constexpr uint64_t kReserveFloor = 2ull << 30;
+                    if (!tmpfs_claim.try_acquire(need, raw_room, kReserveFloor)) {
+                        const uint64_t room = strata::core::pin_effective_room(raw_room);
                         close(fd);
                         note = "not enough free RAM for the shared arena " + shared_file + ": it needs " +
                                std::to_string((unsigned long long) (need >> 20)) + " MiB more and " +
@@ -592,6 +562,7 @@ void* reserve(uint64_t bytes, PageBacking& got, std::string& note, const std::st
                 }
                 int fe = 0;
                 do { fe = posix_fallocate(fd, 0, (off_t) file_bytes); } while (fe == EINTR);
+                tmpfs_claim.release();   // committed (or failed): release immediately to avoid double-counting
                 if (fe != 0 && fe != EOPNOTSUPP && fe != EINVAL) {
                     close(fd);
                     note = "not enough room for the shared arena " + shared_file + " (" +

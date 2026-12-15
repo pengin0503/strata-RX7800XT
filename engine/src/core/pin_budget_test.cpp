@@ -72,6 +72,29 @@ int main() {
         (void) pin_unregister(arena);
         std::free(arena);
     }
+    // 4. R08: short-lived uncommitted claims prevent concurrent oversubscription, roll back on failure,
+    //    and never double-count committed allocations/reserves
+    {
+        const uint64_t raw_room = 512u << 20;   // e.g. parent cgroup headroom = 512 MiB
+        const uint64_t floor_b  = 64u << 20;    // 64 MiB reserve floor -> 448 MiB usable
+        PinClaimScope c1;
+        PinClaimScope c2;
+        CHECK(pin_in_flight_claimed_bytes() == 0);
+        CHECK(c1.try_acquire(300u << 20, raw_room, floor_b));
+        CHECK(pin_in_flight_claimed_bytes() == (300u << 20));
+        CHECK(pin_effective_room(raw_room) == (212u << 20));
+        // Second concurrent claim of 200 MiB would leave 12 MiB < 64 MiB floor -> rejected cleanly
+        CHECK(!c2.try_acquire(200u << 20, raw_room, floor_b));
+        CHECK(!c2.active());
+        CHECK(pin_in_flight_claimed_bytes() == (300u << 20));
+        // First claim fails / rolls back -> balance restored and second claim retry succeeds
+        c1.release();
+        CHECK(pin_in_flight_claimed_bytes() == 0);
+        CHECK(c2.try_acquire(200u << 20, raw_room, floor_b));
+        CHECK(pin_in_flight_claimed_bytes() == (200u << 20));
+        c2.release();
+        CHECK(pin_in_flight_claimed_bytes() == 0);
+    }
     std::printf(g_fail == 0 ? "pin_budget_test: OK\n" : "pin_budget_test: %d FAILED\n", g_fail);
     return g_fail == 0 ? 0 : 1;
 }

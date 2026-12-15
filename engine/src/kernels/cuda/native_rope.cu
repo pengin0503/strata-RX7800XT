@@ -8,6 +8,7 @@
 #include "strata/kernels/native_rope.hpp"
 #include "strata/core/format_agnostic_opt.hpp"
 #include "strata/core/hip_wave32_primitives.cuh"
+#include "strata/common/rdna3_wave32_primitives.hpp"
 #include "strata/kernels/mrope.hpp"
 #include <cuda_runtime.h>
 #include <atomic>
@@ -50,6 +51,31 @@ __device__ __forceinline__ float warp_sum(float v) {
         v += __shfl_xor_sync(kWarpFullMask, v, offset, 32);
     return v;
 #endif
+}
+
+__device__ __forceinline__ float wave32_xor8_f32(float v) {
+#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
+#if STRATA_HIP_DEVICE_GFX11 || STRATA_HIP_DEVICE_GFX12
+    return __int_as_float(__builtin_amdgcn_update_dpp(__float_as_int(v), __float_as_int(v), 0x168, 0xF, 0xF, false));
+#else
+    const int lane = static_cast<int>(threadIdx.x & 31u);
+    return __int_as_float(__builtin_amdgcn_ds_bpermute((lane ^ 8) << 2, __float_as_int(v)));
+#endif
+#else
+    return __shfl_xor_sync(kWarpFullMask, v, 8, 32);
+#endif
+}
+
+inline bool shelf_norm_rope_enabled() noexcept {
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
+    return strata::common::detail::env_flag_tristate("STRATA_SHELF_NORM_ROPE") != 0;
+#else
+    return strata::common::detail::env_flag_tristate("STRATA_SHELF_NORM_ROPE") == 1;
+#endif
+}
+
+inline bool rope_aligned16(const void* p) noexcept {
+    return (reinterpret_cast<std::uintptr_t>(p) & 15u) == 0u;
 }
 
 __device__ __forceinline__ void rope_lds_barrier() {
@@ -106,6 +132,117 @@ __global__ void apply(const float* x, float* out, int rows, int width,
     const float a = x[start + p], b = x[start + p + half];
     out[start + p] = a * c - b * s;
     out[start + p + half] = a * s + b * c;
+}
+
+// Shelf Wave32 float4 standalone RoPE (n_rot == 64, HeadDim in {128, 256}, 16B aligned):
+// 1 Wave32 per row, 128-bit float4 loads/stores, zero LDS/barriers, DPP/bpermute lane^8 exchange.
+template <bool TAB, int HeadDim>
+STRATA_ROPE_LAUNCH_BOUNDS(32, 16)
+__global__ void apply_shelf_wave32_kernel(const float* x, float* out, int rows,
+                                          float theta_scale, float freq_scale, float corr_low, float corr_high,
+                                          float ext_factor, float mscale, const int* positions,
+                                          const int32_t* mtab, RopeTab rt) {
+    static_assert(HeadDim == 128 || HeadDim == 256, "apply_shelf_wave32_kernel supports HeadDim 128 or 256");
+    const int64_t row = int64_t(blockIdx.y);
+    if (row >= rows) return;
+    const int lane = threadIdx.x;  // 0..31
+    const std::size_t start4 = std::size_t(row) * std::size_t(HeadDim >> 2);
+    const float4* x4 = reinterpret_cast<const float4*>(x) + start4;
+    float4* out4 = reinterpret_cast<float4*>(out) + start4;
+
+    const float4 v0 = x4[lane];
+    const float4 p0 = make_float4(wave32_xor8_f32(v0.x), wave32_xor8_f32(v0.y),
+                                  wave32_xor8_f32(v0.z), wave32_xor8_f32(v0.w));
+    if (lane < 16) {
+        const int pos = positions[row];
+        const bool is_hi = (lane >= 8);
+        const int base_pair = (lane & 7) << 2;
+        const float4 a = is_hi ? p0 : v0;
+        const float4 b = is_hi ? v0 : p0;
+        float c0, s0, c1, s1, c2, s2, c3, s3;
+        rope_cs<TAB>(pos, base_pair + 0, theta_scale, freq_scale, corr_low, corr_high, ext_factor, mscale, mtab, rt, c0, s0);
+        rope_cs<TAB>(pos, base_pair + 1, theta_scale, freq_scale, corr_low, corr_high, ext_factor, mscale, mtab, rt, c1, s1);
+        rope_cs<TAB>(pos, base_pair + 2, theta_scale, freq_scale, corr_low, corr_high, ext_factor, mscale, mtab, rt, c2, s2);
+        rope_cs<TAB>(pos, base_pair + 3, theta_scale, freq_scale, corr_low, corr_high, ext_factor, mscale, mtab, rt, c3, s3);
+        if (!is_hi) {
+            out4[lane] = make_float4(fmaf(a.x, c0, -(b.x * s0)), fmaf(a.y, c1, -(b.y * s1)),
+                                     fmaf(a.z, c2, -(b.z * s2)), fmaf(a.w, c3, -(b.w * s3)));
+        } else {
+            out4[lane] = make_float4(fmaf(b.x, c0, a.x * s0), fmaf(b.y, c1, a.y * s1),
+                                     fmaf(b.z, c2, a.z * s2), fmaf(b.w, c3, a.w * s3));
+        }
+    } else if (x != out) {
+        out4[lane] = v0;
+    }
+    if constexpr (HeadDim == 256) {
+        if (x != out) out4[lane + 32] = x4[lane + 32];
+    }
+}
+
+// Shelf Wave32 float4 fused RMSNorm + RoPE (n_rot == 64, HeadDim in {128, 256}, 16B aligned):
+// 1 Wave32 (32 threads) per head, 128-bit float4 loads/stores, dual-FMA accumulators,
+// zero LDS, zero s_barrier, register-only DPP/bpermute (lane^8) exchange for (a, b).
+template <bool TAB, int HeadDim>
+STRATA_ROPE_LAUNCH_BOUNDS(32, 16)
+__global__ void norm_rope_shelf_wave32_kernel(const float* x, int in_stride, const float* __restrict__ gamma,
+                                              float* out, float epsilon, float theta_scale,
+                                              float freq_scale, float corr_low, float corr_high,
+                                              float ext_factor, float mscale, const int* positions,
+                                              const int32_t* mtab, RopeTab rt, int position_pitch) {
+    static_assert(HeadDim == 128 || HeadDim == 256, "norm_rope_shelf_wave32_kernel supports HeadDim 128 or 256");
+    const int lane = threadIdx.x;  // 0..31
+    const int64_t row = int64_t(blockIdx.y) * gridDim.x + blockIdx.x;
+    const int64_t position_row = int64_t(blockIdx.y) * position_pitch + blockIdx.x;
+    const float4* in4 = reinterpret_cast<const float4*>(x + std::size_t(row) * std::size_t(in_stride));
+    const float4* g4 = reinterpret_cast<const float4*>(gamma);
+    float4* out4 = reinterpret_cast<float4*>(out + std::size_t(row) * std::size_t(HeadDim));
+
+    const float4 v0 = in4[lane];
+    float sum0 = fmaf(v0.x, v0.x, fmaf(v0.z, v0.z, 0.0f));
+    float sum1 = fmaf(v0.y, v0.y, fmaf(v0.w, v0.w, 0.0f));
+    float4 v1{};
+    if constexpr (HeadDim == 256) {
+        v1 = in4[lane + 32];
+        sum0 = fmaf(v1.x, v1.x, sum0);
+        sum1 = fmaf(v1.y, v1.y, sum1);
+        sum0 = fmaf(v1.z, v1.z, sum0);
+        sum1 = fmaf(v1.w, v1.w, sum1);
+    }
+    const float total = warp_sum(sum0 + sum1);
+    const float denom = (isfinite(total) && total >= 0.0f) ? (total / float(HeadDim) + epsilon) : epsilon;
+    const float scale = denom > 0.0f ? rsqrtf(denom) : 0.0f;
+
+    const float4 gm0 = __ldg(g4 + lane);
+    const float4 n0 = make_float4((scale * v0.x) * gm0.x, (scale * v0.y) * gm0.y,
+                                  (scale * v0.z) * gm0.z, (scale * v0.w) * gm0.w);
+    const float4 p0 = make_float4(wave32_xor8_f32(n0.x), wave32_xor8_f32(n0.y),
+                                  wave32_xor8_f32(n0.z), wave32_xor8_f32(n0.w));
+    if (lane < 16) {
+        const int pos = positions[position_row];
+        const bool is_hi = (lane >= 8);
+        const int base_pair = (lane & 7) << 2;
+        const float4 a = is_hi ? p0 : n0;
+        const float4 b = is_hi ? n0 : p0;
+        float c0, s0, c1, s1, c2, s2, c3, s3;
+        rope_cs<TAB>(pos, base_pair + 0, theta_scale, freq_scale, corr_low, corr_high, ext_factor, mscale, mtab, rt, c0, s0);
+        rope_cs<TAB>(pos, base_pair + 1, theta_scale, freq_scale, corr_low, corr_high, ext_factor, mscale, mtab, rt, c1, s1);
+        rope_cs<TAB>(pos, base_pair + 2, theta_scale, freq_scale, corr_low, corr_high, ext_factor, mscale, mtab, rt, c2, s2);
+        rope_cs<TAB>(pos, base_pair + 3, theta_scale, freq_scale, corr_low, corr_high, ext_factor, mscale, mtab, rt, c3, s3);
+        if (!is_hi) {
+            out4[lane] = make_float4(fmaf(a.x, c0, -(b.x * s0)), fmaf(a.y, c1, -(b.y * s1)),
+                                     fmaf(a.z, c2, -(b.z * s2)), fmaf(a.w, c3, -(b.w * s3)));
+        } else {
+            out4[lane] = make_float4(fmaf(b.x, c0, a.x * s0), fmaf(b.y, c1, a.y * s1),
+                                     fmaf(b.z, c2, a.z * s2), fmaf(b.w, c3, a.w * s3));
+        }
+    } else {
+        out4[lane] = n0;
+    }
+    if constexpr (HeadDim == 256) {
+        const float4 gm1 = __ldg(g4 + lane + 32);
+        out4[lane + 32] = make_float4((scale * v1.x) * gm1.x, (scale * v1.y) * gm1.y,
+                                      (scale * v1.z) * gm1.z, (scale * v1.w) * gm1.w);
+    }
 }
 
 template <bool TAB, int BlockSize>
@@ -207,7 +344,9 @@ bool native_norm_rope_usable(int head_dim, int n_rot) {
     const char* off = std::getenv("STRATA_NO_NORM_ROPE");
     if (off != nullptr && off[0] != '\0' && off[0] != '0') return false;
 #if defined(__HIPCC__)
-    const bool on = strata::core::resolve_fusion_flag("STRATA_NORM_ROPE", /*fallback_mega_fuse=*/true);
+    const int explicit_nr = strata::common::detail::env_flag_tristate("STRATA_NORM_ROPE");
+    const bool on = (explicit_nr >= 0) ? (explicit_nr == 1)
+                                       : (shelf_norm_rope_enabled() || strata::core::decode_mega_fuse_enabled());
 #else
     const bool on = true;
 #endif
@@ -227,6 +366,30 @@ void native_rope_apply(const float* x, float* out, int rows, int head_dim,
         overlaps(positions, pos_bytes, out, bytes) || overlaps(positions, pos_bytes, x, bytes))
         throw std::invalid_argument("native RoPE buffers partially overlap");
     const auto ctx = make_rope_ctx(scaling, n_rot, stream);
+    if (shelf_norm_rope_enabled() && x != out && rope_aligned16(x) && rope_aligned16(out)) {
+        const dim3 grid(1u, unsigned(rows));
+        if (head_dim == 128) {
+            if (ctx.rt.cos != nullptr)
+                apply_shelf_wave32_kernel<true, 128><<<grid, 32, 0, ctx.st>>>(
+                    x, out, rows, ctx.theta_scale, ctx.k.freq_scale, ctx.k.corr_low, ctx.k.corr_high,
+                    ctx.k.ext_factor, ctx.k.attn_factor, positions, ctx.mtab, ctx.rt);
+            else
+                apply_shelf_wave32_kernel<false, 128><<<grid, 32, 0, ctx.st>>>(
+                    x, out, rows, ctx.theta_scale, ctx.k.freq_scale, ctx.k.corr_low, ctx.k.corr_high,
+                    ctx.k.ext_factor, ctx.k.attn_factor, positions, ctx.mtab, ctx.rt);
+        } else {
+            if (ctx.rt.cos != nullptr)
+                apply_shelf_wave32_kernel<true, 256><<<grid, 32, 0, ctx.st>>>(
+                    x, out, rows, ctx.theta_scale, ctx.k.freq_scale, ctx.k.corr_low, ctx.k.corr_high,
+                    ctx.k.ext_factor, ctx.k.attn_factor, positions, ctx.mtab, ctx.rt);
+            else
+                apply_shelf_wave32_kernel<false, 256><<<grid, 32, 0, ctx.st>>>(
+                    x, out, rows, ctx.theta_scale, ctx.k.freq_scale, ctx.k.corr_low, ctx.k.corr_high,
+                    ctx.k.ext_factor, ctx.k.attn_factor, positions, ctx.mtab, ctx.rt);
+        }
+        check_cuda_launch();
+        return;
+    }
     const unsigned threads = (x == out && n_rot == 64 && native_norm_rope_usable(head_dim, n_rot)) ? 32u : 128u;
     const dim3 grid(threads == 32u ? 1u : unsigned((head_dim / 2 + 127) / 128), unsigned(rows));
     STRATA_DISPATCH_TAB(ctx.rt.cos != nullptr, apply, grid, threads, ctx.st, x, out, rows, head_dim, n_rot, ctx.theta_scale,
@@ -249,6 +412,30 @@ void native_qsa_rms_norm_rope(const float* x, int in_stride, const float* gamma,
     // X covers one token's heads. Dense windows keep a single grid row.
     const int width = layout.heads ? layout.heads : rows;
     const dim3 grid(width, rows / width);
+    if (shelf_norm_rope_enabled() && (in_stride & 3) == 0 &&
+        rope_aligned16(x) && rope_aligned16(gamma) && rope_aligned16(out)) {
+        if (head_dim == 128) {
+            if (ctx.rt.cos != nullptr)
+                norm_rope_shelf_wave32_kernel<true, 128><<<grid, 32, 0, ctx.st>>>(
+                    x, in_stride, gamma, out, epsilon, ctx.theta_scale, ctx.k.freq_scale, ctx.k.corr_low,
+                    ctx.k.corr_high, ctx.k.ext_factor, ctx.k.attn_factor, positions, ctx.mtab, ctx.rt, layout.pitch);
+            else
+                norm_rope_shelf_wave32_kernel<false, 128><<<grid, 32, 0, ctx.st>>>(
+                    x, in_stride, gamma, out, epsilon, ctx.theta_scale, ctx.k.freq_scale, ctx.k.corr_low,
+                    ctx.k.corr_high, ctx.k.ext_factor, ctx.k.attn_factor, positions, ctx.mtab, ctx.rt, layout.pitch);
+        } else {
+            if (ctx.rt.cos != nullptr)
+                norm_rope_shelf_wave32_kernel<true, 256><<<grid, 32, 0, ctx.st>>>(
+                    x, in_stride, gamma, out, epsilon, ctx.theta_scale, ctx.k.freq_scale, ctx.k.corr_low,
+                    ctx.k.corr_high, ctx.k.ext_factor, ctx.k.attn_factor, positions, ctx.mtab, ctx.rt, layout.pitch);
+            else
+                norm_rope_shelf_wave32_kernel<false, 256><<<grid, 32, 0, ctx.st>>>(
+                    x, in_stride, gamma, out, epsilon, ctx.theta_scale, ctx.k.freq_scale, ctx.k.corr_low,
+                    ctx.k.corr_high, ctx.k.ext_factor, ctx.k.attn_factor, positions, ctx.mtab, ctx.rt, layout.pitch);
+        }
+        check_cuda_launch();
+        return;
+    }
     if (head_dim == 128) {
         if (ctx.rt.cos != nullptr) {
             norm_rope_kernel<true, 128><<<grid, 128, 0, ctx.st>>>(

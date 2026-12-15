@@ -18,6 +18,14 @@ inline bool two_row_enabled() {
     return true;
 }
 
+inline bool shelf_spec_opt_enabled() {
+    if (const char* v = std::getenv("STRATA_SHELF_SPEC_OPT"); v != nullptr && *v != '\0') {
+        return std::atoi(v) != 0;
+    }
+    const char* off11 = std::getenv("STRATA_GFX11_DEFAULTS");
+    return !(off11 != nullptr && off11[0] == '0');
+}
+
 template <bool NT>
 __device__ __forceinline__ uint4 load_u32x4(const uint4* p) {
 #if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__))
@@ -85,6 +93,48 @@ __device__ __forceinline__ float dot_packed_row(const uint8_t* __restrict__ base
         acc += term;
     }
     return warp_sum(acc);
+}
+
+// Software-pipelined 2-row dot product for gfx1101: issues both rows' NT loads before DP4A ALU chains
+// to overlap VMEM latency with v_dot4_i32_i8 throughput (bit-exact with two dot_packed_row calls).
+template <bool NT>
+__device__ __forceinline__ void dot_packed_row_2x(const uint8_t* __restrict__ base0,
+                                                  const uint8_t* __restrict__ base1,
+                                                  int lane, int b,
+                                                  const int (&u0)[4], const int (&u1)[4],
+                                                  const int (&u4)[4], const int (&u5)[4],
+                                                  const float2 (&ds)[4],
+                                                  float& out0, float& out1) {
+    const auto* q0 = reinterpret_cast<const uint4*>(base0) + lane;
+    const auto* q1 = reinterpret_cast<const uint4*>(base1) + lane;
+    const uint4 a01 = load_u32x4<NT>(q0 + 0);
+    const uint4 a23 = load_u32x4<NT>(q0 + 32);
+    const uint4 b01 = load_u32x4<NT>(q1 + 0);
+    const uint4 b23 = load_u32x4<NT>(q1 + 32);
+    float sc0[4], sc1[4];
+    load_scales4<NT>(base0 + 1024 + 8 * b, sc0);
+    load_scales4<NT>(base1 + 1024 + 8 * b, sc1);
+    const uint32_t w0[8] = {a01.x, a01.y, a01.z, a01.w, a23.x, a23.y, a23.z, a23.w};
+    const uint32_t w1[8] = {b01.x, b01.y, b01.z, b01.w, b23.x, b23.y, b23.z, b23.w};
+    float acc0 = 0.0f, acc1 = 0.0f;
+#pragma unroll
+    for (int g = 0; g < 4; ++g) {
+        int s0 = 0, s1 = 0;
+        const uint32_t v00 = w0[2 * g + 0], v01 = w0[2 * g + 1];
+        s0 = mmvq_dp4a(v00 & 0x0f0f0f0fu, u0[g], s0);
+        s0 = mmvq_dp4a((v00 >> 4) & 0x0f0f0f0fu, u4[g], s0);
+        s0 = mmvq_dp4a(v01 & 0x0f0f0f0fu, u1[g], s0);
+        s0 = mmvq_dp4a((v01 >> 4) & 0x0f0f0f0fu, u5[g], s0);
+        const uint32_t v10 = w1[2 * g + 0], v11 = w1[2 * g + 1];
+        s1 = mmvq_dp4a(v10 & 0x0f0f0f0fu, u0[g], s1);
+        s1 = mmvq_dp4a((v10 >> 4) & 0x0f0f0f0fu, u4[g], s1);
+        s1 = mmvq_dp4a(v11 & 0x0f0f0f0fu, u1[g], s1);
+        s1 = mmvq_dp4a((v11 >> 4) & 0x0f0f0f0fu, u5[g], s1);
+        acc0 += __builtin_fmaf(sc0[g], s0 * ds[g].x - 4.0f * ds[g].y, 0.0f);
+        acc1 += __builtin_fmaf(sc1[g], s1 * ds[g].x - 4.0f * ds[g].y, 0.0f);
+    }
+    out0 = warp_sum(acc0);
+    out1 = warp_sum(acc1);
 }
 
 __device__ __forceinline__ void load_q81_groups(const Q81Block* __restrict__ xb, int iqs,
@@ -260,7 +310,90 @@ __global__ void native_q4_0_packed_mtp_argmax_pass1_kernel(const uint8_t* __rest
         si[warp] = bi;
         ss[warp] = bs;
     }
-    __syncthreads();
+    STRATA_HIP_LDS_BARRIER();
+
+    if (warp == 0) {
+        float wv = (lane < kWarps) ? sm[lane] : __int_as_float(0xff800000);
+        int32_t wi = (lane < kWarps) ? si[lane] : rows;
+        float ws = (lane < kWarps) ? ss[lane] : 0.0f;
+        packed_arg_warp_reduce<4>(wv, wi, ws, rows);
+        if (lane == 0) {
+            scratch[col].max_val[b_idx] = wv;
+            scratch[col].max_idx[b_idx] = wi;
+            scratch[col].sum_exp[b_idx] = ws;
+        }
+    }
+}
+
+__device__ __forceinline__ void packed_arg_push_lane0(float val, int row, int rows,
+                                                      float& bv, int32_t& bi, float& bs) {
+    if (val > bv) {
+        bs = (bi < rows) ? (bs * __expf(bv - val) + 1.0f) : 1.0f;
+        bv = val;
+        bi = row;
+    } else if (val < bv) {
+        bs += __expf(val - bv);
+    } else if (val == bv) {
+        if (bi < rows) {
+            bs += 1.0f;
+            if (row < bi) bi = row;
+        } else {
+            bv = val;
+            bi = row;
+            bs = 1.0f;
+        }
+    }
+}
+
+template <bool NT>
+__launch_bounds__(256, 2)
+__global__ void native_q4_0_packed_mtp_argmax_pass1_2row_kernel(const uint8_t* __restrict__ packed,
+                                                                const Q81Block* __restrict__ x,
+                                                                int rows, PackedArgRow* __restrict__ scratch) {
+    constexpr int kWarps = 8;
+    __shared__ __align__(16) float sm[kWarps];
+    __shared__ __align__(16) int32_t si[kWarps];
+    __shared__ __align__(16) float ss[kWarps];
+
+    const int lane = int(threadIdx.x);
+    const int warp = int(threadIdx.y);
+    const int b_idx = int(blockIdx.x);
+    const int col = int(blockIdx.y);
+    const int nb = int(gridDim.x);
+    const int b = lane >> 1;
+    const int iqs = (lane & 1) << 1;
+
+    int u0[4], u1[4], u4[4], u5[4];
+    float2 ds[4];
+    load_q81_groups(x + std::size_t(col) * blocks + b, iqs, u0, u1, u4, u5, ds);
+
+    float bv = __int_as_float(0xff800000);
+    int32_t bi = rows;
+    float bs = 0.0f;
+
+    const int stride = nb * kWarps;
+    int row = b_idx * kWarps + warp;
+    for (; row + stride < rows; row += 2 * stride) {
+        float val0, val1;
+        dot_packed_row_2x<NT>(packed + std::size_t(row) * row_bytes,
+                              packed + std::size_t(row + stride) * row_bytes,
+                              lane, b, u0, u1, u4, u5, ds, val0, val1);
+        if (lane == 0) {
+            packed_arg_push_lane0(val0, row, rows, bv, bi, bs);
+            packed_arg_push_lane0(val1, row + stride, rows, bv, bi, bs);
+        }
+    }
+    if (row < rows) {
+        const float val = dot_packed_row<NT>(packed + std::size_t(row) * row_bytes, lane, b, u0, u1, u4, u5, ds);
+        if (lane == 0) packed_arg_push_lane0(val, row, rows, bv, bi, bs);
+    }
+
+    if (lane == 0) {
+        sm[warp] = bv;
+        si[warp] = bi;
+        ss[warp] = bs;
+    }
+    STRATA_HIP_LDS_BARRIER();
 
     if (warp == 0) {
         float wv = (lane < kWarps) ? sm[lane] : __int_as_float(0xff800000);
@@ -351,7 +484,14 @@ void project_argmax_prob(const uint8_t* packed, const void* xq, int rows, int co
     const auto* xq_ptr = static_cast<const Q81Block*>(xq);
     auto* sc_ptr = static_cast<PackedArgRow*>(scratch);
     const dim3 grid{static_cast<unsigned>(nb), static_cast<unsigned>(cols)};
-    if (use_nt) {
+    const bool use_2row_argmax = shelf_spec_opt_enabled() && two_row_enabled();
+    if (use_2row_argmax) {
+        if (use_nt) {
+            native_q4_0_packed_mtp_argmax_pass1_2row_kernel<true><<<grid, dim3(32, 8), 0, cs>>>(packed, xq_ptr, rows, sc_ptr);
+        } else {
+            native_q4_0_packed_mtp_argmax_pass1_2row_kernel<false><<<grid, dim3(32, 8), 0, cs>>>(packed, xq_ptr, rows, sc_ptr);
+        }
+    } else if (use_nt) {
         native_q4_0_packed_mtp_argmax_pass1_kernel<true><<<grid, dim3(32, 8), 0, cs>>>(packed, xq_ptr, rows, sc_ptr);
     } else {
         native_q4_0_packed_mtp_argmax_pass1_kernel<false><<<grid, dim3(32, 8), 0, cs>>>(packed, xq_ptr, rows, sc_ptr);

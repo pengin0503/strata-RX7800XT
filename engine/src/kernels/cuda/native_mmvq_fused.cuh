@@ -54,6 +54,44 @@ unsigned native_mmvq_fused(const NativeMmvqProjection* p, int count, const void*
     if (!mmvq_env_flag("STRATA_FUSE_DENSE_PROJ", true) || !g_multi_exact || !stream || !x_q8_1 ||
         (reinterpret_cast<std::uintptr_t>(x_q8_1) & 3))
         return 0;
+
+    // Lane 15 Shelf Wave32 fused pair/triple fast path on gfx1101 (M=1..16, Q4_K / Q5_K / Q6_K / IQ4_XS).
+    // Handled before mmvq_fusion::plan() so mmvq_fused_plan_test's ncols=2..8 contract remains untouched.
+    if (dev_class() == 4 && (count == 2 || count == 3) && p != nullptr && ncols >= 1 && ncols <= 16 &&
+        n_in > 0 && (n_in % 256) == 0 && rdna_shelf_mmvq_opt_enabled() &&
+        b6_rows_mode() <= 0 && !mmvq_force_rows1()) {
+        int i = 0, j = 1;
+        if (p[0].type != p[1].type) {
+            if (count == 3) {
+                j = 2;
+                if (p[0].type != p[2].type) i = 1;
+            }
+        }
+        const int t = p[i].type;
+        if (p[i].type == p[j].type && (t == 12 || t == 13 || t == 14 || t == 23)) {
+            const bool triple = (i == 0 && j == 1 && count == 3 && p[2].type == t);
+            const unsigned mask = triple ? 7u : ((1u << i) | (1u << j));
+            bool packed_hit = false;
+            if (t == 14) {
+                const auto& reg = q6_packed_registry();
+                packed_hit = reg.count(p[i].weights) || reg.count(p[j].weights) || (triple && reg.count(p[2].weights));
+            }
+            const bool tc_takeover = (ncols >= dense_i8_tc_min_t() && dense_i8_tc_type_ok(t) && dense_i8_tc_decode_enabled());
+            if (!packed_hit && !tc_takeover &&
+                !(t == 14 && mmvq_env_flag("STRATA_RDNA3_Q6K_HEAD_W32", false)) &&
+                rdna_mmvq_fused_launch(t,
+                                       p[i].weights, p[i].y, p[i].rows,
+                                       p[j].weights, p[j].y, p[j].rows,
+                                       triple ? p[2].weights : nullptr, triple ? p[2].y : nullptr, triple ? p[2].rows : 0,
+                                       x_q8_1, n_in, ncols, stream)) {
+                launch_check();
+                strata::dispatch::kernel(strata::dispatch::kDense, triple ? 33 : 32, t, n_in,
+                                         p[i].rows + p[j].rows + (triple ? p[2].rows : 0), ncols);
+                return mask;
+            }
+        }
+    }
+
     const auto plan = mmvq_fusion::plan(p, count, n_in, ncols);
     if (!plan.mask || dev_class() != 4 || b6_rows_mode() > 0 || mmvq_force_rows1()) return 0;
 
@@ -61,7 +99,7 @@ unsigned native_mmvq_fused(const NativeMmvqProjection* p, int count, const void*
     // automatic rows1, HIP interleave, Volta or >=8-column Q8 WMMA on this path.
     const int type = plan.a.type;
     if (type == 8) {
-        if (q8_wave_on()) return 0;
+        if (q8_wave_on() && ncols <= 4) return 0;  // q8_wave_mmvq only handles ncols <= 4; allow fusion for 5..7
         if (ncols >= 8 && rdna_q6k_enabled() && mmvq_env_flag("STRATA_RDNA_Q80_WMMA", true)) return 0;
         const auto& reg = q8_packed_registry();
         if (reg.count(plan.a.weights) || reg.count(plan.b.weights) || (plan.c.rows && reg.count(plan.c.weights)))

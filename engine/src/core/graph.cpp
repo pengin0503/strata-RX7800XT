@@ -43,10 +43,12 @@ CapturedGraph& CapturedGraph::operator=(CapturedGraph&& o) noexcept {
         exec_ = o.exec_;
         done_ = o.done_;
         nodes_ = o.nodes_;
+        in_flight_ = o.in_flight_;
         o.graph_ = nullptr;
         o.exec_ = nullptr;
         o.done_ = nullptr;
         o.nodes_ = 0;
+        o.in_flight_ = false;
     }
     return *this;
 }
@@ -57,6 +59,7 @@ void CapturedGraph::reset() {
     if (graph_ != nullptr) { cudaGraphDestroy(graph_); graph_ = nullptr; }
     if (done_ != nullptr) { cudaEventDestroy(done_); done_ = nullptr; }
     nodes_ = 0;
+    in_flight_ = false;
 }
 
 bool CapturedGraph::begin(void* stream, std::string& err) {
@@ -120,10 +123,24 @@ bool CapturedGraph::launch(void* stream, std::string& err) const {
     return launch_unchecked(stream, err);
 }
 
+bool CapturedGraph::launch_async(void* stream, std::string& err) const {
+    if (hip_graph_blocked(err)) return false;
+    return launch_async_unchecked(stream, err);
+}
+
+bool CapturedGraph::launch_async_unchecked(void* stream, std::string& err) const {
+    if (exec_ == nullptr) { err = "launch: not recorded"; return false; }
+    const cudaError_t e = cudaGraphLaunch(exec_, (cudaStream_t) stream);
+    if (e != cudaSuccess) return fail(err, "cudaGraphLaunch", e);
+    in_flight_ = true;
+    return true;
+}
+
 bool CapturedGraph::launch_unchecked(void* stream, std::string& err) const {
     if (exec_ == nullptr || done_ == nullptr) { err = "launch: not recorded"; return false; }
     cudaError_t e = cudaGraphLaunch(exec_, (cudaStream_t) stream);
     if (e != cudaSuccess) return fail(err, "cudaGraphLaunch", e);
+    in_flight_ = true;
     e = cudaEventRecord(done_, (cudaStream_t) stream);
     return e == cudaSuccess ? true : fail(err, "cudaEventRecord", e);
 }
@@ -131,13 +148,18 @@ bool CapturedGraph::launch_unchecked(void* stream, std::string& err) const {
 bool CapturedGraph::wait_ms(int timeout_ms) const {
     if (done_ == nullptr) return false;
     const int clamped_ms = timeout_ms < 0 ? 0 : timeout_ms;
+    // Fast-path completion check before touching steady_clock::now().
+    const cudaError_t q0 = cudaEventQuery(done_);
+    if (q0 == cudaSuccess) { in_flight_ = false; return true; }
+    if (q0 != cudaErrorNotReady || clamped_ms == 0) return false;
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(clamped_ms);
+    uint32_t polls = 0u;
     for (;;) {
-        const cudaError_t q = cudaEventQuery(done_);
-        if (q == cudaSuccess) return true;
-        if (q != cudaErrorNotReady) return false;
-        if (std::chrono::steady_clock::now() >= deadline) return false;
         for (int i = 0; i < 64; ++i) strata_cpu_pause();
+        const cudaError_t q = cudaEventQuery(done_);
+        if (q == cudaSuccess) { in_flight_ = false; return true; }
+        if (q != cudaErrorNotReady) return false;
+        if ((++polls & 15u) == 0u && std::chrono::steady_clock::now() >= deadline) return false;
     }
 }
 
@@ -167,8 +189,15 @@ bool GraphRegistry::record_shape(const ShapeGraphKey& key,
     // Cache hit: promote to MRU without recapturing.
     const auto hit = graphs_.find(key);
     if (hit != graphs_.end()) {
-        lru_order_.splice(lru_order_.begin(), lru_order_, hit->second.lru_it);
-        evict_to_fit(effective_max, vram_budget_bytes_);
+        if (hit->second.lru_it != lru_order_.begin()) {
+            lru_order_.splice(lru_order_.begin(), lru_order_, hit->second.lru_it);
+        }
+        mru_key_ = key;
+        mru_graph_ = &hit->second.graph;
+        has_mru_ = true;
+        if (graphs_.size() > effective_max || current_vram_bytes_ > vram_budget_bytes_) {
+            evict_to_fit(effective_max, vram_budget_bytes_);
+        }
         return true;
     }
 
@@ -217,7 +246,10 @@ bool GraphRegistry::record_shape(const ShapeGraphKey& key,
     if (!g.end_unchecked(stream_, err)) return false;
 
     lru_order_.push_front(key);
-    graphs_.emplace(key, Entry{std::move(g), lru_order_.begin(), est_vram_bytes});
+    const auto ins = graphs_.emplace(key, Entry{std::move(g), lru_order_.begin(), est_vram_bytes});
+    mru_key_ = key;
+    mru_graph_ = &ins.first->second.graph;
+    has_mru_ = true;
     current_vram_bytes_ += est_vram_bytes;
     ++captures_;
     return true;
@@ -228,9 +260,15 @@ const CapturedGraph* GraphRegistry::find(LayerType type, int n_tokens) const {
 }
 
 const CapturedGraph* GraphRegistry::find_shape_unchecked(const ShapeGraphKey& key) const {
+    if (has_mru_ && key == mru_key_) return mru_graph_;
     const auto it = graphs_.find(key);
     if (it == graphs_.end()) return nullptr;
-    lru_order_.splice(lru_order_.begin(), lru_order_, it->second.lru_it);
+    if (it->second.lru_it != lru_order_.begin()) {
+        lru_order_.splice(lru_order_.begin(), lru_order_, it->second.lru_it);
+    }
+    mru_key_ = key;
+    mru_graph_ = &it->second.graph;
+    has_mru_ = true;
     return &it->second.graph;
 }
 
@@ -280,9 +318,38 @@ bool GraphRegistry::launch_shape(const ShapeGraphKey& key, int timeout_ms, std::
     return launch_and_wait(g, timeout_ms, err);
 }
 
+bool GraphRegistry::launch_shape_async(const ShapeGraphKey& key, std::string& err) const {
+    if (hip_graph_blocked(err)) return false;
+    const CapturedGraph* g = (max_shapes_ == 0u || shape_graph_max_shapes(max_shapes_) == 0u)
+        ? nullptr
+        : find_shape_unchecked(key);
+    if (g == nullptr) {
+        char buf[160];
+        std::snprintf(buf, sizeof buf,
+                      "launch_shape_async: no graph recorded for n_tok=%d kv=%u gen=%llu spec=%u",
+                      key.n_tok,
+                      key.kv_bucket,
+                      static_cast<unsigned long long>(key.residency_gen),
+                      static_cast<unsigned>(key.spec_mode));
+        err = buf;
+        return false;
+    }
+    return g->launch_async_unchecked(stream_, err);
+}
+
+bool GraphRegistry::any_in_flight() const noexcept {
+    for (const auto& kv : graphs_) {
+        if (kv.second.graph.in_flight()) return true;
+    }
+    return false;
+}
+
 void GraphRegistry::sync_before_destroy() const {
-    if (stream_ != nullptr && !graphs_.empty()) {
+    if (stream_ != nullptr && any_in_flight()) {
         (void) cudaStreamSynchronize((cudaStream_t) stream_);
+        for (const auto& kv : graphs_) {
+            kv.second.graph.clear_in_flight();
+        }
     }
 }
 
@@ -290,6 +357,7 @@ void GraphRegistry::evict_to_fit(size_t max_entries, uint64_t max_vram_bytes) {
     if (lru_order_.empty()) return;
     if (graphs_.size() <= max_entries && current_vram_bytes_ <= max_vram_bytes) return;
     sync_before_destroy();
+    clear_mru();
     while (!lru_order_.empty() &&
            (graphs_.size() > max_entries || current_vram_bytes_ > max_vram_bytes)) {
         const ShapeGraphKey victim_key = lru_order_.back();
@@ -318,6 +386,7 @@ void GraphRegistry::set_vram_budget_bytes(uint64_t bytes) {
 void GraphRegistry::invalidate_all() {
     if (graphs_.empty()) return;
     sync_before_destroy();
+    clear_mru();
     invalidations_ += graphs_.size();
     graphs_.clear();
     lru_order_.clear();
@@ -334,6 +403,7 @@ size_t GraphRegistry::invalidate_matching(Pred&& pred) {
                 sync_before_destroy();
                 synced = true;
             }
+            clear_mru();
             current_vram_bytes_ = (current_vram_bytes_ >= it->second.est_vram_bytes)
                 ? (current_vram_bytes_ - it->second.est_vram_bytes)
                 : 0u;

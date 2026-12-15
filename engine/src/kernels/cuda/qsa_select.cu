@@ -34,6 +34,8 @@ namespace strata::kernels {
 #include "qsa_select_topk_kernels.cuh"
 #include "qsa_select_int8_hip.cuh"
 #include "qsa_select_topk_split_sample.cuh"
+#include "qsa_select_stream_k01.cuh"
+#include "qsa_select_bound_k02.cuh"
 
 bool qsa_block_scores_slots(const float* const* pooled, const float* const* dead, const float* q_idx,
                             const int32_t* steps, int64_t nq, int64_t max_blocks, const QsaShapes& s, float* scores,
@@ -206,8 +208,8 @@ void qsa_block_scores_rows(const QsaScoreRows& rows, const float* q_idx, const i
         std::exit(1);
     }
     const bool early = scores_early_exit();
-    block_scores_multi_kernel<<<256, SCORE_WARPS * 32, 0, (cudaStream_t) stream>>>(nullptr, nullptr, q_idx, steps, (int) nq,
-                                                                                 max_blocks, scores, early, rows);
+    block_scores_multi_rows_kernel<<<256, SCORE_WARPS * 32, 0, (cudaStream_t) stream>>>(q_idx, steps, (int) nq,
+                                                                                      max_blocks, scores, early, rows);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) { std::fprintf(stderr, "qsa_block_scores_rows: %s\n", cudaGetErrorString(e)); std::exit(1); }
 }
@@ -524,6 +526,43 @@ static void qsa_block_topk_impl(const float* scores, const int32_t* steps, int64
         const char* v = std::getenv("STRATA_TOPK_STREAM");
         return v == nullptr || v[0] != '0';
     }());
+#if defined(__HIPCC__) && defined(STRATA_USE_HIP)
+    // Gate on the graph's fixed capacity (or prefill active_blocks), never a live
+    // decode length. The device reads each replay's true n_bid, n_kv and width
+    // from the step record.
+    const auto* prefix_dev = s.idx_top_k == 2048 && cap == 2051 && env_is_1("STRATA_QSA_PREFIX")
+                                 ? qsa_current_device_props()
+                                 : nullptr;
+    const bool prefix_gfx1101 =
+        prefix_dev != nullptr && prefix_dev->warp_size == 32 && gfx_arch_is(prefix_dev->gcn_arch_name, "gfx1101");
+    const bool wave_gfx1101 = prefix_gfx1101 && env_is_1("STRATA_SHELF_QSA_WAVE");
+    if (!use_wide && !prefix_gfx1101 && reach <= (int64_t) TK_T * TK_PER && env_is_1("STRATA_SHELF_QSA_RADIX11")) {
+        const auto* p = qsa_current_device_props();
+        if (p && p->warp_size == 32 && gfx_arch_is(p->gcn_arch_name, "gfx1101")) {
+            if (reach <= (int64_t) TK_T * 11) {
+                block_topk_radix11_kernel<11><<<(unsigned) nq, TK_T, 0, (cudaStream_t) stream>>>(
+                    scores, steps, max_blocks, cap, ids);
+            } else if (reach <= (int64_t) TK_T * 19) {
+                block_topk_radix11_kernel<19><<<(unsigned) nq, TK_T, 0, (cudaStream_t) stream>>>(
+                    scores, steps, max_blocks, cap, ids);
+            } else {
+                block_topk_radix11_kernel<TK_PER><<<(unsigned) nq, TK_T, 0, (cudaStream_t) stream>>>(
+                    scores, steps, max_blocks, cap, ids);
+            }
+            static thread_local bool reported_r11 = false;
+            if (!reported_r11) {
+                std::fprintf(stderr, "qsa topk: gfx1101 shelf-radix11 (11/11/10) selected stride=%lld reach=%lld
+",
+                             (long long) max_blocks, (long long) reach);
+                reported_r11 = true;
+            }
+            const cudaError_t e = cudaGetLastError();
+            if (e != cudaSuccess) { std::fprintf(stderr, "qsa_block_topk radix11: %s
+", cudaGetErrorString(e)); std::exit(1); }
+            return;
+        }
+    }
+#endif
     if (use_wide) {   // past the register kernel's reach, or Turing's band
 #if !defined(__HIPCC__)
         if (counted && nq <= TS_MAXQ && reach > 28672 && topk_sample_on()) {   // one read of the scores (below ~115K cells the wide kernel is as fast)
@@ -531,16 +570,22 @@ static void qsa_block_topk_impl(const float* scores, const int32_t* steps, int64
             block_topk_wide_kernel<true><<<(unsigned) nq, TK_T, 0, (cudaStream_t) stream>>>(scores, steps, max_blocks, cap, ids);
         } else
 #endif
+#if defined(__HIPCC__) && defined(STRATA_USE_HIP)
+        if (prefix_gfx1101) {
+            block_topk_wide_kernel<false, true><<<(unsigned) nq, TK_T, 0, (cudaStream_t) stream>>>(
+                scores, steps, max_blocks, cap, ids);
+            static thread_local bool reported_wide = false;
+            if (!reported_wide) {
+                std::fprintf(stderr, "qsa topk: gfx1101 prefix wide selected stride=%lld\n", (long long) max_blocks);
+                reported_wide = true;
+            }
+        } else
+#endif
         block_topk_wide_kernel<false><<<(unsigned) nq, TK_T, 0, (cudaStream_t) stream>>>(scores, steps, max_blocks, cap, ids);
     } else if (reach <= (int64_t) TK_T * 11) {
 #if defined(__HIPCC__) && defined(STRATA_USE_HIP)
-        // Gate on the graph's fixed capacity, never its live length. The device
-        // reads each replay's true n_bid, n_kv and width from the step record.
-        const auto* p = !counted && nq <= 8 && max_blocks >= 8192 && s.idx_top_k == 2048 && cap == 2051 &&
-                         env_is_1("STRATA_QSA_PREFIX") ? qsa_current_device_props() : nullptr;
-        if (p && p->warp_size == 32 && gfx_arch_is(p->gcn_arch_name, "gfx1101")) {
-            const bool wave = env_is_1("STRATA_SHELF_QSA_WAVE");
-            if (wave)
+        if (prefix_gfx1101 && reach >= 2048) {
+            if (wave_gfx1101)
                 block_topk_shelf_wave_kernel<<<(unsigned) nq, TK_T, 0, (cudaStream_t) stream>>>(
                     scores, steps, max_blocks, cap, ids);
             else
@@ -549,7 +594,7 @@ static void qsa_block_topk_impl(const float* scores, const int32_t* steps, int64
             static thread_local bool reported = false;
             if (!reported) {
                 std::fprintf(stderr, "qsa topk: gfx1101 %s register<11> selected stride=%lld\n",
-                             wave ? "shelf-wave" : "prefix", (long long) max_blocks);
+                             wave_gfx1101 ? "shelf-wave" : "prefix", (long long) max_blocks);
                 reported = true;
             }
         } else
@@ -558,7 +603,25 @@ static void qsa_block_topk_impl(const float* scores, const int32_t* steps, int64
             block_topk_reg_kernel<11><<<(unsigned) nq, TK_T, 0, (cudaStream_t) stream>>>(scores, steps, max_blocks, cap, ids);
         }
     } else if (reach <= (int64_t) TK_T * 19) {
-        block_topk_reg_kernel<19><<<(unsigned) nq, TK_T, 0, (cudaStream_t) stream>>>(scores, steps, max_blocks, cap, ids);
+#if defined(__HIPCC__) && defined(STRATA_USE_HIP)
+        if (prefix_gfx1101) {
+            if (wave_gfx1101)
+                block_topk_shelf_wave19_kernel<<<(unsigned) nq, TK_T, 0, (cudaStream_t) stream>>>(
+                    scores, steps, max_blocks, cap, ids);
+            else
+                block_topk_reg_kernel<19, true><<<(unsigned) nq, TK_T, 0, (cudaStream_t) stream>>>(
+                    scores, steps, max_blocks, cap, ids);
+            static thread_local bool reported19 = false;
+            if (!reported19) {
+                std::fprintf(stderr, "qsa topk: gfx1101 %s register<19> selected stride=%lld\n",
+                             wave_gfx1101 ? "shelf-wave" : "prefix", (long long) max_blocks);
+                reported19 = true;
+            }
+        } else
+#endif
+        {
+            block_topk_reg_kernel<19><<<(unsigned) nq, TK_T, 0, (cudaStream_t) stream>>>(scores, steps, max_blocks, cap, ids);
+        }
     } else if (reach <= (int64_t) TK_T * TK_PER) {
         block_topk_reg_kernel<TK_PER><<<(unsigned) nq, TK_T, 0, (cudaStream_t) stream>>>(scores, steps, max_blocks, cap, ids);
     } else {
@@ -768,6 +831,108 @@ void qsa_block_scores_long(const float* pooled, const float* dead, const float* 
 }
 
 
+#include "qsa_select_hier_hip.cuh"
+#include "qsa_select_two_stage_hip.cuh"
 #include "qsa_select_two_pass.cuh"
+
+// ---- 3-K01: Chunked QSA score-and-merge selection ----
+bool qsa_stream_select_on() {
+    static const bool on = env_is_1("STRATA_QSA_STREAM_SELECT");
+    return on;
+}
+int64_t qsa_stream_select_min_blocks() {
+    static const int64_t min_b = [] {
+        const char* v = std::getenv("STRATA_QSA_STREAM_SELECT_MIN");
+        return (v != nullptr && v[0] != '\0') ? (int64_t) std::atoll(v) : (int64_t) 4096;
+    }();
+    return min_b;
+}
+uint64_t qsa_stream_select_scratch_bytes(int64_t sel_batch, int64_t cap) {
+    if (sel_batch <= 0 || cap <= 0 || (cap + R - 1) / R > K01_MAX_KEEP) return 0;
+    return k01_scratch_bytes_impl(sel_batch);
+}
+bool qsa_block_select_stream(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps,
+                             int64_t nq, int64_t nq_cap, int64_t max_blocks, int64_t cap, const QsaShapes& s,
+                             int32_t* ids, void* scratch, uint64_t scratch_bytes, void* stream,
+                             int64_t active_blocks) {
+    if (nq <= 0) return true;
+    const int k_keep = (int) ((cap + R - 1) / R);
+    if (s.idx_dim != IDX_DIM || s.idx_n_head != IDX_HEADS || s.idx_block != R ||
+        k_keep <= 0 || k_keep > K01_MAX_KEEP || nq > nq_cap || scratch == nullptr ||
+        scratch_bytes < k01_scratch_bytes_impl(nq_cap)) {
+        return false;
+    }
+    const int64_t reach = (active_blocks > 0 && active_blocks <= max_blocks) ? active_blocks : max_blocks;
+    const int64_t max_complete = reach > 0 ? (reach - 1) : 0;  // blocks 0..n_bid-1
+    const K01ScratchLayout lay = k01_bind_scratch(scratch, nq_cap);
+    const cudaStream_t st = (cudaStream_t) stream;
+
+    int ci = 0;
+    for (int64_t c0 = 0; c0 < max_complete; c0 += K01_CHUNK_BLOCKS, ++ci) {
+        const int64_t c1 = (c0 + K01_CHUNK_BLOCKS < max_complete) ? (c0 + K01_CHUNK_BLOCKS) : max_complete;
+        const int64_t clen = c1 - c0;
+        const dim3 sgrid((unsigned) ((clen + SCORE_WARPS - 1) / SCORE_WARPS),
+                         (unsigned) ((nq + K01_SCORE_Q - 1) / K01_SCORE_Q));
+        k01_score_chunk_kernel<<<sgrid, SCORE_WARPS * 32, 0, st>>>(pooled, q_idx, steps, nq, c0, c1, lay.tile_scores);
+        const K01Cand* in_list  = (ci & 1) ? lay.list_b : lay.list_a;
+        K01Cand*       out_list = (ci & 1) ? lay.list_a : lay.list_b;
+        k01_merge_chunk_kernel<<<(unsigned) nq, K01_T, 0, st>>>(lay.tile_scores, in_list, out_list, steps, c0, c1,
+                                                                k_keep);
+    }
+    k01_score_tail_kernel<<<(unsigned) nq, 32, 0, st>>>(dead, q_idx, steps, lay.tail_scores);
+    k01_finalize_topk_kernel<<<(unsigned) nq, K01_T, 0, st>>>(lay.list_a, lay.list_b, lay.tail_scores, steps, cap,
+                                                              k_keep, ids);
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) {
+        std::fprintf(stderr, "qsa_block_select_stream: %s\n", cudaGetErrorString(e));
+        std::exit(1);
+    }
+    return true;
+}
+
+// ---- 3-K02: Exact upper/lower-bound group pruning ----
+bool qsa_bound_prune_on() {
+    static const bool on = env_is_1("STRATA_QSA_BOUND_PRUNE");
+    return on;
+}
+bool qsa_bound_stats_on() {
+    static const bool on = env_is_1("STRATA_QSA_BOUND_STATS");
+    return on;
+}
+bool qsa_block_scores_pruned(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps,
+                             int64_t nq, int64_t max_blocks, const QsaShapes& s, float* scores,
+                             const QsaBoundLayerState& layer, const QsaBoundScratch& scratch, void* stream) {
+    if (nq <= 0) return true;
+    if (s.idx_dim != IDX_DIM || s.idx_n_head != IDX_HEADS || s.idx_block != R || nq > MQ || nq > scratch.max_nq ||
+        layer.grp_min == nullptr || layer.grp_max == nullptr || layer.grp_valid == nullptr ||
+        layer.grp_built == nullptr || layer.grp_sig == nullptr || layer.max_groups <= K02_SEED_GRPS ||
+        scratch.ub == nullptr || scratch.seed_mask == nullptr || scratch.tau_key == nullptr ||
+        scratch.prune_active == nullptr || scratch.max_groups < layer.max_groups) {
+        return false;
+    }
+#if (defined(__HIP_PLATFORM_AMD__) || defined(STRATA_USE_HIP)) && defined(__HIPCC__)
+    if (qsa_idx8_hip_config().enabled) return false;  // 3-K02 targets FP32 pooled keys (INDEXER_INT8 off)
+#endif
+    const cudaStream_t st = (cudaStream_t) stream;
+    const unsigned sync_grid = (unsigned) (layer.max_groups < 64 ? layer.max_groups : 64);
+    k02_sync_groups_kernel<<<sync_grid, K02_T, 0, st>>>(pooled, steps, layer.grp_min, layer.grp_max, layer.grp_valid,
+                                                        layer.grp_built, layer.grp_sig, layer.max_groups);
+    k02_sync_commit_kernel<<<1, 32, 0, st>>>(pooled, steps, layer.grp_built, layer.grp_sig, layer.max_groups);
+    const unsigned ub_grid = (unsigned) ((layer.max_groups + SCORE_WARPS - 1) / SCORE_WARPS);
+    k02_group_ub_kernel<<<(ub_grid < 256u ? ub_grid : 256u), SCORE_WARPS * 32, 0, st>>>(
+        layer.grp_min, layer.grp_max, layer.grp_valid, q_idx, steps, (int) nq, layer.max_groups, scratch.ub);
+    k02_seed_and_thresh_kernel<<<(unsigned) nq, K02_T, 0, st>>>(
+        pooled, q_idx, steps, scratch.ub, max_blocks, layer.max_groups, scores, scratch.seed_mask,
+        scratch.tau_key, scratch.prune_active);
+    k02_score_remaining_kernel<<<256, SCORE_WARPS * 32, 0, st>>>(
+        pooled, dead, q_idx, steps, layer.grp_valid, scratch.ub, scratch.seed_mask, scratch.tau_key,
+        scratch.prune_active, (int) nq, max_blocks, layer.max_groups, scores, scratch.stats);
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) {
+        std::fprintf(stderr, "qsa_block_scores_pruned: %s\n", cudaGetErrorString(e));
+        std::exit(1);
+    }
+    return true;
+}
 
 }  // namespace strata::kernels

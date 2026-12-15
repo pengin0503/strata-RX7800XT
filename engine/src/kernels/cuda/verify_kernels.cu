@@ -143,6 +143,45 @@ __device__ __forceinline__ float vk_nt_load_half_f32(const __half* ptr) {
 #endif
 }
 
+// Lane 17: Shelf Wave32 verify/MTP optimizations for RDNA3/gfx1101 (default ON, opt-out via STRATA_SHELF_SPEC_OPT=0).
+inline bool vk_shelf_spec_opt_enabled() {
+    static std::atomic<int> cached{-2};  // -2 uninit, 0 off, 1 force-on, 2 def-on, 3 def-off
+    int st = cached.load(std::memory_order_relaxed);
+    if (st == -2) {
+        const char* v = std::getenv("STRATA_SHELF_SPEC_OPT");
+        if (v != nullptr && v[0] != '\0') {
+            st = (std::atoi(v) != 0) ? 1 : 0;
+        } else {
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+            const char* off11 = std::getenv("STRATA_GFX11_DEFAULTS");
+            st = (off11 != nullptr && off11[0] == '0') ? 3 : 2;
+#else
+            st = 3;
+#endif
+        }
+        cached.store(st, std::memory_order_relaxed);
+    }
+    if (st == 0 || st == 3) return false;
+    if (st == 1) return true;
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+    static std::atomic<int> arch[64]{};  // 0 unknown, 1 RDNA3/4 Wave32, 2 other
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
+    int a = arch[dev].load(std::memory_order_acquire);
+    if (a == 0) {
+        cudaDeviceProp p{};
+        const bool ok = cudaGetDeviceProperties(&p, dev) == cudaSuccess &&
+                        (strata::kernels::gfx_arch_is_gfx12(p.gcnArchName) ||
+                         strata::kernels::gfx_arch_is_discrete_rdna3(p.gcnArchName));
+        a = ok ? 1 : 2;
+        arch[dev].store(a, std::memory_order_release);
+    }
+    return a == 1;
+#else
+    return false;
+#endif
+}
+
 }  // namespace
 
 #include "verify_kernels_gdn.cuh"

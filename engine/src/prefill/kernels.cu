@@ -103,6 +103,7 @@ inline bool pf_env_gdn_head() { static std::atomic<int> c{-1}; return pf_env_fla
 #if defined(__HIPCC__)
 inline int pf_env_gdn_pp() { static std::atomic<int> c{INT_MIN}; return pf_env_int_cached(c, "STRATA_GDN_PP", 0); }
 inline bool pf_env_gdn_noy() { static std::atomic<int> c{-1}; return pf_env_flag_cached(c, "STRATA_GDN_NOY", false); }
+inline bool pf_env_gdn_ab_fuse() { static std::atomic<int> c{-1}; return pf_env_flag_cached(c, "STRATA_GDN_AB_FUSE", false); }
 #else
 inline bool pf_env_gdn_chunked() { static std::atomic<int> c{-1}; return pf_env_flag_cached(c, "STRATA_GDN_CHUNKED", false); }
 inline bool pf_env_gdn_tc() { static std::atomic<int> c{-1}; return pf_env_flag_cached(c, "STRATA_GDN_TC", false); }
@@ -338,6 +339,28 @@ void gdn_gates(const float* ab, const float* dt, const float* ssm_a, float* gate
     if (T <= 0) return;
     gdn_gates_kernel<<<blocks_for(T * HV), 256, 0, (GpuStream) stream>>>(ab, dt, ssm_a, gate, beta, T);
     check("gdn_gates");
+}
+
+bool gdn_ab_gates_fused(const uint16_t* x, const uint16_t* wa, const uint16_t* wb,
+                        const float* dt, const float* ssm_a, float* gate, float* beta, int64_t T, void* stream) {
+#if defined(__HIPCC__)
+    if (!pf_env_gdn_ab_fuse() || T <= 0) return false;
+    static strata::core::PerDeviceFlag<> gfx11_dev;
+    int dev = 0;
+    if (hipGetDevice(&dev) != hipSuccess) { (void) hipGetLastError(); return false; }
+    const bool gfx11 = gfx11_dev.get(dev, [](int d) {
+        hipDeviceProp_t p{};
+        return hipGetDeviceProperties(&p, d) == hipSuccess && strata::kernels::gfx_arch_is_gfx11_wmma(p.gcnArchName);
+    });
+    if (!gfx11) return false;
+    const unsigned grid = (unsigned) ((T + AB_BM - 1) / AB_BM);
+    gdn_ab_gates_wmma_kernel<<<grid, 128, 0, (GpuStream) stream>>>(x, wa, wb, dt, ssm_a, gate, beta, T);
+    check("gdn_ab_gates_fused");
+    return true;
+#else
+    (void) x; (void) wa; (void) wb; (void) dt; (void) ssm_a; (void) gate; (void) beta; (void) T; (void) stream;
+    return false;
+#endif
 }
 
 void gdn_conv(float* history, const float* qkv, const float* conv_w, float* h, int64_t T, float eps, void* stream) {

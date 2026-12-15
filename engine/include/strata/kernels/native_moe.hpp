@@ -40,4 +40,8 @@ void native_moe_combine_multi_hits(const float* hits, const float* weights, cons
 void native_moe_combine_multi_hits_gated(const float* hits, const float* weights, const float* shared,
                                          const float* shared_gate, float* output, int64_t n_embd, int64_t k, int n_tok,
                                          void* stream);
+/// Lane 14: ZADD=false gated combine (for non-ZADD / single-token Phase-3 shared-gate fold).
+void native_moe_combine_multi_gated(const float* parts, const float* weights, const float* shared,
+                                    const float* shared_gate, float* output, int64_t n_embd, int64_t k, int n_tok,
+                                    void* stream);
 }

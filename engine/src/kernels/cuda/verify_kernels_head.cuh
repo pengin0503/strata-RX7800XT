@@ -77,6 +77,9 @@ __global__ void STRATA_VK_LAUNCH_BOUNDS(256, 2) mtp_select_kernel(const float* _
         const int64_t n4 = stride >> 2;
         float4* d4 = reinterpret_cast<float4*>(R_dst);
         const float4* s4 = reinterpret_cast<const float4*>(s);
+#if defined(__HIPCC__)
+#pragma unroll 4
+#endif
         for (int64_t i = i0; i < n4; i += step) d4[i] = __ldg(s4 + i);
         for (int64_t i = (n4 << 2) + i0; i < stride; i += step) R_dst[i] = s[i];
     } else {
@@ -122,9 +125,18 @@ __global__ void STRATA_VK_LAUNCH_BOUNDS(256, 2) copy_row_to_first_kernel(const i
     const int64_t i0 = (int64_t) blockIdx.x * blockDim.x + threadIdx.x, st = (int64_t) gridDim.x * blockDim.x;
     copy_row_to_first_buf(a, a_n, row, i0, st);
     copy_row_to_first_buf(b, b_n, row, i0, st);
-    // Q8_1 blocks are 36 bytes. Even odd block counts have aligned
-    // 32-bit words, but a float4 load could be misaligned.
-    for (int64_t i = i0; i < q_words; i += st) q[i] = q[row * q_words + i];
+    // Shelf mtp_batch_ops.hip copy_bytes_vec pattern: 16B uint4 vectorized copy when both dst and src
+    // are 16-byte aligned (true for all even Q8_1 block counts, e.g. N=2048 -> 2304 B), else uint32_t.
+    uint32_t* q_src = q + row * q_words;
+    if (((reinterpret_cast<uintptr_t>(q) | reinterpret_cast<uintptr_t>(q_src)) & 15u) == 0u && q_words >= 4) {
+        const int64_t q4 = q_words >> 2;
+        uint4* d4 = reinterpret_cast<uint4*>(q);
+        const uint4* s4 = reinterpret_cast<const uint4*>(q_src);
+        for (int64_t i = i0; i < q4; i += st) d4[i] = __ldg(s4 + i);
+        for (int64_t i = (q4 << 2) + i0; i < q_words; i += st) q[i] = q_src[i];
+    } else {
+        for (int64_t i = i0; i < q_words; i += st) q[i] = q_src[i];
+    }
 }
 }  // namespace
 
@@ -337,6 +349,124 @@ guarded_argmax_rows_kernel(const float* __restrict__ logits, int n, int span, Ar
 }
 #endif
 
+// Shelf zero-atomic 2-pass Wave32 hierarchical argmax (eliminates atomicAdd + __threadfence() MALL stalls on gfx1101).
+template<bool Guard>
+__device__ __forceinline__ void argmax_pass1_body(const float* __restrict__ logits, int n, int per_block,
+                                                  ArgRow* __restrict__ rows) {
+    const int row = (int) blockIdx.y, b = (int) blockIdx.x, nb = (int) gridDim.x;
+    const float* l = logits + (size_t) row * n;
+    int lo, hi;
+    if constexpr (Guard) {
+        const guarded_head::Plan layout{per_block, nb / guarded_head::stripes};
+        const auto range = layout.range(b, n);
+        lo = range.first; hi = range.end;
+    } else {
+        lo = b * per_block; hi = min(n, lo + per_block);
+    }
+    int bad = 0;
+    float bv = __int_as_float(0xff800000);
+    int bi = n;
+    if (((reinterpret_cast<uintptr_t>(l) & 15u) == 0u) && ((hi - lo) >= 4)) {
+        const int lo4 = (lo + 3) & ~3;
+        const int hi4 = hi & ~3;
+        for (int v = lo + (int) threadIdx.x; v < lo4; v += (int) blockDim.x) {
+            const float s = l[v];
+            if constexpr (Guard) bad |= guarded_head::nonfinite(__float_as_uint(s));
+            if (s > bv) { bv = s; bi = v; }
+        }
+        const float4* l4 = reinterpret_cast<const float4*>(l);
+        const int v4_hi = hi4 >> 2;
+        for (int v4 = (lo4 >> 2) + (int) threadIdx.x; v4 < v4_hi; v4 += (int) blockDim.x) {
+            const float4 q = __ldg(l4 + v4);
+            const int base = v4 << 2;
+            if constexpr (Guard) {
+                bad |= guarded_head::nonfinite(__float_as_uint(q.x)) |
+                       guarded_head::nonfinite(__float_as_uint(q.y)) |
+                       guarded_head::nonfinite(__float_as_uint(q.z)) |
+                       guarded_head::nonfinite(__float_as_uint(q.w));
+            }
+            if (q.x > bv) { bv = q.x; bi = base; }
+            if (q.y > bv) { bv = q.y; bi = base + 1; }
+            if (q.z > bv) { bv = q.z; bi = base + 2; }
+            if (q.w > bv) { bv = q.w; bi = base + 3; }
+        }
+        for (int v = hi4 + (int) threadIdx.x; v < hi; v += (int) blockDim.x) {
+            const float s = l[v];
+            if constexpr (Guard) bad |= guarded_head::nonfinite(__float_as_uint(s));
+            if (s > bv) { bv = s; bi = v; }
+        }
+    } else {
+        for (int v = lo + (int) threadIdx.x; v < hi; v += (int) blockDim.x) {
+            const float s = l[v];
+            if constexpr (Guard) bad |= guarded_head::nonfinite(__float_as_uint(s));
+            if (s > bv) { bv = s; bi = v; }
+        }
+    }
+    __shared__ __align__(16) float sv[8];
+    __shared__ __align__(16) int si[8];
+    arg_block<Guard>(bv, bi, n, bad, sv, si);
+    if (threadIdx.x == 0) {
+        rows[row].v[b] = bv;
+        rows[row].i[b] = Guard ? guarded_head::pack(bi, bad != 0) : bi;
+    }
+}
+
+__global__ void STRATA_VK_LAUNCH_BOUNDS(kArgThreads, 2)
+argmax_rows_pass1_kernel(const float* __restrict__ logits, int n, int per_block, ArgRow* __restrict__ rows) {
+    argmax_pass1_body<false>(logits, n, per_block, rows);
+}
+
+__global__ void STRATA_VK_LAUNCH_BOUNDS(32, 8)
+argmax_rows_pass2_kernel(const ArgRow* __restrict__ rows, int nb, int n, int idx_offset,
+                         float* __restrict__ out_val, int32_t* __restrict__ out) {
+    const int row = (int) blockIdx.x;
+    const int lane = (int) threadIdx.x;
+    float bv = __int_as_float(0xff800000);
+    int bi = n;
+    for (int i = lane; i < nb; i += 32) {
+        arg_take(rows[row].v[i], rows[row].i[i], bv, bi);
+    }
+    arg_warp_reduce<16>(bv, bi);
+    if (lane == 0) {
+        if (out_val != nullptr) out_val[row] = bv;
+        out[row] = bi < n ? (bi + idx_offset) : idx_offset;
+    }
+}
+
+#if defined(STRATA_USE_HIP)
+__global__ void STRATA_VK_LAUNCH_BOUNDS(kArgThreads, 2)
+guarded_argmax_pass1_kernel(const float* __restrict__ logits, int n, int span, ArgRow* __restrict__ rows) {
+    argmax_pass1_body<true>(logits, n, span, rows);
+}
+
+__global__ void STRATA_VK_LAUNCH_BOUNDS(128, 4)
+guarded_argmax_pass2_kernel(const ArgRow* __restrict__ rows, int nb, int n,
+                            int32_t* __restrict__ out, uint32_t* __restrict__ flags) {
+    const int row = (int) blockIdx.x;
+    const int tid = (int) threadIdx.x;
+    float bv = __int_as_float(0xff800000);
+    int bi = n;
+    if (tid < nb) {
+        bv = rows[row].v[tid];
+        bi = guarded_head::unpack(rows[row].i[tid]);
+    }
+    if (tid < kNonfiniteBlocks) {
+        int any_bad = 0;
+        for (int i = tid; i < nb; i += kNonfiniteBlocks) {
+            any_bad |= (rows[row].i[i] < 0);
+        }
+        flags[(size_t) row * kNonfiniteBlocks + tid] = (uint32_t) any_bad;
+    }
+    __shared__ __align__(16) float sv[4];
+    __shared__ __align__(16) int si[4];
+    int dummy_bad = 0;
+    arg_block<false>(bv, bi, n, dummy_bad, sv, si);
+    if (tid == 0) {
+        out[row] = bi < n ? bi : 0;
+    }
+}
+#endif
+
 __global__ void __launch_bounds__(256) argmax_merge_halves_kernel(const float* __restrict__ v0, const int32_t* __restrict__ i0,
                                            const float* __restrict__ v1, const int32_t* __restrict__ i1,
                                            int n_rows, int32_t* __restrict__ out) {
@@ -402,6 +532,40 @@ __global__ void STRATA_VK_LAUNCH_BOUNDS(1024 / kTopBlocks, 4) row_top_prob_split
     }
 }
 
+// Shelf zero-atomic 2-pass Wave32 row_top_prob (eliminates atomicAdd + dual __threadfence() on gfx1101).
+__global__ void STRATA_VK_LAUNCH_BOUNDS(1024 / kTopBlocks, 4)
+row_top_prob_pass1_kernel(const float* __restrict__ logits, int n_vocab, const int32_t* __restrict__ ids,
+                          TopRow* __restrict__ rows) {
+    const int row = (int) blockIdx.y;
+    const int32_t id = ids[row];
+    if (id < 0 || id >= n_vocab) return;
+    const float* l = logits + (size_t) row * n_vocab;
+    const float m = l[id];
+    const int vt = (int) (blockIdx.x * blockDim.x + threadIdx.x);
+    float s = row_top_prob_accum(l, n_vocab, vt, m);
+    s = vk_warp_sum_f32(s);
+    if ((threadIdx.x & 31) == 0) rows[row].parts[vt >> 5] = s;
+}
+
+template <bool Map, typename Id>
+__global__ void STRATA_VK_LAUNCH_BOUNDS(32, 8)
+row_top_prob_pass2_kernel(const TopRow* __restrict__ rows, int n_vocab, Id* __restrict__ ids,
+                          float* __restrict__ probs, const int32_t* __restrict__ dvocab) {
+    const int row = (int) blockIdx.x;
+    const int lane = (int) threadIdx.x;
+    const int32_t id = ids[row];
+    if (id < 0 || id >= n_vocab) {
+        if (lane == 0) probs[row] = 0.0f;
+        return;
+    }
+    float tot = rows[row].parts[lane];
+    tot = vk_warp_sum_f32(tot);
+    if (lane == 0) {
+        probs[row] = (tot > 0.0f && isfinite(tot)) ? (1.0f / tot) : 0.0f;
+        if constexpr (Map) ids[row] = dvocab[id];
+    }
+}
+
 // Wave S2 (STRATA_QWEN4_DRAFT_HEAD2=1, opt-in, default OFF, Delta-KLD=0.0):
 // Zero-atomic 2-pass Wave32 fused argmax + top-1 softmax probability + optional dvocab id mapping.
 // Uses Wave32 DPP / __shfl_xor_sync with lowest-index tie-break, zero atomicAdd, zero __threadfence().
@@ -418,8 +582,8 @@ static_assert(sizeof(DraftHead2Row) <= sizeof(ArgRow),
 
 __device__ __forceinline__ void draft_head2_combine(float& bv, int32_t& bi, float& bs,
                                                     float ov, int32_t oi, float os, int32_t none) {
-    if (oi >= none) return;
-    if (bi >= none) {
+    if (oi >= none || isnan(ov)) return;
+    if (bi >= none || isnan(bv)) {
         bv = ov;
         bi = oi;
         bs = os;
@@ -573,7 +737,17 @@ void argmax_rows_val_idx(const float* logits, int n_rows, int n, int idx_offset,
     if (n_rows <= 0 || n <= 0) return;
     const int nb = std::min(kArgMaxBlocks, std::max(1, (n + 4095) / 4096));
     const int per_block = (n + nb - 1) / nb;
-    argmax_rows_kernel<<<dim3((unsigned) nb, (unsigned) n_rows), kArgThreads, 0, (cudaStream_t) stream>>>(
+    cudaStream_t st = (cudaStream_t) stream;
+    if (vk_shelf_spec_opt_enabled()) {
+        argmax_rows_pass1_kernel<<<dim3((unsigned) nb, (unsigned) n_rows), kArgThreads, 0, st>>>(
+            logits, n, per_block, (ArgRow*) scratch);
+        check("argmax_rows_pass1");
+        argmax_rows_pass2_kernel<<<(unsigned) n_rows, 32, 0, st>>>(
+            (const ArgRow*) scratch, nb, n, idx_offset, out_val, out_idx);
+        check("argmax_rows_pass2");
+        return;
+    }
+    argmax_rows_kernel<<<dim3((unsigned) nb, (unsigned) n_rows), kArgThreads, 0, st>>>(
         logits, n, per_block, idx_offset, (ArgRow*) scratch, out_val, out_idx);
     check("argmax_rows_val_idx");
 }
@@ -602,8 +776,19 @@ bool try_guarded_argmax_rows(const float* logits, int n_rows, int n, void* scrat
 #endif
     if (!enabled)
         return false;
+    cudaStream_t st = (cudaStream_t) stream;
+    if (vk_shelf_spec_opt_enabled()) {
+        const int nb = layout.blocks();
+        guarded_argmax_pass1_kernel<<<dim3((unsigned) nb, (unsigned) n_rows), kArgThreads, 0, st>>>(
+            logits, n, layout.span, (ArgRow*) scratch);
+        check("guarded_argmax_pass1");
+        guarded_argmax_pass2_kernel<<<(unsigned) n_rows, 128, 0, st>>>(
+            (const ArgRow*) scratch, nb, n, out, flags);
+        check("guarded_argmax_pass2");
+        return true;
+    }
     guarded_argmax_rows_kernel<<<dim3((unsigned) layout.blocks(), (unsigned) n_rows), kArgThreads, 0,
-                                 (cudaStream_t) stream>>>(logits, n, layout.span, (ArgRow*) scratch, out, flags);
+                                 st>>>(logits, n, layout.span, (ArgRow*) scratch, out, flags);
     check("guarded_argmax_rows");
     return true;
 }
@@ -623,7 +808,17 @@ uint64_t row_top_prob_scratch_bytes(int n_rows) { return (uint64_t) n_rows * siz
 void row_top_prob_split(const float* logits, int n_rows, int n_vocab, const int32_t* ids, float* probs, void* scratch,
                         void* stream) {
     if (n_rows <= 0 || n_vocab <= 0) return;
-    row_top_prob_split_kernel<false><<<dim3(kTopBlocks, (unsigned) n_rows), 1024 / kTopBlocks, 0, (cudaStream_t) stream>>>(
+    cudaStream_t st = (cudaStream_t) stream;
+    if (vk_shelf_spec_opt_enabled()) {
+        row_top_prob_pass1_kernel<<<dim3(kTopBlocks, (unsigned) n_rows), 1024 / kTopBlocks, 0, st>>>(
+            logits, n_vocab, ids, (TopRow*) scratch);
+        check("row_top_prob_pass1");
+        row_top_prob_pass2_kernel<false><<<(unsigned) n_rows, 32, 0, st>>>(
+            (const TopRow*) scratch, n_vocab, ids, probs, nullptr);
+        check("row_top_prob_pass2");
+        return;
+    }
+    row_top_prob_split_kernel<false><<<dim3(kTopBlocks, (unsigned) n_rows), 1024 / kTopBlocks, 0, st>>>(
         logits, n_vocab, ids, probs, (TopRow*) scratch, nullptr);
     check("row_top_prob_split");
 }
@@ -678,8 +873,18 @@ void draft_top_prob(const float* logits, int n_rows, int n_vocab, int32_t* ids, 
     const bool split = multi_block_head_ops();
 #if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
     if (split && dvocab) {
+        cudaStream_t st = (cudaStream_t) stream;
+        if (vk_shelf_spec_opt_enabled()) {
+            row_top_prob_pass1_kernel<<<dim3(kTopBlocks, (unsigned) n_rows), 1024 / kTopBlocks, 0, st>>>(
+                logits, n_vocab, ids, (TopRow*) scratch);
+            check("draft_top_prob_pass1");
+            row_top_prob_pass2_kernel<true><<<(unsigned) n_rows, 32, 0, st>>>(
+                (const TopRow*) scratch, n_vocab, ids, probs, dvocab);
+            check("draft_top_prob_pass2");
+            return;
+        }
         row_top_prob_split_kernel<true><<<dim3(kTopBlocks, (unsigned) n_rows), 1024 / kTopBlocks, 0,
-                                          (cudaStream_t) stream>>>(logits, n_vocab, ids, probs, (TopRow*) scratch, dvocab);
+                                          st>>>(logits, n_vocab, ids, probs, (TopRow*) scratch, dvocab);
         check("draft_top_prob");
         return;
     }

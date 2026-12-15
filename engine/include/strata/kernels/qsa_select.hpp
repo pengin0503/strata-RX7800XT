@@ -139,4 +139,42 @@ void qsa_two_pass_check(const float* scores, const int32_t* ids, const float* re
 /// The counters (two_pass::kStatCount of them, this device), read on `stream` (synchronized); reset: zeroed after.
 bool qsa_two_pass_stats(unsigned long long* out, bool reset, void* stream);
 
+/// 3-K01 (opt-in STRATA_QSA_STREAM_SELECT=1, default OFF): chunked QSA score-and-merge selection for long-context
+/// prefill. Eliminates full [sel_batch, max_blocks] score buffer by streaming 512-block chunks and merging top-513
+/// complete blocks + independent tail block. Bit-identical selection IDs to block_scores_kernel + block_topk_kernel.
+bool qsa_stream_select_on();
+int64_t qsa_stream_select_min_blocks();
+uint64_t qsa_stream_select_scratch_bytes(int64_t sel_batch, int64_t cap);
+bool qsa_block_select_stream(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps,
+                             int64_t nq, int64_t nq_cap, int64_t max_blocks, int64_t cap, const QsaShapes& s,
+                             int32_t* ids, void* scratch, uint64_t scratch_bytes, void* stream,
+                             int64_t active_blocks);
+
+/// 3-K02 (opt-in STRATA_QSA_BOUND_PRUNE=1, default OFF): exact IEEE-754 upper/lower-bound group pruning for decode/
+/// verify QSA block scores (wired into normal HIP path where select_long_on == false). 100% graph-capturable and
+/// rollback-safe; bit-identical selection IDs (Delta-KLD = 0.0).
+inline constexpr int kQsaBoundGroupBlocks = 32;
+struct QsaBoundLayerState {
+    float* grp_min = nullptr;      ///< [max_groups, idx_dim]
+    float* grp_max = nullptr;      ///< [max_groups, idx_dim]
+    uint8_t* grp_valid = nullptr;  ///< [max_groups] 1 iff all 32*128 elements finite
+    int32_t* grp_built = nullptr;  ///< [1] number of committed groups built
+    uint64_t* grp_sig = nullptr;   ///< [1] block-0 signature for snapshot/session invalidation
+    int64_t max_groups = 0;
+};
+struct QsaBoundScratch {
+    float* ub = nullptr;                 ///< [max_nq, max_groups]
+    uint8_t* seed_mask = nullptr;        ///< [max_nq, max_groups]
+    uint32_t* tau_key = nullptr;         ///< [max_nq]
+    int32_t* prune_active = nullptr;     ///< [max_nq]
+    unsigned long long* stats = nullptr; ///< optional [2]: {pruned_groups, evaluated_groups}
+    int64_t max_nq = 0;
+    int64_t max_groups = 0;
+};
+bool qsa_bound_prune_on();
+bool qsa_bound_stats_on();
+bool qsa_block_scores_pruned(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps,
+                             int64_t nq, int64_t max_blocks, const QsaShapes& s, float* scores,
+                             const QsaBoundLayerState& layer, const QsaBoundScratch& scratch, void* stream);
+
 }  // namespace strata::kernels

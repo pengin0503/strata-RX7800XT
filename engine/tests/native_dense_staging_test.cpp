@@ -16,6 +16,7 @@ static std::vector<int> hints;
 
 namespace strata::platform {
 uint64_t total_physical_memory() { return 0; }
+bool read_ahead_enabled() { return true; }
 void advise_willneed(int, uint64_t, uint64_t) {}
 void advise_willneed(const void* ptr, uint64_t bytes) {
     if (bytes != 1088) std::abort();

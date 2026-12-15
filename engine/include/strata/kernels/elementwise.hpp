@@ -66,6 +66,16 @@ void f32_to_bf16_bulk(const float* x, uint16_t* y, int64_t n, void* stream);
 /// `x[i] = x[i] / (1 + exp(-x[i]))`, in place.
 void silu_inplace(float* x, int64_t n, void* stream);
 
+/// Shelf port (`silu_scale.hip`): `x[i] = (x[i] * scale) / (1 + exp(-(x[i] * scale)))`, in place.
+void silu_scale_inplace(float* x, int64_t n, float scale, void* stream);
+
+/// Shelf port (`elementwise.hip`): `out[i] = silu(gate[i]) * up[i]` (128-bit float4 vectorized, `out` may alias `gate`).
+void swiglu_f32(const float* gate, const float* up, float* out, int64_t n, void* stream);
+
+/// Shelf port (`l2_normalize.hip`): `x[r][c] /= sqrt(SUM_c(x[r]^2) + eps)` over the last axis.
+/// Wave32 128-bit float4 zero-LDS in-place L2 normalization (distinct from `rms_norm_weighted` which uses MEAN).
+void l2_norm_inplace(float* x, int64_t rows, int64_t cols, float eps, void* stream);
+
 /// `build_norm`: `y[r][c] = x[r][c] / sqrt(MEAN_c(x[r]^2) + eps) * w[c]`, over the LAST axis.
 ///
 /// QSA's norm, used on `attn_q` (24x256), `attn_k` (2x256) and `indexer.q_proj` (4x128). `w` may be null.

@@ -388,7 +388,10 @@ __device__ __forceinline__ um_f8 um_wmma(um_b16 a, um_b16 b, um_f8 c) {
     (void) a; (void) b; return c;   // not a gfx11 device pass: never launched (runtime gate)
 #endif
 }
-constexpr int UM_T = 256, UM_D = 16, UM_LD = LR + 8;   // a block: 256 tokens x 16 columns x the 4 streams
+// H06: drop the +8 LDS padding (33,792 B -> 32,768 B exact 32 KiB for Swift LR=256) by XOR-swizzling
+// 16-byte (8-half) groups within each sB row: physical group = q ^ (rr & 7).
+constexpr int UM_T = 256, UM_D = 16, UM_LD = LR;   // a block: 256 tokens x 16 columns x the 4 streams
+static_assert((LR & 63) == 0, "gr_upmix_kernel: XOR LDS swizzle requires LR % 64 == 0 (LR8 % 8 == 0)");
 template <typename Vec>
 __device__ __forceinline__ Vec um_frag_t(const uint16_t* p) {   // 16 x 16-bit (32 bytes, 16-byte aligned)
     const uint4 a = *reinterpret_cast<const uint4*>(p), b = *reinterpret_cast<const uint4*>(p + 8);
@@ -396,6 +399,9 @@ __device__ __forceinline__ Vec um_frag_t(const uint16_t* p) {   // 16 x 16-bit (
     return __builtin_bit_cast(Vec, w);
 }
 __device__ __forceinline__ um_b16 um_frag(const uint16_t* p) { return um_frag_t<um_b16>(p); }
+__device__ __forceinline__ um_b16 um_frag_lds(const uint16_t* row, int q0, int rr) {
+    return pf_frag_lds_t<um_b16>(row, q0, rr);
+}
 // The FP16 prompt path (g_act_f16, STRATA_HIP_PROMPT_F16=1): lo16 holds FP16 bits, so the same product runs on the FP16 matrix-core
 // builtin; the BF16 w_up rows are converted to FP16 while they are staged (bf_to_hf_conv, the conversion the FP16 GEMM route applies;
 // a BF16 value is exact in FP16 above 6e-5).  FP32 accumulate, same K order as the BF16 kernel.
@@ -408,6 +414,9 @@ __device__ __forceinline__ um_f8 um_wmma_h(um_h16 a, um_h16 b, um_f8 c) {
 #endif
 }
 __device__ __forceinline__ um_h16 um_frag_h(const uint16_t* p) { return um_frag_t<um_h16>(p); }
+__device__ __forceinline__ um_h16 um_frag_lds_h(const uint16_t* row, int q0, int rr) {
+    return pf_frag_lds_t<um_h16>(row, q0, rr);
+}
 // The block's w_up rows (16 columns x 4 streams x all 320 k) are staged in LDS once; each wave streams its own 16
 // tokens' lo16 rows from global memory (every A fragment feeds the 4 streams' WMMAs) - one barrier per block.
 template <bool Swizzle = false>
@@ -438,7 +447,7 @@ __global__ void __launch_bounds__(512) gr_upmix_kernel(const uint16_t* __restric
             for (int j = 0; j < 4; ++j)
                 w32[j] = (uint32_t) bf_to_hf_conv((uint16_t) (w32[j] & 0xffffu)) | ((uint32_t) bf_to_hf_conv((uint16_t) (w32[j] >> 16)) << 16);
         }
-        *reinterpret_cast<uint4*>(&sB[rr][8 * q]) = v;
+        *reinterpret_cast<uint4*>(&sB[rr][8 * (q ^ (rr & 7))]) = v;
     }
     qsa_lds_barrier();
     if (t0 >= T) return;
@@ -452,15 +461,23 @@ __global__ void __launch_bounds__(512) gr_upmix_kernel(const uint16_t* __restric
 #pragma unroll
         for (int ks = 0; ks < LR; ks += 16) {
             const um_h16 a = um_frag_h(arow + ks);
+            const int q0 = ks >> 3;
 #pragma unroll
-            for (int c = 0; c < HC; ++c) acc[c] = um_wmma_h(a, um_frag_h(&sB[c * UM_D + l16][ks]), acc[c]);
+            for (int c = 0; c < HC; ++c) {
+                const int rr = c * UM_D + l16;
+                acc[c] = um_wmma_h(a, um_frag_lds_h(sB[rr], q0, rr), acc[c]);
+            }
         }
     } else {
 #pragma unroll
         for (int ks = 0; ks < LR; ks += 16) {
             const um_b16 a = um_frag(arow + ks);
+            const int q0 = ks >> 3;
 #pragma unroll
-            for (int c = 0; c < HC; ++c) acc[c] = um_wmma(a, um_frag(&sB[c * UM_D + l16][ks]), acc[c]);
+            for (int c = 0; c < HC; ++c) {
+                const int rr = c * UM_D + l16;
+                acc[c] = um_wmma(a, um_frag_lds(sB[rr], q0, rr), acc[c]);
+            }
         }
     }
     if constexpr (Swizzle) { STRATA_RDNA3_WMMA_SETPRIO(0); }

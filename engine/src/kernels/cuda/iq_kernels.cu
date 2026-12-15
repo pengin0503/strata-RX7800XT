@@ -142,12 +142,88 @@ int ty, const uint8_t* __restrict__ table, size_t row_bytes,
     const uint8_t* row = table + (size_t) tokens[t] * row_bytes;
     dq_dispatch<float>(ty, row, b, y + (size_t) t * n_embd + b * QK_K, threadIdx.x);
 }
+
+#if defined(__HIP_PLATFORM_AMD__)
+bool shelf_embed_opt_enabled() noexcept {
+    const char* e = std::getenv("STRATA_SHELF_SAMPLER_OPT");
+    return e == nullptr || *e == '\0' || std::strcmp(e, "0") != 0;
+}
+
+// Ported from shelf_repo/src/shelf/kernels/optimized/embedding.hip (shelf_embedding_bf16):
+// 256 threads/row, 128-bit uint4 BF16 loads -> 2x float4 FP32 stores, zero 27-way switch overhead.
+__global__ void __launch_bounds__(256, 2) embed_rows_bf16_vec_kernel(
+    const uint16_t* __restrict__ table, const int32_t* __restrict__ tokens,
+    int64_t n_embd, float* __restrict__ y) {
+    const int t = (int) blockIdx.x;
+    const uint16_t* src = table + (size_t) tokens[t] * (size_t) n_embd;
+    float* dst = y + (size_t) t * (size_t) n_embd;
+    const bool aligned = ((reinterpret_cast<uintptr_t>(src) & 15u) == 0u) &&
+                         ((reinterpret_cast<uintptr_t>(dst) & 15u) == 0u);
+    for (int64_t base = (int64_t) threadIdx.x * 8; base < n_embd; base += 256 * 8) {
+        if (aligned && base + 8 <= n_embd) {
+            const uint4 v = *reinterpret_cast<const uint4*>(src + base);
+            const uint32_t w[4] = {v.x, v.y, v.z, v.w};
+            float4 o0, o1;
+            o0.x = __uint_as_float((w[0] & 0xFFFFu) << 16);
+            o0.y = __uint_as_float(w[0] & 0xFFFF0000u);
+            o0.z = __uint_as_float((w[1] & 0xFFFFu) << 16);
+            o0.w = __uint_as_float(w[1] & 0xFFFF0000u);
+            o1.x = __uint_as_float((w[2] & 0xFFFFu) << 16);
+            o1.y = __uint_as_float(w[2] & 0xFFFF0000u);
+            o1.z = __uint_as_float((w[3] & 0xFFFFu) << 16);
+            o1.w = __uint_as_float(w[3] & 0xFFFF0000u);
+            *reinterpret_cast<float4*>(dst + base) = o0;
+            *reinterpret_cast<float4*>(dst + base + 4) = o1;
+        } else {
+            for (int64_t i = base; i < base + 8 && i < n_embd; ++i)
+                dst[i] = __uint_as_float((uint32_t) src[i] << 16);
+        }
+    }
+}
+
+// Ported from shelf_repo/src/shelf/kernels/optimized/embedding.hip (shelf_embedding_int8_w32):
+// 256 threads/row, 4 int8 codes per thread from Q8_0 (34B/32-elem block) -> float4 FP32 store.
+__global__ void __launch_bounds__(256, 2) embed_rows_q8_0_w32_kernel(
+    const uint8_t* __restrict__ table, size_t row_bytes, const int32_t* __restrict__ tokens,
+    int64_t n_embd, float* __restrict__ y) {
+    const int t = (int) blockIdx.x;
+    const uint8_t* row = table + (size_t) tokens[t] * row_bytes;
+    float* dst = y + (size_t) t * (size_t) n_embd;
+    const bool dst_aligned = (reinterpret_cast<uintptr_t>(dst) & 15u) == 0u;
+    for (int64_t col = (int64_t) threadIdx.x * 4; col < n_embd; col += 256 * 4) {
+        const int64_t blk_idx = col >> 5;
+        const int sub = (int) (col & 31);
+        const uint8_t* blk = row + (size_t) blk_idx * 34u;
+        const uint16_t d_bits = (uint16_t) blk[0] | ((uint16_t) blk[1] << 8);
+        const float scale = __half2float(__ushort_as_half(d_bits));
+        const int8_t* qs = reinterpret_cast<const int8_t*>(blk + 2 + sub);
+        const float4 out = make_float4((float) qs[0] * scale, (float) qs[1] * scale,
+                                       (float) qs[2] * scale, (float) qs[3] * scale);
+        if (dst_aligned) *reinterpret_cast<float4*>(dst + col) = out;
+        else { dst[col] = out.x; dst[col + 1] = out.y; dst[col + 2] = out.z; dst[col + 3] = out.w; }
+    }
+}
+#endif
 }  // namespace
 
 void iq_embed_rows(int t, const void* table, size_t row_bytes, const int32_t* tokens, int64_t n_tok, int64_t n_embd,
                    float* out, void* stream) {
     if (n_tok <= 0) return;
     if (n_embd % 256 != 0 || !embed_type_supported(t)) { std::fprintf(stderr, "iq_embed_rows: bad arguments\n"); std::exit(1); }
+#if defined(__HIP_PLATFORM_AMD__)
+    if (shelf_embed_opt_enabled() && t == 30) {
+        embed_rows_bf16_vec_kernel<<<(unsigned) n_tok, 256, 0, (cudaStream_t) stream>>>(
+            (const uint16_t*) table, tokens, n_embd, out);
+        check("iq_embed_rows_bf16_vec");
+        return;
+    }
+    if (shelf_embed_opt_enabled() && t == 8) {
+        embed_rows_q8_0_w32_kernel<<<(unsigned) n_tok, 256, 0, (cudaStream_t) stream>>>(
+            (const uint8_t*) table, row_bytes, tokens, n_embd, out);
+        check("iq_embed_rows_q8_0_w32");
+        return;
+    }
+#endif
     embed_rows_kernel<<<dim3((unsigned) (n_embd / 256), (unsigned) n_tok), 32, 0, (cudaStream_t) stream>>>(
         t, (const uint8_t*) table, row_bytes, tokens, n_embd, out);
     check("iq_embed_rows");

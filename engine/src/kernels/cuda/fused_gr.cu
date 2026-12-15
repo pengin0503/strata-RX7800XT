@@ -519,7 +519,8 @@ void fused_gr_read(const FusedGrArgs& a, void* stream) {
         gr_up_kernel<true><<<UP_BLOCKS, THREADS, 0, st>>>(a);
     } else {
         gr_down_kernel<<<DOWN_BLOCKS + 1, THREADS, down_smem, st>>>(a);
-        gr_up_kernel<<<UP_BLOCKS, THREADS, 0, st>>>(a);
+        if (fgr_shelf_ple_hc_on()) gr_up_single_shelf_kernel<<<UP_BLOCKS, THREADS, 0, st>>>(a);
+        else gr_up_kernel<<<UP_BLOCKS, THREADS, 0, st>>>(a);
     }
     check_fgr_launch("fused_gr_read");
 }

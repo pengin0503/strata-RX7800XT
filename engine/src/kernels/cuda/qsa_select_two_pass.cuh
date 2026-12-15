@@ -750,8 +750,11 @@ bool qsa_two_pass_stats(unsigned long long* out, bool reset, void* stream) {
     }
     return true;
 }
-#else   // HIP: the two-pass scorer is CUDA-only (the gfx12 WMMA scorer has another arithmetic); nothing runs
-bool qsa_two_pass_on() {   // false; a set switch says once that it is not used here
+#else   // HIP: gfx1101 Wave32 Shelf Two-Stage Coarse-to-Fine (STRATA_SHELF_QSA_TWO_STAGE, default ON >= 8192 blocks)
+        // and opt-in exact pooled-key min/max hierarchy (STRATA_SHELF_QSA_HIER=1)
+bool qsa_two_pass_on() {
+    if (qsa_two_stage_hip_active()) return true;
+    if (env_is_1("STRATA_SHELF_QSA_HIER") && qsa_hier_hip_device_ok()) return true;
     if (!two_pass::requested_from(std::getenv("STRATA_SELECT_TWO_PASS"))) return false;
     static std::atomic<bool> warned{false};
     if (!warned.exchange(true)) {
@@ -761,11 +764,82 @@ bool qsa_two_pass_on() {   // false; a set switch says once that it is not used 
     return false;
 }
 bool qsa_two_pass_check_on() { return false; }
-int64_t qsa_two_pass_min_blocks() { return two_pass::kMinBlocksDefault; }
-uint64_t qsa_two_pass_scratch_bytes(int64_t nq_cap, int64_t max_blocks) { return two_pass::layout(nq_cap, max_blocks).total; }
-bool qsa_two_pass_keys(const float*, int64_t, int64_t, int64_t, void*, uint64_t, void*) { return false; }
-bool qsa_block_scores_two_pass(const float*, const float*, const float*, const int32_t*, int64_t, int64_t, int64_t,
-                               const QsaShapes&, float*, void*, uint64_t, void*, int64_t) { return false; }
+int64_t qsa_two_pass_min_blocks() {
+    QsaTwoStageHipConfig cfg{};
+    if (qsa_two_stage_hip_active(&cfg)) {
+        return cfg.min_blocks;
+    }
+    const char* e = std::getenv("STRATA_SELECT_TWO_PASS_MIN");
+    const long long x = e ? std::atoll(e) : (long long) two_pass::kMinBlocksDefault;
+    return (int64_t) (x < 0 ? 0 : x);
+}
+uint64_t qsa_two_pass_scratch_bytes(int64_t nq_cap, int64_t max_blocks) {
+    const uint64_t a = two_pass::layout(nq_cap, max_blocks).total;
+    const uint64_t b = hier_layout(nq_cap, max_blocks).total;
+    const uint64_t c = two_stage_layout(nq_cap, max_blocks).total;
+    const uint64_t ab = a > b ? a : b;
+    return ab > c ? ab : c;
+}
+bool qsa_two_pass_keys(const float* pooled, int64_t n_blocks, int64_t nq_cap, int64_t max_blocks,
+                       void* scratch, uint64_t scratch_bytes, void* stream) {
+    if (!qsa_two_pass_on() || n_blocks > max_blocks || nq_cap <= 0 || nq_cap > 4096) return false;
+    if (qsa_two_stage_hip_active()) {
+        return qsa_two_stage_keys_hip(pooled, n_blocks, nq_cap, max_blocks, scratch, scratch_bytes, stream);
+    }
+    const HierLayout L = hier_layout(nq_cap, max_blocks);
+    if (scratch == nullptr || scratch_bytes < L.total || (reinterpret_cast<uintptr_t>(scratch) & 15u) != 0)
+        return false;
+    if (n_blocks <= 0) return true;
+    uint8_t* base = static_cast<uint8_t*>(scratch);
+    float* k_min = reinterpret_cast<float*>(base + L.k_min);
+    float* k_max = reinterpret_cast<float*>(base + L.k_max);
+    const int64_t n_super = (n_blocks + HIER_G - 1) / HIER_G;
+    hier_build_minmax_kernel<<<(unsigned) ((n_super + HIER_W - 1) / HIER_W), HIER_T, 0, (cudaStream_t) stream>>>(
+        pooled, n_blocks, k_min, k_max);
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) { std::fprintf(stderr, "qsa shelf-hier keys: %s\n", cudaGetErrorString(e)); std::exit(1); }
+    return true;
+}
+bool qsa_block_scores_two_pass(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps,
+                               int64_t nq, int64_t nq_cap, int64_t max_blocks, const QsaShapes& s, float* scores,
+                               void* scratch, uint64_t scratch_bytes, void* stream, int64_t active_blocks) {
+    if (nq <= 0) return true;
+    if (!qsa_two_pass_on() || s.idx_dim != IDX_DIM || s.idx_n_head != IDX_HEADS || s.idx_block != R ||
+        nq > nq_cap || nq_cap > 4096)
+        return false;
+    QsaTwoStageHipConfig cfg{};
+    if (qsa_two_stage_hip_active(&cfg)) {
+        return qsa_block_scores_two_stage_hip(pooled, dead, q_idx, steps, nq, nq_cap, max_blocks, s, scores,
+                                              scratch, scratch_bytes, stream, active_blocks, cfg);
+    }
+    const HierLayout L = hier_layout(nq_cap, max_blocks);
+    if (scratch == nullptr || scratch_bytes < L.total || (reinterpret_cast<uintptr_t>(scratch) & 15u) != 0)
+        return false;
+    uint8_t* base = static_cast<uint8_t*>(scratch);
+    const float* k_min = reinterpret_cast<const float*>(base + L.k_min);
+    const float* k_max = reinterpret_cast<const float*>(base + L.k_max);
+    float* ub = reinterpret_cast<float*>(base + L.ub);
+    int32_t* surv_sb = reinterpret_cast<int32_t*>(base + L.surv_sb);
+    int32_t* surv_cnt = reinterpret_cast<int32_t*>(base + L.surv_cnt);
+    const cudaStream_t st = (cudaStream_t) stream;
+    const int64_t reach = active_blocks > 0 && active_blocks < max_blocks ? active_blocks : max_blocks;
+    const int64_t n_super_stride = (max_blocks + HIER_G - 1) / HIER_G;
+    const int64_t n_super = (reach + HIER_G - 1) / HIER_G;
+    static std::atomic<bool> said{false};
+    if (!said.exchange(true))
+        std::fprintf(stderr, "qsa select: gfx1101 shelf-hier min/max pruning on (STRATA_SHELF_QSA_HIER=1, G=%d, min=%lld blocks)\n",
+                     HIER_G, (long long) qsa_two_pass_min_blocks());
+    const dim3 cgrid((unsigned) ((n_super + HIER_W - 1) / HIER_W), (unsigned) ((nq + HIER_Q - 1) / HIER_Q));
+    hier_coarse_ub_kernel<<<cgrid, HIER_T, 0, st>>>(k_min, k_max, q_idx, steps, nq, n_super, n_super_stride, ub);
+    hier_seed_and_prune_kernel<<<(unsigned) nq, HIER_T, 0, st>>>(
+        pooled, q_idx, steps, max_blocks, n_super_stride, ub, scores, surv_sb, surv_cnt);
+    hier_fine_rescore_kernel<<<dim3(4u, (unsigned) nq), HIER_T, 0, st>>>(
+        pooled, q_idx, steps, max_blocks, n_super_stride, surv_sb, surv_cnt, scores);
+    block_scores_tail_kernel<<<(unsigned) nq, 32, 0, st>>>(dead, q_idx, steps, max_blocks, scores);
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) { std::fprintf(stderr, "qsa shelf-hier scores: %s\n", cudaGetErrorString(e)); std::exit(1); }
+    return true;
+}
 void qsa_two_pass_check(const float*, const int32_t*, const float*, const int32_t*, const int32_t*, int64_t, int64_t,
                         int64_t, int64_t, void*, void*) {}
 bool qsa_two_pass_stats(unsigned long long*, bool, void*) { return false; }

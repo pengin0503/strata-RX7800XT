@@ -644,9 +644,10 @@ void launch_merge_batch(const int32_t* steps, int64_t cap, const QsaShapes& s, c
 }
 
 bool valid_attn_geom(const QsaShapes& s, int64_t cap, const float* q, const float* attn,
-                     const float* scratch, const int32_t* ids, const int32_t* steps) {
+                     const float* scratch, const int32_t* /*ids*/, const int32_t* steps) {
+    // ids == nullptr denotes implicit identity cells 0..step[kStepWidth]-1 (dense short-context QSA).
     return s.head_dim == HD && s.n_head == (int64_t) G * s.n_head_kv && s.page_size > 0 &&
-           cap > 0 && q && attn && scratch && ids && steps;
+           cap > 0 && q && attn && scratch && steps;
 }
 
 }  // namespace
@@ -760,7 +761,7 @@ void qsa_decode_attn_batch_rows(const float* q, const QsaAttnPoolsRows& rows, co
 #endif
     if (per_row) {
         for (int64_t r = 0; r < n_q; ++r)
-            qsa_decode_attn_batch(q + (size_t) r * s.n_head * HD, rows.p[r], ids + (size_t) r * cap,
+            qsa_decode_attn_batch(q + (size_t) r * s.n_head * HD, rows.p[r], ids ? (ids + (size_t) r * cap) : nullptr,
                                   steps + (size_t) r * kStepCount, cap, s, scratch + (size_t) r * L.stride,
                                   attn + (size_t) r * s.n_head * HD, 1, stream);
         return;
@@ -855,7 +856,7 @@ void qsa_decode_attn_chunks_only(const float* q, const QsaAttnPools& pools, cons
                                  int64_t cap, const QsaShapes& s, float* scratch, int64_t n_q, int daily_chunk,
                                  void* stream) {
     if (n_q <= 0 || n_q > 65535 || s.head_dim != HD || s.n_head != (int64_t) G * s.n_head_kv || cap <= 0 || !scratch ||
-        !q || !ids || !steps || !pools.page_table || (daily_chunk != 0 && daily_chunk != 1)) {
+        !q || !steps || !pools.page_table || (daily_chunk != 0 && daily_chunk != 1)) {
         std::fprintf(stderr, "qsa_decode_attn_chunks_only: unsupported geometry or missing buffers\n");
         std::exit(1);
     }

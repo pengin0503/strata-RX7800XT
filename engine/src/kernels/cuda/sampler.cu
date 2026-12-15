@@ -539,6 +539,200 @@ sampler_one_block_kernel(const float* __restrict__ logits, int n_vocab, const in
     sampler_one_block_impl<true>(logits, n_vocab, blockIdx.x, history, history_len, p, out);
 }
 
+// ---- Shelf-ported Wave32 Two-Pass Radix-Threshold Top-K + Active-Set Sampler ----
+// Replaces O(k * n_vocab) scans during HIP Graph capture or single-block fallback with
+// 4-pass 256-bin LDS radix selection + 1-pass compaction (with exact lowest-ID tie-breaking)
+// + 64-element LDS bitonic sort, then feeds the exact `sampled_tail_warp` (bit-exact dKLD=0).
+constexpr int kShelfRadixThreads = 256;
+
+__device__ __forceinline__ uint32_t shelf_radix_ordered(float v) {
+    const uint32_t bits = __float_as_uint(v);
+    if (v == 0.0f) return 0x80000000u;
+    return (bits & 0x80000000u) ? ~bits : (bits ^ 0x80000000u);
+}
+
+__device__ __forceinline__ uint64_t shelf_topn_key(uint32_t ordered, int id) {
+    return (static_cast<uint64_t>(ordered) << 32) | static_cast<uint64_t>(0xFFFFFFFFu - static_cast<uint32_t>(id));
+}
+
+__global__ void STRATA_SAMPLER_LAUNCH_BOUNDS(kShelfRadixThreads, 2)
+sampler_shelf_radix_oneblock_kernel(const float* __restrict__ logits, int n_vocab,
+                                    const SamplerParams p, int* __restrict__ out) {
+    const int t = (int) blockIdx.x;
+    const int tid = (int) threadIdx.x;
+    const float* l = logits + (size_t) t * n_vocab;
+    const int k = sampled_k(p.top_k, n_vocab);
+    const float neg_inf = neg_inf_f32();
+
+    __shared__ __align__(16) uint32_t s_hist[256];
+    __shared__ __align__(16) uint32_t s_selected;
+    __shared__ __align__(16) uint32_t s_remaining;
+    __shared__ __align__(16) uint32_t s_take_all;
+    __shared__ __align__(16) uint32_t s_tie_excess;
+    __shared__ __align__(16) uint32_t s_strict_count;
+    __shared__ __align__(16) int s_ids[kSelMax];
+    __shared__ __align__(16) float s_vals[kSelMax];
+    __shared__ __align__(16) uint64_t s_keys[kSelMax];
+    __shared__ __align__(16) double s_ex[kSelMax];
+
+    if (tid == 0) {
+        s_selected = 0u;
+        s_remaining = (uint32_t) k;
+        s_take_all = 0u;
+        s_tie_excess = 0u;
+        s_strict_count = 0u;
+    }
+    STRATA_HIP_LDS_BARRIER();
+
+    const bool vec4_ok = ((reinterpret_cast<uintptr_t>(l) & 15u) == 0u) && n_vocab >= 4;
+    const float4* l4 = vec4_ok ? reinterpret_cast<const float4*>(l) : nullptr;
+    const int n4 = n_vocab >> 2;
+
+    uint32_t mask = 0u;
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        if (s_take_all != 0u) break;
+        s_hist[tid] = 0u;
+        STRATA_HIP_LDS_BARRIER();
+        const uint32_t prefix = s_selected;
+        if (vec4_ok) {
+            for (int idx = tid; idx < n4; idx += kShelfRadixThreads) {
+                const float4 q = __ldg(l4 + idx);
+                const float vals[4] = {q.x, q.y, q.z, q.w};
+#pragma unroll
+                for (int c = 0; c < 4; ++c) {
+                    if (!(vals[c] > neg_inf)) continue;
+                    const uint32_t ord = shelf_radix_ordered(vals[c]);
+                    if ((ord & mask) == prefix) atomicAdd(&s_hist[(ord >> shift) & 0xFFu], 1u);
+                }
+            }
+            for (int v = (n4 << 2) + tid; v < n_vocab; v += kShelfRadixThreads) {
+                const float val = l[v];
+                if (!(val > neg_inf)) continue;
+                const uint32_t ord = shelf_radix_ordered(val);
+                if ((ord & mask) == prefix) atomicAdd(&s_hist[(ord >> shift) & 0xFFu], 1u);
+            }
+        } else {
+            for (int v = tid; v < n_vocab; v += kShelfRadixThreads) {
+                const float val = l[v];
+                if (!(val > neg_inf)) continue;
+                const uint32_t ord = shelf_radix_ordered(val);
+                if ((ord & mask) == prefix) atomicAdd(&s_hist[(ord >> shift) & 0xFFu], 1u);
+            }
+        }
+        STRATA_HIP_LDS_BARRIER();
+        if (tid == 0) {
+            uint32_t rem = s_remaining;
+            bool found = false;
+            for (int b = 255; b >= 0; --b) {
+                const uint32_t cnt = s_hist[b];
+                if (rem <= cnt) {
+                    s_selected = prefix | (static_cast<uint32_t>(b) << shift);
+                    s_remaining = rem;
+                    if (shift == 0 && cnt > rem) s_tie_excess = 1u;
+                    found = true;
+                    break;
+                }
+                rem -= cnt;
+            }
+            if (!found) s_take_all = 1u;
+        }
+        mask |= (0xFFu << shift);
+        STRATA_HIP_LDS_BARRIER();
+    }
+
+    const uint32_t thr = s_selected;
+    const bool take_all = s_take_all != 0u;
+    const bool tie_excess = (!take_all) && (s_tie_excess != 0u);
+
+    // Pass 2: Compact all strictly-greater elements (and all threshold ties when no excess tie).
+    for (int v = tid; v < n_vocab; v += kShelfRadixThreads) {
+        const float val = l[v];
+        if (!(val > neg_inf)) continue;
+        const uint32_t ord = shelf_radix_ordered(val);
+        const bool keep = take_all || (ord > thr) || (!tie_excess && ord == thr);
+        if (!keep) continue;
+        const uint32_t pos = atomicAdd(&s_strict_count, 1u);
+        if (pos < (uint32_t) k) {
+            s_ids[pos] = v;
+            s_vals[pos] = val;
+            s_keys[pos] = shelf_topn_key(ord, v);
+        }
+    }
+    STRATA_HIP_LDS_BARRIER();
+
+    // Rare tie-excess path: collect exact `s_remaining` lowest token IDs with `ord == thr`.
+    uint32_t total_count = s_strict_count;
+    if (tie_excess && total_count < (uint32_t) k) {
+        const uint32_t need = (uint32_t) k - total_count;
+        const int chunk = (n_vocab + kShelfRadixThreads - 1) / kShelfRadixThreads;
+        const int v0 = tid * chunk;
+        const int v1 = (v0 + chunk < n_vocab) ? (v0 + chunk) : n_vocab;
+        uint32_t local_hits = 0u;
+        for (int v = v0; v < v1; ++v) {
+            const float val = l[v];
+            if (val > neg_inf && shelf_radix_ordered(val) == thr) ++local_hits;
+        }
+        s_hist[tid] = local_hits;
+        STRATA_HIP_LDS_BARRIER();
+        if (tid == 0) {
+            uint32_t acc = 0u;
+            for (int i = 0; i < kShelfRadixThreads; ++i) {
+                const uint32_t c = s_hist[i];
+                s_hist[i] = acc;
+                acc += c;
+            }
+            s_strict_count = total_count + (acc < need ? acc : need);
+        }
+        STRATA_HIP_LDS_BARRIER();
+        const uint32_t base_off = s_hist[tid];
+        if (base_off < need && local_hits > 0u) {
+            uint32_t emit = 0u;
+            for (int v = v0; v < v1 && base_off + emit < need; ++v) {
+                const float val = l[v];
+                if (val > neg_inf && shelf_radix_ordered(val) == thr) {
+                    const uint32_t pos = total_count + base_off + emit;
+                    s_ids[pos] = v;
+                    s_vals[pos] = val;
+                    s_keys[pos] = shelf_topn_key(thr, v);
+                    ++emit;
+                }
+            }
+        }
+        STRATA_HIP_LDS_BARRIER();
+        total_count = s_strict_count;
+    }
+
+    // Pad unused slots up to kSelMax (64) and run exact descending bitonic sort in LDS.
+    if (tid < kSelMax && (uint32_t) tid >= total_count) {
+        s_ids[tid] = 0;
+        s_vals[tid] = neg_inf;
+        s_keys[tid] = 0ull;
+    }
+    STRATA_HIP_LDS_BARRIER();
+
+    for (int size = 2; size <= kSelMax; size <<= 1) {
+        for (int step = size >> 1; step > 0; step >>= 1) {
+            if (tid < kSelMax) {
+                const int partner = tid ^ step;
+                if (partner > tid) {
+                    const bool desc = (tid & size) == 0;
+                    const uint64_t ka = s_keys[tid];
+                    const uint64_t kb = s_keys[partner];
+                    if (desc ? (ka < kb) : (ka > kb)) {
+                        s_keys[tid] = kb; s_keys[partner] = ka;
+                        const float va = s_vals[tid]; s_vals[tid] = s_vals[partner]; s_vals[partner] = va;
+                        const int ia = s_ids[tid]; s_ids[tid] = s_ids[partner]; s_ids[partner] = ia;
+                    }
+                }
+            }
+            STRATA_HIP_LDS_BARRIER();
+        }
+    }
+
+    if ((tid >> 5) != 0) return;
+    sampled_tail_warp(s_ids, s_vals, k, p, t, out, s_ex);
+}
+
 // ---- SPLIT top_k constants ----
 constexpr int kSplitPerLane = 32;
 constexpr int kSplitWarpSpan = kWarpSize * kSplitPerLane;
@@ -765,7 +959,23 @@ sampler_greedy_part_kernel(const float* __restrict__ logits, int n_vocab, int n_
         if (((reinterpret_cast<uintptr_t>(l) & 15u) == 0u) && ((lo & 3) == 0) && ((hi - lo) >= 4)) {
             const int hi4 = hi & ~3;
             const float4* l4 = reinterpret_cast<const float4*>(l);
-            for (int v4 = (lo >> 2) + lane; v4 < (hi4 >> 2); v4 += kWarpSize) {
+            const int end4 = hi4 >> 2;
+            int v4 = (lo >> 2) + lane;
+            for (; v4 + kWarpSize < end4; v4 += 2 * kWarpSize) {
+                const float4 q0 = __ldg(l4 + v4);
+                const float4 q1 = __ldg(l4 + v4 + kWarpSize);
+                const int base = v4 << 2;
+                const int base1 = (v4 + kWarpSize) << 2;
+                if (q0.x > bv) { bv = q0.x; bi = base; }
+                if (q0.y > bv) { bv = q0.y; bi = base + 1; }
+                if (q0.z > bv) { bv = q0.z; bi = base + 2; }
+                if (q0.w > bv) { bv = q0.w; bi = base + 3; }
+                if (q1.x > bv) { bv = q1.x; bi = base1; }
+                if (q1.y > bv) { bv = q1.y; bi = base1 + 1; }
+                if (q1.z > bv) { bv = q1.z; bi = base1 + 2; }
+                if (q1.w > bv) { bv = q1.w; bi = base1 + 3; }
+            }
+            for (; v4 < end4; v4 += kWarpSize) {
                 const float4 q = __ldg(l4 + v4);
                 const int base = v4 << 2;
                 if (q.x > bv) { bv = q.x; bi = base; }
@@ -1061,6 +1271,18 @@ bool env_flag(const char* name) {
     return e != nullptr && *e != '\0' && std::strcmp(e, "0") != 0;
 }
 
+// Shelf Wave32 sampler/LM-head optimization gate: default ON on HIP Wave32 (gfx1101),
+// opt-out via STRATA_SHELF_SAMPLER_OPT=0.
+bool shelf_sampler_opt_enabled() {
+    const char* e = std::getenv("STRATA_SHELF_SAMPLER_OPT");
+#if defined(STRATA_USE_HIP)
+    if (e == nullptr || *e == '\0') return true;
+#else
+    if (e == nullptr || *e == '\0') return false;
+#endif
+    return std::strcmp(e, "0") != 0;
+}
+
 bool gumbel_env() {
     return strata::core::coupled_gumbel_env();
 }
@@ -1124,8 +1346,13 @@ bool try_greedy_split(const float* logits, int rows, int vocab, const SamplerPar
                   greedy_split::max_rows == kSplitMaxRows && kSplitMaxBlocks == 2 * kWarpSize);
     if (!stream) return false;
     const int blocks = greedy_split::blocks(rows, vocab, p.penalty_last_n, p.logit_bias != nullptr);
-    if (!blocks || !greedy_split::requested(std::getenv("STRATA_ARGMAX_MULTI")) ||
-        stream_capturing(stream) || !greedy_split_device() || !multi_block_head_ops()) return false;
+    const char* multi_env = std::getenv("STRATA_ARGMAX_MULTI");
+    const bool explicit_off = multi_env != nullptr && std::strcmp(multi_env, "0") == 0;
+    const bool enabled = !explicit_off &&
+                         (greedy_split::requested(multi_env) ||
+                          ((multi_env == nullptr || *multi_env == '\0') && shelf_sampler_opt_enabled()));
+    if (!blocks || !enabled || stream_capturing(stream) || !greedy_split_device() || !multi_block_head_ops())
+        return false;
     int2* scratch = split_scratch(stream, (size_t) rows * blocks);
     if (!scratch) return false;
 
@@ -1138,7 +1365,7 @@ bool try_greedy_split(const float* logits, int rows, int vocab, const SamplerPar
     ++greedy_split_count;
 #endif
     static const bool reported = [] {
-        std::fprintf(stderr, "strata sampler: gfx1101 split greedy active (STRATA_ARGMAX_MULTI=1)\n");
+        std::fprintf(stderr, "strata sampler: gfx1101 split greedy active (STRATA_SHELF_SAMPLER_OPT=0 disables)\n");
         return true;
     }();
     (void) reported;
@@ -1250,7 +1477,11 @@ static bool launch_split(const float* logits, int n_tokens, int n_vocab, const i
     bool plain_enabled = false;
     if (p.penalty_last_n <= 0 && !p.logit_bias) {
         const char* plain_val = std::getenv("STRATA_SAMPLER_PLAIN");
-        plain_enabled = plain_val != nullptr && std::strcmp(plain_val, "1") == 0;
+        if (plain_val != nullptr && *plain_val != '\0') {
+            plain_enabled = std::strcmp(plain_val, "1") == 0;
+        } else {
+            plain_enabled = shelf_sampler_opt_enabled();
+        }
     }
     if (plain_enabled) {
         sampler_split_part_kernel_plain<<<dim3((unsigned) n_blocks, (unsigned) n_tokens), kSplitWarps * kWarpSize, 0,
@@ -1319,6 +1550,11 @@ void sample_tokens(const float* logits, int n_tokens, int n_vocab, const int* hi
             sampler_kernel<<<(unsigned) n_tokens, 1024, shmem, (cudaStream_t) stream>>>(
                 logits, n_vocab, n_tokens, history, history_len, p, out);
         } else if (!launch_split(logits, n_tokens, n_vocab, history, history_len, p, out, stream, path)) {
+            const int k = sampled_k(p.top_k, n_vocab);
+            if (shelf_sampler_opt_enabled() && shmem == 0 && !p.logit_bias && k >= 8 && n_vocab >= 4096) {
+                sampler_shelf_radix_oneblock_kernel<<<(unsigned) n_tokens, kShelfRadixThreads, 0, (cudaStream_t) stream>>>(
+                    logits, n_vocab, p, out);
+            } else
             sampler_one_block_kernel<<<(unsigned) n_tokens, 1024, shmem, (cudaStream_t) stream>>>(
                 logits, n_vocab, history, history_len, p, out);
         }

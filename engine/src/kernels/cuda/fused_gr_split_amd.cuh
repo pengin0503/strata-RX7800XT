@@ -671,7 +671,10 @@ void launch_multi(const GrMulti& m, int variant, cudaStream_t st, unsigned long 
     } else if (fast) gr_norm_fast_kernel<<<n_tok, THREADS, 0, st>>>(m);
     else gr_norm_multi_kernel<<<n_tok, THREADS, 0, st>>>(m);
 #else
-    if (variant >= kHcSplit) {
+    const bool shelf_hc = fgr_shelf_ple_hc_on();
+    if (shelf_hc) {
+        gr_norm_hc4_shelf_kernel<<<n_tok, THREADS, 0, st>>>(m);
+    } else if (variant >= kHcSplit) {
         if (norm_fast_on(device)) gr_norm_split_fast_kernel<<<dim3((unsigned) n_tok, HC), THREADS, 0, st>>>(m);
         else gr_norm_split_kernel<<<dim3((unsigned) n_tok, HC), THREADS, 0, st>>>(m);
     } else gr_norm_multi_kernel<<<n_tok, THREADS, 0, st>>>(m);
@@ -775,6 +778,12 @@ void launch_multi(const GrMulti& m, int variant, cudaStream_t st, unsigned long 
     if (!q8w && m.a[0].q8_mixed != nullptr && qfuse_hc_local()) {
         dispatch_exact_t6(n_tok, exact_t, [&](auto tk, auto ex) {
             gr_up_q32_kernel<decltype(tk)::value, decltype(ex)::value><<<Q32_BLOCKS, Q32_THREADS, 0, st>>>(m);
+        });
+        return;
+    }
+    if (!q8w && shelf_hc) {
+        dispatch_exact_t6(n_tok, exact_t, [&](auto tk, auto ex) {
+            gr_up_mix_shelf_kernel<decltype(tk)::value, decltype(ex)::value><<<UPM_BLOCKS, THREADS, 0, st>>>(m);
         });
         return;
     }

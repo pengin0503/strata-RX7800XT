@@ -38,4 +38,19 @@ void fused_gdn_step_norm_silu(float* state, const float* q, const float* k, cons
                               const float* beta, const float* z, const float* gamma, float eps, float* y, int h_k,
                               int h_v, void* stream);
 
+/// Multi-row speculative verify / prefix-commit GDN batch (Shelf decode_vec_verify v32_t128 port).
+/// Loads recurrent `state` once into FP32 `float4` VGPRs, steps through `n_tok` packed rows
+/// (`q/k` stride `h_k*128`, `v/z/y` stride `h_v*128`, `gate/beta` stride `h_v`), writes `state`
+/// once after row `commit_rows - 1` (`commit_rows == 0` for read-only verify), and runs the
+/// 1-Wave32-per-head `float4` RMSNorm + gate epilogue across all `n_tok` rows.
+void fused_gdn_step_norm_verify_batch(float* state, const float* q, const float* k, const float* v,
+                                      const float* gate, const float* beta, const float* z, const float* gamma,
+                                      float eps, float* y, int h_k, int h_v, int n_tok, int commit_rows,
+                                      void* stream);
+
+void fused_gdn_step_norm_verify_batch_silu(float* state, const float* q, const float* k, const float* v,
+                                           const float* gate, const float* beta, const float* z, const float* gamma,
+                                           float eps, float* y, int h_k, int h_v, int n_tok, int commit_rows,
+                                           void* stream);
+
 }  // namespace strata::kernels

@@ -862,6 +862,40 @@ bool FileExpertSource::pin_cache_complement(
                     return;
                 }
                 layer_copied += blob_bytes;
+#if !defined(_WIN32)
+                // R02: Staged interior-page return for GGUF (!role_ptr_.empty()) experts just copied into the RAM
+                // complement. Strictly interior whole pages ONLY (align_up start, align_down end) so boundary pages
+                // shared with adjacent roles or uncopied file-tier experts are never evicted.
+                static const bool staged_page_return_on = []() {
+                    const char* e = std::getenv("STRATA_STAGED_PAGE_RETURN");
+                    return e == nullptr || std::atoi(e) != 0;
+                }();
+                if (staged_page_return_on && !role_ptr_.empty() && direct_.empty() && !unmapped_) {
+                    Span sp[3];
+                    const int ns = spans(layer, expert, sp);
+                    const uintptr_t pg = static_cast<uintptr_t>(page_size);
+                    for (int si = 0; si < ns; ++si) {
+                        if (sp[si].p == nullptr || sp[si].n < static_cast<uint64_t>(pg)) continue;
+                        const uintptr_t raw_start = reinterpret_cast<uintptr_t>(sp[si].p);
+                        if (sp[si].n > static_cast<uint64_t>((std::numeric_limits<uintptr_t>::max)() - raw_start)) continue;
+                        const uintptr_t raw_end = raw_start + static_cast<uintptr_t>(sp[si].n);
+                        if (raw_start > (std::numeric_limits<uintptr_t>::max)() - (pg - 1u)) continue;
+                        const uintptr_t pg_start = (raw_start + (pg - 1u)) & ~(pg - 1u);
+                        const uintptr_t pg_end = raw_end & ~(pg - 1u);
+                        if (pg_end > pg_start) {
+                            const size_t interior_len = static_cast<size_t>(pg_end - pg_start);
+                            (void) madvise(reinterpret_cast<void*>(pg_start), interior_len, MADV_DONTNEED);
+#if !defined(__APPLE__)
+                            if (sp[si].fd >= 0) {
+                                const uint64_t delta = static_cast<uint64_t>(pg_start - raw_start);
+                                (void) posix_fadvise(sp[si].fd, static_cast<off_t>(sp[si].off + delta),
+                                                     static_cast<off_t>(interior_len), POSIX_FADV_DONTNEED);
+                            }
+#endif
+                        }
+                    }
+                }
+#endif
             }
             if (!flush()) {
                 fail("FileExpertSource: an expert could not be read while building the cache complement");

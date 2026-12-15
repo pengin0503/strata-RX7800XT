@@ -53,6 +53,21 @@ __device__ __forceinline__ float warp_sum(float v) {
 #endif
 }
 
+// 16-lane half-Wave32 DPP sum reduction (zero permlanex16): lanes 0..15 and 16..31 reduce independently.
+__device__ __forceinline__ float warp_sum_16(float v) {
+#if STRATA_S2_GRP_DPP_W32
+    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x168, 0xf, 0xf, true));
+    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x164, 0xf, 0xf, true));
+    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x162, 0xf, 0xf, true));
+    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x161, 0xf, 0xf, true));
+    return v;
+#else
+#pragma unroll
+    for (int off = 8; off > 0; off >>= 1) v += __shfl_down_sync(kWarpFullMask, v, off, 16);
+    return v;
+#endif
+}
+
 __device__ __forceinline__ float warp_max_xor(float v) {
 #if STRATA_S2_GRP_DPP_W32
     v = fmaxf(v, __int_as_float(__builtin_amdgcn_permlanex16(__float_as_int(v), __float_as_int(v), 0x76543210u, 0xfedcba98u, false, false)));
@@ -365,6 +380,53 @@ down_pair_kernel(const uint8_t* __restrict__ blob_base, const int32_t* __restric
     const size_t o = (size_t) dst_index[h] * H + (size_t) r;
     out[o] = s0;
     out[o + 1] = s1;
+}
+
+// Lane 15 RDNA3 Wave32 half-wave down projection for FF/32 <= 16 (q4_lite FF=512 -> NC=16):
+// Packs 2 row-pairs (4 output rows) per Wave32 so lanes 0..15 and 16..31 both run at 100% ALU utilization.
+__global__ void __launch_bounds__(THREADS, 4)
+down_pair_w32_half_kernel(const uint8_t* __restrict__ blob_base, const int32_t* __restrict__ slot_index,
+                          const int32_t* __restrict__ dst_index, long long blob_bytes,
+                          const uint8_t* __restrict__ h_q8_0, const float* __restrict__ h_scales,
+                          float* __restrict__ out, int n_hits, const int32_t* __restrict__ d_count) {
+    constexpr int NC = FF / 32;
+    static_assert(NC <= 16, "down_pair_w32_half_kernel requires FF/32 <= 16");
+    const int lane = threadIdx.x & 31;
+    const int half = lane >> 4;
+    const int c = lane & 15;
+    const int half_warps_per_block = (int) (blockDim.x >> 4);
+    const long long pair = (long long) blockIdx.x * half_warps_per_block + ((threadIdx.x >> 5) * 2 + half);
+    const long long total = (long long) n_hits * (H / 2);
+    if (pair >= total) return;
+    const int h = (int) (pair / (H / 2));
+    if (d_count != nullptr && h >= *d_count) return;
+    const int r = 2 * (int) (pair % (H / 2));
+
+    const uint8_t* blob = blob_base + (size_t) slot_index[h] * (size_t) blob_bytes;
+    const uint8_t* xrow = h_q8_0 + (size_t) h * (size_t) NC * 34;
+    const float* xs = h_scales ? h_scales + (size_t) h * (size_t) NC : nullptr;
+    const uint8_t* codes = blob + O_D_CODES + (size_t) r * ROW_D;
+    const uint8_t* scales = blob + O_D_SCALES + (size_t) r * SC_D * 2;
+    float acc0 = 0.0f, acc1 = 0.0f;
+    if (c < NC) {
+        const uint8_t* xb = xrow + (size_t) c * 34;
+        const float dx = xs ? xs[c] : f16_ld(xb);
+        int X[8], m[8];
+        const int hx = load_x_chunk(xb, X);
+        expand_codes(*(const uint2*) (codes + (size_t) c * 8), m);
+        const float dw0 = f16_ld(scales + (size_t) (c >> 1) * 2);
+        acc0 = fmaf(dw0 * dx, (float) (chunk_s(m, X) - hx), acc0);
+        expand_codes(*(const uint2*) (codes + ROW_D + (size_t) c * 8), m);
+        const float dw1 = f16_ld(scales + SC_D * 2 + (size_t) (c >> 1) * 2);
+        acc1 = fmaf(dw1 * dx, (float) (chunk_s(m, X) - hx), acc1);
+    }
+    const float s0 = warp_sum_16(acc0);
+    const float s1 = warp_sum_16(acc1);
+    if (c == 0) {
+        const size_t o = (size_t) dst_index[h] * H + (size_t) r;
+        out[o] = s0;
+        out[o + 1] = s1;
+    }
 }
 
 __global__ void __launch_bounds__(THREADS, 4)
@@ -703,8 +765,22 @@ __device__ __forceinline__ void accum_staged_pair(const int* __restrict__ xs_w, 
     load_staged_x(xs_w, stride, at, X);
     const int2 dh = xs_dh[at];
     const float dx = __int_as_float(dh.x);
-    acc0 += dw0 * dx * (float) (chunk_s(m0, X) - dh.y);
-    acc1 += dw1 * dx * (float) (chunk_s(m1, X) - dh.y);
+    acc0 = fmaf(dw0 * dx, (float) (chunk_s(m0, X) - dh.y), acc0);
+    acc1 = fmaf(dw1 * dx, (float) (chunk_s(m1, X) - dh.y), acc1);
+}
+
+// Compact packed-weight accumulation: expands uint2 codes on the fly to save 24..36 VGPRs (stays <= 96 VGPR).
+__device__ __forceinline__ void accum_staged_pair_packed(const int* __restrict__ xs_w, const int2* __restrict__ xs_dh,
+                                                         int stride, int at, uint2 cb0, uint2 cb1,
+                                                         float dw0, float dw1, float& acc0, float& acc1) {
+    int X[8], m[8];
+    load_staged_x(xs_w, stride, at, X);
+    const int2 dh = xs_dh[at];
+    const float dx = __int_as_float(dh.x);
+    expand_codes(cb0, m);
+    acc0 = fmaf(dw0 * dx, (float) (chunk_s(m, X) - dh.y), acc0);
+    expand_codes(cb1, m);
+    acc1 = fmaf(dw1 * dx, (float) (chunk_s(m, X) - dh.y), acc1);
 }
 
 template <int SKIP, int MAX_E = GMAX>
@@ -799,6 +875,137 @@ gu_grouped_t_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_
                     const int e = e0 + k, r = i >> 1;
                     gate_up[(size_t) e * FF + (size_t) r] = s0;
                     gate_up[(size_t) cap_entries * FF + (size_t) e * FF + (size_t) r] = s1;
+                }
+            }
+        }
+    }
+}
+
+// Lane 15 RDNA3 VGPR-bounded grouped gate+up kernel (<= 72 VGPR -> 16 waves/SIMD, adaptive MAX_E LDS tiling).
+template <int SKIP, int MAX_E = GMAX>
+__global__ void __launch_bounds__(THREADS, (MAX_E <= 4 ? 4 : 2))
+gu_grouped_t_packed_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __restrict__ grp_start,
+                           const int32_t* __restrict__ n_groups, const int32_t* __restrict__ ent_tok,
+                           const uint8_t* __restrict__ x_q8_0, const float* __restrict__ x_scales,
+                           float* __restrict__ gate_up, int cap_entries) {
+    constexpr int NC = H / 32;
+    __shared__ __align__(16) int xs_w[8 * MAX_E * NC];
+    __shared__ __align__(16) int2 xs_dh[MAX_E * NC];
+    static_assert(sizeof(xs_w) + sizeof(xs_dh) <= kGfx1101MaxLdsBytes,
+                  "gu_grouped_t_packed_kernel LDS exceeds gfx1101 65536 B/CU budget");
+    const int g = blockIdx.y;
+    if (g >= *n_groups) return;
+    const int e0 = grp_start[g] + SKIP, ne = min(grp_start[g + 1] - e0, GMAX);
+    if (ne <= 0) return;
+    const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
+    const uint8_t* blob = (const uint8_t*) grp_ptr[g];
+    const int row0 = blockIdx.x * GU_ROWS;
+
+    for (int k0 = 0; k0 < ne; k0 += MAX_E) {
+        if (k0 > 0) s2_sync_lds();
+        const int ntile = min(MAX_E, ne - k0);
+        for (int i = t; i < ntile * NC; i += blockDim.x) {
+            const int k = i / NC, c = i - k * NC;
+            const int tok = ent_tok[e0 + k0 + k];
+            const uint8_t* xb = x_q8_0 + (size_t) tok * (size_t) NC * 34 + (size_t) c * 34;
+            const float dx = x_scales ? x_scales[(size_t) tok * NC + c] : f16_ld(xb);
+            stage_chunk<MAX_E * NC>(xb, dx, xs_w, xs_dh, i);
+        }
+        s2_sync_lds();
+#pragma unroll 1
+        for (int pp = warp; pp < GU_ROWS / 2; pp += 8) {
+            const int i = row0 + 2 * pp;
+            const uint8_t* codes = blob + (size_t) i * ROW_GU;
+            const uint8_t* scales = blob + O_GU_SCALES + (size_t) i * SC_GU * 2;
+            uint2 cb0[GU_CHUNKS], cb1[GU_CHUNKS];
+            float dw0[GU_CHUNKS], dw1[GU_CHUNKS];
+#pragma unroll
+            for (int q = 0; q < GU_CHUNKS; ++q) {
+                const int c = lane + 32 * q;
+                if (c < NC) {
+                    cb0[q] = *(const uint2*) (codes + (size_t) c * 8);
+                    cb1[q] = *(const uint2*) (codes + ROW_GU + (size_t) c * 8);
+                    dw0[q] = f16_ld(scales + (size_t) (c >> 1) * 2);
+                    dw1[q] = f16_ld(scales + SC_GU * 2 + (size_t) (c >> 1) * 2);
+                }
+            }
+            for (int k = 0; k < ntile; ++k) {
+                float acc0 = 0.0f, acc1 = 0.0f;
+#pragma unroll
+                for (int q = 0; q < GU_CHUNKS; ++q) {
+                    const int c = lane + 32 * q;
+                    if (c >= NC) break;
+                    accum_staged_pair_packed(xs_w, xs_dh, MAX_E * NC, k * NC + c, cb0[q], cb1[q], dw0[q], dw1[q], acc0, acc1);
+                }
+                const float s0 = warp_sum(acc0);
+                const float s1 = warp_sum(acc1);
+                if (lane == 0) {
+                    const int e = e0 + k0 + k, r = i >> 1;
+                    gate_up[(size_t) e * FF + (size_t) r] = s0;
+                    gate_up[(size_t) cap_entries * FF + (size_t) e * FF + (size_t) r] = s1;
+                }
+            }
+        }
+    }
+}
+
+// Lane 15 RDNA3 half-Wave32 grouped down projection for FF/32 <= 16 (q4_lite FF=512 -> 100% lane utilization).
+template <int SKIP, int MAX_E = GMAX>
+__global__ void __launch_bounds__(THREADS, 4)
+down_grouped_t_half_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __restrict__ grp_start,
+                           const int32_t* __restrict__ n_groups, const int32_t* __restrict__ ent_dst,
+                           const uint8_t* __restrict__ h_q8_0, const float* __restrict__ h_scales,
+                           float* __restrict__ out) {
+    constexpr int NC = FF / 32;
+    static_assert(NC <= 16, "down_grouped_t_half_kernel requires FF/32 <= 16");
+    __shared__ __align__(16) int hs_w[8 * MAX_E * NC];
+    __shared__ __align__(16) int2 hs_dh[MAX_E * NC];
+    static_assert(sizeof(hs_w) + sizeof(hs_dh) <= kGfx1101MaxLdsBytes,
+                  "down_grouped_t_half_kernel LDS exceeds gfx1101 65536 B/CU budget");
+    const int g = blockIdx.y;
+    if (g >= *n_groups) return;
+    const int e0 = grp_start[g] + SKIP, ne = min(grp_start[g + 1] - e0, GMAX);
+    if (ne <= 0) return;
+    const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
+    const int half = lane >> 4, c = lane & 15;
+    const int hw = warp * 2 + half;  // 16 half-waves per 256-thread CTA -> 32 rows per loop step!
+    const uint8_t* blob = (const uint8_t*) grp_ptr[g];
+    const int row0 = blockIdx.x * D_ROWS;
+
+    for (int k0 = 0; k0 < ne; k0 += MAX_E) {
+        if (k0 > 0) s2_sync_lds();
+        const int ntile = min(MAX_E, ne - k0);
+        for (int i = t; i < ntile * NC; i += blockDim.x) {
+            const int k = i / NC, cc = i - k * NC;
+            const uint8_t* xb = h_q8_0 + (size_t) (e0 + k0 + k) * (size_t) NC * 34 + (size_t) cc * 34;
+            const float dx = h_scales ? h_scales[(size_t) (e0 + k0 + k) * NC + cc] : f16_ld(xb);
+            stage_chunk<MAX_E * NC>(xb, dx, hs_w, hs_dh, i);
+        }
+        s2_sync_lds();
+#pragma unroll 1
+        for (int pp = hw; pp < D_ROWS / 2; pp += 16) {
+            const int r = row0 + 2 * pp;
+            const uint8_t* codes = blob + O_D_CODES + (size_t) r * ROW_D;
+            const uint8_t* scales = blob + O_D_SCALES + (size_t) r * SC_D * 2;
+            uint2 cb0 = make_uint2(0, 0), cb1 = make_uint2(0, 0);
+            float dw0 = 0.0f, dw1 = 0.0f;
+            if (c < NC) {
+                cb0 = *(const uint2*) (codes + (size_t) c * 8);
+                cb1 = *(const uint2*) (codes + ROW_D + (size_t) c * 8);
+                dw0 = f16_ld(scales + (size_t) (c >> 1) * 2);
+                dw1 = f16_ld(scales + SC_D * 2 + (size_t) (c >> 1) * 2);
+            }
+            for (int k = 0; k < ntile; ++k) {
+                float acc0 = 0.0f, acc1 = 0.0f;
+                if (c < NC) {
+                    accum_staged_pair_packed(hs_w, hs_dh, MAX_E * NC, k * NC + c, cb0, cb1, dw0, dw1, acc0, acc1);
+                }
+                const float s0 = warp_sum_16(acc0);
+                const float s1 = warp_sum_16(acc1);
+                if (c == 0) {
+                    const size_t o = (size_t) ent_dst[e0 + k0 + k] * H + (size_t) r;
+                    out[o] = s0;
+                    out[o + 1] = s1;
                 }
             }
         }

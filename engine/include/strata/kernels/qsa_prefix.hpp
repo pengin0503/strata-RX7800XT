@@ -13,8 +13,9 @@ namespace strata::kernels {
 
 // First digit only: choose a three-byte window from the high bits of two
 // register keys. Its position affects contention only, never which keys count.
-// Each field holds <= 32 * 11 full blocks, so neither carry nor signed
-// overflow is possible at any level of the wave sum. Tails go directly to LDS.
+// Each field holds <= 32 * PER full blocks (PER <= 19 -> <= 608 < 1024), so
+// neither carry nor signed overflow is possible at any level of the wave sum.
+// Tails go directly to LDS.
 struct QsaWave {
     STRATA_QSA_HD static constexpr unsigned base(uint32_t a, uint32_t b) {
         const unsigned center = (a > b ? a : b) >> 24;
@@ -43,6 +44,29 @@ struct QsaPrefix {
         low |= (uint32_t(word) & 255u) << shift;
         if (!(word & stop)) return false;
         suffix = (1u << shift) - 1u;
+        return true;
+    }
+
+    STRATA_QSA_HD constexpr uint32_t high() const { return low | suffix; }
+};
+
+// Exact early-stopping prefix for 11/11/10-bit radix selection (Shelf RDNA3 port).
+// Shifts are 21 (11 bits, 2048 bins), 10 (11 bits, 2048 bins), and 0 (10 bits, 1024 bins).
+// Pass 0 covers sign + full 8-bit IEEE-754 exponent + top 2 mantissa bits; Pass 1 adds
+// 11 mantissa bits (13 total), triggering exact early stop on Pass 1 for almost all queries.
+struct QsaPrefix11 {
+    static constexpr int stop = 2048;
+    uint32_t low = 0;
+    uint32_t suffix = 0;
+
+    STRATA_QSA_HD static constexpr int encode(int digit, int cells, int needed) {
+        return digit | ((cells <= 4 || cells == needed) ? stop : 0);
+    }
+
+    STRATA_QSA_HD constexpr bool append(int word, int shift) {
+        low |= (uint32_t(word) & 2047u) << shift;
+        if (!(word & stop)) return false;
+        suffix = (shift == 0) ? 0u : ((1u << shift) - 1u);
         return true;
     }
 

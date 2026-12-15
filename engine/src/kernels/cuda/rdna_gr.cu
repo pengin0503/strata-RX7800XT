@@ -47,7 +47,11 @@ constexpr int UB = N / UC;
 constexpr int UC_FINE = 8;
 constexpr int TH_FINE = 128;
 constexpr int UB_FINE = N / UC_FINE;
+constexpr int UB_Q32 = N / 32;
+constexpr int kMixed32Stride = 48;  // 32 + 16 pad: zero LDS bank conflicts on 16-col writes & 32-lane reads
 constexpr std::size_t kGfx1101MaxLdsBytes = 65536u;
+static_assert(2 * HC * PR + 4 * HC + LR <= HC * N,
+              "rdna_gr: scratch layout (part + ss + coeff) exceeds HC * N floats per token");
 constexpr float kGrSubnormalFloor = 1.17549435e-38f;  // FLT_MIN
 
 #if defined(__AMDGCN_WAVEFRONT_SIZE)
@@ -63,6 +67,9 @@ struct RdnaGr {
     FusedGrArgs a[kFusedGrMaxT];
     float* part = nullptr;
     float* ss = nullptr;
+    float* coeff_rs = nullptr;
+    float* coeff_gw = nullptr;
+    float* coeff_lo = nullptr;
     unsigned* bar = nullptr;
 };
 
@@ -399,7 +406,86 @@ __device__ __forceinline__ void q8_tail(const RdnaGr& m, int d0) {
     }
 }
 
-template <int T, bool A8 = false>
+// H01 (STRATA_RDNA_GR_PREP=1): compute rs, gw, folded SiLU lo, and inject_out once in 1 CTA
+// between down and up, avoiding 128x redundant partial reads, rsqrtf, and expf across up CTAs.
+// Bit-exact with inline folding (identical FP32 FMA/div/exp order; R/R_out untouched).
+template <int T>
+__global__ void STRATA_GR_LAUNCH_BOUNDS(TH, 1) rdna_gr_prep(RdnaGr m) {
+    __shared__ __align__(16) float rs[T][HC];
+    const int t = threadIdx.x;
+    if (t < T * HC) {
+        const int k = t / HC, cs = t - k * HC;
+        const float s = m.ss[k * 2 * HC + 2 * cs] + m.ss[k * 2 * HC + 2 * cs + 1];
+        const float denom = fmaxf(s / (float) N + m.a[k].eps, kGrSubnormalFloor);
+        const float rsv = isfinite(denom) ? rsqrtf(denom) : 0.0f;
+        rs[k][cs] = rsv;
+        m.a[k].rs[cs] = rsv;
+        m.coeff_rs[k * HC + cs] = rsv;
+        m.coeff_gw[k * HC + cs] = m.a[k].apply ? 2.0f * sigm(m.a[k].inj_prev[cs] / (float) HC) : 0.0f;
+    }
+    STRATA_HIP_LDS_BARRIER();
+    for (int idx = t; idx < T * PR; idx += TH) {
+        const int k = idx / PR, j = idx - k * PR;
+        const float* p = m.part + (size_t) k * 2 * HC * PR + j;
+        float s = 0.0f;
+#pragma unroll
+        for (int cc = 0; cc < HC; ++cc) s = fmaf(rs[k][cc], p[(2 * cc) * PR] + p[(2 * cc + 1) * PR], s);
+        if (j < LR) {
+            const float x = s / (float) HC;
+            const float lv = x / (1.0f + __expf(-x));
+            m.coeff_lo[k * LR + j] = lv;
+            m.a[k].lo[j] = lv;
+        } else if (m.a[0].w_inject != nullptr) {
+            m.a[k].inject_out[j - LR] = s;
+        }
+    }
+}
+
+template <int T, int TH_CUR, bool PRECOMPUTED>
+__device__ __forceinline__ void stage_up_coeffs(const RdnaGr& m, int bx,
+                                                float (&lo)[T][LR], float (&rs)[T][HC], float (&gw)[T][HC]) {
+    const int t = threadIdx.x;
+    if constexpr (PRECOMPUTED) {
+        if (t < T * HC) {
+            const int k = t / HC, cs = t - k * HC;
+            rs[k][cs] = __ldg(m.coeff_rs + k * HC + cs);
+            gw[k][cs] = __ldg(m.coeff_gw + k * HC + cs);
+        }
+        const float4* lo_src = reinterpret_cast<const float4*>(m.coeff_lo);
+        for (int idx = t; idx < T * (LR / 4); idx += TH_CUR) {
+            const int k = idx / (LR / 4), f = idx - k * (LR / 4);
+            *reinterpret_cast<float4*>(&lo[k][4 * f]) = __ldg(lo_src + idx);
+        }
+        STRATA_HIP_LDS_BARRIER();
+    } else {
+        if (t < T * HC) {
+            const int k = t / HC, cs = t - k * HC;
+            const float s = m.ss[k * 2 * HC + 2 * cs] + m.ss[k * 2 * HC + 2 * cs + 1];
+            const float denom = fmaxf(s / (float) N + m.a[k].eps, kGrSubnormalFloor);
+            rs[k][cs] = isfinite(denom) ? rsqrtf(denom) : 0.0f;
+            if (bx == 0) m.a[k].rs[cs] = rs[k][cs];
+            gw[k][cs] = m.a[k].apply ? 2.0f * sigm(m.a[k].inj_prev[cs] / (float) HC) : 0.0f;
+        }
+        STRATA_HIP_LDS_BARRIER();
+        for (int idx = t; idx < T * PR; idx += TH_CUR) {
+            const int k = idx / PR, j = idx - k * PR;
+            const float* p = m.part + (size_t) k * 2 * HC * PR + j;
+            float s = 0.0f;
+#pragma unroll
+            for (int cc = 0; cc < HC; ++cc) s = fmaf(rs[k][cc], p[(2 * cc) * PR] + p[(2 * cc + 1) * PR], s);
+            if (j < LR) {
+                const float x = s / (float) HC;
+                lo[k][j] = x / (1.0f + __expf(-x));
+                if (bx == 0) m.a[k].lo[j] = lo[k][j];
+            } else if (bx == 0 && m.a[0].w_inject != nullptr) {
+                m.a[k].inject_out[j - LR] = s;
+            }
+        }
+        STRATA_HIP_LDS_BARRIER();
+    }
+}
+
+template <int T, bool A8 = false, bool PRECOMPUTED = false>
 __device__ __forceinline__ void up_body(const RdnaGr& m, const int bx) {
     __shared__ __align__(16) uint32_t loq[A8 ? T : 1][LR / 4];
     __shared__ __align__(16) float lod[A8 ? T : 1][LR / 32];
@@ -409,7 +495,7 @@ __device__ __forceinline__ void up_body(const RdnaGr& m, const int bx) {
     // +1 float stride padding (17 dwords, gcd(17, 32) == 1) prevents LDS bank conflicts in HC reduction.
     constexpr int kUcStride = UC + 1;
     __shared__ __align__(16) float g[T][HC][kUcStride];
-    static_assert(sizeof(loq) + sizeof(lod) + sizeof(lo) + sizeof(rs) + sizeof(g) <= kGfx1101MaxLdsBytes,
+    static_assert(sizeof(loq) + sizeof(lod) + sizeof(lo) + sizeof(rs) + sizeof(gw) + sizeof(g) <= kGfx1101MaxLdsBytes,
                   "rdna_gr_up LDS exceeds gfx1101 64 KB/CU");
     const int t = threadIdx.x;
     const int rr = t >> 2, q = t & 3;
@@ -431,30 +517,7 @@ __device__ __forceinline__ void up_body(const RdnaGr& m, const int bx) {
 #pragma unroll
         for (int u = 0; u < UP_K; ++u) w[u] = ntload(w4 + q + 4 * u);
     }
-    if (t < T * HC) {
-        const int k = t / HC, cs = t - k * HC;
-        const float s = m.ss[k * 2 * HC + 2 * cs] + m.ss[k * 2 * HC + 2 * cs + 1];
-        const float denom = fmaxf(s / (float) N + m.a[k].eps, kGrSubnormalFloor);
-        rs[k][cs] = isfinite(denom) ? rsqrtf(denom) : 0.0f;
-        if (bx == 0) m.a[k].rs[cs] = rs[k][cs];
-        gw[k][cs] = m.a[k].apply ? 2.0f * sigm(m.a[k].inj_prev[cs] / (float) HC) : 0.0f;
-    }
-    STRATA_HIP_LDS_BARRIER();
-    for (int idx = t; idx < T * PR; idx += TH) {
-        const int k = idx / PR, j = idx - k * PR;
-        const float* p = m.part + (size_t) k * 2 * HC * PR + j;
-        float s = 0.0f;
-#pragma unroll
-        for (int cc = 0; cc < HC; ++cc) s = fmaf(rs[k][cc], p[(2 * cc) * PR] + p[(2 * cc + 1) * PR], s);
-        if (j < LR) {
-            const float x = s / (float) HC;
-            lo[k][j] = x / (1.0f + __expf(-x));
-            if (bx == 0) m.a[k].lo[j] = lo[k][j];
-        } else if (bx == 0 && m.a[0].w_inject != nullptr) {
-            m.a[k].inject_out[j - LR] = s;
-        }
-    }
-    STRATA_HIP_LDS_BARRIER();
+    stage_up_coeffs<T, TH, PRECOMPUTED>(m, bx, lo, rs, gw);
     if constexpr (A8) {
         for (int idx = t; idx < T * (LR / 4); idx += TH) {
             const int k = idx / (LR / 4), f = idx - k * (LR / 4);
@@ -499,9 +562,9 @@ __device__ __forceinline__ void up_body(const RdnaGr& m, const int bx) {
     if (m.a[0].q8_mixed != nullptr) q8_tail<T, UC, TH>(m, bx * UC);
 }
 
-template <int T, bool A8 = false>
+template <int T, bool A8 = false, bool PRECOMPUTED = false>
 __global__ void STRATA_GR_LAUNCH_BOUNDS(TH, 2) rdna_gr_up(RdnaGr m) {
-    up_body<T, A8>(m, blockIdx.x);
+    up_body<T, A8, PRECOMPUTED>(m, blockIdx.x);
 }
 
 __device__ __forceinline__ bool grid_barrier_bounded(unsigned* bar, unsigned nblocks, uint64_t t0) {
@@ -618,14 +681,14 @@ __global__ void STRATA_GR_LAUNCH_BOUNDS(TH, kDownStreamMinBlocks<T>) rdna_gr_dow
 
 // Streaming double-buffered BF16 up projection: drops live weight VGPRs from 4*UP_K (32-40) to 8,
 // allowing up to 4-6 blocks/CU (bounded by 64 KiB/CU LDS). Loads w_norm and R only on q==0 (4x fewer loads, T+1 fewer live VGPRs). Bit-exact.
-template <int T, int UC_CUR, int TH_CUR>
+template <int T, int UC_CUR, int TH_CUR, bool PRECOMPUTED = false>
 __device__ __forceinline__ void up_stream_body(const RdnaGr& m) {
     __shared__ __align__(16) float lo[T][LR];
     __shared__ __align__(16) float rs[T][HC];
     __shared__ __align__(16) float gw[T][HC];
     constexpr int kUcCurStride = UC_CUR + 1;
     __shared__ __align__(16) float g[T][HC][kUcCurStride];
-    static_assert(sizeof(lo) + sizeof(rs) + sizeof(g) <= kGfx1101MaxLdsBytes,
+    static_assert(sizeof(lo) + sizeof(rs) + sizeof(gw) + sizeof(g) <= kGfx1101MaxLdsBytes,
                   "rdna_gr_up_stream LDS exceeds gfx1101 64 KB/CU");
     const int bx = blockIdx.x;
     const int t = threadIdx.x;
@@ -633,30 +696,7 @@ __device__ __forceinline__ void up_stream_body(const RdnaGr& m) {
     const int c = rr / UC_CUR, dd = rr - c * UC_CUR, d = bx * UC_CUR + dd, i = c * N + d;
     const uint4* w4 = reinterpret_cast<const uint4*>(m.a[0].w_up + (size_t) i * LR) + q;
     uint4 wcur = ntload(w4);
-    if (t < T * HC) {
-        const int k = t / HC, cs = t - k * HC;
-        const float s = m.ss[k * 2 * HC + 2 * cs] + m.ss[k * 2 * HC + 2 * cs + 1];
-        const float denom = fmaxf(s / (float) N + m.a[k].eps, kGrSubnormalFloor);
-        rs[k][cs] = isfinite(denom) ? rsqrtf(denom) : 0.0f;
-        if (bx == 0) m.a[k].rs[cs] = rs[k][cs];
-        gw[k][cs] = m.a[k].apply ? 2.0f * sigm(m.a[k].inj_prev[cs] / (float) HC) : 0.0f;
-    }
-    STRATA_HIP_LDS_BARRIER();
-    for (int idx = t; idx < T * PR; idx += TH_CUR) {
-        const int k = idx / PR, j = idx - k * PR;
-        const float* p = m.part + (size_t) k * 2 * HC * PR + j;
-        float s = 0.0f;
-#pragma unroll
-        for (int cc = 0; cc < HC; ++cc) s = fmaf(rs[k][cc], p[(2 * cc) * PR] + p[(2 * cc + 1) * PR], s);
-        if (j < LR) {
-            const float x = s / (float) HC;
-            lo[k][j] = x / (1.0f + __expf(-x));
-            if (bx == 0) m.a[k].lo[j] = lo[k][j];
-        } else if (bx == 0 && m.a[0].w_inject != nullptr) {
-            m.a[k].inject_out[j - LR] = s;
-        }
-    }
-    STRATA_HIP_LDS_BARRIER();
+    stage_up_coeffs<T, TH_CUR, PRECOMPUTED>(m, bx, lo, rs, gw);
     float acc[T];
 #pragma unroll
     for (int k = 0; k < T; ++k) acc[k] = 0.0f;
@@ -703,9 +743,9 @@ constexpr int kUpStreamMinBlocks =
     ((size_t) T * (LR + HC + HC * (UC + 1)) * sizeof(float)) * 4u <= kGfx1101MaxLdsBytes ? 4
     : (((size_t) T * (LR + HC + HC * (UC + 1)) * sizeof(float)) * 2u <= kGfx1101MaxLdsBytes ? 2 : 1);
 
-template <int T>
+template <int T, bool PRECOMPUTED = false>
 __global__ void STRATA_GR_LAUNCH_BOUNDS(TH, kUpStreamMinBlocks<T>) rdna_gr_up_stream(RdnaGr m) {
-    up_stream_body<T, UC, TH>(m);
+    up_stream_body<T, UC, TH, PRECOMPUTED>(m);
 }
 
 // Fine-grained UC=8, TH=128 (4 waves/block) streaming BF16 up projection:
@@ -717,9 +757,142 @@ constexpr int kUpFineMinBlocks =
     : (((size_t) T * (LR + HC + HC * (UC_FINE + 1)) * sizeof(float)) * 4u <= kGfx1101MaxLdsBytes ? 4
     : (((size_t) T * (LR + HC + HC * (UC_FINE + 1)) * sizeof(float)) * 2u <= kGfx1101MaxLdsBytes ? 2 : 1)));
 
-template <int T>
+template <int T, bool PRECOMPUTED = false>
 __global__ void STRATA_GR_LAUNCH_BOUNDS(TH_FINE, kUpFineMinBlocks<T>) rdna_gr_up_fine(RdnaGr m) {
-    up_stream_body<T, UC_FINE, TH_FINE>(m);
+    up_stream_body<T, UC_FINE, TH_FINE, PRECOMPUTED>(m);
+}
+
+// H02 (STRATA_RDNA_GR_Q32=1, or automatically when q8_mixed != nullptr && q8_cnt == nullptr):
+// 1 CTA owns a full 32-column Q8_1 block (2 sequential 16-column passes with streaming weights),
+// staging mixed32 in LDS and quantizing directly to q8_mixed with zero __threadfence, zero atomicAdd,
+// zero q8_cnt traffic, and zero volatile global re-read. Bit-exact with q8_tail / native_quantize_q8_1.
+template <int T, bool A8 = false, bool PRECOMPUTED = false>
+__device__ __forceinline__ void up_q32_body(const RdnaGr& m) {
+    __shared__ __align__(16) uint32_t loq[A8 ? T : 1][LR / 4];
+    __shared__ __align__(16) float lod[A8 ? T : 1][LR / 32];
+    __shared__ __align__(16) float lo[T][LR];
+    __shared__ __align__(16) float rs[T][HC];
+    __shared__ __align__(16) float gw[T][HC];
+    constexpr int kUcStride = UC + 1;
+    __shared__ __align__(16) float g[T][HC][kUcStride];
+    __shared__ __align__(16) float mixed32[T][kMixed32Stride];
+    static_assert(sizeof(loq) + sizeof(lod) + sizeof(lo) + sizeof(rs) + sizeof(gw) + sizeof(g) + sizeof(mixed32) <=
+                      kGfx1101MaxLdsBytes,
+                  "rdna_gr_up_q32 LDS exceeds gfx1101 64 KB/CU");
+    const int bx = blockIdx.x;
+    const int t = threadIdx.x;
+    const int rr = t >> 2, q = t & 3;
+    const int c = rr / UC, dd = rr - c * UC;
+    stage_up_coeffs<T, TH, PRECOMPUTED>(m, bx, lo, rs, gw);
+    if constexpr (A8) {
+        for (int idx = t; idx < T * (LR / 4); idx += TH) {
+            const int k = idx / (LR / 4), f = idx - k * (LR / 4);
+            const float4 v = *reinterpret_cast<const float4*>(&lo[k][4 * f]);
+            quant4(v, &loq[k][f], &lod[k][f >> 3], (f & 7) == 0);
+        }
+        STRATA_HIP_LDS_BARRIER();
+    }
+#pragma unroll 1
+    for (int half = 0; half < 2; ++half) {
+        const int d = bx * 32 + half * UC + dd;
+        const int i = c * N + d;
+        float acc[T];
+        if constexpr (A8) {
+            const int8_t* qu = reinterpret_cast<const int8_t*>(m.a[0].w_up);
+            const float* su = m.a[0].s_up;
+            const uint2* w2 = reinterpret_cast<const uint2*>(qu + (size_t) i * LR);
+            uint2 w8[UP_K];
+            float d8[UP_K];
+#pragma unroll
+            for (int u = 0; u < UP_K; ++u) {
+                w8[u] = ntload2(w2 + q + 4 * u);
+                d8[u] = __ldg(su + (size_t) i * (LR / 32) + ((q + 4 * u) >> 2));
+            }
+#pragma unroll
+            for (int k = 0; k < T; ++k) {
+                float a = 0.0f;
+#pragma unroll
+                for (int u = 0; u < UP_K; ++u) {
+                    const int j = (q + 4 * u) * 8;
+                    a = fmaf(d8[u] * lod[k][j >> 5],
+                             (float) dot8i(w8[u], *reinterpret_cast<const uint2*>(&loq[k][j >> 2])), a);
+                }
+                acc[k] = wsum4_xor(a);
+            }
+        } else {
+            const uint4* w4 = reinterpret_cast<const uint4*>(m.a[0].w_up + (size_t) i * LR) + q;
+            uint4 wcur = ntload(w4);
+#pragma unroll
+            for (int k = 0; k < T; ++k) acc[k] = 0.0f;
+#pragma unroll
+            for (int u = 0; u < UP_K; ++u) {
+                uint4 wnxt;
+                if (u + 1 < UP_K) wnxt = ntload(w4 + 4 * (u + 1));
+                const int j = (q + 4 * u) * 8;
+#pragma unroll
+                for (int k = 0; k < T; ++k) {
+                    acc[k] = dot8(wcur, *reinterpret_cast<const float4*>(&lo[k][j]),
+                                  *reinterpret_cast<const float4*>(&lo[k][j + 4]), acc[k]);
+                }
+                if (u + 1 < UP_K) wcur = wnxt;
+            }
+#pragma unroll
+            for (int k = 0; k < T; ++k) acc[k] = wsum4_xor(acc[k]);
+        }
+        if (q == 0) {
+            const float wn = __ldg(m.a[0].w_norm + i);
+#pragma unroll
+            for (int k = 0; k < T; ++k) {
+                const FusedGrArgs& a = m.a[k];
+                float r = __ldg(a.R + i);
+                if (a.apply) {
+                    r = fmaf(a.bo_prev[d], gw[k][c], r);
+                    a.R_out[i] = r;
+                }
+                g[k][c][dd] = r * wn * rs[k][c] * sigm(acc[k]);
+            }
+        }
+        STRATA_HIP_LDS_BARRIER();
+        if (t < T * UC) {
+            const int k = t / UC, col = t - k * UC;
+            float s = 0.0f;
+#pragma unroll
+            for (int cc = 0; cc < HC; ++cc) s += g[k][cc][col];
+            const float mv = s / (float) HC;
+            m.a[k].mixed[bx * 32 + half * UC + col] = mv;
+            mixed32[k][half * UC + col] = mv;
+        }
+        STRATA_HIP_LDS_BARRIER();
+    }
+    const int wave = t >> 5, lane = t & 31;
+    for (int k = wave; k < T; k += (TH >> 5)) {
+        const float xi = mixed32[k][lane];
+        const float amax = wmax32(fabsf(xi));
+        const float sum = wsum32_xor(xi);
+        const float d = q8_1_finite(amax / 127.0f);
+        const int8_t qv = q8_1_quant(xi, d, amax);
+        RdnaQ81* y = reinterpret_cast<RdnaQ81*>(m.a[k].q8_mixed) + bx;
+        y->qs[lane] = qv;
+        if (lane == 0) y->ds = q8_1_ds(d, sum);
+    }
+}
+
+template <int T, bool A8>
+constexpr size_t kUpQ32LdsBytes =
+    ((size_t) (A8 ? T : 1) * (LR / 4) * sizeof(uint32_t)) +
+    ((size_t) (A8 ? T : 1) * (LR / 32) * sizeof(float)) +
+    ((size_t) T * (LR + 2 * HC + HC * (UC + 1) + kMixed32Stride) * sizeof(float));
+
+template <int T, bool A8>
+constexpr int kUpQ32MinBlocks =
+    A8 ? 2
+       : (kUpQ32LdsBytes<T, false> * 4u <= kGfx1101MaxLdsBytes
+              ? 4
+              : (kUpQ32LdsBytes<T, false> * 2u <= kGfx1101MaxLdsBytes ? 2 : 1));
+
+template <int T, bool A8 = false, bool PRECOMPUTED = false>
+__global__ void STRATA_GR_LAUNCH_BOUNDS(TH, kUpQ32MinBlocks<T, A8>) rdna_gr_up_q32(RdnaGr m) {
+    up_q32_body<T, A8, PRECOMPUTED>(m);
 }
 
 inline bool rdna_gr_env_bool(const char* name, bool default_val) {
@@ -738,10 +911,13 @@ inline int gr_down_rw_requested() {
 
 template <int T>
 void launch_gr(const RdnaGr& m, cudaStream_t st, unsigned long long* sb, int si, int dev) {
+    const bool use_q32 = (m.a[0].q8_mixed != nullptr) &&
+                         (m.a[0].q8_cnt == nullptr || rdna_gr_env_bool("STRATA_RDNA_GR_Q32", false));
     if (sb) gpu_stamp(sb, si, st);
     if (m.a[0].s_down != nullptr && m.a[0].s_up != nullptr) {
         constexpr int kFusedBlocks = (LR / (2 * WV) + 1) * 2 * HC;  // 168 blocks
-        if (rdna_gr_env_bool("STRATA_GR_FUSED", false) && m.bar != nullptr && sb == nullptr && dev >= 0 && dev < 64) {
+        if (!use_q32 && rdna_gr_env_bool("STRATA_GR_FUSED", false) && m.bar != nullptr && sb == nullptr &&
+            dev >= 0 && dev < 64) {
             int8_t can_fuse = g_gr_can_fuse[dev].load(std::memory_order_relaxed);
             if (can_fuse == 0) {
                 int cus = 0, per = 0;
@@ -763,11 +939,16 @@ void launch_gr(const RdnaGr& m, cudaStream_t st, unsigned long long* sb, int si,
         }
         rdna_gr_down_a8<T, 2><<<dim3(LR / (2 * WV) + 1, 2 * HC), TH, 0, st>>>(m);
         if (sb) gpu_stamp(sb, si + 1, st);
-        rdna_gr_up<T, true><<<UB, TH, 0, st>>>(m);
+        if (use_q32) {
+            rdna_gr_up_q32<T, true, false><<<UB_Q32, TH, 0, st>>>(m);
+        } else {
+            rdna_gr_up<T, true, false><<<UB, TH, 0, st>>>(m);
+        }
         return;
     }
     const bool stream_opt = rdna_gr_env_bool("STRATA_RDNA_GR_STREAM", false);
     const bool fine_up = rdna_gr_env_bool("STRATA_RDNA_GR_FINE_UP", false);
+    const bool prep_opt = rdna_gr_env_bool("STRATA_RDNA_GR_PREP", false);
     const int rw = gr_down_rw_requested();
     if (stream_opt) {
         if (rw == 1) {
@@ -781,12 +962,25 @@ void launch_gr(const RdnaGr& m, cudaStream_t st, unsigned long long* sb, int si,
         rdna_gr_down<T, 2><<<dim3((PR + 2 * WV - 1) / (2 * WV), 2 * HC), TH, 0, st>>>(m);
     }
     if (sb) gpu_stamp(sb, si + 1, st);
-    if (fine_up) {
-        rdna_gr_up_fine<T><<<UB_FINE, TH_FINE, 0, st>>>(m);
+    if (prep_opt) {
+        rdna_gr_prep<T><<<1, TH, 0, st>>>(m);
+        if (use_q32) {
+            rdna_gr_up_q32<T, false, true><<<UB_Q32, TH, 0, st>>>(m);
+        } else if (fine_up) {
+            rdna_gr_up_fine<T, true><<<UB_FINE, TH_FINE, 0, st>>>(m);
+        } else if (stream_opt) {
+            rdna_gr_up_stream<T, true><<<UB, TH, 0, st>>>(m);
+        } else {
+            rdna_gr_up<T, false, true><<<UB, TH, 0, st>>>(m);
+        }
+    } else if (use_q32) {
+        rdna_gr_up_q32<T, false, false><<<UB_Q32, TH, 0, st>>>(m);
+    } else if (fine_up) {
+        rdna_gr_up_fine<T, false><<<UB_FINE, TH_FINE, 0, st>>>(m);
     } else if (stream_opt) {
-        rdna_gr_up_stream<T><<<UB, TH, 0, st>>>(m);
+        rdna_gr_up_stream<T, false><<<UB, TH, 0, st>>>(m);
     } else {
-        rdna_gr_up<T><<<UB, TH, 0, st>>>(m);
+        rdna_gr_up<T, false, false><<<UB, TH, 0, st>>>(m);
     }
 }
 
@@ -823,6 +1017,9 @@ void rdna_gr_read_multi(const FusedGrArgs* a, int n_tok, float* scratch, void* s
     for (int t = 0; t < n_tok; ++t) m.a[t] = a[t];
     m.part = scratch;
     m.ss = scratch + (size_t) n_tok * 2 * HC * PR;
+    m.coeff_rs = m.ss + (size_t) n_tok * 2 * HC;
+    m.coeff_gw = m.coeff_rs + (size_t) n_tok * HC;
+    m.coeff_lo = m.coeff_gw + (size_t) n_tok * HC;
     int dev = 0;
     if (cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < 64) {
         m.bar = g_gr_bar[dev].load(std::memory_order_acquire);

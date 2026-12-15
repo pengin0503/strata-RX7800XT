@@ -127,7 +127,7 @@ __device__ __forceinline__ void block_topk_reg_body(const float* __restrict__ sc
         // Adapt Shelf's identical-bin wave aggregation. Unlike a per-key
         // unanimous ballot, combine partial matches across all PER keys too.
         // Both reads are from initialized registers, even in a wholly idle wave.
-        static_assert(Early && PER == 11 && 32 * PER < 1024);
+        static_assert(Early && 32 * PER < 1024);
         const unsigned base = qsa_readlane((int) QsaWave::base(key[0], key[1]), 0);
         for (int i = lane; i < 256; i += 32) hist[warp][i] = 0;
         qsa_wave_barrier();
@@ -261,6 +261,190 @@ __global__ void __launch_bounds__(TK_T, 1) block_topk_shelf_wave_kernel(const fl
                                                                        int64_t cap, int32_t* __restrict__ ids) {
     block_topk_reg_body<11, true, true>(scores, steps, max_blocks, cap, ids);
 }
+__global__ void __launch_bounds__(TK_T, 1) block_topk_shelf_wave19_kernel(const float* __restrict__ scores,
+                                                                         const int32_t* __restrict__ steps, int64_t max_blocks,
+                                                                         int64_t cap, int32_t* __restrict__ ids) {
+    block_topk_reg_body<19, true, true>(scores, steps, max_blocks, cap, ids);
+}
+#endif
+
+#if defined(__HIPCC__) && defined(STRATA_USE_HIP)
+// Shelf RDNA3 port (STRATA_SHELF_QSA_RADIX11=1): 11/11/10-bit register radix selection
+// with Wave32 identical-bin aggregation and 8.2 KiB shared 2048-bin histogram (vs 32.9 KiB
+// hist[32][256]). Eliminates the 32-warp histogram fold loop and cuts 4 passes -> 2 passes
+// typical (exact QsaPrefix11 early stop at 22 bits = sign + 8 exp + 13 mantissa), 3 worst case.
+// Produces bit-exact identical IDs to block_topk_kernel on all inputs.
+template <int PER>
+__device__ __forceinline__ void block_topk_radix11_body(const float* __restrict__ scores,
+                                                        const int32_t* __restrict__ steps, int64_t max_blocks,
+                                                        int64_t cap, int32_t* __restrict__ ids) {
+    __shared__ __align__(16) int hist[2048];
+    __shared__ __align__(16) int s_warp[33];
+    __shared__ int s_digit, s_above;
+    const int64_t qi = blockIdx.x;
+    const int32_t* st = steps + qi * kStepCount;
+    const int64_t n_kv = __ldg(st + kStepNKv), n_bid = __ldg(st + kStepNBid), width = __ldg(st + kStepWidth);
+    int32_t* out = ids + qi * cap;
+    const int t = threadIdx.x, lane = t & 31;
+    if (width <= 0) return;
+    if (n_kv <= width) {
+        for (int64_t j = t; j < n_kv; j += TK_T) out[j] = (int32_t) j;
+        return;
+    }
+    const float* sc = scores + qi * max_blocks;
+    const int64_t nb = n_bid + 1;
+    const int64_t per = (nb + TK_T - 1) / TK_T;   // <= PER (verified by host dispatch)
+    const int64_t b0 = (int64_t) t * per, b1 = (b0 + per < nb) ? (b0 + per) : nb;
+    uint32_t key[PER];
+#pragma unroll
+    for (int j = 0; j < PER; ++j) key[j] = (b0 + j < b1) ? order_key(__ldg(sc + b0 + j)) : 0u;
+    auto weight = [&](int64_t b) -> int { return b < n_bid ? R : (int) (n_kv - n_bid * R); };
+    static_assert(R == 4, "only the final block can be shorter than four");
+
+    constexpr int kShifts[3] = {21, 10, 0};
+    constexpr uint32_t kMasks[3] = {2047u, 2047u, 1023u};
+    constexpr uint32_t kHiMasks[3] = {0u, 0xffe00000u, 0xfffffc00u};
+
+    QsaPrefix11 rank;
+    int above = 0;
+#pragma unroll 1
+    for (int pass = 0; pass < 3; ++pass) {
+        const int shift = kShifts[pass];
+        const uint32_t bin_mask = kMasks[pass];
+        const uint32_t hi_mask = kHiMasks[pass];
+        hist[t] = 0;
+        if (pass < 2) hist[t + TK_T] = 0;
+        STRATA_HIP_LDS_BARRIER();
+
+        // Uniform trip count across all 32 lanes so Wave32 ballot/readlane sees every lane.
+#pragma unroll
+        for (int j = 0; j < PER; ++j) {
+            const int64_t b = b0 + j;
+            const int w = (b < b1) ? weight(b) : 0;
+            const bool active = (w > 0) && ((key[j] & hi_mask) == (rank.low & hi_mask));
+            const int bin = active ? (int) ((key[j] >> shift) & bin_mask) : -1;
+            bool pending = active && (w == R);
+            if (active && w != R) atomicAdd(&hist[bin], w);   // partial tail block
+            unsigned m_pend = qsa_ballot(pending);
+            if (m_pend) {
+                const int l0 = __ffs((int) m_pend) - 1;
+                const int b_l0 = qsa_readlane(bin, l0);
+                const unsigned m0 = qsa_ballot(pending && bin == b_l0);
+                if (lane == l0) atomicAdd(&hist[b_l0], __popc(m0) * R);
+                if (pending && bin == b_l0) pending = false;
+                m_pend &= ~m0;
+                if (m_pend) {
+                    const int l1 = __ffs((int) m_pend) - 1;
+                    const int b_l1 = qsa_readlane(bin, l1);
+                    const unsigned m1 = qsa_ballot(pending && bin == b_l1);
+                    if (lane == l1) atomicAdd(&hist[b_l1], __popc(m1) * R);
+                    if (pending && bin == b_l1) pending = false;
+                    if (pending) atomicAdd(&hist[bin], R);   // dispersed bins: direct parallel LDS atomics
+                }
+            }
+        }
+        STRATA_HIP_LDS_BARRIER();
+
+        if (pass < 2) {
+            // 2048-bin descending scan across 1024 threads (2 bins/thread, zero 32-warp fold).
+            const int d0 = 2047 - 2 * t;
+            const int d1 = 2046 - 2 * t;
+            const int c0 = hist[d0];
+            const int c1 = hist[d1];
+            const int pair = c0 + c1;
+            int tot_pass = 0;
+            const int excl = block_excl_scan(pair, s_warp, tot_pass);
+            const int before0 = above + excl;
+            if (before0 < width && (before0 + pair >= width || t == 1023)) {
+                if (before0 + c0 >= width) {
+                    s_digit = QsaPrefix11::encode(d0, c0, (int) width - before0);
+                    s_above = before0;
+                } else {
+                    const int before1 = before0 + c0;
+                    s_digit = QsaPrefix11::encode(d1, c1, (int) width - before1);
+                    s_above = before1;
+                }
+            } else if (t == 0 && above >= width) {
+                s_digit = 2047;
+                s_above = above;
+            }
+        } else {
+            // 1024-bin descending scan across 1024 threads (1 bin/thread).
+            const int d0 = 1023 - t;
+            const int c0 = hist[d0];
+            int tot_pass = 0;
+            const int excl = block_excl_scan(c0, s_warp, tot_pass);
+            const int before0 = above + excl;
+            if (before0 < width && (before0 + c0 >= width || t == 1023)) {
+                s_digit = QsaPrefix11::encode(d0, c0, (int) width - before0);
+                s_above = before0;
+            } else if (t == 0 && above >= width) {
+                s_digit = 1023;
+                s_above = above;
+            }
+        }
+        STRATA_HIP_LDS_BARRIER();
+        const bool done = rank.append(s_digit, shift);
+        above = s_above;
+        if (done) break;
+    }
+
+    const uint32_t thr = rank.high();
+    const int64_t eq_budget = width - above;
+    int gt = 0, eq = 0;
+#pragma unroll
+    for (int j = 0; j < PER; ++j) {
+        const int64_t b = b0 + j;
+        if (b >= b1) break;
+        const int w = weight(b);
+        if (w == 0) continue;
+        if (key[j] > thr) gt += w;
+        else if (key[j] >= rank.low) eq += w;
+    }
+    int tot;
+    int64_t wpos = 0;
+    int64_t eq_left = 0;
+    if (width <= 4095) {
+        const int packed = block_excl_scan(gt + (eq << 12), s_warp, tot);
+        const int gt_before = packed & 4095;
+        const int eq_before = packed >> 12;
+        const int eq_b = (int) eq_budget;
+        const int eq_prior = eq_before < eq_b ? eq_before : eq_b;
+        int my_eq = eq_b - eq_before;
+        if (my_eq < 0) my_eq = 0;
+        if (my_eq > eq) my_eq = eq;
+        wpos = (int64_t) (gt_before + eq_prior);
+        eq_left = my_eq;
+    } else {
+        const int eq_before = block_excl_scan(eq, s_warp, tot);
+        int64_t my_eq = eq_budget - eq_before;
+        if (my_eq < 0) my_eq = 0;
+        if (my_eq > eq) my_eq = eq;
+        const int sel = gt + (int) my_eq;
+        wpos = block_excl_scan(sel, s_warp, tot);
+        eq_left = my_eq;
+    }
+#pragma unroll
+    for (int j = 0; j < PER; ++j) {
+        const int64_t b = b0 + j;
+        if (b >= b1) break;
+        const int w = weight(b);
+        if (w == 0) continue;
+        if (key[j] > thr) {
+            for (int c = 0; c < w; ++c) out[wpos++] = (int32_t) (b * R + c);
+        } else if (key[j] >= rank.low) {
+            for (int c = 0; c < w && eq_left > 0; ++c, --eq_left) out[wpos++] = (int32_t) (b * R + c);
+        }
+    }
+}
+
+template <int PER>
+__global__ void __launch_bounds__(TK_T, 1) block_topk_radix11_kernel(const float* __restrict__ scores,
+                                                                     const int32_t* __restrict__ steps,
+                                                                     int64_t max_blocks, int64_t cap,
+                                                                     int32_t* __restrict__ ids) {
+    block_topk_radix11_body<PER>(scores, steps, max_blocks, cap, ids);
+}
 #endif
 
 // ---- a query with more blocks than the register kernel holds (or deep contexts): the register kernel's threads,
@@ -268,7 +452,7 @@ __global__ void __launch_bounds__(TK_T, 1) block_topk_shelf_wave_kernel(const fl
 // block_topk_kernel's selection rule (radix threshold, ties to the lowest index): identical ids.
 constexpr int TS_MAXQ = 4096;
 __device__ int g_tk_fail[TS_MAXQ];   // block_topk_sample_kernel: 1 = the query is block_topk_wide_kernel<true>'s
-template <bool ONLY_FAILED = false>
+template <bool ONLY_FAILED = false, bool Early = false>
 __global__ void __launch_bounds__(TK_T, 1) block_topk_wide_kernel(const float* __restrict__ scores,
                                                                   const int32_t* __restrict__ steps, int64_t max_blocks,
                                                                   int64_t cap, int32_t* __restrict__ ids) {
@@ -290,7 +474,7 @@ __global__ void __launch_bounds__(TK_T, 1) block_topk_wide_kernel(const float* _
     const int64_t nb = n_bid + 1;
     const int64_t per = (nb + TK_T - 1) / TK_T;       // rows of 32 blocks per warp
     auto weight = [&](int64_t b) -> int { return b < n_bid ? R : (int) (n_kv - n_bid * R); };
-    uint32_t prefix = 0;
+    QsaPrefix rank;
     int above = 0;
     for (int shift = 24; shift >= 0; shift -= 8) {
         for (int i = lane; i < 256; i += 32) hist[warp][i] = 0;
@@ -305,7 +489,7 @@ __global__ void __launch_bounds__(TK_T, 1) block_topk_wide_kernel(const float* _
             int bin = 0;
             if (w > 0) {
                 const uint32_t k = order_key(__ldg(sc + b));
-                if ((k & hi_mask) == (prefix & hi_mask)) {
+                if ((k & hi_mask) == (rank.low & hi_mask)) {
                     bin = (int) ((k >> shift) & 255u);
                     if (w == R) {
                         full_match = true;
@@ -342,7 +526,7 @@ __global__ void __launch_bounds__(TK_T, 1) block_topk_wide_kernel(const float* _
             for (int w2 = 0; w2 < warp; ++w2) inc += s_warp[w2];
             const int before = above + inc - v;
             if (before < width && (above + inc >= width || t == 255)) {
-                s_digit = 255 - t;
+                s_digit = Early ? QsaPrefix::encode(255 - t, v, (int) (width - before)) : (255 - t);
                 s_above = before;
             } else if (t == 0 && above >= width) {
                 s_digit = 255;
@@ -350,10 +534,13 @@ __global__ void __launch_bounds__(TK_T, 1) block_topk_wide_kernel(const float* _
             }
         }
         STRATA_HIP_LDS_BARRIER();
-        prefix |= (uint32_t) s_digit << shift;
+        bool done = false;
+        if constexpr (Early) done = rank.append(s_digit, shift);
+        else rank.low |= (uint32_t) s_digit << shift;
         above = s_above;
+        if (done) break;
     }
-    const uint32_t thr = prefix;
+    const uint32_t thr = rank.high();
     const int eq_budget = (int) (width - above);      // cells equal to thr that fit, lowest index first
     const int64_t w0 = (int64_t) warp * 32 * per;
     int gt = 0, eq = 0;
@@ -362,7 +549,7 @@ __global__ void __launch_bounds__(TK_T, 1) block_topk_wide_kernel(const float* _
         if (w == 0) continue;
         const uint32_t k = order_key(__ldg(sc + b));
         if (k > thr) gt += w;
-        else if (k == thr) eq += w;
+        else if (Early ? (k >= rank.low) : (k == thr)) eq += w;
     }
     gt = qsa_warp_sum_i32(gt);
     eq = qsa_warp_sum_i32(eq);
@@ -382,7 +569,8 @@ __global__ void __launch_bounds__(TK_T, 1) block_topk_wide_kernel(const float* _
         const int64_t b = r0 + lane;
         const int w = b < nb ? weight(b) : 0;
         const uint32_t k = w ? order_key(__ldg(sc + b)) : 0u;
-        const int my_gt = (w && k > thr) ? w : 0, my_eq = (w && k == thr) ? w : 0;
+        const int my_gt = (w && k > thr) ? w : 0;
+        const int my_eq = (w && (Early ? (k <= thr && k >= rank.low) : (k == thr))) ? w : 0;
         if (qsa_ballot((my_gt | my_eq) != 0) == 0u) continue;   // a row without a selected block
         const int pe = qsa_warp_incl_scan_i32(my_eq, lane);                          // tied cells up to and with this lane
         const int left = eq_budget - (run_eq + pe - my_eq);

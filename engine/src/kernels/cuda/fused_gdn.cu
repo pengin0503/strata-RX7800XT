@@ -20,6 +20,20 @@ inline bool env_eq1(const char* name) {
     return e != nullptr && e[0] == '1' && e[1] == '\0';
 }
 
+// Shelf RDNA3 Wave32 GDN optimizations: default ON on AMD HIP (gfx1101), opt-out via STRATA_SHELF_GDN_OPT=0.
+inline bool shelf_gdn_opt_enabled() {
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
+    const char* e = std::getenv("STRATA_SHELF_GDN_OPT");
+    return e == nullptr || e[0] != '0' || e[1] != '\0';
+#else
+    return false;
+#endif
+}
+
+inline bool is_aligned_16(const void* p) {
+    return (reinterpret_cast<std::uintptr_t>(p) & 15u) == 0u;
+}
+
 constexpr int S = 128;          // state size (rows = cols = 128)
 static_assert(S == strata::core::kCompiledGeometry.ssm_state_size, "fused_gdn is compiled for core/geometry.hpp");
 constexpr int RG = 4;           // row groups
@@ -53,6 +67,14 @@ __device__ __forceinline__ float gdn_wave32_sum(float v) {
     for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
 #endif
     return v;
+}
+
+__device__ __forceinline__ float gdn_wave32_shfl(float v, int src_lane) {
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
+    return __shfl(v, src_lane, 32);
+#else
+    return __shfl_sync(0xffffffffu, v, src_lane, 32);
+#endif
 }
 
 // SILU: the output gate is SiLU(z) (Qwen3.6, qwen35moe) instead of sigmoid(z) (Flash-Next); a compile-time flag, so
@@ -203,13 +225,59 @@ inline void check_cuda(const char* tag) {
 
 }  // namespace
 
+// Shelf conv1d.hip port: 1 Wave32 per 128-ch head, 4 contiguous channels/lane via 128-bit float4
+// (3x float4 coalesced history load/store, 4x float4 weight load, zero LDS, zero barriers for Q/K L2 norm).
+__global__ void STRATA_GDN_LAUNCH_BOUNDS(32, 8) gdn_conv_l2_shelf_vec4_kernel(
+    float* __restrict__ hist, const float* __restrict__ qkv, const float* __restrict__ w,
+    float* __restrict__ h, int qk_heads, float eps) {
+    const int head = blockIdx.x;
+    const int lane = threadIdx.x;  // 0..31
+    const int c0 = head * S + lane * 4;
+    float4* const h4 = reinterpret_cast<float4*>(hist + (size_t) c0 * 3);
+    const float4 hb0 = h4[0];
+    const float4 hb1 = h4[1];
+    const float4 hb2 = h4[2];
+    const float4 xv = __ldg(reinterpret_cast<const float4*>(qkv + c0));
+    const float4* const w4 = reinterpret_cast<const float4*>(w) + c0;
+    const float4 w0 = __ldg(w4 + 0);
+    const float4 w1 = __ldg(w4 + 1);
+    const float4 w2 = __ldg(w4 + 2);
+    const float4 w3 = __ldg(w4 + 3);
+    const float sum0 = hb0.x * w0.x + hb0.y * w0.y + hb0.z * w0.z + xv.x * w0.w;
+    const float sum1 = hb0.w * w1.x + hb1.x * w1.y + hb1.y * w1.z + xv.y * w1.w;
+    const float sum2 = hb1.z * w2.x + hb1.w * w2.y + hb2.x * w2.z + xv.z * w2.w;
+    const float sum3 = hb2.y * w3.x + hb2.z * w3.y + hb2.w * w3.z + xv.w * w3.w;
+    h4[0] = make_float4(hb0.y, hb0.z, xv.x, hb1.x);
+    h4[1] = make_float4(hb1.y, xv.y, hb1.w, hb2.x);
+    h4[2] = make_float4(xv.z, hb2.z, hb2.w, xv.w);
+    float y0 = sum0 / (1.0f + __expf(-sum0));
+    float y1 = sum1 / (1.0f + __expf(-sum1));
+    float y2 = sum2 / (1.0f + __expf(-sum2));
+    float y3 = sum3 / (1.0f + __expf(-sum3));
+    if (head < qk_heads) {
+        const float ss = gdn_wave32_sum(y0 * y0 + y1 * y1 + y2 * y2 + y3 * y3);
+        const float denom = fmaxf(ss + eps, kGdnSubnormalFloor);
+        const float inv = isfinite(denom) ? rsqrtf(denom) : 0.0f;
+        y0 *= inv;
+        y1 *= inv;
+        y2 *= inv;
+        y3 *= inv;
+    }
+    reinterpret_cast<float4*>(h + c0)[0] = make_float4(y0, y1, y2, y3);
+}
+
 void fused_gdn_conv_l2(float* history, const float* qkv, const float* conv_w, float* h, int channels, int qk_heads,
                        float eps, void* stream) {
     if (!history || !qkv || !conv_w || !h || channels <= 0 || channels % S != 0 || qk_heads < 0 || qk_heads > channels / S) {
         std::fprintf(stderr, "fused_gdn_conv_l2: invalid arguments\n");
         std::exit(1);
     }
-    gdn_conv_l2_kernel<<<(unsigned) (channels / S), S, 0, (cudaStream_t) stream>>>(history, qkv, conv_w, h, qk_heads, eps);
+    if (shelf_gdn_opt_enabled() && is_aligned_16(history) && is_aligned_16(qkv) && is_aligned_16(conv_w) && is_aligned_16(h)) {
+        gdn_conv_l2_shelf_vec4_kernel<<<(unsigned) (channels / S), 32, 0, (cudaStream_t) stream>>>(
+            history, qkv, conv_w, h, qk_heads, eps);
+    } else {
+        gdn_conv_l2_kernel<<<(unsigned) (channels / S), S, 0, (cudaStream_t) stream>>>(history, qkv, conv_w, h, qk_heads, eps);
+    }
     check_cuda("fused_gdn_conv_l2");
 }
 
@@ -219,7 +287,7 @@ void fused_gdn_ab(const float* x, const uint16_t* w_alpha, const uint16_t* w_bet
         std::fprintf(stderr, "fused_gdn_ab: invalid arguments\n");
         std::exit(1);
     }
-    if (env_eq1("STRATA_GDN_AB_SMALLBLK")) {
+    if (shelf_gdn_opt_enabled() || env_eq1("STRATA_GDN_AB_SMALLBLK")) {
         gdn_ab_smallblk_kernel<<<(unsigned) (2 * h_v), 32, 0, (cudaStream_t) stream>>>(x, w_alpha, w_beta, dt, ssm_a, gate,
                                                                                         beta, n_embd, h_v);
     } else {
@@ -475,6 +543,296 @@ __global__ void STRATA_GDN_LAUNCH_BOUNDS(kSplitVec2Cols * RG, 2) gdn_step_split2
     }
 }
 
+// ============================================================================================================
+// Shelf EXP-11A port: Register-tiled 128B-aligned float4 GDN recurrence (v32_t128) + zero-LDS Wave32 norm epilogue.
+// Default ON on AMD HIP (gfx1101) when pointers are 16B-aligned; opt-out via STRATA_SHELF_GDN_OPT=0.
+//   - Grid: 4 * h_v blocks (128 blocks for h_v=32, 192 for h_v=48) -> full 60-CU saturation on RX 7800 XT.
+//   - 128B MALL/L1 cache-line coalesced float4 state loads/stores (8 float4/wave-row = 32 cols/block).
+//   - Zero sk/sq LDS storage (k/q held in 1 VGPR/lane + Wave32 __shfl), 1,040 B total LDS, 1 LDS barrier.
+//   - Algebraic S_new^T q = g*(S^T q) + (k^T q)*delta computes kv & sq in a single global load pass.
+constexpr int kShelfVTile = 32;
+constexpr int kShelfV4 = kShelfVTile / 4;         // 8 float4s = 128 B exact cache line
+constexpr int kShelfWarps = 4;
+constexpr int kShelfThreads = kShelfWarps * 32;   // 128 threads
+constexpr int kShelfRowsPerWave = S / kShelfWarps;// 32 rows/wave
+constexpr int kShelfKStride = 32 / kShelfV4;      // 4 rows processed simultaneously per Wave32
+constexpr int kShelfReps = kShelfRowsPerWave / kShelfKStride;  // 8 float4 state regs = 32 VGPRs
+static_assert(S % kShelfVTile == 0 && kShelfVTile % 4 == 0 && kShelfRowsPerWave % kShelfKStride == 0);
+
+struct ShelfDecodeLds {
+    float4 kv[kShelfWarps][kShelfV4];
+    float4 sq[kShelfWarps][kShelfV4];
+    float kq[kShelfWarps];
+};
+static_assert(sizeof(ShelfDecodeLds) <= kGfx1101MaxLdsBytes,
+              "ShelfDecodeLds exceeds gfx1101 64 KB/CU");
+
+__global__ void STRATA_GDN_LAUNCH_BOUNDS(kShelfThreads, 2) gdn_step_shelf_v32_t128_kernel(
+    float* __restrict__ state, const float* __restrict__ q, const float* __restrict__ k,
+    const float* __restrict__ v, const float* __restrict__ gate, const float* __restrict__ beta,
+    float* __restrict__ y, int h_k, int h_v) {
+    __shared__ __align__(16) ShelfDecodeLds lds;
+    const int vg = blockIdx.x & 3;
+    const int head = blockIdx.x >> 2;
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int lane_v4 = lane & (kShelfV4 - 1);
+    const int lane_k = lane / kShelfV4;
+    const int v0 = vg * kShelfVTile;
+    const int k_wave_base = warp * kShelfRowsPerWave;
+    const int qh = STRATA_GDN_QH(head, h_k, h_v);
+
+    const float kl = __ldg(k + (size_t) qh * S + k_wave_base + lane);
+    const float ql = __ldg(q + (size_t) qh * S + k_wave_base + lane);
+    const float kq_local = gdn_wave32_sum(kl * ql);
+
+    float* const state_base = state + (size_t) head * S + v0 + lane_v4 * 4;
+    const size_t row_stride = (size_t) h_v * S;
+
+    float4 s_reg[kShelfReps];
+    float4 kv_acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float4 sq_acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+#pragma unroll
+    for (int r = 0; r < kShelfReps; ++r) {
+        const int kk = k_wave_base + r * kShelfKStride + lane_k;
+        const float4 sv = *reinterpret_cast<const float4*>(state_base + (size_t) kk * row_stride);
+        s_reg[r] = sv;
+        const int src_lane = r * kShelfKStride + lane_k;
+        const float kr = gdn_wave32_shfl(kl, src_lane);
+        const float qr = gdn_wave32_shfl(ql, src_lane);
+        kv_acc.x = fmaf(sv.x, kr, kv_acc.x);
+        kv_acc.y = fmaf(sv.y, kr, kv_acc.y);
+        kv_acc.z = fmaf(sv.z, kr, kv_acc.z);
+        kv_acc.w = fmaf(sv.w, kr, kv_acc.w);
+        sq_acc.x = fmaf(sv.x, qr, sq_acc.x);
+        sq_acc.y = fmaf(sv.y, qr, sq_acc.y);
+        sq_acc.z = fmaf(sv.z, qr, sq_acc.z);
+        sq_acc.w = fmaf(sv.w, qr, sq_acc.w);
+    }
+
+    // Intra-wave reduction across lane_k = 0..3 (XOR 8 via RDNA3 DPP, XOR 16 via permlanex16).
+    kv_acc.x += strata::core::wave32_shfl_xor_f32_sum<8>(kv_acc.x);
+    kv_acc.y += strata::core::wave32_shfl_xor_f32_sum<8>(kv_acc.y);
+    kv_acc.z += strata::core::wave32_shfl_xor_f32_sum<8>(kv_acc.z);
+    kv_acc.w += strata::core::wave32_shfl_xor_f32_sum<8>(kv_acc.w);
+    sq_acc.x += strata::core::wave32_shfl_xor_f32_sum<8>(sq_acc.x);
+    sq_acc.y += strata::core::wave32_shfl_xor_f32_sum<8>(sq_acc.y);
+    sq_acc.z += strata::core::wave32_shfl_xor_f32_sum<8>(sq_acc.z);
+    sq_acc.w += strata::core::wave32_shfl_xor_f32_sum<8>(sq_acc.w);
+
+    kv_acc.x += strata::core::wave32_shfl_xor_f32_sum<16>(kv_acc.x);
+    kv_acc.y += strata::core::wave32_shfl_xor_f32_sum<16>(kv_acc.y);
+    kv_acc.z += strata::core::wave32_shfl_xor_f32_sum<16>(kv_acc.z);
+    kv_acc.w += strata::core::wave32_shfl_xor_f32_sum<16>(kv_acc.w);
+    sq_acc.x += strata::core::wave32_shfl_xor_f32_sum<16>(sq_acc.x);
+    sq_acc.y += strata::core::wave32_shfl_xor_f32_sum<16>(sq_acc.y);
+    sq_acc.z += strata::core::wave32_shfl_xor_f32_sum<16>(sq_acc.z);
+    sq_acc.w += strata::core::wave32_shfl_xor_f32_sum<16>(sq_acc.w);
+
+    if (lane_k == 0) {
+        lds.kv[warp][lane_v4] = kv_acc;
+        lds.sq[warp][lane_v4] = sq_acc;
+    }
+    if (lane == 0) {
+        lds.kq[warp] = kq_local;
+    }
+    STRATA_HIP_LDS_BARRIER();
+
+    float4 kv_sum = lds.kv[0][lane_v4];
+    float4 sq_sum = lds.sq[0][lane_v4];
+    float kq_dot = lds.kq[0];
+#pragma unroll
+    for (int w = 1; w < kShelfWarps; ++w) {
+        const float4 kvw = lds.kv[w][lane_v4];
+        const float4 sqw = lds.sq[w][lane_v4];
+        kv_sum.x += kvw.x; kv_sum.y += kvw.y; kv_sum.z += kvw.z; kv_sum.w += kvw.w;
+        sq_sum.x += sqw.x; sq_sum.y += sqw.y; sq_sum.z += sqw.z; sq_sum.w += sqw.w;
+        kq_dot += lds.kq[w];
+    }
+
+    const float g_raw = __expf(__ldg(gate + head));
+    const float g = isfinite(g_raw) ? g_raw : 0.0f;
+    const float b = __ldg(beta + head);
+    const float4 vv = __ldg(reinterpret_cast<const float4*>(v + (size_t) head * S + v0) + lane_v4);
+    const float4 delta = make_float4((vv.x - g * kv_sum.x) * b, (vv.y - g * kv_sum.y) * b,
+                                     (vv.z - g * kv_sum.z) * b, (vv.w - g * kv_sum.w) * b);
+
+    if (warp == 0 && lane_k == 0) {
+        const float inv_sqrt_s = rsqrtf((float) S);
+        const float4 out4 = make_float4(fmaf(sq_sum.x, g, delta.x * kq_dot) * inv_sqrt_s,
+                                        fmaf(sq_sum.y, g, delta.y * kq_dot) * inv_sqrt_s,
+                                        fmaf(sq_sum.z, g, delta.z * kq_dot) * inv_sqrt_s,
+                                        fmaf(sq_sum.w, g, delta.w * kq_dot) * inv_sqrt_s);
+        reinterpret_cast<float4*>(y + (size_t) head * S + v0)[lane_v4] = out4;
+    }
+
+#pragma unroll
+    for (int r = 0; r < kShelfReps; ++r) {
+        const int kk = k_wave_base + r * kShelfKStride + lane_k;
+        const float kr = gdn_wave32_shfl(kl, r * kShelfKStride + lane_k);
+        const float4 s_new = make_float4(fmaf(g, s_reg[r].x, kr * delta.x),
+                                         fmaf(g, s_reg[r].y, kr * delta.y),
+                                         fmaf(g, s_reg[r].z, kr * delta.z),
+                                         fmaf(g, s_reg[r].w, kr * delta.w));
+        *reinterpret_cast<float4*>(state_base + (size_t) kk * row_stride) = s_new;
+    }
+}
+
+// Shelf recurrence_decode.hip (norm_sigmoid_mul) port: 1 Wave32 per head, float4 global_load/store_b128,
+// zero LDS, zero barriers.
+template <bool SILU>
+__global__ void STRATA_GDN_LAUNCH_BOUNDS(32, 8) gdn_step_out_norm_vec4_kernel(
+    const float* __restrict__ z, const float* __restrict__ gamma, float eps, float* __restrict__ y, int h_v) {
+    const int head = blockIdx.x;
+    const int t = blockIdx.y;
+    const int lane = threadIdx.x;
+    const size_t base = ((size_t) t * h_v + head) * S;
+    float4* const y4 = reinterpret_cast<float4*>(y + base);
+    const float4 oc = y4[lane];
+    const float ss = gdn_wave32_sum(oc.x * oc.x + oc.y * oc.y + oc.z * oc.z + oc.w * oc.w);
+    const float denom = fmaxf(ss / (float) S + eps, kGdnSubnormalFloor);
+    const float scale = isfinite(denom) ? rsqrtf(denom) : 0.0f;
+    const float4 zv = __ldg(reinterpret_cast<const float4*>(z + base) + lane);
+    const float4 gv = __ldg(reinterpret_cast<const float4*>(gamma) + lane);
+    auto gate_fn = [](float zz) -> float {
+        if constexpr (SILU) return zz / (1.0f + __expf(-zz));
+        else return 1.0f / (1.0f + __expf(-zz));
+    };
+    y4[lane] = make_float4(oc.x * scale * gv.x * gate_fn(zv.x),
+                           oc.y * scale * gv.y * gate_fn(zv.y),
+                           oc.z * scale * gv.z * gate_fn(zv.z),
+                           oc.w * scale * gv.w * gate_fn(zv.w));
+}
+
+// Shelf decode_vec_verify_v32_t128 port: multi-row speculative verify / prefix-commit GDN batching.
+// Loads recurrent state once into float4 s_reg[8], amortizing MALL/HBM state bandwidth by n_tok x.
+__global__ void STRATA_GDN_LAUNCH_BOUNDS(kShelfThreads, 2) gdn_step_shelf_v32_t128_verify_kernel(
+    float* __restrict__ state, const float* __restrict__ q, const float* __restrict__ k,
+    const float* __restrict__ v, const float* __restrict__ gate, const float* __restrict__ beta,
+    float* __restrict__ y, int h_k, int h_v, int n_tok, int commit_rows) {
+    __shared__ __align__(16) ShelfDecodeLds lds;
+    const int vg = blockIdx.x & 3;
+    const int head = blockIdx.x >> 2;
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int lane_v4 = lane & (kShelfV4 - 1);
+    const int lane_k = lane / kShelfV4;
+    const int v0 = vg * kShelfVTile;
+    const int k_wave_base = warp * kShelfRowsPerWave;
+    const int qh = STRATA_GDN_QH(head, h_k, h_v);
+    const size_t qk_row_stride = (size_t) h_k * S;
+    const size_t v_row_stride = (size_t) h_v * S;
+
+    float* const state_base = state + (size_t) head * S + v0 + lane_v4 * 4;
+    const size_t row_stride = (size_t) h_v * S;
+
+    float4 s_reg[kShelfReps];
+#pragma unroll
+    for (int r = 0; r < kShelfReps; ++r) {
+        const int kk = k_wave_base + r * kShelfKStride + lane_k;
+        s_reg[r] = *reinterpret_cast<const float4*>(state_base + (size_t) kk * row_stride);
+    }
+
+    const float inv_sqrt_s = rsqrtf((float) S);
+    for (int step = 0; step < n_tok; ++step) {
+        if (step != 0) STRATA_HIP_LDS_BARRIER();
+
+        const float kl = __ldg(k + (size_t) step * qk_row_stride + (size_t) qh * S + k_wave_base + lane);
+        const float ql = __ldg(q + (size_t) step * qk_row_stride + (size_t) qh * S + k_wave_base + lane);
+        const float kq_local = gdn_wave32_sum(kl * ql);
+
+        float4 kv_acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        float4 sq_acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+#pragma unroll
+        for (int r = 0; r < kShelfReps; ++r) {
+            const float4 sv = s_reg[r];
+            const int src_lane = r * kShelfKStride + lane_k;
+            const float kr = gdn_wave32_shfl(kl, src_lane);
+            const float qr = gdn_wave32_shfl(ql, src_lane);
+            kv_acc.x = fmaf(sv.x, kr, kv_acc.x);
+            kv_acc.y = fmaf(sv.y, kr, kv_acc.y);
+            kv_acc.z = fmaf(sv.z, kr, kv_acc.z);
+            kv_acc.w = fmaf(sv.w, kr, kv_acc.w);
+            sq_acc.x = fmaf(sv.x, qr, sq_acc.x);
+            sq_acc.y = fmaf(sv.y, qr, sq_acc.y);
+            sq_acc.z = fmaf(sv.z, qr, sq_acc.z);
+            sq_acc.w = fmaf(sv.w, qr, sq_acc.w);
+        }
+
+        kv_acc.x += strata::core::wave32_shfl_xor_f32_sum<8>(kv_acc.x);
+        kv_acc.y += strata::core::wave32_shfl_xor_f32_sum<8>(kv_acc.y);
+        kv_acc.z += strata::core::wave32_shfl_xor_f32_sum<8>(kv_acc.z);
+        kv_acc.w += strata::core::wave32_shfl_xor_f32_sum<8>(kv_acc.w);
+        sq_acc.x += strata::core::wave32_shfl_xor_f32_sum<8>(sq_acc.x);
+        sq_acc.y += strata::core::wave32_shfl_xor_f32_sum<8>(sq_acc.y);
+        sq_acc.z += strata::core::wave32_shfl_xor_f32_sum<8>(sq_acc.z);
+        sq_acc.w += strata::core::wave32_shfl_xor_f32_sum<8>(sq_acc.w);
+
+        kv_acc.x += strata::core::wave32_shfl_xor_f32_sum<16>(kv_acc.x);
+        kv_acc.y += strata::core::wave32_shfl_xor_f32_sum<16>(kv_acc.y);
+        kv_acc.z += strata::core::wave32_shfl_xor_f32_sum<16>(kv_acc.z);
+        kv_acc.w += strata::core::wave32_shfl_xor_f32_sum<16>(kv_acc.w);
+        sq_acc.x += strata::core::wave32_shfl_xor_f32_sum<16>(sq_acc.x);
+        sq_acc.y += strata::core::wave32_shfl_xor_f32_sum<16>(sq_acc.y);
+        sq_acc.z += strata::core::wave32_shfl_xor_f32_sum<16>(sq_acc.z);
+        sq_acc.w += strata::core::wave32_shfl_xor_f32_sum<16>(sq_acc.w);
+
+        if (lane_k == 0) {
+            lds.kv[warp][lane_v4] = kv_acc;
+            lds.sq[warp][lane_v4] = sq_acc;
+        }
+        if (lane == 0) {
+            lds.kq[warp] = kq_local;
+        }
+        STRATA_HIP_LDS_BARRIER();
+
+        float4 kv_sum = lds.kv[0][lane_v4];
+        float4 sq_sum = lds.sq[0][lane_v4];
+        float kq_dot = lds.kq[0];
+#pragma unroll
+        for (int w = 1; w < kShelfWarps; ++w) {
+            const float4 kvw = lds.kv[w][lane_v4];
+            const float4 sqw = lds.sq[w][lane_v4];
+            kv_sum.x += kvw.x; kv_sum.y += kvw.y; kv_sum.z += kvw.z; kv_sum.w += kvw.w;
+            sq_sum.x += sqw.x; sq_sum.y += sqw.y; sq_sum.z += sqw.z; sq_sum.w += sqw.w;
+            kq_dot += lds.kq[w];
+        }
+
+        const float g_raw = __expf(__ldg(gate + (size_t) step * h_v + head));
+        const float g = isfinite(g_raw) ? g_raw : 0.0f;
+        const float b = __ldg(beta + (size_t) step * h_v + head);
+        const float4 vv = __ldg(reinterpret_cast<const float4*>(v + (size_t) step * v_row_stride + (size_t) head * S + v0) + lane_v4);
+        const float4 delta = make_float4((vv.x - g * kv_sum.x) * b, (vv.y - g * kv_sum.y) * b,
+                                         (vv.z - g * kv_sum.z) * b, (vv.w - g * kv_sum.w) * b);
+
+        if (warp == 0 && lane_k == 0) {
+            const float4 out4 = make_float4(fmaf(sq_sum.x, g, delta.x * kq_dot) * inv_sqrt_s,
+                                            fmaf(sq_sum.y, g, delta.y * kq_dot) * inv_sqrt_s,
+                                            fmaf(sq_sum.z, g, delta.z * kq_dot) * inv_sqrt_s,
+                                            fmaf(sq_sum.w, g, delta.w * kq_dot) * inv_sqrt_s);
+            reinterpret_cast<float4*>(y + (size_t) step * v_row_stride + (size_t) head * S + v0)[lane_v4] = out4;
+        }
+
+        const bool store_now = (commit_rows > 0) && (step == commit_rows - 1);
+        if (step + 1 < n_tok || store_now) {
+#pragma unroll
+            for (int r = 0; r < kShelfReps; ++r) {
+                const float kr = gdn_wave32_shfl(kl, r * kShelfKStride + lane_k);
+                s_reg[r].x = fmaf(g, s_reg[r].x, kr * delta.x);
+                s_reg[r].y = fmaf(g, s_reg[r].y, kr * delta.y);
+                s_reg[r].z = fmaf(g, s_reg[r].z, kr * delta.z);
+                s_reg[r].w = fmaf(g, s_reg[r].w, kr * delta.w);
+                if (store_now) {
+                    const int kk = k_wave_base + r * kShelfKStride + lane_k;
+                    *reinterpret_cast<float4*>(state_base + (size_t) kk * row_stride) = s_reg[r];
+                }
+            }
+        }
+    }
+}
+
 namespace {
 template <bool SILU>
 void step_norm(float* state, const float* q, const float* k, const float* v, const float* gate, const float* beta,
@@ -482,6 +840,16 @@ void step_norm(float* state, const float* q, const float* k, const float* v, con
     if (!state || !q || !k || !v || !gate || !beta || !z || !gamma || !y || h_k <= 0 || h_v <= 0 || h_v % h_k) {
         std::fprintf(stderr, "fused_gdn_step_norm: invalid arguments\n");
         std::exit(1);
+    }
+    const bool aligned16 = is_aligned_16(state) && is_aligned_16(v) && is_aligned_16(y) &&
+                           is_aligned_16(z) && is_aligned_16(gamma);
+    if (shelf_gdn_opt_enabled() && aligned16) {
+        gdn_step_shelf_v32_t128_kernel<<<(unsigned) (h_v * 4), kShelfThreads, 0, (cudaStream_t) stream>>>(
+            state, q, k, v, gate, beta, y, h_k, h_v);
+        gdn_step_out_norm_vec4_kernel<SILU><<<dim3((unsigned) h_v, 1u), 32, 0, (cudaStream_t) stream>>>(
+            z, gamma, eps, y, h_v);
+        check_cuda("fused_gdn_step_norm");
+        return;
     }
     const bool step_split = env_eq1("STRATA_GDN_STEP_SPLIT");
     const bool use_vec2 = env_eq1("STRATA_GDN_STATE_VEC2") &&
@@ -505,6 +873,33 @@ void step_norm(float* state, const float* q, const float* k, const float* v, con
     }
     check_cuda("fused_gdn_step_norm");
 }
+
+template <bool SILU>
+void step_norm_verify_batch(float* state, const float* q, const float* k, const float* v, const float* gate,
+                            const float* beta, const float* z, const float* gamma, float eps, float* y, int h_k,
+                            int h_v, int n_tok, int commit_rows, void* stream) {
+    if (!state || !q || !k || !v || !gate || !beta || !z || !gamma || !y || h_k <= 0 || h_v <= 0 || h_v % h_k ||
+        n_tok <= 0 || commit_rows < 0 || commit_rows > n_tok) {
+        std::fprintf(stderr, "fused_gdn_step_norm_verify_batch: invalid arguments\n");
+        std::exit(1);
+    }
+    const bool aligned16 = is_aligned_16(state) && is_aligned_16(v) && is_aligned_16(y) &&
+                           is_aligned_16(z) && is_aligned_16(gamma);
+    if (shelf_gdn_opt_enabled() && aligned16) {
+        gdn_step_shelf_v32_t128_verify_kernel<<<(unsigned) (h_v * 4), kShelfThreads, 0, (cudaStream_t) stream>>>(
+            state, q, k, v, gate, beta, y, h_k, h_v, n_tok, commit_rows);
+        gdn_step_out_norm_vec4_kernel<SILU><<<dim3((unsigned) h_v, (unsigned) n_tok), 32, 0, (cudaStream_t) stream>>>(
+            z, gamma, eps, y, h_v);
+        check_cuda("fused_gdn_step_norm_verify_batch");
+        return;
+    }
+    // Safe fallback when STRATA_SHELF_GDN_OPT=0 or pointers are unaligned: only commit_rows == n_tok supported directly.
+    for (int t = 0; t < n_tok; ++t) {
+        step_norm<SILU>(state, q + (size_t) t * h_k * S, k + (size_t) t * h_k * S, v + (size_t) t * h_v * S,
+                        gate + (size_t) t * h_v, beta + (size_t) t * h_v, z + (size_t) t * h_v * S, gamma, eps,
+                        y + (size_t) t * h_v * S, h_k, h_v, stream);
+    }
+}
 }  // namespace
 
 void fused_gdn_step_norm(float* state, const float* q, const float* k, const float* v, const float* gate,
@@ -519,8 +914,17 @@ void fused_gdn_step_norm_silu(float* state, const float* q, const float* k, cons
     step_norm<true>(state, q, k, v, gate, beta, z, gamma, eps, y, h_k, h_v, stream);
 }
 
+void fused_gdn_step_norm_verify_batch(float* state, const float* q, const float* k, const float* v, const float* gate,
+                                      const float* beta, const float* z, const float* gamma, float eps, float* y,
+                                      int h_k, int h_v, int n_tok, int commit_rows, void* stream) {
+    step_norm_verify_batch<false>(state, q, k, v, gate, beta, z, gamma, eps, y, h_k, h_v, n_tok, commit_rows, stream);
+}
 
-// ============================================================================================================
-// Wave AA (AA-8): Strictly opt-in STRATA_GDN_VGPR_VERIFY=1 (default OFF, Delta-KLD = 0.0 when unset).
+void fused_gdn_step_norm_verify_batch_silu(float* state, const float* q, const float* k, const float* v,
+                                           const float* gate, const float* beta, const float* z, const float* gamma,
+                                           float eps, float* y, int h_k, int h_v, int n_tok, int commit_rows,
+                                           void* stream) {
+    step_norm_verify_batch<true>(state, q, k, v, gate, beta, z, gamma, eps, y, h_k, h_v, n_tok, commit_rows, stream);
+}
 
 }  // namespace strata::kernels

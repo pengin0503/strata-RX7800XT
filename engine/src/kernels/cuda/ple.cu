@@ -51,6 +51,31 @@ static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "ple.cu gfx1101 path requires Wave3
 
 inline bool is_aligned16(const void* p) { return ((uintptr_t) p & 15u) == 0; }
 
+// Dynamic env toggle (never static-const cached): default ON on RDNA3 Wave32 (gfx1101),
+// opt-out via STRATA_SHELF_PLE_HC=0 (or false/off/no).
+inline bool ple_shelf_hc_enabled() {
+    const char* v = std::getenv("STRATA_SHELF_PLE_HC");
+    if (v != nullptr && v[0] != '\0') {
+        auto eq_ci = [](const char* a, const char* b) {
+            while (*a != '\0' && *b != '\0') {
+                char ca = *a++;
+                char cb = *b++;
+                if (ca >= 'A' && ca <= 'Z') ca = static_cast<char>(ca - 'A' + 'a');
+                if (ca != cb) return false;
+            }
+            return *a == '\0' && *b == '\0';
+        };
+        if (eq_ci(v, "0") || eq_ci(v, "false") || eq_ci(v, "off") || eq_ci(v, "no")) return false;
+        if (eq_ci(v, "1") || eq_ci(v, "true") || eq_ci(v, "on") || eq_ci(v, "yes")) return true;
+        return std::strtol(v, nullptr, 10) != 0;
+    }
+#if defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_HIP_GFX906)
+    return true;
+#else
+    return false;
+#endif
+}
+
 template <int O>
 __device__ __forceinline__ int ple_shfl_xor_i32(int v) {
     return strata::core::wave32_shfl_xor_i32<O>(v);
@@ -326,6 +351,200 @@ __global__ void ple_iq4nl_dequant_kernel(const uint8_t* __restrict__ raw, int64_
     out[i] = d * (float) s_iq4nl[j < 16 ? (q & 15) : (q >> 4)];
 }
 
+// Shelf Wave32 port (ple_gather_ngram4_vec16_kernel): 4 lanes per 32-element IQ4_NL block
+// (64 blocks per 256-thread CTA). Eliminates 64-bit integer division by PLE_HEAD_DIM,
+// broadcasts the FP16 scale via Wave32 __shfl (32x fewer scale loads), skips zero-scale
+// blocks, and emits coalesced float4 stores while preserving exact split-half nibble parity.
+STRATA_PLE_LAUNCH_BOUNDS(256, 4)
+__global__ void ple_iq4nl_dequant_w32_kernel(const uint8_t* __restrict__ raw, int64_t n_blks,
+                                             float4* __restrict__ out4) {
+    __shared__ __align__(16) int8_t s_iq4nl[16];
+    if (threadIdx.x < 16) s_iq4nl[threadIdx.x] = kPleIq4Nl[threadIdx.x];
+    STRATA_HIP_LDS_BARRIER();
+    const int64_t blk_idx = (int64_t) blockIdx.x * 64 + (threadIdx.x >> 2);
+    if (blk_idx >= n_blks) return;
+    const int sub = threadIdx.x & 3;
+    const uint8_t* blk = raw + blk_idx * 18;
+    int d_bits = 0;
+    if (sub == 0) d_bits = (int) ((unsigned) __ldg(blk) | ((unsigned) __ldg(blk + 1) << 8));
+#if defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_HIP_GFX906)
+    d_bits = __shfl(d_bits, (int) (threadIdx.x & 28), 32);
+#else
+    d_bits = __shfl_sync(kPleWarpFullMask, d_bits, (int) (threadIdx.x & 28), 32);
+#endif
+    const float d = __half2float(__ushort_as_half((unsigned short) d_bits));
+    float4* dst = out4 + blk_idx * 8;
+    if (d == 0.0f) {
+        const float4 z = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        dst[sub] = z;
+        dst[4 + sub] = z;
+        return;
+    }
+    const uint16_t* q16 = reinterpret_cast<const uint16_t*>(blk + 2);
+    const uint16_t p0 = __ldg(q16 + sub * 2);
+    const uint16_t p1 = __ldg(q16 + sub * 2 + 1);
+    const uint8_t b0 = (uint8_t) (p0 & 0xFFu), b1 = (uint8_t) (p0 >> 8);
+    const uint8_t b2 = (uint8_t) (p1 & 0xFFu), b3 = (uint8_t) (p1 >> 8);
+    dst[sub] = make_float4(d * (float) s_iq4nl[b0 & 15u], d * (float) s_iq4nl[b1 & 15u],
+                           d * (float) s_iq4nl[b2 & 15u], d * (float) s_iq4nl[b3 & 15u]);
+    dst[4 + sub] = make_float4(d * (float) s_iq4nl[b0 >> 4], d * (float) s_iq4nl[b1 >> 4],
+                               d * (float) s_iq4nl[b2 >> 4], d * (float) s_iq4nl[b3 >> 4]);
+}
+
+// Shelf Wave32 fused gnorm(key) + gnorm(hidden->query) + gate in one block per stream.
+// Holds each thread's float4 slices in registers across the exact FP64 ggml-contract
+// reduction, eliminating global writes/reads of d_query and redundant d_key reloads.
+STRATA_PLE_LAUNCH_BOUNDS(THREADS, 4)
+__global__ void ple_gnorm_gate_w32_kernel(const float* __restrict__ key_in,
+                                          const float* __restrict__ hidden,
+                                          const float* __restrict__ w_key,
+                                          const float* __restrict__ w_query,
+                                          float* __restrict__ key_out,
+                                          float* __restrict__ gate_out,
+                                          int n_embd, float eps, float inv_sqrt_n) {
+    constexpr int kMaxVec4 = 4;
+    __shared__ __align__(16) double scratch_k[8];
+    __shared__ __align__(16) double scratch_q[8];
+    const int c = blockIdx.x;
+    const int n4 = n_embd >> 2;
+    const float4* __restrict__ k4 = reinterpret_cast<const float4*>(key_in + (size_t) c * n_embd);
+    const float4* __restrict__ h4 = reinterpret_cast<const float4*>(hidden + (size_t) c * n_embd);
+    const float4* __restrict__ wk4 = reinterpret_cast<const float4*>(w_key + (size_t) c * n_embd);
+    const float4* __restrict__ wq4 = reinterpret_cast<const float4*>(w_query + (size_t) c * n_embd);
+    float4* __restrict__ ko4 = reinterpret_cast<float4*>(key_out + (size_t) c * n_embd);
+
+    float4 k_reg[kMaxVec4], q_reg[kMaxVec4];
+    double acc_k = 0.0, acc_q = 0.0;
+    int cnt = 0;
+    for (int d = threadIdx.x; d < n4; d += blockDim.x) {
+        const float4 kv = __ldg(k4 + d);
+        const float4 qv = __ldg(h4 + d);
+        k_reg[cnt] = kv;
+        q_reg[cnt] = qv;
+        ++cnt;
+        acc_k += (double) (kv.x * kv.x) + (double) (kv.y * kv.y) +
+                 (double) (kv.z * kv.z) + (double) (kv.w * kv.w);
+        acc_q += (double) (qv.x * qv.x) + (double) (qv.y * qv.y) +
+                 (double) (qv.z * qv.z) + (double) (qv.w * qv.w);
+    }
+
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    acc_k = ple_warp_sum_f64(acc_k);
+    acc_q = ple_warp_sum_f64(acc_q);
+    if (lane == 0) {
+        scratch_k[warp] = acc_k;
+        scratch_q[warp] = acc_q;
+    }
+    STRATA_HIP_LDS_BARRIER();
+    const int nw = ((int) blockDim.x + 31) >> 5;
+    double bk = (threadIdx.x < nw) ? scratch_k[threadIdx.x] : 0.0;
+    double bq = (threadIdx.x < nw) ? scratch_q[threadIdx.x] : 0.0;
+    if (warp == 0) {
+        bk = ple_warp_sum_f64(bk);
+        bq = ple_warp_sum_f64(bq);
+    }
+    if (threadIdx.x == 0) {
+        scratch_k[0] = bk;
+        scratch_q[0] = bq;
+    }
+    STRATA_HIP_LDS_BARRIER();
+
+    const float scale_k = 1.0f / sqrtf((float) (scratch_k[0] / (double) n_embd) + eps);
+    const float scale_q = 1.0f / sqrtf((float) (scratch_q[0] / (double) n_embd) + eps);
+
+    double acc_dot = 0.0;
+    int idx = 0;
+    for (int d = threadIdx.x; d < n4; d += blockDim.x) {
+        const float4 wk = __ldg(wk4 + d);
+        const float4 wq = __ldg(wq4 + d);
+        const float4 kv = k_reg[idx];
+        const float4 qv = q_reg[idx];
+        ++idx;
+        const float4 nk = make_float4(kv.x * scale_k * wk.x, kv.y * scale_k * wk.y,
+                                      kv.z * scale_k * wk.z, kv.w * scale_k * wk.w);
+        const float4 nq = make_float4(qv.x * scale_q * wq.x, qv.y * scale_q * wq.y,
+                                      qv.z * scale_q * wq.z, qv.w * scale_q * wq.w);
+        ko4[d] = nk;
+        acc_dot += (double) (nk.x * nq.x) + (double) (nk.y * nq.y) +
+                   (double) (nk.z * nq.z) + (double) (nk.w * nq.w);
+    }
+
+    const double tot = block_sum(acc_dot, scratch_k);
+    if (threadIdx.x == 0) {
+        const float s = (float) tot * inv_sqrt_n;
+        const float mag = sqrtf(fmaxf(fabsf(s), 1e-6f));
+        const float sgn = (s > 0.0f) ? 1.0f : ((s < 0.0f) ? -1.0f : 0.0f);
+        gate_out[c] = 1.0f / (1.0f + expf(-(sgn * mag)));
+    }
+}
+
+// Shelf Wave32 fused bcast_vec4(value * gate[c]) + gnorm(gated -> norm) in one block per stream.
+// Keeps gated in registers across the exact FP64 reduction to avoid re-reading d_gated from VRAM.
+STRATA_PLE_LAUNCH_BOUNDS(THREADS, 4)
+__global__ void ple_bcast_gnorm_w32_kernel(const float* __restrict__ value,
+                                           const float* __restrict__ gate,
+                                           const float* __restrict__ w_conv,
+                                           float* __restrict__ gated_out,
+                                           float* __restrict__ norm_out,
+                                           int n_embd, float eps) {
+    constexpr int kMaxVec4 = 4;
+    __shared__ __align__(16) double scratch[8];
+    const int c = blockIdx.x;
+    const int n4 = n_embd >> 2;
+    const float g = __ldg(gate + c);
+    const float4* __restrict__ v4 = reinterpret_cast<const float4*>(value);
+    const float4* __restrict__ wc4 = reinterpret_cast<const float4*>(w_conv + (size_t) c * n_embd);
+    float4* __restrict__ g4 = reinterpret_cast<float4*>(gated_out + (size_t) c * n_embd);
+    float4* __restrict__ n4_out = reinterpret_cast<float4*>(norm_out + (size_t) c * n_embd);
+
+    float4 g_reg[kMaxVec4];
+    double acc = 0.0;
+    int cnt = 0;
+    for (int d = threadIdx.x; d < n4; d += blockDim.x) {
+        const float4 v = __ldg(v4 + d);
+        const float4 gv = make_float4(v.x * g, v.y * g, v.z * g, v.w * g);
+        g_reg[cnt++] = gv;
+        g4[d] = gv;
+        acc += (double) (gv.x * gv.x) + (double) (gv.y * gv.y) +
+               (double) (gv.z * gv.z) + (double) (gv.w * gv.w);
+    }
+    const float mean = (float) (block_sum(acc, scratch) / (double) n_embd);
+    const float scale = 1.0f / sqrtf(mean + eps);
+    int idx = 0;
+    for (int d = threadIdx.x; d < n4; d += blockDim.x) {
+        const float4 gv = g_reg[idx++];
+        const float4 wv = __ldg(wc4 + d);
+        n4_out[d] = make_float4(gv.x * scale * wv.x, gv.y * scale * wv.y,
+                                gv.z * scale * wv.z, gv.w * scale * wv.w);
+    }
+}
+
+// Shelf Wave32 fused causal dilated depthwise conv (ple_conv.hip) + SiLU + add3(hidden + gated + conv).
+// Uses 64-bit uint2 load for the 4xFP16 conv taps and skips global d_conv writes when conv_out == nullptr.
+STRATA_PLE_LAUNCH_BOUNDS(THREADS, 4)
+__global__ void ple_conv_add3_w32_kernel(const float* __restrict__ hist,
+                                         const float* __restrict__ norm,
+                                         const uint16_t* __restrict__ kW,
+                                         const float* __restrict__ hidden,
+                                         const float* __restrict__ gated,
+                                         float* __restrict__ conv_out,
+                                         float* __restrict__ result,
+                                         int hc_dim) {
+    static_assert(PLE_CONV_KERNEL == 4 && NGRAM_SIZE == 3 && NG_HIST == 9,
+                  "ple_conv_add3_w32_kernel assumes 4-tap dilation-3 history-9 geometry");
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= hc_dim) return;
+    const uint2 w2 = __ldg(reinterpret_cast<const uint2*>(kW) + c);
+    const float* hcol = hist + (size_t) NG_HIST * c;
+    float acc = f32_from_f16((uint16_t) (w2.x & 0xFFFFu)) * __ldg(hcol + 0);
+    acc += f32_from_f16((uint16_t) (w2.x >> 16)) * __ldg(hcol + 3);
+    acc += f32_from_f16((uint16_t) (w2.y & 0xFFFFu)) * __ldg(hcol + 6);
+    acc += f32_from_f16((uint16_t) (w2.y >> 16)) * __ldg(norm + c);
+    const float cv = silu_f(acc);
+    if (conv_out != nullptr) conv_out[c] = cv;
+    result[c] = __ldg(hidden + c) + __ldg(gated + c) + cv;
+}
+
 void ck(cudaError_t e, const char* what) {
     if (e != cudaSuccess) {
         std::fprintf(stderr, "ple_block: %s: %s\n", what, cudaGetErrorString(e));
@@ -461,7 +680,16 @@ void ple_block(const float* emb, const float* hidden, const float* hist_rows, co
         quantize_q8_0(emb, d_act, n_embd, st);
         s2_gemv_q8(d_act, w.key_codes, w.key_scales, d_key, n_embd, hc_dim, 8, st);
     }
-    if (!native_postops) {
+    const bool shelf_fused =
+        !native_postops && ple_shelf_hc_enabled() && (n_embd & 3) == 0 && (n_embd >> 2) <= 4 * THREADS &&
+        is_aligned16(d_key) && is_aligned16(hidden) && is_aligned16(d_value) && is_aligned16(d_gated) &&
+        is_aligned16(d_norm) && is_aligned16(w.norm_key) && is_aligned16(w.norm_query) &&
+        is_aligned16(w.norm_conv) && (((uintptr_t) w.conv1d_f16 & 7u) == 0);
+    if (shelf_fused) {
+        ple_gnorm_gate_w32_kernel<<<hc, THREADS, 0, st>>>(
+            d_key, hidden, w.norm_key, w.norm_query, d_key, d_gate, n_embd, NG_RMS_EPS,
+            1.0f / sqrtf((float) n_embd));
+    } else if (!native_postops) {
         gnorm_kernel<<<hc, THREADS, 0, st>>>(d_key, w.norm_key, d_key, n_embd, NG_RMS_EPS);
         gnorm_kernel<<<hc, THREADS, 0, st>>>(hidden, w.norm_query, d_query, n_embd, NG_RMS_EPS);
     }
@@ -486,6 +714,11 @@ void ple_block(const float* emb, const float* hidden, const float* hist_rows, co
         NativePlePostopsBuffers buffers{d_query, d_norm, d_gate, d_gated, d_norm, d_conv, out.result};
         native_ple_postops(d_key, hidden, d_value, hist_rows, w, buffers, stream);
         normalized_key = d_query;
+    } else if (shelf_fused) {
+        ple_bcast_gnorm_w32_kernel<<<hc, THREADS, 0, st>>>(
+            d_value, d_gate, w.norm_conv, d_gated, d_norm, n_embd, NG_RMS_EPS);
+        ple_conv_add3_w32_kernel<<<(hc_dim + THREADS - 1) / THREADS, THREADS, 0, st>>>(
+            hist_rows, d_norm, w.conv1d_f16, hidden, d_gated, out.conv ? d_conv : nullptr, out.result, hc_dim);
     } else {
         gate_kernel<<<hc, THREADS, 0, st>>>(d_key, d_query, d_gate, n_embd, 1.0f / sqrtf((float) n_embd));
         if ((n_embd & 3) == 0 && is_aligned16(d_value) && is_aligned16(d_gated)) {
@@ -537,6 +770,14 @@ void ple_block_projected(const float* projected_key, const float* projected_valu
 void ple_iq4nl_dequant(const uint8_t* raw, int64_t rows, float* out, void* stream) {
     const int64_t n = rows * PLE_HEAD_DIM;
     if (n <= 0) return;
+    if (ple_shelf_hc_enabled() && is_aligned16(out) && (((uintptr_t) raw & 1u) == 0)) {
+        static_assert(PLE_HEAD_DIM % 32 == 0 && PLE_ROW_BYTES == (PLE_HEAD_DIM / 32) * 18,
+                      "IQ4_NL block geometry mismatch");
+        const int64_t n_blks = rows * (PLE_HEAD_DIM / 32);
+        ple_iq4nl_dequant_w32_kernel<<<(unsigned) ((n_blks + 63) / 64), 256, 0, (cudaStream_t) stream>>>(
+            raw, n_blks, reinterpret_cast<float4*>(out));
+        return;
+    }
     ple_iq4nl_dequant_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, (cudaStream_t) stream>>>(raw, n, out);
 }
 

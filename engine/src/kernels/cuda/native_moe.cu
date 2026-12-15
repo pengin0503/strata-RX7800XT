@@ -62,8 +62,27 @@ __device__ __forceinline__ void moe_sync_lds() {
 }
 
 inline bool decoupled_skip_zero_enabled() {
-    const char* v = std::getenv("STRATA_MOE_DECOUPLED_K1");
-    return v != nullptr && std::atoi(v) > 0;
+    static std::atomic<int> s_cache{-1};
+    int v = s_cache.load(std::memory_order_relaxed);
+    if (v >= 0) return v != 0;
+    const char* e = std::getenv("STRATA_MOE_DECOUPLED_K1");
+    v = (e != nullptr && std::atoi(e) > 0) ? 1 : 0;
+    s_cache.store(v, std::memory_order_relaxed);
+    return v != 0;
+}
+
+inline bool moe_shelf_opt_enabled() {
+    static std::atomic<int> s_cache{-1};
+    int v = s_cache.load(std::memory_order_relaxed);
+    if (v >= 0) return v != 0;
+    const char* s = std::getenv("STRATA_SHELF_MOE_OPT");
+#if defined(__HIP_PLATFORM_AMD__) || defined(STRATA_USE_HIP)
+    v = (s == nullptr) ? 1 : (s[0] != '0' ? 1 : 0);
+#else
+    v = (s != nullptr && s[0] != '0') ? 1 : 0;
+#endif
+    s_cache.store(v, std::memory_order_relaxed);
+    return v != 0;
 }
 
 inline bool is_vec4_combine_eligible(const float* parts, const float* shared, const float* output,
@@ -175,6 +194,77 @@ combine_k10_vec4(const float4* __restrict__ parts4, const float* __restrict__ we
 #pragma clang fp contract(off)
 #endif
         const float g = __fdividef(1.0f, 1.0f + __expf(-sg[tk]));
+#if defined(__HIPCC__)
+        sum.x += sh.x * g;
+        sum.y += sh.y * g;
+        sum.z += sh.z * g;
+        sum.w += sh.w * g;
+#else
+        sum.x += __fmul_rn(sh.x, g);
+        sum.y += __fmul_rn(sh.y, g);
+        sum.z += __fmul_rn(sh.z, g);
+        sum.w += __fmul_rn(sh.w, g);
+#endif
+    } else {
+        sum.x += sh.x;
+        sum.y += sh.y;
+        sum.z += sh.z;
+        sum.w += sh.w;
+    }
+    output4[c4] = sum;
+}
+
+// Lane 14 (Shelf Persistent-M1 Phase 3 adaptation for gfx1101 60 CUs):
+// 1 Wave32 (32 threads) per CTA -> 16 CTAs for n_embd=2048 (vs 4 CTAs at 128 threads), 4x CU spread at T=1.
+// Keeps exact first-product + ordered FMA + uncontracted sigmoid*shared contract (Delta-KLD = 0).
+template<bool ZADD = false, bool GATED = false, bool SKIP_ZERO = false>
+__global__ void __launch_bounds__(32, 8)
+combine_k10_vec4_w32_b1(const float4* __restrict__ parts4, const float* __restrict__ weights,
+                        const float4* __restrict__ shared4, float4* __restrict__ output4,
+                        int64_t n4, const float* __restrict__ sg = nullptr) {
+    const int64_t c4 = int64_t(blockIdx.x) * 32 + threadIdx.x;
+    if (c4 >= n4) return;
+    float w0 = __ldg(weights + 0);
+#if defined(__HIPCC__)
+    w0 = __int_as_float(__builtin_amdgcn_readfirstlane(__float_as_int(w0)));
+#endif
+    float4 sum = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    if (!SKIP_ZERO || w0 != 0.0f) {
+        const float4 p0 = parts4[c4];
+        if constexpr (ZADD) {
+            sum = make_float4((0.0f + p0.x) * w0, (0.0f + p0.y) * w0, (0.0f + p0.z) * w0, (0.0f + p0.w) * w0);
+        } else {
+            sum = make_float4(p0.x * w0, p0.y * w0, p0.z * w0, p0.w * w0);
+        }
+    }
+#pragma unroll
+    for (int expert = 1; expert < KU; ++expert) {
+        float w = __ldg(weights + expert);
+#if defined(__HIPCC__)
+        w = __int_as_float(__builtin_amdgcn_readfirstlane(__float_as_int(w)));
+#endif
+        if constexpr (SKIP_ZERO) {
+            if (w == 0.0f) continue;
+        }
+        const float4 p = parts4[int64_t(expert) * n4 + c4];
+        if constexpr (ZADD) {
+            sum.x = fmaf(0.0f + p.x, w, sum.x);
+            sum.y = fmaf(0.0f + p.y, w, sum.y);
+            sum.z = fmaf(0.0f + p.z, w, sum.z);
+            sum.w = fmaf(0.0f + p.w, w, sum.w);
+        } else {
+            sum.x = fmaf(p.x, w, sum.x);
+            sum.y = fmaf(p.y, w, sum.y);
+            sum.z = fmaf(p.z, w, sum.z);
+            sum.w = fmaf(p.w, w, sum.w);
+        }
+    }
+    const float4 sh = shared4[c4];
+    if constexpr (GATED) {
+#if defined(__HIPCC__)
+#pragma clang fp contract(off)
+#endif
+        const float g = __fdividef(1.0f, 1.0f + __expf(-sg[0]));
 #if defined(__HIPCC__)
         sum.x += sh.x * g;
         sum.y += sh.y * g;
@@ -307,12 +397,24 @@ void launch_moe_combine_impl(const float* parts, const float* weights, const flo
         float* o_cur = output + size_t(t0) * size_t(n_embd);
         if (use_vec4) {
             const int64_t n4 = n_embd >> 2;
-            const dim3 grid(unsigned((n4 + kMoeVec4Threads - 1) / kMoeVec4Threads), chunk);
-            if (skip_zero) {
+            if (chunk == 1 && moe_shelf_opt_enabled()) {
+                const unsigned grid_w32 = unsigned((n4 + 31) / 32);
+                if (skip_zero) {
+                    combine_k10_vec4_w32_b1<ZADD, GATED, true><<<grid_w32, 32, 0, cs>>>(
+                        reinterpret_cast<const float4*>(p_cur), w_cur, reinterpret_cast<const float4*>(s_cur),
+                        reinterpret_cast<float4*>(o_cur), n4, g_cur);
+                } else {
+                    combine_k10_vec4_w32_b1<ZADD, GATED, false><<<grid_w32, 32, 0, cs>>>(
+                        reinterpret_cast<const float4*>(p_cur), w_cur, reinterpret_cast<const float4*>(s_cur),
+                        reinterpret_cast<float4*>(o_cur), n4, g_cur);
+                }
+            } else if (skip_zero) {
+                const dim3 grid(unsigned((n4 + kMoeVec4Threads - 1) / kMoeVec4Threads), chunk);
                 combine_k10_vec4<ZADD, GATED, true><<<grid, kMoeVec4Threads, 0, cs>>>(
                     reinterpret_cast<const float4*>(p_cur), w_cur, reinterpret_cast<const float4*>(s_cur),
                     reinterpret_cast<float4*>(o_cur), n4, g_cur);
             } else {
+                const dim3 grid(unsigned((n4 + kMoeVec4Threads - 1) / kMoeVec4Threads), chunk);
                 combine_k10_vec4<ZADD, GATED, false><<<grid, kMoeVec4Threads, 0, cs>>>(
                     reinterpret_cast<const float4*>(p_cur), w_cur, reinterpret_cast<const float4*>(s_cur),
                     reinterpret_cast<float4*>(o_cur), n4, g_cur);
@@ -394,6 +496,14 @@ void native_moe_combine_multi_hits_gated(const float* hits, const float* weights
     if (!stream || n_embd <= 0 || k < 1 || k > 15 || n_tok < 1 || !shared || !shared_gate)
         throw std::invalid_argument("native MoE combine (hits, gated) requires a stream, width, 1..15 experts, tokens");
     launch_moe_combine_impl<true, true>(hits, weights, shared, output, n_embd, k, n_tok, stream, shared_gate);
+}
+
+void native_moe_combine_multi_gated(const float* parts, const float* weights, const float* shared,
+                                    const float* shared_gate, float* output, int64_t n_embd, int64_t k, int n_tok,
+                                    void* stream) {
+    if (!stream || n_embd <= 0 || k < 1 || k > 15 || n_tok < 1 || !shared || !shared_gate)
+        throw std::invalid_argument("native MoE combine (gated) requires a stream, width, 1..15 experts, tokens");
+    launch_moe_combine_impl<false, true>(parts, weights, shared, output, n_embd, k, n_tok, stream, shared_gate);
 }
 
 void native_moe_combine_multi_hits(const float* hits, const float* weights, const float* shared, float* output,

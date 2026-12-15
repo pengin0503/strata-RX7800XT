@@ -1,21 +1,305 @@
 // Split from engine/src/kernels/cuda/fused_gr.cu (Wave 17 modular split: persistent HC kernel).
 #if defined(__HIP_PLATFORM_AMD__)
-// Split from engine/src/kernels/cuda/fused_gr.cu (RX 7800 XT / gfx1101 Wave32 exclusive).
-// gfx1101 has no s_memrealtime instruction (RDNA2-only persistent barrier clock) and uses the
-// RDNA3 fused/split HC path instead. Dead CUDA/sm_60/gfx1030 persistent kernel and sync-probe
-// code stripped while preserving the exported entry points and STRATA_HC_Q8=0 fallback contract.
+// Shelf cooperative work-stealing single-launch HC read for RDNA3 (gfx1101 Wave32, ROCm 10.2).
+// Ported from shelf_repo/src/shelf/kernels/fused/hyper_connection.hip (hc_run_phase):
+// uses device-scoped HIP atomics (__HIP_MEMORY_SCOPE_AGENT) + __builtin_amdgcn_s_sleep(1)
+// with a bounded CU-resident grid (<= 60 blocks on RX 7800 XT) instead of RDNA2 s_memrealtime.
+// Enabled when STRATA_HC_PERSIST=1 and STRATA_SHELF_PLE_HC != 0; opt-out via STRATA_SHELF_PLE_HC=0.
+namespace {
+namespace hcp_shelf {
 
-void fused_gr_persist_init() {
-    const char* v = std::getenv("STRATA_HC_PERSIST");
-    if (v == nullptr || std::atoi(v) == 0) return;
-    static std::atomic<bool> logged{false};
-    if (!logged.exchange(true, std::memory_order_relaxed)) {
-        std::fprintf(stderr, "strata hc: STRATA_HC_PERSIST is off on gfx1101 (no s_memrealtime; default RDNA3 read active)\n");
+struct ShelfPersistWork {
+    unsigned gen;
+    unsigned next_norm;
+    unsigned done_norm;
+    unsigned next_down;
+    unsigned done_down;
+    unsigned next_up;
+    unsigned done_up;
+    unsigned pad;
+};
+
+struct ShelfPersistArgs {
+    GrMulti m;
+    ShelfPersistWork* work;
+    unsigned grid_blocks;
+};
+
+// Device-scoped arrival barrier matching Shelf's hc_run_phase (zero s_memrealtime).
+__device__ __forceinline__ void phase_barrier(unsigned* done_counter, unsigned target_blocks) {
+    __threadfence();
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        const unsigned arrived =
+            __hip_atomic_fetch_add(done_counter, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT) + 1u;
+        if (arrived < target_blocks) {
+            while (__hip_atomic_load(done_counter, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT) < target_blocks) {
+                __builtin_amdgcn_s_sleep(1);
+            }
+        }
+    }
+    __syncthreads();
+}
+
+__global__ void __launch_bounds__(THREADS, 2) gr_persist_shelf_w32_kernel(ShelfPersistArgs p) {
+    extern __shared__ __align__(16) float smem[];   // Phase 1: [T][N/2] tile; Phase 2: lo[T][LR] + g[T][HC][UPM_COLS+1]
+    __shared__ __align__(16) float part[WARPS][HC];
+    __shared__ __align__(16) float s_rs[HC];
+    __shared__ unsigned s_task;
+
+    const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
+    const int T = p.m.T;
+    ShelfPersistWork* w = p.work;
+
+    // Phase 0: HC=4 single-pass residual apply + RMSNorm (work-stealing across T tokens).
+    for (;;) {
+        if (t == 0) s_task = __hip_atomic_fetch_add(&w->next_norm, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        gr_lds_barrier();
+        const unsigned tok = s_task;
+        if (tok >= (unsigned) T) break;
+        gr_norm_hc4_shelf_block(p.m.a[tok], p.m.xn + (size_t) tok * D, part, s_rs, t, lane, warp, true);
+        gr_lds_barrier();
+    }
+    phase_barrier(&w->done_norm, p.grid_blocks);
+
+    // Phase 1: Down + Inject projection (work-stealing across DOWN_BLOCKS + 1 = 41 row-groups).
+    constexpr int TILEV = N / 2;   // 1280 floats/token -> <= 40 KiB LDS for T=8
+    constexpr int TQ = TILEV / 8 / 32;
+    for (;;) {
+        if (t == 0) s_task = __hip_atomic_fetch_add(&w->next_down, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        gr_lds_barrier();
+        const unsigned blk = s_task;
+        if (blk >= (unsigned) (DOWN_BLOCKS + 1)) break;
+
+        const bool inject_block = blk == (unsigned) DOWN_BLOCKS;
+        const int row = inject_block ? warp : (int) blk * WARPS + warp;
+        const bool active = !(inject_block && (p.m.a[0].w_inject == nullptr || warp >= HC));
+        const uint16_t* wmat = inject_block ? p.m.a[0].w_inject : p.m.a[0].w_down;
+        const uint4* w4 = reinterpret_cast<const uint4*>(wmat + (size_t) (active ? row : 0) * D);
+
+        float acc[kFusedGrMaxT];
+#pragma unroll
+        for (int k = 0; k < kFusedGrMaxT; ++k) acc[k] = 0.0f;
+
+        for (int base = 0; base < D; base += TILEV) {
+            uint4 wv[TQ];
+            if (active) {
+#pragma unroll
+                for (int q = 0; q < TQ; ++q) wv[q] = gr_ldw_nt_u4(w4 + (base / 8) + lane + 32 * q);
+            }
+            if (base > 0) gr_lds_barrier();
+            const float4* src4 = reinterpret_cast<const float4*>(p.m.xn);
+            float4* tile4 = reinterpret_cast<float4*>(smem);
+            for (int i = t; i < T * (TILEV / 4); i += THREADS) {
+                const int k = i / (TILEV / 4), off = i - k * (TILEV / 4);
+                tile4[i] = src4[((size_t) k * D + base) / 4 + off];
+            }
+            gr_lds_barrier();
+            if (!active) continue;
+#pragma unroll
+            for (int q = 0; q < TQ; ++q) {
+                const int j = lane + 32 * q;
+#pragma unroll
+                for (int k = 0; k < kFusedGrMaxT; ++k)
+                    if (k < T) acc[k] += dot8(wv[q], smem + k * TILEV + j * 8);
+            }
+        }
+        if (active) {
+            float s[kFusedGrMaxT];
+#pragma unroll
+            for (int k = 0; k < kFusedGrMaxT; ++k) s[k] = k < T ? warp_sum(acc[k]) : 0.0f;
+#pragma unroll
+            for (int k = 0; k < kFusedGrMaxT; ++k) {
+                if (k >= T || lane != k) continue;
+                if (inject_block) {
+                    p.m.a[k].inject_out[row] = s[k];
+                } else {
+                    const float x = s[k] / (float) HC;
+                    p.m.a[k].lo[row] = x / (1.0f + __expf(-x));
+                }
+            }
+        }
+        gr_lds_barrier();
+    }
+    phase_barrier(&w->done_down, p.grid_blocks);
+
+    // Phase 2: Wave32 8-lane sub-warp Up + HC=4 branch mixing (work-stealing across UPM_BLOCKS = 160).
+    float* lo_s = smem;                                       // [T][LR]
+    float* g_s = smem + (size_t) kFusedGrMaxT * LR;           // [T][HC][UPM_COLS + 1]
+    const int j = t & 7, grp = t >> 3;
+    constexpr int TM = (LR / 8 - 32) / 8;
+    for (int i = t; i < T * (LR / 4); i += THREADS) {
+        const int k = i / (LR / 4), off = i - k * (LR / 4);
+        reinterpret_cast<float4*>(lo_s + (size_t) k * LR)[off] =
+            reinterpret_cast<const float4*>(p.m.a[k].lo)[off];
+    }
+    gr_lds_barrier();
+
+    for (;;) {
+        if (t == 0) s_task = __hip_atomic_fetch_add(&w->next_up, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        gr_lds_barrier();
+        const unsigned blk = s_task;
+        if (blk >= (unsigned) UPM_BLOCKS) break;
+
+        const int d0 = (int) blk * UPM_COLS;
+        uint4 wv[2][4 + TM + (TM == 0)];
+        float rv[2] = {0.0f, 0.0f}, wn[2] = {0.0f, 0.0f}, rsc[2] = {0.0f, 0.0f}, bo[2] = {0.0f, 0.0f}, ip[2] = {0.0f, 0.0f};
+        const bool apply = j < T && p.m.a[j < T ? j : 0].apply;
+#pragma unroll
+        for (int pass = 0; pass < 2; ++pass) {
+            const int r = grp + 32 * pass, c = r >> 4, dd = r & 15, i = c * N + d0 + dd;
+            const uint4* w4 = reinterpret_cast<const uint4*>(p.m.a[0].w_up + (size_t) i * LR);
+#pragma unroll
+            for (int q = 0; q < 4; ++q) wv[pass][q] = gr_ldw_nt_u4(w4 + j + 8 * q);
+#pragma unroll
+            for (int mm = 0; mm < TM; ++mm) wv[pass][4 + mm] = gr_ldw_nt_u4(w4 + 32 + j + 8 * mm);
+            if (j < T) {
+                const FusedGrArgs& a = p.m.a[j];
+                rv[pass] = a.R[i];
+                wn[pass] = a.w_norm[i];
+                rsc[pass] = a.rs[c];
+                if (apply) { bo[pass] = a.bo_prev[d0 + dd]; ip[pass] = a.inj_prev[c]; }
+            }
+        }
+#pragma unroll
+        for (int pass = 0; pass < 2; ++pass) {
+            const int r = grp + 32 * pass, c = r >> 4, dd = r & 15, i = c * N + d0 + dd;
+            float mine = 0.0f;
+#pragma unroll
+            for (int k = 0; k < kFusedGrMaxT; ++k) {
+                if (k >= T) break;
+                const float* l = lo_s + (size_t) k * LR;
+                float p0, p1, p2, p3;
+                if constexpr (TM == 1) {
+                    p0 = dot8(wv[pass][0], l + j * 8) + dot8(wv[pass][4], l + (32 + j) * 8);
+                    p1 = dot8(wv[pass][1], l + (j + 8) * 8);
+                    p2 = dot8(wv[pass][2], l + (j + 16) * 8);
+                    p3 = dot8(wv[pass][3], l + (j + 24) * 8);
+                } else {
+                    float pq[4];
+#pragma unroll
+                    for (int mm = 0; mm < 4; ++mm) {
+                        pq[mm] = dot8(wv[pass][mm], l + (j + 8 * mm) * 8);
+                        if (mm < TM) pq[mm] += dot8(wv[pass][4 + mm], l + (32 + j + 8 * mm) * 8);
+                    }
+                    p0 = pq[0]; p1 = pq[1]; p2 = pq[2]; p3 = pq[3];
+                }
+                const float s = gr_xor8((p0 + p2) + (p1 + p3));
+                if (j == k) mine = s;
+            }
+            if (j < T) {
+                float x0 = rv[pass];
+                if (apply) {
+                    x0 = fmaf(bo[pass], 2.0f * sigmoidf_(ip[pass] / (float) HC), x0);
+                    p.m.a[j].R_out[i] = x0;
+                }
+                const float x = x0 * wn[pass] * rsc[pass];
+                g_s[((size_t) j * HC + c) * (UPM_COLS + 1) + dd] = x * sigmoidf_(mine);
+            }
+        }
+        gr_lds_barrier();
+        for (int i = t; i < T * UPM_COLS; i += THREADS) {
+            const int k = i >> 4, col = i & 15;
+            float s = 0.0f;
+#pragma unroll
+            for (int c = 0; c < HC; ++c) s += g_s[((size_t) k * HC + c) * (UPM_COLS + 1) + col];
+            p.m.a[k].mixed[d0 + col] = s / (float) HC;
+        }
+        gr_lds_barrier();
+    }
+
+    // Reset work counters on the last arriving block so the next launch (including HIP graph replay) needs no memset.
+    __threadfence();
+    __syncthreads();
+    if (t == 0) {
+        const unsigned arrived =
+            __hip_atomic_fetch_add(&w->done_up, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT) + 1u;
+        if (arrived == p.grid_blocks) {
+            __hip_atomic_store(&w->next_norm, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+            __hip_atomic_store(&w->done_norm, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+            __hip_atomic_store(&w->next_down, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+            __hip_atomic_store(&w->done_down, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+            __hip_atomic_store(&w->next_up, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+            __hip_atomic_store(&w->done_up, 0u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+        }
     }
 }
 
-bool fused_gr_read_persist(const FusedGrArgs*, int, void*) {
-    return false;
+struct DevState {
+    std::atomic<int> ready{0};   // 0 uninit, 1 off, 2 on
+    unsigned grid_blocks = 0;
+    float* xn = nullptr;
+    ShelfPersistWork* work = nullptr;
+};
+DevState g_dev[64];
+
+}  // namespace hcp_shelf
+}  // namespace
+
+void fused_gr_persist_init() {
+    const int want = fgr_env_bool_tri("STRATA_HC_PERSIST");
+    if (want != 1) return;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return;
+    if (!fgr_shelf_ple_hc_on()) {
+        hcp_shelf::g_dev[dev].ready.store(1, std::memory_order_release);
+        static std::atomic<bool> logged{false};
+        if (!logged.exchange(true, std::memory_order_relaxed)) {
+            std::fprintf(stderr, "strata hc: STRATA_HC_PERSIST disabled (STRATA_SHELF_PLE_HC=0)
+");
+        }
+        return;
+    }
+    if (hcp_shelf::g_dev[dev].ready.load(std::memory_order_acquire) != 0) return;
+    cudaDeviceProp prop{};
+    if (cudaGetDeviceProperties(&prop, dev) != cudaSuccess || prop.multiProcessorCount <= 0) {
+        hcp_shelf::g_dev[dev].ready.store(1, std::memory_order_release);
+        return;
+    }
+    const unsigned grid = (unsigned) (prop.multiProcessorCount < 60 ? prop.multiProcessorCount : 60);
+    float* xn = nullptr;
+    hcp_shelf::ShelfPersistWork* work = nullptr;
+    if (cudaMalloc((void**) &xn, (size_t) kFusedGrMaxT * D * sizeof(float)) != cudaSuccess ||
+        cudaMalloc((void**) &work, sizeof(hcp_shelf::ShelfPersistWork)) != cudaSuccess ||
+        cudaMemset(work, 0, sizeof(hcp_shelf::ShelfPersistWork)) != cudaSuccess) {
+        if (xn) cudaFree(xn);
+        if (work) cudaFree(work);
+        cudaGetLastError();
+        hcp_shelf::g_dev[dev].ready.store(1, std::memory_order_release);
+        return;
+    }
+    hcp_shelf::g_dev[dev].grid_blocks = grid;
+    hcp_shelf::g_dev[dev].xn = xn;
+    hcp_shelf::g_dev[dev].work = work;
+    hcp_shelf::g_dev[dev].ready.store(2, std::memory_order_release);
+    std::fprintf(stderr, "strata hc: HIP%d: STRATA_HC_PERSIST=1 using Shelf Wave32 cooperative single-launch read (%u resident blocks; STRATA_SHELF_PLE_HC=0 to disable)
+",
+                 dev, grid);
+}
+
+bool fused_gr_read_persist(const FusedGrArgs* a, int n_tok, void* stream) {
+    if (!fgr_shelf_ple_hc_on() || a == nullptr || n_tok < 1 || n_tok > kFusedGrMaxT) return false;
+    if (a[0].q8_down != nullptr || a[0].q8_up != nullptr || a[0].s_down != nullptr || a[0].s_up != nullptr) return false;
+    for (int t = 0; t < n_tok; ++t) {
+        if (a[t].q8_mixed != nullptr) return false;
+    }
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
+    if (hcp_shelf::g_dev[dev].ready.load(std::memory_order_acquire) != 2) return false;
+
+    hcp_shelf::ShelfPersistArgs args{};
+    for (int t = 0; t < n_tok; ++t) args.m.a[t] = a[t];
+    args.m.xn = hcp_shelf::g_dev[dev].xn;
+    args.m.T = n_tok;
+    args.work = hcp_shelf::g_dev[dev].work;
+    args.grid_blocks = hcp_shelf::g_dev[dev].grid_blocks;
+
+    const size_t down_smem = (size_t) n_tok * (N / 2) * sizeof(float);
+    const size_t up_smem = ((size_t) kFusedGrMaxT * LR + (size_t) kFusedGrMaxT * HC * (UPM_COLS + 1)) * sizeof(float);
+    const size_t smem = down_smem > up_smem ? down_smem : up_smem;
+    hcp_shelf::gr_persist_shelf_w32_kernel<<<args.grid_blocks, THREADS, smem, (cudaStream_t) stream>>>(args);
+    check_fgr_launch("fused_gr_read_persist shelf_w32");
+    return true;
 }
 #elif defined(__CUDACC__)
 namespace {

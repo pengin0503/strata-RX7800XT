@@ -196,7 +196,13 @@ uint64_t qsa_set_bytes(size_t T, int64_t cap, int64_t max_blocks, int64_t sel_ba
     a.take<float>(T * kIdxK, ok); a.take<float>(T * kIdxQW, ok); a.take<float>(T * kQW, ok);
     a.take<uint16_t>(T * (ZV + (pf_pad() ? ZV_PAD : 0)), ok);
     a.take<int32_t>(T * (size_t) cap, ok);
-    a.take<float>((size_t) sel_batch * (size_t) max_blocks, ok);
+    const uint64_t stream_bytes =
+        (strata::kernels::qsa_stream_select_on() && !strata::kernels::qsa_two_pass_on() &&
+         max_blocks >= strata::kernels::qsa_stream_select_min_blocks())
+            ? strata::kernels::qsa_stream_select_scratch_bytes(sel_batch, cap)
+            : 0ull;
+    if (stream_bytes > 0) a.take<uint8_t>((size_t) stream_bytes, ok);
+    else a.take<float>((size_t) sel_batch * (size_t) max_blocks, ok);
     a.take<float>((size_t) attn_batch * strata::kernels::qsa_decode_attn_scratch_floats(cap, s), ok);
     return a.used;
 }

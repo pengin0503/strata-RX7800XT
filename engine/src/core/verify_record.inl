@@ -177,6 +177,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, bool& bitplane, std::string
     const bool qb_q4 = env_opt_bool("STRATA_DF_QB_Q4") != 0;
     const bool split_attn = env_nonzero("STRATA_QSA_SPLIT_ATTN");
     const bool use_router_256 = native_router_256_on() && NE == 256 && K == 8;
+    const bool shelf_moe_opt = native_router_shelf_moe_opt_enabled();
     const float route_prior = g_route_prior();
     const bool sh_stream_enabled = sh_stream_on();
     const bool sh_fork = sh_stream_enabled && !prof_on_ && sh_cs_ != nullptr && ev_fork_ != nullptr && ev_join_ != nullptr;

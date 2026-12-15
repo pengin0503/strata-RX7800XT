@@ -233,10 +233,9 @@
                 }
                 auto idx_select = [&](cudaStream_t ns) {
                     if (sel_dense_) {
-                        // Every row's visible cells fit the selection width: emit the identity IDs without
-                        // materializing or scoring a block-score matrix.
-                        qsa_block_topk_ref(nullptr, step_ + tb * kStepCount, n, max_blocks_, cap_, s,
-                                           sel_ + (size_t) tb * cap_, ns);
+                        // Every row's visible cells fit the selection width: downstream kv_resolve and
+                        // decode attention consume implicit identity cells (ids == nullptr) with zero
+                        // selector launches and zero sel_ buffer traffic.
                         return;
                     }
                     if (batch_rec_) {
@@ -311,8 +310,31 @@
                                             cap_, s, sel_ + (size_t) tb * cap_, ns, -1, topk_scratch_);
                         return;
                     }
-                    qsa_block_scores(st.idx_pooled, st.idx_dead, qidx_ + tb * IQ * ID, step_ + tb * kStepCount, n, max_blocks_,
-                                     s, scores_ + (size_t) tb * max_blocks_, ns);
+                    bool pruned_ok = false;
+                    if (bound_prune_ && bound_min_ != nullptr && n <= 8) {
+                        const size_t goff = (size_t) qi * (size_t) bound_max_groups_;
+                        strata::kernels::QsaBoundLayerState bl{};
+                        bl.grp_min    = bound_min_ + goff * ID;
+                        bl.grp_max    = bound_max_ + goff * ID;
+                        bl.grp_valid  = bound_valid_ + goff;
+                        bl.grp_built  = bound_built_ + qi;
+                        bl.grp_sig    = bound_sig_ + qi;
+                        bl.max_groups = bound_max_groups_;
+                        strata::kernels::QsaBoundScratch bs{};
+                        bs.ub           = bound_ub_ + (size_t) tb * (size_t) bound_max_groups_;
+                        bs.seed_mask    = bound_seed_mask_ + (size_t) tb * (size_t) bound_max_groups_;
+                        bs.tau_key      = bound_tau_key_ + tb;
+                        bs.prune_active = bound_active_ + tb;
+                        bs.stats        = bound_stats_;
+                        bs.max_nq       = n;
+                        bs.max_groups   = bound_max_groups_;
+                        pruned_ok = strata::kernels::qsa_block_scores_pruned(
+                            st.idx_pooled, st.idx_dead, qidx_ + tb * IQ * ID, step_ + tb * kStepCount, n,
+                            max_blocks_, s, scores_ + (size_t) tb * max_blocks_, bl, bs, ns);
+                    }
+                    if (!pruned_ok)
+                        qsa_block_scores(st.idx_pooled, st.idx_dead, qidx_ + tb * IQ * ID, step_ + tb * kStepCount, n,
+                                         max_blocks_, s, scores_ + (size_t) tb * max_blocks_, ns);
                     qsa_block_topk(scores_ + (size_t) tb * max_blocks_, step_ + tb * kStepCount, n, max_blocks_, cap_, s,
                                    sel_ + (size_t) tb * cap_, ns);
                 };
@@ -605,7 +627,7 @@
                 const QsaAttnPools pools = qsa_attn_pools(st);
                 for (int first = tb; first < te; first += run) {
                     const int m = std::min(run, te - first);
-                    auto* ids = sel_ + (size_t) first * cap_;
+                    const int32_t* ids = sel_dense_ ? nullptr : (sel_ + (size_t) first * cap_);
                     auto* steps = step_ + first * kStepCount;
                     auto* scratch = attn_scratch_ + (size_t) first * attn_scratch_floats_;
                     auto* q = qcur_ + first * NH * HD;

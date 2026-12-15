@@ -27,6 +27,7 @@
 
 #include <cuda_runtime.h>
 #include "strata/core/hip_wave32_primitives.cuh"
+#include <cfloat>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -61,7 +62,7 @@ __device__ __forceinline__ float norm_warp_sum(float value) {
 }
 
 #if defined(__HIP_PLATFORM_AMD__)
-#define STRATA_GR_NORM_LAUNCH_BOUNDS(BS) __launch_bounds__((BS), (BS) <= 256 ? 4 : 1)
+#define STRATA_GR_NORM_LAUNCH_BOUNDS(BS) __launch_bounds__((BS), (BS) <= 32 ? 16 : ((BS) <= 256 ? 4 : 1))
 #else
 #define STRATA_GR_NORM_LAUNCH_BOUNDS(BS) __launch_bounds__((BS))
 #endif
@@ -74,16 +75,34 @@ __device__ __forceinline__ void norm_lds_barrier() {
 // reduction. There is no warp-0-only broadcast or downward-shuffle tree.
 template<int BlockSize>
 __device__ __forceinline__ float norm_block_scale(float partial, int n_cols, float epsilon) {
-    __shared__ __align__(16) float sums[32];
-    const int tid = threadIdx.x;
-    const int lane = tid & 31;
     partial = norm_warp_sum(partial);
-    if (lane == 0) sums[tid >> 5] = partial;
-    norm_lds_barrier();
-    partial = (lane < BlockSize / 32) ? sums[lane] : 0.0f;
-    partial = norm_warp_sum(partial);
+    if constexpr (BlockSize > 32) {
+        constexpr int kWarps = BlockSize / 32;
+        __shared__ __align__(16) float sums[kWarps];
+        const int tid = threadIdx.x;
+        const int lane = tid & 31;
+        if (lane == 0) sums[tid >> 5] = partial;
+        norm_lds_barrier();
+        partial = (lane < kWarps) ? sums[lane] : 0.0f;
+        partial = norm_warp_sum(partial);
+    }
     const float denom = partial / float(n_cols) + epsilon;
     return (denom > 0.0f && isfinite(denom)) ? rsqrtf(denom) : 0.0f;
+}
+
+__device__ __forceinline__ float norm_block_max(float local_max, float* wave_max, int k_warps) {
+    local_max = strata::core::wave32_reduce_max_f32(local_max);
+    if (k_warps <= 1) return local_max;
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    if (lane == 0) wave_max[tid >> 5] = local_max;
+    norm_lds_barrier();
+    const float p = (lane < k_warps) ? wave_max[lane] : 0.0f;
+    return strata::core::wave32_reduce_max_f32(p);
+}
+
+__device__ __forceinline__ bool norm_needs_scaling(float total, int n_cols, float eps) {
+    return isinf(total) || (eps < FLT_MIN && total < FLT_MIN * float(n_cols));
 }
 
 template<int BlockSize>
@@ -133,11 +152,19 @@ __global__ void STRATA_GR_NORM_LAUNCH_BOUNDS(BlockSize) weighted_rms_norm(const 
     }
 }
 
+inline bool shelf_norm_rope_enabled() noexcept {
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
+    const int state = strata::common::detail::env_flag_tristate("STRATA_SHELF_NORM_ROPE");
+    return state != 0;  // Default ON on gfx1101 / AMD HIP; =0 opts out
+#else
+    return strata::common::detail::env_flag_tristate("STRATA_SHELF_NORM_ROPE") == 1;
+#endif
+}
+
 inline bool norm_vec4_enabled() {
     const int state = strata::common::detail::env_flag_tristate("STRATA_GR_NORM_VEC4");
     if (state >= 0) return state == 1;
-    const char* v = std::getenv("STRATA_GR_NORM_VEC4");
-    return (v != nullptr && v[0] != '\0') ? (std::atoi(v) != 0) : false;
+    return shelf_norm_rope_enabled();
 }
 
 inline bool norm_aligned16(const void* p) {
@@ -154,9 +181,10 @@ __global__ void STRATA_GR_NORM_LAUNCH_BOUNDS(BlockSize) weighted_rms_norm_vec4(c
     input4 += row_offset4;
     gamma4 += std::size_t(blockIdx.x) * n_cols4;
     output4 += row_offset4;
-    constexpr int kVecCap = 4;  // up to 4 float4/thread = 4096 cols at BlockSize=256
+    constexpr int kVecCap = 4;  // up to 4 float4/thread = 4096 cols at BlockSize=256, 512 at BlockSize=32
     float4 vals[kVecCap];
-    float partial = 0.0f;
+    float sum0 = 0.0f;
+    float sum1 = 0.0f;
     const bool cached = (n_cols4 <= BlockSize * kVecCap);
     if (cached) {
 #pragma unroll
@@ -165,16 +193,64 @@ __global__ void STRATA_GR_NORM_LAUNCH_BOUNDS(BlockSize) weighted_rms_norm_vec4(c
             const int col4 = tid + r * BlockSize;
             const float4 v = (col4 < n_cols4) ? input4[col4] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
             vals[r] = v;
-            partial = fmaf(v.w, v.w, fmaf(v.z, v.z, fmaf(v.y, v.y, fmaf(v.x, v.x, partial))));
+            sum0 = fmaf(v.x, v.x, sum0);
+            sum1 = fmaf(v.y, v.y, sum1);
+            sum0 = fmaf(v.z, v.z, sum0);
+            sum1 = fmaf(v.w, v.w, sum1);
         }
     } else {
         for (int col4 = tid; col4 < n_cols4; col4 += BlockSize) {
             const float4 v = input4[col4];
-            partial = fmaf(v.w, v.w, fmaf(v.z, v.z, fmaf(v.y, v.y, fmaf(v.x, v.x, partial))));
+            sum0 = fmaf(v.x, v.x, sum0);
+            sum1 = fmaf(v.y, v.y, sum1);
+            sum0 = fmaf(v.z, v.z, sum0);
+            sum1 = fmaf(v.w, v.w, sum1);
         }
     }
 
-    const float scale = norm_block_scale<BlockSize>(partial, n_cols4 * 4, epsilon);
+    const int n_cols = n_cols4 * 4;
+    float total = norm_warp_sum(sum0 + sum1);
+    constexpr int kWarps = BlockSize / 32;
+    __shared__ __align__(16) float wave_scratch[kWarps > 1 ? kWarps : 1];
+    if constexpr (kWarps > 1) {
+        const int lane = tid & 31;
+        if (lane == 0) wave_scratch[tid >> 5] = total;
+        norm_lds_barrier();
+        total = norm_warp_sum(lane < kWarps ? wave_scratch[lane] : 0.0f);
+    }
+    float scale;
+    if (__builtin_expect(norm_needs_scaling(total, n_cols, epsilon), 0)) {
+        float local_max = 0.0f;
+        for (int col4 = tid; col4 < n_cols4; col4 += BlockSize) {
+            const float4 v = input4[col4];
+            local_max = fmaxf(local_max, fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w))));
+        }
+        const float peak = fmaxf(norm_block_max(local_max, wave_scratch, kWarps), sqrtf(epsilon));
+        if (isfinite(peak) && peak > 0.0f) {
+            float s0 = 0.0f, s1 = 0.0f;
+            const float inv_p = 1.0f / peak;
+            for (int col4 = tid; col4 < n_cols4; col4 += BlockSize) {
+                const float4 v = input4[col4];
+                const float x0 = v.x * inv_p, x1 = v.y * inv_p, x2 = v.z * inv_p, x3 = v.w * inv_p;
+                s0 = fmaf(x0, x0, s0); s1 = fmaf(x1, x1, s1);
+                s0 = fmaf(x2, x2, s0); s1 = fmaf(x3, x3, s1);
+            }
+            float st = norm_warp_sum(s0 + s1);
+            if constexpr (kWarps > 1) {
+                const int lane = tid & 31;
+                if (lane == 0) wave_scratch[tid >> 5] = st;
+                norm_lds_barrier();
+                st = norm_warp_sum(lane < kWarps ? wave_scratch[lane] : 0.0f);
+            }
+            const float sdenom = st / float(n_cols) + (epsilon * inv_p) * inv_p;
+            scale = (sdenom > 0.0f && isfinite(sdenom)) ? (rsqrtf(sdenom) * inv_p) : 0.0f;
+        } else {
+            scale = 0.0f;
+        }
+    } else {
+        const float denom = total / float(n_cols) + epsilon;
+        scale = (denom > 0.0f && isfinite(denom)) ? rsqrtf(denom) : 0.0f;
+    }
     if (cached) {
 #pragma unroll
         for (int r = 0; r < kVecCap; ++r) {
@@ -225,11 +301,27 @@ void native_gr_rms_norm_weighted_multi(const float* input, const float* gamma, f
         const dim3 grid{unsigned(n_rows), unsigned(chunk), 1u};
         const float* in_ptr = input + std::size_t(t0) * tok_stride;
         float* out_ptr = output + std::size_t(t0) * tok_stride;
-        if (vec4_req && norm_aligned16(in_ptr) && norm_aligned16(out_ptr))
-            weighted_rms_norm_vec4<256><<<grid, 256, 0, cuda_stream>>>(
-                reinterpret_cast<const float4*>(in_ptr), reinterpret_cast<const float4*>(gamma),
-                reinterpret_cast<float4*>(out_ptr), n_cols >> 2, epsilon);
-        else if (n_cols < 1024)
+        if (vec4_req && norm_aligned16(in_ptr) && norm_aligned16(out_ptr)) {
+            const int n_cols4 = n_cols >> 2;
+            // Shelf rmsnorm_block_size adaptive Wave32 dispatch: zero LDS/barrier for n_cols <= 128
+            if (n_cols4 <= 32) {
+                weighted_rms_norm_vec4<32><<<grid, 32, 0, cuda_stream>>>(
+                    reinterpret_cast<const float4*>(in_ptr), reinterpret_cast<const float4*>(gamma),
+                    reinterpret_cast<float4*>(out_ptr), n_cols4, epsilon);
+            } else if (n_cols4 <= 64) {
+                weighted_rms_norm_vec4<64><<<grid, 64, 0, cuda_stream>>>(
+                    reinterpret_cast<const float4*>(in_ptr), reinterpret_cast<const float4*>(gamma),
+                    reinterpret_cast<float4*>(out_ptr), n_cols4, epsilon);
+            } else if (n_cols4 <= 128) {
+                weighted_rms_norm_vec4<128><<<grid, 128, 0, cuda_stream>>>(
+                    reinterpret_cast<const float4*>(in_ptr), reinterpret_cast<const float4*>(gamma),
+                    reinterpret_cast<float4*>(out_ptr), n_cols4, epsilon);
+            } else {
+                weighted_rms_norm_vec4<256><<<grid, 256, 0, cuda_stream>>>(
+                    reinterpret_cast<const float4*>(in_ptr), reinterpret_cast<const float4*>(gamma),
+                    reinterpret_cast<float4*>(out_ptr), n_cols4, epsilon);
+            }
+        } else if (n_cols < 1024)
             weighted_rms_norm<256><<<grid, 256, 0, cuda_stream>>>(in_ptr, gamma, out_ptr, n_cols, epsilon);
         else
             weighted_rms_norm<1024><<<grid, 1024, 0, cuda_stream>>>(in_ptr, gamma, out_ptr, n_cols, epsilon);

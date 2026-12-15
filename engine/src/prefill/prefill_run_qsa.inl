@@ -84,7 +84,18 @@
                     // the scores on tensor cores (3xTF32: FP32-level, not bitwise), below sm_80 the FP32 tiled kernel with STRATA_SELECT_SIMT=1;
                     // STRATA_SELECT_OLD=1: the warp kernel
                     const bool old_sel = run_select_old;
-                    for (int64_t t0 = 0; t0 < T; t0 += m.sel_batch) {
+#if defined(STRATA_USE_HIP)
+                    const bool dense_qsa_no_ids = dense_qsa_all && !tp_on;
+#else
+                    constexpr bool dense_qsa_no_ids = false;
+#endif
+                    if (dense_qsa_no_ids) {
+                        // Every row in this chunk is dense (n_kv <= cap) and no diagnostic reads m.sel_ids:
+                        // skip the selector entirely and let prompt/decode attention read implicit identity cells.
+                        n_dense_qsa_batches += (uint64_t) ((T + m.sel_batch - 1) / m.sel_batch);
+                        n_dense_qsa_rows += (uint64_t) T;
+                    }
+                    for (int64_t t0 = 0; !dense_qsa_no_ids && t0 < T; t0 += m.sel_batch) {
                         const int64_t nb = std::min(m.sel_batch, T - t0);
                         const int32_t* steps0 = m.steps_dev + t0 * strata::kernels::kStepCount;
 #if defined(STRATA_USE_HIP)
@@ -101,6 +112,13 @@
                         // C-1: the grid reaches the batch's last query's n_bid (they rise with the position)
                         const int64_t active = (int64_t) m.steps_host[(size_t) ((t0 + nb - 1) * strata::kernels::kStepCount +
                                                                                 strata::kernels::kStepNBid)] + 1;
+                        if (m.sel_stream_on &&
+                            strata::kernels::qsa_block_select_stream(st.idx_pooled, st.idx_dead, m.q_idx + t0 * kIdxQW,
+                                                                     steps0, nb, m.sel_batch, m.max_blocks, m.cap, s,
+                                                                     m.sel_ids + t0 * m.cap, m.sel_stream_scratch,
+                                                                     m.sel_stream_bytes, m.cs, active)) {
+                            continue;
+                        }
                         bool tp_call = false;
 #if !defined(STRATA_GPU_METAL)
                         tp_call = tp_ok && !old_sel && active >= tp_min &&
@@ -217,10 +235,17 @@
                         for (int64_t t0 = 0; t0 < T; t0 += m.sel_batch) {
                             const int64_t nb = std::min(m.sel_batch, T - t0);
                             const int32_t* steps0 = m.steps_dev + t0 * strata::kernels::kStepCount;
-                            strata::kernels::qsa_block_scores(pooled16, dead16, m.q_idx + t0 * kIdxQW, steps0, nb,
-                                                              m.max_blocks, s, m.sel_scores, m.cs);
-                            strata::kernels::qsa_block_topk(m.sel_scores, steps0, nb, m.max_blocks, m.cap, s,
-                                                            ids16 + t0 * m.cap, m.cs);
+                            if (m.sel_stream_on) {
+                                strata::kernels::qsa_block_select_stream(pooled16, dead16, m.q_idx + t0 * kIdxQW,
+                                                                         steps0, nb, m.sel_batch, m.max_blocks, m.cap,
+                                                                         s, ids16 + t0 * m.cap, m.sel_stream_scratch,
+                                                                         m.sel_stream_bytes, m.cs, -1);
+                            } else {
+                                strata::kernels::qsa_block_scores(pooled16, dead16, m.q_idx + t0 * kIdxQW, steps0, nb,
+                                                                  m.max_blocks, s, m.sel_scores, m.cs);
+                                strata::kernels::qsa_block_topk(m.sel_scores, steps0, nb, m.max_blocks, m.cap, s,
+                                                                ids16 + t0 * m.cap, m.cs);
+                            }
                         }
                         std::vector<int32_t> a((size_t) (T * m.cap)), b((size_t) (T * m.cap));
                         if (cudaMemcpyAsync(a.data(), m.sel_ids, a.size() * 4, cudaMemcpyDeviceToHost, m.cs) != cudaSuccess ||
@@ -284,9 +309,10 @@
                     // decode kernel, 32 queries at a time (K8V4 runs the tensor kernel's mode 3: INT8 K,
                     // V dequantized from its q4_0 blocks to fp16 at gather)
                     const bool old_attn = run_prompt_attn_old;
+                    const int32_t* const attn_ids = dense_qsa_no_ids ? nullptr : m.sel_ids;
                     const int64_t ld_a = run_pf_pad && T >= std::max<int64_t>(run_pf_switch_min_t, 64) ? ZV + ZV_PAD : 0;
                     const bool gated = !old_attn && !st.kv_rot && !st.kv_hybrid && run_qsa_fuse_gate &&
-                                       strata::kernels::qsa_prompt_attn_batch_gated(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s, m.Qf,
+                                       strata::kernels::qsa_prompt_attn_batch_gated(m.q, pools, attn_ids, m.steps_dev, m.cap, s, m.Qf,
                                                                                     m.attn_h, ld_a > 0 ? ld_a : ZV, T, m.cs);
                     {
                         static std::atomic<bool> told{false};   // once: which of the two fusions this run took
@@ -298,18 +324,18 @@
                     // STRATA_PATTN_SM60=1 (qsa_pattn.hpp, sm_6x, int8 K/V): the decode kernels' output bit for bit from a
                     // score kernel and a value kernel that merges as it folds (no partials, no merge kernel), ~100
                     // queries a batch in the same scratch; any refusal or launch failure runs the loop below
-                    if (!gated && (old_attn || !strata::kernels::qsa_prompt_attn_batch(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s,
+                    if (!gated && (old_attn || !strata::kernels::qsa_prompt_attn_batch(m.q, pools, attn_ids, m.steps_dev, m.cap, s,
                                                                                         m.attn, T, m.cs)))
 #if !defined(STRATA_GPU_METAL)   // qsa_pattn.cu is in the CUDA / HIP kernel library only
                         if (!(strata::kernels::pattn_mode() != 0 &&
-                              strata::kernels::qsa_pattn_batch(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s, m.attn_scratch,
+                              strata::kernels::qsa_pattn_batch(m.q, pools, attn_ids, m.steps_dev, m.cap, s, m.attn_scratch,
                                                                (uint64_t) m.attn_batch *
                                                                    strata::kernels::qsa_decode_attn_scratch_floats(m.cap, s),
                                                                m.attn, T, m.cs)))
 #endif
                         for (int64_t t0 = 0; t0 < T; t0 += m.attn_batch) {
                             const int64_t nb = std::min(m.attn_batch, T - t0);
-                            strata::kernels::qsa_decode_attn_batch(m.q + t0 * kQW, pools, m.sel_ids + t0 * m.cap,
+                            strata::kernels::qsa_decode_attn_batch(m.q + t0 * kQW, pools, attn_ids ? (attn_ids + t0 * m.cap) : nullptr,
                                                                    m.steps_dev + t0 * strata::kernels::kStepCount, m.cap,
                                                                    s, m.attn_scratch, m.attn + t0 * kQW, nb, m.cs);
                         }

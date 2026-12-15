@@ -6,7 +6,13 @@
 // only SeIncreaseWorkingSetPrivilege, which ordinary accounts hold). Linux: mlock.
 #pragma once
 
+#include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <string>
 #include <utility>
 #include <vector>
@@ -84,6 +90,156 @@ bool read_ahead_enabled();
 void advise_willneed(const void* p, uint64_t bytes);
 /// The same for [offset, offset + bytes) of an open file.
 void advise_willneed(int fd, uint64_t offset, uint64_t bytes);
+
+namespace willneed_detail {
+
+inline double parse_psi_some_avg10(const char* text) {
+    if (text == nullptr) return 0.0;
+    const char* line = std::strstr(text, "some ");
+    if (line == nullptr) return 0.0;
+    const char* p = std::strstr(line, "avg10=");
+    if (p == nullptr) return 0.0;
+    char* end = nullptr;
+    const double v = std::strtod(p + 6, &end);
+    return (end != p + 6 && v >= 0.0) ? v : 0.0;
+}
+
+inline uint64_t scale_budget_for_psi(uint64_t base_bytes, double some_avg10) {
+    if (base_bytes == 0) return 0;
+    if (some_avg10 >= 50.0) return 0;
+    if (some_avg10 >= 25.0) return std::max<uint64_t>(base_bytes / 4u, std::min<uint64_t>(base_bytes, 8ull << 20));
+    if (some_avg10 >= 10.0) return std::max<uint64_t>(base_bytes / 2u, std::min<uint64_t>(base_bytes, 16ull << 20));
+    return base_bytes;
+}
+
+struct BudgetState {
+    static constexpr uint64_t kDefaultBudgetBytes = 128ull << 20;   // 128 MiB unified startup WILLNEED window
+    std::atomic<uint64_t> unconsumed{0};
+    std::atomic<int64_t> last_psi_ms{0};
+    std::atomic<uint64_t> cached_effective{kDefaultBudgetBytes};
+    uint64_t base_bytes = kDefaultBudgetBytes;
+
+    BudgetState() {
+        if (const char* e = std::getenv("STRATA_WILLNEED_BUDGET_MIB"); e != nullptr && *e != '\0') {
+            char* end = nullptr;
+            const unsigned long long mib = std::strtoull(e, &end, 10);
+            if (end != e) base_bytes = static_cast<uint64_t>(mib) << 20;
+        }
+        cached_effective.store(base_bytes, std::memory_order_relaxed);
+    }
+
+    uint64_t effective_budget() {
+        if (base_bytes == 0) return 0;
+#if defined(__linux__)
+        const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+        int64_t prev = last_psi_ms.load(std::memory_order_relaxed);
+        if (now_ms - prev >= 250 && last_psi_ms.compare_exchange_strong(prev, now_ms, std::memory_order_relaxed)) {
+            double avg10 = 0.0;
+            if (std::FILE* f = std::fopen("/proc/pressure/memory", "r")) {
+                char buf[512] = {};
+                const size_t n = std::fread(buf, 1, sizeof(buf) - 1, f);
+                std::fclose(f);
+                buf[n] = '\0';
+                avg10 = parse_psi_some_avg10(buf);
+            }
+            const uint64_t scaled = scale_budget_for_psi(base_bytes, avg10);
+            cached_effective.store(scaled, std::memory_order_relaxed);
+            return scaled;
+        }
+        return cached_effective.load(std::memory_order_relaxed);
+#else
+        return base_bytes;
+#endif
+    }
+};
+
+inline BudgetState& state() {
+    static BudgetState s;
+    return s;
+}
+
+}  // namespace willneed_detail
+
+/// R05: Effective unified startup WILLNEED moving-window budget (shrinks only optional read-ahead under PSI pressure).
+inline uint64_t willneed_budget_bytes() {
+    return willneed_detail::state().effective_budget();
+}
+inline uint64_t willneed_unconsumed_bytes() {
+    return willneed_detail::state().unconsumed.load(std::memory_order_relaxed);
+}
+inline uint64_t willneed_budget_remaining() {
+    const uint64_t cap = willneed_budget_bytes();
+    const uint64_t used = willneed_unconsumed_bytes();
+    return cap > used ? cap - used : 0;
+}
+/// Reserve up to `want_bytes` of unconsumed WILLNEED budget; returns granted bytes (0 when window is full).
+inline uint64_t willneed_reserve(uint64_t want_bytes) {
+    if (want_bytes == 0) return 0;
+    auto& st = willneed_detail::state();
+    const uint64_t cap = st.effective_budget();
+    if (cap == 0) return 0;
+    uint64_t cur = st.unconsumed.load(std::memory_order_relaxed);
+    for (;;) {
+        if (cur >= cap) return 0;
+        const uint64_t grant = std::min<uint64_t>(want_bytes, cap - cur);
+        if (st.unconsumed.compare_exchange_weak(cur, cur + grant, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+            return grant;
+        }
+    }
+}
+/// Release `bytes` back into the moving window once those pages have been consumed (uploaded/copied).
+inline void willneed_consume(uint64_t bytes) {
+    if (bytes == 0) return;
+    auto& st = willneed_detail::state();
+    uint64_t cur = st.unconsumed.load(std::memory_order_relaxed);
+    for (;;) {
+        const uint64_t next = cur > bytes ? cur - bytes : 0;
+        if (st.unconsumed.compare_exchange_weak(cur, next, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+            return;
+        }
+    }
+}
+/// Budget-bounded WILLNEED advice for a mapped range; returns the number of bytes actually advised.
+inline uint64_t advise_willneed_budgeted(const void* p, uint64_t bytes) {
+    if (p == nullptr || bytes == 0 || !read_ahead_enabled()) return 0;
+    const uint64_t grant = willneed_reserve(bytes);
+    if (grant > 0) advise_willneed(p, grant);
+    return grant;
+}
+/// Budget-bounded WILLNEED advice for a file descriptor range; returns the number of bytes actually advised.
+inline uint64_t advise_willneed_budgeted(int fd, uint64_t offset, uint64_t bytes) {
+    if (fd < 0 || bytes == 0 || !read_ahead_enabled()) return 0;
+    const uint64_t grant = willneed_reserve(bytes);
+    if (grant > 0) advise_willneed(fd, offset, grant);
+    return grant;
+}
+/// RAII helper for one-shot WILLNEED advice (guarantees budget return on early exit/error).
+class WillneedScope {
+public:
+    WillneedScope() = default;
+    WillneedScope(const WillneedScope&) = delete;
+    WillneedScope& operator=(const WillneedScope&) = delete;
+    ~WillneedScope() { consume(); }
+    uint64_t advise(const void* p, uint64_t bytes) {
+        consume();
+        advised_ = advise_willneed_budgeted(p, bytes);
+        return advised_;
+    }
+    uint64_t advise(int fd, uint64_t offset, uint64_t bytes) {
+        consume();
+        advised_ = advise_willneed_budgeted(fd, offset, bytes);
+        return advised_;
+    }
+    void consume() {
+        if (advised_ > 0) {
+            willneed_consume(advised_);
+            advised_ = 0;
+        }
+    }
+private:
+    uint64_t advised_ = 0;
+};
 
 /// What the OS says this process read from storage: `read_bytes` (/proc/self/io: bytes fetched from the block layer on
 /// its behalf, page faults on a mapping included, page-cache hits not) and `major_faults` (/proc/self/stat).  Linux

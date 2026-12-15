@@ -110,7 +110,7 @@ public:
     int64_t full_slots() const { return slots_; }
     /// Slots actually claimed.  Not the same as `slots()` - the cache does not evict, so a run that routes
     /// fewer distinct experts than there are slots leaves the rest empty.
-    int64_t resident() const { return per_layer_ ? admitted_ : next_free_; }
+    int64_t resident() const { return admitted_; }
     /// The bytes of `slots()` (all of the arena unless shrunk); `full_bytes()`: of every slot.
     int64_t bytes() const { return slot_end(live_slots_); }
     int64_t full_bytes() const { return slot_end(slots_); }
@@ -216,6 +216,20 @@ public:
     bool fill_slot_queued_parts(int32_t slot, const BlobPart* parts, int n, std::string& err);
     bool sync_queued(std::string& err);
 
+    /// R01: Bounded 2-buffer pinned staging pipeline for startup expert profile fill.
+    /// Guarded dynamically by STRATA_PROFILE_FILL_PIPELINE (default OFF).
+    /// Overlaps host memcpy / mmap page faults of blob N+1 with async H2D DMA + up-to-512 B tail-guard
+    /// memset of blob N on a dedicated non-blocking copy stream. Peak pinned staging is bounded to
+    /// 2 x align64(max_blob) and released immediately in finish_profile_fill() / abort_profile_fill() / close().
+    /// Slots are NOT published in residency_ (nor counted in resident() / fills()) until their DMA completes.
+    static bool profile_fill_pipeline_enabled() noexcept;
+    bool begin_profile_fill(std::string& err);
+    int32_t reserve_slot(int64_t layer, int64_t expert);
+    bool enqueue_profile_fill(int64_t layer, int64_t expert, int32_t slot,
+                              const uint8_t* host_blob, int64_t bytes, std::string& err);
+    bool finish_profile_fill(std::string& err);
+    void abort_profile_fill();
+
     /// Reads `slot` back to the host and compares it to `host_blob`, byte for byte.  **THE ONLY THING THAT SAYS
     /// THE CACHE HOLDS THE EXPERT IT CLAIMS TO.**  A slot table that is right about indices and wrong about
     /// bytes produces a plausible token, which is exactly the failure this project has paid for most often.
@@ -282,6 +296,25 @@ private:
     std::vector<uint64_t> off_;         ///< plan v0.3 P6: slot offsets (slots + 1 entries) when sized
     int64_t admitted_ = 0;
     bool sealed_ = false;               ///< STRATA_EXPERT_NIBBLE: `seal` was called (no slot is written after it)
+
+    // R01: 2-buffer startup profile fill pipeline state.
+    struct ProfilePipePending {
+        int64_t layer = -1;
+        int64_t expert = -1;
+        int32_t slot = kNotResident;
+    };
+    void publish_slot(int64_t layer, int64_t expert, int32_t slot);
+    void release_profile_fill_resources(bool sync_stream, bool already_synced = false);
+    void* pipe_stream_ = nullptr;
+    void* pipe_ev_[2] = {nullptr, nullptr};
+    uint8_t* pipe_raw_ = nullptr;
+    uint8_t* pipe_buf_[2] = {nullptr, nullptr};
+    std::size_t pipe_buf_bytes_ = 0;
+    ProfilePipePending pipe_pending_[2] = {};
+    bool pipe_in_flight_[2] = {false, false};
+    int pipe_next_ = 0;
+    bool pipe_active_ = false;
+    bool pipe_dma_issued_ = false;
 };
 
 }  // namespace strata::core

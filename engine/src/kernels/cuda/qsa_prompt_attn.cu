@@ -171,7 +171,7 @@ __global__ void __launch_bounds__(THREADS, 2) prompt_attn_kernel(const float* __
     const int n_head = n_kv_heads * G;
     q += (size_t) qi * n_head * HD + (size_t) kvh * G * HD;
     attn += (size_t) qi * n_head * HD + (size_t) kvh * G * HD;
-    ids += (size_t) qi * cap;
+    if (ids) ids += (size_t) qi * cap;
     const int n = __ldg(steps + (size_t) qi * kStepCount + kStepWidth);
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
     const int gid = lane >> 2, tig = lane & 3;
@@ -217,7 +217,7 @@ __global__ void __launch_bounds__(THREADS, 2) prompt_attn_kernel(const float* __
     float pa = 0.0f, pb = 0.0f;
     auto row_of = [&](int c0, int c) -> long long {          // as S.row below; -1 past the chunk's cells
         if (c >= min(CH, n - c0)) return -1;
-        const int cell = __ldg(ids + c0 + c);
+        const int cell = ids ? __ldg(ids + c0 + c) : (c0 + c);
         if (cell < 0) return -1;
         const int blk = ps_pow2 ? (cell >> ps_shift) : (cell / page_size);
         const int off = ps_pow2 ? (cell & ps_mask)   : (cell % page_size);
@@ -256,7 +256,7 @@ __global__ void __launch_bounds__(THREADS, 2) prompt_attn_kernel(const float* __
         if (t < CH) {
             long long r = -1;
             if (t < nh) {
-                const int cell = __ldg(ids + c0 + t);
+                const int cell = ids ? __ldg(ids + c0 + t) : (c0 + t);
                 if (cell >= 0) {
                     const int blk = ps_pow2 ? (cell >> ps_shift) : (cell / page_size);
                     const int off = ps_pow2 ? (cell & ps_mask)   : (cell % page_size);
@@ -614,7 +614,7 @@ bool qsa_decode_attn_split(const float* q, const QsaAttnPools& pools, const int3
     return false;
 #else
     if (n_q <= 0) return true;
-    if (!q || !attn || !scratch || s.head_dim != HD || s.n_head != (int64_t) G * s.n_head_kv || cap <= 0 || !ids || !steps || !pools.page_table ||
+    if (!q || !attn || !scratch || s.head_dim != HD || s.n_head != (int64_t) G * s.n_head_kv || cap <= 0 || !steps || !pools.page_table ||
         pools.k_q == nullptr || pools.v_q == nullptr || pools.k_scale == nullptr || pools.v_scale == nullptr ||
         pools.k_q4 != nullptr || pools.v_q4 != nullptr)
         return false;
@@ -693,7 +693,7 @@ bool qsa_prompt_attn_batch_gated(const float* q, const QsaAttnPools& pools, cons
     if (n_q <= 0 || q == nullptr || qf == nullptr || o16 == nullptr || ld16 < s.n_head * HD) return false;
     if (pools.k_q != nullptr && pools.v_q != nullptr && pools.k_scale != nullptr && pools.v_scale != nullptr &&
         pools.k_q4 == nullptr && pools.v_q4 == nullptr && s.head_dim == HD && s.n_head == (int64_t) G * s.n_head_kv &&
-        cap > 0 && ids && steps && pools.page_table && hip_wmma_usable(n_q, cap))
+        cap > 0 && steps && pools.page_table && hip_wmma_usable(n_q, cap))
         return launch_wmma(q, pools, ids, steps, cap, s, nullptr, n_q, (cudaStream_t) stream, qf, o16, ld16);
 #else
     (void) q; (void) pools; (void) ids; (void) steps; (void) cap; (void) s; (void) qf; (void) o16; (void) ld16; (void) n_q; (void) stream;
@@ -711,7 +711,7 @@ bool qsa_prompt_attn_batch(const float* q, const QsaAttnPools& pools, const int3
     // Direct HIP RDNA3/4 WMMA fast path: skip CUDA compute-capability attribute queries completely.
     if (pools.k_q != nullptr && pools.v_q != nullptr && pools.k_scale != nullptr && pools.v_scale != nullptr &&
         pools.k_q4 == nullptr && pools.v_q4 == nullptr && s.head_dim == HD && s.n_head == (int64_t) G * s.n_head_kv &&
-        cap > 0 && ids && steps && pools.page_table && hip_wmma_usable(n_q, cap))
+        cap > 0 && steps && pools.page_table && hip_wmma_usable(n_q, cap))
         return launch_wmma(q, pools, ids, steps, cap, s, attn, n_q, (cudaStream_t) stream);
     return false;
 #else
@@ -749,7 +749,7 @@ bool qsa_prompt_attn_batch(const float* q, const QsaAttnPools& pools, const int3
         turing = dev_cc < 80;
         t75 = dev_cc == 75;       // a Turing card, or one run as such (STRATA_EMULATE_CC=75, STRATA_QSA_WARP=1)
     }
-    if (s.head_dim != HD || s.n_head != (int64_t) G * s.n_head_kv || cap <= 0 || !ids || !steps || !pools.page_table)
+    if (s.head_dim != HD || s.n_head != (int64_t) G * s.n_head_kv || cap <= 0 || !steps || !pools.page_table)
         return false;
     cudaStream_t st = (cudaStream_t) stream;
     if (pools.k_q4 != nullptr) {   // Q4_0 K and V (--kv q4_0): mode 4.  STRATA_PROMPT_ATTN_Q4=0: the old kernel (A/B)

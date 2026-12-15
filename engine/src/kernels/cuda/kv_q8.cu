@@ -129,6 +129,28 @@ __device__ __forceinline__ int8_t quantize_q8_elem(float x, float sf, bool valid
     return static_cast<int8_t>(q);
 }
 
+// Lane 16 (Shelf KV Append + Q8 fusion port to RDNA3 gfx1101): default ON on HIP, opt-out via STRATA_SHELF_KV_FUSE=0.
+bool shelf_kv_fuse_enabled() noexcept {
+#if defined(__HIP_PLATFORM_AMD__)
+    static std::atomic<int> cached{-1};
+    int v = cached.load(std::memory_order_acquire);
+    if (v < 0) {
+        const char* e = std::getenv("STRATA_SHELF_KV_FUSE");
+        if (e == nullptr || e[0] == '\0') {
+            v = 1;
+        } else {
+            char* end = nullptr;
+            const long parsed = std::strtol(e, &end, 10);
+            v = (end != e && parsed == 0) ? 0 : 1;
+        }
+        cached.store(v, std::memory_order_release);
+    }
+    return v != 0;
+#else
+    return false;
+#endif
+}
+
 // Lock-free atomic env parser for STRATA_Q8_GATHER_WIDE (default ON = 1; =0 disables wide/x16 gather for A/B).
 bool q8_gather_wide_enabled() noexcept {
     static std::atomic<int> cached{-1};
@@ -325,6 +347,105 @@ kv_append_q8_x4_kernel(int8_t* __restrict__ k_q, int8_t* __restrict__ v_q,
     }
 }
 
+// Lane 16 Shelf-fused Q8 append:
+// - !SINGLE_PLANE: 64-thread (2-Wave32) CTA fuses K (warp 0) and V (warp 1) with 0 B LDS and 0 barriers.
+// - SINGLE_PLANE:  32-thread (1-Wave32) CTA eliminates the duplicate 2nd plane in K8V4 hybrid mode (k_q == v_q).
+// - FULL_HEAD:     loops over both 128-value group-pairs of a 256-dim head in 1 CTA (4x fewer step/page loads).
+template <bool MULTI, bool SINGLE_PLANE, bool FULL_HEAD>
+__global__ void __launch_bounds__(SINGLE_PLANE ? 32 : 64, SINGLE_PLANE ? 8 : 4)
+kv_append_q8_shelf_fused_kernel(int8_t* __restrict__ k_q, int8_t* __restrict__ v_q,
+                                uint16_t* __restrict__ k_scale, uint16_t* __restrict__ v_scale,
+                                const int32_t* __restrict__ table, const int32_t* __restrict__ step,
+                                const float* __restrict__ kcur, const float* __restrict__ vcur, int kv_heads,
+                                int head_dim, int page_size, KvHostPools host, int step_stride = 0,
+                                int cur_stride = 0) {
+    static_assert(KV_Q8_GROUP == 64, "kv_append_q8_shelf_fused_kernel expects KV_Q8_GROUP == 64");
+    if constexpr (MULTI) {
+        const int j = (int) blockIdx.z;
+        step += (size_t) j * step_stride;
+        kcur += (size_t) j * cur_stride;
+        vcur += (size_t) j * cur_stride;
+    }
+    const long long pos = (long long) __ldg(step + kStepPos);
+    if (pos < 0) return;
+    const int h = (int) blockIdx.x;
+    const int tid = (int) threadIdx.x;
+    const bool is_v = SINGLE_PLANE ? false : (tid >= 32);
+    const int lane = tid & 31;
+    const int sub_g = lane >> 4;
+    const int lane16 = lane & 15;
+    const int groups = head_dim / KV_Q8_GROUP;
+    const float* src = is_v ? vcur : kcur;
+    const bool ps4 = (page_size == 4);
+    const long long pos_blk = ps4 ? (pos >> 2) : (pos / page_size);
+    const long long pos_off = ps4 ? (pos & 3) : (pos % page_size);
+    const long long host_row = (pos_blk * kv_heads + h) * page_size + pos_off;
+    const long long page = (long long) __ldg(table + pos_blk);
+    const long long vram_row = (page >= 0) ? ((page * kv_heads + h) * page_size + pos_off) : -1LL;
+    int8_t* const vram_q = is_v ? v_q : k_q;
+    uint16_t* const vram_s = is_v ? v_scale : k_scale;
+    int8_t* const hq = is_v ? host.v_q : host.k_q;
+    uint16_t* const hs = is_v ? host.v_scale : host.k_scale;
+
+    const int gp_begin = FULL_HEAD ? 0 : (int) blockIdx.y;
+    const int gp_end = FULL_HEAD ? (groups >> 1) : (gp_begin + 1);
+    for (int gp = gp_begin; gp < gp_end; ++gp) {
+        const int g = (gp << 1) + sub_g;
+        const size_t base = (size_t) h * head_dim + (size_t) g * KV_Q8_GROUP + (size_t) (lane16 << 2);
+        const float4 v4 = __ldg(reinterpret_cast<const float4*>(src + base));
+        const float x0 = sanitize_finite(v4.x);
+        const float x1 = sanitize_finite(v4.y);
+        const float x2 = sanitize_finite(v4.z);
+        const float x3 = sanitize_finite(v4.w);
+        float amax = fmaxf(fmaxf(fabsf(x0), fabsf(x1)), fmaxf(fabsf(x2), fabsf(x3)));
+        amax = fmaxf(amax, strata::core::wave32_shfl_xor_f32<8>(amax));
+        amax = fmaxf(amax, strata::core::wave32_shfl_xor_f32<4>(amax));
+        amax = fmaxf(amax, strata::core::wave32_shfl_xor_f32<2>(amax));
+        amax = fmaxf(amax, strata::core::wave32_shfl_xor_f32<1>(amax));
+        const uint16_t sbits = f16_from_f32(clamp_q8_scale(amax / 127.0f));
+        const float sf = f32_from_f16(sbits);
+        const bool valid_sf = (sf > 0.0f && isfinite(sf));
+        int8_t c0 = quantize_q8_elem(x0, sf, valid_sf);
+        int8_t c1 = quantize_q8_elem(x1, sf, valid_sf);
+        int8_t c2 = quantize_q8_elem(x2, sf, valid_sf);
+        int8_t c3 = quantize_q8_elem(x3, sf, valid_sf);
+        if (host.cold.active() && hq != nullptr) {
+            const uint64_t off = (uint64_t) host_row * head_dim + (uint64_t) g * KV_Q8_GROUP + (uint64_t) (lane16 << 2);
+            if (host.cold.contains(off)) {
+                const int n0 = kv_q4_nibble(c0), n1 = kv_q4_nibble(c1);
+                const int n2 = kv_q4_nibble(c2), n3 = kv_q4_nibble(c3);
+                const uint16_t pair2 = static_cast<uint16_t>(kv_q4_pair(n0, n1)) |
+                                       static_cast<uint16_t>(static_cast<uint16_t>(kv_q4_pair(n2, n3)) << 8);
+                kvq8_nt_store(reinterpret_cast<uint16_t*>(reinterpret_cast<uint8_t*>(hq) + host.cold.offset(off)), pair2);
+                c0 = kv_q4_expand(n0);
+                c1 = kv_q4_expand(n1);
+                c2 = kv_q4_expand(n2);
+                c3 = kv_q4_expand(n3);
+            } else {
+                const uint32_t raw4 = static_cast<uint32_t>(static_cast<uint8_t>(c0)) |
+                                      (static_cast<uint32_t>(static_cast<uint8_t>(c1)) << 8) |
+                                      (static_cast<uint32_t>(static_cast<uint8_t>(c2)) << 16) |
+                                      (static_cast<uint32_t>(static_cast<uint8_t>(c3)) << 24);
+                kvq8_nt_store(reinterpret_cast<uint32_t*>(hq + host.cold.offset(off)), raw4);
+            }
+        }
+        const uint32_t packed4 = static_cast<uint32_t>(static_cast<uint8_t>(c0)) |
+                                 (static_cast<uint32_t>(static_cast<uint8_t>(c1)) << 8) |
+                                 (static_cast<uint32_t>(static_cast<uint8_t>(c2)) << 16) |
+                                 (static_cast<uint32_t>(static_cast<uint8_t>(c3)) << 24);
+        if (page >= 0) {
+            reinterpret_cast<uint32_t*>(vram_q + vram_row * head_dim + g * KV_Q8_GROUP)[lane16] = packed4;
+            if (lane16 == 0) vram_s[vram_row * groups + g] = sbits;
+        }
+        if (hq != nullptr && hs != nullptr) {
+            if (!host.cold.active()) {
+                kvq8_nt_store(reinterpret_cast<uint32_t*>(hq + host_row * head_dim + g * KV_Q8_GROUP) + lane16, packed4);
+            }
+            if (lane16 == 0) kvq8_nt_store(hs + host_row * groups + g, sbits);
+        }
+    }
+}
+
 // One thread = 4 consecutive values of one cell and head (128B coalesced load / 256B store per Wave32).
 template <bool NT_STREAM = false>
 __global__ void __launch_bounds__(256, 2)
@@ -470,6 +591,79 @@ kv_gather_q8_x16_kernel(const int8_t* __restrict__ k_q, const int8_t* __restrict
     reinterpret_cast<uint4*>(v_scratch)[dst2 + 1] = vo1;
 }
 
+__device__ __forceinline__ int kvq8_bcast_halfwave_i32(int v, int lane) {
+#if defined(__HIP_PLATFORM_AMD__)
+    return __shfl(v, lane & ~15, 32);
+#else
+    return __shfl_sync(0xffffffffu, v, lane & ~15, 32);
+#endif
+}
+
+// Lane 16 Shelf-fused Q8 x16 gather for head_dim == 256 (per == 16 lanes = half-Wave32 per (id, head)):
+// lane16 == 0 loads cell/page and broadcasts across the 16 lanes; SINGLE_PLANE deduplicates K8V4 hybrid gathers.
+template <bool NT_STREAM, bool SINGLE_PLANE>
+__global__ void __launch_bounds__(256, 2)
+kv_gather_q8_shelf_x16_kernel(const int8_t* __restrict__ k_q, const int8_t* __restrict__ v_q,
+                              const uint16_t* __restrict__ k_scale, const uint16_t* __restrict__ v_scale,
+                              const int32_t* __restrict__ table, const int32_t* __restrict__ ids,
+                              const int32_t* __restrict__ step, int kv_heads, int head_dim, int page_size,
+                              uint16_t* __restrict__ k_scratch, uint16_t* __restrict__ v_scratch) {
+    const long long n_ids = (long long) __ldg(step + kStepWidth);
+    constexpr int per = 16;  // head_dim == 256 -> 16 threads x 16 values/thread
+    const long long total = n_ids * kv_heads * per;
+    const long long i = blockIdx.x * (long long) blockDim.x + threadIdx.x;
+    if (i >= total) return;
+    const int lane = (int) (threadIdx.x & 31);
+    const int lane16 = lane & 15;
+    const long long head_idx = i >> 4;
+    const long long id = head_idx / kv_heads;
+    const int h = (int) (head_idx % kv_heads);
+    const long long dst2 = i * 2;
+    const bool ps4 = (page_size == 4);
+    int cell = 0;
+    int page32 = -1;
+    if (lane16 == 0) {
+        cell = __ldg(ids + id);
+        if (cell >= 0) page32 = __ldg(table + (ps4 ? (cell >> 2) : (cell / page_size)));
+    }
+    cell = kvq8_bcast_halfwave_i32(cell, lane);
+    const long long page = (long long) kvq8_bcast_halfwave_i32(page32, lane);
+    if (page < 0) {
+        const uint4 zero4 = {0u, 0u, 0u, 0u};
+        reinterpret_cast<uint4*>(k_scratch)[dst2 + 0] = zero4;
+        reinterpret_cast<uint4*>(k_scratch)[dst2 + 1] = zero4;
+        if constexpr (!SINGLE_PLANE) {
+            reinterpret_cast<uint4*>(v_scratch)[dst2 + 0] = zero4;
+            reinterpret_cast<uint4*>(v_scratch)[dst2 + 1] = zero4;
+        }
+        return;
+    }
+    const long long row = (page * kv_heads + h) * page_size + (ps4 ? (cell & 3) : (cell % page_size));
+    const int d = lane16 * 16;
+    const int g = lane16 >> 2;
+    const int groups = head_dim / KV_Q8_GROUP;
+    const float ks = sanitize_finite(f32_from_f16(kv_load_u16<NT_STREAM>(k_scale + row * groups + g)));
+    const uint4 kraw = kvq8_load_u4<NT_STREAM>(reinterpret_cast<const uint4*>(k_q + row * head_dim + d));
+    const int8_t* kc = reinterpret_cast<const int8_t*>(&kraw);
+    const uint4 ko0 = {q8_pair_to_f16x2(kc + 0, ks),  q8_pair_to_f16x2(kc + 2, ks),
+                       q8_pair_to_f16x2(kc + 4, ks),  q8_pair_to_f16x2(kc + 6, ks)};
+    const uint4 ko1 = {q8_pair_to_f16x2(kc + 8, ks),  q8_pair_to_f16x2(kc + 10, ks),
+                       q8_pair_to_f16x2(kc + 12, ks), q8_pair_to_f16x2(kc + 14, ks)};
+    reinterpret_cast<uint4*>(k_scratch)[dst2 + 0] = ko0;
+    reinterpret_cast<uint4*>(k_scratch)[dst2 + 1] = ko1;
+    if constexpr (!SINGLE_PLANE) {
+        const float vs = sanitize_finite(f32_from_f16(kv_load_u16<NT_STREAM>(v_scale + row * groups + g)));
+        const uint4 vraw = kvq8_load_u4<NT_STREAM>(reinterpret_cast<const uint4*>(v_q + row * head_dim + d));
+        const int8_t* vc = reinterpret_cast<const int8_t*>(&vraw);
+        const uint4 vo0 = {q8_pair_to_f16x2(vc + 0, vs),  q8_pair_to_f16x2(vc + 2, vs),
+                           q8_pair_to_f16x2(vc + 4, vs),  q8_pair_to_f16x2(vc + 6, vs)};
+        const uint4 vo1 = {q8_pair_to_f16x2(vc + 8, vs),  q8_pair_to_f16x2(vc + 10, vs),
+                           q8_pair_to_f16x2(vc + 12, vs), q8_pair_to_f16x2(vc + 14, vs)};
+        reinterpret_cast<uint4*>(v_scratch)[dst2 + 0] = vo0;
+        reinterpret_cast<uint4*>(v_scratch)[dst2 + 1] = vo1;
+    }
+}
+
 #if defined(STRATA_EXPERIMENTAL_SM60) && !defined(__HIP_PLATFORM_AMD__)
 // The current device is below sm_75 (per device: a layer split can mix cards); STRATA_Q8_GATHER_WIDE=0 turns the
 // 8-wide gather off (A/B).  The wide kernel is bitwise identical, so this only decides speed.  Mirrors
@@ -513,6 +707,23 @@ void kv_append_q8_step(int8_t* k_q, int8_t* v_q, uint16_t* k_scale, uint16_t* v_
                        const KvHostPools* host) {
     validate(s, "kv_append_q8");
     if (can_append_x4(k_q, v_q, kcur, vcur, s, host)) {
+        if (shelf_kv_fuse_enabled()) {
+            const bool single_plane =
+                (k_q == v_q && k_scale == v_scale && kcur == vcur &&
+                 (host == nullptr || (host->k_q == host->v_q && host->k_scale == host->v_scale)));
+            const dim3 grid((unsigned) s.n_head_kv, (unsigned) (s.head_dim / (2 * KV_Q8_GROUP)), 1u);
+            if (single_plane) {
+                kv_append_q8_shelf_fused_kernel<false, true, false><<<grid, 32, 0, (cudaStream_t) stream>>>(
+                    k_q, v_q, k_scale, v_scale, page_table, step, kcur, vcur, (int) s.n_head_kv, (int) s.head_dim,
+                    (int) s.page_size, host ? *host : KvHostPools{});
+            } else {
+                kv_append_q8_shelf_fused_kernel<false, false, false><<<grid, 64, 0, (cudaStream_t) stream>>>(
+                    k_q, v_q, k_scale, v_scale, page_table, step, kcur, vcur, (int) s.n_head_kv, (int) s.head_dim,
+                    (int) s.page_size, host ? *host : KvHostPools{});
+            }
+            check("kv_append_q8 shelf fused launch");
+            return;
+        }
         const dim3 grid((unsigned) s.n_head_kv, (unsigned) (s.head_dim / (2 * KV_Q8_GROUP)), 2);
         kv_append_q8_x4_kernel<<<grid, 32, 0, (cudaStream_t) stream>>>(
             k_q, v_q, k_scale, v_scale, page_table, step, kcur, vcur, (int) s.n_head_kv, (int) s.head_dim,
@@ -537,6 +748,38 @@ void kv_append_q8_steps(int8_t* k_q, int8_t* v_q, uint16_t* k_scale, uint16_t* v
         std::exit(1);
     }
     if ((cur_stride & 3) == 0 && can_append_x4(k_q, v_q, kcur, vcur, s, host)) {
+        if (shelf_kv_fuse_enabled()) {
+            const bool single_plane =
+                (k_q == v_q && k_scale == v_scale && kcur == vcur &&
+                 (host == nullptr || (host->k_q == host->v_q && host->k_scale == host->v_scale)));
+            const bool full_head = ((int64_t) n_tok * s.n_head_kv >= 16);
+            const unsigned grid_y = full_head ? 1u : (unsigned) (s.head_dim / (2 * KV_Q8_GROUP));
+            const dim3 grid((unsigned) s.n_head_kv, grid_y, (unsigned) n_tok);
+            const KvHostPools h = host ? *host : KvHostPools{};
+            if (single_plane) {
+                if (full_head) {
+                    kv_append_q8_shelf_fused_kernel<true, true, true><<<grid, 32, 0, (cudaStream_t) stream>>>(
+                        k_q, v_q, k_scale, v_scale, page_table, step, kcur, vcur, (int) s.n_head_kv, (int) s.head_dim,
+                        (int) s.page_size, h, step_stride, cur_stride);
+                } else {
+                    kv_append_q8_shelf_fused_kernel<true, true, false><<<grid, 32, 0, (cudaStream_t) stream>>>(
+                        k_q, v_q, k_scale, v_scale, page_table, step, kcur, vcur, (int) s.n_head_kv, (int) s.head_dim,
+                        (int) s.page_size, h, step_stride, cur_stride);
+                }
+            } else {
+                if (full_head) {
+                    kv_append_q8_shelf_fused_kernel<true, false, true><<<grid, 64, 0, (cudaStream_t) stream>>>(
+                        k_q, v_q, k_scale, v_scale, page_table, step, kcur, vcur, (int) s.n_head_kv, (int) s.head_dim,
+                        (int) s.page_size, h, step_stride, cur_stride);
+                } else {
+                    kv_append_q8_shelf_fused_kernel<true, false, false><<<grid, 64, 0, (cudaStream_t) stream>>>(
+                        k_q, v_q, k_scale, v_scale, page_table, step, kcur, vcur, (int) s.n_head_kv, (int) s.head_dim,
+                        (int) s.page_size, h, step_stride, cur_stride);
+                }
+            }
+            check("kv_append_q8 shelf fused (steps) launch");
+            return;
+        }
         const dim3 grid((unsigned) s.n_head_kv, (unsigned) (s.head_dim / (2 * KV_Q8_GROUP)), (unsigned) (2 * n_tok));
         kv_append_q8_x4_kernel<true><<<grid, 32, 0, (cudaStream_t) stream>>>(
             k_q, v_q, k_scale, v_scale, page_table, step, kcur, vcur, (int) s.n_head_kv, (int) s.head_dim,
@@ -574,7 +817,24 @@ void kv_gather_q8_step(const int8_t* k_q, const int8_t* v_q, const uint16_t* k_s
             (((reinterpret_cast<uintptr_t>(k_q) | reinterpret_cast<uintptr_t>(v_q) |
                reinterpret_cast<uintptr_t>(k_scratch) | reinterpret_cast<uintptr_t>(v_scratch)) & 15u) == 0u);
         const long long total_x16 = max_ids * s.n_head_kv * (s.head_dim / 16);
-        // Prefer 16-wide (uint4 load -> 2x uint4 store) once there are enough threads to saturate 60 CUs.
+        // Prefer 16-wide (uint4 load -> 2x uint4 store) once there are enough threads to saturate 60 CUs,
+        // or immediately for head_dim == 256 when Shelf Wave32 half-wave broadcast / single-plane K8V4 fusion is active.
+        const bool single_plane = (k_q == v_q && k_scale == v_scale && k_scratch == v_scratch);
+        if (align16 && s.head_dim == 256 && shelf_kv_fuse_enabled() &&
+            (single_plane || total_x16 >= 60LL * 128LL)) {
+            const unsigned blocks = calc_blocks(16, "kv_gather_q8 shelf x16");
+            if (single_plane) {
+                (nt_stream ? kv_gather_q8_shelf_x16_kernel<true, true> : kv_gather_q8_shelf_x16_kernel<false, true>)<<<blocks, 256, 0, (cudaStream_t) stream>>>(
+                    k_q, v_q, k_scale, v_scale, page_table, ids, step, (int) s.n_head_kv, (int) s.head_dim, (int) s.page_size,
+                    k_scratch, v_scratch);
+            } else {
+                (nt_stream ? kv_gather_q8_shelf_x16_kernel<true, false> : kv_gather_q8_shelf_x16_kernel<false, false>)<<<blocks, 256, 0, (cudaStream_t) stream>>>(
+                    k_q, v_q, k_scale, v_scale, page_table, ids, step, (int) s.n_head_kv, (int) s.head_dim, (int) s.page_size,
+                    k_scratch, v_scratch);
+            }
+            check("kv_gather_q8 shelf x16 launch");
+            return;
+        }
         if (align16 && total_x16 >= 60LL * 128LL) {
             const unsigned blocks = calc_blocks(16, "kv_gather_q8 x16");
             (nt_stream ? kv_gather_q8_x16_kernel<true> : kv_gather_q8_x16_kernel<false>)<<<blocks, 256, 0, (cudaStream_t) stream>>>(

@@ -31,6 +31,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <initializer_list>
 #include <stdexcept>
 
@@ -92,9 +93,88 @@ __device__ __forceinline__ float rms_inv_scale(float value, float epsilon, float
     return safe_rsqrt(mean_sq + epsilon);
 }
 
+inline bool shelf_gdn_opt_enabled() {
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
+    const char* e = std::getenv("STRATA_SHELF_GDN_OPT");
+    return e == nullptr || e[0] != '0' || e[1] != '\0';
+#else
+    return false;
+#endif
+}
+
+inline bool is_aligned_16(const void* p) {
+    return (reinterpret_cast<uintptr_t>(p) & 15u) == 0u;
+}
+
 __device__ __forceinline__ float sigmoid(float value) {
     const float s = 1.0f / (1.0f + expf(-value));
     return isfinite(s) ? s : 0.0f;
+}
+
+// Shelf conv1d.hip port: 4 contiguous channels/thread using 3x float4 coalesced history load/store
+// and 4x float4 weight load, bit-exact with conv_silu.
+__global__ void __launch_bounds__(kGdnPreprocessThreads, 2)
+conv_silu_vec4(float* __restrict__ history, const float* __restrict__ input,
+               const float* __restrict__ weights, float* __restrict__ raw_output,
+               float* __restrict__ silu_output, int channels4) {
+    const int idx4 = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx4 >= channels4) return;
+    const int c0 = idx4 * 4;
+    float4* const h4 = reinterpret_cast<float4*>(history + size_t(c0) * 3);
+    const float4 hb0 = h4[0];
+    const float4 hb1 = h4[1];
+    const float4 hb2 = h4[2];
+    const float4 xv = reinterpret_cast<const float4*>(input)[idx4];
+    const float4* const w4 = reinterpret_cast<const float4*>(weights) + c0;
+    const float4 w0 = w4[0], w1 = w4[1], w2 = w4[2], w3 = w4[3];
+
+    float s0 = 0.0f; s0 += hb0.x * w0.x; s0 += hb0.y * w0.y; s0 += hb0.z * w0.z; s0 += xv.x * w0.w; s0 = __fadd_rn(s0, 0.0f);
+    float s1 = 0.0f; s1 += hb0.w * w1.x; s1 += hb1.x * w1.y; s1 += hb1.y * w1.z; s1 += xv.y * w1.w; s1 = __fadd_rn(s1, 0.0f);
+    float s2 = 0.0f; s2 += hb1.z * w2.x; s2 += hb1.w * w2.y; s2 += hb2.x * w2.z; s2 += xv.z * w2.w; s2 = __fadd_rn(s2, 0.0f);
+    float s3 = 0.0f; s3 += hb2.y * w3.x; s3 += hb2.z * w3.y; s3 += hb2.w * w3.z; s3 += xv.w * w3.w; s3 = __fadd_rn(s3, 0.0f);
+
+    reinterpret_cast<float4*>(raw_output)[idx4] = make_float4(s0, s1, s2, s3);
+    reinterpret_cast<float4*>(silu_output)[idx4] = make_float4(
+        s0 / (1.0f + expf(-s0)), s1 / (1.0f + expf(-s1)),
+        s2 / (1.0f + expf(-s2)), s3 / (1.0f + expf(-s3)));
+    h4[0] = make_float4(hb0.y, hb0.z, xv.x, hb1.x);
+    h4[1] = make_float4(hb1.y, xv.y, hb1.w, hb2.x);
+    h4[2] = make_float4(xv.z, hb2.z, hb2.w, xv.w);
+}
+
+// Shelf 1-Wave32-per-row float4 L2 norm: zero LDS, zero barriers.
+__global__ void __launch_bounds__(32, 8)
+l2_norm_vec4(float* __restrict__ input, float epsilon, float scale_after) {
+    const int lane = threadIdx.x;
+    float4* const p4 = reinterpret_cast<float4*>(input + size_t(blockIdx.x) * S);
+    const float4 v = p4[lane];
+    const float partial = warp_sum(v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w);
+    const float mean_sq = isfinite(partial) ? (partial / float(S)) : 0.0f;
+    const float scale = safe_rsqrt(mean_sq + epsilon);
+    p4[lane] = make_float4(
+        __fmaf_rn(__fmul_rn(scale, v.x), scale_after, 0.0f),
+        __fmaf_rn(__fmul_rn(scale, v.y), scale_after, 0.0f),
+        __fmaf_rn(__fmul_rn(scale, v.z), scale_after, 0.0f),
+        __fmaf_rn(__fmul_rn(scale, v.w), scale_after, 0.0f));
+}
+
+// Shelf 1-Wave32-per-head float4 RMSNorm + sigmoid(z) gate: zero LDS, zero barriers.
+__global__ void __launch_bounds__(32, 8)
+out_norm_vec4(const float* __restrict__ input, const float* __restrict__ z,
+              const float* __restrict__ gamma, float* __restrict__ output, float epsilon) {
+    const int lane = threadIdx.x;
+    const size_t offset = size_t(blockIdx.x) * S;
+    const float4 ov = reinterpret_cast<const float4*>(input + offset)[lane];
+    const float partial = warp_sum(ov.x * ov.x + ov.y * ov.y + ov.z * ov.z + ov.w * ov.w);
+    const float mean_sq = isfinite(partial) ? (partial / float(S)) : 0.0f;
+    const float scale = safe_rsqrt(mean_sq + epsilon);
+    const float4 zv = reinterpret_cast<const float4*>(z + offset)[lane];
+    const float4 gv = reinterpret_cast<const float4*>(gamma)[lane];
+    reinterpret_cast<float4*>(output + offset)[lane] = make_float4(
+        __fmul_rn(__fmul_rn(scale, ov.x), gv.x) * sigmoid(zv.x),
+        __fmul_rn(__fmul_rn(scale, ov.y), gv.y) * sigmoid(zv.y),
+        __fmul_rn(__fmul_rn(scale, ov.z), gv.z) * sigmoid(zv.z),
+        __fmul_rn(__fmul_rn(scale, ov.w), gv.w) * sigmoid(zv.w));
 }
 
 __global__ void __launch_bounds__(kGdnPreprocessThreads, 2)
@@ -202,16 +282,29 @@ void native_gdn_conv_silu(float* history, const float* input, const float* weigh
         for (int j = 0; j < i; ++j) disjoint(writable[i], writable[j]);
         for (auto span : inputs) disjoint(writable[i], span);
     }
-    conv_silu<<<unsigned((channels + kGdnPreprocessThreads - 1) / kGdnPreprocessThreads),
-                kGdnPreprocessThreads, 0, static_cast<cudaStream_t>(stream)>>>(
-        history, input, weights, raw_output, silu_output, int(channels));
+    if (shelf_gdn_opt_enabled() && (channels & 3) == 0 && is_aligned_16(history) && is_aligned_16(input) &&
+        is_aligned_16(weights) && is_aligned_16(raw_output) && is_aligned_16(silu_output)) {
+        const int channels4 = int(channels >> 2);
+        conv_silu_vec4<<<unsigned((channels4 + kGdnPreprocessThreads - 1) / kGdnPreprocessThreads),
+                         kGdnPreprocessThreads, 0, static_cast<cudaStream_t>(stream)>>>(
+            history, input, weights, raw_output, silu_output, channels4);
+    } else {
+        conv_silu<<<unsigned((channels + kGdnPreprocessThreads - 1) / kGdnPreprocessThreads),
+                    kGdnPreprocessThreads, 0, static_cast<cudaStream_t>(stream)>>>(
+            history, input, weights, raw_output, silu_output, int(channels));
+    }
     check_launch();
 }
 void native_gdn_l2_norm(float* input, int64_t rows, int64_t cols, float epsilon, void* stream) {
     norm_geometry(rows, cols, epsilon, stream);
     valid({input, size_t(rows) * S * sizeof(float)});
-    l2_norm<<<unsigned(rows), kGdnNormThreads, 0, static_cast<cudaStream_t>(stream)>>>(
-        input, epsilon / S, 1.0f / sqrtf(float(S)));
+    if (shelf_gdn_opt_enabled() && is_aligned_16(input)) {
+        l2_norm_vec4<<<unsigned(rows), 32, 0, static_cast<cudaStream_t>(stream)>>>(
+            input, epsilon / S, 1.0f / sqrtf(float(S)));
+    } else {
+        l2_norm<<<unsigned(rows), kGdnNormThreads, 0, static_cast<cudaStream_t>(stream)>>>(
+            input, epsilon / S, 1.0f / sqrtf(float(S)));
+    }
     check_launch();
 }
 void native_gdn_beta_gate(float* beta, int64_t heads, void* stream) {
@@ -247,8 +340,14 @@ void native_gdn_out_norm(const float* output, const float* z, const float* gamma
         valid(input);
         disjoint(writable, input);
     }
-    out_norm<<<unsigned(heads), kGdnNormThreads, 0, static_cast<cudaStream_t>(stream)>>>(
-        output, z, gamma, destination, epsilon);
+    if (shelf_gdn_opt_enabled() && is_aligned_16(output) && is_aligned_16(z) && is_aligned_16(gamma) &&
+        is_aligned_16(destination)) {
+        out_norm_vec4<<<unsigned(heads), 32, 0, static_cast<cudaStream_t>(stream)>>>(
+            output, z, gamma, destination, epsilon);
+    } else {
+        out_norm<<<unsigned(heads), kGdnNormThreads, 0, static_cast<cudaStream_t>(stream)>>>(
+            output, z, gamma, destination, epsilon);
+    }
     check_launch();
 }
 }  // namespace strata::kernels

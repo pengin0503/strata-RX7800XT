@@ -104,32 +104,8 @@ struct GwTraits<false> {
     }
 };
 
-#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
-using pf_bf16_v16_short = short __attribute__((ext_vector_type(16)));
-using pf_bf16_v16_bf16  = __bf16 __attribute__((ext_vector_type(16)));
-
-template <typename A, typename B, typename C>
-__device__ __forceinline__ auto pf_wmma_bf16_w32_adapt(A a, B b, C c, int)
-    -> decltype(__builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b, c)) {
-    return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b, c);
-}
-
-template <typename A, typename B, typename C>
-__device__ __forceinline__ C pf_wmma_bf16_w32_adapt(A a, B b, C c, long) {
-    using AltT = typename std::conditional<std::is_same<A, pf_bf16_v16_short>::value,
-                                           pf_bf16_v16_bf16, pf_bf16_v16_short>::type;
-    AltT aa, bb;
-    __builtin_memcpy(&aa, &a, sizeof(aa));
-    __builtin_memcpy(&bb, &b, sizeof(bb));
-    return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(aa, bb, c);
-}
-
-template <typename A, typename B, typename C>
-__device__ __forceinline__ C pf_wmma_bf16_w32(A a, B b, C c) {
-    return pf_wmma_bf16_w32_adapt(a, b, c, 0);
-}
-#endif
-
+// pf_wmma_bf16_w32 is defined in kernels_common.cuh so kernels_gdn_base.cuh,
+// kernels_gdn_hip_wmma.cuh, and kernels_moe_qsa.cuh share a single gfx11 adapter.
 template <>
 struct GwTraits<true> {
     using elem_t = __bf16;

@@ -12,7 +12,8 @@
 //
 // FP16 pools or INT8 pools (codes + fp16 scale per 64 values, `kv_q8.hpp`, or E4M3 FP8 when built with
 // STRATA_KV_FP8 via `kv_fp8.hpp`).  The grid is sized by the capacity; the real count comes from `step[kStepWidth]`
-// as for every other capturable QSA kernel.
+// as for every other capturable QSA kernel. Passing `ids == nullptr` selects the implicit identity range
+// `0, 1, ..., step[kStepWidth] - 1` without reading a materialized selection buffer.
 #pragma once
 
 #include "strata/kernels/kv_fp8.hpp"

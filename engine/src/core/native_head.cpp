@@ -249,7 +249,8 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
                         if (ok1) ok1 = cudaMemset(peer_arg_scratch_, 0, strata::kernels::argmax_rows_scratch_bytes(max_st)) == cudaSuccess;
                     }
                     if (ok0 && ok1) {
-                        strata::platform::advise_willneed(raw, bytes);
+                        strata::platform::WillneedScope wn_scope;
+                        wn_scope.advise(raw, bytes);
                         ok0 = cudaMemcpy(weights_, raw, bytes0, cudaMemcpyHostToDevice) == cudaSuccess;
                         if (ok0) {
                             ScopedDev on1(peer_device);
@@ -290,7 +291,8 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
             void* dp = nullptr;
             if (cudaHostAlloc(&hp, bytes, cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess &&
                 cudaHostGetDevicePointer(&dp, hp, 0) == cudaSuccess) {
-                strata::platform::advise_willneed(raw, bytes);
+                strata::platform::WillneedScope wn_scope;
+                wn_scope.advise(raw, bytes);
                 std::memcpy(hp, raw, bytes);
                 host = hp;
                 weights = dp;
@@ -311,7 +313,8 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
             }
         }
         if (status == cudaSuccess && host == nullptr) {
-            strata::platform::advise_willneed(raw, bytes);
+            strata::platform::WillneedScope wn_scope;
+            wn_scope.advise(raw, bytes);
             UploadStream up;
             status = cudaMemcpyAsync(weights, raw, bytes, cudaMemcpyHostToDevice, up.s);
             if (status == cudaSuccess) status = up.sync();
@@ -341,11 +344,18 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
         if (host_ == nullptr && (type_ == 8 || type_ == 14) && strata::kernels::vhead_bitplane_enabled() &&
             !(type_ == 14 && strata::kernels::native_q6_k_packed_enabled())) {
             size_t free_b = 0, total_b = 0;
+            // Estimate exact bitplane footprint (hi_tiled + d_tiled + rho + ~2 MiB scratch)
+            // so auto-enable never encroaches on the 1.5 GiB expert-slot headroom on 15,872 MiB RX 7800 XT.
+            const uint64_t n_tiles = (uint64_t) ((n_out_ + 15) >> 4);
+            const uint64_t nb32 = (uint64_t) (n_in_ >> 5);
+            const uint64_t n_scales = (type_ == 14) ? (uint64_t) (n_in_ >> 4) : nb32;
+            const uint64_t hi_b = (type_ == 8) ? (n_tiles * nb32 * 256ull) : (n_tiles * n_scales * 128ull);
+            const uint64_t est_bp_bytes = hi_b + n_tiles * n_scales * 32ull + (uint64_t) n_out_ * 4ull + (2ull << 20);
             // Require >= 1.5 GiB VRAM headroom so small-VRAM / 15360 MiB display-active cards keep their expert slots.
-            if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && free_b > (1536ull << 20)) {
+            if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && free_b > est_bp_bytes + (1536ull << 20)) {
                 bitplane_ = strata::kernels::vhead_bitplane_create(type_, weights_, n_in_, n_out_);
                 if (bitplane_ != nullptr) {
-                    std::fprintf(stderr, "strata: exact bit-plane LM head enabled (%s, +%.1f MiB VRAM; STRATA_VHEAD_BITPLANE=0 disables)\n",
+                    std::fprintf(stderr, "strata: exact bit-plane LM head enabled (%s, +%.1f MiB VRAM; STRATA_VHEAD_BITPLANE=0 or STRATA_SHELF_SAMPLER_OPT=0 disables)\n",
                                  strata::ggml_type_name((uint32_t) type_),
                                  (double) strata::kernels::vhead_bitplane_bytes(bitplane_) / (1024.0 * 1024.0));
                 }
@@ -687,7 +697,8 @@ bool NativeEmbed::load(const std::vector<std::string>& shards, int64_t n_embd, i
             return false;
         }
         const auto* raw = gguf.tensor_data(*t);
-        strata::platform::advise_willneed(raw, bytes_);   // copied out of the mapping below
+        strata::platform::WillneedScope wn_scope;
+        wn_scope.advise(raw, bytes_);   // copied out of the mapping below
         auto upload_vram = [&](void*& out_dev) -> bool {
             if (cudaMalloc(&out_dev, bytes_) != cudaSuccess) return false;
             UploadStream up;

@@ -61,6 +61,17 @@ void swilu_quantize_q8_K(const float* gate, const float* up, float* gate_out, in
 void quantize_act_images(const float* x, int64_t n, uint8_t* q8_0_blocks, uint8_t* q8_K_blocks,
                          uint16_t* bf16, void* stream);
 
+// ===================== fused residual-add + RMSNorm + activation images (Shelf boundary_fast port) =====================
+//
+// Fuses `residual = a + b` (optional if `b == nullptr`), `norm = rmsnorm(residual, gamma, eps)`, and
+// activation quantization (`q8_0_blocks`, `q8_K_blocks`, `bf16`) in ONE Wave32-vectorized pass per row.
+// Any null output pointer (`residual_out`, `norm_out`, `q8_0_blocks`, `q8_K_blocks`, `bf16`) is skipped.
+// `n_cols` must be a multiple of 256 (when `q8_K_blocks != nullptr`) or 32 (otherwise).
+void residual_rms_norm_quantize_images(const float* a, const float* b, const float* gamma,
+                                       float* residual_out, float* norm_out,
+                                       uint8_t* q8_0_blocks, uint8_t* q8_K_blocks, uint16_t* bf16,
+                                       int64_t n_cols, int64_t n_rows, float eps, void* stream);
+
 // The inverse, for round-trip checks: each element becomes `q * d16`.
 void dequant_q8_0(const uint8_t* blocks, float* x, int64_t n, void* stream);
 // Same kernel, but no synchronization (even on the default stream) and no fatal launch handler.

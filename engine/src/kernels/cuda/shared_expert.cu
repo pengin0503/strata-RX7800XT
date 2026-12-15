@@ -294,8 +294,23 @@ bool fused_swiglu_q81_enabled() {
     return se_env_flag_enabled("STRATA_FUSED_SWIGLU_Q81", true);
 }
 
+bool se_shelf_moe_opt_enabled() {
+    static std::atomic<int> s_cache{-1};
+    int v = s_cache.load(std::memory_order_relaxed);
+    if (v >= 0) return v != 0;
+    const char* s = std::getenv("STRATA_SHELF_MOE_OPT");
+#if defined(__HIP_PLATFORM_AMD__) || defined(STRATA_USE_HIP)
+    v = (s == nullptr) ? 1 : (s[0] != '0' ? 1 : 0);
+#else
+    v = (s != nullptr && s[0] != '0') ? 1 : 0;
+#endif
+    s_cache.store(v, std::memory_order_relaxed);
+    return v != 0;
+}
+
 bool fused_native_gate_scale_enabled() {
-    return se_env_flag_enabled("STRATA_SE_FUSED_GATE_SCALE", false);
+    // Lane 14: default ON on gfx1101 under STRATA_SHELF_MOE_OPT; explicit STRATA_SE_FUSED_GATE_SCALE=0 still wins.
+    return se_env_flag_enabled("STRATA_SE_FUSED_GATE_SCALE", se_shelf_moe_opt_enabled());
 }
 
 void require_q8k_divisible(int64_t n_ff) {
@@ -477,14 +492,30 @@ void shared_expert(const uint8_t* x_q8_0, const uint8_t* x_q8k, const uint16_t* 
             native_quantize_q8_1(x_f32, native->q8_1, (int) n_embd, 1, stream);
             x_q8_1 = native->q8_1;
         }
-        if (native_gate)
-            native_mmvq(native->gate_type, native->gate_data, x_q8_1, gate, (int) n_embd, (int) n_ff, 1, stream);
-        else
-            gemv(gate_form, gate_codes, gate_scales, gate_off, x_q8_0, x_q8k, gate, n_embd, n_ff);
-        if (native_up)
-            native_mmvq(native->up_type, native->up_data, x_q8_1, up, (int) n_embd, (int) n_ff, 1, stream);
-        else
-            gemv(up_form, up_codes, up_scales, up_off, x_q8_0, x_q8k, up, n_embd, n_ff);
+        bool fused_gu = false;
+        if (native_gate && native_up && se_shelf_moe_opt_enabled()) {
+            if (native->gate_type == native->up_type &&
+                native_mmvq_pair(native->gate_type, native->gate_data, native->up_data, x_q8_1, gate, up,
+                                 (int) n_embd, (int) n_ff, 1, stream)) {
+                fused_gu = true;
+            } else {
+                const NativeMmvqProjection gu[] = {{native->gate_type, (int) n_ff, native->gate_data, gate},
+                                                   {native->up_type, (int) n_ff, native->up_data, up}};
+                if (native_mmvq_fused(gu, 2, x_q8_1, (int) n_embd, 1, stream) == 3) {
+                    fused_gu = true;
+                }
+            }
+        }
+        if (!fused_gu) {
+            if (native_gate)
+                native_mmvq(native->gate_type, native->gate_data, x_q8_1, gate, (int) n_embd, (int) n_ff, 1, stream);
+            else
+                gemv(gate_form, gate_codes, gate_scales, gate_off, x_q8_0, x_q8k, gate, n_embd, n_ff);
+            if (native_up)
+                native_mmvq(native->up_type, native->up_data, x_q8_1, up, (int) n_embd, (int) n_ff, 1, stream);
+            else
+                gemv(up_form, up_codes, up_scales, up_off, x_q8_0, x_q8k, up, n_embd, n_ff);
+        }
     };
 
 #if defined(STRATA_EXPERIMENTAL_SM60)
@@ -526,8 +557,15 @@ void shared_expert(const uint8_t* x_q8_0, const uint8_t* x_q8k, const uint16_t* 
     }
 
     if (use_native) {
-        bf16_gemv_fp32_mmvf(x_f32, gate_inp_bf16, g, n_embd, 1, stream);
-        launch_scale_rows<true>(out, g, (int) n_embd, 1, cs);
+        const bool can_fuse_gs = fused_native_gate_scale_enabled() && (n_embd & 7) == 0 &&
+                                 is_aligned16(x_f32) && is_aligned16(gate_inp_bf16) && is_aligned16(out);
+        if (can_fuse_gs) {
+            fused_native_gate_scale_vec4_kernel<<<1, kScalarGateThreads, 0, cs>>>(
+                x_f32, gate_inp_bf16, g, out, (int) n_embd);
+        } else {
+            bf16_gemv_fp32_mmvf(x_f32, gate_inp_bf16, g, n_embd, 1, stream);
+            launch_scale_rows<true>(out, g, (int) n_embd, 1, cs);
+        }
     } else {
         scalar_gate_kernel<<<1, kScalarGateThreads, 0, cs>>>(x_bf16, gate_inp_bf16, g, (int) n_embd);
         launch_scale_rows<false>(out, g, (int) n_embd, 1, cs);

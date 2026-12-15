@@ -50,8 +50,15 @@ static void clear_all_gfx11_vars() {
     unset_var("STRATA_RX7800XT_WASTE_CUT");
     for (const auto& sw : strata::core::kRx7800XtWasteCutSwitches) unset_var(sw.name);
     for (const char* k : {"STRATA_FUSE_DENSE_PROJ", "STRATA_Q8_WAVE", "STRATA_RDNA_Q6K_V2",
-                          "STRATA_RDNA_KQ_ALL", "STRATA_QSA_PATTN_W32", "STRATA_PF_HC_FUSE", "STRATA_SH_STREAM"})
+                          "STRATA_RDNA_KQ_ALL", "STRATA_QSA_PATTN_W32", "STRATA_PF_HC_FUSE",
+                          "STRATA_RDNA_GR_PREP", "STRATA_RDNA_GR_Q32", "STRATA_GDN_AB_FUSE",
+                          "STRATA_QSA_STREAM_SELECT", "STRATA_QSA_BOUND_PRUNE", "STRATA_SHELF_QSA_DENSE",
+                          "STRATA_SHELF_QSA_RADIX11", "STRATA_SHELF_QSA_HIER", "STRATA_QSA_CELL_LOOM",
+                          "STRATA_NATIVE_DENSE_SLAB", "STRATA_PROFILE_FILL_PIPELINE",
+                          "STRATA_SHELF_NGRAM", "STRATA_SHELF_PERIODIC",
+                          "STRATA_SH_STREAM", "STRATA_HIP_GRAPH_SHAPE_CACHE"})
         unset_var(k);
+    unset_var("STRATA_HIP_GRAPH");
     unset_var("STRATA_MOE_DECOUPLED_K1");
     unset_var("STRATA_LOOP_LAYER_K2");
     unset_var("STRATA_THINK_HARD_CAP");
@@ -107,7 +114,7 @@ int main() {
     // 1b. Swift/q4_lite gfx1101 extra fast paths: geometry/arch-gated and individually overridable
     {
         const auto sw = gfx11_swift_env("gfx1101", true, false, true);
-        CHECK(sw.size() == 7);
+        CHECK(sw.size() == 22);
         CHECK(has_kv(sw, "STRATA_FUSE_DENSE_PROJ", "1"));
         CHECK(has_kv(sw, "STRATA_Q8_WAVE", "1"));
         CHECK(has_kv(sw, "STRATA_RDNA_Q6K_V2", "1"));
@@ -115,9 +122,26 @@ int main() {
         CHECK(has_kv(sw, "STRATA_QSA_PATTN_W32", "1"));
         CHECK(has_kv(sw, "STRATA_PF_HC_FUSE", "1"));
         CHECK(has_kv(sw, "STRATA_RX7800XT_WASTE_CUT", "1"));
+        CHECK(has_kv(sw, "STRATA_RDNA_GR_PREP", "1"));
+        CHECK(has_kv(sw, "STRATA_RDNA_GR_Q32", "1"));
+        CHECK(has_kv(sw, "STRATA_GDN_AB_FUSE", "1"));
+        CHECK(has_kv(sw, "STRATA_QSA_STREAM_SELECT", "1"));
+        CHECK(has_kv(sw, "STRATA_QSA_BOUND_PRUNE", "1"));
+        CHECK(has_kv(sw, "STRATA_SHELF_QSA_DENSE", "1"));
+        CHECK(has_kv(sw, "STRATA_SHELF_QSA_RADIX11", "1"));
+        CHECK(has_kv(sw, "STRATA_SHELF_QSA_HIER", "1"));
+        CHECK(has_kv(sw, "STRATA_QSA_CELL_LOOM", "2"));
+        CHECK(has_kv(sw, "STRATA_NATIVE_DENSE_SLAB", "1"));
+        CHECK(has_kv(sw, "STRATA_PROFILE_FILL_PIPELINE", "1"));
+        CHECK(has_kv(sw, "STRATA_SHELF_NGRAM", "1"));
+        CHECK(has_kv(sw, "STRATA_SHELF_PERIODIC", "1"));
+        CHECK(!has_kv(sw, "STRATA_SH_STREAM", "1"));
+        CHECK(!has_kv(sw, "STRATA_HIP_GRAPH_SHAPE_CACHE", "1"));
+        CHECK(!has_kv(sw, "GPU_MAX_HW_QUEUES", "1"));
         const auto sw_lin = gfx11_swift_env("gfx1101", true, false, false);
-        CHECK(sw_lin.size() == 8);
+        CHECK(sw_lin.size() == 24);
         CHECK(has_kv(sw_lin, "STRATA_SH_STREAM", "1"));
+        CHECK(has_kv(sw_lin, "STRATA_HIP_GRAPH_SHAPE_CACHE", "1"));
         CHECK(gfx11_swift_env("gfx1101", false, false, false).empty());
         CHECK(gfx11_swift_env("gfx1100", true, false, false).empty());
         CHECK(gfx11_swift_env("gfx1101", true, true, false).empty());

@@ -1,6 +1,7 @@
 // src/kernels/cuda/elementwise.cu - P2.S5 + PR #19 W2-04: Wave32-tuned glue kernels.
 #include "strata/kernels/elementwise.hpp"
 #include "strata/kernels/mapped_copy_grid.hpp"
+#include "strata/common/rdna3_wave32_primitives.hpp"
 #include "strata/kernels/dp4a.hpp"
 
 #include "strata/kernels/bf16_bits.hpp"
@@ -107,6 +108,14 @@ inline void finish_launch(const char* what, void* stream) {
     }
 }
 
+inline bool shelf_norm_rope_enabled() noexcept {
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
+    return strata::common::detail::env_flag_tristate("STRATA_SHELF_NORM_ROPE") != 0;
+#else
+    return strata::common::detail::env_flag_tristate("STRATA_SHELF_NORM_ROPE") == 1;
+#endif
+}
+
 inline bool universal_fused_act_enabled() {
     const char* e = std::getenv("STRATA_UNIVERSAL_FUSED_ACT");
     if (!e || !e[0]) return false;
@@ -187,7 +196,7 @@ add_f4_kernel(float4* __restrict__ dst, const float4* __restrict__ src, int64_t 
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n4) {
         float4 d = dst[i];
-        const float4 s = src[i];
+        const float4 s = __ldg(src + i);
         d.x += s.x; d.y += s.y; d.z += s.z; d.w += s.w;
         dst[i] = d;
     }
@@ -214,6 +223,21 @@ to_half16_f4_kernel(const float4* __restrict__ x, uint2* __restrict__ y, int64_t
         const float4 v = x[i];
         y[i] = make_uint2((uint32_t) convert_half16<Bf16>(v.x) | ((uint32_t) convert_half16<Bf16>(v.y) << 16),
                           (uint32_t) convert_half16<Bf16>(v.z) | ((uint32_t) convert_half16<Bf16>(v.w) << 16));
+    }
+}
+
+// Shelf 128-bit store upgrade: 2x float4 loads -> 1x 128-bit uint4 store (8 half16 elements/thread).
+template <bool Bf16>
+__global__ void STRATA_EW_LAUNCH_BOUNDS(THREADS, 4)
+to_half16_f8_kernel(const float4* __restrict__ x, uint4* __restrict__ y, int64_t n8) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n8) {
+        const float4 v0 = x[i * 2];
+        const float4 v1 = x[i * 2 + 1];
+        y[i] = make_uint4((uint32_t) convert_half16<Bf16>(v0.x) | ((uint32_t) convert_half16<Bf16>(v0.y) << 16),
+                          (uint32_t) convert_half16<Bf16>(v0.z) | ((uint32_t) convert_half16<Bf16>(v0.w) << 16),
+                          (uint32_t) convert_half16<Bf16>(v1.x) | ((uint32_t) convert_half16<Bf16>(v1.y) << 16),
+                          (uint32_t) convert_half16<Bf16>(v1.z) | ((uint32_t) convert_half16<Bf16>(v1.w) << 16));
     }
 }
 
@@ -245,6 +269,43 @@ silu_f4_kernel(float4* __restrict__ x, int64_t n4) {
     if (i >= n4) return;
     const float4 v = x[i];
     x[i] = make_float4(silu_op<Fast>(v.x), silu_op<Fast>(v.y), silu_op<Fast>(v.z), silu_op<Fast>(v.w));
+}
+
+// Shelf port (`silu_scale.hip`): vectorized float4 silu(x * scale)
+template <bool Fast>
+__global__ void STRATA_EW_LAUNCH_BOUNDS(THREADS, Fast ? 4 : 2)
+silu_scale_f4_kernel(float4* __restrict__ x, int64_t n4, float scale) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n4) return;
+    const float4 v = x[i];
+    x[i] = make_float4(silu_op<Fast>(v.x * scale), silu_op<Fast>(v.y * scale),
+                       silu_op<Fast>(v.z * scale), silu_op<Fast>(v.w * scale));
+}
+
+template <bool Fast>
+__global__ void STRATA_EW_LAUNCH_BOUNDS(THREADS, Fast ? 4 : 2)
+silu_scale_kernel(float* __restrict__ x, int64_t n, float scale) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) x[i] = silu_op<Fast>(x[i] * scale);
+}
+
+// Shelf port (`elementwise.hip::shelf_swiglu_bf16`): vectorized float4 silu(gate) * up
+template <bool Fast>
+__global__ void STRATA_EW_LAUNCH_BOUNDS(THREADS, Fast ? 4 : 2)
+swiglu_f4_kernel(const float4* __restrict__ gate, const float4* __restrict__ up,
+                 float4* __restrict__ out, int64_t n4) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n4) return;
+    const float4 g = gate[i], u = __ldg(up + i);
+    out[i] = make_float4(silu_op<Fast>(g.x) * u.x, silu_op<Fast>(g.y) * u.y,
+                         silu_op<Fast>(g.z) * u.z, silu_op<Fast>(g.w) * u.w);
+}
+
+template <bool Fast>
+__global__ void STRATA_EW_LAUNCH_BOUNDS(THREADS, Fast ? 4 : 2)
+swiglu_kernel(const float* __restrict__ gate, const float* __restrict__ up, float* __restrict__ out, int64_t n) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) out[i] = silu_op<Fast>(gate[i]) * up[i];
 }
 
 __device__ __forceinline__ float rms_inv_from_acc(float acc, float cols_f, float eps, int lane) {
@@ -319,7 +380,8 @@ rms_norm_weighted_f4_kernel(float4* __restrict__ x, const float4* __restrict__ w
     float4* r = x + row * cols4;
     constexpr int kRegF4 = 4;
     float4 reg[kRegF4];
-    float acc = 0.0f;
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
     const bool cached = (cols4 <= (int64_t) (kRegF4 * kWarpSize));
     if (cached) {
 #pragma unroll
@@ -328,15 +390,21 @@ rms_norm_weighted_f4_kernel(float4* __restrict__ x, const float4* __restrict__ w
             const int64_t c = (int64_t) lane + (int64_t) k * kWarpSize;
             const float4 v = (c < cols4) ? r[c] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
             reg[k] = v;
-            acc += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+            acc0 = fmaf(v.x, v.x, acc0);
+            acc1 = fmaf(v.y, v.y, acc1);
+            acc0 = fmaf(v.z, v.z, acc0);
+            acc1 = fmaf(v.w, v.w, acc1);
         }
     } else {
         for (int64_t c = lane; c < cols4; c += kWarpSize) {
             const float4 v = r[c];
-            acc += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+            acc0 = fmaf(v.x, v.x, acc0);
+            acc1 = fmaf(v.y, v.y, acc1);
+            acc0 = fmaf(v.z, v.z, acc0);
+            acc1 = fmaf(v.w, v.w, acc1);
         }
     }
-    const float inv = rms_inv_from_acc(acc, (float) (cols4 << 2), eps, lane);
+    const float inv = rms_inv_from_acc(acc0 + acc1, (float) (cols4 << 2), eps, lane);
     if (cached) {
 #pragma unroll
         for (int k = 0; k < kRegF4; ++k) {
@@ -347,6 +415,71 @@ rms_norm_weighted_f4_kernel(float4* __restrict__ x, const float4* __restrict__ w
     } else {
         for (int64_t c = lane; c < cols4; c += kWarpSize) r[c] = rms_scale_f4(r[c], w, c, inv);
     }
+}
+
+// Shelf port (`l2_normalize.hip` + `gdn_prepare_device.h`): Wave32 zero-LDS float4 L2 normalization.
+__global__ void STRATA_EW_LAUNCH_BOUNDS(128, 4)
+l2_norm_f4_wave32_kernel(float4* __restrict__ x, int64_t rows, int64_t cols4, float eps) {
+    const int lane = (int) (threadIdx.x & (kWarpSize - 1));
+    const int64_t row = ((int64_t) blockIdx.x * (blockDim.x >> 5)) + (threadIdx.x >> 5);
+    if (row >= rows) return;
+    float4* r = x + row * cols4;
+    constexpr int kRegF4 = 4;  // caches up to 512 floats/row in registers (covers GDN head_dim 128/256)
+    float4 reg[kRegF4];
+    float acc0 = 0.0f, acc1 = 0.0f;
+    const bool cached = (cols4 <= (int64_t) (kRegF4 * kWarpSize));
+    if (cached) {
+#pragma unroll
+        for (int k = 0; k < kRegF4; ++k) {
+            if ((int64_t) k * kWarpSize >= cols4) break;
+            const int64_t c = (int64_t) lane + (int64_t) k * kWarpSize;
+            const float4 v = (c < cols4) ? r[c] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            reg[k] = v;
+            acc0 = fmaf(v.x, v.x, acc0); acc1 = fmaf(v.y, v.y, acc1);
+            acc0 = fmaf(v.z, v.z, acc0); acc1 = fmaf(v.w, v.w, acc1);
+        }
+    } else {
+        for (int64_t c = lane; c < cols4; c += kWarpSize) {
+            const float4 v = r[c];
+            acc0 = fmaf(v.x, v.x, acc0); acc1 = fmaf(v.y, v.y, acc1);
+            acc0 = fmaf(v.z, v.z, acc0); acc1 = fmaf(v.w, v.w, acc1);
+        }
+    }
+    const float sum = wave32_sum(acc0 + acc1);
+    const float denom = sum + (eps > 0.0f ? eps : 0.0f);
+    const float inv = (denom > 0.0f && isfinite(denom)) ? rsqrtf(denom) : 0.0f;
+    if (cached) {
+#pragma unroll
+        for (int k = 0; k < kRegF4; ++k) {
+            if ((int64_t) k * kWarpSize >= cols4) break;
+            const int64_t c = (int64_t) lane + (int64_t) k * kWarpSize;
+            if (c < cols4) {
+                const float4 v = reg[k];
+                r[c] = make_float4(v.x * inv, v.y * inv, v.z * inv, v.w * inv);
+            }
+        }
+    } else {
+        for (int64_t c = lane; c < cols4; c += kWarpSize) {
+            const float4 v = r[c];
+            r[c] = make_float4(v.x * inv, v.y * inv, v.z * inv, v.w * inv);
+        }
+    }
+}
+
+__global__ void STRATA_EW_LAUNCH_BOUNDS(128, 4)
+l2_norm_wave32_kernel(float* __restrict__ x, int64_t rows, int64_t cols, float eps) {
+    const int lane = (int) (threadIdx.x & (kWarpSize - 1));
+    const int64_t row = ((int64_t) blockIdx.x * (blockDim.x >> 5)) + (threadIdx.x >> 5);
+    if (row >= rows) return;
+    float* r = x + row * cols;
+    float acc = 0.0f;
+    for (int64_t c = lane; c < cols; c += kWarpSize) {
+        const float v = r[c];
+        acc = fmaf(v, v, acc);
+    }
+    const float denom = wave32_sum(acc) + (eps > 0.0f ? eps : 0.0f);
+    const float inv = (denom > 0.0f && isfinite(denom)) ? rsqrtf(denom) : 0.0f;
+    for (int64_t c = lane; c < cols; c += kWarpSize) r[c] *= inv;
 }
 
 __global__ void STRATA_EW_LAUNCH_BOUNDS(128, 4)
@@ -495,7 +628,11 @@ copy_from_mapped_multi_kernel(MappedCopies a, MappedGrid grid) {
 template <bool Bf16>
 void f32_to_half16_bulk_impl(const char* what, const float* x, uint16_t* y, int64_t n, void* stream) {
     if (n <= 0) return;
-    if ((n & 3) == 0 && ((uintptr_t) x & 15u) == 0u && ((uintptr_t) y & 7u) == 0u) {
+    if (shelf_norm_rope_enabled() && (n & 7) == 0 &&
+        ((uintptr_t) x & 15u) == 0u && ((uintptr_t) y & 15u) == 0u) {
+        const int64_t n8 = n >> 3;
+        to_half16_f8_kernel<Bf16><<<grid_for(n8), THREADS, 0, (cudaStream_t) stream>>>((const float4*) x, (uint4*) y, n8);
+    } else if ((n & 3) == 0 && ((uintptr_t) x & 15u) == 0u && ((uintptr_t) y & 7u) == 0u) {
         const int64_t n4 = n >> 2;
         to_half16_f4_kernel<Bf16><<<grid_for(n4), THREADS, 0, (cudaStream_t) stream>>>((const float4*) x, (uint2*) y, n4);
     } else {
@@ -561,7 +698,7 @@ void f32_to_bf16_bulk(const float* x, uint16_t* y, int64_t n, void* stream) {
 
 void silu_inplace(float* x, int64_t n, void* stream) {
     if (n <= 0) return;
-    const bool fast_act = universal_fused_act_enabled();
+    const bool fast_act = shelf_norm_rope_enabled() || universal_fused_act_enabled();
     if (is_aligned_f4(x, x, n)) {
         const int64_t n4 = n >> 2;
         if (fast_act) silu_f4_kernel<true><<<grid_for(n4), THREADS, 0, (cudaStream_t) stream>>>((float4*) x, n4);
@@ -571,6 +708,48 @@ void silu_inplace(float* x, int64_t n, void* stream) {
         else silu_kernel<false><<<grid_for(n), THREADS, 0, (cudaStream_t) stream>>>(x, n);
     }
     finish_launch("silu_inplace", stream);
+}
+
+void silu_scale_inplace(float* x, int64_t n, float scale, void* stream) {
+    if (n <= 0) return;
+    const bool fast_act = shelf_norm_rope_enabled() || universal_fused_act_enabled();
+    if (is_aligned_f4(x, x, n)) {
+        const int64_t n4 = n >> 2;
+        if (fast_act) silu_scale_f4_kernel<true><<<grid_for(n4), THREADS, 0, (cudaStream_t) stream>>>((float4*) x, n4, scale);
+        else silu_scale_f4_kernel<false><<<grid_for(n4), THREADS, 0, (cudaStream_t) stream>>>((float4*) x, n4, scale);
+    } else {
+        if (fast_act) silu_scale_kernel<true><<<grid_for(n), THREADS, 0, (cudaStream_t) stream>>>(x, n, scale);
+        else silu_scale_kernel<false><<<grid_for(n), THREADS, 0, (cudaStream_t) stream>>>(x, n, scale);
+    }
+    finish_launch("silu_scale_inplace", stream);
+}
+
+void swiglu_f32(const float* gate, const float* up, float* out, int64_t n, void* stream) {
+    if (n <= 0) return;
+    const bool fast_act = shelf_norm_rope_enabled() || universal_fused_act_enabled();
+    if (is_aligned_f4(gate, up, n) && ((uintptr_t) out & 15u) == 0u) {
+        const int64_t n4 = n >> 2;
+        if (fast_act) swiglu_f4_kernel<true><<<grid_for(n4), THREADS, 0, (cudaStream_t) stream>>>((const float4*) gate, (const float4*) up, (float4*) out, n4);
+        else swiglu_f4_kernel<false><<<grid_for(n4), THREADS, 0, (cudaStream_t) stream>>>((const float4*) gate, (const float4*) up, (float4*) out, n4);
+    } else {
+        if (fast_act) swiglu_kernel<true><<<grid_for(n), THREADS, 0, (cudaStream_t) stream>>>(gate, up, out, n);
+        else swiglu_kernel<false><<<grid_for(n), THREADS, 0, (cudaStream_t) stream>>>(gate, up, out, n);
+    }
+    finish_launch("swiglu_f32", stream);
+}
+
+void l2_norm_inplace(float* x, int64_t rows, int64_t cols, float eps, void* stream) {
+    if (rows <= 0 || cols <= 0) return;
+    constexpr unsigned warps_per_block = 4;
+    const unsigned grid = (unsigned) ((rows + warps_per_block - 1) / warps_per_block);
+    if (is_aligned_f4(x, x, cols)) {
+        l2_norm_f4_wave32_kernel<<<grid, warps_per_block * kWarpSize, 0, (cudaStream_t) stream>>>(
+            (float4*) x, rows, cols >> 2, eps);
+    } else {
+        l2_norm_wave32_kernel<<<grid, warps_per_block * kWarpSize, 0, (cudaStream_t) stream>>>(
+            x, rows, cols, eps);
+    }
+    finish_launch("l2_norm_inplace", stream);
 }
 
 void doorbell_wait(const uint32_t* d_flag, const uint32_t* d_seq, void* stream) {
@@ -714,7 +893,9 @@ void rms_norm_weighted(float* x, const float* w, int64_t rows, int64_t cols, flo
     if (rows <= 0 || cols <= 0) return;
     constexpr unsigned warps_per_block = 4;
     const unsigned grid = (unsigned) ((rows + warps_per_block - 1) / warps_per_block);
-    if (cols > 256 && universal_fused_act_enabled() && is_aligned_f4(x, w ? w : x, cols)) {
+    const bool use_f4 = (shelf_norm_rope_enabled() || (cols > 256 && universal_fused_act_enabled())) &&
+                        is_aligned_f4(x, w ? w : x, cols);
+    if (use_f4) {
         rms_norm_weighted_f4_kernel<<<grid, warps_per_block * kWarpSize, 0, (cudaStream_t) stream>>>(
             (float4*) x, (const float4*) w, rows, cols >> 2, eps);
     } else {

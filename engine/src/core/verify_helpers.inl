@@ -180,11 +180,16 @@ inline int64_t select_long_at() {
     return at;
 #endif
 }
+// STRATA_VERIFY_DENSE_QSA=0 disables the dense identity QSA verify graph variant (default on).
+inline bool verify_dense_qsa_on() {
+    const int forced = env_opt_bool("STRATA_VERIFY_DENSE_QSA");
+    return forced != 0;
+}
 // QSA select variant for a single-slot window with contiguous positions: 2 when every visible cell is below the
-// selection width (the identity path needs no indexer query or block scores), 1 for the long-context select,
-// else 0. `cap` is qsa_selection_width(kTopkMaxCells, shapes).
+// selection width (the identity path needs no indexer query, block scores, or selector pass), 1 for the
+// long-context select, else 0. `cap` is qsa_selection_width(kTopkMaxCells, shapes).
 inline int verify_select_variant(int64_t pos0, int T, int64_t cap) {
-    if (cap > 0 && pos0 + T <= cap) return 2;
+    if (verify_dense_qsa_on() && cap > 0 && pos0 + T <= cap) return 2;
     return (select_long_on() && pos0 + T >= select_long_at()) ? 1 : 0;
 }
 // STRATA_QFUSE_HC: hyper-connection read writes consumer q8_1 image (opt-in or via STRATA_DECODE_MEGA_FUSE on gfx1101; gfx12 default).

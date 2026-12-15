@@ -53,6 +53,11 @@ struct State {
     bool taken = false;
     uint64_t arena_pinned = 0;    // what the arena registered (for the hint)
     int hard_retries = 0;
+    // R08: short-lived uncommitted pin/tmpfs claims (bytes reserved before OS/cgroup reflects them).
+    // Committed allocations and already-held soft/hard reserves are NOT kept here (no double-counting).
+    uint64_t in_flight_claimed = 0;
+    uint64_t in_flight_peak = 0;
+    uint64_t claim_rejections = 0;
     State() {
         if (const char* e = std::getenv("STRATA_TEST_PIN_BUDGET_MIB"); e != nullptr && *e != '\0')
             sim_budget = (uint64_t) std::strtoull(e, nullptr, 10) << 20;
@@ -271,6 +276,86 @@ inline cudaError_t host_alloc_guarded(void** p, size_t bytes, unsigned flags) {
         return e2;
     }
 }
+
+/// R08: bytes currently claimed in-flight by uncommitted pin/tmpfs allocations.
+inline uint64_t pin_in_flight_claimed_bytes() {
+    auto& s = pin_detail::st();
+    std::lock_guard<std::mutex> g(s.mu);
+    return s.in_flight_claimed;
+}
+inline uint64_t pin_in_flight_peak_bytes() {
+    auto& s = pin_detail::st();
+    std::lock_guard<std::mutex> g(s.mu);
+    return s.in_flight_peak;
+}
+inline uint64_t pin_claim_rejection_count() {
+    auto& s = pin_detail::st();
+    std::lock_guard<std::mutex> g(s.mu);
+    return s.claim_rejections;
+}
+/// Subtract uncommitted in-flight claims from a raw OS/cgroup available-bytes reading (~0 = unknown).
+inline uint64_t pin_effective_room(uint64_t raw_available_bytes) {
+    if (raw_available_bytes == ~uint64_t{0}) return raw_available_bytes;
+    const uint64_t claimed = pin_in_flight_claimed_bytes();
+    return raw_available_bytes > claimed ? raw_available_bytes - claimed : 0;
+}
+/// Atomically reserve `bytes` against `raw_available_bytes` while keeping `floor_bytes` free.
+/// Returns false (and charges 0) if the claim would breach the ceiling; never falls back to swap/SSD.
+inline bool pin_claim_try_acquire(uint64_t bytes, uint64_t raw_available_bytes, uint64_t floor_bytes) {
+    if (bytes == 0) return true;
+    auto& s = pin_detail::st();
+    std::lock_guard<std::mutex> g(s.mu);
+    if (raw_available_bytes != ~uint64_t{0}) {
+        const uint64_t eff = raw_available_bytes > s.in_flight_claimed ? raw_available_bytes - s.in_flight_claimed : 0;
+        if (eff < floor_bytes || bytes > eff - floor_bytes) {
+            ++s.claim_rejections;
+            return false;
+        }
+    }
+    s.in_flight_claimed = (bytes > UINT64_MAX - s.in_flight_claimed) ? UINT64_MAX : (s.in_flight_claimed + bytes);
+    if (s.in_flight_claimed > s.in_flight_peak) s.in_flight_peak = s.in_flight_claimed;
+    return true;
+}
+/// Release a previously acquired uncommitted claim (call immediately after commit or rollback).
+inline void pin_claim_release(uint64_t bytes) {
+    if (bytes == 0) return;
+    auto& s = pin_detail::st();
+    std::lock_guard<std::mutex> g(s.mu);
+    s.in_flight_claimed = s.in_flight_claimed > bytes ? s.in_flight_claimed - bytes : 0;
+}
+/// RAII guard for a short-lived uncommitted pin/tmpfs claim.
+class PinClaimScope {
+public:
+    PinClaimScope() = default;
+    PinClaimScope(const PinClaimScope&) = delete;
+    PinClaimScope& operator=(const PinClaimScope&) = delete;
+    PinClaimScope(PinClaimScope&& o) noexcept : bytes_(o.bytes_) { o.bytes_ = 0; }
+    PinClaimScope& operator=(PinClaimScope&& o) noexcept {
+        if (this != &o) {
+            release();
+            bytes_ = o.bytes_;
+            o.bytes_ = 0;
+        }
+        return *this;
+    }
+    ~PinClaimScope() { release(); }
+    bool try_acquire(uint64_t bytes, uint64_t raw_available_bytes, uint64_t floor_bytes) {
+        release();
+        if (!pin_claim_try_acquire(bytes, raw_available_bytes, floor_bytes)) return false;
+        bytes_ = bytes;
+        return true;
+    }
+    void release() {
+        if (bytes_ > 0) {
+            pin_claim_release(bytes_);
+            bytes_ = 0;
+        }
+    }
+    bool active() const noexcept { return bytes_ > 0; }
+    uint64_t bytes() const noexcept { return bytes_; }
+private:
+    uint64_t bytes_ = 0;
+};
 
 /// The sentence every hard failure ends with, so the app can recognise it in the log.
 inline std::string pin_exhausted_hint() {

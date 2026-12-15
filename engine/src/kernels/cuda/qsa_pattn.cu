@@ -99,7 +99,7 @@ __device__ __forceinline__ long long cell_row(const QsaAttnPools& p, const int32
                                               int n_here, int n_kv_heads, int kvh, int page_size) {
     long long r = -1;
     if (t < n_here) {
-        const int cell = __ldg(ids + c0 + t);
+        const int cell = ids ? __ldg(ids + c0 + t) : (c0 + t);
         if (cell >= 0) {
             const long long page = (long long) __ldg(p.page_table + cell / page_size);
             if (page >= 0) r = (page * n_kv_heads + kvh) * page_size + (cell % page_size);
@@ -259,7 +259,7 @@ __global__ void __launch_bounds__(THREADS, 2) ps_score_x_kernel(const float* __r
                                                                 int page_size, float scale, float* __restrict__ blocks,
                                                                 int n_chunks, int cap) {
     q += (size_t) blockIdx.z * (size_t) (n_kv_heads * G) * HD;
-    ids += (size_t) blockIdx.z * (size_t) cap;
+    if (ids) ids += (size_t) blockIdx.z * (size_t) cap;
     step += (size_t) blockIdx.z * kStepCount;
     const int chunk = blockIdx.x, kvh = blockIdx.y;
     float* const blk = blocks + (((size_t) blockIdx.z * n_kv_heads + kvh) * n_chunks + chunk) * PS_BLK;
@@ -478,7 +478,7 @@ bool qsa_pattn_batch_any_arch(const float* q, const QsaAttnPools& pools, const i
                               int64_t n_q, void* stream) {
     if constexpr (!kPattnSupportedG) return false;
     if (n_q <= 0) return true;
-    if (s.head_dim != HD || s.n_head != (int64_t) G * s.n_head_kv || cap <= 0 || !scratch || !ids || !steps ||
+    if (s.head_dim != HD || s.n_head != (int64_t) G * s.n_head_kv || cap <= 0 || !scratch || !steps ||
         !pools.page_table || pools.k_q == nullptr || pools.v_q == nullptr || pools.k_q4 != nullptr ||
         pools.v_q4 != nullptr || !pools.k_scale || !pools.v_scale)
         return false;
@@ -499,7 +499,7 @@ bool qsa_pattn_batch_any_arch(const float* q, const QsaAttnPools& pools, const i
         const dim3 g1((unsigned) n_chunks, (unsigned) s.n_head_kv, (unsigned) nb);
         const dim3 g2((unsigned) s.n_head_kv, (unsigned) nb);
         const float* qb = q + (size_t) t0 * s.n_head * HD;
-        const int32_t* ib = ids + (size_t) t0 * cap;
+        const int32_t* ib = ids ? (ids + (size_t) t0 * cap) : nullptr;
         const int32_t* sb = steps + (size_t) t0 * kStepCount;
         if (w32_butterfly) {
             ps_score_x_kernel<1, true><<<g1, THREADS, 0, st>>>(qb, pools, ib, sb, (int) s.n_head_kv, (int) s.page_size, scale,

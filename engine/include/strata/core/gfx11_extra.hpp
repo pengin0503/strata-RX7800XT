@@ -141,6 +141,9 @@ inline std::vector<std::pair<std::string, std::string>> gfx11_discrete_wmma_env(
 /// Additional fast paths for the Swift/Qwen4 q4_lite geometry on gfx1101. These are the measured prompt/decode
 /// switches from the RX 7800 XT campaign that are not part of the generic discrete-RDNA3 table: fused HC prefill,
 /// fused same-input dense projections, RDNA3 K/Q6/Q8 decode GEMVs, and the G=8 QSA prefill attention butterfly.
+/// Wave 1 + Wave 2 consolidation adds bit-exact/KLD-safe H01/H02 HC prep+Q32, H08 GDN alpha/beta fusion, 3-K01/3-K02
+/// QSA streaming/bound-prune, Shelf QSA dense/radix11/hier/two-stage, CellLoom v2, Q01/R01 slab+pipeline, lossless Shelf
+/// n-gram/periodic drafters, MoE/GDN/KV/PLE/Norm/Sampler RDNA3 ports, and Linux-only multi-shape HIP Graph caching.
 /// `STRATA_GFX1101_SWIFT_DEFAULTS=0`, STRATA_GFX11_WMMA_DEFAULTS=0, or STRATA_GFX11_DEFAULTS=0 turns the whole set off;
 /// NAME=0 turns one off.
 inline bool gfx11_swift_defaults_disabled(bool defaults026) noexcept {
@@ -163,8 +166,27 @@ inline std::vector<std::pair<std::string, std::string>> gfx11_swift_env(
         {"STRATA_QSA_PATTN_W32", "1"},
         {"STRATA_PF_HC_FUSE", "1"},
         {"STRATA_RX7800XT_WASTE_CUT", "1"},
+        {"STRATA_SHELF_MOE_OPT", "1"},
+        // Wave 1 + Wave 2 consolidated safe & high-impact gfx1101 Swift switches (all overridable via NAME=0)
+        {"STRATA_RDNA_GR_PREP", "1"},
+        {"STRATA_RDNA_GR_Q32", "1"},
+        {"STRATA_GDN_AB_FUSE", "1"},
+        {"STRATA_QSA_STREAM_SELECT", "1"},
+        {"STRATA_QSA_BOUND_PRUNE", "1"},
+        {"STRATA_SHELF_QSA_DENSE", "1"},
+        {"STRATA_SHELF_QSA_RADIX11", "1"},
+        {"STRATA_SHELF_QSA_HIER", "1"},
+        {"STRATA_SHELF_QSA_TWO_STAGE", "1"},
+        {"STRATA_QSA_CELL_LOOM", "2"},
+        {"STRATA_NATIVE_DENSE_SLAB", "1"},
+        {"STRATA_PROFILE_FILL_PIPELINE", "1"},
+        {"STRATA_SHELF_NGRAM", "1"},
+        {"STRATA_SHELF_PERIODIC", "1"},
     };
-    if (!windows) t.emplace_back("STRATA_SH_STREAM", "1");
+    if (!windows) {
+        t.emplace_back("STRATA_SH_STREAM", "1");
+        t.emplace_back("STRATA_HIP_GRAPH_SHAPE_CACHE", "1");
+    }
     return t;
 }
 

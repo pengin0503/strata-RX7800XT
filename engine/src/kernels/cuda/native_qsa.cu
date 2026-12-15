@@ -17,10 +17,12 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <limits>
 #include <stdexcept>
 #include <string>
 
+#include "strata/core/hip_wave32_primitives.cuh"
 #include "native_qsa_gate.cuh"
 
 namespace strata::kernels {
@@ -88,6 +90,100 @@ __global__ void norm_kernel(const float* input, const float* __restrict__ gamma,
         output[col] = scale * input[col] * gamma[col];
 }
 
+// Lane 16 (Shelf Wave32 RMSNorm + vectorized gate port to RDNA3 gfx1101): default ON on HIP, opt-out via STRATA_SHELF_KV_FUSE=0.
+bool shelf_kv_fuse_enabled() noexcept {
+#if defined(__HIP_PLATFORM_AMD__)
+    static std::atomic<int> cached{-1};
+    int v = cached.load(std::memory_order_acquire);
+    if (v < 0) {
+        const char* e = std::getenv("STRATA_SHELF_KV_FUSE");
+        if (e == nullptr || e[0] == '\0') {
+            v = 1;
+        } else {
+            char* end = nullptr;
+            const long parsed = std::strtol(e, &end, 10);
+            v = (end != e && parsed == 0) ? 0 : 1;
+        }
+        cached.store(v, std::memory_order_release);
+    }
+    return v != 0;
+#else
+    return false;
+#endif
+}
+
+// Shelf qsa_decode_prep_kernel Wave32 single-wave RMSNorm: 32 threads x VecPerLane float4s (128 or 256 cols).
+// Zero LDS, zero barriers, zero second global read of `input`, 128-bit coalesced global_load_b128 / store_b128.
+template <int VecPerLane, bool Grouped>
+STRATA_QSA_LAUNCH_BOUNDS(32, 8)
+__global__ void norm_kernel_w32_vec4(const float* input, const float* __restrict__ gamma, float* output,
+                                     int n_cols, int groups, float epsilon) {
+    const int lane = (int) threadIdx.x;
+    const std::size_t cols4 = std::size_t(n_cols) >> 2;
+    const std::size_t row_off4 = std::size_t(blockIdx.x) * cols4;
+    const float4* in4 = reinterpret_cast<const float4*>(input) + row_off4;
+    float4* out4 = reinterpret_cast<float4*>(output) + row_off4;
+    const float4* g4 = reinterpret_cast<const float4*>(gamma) +
+                       (Grouped ? (std::size_t(blockIdx.x % unsigned(groups)) * cols4) : 0u);
+    float4 x[VecPerLane];
+    float partial = 0.0f;
+#pragma unroll
+    for (int k = 0; k < VecPerLane; ++k) {
+        const float4 v = __ldg(in4 + k * 32 + lane);
+        x[k] = v;
+        const float s0 = __fmaf_rn(v.z, v.z, v.x * v.x);
+        const float s1 = __fmaf_rn(v.w, v.w, v.y * v.y);
+        partial += (s0 + s1);
+    }
+    partial = warp_sum(partial);
+    const float denom = (isfinite(partial) && partial >= 0.0f) ? (partial / n_cols + epsilon) : epsilon;
+    const float scale = denom > 0.0f ? rsqrtf(denom) : 0.0f;
+#pragma unroll
+    for (int k = 0; k < VecPerLane; ++k) {
+        const float4 gw = __ldg(g4 + k * 32 + lane);
+        const float4 v = x[k];
+        out4[k * 32 + lane] = make_float4(scale * v.x * gw.x, scale * v.y * gw.y,
+                                          scale * v.z * gw.z, scale * v.w * gw.w);
+    }
+}
+
+// Vectorized float4 RMSNorm for wide rows (n_cols >= 512, n_cols % 4 == 0) using STRATA_HIP_LDS_BARRIER().
+template <int BlockSize, bool Grouped>
+STRATA_QSA_LAUNCH_BOUNDS(BlockSize, BlockSize <= 256 ? 2 : 1)
+__global__ void norm_kernel_vec4(const float* input, const float* __restrict__ gamma, float* output,
+                                 int n_cols, int groups, float epsilon) {
+    const int tid = (int) threadIdx.x;
+    const std::size_t cols4 = std::size_t(n_cols) >> 2;
+    const std::size_t row_off4 = std::size_t(blockIdx.x) * cols4;
+    const float4* in4 = reinterpret_cast<const float4*>(input) + row_off4;
+    float4* out4 = reinterpret_cast<float4*>(output) + row_off4;
+    const float4* g4 = reinterpret_cast<const float4*>(gamma) +
+                       (Grouped ? (std::size_t(blockIdx.x % unsigned(groups)) * cols4) : 0u);
+    float partial = 0.0f;
+    for (std::size_t c = std::size_t(tid); c < cols4; c += BlockSize) {
+        const float4 v = __ldg(in4 + c);
+        const float s0 = __fmaf_rn(v.z, v.z, v.x * v.x);
+        const float s1 = __fmaf_rn(v.w, v.w, v.y * v.y);
+        partial += (s0 + s1);
+    }
+    __shared__ __align__(16) float sums[32];
+    partial = warp_sum(partial);
+    if constexpr (BlockSize > 32) {
+        const int lane = tid & 31;
+        if (lane == 0) sums[tid >> 5] = partial;
+        STRATA_HIP_LDS_BARRIER();
+        partial = warp_sum(lane < (BlockSize / 32) ? sums[lane] : 0.0f);
+    }
+    const float denom = (isfinite(partial) && partial >= 0.0f) ? (partial / n_cols + epsilon) : epsilon;
+    const float scale = denom > 0.0f ? rsqrtf(denom) : 0.0f;
+    for (std::size_t c = std::size_t(tid); c < cols4; c += BlockSize) {
+        const float4 v = __ldg(in4 + c);
+        const float4 gw = __ldg(g4 + c);
+        out4[c] = make_float4(scale * v.x * gw.x, scale * v.y * gw.y,
+                              scale * v.z * gw.z, scale * v.w * gw.w);
+    }
+}
+
 STRATA_QSA_LAUNCH_BOUNDS(256, 2)
 __global__ void gate(const float* attn, const float* __restrict__ q_full, float* output,
                      int n_head, int head_dim) {
@@ -97,6 +193,23 @@ __global__ void gate(const float* attn, const float* __restrict__ q_full, float*
     const std::size_t head = i / dim, channel = i % dim;
     const float raw = q_full[head * 2 * dim + dim + channel];
     output[i] = qsa_gate_value(attn[i], raw);
+}
+
+// Vectorized 128-bit float4 gate apply (bit-exact Delta-KLD = 0.0, 4x fewer memory transactions).
+STRATA_QSA_LAUNCH_BOUNDS(256, 2)
+__global__ void gate_vec4(const float* attn, const float* __restrict__ q_full, float* output,
+                          int n_head, int head_dim) {
+    const std::size_t dim4 = std::size_t(head_dim) >> 2;
+    const std::size_t total4 = std::size_t(n_head) * dim4;
+    const std::size_t idx = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= total4) return;
+    const std::size_t head = idx / dim4;
+    const std::size_t ch4 = idx - head * dim4;
+    const float4 a = __ldg(reinterpret_cast<const float4*>(attn) + idx);
+    const float4 g = __ldg(reinterpret_cast<const float4*>(q_full) + (head * 2 * dim4 + dim4 + ch4));
+    reinterpret_cast<float4*>(output)[idx] = make_float4(
+        qsa_gate_value(a.x, g.x), qsa_gate_value(a.y, g.y),
+        qsa_gate_value(a.z, g.z), qsa_gate_value(a.w, g.w));
 }
 
 std::size_t elements(int cols, int rows) {
@@ -136,6 +249,26 @@ void launch_norm(const float* input, const float* gamma, float* output,
     const std::size_t gamma_bytes = std::size_t(n_cols) * (Grouped ? std::size_t(groups) : std::size_t(1)) * 4;
     buffers(input, count * 4, gamma, gamma_bytes, output, stream);
     const auto st = static_cast<cudaStream_t>(stream);
+    const bool align16 =
+        (((reinterpret_cast<std::uintptr_t>(input) | reinterpret_cast<std::uintptr_t>(gamma) |
+           reinterpret_cast<std::uintptr_t>(output)) & 15u) == 0u);
+    if (shelf_kv_fuse_enabled() && align16 && (n_cols & 3) == 0) {
+        if (n_cols == 128) {
+            norm_kernel_w32_vec4<1, Grouped><<<unsigned(n_rows), 32, 0, st>>>(input, gamma, output, n_cols, groups, epsilon);
+            check_launch();
+            return;
+        }
+        if (n_cols == 256) {
+            norm_kernel_w32_vec4<2, Grouped><<<unsigned(n_rows), 32, 0, st>>>(input, gamma, output, n_cols, groups, epsilon);
+            check_launch();
+            return;
+        }
+        if (n_cols >= 512) {
+            norm_kernel_vec4<256, Grouped><<<unsigned(n_rows), 256, 0, st>>>(input, gamma, output, n_cols, groups, epsilon);
+            check_launch();
+            return;
+        }
+    }
     if (n_cols < 1024)
         norm_kernel<256, Grouped><<<unsigned(n_rows), 256, 0, st>>>(input, gamma, output, n_cols, groups, epsilon);
     else
@@ -159,6 +292,15 @@ void native_qsa_gate_apply(const float* attn, const float* q_full, float* output
                            int n_head, int head_dim, void* stream) {
     const auto count = elements(head_dim, n_head);
     buffers(attn, count * 4, q_full, count * 8, output, stream);
+    const bool align16 =
+        (((reinterpret_cast<std::uintptr_t>(attn) | reinterpret_cast<std::uintptr_t>(q_full) |
+           reinterpret_cast<std::uintptr_t>(output)) & 15u) == 0u);
+    if (shelf_kv_fuse_enabled() && align16 && (head_dim & 3) == 0) {
+        const std::size_t total4 = count >> 2;
+        gate_vec4<<<unsigned((total4 + 255) / 256), 256, 0, static_cast<cudaStream_t>(stream)>>>(attn, q_full, output, n_head, head_dim);
+        check_launch();
+        return;
+    }
     gate<<<unsigned((count + 255) / 256), 256, 0, static_cast<cudaStream_t>(stream)>>>(attn, q_full, output, n_head, head_dim);
     check_launch();
 }

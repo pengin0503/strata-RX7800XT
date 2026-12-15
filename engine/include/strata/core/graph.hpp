@@ -47,23 +47,30 @@ public:
     /// Replay.  Does not synchronise.
     bool launch(void* stream, std::string& err) const;
 
+    /// Tight fire-and-forget replay: launches the graph without recording `done_`.
+    bool launch_async(void* stream, std::string& err) const;
+
     /// Poll `done_` until it completes or `timeout_ms` elapses.
     bool wait_ms(int timeout_ms) const;
 
     size_t nodes() const { return nodes_; }
     bool valid() const { return exec_ != nullptr; }
+    bool in_flight() const noexcept { return in_flight_; }
 
 private:
     friend class GraphRegistry;
     bool begin_unchecked(void* stream, std::string& err);
     bool end_unchecked(void* stream, std::string& err);
     bool launch_unchecked(void* stream, std::string& err) const;
+    bool launch_async_unchecked(void* stream, std::string& err) const;
+    void clear_in_flight() const noexcept { in_flight_ = false; }
     void reset();
 
     cudaGraph_t graph_ = nullptr;
     cudaGraphExec_t exec_ = nullptr;
     cudaEvent_t done_ = nullptr;
     size_t nodes_ = 0;
+    mutable bool in_flight_ = false;
 };
 
 /// Capture-once, replay-many, bounded multi-shape LRU registry.
@@ -98,6 +105,9 @@ public:
     /// Launch and wait, in that order, the two things the host loop does per layer.
     bool launch(LayerType type, int n_tokens, int timeout_ms, std::string& err) const;
     bool launch_shape(const ShapeGraphKey& key, int timeout_ms, std::string& err) const;
+    /// Tight async replay for pipelined decode/verify streams (no per-launch event record or wait).
+    /// `sync_before_destroy()` automatically synchronizes the stream before eviction or teardown.
+    bool launch_shape_async(const ShapeGraphKey& key, std::string& err) const;
 
     /// Safe invalidation hooks (residency generation, KV-grow, pointer changes, LoRA switch).
     void invalidate_all();
@@ -135,7 +145,12 @@ private:
 
     const CapturedGraph* find_shape_unchecked(const ShapeGraphKey& key) const;
     bool launch_and_wait(const CapturedGraph* g, int timeout_ms, std::string& err) const;
+    bool any_in_flight() const noexcept;
     void sync_before_destroy() const;
+    void clear_mru() const noexcept {
+        has_mru_ = false;
+        mru_graph_ = nullptr;
+    }
     void evict_to_fit(size_t max_entries, uint64_t max_vram_bytes);
 
     template <typename Pred>
@@ -147,6 +162,9 @@ private:
     uint64_t vram_cap_bytes_ = kShapeGraphDisplayVramCapBytes;
     mutable std::list<ShapeGraphKey> lru_order_;
     std::unordered_map<ShapeGraphKey, Entry, ShapeGraphKeyHash> graphs_;
+    mutable bool has_mru_ = false;
+    mutable ShapeGraphKey mru_key_{};
+    mutable const CapturedGraph* mru_graph_ = nullptr;
     uint64_t current_vram_bytes_ = 0u;
     size_t captures_ = 0;
     size_t evictions_ = 0;

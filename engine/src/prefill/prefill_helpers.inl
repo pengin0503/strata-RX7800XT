@@ -297,10 +297,27 @@ bool run_gdn_mixer(ImplT& m, const core::ModelGeometry& g, const core::LayerView
     if (!native_proj(m.gemm, wqkv, m.mixed_h, m.qkv, T, v.name("attn_qkv.weight"), err)) return false;
     if ((!kva_state_only || kva_gdn_norm) &&
         !native_proj(m.gemm, wg, m.mixed_h, m.z, T, v.name("attn_gate.weight"), err)) return false;
-    if (!bf16_proj(m.gemm, wa, m.mixed_bf, m.ab, T, v.name("ssm_alpha.weight"), err, 2 * HV, m.mixed_bf_lo)) return false;
-    if (!bf16_proj(m.gemm, wb, m.mixed_bf, m.ab + HV, T, v.name("ssm_beta.weight"), err, 2 * HV, m.mixed_bf_lo)) return false;
-    pt.mark(kPfGdnConv, cs);
-    gdn_gates(m.ab, (const float*) wdt->data, (const float*) wsa->data, m.gate, m.beta, T, cs);
+    bool fused_ab = false;
+#if defined(STRATA_USE_HIP)
+    if (!m.mixed_bf_lo &&
+        wa->kind == core::WeightKind::Bf16InF32 && wb->kind == core::WeightKind::Bf16InF32 &&
+        wa->data != nullptr && wb->data != nullptr &&
+        wa->q8_scale == nullptr && wb->q8_scale == nullptr &&
+        wa->ne0 == g.n_embd && wa->ne1 == g.ssm_v_heads &&
+        wb->ne0 == g.n_embd && wb->ne1 == g.ssm_v_heads) {
+        fused_ab = gdn_ab_gates_fused(m.mixed_bf, (const uint16_t*) wa->data, (const uint16_t*) wb->data,
+                                      (const float*) wdt->data, (const float*) wsa->data,
+                                      m.gate, m.beta, T, cs);
+    }
+#endif
+    if (!fused_ab) {
+        if (!bf16_proj(m.gemm, wa, m.mixed_bf, m.ab, T, v.name("ssm_alpha.weight"), err, 2 * HV, m.mixed_bf_lo)) return false;
+        if (!bf16_proj(m.gemm, wb, m.mixed_bf, m.ab + HV, T, v.name("ssm_beta.weight"), err, 2 * HV, m.mixed_bf_lo)) return false;
+        pt.mark(kPfGdnConv, cs);
+        gdn_gates(m.ab, (const float*) wdt->data, (const float*) wsa->data, m.gate, m.beta, T, cs);
+    } else {
+        pt.mark(kPfGdnConv, cs);
+    }
     bool fused_gdn = false;
 #if defined(STRATA_USE_HIP)
     if (!kva_state_only)

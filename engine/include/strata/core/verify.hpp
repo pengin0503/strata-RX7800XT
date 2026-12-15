@@ -807,6 +807,19 @@ private:
     float* tail_snap_ = nullptr;                              // per QSA layer
     int32_t* sel_ = nullptr;
     int32_t* topk_scratch_ = nullptr;   // qsa_block_topk_long's multi-CTA exchange (STRATA_SELECT_LONG=1 only)
+    // 3-K02 (STRATA_QSA_BOUND_PRUNE=1, opt-in): exact group min/max cache & scratch in arena_ (zero cost when off)
+    bool bound_prune_ = false;
+    int64_t bound_max_groups_ = 0;
+    float* bound_min_ = nullptr;              // [nQ, bound_max_groups_, idx_dim]
+    float* bound_max_ = nullptr;              // [nQ, bound_max_groups_, idx_dim]
+    uint8_t* bound_valid_ = nullptr;          // [nQ, bound_max_groups_]
+    int32_t* bound_built_ = nullptr;          // [nQ]
+    uint64_t* bound_sig_ = nullptr;           // [nQ]
+    float* bound_ub_ = nullptr;               // [T, bound_max_groups_]
+    uint8_t* bound_seed_mask_ = nullptr;      // [T, bound_max_groups_]
+    uint32_t* bound_tau_key_ = nullptr;       // [T]
+    int32_t* bound_active_ = nullptr;         // [T]
+    unsigned long long* bound_stats_ = nullptr; // [2] optional (STRATA_QSA_BOUND_STATS=1)
     float *logits_ = nullptr, *w_ = nullptr, *shared_ = nullptr, *parts_ = nullptr, *hit_out_ = nullptr;
     int32_t *ids_ = nullptr, *hit_slot_ = nullptr, *hit_dst_ = nullptr, *hit_count_ = nullptr;
     int32_t* plan_ = nullptr;                                     // device copy of the plan block

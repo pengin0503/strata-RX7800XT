@@ -16,6 +16,138 @@ __global__ void __launch_bounds__(256, 4) gdn_gates_kernel(const float* __restri
     beta[i] = sigm(ab[t * 2 * HV + HV + h]);
 }
 
+#if defined(__HIPCC__)
+// H08 (opt-in STRATA_GDN_AB_FUSE=1, gfx11): fuse the two narrow [T, N] x [HV, N]^T BF16 projections
+// (ssm_alpha.weight, ssm_beta.weight) and gdn_gates_kernel into a single Wave32 WMMA pass, eliminating
+// the m.ab [T, 2*HV] round-trip and replacing 3 launches with 1.
+typedef __bf16 ab_b16 __attribute__((ext_vector_type(16)));
+typedef _Float16 ab_h16 __attribute__((ext_vector_type(16)));
+typedef float ab_f8 __attribute__((ext_vector_type(8)));
+
+__device__ __forceinline__ ab_f8 ab_wmma(ab_b16 a, ab_b16 b, ab_f8 c) {
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
+    return pf_wmma_bf16_w32(a, b, c);
+#else
+    (void) a; (void) b; return c;   // not a gfx11 device pass: never launched (runtime gate)
+#endif
+}
+
+__device__ __forceinline__ ab_f8 ab_wmma_h(ab_h16 a, ab_h16 b, ab_f8 c) {
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
+    return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c);
+#else
+    (void) a; (void) b; return c;   // not a gfx11 device pass: never launched (runtime gate)
+#endif
+}
+
+constexpr int AB_BM = 64;        // 4 Wave32 waves x 16 tokens/wave
+constexpr int AB_BK = 64;        // 64 K elements = 8 x uint4 per staged row
+constexpr int AB_BK8 = AB_BK >> 3;
+constexpr int AB_NVT = HV >> 4;  // 2 (HV=32), 3 (HV=48), 4 (HV=64)
+static_assert((N & 63) == 0, "gdn_ab_gates_wmma_kernel: requires N % 64 == 0");
+static_assert((HV & 15) == 0 && AB_NVT >= 1, "gdn_ab_gates_wmma_kernel: requires HV % 16 == 0");
+
+__global__ void __launch_bounds__(128) gdn_ab_gates_wmma_kernel(
+    const uint16_t* __restrict__ x, const uint16_t* __restrict__ wa, const uint16_t* __restrict__ wb,
+    const float* __restrict__ dt, const float* __restrict__ ssm_a,
+    float* __restrict__ gate, float* __restrict__ beta, int64_t T) {
+    __shared__ __align__(16) uint16_t sA[AB_BM][AB_BK];
+    __shared__ __align__(16) uint16_t sB[2 * HV][AB_BK];
+
+    const int tid = threadIdx.x;
+    const int lane = tid & 31, wave = tid >> 5;
+    const int l16 = lane & 15, hi = lane >> 4;
+    const int64_t t_blk = (int64_t) blockIdx.x * AB_BM;
+    const int arow_idx = wave * 16 + l16;
+    const bool f16 = g_act_f16 != 0;
+
+    ab_f8 acc_a[AB_NVT];
+    ab_f8 acc_b[AB_NVT];
+#pragma unroll
+    for (int nt = 0; nt < AB_NVT; ++nt) {
+        acc_a[nt] = ab_f8{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+        acc_b[nt] = ab_f8{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    }
+
+    for (int k0 = 0; k0 < N; k0 += AB_BK) {
+#pragma unroll
+        for (int i = tid; i < AB_BM * AB_BK8; i += 128) {
+            const int r = i >> 3, q = i & 7;
+            const int64_t t = t_blk + r;
+            const uint4 v = (t < T)
+                ? *reinterpret_cast<const uint4*>(x + t * N + k0 + 8 * q)
+                : make_uint4(0u, 0u, 0u, 0u);
+            *reinterpret_cast<uint4*>(&sA[r][8 * (q ^ (r & 7))]) = v;
+        }
+#pragma unroll
+        for (int i = tid; i < 2 * HV * AB_BK8; i += 128) {
+            const int rr = i >> 3, q = i & 7;
+            const uint16_t* src = (rr < HV)
+                ? (wa + (size_t) rr * N + k0 + 8 * q)
+                : (wb + (size_t) (rr - HV) * N + k0 + 8 * q);
+            uint4 v = *reinterpret_cast<const uint4*>(src);
+            if (f16) {
+                uint32_t* w32 = reinterpret_cast<uint32_t*>(&v);
+#pragma unroll
+                for (int j = 0; j < 4; ++j)
+                    w32[j] = (uint32_t) bf_to_hf_conv((uint16_t) (w32[j] & 0xffffu)) |
+                             ((uint32_t) bf_to_hf_conv((uint16_t) (w32[j] >> 16)) << 16);
+            }
+            *reinterpret_cast<uint4*>(&sB[rr][8 * (q ^ (rr & 7))]) = v;
+        }
+        STRATA_HIP_LDS_BARRIER();
+
+        if (f16) {
+#pragma unroll
+            for (int ks = 0; ks < AB_BK; ks += 16) {
+                const int q0 = ks >> 3;
+                const ab_h16 a = pf_frag_lds_t<ab_h16>(sA[arow_idx], q0, arow_idx);
+#pragma unroll
+                for (int nt = 0; nt < AB_NVT; ++nt) {
+                    const int ra = nt * 16 + l16;
+                    const int rb = HV + ra;
+                    acc_a[nt] = ab_wmma_h(a, pf_frag_lds_t<ab_h16>(sB[ra], q0, ra), acc_a[nt]);
+                    acc_b[nt] = ab_wmma_h(a, pf_frag_lds_t<ab_h16>(sB[rb], q0, rb), acc_b[nt]);
+                }
+            }
+        } else {
+#pragma unroll
+            for (int ks = 0; ks < AB_BK; ks += 16) {
+                const int q0 = ks >> 3;
+                const ab_b16 a = pf_frag_lds_t<ab_b16>(sA[arow_idx], q0, arow_idx);
+#pragma unroll
+                for (int nt = 0; nt < AB_NVT; ++nt) {
+                    const int ra = nt * 16 + l16;
+                    const int rb = HV + ra;
+                    acc_a[nt] = ab_wmma(a, pf_frag_lds_t<ab_b16>(sB[ra], q0, ra), acc_a[nt]);
+                    acc_b[nt] = ab_wmma(a, pf_frag_lds_t<ab_b16>(sB[rb], q0, rb), acc_b[nt]);
+                }
+            }
+        }
+        STRATA_HIP_LDS_BARRIER();
+    }
+
+    const int64_t t0 = t_blk + 16 * wave;
+    if (t0 >= T) return;
+#pragma unroll
+    for (int nt = 0; nt < AB_NVT; ++nt) {
+        const int h = nt * 16 + l16;
+        const float dt_h = dt[h];
+        const float sa_h = ssm_a[h];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int64_t t = t0 + 2 * i + hi;
+            if (t < T) {
+                const float v = acc_a[nt][i] + dt_h;
+                const int64_t idx = t * HV + h;
+                gate[idx] = (v > 20.0f ? v : log1pf(__expf(v))) * sa_h;
+                beta[idx] = sigm(acc_b[nt][i]);
+            }
+        }
+    }
+}
+#endif
+
 // One thread per channel, walks the chunk; then a second kernel normalises.
 __global__ void __launch_bounds__(128, 4) gdn_conv_kernel(float* __restrict__ hist, const float* __restrict__ qkv,
                                                           const float* __restrict__ w, float* __restrict__ h,

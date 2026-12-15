@@ -136,6 +136,44 @@ __device__ __forceinline__ uint16_t bf_to_hf_conv(uint16_t b) {
 #if defined(__HIPCC__)   // HIP only (#835): the CUDA kernels stay exactly as they were, they never read the flag
 __device__ int g_act_f16 = 0;
 __device__ __forceinline__ uint16_t act16(float f) { return g_act_f16 ? hf_sat(f) : bf(f); }
+
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
+using pf_bf16_v16_short = short __attribute__((ext_vector_type(16)));
+using pf_bf16_v16_bf16  = __bf16 __attribute__((ext_vector_type(16)));
+
+template <typename A, typename B, typename C>
+__device__ __forceinline__ auto pf_wmma_bf16_w32_adapt(A a, B b, C c, int)
+    -> decltype(__builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b, c)) {
+    return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b, c);
+}
+
+template <typename A, typename B, typename C>
+__device__ __forceinline__ C pf_wmma_bf16_w32_adapt(A a, B b, C c, long) {
+    using AltT = typename std::conditional<std::is_same<A, pf_bf16_v16_short>::value,
+                                           pf_bf16_v16_bf16, pf_bf16_v16_short>::type;
+    AltT aa, bb;
+    __builtin_memcpy(&aa, &a, sizeof(aa));
+    __builtin_memcpy(&bb, &b, sizeof(bb));
+    return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(aa, bb, c);
+}
+
+template <typename A, typename B, typename C>
+__device__ __forceinline__ C pf_wmma_bf16_w32(A a, B b, C c) {
+    return pf_wmma_bf16_w32_adapt(a, b, c, 0);
+}
+#endif
+
+// 16 x 16-bit (two 16B uint4 halves) loaded from an 8-half XOR-swizzled LDS row.
+// q0 is even (ks >> 3), so the two logical 8-half groups are q0 and (q0 | 1) == q0 + 1.
+// Applying (q ^ (rr & 7)) to each group independently preserves logical pair order for odd rr.
+template <typename Vec>
+__device__ __forceinline__ Vec pf_frag_lds_t(const uint16_t* row, int q0, int rr) {
+    const int sw = rr & 7;
+    const uint4 a = *reinterpret_cast<const uint4*>(row + 8 * (q0 ^ sw));
+    const uint4 b = *reinterpret_cast<const uint4*>(row + 8 * ((q0 | 1) ^ sw));
+    const uint32_t w[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
+    return __builtin_bit_cast(Vec, w);
+}
 #else
 __device__ __forceinline__ uint16_t act16(float f) { return bf(f); }
 #endif

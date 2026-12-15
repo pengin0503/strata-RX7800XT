@@ -20,6 +20,20 @@ void native_router_top10_multi(const float* logits, int32_t* ids, float* weights
 /// 256 / 8 (Qwen3.6-35B-A3B).  logits [n_tok, n_expert], ids / weights [n_tok, k].  CUDA / HIP.
 bool native_router_topk_supported(int n_expert, int k);
 void native_router_topk(const float* logits, int32_t* ids, float* weights, int n_expert, int k, int n_tok, void* stream);
+/// Lane 14 (Shelf Issue #30 port): fused Wave32 256-expert top-8 softmax router + resident/hits group plan
+/// in a single kernel launch for n_tok in [1, 16]. Bit-identical routing arithmetic to native_router_topk(256, 8)
+/// and identical plan buffer layout (`pl`) to resident_plan / resident_hits_plan, replacing the O(n^2) scan with
+/// an O(1) LDS bitmask + Wave32 __popc/__ballot prefix scan.
+/// When `all_resident == true`, behaves as native_router_topk + resident_plan (sets *skip = ring or *plan_err = 1).
+/// When `all_resident == false`, behaves as native_router_topk + resident_hits_plan.
+void native_router_plan_256_k8_shelf(const float* logits, int32_t* ids, float* weights, int n_tok,
+                                     const int32_t* res, const uint8_t* cache_base,
+                                     const unsigned long long* slot_off, long long blob,
+                                     int32_t* pl, long long capx, bool all_resident,
+                                     uint32_t* skip, uint32_t ring, volatile uint32_t* plan_err,
+                                     void* stream);
+/// Returns true when STRATA_SHELF_MOE_OPT is enabled (default ON on gfx1101, opt-out via STRATA_SHELF_MOE_OPT=0).
+bool native_router_shelf_moe_opt_enabled() noexcept;
 #if defined(STRATA_USE_HIP)
 /// Swift only: [n,256] logits, [n,8] IDs and weights, [256] resident slots.
 /// Optional four-counter block as for native_route_resident below.

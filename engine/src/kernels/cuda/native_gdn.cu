@@ -30,6 +30,7 @@
 #include "strata/kernels/native_gdn.hpp"
 #include "strata/kernels/gdn_pairing.hpp"
 #include "strata/core/geometry.hpp"
+#include "strata/core/hip_wave32_primitives.cuh"
 #include <cuda_runtime.h>
 #include <atomic>
 #include <cmath>
@@ -173,6 +174,179 @@ step_opt(float* __restrict__ state, const float* __restrict__ q, const float* __
     }
 }
 
+inline bool shelf_gdn_opt_enabled() {
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
+    const char* e = std::getenv("STRATA_SHELF_GDN_OPT");
+    return e == nullptr || e[0] != '0' || e[1] != '\0';
+#else
+    return false;
+#endif
+}
+
+__device__ __forceinline__ float wave32_shfl_lane(float v, int src_lane) {
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
+    return __shfl(v, src_lane, 32);
+#else
+    return __shfl_sync(kWarpFullMask, v, src_lane, 32);
+#endif
+}
+
+// Shelf EXP-11A port for native_gdn_step: register-tiled 128B-aligned float4 recurrence (v32_t128).
+// Drops LDS from 17,920 B -> 1,040 B (17.2x reduction), eliminates s_tile LDS transpose round-trip,
+// uses 1 STRATA_HIP_LDS_BARRIER() instead of 2 __syncthreads(), and preserves NAN_GUARD & READONLY.
+constexpr int kShelfVTile = 32;
+constexpr int kShelfV4 = kShelfVTile / 4;          // 8 float4s = 128 B cache line
+constexpr int kShelfWarps = 4;
+constexpr int kShelfThreads = kShelfWarps * 32;    // 128 threads
+constexpr int kShelfRowsPerWave = S / kShelfWarps; // 32 rows/wave
+constexpr int kShelfKStride = 32 / kShelfV4;       // 4 rows/wave-step
+constexpr int kShelfReps = kShelfRowsPerWave / kShelfKStride;  // 8 float4 regs
+
+struct NativeShelfDecodeLds {
+    float4 kv[kShelfWarps][kShelfV4];
+    float4 sq[kShelfWarps][kShelfV4];
+    float kq[kShelfWarps];
+};
+static_assert(sizeof(NativeShelfDecodeLds) <= kGfx1101MaxLdsBytes,
+              "NativeShelfDecodeLds exceeds gfx1101 65536 B/CU budget");
+
+template <bool NAN_GUARD, bool READONLY>
+__global__ void __launch_bounds__(kShelfThreads, 2)
+step_shelf_v32_t128(float* __restrict__ state, const float* __restrict__ q, const float* __restrict__ k,
+                    const float* __restrict__ v, const float* __restrict__ gate, const float* __restrict__ beta,
+                    float* __restrict__ output, int h_k, int h_v, float scale) {
+    __shared__ __align__(16) NativeShelfDecodeLds lds;
+    const int vg = blockIdx.x & 3;
+    const int head = blockIdx.x >> 2;
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int lane_v4 = lane & (kShelfV4 - 1);
+    const int lane_k = lane / kShelfV4;
+    const int v0 = vg * kShelfVTile;
+    const int k_wave_base = warp * kShelfRowsPerWave;
+    const int q_head = STRATA_GDN_QH(head, h_k, h_v);
+
+    const float kl = __ldg(k + size_t(q_head) * S + k_wave_base + lane);
+    const float ql = __ldg(q + size_t(q_head) * S + k_wave_base + lane);
+    const float kq_local = warp_sum(kl * ql);
+
+    float* const state_base = state + size_t(head) * S + v0 + lane_v4 * 4;
+    const size_t row_stride = size_t(h_v) * S;
+
+    float4 s_reg[kShelfReps];
+    float4 kv_acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float4 sq_acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+#pragma unroll
+    for (int r = 0; r < kShelfReps; ++r) {
+        const int kk = k_wave_base + r * kShelfKStride + lane_k;
+        float4 sv = *reinterpret_cast<const float4*>(state_base + size_t(kk) * row_stride);
+        if constexpr (NAN_GUARD) {
+            sv.x = sanitize_gdn_scalar(sv.x);
+            sv.y = sanitize_gdn_scalar(sv.y);
+            sv.z = sanitize_gdn_scalar(sv.z);
+            sv.w = sanitize_gdn_scalar(sv.w);
+        }
+        s_reg[r] = sv;
+        const int src_lane = r * kShelfKStride + lane_k;
+        const float kr = wave32_shfl_lane(kl, src_lane);
+        const float qr = wave32_shfl_lane(ql, src_lane);
+        kv_acc.x = fmaf(sv.x, kr, kv_acc.x);
+        kv_acc.y = fmaf(sv.y, kr, kv_acc.y);
+        kv_acc.z = fmaf(sv.z, kr, kv_acc.z);
+        kv_acc.w = fmaf(sv.w, kr, kv_acc.w);
+        sq_acc.x = fmaf(sv.x, qr, sq_acc.x);
+        sq_acc.y = fmaf(sv.y, qr, sq_acc.y);
+        sq_acc.z = fmaf(sv.z, qr, sq_acc.z);
+        sq_acc.w = fmaf(sv.w, qr, sq_acc.w);
+    }
+
+    kv_acc.x += strata::core::wave32_shfl_xor_f32_sum<8>(kv_acc.x);
+    kv_acc.y += strata::core::wave32_shfl_xor_f32_sum<8>(kv_acc.y);
+    kv_acc.z += strata::core::wave32_shfl_xor_f32_sum<8>(kv_acc.z);
+    kv_acc.w += strata::core::wave32_shfl_xor_f32_sum<8>(kv_acc.w);
+    sq_acc.x += strata::core::wave32_shfl_xor_f32_sum<8>(sq_acc.x);
+    sq_acc.y += strata::core::wave32_shfl_xor_f32_sum<8>(sq_acc.y);
+    sq_acc.z += strata::core::wave32_shfl_xor_f32_sum<8>(sq_acc.z);
+    sq_acc.w += strata::core::wave32_shfl_xor_f32_sum<8>(sq_acc.w);
+
+    kv_acc.x += strata::core::wave32_shfl_xor_f32_sum<16>(kv_acc.x);
+    kv_acc.y += strata::core::wave32_shfl_xor_f32_sum<16>(kv_acc.y);
+    kv_acc.z += strata::core::wave32_shfl_xor_f32_sum<16>(kv_acc.z);
+    kv_acc.w += strata::core::wave32_shfl_xor_f32_sum<16>(kv_acc.w);
+    sq_acc.x += strata::core::wave32_shfl_xor_f32_sum<16>(sq_acc.x);
+    sq_acc.y += strata::core::wave32_shfl_xor_f32_sum<16>(sq_acc.y);
+    sq_acc.z += strata::core::wave32_shfl_xor_f32_sum<16>(sq_acc.z);
+    sq_acc.w += strata::core::wave32_shfl_xor_f32_sum<16>(sq_acc.w);
+
+    if (lane_k == 0) {
+        lds.kv[warp][lane_v4] = kv_acc;
+        lds.sq[warp][lane_v4] = sq_acc;
+    }
+    if (lane == 0) {
+        lds.kq[warp] = kq_local;
+    }
+    STRATA_HIP_LDS_BARRIER();
+
+    float4 kv_sum = lds.kv[0][lane_v4];
+    float4 sq_sum = lds.sq[0][lane_v4];
+    float kq_dot = lds.kq[0];
+#pragma unroll
+    for (int w = 1; w < kShelfWarps; ++w) {
+        const float4 kvw = lds.kv[w][lane_v4];
+        const float4 sqw = lds.sq[w][lane_v4];
+        kv_sum.x += kvw.x; kv_sum.y += kvw.y; kv_sum.z += kvw.z; kv_sum.w += kvw.w;
+        sq_sum.x += sqw.x; sq_sum.y += sqw.y; sq_sum.z += sqw.z; sq_sum.w += sqw.w;
+        kq_dot += lds.kq[w];
+    }
+
+    float g_val = expf(__ldg(gate + head));
+    if constexpr (NAN_GUARD) g_val = sanitize_gdn_scalar(g_val);
+    const float b_val = __ldg(beta + head);
+    const float4 vv = __ldg(reinterpret_cast<const float4*>(v + size_t(head) * S + v0) + lane_v4);
+    float4 delta = make_float4((vv.x - g_val * kv_sum.x) * b_val, (vv.y - g_val * kv_sum.y) * b_val,
+                               (vv.z - g_val * kv_sum.z) * b_val, (vv.w - g_val * kv_sum.w) * b_val);
+    if constexpr (NAN_GUARD) {
+        delta.x = sanitize_gdn_scalar(delta.x);
+        delta.y = sanitize_gdn_scalar(delta.y);
+        delta.z = sanitize_gdn_scalar(delta.z);
+        delta.w = sanitize_gdn_scalar(delta.w);
+    }
+
+    if (warp == 0 && lane_k == 0) {
+        float4 out4 = make_float4(fmaf(sq_sum.x, g_val, delta.x * kq_dot) * scale,
+                                  fmaf(sq_sum.y, g_val, delta.y * kq_dot) * scale,
+                                  fmaf(sq_sum.z, g_val, delta.z * kq_dot) * scale,
+                                  fmaf(sq_sum.w, g_val, delta.w * kq_dot) * scale);
+        if constexpr (NAN_GUARD) {
+            if (!isfinite(out4.x)) out4.x = 0.0f;
+            if (!isfinite(out4.y)) out4.y = 0.0f;
+            if (!isfinite(out4.z)) out4.z = 0.0f;
+            if (!isfinite(out4.w)) out4.w = 0.0f;
+        }
+        reinterpret_cast<float4*>(output + size_t(head) * S + v0)[lane_v4] = out4;
+    }
+
+    if constexpr (!READONLY) {
+#pragma unroll
+        for (int r = 0; r < kShelfReps; ++r) {
+            const int kk = k_wave_base + r * kShelfKStride + lane_k;
+            const float kr = wave32_shfl_lane(kl, r * kShelfKStride + lane_k);
+            float4 s_new = make_float4(fmaf(g_val, s_reg[r].x, kr * delta.x),
+                                       fmaf(g_val, s_reg[r].y, kr * delta.y),
+                                       fmaf(g_val, s_reg[r].z, kr * delta.z),
+                                       fmaf(g_val, s_reg[r].w, kr * delta.w));
+            if constexpr (NAN_GUARD) {
+                s_new.x = sanitize_gdn_scalar(s_new.x);
+                s_new.y = sanitize_gdn_scalar(s_new.y);
+                s_new.z = sanitize_gdn_scalar(s_new.z);
+                s_new.w = sanitize_gdn_scalar(s_new.w);
+            }
+            *reinterpret_cast<float4*>(state_base + size_t(kk) * row_stride) = s_new;
+        }
+    }
+}
+
 bool valid_span(const void* pointer, size_t bytes) {
     const auto address = reinterpret_cast<uintptr_t>(pointer);
     return pointer && address % sizeof(float) == 0 && bytes <= UINTPTR_MAX - address;
@@ -211,17 +385,36 @@ void native_gdn_step(float* state, const float* q, const float* k, const float* 
     const bool nan_guard = (ng_env == nullptr || ng_env[0] != '0' || ng_env[1] != '\0');
     const char* ro_env = std::getenv("STRATA_GDN_READONLY");
     const bool readonly = (ro_env != nullptr && ro_env[0] == '1' && ro_env[1] == '\0');
-    const dim3 grid(unsigned(shape.h_v), 1, S / kGdnTileCols);
-    const dim3 block(32, kGdnBlockWarps);
     cudaStream_t cs = static_cast<cudaStream_t>(stream);
-    if (nan_guard && readonly) {
-        step_opt<true, true><<<grid, block, 0, cs>>>(state, q, k, v, gate, beta, output, int(shape.h_k), int(shape.h_v), scale);
-    } else if (nan_guard) {
-        step_opt<true, false><<<grid, block, 0, cs>>>(state, q, k, v, gate, beta, output, int(shape.h_k), int(shape.h_v), scale);
-    } else if (readonly) {
-        step_opt<false, true><<<grid, block, 0, cs>>>(state, q, k, v, gate, beta, output, int(shape.h_k), int(shape.h_v), scale);
+    const bool aligned16 =
+        ((reinterpret_cast<uintptr_t>(state) | reinterpret_cast<uintptr_t>(v) | reinterpret_cast<uintptr_t>(output)) & 15u) == 0u;
+    if (shelf_gdn_opt_enabled() && aligned16) {
+        const unsigned shelf_grid = unsigned(shape.h_v) * 4u;
+        if (nan_guard && readonly) {
+            step_shelf_v32_t128<true, true><<<shelf_grid, kShelfThreads, 0, cs>>>(
+                state, q, k, v, gate, beta, output, int(shape.h_k), int(shape.h_v), scale);
+        } else if (nan_guard) {
+            step_shelf_v32_t128<true, false><<<shelf_grid, kShelfThreads, 0, cs>>>(
+                state, q, k, v, gate, beta, output, int(shape.h_k), int(shape.h_v), scale);
+        } else if (readonly) {
+            step_shelf_v32_t128<false, true><<<shelf_grid, kShelfThreads, 0, cs>>>(
+                state, q, k, v, gate, beta, output, int(shape.h_k), int(shape.h_v), scale);
+        } else {
+            step_shelf_v32_t128<false, false><<<shelf_grid, kShelfThreads, 0, cs>>>(
+                state, q, k, v, gate, beta, output, int(shape.h_k), int(shape.h_v), scale);
+        }
     } else {
-        step_opt<false, false><<<grid, block, 0, cs>>>(state, q, k, v, gate, beta, output, int(shape.h_k), int(shape.h_v), scale);
+        const dim3 grid(unsigned(shape.h_v), 1, S / kGdnTileCols);
+        const dim3 block(32, kGdnBlockWarps);
+        if (nan_guard && readonly) {
+            step_opt<true, true><<<grid, block, 0, cs>>>(state, q, k, v, gate, beta, output, int(shape.h_k), int(shape.h_v), scale);
+        } else if (nan_guard) {
+            step_opt<true, false><<<grid, block, 0, cs>>>(state, q, k, v, gate, beta, output, int(shape.h_k), int(shape.h_v), scale);
+        } else if (readonly) {
+            step_opt<false, true><<<grid, block, 0, cs>>>(state, q, k, v, gate, beta, output, int(shape.h_k), int(shape.h_v), scale);
+        } else {
+            step_opt<false, false><<<grid, block, 0, cs>>>(state, q, k, v, gate, beta, output, int(shape.h_k), int(shape.h_v), scale);
+        }
     }
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));

@@ -374,7 +374,7 @@ __device__ __forceinline__ void stage_q_and_srow(const float* __restrict__ q, co
     if (t < CHUNK) {
         long long r = -1;
         if (t < n_here) {
-            const int cell = __ldg(ids + c0 + t);
+            const int cell = ids ? __ldg(ids + c0 + t) : (c0 + t);
             if (cell >= 0) {
                 const bool ps4 = (page_size == 4);
                 const int blk = ps4 ? (cell >> 2) : (cell / page_size);
@@ -399,7 +399,7 @@ __device__ __forceinline__ void attn_chunk_body(const float* __restrict__ q, Qsa
                                                 long long scratch_stride) {
     // batched form: query blockIdx.z, with its own q row, selection, step and scratch
     q += (size_t) blockIdx.z * (size_t) (n_kv_heads * G) * HD;
-    ids += (size_t) blockIdx.z * (size_t) cap;
+    if (ids) ids += (size_t) blockIdx.z * (size_t) cap;
     step += (size_t) blockIdx.z * kStepCount;
     part_acc += (size_t) blockIdx.z * (size_t) scratch_stride;
     part_m += (size_t) blockIdx.z * (size_t) scratch_stride;
@@ -648,7 +648,7 @@ __global__ void STRATA_QSA_ATTN_LAUNCH_BOUNDS(THREADS, 2) attn_chunk_q8_v3_kerne
                                                                    float* __restrict__ part_m, float* __restrict__ part_l,
                                                                    int n_chunks, int cap = 0, long long scratch_stride = 0) {
     q += (size_t) blockIdx.z * (size_t) (n_kv_heads * G) * HD;
-    ids += (size_t) blockIdx.z * (size_t) cap;
+    if (ids) ids += (size_t) blockIdx.z * (size_t) cap;
     step += (size_t) blockIdx.z * kStepCount;
     part_acc += (size_t) blockIdx.z * (size_t) scratch_stride;
     part_m += (size_t) blockIdx.z * (size_t) scratch_stride;
@@ -746,7 +746,7 @@ __device__ __forceinline__ void attn_chunk_pre75_body(const float* __restrict__ 
                                                       int n_chunks, int cap, long long scratch_stride) {
     // batched form: query blockIdx.z, with its own q row, selection, step and scratch
     q += (size_t) blockIdx.z * (size_t) (n_kv_heads * G) * HD;
-    ids += (size_t) blockIdx.z * (size_t) cap;
+    if (ids) ids += (size_t) blockIdx.z * (size_t) cap;
     step += (size_t) blockIdx.z * kStepCount;
     part_acc += (size_t) blockIdx.z * (size_t) scratch_stride;
     part_m += (size_t) blockIdx.z * (size_t) scratch_stride;

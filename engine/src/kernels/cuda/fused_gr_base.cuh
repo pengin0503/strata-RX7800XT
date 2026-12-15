@@ -23,6 +23,18 @@ inline int fgr_env_int(const char* name, int default_val) {
     return static_cast<int>(std::strtol(v, nullptr, 10));
 }
 
+// Dynamic env toggle (never static-const cached): default ON on RDNA3 Wave32 (gfx1101),
+// opt-out via STRATA_SHELF_PLE_HC=0 (or false/off/no).
+inline bool fgr_shelf_ple_hc_on() {
+    const int env = fgr_env_bool_tri("STRATA_SHELF_PLE_HC");
+    if (env >= 0) return env != 0;
+#if defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_HIP_GFX906)
+    return true;
+#else
+    return false;
+#endif
+}
+
 namespace {
 
 constexpr int N = strata::core::kCompiledGeometry.n_embd;         // 2560 in Flash-Next
@@ -91,6 +103,21 @@ __device__ __forceinline__ float warp_sum8(const float (&a)[8], int lane) {
     float d = (h2 ? c[1] : c[0]) + strata::core::wave32_shfl_xor_f32_sum<4>(h2 ? c[0] : c[1]);
     d += strata::core::wave32_shfl_xor_f32_sum<2>(d);
     return d + strata::core::wave32_shfl_xor_f32_sum<1>(d);
+}
+__device__ __forceinline__ float gr_xor8(float v) {
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+    v += strata::core::wave32_shfl_xor_f32_sum<4>(v);
+    v += strata::core::wave32_shfl_xor_f32_sum<2>(v);
+    return v + strata::core::wave32_shfl_xor_f32_sum<1>(v);
+#elif defined(__HIPCC__)
+#pragma unroll
+    for (int o = 4; o > 0; o >>= 1) v += __shfl_xor(v, o, 64);
+    return v;
+#else
+#pragma unroll
+    for (int o = 4; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+    return v;
+#endif
 }
 __device__ __forceinline__ float sigmoidf_(float x) { return 1.0f / (1.0f + __expf(-x)); }
 
@@ -362,6 +389,85 @@ __device__ __forceinline__ void gr_q8_tail_n(const GrMulti& m, int d0) {
     gr_quantize_q8_1_warp(xi, m.a[warp].q8_mixed, c0 >> 5, lane);
 }
 __device__ __forceinline__ void gr_q8_tail(const GrMulti& m, int d0) { gr_q8_tail_n<2>(m, d0); }
+// Shelf Wave32 single-pass HC=4 residual apply + RMSNorm (ported from hyper_apply_rmsnorm_hc4_single_kernel).
+// Because 5 * (THREADS * 4) = 5120 = 2 * N (N = 2560), iteration `it` and `it + 5` share the exact same
+// bo_prev column offset d: loading bo_prev once for it=0..4 halves bo_prev VRAM reads (4x fewer than
+// 4-block split norm) while keeping all 10 float4 products in registers and using warp_sum4 to overlap
+// all 4 Wave32 DPP reduction chains. Bitwise identical to gr_norm_stream_block / gr_norm_multi_kernel.
+__device__ __forceinline__ void gr_norm_hc4_shelf_block(
+        const FusedGrArgs& a, float* __restrict__ xn, float (&part)[WARPS][HC], float (&s_rs)[HC],
+        int t, int lane, int warp, bool write_rs) {
+    constexpr int kIters = (D + THREADS * 4 - 1) / (THREADS * 4);
+    constexpr int kHalf = kIters / 2;
+    float gw[HC];
+#pragma unroll
+    for (int c = 0; c < HC; ++c) gw[c] = a.apply ? 2.0f * sigmoidf_(a.inj_prev[c] / (float) HC) : 0.0f;
+
+    float4 bo_cache[kHalf];
+    if (a.apply) {
+#pragma unroll
+        for (int it = 0; it < kHalf; ++it) {
+            const int i = t * 4 + it * (THREADS * 4);
+            const int d = i - (i / N) * N;
+            bo_cache[it] = *reinterpret_cast<const float4*>(a.bo_prev + d);
+        }
+    }
+
+    float4 reg[kIters];
+    float ss[HC] = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+    for (int it = 0; it < kIters; ++it) {
+        const int i = t * 4 + it * (THREADS * 4);
+        if (i >= D) break;
+        const int c = i / N;
+        float4 r = *reinterpret_cast<const float4*>(a.R + i);
+        if (a.apply) {
+            const float4 b = (D == 10240 && N == 2560 && THREADS == 256)
+                ? bo_cache[it < kHalf ? it : (it - kHalf)]
+                : *reinterpret_cast<const float4*>(a.bo_prev + (i - c * N));
+            r.x = fmaf(b.x, gw[c], r.x); r.y = fmaf(b.y, gw[c], r.y);
+            r.z = fmaf(b.z, gw[c], r.z); r.w = fmaf(b.w, gw[c], r.w);
+        }
+        const float4 g = *reinterpret_cast<const float4*>(a.w_norm + i);
+        const float sq = r.x * r.x + r.y * r.y + r.z * r.z + r.w * r.w;
+#pragma unroll
+        for (int cc = 0; cc < HC; ++cc) if (cc == c) ss[cc] += sq;
+        reg[it] = make_float4(r.x * g.x, r.y * g.y, r.z * g.z, r.w * g.w);
+    }
+
+    warp_sum4(ss);
+    if (lane == 0) {
+#pragma unroll
+        for (int c = 0; c < HC; ++c) part[warp][c] = ss[c];
+    }
+    gr_lds_barrier();
+    if (t < HC) {
+        float s = 0.0f;
+#pragma unroll
+        for (int w = 0; w < WARPS; ++w) s += part[w][t];
+        s_rs[t] = rsqrtf(s / (float) N + a.eps);
+        if (write_rs) a.rs[t] = s_rs[t];
+    }
+    gr_lds_barrier();
+#pragma unroll
+    for (int it = 0; it < kIters; ++it) {
+        const int i = t * 4 + it * (THREADS * 4);
+        if (i >= D) break;
+        const float sr = s_rs[i / N];
+        *reinterpret_cast<float4*>(xn + i) =
+            make_float4(reg[it].x * sr, reg[it].y * sr, reg[it].z * sr, reg[it].w * sr);
+    }
+}
+
+__global__ void __launch_bounds__(THREADS, 4) gr_norm_hc4_shelf_kernel(GrMulti m) {
+    __shared__ __align__(16) float part[WARPS][HC];
+    __shared__ __align__(16) float s_rs[HC];
+    const FusedGrArgs& a = m.a[blockIdx.x];
+    float* xn = m.xn + (size_t) blockIdx.x * D;
+    const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
+    gr_norm_hc4_shelf_block(a, xn, part, s_rs, t, lane, warp, true);
+}
+
 // Step 1 of `gr_down_kernel`, one block per token, same threads and reduction order: rs[t] and xn[t] to global.
 __global__ void __launch_bounds__(THREADS, 4) gr_norm_multi_kernel(GrMulti m) {
     __shared__ __align__(16) float part[WARPS][HC];
@@ -517,6 +623,141 @@ __global__ void __launch_bounds__(THREADS, MAX_T <= 4 ? 4 : 2) gr_up_multi_kerne
         m.a[k].mixed[d0 + col] = s / (float) HC;
     }
     if (m.a[0].q8_mixed != nullptr) gr_q8_tail(m, d0);   // S26 STRATA_QFUSE
+}
+
+// Shelf Wave32 8-lane sub-warp up+mix for single-token fused_gr_read (ported from hyper_up_mix_int8_w32_vec_kernel).
+// Eliminates the 24 idle tail lanes on LR=320 and cuts Wave32 DPP shuffles from 5 to 3 (gr_xor8) while preserving
+// exact bitwise parity with gr_up_kernel.
+__global__ void __launch_bounds__(THREADS, 4) gr_up_single_shelf_kernel(FusedGrArgs a) {
+    __shared__ __align__(16) float lo[LR];
+    __shared__ __align__(16) float g[HC][UP_COLS + 1];
+    __shared__ __align__(16) float s_rs[HC];
+    __shared__ __align__(16) float s_gw[HC];
+    const int t = threadIdx.x, j = t & 7, grp = t >> 3;
+    const int d0 = blockIdx.x * UP_COLS;
+    static_assert(LR % 64 == 0 && LR >= 256 && LR <= 512 && UP_COLS == 32 && THREADS == 256, "geometry");
+    constexpr int TM = (LR / 8 - 32) / 8;
+    if (t < LR / 4) *reinterpret_cast<float4*>(lo + 4 * t) = *reinterpret_cast<const float4*>(a.lo + 4 * t);
+    if (t < HC) {
+        s_rs[t] = a.rs[t];
+        s_gw[t] = a.apply ? 2.0f * sigmoidf_(a.inj_prev[t] / (float) HC) : 0.0f;
+    }
+    gr_lds_barrier();
+    // 128 rows (4 streams x 32 cols) = 4 passes of 32 8-lane sub-groups.
+#pragma unroll
+    for (int p = 0; p < 4; ++p) {
+        const int r = grp + 32 * p;
+        const int c = r >> 5, dd = r & 31, i = c * N + d0 + dd;
+        const uint4* w4 = reinterpret_cast<const uint4*>(a.w_up + (size_t) i * LR);
+        float p0 = dot8(gr_ldw_nt_u4(w4 + j), lo + j * 8);
+        if constexpr (TM >= 1) p0 += dot8(gr_ldw_nt_u4(w4 + 32 + j), lo + (32 + j) * 8);
+        float p1 = dot8(gr_ldw_nt_u4(w4 + j + 8), lo + (j + 8) * 8);
+        if constexpr (TM >= 2) p1 += dot8(gr_ldw_nt_u4(w4 + 40 + j), lo + (40 + j) * 8);
+        float p2 = dot8(gr_ldw_nt_u4(w4 + j + 16), lo + (j + 16) * 8);
+        if constexpr (TM >= 3) p2 += dot8(gr_ldw_nt_u4(w4 + 48 + j), lo + (48 + j) * 8);
+        float p3 = dot8(gr_ldw_nt_u4(w4 + j + 24), lo + (j + 24) * 8);
+        if constexpr (TM >= 4) p3 += dot8(gr_ldw_nt_u4(w4 + 56 + j), lo + (56 + j) * 8);
+        const float s = gr_xor8((p0 + p2) + (p1 + p3));
+        if (j == 0) g[c][dd] = sigmoidf_(s);
+    }
+    gr_lds_barrier();
+    if (t < UP_COLS) {
+        const float bo = a.apply ? __ldg(a.bo_prev + d0 + t) : 0.0f;
+        float s = 0.0f;
+#pragma unroll
+        for (int c = 0; c < HC; ++c) {
+            const int i = c * N + d0 + t;
+            float rv = __ldg(a.R + i);
+            if (a.apply) {
+                rv = fmaf(bo, s_gw[c], rv);
+                a.R_out[i] = rv;
+            }
+            s = __fadd_rn(s, __fmul_rn(rv * __ldg(a.w_norm + i) * s_rs[c], g[c][t]));
+        }
+        a.mixed[d0 + t] = s / (float) HC;
+    }
+}
+
+// Shelf Wave32 8-lane sub-warp multi-token up+mix (ported from hyper_up_mix_int8_w32_vec_kernel + gr_up_fast_kernel).
+// Enabled on RDNA3 Wave32 (gfx1101) where STRATA_GR_FAST_BUILD is 0: preloads both passes of non-temporal
+// w_up chunks and epilogue inputs, eliminates idle tail lanes on LR=320, reduces with 3 DPP shuffles (gr_xor8),
+// and fuses HC=4 branch mixing. Bitwise identical to gr_up_multi_kernel.
+template <int MAX_T = kFusedGrMaxT, bool EXACT_T = false>
+__global__ void __launch_bounds__(THREADS, MAX_T <= 4 ? 4 : 2) gr_up_mix_shelf_kernel(GrMulti m) {
+    __shared__ __align__(16) float lo[MAX_T][LR];
+    __shared__ __align__(16) float g[MAX_T][HC][UPM_COLS + 1];
+    const int t = threadIdx.x, j = t & 7, grp = t >> 3;
+    const int T = EXACT_T ? MAX_T : m.T;
+    const int d0 = blockIdx.x * UPM_COLS;
+    static_assert(LR % 64 == 0 && LR >= 256 && LR <= 512 && UPM_COLS == 16 && HC * UPM_COLS == 64 && THREADS == 256,
+                  "geometry");
+    constexpr int TM = (LR / 8 - 32) / 8;
+    uint4 w[2][4 + TM + (TM == 0)];
+    float rv[2] = {0.0f, 0.0f}, wn[2] = {0.0f, 0.0f}, rsc[2] = {0.0f, 0.0f}, bo[2] = {0.0f, 0.0f}, ip[2] = {0.0f, 0.0f};
+    const bool apply = j < T && m.a[j < T ? j : 0].apply;
+#pragma unroll
+    for (int p = 0; p < 2; ++p) {
+        const int r = grp + 32 * p, c = r >> 4, dd = r & 15, i = c * N + d0 + dd;
+        const uint4* w4 = reinterpret_cast<const uint4*>(m.a[0].w_up + (size_t) i * LR);
+#pragma unroll
+        for (int q = 0; q < 4; ++q) w[p][q] = gr_ldw_nt_u4(w4 + j + 8 * q);
+#pragma unroll
+        for (int mm = 0; mm < TM; ++mm) w[p][4 + mm] = gr_ldw_nt_u4(w4 + 32 + j + 8 * mm);
+        if (j < T) {
+            const FusedGrArgs& a = m.a[j];
+            rv[p] = a.R[i];
+            wn[p] = a.w_norm[i];
+            rsc[p] = a.rs[c];
+            if (apply) { bo[p] = a.bo_prev[d0 + dd]; ip[p] = a.inj_prev[c]; }
+        }
+    }
+    gr_stage_lo_vec4<THREADS>(m, lo, T, t);
+    gr_lds_barrier();
+#pragma unroll
+    for (int p = 0; p < 2; ++p) {
+        const int r = grp + 32 * p, c = r >> 4, dd = r & 15, i = c * N + d0 + dd;
+        float mine = 0.0f;
+#pragma unroll
+        for (int k = 0; k < MAX_T; ++k) {
+            if (!EXACT_T && k >= T) break;
+            const float* l = lo[k];
+            float p0, p1, p2, p3;
+            if constexpr (TM == 1) {
+                p0 = dot8(w[p][0], l + j * 8) + dot8(w[p][4], l + (32 + j) * 8);
+                p1 = dot8(w[p][1], l + (j + 8) * 8);
+                p2 = dot8(w[p][2], l + (j + 16) * 8);
+                p3 = dot8(w[p][3], l + (j + 24) * 8);
+            } else {
+                float pq[4];
+#pragma unroll
+                for (int mm = 0; mm < 4; ++mm) {
+                    pq[mm] = dot8(w[p][mm], l + (j + 8 * mm) * 8);
+                    if (mm < TM) pq[mm] += dot8(w[p][4 + mm], l + (32 + j + 8 * mm) * 8);
+                }
+                p0 = pq[0]; p1 = pq[1]; p2 = pq[2]; p3 = pq[3];
+            }
+            const float s = gr_xor8((p0 + p2) + (p1 + p3));
+            if (j == k) mine = s;
+        }
+        if (j < T) {
+            float x0 = rv[p];
+            if (apply) {
+                x0 = fmaf(bo[p], 2.0f * sigmoidf_(ip[p] / (float) HC), x0);
+                m.a[j].R_out[i] = x0;
+            }
+            const float x = x0 * wn[p] * rsc[p];
+            g[j][c][dd] = x * sigmoidf_(mine);
+        }
+    }
+    gr_lds_barrier();
+    for (int i = t; i < T * UPM_COLS; i += THREADS) {
+        const int k = i >> 4, col = i & 15;
+        float s = 0.0f;
+#pragma unroll
+        for (int c = 0; c < HC; ++c) s += g[k][c][col];
+        m.a[k].mixed[d0 + col] = s / (float) HC;
+    }
+    if (m.a[0].q8_mixed != nullptr) gr_q8_tail(m, d0);
 }
 
 // 149-cuda: the same up projection with one warp per row instead of eight rows per warp.  A block still covers

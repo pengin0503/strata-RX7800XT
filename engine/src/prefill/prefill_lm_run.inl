@@ -137,6 +137,16 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
     const bool lm_qsa_fuse_gate = qsa_fuse_gate();
     const bool lm_select_old = env_cfg::select_old();
     const bool lm_prompt_attn_old = env_cfg::prompt_attn_old();
+#if defined(STRATA_USE_HIP)
+    const bool lm_dense_qsa_elide = !lm_select_old && LB == 0 && LE == L &&
+            env_cfg::is_true_token(std::getenv("STRATA_SHELF_QSA_DENSE")) && [&] {
+                cudaDeviceProp prop;
+                return cached_device_properties(m.device, prop) &&
+                       strata::kernels::gfx_arch_is(prop.gcnArchName, "gfx1101");
+            }();
+#else
+    constexpr bool lm_dense_qsa_elide = false;
+#endif
     const bool lm_group_gather = env_cfg::prefill_group_gather();
     const bool lm_stream_ahead = stream_ahead_enabled();
     const bool lm_mmq_tier_sort = detail::mmq_tier_sort_requested();
@@ -393,8 +403,11 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                         if (!native_proj(m.gemm, wk, m.mixed_h, m.Kc, T, v.name("attn_k.weight"), err)) return false;
                         if (!native_proj(m.gemm, wv, m.mixed_h, m.Vc, T, v.name("attn_v.weight"), err)) return false;
                         if (!native_proj(m.gemm, wq, m.mixed_h, m.Qf, T, v.name("attn_q.weight"), err)) return false;
+                        const int64_t dense_qsa_prefix = lm_dense_qsa_elide
+                                ? strata::kernels::qsa_dense_score_free_prefix(m.steps_host.data(), T, m.cap) : 0;
+                        const bool dense_qsa_all = lm_dense_qsa_elide && dense_qsa_prefix >= T;
                         if (!bf16_proj(m.gemm, wik, m.mixed_bf, m.idx_raw, T, v.name("indexer.k_proj.weight"), err, 0, m.mixed_bf_lo)) return false;
-                        if (!bf16_proj(m.gemm, wiq, m.mixed_bf, m.q_idx, T, v.name("indexer.q_proj.weight"), err, 0, m.mixed_bf_lo)) return false;
+                        if (!dense_qsa_all && !bf16_proj(m.gemm, wiq, m.mixed_bf, m.q_idx, T, v.name("indexer.q_proj.weight"), err, 0, m.mixed_bf_lo)) return false;
                         if (lm_qsa_fuse_nr) {
                             rms_rope_rows(m.Kc, 512, 256, m.Kc, 512, (const float*) wkn->data, T, 2, 256, EPS, p0, strata::kernels::rope_scaling(), cs);
                         } else {
@@ -410,11 +423,18 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                             pt.mark(kPfQsa, cs);
                         }
                         run_qsa_kv_append(m, st, s, T, p0, staged, cs);
-                        if (!run_qsa_q_and_indexer_prep(m, st, s, wqn, wiqn, wikn, T, p0, cs, true, pt, err)) return false;
+                        if (!run_qsa_q_and_indexer_prep(m, st, s, wqn, wiqn, wikn, T, p0, cs, !dense_qsa_all, pt, err)) return false;
                         pt.mark(kPfQsaSel, cs);
-                        for (int64_t q0 = 0; q0 < T; q0 += m.sel_batch) {
+                        for (int64_t q0 = 0; !dense_qsa_all && q0 < T; q0 += m.sel_batch) {
                             const int64_t nb = std::min(m.sel_batch, T - q0);
                             const int32_t* steps0 = m.steps_dev + q0 * strata::kernels::kStepCount;
+#if defined(STRATA_USE_HIP)
+                            if (q0 + nb <= dense_qsa_prefix) {
+                                strata::kernels::qsa_block_topk_ref(nullptr, steps0, nb, m.max_blocks,
+                                                                    m.cap, s, m.sel_ids + q0 * m.cap, cs);
+                                continue;
+                            }
+#endif
                             const int64_t active = (int64_t) m.steps_host[(size_t) ((q0 + nb - 1) * strata::kernels::kStepCount +
                                                                                     strata::kernels::kStepNBid)] + 1;
                             const bool old_sel = lm_select_old;
@@ -430,14 +450,15 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                                                                            : core::qsa_attn_pools(st);
                         pt.mark(kPfQsaAttn, cs);
                         const bool old_attn = lm_prompt_attn_old;
+                        const int32_t* const attn_ids = dense_qsa_all ? nullptr : m.sel_ids;
                         const bool gated = !old_attn && !st.kv_rot && !st.kv_hybrid && lm_qsa_fuse_gate &&
-                                           strata::kernels::qsa_prompt_attn_batch_gated(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s,
+                                           strata::kernels::qsa_prompt_attn_batch_gated(m.q, pools, attn_ids, m.steps_dev, m.cap, s,
                                                                                         m.Qf, m.attn_h, ZV, T, cs);
-                        if (!gated && (old_attn || !strata::kernels::qsa_prompt_attn_batch(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s,
+                        if (!gated && (old_attn || !strata::kernels::qsa_prompt_attn_batch(m.q, pools, attn_ids, m.steps_dev, m.cap, s,
                                                                                             m.attn, T, cs)))
                             for (int64_t q0 = 0; q0 < T; q0 += m.attn_batch) {
                                 const int64_t nb = std::min(m.attn_batch, T - q0);
-                                strata::kernels::qsa_decode_attn_batch(m.q + q0 * kQW, pools, m.sel_ids + q0 * m.cap,
+                                strata::kernels::qsa_decode_attn_batch(m.q + q0 * kQW, pools, attn_ids ? (attn_ids + q0 * m.cap) : nullptr,
                                                                        m.steps_dev + q0 * strata::kernels::kStepCount, m.cap,
                                                                        s, m.attn_scratch, m.attn + q0 * kQW, nb, cs);
                             }

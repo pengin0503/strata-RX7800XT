@@ -3,6 +3,7 @@
 #include <vector>
 #include <cmath>
 
+#include "strata/core/weights_widen.hpp"
 #include "strata/kernels/f16_bits.hpp"
 #include "strata/platform/memory.hpp"
 
@@ -29,6 +30,9 @@ namespace {
 // Two pinned DMA slots and one shared pageable CPU conversion input (scratch is never read by the GPU).
 // Overlaps NVMe/page-cache fread + Zen 5 conversion with async PCIe H2D DMA to RX 7800 XT VRAM.
 constexpr uint64_t CHUNK = 4ull << 20;
+// R07: minimum FP16 source span (64 KiB = 32,768 scales) to offload Conv::WidenF16 to GPU.
+// Smaller planes stay on CPU to avoid kernel launch overhead and keep batch coalescing.
+constexpr uint64_t kGpuWidenMinSrcBytes = 64ull << 10;
 constexpr uint64_t kDefaultPrefaultWindow = 64ull << 20;  // 64 MiB bounded lookahead to prevent page-cache/SSD thrash
 
 /// Compute bounded zero-SSD-wear read-ahead window for POSIX prefaulting.
@@ -191,6 +195,20 @@ struct IndexRow {
     Seg segs[3];
     int n_segs = 0;
 };
+
+bool gpu_widen_f16_enabled() {
+    const char* env = std::getenv("STRATA_GPU_WIDEN_F16");
+    if (env == nullptr || env[0] == '\0') return true;
+    return std::strcmp(env, "0") != 0;
+}
+
+bool can_gpu_widen(const IndexRow& r, const Seg& seg, bool gpu_widen_ready, uintptr_t arena_addr) {
+    if (!gpu_widen_ready || seg.conv != Conv::WidenF16) return false;
+    if (seg.src_bytes < kGpuWidenMinSrcBytes) return false;
+    uint64_t dst_start = 0;
+    if (add_overflow_u64(r.dst_off, seg.dst_off, dst_start)) return false;
+    return (((arena_addr & 3u) + (dst_start & 3u)) & 3u) == 0;
+}
 
 constexpr const char* gpu_api_name(const char* cuda_name, const char* hip_name) noexcept {
 #if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
@@ -586,7 +604,11 @@ bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t a
         return false;
     }
     // Validate and plan the kept rows before allocating pinned storage.
-    uint64_t slot_bytes = 0, scratch_bytes = 0;
+    const uintptr_t arena_addr = reinterpret_cast<uintptr_t>(arena_base);
+    const bool gpu_widen_opt = gpu_widen_f16_enabled();
+    uint64_t slot_bytes_cpu = 0, scratch_bytes_cpu = 0;
+    uint64_t slot_bytes_gpu = 0, scratch_bytes_gpu = 0;
+    uint64_t gpu_widen_scratch_bytes = 0;
     for (size_t row_i = 0; row_i < rows.size(); ++row_i) {
         if (skipped[row_i]) continue;
         IndexRow& r = rows[row_i];
@@ -685,14 +707,41 @@ bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t a
             const Seg& seg = segs[si];
             const uint64_t input = std::min(CHUNK, seg.src_bytes);
             const uint64_t output = output_span(seg.conv, input);
-            slot_bytes = std::max(slot_bytes, output);
-            if (seg.conv != Conv::Copy) scratch_bytes = std::max(scratch_bytes, input);
+            slot_bytes_cpu = std::max(slot_bytes_cpu, output);
+            if (seg.conv != Conv::Copy) scratch_bytes_cpu = std::max(scratch_bytes_cpu, input);
+            if (can_gpu_widen(r, seg, gpu_widen_opt, arena_addr)) {
+                // R07: stage raw 16-bit FP16 directly in the pinned slot (half the DMA span)
+                // and expand on GPU via a bounded device scratch buffer (<= CHUNK).
+                slot_bytes_gpu = std::max(slot_bytes_gpu, input);
+                gpu_widen_scratch_bytes = std::max(gpu_widen_scratch_bytes, input);
+            } else {
+                slot_bytes_gpu = std::max(slot_bytes_gpu, output);
+                if (seg.conv != Conv::Copy) scratch_bytes_gpu = std::max(scratch_bytes_gpu, input);
+            }
         }
     }
 
+    // Bounded device scratch (<= CHUNK) for R07 GPU WidenF16; falls back cleanly to CPU widening on OOM.
+    DevGuard gpu_widen_scratch;
+    bool use_gpu_widen = false;
+    if (gpu_widen_opt && gpu_widen_scratch_bytes > 0) {
+        uint64_t dev_bytes = 0;
+        if (!align_up_u64(gpu_widen_scratch_bytes, 256, dev_bytes) &&
+            dev_bytes <= (std::numeric_limits<size_t>::max)() &&
+            cudaMalloc(reinterpret_cast<void**>(&gpu_widen_scratch.p), (size_t) dev_bytes) == cudaSuccess &&
+            gpu_widen_scratch.p != nullptr) {
+            use_gpu_widen = true;
+        } else {
+            (void) cudaGetLastError();
+            gpu_widen_scratch.p = nullptr;
+        }
+    }
+    const uint64_t slot_bytes = use_gpu_widen ? slot_bytes_gpu : slot_bytes_cpu;
+    const uint64_t scratch_bytes = use_gpu_widen ? scratch_bytes_gpu : scratch_bytes_cpu;
+
     // Each in-flight transfer owns its output until its event completes. The
     // CPU finishes each conversion before enqueueing, so its input can be
-    // reused immediately. Verbatim reads land directly in the upload slot.
+    // reused immediately. Verbatim and GPU-widened reads land directly in the upload slot.
     const uint64_t stride = (slot_bytes + 255) & ~uint64_t{255};
     const uint64_t stage_bytes = 2 * stride;
     std::vector<uint8_t> cpu_scratch;
@@ -759,6 +808,13 @@ bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t a
         batch_bytes = 0;
         return true;
     };
+    uint64_t wt_advised_unconsumed = 0;
+    struct WeightsWillneedGuard {
+        uint64_t& rem;
+        ~WeightsWillneedGuard() {
+            if (rem > 0) { strata::platform::willneed_consume(rem); rem = 0; }
+        }
+    } wt_willneed_guard{wt_advised_unconsumed};
     for (size_t row_i = 0; row_i < rows.size(); ++row_i) {
         const IndexRow& r = rows[row_i];
         if (skipped[row_i]) {
@@ -784,14 +840,21 @@ bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t a
             cur_file = r.file;
             advise_sequential(cur.f);
 #if !defined(_WIN32)
-            // Bounded read-ahead prefault window: overlap sequential reads without flooding RAM / causing SSD swap.
+            // R05: Coordinate WeightTable's 64 MiB prefault window with the unified startup WILLNEED budget.
+            if (wt_advised_unconsumed > 0) {
+                strata::platform::willneed_consume(wt_advised_unconsumed);
+                wt_advised_unconsumed = 0;
+            }
             if (prefault_budget > 0) {
+                const uint64_t window = std::min(prefault_budget, strata::platform::willneed_budget_remaining());
                 uint64_t advised = 0;
-                for (size_t j = row_i; j < rows.size() && advised < prefault_budget; ++j) {
+                for (size_t j = row_i; j < rows.size() && advised < window; ++j) {
                     if (rows[j].file != r.file || skipped[j] || rows[j].src_bytes == 0) continue;
-                    const uint64_t take = std::min(rows[j].src_bytes, prefault_budget - advised);
-                    strata::platform::advise_willneed(fileno(cur.f), rows[j].src_off, take);
-                    advised += take;
+                    const uint64_t take = std::min(rows[j].src_bytes, window - advised);
+                    const uint64_t granted = strata::platform::advise_willneed_budgeted(fileno(cur.f), rows[j].src_off, take);
+                    advised += granted;
+                    wt_advised_unconsumed += granted;
+                    if (granted < take) break;
                 }
             }
 #endif
@@ -804,6 +867,64 @@ bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t a
                 (void) upload_stream.sync();
                 err = r.name + ": an fp16 plane with an odd source byte count";
                 return false;
+            }
+            if (can_gpu_widen(r, s, use_gpu_widen, arena_addr)) {
+                if (!flush()) return false;
+                uint64_t done = 0;
+                while (done < s.src_bytes) {
+                    const uint64_t n = std::min(CHUNK, s.src_bytes - done);
+                    const uint64_t out_bytes = output_span(s.conv, n);
+                    const uint64_t out_at = s.dst_off + output_span(s.conv, done);
+                    uint64_t write_off = 0, write_end = 0;
+                    if (add_overflow_u64(r.dst_off, out_at, write_off) ||
+                        add_overflow_u64(write_off, out_bytes, write_end) ||
+                        write_end > arena_bytes || n > stride) {
+                        (void) upload_stream.sync();
+                        err = r.name + ": staging upload would exceed arena bounds";
+                        return false;
+                    }
+                    uint64_t read_off = 0, read_off2 = 0;
+                    if (add_overflow_u64(r.src_off, s.src_off, read_off) ||
+                        add_overflow_u64(read_off, done, read_off2)) {
+                        (void) upload_stream.sync();
+                        err = r.name + ": source read offset overflow";
+                        return false;
+                    }
+                    if (slot_busy[cur_slot]) {
+                        const double u0 = now_ms();
+                        if (cudaEventSynchronize(slot_ev.ev[cur_slot]) != cudaSuccess) {
+                            (void) cudaGetLastError();
+                            (void) upload_stream.sync();
+                            err = "async upload sync failed for " + r.name;
+                            return false;
+                        }
+                        upload_ms += now_ms() - u0;
+                        slot_busy[cur_slot] = false;
+                    }
+                    uint8_t* const sout = stage + cur_slot * stride;
+                    if (!read_at(cur.f, read_off2, sout, (size_t) n, err, r.name.c_str())) {
+                        (void) upload_stream.sync();
+                        return false;
+                    }
+                    const double u0 = now_ms();
+                    if (cudaMemcpyAsync(gpu_widen_scratch.p, sout, (size_t) n, cudaMemcpyHostToDevice,
+                                        upload_stream.s) != cudaSuccess ||
+                        launch_widen_f16_to_f32(reinterpret_cast<float*>(dst_base + write_off),
+                                                reinterpret_cast<const uint16_t*>(gpu_widen_scratch.p),
+                                                n / 2, upload_stream.s) != cudaSuccess ||
+                        cudaEventRecord(slot_ev.ev[cur_slot], upload_stream.s) != cudaSuccess) {
+                        (void) cudaGetLastError();
+                        (void) upload_stream.sync();
+                        err = std::string(gpu_api_name("cudaMemcpyAsync", "hipMemcpyAsync")) +
+                              " / GPU WidenF16 failed for " + r.name;
+                        return false;
+                    }
+                    upload_ms += now_ms() - u0;
+                    slot_busy[cur_slot] = true;
+                    cur_slot ^= 1;
+                    done += n;
+                }
+                continue;
             }
             uint64_t done = 0;
             while (done < s.src_bytes) {
@@ -919,6 +1040,11 @@ bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t a
             }
         }
 
+        if (wt_advised_unconsumed > 0 && r.src_bytes > 0) {
+            const uint64_t rel = std::min<uint64_t>(r.src_bytes, wt_advised_unconsumed);
+            strata::platform::willneed_consume(rel);
+            wt_advised_unconsumed -= rel;
+        }
         table_[r.name] = make_weight_ref(r, dst_base + r.dst_off, true);
 
         ++report_.tensors;

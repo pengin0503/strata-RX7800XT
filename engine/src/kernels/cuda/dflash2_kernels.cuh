@@ -117,6 +117,36 @@ static const Df2DevicePropsEntry* df2_current_device_props() {
     return df2_device_props_for(dev);
 }
 
+constexpr float kDf2Log2E = 1.4426950408889634f;
+
+// Lane 17: Shelf Wave32 DFlash2/Verify optimizations for RDNA3/gfx1101 (default ON, opt-out via STRATA_SHELF_SPEC_OPT=0).
+static bool df2_shelf_spec_opt_enabled() {
+    static std::atomic<int> cached{-2};  // -2 uninit, 0 off, 1 force-on, 2 def-on, 3 def-off
+    int st = cached.load(std::memory_order_relaxed);
+    if (st == -2) {
+        const char* v = std::getenv("STRATA_SHELF_SPEC_OPT");
+        if (v != nullptr && v[0] != '\0') {
+            st = (std::atoi(v) != 0) ? 1 : 0;
+        } else {
+#if defined(__HIP_PLATFORM_AMD__) || defined(STRATA_USE_HIP) || defined(__HIPCC__)
+            const char* off11 = std::getenv("STRATA_GFX11_DEFAULTS");
+            st = (off11 != nullptr && off11[0] == '0') ? 3 : 2;
+#else
+            st = 3;
+#endif
+        }
+        cached.store(st, std::memory_order_relaxed);
+    }
+    if (st == 0 || st == 3) return false;
+    if (st == 1) return true;
+#if defined(__HIP_PLATFORM_AMD__) || defined(STRATA_USE_HIP) || defined(__HIPCC__)
+    const Df2DevicePropsEntry* props = df2_current_device_props();
+    return props != nullptr && props->is_rdna34;
+#else
+    return false;
+#endif
+}
+
 template <int O>
 __device__ __forceinline__ int df2_xmov_i32(int v) { return strata::core::wave32_shfl_xor_i32<O>(v); }
 template <int O>
@@ -179,6 +209,29 @@ __global__ void __launch_bounds__(256) conv_kernel(const float* __restrict__ x, 
     out[i] = resid ? __ldg(resid + i) + acc : acc;
 }
 
+// Shelf grouped_dynamic_conv Wave32 optimization: 2D grid (eliminates i / H div), hoisted has_prev & group index,
+// and 16B float4 vectorized load/store when aligned.
+__global__ void __launch_bounds__(256, 4) conv_w32_kernel(
+    const float* __restrict__ x, const float* __restrict__ dyn, int dyn_stride,
+    const float* __restrict__ base, const float* __restrict__ resid, float* __restrict__ out,
+    int rows, int H, int group) {
+    const int b = blockIdx.y;
+    if (b >= rows) return;
+    const int c = blockIdx.x * 256 + threadIdx.x;
+    if (c >= H) return;
+    const int groups = H / group;
+    const int g_idx = c / group;
+    const size_t row_off = (size_t) b * (size_t) H + (size_t) c;
+    const float* const dyn_b = dyn + (size_t) b * (size_t) dyn_stride + g_idx;
+    const float k0 = __ldg(base + c) + __ldg(dyn_b);
+    float acc = k0 * __ldg(x + row_off);
+    if (b > 0) {
+        const float k1 = __ldg(base + H + c) + __ldg(dyn_b + groups);
+        acc = fmaf(k1, __ldg(x + row_off - (size_t) H), acc);
+    }
+    out[row_off] = resid ? (__ldg(resid + row_off) + acc) : acc;
+}
+
 __device__ __forceinline__ void df2_rope_write_cos_sin(double inv, int32_t pos_r, float* __restrict__ table, int r, int i) {
     double ang = (double) pos_r * inv;
     const double two_pi = 6.283185307179586476925286766559;
@@ -221,6 +274,7 @@ constexpr int PS = 36;    // stride of the transposed probabilities P[key][query
 #else
 #define STRATA_DF2_ATTN_BOUNDS __launch_bounds__(128)
 #endif
+template <bool UseExp2 = false>
 __global__ void STRATA_DF2_ATTN_BOUNDS attn_part_kernel(const float* __restrict__ q, const float* __restrict__ kring, const float* __restrict__ vring,
                                                        const float* __restrict__ kblk, const float* __restrict__ vblk,
                                                        const int32_t* __restrict__ anchor_pos, int ring_slots, int window, float* __restrict__ part, int variant,
@@ -246,7 +300,7 @@ __global__ void STRATA_DF2_ATTN_BOUNDS attn_part_kernel(const float* __restrict_
         if (tid < 64) pbase[(tid >> 1) * 130 + 128 + (tid & 1)] = 0.0f;
         return;
     }
-    const float scale = rsqrtf((float) HD);
+    const float scale = UseExp2 ? (rsqrtf((float) HD) * kDf2Log2E) : rsqrtf((float) HD);
     for (int i = tid; i < 32 * HD / 4; i += 128) {   // Q: 32 queries x 128, float4
         const int a = i >> 5, d4 = i & 31;
         const int row = a >> 2, g = a & 3;
@@ -271,6 +325,18 @@ __global__ void STRATA_DF2_ATTN_BOUNDS attn_part_kernel(const float* __restrict_
     auto fetch = [&](int k0, float4 (&reg)[8], const float* ring, const float* blk) {
         const float* const rbase = ring + ring_head_off;
         const float* const bbase = blk + blk_head_off;
+        const int slot0 = (lo + k0) % ring_slots;
+        if constexpr (UseExp2) {
+            // Shelf gqa_scan_contiguous fast path: zero wrap/bounds branches when 32-key tile fits contiguously in ring.
+            if (k0 + 32 <= nctx && slot0 + 32 <= ring_slots) {
+                const float* const rptr = rbase + (size_t) (slot0 + fetch_t0) * HD;
+#pragma unroll
+                for (int u = 0; u < 8; ++u) {
+                    reg[u] = __ldg(reinterpret_cast<const float4*>(rptr + (size_t) (u * 4) * HD));
+                }
+                return;
+            }
+        }
         int slot = (lo + k0 + fetch_t0) % ring_slots;
 #pragma unroll
         for (int u = 0; u < 8; ++u) {
@@ -342,11 +408,11 @@ __global__ void STRATA_DF2_ATTN_BOUNDS attn_part_kernel(const float* __restrict_
             tmax = fmaxf(tmax, df2_xmov_f32<2>(tmax));
             const float m_old = m_s[qi];
             const float mn = fmaxf(m_old, tmax);
-            const float corr = (m_old == -INFINITY) ? 0.0f : __expf(m_old - mn);
+            const float corr = (m_old == -INFINITY) ? 0.0f : (UseExp2 ? exp2f(m_old - mn) : __expf(m_old - mn));
             float psum = 0.0f;
 #pragma unroll
             for (int u = 0; u < 8; ++u) {
-                const float p = v[u] == -INFINITY ? 0.0f : __expf(v[u] - mn);
+                const float p = v[u] == -INFINITY ? 0.0f : (UseExp2 ? exp2f(v[u] - mn) : __expf(v[u] - mn));
                 Ps[(sub * 8 + u) * PS + qi] = p;
                 psum += p;
             }
@@ -417,6 +483,7 @@ constexpr int AS_H = 136;   // 16-byte aligned FP16 Q/K stride (272 B)
 constexpr int VS_H = 40;    // 16-byte aligned FP16 transposed V[d][t] stride (80 B = 32 keys + 8 pad)
 constexpr int PS_H = 40;    // 16-byte aligned FP16 P[q][t] stride (80 B = 32 keys + 8 pad)
 
+template <bool UseExp2 = false>
 __global__ void __launch_bounds__(128, 2) attn_part_wmma_gfx11_kernel(
     const float* __restrict__ q, const float* __restrict__ kring, const float* __restrict__ vring,
     const float* __restrict__ kblk, const float* __restrict__ vblk,
@@ -449,7 +516,7 @@ __global__ void __launch_bounds__(128, 2) attn_part_wmma_gfx11_kernel(
         if (tid < 64) pbase[(tid >> 1) * 130 + 128 + (tid & 1)] = 0.0f;
         return;
     }
-    const float scale = rsqrtf((float) HD);
+    const float scale = UseExp2 ? (rsqrtf((float) HD) * kDf2Log2E) : rsqrtf((float) HD);
     for (int i = tid; i < 32 * HD / 4; i += 128) {
         const int a = i >> 5, d4 = i & 31;
         const int row = a >> 2, g = a & 3;
@@ -476,6 +543,17 @@ __global__ void __launch_bounds__(128, 2) attn_part_wmma_gfx11_kernel(
     auto fetch = [&](int k0, float4 (&reg)[8], const float* ring, const float* blk) {
         const float* const rbase = ring + ring_head_off;
         const float* const bbase = blk + blk_head_off;
+        const int slot0 = (lo + k0) % ring_slots;
+        if constexpr (UseExp2) {
+            if (k0 + 32 <= nctx && slot0 + 32 <= ring_slots) {
+                const float* const rptr = rbase + (size_t) (slot0 + fetch_t0) * HD;
+#pragma unroll
+                for (int u = 0; u < 8; ++u) {
+                    reg[u] = __ldg(reinterpret_cast<const float4*>(rptr + (size_t) (u * 4) * HD));
+                }
+                return;
+            }
+        }
         int slot = (lo + k0 + fetch_t0) % ring_slots;
 #pragma unroll
         for (int u = 0; u < 8; ++u) {
@@ -537,12 +615,12 @@ __global__ void __launch_bounds__(128, 2) attn_part_wmma_gfx11_kernel(
             tmax = fmaxf(tmax, df2_xmov_f32<2>(tmax));
             const float m_old = m_s[qi];
             const float mn = fmaxf(m_old, tmax);
-            const float corr = (m_old == -INFINITY) ? 0.0f : __expf(m_old - mn);
+            const float corr = (m_old == -INFINITY) ? 0.0f : (UseExp2 ? exp2f(m_old - mn) : __expf(m_old - mn));
             float psum = 0.0f;
             _Float16 ph[8];
 #pragma unroll
             for (int u = 0; u < 8; ++u) {
-                const float p = v[u] == -INFINITY ? 0.0f : __expf(v[u] - mn);
+                const float p = v[u] == -INFINITY ? 0.0f : (UseExp2 ? exp2f(v[u] - mn) : __expf(v[u] - mn));
                 ph[u] = (_Float16) p;
                 psum += p;
             }
@@ -884,6 +962,7 @@ __device__ __forceinline__ void quant_block(float v, int blk, int col, int K, in
 #else
 #define STRATA_DF2_MERGE_BOUNDS __launch_bounds__(HD)
 #endif
+template <bool UseExp2 = false>
 __global__ void STRATA_DF2_MERGE_BOUNDS attn_merge_kernel(const float* __restrict__ part, int8_t* __restrict__ xq, float* __restrict__ xd, int nh) {
     const int a = blockIdx.x;                      // qgrp * 32 + qi
     const int qgrp = a >> 5, qi = a & 31, d = threadIdx.x, n_qgrp = nh >> 2;
@@ -903,7 +982,7 @@ __global__ void STRATA_DF2_MERGE_BOUNDS attn_merge_kernel(const float* __restric
         const float mc = mcs[c];
         if (mc == -INFINITY) continue;
         const float* p = p0 + (size_t) c * chunk_stride;
-        const float w = __expf(mc - M);
+        const float w = UseExp2 ? exp2f(mc - M) : __expf(mc - M);
         L += __ldg(p + 1) * w;
         o = fmaf(__ldg(p + 2 + d), w, o);
     }

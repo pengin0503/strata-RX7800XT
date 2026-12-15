@@ -11,13 +11,33 @@
         const WeightRef* w_router = v.get("ffn_gate_inp.weight");
         // S26 STRATA_LFUSE=1: the shared expert's gate row rides in the router GEMV launch, its sigmoid + row scale
         // move into the combine, gate + up share one launch (all bitwise; resident combine path, 2-8 rows only)
-        const WeightRef* w_sgi = lfuse_gate && n > 1 && n <= 8 ? v.get("ffn_gate_inp_shexp.weight") : nullptr;
+        // Lane 14 (STRATA_SHELF_MOE_OPT): extend Phase-0 Router+SharedGate co-launch and lfuse_pair to T=1 (n >= 1).
+        const int lfuse_min_n = shelf_moe_opt ? 1 : 2;
+        const WeightRef* w_sgi = lfuse_gate && n >= lfuse_min_n && n <= 8 ? v.get("ffn_gate_inp_shexp.weight") : nullptr;
         bool sg_ready = false;
         const bool native_router_256 = use_router_256 &&
                                        w_router != nullptr && w_router->kind == WeightKind::Bf16InF32 &&
                                        native_router_topk_supported((int) NE, (int) K);
-        const bool native_router_batched = dec_batch && n > 1 && w_router != nullptr && native_router_enabled() &&
+        const bool native_router_batched = dec_batch && (n > 1 || (shelf_moe_opt && native_router_256)) &&
+                                           w_router != nullptr && native_router_enabled() &&
                                            ((NE == 512 && K == 10) || native_router_256);
+        const int tail_rank = tail_renorm_env ? strata::core::tail_skip_rank() : 0;
+        const bool swift_mid_pre = dev_hits && swift_topk_.enabled() && SwiftMidTopK::middle(l);
+        const bool post_route_mutators =
+            (route_prior > 0.0f && NE == 512 && K == 10 && hits_.d_res != nullptr) ||
+            (route_resident_cfg().margin > 0.0f && NE == 512 && K == 10 && hits_.d_res != nullptr) ||
+#if defined(STRATA_USE_HIP)
+            (dev_hits && swift_resident_margin_ > 0.f) ||
+#endif
+            (rs_on_ && G == 1 && n <= 16 && T <= 16) ||
+            (tail_rank > 0 && !ar_on() && !batch_rec_ && remote_opt_ == nullptr && hits_.d_res != nullptr) ||
+            (cold_topk_cfg.enabled && !ar_on() && !batch_rec_ && remote_opt_ == nullptr && hits_.d_res != nullptr) ||
+            swift_mid_pre;
+        // Lane 14 (Shelf Issue #30): fuse router softmax+top8 with resident_plan / resident_hits_plan in 1 launch.
+        const bool shelf_fused_router_plan =
+            shelf_moe_opt && native_router_batched && NE == 256 && K == 8 && n >= 1 && n <= 16 &&
+            !post_route_mutators && hits_.d_res != nullptr && (ar_on() || dev_hits || device_plan_);
+        bool plan_done_by_router = false;
         if (native_router_batched) {
             try {
                 if (w_sgi != nullptr)
@@ -27,10 +47,21 @@
                 if (!sg_ready)
                 bf16_gemv_fp32_mmvf_multi(mixed_ + tb * N, N, (const uint16_t*) w_router->data, logits_ + tb * NE, NE, N,
                                           NE, n, cs);
-                if (NE == 512 && K == 10)
+                if (shelf_fused_router_plan) {
+                    const bool is_all_res = ar_on() || (!dev_hits && device_plan_);
+                    native_router_plan_256_k8_shelf(
+                        logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, n,
+                        hits_.d_res + l * g.n_expert, hits_.cache_base, slot_off_d_, (long long) hits_.blob,
+                        plan_ + (size_t) grp * (size_t) (plan_i32_ + 16), (long long) max_t_ * K, is_all_res,
+                        (!ar_on() && device_plan_) ? (skip_ + grp) : nullptr,
+                        (!ar_on() && device_plan_) ? (uint32_t) (step_idx * G + grp + 1) : 0u,
+                        ar_on() ? m_plan_err_ : nullptr, cs);
+                    plan_done_by_router = true;
+                } else if (NE == 512 && K == 10) {
                     native_router_top10_multi(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, n, cs);
-                else
+                } else {
                     native_router_topk(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, (int) NE, (int) K, n, cs);
+                }
             } catch (const std::exception& e) { err = "verify router: " + std::string(e.what()); return false; }
         } else if (dec_batch && route_window_on()) {
             // a router the native one does not take (it is 512 x 10 only: the Coder's 256 experts) for the whole
@@ -80,7 +111,6 @@
 #endif
         if (rs_on_ && G == 1 && n <= 16 && T <= 16)
             strata::kernels::route_marginal_stats(ids_ + tb * K, n, (int) K, rs_dev_ + ((size_t) T * (size_t) g.n_layers + (size_t) l) * 16, cs);
-        const int tail_rank = tail_renorm_env ? strata::core::tail_skip_rank() : 0;
         if (tail_rank > 0 && !ar_on() && !batch_rec_ && remote_opt_ == nullptr && hits_.d_res != nullptr) {
             route_tail_renorm(ids_ + tb * K, w_ + tb * K, hits_.d_res + l * g.n_expert, n, (int) K, (int) g.n_expert,
                               tail_rank, cs);
@@ -93,6 +123,7 @@
                                     static_cast<float>(cold_topk_cfg.weight_threshold), cs);
         }
         if (ar_on()) {
+            if (!plan_done_by_router)
             resident_plan(ids_ + tb * K, n * (int) K, (int) K, hits_.d_res + l * g.n_expert, (int) g.n_expert,
                           hits_.cache_base, slot_off_d_, (long long) hits_.blob,
                           plan_ + (size_t) grp * (size_t) (plan_i32_ + 16), (long long) max_t_ * K, nullptr, 0, cs, m_plan_err_);
@@ -108,11 +139,11 @@
                                     plan_ + (size_t) grp * (size_t) (plan_i32_ + 16), (long long) max_t_ * K, cs);
             } else
 #endif
-            if (dev_hits)
+            if (dev_hits && !plan_done_by_router)
                 resident_hits_plan(ids_ + tb * K, n * (int) K, (int) K, hits_.d_res + l * g.n_expert, (int) g.n_expert,
                                    hits_.cache_base, slot_off_d_, (long long) hits_.blob,
                                    plan_ + (size_t) grp * (size_t) (plan_i32_ + 16), (long long) max_t_ * K, cs);
-            else if (device_plan_)   // E-6: every routed expert resident: this group's plan without the host
+            else if (device_plan_ && !plan_done_by_router)   // E-6: every routed expert resident: this group's plan without the host
                 resident_plan(ids_ + tb * K, n * (int) K, (int) K, hits_.d_res + l * g.n_expert, (int) g.n_expert,
                               hits_.cache_base, slot_off_d_, (long long) hits_.blob,
                               plan_ + (size_t) grp * (size_t) (plan_i32_ + 16), (long long) max_t_ * K, skip_ + grp,
@@ -168,7 +199,7 @@
                 shared_expert_multi(n, xm, sh_bf16_ + tb * N, nsw, (const uint16_t*) wgi->data, sh_gate_ + (size_t) tb * g.n_ff,
                                     sh_up_ + (size_t) tb * g.n_ff, sh_g_ + tb, shared_ + tb * N, N, g.n_ff, sh_stream,
                                     (qdedup || sh_q8_reuse) ? (const void*) (nat_xq_ + (size_t) tb * (N / 32) * 36) : nullptr,
-                                    (sg_ready ? 1 : 0) | (lfuse_pair && n > 1 && n <= 8 ? 2 : 0));
+                                    (sg_ready ? 1 : 0) | (lfuse_pair && n >= lfuse_min_n && n <= 8 ? 2 : 0));
                 sg_gated_[grp] = sg_ready;
             } catch (const std::exception& e) {
                 err = std::string("verify shared expert: ") + e.what();

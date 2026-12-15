@@ -155,6 +155,19 @@ class UnknownPreTokenizerAtStart(unittest.TestCase):
             self.assertIn("the model's tokenizer (", err.getvalue())
             self.assertNotIn("Traceback", err.getvalue())
 
+    def test_pack_load_returns_the_pre_tokenizer_and_a_working_tokenizer(self):
+        from serve import server
+        with tempfile.TemporaryDirectory() as d:
+            t = Path(d) / "tokenizer"
+            t.mkdir()
+            (t / "vocab.json").write_text(json.dumps({"a": 0, "b": 1, "ab": 2}), encoding="utf-8")
+            (t / "merges.txt").write_text("a b", encoding="utf-8")
+            (t / "token_type.json").write_text(json.dumps([1, 1, 1]), encoding="utf-8")
+            (t / "tokenizer.json").write_text(json.dumps({"pre": "qwen35", "special_ids": {}}), encoding="utf-8")
+            tok, pre = server._load_tokenizer_files(t)
+            self.assertEqual(pre, "qwen35")
+            self.assertEqual(tok.encode("ab"), [2])
+
 
 class Golden(unittest.TestCase):
     def check(self, cls_for_case, cases):

@@ -10308,6 +10308,25 @@ def _ensure_shape_tokenizer(cfg: dict, tpath: Path) -> bool:
     return (tpath / "vocab.json").exists()
 
 
+def _load_tokenizer_files(tpath: Path):
+    """Build the pack tokenizer; the source vocab dict and merge list die with this frame."""
+    import strata_tokenizer as ST
+    vocab = json.loads((tpath / "vocab.json").read_text(encoding="utf-8"))
+    tokens = [None] * len(vocab)
+    for t, i in vocab.items():
+        tokens[i] = t
+    merges = (tpath / "merges.txt").read_text(encoding="utf-8").split("\n")
+    types = json.loads((tpath / "token_type.json").read_text(encoding="utf-8"))
+    tcfg = {}
+    try:                                                # the pack's pre-tokenizer name and special ids
+        tcfg = json.loads((tpath / "tokenizer.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        pass
+    pre = tcfg.get("pre")
+    tok = ST.Tokenizer(tokens, merges, types, pre or "qwen35", tcfg.get("special_ids") or None)
+    return tok, pre
+
+
 def thinking_level_line(config_effort: str | None, inkling: bool) -> str | None:
     """The start-up line about the thinking level of requests that name none, or None when nothing is set.  It names only a
     level that is used (#7035): the config's `reasoning_effort` (every model), else, for Inkling-2-Mini, the level it falls
@@ -10540,22 +10559,14 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         ap.error(f"the model's tokenizer is missing ({tpath / 'vocab.json'}); run setup again")
     if (tpath / "vocab.json").exists():
         import strata_tokenizer as ST
-        vocab = json.loads((tpath / "vocab.json").read_text(encoding="utf-8"))
-        tokens = [None] * len(vocab)
-        for t, i in vocab.items():
-            tokens[i] = t
-        merges = (tpath / "merges.txt").read_text(encoding="utf-8").split("\n")
-        types = json.loads((tpath / "token_type.json").read_text(encoding="utf-8"))
-        try:                                            # the pack's pre-tokenizer name and special ids
-            tcfg = json.loads((tpath / "tokenizer.json").read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            pass
         try:
-            tok = ST.Tokenizer(tokens, merges, types, tcfg.get("pre") or "qwen35", tcfg.get("special_ids") or None)
+            tok, pre = _load_tokenizer_files(tpath)
         except ST.UnknownPreTokenizer as e:             # a model with its own splitting rule: stop here, never split with another's
             ap.error(f"the model's tokenizer ({tpath}): {e}")
-    if a.engine == "strata" and not cfg.get("arch") and arch_from_tokenizer(None, tcfg.get("pre")):
-        cfg["arch"] = arch_from_tokenizer(None, tcfg.get("pre"))
+    else:
+        pre = None
+    if a.engine == "strata" and not cfg.get("arch") and arch_from_tokenizer(None, pre):
+        cfg["arch"] = arch_from_tokenizer(None, pre)
         print(f"[strata] inferred model family {cfg['arch']} from the tokenizer; "
               f"add \"arch\": \"{cfg['arch']}\" to the config to say it outright", flush=True)
     hub = hub_from_config(cfg, a.mcp_config)            # before the minutes of loading: a bad entry stops here

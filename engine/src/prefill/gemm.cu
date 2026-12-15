@@ -11,6 +11,10 @@
 #ifdef STRATA_USE_HIP
 #include "wmma_gemm.h"
 #endif
+#if defined(STRATA_WMMA_GFX11)
+#include "strata/prefill/shared_pfg.hpp"
+#include "prefill_env_config.hpp"
+#endif
 
 #include <cublas_v2.h>
 #include <cuda_fp16.h>
@@ -844,6 +848,51 @@ void Gemm::f16_inplace(const uint16_t* X, const uint16_t* W, float* Y, int64_t T
     }
 #else
     (void) X; (void) W; (void) Y; (void) T; (void) N; (void) K; (void) ldy;
+#endif
+}
+
+bool Gemm::native_shared_pfg(const uint16_t* x, const void* gate, const void* up, uint16_t* h,
+                             int64_t t, int64_t n, int64_t k) {
+#if defined(STRATA_USE_HIP) && defined(STRATA_WMMA_GFX11) && !defined(STRATA_PREFILL_MMQ)
+    if (t < shared_pfg::kMinTokens || !env_cfg::flag_default_off("STRATA_PF_SHARED_PFG")) return false;
+    const PfGemmEnv pf = pf_gemm_env();
+    if (!pf.pf_on || t < pf.min_t || wmma_gemm_flags().wmma_v2 || f16_io_ || side_scratch_ ||
+        env_cfg::f16_range() || env_cfg::dbg_nan() || env_cfg::flag_default_off("STRATA_COLD_TRACE")) return false;
+    // Preserve a caller's weight-cache policy and all non-S23 dispatches.
+    const char* cache = std::getenv("STRATA_PF_W16_CACHE_MIB");
+    if (w16_budget_ > 0 || (cache ? std::strcmp(cache, "0") != 0 : w16_auto_default_().load())) return false;
+    if (!shared_pfg::shape(t, n, k, scratch_elems_, pf.pad_on) || !x || !gate || !up || !h || !scratch_ ||
+        ((reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(scratch_)) & 15u) != 0u ||
+        ((reinterpret_cast<uintptr_t>(gate) | reinterpret_cast<uintptr_t>(up) | reinterpret_cast<uintptr_t>(h)) & 1u) != 0u ||
+        !strata_pf_shared_pfg_available()) return false;
+    const int64_t ld = shared_pfg::weight_stride(pf.pad_on);
+    uint16_t* const w_up = scratch_ + n * ld;
+    constexpr int q8_0 = 8;
+    // The reference's decoder handles plain and registered packed Q8_0.
+    // Both images occupy separate slices of the existing GEMM scratch;
+    // all readers and writers remain on the same ordered stream.
+    if (pf.pad_on) {
+        if (!strata::kernels::dequant_f16_ld(q8_0, gate, 0, n, k, ld, scratch_, stream_) ||
+            !strata::kernels::dequant_f16_ld(q8_0, up, 0, n, k, ld, w_up, stream_)) {
+            std::fprintf(stderr, "prefill: failed to decode shared Q8_0 PFG weight images\n");
+            std::exit(1);
+        }
+    } else {
+        strata::kernels::dequant_f16(q8_0, gate, 0, n, k, scratch_, stream_);
+        strata::kernels::dequant_f16(q8_0, up, 0, n, k, w_up, stream_);
+    }
+    if (!strata_pf_shared_pfg_f16(x, scratch_, w_up, h, t, ld, stream_)) {
+        std::fprintf(stderr, "prefill: failed to launch shared gate/up PFG SwiGLU\n");
+        std::exit(1);
+    }
+    static std::atomic<bool> told{false};
+    if (!told.exchange(true, std::memory_order_relaxed))
+        std::fprintf(stderr, "strata prefill: paired shared PFG SwiGLU (%lld tokens, weight stride %lld)\n",
+                     (long long)t, (long long)ld);
+    return true;
+#else
+    (void) x; (void) gate; (void) up; (void) h; (void) t; (void) n; (void) k;
+    return false;
 #endif
 }
 

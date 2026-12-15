@@ -17,6 +17,7 @@
 #endif
 
 #include <cuda_runtime.h>
+#include "strata/kernels/qsa_wide_masks.hpp"
 #include "strata/core/hip_wave32_primitives.cuh"
 
 #include <atomic>
@@ -449,9 +450,24 @@ bool qsa_block_topk_cluster(const float* scores, const int32_t* steps, int64_t n
 #endif
 }
 
+#if defined(__HIPCC__) && defined(STRATA_USE_HIP) && defined(__linux__)
+bool try_qsa_block_topk_wide_masks(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks,
+                                  int64_t cap, const QsaShapes& s, int32_t* ids, void* stream) {
+    if (nq <= 0 || max_blocks <= 0 || max_blocks > QsaWideMasks::kMaxPitch ||
+        s.idx_block != R || s.idx_top_k != 2048 || cap != 2051 || !env_is_1("STRATA_QSA_WIDE_MASKS"))
+        return false;
+    const auto* device = qsa_current_device_props();
+    if (!device || device->warp_size != 32 || !gfx_arch_is(device->gcn_arch_name, "gfx1101")) return false;
+    block_topk_wide_kernel<false, true><<<(unsigned) nq, TK_T, 0, (cudaStream_t) stream>>>(scores, steps, max_blocks, cap, ids);
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) { std::fprintf(stderr, "qsa_block_topk mask replay: %s\n", cudaGetErrorString(e)); std::exit(1); }
+    return true;
+}
+#endif
+
 static void qsa_block_topk_impl(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks,
                                 int64_t cap, const QsaShapes& s, int32_t* ids, void* stream, int64_t active_blocks,
-                                bool old) {
+                                bool old, [[maybe_unused]] bool long_decode = false) {
     // keys in registers when every query's blocks fit (contexts up to ~135K cells), else (CUDA) the same threads
     // reading them from memory; the same ids. STRATA_TOPK_OLD=1: the original kernel
     if (nq <= 0) return;
@@ -530,6 +546,20 @@ static void qsa_block_topk_impl(const float* scores, const int32_t* steps, int64
             block_topk_sample_kernel<<<(unsigned) nq, TK_T, 0, (cudaStream_t) stream>>>(scores, steps, max_blocks, cap, ids);
             block_topk_wide_kernel<true><<<(unsigned) nq, TK_T, 0, (cudaStream_t) stream>>>(scores, steps, max_blocks, cap, ids);
         } else
+#endif
+#if defined(__HIPCC__) && defined(STRATA_USE_HIP) && defined(__linux__)
+        // Decode opts into a length-keyed graph variant; no live positions
+        // are latched in arguments. Prefill already knows each tile's bound.
+        if ((long_decode || (counted && reach >= 32768)) &&
+            try_qsa_block_topk_wide_masks(scores, steps, nq, max_blocks, cap, s, ids, stream)) {
+            static thread_local bool reported[2]{};
+            if (!reported[long_decode]) {
+                std::fprintf(stderr, "qsa topk: gfx1101 wide mask replay %s stride=%lld\n",
+                             long_decode ? "decode" : "prefill", (long long) max_blocks);
+                reported[long_decode] = true;
+            }
+            return;
+        }
 #endif
         block_topk_wide_kernel<false><<<(unsigned) nq, TK_T, 0, (cudaStream_t) stream>>>(scores, steps, max_blocks, cap, ids);
     } else if (reach <= (int64_t) TK_T * 11) {
@@ -753,7 +783,7 @@ void qsa_block_topk_long(const float* scores, const int32_t* steps, int64_t nq, 
             qsa_block_topk_multi(scores, steps, nq, max_blocks, cap, ids, stream, multi_scratch))
             return;
     }
-    qsa_block_topk_impl(scores, steps, nq, max_blocks, cap, s, ids, stream, active_blocks, old);
+    qsa_block_topk_impl(scores, steps, nq, max_blocks, cap, s, ids, stream, active_blocks, old, active_blocks <= 0);
 }
 
 void qsa_block_scores_long(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps, int64_t nq,

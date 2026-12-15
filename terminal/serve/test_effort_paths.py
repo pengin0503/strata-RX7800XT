@@ -9,7 +9,10 @@ This pins the prompt each form produces, over the three APIs, the Chat settings 
 """
 from __future__ import annotations
 
+import hashlib
 import json
+import os
+import tempfile
 import sys
 import unittest
 import urllib.error
@@ -188,6 +191,106 @@ class EffortPaths(unittest.TestCase):
         self.assertEqual(self.level("/v1/chat/completions", {**agent, "chat_template_kwargs": {"enable_thinking": True, "reasoning_effort": "high"}}), "xhigh")
         # the same flag in the plain (no tools) body the direct chat sends alongside a budget
         self.assertEqual(self.level("/v1/chat/completions", {"messages": MSG, "chat_template_kwargs": {"enable_thinking": False}, "reasoning_effort": "none"}), "none")
+
+
+# A minimal template with the published Swift Qwen4 effort contract. Set
+# STRATA_TEST_SWIFT_QWEN4_HEADER to replay the same HTTP tests against the
+# exact GGUF tokenizer and original template without loading any weights.
+SWIFT_EFFORT_TEMPLATE = """{%- set effort = 'off' if enable_thinking is defined and not enable_thinking
+                        else reasoning_effort | default('high') -%}
+{%- if effort not in ('low', 'high', 'xhigh', 'off') -%}
+{{ raise_exception('unsupported reasoning effort') }}
+{%- endif -%}
+{{ '<|im_start|>system\nReasoning effort is set to ' ~ effort ~ '.<|im_end|>\n' }}
+{%- for message in messages -%}
+{{ '<|im_start|>' ~ message.role ~ '\n' ~ message.content ~ '<|im_end|>\n' }}
+{%- endfor -%}
+{{ '<|im_start|>assistant\n<think>' ~ ('</think>\n' if effort == 'off' else '\n') }}
+"""
+
+
+class SwiftQwen4Effort(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        p = os.environ.get("STRATA_TEST_SWIFT_QWEN4_HEADER")
+        if p:
+            sys.path.insert(0, str(ROOT / "tools"))
+            from gguf_reader import GGUFFile
+            from strata_tokenizer import Tokenizer
+            with open(p, "rb") as source:
+                digest = hashlib.sha256(source.read(11_006_688)).hexdigest()
+            if digest != "d2c4988b56c1358e503a79285542a9aec42cccf75aac7ea907590e14b0bf7d61":
+                raise ValueError("STRATA_TEST_SWIFT_QWEN4_HEADER must match the pinned public Swift header")
+            md = GGUFFile(Path(p)).metadata
+            cls.tok = Tokenizer._from_gguf_metadata(md)
+            template = md["tokenizer.chat_template"]
+        else:
+            cls.tok = ByteTokenizer()
+            cls.tok.pre = "qwen4"
+            template = SWIFT_EFFORT_TEMPLATE
+        work = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(work.cleanup)
+        path = Path(work.name) / "chat_template.jinja"
+        path.write_text(template, encoding="utf-8")
+        cls.engine = MockEngine(cls.tok, "<think>hm</think>ok", max_context=8192)
+        cls.svc = Service(cls.engine, cls.tok, ChatTemplate(path))
+        cls.httpd = serve(cls.svc, port=0)
+        cls.addClassCleanup(cls.httpd.server_close)
+        cls.addClassCleanup(cls.httpd.shutdown)
+        cls.base = f"http://127.0.0.1:{cls.httpd.server_address[1]}"
+
+    post = EffortPaths.post
+
+    def test_swift_template_keeps_high_distinct_and_accepts_medium_clients(self):
+        for path, body, want in (
+            ("/v1/chat/completions", {"messages": MSG}, "high"),
+            ("/v1/chat/completions", {"messages": MSG, "reasoning_effort": "high"}, "high"),
+            ("/v1/chat/completions", {"messages": MSG, "reasoning_effort": "xhigh"}, "xhigh"),
+            ("/v1/chat/completions", {"messages": MSG, "chat_template_kwargs": {"reasoning_effort": "medium"}}, "high"),
+            ("/v1/chat/completions", {"messages": MSG, "chat_template_kwargs": {"enable_thinking": False}}, "off"),
+            ("/v1/responses", {"input": "hello", "reasoning": {"effort": "medium"}}, "high"),
+            ("/v1/responses", {"input": "hello", "reasoning": {"effort": "low"}}, "low"),
+            ("/v1/messages", {"messages": MSG, "max_tokens": 50, "output_config": {"effort": "high"}}, "high"),
+            ("/v1/messages", {"messages": MSG, "max_tokens": 50, "thinking": {"type": "enabled", "budget_tokens": 4096}}, "high"),
+        ):
+            with self.subTest(path=path, args=body):
+                self.assertEqual(self.post(path, body), 200)
+                prompt = self.tok.decode(self.engine.last_prompt)
+                self.assertIn(f"Reasoning effort is set to {want}.", prompt)
+                self.assertEqual(prompt.rstrip().endswith("</think>"), want == "off")
+        self.assertEqual(self.post("/v1/chat/completions", {"messages": MSG, "reasoning_effort": "huge"}), 400)
+
+    def test_qwen4_vocabulary_alone_does_not_change_a_legacy_template(self):
+        tok = ByteTokenizer()
+        tok.pre = "qwen4"
+        old = Service(MockEngine(tok, "ok"), tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        httpd = serve(old, port=0)
+        try:
+            base = f"http://127.0.0.1:{httpd.server_address[1]}"
+            req = urllib.request.Request(base + "/v1/chat/completions",
+                                        data=json.dumps({"messages": MSG, "reasoning_effort": "high"}).encode(),
+                                        headers={"Content-Type": "application/json"})
+            with urllib.request.urlopen(req, timeout=30) as reply:
+                self.assertEqual(reply.status, 200)
+                reply.read()
+            self.assertEqual(level_of(tok.decode(old.engine.last_prompt)), "xhigh")
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
+    def test_configured_medium_also_works_on_an_unspecified_request(self):
+        self.svc.config_effort = "medium"
+        try:
+            for path, body in (
+                ("/v1/chat/completions", {"messages": MSG}),
+                ("/v1/responses", {"input": "hello"}),
+                ("/v1/messages", {"messages": MSG, "max_tokens": 50}),
+            ):
+                with self.subTest(path=path):
+                    self.assertEqual(self.post(path, body), 200)
+                    self.assertIn("Reasoning effort is set to high.", self.tok.decode(self.engine.last_prompt))
+        finally:
+            self.svc.config_effort = None
 
 
 if __name__ == "__main__":

@@ -100,14 +100,15 @@ int main(int argc, char** argv) {
     const bool hints = argc == 2 && std::strcmp(argv[1], "--lookahead") == 0;
     const bool subpage = argc == 2 && std::strcmp(argv[1], "--subpage") == 0;
     const bool lazy = argc == 2 && std::strcmp(argv[1], "--lazy") == 0;
-    if (argc > 1 && !short_run && !hints && !subpage && !lazy) return 1;
-    puts("tokens,pattern,arm,chunk,issue_ms,total_ms,reads,bytes,cache_hits,compact_plans,new_calls,new_bytes,hint_hits,subpage_plans,request_bytes_trimmed,streamed_plans,first_submit_ms");
+    const bool dense = argc == 2 && std::strcmp(argv[1], "--dense") == 0;
+    if (argc > 1 && !short_run && !hints && !subpage && !lazy && !dense) return 1;
+    puts("tokens,pattern,arm,chunk,issue_ms,total_ms,reads,bytes,cache_hits,compact_plans,new_calls,new_bytes,hint_hits,subpage_plans,request_bytes_trimmed,streamed_plans,first_submit_ms,dense_elided,dense_gap_bytes,dense_extra_cells_peak");
     using Clock = std::chrono::steady_clock;
     constexpr uint32_t nr = 160001536;
     std::mt19937 rng(72);
     unsetenv("STRATA_PLE_RETIRED_PAGES");
     for (const size_t tokens : {8192u, 32768u, 1048576u}) {
-        if (((short_run || subpage) && tokens == 1048576) || (hints && tokens != 32768)) continue;
+        if (((short_run || subpage || dense) && tokens == 1048576) || (hints && tokens != 32768)) continue;
         const size_t chunk_n = std::min<size_t>(32768, tokens);
         std::vector<uint32_t> chunk(chunk_n*16);
         std::vector<uint8_t> out(chunk_n*16*kRow);
@@ -118,7 +119,8 @@ int main(int argc, char** argv) {
             for (auto& r : hot) r = rng() % nr;
             const std::vector<int> layouts = hints ? std::vector<int>{3,7,7,3}
                 : subpage ? std::vector<int>{3,11,11,3}
-                : lazy ? std::vector<int>{3,19,19,3} : std::vector<int>{0,1,2,3,3,2,1,0};
+                : lazy ? std::vector<int>{3,19,19,3}
+                : dense ? std::vector<int>{19,51,51,19} : std::vector<int>{0,1,2,3,3,2,1,0};
             for (auto layout : layouts) {
                 bool pairs = layout & 1;
                 bool compact = layout & 2;
@@ -126,6 +128,7 @@ int main(int argc, char** argv) {
                 setenv("STRATA_PLE_LOOKAHEAD", layout & 4 ? "1" : "0", 1);
                 setenv("STRATA_PLE_SUBPAGE_READ", layout & 8 ? "1" : "0", 1);
                 setenv("STRATA_PLE_LAZY_COMPACT", layout & 16 ? "1" : "0", 1);
+                setenv("STRATA_PLE_DENSE_READ", layout & 32 ? "1" : "0", 1);
                 mock_subpage = (layout & 8) ? 512 : 0;
                 setenv("STRATA_PLE_PAIR_PAGES", pairs ? "1" : "0", 1);
                 setenv("STRATA_PLE_INDEXED_JOB_ORDER", "1", 1);
@@ -162,7 +165,7 @@ int main(int argc, char** argv) {
                     auto t2 = Clock::now();
                     track_malloc = false;
                     auto st = reader.snapshot();
-                    printf("%zu,%d,%d,%zu,%.3f,%.3f,%llu,%llu,%llu,%llu,%zu,%zu,%llu,%llu,%llu,%llu,%.3f\n",tokens,shaping,layout,step,
+                    printf("%zu,%d,%d,%zu,%.3f,%.3f,%llu,%llu,%llu,%llu,%zu,%zu,%llu,%llu,%llu,%llu,%.3f,%llu,%llu,%u\n",tokens,shaping,layout,step,
                         std::chrono::duration<double,std::milli>(t1-t0).count(),std::chrono::duration<double,std::milli>(t2-t0).count(),
                         (unsigned long long) st.reads, (unsigned long long) st.bytes,
                         (unsigned long long) st.cache_hits, (unsigned long long) st.compact_plans, news, allocated,
@@ -170,7 +173,9 @@ int main(int argc, char** argv) {
                         (unsigned long long)st.subpage_bytes_trimmed,
                         (unsigned long long)st.compact_streamed_plans,
                         first_submit == ProbeClock::time_point{} ? 0.0 :
-                            std::chrono::duration<double,std::milli>(first_submit-t0).count());
+                            std::chrono::duration<double,std::milli>(first_submit-t0).count(),
+                        (unsigned long long)st.dense_reads_elided,(unsigned long long)st.dense_gap_bytes,
+                        st.dense_extra_cells_peak);
                     if (hints) chunk.swap(next);
                 }
             }

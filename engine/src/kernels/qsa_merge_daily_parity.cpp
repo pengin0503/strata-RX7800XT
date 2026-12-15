@@ -39,6 +39,7 @@
 #include <cstring>
 #include <limits>
 #include <random>
+#include <string>
 #include <vector>
 
 namespace k = strata::kernels;
@@ -351,13 +352,94 @@ void bench(Harness& hx, std::mt19937& rng) {
     ck(cudaEventDestroy(e0), "destroy event");
     ck(cudaEventDestroy(e1), "destroy event");
 }
+#if defined(STRATA_USE_HIP)
+int check_mtp_live_chunks() {
+    std::mt19937 rng(0x4d5450);
+    constexpr int cap = 32768;
+    Harness h;
+    h.init(rng, 1, cap);
+    const size_t elements = (size_t) (h.s.n_head * h.s.head_dim);
+    const size_t bytes = (size_t) k::qsa_decode_attn_scratch_floats(cap, h.s) * sizeof(float);
+    float* candidate_scratch = dalloc<float>(bytes / sizeof(float));
+    cudaStream_t cs = nullptr;
+    ck(cudaStreamCreateWithFlags(&cs, cudaStreamNonBlocking), "MTP parity stream");
+    std::vector<float> a(elements), b(elements);
+    const int widths[] = {0, 32768, 63, 64, 65, 16384, 1, 16385, 2048, 32767, 7680, 7681, 8192, 0, 30000, 31};
+    int cases = 0, bad = 0, live = 0;
+    for (int fmt : {kFmtF16, kFmtInt8, kFmtQ4, kFmtK8V4}) {
+        const Case warm{fmt, cap, 1, {1024}};
+        h.prepare(warm, rng);
+        ck(cudaDeviceSynchronize(), "input ready");
+        const auto pool = h.pools.view(fmt, h.table);
+        auto candidate = [&] {
+            return k::try_mtp_attn_live_chunks(h.q, pool, h.ids, h.steps, cap, h.s, candidate_scratch, h.attn_new, cs);
+        };
+        if (!candidate()) {
+            std::fprintf(stderr, "FAIL: MTP live chunks did not reach the requested fast path\n");
+            return 1;
+        }
+        ck(cudaStreamSynchronize(cs), "warm live chunks");
+        cudaGraph_t graph = nullptr;
+        cudaGraphExec_t exec = nullptr;
+        ck(cudaStreamBeginCapture(cs, cudaStreamCaptureModeThreadLocal), "capture begin");
+        if (!candidate()) {
+            std::fprintf(stderr, "FAIL: MTP live chunks could not be captured\n");
+            return 1;
+        }
+        ck(cudaStreamEndCapture(cs, &graph), "capture end");
+        ck(cudaGraphInstantiate(&exec, graph, 0), "instantiate MTP graph");
+        ck(cudaMemsetAsync(candidate_scratch, 0xff, bytes, cs), "poison initial candidate partials");
+        ck(cudaStreamSynchronize(cs), "initial poison ready");
+        for (int width : widths) {
+            h.prepare({fmt, cap, 1, {width}}, rng);
+            k::qsa_decode_attn_batch(h.q, pool, h.ids, h.steps, cap, h.s, h.scratch, h.attn_old, 1, nullptr);
+            ck(cudaDeviceSynchronize(), "stock query complete");
+            ck(cudaGraphLaunch(exec, cs), "replay MTP graph");
+            ck(cudaStreamSynchronize(cs), "candidate query complete");
+            ck(cudaMemcpy(a.data(), h.attn_old, elements * sizeof(float), cudaMemcpyDeviceToHost), "stock output");
+            ck(cudaMemcpy(b.data(), h.attn_new, elements * sizeof(float), cudaMemcpyDeviceToHost), "candidate output");
+            ++cases;
+            if (std::memcmp(a.data(), b.data(), elements * sizeof(float)) != 0 ||
+                !std::all_of(a.begin(), a.end(), [](float x){ return std::isfinite(x); })) {
+                ++bad;
+                std::fprintf(stderr, "FAIL: MTP live chunks format %s width %d\n", fmt_name(fmt), width);
+            }
+            live += std::any_of(a.begin(), a.end(), [](float x){ return x != 0.0f; }) ? 1 : 0;
+            // Deliberately keep stale tail partials and replay from a wide
+            // context into a narrow, then grow again with a different Q.
+        }
+        ck(cudaGraphExecDestroy(exec), "destroy MTP exec");
+        ck(cudaGraphDestroy(graph), "destroy MTP graph");
+        const char* merge = std::getenv("STRATA_ATTN_MERGE_V2");
+        const std::string saved = merge ? merge : "";
+        setenv("STRATA_ATTN_MERGE_V2", "0", 1);
+        const bool v1_refused = !candidate();
+        if (saved.empty()) unsetenv("STRATA_ATTN_MERGE_V2");
+        else setenv("STRATA_ATTN_MERGE_V2", saved.c_str(), 1);
+        if (!v1_refused) {
+            std::fprintf(stderr, "FAIL: unbounded merger could read poisoned partials\n");
+            return 1;
+        }
+    }
+    ck(cudaStreamDestroy(cs), "destroy MTP parity stream");
+    ck(cudaFree(candidate_scratch), "free MTP partials");
+    std::printf("MTP live chunks: %d graph replays, %d mismatches, %d nonzero cases\n", cases, bad, live);
+    return bad == 0 && live > 0 ? 0 : 1;
+}
+#endif
 }  // namespace
 
 int main(int argc, char** argv) {
     int device = 0;
     bool do_bench = false;
+#if defined(STRATA_USE_HIP)
+    bool mtp_live = false;
+#endif
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--bench") == 0) do_bench = true;
+#if defined(STRATA_USE_HIP)
+        else if (std::strcmp(argv[i], "--mtp-live") == 0) mtp_live = true;
+#endif
         else if (std::strcmp(argv[i], "--device") == 0 && i + 1 < argc) device = std::atoi(argv[++i]);
         else {
             std::fprintf(stderr, "usage: qsa_merge_daily_parity [--device N] [--bench]\n");
@@ -372,6 +454,15 @@ int main(int argc, char** argv) {
     ck(cudaSetDevice(device), "cudaSetDevice");
     cudaDeviceProp prop{};
     ck(cudaGetDeviceProperties(&prop, device), "cudaGetDeviceProperties");
+#if defined(STRATA_USE_HIP)
+    if (mtp_live) {
+        if (std::strncmp(prop.gcnArchName, "gfx1101", 7) != 0 || prop.warpSize != 32) {
+            std::puts("SKIP: requires gfx1101 Wave32");
+            return 77;
+        }
+        return check_mtp_live_chunks();
+    }
+#endif
     std::printf("qsa_merge_daily_parity on device %d (%s, %d.%d)\n", device, prop.name, prop.major, prop.minor);
 
     std::mt19937 rng(20261004u);

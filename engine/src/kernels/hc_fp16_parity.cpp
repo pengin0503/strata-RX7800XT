@@ -1,6 +1,7 @@
 // Exact resident-FP16 HC Up versus canonical BF16 through the real RDNA
 // verifier reader. Synthetic, gfx1101 only; exit 77 means no evidence.
 #include "strata/core/geometry.hpp"
+#include "strata/core/dispatch_stats.hpp"
 #include "strata/kernels/fused_gr.hpp"
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/kernels/hc_fp16.hpp"
@@ -33,7 +34,9 @@ template<class T> struct Device {
         ck(hipMemcpy(bytes.data() + prev, ptr, n * sizeof(T), hipMemcpyDeviceToHost));
     }
 };
-int main() {
+int main(int argc, char** argv) {
+    const bool paired_down = argc == 2 && std::strcmp(argv[1], "--down-pair") == 0;
+    if (argc > 1 && !paired_down) return 1;
     int gpus = 0;
     const auto ec = hipGetDeviceCount(&gpus);
     if (ec == hipErrorNoDevice || (ec == hipSuccess && gpus == 0)) return 77;
@@ -46,6 +49,20 @@ int main() {
         return 1;
     }
     constexpr auto geometry = strata::core::kCompiledGeometry;
+    if (paired_down) {
+        if (geometry.n_embd != 2048 || geometry.hc != 4 || geometry.hc_lr != 256) return 77;
+        if (setenv("STRATA_RDNA_GR_DOWN_RW", "2", 1) != 0 || setenv("STRATA_DISPATCH_STATS", "1", 1) != 0)
+            return 1;
+        unsetenv("STRATA_DISPATCH_REPORT");
+    }
+    const auto pair_dispatches = [] {
+        const auto j = strata::dispatch::Stats::get().json();
+        const auto key = j.find("\"cat\": 3, \"var\": 44, \"type\": 1, \"ncols\": 1, \"n_in\": 8192, \"n_out\": 256");
+        if (key == std::string::npos) return 0ull;
+        const auto count = j.find("\"n\": ", key);
+        if (count == std::string::npos) std::abort();
+        return std::strtoull(j.c_str() + count + 5, nullptr, 10);
+    };
     constexpr int N = int(geometry.n_embd), HC = int(geometry.hc), LR = int(geometry.hc_lr),
                   D = N * HC, TM = kFusedGrMaxT, QB = N / 32 * 36;
     std::mt19937 rng(0x1101);
@@ -87,8 +104,13 @@ int main() {
     for (int rows : {1, 3, TM}) for (bool apply : {false, true}) for (bool use_inject : {false,true})
         for (bool use_q8 : {false,true}) {
             std::vector<unsigned char> oracle;
-            for (bool f16 : {false,true}) {
+            for (bool variant : {false,true}) {
+                const bool f16 = variant && !paired_down;
+                if (paired_down &&
+                    setenv("STRATA_RDNA_GR_DOWN_PAIR", variant ? "1" : "0", 1) != 0) return 1;
+                const auto before = paired_down ? pair_dispatches() : 0;
                 R.upload(hr);
+                if (paired_down) ck(hipMemsetAsync(scratch.ptr, 0xa5, scratch.n * sizeof(float), stream));
                 ck(hipMemsetAsync(lo.ptr, 0xa5, lo.n * sizeof(float), stream));
                 ck(hipMemsetAsync(rs.ptr, 0xa5, rs.n * sizeof(float), stream));
                 ck(hipMemsetAsync(io.ptr, 0xa5, io.n * sizeof(float), stream));
@@ -106,13 +128,17 @@ int main() {
                     a[t].mixed = mix.ptr + t * N;
                     if (use_q8) { a[t].q8_mixed = quant.ptr + t * QB; a[t].q8_cnt = qcnt.ptr; }
                 }
-                // Compare launch-time arguments and one captured/replayed
-                // graph at T=3, rather than only an isolated dot result.
-                const bool capture = rows == 3 && use_q8 && apply;
+                // Both comparisons include a real captured and replayed
+                // command, following the executable path under test.
+                const bool capture = rows == (paired_down ? 1 : 3) && use_q8 && apply;
                 hipGraph_t graph{};
                 hipGraphExec_t exec{};
                 if (capture) ck(hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal));
                 const bool wrote = fused_gr_read_multi(a, rows, scratch.ptr, stream);
+                if (paired_down && pair_dispatches() - before != (variant && rows == 1 ? 1u : 0u)) {
+                    std::fprintf(stderr, "HC Down: incorrect paired dispatch T=%d variant=%d\n", rows, variant);
+                    return 1;
+                }
                 if (capture) {
                     ck(hipStreamEndCapture(stream, &graph));
                     ck(hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
@@ -123,13 +149,16 @@ int main() {
                 if (wrote != use_q8) std::abort();
                 std::vector<unsigned char> have;
                 R.append(have); lo.append(have); rs.append(have); io.append(have); mix.append(have); quant.append(have);
-                if (!f16) oracle.swap(have);
+                if (paired_down) scratch.append(have);
+                if (!variant) oracle.swap(have);
                 else if (oracle != have) {
-                    std::fprintf(stderr, "HC Up mismatch T=%d apply=%d inject=%d q8=%d\n", rows, apply, use_inject, use_q8);
+                    std::fprintf(stderr, "HC %s mismatch T=%d apply=%d inject=%d q8=%d\n",
+                                 paired_down ? "Down pair" : "Up FP16", rows, apply, use_inject, use_q8);
                     return 1;
                 }
             }
         }
     ck(hipStreamDestroy(stream));
-    std::puts("HC Up FP16: canonical BF16 prefill, state, graph and Q8_1 bytes PASS");
+    std::puts(paired_down ? "HC Down pair: raw partials, state, graph and Q8_1 bytes PASS"
+                          : "HC Up FP16: canonical BF16 prefill, state, graph and Q8_1 bytes PASS");
 }

@@ -94,6 +94,28 @@ class ChatTemplate:
         return self.template.render(messages=messages, tools=tools, add_generation_prompt=add_generation_prompt,
                                     **kwargs)
 
+    def uses_qwen4_effort(self) -> bool:
+        """Detect the Qwen4 dialect (high is the default and distinct from xhigh).
+        Some fine-tunes export an older template with the same tokenizer.
+        """
+        probe = [{"role": "user", "content": "hello"}]
+        try:
+            default = self.render(probe)
+            high = self.render(probe, reasoning_effort="high")
+            xhigh = self.render(probe, reasoning_effort="xhigh")
+        except Exception as exc:                         # an optional capability hint, never a launch failure
+            LOGGER.debug("Qwen4 effort probe failed: %s", exc, exc_info=True)
+            return False
+        if default != high or high == xhigh:
+            return False
+        try:
+            self.render(probe, reasoning_effort="medium")
+        except TemplateRequestError:                     # explicitly refused, not a rendering/fixture error
+            return True
+        except Exception as exc:
+            LOGGER.debug("Qwen4 medium effort probe failed: %s", exc, exc_info=True)
+        return False
+
     def _detect_caps(self) -> dict[str, bool]:
         """llama.cpp's capability names, checked at load time against this template and Strata's tool-call format.
         These are rendering hints, not a guarantee that the model will follow a request."""
@@ -195,6 +217,7 @@ EFFORT_HY4_FLASH = {"none": None, "off": None, "minimal": None, "disabled": None
               "maximum": "max"}
 _OFF_KWARGS = {"enable_thinking": False}
 _EFFORT_QWEN = dict(EFFORT)
+_EFFORT_QWEN4 = {**_EFFORT_QWEN, "medium": "high", "high": "high"}
 _FAMILY: str | None = None
 
 
@@ -218,10 +241,16 @@ def use_family(family: str | None) -> None:
     EFFORT.update(_EFFORT_QWEN)
 
 
-def effort_kwargs(value) -> dict:
+def effort_kwargs(value, *, qwen4_effort: bool = False) -> dict:
     """A reasoning effort as given by a client -> the template's kwargs."""
     if value is None or value == "":
         return {}
+    if qwen4_effort:
+        key = "none" if value is False else str(value).strip().lower()
+        if key not in _EFFORT_QWEN4:
+            raise ValueError(f"unknown reasoning effort {value!r}: use none, low, medium or high")
+        qwen4_level = _EFFORT_QWEN4[key]
+        return {"enable_thinking": False} if qwen4_level is None else {"reasoning_effort": qwen4_level}
     if value is False:
         return {"reasoning_effort": "none"} if _FAMILY == "inkling2" else dict(_OFF_KWARGS)
     if _FAMILY == "hy4":
@@ -243,7 +272,7 @@ def effort_kwargs(value) -> dict:
 CLIENT_DEFAULT_THINKING_BUDGET = 31999
 
 
-def budget_effort(tokens) -> dict:
+def budget_effort(tokens, *, qwen4_effort: bool = False) -> dict:
     """Anthropic's thinking budget (budget_tokens) -> a level: under 2K low, under 8K medium, else high (clamped through EFFORT for Hy4-Flash)."""
     if isinstance(tokens, bool) or (isinstance(tokens, float) and not math.isfinite(tokens)):
         return {}
@@ -251,7 +280,8 @@ def budget_effort(tokens) -> dict:
         n = int(tokens)
     except (TypeError, ValueError, OverflowError):
         return {}
-    level = EFFORT.get("low", "low") if n < 2048 else EFFORT.get("medium", "medium") if n < 8192 else EFFORT["high"]
+    levels = _EFFORT_QWEN4 if qwen4_effort else EFFORT
+    level = levels.get("low", "low") if n < 2048 else levels.get("medium", "medium") if n < 8192 else levels["high"]
     return {"reasoning_effort": level}
 
 
@@ -718,7 +748,7 @@ def _order_chat_tool_results(messages: list[dict]) -> None:
             call.pop("_call_id", None)
 
 
-def openai_to_messages(req: dict) -> tuple[list[dict], list[dict] | None, dict]:
+def openai_to_messages(req: dict, *, qwen4_effort: bool = False) -> tuple[list[dict], list[dict] | None, dict]:
     """OpenAI Chat Completions -> (template messages, template tools, template kwargs)."""
     messages = []
     for i, m in enumerate(_object_list(req.get("messages"), "messages")):
@@ -753,7 +783,8 @@ def openai_to_messages(req: dict) -> tuple[list[dict], list[dict] | None, dict]:
     reasoning = req.get("reasoning") if isinstance(req.get("reasoning"), dict) else {}
     given = req.get("reasoning_effort")
     # `false` is a level (thinking off, effort_kwargs): an `or` between the two fields dropped it
-    kwargs.update(effort_kwargs(given if given is not None and given != "" else reasoning.get("effort")))
+    kwargs.update(effort_kwargs(given if given is not None and given != "" else reasoning.get("effort"),
+                                qwen4_effort=qwen4_effort))
     # the vLLM / llama.cpp convention: {"chat_template_kwargs": {"enable_thinking": false, "reasoning_effort": "low"}}
     # A truthy non-object ("x", 5, [1]) has no .items(): name the field as a 400, as messages (#460) and tools (#592)
     # do, instead of an AttributeError caught by the generic malformed-request handler. Falsy values stay ignored.
@@ -764,7 +795,7 @@ def openai_to_messages(req: dict) -> tuple[list[dict], list[dict] | None, dict]:
         if k == "enable_thinking" and not v:
             kwargs = dict(_OFF_KWARGS)
         elif k in ("reasoning_effort", "thinking_mode") and "enable_thinking" not in kwargs:
-            kwargs.update(effort_kwargs(v))
+            kwargs.update(effort_kwargs(v, qwen4_effort=qwen4_effort))
     if (req.get("chat_template_kwargs") or {}).get("enable_thinking") is False:
         kwargs = dict(_OFF_KWARGS)
     return _env_to_user(_late_system_to_user(messages)), tools, kwargs
@@ -876,7 +907,7 @@ def _tool_references(content, deferred: dict):
             for p in content]
 
 
-def anthropic_to_messages(req: dict, think_unasked: bool = True) -> tuple[list[dict], list[dict] | None, dict]:
+def anthropic_to_messages(req: dict, think_unasked: bool = True, *, qwen4_effort: bool = False) -> tuple[list[dict], list[dict] | None, dict]:
     """Anthropic Messages -> (template messages, template tools, template kwargs).  `think_unasked`: a request
     without "thinking", an effort or a budget gets the template's default (it thinks), as through 0.1.31; False
     renders it without thinking (#278, the config's "anthropic_thinking": "on_request")."""
@@ -969,9 +1000,9 @@ def anthropic_to_messages(req: dict, think_unasked: bool = True) -> tuple[list[d
     if isinstance(thinking, dict) and thinking.get("type") == "disabled":
         kwargs.update(_OFF_KWARGS)
     elif effort:
-        kwargs.update(effort_kwargs(effort))
+        kwargs.update(effort_kwargs(effort, qwen4_effort=qwen4_effort))
     elif isinstance(thinking, dict) and thinking.get("budget_tokens"):
-        kwargs.update(budget_effort(thinking["budget_tokens"]))
+        kwargs.update(budget_effort(thinking["budget_tokens"], qwen4_effort=qwen4_effort))
     elif thinking is None and not req.get("reasoning_budget_tokens") and not think_unasked:
         # Opt-in (the config's "anthropic_thinking": "on_request"; the default thinks as 0.1.31 did, since a
         # client that never asks would otherwise lose the thinking on every turn).  Anthropic's thinking is

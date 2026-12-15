@@ -11,6 +11,7 @@
 //        qsa_topk_parity CONTEXT [QUERIES=256] [REPS=10] [CAPACITY=CONTEXT] [COUNT=1]   (COUNT=0: no block count)
 #include "strata/kernels/qsa.hpp"
 #include "strata/kernels/qsa_select.hpp"
+#include "strata/kernels/gfx_arch.hpp"
 
 #include <cuda_runtime.h>
 
@@ -29,7 +30,7 @@ void ck(cudaError_t e, const char* w) {
     if (e != cudaSuccess) { std::fprintf(stderr, "%s: %s\n", w, cudaGetErrorString(e)); std::exit(2); }
 }
 
-bool run_case(int64_t ctx, int64_t nq, int reps, int64_t capacity, bool counted) {
+bool run_case(int64_t ctx, int64_t nq, int reps, int64_t capacity, bool counted, bool masks = false) {
     const k::QsaShapes s = k::qsa_real_shapes();
     const int64_t max_blocks = capacity / s.idx_block + 2, cap = k::qsa_selection_width(k::kTopkMaxCells, s);
     std::vector<int32_t> steps((size_t) (nq * k::kStepCount));
@@ -63,12 +64,28 @@ bool run_case(int64_t ctx, int64_t nq, int reps, int64_t capacity, bool counted)
     const int64_t active = counted ? steps[(size_t) ((nq - 1) * k::kStepCount + k::kStepNBid)] + 1 : -1;
     std::vector<int32_t> a((size_t) (nq * cap)), b(a.size());
     const bool swift_window = !counted && nq <= 8 && capacity == 40960 && cap == 2051;
+    const auto baseline = [&] {
+        if (masks) k::qsa_block_topk(d_scores, d_steps, nq, max_blocks, cap, s, ids_ref, nullptr, -1);
+        else k::qsa_block_topk_ref(d_scores, d_steps, nq, max_blocks, cap, s, ids_ref, nullptr);
+    };
+    const auto candidate = [&] {
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+        if (masks) {
+            if (!k::try_qsa_block_topk_wide_masks(d_scores, d_steps, nq, max_blocks, cap, s, ids_new, nullptr)) {
+                std::fprintf(stderr, "wide-mask candidate did not launch\n");
+                std::exit(1);
+            }
+            return;
+        }
+#endif
+        k::qsa_block_topk(d_scores, d_steps, nq, max_blocks, cap, s, ids_new, nullptr, active);
+    };
     auto same = [&](const std::vector<float>& sc) -> int64_t {
         ck(cudaMemcpy(d_scores, sc.data(), sc.size() * 4, cudaMemcpyHostToDevice), "upload");
         ck(cudaMemset(ids_ref, 0xff, a.size() * 4), "memset");
         ck(cudaMemset(ids_new, 0xff, a.size() * 4), "memset");
-        k::qsa_block_topk_ref(d_scores, d_steps, nq, max_blocks, cap, s, ids_ref, nullptr);
-        k::qsa_block_topk(d_scores, d_steps, nq, max_blocks, cap, s, ids_new, nullptr, active);
+        baseline();
+        candidate();
         ck(cudaDeviceSynchronize(), "sync");
         ck(cudaMemcpy(a.data(), ids_ref, a.size() * 4, cudaMemcpyDeviceToHost), "down");
         ck(cudaMemcpy(b.data(), ids_new, b.size() * 4, cudaMemcpyDeviceToHost), "down");
@@ -77,12 +94,12 @@ bool run_case(int64_t ctx, int64_t nq, int reps, int64_t capacity, bool counted)
             const int64_t w = steps[(size_t) (i * k::kStepCount + k::kStepWidth)];
             const auto dst = b.begin() + i * cap;
             n += std::equal(a.begin() + i * cap, a.begin() + i * cap + w, dst) &&
-                 (!swift_window || std::all_of(dst + w, dst + cap, [](int32_t id) { return id == -1; }));
+                 (!(swift_window || masks) || std::all_of(dst + w, dst + cap, [](int32_t id) { return id == -1; }));
         }
         return n;
     };
     bool hostile_ok = true;
-    if (swift_window) {
+    if (swift_window || masks) {
         // Probe adjacent keys, then a threshold dominated by signed-zero ties,
         // with NaNs and both infinities also present. Do not time these rows.
         std::vector<float> hostile(scores.size());
@@ -98,7 +115,7 @@ bool run_case(int64_t ctx, int64_t nq, int reps, int64_t capacity, bool counted)
         }
         const auto special = same(hostile);
         hostile_ok = adjacent == nq && special == nq;
-        std::printf("Swift window incl. padding: adjacent %lld/%lld, special %lld/%lld\n",
+        std::printf("QSA window incl. padding: adjacent %lld/%lld, special %lld/%lld\n",
                     (long long) adjacent, (long long) nq, (long long) special, (long long) nq);
     }
     const int64_t same_tied = same(tied), same_equal = same(equal), same_cont = same(scores);   // d_scores: continuous
@@ -114,15 +131,16 @@ bool run_case(int64_t ctx, int64_t nq, int reps, int64_t capacity, bool counted)
         ck(cudaEventElapsedTime(&ms, e0, e1), "elapsed");
         return ms / (float) reps;
     };
-    const float t_ref = timed([&] { k::qsa_block_topk_ref(d_scores, d_steps, nq, max_blocks, cap, s, ids_ref, nullptr); });
-    const float t_new = timed([&] { k::qsa_block_topk(d_scores, d_steps, nq, max_blocks, cap, s, ids_new, nullptr, active); });
+    const float t_ref = timed(baseline);
+    const float t_new = timed(candidate);
     cudaEventDestroy(e0); cudaEventDestroy(e1);
     cudaFree(d_steps); cudaFree(d_scores); cudaFree(ids_ref); cudaFree(ids_new);
     const bool ok = hostile_ok && same_cont == nq && same_tied == nq && same_equal == nq;
-    std::printf("%s context %lld under a capacity of %lld (%lld blocks), %lld queries %s: reference %.3f ms, "
+    std::printf("%s context %lld under a capacity of %lld (%lld blocks), %lld queries %s: %s %.3f ms, "
                 "dispatched %.3f ms (%.1fx); identical ids: continuous %lld/%lld, 64 levels %lld/%lld, equal scores "
                 "%lld/%lld\n", ok ? "PASS" : "FAIL", (long long) ctx, (long long) capacity, (long long) max_blocks,
-                (long long) nq, counted ? "with their block count" : "without a block count", t_ref, t_new, t_ref / t_new,
+                (long long) nq, counted ? "with their block count" : "without a block count",
+                masks ? "stock wide" : "reference", t_ref, t_new, t_ref / t_new,
                 (long long) same_cont, (long long) nq, (long long) same_tied,
                 (long long) nq, (long long) same_equal, (long long) nq);
     return ok;
@@ -160,6 +178,23 @@ bool check_score_free_dense() {
 }  // namespace
 
 int main(int argc, char** argv) {
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+    if (argc == 2 && std::strcmp(argv[1], "--wide-mask-replay") == 0) {
+        cudaDeviceProp p{};
+        int count = 0, device = 0;
+        if (cudaGetDeviceCount(&count) != cudaSuccess || count == 0 ||
+            cudaGetDevice(&device) != cudaSuccess || cudaGetDeviceProperties(&p, device) != cudaSuccess ||
+            !k::gfx_arch_is(p.gcnArchName, "gfx1101")) return 77;
+        if (setenv("STRATA_QSA_WIDE_MASKS", "1", 1) || setenv("STRATA_TOPK_OLD", "0", 1)) return 1;
+        // Always under the same long score stride, so stock is actually wide.
+        // First case also exercises dense identity and unused score padding.
+        constexpr int64_t cap = 1 << 20;
+        bool ok = true;
+        for (int64_t n : {2051, 131072, 524291, 1048576})
+            ok = run_case(n, 8, 3, cap, false, true) && ok;
+        return ok ? 0 : 1;
+    }
+#endif
     if (argc > 1 && std::strcmp(argv[1], "--selftest") == 0) {
         // {context, capacity}: both sides of the register kernel's reach (33,792 blocks = 135,168 cells), short
         // contexts under a long capacity (fewer blocks than the kernel's threads; a prompt batch below the dispatch's

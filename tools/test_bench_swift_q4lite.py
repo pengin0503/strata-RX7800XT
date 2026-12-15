@@ -627,6 +627,25 @@ new.replace(src)
             with self.assertRaises(ValueError):
                 bench.mtp_handoff_evidence(text, side, True)
 
+    def test_dense_ple_requires_actual_elided_io(self):
+        log = "  ple io: 131072 rows, 0.0% row-cache hits, 118205 SSD reads, dense elided=8224 extra=63340544 B leased=32\n"
+        fallback = log.split(", dense elided=")[0] + "\n"
+        self.assertEqual(bench.ple_dense_evidence(log, "B"),
+                         {"elided": 8224, "extra_bytes": 63340544, "extra_cells_peak": 32})
+        self.assertEqual(bench.ple_dense_evidence(fallback, "A"),
+                         {"elided": 0, "extra_bytes": 0, "extra_cells_peak": 0})
+        for text, side in ((log, "A"), (fallback, "B"), (log + log, "B"),
+                           (log.replace("elided=8224", "elided=0"), "B"),
+                           (log.replace("leased=32", "leased=129"), "B")):
+            with self.assertRaises(ValueError):
+                bench.ple_dense_evidence(text, side)
+        a, b = bench.arm_env("ple-dense-read")
+        self.assertEqual(a["STRATA_PLE_DENSE_READ"], "0")
+        self.assertEqual(b["STRATA_PLE_DENSE_READ"], "1")
+        for key in ("STRATA_PLE_COMPACT_PLAN", "STRATA_PLE_LAZY_COMPACT", "STRATA_PLE_PAIR_PAGES"):
+            self.assertEqual(a[key], "1")
+            self.assertEqual(b[key], a[key])
+
     def test_flight_join_requires_actual_inflight_work(self):
         log = "  ple io: 160 rows, 0.0% row-cache hits, 52 SSD reads, in-flight joined rows=8\n"
         absent = log.replace(", in-flight joined rows=8", "")
@@ -841,7 +860,8 @@ print(f"strata PLE image: offset=0 tokens=4096 native=1 f16=0 low=0 expanded={3*
                 opts.extend(["--compute-card", "card2"])
             if arm == "nibble-layer":
                 opts.extend(["--nibble-layer", "4"])
-            if arm in ("ple-copy", "ple-q8-transfer", "ple-q8-image", "ple-compact-plan", "mtp-lookup-handoff", "qsa-pair-reload"):
+            if arm in ("ple-copy", "ple-q8-transfer", "ple-q8-image", "ple-compact-plan",
+                       "ple-dense-read", "mtp-lookup-handoff", "qsa-pair-reload"):
                 self.paths["tokens"].write_text("2 " * 16386)
             if arm in bench.STREAMED_KV_ARMS:
                 self.paths["tokens"].write_text("2 " * 16386)

@@ -152,7 +152,15 @@ inline bool g_mmvq_il() { return env_default_on("STRATA_MMVQ_IL"); }
 // a longer context pays back (4x GP100: 0.5 ms a window more at 1K, even at 30K, 4.0-4.7 ms less at 300K), so the
 // verifier keeps a second set of window graphs for it.  Off: no scratch, no second graphs.
 inline bool select_long_on() {
-#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906) || defined(STRATA_GPU_METAL)
+#if defined(STRATA_USE_HIP) && defined(__linux__) && !defined(STRATA_HIP_GFX906)
+    // Reuse the length-keyed graph slot for the exact gfx1101 wide emit.
+    // No change to scores or allocation of CUDA's multi-CTA scratch.
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_QSA_WIDE_MASKS");
+        return v && std::strcmp(v, "1") == 0;
+    }();
+    return on;
+#elif defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906) || defined(STRATA_GPU_METAL)
     return false;
 #else
     const bool on = [] {
@@ -170,7 +178,9 @@ inline bool select_long_on() {
 }
 // STRATA_SELECT_LONG_AT: the threshold in cells (default 65536; 0: always)
 inline int64_t select_long_at() {
-#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906) || defined(STRATA_GPU_METAL)
+#if defined(STRATA_USE_HIP) && defined(__linux__) && !defined(STRATA_HIP_GFX906)
+    return (int64_t) 131072;
+#elif defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906) || defined(STRATA_GPU_METAL)
     return (int64_t) 65536;
 #else
     const int64_t at = [] {

@@ -88,6 +88,8 @@ ARMS = {
     # The Q8_0 PLE uses the generic upload branch, not the IQ4_NL compact layout.
     "ple-copy": ("PLE_COPY_STREAM_GENERIC", "0", "1", {"PLE_COMPACT": "0"}),
     "ple-compact-plan": ("PLE_COMPACT_PLAN", "0", "1", {"PLE_PAIR_PAGES": "1", "PLE_INDEXED_JOB_ORDER": "1"}),
+    "ple-dense-read": ("PLE_DENSE_READ", "0", "1", {"PLE_COMPACT_PLAN": "1", "PLE_LAZY_COMPACT": "1",
+                                                    "PLE_PAIR_PAGES": "1", "PLE_INDEXED_JOB_ORDER": "1"}),
     "ple-flight-join": ("PLE_JOIN_INFLIGHT", "0", "1", {"PLE_BATCH_PREFETCH": "1",
                                                         "PLE_PARTIAL_PREFETCH": "1", "PLE_RETIRED_PAGES": "1"}),
     "mtp-lookup-handoff": ("MTP_LOOKUP_HANDOFF", "0", "1", {}),
@@ -513,6 +515,17 @@ def ple_compact_evidence(text, side):
     return int(plans[0]) if plans else 0
 
 
+def ple_dense_evidence(text, side):
+    rows = [row for row in text.splitlines() if row.startswith("  ple io: ")]
+    require(len(rows) == 1, "missing or duplicate Direct PLE report")
+    counters = re.findall(r", dense elided=([1-9][0-9]*) extra=([0-9]+) B leased=([0-9]+)(?=,|$)", rows[0])
+    require(len(counters) == int(side == "B") and rows[0].count("dense elided=") == len(counters),
+            "unexpected or inactive dense Direct PLE plan")
+    elided, extra, leased = map(int, counters[0]) if counters else (0, 0, 0)
+    require(leased <= 128, "dense Direct PLE reported too many extra leased cells")
+    return {"elided": elided, "extra_bytes": extra, "extra_cells_peak": leased}
+
+
 def ple_flight_join_evidence(text, side, timed):
     rows = [row for row in text.splitlines() if row.startswith("  ple io: ")]
     require(len(rows) == 1, "missing or duplicate Direct PLE report")
@@ -625,7 +638,8 @@ def validate(a, *, hash_cache=None):
     require(a.arm != "kv-cold-q4" or _cold_bytes_per_layer(len(prompt)) > 0,
             "cold KV needs a whole page between the sink and recent window")
     require(a.arm != "ple-copy" or len(prompt) - 1 > 16384, "PLE overlap needs multiple prefill chunks")
-    require(a.arm != "ple-compact-plan" or len(prompt) - 1 >= 256, "compact Direct PLE needs at least 4,096 rows")
+    require(a.arm not in {"ple-compact-plan", "ple-dense-read"} or len(prompt) - 1 >= 256,
+            "compact Direct PLE needs at least 4,096 rows")
     require(a.arm != "qsa-pair-reload" or len(prompt) - 1 >= 512, "QSA pair-reload needs batched prefill")
     require(a.arm not in {"ple-q8-transfer", "ple-q8-image"} or len(prompt) - 1 >= 4096, "PLE transfer requires >=4096 prefill tokens")
     require(a.decode_bin_tokens == 0 or a.decode_bin_tokens >= 8, "--decode-bin-tokens must be 0 or >= 8")
@@ -665,7 +679,7 @@ def command(a, side):
         extra += ["--mtp-q4", "head"]
     if a.arm in PARTIAL_DEVICE_HITS_ARMS:
         extra += ["--pcie-frac", 0]
-    if a.arm in {"ple-compact-plan", "ple-flight-join"}:
+    if a.arm in {"ple-compact-plan", "ple-flight-join", "ple-dense-read"}:
         extra += ["--stats"]
     if a.arm in PREFILL_LAYOUT_ARMS:
         extra += ["--no-prefill-borrow"]
@@ -1127,6 +1141,8 @@ def run(a, *, hash_cache=None, dump_dir=None, check_run=None, pinned_inputs=None
             metrics["compact_ple_plans"] = ple_compact_evidence(output, side)
         if a.arm == "ple-flight-join":
             metrics["joined_ple_rows"] = ple_flight_join_evidence(output, side, timed=dump is None)
+        if a.arm == "ple-dense-read":
+            metrics["dense_ple_reads"] = ple_dense_evidence(output, side)
         if a.arm in SPEC_ARMS:
             metrics["speculation"] = read_speculation(output, spec_settings(a.arm, side)[0], count=count)
         else:
@@ -1233,7 +1249,7 @@ def run(a, *, hash_cache=None, dump_dir=None, check_run=None, pinned_inputs=None
         rows.append(committed(dump, len(prompt) - 1, n, vocab, q_metrics["speculation"]))
     report["quality_runs"] = quality_runs
     exact = a.arm in {"lt-warm", "ple-q8-transfer", "ple-q8-image", "shelf-qsa-dense", "shelf-qsa-wave",
-                      "ple-compact-plan", "ple-flight-join", "kv-paged-prefill", "kv-page-candidates",
+                      "ple-compact-plan", "ple-flight-join", "ple-dense-read", "kv-paged-prefill", "kv-page-candidates",
                       "qsa-score-slab", "qsa-pair-reload", "gdn-commit-factors"}
     report["quality_kl"] = [quality_kl(x, y, exact) for x, y in zip(*rows, strict=True)]
     if dump_dir is not None:

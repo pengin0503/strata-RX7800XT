@@ -1191,6 +1191,13 @@ std::string PleTable::io_report() const {
                                       (unsigned long long)s.joined_rows);
         if (added > 0) n += added;
     }
+    if (s.dense_reads_elided > 0 && n > 0 && n < (int)sizeof buf) {
+        const int added = std::snprintf(buf + n, sizeof buf - (size_t)n,
+            ", dense elided=%llu extra=%llu B leased=%u",
+            (unsigned long long)s.dense_reads_elided, (unsigned long long)s.dense_gap_bytes,
+            s.dense_extra_cells_peak);
+        if (added > 0) n += added;
+    }
     if (s.keepalive_reads > 0 && n > 0 && n < (int) sizeof buf)
         std::snprintf(buf + n, sizeof buf - (size_t) n, ", SSD kept awake by %llu reads (slowest %.1f ms)",
                       (unsigned long long) s.keepalive_reads, s.keepalive_us_max / 1000.0);

@@ -3347,14 +3347,16 @@ class CancelledRead(unittest.TestCase):
         with or without the five --lookup-chain fields; an older line has neither."""
         e = SimpleNamespace()
         StrataEngine._parse_done(e, "DONE 5 12000 900.0 80.0 stop 3 4 0 7 9 0 0 0.0 12000 2 chunk=1536 "
-                                    "experts_streamed=24576")
+                                    "experts_streamed=24576 prefill_expert_bytes=1024")
         self.assertEqual((e.last["chunk"], e.last["experts_streamed"], e.last["offloaded"]), (1536, 24576, 2))
+        self.assertEqual(e.last["prefill_expert_bytes"], 1024)
         StrataEngine._parse_done(e, "DONE 5 12000 900.0 80.0 stop 3 4 0 7 9 0 0 0.0 12000 2 1 2 3 4 5 chunk=8192 "
                                     "experts_streamed=0")
         self.assertEqual((e.last["chunk"], e.last["experts_streamed"]), (8192, 0))
         StrataEngine._parse_done(e, "DONE 5 12000 900.0 80.0 stop 3 4 0 7 9 0 0 0.0 12000 2")
         self.assertNotIn("chunk", e.last)
         self.assertNotIn("experts_streamed", e.last)
+        self.assertNotIn("prefill_expert_bytes", e.last)
         StrataEngine._parse_done(e, "DONE 5 12000 900.0 80.0 stop 3 4 0 7 9 0 0 0.0 12000 2 chunk=x other=1")
         self.assertNotIn("chunk", e.last)
         self.assertNotIn("other", e.last)

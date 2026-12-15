@@ -57,6 +57,13 @@ void qsa_decode_attn_step(const float* q, const QsaAttnPools& pools, const int32
 void qsa_decode_attn_batch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
                            int64_t cap, const QsaShapes& s, float* scratch, float* attn, int64_t n_q, void* stream);
 
+/// Opt-in single-query gfx1101 MTP path, using ordinary chunk arithmetic
+/// with active-width scheduling and the same bounded merge. False leaves
+/// no work queued: callers keep their existing attention variant.
+bool try_mtp_attn_live_chunks(const float* q, const QsaAttnPools& pools, const int32_t* ids,
+                              const int32_t* step, int64_t cap, const QsaShapes& s,
+                              float* scratch, float* attn, void* stream);
+
 /// Up to this many queries of different slots in one qsa_decode_attn_slots call.
 constexpr int kQsaAttnMaxSlots = 8;
 

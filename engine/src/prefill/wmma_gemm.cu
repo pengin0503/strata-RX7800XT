@@ -16,6 +16,7 @@
 
 #include <hip/hip_runtime.h>
 #include "strata/core/hip_wave32_primitives.cuh"
+#include "strata/prefill/shared_pfg.hpp"
 #include <hip/hip_fp16.h>
 #include <hip/hip_bfloat16.h>
 
@@ -60,8 +61,8 @@ __device__ __forceinline__ void rdna3_swizzle_tile_id(
     out_n_blk = rem / group_m;
 }
 
-static bool strata_wmma_gfx11_device() {
-    static std::atomic<int> cache[64];   // 0 unknown, 1 yes, 2 no
+static bool strata_wmma_gfx11_device(bool only_gfx1101 = false) {
+    static std::atomic<int> cache[64];   // 0 unknown, 1 gfx11, 2 no, 3 gfx1101 Wave32
     int dev = 0;
     if (hipGetDevice(&dev) != hipSuccess || dev < 0 || dev >= 64) {
         (void) hipGetLastError();
@@ -73,10 +74,11 @@ static bool strata_wmma_gfx11_device() {
         const bool got = hipGetDeviceProperties(&prop, dev) == hipSuccess;
         if (!got) (void) hipGetLastError();
         const bool ok = got && strata::kernels::gfx_arch_is_gfx11_wmma(prop.gcnArchName);
-        c = ok ? 1 : 2;
+        const bool exact = ok && prop.warpSize == 32 && strata::kernels::gfx_arch_is(prop.gcnArchName, "gfx1101");
+        c = exact ? 3 : ok ? 1 : 2;
         cache[dev].store(c, std::memory_order_release);
     }
-    return c == 1;
+    return c == 3 || (!only_gfx1101 && c == 1);
 }
 
 bool strata_pf_padded_gemm_available() {
@@ -629,6 +631,28 @@ bool strata_wmma_gemm_bf16(const uint16_t* X, const uint16_t* W, float* Y,
 // S23 (opt-in STRATA_PF_GEMM=1): grouped-order prompt projection WMMA kernels.
 // ===========================================================================
 #include "wmma_gemm_pfg.cuh"
+#include "wmma_gemm_shared_pfg.cuh"
+
+bool strata_pf_shared_pfg_available() { return strata_wmma_gfx11_device(true); }
+
+bool strata_pf_shared_pfg_f16(const uint16_t* x, const uint16_t* wg, const uint16_t* wu, uint16_t* h,
+                             int64_t t, int64_t ldw, void* stream) {
+    using namespace strata::prefill::shared_pfg;
+    if (!x || !wg || !wu || !h || ((reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(wg) |
+                                   reinterpret_cast<uintptr_t>(wu)) & 15u) != 0u) return false;
+    if (!shape(t, kFeatures, kInput, INT64_MAX, ldw == weight_stride(true)) ||
+        (ldw != weight_stride(false) && ldw != weight_stride(true)) || !strata_pf_shared_pfg_available()) return false;
+    const auto grid = (unsigned) (((t + kM - 1) / kM) * (kFeatures / kN));
+    const auto s = static_cast<hipStream_t>(stream);
+    if (rdna3_wmma_swizzle_mode() >= 2)
+        pfg::kernel_shared_pair<true><<<grid, 256, 0, s>>>(
+            (const _Float16*) x, (const _Float16*) wg, (const _Float16*) wu, h, (int) t, (int) ldw);
+    else
+        pfg::kernel_shared_pair<false><<<grid, 256, 0, s>>>(
+            (const _Float16*) x, (const _Float16*) wg, (const _Float16*) wu, h, (int) t, (int) ldw);
+    return hipGetLastError() == hipSuccess;
+}
+
 
 static inline bool hcdown_validate_grid(const uint16_t* X, int64_t ldx, const uint16_t* Wd, const uint16_t* Wi,
                                         int64_t nd, int64_t ni, const void* lo, const void* inj, int64_t T, int64_t K,

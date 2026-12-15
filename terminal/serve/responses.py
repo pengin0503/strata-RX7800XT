@@ -670,13 +670,13 @@ def check_request(req: dict) -> None:
         raise ResponsesError("reasoning must be an object", "reasoning")
 
 
-def template_kwargs(req: dict, shared: dict) -> dict:
+def template_kwargs(req: dict, shared: dict, *, qwen4_effort: bool = False) -> dict:
     reasoning = req.get("reasoning")
     effort = reasoning.get("effort") if isinstance(reasoning, dict) else None
     if effort is None:
         effort = shared.get("reasoning_effort")      # the Chat settings shared with apps, as on the chat path
     try:
-        return effort_kwargs(effort)
+        return effort_kwargs(effort, qwen4_effort=qwen4_effort)
     except ValueError as e:
         raise ResponsesError(str(e), "reasoning.effort") from None
 

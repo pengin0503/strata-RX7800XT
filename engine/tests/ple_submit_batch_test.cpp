@@ -4,6 +4,7 @@
 #include "strata/ngram/ple_prefetch_slots.hpp"
 #include "strata/ngram/ple_stream_gather.hpp"
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <thread>
@@ -46,7 +47,7 @@ thread_local bool next = false;
 namespace {
 constexpr unsigned kDepth = 256, kRow = 136, kOffset = 192;
 constexpr unsigned kCount = kDepth * 16 + 13;  // final submit is short, not padded
-enum class Mode { Normal, Delayed, ReadFailure, SubmitFailure, ShortRead, ShortHint, SharedShort, SharedReadFailure };
+enum class Mode { Normal, Delayed, ReadFailure, SubmitFailure, ShortRead, ShortHint, SharedShort, SharedReadFailure, DensePartial, DenseLastShort };
 Mode mode;
 unsigned calls, accepted, peak, max_batch;
 unsigned mock_subpage = 0;
@@ -55,19 +56,42 @@ bool track_order;
 std::atomic<bool> hold_reads{false};
 std::atomic<unsigned> ready_reads{0};
 thread_local bool throw_at_wake = false, throw_at_submit = false;
+bool verify_slot_leases = false;
+unsigned observed_wide = 0, observed_32k = 0;
 std::atomic<uint64_t> clock_us{1};
 uint8_t pattern(uint64_t address) { return static_cast<uint8_t>((address / 4096 + address) % 251); }
+
+// Defined independently of the row oracle checked below. Fill the same
+// periodic page bytes in blocks so ASan still checks every scatter without
+// spending CI time on millions of scalar modulo operations in the fake SSD.
+void fill_page_pattern(uint8_t* dst, uint64_t at, unsigned bytes) {
+    static constexpr auto sequence = [] {
+        std::array<uint8_t, 502> a{};
+        for (size_t i = 0; i < a.size(); ++i) a[i] = static_cast<uint8_t>(i % 251);
+        return a;
+    }();
+    while (bytes) {
+        const unsigned page_bytes = std::min(bytes, (unsigned)(4096 - at % 4096));
+        const uint8_t* p = sequence.data() + pattern(at);
+        for (unsigned i = 0; i < page_bytes; i += 251u)
+            std::memcpy(dst + i, p, std::min(251u, page_bytes - i));
+        bytes -= page_bytes;
+        dst += page_bytes;
+        at += page_bytes;
+    }
+}
 }
 
 namespace strata::platform {
 struct DirectFile::Impl {
     bool opened = false;
     std::deque<Completion> pending;
+    std::vector<ReadReq> leases;
 };
 DirectFile::DirectFile() : impl_(new Impl) {}
 DirectFile::~DirectFile() { delete impl_; }
 bool DirectFile::open(const std::string&, std::string&) { impl_->opened = true; return true; }
-void DirectFile::close() { impl_->opened = false; impl_->pending.clear(); }
+void DirectFile::close() { impl_->opened = false; impl_->pending.clear(); impl_->leases.clear(); }
 bool DirectFile::is_open() const { return impl_->opened; }
 uint64_t DirectFile::size() const { return 64000000000ull; }
 uint32_t DirectFile::sector_alignment() const { return 4096; }
@@ -80,16 +104,34 @@ int DirectFile::submit_batch(const ReadReq* req, int count, std::string& err) {
         err = "mock partial batch";
         count /= 2;
     }
+    if (mode == Mode::DensePartial && std::any_of(req, req + count,
+        [](const ReadReq& r) { return r.length > 8192; })) {
+        err = "mock dense partial batch";
+        count /= 2;
+    }
     for (int i = 0; i < count; ++i) {
         const auto& r = req[i];
+        if (verify_slot_leases) {
+            const uintptr_t lo = reinterpret_cast<uintptr_t>(r.buffer), hi = lo + r.length;
+            for (const ReadReq& q : impl_->leases) {
+                const uintptr_t a = reinterpret_cast<uintptr_t>(q.buffer), b = a + q.length;
+                if (lo < b && a < hi) std::abort();  // DMA ranges may never alias
+            }
+            impl_->leases.push_back(r);
+            if (r.length > 8192) ++observed_wide;
+            if (r.length == 32768) ++observed_32k;
+        }
         if (track_order) submission_order.push_back(r.offset);
         auto* p = static_cast<uint8_t*>(r.buffer);
-        for (unsigned j = 0; j < r.length; ++j) p[j] = pattern(r.offset + j);
+        fill_page_pattern(p, r.offset, r.length);
         const bool ok = !(mode == Mode::ReadFailure && accepted == 16) &&
                         !(mode == Mode::SharedReadFailure && accepted == 0);
         const unsigned bytes = accepted == 0 && mode == Mode::ShortRead ? 4096 :
                                accepted == 0 && mode == Mode::ShortHint ? kOffset + kRow :
-                               accepted == 0 && mode == Mode::SharedShort ? 512 : r.length;
+                               accepted == 0 && mode == Mode::SharedShort ? 512 :
+                               mode == Mode::DenseLastShort && r.offset == 0 && r.length == 32768
+                                   ? kOffset + ((7u * 4096 + 768 - kOffset) / kRow + 1) * kRow - 1
+                                   : r.length;
         impl_->pending.push_back({r.tag, bytes, ok});
         ++accepted;
     }
@@ -106,6 +148,14 @@ int DirectFile::wait(Completion* out, int max, int) {
     for (int i = n; i-- > 0;) {   // out of submission order
         out[i] = impl_->pending.front();
         impl_->pending.pop_front();
+        if (verify_slot_leases) {
+            auto& leases = impl_->leases;
+            const auto it = std::find_if(leases.begin(), leases.end(),
+                [&](const ReadReq& r) { return r.tag == out[i].tag; });
+            if (it == leases.end()) std::abort();
+            *it = leases.back();
+            leases.pop_back();
+        }
     }
     // All currently outstanding slots complete before their common delay expires.
     if (!n) clock_us.fetch_add(100);
@@ -852,6 +902,161 @@ int main() {
         }
         CHECK(std::all_of(bad_raw, bad_raw + sizeof bad_raw, [](uint8_t x) { return x == 0xaf; }));
         reader.close();
+        unsetenv("STRATA_PLE_JOIN_INFLIGHT");
+    }
+    // A demand stream separated by two unrequested 4 KiB pages. Pure
+    // adjacency pairing cannot help, but a budgeted densifier can issue
+    // fewer extents without exceeding the original aligned slab.
+    for (bool worker : {false, true}) {
+        verify_slot_leases = true;
+        constexpr size_t distinct = 512, count = 4096, depth = 64;
+        std::vector<uint32_t> demand(count);
+        for (size_t i = 0; i < count; ++i)
+            demand[i] = (uint32_t)((3 * (i % distinct) * 4096 + 768 - kOffset) / kRow);
+        std::reverse(demand.begin(), demand.end());
+        setenv("STRATA_PLE_COMPACT_PLAN", "1", 1);
+        setenv("STRATA_PLE_LAZY_COMPACT", "1", 1);
+        setenv("STRATA_PLE_PAIR_PAGES", "1", 1);
+        for (bool dense : {false, true}) {
+            setenv("STRATA_PLE_DENSE_READ", dense ? "1" : "0", 1);
+            for (auto fault : {Mode::Normal, Mode::DensePartial}) {
+                if (!dense && fault != Mode::Normal) continue;
+                calls = accepted = peak = max_batch = observed_wide = 0;
+                mode = fault;
+                std::string err;
+                strata::ngram::PleReader reader;
+                CHECK(reader.open("mock", kOffset, 160003086, depth, 0, err, worker, kRow));
+                std::vector<uint8_t> exact(count * kRow, 0xdc);
+                const auto ticket = reader.issue(demand.data(), count, exact.data());
+                const bool ok = reader.collect(ticket, err);
+                const auto stat = reader.snapshot();
+                if (fault != Mode::Normal) {
+                    CHECK(!ok && err.find("partial") != std::string::npos);
+                } else {
+                    CHECK(ok);
+                    CHECK(dense ? stat.reads < distinct && observed_wide > 0 : stat.reads == distinct);
+                    CHECK(stat.bytes <= distinct * 4096 * 5 / 4 && peak <= depth);
+                    CHECK(stat.dense_reads_elided == distinct - stat.reads);
+                    CHECK(stat.dense_gap_bytes <= distinct * 4096 / 4 && stat.dense_extra_cells_peak <= depth / 8);
+                    for (size_t i=0; i<count; ++i)
+                        for (size_t j=0; j<kRow; ++j)
+                            CHECK(exact[i*kRow+j] == pattern(kOffset + (uint64_t)demand[i]*kRow + j));
+                }
+                reader.close();
+                // Even when the caller doesn't collect, every accepted
+                // composite lease must be drained and all cells reset.
+                CHECK(reader.open("mock", kOffset, 160003086, depth, 0, err, worker, kRow));
+                mode = Mode::Normal;
+                const auto stale = reader.issue(demand.data(), count, exact.data());
+                reader.close();
+                CHECK(reader.open("mock", kOffset, 160003086, depth, 0, err, worker, kRow));
+                CHECK(!reader.collect(stale, err));
+                CHECK(reader.collect(reader.issue(demand.data(), 1, exact.data()), err));
+                CHECK(reader.snapshot().reads == 1 && reader.snapshot().bytes == 4096);
+                reader.close();
+            }
+        }
+        verify_slot_leases = false;
+        unsetenv("STRATA_PLE_DENSE_READ");
+        unsetenv("STRATA_PLE_COMPACT_PLAN");
+        unsetenv("STRATA_PLE_LAZY_COMPACT");
+        unsetenv("STRATA_PLE_PAIR_PAGES");
+    }
+    // Force a full four-cell 32 KiB request, not merely a 12 or 16
+    // KiB request. The optional later page makes partial submit accept
+    // exactly the giant first extent and reject the rest.
+    for (bool worker : {false, true}) for (auto fault : {Mode::Normal, Mode::DenseLastShort, Mode::DensePartial}) {
+        setenv("STRATA_PLE_COMPACT_PLAN", "1", 1);
+        setenv("STRATA_PLE_LAZY_COMPACT", "1", 1);
+        setenv("STRATA_PLE_PAIR_PAGES", "1", 1);
+        setenv("STRATA_PLE_DENSE_READ", "1", 1);
+        verify_slot_leases = true;
+        calls = accepted = peak = max_batch = observed_wide = observed_32k = 0;
+        mode = fault;
+        const size_t extra = fault == Mode::DensePartial;
+        std::vector<uint32_t> ids(4096 + extra);
+        for (size_t i=0; i<4096; ++i)
+            ids[i] = (uint32_t)((7 - i%8)*4096 + 768 - kOffset) / kRow;
+        if (extra) ids.back() = (12*4096 + 768 - kOffset) / kRow;
+        std::vector<uint8_t> out(ids.size()*kRow, 0xa9);
+        std::string err;
+        strata::ngram::PleReader reader;
+        CHECK(reader.open("mock", kOffset, 160003086, 64, 0, err, worker, kRow));
+        const auto t = reader.issue(ids.data(), ids.size(), out.data());
+        CHECK(reader.collect(t, err) == (fault == Mode::Normal));
+        CHECK(accepted == 1 && observed_32k == 1 && reader.snapshot().dense_extra_cells_peak == 3);
+        if (fault == Mode::DenseLastShort) {
+            CHECK(err.find("short read") != std::string::npos);
+            CHECK(std::all_of(out.begin(), out.end(), [](uint8_t x) { return x == 0xa9; }));
+        } else {
+            CHECK(reader.snapshot().bytes == 32768);
+            for (size_t i=0; i<4096; ++i)
+                for (size_t j=0; j<kRow; ++j)
+                    CHECK(out[i*kRow+j] == pattern(kOffset + (uint64_t)ids[i]*kRow+j));
+            if (extra) CHECK(std::all_of(out.end()-kRow, out.end(), [](uint8_t x) { return x == 0xa9; }));
+        }
+        reader.close();
+        mode = Mode::Normal;
+        CHECK(reader.open("mock", kOffset, 160003086, 64, 0, err, worker, kRow));
+        CHECK(reader.collect(reader.issue(ids.data(), 1, out.data()), err));
+        CHECK(reader.snapshot().bytes == 4096 && reader.snapshot().dense_extra_cells_peak == 0);
+        reader.close();
+        verify_slot_leases = false;
+        unsetenv("STRATA_PLE_DENSE_READ");
+        unsetenv("STRATA_PLE_COMPACT_PLAN");
+        unsetenv("STRATA_PLE_LAZY_COMPACT");
+        unsetenv("STRATA_PLE_PAIR_PAGES");
+    }
+    // A joined one-cell old producer and an unrelated four-cell
+    // extent must be simultaneously accepted without overlapping their
+    // slabs or accidentally copying the joined row from the newer read.
+    for (bool worker : {false,true}) {
+        setenv("STRATA_PLE_JOIN_INFLIGHT", "1", 1);
+        setenv("STRATA_PLE_COMPACT_PLAN", "1", 1);
+        setenv("STRATA_PLE_LAZY_COMPACT", "1", 1);
+        setenv("STRATA_PLE_PAIR_PAGES", "1", 1);
+        setenv("STRATA_PLE_DENSE_READ", "1", 1);
+        verify_slot_leases = true;
+        calls = accepted = peak = max_batch = observed_wide = observed_32k = 0;
+        mode = Mode::Normal;
+        constexpr size_t n = 4096;
+        std::vector<uint32_t> ids(n);
+        for (size_t i=0; i<n; ++i) ids[i] = (uint32_t)((7-i%8)*4096 + 768 - kOffset)/kRow;
+        std::vector<uint8_t> raw(n*kRow, 0xdc);
+        uint8_t parent[kRow], child[kRow];
+        const uint32_t old = (20*4096+768-kOffset)/kRow, related = old+1;
+        std::string err;
+        strata::ngram::PleReader reader;
+        CHECK(reader.open("mock", kOffset, 160003086, 64, 0, err, worker, kRow));
+        ready_reads.store(0);
+        hold_reads.store(true);
+        const auto a=reader.issue(&old,1,parent);
+        for (unsigned k=0; ready_reads.load()<1 && k<1000; ++k)
+            std::this_thread::sleep_for(std::chrono::microseconds(100));
+        if (ready_reads.load()<1) { hold_reads.store(false); CHECK(false); }
+        const auto b=reader.issue(&related,1,child);
+        const auto c=reader.issue(ids.data(),ids.size(),raw.data());
+        for (unsigned k=0; ready_reads.load()<2 && k<1000; ++k)
+            std::this_thread::sleep_for(std::chrono::microseconds(100));
+        hold_reads.store(false);
+        CHECK(ready_reads.load()==2);
+        CHECK(reader.collect(b,err) && reader.collect(c,err) && reader.collect(a,err));
+        const auto stat=reader.snapshot();
+        CHECK(accepted==2 && observed_32k==1 && peak==2);
+        CHECK(stat.joined_rows==1 && stat.dense_extra_cells_peak==3);
+        for (size_t j=0; j<kRow; ++j) {
+            CHECK(parent[j]==pattern(kOffset + old*kRow+j));
+            CHECK(child[j]==pattern(kOffset + related*kRow+j));
+        }
+        for (size_t i=0; i<n; ++i)
+            for (size_t j=0; j<kRow; ++j)
+                CHECK(raw[i*kRow+j]==pattern(kOffset + (uint64_t)ids[i]*kRow+j));
+        reader.close();
+        verify_slot_leases = false;
+        unsetenv("STRATA_PLE_DENSE_READ");
+        unsetenv("STRATA_PLE_COMPACT_PLAN");
+        unsetenv("STRATA_PLE_LAZY_COMPACT");
+        unsetenv("STRATA_PLE_PAIR_PAGES");
         unsetenv("STRATA_PLE_JOIN_INFLIGHT");
     }
     // Real reader against mocked DirectFile, bounded chunks with a short tail.

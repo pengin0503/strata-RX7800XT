@@ -396,3 +396,104 @@ because the long suite's cold/short controls may legitimately not reach
 the path. Collect actual overlap frequency, real decode/TTFT, swap,
 unintended spill and independent quality gates on the target before any
 promotion. This does not solve the cold-new-8K IOPS bound.
+
+## Request-density trade for a single cold prompt
+
+STRATA_PLE_DENSE_READ=1 is an opt-in for Direct compact streaming
+(STRATA_PLE_COMPACT_PLAN=1, STRATA_PLE_LAZY_COMPACT=1). Unlike the gap-free
+bound above, it can reduce accepted reads by *including* short gaps, not by
+rescheduling output rows or changing model data. It does not assume
+an already warm cache, a previous prompt, or a second request. The maximum
+gap per join is three 4 KiB pages and the largest extent is 32 KiB.
+The I/O slab never grows: a wide extent borrows two or four adjacent
+existing 8 KiB cells. Single-cell requests preferentially use isolated or
+partly full groups, retaining available contiguous cells. Additional leased
+cells are capped at 1/8 of the configured depth (32 at depth 256); this
+bounds the reduction in outstanding-request capacity from the lease
+mechanism, not the SSD's achieved queue occupancy. Accounting bookkeeping
+is about 2.2 KiB in an enabled reader, not more model data or a second slab.
+
+The unrequested-gap byte budget is at most **25% of the bytes that this
+same dense ticket's ordinary compact extents would request**, with the
+same pairing settings. It is not a bound on total multi-ticket I/O or on
+the SSD's internal media reads. Earn credit only from the ordinary
+extents as they are consumed; spend four credits per added gap page.
+Overlap may reduce bytes further. If contiguous cells, credit or lease
+headroom are unavailable, emit the original extent. Prefill still uses
+the same request order and output scatter; no raw data from the gaps is
+published to the caller. Leased cells and ownership are released on
+completion, partial submit, rejection and close. Dense mode stays out of
+the short, resident-memory, active subpage and actively staging lookahead
+paths; the latter continues to use the eager compact planner.
+
+### Host evidence (not actual media timing)
+
+The plan probe accepts --dense: arms 19/51, both use pair + indexed +
+compact + lazy and the same CLOCK budget; only arm 51 widens reads.
+The direct probe's --dense mode uses a fixed same-budget depth-256
+slab and an unchanged sparse tmpfs fixture, 32 rounds per backend
+including caller/worker and cold/warm controls. All output bytes matched
+an independent POSIX pread. Neither path writes an SSD or preloads a model.
+
+| Cold uniform synthetic probe | Accepted reads A → B | Returned bytes A → B |
+|---|---:|---:|
+| 8K native AIO | 126,429 → 118,205 (−6.50%) | 545,636,544 → 608,977,088 (+11.61%) |
+| 32K native AIO | 456,976 → 412,786 (−9.67%) | 2,102,120,640 → 2,409,021,632 (+14.60%) |
+| 8K pread pool | 126,429 → 118,207–118,223 | 545,636,544 → 608,751,808–608,936,128 |
+| 32K pread pool | 456,976 → 413,374–413,753 | 2,102,120,640 → 2,402,287,808–2,404,438,208 |
+
+One simpler allocator had only −3.65% and −1.30% native AIO request
+reduction in these fixtures. Packing small slots improved contiguous
+lease availability without changing the demand order or capacity.
+The pread pool result can vary with completion order, within all caps.
+At the 12,000 tok/s objective, these synthetic AIO counts would require
+about 173,000 IOPS and 892 MB/s of requested traffic in the cold 8K I/O
+component even if it used the entire 0.683 s budget. One larger DirectFile
+request is not necessarily one physical controller/NAND command. Measure
+real I/O, bandwidth contention, layer-0 overlap and TTFT before making
+any speed claim or changing the default.
+
+The boundary probe uses eight contiguous demanded pages and enforces one
+**32,768-byte request and four cells** with byte-identical output. It
+truncates the file exactly after the last required byte (a short extent
+with all demand bytes succeeds), then truncates one byte earlier. That second short completion fails before
+scattering any rows. A hardware-free fixture also forces exactly
+one 32 KiB accepted prefix followed by partial submission failure;
+discarded destinations remain untouched and the reader can reopen.
+Another fixture forces a one-cell producer, its joined dependent, and an
+unrelated four-cell extent to be physically active at once, checking
+distinct leases and byte-exact scatters for all three tickets.
+Use the optional Linux syscall witness to verify the backend, not just
+the default setting (ptrace was unavailable on the test host):
+
+    SRC=docs/research/swift_ple_compact_2026_12_15
+    g++ -std=c++17 -O3 -pthread -Iengine/include "$SRC/direct_probe.cpp" \
+        engine/src/ngram/ple_reader.cpp engine/src/platform/direct_file.cpp \
+        "$SRC/dense_aio_witness.cpp" -Wl,--wrap=syscall -o /tmp/ple-direct-witness
+    /tmp/ple-direct-witness --dense-boundary
+    STRATA_AIO_DISABLE=1 /tmp/ple-direct-witness --dense-boundary
+
+The boundary AIO run had six successful io_setup calls and six accepted
+native preads; the forced pool had none. Both worker and caller modes
+passed on both backends. For a target A/B, use --arm ple-dense-read;
+the same Swift/Q8 inputs and exact quality gates apply, and a candidate
+without positive "dense elided" telemetry is not an active speed trial.
+The long suite's separate short controls do not require this standalone arm.
+
+### Why not rewrite or guess the source data?
+
+The [pinned public Q8_0 sidecar](https://huggingface.co/strata-engine/Qwen4-35B-A3B-Strata/blob/7075570aadec5c33168c9295521d032bc2b83c48/Qwen4-35B-A3B-PLE-Q8_0.gguf)
+has a 4,096-byte header followed by 136-byte rows. Bounded HTTP 206 ranges
+sampled the first 7,680 rows and four 512-row panels beginning at
+6,666,816; 79,168,440; 99,168,888; and 159,170,232. All 9,728 sampled packed
+rows were distinct, with no all-zero row. Lossless zlib-9 saved 3.32% on
+the first panel and 3.24% over the four held-out ranges combined; this is
+not a universal entropy bound, but provides no support for a large exact
+zero/duplicate-row prior or for a full sidecar rewrite to avoid requests.
+Only these ranges were read; no full model or new sidecar was written.
+
+A small learned RAM tier by definition needs a previous workload or
+pre-warming. Charging that work to a genuinely cold first prompt does
+not remove its compulsory reads, and a held-out cold prompt may not hit
+that prior. The existing full-RAM exact path is a separately measurable
+placement experiment, not a comparable fixed-budget cold-SSD result.

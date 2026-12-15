@@ -89,6 +89,13 @@ void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64
 /// build below sm_90, or a capacity whose keys do not fit one cluster's shared memory. Capturable.
 bool qsa_block_topk_cluster(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
                             const QsaShapes& s, int32_t* ids, void* stream);
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+// Exact wide replay candidate, opt-in on gfx1101. Returns false without a
+// launch when the device, capacity or Swift's four-cell layout is ineligible.
+bool try_qsa_block_topk_wide_masks(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks,
+                                  int64_t cap, const QsaShapes& s, int32_t* ids, void* stream);
+#endif
+
 /// The original kernel (256 threads, one shared histogram, keys read from memory on every radix pass), for tests and
 /// STRATA_TOPK_OLD=1: the same ids.
 void qsa_block_topk_ref(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
@@ -98,7 +105,8 @@ void qsa_block_topk_ref(const float* scores, const int32_t* steps, int64_t nq, i
 /// STRATA_EXPERIMENTAL_SM60, elsewhere the plain calls).  qsa_block_topk_long: qsa_block_topk's ids; a call with
 /// `multi_scratch` (qsa_topk_multi_scratch_ints(nq) device ints, one call at a time per scratch, no initial value), no
 /// active count and <= 16 queries runs several CTAs per query (block_topk_multi_*: STRATA_TOPK_MULTI=0 off, =1 on any
-/// card, default compute capability 6.x past the register kernel's reach); otherwise it is qsa_block_topk.
+/// card, default compute capability 6.x past the register kernel's reach); otherwise it is qsa_block_topk,
+/// with the optional gfx1101 wide-mask replay for a long uncounted window.
 /// qsa_block_scores_long: qsa_block_scores's bits; a call of <= 8 queries with no active count runs
 /// block_scores_dx_kernel (STRATA_SCORES_DX=0 off, =1 on any card, default compute capability 6.x); otherwise it is
 /// qsa_block_scores.

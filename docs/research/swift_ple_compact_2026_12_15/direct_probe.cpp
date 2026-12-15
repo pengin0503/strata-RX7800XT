@@ -1,4 +1,5 @@
 #include "strata/ngram/ple_reader.hpp"
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstdio>
@@ -15,7 +16,9 @@ constexpr uint32_t N=160001536, W=136, A=192;
 int main(int argc, char** argv) {
     const bool hints = argc == 2 && std::strcmp(argv[1], "--lookahead") == 0;
     const bool lazy = argc == 2 && std::strcmp(argv[1], "--lazy") == 0;
-    if (argc > 1 && !hints && !lazy) return 1;
+    const bool dense = argc == 2 && std::strcmp(argv[1], "--dense") == 0;
+    const bool boundary = argc == 2 && std::strcmp(argv[1], "--dense-boundary") == 0;
+    if (argc > 1 && !hints && !lazy && !dense && !boundary) return 1;
     char path[]="/tmp/arch-ple-fixture-XXXXXX";
     const int fd=mkstemp(path);
     if (fd < 0) { std::perror("mkstemp"); return 2; }
@@ -26,6 +29,51 @@ int main(int argc, char** argv) {
         return 2;
     }
     if (ftruncate(fd, A + (uint64_t)N * W)) { std::perror("ftruncate"); return 2; }
+    if (boundary) {
+        setenv("STRATA_PLE_COMPACT_PLAN", "1", 1);
+        setenv("STRATA_PLE_LAZY_COMPACT", "1", 1);
+        setenv("STRATA_PLE_PAIR_PAGES", "1", 1);
+        setenv("STRATA_PLE_DENSE_READ", "1", 1);
+        setenv("STRATA_PLE_SUBPAGE_READ", "0", 1);
+        setenv("STRATA_PLE_LOOKAHEAD", "0", 1);
+        std::vector<uint32_t> ids(4096);
+        std::array<uint8_t, W> payload{};
+        std::vector<uint8_t> expected(ids.size()*W), actual(expected.size());
+        for (size_t i=0; i<ids.size(); ++i) ids[i] = (uint32_t)(((7-i%8)*4096 + 768 - A)/W);
+        for (bool worker : {false, true}) {
+            if (ftruncate(fd, A + (uint64_t)N * W)) return 6;
+            for (size_t i=0; i<8; ++i) {
+                for (size_t j=0; j<W; ++j) payload[j] = (uint8_t)((ids[i]+j)%251);
+                if (pwrite(fd, payload.data(), W, A + (uint64_t)ids[i]*W) != W) return 7;
+            }
+            for (size_t i=0; i<ids.size(); ++i)
+                if (pread(fd, &expected[i*W], W, A + (uint64_t)ids[i]*W) != W) return 8;
+            strata::ngram::PleReader reader;
+            std::string e;
+            if (!reader.open(path,A,N,64,0,e,worker,W)) { puts(e.c_str()); return 9; }
+            if (!reader.collect(reader.issue(ids.data(), ids.size(), actual.data()), e) || actual!=expected) return 10;
+            const auto ok=reader.snapshot();
+            if (ok.reads!=1 || ok.bytes!=32768 || ok.dense_extra_cells_peak!=3) return 11;
+            reader.close();
+            if (!reader.open(path,A,N,64,0,e,worker,W)) return 12;
+            const uint64_t required=A + (uint64_t)ids[0]*W + W;
+            if (ftruncate(fd,required)) return 13;
+            std::fill(actual.begin(),actual.end(),0xa9);
+            if (!reader.collect(reader.issue(ids.data(),ids.size(),actual.data()),e) || actual!=expected) return 14;
+            const auto at_eof=reader.snapshot();
+            if (at_eof.reads!=1 || at_eof.bytes!=required || at_eof.dense_extra_cells_peak!=3) return 15;
+            reader.close();
+            if (ftruncate(fd,A+(uint64_t)N*W) || !reader.open(path,A,N,64,0,e,worker,W)) return 16;
+            if (ftruncate(fd,required - 1)) return 17;
+            std::fill(actual.begin(),actual.end(),0xa9);
+            if (reader.collect(reader.issue(ids.data(),ids.size(),actual.data()),e) ||
+                e.find("short read")==std::string::npos ||
+                !std::all_of(actual.begin(),actual.end(),[](uint8_t x){return x==0xa9;})) return 18;
+            if (reader.snapshot().dense_extra_cells_peak!=3 || reader.snapshot().reads!=1) return 19;
+            printf("worker=%d one exact 32768-byte extent; EOF at last row end: accepted; end minus one: rejected\n",worker);
+        }
+        return 0;
+    }
     const auto tick=[] { return std::chrono::steady_clock::now(); };
     for (size_t t:{8192,32768}) {
         if (hints && t != 32768) continue;
@@ -63,11 +111,12 @@ int main(int argc, char** argv) {
             if (pread(fd, &expected_next[i * W], W, A + (uint64_t)next[i] * W) != W) return 3;
         }
         for (bool worker:{false,true}) for (bool treatment:{false,true,true,false}) {
-            const bool compact = hints || lazy || treatment;
+            const bool compact = hints || lazy || dense || treatment;
             const bool prepare = hints && treatment;
             setenv("STRATA_PLE_COMPACT_PLAN",compact?"1":"0",1);
             setenv("STRATA_PLE_LOOKAHEAD", prepare ? "1" : "0", 1);
-            setenv("STRATA_PLE_LAZY_COMPACT", lazy && treatment ? "1" : "0", 1);
+            setenv("STRATA_PLE_LAZY_COMPACT", (lazy && treatment) || dense ? "1" : "0", 1);
+            setenv("STRATA_PLE_DENSE_READ", dense && treatment ? "1" : "0", 1);
             setenv("STRATA_PLE_SUBPAGE_READ", "0", 1);
             setenv("STRATA_PLE_PAIR_PAGES","1",1);
             setenv("STRATA_PLE_INDEXED_JOB_ORDER","1",1);
@@ -89,12 +138,14 @@ int main(int argc, char** argv) {
                 if (!r.collect(ticket,e) || actual!=truth) { puts(e.c_str()); return 5; }
                 const auto end=tick();
                 const auto s=r.snapshot();
-                printf("tokens=%zu worker=%d compact=%d lookahead=%d repeat=%u issue=%.3fms gather=%.3fms reads=%llu bytes=%llu hit=%llu plans=%llu hint_hits=%llu streamed=%llu\n",
+                printf("tokens=%zu worker=%d compact=%d lookahead=%d repeat=%u issue=%.3fms gather=%.3fms reads=%llu bytes=%llu hit=%llu plans=%llu hint_hits=%llu streamed=%llu dense_elided=%llu dense_gap_B=%llu dense_extra_cells=%u\n",
                         t,worker,compact,prepare,repeat,std::chrono::duration<double,std::milli>(issued-start).count(),
                         std::chrono::duration<double,std::milli>(end-start).count(),
                         (unsigned long long)s.reads,(unsigned long long)s.bytes,
                         (unsigned long long)s.cache_hits,(unsigned long long)s.compact_plans,
-                        (unsigned long long)s.lookahead_hits,(unsigned long long)s.compact_streamed_plans);
+                        (unsigned long long)s.lookahead_hits,(unsigned long long)s.compact_streamed_plans,
+                        (unsigned long long)s.dense_reads_elided,(unsigned long long)s.dense_gap_bytes,
+                        s.dense_extra_cells_peak);
             }
         }
     }

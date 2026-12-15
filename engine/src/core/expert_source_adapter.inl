@@ -449,7 +449,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             return false;
         };
         constexpr size_t kInlineExperts = 512;
-        static thread_local alignas(64) int16_t first_by_expert_inline[kInlineExperts];
+        alignas(64) static thread_local int16_t first_by_expert_inline[kInlineExperts];
         static thread_local bool first_by_expert_inited = false;
         static thread_local std::vector<int16_t> first_by_expert_overflow;
         int16_t* first_by_expert = first_by_expert_inline;
@@ -839,7 +839,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     uint8_t mstate[kMaxWindowEntries];   // per miss: 0 ready, 1 being read, 2 landed, 3 computed
     int64_t n_miss_list = 0;
     constexpr size_t kInlineMissIdx = 512;
-    static thread_local alignas(64) int16_t miss_idx_inline[kInlineMissIdx];
+    alignas(64) static thread_local int16_t miss_idx_inline[kInlineMissIdx];
     static thread_local bool miss_idx_inited = false;
     static thread_local std::vector<int16_t> miss_idx_overflow;
     int16_t* miss_idx = miss_idx_inline;

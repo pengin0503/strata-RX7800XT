@@ -552,7 +552,12 @@
                 throw;
             }
             const cudaError_t ec = cudaStreamEndCapture(st, &graph);
-            const cudaError_t ei = (ec != cudaSuccess) ? ec : (graph != nullptr ? cudaGraphInstantiate(&gx, graph, 0) : cudaErrorUnknown);
+#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)
+            constexpr cudaError_t null_graph = hipErrorUnknown;
+#else
+            constexpr cudaError_t null_graph = cudaErrorUnknown;
+#endif
+            const cudaError_t ei = (ec != cudaSuccess) ? ec : (graph != nullptr ? cudaGraphInstantiate(&gx, graph, 0) : null_graph);
             if (graph != nullptr) (void) cudaGraphDestroy(graph);
             if (ei != cudaSuccess) {
                 gx = nullptr;

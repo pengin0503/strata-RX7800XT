@@ -64,3 +64,11 @@ inline bool strata_pf_padded_gemm_available() { return false; }
 bool strata_wmma_gemm_bf16(const uint16_t* X, const uint16_t* W, float* Y,
                            int64_t T, int64_t N, int64_t K, int64_t ldy, float beta,
                            void* stream = nullptr);
+
+
+// gfx1101 native shared SwiGLU: same FP16 S23 PFG products into one FP16 image.
+#if defined(STRATA_WMMA_GFX11)
+bool strata_pf_shared_pfg_available();
+bool strata_pf_shared_pfg_f16(const uint16_t* x, const uint16_t* wg, const uint16_t* wu, uint16_t* h,
+                             int64_t t, int64_t ldw, void* stream);
+#endif

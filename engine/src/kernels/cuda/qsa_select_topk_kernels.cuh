@@ -268,7 +268,7 @@ __global__ void __launch_bounds__(TK_T, 1) block_topk_shelf_wave_kernel(const fl
 // block_topk_kernel's selection rule (radix threshold, ties to the lowest index): identical ids.
 constexpr int TS_MAXQ = 4096;
 __device__ int g_tk_fail[TS_MAXQ];   // block_topk_sample_kernel: 1 = the query is block_topk_wide_kernel<true>'s
-template <bool ONLY_FAILED = false>
+template <bool ONLY_FAILED = false, bool CacheMasks = false>
 __global__ void __launch_bounds__(TK_T, 1) block_topk_wide_kernel(const float* __restrict__ scores,
                                                                   const int32_t* __restrict__ steps, int64_t max_blocks,
                                                                   int64_t cap, int32_t* __restrict__ ids) {
@@ -288,7 +288,6 @@ __global__ void __launch_bounds__(TK_T, 1) block_topk_wide_kernel(const float* _
     }
     const float* sc = scores + qi * max_blocks;
     const int64_t nb = n_bid + 1;
-    const int64_t per = (nb + TK_T - 1) / TK_T;       // rows of 32 blocks per warp
     auto weight = [&](int64_t b) -> int { return b < n_bid ? R : (int) (n_kv - n_bid * R); };
     uint32_t prefix = 0;
     int above = 0;
@@ -355,14 +354,49 @@ __global__ void __launch_bounds__(TK_T, 1) block_topk_wide_kernel(const float* _
     }
     const uint32_t thr = prefix;
     const int eq_budget = (int) (width - above);      // cells equal to thr that fit, lowest index first
-    const int64_t w0 = (int64_t) warp * 32 * per;
+    static_assert(TK_T == 1024 && R == 4);
+    using ScanIndex = std::conditional_t<CacheMasks, int, int64_t>;
+    const int tail = (int) (n_kv - n_bid * R);
+    // The stock count admits a zero-weight dummy tail. In the masked scan
+    // the real candidate count fits exactly 8 rounds even at 1,048,576 cells.
+    const ScanIndex active = CacheMasks ? n_bid + (tail != 0) : nb;
+    const ScanIndex per = CacheMasks ? QsaWideMasks::tiles_per_wave((int) active) : (active + TK_T - 1) / TK_T;
+    const ScanIndex w0 = ScanIndex(warp) * 32 * per;
     int gt = 0, eq = 0;
-    for (int64_t b = w0 + lane; b < nb && b < w0 + 32 * per; b += 32) {
-        const int w = weight(b);
-        if (w == 0) continue;
-        const uint32_t k = order_key(__ldg(sc + b));
-        if (k > thr) gt += w;
-        else if (k == thr) eq += w;
+    uint32_t gt_mask[QsaWideMasks::kRounds]{}, eq_mask[QsaWideMasks::kRounds]{};
+    if constexpr (CacheMasks) {
+        // Transpose 32 successive ballot masks: lane r holds segment r of
+        // one round. At the longest supported context that's 8 registers
+        // per class/lane, no extra LDS or global scratch.
+#pragma unroll
+        for (int g = 0; g < QsaWideMasks::kRounds; ++g) {
+            const int first = 32 * g;
+            uint32_t gt_r = 0, eq_r = 0;
+            constexpr int padded_tiles = QsaWideMasks::tiles_per_wave(QsaWideMasks::kMaxPitch);
+            const int remaining = padded_tiles - first;
+            const int limit = remaining < 32 ? remaining : 32;
+            for (int r = 0; r < limit && first + r < per; ++r) {
+                const int b0 = w0 + (first + r) * 32;
+                if (b0 >= active) break;
+                const int b = b0 + lane;
+                const int w = b < active ? weight(b) : 0;
+                const uint32_t k = w ? order_key(__ldg(sc + b)) : 0u;
+                const bool hi = w && k > thr, at = w && k == thr;
+                const uint32_t gm = qsa_ballot(hi), em = qsa_ballot(at);
+                if (lane == r) { gt_r = gm; eq_r = em; }
+                gt += hi ? w : 0;
+                eq += at ? w : 0;
+            }
+            gt_mask[g] = gt_r; eq_mask[g] = eq_r;
+        }
+    } else {
+        for (int64_t b = w0 + lane; b < nb && b < w0 + 32 * per; b += 32) {
+            const int w = weight(b);
+            if (w == 0) continue;
+            const uint32_t k = order_key(__ldg(sc + b));
+            if (k > thr) gt += w;
+            else if (k == thr) eq += w;
+        }
     }
     gt = qsa_warp_sum_i32(gt);
     eq = qsa_warp_sum_i32(eq);
@@ -377,22 +411,52 @@ __global__ void __launch_bounds__(TK_T, 1) block_topk_wide_kernel(const float* _
         s_eq[lane] = eb;
     }
     STRATA_HIP_LDS_BARRIER();
-    int run_sel = s_gt[warp], run_eq = s_eq[warp];
-    for (int64_t r0 = w0; r0 < nb && r0 < w0 + 32 * per; r0 += 32) {
-        const int64_t b = r0 + lane;
-        const int w = b < nb ? weight(b) : 0;
-        const uint32_t k = w ? order_key(__ldg(sc + b)) : 0u;
-        const int my_gt = (w && k > thr) ? w : 0, my_eq = (w && k == thr) ? w : 0;
-        if (qsa_ballot((my_gt | my_eq) != 0) == 0u) continue;   // a row without a selected block
-        const int pe = qsa_warp_incl_scan_i32(my_eq, lane);                          // tied cells up to and with this lane
-        const int left = eq_budget - (run_eq + pe - my_eq);
-        const int take = left < 0 ? 0 : (left > my_eq ? my_eq : left);
-        const int my_sel = my_gt + take;
-        const int ps = qsa_warp_incl_scan_i32(my_sel, lane);
-        int32_t* dst = out + run_sel + ps - my_sel;
-        for (int c = 0; c < my_sel; ++c) dst[c] = (int32_t) (b * R + c);
-        run_eq += qsa_readlane(pe, 31);
-        run_sel += qsa_readlane(ps, 31);
+    if constexpr (CacheMasks) {
+        int run_sel = s_gt[warp];
+        const int before = s_eq[warp];
+        int eq_left = eq_budget > before ? eq_budget - before : 0;
+        if (!gt && !eq_left) return; // no later CTA barrier
+#pragma unroll
+        for (int g = 0; g < QsaWideMasks::kRounds; ++g) {
+            const uint32_t any_gt = qsa_ballot(gt_mask[g] != 0u);
+            uint32_t pending = any_gt | (eq_left ? qsa_ballot(eq_mask[g] != 0u) : 0u);
+            while (pending) {
+                const int r = __ffs((int) pending) - 1;
+                pending &= pending - 1;
+                const int b0 = w0 + (g * 32 + r) * 32;
+                const uint32_t gm = (uint32_t) qsa_readlane((int) gt_mask[g], r);
+                const uint32_t em = eq_left ? (uint32_t) qsa_readlane((int) eq_mask[g], r) : 0u;
+                const int last = (int) n_bid - b0;
+                const uint32_t tail_bit = tail && last >= 0 && last < 32 ? 1u << last : 0u;
+                const QsaWideMasks m{gm, em, tail_bit, tail};
+                const auto p = m.lane(lane, eq_left);
+                int32_t* dst = out + run_sel + p.before;
+                for (int c = 0; c < p.count; ++c) dst[c] = (int32_t) ((b0 + lane) * R + c);
+                const int tied = m.cells(em);
+                const int take = eq_left < tied ? eq_left : tied;
+                run_sel += m.cells(gm) + take;
+                eq_left -= take;
+                if (!eq_left) pending &= any_gt;
+            }
+        }
+    } else {
+        int run_sel = s_gt[warp], run_eq = s_eq[warp];
+        for (int64_t r0 = w0; r0 < nb && r0 < w0 + 32 * per; r0 += 32) {
+            const int64_t b = r0 + lane;
+            const int w = b < nb ? weight(b) : 0;
+            const uint32_t k = w ? order_key(__ldg(sc + b)) : 0u;
+            const int my_gt = (w && k > thr) ? w : 0, my_eq = (w && k == thr) ? w : 0;
+            if (qsa_ballot((my_gt | my_eq) != 0) == 0u) continue;   // a row without a selected block
+            const int pe = qsa_warp_incl_scan_i32(my_eq, lane);                          // tied cells up to and with this lane
+            const int left = eq_budget - (run_eq + pe - my_eq);
+            const int take = left < 0 ? 0 : (left > my_eq ? my_eq : left);
+            const int my_sel = my_gt + take;
+            const int ps = qsa_warp_incl_scan_i32(my_sel, lane);
+            int32_t* dst = out + run_sel + ps - my_sel;
+            for (int c = 0; c < my_sel; ++c) dst[c] = (int32_t) (b * R + c);
+            run_eq += qsa_readlane(pe, 31);
+            run_sel += qsa_readlane(ps, 31);
+        }
     }
 }
 

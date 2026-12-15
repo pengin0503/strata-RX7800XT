@@ -47,6 +47,9 @@ struct ReaderStats {
     uint64_t subpage_bytes_trimmed = 0; ///< request bytes removed relative to the same full-page extents
     uint64_t compact_streamed_plans = 0; ///< compact tickets that emit jobs as real I/O slots become free
     uint64_t joined_rows = 0;   ///< attached to a different ticket's already submitted read
+    uint64_t dense_reads_elided = 0;    ///< planned small reads replaced with a larger extent
+    uint64_t dense_gap_bytes = 0;       ///< undemanded gaps included in those extents
+    uint32_t dense_extra_cells_peak = 0;///< maximum extra leased slab cells (beyond one per extent)
     double percentile(double q) const;
 };
 

@@ -6,6 +6,7 @@
 #include "strata/kernels/kv_q8.hpp"
 #include "strata/kernels/kv_q4.hpp"
 #include "strata/kernels/octave_kv_gfx1101.hpp"
+#include "strata/kernels/mtp_attn_live_chunks.hpp"
 #include "strata/kernels/qsa_photon_hip_wave32.hpp"
 #if defined(STRATA_HIP_GFX906)
 #include "strata/kernels/gfx_arch.hpp"
@@ -286,7 +287,7 @@ bool query_swizzle_gfx906_device() {
 
 #if defined(__HIPCC__)
 // Lock-free per-device HIP capability bitmask: calls hipGetDeviceProperties at most once per device across all helpers.
-// bit 0: initialized, bit 1: gfx103x, bit 2: RDNA3/4 (gfx11/gfx12) Wave32, bit 3: PHOTON-Hopfield Wave32 supported.
+// bits: initialized, gfx103x, RDNA3/4 Wave32, PHOTON Wave32 supported, gfx1101 Wave32.
 static inline uint32_t qsa_hip_dev_caps() {
     static std::atomic<uint32_t> caps[64]{};
     int dev = -1;
@@ -306,6 +307,8 @@ static inline uint32_t qsa_hip_dev_caps() {
         if (prop.warpSize == 32 &&
             (std::strncmp(prop.gcnArchName, "gfx11", 5) == 0 || std::strncmp(prop.gcnArchName, "gfx12", 5) == 0)) {
             v |= 4u;
+            if (std::strncmp(prop.gcnArchName, "gfx1101", 7) == 0 &&
+                (prop.gcnArchName[7] == '\0' || prop.gcnArchName[7] == ':')) v |= 16u;
         }
 #if !defined(STRATA_HIP_GFX906)
         const photon_hip::QsaPhotonHipConfig probe = photon_hip::resolve_qsa_photon_hip_config(
@@ -662,6 +665,49 @@ void qsa_decode_attn_batch(const float* q, const QsaAttnPools& pools, const int3
     launch_chunks_batch(q, pools, ids, steps, cap, s, scratch, n_q, st, -1);
     launch_merge_batch(steps, cap, s, scratch, attn, n_q, attn_merge_v2(), st);
     check_attn_cuda("qsa_decode_attn_batch");
+}
+
+#if defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_HIP_GFX906)
+void launch_mtp_attn_live_chunks(const float*, const QsaAttnPools&, const int32_t*, const int32_t*, const QsaShapes&,
+                                 float, float*, float*, float*, int, int, int, bool, void*);
+#endif
+
+bool try_mtp_attn_live_chunks(const float* q, const QsaAttnPools& pools, const int32_t* ids,
+                              const int32_t* step, int64_t cap, const QsaShapes& s,
+                              float* scratch, float* attn, void* stream) {
+#if defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_HIP_GFX906)
+    static const bool enabled = env_is_1("STRATA_MTP_ATTN_LIVE_CHUNKS");
+    if (!enabled || (qsa_hip_dev_caps() & 16u) == 0 || cap % CHUNK != 0 || cap > INT32_MAX ||
+        !valid_attn_geom(s, cap, q, attn, scratch, ids, step) || !pools.page_table ||
+        !attn_merge_v2() || lane_cell_attn() || rdna3_dpp_attn()) return false;
+#if defined(STRATA_ATTN_PRE75_BUILT)
+    if (pre75_attn()) return false;
+#endif
+    using namespace mtp_attn_live;
+    const int groups = grid_chunks((int) (cap / CHUNK), (int) s.n_head_kv);
+    if (groups >= cap / CHUNK) return false;
+    const AttnScratchLayout L = make_scratch_layout(cap, s, scratch, /*batched=*/true);
+    const int mode = attn_kv_mode(pools);
+    const bool nt_kv = attn_nt_kv_stream(mode, 1, cap, s);
+    cudaStream_t st = (cudaStream_t) stream;
+    launch_mtp_attn_live_chunks(q, pools, ids, step, s, L.scale, L.part_acc, L.part_m, L.part_l,
+                                L.n_chunks, groups, mode, nt_kv, st);
+    check_attn_cuda("mtp_attn_live_chunks: chunk launch");
+    // The full-capacity v1 merger would read unwritten tail partials. The
+    // same v2 merger as stock gfx1101 reads exactly ceil(width/CHUNK).
+    launch_merge_batch(step, cap, s, scratch, attn, 1, /*v2=*/1, st);
+    check_attn_cuda("mtp_attn_live_chunks");
+    static const bool trace = env_is_1("STRATA_MTP_ATTN_LIVE_CHUNKS_TRACE");
+    static std::atomic<bool> reported{false};
+    if (trace && !reported.exchange(true, std::memory_order_relaxed))
+        std::fprintf(stderr, "strata mtp: live attention chunks active grid=%d heads=%lld cap=%lld\n",
+                     groups, (long long) s.n_head_kv, (long long) cap);
+    return true;
+#else
+    (void) q; (void) pools; (void) ids; (void) step; (void) cap; (void) s;
+    (void) scratch; (void) attn; (void) stream;
+    return false;
+#endif
 }
 
 bool qsa_decode_attn_slots(const float* q, const QsaAttnSlotPools& pools, const int32_t* ids, const int32_t* steps,

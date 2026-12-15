@@ -458,6 +458,7 @@ struct Job {
     bool has_inline_use = false;
     bool compact = false;
     bool joinable = false;
+    uint8_t io_cells = 1;  // a dense read may lease contiguous 8 KiB cells
     bool keepalive = false;// no rows and no ticket: it only keeps the SSD awake (`set_keepalive`)
 
     void reserve_uses(size_t count) {
@@ -576,6 +577,15 @@ struct Miss {
     uint8_t* dst;
 };
 
+// Optional bookkeeping only. The dense path leases, but does not grow,
+// the existing max_inflight * 8 KiB O_DIRECT slab.
+struct DenseSlots {
+    std::array<uint16_t, 1024> position{};
+    std::array<uint32_t, 32> free_mask{};
+    uint64_t credit = 0;
+    uint32_t extra_cells = 0;
+};
+
 struct TicketSlot {
     uint32_t id = 0;
     uint32_t pending = 0;  // jobs not yet completed
@@ -619,6 +629,7 @@ struct PleReader::Impl {
     bool compact_in_queue = false;
     size_t compact_cursor = 0;
     uint32_t subpage_align = 0;
+    std::unique_ptr<DenseSlots> dense_slots;
     uint32_t compact_ticket = 0;
     uint8_t* compact_out = nullptr;
     std::vector<uint64_t> compact_keys, compact_sort;
@@ -657,6 +668,60 @@ struct PleReader::Impl {
     uint8_t* slot_buf(uint32_t s) { return slab + (size_t) s * 2 * PAGE; }
     bool busy() const { return free_slots.size() < max_inflight || !delayed.empty(); }
     bool has_work() const { return compact_in_queue || queue_head < queue.size(); }
+
+    uint32_t dense_lease(uint32_t cells) const noexcept {
+        uint32_t partial = EMPTY;
+        for (uint32_t i = 0; i * 32 < max_inflight; ++i) {
+            const uint32_t m = dense_slots->free_mask[i];
+            const uint32_t pairs = (m & (m >> 1)) & 0x55555555u;
+            const uint32_t quads = (pairs & (pairs >> 2)) & 0x11111111u;
+            if (cells == 1) {
+                // Spend isolated cells before breaking a pair, then a
+                // pair before a full quad. Disk request order is unchanged.
+                const uint32_t singles = m & ~(3u * pairs);
+                if (singles) return i * 32 + ctz32(singles);
+                const uint32_t in_partial_quad = m & ~(15u * quads);
+                if (partial == EMPTY && in_partial_quad) partial = i * 32 + ctz32(in_partial_quad);
+            } else {
+                const uint32_t starts = cells == 2 ? pairs : quads;
+                if (starts) return i * 32 + ctz32(starts);
+            }
+        }
+        return cells == 1 ? (partial == EMPTY ? free_slots.back() : partial) : EMPTY;
+    }
+
+    void reserve_cells(uint32_t head, uint32_t cells = 1) {
+        if (!dense_slots) {
+            free_slots.pop_back();
+            if (retired_pages) retired_pages->forget(inflight[head].offset, slot_buf(head));
+            return;
+        }
+        auto& d = *dense_slots;
+        for (uint32_t s = head; s < head + cells; ++s) {
+            // Erase borrowed retired pointers for every cell before it
+            // becomes writable, not only for the completion's first cell.
+            if (retired_pages) retired_pages->forget(inflight[s].offset, slot_buf(s));
+            const size_t p = d.position[s];
+            const uint32_t tail = free_slots.back();
+            free_slots[p] = tail;
+            d.position[tail] = (uint16_t)p;
+            free_slots.pop_back();
+            d.free_mask[s / 32] &= ~(1u << (s % 32));
+        }
+        d.extra_cells += cells - 1;
+        stats.dense_extra_cells_peak = std::max(stats.dense_extra_cells_peak, d.extra_cells);
+    }
+
+    void release_cells(uint32_t head, uint32_t cells = 1) {
+        if (!dense_slots) { free_slots.push_back(head); return; }
+        auto& d = *dense_slots;
+        d.extra_cells -= cells - 1;
+        for (uint32_t s = head; s < head + cells; ++s) {
+            d.position[s] = (uint16_t)free_slots.size();
+            d.free_mask[s / 32] |= 1u << (s % 32);
+            free_slots.push_back(s);  // capacity was reserved before any submit
+        }
+    }
 
     TicketSlot* find_ticket(uint32_t id) noexcept {
         for (TicketSlot& ts : tickets) {
@@ -727,8 +792,7 @@ struct PleReader::Impl {
             const bool stream_compact = compact_in_queue;
             if (!stream_compact && queue[queue_head].keepalive) {
                 const uint32_t s = free_slots.back();
-                free_slots.pop_back();
-                if (retired_pages) retired_pages->forget(inflight[s].offset, slot_buf(s));
+                reserve_cells(s);
                 inflight[s] = std::move(queue[queue_head++]);
                 Job& j = inflight[s];
                 j.issued_us = now_us();
@@ -737,7 +801,7 @@ struct PleReader::Impl {
                 if (file.submit_batch(&req, 1, kerr) < 1) {
                     keep_us = 0;              // no more of them: the SSD may sleep as before
                     j.keepalive = false;
-                    free_slots.push_back(s);
+                    release_cells(s);
                     continue;
                 }
                 last_read_us = j.issued_us;
@@ -745,22 +809,28 @@ struct PleReader::Impl {
             }
             strata::platform::ReadReq batch[kMaxBatch];
             uint32_t slots[kMaxBatch];
+            uint8_t leases[kMaxBatch];
+            const bool dense = stream_compact && dense_slots && !subpage_align;
             const size_t available_jobs = stream_compact ? compact_keys.size() - compact_cursor
                                                          : queue.size() - queue_head;
             const size_t avail = std::min<size_t>(
                 std::min<size_t>((size_t) submit_batch_limit, available_jobs), free_slots.size());
             int n = 0;
-            while (n < (int) avail) {
+            while (n < (int) avail && (!dense || !free_slots.empty())) {
                 if (stream_compact ? compact_cursor == compact_keys.size() : queue[queue_head + (size_t)n].keepalive)
                     break;
-                const uint32_t s = free_slots.back();
-                free_slots.pop_back();
-                if (retired_pages) retired_pages->forget(inflight[s].offset, slot_buf(s));
+                uint32_t s;
+                if (dense) s = take_dense_job();
+                else {
+                    s = free_slots.back();
+                    reserve_cells(s);
+                    // Future in-flight storage is the only Job storage for
+                    // streamed plans, including on a partial submission.
+                    if (stream_compact) inflight[s] = next_compact_job(compact_cursor);
+                }
                 slots[n] = s;
-                // In the streamed case the future in-flight slot is the
-                // only Job storage; retain its payload even on partial submit.
-                if (stream_compact) inflight[s] = next_compact_job(compact_cursor);
                 const Job& qj = stream_compact ? inflight[s] : queue[queue_head + (size_t)n];
+                leases[n] = qj.io_cells;
                 batch[n] = strata::platform::ReadReq{qj.offset, slot_buf(s), qj.length, s};
                 ++n;
             }
@@ -785,7 +855,7 @@ struct PleReader::Impl {
                 }
             }
             if (submitted < n) {
-                for (int i = n; i-- > submitted;) free_slots.push_back(slots[i]);
+                for (int i = n; i-- > submitted;) release_cells(slots[i], leases[i]);
                 cancel_queued();
                 return false;
             }
@@ -903,7 +973,12 @@ struct PleReader::Impl {
         clear_lookahead();
     }
 
-    Job next_compact_job(size_t& i) {
+    struct CompactExtent {
+        uint64_t offset;
+        uint32_t bytes, begin, end, shared, trimmed;
+    };
+
+    CompactExtent measure_compact(size_t i) const {
         const auto& keys = compact_keys;
         const uint32_t rb = row_bytes;
         const auto addr = [&](size_t k) { return table_offset + (keys[k] >> 32) * rb; };
@@ -915,7 +990,7 @@ struct PleReader::Impl {
         const uint64_t first = first_page(i);
         size_t end = group_end(i + 1, first);
         uint64_t last = addr(end - 1) + rb - 1;
-        stats.dedup_rows += end - i - 1;
+        size_t shared_rows = end - i - 1;
         // If a row already requires the second page, use its bytes
         // without issuing the same page independently. Otherwise this
         // is a two-page gather only when the existing pair flag is on.
@@ -924,14 +999,13 @@ struct PleReader::Impl {
             const size_t next = group_end(end + 1, first_page(end));
             const uint64_t next_last = addr(next - 1) + rb - 1;
             if (next_last - first < 2 * PAGE) {
-                stats.dedup_rows += next - end - 1;
+                shared_rows += next - end - 1;
                 end = next;
                 last = next_last;
             }
         }
-        Job j;
-        j.offset = first;
-        j.length = (uint32_t)((last - first) / PAGE + 1) * PAGE;
+        CompactExtent ext{first, (uint32_t)((last - first) / PAGE + 1) * PAGE,
+                          (uint32_t)i, (uint32_t)end, (uint32_t)shared_rows, 0};
         if (subpage_align) {
             // Page deduplication/optional pairing is already final.
             // Round only demand's enclosing interval; keep the same
@@ -940,18 +1014,73 @@ struct PleReader::Impl {
             const uint32_t begin = (uint32_t)(addr(i) - first) & ~mask;
             const uint32_t limit = ((uint32_t)(last - first) | mask) + 1;
             const uint32_t bytes = limit - begin;
-            if (bytes < j.length) {
-                ++stats.subpage_plans;
-                stats.subpage_bytes_trimmed += j.length - bytes;
-                j.offset = first + begin;
-                j.length = bytes;
+            if (bytes < ext.bytes) {
+                ext.trimmed = ext.bytes - bytes;
+                ext.offset = first + begin;
+                ext.bytes = bytes;
             }
         }
+        return ext;
+    }
+
+    Job materialize_compact(const CompactExtent& ext) {
+        stats.dedup_rows += ext.shared;
+        if (ext.trimmed) {
+            ++stats.subpage_plans;
+            stats.subpage_bytes_trimmed += ext.trimmed;
+        }
+        Job j;
+        j.offset = ext.offset;
+        j.length = ext.bytes;
         j.ticket = compact_ticket;
         j.compact = true;
-        j.ranges = Job::CompactRanges{(uint32_t)i, (uint32_t)end, 0, 0};
-        i = end;
+        j.ranges = Job::CompactRanges{ext.begin, ext.end, 0, 0};
         return j;
+    }
+
+    Job next_compact_job(size_t& i) {
+        const CompactExtent ext = measure_compact(i);
+        i = ext.end;
+        return materialize_compact(ext);
+    }
+
+    uint32_t take_dense_job() {
+        CompactExtent ext = measure_compact(compact_cursor);
+        auto& slots = *dense_slots;
+        // Count four credits per unrequested gap page against one credit
+        // per baseline requested page. No lookahead (or extra I/O) needed
+        // to establish the hard per-ticket +25% read-byte ceiling.
+        uint64_t credit = slots.credit + ext.bytes / PAGE;
+        uint32_t head = dense_lease(1), cells = 1;
+        uint32_t merged = 0, gaps = 0;
+        while (ext.end < compact_keys.size() && free_slots.size() > 1) {
+            const CompactExtent tail = measure_compact(ext.end);
+            const uint64_t end = ext.offset + ext.bytes;
+            const uint64_t gap = tail.offset > end ? (tail.offset - end) / PAGE : 0;
+            const uint64_t bytes = std::max(end, tail.offset + tail.bytes) - ext.offset;
+            if (gap > 3 || bytes > 8 * PAGE || credit + tail.bytes / PAGE < gap * 4) break;
+            const uint32_t need = bytes <= 2 * PAGE ? 1u : bytes <= 4 * PAGE ? 2u : 4u;
+            // Restrict the theoretical queue-depth reduction to 1/8.
+            if (slots.extra_cells + need - 1 > max_inflight / 8) break;
+            const uint32_t free = dense_lease(need);
+            if (free == EMPTY) break;
+            head = free;
+            cells = need;
+            credit = credit + tail.bytes / PAGE - gap * 4;
+            gaps += (uint32_t)gap;
+            ++merged;
+            ext.end = tail.end;
+            ext.bytes = (uint32_t)bytes;
+            ext.shared += tail.shared;
+        }
+        slots.credit = credit;
+        stats.dense_reads_elided += merged;
+        stats.dense_gap_bytes += (uint64_t)gaps * PAGE;
+        compact_cursor = ext.end;
+        reserve_cells(head, cells);
+        inflight[head] = materialize_compact(ext);
+        inflight[head].io_cells = (uint8_t)cells;
+        return head;
     }
 
     // Only large cold/mixed gathers use this path. Pack row and original
@@ -1037,6 +1166,7 @@ struct PleReader::Impl {
         if (compact_streamed && !lookahead_limit && queue.empty() &&
             keys.size() >= std::max<size_t>(4096, n / 2)) {
             compact_cursor = 0;
+            if (dense_slots) dense_slots->credit = 0;
             compact_in_queue = true;
             ++stats.compact_streamed_plans;
             return 1;  // virtual queue head; pump adds submitted jobs
@@ -1079,7 +1209,7 @@ struct PleReader::Impl {
                 keep_us = 0;
             }
             j.keepalive = false;
-            free_slots.push_back(s);
+            release_cells(s, j.io_cells);
             return true;
         }
         if (!c.ok) {
@@ -1088,7 +1218,7 @@ struct PleReader::Impl {
             if (j.joinable) retire_joined(s, nullptr);
             j.clear_uses();
             dec_ticket_pending(j.ticket);
-            free_slots.push_back(s);
+            release_cells(s, j.io_cells);
             return false;
         }
         strata::core::progress_beat();   // #4682: a slow drive that still returns rows is not a stopped engine (--ple-io direct: random 4 KiB reads, 16 a token)
@@ -1109,7 +1239,7 @@ struct PleReader::Impl {
             if (j.joinable) retire_joined(s, nullptr);
             j.clear_uses();
             dec_ticket_pending(j.ticket);
-            free_slots.push_back(s);
+            release_cells(s, j.io_cells);
             return false;
         }
         if (retired_pages) retired_pages->publish(j.offset, buf, std::min(c.bytes, j.length));
@@ -1148,7 +1278,7 @@ struct PleReader::Impl {
         if (j.joinable) retire_joined(s, buf);
         dec_ticket_pending(j.ticket);
         j.clear_uses();
-        free_slots.push_back(s);
+        release_cells(s, j.io_cells);
         return true;
     }
 
@@ -1551,6 +1681,19 @@ bool PleReader::open(const std::string& path, uint64_t table_offset, uint64_t n_
     impl_->free_slots.reserve(max_inflight);
     impl_->inflight.assign(max_inflight, Job{});
     for (uint32_t s = max_inflight; s-- > 0;) impl_->free_slots.push_back(s);
+#if defined(__linux__)
+    if (impl_->compact_streamed && max_inflight >= 8 && !impl_->subpage_align &&
+        env_flag_eq1("STRATA_PLE_DENSE_READ")) {
+        impl_->dense_slots.reset(new (std::nothrow) DenseSlots{});
+        if (impl_->dense_slots) {
+            for (uint32_t i = 0; i < max_inflight; ++i) {
+                const uint32_t s = impl_->free_slots[i];
+                impl_->dense_slots->position[s] = (uint16_t)i;
+                impl_->dense_slots->free_mask[s / 32] |= 1u << (s % 32);
+            }
+        }
+    }
+#endif
     impl_->cache.init(cache_rows, row_bytes);
 #if defined(__linux__)
     if (env_flag_eq1("STRATA_PLE_RETIRED_PAGES"))
@@ -1601,15 +1744,21 @@ void PleReader::close() {
     if (m.file.is_open()) {
         // An open may fail after file.open but before the slot pool exists.
         // Delayed completions have also already left DirectFile's queue.
-        while (m.free_slots.size() + m.delayed.size() < m.inflight.size()) {
+        size_t completed_cells = 0;
+        for (const Completion& c : m.delayed) completed_cells += m.inflight[(uint32_t)c.tag].io_cells;
+        while (m.free_slots.size() + completed_cells < m.inflight.size()) {
             Completion c[64];
             const int n = m.file.wait(c, 64, -1);
             if (n == 0) break;
             for (int i = 0; i < n; ++i)
-                if (c[i].tag != DirectFile::WAKE_TAG) m.free_slots.push_back((uint32_t) c[i].tag);
+                if (c[i].tag != DirectFile::WAKE_TAG) {
+                    const uint32_t slot = (uint32_t)c[i].tag;
+                    m.release_cells(slot, m.inflight[slot].io_cells);
+                }
         }
     }
     m.file.close();
+    m.dense_slots.reset();
     m.subpage_align = 0;
     m.compact_in_queue = false;
     m.compact_cursor = 0;
@@ -1965,7 +2114,7 @@ PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_
     if (has_jobs) m.keep_activity.demand(now);
     const bool wake_io = has_jobs && m.worker_waiting_io;
     if (m.threaded) {
-        const bool precommit_wake = wake_io && joined.flight;
+        const bool precommit_wake = wake_io && (joined.flight || m.dense_slots);
         // The POSIX fallback queues a wake packet and can allocate. Do it
         // before publishing joins or dropping rollback, under the same
         // lock. Worker wait releases the backend lock before taking m.mu.
@@ -1982,7 +2131,7 @@ PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_
         }
     } else {
         plan.published = true;
-        if (joined.flight) {
+        if (joined.flight || m.dense_slots) {
             try {
                 if (!m.pump() && m.error.empty()) m.error = "PleReader: submit failed";
             } catch (...) {
@@ -1990,7 +2139,7 @@ PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_
                 // count might already own DMA destination slots. Stop it
                 // before freeing the slab; never copy to this call's raw
                 // outputs or publish the attached destinations.
-                joined.flight->rollback(joined.stage);
+                if (joined.flight) joined.flight->rollback(joined.stage);
                 joined.flight = nullptr;
                 m.file.close();
                 close();

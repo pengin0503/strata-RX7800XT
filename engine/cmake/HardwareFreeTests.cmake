@@ -57,6 +57,8 @@ if(STRATA_BUILD_HARDWARE_FREE_TESTS)
     kv_hot_window_test
     kv_pool_grow_test
     qsa_prefix_test
+    qsa_wide_masks_test
+    mtp_attn_live_chunks_test
     kv_cold_q4_test
     expert_activation_test
     swift_mid_topk_test
@@ -91,6 +93,7 @@ if(STRATA_BUILD_HARDWARE_FREE_TESTS)
     prefill_qsa_score_slab_test
     prefill_route_tiles_test
     prefill_h11p_act_stage_test
+    prefill_shared_pfg_test
     memory_plan_test
     slot_sample_runs_test
     verify_mapped_test
@@ -101,6 +104,7 @@ if(STRATA_BUILD_HARDWARE_FREE_TESTS)
     batch_layout_fast_test
     guarded_head_test
     q6_head_dpp_layout_test
+    hc_down_pair_plan_test
     greedy_split_test
     split_pool_index_test
     mtp_q4_packed_test

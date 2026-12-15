@@ -71,6 +71,23 @@ bool native_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* X, float* Y
     if (ct) g_cold.end("native", name, T, w->ne1, w->ne0);
     return true;
 }
+// Materialize gate/up only on the reference path. Down and the shared
+// scalar gate are intentionally outside the contrast.
+bool native_shared_gate_up(Gemm& gm, const core::WeightRef* gate, const core::WeightRef* up, const uint16_t* x,
+                           float* gtmp, float* utmp, uint16_t* h, int64_t t, const core::LayerView& v,
+                           void* stream, std::string& err) {
+#if defined(STRATA_USE_HIP) && defined(STRATA_WMMA_GFX11)
+    constexpr int q8 = (int) strata::quant::Type::Q8_0;
+    constexpr uint64_t payload = 512 * 2048 / 32 * strata::quant::kBlockQ8_0;
+    if (gate->native_type == q8 && up->native_type == q8 && gate->native_bytes == payload &&
+        up->native_bytes == payload && gate->ne0 == up->ne0 && gate->ne1 == up->ne1 &&
+        gm.native_shared_pfg(x, gate->native_data, up->native_data, h, t, gate->ne1, gate->ne0)) return true;
+#endif
+    if (!native_proj(gm, gate, x, gtmp, t, v.name("ffn_gate_shexp.weight"), err)) return false;
+    if (!native_proj(gm, up, x, utmp, t, v.name("ffn_up_shexp.weight"), err)) return false;
+    swiglu_pair(gtmp, utmp, h, t, stream);
+    return true;
+}
 bool bf16_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* X, float* Y, int64_t T, const std::string& name,
                std::string& err, int64_t ldy = 0, const uint16_t* X_lo = nullptr, int64_t ldx = 0,
                void* stream = nullptr, bool x_f16 = false) {

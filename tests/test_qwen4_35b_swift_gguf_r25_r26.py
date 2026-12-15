@@ -30,8 +30,11 @@ class TestQwen435BSwiftGgufR25R26(unittest.TestCase):
         kern = self._read("engine/src/kernels/cuda/qsa_decode_attn_kernels.cuh")
         disp = self._read("engine/src/kernels/cuda/qsa_decode_attn.cu")
         idx = self._read("engine/include/strata/kernels/qsa_indexer_int8_hip.cuh")
+        math = self._read("engine/src/kernels/cuda/qsa_decode_attn_chunk_math.inl")
+        self.assertIn('#include "qsa_decode_attn_chunk_math.inl"', kern)
         self.assertIn("load8_q8_prescaled", kern)
-        self.assertIn("float st[HPT][5];", kern)
+        self.assertIn("float st[HPT][5];", math)
+        self.assertIn("load8_q8_prescaled<NT_KV>", math)
         # Check the single-step path, not a matching expression in batch/slots.
         step = disp.split("void qsa_decode_attn_step(", 1)[1].split("\n}", 1)[0]
         self.assertEqual(step.count("rdna3_dpp_attn()"), 1)

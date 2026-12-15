@@ -88,6 +88,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
                           src/kernels/cuda/fused_gr.cu
                           src/kernels/cuda/cvec.cu
                           src/kernels/cuda/qsa_decode_attn.cu
+                          src/kernels/cuda/mtp_attn_live_chunks.cu
                           src/kernels/cuda/qsa_prompt_attn.cu
                           src/kernels/cuda/fused_gdn.cu
                           src/kernels/cuda/dequant_bf16.cu
@@ -723,6 +724,13 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     add_test(NAME hip_prefill_wmma_gemm_parity COMMAND hip_prefill_wmma_gemm_parity)
     set_tests_properties(hip_prefill_wmma_gemm_parity PROPERTIES SKIP_RETURN_CODE 77)   # no matrix cores: skipped
     list(APPEND _strata_hip_tests hip_prefill_wmma_gemm_parity)
+    if(CMAKE_HIP_ARCHITECTURES MATCHES "gfx1101" AND STRATA_GEOMETRY STREQUAL "q4_lite" AND NOT STRATA_GEOMETRY_FILE)
+      add_executable(hip_prefill_shared_pfg_parity tests/hip/prefill_shared_pfg_parity.cpp)
+      target_link_libraries(hip_prefill_shared_pfg_parity PRIVATE strata_prefill strata_hip_runtime)
+      add_test(NAME hip_prefill_shared_pfg_parity COMMAND hip_prefill_shared_pfg_parity)
+      set_tests_properties(hip_prefill_shared_pfg_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180)
+      list(APPEND _strata_hip_tests hip_prefill_shared_pfg_parity)
+    endif()
     # S (STRATA_HCD_EXACT): the exact HC down kernel against hipBLASLt solution 1176 / 1177 (needs STRATA_HIPBLASLT_TUNING; exit 77 else)
     add_executable(hip_prefill_hcd_exact_parity tests/hip/prefill_hcd_exact_parity.cpp)
     target_link_libraries(hip_prefill_hcd_exact_parity PRIVATE strata_prefill strata_hip_runtime)
@@ -1100,6 +1108,11 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
       set_tests_properties(hc_fp16_parity_mode${hc_mode} PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 90
         ENVIRONMENT "STRATA_GR_RDNA=1;STRATA_RDNA_GR_STREAM=$<BOOL:${hc_mode}>;STRATA_RDNA_GR_FINE_UP=$<EQUAL:${hc_mode},2>")
     endforeach()
+    foreach(hc_mode IN ITEMS 0 1)
+      add_test(NAME hc_down_pair_parity_mode${hc_mode} COMMAND hc_fp16_parity --down-pair)
+      set_tests_properties(hc_down_pair_parity_mode${hc_mode} PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 90
+        ENVIRONMENT "STRATA_GR_RDNA=1;STRATA_RDNA_GR_STREAM=${hc_mode};STRATA_RDNA_GR_FINE_UP=0")
+    endforeach()
   endif()
   add_executable(router_chain_bench src/kernels/router_chain_bench.cpp)
   target_include_directories(router_chain_bench PRIVATE ${_strata_gpu_include_directories})
@@ -1281,6 +1294,17 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   target_link_libraries(s_gemv_q8k_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
   add_test(NAME s_gemv_q8k_parity COMMAND s_gemv_q8k_parity --selftest)
 
+  if(STRATA_ENABLE_HIP)
+    add_executable(qsa_mtp_live_chunks_parity src/kernels/qsa_merge_daily_parity.cpp)
+    target_include_directories(qsa_mtp_live_chunks_parity PRIVATE ${_strata_gpu_include_directories})
+    target_link_libraries(qsa_mtp_live_chunks_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+    foreach(_tq4 0 1)
+      add_test(NAME qsa_mtp_live_chunks_parity_${_tq4} COMMAND qsa_mtp_live_chunks_parity --mtp-live)
+      set_tests_properties(qsa_mtp_live_chunks_parity_${_tq4} PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180
+        ENVIRONMENT "STRATA_MTP_ATTN_LIVE_CHUNKS=1;STRATA_ATTN_MERGE_V2=1;STRATA_ATTN_PRE75=0;STRATA_ATTN_RDNA3_DPP=0;STRATA_ATTN_LANECELL=0;STRATA_KV_V_TQ4=${_tq4}")
+    endforeach()
+  endif()
+
   add_executable(qsa_parity src/kernels/qsa_parity.cpp)
   target_include_directories(qsa_parity PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(qsa_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
@@ -1300,6 +1324,10 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     set_property(TEST qsa_topk_parity_reg_always APPEND PROPERTY ENVIRONMENT "STRATA_QSA_PREFIX=1")
     add_test(NAME qsa_topk_shelf_wave COMMAND qsa_topk_parity 40960 8 3 40960 0)
     set_tests_properties(qsa_topk_shelf_wave PROPERTIES ENVIRONMENT "STRATA_QSA_PREFIX=1;STRATA_SHELF_QSA_WAVE=1")
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+      add_test(NAME qsa_topk_wide_mask_replay COMMAND qsa_topk_parity --wide-mask-replay)
+      set_tests_properties(qsa_topk_wide_mask_replay PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+    endif()
   endif()
 
   # ---- P2.S4: the PLE n-gram hash, the IQ4_NL table read, and the PLE block ----

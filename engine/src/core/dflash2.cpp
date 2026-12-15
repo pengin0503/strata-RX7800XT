@@ -85,13 +85,13 @@ bool df2_env_flag(const char* name, bool default_on) {
     return default_on ? (e[0] != '0') : (e[0] == '1');
 }
 
-bool df2_validate_quant_tensor(const Dflash2Drafter::Tensor& t, uint64_t block_bytes, uint64_t& elems) {
-    if (t.rows <= 0 || t.cols <= 0 || (uint64_t) t.rows > (std::numeric_limits<uint64_t>::max)() / (uint64_t) t.cols)
+bool df2_validate_quant_tensor(int64_t rows, int64_t cols, uint64_t bytes, uint64_t block_bytes, uint64_t& elems) {
+    if (rows <= 0 || cols <= 0 || (uint64_t) rows > (std::numeric_limits<uint64_t>::max)() / (uint64_t) cols)
         return false;
-    elems = (uint64_t) t.rows * (uint64_t) t.cols;
+    elems = (uint64_t) rows * (uint64_t) cols;
     if ((elems % 32ULL) != 0) return false;
     const uint64_t blocks = elems / 32ULL;
-    return blocks <= t.bytes / block_bytes;
+    return blocks <= bytes / block_bytes;
 }
 
 }  // namespace
@@ -488,7 +488,7 @@ bool Dflash2Drafter::load(const std::string& path, int device, std::string& err)
         if (!fread_full_eintr(stage.data(), (size_t) t.bytes, f)) { err = "dflash2: the pack is shorter than its index"; return false; }
         if (t.dtype == "q8_0") {   // GGUF blocks -> the tiled qs plane at the tensor's offset, then the d plane (same total bytes)
             uint64_t elems = 0;
-            if (!df2_validate_quant_tensor(t, 34ULL, elems)) { err = "dflash2: invalid q8_0 tensor dimensions"; return false; }
+            if (!df2_validate_quant_tensor(t.rows, t.cols, t.bytes, 34ULL, elems)) { err = "dflash2: invalid q8_0 tensor dimensions"; return false; }
             if (cudaMemcpy(tmp, stage.data(), t.bytes, cudaMemcpyHostToDevice) != cudaSuccess) { err = "dflash2: weight upload failed"; return false; }
             kernels::df2_q8_tile(tmp, blob_ + t.off, blob_ + t.off + elems, (int) t.cols, (int64_t) (elems / 32ULL), nullptr);
             if (cudaDeviceSynchronize() != cudaSuccess) { err = "dflash2: weight conversion failed"; return false; }
@@ -496,7 +496,7 @@ bool Dflash2Drafter::load(const std::string& path, int device, std::string& err)
             if (cudaMemcpy(blob_ + t.off, stage.data(), t.bytes, cudaMemcpyHostToDevice) != cudaSuccess) { err = "dflash2: weight upload failed"; return false; }
         } else if (t.dtype == "q4_0") {   // GGML Q4_0 blocks -> the tiled nibble plane at the tensor's offset, then the d plane (same total bytes)
             uint64_t elems = 0;
-            if (!df2_validate_quant_tensor(t, 18ULL, elems)) { err = "dflash2: invalid q4_0 tensor dimensions"; return false; }
+            if (!df2_validate_quant_tensor(t.rows, t.cols, t.bytes, 18ULL, elems)) { err = "dflash2: invalid q4_0 tensor dimensions"; return false; }
             if (cudaMemcpy(tmp, stage.data(), t.bytes, cudaMemcpyHostToDevice) != cudaSuccess) { err = "dflash2: weight upload failed"; return false; }
             kernels::df2_q4_tile(tmp, blob_ + t.off, blob_ + t.off + elems / 2ULL, (int) t.cols, (int64_t) (elems / 32ULL), nullptr);
             if (cudaDeviceSynchronize() != cudaSuccess) { err = "dflash2: weight conversion failed"; return false; }

@@ -379,30 +379,60 @@ def literal_tags(controls) -> dict[str, str]:
     return dict(sorted(tags.items(), key=lambda t: -len(t[0])))
 
 
+def _tag_first_chars(tags: dict[str, str]) -> tuple[str, ...]:
+    # The control literals come from the tokenizer, so they are not all '<'-prefixed.  Check the first characters of
+    # the tags in use instead of assuming a prefix.
+    return tuple({tag[0] for tag in tags if tag})
+
+
+def _may_contain_tag(text: str, tags: dict[str, str], first_chars: tuple[str, ...], has_empty: bool) -> bool:
+    return has_empty or any(c in text for c in first_chars)
+
+
 def _mark(text: str, tags: dict[str, str] = LITERAL_TAGS) -> str:
+    if not _may_contain_tag(text, tags, _tag_first_chars(tags), "" in tags):
+        return text
     for tag, mark in tags.items():
         text = text.replace(tag, mark)
     return text
 
 
 def _mark_deep(v, tags: dict[str, str] = LITERAL_TAGS):
-    if isinstance(v, str):
-        return _mark(v, tags)
-    if isinstance(v, dict):
-        return {k: _mark_deep(x, tags) for k, x in v.items()}
-    if isinstance(v, list):
-        return [_mark_deep(x, tags) for x in v]
-    return v
+    first_chars = _tag_first_chars(tags)
+    has_empty = "" in tags
+
+    def mark(value):
+        if isinstance(value, str):
+            if not _may_contain_tag(value, tags, first_chars, has_empty):
+                return value
+            for tag, mark_value in tags.items():
+                value = value.replace(tag, mark_value)
+            return value
+        if isinstance(value, dict):
+            return {k: mark(x) for k, x in value.items()}
+        if isinstance(value, list):
+            return [mark(x) for x in value]
+        return value
+
+    return mark(v)
 
 
 def _has_tag(v, tags: dict[str, str] = LITERAL_TAGS) -> bool:
-    if isinstance(v, str):
-        return any(tag in v for tag in tags)
-    if isinstance(v, dict):
-        return any(_has_tag(x, tags) for x in v.values())
-    if isinstance(v, list):
-        return any(_has_tag(x, tags) for x in v)
-    return False
+    first_chars = _tag_first_chars(tags)
+    has_empty = "" in tags
+
+    def has(value):
+        if isinstance(value, str):
+            if not _may_contain_tag(value, tags, first_chars, has_empty):
+                return False
+            return has_empty or any(tag in value for tag in tags)
+        if isinstance(value, dict):
+            return any(has(x) for x in value.values())
+        if isinstance(value, list):
+            return any(has(x) for x in value)
+        return False
+
+    return has(v)
 
 
 _TOOL_RESULT_OPEN, _TOOL_RESULT_CLOSE = "<tool_response>", "</tool_response>"

@@ -43,6 +43,13 @@ if(STRATA_BUILD_HARDWARE_FREE_TESTS)
     weight_staging_test
     native_dense_staging_test
     universal_h2d_test
+    pinned_ring_test
+    conversation_token_match_test
+    ple_stream_gather_test
+    ple_job_order_test
+    ple_retired_pages_test
+    ple_keepalive_test
+    hipblaslt_workspace_test
     mmvq_fused_plan_test
     sampler_penalty_count_test
     sampler_scratch_cache_test
@@ -51,11 +58,16 @@ if(STRATA_BUILD_HARDWARE_FREE_TESTS)
     generate_adapt_test
     generate_slot_test
     verify_replay_host_test
+    flag_order_host_test
     batch_graph_key_test
     native_core_review_test
     memory_plan_test
     slot_sample_runs_test
     verify_mapped_test
+    verify_commit_words_test
+    ple_window_copy_test
+    split_handoff_copy_test
+    device_hits_plan_test
     batch_layout_fast_test
     guarded_head_test
     greedy_split_test
@@ -72,6 +84,9 @@ if(STRATA_BUILD_HARDWARE_FREE_TESTS)
     if(NOT EXISTS "${_strata_hf_src}" AND _strata_hf_test STREQUAL "verify_replay_host_test")
       set(_strata_hf_src "${_strata_hf_repo_root}/engine/tests/core/verify_replay_host_test.cpp")
     endif()
+    if(NOT EXISTS "${_strata_hf_src}" AND _strata_hf_test STREQUAL "device_hits_plan_test")
+      set(_strata_hf_src "${_strata_hf_repo_root}/engine/src/core/device_hits_plan_test.cpp")
+    endif()
     if(EXISTS "${_strata_hf_src}" AND NOT TARGET ${_strata_hf_test})
       add_executable(${_strata_hf_test} "${_strata_hf_src}")
       _strata_hardware_free_enable_assertions(${_strata_hf_test})
@@ -83,9 +98,15 @@ if(STRATA_BUILD_HARDWARE_FREE_TESTS)
           target_sources(native_dense_staging_test PRIVATE "${_strata_hf_repo_root}/engine/src/core/native_dense.cpp")
           target_compile_features(native_dense_staging_test PRIVATE cxx_std_20)
         endif()
+      elseif(_strata_hf_test STREQUAL "pinned_ring_test")
+        target_include_directories(pinned_ring_test BEFORE PRIVATE
+          "${_strata_hf_repo_root}/engine/tests/pinned_ring_mock")
       elseif(_strata_hf_test STREQUAL "verify_replay_host_test")
         target_include_directories(verify_replay_host_test BEFORE PRIVATE
           "${_strata_hf_repo_root}/engine/tests/core/verify_host_mock")
+      elseif(_strata_hf_test STREQUAL "flag_order_host_test")
+        target_include_directories(flag_order_host_test BEFORE PRIVATE
+          "${_strata_hf_repo_root}/engine/tests/flag_order_mock")
       elseif(_strata_hf_test STREQUAL "layer_lookup_test")
         target_sources(layer_lookup_test PRIVATE "${_strata_hf_repo_root}/engine/src/core/layout.cpp")
       elseif(_strata_hf_test STREQUAL "split_pool_index_test")

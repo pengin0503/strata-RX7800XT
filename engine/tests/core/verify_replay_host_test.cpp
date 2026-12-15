@@ -3,6 +3,7 @@
 #include "strata/core/host_graph_launch.hpp"
 #include "strata/core/alesha_v3_loop.hpp"
 #include "strata/core/verify_replay.hpp"
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <set>
@@ -34,6 +35,59 @@ void launch_guard() {
         check(invalid.status() == cudaErrorInvalidValue && failed.status() == submit, "preserve launch error");
     }
     check(releases == 0, "no graph submitted");
+}
+
+void launch_worker_reuse() {
+    using namespace strata::core;
+    constexpr unsigned windows = 64;
+    cudaError_t ok = cudaSuccess;
+    const auto start = verify_mock_launch_threads.load();
+    for (unsigned i = 0; i < windows; ++i) {
+        HostGraphLaunch launch(&ok, nullptr, 0, true, [] {});
+        check(launch.finish() == cudaSuccess, "separate launch result");
+    }
+    check(verify_mock_launch_threads.load() - start == windows, "baseline worker per window");
+    HostGraphLaunchWorker worker;
+    const auto reused_start = verify_mock_launch_threads.load();
+    for (unsigned i = 0; i < windows; ++i) {
+        HostGraphLaunch launch(&ok, nullptr, 0, true, [] {}, &worker);
+        check(launch.finish() == cudaSuccess && !launch.pending(), "reused launch result");
+    }
+    check(verify_mock_launch_threads.load() - reused_start == 1, "one thread for 64 launches");
+
+    cudaError_t other = cudaSuccess;
+    verify_mock_blocked_exec = &ok;
+    verify_mock_release = false;
+    verify_mock_entered = false;
+    unsigned releases = 0;
+    auto wait_until = [&](auto predicate, const char* why) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (!predicate() && std::chrono::steady_clock::now() < deadline) std::this_thread::yield();
+        check(predicate(), why);
+    };
+    {
+        HostGraphLaunch first(&ok, nullptr, 0, true, [&] { ++releases; verify_mock_release = true; }, &worker);
+        wait_until([] { return verify_mock_entered.load(); }, "worker entered blocking launch");
+        check(first.query() == cudaErrorNotReady, "blocked launch remains pending");
+        HostGraphLaunch second(&other, nullptr, 0, true, [] {}, &worker);
+        wait_until([&] { return !second.pending(); }, "busy launcher falls back, never waits behind first");
+        check(second.finish() == cudaSuccess, "busy fallback result");
+    }
+    check(releases == 1 && verify_mock_release.load(), "abandoned reused launch released before join");
+    verify_mock_blocked_exec = nullptr;
+    {
+        HostGraphLaunch bad(&ok, nullptr, -1, true, [] {}, &worker);
+        check(bad.finish() == cudaErrorInvalidValue, "reused worker propagates device error");
+    }
+    {
+        cudaError_t fail = cudaErrorLaunchFailure;
+        HostGraphLaunch bad(&fail, nullptr, 0, true, [] {}, &worker);
+        check(bad.finish() == cudaErrorLaunchFailure, "reused worker propagates launch error");
+    }
+    {
+        HostGraphLaunch launch(&ok, nullptr, 0, true, [] {}, &worker);
+        check(launch.finish() == cudaSuccess, "worker reusable after error and abandonment");
+    }
 }
 
 using namespace strata::core;
@@ -88,6 +142,28 @@ void prelaunch() {
     }
 }
 
+void deferred_ple_order() {
+    for (int mask = 0; mask < 32; ++mask) {
+        const bool enabled = mask & 1, ready = mask & 2, direct = mask & 4;
+        const bool owns = mask & 8, bypass = mask & 16;
+        VerifyDeferredPle p(enabled, ready, direct, owns, bypass);
+        check(p.pending() == (enabled && ready && direct && owns && !bypass), "defer only safe Direct stages");
+    }
+    std::vector<int> trace{1, 2}; // prefetch, then successful graph launch
+    VerifyDeferredPle p(true, true, true, true, false);
+    auto gather = [&] { trace.push_back(3); return true; };
+    auto fence = [&] { trace.push_back(4); };
+    auto abort = [&] { trace.push_back(9); };
+    check(p.complete(gather, fence, abort), "deferred gather complete");
+    trace.push_back(5); // existing doorbell publication
+    check(trace == std::vector<int>{1, 2, 3, 4, 5}, "launch overlaps gather before doorbell");
+    check(!p.pending() && p.complete(gather, fence, abort) && trace.size() == 5, "no repeated gather");
+    VerifyDeferredPle failed(true, true, true, true, false);
+    trace.clear();
+    check(!failed.complete([&] { trace.push_back(3); return false; }, fence, abort), "propagate gather error");
+    check(trace == std::vector<int>{3, 9}, "release live graph without publishing successful data");
+}
+
 void replay() {
     using namespace strata::loop::alesha_v3;
     for (int pass = 1; pass <= 3; ++pass) {
@@ -137,7 +213,9 @@ void replay() {
 
 int main() {
     launch_guard();
+    launch_worker_reuse();
     prelaunch();
+    deferred_ple_order();
     replay();
     std::puts("PASS: graph cleanup, streamed windows, PLE readiness, head replay and guard");
 }

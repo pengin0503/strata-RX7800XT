@@ -1,5 +1,6 @@
 // CPU descriptor oracle: the graph kernels themselves need gfx1101 replay.
 #include "strata/core/verify_mapped.hpp"
+#include "strata/kernels/mapped_copy_grid.hpp"
 
 #include "strata/kernels/qsa.hpp"
 #include "strata/kernels/native_rope.hpp"
@@ -18,11 +19,12 @@ static_assert(!RopePositionLayout{6,24}.valid(13));
 static_assert(!RopePositionLayout{6,5}.valid(12));
 static_assert(!RopePositionLayout{0,24}.valid(12));
 namespace {
-int launches, words;
+int launches, words, descriptors;
 int stream_id;
 
 void transfer(void* dst, const void* src, int64_t count) {
     CHECK(count > 0);
+    ++descriptors;
     words += count;
     std::memcpy(dst, src, count * sizeof(int32_t));
 }
@@ -48,6 +50,15 @@ void copy_from_mapped_multi(const MappedCopy* copies, int n, void* stream) {
 int main() {
     using namespace strata::core;
     std::mt19937 gen(945);
+    {
+        int rows[16];
+        std::iota(rows, rows + 16, 0);
+        std::vector<int32_t> src(16 * 18), dst(src.size(), -1);
+        std::iota(src.begin(), src.end(), 1);
+        launches = words = descriptors = 0;
+        copy_commit_ranges(rows, 16, 18, dst.data(), src.data(), &stream_id, true);
+        CHECK(launches == 1 && descriptors == 1 && words == 16 * 18 && dst == src);
+    }
     using namespace strata::kernels;
     for (int heads = 1; heads <= 257; ++heads) {
         const QsaTokenLayout layout(heads);
@@ -96,12 +107,16 @@ int main() {
         }
         std::vector<int32_t> src(40 * stride), a(src.size(), -1), b(a);
         std::iota(src.begin(), src.end(), 1);
-        launches = words = 0;
+        launches = words = descriptors = 0;
         copy_commit_ranges(rows, S, stride, a.data(), src.data(), &stream_id, false);
-        CHECK(launches == groups && words == groups * stride);
-        launches = words = 0;
+        CHECK(launches == groups && descriptors == groups && words == groups * stride);
+        int contiguous = 1;
+        for (int j = 1; j < groups; ++j)
+            if (slots[j] != slots[j - 1] + 1) ++contiguous;
+        launches = words = descriptors = 0;
         copy_commit_ranges(rows, S, stride, b.data(), src.data(), &stream_id, true);
-        CHECK(launches == (groups + 7) / 8 && words == groups * stride && a == b);
+        CHECK(launches == (contiguous + 7) / 8 && descriptors == contiguous &&
+              words == groups * stride && a == b);
         // Nonzero first row, unused slots, and a group split inside a run.
         const int first = gen() % S;
         std::vector<float> tails(40 * stride), snaps(40 * 3 * stride, -1);
@@ -146,5 +161,41 @@ int main() {
             offset += mt * width;
         }
     }
-    std::cout << "257 QSA layouts, 4096 grids, 3000 commit/snapshot layouts and 864 input shapes OK\n";
+    // The packed launch assigns only useful blocks to each copy, but the
+    // per-copy grid stride must still cover every word/vector exactly once.
+    using namespace strata::kernels;
+    alignas(16) int32_t da[4] = {}, sa[4] = {};
+    MappedCopy c[8] = {{da, sa, 32768}, {da, sa, 64}, {da, sa, 64}, {da, sa, 64}};
+    auto grid = mapped_copy_grid(c, 4, 256);
+    CHECK(grid.blocks == 35 && grid.end[0] == 32 && grid.end[1] == 33 && grid.end[2] == 34 && grid.end[3] == 35);
+    for (int k = 0; k < 2000; ++k) {
+        const int n = 1 + gen() % 8;
+        for (int i = 0; i < n; ++i) {
+            int64_t w = gen() % 100000;
+            if (k % 4 == 0) w &= ~3ll;
+            if (i % 3 == 0 && k % 3 == 0) w = 0;
+            c[i] = {da + (gen() % 2), sa, w};
+        }
+        grid = mapped_copy_grid(c, n, 256);
+        unsigned prev = 0;
+        for (int i = 0; i < n; ++i) {
+            const bool vec = c[i].words % 4 == 0 && c[i].dst == da;
+            const int64_t units = vec ? c[i].words / 4 : c[i].words;
+            const unsigned blocks = grid.end[i] - prev;
+            CHECK(blocks == (units ? std::min<int64_t>(32, (units + 255) / 256) : 0));
+            if (units) {
+                std::vector<uint8_t> visits(units);
+                for (unsigned b = prev; b < grid.end[i]; ++b)
+                    for (unsigned t = 0; t < 256; ++t)
+                        for (int64_t j = (b - prev) * 256 + t; j < units; j += blocks * 256) ++visits[j];
+                CHECK(std::all_of(visits.begin(), visits.end(), [](int v) { return v == 1; }));
+            }
+            prev = grid.end[i];
+        }
+        CHECK(grid.blocks == prev);
+    }
+    c[0] = {da, sa, INT64_MAX};
+    CHECK(mapped_copy_grid(c, 1, 256).blocks == 32);
+    CHECK(mapped_copy_grid(c, 0, 256).blocks == 0 && mapped_copy_grid(c, 9, 256).blocks == 0);
+    std::cout << "257 QSA layouts, 4096 grids, 3000 commit/snapshot layouts, 864 input shapes + 2000 packed grids OK\n";
 }

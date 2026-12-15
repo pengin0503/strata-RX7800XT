@@ -40,6 +40,7 @@ struct ReaderStats {
     uint64_t keepalive_reads = 0; ///< pages read only to keep the SSD awake (not in `reads`, `bytes` or latencies)
     double keepalive_us_max = 0;  ///< the slowest of them
     std::vector<float> read_us;   ///< last <= 65,536 read latencies, for percentiles
+    uint64_t retired_page_hits = 0; ///< row-cache misses served by completed I/O slots (not included in cache_hits)
     double percentile(double q) const;
 };
 
@@ -83,6 +84,8 @@ public:
     /// (a WD_BLACK SN7100 on Windows 11; the NVMe idle timeouts of the power plan did not change it), which in
     /// decode happens after a few rounds whose rows all came from the row cache. 0 turns it off (the reader's
     /// default; generate turns it on, see STRATA_SSD_KEEPALIVE). A keep-alive read that fails turns it off.
+    /// Linux opt-in STRATA_PLE_KEEPALIVE_DEMAND_ONLY=1 (at open) measures the window from the last request
+    /// that actually needed SSD reads, not cache-only activity. A later real miss may incur wake latency.
     void set_keepalive(double period_ms, double window_s);
 
     /// Fault injection for tests and for the plan's P2 exit check: every read completes no earlier than

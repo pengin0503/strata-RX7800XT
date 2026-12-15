@@ -75,9 +75,20 @@ void Verifier::raise_flag(uint32_t* flag, uint32_t value) { strata::core::flag_r
 // Flag B for layer `want - 1`, behind every copy queued on the copy stream (PR #5096, @AlanJager).  The counter only
 // rises and the graph waits for "flag B >= layer + 1", so raising it on the spot for a layer with nothing to copy
 // releases an earlier layer (or the other token group of a split window) whose uploads are still in flight.
-void Verifier::raise_flag_b_ordered(uint32_t want) {
+void Verifier::raise_flag_b_ordered(uint32_t want, bool new_upload) {
     FlagSet& fs = flag_sets_[(want - 1) % (sizeof flag_sets_ / sizeof flag_sets_[0])];
-    const cudaError_t e = strata::core::raise_flag_b_ordered(copy_used_, copy_, &fs, h_flagB_, want);
+#if defined(__linux__) && defined(STRATA_USE_HIP)
+    // Process lifetime setting: never mix tracked and untracked submissions.
+    static const bool fast = [] {
+        const char* v = std::getenv("STRATA_FLAG_B_COMPLETION");
+        return v && v[0] == '1' && v[1] == '\0';
+    }();
+    auto* completion = fast ? &flag_completion_ : nullptr;
+#else
+    auto* completion = static_cast<strata::core::FlagCompletion*>(nullptr);
+#endif
+    const cudaError_t e = strata::core::raise_flag_b_ordered(copy_used_, copy_, &fs, h_flagB_, want,
+                                                             completion, new_upload);
     if (e != cudaSuccess) {
         // The flag was not raised: the consumers must not be released to staging that is still being written.
         std::fprintf(stderr, "strata DMA: ordered flag B completion failed: %s\n", cudaGetErrorString(e));
@@ -105,7 +116,7 @@ void Verifier::fetch_dma(void* ctx, const uint8_t* const* src, int n, size_t byt
         v->release_gpu_waits(5000);
         std::abort();
     }
-    v->raise_flag_b_ordered(want);   // copy_used_ is set: the host function runs after this group's uploads
+    v->raise_flag_b_ordered(want, true);   // copy_used_ is set: the host function runs after this group's uploads
 }
 
 void Verifier::publish_plan(void* ctx) {
@@ -201,10 +212,8 @@ bool Verifier::commit(int n_keep, std::string& err) {
     const OnDevice on_device(device_);
     if (n_keep < 1 || n_keep > last_t_) { err = "verify: commit count out of range"; return false; }
     const Clock::time_point t0 = Clock::now();
-    h_commit_[0] = n_keep;
-    h_commit_[1] = n_keep - 1;
-    for (int t = 0; t < max_t_; ++t) h_commit_[2 + t] = t < n_keep ? (int32_t) (last_pos0_ + t) : -1;
-    if (last_t_ == 1 && !always_publish_ && one_token_self_commit() && !g_qfuse()) {
+    const bool self = last_t_ == 1 && !always_publish_ && one_token_self_commit() && !g_qfuse();
+    if (!prepare_verify_commit_words(h_commit_, max_t_, n_keep, last_pos0_, self)) {
         // a one-token window has advanced the state itself (record_window): no commit graph. (Not with STRATA_QFUSE: its windows
         // do not self-commit, see `self_commit` there - skipping the commit here left the GDN state and the indexer tail one token behind.)
     } else {
@@ -253,10 +262,7 @@ bool Verifier::commit(int n_keep, std::string& err) {
         }
     }
     if (ple_stage())   // stages that share one session must advance it once
-        for (int t = 0; t < n_keep; ++t) {
-            ss_->ple_prev[0] = ss_->ple_prev[1];
-            ss_->ple_prev[1] = last_tokens_[t];
-        }
+        advance_verify_ple_history(ss_->ple_prev, last_tokens_, n_keep);
     ms_commit += ms_since(t0);
     return next_ == nullptr || next_->commit(n_keep, err);
 }

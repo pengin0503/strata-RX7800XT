@@ -376,16 +376,20 @@ bool Verifier::record_window(int T, cudaStream_t cs, bool& bitplane, std::string
     // ---- the embeddings, broadcast to the hc streams - or, in a later stage of a layer split, the previous stage's
     // residual, pending write and inject (see set_stage)
     const int64_t HB = Verifier::handoff_floats(g);
+#if defined(__linux__) && defined(STRATA_USE_HIP)
+    const bool multi_handoff = !prof_on_ && trace_m_ == nullptr && verify_multi_copy("STRATA_VERIFY_HANDOFF_MULTI");
+#else
+    const bool multi_handoff = false;
+#endif
     if (lb_ > 0) {
         const float* hin = hand_in_ + (size_t) hrow0 * HB;   // the group's rows: [R][bo][inj] contiguous
         // the overlapped split: this graph was launched before the previous stage finished - wait for its hand-off
         if (hflag_in_d_ != nullptr && !batch_rec_) wait_handoff(hflag_in_d_, 1u, herr_d_, g_split_wait_ns, cs);
-        const MappedCopy handoff[] = {
-            {R_, hin, T * HC * N},
-            {bo_, hin + T * HC * N, T * N},
-            {inj2_, hin + T * (HC + 1) * N, T * HC},
-        };
-        copy_from_mapped_multi(handoff, 3, cs);
+        const MappedCopy ranges[3] = {
+            {R_, hin, (int64_t) T * HC * N},
+            {bo_, hin + (size_t) T * HC * N, (int64_t) T * N},
+            {inj2_, hin + (size_t) T * (HC + 1) * N, (int64_t) T * HC}};
+        copy_split_handoff(ranges, cs, multi_handoff);
     } else if (const NativeEmbed* ne = native_embed()) {       // plan v0.3 P6: the GGUF-form table
         ne->gather_dev(tok_, T, emb_, cs);
         broadcast_streams(emb_, R_, N, (int) HC, T, cs);
@@ -470,8 +474,18 @@ bool Verifier::record_window(int T, cudaStream_t cs, bool& bitplane, std::string
         bool pending = !clear_pending && l > 0 && !cvec().covers(l - 1);
         if (l == 1 && ple_on) {
             if (grp == 0) {
-                if (verify_ple_wait_needed(ar_on(), device_plan_)) wait_flag_ge(m_flag_, 1, cs);
+                const bool needs_wait = verify_ple_wait_needed(ar_on(), device_plan_);
+#if defined(__linux__) && defined(STRATA_USE_HIP)
+                const bool fuse_ple = !prof_on_ && !batch_rec_ && trace_m_ == nullptr &&
+                                      env_opt_bool("STRATA_PLE_FUSED_WAIT_COPY") == 1;
+                copy_ple_window_input(needs_wait, fuse_ple, T, N,
+                    [&] { wait_flag_ge(m_flag_, 1, cs); },
+                    [&] { copy_from_mapped(ple_, m_ple_, (int64_t) T * N, cs); },
+                    [&] { copy_unmasked_rows_from_mapped_after(m_flag_, 1, ple_, m_ple_, T, N, cs); });
+#else
+                if (needs_wait) wait_flag_ge(m_flag_, 1, cs);
                 copy_from_mapped(ple_, m_ple_, (int64_t) T * N, cs);
+#endif
             }
             float* normalized = (float*) ((uint8_t*) ss.ple.scratch + ple_block_scratch_bytes());
             // ple_batch_env and ple_batch are hoisted to window scope via vr_env_ple_batch_mode().

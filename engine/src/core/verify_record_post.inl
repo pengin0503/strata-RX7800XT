@@ -5,6 +5,10 @@
         strata::core::resolve_fusion_flag("STRATA_DECODE_HC_WRITE_NORM_FUSE", /*fallback_mega_fuse=*/true);
     const bool fuse_head_gr = fuse_head_gr_env && (le_ == g.n_layers) && (head_ != nullptr && head_->loaded()) &&
                               !cvec().covers(g.n_layers - 1);
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+    // Capture-time policy, independent of the model/quantization name.
+    const bool rank_direct_env = env_opt_bool("STRATA_MOE_RANK_DIRECT") == 1;
+#endif
     auto post = [&](int64_t l, int grp, int64_t step_idx) -> bool {
         const int tb = tb_[grp], te = te_[grp], n = te - tb;
         const uint32_t ring = (uint32_t) (step_idx * G + grp + 1);
@@ -57,7 +61,25 @@
             }
         };
         bool hits_in_combine = false;
+        bool rank_direct = false;
         bool l2pf_forked = false;
+        const auto can_rank_direct = [&] {
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+            // Both device-hit and host plans list local GPU-written ranks
+            // in p_dst[0, counts[1]). The host plan appends PCIe ranks after
+            // resident ranks. Only the existing fused-hit arithmetic is
+            // eligible; leave split, bypass, adaptive and peer scatter alone.
+            return rank_direct_env && hits_in_combine && G == 1 && !batch_rec_ &&
+                   lb_ == 0 && le_ == g.n_layers && next_ == nullptr &&
+                   !device_plan_ && !always_publish_ && !adapt_gate_ && !p2p_scatter_ &&
+                   !env_nonzero("STRATA_P2P_DECODE_SCATTER") && m_bal_ == nullptr &&
+                   m_ymiss_ && hit_out && ((uintptr_t) hit_out & 15u) == 0 &&
+                   native_moe_combine_hits_supported(m_ymiss_ + (size_t) tb * K * N,
+                                                    shared_ + tb * N, bo_ + tb * N, N, K, n);
+#else
+            return false;
+#endif
+        };
         if (ar_on()) {
             strata::dispatch::note("experts layer: all-resident device plan, grouped experts straight into the parts (no doorbell, no CPU rows)");
             stamp(l, 19, grp);
@@ -83,21 +105,28 @@
                 if (!finish_shared()) return false;
                 l2pf_forked = true;
             }
-            const bool fuse_rows = fuse_rows_on() && !prof_on_ && !remote_opt_ && dec_batch && m_bal_ == nullptr;
-            if (!fuse_rows) wait_flag_ge(m_flag_, ring, cs);
-            stamp(l, 23, grp);
-            if (fuse_rows)
-                copy_rows_from_mapped_after(m_flag_, ring, parts_out, m_ymiss_ + (size_t) tb * K * N, (int64_t) n * K, N,
-                                            p_dst, p_counts + 1, cs);
-            else if (dec_batch)
-                copy_rows_from_mapped(parts_out, m_ymiss_ + (size_t) tb * K * N, (int64_t) n * K, N,
-                                      p_dst, p_counts + 1, cs);
-            else
-                copy_from_mapped(parts_out, m_ymiss_ + (size_t) tb * K * N, (int64_t) n * K * N, cs);
             hits_in_combine = fuse_hits_on() && !prof_on_ && !remote_opt_ && !sg_gated_[grp] && dec_batch && n > 1 &&
                               native_moe_combine_enabled() && n <= 8 &&
                               native_moe_combine_hits_supported(parts_ + (size_t) tb * K * N, shared_ + tb * N, bo_ + tb * N, N, K, n);
-            if (!hits_in_combine) moe_hit_add(parts_out, hit_out, p_dst, p_counts + 1, cap, N, cs);
+            rank_direct = can_rank_direct();
+            if (rank_direct) {
+                wait_flag_ge(m_flag_, ring, cs);
+                stamp(l, 23, grp);
+                strata::dispatch::note("experts layer: rank-owned direct combine (no CPU parts copy)");
+            } else {
+                const bool fuse_rows = fuse_rows_on() && !prof_on_ && !remote_opt_ && dec_batch && m_bal_ == nullptr;
+                if (!fuse_rows) wait_flag_ge(m_flag_, ring, cs);
+                stamp(l, 23, grp);
+                if (fuse_rows)
+                    copy_rows_from_mapped_after(m_flag_, ring, parts_out, m_ymiss_ + (size_t) tb * K * N, (int64_t) n * K, N,
+                                                p_dst, p_counts + 1, cs);
+                else if (dec_batch)
+                    copy_rows_from_mapped(parts_out, m_ymiss_ + (size_t) tb * K * N, (int64_t) n * K, N,
+                                          p_dst, p_counts + 1, cs);
+                else
+                    copy_from_mapped(parts_out, m_ymiss_ + (size_t) tb * K * N, (int64_t) n * K * N, cs);
+                if (!hits_in_combine) moe_hit_add(parts_out, hit_out, p_dst, p_counts + 1, cap, N, cs);
+            }
         } else {
             strata::dispatch::notef("experts layer: partial residency, plan from %ld (1 = device plan, 0 = host pool), pcie_mode=%ld, remote_opt=%ld", (long) device_plan_, (long) sink_.pcie_mode, (long) (remote_opt_ != nullptr));
             if (device_plan_) {   // E-6: skipped when the device planned this group (all its experts resident)
@@ -142,8 +171,18 @@
                 if (!finish_shared()) return false;
                 l2pf_forked = true;
             }
-            const bool fuse_rows = !device_plan_ && fuse_rows_on() && !prof_on_ && !remote_opt_ && dec_batch && m_bal_ == nullptr;   // 143-amdk
-            if (device_plan_) {   // no CPU share when the device planned the group: its rows are zeros
+            hits_in_combine = fuse_hits_on() && !prof_on_ && !remote_opt_ && !sg_gated_[grp] && dec_batch && n > 1 &&
+                              native_moe_combine_enabled() && n <= 8 &&
+                              native_moe_combine_hits_supported(parts_ + (size_t) tb * K * N, shared_ + tb * N, bo_ + tb * N, N, K, n);
+            rank_direct = can_rank_direct();
+            const bool fuse_rows = !rank_direct && !device_plan_ && fuse_rows_on() && !prof_on_ && !remote_opt_ && dec_batch && m_bal_ == nullptr;   // 143-amdk
+            if (rank_direct) {
+                // GPU resident and staged groups above are stream-ordered.
+                // Keep the CPU release/acquire boundary, omit the row copy.
+                wait_flag_ge(m_flag_, ring, cs);
+                stamp(l, 23, grp);
+                strata::dispatch::note("experts layer: rank-owned direct combine (host plan, no CPU parts copy)");
+            } else if (device_plan_) {   // no CPU share when the device planned the group: its rows are zeros
                 wait_flag_ge_or(m_flag_, ring, skip_ + grp, cs);
                 copy_or_zero_from_mapped(parts_out, m_ymiss_ + (size_t) tb * K * N, (long long) n * K * N,
                                          skip_ + grp, ring, cs);
@@ -166,11 +205,9 @@
                 else
                     copy_from_mapped(parts_out, m_ymiss_ + (size_t) tb * K * N, (int64_t) n * K * N, cs);
             }
-            // 143-amdk: the add of the GPU's hit rows is done by the combine that follows (one launch fewer)
-            hits_in_combine = fuse_hits_on() && !prof_on_ && !remote_opt_ && !sg_gated_[grp] && dec_batch && n > 1 &&
-                              native_moe_combine_enabled() && n <= 8 &&
-                              native_moe_combine_hits_supported(parts_ + (size_t) tb * K * N, shared_ + tb * N, bo_ + tb * N, N, K, n);
-            strata::dispatch::notef("experts layer: cpu rows via %ld (1 = fused wait+copy, 0 = wait then copy), hits in combine=%ld", (long) fuse_rows, (long) hits_in_combine);
+            // The direct or fused combine consumes the hit rows without a
+            // separate add. The baseline still materializes parts first.
+            strata::dispatch::notef("experts layer: cpu rows via %ld (2 = direct, 1 = fused wait+copy, 0 = wait then copy), hits in combine=%ld", (long) (rank_direct ? 2 : fuse_rows ? 1 : 0), (long) hits_in_combine);
             if (!hits_in_combine) moe_hit_add(parts_out, hit_out, p_dst, p_counts + 1, cap, N, cs);
         }
         // Wait when either the shared-expert fork or the L2 prefetch fork ran on sh_cs_ (graph capture requires
@@ -181,12 +218,20 @@
                 return false;
             }
         }
-        strata::dispatch::notef("combine layer: kind %ld (0 per-token, 1 multi, 2 multi+hits, 3 multi+hits gated)", (long) (sg_gated_[grp] ? 3 : hits_in_combine ? 2 : (dec_batch && n > 1 && native_moe_combine_enabled()) ? 1 : 0));
+        strata::dispatch::notef("combine layer: kind %ld (0 per-token, 1 multi, 2 multi+hits, 3 multi+hits gated, 4 rank-direct)", (long) (sg_gated_[grp] ? 3 : rank_direct ? 4 : hits_in_combine ? 2 : (dec_batch && n > 1 && native_moe_combine_enabled()) ? 1 : 0));
         if (sg_gated_[grp]) {   // STRATA_LFUSE: the shared expert's gate was not applied: the combine applies it (all rows are hits)
             try {
                 native_moe_combine_multi_hits_gated(parts_out, w_ + tb * K, shared_ + tb * N, sh_g_ + tb, bo_ + tb * N, N, K, n, cs);
             } catch (const std::exception& e) { err = "verify combine: " + std::string(e.what()); return false; }
         } else
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+        if (rank_direct) {
+            try {
+                native_moe_combine_multi_rank_direct(m_ymiss_ + (size_t) tb * K * N, hit_out, p_dst, p_counts + 1,
+                                                     w_ + tb * K, shared_ + tb * N, bo_ + tb * N, N, K, n, cs);
+            } catch (const std::exception& e) { err = "verify rank-direct combine: " + std::string(e.what()); return false; }
+        } else
+#endif
         if (hits_in_combine) {
             try {
                 native_moe_combine_multi_hits_added(parts_ + (size_t) tb * K * N, hit_out, p_dst, p_counts + 1, w_ + tb * K,
@@ -343,12 +388,11 @@
                             hflag_out_d_, cs, g_test_drop > 0 ? hdrop_d_ : nullptr);   // the test word only with the hook on
             return true;
         }
-        const MappedCopy handoff[] = {
-            {hout, R_, T * HC * N},
-            {hout + T * HC * N, bo_, T * N},
-            {hout + T * (HC + 1) * N, inj2_, T * HC},
-        };
-        copy_from_mapped_multi(handoff, 3, cs);
+        const MappedCopy ranges[3] = {
+            {hout, R_, (int64_t) T * HC * N},
+            {hout + (size_t) T * HC * N, bo_, (int64_t) T * N},
+            {hout + (size_t) T * (HC + 1) * N, inj2_, (int64_t) T * HC}};
+        copy_split_handoff(ranges, cs, multi_handoff);
         return true;
     }
 

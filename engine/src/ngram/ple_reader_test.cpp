@@ -478,7 +478,10 @@ void prefetched_keys_are_reused(const std::string& dir) {
             std::string err;
             if (!t.open(path, err, io)) { CHECK(false, "direct open: %s", err.c_str()); return; }
             const auto pr = keys(cases[c].pre), wr = keys(cases[c].want);
-            for (size_t i = 0; i < cases[c].pre.size(); ++i) t.prefetch_rows(pr.data() + i * k::PLE_N_HEADS);
+            // Exercise individual prefetches and grouped tickets without
+            // doubling the existing cache/worker matrix.
+            if (worker) t.prefetch_batch(pr.data(), cases[c].pre.size());
+            else for (size_t i = 0; i < cases[c].pre.size(); ++i) t.prefetch_rows(pr.data() + i * k::PLE_N_HEADS);
             const uint64_t rq = requests(t), by = t.bytes_read();
             const float sentinel = -12345.5f;
             std::vector<float> out(refs[c].size() + 2, sentinel);
@@ -493,6 +496,30 @@ void prefetched_keys_are_reused(const std::string& dir) {
             CHECK(out.front() == sentinel && out.back() == sentinel, "%s: wrote outside the output", cases[c].name);
         }
     }
+    // Four distinct 16-row keys all start inside the same 4 KiB page.
+    // With cache off, separate tickets cannot deduplicate across tokens.
+    // A group should fetch that page only once and preserve exact decoded values.
+    std::vector<uint32_t> clustered(4 * k::PLE_N_HEADS);
+    for (size_t i = 0; i < clustered.size(); ++i) clustered[i] = (uint32_t) (i % 4 + i / k::PLE_N_HEADS * 4);
+    std::vector<float> separate(4 * tok), grouped(4 * tok);
+    for (bool batch : {false, true}) {
+        k::PleTable t;
+        k::PleIoOptions io;
+        io.mode = k::PleIo::Direct;
+        io.cache_rows = 0;
+        io.io_thread = false;
+        io.keepalive_ms = 0;
+        std::string err;
+        if (!t.open(path, err, io)) { CHECK(false, "clustered direct open: %s", err.c_str()); return; }
+        if (batch) t.prefetch_batch(clustered.data(), 4);
+        else for (size_t i = 0; i < 4; ++i) t.prefetch_rows(clustered.data() + i * k::PLE_N_HEADS);
+        CHECK(t.gather_batch(clustered.data(), 4, batch ? grouped.data() : separate.data(), err), "clustered gather: %s", err.c_str());
+        unsigned long long read_count = 0;
+        const auto report = t.io_report();
+        CHECK(std::sscanf(report.c_str(), "ple io: %*u rows, %*f%% row-cache hits, %llu SSD reads", &read_count) == 1 &&
+              read_count == (batch ? 1u : 4u), "clustered read count %llu (%s)", read_count, report.c_str());
+    }
+    CHECK(std::memcmp(separate.data(), grouped.data(), grouped.size() * sizeof(float)) == 0, "grouped prefetch changed decoded output");
     if (g_fail == 0) std::printf("ple prefetched-key reuse (reordered, duplicated, subset), Direct vs Mmap bytes: OK\n");
 }
 

@@ -28,6 +28,26 @@ inline bool verify_ple_wait_needed(bool resident, bool device_plan) {
     return resident || device_plan;
 }
 
+// Only defer Direct PLE when layer 0 can run before layer 1 consumes the
+// mapped rows. Device-plan bypass is deliberately excluded. The caller
+// collects after successful launch, before publishing the existing flag.
+class VerifyDeferredPle {
+public:
+    VerifyDeferredPle(bool enabled, bool ready, bool direct, bool owns_layers, bool device_plan) noexcept
+        : pending_(enabled && ready && direct && owns_layers && !device_plan) {}
+    bool pending() const noexcept { return pending_; }
+    template<class Gather, class Fence, class Abort>
+    bool complete(Gather&& gather, Fence&& fence, Abort&& abort) {
+        if (!pending_) return true;
+        if (!gather()) { abort(); return false; }
+        fence();
+        pending_ = false;
+        return true;
+    }
+private:
+    bool pending_;
+};
+
 // Balance samples reserve two groups per physical layer. A recurrent
 // window can execute more layer steps than there are stamped layers.
 inline bool verify_balance_fits(int64_t layer_steps, std::size_t samples) {

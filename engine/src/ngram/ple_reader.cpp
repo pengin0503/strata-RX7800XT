@@ -1,5 +1,8 @@
 // src/ngram/ple_reader.cpp - see include/strata/ngram/ple_reader.hpp.
 #include "strata/ngram/ple_reader.hpp"
+#include "strata/ngram/ple_job_order.hpp"
+#include "strata/ngram/ple_retired_pages.hpp"
+#include "strata/ngram/ple_keepalive.hpp"
 #include "strata/ngram/ple_cp2.hpp"
 #include "strata/platform/aux_cpus.hpp"
 #include "strata/core/progress.hpp"   // #4682: a completed table read is progress for the serve watchdog
@@ -20,6 +23,7 @@
 #include <mutex>
 #include <thread>
 #include <memory>
+#include <new>
 #include <stdexcept>
 
 #if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
@@ -542,8 +546,11 @@ struct PleReader::Impl {
     std::vector<TicketSlot> tickets;      // flat active tickets (pre-reserved; zero heap alloc on issue/collect)
     PageIndex scratch_by_page;
     std::vector<Job> scratch_jobs;        // reusable batch job buffer (zero-alloc steady state)
+    std::vector<PleJobOrderEntry> scratch_order;
+    bool indexed_job_order = false;
     uint32_t next_ticket = 1;
     RowCache cache;
+    std::unique_ptr<PleRetiredPages> retired_pages;  // indexes only free, completed I/O slots
     ReaderStats stats;
     size_t ring_pos = 0;
     double delay_us = 0;
@@ -551,10 +558,12 @@ struct PleReader::Impl {
     // the keep-alive (`set_keepalive`), steady-clock microseconds; `keep_us` 0 = off
     double keep_us = 0;
     double keep_window_us = 0;
-    double last_issue_us = 0;             // the last `issue`
+    PleKeepaliveActivity keep_activity;
+    bool keep_demand_only = false;
     double last_read_us = 0;              // the last read that went out, rows or keep-alive
     uint64_t rng = 0x9E3779B97F4A7C15ull;
 
+    unsigned submit_batch_limit = 32; // direct I/O, fixed at open; 128 is opt-in on Linux
     bool pair_pages = false;  // direct reads only; existing slab already holds two pages per slot
     bool threaded = false;
     bool stop = false;
@@ -597,11 +606,12 @@ struct PleReader::Impl {
     }
 
     bool pump() {
-        constexpr int kMaxBatch = 32;
+        constexpr int kMaxBatch = 128;
         while (queue_head < queue.size() && !free_slots.empty()) {
             if (queue[queue_head].keepalive) {
                 const uint32_t s = free_slots.back();
                 free_slots.pop_back();
+                if (retired_pages) retired_pages->forget(inflight[s].offset, slot_buf(s));
                 inflight[s] = std::move(queue[queue_head++]);
                 Job& j = inflight[s];
                 j.issued_us = now_us();
@@ -619,11 +629,12 @@ struct PleReader::Impl {
             strata::platform::ReadReq batch[kMaxBatch];
             uint32_t slots[kMaxBatch];
             const size_t avail = std::min<size_t>(
-                std::min<size_t>((size_t) kMaxBatch, queue.size() - queue_head), free_slots.size());
+                std::min<size_t>((size_t) submit_batch_limit, queue.size() - queue_head), free_slots.size());
             int n = 0;
             while (n < (int) avail && !queue[queue_head + (size_t) n].keepalive) {
                 const uint32_t s = free_slots.back();
                 free_slots.pop_back();
+                if (retired_pages) retired_pages->forget(inflight[s].offset, slot_buf(s));
                 slots[n] = s;
                 const Job& qj = queue[queue_head + (size_t) n];
                 batch[n] = strata::platform::ReadReq{qj.offset, slot_buf(s), qj.length, s};
@@ -656,10 +667,9 @@ struct PleReader::Impl {
     }
 
     /// When the next keep-alive read is due, or < 0 when none is: it is off, the reader failed, or no rows
-    /// were asked for within the window (then the SSD may sleep; the next `issue` re-arms it).
+    /// were asked for within the window (or a real SSD demand in demand-only mode).
     double keepalive_due(double now) const {
-        if (keep_us <= 0 || !error.empty() || last_issue_us <= 0 || now - last_issue_us > keep_window_us) return -1;
-        return last_read_us + keep_us;
+        return keep_activity.due(now, last_read_us, keep_us, keep_window_us, !error.empty(), keep_demand_only);
     }
 
     /// One page of the table, a different one each time, so the SSD really reads (not its controller's buffer).
@@ -720,6 +730,7 @@ struct PleReader::Impl {
             free_slots.push_back(s);
             return false;
         }
+        if (retired_pages) retired_pages->publish(j.offset, buf, std::min(c.bytes, j.length));
         uint32_t last_cached = EMPTY;
         if (j.has_inline_use) {
             std::memcpy(j.inline_use.dst, buf + j.inline_use.in_page, row_bytes);
@@ -976,7 +987,7 @@ bool PleReader::open(const std::string& path, uint64_t table_offset, uint64_t n_
         impl_->n_rows = hdr.n_vocab;
         impl_->error.clear();
         impl_->keep_us = 0;
-        impl_->last_issue_us = impl_->last_read_us = 0;
+        impl_->keep_activity.clear(); impl_->last_read_us = 0;
         impl_->stop = false;
         impl_->threaded = false;
         reset_stats();
@@ -1083,7 +1094,7 @@ bool PleReader::open(const std::string& path, uint64_t table_offset, uint64_t n_
                     impl_->ram_table_bytes = static_cast<size_t>(total_bytes);
                     impl_->error.clear();
                     impl_->keep_us = 0;
-                    impl_->last_issue_us = impl_->last_read_us = 0;
+                    impl_->keep_activity.clear(); impl_->last_read_us = 0;
                     impl_->stop = false;
                     impl_->threaded = false;
                     reset_stats();
@@ -1108,6 +1119,11 @@ bool PleReader::open(const std::string& path, uint64_t table_offset, uint64_t n_
 
 #if defined(__linux__)
     impl_->pair_pages = env_flag_eq1("STRATA_PLE_PAIR_PAGES");
+    impl_->indexed_job_order = env_flag_eq1("STRATA_PLE_INDEXED_JOB_ORDER");
+    impl_->keep_demand_only = env_flag_eq1("STRATA_PLE_KEEPALIVE_DEMAND_ONLY");
+    // DirectFile native AIO accepts up to 128 requests in one syscall.
+    // Keep the 32-request baseline until target NVMe latency is measured.
+    impl_->submit_batch_limit = env_flag_eq1("STRATA_PLE_WIDE_SUBMIT") ? 128u : 32u;
 #endif
     if (!impl_->file.open(path, err)) return false;
     const uint64_t fsz = impl_->file.size();
@@ -1123,9 +1139,13 @@ bool PleReader::open(const std::string& path, uint64_t table_offset, uint64_t n_
     impl_->inflight.assign(max_inflight, Job{});
     for (uint32_t s = max_inflight; s-- > 0;) impl_->free_slots.push_back(s);
     impl_->cache.init(cache_rows, row_bytes);
+#if defined(__linux__)
+    if (env_flag_eq1("STRATA_PLE_RETIRED_PAGES"))
+        impl_->retired_pages.reset(new (std::nothrow) PleRetiredPages);
+#endif
     impl_->error.clear();
     impl_->keep_us = 0;
-    impl_->last_issue_us = impl_->last_read_us = 0;
+    impl_->keep_activity.clear(); impl_->last_read_us = 0;
     impl_->rng = 0x9E3779B97F4A7C15ull ^ (uint64_t) now_us();
     if (impl_->rng == 0) impl_->rng = 1;
     reset_stats();
@@ -1174,6 +1194,7 @@ void PleReader::close() {
         }
     }
     m.file.close();
+    m.retired_pages.reset();  // discard borrowed pointers before releasing their backing slab
     DirectFile::free_aligned(m.slab);
     m.slab = nullptr;
     free_nopin_ram(m.ram_table);
@@ -1189,6 +1210,7 @@ void PleReader::close() {
     m.tickets.clear();
     m.scratch_by_page.clear();
     std::vector<Job>().swap(m.scratch_jobs);
+    std::vector<PleJobOrderEntry>().swap(m.scratch_order);
     m.delayed.clear();
     m.inflight.clear();
     m.free_slots.clear();
@@ -1197,7 +1219,8 @@ void PleReader::close() {
     m.stop = false;
     m.worker_waiting_io = false;
     m.keep_us = 0;
-    m.last_issue_us = m.last_read_us = 0;
+    m.keep_activity.clear(); m.last_read_us = 0;
+    m.keep_demand_only = false;
 }
 
 bool PleReader::is_open() const {
@@ -1218,8 +1241,7 @@ PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_
     const uint32_t id = m.next_ticket++;
     if (m.next_ticket == 0) m.next_ticket = 1;
     const double now = now_us();
-    const bool rearm = m.keep_us > 0 && (m.last_issue_us <= 0 || now - m.last_issue_us > m.keep_window_us);
-    m.last_issue_us = now;
+    const bool rearm = m.keep_activity.issue(now, m.keep_us, m.keep_window_us, m.keep_demand_only);
     m.tickets.push_back(TicketSlot{id, 0});
     // After a failed read the reader stays failed (`collect` reports `error` until the next `open`) and its worker has
     // parked (worker_loop). A ticket queued now would never be read and `collect` would wait for it for ever, so it
@@ -1360,6 +1382,11 @@ PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_
                 continue;
             }
             const uint64_t at = m.table_offset + (uint64_t) rows[i] * rb;
+            if (m.retired_pages && m.retired_pages->copy_row(at, rb, dst)) {
+                ++m.stats.retired_page_hits;
+                m.cache.insert(rows[i], dst);
+                continue;
+            }
             const uint64_t first = at / PAGE * PAGE;
             const uint32_t length = (uint32_t) ((at + rb - 1) / PAGE * PAGE - first + PAGE);
             misses[n_miss++] = Miss{first, length, rows[i], (uint32_t) (at - first), (uint32_t) i, dst};
@@ -1405,6 +1432,11 @@ PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_
                 continue;
             }
             const uint64_t at = m.table_offset + (uint64_t) rows[i] * rb;
+            if (m.retired_pages && m.retired_pages->copy_row(at, rb, dst)) {
+                ++m.stats.retired_page_hits;
+                m.cache.insert(rows[i], dst);
+                continue;
+            }
             const uint64_t first = at / PAGE * PAGE;
             const uint32_t length = (uint32_t) ((at + rb - 1) / PAGE * PAGE - first + PAGE);
             if (jobs.empty()) {
@@ -1430,11 +1462,11 @@ PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_
             jobs.push_back(std::move(j));
         }
         // Sorted by offset: prefill chunks then read the SSD in near-sequential order.
-        std::sort(jobs.begin(), jobs.end(), [](const Job& a, const Job& b) { return a.offset < b.offset; });
-        for (Job& j : jobs) queue_page(std::move(j));
+        emit_sorted_ple_jobs(jobs, m.scratch_order, m.indexed_job_order, queue_page);
     }
     m.tickets.back().pending = n_jobs;
     const bool has_jobs = n_jobs > 0;
+    if (has_jobs) m.keep_activity.demand(now);
     const bool wake_io = has_jobs && m.worker_waiting_io;
     if (m.threaded) {
         lk.unlock();

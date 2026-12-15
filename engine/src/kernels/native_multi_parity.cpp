@@ -9,6 +9,8 @@
 //     the first product rounds to F32, the next ones accumulate with FMA in expert order, the shared row is added
 //     once: memcmp.
 #include "strata/kernels/native_moe.hpp"
+#include "strata/kernels/elementwise.hpp"
+#include "strata/core/geometry.hpp"
 #include "strata/kernels/native_router.hpp"
 #include "strata/kernels/router_top10.hpp"
 
@@ -184,6 +186,67 @@ int main(int argc, char**) {
         bad += cfg_bad;
     }
 
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+    // The real mapped-copy + fused-add baseline versus direct source
+    // selection. Poison the non-owner with NaN, use nonmonotonic hit order
+    // and replay a capture after changing CPU-owned values.
+    {
+        constexpr int k = strata::core::kCompiledGeometry.n_expert_used;
+        constexpr int width = 516; // partial last vector CTA
+        for (int n : {2, 4, 8}) {
+            const size_t entries = size_t(n)*k, elems = entries*width;
+            std::vector<float> hits(elems), weights(entries), shared(size_t(n)*width);
+            for (float& w : weights) w = gauss(rng);
+            for (float& v : shared) v = gauss(rng);
+            float *cpu = nullptr, *alias = nullptr, *copied = nullptr, *base = nullptr, *direct = nullptr;
+            check(cudaHostAlloc((void**)&cpu, elems*4, cudaHostAllocMapped), "rank direct mapped");
+            check(cudaHostGetDevicePointer((void**)&alias, cpu, 0), "rank direct alias");
+            check(cudaMalloc(&copied, elems*4), "rank direct baseline parts");
+            check(cudaMalloc(&base, shared.size()*4), "rank direct baseline out");
+            check(cudaMalloc(&direct, shared.size()*4), "rank direct candidate out");
+            float *dw = up(weights), *ds = up(shared);
+            if (native_moe_combine_hits_supported(alias, ds, direct, width, k, n)) {
+                for (int mode = 0; mode < 3; ++mode) {
+                    std::vector<int32_t> ranks;
+                    std::vector<bool> owned(entries);
+                    for (size_t i = 0; i < entries; ++i) {
+                        owned[i] = mode == 1 || (mode == 2 && rng()%2);
+                        if (owned[i]) ranks.push_back((int32_t)i);
+                        for (int c = 0; c < width; ++c)
+                            hits[i*width+c] = owned[i] ? (c == 0 ? -0.0f : gauss(rng)) : std::nanf("");
+                    }
+                    std::reverse(ranks.begin(), ranks.end());
+                    auto* dh = up(hits);
+                    auto* dc = up(std::vector<int32_t>{(int32_t)ranks.size()});
+                    if (ranks.empty()) ranks.push_back(-1);
+                    auto* dr = up(ranks);
+                    cudaGraph_t graph = nullptr;
+                    cudaGraphExec_t exec = nullptr;
+                    check(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal), "rank direct capture");
+                    copy_rows_from_mapped(copied, alias, entries, width, dr, dc, st);
+                    native_moe_combine_multi_hits_added(copied, dh, dr, dc, dw, ds, base, width, k, n, st);
+                    native_moe_combine_multi_rank_direct(alias, dh, dr, dc, dw, ds, direct, width, k, n, st);
+                    check(cudaStreamEndCapture(st, &graph), "rank direct capture end");
+                    check(cudaGraphInstantiate(&exec, graph, 0), "rank direct instantiate");
+                    for (int pass = 0; pass < 2; ++pass) {
+                        for (size_t i = 0; i < entries; ++i)
+                            for (int c = 0; c < width; ++c)
+                                cpu[i*width+c] = owned[i] ? std::nanf("") : (c == 0 ? -0.0f : gauss(rng));
+                        check(cudaGraphLaunch(exec, st), "rank direct replay");
+                        check(cudaStreamSynchronize(st), "rank direct sync");
+                        const auto a = down(base, shared.size()), b = down(direct, shared.size());
+                        if (std::memcmp(a.data(), b.data(), a.size()*4) != 0 ||
+                            !std::all_of(b.begin(), b.end(), [](float x){return std::isfinite(x);})) ++bad;
+                    }
+                    check(cudaGraphExecDestroy(exec), "rank direct exec destroy");
+                    check(cudaGraphDestroy(graph), "rank direct graph destroy");
+                    cudaFree(dh); cudaFree(dc); cudaFree(dr);
+                }
+            }
+            cudaFree(dw); cudaFree(ds); cudaFree(copied); cudaFree(base); cudaFree(direct); cudaFreeHost(cpu);
+        }
+    }
+#endif
     std::printf("\nnative_multi: %d failures\n", bad);
     if (bad) return 1;
     std::printf("native_multi_parity OK\n");

@@ -19,6 +19,9 @@
 #include "verify_logprob_rows.hpp"
 #include "strata/core/verify_roctx.hpp"
 #include "strata/core/verify_mapped.hpp"
+#include "strata/core/verify_commit_words.hpp"
+#include "strata/core/ple_window_copy.hpp"
+#include "strata/core/split_handoff_copy.hpp"
 #include "strata/core/tap_plan.hpp"
 #include "strata/core/alesha_v3_loop.hpp"
 #include "strata/kernels/alesha_v3_kernels.hpp"
@@ -184,13 +187,15 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     if (do_ple && T > kVerifyLongT) { err = "verify: PLE window exceeds kVerifyLongT"; return false; }
     uint32_t ple_rows[kVerifyLongT * PLE_N_HEADS];
     if (do_ple) {
+        const bool batch_prefetch = env_on("STRATA_PLE_BATCH_PREFETCH");
         int32_t prev[2] = {ss.ple_prev[0], ss.ple_prev[1]};
         for (int t = 0; t < T; ++t) {
             ngram_rows(&tokens[t], prev, 1, ss.ple.consts, ple_rows + t * PLE_N_HEADS);
             prev[0] = prev[1];
             prev[1] = tokens[t];
-            ss.ple.table->prefetch_rows(ple_rows + t * PLE_N_HEADS);
+            if (!batch_prefetch) ss.ple.table->prefetch_rows(ple_rows + t * PLE_N_HEADS);
         }
+        if (batch_prefetch) ss.ple.table->prefetch_batch(ple_rows, (size_t) T);
         if (strata::core::is_mtp_expert_prefetch_enabled()) {
             static std::atomic<bool> logged_mtp_pf{false};
             if (!logged_mtp_pf.exchange(true, std::memory_order_relaxed)) {
@@ -264,8 +269,10 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
                 }
             });
         }
+        HostGraphLaunchWorker* reuse_worker = threaded_launch && env_on("STRATA_VERIFY_REUSE_LAUNCH_THREAD")
+            ? &launch_worker_ : nullptr;
         launch_o.emplace(ar_off_ ? exec_nr_[sel_long_][T] : exec_[sel_long_][T], cs_, device_, threaded_launch,
-                         [this] { if (!released_.load()) (void) release_gpu_waits(5000); });
+                         [this] { if (!released_.load()) (void) release_gpu_waits(5000); }, reuse_worker);
         const cudaError_t le = launch_o->status();
         if (probe_this) {
             probe_done.store(true, std::memory_order_release);

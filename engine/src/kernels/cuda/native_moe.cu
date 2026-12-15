@@ -30,6 +30,7 @@
 #include "strata/core/geometry.hpp"
 #include "strata/core/hip_wave32_primitives.cuh"
 #include <cuda_runtime.h>
+#include "strata/kernels/moe_rank_source.hpp"
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -194,6 +195,7 @@ combine_k10_vec4(const float4* __restrict__ parts4, const float* __restrict__ we
     output4[c4] = sum;
 }
 
+template<bool Direct>
 __global__ void __launch_bounds__(kMoeVec4Threads, kMoeVec4MinBlocks)
 combine_k10_vec4_hits(const float4* __restrict__ parts4, const float4* __restrict__ hits4,
                       const int32_t* __restrict__ dst, const int32_t* __restrict__ count,
@@ -242,14 +244,23 @@ combine_k10_vec4_hits(const float4* __restrict__ parts4, const float4* __restric
     const int64_t c4 = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (c4 >= n4) return;
     const float w0 = __ldg(weights + 0);
-    float4 p0 = parts4[c4];
-    if (mask & 1) { const float4 hh = hits4[c4]; p0.x += hh.x; p0.y += hh.y; p0.z += hh.z; p0.w += hh.w; }
+    float4 p0;
+    if constexpr (Direct) p0 = moe_rank_source((mask & 1) != 0, parts4, hits4, c4);
+    else {
+        p0 = parts4[c4];
+        if (mask & 1) { const float4 hh = hits4[c4]; p0.x += hh.x; p0.y += hh.y; p0.z += hh.z; p0.w += hh.w; }
+    }
     float4 sum = make_float4(p0.x * w0, p0.y * w0, p0.z * w0, p0.w * w0);
 #pragma unroll
     for (int expert = 1; expert < KU; ++expert) {
         const float w = __ldg(weights + expert);
-        float4 p = parts4[int64_t(expert) * n4 + c4];
-        if ((mask >> expert) & 1) { const float4 hh = hits4[int64_t(expert) * n4 + c4]; p.x += hh.x; p.y += hh.y; p.z += hh.z; p.w += hh.w; }
+        const int64_t at = int64_t(expert) * n4 + c4;
+        float4 p;
+        if constexpr (Direct) p = moe_rank_source(((mask >> expert) & 1) != 0, parts4, hits4, at);
+        else {
+            p = parts4[at];
+            if ((mask >> expert) & 1) { const float4 hh = hits4[at]; p.x += hh.x; p.y += hh.y; p.z += hh.z; p.w += hh.w; }
+        }
         sum.x = fmaf(p.x, w, sum.x);
         sum.y = fmaf(p.y, w, sum.y);
         sum.z = fmaf(p.z, w, sum.z);
@@ -349,9 +360,23 @@ void native_moe_combine_multi_hits_added(const float* parts, const float* hits, 
     if (!stream || !hits || !dst || !count || !weights || !native_moe_combine_hits_supported(parts, shared, output, n_embd, k, n_tok) || ((uintptr_t) hits & 15u) != 0)
         throw std::invalid_argument("native MoE combine (hits added) requires k = 10, aligned spans, 1..8 tokens (16 in a wide build)");
     const int64_t n4 = n_embd >> 2;
-    combine_k10_vec4_hits<<<dim3(unsigned((n4 + kMoeVec4Threads - 1) / kMoeVec4Threads), (unsigned) n_tok),
+    combine_k10_vec4_hits<false><<<dim3(unsigned((n4 + kMoeVec4Threads - 1) / kMoeVec4Threads), (unsigned) n_tok),
                             kMoeVec4Threads, 0, static_cast<cudaStream_t>(stream)>>>(
         reinterpret_cast<const float4*>(parts), reinterpret_cast<const float4*>(hits), dst, count, weights,
+        reinterpret_cast<const float4*>(shared), reinterpret_cast<float4*>(output), n4);
+    check_moe_launch();
+}
+
+void native_moe_combine_multi_rank_direct(const float* cpu, const float* hits, const int32_t* dst, const int32_t* count,
+                                          const float* weights, const float* shared, float* output, int64_t n_embd, int64_t k,
+                                          int n_tok, void* stream) {
+    if (!stream || !cpu || !hits || !dst || !count || !weights || !output ||
+        !native_moe_combine_hits_supported(cpu, shared, output, n_embd, k, n_tok) || ((uintptr_t) hits & 15u) != 0)
+        throw std::invalid_argument("native MoE rank-direct combine requires aligned nonnull spans and compiled top-k");
+    const int64_t n4 = n_embd >> 2;
+    combine_k10_vec4_hits<true><<<dim3(unsigned((n4 + kMoeVec4Threads - 1) / kMoeVec4Threads), (unsigned) n_tok),
+                           kMoeVec4Threads, 0, static_cast<cudaStream_t>(stream)>>>(
+        reinterpret_cast<const float4*>(cpu), reinterpret_cast<const float4*>(hits), dst, count, weights,
         reinterpret_cast<const float4*>(shared), reinterpret_cast<float4*>(output), n4);
     check_moe_launch();
 }

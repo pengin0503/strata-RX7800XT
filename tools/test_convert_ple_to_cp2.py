@@ -81,6 +81,21 @@ class Cp2Tests(unittest.TestCase):
         cp.convert_gguf_to_ple2(src, dst, chunk_rows=9, quiet=True)
         return src, dst
 
+    def test_repeated_conversion_keeps_payload_and_binding_inode(self):
+        with tempfile.TemporaryDirectory() as td:
+            src, dst = self.swift_pair(td)
+            binding = Path(str(dst) + ".src")
+            before = [(p.stat().st_ino, p.stat().st_mtime_ns, p.read_bytes()) for p in (dst, binding)]
+            cp.convert_gguf_to_ple2(src, dst, chunk_rows=7, quiet=True)
+            cp.verify_binding(src, dst)
+            self.assertEqual(before, [(p.stat().st_ino, p.stat().st_mtime_ns, p.read_bytes()) for p in (dst, binding)])
+            # A corrupted output is repaired, not trusted on size alone.
+            data = dst.read_bytes()
+            dst.write_bytes(data[:-1] + bytes([data[-1] ^ 1]))
+            cp.convert_gguf_to_ple2(src, dst, chunk_rows=5, quiet=True)
+            self.assertEqual(dst.read_bytes(), data)
+            cp.verify_binding(src, dst)
+
     def test_swift_binding_verify_both_hashes_before_refreshing_file_identity(self):
         with tempfile.TemporaryDirectory() as td:
             src, dst = self.swift_pair(td)

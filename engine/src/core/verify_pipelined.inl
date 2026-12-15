@@ -66,13 +66,15 @@ void Verifier::pl_stage(int T, const int32_t* tokens, int64_t pos0, const int32_
     SessionState& ss = *ss_;
     fl_ple_ = ss.ple.ready() && ple_stage();
     if (fl_ple_) {
+        const bool batch_prefetch = env_on("STRATA_PLE_BATCH_PREFETCH");
         int32_t prev[2] = {ple_prev[0], ple_prev[1]};
         for (int t = 0; t < T; ++t) {
             ngram_rows(&tokens[t], prev, 1, ss.ple.consts, pl_ple_rows_.data() + t * PLE_N_HEADS);
             prev[0] = prev[1];
             prev[1] = tokens[t];
-            ss.ple.table->prefetch_rows(pl_ple_rows_.data() + t * PLE_N_HEADS);
+            if (!batch_prefetch) ss.ple.table->prefetch_rows(pl_ple_rows_.data() + t * PLE_N_HEADS);
         }
+        if (batch_prefetch) ss.ple.table->prefetch_batch(pl_ple_rows_.data(), (size_t) T);
     }
     pl_prev_[0] = ple_prev[0];
     pl_prev_[1] = ple_prev[1];
@@ -319,9 +321,7 @@ bool Verifier::pl_commit_async(int n_keep, std::string& err) {
         while ((q = cudaEventQuery(ev_commit_)) == cudaErrorNotReady) strata_cpu_pause();
         if (q != cudaSuccess) { err = std::string("verify: commit: ") + cudaGetErrorString(q); return false; }
     }
-    h_commit_[0] = n_keep;
-    h_commit_[1] = n_keep - 1;
-    for (int t = 0; t < max_t_; ++t) h_commit_[2 + t] = t < n_keep ? (int32_t) (last_pos0_ + t) : -1;
+    prepare_verify_commit_words(h_commit_, max_t_, n_keep, last_pos0_, false);
     std::atomic_thread_fence(std::memory_order_seq_cst);
 #if defined(__HIP_PLATFORM_AMD__) || defined(STRATA_USE_HIP)
     strata_store_fence();
@@ -331,10 +331,7 @@ bool Verifier::pl_commit_async(int n_keep, std::string& err) {
     if (cudaEventRecord(ev_commit_, cs_) != cudaSuccess) { err = "verify: event record failed"; return false; }
     commit_live_ = true;
     if (ple_stage())
-        for (int t = 0; t < n_keep; ++t) {
-            ss_->ple_prev[0] = ss_->ple_prev[1];
-            ss_->ple_prev[1] = last_tokens_[t];
-        }
+        advance_verify_ple_history(ss_->ple_prev, last_tokens_, n_keep);
     ms_commit += ms_since(t0);
     return true;
 }

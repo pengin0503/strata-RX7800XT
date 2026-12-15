@@ -26,6 +26,7 @@
 #include "strata/core/batch_graph_key.hpp"
 #include "strata/core/batch_rows.hpp"
 #include "strata/core/verify_replay.hpp"
+#include "strata/core/host_graph_launch.hpp"
 #include "strata/core/expert_source.hpp"
 #include "strata/core/swift_mid_topk.hpp"
 #include "strata/core/flag_order.hpp"
@@ -472,6 +473,7 @@ public:
     std::string route_stats_report();
 
 private:
+    HostGraphLaunchWorker launch_worker_;  ///< lazy, owned by this verifier; no thread until opt-in launch
     RemoteExpertOpt* remote_opt_ = nullptr;
     bool capture(int T, std::string& err);
     // batch windows (see init_slots)
@@ -573,7 +575,7 @@ private:
     std::vector<uint32_t> pl_ple_rows_;   ///< the window's PLE rows (T x PLE_N_HEADS), gathered when layer 0 is served
     bool capture_commit_batch(const int* rows, int S, int hbase, std::string& err);
     bool stage_batch(const int* rows, int S, int hbase, const int32_t* tokens, const int64_t* pos, std::string& err,
-                     bool immediate_commit = false);
+                     bool immediate_commit = false, uint32_t* deferred_ple_rows = nullptr);
     strata::kernels::SamplerParams sampling_ = [] {
         strata::kernels::SamplerParams s;
         s.greedy = true;
@@ -769,7 +771,8 @@ private:
     static void fetch_dma(void* ctx, const uint8_t* const* src, int n, size_t bytes);
     static void raise_flag(uint32_t* flag, uint32_t value);
     /// Flag B for `want`, behind every copy queued on copy_ (an empty plan must not overtake an earlier layer's DMA).
-    void raise_flag_b_ordered(uint32_t want);
+    strata::core::FlagCompletion flag_completion_;
+    void raise_flag_b_ordered(uint32_t want, bool new_upload = false);
     int32_t* h_plan_ = nullptr;  int32_t* m_plan_ = nullptr;     // counts | start | dst | tok | ptr (as int32 pairs)
     int64_t plan_i32_ = 0;                                        // int32 words in the plan block
     int64_t dst2_off_ = 0;                                        // its PCIe groups' slot targets (GpuPlanSink::dst2)

@@ -46,6 +46,26 @@ class Units(unittest.TestCase):
         self.assertEqual(plain_agree_until(((60, 70),), (), 50), 50)          # beyond the shared text: no matter
         self.assertEqual(plain_agree_until(((5, 13), (20, 28)), ((5, 13),), 50), 20)
 
+    def test_count_matches_encode_and_stores_nothing(self):
+        tok = ThinkTokenizer()
+        rng = random.Random(11)
+        enc = PromptEncoder(tok)
+        text, plain = "", ()
+        for turn in range(60):
+            text += "".join(rng.choice(PIECES) for _ in range(rng.randint(1, 10)))
+            if rng.random() < 0.5:
+                plain = spans_of(text, rng)
+            with self.subTest(turn=turn):
+                want = len(tok.encode(text, True, plain))
+                self.assertEqual(enc.count(text, plain), want)
+                self.assertEqual(enc.count(text, plain), want)
+            if turn == 0:
+                self.assertEqual(enc.entries, [])
+            enc.encode(text, plain)
+            if turn:
+                self.assertGreaterEqual(enc.last_reused, 0)
+                self.assertEqual(enc.count(text, plain), want)
+
     def test_same_ids_as_a_full_encode(self):
         tok = ThinkTokenizer()
         rng = random.Random(7)
@@ -127,6 +147,19 @@ class Served(unittest.TestCase):
             svc.prepare(refused, None, {}, 1 << 20)
         self.assertNotIn(refused_ids, [e[2] for e in svc.prompts.entries])
         self.assertNotIn(full.render_prompt(refused, None, {}), [e[0] for e in svc.prompts.entries])
+
+    def test_count_prompt_tokens_matches_encode_and_keeps_entries(self):
+        svc = self.service(max_context=1 << 20)
+        msgs = [{"role": "user", "content": "a question " * 300}]
+        svc.encode_prompt(msgs, None, {})
+        kept = list(svc.prompts.entries)
+        more = msgs + [{"role": "assistant", "content": "an answer"}, {"role": "user", "content": "follow-up"}]
+        got = svc.count_prompt_tokens(more, None, {})
+        self.assertEqual(svc.prompts.entries, kept)
+        self.assertGreater(svc.prompts.last_reused, 0)
+        self.assertEqual(got, len(svc.encode_prompt(more, None, {})))
+        svc.prompts = None
+        self.assertEqual(svc.count_prompt_tokens(more, None, {}), got)
 
     def test_random_messages_equal_a_full_encode(self):
         """Messages quoting control-token texts and <think> tags at random, growing, edited and cut back between

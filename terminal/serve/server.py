@@ -6210,6 +6210,25 @@ class Service:
         return self.tok.encode(prompt, parse_special=True, plain=plain) if plain else \
             self.tok.encode(prompt, parse_special=True)
 
+    def count_prompt_tokens(self, messages, tools, kwargs) -> int:
+        """Token count of the prompt encode_prompt() would return, without building its id list."""
+        marked, marked_tools, changed = mark_think_literals(messages, tools, self.literals)
+        prompt = self.render_prompt(marked, marked_tools, kwargs)
+        plain = ()
+        if changed:
+            prompt, plain = unmark_think_literals(prompt, self.literals)
+        if self.prompts is not None:
+            count = getattr(self.prompts, "count", None)
+            if count is not None:
+                return count(prompt, plain)
+            return len(self.prompts.encode(prompt, plain, store=False))
+        encode_count = getattr(self.tok, "encode_count", None)
+        if encode_count is not None:
+            return encode_count(prompt, parse_special=True, plain=plain) if plain else \
+                encode_count(prompt, parse_special=True)
+        return len(self.tok.encode(prompt, parse_special=True, plain=plain) if plain else
+                   self.tok.encode(prompt, parse_special=True))
+
     @contextlib.contextmanager
     def _turn(self, cancel=None):
         """The engine's single turn (self.fifo) for an image encode.  #1999: a client that leaves while this request
@@ -9601,7 +9620,7 @@ def make_handler(svc: Service):
             messages, tools, kw = anthropic_to_messages(req, svc.anthropic_think_unasked)
             stop_strings(req)                                 # the same 400 as the request itself would get
             check_request_sampling(req)                       # ... likewise a sampling field of the wrong type
-            self._json(200, {"input_tokens": len(svc.encode_prompt(messages, tools, kw, store=False))})
+            self._json(200, {"input_tokens": svc.count_prompt_tokens(messages, tools, kw)})
 
         def _anthropic(self, req):
             svc.load()

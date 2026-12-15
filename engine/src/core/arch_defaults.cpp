@@ -579,7 +579,11 @@ std::vector<std::string> apply_arch_defaults(const char* gcn_arch, bool integrat
                 std::fprintf(stderr, "\n");
             }
             const std::vector<std::string> swift11 = apply_env_table(gfx11_swift_env(
-                gcn_arch, std::strcmp(strata::core::kGeometryName, "q4_lite") == 0, strata::qwen_defaults_026(), kWinHost));
+                gcn_arch,
+                strata::core::kCompiledGeometry.n_embd == 2048 && strata::core::kCompiledGeometry.n_layers == 40 &&
+                    strata::core::kCompiledGeometry.n_head == 16 && strata::core::kCompiledGeometry.n_head_kv == 2 &&
+                    strata::core::kCompiledGeometry.n_expert == 256 && strata::core::kCompiledGeometry.hc_lr == 256,
+                strata::qwen_defaults_026(), kWinHost));
             if (!swift11.empty()) {
                 std::fprintf(stderr, "strata: gfx11 Swift q4_lite: %zu additional fast switches on by default "
                                      "(STRATA_GFX1101_SWIFT_DEFAULTS=0, STRATA_GFX11_WMMA_DEFAULTS=0 or STRATA_GFX11_DEFAULTS=0 "

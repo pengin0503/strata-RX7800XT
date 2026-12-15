@@ -340,6 +340,34 @@ _RAM_OOM_RE = re.compile(r"bad_alloc|cannot allocate memory|not enough memory|ou
 _PATH_SEP_RE = re.compile(r"[/\\]")
 _LOCAL_HOST_RE = re.compile(r"[A-Za-z]:|localhost", re.I)
 _SAFE_MODEL_NAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
+
+
+_CAPTURE_TEXT_LIMIT = 262144
+_CAPTURE_CHUNK_SIZE = 4096
+
+
+def _capture_append(record, field, text):
+    """Append monitor output without re-copying the whole bounded text under status_lock."""
+    chunks_key, len_key = "_" + field + "_chunks", "_" + field + "_len"
+    have = record[len_key]
+    if have >= _CAPTURE_TEXT_LIMIT:
+        record[field + "_truncated"] = True
+        return
+    room = _CAPTURE_TEXT_LIMIT - have
+    if len(text) > room:
+        text = text[:room]
+        record[field + "_truncated"] = True
+    chunks = record[chunks_key]
+    pos, n = 0, len(text)
+    while pos < n:
+        if chunks and len(chunks[-1]) < _CAPTURE_CHUNK_SIZE:
+            take = min(_CAPTURE_CHUNK_SIZE - len(chunks[-1]), n - pos)
+            chunks[-1] += text[pos:pos + take]
+        else:
+            take = min(_CAPTURE_CHUNK_SIZE, n - pos)
+            chunks.append(text[pos:pos + take])
+        pos += take
+    record[len_key] = have + n
 _TOOL_MEDIA_NAME_RE = re.compile(r"[0-9a-f]{64}\.(png|jpg|webp)")
 _EXE_SEP_RE = re.compile(r"[\\/:]")
 _HEX64_RE = re.compile(r"[0-9a-f]{64}")
@@ -5958,6 +5986,22 @@ class Service:
         raw = "".join(parts)
         return (raw[:limit], True) if total > limit else (raw, False)
 
+    def _finish_capture(self, record):
+        """Join the chunk lists once when a stream ends; readers may still see chunks mid-stream."""
+        with self.status_lock:
+            snapshots = {field: list(record.get("_" + field + "_chunks") or ())
+                         for field in ("output", "reasoning")}
+            lengths = {field: record.get("_" + field + "_len") for field in snapshots}
+        if not any(snapshots.values()):
+            return
+        joined = {field: "".join(parts) for field, parts in snapshots.items()}
+        with self.status_lock:
+            for field, text in joined.items():
+                if (snapshots[field] and record.get("_" + field + "_len") == lengths[field] and
+                        len(record.get("_" + field + "_chunks") or ()) == len(snapshots[field])):
+                    record[field] = text
+                    record["_" + field + "_chunks"] = []
+
     def begin_request(self, path, req):
         """#332: a monitor record for this request, or None when the monitor is off (nothing is kept then)."""
         if not self.api_monitor:
@@ -5969,6 +6013,8 @@ class Service:
                   if isinstance(req.get("response_format"), dict) else None,
                   "input": inp, "input_truncated": inp_truncated,
                   "output": "", "reasoning": "", "output_truncated": False, "reasoning_truncated": False,
+                  "_output_chunks": [], "_output_len": 0,
+                  "_reasoning_chunks": [], "_reasoning_len": 0,
                   "queue_s": 0.0, "load_s": 0.0, "first_token_s": None,
                   "_clock": time.perf_counter()}
         with self.status_lock:
@@ -5983,11 +6029,18 @@ class Service:
                 record = next((r for r in records if r["id"] == request_id), None)
                 if record is None:
                     return None
-                return {k: v for k, v in record.items() if not k.startswith("_")}
-            return [{k: v for k, v in r.items()
-                     if k not in ("input", "output", "reasoning", "response") and not k.startswith("_")}
-                    | {"wallclock_s": r.get("wallclock_s", round(time.perf_counter() - r["_clock"], 3))}
-                    for r in reversed(records)]
+                snapshot = {k: v for k, v in record.items() if not k.startswith("_")}
+                chunks = {field: list(record.get("_" + field + "_chunks") or ())
+                          for field in ("output", "reasoning")}
+            else:
+                return [{k: v for k, v in r.items()
+                         if k not in ("input", "output", "reasoning", "response") and not k.startswith("_")}
+                        | {"wallclock_s": r.get("wallclock_s", round(time.perf_counter() - r["_clock"], 3))}
+                        for r in reversed(records)]
+        for field, parts in chunks.items():
+            if parts:
+                snapshot[field] = "".join(parts)
+        return snapshot
 
     def metrics(self, all_requests=False) -> dict:
         """GET /metrics: what the Monitor tab shows - the engine's facts, what it is doing, the last requests, and
@@ -9204,30 +9257,21 @@ def make_handler(svc: Service):
                             rec = self.record
                             with svc.status_lock:
                                 if content:
-                                    cur = rec["output"]
-                                    if len(cur) >= 262144:
-                                        rec["output_truncated"] = True
-                                    elif len(cur) + len(content) > 262144:
-                                        rec["output"] = cur + content[:262144 - len(cur)]
-                                        rec["output_truncated"] = True
-                                    else:
-                                        rec["output"] = cur + content
+                                    _capture_append(rec, "output", content)
                                 if reasoning:
-                                    cur = rec["reasoning"]
-                                    if len(cur) >= 262144:
-                                        rec["reasoning_truncated"] = True
-                                    elif len(cur) + len(reasoning) > 262144:
-                                        rec["reasoning"] = cur + reasoning[:262144 - len(cur)]
-                                        rec["reasoning_truncated"] = True
-                                    else:
-                                        rec["reasoning"] = cur + reasoning
+                                    _capture_append(rec, "reasoning", reasoning)
                                 if usage:
                                     rec["usage"] = usage
                                 if timings:
                                     rec["timings"] = timings
                     yield item
             finally:
-                items.close()
+                try:
+                    items.close()
+                finally:
+                    rec = self.record
+                    if rec is not None:
+                        svc._finish_capture(rec)
 
         def _hy4_flash_completion(self, req):
             """Greedy, non-streaming raw hy4-flash completion with native timing counters."""

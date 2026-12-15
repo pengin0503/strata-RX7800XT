@@ -185,6 +185,40 @@ class Monitor(unittest.TestCase):
             self.assertEqual(len(handler.record[field]), 262144)
             self.assertTrue(handler.record[field + "_truncated"])
 
+    def test_output_is_chunked_mid_stream_and_joined_on_read_and_completion(self):
+        record = self.svc.begin_request("/v1/chat/completions", {"messages": []})
+        handler = object.__new__(self.httpd.RequestHandlerClass)
+        handler.record = record
+        pieces = ["日本語🙂" * 8] * 20
+        items = ({"choices": [{"delta": {"content": piece, "reasoning_content": "R" + piece}}]}
+                 for piece in pieces)
+        stream = handler._capture(items, "openai")
+        next(stream)
+        self.assertEqual(record["output"], "")          # not re-joined on every delta
+        self.assertTrue(all(len(chunk) <= 4096 for chunk in record["_output_chunks"]))
+        partial = self.svc.request_records(record["id"])
+        self.assertEqual(partial["output"], pieces[0])
+        self.assertEqual(partial["reasoning"], "R" + pieces[0])
+        self.assertNotIn("_output_chunks", partial)
+        list(stream)
+        done = self.svc.request_records(record["id"])
+        self.assertEqual(done["output"], "".join(pieces))
+        self.assertEqual(done["reasoning"], "".join("R" + piece for piece in pieces))
+        self.assertFalse(done["output_truncated"])
+        self.assertEqual(record["_output_chunks"], [])
+
+    def test_many_deltas_truncate_to_the_same_bound_without_losing_order(self):
+        record = self.svc.begin_request("/v1/chat/completions", {"messages": []})
+        handler = object.__new__(self.httpd.RequestHandlerClass)
+        handler.record = record
+        items = ({"choices": [{"delta": {"content": "a" * 1000}}]} for _ in range(300))
+        list(handler._capture(items, "openai"))
+        self.assertEqual(len(record["output"]), 262144)
+        self.assertTrue(record["output_truncated"])
+        detail = self.svc.request_records(record["id"])
+        self.assertEqual(detail["output"], "a" * 262144)
+        self.assertTrue(detail["output_truncated"])
+
     def test_queue_wait_and_loading_are_attributed_separately(self):
         self.engine.unload()
         entered, release = threading.Event(), threading.Event()

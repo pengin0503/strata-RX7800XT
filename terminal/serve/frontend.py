@@ -2281,6 +2281,7 @@ class OutputParser:
         self.spname = None
         self.sraw_pname = ""
         self.svstart = 0
+        self.sraw_checked = 0        # characters of the current raw value checked for an end tag
 
     def _restore_scan_body(self) -> None:
         """Put compacted call text back before a structural walk or the final parse."""
@@ -2462,6 +2463,7 @@ class OutputParser:
                         self.ss, self.sval_started = "str", False
                     else:
                         self.ss = "raw"
+                        self.sraw_checked = 0
                 elif stripped.startswith("</function>"):
                     self.sp += len("</function>")
                     self.ss = "function_done"
@@ -2500,10 +2502,27 @@ class OutputParser:
                 return out
             elif self.ss == "raw":
                 declared = self.sdeclared.get(self.sraw_pname)
+                closers = (PARAM_END, self.scloser) if self.scloser else (PARAM_END,)
+                if not self._final:
+                    # A raw (non-string) value is held until its end tag. Check only the new
+                    # tail (with enough overlap for a split tag); a candidate runs the full
+                    # structural walk below, so ambiguous nesting and finish behave as before.
+                    overlap = max(len(c) for c in closers) - 1
+                    search_from = self.sp + max(0, self.sraw_checked - overlap)
+                    if all(self.buf.find(c, search_from) < 0 for c in closers):
+                        self.sraw_checked = len(self.buf) - self.sp
+                        return out
+                rest = self.buf[self.sp:]
                 end = param_end(rest, self._final, name=self.spname,         # the rule of parse_tool_call (#5493)
                                 allow_reopen=(declared is None or _declares(declared, "string")), names=self.snames,
                                 closer=self.scloser)
                 if end < 0:
+                    if not self._final:
+                        if end == -2:
+                            positions = [p for c in closers if (p := self.buf.find(c, self.sp)) >= 0]
+                            self.sraw_checked = max(0, min(positions) - self.sp) if positions else 0
+                        else:
+                            self.sraw_checked = len(self.buf) - self.sp
                     return out
                 value = rest[:end]
                 if value.startswith("\n"):
@@ -2519,6 +2538,7 @@ class OutputParser:
                     self.sset.add(self.sraw_pname)
                 self.sp += end + close_len(rest, end, self.scloser)
                 self.ss = "between"
+                self.sraw_checked = 0
             else:
                 return out
 

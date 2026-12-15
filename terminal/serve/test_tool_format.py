@@ -198,5 +198,40 @@ class Golden(unittest.TestCase):
         self.check(OutputParser, GOLDEN["xml"])
 
 
+class LongRawToolArgument(unittest.TestCase):
+    TOOLS = [{"name": "write_config",
+              "parameters": {"type": "object", "properties": {"config": {"type": "object"}}}}]
+
+    def events(self, raw, chunk, recover=False):
+        p = OutputParser(thinking=False, tools=self.TOOLS, stream_tools=True, recover=recover)
+        events = []
+        for i in range(0, len(raw), chunk):
+            events += p.feed(raw[i:i + chunk])
+        events += p.finish()
+        return [(e.kind, e.text, e.call.name if e.call else None, e.call.arguments if e.call else None)
+                for e in events]
+
+    def test_long_non_string_argument_is_independent_of_chunking(self):
+        payload = json.dumps({"rows": [{"n": i, "text": "abcdefghij" * 4} for i in range(200)]})
+        raw = ("<tool_call>\n<function=write_config>\n<parameter=config>\n" + payload +
+               "\n</parameter>\n</function>\n</tool_call>")
+        whole = self.events(raw, len(raw))
+        for chunk in (4, 7, 64):
+            with self.subTest(chunk=chunk):
+                self.assertEqual(self.events(raw, chunk), whole)
+        calls = [e for e in whole if e[0] == "tool_call"]
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][2], "write_config")
+        self.assertEqual(calls[0][3], {"config": json.loads(payload)})
+
+    def test_unclosed_raw_argument_finishes_like_the_whole_feed(self):
+        raw = ("<tool_call>\n<function=write_config>\n<parameter=config>\n"
+               '{"rows": [' + ",".join('{"n": %d}' % i for i in range(200)))
+        whole = self.events(raw, len(raw))
+        for chunk in (4, 13):
+            with self.subTest(chunk=chunk):
+                self.assertEqual(self.events(raw, chunk), whole)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -204,7 +204,25 @@ int main(int argc, char** argv) {
     check(hipStreamCreateWithFlags(&s, hipStreamNonBlocking));
     if (argc == 2 && !std::strcmp(argv[1], "--expect-fallback")) {
         compare(s, 3, {13,13,13}, {5,7,9}, 0);
+        compare(s, 1, {13,13,13}, {4,8,12}, 0);
         check(hipStreamDestroy(s));
+        return 0;
+    }
+    if (argc == 2 && (!std::strcmp(argv[1], "--plain") || !std::strcmp(argv[1], "--plain-rdna"))) {
+        const bool rdna = !std::strcmp(argv[1], "--plain-rdna");
+        for (int t : {8,12,13,23}) {
+            const bool active = !rdna || t == 8;
+            compare(s, 1, {t,t,t}, {8192,4096,0}, active ? 3 : 0);
+            compare(s, 1, {t,t,t}, {4,8,12}, active ? 7 : 0);
+            compare(s, 1, {t,t,t}, {4,7,8}, 0);
+        }
+        compare(s, 1, {8,8,13}, {512,512,8192}, 3);
+        compare(s, 1, {13,8,8}, {7,2,4}, 6); // one partial CTA in Q8 wave mode
+        compare(s, 1, {23,23,8}, {2,4,0}, 0);
+        compare(s, 1, {14,14,8}, {4,8,0}, 0);
+        compare(s, 2, {13,13,8}, {4,8,0}, 0); // T=1 switch cannot opt in verify
+        check(hipStreamDestroy(s));
+        std::puts("MMVQ plain projection parity, dispatch and guards: PASS");
         return 0;
     }
     if (argc == 2 && (!std::strcmp(argv[1], "--shared-swiglu") ||
@@ -218,6 +236,7 @@ int main(int argc, char** argv) {
         std::puts("shared Q8_0 SwiGLU: parity, dispatch and guards PASS");
         return 0;
     }
+    compare(s, 1, {13,13,8}, {4,8,0}, 0); // verify switch cannot opt in T=1
     for (int c = 2; c <= 8; ++c) {
         for (int t : {2,6,8,12,13,14}) {
             compare(s, c, {t,t,t}, {5,1,129}, 7);

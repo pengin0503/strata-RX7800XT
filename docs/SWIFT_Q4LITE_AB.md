@@ -62,6 +62,73 @@ state. Use separate JA and Code prompts, 16K prefill and 32,511-token Needle + 2
 check the decoded Japanese Needle answer independently for **AMBER-7419, Morimoto,
 418.75** (3/3). Equal token IDs do not prove the baseline answered correctly.
 
+## Repeat the measured-layout Swift Heretic comparison
+
+The [Dec 15 Session 3 ledger](RX7800XT_MEASURED_LEDGER.md#2026-12-15-session-3--lean-4-formal-proofs-top-k-first-router_top10-low-vgpr-native_gu_lds_n1n2-mtp-heretic--vram-cap-headroom-recovery)
+reports 156.06 Code / 127.67 JA committed tok/s at T=3, with a Swift-specific
+profile and a 95K vocabulary, not the old packed-trunk / Q4_0 MTP baseline above.
+For a matched follow-up, give the runner a reviewed receipt of the exact
+assets being measured:
+
+- `--inplace-receipt PATH --receipt-root /path/to/models`: the JSON contains an
+  `inputs_sha256` object mapping each resolved asset's root-relative POSIX path
+  to its full SHA-256. Pin the native GGUF, Q8_0 PLE, frequency profile, vocab,
+  three native pack files (`index.txt`, `dense.bin`, `native_experts.txt`), and
+  the four MTP pack files (`dense.txt`, `dense.bin`, `experts.txt`, `experts.bin`).
+  The format is shown in [the earlier cap screen receipt](bench-results/swift-cap-20261215.json).
+  **Do not reuse that receipt for a different drafter or profile.** Hashing the
+  receipt inputs is read-only and happens before timing. No packed expert or
+  Hadamard override is permitted. The runner checks each index role against its
+  actual single-GGUF offset, type, shape and extent; a stable file name alone is
+  not provenance.
+- `--mtp /path/to/mtp-heretic --mtp-expert-layout q4-k`: both expert types
+  must be 12 (native Q4_K). This does not quantize the *draft head*. The log must
+  confirm that layout and the GGUF-in-place trunk, including in the KLD pair.
+- `--session3-controls`: fixes both arms to T=3 with suffix drafting disabled,
+  auto per-layer cache, `--pcie-frac 1`, a 64 MiB requested reserve, cap-aware
+  fitting, HIP Graph and device-hit verification (GPU-only prefill for a
+  matched routing control). The runner fails if the cap-aware path is absent,
+  the cache falls back to a smaller allocation, or the reported width differs.
+  This is not a full speed preset or a reproduction of every Session 3 option.
+  Use the same measured power profile only by deliberate operator choice;
+  this flag neither verifies nor changes the GPU power profile. When paired
+  with the explicit `dense-t1-pair` contrast, both arms stay true T=1.
+
+For a **new** physical run without a receipt, this read-only command pins the
+local files. It records what was hashed; it is not external provenance or a
+historical measurement. Keep the receipt next to the result, outside the packs.
+
+```bash
+python3 - "$model_root" "$trunk" "$pack" "$ple" "$profile" "$mtp" "$vocab" >swift-measurement-inputs.json <<'PYHASH'
+import hashlib, json, sys
+from pathlib import Path
+
+root, trunk, pack, ple, profile, mtp, vocab = map(Path, sys.argv[1:])
+root = root.resolve()
+paths = [trunk, ple, profile, vocab,
+         *(pack / n for n in ("index.txt", "dense.bin", "native_experts.txt")),
+         *(mtp / n for n in ("dense.txt", "dense.bin", "experts.txt", "experts.bin"))]
+receipt = {}
+for path in paths:
+    path = path.resolve()
+    with path.open("rb") as stream:
+        receipt[path.relative_to(root).as_posix()] = hashlib.file_digest(stream, "sha256").hexdigest()
+json.dump({"inputs_sha256": receipt}, sys.stdout, indent=2)
+print()
+PYHASH
+```
+
+This example uses Python 3.11+ for `file_digest`. After launch, record card-wide
+VRAM peak separately (the cache-room banner is not a peak measurement).
+
+Pass these options to `bench_swift_q4lite.py` for individual JA/code/Needle
+cases or to `bench_swift_long.py` for a two-binary comparison
+(`--candidate-binary`). Run `--dry-run` first and retain its fully pinned plan.
+For `--plain-vs-spec` and fixed-layout A/B, use the receipt and MTP layout
+options without `--session3-controls`, since the matched fixed cache is a
+different experiment. Short JA and code are separate controls; the historical
+T=3 record does not establish plain T=1 throughput or current-candidate speed.
+
 ## One arm at a time
 
 A/B are explicit control → treatment, **not necessarily** stock → opt-in. Unrelated
@@ -70,6 +137,9 @@ controlled environment settings. Use the same binary containing the relevant por
 
 | Design | `--arm` | Contrast |
 |---|---|---|
+| Dec 16 dense T=1 | `dense-t1-pair` | No drafter/suffix in either arm; GDN QKV+Z fused dispatch vs existing independent rows. Keeping verifier allocation at five rows does not make the workload speculative. |
+| Dec 16 packed MTP | `mtp-q4-ordered` | T=3, suffix off, Q4 packed *head* on both; fused projection/reduction vs ordered two-stage projection/reduction. The engine must report the intended 95,324-row path and real MTP proposals. |
+| Dec 16 H11P prefill | `h11p-iq3-wide` | Same B-short / GPU-only fused prefill, baseline vs wider IQ3_XXS/IQ3_S loads. Use at least 4,096 actual prefilled IDs, preferably 8K. Only a standalone A/B arm. |
 | T1-1 | `commit-split`, `gdn-rolling`, `gdn-history` | Split 0→1 on per-layer commits; rolling 0→1 on grouped commits; fused history 0→1 with rolling on both |
 | T1-2 | `guard` | fused nonfinite/argmax 0→1 with row argmax and guard enabled |
 | T1-3 | `commit-batch`, `mtp-copy`, `wait`, `hits`, `one-token`, `early-ple` | one switch 0→1 each, except early PLE 1→2 |

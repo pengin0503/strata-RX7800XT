@@ -5,12 +5,13 @@
  *     prefill & decode optimization propagation from Desktop App Host -> strata_control -> serve/server.py.
  */
 import test from 'node:test';
+import { spawn } from 'node:child_process';
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 
-import { linuxRocmEnv } from '../server/native-control-spawn.mjs';
+import { linuxRocmEnv, spawnProgramProcess } from '../server/native-control-spawn.mjs';
 import { checkRunConfig } from '../server/run-config-check.mjs';
 import { speedSwitchApplies, speedSwitchRows } from '../server/native-settings.mjs';
 import { inspectLocalModel, STRATA_MIN_BYTES } from '../server/local-models.mjs';
@@ -31,7 +32,8 @@ const RX7800XT_HARDWARE = Object.freeze({
 
 const EXPECTED_LINUX_ROCM_DEFAULTS = Object.freeze({
   STRATA_HIPBLASLT_TABLE: 'on',
-  STRATA_HIP_SAFE_CAP_MIB: '15872',
+  STRATA_HIP_SAFE_CAP_MIB: '15360',
+  STRATA_VRAM_CAP_MIB: '15360',
   STRATA_HIP_GRAPH: '1',
   STRATA_HC_Q8: '0',
   STRATA_KV_FP8: '0',
@@ -147,7 +149,7 @@ test('linuxRocmEnv strips toxic ROCm vars and injects RX 7800 XT prefill/decode 
   };
   const snapshotBefore = { ...input };
 
-  const out = linuxRocmEnv(input);
+  const out = linuxRocmEnv(input, { backend: 'hip' });
 
   // Must not mutate caller object
   assert.deepEqual(input, snapshotBefore, 'linuxRocmEnv must not mutate input baseEnv');
@@ -180,7 +182,7 @@ test('linuxRocmEnv respects explicit user overrides without clobbering them', { 
     STRATA_KV_FP8: '0',
   };
 
-  const out = linuxRocmEnv(input);
+  const out = linuxRocmEnv(input, { backend: 'hip' });
 
   // Toxic vars are still stripped
   assert.equal(out.GPU_MAX_HW_QUEUES, undefined);
@@ -201,6 +203,45 @@ test('linuxRocmEnv respects explicit user overrides without clobbering them', { 
   assert.equal(out.HSA_NO_SCRATCH_RECLAIM, '1');
 });
 
+test('linuxRocmEnv synchronizes a valid explicit cap and resolves conflicts conservatively', { skip: !IS_LINUX }, () => {
+  for (const [input, expected] of [
+    [{ STRATA_HIP_SAFE_CAP_MIB: '15872' }, '15872'],
+    [{ STRATA_VRAM_CAP_MIB: '15872' }, '15872'],
+    [{ STRATA_SAFE_HIP_CAP_MIB: '14848' }, '14848'],
+    [{ STRATA_HIP_SAFE_CAP_MIB: '15872', STRATA_VRAM_CAP_MIB: '15360' }, '15360'],
+    [{ STRATA_HIP_SAFE_CAP_MIB: '15360', STRATA_VRAM_CAP_MIB: '15872' }, '15360'],
+    [{ STRATA_HIP_SAFE_CAP_MIB: 'NaN', STRATA_VRAM_CAP_MIB: '9e5' }, '15360'],
+    [{ STRATA_HIP_SAFE_CAP_MIB: '0', STRATA_VRAM_CAP_MIB: '15872' }, '15872'],
+  ]) {
+    const env = linuxRocmEnv(input, { backend: 'hip' });
+    assert.equal(env.STRATA_HIP_SAFE_CAP_MIB, expected, JSON.stringify(input));
+    assert.equal(env.STRATA_VRAM_CAP_MIB, expected, JSON.stringify(input));
+  }
+});
+
+test('neutral desktop spawn keeps the validated launcher cap without capping CUDA or CPU', { skip: !IS_LINUX }, async t => {
+  const keys = ['STRATA_VRAM_CAP_MIB', 'STRATA_HIP_SAFE_CAP_MIB', 'STRATA_SAFE_HIP_CAP_MIB', 'STRATA_RX7800XT_AUTO_OPT'];
+  const initial = Object.fromEntries(keys.map(key => [key, process.env[key]]));
+  t.after(() => {
+    for (const [key, value] of Object.entries(initial)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  });
+  for (const [inherit, cap] of [
+    [{}, null],
+    [{ STRATA_VRAM_CAP_MIB: '15872', STRATA_HIP_SAFE_CAP_MIB: '15872' }, '15872'],
+  ]) {
+    for (const key of keys) delete process.env[key];
+    Object.assign(process.env, inherit);
+    const lines = [];
+    const script = 'console.log(JSON.stringify([process.env.STRATA_VRAM_CAP_MIB, process.env.STRATA_HIP_SAFE_CAP_MIB]))';
+    await spawnProgramProcess(spawn, { id: 'cap-probe' }, (_id, line) => lines.push(line),
+      () => {}, process.execPath, ['-e', script], process.cwd());
+    assert.deepEqual(lines.map(line => JSON.parse(line)), [[cap, cap]]);
+  }
+});
+
 test('linuxRocmEnv respects STRATA_RX7800XT_AUTO_OPT=0 opt-out', { skip: !IS_LINUX }, () => {
   const input = {
     PATH: '/usr/bin',
@@ -208,7 +249,7 @@ test('linuxRocmEnv respects STRATA_RX7800XT_AUTO_OPT=0 opt-out', { skip: !IS_LIN
     CUSTOM_USER_VAR: 'keep-me',
   };
 
-  const out = linuxRocmEnv(input);
+  const out = linuxRocmEnv(input, { backend: 'hip' });
 
   assert.equal(out.STRATA_RX7800XT_AUTO_OPT, '0');
   assert.equal(out.CUSTOM_USER_VAR, 'keep-me');

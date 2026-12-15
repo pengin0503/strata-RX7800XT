@@ -376,7 +376,7 @@ struct IlQ6K {
         for (int c = 0; c < NC; ++c) {
             const int uc[2] = {u[0][c], u[1][c]};
             const float dc[2] = {d8[0][c], d8[1][c]};
-            out[c] = q6_q8_dot_sc(r.vl, r.vh, uc, r.sc0, r.sc1, r.d, dc);
+            out[c] = F::dot(r, uc, dc);
         }
     }
     // P1: the two scale bytes loaded with the rest (F::W keeps a pointer into the block, which would put their loads

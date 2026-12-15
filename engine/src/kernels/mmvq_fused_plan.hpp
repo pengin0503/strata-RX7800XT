@@ -24,7 +24,7 @@ struct Plan {
 };
 
 inline Plan plan(const NativeMmvqProjection* p, int count, int n_in, int ncols) {
-    if (!p || (count != 2 && count != 3) || ncols < 2 || ncols > 8 || n_in <= 0 || n_in > INT_MAX / ncols)
+    if (!p || (count != 2 && count != 3) || ncols < 1 || ncols > 8 || n_in <= 0 || n_in > INT_MAX / ncols)
         return {};
     // K,V,Q may not all share a quant. Pick the matching pair, including K+Q or V+Q.
     int i = 0, j = 1;
@@ -36,7 +36,10 @@ inline Plan plan(const NativeMmvqProjection* p, int count, int n_in, int ncols) 
     }
     const int type = p[i].type;
     const bool small = type == 2 || type == 6 || type == 8;
-    if ((!small && type != 12 && type != 13 && type != 14) || n_in % (small ? 32 : 256)) return {};
+    if (ncols == 1) {
+        if (n_in != 2048 || (type != 8 && type != 12 && type != 13 && type != 23)) return {};
+    } else if ((!small && type != 12 && type != 13 && type != 14) || n_in % (small ? 32 : 256)) return {};
+    const int tile = type == 23 ? 4 : 2;
     const bool triple = j == 1 && count == 3 && type == p[2].type;
     const unsigned mask = triple ? 7u : (1u << i) | (1u << j);
     int total = 0;
@@ -46,9 +49,11 @@ inline Plan plan(const NativeMmvqProjection* p, int count, int n_in, int ncols) 
         if (q.rows <= 0 || q.rows > INT_MAX / ncols || q.rows > INT_MAX - total || !q.weights || !q.y ||
             (reinterpret_cast<std::uintptr_t>(q.weights) & 3) || (reinterpret_cast<std::uintptr_t>(q.y) & 3))
             return {};
+        // T=1 uses full tiles, without tail predicates in the unrolled dot loop.
+        if (ncols == 1 && q.rows % tile) return {};
         total += q.rows;
     }
-    const auto tiles = [](int rows) { return rows / 2 + rows % 2; };
+    const auto tiles = [tile](int rows) { return rows / tile + (rows % tile != 0); };
     const int b = tiles(p[i].rows), c = b + tiles(p[j].rows);
     return {p[i], p[j], triple ? p[2] : NativeMmvqProjection{}, b, c, c + (triple ? tiles(p[2].rows) : 0), mask};
 }

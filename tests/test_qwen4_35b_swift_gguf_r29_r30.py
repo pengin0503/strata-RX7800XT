@@ -36,7 +36,9 @@ class TestQwen435BSwiftGgufR29R30(unittest.TestCase):
 
         # 3. fused_gr_base.cuh: bit-exact FMA contraction prevention & dead TQ3 removed
         gr = (ROOT / "engine/src/kernels/cuda/fused_gr_base.cuh").read_text()
-        self.assertIn("s = __fadd_rn(s, __fmul_rn(", gr)
+        self.assertRegex(" ".join(gr.split()),
+                         r'float term = __fmul_rn\(rv .*?, g\[c\]\[t\]\);.*?'
+                         r'asm\("" : "\+v"\(term\)\); #endif s = __fadd_rn\(s, term\);')
         self.assertNotIn("struct TQ3", gr)
 
         # 4. qsa_prompt_attn_wmma.cuh: __builtin_bit_cast strict-aliasing fix

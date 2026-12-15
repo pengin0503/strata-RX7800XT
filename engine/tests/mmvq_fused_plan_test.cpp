@@ -21,6 +21,7 @@ static void check(int cols, std::array<int, 3> types, std::array<int, 3> rows, u
     }
     const auto plan = mmvq_fusion::plan(p, count, 2048, cols);
     CHECK(plan.mask == mask);
+    const int tile = cols == 1 && plan.a.type == 23 ? 4 : 2;
     for (int b = 0; b < plan.blocks; ++b) {
         int local = b;
         const auto q = plan.select(local);
@@ -28,9 +29,9 @@ static void check(int cols, std::array<int, 3> types, std::array<int, 3> rows, u
         while (i < count && q.weights != p[i].weights) ++i;
         CHECK(i < count && (mask & (1u << i)) && q.type == types[i]);
         CHECK(q.y == p[i].y && q.rows == rows[i]);
-        CHECK(local >= 0 && 2 * local < q.rows);
+        CHECK(local >= 0 && tile * local < q.rows);
         for (int c = 0; c < cols; ++c)
-            for (int r = 2 * local; r < q.rows && r < 2 * local + 2; ++r)
+            for (int r = tile * local; r < q.rows && r < tile * local + tile; ++r)
                 ++q.y[c * q.rows + r];
     }
     for (int i = 0; i < count; ++i) {
@@ -58,11 +59,29 @@ int main() {
         check(c, {14,14,8}, {3,5,7}, 3);
         check(c, {11,11,8}, {3,5,7}, 0);
     }
+    // T=1: Q4_K/Q5_K, IQ4_XS and Q8_0 cover the split Swift GDN projections,
+    // QSA K/V and shared experts. A partial CTA must decline the entire fusion.
+    for (int t : {8,12,13,23}) {
+        check(1, {t,t,t}, {8192,4096,0}, 3);
+        check(1, {t,t,t}, {512,512,8192}, 7);
+        check(1, {t,t,t}, {512,512,0}, 3);
+        check(1, {t,t,t}, {512,511,0}, 0);
+        check(1, {t,t,t}, {512,512,1}, 0);
+        check(1, {t,t,t}, {2,6,0}, t == 23 ? 0 : 3);
+        check(1, {t,t,t}, {4,8,12}, 7);
+    }
+    check(1, {8,13,8}, {512,511,512}, 5);
+    check(1, {8,23,23}, {1,4,8}, 6);
+    check(1, {13,8,23}, {4,4,4}, 0);
+    for (int t : {2,6,14}) check(1, {t,t,t}, {512,512,0}, 0);
     int w[2]; float y[2];
     NativeMmvqProjection p[] = {{12, 1, &w[0], &y[0]}, {12, 1, &w[1], &y[1]}};
     const auto ok = [&](int n, int k, int c) { return mmvq_fusion::plan(p, n, k, c).mask != 0; };
     CHECK(!ok(1,2048,2) && !ok(4,2048,2) && !ok(2,2048,1) && !ok(2,2048,9));
     CHECK(!ok(2,0,4) && !ok(2,32,4) && !ok(2,INT_MAX - 255,4) && ok(2,256,4));
+    p[0].rows = p[1].rows = 2;
+    CHECK(ok(2,2048,1) && !ok(2,4096,1) && !ok(2,1024,1) && !ok(2,2048,0));
+    p[0].rows = 1;
     p[1].rows = INT_MAX / 8 + 1; CHECK(!ok(2,2048,8));
     p[1].rows = 1;
     for (int type : {2,6,8}) {

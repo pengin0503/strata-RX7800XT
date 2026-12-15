@@ -1,6 +1,7 @@
 #include <hip/hip_runtime.h>
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/prefill/h11p_act_stage.hpp"
+#include "strata/prefill/h11p_iq3.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -44,10 +45,50 @@ __global__ void check_stages(const uint4* input, uint4* output) {
     for (int i = tid; i < kPitch; i += blockDim.x) output[b * kPitch + i] = lds[i];
 }
 
+// A 98/110 byte stride cycles through all eight legal offsets mod 16.
+// Each lane loads a different unit. No synthetic padding past the last block.
+template<bool S>
+__global__ void check_iq3(const uint8_t* blob, uint4* output) {
+    const int t = blockIdx.x * blockDim.x + threadIdx.x;
+    uint32_t words[5]{};
+    strata::prefill::h11p_iq3_wide_unit<S>(blob + (t / 8) * (S ? 110 : 98), t % 8, words);
+    output[t] = make_uint4(words[0], words[1], words[2], words[3]);
+}
+
 void ok(hipError_t e) {
     if (e == hipSuccess) return;
     std::fprintf(stderr, "h11p B staging parity: %s\n", hipGetErrorString(e));
     std::exit(1);
+}
+
+template<bool S>
+bool iq3_parity() {
+    constexpr int blocks = 256, size = S ? 110 : 98;
+    std::vector<uint8_t> blob(blocks * size);
+    std::vector<uint4> out(blocks * 8);
+    uint32_t x = 419u;
+    for (auto& b : blob) { x = x * 1664525u + 1013904223u; b = x >> 24; }
+    uint8_t* d_in = nullptr;
+    uint4* d_out = nullptr;
+    ok(hipMalloc(reinterpret_cast<void**>(&d_in), blob.size()));
+    ok(hipMalloc(reinterpret_cast<void**>(&d_out), out.size() * sizeof(uint4)));
+    ok(hipMemcpy(d_in, blob.data(), blob.size(), hipMemcpyHostToDevice));
+    ok(hipMemset(d_out, 0xa5, out.size() * sizeof(uint4)));
+    check_iq3<S><<<blocks * 8 / 256, 256>>>(d_in, d_out);
+    ok(hipGetLastError());
+    ok(hipMemcpy(out.data(), d_out, out.size() * sizeof(uint4), hipMemcpyDeviceToHost));
+    ok(hipFree(d_out));
+    ok(hipFree(d_in));
+    for (int t = 0; t < blocks * 8; ++t) {
+        uint32_t ref[5]{};
+        strata::prefill::h11p_iq3_wide_unit<S>(blob.data() + (t / 8) * size, t % 8, ref);
+        const auto v = out[t];
+        if (v.x != ref[0] || v.y != ref[1] || v.z != ref[2] || v.w != ref[3]) {
+            std::fprintf(stderr, "h11p IQ3 wide mismatch: block size %d, unit %d\n", size, t);
+            return false;
+        }
+    }
+    return true;
 }
 }
 
@@ -57,6 +98,8 @@ int main() {
     if (hipGetDeviceCount(&ndev) != hipSuccess || ndev == 0 ||
         hipGetDeviceProperties(&prop, 0) != hipSuccess || prop.warpSize != 32 ||
         !strata::kernels::gfx_arch_is(prop.gcnArchName, "gfx1101")) return 77;
+    if (!iq3_parity<false>() || !iq3_parity<true>()) return 1;
+    std::puts("4096 exact gfx1101 IQ3_XXS/S raw units passed");
     std::vector<uint4> input(kRows * 2048 / 8), output(kCases * kPitch);
     uint32_t x = 839u;
     auto next = [&]() { x = x * 1664525u + 1013904223u; return x; };

@@ -4672,7 +4672,6 @@ def pre26_metal_defaults(env: dict, cfg: dict, *, platform_name: str | None = No
 _RX7800XT_LINUX_OPT_DEFAULTS = (
     ("HIP_FORCE_DEV_KERNARG", "1"),
     ("HSA_NO_SCRATCH_RECLAIM", "1"),
-    ("STRATA_HIP_SAFE_CAP_MIB", "15872"),
     ("STRATA_HIP_GRAPH", "1"),
     ("STRATA_HIP_VMM", "0"),
     ("STRATA_HC_Q8", "0"),
@@ -4705,6 +4704,9 @@ _RX7800XT_LINUX_OPT_DEFAULTS = (
     ("STRATA_GDN_VGPR_VERIFY", "0"),
 )
 
+_RX7800XT_DISPLAY_CAP_MIB = 15360
+_HIP_CAP_KEYS = ("STRATA_VRAM_CAP_MIB", "STRATA_HIP_SAFE_CAP_MIB", "STRATA_SAFE_HIP_CAP_MIB")
+
 _HIPBLASLT_OFF_WORDS = ("off", "0", "no", "false", "none", "disable", "disabled")
 
 
@@ -4729,6 +4731,17 @@ def _apply_rx7800xt_linux_opt_env(env: dict, cfg: dict) -> None:
     env.pop("HSA_OVERRIDE_GFX_VERSION", None)
     if env.get("STRATA_RX7800XT_AUTO_OPT") == "0" or env.get("STRATA_DEFAULTS") == "026":
         return
+    # The tighter explicit cap wins: different engines read different aliases.
+    # Without an explicit cap, headless has not been established.
+    caps = []
+    for key in _HIP_CAP_KEYS:
+        raw = str(env.get(key, "")).strip().lstrip("0")
+        if re.fullmatch(r"[0-9]{1,7}", raw):
+            value = int(raw)
+            if 0 < value <= 1048576:
+                caps.append(value)
+    cap = str(min(caps, default=_RX7800XT_DISPLAY_CAP_MIB))
+    env["STRATA_VRAM_CAP_MIB"] = env["STRATA_HIP_SAFE_CAP_MIB"] = cap
     for k, v in _RX7800XT_LINUX_OPT_DEFAULTS:
         env.setdefault(k, v)
     table_mode = str(env.get("STRATA_HIPBLASLT_TABLE") or "").strip().lower()

@@ -175,6 +175,12 @@ struct Q6KTraits {
         return r;
     }
     __device__ static W load(const Block* __restrict__ w, int iqs) { return load_nt<false>(w, iqs); }
+    // Both layouts consume W's already centered signed-byte operands.
+    __device__ static float dot(const W& r, const int* u, const float* d8) {
+        const float sumf = d8[0] * (mmvq_dp4a(r.vi0, u[0], 0) * r.sc0) +
+                           d8[1] * (mmvq_dp4a(r.vi1, u[1], 0) * r.sc1);
+        return r.d * sumf;
+    }
     __device__ static float apply(const W& r, const Q81Block* __restrict__ x, int iqs) {
         int u[2];
         float d8[2];
@@ -183,9 +189,7 @@ struct Q6KTraits {
             u[i] = reinterpret_cast<const int*>(x[r.bq8_offset + 2 * i].qs)[iqs & 7];
             d8[i] = __low2float(x[r.bq8_offset + 2 * i].ds);
         }
-        const float sumf = d8[0] * (mmvq_dp4a(r.vi0, u[0], 0) * r.sc0) +
-                           d8[1] * (mmvq_dp4a(r.vi1, u[1], 0) * r.sc1);
-        return r.d * sumf;
+        return dot(r, u, d8);
     }
 };
 struct IQ4XSTraits {

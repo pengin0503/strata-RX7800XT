@@ -38,7 +38,10 @@ class TestQwen435BSwiftGgufR27R28(unittest.TestCase):
         self.assertIn("const uint64_t xq64 = ld64u(reinterpret_cast<const uint8_t*>(xb8->qs) + l0);", mmvq)
         router = (ROOT / "engine/src/kernels/cuda/router_top10.cu").read_text()
         self.assertIn("mx = warp_max_f(mx);", router)
-        self.assertGreaterEqual(router.count("__builtin_amdgcn_readlane(__float_as_int(my_w), i)"), 2)
+        self.assertIn("__builtin_amdgcn_readlane(__float_as_int(my_w), i)", router)
+        wave = router.split("router_top10_w32_256_kernel(", 1)[1].split("\n}", 1)[0]
+        self.assertIn("s += __int_as_float(__builtin_amdgcn_readlane(__float_as_int(my_score), i));", wave)
+        self.assertIn("my_weight = (double) my_score;", wave)
 
     def test_r28_gdn_readlane_and_verify_gdn_optimizations(self):
         gdn_base = (ROOT / "engine/src/prefill/kernels_gdn_base.cuh").read_text()

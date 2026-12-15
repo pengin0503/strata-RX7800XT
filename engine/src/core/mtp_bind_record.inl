@@ -546,8 +546,21 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
         const int64_t nv = sub ? n_dvocab_ : n_vocab_;
 #if defined(STRATA_USE_HIP)
         if (dhead_q4_packed_ && !coupled_rec_ && !top2_env() && mtp_q4_fused_argmax_on()) {
-            strata::kernels::mtp_q4_packed::project_argmax_prob(
-                dhead_, xq_, (int) nv, T, sub ? dvocab_ : nullptr, arg_scratch_, out_ids_, probs_, cs);
+            const char* order_flag = std::getenv("STRATA_MTP_Q4_ORDERED");
+            const bool ordered = mtp_q4_packed::ordered_eligible(order_flag, (int) nv, T);
+            if (ordered) {
+                mtp_q4_packed::project_ordered_argmax_prob(dhead_, xq_, (int) nv, dvocab_,
+                                                           head_logits_, out_ids_, probs_, cs);
+            } else {
+                mtp_q4_packed::project_argmax_prob(dhead_, xq_, (int) nv, T, sub ? dvocab_ : nullptr,
+                                                  arg_scratch_, out_ids_, probs_, cs);
+            }
+            if (order_flag && (ordered || std::strcmp(order_flag, "0") == 0)) {
+                // Selection at enqueue/capture, not evidence of completed drafts.
+                static const int marker = std::fprintf(stderr, "strata mtp: packed Wave32 %s projection rows=%d\n",
+                                                        ordered ? "ordered" : "fused", (int) nv);
+                (void) marker;
+            }
             g_mp.stamp(14, cs);
             g_mp.stamp(15, cs);
             return true;

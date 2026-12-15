@@ -33,11 +33,24 @@ export function safeReadJson(path, fallback = {}) {
   }
 }
 
+const RX7800XT_DISPLAY_CAP_MIB = 15360;
+const CAP_KEYS = ['STRATA_VRAM_CAP_MIB', 'STRATA_HIP_SAFE_CAP_MIB', 'STRATA_SAFE_HIP_CAP_MIB'];
+
+/** Respect explicit caps, including the launcher's verified headless pair. Defaults alone cannot prove headless. */
+export function linuxRocmCapEnv(env, useDisplayDefault) {
+  const valid = CAP_KEYS.map(key => String(env[key] ?? '').trim())
+    .filter(value => /^[0-9]+$/.test(value))
+    .map(Number).filter(value => value > 0 && value <= 1048576);
+  if (!valid.length && !useDisplayDefault) return {};
+  const cap = String(valid.length ? Math.min(...valid) : RX7800XT_DISPLAY_CAP_MIB);
+  return { STRATA_VRAM_CAP_MIB: cap, STRATA_HIP_SAFE_CAP_MIB: cap };
+}
+
 /** Verified RX 7800 XT (gfx1101) Linux ROCm 10.2 optimization defaults (applied only when unset). */
 export const LINUX_ROCM_RX7800XT_DEFAULTS = Object.freeze({
   HIP_FORCE_DEV_KERNARG: '1',
   HSA_NO_SCRATCH_RECLAIM: '1',
-  STRATA_HIP_SAFE_CAP_MIB: '15872',
+  ...linuxRocmCapEnv({}, true),
   STRATA_HIP_GRAPH: '1',
   STRATA_HIP_VMM: '0',
   STRATA_HC_Q8: '0',
@@ -71,15 +84,18 @@ export const LINUX_ROCM_RX7800XT_DEFAULTS = Object.freeze({
 });
 
 /** Propagate ROCm/HIP and optional CUDA library/binary paths plus verified RX 7800 XT ROCm defaults on Linux launches without clobbering user env. */
-export function linuxRocmEnv(baseEnv) {
+export function linuxRocmEnv(baseEnv, { backend = null } = {}) {
   if (process.platform !== 'linux' || !baseEnv || typeof baseEnv !== 'object') return baseEnv;
   const next = { ...baseEnv };
   delete next.GPU_MAX_HW_QUEUES;
   delete next.HSA_OVERRIDE_GFX_VERSION;
   if (baseEnv.STRATA_RX7800XT_AUTO_OPT !== '0') {
     for (const [key, value] of Object.entries(LINUX_ROCM_RX7800XT_DEFAULTS)) {
-      if (next[key] === undefined) next[key] = value;
+      if (!CAP_KEYS.includes(key) && next[key] === undefined) next[key] = value;
     }
+    // Generic control processes may later launch CUDA or CPU. Only a known
+    // HIP server gets the implicit cap here; Terminal also checks its backend.
+    Object.assign(next, linuxRocmCapEnv(baseEnv, backend === 'hip'));
     const optinFile = typeof baseEnv.STRATA_RX7800XT_OPTIN_FILE === 'string' && baseEnv.STRATA_RX7800XT_OPTIN_FILE.trim()
       ? baseEnv.STRATA_RX7800XT_OPTIN_FILE.trim()
       : undefined;

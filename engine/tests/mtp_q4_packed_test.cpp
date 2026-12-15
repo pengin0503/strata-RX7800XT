@@ -2,6 +2,7 @@
 #include <array>
 #include <cstdio>
 #include <random>
+#include <vector>
 
 namespace p = strata::kernels::mtp_q4_packed;
 #define CHECK(expr) do { if (!(expr)) { std::fprintf(stderr, "failed at line %d: %s\n", __LINE__, #expr); return 1; } } while (0)
@@ -17,6 +18,35 @@ int main() {
     CHECK(!p::eligible("1", "gfx1101", 32, 2048, 1, 0));
     CHECK(p::eligible("1", "gfx1101", 32, 2048, 1, 1152));
     CHECK(p::row_bytes * 95324 == 109813248);
+    CHECK(!p::ordered_eligible(nullptr, 95324, 1));
+    CHECK(!p::ordered_eligible("10", 95324, 1));
+    CHECK(!p::ordered_eligible("1", 95324, 2));
+    CHECK(!p::ordered_eligible("1", 511, 1));
+    CHECK(!p::ordered_eligible("1", INT32_MAX, 1));
+    CHECK(p::ordered_eligible("1", 95324, 1));
+    // Each projection tile must cover exactly its rows. Each reduction
+    // thread must visit the same row sequence as the old persistent wave.
+    for (int n : {512, 513, 543, 544, 545, 8193, 95324, 131071}) {
+        CHECK(p::ordered_eligible("1", n, 1));
+        std::vector<int> seen(n);
+        for (unsigned block = 0; block < p::ordered_blocks(n); ++block) {
+            for (int wave = 0; wave < p::tile_waves; ++wave) {
+                const int first = (block * p::tile_waves + wave) * p::tile_rows;
+                for (int j = 0; j < p::tile_rows && first + j < n; ++j) ++seen[first + j];
+            }
+        }
+        for (int i : seen) CHECK(i == 1);
+        const int nb = std::min(64, (n + 7) / 8);
+        for (int b = 0; b < nb; ++b) for (int w = 0; w < 8; ++w) {
+            int old_row = b * 8 + w;
+            for (int r = p::ordered_chain_width * b + w; r < n; r += p::ordered_chains) {
+                CHECK(r == old_row);
+                old_row += 8 * nb;
+            }
+            CHECK(old_row >= n);
+        }
+    }
+
     // Bound every temporary native gather by the smaller, final allocation.
     for (int n : {2, 3, 7, 4096, 95324}) for (int stride : {1088, 1152, 1680, 2176}) {
         const auto chunk = p::gather_rows_per_chunk(n, stride);

@@ -31,7 +31,8 @@ RX7800XT_GPU = {
 
 EXPECTED_CHILD_ENV_DEFAULTS = {
     "STRATA_HIPBLASLT_TABLE": "on",
-    "STRATA_HIP_SAFE_CAP_MIB": "15872",
+    "STRATA_HIP_SAFE_CAP_MIB": "15360",
+    "STRATA_VRAM_CAP_MIB": "15360",
     "STRATA_HIP_GRAPH": "1",
     "STRATA_HC_Q8": "0",
     "STRATA_KV_FP8": "0",
@@ -141,6 +142,23 @@ class TestServerChildEnvRx7800Xt(unittest.TestCase):
         self.assertEqual(env["STRATA_HIPBLASLT_TABLE"], "off")
         self.assertEqual(env["STRATA_Q4_PF_I8"], "0")
         self.assertEqual(env["STRATA_RDNA3_WMMA_SWIZZLE"], "0")
+
+    def test_child_caps_follow_display_default_and_conservative_conflict_resolution(self) -> None:
+        for inherited, model_env, expected in (
+            ({}, {}, "15360"),
+            ({"STRATA_VRAM_CAP_MIB": "15872", "STRATA_HIP_SAFE_CAP_MIB": "15872"}, {}, "15872"),
+            ({"STRATA_VRAM_CAP_MIB": "15872"}, {}, "15872"),
+            ({}, {"STRATA_HIP_SAFE_CAP_MIB": "15872"}, "15872"),
+            ({"STRATA_SAFE_HIP_CAP_MIB": "14848"}, {}, "14848"),
+            ({"STRATA_VRAM_CAP_MIB": "15360"}, {"STRATA_HIP_SAFE_CAP_MIB": "15872"}, "15360"),
+            ({"STRATA_HIP_SAFE_CAP_MIB": "15360"}, {"STRATA_VRAM_CAP_MIB": "15872"}, "15360"),
+            ({"STRATA_HIP_SAFE_CAP_MIB": "NaN", "STRATA_VRAM_CAP_MIB": "9e5"}, {}, "15360"),
+            ({"STRATA_HIP_SAFE_CAP_MIB": "0", "STRATA_VRAM_CAP_MIB": "15872"}, {}, "15872"),
+        ):
+            with self.subTest(inherited=inherited, model_env=model_env):
+                env = self._run_child_env(base_os_env={"PATH": "/usr/bin", **inherited}, cfg_env=model_env)
+                self.assertEqual(env.get("STRATA_VRAM_CAP_MIB"), expected)
+                self.assertEqual(env.get("STRATA_HIP_SAFE_CAP_MIB"), expected)
 
     def test_respects_auto_opt_disabled_in_env_and_cfg(self) -> None:
         env_from_os = self._run_child_env(

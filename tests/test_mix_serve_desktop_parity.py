@@ -22,22 +22,14 @@ from mix_serve_adapter import (  # noqa: E402
 
 JS_BRIDGE = REPO_ROOT / "app" / "host" / "src" / "lib" / "mixServeDesktopBridge.mjs"
 JS_TEST = REPO_ROOT / "app" / "host" / "tests" / "mix-serve-desktop-bridge.test.mjs"
-TSX_RING = REPO_ROOT / "app" / "host" / "src" / "components" / "rx7800xt" / "Rx7800XtContextRing.tsx"
-TSX_BAR = REPO_ROOT / "app" / "host" / "src" / "components" / "rx7800xt" / "Rx7800XtMixDesktopBar.tsx"
-TSX_THINK = REPO_ROOT / "app" / "host" / "src" / "components" / "rx7800xt" / "Rx7800XtThinkingPanel.tsx"
-TSX_NATIVE_MODELS = REPO_ROOT / "app" / "host" / "src" / "components" / "NativeModels.tsx"
-TSX_CHAT_PICKER = REPO_ROOT / "app" / "host" / "src" / "components" / "ChatModelPicker.tsx"
-TSX_REASONING = REPO_ROOT / "app" / "host" / "src" / "components" / "ReasoningBlock.tsx"
+COMPONENTS = REPO_ROOT / "app" / "host" / "src" / "components"
 TS_STORE = REPO_ROOT / "app" / "host" / "src" / "lib" / "store.ts"
 
 
 class MixServeDesktopParityTests(unittest.TestCase):
-    def test_desktop_files_exist_and_keep_invariants(self) -> None:
+    def test_desktop_bridge_keeps_resource_invariants(self) -> None:
         self.assertTrue(JS_BRIDGE.is_file())
         self.assertTrue(JS_TEST.is_file())
-        self.assertTrue(TSX_RING.is_file())
-        self.assertTrue(TSX_BAR.is_file())
-        self.assertTrue(TSX_THINK.is_file())
 
         bridge_src = JS_BRIDGE.read_text(encoding="utf-8")
         for cap in OS_VRAM_CAPS_MIB.values():
@@ -52,43 +44,31 @@ class MixServeDesktopParityTests(unittest.TestCase):
         self.assertIn("saveLastLoadedModel", bridge_src)
         self.assertIn("loadDesktopMixUiPrefs", bridge_src)
 
-        ring_src = TSX_RING.read_text(encoding="utf-8")
-        self.assertIn("Rx7800XtMixBarToggleButton", ring_src)
-        self.assertIn("Rx7800XtMixDesktopBar", ring_src)
-        self.assertIn("strata:rx7800xt-reload-model", ring_src)
+    def test_desktop_settings_model_loading_and_reasoning_wiring(self) -> None:
+        # Former floating MIX controls were retired. Keep the behavioral
+        # boundaries covered at the supported settings, picker and composer.
+        settings = (COMPONENTS / "NativeSettings.tsx").read_text(encoding="utf-8")
+        self.assertIn("setSwitches(input.speedSwitches ?? [])", settings)
+        self.assertIn("Object.entries(sw.env)", settings)
+        self.assertIn("else delete env[name]", settings)
+        self.assertIn("api.patch<", settings)
+        self.assertIn("/api/native/models/${encodeURIComponent(targetModel)}/settings", settings)
 
-        bar_src = TSX_BAR.read_text(encoding="utf-8")
-        self.assertIn("Rx7800XtMixBarToggleButton", bar_src)
-        self.assertIn('type="range"', bar_src)
-        self.assertIn("常時表示", bar_src)
+        native_models = (COMPONENTS / "NativeModels.tsx").read_text(encoding="utf-8")
+        self.assertIn("saveLastLoadedModel({", native_models)
+        self.assertIn("loadLastLoadedModel(", native_models)
+        self.assertRegex(native_models, r"nativeAction<NativeJob>\('operations', \{ kind: 'load'")
 
-        think_src = TSX_THINK.read_text(encoding="utf-8")
-        self.assertIn("Rx7800XtThinkingPanel", think_src)
-        self.assertIn("次の回答の思考上限を延長", think_src)
-        self.assertIn("onClick={() => onExtendThinking(nextBudget)}", think_src)
+        chat_picker = (COMPONENTS / "ChatModelPicker.tsx").read_text(encoding="utf-8")
+        self.assertIn("saveLastLoadedModel(model)", chat_picker)
+        self.assertIn("loadVariant(", chat_picker)
 
-        self.assertTrue(TSX_NATIVE_MODELS.is_file())
-        native_models_src = TSX_NATIVE_MODELS.read_text(encoding="utf-8")
-        self.assertIn("saveLastLoadedModel", native_models_src)
-        self.assertIn("saveLastLoadedModel({", native_models_src)
-
-        self.assertTrue(TSX_CHAT_PICKER.is_file())
-        chat_picker_src = TSX_CHAT_PICKER.read_text(encoding="utf-8")
-        self.assertIn("saveLastLoadedModel(model)", chat_picker_src)
-
-        self.assertTrue(TSX_REASONING.is_file())
-        reasoning_src = TSX_REASONING.read_text(encoding="utf-8")
-        self.assertIn("<Rx7800XtThinkingPanel", reasoning_src)
-        self.assertIn("extendActiveSessionThinkingBudget", reasoning_src)
-        self.assertIn("prefillTokS={", reasoning_src)
-        self.assertIn("decodeTokS={", reasoning_src)
-
-        self.assertTrue(TS_STORE.is_file())
-        store_src = TS_STORE.read_text(encoding="utf-8")
-        self.assertIn("strata:rx7800xt-mix-config", store_src)
-        self.assertIn("strata:rx7800xt-reload-model", store_src)
-        self.assertIn("nativeAction('operations'", store_src)
-        self.assertIn("loadVariant(", store_src)
+        composer = (COMPONENTS / "ComposerControls.tsx").read_text(encoding="utf-8")
+        self.assertIn("isQwen4Active ? qwen4Efforts", composer)
+        self.assertIn("disabled={effort === 'Off'}", composer)
+        self.assertIn("setChatPreferences(session?.id, { thinkingBudget: value })", composer)
+        store = TS_STORE.read_text(encoding="utf-8")
+        self.assertIn("thinkingBudget: latestPrefs?.thinkingBudget ?? 0", store)
 
     def test_python_and_js_256k_budget_agree(self) -> None:
         py_display_192k = compute_safe_prefill_chunk(

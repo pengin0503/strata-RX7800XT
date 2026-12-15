@@ -90,3 +90,73 @@ eliminate it on a first uncached piece.
   chunk/ring/residency identical. Require a reached candidate marker,
   short JA/code controls, paired prefill and TTFT, output/logit parity
   and the original quality, resource and no-spill gates.
+
+## Optional IQ3 payload reader (2026-12-16)
+
+The [Swift session-2 measurement](../RX7800XT_MEASURED_LEDGER.md) puts
+511 ms of the 1,996 ms fresh-8K GPU timeline in MoE (2,123.1 ms wall,
+3,858.49 tok/s). This does **not** mean that 511 ms was spent reading
+IQ3 weights. The next experiment isolates one source of instructions in
+the measured stack, without changing the B-stage schedule.
+
+With the short-B path above active, `STRATA_PF_H11P_IQ3_WIDE=1` selects a
+different weight reader for IQ3_XXS (18) and IQ3_S (21), per product.
+Default off. AMD Clang is told the payload has only two-byte alignment,
+even for the 64-bit and 32-bit non-temporal loads. Each 32-value unit
+still reads exactly eight bytes of indices and four bytes of signs.
+The final IQ3_XXS sign word ends at byte 98, not in the next GGUF block.
+Nothing is repacked, and scale, high bits, LDS layout, arithmetic,
+barriers, output type and routing are unchanged. This removes the
+alignment branches and reassembly; the number of bytes required is **not**
+lower. Misaligned accesses may still split on the device.
+
+Static evidence: q4_lite Release HIP object, ROCm 10.2 AMD Clang 24,
+gfx1101 Wave32, comparing the original short-B and wide specializations
+in the same image. Counts are instructions in the binary, not profiler
+events. All four have 56 WMMA sites, zero private scratch and zero
+register spills in both arms. LDS is 39,428 bytes/CTA for IQ3_XXS and
+41,476 for IQ3_S.
+
+| Format / product | NT load sites | Branch sites | VGPRs | Code bytes |
+|---|---:|---:|---:|---:|
+| IQ3_XXS gate/up | 15 → 6 | 68 → 56 | 253 → 253 | 17,264 → 16,812 |
+| IQ3_XXS down | 15 → 6 | 65 → 53 | 247 → 247 | 8,264 → 7,772 |
+| IQ3_S gate/up | 15 → 6 | 69 → 57 | 253 → 253 | 17,524 → 17,072 |
+| IQ3_S down | 15 → 6 | 66 → 54 | 247 → 247 | 8,528 → 8,044 |
+
+The existing host test also checks 32,896 units using a byte-wise
+reference at all eight legal block offsets modulo 16, including allocation
+tails. The HIP parity executable adds 4,096 device-unit comparisons on
+gfx1101. It skips without a card. For an actual product check:
+
+```bash
+set -euo pipefail
+bench=build-hip/hip_prefill_fused_iq
+for format in IQ3_XXS IQ3_S; do
+  for shift in 0 2 6 14; do
+    for mode in 0 1; do
+      log="wide-$format-$shift-$mode.log"
+      env STRATA_PF_FUSED=1 STRATA_PF_F16=2 STRATA_PF_DM16=0 STRATA_PF_P1A=0 \
+          STRATA_PF_MOE_FUSED_DEQUANT=1 STRATA_PF_H11P_B_SHORT=1 S20_NOMMQ=1 \
+          STRATA_PF_H11P_IQ3_WIDE="$mode" "$bench" --no-ref --blob-shift="$shift" \
+          --chunks=4095,4096,8192 --only="$format / $format" >"$log" 2>&1
+      grep 'fused output bits hash' "$log" >"$log.hash"
+      test "$(wc -l <"$log.hash")" -eq 3
+    done
+    a="wide-$format-$shift-0.log"; b="wide-$format-$shift-1.log"
+    if grep -Fq 'h11p IQ3 wide' "$a"; then exit 1; fi
+    type=18; if [[ $format == IQ3_S ]]; then type=21; fi
+    grep -F "h11p IQ3 wide (32768 routed rows, gate/up $type, down $type)" "$b"
+    diff "$a.hash" "$b.hash"
+  done
+done
+```
+
+The marker records dispatch after launch checks, not successful
+completion or elapsed time. It logs each newly reached product once;
+`-1` denotes an ineligible product when formats differ. At top-8, the
+minimum is 4,096 actually processed tokens in a chunk. Use fresh processes,
+matching uncached 8K and 32K prompts and the existing quality and no-spill
+gates above. Keep `STRATA_PF_H11P_B_SHORT=1` on both sides and vary only
+`STRATA_PF_H11P_IQ3_WIDE`. This experiment has no physical throughput or
+output-parity result yet.

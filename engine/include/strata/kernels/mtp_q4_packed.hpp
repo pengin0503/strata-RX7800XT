@@ -40,4 +40,29 @@ inline void pack_row(const uint8_t* src, uint8_t* dst) {
 // Packed subset only; must not be passed native ggml weights or a target head.
 void project(const uint8_t* packed, const void* xq, float* y, int rows, int cols, void* stream);
 
+// Preserve the fused head's 64 x 8 online-softmax chains exactly; only
+// projection work is repartitioned. Short grids need a different stride.
+constexpr int ordered_chain_width = 8;
+constexpr int ordered_chains = 64 * ordered_chain_width;
+constexpr int tile_rows = 8;
+constexpr int tile_waves = 4;
+constexpr unsigned ordered_blocks(int rows) {
+    constexpr unsigned span = tile_rows * tile_waves;
+    return (static_cast<unsigned>(rows) + span - 1u) / span;
+}
+constexpr bool ordered_shape(int rows, int cols) {
+    return cols == 1 && rows >= ordered_chains && rows <= INT32_MAX - ordered_chains;
+}
+inline bool ordered_eligible(const char* flag, int rows, int cols) {
+    return flag && std::strcmp(flag, "1") == 0 && ordered_shape(rows, cols);
+}
+
+void project_argmax_prob(const uint8_t* packed, const void* xq, int rows, int cols,
+                         const int32_t* dvocab, void* scratch, int32_t* out_ids,
+                         float* out_probs, void* stream);
+// Single column; logits must hold rows floats disjoint from inputs/outputs.
+void project_ordered_argmax_prob(const uint8_t* packed, const void* xq, int rows,
+                                 const int32_t* dvocab, float* logits, int32_t* out_ids,
+                                 float* out_probs, void* stream);
+
 }  // namespace strata::kernels::mtp_q4_packed

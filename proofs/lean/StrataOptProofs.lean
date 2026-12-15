@@ -12,7 +12,9 @@
      Therefore the `2^-14` renorm floor NEVER triggers on any finite row, and the full
      256-element softmax denominator `tot` cancels algebraically in renormalization:
        `(e_i / tot) / (sum_topk / tot) = e_i / sum_topk`.
-     This justifies eliminating 248/256 FP64 `exp()` calls on RDNA3 (1/16-rate FP64).
+     This algebra motivates the opt-in STRATA_HIP_ROUTER_LOGIT_FIRST=1 experiment.
+     It does not prove equivalence after FP32 rounding: probability ties at rank k
+     and the final weights can differ from the default full-softmax router.
 
   2. Expert Group Chunk Partition Coverage (`native_gu_lds` low-VGPR `cn=1/2` split):
      Splitting `[e0, e1)` into chunks of `min(4, e1 - c0)` visits every entry with

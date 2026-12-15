@@ -41,3 +41,51 @@ Q4 draft choices can differ from Q6_K. Check actual acceptance, final tokens,
 KLD (≤0.006), Needle 3/3, repeatability, 15360 MiB display cap, zero unintended
 spill and JA/Code throughput before adoption. Do not infer any speedup or
 quality result from the kernel test.
+
+## T=3 ordered packed draft head (2026-12-16, experimental)
+
+This is **not** a smaller draft vocabulary or a wider speculative window.
+The [measured ledger](../RX7800XT_MEASURED_LEDGER.md) reports that the
+95K → 48K screen reduced committed tokens per round from 2.42 to 1.66,
+and fixed widths 4–6 regressed on the tested prompts. Keep the Swift-matched
+drafter, 95,324 IDs, T=3 and all verifier/rollback decisions unchanged.
+The earlier packed-head screen reduced MTP time from 1.679 to 1.395 ms;
+it does not establish that the latest 156.06 tok/s stack ran a packed head.
+
+On an eligible single-column greedy packed-head call, the fused projection
+uses 64 blocks × 8 waves. Each wave traverses 186–187 rows before publishing
+its online softmax partial. The optional ordered path instead projects
+2,979 blocks × 4 waves × at most 8 rows. A second kernel assigns one thread
+to each of the original 512 row sequences. It preserves their 512-row stride,
+the eight-way then 32-way butterfly order, tie-breaking by subset index, and
+the final vocabulary map. No row is screened. Both paths launch twice.
+The trade-off is more fetches of the same 2,304-byte Q8_1 activation and
+762,592 logical bytes of logit writes and reads per step; the existing
+`head_logits_` allocation is reused. The ordered reduction is one workgroup
+and may itself limit throughput. Neither grid size nor static register counts
+are physical speedups.
+
+Repeat the HIP test above with `STRATA_MTP_Q4_PACKED_NT=0` and `=1`.
+In addition to the original logit checks, it compares graph-replayed token
+IDs and FP32 probabilities bitwise with the fused path at 512, 513 and
+95,324 rows. An all-zero replay forces a full tie without rebuilding the
+graph. Missing hardware (77) does not satisfy the gate.
+
+For full-model A/B, keep `--mtp-q4 head --spec 3`,
+`STRATA_MTP_Q4_PACKED=1` and `STRATA_MTP_Q4_FUSED_ARGMAX=1` in both arms.
+Start a fresh process for each arm. Set `STRATA_MTP_Q4_ORDERED=0` in A,
+`=1` in B. Require exactly the matching selection line in stderr:
+
+```text
+strata mtp: packed Wave32 fused projection rows=95324
+strata mtp: packed Wave32 ordered projection rows=95324
+```
+
+These lines indicate recording/dispatch, not completed work. Require actual
+neural proposals, identical acceptance/round counts and output IDs, and the
+quality/resource gates above. Alternate at least three pairs on short JA,
+code, and 32K + sustained continuation, with graph replay on/off separately.
+Measure untraced overall committed throughput and profile draft-head plus
+reduction time separately. Recheck against a non-requantized draft head
+before considering adoption. Missing/unsupported flags, coupled sampling,
+Top-2, slot batches and short grids keep their prior paths.

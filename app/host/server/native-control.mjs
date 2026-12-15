@@ -451,7 +451,7 @@ export function createNativeControl({ directory, requests = () => [], changed = 
       });
       startWait = res.startWait; retried = res.retried; adopted = res.adopted; parallelNote = res.parallelNote;
     } else {
-      proc=spawnProcess(py,[join(repo(),'serve/server.py'),'--engine','strata','--config',configPath,'--port',String(cfg.port),'--host','127.0.0.1'],{cwd:repo(),detached:process.platform!=='win32',stdio:['ignore','pipe','pipe'],env:linuxRocmEnv(sourceServerEnvironment())});
+      proc=spawnProcess(py,[join(repo(),'serve/server.py'),'--engine','strata','--config',configPath,'--port',String(cfg.port),'--host','127.0.0.1'],{cwd:repo(),detached:process.platform!=='win32',stdio:['ignore','pipe','pipe'],env:linuxRocmEnv(sourceServerEnvironment(), { backend: cfg.backend })});
       instances.set(id, instance); processes.set(id, proc); if (!defaultId || !args.multiple || wasDefault) defaultId = id;
       for (const stream of [proc.stdout, proc.stderr]) attachStreamLines(stream, lines => { lines.forEach(line => append(id, key ? line.replaceAll(key, '[redacted]') : line)); job.summary = lines.at(-1) ?? job.summary; emit(); });
       proc.on('error', error => { if (processes.get(id) === proc) processes.delete(id); instance.status = 'error'; instance.error = error.message; emit(); });

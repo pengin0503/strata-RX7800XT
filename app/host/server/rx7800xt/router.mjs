@@ -57,7 +57,7 @@ import {
   normalizeOptinFlagsWithDefaults,
   createOptinAbRunner,
 } from './optin-control.mjs';
-import { LINUX_ROCM_RX7800XT_DEFAULTS } from '../native-control-spawn.mjs';
+import { LINUX_ROCM_RX7800XT_DEFAULTS, linuxRocmCapEnv } from '../native-control-spawn.mjs';
 
 const LOOPBACK_ADDRS = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1', 'localhost']);
 const DEFAULT_JPY_PER_KWH = 31;
@@ -1283,6 +1283,7 @@ export function createRx7800xtRouter({
         for (const [key, value] of Object.entries(LINUX_ROCM_RX7800XT_DEFAULTS)) {
           effectiveEnv[key] = env?.[key] !== undefined ? env[key] : value;
         }
+        Object.assign(effectiveEnv, linuxRocmCapEnv(env ?? {}, true));
         for (const [key, value] of Object.entries(savedFlags)) {
           if (env?.[key] === undefined) effectiveEnv[key] = value;
         }

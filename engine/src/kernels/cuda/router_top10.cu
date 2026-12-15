@@ -54,6 +54,7 @@ struct RouterEnvConfig {
     int dec_k1 = 0;
     int dec_k2 = 0;
     bool hip_router_old = false;
+    bool hip_logit_first = false;
 };
 
 RouterEnvConfig load_router_env_config() noexcept {
@@ -66,6 +67,8 @@ RouterEnvConfig load_router_env_config() noexcept {
     if (const char* v_k1 = std::getenv("STRATA_MOE_DECOUPLED_K1")) cfg.dec_k1 = static_cast<int>(std::strtol(v_k1, nullptr, 10));
     if (const char* v_k2 = std::getenv("STRATA_MOE_DECOUPLED_K2")) cfg.dec_k2 = static_cast<int>(std::strtol(v_k2, nullptr, 10));
     cfg.hip_router_old = (std::getenv("STRATA_HIP_ROUTER_OLD") != nullptr);
+    if (const char* v = std::getenv("STRATA_HIP_ROUTER_LOGIT_FIRST"))
+        cfg.hip_logit_first = std::strcmp(v, "1") == 0;
     uint32_t expected = 0u;
     if (s_state.compare_exchange_strong(expected, 1u, std::memory_order_acq_rel)) {
         s_cfg = cfg;
@@ -252,13 +255,23 @@ router_top10_kernel(const float* __restrict__ logits, int n_tokens, int n_expert
 }
 
 #if defined(__HIPCC__)
-// 1-wave (32-thread) register-only Top-K-first router for n_expert <= 256 on Wave32 (gfx1101).
-// Formally verified in proofs/lean/StrataOptProofs.lean (`router_renorm_floor_never_triggers`,
-// `router_denom_cancellation`): for any row with at least one finite logit (n_expert <= 256),
-// 1.0 <= tot <= 256.0 and sum_topk >= 1.0, so sum_topk / tot >= 2^-8 >> 2^-14 (kRouterRenormFloor).
-// Thus the full-row softmax denominator `tot` cancels algebraically during top-k renormalization,
-// eliminating 248/256 slow (1/16-rate on RDNA3) FP64 exp() calls and 24 VGPRs/lane.
-template <bool VEC4>
+// 1-wave register router for 65..256 experts. Only the opt-in variant
+// cancels the denominator: StrataOptProofs.lean proves an exact identity,
+// not across the reference's two FP32 roundings. Ranking logits directly can
+// break probability ties differently; even unchanged IDs can get different weights.
+__device__ __forceinline__ double router_read_f64(double x, int i) {
+    const long long bits = __double_as_longlong(x);
+#if STRATA_ROUTER_DPP_W32
+    const uint32_t lo = (uint32_t) __builtin_amdgcn_readlane((int) (bits & 0xffffffffull), i);
+    const uint32_t hi = (uint32_t) __builtin_amdgcn_readlane((int) ((uint64_t) bits >> 32), i);
+#else
+    const uint32_t lo = __shfl_sync(kWarpFullMask, (uint32_t) (bits & 0xffffffffull), i);
+    const uint32_t hi = __shfl_sync(kWarpFullMask, (uint32_t) ((uint64_t) bits >> 32), i);
+#endif
+    return __longlong_as_double((long long) (((uint64_t) hi << 32) | lo));
+}
+
+template <bool VEC4, bool LOGIT_FIRST>
 __global__ void __launch_bounds__(32, 16)
 router_top10_w32_256_kernel(const float* __restrict__ logits, int n_tokens, int n_expert, int k,
                             int* __restrict__ ids, float* __restrict__ weights) {
@@ -327,8 +340,42 @@ router_top10_w32_256_kernel(const float* __restrict__ logits, int n_tokens, int 
         else return lane + 32 * j;
     };
 
-    // Select Top-K directly in monotonic logit space (eliminates 248/256 FP64 exp calls).
-    float my_logit = -INFINITY;
+    if constexpr (!LOGIT_FIRST) {
+        // As in router_top10_fast_kernel, certify that the tree and serial
+        // sums give the same FP32 inverse. Only borderline rows need a serial
+        // replay. For identical nonnegative exponentials summing to >= 1,
+        // the serial (255 adds) and tree (7+5 adds per path) relative
+        // errors together are < 3.1e-14 in binary64, well inside 2^-40.
+        // Padding and non-finite entries contribute exactly zero.
+        double ex[PER];
+        double part = 0.0;
+#pragma unroll
+        for (int j = 0; j < PER; ++j) {
+            ex[j] = safe_exp_shifted(lv[j], mx);
+            part += ex[j];
+        }
+        const double tot = strata::core::wave32_reduce_sum_f64(part);
+        const float lower = (float) (1.0 / (tot * (1.0 + 0x1p-40)));
+        const float upper = (float) (1.0 / (tot * (1.0 - 0x1p-40)));
+        float inv = lower;
+        if (lower != upper) {
+            double sum = 0.0;
+            constexpr int group = VEC4 ? 4 : 1;
+#pragma unroll
+            for (int base = 0; base < PER; base += group) {
+#pragma unroll 1
+                for (int src = 0; src < 32; ++src) {
+#pragma unroll
+                    for (int j = 0; j < group; ++j) sum += router_read_f64(ex[base + j], src);
+                }
+            }
+            inv = safe_inv_sum(sum);
+        }
+#pragma unroll
+        for (int j = 0; j < PER; ++j) lv[j] = (float) (ex[j] * inv);
+    }
+
+    float my_score = -INFINITY;
     int my_id = 0, nsel = 0;
     for (int i = 0; i < k; ++i) {
         float bv = -INFINITY;
@@ -348,29 +395,31 @@ router_top10_w32_256_kernel(const float* __restrict__ logits, int n_tokens, int 
         } else {
             if ((bi & 31) == lane) live &= ~(1u << (bi >> 5));
         }
-        if (lane == i) { my_logit = bv; my_id = bi; }
+        if (lane == i) { my_score = bv; my_id = bi; }
         nsel = i + 1;
     }
 
-    // Compute FP64 exp ONLY on the k selected lanes (k <= 32, typically k = 8).
-    const double my_ex = (lane < nsel) ? safe_exp_shifted(my_logit, mx) : 0.0;
+    // Sum selected scores in rank order to match the portable kernel.
     double s = 0.0;
-    for (int i = 0; i < nsel; ++i) {
-        const long long bits = __double_as_longlong(my_ex);
+    double my_weight;
+    if constexpr (LOGIT_FIRST) {
+        my_weight = (lane < nsel) ? safe_exp_shifted(my_score, mx) : 0.0;
+        for (int i = 0; i < nsel; ++i) s += router_read_f64(my_weight, i);
+    } else {
+        my_weight = (double) my_score;
+        for (int i = 0; i < nsel; ++i) {
 #if STRATA_ROUTER_DPP_W32
-        const uint32_t lo32 = (uint32_t) __builtin_amdgcn_readlane((int) (bits & 0xffffffffull), i);
-        const uint32_t hi32 = (uint32_t) __builtin_amdgcn_readlane((int) ((uint64_t) bits >> 32), i);
+            s += __int_as_float(__builtin_amdgcn_readlane(__float_as_int(my_score), i));
 #else
-        const uint32_t lo32 = __shfl_sync(kWarpFullMask, (uint32_t) (bits & 0xffffffffull), i);
-        const uint32_t hi32 = __shfl_sync(kWarpFullMask, (uint32_t) ((uint64_t) bits >> 32), i);
+            s += __shfl_sync(kWarpFullMask, my_score, i);
 #endif
-        s += __longlong_as_double((long long) (((uint64_t) hi32 << 32) | lo32));
+        }
     }
     const double sc = safe_renorm_denom(s);
     if (lane < k) {
         if (lane < nsel) {
             ids[(size_t) t * k + lane] = my_id;
-            weights[(size_t) t * k + lane] = (float) (my_ex / sc);
+            weights[(size_t) t * k + lane] = (float) (my_weight / sc);
         } else {
             ids[(size_t) t * k + lane] = 0;
             weights[(size_t) t * k + lane] = 0.0f;
@@ -595,21 +644,27 @@ void check_launch(const char* tag, void* stream) {
 }
 
 #if defined(__HIPCC__)
+template <bool LOGIT_FIRST>
+void launch_w32(const float* logits, int n_tokens, int n_expert, int k, int* ids, float* weights, void* stream) {
+    const bool vec4_ok = ((n_expert & 3) == 0) && ((reinterpret_cast<uintptr_t>(logits) & 15u) == 0u);
+    if (vec4_ok) {
+        router_top10_w32_256_kernel<true, LOGIT_FIRST><<<(unsigned) n_tokens, 32, 0, (cudaStream_t) stream>>>(
+            logits, n_tokens, n_expert, k, ids, weights);
+    } else {
+        router_top10_w32_256_kernel<false, LOGIT_FIRST><<<(unsigned) n_tokens, 32, 0, (cudaStream_t) stream>>>(
+            logits, n_tokens, n_expert, k, ids, weights);
+    }
+}
+
 void launch_generic(const float* logits, int n_tokens, int n_expert, int k, int* ids, float* weights, void* stream,
-                    int mode) {   // mode 0: router_top10_kernel, 1: HIP fast kernel, 2: fast kernel serial path
+                    int mode, bool logit_first = false) {   // 0: portable, 1: HIP fast, 2: fast with serial sum
     const int threads = router_threads(n_expert);
     const size_t smem = router_smem_bytes(n_expert);
     const size_t fast_smem = (size_t) n_expert * sizeof(double);
     if (mode == 1) {
         if (n_expert <= 256) {
-            const bool vec4_ok = ((n_expert & 3) == 0) && ((reinterpret_cast<uintptr_t>(logits) & 15u) == 0u);
-            if (vec4_ok) {
-                router_top10_w32_256_kernel<true><<<(unsigned) n_tokens, 32, 0, (cudaStream_t) stream>>>(
-                    logits, n_tokens, n_expert, k, ids, weights);
-            } else {
-                router_top10_w32_256_kernel<false><<<(unsigned) n_tokens, 32, 0, (cudaStream_t) stream>>>(
-                    logits, n_tokens, n_expert, k, ids, weights);
-            }
+            if (logit_first) launch_w32<true>(logits, n_tokens, n_expert, k, ids, weights, stream);
+            else launch_w32<false>(logits, n_tokens, n_expert, k, ids, weights, stream);
             return;
         }
         router_top10_fast_kernel<false><<<(unsigned) n_tokens, threads, fast_smem, (cudaStream_t) stream>>>(
@@ -672,7 +727,7 @@ void router_top10(const float* logits, int n_tokens, int n_expert, int k, int* i
     }
 #if defined(__HIPCC__)
     if (!env.hip_router_old && n_tokens > 0 && n_expert > 64 && n_expert <= 512 && k > 0 && k <= 32) {
-        launch_generic(logits, n_tokens, n_expert, k, ids, weights, stream, 1);
+        launch_generic(logits, n_tokens, n_expert, k, ids, weights, stream, 1, env.hip_logit_first);
         check_launch("router_top10", stream);
         return;
     }

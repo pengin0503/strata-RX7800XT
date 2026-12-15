@@ -5,7 +5,9 @@
 #include <hip/hip_runtime.h>
 #include "strata/kernels/router_top10.hpp"
 
+#include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstdio>
 #include <cstring>
 #include <random>
@@ -35,6 +37,13 @@ static int compare(int n_expert, int topk, int rows, unsigned seed) {
         if (r % 1000 == 998) x = 1.0f;
         lg[i] = x;
     }
+    // Straddle the inverse-rounding midpoint: the lower bound alone
+    // would give 0x1.000002p-1f instead of 0.5f after renormalisation.
+    // Place the other finite exponential on the final (possibly partial) lane.
+    lg.resize((size_t) (rows + 1) * n_expert, -1000.f);
+    lg[(size_t) rows * n_expert] = 0.f;
+    lg.back() = -0x1.000002p-23f;
+    ++rows;
     const size_t out = (size_t) rows * topk;
     float *d_l = nullptr, *d_w[3] = {};
     int* d_i[3] = {};
@@ -92,10 +101,68 @@ static int compare(int n_expert, int topk, int rows, unsigned seed) {
     return fails;
 }
 
-int main() {
-    int fails = 0;
+// Compare the public entry point (both T=1 and batched verify) to the
+// portable router. These are boundary cases Gaussian rows seldom exercise:
+//   0: different logits round to exactly equal FP32 probabilities at rank 8;
+//   1: IDs do not change, but cancelling the denominator changes weight 8 by 1 ULP.
+static int check_rounding(bool logit_first) {
+    constexpr int n = 256, k_top = 8, rows = 2;
+    float input[n * rows];
+    for (int r = 0; r < rows; ++r) {
+        float* row = input + r * n;
+        std::fill_n(row, n, r == 0 ? -5.f : -8.f);
+        std::fill_n(row, 7, 1.f);
+        row[7] = 0.f;
+        if (r == 0) row[8] = 1.e-8f;
+    }
+    float *logits = nullptr, *weights = nullptr;
+    int* ids = nullptr;
+    CHECK(hipMalloc(&logits, sizeof(input)));
+    CHECK(hipMalloc(&weights, rows * k_top * sizeof(float)));
+    CHECK(hipMalloc(&ids, rows * k_top * sizeof(int)));
+    CHECK(hipMemcpy(logits, input, sizeof(input), hipMemcpyHostToDevice));
+    int rid[3][rows * k_top];
+    float rw[3][rows * k_top];
+    for (int pass = 0; pass < 3; ++pass) {
+        CHECK(hipMemset(ids, 0x11 + pass, sizeof(rid[pass])));
+        CHECK(hipMemset(weights, 0x3c + pass, sizeof(rw[pass])));
+        if (pass == 0) {
+            if (!k::router_top10_variant(logits, rows, n, k_top, ids, weights, nullptr, 0)) return 2;
+        } else if (pass == 1) {
+            k::router_top10(logits, rows, n, k_top, ids, weights, nullptr);
+        } else {
+            for (int r = 0; r < rows; ++r)
+                k::router_top10(logits + r * n, 1, n, k_top, ids + r * k_top, weights + r * k_top, nullptr);
+        }
+        CHECK(hipMemcpy(rid[pass], ids, sizeof(rid[pass]), hipMemcpyDeviceToHost));
+        CHECK(hipMemcpy(rw[pass], weights, sizeof(rw[pass]), hipMemcpyDeviceToHost));
+    }
+    CHECK(hipFree(ids));
+    CHECK(hipFree(weights));
+    CHECK(hipFree(logits));
+    const bool same_window = std::memcmp(rid[1], rid[2], sizeof(rid[1])) == 0 &&
+                             std::memcmp(rw[1], rw[2], sizeof(rw[1])) == 0;
+    const bool same_ref = std::memcmp(rid[0], rid[1], sizeof(rid[0])) == 0 &&
+                          std::memcmp(rw[0], rw[1], sizeof(rw[0])) == 0;
+    const bool ok = same_window && rid[0][7] == 7 && rw[0][15] == 0x1.990724p-5f &&
+                    (logit_first ? rid[1][7] == 8 && rw[1][15] == 0x1.990726p-5f : same_ref);
+    std::printf("%s public router (logit-first=%d): ID %d/%d weight %a/%a T1=batch %d\n",
+                ok ? "PASS" : "FAIL", logit_first, rid[1][7], rid[0][7], rw[1][15], rw[0][15], same_window);
+    return !ok;
+}
+
+int main(int argc, char** argv) {
+    const bool logit_first = argc == 2 && std::strcmp(argv[1], "--logit-first") == 0;
+    if (argc != 1 && !logit_first) return 2;
+    if (unsetenv("STRATA_HIP_ROUTER_OLD") || unsetenv("STRATA_MOE_DECOUPLED_K1") ||
+        unsetenv("STRATA_MOE_DECOUPLED_K2") ||
+        (logit_first ? setenv("STRATA_HIP_ROUTER_LOGIT_FIRST", "1", 1) : unsetenv("STRATA_HIP_ROUTER_LOGIT_FIRST")))
+        return 2;
+    int fails = check_rounding(logit_first);
+    if (logit_first) return fails;
     fails += compare(512, 10, 65536, 17);
     fails += compare(256, 8, 8192, 5);
+    fails += compare(255, 8, 1024, 31);   // scalar gather with one partial group
     std::printf("FAILURES: %d\n", fails);
     return fails ? 1 : 0;
 }

@@ -138,6 +138,30 @@ class SwiftLong(fixtures.SwiftFiles):
         self.args = [arg for k, v in p.items() for arg in ("--" + k, str(v))]
         self.args += ["--arm", "guard"]
 
+    def test_inplace_heretic_binary_plan_has_same_matched_controls_on_both_sides(self):
+        args, repin = fixtures.SwiftBench.setup_inplace(self)
+        native = Path(args[1])
+        data = bytearray(native.read_bytes())
+        name = b"output.weight"
+        struct.pack_into("<Q", data, data.index(name) + len(name) + 12, 248320)
+        native.write_bytes(data)
+        repin()
+        a = self.paths["binary"]
+        b = a.with_name("strata-candidate")
+        b.write_text(a.read_text() + "\n# distinct build fixture\n")
+        b.chmod(0o700)
+        cli = self.args[:-2] + list(args) + ["--candidate-binary", str(b), "--session3-controls", "--dry-run"]
+        self.assertEqual(suite.main(cli), 0, self.stderr.getvalue())
+        plan = json.loads(self.stdout.getvalue())
+        self.assertEqual(plan["env"]["A"], plan["env"]["B"])
+        self.assertEqual(plan["env"]["A"]["STRATA_VRAM_FIT_MODE"], "cap")
+        self.assertEqual(len(plan["plan"]), 6)
+        for case in plan["plan"]:
+            c = case["commands"]
+            self.assertEqual(c["A"][1:], c["B"][1:])
+            self.assertEqual(c["A"][c["A"].index("--suffix-draft") + 1], "0")
+            self.assertEqual(c["A"][c["A"].index("--vram-reserve-mib") + 1], "64")
+
     def test_queue_pins_shared_inputs_and_validates_real_child_reports(self):
         # Same Swift fixtures, but the campaign is a fixed 256-token screen,
         # not a long-thinking result. Exercise the real runner and subprocess.

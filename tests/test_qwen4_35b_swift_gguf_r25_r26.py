@@ -34,14 +34,14 @@ class TestQwen435BSwiftGgufR25R26(unittest.TestCase):
         self.assertIn('#include "qsa_decode_attn_chunk_math.inl"', kern)
         self.assertIn("load8_q8_prescaled", kern)
         self.assertIn("float st[HPT][5];", math)
-        self.assertIn("load8_q8_prescaled<NT_KV>", math)
+        self.assertIn("load8_q8_prescaled<false, NT_KV>(k_q_row, l * 8, k_sc[(l * 8) / KV_Q8_GROUP], k8);", math)
         # Check the single-step path, not a matching expression in batch/slots.
         step = disp.split("void qsa_decode_attn_step(", 1)[1].split("\n}", 1)[0]
         self.assertEqual(step.count("rdna3_dpp_attn()"), 1)
         self.assertIn("const bool use_rdna3_dpp = rdna3_dpp_attn();", step)
-        self.assertIn("const bool lane_cell = !use_rdna3_dpp && lane_cell_attn();", step)
+        self.assertIn("const bool lane_cell = !use_rdna3_dpp && kv_mode != kKvModeFp8 && lane_cell_attn();", step)
         self.assertIn("const bool pre = (!lane_cell && !use_rdna3_dpp) ? pre75_attn() : false;", step)
-        self.assertIn("if (lane_cell) {", step)
+        self.assertRegex(" ".join(step.split()), r"if constexpr \(M != kKvModeFp8\) \{ if \(lane_cell\) \{")
         self.assertIn("STRATA_ATTN_CHUNK_SEL(M, pre, nt_kv, use_rdna3_dpp)", step)
         self.assertIn("wave32_shfl_xor_f32<Offset>", idx)
 
@@ -67,7 +67,7 @@ class TestQwen435BSwiftGgufR25R26(unittest.TestCase):
         self.assertRegex(work, r"nh_wmma\(.*?if \(s \+ 1 < NS\) \{ STRATA_HIP_LDS_BARRIER\(\); "
                               r"if constexpr \(BSHORT\) \{ if \(b_on\) "
                               r"h11p_copy_b_stage\(bdst, bsrc, s \+ 1\); put\(raw\); "
-                              r"if \(s \+ 2 < NS\) nh_load_unit<WT>\(unit\(s \+ 2\), sub\(s \+ 2\), raw\); "
+                              r"if \(s \+ 2 < NS\) nh_load_unit<WT, WIDE_IQ3>\(unit\(s \+ 2\), sub\(s \+ 2\), raw\); "
                               r"\} else \{ put\(raw\); if \(b_on\) \{ bdst\[0\] = b0;")
         wave = self._read("engine/include/strata/core/hip_wave32_primitives.cuh")
         self.assertIn("#define STRATA_HIP_LDS_BARRIER() (::strata::core::hip_lds_barrier())", wave)

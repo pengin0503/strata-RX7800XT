@@ -37,7 +37,7 @@ DEVICE_FILTERS = ("ROCR_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES", "CUDA_VISIBLE_D
 # minimum-prompt dispatches, or branches that require a witnessed copy hit.
 STANDALONE_ARMS = bench.STREAMED_KV_ARMS | bench.PREFILL_LAYOUT_ARMS | {
     "ple-copy", "ple-q8-transfer", "ple-q8-image", "lt-warm", "nibble-layer", "shelf-qsa-dense",
-    "qsa-pair-reload", "ple-compact-plan", "ple-flight-join", "ple-dense-read", "mtp-lookup-handoff",
+    "qsa-pair-reload", "ple-compact-plan", "ple-flight-join", "ple-dense-read", "mtp-lookup-handoff", "h11p-iq3-wide",
 }
 ARMS = sorted(k for k, (flag, *_) in bench.ARMS.items() if flag and k not in STANDALONE_ARMS)
 
@@ -223,7 +223,7 @@ def prepare(a, cache):
                 "thinking needs a final Qwen4 assistant turn opening <think>")
     vram = bench.detect_vram() if a.vram_profile == "auto" else {
         "cap_mib": bench.DISPLAY_CAP_MIB, "reason": "display default"}
-    env = dict(zip("AB", bench.arm_env(a.arm, vram["cap_mib"])))
+    env = bench.matched_env(a, vram["cap_mib"])
     plan = []
     cases = []
     matrix = [("ja", 256, 0), ("code", 256, 0)]
@@ -434,6 +434,7 @@ def argument_parser(description=__doc__):
     parser = argparse.ArgumentParser(description=description)
     for arg in ("binary", "pack", "native", "ple", "profile", "mtp", "vocab", "ja", "code", "long", "out"):
         parser.add_argument("--" + arg, type=Path, required=True)
+    bench.add_asset_args(parser)
     contrast = parser.add_mutually_exclusive_group(required=True)
     contrast.add_argument("--arm", choices=ARMS)
     contrast.add_argument("--plain-vs-spec", action="store_true", help="compare native T=1 without a drafter against MTP+suffix")

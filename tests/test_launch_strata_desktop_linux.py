@@ -175,7 +175,8 @@ class TestLaunchStrataDesktopLinux(unittest.TestCase):
         self.assertIn("ENV STRATA_VRAM_CAP_MIB=15360", res.stdout)
         self.assertIn("ENV STRATA_KV_FP8=0", res.stdout)
         self.assertIn("ENV STRATA_HC_Q8=0", res.stdout)
-        self.assertIn("ENV STRATA_HIP_GRAPH=0", res.stdout)
+        self.assertIn("ENV STRATA_HIP_SAFE_CAP_MIB=15360", res.stdout)
+        self.assertIn("ENV STRATA_HIP_GRAPH=1", res.stdout)
 
     def test_igpu_first_pins_gfx1101_to_index_1(self) -> None:
         igpu_first = write_text(self.base / "rocminfo_igpu_first.txt", ROCMINFO_IGPU_FIRST)
@@ -233,8 +234,8 @@ class TestLaunchStrataDesktopLinux(unittest.TestCase):
         self.assertIn("ENV STRATA_VRAM_CAP_MIB=15872", res.stdout)
         self.assertIn("drm_card=card0, connected=none", res.stdout)
 
-    def test_hip_graph_opt_in_and_cli_mode(self) -> None:
-        res = self.run_launcher(["--mode", "cli", "--hip-graph"])
+    def test_hip_graph_can_be_explicitly_reenabled_in_cli_mode(self) -> None:
+        res = self.run_launcher(["--mode", "cli", "--no-hip-graph", "--hip-graph"])
         self.assertEqual(res.returncode, 0, msg=res.stderr)
         self.assertIn("MODE=cli", res.stdout)
         self.assertIn("ENV STRATA_HIP_GRAPH=1", res.stdout)
@@ -312,7 +313,7 @@ class TestLaunchStrataDesktopLinux(unittest.TestCase):
                 "  'GPU_MAX_HW_QUEUES', 'HSA_OVERRIDE_GFX_VERSION',\n"
                 "  'STRATA_DRIVE_TEMP', 'PAL_DISABLE_SDMA',\n"
                 "  'ROCR_VISIBLE_DEVICES', 'HIP_VISIBLE_DEVICES',\n"
-                "  'STRATA_OS_PROFILE', 'STRATA_VRAM_CAP_MIB',\n"
+                "  'STRATA_OS_PROFILE', 'STRATA_VRAM_CAP_MIB', 'STRATA_HIP_SAFE_CAP_MIB',\n"
                 "  'STRATA_KV_FP8', 'STRATA_HC_Q8', 'STRATA_HIP_GRAPH',\n"
                 "  'STRATA_MODELS_DIR', 'STRATA_LAUNCH_MODE',\n"
                 "]\n"
@@ -324,41 +325,43 @@ class TestLaunchStrataDesktopLinux(unittest.TestCase):
         headless_drm = create_dual_gpu_drm(
             self.base / "drm_exec", dgpu_connected=False, igpu_connected=True
         )
-        res = self.run_launcher(
-            extra_args=["--execute", "--mode", "cli", "--mock-drm-root", str(headless_drm)],
-            env_overrides={
-                "STRATA_CLI_CMD": str(probe_script),
-                "GPU_MAX_HW_QUEUES": "8",
-                "HSA_OVERRIDE_GFX_VERSION": "11.0.0",
-                "STRATA_DRIVE_TEMP": "1",
-                "PAL_DISABLE_SDMA": "1",
-                "STRATA_KV_FP8": "1",
-                "STRATA_HC_Q8": "1",
-                "STRATA_HIP_GRAPH": "1",
-            },
-        )
-        self.assertEqual(res.returncode, 0, msg=res.stderr)
-        # Last stdout line is the JSON from probe_script
-        payload = json.loads(res.stdout.strip().splitlines()[-1])
-        child_env = payload["env"]
+        for graph_args, expected_graph in (([], "1"), (["--no-hip-graph"], "0")):
+            with self.subTest(hip_graph=expected_graph):
+                res = self.run_launcher(
+                    extra_args=["--execute", "--mode", "cli", "--mock-drm-root", str(headless_drm), *graph_args],
+                    env_overrides={
+                        "STRATA_CLI_CMD": str(probe_script),
+                        "GPU_MAX_HW_QUEUES": "8",
+                        "HSA_OVERRIDE_GFX_VERSION": "11.0.0",
+                        "STRATA_DRIVE_TEMP": "1",
+                        "PAL_DISABLE_SDMA": "1",
+                        "STRATA_KV_FP8": "1",
+                        "STRATA_HC_Q8": "1",
+                        "STRATA_HIP_GRAPH": "0" if expected_graph == "1" else "1",
+                        "STRATA_HIP_SAFE_CAP_MIB": "16000",
+                    },
+                )
+                self.assertEqual(res.returncode, 0, msg=res.stderr)
+                payload = json.loads(res.stdout.strip().splitlines()[-1])
+                child_env = payload["env"]
 
-        # Forbidden variables must be unset (None)
-        self.assertIsNone(child_env["GPU_MAX_HW_QUEUES"])
-        self.assertIsNone(child_env["HSA_OVERRIDE_GFX_VERSION"])
-        self.assertIsNone(child_env["STRATA_DRIVE_TEMP"])
-        self.assertIsNone(child_env["PAL_DISABLE_SDMA"])
-
-        # Hard invariants & headless profile verified in actual child process
-        self.assertEqual(child_env["ROCR_VISIBLE_DEVICES"], "0")
-        self.assertEqual(child_env["HIP_VISIBLE_DEVICES"], "0")
-        self.assertEqual(child_env["STRATA_OS_PROFILE"], "linux_rocm_headless")
-        self.assertEqual(child_env["STRATA_VRAM_CAP_MIB"], "15872")
-        self.assertEqual(child_env["STRATA_KV_FP8"], "0")
-        self.assertEqual(child_env["STRATA_HC_Q8"], "0")
-        self.assertEqual(child_env["STRATA_HIP_GRAPH"], "0")
-        self.assertEqual(child_env["STRATA_MODELS_DIR"], str(self.models_dir))
-        self.assertEqual(child_env["STRATA_LAUNCH_MODE"], "cli")
-        self.assertIn("--models-dir", payload["argv"])
+                # Check the actual child, not just the printed plan.
+                for forbidden in ("GPU_MAX_HW_QUEUES", "HSA_OVERRIDE_GFX_VERSION", "STRATA_DRIVE_TEMP", "PAL_DISABLE_SDMA"):
+                    self.assertIsNone(child_env[forbidden], msg=forbidden)
+                expected = {
+                    "ROCR_VISIBLE_DEVICES": "0",
+                    "HIP_VISIBLE_DEVICES": "0",
+                    "STRATA_OS_PROFILE": "linux_rocm_headless",
+                    "STRATA_VRAM_CAP_MIB": "15872",
+                    "STRATA_HIP_SAFE_CAP_MIB": "15872",
+                    "STRATA_KV_FP8": "0",
+                    "STRATA_HC_Q8": "0",
+                    "STRATA_HIP_GRAPH": expected_graph,
+                    "STRATA_MODELS_DIR": str(self.models_dir),
+                    "STRATA_LAUNCH_MODE": "cli",
+                }
+                self.assertEqual({k: child_env[k] for k in expected}, expected)
+                self.assertIn("--models-dir", payload["argv"])
 
 
 if __name__ == "__main__":

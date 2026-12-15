@@ -1,6 +1,6 @@
 # Next Action — RX 7800 XT (`gfx1101`) Linux Runbook
 
-**Last Updated**: `2026-12-15`
+**Last Updated**: `2026-12-16`
 **Target Hardware**: AMD Radeon RX 7800 XT (`gfx1101`, 16 GiB VRAM) + AMD Ryzen 7 9700X (with iGPU) on **ASUS TUF GAMING B650-PLUS WIFI**
 **Preferred Ubuntu Target**: Permanent Ryzen 7 9700X iGPU display (board DP 1.4) + **headless RX 7800 XT (`15872 MiB` / `15.50 GiB`)** in `~/Strata`
 **Working branch**: `rx7800xt-opt` is the integration mainline; isolate local experiments and recheck the head before publishing.
@@ -8,6 +8,15 @@
 **Active inference configuration**: The `strata` native GGUF (`q4_lite`) executable with packed **Swift Qwen4 Heretic GSQ-RCO IQ3_XXS**, `Qwen4-35B-A3B-PLE-Q8_0.gguf` using `--ple-io direct`, `mtp-rt-q4`, and the 95K JA+Code draft vocabulary. Use this pair for current optimization and quality runs. `strata-mix` / `mix-s.mix` remains a historical reference and source of candidate implementations, not a substitute for the Swift baseline. Keep kernel and scheduling logic independent of the model name where practical.
 
 > **Cold-Start Entry Point**: Starting a fresh coding-agent session on Ubuntu (`~/Strata`) with zero prior chat history? Start with [`AGENTS.md`](../AGENTS.md), run `python3 tools/agy_context_pack.py --compact` (or `bash tools/AGY-LINUX-ONECLICK-BOOTSTRAP.sh`), and follow this runbook. For copy-paste Japanese prompts, see [`AGY_LINUX_COLDSTART_PLAYBOOK.md`](AGY_LINUX_COLDSTART_PLAYBOOK.md). For **ASUS TUF GAMING B650-PLUS WIFI** BIOS & permanent DP 1.4 swap steps, see [`ASUS_B650_TUF_IGPU_HEADLESS_BIOS_GUIDE.md`](ASUS_B650_TUF_IGPU_HEADLESS_BIOS_GUIDE.md). For Wave 5 `~/Strata` bring-up & Priority 1→5 auto-pipeline, see [`RX7800XT_WAVE5_AUTO_PIPELINE_GUIDE.md`](RX7800XT_WAVE5_AUTO_PIPELINE_GUIDE.md). For 5-pillar Zero-Config Auto-Tuner ("おまかせ / Auto" mode), see [`STRATA_ZERO_CONFIG_AUTOTUNER_SPEC.md`](STRATA_ZERO_CONFIG_AUTOTUNER_SPEC.md).
+
+## Measured Swift follow-up — 2026-12-16
+
+Use the [matched physical A/B plan](research/SWIFT_RX7800XT_MEASURED_FOLLOWUP_2026_12_16.md)
+to isolate true T=1 dense projection pairing, ordered 95K packed MTP at T=3,
+and H11P IQ3 prefill. Code 156.06 / JA 127.67 tok/s were Session 3
+**speculative** records, not the repaired router's baseline. The old
+logit-first route can reproduce those settings but is not FP32-exact.
+Keep the new performance routes opt-in pending physical speed and quality.
 
 ## Swift cache and kernel validation — 2026-12-15
 

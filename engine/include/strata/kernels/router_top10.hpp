@@ -2,7 +2,9 @@
 //
 // logits (n_tokens, n_expert) -> the top-k experts per token with renormalised weights.  Semantics are
 // `ref/moe.py::router`'s: softmax over ALL experts, stable descending argsort (ties break by index), gather,
-// then renormalise with ggml's 2**-14 lower clamp.
+// then renormalise with ggml's 2**-14 lower clamp. HIP experiment STRATA_HIP_ROUTER_LOGIT_FIRST=1
+// (65..256 experts, k <= 32) instead ranks logits before rounding and can change IDs and weights.
+// STRATA_HIP_ROUTER_OLD still forces the portable path. The variant test API ignores both flags.
 //
 // The BF16 GEMV that PRODUCES the logits is a separate kernel and is not here; this handles the routing only,
 // which is why `logits` is taken as an f32 buffer the caller has already filled.

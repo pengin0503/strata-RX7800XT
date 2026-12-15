@@ -475,6 +475,11 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
             }();
             const bool b_try = short_b && d.g1101 && !d16_h && n >= 32768;
             bool b_short_used = false;
+            static const bool wide_iq3 = [] {
+                const char* v = std::getenv("STRATA_PF_H11P_IQ3_WIDE");
+                return v && v[0] == '1' && v[1] == '\0';
+            }();
+            unsigned wide_products = 0;
 #endif
             auto launch_h11p = [&](auto qtype, auto is_gu) {
                 constexpr int T = decltype(qtype)::value;
@@ -486,6 +491,19 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
                 if constexpr (T == T_IQ2_XXS || T == T_IQ2_XS || T == T_IQ2_S ||
                               T == T_IQ3_XXS || T == T_IQ3_S) {
                     if (b_try) {
+                        // Keep the short-B gate intact, including gfx1101, row
+                        // count and FP32-down; change only the IQ3 payload reader.
+                        if constexpr (T == T_IQ3_XXS || T == T_IQ3_S) {
+                            if (wide_iq3) {
+                                const unsigned grid = (unsigned) std::min<int64_t>(
+                                    items, (int64_t) d.sms * nh_blocks_wgp<T, GU, false, true, true>());
+                                native_h11p_kernel<T, GU, false, true, true><<<grid, NW_THREADS, 0, s>>>(
+                                    b, g, tb, GU ? x16 : h16, src, GU ? h16 : nullptr, GU ? nullptr : dm);
+                                b_short_used = true;
+                                wide_products |= GU ? 1u : 2u;
+                                return;
+                            }
+                        }
                         const unsigned grid = (unsigned) std::min<int64_t>(
                             items, (int64_t) d.sms * nh_blocks_wgp<T, GU, false, true>());
                         native_h11p_kernel<T, GU, false, true><<<grid, NW_THREADS, 0, s>>>(
@@ -542,6 +560,11 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
 #undef STRATA_NH_D
             ck(cudaGetLastError(), "experts_native (h11p)");
 #if !defined(STRATA_FUSED_GEO_N_EMBD)
+            static std::atomic<unsigned> told_wide{0};
+            if (wide_products && (told_wide.load(std::memory_order_relaxed) & wide_products) != wide_products &&
+                (told_wide.fetch_or(wide_products, std::memory_order_relaxed) & wide_products) != wide_products)
+                std::fprintf(stderr, "strata prefill: h11p IQ3 wide (%lld routed rows, gate/up %d, down %d)\n",
+                             (long long) n, (wide_products & 1u) ? g.gu_type : -1, (wide_products & 2u) ? g.d_type : -1);
             static std::atomic<bool> told_short_b{false};
             if (b_short_used && !told_short_b.exchange(true, std::memory_order_relaxed))
                 std::fprintf(stderr, "strata prefill: h11p short B staging (%lld routed rows, gate/up %d, down %d)\n",

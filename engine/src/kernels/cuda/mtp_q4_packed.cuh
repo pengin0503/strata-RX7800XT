@@ -302,6 +302,69 @@ __global__ void native_q4_0_packed_mtp_argmax_pass2_kernel(const PackedArgRow* _
     }
 }
 
+// The fused pass ties an entire 95K projection to 512 waves. Keep reuse of
+// Q8_1 across a short tile, but let the projection saturate the device
+// independently of the softmax grid. No changes to the dot or its FP order.
+template <bool NT>
+__launch_bounds__(128, 4)
+__global__ void packed_mtp_tile_kernel(const uint8_t* __restrict__ packed, const Q81Block* __restrict__ x,
+                                       int rows, float* __restrict__ logits) {
+    const int first = (int(blockIdx.x) * tile_waves + int(threadIdx.y)) * tile_rows;
+    if (first >= rows) return;
+    const int lane = int(threadIdx.x), b = lane >> 1, iqs = (lane & 1) << 1;
+    int u0[4], u1[4], u4[4], u5[4];
+    float2 ds[4];
+    load_q81_groups(x + b, iqs, u0, u1, u4, u5, ds);
+#pragma unroll 2
+    for (int j = 0; j < tile_rows; ++j) {
+        const int row = first + j;
+        if (row >= rows) break;
+        const float v = dot_packed_row<NT>(packed + std::size_t(row) * row_bytes, lane, b, u0, u1, u4, u5, ds);
+        if (lane == 0) logits[row] = v;
+    }
+}
+
+// Thread i replaces persistent wave i, with exactly its sequential row order.
+// The 4/2/1 butterfly never crosses an eight-lane boundary. Its 64 results
+// enter the same 32-way final reduction as the two-pass fused implementation.
+__launch_bounds__(512)
+__global__ void packed_mtp_ordered_kernel(const float* __restrict__ logits, int rows,
+                                          const int32_t* __restrict__ dvocab, int32_t* __restrict__ out_ids,
+                                          float* __restrict__ out_probs) {
+    static_assert(ordered_chains == kPackedArgMaxBlocks * 8 && ordered_chain_width == 8);
+    __shared__ PackedArgRow r;
+    const int tid = int(threadIdx.x);
+    float bv = __int_as_float(0xff800000);
+    int32_t bi = rows;
+    float bs = 0.0f;
+#pragma unroll 4
+    for (int row = tid; row < rows; row += ordered_chains)
+        packed_arg_combine(bv, bi, bs, logits[row], row, 1.0f, rows);
+    packed_arg_warp_reduce<4>(bv, bi, bs, rows);
+    if (tid % ordered_chain_width == 0) {
+        const int i = tid / ordered_chain_width;
+        r.max_val[i] = bv;
+        r.max_idx[i] = bi;
+        r.sum_exp[i] = bs;
+    }
+    __syncthreads();
+    if (tid < 32) {
+        bv = r.max_val[tid];
+        bi = r.max_idx[tid];
+        bs = r.sum_exp[tid];
+        packed_arg_combine(bv, bi, bs, r.max_val[tid + 32], r.max_idx[tid + 32], r.sum_exp[tid + 32], rows);
+        packed_arg_warp_reduce<16>(bv, bi, bs, rows);
+        if (tid == 0) {
+            const int32_t idx = (bi >= 0 && bi < rows) ? bi : 0;
+            out_ids[0] = dvocab ? dvocab[idx] : idx;
+            if (out_probs) {
+                const float p = (bi < rows && bs > 0.0f && isfinite(bs)) ? (1.0f / bs) : 0.0f;
+                out_probs[0] = isfinite(p) ? p : 0.0f;
+            }
+        }
+    }
+}
+
 }  // namespace
 
 void project(const uint8_t* packed, const void* xq, float* y, int rows, int cols, void* stream) {
@@ -358,6 +421,29 @@ void project_argmax_prob(const uint8_t* packed, const void* xq, int rows, int co
     }
     launch_check();
     native_q4_0_packed_mtp_argmax_pass2_kernel<<<unsigned(cols), 32, 0, cs>>>(sc_ptr, nb, rows, dvocab, out_ids, out_probs);
+    launch_check();
+}
+
+void project_ordered_argmax_prob(const uint8_t* packed, const void* xq, int rows,
+                                 const int32_t* dvocab, float* logits, int32_t* out_ids,
+                                 float* out_probs, void* stream) {
+    if (!ordered_shape(rows, 1)) throw std::invalid_argument("invalid ordered MTP head shape");
+    if (!packed || reinterpret_cast<std::uintptr_t>(packed) % 16)
+        throw std::invalid_argument("packed MTP weights must be 16-byte aligned");
+    validate_pointer(xq);
+    validate_pointer(logits);
+    validate_pointer(out_ids);
+    validate_stream(stream);
+    auto cs = static_cast<cudaStream_t>(stream);
+    const auto* xq_ptr = static_cast<const Q81Block*>(xq);
+    const dim3 threads(32, tile_waves);
+    const unsigned grid = ordered_blocks(rows);
+    if (nt_load_enabled())
+        packed_mtp_tile_kernel<true><<<grid, threads, 0, cs>>>(packed, xq_ptr, rows, logits);
+    else
+        packed_mtp_tile_kernel<false><<<grid, threads, 0, cs>>>(packed, xq_ptr, rows, logits);
+    launch_check();
+    packed_mtp_ordered_kernel<<<1, ordered_chains, 0, cs>>>(logits, rows, dvocab, out_ids, out_probs);
     launch_check();
 }
 

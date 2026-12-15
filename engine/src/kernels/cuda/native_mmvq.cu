@@ -11,6 +11,7 @@
 
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/core/hip_wave32_primitives.cuh"
+#include "strata/common/rdna3_wave32_primitives.hpp"
 #include "mmvq_env.hpp"
 #include "../mmvq_fused_plan.hpp"
 #include "strata/kernels/dense_i8_tc.hpp"
@@ -443,11 +444,10 @@ namespace {
 #define STRATA_Q8_WAVE32_BOUNDS __launch_bounds__(128)
 #endif
 template <int BPR, int NC, int R>
-STRATA_Q8_WAVE32_BOUNDS
-__global__ void q8_wave32_kernel(const Q80Block* __restrict__ w, const Q81Block* __restrict__ x, float* __restrict__ y, int n_out) {
+__device__ __forceinline__ void q8_wave32_block(const Q80Block* __restrict__ w, const Q81Block* __restrict__ x,
+                                                float* __restrict__ y, int n_out, int row0) {
     constexpr int NIT = (BPR + 31) / 32;
     const int lane = int(threadIdx.x) & 31;
-    const int row0 = (int(blockIdx.x) * (int(blockDim.x) >> 5) + (int(threadIdx.x) >> 5)) * R;
     if (row0 >= n_out) return;
     const int kqs = 2 * (lane & 3);
     int v[R][4][NIT][2];
@@ -498,6 +498,12 @@ __global__ void q8_wave32_kernel(const Q80Block* __restrict__ w, const Q81Block*
 #pragma unroll
             for (int i = 0; i < R; ++i)
                 if (row0 + i < n_out) y[std::size_t(j) * n_out + row0 + i] = out[j][i];
+}
+template <int BPR, int NC, int R>
+STRATA_Q8_WAVE32_BOUNDS
+__global__ void q8_wave32_kernel(const Q80Block* __restrict__ w, const Q81Block* __restrict__ x, float* __restrict__ y, int n_out) {
+    const int row0 = (int(blockIdx.x) * (int(blockDim.x) >> 5) + (int(threadIdx.x) >> 5)) * R;
+    q8_wave32_block<BPR, NC, R>(w, x, y, n_out, row0);
 }
 template <int BPR, int R>
 void q8_wave_launch(const Q80Block* w, const Q81Block* x, float* y, int n_out, int ncols, cudaStream_t s) {

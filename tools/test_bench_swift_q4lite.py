@@ -25,6 +25,34 @@ def gguf(tensors):
 
 
 class SwiftFiles(unittest.TestCase):
+    def test_measured_candidate_arms_isolate_flags_and_prove_dispatch(self):
+        cases = [
+            ("dense-t1-pair", "STRATA_FUSE_DENSE_T1",
+             "", "strata dense T1: fused 2048x(8192+4096) gfx1101"),
+            ("mtp-q4-ordered", "STRATA_MTP_Q4_ORDERED",
+             "strata mtp: packed Wave32 fused projection rows=95324",
+             "strata mtp: packed Wave32 ordered projection rows=95324"),
+            ("h11p-iq3-wide", "STRATA_PF_H11P_IQ3_WIDE",
+             "", "strata prefill: h11p IQ3 wide (65536 routed rows, gate/up 18, down 21)"),
+        ]
+        for arm, flag, off, on in cases:
+            with self.subTest(arm=arm):
+                a, b = bench.arm_env(arm)
+                self.assertEqual((a[flag], b[flag]), ("0", "1"))
+                self.assertEqual(a | {flag: "1"}, b)
+                bench.measured_candidate_dispatch(arm, "A", off, 95324)
+                self.assertTrue(bench.measured_candidate_dispatch(arm, "B", on, 95324))
+                with self.assertRaises(ValueError):
+                    bench.measured_candidate_dispatch(arm, "B", off, 95324)
+                with self.assertRaises(ValueError):
+                    bench.measured_candidate_dispatch(arm, "A", on, 95324)
+        for invalid in (
+            "strata prefill: h11p IQ3 wide (65536 routed rows, gate/up -1, down -1)",
+            "strata prefill: h11p IQ3 wide (2048 routed rows, gate/up 18, down 21)",
+        ):
+            with self.assertRaises(ValueError):
+                bench.measured_candidate_dispatch("h11p-iq3-wide", "B", invalid, 95324)
+
     def test_shelf_route_evidence(self):
         off = "prefill Shelf QSA dense: batches=0 rows=0"
         on = "prefill Shelf QSA dense: batches=30 rows=1920"
@@ -115,6 +143,141 @@ class SwiftBench(SwiftFiles):
     def run_bench(self, *args):
         with patch.object(bench, "swap", return_value=(0, 0, 0)):
             return bench.main(self.args + list(args))
+
+    def setup_inplace(self):
+        p = self.paths
+        pack = p["pack"]
+        p["native"].rename(p["native"].with_name("heretic-iq3xxs-trunk40.gguf"))
+        native = p["native"].with_name("heretic-iq3xxs-trunk40.gguf")
+        (pack / "experts.bin").unlink()
+        (pack / "experts.bin.src.json").unlink()
+        (pack / "conversions.json").unlink()
+        (p["mtp"] / "experts.txt").write_text("format native\ngu_type 12\nd_type 12\n")
+        names = [f"blk.{i}.ffn_{role}_exps.weight" for i in range(40)
+                 for role in ("gate", "up", "down")]
+        header = bytearray(struct.pack("<4sIQQ", b"GGUF", 3, len(names) + 1, 0))
+        block_bytes, physical_experts = 98 * 256, 2
+        extent = block_bytes * physical_experts
+        stride = (extent + 31) & ~31
+        for i, name in enumerate(names):
+            header += struct.pack("<Q", len(name)) + name.encode()
+            header += struct.pack("<IQQQIQ", 3, 256, 256, physical_experts, 18, i * stride)
+        name = b"output.weight"
+        header += struct.pack("<Q", len(name)) + name + struct.pack("<IQQIQ", 2, 256, 4, 14, len(names) * stride)
+        data_start = (len(header) + 31) & ~31
+        native.write_bytes(header + bytes(data_start - len(header) + len(names) * stride + 1024))
+        index = pack / "native_experts.txt"
+        index.write_text("".join(
+            f"{i} 18 18 {i * 3 * extent} {3 * block_bytes} "
+            + " ".join(str(data_start + (i * 3 + j) * stride) for j in range(3)) + "\n"
+            for i in range(40)))
+        receipt = native.parent / "actual-assets.json"
+        files = [native, p["ple"], p["profile"], p["vocab"], index, pack / "index.txt", pack / "dense.bin",
+                 *(p["mtp"] / f for f in ("dense.txt", "dense.bin", "experts.txt", "experts.bin"))]
+        def repin():
+            receipt.write_text(json.dumps({"inputs_sha256": {
+                f.relative_to(native.parent).as_posix(): hashlib.sha256(f.read_bytes()).hexdigest() for f in files}}))
+        repin()
+        return ("--native", str(native), "--inplace-receipt", str(receipt), "--receipt-root", str(native.parent),
+                "--mtp-expert-layout", "q4-k"), repin
+
+    def test_measured_inplace_assets_without_packed_experts(self):
+        args, _ = self.setup_inplace()
+        self.assertEqual(self.run_bench(*args, "--dry-run", "--session3-controls"), 0, self.stderr.getvalue())
+        plan = json.loads(self.stdout.getvalue())
+        for side in "AB":
+            cmd = plan["commands"][side]
+            self.assertEqual(cmd[cmd.index("--vram-reserve-mib") + 1], "64")
+            self.assertEqual(cmd[cmd.index("--pcie-frac") + 1], "1")
+            self.assertEqual(cmd[cmd.index("--suffix-draft") + 1], "0")
+            self.assertEqual(plan["env"][side]["STRATA_VRAM_FIT_MODE"], "cap")
+            self.assertEqual(plan["env"][side]["STRATA_HIP_GRAPH"], "1")
+            self.assertEqual(plan["env"][side]["STRATA_VERIFY_DEVICE_HITS"], "1")
+        self.assertEqual(plan["asset_layout"], "native-gguf-in-place")
+        self.assertEqual(plan["mtp_expert_layout"], "Q4_K/Q4_K")
+
+    def test_inplace_rejects_override_mismatched_hash_and_bad_offset(self):
+        args, repin = self.setup_inplace()
+        p = self.paths
+        override = p["pack"] / "experts.bin"
+        override.symlink_to(p["pack"] / "missing")
+        self.assertEqual(self.run_bench(*args, "--dry-run"), 1)
+        self.assertIn("packed expert override", self.stderr.getvalue())
+        override.unlink()
+        dense = p["pack"] / "dense.bin"
+        dense.write_bytes(b"y")
+        self.assertEqual(self.run_bench(*args, "--dry-run"), 1)
+        self.assertIn("receipt digest mismatch", self.stderr.getvalue())
+        index = p["pack"] / "native_experts.txt"
+        rows = index.read_text().splitlines()
+        first = rows[0].split()
+        first[5] = str(int(first[5]) + 32)
+        index.write_text(" ".join(first) + "\n" + "\n".join(rows[1:]) + "\n")
+        repin()
+        self.assertEqual(self.run_bench(*args, "--dry-run"), 1)
+        self.assertIn("index/offset mismatch", self.stderr.getvalue())
+
+    def test_candidate_pairs_reject_schedule_or_acceptance_drift(self):
+        baseline = ("strata prefill: h11p short B staging (65536 routed rows, gate/up 18, down 21)\n"
+                    "strata prefill: KV comparison chunks=8192")
+        h11 = bench.h11p_schedule(baseline, 8193)
+        self.assertEqual(h11, {"first_short_b": [65536, 18, 21], "chunks": [8192]})
+        with self.assertRaises(ValueError):
+            bench.h11p_schedule(baseline.replace("h11p short B staging", "h11p IQ3 wide"), 8193)
+        actual = bench.h11p_schedule(baseline.replace("8192", "4096,4096"), 8193)
+        with self.assertRaisesRegex(ValueError, "unmatched H11P"):
+            bench.candidate_pair("h11p-iq3-wide", {"h11p_schedule": h11}, {"h11p_schedule": actual})
+        metrics = {"speculation": {"rounds": 8}, "accepted_per_round": [7, 0, 1], "draft_sources": {"mtp": 8}}
+        bench.candidate_pair("mtp-q4-ordered", metrics, metrics)
+        with self.assertRaisesRegex(ValueError, "acceptance distribution"):
+            bench.candidate_pair("mtp-q4-ordered", metrics, dict(metrics, accepted_per_round=[6, 2, 0]))
+
+    def test_rejects_mtp_mismatch_at_launch(self):
+        args, _ = self.setup_inplace()
+        path = self.paths["binary"]
+        original = path.read_text()
+        self.assertEqual(self.run_bench(*args), 1)
+        self.assertIn("GGUF-in-place expert route not confirmed", self.stderr.getvalue())
+        original += "\nprint('strata generate: experts via mmap (--mmap-experts; the GGUF shards in place, no experts.bin)', file=sys.stderr)\n"
+        path.write_text(original)
+        self.assertEqual(self.run_bench(*args, "--out", str(path.parent / "bad-mtp")), 1)
+        self.assertIn("MTP expert layout not confirmed", self.stderr.getvalue())
+        path.write_text(original + "\nprint('strata mtp: draft layer loaded (native Q4_K/Q4_K), 200 MiB', file=sys.stderr)\n")
+        self.assertEqual(self.run_bench(*args, "--out", str(path.parent / "good")), 0, self.stderr.getvalue())
+        matched = ("--session3-controls", "--out", str(path.parent / "matched"))
+        self.assertEqual(self.run_bench(*args, *matched), 1)
+        self.assertIn("cap-aware cache route did not run", self.stderr.getvalue())
+        code = path.read_text().replace("rounds of 5", "rounds of 3")
+        code += "\nprint('strata generate: cap-aware cache room 9600 MiB after 32 MiB pending', file=sys.stderr)\n"
+        path.write_text(code)
+        self.assertEqual(self.run_bench(*args, "--session3-controls", "--out", str(path.parent / "matched-good")),
+                         0, self.stderr.getvalue())
+
+    def test_dense_t1_pair_uses_no_drafter_on_both_sides(self):
+        path = self.paths["binary"]
+        code = path.read_text().replace(
+            "print('strata mtp: draft head over 4 tokens (1.1 MiB)', file=sys.stderr)",
+            "assert '--mtp' not in sys.argv and '--suffix-draft' in sys.argv")
+        code += """
+print('accepted per round 0:2 1:0 2:0 3:0 4:0')
+if os.environ['STRATA_FUSE_DENSE_T1'] == '1':
+    print('strata dense T1: fused 2048x(8192+4096) gfx1101', file=sys.stderr)
+"""
+        path.write_text(code)
+        self.assertEqual(self.run_bench("--arm", "dense-t1-pair"), 0, self.stderr.getvalue())
+        report = json.loads((self.paths["out"] / "report.json").read_text())
+        self.assertTrue(all("--mtp" not in cmd and cmd[cmd.index("--mtp-max-t") + 1] == "1"
+                            for cmd in report["commands"].values()))
+        self.assertTrue(all(r["measured_candidate_dispatch"] == (r["side"] == "B") for r in report["runs"]))
+
+    def test_ordered_mtp_has_no_lookup_and_needs_neural_proposals(self):
+        totals = dict(rounds=5, width=3, drafts=5, accepted=3)
+        text = "accepted per round 0:3 1:1 2:1"
+        ev = bench.mode_evidence(text, totals, 8, False, False, suffix_disabled=True)
+        self.assertEqual(ev["draft_sources"]["mtp"], {"offered": 5, "accepted": 3})
+        for bypass in ("suffix drafts 0 windows, drafts accepted 0 of 0", "lookup chain 1 windows"):
+            with self.assertRaisesRegex(ValueError, "must not use suffix/lookup"):
+                bench.mode_evidence(text + "\n" + bypass, totals, 8, False, False, suffix_disabled=True)
 
     def test_qsa_prefix_needs_matching_uncounted_dispatch_and_stride(self):
         # Controlled child process: a switch is not evidence the kernel was selected.
@@ -844,6 +1007,23 @@ print(f"strata PLE image: offset=0 tokens=4096 native=1 f16=0 low=0 expanded={3*
                 list(bench.committed(file, 1, 3, 2, dict(totals, accepted=accepted)))
 
     def test_arm_contracts(self):
+        # The ordered arm intentionally refuses a tiny draft table. Build the
+        # real ID count while retaining a small header-only dry-run fixture.
+        p = self.paths
+        p["vocab"].write_bytes(struct.pack("<95324i", *range(95324)))
+        native = bytearray(p["native"].read_bytes())
+        output = b"output.weight"
+        struct.pack_into("<Q", native, native.index(output) + len(output) + 12, 248320)
+        p["native"].write_bytes(native)
+        index = p["pack"] / "index.txt"
+        index.write_text(index.read_text().replace(" 1024 4 ", " 1024 248320 "))
+        for name in ("experts.bin.src.json", "conversions.json"):
+            meta = p["pack"] / name
+            doc = json.loads(meta.read_text())
+            doc["source_sha256"] = [hashlib.sha256(native).hexdigest()]
+            if "index_sha256" in doc:
+                doc["index_sha256"] = hashlib.sha256(index.read_bytes()).hexdigest()
+            meta.write_text(json.dumps(doc))
         for arm in bench.ARMS:
             self.stdout.seek(0)
             self.stdout.truncate()
@@ -860,8 +1040,10 @@ print(f"strata PLE image: offset=0 tokens=4096 native=1 f16=0 low=0 expanded={3*
                 opts.extend(["--compute-card", "card2"])
             if arm == "nibble-layer":
                 opts.extend(["--nibble-layer", "4"])
+            if arm == "mtp-q4-ordered":
+                opts.extend(["--max-new", "8"])
             if arm in ("ple-copy", "ple-q8-transfer", "ple-q8-image", "ple-compact-plan",
-                       "ple-dense-read", "mtp-lookup-handoff", "qsa-pair-reload"):
+                       "ple-dense-read", "mtp-lookup-handoff", "qsa-pair-reload", "h11p-iq3-wide"):
                 self.paths["tokens"].write_text("2 " * 16386)
             if arm in bench.STREAMED_KV_ARMS:
                 self.paths["tokens"].write_text("2 " * 16386)
@@ -873,8 +1055,8 @@ print(f"strata PLE image: offset=0 tokens=4096 native=1 f16=0 low=0 expanded={3*
             self.assertEqual(self.run_bench(*opts), 0, arm)
             plan = json.loads(self.stdout.getvalue())
             a, b = (plan["commands"][side] for side in "AB")
-            self.assertEqual("--mtp-q4" in a, arm == "q4-packed")
-            self.assertEqual("--mtp-q4" in b, arm in ("q4-packed", "q4-head"))
+            self.assertEqual("--mtp-q4" in a, arm in ("q4-packed", "mtp-q4-ordered"))
+            self.assertEqual("--mtp-q4" in b, arm in ("q4-packed", "q4-head", "mtp-q4-ordered"))
             self.assertEqual(a == b, arm not in ("profile", "q4-head", "compute-profile", "spec-2", "spec-4"))
             self.assertEqual(plan["env"]["A"] == plan["env"]["B"], arm in ("profile", "q4-head", "compute-profile", "spec-2", "spec-4"))
             self.assertNotIn("STRATA_MTP_ROOM_MIN", plan["env"]["A"])

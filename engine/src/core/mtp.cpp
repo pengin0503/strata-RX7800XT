@@ -43,13 +43,6 @@
 #include "strata/kernels/ngram.hpp"
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/kernels/mtp_q4_packed.hpp"
-#if defined(STRATA_USE_HIP)
-namespace strata::kernels::mtp_q4_packed {
-void project_argmax_prob(const uint8_t* packed, const void* xq, int rows, int cols,
-                         const int32_t* dvocab, void* scratch, int32_t* out_ids,
-                         float* out_probs, void* stream);
-}  // namespace strata::kernels::mtp_q4_packed
-#endif
 
 #include <algorithm>
 #include <mutex>

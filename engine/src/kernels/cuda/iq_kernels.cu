@@ -701,6 +701,27 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     if ((em0d == 7 || em0d == 8) && lds_down_ok) {
         const dim3 gl((unsigned) ((L.n_embd + LDS_RB - 1) / LDS_RB), (unsigned) cap_groups);
         const size_t sh = (size_t) lds_nt * (size_t) (L.n_ff / 32) * sizeof(block_q8_1);
+        static const bool use_n16_split = [] {
+            const char* v = std::getenv("STRATA_DOWN_LDS_N16");
+#if defined(__HIP_PLATFORM_AMD__)
+            return v == nullptr || v[0] != '0';
+#else
+            return v != nullptr && v[0] == '1' && v[1] == '\0';
+#endif
+        }();
+        if (use_n16_split && L.n_ff == 512 && !g_qwen4_subwarp &&
+            (L.d_type == 16 || L.d_type == 17 || L.d_type == 18 || L.d_type == 21 || L.d_type == 22)) {
+            switch (L.d_type) {
+                case 16: native_down_lds_n16_kernel<16><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, lds_nt); break;
+                case 17: native_down_lds_n16_kernel<17><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, lds_nt); break;
+                case 18: native_down_lds_n16_kernel<18><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, lds_nt); break;
+                case 21: native_down_lds_n16_kernel<21><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, lds_nt); break;
+                case 22: native_down_lds_n16_kernel<22><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, lds_nt); break;
+                default: break;
+            }
+            check("native_expert_grouped/down_n16");
+            return;
+        }
         switch (L.d_type) {
             case 8:  native_down_lds_kernel<8><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, lds_nt, g_qwen4_subwarp); break;
             case 12: native_down_lds_kernel<12><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, lds_nt, g_qwen4_subwarp); break;

@@ -16,6 +16,7 @@
 #include "strata/core/zero_copy_moe_mailbox.hpp"
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/kernels/gdn_commit_log.hpp"
+#include "strata/kernels/router_top10.hpp"
 #include "strata/core/verify.hpp"
 #include "verify_logprob_rows.hpp"
 #include "strata/core/verify_roctx.hpp"

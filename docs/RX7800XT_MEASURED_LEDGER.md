@@ -782,3 +782,34 @@ Path('needle.ids').write_text(' '.join(map(str,ids)))
 **Decision.** Experimental. 3.94% higher code median under matched routing, 11.34% lower TTFT and 52.25% fewer host blobs. All retained runs had zero expert file reads for prefill/decode, zero used swap and zero pswpin/out deltas. Swap remained configured. Direct PLE and startup reads are intentional. Card samples can miss brief peaks. Further idle-host runs, longer quality comparisons and sustained validation remain open.
 
 **Verification.** 18/18 selected q4_lite CTests passed, including GR at 2048/4/256 with both Q8_1 trees, both MTP live graph cases, two HC paired modes, three HC FP16 modes, shared prefill fusion, QSA gate Wave32, fused RoPE and 17 cache assertions. Swift benchmark harness 50/50. The four historical Wave25 assertions described above remain separate.
+
+---
+
+### 2026-12-15 (Session 2) — 126th-Token Spec Divergence Fix, Opt-In Sweep, Swift Expert Profile, Low-VGPR `native_down_lds_n16_kernel` & 18-Task Quality Baseline
+
+**Environment:** Ubuntu 24.04.5 LTS, apt ROCm 10.2 (`gfx1101`, RX 7800 XT display `15360 MiB`, `pp_power_profile_mode=5 COMPUTE`), `STRATA_HC_Q8=0`, `STRATA_KV_FP8=0`, `STRATA_DRIVE_TEMP` UNSET, `0-SSD PASS` (`pswpin=0`, `pswpout=0`, `0` expert file reads across all runs). Target: Swift Heretic `GSQ-RCO-IQ3_XXS` + `PLE-Q8_0` (`--ple-io direct`) + `mtp-rt-q4` + `draft_vocab_ja_code_95k.bin`, `STRATA_VRAM_FIT_MODE=cap`, `--expert-cache auto --expert-cache-per-layer --resident-experts`.
+
+1. **Root-Caused & Fixed Plain vs Speculative 126th-Token Divergence (`verify_record_ffn.inl`):**
+   - `STRATA_NATIVE_ROUTER_256=1` called FP32 `native_router_topk` (`route_decode_k<256,8>`) for `T>1` while `T=1` used double-precision Wave32 1-wave `router_top10_w32_256_kernel`, causing `max_abs=0.16155` at `pos=37` accumulating to `KLD=0.136` and a Top-1 flip at token 126 (`pos=161`).
+   - Unified `verify_record_ffn.inl` (`NE==256 && K==8`) to call `router_top10(...)`. Result: **256-token plain vs speculative bit-exact match (`max_abs_diff = 0.000000`, `top1_mismatches = 0`)** with faster verify wait (`15.647 → 15.509 ms/rnd`).
+2. **8K Prefill (`fresh8.ids`, 8,192 tok) Opt-In Sweep & Combo:**
+   - Base (`STRATA_VRAM_FIT_MODE=cap`, `STRATA_PREFILL_CPU_SHARE=0`): `2,194.54 tok/s` (`3,732.9 ms`).
+   - Individual wins: `STRATA_PF_HC_FUSE=1` **`2,717.93 tok/s`** (`+23.8%`), `STRATA_PF_MOE_FUSED_DEQUANT=1` **`2,737.78 tok/s`** (`+24.8%`), GDN+WMMA (`STRATA_GDN_CHUNKED=1 STRATA_GDN_FUSE_GFX11=1 STRATA_WMMA_SPLITK_HINTS=1 STRATA_IQ3S_MT1=1`) **`2,271.11 tok/s`** (`+3.5%`).
+   - Combined (`+ PF_H11P_B_SHORT + PF_SHARED_PFG + PF_ROUTE_LOCAL + PF_QSA_SCORE_COMPACT + PF_QSA_PAIR_RELOAD + PF_SKIP_ATTN_MIX_STORE`): **`3,858.49 tok/s`** (`2,123.1 ms`, **`+75.8%`**; GPU timeline `1,996 ms` = `4,104 tok/s`: MoE `511 ms`, GDN `489 ms`, QSA `404 ms`, HC `329 ms`, Router+Shared `111 ms`).
+3. **Decode 16-Config Opt-In Sweep (Code 256 tok, `--pcie-frac 1`, all bit-exact `hash=19ed652747d4`, `ΔKLD=0`):**
+   - Base (`cap`): `127.68 tok/s` (`wait 14.698 ms`, `mtp 1.679 ms`).
+   - Confirmed bit-exact winners: `STRATA_SH_STREAM=1` **`134.51 tok/s`** (`+5.35%`, `-0.991 ms/rnd`), `STRATA_EXP_MODE_DEC=7 + MEGA_FUSE + PERMLANE + GDN_STATE_VEC2` **`131.81 tok/s`** (`+3.23%`, `-0.587 ms/rnd`), `--mtp-q4 head + STRATA_MTP_Q4_PACKED=1` **`130.56 tok/s`** (`+2.26%`, `mtp 1.679 → 1.395 ms`), `STRATA_FUSE_DENSE_PROJ=1` **`129.28 tok/s`** (`+1.25%`, `-0.199 ms/rnd`), and on Plain `T=1`: `STRATA_GDN_ROLLING_COMMIT=1` (`87.22 → 89.85 tok/s`, `wait 10.003 → 9.808 ms`).
+   - Combined (old `UD-IQ3_S` profile): Code Spec `138.64 tok/s` (exact) / `147.13 tok/s` (CPU-share hybrid, `wait 10.983 ms`); JA Spec `105.82 → 119.20 tok/s` (`+12.6%`); Plain `T=1` `75.28 → 89.85 tok/s` (`+19.4%`).
+4. **Swift Heretic Dedicated Expert Profile (`expert-profile-swift-heretic.bin`, 4 disjoint training prompts, knapsack `hits/byte`):**
+   - Held-out Code Spec (`--pcie-frac 1`): `139.64 → 147.78 tok/s` (`+5.83%`, PCIe misses `0.57 → 0.38/L`, RAM blobs `-35%`).
+   - Held-out Code Plain `T=1`: `90.26 → 91.06 tok/s` (PCIe misses `0.13 → 0.07/L`, RAM blobs `-47%`, bit-exact).
+   - Held-out JA Spec: `wait 13.645 → 13.490 ms` (PCIe misses `0.73 → 0.63/L`).
+5. **Low-VGPR `native_down_lds_n16_kernel<TD>` (`iq_kernels_lds_fused.cuh`, HIP default ON, `STRATA_DOWN_LDS_N16=0` opt-out):**
+   - Eliminated the 200-VGPR occupancy cliff in monolithic `native_down_lds_kernel<21>` (`rocprofv3`) for `n_ff==512` planar IQ formats (`16,17,18,21,22`).
+   - Code Spec (`--pcie-frac 1`, bit-exact): `148.22 → 150.62 tok/s` (`wait 13.047 → 12.813 ms`, `+1.62%`).
+   - Code Plain `T=1` (`--pcie-frac 1`, bit-exact): `91.22 → 92.10 tok/s` (`wait 9.633 → 9.526 ms`, `+0.96%`).
+6. **32K Needle 3/3 Verification (Full Winning Combo + Swift Profile + `n16`):**
+   - 32K Prefill (`32,767 tok`): `2,445 → 3,517.63 tok/s` (`+43.9%`, `9,315.1 ms`, TTFT `15,244 ms`), **Needle `3/3` PASS** (`TQ-81736`, `OX-49215`, `SZ-63084`), `0-SSD PASS`.
+7. **18-Task Quality Evaluation (`tools/task_quality_harness.py`, `swift-heretic-iq3xxs-q8ple`, `seed=42, temp=0`):**
+   - Baseline (`--no-thinking`, `max-tokens 512`, [report](bench-results/swift-quality-18task-base-20261215.json)): **`GOLD` (`16/18`, 88.89%)** — `JA 6/6` (mean `93.3`, hard leaks `0`, soft leaks `3`), `Code 5/6`, `Reason 5/6`, `111.55 tok/s` aggregate (`32.69s`), `0-SSD PASS`.
+   - Thinking ON (`--reasoning-budget 512`, `max-tokens 1024`, [report](bench-results/swift-quality-18task-think512-20261215.json)): **`Reason 6/6` (100%)** (`reason_01_mod_exp` fixed; `ja_01/03/06` lifted), but `ja_02` had 1 hard leak and `code_03` hit 1024-token truncation (`15/18`, `121.28 tok/s` aggregate). Actionable takeaway: task-adaptive thinking policy + true `output.weight` (`2048×248320`) JA-fix LoRA / PLE projection-fit repack.

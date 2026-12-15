@@ -146,8 +146,10 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     prelaunched_ = 0;
     if (!pre && pre_launch_ && !pre_launch_(cs_, err)) return false;   // (a prelaunched window's was served with the first stage's)
     if (!pre) refresh_ar();
-    // STRATA_SELECT_LONG: the select kernels this window's context pays off with (the same on every stage)
-    sel_long_ = select_long_on() && pos0 + T >= select_long_at() ? 1 : 0;
+    // The QSA select variant for this window's context: dense identity, long-context, or normal.
+    const int sel_variant_now = verify_select_variant(pos0, T, cap_);
+    sel_dense_ = sel_variant_now == 2;
+    sel_long_ = sel_variant_now == 1;
     const bool alesha_active =
         ss.alesha_loop != nullptr && ss.alesha_loop->is_active() &&
         ss.alesha_gpu != nullptr && ss.alesha_gpu->base != nullptr &&
@@ -166,7 +168,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         return false;
     }
     if (!capture(T, err) || !capture_commit(err)) return false;
-    begin_head_replay(ar_off_ ? exec_nr_[sel_long_][T] : exec_[sel_long_][T]);
+    begin_head_replay(ar_off_ ? exec_nr_[sel_variant_now][T] : exec_[sel_variant_now][T]);
     const char* async_launch_env = std::getenv("STRATA_VERIFY_ASYNC_LAUNCH");
     const bool threaded_launch = async_launch_env != nullptr && async_launch_env[0] == '1';
     // The instrumented launch itself can wait for service. A split's helper
@@ -176,6 +178,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     if (chain) {   // capture the next stage's window here, on this thread, so the helper only stages and launches
         const OnDevice on_next(next_->device_);
         next_->refresh_ar();                     // #871: the variant its prelaunch and its run() will both use
+        next_->sel_dense_ = sel_dense_;
         next_->sel_long_ = sel_long_;
         if (!next_->capture(T, err) || !next_->capture_commit(err)) return false;
     }
@@ -207,7 +210,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     std::optional<HostGraphLaunch> launch_o;   // (not set when the previous stage launched this window already)
     const bool test_stall = g_test_stall > 0 && windows + 1 == g_test_stall;   // #267 test hook (off: false)
     bool flag_raised = false;   // the PLE flag went up before the launch (early_ple_flag_mode)
-    bool& graph_launched = ar_off_ ? launched_nr_[sel_long_][T] : launched_[sel_long_][T];
+    bool& graph_launched = ar_off_ ? launched_nr_[sel_variant_now][T] : launched_[sel_variant_now][T];
     const int ple_flag_mode = (!pre && ar_on() && !test_stall) ? early_ple_flag_mode() : 0;
     if (ple_flag_mode == 1 || (ple_flag_mode == 2 && !graph_launched)) {
         if (do_ple) {
@@ -271,7 +274,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         }
         HostGraphLaunchWorker* reuse_worker = threaded_launch && env_on("STRATA_VERIFY_REUSE_LAUNCH_THREAD")
             ? &launch_worker_ : nullptr;
-        launch_o.emplace(ar_off_ ? exec_nr_[sel_long_][T] : exec_[sel_long_][T], cs_, device_, threaded_launch,
+        launch_o.emplace(ar_off_ ? exec_nr_[sel_variant_now][T] : exec_[sel_variant_now][T], cs_, device_, threaded_launch,
                          [this] { if (!released_.load()) (void) release_gpu_waits(5000); }, reuse_worker);
         const cudaError_t le = launch_o->status();
         if (probe_this) {

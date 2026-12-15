@@ -92,7 +92,7 @@
                 if (!q8_attn) quant_in(xm, (int) N);
                 // STRATA_DF_BRANCH: the query side (q and its norm/RoPE/rotation on side 0, the indexer query on side 1)
                 // beside the K/V side; the indexer query joins before the block scores, the query before attention
-                const bool qbr = br && qb;
+                const bool qbr = br && qb && !sel_dense_;
                 if (qbr) {
                     if (!fork(0)) return false;
                     native_mmvq(wq->native_type, wq->native_data, xq_, qfull_ + tb * NH * 2 * HD, (int) N,
@@ -148,6 +148,7 @@
                     }
                 };
                 auto idx_query = [&](cudaStream_t ns) {
+                    if (sel_dense_) return;   // the identity selector never reads the indexer query
                     if (qb) {
                         bf16_gemv_fp32_mmvf_multi(mixed_ + tb * N, N, (const uint16_t*) wiq->data, qidx_ + tb * IQ * ID, IQ * ID,
                                                   N, IQ * ID, n, ns);
@@ -231,6 +232,13 @@
                     if (any_streamed) rows_ok = false;
                 }
                 auto idx_select = [&](cudaStream_t ns) {
+                    if (sel_dense_) {
+                        // Every row's visible cells fit the selection width: emit the identity IDs without
+                        // materializing or scoring a block-score matrix.
+                        qsa_block_topk_ref(nullptr, step_ + tb * kStepCount, n, max_blocks_, cap_, s,
+                                           sel_ + (size_t) tb * cap_, ns);
+                        return;
+                    }
                     if (batch_rec_) {
                         const int n_rows = te - tb;
                         if (stream_opt_ok) {

@@ -94,6 +94,28 @@ int test_argmax(std::mt19937& rng, cudaStream_t s) {
                         ++bad;
                     }
             }
+            // Mapped IDs deliberately exceed the local vocabulary. The probability
+            // must still use the original index, including on repeated scratch reuse.
+            std::vector<int32_t> table(n);
+            for (int i = 0; i < n; ++i) table[i] = 2 * n - i;
+            auto* d_table = dev<int32_t>(n);
+            up(d_table, table);
+            const auto local = down(d_ref, rows);
+            const auto expected = down(d_p1, rows);
+            for (int rep = 0; rep < 3; ++rep) {
+                up(d_out, local);
+                draft_top_prob(d_l, rows, n, d_out, d_table, d_p2, st, s);
+                check(cudaStreamSynchronize(s), "draft_top_prob");
+                const auto mapped = down(d_out, rows);
+                const auto probs = down(d_p2, rows);
+                for (int r = 0; r < rows; ++r) {
+                    if (mapped[r] != table.at(local[r]) || std::memcmp(&expected[r], &probs[r], sizeof(float))) {
+                        if (bad < 5) std::printf("  draft_top_prob mismatch n=%d row=%d\n", n, r);
+                        ++bad;
+                    }
+                }
+            }
+            (void) cudaFree(d_table);
             (void) cudaFree(d_l); (void) cudaFree(d_ref); (void) cudaFree(d_out); (void) cudaFree(d_p1); (void) cudaFree(d_p2);
         }
     }
@@ -248,6 +270,20 @@ void bench_head_ops(cudaStream_t s) {
             const double us_pm = time_fn([&] { row_top_prob_split(d_l, rows, n, d_out, d_p, st, s); });
             std::printf("  V=%6d rows=%d: greedy 1-blk %6.2f us -> argmax_rows %6.2f us (x%.2f) | top_prob 1-blk %6.2f us -> split %6.2f us (x%.2f)\n",
                         n, rows, us_g1, us_gm, us_g1 / us_gm, us_p1, us_pm, us_p1 / us_pm);
+            if (multi_block_head_ops()) {
+                // Keep IDs valid across iterations without an extra reset kernel.
+                std::vector<int32_t> identity(n);
+                for (int i = 0; i < n; ++i) identity[i] = i;
+                auto* table = dev<int32_t>(n);
+                up(table, identity);
+                const double separate = time_fn([&] {
+                    row_top_prob_split(d_l, rows, n, d_out, d_p, st, s);
+                    map_ids(d_out, table, rows, s);
+                });
+                const double draft = time_fn([&] { draft_top_prob(d_l, rows, n, d_out, table, d_p, st, s); });
+                std::printf("  V=%6d rows=%d: split + map %.3f us, draft_top_prob %.3f us\n", n, rows, separate, draft);
+                (void) cudaFree(table);
+            }
             (void) cudaFree(d_l); (void) cudaFree(d_out); (void) cudaFree(d_p);
         }
     }

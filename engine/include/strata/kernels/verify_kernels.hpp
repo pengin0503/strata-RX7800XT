@@ -250,6 +250,10 @@ void or_u32_rows(uint32_t* dst, const uint32_t* src, int n, void* stream);
 uint64_t row_top_prob_scratch_bytes(int n_rows);
 void row_top_prob_split(const float* logits, int n_rows, int n_vocab, const int32_t* ids, float* probs, void* scratch,
                         void* stream);
+/// Compute draft probabilities using local IDs, then optionally map them in place.
+/// Same scratch contract as row_top_prob_split. dvocab has n_vocab entries when supplied.
+void draft_top_prob(const float* logits, int n_rows, int n_vocab, int32_t* ids, const int32_t* dvocab,
+                    float* probs, void* scratch, void* stream);
 /// Opt-in STRATA_QWEN4_DRAFT_HEAD2=1 (Delta-KLD=0.0): zero-atomic 2-pass Wave32 fused argmax + top-1 softmax
 /// probability + optional `dvocab` id mapping (lowest-index tie-break, NaN never picked, 0 when no value > -inf).
 /// `scratch` holds `draft_head2_scratch_bytes(n_rows)` bytes (fits inside `argmax_rows_scratch_bytes(n_rows)`).

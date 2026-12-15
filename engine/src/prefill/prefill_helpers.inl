@@ -365,7 +365,8 @@ void run_qsa_kv_append(ImplT& m, const core::QsaState& st, const strata::kernels
 template <typename ImplT>
 bool run_qsa_q_and_indexer_prep(ImplT& m, const core::QsaState& st, const strata::kernels::QsaShapes& s,
                                 const core::WeightRef* wqn, const core::WeightRef* wiqn, const core::WeightRef* wikn,
-                                int64_t T, int64_t p0, cudaStream_t cs, PfTimer& pt, std::string& err) {
+                                int64_t T, int64_t p0, cudaStream_t cs, bool need_indexer_query, PfTimer& pt,
+                                std::string& err) {
     if (qsa_fuse_nr()) {
         rms_rope_rows(m.Qf, kQFull, 2 * kHeadDim, m.q, kQW, (const float*) wqn->data, T, kNHead, kHeadDim, EPS, p0,
                       strata::kernels::rope_scaling(), cs);
@@ -375,12 +376,14 @@ bool run_qsa_q_and_indexer_prep(ImplT& m, const core::QsaState& st, const strata
         rope(m.q, T, kNHead, kHeadDim, kQW, p0, strata::kernels::rope_scaling(), cs);
     }
     if (st.kv_rot) strata::kernels::fwht256_inplace_cuda(m.q, T * kNHead, cs);
-    if (qsa_fuse_nr()) {
-        rms_rope_rows(m.q_idx, kIdxQW, kIdxK, m.q_idx, kIdxQW, (const float*) wiqn->data, T, kIdxQHeads, kIdxK, EPS, p0,
-                      strata::kernels::rope_scaling(), cs);
-    } else {
-        rms_rows(m.q_idx, (const float*) wiqn->data, T * kIdxQHeads, kIdxK, kIdxK, EPS, cs);
-        rope(m.q_idx, T, kIdxQHeads, kIdxK, kIdxQW, p0, strata::kernels::rope_scaling(), cs);
+    if (need_indexer_query) {
+        if (qsa_fuse_nr()) {
+            rms_rope_rows(m.q_idx, kIdxQW, kIdxK, m.q_idx, kIdxQW, (const float*) wiqn->data, T, kIdxQHeads, kIdxK, EPS,
+                          p0, strata::kernels::rope_scaling(), cs);
+        } else {
+            rms_rows(m.q_idx, (const float*) wiqn->data, T * kIdxQHeads, kIdxK, kIdxK, EPS, cs);
+            rope(m.q_idx, T, kIdxQHeads, kIdxK, kIdxQW, p0, strata::kernels::rope_scaling(), cs);
+        }
     }
     const strata::kernels::QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos};
     pt.mark(kPfQsaIdx, cs);
@@ -534,4 +537,3 @@ struct KvaTap {
     }
 };
 }  // namespace
-

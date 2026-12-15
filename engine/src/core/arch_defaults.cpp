@@ -555,7 +555,6 @@ std::vector<std::string> apply_arch_defaults(const char* gcn_arch, bool integrat
             // Apply Linux ROCm 10.2 gfx1101 runtime defaults (async SDMA, MALL kernarg, 15872 MiB headless cap)
             // and safety warnings (GPU_MAX_HW_QUEUES=1/6, HSA_ENABLE_SDMA=0, STRATA_DRIVE_TEMP, VRAM cap).
             apply_gfx1101_linux_rocm_guard(gcn_arch, integrated, kWinHost);
-            (void) apply_rx7800xt_waste_cut_env(gcn_arch);
 
             std::vector<std::string> ex11;
             ex11.reserve(32);
@@ -580,13 +579,23 @@ std::vector<std::string> apply_arch_defaults(const char* gcn_arch, bool integrat
                 std::fprintf(stderr, "\n");
             }
             const std::vector<std::string> swift11 = apply_env_table(gfx11_swift_env(
-                gcn_arch, std::strcmp(strata::core::kGeometryName, "q4_lite") == 0, strata::qwen_defaults_026()));
+                gcn_arch, std::strcmp(strata::core::kGeometryName, "q4_lite") == 0, strata::qwen_defaults_026(), kWinHost));
             if (!swift11.empty()) {
                 std::fprintf(stderr, "strata: gfx11 Swift q4_lite: %zu additional fast switches on by default "
                                      "(STRATA_GFX1101_SWIFT_DEFAULTS=0, STRATA_GFX11_WMMA_DEFAULTS=0 or STRATA_GFX11_DEFAULTS=0 "
                                      "turns them off; NAME=0 turns one off): ",
                              swift11.size());
                 print_switch_list(swift11);
+                std::fprintf(stderr, "\n");
+            }
+            const auto waste11 = apply_rx7800xt_waste_cut_env(gcn_arch);
+            if (!waste11.empty()) {
+                std::fprintf(stderr, "strata: gfx11 Swift/q4_lite: %zu bit-exact waste-cut switches on (STRATA_RX7800XT_WASTE_CUT=0 "
+                                     "or NAME=0 turns one off): ", waste11.size());
+                std::vector<std::string> names;
+                names.reserve(waste11.size());
+                for (const auto& kv : waste11) names.push_back(kv.first);
+                print_switch_list(names);
                 std::fprintf(stderr, "\n");
             }
             const std::vector<std::string> par11 = apply_env_table(gfx11_discrete_parallel_env(gcn_arch, batch_slots));

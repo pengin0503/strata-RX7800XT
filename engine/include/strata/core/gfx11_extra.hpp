@@ -150,7 +150,7 @@ inline bool gfx11_swift_defaults_disabled(bool defaults026) noexcept {
 }
 
 inline std::vector<std::pair<std::string, std::string>> gfx11_swift_env(
-    const char* gcn_arch, bool q4_lite_geometry, bool defaults026) {
+    const char* gcn_arch, bool q4_lite_geometry, bool defaults026, bool windows) {
     std::vector<std::pair<std::string, std::string>> t;
     if (!q4_lite_geometry || !strata::kernels::gfx_arch_is(gcn_arch, "gfx1101") ||
         gfx11_swift_defaults_disabled(defaults026))
@@ -162,7 +162,9 @@ inline std::vector<std::pair<std::string, std::string>> gfx11_swift_env(
         {"STRATA_RDNA_KQ_ALL", "1"},
         {"STRATA_QSA_PATTN_W32", "1"},
         {"STRATA_PF_HC_FUSE", "1"},
+        {"STRATA_RX7800XT_WASTE_CUT", "1"},
     };
+    if (!windows) t.emplace_back("STRATA_SH_STREAM", "1");
     return t;
 }
 

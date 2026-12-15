@@ -4,6 +4,7 @@
 // src/core/gfx11_extra_test.cpp - discrete RDNA3 (gfx1100 / gfx1101 / gfx1102) defaults and off switches (no GPU needed).
 #include "strata/core/arch_defaults.hpp"
 #include "strata/core/gfx11_extra.hpp"
+#include "strata/core/rx7800xt_waste_cut.hpp"
 #include "strata/core/tail_skip_default.hpp"
 #include "strata/core/v7_think_controls.hpp"
 #include "strata/kernels/rdna3_wddm_guard.hpp"
@@ -46,8 +47,10 @@ static void clear_all_gfx11_vars() {
     unset_var("STRATA_GFX11_WMMA_DEFAULTS");
     unset_var("STRATA_GFX1101_V7");
     unset_var("STRATA_GFX1101_SWIFT_DEFAULTS");
+    unset_var("STRATA_RX7800XT_WASTE_CUT");
+    for (const auto& sw : strata::core::kRx7800XtWasteCutSwitches) unset_var(sw.name);
     for (const char* k : {"STRATA_FUSE_DENSE_PROJ", "STRATA_Q8_WAVE", "STRATA_RDNA_Q6K_V2",
-                          "STRATA_RDNA_KQ_ALL", "STRATA_QSA_PATTN_W32", "STRATA_PF_HC_FUSE"})
+                          "STRATA_RDNA_KQ_ALL", "STRATA_QSA_PATTN_W32", "STRATA_PF_HC_FUSE", "STRATA_SH_STREAM"})
         unset_var(k);
     unset_var("STRATA_MOE_DECOUPLED_K1");
     unset_var("STRATA_LOOP_LAYER_K2");
@@ -103,19 +106,23 @@ int main() {
 
     // 1b. Swift/q4_lite gfx1101 extra fast paths: geometry/arch-gated and individually overridable
     {
-        const auto sw = gfx11_swift_env("gfx1101", true, false);
-        CHECK(sw.size() == 6);
+        const auto sw = gfx11_swift_env("gfx1101", true, false, true);
+        CHECK(sw.size() == 7);
         CHECK(has_kv(sw, "STRATA_FUSE_DENSE_PROJ", "1"));
         CHECK(has_kv(sw, "STRATA_Q8_WAVE", "1"));
         CHECK(has_kv(sw, "STRATA_RDNA_Q6K_V2", "1"));
         CHECK(has_kv(sw, "STRATA_RDNA_KQ_ALL", "1"));
         CHECK(has_kv(sw, "STRATA_QSA_PATTN_W32", "1"));
         CHECK(has_kv(sw, "STRATA_PF_HC_FUSE", "1"));
-        CHECK(gfx11_swift_env("gfx1101", false, false).empty());
-        CHECK(gfx11_swift_env("gfx1100", true, false).empty());
-        CHECK(gfx11_swift_env("gfx1101", true, true).empty());
+        CHECK(has_kv(sw, "STRATA_RX7800XT_WASTE_CUT", "1"));
+        const auto sw_lin = gfx11_swift_env("gfx1101", true, false, false);
+        CHECK(sw_lin.size() == 8);
+        CHECK(has_kv(sw_lin, "STRATA_SH_STREAM", "1"));
+        CHECK(gfx11_swift_env("gfx1101", false, false, false).empty());
+        CHECK(gfx11_swift_env("gfx1100", true, false, false).empty());
+        CHECK(gfx11_swift_env("gfx1101", true, true, false).empty());
         put_var("STRATA_GFX1101_SWIFT_DEFAULTS", "0");
-        CHECK(gfx11_swift_env("gfx1101", true, false).empty());
+        CHECK(gfx11_swift_env("gfx1101", true, false, false).empty());
         unset_var("STRATA_GFX1101_SWIFT_DEFAULTS");
     }
 
@@ -127,7 +134,7 @@ int main() {
     put_var("STRATA_GFX11_WMMA_DEFAULTS", "0");
     CHECK(!gfx11_discrete_exact_env("gfx1100", false, false).empty());   // exact stays on
     CHECK(gfx11_discrete_wmma_env("gfx1100", false).empty());            // WMMA turns off
-    CHECK(gfx11_swift_env("gfx1101", true, false).empty());
+    CHECK(gfx11_swift_env("gfx1101", true, false, false).empty());
     CHECK(!gfx11_prefill_share_default("gfx1100", false));
     unset_var("STRATA_GFX11_WMMA_DEFAULTS");
 

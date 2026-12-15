@@ -53,7 +53,8 @@ int main() {
     wide.front() = 42;
     wide[5] = wide[chunk + 5] = 60;
     CHECK(load("w 0 0 0 4194312 0 8388620 1 1 0 0 0 0 0 4 8388616 0 1 0\n", wide, 2 * chunk + 12));
-    CHECK(copies == 3 && pinned == 5 * chunk);
+    // The conversion input is pageable, so only the two DMA output slots are pinned.
+    CHECK(copies == 3 && pinned == 4 * chunk);
     CHECK(arena[0] == 42 && arena[6] == 128 && arena[7] == 63);
     CHECK(arena[2 * chunk + 6] == 128 && arena[2 * chunk + 7] == 63);
     std::printf("widened: %zu pinned bytes, %zu uploads\n", pinned, copies);

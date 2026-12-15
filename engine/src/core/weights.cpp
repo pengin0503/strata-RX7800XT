@@ -25,7 +25,7 @@
 namespace strata::core {
 namespace {
 
-// Two pinned DMA slots and one shared CPU conversion input (20 MiB worst case).
+// Two pinned DMA slots and one shared pageable CPU conversion input (scratch is never read by the GPU).
 // Overlaps NVMe/page-cache fread + Zen 5 conversion with async PCIe H2D DMA to RX 7800 XT VRAM.
 constexpr uint64_t CHUNK = 4ull << 20;
 constexpr uint64_t kDefaultPrefaultWindow = 64ull << 20;  // 64 MiB bounded lookahead to prevent page-cache/SSD thrash
@@ -678,7 +678,9 @@ bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t a
     // CPU finishes each conversion before enqueueing, so its input can be
     // reused immediately. Verbatim reads land directly in the upload slot.
     const uint64_t stride = (slot_bytes + 255) & ~uint64_t{255};
-    const uint64_t stage_bytes = 2 * stride + scratch_bytes;
+    const uint64_t stage_bytes = 2 * stride;
+    std::vector<uint8_t> cpu_scratch;
+    if (scratch_bytes) cpu_scratch.resize((size_t) scratch_bytes);
     PinnedGuard stage_arena;
     StreamGuard upload_stream;
     EventPairGuard slot_ev;
@@ -810,7 +812,7 @@ bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t a
                     slot_busy[cur_slot] = false;
                 }
                 uint8_t* const sout = stage + cur_slot * stride + batch_bytes;
-                uint8_t* const sin = s.conv == Conv::Copy ? sout : stage + 2 * stride;
+                uint8_t* const sin = s.conv == Conv::Copy ? sout : cpu_scratch.data();
                 uint64_t read_off = 0, read_off2 = 0;
                 if (add_overflow_u64(r.src_off, s.src_off, read_off) ||
                     add_overflow_u64(read_off, done, read_off2)) {

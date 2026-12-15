@@ -154,6 +154,10 @@ static int check_rounding(bool logit_first) {
 int main(int argc, char** argv) {
     const bool logit_first = argc == 2 && std::strcmp(argv[1], "--logit-first") == 0;
     if (argc != 1 && !logit_first) return 2;
+    int devices = 0;
+    const auto device_status = hipGetDeviceCount(&devices);
+    if (device_status == hipErrorNoDevice || (device_status == hipSuccess && devices == 0)) return 77;
+    CHECK(device_status);
     if (unsetenv("STRATA_HIP_ROUTER_OLD") || unsetenv("STRATA_MOE_DECOUPLED_K1") ||
         unsetenv("STRATA_MOE_DECOUPLED_K2") ||
         (logit_first ? setenv("STRATA_HIP_ROUTER_LOGIT_FIRST", "1", 1) : unsetenv("STRATA_HIP_ROUTER_LOGIT_FIRST")))

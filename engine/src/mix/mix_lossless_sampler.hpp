@@ -122,17 +122,18 @@ public:
         const size_t start = (repeat_last_n > 0 && history.size() > static_cast<size_t>(repeat_last_n))
                                  ? (history.size() - static_cast<size_t>(repeat_last_n))
                                  : 0;
-        thread_local std::vector<int32_t> seen;
-        seen.clear();
-        seen.reserve(history.size() - start);
+        // One bit per token keeps scratch independent of the history length.
+        // A dense reset costs only 19 KiB for a 152K vocabulary.
+        thread_local std::vector<uint64_t> seen;
+        seen.assign(1 + (vocab_size - 1) / 64, 0);
         for (size_t i = start; i < history.size(); ++i) {
-            const int32_t tid = history[i];
-            if (tid >= 0 && static_cast<size_t>(tid) < vocab_size) seen.push_back(tid);
-        }
-        std::sort(seen.begin(), seen.end());
-        seen.erase(std::unique(seen.begin(), seen.end()), seen.end());
-        for (int32_t tid : seen) {
-            float& score = logits[static_cast<size_t>(tid)];
+            const size_t id = static_cast<size_t>(history[i]);
+            if (id >= vocab_size) continue;
+            auto& word = seen[id / 64];
+            const uint64_t bit = uint64_t{1} << (id % 64);
+            if (word & bit) continue;
+            word |= bit;
+            float& score = logits[id];
             if (!std::isfinite(score)) continue;
             score = (score > 0.0f) ? (score / repeat_penalty) : (score * repeat_penalty);
         }

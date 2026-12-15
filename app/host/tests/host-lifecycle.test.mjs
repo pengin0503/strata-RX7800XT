@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createServer } from 'node:net';
 import { fileURLToPath } from 'node:url';
+import { within } from './helpers/within.mjs';
 import { createControl } from '../server/control-runtime.mjs';
 
 /**
@@ -55,11 +56,13 @@ async function startHost(extraEnv = {}, spawnOptions = {}) {
 test('SIGTERM and SIGHUP end the host through the clean shutdown (exit 0)', { skip: process.platform === 'win32' && 'Windows has no SIGTERM/SIGHUP to send' }, async t => {
   for (const signal of ['SIGTERM', 'SIGHUP']) {
     const h = await startHost();
-    t.after(h.done);
+    t.after(async () => {
+      if (h.host.exitCode === null && h.host.signalCode === null) h.host.kill('SIGKILL');
+      await h.done();
+    });
     const exited = new Promise(r => h.host.once('exit', (code, sig) => r({ code, sig })));
     h.host.kill(signal);
-    const result = await Promise.race([exited, delay(20000).then(() => 'timeout')]);
-    assert.notEqual(result, 'timeout', `${signal}: the host did not end`);
+    const result = await within(exited, 20000, `${signal}: the host did not end`);
     assert.deepEqual(result, { code: 0, sig: null }, signal);
   }
 });

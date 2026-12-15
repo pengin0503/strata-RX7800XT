@@ -45,6 +45,8 @@
 #include <cstdio>
 #include <vector>
 
+#include "native_qsa_gate.cuh"
+
 namespace strata::kernels {
 
 bool rdna_q6k_mmvq(const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream);
@@ -125,6 +127,27 @@ void native_quantize_q8_1(const float* x, void* x_q8_1, int n_in, int ncols, voi
                    static_cast<Q81Block*>(x_q8_1), n_total);
     }
     launch_check();
+}
+
+bool try_qsa_gate_q8_1(const float* attn, const float* q_full, const float* staging, void* packed,
+                       int heads, int head_dim, int rows, void* stream) {
+    if ((head_dim != 128 && head_dim != 256) || rows < 1 || rows > MAX_NCOLS || heads < 1 ||
+        heads > std::numeric_limits<int>::max() / head_dim / rows ||
+        !attn || !q_full || !staging || !packed || !stream ||
+        ((reinterpret_cast<std::uintptr_t>(attn) | reinterpret_cast<std::uintptr_t>(q_full) |
+          reinterpret_cast<std::uintptr_t>(staging)) & 15u) || (reinterpret_cast<std::uintptr_t>(packed) & 3u) ||
+        dev_class() != 4 || !mmvq_env_flag("STRATA_Q81_VEC4", true) ||
+        !mmvq_env_flag("STRATA_QSA_GATE_Q8", true)) return false;
+    const int count = heads * rows * (head_dim / Q8K);
+    const unsigned blocks = (unsigned(count) * 8 + QUANT_THREADS - 1) / QUANT_THREADS;
+    auto* out = static_cast<Q81Block*>(packed);
+    auto cs = static_cast<cudaStream_t>(stream);
+    if (head_dim == 128)
+        qsa_gate_vec4_kernel<128><<<blocks, QUANT_THREADS, 0, cs>>>(attn, q_full, out, count);
+    else
+        qsa_gate_vec4_kernel<256><<<blocks, QUANT_THREADS, 0, cs>>>(attn, q_full, out, count);
+    launch_check();
+    return true;
 }
 
 void native_swiglu_quantize_q8_1(const float* gate, const float* up, void* x_q8_1,

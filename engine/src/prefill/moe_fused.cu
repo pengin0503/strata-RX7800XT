@@ -18,6 +18,7 @@
 // for the k of a half-block: mma k index 16h + 4t + j stands for weight (and activation) 16h + t + 4j.  The
 // activations are stored in it (perm32), and a lane's two B registers (h = 0 and 1) are adjacent: one 8-byte load.
 #include "strata/prefill/moe_fused.hpp"
+#include "strata/core/hip_wave32_primitives.cuh"
 #include "strata/prefill/pf_fused_override.hpp"
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/core/emulate.hpp"
@@ -232,12 +233,12 @@ __global__ void __launch_bounds__(kGroupMaxThreads, 1)
 count_kernel(const int32_t* __restrict__ ids, int64_t n, int E, int32_t* __restrict__ cnt) {
     extern __shared__ __align__(16) int32_t hist[];
     for (int e = threadIdx.x; e < E; e += blockDim.x) hist[e] = 0;
-    __syncthreads();
+    STRATA_HIP_LDS_BARRIER();
     for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x) {
         const int e = ids[i];
         if ((unsigned) e < (unsigned) E) atomicAdd(&hist[e], 1);
     }
-    __syncthreads();
+    STRATA_HIP_LDS_BARRIER();
     for (int e = threadIdx.x; e < E; e += blockDim.x)
         if (hist[e]) atomicAdd(&cnt[e], hist[e]);
 }
@@ -247,12 +248,12 @@ __device__ int block_excl_sum(int v, int* total, int* sh) {
     const int lane = threadIdx.x & 31, w = threadIdx.x >> 5, nw = blockDim.x >> 5;
     const int x = warp_incl_scan(v, lane);
     if (lane == 31) sh[w] = x;
-    __syncthreads();
+    STRATA_HIP_LDS_BARRIER();
     if (w == 0) sh[lane] = warp_incl_scan(lane < nw ? sh[lane] : 0, lane);
-    __syncthreads();
+    STRATA_HIP_LDS_BARRIER();
     const int r = x - v + (w > 0 ? sh[w - 1] : 0);
     *total = sh[nw - 1];
-    __syncthreads();   // sh is reused by the next call
+    STRATA_HIP_LDS_BARRIER();   // sh is reused by the next call
     return r;
 }
 
@@ -532,6 +533,22 @@ typedef int w11_i8 __attribute__((ext_vector_type(8)));
 constexpr int W_ROWS = 128;                       // weight rows per work item (GU: 64 features = one H block)
 constexpr int W_THREADS = 256;                    // 8 waves: 4 along the weight rows (32 each) x 2 along the tile (32)
 
+// Non-temporal 16B load for cold expert weight payloads on gfx1101 (preserves 64 MiB MALL for activations/KV).
+__device__ __forceinline__ uint4 nt_load_uint4(const void* p) {
+#if defined(__HIP_DEVICE_COMPILE__) && STRATA_HIP_DEVICE_GFX11 && defined(__has_builtin)
+#if __has_builtin(__builtin_nontemporal_load)
+    const uint64_t* p64 = reinterpret_cast<const uint64_t*>(p);
+    const uint64_t lo = __builtin_nontemporal_load(p64);
+    const uint64_t hi = __builtin_nontemporal_load(p64 + 1);
+    return make_uint4((uint32_t) lo, (uint32_t) (lo >> 32), (uint32_t) hi, (uint32_t) (hi >> 32));
+#else
+    return *reinterpret_cast<const uint4*>(p);
+#endif
+#else
+    return *reinterpret_cast<const uint4*>(p);
+#endif
+}
+
 __device__ __forceinline__ w11_i8 wmma_iu8(w11_i4 a, w11_i4 b, w11_i8 c) {
 #if STRATA_FUSED_W11
     return __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(false, a, true, b, c, false);
@@ -566,16 +583,16 @@ expert_w11_kernel(const Batch b, const Tables tb, const uint8_t* __restrict__ ac
         const int fb = w % NFB, e = tl.x, row0 = tl.y, nrows = min(kTileRows, tb.off[e + 1] - row0);
         const uint8_t* blob = b.blob[e - b.e0];
         const int rbase = fb * W_ROWS;
-        if (w != blockIdx.x) __syncthreads();                     // the previous item is done with srow / wsc / hs
+        if (w != blockIdx.x) STRATA_HIP_LDS_BARRIER();            // the previous item is done with srow / wsc / hs
         if (tid < kTileRows) {
             const int r = row0 + min(tid, nrows - 1);             // rows past the tile's end repeat its last one
             srow[tid] = GU ? src[r] : r;
         }
         {
             const uint4* s4 = reinterpret_cast<const uint4*>(blob + O_SC + (size_t) rbase * NKB * 2);
-            for (int i = tid; i < W_ROWS * NKB / 8; i += W_THREADS) reinterpret_cast<uint4*>(wsc)[i] = s4[i];
+            for (int i = tid; i < W_ROWS * NKB / 8; i += W_THREADS) reinterpret_cast<uint4*>(wsc)[i] = nt_load_uint4(s4 + i);
         }
-        __syncthreads();
+        STRATA_HIP_LDS_BARRIER();
         const bool on = 32 * wn < nrows;                          // a wave past the tile's rows only stages
         float acc[2][2][8];
         zero_acc3(acc);
@@ -590,7 +607,7 @@ expert_w11_kernel(const Batch b, const Tables tb, const uint8_t* __restrict__ ac
             float4 bs[2];
             auto fetch = [&](int kb, uint4 (&a)[2], uint4 (&q)[2][4], float4 (&s)[2]) {
 #pragma unroll
-                for (int mt = 0; mt < 2; ++mt) a[mt] = *reinterpret_cast<const uint4*>(arow[mt] + kb * 16);
+                for (int mt = 0; mt < 2; ++mt) a[mt] = nt_load_uint4(arow[mt] + kb * 16);
 #pragma unroll
                 for (int nt = 0; nt < 2; ++nt) {
                     const uint4* p = reinterpret_cast<const uint4*>(brow[nt] + kb * AB);
@@ -675,7 +692,7 @@ expert_w11_kernel(const Batch b, const Tables tb, const uint8_t* __restrict__ ac
                             if (hi == 0) hs[32 * wn + 16 * nt + l16][16 * wm + 8 * mt + i] = safe_swiglu(gt, up);
                         }
             }
-            __syncthreads();
+            STRATA_HIP_LDS_BARRIER();
             // H block fb (features 64 fb .. 64 fb + 63) to int8: a thread per (tile row, half)
             if (tid < 2 * kTileRows) {
                 const int r = tid >> 1, hh = tid & 1;
@@ -736,11 +753,18 @@ std::atomic<bool> g_dev_done[32]{};
 // WGPs), 8192 tokens x top 10, IQ3_S / IQ4_NL, one layer: 1 block per WGP 60.7 ms, 2 44.7, 3 49.9, 4 45.2 (the same
 // work items and arithmetic: the results do not change).  STRATA_PF_OCC=N sets the blocks per WGP (an experiment knob).
 static int wgp_blocks(int occ) {
-    const int env = [] {
-        const char* v = std::getenv("STRATA_PF_OCC");
-        return v != nullptr ? std::atoi(v) : 0;
-    }();
-    return env > 0 ? std::min(env, 64) : 2 * std::max(occ, 1);
+    static std::atomic<int> cached{-1};
+    int env = cached.load(std::memory_order_relaxed);
+    if (env < 0) {
+        env = 0;
+        if (const char* v = std::getenv("STRATA_PF_OCC"); v != nullptr && v[0] != '\0') {
+            char* end = nullptr;
+            const long parsed = std::strtol(v, &end, 10);
+            if (end != v && parsed > 0) env = (int) std::min<long>(parsed, 64L);
+        }
+        cached.store(env, std::memory_order_relaxed);
+    }
+    return env > 0 ? env : 2 * std::max(occ, 1);
 }
 #endif
 void init_dev_info(int dev, DevInfo& d) {
@@ -774,7 +798,16 @@ void init_dev_info(int dev, DevInfo& d) {
     cudaDeviceGetAttribute(&d.sms, cudaDevAttrMultiProcessorCount, dev);
     d.cc = 10 * strata::cc_major_of(major) + strata::cc_minor_of(minor);   // STRATA_EMULATE_CC counts (tests)
     // Turing (sm_75): the same kernels with plain copies and m8n8k16 MMAs, opt-in (STRATA_PF_FUSED_SM75=1)
-    const bool sm75 = [] { const char* v = std::getenv("STRATA_PF_FUSED_SM75"); return v != nullptr && v[0] == '1'; }();
+    const bool sm75 = [] {
+        static std::atomic<int> cached{-1};
+        int c = cached.load(std::memory_order_relaxed);
+        if (c < 0) {
+            const char* v = std::getenv("STRATA_PF_FUSED_SM75");
+            c = (v != nullptr && v[0] == '1') ? 1 : 0;
+            cached.store(c, std::memory_order_relaxed);
+        }
+        return c != 0;
+    }();
     if (d.cc < 75 || (d.cc < 80 && !sm75)) { d.cc = d.cc < 80 ? 0 : d.cc; return; }
     // the device code of this card's arch must have the kernels (a build without an sm_75+ target has an empty body)
     cudaFuncAttributes fa{};
@@ -814,22 +847,33 @@ bool available() { return dev_info().cc >= 75; }
 // 0.1.36: on by default for the Q2_0 pack (+13-23% prompts on an RTX 5070; teacher-forced against the FP16 path as
 // close as MMQ at 8K and closer at 32K: phaseA-tests s18-tf); STRATA_PF_FUSED=0 keeps MMQ.  The native packs' kernels
 // (moe_fused_iq) stay opt-in: STRATA_PF_FUSED=1 (requested()).
-bool enabled() {
-    const bool env = [] {
+namespace {
+inline int pf_fused_env_tri_cached() {
+    static std::atomic<int> cached{-2};   // -2 uninit, -1 unset, 0 '0', 1 '1', 2 other
+    int c = cached.load(std::memory_order_relaxed);
+    if (c == -2) {
         const char* v = std::getenv("STRATA_PF_FUSED");
+        if (v == nullptr) c = -1;
+        else if (v[0] == '0') c = 0;
+        else if (v[0] == '1') c = 1;
+        else c = 2;
+        cached.store(c, std::memory_order_relaxed);
+    }
+    return c;
+}
+}  // namespace
+
+bool enabled() {
+    const int tri = pf_fused_env_tri_cached();
 #if defined(__HIPCC__)
-        return v != nullptr && v[0] == '1';   // Aurora: the gfx11 WMMA kernels are opt-in (STRATA_PF_FUSED=1)
+    const bool env = tri == 1;   // Aurora: the gfx11 WMMA kernels are opt-in (STRATA_PF_FUSED=1)
 #else
-        return v == nullptr || v[0] != '0';
+    const bool env = tri != 0;
 #endif
-    }();
     return env && available() && strata::prefill::pf_fused_override().load(std::memory_order_relaxed) != 0;
 }
 bool requested() {
-    const bool env = [] {
-        const char* v = std::getenv("STRATA_PF_FUSED");
-        return v != nullptr && v[0] == '1';
-    }();
+    const bool env = pf_fused_env_tri_cached() == 1;
     const int ov = strata::prefill::pf_fused_override().load(std::memory_order_relaxed);
     return (env || ov == strata::prefill::kPfFusedKernelsOnly) && available() && ov != 0;   // (the small-card prompt path reads an unset variable as 1)
 }

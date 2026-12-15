@@ -114,11 +114,12 @@ __global__ void norm_rope_kernel(const float* x, int in_stride, const float* __r
                                  int n_cols, int n_rot, float epsilon, float theta_scale,
                                  float freq_scale, float corr_low, float corr_high,
                                  float ext_factor, float mscale, const int* positions,
-                                 const int32_t* mtab, RopeTab rt) {
+                                 const int32_t* mtab, RopeTab rt, int position_pitch) {
     static_assert(BlockSize == 128 || BlockSize == 256, "norm_rope_kernel supports head_dim 128 or 256");
     constexpr int kWarps = BlockSize / 32;
     const int tid = threadIdx.x;
-    const int64_t row = int64_t(blockIdx.x);
+    const int64_t row = int64_t(blockIdx.y) * gridDim.x + blockIdx.x;
+    const int64_t position_row = int64_t(blockIdx.y) * position_pitch + blockIdx.x;
     const float* in_row = x + std::size_t(row) * std::size_t(in_stride);
     float* out_row = out + std::size_t(row) * std::size_t(n_cols);
     const int half_rot = n_rot >> 1;
@@ -146,7 +147,7 @@ __global__ void norm_rope_kernel(const float* x, int in_stride, const float* __r
         asm volatile("mov.f32 %0, %1;" : "=f"(b) : "f"(b));
 #endif
         float c, s;
-        rope_cs<TAB>(positions[row], pair, theta_scale, freq_scale, corr_low, corr_high, ext_factor, mscale, mtab, rt, c, s);
+        rope_cs<TAB>(positions[position_row], pair, theta_scale, freq_scale, corr_low, corr_high, ext_factor, mscale, mtab, rt, c, s);
         float bs = b * s, bc = b * c;
 #if defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__)
         asm volatile("mov.f32 %0, %1;" : "=f"(bs) : "f"(bs));
@@ -236,37 +237,41 @@ void native_rope_apply(const float* x, float* out, int rows, int head_dim,
 
 void native_qsa_rms_norm_rope(const float* x, int in_stride, const float* gamma, float* out,
                               int rows, int head_dim, int n_rot, float epsilon,
-                              const RopeScaling& scaling, const int* positions, void* stream) {
-    if (!x || !gamma || !out || !positions || !stream || rows < 1 || rows > 65535 ||
+                              const RopeScaling& scaling, const int* positions, void* stream,
+                              RopePositionLayout layout) {
+    if (!x || !gamma || !out || !positions || !stream || !layout.valid(rows) || rows > 65535 ||
         (head_dim != 128 && head_dim != 256) || in_stride < head_dim || n_rot != 64 ||
         !std::isfinite(epsilon) || epsilon < 0.0f || rope_scaling_invalid(scaling) != nullptr ||
         reinterpret_cast<std::uintptr_t>(x) % 4 || reinterpret_cast<std::uintptr_t>(gamma) % 4 ||
         reinterpret_cast<std::uintptr_t>(out) % 4 || reinterpret_cast<std::uintptr_t>(positions) % 4)
         throw std::invalid_argument("native_qsa_rms_norm_rope: invalid arguments");
     const auto ctx = make_rope_ctx(scaling, n_rot, stream);
+    // X covers one token's heads. Dense windows keep a single grid row.
+    const int width = layout.heads ? layout.heads : rows;
+    const dim3 grid(width, rows / width);
     if (head_dim == 128) {
         if (ctx.rt.cos != nullptr) {
-            norm_rope_kernel<true, 128><<<unsigned(rows), 128, 0, ctx.st>>>(
+            norm_rope_kernel<true, 128><<<grid, 128, 0, ctx.st>>>(
                 x, in_stride, gamma, out, head_dim, n_rot, epsilon, ctx.theta_scale,
                 ctx.k.freq_scale, ctx.k.corr_low, ctx.k.corr_high, ctx.k.ext_factor, ctx.k.attn_factor,
-                positions, ctx.mtab, ctx.rt);
+                positions, ctx.mtab, ctx.rt, layout.pitch);
         } else {
-            norm_rope_kernel<false, 128><<<unsigned(rows), 128, 0, ctx.st>>>(
+            norm_rope_kernel<false, 128><<<grid, 128, 0, ctx.st>>>(
                 x, in_stride, gamma, out, head_dim, n_rot, epsilon, ctx.theta_scale,
                 ctx.k.freq_scale, ctx.k.corr_low, ctx.k.corr_high, ctx.k.ext_factor, ctx.k.attn_factor,
-                positions, ctx.mtab, ctx.rt);
+                positions, ctx.mtab, ctx.rt, layout.pitch);
         }
     } else {
         if (ctx.rt.cos != nullptr) {
-            norm_rope_kernel<true, 256><<<unsigned(rows), 256, 0, ctx.st>>>(
+            norm_rope_kernel<true, 256><<<grid, 256, 0, ctx.st>>>(
                 x, in_stride, gamma, out, head_dim, n_rot, epsilon, ctx.theta_scale,
                 ctx.k.freq_scale, ctx.k.corr_low, ctx.k.corr_high, ctx.k.ext_factor, ctx.k.attn_factor,
-                positions, ctx.mtab, ctx.rt);
+                positions, ctx.mtab, ctx.rt, layout.pitch);
         } else {
-            norm_rope_kernel<false, 256><<<unsigned(rows), 256, 0, ctx.st>>>(
+            norm_rope_kernel<false, 256><<<grid, 256, 0, ctx.st>>>(
                 x, in_stride, gamma, out, head_dim, n_rot, epsilon, ctx.theta_scale,
                 ctx.k.freq_scale, ctx.k.corr_low, ctx.k.corr_high, ctx.k.ext_factor, ctx.k.attn_factor,
-                positions, ctx.mtab, ctx.rt);
+                positions, ctx.mtab, ctx.rt, layout.pitch);
         }
     }
     check_cuda_launch();

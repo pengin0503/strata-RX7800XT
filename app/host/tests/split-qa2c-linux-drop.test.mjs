@@ -17,7 +17,11 @@ test('the Linux shell hooks the drag signals of the page and keeps Windows and m
   assert.match(rust, /fn file_uri_to_path\(uri: &str\) -> Option<String>/);
   assert.match(rust, /#\[cfg\(windows\)\]\s+let builder = builder\.disable_drag_drop_handler\(\);/);
   const toml = await read('../../desktop/src-tauri/Cargo.toml');
-  assert.match(toml, /\[target\.'cfg\(target_os = "linux"\)'\.dependencies\]\ngtk = "0\.18"\nwebkit2gtk = "2\.0"/);
+  // These must be Linux dependencies, but they need not be adjacent in Cargo.toml.
+  const linux = toml.split(/^(?=\[)/m).find(section => section.startsWith(`[target.'cfg(target_os = "linux")'.dependencies]\n`));
+  assert.ok(linux, 'the Linux dependency table exists');
+  assert.match(linux, /^gtk = "0\.18"$/m);
+  assert.match(linux, /^webkit2gtk = "2\.0"$/m);
 });
 
 test('only file:// addresses reach the host, which applies the same limits as for every drop', async () => {

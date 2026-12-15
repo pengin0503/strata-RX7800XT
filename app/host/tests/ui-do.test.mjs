@@ -4,6 +4,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { build, transform } from 'esbuild';
+import { runInNewContext } from 'node:vm';
 
 // a Windows checkout with core.autocrlf (GitHub's runners) has CRLF line ends: the source checks below match LF
 const src = name => readFileSync(new URL(`../src/${name}`, import.meta.url), 'utf8').replace(/\r\n/g, '\n');
@@ -21,21 +22,36 @@ const withI18n = async entry => {
 
 const languages = ['en', 'zh', 'ja', 'de', 'es', 'ru', 'pt', 'ko', 'fr', 'he'];
 
-test('the ui catalogs have the same keys and placeholders in all nine languages, none still English, none in another catalog', () => {
-  const en = locale('ui-en');
-  const slots = text => [...text.matchAll(/\{\d+\}/g)].map(m => m[0]).sort();
-  const others = new Set();
-  for (const name of ['en', 'tune-en', 'tools-en', 'fix-en', 'gh-en']) for (const v of Object.values(locale(name))) others.add(v);
-  for (const l of languages) {
-    const catalog = locale(`ui-${l}`);
-    assert.deepEqual(Object.keys(catalog), Object.keys(en), l);
-    for (const [id, source] of Object.entries(en)) {
-      assert.ok(catalog[id].trim(), `${l}:${id} is empty`);
-      assert.deepEqual(slots(catalog[id]), slots(source), `${l}:${id}`);
-      if (l !== 'en') assert.notEqual(catalog[id], source, `${l}:${id} is still English`);
+test('GUI issue strings resolve through the real translator in every non-English locale', async () => {
+  const { tr, setTranslationLanguage, TUNE_BLOCK_TEXT } = await withI18n('native-tune.ts');
+  const byIssue = [
+    ['#4725', ['Waiting for your answer', 'Waiting for your answer below']],
+    ['#4748', ['Copied']],
+    ['#4804', [...Object.values(TUNE_BLOCK_TEXT), 'Checking for saved tunings…']],
+    ['#4802', ['Stop', 'Stopping…']],
+    ['#4798', ['API base URL on this computer', 'Address for other devices', "Other devices use this address. It has its own port, separate from the one Strata's window uses, because only the model's API is shared on the network, not the app."]],
+    ['#3723', ['INT8 is the standard: good quality and a medium amount of memory.', 'Q4 uses about half the memory of INT8, but is less precise on very long documents.', 'K8 / V4 uses about a quarter less memory than INT8 and is more precise than Q4. Prompts are 2 to 5% slower.', 'The model did not fit in your graphics card’s memory.', 'Lower the conversation context, or set Context memory to Q4 in Expert settings, then try again.']],
+    ['#4749', [['Message this helper'], ['Message to {0}', ['X']], ['Write to {0}…', ['X']], ['Sent to {0}.', ['X']]]],
+    ['#4783', ['While an answer is being written', 'What Enter does when you send a message while the assistant is still answering.', 'Wait for the answer', 'Send after the answer', 'Send a live message', 'Enter sends it when the answer is done.', 'Enter sends it at the next step, or after the answer if needed.', 'Waiting to send', 'Take back']],
+    ['#4785', ['Quote', 'Quoting the assistant', 'Quoting you', 'Remove this quote', 'Go to the quoted message', 'Quoted', 'Show or hide the rest of the quote']],
+    ['#4244', ['The assistant has a question for you', 'Type your own answer', 'Send answer', 'Skip', 'Questions for you', 'Lets the assistant stop and ask you a question, with answers to pick from, when it needs your decision.']],
+  ];
+  const missing = [];
+  try {
+    for (const lang of languages.slice(1)) {
+      setTranslationLanguage(lang);
+      for (const [issue, examples] of byIssue) {
+        for (const entry of examples) {
+          const [text, values] = Array.isArray(entry) ? entry : [entry];
+          const english = values ? text.replace('{0}', 'X') : text;
+          if (tr(text, values) === english) missing.push(`${lang} ${issue}: ${text}`);
+        }
+      }
     }
+    assert.deepEqual(missing, [], 'strings falling back to English');
+  } finally {
+    setTranslationLanguage('en');
   }
-  for (const [id, text] of Object.entries(en)) assert.ok(!others.has(text), `already in another catalog: ${id} ${text}`);
 });
 
 // ---------------------------------------------------------------------------------------------------------------- #4725
@@ -55,7 +71,7 @@ test('#4725 the pending approvals of a chat are listed oldest first, and nothing
 
 test('#4725 the Approve and Deny buttons live in the dock above the message box, and the reply only says that it waits', () => {
   const chat = src('screens/Chat.tsx');
-  assert.match(chat, /<ApprovalDock sessionId=\{session\?\.id\}\/>/);
+  assert.match(chat, /<ApprovalDock sessionId=\{session\?\.id\}\s*\/>/);
   const toolCard = chat.slice(chat.indexOf('function ToolCard'));
   assert.doesNotMatch(toolCard, /\{tr\("(Approve|Deny)"\)\}|resolveTool/,'the card in the reply no longer carries the buttons');
   assert.match(toolCard, /Waiting for your answer below/);
@@ -63,15 +79,6 @@ test('#4725 the Approve and Deny buttons live in the dock above the message box,
   assert.match(dock, /resolveTool\(messageId, t\.id, true\)/);
   assert.match(dock, /resolveTool\(messageId, t\.id, false\)/);
   assert.equal((dock.match(/tr\("Approve"\)/g) ?? []).length, 2, 'one Approve and Deny pair per card style, nowhere else');
-});
-
-test('#4725 the dock and the waiting line are translated', async () => {
-  const { tr, setTranslationLanguage } = await withI18n('approvals.ts');
-  for (const l of languages.slice(1)) {
-    setTranslationLanguage(l);
-    for (const text of ['Waiting for your answer', 'Waiting for your answer below']) assert.notEqual(tr(text), text, `${l}: ${text}`);
-  }
-  setTranslationLanguage('en');
 });
 
 // ---------------------------------------------------------------------------------------------------------------------- #4748
@@ -96,7 +103,9 @@ test('#4748 the shared copy shows its state on the control for about two seconds
   const hook = src('lib/use-copy.ts');
   assert.match(hook, /COPIED_MS = 1800/);
   assert.match(hook, /COPIED_MENU_MS = 900/);
-  assert.match(hook, /if \(ok\) \{\s*setCopied\(true\);/, 'only a copy that worked is shown');
+  assert.match(hook, /if \(ok && mounted\.current\) \{\s*setCopied\(true\);/, 'only a copy that worked is shown');
+  assert.match(hook, /mounted\.current = false; clearTimeout\(timer\.current\)/, 'unmount cancels the pending reset');
+  assert.match(hook, /setTimeout\(\(\) => \{ if \(mounted\.current\) setCopied\(false\); \}, hold\)/);
   const btn = src('components/CopyBtn.tsx');
   assert.match(btn, /data-copied=\{copied \|\| undefined\}/);
   assert.match(btn, /name=\{copied \? 'check' : 'copy'\}/);
@@ -104,12 +113,6 @@ test('#4748 the shared copy shows its state on the control for about two seconds
   assert.match(btn, /e\.stopPropagation\(\)/, 'the menu does not close before the person sees it');
   const css = src('styles/app.css');
   assert.match(css, /\.st-msg__actions:has\(\[data-copied\]\)\s*\{\s*opacity:\s*1/, 'the hover-only action row stays while it says Copied');
-});
-
-test('#4748 Copied is translated in every language', async () => {
-  const { tr, setTranslationLanguage } = await withI18n('approvals.ts');
-  for (const l of languages.slice(1)) { setTranslationLanguage(l); assert.notEqual(tr('Copied'), 'Copied', l); }
-  setTranslationLanguage('en');
 });
 
 // ---------------------------------------------------------------------------------------------------------------------- #4804
@@ -133,12 +136,6 @@ test('#4804 the dialog shows the sentence, and does not say "No saved tuning" wh
   assert.match(dialog, /tune-why/);
   assert.match(dialog, /block === 'loading' \? <p className="small muted">\{tr\("Checking for saved tunings\\u2026"\)\}/);
   assert.doesNotMatch(dialog, /disabled=\{busy \|\| !!other \|\| !status\}/);
-});
-
-test('#4804 the new sentences are translated, and the existing one is reused', async () => {
-  const { tr, setTranslationLanguage, TUNE_BLOCK_TEXT } = await withI18n('native-tune.ts');
-  for (const l of languages.slice(1)) { setTranslationLanguage(l); for (const text of Object.values(TUNE_BLOCK_TEXT)) assert.notEqual(tr(text), text, `${l}: ${text}`); assert.notEqual(tr('Checking for saved tunings\u2026'), 'Checking for saved tunings\u2026', l); }
-  setTranslationLanguage('en');
 });
 
 // ---------------------------------------------------------------------------------------------------------------------- #4721
@@ -191,20 +188,41 @@ test('#4802 / GUI-FB2 item 3: the progress card shows the step and the numbers o
 });
 
 test('#4802 the elapsed time is counted from the job start and never goes below zero', async () => {
-  const hook = src('lib/use-elapsed.ts');
-  assert.match(hook, /Math\.max\(0, now - start\)/);
-  assert.match(hook, /setInterval\(\(\) => setNow\(Date\.now\(\)\), 1000\)/);
-  assert.match(hook, /return \(\) => clearInterval\(timer\)/);
-});
-
-test('#4802 the progress card has no new sentence of its own: Stop and Stopping are translated', async () => {
-  const { tr, setTranslationLanguage } = await withI18n('approvals.ts');
-  for (const l of languages.slice(1)) {
-    setTranslationLanguage(l);
-    assert.notEqual(tr('Stop'), 'Stop', l);
-    assert.notEqual(tr('Stopping…'), 'Stopping…', l);
-  }
-  setTranslationLanguage('en');
+  // Drive the real hook without sleeping or changing the process clock.
+  const { code } = await transform(src('lib/use-elapsed.ts'), { loader: 'ts', format: 'cjs' });
+  let now = 1000, cleanup, tick, listener;
+  const updates = [];
+  const hooks = {
+    useEffect(fn) { cleanup = fn(); },
+    useState(init) { return [init(), t => updates.push(t)]; },
+  };
+  const document = {
+    visibilityState: 'visible',
+    addEventListener(name, fn) { assert.equal(name, 'visibilitychange'); listener = fn; },
+    removeEventListener(name, fn) { assert.equal(name, 'visibilitychange'); assert.equal(fn, listener); listener = null; },
+  };
+  const module = { exports: {} };
+  runInNewContext(code, {
+    module, document, require(id) { assert.equal(id, 'react'); return hooks; },
+    Date: { now: () => now, parse: Date.parse },
+    setInterval(fn, ms) { assert.equal(ms, 1000); tick = fn; return 17; },
+    clearInterval(id) { assert.equal(id, 17); tick = null; },
+  });
+  const { useElapsed } = module.exports;
+  assert.equal(useElapsed(undefined), null);
+  assert.equal(useElapsed(new Date(2000).toISOString(), false), 0);
+  assert.equal(tick, undefined);
+  assert.equal(useElapsed(new Date(100).toISOString()), 900);
+  now = 2000; tick();
+  document.visibilityState = 'hidden';
+  now = 3000; tick();
+  assert.deepEqual(updates, [1000, 2000], 'hidden tabs do not update');
+  document.visibilityState = 'visible';
+  now = 4100; listener();
+  assert.deepEqual(updates, [1000, 2000, 4100], 'resume catches up without waiting another second');
+  cleanup();
+  assert.equal(tick, null);
+  assert.equal(listener, null);
 });
 
 // ---------------------------------------------------------------------------------------------------------------------- #4798
@@ -216,15 +234,6 @@ test('#4798 while sharing is on, Serving shows the address on this computer and 
   const host = readFileSync(new URL('../server/serving.mjs', import.meta.url), 'utf8');
   assert.match(host, /localUrl: baseUrl\(\),/);
   assert.match(host, /baseUrl: sharing\.active \? sharing\.url : baseUrl\(\),/, 'the existing field keeps its meaning for the connection guide');
-});
-
-test('#4798 the three new Serving sentences are translated', async () => {
-  const { tr, setTranslationLanguage } = await withI18n('approvals.ts');
-  for (const l of languages.slice(1)) {
-    setTranslationLanguage(l);
-    for (const text of ['API base URL on this computer', 'Address for other devices', "Other devices use this address. It has its own port, separate from the one Strata's window uses, because only the model's API is shared on the network, not the app."]) assert.notEqual(tr(text), text, `${l}: ${text}`);
-  }
-  setTranslationLanguage('en');
 });
 
 // ---------------------------------------------------------------------------------------------------------------------- #4722
@@ -286,18 +295,11 @@ test('#3723 a start that ran out of graphics memory says so, with the engine\'s 
   assert.equal(plainFailure('0xC0000135 DLL not found').kind, 'dll-missing');
 });
 
-test('#3723 the new sentences are translated in every language', async () => {
-  const { tr, setTranslationLanguage, plainFailure } = await withI18n('plain-errors.ts');
-  const lines = ['INT8 is the standard: good quality and a medium amount of memory.', 'Q4 uses about half the memory of INT8, but is less precise on very long documents.', 'K8 / V4 uses about a quarter less memory than INT8 and is more precise than Q4. Prompts are 2 to 5% slower.', 'The model did not fit in your graphics card’s memory.', 'Lower the conversation context, or set Context memory to Q4 in Expert settings, then try again.'];
-  for (const l of languages.slice(1)) { setTranslationLanguage(l); for (const text of lines) assert.notEqual(tr(text), text, `${l}: ${text}`); }
-  setTranslationLanguage('en');
-  void plainFailure;
-});
-
 // ---------------------------------------------------------------------------------------------------------------------- #4749
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { createAgentBridge } from '../server/agent/agent-bridge.mjs';
+import { createBridgeControls } from '../server/agent/agent-bridge-controls.mjs';
 
 test('#4749 a message for a helper is checked before anything is sent, and an agent that is not running says so', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'strata-helper-msg-'));
@@ -311,24 +313,28 @@ test('#4749 a message for a helper is checked before anything is sent, and an ag
   } finally { rmSync(dir, { recursive: true, force: true, maxRetries: 3 }); }
 });
 
-test('#4749 the bridge uses the Harness own subagents/prompt with the documented request, steer for a working helper, queue for a finished one', () => {
-  const bridge = readFileSync(new URL('../server/agent/agent-bridge.mjs', import.meta.url), 'utf8');
-  assert.match(bridge, /rt\.gw\.rpc\('subagents\/prompt', \{ request: \{ requestId: `helper-\$\{randomUUID\(\)\}`, parentSessionId: parent, childSessionId: String\(helperId\), mode: 'continuable', delivery: delivery === 'steer' \? 'steer' : 'queue', content: \[\{ type: 'text', text: clean \}\] \} \}\)/);
-  const index = readFileSync(new URL('../server/index.mjs', import.meta.url), 'utf8');
+test('#4749 the bridge uses the Harness own subagents/prompt with the documented request, steer for a working helper, queue for a finished one', async () => {
+  const sent = [];
+  const rt = { hp: { running: true }, gw: { async rpc(method, args) { sent.push({ method, args }); return { messageId: 'receipt' }; } } };
+  const controls = createBridgeControls({ allowWork() {}, getRt: () => rt, sessionMap: { c: { sessionId: 'parent' } }, chat: () => ({}), log() {} });
+  for (const delivery of ['steer', 'queue']) {
+    const result = await controls.messageHelper({ chatId: 'c', helperId: 'child', text: '  use ISO dates ', delivery });
+    assert.deepEqual(result, { ok: true, messageId: 'receipt', delivery });
+    const { method, args } = sent.at(-1);
+    assert.equal(method, 'subagents/prompt');
+    const { requestId } = args.request;
+    assert.match(requestId, /^helper-[a-f\d]{8}-[a-f\d]{4}-4[a-f\d]{3}-[89ab][a-f\d]{3}-[a-f\d]{12}$/i);
+    assert.deepEqual(args, { request: { requestId, parentSessionId: 'parent', childSessionId: 'child',
+      mode: 'continuable', delivery, content: [{ type: 'text', text: 'use ISO dates' }] } });
+  }
+  assert.equal(sent.length, 2);
+  assert.notEqual(sent[0].args.request.requestId, sent[1].args.request.requestId);
+  const index = readFileSync(new URL('../server/index-routes-agent.mjs', import.meta.url), 'utf8');
   assert.match(index, /path === '\/api\/chat\/helper' && method === 'POST'/);
   const row = src('components/SubagentRow.tsx');
   assert.match(row, /const delivery = a\.status === 'working' \? 'steer' : 'queue'/);
   assert.match(row, /sessionId && !archived && a\.status !== 'cancelled'/);
   assert.match(src('components/ChatToolbar.tsx'), /const sessionId = session && !session\.showcase \? session\.id : undefined/, 'the example chat has no real helpers to write to');
-});
-
-test('#4749 the helper strings are translated', async () => {
-  const { tr, setTranslationLanguage } = await withI18n('approvals.ts');
-  for (const l of languages.slice(1)) {
-    setTranslationLanguage(l);
-    for (const [text, values] of [['Message this helper'], ['Message to {0}', ['X']], ['Write to {0}…', ['X']], ['Sent to {0}.', ['X']]]) { const out = tr(text, values); assert.notEqual(out, text.replace('{0}', 'X'), `${l}: ${text}`); }
-  }
-  setTranslationLanguage('en');
 });
 
 test('a native helper window has a bounded scroll surface and opens its work log at the newest step', () => {
@@ -339,7 +345,7 @@ test('a native helper window has a bounded scroll surface and opens its work log
   assert.match(css, /\.helper-window \{ height: 100%; min-height: 0; \}/);
   assert.match(css, /\.helper-window \.main__body \{ min-height: 0; overflow-y: auto; overscroll-behavior: contain; \}/);
   assert.match(css, /\.subagent-row\[data-panel\] \.subagent-log \{ max-height: min\(52dvh, 36rem\); overflow-y: auto; overscroll-behavior: contain; \}/);
-  assert.match(row, /const logRevision = JSON\.stringify\(a\.steps \?\? \[\]\);/, 'a merged live text step still changes the scroll dependency');
+  assert.match(row, /const logRevision = \(\(\) => \{\s*try \{ return JSON\.stringify\(a\.steps \?\? \[\]\); \}\s*catch \{ return String\(a\.steps\?\.length \?\? 0\); \}/, 'a merged live text step still changes the scroll dependency');
   assert.match(row, /useLayoutEffect\(\(\) => \{[\s\S]*?if \(seenLog\.current === null \|\| followLog\.current\)\s*log\.scrollTop = log\.scrollHeight;[\s\S]*?\}, \[log, logRevision, panel\]\);/, 'the first paint and every visible log revision follow the current work');
   assert.match(row, /followLog\.current = log\.scrollHeight - log\.scrollTop - log\.clientHeight < 24;/, 'manual review of older output disables follow mode');
 });
@@ -385,13 +391,6 @@ test('live follow-ups split the streamed answer, so later agent text stays below
   assert.match(chat, /session\?\.messages\.slice\(seenMessages\.current\)\.some\(message => message\.role === 'user'\)/, 'sending catches up even though the continuation is now the last row');
 });
 
-test('#4783 the new sentences are translated', async () => {
-  const { tr, setTranslationLanguage } = await withI18n('approvals.ts');
-  const lines = ['While an answer is being written', 'What Enter does when you send a message while the assistant is still answering.', 'Wait for the answer', 'Send after the answer', 'Send a live message', 'Enter sends it when the answer is done.', 'Enter sends it at the next step, or after the answer if needed.', 'Waiting to send', 'Take back'];
-  for (const l of languages.slice(1)) { setTranslationLanguage(l); for (const text of lines) assert.notEqual(tr(text), text, `${l}: ${text}`); }
-  setTranslationLanguage('en');
-});
-
 // ---------------------------------------------------------------------------------------------------------------------- #4785
 test('#4785 a quoted message carries the quotes in one fixed form and reads back the same, apart from the reply', async () => {
   const { composeQuoted, parseQuoted, cleanQuote, addToQuotes, MAX_QUOTES, MAX_QUOTE_CHARS } = await load('lib/quotes.ts');
@@ -431,13 +430,6 @@ test('#4785 quoting is wired: the menu, the selection, the box above the compose
   assert.match(chat, /const sentQuote = m\.role === 'user' \? parseQuoted\(m\.content\) : null;/);
 });
 
-test('#4785 the new words are translated', async () => {
-  const { tr, setTranslationLanguage } = await withI18n('approvals.ts');
-  const lines = ['Quote', 'Quoting the assistant', 'Quoting you', 'Remove this quote', 'Go to the quoted message', 'Quoted', 'Show or hide the rest of the quote'];
-  for (const l of languages.slice(1)) { setTranslationLanguage(l); for (const text of lines) assert.notEqual(tr(text), text, `${l}: ${text}`); }
-  setTranslationLanguage('en');
-});
-
 // ---------------------------------------------------------------------------------------------------------------------- #4244
 test('#4244 the question of the Harness is read into something the card can draw, and what cannot be shown is left out', async () => {
   const { parseQuestions, buildAnswer } = await import(new URL('../server/agent/user-questions.mjs', import.meta.url));
@@ -473,25 +465,33 @@ test('#4244 the page side: the card needs every question answered, and sends the
   assert.deepEqual(toAnswers(ask.questions, { q1: { selected: [], custom: ' mine ' }, q2: { selected: ['A'], custom: '' } }), [{ id: 'q1', selected: [], custom: 'mine' }, { id: 'q2', selected: ['A'] }]);
 });
 
-test('#4244 the tool is offered again, as the group "Questions for you", and the bridge answers through the Harness result', () => {
+test('#4244 the tool is offered again, as the group "Questions for you", and the bridge answers through the Harness result', async () => {
   const preset = readFileSync(new URL('../server/agent/preset.mjs', import.meta.url), 'utf8');
   assert.match(preset, /export const REMOVED_PLUGIN_IDS = \['tool-schedule', 'planning'\];/);
   assert.match(preset, /\{ id: 'tool-ask-user', name: '@deepseek-ai\/dsh-tool-ask-user' \}/);
   const catalog = readFileSync(new URL('../server/agent/tools-catalog.mjs', import.meta.url), 'utf8');
   assert.match(catalog, /id: 'questions'[^\n]*plugins: \['tool-ask-user'\]/);
-  const bridge = readFileSync(new URL('../server/agent/agent-bridge.mjs', import.meta.url), 'utf8');
-  assert.match(bridge, /await rt\.gw\.answerEvent\(\{ clientId: entry\.clientId \?\? rt\.clientId, eventId: entry\.eventId, outcome \}\);/);
-  assert.match(bridge, /if \(!turn \|\| turn\.finished \|\| turn\.stopping \|\| turn\.plan \|\| !turn\.announceQuestion \|\| !items\.length\) \{\s*void runtime\.gw\.answerEvent\(\{ clientId: runtime\.clientId, eventId: value\.eventId, outcome: 'next' \}\)/, 'a stopping or unattended chat or an empty request is still declared unanswerable');
+  const sent = [], questions = new Map();
+  const rt = { clientId: 'current', hp: { running: true }, gw: { async answerEvent(event) { sent.push(event); } } };
+  const controls = createBridgeControls({ allowWork() {}, getRt: () => rt, questions, pending: new Map(), chats: new Map(), scheduleIdleReap() {} });
+  const answers = [{ id: 'q', selected: ['Red'] }];
+  questions.set('c:first', { clientId: 'sender', eventId: 'event1', items: [{ id: 'q', options: [{ label: 'Red' }] }] });
+  questions.set('c:second', { eventId: 'event2' });
+  const send = rt.gw.answerEvent;
+  rt.gw.answerEvent = async () => { throw new Error('gateway offline'); };
+  await assert.rejects(controls.answerQuestion({ chatId: 'c', callId: 'first', answers }), /gateway offline/);
+  assert.ok(questions.has('c:first'), 'do not consume a question until the gateway accepts its answer');
+  rt.gw.answerEvent = send;
+  await controls.answerQuestion({ chatId: 'c', callId: 'first', answers });
+  await controls.answerQuestion({ chatId: 'c', callId: 'second', skip: true });
+  assert.deepEqual(sent, [
+    { eventId: 'event1', clientId: 'sender', outcome: { answers } },
+    { eventId: 'event2', clientId: 'current', outcome: 'next' },
+  ]);
+  assert.equal(questions.size, 0);
   const gateway = readFileSync(new URL('../server/agent/gateway-client.mjs', import.meta.url), 'utf8');
   assert.match(gateway, /const wire = outcome === 'next' \? \{ kind: 'next' \} : \{ kind: 'result', value: outcome \};/, 'a structured answer travels as the result value');
   assert.match(src('components/ApprovalCard.tsx'), /asks\.map\(a => <QuestionCard key=\{a\.callId\} sessionId=\{sessionId!\} ask=\{a\}\/>\)/);
-});
-
-test('#4244 the new words are translated', async () => {
-  const { tr, setTranslationLanguage } = await withI18n('approvals.ts');
-  const lines = ['The assistant has a question for you', 'Type your own answer', 'Send answer', 'Skip', 'Questions for you', 'Lets the assistant stop and ask you a question, with answers to pick from, when it needs your decision.'];
-  for (const l of languages.slice(1)) { setTranslationLanguage(l); for (const text of lines) assert.notEqual(tr(text), text, `${l}: ${text}`); }
-  setTranslationLanguage('en');
 });
 
 // ---------------------------------------------------------------------------------------------------------------------- #3818
@@ -503,7 +503,7 @@ test('#3818 the transcript lets go of the newest token while the reader has word
 });
 
 test('#4244/#7265 an unattended plan step or loop still declines questions while an interactive goal routes them to the user', () => {
-  const bridge = readFileSync(new URL('../server/agent/agent-bridge.mjs', import.meta.url), 'utf8');
+  const bridge = readFileSync(new URL('../server/agent/agent-bridge-runtime.mjs', import.meta.url), 'utf8');
   assert.match(bridge, /if \(!turn \|\| turn\.finished \|\| turn\.stopping \|\| turn\.plan \|\| !turn\.announceQuestion \|\| !items\.length\) \{\s*void runtime\.gw\.answerEvent\(\{ clientId: runtime\.clientId, eventId: value\.eventId, outcome: 'next' \}\)/);
   assert.match(src('lib/store.ts'), /if \(ask && loopScheduler\.isRunning\(sessionId\)\) \{ void answerAgentAsk\(sessionId, ask\.callId, null\)\.catch\(\(\) => \{\}\); return; \}/);
 });

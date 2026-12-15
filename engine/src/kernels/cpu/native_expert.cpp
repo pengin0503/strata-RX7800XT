@@ -33,9 +33,15 @@ namespace {
 
 using namespace pq;
 
-inline int env_int(const char* name, int fallback) {
-    const char* e = std::getenv(name);
-    return e != nullptr && e[0] != '\0' ? std::atoi(e) : fallback;
+inline int parse_int_strtol(const char* s, int fallback) noexcept {
+    if (s == nullptr || s[0] == '\0') return fallback;
+    char* end = nullptr;
+    const long v = std::strtol(s, &end, 10);
+    return end != s ? (int) v : fallback;
+}
+
+inline int env_int(const char* name, int fallback) noexcept {
+    return parse_int_strtol(std::getenv(name), fallback);
 }
 
 inline float swiglu_f32(float g, float u) { return (g / (1.f + std::exp(-g))) * u; }
@@ -269,11 +275,11 @@ inline bool env_disabled_fast(const char* name) noexcept {
     const char* v = std::getenv(name);
     if (v == nullptr || v[0] == '\0') return false;
     if (v[0] == '0' && v[1] == '\0') return false;
-    return std::atoi(v) != 0;
+    return parse_int_strtol(v, 0) != 0;
 }
 
 inline int dyn_row_pf_bytes() noexcept {
-    if (const char* e = std::getenv("STRATA_ROW_PF"); e != nullptr && e[0] != '\0') return std::atoi(e);
+    if (const char* e = std::getenv("STRATA_ROW_PF"); e != nullptr && e[0] != '\0') return parse_int_strtol(e, 0);
     return env_int("STRATA_IQ3XXS_TIER1_FAST", 0) != 0 ? 4096 : 0;
 }
 
@@ -281,7 +287,7 @@ inline int dyn_row_pf_hint() noexcept { return env_int("STRATA_ROW_PF_HINT", 1);
 
 inline int dyn_iq_mt_min(int gu_type) noexcept {
     const char* mt_env = std::getenv("STRATA_IQ_MT_MIN");
-    if (mt_env != nullptr && mt_env[0] != '\0') return std::atoi(mt_env);
+    if (mt_env != nullptr && mt_env[0] != '\0') return parse_int_strtol(mt_env, 2);
     if (gu_type == 21 && env_int("STRATA_IQ3S_MT1", 0) != 0 && cpu_avx2_ok() && !env_disabled_fast("STRATA_NO_IQ256") &&
         !cpu_avx512_ok() && iq256_gather_setting() != 0 && cpu_gather_fast()) {
         return 1;
@@ -312,6 +318,12 @@ struct alignas(64) NativeExpertCfg {
     bool nvfp4_256 = false;
     int iq_mt_min = 2;
     bool iq3s_mt1 = false;
+    bool no_kq512 = false;
+    int kq512_min = 8;
+    bool kq256 = false;
+    bool no_q8k_avx2 = false;
+    bool no_q8k_avx1 = false;
+    bool generic_policy_loaded = false;
     int row_pf_bytes = 0;
     int row_pf_prologue = 1;
     int row_pf_hint = 1;
@@ -319,13 +331,13 @@ struct alignas(64) NativeExpertCfg {
     int x4_mode = 0;
 #endif
 
-    NativeExpertCfg() = default;
+    constexpr NativeExpertCfg() noexcept = default;
 
     // A row slice uses either gate/up or down, never both. Keep the
     // switches dynamic while avoiding unrelated per-slice environment
     // scans (in particular the IQ512 list parser on every down slice).
     enum class Part { GateUp, Down };
-    NativeExpertCfg(Part part, int type, int nt) {
+    NativeExpertCfg(Part part, int type, int nt) noexcept {
         cpu_avx2 = cpu_avx2_ok();
         flav_avx2 = flavour_avx2();
         avx1 = !cpu_avx2 && cpu_avx1_ok() && !env_disabled_fast("STRATA_NO_IQ128");
@@ -340,6 +352,9 @@ struct alignas(64) NativeExpertCfg {
             } else if (type == 20) {
                 iq4nl_mt = !env_disabled_fast("STRATA_NO_IQ4NL");
                 iq_mt_min = env_int("STRATA_IQ_MT_MIN", 2);
+            } else if (type == 16 || type == 17 || type == 18 || type == 19 || type == 21 || type == 22 || type == 29) {
+                cpu_vnni = cpu_vnni_ok();
+                avx512 = cpu_vnni && !env_disabled_fast("STRATA_NO_IQ512");
             }
             return;
         }
@@ -350,7 +365,7 @@ struct alignas(64) NativeExpertCfg {
         avx512 = cpu_vnni && !env_disabled_fast("STRATA_NO_IQ512");
         avx2 = cpu_avx2 && !env_disabled_fast("STRATA_NO_IQ256");
         const char* mt_env = std::getenv("STRATA_IQ_MT_MIN");
-        iq_mt_min = (mt_env != nullptr && mt_env[0] != '\0') ? std::atoi(mt_env) : 2;
+        iq_mt_min = (mt_env != nullptr && mt_env[0] != '\0') ? parse_int_strtol(mt_env, 2) : 2;
         iq3s_mt1 = type == 21 && (mt_env == nullptr || mt_env[0] == '\0') && env_int("STRATA_IQ3S_MT1", 0) != 0 &&
                    avx2 && !cpu_avx512 && iq256_gather_setting() != 0 && cpu_gather_fast();
         if (nt == 1) {
@@ -370,7 +385,7 @@ struct alignas(64) NativeExpertCfg {
             const char* e = std::getenv("STRATA_IQ512_FUSED_TYPES");
             const char* at = e && *e ? e : "18,21,22";
             while (*at) {
-                const int t = std::atoi(at);
+                const int t = parse_int_strtol(at, 0);
                 if (t > 0 && t < 32) fused_types |= 1u << t;
                 const char* comma = std::strchr(at, ',');
                 if (!comma) break;
@@ -390,7 +405,7 @@ struct alignas(64) NativeExpertCfg {
         avx1 = !cpu_avx2 && cpu_avx1_ok() && !env_disabled_fast("STRATA_NO_IQ128");
         exact_one = false;
         if (const char* v = std::getenv("STRATA_CPU_IQ_ALL_EXACT1"))
-            exact_one = v[0] == '1' && v[1] == ' ' && flav_avx2 && !flavour_avx512();
+            exact_one = v[0] == '1' && v[1] == '\0' && flav_avx2 && !flavour_avx512();
         iq3xxs_tier1_fast = avx512 && env_int("STRATA_IQ3XXS_TIER1_FAST", 0) != 0;
         x512_one = avx512 && !env_disabled_fast("STRATA_NO_IQ512X1");
         iq4xs512 = avx512 && !env_disabled_fast("STRATA_NO_IQ4XS512");
@@ -401,7 +416,7 @@ struct alignas(64) NativeExpertCfg {
             const char* e = std::getenv("STRATA_IQ512_FUSED_TYPES");
             const char* at = e && *e ? e : "18,21,22";
             while (*at) {
-                const int t = std::atoi(at);
+                const int t = parse_int_strtol(at, 0);
                 if (t > 0 && t < 32) fused_types |= 1u << t;
                 const char* comma = std::strchr(at, ',');
                 if (!comma) break;
@@ -414,14 +429,19 @@ struct alignas(64) NativeExpertCfg {
         nvfp4_512 = cpu_avx512 && !env_disabled_fast("STRATA_NO_NVFP4_512");
         nvfp4_256 = cpu_avx2 && !env_disabled_fast("STRATA_NO_NVFP4_256");
         const char* mt_env = std::getenv("STRATA_IQ_MT_MIN");
-        iq_mt_min = (mt_env != nullptr && mt_env[0] != ' ') ? std::atoi(mt_env) : 2;
-        iq3s_mt1 = (mt_env == nullptr || mt_env[0] == ' ') && env_int("STRATA_IQ3S_MT1", 0) != 0 &&
+        iq_mt_min = (mt_env != nullptr && mt_env[0] != '\0') ? parse_int_strtol(mt_env, 2) : 2;
+        iq3s_mt1 = (mt_env == nullptr || mt_env[0] == '\0') && env_int("STRATA_IQ3S_MT1", 0) != 0 &&
                    avx2 && !cpu_avx512 && iq256_gather_setting() != 0 && cpu_gather_fast();
+        no_kq512 = env_disabled_fast("STRATA_NO_KQ512");
+        kq512_min = env_int("STRATA_KQ512_MIN", 8);
+        kq256 = env_int("STRATA_KQ256", 0) != 0;
+        no_q8k_avx2 = env_disabled_fast("STRATA_NO_Q8K_AVX2");
+        no_q8k_avx1 = env_disabled_fast("STRATA_NO_Q8K_AVX1");
         load_generic_row_policy();
     }
 
     // Specialized rows return before reaching this fallback.
-    void load_generic_row_policy() {
+    void load_generic_row_policy() noexcept {
         row_pf_bytes = dyn_row_pf_bytes();
         if (row_pf_bytes > 0) {
             row_pf_prologue = env_int("STRATA_ROW_PF_PRO", 1);
@@ -430,43 +450,45 @@ struct alignas(64) NativeExpertCfg {
 #if defined(STRATA_OWN_CPU_QUANT)
         x4_mode = strata::quant::dot_x4_mode(std::getenv("STRATA_DOT_X4"), std::getenv("STRATA_NO_DOT_X4"));
 #endif
+        generic_policy_loaded = true;
     }
 };
 
+// Lock-free 4-slot ring of batch snapshots (constant-initialized, zero static constructors).
+// Writers serialize under native_batch_mu(); worker reads are completely lock-free via epoch + TLS.
 alignas(64) std::atomic<uint64_t> g_native_batch_seq{0};
 alignas(64) std::atomic<uint64_t> g_native_batch_epoch{0};
 std::mutex& native_batch_mu() { static std::mutex m; return m; }
 alignas(64) int                   g_native_batch_depth = 0;
-alignas(64) NativeExpertCfg       g_native_batch_cfg{};
+alignas(64) uint64_t              g_native_batch_active_ep = 0;
+alignas(64) NativeExpertCfg       g_native_batch_slots[4]{};
 
-inline NativeExpertCfg native_cfg(NativeExpertCfg::Part part, int type, int nt) noexcept {
+inline const NativeExpertCfg* native_batch_cfg_ptr() noexcept {
     const uint64_t ep = g_native_batch_epoch.load(std::memory_order_acquire);
-    if (ep != 0) {
-        thread_local uint64_t tl_ep = 0;
-        thread_local NativeExpertCfg tl_snap{};
-        if (tl_ep != ep) {
-            std::lock_guard<std::mutex> lk(native_batch_mu());
-            if (g_native_batch_epoch.load(std::memory_order_acquire) == ep) {
-                tl_snap = g_native_batch_cfg;
-                tl_ep = ep;
-                return tl_snap;
-            }
-        } else {
-            return tl_snap;
-        }
+    if (ep == 0) return nullptr;
+    thread_local uint64_t tl_ep = 0;
+    thread_local NativeExpertCfg tl_snap{};
+    if (tl_ep != ep) {
+        const NativeExpertCfg snap = g_native_batch_slots[ep & 3u];
+        std::atomic_thread_fence(std::memory_order_acquire);
+        if (g_native_batch_epoch.load(std::memory_order_acquire) != ep) return nullptr;
+        tl_snap = snap;
+        tl_ep = ep;
     }
-    return NativeExpertCfg(part, type, nt);
+    return &tl_snap;
 }
 }  // namespace
 
 void native_env_batch_begin() noexcept {
     std::lock_guard<std::mutex> lk(native_batch_mu());
     if (g_native_batch_depth++ == 0) {
-        g_native_batch_cfg.refresh();
         const uint64_t ep = g_native_batch_seq.fetch_add(1, std::memory_order_relaxed) + 1;
+        NativeExpertCfg& slot = g_native_batch_slots[ep & 3u];
+        slot.refresh();
 #if defined(__x86_64__) || defined(_M_X64)
-        if (g_native_batch_cfg.cpu_vnni) iq512_env_batch_begin(ep);
+        if (slot.cpu_vnni) iq512_env_batch_begin(ep);
 #endif
+        g_native_batch_active_ep = ep;
         g_native_batch_epoch.store(ep, std::memory_order_release);
     }
 }
@@ -474,15 +496,23 @@ void native_env_batch_begin() noexcept {
 void native_env_batch_end() noexcept {
     std::lock_guard<std::mutex> lk(native_batch_mu());
     if (--g_native_batch_depth == 0) {
+        const uint64_t ep = g_native_batch_active_ep;
         g_native_batch_epoch.store(0, std::memory_order_release);
 #if defined(__x86_64__) || defined(_M_X64)
-        if (g_native_batch_cfg.cpu_vnni) iq512_env_batch_end();
+        if (ep != 0 && g_native_batch_slots[ep & 3u].cpu_vnni) iq512_env_batch_end();
 #endif
+        g_native_batch_active_ep = 0;
     }
 }
 
-int row_pf_bytes() noexcept { return g_native_batch_epoch.load(std::memory_order_acquire) != 0 ? g_native_batch_cfg.row_pf_bytes : dyn_row_pf_bytes(); }
-int row_pf_hint() noexcept { return g_native_batch_epoch.load(std::memory_order_acquire) != 0 ? g_native_batch_cfg.row_pf_hint : dyn_row_pf_hint(); }
+int row_pf_bytes() noexcept {
+    if (const NativeExpertCfg* bcfg = native_batch_cfg_ptr()) return bcfg->row_pf_bytes;
+    return dyn_row_pf_bytes();
+}
+int row_pf_hint() noexcept {
+    if (const NativeExpertCfg* bcfg = native_batch_cfg_ptr()) return bcfg->row_pf_hint;
+    return dyn_row_pf_hint();
+}
 bool native_experts_available() noexcept { return true; }
 
 // Kept out of wide-ISA translation units (#795).
@@ -562,7 +592,7 @@ struct ActDump {
             std::string s(l);
             size_t at = 0;
             while (at < s.size()) {
-                layers.push_back(std::atoi(s.c_str() + at));
+                layers.push_back(parse_int_strtol(s.c_str() + at, 0));
                 const size_t c = s.find(',', at);
                 if (c == std::string::npos) break;
                 at = c + 1;
@@ -643,7 +673,16 @@ void native_quant_vec(int layer, int kind, bool do_had, int had_block, const flo
             x = tmp.data();
         }
     }
-    if (act_dump().on) [[unlikely]] act_dump_record(layer, kind, x, n);
+    {
+        alignas(64) static std::atomic<int> act_dump_state{0};   // 0 = uninit, -1 = off, 1 = on
+        int ds = act_dump_state.load(std::memory_order_acquire);
+        if (ds == 0) [[unlikely]] {
+            const char* p = std::getenv("STRATA_ACT_DUMP");
+            ds = (p != nullptr && p[0] != '\0' && act_dump().on) ? 1 : -1;
+            act_dump_state.store(ds, std::memory_order_release);
+        }
+        if (ds > 0) [[unlikely]] act_dump_record(layer, kind, x, n);
+    }
     if (n >= 256) {
         row_prefetch_line(x, 0);
         row_prefetch_line(x + 16, 0);
@@ -651,7 +690,15 @@ void native_quant_vec(int layer, int kind, bool do_had, int had_block, const flo
         row_prefetch_line(x + 48, 0);
     }
     if (act_type == (int) kTQ8_K) {
-        if (cpu_avx2_ok()) {
+        const NativeExpertCfg* bcfg = native_batch_cfg_ptr();
+        if (bcfg != nullptr) {
+            if (bcfg->cpu_avx2) {
+                if (!bcfg->no_q8k_avx2) { q8k_quant_avx2(x, dst, n); return; }
+            } else if (cpu_avx1_ok() && !bcfg->no_q8k_avx1) {
+                q8k_quant_avx1(x, dst, n);
+                return;
+            }
+        } else if (cpu_avx2_ok()) {
             if (!env_disabled_fast("STRATA_NO_Q8K_AVX2")) { q8k_quant_avx2(x, dst, n); return; }
         } else if (cpu_avx1_ok() && !env_disabled_fast("STRATA_NO_Q8K_AVX1")) {
             q8k_quant_avx1(x, dst, n);
@@ -727,6 +774,8 @@ void native_quant_h(const NativeFmt& f, const float* h, void* dst) {
 }
 
 int native_gu_mt_min(int gu_type) {
+    if (const NativeExpertCfg* bcfg = native_batch_cfg_ptr())
+        return (gu_type == 21 && bcfg->iq3s_mt1) ? 1 : bcfg->iq_mt_min;
     return dyn_iq_mt_min(gu_type);
 }
 
@@ -738,20 +787,26 @@ void native_gu_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* co
     if (!blob || !act || !ff || nt <= 0 || f.n_embd <= 0) return;
     if (r0 < 0) r0 = 0;
     if (r0 >= r1) return;
+    const NativeExpertCfg* const bcfg = native_batch_cfg_ptr();
     // Fast-path K-quant (Q4_K=12, Q6_K=14) without parsing 20+ unrelated IQ/NVFP4 env vars per slice.
     if (f.gu_type == 12 || f.gu_type == 14) {
-        const bool allow_arith = (Arithmetic == NativeArithmetic::Default || flavour_avx2());
-        if (allow_arith && cpu_avx512_ok() && !env_disabled_fast("STRATA_NO_KQ512") &&
-            nt >= env_int("STRATA_KQ512_MIN", 8) && kq512_ok(f.gu_type)) {
+        const bool allow_arith = (Arithmetic == NativeArithmetic::Default || (bcfg ? bcfg->flav_avx2 : flavour_avx2()));
+        const bool has_512 = bcfg ? bcfg->cpu_avx512 : cpu_avx512_ok();
+        const bool no_kq512 = bcfg ? bcfg->no_kq512 : env_disabled_fast("STRATA_NO_KQ512");
+        const int kq512_min = bcfg ? bcfg->kq512_min : env_int("STRATA_KQ512_MIN", 8);
+        if (allow_arith && has_512 && !no_kq512 && nt >= kq512_min && kq512_ok(f.gu_type)) {
             kq512_gu_rows(f.gu_type, blob, f.gu_row, f.up_off, (int) f.n_embd, act, nt, ff, r0, r1);
             return;
         }
-        if (allow_arith && cpu_avx2_ok() && nt >= 2 && env_int("STRATA_KQ256", 0) != 0) {
+        const bool has_256 = bcfg ? bcfg->cpu_avx2 : cpu_avx2_ok();
+        const bool use_kq256 = bcfg ? bcfg->kq256 : (env_int("STRATA_KQ256", 0) != 0);
+        if (allow_arith && has_256 && nt >= 2 && use_kq256) {
             kq256_gu_rows(f.gu_type, blob, f.gu_row, f.up_off, (int) f.n_embd, act, nt, ff, r0, r1);
             return;
         }
     }
-    NativeExpertCfg cfg = native_cfg(NativeExpertCfg::Part::GateUp, f.gu_type, nt);
+    NativeExpertCfg local_cfg;
+    const NativeExpertCfg& cfg = bcfg != nullptr ? *bcfg : (local_cfg = NativeExpertCfg(NativeExpertCfg::Part::GateUp, f.gu_type, nt));
     const int mt_min = cfg.iq3s_mt1 && f.gu_type == 21 ? 1 : cfg.iq_mt_min;
     if (cfg.exact_one && nt == 1 && nt < mt_min && cfg.avx2 && !cfg.cpu_avx512 &&
         (f.gu_type == 16 || f.gu_type == 17 || f.gu_type == 18 || f.gu_type == 21 || f.gu_type == 22)) {
@@ -856,7 +911,7 @@ void native_gu_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* co
         nvfp4_256_gu_rows(blob, f.gu_row, f.up_off, n, act, nt, ff, r0, r1, sg, su);
         return;
     }
-    cfg.load_generic_row_policy();
+    if (!cfg.generic_policy_loaded) local_cfg.load_generic_row_policy();
     const Tr dot = traits(f.gu_type);
 #if defined(STRATA_OWN_CPU_QUANT)
     const strata::quant::DotX4Kernel* x4 =
@@ -923,23 +978,29 @@ void native_down_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* 
         tq_rows(tq_isa(), f.d_type, blob + f.down_off, f.d_row, (int) f.n_ff, hq, nt, out, r0, r1);
         return;
     }
+    const NativeExpertCfg* const bcfg = native_batch_cfg_ptr();
     // Fast-path KQ down types (Q6_K=14, Q5_1=7, Q8_0=8) without parsing unrelated IQ/NVFP4 env vars per slice.
     if (f.d_type == 14 || f.d_type == 7 || f.d_type == 8) {
-        const bool allow_arith = (Arithmetic == NativeArithmetic::Default || flavour_avx2());
-        if (allow_arith && cpu_avx512_ok() && !env_disabled_fast("STRATA_NO_KQ512") &&
-            nt >= env_int("STRATA_KQ512_MIN", 8) && kq512_ok(f.d_type)) {
+        const bool allow_arith = (Arithmetic == NativeArithmetic::Default || (bcfg ? bcfg->flav_avx2 : flavour_avx2()));
+        const bool has_512 = bcfg ? bcfg->cpu_avx512 : cpu_avx512_ok();
+        const bool no_kq512 = bcfg ? bcfg->no_kq512 : env_disabled_fast("STRATA_NO_KQ512");
+        const int kq512_min = bcfg ? bcfg->kq512_min : env_int("STRATA_KQ512_MIN", 8);
+        if (allow_arith && has_512 && !no_kq512 && nt >= kq512_min && kq512_ok(f.d_type)) {
             kq512_rows(f.d_type, blob + f.down_off, f.d_row, (int) f.n_ff, hq, nt, out, r0, r1);
             return;
         }
-        if (allow_arith && cpu_avx2_ok() && nt >= 2 && env_int("STRATA_KQ256", 0) != 0) {
+        const bool has_256 = bcfg ? bcfg->cpu_avx2 : cpu_avx2_ok();
+        const bool use_kq256 = bcfg ? bcfg->kq256 : (env_int("STRATA_KQ256", 0) != 0);
+        if (allow_arith && has_256 && nt >= 2 && use_kq256) {
             kq256_rows(f.d_type, blob + f.down_off, f.d_row, (int) f.n_ff, hq, nt, out, r0, r1);
             return;
         }
     }
-    NativeExpertCfg cfg = native_cfg(NativeExpertCfg::Part::Down, f.d_type, nt);
+    NativeExpertCfg local_cfg;
+    const NativeExpertCfg& cfg = bcfg != nullptr ? *bcfg : (local_cfg = NativeExpertCfg(NativeExpertCfg::Part::Down, f.d_type, nt));
     if (f.tail_off == 0 &&
         (f.d_type == 16 || f.d_type == 17 || f.d_type == 18 || f.d_type == 19 || f.d_type == 21 || f.d_type == 22 || f.d_type == 29) &&
-        cpu_vnni_ok() && !env_disabled_fast("STRATA_NO_IQ512") && x512_one_ok(f.d_type)) {
+        cfg.avx512 && x512_one_ok(f.d_type)) {
         row_prefetch_line(blob + f.down_off + (size_t) r0 * f.d_row, 1);
         iq512x_rows(f.d_type, blob + f.down_off, f.d_row, (int) f.n_ff, hq, nt, out, r0, r1);
         return;
@@ -975,7 +1036,7 @@ void native_down_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* 
         nvfp4_256_rows(blob + f.down_off, f.d_row, n, hq, nt, out, r0, r1, sd);
         return;
     }
-    cfg.load_generic_row_policy();
+    if (!cfg.generic_policy_loaded) local_cfg.load_generic_row_policy();
     const Tr dot = traits(f.d_type);
 #if defined(STRATA_OWN_CPU_QUANT)
     const strata::quant::DotX4Kernel* x4 =

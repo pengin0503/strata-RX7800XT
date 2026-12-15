@@ -76,19 +76,21 @@ static_assert(HV != 48 || HK != 16 || kTcTiBytes + kTcTeBytes + kTcScBytes + kTc
 // allocated on first use and kept, as gdn_chunk_scratch (kernels.cu); ti == nullptr when the card had no room
 GtcScratch gdn_tc_scratch() {
     static std::mutex mu;
-    static unsigned char* bufs[64] = {};
+    static std::atomic<unsigned char*> bufs[64] = {};
     GtcScratch r = {nullptr, nullptr, nullptr, nullptr, nullptr};
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return r; }
-    unsigned char* p = nullptr;
-    {
+    unsigned char* p = bufs[dev].load(std::memory_order_acquire);
+    if (p == nullptr) {
         std::lock_guard<std::mutex> lk(mu);
-        if (bufs[dev] == nullptr && cudaMalloc((void**) &bufs[dev], kTcTiBytes + kTcTeBytes + kTcScBytes + kTcKqBytes + kTcPiBytes) != cudaSuccess) {
-            cudaGetLastError();
-            bufs[dev] = nullptr;
-            return r;
+        p = bufs[dev].load(std::memory_order_relaxed);
+        if (p == nullptr) {
+            if (cudaMalloc((void**) &p, kTcTiBytes + kTcTeBytes + kTcScBytes + kTcKqBytes + kTcPiBytes) != cudaSuccess) {
+                cudaGetLastError();
+                return r;
+            }
+            bufs[dev].store(p, std::memory_order_release);
         }
-        p = bufs[dev];
     }
     r.ti = reinterpret_cast<uint16_t*>(p);
     r.te = reinterpret_cast<float*>(p + kTcTiBytes);
@@ -104,6 +106,14 @@ GtcScratch gdn_tc_scratch() {
 // 0 < T - f_t0 < 32), so with it the lanes could reduce under a partial mask and disagree on es.  The harness build
 // happened to close that branch (BSYNC) before the REDUX.MAX; the engine's build is a separate compile that nothing
 // checks.  The kernel has no early return, so the full mask costs no reconvergence code.
+__device__ __forceinline__ void gtc_lds_barrier() {
+#ifdef STRATA_HIP_LDS_BARRIER
+    STRATA_HIP_LDS_BARRIER();
+#else
+    __syncthreads();
+#endif
+}
+
 __device__ __forceinline__ float gtc_warp_max(float v) {
 #if STRATA_GDN_TC_SM80
     return __uint_as_float(__reduce_max_sync(0xffffffffu, __float_as_uint(v)));
@@ -297,7 +307,7 @@ __device__ __forceinline__ void gtc_update_state(float (&s)[16][4], const float 
 // P differ from gdn_chunk_prep_kernel's by that.
 constexpr size_t kTcPrepSmem = (size_t) 4 * GCH * GTC_KP * 2 + 2 * GCH * GTP * 4;   // the images, then k_t.k_i and q_t.k_i
 static_assert(VPK * GCH * GTP * 4 <= 4 * GCH * GTC_KP * 2, "gdn_tc_prep_kernel: A fits where the images were");
-__global__ void __launch_bounds__(256) gdn_tc_prep_kernel(const float* __restrict__ h, const float* __restrict__ gate,
+__global__ void __launch_bounds__(256, 2) gdn_tc_prep_kernel(const float* __restrict__ h, const float* __restrict__ gate,
                                                           const float* __restrict__ beta, uint16_t* __restrict__ ti,
                                                           float* __restrict__ te, float4* __restrict__ sc,
                                                           uint16_t* __restrict__ kq, uint16_t* __restrict__ pi, int64_t t0,
@@ -339,7 +349,7 @@ __global__ void __launch_bounds__(256) gdn_tc_prep_kernel(const float* __restric
             gtc_split_store4(img + 2 * GCH * S + t * S + r, img + 3 * GCH * S + t * S + r, qv[m], 256.0f);
         }
     }
-    __syncthreads();
+    gtc_lds_barrier();
     {   // the Gram products: warp w takes product w >> 2 (k_t.k_i, q_t.k_i), rows 16 ((w >> 1) & 1).. (the A
         // tile, by ldmatrix as a row-major [t][r] 16 x 16), columns 16 (w & 1).. (two n-tiles: B = k^T, stored
         // [n][k] = the k rows, by ldmatrix as the scan's gtc_prod_state); the accumulators come out x 2^16
@@ -367,7 +377,7 @@ __global__ void __launch_bounds__(256) gdn_tc_prep_kernel(const float* __restric
                 g[t * GTP + i] = i <= t ? c[j][q] * gtc_pow2(-16) : 0.0f;
             }
     }
-    __syncthreads();
+    gtc_lds_barrier();
     if (warp >= 2 * VPK) return;
 #pragma unroll
     for (int o = 1; o < 32; o <<= 1) {
@@ -529,7 +539,7 @@ gdn_tc_scan_kernel(float* __restrict__ state, const float* __restrict__ h, const
         const int64_t c_t0 = t0 + (int64_t) ch * GCH;
         const int n = (int) min((int64_t) GCH, T - c_t0);
         gdn_cp_wait_all();   // this thread's pieces of chunk ch
-        __syncthreads();     // every thread's: chunk ch's buffer complete; every read of the other one done
+        gtc_lds_barrier();     // every thread's: chunk ch's buffer complete; every read of the other one done
         if (ch + 1 < nch) stage(ch + 1, b ^ 1, SPLIT ? 1 : 3);
         const uint16_t* bkh = kh + b * GCH * GTC_KP;
         const uint16_t* bkl = kl + b * GCH * GTC_KP;
@@ -634,7 +644,7 @@ gdn_tc_scan_kernel(float* __restrict__ state, const float* __restrict__ h, const
                 }
         }
         if (SPLIT) {   // v, T and P of this chunk are dead: every warp is past (d); the next chunk's land during (e)
-            __syncthreads();
+            gtc_lds_barrier();
             if (ch + 1 < nch) stage(ch + 1, 0, 2);
         }
         if constexpr (NORM) {

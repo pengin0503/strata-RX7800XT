@@ -4,6 +4,7 @@
  * 12 GB card got no warning and the engine stopped with a bare out-of-memory line. This test runs the Python rule and the app's on the same cards and needs
  * them to agree.
  */
+import './helpers/isolate-profile.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
@@ -36,9 +37,16 @@ function python() {
 }
 
 test('the design catalog has Qwen3.6\'s conversation memory per token', () => {
-  const src = readFileSync(resolve(root, 'server/catalog.mjs'), 'utf8');
-  const kb = Number(/id:'qwen36'[^\n]*kvKbPerToken:(\d+)/.exec(src)?.[1]);
-  assert.equal(kb, Math.round(47104 / 1024));
+  // The catalog selects its real/design variants at import time. Keep that choice local to this test.
+  const result = spawnSync(process.execPath, ['--input-type=module', '-e', `
+    import { VARIANTS } from './server/catalog.mjs';
+    const qwen = VARIANTS.filter(v => v.designOnly && v.id.startsWith('qwen36-'));
+    console.log(JSON.stringify(qwen.map(v => v.kvKbPerToken)));
+  `], { cwd: root, env: { ...process.env, STRATA_REAL_ENGINE: '0' }, encoding: 'utf8' });
+  assert.equal(result.status, 0, result.stderr);
+  const kb = JSON.parse(result.stdout);
+  assert.equal(kb.length, 7, 'all design precisions are represented');
+  for (const perToken of kb) assert.equal(perToken, Math.round(47104 / 1024));
 });
 
 test('the app\'s Qwen3.6 context rule is own_path_fit.py\'s on 8 to 32 GB cards', { skip: !python() && 'no python here' }, () => {

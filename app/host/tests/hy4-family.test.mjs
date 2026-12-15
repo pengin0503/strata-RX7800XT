@@ -147,7 +147,8 @@ test('Hy4-Flash on-demand Vision fetch, Step 4 tune() vision preservation, and U
   const sidebar = read('../src/app/Sidebar.tsx');
   assert.match(nc, /vision:\(isHy4\(current\.config\)\|\|isInkling\(current\.config\)\|\|current\.config\.vision\)\?args\.vision:'no'/);
   assert.match(nc, /withoutHy4Vision/);
-  assert.match(bridge, /known\.vision === false && vision === true/);
+  assert.match(bridge, /createRuntimeManager\(\{/);
+  assert.match(read('../server/agent/agent-bridge-runtime.mjs'), /known\.vision === false && vision === true\) \{ delete sessionMap\[c\.id\]; persist\(\); known = null;/);
   assert.match(bridge, /isHy4Route = route\.kind === 'local' && \/\^hy4-flash\/i\.test/);
   assert.match(composer, /hy4Efforts = \['Off', 'High', 'Max'\]/);
   assert.match(composer, /isHy4Active[\s\S]*'High' : isInklingActive \? 'Low' : 'Medium'/);

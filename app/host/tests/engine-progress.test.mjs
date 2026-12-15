@@ -14,6 +14,9 @@ test('the mark moves with the prompt read and with generation, and is null when 
   assert.notEqual(a, b);
   assert.equal(a, at({ state: 'reading', prompt_read: 4096, prompt_total: 90000 }), 'no progress, same mark');
   assert.notEqual(at({ state: 'generating', generated: 1 }), at({ state: 'generating', generated: 2 }));
+  const thinking = at({ state: 'generating', phase: 'thinking', prompt_read: null, generated: 100 });
+  const moreThinking = at({ state: 'generating', phase: 'thinking', prompt_read: null, generated: 101 });
+  assert.ok(thinking && moreThinking && thinking !== moreThinking, 'silent thinking moves the mark (#6794)');
   assert.notEqual(at({ state: 'reading', slots: [{ state: 'reading', prompt_read: 1 }] }), at({ state: 'reading', slots: [{ state: 'reading', prompt_read: 2 }] }));
 });
 

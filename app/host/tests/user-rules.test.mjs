@@ -64,9 +64,13 @@ test('no rules add nothing to the prompt; rules add one block', t => {
 });
 
 test('every plain chat path of the host adds the rules block', () => {
-  const src = readFileSync(new URL('../server/index.mjs', import.meta.url), 'utf8');
-  assert.equal((src.match(/userRules\.promptBlock\(\)/g) ?? []).length, 4);
-  assert.equal((src.match(/\[SYSTEM_PROMPT, *skillInstructions/g) ?? []).length, 0);
+  // The entry point handles one provider; the turn subsystem owns the other three.
+  for (const [path, count] of [['../server/index.mjs', 1], ['../server/index-turns.mjs', 3]]) {
+    const src = readFileSync(new URL(path, import.meta.url), 'utf8');
+    const prompts = src.match(/\[(?:SYSTEM_PROMPT|'You are Strata,[^']+'),\s*userRules\.promptBlock\(\)\]\.filter\(Boolean\)\.join\('\\n\\n'\)/g) ?? [];
+    assert.equal(prompts.length, count, path);
+    assert.doesNotMatch(src, /\[SYSTEM_PROMPT,\s*skillInstructions/, path);
+  }
 });
 
 async function freePort() { const s = createServer(); await new Promise(r => s.listen(0, '127.0.0.1', r)); const p = s.address().port; await new Promise(r => s.close(r)); return p; }

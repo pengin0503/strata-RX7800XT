@@ -1,6 +1,8 @@
 // src/kernels/cuda/kv_q8.cu - see include/strata/kernels/kv_q8.hpp.
 // PR #19 Lane 02: hardened scale clamping against zero/subnormal/NaN/Inf, Wave32 coalesced loads &
 // ROCm 10.2 (gfx1101) 64-bit warp-mask portability without HIP Graphs.
+// R37 Lane 08: vectorized float4/uint4 loads/stores, 2-groups-per-Wave32 DPP append, 16-wide & 8-wide
+// gather on gfx1101, non-temporal cold KV loads & host-mirror NT stores, lock-free atomic env cache.
 #include "strata/kernels/kv_q8.hpp"
 #include "strata/kernels/f16_bits.hpp"
 #include "strata/kernels/kv_mall_hint.hpp"
@@ -10,6 +12,7 @@
 #include "strata/kernels/kv_cold_store.cuh"
 
 #include <atomic>
+#include <climits>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -27,6 +30,72 @@ namespace {
 // - kQ8Fp16MaxFinite = 515.5f so 127 * scale <= 65468.5 <= 65504.0f (max finite fp16 on dequantization)
 constexpr float kQ8Fp16MinSubnormal = 5.960464477539063e-8f;
 constexpr float kQ8Fp16MaxFinite    = 515.5f;    // 127 * 515.5 == 65468.5 <= 65504 (max finite fp16 on dequant)
+
+#if defined(__HIP_PLATFORM_AMD__) && defined(__HIP_DEVICE_COMPILE__)
+#if defined(__has_builtin)
+#if __has_builtin(__builtin_nontemporal_load)
+#define STRATA_KVQ8_HAS_NT_LOAD 1
+#endif
+#if __has_builtin(__builtin_nontemporal_store)
+#define STRATA_KVQ8_HAS_NT_STORE 1
+#endif
+#endif
+#endif
+#ifndef STRATA_KVQ8_HAS_NT_LOAD
+#define STRATA_KVQ8_HAS_NT_LOAD 0
+#endif
+#ifndef STRATA_KVQ8_HAS_NT_STORE
+#define STRATA_KVQ8_HAS_NT_STORE 0
+#endif
+
+#if STRATA_KVQ8_HAS_NT_LOAD
+using kvq8_u32x4 = uint32_t __attribute__((ext_vector_type(4)));
+using kvq8_u32x2 = uint32_t __attribute__((ext_vector_type(2)));
+#endif
+
+// Single-instruction 128-bit / 64-bit non-temporal loads on gfx1101 (global_load_b128/b64 slc)
+// and __ldcs on CUDA sm_86 so cold KV gathers do not evict hot model weights from 64 MiB MALL.
+template <bool NT>
+__device__ __forceinline__ uint4 kvq8_load_u4(const uint4* ptr) {
+    if constexpr (NT) {
+#if STRATA_KVQ8_HAS_NT_LOAD
+        const kvq8_u32x4 v = __builtin_nontemporal_load(reinterpret_cast<const kvq8_u32x4*>(ptr));
+        return make_uint4(v[0], v[1], v[2], v[3]);
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 350
+        return __ldcs(ptr);
+#else
+        return kv_load_u4<true>(ptr);
+#endif
+    } else {
+        return __ldg(ptr);
+    }
+}
+
+template <bool NT>
+__device__ __forceinline__ uint2 kvq8_load_u2(const uint2* ptr) {
+    if constexpr (NT) {
+#if STRATA_KVQ8_HAS_NT_LOAD
+        const kvq8_u32x2 v = __builtin_nontemporal_load(reinterpret_cast<const kvq8_u32x2*>(ptr));
+        return make_uint2(v[0], v[1]);
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 350
+        return __ldcs(ptr);
+#else
+        return kv_load_u2<true>(ptr);
+#endif
+    } else {
+        return __ldg(ptr);
+    }
+}
+
+// Non-temporal store helper for write-only PCIe host mirror buffers (avoids MALL write-allocate).
+template <typename T>
+__device__ __forceinline__ void kvq8_nt_store(T* ptr, T val) {
+#if STRATA_KVQ8_HAS_NT_STORE
+    __builtin_nontemporal_store(val, ptr);
+#else
+    *ptr = val;
+#endif
+}
 
 void check(const char* what) {
     const cudaError_t e = cudaGetLastError();
@@ -53,8 +122,48 @@ __device__ __forceinline__ float clamp_q8_scale(float scale) {
     return scale > kQ8Fp16MaxFinite ? kQ8Fp16MaxFinite : scale;
 }
 
+__device__ __forceinline__ int8_t quantize_q8_elem(float x, float sf, bool valid_sf) {
+    if (!valid_sf) return 0;
+    int q = __float2int_rn(x / sf);
+    q = q < -127 ? -127 : (q > 127 ? 127 : q);
+    return static_cast<int8_t>(q);
+}
 
-// One block = one 64-value group of one KV head of K (blockIdx.z = 0) or V (1); 64 threads (2 Wave32s), one value each.
+// Lock-free atomic env parser for STRATA_Q8_GATHER_WIDE (default ON = 1; =0 disables wide/x16 gather for A/B).
+bool q8_gather_wide_enabled() noexcept {
+    static std::atomic<int> cached{-1};
+    int v = cached.load(std::memory_order_acquire);
+    if (v < 0) {
+        const char* e = std::getenv("STRATA_Q8_GATHER_WIDE");
+        if (e == nullptr || e[0] == '\0') {
+            v = 1;
+        } else {
+            char* end = nullptr;
+            const long parsed = std::strtol(e, &end, 10);
+            v = (end != e && parsed == 0) ? 0 : 1;
+        }
+        cached.store(v, std::memory_order_release);
+    }
+    return v != 0;
+}
+
+// Cold-KV MALL policy for kv_gather_q8_step:
+// - Hot sets (<= 52 MiB safe cap): always cached (__ldg) so active KV stays in 64 MiB MALL.
+// - Cold sets (> 52 MiB): on gfx1101 (__HIP_PLATFORM_AMD__), default ON to prevent long-context
+//   KV gathers from evicting hot weights from 64 MiB MALL unless STRATA_UNIVERSAL_KV_MALL_HINT=0;
+//   on CUDA, follows kv_mall_stream_nt(kv_bytes).
+bool kv_q8_nt_stream_on(uint64_t kv_bytes) noexcept {
+    if (kv_bytes <= kUniversalKvMallSafeCapBytes) return false;
+#if defined(__HIP_PLATFORM_AMD__)
+    const char* e = std::getenv(kEnvUniversalKvMallHint);
+    if (e == nullptr || e[0] == '\0') return true;
+    return !(e[0] == '0' || e[0] == 'f' || e[0] == 'F' || e[0] == 'n' || e[0] == 'N');
+#else
+    return kv_mall_stream_nt(kv_bytes);
+#endif
+}
+
+// One block = one 64-value group of one KV head of K (blockIdx.z = 0) or V (1); 32 threads (1 Wave32), 2 values each.
 // MULTI (S26 STRATA_LFUSE): blockIdx.z = 2 * token + (K / V); token j reads step + j * step_stride and its rows at
 // kcur / vcur + j * cur_stride - every token's code is the single launch's.
 // R28: Single-Wave32 (32 threads = KV_Q8_GROUP / 2) barrier-free float2 load + uint16_t packed store (zero LDS).
@@ -85,23 +194,29 @@ kv_append_q8_kernel(int8_t* __restrict__ k_q, int8_t* __restrict__ v_q,
     const float amax = strata::core::wave32_reduce_max_f32(fmaxf(fabsf(x0), fabsf(x1)));
     const uint16_t sbits = f16_from_f32(clamp_q8_scale(amax / 127.0f));
     const float sf = f32_from_f16(sbits);                          // quantize against the STORED scale
-    int q0 = 0, q1 = 0;
-    if (sf > 0.0f && isfinite(sf)) {
-        q0 = __float2int_rn(x0 / sf);
-        q1 = __float2int_rn(x1 / sf);
-        q0 = q0 < -127 ? -127 : (q0 > 127 ? 127 : q0);
-        q1 = q1 < -127 ? -127 : (q1 > 127 ? 127 : q1);
-    }
-    int8_t c0 = (int8_t) q0, c1 = (int8_t) q1;
+    const bool valid_sf = (sf > 0.0f && isfinite(sf));
+    int8_t c0 = quantize_q8_elem(x0, sf, valid_sf);
+    int8_t c1 = quantize_q8_elem(x1, sf, valid_sf);
     const bool ps4 = (page_size == 4);
     const long long pos_blk = ps4 ? (pos >> 2) : (pos / page_size);
     const long long pos_off = ps4 ? (pos & 3) : (pos % page_size);
     const long long host_row = (pos_blk * kv_heads + h) * page_size + pos_off;
-    // A cold write rounds once for BOTH the host and live slot. No change on cache eviction.
-    if (host.cold.active()) {
+    int8_t* hq = is_v ? host.v_q : host.k_q;
+    uint16_t* hs = is_v ? host.v_scale : host.k_scale;
+    // A cold write rounds once for BOTH the host and live slot. Pack (c0, c1) in-register (zero shuffle).
+    if (host.cold.active() && hq != nullptr) {
         const uint64_t off = (uint64_t) host_row * head_dim + (uint64_t) g * KV_Q8_GROUP + (uint64_t) (t << 1);
-        c0 = kv_cold_store(is_v ? host.v_q : host.k_q, host.cold, off,     c0);
-        c1 = kv_cold_store(is_v ? host.v_q : host.k_q, host.cold, off + 1, c1);
+        if (host.cold.contains(off)) {
+            const int n0 = kv_q4_nibble(c0);
+            const int n1 = kv_q4_nibble(c1);
+            kvq8_nt_store(reinterpret_cast<uint8_t*>(hq) + host.cold.offset(off), kv_q4_pair(n0, n1));
+            c0 = kv_q4_expand(n0);
+            c1 = kv_q4_expand(n1);
+        } else {
+            const uint16_t raw2 = static_cast<uint16_t>(static_cast<uint8_t>(c0)) |
+                                  static_cast<uint16_t>(static_cast<uint16_t>(static_cast<uint8_t>(c1)) << 8);
+            kvq8_nt_store(reinterpret_cast<uint16_t*>(hq + host.cold.offset(off)), raw2);
+        }
     }
     const uint16_t packed = static_cast<uint16_t>(static_cast<uint8_t>(c0)) |
                             static_cast<uint16_t>(static_cast<uint16_t>(static_cast<uint8_t>(c1)) << 8);
@@ -112,18 +227,105 @@ kv_append_q8_kernel(int8_t* __restrict__ k_q, int8_t* __restrict__ v_q,
         reinterpret_cast<uint16_t*>((is_v ? v_q : k_q) + row * head_dim + g * KV_Q8_GROUP)[t] = packed;
         if (t == 0) (is_v ? v_scale : k_scale)[row * groups + g] = sbits;
     }
-    int8_t* hq = is_v ? host.v_q : host.k_q;
-    uint16_t* hs = is_v ? host.v_scale : host.k_scale;
     if (hq != nullptr && hs != nullptr) {
         if (!host.cold.active()) {
-            reinterpret_cast<uint16_t*>(hq + host_row * head_dim + g * KV_Q8_GROUP)[t] = packed;
+            kvq8_nt_store(reinterpret_cast<uint16_t*>(hq + host_row * head_dim + g * KV_Q8_GROUP) + t, packed);
         }
-        if (t == 0) hs[host_row * groups + g] = sbits;
+        if (t == 0) kvq8_nt_store(hs + host_row * groups + g, sbits);
+    }
+}
+
+// R37 Lane 08: Vectorized 2-groups-per-Wave32 (32 threads) append kernel for head_dim % 128 == 0.
+// Each thread loads float4 (16B, global_load_b128), runs a 4-step 16-lane Wave32 DPP max reduction
+// (zero LDS, zero barrier, zero permlanex16), and stores packed uint32_t (128B coalesced per Wave32).
+// Halves launched grid blocks vs 2-wide and is bit-exact (fmaxf over finite non-negative values is associative).
+template <bool MULTI = false>
+__global__ void __launch_bounds__(32, 8)
+kv_append_q8_x4_kernel(int8_t* __restrict__ k_q, int8_t* __restrict__ v_q,
+                       uint16_t* __restrict__ k_scale, uint16_t* __restrict__ v_scale,
+                       const int32_t* __restrict__ table, const int32_t* __restrict__ step,
+                       const float* __restrict__ kcur, const float* __restrict__ vcur, int kv_heads,
+                       int head_dim, int page_size, KvHostPools host, int step_stride = 0,
+                       int cur_stride = 0) {
+    static_assert(KV_Q8_GROUP == 64, "kv_append_q8_x4_kernel expects KV_Q8_GROUP == 64");
+    if constexpr (MULTI) {
+        const int j = blockIdx.z >> 1;
+        step += (size_t) j * step_stride; kcur += (size_t) j * cur_stride; vcur += (size_t) j * cur_stride;
+    }
+    const long long pos = (long long) __ldg(step + kStepPos);
+    if (pos < 0) return;
+    const int h = blockIdx.x;
+    const int t = threadIdx.x;
+    const int sub_g = t >> 4;          // 0 for lanes 0..15, 1 for lanes 16..31
+    const int lane16 = t & 15;         // 0..15 within each 64-value group
+    const int g = (blockIdx.y << 1) + sub_g;
+    const bool is_v = MULTI ? (blockIdx.z & 1) == 1 : blockIdx.z == 1;
+    const int groups = head_dim / KV_Q8_GROUP;
+    const float* src = is_v ? vcur : kcur;
+    const size_t base = (size_t) h * head_dim + (size_t) g * KV_Q8_GROUP + (size_t) (lane16 << 2);
+    const float4 v4 = __ldg(reinterpret_cast<const float4*>(src + base));
+    const float x0 = sanitize_finite(v4.x);
+    const float x1 = sanitize_finite(v4.y);
+    const float x2 = sanitize_finite(v4.z);
+    const float x3 = sanitize_finite(v4.w);
+    // 16-lane half-wave DPP max reduction (XOR 8 -> 4 -> 2 -> 1 stays strictly inside lanes 0..15 / 16..31).
+    float amax = fmaxf(fmaxf(fabsf(x0), fabsf(x1)), fmaxf(fabsf(x2), fabsf(x3)));
+    amax = fmaxf(amax, strata::core::wave32_shfl_xor_f32<8>(amax));
+    amax = fmaxf(amax, strata::core::wave32_shfl_xor_f32<4>(amax));
+    amax = fmaxf(amax, strata::core::wave32_shfl_xor_f32<2>(amax));
+    amax = fmaxf(amax, strata::core::wave32_shfl_xor_f32<1>(amax));
+    const uint16_t sbits = f16_from_f32(clamp_q8_scale(amax / 127.0f));
+    const float sf = f32_from_f16(sbits);
+    const bool valid_sf = (sf > 0.0f && isfinite(sf));
+    int8_t c0 = quantize_q8_elem(x0, sf, valid_sf);
+    int8_t c1 = quantize_q8_elem(x1, sf, valid_sf);
+    int8_t c2 = quantize_q8_elem(x2, sf, valid_sf);
+    int8_t c3 = quantize_q8_elem(x3, sf, valid_sf);
+    const bool ps4 = (page_size == 4);
+    const long long pos_blk = ps4 ? (pos >> 2) : (pos / page_size);
+    const long long pos_off = ps4 ? (pos & 3) : (pos % page_size);
+    const long long host_row = (pos_blk * kv_heads + h) * page_size + pos_off;
+    int8_t* hq = is_v ? host.v_q : host.k_q;
+    uint16_t* hs = is_v ? host.v_scale : host.k_scale;
+    if (host.cold.active() && hq != nullptr) {
+        const uint64_t off = (uint64_t) host_row * head_dim + (uint64_t) g * KV_Q8_GROUP + (uint64_t) (lane16 << 2);
+        if (host.cold.contains(off)) {
+            const int n0 = kv_q4_nibble(c0), n1 = kv_q4_nibble(c1);
+            const int n2 = kv_q4_nibble(c2), n3 = kv_q4_nibble(c3);
+            const uint16_t pair2 = static_cast<uint16_t>(kv_q4_pair(n0, n1)) |
+                                   static_cast<uint16_t>(static_cast<uint16_t>(kv_q4_pair(n2, n3)) << 8);
+            kvq8_nt_store(reinterpret_cast<uint16_t*>(reinterpret_cast<uint8_t*>(hq) + host.cold.offset(off)), pair2);
+            c0 = kv_q4_expand(n0);
+            c1 = kv_q4_expand(n1);
+            c2 = kv_q4_expand(n2);
+            c3 = kv_q4_expand(n3);
+        } else {
+            const uint32_t raw4 = static_cast<uint32_t>(static_cast<uint8_t>(c0)) |
+                                  (static_cast<uint32_t>(static_cast<uint8_t>(c1)) << 8) |
+                                  (static_cast<uint32_t>(static_cast<uint8_t>(c2)) << 16) |
+                                  (static_cast<uint32_t>(static_cast<uint8_t>(c3)) << 24);
+            kvq8_nt_store(reinterpret_cast<uint32_t*>(hq + host.cold.offset(off)), raw4);
+        }
+    }
+    const uint32_t packed4 = static_cast<uint32_t>(static_cast<uint8_t>(c0)) |
+                             (static_cast<uint32_t>(static_cast<uint8_t>(c1)) << 8) |
+                             (static_cast<uint32_t>(static_cast<uint8_t>(c2)) << 16) |
+                             (static_cast<uint32_t>(static_cast<uint8_t>(c3)) << 24);
+    const long long page = (long long) __ldg(table + pos_blk);
+    if (page >= 0) {
+        const long long row = (page * kv_heads + h) * page_size + pos_off;
+        reinterpret_cast<uint32_t*>((is_v ? v_q : k_q) + row * head_dim + g * KV_Q8_GROUP)[lane16] = packed4;
+        if (lane16 == 0) (is_v ? v_scale : k_scale)[row * groups + g] = sbits;
+    }
+    if (hq != nullptr && hs != nullptr) {
+        if (!host.cold.active()) {
+            kvq8_nt_store(reinterpret_cast<uint32_t*>(hq + host_row * head_dim + g * KV_Q8_GROUP) + lane16, packed4);
+        }
+        if (lane16 == 0) kvq8_nt_store(hs + host_row * groups + g, sbits);
     }
 }
 
 // One thread = 4 consecutive values of one cell and head (128B coalesced load / 256B store per Wave32).
-// This is the gather the ready-made engine runs; the experimental build's 8-wide kernel is below it.
 template <bool NT_STREAM = false>
 __global__ void __launch_bounds__(256, 2)
 kv_gather_q8_kernel(const int8_t* __restrict__ k_q, const int8_t* __restrict__ v_q,
@@ -167,18 +369,12 @@ kv_gather_q8_kernel(const int8_t* __restrict__ k_q, const int8_t* __restrict__ v
     reinterpret_cast<ushort4*>(v_scratch)[dst] = vo;
 }
 
-#if defined(STRATA_EXPERIMENTAL_SM60)
-// One thread = 8 consecutive values of one cell and head: an 8-byte `uint2` load of codes and a 16-byte `uint4`
-// store of the dequantized fp16.  The 8 values share one 64-value group, so one scale is loaded per thread and
-// the arithmetic stays `(float) code * scale -> f16_from_f32`, i.e. bitwise the same as the previous 4-wide
-// version (whose char4 loads became these uint2 loads).  `load8_q8` in qsa_decode_attn.cu reads 8 int8 the
-// same way; this is the gather's other half.  Only in the experimental build (-DSTRATA_EXPERIMENTAL_SM60=ON):
-// the ready-made engine keeps exactly the 4-wide kernel above, so its gather is bit for bit the release engine's.
 __device__ __forceinline__ uint32_t q8_pair_to_f16x2(const int8_t* c, float s) {
     return (uint32_t) f16_from_f32((float) c[0] * s) | ((uint32_t) f16_from_f32((float) c[1] * s) << 16);
 }
 
-
+// One thread = 8 consecutive values of one cell and head: 8-byte uint2 load (NT on cold KV) and 16-byte uint4 store.
+// Bitwise identical to the 4-wide kernel: all 8 values share one 64-value group scale.
 template <bool NT_STREAM = false>
 __global__ void __launch_bounds__(256, 2)
 kv_gather_q8_wide_kernel(const int8_t* __restrict__ k_q, const int8_t* __restrict__ v_q,
@@ -209,8 +405,8 @@ kv_gather_q8_wide_kernel(const int8_t* __restrict__ k_q, const int8_t* __restric
     const int groups = head_dim / KV_Q8_GROUP;
     const float ks = sanitize_finite(f32_from_f16(kv_load_u16<NT_STREAM>(k_scale + row * groups + d / KV_Q8_GROUP)));
     const float vs = sanitize_finite(f32_from_f16(kv_load_u16<NT_STREAM>(v_scale + row * groups + d / KV_Q8_GROUP)));
-    const uint2 kraw = kv_load_u2<NT_STREAM>(reinterpret_cast<const uint2*>(k_q + row * head_dim + d));   // one 8-byte load
-    const uint2 vraw = kv_load_u2<NT_STREAM>(reinterpret_cast<const uint2*>(v_q + row * head_dim + d));
+    const uint2 kraw = kvq8_load_u2<NT_STREAM>(reinterpret_cast<const uint2*>(k_q + row * head_dim + d));
+    const uint2 vraw = kvq8_load_u2<NT_STREAM>(reinterpret_cast<const uint2*>(v_q + row * head_dim + d));
     const int8_t* kc = reinterpret_cast<const int8_t*>(&kraw);
     const int8_t* vc = reinterpret_cast<const int8_t*>(&vraw);
     const uint4 ko = {q8_pair_to_f16x2(kc + 0, ks), q8_pair_to_f16x2(kc + 2, ks),
@@ -221,12 +417,65 @@ kv_gather_q8_wide_kernel(const int8_t* __restrict__ k_q, const int8_t* __restric
     reinterpret_cast<uint4*>(v_scratch)[dst] = vo;
 }
 
+// R37 Lane 08: One thread = 16 consecutive values of one cell and head:
+// single 16-byte uint4 load (global_load_b128, NT on cold KV) + two 16-byte uint4 stores (global_store_b128).
+// Cuts ids/table/scale loads and launched blocks by 4x vs 4-wide (2x vs 8-wide); bit-exact Delta-KLD = 0.0.
+template <bool NT_STREAM = false>
+__global__ void __launch_bounds__(256, 2)
+kv_gather_q8_x16_kernel(const int8_t* __restrict__ k_q, const int8_t* __restrict__ v_q,
+                        const uint16_t* __restrict__ k_scale, const uint16_t* __restrict__ v_scale,
+                        const int32_t* __restrict__ table, const int32_t* __restrict__ ids,
+                        const int32_t* __restrict__ step, int kv_heads, int head_dim, int page_size,
+                        uint16_t* __restrict__ k_scratch, uint16_t* __restrict__ v_scratch) {
+    const long long n_ids = (long long) __ldg(step + kStepWidth);
+    const int per = head_dim / 16;
+    const long long total = n_ids * kv_heads * per;
+    const long long i = blockIdx.x * (long long) blockDim.x + threadIdx.x;
+    if (i >= total) return;
+    const long long id = i / (kv_heads * (long long) per);
+    const int rem = (int) (i % (kv_heads * (long long) per));
+    const int h = rem / per, q16 = rem - h * per;
+    const long long dst2 = ((id * kv_heads + h) * (long long) per + q16) * 2;
+    const bool ps4 = (page_size == 4);
+    const int cell = __ldg(ids + id);
+    const long long page = (cell >= 0) ? (long long) __ldg(table + (ps4 ? (cell >> 2) : (cell / page_size))) : -1LL;
+    if (page < 0) {
+        const uint4 zero4 = {0u, 0u, 0u, 0u};
+        reinterpret_cast<uint4*>(k_scratch)[dst2 + 0] = zero4;
+        reinterpret_cast<uint4*>(k_scratch)[dst2 + 1] = zero4;
+        reinterpret_cast<uint4*>(v_scratch)[dst2 + 0] = zero4;
+        reinterpret_cast<uint4*>(v_scratch)[dst2 + 1] = zero4;
+        return;
+    }
+    const long long row = (page * kv_heads + h) * page_size + (ps4 ? (cell & 3) : (cell % page_size));
+    const int d = q16 * 16;                  // 16 divides KV_Q8_GROUP (64), so all 16 values share one scale
+    const int groups = head_dim / KV_Q8_GROUP;
+    const float ks = sanitize_finite(f32_from_f16(kv_load_u16<NT_STREAM>(k_scale + row * groups + d / KV_Q8_GROUP)));
+    const float vs = sanitize_finite(f32_from_f16(kv_load_u16<NT_STREAM>(v_scale + row * groups + d / KV_Q8_GROUP)));
+    const uint4 kraw = kvq8_load_u4<NT_STREAM>(reinterpret_cast<const uint4*>(k_q + row * head_dim + d));
+    const uint4 vraw = kvq8_load_u4<NT_STREAM>(reinterpret_cast<const uint4*>(v_q + row * head_dim + d));
+    const int8_t* kc = reinterpret_cast<const int8_t*>(&kraw);
+    const int8_t* vc = reinterpret_cast<const int8_t*>(&vraw);
+    const uint4 ko0 = {q8_pair_to_f16x2(kc + 0, ks),  q8_pair_to_f16x2(kc + 2, ks),
+                       q8_pair_to_f16x2(kc + 4, ks),  q8_pair_to_f16x2(kc + 6, ks)};
+    const uint4 ko1 = {q8_pair_to_f16x2(kc + 8, ks),  q8_pair_to_f16x2(kc + 10, ks),
+                       q8_pair_to_f16x2(kc + 12, ks), q8_pair_to_f16x2(kc + 14, ks)};
+    const uint4 vo0 = {q8_pair_to_f16x2(vc + 0, vs),  q8_pair_to_f16x2(vc + 2, vs),
+                       q8_pair_to_f16x2(vc + 4, vs),  q8_pair_to_f16x2(vc + 6, vs)};
+    const uint4 vo1 = {q8_pair_to_f16x2(vc + 8, vs),  q8_pair_to_f16x2(vc + 10, vs),
+                       q8_pair_to_f16x2(vc + 12, vs), q8_pair_to_f16x2(vc + 14, vs)};
+    reinterpret_cast<uint4*>(k_scratch)[dst2 + 0] = ko0;
+    reinterpret_cast<uint4*>(k_scratch)[dst2 + 1] = ko1;
+    reinterpret_cast<uint4*>(v_scratch)[dst2 + 0] = vo0;
+    reinterpret_cast<uint4*>(v_scratch)[dst2 + 1] = vo1;
+}
+
+#if defined(STRATA_EXPERIMENTAL_SM60) && !defined(__HIP_PLATFORM_AMD__)
 // The current device is below sm_75 (per device: a layer split can mix cards); STRATA_Q8_GATHER_WIDE=0 turns the
 // 8-wide gather off (A/B).  The wide kernel is bitwise identical, so this only decides speed.  Mirrors
 // qsa_decode_attn.cu's pre75_attn.
 bool pre75_q8_gather() {
-    const char* e = std::getenv("STRATA_Q8_GATHER_WIDE");
-    if (e != nullptr && e[0] == '0') return false;
+    if (!q8_gather_wide_enabled()) return false;
     static std::atomic<int> cc[64]{};
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return false; }
@@ -243,7 +492,19 @@ bool pre75_q8_gather() {
     }
     return st < 75;
 }
-#endif  // STRATA_EXPERIMENTAL_SM60
+#endif  // STRATA_EXPERIMENTAL_SM60 && !__HIP_PLATFORM_AMD__
+
+bool can_append_x4(const int8_t* k_q, const int8_t* v_q, const float* kcur, const float* vcur,
+                   const QsaShapes& s, const KvHostPools* host) noexcept {
+    if ((s.head_dim % (2 * KV_Q8_GROUP)) != 0) return false;
+    if ((((reinterpret_cast<uintptr_t>(kcur) | reinterpret_cast<uintptr_t>(vcur)) & 15u) != 0u)) return false;
+    if ((((reinterpret_cast<uintptr_t>(k_q) | reinterpret_cast<uintptr_t>(v_q)) & 3u) != 0u)) return false;
+    if (host != nullptr) {
+        if (host->k_q != nullptr && (reinterpret_cast<uintptr_t>(host->k_q) & 3u) != 0u) return false;
+        if (host->v_q != nullptr && (reinterpret_cast<uintptr_t>(host->v_q) & 3u) != 0u) return false;
+    }
+    return true;
+}
 
 }  // namespace
 
@@ -251,6 +512,14 @@ void kv_append_q8_step(int8_t* k_q, int8_t* v_q, uint16_t* k_scale, uint16_t* v_
                        const int32_t* step, const float* kcur, const float* vcur, const QsaShapes& s, void* stream,
                        const KvHostPools* host) {
     validate(s, "kv_append_q8");
+    if (can_append_x4(k_q, v_q, kcur, vcur, s, host)) {
+        const dim3 grid((unsigned) s.n_head_kv, (unsigned) (s.head_dim / (2 * KV_Q8_GROUP)), 2);
+        kv_append_q8_x4_kernel<<<grid, 32, 0, (cudaStream_t) stream>>>(
+            k_q, v_q, k_scale, v_scale, page_table, step, kcur, vcur, (int) s.n_head_kv, (int) s.head_dim,
+            (int) s.page_size, host ? *host : KvHostPools{});
+        check("kv_append_q8_x4 launch");
+        return;
+    }
     const dim3 grid((unsigned) s.n_head_kv, (unsigned) (s.head_dim / KV_Q8_GROUP), 2);
     kv_append_q8_kernel<<<grid, KV_Q8_GROUP / 2, 0, (cudaStream_t) stream>>>(
         k_q, v_q, k_scale, v_scale, page_table, step, kcur, vcur, (int) s.n_head_kv, (int) s.head_dim,
@@ -267,6 +536,14 @@ void kv_append_q8_steps(int8_t* k_q, int8_t* v_q, uint16_t* k_scale, uint16_t* v
         std::fprintf(stderr, "kv_q8: kv_append_q8 (steps): n_tok %d exceeds max gridDim.z/2 (32767)\n", n_tok);
         std::exit(1);
     }
+    if ((cur_stride & 3) == 0 && can_append_x4(k_q, v_q, kcur, vcur, s, host)) {
+        const dim3 grid((unsigned) s.n_head_kv, (unsigned) (s.head_dim / (2 * KV_Q8_GROUP)), (unsigned) (2 * n_tok));
+        kv_append_q8_x4_kernel<true><<<grid, 32, 0, (cudaStream_t) stream>>>(
+            k_q, v_q, k_scale, v_scale, page_table, step, kcur, vcur, (int) s.n_head_kv, (int) s.head_dim,
+            (int) s.page_size, host ? *host : KvHostPools{}, step_stride, cur_stride);
+        check("kv_append_q8_x4 (steps) launch");
+        return;
+    }
     const dim3 grid((unsigned) s.n_head_kv, (unsigned) (s.head_dim / KV_Q8_GROUP), (unsigned) (2 * n_tok));
     kv_append_q8_kernel<true><<<grid, KV_Q8_GROUP / 2, 0, (cudaStream_t) stream>>>(
         k_q, v_q, k_scale, v_scale, page_table, step, kcur, vcur, (int) s.n_head_kv, (int) s.head_dim,
@@ -282,7 +559,7 @@ void kv_gather_q8_step(const int8_t* k_q, const int8_t* v_q, const uint16_t* k_s
     const uint64_t bytes_per_cell = 2ULL * (static_cast<uint64_t>(s.head_dim) +
                                             static_cast<uint64_t>(s.head_dim / KV_Q8_GROUP) * 2ULL);
     const uint64_t kv_bytes = estimate_kv_working_set_bytes(1, max_ids, s.n_head_kv, bytes_per_cell);
-    const bool nt_stream = (select_kv_mall_policy(kv_bytes) == KvMallPolicy::ColdStreamNT);
+    const bool nt_stream = kv_q8_nt_stream_on(kv_bytes);
     auto calc_blocks = [&](int vec_w, const char* tag) -> unsigned {
         const long long blocks_ll = (max_ids * s.n_head_kv * (s.head_dim / vec_w) + 255) / 256;
         if (blocks_ll <= 0 || blocks_ll > (long long) UINT32_MAX) {
@@ -291,7 +568,34 @@ void kv_gather_q8_step(const int8_t* k_q, const int8_t* v_q, const uint16_t* k_s
         }
         return (unsigned) blocks_ll;
     };
-#if defined(STRATA_EXPERIMENTAL_SM60)
+#if defined(__HIP_PLATFORM_AMD__)
+    if (q8_gather_wide_enabled()) {
+        const bool align16 =
+            (((reinterpret_cast<uintptr_t>(k_q) | reinterpret_cast<uintptr_t>(v_q) |
+               reinterpret_cast<uintptr_t>(k_scratch) | reinterpret_cast<uintptr_t>(v_scratch)) & 15u) == 0u);
+        const long long total_x16 = max_ids * s.n_head_kv * (s.head_dim / 16);
+        // Prefer 16-wide (uint4 load -> 2x uint4 store) once there are enough threads to saturate 60 CUs.
+        if (align16 && total_x16 >= 60LL * 128LL) {
+            const unsigned blocks = calc_blocks(16, "kv_gather_q8 x16");
+            (nt_stream ? kv_gather_q8_x16_kernel<true> : kv_gather_q8_x16_kernel<false>)<<<blocks, 256, 0, (cudaStream_t) stream>>>(
+                k_q, v_q, k_scale, v_scale, page_table, ids, step, (int) s.n_head_kv, (int) s.head_dim, (int) s.page_size,
+                k_scratch, v_scratch);
+            check("kv_gather_q8 x16 launch");
+            return;
+        }
+        const bool wide_aligned =
+            (((reinterpret_cast<uintptr_t>(k_q) | reinterpret_cast<uintptr_t>(v_q)) & 7u) == 0u) &&
+            (((reinterpret_cast<uintptr_t>(k_scratch) | reinterpret_cast<uintptr_t>(v_scratch)) & 15u) == 0u);
+        if (wide_aligned) {
+            const unsigned blocks = calc_blocks(8, "kv_gather_q8 wide");
+            (nt_stream ? kv_gather_q8_wide_kernel<true> : kv_gather_q8_wide_kernel<false>)<<<blocks, 256, 0, (cudaStream_t) stream>>>(
+                k_q, v_q, k_scale, v_scale, page_table, ids, step, (int) s.n_head_kv, (int) s.head_dim, (int) s.page_size,
+                k_scratch, v_scratch);
+            check("kv_gather_q8 wide launch");
+            return;
+        }
+    }
+#elif defined(STRATA_EXPERIMENTAL_SM60)
     const bool wide_aligned = (((reinterpret_cast<uintptr_t>(k_q) | reinterpret_cast<uintptr_t>(v_q)) & 7u) == 0u) &&
                               (((reinterpret_cast<uintptr_t>(k_scratch) | reinterpret_cast<uintptr_t>(v_scratch)) & 15u) == 0u);
     if (pre75_q8_gather() && wide_aligned) {

@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type FC } from "react";
+import { useCopy } from "../../lib/use-copy";
 import {
   buildAutoTuneSuperLoraCliCommand,
   buildDesktopMixRuntimeConfig,
@@ -335,44 +336,6 @@ function resolveTaskRouteScale(routeId: string, key: string, currentScale: numbe
   return currentScale;
 }
 
-function useCopyFeedback() {
-  const [copiedKeys, setCopiedKeys] = useState<Record<string, boolean>>({});
-  const timersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
-  const mountedRef = useRef(true);
-
-  useEffect(() => {
-    mountedRef.current = true;
-    const timers = timersRef.current;
-    return () => {
-      mountedRef.current = false;
-      for (const timer of timers.values()) clearTimeout(timer);
-      timers.clear();
-    };
-  }, []);
-
-  const copy = useCallback((key: string, text: string) => {
-    if (!text || typeof navigator === "undefined" || !navigator.clipboard?.writeText) return;
-    void Promise.resolve(navigator.clipboard.writeText(text))
-      .then(() => {
-        if (!mountedRef.current) return;
-        setCopiedKeys((prev) => ({ ...prev, [key]: true }));
-        const prevTimer = timersRef.current.get(key);
-        if (prevTimer !== undefined) clearTimeout(prevTimer);
-        timersRef.current.set(
-          key,
-          setTimeout(() => {
-            timersRef.current.delete(key);
-            if (!mountedRef.current) return;
-            setCopiedKeys((prev) => (prev[key] ? { ...prev, [key]: false } : prev));
-          }, 1800)
-        );
-      })
-      .catch(() => { /* ignore clipboard permission errors */ });
-  }, []);
-
-  return { copiedKeys, copy };
-}
-
 /* ----------------------------------------------------------- hoisted styles */
 
 const LINE_BORDER = "1px solid var(--st-line, #dee5ee)";
@@ -601,7 +564,11 @@ export const Rx7800XtMixDesktopBar: FC<Rx7800XtMixDesktopBarProps> = ({
     try { return loadLastLoadedModel(); } catch { return null; }
   });
 
-  const { copiedKeys, copy } = useCopyFeedback();
+  // Each control keeps its own feedback timer, with the shared fallback and failure toast.
+  const loraCliCopy = useCopy();
+  const superLoraCopy = useCopy();
+  const autoTuneSuperLoraCopy = useCopy();
+  const mergeCmdCopy = useCopy();
   const lorasRef = useRef(loras);
   lorasRef.current = loras;
 
@@ -1409,8 +1376,8 @@ export const Rx7800XtMixDesktopBar: FC<Rx7800XtMixDesktopBarProps> = ({
               copyTestId="rx7800xt-lora-cli-copy"
               copyAriaLabel="STRATA_MIX_LORAS をコピー"
               command={loraCliPreview}
-              copied={!!copiedKeys.loraCli}
-              onCopy={() => copy("loraCli", loraCliPreview)}
+              copied={loraCliCopy.copied}
+              onCopy={() => loraCliCopy.copy(loraCliPreview, "STRATA_MIX_LORAS")}
             />
           )}
 
@@ -1420,8 +1387,8 @@ export const Rx7800XtMixDesktopBar: FC<Rx7800XtMixDesktopBarProps> = ({
             copyAriaLabel="Super-LoRA 生成コマンドをコピー"
             prefixLabel="★ Super-LoRA KnOTS Q8_0 (1ファイル生成):"
             command={superLoraCliCommand}
-            copied={!!copiedKeys.superLora}
-            onCopy={() => copy("superLora", superLoraCliCommand)}
+            copied={superLoraCopy.copied}
+            onCopy={() => superLoraCopy.copy(superLoraCliCommand, "Super-LoRA")}
             copyLabel="コマンドコピー"
             accent
             solidCopied
@@ -1433,8 +1400,8 @@ export const Rx7800XtMixDesktopBar: FC<Rx7800XtMixDesktopBarProps> = ({
             copyAriaLabel="Auto-Tune Super-LoRA コマンドをコピー"
             prefixLabel="Auto-Tune Super-LoRA (自動最適化):"
             command={autoTuneSuperLoraCliCommand}
-            copied={!!copiedKeys.autoTuneSuperLora}
-            onCopy={() => copy("autoTuneSuperLora", autoTuneSuperLoraCliCommand)}
+            copied={autoTuneSuperLoraCopy.copied}
+            onCopy={() => autoTuneSuperLoraCopy.copy(autoTuneSuperLoraCliCommand, "Auto-Tune Super-LoRA")}
             copyLabel="コマンドコピー"
             solidCopied
           />
@@ -1505,20 +1472,20 @@ export const Rx7800XtMixDesktopBar: FC<Rx7800XtMixDesktopBarProps> = ({
                     type="button"
                     data-testid="rx7800xt-lora-merge-copy"
                     aria-label="直交マージコマンドをコピー"
-                    onClick={() => copy("mergeCmd", loraMergeCommand)}
+                    onClick={() => mergeCmdCopy.copy(loraMergeCommand, "LoRA マージ")}
                     style={{
                       flexShrink: 0,
                       padding: "2px 8px",
                       borderRadius: 5,
-                      border: copiedKeys.mergeCmd ? ACCENT_BORDER : LINE_BORDER,
-                      background: copiedKeys.mergeCmd ? ACCENT_SOFT_BG : SUBTLE_BG,
-                      color: copiedKeys.mergeCmd ? ACCENT_INK : "inherit",
+                      border: mergeCmdCopy.copied ? ACCENT_BORDER : LINE_BORDER,
+                      background: mergeCmdCopy.copied ? ACCENT_SOFT_BG : SUBTLE_BG,
+                      color: mergeCmdCopy.copied ? ACCENT_INK : "inherit",
                       fontSize: 11,
                       cursor: "pointer",
                       whiteSpace: "nowrap",
                     }}
                   >
-                    {copiedKeys.mergeCmd ? "コピー済" : "コピー"}
+                    {mergeCmdCopy.copied ? "コピー済" : "コピー"}
                   </button>
                 </div>
               </div>

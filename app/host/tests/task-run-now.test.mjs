@@ -9,7 +9,10 @@ import { fileURLToPath } from 'node:url';
 const src = readFileSync(fileURLToPath(new URL('../src/screens/Tasks.tsx', import.meta.url)), 'utf8');
 
 test('Run now is enabled by a ready native model as well as by the older runtime', () => {
-  assert.match(src, /const canRun = !!loaded \|\| !!native\?\.instances\.some\(i => i\.status === 'ready'\);/);
+  assert.match(src, /const nativeReady = useNative\(n => !!n\?\.instances\?\.some\(i => i\.status === 'ready'\)\);/);
+  assert.match(src, /const loaded = library\?\.variants\?\.find\(v => v\.id === library\.loaded\);/);
+  assert.match(src, /const canRun = !!loaded \|\| nativeReady;/);
+  assert.doesNotMatch(src, /nativeState\(\)/, 'do not re-read or rescan a different snapshot during render');
   assert.match(src, /disabled=\{pending \|\| !canRun && currentTask\.status !== 'running'\}/);
   assert.doesNotMatch(src, /disabled=\{pending \|\| !loaded && currentTask\.status/, 'never the older runtime alone');
 });

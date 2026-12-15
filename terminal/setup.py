@@ -66,6 +66,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import zipfile
+from contextlib import nullcontext
 from pathlib import Path
 
 from strata_control import acquisition
@@ -3057,6 +3058,7 @@ class _Pieces:
         self.total, self.n, self.conns = total, -(-total // DL_CHUNK), conns
         self.done, self.flight = set(done), {}
         self.lock = threading.Lock()
+        self.write_guard = nullcontext()
         self.stop = threading.Event()                    # the whole download stops (Ctrl-C, a fatal error)
         self.abort_round = threading.Event()             # a piece failed for good: end this round, run the next
         self.fatal, self.errors = None, []
@@ -3249,7 +3251,12 @@ def _fetch_run(src: _Source, st: _Pieces, f, run: list):
                     if not b:
                         raise IOError("the connection closed early")
                     try:
-                        _write_all(f, pos, b)
+                        # A cancelled updater may resume in this process while an old worker
+                        # is still waiting on the network. Never let it write into the new run.
+                        with st.write_guard:
+                            if st.stop.is_set():
+                                return
+                            _write_all(f, pos, b)
                     except OSError as e:
                         raise _DiskError(str(e)) from e
                     pos += len(b)
@@ -3267,6 +3274,10 @@ def _fetch_run(src: _Source, st: _Pieces, f, run: list):
             raise
         except urllib.error.HTTPError as e:
             err = e
+            try:
+                e.close()                                 # do not retain the failed response through the retry loop
+            except OSError:
+                pass
             if e.code in (401, 403, 410) and url is not None:       # the signed address ran out: ask for a new one
                 try:
                     src.resolve(stale=url)
@@ -3308,6 +3319,11 @@ def _piece_worker(src: _Source, st: _Pieces, todo: list, part: Path):
         st.stop.set()
     except OSError as e:                                # the .part itself could not be opened
         st.fatal = st.fatal or _DiskError(str(e))
+        st.stop.set()
+    except Exception as e:
+        # E.g. a redirect refused by the URL policy. Propagate it to the caller
+        # instead of letting the thread die and retrying the same piece.
+        st.fatal = st.fatal or e
         st.stop.set()
 
 
@@ -3369,9 +3385,25 @@ def _probe_ranges(src: "_Source", waits=DL_PROBE_WAITS, sleep=time.sleep) -> boo
     return False
 
 
-def parallel_download(url: str, part: Path, total: int, label: str, conns: int, name: str) -> bool:
+class DownloadCancelled(Exception):
+    """The updater stopped the transfer. Its finished pieces are kept."""
+
+
+class DownloadFailed(Exception):
+    """The quiet updater path raises instead of printing and exiting setup."""
+
+
+def parallel_download(url: str, part: Path, total: int, label: str, conns: int, name: str, *,
+                      progress=None, cancel=None, quiet: bool = False) -> bool:
     """Fill `part` (total bytes) over `conns` ranged connections.  True when every byte is there; False when the server
     does not do ranges (the caller reads the file in one stream)."""
+    def stop(message, hint=None):
+        if quiet:
+            raise DownloadFailed(message + (f" {hint}" if hint else ""))
+        fail(message, hint)
+
+    if cancel is not None and cancel.is_set():
+        raise DownloadCancelled()
     src = _Source(url, total)
     if not _probe_ranges(src):
         return False                                    # the one-stream path has its own retries and messages
@@ -3379,6 +3411,8 @@ def parallel_download(url: str, part: Path, total: int, label: str, conns: int, 
     _claim_part(part, url, src.etag)                    # a .part from another address or version is dropped here
     done = _load_pieces(part, total)
     st = _Pieces(total, done, conns)
+    if quiet or cancel is not None:
+        st.write_guard = threading.Lock()
     if not part.exists():
         part.touch()
     if not part.with_name(part.name + ".chunks").is_file() and not _save_pieces(part, total, done):
@@ -3389,7 +3423,11 @@ def parallel_download(url: str, part: Path, total: int, label: str, conns: int, 
     def report(force=False):
         nonlocal last_print, last_save
         now = time.time()
-        if now - last_print > 2 or force:
+        if progress is not None:
+            progress(st.have(), total)
+        if cancel is not None and cancel.is_set():
+            raise DownloadCancelled()
+        if not quiet and (now - last_print > 2 or force):
             last_print = now
             have = st.have()
             print(f"\r  {label}: {have / 1e9:6.2f} / {total / 1e9:.2f} GB ({100 * have / total:.0f}%)   ", end="", flush=True)
@@ -3425,39 +3463,48 @@ def parallel_download(url: str, part: Path, total: int, label: str, conns: int, 
                 t.start()
             while any(t.is_alive() for t in threads):
                 for t in threads:
-                    t.join(0.25)
+                    t.join(0.25 / len(threads) if quiet else 0.25)
                 report()
             if st.fatal is not None:
                 break
             if st.errors:
-                print()
-                warn(f"download interrupted ({st.errors[0]}); retrying in 10 s ...")
+                if not quiet:
+                    print()
+                    warn(f"download interrupted ({st.errors[0]}); retrying in 10 s ...")
                 _save_pieces(part, total, st.snapshot())
-                time.sleep(10)
+                if cancel is None:
+                    time.sleep(10)
+                elif cancel.wait(10):
+                    raise DownloadCancelled()
+        report(force=True)
     except BaseException:
-        st.stop.set()                                   # Ctrl-C: let the connections stop, keep what is finished
+        with st.write_guard:
+            st.stop.set()                               # stop before saving or returning ownership of the partial file
         _save_pieces(part, total, st.snapshot())
         raise
-    report(force=True)
-    print()
+    if not quiet:
+        print()
     if isinstance(st.fatal, _Changed):
         part.unlink(missing_ok=True)
         part.with_name(part.name + ".chunks").unlink(missing_ok=True)
         part.with_name(part.name + ".src").unlink(missing_ok=True)
-        fail(f"{name} changed on the server while it was downloading: the part that was there was deleted",
+        stop(f"{name} changed on the server while it was downloading: the part that was there was deleted",
              "run it again (the download starts over with the file that is there now)")
     if isinstance(st.fatal, _DiskError):
         _save_pieces(part, total, st.snapshot())
-        fail(f"cannot write {part.name}: {st.fatal}", "free some disk space (or pick another --models-dir) and run it again")
+        stop(f"cannot write {part.name}: {st.fatal}", "free some disk space (or pick another --models-dir) and run it again")
     if isinstance(st.fatal, _NoRange):
         _save_pieces(part, total, st.snapshot())
         return False                                    # the server stopped doing ranges: one stream from the unbroken start
+    if st.fatal is not None:
+        _save_pieces(part, total, st.snapshot())
+        raise st.fatal
     if len(st.done) < st.n:
         _save_pieces(part, total, st.snapshot())
         have = st.have()
         if clock.expired():                             # no new byte for 5 minutes (W6)
-            fail(*clock.words(netpolicy.what_words(label), have, total))
-        fail(f"could not finish downloading {name}: {have:,} of {total:,} bytes",
+            stop(*clock.words(netpolicy.what_words(label), have, total))
+        stop(f"could not finish downloading {name}: {have:,} of {total:,} bytes",
              "check your internet connection and run it again (the download resumes where it stopped)")
     try:
         with open(part, "r+b") as g:

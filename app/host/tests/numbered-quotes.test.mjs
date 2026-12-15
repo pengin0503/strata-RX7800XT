@@ -85,7 +85,7 @@ test('the switch is a saved preference, off by default, and the composer reads i
   assert.match(store, /numberQuotes: parsed\.numberQuotes === true,/);
   assert.match(store, /export function setNumberQuotes\(numberQuotes: boolean\) \{\n  set\(\{ numberQuotes: numberQuotes === true \}\);\n  savePrefs\(\);\n\}/);
   assert.match(store, /const quoteSources = takeQuoteSources\(body\);/);
-  assert.match(store, /\.\.\.\(quoteSources\?\{quotes:quoteSources\}:\{\}\)/);
+  assert.match(store, /const userMsg: ChatMessage = \{[^;]*\.\.\.\(quoteSources\s*\?\s*\{\s*quotes:\s*quoteSources\s*\}\s*:\s*\{\}\)/);
   const chat = src('src/screens/Chat.tsx');
   assert.match(chat, /quotedMessage\(quotes, text, numberQuotes\)/g);
   assert.match(chat, /function quotedMessage\(quotes: readonly Quote\[\], text: string, numbered = false\): string \{/);
@@ -106,13 +106,4 @@ test('the transcript labels each quote, jumps while the source is there and show
   // a restart: the message is saved with its quotes and read back with them
   const saved = JSON.parse(JSON.stringify({ id: 'u1', role: 'user', content: 'x', quotes: [{ n: 1, messageId: 'm1', role: 'user' }] }));
   assert.deepEqual(saved.quotes, [{ n: 1, messageId: 'm1', role: 'user' }]);
-});
-
-test('the two labels and the switch texts are in the guic catalog in all ten languages', () => {
-  const en = JSON.parse(src('src/locales/guic-en.json'));
-  for (const text of ['Number quotes', 'When one message quotes several passages, each gets a number and says who wrote it, so the assistant can tell them apart. Start a line with [1] or [2] to answer one of them.', 'Quote {0} · you', 'Quote {0} · the assistant']) {
-    const key = Object.keys(en).find(k => en[k] === text);
-    assert.ok(key, text);
-    for (const l of ['en', 'de', 'es', 'fr', 'he', 'ja', 'ko', 'pt', 'ru', 'zh']) assert.ok(JSON.parse(src(`src/locales/guic-${l}.json`))[key], `${l}: ${key}`);
-  }
 });

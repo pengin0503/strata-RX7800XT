@@ -72,5 +72,10 @@
  "fx85": "Abre «Detalles» para ver el motivo.",
  "fxec1": "Hay un motor más nuevo para este ordenador. Sus modelos y ajustes se conservan.",
  "fxec2": "Descargue primero los modelos en ejecución.",
-  "fx86": "Resume los mensajes anteriores para que la conversación vaya más rápido y vuelva a tener espacio"
+  "fx86": "Resume los mensajes anteriores para que la conversación vaya más rápido y vuelva a tener espacio",
+  "fx87": "No se pudo descargar el registro",
+  "fx88": "Capacidad de memoria desconocida",
+  "fx89": "VRAM total",
+  "fx90": "Permite guardar preferencias de respuesta localmente y consultar el estado del adaptador según el umbral de KLD. Desactivado de forma predeterminada.",
+  "fx91": "RLHF local (opcional)"
 }

@@ -1,4 +1,6 @@
 // Split from engine/src/kernels/cuda/iq_kernels.cu (Wave 20 modular split: Stream B, EXPDEC launch, DOWN_WS).
+// R37 Lane 08: coalesced uint32_t LDS staging in s27_gu/down, LDS-capacity guard in s27_launch_ts,
+// lock-free std::atomic + std::strtol env caches (zero raw atoi/atoll, zero per-dispatch getenv).
 namespace {
 
 // ---------------------------------------------------------------- stream B: UD-Q4_K_XL grouped decode experts
@@ -47,10 +49,14 @@ __global__ void STRATA_S27_LAUNCH_BOUNDS s27_gu_kernel(const unsigned long long*
         const block_q8_1* xbase = xq;
         int off[GRP_NC];
         if constexpr (LX) {
+            static_assert(sizeof(block_q8_1) == 36, "block_q8_1 must be 9 uint32_t words");
             if (e > e0) STRATA_HIP_LDS_BARRIER();   // the previous chunk is done with s_x
-            for (int i = threadIdx.x; i < n * xb; i += 256) {
-                const int c = i / xb, j = i - c * xb;
-                memcpy(&s_x[c * S26_XMAX + j], &xq[(size_t) ent_tok[e + c] * xb + j], sizeof(s_x[0]));
+            // Coalesced 128B/Wave32 uint32_t staging (eliminates strided 36B memcpy and per-iter division).
+            const int row_u32 = xb * 9;
+            for (int c = 0; c < n; ++c) {
+                const uint32_t* src_u32 = reinterpret_cast<const uint32_t*>(xq + (size_t) ent_tok[e + c] * xb);
+                uint32_t* dst_u32 = reinterpret_cast<uint32_t*>(s_x + c * S26_XMAX);
+                for (int i = threadIdx.x; i < row_u32; i += 256) dst_u32[i] = __ldg(src_u32 + i);
             }
 #pragma unroll
             for (int c = 0; c < GRP_NC; ++c) off[c] = min(c, n - 1) * S26_XMAX;
@@ -131,10 +137,14 @@ __global__ void STRATA_S27_LAUNCH_BOUNDS s27_down_kernel(const unsigned long lon
         const block_q8_1* hbase = hq;
         int off[GRP_NC];
         if constexpr (LX) {
+            static_assert(sizeof(block_q8_1) == 36, "block_q8_1 must be 9 uint32_t words");
             if (e > e0) STRATA_HIP_LDS_BARRIER();
-            for (int i = threadIdx.x; i < n * hb; i += 256) {
-                const int c = i / hb, j = i - c * hb;
-                memcpy(&s_h[c * S26_HMAX + j], &hq[(size_t) (e + c) * hb + j], sizeof(s_h[0]));
+            // Coalesced 128B/Wave32 uint32_t staging (eliminates strided 36B memcpy and per-iter division).
+            const int row_u32 = hb * 9;
+            for (int c = 0; c < n; ++c) {
+                const uint32_t* src_u32 = reinterpret_cast<const uint32_t*>(hq + (size_t) (e + c) * hb);
+                uint32_t* dst_u32 = reinterpret_cast<uint32_t*>(s_h + c * S26_HMAX);
+                for (int i = threadIdx.x; i < row_u32; i += 256) dst_u32[i] = __ldg(src_u32 + i);
             }
             STRATA_HIP_LDS_BARRIER();
 #pragma unroll
@@ -202,40 +212,70 @@ void s27_launch_ts(bool ts, const NativeExpertLayout& L, int64_t cap_groups, cud
                    const unsigned long long* grp_ptr, const int32_t* grp_start, const int32_t* n_groups,
                    const int32_t* ent_dst, const int32_t* ent_tok, const block_q8_1* X, float* gate, float* up, float* h,
                    block_q8_1* hq, float* out, long long nh) {
-    if (ts) s27_launch<TG, TD, true, 4, 4, true>(L, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, X, gate, up, h, hq, out, nh);
-    else s27_launch<TG, TD, true, 4, 4, false>(L, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, X, gate, up, h, hq, out, nh);
+    const bool fit_lds = (L.n_embd / 32 <= S26_XMAX) && (L.n_ff / 32 <= S26_HMAX);
+    if (fit_lds) {
+        if (ts) s27_launch<TG, TD, true, 4, 4, true>(L, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, X, gate, up, h, hq, out, nh);
+        else s27_launch<TG, TD, true, 4, 4, false>(L, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, X, gate, up, h, hq, out, nh);
+    } else {
+        if (ts) s27_launch<TG, TD, false, 4, 4, true>(L, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, X, gate, up, h, hq, out, nh);
+        else s27_launch<TG, TD, false, 4, 4, false>(L, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, X, gate, up, h, hq, out, nh);
+    }
 }
 
-// ---- EXPDEC launch: knobs, shapes, rows per block
-int env_int_or(const char* name, int dflt) {
+// ---- EXPDEC launch: knobs, shapes, rows per block (lock-free std::atomic + std::strtol)
+int env_int_or(const char* name, int dflt) noexcept {
     const char* v = std::getenv(name);
-    return v != nullptr && v[0] != '\0' ? std::atoi(v) : dflt;
+    if (v == nullptr || v[0] == '\0') return dflt;
+    char* end = nullptr;
+    const long parsed = std::strtol(v, &end, 10);
+    if (end == v) return dflt;
+    if (parsed > 2147483647L) return 2147483647;
+    if (parsed < -2147483647L - 1L) return (-2147483647 - 1);
+    return static_cast<int>(parsed);
 }
 // read at first use (not at load), so a per-architecture default set at start (nv_defaults.hpp) is seen; native_expert_set_expdec overrides
-int g_expdec = -1;
-int expdec_mode() { if (g_expdec < 0) g_expdec = env_on("STRATA_EXPDEC") ? 1 : 0; return g_expdec; }
-int g_expdec_r = env_int_or("STRATA_EXPDEC_R", 1);          // gate/up rows per lane: 1, 2 (bench: R=1 wins on the 2080 Ti)
-int g_expdec_dr = env_int_or("STRATA_EXPDEC_DR", 4);        // down rows per lane: 1, 2, 4 (Q2_0: R=4 wins on both cards)
-int g_expdec_minb = env_int_or("STRATA_EXPDEC_MINB", STRATA_EXPDEC_MINB);   // gate/up __launch_bounds__ min blocks: 2 (<= 128 regs) or 4 (<= 64)
-int g_expdec_d20 = env_int_or("STRATA_EXPDEC_D20", 0);      // 1: EXPDEC also for the IQ4_NL down (bench: no gain, default kernel)
+std::atomic<int> g_expdec{-1};
+int expdec_mode() noexcept {
+    int v = g_expdec.load(std::memory_order_acquire);
+    if (v < 0) {
+        v = env_on("STRATA_EXPDEC") ? 1 : 0;
+        g_expdec.store(v, std::memory_order_release);
+    }
+    return v;
+}
+std::atomic<int> g_expdec_r{env_int_or("STRATA_EXPDEC_R", 1)};          // gate/up rows per lane: 1, 2 (bench: R=1 wins on the 2080 Ti)
+std::atomic<int> g_expdec_dr{env_int_or("STRATA_EXPDEC_DR", 4)};        // down rows per lane: 1, 2, 4 (Q2_0: R=4 wins on both cards)
+std::atomic<int> g_expdec_minb{env_int_or("STRATA_EXPDEC_MINB", STRATA_EXPDEC_MINB)};   // gate/up __launch_bounds__ min blocks: 2 (<= 128 regs) or 4 (<= 64)
+std::atomic<int> g_expdec_d20{env_int_or("STRATA_EXPDEC_D20", 0)};      // 1: EXPDEC also for the IQ4_NL down (bench: no gain, default kernel)
 // 1: EXPDEC for the down too (Q2_0; IQ4_NL with _D20).  Default 0: in the engine (nsys of a 131k decode on a 2080 Ti) the Q2_0 down
 // with EXPDEC was ~10% slower than the default kernel although the bench alone had it at 0.78.  Read at first use, so a per-architecture
 // default set at start (arch_defaults.cpp: gfx12) is seen; native_expert_set_expdec_params overrides.
-int g_expdec_down = -1;
-int expdec_down_on() { if (g_expdec_down < 0) g_expdec_down = env_int_or("STRATA_EXPDEC_DOWN", 0) != 0 ? 1 : 0; return g_expdec_down; }
-int g_expdec_rb = env_int_or("STRATA_EXPDEC_RB", 0);        // gate/up rows per block (0 = auto)
-int g_expdec_drb = env_int_or("STRATA_EXPDEC_DRB", 0);      // down rows per block (0 = auto)
-int g_expdec_minblk = env_int_or("STRATA_EXPDEC_MINBLK", 800);   // auto: the most rows per block that keep this many blocks
-int expdec_r() { return g_expdec_r == 2 ? 2 : 1; }
-int expdec_dr() { return g_expdec_dr == 1 || g_expdec_dr == 2 ? g_expdec_dr : 4; }
+std::atomic<int> g_expdec_down{-1};
+int expdec_down_on() noexcept {
+    int v = g_expdec_down.load(std::memory_order_acquire);
+    if (v < 0) {
+        v = env_int_or("STRATA_EXPDEC_DOWN", 0) != 0 ? 1 : 0;
+        g_expdec_down.store(v, std::memory_order_release);
+    }
+    return v;
+}
+std::atomic<int> g_expdec_rb{env_int_or("STRATA_EXPDEC_RB", 0)};        // gate/up rows per block (0 = auto)
+std::atomic<int> g_expdec_drb{env_int_or("STRATA_EXPDEC_DRB", 0)};      // down rows per block (0 = auto)
+std::atomic<int> g_expdec_minblk{env_int_or("STRATA_EXPDEC_MINBLK", 800)};   // auto: the most rows per block that keep this many blocks
+int expdec_r() noexcept { return g_expdec_r.load(std::memory_order_relaxed) == 2 ? 2 : 1; }
+int expdec_dr() noexcept {
+    const int dr = g_expdec_dr.load(std::memory_order_relaxed);
+    return dr == 1 || dr == 2 ? dr : 4;
+}
 
 bool expdec_gu_ok(const NativeExpertLayout& L) {
     const bool fmt = L.gu_type == 16 || L.gu_type == 17 || L.gu_type == 18 || L.gu_type == 21 || L.gu_type == 22;
     return fmt && L.had_block == 0 && L.tail_off == 0 && L.n_embd == 32 * ED_XB && L.n_ff % 64 == 0 && L.n_ff > 0;
 }
 bool expdec_down_ok(const NativeExpertLayout& L) {
-    return expdec_down_on() && L.had_block == 0 && L.tail_off == 0 && ((L.d_type == 20 && g_expdec_d20) || L.d_type == 42) && L.n_ff == 32 * ED_HB && L.n_embd % 128 == 0 &&
-           L.n_embd > 0;
+    return expdec_down_on() && L.had_block == 0 && L.tail_off == 0 &&
+           ((L.d_type == 20 && g_expdec_d20.load(std::memory_order_relaxed)) || L.d_type == 42) &&
+           L.n_ff == 32 * ED_HB && L.n_embd % 128 == 0 && L.n_embd > 0;
 }
 // rows per block: `knob` rounded up to the rows per pass, or (0) doubled from one pass while ceil(nrow / rb) x
 // cap_groups blocks stay >= g_expdec_minblk (cap_groups: the launch's group rows; every block row g >= n_groups returns)
@@ -248,7 +288,8 @@ int expdec_rows_per_block(int nrow, int rpp, int64_t cap_groups, int knob) {
     }
     int64_t rb = rpp;
     const int64_t cap = cap_groups > 0 ? cap_groups : 1;
-    while (rb * 2 <= nrow && (((int64_t) nrow + 2 * rb - 1) / (2 * rb)) * cap >= g_expdec_minblk) rb *= 2;
+    const int minblk = g_expdec_minblk.load(std::memory_order_relaxed);
+    while (rb * 2 <= nrow && (((int64_t) nrow + 2 * rb - 1) / (2 * rb)) * cap >= minblk) rb *= 2;
     return (int) rb;
 }
 
@@ -257,7 +298,7 @@ void expdec_gu_r(int64_t gy, int64_t cap_groups, cudaStream_t s, const unsigned 
                  const int32_t* n_groups, const int32_t* ent_tok, const block_q8_1* X, const NativeExpertLayout& L,
                  float* gate, float* up) {
     const int nrow = 2 * (int) L.n_ff;
-    const int rb = expdec_rows_per_block(nrow, 16 * R, cap_groups, g_expdec_rb);
+    const int rb = expdec_rows_per_block(nrow, 16 * R, cap_groups, g_expdec_rb.load(std::memory_order_relaxed));
     const dim3 grid((unsigned) ((nrow + rb - 1) / rb), (unsigned) gy);
     expdec_gu_kernel<TG, R, MINB><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up, rb);
 }
@@ -265,7 +306,7 @@ template<int TG>
 void expdec_gu_t(int64_t gy, int64_t cap_groups, cudaStream_t s, const unsigned long long* grp_ptr, const int32_t* grp_start,
                  const int32_t* n_groups, const int32_t* ent_tok, const block_q8_1* X, const NativeExpertLayout& L,
                  float* gate, float* up) {
-    const bool b4 = g_expdec_minb >= 4;
+    const bool b4 = g_expdec_minb.load(std::memory_order_relaxed) >= 4;
     if (expdec_r() == 2) {
         if (b4) expdec_gu_r<TG, 2, 4>(gy, cap_groups, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
         else expdec_gu_r<TG, 2, 2>(gy, cap_groups, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
@@ -278,10 +319,9 @@ void expdec_gu_t(int64_t gy, int64_t cap_groups, cudaStream_t s, const unsigned 
 // engine's log that the EXPDEC kernels are the ones launched (or captured into the window's graph), with the
 // choices in force.
 void expdec_note(const NativeExpertLayout& L, bool gu, bool taken, cudaStream_t s, int64_t gy, int64_t cap_groups) {
-    static bool seen[2][64][2] = {};
+    static std::atomic<uint8_t> seen[2][64][2]{};
     const int ty = gu ? L.gu_type : L.d_type;
-    if (ty < 0 || ty >= 64 || seen[gu ? 0 : 1][ty][taken ? 1 : 0]) return;
-    seen[gu ? 0 : 1][ty][taken ? 1 : 0] = true;
+    if (ty < 0 || ty >= 64 || seen[gu ? 0 : 1][ty][taken ? 1 : 0].exchange(1, std::memory_order_relaxed) != 0) return;
     cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
     (void) cudaStreamIsCapturing(s, &cs);
     int dev = -1;
@@ -292,13 +332,14 @@ void expdec_note(const NativeExpertLayout& L, bool gu, bool taken, cudaStream_t 
         return;
     }
     if (gu) {
-        const int R = expdec_r(), rb = expdec_rows_per_block(2 * (int) L.n_ff, 16 * R, cap_groups, g_expdec_rb);
+        const int R = expdec_r(), rb = expdec_rows_per_block(2 * (int) L.n_ff, 16 * R, cap_groups, g_expdec_rb.load(std::memory_order_relaxed));
         std::fprintf(stderr, "strata expdec: CUDA%d gate/up type %d: expdec_gu_kernel R %d MINB %d, %d rows per block, grid %d x %lld "
-                             "(cap %lld groups)%s\n", dev, ty, R, g_expdec_minb >= 4 ? 4 : 2, rb, (2 * (int) L.n_ff + rb - 1) / rb,
-                     (long long) gy, (long long) cap_groups, cs != cudaStreamCaptureStatusNone ? ", captured into a graph" : "");
+                             "(cap %lld groups)%s\n", dev, ty, R, g_expdec_minb.load(std::memory_order_relaxed) >= 4 ? 4 : 2, rb,
+                     (2 * (int) L.n_ff + rb - 1) / rb, (long long) gy, (long long) cap_groups,
+                     cs != cudaStreamCaptureStatusNone ? ", captured into a graph" : "");
     } else {
         const int R = expdec_dr(), lanes = ty == 20 ? 8 : 16;
-        const int rb = expdec_rows_per_block((int) L.n_embd, (256 / lanes) * R, cap_groups, g_expdec_drb);
+        const int rb = expdec_rows_per_block((int) L.n_embd, (256 / lanes) * R, cap_groups, g_expdec_drb.load(std::memory_order_relaxed));
         std::fprintf(stderr, "strata expdec: CUDA%d down type %d: expdec_down_kernel R %d, %d rows per block, grid %d x %lld "
                              "(cap %lld groups)%s\n", dev, ty, R, rb, ((int) L.n_embd + rb - 1) / rb, (long long) gy,
                      (long long) cap_groups, cs != cudaStreamCaptureStatusNone ? ", captured into a graph" : "");
@@ -326,7 +367,7 @@ void expdec_down_r(int64_t gy, int64_t cap_groups, cudaStream_t s, const unsigne
                    const int32_t* n_groups, const int32_t* ent_dst, const block_q8_1* hq, const NativeExpertLayout& L, float* out) {
     constexpr int LANES = TD == 20 ? 8 : 16;
     const int nrow = (int) L.n_embd;
-    const int rb = expdec_rows_per_block(nrow, (256 / LANES) * R, cap_groups, g_expdec_drb);
+    const int rb = expdec_rows_per_block(nrow, (256 / LANES) * R, cap_groups, g_expdec_drb.load(std::memory_order_relaxed));
     const dim3 grid((unsigned) ((nrow + rb - 1) / rb), (unsigned) gy);
     expdec_down_kernel<TD, R><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, rb);
 }
@@ -352,18 +393,24 @@ bool expdec_down(const NativeExpertLayout& L, int64_t gy, int64_t cap_groups, cu
 // STRATA_SM86_DOWN_WS (opt-in, default 0 = off): bit-exact sm_86 down kernels for n_ff=640:
 //   =1 or =6: IQ4_NL (20) -> sm86_down_iq4nl_clean_kernel (rb=32, 0 stack spill); Q2_0 (42) -> expdec_down_kernel<42,2> (rb=64)
 //   =5:       Q2_0-only (expdec_down_kernel<42,2>, rb=64), leaving IQ4_NL on default
-int sm86_down_ws_mode() {
-    const int v = env_int_or("STRATA_SM86_DOWN_WS", 0);
-    return (v == 1 || v == 5 || v == 6) ? v : 0;
+// Hoisted into a lock-free atomic cache to eliminate per-dispatch getenv overhead.
+int sm86_down_ws_mode() noexcept {
+    static std::atomic<int> cached{-1};
+    int mode = cached.load(std::memory_order_acquire);
+    if (mode < 0) {
+        const int v = env_int_or("STRATA_SM86_DOWN_WS", 0);
+        mode = (v == 1 || v == 5 || v == 6) ? v : 0;
+        cached.store(mode, std::memory_order_release);
+    }
+    return mode;
 }
 bool sm86_down_ws_ok(const NativeExpertLayout& L) {
     return (L.d_type == 20 || (L.d_type == 42 && L.n_embd % 2 == 0)) && L.n_ff == 32 * ED_HB && L.n_embd > 0 &&
            L.had_block == 0 && L.d_row == (size_t) (L.d_type == 20 ? 360 : 180);
 }
 void sm86_down_ws_note(const NativeExpertLayout& L, int mode, cudaStream_t s, int64_t gy, int64_t cap_groups) {
-    static bool seen[64] = {};
-    if (L.d_type < 0 || L.d_type >= 64 || seen[L.d_type]) return;
-    seen[L.d_type] = true;
+    static std::atomic<uint8_t> seen[64]{};
+    if (L.d_type < 0 || L.d_type >= 64 || seen[L.d_type].exchange(1, std::memory_order_relaxed) != 0) return;
     cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
     (void) cudaStreamIsCapturing(s, &cs);
     int dev = -1;
@@ -431,23 +478,36 @@ void launch_gu(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, con
 // capability 12.0 card (sm120_series.hpp; RTX PRO 5000, 6 pairs: decode +0.6% story, +0.9% code, +0.5% 8K, 6/6 each, the
 // same tokens), off elsewhere; STRATA_GU_SWIGLU=0 turns it off.
 bool gu_swiglu_on() {
-    const char* v = std::getenv("STRATA_GU_SWIGLU");
-    const int env = v != nullptr ? (std::atoi(v) != 0 ? 1 : 0) : -1;
+    static std::atomic<int> env_cached{-2};   // -2 uninit, -1 unset, 0 off, 1 on
+    int env = env_cached.load(std::memory_order_acquire);
+    if (env == -2) {
+        const char* v = std::getenv("STRATA_GU_SWIGLU");
+        if (v == nullptr || v[0] == '\0') {
+            env = -1;
+        } else {
+            char* end = nullptr;
+            const long parsed = std::strtol(v, &end, 10);
+            env = (end != v && parsed != 0) ? 1 : 0;
+        }
+        env_cached.store(env, std::memory_order_release);
+    }
     if (env >= 0) return env != 0;
 #if defined(__HIPCC__)
     return false;
 #else
-    static int per_dev[64];   // 0 unknown, 1 no, 2 yes
+    static std::atomic<int> per_dev[64]{};   // 0 unknown, 1 no, 2 yes
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return false; }
-    if (!per_dev[dev]) {
+    int st = per_dev[dev].load(std::memory_order_acquire);
+    if (st == 0) {
         int maj = 0, mnr = 0;
         const bool ok = cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
                         cudaDeviceGetAttribute(&mnr, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess;
         if (!ok) cudaGetLastError();
-        per_dev[dev] = ok && strata::sm12x_default(maj, mnr, strata::kGb10GuSwiglu) ? 2 : 1;
+        st = ok && strata::sm12x_default(maj, mnr, strata::kGb10GuSwiglu) ? 2 : 1;
+        per_dev[dev].store(st, std::memory_order_release);
     }
-    return per_dev[dev] == 2;
+    return st == 2;
 #endif
 }
 template<int TG>
@@ -795,18 +855,25 @@ __global__ void __launch_bounds__(256, 4) native_down_ws_kernel(const unsigned l
 // STRATA_DOWN_WS=1 on a compute capability 6.0 device: the IQ4_NL / Q2_0 down rows at n_ff 640 take
 // native_down_ws_kernel (whatever the expert mode: it is bitwise mode 0's, and mode 8's matches mode 0)
 bool down_ws_on(const NativeExpertLayout& L) {
-    const bool env = env_on("STRATA_DOWN_WS");
+    static std::atomic<int> env_cached{-1};
+    int env = env_cached.load(std::memory_order_acquire);
+    if (env < 0) {
+        env = env_on("STRATA_DOWN_WS") ? 1 : 0;
+        env_cached.store(env, std::memory_order_release);
+    }
     if (!env || g_old_kernels || g_no_sub16_gu || L.n_ff != 640 || (L.d_type != 20 && L.d_type != 42)) return false;
-    static int per_dev[64];   // 0 unknown, 1 no, 2 yes
+    static std::atomic<int> per_dev[64]{};   // 0 unknown, 1 no, 2 yes
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
-    if (!per_dev[dev]) {
+    int st = per_dev[dev].load(std::memory_order_acquire);
+    if (st == 0) {
         int major = 0, minor = 0;
         cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
         cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
-        per_dev[dev] = major == 6 && minor == 0 ? 2 : 1;
+        st = (major == 6 && minor == 0) ? 2 : 1;
+        per_dev[dev].store(st, std::memory_order_release);
     }
-    return per_dev[dev] == 2;
+    return st == 2;
 }
 
 void launch_down_ws(const NativeExpertLayout& L, int64_t gy, int64_t cap_groups, cudaStream_t s, const unsigned long long* grp_ptr,

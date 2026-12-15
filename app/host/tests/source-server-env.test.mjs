@@ -1,7 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
+import { delimiter } from 'node:path';
 import { sourceServerEnvironment } from '../server/control-runtime.mjs';
+import { linuxRocmEnv } from '../server/native-control-spawn.mjs';
 
 test('the source-checkout server never gets an empty STRATA_API_KEY (#3851)', async () => {
   const env = sourceServerEnvironment({ PATH: 'x', STRATA_API_KEY: 'from-the-shell' });
@@ -9,7 +11,11 @@ test('the source-checkout server never gets an empty STRATA_API_KEY (#3851)', as
   assert.equal(env.PATH, 'x');
   assert.equal(env.PYTHONUTF8, '1');
   assert.equal('STRATA_API_KEY' in sourceServerEnvironment({}), false);
+  const spawned = linuxRocmEnv(env);
+  assert.equal('STRATA_API_KEY' in spawned, false);
+  assert.equal(spawned.PYTHONUTF8, '1');
+  assert.equal(spawned.PATH.split(delimiter)[0], 'x');
   const control = await readFile(new URL('../server/native-control.mjs', import.meta.url), 'utf8');
   assert.doesNotMatch(control, /STRATA_API_KEY:\s*''/);
-  assert.match(control, /env:sourceServerEnvironment\(\)/);
+  assert.match(control, /env:\s*linuxRocmEnv\(sourceServerEnvironment\(\)\)/);
 });

@@ -37,11 +37,13 @@ import shutil
 import signal
 import stat
 import subprocess
+import threading
 import time
 import uuid
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Iterable, Sequence
+from typing import Any, Callable, Iterable, Iterator, Sequence
 
 from strata_control import atomic
 
@@ -201,6 +203,48 @@ def _close_pipes(process: subprocess.Popen[str]) -> None:
                 pass
 
 
+@contextmanager
+def stop_with_job() -> Iterator[Callable[[subprocess.Popen], None]]:
+    """Keep a check/revision's separate timeout group under the CLI job's Stop.
+
+    The host signals the job's group. On POSIX, start_new_session deliberately puts the
+    command outside it. Arm before Popen (Stop may arrive during startup) and leave the
+    Popen context in charge of reaping. Never replace an embedding application's handler.
+    """
+    if (os.name == "nt" or threading.current_thread() is not threading.main_thread()
+            or signal.getsignal(signal.SIGTERM) != signal.SIG_DFL):
+        yield lambda _proc: None  # Windows already uses taskkill /T.
+        return
+
+    child = None
+    stopped = False
+
+    def stop(_signum, _frame):
+        nonlocal stopped
+        stopped = True
+        if child is not None and child.returncode is None:
+            # No wait or Popen lock in a signal handler. The host may kill this CLI
+            # after its short grace period, so a TERM-ignoring command must end now.
+            try:
+                os.killpg(child.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+
+    def watch(proc):
+        nonlocal child
+        child = proc
+        if stopped:
+            stop(None, None)
+
+    previous = signal.signal(signal.SIGTERM, stop)
+    try:
+        yield watch
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+        if stopped:
+            raise SystemExit(128 + signal.SIGTERM)  # Do not start another check or attempt.
+
+
 def _run_shell(command: str, cwd: str, timeout: float, env: dict[str, str]) -> "subprocess.CompletedProcess[str]":
     """Run a check command with ``shell=False`` and stop the entire process tree if it times out.
 
@@ -214,7 +258,8 @@ def _run_shell(command: str, cwd: str, timeout: float, env: dict[str, str]) -> "
     )
     if os.name != "nt":
         popen_kwargs["start_new_session"] = True
-    with subprocess.Popen(argv, **popen_kwargs) as process:
+    with stop_with_job() as watch, subprocess.Popen(argv, **popen_kwargs) as process:
+        watch(process)
         try:
             out, err = process.communicate(timeout=timeout)
         except subprocess.TimeoutExpired:

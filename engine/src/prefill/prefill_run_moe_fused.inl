@@ -47,8 +47,11 @@
                         else if (!fused_nat) fused::quantize_act(m.mixed, T, N, m.Xq, m.cs);
                         // (a folded trellis down: H rotated inside experts_native; off again after the layer's launches)
                         if (fused_nat && had_d) fused::set_down_rotation(true, had_sh);
-                        // STRATA_PF_P1A=1 (gfx1151): the layer input's FP16 rows for the P1A kernels (p1a_input keeps nullptr otherwise)
-                        if (fused_nat && !fp4_nat && !fp8_nat) fused::p1a_input(had_gu ? nullptr : m.mixed_h, m.H_bytes);
+                        // STRATA_PF_P1A=1 (gfx1151) / STRATA_PF_F16=2 (gfx1101 h11p): hoist per-layer env query once (zero static const)
+                        const bool p1a_now = fused_nat && !fp4_nat && !fp8_nat && fused::p1a_wanted();
+                        if (fused_nat && !fp4_nat && !fp8_nat && (p1a_now || h11p_wanted_now)) {
+                            fused::p1a_input(had_gu ? nullptr : m.mixed_h, m.H_bytes);
+                        }
                         bool p1a_layer = false;
                         fused::group(m.ids, T * K, (int) K, (int) m.g->n_expert, m.GU, m.slot_dev, m.src_dev, m.cs);
                         // launches over the experts in id order, each at most kMaxBatch experts (STRATA_PF_BATCH: below)
@@ -61,6 +64,11 @@
                         if (fused_nat && !fp4_nat && !fp8_nat) {
                             fused::want_dm_f16(run_pf_dm16 && ((reinterpret_cast<uintptr_t>(m.shared) | reinterpret_cast<uintptr_t>(m.bo)) & 15) == 0);
                         }
+                        const fused::NativeGeom layer_ng = fused_nat
+                            ? fused::NativeGeom{lay.fmt[(size_t) l].gu_type, lay.fmt[(size_t) l].d_type,
+                                                lay.fmt[(size_t) l].gu_row, lay.fmt[(size_t) l].d_row,
+                                                lay.fmt[(size_t) l].up_off, lay.fmt[(size_t) l].down_off}
+                            : fused::NativeGeom{};
                         for (int32_t e = 0; e < m.g->n_expert;) {
                             fused::Batch b;
                             std::optional<fused::WideBatch> wb;   // wide: the launch's pointers (b keeps e0 / e1)
@@ -89,23 +97,17 @@
                             }
                             pt.mark(kPfGemmGU, cs);
                             if (fp4_nat) {
-                                const auto& f = lay.fmt[(size_t) l];
-                                const fused::NativeGeom ng{f.gu_type, f.d_type, f.gu_row, f.d_row, f.up_off, f.down_off};
-                                fp4_tc::experts(b, ng, (int) m.g->n_expert, T * K, m.GU, m.Xq, m.src_dev, m.H, m.Dm, m.cs);
+                                fp4_tc::experts(b, layer_ng, (int) m.g->n_expert, T * K, m.GU, m.Xq, m.src_dev, m.H, m.Dm, m.cs);
                             } else if (fp8_nat) {
-                                const auto& f = lay.fmt[(size_t) l];
-                                const fused::NativeGeom ng{f.gu_type, f.d_type, f.gu_row, f.d_row, f.up_off, f.down_off};
-                                fp8_mxf_tc::experts(b, ng, (int) m.g->n_expert, T * K, m.GU, m.Xq, m.src_dev, m.H, m.Dm, m.cs);
+                                fp8_mxf_tc::experts(b, layer_ng, (int) m.g->n_expert, T * K, m.GU, m.Xq, m.src_dev, m.H, m.Dm, m.cs);
                             } else if (fused_nat) {
-                                const auto& f = lay.fmt[(size_t) l];
-                                const fused::NativeGeom ng{f.gu_type, f.d_type, f.gu_row, f.d_row, f.up_off, f.down_off};
                                 if (wb) {
                                     wb->e0 = b.e0;
                                     wb->e1 = b.e1;
-                                    fused::experts_native(*wb, ng, (int) m.g->n_expert, T * K, m.GU, m.Xq, m.src_dev,
+                                    fused::experts_native(*wb, layer_ng, (int) m.g->n_expert, T * K, m.GU, m.Xq, m.src_dev,
                                                           m.H, m.Dm, m.cs);
                                 } else {
-                                    fused::experts_native(b, ng, (int) m.g->n_expert, T * K, m.GU, m.Xq, m.src_dev, m.H,
+                                    fused::experts_native(b, layer_ng, (int) m.g->n_expert, T * K, m.GU, m.Xq, m.src_dev, m.H,
                                                           m.Dm, m.cs);
                                 }
                                 dm16_used = fused::dm_f16_used();
@@ -129,8 +131,7 @@
                             }
                         }
                         if (fused_nat && had_d) fused::set_down_rotation(false, nullptr);
-                        const bool p1a_now = fused_nat && fused::p1a_wanted();
-                        if (fused_nat && (p1a_now || h11p_wanted_now)) {
+                        if (fused_nat && !fp4_nat && !fp8_nat && (p1a_now || h11p_wanted_now)) {
                             fused::p1a_input(nullptr, 0);
                             if (p1a_now) p1a_report(lay.fmt, (size_t) l, p1a_layer);
                         }

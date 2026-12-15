@@ -44,7 +44,9 @@ std::vector<int32_t> read_ids(const char* path) {
 struct Sim { long steps = 0, tokens = 0, proposals = 0, accepted = 0; };
 
 Sim simulate(const std::vector<int32_t>& history, const std::vector<int32_t>& target, int K) {
-    SuffixDrafter d(3, 32, history.size() + target.size() + 16, SuffixDrafter::auto_sam_min_from_env());
+    SuffixDrafter d(3, 32, history.size() + target.size() + 16, SuffixDrafter::auto_sam_min_from_env(),
+                    SuffixDrafter::shelf_index_from_env());
+    d.configure_from_env();
     d.append(history.data(), history.size());
     Sim s;
     std::vector<int32_t> draft(K);
@@ -64,6 +66,95 @@ Sim simulate(const std::vector<int32_t>& history, const std::vector<int32_t>& ta
 }
 
 void unit_tests() {
+    {
+        // At --max-context 40960 the engine budgets another 4096 history IDs.
+        SuffixDrafter d(3, 64, 40960 + 4096);
+        check(d.index_bytes() <= 3 * 1024 * 1024, "default index <= 3 MiB per 40K slot");
+        // The live end consumes one of four ways. Do not resurrect a longer
+        // but evicted match; on a tie the latest earlier occurrence wins.
+        d.set_prompt({7,1,2,3,99, 8,1,2,3,10, 9,1,2,3,11, 6,1,2,3,12, 7,1,2,3});
+        int32_t out[4]{};
+        check(d.propose(1, out) == 1 && out[0] == 12 && d.last_match() == 3, "keep four default ways");
+        SuffixDrafter copy = d;
+        d.reset();
+        const int32_t pending[] = {1,2,3};
+        check(copy.propose_after(pending, 3, 1, out) == 1 && out[0] == 1,
+              "pending suffix can follow the live end without publishing it");
+        check(copy.propose(1, out) == 1 && out[0] == 12 && copy.last_match() == 3,
+              "pending queries and independent copies preserve the live suffix");
+    }
+    {
+        SuffixDrafter full(3, 64, 0); // floor: 32 slots
+        std::vector<int64_t> ids;
+        for (int i = 0; i < 36; ++i) ids.push_back(i);
+        full.set_prompt(ids);
+        int32_t out[4]{};
+        check(!full.propose(4, out), "full table does not reuse the last successful insertion");
+        for (int i : {0,1,2}) full.append(i);
+        check(full.propose(4, out) == 4 && std::equal(out, out + 4, ids.begin() + 3),
+              "previously indexed key still searchable after saturation");
+        for (int i : {33,34,35}) full.append(i);
+        check(!full.propose(4, out), "unindexed key cannot propose after saturation");
+    }
+    {
+        // Compare exactly the full native cap; a mismatch at the oldest
+        // token must fall back to the scalar path and report 63, not 64.
+        std::vector<int64_t> prompt;
+        for (int i = 0; i < 64; ++i) prompt.push_back(100 + i);
+        prompt.push_back(999);
+        for (int i = 0; i < 64; ++i) prompt.push_back(100 + i);
+        for (int mode : {0, 1, 2}) {
+            SuffixDrafter d(3, 64, 256, mode == 1 ? 4 : 0, mode == 2);
+            int32_t out[4]{};
+            for (int len : {64, 63}) {
+                prompt[65] = len == 64 ? 100 : 900;
+                d.set_prompt(prompt);
+                check(d.propose(4, out) == 4 && out[0] == 999 && d.last_match() == len && d.last_source() == 1,
+                      "exact 64-token comparison and partial fallback");
+                check(!d.propose(0, out) && !d.last_match() && !d.last_source(), "empty budget clears metadata");
+            }
+        }
+    }
+    {
+        setenv("STRATA_SHELF_NGRAM", "1", 1);
+        setenv("STRATA_SHELF_PERIODIC", "1", 1);
+        SuffixDrafter d(3, 32, 1u << 17, 0, SuffixDrafter::shelf_index_from_env());
+        d.configure_from_env();
+        const int32_t h[] = {1, 2, 3, 1, 2, 3, 1, 2, 3, 1, 2, 3};
+        d.append(h, std::size(h));
+        int32_t out[9] = {};
+        const int32_t expect[] = {1, 2, 3, 1, 2, 3, 1, 2, 3};
+        check(d.index_bytes() == 512 * 1024, "Shelf 2/4-gram fixed index totals exactly 512 KiB");
+        int n = d.propose(9, out);
+        check(n == 9 && d.last_match() == 9 && std::equal(out, out + n, expect),
+              "strong historical match can repeat the observed period");
+        const int32_t extra[] = {1};
+        check(d.propose_after(extra, 1, 9, out) <= 3, "never repeat pending neural IDs");
+        unsetenv("STRATA_SHELF_PERIODIC");
+        unsetenv("STRATA_SHELF_NGRAM");
+    }
+    {
+        SuffixDrafter d(3, 32, 1024, 0, true);
+        std::vector<int64_t> h{6, 7, 8, 9, 777};
+        for (int i = 0; i < 6; ++i) h.insert(h.end(), {100 + i, 7, 8, 9, 200 + i});
+        h.insert(h.end(), {6, 7, 8, 9});
+        d.set_prompt(h);
+        int32_t out[4] = {};
+        check(d.propose(1, out) == 1 && out[0] == 777 && d.last_match() == 4,
+              "4-gram table recovers a match evicted from the 2-gram bucket");
+        d.set_prompt({6, 7, 8, 9, 123, 1, 7, 8, 9});
+        check(d.propose(1, out) == 1 && out[0] == 123 && d.last_match() == 3,
+              "2-gram fallthrough tests real tokens and drops previous request");
+        d.set_prompt({6, 7, 8, 9, 123, 3, 4, 8, 9});
+        check(d.propose(4, out) == 0, "2-gram collision/match below minimum cannot propose");
+        d.set_prompt({6, 7, 8, 9, 123, 1, 7, 8, 9, 345, 2, 7, 8, 9});
+        check(d.propose(1, out) == 1 && out[0] == 345 && d.last_match() == 3,
+              "two equal suffixes prefer the newest committed end");
+        d.set_consensus(8);
+        check(d.propose(4, out) == 0, "consensus must not treat the same occurrence as multiple votes");
+        SuffixDrafter aut(3, 32, 1024, 4, true);
+        check(aut.index_bytes() == 32 * 1024, "explicit Auto-SAM takes precedence over Shelf");
+    }
     {   // The last valid block of ten digit IDs ends exactly at INT32_MAX.
         const int d0 = INT32_MAX - 9;
         const std::vector<int32_t> h{0,d0+1,0,d0+2,0,d0+3,0,d0+4,0};
@@ -170,15 +261,17 @@ void unit_tests() {
         check(d.propose(3, out) == 0, "propose after propose_after");
         check(d.propose_after(nullptr, 0, 3, out) == d.propose(3, out), "propose_after with no drafts == propose");
     }
-    for (const int auto_min : {0, 4}) {   // randomized soundness (run under ASan/UBSan in CI-like builds): small vocabularies repeat a lot, tiny tables fill up,
+    for (const int index : {0, 4, 8}) {   // randomized soundness (run under ASan/UBSan in CI-like builds): small vocabularies repeat a lot, tiny tables fill up,
         // propose_after is interleaved; every proposal must be a real earlier continuation of the matched suffix
+        const bool shelf = index == 8;
+        const int auto_min = shelf ? 0 : index;
         uint64_t rng = 0x243F6A8885A308D3ull;
         auto next = [&rng] { rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17; return rng; };
         long proposals = 0, bad = 0;
         for (int round = 0; round < 300; ++round) {
             const int vocab = 2 + (int) (next() % 6), min_m = 3 + (int) (next() % 3);
             const size_t cap = 8 + (size_t) (next() % 200);   // often far below the history: the table fills
-            SuffixDrafter d(min_m, 4 + (int) (next() % 40), cap, auto_min);
+            SuffixDrafter d(min_m, 4 + (int) (next() % 40), cap, auto_min, shelf);
             std::vector<int32_t> hist;
             for (int step = 0; step < 400; ++step) {
                 const int burst = 1 + (int) (next() % 3);
@@ -208,7 +301,7 @@ void unit_tests() {
                 auto tok = [&](size_t i) { return i < hist.size() ? hist[i] : extra[i - hist.size()]; };
                 bool found = false;
                 for (size_t q = (size_t) m; q + (size_t) k <= total && !found; ++q) {
-                    if (auto_min && q >= hist.size()) break;  // first successor was already committed
+                    if ((auto_min || shelf) && q >= hist.size()) break;  // first successor was already committed
                     bool match = true;
                     for (int t = 0; t < m && match; ++t) {
                         match = tok(q - 1 - (size_t) t) == tok(total - 1 - (size_t) t);

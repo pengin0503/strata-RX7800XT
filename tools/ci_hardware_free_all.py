@@ -60,7 +60,7 @@ _RE_UNITTEST_FOOTER = re.compile(
     r"(?m)^Ran ([0-9]+) tests? in [^\n]+\n[ \t\r\n]*"
     r"(?:OK|FAILED)(?: \(([^\n)]*)\))?[ \t\r]*$"
 )
-_RE_UNITTEST_STAT = re.compile(r"\b(failures|errors|skipped)=(\d+)")
+_RE_UNITTEST_STAT = re.compile(r"(failures|errors|skipped)=(\d+)")
 _RE_PATCH_PREFIX = re.compile(r"^(?:a/|b/|\./)+")
 
 
@@ -396,7 +396,10 @@ def _parse_unittest_counts(stderr: str) -> dict[str, int]:
     counts: dict[str, int] = {"tests_ran": 0, "failures": 0, "errors": 0, "skipped": 0}
     for ran, stats in _RE_UNITTEST_FOOTER.findall(stderr):
         counts = {"tests_ran": int(ran), "failures": 0, "errors": 0, "skipped": 0}
-        counts.update((key, int(val)) for key, val in _RE_UNITTEST_STAT.findall(stats))
+        # "expected failures" is a separate unittest field, not "failures".
+        for field in stats.split(","):
+            if match := _RE_UNITTEST_STAT.fullmatch(field.strip()):
+                counts[match[1]] = int(match[2])
     return counts
 
 

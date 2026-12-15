@@ -1,4 +1,5 @@
 // #6469: --prompt-cache-spread support for desktop agent compaction on hybrid/Flash-Next models.
+import './helpers/isolate-profile.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
@@ -8,6 +9,8 @@ import { join } from 'node:path';
 import { NATIVE_FIELDS, validateNativeSettings, withPromptCacheSpread, withoutPromptCacheSpread } from '../server/native-settings.mjs';
 import { checkRunConfig } from '../server/run-config-check.mjs';
 import { createNativeControl } from '../server/native-control.mjs';
+import { createCoreApiRoutes } from '../server/index-routes-core.mjs';
+import { requestJson } from './helpers/host-json-request.mjs';
 
 const read = rel => readFileSync(new URL(`../${rel}`, import.meta.url), 'utf8').replace(/\r\n/g, '\n');
 
@@ -125,9 +128,18 @@ test('#6469 desktop packaged mode enables --prompt-cache-spread by default for F
   assert.ok(launchedConfigs.at(-1).args.includes('--prompt-cache-spread'), 'per-model prompt_cache_spread=true enables flag');
 });
 
-test('#6469 Settings screen and host API expose Spread prompt cache checkpoints', () => {
-  assert.match(read('server/index.mjs'), /path==='\/api\/native\/prompt-cache-spread'&&method==='GET'/);
-  assert.match(read('server/index.mjs'), /path==='\/api\/native\/prompt-cache-spread'&&method==='POST'/);
+test('#6469 Settings screen and host API expose Spread prompt cache checkpoints', async () => {
+  let current;
+  const route = createCoreApiRoutes({ state: {}, native: {
+    promptCacheSpread: () => current,
+    savePromptCacheSpread(enabled) { current = { enabled }; return current; },
+  } });
+  const path = '/api/native/prompt-cache-spread';
+  for (const enabled of [true, false, null]) {
+    const body = enabled === null ? {} : { enabled };
+    assert.deepEqual(await requestJson(route, path, 'POST', body), { enabled });
+    assert.deepEqual(await requestJson(route, path, 'GET'), { enabled });
+  }
   assert.match(read('src/screens/Settings.tsx'), /label: 'Spread prompt cache checkpoints'[\s\S]*?<PromptCacheSpreadSetting \/>/);
   assert.match(read('src/components/PromptCacheSpreadSetting.tsx'), /\/api\/native\/prompt-cache-spread/);
 });

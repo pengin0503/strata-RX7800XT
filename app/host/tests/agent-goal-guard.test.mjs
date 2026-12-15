@@ -4,6 +4,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import { createGoalsAndPlans } from '../server/agent/agent-bridge-goals.mjs';
 import { GoalGuard, GUARD_LIMITS, GUARD_NOTES, guardNote } from '../server/agent/turn-guard.mjs';
 
 let n = 0;
@@ -56,5 +57,27 @@ test('the bridge gives a goal turn the goal guard; a trip stops the turn, and st
   assert.match(src, /guard = goal \? new GoalGuard\(\) : new TurnGuard\(\{ plan: !!planTask \}\)/);
   assert.match(src, /function trip\(reason\) \{[\s\S]{0,400}void stop\(chatId\)/);
   const stop = src.slice(src.indexOf('async function stop(chatId'), src.indexOf('function turnOf(chatId'));
-  assert.match(stop, /await beforeAbort\(\(\) => pauseGoal\(runtime, turn\.sessionId, chatId, pauseSignal\), pauseSignal\)/);
+  assert.match(stop, /const pauseTimeout = createUnrefTimeoutSignal\(/);
+  assert.match(stop, /await beforeAbort\(\(\) => pauseGoal\(runtime, turn\.sessionId, chatId, pauseTimeout\.signal\), pauseTimeout\.signal\)/);
+  assert.match(stop, /finally\s*\{\s*pauseTimeout\.cleanup\(\);\s*\}[\s\S]*await cancel\(\);/);
+});
+
+test('the pause RPC uses the active goal revision and the same stop deadline throughout', async () => {
+  const calls = [], shown = [];
+  const runtime = {}, signal = new AbortController().signal;
+  const { pauseGoal } = createGoalsAndPlans({
+    plans: new Map(),
+    boundedRpc: async (worker, method, data, deadline) => {
+      calls.push({ worker, method, data, deadline });
+      return { id: 'g', revision: 4, phase: calls.length === 1 ? 'active' : 'paused' };
+    },
+    onGoal: (id, goal) => shown.push([id, goal.phase]),
+  });
+  await pauseGoal(runtime, 's', 'chat', signal);
+  assert.deepEqual(calls.map(c => c.method), ['goals/get', 'goals/pause', 'goals/get']);
+  assert.ok(calls.every(c => c.worker === runtime && c.deadline === signal));
+  assert.deepEqual(calls[1].data, { agentId: 's', ref: { id: 'g', revision: 4 } });
+  assert.deepEqual(shown, [['chat', 'paused']]);
+  await pauseGoal(runtime, 's', 'chat', signal);
+  assert.deepEqual(calls.slice(3).map(c => c.method), ['goals/get'], 'a paused goal is not paused twice');
 });

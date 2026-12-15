@@ -10,7 +10,7 @@ static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "kernels_gdn_hip_quad.cuh requires 
 // Zero-LDS Wave32 quad-group (stride-8) reductions via RDNA3 DPP (row_xmask 0x168) + v_permlanex16_b32.
 // Replaces 4x ds_bpermute_b32 per reduction while preserving exact left-to-right ((p0 + p1) + p2) + p3 order.
 __device__ __forceinline__ float gdn_dpp_xor8(float v) {
-    return __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x168, 0xf, 0xf, false));
+    return ::strata::core::wave32_shfl_xor_f32_sum<8>(v);
 }
 __device__ __forceinline__ float gdn_permlanex16(float v) {
     const int iv = __float_as_int(v);
@@ -54,7 +54,7 @@ static_assert(S == 128, "kernels_gdn_hip_quad.cuh requires S == 128");
 static_assert(S % QCB == 0 && (HT * 2 * S) % (4 * QTH) == 0, "QCB/QPF alignment mismatch");
 static_assert(QRS >= 32 && (QRS & 3) == 0, "QRS must be >= 32 and 16-byte aligned for float4 LDS access");
 
-__global__ void __launch_bounds__(QTH, 2) gdn_rec_quad_kernel(float* __restrict__ state, const float* __restrict__ h,
+__global__ void __launch_bounds__(QTH, 3) gdn_rec_quad_kernel(float* __restrict__ state, const float* __restrict__ h,
                                                               const float* __restrict__ gate,
                                                               const float* __restrict__ beta,
                                                               float* __restrict__ oc_out, int64_t T) {
@@ -155,7 +155,7 @@ __global__ void __launch_bounds__(QTH, 2) gdn_rec_quad_kernel(float* __restrict_
 }
 
 // Aurora (S23, opt-in STRATA_GDN_PP=1): gdn_rec_quad_kernel with ping-pong register state & VGPR-trimmed final store.
-__global__ void __launch_bounds__(QTH, 2) gdn_rec_quad_pp_kernel(float* __restrict__ state, const float* __restrict__ h,
+__global__ void __launch_bounds__(QTH, 3) gdn_rec_quad_pp_kernel(float* __restrict__ state, const float* __restrict__ h,
                                                                  const float* __restrict__ gate,
                                                                  const float* __restrict__ beta,
                                                                  float* __restrict__ oc_out, int64_t T) {
@@ -389,7 +389,7 @@ __global__ void __launch_bounds__(QTH, 2) gdn_rec_quad2c_kernel(float* __restric
 
 // gdn_out_norm_kernel's body over a grid-stride walk of the (token, head) rows (gfx1101 RDNA3 Wave32).
 template <bool WY>
-__global__ void __launch_bounds__(S, 4) gdn_out_norm_loop_kernel(const float* __restrict__ z,
+__global__ void __launch_bounds__(S, 8) gdn_out_norm_loop_kernel(const float* __restrict__ z,
                                                                  const float* __restrict__ gamma,
                                                                  float eps, float* __restrict__ y,
                                                                  uint16_t* __restrict__ y16,
@@ -402,6 +402,7 @@ __global__ void __launch_bounds__(S, 4) gdn_out_norm_loop_kernel(const float* __
     for (int64_t row = blockIdx.x; row < rows; row += gridDim.x, buf ^= 1) {
         const size_t at = (size_t) row * S + col;
         const float oc = y[at];
+        const float z_at = z[at];
         // (warp_sum as the compiler built it: the first xor step adds the partner's rounded square to an unrounded own
         // one, an fma; spelled out so neither instance's contraction can differ)
         float sp = __fmaf_rn(oc, oc, warp_xor_f32<16>(__fmul_rn(oc, oc)));
@@ -412,7 +413,7 @@ __global__ void __launch_bounds__(S, 4) gdn_out_norm_loop_kernel(const float* __
         if ((col & 31) == 0) wsum[buf][col >> 5] = sp;
         gdn_quad_lds_barrier();
         const float ss = wsum[buf][0] + wsum[buf][1] + wsum[buf][2] + wsum[buf][3];
-        const float bp = oc * rsqrtf(ss / (float) S + eps) * gam, sg = sigm(z[at]);
+        const float bp = oc * rsqrtf(ss / (float) S + eps) * gam, sg = sigm(z_at);
         const size_t urow = (size_t) row;
         const size_t o16 = (urow / (size_t) HV) * (size_t) ld16 + (urow % (size_t) HV) * S + col;
         if constexpr (WY) {

@@ -197,7 +197,7 @@ __global__ void __launch_bounds__(THREADS, 2) gr_down_staged_kernel(GrMulti m) {
     uint4 wv[HQ], wnext[HQ];
     if (active) {
 #pragma unroll
-        for (int q = 0; q < HQ; ++q) wv[q] = __ldg(w4 + lane + 32 * q);
+        for (int q = 0; q < HQ; ++q) wv[q] = gr_ldw_nt_u4(w4 + lane + 32 * q);
     }
     stage_htile(m, T, 0, hbuf, t, k0);
     cp_async_commit();
@@ -207,7 +207,7 @@ __global__ void __launch_bounds__(THREADS, 2) gr_down_staged_kernel(GrMulti m) {
     for (int h = 0; h < N_HTILES; ++h) {
         if (active && h + 1 < N_HTILES) {
 #pragma unroll
-            for (int q = 0; q < HQ; ++q) wnext[q] = __ldg(w4 + (h + 1) * (H_TILE / 8) + lane + 32 * q);
+            for (int q = 0; q < HQ; ++q) wnext[q] = gr_ldw_nt_u4(w4 + (h + 1) * (H_TILE / 8) + lane + 32 * q);
         }
         if (h + 1 < N_HTILES) cp_async_wait1();         // tile h has landed (h + 1 may still be on its way)
         else cp_async_wait0();
@@ -227,8 +227,10 @@ __global__ void __launch_bounds__(THREADS, 2) gr_down_staged_kernel(GrMulti m) {
                 }
             }
         }
-        gr_lds_barrier();                               // every warp is done with buffer h & 1
-        if (h + 2 < N_HTILES) stage_htile(m, T, h + 2, hbuf + (h & 1) * buf_f4, t, k0);
+        if (h + 2 < N_HTILES) {
+            gr_lds_barrier();                           // every warp is done with buffer h & 1
+            stage_htile(m, T, h + 2, hbuf + (h & 1) * buf_f4, t, k0);
+        }
         cp_async_commit();                              // an empty group at the end keeps the wait counts simple
         if (h + 1 < N_HTILES) {
 #pragma unroll
@@ -367,14 +369,25 @@ namespace {
 // same bits; checked bitwise on the 5070 for 0.1.40). Default off: a 10-pair interleaved decode A/B on the RTX 5070 (Q2_0,
 // default config) did not show the +2.8-3.5% of bench #832 (medians 0.97-0.99 of the off arm).
 bool gr_down_max4() {
-    return fgr_env_bool_tri("STRATA_GR_DOWN_MAX4") == 1;
+    static std::atomic<int> cached{-2};
+    int v = cached.load(std::memory_order_relaxed);
+    if (v == -2) {
+        v = fgr_env_bool_tri("STRATA_GR_DOWN_MAX4");
+        cached.store(v, std::memory_order_relaxed);
+    }
+    return v == 1;
 }
 
 // the split norm with registers (gr_norm_split_fast_kernel): on by default on gfx11/gfx12; CUDA opt-in (measured on sm_70 only);
 // STRATA_GR_NORM_FAST=0 / 1 forces it off / on
 bool norm_fast_on(GrReadDevice device) {
+    static std::atomic<int> env_cache{-2};
+    int env = env_cache.load(std::memory_order_relaxed);
+    if (env == -2) {
+        env = fgr_env_bool_tri("STRATA_GR_NORM_FAST");
+        env_cache.store(env, std::memory_order_relaxed);
+    }
 #if defined(__HIPCC__)
-    const int env = fgr_env_bool_tri("STRATA_GR_NORM_FAST");
     if (env >= 0) return env != 0;
     static std::atomic<int8_t> per_dev[64]{};   // 0 unknown, 1 no, 2 yes
     int dev = 0;
@@ -390,19 +403,30 @@ bool norm_fast_on(GrReadDevice device) {
 #else
     (void) device;
     // CUDA: opt-in with STRATA_GR_NORM_FAST=1 (measured on sm_70 only)
-    return fgr_env_bool_tri("STRATA_GR_NORM_FAST") == 1;
+    return env == 1;
 #endif
 }
 
 // STRATA_QFUSE_HC_LOCAL=0 puts the atomic-tail up kernel back under STRATA_QFUSE_HC (default: the 32-column kernel)
 bool qfuse_hc_local() {
-    return fgr_env_bool_tri("STRATA_QFUSE_HC_LOCAL") != 0;
+    static std::atomic<int> cached{-2};
+    int v = cached.load(std::memory_order_relaxed);
+    if (v == -2) {
+        v = fgr_env_bool_tri("STRATA_QFUSE_HC_LOCAL");
+        cached.store(v, std::memory_order_relaxed);
+    }
+    return v != 0;
 }
 // Turing: gr_up75_kernel for 3+ tokens (bitwise gr_up_multi_kernel; fused_gr_bench cold on an RTX 2080 Ti, up incl. a
 // stamp: T 3 27.3 -> 24.6 us, T 4 33.2 -> 28.7, T 6 46.6 -> 36.6); STRATA_GR_UP75=0 / 1 forces it off / on
 bool up75_on() {
     if (LR != 320 && LR != 256) return false;   // 320 (Flash-Next) or 256 (q4_lite)
-    const int env = fgr_env_bool_tri("STRATA_GR_UP75");
+    static std::atomic<int> env_cache{-2};
+    int env = env_cache.load(std::memory_order_relaxed);
+    if (env == -2) {
+        env = fgr_env_bool_tri("STRATA_GR_UP75");
+        env_cache.store(env, std::memory_order_relaxed);
+    }
     if (env >= 0) return env != 0;
 #if defined(__HIPCC__)
     return false;   // default OFF on HIP; STRATA_GR_UP75=1 opts in on gfx1101
@@ -428,8 +452,13 @@ int down_tg(int ct) {
     (void) ct;
     return 0;
 #else
-    const int env = fgr_env_int("STRATA_GR_DOWN_TG", -1);
     if (ct < 2) return 0;
+    static std::atomic<int> env_cache{-2};
+    int env = env_cache.load(std::memory_order_relaxed);
+    if (env == -2) {
+        env = fgr_env_int("STRATA_GR_DOWN_TG", -1);
+        env_cache.store(env, std::memory_order_relaxed);
+    }
     if (env >= 0) return env > 0 && env <= 3 && ct % env == 0 ? env : 0;
     static std::atomic<int8_t> per_dev[64]{};   // 0 unknown, 1 no, 2 sm_75, 3 sm_120 80+ SMs, 4 smaller sm_120
     int dev = 0;
@@ -451,8 +480,14 @@ int down_tg(int ct) {
 // STRATA_GR_R2 (v3 read, 5..8-token launches; default 2): 0 = the generic kernels as before, 1 / 2 / 4 = the exact-T kernels with that many down
 // rows per warp (the same dots in the same order, so the same bits; fewer blocks stage the same activations less often)
 static int gr_r2() {
-    const int v = fgr_env_int("STRATA_GR_R2", 2);
-    return v == 1 || v == 2 || v == 4 ? v : 0;
+    static std::atomic<int> cached{-2};
+    int v = cached.load(std::memory_order_relaxed);
+    if (v == -2) {
+        const int raw = fgr_env_int("STRATA_GR_R2", 2);
+        v = (raw == 1 || raw == 2 || raw == 4) ? raw : 0;
+        cached.store(v, std::memory_order_relaxed);
+    }
+    return v;
 }
 
 #if !defined(__HIPCC__)
@@ -578,8 +613,13 @@ bool gr_v70_wanted() {
     if constexpr (!kV70Shape) {
         return false;
     } else {
-        const bool env = fgr_env_bool_tri("STRATA_GR_V70") == 1;
-        return env && cur_dev_volta();
+        static std::atomic<int> env_cache{-2};
+        int env = env_cache.load(std::memory_order_relaxed);
+        if (env == -2) {
+            env = fgr_env_bool_tri("STRATA_GR_V70");
+            env_cache.store(env, std::memory_order_relaxed);
+        }
+        return (env == 1) && cur_dev_volta();
     }
 }
 bool gr_v70_on() {
@@ -655,7 +695,13 @@ void launch_multi(const GrMulti& m, int variant, cudaStream_t st, unsigned long 
     // n_out = tokens a down launch, ncols = tokens
     strata::dispatch::kernel(strata::dispatch::kHc, variant, m.a[0].s_down != nullptr ? 1 : 0, tv, chunk_tok, n_tok);
     const size_t per_tok = (staged ? (size_t) 2 * H_TILE : (size_t) tv) * sizeof(float);
-    const bool no_multi_gr = fgr_env_bool_tri("STRATA_NO_MULTI_GR") == 1;
+    static std::atomic<int> no_multi_cache{-2};
+    int no_multi_val = no_multi_cache.load(std::memory_order_relaxed);
+    if (no_multi_val == -2) {
+        no_multi_val = fgr_env_bool_tri("STRATA_NO_MULTI_GR");
+        no_multi_cache.store(no_multi_val, std::memory_order_relaxed);
+    }
+    const bool no_multi_gr = no_multi_val == 1;
     const bool exact_t = !no_multi_gr;
     const bool down_max4 = gr_down_max4();
     auto dispatch_exact_t6 = [](int t_val, bool exact, auto&& fn) {
@@ -752,14 +798,19 @@ void launch_multi(const GrMulti& m, int variant, cudaStream_t st, unsigned long 
 
 /// STRATA_HC_SPLIT: unset or 2 = the newest the check accepts (staged), 1 = at most split, 0 = the plain read
 int env_variant() {
+    static std::atomic<int> cached{0};
+    int v = cached.load(std::memory_order_relaxed);
+    if (v != 0) return v;
     const char* e = std::getenv("STRATA_HC_SPLIT");
-    if (e == nullptr || e[0] == '\0') return kHcStaged;
-    if (e[0] == '0' && e[1] == '\0') return kHcPlain;
-    if (e[0] == '1' && e[1] == '\0') return kHcSplit;
-    if (e[0] == '2' && e[1] == '\0') return kHcStaged;
-    if (fgr_env_bool_tri("STRATA_HC_SPLIT") == 0) return kHcPlain;
-    if (e[0] == '1') return kHcSplit;
-    return kHcStaged;
+    if (e == nullptr || e[0] == '\0') v = kHcStaged;
+    else if (e[0] == '0' && e[1] == '\0') v = kHcPlain;
+    else if (e[0] == '1' && e[1] == '\0') v = kHcSplit;
+    else if (e[0] == '2' && e[1] == '\0') v = kHcStaged;
+    else if (fgr_env_bool_tri("STRATA_HC_SPLIT") == 0) v = kHcPlain;
+    else if (e[0] == '1') v = kHcSplit;
+    else v = kHcStaged;
+    cached.store(v, std::memory_order_relaxed);
+    return v;
 }
 
 // per device: the variant `fused_gr_check` chose (0 = not checked yet)
@@ -834,7 +885,9 @@ __global__ void __launch_bounds__(THREADS, 2) gr_norm_fast_kernel(GrMulti m) {
 // idle lanes on the tail chunks.  A block's 64 rows are 2 passes of 32 groups, their weights loaded up front.
 __device__ __forceinline__ float xor8(float v) {
 #if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
-    v += gr_shfl_xor<4>(v); v += gr_shfl_xor<2>(v); return v + gr_shfl_xor<1>(v);
+    v += strata::core::wave32_shfl_xor_f32_sum<4>(v);
+    v += strata::core::wave32_shfl_xor_f32_sum<2>(v);
+    return v + strata::core::wave32_shfl_xor_f32_sum<1>(v);
 #elif defined(__HIPCC__)
 #pragma unroll
     for (int o = 4; o > 0; o >>= 1) v += __shfl_xor(v, o, 64);
@@ -861,9 +914,9 @@ __global__ void __launch_bounds__(THREADS, 2) gr_up_fast_kernel(GrMulti m) {
         const int r = grp + 32 * p, c = r >> 4, dd = r & 15, i = c * N + d0 + dd;
         const uint4* w4 = reinterpret_cast<const uint4*>(m.a[0].w_up + (size_t) i * LR);
 #pragma unroll
-        for (int q = 0; q < 4; ++q) w[p][q] = __ldg(w4 + j + 8 * q);
+        for (int q = 0; q < 4; ++q) w[p][q] = gr_ldw_nt_u4(w4 + j + 8 * q);
 #pragma unroll
-        for (int mm = 0; mm < TM; ++mm) w[p][4 + mm] = __ldg(w4 + 32 + j + 8 * mm);
+        for (int mm = 0; mm < TM; ++mm) w[p][4 + mm] = gr_ldw_nt_u4(w4 + 32 + j + 8 * mm);
         if (j < T) {
             const FusedGrArgs& a = m.a[j];
             rv[p] = a.R[i];
@@ -872,7 +925,7 @@ __global__ void __launch_bounds__(THREADS, 2) gr_up_fast_kernel(GrMulti m) {
             if (apply) { bo[p] = a.bo_prev[d0 + dd]; ip[p] = a.inj_prev[c]; }
         }
     }
-    for (int i = t; i < T * LR; i += THREADS) lo[i / LR][i % LR] = m.a[i / LR].lo[i % LR];
+    gr_stage_lo_vec4<THREADS>(m, lo, T, t);
     gr_lds_barrier();
 #pragma unroll
     for (int p = 0; p < 2; ++p) {

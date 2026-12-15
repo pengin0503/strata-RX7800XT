@@ -18,6 +18,7 @@
 #include <cuda_runtime.h>
 #include <algorithm>
 #include <cmath>
+#include <limits>
 
 #include <atomic>
 #include <cstdint>
@@ -135,7 +136,7 @@ __device__ __forceinline__ uint32_t pack_h2(float lo_k, float hi_k) {   // eleme
 // int8 (code - 8) and its fp16 scale is applied in FP32, as mode 1's are; the caller rotates q and un-rotates the
 // output (kv_q4.hpp).
 template <int KV_MODE, bool PF = false>
-struct Smem {
+struct alignas(16) Smem {
     using KElem = typename std::conditional<KV_MODE == 0, __half, int8_t>::type;
     using VElem = typename std::conditional<KV_MODE == 1 || KV_MODE == 4, int8_t, __half>::type;
     static constexpr int KROW = KV_MODE == 0 ? HD + 8 : HD + 16;   // elements; 16-byte aligned rows, banks spread
@@ -181,7 +182,7 @@ __global__ void __launch_bounds__(THREADS, 2) prompt_attn_kernel(const float* __
     for (int i = t; i < G * HD; i += THREADS) qm = fmaxf(qm, fabsf(q[i]));
     qm = qsa_pa_warp_max_desc(qm);
     if (lane == 0) S.qmax[warp] = qm;
-    __syncthreads();
+    STRATA_HIP_LDS_BARRIER();
     qm = fmaxf(fmaxf(S.qmax[0], S.qmax[1]), fmaxf(S.qmax[2], S.qmax[3]));
     int qe = 0;
     if (qm > 0.0f) frexpf(qm, &qe);                 // qm < 2^qe
@@ -206,14 +207,22 @@ __global__ void __launch_bounds__(THREADS, 2) prompt_attn_kernel(const float* __
     constexpr int KP = HD / 16;                               // 16-byte pieces per int8 row
     constexpr int PPT = PREFETCH ? CH * KP / THREADS : 1;     // pieces per thread
     static_assert(!PREFETCH || (CH * KP) % THREADS == 0 && CH * 4 == THREADS, "prefetch layout");
+    const bool ps_pow2 = (page_size > 0) && ((page_size & (page_size - 1)) == 0);
+    const int ps_shift = ps_pow2 ? (__ffs(page_size) - 1) : 0;
+    const int ps_mask = page_size - 1;
+    const int pf_c = t >> 2, pf_g = t & 3;
+    const uint16_t* const pf_k_scale_base = (PREFETCH && p.k_scale != nullptr) ? (p.k_scale + pf_g) : nullptr;
+    const uint16_t* const pf_v_scale_base = (PREFETCH && p.v_scale != nullptr) ? (p.v_scale + pf_g) : nullptr;
     uint4 pk[PPT], pv[PPT];
     float pa = 0.0f, pb = 0.0f;
     auto row_of = [&](int c0, int c) -> long long {          // as S.row below; -1 past the chunk's cells
         if (c >= min(CH, n - c0)) return -1;
-        const int cell = ids[c0 + c];
+        const int cell = __ldg(ids + c0 + c);
         if (cell < 0) return -1;
-        const long long page = (long long) p.page_table[cell / page_size];
-        return page >= 0 ? (page * n_kv_heads + kvh) * page_size + (cell % page_size) : -1;
+        const int blk = ps_pow2 ? (cell >> ps_shift) : (cell / page_size);
+        const int off = ps_pow2 ? (cell & ps_mask)   : (cell % page_size);
+        const long long page = (long long) __ldg(p.page_table + blk);
+        return page >= 0 ? (page * n_kv_heads + kvh) * page_size + off : -1;
     };
     auto fetch = [&](int c0) {
         if constexpr (PREFETCH) {
@@ -224,10 +233,9 @@ __global__ void __launch_bounds__(THREADS, 2) prompt_attn_kernel(const float* __
                 pk[j] = r >= 0 ? __ldg(reinterpret_cast<const uint4*>(p.k_q + r * HD) + pc) : make_uint4(0, 0, 0, 0);
                 pv[j] = r >= 0 ? __ldg(reinterpret_cast<const uint4*>(p.v_q + r * HD) + pc) : make_uint4(0, 0, 0, 0);
             }
-            const int c = t / 4, g = t % 4;
-            const long long r = row_of(c0, c);
-            pa = r >= 0 ? __half2float(__ushort_as_half(p.k_scale[r * (HD / KV_Q8_GROUP) + g])) : 0.0f;
-            pb = r >= 0 ? __half2float(__ushort_as_half(p.v_scale[r * (HD / KV_Q8_GROUP) + g])) : 0.0f;
+            const long long r = row_of(c0, pf_c);
+            pa = r >= 0 ? __half2float(__ushort_as_half(__ldg(pf_k_scale_base + r * (HD / KV_Q8_GROUP)))) : 0.0f;
+            pb = r >= 0 ? __half2float(__ushort_as_half(__ldg(pf_v_scale_base + r * (HD / KV_Q8_GROUP)))) : 0.0f;
         }
     };
     if constexpr (PREFETCH) fetch(0);
@@ -235,28 +243,30 @@ __global__ void __launch_bounds__(THREADS, 2) prompt_attn_kernel(const float* __
     for (int c0 = 0; c0 < n; c0 += CH) {
         const int nh = min(CH, n - c0);
         if constexpr (PREFETCH) {
-            __syncthreads();   // the previous chunk's p.v is done with k, v, s
+            STRATA_HIP_LDS_BARRIER();   // the previous chunk's p.v is done with k, v, s
 #pragma unroll
             for (int j = 0; j < PPT; ++j) {
                 const int i = t + j * THREADS, c = i / KP, pc = i % KP;
                 *reinterpret_cast<uint4*>(reinterpret_cast<unsigned char*>(&S.kv.k[c][0]) + pc * 16) = pk[j];
             }
-            S.ks[t / 4][t % 4] = pa;
-            S.vs[t / 4][t % 4] = pb;
-            __syncthreads();
+            S.ks[pf_c][pf_g] = pa;
+            S.vs[pf_c][pf_g] = pb;
+            STRATA_HIP_LDS_BARRIER();
         } else {
         if (t < CH) {
             long long r = -1;
             if (t < nh) {
-                const int cell = ids[c0 + t];
+                const int cell = __ldg(ids + c0 + t);
                 if (cell >= 0) {
-                    const long long page = (long long) p.page_table[cell / page_size];
-                    if (page >= 0) r = (page * n_kv_heads + kvh) * page_size + (cell % page_size);
+                    const int blk = ps_pow2 ? (cell >> ps_shift) : (cell / page_size);
+                    const int off = ps_pow2 ? (cell & ps_mask)   : (cell % page_size);
+                    const long long page = (long long) __ldg(p.page_table + blk);
+                    if (page >= 0) r = (page * n_kv_heads + kvh) * page_size + off;
                 }
             }
             S.row[t] = r;
         }
-        __syncthreads();   // rows ready; the previous chunk's p.v is done with k, v, s
+        STRATA_HIP_LDS_BARRIER();   // rows ready; the previous chunk's p.v is done with k, v, s
         // gather the chunk's K and V rows (16-byte pieces; K8V4's V as q4_0 blocks dequantized to fp16)
         // and their scales
         if constexpr (KV_MODE == 4) {
@@ -345,10 +355,10 @@ __global__ void __launch_bounds__(THREADS, 2) prompt_attn_kernel(const float* __
                 float a = 0.0f, b = 0.0f;
                 if (r >= 0) {
                     if constexpr (KV_MODE == 1) {
-                        a = __half2float(__ushort_as_half(p.k_scale[r * (HD / KV_Q8_GROUP) + g]));
-                        b = __half2float(__ushort_as_half(p.v_scale[r * (HD / KV_Q8_GROUP) + g]));
+                        a = __half2float(__ushort_as_half(__ldg(p.k_scale + r * (HD / KV_Q8_GROUP) + g)));
+                        b = __half2float(__ushort_as_half(__ldg(p.v_scale + r * (HD / KV_Q8_GROUP) + g)));
                     } else if constexpr (KV_MODE == 3) {   // K as int8, V dequantized to fp16 (scale 1)
-                        a = __half2float(__ushort_as_half(p.k_scale[r * (HD / KV_Q8_GROUP) + g]));
+                        a = __half2float(__ushort_as_half(__ldg(p.k_scale + r * (HD / KV_Q8_GROUP) + g)));
                         b = 1.0f;
                     } else {
                         a = b = 1.0f;
@@ -358,7 +368,7 @@ __global__ void __launch_bounds__(THREADS, 2) prompt_attn_kernel(const float* __
                 S.vs[c][g] = b;
             }
         }
-        __syncthreads();
+        STRATA_HIP_LDS_BARRIER();
         }
         // scores: warp w takes cells 8w..8w+7 (one n-tile) over all 256 dims, per scale group (64 dims; q4_0's 32)
         constexpr int NG = Smem<KV_MODE>::NG, KPG = HD / 16 / NG;   // groups per row, 16-dim MMA steps per group
@@ -405,7 +415,7 @@ __global__ void __launch_bounds__(THREADS, 2) prompt_attn_kernel(const float* __
             S.s[gid + 8][c] = c < nh ? sc[2] * qdown : -INFINITY;
             S.s[gid + 8][c + 1] = c + 1 < nh ? sc[3] * qdown : -INFINITY;
         }
-        __syncthreads();
+        STRATA_HIP_LDS_BARRIER();
         if constexpr (PREFETCH) {   // the scores are done with K: V goes over it (read after the softmax's barrier)
 #pragma unroll
             for (int j = 0; j < PPT; ++j) {
@@ -442,7 +452,7 @@ __global__ void __launch_bounds__(THREADS, 2) prompt_attn_kernel(const float* __
                 S.mrow[r] = m_new;
             }
         }
-        __syncthreads();
+        STRATA_HIP_LDS_BARRIER();
         // p.v: warp w owns dims [64w, 64w+64), which is int8 scale group w (q4_0: groups 2w and 2w+1, four n-tiles
         // each). A group's scale is folded into p relative to the chunk's largest magnitude (q4_0's scales are signed:
         // ggml's d = max / -8), times 2^14 (|p'| <= 2^14: inside FP16's range, its lo half out of the subnormals); the
@@ -518,7 +528,7 @@ __global__ void __launch_bounds__(THREADS, 2) prompt_attn_kernel(const float* __
             }
         }
     }
-    __syncthreads();
+    STRATA_HIP_LDS_BARRIER();
     const float l0 = S.lsum[gid], l1 = S.lsum[gid + 8];
     const float i0 = l0 > 0.0f ? 1.0f / l0 : 0.0f, i1 = l1 > 0.0f ? 1.0f / l1 : 0.0f;
 #pragma unroll
@@ -538,6 +548,57 @@ __global__ void __launch_bounds__(THREADS, 2) prompt_attn_kernel(const float* __
 
 namespace {
 std::atomic<int> g_pa_imma{-1};   // STRATA_PROMPT_ATTN_IMMA: -1 not read yet; qsa_prompt_attn_set_imma (tests) overrides it
+#if !defined(__HIPCC__)
+bool pa_q4_off_env() {
+    static std::atomic<int> cached{-1};
+    int v = cached.load(std::memory_order_acquire);
+    if (v < 0) {
+        const char* e = std::getenv("STRATA_PROMPT_ATTN_Q4");
+        v = (e != nullptr && e[0] == '0') ? 1 : 0;
+        cached.store(v, std::memory_order_release);
+    }
+    return v != 0;
+}
+bool pa_q4_tc_env() {
+    static std::atomic<int> cached{-1};
+    int v = cached.load(std::memory_order_acquire);
+    if (v < 0) {
+        const char* e = std::getenv("STRATA_PROMPT_ATTN_Q4_TC");
+        v = (e != nullptr && e[0] == '1') ? 1 : 0;
+        cached.store(v, std::memory_order_release);
+    }
+    return v != 0;
+}
+bool pa_v1_env() {
+    static std::atomic<int> cached{-1};
+    int v = cached.load(std::memory_order_acquire);
+    if (v < 0) {
+        v = std::getenv("STRATA_PROMPT_ATTN_V1") != nullptr ? 1 : 0;
+        cached.store(v, std::memory_order_release);
+    }
+    return v != 0;
+}
+bool pa_v2t_env() {
+    static std::atomic<int> cached{-1};
+    int v = cached.load(std::memory_order_acquire);
+    if (v < 0) {
+        const char* e = std::getenv("STRATA_PA_V2T");
+        v = (e != nullptr && e[0] == '1') ? 1 : 0;
+        cached.store(v, std::memory_order_release);
+    }
+    return v != 0;
+}
+int pa_v1_prefetch_env() {
+    static std::atomic<int> cached{-2};
+    int v = cached.load(std::memory_order_acquire);
+    if (v == -2) {
+        const char* e = std::getenv("STRATA_PA_V1_PREFETCH");
+        v = e ? (std::atoi(e) != 0 ? 1 : 0) : -1;
+        cached.store(v, std::memory_order_release);
+    }
+    return v;
+}
+#endif
 }  // namespace
 
 // STRATA_QSA_SPLIT_ATTN=1 (the idea of fork Eddoursul fd23d91): the decode attention through the
@@ -692,13 +753,10 @@ bool qsa_prompt_attn_batch(const float* q, const QsaAttnPools& pools, const int3
         return false;
     cudaStream_t st = (cudaStream_t) stream;
     if (pools.k_q4 != nullptr) {   // Q4_0 K and V (--kv q4_0): mode 4.  STRATA_PROMPT_ATTN_Q4=0: the old kernel (A/B)
-        const char* v_q4 = std::getenv("STRATA_PROMPT_ATTN_Q4");
-        const bool q4_off = v_q4 != nullptr && v_q4[0] == '0';
+        const bool q4_off = pa_q4_off_env();
         // Turing runs mode 4 as pairs of m16n8k8 MMAs (another summation order than the FP32 kernel it replaces): manual
         // opt-in STRATA_PROMPT_ATTN_Q4_TC=1 (#1581, c3c: qsa_prompt_attn_parity at 4096/512 and 1500/512 on an RTX 2080 Super).
-        const char* v_q4_tc = std::getenv("STRATA_PROMPT_ATTN_Q4_TC");
-        const bool q4_tc = v_q4_tc != nullptr && v_q4_tc[0] == '1';
-        if (q4_off || volta || (turing && !q4_tc) || pools.v_q4 == nullptr) return false;
+        if (q4_off || volta || (turing && !pa_q4_tc_env()) || pools.v_q4 == nullptr) return false;
         return launch<4>(q, pools, ids, steps, cap, s, attn, n_q, st);
     }
     if (pools.k_q != nullptr && pools.v_q4 != nullptr) {   // hybrid K8V4: int8 K + dequantized-q4 V
@@ -711,17 +769,14 @@ bool qsa_prompt_attn_batch(const float* q, const QsaAttnPools& pools, const int3
         // STRATA_PROMPT_ATTN_V1=1 (debug): the first version, same accuracy, another summation order - the control
         // for how far the model amplifies an FP32-level change.  Turing always takes it: v2's cp.async does not
         // exist before sm_80.
-        const bool v1 = std::getenv("STRATA_PROMPT_ATTN_V1") != nullptr;
         if (volta) return launch70<1>(q, pools, ids, steps, cap, s, attn, n_q, st);
+        const bool v1 = pa_v1_env();
         // Turing: v2 with register staging instead of cp.async, opt-in (STRATA_PA_V2T=1) until measured
-        const char* e_v2t = std::getenv("STRATA_PA_V2T");
-        const bool v2t = e_v2t != nullptr && e_v2t[0] == '1';
-        if (v1 || (turing && !v2t)) {
+        if (v1 || (turing && !pa_v2t_env())) {
             // #1821 (xrip): v1 with the next chunk's rows prefetched in registers and K/V sharing one buffer (two blocks an
             // SM), the same bits.  STRATA_PA_V1_PREFETCH=0 / 1 forces it off / on; unset: a Turing card with
             // STRATA_SM75_PERF=1.
-            const char* e_pf = std::getenv("STRATA_PA_V1_PREFETCH");
-            const int pf_env = e_pf ? (std::atoi(e_pf) != 0 ? 1 : 0) : -1;
+            const int pf_env = pa_v1_prefetch_env();
             if (pf_env == 1 || (pf_env < 0 && t75 && strata::sm75_series())) return launch<1, true>(q, pools, ids, steps, cap, s, attn, n_q, st);
             return launch<1>(q, pools, ids, steps, cap, s, attn, n_q, st);
         }

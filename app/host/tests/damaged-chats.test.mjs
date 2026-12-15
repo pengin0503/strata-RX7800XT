@@ -2,7 +2,7 @@
  * #5421: a chat file the host cannot parse (a hand-edited file, a truncated one, a format from a later release) has a surface.
  * The store reports the id, the page reads it through hydrateChats, the sidebar lists it with a delete, and the delete clears the row.
  */
-import test, { after } from 'node:test';
+import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -22,10 +22,6 @@ const chat = (id, n = 1) => ({
 });
 /** Each test here ends in well under a second; a hang fails fast instead of holding a whole host-test run (11-16). */
 const TEST_MS = 20_000;
-// A test that runs out of time is failed, but what it left waiting (a timer, a poll) keeps this file's process alive, and the run
-// waits for the whole file (11-16: until 240 s on Windows and 30 min on Linux). Once every test here has finished, the file ends
-// itself a moment later if something is still pending; the timer does not keep a finished file alive.
-after(() => { setTimeout(() => process.exit(), 2_000).unref(); });
 const truncated = '{"v":1,"rev":1,"savedAt":"2026-11-04T10:00:00.000Z","session":{"id":"s_bad","mess';
 
 /** A store folder with one healthy chat and one file the start-up read cannot parse. */
@@ -70,6 +66,9 @@ test('the first read of the host hands the page the damaged ids beside the chats
 test('the page keeps the damaged list in state, and deleting one clears the row here and on the host (#5421)', { timeout: TEST_MS }, async () => {
   const h = scratchHost();
   const fake = installFakeHostFetch(h.store);
+  const globals = ['window', 'matchMedia', 'localStorage'].map(key =>
+    [key, Object.getOwnPropertyDescriptor(globalThis, key)]);
+  let store;
   globalThis.window ??= globalThis;
   // a storage that keeps what it is given, as a browser's does: the first read claims the move of the browser's chats in it and
   // reads the claim back (#5422); a stub that dropped every write left that claim forever with another window, and this test
@@ -77,14 +76,13 @@ test('the page keeps the damaged list in state, and deleting one clears the row 
   const kept = new Map();
   const storage = { getItem: k => kept.has(k) ? kept.get(k) : null, setItem: (k, v) => { kept.set(k, String(v)); }, removeItem: k => { kept.delete(k); },
     key: i => [...kept.keys()][i] ?? null, get length() { return kept.size; } };
-  const hadStorage = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
   Object.defineProperty(globalThis, 'localStorage', { value: storage, configurable: true, writable: true });
   globalThis.matchMedia ??= () => ({ addEventListener() {}, matches: false });
   try {
     const code = await bundle('../src/lib/store.ts', 'cjs');
     const mod = { exports: {} };
     new Function('require', 'module', 'exports', 'matchMedia', code)(createRequire(import.meta.url), mod, mod.exports, globalThis.matchMedia);
-    const store = mod.exports;
+    store = mod.exports;
     await store.loadChatsFromHost();
     assert.deepEqual(store.getState().sessions.map(s => s.id), ['s_ok'], 'the healthy chat is a row');
     assert.deepEqual(store.getState().damagedChats, ['s_bad'], 'the damaged file is in state');
@@ -92,6 +90,8 @@ test('the page keeps the damaged list in state, and deleting one clears the row 
     assert.deepEqual(store.getState().damagedChats, [], 'the row is gone from the page');
     assert.deepEqual(h.store.list().damaged, [], 'and from the host, so the next list() does not put it back');
     assert.equal(existsSync(join(h.dir, 'chats', 's_bad.json')), false, 'the file is unlinked');
+    assert.ok(store.getState().toasts.some(t => t.tone === 'success' && t.title.includes('s_bad.json')),
+      'the real store reports successful deletion');
     assert.deepEqual(store.getState().sessions.map(s => s.id), ['s_ok'], 'the healthy chat is untouched');
     // a delete in another window (the hub event) clears the row here too
     writeFileSync(join(h.dir, 'chats', 's_worse.json'), truncated);
@@ -104,8 +104,16 @@ test('the page keeps the damaged list in state, and deleting one clears the row 
       assert.deepEqual(store.getState().damagedChats, [], 'the other window deleted it: the row goes without a refresh');
     } finally { swap.restore(); }
   } finally {
-    fake.restore();
-    if (hadStorage) Object.defineProperty(globalThis, 'localStorage', hadStorage); else delete globalThis.localStorage;
+    try {
+      for (const toast of store?.getState().toasts ?? []) store.dismissToast(toast.id);
+    } finally {
+      fake.restore();
+      for (const [key, descriptor] of globals) {
+        if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+        else delete globalThis[key];
+      }
+      h.done();
+    }
   }
 });
 
@@ -116,7 +124,10 @@ test('the sidebar lists the damaged chat files under the workspaces, each with a
   assert.match(sidebar, /\{tr\("Unreadable chats"\)\}/);
   assert.match(sidebar, /damaged\.map\(id => <div className="ws__session row" key=\{id\}>/, 'one row per damaged id');
   assert.match(sidebar, /\{id\}\.json/, 'the row names the file, not a chat title');
-  assert.match(sidebar, /void deleteDamagedChat\(deleteDamagedId\);/, 'the confirm deletes the file on the host');
+  const dialog = sidebar.match(/<Dialog open=\{!!deleteDamagedId\}[\s\S]*?<\/Dialog>/)?.[0];
+  assert.ok(dialog, 'the dialog opens only for a selected damaged file');
+  assert.match(dialog, /onClick=\{\(\) => setDeleteDamagedId\(null\)\}>\{tr\("Keep file"\)\}/, 'cancel only dismisses');
+  assert.match(dialog, /variant="danger" onClick=\{\(\) => \{\s*if \(deleteDamagedId\)\s*void deleteDamagedChat\(deleteDamagedId\)\.catch\(\(\) => \{\}\);\s*setDeleteDamagedId\(null\);/, 'confirm requests deletion, handles rejected promises and clears the selection');
   assert.match(sidebar, /tr\("Strata could not read these chat files\. You can delete them here\."\)/, 'one line says what the list is (coordinator wording 11-16)');
   assert.match(sidebar, /<p>\{tr\("Strata could not read this chat file, so its messages are not shown\."\)\}<\/p><\/Dialog>/, 'the question before a delete says what the file is');
 });

@@ -16,6 +16,7 @@ import * as supervisor from './supervisor.mjs';
 import { get as getStore } from './store.mjs';
 import { which } from './util.mjs';
 import { cancelOnAbort } from './stream-abort.mjs';
+import { samplingFromExpert } from './agent/llm-shape.mjs';
 
 /** Where Strata's own API worker listens by default (`serve/server.py`, `--port 8095`). */
 const STRATA_DEFAULT_URL = 'http://127.0.0.1:8095/v1';
@@ -313,15 +314,15 @@ export async function proxyCompletion({ baseUrl, message, history = [], systemPr
     { role: 'user', content:safeImages.length?[{type:'text',text:message},...safeImages.map(i=>({type:'image_url',image_url:{url:i?.url}}))]:message },
   ];
 
-  const defaults = getStore()?.expert ?? {};
-  const finiteOr = (val, fallback) => (typeof val === 'number' && Number.isFinite(val) ? val : fallback);
-  // An explicit chat override beats the global Expert setting, but the
-  // caller's top-level temperature still wins via ...safeExtra below.
-  const hint = safeExtra.rx7800xtAutoTune?.temperature;
-  const temperature = Number.isFinite(hint)
-    ? Math.min(2, Math.max(0, hint)) : finiteOr(defaults['sample.temp'], 0.6);
-  const maxTok = Number(defaults['sample.maxTokens']);
-  const sampling = { temperature, top_p: finiteOr(defaults['sample.topP'], 0.95), top_k: finiteOr(defaults['sample.topK'], 40), repeat_penalty: finiteOr(defaults['sample.repeat'], 1.05), seed: finiteOr(defaults['sample.seed'], -1), experimental_speed_projection: defaults['sample.speedProjection'] ?? true, ...(Number.isFinite(maxTok) && maxTok > 0 ? {max_tokens: Math.floor(maxTok)} : {}) };
+  const sampling = samplingFromExpert(getStore()?.expert) ?? {};
+  // A desktop override (including greedy 0) beats Expert. Preserve the
+  // existing desktop fallback for an explicit but invalid hint only.
+  // Top-level request fields still win via ...safeExtra below.
+  const tune = safeExtra.rx7800xtAutoTune;
+  if (tune && Object.hasOwn(tune, 'temperature')) {
+    sampling.temperature = Number.isFinite(tune.temperature)
+      ? Math.min(2, Math.max(0, tune.temperature)) : sampling.temperature ?? 0.6;
+  }
   const res = await fetch(`${baseUrl}/chat/completions`, {
     method: 'POST',
     headers: { 'content-type': 'application/json', ...(authorization?{authorization:`Bearer ${authorization}`} :supervised && getStore().serving?.apiKey ? { authorization: `Bearer ${getStore().serving.apiKey}` } : {}) },

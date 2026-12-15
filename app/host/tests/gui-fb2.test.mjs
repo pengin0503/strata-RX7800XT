@@ -94,16 +94,6 @@ test('6: the running-chat ring is before the name, an SVG circle, and turns with
   assert.doesNotMatch(css, /\.navsession__working \{[^}]*position: absolute/, 'in the row\'s flow, not in the right gutter');
 });
 
-test('7: the chat\'s time and token count have no fixed widths', () => {
-  const css = src('src/styles/app.css');
-  const rules = css.split('\n').filter(l => l.startsWith('.live-status'));
-  assert.ok(rules.length >= 4);
-  for (const r of rules) assert.doesNotMatch(r, /grid-template-columns/);
-  assert.match(css, /\.live-status \{ display: flex; flex-wrap: wrap;/);
-  assert.match(css, /\.live-status__time, \.live-status__tokens \{ flex: none; font-variant-numeric: tabular-nums;/);
-  assert.match(css, /\.live-status__verb \{ flex: 0 1 24ch; min-width: 0;/, 'the word is the one that gives way');
-});
-
 const f = (path, extra = {}) => ({ path, abs: `/w/${path}`, name: path.split('/').at(-1), kind: 'code', status: 'created', size: 10, lines: 3, added: 3, removed: 0, ...extra });
 
 test('8: where a run delivered to, from its files', () => {

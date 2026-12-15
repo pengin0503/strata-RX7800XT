@@ -241,8 +241,18 @@ void test_kernel_gfx1101_contracts() {
         CHECK(!src.empty(), (std::string("Unable to open ") + full).c_str());
         if (src.empty()) continue;
 
-        CHECK(src.find("constexpr unsigned long long kWarpFullMask = 0xffffffffull;") != std::string::npos,
-              (std::string(rel) + " must define 64-bit kWarpFullMask for HIP/ROCm").c_str());
+        if (std::string(rel) == "engine/src/kernels/cuda/qsa_decode_attn.cu") {
+            // QSA delegates lane exchange to the shared Wave32 primitive.
+            // A local mask would be unused. Reject new direct sync shuffles.
+            CHECK(src.find("#include \"strata/core/hip_wave32_primitives.cuh\"") != std::string::npos &&
+                  src.find("strata::core::wave32_shfl_xor_f32<M>(v)") != std::string::npos,
+                  "QSA must use the shared Wave32 XOR implementation");
+            for (const char* op : {"__shfl_xor_sync(", "__shfl_up_sync(", "__shfl_down_sync(", "__shfl_sync("})
+                CHECK(src.find(op) == std::string::npos, "QSA must not bypass Wave32 shuffle helpers");
+        } else {
+            CHECK(src.find("constexpr unsigned long long kWarpFullMask = 0xffffffffull;") != std::string::npos,
+                  (std::string(rel) + " must define 64-bit kWarpFullMask for HIP/ROCm").c_str());
+        }
         CHECK(src.find("constexpr std::size_t kGfx1101MaxLdsBytes = 65536u;") != std::string::npos,
               (std::string(rel) + " must define kGfx1101MaxLdsBytes = 65536u").c_str());
         CHECK(src.find("defined(__gfx1101__)") != std::string::npos,

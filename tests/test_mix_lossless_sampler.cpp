@@ -23,6 +23,29 @@ void check(bool cond, const std::string& msg) {
     }
 }
 
+void test_repeat_window_parity() {
+    std::mt19937 rng(17);
+    for (int vocab : {65, 151936, 1, 64, 129}) {
+        std::vector<int32_t> history(131072);
+        for (auto& id : history) id = static_cast<int32_t>(rng() % (vocab + 2)) - 1;
+        history.insert(history.end(), {-1, vocab, 63, 64, 63, 0, 0});
+        for (int window : {1, 7, 64, 4096, 0, -1}) {
+            std::vector<float> actual(vocab, -3.0f);
+            actual[0] = 2.0f;
+            if (vocab > 64) actual[64] = std::numeric_limits<float>::infinity();
+            auto expected = actual;
+            // Derive each value from the original score even on duplicate IDs.
+            for (size_t i = window > 0 ? history.size() - window : 0; i < history.size(); ++i) {
+                const auto id = history[i];
+                if (id < 0 || id >= vocab || !std::isfinite(actual[id])) continue;
+                expected[id] = actual[id] > 0 ? actual[id] / 1.2f : actual[id] * 1.2f;
+            }
+            LosslessSampler::apply_repeat_penalty(actual, history, 1.2f, window);
+            check(actual == expected, "repeat window parity");
+        }
+    }
+}
+
 void test_presets() {
     const auto greedy = strata::mix::presets::exact_greedy();
     check(greedy.temperature == 0.0f, "exact_greedy T must be 0.0");
@@ -319,6 +342,7 @@ void test_speculative_verify_logits_pipeline() {
 
 int main() {
     try {
+        test_repeat_window_parity();
         test_presets();
         test_exact_greedy_determinism();
         test_top_k_default_and_custom();

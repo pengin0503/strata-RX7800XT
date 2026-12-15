@@ -3,6 +3,7 @@
 // that reads the answer cancels it (closes the connection). Every wait below is for an event; the 10 s in `within` only turns a hang into a failure message.
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { within } from './helpers/within.mjs';
 import http from 'node:http';
 import { createHash } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
@@ -11,7 +12,6 @@ import { join } from 'node:path';
 import { nativeGateway } from '../server/native-gateway.mjs';
 import { createImageModels, IMAGE_CATALOG } from '../server/image-models.mjs';
 
-const within = (promise, ms, what) => Promise.race([promise, new Promise((_, reject) => setTimeout(() => reject(new Error(`${what}: still waiting after ${ms} ms`)), ms))]);
 const listen = server => new Promise(r => server.listen(0, '127.0.0.1', () => r(server.address().port)));
 const close = server => new Promise(r => { server.closeAllConnections(); server.close(r); });
 const enc = new TextEncoder();

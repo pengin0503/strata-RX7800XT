@@ -4,10 +4,22 @@
 // the same per-(row, entry) sums in the same order: bitwise the mode-2 output.
 #if defined(__HIP_PLATFORM_AMD__)
 #define STRATA_LDS_LAUNCH_BOUNDS_OCC(MIN_B) __launch_bounds__(256, (MIN_B))
+#define STRATA_LDS_DEFAULT_NT(T) ((STRATA_RDNA3_NT_MOE_LOAD != 0) || ((T) == 18) || ((T) == 21))
 #else
 #define STRATA_LDS_LAUNCH_BOUNDS_OCC(MIN_B) __launch_bounds__(256)
+#define STRATA_LDS_DEFAULT_NT(T) (STRATA_RDNA3_NT_MOE_LOAD != 0)
 #endif
-template<int TD, bool SWAR_NEG = (STRATA_IQ3_SWAR_NEG != 0), bool NT_LOAD = (STRATA_RDNA3_NT_MOE_LOAD != 0), int MIN_BLOCKS = 2>
+// Canonical Wave32 sub-warp sum reduction (uses old=0, bound_ctrl=true DPP via wave32_shfl_xor_f32_sum on GFX11/12).
+template<int START_OFF>
+__device__ __forceinline__ float lds_wave32_sum_f32(float v) {
+    if constexpr (START_OFF >= 16) v += ::strata::core::wave32_shfl_xor_f32_sum<16>(v);
+    if constexpr (START_OFF >= 8)  v += ::strata::core::wave32_shfl_xor_f32_sum<8>(v);
+    if constexpr (START_OFF >= 4)  v += ::strata::core::wave32_shfl_xor_f32_sum<4>(v);
+    if constexpr (START_OFF >= 2)  v += ::strata::core::wave32_shfl_xor_f32_sum<2>(v);
+    if constexpr (START_OFF >= 1)  v += ::strata::core::wave32_shfl_xor_f32_sum<1>(v);
+    return v;
+}
+template<int TD, bool SWAR_NEG = (STRATA_IQ3_SWAR_NEG != 0), bool NT_LOAD = STRATA_LDS_DEFAULT_NT(TD), int MIN_BLOCKS = 2>
 __global__ void STRATA_LDS_LAUNCH_BOUNDS_OCC(MIN_BLOCKS) native_down_lds_kernel(
     const unsigned long long* __restrict__ grp_ptr, const int32_t* __restrict__ grp_start,
     const int32_t* __restrict__ n_groups, const int32_t* __restrict__ ent_dst,
@@ -47,7 +59,7 @@ __global__ void STRATA_LDS_LAUNCH_BOUNDS_OCC(MIN_BLOCKS) native_down_lds_kernel(
     const bool use_sub16 = kCanSub16 && !use_sub8 && (n_items == 80 || n_items == 16 || n_items == 48);
     for (int c0 = e0; c0 < e1; c0 += lds_nt) {
         const int cn = min(lds_nt, e1 - c0);
-        if (c0 > e0) iq_sync_lds();
+        if (c0 > e0) STRATA_HIP_LDS_BARRIER();
         const int n_blk = cn * hb;
         Q8_1Planar sh_p{nullptr, nullptr, nullptr};
         if constexpr (kPlanarLds) {
@@ -65,7 +77,7 @@ __global__ void STRATA_LDS_LAUNCH_BOUNDS_OCC(MIN_BLOCKS) native_down_lds_kernel(
         } else {
             stage_u32_vec128(reinterpret_cast<uint32_t*>(sh_raw), hq + (size_t) c0 * hb, n_blk * 9, tid, 256);
         }
-        iq_sync_lds();
+        STRATA_HIP_LDS_BARRIER();
         if constexpr (kCanSub8) if (use_sub8) {
             // 8-lane sub-warp (4 rows/warp = 32 rows/block in 2 passes of 32 = 64 rows), 100% active lanes + hoisted load!
             const int sub_row = (tid >> 3);   // 0..31 within block
@@ -148,7 +160,7 @@ __global__ void STRATA_LDS_LAUNCH_BOUNDS_OCC(MIN_BLOCKS) native_down_lds_kernel(
 #pragma unroll
                     for (int j = 0; j < NTC; ++j) {
                         float v = s[j];
-                        v = iq_dpp_sum_f32<4>(v);
+                        v = lds_wave32_sum_f32<4>(v);
                         if (slane == 0) {
                             if constexpr (TD == 40) v *= sd;
                             out[(size_t) ent_dst[c0 + j] * L.n_embd + r] = v;
@@ -197,8 +209,8 @@ __global__ void STRATA_LDS_LAUNCH_BOUNDS_OCC(MIN_BLOCKS) native_down_lds_kernel(
                                     v0 = Split<TD>::apply_u(rw0, u, d8);
                                     v1 = Split<TD>::apply_u(rw1, u, d8);
                                 }
-                                v0 = iq_dpp_sum_f32<8>(v0);
-                                v1 = iq_dpp_sum_f32<8>(v1);
+                                v0 = lds_wave32_sum_f32<8>(v0);
+                                v1 = lds_wave32_sum_f32<8>(v1);
                                 if (t16 == 0) {
                                     out[(size_t) ent_dst[c0 + j] * L.n_embd + r0] = v0;
                                     if (two) out[(size_t) ent_dst[c0 + j] * L.n_embd + r1] = v1;
@@ -250,7 +262,7 @@ __global__ void STRATA_LDS_LAUNCH_BOUNDS_OCC(MIN_BLOCKS) native_down_lds_kernel(
 #pragma unroll
                         for (int j = 0; j < NTC; ++j) {
                             float v = s[j];
-                            v = iq_dpp_sum_f32<8>(v);
+                            v = lds_wave32_sum_f32<8>(v);
                             if (t16 == 0) {
                                 out[(size_t) ent_dst[c0 + j] * L.n_embd + r] = v;
                             }
@@ -303,7 +315,7 @@ __global__ void STRATA_LDS_LAUNCH_BOUNDS_OCC(MIN_BLOCKS) native_down_lds_kernel(
                 }
 #pragma unroll
                 for (int j = 0; j < NTC; ++j) {
-                    const float a = warp_sum(s0[j]) * sd, b = warp_sum(s1[j]) * sd;
+                    const float a = ::strata::core::wave32_reduce_sum_f32(s0[j]) * sd, b = ::strata::core::wave32_reduce_sum_f32(s1[j]) * sd;
                     if (lane == 0) {
                         out[(size_t) ent_dst[c0 + j] * L.n_embd + r0] = a;
                         if (two) out[(size_t) ent_dst[c0 + j] * L.n_embd + r1] = b;
@@ -321,7 +333,7 @@ __global__ void STRATA_LDS_LAUNCH_BOUNDS_OCC(MIN_BLOCKS) native_down_lds_kernel(
 // bitwise the separate kernels' hq, two launches fewer per call.
 // Hoists Split<TG>::load outside the per-entry loop (j = 0..NTC-1) so multi-token verify hits decode weights ONCE
 // instead of NTC times, and supports all Unsloth K-quants, Q8_0, IQ*, Q2_0, and NVFP4 with exact tail scales.
-template<int TG, bool SWAR_NEG = (STRATA_IQ3_SWAR_NEG != 0), bool NT_LOAD = (STRATA_RDNA3_NT_MOE_LOAD != 0), int MIN_BLOCKS = 2>
+template<int TG, bool SWAR_NEG = (STRATA_IQ3_SWAR_NEG != 0), bool NT_LOAD = STRATA_LDS_DEFAULT_NT(TG), int MIN_BLOCKS = 2>
 __global__ void STRATA_LDS_LAUNCH_BOUNDS_OCC(MIN_BLOCKS) native_gu_fused_kernel(
     const unsigned long long* __restrict__ grp_ptr, const int32_t* __restrict__ grp_start,
     const int32_t* __restrict__ n_groups, const int32_t* __restrict__ ent_tok,
@@ -415,7 +427,7 @@ __global__ void STRATA_LDS_LAUNCH_BOUNDS_OCC(MIN_BLOCKS) native_gu_fused_kernel(
                                  xq + (size_t) ent_tok[c0 + j] * xb, row_words, tid, 256);
             }
         }
-        iq_sync_lds();
+        STRATA_HIP_LDS_BARRIER();
         if (kSplit<TG> && (nb * F::ipb == 80 || (qwen4_subwarp && nb * F::ipb == 64))) {
             // 16-lane sub-warp dual-row (gate+up pair): 16 pairs/pass x 2 passes = 64 rows, 100% active lanes,
             // halves shared activation reads, bitwise identical addition tree to warp_sum!
@@ -498,14 +510,14 @@ __global__ void STRATA_LDS_LAUNCH_BOUNDS_OCC(MIN_BLOCKS) native_gu_fused_kernel(
                     }
 #pragma unroll
                     for (int j = 0; j < NTC; ++j) {
-                        const float a = warp_sum(s0[j]), b = warp_sum(s1[j]);
+                        const float a = ::strata::core::wave32_reduce_sum_f32(s0[j]), b = ::strata::core::wave32_reduce_sum_f32(s1[j]);
                         if (lane == 0) { res[j][i0] = a; res[j][i1] = b; }
                     }
                 };
                 dispatch_ntc4(cn, pass);
             }
         }
-        iq_sync_lds();
+        STRATA_HIP_LDS_BARRIER();
         if (warp < cn) {   // swiglu_entries_kernel + quantize_q8_1_kernel, one block of 32 h values per entry
             const float gg = res[warp][lane] * s_gate, uu = res[warp][32 + lane] * s_up;
 #if defined(__HIPCC__)
@@ -514,8 +526,8 @@ __global__ void STRATA_LDS_LAUNCH_BOUNDS_OCC(MIN_BLOCKS) native_gu_fused_kernel(
             const float xi = __fmul_rn(gg / (1.0f + __expf(-gg)), uu);
 #endif
             float amax = fabsf(xi), sum = xi;
-            amax = iq_dpp_max_f32<16>(amax);
-            sum = iq_dpp_sum_f32<16>(sum);
+            amax = ::strata::core::wave32_reduce_max_f32(amax);
+            sum = ::strata::core::wave32_reduce_sum_f32(sum);
             const float d = q8_1_finite(amax / 127.0f);   // #606, as q8_1_store: finite blocks bit for bit
             const int8_t q = q8_1_quant(xi, d, amax);
             block_q8_1* y = hq + (size_t) (c0 + warp) * hb + blockIdx.x;

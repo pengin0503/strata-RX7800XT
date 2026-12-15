@@ -1,0 +1,80 @@
+1280 1, cache=0, before
+uncached-open	233.109	4763	248812	1
+owned-string-query-100k	2678.89	0	0	2046325920
+literal-pair-100k	4455.12	200000	5000000	2450000
+1280 1, cache=0, after
+uncached-open	191.506	3665	196354	1
+owned-string-query-100k	2805.84	0	0	2046325920
+literal-pair-100k	2186.79	0	0	2450000
+1280 1, cache=0, after
+uncached-open	194.826	3665	196354	1
+owned-string-query-100k	2936.4	0	0	2046325920
+literal-pair-100k	2207.64	0	0	2450000
+1280 1, cache=0, before
+uncached-open	238.793	4763	248812	1
+owned-string-query-100k	2591.24	0	0	2046325920
+literal-pair-100k	4179.86	200000	5000000	2450000
+1280 4, cache=0, before
+uncached-open	412.398	7181	376554	4
+owned-string-query-100k	2442.98	0	0	510639744
+literal-pair-100k	5174.64	200000	5000000	2450000
+1280 4, cache=0, after
+uncached-open	305.066	4977	271481	4
+owned-string-query-100k	2524.73	0	0	510639744
+literal-pair-100k	2546.36	0	0	2450000
+1280 4, cache=0, after
+uncached-open	284.503	4977	271481	4
+owned-string-query-100k	2387.14	0	0	510639744
+literal-pair-100k	2548.51	0	0	2450000
+1280 4, cache=0, before
+uncached-open	392.247	7181	376554	4
+owned-string-query-100k	2488.37	0	0	510639744
+literal-pair-100k	4930.63	200000	5000000	2450000
+1280 4, cache=1, before
+cached-open	161.692	2393	124845	4
+owned-string-query-100k	2390.86	0	0	510639744
+literal-pair-100k	4776.14	200000	5000000	2450000
+1280 4, cache=1, after
+cached-open	106.302	1290	72284	4
+owned-string-query-100k	2656.26	0	0	510639744
+literal-pair-100k	2649.05	0	0	2450000
+1280 4, cache=1, after
+cached-open	114.398	1290	72284	4
+owned-string-query-100k	2607.54	0	0	510639744
+literal-pair-100k	2826.59	0	0	2450000
+1280 4, cache=1, before
+cached-open	162.579	2393	124845	4
+owned-string-query-100k	2465.3	0	0	510639744
+literal-pair-100k	4856.85	200000	5000000	2450000
+8192 4, cache=0, before
+uncached-open	2684.43	45689	2411010	4
+owned-string-query-100k	5592.82	0	0	3275079218
+literal-pair-100k	5251.03	200000	5000000	2450000
+8192 4, cache=0, after
+uncached-open	1917.11	31637	1729313	4
+owned-string-query-100k	4976.83	0	0	3275079218
+literal-pair-100k	2766.57	0	0	2450000
+8192 4, cache=0, after
+uncached-open	2045.26	31637	1729313	4
+owned-string-query-100k	5304.11	0	0	3275079218
+literal-pair-100k	2893.48	0	0	2450000
+8192 4, cache=0, before
+uncached-open	2770.41	45689	2411010	4
+owned-string-query-100k	5093.56	0	0	3275079218
+literal-pair-100k	5419.19	200000	5000000	2450000
+8192 4, cache=1, before
+cached-open	1139.95	15229	804885	4
+owned-string-query-100k	5854.55	0	0	3275079218
+literal-pair-100k	5399.46	200000	5000000	2450000
+8192 4, cache=1, after
+cached-open	668.138	8202	464012	4
+owned-string-query-100k	5348.69	0	0	3275079218
+literal-pair-100k	2850.82	0	0	2450000
+8192 4, cache=1, after
+cached-open	631.449	8202	464012	4
+owned-string-query-100k	5592.01	0	0	3275079218
+literal-pair-100k	2943.32	0	0	2450000
+8192 4, cache=1, before
+cached-open	995.683	15229	804885	4
+owned-string-query-100k	5488.67	0	0	3275079218
+literal-pair-100k	5194.5	200000	5000000	2450000

@@ -16,26 +16,24 @@ static __device__ __forceinline__ uint2 q4_hc_ldcg_u2(const uint2* p) {
     const uint64_t raw = __builtin_nontemporal_load(reinterpret_cast<const uint64_t*>(p));
     return make_uint2(static_cast<uint32_t>(raw), static_cast<uint32_t>(raw >> 32));
 }
+static __device__ __forceinline__ uint32_t q4_hc_nt_u16(uintptr_t a) {
+    return static_cast<uint32_t>(__builtin_nontemporal_load(reinterpret_cast<const uint16_t*>(a)));
+}
+static __device__ __forceinline__ uint32_t q4_hc_nt_u32(uintptr_t a) {
+    return __builtin_nontemporal_load(reinterpret_cast<const uint32_t*>(a));
+}
 #define Q4_HC_NT_F32(p) q4_hc_ldcg_f32(p)
 #define Q4_HC_NT_U2(p)  q4_hc_ldcg_u2(p)
 #else
+static __device__ __forceinline__ uint32_t q4_hc_nt_u16(uintptr_t a) {
+    return static_cast<uint32_t>(*reinterpret_cast<const uint16_t*>(a));
+}
+static __device__ __forceinline__ uint32_t q4_hc_nt_u32(uintptr_t a) {
+    return *reinterpret_cast<const uint32_t*>(a);
+}
 #define Q4_HC_NT_F32(p) (*(p))
 #define Q4_HC_NT_U2(p)  (*(p))
 #endif
-
-template <int M>
-static __device__ __forceinline__ float hc_shfl_xor(float v) {
-    static_assert((M >= 1 && M <= 15) || M == 16, "hc_shfl_xor mask must be 1..16");
-#if defined(__HIP_PLATFORM_AMD__) && defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
-    const int x = __float_as_int(v);
-    if constexpr (M == 16) return __int_as_float(__builtin_amdgcn_permlanex16(x, x, 0x76543210u, 0xfedcba98u, false, false));
-    else return __int_as_float(__builtin_amdgcn_update_dpp(x, x, 0x160 | M, 0xF, 0xF, false));
-#elif defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN_WAVEFRONT_SIZE) && (__AMDGCN_WAVEFRONT_SIZE == 64)
-    return __shfl_xor(v, M, 32);
-#else
-    return __shfl_xor_sync(0xFFFFFFFFu, v, M);
-#endif
-}
 
 template <int L>
 static __device__ __forceinline__ float hc_quad_bcast(float v) {
@@ -51,12 +49,7 @@ static __device__ __forceinline__ float hc_quad_bcast(float v) {
 }
 
 static __device__ __forceinline__ float hc_warp_sum(float v) {
-    v += hc_shfl_xor<16>(v);
-    v += hc_shfl_xor<8>(v);
-    v += hc_shfl_xor<4>(v);
-    v += hc_shfl_xor<2>(v);
-    v += hc_shfl_xor<1>(v);
-    return v;
+    return strata::core::wave32_reduce_sum_f32(v);
 }
 
 // Bijective zero-overhead LDS bank swizzle for Wave32 (32 banks x 4B):
@@ -114,16 +107,22 @@ __global__ void __launch_bounds__(256, 4) k_hc_norm_rot(const float* __restrict_
     for (int d = threadIdx.x; d < D; d += blockDim.x) {
         const float v = h[base + d] * r * (1.0f + w[wb + d]);
         hn[base + d] = v;
-        tile[d] = v;
+        tile[hc_lds_swiz(d)] = v;
     }
     Q4_HC_LDS_BARRIER();
+    const bool rot_vec4 = (reinterpret_cast<uintptr_t>(rot + base) & 15u) == 0u;
     for (int sl = warp; sl < D / 128; sl += (blockDim.x >> 5)) {
+        const int off = sl * 128 + lane * 4;
         float v[4];
 #pragma unroll
-        for (int i = 0; i < 4; ++i) v[i] = tile[sl * 128 + lane * 4 + i];
+        for (int i = 0; i < 4; ++i) v[i] = tile[hc_lds_swiz(off + i)];
         dk::fwht128_warp(v, lane);
+        if (rot_vec4) {
+            *reinterpret_cast<float4*>(rot + base + off) = make_float4(v[0], v[1], v[2], v[3]);
+        } else {
 #pragma unroll
-        for (int i = 0; i < 4; ++i) rot[base + sl * 128 + lane * 4 + i] = v[i];
+            for (int i = 0; i < 4; ++i) rot[base + off + i] = v[i];
+        }
     }
 }
 
@@ -455,8 +454,7 @@ __global__ void __launch_bounds__(256, 4) k_hc_up_mix_r_w32(
 __global__ void __launch_bounds__(128, 2) k_hc_nd(const int8_t* __restrict__ qa, const float* __restrict__ epa, int rows_a, const int8_t* __restrict__ qb, const float* __restrict__ epb, const float* __restrict__ h,
                                                 const float* __restrict__ w, float eps, float* __restrict__ out_a, float* __restrict__ out_b, float* __restrict__ rstd_out) {
     constexpr int D = 2048, K = 8192;
-    __shared__ __align__(16) float rot[K];
-    __shared__ __align__(16) float part[4];
+    __shared__ __align__(16) float rot[K];   // exact 32 KiB LDS (reuses rot[0..3] for warp reduction -> 2 blocks/CU on gfx1101)
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const bool isb = static_cast<int>(blockIdx.x) >= rows_a;
     const int row = isb ? blockIdx.x - rows_a : blockIdx.x;
@@ -480,7 +478,7 @@ __global__ void __launch_bounds__(128, 2) k_hc_nd(const int8_t* __restrict__ qa,
     float* mine = rot + warp * D;
 #pragma unroll
     for (int sl = 0; sl < 16; ++sl) *reinterpret_cast<float4*>(mine + sl * 128 + lane * 4) = hv[sl];
-    __syncwarp();
+    strata::core::hip_lds_wait();
     float tot = 0.0f;
 #pragma unroll
     for (int vw = 0; vw < 8; ++vw) {
@@ -492,27 +490,27 @@ __global__ void __launch_bounds__(128, 2) k_hc_nd(const int8_t* __restrict__ qa,
     }
     const float r = rsqrtf(tot / static_cast<float>(D) + eps);
     if (blockIdx.x == 0 && lane == 0) rstd_out[warp] = r;
+    strata::core::hip_lds_wait();   // finish intra-warp reads of mine before swizzled FWHT writes
 #pragma unroll
     for (int sl = 0; sl < 16; ++sl) {
         float v[4] = {__fmul_rn(__fmul_rn(hv[sl].x, r), __fadd_rn(1.0f, nw[sl].x)), __fmul_rn(__fmul_rn(hv[sl].y, r), __fadd_rn(1.0f, nw[sl].y)), __fmul_rn(__fmul_rn(hv[sl].z, r), __fadd_rn(1.0f, nw[sl].z)), __fmul_rn(__fmul_rn(hv[sl].w, r), __fadd_rn(1.0f, nw[sl].w))};   // explicit: no contraction
         dk::fwht128_warp(v, lane);
-        *reinterpret_cast<float4*>(mine + sl * 128 + lane * 4) = make_float4(v[0], v[1], v[2], v[3]);
+        const int base = sl * 128 + lane * 4;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) mine[hc_lds_swiz(base + i)] = v[i];
     }
     Q4_HC_LDS_BARRIER();
     float acc = 0.0f;
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
         const int sb = warp + 4 * i;
-        const uint32_t ww[2] = {wv[i].x, wv[i].y};
-        float s = 0.0f;
-#pragma unroll
-        for (int j = 0; j < 8; ++j) s += static_cast<float>(static_cast<int8_t>((ww[j >> 2] >> (8 * (j & 3))) & 0xFFu)) * rot[sb * 256 + idx0 + j];
-        acc += ev[i] * s;
+        acc += ev[i] * hc_dot8_s8_trot(wv[i].x, wv[i].y, rot, sb * 256 + idx0);
     }
     acc = hc_warp_sum(acc);
-    if (lane == 0) part[warp] = acc;
+    Q4_HC_LDS_BARRIER();   // finish all warps' reads of rot before reusing rot[0..3]
+    if (lane == 0) rot[warp] = acc;
     Q4_HC_LDS_BARRIER();
-    if (threadIdx.x == 0) (isb ? out_b : out_a)[row] = ((part[0] + part[1]) + part[2]) + part[3];
+    if (threadIdx.x == 0) (isb ? out_b : out_a)[row] = ((rot[0] + rot[1]) + rot[2]) + rot[3];
 }
 
 // k_hc_up_mix reading hn as h * rstd * (1 + w) (the same float operations that formed hn), for k_hc_nd
@@ -553,15 +551,14 @@ __device__ __forceinline__ void ld_s8f(const uint8_t* sbp, int g, int idx0, uint
     const uintptr_t a = reinterpret_cast<uintptr_t>(sbp + 6 + idx0);
     if (a & 2) {
         // Read strictly [a .. a+7] (16b + aligned 32b + 16b) so idx0 == 248 never reads 2 bytes past the 262-byte superblock.
-        const uint32_t lo16 = *reinterpret_cast<const uint16_t*>(a);
-        const uint32_t mid32 = *reinterpret_cast<const uint32_t*>(a + 2);
-        const uint32_t hi16 = *reinterpret_cast<const uint16_t*>(a + 6);
+        const uint32_t lo16 = q4_hc_nt_u16(a);
+        const uint32_t mid32 = q4_hc_nt_u32(a + 2);
+        const uint32_t hi16 = q4_hc_nt_u16(a + 6);
         ww[0] = lo16 | (mid32 << 16);
         ww[1] = (mid32 >> 16) | (hi16 << 16);
     } else {
-        const uint32_t* wp = reinterpret_cast<const uint32_t*>(a);
-        ww[0] = wp[0];
-        ww[1] = wp[1];
+        ww[0] = q4_hc_nt_u32(a);
+        ww[1] = q4_hc_nt_u32(a + 4);
     }
 }
 

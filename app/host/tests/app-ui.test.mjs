@@ -2,7 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { mkdtemp, rm } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { constants, networkInterfaces, tmpdir } from 'node:os';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { join } from 'node:path';
 import { createServer } from 'node:net';
 import { fileURLToPath } from 'node:url';
@@ -101,10 +102,15 @@ async function startHost(extraEnv) {
     cwd: root, stdio: 'ignore',
     env: { ...process.env, STRATA_HOME: home, STRATA_MODELS_DIR: join(home, 'models'), STRATA_PORT: String(port), STRATA_SHARE_PORT: String(await freePort()), STRATA_TUNNEL_PORT: String(await freePort()), STRATA_NO_ACQUIRE: '1', STRATA_NO_BUNDLED_ENGINE: '1', ...extraEnv },
   });
+  const exited = new Promise(resolve => host.once('exit', code => resolve(code)));
   let up = false;
   for (let i = 0; i < 150 && !up; i++) { try { up = (await fetch(`http://127.0.0.1:${port}/api/health`)).ok; } catch { await delay(100); } }
-  assert.ok(up, 'the host answers');
-  const exited = new Promise(resolve => host.on('exit', code => resolve(code)));
+  if (!up) {
+    host.kill();
+    await exited;
+    await rm(home, { recursive: true, force: true });
+    assert.fail('the host did not answer');
+  }
   return { port, host, exited, home, base: `http://127.0.0.1:${port}` };
 }
 
@@ -118,12 +124,19 @@ test('browser-mode host over HTTP: mode, Quit needs the client header, then the 
     assert.equal((await fetch(`${base}/api/app/quit`, { method: 'POST', headers: { 'x-strata-client': 'ui', origin: 'https://example.com' } })).status, 403);
     // the shell's own routes need the secret
     assert.equal((await fetch(`${base}/api/control/ui`, { method: 'POST', body: '{}' })).status, 403);
-    // it is listening on the loopback address only
-    const { networkInterfaces } = await import('node:os');
-    const other = Object.values(networkInterfaces()).flat().find(i => i && !i.internal && i.family === 'IPv4');
-    if (other) await assert.rejects(fetch(`http://${other.address}:${port}/api/health`, { signal: AbortSignal.timeout(2000) }));
+    // Binding to 0.0.0.0 would accept 127.0.0.2 too. Check this even in
+    // containers where enumerating interfaces is denied or there is no LAN.
+    const unreachable = address => assert.rejects(fetch(`http://${address}:${port}/api/health`, { signal: AbortSignal.timeout(2000) }));
+    await unreachable('127.0.0.2');
+    let interfaces;
+    try { interfaces = networkInterfaces(); } catch (err) {
+      if (err.syscall !== 'uv_interface_addresses' ||
+          ![constants.errno.EPERM, constants.errno.EACCES].includes(Math.abs(err.errno))) throw err;
+    }
+    const other = Object.values(interfaces ?? {}).flat().find(i => i && !i.internal && i.family === 'IPv4');
+    if (other) await unreachable(other.address);
     assert.equal((await fetch(`${base}/api/app/quit`, { method: 'POST', headers: { 'x-strata-client': 'ui' } })).status, 202);
-    assert.equal(await Promise.race([exited, delay(30000).then(() => 'still running')]), 0);
+    assert.equal(await Promise.race([exited, sleep(30000, 'still running', { ref: false })]), 0);
   } finally { host.kill(); await rm(home, { recursive: true, force: true }); }
 });
 

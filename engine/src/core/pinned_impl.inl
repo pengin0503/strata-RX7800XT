@@ -28,43 +28,131 @@ SharedArenaHeader make_shared_header(uint64_t bytes, uint64_t pack_hash) noexcep
 
 #ifdef __linux__
 bool has_numa_node1() noexcept {
-    static const bool present = (access("/sys/devices/system/node/node1", F_OK) == 0);
-    return present;
+    static std::atomic<int> cached{-1};
+    int v = cached.load(std::memory_order_relaxed);
+    if (v < 0) {
+        v = (access("/sys/devices/system/node/node1", F_OK) == 0) ? 1 : 0;
+        cached.store(v, std::memory_order_relaxed);
+    }
+    return v != 0;
 }
 #endif
 
-// Dynamic environment variable accessors (evaluated fresh on each call).
+// Lock-free atomic environment variable caches (parsed via std::strtol).
 
-[[maybe_unused]] bool env_no_largepages() {
-    const char* e = std::getenv("STRATA_NO_LARGEPAGES");
-    return e != nullptr && e[0] != '\0' && e[0] != '0';
+[[maybe_unused]] bool env_no_largepages() noexcept {
+    static std::atomic<int> cached{-1};
+    int v = cached.load(std::memory_order_relaxed);
+    if (v < 0) {
+        const char* e = std::getenv("STRATA_NO_LARGEPAGES");
+        v = (e != nullptr && e[0] != '\0' && e[0] != '0') ? 1 : 0;
+        cached.store(v, std::memory_order_relaxed);
+    }
+    return v != 0;
 }
 
-[[maybe_unused]] bool env_numa_arena() {
-    const char* e = std::getenv("STRATA_NUMA_ARENA");
-    return e != nullptr && e[0] == '1';
+[[maybe_unused]] bool env_numa_arena() noexcept {
+    static std::atomic<int> cached{-1};
+    int v = cached.load(std::memory_order_relaxed);
+    if (v < 0) {
+        const char* e = std::getenv("STRATA_NUMA_ARENA");
+        v = (e != nullptr && e[0] == '1') ? 1 : 0;
+        cached.store(v, std::memory_order_relaxed);
+    }
+    return v != 0;
 }
 
-[[maybe_unused]] const char* env_no_arena_thp() {
-    return std::getenv("STRATA_NO_ARENA_THP");
+// 3-state cache: -1 = uninit, 0 = unset (nullptr), 1 = "0", 2 = non-zero ("1").
+[[maybe_unused]] const char* env_no_arena_thp() noexcept {
+    static std::atomic<int> cached{-1};
+    int v = cached.load(std::memory_order_relaxed);
+    if (v < 0) {
+        const char* e = std::getenv("STRATA_NO_ARENA_THP");
+        if (e == nullptr) v = 0;
+        else if (e[0] == '0') v = 1;
+        else v = 2;
+        cached.store(v, std::memory_order_relaxed);
+    }
+    return v == 0 ? nullptr : (v == 1 ? "0" : "1");
 }
 
-[[maybe_unused]] bool env_arena_thp() {
-    const char* e = std::getenv("STRATA_ARENA_THP");
-    return e != nullptr && e[0] != '\0' && e[0] != '0';
+[[maybe_unused]] bool env_arena_thp() noexcept {
+    static std::atomic<int> cached{-1};
+    int v = cached.load(std::memory_order_relaxed);
+    if (v < 0) {
+        const char* e = std::getenv("STRATA_ARENA_THP");
+        v = (e != nullptr && e[0] != '\0' && e[0] != '0') ? 1 : 0;
+        cached.store(v, std::memory_order_relaxed);
+    }
+    return v != 0;
 }
 
-[[maybe_unused]] const char* env_arena_pin_gib() {
-    return std::getenv("STRATA_ARENA_PIN_GIB");
+// Encoded STRATA_ARENA_PIN_GIB state:
+//   INT_MIN = uninitialized
+//   -4 = unset or empty
+//   -3 = "none"
+//   -2 = "auto"
+//   -1 = set to negative integer (no register override, cap = -1)
+//   >= 0 = parsed GiB cap via std::strtol (clamped to [0, INT_MAX])
+constexpr int kPinEnvUnset = -4;
+constexpr int kPinEnvNone  = -3;
+constexpr int kPinEnvAuto  = -2;
+
+[[maybe_unused]] int env_arena_pin_gib_state() noexcept {
+    static std::atomic<int> cached{INT_MIN};
+    int v = cached.load(std::memory_order_relaxed);
+    if (v == INT_MIN) {
+        const char* e = std::getenv("STRATA_ARENA_PIN_GIB");
+        if (e == nullptr || *e == '\0') {
+            v = kPinEnvUnset;
+        } else if (std::strcmp(e, "none") == 0) {
+            v = kPinEnvNone;
+        } else if (std::strcmp(e, "auto") == 0) {
+            v = kPinEnvAuto;
+        } else {
+            errno = 0;
+            char* end = nullptr;
+            const long parsed = std::strtol(e, &end, 10);
+            if (end == e) {
+                v = 0;
+            } else if (errno == ERANGE || parsed > (long) INT_MAX) {
+                v = INT_MAX;
+            } else if (parsed < 0) {
+                v = -1;
+            } else {
+                v = (int) parsed;
+            }
+        }
+        cached.store(v, std::memory_order_relaxed);
+    }
+    return v;
 }
 
-[[maybe_unused]] const char* env_arena_lock() {
-    return std::getenv("STRATA_ARENA_LOCK");
+[[maybe_unused]] const char* env_arena_pin_gib() noexcept {
+    const int s = env_arena_pin_gib_state();
+    if (s == kPinEnvUnset) return nullptr;
+    if (s == kPinEnvNone) return "none";
+    if (s == kPinEnvAuto) return "auto";
+    return "1";
 }
 
-[[maybe_unused]] bool env_arena_lock_disabled() {
+// 3-state cache: -1 = uninit, 0 = unset (nullptr), 1 = "0", 2 = other non-null ("1").
+[[maybe_unused]] const char* env_arena_lock() noexcept {
+    static std::atomic<int> cached{-1};
+    int v = cached.load(std::memory_order_relaxed);
+    if (v < 0) {
+        const char* e = std::getenv("STRATA_ARENA_LOCK");
+        if (e == nullptr) v = 0;
+        else if (std::strcmp(e, "0") == 0) v = 1;
+        else v = 2;
+        cached.store(v, std::memory_order_relaxed);
+    }
+    return v == 0 ? nullptr : (v == 1 ? "0" : "1");
+}
+
+[[maybe_unused]] bool env_arena_lock_disabled() noexcept {
     const char* e = env_arena_lock();
-    return e != nullptr && std::strcmp(e, "0") == 0;
+    return e != nullptr && e[0] == '0' && e[1] == '\0';
 }
 
 // Lock-free atomic per-device cache for cudaGetDeviceProperties (avoids repeated driver/ROCm ioctls).
@@ -109,21 +197,31 @@ struct alignas(64) DevicePropSlot {
 
 #ifdef _WIN32
 // Shared-section views: MapViewOfFile address -> the section handle, so release() unmaps and closes instead of VirtualFree.
-std::mutex g_views_mu;
+alignas(64) std::mutex g_views_mu;
 std::map<void*, HANDLE> g_views;
 #endif
 
 #ifndef _WIN32
-bool pread_exact(int fd, void* buf, size_t n, off_t off) {
+size_t pread_some(int fd, void* buf, size_t n, off_t off, bool& io_err) noexcept {
     uint8_t* p = static_cast<uint8_t*>(buf);
     size_t done = 0;
+    io_err = false;
     while (done < n) {
         const ssize_t r = pread(fd, p + done, n - done, off + (off_t) done);
-        if (r < 0) { if (errno == EINTR) continue; return false; }
-        if (r == 0) return false;
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            io_err = true;
+            return done;
+        }
+        if (r == 0) return done;
         done += (size_t) r;
     }
-    return true;
+    return done;
+}
+
+bool pread_exact(int fd, void* buf, size_t n, off_t off) {
+    bool io_err = false;
+    return pread_some(fd, buf, n, off, io_err) == n && !io_err;
 }
 
 bool pwrite_exact(int fd, const void* buf, size_t n, off_t off) {
@@ -580,23 +678,28 @@ void* reserve(uint64_t bytes, PageBacking& got, std::string& note, const std::st
     // MADV_HUGEPAGE only adds direct reclaim and compaction on every fault (defrag=madvise), which on a fragmented
     // machine stretched a 25 s start to 432 s.  So it is not asked for there.  STRATA_NO_ARENA_THP=1 skips it
     // anywhere (the request alone; STRATA_NO_LARGEPAGES also skips the hugetlb try).
-    std::string thp_mode;
-    if (std::FILE* f = std::fopen("/sys/kernel/mm/transparent_hugepage/enabled", "r")) {
-        char line[128] = {0};
-        if (std::fgets(line, sizeof line, f) != nullptr) {
-            const char* open = std::strchr(line, '[');
-            const char* close = open ? std::strchr(open, ']') : nullptr;
-            if (open && close) thp_mode.assign(open + 1, close);
-        }
-        std::fclose(f);
-    }
     // STRATA_NO_ARENA_THP unset = the engine decides: an integrated gfx11 GPU under Linux asks for none (arena_no_thp_flag, set
     // from the device before the arena is made; a huge-page move inside the registered arena resets that GPU in a prompt), every other
     // device as before.  =0 asks for them there too (the user's choice; #2126's free-block check below still applies); any other value
     // skips the request on any device (as before).
     const char* no_thp = env_no_arena_thp();
     const bool user_no_thp = no_thp != nullptr && no_thp[0] != '0';
-    const bool skip_thp_request = arena_skip_thp_request(no_thp, thp_mode == "always", arena_no_thp_flag().load(std::memory_order_relaxed));
+    bool thp_always = false;
+    if (!user_no_thp) {
+        if (std::FILE* f = std::fopen("/sys/kernel/mm/transparent_hugepage/enabled", "r")) {
+            char line[128] = {0};
+            if (std::fgets(line, sizeof line, f) != nullptr) {
+                const char* open = std::strchr(line, '[');
+                const char* close = open ? std::strchr(open, ']') : nullptr;
+                if (open && close && (size_t) (close - (open + 1)) == 6 &&
+                    std::memcmp(open + 1, "always", 6) == 0) {
+                    thp_always = true;
+                }
+            }
+            std::fclose(f);
+        }
+    }
+    const bool skip_thp_request = arena_skip_thp_request(no_thp, thp_always, arena_no_thp_flag().load(std::memory_order_relaxed));
     auto strip_four_k = [&]() {
         static constexpr char kFourK[] = "; using 4 KB pages";
         constexpr size_t kFourKLen = sizeof(kFourK) - 1;
@@ -607,7 +710,7 @@ void* reserve(uint64_t bytes, PageBacking& got, std::string& note, const std::st
         strip_four_k();
         note += user_no_thp
                     ? "; transparent huge pages skipped (STRATA_NO_ARENA_THP)"
-                    : thp_mode == "always"
+                    : thp_always
                     ? "; transparent huge pages are on for every mapping (THP always): MADV_HUGEPAGE not requested"
                     : "; huge pages not requested on this graphics chip";
     } else {
@@ -826,13 +929,18 @@ void place_arena_numa_slices(void* base, uint64_t bytes, std::string& note) {
     CPU_ZERO(&allowed);
     if (sched_getaffinity(0, sizeof allowed, &allowed) != 0) return;
     std::vector<int> node_cpus[2];
+    node_cpus[0].reserve(32);
+    node_cpus[1].reserve(32);
     for (int c = 0; c < CPU_SETSIZE; ++c) {
         if (!CPU_ISSET(c, &allowed)) continue;
-        char p0[96], p1[96];
-        std::snprintf(p0, sizeof p0, "/sys/devices/system/cpu/cpu%d/node0", c);
-        std::snprintf(p1, sizeof p1, "/sys/devices/system/cpu/cpu%d/node1", c);
-        if (access(p0, F_OK) == 0) node_cpus[0].push_back(c);
-        else if (access(p1, F_OK) == 0) node_cpus[1].push_back(c);
+        char p[96];
+        std::snprintf(p, sizeof p, "/sys/devices/system/cpu/cpu%d/node0", c);
+        if (access(p, F_OK) == 0) {
+            node_cpus[0].push_back(c);
+            continue;
+        }
+        std::snprintf(p, sizeof p, "/sys/devices/system/cpu/cpu%d/node1", c);
+        if (access(p, F_OK) == 0) node_cpus[1].push_back(c);
     }
     if (node_cpus[0].empty() || node_cpus[1].empty()) return;
     const auto t0 = std::chrono::steady_clock::now();

@@ -62,6 +62,7 @@ bool run_case(int64_t ctx, int64_t nq, int reps, int64_t capacity, bool counted)
     ck(cudaMemcpy(d_steps, steps.data(), steps.size() * 4, cudaMemcpyHostToDevice), "upload");
     const int64_t active = counted ? steps[(size_t) ((nq - 1) * k::kStepCount + k::kStepNBid)] + 1 : -1;
     std::vector<int32_t> a((size_t) (nq * cap)), b(a.size());
+    const bool swift_window = !counted && nq <= 8 && capacity == 40960 && cap == 2051;
     auto same = [&](const std::vector<float>& sc) -> int64_t {
         ck(cudaMemcpy(d_scores, sc.data(), sc.size() * 4, cudaMemcpyHostToDevice), "upload");
         ck(cudaMemset(ids_ref, 0xff, a.size() * 4), "memset");
@@ -74,10 +75,32 @@ bool run_case(int64_t ctx, int64_t nq, int reps, int64_t capacity, bool counted)
         int64_t n = 0;
         for (int64_t i = 0; i < nq; ++i) {
             const int64_t w = steps[(size_t) (i * k::kStepCount + k::kStepWidth)];
-            n += std::equal(a.begin() + i * cap, a.begin() + i * cap + w, b.begin() + i * cap);
+            const auto dst = b.begin() + i * cap;
+            n += std::equal(a.begin() + i * cap, a.begin() + i * cap + w, dst) &&
+                 (!swift_window || std::all_of(dst + w, dst + cap, [](int32_t id) { return id == -1; }));
         }
         return n;
     };
+    bool hostile_ok = true;
+    if (swift_window) {
+        // Probe adjacent keys, then a threshold dominated by signed-zero ties,
+        // with NaNs and both infinities also present. Do not time these rows.
+        std::vector<float> hostile(scores.size());
+        for (size_t i = 0; i < hostile.size(); ++i) {
+            const uint32_t bits = 0x3f800001u + uint32_t(i % max_blocks);
+            std::memcpy(&hostile[i], &bits, sizeof bits);
+        }
+        const auto adjacent = same(hostile);
+        for (size_t i = 0; i < hostile.size(); ++i) {
+            const uint32_t bits = i % 32 == 0 ? 0x7f800000u : i % 32 == 1 ? 0xff800000u :
+                                  i % 32 == 2 ? 0x7fc00001u : (i & 1) ? 0x80000000u : 0u;
+            std::memcpy(&hostile[i], &bits, sizeof bits);
+        }
+        const auto special = same(hostile);
+        hostile_ok = adjacent == nq && special == nq;
+        std::printf("Swift window incl. padding: adjacent %lld/%lld, special %lld/%lld\n",
+                    (long long) adjacent, (long long) nq, (long long) special, (long long) nq);
+    }
     const int64_t same_tied = same(tied), same_equal = same(equal), same_cont = same(scores);   // d_scores: continuous
     cudaEvent_t e0, e1;
     ck(cudaEventCreate(&e0), "event");
@@ -95,7 +118,7 @@ bool run_case(int64_t ctx, int64_t nq, int reps, int64_t capacity, bool counted)
     const float t_new = timed([&] { k::qsa_block_topk(d_scores, d_steps, nq, max_blocks, cap, s, ids_new, nullptr, active); });
     cudaEventDestroy(e0); cudaEventDestroy(e1);
     cudaFree(d_steps); cudaFree(d_scores); cudaFree(ids_ref); cudaFree(ids_new);
-    const bool ok = same_cont == nq && same_tied == nq && same_equal == nq;
+    const bool ok = hostile_ok && same_cont == nq && same_tied == nq && same_equal == nq;
     std::printf("%s context %lld under a capacity of %lld (%lld blocks), %lld queries %s: reference %.3f ms, "
                 "dispatched %.3f ms (%.1fx); identical ids: continuous %lld/%lld, 64 levels %lld/%lld, equal scores "
                 "%lld/%lld\n", ok ? "PASS" : "FAIL", (long long) ctx, (long long) capacity, (long long) max_blocks,
@@ -104,6 +127,36 @@ bool run_case(int64_t ctx, int64_t nq, int reps, int64_t capacity, bool counted)
                 (long long) nq, (long long) same_equal, (long long) nq);
     return ok;
 }
+bool check_score_free_dense() {
+    const auto s = k::qsa_real_shapes();
+    const int64_t cap = k::qsa_selection_width(k::kTopkMaxCells, s);
+    const int64_t max_blocks = 40960 / s.idx_block + 2;
+    constexpr int64_t rows = 8;
+    std::vector<int32_t> steps(rows * k::kStepCount);
+    for (int64_t row = 0; row < rows; ++row)
+        k::qsa_step_fill(steps.data() + row * k::kStepCount, cap - 5 + row, s);
+    const int64_t dense = k::qsa_dense_score_free_prefix(steps.data(), rows, cap);
+    if (dense != 5) return false;  // 5 rows with n_kv <= cap, followed by 3 sparse ones.
+    int32_t *dt = nullptr, *out = nullptr;
+    std::vector<int32_t> ids((size_t) (cap * rows), -1);
+    ck(cudaMalloc(&dt, steps.size() * sizeof(int32_t)), "dense steps malloc");
+    ck(cudaMalloc(&out, ids.size() * sizeof(int32_t)), "dense ids malloc");
+    ck(cudaMemcpy(dt, steps.data(), steps.size() * sizeof(int32_t), cudaMemcpyHostToDevice), "dense steps upload");
+    ck(cudaMemset(out, 0xff, ids.size() * sizeof(int32_t)), "dense sentinel");
+    // No backing score allocation: a mistaken score read must surface as a device error.
+    k::qsa_block_topk_ref(nullptr, dt, dense, max_blocks, cap, s, out, nullptr);
+    ck(cudaDeviceSynchronize(), "score-free dense top-k");
+    ck(cudaMemcpy(ids.data(), out, ids.size() * sizeof(int32_t), cudaMemcpyDeviceToHost), "dense ids download");
+    ck(cudaFree(dt), "dense steps free");
+    ck(cudaFree(out), "dense ids free");
+    for (int64_t row = 0; row < rows; ++row) {
+        const auto live = row < dense ? steps[(size_t) (row * k::kStepCount + k::kStepWidth)] : 0;
+        for (int64_t i = 0; i < cap; ++i)
+            if (ids[(size_t) (row * cap + i)] != (i < live ? i : -1)) return false;
+    }
+    return true;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -113,8 +166,9 @@ int main(int argc, char** argv) {
         // 4,608 blocks), and the long contexts themselves
         const int64_t cases[][2] = {{9000, 9000},    {135160, 135160}, {135176, 135176}, {2100, 262144},
                                     {9000, 262144},  {32768, 262144},  {262144, 262144}, {300001, 524288},
-                                    {524288, 524288}};
-        bool ok = true;
+                                    {524288, 524288}, {2054, 40960}, {32771, 40960}, {40960, 40960}};
+        bool ok = check_score_free_dense();
+        std::printf("%s score-free dense rows, padding, and sparse rows untouched\n", ok ? "PASS" : "FAIL");
         for (const auto& c : cases) {
             ok = run_case(c[0], 8, 3, c[1], false) && ok;     // a decode window's call
             ok = run_case(c[0], 64, 3, c[1], true) && ok;     // the prompt path's

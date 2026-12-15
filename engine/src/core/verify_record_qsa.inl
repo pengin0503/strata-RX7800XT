@@ -1,14 +1,15 @@
 // Split from verify.cpp: QSA attention/indexer branch inside Verifier::record_window::pre.
                 // ======================= QSA =======================
                 const int64_t qi = qsa_idx[(size_t) l];
-                if (!owns_qsa(ss, qi, g.n_qsa_layers())) {
+                if (!owns_qsa(ss, qi, nQall)) {
                     err = "verify: invalid QSA layer index";
                     return false;
                 }
                 // Check every slot before the first per-row read (also the ungrouped fallback).
                 if (batch_rec_) {
                     for (int t = tb; t < te; ++t) {
-                        if (!owns_qsa(slot_ss(t), qi, g.n_qsa_layers())) {
+                        if (t + 1 < te) vr_prefetch_r(slots_[(size_t) brow_[t + 1]]);
+                        if (!owns_qsa(slot_ss(t), qi, nQall)) {
                             err = "verify: invalid slot QSA layer index";
                             return false;
                         }
@@ -28,9 +29,7 @@
                 if (!native_of(wq, v.name("attn_q.weight"), err) || !native_of(wk, v.name("attn_k.weight"), err) ||
                     !native_of(wv, v.name("attn_v.weight"), err) || !native_of(wo, v.name("attn_output.weight"), err))
                     return false;
-                const bool nat_qsa = native_qsa_enabled();
-                const bool nat_rope = native_rope_enabled();
-                const auto rscale = rope_scaling();
+                // nat_qsa, nat_rope, rscale, fuse_nr_hd, and fuse_nr_id are hoisted to record_window scope.
                 auto norm_rope_on = [&](float* data, const WeightRef* norm, int rows, int cols, const int32_t* pos,
                                         cudaStream_t sx) {
                     if (nat_qsa) native_qsa_rms_norm_weighted(data, (const float*) norm->data, data, cols, rows, EPS, sx);
@@ -40,14 +39,19 @@
                 };
                 // #783 PR-f (stuchapin909): the per-head RMSNorm and the rope in one launch, bit-identical to the pair
                 // (rope_parity check 6); STRATA_NO_NORM_ROPE=1 keeps the two; off on HIP until its parity check passes
-                const bool fuse_nr = nat_qsa && nat_rope && native_norm_rope_usable((int) HD, (int) s.n_rot);
-                auto norm_rope = [&](float* data, const WeightRef* norm, int rows, int cols, const int32_t* pos) {
-                    if (fuse_nr && native_norm_rope_usable(cols, (int) s.n_rot)) {
+                auto norm_rope_s = [&](float* data, const WeightRef* norm, int rows, int cols, const int32_t* pos, cudaStream_t ns) {
+                    const bool can_fuse = (cols == (int) HD) ? fuse_nr_hd
+                                        : (cols == (int) ID) ? fuse_nr_id
+                                        : (fuse_nr_hd && native_norm_rope_usable(cols, (int) s.n_rot));
+                    if (can_fuse) {
                         native_qsa_rms_norm_rope(data, cols, (const float*) norm->data, data, rows, cols, (int) s.n_rot, EPS,
-                                                 rscale, pos, cs);
+                                                 rscale, pos, ns);
                         return;
                     }
-                    norm_rope_on(data, norm, rows, cols, pos, cs);
+                    norm_rope_on(data, norm, rows, cols, pos, ns);
+                };
+                auto norm_rope = [&](float* data, const WeightRef* norm, int rows, int cols, const int32_t* pos) {
+                    norm_rope_s(data, norm, rows, cols, pos, cs);
                 };
                 float* idx_raw = idx_raw_L_ + (size_t) qi * MT * ID;
                 // the per-token GEMVs / norms / RoPEs / copies of this layer as one launch over the
@@ -59,6 +63,32 @@
                 // the first verify graph launch with --kv q4_0 + KV streaming + MTP; whether the graph size is the cause is
                 // not confirmed)
                 const bool qb = dec_batch && n > 1 && nat_qsa && nat_rope && (!st.kv_q4 || qb_q4);
+                // The main, side-projection and parallel query streams must use
+                // the same Q|gate layout and norm/RoPE dispatch. Only the caller
+                // owns projection scheduling and stream joins.
+                auto prepare_queries = [&](cudaStream_t ns) -> bool {
+                    const int group = qb ? n : 1;
+                    for (int t = tb; t < te; t += group) {
+                        float* qc = qcur_ + t * NH * HD;
+                        const float* qg = qfull_ + t * NH * 2 * HD;
+                        const int rows = (int) (group * NH);
+                        if (fuse_nr_hd) {
+                            native_qsa_rms_norm_rope(qg, (int) (2 * HD), (const float*) wqn->data, qc,
+                                                     rows, (int) HD, (int) s.n_rot, EPS, rscale, pos_ + t * NH, ns);
+                        } else {
+                            if (qb) {
+                                copy_rows_strided(qc, qg, rows, HD, 2 * HD, ns);
+                            } else if (cudaMemcpy2DAsync(qc, HD * sizeof(float), qg, 2 * HD * sizeof(float),
+                                                         HD * sizeof(float), rows, cudaMemcpyDeviceToDevice, ns) != cudaSuccess) {
+                                err = "verify: the q/gate split failed";
+                                return false;
+                            }
+                            norm_rope_on(qc, wqn, rows, (int) HD, pos_ + t * NH, ns);
+                        }
+                        if (st.kv_rot) fwht256_inplace_cuda(qc, rows, ns);
+                    }
+                    return true;
+                };
                 if (!q8_attn) quant_in(xm, (int) N);
                 // STRATA_DF_BRANCH: the query side (q and its norm/RoPE/rotation on side 0, the indexer query on side 1)
                 // beside the K/V side; the indexer query joins before the block scores, the query before attention
@@ -67,14 +97,11 @@
                     if (!fork(0)) return false;
                     native_mmvq(wq->native_type, wq->native_data, xq_, qfull_ + tb * NH * 2 * HD, (int) N,
                                 (int) (NH * 2 * HD), n, df_side_[0]);
-                    copy_rows_strided(qcur_ + tb * NH * HD, qfull_ + tb * NH * 2 * HD, (int64_t) n * NH, HD, 2 * HD,
-                                      df_side_[0]);
-                    norm_rope_on(qcur_ + tb * NH * HD, wqn, (int) (n * NH), (int) HD, pos_ + tb * NH, df_side_[0]);
-                    if (st.kv_rot) fwht256_inplace_cuda(qcur_ + tb * NH * HD, (int64_t) n * NH, df_side_[0]);   // <Hq, Hk> = <q, k>
+                    if (!prepare_queries(df_side_[0])) return false;
                     if (!fork(1)) return false;
                     bf16_gemv_fp32_mmvf_multi(mixed_ + tb * N, N, (const uint16_t*) wiq->data, qidx_ + tb * IQ * ID,
                                               IQ * ID, N, IQ * ID, n, df_side_[1]);
-                    norm_rope_on(qidx_ + tb * IQ * ID, wiqn, (int) (n * IQ), (int) ID, pos_i + tb * IQ, df_side_[1]);
+                    norm_rope_s(qidx_ + tb * IQ * ID, wiqn, (int) (n * IQ), (int) ID, pos_i + tb * IQ, df_side_[1]);
                 }
                 // STRATA_SIDE_MIXER=1 / =2 (fork Eddoursul 34a35db + b063c13): the indexer's key projection,
                 // the tail's snapshot, its keys appended, its query projection, norm and RoPE, the block scores and the
@@ -82,27 +109,20 @@
                 // attention's projections; =2 also the queries' chain on a second branch.  Each step below is
                 // the in-line code with its stream as a parameter; with the switch off they run on cs in the same order
                 // as before (STRATA_DF_BRANCH, the same idea for fewer of these steps, is off whenever this is on).
-                auto norm_rope_s = [&](float* data, const WeightRef* norm, int rows, int cols, const int32_t* pos, cudaStream_t ns) {
-                    if (fuse_nr && native_norm_rope_usable(cols, (int) s.n_rot)) {
-                        native_qsa_rms_norm_rope(data, cols, (const float*) norm->data, data, rows, cols, (int) s.n_rot, EPS,
-                                                 rscale, pos, ns);
-                        return;
-                    }
-                    norm_rope_on(data, norm, rows, cols, pos, ns);
-                };
+                // norm_rope_s is defined above using window-hoisted fuse_nr_hd / fuse_nr_id.
                 auto idx_key = [&](cudaStream_t ns) {
                     if (qb) bf16_gemv_fp32_mmvf_multi(mixed_ + tb * N, N, (const uint16_t*) wik->data, idx_raw + tb * ID, ID, N, ID, n, ns);
                     else for (int t = tb; t < te; ++t)
                         bf16_gemv_fp32_mmvf(mixed_ + t * N, (const uint16_t*) wik->data, idx_raw + t * ID, (int) N, (int) ID, ns);
                 };
                 auto idx_snap = [&](cudaStream_t ns) {
-                    if (batch_rec_) {   // snapshot each slot's indexer tail before its first proposed row
-                        for (int t = tb; t < te && !keep_rows; ++t)
-                            if (t == tb || brow_[t] != brow_[t - 1])
-                                copy_from_mapped(tail_snap_b_ + ((size_t) brow_[t] * nQall + qi) * TS,
-                                                 slot_ss(t).qsa_states[qi].idx_tail, TS, ns);
-                    } else
-                    if (grp == 0) copy_from_mapped(tail_snap_ + (size_t) qi * TS, st.idx_tail, TS, ns);
+                    if (batch_rec_) {
+                        if (!keep_rows)
+                            copy_tail_snapshots(brow_, tb, te, nQall, qi, TS, tail_snap_b_,
+                                                [&](int t) { return slot_ss(t).qsa_states[qi].idx_tail; }, ns);
+                    } else if (grp == 0) {
+                        copy_from_mapped(tail_snap_ + (size_t) qi * TS, st.idx_tail, TS, ns);
+                    }
                 };
                 auto idx_append = [&](cudaStream_t ns) {
                     if (dec_batch && !g_no_batch_kv && !batch_rec_) {
@@ -141,13 +161,16 @@
                 };
                 // Precompute batch QSA slot groups & mode flags so selection, resolve, and attention can be batched
                 // across distinct slots (even with kv_mode==1 streamed KV).
-                bool stream_opt_ok = batch_rec_ && batch_qsa_stream_opt_on() && te > tb;
-                strata::kernels::QsaScoreGroups sg{};
-                strata::kernels::KvResolveGroups rg{};
+                bool stream_opt_ok = batch_qsa_stream_opt && te > tb;
+                strata::kernels::QsaScoreGroups sg;
+                strata::kernels::KvResolveGroups rg;
+                sg.ng = 0;
+                rg.ng = 0;
                 if (stream_opt_ok) {
                     for (int t = tb; t < te && stream_opt_ok;) {
                         const int first = t;
                         while (t < te && brow_[t] == brow_[first]) ++t;
+                        if (t < te) vr_prefetch_r(slots_[(size_t) brow_[t]]);
                         const int ntok = t - first;
                         const QsaState& sx = slot_ss(first).qsa_states[qi];
                         if (sg.ng >= strata::kernels::kScoreMaxGroups || ntok > 8 || !sx.idx_pooled || !sx.idx_dead) {
@@ -190,14 +213,23 @@
                     }
                 }
                 bool streamed = false;   // a streamed KV cache keeps the per-row resolve-then-attend order
-                if (batch_rec_ && g_qsa_slots && !stream_opt_ok)
-                    for (int t = tb; t < te; ++t) streamed = streamed || slot_ss(t).qsa_states[qi].kv_mode == 1;
                 // STRATA_BATCH_ATTN_ROWS=1: the window's rows in ONE launch per step - scores with each row's
                 // own indexer keys, the top-k over all rows (row-independent), attention with each row's own pools -
                 // instead of 3-4 one-row launches per row; the same per-row arithmetic.  Not with KV streaming
                 // (qsa_kv_resolve has work per slot then).
                 bool rows_ok = batch_rec_ && !stream_opt_ok && g_batch_attn_rows && te > tb && te - tb <= strata::kernels::kAttnRowsMax;
-                for (int t = tb; rows_ok && t < te; ++t) rows_ok = slot_ss(t).qsa_states[qi].kv_mode != 1;
+                if (batch_rec_ && !stream_opt_ok && (g_qsa_slots || rows_ok)) {
+                    bool any_streamed = false;
+                    for (int t = tb; t < te; ++t) {
+                        if (t + 1 < te) vr_prefetch_r(slots_[(size_t) brow_[t + 1]]);
+                        if (slot_ss(t).qsa_states[qi].kv_mode == 1) {
+                            any_streamed = true;
+                            break;
+                        }
+                    }
+                    streamed = g_qsa_slots && any_streamed;
+                    if (any_streamed) rows_ok = false;
+                }
                 auto idx_select = [&](cudaStream_t ns) {
                     if (batch_rec_) {
                         const int n_rows = te - tb;
@@ -290,34 +322,7 @@
                                                                    qfull_ + tb * NH * 2 * HD, (int) N, (int) (NH * 2 * HD), n, ns);
                     else native_mmvq(wq->native_type, wq->native_data, xq_, qfull_ + tb * NH * 2 * HD, (int) N,
                                      (int) (NH * 2 * HD), n, ns);
-                    if (qb) {
-                        if (fuse_nr) {   // the q/gate split reads q straight out of the q|gate rows (stride 2 * HD)
-                            native_qsa_rms_norm_rope(qfull_ + tb * NH * 2 * HD, (int) (2 * HD), (const float*) wqn->data,
-                                                     qcur_ + tb * NH * HD, (int) (n * NH), (int) HD, (int) s.n_rot, EPS,
-                                                     rscale, pos_ + tb * NH, ns);
-                        } else {
-                            copy_rows_strided(qcur_ + tb * NH * HD, qfull_ + tb * NH * 2 * HD, (int64_t) n * NH, HD, 2 * HD, ns);
-                            norm_rope_s(qcur_ + tb * NH * HD, wqn, (int) (n * NH), (int) HD, pos_ + tb * NH, ns);
-                        }
-                        if (st.kv_rot) fwht256_inplace_cuda(qcur_ + tb * NH * HD, (int64_t) n * NH, ns);   // <Hq, Hk> = <q, k>
-                    } else {
-                        for (int t = tb; t < te; ++t) {
-                            float* qc = qcur_ + t * NH * HD;
-                            if (fuse_nr) {
-                                native_qsa_rms_norm_rope(qfull_ + t * NH * 2 * HD, (int) (2 * HD), (const float*) wqn->data, qc,
-                                                         (int) NH, (int) HD, (int) s.n_rot, EPS, rscale, pos_ + t * NH, ns);
-                            } else {
-                                if (cudaMemcpy2DAsync(qc, (size_t) HD * 4, qfull_ + t * NH * 2 * HD, (size_t) HD * 2 * 4,
-                                                      (size_t) HD * 4, (size_t) NH, cudaMemcpyDeviceToDevice, ns) != cudaSuccess) {
-                                    err = "verify: the q/gate split failed";
-                                    return false;
-                                }
-                                norm_rope_s(qc, wqn, (int) NH, (int) HD, pos_ + t * NH, ns);
-                            }
-                            if (st.kv_rot) fwht256_inplace_cuda(qc, NH, ns);   // <Hq, Hk> = <q, k>
-                        }
-                    }
-                    return true;
+                    return prepare_queries(ns);
                 };
                 if (sidem) {
                     if (!branch(mfork_, cs, side_, "fork")) return false;
@@ -611,16 +616,22 @@
                 }
                 stamp(l, 13, grp);
                 if (st.kv_rot || st.kv_hybrid) fwht256_inplace_cuda(attn_ + tb * NH * HD, (int64_t) n * NH, cs);   // back: H^-1 = H
-                if (qb) native_qsa_gate_apply(attn_ + tb * NH * HD, qfull_ + tb * NH * 2 * HD, attn32_ + tb * NH * HD,
-                                              (int) (n * NH), (int) HD, cs);
-                else
-                for (int t = tb; t < te; ++t) {
-                    if (nat_qsa)
-                        native_qsa_gate_apply(attn_ + t * NH * HD, qfull_ + t * NH * 2 * HD, attn32_ + t * NH * HD,
-                                              (int) NH, (int) HD, cs);
+                if (nat_qsa && try_qsa_gate_q8_1(attn_ + tb * NH * HD, qfull_ + tb * NH * 2 * HD,
+                                                  attn32_ + tb * NH * HD, group_q8, (int) NH, (int) HD, n, cs)) {
+                    il_ready = false;
+                    stamp(l, 14, grp);
+                } else {
+                    if (qb) native_qsa_gate_apply(attn_ + tb * NH * HD, qfull_ + tb * NH * 2 * HD, attn32_ + tb * NH * HD,
+                                                  (int) (n * NH), (int) HD, cs);
                     else
-                        qsa_gate_apply_f32(attn_ + t * NH * HD, qfull_ + t * NH * 2 * HD, s, attn32_ + t * NH * HD, cs);
+                    for (int t = tb; t < te; ++t) {
+                        if (nat_qsa)
+                            native_qsa_gate_apply(attn_ + t * NH * HD, qfull_ + t * NH * 2 * HD, attn32_ + t * NH * HD,
+                                                  (int) NH, (int) HD, cs);
+                        else
+                            qsa_gate_apply_f32(attn_ + t * NH * HD, qfull_ + t * NH * 2 * HD, s, attn32_ + t * NH * HD, cs);
+                    }
+                    stamp(l, 14, grp);
+                    quant_in(attn32_ + tb * NH * HD, (int) (NH * HD));
                 }
-                stamp(l, 14, grp);
-                quant_in(attn32_ + tb * NH * HD, (int) (NH * HD));
                 mm(wo, bo_ + tb * N, (int) (NH * HD), (int) N);

@@ -8,6 +8,8 @@ import { join, resolve } from 'node:path';
 import { build, transform } from 'esbuild';
 import { ChildProjector } from '../server/agent/children.mjs';
 import { createAgentBridge } from '../server/agent/agent-bridge.mjs';
+import { createBridgeControls } from '../server/agent/agent-bridge-controls.mjs';
+import { createRuntimeManager } from '../server/agent/agent-bridge-runtime.mjs';
 
 const root = resolve(import.meta.dirname, '..');
 const src = name => readFileSync(new URL(`../src/${name}`, import.meta.url), 'utf8').replace(/\r\n/g, '\n');
@@ -180,9 +182,14 @@ test('#6516 idle-parent follow-up tracks helper replies and supports per-helper 
         if (method === 'subagents/interruptByParent') return { ok: true };
         return {};
       },
-      follow: (sessionId, onItem) => {
-        followListeners.set(sessionId, onItem);
-        return { close: () => followListeners.delete(sessionId) };
+      openStream: (method, { request }, { onItem }) => {
+        assert.equal(method, 'session/follow');
+        assert.deepEqual(request, {
+          address: { kind: 'subagent', parentSessionId: 'parent-sess-1', childSessionId: 'child-9', mode: 'continuable' },
+          assistantStream: true,
+        });
+        followListeners.set(request.address.childSessionId, onItem);
+        return { close: () => followListeners.delete(request.address.childSessionId) };
       },
     },
   };
@@ -194,16 +201,12 @@ test('#6516 idle-parent follow-up tracks helper replies and supports per-helper 
     env: process.env,
     startRuntimeImpl: async () => fakeRuntime,
   });
-  // Seed a persisted parent session and live runtime (parent chat is idle: no active turn).
+  // Persisted parent session, but no active turn.
   const dbg = bridge._debug();
   dbg.sessionMap['chat-idle'] = { sessionId: 'parent-sess-1', cwd: dir };
-  // Inject runtime via a minimal helper check using startRuntimeImpl path or direct state check:
-  // Verify through real bridge messageHelper + stopHelper when rt is active:
   const bridgeSrc = readFileSync(new URL('../server/agent/agent-bridge.mjs', import.meta.url), 'utf8');
-  assert.match(bridgeSrc, /function watchIdleHelper\(c, runtime, parentSessionId, helperId\)/);
-  assert.match(bridgeSrc, /runtime\.gw\.openStream\('session\/follow'/);
-  assert.match(bridgeSrc, /await interruptChild\(rt, idle\.parentSessionId, id\)/);
-  assert.match(bridgeSrc, /subagents\/interruptByParent/);
+  assert.match(bridgeSrc, /const runtimeMgr = createRuntimeManager\(\{/);
+  assert.match(bridgeSrc, /const controlsApi = createBridgeControls\(\{[^}]*\binterruptChild\b/);
   const rowSrc = readFileSync(new URL('../src/components/SubagentRow.tsx', import.meta.url), 'utf8');
   assert.match(rowSrc, /<p>\{tr\(a\.description\)\}<\/p>/);
   // Also verify helper-idle when no runtime is alive (parent idle & Harness stopped) gives actionable explanation
@@ -212,4 +215,25 @@ test('#6516 idle-parent follow-up tracks helper replies and supports per-helper 
     e => e.code === 'helper-idle' && /Send a message in the chat first/.test(e.message),
   );
   assert.equal(rpcs.length, 0);
+
+  // Exercise the same control and interrupt implementations with a running, instrumented gateway.
+  const idle = { last: { agents: [{ id: 'child-9', name: 'Reviewer' }] } };
+  const chats = new Map([['chat-idle', idle]]);
+  const { interruptChild } = createRuntimeManager({ root: dir, env: {}, chats, idleMs: 0 });
+  const controls = createBridgeControls({
+    allowWork: () => {}, getRt: () => fakeRuntime, sessionMap: dbg.sessionMap,
+    chat: id => chats.get(id), chats, interruptChild, scheduleIdleReap: () => {}, log: () => {},
+  });
+  const target = { chatId: 'chat-idle', helperId: 'child-9' };
+  const receipt = await controls.messageHelper({ ...target, text: 'Follow up' });
+  assert.equal(receipt.messageId, 'msg-idle-1');
+  const follow = followListeners.get(target.helperId);
+  follow(ev('turn/start', {}));
+  follow(say('Checking the tests.'));
+  assert.equal(idle.last.agents[0].replies.at(-1).text, 'Checking the tests.');
+  assert.deepEqual(await controls.stopHelper(target), { ok: true });
+  assert.deepEqual(rpcs.map(r => r.method), ['subagents/prompt', 'subagents/interruptByParent']);
+  assert.deepEqual(rpcs[1].params, { childSessionId: 'child-9', parentSessionId: 'parent-sess-1', mode: 'continuable' });
+  assert.equal(followListeners.size, 0, 'the helper stream was closed');
+  await assert.rejects(() => controls.stopHelper(target), { code: 'helper-gone' });
 });

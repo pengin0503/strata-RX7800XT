@@ -1,5 +1,6 @@
 import { tr } from '../lib/i18n';
 import { useImeKeys } from '../lib/ime-keys';
+import { currentSizes } from '../lib/default-sizes';
 /** Settings panels share the existing preference controls. */
 import { useRef, useState, type ReactNode } from 'react';
 import { Btn, Field, Icon, Select, type IconName } from '../components/ui';
@@ -34,8 +35,7 @@ export function SettingsScreen() {
     const active = prefs.settingsSection === 'Engine' ? 'About' : prefs.settingsSection;
     const scrollRef = useRef<HTMLDivElement>(null);
     const [search, setSearch] = useState('');
-    const contentFontSize = Number.isFinite(prefs.contentFontSize) ? Math.max(CONTENT_FONT_RANGE.min, Math.min(CONTENT_FONT_RANGE.max, prefs.contentFontSize)) : CONTENT_FONT_RANGE.min;
-    const uiScale = Number.isFinite(prefs.uiScale) && prefs.uiScale > 0 ? prefs.uiScale : 1;
+    const { contentFontSize, uiScale } = currentSizes(prefs.contentFontSize, prefs.uiScale, CONTENT_FONT_RANGE.min, CONTENT_FONT_RANGE.max);
     const fields: {
         section: string;
         label: string;

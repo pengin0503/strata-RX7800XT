@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync as read } from 'node:fs';
-import { DEFAULT_CONTENT_FS, DEFAULT_UI_SCALE, SIZE_DEFAULTS_VERSION, savedSizes } from '../src/lib/default-sizes.ts';
+import { DEFAULT_CONTENT_FS, DEFAULT_UI_SCALE, SIZE_DEFAULTS_VERSION, currentSizes, savedSizes } from '../src/lib/default-sizes.ts';
 
 const src = name => read(new URL(`../${name}`, import.meta.url), 'utf8');
 const MIN = 10, MAX = 22;
@@ -44,6 +44,18 @@ test('code keeps its 12 px floor, so at the default it is the size of the prose 
 
 test('the Settings controls show the stored values as they are, with no second default of their own', () => {
   const settings = src('src/screens/Settings.tsx');
-  assert.match(settings, /value=\{prefs\.contentFontSize\}/);
-  assert.match(settings, /value=\{String\(prefs\.uiScale\)\}/);
+  assert.match(settings, /const \{ contentFontSize, uiScale \} = currentSizes\(prefs\.contentFontSize, prefs\.uiScale, CONTENT_FONT_RANGE\.min, CONTENT_FONT_RANGE\.max\);/);
+  assert.match(settings, /value=\{contentFontSize\}/);
+  assert.match(settings, /value=\{String\(uiScale\)\}/);
+  for (const [fs, scale] of [[14, 1], [12, 0.9], [10, 2], [22, 1.75], [18, 1.25]]) {
+    assert.deepEqual(currentSizes(fs, scale, MIN, MAX), { contentFontSize: fs, uiScale: scale }, 'the old defaults can be picked deliberately');
+  }
+});
+
+test('invalid live size preferences use the app defaults, not a second 10px / 100% fallback', () => {
+  for (const [fs, scale] of [[NaN, Infinity], [undefined, null], [0, -1], [-3, 7]]) {
+    assert.deepEqual(currentSizes(fs, scale, MIN, MAX), { contentFontSize: DEFAULT_CONTENT_FS, uiScale: DEFAULT_UI_SCALE });
+  }
+  assert.deepEqual(currentSizes(100, 1.1, MIN, MAX), { contentFontSize: MAX, uiScale: 1.1 });
+  assert.deepEqual(currentSizes(5, NaN, MIN, MAX), { contentFontSize: MIN, uiScale: DEFAULT_UI_SCALE });
 });

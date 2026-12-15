@@ -149,14 +149,17 @@ describe('PR19 Lane 08: Strata Desktop Live RLHF Wiring, WDDM VRAM Supervisor & 
     assert.equal(RX7800XT_SAFE_HIP_CAP_MIB, 14848);
     assert.equal(RX7800XT_WDDM_BUDGET_MIB, 15408);
 
-    const headroom = computeVramHeadroom({ dedicatedMiB: 10000, sharedMiB: 64 });
-    assert.equal(headroom.safeCapMiB, 14848);
-    assert.equal(headroom.headroomMiB, 4848);
-    assert.equal(headroom.withinSafeCap, true);
-
-    const overCap = computeVramHeadroom({ dedicatedMiB: 15000, sharedMiB: 32 });
-    assert.equal(overCap.headroomMiB, 0);
-    assert.equal(overCap.withinSafeCap, false);
+    for (const [dedicatedMiB, sharedMiB, headroomMiB, withinSafeCap] of [
+      [10000, 64, 4848, true],
+      [14200, 0, 648, true],
+      [14848, 0, 0, true],
+      [15000, 32, 0, false],
+    ]) {
+      const actual = computeVramHeadroom({ dedicatedMiB, sharedMiB });
+      assert.equal(actual.safeCapMiB, 14848);
+      assert.equal(actual.headroomMiB, headroomMiB, String(dedicatedMiB));
+      assert.equal(actual.withinSafeCap, withinSafeCap, String(dedicatedMiB));
+    }
 
     // Default OFF mode has zero child helpers and still exposes safe cap headroom
     const offSup = createWddmVramSupervisor({ env: {} });

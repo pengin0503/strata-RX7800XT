@@ -112,6 +112,18 @@ class SpawnEnvironments(unittest.TestCase):
             with mock.patch.object(engine_component, "package_lib_dirs", return_value=[]):
                 self.assertEqual(tuning.engine_env(Path(d) / "strata")[NO_BACKTRACE], "1")
 
+    def test_dynamic_vision_cpu_sidecar(self):
+        from serve.vision_dynamic_policy import DynamicVisionController
+        with tempfile.TemporaryDirectory() as d:
+            for settings, expected in (({}, "1"), ({DEVELOPER_SWITCH: "1"}, None)):
+                with self.subTest(settings=settings):
+                    popen = mock.Mock(side_effect=OSError("do not launch in this test"))
+                    c = DynamicVisionController({"fallback": {"exe": "test-sidecar"}}, env=settings,
+                                                work_dir=Path(d), popen_fn=popen)
+                    with self.assertRaisesRegex(OSError, "do not launch"):
+                        c._start_cpu_sidecar()
+                    self.assertEqual(popen.call_args.kwargs["env"].get(NO_BACKTRACE), expected)
+
     def test_the_tuning_workers(self):
         from serve import lifeline
         from strata_control import tune_api, tune_engine
@@ -163,15 +175,17 @@ class EntryPointsSetItForEveryChild(unittest.TestCase):
 STRATA_PROGRAMS = {
     "serve/server.py": 6,              # the engine, the picture reader (env from child_env / vision_env), the strata-device probe, before_load commands, --export-tokenizer (quiet_crash_env)
     "serve/server_parts/engines.py": 2,   # (moved out of serve/server.py unchanged, file split)
+    "serve/line_process.py": 2,       # two branches of the same spawn wrapper; caller provides env
+    "serve/vision_dynamic_policy.py": 1,  # CPU vision sidecar (quiet_crash_env)
     "serve/images.py": 1,              # sd-cli (image_env)
     "serve/lifeline.py": 4,            # the wrapper every child goes through (ps, a watcher); no program of ours of its own
     "serve/winjob.py": 2,              # lifeline.popen's Windows start inside the job (suspended, then resumed) + the plain Popen off Windows: the caller's env as given
-    "strata_control/inkling_probe.py": 1,   # the launch-time drafting probe: the engine (quiet_crash_env on its environment)
+    "strata_control/inkling_probe.py": 2,   # the engine (quiet_crash_env) + Windows taskkill
     "strata_control/strata_manifest.py": 1,  # `strata-inkling|strata-hy4 --info FILE` for a .strata whose manifest Python cannot unpack (quiet_crash_env on its environment, short timeout)
     "strata_control/runtime.py": 4,    # the runtime host (inherits) and the server (quiet_crash_env on its environment); taskkill
-    "strata_control/tune_api.py": 1,   # tuning worker (wrapped)
-    "strata_control/tune_engine.py": 2,  # tuning engine (wrapped) + ps
-    "strata_control/tune_session.py": 1,  # tuning worker (quiet_crash_env)
+    "strata_control/tune_api.py": 2,   # tuning worker (wrapped) + Windows taskkill
+    "strata_control/tune_engine.py": 3,  # tuning engine (wrapped), ps and Windows taskkill
+    "strata_control/tune_session.py": 2,  # tuning worker (quiet_crash_env) + Windows taskkill
     "strata_control/tuning.py": 2,     # engine --help and the bare-flag probe of an undocumented flag (#4652), both engine_env
     "strata_control/shape_engine.py": 2,  # engine --version / --geometry (inherit)
     "serve/hy4_kind.py": 1,            # `strata-hy4 --info <model>` before a Hy4-Flash start (what the engine can do: drafter, images); env through quiet_crash_env
@@ -183,12 +197,16 @@ STRATA_PROGRAMS = {
     "strata_cli/topo_cmd.py": 1,          # `strata topo`: the engine package's strata-topo probe (quiet_crash_env on its environment)
     "strata_cli/launch/runner.py": 2,     # setup.py and the other children (_env)
     "strata_cli/launch/params.py": 2,     # engine --help (inherits)
-    "strata_cli/cli.py": 2,               # setup.py, the revise command
+    "strata_cli/cli.py": 3,               # setup.py, the revise command and Windows taskkill
     "setup.py": 21,                       # builds, engine probes, the helpers it runs (main sets it); the update's git calls (P6: symbolic-ref) and the
                                           # re-run of the pulled setup.py (it inherits main's environment, Q6); vm_stat on macOS (free RAM for the
                                           # Inkling planner, #6662: read-only, nothing of ours)
 }
 OTHER_PROGRAMS = {
+    "serve/documents.py": 2,             # system pdftotext / pdftoppm
+    "serve/private_dir.py": 1,           # Windows icacls
+    "serve/telemetry_apple.py": 1,       # system GPU telemetry probe
+    "serve/vram_ledger.py": 1,           # Windows icacls
     "serve/oomd_pacer.py": 1,            # systemctl (read-only: is systemd-oomd active, its limit)
     "serve/mcp.py": 2,                 # the person's MCP servers and taskkill
     "serve/telemetry.py": 3,           # sysctl, a Metal tool, PowerShell's Get-PnpDevice (the Windows AMD PCIe link, #4884)
@@ -203,7 +221,7 @@ OTHER_PROGRAMS = {
     "strata_control/time_skip.py": 3,          # the person's check commands
     "strata_control/tune_machine.py": 3,       # sysctl, vm_stat, a probe
     "strata_cli/bench_facts.py": 1,            # a tool for the facts
-    "strata_cli/launch/access.py": 5,          # tunnel programs, powershell, ps
+    "strata_cli/launch/access.py": 6,          # tunnel programs, PowerShell, ps and Windows taskkill
 }
 
 _SUBPROCESS = {"Popen", "run", "call", "check_output", "check_call"}

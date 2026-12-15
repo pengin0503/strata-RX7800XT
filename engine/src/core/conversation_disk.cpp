@@ -422,20 +422,27 @@ public:
     bool read_exact(void* dst, size_t n, std::string& err) {
         auto* out = static_cast<uint8_t*>(dst);
         size_t need = n;
+        if (pos_ < len_ && need > 0) {
+            const size_t take = (std::min)(need, len_ - pos_);
+            std::memcpy(out, buf_.data() + pos_, take);
+            pos_ += take;
+            out += take;
+            need -= take;
+        }
+        if (need >= buf_.size() && need > 0) {
+            return read_direct(out, need, err);
+        }
         while (need > 0) {
-            if (pos_ < len_) {
-                const size_t take = (std::min)(need, len_ - pos_);
-                std::memcpy(out, buf_.data() + pos_, take);
-                pos_ += take;
-                out += take;
-                need -= take;
-                continue;
-            }
             if (!refill(err)) return false;
             if (len_ == 0) {
                 err = "unexpected EOF";
                 return false;
             }
+            const size_t take = (std::min)(need, len_ - pos_);
+            std::memcpy(out, buf_.data() + pos_, take);
+            pos_ += take;
+            out += take;
+            need -= take;
         }
         return true;
     }
@@ -451,6 +458,47 @@ public:
     bool used_direct() const noexcept { return false; }
 
 private:
+    bool read_direct(uint8_t* dst, size_t need, std::string& err) {
+#if !defined(_WIN32)
+        if (fd_ < 0) {
+            err = "reader is not open";
+            return false;
+        }
+        while (need > 0) {
+            const ssize_t r = ::read(fd_, dst, need);
+            if (r < 0) {
+                if (errno == EINTR) continue;
+                err = "read failed: " + std::string(std::strerror(errno));
+                return false;
+            }
+            if (r == 0) {
+                eof_ = true;
+                err = "unexpected EOF";
+                return false;
+            }
+            dst += static_cast<size_t>(r);
+            need -= static_cast<size_t>(r);
+        }
+        return true;
+#else
+        if (fp_ == nullptr) {
+            err = "reader is not open";
+            return false;
+        }
+        const size_t got = std::fread(dst, 1, need, fp_);
+        if (got < need) {
+            if (std::ferror(fp_)) {
+                err = "read failed";
+                return false;
+            }
+            eof_ = true;
+            err = "unexpected EOF";
+            return false;
+        }
+        return true;
+#endif
+    }
+
     bool refill(std::string& err) {
         pos_ = 0;
         len_ = 0;
@@ -660,13 +708,27 @@ template<class T> void put(std::vector<uint8_t>& out, const T& v) {
 
 std::vector<uint8_t> encode(const Header& h, uint32_t version) {
     std::vector<uint8_t> out;
+    const size_t exact_bytes =
+        sizeof(uint32_t) + h.fingerprint.size() +
+        sizeof(uint8_t) +
+        (version == kVersionLoop ? sizeof(uint64_t) : 0) +
+        h.geometry.size() * sizeof(int64_t) +
+        sizeof(uint64_t) + h.ids.size() * sizeof(int32_t) +
+        sizeof(uint64_t) + h.imgs.size() * (sizeof(int64_t) + sizeof(uint64_t)) +
+        sizeof(uint64_t) + h.checkpoints.size() * (3 * sizeof(uint64_t)) +
+        sizeof(uint64_t) + sizeof(uint64_t);
+    out.reserve(exact_bytes);
     put(out, static_cast<uint32_t>(h.fingerprint.size()));
     out.insert(out.end(), h.fingerprint.begin(), h.fingerprint.end());
     put(out, static_cast<uint8_t>(h.cvec));
     if (version == kVersionLoop) put(out, h.loop_tag);
-    for (int64_t v : h.geometry) put(out, v);
+    const auto* gp = reinterpret_cast<const uint8_t*>(h.geometry.data());
+    out.insert(out.end(), gp, gp + h.geometry.size() * sizeof(int64_t));
     put(out, static_cast<uint64_t>(h.ids.size()));
-    for (int32_t v : h.ids) put(out, v);
+    if (!h.ids.empty()) {
+        const auto* ip = reinterpret_cast<const uint8_t*>(h.ids.data());
+        out.insert(out.end(), ip, ip + h.ids.size() * sizeof(int32_t));
+    }
     put(out, static_cast<uint64_t>(h.imgs.size()));
     for (const auto& k : h.imgs) { put(out, k.start); put(out, k.hash); }
     put(out, static_cast<uint64_t>(h.checkpoints.size()));
@@ -709,10 +771,10 @@ bool decode(const std::vector<uint8_t>& raw, uint32_t version, Header& h) {
     h.cvec = cvec != 0;
     h.loop_tag = 0;
     if (version == kVersionLoop && !r.get(h.loop_tag)) return false;
-    for (int64_t& v : h.geometry) if (!r.get(v)) return false;
+    if (!r.bytes(h.geometry.data(), h.geometry.size() * sizeof(int64_t))) return false;
     if (!r.get(n) || n > r.left() / sizeof(int32_t)) return false;
     h.ids.resize(static_cast<size_t>(n));
-    for (int32_t& v : h.ids) if (!r.get(v)) return false;
+    if (!h.ids.empty() && !r.bytes(h.ids.data(), h.ids.size() * sizeof(int32_t))) return false;
     if (!r.get(n) || n > r.left() / 16) return false;
     h.imgs.resize(static_cast<size_t>(n));
     for (auto& k : h.imgs) {
@@ -741,9 +803,11 @@ std::vector<size_t> kept_checkpoints(const std::vector<ConversationCheckpoint>& 
         if (all[i].ids.size() >= all[deepest].ids.size()) deepest = i;
         if (all[i].ids.size() < all[root].ids.size()) root = i;
     }
+    order.reserve(all.size());
     order.push_back(deepest);
     if (root != deepest) order.push_back(root);
     std::vector<size_t> rest;
+    if (all.size() > 2) rest.reserve(all.size() - 2);
     for (size_t i = 0; i < all.size(); ++i) if (i != deepest && i != root) rest.push_back(i);
     std::stable_sort(rest.begin(), rest.end(), [&](size_t a, size_t b) { return all[a].used > all[b].used; });
     order.insert(order.end(), rest.begin(), rest.end());
@@ -1012,6 +1076,10 @@ bool conversation_compress(const void* src, size_t n, int typesize, std::vector<
     if (!background) wide.emplace();
     thread_local Blosc2Context cctx[5];
     std::vector<uint8_t> packed;
+    if (n > 0) {
+        const size_t n_chunks = (n + kChunk - 1) / kChunk;
+        out.reserve((std::min)(n, kChunk) + n_chunks * sizeof(uint64_t));
+    }
     for (size_t at = 0; at < n; at += kChunk) {
         const size_t len = (std::min)(kChunk, n - at);
         const int k = compress_chunk(cctx[typesize], static_cast<const uint8_t*>(src) + at, len, typesize, packed,
@@ -1073,9 +1141,16 @@ std::string conversation_file_identity(const std::string& path) {
     }
     if (ec) return "?" + p.string();
     std::sort(files.begin(), files.end());
-    std::string out = p.string() + "/{";
-    for (const auto& f : files) out += f + ",";
-    return out + "}";
+    const std::string p_str = p.string();
+    size_t out_len = p_str.size() + 3;
+    for (const auto& f : files) out_len += f.size() + 1;
+    std::string out;
+    out.reserve(out_len);
+    out.append(p_str);
+    out.append("/{");
+    for (const auto& f : files) { out.append(f); out.push_back(','); }
+    out.push_back('}');
+    return out;
 }
 
 ConversationDisk::~ConversationDisk() { close(); }
@@ -1182,9 +1257,12 @@ bool ConversationDisk::open(ConversationDiskOptions options, std::string& error)
         options_ = std::move(options);
         enabled_.store(true, std::memory_order_release);
         expire_locked();
-        for (const Found& found : scan(options_.dir)) {
-            BufferedStreamReader reader;
-            std::string io_err;
+        const auto found_files = scan(options_.dir);
+        entries_.reserve(found_files.size());
+        BufferedStreamReader reader;
+        std::string io_err;
+        for (const Found& found : found_files) {
+            io_err.clear();
             if (!reader.open(found.path, io_err, /*header_only=*/true)) continue;
             Header h;
             const bool ok = read_header(reader, h);
@@ -1192,6 +1270,7 @@ bool ConversationDisk::open(ConversationDiskOptions options, std::string& error)
             if (!ok || h.fingerprint != options_.fingerprint) continue;
             Entry e;
             e.path = found.path;
+            e.checkpoints.reserve(h.checkpoints.size());
             for (const auto& c : h.checkpoints) e.checkpoints.push_back(prefix_of(h, c));
             e.live.ids = std::move(h.ids);
             e.live.imgs = std::move(h.imgs);
@@ -1224,8 +1303,10 @@ size_t conversation_folder_expire(const fs::path& dir, std::chrono::seconds max_
         ++n;
         return true;
     };
+    const auto scanned = scan(dir, true);
     std::vector<Found> kept;
-    for (const Found& f : scan(dir, true)) {
+    kept.reserve(scanned.size());
+    for (const Found& f : scanned) {
         if (max_age.count() > 0 && now - f.time > max_age && gone(f.path)) continue;
         kept.push_back(f);
         left += static_cast<size_t>(f.bytes);
@@ -1394,9 +1475,10 @@ bool ConversationDisk::load_path_unlocked(const fs::path& path, SavedConversatio
     SavedConversation out;
     out.geometry = h.geometry;
     out.cvec = h.cvec;
-    out.live.ids = h.ids;
-    out.live.imgs = h.imgs;
+    out.checkpoints.reserve(h.checkpoints.size());
     for (const auto& c : h.checkpoints) out.checkpoints.push_back(prefix_of(h, c));
+    out.live.ids = std::move(h.ids);
+    out.live.imgs = std::move(h.imgs);
     auto one = [&](ConversationCheckpoint& c) {
         return r.part(c.gdn) && r.part(c.ple) && r.part(c.tails) && r.part(c.dead) && r.part(c.block_pos);
     };
@@ -1713,6 +1795,7 @@ bool ConversationDisk::save_impl(const SavedConversation& image, bool background
         return false;
     }
     bool sized = count_state(image.live) && add(body, sizeof(uint64_t));
+    h.checkpoints.reserve(kept.size());
     for (size_t i : kept) {
         const auto& c = image.checkpoints[i];
         if (c.ids.empty() || c.ids.size() > h.ids.size() || !std::equal(c.ids.begin(), c.ids.end(), h.ids.begin())) {
@@ -1753,6 +1836,7 @@ bool ConversationDisk::save_impl(const SavedConversation& image, bool background
     if (!dw.open(path, error)) return false;
     const uint64_t length = header.size();
     std::vector<uint8_t> prefix_frame = build_prefix_frame(header, version);
+    std::vector<uint8_t>().swap(header);  // release header buffer before streaming body
 #ifdef STRATA_HAVE_BLOSC2
     std::optional<WideAffinity> wide;
     if (options_.compress && !background) wide.emplace();
@@ -1785,10 +1869,15 @@ bool ConversationDisk::save_impl(const SavedConversation& image, bool background
     bool ok = w.ok && end > 0;
     if (ok) {
         h.body_hash = w.hash.digest();
-        header = encode(h, version);
-        ok = header.size() == length;
+        constexpr size_t kFrameHeaderOff = 4 + 4 + 8;
+        ok = length >= sizeof(uint64_t) && prefix_frame.size() == kFrameHeaderOff + length + sizeof(uint64_t);
         if (ok) {
-            prefix_frame = build_prefix_frame(header, version);
+            std::memcpy(prefix_frame.data() + kFrameHeaderOff + length - sizeof(uint64_t), &h.body_hash,
+                        sizeof(uint64_t));
+            Hash hh;
+            hh.update(prefix_frame.data() + kFrameHeaderOff, static_cast<size_t>(length));
+            const uint64_t header_hash = hh.digest();
+            std::memcpy(prefix_frame.data() + kFrameHeaderOff + length, &header_hash, sizeof(uint64_t));
             ok = dw.finish_and_publish(error, prefix_frame.data(), prefix_frame.size());
         }
     }
@@ -1818,9 +1907,10 @@ bool ConversationDisk::save_impl(const SavedConversation& image, bool background
                    entries_.end());
     Entry e;
     e.path = path;
-    e.live.ids = h.ids;
-    e.live.imgs = h.imgs;
+    e.checkpoints.reserve(h.checkpoints.size());
     for (const auto& c : h.checkpoints) e.checkpoints.push_back(prefix_of(h, c));
+    e.live.ids = std::move(h.ids);
+    e.live.imgs = std::move(h.imgs);
     e.cvec = h.cvec;
     e.loop_tag = h.loop_tag;
     e.payload = payload;

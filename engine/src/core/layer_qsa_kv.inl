@@ -118,74 +118,8 @@ void kv_host_free(uint8_t* h, uint64_t bytes, bool via_register) {
 // ---- the elastic K/V (--kv-grow): one VMM range per state, each pool array at a chunk boundary in it
 bool g_kv_elastic = false;
 int64_t g_kv_elastic_init = 16384;
-struct ElasticPool {
-    strata::core::VmmRange range;
-    std::vector<uint64_t> off, per_slot;   // each array's offset in the range (whole chunks) and bytes per page slot
-    int64_t n_slots = 0, page_size = 0;
-};
+#include "layer_qsa_kv_grow.inl"
 std::vector<std::unique_ptr<ElasticPool>> g_pools;
-
-int64_t pool_chunks(const ElasticPool& p, size_t a, int64_t slots) {
-    const uint64_t G = strata::core::vmm_granularity();
-    if (G == 0 || slots <= 0 || a >= p.per_slot.size()) return 0;
-    return (int64_t) (((uint64_t) slots * p.per_slot[a] + G - 1) / G);
-}
-int64_t pool_slots(const ElasticPool& p, int64_t cells) {
-    if (p.page_size <= 0 || p.n_slots <= 0) return 0;
-    return std::min<int64_t>(p.n_slots, std::max<int64_t>((cells + p.page_size - 1) / p.page_size, 1));
-}
-/// Whole page slots every array of the pool has mapped.
-int64_t pool_slots_mapped(const ElasticPool& p) {
-    const uint64_t G = strata::core::vmm_granularity();
-    if (G == 0) return 0;
-    int64_t slots = p.n_slots;
-    for (size_t a = 0; a < p.off.size(); ++a) {
-        if (p.per_slot[a] == 0) return 0;
-        const int64_t c0 = (int64_t) (p.off[a] / G);
-        const int64_t end = a + 1 < p.off.size() ? (int64_t) (p.off[a + 1] / G) : p.range.chunks();
-        int64_t c = 0;
-        while (c0 + c < end && p.range.mapped(c0 + c)) ++c;
-        slots = std::min<int64_t>(slots, (int64_t) ((uint64_t) c * G / p.per_slot[a]));
-    }
-    return slots;
-}
-bool pool_grow(ElasticPool& p, int64_t cells, const std::function<strata::core::VmmChunk()>& take, cudaStream_t stream) {
-    const uint64_t G = strata::core::vmm_granularity();
-    if (G == 0) return false;
-    const int64_t slots = pool_slots(p, cells);
-    thread_local std::vector<int64_t> fresh;
-    for (size_t a = 0; a < p.off.size(); ++a) {
-        const int64_t c0 = (int64_t) (p.off[a] / G), c1 = c0 + pool_chunks(p, a, slots);
-        fresh.clear();
-        if (c1 > c0) fresh.reserve((size_t) (c1 - c0));
-        for (int64_t c = c0; c < c1; ++c)
-            if (!p.range.mapped(c)) fresh.push_back(c);
-        if (fresh.empty()) continue;
-        if (!p.range.map_range(c0, c1, take)) {
-            std::fprintf(stderr, "strata: the elastic K/V could not map %zu chunks (the driver has no VRAM left)\n",
-                         fresh.size());
-            return false;
-        }
-        // Coalesce contiguous freshly mapped chunks into single async hipMemsetAsync calls on `stream`.
-        size_t i = 0;
-        while (i < fresh.size()) {
-            const int64_t run_start = fresh[i];
-            int64_t run_end = run_start + 1;
-            ++i;
-            while (i < fresh.size() && fresh[i] == run_end) {
-                ++run_end;
-                ++i;
-            }
-            const size_t span_bytes = (size_t) ((uint64_t) (run_end - run_start) * G);
-            if (cudaMemsetAsync(p.range.base() + (uint64_t) run_start * G, 0, span_bytes, stream) != cudaSuccess) {
-                std::fprintf(stderr, "strata: the elastic K/V could not clear a chunk: %s\n",
-                             cudaGetErrorString(cudaGetLastError()));
-                return false;
-            }
-        }
-    }
-    return true;
-}
 }  // namespace
 
 void qsa_set_kv_elastic(bool enabled, int64_t init_cells) {
@@ -215,6 +149,9 @@ int64_t qsa_kv_elastic_need(int64_t cells) {
     return n;
 }
 bool qsa_kv_elastic_grow(int64_t cells, const std::function<strata::core::VmmChunk()>& take) {
+    if (g_pools.empty()) return true;
+    if (strata::core::vmm_granularity() == 0) return false;
+    if (qsa_kv_elastic_need(cells) == 0) return true;
     KvInitStream st_stream;
     for (auto& p : g_pools)
         if (!pool_grow(*p, cells, take, st_stream.s)) return false;
@@ -260,9 +197,9 @@ KvPlan kv_plan(const QsaShapes& s, int64_t max_cells, int64_t ring_cells) {
     p.pooled_rows = max_cells / s.idx_block + 2;
     if (g_kv_resident <= 0 || ring_cells < 0) return p;   // ring_cells < 0: always fully resident
     // A/B only: STRATA_KV_RING_OFF keeps the drafter fully resident, STRATA_KV_MAIN_OFF the main layers
-    const bool ring_off = std::getenv("STRATA_KV_RING_OFF") != nullptr;
-    const bool main_off = std::getenv("STRATA_KV_MAIN_OFF") != nullptr;
-    if (ring_cells > 0 ? ring_off : main_off) return p;
+    if (ring_cells > 0 ? (std::getenv("STRATA_KV_RING_OFF") != nullptr)
+                       : (std::getenv("STRATA_KV_MAIN_OFF") != nullptr))
+        return p;
     if (ring_cells > 0) {
         const int64_t r = (ring_cells + s.page_size - 1) / s.page_size;
         if (r < p.pages) { p.mode = 2; p.slots = r; p.pooled_rows = 2; }   // the drafter has no indexer
@@ -311,8 +248,7 @@ uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_ro
     n += (uint64_t) p.pooled_rows * s.idx_dim * 4;                             // pooled
     n += 16;                                                                   // block_pos
     if (with_rope) n += (uint64_t) max_cells * (s.n_rot / 2) * 4 * 2;          // cos + sin tables
-    n += strata::kernels::qsa_step_bytes() + 16;                               // counts and aligned attention status
-    n += (uint64_t) s.n_head * 4;                                              // pos_dev
+    n += strata::kernels::QsaTokenLayout(s.n_head).words * sizeof(int32_t) + 16; // token input + status
     return align_up16(n) + 256;
 }
 
@@ -342,7 +278,7 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     bool host_via_register = false;
     uint64_t host_bytes_added = 0;
     auto rollback_init = [&]() {
-        if (st.host_step != nullptr) { (void) cudaFreeHost(st.host_step); st.host_step = nullptr; }
+        st.host_step = nullptr;  // interior pointer into host_pos
         if (st.host_pos != nullptr) { (void) cudaFreeHost(st.host_pos); st.host_pos = nullptr; }
         if (st.host_cpu_base != nullptr) {
             kv_host_free(st.host_cpu_base, host_bytes_added, host_via_register);
@@ -353,6 +289,9 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
             st.host = strata::kernels::KvHostPools{};
         }
         if (elastic_pushed && !g_pools.empty()) {
+#if defined(STRATA_USE_HIP)
+            (void) init_stream.sync();  // a later host allocation can fail with pool fills still queued
+#endif
             g_pools.pop_back();
             st.kv_elastic = -1;
         }
@@ -442,20 +381,20 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
         st.cos_tab = c.take<float>((uint64_t) max_cells * (s.n_rot / 2));
         st.sin_tab = c.take<float>((uint64_t) max_cells * (s.n_rot / 2));
     }
-    st.step = c.take<int32_t>((uint64_t) strata::kernels::kStepCount);
+    const strata::kernels::QsaTokenLayout token(s.n_head);
+    st.pos_dev = c.take<int32_t>(token.words);
+    st.step = st.pos_dev + token.step_offset;
     st.attention_status = c.take<int32_t>(1);
-    st.pos_dev = c.take<int32_t>((uint64_t) s.n_head);
-    // the pinned staging the uploads copy FROM - see the note on `host_step` in the header
     st.host_step = nullptr;
     st.host_pos = nullptr;
-    if (strata::core::host_alloc_guarded((void**) &st.host_step, strata::kernels::qsa_step_bytes() + sizeof(int32_t),
-                      cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess ||
-        strata::core::host_alloc_guarded((void**) &st.host_pos, (size_t) s.n_head * 4, cudaHostAllocMapped | cudaHostAllocPortable) !=
-            cudaSuccess) {
+    if (strata::core::host_alloc_guarded((void**) &st.host_pos, (token.words + 1) * sizeof(int32_t),
+                                         cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
         rollback_init();
-        return 0;   // the caller sees a zero byte count; a half-built state is worse than none
+        return 0;
     }
-    st.host_step[strata::kernels::kStepCount] = 0;
+    // Initialize padding once. Replays update only the active fields.
+    std::memset(st.host_pos, 0, (token.words + 1) * sizeof(int32_t));
+    st.host_step = st.host_pos + token.step_offset;
     // KV streaming: the authoritative K/V of every cell, pinned and device-mapped, in the identity layout
     st.host = strata::kernels::KvHostPools{};
     st.host_cpu_base = nullptr;
@@ -508,30 +447,68 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
         }
     }
     // THE ROPE TABLE IS BUILT ON THE HOST IN FLOAT64 and uploaded once asynchronously on init_stream.
+    // Stage cos/sin and identity page_table in a single temporary pinned buffer (falling back to pageable vectors
+    // if the pin budget declines) so init_stream transfers run as true async SDMA copies.
+    const size_t rope_elems = share_rope == nullptr ? (size_t) max_cells * (size_t) (s.n_rot / 2) : 0u;
+    const size_t rope_bytes = rope_elems * sizeof(float);
+    const size_t tab_bytes = p.mode == 0 ? (size_t) pages * sizeof(int32_t) : 0u;
+    const size_t stage_bytes = align_up16(rope_bytes) + align_up16(rope_bytes) + tab_bytes;
+    void* pinned_stage = nullptr;
+    if (stage_bytes > 0u) {
+        if (strata::core::host_alloc_guarded(&pinned_stage, stage_bytes, cudaHostAllocPortable) != cudaSuccess) {
+            (void) cudaGetLastError();
+            pinned_stage = nullptr;
+        }
+    }
+    auto release_stage = [&]() {
+        if (pinned_stage != nullptr) {
+            (void) cudaFreeHost(pinned_stage);
+            pinned_stage = nullptr;
+        }
+    };
     std::vector<float> hc, hs;
     std::vector<int32_t> tab;
     if (share_rope == nullptr) {
-        hc.resize((size_t) max_cells * (s.n_rot / 2));
-        hs.resize((size_t) max_cells * (s.n_rot / 2));
-        strata::kernels::build_rope_table((int) s.n_rot, strata::kernels::rope_scaling(), (int) max_cells,
-                                          hc.data(), hs.data());
-        if (cudaMemcpyAsync(st.cos_tab, hc.data(), hc.size() * 4, cudaMemcpyHostToDevice, init_stream.s) != cudaSuccess ||
-            cudaMemcpyAsync(st.sin_tab, hs.data(), hs.size() * 4, cudaMemcpyHostToDevice, init_stream.s) != cudaSuccess) {
+        float* hc_ptr = nullptr;
+        float* hs_ptr = nullptr;
+        if (pinned_stage != nullptr) {
+            auto* sb = static_cast<uint8_t*>(pinned_stage);
+            hc_ptr = reinterpret_cast<float*>(sb);
+            hs_ptr = reinterpret_cast<float*>(sb + align_up16(rope_bytes));
+        } else {
+            hc.resize(rope_elems);
+            hs.resize(rope_elems);
+            hc_ptr = hc.data();
+            hs_ptr = hs.data();
+        }
+        const auto rscale = strata::kernels::rope_scaling();
+        strata::kernels::build_rope_table((int) s.n_rot, rscale, (int) max_cells, hc_ptr, hs_ptr);
+        if (cudaMemcpyAsync(st.cos_tab, hc_ptr, rope_bytes, cudaMemcpyHostToDevice, init_stream.s) != cudaSuccess ||
+            cudaMemcpyAsync(st.sin_tab, hs_ptr, rope_bytes, cudaMemcpyHostToDevice, init_stream.s) != cudaSuccess) {
             (void) init_stream.sync();
+            release_stage();
             rollback_init();
             return 0;
         }
         st.owns_rope = true;
         if (s.n_rot == 64)   // the native and prompt-path rope kernels read it (mrope.hpp, STRATA_ROPE_TABLE=1)
-            strata::kernels::rope_table_set(st.cos_tab, st.sin_tab, (int) max_cells, strata::kernels::rope_scaling());
+            strata::kernels::rope_table_set(st.cos_tab, st.sin_tab, (int) max_cells, rscale);
     }
     // the page table starts as the IDENTITY, which is the simplest legal mapping and what a caller that does
     // not page at all wants; a streamed state starts with nothing resident, a ring at `block % n_slots`.
     if (p.mode == 0) {
-        tab.resize((size_t) pages);
-        for (int64_t i = 0; i < pages; ++i) tab[(size_t) i] = (int32_t) i;
-        if (cudaMemcpyAsync(st.page_table, tab.data(), tab.size() * 4, cudaMemcpyHostToDevice, init_stream.s) != cudaSuccess) {
+        int32_t* tab_ptr = nullptr;
+        if (pinned_stage != nullptr) {
+            auto* sb = static_cast<uint8_t*>(pinned_stage);
+            tab_ptr = reinterpret_cast<int32_t*>(sb + align_up16(rope_bytes) + align_up16(rope_bytes));
+        } else {
+            tab.resize((size_t) pages);
+            tab_ptr = tab.data();
+        }
+        for (int64_t i = 0; i < pages; ++i) tab_ptr[(size_t) i] = (int32_t) i;
+        if (cudaMemcpyAsync(st.page_table, tab_ptr, tab_bytes, cudaMemcpyHostToDevice, init_stream.s) != cudaSuccess) {
             (void) init_stream.sync();
+            release_stage();
             rollback_init();
             return 0;
         }
@@ -540,7 +517,9 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     } else {
         strata::kernels::kv_ring_table(st.page_table, pages, p.slots, init_stream.s);
     }
-    if (!init_stream.sync()) {
+    const bool synced = init_stream.sync();
+    release_stage();
+    if (!synced) {
         rollback_init();
         return 0;
     }

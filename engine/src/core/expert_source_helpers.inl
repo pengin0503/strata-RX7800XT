@@ -110,14 +110,25 @@ std::array<std::pair<uint64_t, uint64_t>, 3> numa_slice_ranges(uint64_t slot_off
                                                                int slice, uint64_t page) {
     assert(slice == 0 || slice == 1);
     std::array<std::pair<uint64_t, uint64_t>, 3> out{};
+    const bool pow2 = page != 0 && (page & (page - 1)) == 0;
+    const uint64_t mask = page - 1;
     uint64_t start = slot_off;
     for (int r = 0; r < 3; ++r) {
-        const uint64_t mid = start + role_bytes[r] / 2, end = start + role_bytes[r];
-        if (slice == 0) {
-            out[r] = {start / page * page, (mid + page - 1) / page * page};
+        const uint64_t mid = start + (role_bytes[r] >> 1), end = start + role_bytes[r];
+        if (pow2) {
+            if (slice == 0) {
+                out[r] = {start & ~mask, (mid + mask) & ~mask};
+            } else {
+                const uint64_t lo = (mid + mask) & ~mask, hi = end & ~mask;
+                out[r] = hi > lo ? std::make_pair(lo, hi) : std::make_pair(lo, lo);
+            }
         } else {
-            const uint64_t lo = (mid + page - 1) / page * page, hi = end / page * page;
-            out[r] = hi > lo ? std::make_pair(lo, hi) : std::make_pair(lo, lo);
+            if (slice == 0) {
+                out[r] = {start / page * page, (mid + page - 1) / page * page};
+            } else {
+                const uint64_t lo = (mid + page - 1) / page * page, hi = end / page * page;
+                out[r] = hi > lo ? std::make_pair(lo, hi) : std::make_pair(lo, lo);
+            }
         }
         start = end;
     }
@@ -372,6 +383,48 @@ bool read_cgroup_memory_stat(const std::filesystem::path& path, uint64_t current
 }
 #endif
 
+inline bool parse_env_long(const char* v, long& out) noexcept {
+    if (v == nullptr || v[0] == '\0') return false;
+    char* end = nullptr;
+    const long parsed = std::strtol(v, &end, 10);
+    if (end == v) return false;
+    out = parsed;
+    return true;
+}
+
+inline uint64_t os_page_size() noexcept {
+    static std::atomic<uint64_t> cached{0};
+    uint64_t pg = cached.load(std::memory_order_relaxed);
+    if (pg != 0) return pg;
+#if defined(_WIN32)
+    SYSTEM_INFO info{};
+    GetSystemInfo(&info);
+    pg = info.dwPageSize > 0 ? (uint64_t) info.dwPageSize : 4096ull;
+#else
+    const long s = sysconf(_SC_PAGESIZE);
+    pg = s > 0 ? (uint64_t) s : 4096ull;
+#endif
+    cached.store(pg, std::memory_order_relaxed);
+    return pg;
+}
+
+#if defined(__linux__)
+inline bool parse_meminfo_kb_line(const char* buf, const char* prefix, size_t prefix_len, uint64_t& bytes_out) noexcept {
+    if (std::strncmp(buf, prefix, prefix_len) != 0) return false;
+    const char* p = buf + prefix_len;
+    while (*p == ' ' || *p == '\t') ++p;
+    if (*p < '0' || *p > '9') return false;
+    char* end = nullptr;
+    const unsigned long long value = std::strtoull(p, &end, 10);
+    if (end == p) return false;
+    if ((uint64_t) value <= std::numeric_limits<uint64_t>::max() / 1024ull) {
+        bytes_out = (uint64_t) value * 1024ull;
+        return true;
+    }
+    return false;
+}
+#endif
+
 }  // namespace
 
 namespace detail {
@@ -397,11 +450,11 @@ bool host_available_memory(HostMemory& m, const std::string& meminfo, const std:
     if (std::FILE* f = std::fopen(meminfo.c_str(), "r")) {
         char buf[256];
         while (std::fgets(buf, sizeof buf, f) != nullptr) {
-            unsigned long long value = 0;
-            if (bytes == 0 && std::sscanf(buf, "MemAvailable: %llu kB", &value) == 1) {
-                if ((uint64_t) value <= std::numeric_limits<uint64_t>::max() / 1024) bytes = (uint64_t) value * 1024;
-            } else if (!mem_total && std::sscanf(buf, "MemTotal: %llu kB", &value) == 1) {
-                if ((uint64_t) value <= std::numeric_limits<uint64_t>::max() / 1024) mem_total = (uint64_t) value * 1024;
+            uint64_t parsed = 0;
+            if (bytes == 0 && parse_meminfo_kb_line(buf, "MemAvailable:", 13, parsed)) {
+                bytes = parsed;
+            } else if (!mem_total && parse_meminfo_kb_line(buf, "MemTotal:", 9, parsed)) {
+                mem_total = parsed;
             }
             if (bytes != 0 && mem_total.has_value()) break;
         }
@@ -523,10 +576,10 @@ bool host_available_memory(HostMemory& m, const std::string& meminfo, const std:
 #else
     (void) meminfo; (void) self_cgroup; (void) cgroup_root;
     const long pages = sysconf(_SC_AVPHYS_PAGES);
-    const long page_bytes = sysconf(_SC_PAGESIZE);
-    if (pages <= 0 || page_bytes <= 0 ||
-        (uint64_t) pages > std::numeric_limits<uint64_t>::max() / (uint64_t) page_bytes) return false;
-    m.available = (uint64_t) pages * (uint64_t) page_bytes;
+    const uint64_t page_bytes = os_page_size();
+    if (pages <= 0 || page_bytes == 0 ||
+        (uint64_t) pages > std::numeric_limits<uint64_t>::max() / page_bytes) return false;
+    m.available = (uint64_t) pages * page_bytes;
     return m.available > 0;
 #endif
 }
@@ -544,20 +597,6 @@ bool available_memory_bytes(uint64_t& bytes, uint64_t* commit = nullptr, std::st
     bytes = m.available;
     if (commit != nullptr) *commit = m.commit;
     return bytes > 0;
-}
-
-uint64_t os_page_size() noexcept {
-    static const uint64_t pg = []() -> uint64_t {
-#if defined(_WIN32)
-        SYSTEM_INFO info{};
-        GetSystemInfo(&info);
-        return info.dwPageSize > 0 ? (uint64_t) info.dwPageSize : 4096ull;
-#else
-        const long s = sysconf(_SC_PAGESIZE);
-        return s > 0 ? (uint64_t) s : 4096ull;
-#endif
-    }();
-    return pg;
 }
 
 #if defined(__linux__)
@@ -590,18 +629,19 @@ bool free_memory_bytes(uint64_t& bytes) {
     if (std::FILE* info = std::fopen("/proc/meminfo", "r")) {
         char buf[256];
         while (std::fgets(buf, sizeof buf, info) != nullptr) {
-            unsigned long long kb = 0;
-            if (std::sscanf(buf, "MemFree: %llu kB", &kb) == 1) {
-                bytes = detail::kb_to_bytes((uint64_t) kb);
-                break;
-            }
+            if (parse_meminfo_kb_line(buf, "MemFree:", 8, bytes)) break;
         }
         std::fclose(info);
     }
     if (bytes == 0) return false;
     // Single-NUMA fast path (e.g., Ryzen 7 9700X): numa_pin_free is a no-op with < 2 nodes.
-    static const bool multi_numa = (::access("/sys/devices/system/node/node1/meminfo", R_OK) == 0);
-    if (!multi_numa) return true;
+    static std::atomic<int8_t> cached_multi_numa{-1};
+    int8_t mn = cached_multi_numa.load(std::memory_order_relaxed);
+    if (mn < 0) {
+        mn = (::access("/sys/devices/system/node/node1/meminfo", R_OK) == 0) ? 1 : 0;
+        cached_multi_numa.store(mn, std::memory_order_relaxed);
+    }
+    if (mn == 0) return true;
     bytes = detail::numa_pin_free(bytes, read_numa_node_memfree());
     return bytes > 0;
 #else
@@ -900,9 +940,10 @@ bool file_tier_probe(const std::vector<std::string>& paths, double& direct_bps, 
     };
     double best_d = 0, best_c = 0;
     bool ok = true;
+    std::vector<uint64_t> offs;
+    offs.reserve(kPerPass);
     for (int round = 0; round < kRounds && ok; ++round) {
         for (int mode = 0; mode < 2 && ok; ++mode) {   // 0: direct, 1: cached
-            std::vector<uint64_t> offs;
             if (!pick(offs)) { ok = false; break; }
             alignas(64) std::atomic<size_t> next{0};
             alignas(64) std::atomic<uint64_t> bytes{0};

@@ -36,20 +36,60 @@ struct Serve {
     std::mutex mu;
     std::condition_variable cv;
     std::deque<std::string> lines;
+    std::atomic<bool> has_lines{false};
     bool eof = false;
     std::atomic<bool> stop{false};
     std::vector<Slot> slots;
     int n_active = 0;
     std::vector<float> lg;
+    // Reusable per-request scratch buffers (zero per-request heap churn across requests)
+    std::vector<int32_t> req_ids, req_hist, req_fix, req_drafts;
+    std::vector<uint64_t> req_img_keys;
+    std::string req_emb;
+    ImgReq req_ir;
     // decode windows of the other slots between two chunks of a prompt read: STRATA_Q36_READ_WINDOWS (default 1; a chunk
     // takes ~0.15 s at 512 tokens, a window ~0.012 s: more windows give the decoding slots more of the time a read takes)
     int read_windows = 1;
 
-    explicit Serve(Engine& e) : E(e), slots((size_t) e.n_sess) {
-        if (const char* v = std::getenv("STRATA_Q36_READ_WINDOWS")) {
-            read_windows = std::max(0, std::min(64, std::atoi(v)));
+    static int cached_read_windows() {
+        static std::atomic<int> cache{-1};
+        int val = cache.load(std::memory_order_relaxed);
+        if (val < 0) {
+            val = 1;
+            if (const char* v = std::getenv("STRATA_Q36_READ_WINDOWS")) {
+                char* e = nullptr;
+                const long parsed = std::strtol(v, &e, 10);
+                if (e != v) val = (int) std::max<long>(0, std::min<long>(64, parsed));
+            }
+            cache.store(val, std::memory_order_relaxed);
         }
+        return val;
+    }
+
+    static bool cached_mtp_sampled() {
+        static std::atomic<int8_t> cache{-1};
+        int8_t v = cache.load(std::memory_order_relaxed);
+        if (v < 0) {
+            v = q36_env_mtp_sampled() ? 1 : 0;
+            cache.store(v, std::memory_order_relaxed);
+        }
+        return v != 0;
+    }
+
+    static bool cached_penalty_prompt() {
+        static std::atomic<int8_t> cache{-1};
+        int8_t v = cache.load(std::memory_order_relaxed);
+        if (v < 0) {
+            v = strata::kernels::penalty_counts_prompt(std::getenv("STRATA_PENALTY_PROMPT")) ? 1 : 0;
+            cache.store(v, std::memory_order_relaxed);
+        }
+        return v != 0;
+    }
+
+    explicit Serve(Engine& e) : E(e), slots((size_t) e.n_sess), read_windows(cached_read_windows()) {
         if (E.m) lg.reserve((size_t) E.m->g.n_vocab);
+        req_fix.reserve((size_t) Engine::kVerify);
+        req_drafts.reserve((size_t) Engine::kVerify);
     }
 
     void abort_slot_nonfinite(int b) {
@@ -71,6 +111,7 @@ struct Serve {
 
     /// BSTOP / BYIELD lines among the queued ones: applied now (a window is a moment away at most).
     void poll_control() {
+        if (!has_lines.load(std::memory_order_acquire)) return;
         std::lock_guard<std::mutex> lk(mu);
         for (auto it = lines.begin(); it != lines.end();) {
             if (it->rfind("BSTOP ", 0) == 0) {
@@ -85,6 +126,7 @@ struct Serve {
                 ++it;
             }
         }
+        has_lines.store(!lines.empty(), std::memory_order_release);
     }
 
     /// One decode window with MTP proposals (--batch-mtp): every active slot's next token, and for up to kVerify - S of the
@@ -93,7 +135,6 @@ struct Serve {
     /// it, from the hidden states the window just produced (the first one of a slot from the state its prompt left).
     int mtp_turn = 0;
     void window_mtp() {
-        poll_control();
         const int N = (int) E.m->g.n_embd;
         const int V = (int) E.m->g.n_vocab;
         // Zero per-step heap allocations: E.n_sess <= Engine::kVerify (8)
@@ -108,7 +149,7 @@ struct Serve {
         const int room = Engine::kVerify - S;
         char cand[Engine::kVerify] = {};
         int nc = 0;
-        const bool mtp_sampled = q36_env_mtp_sampled();
+        const bool mtp_sampled = cached_mtp_sampled();
         for (int k = 0; k < S && nc < room; ++k) {
             const int i = (mtp_turn + k) % S;
             if (!slots[(size_t) act[i]].smp.needs_logits() || mtp_sampled) { cand[i] = 1; ++nc; }
@@ -252,7 +293,7 @@ struct Serve {
     void window() {
         poll_control();
         if (E.bmtp && E.mtp_d > 0) {   // proposals need a row to spare and an eligible slot
-            const bool mtp_sampled = q36_env_mtp_sampled();
+            const bool mtp_sampled = cached_mtp_sampled();
             int act = 0, elig = 0;
             for (const Slot& sl : slots)
                 if (sl.active) { ++act; elig += (!sl.smp.needs_logits() || mtp_sampled); }
@@ -390,7 +431,8 @@ struct Serve {
         }
         const long long max_new = std::strtoll(p, &p, 10);
         Sampling smp;
-        std::vector<uint64_t> img_keys;
+        std::vector<uint64_t>& img_keys = req_img_keys;
+        img_keys.clear();
         for (;;) {
             while (*p == ' ') ++p;
             const char* st0 = p;
@@ -406,9 +448,9 @@ struct Serve {
             };
             if (key_eq("temperature")) smp.temperature = std::strtof(v, nullptr);
             else if (key_eq("top_p")) smp.top_p = std::strtof(v, nullptr);
-            else if (key_eq("top_k")) smp.top_k = std::atoi(v);
+            else if (key_eq("top_k")) smp.top_k = (int) std::strtol(v, nullptr, 10);
             else if (key_eq("min_p")) smp.min_p = std::strtof(v, nullptr);
-            else if (key_eq("penalty_last_n")) smp.last_n = std::atoi(v);
+            else if (key_eq("penalty_last_n")) smp.last_n = (int) std::strtol(v, nullptr, 10);
             else if (key_eq("penalty_repeat")) smp.repeat = std::strtof(v, nullptr);
             else if (key_eq("penalty_freq")) smp.freq = std::strtof(v, nullptr);
             else if (key_eq("penalty_present")) smp.present = std::strtof(v, nullptr);
@@ -426,7 +468,8 @@ struct Serve {
                 }
             }
         }
-        std::string emb;
+        std::string& emb = req_emb;
+        emb.clear();
         if (geni) {
             while (*p == ' ') ++p;
             const char* e = p;
@@ -434,7 +477,8 @@ struct Serve {
             emb.assign(p, (size_t) (e - p));
             p = const_cast<char*>(e);
         }
-        const std::vector<int32_t> ids = parse_ids(p);
+        std::vector<int32_t>& ids = req_ids;
+        parse_ids_into(p, ids);
         if (!std::isfinite(smp.temperature) || !std::isfinite(smp.top_p) || !std::isfinite(smp.min_p) ||
             !std::isfinite(smp.repeat) || !std::isfinite(smp.freq) || !std::isfinite(smp.present)) {
             std::printf("ERR bad request: non-finite sampling parameter\n");
@@ -459,7 +503,8 @@ struct Serve {
         bool bad = false;
         for (int32_t t : ids) bad |= t < 0 || t >= (int32_t) E.m->g.n_vocab;
         if (bad) { std::printf("ERR a token id is outside the vocabulary\n"); std::fflush(stdout); return; }
-        ImgReq ir;
+        ImgReq& ir = req_ir;
+        ir.rows.clear(); ir.imgs.clear(); ir.cell_row.clear(); ir.mrope.clear(); ir.delta = 0;
         if (geni) {
             const std::string ve = build_images(emb, ids, E.m->g.n_embd, img_keys, ir);
             if (!ve.empty()) { std::printf("ERR %s\n", ve.c_str()); std::fflush(stdout); return; }
@@ -549,19 +594,26 @@ struct Serve {
         std::mt19937_64 rng(smp.seed);
         // #4590: the penalties count the reply's tokens (and the fed-back last prompt token), not the prompt; STRATA_PENALTY_PROMPT=1
         // restores the old window.  `ids` is the request's full prompt whether or not the session was resumed.
-        const bool pen_prompt = strata::kernels::penalty_counts_prompt(std::getenv("STRATA_PENALTY_PROMPT"));
-        std::vector<int32_t> hist = strata::qwen35::penalty_history_start(ids, pen_prompt);
+        const bool pen_prompt = cached_penalty_prompt();
+        std::vector<int32_t>& hist = req_hist;
+        hist.clear();
+        if (pen_prompt) {
+            hist.assign(ids.begin(), ids.end());
+        } else if (!ids.empty()) {
+            hist.push_back(ids.back());
+        }
         const auto d0 = Clock::now();
         long long produced = 0, offered = 0, accepted = 0;
         const char* finish = "length";
         // greedy requests alone with the MTP block: speculative steps of mtp_d drafts (verified, so the text is the greedy
         // text); sampled ones, and requests beside others, one token at a time
         // (STRATA_Q36_MTP_SAMPLED=1: opt-in toggle allowing sampled requests to utilize MTP speculative drafting)
-        const bool mtp_sampled = q36_env_mtp_sampled();
+        const bool mtp_sampled = cached_mtp_sampled();
         const bool spec = E.mtp_d > 0 && (!smp.needs_logits() || mtp_sampled) && !adm;
-        std::vector<int32_t> fix, drafts;
-        fix.reserve((size_t) Engine::kVerify);
-        drafts.reserve((size_t) Engine::kVerify);
+        std::vector<int32_t>& fix = req_fix;
+        std::vector<int32_t>& drafts = req_drafts;
+        fix.clear();
+        drafts.clear();
         int32_t picks[16];
         const int V = (int) E.m->g.n_vocab;
         int nx = smp.needs_logits() ? -1 : E.greedy();
@@ -592,15 +644,19 @@ struct Serve {
                         ms_since(d0), cont ? "length" : fin, reuse, (long long) fresh);
             if (cont) {
                 Slot& sl = slots[(size_t) slot];
-                sl = Slot{};
                 sl.active = true;
+                sl.stop = false;
                 sl.x = nx;
                 sl.produced = 1;
                 sl.max_new = max_new;
                 sl.smp = smp;
                 sl.rng = rng;
-                sl.hist = std::move(hist);
+                sl.hist.assign(hist.begin(), hist.end());
                 sl.t0 = Clock::now();
+                sl.draft = 0;
+                sl.draft_ready = false;
+                sl.offered = 0;
+                sl.accepted = 0;
                 ss.active = true;
                 ++n_active;
             }
@@ -695,15 +751,16 @@ struct Serve {
                 if (l == "STOP") { stop.store(true); continue; }
                 std::lock_guard<std::mutex> lk(mu);
                 lines.push_back(std::move(l));
+                has_lines.store(true, std::memory_order_release);
                 cv.notify_one();
             }
             std::lock_guard<std::mutex> lk(mu);
             eof = true;
             cv.notify_one();
         });
-        reader.detach();
+        std::string line;
         for (;;) {
-            std::string line;
+            line.clear();
             bool have = false;
             {
                 std::unique_lock<std::mutex> lk(mu);
@@ -711,8 +768,11 @@ struct Serve {
                 if (!lines.empty()) {
                     line = std::move(lines.front());
                     lines.pop_front();
+                    has_lines.store(!lines.empty(), std::memory_order_release);
                     have = true;
                 } else if (n_active == 0) {
+                    lk.unlock();
+                    if (reader.joinable()) reader.join();
                     return 0;
                 }
             }

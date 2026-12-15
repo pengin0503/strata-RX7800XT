@@ -33,7 +33,13 @@ test('an unknown id, or a trial with no chat, is harmless', () => {
 });
 
 test('the host drops trials through forgetTrial', () => {
-  const src = readFileSync(new URL('../server/index.mjs', import.meta.url), 'utf8');
+  const host = readFileSync(new URL('../server/index.mjs', import.meta.url), 'utf8');
+  assert.match(host, /import \{[^}]*\bcreateTurnSubsystem\b[^}]*\} from '\.\/index-turns\.mjs'/);
+  assert.match(host, /const turnSub = createTurnSubsystem\(\{/);
+  const src = readFileSync(new URL('../server/index-turns.mjs', import.meta.url), 'utf8');
   assert.match(src, /function dropTrial\(id, timer\) \{\s*if \(timer\) clearInterval\(timer\);\s*forgetTrial\(\{ trials, trialByChat, choices: timeskipChoices \}, id\);\s*\}/);
-  assert.doesNotMatch(src, /trialByChat\.delete\(/, 'no other path removes a chat pointer unconditionally');
+  assert.match(src, /if \(!run\) \{ dropTrial\(id, timer\); return; \}/);
+  assert.match(src, /if \(\['completed', 'cancelled', 'failed', 'interrupted'\]\.includes\(run\.phase\)\) dropTrial\(id, timer\);/);
+  assert.match(src, /await getTimeskip\(\)\.stop\(id\);\s*dropTrial\(id, trial\?\.timer\);/);
+  assert.doesNotMatch(host + src, /trialByChat\.delete\(/, 'no other path removes a chat pointer unconditionally');
 });

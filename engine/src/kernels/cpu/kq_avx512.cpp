@@ -23,6 +23,11 @@
 #include "ggml-common.h"
 
 #include <immintrin.h>
+#if defined(__GNUC__) && !defined(__clang__) && (__GNUC__ <= 12)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wuninitialized"
+#pragma GCC diagnostic ignored "-Wmaybe-uninitialized"
+#endif
 
 #include <cmath>
 #include <cstdlib>
@@ -102,11 +107,11 @@ struct alignas(64) Q4KExp {
 };
 
 inline void q4k_expand(const block_q4_K* x, int nb, Q4KExp* e, int pf_mode) {
-    static const uint32_t kmask1 = 0x3f3f3f3f, kmask2 = 0x0f0f0f0f, kmask3 = 0x03030303;
-    const __m256i m4 = _mm256_set1_epi8(0xF);
+    static constexpr uint32_t kmask1 = 0x3f3f3f3f, kmask2 = 0x0f0f0f0f, kmask3 = 0x03030303;
+    const __m512i m4_512 = _mm512_set1_epi8(0xF);
+    const int m = pf_mode != 0 ? pf_mode : 2;
     for (int i = 0; i < nb; ++i) {
         if (i + 2 < nb) {
-            const int m = pf_mode != 0 ? pf_mode : 2;
             kq_prefetch_opt(&x[i + 2], m);
             kq_prefetch_opt(reinterpret_cast<const uint8_t*>(&x[i + 2]) + 64, m);
         }
@@ -122,10 +127,10 @@ inline void q4k_expand(const block_q4_K* x, int nb, Q4KExp* e, int pf_mode) {
         std::memcpy(sc, utmp, 16);
         e[i].mins = _mm_cvtepu8_epi16(_mm_loadl_epi64((const __m128i*) (sc + 8)));
         for (int j = 0; j < 4; ++j) {
-            e[i].s[j] = _mm512_inserti64x4(_mm512_castsi256_si512(_mm256_set1_epi32(sc[2 * j])), _mm256_set1_epi32(sc[2 * j + 1]), 1);
+            e[i].s[j] = _mm512_mask_set1_epi32(_mm512_set1_epi32(sc[2 * j]), 0xFF00u, sc[2 * j + 1]);
             const __m256i q4bits = _mm256_loadu_si256((const __m256i*) (x[i].qs + 32 * j));
-            e[i].w[j] = _mm512_inserti64x4(_mm512_castsi256_si512(_mm256_and_si256(q4bits, m4)),
-                                           _mm256_and_si256(_mm256_srli_epi16(q4bits, 4), m4), 1);
+            e[i].w[j] = _mm512_and_si512(
+                _mm512_inserti64x4(_mm512_castsi256_si512(q4bits), _mm256_srli_epi16(q4bits, 4), 1), m4_512);
         }
     }
 }
@@ -140,6 +145,10 @@ inline void q4k_tile(const Q4KExp* e, int nb, const void* const* act, const __m1
         const Q4KExp& b = e[i];
         for (int t = 0; t < NT; ++t) {
             const block_q8_K* y = (const block_q8_K*) act[t] + i;
+            if (i + 1 < nb) {
+                _mm_prefetch((const char*) ((y + 1)->qs), _MM_HINT_T0);
+                _mm_prefetch((const char*) ((y + 1)->qs + 128), _MM_HINT_T0);
+            }
             const float d = y->d * b.xd;
             const float dmin = -y->d * b.xdmin;
             const __m128i q8s = q8s_all[(size_t) t * (size_t) nb + (size_t) i];   // ggml's hadd of the 16 bsums, once a call (q8s_prep)
@@ -372,8 +381,9 @@ struct alignas(64) Q51Exp {
 };
 
 inline void q51_expand(const block_q5_1* x, int nb, Q51Exp* e, int pf_mode) {
+    const int m = pf_mode != 0 ? pf_mode : 2;
     for (int ib = 0; ib < nb; ++ib) {
-        if (pf_mode != 0 && ib + 4 < nb) kq_prefetch_opt(&x[ib + 4], pf_mode);
+        if (ib + 4 < nb) kq_prefetch_opt(&x[ib + 4], m);
         half2_at(&x[ib], e[ib].dx, e[ib].xm);
         const __m256i qx = bytes_from_nibbles_32(x[ib].qs);
         uint32_t qh32;
@@ -390,17 +400,18 @@ inline void q51_tile(const Q51Exp* e, int nb, const void* const* act, const floa
     for (int t = 0; t < NT; ++t) { acc[t] = _mm256_setzero_ps(); summs[t] = 0.0f; }
     const __m256i zero = _mm256_setzero_si256();
     for (int ib = 0; ib < nb; ++ib) {
-        const __m256 dx = _mm256_set1_ps(e[ib].dx);
+        const float dx = e[ib].dx;
         const float xm = e[ib].xm;
         const __m256i qx = e[ib].qx;
         for (int t = 0; t < NT; ++t) {
             const block_q8_1* y = (const block_q8_1*) act[t] + ib;
+            if (ib + 4 < nb) _mm_prefetch((const char*) (y + 4), _MM_HINT_T0);
             const float* yv = yt + 2 * ((size_t) t * (size_t) nb + (size_t) ib);   // d and s of the activation block, converted once a call (q51_prep)
             summs[t] += xm * yv[1];
-            const __m256 dy = _mm256_set1_ps(yv[0]);
+            const __m256 d = _mm256_set1_ps(dx * yv[0]);
             const __m256i qy = _mm256_loadu_si256((const __m256i*) y->qs);
             const __m256 q = _mm256_cvtepi32_ps(_mm256_dpbusd_epi32(zero, qx, qy));
-            acc[t] = _mm256_fmadd_ps(q, _mm256_mul_ps(dx, dy), acc[t]);
+            acc[t] = _mm256_fmadd_ps(q, d, acc[t]);
         }
     }
     for (int t = 0; t < NT; ++t) res[t] = hsum_float_8(acc[t]) + summs[t];
@@ -421,20 +432,21 @@ inline void q51_tile_2row(const Q51Exp* e0, const Q51Exp* e1, int nb, const void
     }
     const __m256i zero = _mm256_setzero_si256();
     for (int ib = 0; ib < nb; ++ib) {
-        const __m256 dx0 = _mm256_set1_ps(e0[ib].dx), dx1 = _mm256_set1_ps(e1[ib].dx);
+        const float dx0 = e0[ib].dx, dx1 = e1[ib].dx;
         const float xm0 = e0[ib].xm, xm1 = e1[ib].xm;
         const __m256i qx0 = e0[ib].qx, qx1 = e1[ib].qx;
         for (int t = 0; t < NT; ++t) {
             const block_q8_1* y = (const block_q8_1*) act[t] + ib;
+            if (ib + 4 < nb) _mm_prefetch((const char*) (y + 4), _MM_HINT_T0);
             const float* yv = yt + 2 * ((size_t) t * (size_t) nb + (size_t) ib);
             summs0[t] += xm0 * yv[1];
             summs1[t] += xm1 * yv[1];
-            const __m256 dy = _mm256_set1_ps(yv[0]);
+            const float dy = yv[0];
             const __m256i qy = _mm256_loadu_si256((const __m256i*) y->qs);
             const __m256 q0 = _mm256_cvtepi32_ps(_mm256_dpbusd_epi32(zero, qx0, qy));
             const __m256 q1 = _mm256_cvtepi32_ps(_mm256_dpbusd_epi32(zero, qx1, qy));
-            acc0[t] = _mm256_fmadd_ps(q0, _mm256_mul_ps(dx0, dy), acc0[t]);
-            acc1[t] = _mm256_fmadd_ps(q1, _mm256_mul_ps(dx1, dy), acc1[t]);
+            acc0[t] = _mm256_fmadd_ps(q0, _mm256_set1_ps(dx0 * dy), acc0[t]);
+            acc1[t] = _mm256_fmadd_ps(q1, _mm256_set1_ps(dx1 * dy), acc1[t]);
         }
     }
     for (int t = 0; t < NT; ++t) {
@@ -455,8 +467,9 @@ struct alignas(64) Q80Exp {
 };
 
 inline void q80_expand(const block_q8_0* x, int nb, Q80Exp* e, int pf_mode) {
+    const int m = pf_mode != 0 ? pf_mode : 2;
     for (int ib = 0; ib < nb; ++ib) {
-        if (pf_mode != 0 && ib + 4 < nb) kq_prefetch_opt(&x[ib + 4], pf_mode);
+        if (ib + 4 < nb) kq_prefetch_opt(&x[ib + 4], m);
         e[ib].xd = h2f(x[ib].d);
         e[ib].qx = _mm256_loadu_si256((const __m256i*) x[ib].qs);
         e[ib].ax = _mm256_sign_epi8(e[ib].qx, e[ib].qx);
@@ -473,6 +486,7 @@ inline void q80_tile(const Q80Exp* e, int nb, const void* const* act, const floa
         const __m256i qx = e[ib].qx, ax = e[ib].ax;
         for (int t = 0; t < NT; ++t) {
             const block_q8_0* y = (const block_q8_0*) act[t] + ib;
+            if (ib + 4 < nb) _mm_prefetch((const char*) (y + 4), _MM_HINT_T0);
             const __m256 d = _mm256_set1_ps(xd * yd[(size_t) t * (size_t) nb + (size_t) ib]);
             const __m256i qy = _mm256_loadu_si256((const __m256i*) y->qs);
             const __m256i sy = _mm256_sign_epi8(qy, qx);
@@ -499,6 +513,7 @@ inline void q80_tile_2row(const Q80Exp* e0, const Q80Exp* e1, int nb, const void
         const __m256i qx1 = e1[ib].qx, ax1 = e1[ib].ax;
         for (int t = 0; t < NT; ++t) {
             const block_q8_0* y = (const block_q8_0*) act[t] + ib;
+            if (ib + 4 < nb) _mm_prefetch((const char*) (y + 4), _MM_HINT_T0);
             const float dy = yd[(size_t) t * (size_t) nb + (size_t) ib];
             const __m256i qy = _mm256_loadu_si256((const __m256i*) y->qs);
             const __m256 q0 = _mm256_cvtepi32_ps(_mm256_dpbusd_epi32(zero, ax0, _mm256_sign_epi8(qy, qx0)));
@@ -716,7 +731,11 @@ void kq512_rows(int type, const uint8_t* w, size_t row_bytes, int n, const void*
         q51_prep(act, nt, nb, yt);
         int r = r0;
         for (; r + 1 < r1; r += 2) {
-            if (r + 2 < r1) kq_prefetch_opt(w + (size_t) (r + 2) * row_bytes, pf_mode != 0 ? pf_mode : 2);
+            if (r + 2 < r1) {
+                const int m = pf_mode != 0 ? pf_mode : 2;
+                kq_prefetch_opt(w + (size_t) (r + 2) * row_bytes, m);
+                if (r + 3 < r1) kq_prefetch_opt(w + (size_t) (r + 3) * row_bytes, m);
+            }
             q51_expand((const block_q5_1*) (w + (size_t) r * row_bytes), nb, e0, pf_mode);
             q51_expand((const block_q5_1*) (w + (size_t) (r + 1) * row_bytes), nb, e1, pf_mode);
             for (int t0 = 0; t0 < nt; t0 += kTile) {
@@ -744,7 +763,11 @@ void kq512_rows(int type, const uint8_t* w, size_t row_bytes, int n, const void*
         q80_prep(act, nt, nb, yd);
         int r = r0;
         for (; r + 1 < r1; r += 2) {
-            if (r + 2 < r1) kq_prefetch_opt(w + (size_t) (r + 2) * row_bytes, pf_mode != 0 ? pf_mode : 2);
+            if (r + 2 < r1) {
+                const int m = pf_mode != 0 ? pf_mode : 2;
+                kq_prefetch_opt(w + (size_t) (r + 2) * row_bytes, m);
+                if (r + 3 < r1) kq_prefetch_opt(w + (size_t) (r + 3) * row_bytes, m);
+            }
             q80_expand((const block_q8_0*) (w + (size_t) r * row_bytes), nb, e0, pf_mode);
             q80_expand((const block_q8_0*) (w + (size_t) (r + 1) * row_bytes), nb, e1, pf_mode);
             for (int t0 = 0; t0 < nt; t0 += kTile) {
@@ -767,3 +790,6 @@ void kq512_rows(int type, const uint8_t* w, size_t row_bytes, int n, const void*
 }
 
 }  // namespace strata::kernels::cpu
+#if defined(__GNUC__) && !defined(__clang__) && (__GNUC__ <= 12)
+#pragma GCC diagnostic pop
+#endif

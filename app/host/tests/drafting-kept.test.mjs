@@ -34,3 +34,10 @@ test('after an app restart the Models screen shows the saved Drafting choice: th
   const deps = screen.slice(screen.indexOf('}, [', at), screen.indexOf(']);', at));
   assert.match(deps, /installed\?\.drafting/, 'a saved choice that arrives after the page opened is shown (otherwise the next Load sends Auto)');
 });
+
+test('Drafting outlives the Models page for the same lifetime as its applied signature', () => {
+  const screen = readFileSync(new URL('../src/components/NativeModels.tsx', import.meta.url), 'utf8');
+  assert.match(screen, /\[drafting, setDrafting\] = useKept\('models\.drafting', 'auto'\)/);
+  assert.match(screen, /\[appliedSig, setAppliedSig\] = useKept\('models\.applied', ''\)/);
+  assert.match(screen, /setDrafting\('auto'\)/, 'a newly selected uninstalled model must still start on Auto');
+});

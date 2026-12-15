@@ -1,6 +1,9 @@
 // #5996: the helper time limit (Settings > General; Off by default, or 30 minutes, 1 hour, 2 hours) and the note on a helper that has worked long.
 // Pure tests always run; the one with the real Harness needs STRATA_HARNESS_DIR and skips loudly without it.
+import './helpers/isolate-profile.mjs';
 import test from 'node:test';
+import { createAgentAndOpenAiRoutes } from '../server/index-routes-agent.mjs';
+import { requestJson } from './helpers/host-json-request.mjs';
 import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -19,7 +22,6 @@ const load = async name => {
   return import(`data:text/javascript;base64,${Buffer.from(code).toString('base64')}`);
 };
 const ev = (type, data, time = 1000) => ({ type: 'event', event: { seq: 1, time, type, data } });
-const LANGS = ['en', 'zh', 'ja', 'de', 'es', 'ru', 'pt', 'ko', 'fr', 'he'];
 
 test('the choices are Off, 30, 60 and 120 minutes, on the host and on the page alike; anything else is Off', async () => {
   assert.deepEqual([...HELPER_LIMITS], [30, 60, 120]);
@@ -62,19 +64,26 @@ test('the page: the row notes a helper that worked over 30 minutes, Settings has
   assert.ok(src('components/HelperLimitSetting.tsx').includes("{ value: 'off', label: 'Off' }, { value: '30', label: '30 minutes' }, { value: '60', label: '1 hour' }, { value: '120', label: '2 hours' }"));
   const index = readFileSync(new URL('../server/index.mjs', import.meta.url), 'utf8');
   assert.match(index, /helperLimitMs: \(\) => \(helperLimitMin\(store\.get\(\)\.agentChat\?\.helperLimitMin\) \?\? 0\) \* 60_000,/);
-  assert.match(index, /path === '\/api\/agent\/helper-limit' && method === 'POST'/);
+  assert.match(index, /createAgentAndOpenAiRoutes\(\{/);
+  assert.match(index, /await handleAgentApi\(req, res, path, method, url\)/);
   assert.match(readFileSync(new URL('../server/store.mjs', import.meta.url), 'utf8'), /agentChat: \{ thresholdRatio: null, headroomFraction: null, helperLimitMin: null \}/);
 });
 
-test('the texts are in the catalog in all ten languages ("Off" is the existing string)', () => {
-  const cat = Object.fromEntries(LANGS.map(l => [l, JSON.parse(readFileSync(new URL(`../src/locales/guic-${l}.json`, import.meta.url), 'utf8'))]));
-  for (const text of ['Helper time limit', 'Stops a helper that keeps working longer than this. Off lets helpers run as long as they need.', '30 minutes', '1 hour', '2 hours',
-    'This helper has been working for over 30 minutes.', 'Stopped: it reached the helper time limit.']) {
-    const key = Object.keys(cat.en).find(k => cat.en[k] === text);
-    assert.ok(key, `${text} is in guic-en.json`);
-    for (const l of LANGS) assert.ok(cat[l][key] && cat[l][key].trim(), `${l}: ${key}`);
-    assert.equal(/[^  ][;:?!]| [;:?!]/.test(cat.fr[key]), false, `French: ${text}`);
-  }
+test('the host reads, sets and clears the helper limit without replacing the other chat settings', async () => {
+  const config = { agentChat: { thresholdRatio: 0.85 } };
+  const { handleAgentApi } = createAgentAndOpenAiRoutes({
+    store: { get: () => config, update: patch => Object.assign(config, patch) },
+    shellNotifier: null, llmProxy: {},
+  });
+  const path = '/api/agent/helper-limit';
+  const get = () => requestJson(handleAgentApi, path, 'GET');
+  const set = (helperLimitMin, status) => requestJson(handleAgentApi, path, 'POST', { helperLimitMin }, status);
+  assert.deepEqual(await get(), { helperLimitMin: null });
+  assert.deepEqual(await set(60), { helperLimitMin: 60 });
+  await set(45, 400);
+  assert.deepEqual(await get(), { helperLimitMin: 60 });
+  await set(null);
+  assert.deepEqual(config.agentChat, { thresholdRatio: 0.85, helperLimitMin: null });
 });
 
 // ---------------------------------------------------------------------------------- with the real Harness

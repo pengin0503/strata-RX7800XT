@@ -1,4 +1,5 @@
 // 0.2.23 custom models: the person's own compatible .strata and .gguf files, used in place (CUSTOM-MODELS-0223, GUI part).
+import './helpers/isolate-profile.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
@@ -8,6 +9,7 @@ import { tmpdir } from 'node:os';
 import { build } from 'esbuild';
 import { browseLocalModels, inspectLocalModel, createLocalModels, customLabel, cleanLabel } from '../server/local-models.mjs';
 import { ggufFixture } from './helpers/local-gguf.mjs';
+import { nativeFixture } from './helpers/native-fixture.mjs';
 
 const fixture = t => { const root = mkdtempSync(join(tmpdir(), 'strata-custom-model-')); t.after(() => rmSync(root, { recursive: true, force: true })); return root; };
 const MAGIC = Buffer.from([0x53, 0x54, 0x52, 0x41, 0x54, 0x41, 0x00, 0x01]);
@@ -193,18 +195,39 @@ test('a Hy4-Flash GGUF (terminal-only in 0.2.24) shows the checker\'s `strata la
   assert.match(screen, /const launchOnly = selection\?\.launch_only === true/);
   assert.match(screen, /if \(!usable \|\| !selection \|\| !checked \|\| launchOnly\)\s*return;/, 'prepare() refuses it as well as the button being gone');
   assert.match(screen, /launchOnly \? null : <div className="native-model-actions">/, 'no Prepare and load button');
-  assert.match(screen, /checked\.preview\.messages\?\.map\(m => <p className="small muted" key=\{m\}>\{tr\(m\)\}<\/p>\)/, 'the checker\'s messages (the strata launch line) are shown');
+  // The same message list is also rendered for an unusable file. Check the
+  // usable branch specifically: a launch-only file is a plausible selection.
+  const launchPreview = screen.slice(screen.indexOf('usable ? <>'), screen.indexOf('launchOnly ? null :'));
+  assert.match(launchPreview, /checked\.preview\?\.messages\?\.map\(m => <p className="small muted" key=\{m\}>\{tr\(m\)\}<\/p>\)/, 'the checker\'s messages (the strata launch line) are shown');
+  assert.match(screen, /e\.key === 'Enter' && !launchOnly && !pending && !active/, 'Enter cannot start a launch-only file either');
 });
 
 test('the host passes only a cleaned label to setup, never reuses the official install for a custom build, and removal adds no file deletion', async () => {
   const control = await src('server/native-control.mjs');
-  assert.match(control, /import \{ customLabel \} from '\.\/local-models\.mjs'/);
-  assert.match(control, /if\(custom\)allowed\.push\('custom_label'\)/);
-  assert.match(control, /const existing=custom\?undefined:/);
-  const start = control.indexOf('async function removeModel'), end = control.indexOf('/* The configuration a load starts the engine with', start);
-  const remove = control.slice(start, end);
-  assert.ok(start > 0 && end > start);
-  assert.match(remove, /strata_remove/);
+  const f = nativeFixture();
+  try {
+    const official = join(f.directory, 'official');
+    mkdirSync(official);
+    const file = join(official, 'model.gguf');
+    ggufFixture(file);
+    const config = join(f.repo, 'strata-iq2_xs.json');
+    writeFileSync(config, JSON.stringify({ args: ['--native', file] }));
+    await f.control.refresh(true);
+    const plan = async custom_label => {
+      await f.control.plan({ family: 'qwen', model: 'IQ2_XS', custom_label });
+      return f.rpcCalls.filter(c => c.name === 'strata_install').at(-1).arguments;
+    };
+    const regular = await plan('  ');
+    assert.equal(regular.gguf_dir, official, 'the official install really has a folder to reuse');
+    assert.equal('custom_label' in regular, false, 'empty labels are not sent');
+    const custom = await plan('  My/Fine-Tune  ');
+    assert.equal(custom.custom_label, 'My Fine-Tune');
+    assert.equal(custom.gguf_dir, undefined, 'a custom plan cannot silently reuse the official files');
+    assert.equal(custom.confirm, false, 'planning never starts an install');
+  } finally { await f.cleanup(); }
+  const remove = control.match(/^  async function removeModel\(job, args\) \{[\s\S]*?^  \}/m)?.[0];
+  assert.ok(remove, 'inspect the complete removeModel body, independent of the comment or function after it');
+  assert.match(remove, /await tool\('strata_remove', \{ model: args\.model, confirm: true \}\)/);
   assert.doesNotMatch(remove, /rmSync|unlinkSync|rmdirSync|\brm\(|rename|copyFileSync|writeFileSync/, 'the host deletes nothing itself');
   assert.match(remove, /Your model files were left in place/);
 });

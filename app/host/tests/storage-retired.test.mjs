@@ -15,10 +15,11 @@ test('retired models are listed in Storage, counted, with Control\'s line and th
   const row = storage.slice(storage.indexOf('{tr(retiredModels.map('), storage.indexOf('</li>))}', storage.indexOf('{tr(retiredModels.map(')));
   assert.ok(row.length > 0, 'a row per retired model');
   assert.match(row, /<small className="muted">\{m\.retired\?\.line\}<\/small>/, 'Control\'s own words, nothing new');
-  assert.match(row, /\(m\.diskGb \?\? 0\) > 0 \? sizeGb\(m\.diskGb \?\? 0\) : ''/, 'a size only when it is known (never a made-up 0.0 GB)');
+  assert.match(storage, /const finiteNonNeg = \(n: unknown\): number => \(typeof n === 'number' && Number\.isFinite\(n\) && n >= 0 \? n : 0\);/);
+  assert.match(row, /finiteNonNeg\(m\.diskGb\) > 0 \? sizeGb\(finiteNonNeg\(m\.diskGb\)\) : ''/, 'a size only when it is known (never a made-up 0.0 GB)');
   assert.match(row, /onClick=\{\(\) => setNativeDeleting\(m\.model\)\}>\{tr\("Delete"\)\}/, 'Delete opens the same confirmation');
 });
 
 test('the models that run are listed as before, and retired ones stay out of that part', () => {
-  assert.match(storage, /const nativeModels = \(native\?\.installed\?\.models \?\? \[\]\)\.filter\(m => !m\.retired && \(m\.ready \|\| \(m\.diskGb \?\? 0\) > 0\)\);/);
+  assert.match(storage, /const nativeModels = \(native\?\.installed\?\.models \?\? \[\]\)\.filter\(m => !m\.retired && \(m\.ready \|\| finiteNonNeg\(m\.diskGb\) > 0\)\);/);
 });

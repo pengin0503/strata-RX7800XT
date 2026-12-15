@@ -112,6 +112,7 @@
 #include "strata/core/spill_gate.hpp"
 #include "strata/core/pcie_share_rule.hpp"
 #include "strata/core/verify.hpp"
+#include "strata/core/verify_roctx.hpp"
 #include "strata/core/tap_plan.hpp"
 #include "strata/core/mtp.hpp"
 #include "strata/core/gated_proposal.hpp"
@@ -3143,7 +3144,7 @@ int main(int argc, char** argv) {
         if (std::strcmp(argv[i], "--native") != 0 && std::strcmp(argv[i], "--model") != 0) continue;
         bool qwen35 = false;
         try {
-            const strata::GgufFile meta(strata::gguf_split_paths(argv[i + 1]).front());
+            const strata::GgufFile meta(strata::gguf_split_paths(argv[i + 1]).front(), strata::GgufFile::Mapping::OnPayload);
             qwen35 = strata::model_family(meta) == strata::ModelFamily::Qwen35Moe;
         } catch (const std::exception&) {
             // not readable here: the normal path below reports it
@@ -4522,25 +4523,17 @@ int main(int argc, char** argv) {
         if (n > 0 && n < o.adapt_every && wr > 0) { o.adapt_warm_every = n; o.adapt_warm_rounds = wr; }
     }
     strata::core::layer_set_shared_early(!o.shared_late);
+    strata::GgufSplitValidation native_validation;   // weak identities only; never retains the mapped weights
     if (!o.native_preset.empty()) {
         try {
             // every shard of the model (<name>-0000N-of-0000M.gguf beside --native).  A missing shard is an error
             // here: it used to be skipped, leaving a model with some tensors absent and a later error, or none.
             o.native_shards = strata::gguf_split_paths(o.native_preset);
-            // a model family Strata recognises but has no engine path for yet (Qwen3.6-35B-A3B) is refused here,
-            // with a message that says so, before anything else about the file is judged
-            {
-                const strata::GgufFile meta(o.native_shards.front());
-                const std::string why = strata::model_family_not_supported(strata::model_family(meta));
-                if (strata::model_family(meta) != strata::ModelFamily::Unknown && !why.empty()) {
-                    std::fprintf(stderr, "strata generate: --native %s: %s\n", o.native_preset.c_str(), why.c_str());
-                    return 2;
-                }
-            }
             // --ple-gguf defaults to the shard that holds the PLE table, found by name: shard 2 of the ISTA files
             // and of Unsloth's UD-Q4_K_XL, shard 1 of Swift's
             {
-                const strata::GgufModel model(o.native_shards);
+                const auto model = strata::GgufModel::native_preflight(o.native_shards);
+                native_validation = model.validation();
                 if (o.ple_gguf.empty() && !o.no_ple) {
                     size_t at = 0;
                     if (model.find("per_layer_token_embd.weight", &at) != nullptr) o.ple_gguf = o.native_shards[at];
@@ -4580,12 +4573,6 @@ int main(int argc, char** argv) {
             // every shard of the model (<name>-0000N-of-0000M.gguf beside --native), then the PLE shard: a split
             // may put any layer in any shard (Swift's GGUFs: layers 13-47 in shard 2, the PLE table in shard 1)
             o.native_dense_gguf = o.native_shards;
-            // a PLE-only table holds no projections (strata::kernels::ple_gguf_table_only says which files are one)
-            bool ple_only = false;
-            try {
-                strata::GgufFile pg(o.ple_gguf);
-                ple_only = strata::kernels::ple_gguf_table_only(pg);
-            } catch (const std::exception&) {}
             // The PLE shard is often kept on another disk, so --ple-gguf can name the same file that the split
             // discovery found beside --native, through a different path (a symlink, a bind mount, a second mount
             // point). Compare file identity, not the path string: admitting one split.no twice makes NativeDense
@@ -4599,8 +4586,15 @@ int main(int argc, char** argv) {
             };
             const bool ple_present = std::any_of(o.native_dense_gguf.begin(), o.native_dense_gguf.end(),
                                                  [&](const std::string& s) { return same_shard(s, o.ple_gguf); });
-            if (!ple_only && !ple_present)
-                o.native_dense_gguf.push_back(o.ple_gguf);
+            if (!ple_present) {
+                // Only a distinct sidecar can add projections; don't reopen an existing model shard.
+                bool ple_only = false;
+                try {
+                    const strata::GgufFile pg(o.ple_gguf, strata::GgufFile::Mapping::OnPayload);
+                    ple_only = strata::kernels::ple_gguf_table_only(pg);
+                } catch (const std::exception&) {}
+                if (!ple_only) o.native_dense_gguf.push_back(o.ple_gguf);
+            }
         }
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
         // CUDA, a file that carries the hyper-connection projections as Q8_0 (Unsloth's UD-* files): the Q8_0 read is on by default (owner yes
@@ -4722,10 +4716,11 @@ int main(int argc, char** argv) {
                              "session, which a layer split does not have; run them without --layer-split\n");
         return 2;
     }
+    const auto* head_validation = !o.native_preset.empty() && o.native_head_gguf == o.native_preset
+                                      ? &native_validation : nullptr;
     if (!o.native_head_gguf.empty()) {
         try {
-            o.native_head_shards = o.native_head_gguf == o.native_preset ? o.native_shards
-                                                                         : strata::gguf_split_paths(o.native_head_gguf);
+            o.native_head_shards = head_validation ? o.native_shards : strata::gguf_split_paths(o.native_head_gguf);
         } catch (const std::exception& e) {
             std::fprintf(stderr, "strata generate: --native-head-gguf %s: %s\n", o.native_head_gguf.c_str(), e.what());
             return 2;
@@ -5070,7 +5065,7 @@ int main(int argc, char** argv) {
             // against the shapes this engine's kernels are built for.  The expert count and top-k are run-time
             // sizes: a pruned variant (GSQ-RCO Coder) ships fewer experts than the canonical 512x10.
             try {
-                strata::GgufFile model_gguf(o.native_shards.front());   // the metadata shard
+                const strata::GgufFile model_gguf(o.native_shards.front(), strata::GgufFile::Mapping::OnPayload);
                 std::string gerr;
                 if (!strata::core::geometry_from_gguf(model_gguf, g, K, gerr)) {
                     std::fprintf(stderr, "strata generate: %s\n", gerr.c_str());
@@ -5203,8 +5198,10 @@ int main(int argc, char** argv) {
             return 2;
         }
         const auto embed_t0 = std::chrono::steady_clock::now();
-        if (!native_embed.load(o.embd_gguf.empty() ? o.native_shards : std::vector<std::string>{o.embd_gguf}, g.n_embd,
-                               g.n_vocab, err)) {
+        const bool embed_ok = o.embd_gguf.empty()
+            ? native_embed.load(o.native_shards, g.n_embd, g.n_vocab, err, &native_validation)
+            : native_embed.load({o.embd_gguf}, g.n_embd, g.n_vocab, err);
+        if (!embed_ok) {
             std::fprintf(stderr, "strata generate: %s\n", err.c_str());
             return 1;
         }
@@ -6358,18 +6355,21 @@ int main(int argc, char** argv) {
     // projections, a small card was over-credited and `auto` gave it layers it could not hold: P40 24 GB + RTX 3070
     // 8 GB picked K=2 where K=16 is right (#1238, #880).  Every other run has its weights loaded already, so its
     // `cap` is net of them and this is 0 (nothing about those placements moves); CUDA0's are loaded too.
+    strata::core::SplitPoolIndex split_pool;  // populated only by the auto-trim pass below
     bool carve_ok = true;
     std::map<std::pair<int64_t, int64_t>, uint64_t> carve_memo, carve_dense_memo;   // the second: the projections' share of the first
     auto carve_bytes = [&](int64_t lb, int64_t le) -> uint64_t {
         if (!late_weights) return 0;
         const std::pair<int64_t, int64_t> key(lb, le);
         if (const auto it = carve_memo.find(key); it != carve_memo.end()) return it->second;
-        std::set<std::string> sk = skip_base;
-        add_foreign(lb, le, sk, false);
         uint64_t total = 0;
-        if (!strata::core::WeightTable::pool_bytes(o.pack, total, err, sk.empty() ? nullptr : &sk)) {
-            carve_ok = false;
-            return 0;
+        if (!split_pool.stage_bytes(lb, le, total)) {
+            std::set<std::string> sk = skip_base;
+            add_foreign(lb, le, sk, false);
+            if (!strata::core::WeightTable::pool_bytes(o.pack, total, err, sk.empty() ? nullptr : &sk)) {
+                carve_ok = false;
+                return 0;
+            }
         }
         if (!o.native_dense_gguf.empty()) {
             uint64_t dense = 0;
@@ -6425,23 +6425,29 @@ int main(int argc, char** argv) {
     std::vector<std::vector<std::string>> layer_rows((size_t) g.n_layers);   // the arena's blk.<l>. rows
     std::vector<int64_t> trim_prefix((size_t) g.n_layers + 1, 0);           // the bytes of layers [0, l)
     if (trim) {
-        if (std::FILE* f = std::fopen((o.pack + "/index.txt").c_str(), "rb")) {
-            char line[1024], name[256];
-            while (std::fgets(line, sizeof line, f))
-                if (line[0] != '#' && std::sscanf(line, "%255s", name) == 1 && std::strncmp(name, "blk.", 4) == 0 &&
-                    !skip.count(name) && std::strstr(name, "ple") == nullptr) {   // the PLE rows stay on every card (add_foreign keeps them too)
-                    const long l = std::strtol(name + 4, nullptr, 10);
-                    if (l >= 0 && l < g.n_layers) layer_rows[(size_t) l].push_back(name);
-                }
-            std::fclose(f);
+        // Reuse one parse for all the distinct stage prices AND the primary's
+        // leave-one-layer-out costs. A miss always uses the original scan.
+        if (!(late_weights && split_auto && skip == skip_base && split_pool.prepare(o.pack, skip, layer_rows))) {
+            if (std::FILE* f = std::fopen((o.pack + "/index.txt").c_str(), "rb")) {
+                char line[1024], name[256];
+                while (std::fgets(line, sizeof line, f))
+                    if (line[0] != '#' && std::sscanf(line, "%255s", name) == 1 && std::strncmp(name, "blk.", 4) == 0 &&
+                        !skip.count(name) && std::strstr(name, "ple") == nullptr) {   // the PLE rows stay on every card (add_foreign keeps them too)
+                        const long l = std::strtol(name + 4, nullptr, 10);
+                        if (l >= 0 && l < g.n_layers) layer_rows[(size_t) l].push_back(name);
+                    }
+                std::fclose(f);
+            }
         }
         for (int64_t l = 0; l < g.n_layers; ++l) {
-            std::set<std::string> without = skip;
-            without.insert(layer_rows[(size_t) l].begin(), layer_rows[(size_t) l].end());
             uint64_t rest = pool_bytes;
-            if (!strata::core::WeightTable::pool_bytes(o.pack, rest, err, &without)) {
-                std::fprintf(stderr, "strata generate: %s\n", err.c_str());
-                return 1;
+            if (!split_pool.without_layer(l, rest)) {
+                std::set<std::string> without = skip;
+                without.insert(layer_rows[(size_t) l].begin(), layer_rows[(size_t) l].end());
+                if (!strata::core::WeightTable::pool_bytes(o.pack, rest, err, &without)) {
+                    std::fprintf(stderr, "strata generate: %s\n", err.c_str());
+                    return 1;
+                }
             }
             trim_prefix[(size_t) l + 1] = trim_prefix[(size_t) l] + (int64_t) (pool_bytes - rest) +
                                           (int64_t) native_dense.bytes_in(l, l + 1);
@@ -7091,6 +7097,7 @@ int main(int argc, char** argv) {
                          (long long) split_at[i], (long long) (g.n_layers - 1));
             return 2;
         }
+    split_pool = {};  // the snapshot belongs to the search, never to the real loads
     // ---- the trimmed stage weights (see above): each card reloads only its own layers' dense weights.  Nothing
     // holds a pointer into the old copies yet but the PLE's six layer-1 weights, which are wired again.
     if (trim) {
@@ -7274,7 +7281,8 @@ int main(int argc, char** argv) {
         const bool last = i + 1 == stages.size();
         const strata::core::WeightRef* wo_s = st.wt.find("output.weight");
         if (wo_s == nullptr ||
-            (last && !o.native_head_gguf.empty() && !st.head.load(o.native_head_shards, g.n_embd, wo_s->ne1, err))) {
+            (last && !o.native_head_gguf.empty() &&
+             !st.head.load(o.native_head_shards, g.n_embd, wo_s->ne1, err, -1, head_validation))) {
             std::fprintf(stderr, "strata generate: layer split, CUDA%d head: %s%s\n", st.dev,
                          wo_s == nullptr ? "output.weight is missing" : err.c_str(),
                          wo_s == nullptr ? "" : vram_free_note().c_str());
@@ -7901,7 +7909,7 @@ int main(int argc, char** argv) {
     strata::core::NativeHead native_head;
     if (!o.native_head_gguf.empty() && !multi_gpu) {   // a layer split's head is on its last stage
         const auto head_t0 = std::chrono::steady_clock::now();
-        if (!native_head.load(o.native_head_shards, g.n_embd, n_vocab, err, o.peer_device)) {
+        if (!native_head.load(o.native_head_shards, g.n_embd, n_vocab, err, o.peer_device, head_validation)) {
             std::fprintf(stderr, "strata generate: %s%s%s\n", err.c_str(), vram_free_note().c_str(), vram_batch_hint(err, o.batch).c_str());
             return 1;
         }
@@ -16031,7 +16039,8 @@ int main(int argc, char** argv) {
         const bool lookup_enabled = o.suffix_draft > 0 || o.lookup_chain > 0;
         const int auto_sam_min = lookup_enabled ? strata::spec::SuffixDrafter::auto_sam_min_from_env() : 0;
         strata::spec::SuffixDrafter sfx(std::max(1, o.suffix_draft), 64,
-                                        lookup_enabled ? (size_t) o.max_context + 4096 : 0, auto_sam_min);
+                                        lookup_enabled ? (size_t) o.max_context + 4096 : 0, auto_sam_min,
+                                        lookup_enabled && strata::spec::SuffixDrafter::shelf_index_from_env());
         if (lookup_enabled) sfx.configure_from_env();
         strata::spec::DraftPolicy policy(S);   // MTP or lookup window, learned over the whole process
         strata::spec::DraftPolicy policy_idle(S);   // --draft auto: the other drafter's learned costs; swapped in with it when a request uses the other drafter
@@ -18842,7 +18851,7 @@ int main(int argc, char** argv) {
                     (void) cudaGetLastError();
                     move_spacer = nullptr;
                 }
-                const bool head_ok = native_head.load(o.native_head_shards, g.n_embd, n_vocab, err, o.peer_device);
+                const bool head_ok = native_head.load(o.native_head_shards, g.n_embd, n_vocab, err, o.peer_device, head_validation);
                 if (move_spacer != nullptr) (void) cudaFree(move_spacer);
                 if (!head_ok) {
                     std::printf("ERR restoring the native output head failed: %s\n", err.c_str());
@@ -24491,7 +24500,8 @@ int main(int argc, char** argv) {
         const bool lookup_enabled = o.suffix_draft > 0 || o.lookup_chain > 0;
         const int auto_sam_min = lookup_enabled ? strata::spec::SuffixDrafter::auto_sam_min_from_env() : 0;
         strata::spec::SuffixDrafter sfx(std::max(1, o.suffix_draft), 64,
-                                        lookup_enabled ? (size_t) o.max_context + 4096 : 0, auto_sam_min);
+                                        lookup_enabled ? (size_t) o.max_context + 4096 : 0, auto_sam_min,
+                                        lookup_enabled && strata::spec::SuffixDrafter::shelf_index_from_env());
         if (lookup_enabled) sfx.configure_from_env();
         strata::spec::DraftPolicy policy(o.spec);   // MTP or lookup window (see draft_policy.hpp)
         auto source_policy = policy;   // this generation's: committed outcomes only (observe_committed)
@@ -24613,7 +24623,28 @@ int main(int argc, char** argv) {
                                   nullptr, gated_proposal ? &generation : nullptr);
         };
         int win_cap = o.spec;   // the widest window the VRAM allows (lowered on an out-of-memory capture, see below)
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+        const char* phase_id = std::getenv("STRATA_SWIFT_PHASE_ID");
+        if (phase_id) {
+            if (!native_pack || multi_gpu || !use_mtp || spec_uses_df2 || spec_trace == nullptr ||
+                n_prompt != 32768 || (max_new != 2048 && max_new != 8192) ||
+                std::strlen(phase_id) != 16 || std::strspn(phase_id, "0123456789abcdef") != 16) {
+                std::fprintf(stderr, "strata: invalid Swift phase profiling run\n");
+                return 1;
+            }
+            std::fprintf(stderr, "strata: Swift phases %s pid=%ld (synchronized diagnostic only)\n",
+                         phase_id, (long) getpid());
+        }
+        strata::core::SwiftPhases phases(phase_id);
+        auto drain = [] { return cudaDeviceSynchronize() == cudaSuccess; };
+#endif
         while ((int64_t) produced.size() < max_new) {
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+            if (phase_id && !phases.begin(produced.size(), drain)) {
+                std::fprintf(stderr, "strata: Swift phase drain or ROCTx unavailable\n");
+                return 1;
+            }
+#endif
             const Clock::time_point t0 = Clock::now();
             bool dfr_lookup = false;
             int dfr_T = 0, dfr_match = 0;
@@ -24754,7 +24785,14 @@ int main(int argc, char** argv) {
             else if (strata::spec::mtp_q_applies(use_mtp, spec_uses_df2, use_mtp && mtp.prob(), from_sfx, first_window, T_mtp) && o.spec_corrupt <= 0)
                 ver.set_spec_q(mtp.spec_q(), T_mtp - 1);
             const auto decode_pool_fn = use_mtp && mtp.prob() ? &drive_pool_multi_invariant : &drive_pool_multi;
-            if (!ver.run(T, window.data(), p, decode_pool_fn, &drive, outv.data(), err)) {
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+            if (phase_id && !phases.window(rounds, produced.size(), T, from_sfx)) return 1;
+#endif
+            const bool verified = ver.run(T, window.data(), p, decode_pool_fn, &drive, outv.data(), err);
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+            if (phase_id) phases.verified();
+#endif
+            if (!verified) {
                 // The graph of a window size is captured the first time it is used, and the draft source took VRAM: when the capture runs
                 // out of memory the window gets one row narrower (the widths below it are already captured) instead of the run failing.
                 if (T > 2 && !first_window && !gated_proposal && err.find("out of memory") != std::string::npos) {
@@ -24876,6 +24914,12 @@ int main(int argc, char** argv) {
             if (gated_proposal && !initial_round) source_policy.observe_committed(from_sfx, from_sfx ? T : std::min(S_mtp, room), a, sfx_match);
             if (gated_proposal && !initial_round && timed_round)   // p has advanced: the window was p - a - 1 ..
                 source_policy.defer_cost(std::max<int64_t>(p - a - 2 + T, p + S_mtp), T, round_ms);
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+            if (phase_id && !phases.finish(produced.size(), drain)) {
+                std::fprintf(stderr, "strata: Swift phase completion failed\n");
+                return 1;
+            }
+#endif
             if (spec_trace != nullptr && timed_round) {
                 std::fprintf(spec_trace, "%d %d %d %.3f", T, a, from_sfx ? 1 : 0, round_ms);
                 for (int i = 0; i < o.spec - 1; ++i) std::fprintf(spec_trace, " %.4f", (double) dwin[(size_t) i]);

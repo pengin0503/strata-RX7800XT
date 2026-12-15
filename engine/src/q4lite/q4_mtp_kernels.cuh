@@ -42,35 +42,17 @@ __device__ __forceinline__ void mtp_lds_barrier() {
     STRATA_HIP_LDS_BARRIER();
 }
 
-#if defined(__HIPCC__) && (!defined(__AMDGCN_WAVEFRONT_SIZE) || __AMDGCN_WAVEFRONT_SIZE == 32) && \
-    (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
-     defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__))
-#define STRATA_Q4_MTP_DPP_W32 1
+__device__ __forceinline__ float mtp_nt_f32(const float* p) {
+#if defined(__HIP_PLATFORM_AMD__) && defined(__HIP_DEVICE_COMPILE__)
+    return __builtin_nontemporal_load(p);
 #else
-#define STRATA_Q4_MTP_DPP_W32 0
-#endif
-
-template <int M>
-__device__ __forceinline__ float mtp_shfl_xor_f32(float v) {
-#if STRATA_Q4_MTP_DPP_W32
-    const int x = __float_as_int(v);
-    if constexpr (M == 16) return __int_as_float(__builtin_amdgcn_permlanex16(x, x, 0x76543210u, 0xfedcba98u, false, false));
-    else return __int_as_float(__builtin_amdgcn_update_dpp(x, x, 0x160 | M, 0xF, 0xF, false));
-#elif defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN_WAVEFRONT_SIZE) && (__AMDGCN_WAVEFRONT_SIZE == 64)
-    return __shfl_xor(v, M, 32);
-#else
-    return __shfl_xor_sync(0xFFFFFFFFu, v, M);
+    return *p;
 #endif
 }
 
-// 32-lane sub-wave reduction: Wave32 DPP (permlanex16 + row_xmask) on gfx11/gfx12, warp shuffle on CUDA, 32-lane partitioned shuffle on Wave64 HIP.
+// 32-lane sub-wave reduction: canonical Wave32 DPP (permlanex16 + sum-safe row_xmask) on gfx11/gfx12, warp shuffle on CUDA/Wave64 HIP.
 __device__ __forceinline__ float mtp_warp32_reduce_sum(float v) {
-    v += mtp_shfl_xor_f32<16>(v);
-    v += mtp_shfl_xor_f32<8>(v);
-    v += mtp_shfl_xor_f32<4>(v);
-    v += mtp_shfl_xor_f32<2>(v);
-    v += mtp_shfl_xor_f32<1>(v);
-    return v;
+    return strata::core::wave32_reduce_sum_f32(v);
 }
 
 // ---- small kernels
@@ -112,6 +94,28 @@ __global__ void __launch_bounds__(256, 4) rms_rows_w32_kernel(const float* __res
         const float4 ww1 = w4[threadIdx.x + 256];
         o4[threadIdx.x] = make_float4(v0.x * inv * ww0.x, v0.y * inv * ww0.y, v0.z * inv * ww0.z, v0.w * inv * ww0.w);
         o4[threadIdx.x + 256] = make_float4(v1.x * inv * ww1.x, v1.y * inv * ww1.y, v1.z * inv * ww1.z, v1.w * inv * ww1.w);
+        return;
+    }
+    if (dim == 8192) {
+        float4 vx[8];
+        float acc = 0.0f;
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            vx[k] = x4[threadIdx.x + k * 256];
+            acc += (vx[k].x * vx[k].x + vx[k].y * vx[k].y) + (vx[k].z * vx[k].z + vx[k].w * vx[k].w);
+        }
+        acc = mtp_warp32_reduce_sum(acc);
+        if ((threadIdx.x & 31) == 0) sh[threadIdx.x >> 5] = acc;
+        mtp_lds_barrier();
+        float tot = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) tot += sh[i];
+        const float inv = rsqrtf(tot * (1.0f / 8192.0f) + eps);
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const float4 ww = w4[threadIdx.x + k * 256];
+            o4[threadIdx.x + k * 256] = make_float4(vx[k].x * inv * ww.x, vx[k].y * inv * ww.y, vx[k].z * inv * ww.z, vx[k].w * inv * ww.w);
+        }
         return;
     }
     float acc = 0.0f;
@@ -181,6 +185,7 @@ __global__ void __launch_bounds__(256, 4) hc_up_mix_f32_w32_kernel(
     const float* __restrict__ w_up, const float* __restrict__ t_in, const float* __restrict__ hn,
     int hc, int D, int hc_rank, float* __restrict__ xout) {
     __shared__ __align__(16) float st[256];
+    __shared__ __align__(16) float s_out[8];
     const int tok = blockIdx.y;
     const float inv_hc = 1.0f / static_cast<float>(hc);
     const float* t_row = t_in + static_cast<size_t>(tok) * hc_rank;
@@ -191,22 +196,33 @@ __global__ void __launch_bounds__(256, 4) hc_up_mix_f32_w32_kernel(
     mtp_lds_barrier();
     const int wid = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
-    const int d = blockIdx.x * 8 + wid;
-    if (d >= D) return;
-    const size_t tok_hd = static_cast<size_t>(tok) * hc * D;
-    float mix = 0.0f;
-    for (int c = 0; c < hc; ++c) {
-        const size_t row = static_cast<size_t>(c) * D + d;
-        const float* w_row = w_up + row * hc_rank;
-        float uv = 0.0f;
-        for (int r = lane; r < hc_rank; r += 32) uv += w_row[r] * st[r];
-        uv = mtp_warp32_reduce_sum(uv);
-        if (lane == 0) {
-            const float sig = 1.0f / (1.0f + expf(-uv));
-            mix += sig * hn[tok_hd + row];
+    const int d0 = blockIdx.x * 8;
+    const int d = d0 + wid;
+    if (d < D) {
+        const size_t tok_hd = static_cast<size_t>(tok) * hc * D;
+        float mix = 0.0f;
+        for (int c = 0; c < hc; ++c) {
+            const size_t row = static_cast<size_t>(c) * D + d;
+            const float* w_row = w_up + row * hc_rank;
+            float uv = 0.0f;
+            for (int r = lane; r < hc_rank; r += 32) uv += mtp_nt_f32(w_row + r) * st[r];
+            uv = mtp_warp32_reduce_sum(uv);
+            if (lane == 0) {
+                const float sig = 1.0f / (1.0f + expf(-uv));
+                mix += sig * hn[tok_hd + row];
+            }
         }
+        if (lane == 0) s_out[wid] = mix * inv_hc;
     }
-    if (lane == 0) xout[static_cast<size_t>(tok) * D + d] = mix * inv_hc;
+    mtp_lds_barrier();
+    float* dst = xout + static_cast<size_t>(tok) * D + d0;
+    if (d0 + 7 < D && ((reinterpret_cast<uintptr_t>(dst) & 15u) == 0u)) {
+        if (threadIdx.x < 2) {
+            *reinterpret_cast<float4*>(dst + threadIdx.x * 4) = *reinterpret_cast<const float4*>(s_out + threadIdx.x * 4);
+        }
+    } else if (threadIdx.x < 8 && d0 + threadIdx.x < D) {
+        dst[threadIdx.x] = s_out[threadIdx.x];
+    }
 }
 
 }  // namespace
@@ -713,7 +729,7 @@ bool Q4Mtp::Impl::body(int n, const float* d_R, const int* ids_dev, int mode, in
         rms_rows_kernel<<<n, 256, 0, s>>>(d_R, hid_n1, HD, c.eps, HN);
     }
     L::gemv_f32(fc_hid, D, D, HN, n * c.hc, H2, s);
-    if (w32 && (D & 3) == 0 && is_aligned16(H2) && is_aligned16(e2) && is_aligned16(Rm)) {
+    if ((D & 3) == 0 && is_aligned16(H2) && is_aligned16(e2) && is_aligned16(Rm)) {
         add_bcast_w32_kernel<<<dim3(((D >> 2) + 255) >> 8, n), 256, 0, s>>>(H2, e2, c.hc, D, Rm);
     } else {
         add_bcast_kernel<<<dim3((HD + 255) >> 8, n), 256, 0, s>>>(H2, e2, c.hc, D, Rm);
@@ -746,7 +762,7 @@ bool Q4Mtp::Impl::body(int n, const float* d_R, const int* ids_dev, int mode, in
     L::gemv_f32(sh_g, c.I_shared, D, x, n, shg, s);
     L::gemv_f32(sh_u, c.I_shared, D, x, n, shu, s);
     const int n_sh = n * c.I_shared;
-    if (w32 && (n_sh & 3) == 0 && is_aligned16(shg) && is_aligned16(shu) && is_aligned16(sha)) {
+    if ((n_sh & 3) == 0 && is_aligned16(shg) && is_aligned16(shu) && is_aligned16(sha)) {
         const int n_sh4 = n_sh >> 2;
         swiglu_w32_kernel<<<(n_sh4 + 255) >> 8, 256, 0, s>>>(shg, shu, n_sh4, sha);
     } else {

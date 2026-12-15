@@ -57,6 +57,11 @@ ARMS = {
                     {"GDN_SPLIT": "0", "GDN_COMMIT_SPLIT": "1", "COMMIT_BATCH": "1", "GDN_FUSE_HISTORY": "0"}),
     "gdn-history": ("GDN_FUSE_HISTORY", "0", "1",
                     {"GDN_SPLIT": "0", "GDN_COMMIT_SPLIT": "1", "COMMIT_BATCH": "1", "GDN_ROLLING_COMMIT": "1"}),
+    "shelf-qsa-dense": ("SHELF_QSA_DENSE", "0", "1", {"SHELF_QSA_PROBE": "1"}),
+    "shelf-ngram": ("SHELF_NGRAM", "0", "1", {"SHELF_NGRAM_PROBE": "1"}),
+    "shelf-periodic": ("SHELF_PERIODIC", "0", "1", {"SHELF_NGRAM_PROBE": "1"}),
+    "qsa-prefix": ("QSA_PREFIX", "0", "1", {}),
+    "shelf-qsa-wave": ("SHELF_QSA_WAVE", "0", "1", {"QSA_PREFIX": "1"}),
     "guard": ("VERIFY_FUSED_GUARD", "0", "1", {"ARGMAX_ROWS": "1", "NAN_GUARD": "1"}),
     "commit-batch": ("COMMIT_BATCH", "0", "1", {"GDN_SPLIT": "0", "GDN_COMMIT_SPLIT": "1"}),
     "mtp-copy": ("MTP_MULTI_COPY", "0", "1", {}),
@@ -75,6 +80,10 @@ ARMS = {
     "dpp": ("ATTN_RDNA3_DPP", "0", "1", {}),
     # The Q8_0 PLE uses the generic upload branch, not the IQ4_NL compact layout.
     "ple-copy": ("PLE_COPY_STREAM_GENERIC", "0", "1", {"PLE_COMPACT": "0"}),
+    "ple-q8-transfer": ("PLE_Q8_TRANSFER", "0", "1", {"PLE_TRANSFER_PROBE": "1", "PLE_BATCH": "1",
+                                                      "PLE_COPY_STREAM_GENERIC": "1", "PLE_COMPACT": "0"}),
+    "ple-q8-image": ("PLE_Q8_IMAGE", "0", "1", {"PLE_Q8_TRANSFER": "1", "PLE_TRANSFER_PROBE": "1",
+                                                "PLE_BATCH": "1", "PLE_COPY_STREAM_GENERIC": "1", "PLE_COMPACT": "0"}),
     "swizzle": ("RDNA3_WMMA_SWIZZLE", "0", "1", {}),
     "dense-fusion": ("FUSE_DENSE_PROJ", "0", "1", {}),
     "autosam": ("MTP_AUTOSAM", "0", "1", {"MTP_AUTOSAM_MIN_MATCH": "4"}),
@@ -133,7 +142,9 @@ def clean_env():
 def arm_env(arm, cap_mib=DISPLAY_CAP_MIB):
     require(not isinstance(cap_mib, bool) and cap_mib in VALID_CAP_MIBS,
             f"invalid VRAM cap: {cap_mib} (expected {DISPLAY_CAP_MIB} display or {HEADLESS_CAP_MIB} headless)")
-    flag, a, b, extra = ARMS[arm]
+    # Only the long suite accepts a binary contrast. No switch or other
+    # prerequisite may differ when the executable itself is the treatment.
+    flag, a, b, extra = (None, None, None, {}) if arm == "binary" else ARMS[arm]
     if flag in PRESENCE_ONLY_FLAGS:
         require(a is None, f"presence-only flag {flag} must be unset (None) in baseline arm A, not {a!r}")
     for key, val in extra.items():
@@ -187,6 +198,44 @@ def lt_launches(text, side):
     return sorted({f"{dtype} {t} {n} {k} {solution}" for _, dtype, t, n, k, solution in found})
 
 
+def ple_transfer(text, side, tokens, *, image=False):
+    """Verify the actual layouts submitted to the batched consumer, including short FP32 tails."""
+    chunks = []
+    offset = 0
+    for line in text.splitlines():
+        if "strata PLE transfer:" not in line:
+            continue
+        match = re.fullmatch(
+            r"strata PLE transfer: offset=(\d+) tokens=(\d+) direct_q8=1 batch=1 side=1 "
+            r"packed=([01]) bytes=(\d+) early=([01]) host_wait_us=(\d+)", line)
+        require(match, "malformed or inactive Swift PLE transfer")
+        start, count, packed, size, early, wait = map(int, match.groups())
+        require(start == offset and 0 < count <= 16384 and offset + count <= tokens,
+                "invalid PLE transfer chunk coverage")
+        require(packed == ((image or side == "B") and count >= 4096) and size == count * (2176 if packed else 8192),
+                "wrong PLE transfer layout or payload")
+        chunks.append(dict(offset=start, tokens=count, packed=packed, bytes=size, early=early, host_wait_us=wait))
+        offset += count
+    require(offset == tokens and any(c["tokens"] >= 4096 for c in chunks),
+            "missing or incomplete eligible PLE transfer")
+    if image:
+        packed_chunks = [chunk for chunk in chunks if chunk["packed"]]
+        markers = [line for line in text.splitlines() if "strata PLE image:" in line]
+        require(len(markers) == len(packed_chunks), "missing or extra PLE image dispatch")
+        for chunk, line in zip(packed_chunks, markers, strict=True):
+            marker = re.fullmatch(
+                r"strata PLE image: offset=(\d+) tokens=(\d+) native=([01]) f16=([01]) low=([01]) "
+                r"expanded=(\d+) fused=(\d+)", line)
+            require(marker, "malformed PLE image evidence")
+            start, count, native, f16, low, expanded, fused = map(int, marker.groups())
+            require(start == chunk["offset"] and count == chunk["tokens"] and not (f16 and low),
+                    "inconsistent PLE image layout or coverage")
+            require(0 < expanded + fused <= count and (expanded == 0 if side == "B" else fused == 0),
+                    "wrong PLE image dispatch")
+            chunk.update(native=native, f16=f16, low=low, expanded=expanded, fused=fused)
+    return chunks
+
+
 def ranking(path, *, learned=False):
     """Check the STRP v1 pairs and inverse table written by write_expert_profile."""
     N = 40 * 256
@@ -216,9 +265,27 @@ def input_stamp(path):
     return info.st_size, info.st_mtime_ns, info.st_dev, info.st_ino, info.st_ctime_ns
 
 
-def validate_assets(a, prompts, arm=None, candidate=None):
+def input_hash(path, stamp, cache):
+    """Reuse only within one in-process suite with a pinned file identity."""
+    if cache is not None and path in cache:
+        original, digest = cache[path]
+        require(stamp == original == input_stamp(path), f"input changed during suite: {path}")
+        return digest
+    digest = sha(path)
+    if cache is not None:
+        require(input_stamp(path) == stamp, f"input changed while hashing: {path}")
+        cache[path] = stamp, digest
+    return digest
+
+
+def validate_assets(a, prompts, arm=None, candidate=None, *, hash_cache=None):
+    if arm in {"qsa-prefix", "shelf-qsa-wave"}:
+        require(8192 <= a.max_context // 4 + 2 <= 11264, f"{arm} needs register<11> stride 8192..11264")
     pack, mtp = a.pack, a.mtp
-    files = [a.binary, a.native, a.ple, a.profile, *prompts, a.vocab,
+    candidate_binary = getattr(a, "candidate_binary", None)
+    require((arm == "binary") == bool(candidate_binary), "binary comparison requires exactly two executables")
+    binaries = [a.binary, candidate_binary] if candidate_binary else [a.binary]
+    files = [*binaries, a.native, a.ple, a.profile, *prompts, a.vocab,
              *(pack / f for f in ("index.txt", "dense.bin", "native_experts.txt",
                                    "experts.bin", "experts.bin.src.json", "conversions.json")),
              *(mtp / f for f in ("dense.txt", "dense.bin", "experts.txt", "experts.bin"))]
@@ -245,10 +312,14 @@ def validate_assets(a, prompts, arm=None, candidate=None):
         require(any(len(row) >= 6 and row[0] in ("bf16", "f16") and row[1] == row[3]
                     and row[1] in ("8192", "4096", "2048", "512") and row[2] == "2048"
                     for row in rows[1:]), "missing calibrated Swift N x 2048 projections")
-    require(os.access(a.binary, os.X_OK), "binary is not executable")
-    bin_names = (a.binary.name, a.binary.resolve().name)
-    require(not any(_STRATA_MIX_RE.search(name) for name in bin_names),
-            "use the native Swift strata executable, not strata-mix")
+    for binary in binaries:
+        require(os.access(binary, os.X_OK), f"binary is not executable: {binary}")
+        require(not any(_STRATA_MIX_RE.search(name) for name in (binary.name, binary.resolve().name)),
+                "use the native Swift strata executable, not strata-mix")
+    binary_hashes = {}
+    if candidate_binary:
+        binary_hashes = {b: input_hash(b, stamps[b], hash_cache) for b in binaries}
+        require(len(set(binary_hashes.values())) == 2, "need two distinct executable SHA-256 digests")
     require(a.native.resolve() != a.ple.resolve(), "need separate native and PLE assets")
     require("swift" in str(a.native).lower(), "use an explicitly Swift-named native path")
     require(_PLE_Q8_RE.search(a.ple.name), "expected PLE-Q8_0.gguf")
@@ -315,7 +386,14 @@ def validate_assets(a, prompts, arm=None, candidate=None):
         pack / "experts.bin": metadata["experts_sha256"],
     }
     for path, expected in digests.items():
-        require(sha(path) == expected, f"stale or mismatched iq_pack digest: {path}")
+        require(input_hash(path, stamps[path], hash_cache) == expected, f"stale or mismatched iq_pack digest: {path}")
+    if candidate_binary:
+        # Pin even large PLE/MTP files to the exact bytes in this comparison.
+        # These hashes identify inputs, not proof of upstream provenance.
+        digests.update(binary_hashes)
+        for path in stamps:
+            if path not in digests:
+                digests[path] = input_hash(path, stamps[path], hash_cache)
     require(all(input_stamp(path) == stamp for path, stamp in stamps.items()), "input changed during preflight")
     return stamps, vocab, len(ids), digests
 
@@ -335,6 +413,29 @@ def _cold_bytes_per_layer(prompt_tokens):
     return pages * 2048
 
 
+def shelf_qsa_evidence(text, side):
+    matches = re.findall(r"^prefill Shelf QSA dense: batches=(\d+) rows=(\d+)$", text, re.M)
+    require(matches, "missing Shelf QSA prefill dispatch evidence")
+    batches, rows = 0, 0
+    for raw_b, raw_r in matches:
+        b, r = int(raw_b), int(raw_r)
+        require(0 <= b <= r and bool(b) == bool(r), "inconsistent Shelf QSA dense batch count")
+        batches += b
+        rows += r
+    require(bool(batches) == (side == "B"), "wrong Shelf QSA dense path or no eligible scorer batch")
+    return {"batches": batches, "rows": rows}
+
+
+def shelf_ngram_evidence(text, side, arm):
+    expected = (str(int(side == "B" and arm == "shelf-ngram")),
+                str(int(side == "B" and arm == "shelf-periodic")))
+    configured = re.findall(r"^strata Shelf ngram: index=([01]) periodic=([01])$", text, re.M)
+    require(configured and all(pair == expected for pair in configured), "wrong Shelf n-gram configuration")
+    repeated = bool(re.search(r"^strata Shelf ngram: periodic proposal produced$", text, re.M))
+    require(not repeated or expected[1] == "1", "periodic proposal on disabled Shelf arm")
+    return {"index": expected[0] == "1", "periodic": expected[1] == "1", "periodic_proposed": repeated}
+
+
 def kv_evidence(text, arm, side, resident, context, prompt_tokens):
     actual = _KV_STREAM_RE.findall(text)
     rounded = (resident + 3) // 4 * 4
@@ -350,7 +451,7 @@ def kv_evidence(text, arm, side, resident, context, prompt_tokens):
     return {"resident": rounded, "context": context, "cold_bytes_per_layer": saved}
 
 
-def validate(a):
+def validate(a, *, hash_cache=None):
     require((a.arm == "lt-warm") == bool(a.lt_tuning), "--lt-tuning is required only for --arm lt-warm")
     require((a.arm == "compute-profile") == bool(a.compute_card),
             "--compute-card is required only for --arm compute-profile")
@@ -367,7 +468,8 @@ def validate(a):
     if needle_passed is not None:
         require(needle_total > 0 and 0 <= needle_passed <= needle_total,
                 "invalid --needle-passed / --needle-total counts")
-    stamps, vocab, draft, digests = validate_assets(a, [a.tokens], a.arm, a.candidate_profile)
+    stamps, vocab, draft, digests = validate_assets(
+        a, [a.tokens], a.arm, a.candidate_profile, hash_cache=hash_cache)
     require(4096 <= a.max_context <= 1048576, "context must be between 4096 and 1048576 cells")
     require(a.kv_resident == 0 or 4096 <= a.kv_resident < a.max_context, "invalid streamed KV window")
     prompt = read_prompt(a.tokens, vocab, a.max_new, a.max_context)
@@ -376,6 +478,7 @@ def validate(a):
     require(a.arm != "kv-cold-q4" or _cold_bytes_per_layer(len(prompt)) > 0,
             "cold KV needs a whole page between the sink and recent window")
     require(a.arm != "ple-copy" or len(prompt) - 1 > 16384, "PLE overlap needs multiple prefill chunks")
+    require(a.arm not in {"ple-q8-transfer", "ple-q8-image"} or len(prompt) - 1 >= 4096, "PLE transfer requires >=4096 prefill tokens")
     require(a.decode_bin_tokens == 0 or a.decode_bin_tokens >= 8, "--decode-bin-tokens must be 0 or >= 8")
     require(a.repeats >= 3, "at least three timed pairs required")
     return stamps, prompt, vocab, draft, digests
@@ -405,6 +508,10 @@ def command(a, side):
         # subprocess.run(timeout=...) would SIGKILL the restoration trap.
         return ["bash", str(COMPUTE_WRAPPER), "--gpu-profile-only", "--card", a.compute_card, "--",
                 "timeout", "--signal=TERM", "--kill-after=10s", "1800s", *cmd]
+    if getattr(a, "stop_eos", False):
+        cmd.insert(-2, "--stop-eos")  # keep --max-new COUNT last for the quality launch
+    if a.arm == "binary" and side == "B":
+        cmd[0] = str(a.candidate_binary)
     return cmd
 
 
@@ -534,7 +641,7 @@ def spec_totals(text, count):
     return dict(rounds=rounds, width=width, accepted=accepted, drafts=drafts)
 
 
-def decode_bins(path, text, count, step, decode_ms):
+def decode_bins(path, text, count, step, decode_ms, *, context_left=None, windows=None):
     """Single-run native STRATA_SPEC_TRACE, not --serve. Keep each round's full cost
     and emitted burst together, reporting actual 1-based boundaries instead of
     interpolating across them. Token 1 belongs to TTFT and has no trace record.
@@ -543,33 +650,46 @@ def decode_bins(path, text, count, step, decode_ms):
     width = totals["width"]
     emitted, rounds, accepted, drafts = 1, 1, 0, 0
     bins = []
-    start, boundary, in_bin, ms, elapsed = 2, min(step, count), 0, 0.0, 0.0
+    # generate.cpp prints %.3f milliseconds. Sum integer microseconds:
+    # 10.100 + 20.200 must tie 10.000 + 20.300 even in a zero-tolerance
+    # comparison. Only rounds after the first have trace entries.
+    start, boundary, in_bin, bin_us, elapsed_us = 2, min(step, count), 0, 0, 0
+    require(math.isfinite(decode_ms * 1000) and decode_ms > 0, "invalid reported decode time")
+    max_us = round(decode_ms * 1000) + 50 + (totals["rounds"] - 1) * 0.5
     with path.open() as stream:
         for line in stream:
             t, a, sfx, duration, *probs = line.split()
-            t, a, duration = int(t), int(a), float(duration)
+            t, a = int(t), int(a)
             require(emitted < count and 0 <= a < t <= width and sfx in ("0", "1")
                     and (sfx == "1" or t <= 3), "invalid trace window")
-            require(math.isfinite(duration) and duration > 0 and
-                    len(probs) == width - 1 and all(0 <= float(p) <= 1 for p in probs),
+            stamp = re.fullmatch(r"([0-9]+)(?:\.([0-9]{1,3}))?", duration)
+            require(stamp, "invalid trace timing")
+            us = int(stamp[1]) * 1000 + int((stamp[2] or "").ljust(3, "0"))
+            require(us > 0 and len(probs) == width - 1 and all(0 <= float(p) <= 1 for p in probs),
                     "invalid trace timing/probability")
+            # p = prompt_tokens - 1 + emitted. The last burst can exceed
+            # --max-new but the entire verification window must fit.
+            require(context_left is None or emitted - 1 + t <= context_left,
+                    "trace window exceeds available context")
+            if windows is not None:
+                windows.append((emitted, t, a, int(sfx)))
             rounds += 1
             accepted += a
             drafts += t - 1
             emitted = min(count, emitted + a + 1)  # final window can exceed --max-new
             in_bin += 1
-            ms += duration
-            elapsed += duration
+            bin_us += us
+            elapsed_us += us
+            require(elapsed_us <= max_us, "trace exceeds reported decode time")
             if emitted >= boundary:
                 n = emitted - start + 1
                 bins.append(dict(first_token=start, last_token=emitted, tokens=n,
-                                 rounds=in_bin, round_ms=ms, tok_s=n * 1000 / ms))
-                start, boundary, in_bin, ms = emitted + 1, min(boundary + step, count), 0, 0.0
+                                 rounds=in_bin, round_us=bin_us, round_ms=bin_us / 1000,
+                                 tok_s=n * 1_000_000 / bin_us))
+                start, boundary, in_bin, bin_us = emitted + 1, min(boundary + step, count), 0, 0
     require(emitted == count and (rounds, accepted, drafts) ==
             (totals["rounds"], totals["accepted"], totals["drafts"]),
             "incomplete or inconsistent speculative trace")
-    # stdout rounds total time to 0.1 ms, the trace to 0.001 ms per round.
-    require(elapsed <= decode_ms + 0.05 + rounds * 0.0005, "trace exceeds reported decode time")
     return bins
 
 
@@ -620,12 +740,15 @@ def quality_kl(x, y, exact):
     if memoryview(x).cast("B") == memoryview(y).cast("B"):
         require(all(map(math.isfinite, x)), "non-finite committed logits")
         return 0.0
-    require(not exact, "warming changed committed logits")
+    require(not exact, "exact-path comparison changed committed logits")
     return compute_row_kl(x, y)
 
 
-def run(a):
-    stamps, prompt, vocab, draft, digests = validate(a)
+def run(a, *, hash_cache=None, dump_dir=None, check_run=None, pinned_inputs=None):
+    """Return the report and verified output IDs. Suite-only scratch is caller-owned."""
+    stamps, prompt, vocab, draft, digests = validate(a, hash_cache=hash_cache)
+    if pinned_inputs is not None:
+        require(stamps.items() <= pinned_inputs.items(), "input changed during suite preflight")
     vram = detect_vram() if a.vram_profile == "auto" else {"cap_mib": DISPLAY_CAP_MIB, "reason": "display default"}
     require(vram["cap_mib"] in VALID_CAP_MIBS, f"invalid detected VRAM cap: {vram['cap_mib']}")
     headless = vram["cap_mib"] == HEADLESS_CAP_MIB
@@ -635,7 +758,7 @@ def run(a):
         "decode_bin_tokens": a.decode_bin_tokens,
         "draft_tokens": draft, "prompt_tokens": len(prompt), "target_vocab": vocab,
         "inputs": {str(f): {"bytes": n, "mtime_ns": m, "sha256": digests.get(f)
-                           or (sha(f) if f == a.binary or n < 128 << 20 else None)}
+                           or (input_hash(f, stamps[f], hash_cache) if f == a.binary or n < 128 << 20 else None)}
                    for f, (n, m, *_) in stamps.items()},
         "commands": {side: command(a, side) for side in "AB"},
         "env": dict(zip("AB", arm_env(a.arm, vram["cap_mib"]))), "runs": [], "kl_limit": LIMIT,
@@ -652,8 +775,7 @@ def run(a):
     if a.nibble_layer is not None:
         report["env"]["B"]["STRATA_HIP_NIBBLE_LAYER"] = str(a.nibble_layer)
     if a.dry_run:
-        print(json.dumps(report, indent=2))
-        return
+        return report, []
 
     power = compute_profile_plan(a.compute_card) if a.compute_card else None
     if power:
@@ -671,7 +793,8 @@ def run(a):
             raise
 
     def check_inputs():
-        for f, stamp in stamps.items():
+        # A multi-case suite also pins the other prompts across every launch.
+        for f, stamp in (pinned_inputs or stamps).items():
             require(input_stamp(f) == stamp, f"input changed: {f}")
 
     def launch(label, side, count, dump=None):
@@ -722,6 +845,15 @@ def run(a):
         if side == "B" and a.arm == "resident-router":
             require("experimental Swift resident routing ranks 7..8" in diagnostic,
                     "Swift resident routing not active (requires partial residency and device-hit plan)")
+        if a.arm in {"qsa-prefix", "shelf-qsa-wave"}:
+            # Selection at launch/capture, not evidence of sparse work or GPU execution.
+            wave = a.arm == "shelf-qsa-wave"
+            kind = "shelf-wave" if wave and side == "B" else "prefix"
+            lines = [line for line in diagnostic.splitlines()
+                     if line.startswith("qsa topk: gfx1101 ") and " register<11>" in line]
+            expected = f"qsa topk: gfx1101 {kind} register<11> selected stride={a.max_context // 4 + 2}"
+            require(not lines if not wave and side == "A" else bool(lines) and all(line == expected for line in lines),
+                    f"{a.arm}: missing or unexpected register<11> dispatch")
         if side == "B" and a.arm == "nibble-layer":
             require(f"Swift mirror layer {a.nibble_layer}: 276 MiB, 256 GGUF round trips" in diagnostic,
                     "Swift one-layer nibble mirror not initialized (requires the optional HIP build)")
@@ -748,19 +880,34 @@ def run(a):
             require(0 < swaps <= tail <= misses and remaining == misses - swaps,
                     "zero or inconsistent Swift decode swaps")
             metrics["resident_router"] = dict(tail_nonres=tail, swaps=swaps, before=misses, after=remaining)
+        if a.arm == "shelf-qsa-dense":
+            metrics["shelf_qsa_dense"] = shelf_qsa_evidence(diagnostic, side)
+        if a.arm in {"shelf-ngram", "shelf-periodic"}:
+            metrics["shelf_ngram"] = shelf_ngram_evidence(diagnostic, side, a.arm)
         if a.arm in STREAMED_KV_ARMS:
             metrics["kv"] = kv_evidence(diagnostic, a.arm, side, a.kv_resident, a.max_context, len(prompt))
         if trace:
-            metrics["decode_bins"] = decode_bins(trace, output, count, a.decode_bin_tokens, metrics["decode_ms"])
+            metrics["decode_bins"] = decode_bins(
+                trace, output, count, a.decode_bin_tokens, metrics["decode_ms"],
+                context_left=a.max_context - len(prompt))
+        # Process wall time includes init and shutdown, unlike engine TTFT.
+        require(math.isfinite(elapsed) and elapsed > 0, "invalid process elapsed seconds")
+        metrics["process_seconds"] = elapsed
+        if a.arm in {"ple-q8-transfer", "ple-q8-image"}:
+            image = a.arm == "ple-q8-image"
+            chunks = ple_transfer(diagnostic, side, len(prompt) - 1, image=image)
+            if image:
+                plan = [[c["native"], c["f16"], c["low"], c["expanded"] + c["fused"]]
+                        for c in chunks if c["packed"]]
+                require(report.setdefault("ple_image_plan", plan) == plan, "PLE image mode or subbatch count changed")
+            shape = [c["tokens"] for c in chunks]
+            require(report.setdefault("ple_chunk_tokens", shape) == shape, "PLE transfer chunk sizes changed")
+            metrics["ple_transfer"] = chunks
         if a.arm == "lt-warm":
-            # Pre-resolving descriptors shifts some work into init. Report
-            # process wall time as well as the engine's timed token rates.
-            require(math.isfinite(elapsed) and elapsed > 0, "invalid process elapsed seconds")
-            metrics["process_seconds"] = elapsed
             keys = lt_launches(diagnostic, side)
             require(report.setdefault("lt_keys", keys) == keys, "Swift hipBLASLt shapes or solutions changed")
         require(min(ids) >= 0 and max(ids) < vocab, "out-of-range output ID")
-        return ids, dict(
+        result = dict(
             metrics,
             side=side,
             label=label,
@@ -772,6 +919,9 @@ def run(a):
             zero_ssd_pass=(metrics["expert_prefill_file_bytes"] == 0 and before[:2] == after[:2]
                            and swap_used_before == swap_used_after == 0),
         )
+        if check_run:
+            check_run(ids, diagnostic, result)
+        return ids, result
 
     save()
     # Separate warm-up/quality pair: the dump synchronises and changes the head
@@ -780,7 +930,7 @@ def run(a):
     rows = []
     quality_runs = []
     for side in "AB":
-        dump = a.out / (side + ".logs.bin")
+        dump = (dump_dir or a.out) / (side + ".logs.bin")
         ids, q_metrics = launch("quality-" + side, side, n, dump)
         quality_runs.append(q_metrics)
         if side == "A":
@@ -788,7 +938,12 @@ def run(a):
         require(ids == reference, "quality pair output mismatch")
         rows.append(committed(dump, len(prompt) - 1, n, vocab, q_metrics["speculation"]))
     report["quality_runs"] = quality_runs
-    report["quality_kl"] = [quality_kl(x, y, a.arm == "lt-warm") for x, y in zip(*rows, strict=True)]
+    exact = a.arm in {"lt-warm", "ple-q8-transfer", "ple-q8-image", "shelf-qsa-dense", "shelf-qsa-wave"}
+    report["quality_kl"] = [quality_kl(x, y, exact) for x, y in zip(*rows, strict=True)]
+    if dump_dir is not None:
+        # Reclaim suite tmpfs pages before the measured runs.
+        for side in "AB":
+            (dump_dir / (side + ".logs.bin")).unlink()
     require(len(report["quality_kl"]) == n, "incomplete verify prefix")
     save()
     max_kl = check_kld_gate(report["quality_kl"], LIMIT)
@@ -826,9 +981,12 @@ def run(a):
                 values = [r["decode_bins"][index]["tok_s"] for r in report["runs"] if r["side"] == side]
                 report["summary"][side][key] = {
                     "median": statistics.median(values), "min": min(values), "max": max(values)}
+    if a.arm == "shelf-periodic":
+        report["gates"]["periodic_exercised"] = {"pass": any(
+            r["shelf_ngram"]["periodic_proposed"] for r in report["runs"] if r["side"] == "B")}
     report["status"] = "measured; not a promotion gate"
     save()
-    print(json.dumps(report["summary"], indent=2))
+    return report, expected
 
 
 def main(argv=None):
@@ -853,7 +1011,9 @@ def main(argv=None):
     parser.add_argument("--needle-total", type=int, help="optional Needle gate total count (requires --needle-passed)")
     parser.add_argument("--dry-run", action="store_true")
     try:
-        run(parser.parse_args(argv))
+        args = parser.parse_args(argv)
+        report, _ = run(args)
+        print(json.dumps(report if args.dry_run else report["summary"], indent=2))
     except (OSError, ValueError, KeyError, IndexError, TypeError, EOFError,
             struct.error, subprocess.TimeoutExpired) as exc:
         print(f"Swift A/B stopped: {exc}", file=sys.stderr)

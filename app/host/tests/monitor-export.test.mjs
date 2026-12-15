@@ -3,8 +3,7 @@
 // loaded models. NativeMonitor.tsx is not used by any screen, so it needs no header.)
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
-import { readdir } from 'node:fs/promises';
+import { readFile, readdir } from 'node:fs/promises';
 
 const read = path => readFile(new URL(path, import.meta.url), 'utf8').then(s => s.replace(/\r\n/g, '\n'));
 
@@ -12,9 +11,11 @@ test('with a model loaded the picture is headed by the logo and the line "<model
   const source = await read('../src/screens/Monitor.tsx');
   assert.match(source, /const scopeLabel = selectedInstance \? instanceLabel\(selectedInstance\) : `\$\{runtime\?\.instances\.length \?\? 0\} loaded models`;/);
   const header = /\{tr\(frozen \? <header className="section-toolbar">(.*?)<\/header> : null\)\}/s.exec(source)?.[1];
-  assert.ok(header);
+  assert.ok(header, 'the picture has its own header only during capture');
   assert.match(header, /<Brand variant="lockup"/); assert.doesNotMatch(header, /<h1/);
+  assert.doesNotMatch(header, /tr\("Monitor"\)/);
   assert.match(header, /frozen\.modelLabel.*frozen\.time/s);
+  assert.match(source, /<Screen width="wide" plainHeader title=\{tr\("Monitor"\)\}/, 'the live page still says Monitor');
   assert.match(source, /setFrozen\(\{ data: structuredClone\(scoped \?\? live\), hardware: structuredClone\(inventory\), time: new Date\(\)\.toLocaleString\(localeTag\(\)\), modelLabel: scopeLabel \}\)/);
 });
 

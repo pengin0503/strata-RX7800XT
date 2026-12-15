@@ -3,6 +3,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
+import { load } from './helpers/chat-store-fixture.mjs';
 
 const root = resolve(import.meta.dirname, '..');
 const languages = ['en', 'de', 'es', 'fr', 'ja', 'ko', 'pt', 'ru', 'zh', 'he'];
@@ -25,13 +26,25 @@ test('the approval and result texts of a chat card exist in every language, tran
   }
 });
 
-test('the card shows "Ran" unless the person approved, and never "Demo approval"', () => {
+test('the card shows "Done" unless the person approved, and never "Demo approval"', () => {
   const chat = readFileSync(resolve(root, 'src/screens/Chat.tsx'), 'utf8');
   assert.ok(!/Demo approval/i.test(chat));
   assert.match(chat, /t\.live && t\.state === 'done' && t\.approved \? 'Approved' : 'Done'/);
   const store = readFileSync(resolve(root, 'src/lib/store.ts'), 'utf8');
   assert.ok(!/Demo approval/i.test(store));
-  assert.match(store, /mode:state\.sessions\.find\(s=>s\.id===sessionId\)\?\.preferences\?\.mode\?\?'manual'/, 'the Mode menu choice travels with the turn');
+});
+
+test('the current chat’s Mode menu choice travels with its turn', async () => {
+  const { store } = await load();
+  const { id } = store.newSession();
+  for (const mode of ['manual', 'plan', 'bypass']) {
+    store.setChatPreferences(id, { mode });
+    const before = store.sent.length;
+    await store.sendMessage('Which mode?');
+    assert.equal(store.sent.length, before + 1);
+    assert.equal(store.sent.at(-1).body.sessionId, id);
+    assert.equal(store.sent.at(-1).body.mode, mode);
+  }
 });
 
 test('every language has the same keys', () => {

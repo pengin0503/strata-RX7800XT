@@ -99,14 +99,6 @@ function assertBalancedJsxTags(source, label) {
 }
 
 describe('PR #17 Package J4: Local RLHF UI Components', () => {
-  test('both TSX component files exist and are non-empty', () => {
-    for (const filePath of [SETTING_PATH, COMPARE_PATH]) {
-      assert.ok(fs.existsSync(filePath), `Expected file to exist: ${filePath}`);
-      const stat = fs.statSync(filePath);
-      assert.ok(stat.size > 0, `Expected non-empty file: ${filePath}`);
-    }
-  });
-
   test('LocalRlhfSetting.tsx exports named/default component, default-OFF guard, routes, and Japanese labels', () => {
     const src = fs.readFileSync(SETTING_PATH, 'utf8');
 

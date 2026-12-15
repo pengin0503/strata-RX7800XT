@@ -54,7 +54,9 @@ test('Off (the default) writes nothing, On writes 7, a rank writes itself; setup
 test('the Expert settings row uses the choice helpers', async () => {
   const source = await readFile(new URL('../src/components/NativeSettings.tsx', import.meta.url), 'utf8');
   assert.match(source, /sw\.choices\?\.length \? choiceRow\(sw\)/);
-  assert.match(source, /withChoice\(sw, values\.env, v\)/);
+  assert.match(source, /valuesRef\.current = values;/);
+  assert.match(source, /valuesRef\.current = next; setValues\(next\)/, 'successive edits see the latest draft before the next render');
+  assert.match(source, /onChange=\{v => change\('env', withChoice\(sw, valuesRef\.current\.env, v\)\)\}/);
 });
 
 test('a model\'s settings carry the choice, and saving a rank writes it into the model\'s settings file (fixture host, RTX 4090, CUDA)', async t => {

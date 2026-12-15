@@ -5,6 +5,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <dlfcn.h>
+#include <optional>
 #endif
 
 namespace strata::core {
@@ -35,6 +36,7 @@ public:
         static const Api api = load();
         if (api.push && api.push(name) >= 0) pop_ = api.pop;
     }
+    bool active() const { return pop_ != nullptr; }
     ~VerifyRange() { if (pop_) pop_(); }
 #else
 public:
@@ -43,5 +45,41 @@ public:
     VerifyRange(const VerifyRange&) = delete;
     VerifyRange& operator=(const VerifyRange&) = delete;
 };
+
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+// Only for separately profiled single-request runs. Drains before the first
+// post-TTFT phase and at its 1K boundaries keep async work inside the phase.
+// The nested window surrounds Verifier::run, which already syncs before return.
+class SwiftPhases {
+    const char* id_;
+    char label_[96]{}, window_[128]{};
+    std::optional<VerifyRange> phase_, verify_;
+    long long boundary_ = 1024;
+public:
+    explicit SwiftPhases(const char* id) : id_(id) {}
+    template<class Drain>
+    bool begin(long long emitted, Drain drain) {
+        if (!id_ || emitted == 0 || phase_) return true;
+        if (emitted == 1 && !drain()) return false;
+        std::snprintf(label_, sizeof label_, "strata.swift.%s.phase.%lld", id_, emitted + 1);
+        return phase_.emplace(label_).active();
+    }
+    bool window(long long round, long long emitted, int rows, bool suffix) {
+        if (!phase_) return true;
+        std::snprintf(window_, sizeof window_, "strata.swift.%s.verify.%lld.%lld.%d.%d",
+                      id_, round, emitted, rows, int(suffix));
+        return verify_.emplace(window_).active();
+    }
+    void verified() { verify_.reset(); }
+    template<class Drain>
+    bool finish(long long emitted, Drain drain) {
+        if (!phase_ || emitted < boundary_) return true;
+        if (!drain()) return false;
+        phase_.reset();
+        boundary_ += 1024;
+        return true;
+    }
+};
+#endif
 
 }  // namespace strata::core

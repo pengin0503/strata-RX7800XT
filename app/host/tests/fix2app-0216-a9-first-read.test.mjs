@@ -6,7 +6,9 @@
 import './helpers/isolate-profile.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 
 const read = p => readFileSync(new URL(p, import.meta.url), 'utf8').replace(/\r\n/g, '\n');
 const LANGS = ['en', 'zh', 'ja', 'de', 'es', 'ru', 'pt', 'ko', 'fr', 'he'];
@@ -35,7 +37,9 @@ test('the new line is in the catalog in all ten languages', () => {
   for (const l of LANGS) assert.deepEqual(Object.keys(cat[l]), Object.keys(cat.en), `${l} has the same keys as English`);
 });
 
-test('a read that has started is joined by the page, not repeated (the host answers every caller from the one read)', async () => {
+test('a read that has started is joined by the page, not repeated (the host answers every caller from the one read)', async t => {
+  const directory = mkdtempSync(join(tmpdir(), 'strata-a9-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
   const { createNativeControl } = await import('../server/native-control.mjs');
   let calls = 0;
   const control = {
@@ -43,10 +47,10 @@ test('a read that has started is joined by the page, not repeated (the host answ
     async installedModels() { calls++; await new Promise(r => setTimeout(r, 80)); return { install_dir: '/none', models: [] }; },
     async engine() { return { usable: false }; },
   };
-  const native = createNativeControl({ control, directory: process.env.TEMP + '/strata-a9-' + process.pid, spawnProcess: () => { throw new Error('no process'); }, fetcher: async () => Response.json({}), requests: () => [] });
+  const native = createNativeControl({ control, directory, spawnProcess: () => { throw new Error('no process'); }, fetcher: async () => Response.json({}), requests: () => [] });
   try {
     const first = native.refresh(false), second = native.refresh(false);
-    await Promise.allSettled([first, second]);
-    assert.ok(calls <= 1, `the PC was read ${calls} times for two asks`);
+    await Promise.all([first, second]);
+    assert.equal(calls, 1, 'the first read took place and served both callers');
   } finally { await native.close(); }
 });

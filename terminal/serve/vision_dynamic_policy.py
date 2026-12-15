@@ -46,6 +46,11 @@ from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 try:
+    from strata_control.childenv import quiet_crash_env
+except ModuleNotFoundError:
+    from terminal.strata_control.childenv import quiet_crash_env
+
+try:
     from terminal.serve.mix_serve_adapter import (
         OS_VRAM_CAPS_MIB,
         PEAK_VRAM_SAFETY_MARGIN_MIB,
@@ -885,7 +890,7 @@ class DynamicVisionController:
             "encoding": "utf-8",
             "errors": "replace",
             "cwd": str(self.dir),
-            "env": spawn_env,
+            "env": quiet_crash_env(spawn_env),
         }
         if os.name != "nt":
             popen_kwargs["start_new_session"] = True

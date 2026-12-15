@@ -8,6 +8,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { transform } from 'esbuild';
+import { load as loadChatStore } from './helpers/chat-store-fixture.mjs';
 import { ROOMY_HOST } from './helpers/hardware.mjs';
 import { plainNoModel } from '../server/no-model-text.mjs';
 
@@ -27,24 +28,43 @@ test('the composer\'s notice covers every state: downloading, loading, none, and
   const none = noModelNotice({ instances: [], jobs: [] });
   assert.deepEqual(none, { title: 'No model is loaded', message: 'No model is loaded. Load one in Models first.' });
   assert.match(noModelNotice({ instances: [], jobs: [{ kind: 'install', state: 'running', result: { install: { download: { percent: 76 } } } }] }).message, /downloading \(76%\)\. You can chat when it has finished/);
+  assert.match(noModelNotice({ instances: [], jobs: [{ kind: 'install', state: 'running', result: { install: { download: { percent: 41.6 } } } }] }).message, /downloading \(42%\)/);
   assert.match(noModelNotice({ instances: [{ status: 'loading' }], jobs: [] }).message, /still loading/);
+  assert.equal(noModelNotice(null).message, none.message);
+  assert.equal(noModelNotice({ instances: [{ status: 'ready' }], jobs: [] }), null);
+  assert.equal(noModelNotice({ instances: [], jobs: [] }, { remote: true }), null);
+  assert.equal(noModelNotice({ instances: [], jobs: [] }, { libraryLoaded: true }), null);
+  assert.equal(noModelNotice({ instances: [], jobs: [{ kind: 'benchmark', state: 'running' }] }).title, none.title);
   assert.match(noModelNotice({ instances: [{ status: 'error' }, { status: 'stopped' }], jobs: [] }).title, /No model is loaded/, 'a model that failed or stopped cannot answer');
   assert.equal(noModelNotice({ instances: [{ status: 'loading' }, { status: 'ready' }], jobs: [] }), null);
 });
 
-test('sendMessage checks for a model before it adds the message, picks a chat or calls the host, and waits for the first read of the engine', async () => {
+test('sendMessage waits for the model list and leaves chat and network untouched without a model', async t => {
+  const { store } = await loadChatStore();
+  store.getState().connection = 'live';
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const fetch = t.mock.method(globalThis, 'fetch', async () => { throw new Error('no network expected'); });
+  const baseline = { sessions: structuredClone(store.getState().sessions), active: store.getState().activeSession };
+  const assertNoSend = title => {
+    assert.equal(store.getState().toasts.at(-1)?.title, title);
+    assert.deepEqual(store.getState().sessions, baseline.sessions, 'no chat creation and no user message');
+    assert.equal(store.getState().activeSession, baseline.active);
+    assert.deepEqual(store.sent, [], 'no streamed request');
+    assert.deepEqual(store.posts, [], 'no host writes');
+    assert.equal(fetch.mock.callCount(), 0, 'no direct fetch');
+  };
+  await store.sendMessage('hello before the model list arrived');
+  assertNoSend('Still starting up');
+  store.applyNativeEvent({ available: true, jobs: [], instances: [] });
+  await store.sendMessage('hello after learning that no model is loaded');
+  assertNoSend('No model is loaded');
   const source = (await readFile(new URL('../src/lib/store.ts', import.meta.url), 'utf8')).replace(/\r\n/g, '\n');
   const start = source.indexOf('export async function sendMessage');
   const body = source.slice(start, source.indexOf('\n}\n', start));
-  const guard = body.indexOf('noModelNotice(');
-  assert.ok(guard > 0, 'the guard is in sendMessage, the one entry for typed messages, loops, plans, goals and Resume');
-  for (const later of ['newSession()', 'api.', 'fetch(', 'streamReal', 'appendMessage', 'takeChatPhotos']) {
-    const at = body.indexOf(later);
-    assert.ok(at < 0 || at > guard, `${later} comes after the guard`);
-  }
-  assert.match(body, /const native = nativeState\(\);\s*if \(state\.connection === 'live' && !reattach\) \{\s*if \(!native && !state\.remoteModel && !state\.library\?\.loaded\) \{ pushToast\('info', 'Still starting up'/, 'before the first read of the engine nothing is claimed and nothing is sent');
+  // The runtime fixture above has no queued photo, and must not make this ordering contract disappear.
+  assert.ok(body.indexOf('noModelNotice(') > 0 && body.indexOf('takeChatPhotos(') > body.indexOf('noModelNotice('),
+    'a refusal never consumes a staged photo');
 });
-
 test('over HTTP, a chat with no model loaded gets one plain error and no reply', async t => {
   const home = await mkdtemp(join(tmpdir(), 'strata-nomodel-'));
   const port = await freePort();

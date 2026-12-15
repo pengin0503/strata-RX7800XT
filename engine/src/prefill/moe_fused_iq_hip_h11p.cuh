@@ -50,6 +50,64 @@ __device__ __forceinline__ nh_h16 nh_ld(const _Float16* p) {
     return __builtin_bit_cast(nh_h16, t);
 }
 
+// Non-temporal streaming loads for large IQ3_XXS / IQ3_S expert weight payloads (qs + signs) on gfx1101.
+// Preserves 2-byte GGUF block alignment safety (BS = 98 / 110) with zero UB while bypassing L0/L1/MALL
+// so activations, block scales (d/qh/scales), and iq3xxs_grid stay hot in cache during 16K-32K MoE prefill.
+__device__ __forceinline__ uint32_t nh_nt_ld32(const uint8_t* p) {
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
+    if (((uintptr_t) p & 3u) == 0u) {
+        return __builtin_nontemporal_load(reinterpret_cast<const uint32_t*>(p));
+    }
+    const uint16_t* p16 = reinterpret_cast<const uint16_t*>(p);
+    const uint32_t lo = __builtin_nontemporal_load(p16);
+    const uint32_t hi = __builtin_nontemporal_load(p16 + 1);
+    return lo | (hi << 16);
+#else
+    return ld32(p);
+#endif
+}
+__device__ __forceinline__ uint2 nh_nt_ld64(const uint8_t* p) {
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
+    const uintptr_t a = (uintptr_t) p;
+    if ((a & 7u) == 0u) {
+        const uint64_t v = __builtin_nontemporal_load(reinterpret_cast<const uint64_t*>(p));
+        return make_uint2((uint32_t) v, (uint32_t) (v >> 32));
+    }
+    if ((a & 3u) == 0u) {
+        const uint32_t* p32 = reinterpret_cast<const uint32_t*>(p);
+        return make_uint2(__builtin_nontemporal_load(p32), __builtin_nontemporal_load(p32 + 1));
+    }
+    // 2-byte aligned (a % 4 == 2): p + 2 is 4-byte aligned -> 3 aligned NT loads instead of 4.
+    const uint32_t h0 = __builtin_nontemporal_load(reinterpret_cast<const uint16_t*>(p));
+    const uint32_t mid = __builtin_nontemporal_load(reinterpret_cast<const uint32_t*>(p + 2));
+    const uint32_t h3 = __builtin_nontemporal_load(reinterpret_cast<const uint16_t*>(p + 6));
+    return make_uint2(h0 | (mid << 16), (mid >> 16) | (h3 << 16));
+#else
+    return ld64(p);
+#endif
+}
+template <int T, int NW>
+__device__ __forceinline__ void nh_load_unit(const uint8_t* bp, int ib, uint32_t (&w)[NW]) {
+    if constexpr (T == T_IQ3_XXS) {
+        // Stream qs (64B) + signs (32B) non-temporally; keep block scale d cached in L1/L2/MALL.
+        const uint2 q01 = nh_nt_ld64(bp + 2 + 8 * ib);
+        w[0] = q01.x;
+        w[1] = q01.y;
+        w[2] = nh_nt_ld32(bp + 66 + 4 * ib);
+        w[3] = ld16(bp);
+    } else if constexpr (T == T_IQ3_S) {
+        // Stream qs (64B) + signs (32B) non-temporally; keep d, qh, and scales cached in L1/L2/MALL.
+        const uint2 q01 = nh_nt_ld64(bp + 2 + 8 * ib);
+        w[0] = q01.x;
+        w[1] = q01.y;
+        w[2] = nh_nt_ld32(bp + 74 + 4 * ib);
+        w[3] = ld16(bp) | ((uint32_t) bp[66 + ib] << 16) |
+               ((uint32_t) ((bp[106 + ib / 2] >> (4 * (ib & 1))) & 15) << 24);
+    } else {
+        load_unit<T>(bp, ib, w);
+    }
+}
+
 template <int T>
 __device__ __forceinline__ void nh_put_fast(const uint32_t (&w)[raw_words(T)], const uint8_t* grid,
                                             uint32_t (&hw)[16]) {
@@ -104,7 +162,7 @@ __device__ __forceinline__ void nh_put_fast(const uint32_t (&w)[raw_words(T)], c
                 gi[2 * l] = (w[l >> 1] >> (16 * (l & 1))) & 255; gi[2 * l + 1] = (w[l >> 1] >> (16 * (l & 1) + 8)) & 255;
                 si[l] = (w[2] >> (7 * l)) & 127;
             }
-            s0 = s1 = half_at(w[3]) * (float) (2 * (w[2] >> 28) + 1) * 0.25f;
+            s0 = s1 = half_at(w[3]) * fmaf((float) (w[2] >> 28), 0.5f, 0.25f);
         } else {   // IQ3_S
             const uint32_t qh = (w[3] >> 16) & 255;
 #pragma unroll
@@ -112,7 +170,7 @@ __device__ __forceinline__ void nh_put_fast(const uint32_t (&w)[raw_words(T)], c
                 gi[2 * l] = ((w[l >> 1] >> (16 * (l & 1))) & 255) | ((qh << (8 - 2 * l)) & 256);
                 gi[2 * l + 1] = ((w[l >> 1] >> (16 * (l & 1) + 8)) & 255) | ((qh << (7 - 2 * l)) & 256);
             }
-            s0 = s1 = half_at(w[3]) * (float) (1 + 2 * (w[3] >> 24));
+            s0 = s1 = half_at(w[3]) * fmaf((float) (w[3] >> 24), 2.0f, 1.0f);
         }
         const nh_h2 sa = {(_Float16) s0, (_Float16) s0}, sb = {(_Float16) s1, (_Float16) s1};
         // R28+R29: Register sign-bit injection for all 5 IQ formats (zero ssign LDS reads under HG).
@@ -137,9 +195,11 @@ __device__ __forceinline__ void nh_put_fast(const uint32_t (&w)[raw_words(T)], c
                 ps = (l < 2) ? p_lo : p_hi;
                 sh0 = (l < 2) ? (15 - 8 * l) : (14 - 8 * (l - 2));
             } else {
-                const uint32_t bb = si[l] | ((__popc(si[l]) & 1u) << 7);
-                ps = (bb & 0x55u) | ((bb & 0xAAu) << 15);
-                sh0 = 15;
+                // Bit-exact VALU-saving sign pack: s is 7-bit (bits 0..6); disjoint ranges [9..15], [24..30], [31]
+                // eliminate &1, <<7, &0x55, &0xAA, and the final k=3 shift (sh0-6 == 0).
+                const uint32_t s = si[l];
+                ps = (s << 9) | (s << 24) | (__popc(s) << 31);
+                sh0 = 6;
             }
             hw[4 * l + 0] = __builtin_bit_cast(uint32_t, __builtin_bit_cast(nh_h2, g[0] | ((ps << sh0)       & 0x80008000u)) * sc + z2);
             hw[4 * l + 1] = __builtin_bit_cast(uint32_t, __builtin_bit_cast(nh_h2, g[1] | ((ps << (sh0 - 2)) & 0x80008000u)) * sc + z2);
@@ -201,7 +261,7 @@ native_h11p_kernel(const Batch b, const NativeGeom geo, const Tables tb, const _
     const int ne = b.e1 - b.e0;
     if (ne <= 0 || ne > kMaxBatch) return;
     if (tid < ne) spp[tid + 1] = (tb.ts[b.e0 + tid + 1] - tb.ts[b.e0 + tid] + 1) >> 1;
-    nw_barrier();
+    STRATA_HIP_LDS_BARRIER();
     if (tid == 0) {
         spp[0] = 0;
         for (int i = 1; i <= ne; ++i) spp[i] += spp[i - 1];
@@ -215,7 +275,7 @@ native_h11p_kernel(const Batch b, const NativeGeom geo, const Tables tb, const _
 #pragma unroll
         for (int k = 0; k < 16; ++k) kv[k >> 2] |= (uint32_t) (uint8_t) kvalues_fp4[k] << (8 * (k & 3));
     }
-    nw_barrier();
+    STRATA_HIP_LDS_BARRIER();
     const int ur = tid >> 1, uj = tid & 1;
     const int nwork = spp[ne] * NFB;
     constexpr bool GU256 = (WT != T_Q2_0 && WT != T_Q8_0 && WT != T_NVFP4 && WT != T_IQ4_NL && WT != T_Q5_0 && WT != T_Q5_1);
@@ -276,20 +336,20 @@ native_h11p_kernel(const Batch b, const NativeGeom geo, const Tables tb, const _
 #pragma unroll
             for (int k = 0; k < 4; ++k) d[k] = make_uint4(hw[4 * k], hw[4 * k + 1], hw[4 * k + 2], hw[4 * k + 3]);
         };
-        if (w != (int) blockIdx.x) nw_barrier();
+        if (w != (int) blockIdx.x) STRATA_HIP_LDS_BARRIER();
         const bool b_on = (wave << 4) < nrows;
         const int r_act = row0 + min(ur, nrows - 1);
         const int sr = (GU && b_on) ? src[r_act] : r_act;
         const uint4* bsrc = reinterpret_cast<const uint4*>(act + (size_t) sr * KD + 32 * uj);
         uint32_t raw[raw_words(WT)] = {};
-        load_unit<WT>(unit(0), sub(0), raw);
+        nh_load_unit<WT>(unit(0), sub(0), raw);
         uint4 b0{}, b1{}, b2{}, b3{};
         if (b_on) { b0 = bsrc[0]; b1 = bsrc[1]; b2 = bsrc[2]; b3 = bsrc[3]; }
         uint4* bdst = reinterpret_cast<uint4*>(&bt[ur][32 * uj]);
         put(raw);
         if (b_on) { bdst[0] = b0; bdst[1] = b1; bdst[2] = b2; bdst[3] = b3; }
         if (NS > 1) {
-            load_unit<WT>(unit(1), sub(1), raw);
+            nh_load_unit<WT>(unit(1), sub(1), raw);
             if (b_on) { b0 = bsrc[8]; b1 = bsrc[9]; b2 = bsrc[10]; b3 = bsrc[11]; }
         }
         const bool on = 64 * wn < nrows;
@@ -300,7 +360,7 @@ native_h11p_kernel(const Batch b, const NativeGeom geo, const Tables tb, const _
             for (int nt = 0; nt < 4; ++nt) acc[mt][nt] = nh_f8{0, 0, 0, 0, 0, 0, 0, 0};
 #pragma unroll 1
         for (int s = 0; s < NS; ++s) {
-            nw_barrier();
+            STRATA_HIP_LDS_BARRIER();
             if (on) {
 #if STRATA_NH_COLSKIP
                 const int ncol = min(4, (nrows - 64 * wn + 15) >> 4);
@@ -338,11 +398,11 @@ native_h11p_kernel(const Batch b, const NativeGeom geo, const Tables tb, const _
 #endif
             }
             if (s + 1 < NS) {
-                nw_barrier();
+                STRATA_HIP_LDS_BARRIER();
                 put(raw);
                 if (b_on) { bdst[0] = b0; bdst[1] = b1; bdst[2] = b2; bdst[3] = b3; }
                 if (s + 2 < NS) {
-                    load_unit<WT>(unit(s + 2), sub(s + 2), raw);
+                    nh_load_unit<WT>(unit(s + 2), sub(s + 2), raw);
                     if (b_on) { b0 = bsrc[8 * (s + 2)]; b1 = bsrc[8 * (s + 2) + 1]; b2 = bsrc[8 * (s + 2) + 2]; b3 = bsrc[8 * (s + 2) + 3]; }
                 }
             }

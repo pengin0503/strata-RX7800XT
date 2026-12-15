@@ -1,0 +1,21 @@
+group	predicate	occurrences	decision	why
+1	assert.deepEqual(f.control.resolveInstance(done.result.instanceId).gpus, [1, 0])	native-gpu-choice.test.mjs:56; native-gpu-roles.test.mjs:11	retain	GPU自動提案から起動 vs UIで明示したMain/Helperから起動。
+2	assert.deepEqual(providers['strata-local'].models[0].reasoningEfforts, HY4_LOCAL_EFFORTS)	hy4-family.test.mjs:118; pass2-gui-fixes.test.mjs:34	retain	実名のHy4＋Qwen（名前で認識）vs リネームしたHy4＋Inkling（archで認識）。
+3	assert.deepEqual(r.bridge.wokenTurns(), [], 'read once')	agent-wake-e2e.test.mjs:84; agent-wake-gaps.test.mjs:95	retain	不在中の単発返信の消費 vs 複数のバックグラウンド返信の順序と消費。
+4	assert.equal((await call('/api/runtime')).body.instances.length, 1)	model-directory.test.mjs:76; runtime-api.test.mjs:12	retain	モデル保存先変更後のインスタンス保護 vs ゲートウェイの複数プロトコルとライフサイクル。
+5	assert.equal(A.frames.filter(f => f.type === 'resync').length, 0)	fixapp-0216-attach-fanout.test.mjs:60; fixapp-0216-attach-live.test.mjs:17	retain	模擬イベントでは先行ページが再同期されないか、本物のHarnessでイベントが届くかは別。
+6	assert.equal(C.frames.filter(f => f.type === 'resync').length, 1)	fixapp-0216-attach-fanout.test.mjs:60; fixapp-0216-attach-live.test.mjs:17	retain	模擬イベント vs real Harness。後から参加したページだけがcatch-upを得る保証を両方で保持。
+7	assert.equal(checked.ok, true, JSON.stringify(checked.issues))	hy4-family.test.mjs:80; inkling-family.test.mjs:105; inkling-family.test.mjs:167	retain	Hy4のdfly2・Inklingのdspark・複数GPUの設定キーが別入力。
+8	assert.equal(f.calls.filter(c => c[0] === 'update').length, 0)	component-updates.test.mjs:259; engine-update-model.test.mjs:66	retain	ロード中は即拒否する導線 vs 利用者が停止を承認するまで待つ更新導線。
+9	assert.equal(f.control.benchmarkReport().source, 'engine')	native-control.test.mjs:23; native-onboarding.test.mjs:51	retain	実ベンチの由来 vs クイックセットアップの由来。入口が異なる。
+10	assert.equal(f.control.state().jobs.find(j => j.id === job.id).state, 'cancelled')	native-control.test.mjs:23; native-control.test.mjs:35; native-onboarding.test.mjs:81; native-onboarding.test.mjs:108	retain	ベンチ、起動前ロード、長時間チューニング、ヘルスチェック中の停止は副作用が異なる。
+11	assert.equal(f.native.state().instances[0].status, 'ready')	engine-update-model.test.mjs:98; fixapp-0216-a7-update-after-failed-load.test.mjs:100; load-pictures.test.mjs:119; load-pictures.test.mjs:206; packaged-control.test.mjs:459; split-app.test.mjs:238	retain	更新失敗・更新拒否・画像読取・空き容量・エンジン状態・分割失敗フォールバック後のreadyは別条件。
+12	assert.equal(f.native.state().jobs.find(j => j.id === started.id).state, 'running')	component-updates.test.mjs:297; update-resume-7099.test.mjs:120	retain	更新記録を新バージョンへ引き継ぐ確認 vs アプリ終了中にエージェントの一時停止を保つ確認。
+13	assert.equal(out.filter(f => f.type === 'error').length, 0)	agent-lost.test.mjs:159; agent-tool-fix.test.mjs:215; agent-tool-fix.test.mjs:233; agent-turn-guard.test.mjs:237	retain	途中で切れた返信・訂正可能な呼び出し・訂正打ち切り・検索失敗の別パスでエラー枠を出さない。
+14	assert.equal(rollbackRes.json.status.activeAdapter, null)	local-rlhf-wiring.test.mjs:65; local-rlhf-wiring.test.mjs:149; local-rlhf.test.mjs:50; local-rlhf.test.mjs:156	retain	アダプタを作成してから戻す管理API vs 他のホストルートと共存する配線の巻き戻し。
+15	assert.equal(rows[0].config.toolCallTimeoutMs, undefined)	pack4-agent-plugins.test.mjs:50; timeout-format-verification.test.mjs:135	retain	無効な値（Infinity/NaN等）vs 未設定。既定を汚さない別入力。
+16	assert.equal(saferStart(config, { ram_gb: 64 }, {}, 'out of memory'), null)	hy4-family.test.mjs:62; inkling-family.test.mjs:91	retain	Hy4とInklingのそれぞれのメモリ不足扱い。
+17	assert.equal(service.library().variants[0].state, 'available')	abort-sweep-0217.test.mjs:57; image-models.test.mjs:18	retain	取得前の選択と、接続を取り消した後。状態名は同じだが資源の後片付けが違う。
+18	assert.equal(tr('unrecognized user content Ω'), 'unrecognized user content Ω')	french-catalog.test.mjs:13; languages-and-catalog.test.mjs:11	retain	フランス語で不明文字列を保つ vs 別ロケールへの切り替え中に不明文字列やコマンドを保つ。
+19	assert.ok(readFileSync(join(f.repo, 'strata-iq2_xs.json.bak')))	native-control.test.mjs:17; native-onboarding.test.mjs:32	retain	直接の設定保存と、チューニング結果の保存。バックアップが必要になる入口が違う。
+20	assert.throws(() => runtimeVision(noShard, 'yes'), /Prepare this model/)	hy4-family.test.mjs:95; inkling-family.test.mjs:120	retain	Hy4・InklingはVisionテンソルの構成が異なり、欠落時の個別ルートを保持。

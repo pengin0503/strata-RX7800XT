@@ -152,6 +152,11 @@ Saved tuning presets: when the engine identity changed (version, build id, manif
 
 ### Commands
 
+In this fork, `STRATA_PARALLEL_ENGINE_DOWNLOAD=1` lets an **explicit** engine package download use setup's existing byte-range transfers
+for HTTP(S) archives of at least 256 MiB. It does not start an update. Control, app and model downloads are unchanged. The default is
+one stream; `STRATA_DL_CONNECTIONS=1` also forces one stream. A cancelled transfer keeps its finished pieces. Switching back to one stream
+resumes only the contiguous prefix. Both paths still verify the signed size and SHA-256 before unpacking.
+
     strata update [--check] [--app] [--no-engine] [--no-control] [--feed URL|DIR] [--wait S] [--force] [--model-config RUN.json]
     strata components update            # the same
     strata components rollback          # back to the previous engine (an engine switch; nothing is downloaded)

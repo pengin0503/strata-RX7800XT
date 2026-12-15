@@ -1,8 +1,11 @@
+import './helpers/isolate-profile.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { sensorPace, ACTIVE_MS, IDLE_MS, WATCH_MS } from '../server/sensor-pace.mjs';
 import { readGpuTelemetry } from '../server/device-probes.mjs';
+import { createCoreApiRoutes } from '../server/index-routes-core.mjs';
+import { requestJson } from './helpers/host-json-request.mjs';
 
 test('an idle app with the Monitor out of sight asks the card rarely (#4066)', () => {
   const idle = sensorPace({ live: false, watchedUntil: 0, now: 1_000 });
@@ -42,10 +45,20 @@ test('the monitor uses the pace, the Monitor screen asks while it is open, and /
   assert.match(monitor, /sensorPace\(/);
   assert.doesNotMatch(monitor, /sensorsAt>=3000/);
   const index = await readFile(new URL('../server/index.mjs', import.meta.url), 'utf8');
-  assert.match(index, /monitor\.watch\(\); if \(url\.searchParams\.get\('drives'\) === '1'\) monitor\.watchDrives\(\); return json\(res, 200, monitor\.snapshot\(\)\)/);
-  assert.match(index, /monitor\.setLiveProbe\(/);
+  assert.match(index, /monitor\.setLiveProbe\(\(\) => native\.hasActiveWork\(\)\)/);
+  const calls = [];
+  const route = createCoreApiRoutes({ state: {}, monitor: {
+    watch: () => calls.push('watch'),
+    watchDrives: () => calls.push('drives'),
+    snapshot() { calls.push('snapshot'); return { watched: true }; },
+  } });
+  for (const query of ['', '?drives=0', '?drives=1']) {
+    assert.deepEqual(await requestJson(route, '/api/monitor' + query, 'GET'), { watched: true });
+    assert.deepEqual(calls.splice(0), query === '?drives=1' ? ['watch', 'drives', 'snapshot'] : ['watch', 'snapshot']);
+  }
   const screen = await readFile(new URL('../src/screens/Monitor.tsx', import.meta.url), 'utf8');
-  assert.match(screen, /api\.get\('\/api\/monitor\?drives=1'\)/);
+  assert.match(screen, /api\.get\('\/api\/monitor\?drives=1', controller\.signal\)/);
+  assert.match(screen, /clearInterval\(timer\);\s*controller\?\.abort\(\);/);
 });
 
 test('the drive-temperature reader starts only while the Monitor is watched and ends after it is gone (#4661)', async () => {

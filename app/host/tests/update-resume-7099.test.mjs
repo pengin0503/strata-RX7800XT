@@ -159,11 +159,15 @@ const pausedCode = async b => { try { await turn(b); return null; } catch (error
 test('the bridge: resumeAfterUpdate lifts the pause, the cached preparation and the marker the Harness reads', async () => {
   const b = bridge();
   try {
+    assert.equal(b.status().paused, false);
     const report = await b.prepareForUpdate();
+    assert.equal(b.status().paused, true);
     const marker = join(dirname(report.checkpoint), 'paused');
     assert.ok(existsSync(marker), 'the Harness refuses its tools while this file exists');
     assert.equal(await pausedCode(b), 'update-paused');
     assert.deepEqual(await b.resumeAfterUpdate(), { resumed: true });
+    assert.equal(b.status().paused, false);
+    assert.deepEqual(await b.resumeAfterUpdate(), { resumed: false }, 'a second resume has nothing to lift');
     assert.equal(existsSync(marker), false);
     assert.ok(existsSync(report.checkpoint), 'the saved checkpoint stays');
     assert.notEqual(await pausedCode(b), 'update-paused', 'the turn gets past the pause (without a Harness here it stops for another reason)');

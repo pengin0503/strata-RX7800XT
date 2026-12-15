@@ -12,49 +12,57 @@ __device__ void dq_iq2_xxs(const void* vx, int64_t ibs, dst_t* yy, int tid) {
     const int64_t il = tid / 8, ib = tid % 8;
     dst_t* y = yy + 32 * ib + 8 * il;
     const uint16_t* q2 = x[ibs].qs + 4 * ib;
-    const uint8_t* aux8 = (const uint8_t*) q2;
-    const uint8_t* grid = (const uint8_t*) (iq2xxs_grid + aux8[il]);
-    const uint32_t aux32 = q2[2] | (q2[3] << 16);
+    const uint8_t idx = get_u8_nt_t<true>(reinterpret_cast<const uint8_t*>(q2) + il);
+    const uint8_t* grid = (const uint8_t*) (iq2xxs_grid + idx);
+    const uint32_t aux32 = static_cast<uint32_t>(get_int_b2_nt_t<true>(q2, 1));
     const float d = (float) x[ibs].d * (0.5f + (aux32 >> 28)) * 0.25f;
-    const uint8_t signs = ksigns_iq2xs[(aux32 >> 7 * il) & 127];
-    for (int j = 0; j < 8; ++j) y[j] = cvt<dst_t>(d * grid[j] * (signs & kmask_iq2xs[j] ? -1.f : 1.f));
+    const uint32_t v7 = (aux32 >> (7 * il)) & 127u;
+    const uint32_t signs = v7 | ((static_cast<uint32_t>(__popc(v7)) & 1u) << 7);
+#pragma unroll
+    for (int j = 0; j < 8; ++j) y[j] = cvt<dst_t>(d * grid[j] * ((signs & (1u << j)) ? -1.f : 1.f));
 }
 template<typename dst_t>
 __device__ void dq_iq2_xs(const void* vx, int64_t ibs, dst_t* yy, int tid) {
     const block_iq2_xs* x = (const block_iq2_xs*) vx;
     const int64_t il = tid / 8, ib = tid % 8;
     dst_t* y = yy + 32 * ib + 8 * il;
-    const uint16_t* q2 = x[ibs].qs + 4 * ib;
-    const uint8_t* grid = (const uint8_t*) (iq2xs_grid + (q2[il] & 511));
+    const uint16_t q2v = get_u16_nt_t<true>(x[ibs].qs + 4 * ib + il);
+    const uint8_t* grid = (const uint8_t*) (iq2xs_grid + (q2v & 511u));
     const float d = (float) x[ibs].d * (0.5f + ((x[ibs].scales[ib] >> 4 * (il / 2)) & 0xf)) * 0.25f;
-    const uint8_t signs = ksigns_iq2xs[q2[il] >> 9];
-    for (int j = 0; j < 8; ++j) y[j] = cvt<dst_t>(d * grid[j] * (signs & kmask_iq2xs[j] ? -1.f : 1.f));
+    const uint32_t v7 = static_cast<uint32_t>(q2v >> 9) & 127u;
+    const uint32_t signs = v7 | ((static_cast<uint32_t>(__popc(v7)) & 1u) << 7);
+#pragma unroll
+    for (int j = 0; j < 8; ++j) y[j] = cvt<dst_t>(d * grid[j] * ((signs & (1u << j)) ? -1.f : 1.f));
 }
 template<typename dst_t>
 __device__ void dq_iq2_s(const void* vx, int64_t ibs, dst_t* yy, int tid) {
     const block_iq2_s* x = (const block_iq2_s*) vx;
     const int64_t il = tid / 8, ib = tid % 8;
     dst_t* y = yy + 32 * ib + 8 * il;
-    const uint8_t* grid = (const uint8_t*) (iq2s_grid + (x[ibs].qs[4 * ib + il] | ((x[ibs].qh[ib] << (8 - 2 * il)) & 0x300)));
+    const uint32_t qs_b = get_u8_nt_t<true>(x[ibs].qs + 4 * ib + il);
+    const uint32_t qh_b = get_u8_nt_t<true>(x[ibs].qh + ib);
+    const uint8_t* grid = (const uint8_t*) (iq2s_grid + (qs_b | ((qh_b << (8 - 2 * il)) & 0x300u)));
     const float d = (float) x[ibs].d * (0.5f + ((x[ibs].scales[ib] >> 4 * (il / 2)) & 0xf)) * 0.25f;
-    const uint8_t signs = x[ibs].qs[QK_K / 8 + 4 * ib + il];
-    for (int j = 0; j < 8; ++j) y[j] = cvt<dst_t>(d * grid[j] * (signs & kmask_iq2xs[j] ? -1.f : 1.f));
+    const uint32_t signs = get_u8_nt_t<true>(x[ibs].qs + QK_K / 8 + 4 * ib + il);
+#pragma unroll
+    for (int j = 0; j < 8; ++j) y[j] = cvt<dst_t>(d * grid[j] * ((signs & (1u << j)) ? -1.f : 1.f));
 }
 template<typename dst_t>
 __device__ void dq_iq3_xxs(const void* vx, int64_t ibs, dst_t* yy, int tid) {
     const block_iq3_xxs* x = (const block_iq3_xxs*) vx;
     const int64_t il = tid / 8, ib = tid % 8;
     dst_t* y = yy + 32 * ib + 8 * il;
-    const uint8_t* q3 = x[ibs].qs + 8 * ib;
-    const uint16_t* gas = (const uint16_t*) (x[ibs].qs + QK_K / 4) + 2 * ib;
-    const uint8_t* grid1 = (const uint8_t*) (iq3xxs_grid + q3[2 * il + 0]);
-    const uint8_t* grid2 = (const uint8_t*) (iq3xxs_grid + q3[2 * il + 1]);
-    const uint32_t aux32 = gas[0] | (gas[1] << 16);
+    const uint16_t q3_pair = get_u16_nt_t<true>(reinterpret_cast<const uint16_t*>(x[ibs].qs + 8 * ib) + il);
+    const uint8_t* grid1 = (const uint8_t*) (iq3xxs_grid + (q3_pair & 0xFFu));
+    const uint8_t* grid2 = (const uint8_t*) (iq3xxs_grid + (q3_pair >> 8));
+    const uint32_t aux32 = static_cast<uint32_t>(get_int_b2_nt_t<true>(x[ibs].qs + QK_K / 4, static_cast<int>(ib)));
     const float d = (float) x[ibs].d * (0.5f + (aux32 >> 28)) * 0.5f;
-    const uint8_t signs = ksigns_iq2xs[(aux32 >> 7 * il) & 127];
+    const uint32_t v7 = (aux32 >> (7 * il)) & 127u;
+    const uint32_t signs = v7 | ((static_cast<uint32_t>(__popc(v7)) & 1u) << 7);
+#pragma unroll
     for (int j = 0; j < 4; ++j) {
-        y[j + 0] = cvt<dst_t>(d * grid1[j] * (signs & kmask_iq2xs[j + 0] ? -1.f : 1.f));
-        y[j + 4] = cvt<dst_t>(d * grid2[j] * (signs & kmask_iq2xs[j + 4] ? -1.f : 1.f));
+        y[j + 0] = cvt<dst_t>(d * grid1[j] * ((signs & (1u << (j + 0))) ? -1.f : 1.f));
+        y[j + 4] = cvt<dst_t>(d * grid2[j] * ((signs & (1u << (j + 4))) ? -1.f : 1.f));
     }
 }
 template<typename dst_t>
@@ -62,14 +70,16 @@ __device__ void dq_iq3_s(const void* vx, int64_t ibs, dst_t* yy, int tid) {
     const block_iq3_s* x = (const block_iq3_s*) vx;
     const int64_t il = tid / 8, ib = tid % 8;
     dst_t* y = yy + 32 * ib + 8 * il;
-    const uint8_t* qs = x[ibs].qs + 8 * ib;
-    const uint8_t* grid1 = (const uint8_t*) (iq3s_grid + (qs[2 * il + 0] | ((x[ibs].qh[ib] << (8 - 2 * il)) & 256)));
-    const uint8_t* grid2 = (const uint8_t*) (iq3s_grid + (qs[2 * il + 1] | ((x[ibs].qh[ib] << (7 - 2 * il)) & 256)));
+    const uint16_t qs_pair = get_u16_nt_t<true>(reinterpret_cast<const uint16_t*>(x[ibs].qs + 8 * ib) + il);
+    const uint32_t qh_b = get_u8_nt_t<true>(x[ibs].qh + ib);
+    const uint8_t* grid1 = (const uint8_t*) (iq3s_grid + ((qs_pair & 0xFFu) | ((qh_b << (8 - 2 * il)) & 256u)));
+    const uint8_t* grid2 = (const uint8_t*) (iq3s_grid + ((qs_pair >> 8) | ((qh_b << (7 - 2 * il)) & 256u)));
     const float d = (float) x[ibs].d * (1 + 2 * ((x[ibs].scales[ib / 2] >> 4 * (ib % 2)) & 0xf));
-    const uint8_t signs = x[ibs].signs[4 * ib + il];
+    const uint32_t signs = get_u8_nt_t<true>(x[ibs].signs + 4 * ib + il);
+#pragma unroll
     for (int j = 0; j < 4; ++j) {
-        y[j + 0] = cvt<dst_t>(d * grid1[j] * (signs & kmask_iq2xs[j + 0] ? -1.f : 1.f));
-        y[j + 4] = cvt<dst_t>(d * grid2[j] * (signs & kmask_iq2xs[j + 4] ? -1.f : 1.f));
+        y[j + 0] = cvt<dst_t>(d * grid1[j] * ((signs & (1u << (j + 0))) ? -1.f : 1.f));
+        y[j + 4] = cvt<dst_t>(d * grid2[j] * ((signs & (1u << (j + 4))) ? -1.f : 1.f));
     }
 }
 template<typename dst_t>
@@ -95,11 +105,13 @@ __device__ void dq_iq4_nl(const void* vx, int64_t ibs, dst_t* yy, int tid) {
     const block_iq4_nl* x = (const block_iq4_nl*) vx + ibs * (QK_K / QK4_NL);
     const int64_t il = tid / 8, ib = tid % 8;
     dst_t* y = yy + 32 * ib + 4 * il;
-    const uint8_t* q4 = x[ib].qs + 4 * il;
+    const uint32_t q4w = static_cast<uint32_t>(get_int_b2_nt_t<true>(x[ib].qs, static_cast<int>(il)));
     const float d = (float) x[ib].d;
+#pragma unroll
     for (int j = 0; j < 4; ++j) {
-        y[j + 0] = cvt<dst_t>(d * kvalues_iq4nl[q4[j] & 0xf]);
-        y[j + 16] = cvt<dst_t>(d * kvalues_iq4nl[q4[j] >> 4]);
+        const uint32_t b = (q4w >> (8 * j)) & 0xFFu;
+        y[j + 0] = cvt<dst_t>(d * kvalues_iq4nl[b & 0xf]);
+        y[j + 16] = cvt<dst_t>(d * kvalues_iq4nl[b >> 4]);
     }
 }
 // Q2_K (ggml type 10, 84 B / 256 values): 32 threads, each writes 8 values (n in 0..1, il in 0..15, j in 0..3).
@@ -146,11 +158,13 @@ __device__ void dq_iq4_xs(const void* vx, int64_t ibs, dst_t* yy, int tid) {
     const block_iq4_xs* x = (const block_iq4_xs*) vx + ibs;
     const int il = tid / 8, ib = tid % 8;
     dst_t* y = yy + 32 * ib + 4 * il;
-    const uint8_t* q4 = x->qs + 16 * ib + 4 * il;
+    const uint32_t q4w = static_cast<uint32_t>(get_int_b4_nt_t<true>(x->qs, 4 * ib + il));
     const float d = (float) x->d * ((((x->scales_l[ib / 2] >> 4 * (ib % 2)) & 0xf) | (((x->scales_h >> 2 * ib) & 3) << 4)) - 32);
+#pragma unroll
     for (int j = 0; j < 4; ++j) {
-        y[j + 0] = cvt<dst_t>(d * kvalues_iq4nl[q4[j] & 0xf]);
-        y[j + 16] = cvt<dst_t>(d * kvalues_iq4nl[q4[j] >> 4]);
+        const uint32_t b = (q4w >> (8 * j)) & 0xFFu;
+        y[j + 0] = cvt<dst_t>(d * kvalues_iq4nl[b & 0xf]);
+        y[j + 16] = cvt<dst_t>(d * kvalues_iq4nl[b >> 4]);
     }
 }
 template<typename dst_t>
@@ -159,9 +173,11 @@ __device__ void dq_q2_0(const void* vx, int64_t ibs, dst_t* yy, int tid) {
     const block_q2_0* x = (const block_q2_0*) vx + ibs * 4;
     const int b = tid / 8, part = tid % 8;          // block 0..3, 8 values each
     const float d = (float) x[b].d;
+    const uint32_t q16 = get_u16_nt_t<true>(reinterpret_cast<const uint16_t*>(x[b].qs) + part);
+#pragma unroll
     for (int j = 0; j < 8; ++j) {
         const int i = part * 8 + j;
-        const int code = (x[b].qs[i / 4] >> ((i % 4) * 2)) & 3;
+        const int code = static_cast<int>((q16 >> (2 * j)) & 3u);
 #if defined(__HIPCC__)
         // HIP compilers fold the half path's negative scale times +0 to +0 (HIP 5.7 on gfx1012, gfx1151 on ROCm
         // 7.13 - PR #895, gfx1200/gfx1201 on ROCm 7.10 - #1474); the gating arch list only ever chased the newest
@@ -251,11 +267,14 @@ __device__ void dq_q4_0(const void* vx, int64_t ibs, dst_t* yy, int tid) {
     const block_q4_0* x = (const block_q4_0*) vx + ibs * (QK_K / QK4_0);
     const int ib = tid % 8, il = tid / 8;
     const float d = __half2float(x[ib].d);
+    const uint32_t q4w = static_cast<uint32_t>(get_int_b2_nt_t<true>(x[ib].qs, il));
     dst_t* y = yy + 32 * ib;
+#pragma unroll
     for (int j = 0; j < 4; ++j) {
         const int iqs = 4 * il + j;                   // llama.cpp's dequantize_q4_0 for value pairs iqs, iqs + 16
-        y[iqs] = cvt<dst_t>(((float) (x[ib].qs[iqs] & 0xf) - 8.0f) * d);
-        y[iqs + 16] = cvt<dst_t>(((float) (x[ib].qs[iqs] >> 4) - 8.0f) * d);
+        const uint32_t b = (q4w >> (8 * j)) & 0xFFu;
+        y[iqs] = cvt<dst_t>(((float) (b & 0xf) - 8.0f) * d);
+        y[iqs + 16] = cvt<dst_t>(((float) (b >> 4) - 8.0f) * d);
     }
 }
 template<typename dst_t>
@@ -263,11 +282,14 @@ __device__ void dq_q4_1(const void* vx, int64_t ibs, dst_t* yy, int tid) {
     const block_q4_1* x = (const block_q4_1*) vx + ibs * (QK_K / QK4_1);
     const int ib = tid % 8, il = tid / 8;
     const float2 dm = __half22float2(x[ib].dm);
+    const uint32_t q4w = static_cast<uint32_t>(get_int_b4_nt_t<true>(x[ib].qs, il));
     dst_t* y = yy + 32 * ib;
+#pragma unroll
     for (int j = 0; j < 4; ++j) {
         const int iqs = 4 * il + j;                   // llama.cpp's dequantize_q4_1 for value pairs iqs, iqs + 16
-        y[iqs] = cvt<dst_t>((float) (x[ib].qs[iqs] & 0xf) * dm.x + dm.y);
-        y[iqs + 16] = cvt<dst_t>((float) (x[ib].qs[iqs] >> 4) * dm.x + dm.y);
+        const uint32_t b = (q4w >> (8 * j)) & 0xFFu;
+        y[iqs] = cvt<dst_t>((float) (b & 0xf) * dm.x + dm.y);
+        y[iqs + 16] = cvt<dst_t>((float) (b >> 4) * dm.x + dm.y);
     }
 }
 template<typename dst_t>
@@ -311,8 +333,14 @@ __device__ void dq_q8_0(const void* vx, int64_t ibs, dst_t* yy, int tid) {
     const block_q8_0* x = (const block_q8_0*) vx + ibs * (QK_K / QK8_0);
     const int ib = tid % 8, il = tid / 8;
     const float d = __half2float(x[ib].d);
+    const uint32_t q0 = static_cast<uint32_t>(get_int_b2_nt_t<true>(x[ib].qs, 2 * il + 0));
+    const uint32_t q1 = static_cast<uint32_t>(get_int_b2_nt_t<true>(x[ib].qs, 2 * il + 1));
     dst_t* y = yy + 32 * ib + 8 * il;
-    for (int j = 0; j < 8; ++j) y[j] = cvt<dst_t>((float) x[ib].qs[8 * il + j] * d);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        y[j + 0] = cvt<dst_t>((float) static_cast<int8_t>((q0 >> (8 * j)) & 0xFFu) * d);
+        y[j + 4] = cvt<dst_t>((float) static_cast<int8_t>((q1 >> (8 * j)) & 0xFFu) * d);
+    }
 }
 
 // BF16 (the token embedding as the checkpoint ships it, tools/embd_bf16_pack.py): 8 values per thread.
@@ -328,11 +356,20 @@ template<typename dst_t>
 __device__ void dq_nvfp4(const void* vx, int64_t ibs, dst_t* yy, int tid) {
     const block_nvfp4* x = (const block_nvfp4*) vx + ibs * 4;
     const int b = tid / 8, part = tid % 8;
-    for (int j = 0; j < 8; ++j) {
-        const int i = part * 8 + j, s = i / 16, k = i % 16;
-        const uint8_t byte = x[b].qs[s * 8 + (k & 7)];
-        const int code = k < 8 ? (byte & 0x0F) : (byte >> 4);
-        yy[b * 64 + i] = cvt<dst_t>((float) kvalues_fp4[code] * ue4m3_to_f32_half(x[b].d[s]));
+    const int s = part >> 1;
+    const bool hi_nib = (part & 1) != 0;
+    const float sc = ue4m3_to_f32_half(x[b].d[s]);
+    const uint32_t w0 = static_cast<uint32_t>(ld_i32_b2_or_b4_nt_t<true>(x[b].qs, 2 * s + 0));
+    const uint32_t w1 = static_cast<uint32_t>(ld_i32_b2_or_b4_nt_t<true>(x[b].qs, 2 * s + 1));
+    dst_t* y = yy + b * 64 + part * 8;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const uint32_t b0 = (w0 >> (8 * j)) & 0xFFu;
+        const uint32_t b1 = (w1 >> (8 * j)) & 0xFFu;
+        const int c0 = hi_nib ? static_cast<int>(b0 >> 4) : static_cast<int>(b0 & 0x0Fu);
+        const int c1 = hi_nib ? static_cast<int>(b1 >> 4) : static_cast<int>(b1 & 0x0Fu);
+        y[j + 0] = cvt<dst_t>((float) kvalues_fp4[c0] * sc);
+        y[j + 4] = cvt<dst_t>((float) kvalues_fp4[c1] * sc);
     }
 }
 
@@ -560,7 +597,13 @@ bool g_stage_grid_mmvq = g_stage_grid && env_eq1("STRATA_IQ_STAGE_GRID_MMVQ");
 // it is not on by default.  On an RTX 3090 Ti, forced on, the IQ3_S layers took 3-13% longer.
 bool stage_tables_on() {
     if (!g_stage_grid) return false;
-    return env_on("STRATA_IQ_STAGE_TABLES");
+    static std::atomic<int> cache{-1};
+    int val = cache.load(std::memory_order_relaxed);
+    if (val < 0) {
+        val = env_on("STRATA_IQ_STAGE_TABLES") ? 1 : 0;
+        cache.store(val, std::memory_order_relaxed);
+    }
+    return val != 0;
 }
 
 // The trellis types (Gyro: TQ2_T / TQK6 / TQK7) read a 4 KB int8 codebook with 8 random lookups per 16 weights.  The
@@ -568,8 +611,13 @@ bool stage_tables_on() {
 // weight in the decode, the global lookups are replayed per distinct line) and leave it in global memory elsewhere
 // (the newer cards' L1 absorbs it).  STRATA_TQ_STAGE=1 / 0 forces it either way; bitwise the same result both ways.
 bool tq_stage_on() {
-    const char* v = std::getenv("STRATA_TQ_STAGE");
-    const int env = v != nullptr && v[0] != '\0' ? (v[0] != '0' ? 1 : 0) : -1;
+    static std::atomic<int> env_cache{-2};
+    int env = env_cache.load(std::memory_order_relaxed);
+    if (env == -2) {
+        const char* v = std::getenv("STRATA_TQ_STAGE");
+        env = (v != nullptr && v[0] != '\0') ? (v[0] != '0' ? 1 : 0) : -1;
+        env_cache.store(env, std::memory_order_relaxed);
+    }
     if (env >= 0) return env == 1 && g_stage_grid;
 #if defined(__HIPCC__)
     return false;
@@ -589,18 +637,33 @@ bool tq_sub8_on() {
 #if defined(__HIPCC__)
     return false;
 #else
-    const char* v = std::getenv("STRATA_TQ_STAGE");
-    if (v != nullptr && v[0] == '0') return false;
-    v = std::getenv("STRATA_TQ_SUB8");
-    const bool on = !(v != nullptr && v[0] == '0');
-    return on && g_stage_grid && !g_no_sub16_gu && !tq_stage_on();
+    static std::atomic<int> env_cache{-1};
+    int allow = env_cache.load(std::memory_order_relaxed);
+    if (allow < 0) {
+        const char* vs = std::getenv("STRATA_TQ_STAGE");
+        const char* v8 = std::getenv("STRATA_TQ_SUB8");
+        allow = (!(vs != nullptr && vs[0] == '0') && !(v8 != nullptr && v8[0] == '0')) ? 1 : 0;
+        env_cache.store(allow, std::memory_order_relaxed);
+    }
+    return allow != 0 && g_stage_grid && !g_no_sub16_gu && !tq_stage_on();
 #endif
 }
 // row chunks per block of the staged trellis gate/up and down kernels (STRATA_TQ_ROWCH, default 4)
 int tq_row_chunks() {
-    const char* v = std::getenv("STRATA_TQ_ROWCH");
-    const int k = v != nullptr ? std::atoi(v) : 4;
-    return k < 1 ? 1 : k > 32 ? 32 : k;
+    static std::atomic<int> cache{-1};
+    int val = cache.load(std::memory_order_relaxed);
+    if (val < 0) {
+        const char* v = std::getenv("STRATA_TQ_ROWCH");
+        int k = 4;
+        if (v != nullptr && v[0] != '\0') {
+            char* end = nullptr;
+            const long parsed = std::strtol(v, &end, 10);
+            if (end != v) k = static_cast<int>(parsed);
+        }
+        val = k < 1 ? 1 : k > 32 ? 32 : k;
+        cache.store(val, std::memory_order_relaxed);
+    }
+    return val;
 }
 
 template<int TY, bool STAGE_GRID = kStageIqGrid<TY>>
@@ -679,8 +742,8 @@ template<bool NT> struct S26Split<21, NT> {   // IQ3_S: Split<21>::load with the
                                             iq3s_grid[qs[l0 + 1] | ((qh << (7 - l0)) & 0x100)]);
 #if defined(__HIP_PLATFORM_AMD__)
             const uint32_t s8 = signs_packed_8[l0 / 2];
-            r.g[l0 + 0] = iq_sign_negate_4(static_cast<uint32_t>(grid_pos.x), s8 & 0xFu);
-            r.g[l0 + 1] = iq_sign_negate_4(static_cast<uint32_t>(grid_pos.y), s8 >> 4);
+            r.g[l0 + 0] = iq_sign_negate_4_odd(static_cast<uint32_t>(grid_pos.x), s8 & 0xFu);
+            r.g[l0 + 1] = iq_sign_negate_4_odd(static_cast<uint32_t>(grid_pos.y), s8 >> 4);
 #else
             const int signs0 = __vcmpne4(((signs_packed_8[l0 / 2] & 0x03) << 7) | ((signs_packed_8[l0 / 2] & 0x0C) << 21), 0x00000000);
             const int signs1 = __vcmpne4(((signs_packed_8[l0 / 2] & 0x30) << 3) | ((signs_packed_8[l0 / 2] & 0xC0) << 17), 0x00000000);
@@ -714,10 +777,10 @@ struct S26IQ3S {   // Split<21>::load with the grid from `grid` (LT) or iq3s_gri
     template<bool LT = true>
     __device__ static W load(const void* __restrict__ vbq, int kbx, int iqs, const uint32_t* grid) {
         const block_iq3_s* bq3 = (const block_iq3_s*) vbq + kbx;
-        const int2 qs_packed = make_int2(get_int_b2(bq3->qs, iqs + 0), get_int_b2(bq3->qs, iqs + 1));
+        const int2 qs_packed = make_int2(get_int_b2_nt_t<true>(bq3->qs, iqs + 0), get_int_b2_nt_t<true>(bq3->qs, iqs + 1));
         const uint8_t* qs = (const uint8_t*) &qs_packed;
-        const int qh = bq3->qh[iqs / 2];
-        const int signs_packed_32 = get_int_b2(bq3->signs, iqs / 2);
+        const int qh = get_u8_nt_t<true>(bq3->qh + iqs / 2);
+        const int signs_packed_32 = get_int_b2_nt_t<true>(bq3->signs, iqs / 2);
         const uint8_t* signs_packed_8 = (const uint8_t*) &signs_packed_32;
         W r;
 #pragma unroll
@@ -726,8 +789,8 @@ struct S26IQ3S {   // Split<21>::load with the grid from `grid` (LT) or iq3s_gri
             const int2 grid_pos = LT ? make_int2(grid[i0], grid[i1]) : make_int2(iq3s_grid[i0], iq3s_grid[i1]);
 #if defined(__HIP_PLATFORM_AMD__)
             const uint32_t s8 = signs_packed_8[l0 / 2];
-            r.g[l0 + 0] = iq_sign_negate_4(static_cast<uint32_t>(grid_pos.x), s8 & 0xFu);
-            r.g[l0 + 1] = iq_sign_negate_4(static_cast<uint32_t>(grid_pos.y), s8 >> 4);
+            r.g[l0 + 0] = iq_sign_negate_4_odd(static_cast<uint32_t>(grid_pos.x), s8 & 0xFu);
+            r.g[l0 + 1] = iq_sign_negate_4_odd(static_cast<uint32_t>(grid_pos.y), s8 >> 4);
 #else
             const int signs0 = __vcmpne4(((signs_packed_8[l0 / 2] & 0x03) << 7) | ((signs_packed_8[l0 / 2] & 0x0C) << 21), 0x00000000);
             const int signs1 = __vcmpne4(((signs_packed_8[l0 / 2] & 0x30) << 3) | ((signs_packed_8[l0 / 2] & 0xC0) << 17), 0x00000000);

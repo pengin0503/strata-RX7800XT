@@ -1,5 +1,6 @@
 // src/core/arch_defaults.cpp - see include/strata/core/arch_defaults.hpp.
 #include "strata/core/arch_defaults.hpp"
+#include "strata/core/geometry.hpp"
 #include "strata/core/rx7800xt_waste_cut.hpp"
 #include "strata/core/defaults_026.hpp"
 #include "strata/core/amd_community.hpp"
@@ -576,6 +577,16 @@ std::vector<std::string> apply_arch_defaults(const char* gcn_arch, bool integrat
                 std::fprintf(stderr, "strata: gfx11 (RDNA3): %zu matrix-core prompt & MoE switches on by default (STRATA_GFX11_WMMA_DEFAULTS=0 or STRATA_GFX11_DEFAULTS=0 turns them off; NAME=0 turns one off): ",
                              wm11.size());
                 print_switch_list(wm11);
+                std::fprintf(stderr, "\n");
+            }
+            const std::vector<std::string> swift11 = apply_env_table(gfx11_swift_env(
+                gcn_arch, std::strcmp(strata::core::kGeometryName, "q4_lite") == 0, strata::qwen_defaults_026()));
+            if (!swift11.empty()) {
+                std::fprintf(stderr, "strata: gfx11 Swift q4_lite: %zu additional fast switches on by default "
+                                     "(STRATA_GFX1101_SWIFT_DEFAULTS=0, STRATA_GFX11_WMMA_DEFAULTS=0 or STRATA_GFX11_DEFAULTS=0 "
+                                     "turns them off; NAME=0 turns one off): ",
+                             swift11.size());
+                print_switch_list(swift11);
                 std::fprintf(stderr, "\n");
             }
             const std::vector<std::string> par11 = apply_env_table(gfx11_discrete_parallel_env(gcn_arch, batch_slots));

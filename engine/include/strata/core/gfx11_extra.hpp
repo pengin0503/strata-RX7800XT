@@ -138,6 +138,34 @@ inline std::vector<std::pair<std::string, std::string>> gfx11_discrete_wmma_env(
     return gfx11_discrete_wmma_env(gcn_arch, strata::qwen_defaults_026());
 }
 
+/// Additional fast paths for the Swift/Qwen4 q4_lite geometry on gfx1101. These are the measured prompt/decode
+/// switches from the RX 7800 XT campaign that are not part of the generic discrete-RDNA3 table: fused HC prefill,
+/// fused same-input dense projections, RDNA3 K/Q6/Q8 decode GEMVs, and the G=8 QSA prefill attention butterfly.
+/// `STRATA_GFX1101_SWIFT_DEFAULTS=0`, STRATA_GFX11_WMMA_DEFAULTS=0, or STRATA_GFX11_DEFAULTS=0 turns the whole set off;
+/// NAME=0 turns one off.
+inline bool gfx11_swift_defaults_disabled(bool defaults026) noexcept {
+    if (gfx11_wmma_defaults_disabled(defaults026)) return true;
+    const char* off = std::getenv("STRATA_GFX1101_SWIFT_DEFAULTS");
+    return off != nullptr && off[0] == '0';
+}
+
+inline std::vector<std::pair<std::string, std::string>> gfx11_swift_env(
+    const char* gcn_arch, bool q4_lite_geometry, bool defaults026) {
+    std::vector<std::pair<std::string, std::string>> t;
+    if (!q4_lite_geometry || !strata::kernels::gfx_arch_is(gcn_arch, "gfx1101") ||
+        gfx11_swift_defaults_disabled(defaults026))
+        return t;
+    t = {
+        {"STRATA_FUSE_DENSE_PROJ", "1"},
+        {"STRATA_Q8_WAVE", "1"},
+        {"STRATA_RDNA_Q6K_V2", "1"},
+        {"STRATA_RDNA_KQ_ALL", "1"},
+        {"STRATA_QSA_PATTN_W32", "1"},
+        {"STRATA_PF_HC_FUSE", "1"},
+    };
+    return t;
+}
+
 /// Bit-exact parallel batch-slot stack (--batch / --slots >= 2) on discrete RDNA3 (Linux and Windows).
 inline std::vector<std::pair<std::string, std::string>> gfx11_discrete_parallel_env(
     const char* gcn_arch, int batch_slots, bool defaults026) {

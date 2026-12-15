@@ -45,6 +45,10 @@ static void clear_all_gfx11_vars() {
     unset_var("STRATA_GFX11_DEFAULTS");
     unset_var("STRATA_GFX11_WMMA_DEFAULTS");
     unset_var("STRATA_GFX1101_V7");
+    unset_var("STRATA_GFX1101_SWIFT_DEFAULTS");
+    for (const char* k : {"STRATA_FUSE_DENSE_PROJ", "STRATA_Q8_WAVE", "STRATA_RDNA_Q6K_V2",
+                          "STRATA_RDNA_KQ_ALL", "STRATA_QSA_PATTN_W32", "STRATA_PF_HC_FUSE"})
+        unset_var(k);
     unset_var("STRATA_MOE_DECOUPLED_K1");
     unset_var("STRATA_LOOP_LAYER_K2");
     unset_var("STRATA_THINK_HARD_CAP");
@@ -97,6 +101,24 @@ int main() {
     CHECK(gfx11_discrete_exact_env(nullptr, false, false).empty());
     CHECK(gfx11_discrete_wmma_env(nullptr, false).empty());
 
+    // 1b. Swift/q4_lite gfx1101 extra fast paths: geometry/arch-gated and individually overridable
+    {
+        const auto sw = gfx11_swift_env("gfx1101", true, false);
+        CHECK(sw.size() == 6);
+        CHECK(has_kv(sw, "STRATA_FUSE_DENSE_PROJ", "1"));
+        CHECK(has_kv(sw, "STRATA_Q8_WAVE", "1"));
+        CHECK(has_kv(sw, "STRATA_RDNA_Q6K_V2", "1"));
+        CHECK(has_kv(sw, "STRATA_RDNA_KQ_ALL", "1"));
+        CHECK(has_kv(sw, "STRATA_QSA_PATTN_W32", "1"));
+        CHECK(has_kv(sw, "STRATA_PF_HC_FUSE", "1"));
+        CHECK(gfx11_swift_env("gfx1101", false, false).empty());
+        CHECK(gfx11_swift_env("gfx1100", true, false).empty());
+        CHECK(gfx11_swift_env("gfx1101", true, true).empty());
+        put_var("STRATA_GFX1101_SWIFT_DEFAULTS", "0");
+        CHECK(gfx11_swift_env("gfx1101", true, false).empty());
+        unset_var("STRATA_GFX1101_SWIFT_DEFAULTS");
+    }
+
     // 2. Off switches: STRATA_DEFAULTS=026, STRATA_GFX11_DEFAULTS=0, STRATA_GFX11_WMMA_DEFAULTS=0
     CHECK(gfx11_discrete_exact_env("gfx1100", true, false).empty());
     CHECK(gfx11_discrete_wmma_env("gfx1100", true).empty());
@@ -105,6 +127,7 @@ int main() {
     put_var("STRATA_GFX11_WMMA_DEFAULTS", "0");
     CHECK(!gfx11_discrete_exact_env("gfx1100", false, false).empty());   // exact stays on
     CHECK(gfx11_discrete_wmma_env("gfx1100", false).empty());            // WMMA turns off
+    CHECK(gfx11_swift_env("gfx1101", true, false).empty());
     CHECK(!gfx11_prefill_share_default("gfx1100", false));
     unset_var("STRATA_GFX11_WMMA_DEFAULTS");
 

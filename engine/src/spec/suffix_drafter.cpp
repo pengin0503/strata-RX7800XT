@@ -129,7 +129,7 @@ inline uint64_t quad_key(int32_t a, int32_t b, int32_t c, int32_t d) noexcept {
 template <typename TokAt>
 int match_plain(const uint32_t* pos, int n_pos, const TokAt& tok_at, size_t cur,
                 int min_match, int max_match, int max_k, int32_t* out, int& last_match,
-                bool repeat_committed = false, bool* repeated = nullptr) noexcept {
+                bool repeat_committed = false, bool* repeated = nullptr, const int32_t* history = nullptr) noexcept {
     last_match = 0;
     if (pos == nullptr || out == nullptr || max_k <= 0) return 0;
     const int ways = std::clamp(n_pos, 0, kCandidateCap);
@@ -140,7 +140,17 @@ int match_plain(const uint32_t* pos, int n_pos, const TokAt& tok_at, size_t cur,
         if (p >= cur) continue;                             // the current suffix itself
         // End positions descend; older candidates cannot beat this length.
         if (p < static_cast<size_t>(best_len)) break;
-        int len = 0;
+        if (tok_at(p) != tok_at(cur)) continue;
+        // The native 64-token cap occurs frequently when copying code.
+        // Compare complete, committed spans only. A partial match still
+        // needs its exact length, and pending draft IDs are not contiguous.
+        if (history && max_match == 64 && p >= 63 &&
+            std::memcmp(history + p - 63, history + cur - 63, 64 * sizeof(int32_t)) == 0) {
+            best_len = 64;
+            best_end = p;
+            break;
+        }
+        int len = 1;
         while (len < max_match && static_cast<size_t>(len) <= p &&
                tok_at(p - static_cast<size_t>(len)) == tok_at(cur - static_cast<size_t>(len))) {
             ++len;
@@ -503,7 +513,9 @@ uint64_t SuffixDrafter::key_at(size_t end) const {
 }
 
 SuffixDrafter::Slot* SuffixDrafter::find_slot(uint64_t key, bool insert) {
-    for (size_t i = key & mask_, probes = 0; probes <= mask_; i = (i + 1) & mask_, ++probes) {
+    // The low bit is the occupied tag, not entropy. Keep the exact stored
+    // key (including its collision semantics), but use all starting buckets.
+    for (size_t i = (key >> 1) & mask_, probes = 0; probes <= mask_; i = (i + 1) & mask_, ++probes) {
         Slot& s = table_[i];
         if (s.key == key) return &s;
         if (s.key == 0) {
@@ -535,7 +547,7 @@ SuffixDrafter::CandidateView SuffixDrafter::candidates(int32_t a, int32_t b, int
     }
     if (auto_sam_.empty()) {
         const Slot* slot = find_slot(trigram_key(b, c, d), false);
-        return slot ? CandidateView{slot->pos, slot->n} : CandidateView{nullptr, 0};
+        return slot ? CandidateView{slot->pos, slot->count()} : CandidateView{nullptr, 0};
     }
     const AutoPair& pair = auto_sam_[quad_key(a, b, c, d) & mask_];
     return {pair.pos, pair.pos[1] ? 2 : pair.pos[0] ? 1 : 0};
@@ -560,23 +572,34 @@ void SuffixDrafter::append_ids(const T* tokens, size_t n) {
     // exactly size+n on each overflow copied the entire history for every batch.
     if (n == 1) hist_.push_back(static_cast<int32_t>(*tokens));
     else hist_.insert(hist_.end(), tokens, tokens + n);
-    for (size_t end = first; end < hist_.size(); ++end) {
-        if (end < 2 || end > static_cast<size_t>(std::numeric_limits<uint32_t>::max())) continue;
-        if (!auto_sam_.empty()) {
+    if (!table_.empty()) {
+        Slot* s = nullptr;
+        for (size_t end = std::max<size_t>(first, 2); end < hist_.size() && end <= UINT32_MAX; ++end) {
+            s = find_slot(key_at(end), true);
+            if (!s) continue;
+            for (int w = WAYS - 1; w > 0; --w) s->pos[w] = s->pos[w - 1];
+            s->pos[0] = static_cast<uint32_t>(end);
+        }
+        // The current trigram was just inserted. An index, not a pointer,
+        // survives copies of the drafter. A full miss must not reuse a hit.
+        live_slot_ = s ? static_cast<size_t>(s - table_.data()) : table_.size();
+        return;
+    }
+    if (!auto_sam_.empty()) {
+        for (size_t end = std::max<size_t>(first, 4); end < hist_.size() && end <= UINT32_MAX; ++end) {
             // Publish an occurrence only once its successor is committed.
             // Both ways stay available for older hits; no speculative mutation
             // (including propose_after), hence no rollback on rejection.
-            if (end >= 4) {
-                AutoPair& pair = auto_sam_[quad_key(hist_[end - 4], hist_[end - 3], hist_[end - 2], hist_[end - 1]) & mask_];
-                pair.pos[1] = pair.pos[0];
-                pair.pos[0] = static_cast<uint32_t>(end - 1);
-            }
-            continue;
+            AutoPair& pair = auto_sam_[quad_key(hist_[end - 4], hist_[end - 3], hist_[end - 2], hist_[end - 1]) & mask_];
+            pair.pos[1] = pair.pos[0];
+            pair.pos[0] = static_cast<uint32_t>(end - 1);
         }
-        if (!shelf2_.empty()) {
+        return;
+    }
+    if (!shelf2_.empty()) {
+        for (size_t end = std::max<size_t>(first, 3); end < hist_.size() && end <= UINT32_MAX; ++end) {
             // Only index completed ends; reserving a way for the live
             // suffix would evict an older candidate with a real successor.
-            if (end < 3) continue;
             const size_t p = end - 1;
             constexpr size_t mask = kShelfBuckets - 1;
             const auto publish = [p](ShelfBucket& bucket) {
@@ -585,13 +608,7 @@ void SuffixDrafter::append_ids(const T* tokens, size_t n) {
             };
             publish(shelf2_[quad_key(0, 0, hist_[p - 1], hist_[p]) & mask]);
             if (p >= 3) publish(shelf4_[quad_key(hist_[p - 3], hist_[p - 2], hist_[p - 1], hist_[p]) & mask]);
-            continue;
         }
-        Slot* s = find_slot(key_at(end), true);
-        if (s == nullptr) continue;
-        for (int w = WAYS - 1; w > 0; --w) s->pos[w] = s->pos[w - 1];
-        s->pos[0] = static_cast<uint32_t>(end);
-        if (s->n < WAYS) ++s->n;
     }
 }
 
@@ -601,15 +618,33 @@ int SuffixDrafter::propose_lookup(int max_k, int32_t* out, bool& repeated) {
     if (n < 4) return 0;
     const size_t cur = n - 1;
     uint32_t scratch[kCandidateCap];
-    const auto c = candidates(hist_[cur - 3], hist_[cur - 2], hist_[cur - 1], hist_[cur], scratch);
+    CandidateView c;
+    if (!table_.empty() && cur <= UINT32_MAX) {
+        if (live_slot_ == table_.size()) return 0;
+        const Slot& live = table_[live_slot_];
+        // The current end cannot follow itself. Pending queries still
+        // search all four ends, including this one, via candidates().
+        c = {live.pos + 1, live.count() - 1};
+    } else {
+        c = candidates(hist_[cur - 3], hist_[cur - 2], hist_[cur - 1], hist_[cur], scratch);
+    }
     if (!c.count) return 0;
     auto tok_at = [this](size_t idx) noexcept { return hist_[idx]; };
     return cons_single_ > 0
                ? match_consensus(c.pos, c.count, tok_at, cur, min_match_, max_match_, cons_single_, max_k, out, last_match_)
-               : match_plain(c.pos, c.count, tok_at, cur, min_match_, max_match_, max_k, out, last_match_, periodic_, &repeated);
+               : match_plain(c.pos, c.count, tok_at, cur, min_match_, max_match_, max_k, out, last_match_,
+                             periodic_, &repeated, hist_.data());
 }
 
 int SuffixDrafter::propose(int max_k, int32_t* out) {
+    // No pending tokens or competing proposal source on the common path.
+    // Keep periodic telemetry on the full path when explicitly requested.
+    if (digit0_ < 0 && !shadow_sam_on_ && !shelf_probe_) {
+        bool repeated = false;
+        const int k = propose_lookup(max_k, out, repeated);
+        last_source_ = k ? 1 : 0;
+        return k;
+    }
     return propose_after(nullptr, 0, max_k, out);
 }
 

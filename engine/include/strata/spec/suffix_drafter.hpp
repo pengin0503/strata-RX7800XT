@@ -5,7 +5,7 @@
 // accepts many tokens at once. It needs no model and costs microseconds.
 //
 // Default index: every trigram of the history (prompt + accepted output) maps to its WAYS most recent end positions in a
-// fixed-size open-addressing table, so memory is bounded (~20 bytes per history token) and appends are O(1).
+// fixed-size open-addressing table, so memory is bounded (24 bytes per slot) and appends are amortized O(1).
 // A proposal checks those candidates, extends each match backwards up to `max_match`, and takes the longest
 // (most recent on ties). Matches shorter than `min_match` propose nothing.
 //
@@ -99,9 +99,13 @@ private:
     template <class T> void append_ids(const T* tokens, size_t n);
 
     struct Slot {
-        uint64_t key = 0;             // trigram hash + 1 (0 = empty)
-        uint32_t pos[WAYS] = {};      // end positions, most recent first
-        uint8_t n = 0;
+        uint64_t key = 0;             // trigram hash | 1 (0 = empty)
+        uint32_t pos[WAYS] = {};      // newest first; end positions start at 2, so 0 = unused
+        int count() const {
+            int n = 1;
+            while (n < WAYS && pos[n]) ++n;
+            return n;
+        }
     };
     struct AutoPair {
         uint32_t pos[2] = {};   // most recent completed ends, 0 = unused (first possible end is 3)
@@ -128,6 +132,7 @@ private:
     bool shelf_probe_ = false;
     bool shelf_repeat_noted_ = false;
     size_t mask_ = 0;
+    size_t live_slot_ = 0;  // default table only; table_.size() denotes a failed insertion
     int last_match_ = 0;
     int last_source_ = 0;
     bool shadow_sam_on_ = false;

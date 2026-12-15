@@ -67,6 +67,55 @@ Sim simulate(const std::vector<int32_t>& history, const std::vector<int32_t>& ta
 
 void unit_tests() {
     {
+        // At --max-context 40960 the engine budgets another 4096 history IDs.
+        SuffixDrafter d(3, 64, 40960 + 4096);
+        check(d.index_bytes() <= 3 * 1024 * 1024, "default index <= 3 MiB per 40K slot");
+        // The live end consumes one of four ways. Do not resurrect a longer
+        // but evicted match; on a tie the latest earlier occurrence wins.
+        d.set_prompt({7,1,2,3,99, 8,1,2,3,10, 9,1,2,3,11, 6,1,2,3,12, 7,1,2,3});
+        int32_t out[4]{};
+        check(d.propose(1, out) == 1 && out[0] == 12 && d.last_match() == 3, "keep four default ways");
+        SuffixDrafter copy = d;
+        d.reset();
+        const int32_t pending[] = {1,2,3};
+        check(copy.propose_after(pending, 3, 1, out) == 1 && out[0] == 1,
+              "pending suffix can follow the live end without publishing it");
+        check(copy.propose(1, out) == 1 && out[0] == 12 && copy.last_match() == 3,
+              "pending queries and independent copies preserve the live suffix");
+    }
+    {
+        SuffixDrafter full(3, 64, 0); // floor: 32 slots
+        std::vector<int64_t> ids;
+        for (int i = 0; i < 36; ++i) ids.push_back(i);
+        full.set_prompt(ids);
+        int32_t out[4]{};
+        check(!full.propose(4, out), "full table does not reuse the last successful insertion");
+        for (int i : {0,1,2}) full.append(i);
+        check(full.propose(4, out) == 4 && std::equal(out, out + 4, ids.begin() + 3),
+              "previously indexed key still searchable after saturation");
+        for (int i : {33,34,35}) full.append(i);
+        check(!full.propose(4, out), "unindexed key cannot propose after saturation");
+    }
+    {
+        // Compare exactly the full native cap; a mismatch at the oldest
+        // token must fall back to the scalar path and report 63, not 64.
+        std::vector<int64_t> prompt;
+        for (int i = 0; i < 64; ++i) prompt.push_back(100 + i);
+        prompt.push_back(999);
+        for (int i = 0; i < 64; ++i) prompt.push_back(100 + i);
+        for (int mode : {0, 1, 2}) {
+            SuffixDrafter d(3, 64, 256, mode == 1 ? 4 : 0, mode == 2);
+            int32_t out[4]{};
+            for (int len : {64, 63}) {
+                prompt[65] = len == 64 ? 100 : 900;
+                d.set_prompt(prompt);
+                check(d.propose(4, out) == 4 && out[0] == 999 && d.last_match() == len && d.last_source() == 1,
+                      "exact 64-token comparison and partial fallback");
+                check(!d.propose(0, out) && !d.last_match() && !d.last_source(), "empty budget clears metadata");
+            }
+        }
+    }
+    {
         setenv("STRATA_SHELF_NGRAM", "1", 1);
         setenv("STRATA_SHELF_PERIODIC", "1", 1);
         SuffixDrafter d(3, 32, 1u << 17, 0, SuffixDrafter::shelf_index_from_env());

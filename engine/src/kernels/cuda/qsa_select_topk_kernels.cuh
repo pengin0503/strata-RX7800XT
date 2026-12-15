@@ -17,8 +17,8 @@ constexpr int TK_PER_MAX = TK_PER;
 #endif
 
 // Wave32 DPP inclusive prefix sum on HIP (zero LDS ds_bpermute); __shfl_up_sync on CUDA.
-__device__ __forceinline__ int qsa_warp_incl_scan_i32(int v, int lane) {
-#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && (__AMDGCN_WAVEFRONT_SIZE == 32)
+#if defined(__HIP_PLATFORM_AMD__) && (defined(__gfx1101__) || (defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32))
+__device__ __forceinline__ int qsa_row_scan_i32(int v, int lane) {
     v += __builtin_amdgcn_update_dpp(0, v, 0x111, 0xf, 0xf, true);  // row_shr:1
     v += __builtin_amdgcn_update_dpp(0, v, 0x112, 0xf, 0xf, true);  // row_shr:2
     v += __builtin_amdgcn_update_dpp(0, v, 0x114, 0xf, 0xf, true);  // row_shr:4
@@ -26,7 +26,19 @@ __device__ __forceinline__ int qsa_warp_incl_scan_i32(int v, int lane) {
     const int carry = __builtin_amdgcn_readlane(v, 15);
     if (lane >= 16) v += carry;
     return v;
+}
+#endif
+
+template <bool Compact = false>
+__device__ __forceinline__ int qsa_warp_incl_scan_i32(int v, int lane) {
+#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && (__AMDGCN_WAVEFRONT_SIZE == 32)
+    return qsa_row_scan_i32(v, lane);
 #elif defined(__HIP_PLATFORM_AMD__)
+#if defined(__gfx1101__)
+    // ROCm 10.2 Clang 24 omits __AMDGCN_WAVEFRONT_SIZE. Restrict the
+    // DPP experiment to the compact selector and the actual Wave32 ISA.
+    if constexpr (Compact) if (warpSize == 32) return qsa_row_scan_i32(v, lane);
+#endif
     int x = v;
 #pragma unroll
     for (int o = 1; o < 32; o <<= 1) {
@@ -54,11 +66,8 @@ __device__ __forceinline__ void qsa_wave_barrier() {
 }
 
 __device__ __forceinline__ unsigned qsa_ballot(int pred) {
-#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && (__AMDGCN_WAVEFRONT_SIZE == 32)
-    return static_cast<unsigned>(__ballot(pred));
-#elif defined(__HIP_PLATFORM_AMD__)
-    const unsigned long long mask64 = static_cast<unsigned long long>(__ballot(pred));
-    return static_cast<unsigned>(((threadIdx.x >> 5) & 1) ? (mask64 >> 32) : (mask64 & 0xffffffffull));
+#if defined(__HIP_PLATFORM_AMD__)
+    return strata::core::wave32_ballot_segment(__ballot(pred), warpSize, threadIdx.x >> 5);
 #else
     return __ballot_sync(0xffffffffu, pred);
 #endif
@@ -74,14 +83,15 @@ __device__ __forceinline__ int qsa_readlane(int v, int src) {
 #endif
 }
 
+template <bool Compact = false>
 __device__ __forceinline__ int block_excl_scan(int v, int* s_warp, int& total) {
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
-    const int x = qsa_warp_incl_scan_i32(v, lane);
+    const int x = qsa_warp_incl_scan_i32<Compact>(v, lane);
     if (lane == 31) s_warp[warp] = x;
     STRATA_HIP_LDS_BARRIER();
     if (warp == 0) {
         const int w = s_warp[lane];
-        const int z = qsa_warp_incl_scan_i32(w, lane);
+        const int z = qsa_warp_incl_scan_i32<Compact>(w, lane);
         s_warp[lane] = z - w;               // exclusive per warp
         if (lane == 31) s_warp[32] = z;     // total
     }
@@ -92,7 +102,7 @@ __device__ __forceinline__ int block_excl_scan(int v, int* s_warp, int& total) {
     return r;
 }
 
-template <int PER, bool Early, bool Wave>
+template <int PER, bool Early, bool Wave, bool Compact = false>
 __device__ __forceinline__ void block_topk_reg_body(const float* __restrict__ scores,
                                                     const int32_t* __restrict__ steps, int64_t max_blocks,
                                                     int64_t cap, int32_t* __restrict__ ids) {
@@ -149,10 +159,16 @@ __device__ __forceinline__ void block_topk_reg_body(const float* __restrict__ sc
             if (cells) atomicAdd(&hist[warp][base + lane], cells);
         }
     }
+    static_assert(!Compact || (Early && PER == 11 && !Wave));
+    bool shared_digit = false;
     for (int shift = 24; shift >= 0; shift -= 8) {
         if (!Wave || shift != 24) {
-            for (int i = lane; i < 256; i += 32) hist[warp][i] = 0;
-            qsa_wave_barrier();
+            // A compact digit inherits a clean row from the previous fold.
+            // Never wave-clear it here: other waves may already be adding.
+            if (!shared_digit) {
+                for (int i = lane; i < 256; i += 32) hist[warp][i] = 0;
+                qsa_wave_barrier();
+            }
             const uint32_t hi_mask = shift == 24 ? 0u : (0xffffffffu << (shift + 8));
 #pragma unroll
             for (int j = 0; j < PER; ++j) {
@@ -160,7 +176,7 @@ __device__ __forceinline__ void block_topk_reg_body(const float* __restrict__ sc
                 if (b >= b1) break;
                 const int w = weight(b);
                 if (w == 0) continue;
-                if ((key[j] & hi_mask) == (rank.low & hi_mask)) atomicAdd(&hist[warp][(key[j] >> shift) & 255], w);
+                if ((key[j] & hi_mask) == (rank.low & hi_mask)) atomicAdd(&hist[shared_digit ? 0 : warp][(key[j] >> shift) & 255], w);
             }
         }
         STRATA_HIP_LDS_BARRIER();
@@ -169,8 +185,12 @@ __device__ __forceinline__ void block_topk_reg_body(const float* __restrict__ sc
         int v = 0, x = 0;
         if (t < 256) {
             const int bin = 255 - t;
-            for (int w2 = 0; w2 < TK_T / 32; ++w2) v += hist[w2][bin];
-            x = qsa_warp_incl_scan_i32(v, lane);
+            if (shared_digit) v = hist[0][bin];
+            else for (int w2 = 0; w2 < TK_T / 32; ++w2) v += hist[w2][bin];
+            // This thread alone reads this bin after all updates have
+            // arrived. Publish the reset through the existing CTA barriers.
+            if constexpr (Compact) if (shift) hist[0][bin] = 0;
+            x = qsa_warp_incl_scan_i32<Compact>(v, lane);
             if (lane == 31) s_warp[warp] = x;
         }
         STRATA_HIP_LDS_BARRIER();
@@ -179,7 +199,8 @@ __device__ __forceinline__ void block_topk_reg_body(const float* __restrict__ sc
             for (int w2 = 0; w2 < warp; ++w2) inc += s_warp[w2];
             const int before = above + inc - v;
             if (before < width && (above + inc >= width || t == 255)) {
-                s_digit = Early ? QsaPrefix::encode(255 - t, v, (int) width - before) : 255 - t;
+                if constexpr (Compact) s_digit = QsaPrefix::encode_compact(255 - t, v, (int) width - before);
+                else s_digit = Early ? QsaPrefix::encode(255 - t, v, (int) width - before) : 255 - t;
                 s_above = before;
             } else if (t == 0 && above >= width) {
                 s_digit = 255;
@@ -188,6 +209,7 @@ __device__ __forceinline__ void block_topk_reg_body(const float* __restrict__ sc
         }
         STRATA_HIP_LDS_BARRIER();
         bool done = false;
+        if constexpr (Compact) shared_digit = QsaPrefix::compact(s_digit);
         if constexpr (Early) done = rank.append(s_digit, shift);
         else rank.low |= (uint32_t) s_digit << shift;
         above = s_above;
@@ -215,7 +237,7 @@ __device__ __forceinline__ void block_topk_reg_body(const float* __restrict__ sc
     // Single-pass packed scan when total gt < width <= 4095 (always true for QSA topk=2048) and total eq <= 270336 < 2^19:
     // low 12 bits hold gt_before (no carry into bit 12), high 20 bits hold eq_before (fits in signed int32).
     if (Early || width <= 4095) {  // Early requires cap == 2051
-        const int packed = block_excl_scan(gt + (eq << 12), s_warp, tot);
+        const int packed = block_excl_scan<Compact>(gt + (eq << 12), s_warp, tot);
         const int gt_before = packed & 4095;
         const int eq_before = packed >> 12;
         const int eq_b = (int) eq_budget;
@@ -260,6 +282,12 @@ __global__ void __launch_bounds__(TK_T, 1) block_topk_shelf_wave_kernel(const fl
                                                                        const int32_t* __restrict__ steps, int64_t max_blocks,
                                                                        int64_t cap, int32_t* __restrict__ ids) {
     block_topk_reg_body<11, true, true>(scores, steps, max_blocks, cap, ids);
+}
+
+__global__ void __launch_bounds__(TK_T, 1) block_topk_compact_kernel(const float* __restrict__ scores,
+                                                                    const int32_t* __restrict__ steps, int64_t max_blocks,
+                                                                    int64_t cap, int32_t* __restrict__ ids) {
+    block_topk_reg_body<11, true, false, true>(scores, steps, max_blocks, cap, ids);
 }
 #endif
 

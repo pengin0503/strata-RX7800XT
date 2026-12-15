@@ -29,7 +29,7 @@ uint32_t order(float f) {
 // them before lanes 0..2 flush the nonempty fields. Compare all bins, not just
 // the one at the cut, including the empty wave and a tail in a hot bin.
 using Histogram = std::array<int, 256>;
-struct Counts { int all = 0, first = 0, grouped = 0; };
+struct Counts { int all = 0, first = 0, grouped = 0, compact = 0, heavy = 0; };
 
 Histogram wave_first(const Keys& scores, int n, Counts* cost) {
     using Wave = strata::kernels::QsaWave;
@@ -91,12 +91,21 @@ int check(const Keys& scores, int n, int width, Counts* cost = nullptr) {
     int above = 0, passes = 0;
     const int nb = n / 4 + 1;
     auto weight = [&](int i) { return std::min(4, n - 4 * i); };
+    // Leave private rows poisoned/stale once all lanes share one histogram.
+    // Test the fold and the previous digit's reset independently of the oracle.
+    std::array<Histogram, 32> partial;
+    const int stride = (nb + 1023) / 1024;
+    bool compact = false;
     for (int shift = 24; shift >= 0; shift -= 8) {
+        if (!compact) for (auto& h : partial) h.fill(0);
+        if (cost) ++(compact ? cost->compact : cost->heavy);
         std::array<int, 256> hist{};
         const uint32_t mask = shift == 24 ? 0 : (~0u << (shift + 8));
         for (int i = 0; i < nb; ++i) {
             if ((scores[i] & mask) != p.low) continue;
-            hist[(scores[i] >> shift) & 255u] += weight(i);
+            const int bucket = (scores[i] >> shift) & 255u;
+            hist[bucket] += weight(i);
+            partial[compact ? 0 : i / (32 * stride)][bucket] += weight(i);
             if (cost && weight(i)) ++cost->all;
         }
         if (shift == 24) {
@@ -104,10 +113,19 @@ int check(const Keys& scores, int n, int width, Counts* cost = nullptr) {
             assert(grouped == hist);
             hist = grouped;
         }
+        for (int b = 0; b != 256; ++b) {
+            int folded = partial[0][b];
+            if (!compact) for (int w = 1; w != 32; ++w) folded += partial[w][b];
+            assert(folded == hist[b]);
+            partial[0][b] = 0;
+        }
         int digit = 255;
         while (above + hist[digit] < width) above += hist[digit--];
         ++passes;
-        if (p.append(QsaPrefix::encode(digit, hist[digit], width - above), shift)) break;
+        const int word = QsaPrefix::encode_compact(digit, hist[digit], width - above);
+        if (p.append(word, shift)) break;
+        compact = QsaPrefix::compact(word);
+        assert(compact == (hist[digit] <= 512));
     }
 
     // Same per-thread ranges and packed exclusive scan as register<11>, executed serially.
@@ -136,6 +154,11 @@ int check(const Keys& scores, int n, int width, Counts* cost = nullptr) {
 }
 
 void boundaries() {
+    // 128 tied full blocks fit the compact step, one more cell does not.
+    Keys tied(129, 0xff112233u);
+    Counts within, over;
+    assert(check(tied, 512, 9, &within) == 4 && within.compact == 3);
+    assert(check(tied, 513, 9, &over) == 4 && !over.compact);
     // Partial cut inside a singleton with nonzero low bits; selected bin crosses 0xff.
     assert(check({0xffffffffu, 0x04000001u, 0}, 8, 3) == 1);
     // A whole bin is needed; its internal order does not matter for chronological emit.
@@ -205,6 +228,11 @@ void sustained() {
         std::printf("%s: 128 -> %d radix passes (32 synthetic rows); first atomics %d -> %d, all %d -> %d\n",
                     pattern == 0 ? "relu" : pattern == 1 ? "rounded" : pattern == 2 ? "all ties" : "diffuse",
                     total, cost.first, cost.grouped, cost.all, cost.all - cost.first + cost.grouped);
+        std::printf("  compact %d/%d, histogram bins folded %d -> %d\n", cost.compact, total,
+                    total * 8192, cost.heavy * 8192 + cost.compact * 256);
+        assert(cost.compact + cost.heavy == total);
+        if (pattern == 0) assert(cost.compact > 0);
+        if (pattern == 2) assert(cost.compact == 0);
         if (pattern < 3) assert(cost.grouped < cost.first);
         if (pattern == 0) assert(total < 128);
         if (pattern == 2) assert(total == 128);

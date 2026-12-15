@@ -486,6 +486,14 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
     attn_scratch_floats_ = (int64_t) strata::kernels::qsa_decode_attn_scratch_floats(cap_, s);
     const uint64_t T = (uint64_t) max_t, N = (uint64_t) g.n_embd, HC = (uint64_t) g.hc, K = (uint64_t) ss.k;
     const uint64_t NH = (uint64_t) g.n_head, HD = (uint64_t) g.head_dim, NKV = (uint64_t) g.n_head_kv;
+#if defined(STRATA_USE_HIP)
+    if (const char* flag = std::getenv("STRATA_MTP_DIRECT_ROWS"); flag && flag[0] == '1') {
+        cudaDeviceProp prop{};
+        direct_rows_ = N == 2048 && HC == 4 && cudaGetDeviceProperties(&prop, device_) == cudaSuccess &&
+            MtpRowFlow::eligible(flag, prop.gcnArchName, prop.warpSize, native_experts_, shared != nullptr,
+                                 force_on_, mtp_catchup_all());
+    }
+#endif
     const uint64_t R2 = 2 * T;   // step/pos rows: T catch-up rows + up to T-2 chain steps
     bool ok = mapped(T * 4 + 64, (void**) &h_tok_, (void**) &m_tok_) &&
               mapped(R2 * 4 * 4 + 64, (void**) &h_step_, (void**) &m_step_) &&

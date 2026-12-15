@@ -55,12 +55,17 @@ void gr_write(float* R, const float* bo, const float* inj, int64_t inj_ld, int64
 /// R[t, c, :] = e[t, :] for all four streams (the embedding broadcast).
 void gr_broadcast(const float* e, float* R, int64_t T, void* stream);
 
-// ---- GDN (state 128, 16 k heads, 48 v heads, 10240 conv channels, 4 taps)
-/// gate[t,h] = softplus(ab[t,h] + dt[h]) * ssm_a[h];  beta[t,h] = sigmoid(ab[t, 48 + h])  (ab: [T, 96])
+// ---- GDN (state 128, 4 taps; head counts and channels follow kCompiledGeometry)
+/// gate[t,h] = softplus(ab[t,h] + dt[h]) * ssm_a[h];  beta[t,h] = sigmoid(ab[t, HV + h])  (ab: [T, 2 * HV])
 void gdn_gates(const float* ab, const float* dt, const float* ssm_a, float* gate, float* beta, int64_t T, void* stream);
 /// The 4-tap causal conv + SiLU over the chunk (history [C][3] in, updated to the chunk's last three inputs), then
 /// the L2 norm of the q and k heads of every token.  h: [T, C].
 void gdn_conv(float* history, const float* qkv, const float* conv_w, float* h, int64_t T, float eps, void* stream);
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+/// HIP parity entry point: launch only the eligible gfx1101 register-L2 kernel and history update.
+/// A false result means no launch. Production additionally requires the explicit opt-in and CONVL2=1.
+bool gdn_conv_reg_l2(float* history, const float* qkv, const float* conv_w, float* h, int64_t T, float eps, void* stream);
+#endif
 /// The recurrence over the chunk, state in registers; y16[t] = rmsnorm(o) * gamma * sigmoid(z) in FP16 (what the
 /// out projection reads); y is FP32 scratch.
 void gdn_recurrence(float* state, const float* h, const float* gate, const float* beta, const float* z,

@@ -1,6 +1,7 @@
 // Exercise the public opt-in dispatch, including tails, padded rows and a nonzero carried state.  The FP32
 // recurrence is the all-head reference; short cases also use an independent double-precision CPU recurrence.
 #include "strata/prefill/kernels.hpp"
+#include "gdn_test_geometry.hpp"
 #include "strata/kernels/gfx_arch.hpp"
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
@@ -14,7 +15,7 @@
 #include <vector>
 
 namespace {
-constexpr int S = 128, HK = 16, HV = 48, C = 10240, ROW = HV * S;
+using namespace strata::prefill::test_gdn;
 constexpr uint16_t SENTINEL = 0x7bff;
 void ck(cudaError_t e, const char* where) {
     if (e != cudaSuccess) { std::fprintf(stderr, "%s: %s\n", where, cudaGetErrorString(e)); std::exit(2); }
@@ -120,7 +121,7 @@ bool compare(const Input& in, int ld, const Output& ref, const Output& got, bool
 }
 bool cpu_check(const Input& in, int ld, const Output& got) {
     Error y, state;
-    for (int vh : {0, 23, 47}) {
+    for (int vh : {0, (HV - 1) / 2, HV - 1}) {
         const int qh = vh % HK;
         std::vector<double> s(S * S), output(S), delta(S);
         for (int r = 0; r < S; ++r)

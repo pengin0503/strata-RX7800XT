@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Separate synchronized ROCm diagnostic for a completed Swift qsa-prefix or shelf-qsa-wave suite."""
+"""Separate synchronized ROCm diagnostic for a completed Swift qsa-prefix, qsa-compact or shelf-qsa-wave suite."""
 from array import array
 from bisect import bisect_right
 from collections import Counter, defaultdict
@@ -141,12 +141,16 @@ def classify(name, side, arm="qsa-prefix"):
     match = re.search(r"(?:^|::|\s)(\w+)(?:<([^()]*)>)?\s*(?:\(|$)", name.replace("(anonymous namespace)::", ""))
     fn = match[1] if match else ""
     wave = arm == "shelf-qsa-wave" and side == "B"
+    compact = arm == "qsa-compact" and side == "B"
+    if fn == "block_topk_compact_kernel":
+        require(compact and match[2] is None, "unexpected compact selector")
+        return "topk"
     if fn == "block_topk_shelf_wave_kernel":
         require(wave and match[2] is None, "unexpected Shelf wave selector")
         return "topk"
     if fn == "block_topk_reg_kernel":
-        require(not wave, "missing Shelf wave selector")
-        expected = "11,true" if arm == "shelf-qsa-wave" or side == "B" else "11,false"
+        require(not wave and not compact, "missing special register selector")
+        expected = "11,true" if arm in {"shelf-qsa-wave", "qsa-compact"} or side == "B" else "11,false"
         require((match[2] or "").replace(" ", "") == expected, "wrong or truncated register selector")
         return "topk"
     if fn == "block_scores_multi_kernel":
@@ -262,8 +266,8 @@ def analyze(folder, pid, tag, side, rows, bins, arm="qsa-prefix"):
 
 
 def run(a):
-    require(a.arm in {"qsa-prefix", "shelf-qsa-wave"} and not a.require_plan and a.max_context == 40960,
-            "profile requires --arm qsa-prefix or shelf-qsa-wave at --max-context 40960")
+    require(a.arm in {"qsa-prefix", "shelf-qsa-wave", "qsa-compact"} and not a.require_plan and a.max_context == 40960,
+            "profile requires --arm qsa-prefix, qsa-compact or shelf-qsa-wave at --max-context 40960")
     stamps, _, plan = suite.prepare(a, {})
     # A reference is data, never executable input. Recreate the commands and
     # controlled environment locally (same binary and on-disk file identities).

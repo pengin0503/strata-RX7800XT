@@ -9,6 +9,8 @@
 //   env GDN_BENCH_REPS=N           timed repeats (median), default 7
 //   env GDN_BENCH_SPLIT=0          skip the split-call hash
 #include "strata/prefill/kernels.hpp"
+#include "gdn_test_geometry.hpp"
+#include <cstring>
 #include "strata/kernels/gfx_arch.hpp"
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
@@ -21,7 +23,7 @@
 #include <vector>
 
 namespace {
-constexpr int S = 128, HK = 16, HV = 48, C = 10240, ROW = HV * S;
+using namespace strata::prefill::test_gdn;
 void ck(cudaError_t e, const char* where) {
     if (e != cudaSuccess) { std::fprintf(stderr, "%s: %s\n", where, cudaGetErrorString(e)); std::exit(2); }
 }
@@ -52,15 +54,23 @@ int main(int argc, char** argv) {
     std::vector<int64_t> lens;
     for (int i = 1; i < argc; ++i) lens.push_back(std::atoll(argv[i]));
     if (lens.empty()) lens = {4096, 16384, 32768};
+    if (*std::min_element(lens.begin(), lens.end()) <= 0) return 2;
     const char* rp = std::getenv("GDN_BENCH_REPS");
     const int reps = rp ? std::max(1, std::atoi(rp)) : 7;
     const bool do_split = !(std::getenv("GDN_BENCH_SPLIT") && std::atoi(std::getenv("GDN_BENCH_SPLIT")) == 0);
-    int dev = 0;
+    int dev = 0, count = 0;
+    const auto status = cudaGetDeviceCount(&count);
+    if (status == hipErrorNoDevice || (status == cudaSuccess && count == 0)) return 77;
+    ck(status, "device count");
     cudaDeviceProp props{};
     ck(cudaGetDevice(&dev), "device"); ck(cudaGetDeviceProperties(&props, dev), "props");
+#if defined(__linux__)
+    if (std::getenv("GDN_BENCH_REG_CHECK") &&
+        (!strata::kernels::gfx_arch_is(props.gcnArchName, "gfx1101") || props.warpSize != 32)) return 77;
+#endif
     std::printf("device=%s CUs=%d\n", props.gcnArchName, props.multiProcessorCount);
     for (const char* k : {"STRATA_GDN_CHUNKED", "STRATA_GDN_HEAD", "STRATA_GDN_PP", "STRATA_GDN_CONVL2", "STRATA_GDN_NOY",
-                          "STRATA_GDN_CONV_SERIAL", "STRATA_GDN_REC_HEADS"})
+                          "STRATA_GDN_CONV_SERIAL", "STRATA_GDN_REC_HEADS", "STRATA_PF_GDN_REG_L2"})
         std::printf("env %s=%s\n", k, std::getenv(k) ? std::getenv(k) : "(unset)");
     const int64_t Tmax = *std::max_element(lens.begin(), lens.end());
     Rng r;
@@ -91,6 +101,35 @@ int main(int argc, char** argv) {
         ck(cudaMemcpy(dhist, hist0.data(), hist0.size() * 4, cudaMemcpyHostToDevice), "reset");
         ck(cudaMemcpy(dstate, state0.data(), state0.size() * 4, cudaMemcpyHostToDevice), "reset");
     };
+#if defined(__linux__)
+    if (std::getenv("GDN_BENCH_REG_CHECK")) {
+        // Compare every live convolution and history byte. Force the original
+        // CONVL2=1, then demand a real candidate launch, never a fallback.
+        if (unsetenv("STRATA_GDN_CONV_SERIAL") || setenv("STRATA_GDN_CONVL2", "1", 1) ||
+            setenv("STRATA_PF_GDN_REG_L2", "0", 1)) return 2;
+        for (int64_t T : lens) {
+            const size_t cells = (size_t) T * C;
+            reset();
+            ck(cudaMemset(dh, 0x55, cells * 4), "poison A");
+            strata::prefill::gdn_conv(dhist, dqkv, dcw, dh, T, 1e-6f, nullptr);
+            const auto ref = down(dh, cells), history = down(dhist, C * 3);
+            reset();
+            ck(cudaMemset(dh, 0xaa, cells * 4), "poison B");
+            if (!strata::prefill::gdn_conv_reg_l2(dhist, dqkv, dcw, dh, T, 1e-6f, nullptr)) {
+                std::fprintf(stderr, "register L2 not dispatched T=%lld\n", (long long) T);
+                return 2;
+            }
+            const auto got = down(dh, cells), end = down(dhist, C * 3);
+            if (std::memcmp(ref.data(), got.data(), cells * 4) ||
+                std::memcmp(history.data(), end.data(), C * 3 * 4)) {
+                std::fprintf(stderr, "register L2 mismatch T=%lld\n", (long long) T);
+                return 1;
+            }
+            std::printf("PASS GDN register L2 T=%lld C=%d HV=%d\n", (long long) T, C, HV);
+        }
+        return 0;
+    }
+#endif
     auto layer = [&](int64_t t0, int64_t n) {   // the prompt-path order: gates, conv, recurrence (+ norm)
         strata::prefill::gdn_gates(dab + t0 * 2 * HV, ddt, dssm, dgate + t0 * HV, dbeta + t0 * HV, n, nullptr);
         if (strata::prefill::gdn_conv_recurrence_fused(dhist, dqkv + t0 * C, dcw, dh, dstate, dgate + t0 * HV, dbeta + t0 * HV,

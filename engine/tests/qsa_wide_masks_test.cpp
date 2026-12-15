@@ -1,5 +1,6 @@
 // Test exact weighted tile emission and Wave32 transposition against stable sort.
 #include "strata/kernels/qsa_wide_masks.hpp"
+#include "strata/core/hip_wave32_primitives.cuh"
 
 #include <algorithm>
 #include <array>
@@ -118,6 +119,16 @@ Work compare(const std::vector<uint32_t>& keys, int cells, int width) {
 }  // namespace
 
 int main() {
+    // A 64-bit HIP result is not a Wave64 guarantee. Hit compaction
+    // and wide top-k both need all 32 logical groups, even odd ones.
+    for (unsigned w = 0; w < 32; ++w) {
+        for (int b = 0; b < 32; ++b) {
+            const uint32_t one = 1u << b;
+            const uint64_t native64 = (uint64_t(~one) << 32) | one;
+            CHECK(strata::core::wave32_ballot_segment(one, 32, w) == one);
+            CHECK(strata::core::wave32_ballot_segment(native64, 64, w) == ((w & 1) ? ~one : one));
+        }
+    }
     constexpr int Mi = 1 << 20;
     std::mt19937 rng(914165);
     const uint32_t special[] = {0, 0x80000000, 0xff800000, 0x7f800000, 0xffc00004, 0x7fc01000, 0x80000001, 1,

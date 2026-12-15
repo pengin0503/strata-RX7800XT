@@ -64,8 +64,10 @@ GPU time, actual occupancy, or end-to-end model output.
   `c++ -O2 -std=c++17 -Iengine/include engine/tests/qsa_wide_masks_test.cpp -o /tmp/qsa-wide && /tmp/qsa-wide`.
 * gfx1101 on the normal engine build: run
   `ctest -R '^qsa_topk_wide_mask_replay$' --output-on-failure`.
-  The GPU fixture compares the actual dispatched stock wide kernel
-  with the launched mask candidate. It covers 1M capacity at dense,
+  Since the [physical-wave fix](SWIFT_QSA_COMPACT_2026_12_16.md),
+  the GPU fixture checks the dispatched stock wide kernel and the
+  mask candidate separately against the non-ballot reference; neither
+  timing ratio is a direct A/B speedup. It covers 1M capacity at dense,
   intermediate and full depths, 0–3-cell tails, continuous/tied/all-equal
   scores, adjacent keys and IEEE specials. Absence of gfx1101 skips;
   compiling does not execute it.

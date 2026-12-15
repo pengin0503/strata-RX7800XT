@@ -1,8 +1,9 @@
 // tests/hip/gdn_rec_head.cpp - the prompt GDN recurrence's four-lanes-per-column kernel + norm (gdn_recurrence_variant 1)
 // against the column-split kernels + the norm kernel (variant 0, the default before it):
-// y, its FP16 bits and the final state must be BITWISE equal, over chunk lengths around the 8-token staging and a
+// FP16 output bits and the final state must be BITWISE equal, over chunk lengths around the 8-token staging and a
 // long one, from a nonzero state.  Synthetic inputs in the model's ranges (unit q/k rows, log-decay gates < 0).
 #include "strata/prefill/kernels.hpp"
+#include "gdn_test_geometry.hpp"
 
 #include <cuda_runtime.h>
 
@@ -15,7 +16,7 @@
 #include <vector>
 
 namespace {
-constexpr int S = 128, HK = 16, HV = 48, C = 10240;
+using namespace strata::prefill::test_gdn;
 void ck(cudaError_t e, const char* w) {
     if (e != cudaSuccess) { std::fprintf(stderr, "%s: %s\n", w, cudaGetErrorString(e)); std::exit(2); }
 }
@@ -75,6 +76,7 @@ int main() {
             uint16_t* dy16 = nullptr;
             ck(cudaMalloc(&dy, (size_t) T * HV * S * 4), "malloc");
             ck(cudaMalloc(&dy16, (size_t) T * HV * S * 2), "malloc");
+            ck(cudaMemset(dy16, variant == 0 ? 0x55 : 0xaa, (size_t) T * ROW * 2), "poison output");
             strata::prefill::gdn_recurrence_variant(variant, dst, dh, dg, db, dz, dgm, 1e-6f, dy, dy16, T, nullptr);
             ck(cudaDeviceSynchronize(), "run");
             auto y = host(dy, (size_t) T * HV * S);
@@ -94,7 +96,7 @@ int main() {
                 std::printf("%s T %lld variant %d vs 0: y %zu, y16 %zu, state %zu values differ\n", ok ? "PASS" : "FAIL",
                             (long long) T, variant, dy_n, d16, dsn);
             }
-            cudaFree(dst); cudaFree(dy); cudaFree(dy16);
+            ck(cudaFree(dst), "free"); ck(cudaFree(dy), "free"); ck(cudaFree(dy16), "free");
         }
         // timing at the long lengths: variant 0 vs 1
         if (T >= 2048) {
@@ -105,21 +107,23 @@ int main() {
             ck(cudaMalloc(&dy16, (size_t) T * HV * S * 2), "malloc");
             for (int variant : {0, 1}) {
                 cudaEvent_t a, b;
-                cudaEventCreate(&a); cudaEventCreate(&b);
+                ck(cudaEventCreate(&a), "event"); ck(cudaEventCreate(&b), "event");
+                ck(cudaMemcpy(dst, state.data(), state.size() * sizeof(float), cudaMemcpyHostToDevice), "reset state");
                 strata::prefill::gdn_recurrence_variant(variant, dst, dh, dg, db, dz, dgm, 1e-6f, dy, dy16, T, nullptr);
-                cudaEventRecord(a);
+                ck(cudaEventRecord(a), "record");
                 for (int r = 0; r < 3; ++r)
                     strata::prefill::gdn_recurrence_variant(variant, dst, dh, dg, db, dz, dgm, 1e-6f, dy, dy16, T, nullptr);
-                cudaEventRecord(b);
+                ck(cudaEventRecord(b), "record");
                 ck(cudaEventSynchronize(b), "time");
                 float ms = 0;
-                cudaEventElapsedTime(&ms, a, b);
+                ck(cudaEventElapsedTime(&ms, a, b), "elapsed");
+                ck(cudaEventDestroy(a), "destroy"); ck(cudaEventDestroy(b), "destroy");
                 std::printf("  T %lld variant %d: %.3f ms per call (%.2f us per token)\n", (long long) T, variant, ms / 3,
                             ms / 3 * 1000 / (double) T);
             }
-            cudaFree(dst); cudaFree(dy); cudaFree(dy16);
+            ck(cudaFree(dst), "free"); ck(cudaFree(dy), "free"); ck(cudaFree(dy16), "free");
         }
-        cudaFree((void*) dh); cudaFree((void*) dg); cudaFree((void*) db); cudaFree((void*) dz); cudaFree((void*) dgm);
+        for (const float* p : {dh, dg, db, dz, dgm}) ck(cudaFree(const_cast<float*>(p)), "free");
     }
     std::printf("FAILURES: %d\n", failures);
     return failures ? 1 : 0;

@@ -1,5 +1,6 @@
 // src/core/mtp.cpp - see include/strata/core/mtp.hpp.
 #include "strata/core/mtp.hpp"
+#include "strata/core/mtp_row_flow.hpp"
 #include "strata/core/mtp_dense_io.hpp"
 #include "strata/core/zero_sync_decode.hpp"
 #include "strata/core/format_agnostic_opt.hpp"

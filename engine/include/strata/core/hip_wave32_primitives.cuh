@@ -43,6 +43,18 @@
 
 namespace strata::core {
 
+// __ballot has a 64-bit return type on HIP, including on Wave32. The odd
+// 32-thread groups only occupy its upper half on a *physical* Wave64.
+// ROCm 10.2 Clang 24 can omit __AMDGCN_WAVEFRONT_SIZE on both targets;
+// use the device warpSize, which the optimizer folds, not macro absence.
+#if defined(__HIPCC__) || defined(__CUDACC__)
+__host__ __device__
+#endif
+inline constexpr uint32_t wave32_ballot_segment(uint64_t mask, int physical_width, unsigned logical_wave) {
+    return static_cast<uint32_t>(physical_width == 64 && (logical_wave & 1u) ? mask >> 32 : mask);
+}
+
+
 // GFX11 s_waitcnt simm16 encoding for lgkmcnt(0) only:
 //   bits [15:10] = vmcnt (0x3f = no wait)
 //   bits [9:4]   = lgkmcnt (0x00 = wait until 0)

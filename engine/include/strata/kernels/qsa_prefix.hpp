@@ -38,6 +38,16 @@ struct QsaPrefix {
         return digit | ((cells <= 4 || cells == needed) ? stop : 0);
     }
 
+    // Compact the NEXT digit only. At most 128 nonempty keys share an LDS row
+    // (all blocks but one have weight four). A tie-heavy winning bin stays
+    // private per wave. Carry the decision in the digit rather than a new
+    // reduction or barrier; append() masks the digit and stop bit separately.
+    static constexpr int shared = 512;
+    STRATA_QSA_HD static constexpr int encode_compact(int digit, int cells, int needed) {
+        return encode(digit, cells, needed) | (cells <= 512 ? shared : 0);
+    }
+    STRATA_QSA_HD static constexpr bool compact(int word) { return (word & shared) != 0; }
+
     // Called by every lane with the same word after the existing LDS barrier.
     STRATA_QSA_HD constexpr bool append(int word, int shift) {
         low |= (uint32_t(word) & 255u) << shift;

@@ -37,6 +37,7 @@
 namespace strata::core {
 
 class NativeHead;
+struct MtpRowFlow;
 
 class MtpDrafter {
 public:
@@ -268,7 +269,6 @@ public:
     }
 
 private:
-    bool record_forward(int T, int step_row0, cudaStream_t cs, std::string& err);
     /// False (with `err`) while the experts are lent to a prompt: the prompt path's ring is pointed at their bytes
     /// (STRATA_MTP_ROOM_MIN), so a decode pass would read the prompt's staged blobs as experts.  Every decode entry
     /// checks this before it launches anything.
@@ -278,10 +278,10 @@ private:
     }
     /// The layer's front for T rows at step rows [row0, +T): the embedding, the fc projections, the attention
     /// hyper-connection read (R_, inj_, mixed_) and the K/V appended.
-    bool record_front(int T, int row0, cudaStream_t cs, std::string& err);
-    /// The rest for row 0 at step row `step_row`: the attention from the q projection, the MLP, the final mixer,
-    /// the head, the draft and its probability.  Needs row 0 of R_, inj_ and the packed attention input xq_.
-    bool record_rest(int step_row, cudaStream_t cs, std::string& err);
+    bool record_front(int T, int row0, const float* residual, cudaStream_t cs, std::string& err);
+    /// Tail reads the selected R_, inj_ and Q8_1 row and always produces R_[0].
+    bool record_rest(int step_row, MtpRowFlow flow, cudaStream_t cs, std::string& err);
+    void publish_draft(int j, MtpRowFlow flow);
     // STRATA_BATCH_MTP_FUSED=1: lazy staging, multi-slot front/rest recording, and LRU graph cache
     bool ensure_batch_mtp_buffers(std::string& err);
     bool record_front_slots(int T, const int32_t* tok_d, const int32_t* step_d, const int32_t* pos_d,
@@ -305,7 +305,7 @@ private:
     cudaGraphExec_t round_exec_c_[9] = {};
     cudaGraphExec_t step_exec_c_[9] = {};
     bool coupled_ok_ = false, coupled_active_ = false;
-    bool coupled_rec_ = false;   ///< record_forward: the full layer ends in the coupled sampler (draft coupled_j_)
+    bool coupled_rec_ = false;   ///< record_rest: the full layer ends in the coupled sampler (draft coupled_j_)
     int coupled_j_ = 0;
     strata::kernels::SamplerParams *h_cparams_ = nullptr, *m_cparams_ = nullptr, *cparams_ = nullptr;
     int32_t *h_chist_ = nullptr, *m_chist_ = nullptr, *cring_ = nullptr, *dinv_ = nullptr;
@@ -342,6 +342,7 @@ private:
     std::vector<float> lg_host_;
     // --pipeline-windows 2 (chain_launch)
     bool stage_source_R(int T, std::string& err);   ///< set_source_R's rows into the bound buffer
+    bool direct_rows_ = false;   ///< latched before graph capture; serial, uncoupled MTP only
     bool force_on_ = false, chain_live_ = false;
     const float* src_R_ = nullptr;
     int32_t *h_force_ = nullptr, *m_force_ = nullptr;   ///< the forced tokens (mapped), -1 = the step's own pick

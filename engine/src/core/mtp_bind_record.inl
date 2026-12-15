@@ -166,18 +166,9 @@ bool mtp_head_mix_multi_on() {
 }
 }  // namespace
 
-// The layer for T rows.  full = false stops after the K/V append (the prompt only needs the cache).
-bool MtpDrafter::record_forward(int T, int step_row0, cudaStream_t cs, std::string& err) {
-    // step_row0 >= 0: the full layer on step rows [step_row0, +T); step_row0 < 0: K/V only on rows [-1 - step_row0, +T)
-    const bool full = step_row0 >= 0;
-    if (full && T != 1) { err = "mtp: the full layer runs one row at a time (its attention scratch is sized for one)"; return false; }
-    if (!record_front(T, full ? step_row0 : -1 - step_row0, cs, err)) return false;
-    return !full || record_rest(step_row0, cs, err);
-}
-
-bool MtpDrafter::record_front(int T, int row0, cudaStream_t cs, std::string& err) {
+bool MtpDrafter::record_front(int T, int row0, const float* residual, cudaStream_t cs, std::string& err) {
     using namespace strata::kernels;
-    if (g_ == nullptr || wt_ == nullptr || T < 1 || T > kFusedGrMaxT || row0 < 0) {
+    if (g_ == nullptr || wt_ == nullptr || T < 1 || T > kFusedGrMaxT || row0 < 0 || !residual) {
         err = "mtp: record_front arguments out of range";
         return false;
     }
@@ -213,9 +204,9 @@ bool MtpDrafter::record_front(int T, int row0, cudaStream_t cs, std::string& err
         native_mmvq(wt_fc_embedding, wp_fc_embedding, xq_, e2_, (int) N, (int) N, T, cs);
         g_mp.stamp(1, cs);
         if (hnorm_stream_)   // --mtp-hnorm stream: one RMS per stream, each scaled by its slice of the weight
-            native_qsa_rms_norm_grouped(Rin_, f32("pre_fc_norm_hidden.weight"), hn_, (int) N, (int) HC, (int) (T * HC), EPS, cs);
+            native_qsa_rms_norm_grouped(residual, f32("pre_fc_norm_hidden.weight"), hn_, (int) N, (int) HC, (int) (T * HC), EPS, cs);
         else
-            native_qsa_rms_norm_weighted(Rin_, f32("pre_fc_norm_hidden.weight"), hn_, (int) (HC * N), T, EPS, cs);
+            native_qsa_rms_norm_weighted(residual, f32("pre_fc_norm_hidden.weight"), hn_, (int) (HC * N), T, EPS, cs);
         for (int c0 = 0; c0 < T * HC; c0 += 8) {
             const int nc = (int) std::min<int64_t>(8, T * HC - c0);
             native_quantize_q8_1(hn_ + (size_t) c0 * N, xq_, (int) N, nc, cs);
@@ -352,7 +343,7 @@ void MtpDrafter::project_attention_output(int tokens, cudaStream_t cs) {
     native_mmvq(type, weights, xq_, bo_, heads * dim, (int) g_->n_embd, tokens, cs);
 }
 
-bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
+bool MtpDrafter::record_rest(int step_row, MtpRowFlow flow, cudaStream_t cs, std::string& err) {
     using namespace strata::kernels;
     if (g_ == nullptr || ss_ == nullptr || wt_ == nullptr || step_row < 0) {
         err = "mtp: record_rest arguments out of range";
@@ -372,7 +363,11 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
     const void* wp_q_proj = wq("self_attn.q_proj.weight", wt_q_proj);
     try {
         // ---- dense attention over every cell
-        native_mmvq(wt_q_proj, wp_q_proj, xq_, qfull_, (int) N, (int) (NH * 2 * HD), T, cs);
+        // The front's K/V append has finished. Q consumes the selected
+        // packed row before the output projection reuses xq_ as scratch.
+        const size_t selected = flow.front_row();
+        const auto* q_input = xq_ + selected * native_q8_1_bytes((int) N);
+        native_mmvq(wt_q_proj, wp_q_proj, q_input, qfull_, (int) N, (int) (NH * 2 * HD), T, cs);
         prepare_heads(HeadKind::Query, T, pos, nullptr, cs);
         g_mp.stamp(5, cs);
         const QsaAttnPools pools = qsa_attn_pools(st_);
@@ -394,8 +389,10 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
         {
             FusedGrArgs fa[kFusedGrMaxT];
             for (int t = 0; t < T; ++t) {
-                fa[t].R = R_ + (size_t) t * HC * N; fa[t].R_out = R_ + (size_t) t * HC * N; fa[t].apply = true;
-                fa[t].bo_prev = bo_ + t * N; fa[t].inj_prev = inj_ + t * HC;
+                // The HC write gathers the accepted residual into output
+                // row zero instead of needing a standalone row copy.
+                fa[t].R = R_ + selected * HC * N; fa[t].R_out = R_; fa[t].apply = true;
+                fa[t].bo_prev = bo_; fa[t].inj_prev = inj_ + selected * HC;
                 fa[t].w_norm = f32("mlp_hyper_connection.hc_norm.weight");
                 fa[t].w_down = bf16("mlp_hyper_connection.input_mix_weight_down.weight");
                 fa[t].w_up = bf16("mlp_hyper_connection.input_mix_weight_up.weight");
@@ -482,6 +479,10 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
         if (branch_on) {
             if (cudaStreamWaitEvent(cs, sh_join_, 0) != cudaSuccess) { err = "mtp: the shared expert's join"; return false; }
         } else {
+            // The native routed path already quantized this exact mixed_
+            // vector. Its read-only input is live on this stream; an early
+            // side-branch must never consume this step's not-yet-made input.
+            if (flow.reuse_q8(native_experts_, branch_on)) nsw.x_q8_1 = hit_xq_;
             shared_rows();
         }
         g_mp.stamp(11, cs);

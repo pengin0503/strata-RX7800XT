@@ -227,6 +227,41 @@ int test_gate_q8(std::mt19937& rng, cudaStream_t s, bool required) {
     return bad + (required && ran != 6);
 }
 
+// A direct tail keeps R on device and only publishes the probability/token.
+// Check all legal slots plus both neighboring guards, including signed zero.
+int test_mtp_publish(cudaStream_t s) {
+    using namespace strata::kernels;
+    auto* ids = dev<int32_t>(1);
+    auto* probs = dev<float>(1);
+    auto* tok = dev<int32_t>(1);
+    auto* out = dev<int32_t>(9);
+    auto* p = dev<float>(9);
+    int bad = 0;
+    for (int j = 0; j < 7; ++j) {
+        std::vector<int32_t> tokens(9, -1);
+        std::vector<float> ps(9, -1.f);
+        const int32_t id = j == 0 ? 0 : 95324 + j;
+        const float prob = j == 0 ? -0.f : j / 8.f;
+        up(ids, std::vector<int32_t>{id});
+        up(probs, std::vector<float>{prob});
+        up(tok, std::vector<int32_t>{-1});
+        up(out, tokens);
+        up(p, ps);
+        mtp_publish_single(ids, tok, out + 1, j, s, probs, p + 1);
+        check(cudaStreamSynchronize(s), "mtp publish");
+        tokens[j + 1] = id;
+        ps[j + 1] = prob;
+        if (down(tok, 1)[0] != id || down(out, 9) != tokens ||
+            std::memcmp(down(p, 9).data(), ps.data(), 9 * sizeof(float)) != 0) {
+            std::printf("mtp publish mismatch slot=%d\n", j);
+            ++bad;
+        }
+    }
+    (void) cudaFree(ids); (void) cudaFree(probs); (void) cudaFree(tok);
+    (void) cudaFree(out); (void) cudaFree(p);
+    return bad;
+}
+
 // Compare the catch-up row with the original single-row quantization.
 // Include non-vector-aligned Q8_1 row strides and a residual larger than one grid pass.
 int test_mtp_catchup(std::mt19937& rng, cudaStream_t s) {
@@ -420,6 +455,7 @@ int main(int argc, char** argv) {
     bad += test_mapped_multi(rng, s);
     bad += test_quantize_q8_0_scaled(rng, s);
     bad += test_mtp_catchup(rng, s);
+    bad += test_mtp_publish(s);
     bad += test_gate_q8(rng, s, require_gate);
     if (do_bench && bad == 0) bench_head_ops(s);
     (void) cudaStreamDestroy(s);

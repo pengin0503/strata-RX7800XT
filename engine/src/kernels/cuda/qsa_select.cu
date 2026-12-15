@@ -570,7 +570,11 @@ static void qsa_block_topk_impl(const float* scores, const int32_t* steps, int64
                          env_is_1("STRATA_QSA_PREFIX") ? qsa_current_device_props() : nullptr;
         if (p && p->warp_size == 32 && gfx_arch_is(p->gcn_arch_name, "gfx1101")) {
             const bool wave = env_is_1("STRATA_SHELF_QSA_WAVE");
-            if (wave)
+            const bool compact = !wave && env_is_1("STRATA_QSA_COMPACT");
+            if (compact)
+                block_topk_compact_kernel<<<(unsigned) nq, TK_T, 0, (cudaStream_t) stream>>>(
+                    scores, steps, max_blocks, cap, ids);
+            else if (wave)
                 block_topk_shelf_wave_kernel<<<(unsigned) nq, TK_T, 0, (cudaStream_t) stream>>>(
                     scores, steps, max_blocks, cap, ids);
             else
@@ -579,7 +583,7 @@ static void qsa_block_topk_impl(const float* scores, const int32_t* steps, int64
             static thread_local bool reported = false;
             if (!reported) {
                 std::fprintf(stderr, "qsa topk: gfx1101 %s register<11> selected stride=%lld\n",
-                             wave ? "shelf-wave" : "prefix", (long long) max_blocks);
+                             wave ? "shelf-wave" : compact ? "compact" : "prefix", (long long) max_blocks);
                 reported = true;
             }
         } else

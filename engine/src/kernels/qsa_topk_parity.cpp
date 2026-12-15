@@ -63,10 +63,11 @@ bool run_case(int64_t ctx, int64_t nq, int reps, int64_t capacity, bool counted,
     ck(cudaMemcpy(d_steps, steps.data(), steps.size() * 4, cudaMemcpyHostToDevice), "upload");
     const int64_t active = counted ? steps[(size_t) ((nq - 1) * k::kStepCount + k::kStepNBid)] + 1 : -1;
     std::vector<int32_t> a((size_t) (nq * cap)), b(a.size());
-    const bool swift_window = !counted && nq <= 8 && capacity == 40960 && cap == 2051;
+    const bool swift_window = !counted && nq <= 8 && (capacity == 40960 || capacity == (1 << 20)) && cap == 2051;
     const auto baseline = [&] {
-        if (masks) k::qsa_block_topk(d_scores, d_steps, nq, max_blocks, cap, s, ids_ref, nullptr, -1);
-        else k::qsa_block_topk_ref(d_scores, d_steps, nq, max_blocks, cap, s, ids_ref, nullptr);
+        // Both wide implementations use ballots; compare each independently
+        // to the reference, not just to each other.
+        k::qsa_block_topk_ref(d_scores, d_steps, nq, max_blocks, cap, s, ids_ref, nullptr);
     };
     const auto candidate = [&] {
 #if defined(STRATA_USE_HIP) && defined(__linux__)
@@ -140,7 +141,7 @@ bool run_case(int64_t ctx, int64_t nq, int reps, int64_t capacity, bool counted,
                 "dispatched %.3f ms (%.1fx); identical ids: continuous %lld/%lld, 64 levels %lld/%lld, equal scores "
                 "%lld/%lld\n", ok ? "PASS" : "FAIL", (long long) ctx, (long long) capacity, (long long) max_blocks,
                 (long long) nq, counted ? "with their block count" : "without a block count",
-                masks ? "stock wide" : "reference", t_ref, t_new, t_ref / t_new,
+                masks ? "reference (mask replay)" : "reference", t_ref, t_new, t_ref / t_new,
                 (long long) same_cont, (long long) nq, (long long) same_tied,
                 (long long) nq, (long long) same_equal, (long long) nq);
     return ok;
@@ -179,19 +180,38 @@ bool check_score_free_dense() {
 
 int main(int argc, char** argv) {
 #if defined(STRATA_USE_HIP) && defined(__linux__)
-    if (argc == 2 && std::strcmp(argv[1], "--wide-mask-replay") == 0) {
+    const bool compact = argc == 2 && std::strcmp(argv[1], "--compact") == 0;
+    const bool wide = argc == 2 && std::strcmp(argv[1], "--wide-mask-replay") == 0;
+    if (compact || wide) {
         cudaDeviceProp p{};
         int count = 0, device = 0;
-        if (cudaGetDeviceCount(&count) != cudaSuccess || count == 0 ||
-            cudaGetDevice(&device) != cudaSuccess || cudaGetDeviceProperties(&p, device) != cudaSuccess ||
-            !k::gfx_arch_is(p.gcnArchName, "gfx1101")) return 77;
-        if (setenv("STRATA_QSA_WIDE_MASKS", "1", 1) || setenv("STRATA_TOPK_OLD", "0", 1)) return 1;
+        const auto status = cudaGetDeviceCount(&count);
+        if (status == hipErrorNoDevice || (status == cudaSuccess && !count)) return 77;
+        ck(status, "device count");
+        ck(cudaGetDevice(&device), "device");
+        ck(cudaGetDeviceProperties(&p, device), "device properties");
+        if (!k::gfx_arch_is(p.gcnArchName, "gfx1101") || p.warpSize != 32) return 77;
+        const auto s = k::qsa_real_shapes();
+        if (s.idx_block != 4 || s.idx_top_k != 2048 || k::qsa_selection_width(k::kTopkMaxCells, s) != 2051) return 77;
+        if (unsetenv("STRATA_TOPK_OLD")) return 1;
+    }
+    if (compact) {
+        if (unsetenv("STRATA_SHELF_QSA_WAVE") ||
+            setenv("STRATA_QSA_PREFIX", "1", 1) || setenv("STRATA_QSA_COMPACT", "1", 1)) return 1;
+        for (const int n : {2054, 32771, 40960})
+            if (!run_case(n, 8, 3, 40960, false)) return 1;
+        return 0;
+    }
+    if (wide) {
+        if (setenv("STRATA_QSA_WIDE_MASKS", "1", 1)) return 1;
         // Always under the same long score stride, so stock is actually wide.
         // First case also exercises dense identity and unused score padding.
         constexpr int64_t cap = 1 << 20;
         bool ok = true;
-        for (int64_t n : {2051, 131072, 524291, 1048576})
+        for (int64_t n : {2051, 131072, 524291, 1048576}) {
+            ok = run_case(n, 8, 3, cap, false, false) && ok;
             ok = run_case(n, 8, 3, cap, false, true) && ok;
+        }
         return ok ? 0 : 1;
     }
 #endif

@@ -11,6 +11,7 @@
 #include "strata/kernels/fused_gr.hpp"
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/kernels/hc_down_pair.hpp"
+#include "strata/kernels/hc_up_pair.hpp"
 #include "strata/kernels/q8_1_finite.hpp"
 #include "strata/kernels/rdna3_wddm_guard.hpp"
 #include "strata/kernels/verify_kernels.hpp"
@@ -23,6 +24,8 @@
 #include <atomic>
 #include <cstdint>
 #include <cstdlib>
+#include <cstdio>
+#include "mmvq_env.hpp"
 
 namespace strata::kernels {
 
@@ -67,6 +70,7 @@ struct RdnaGr {
     float* part = nullptr;
     float* ss = nullptr;
     unsigned* bar = nullptr;
+    bool vec4_sum = false;
 };
 
 typedef unsigned int u32x4 __attribute__((ext_vector_type(4)));
@@ -110,13 +114,21 @@ __device__ __forceinline__ float wmax32(float v) {
     return v;
 }
 
-__device__ __forceinline__ float wsum32_xor(float v) {
-    v += __int_as_float(__builtin_amdgcn_permlanex16(__float_as_int(v), __float_as_int(v), 0x76543210u, 0xfedcba98u, false, false));
-    v += STRATA_GR_DPP(v, 0x168);
-    v += STRATA_GR_DPP(v, 0x164);
-    v += STRATA_GR_DPP(v, 0x162);
-    v += STRATA_GR_DPP(v, 0x161);
-    return v;
+template<bool Vec4, int Step = 0>
+__device__ __forceinline__ float q8_sum(float x) {
+    if constexpr (Step == 5) return x;
+    else {
+        constexpr int mask = hc_up_pair::sum_offset<Vec4>(Step);
+        // This TU is Wave32-only. ROCm 10.2 can omit the wave-size
+        // predefine, making the generic shuffle use ds_bpermute.
+        float other;
+        if constexpr (mask == 16)
+            other = __int_as_float(__builtin_amdgcn_permlanex16(0, __float_as_int(x),
+                                  0x76543210u, 0xfedcba98u, false, false));
+        else
+            other = STRATA_GR_DPP(x, 0x160 | mask);
+        return q8_sum<Vec4, Step + 1>(x + other);
+    }
 }
 
 __device__ __forceinline__ float wsum4_xor(float v) {
@@ -398,6 +410,27 @@ struct RdnaQ81 {
     int8_t qs[32];
 };
 
+// The scalar quantizer and store_q81_vec4 have different FP32 reduction
+// orders. Derive the same choice per row, including an unaligned mixed view.
+__device__ __forceinline__ void pack_mixed(const RdnaGr& m, int k, int block, int lane, float xi) {
+    const bool vec4 = m.vec4_sum && (reinterpret_cast<uintptr_t>(m.a[k].mixed) & 15u) == 0;
+    const float amax = wmax32(fabsf(xi));
+    const float sum = vec4 ? q8_sum<true>(xi) : q8_sum<false>(xi);
+    const float d = q8_1_finite(amax / 127.0f);
+    RdnaQ81* y = reinterpret_cast<RdnaQ81*>(m.a[k].q8_mixed) + block;
+    y->qs[lane] = q8_1_quant(xi, d, amax);
+    if (lane == 0) y->ds = q8_1_ds(d, sum);
+}
+
+// Counter-free callers (MTP) may supply noncontiguous destinations. When
+// UC16/8 cannot finish a full block locally, stream ordering replaces the
+// absent completion counters. One launch for all tokens, not one per row.
+__global__ void rdna_gr_pack_rows(RdnaGr m) {
+    const int k = blockIdx.y, i = blockIdx.x * TH + threadIdx.x;
+    static_assert(N % TH == 0);
+    pack_mixed(m, k, i / 32, i & 31, m.a[k].mixed[i]);
+}
+
 template <int T, int UC_CUR = UC, int TH_CUR = TH>
 __device__ __forceinline__ void q8_tail(const RdnaGr& m, int d0) {
     __shared__ int last;
@@ -415,31 +448,28 @@ __device__ __forceinline__ void q8_tail(const RdnaGr& m, int d0) {
     const int c0 = (d0 / 32) * 32;
     for (int k = wave; k < T; k += (TH_CUR >> 5)) {
         const float xi = *reinterpret_cast<const volatile float*>(m.a[k].mixed + c0 + lane);
-        const float amax = wmax32(fabsf(xi));
-        const float sum = wsum32_xor(xi);
-        const float d = q8_1_finite(amax / 127.0f);
-        const int8_t q = q8_1_quant(xi, d, amax);
-        RdnaQ81* y = reinterpret_cast<RdnaQ81*>(m.a[k].q8_mixed) + c0 / 32;
-        y->qs[lane] = q;
-        if (lane == 0) y->ds = q8_1_ds(d, sum);
+        pack_mixed(m, k, c0 / 32, lane, xi);
     }
 }
 
-template <int T, bool A8 = false, bool F16 = false>
+template <int T, bool A8 = false, bool F16 = false, int Cols = UC>
 __device__ __forceinline__ void up_body(const RdnaGr& m, const int bx) {
+    constexpr int Threads = Cols * HC * 4;
+    static_assert(Cols == UC || (Cols == 32 && !A8 && T <= 3));
     __shared__ __align__(16) uint32_t loq[A8 ? T : 1][LR / 4];
     __shared__ __align__(16) float lod[A8 ? T : 1][LR / 32];
     __shared__ __align__(16) float lo[T][LR];
     __shared__ __align__(16) float rs[T][HC];
     __shared__ __align__(16) float gw[T][HC];
-    // +1 float stride padding (17 dwords, gcd(17, 32) == 1) prevents LDS bank conflicts in HC reduction.
-    constexpr int kUcStride = UC + 1;
+    // +1 float stride padding (odd stride, gcd(stride, 32) == 1) prevents LDS bank conflicts in HC reduction.
+    constexpr int kUcStride = Cols + 1;
     __shared__ __align__(16) float g[T][HC][kUcStride];
-    static_assert(sizeof(loq) + sizeof(lod) + sizeof(lo) + sizeof(rs) + sizeof(g) <= kGfx1101MaxLdsBytes,
+    static_assert(sizeof(loq) + sizeof(lod) + sizeof(lo) + sizeof(rs) + sizeof(gw) + sizeof(g) <= kGfx1101MaxLdsBytes,
                   "rdna_gr_up LDS exceeds gfx1101 64 KB/CU");
     const int t = threadIdx.x;
     const int rr = t >> 2, q = t & 3;
-    const int c = rr / UC, dd = rr - c * UC, d = bx * UC + dd, i = c * N + d;
+    const int c = rr / Cols, dd = rr - c * Cols, d = bx * Cols + dd;
+    const int i = hc_up_pair::row(t, bx, Cols, N);
     uint4 w[UP_K];
     uint2 w8[UP_K];
     float d8[UP_K];
@@ -466,8 +496,11 @@ __device__ __forceinline__ void up_body(const RdnaGr& m, const int bx) {
         gw[k][cs] = m.a[k].apply ? 2.0f * sigm(m.a[k].inj_prev[cs] / (float) HC) : 0.0f;
     }
     STRATA_HIP_LDS_BARRIER();
-    for (int idx = t; idx < T * PR; idx += TH) {
+    for (int idx = t; idx < T * PR; idx += Threads) {
         const int k = idx / PR, j = idx - k * PR;
+        // Only CTA zero publishes injection; the final mixer has no such
+        // partials at all. Do not load an unwritten scratch tail.
+        if (j >= LR && (bx != 0 || !m.a[0].w_inject)) continue;
         const float* p = m.part + (size_t) k * 2 * HC * PR + j;
         float s = 0.0f;
 #pragma unroll
@@ -482,7 +515,7 @@ __device__ __forceinline__ void up_body(const RdnaGr& m, const int bx) {
     }
     STRATA_HIP_LDS_BARRIER();
     if constexpr (A8) {
-        for (int idx = t; idx < T * (LR / 4); idx += TH) {
+        for (int idx = t; idx < T * (LR / 4); idx += Threads) {
             const int k = idx / (LR / 4), f = idx - k * (LR / 4);
             const float4 v = *reinterpret_cast<const float4*>(&lo[k][4 * f]);
             quant4(v, &loq[k][f], &lod[k][f >> 3], (f & 7) == 0);
@@ -515,19 +548,32 @@ __device__ __forceinline__ void up_body(const RdnaGr& m, const int bx) {
         }
     }
     STRATA_HIP_LDS_BARRIER();
-    if (t < T * UC) {
-        const int k = t / UC, col = t - k * UC;
+    if (t < T * Cols) {
+        const int k = t / Cols, col = t - k * Cols;
         float s = 0.0f;
 #pragma unroll
         for (int cc = 0; cc < HC; ++cc) s += g[k][cc][col];
-        m.a[k].mixed[bx * UC + col] = s / (float) HC;
+        const float mixed = s / (float) HC;
+        m.a[k].mixed[bx * Cols + col] = mixed;
+        // One full wave per token owns all 32 elements. No inter-CTA
+        // counter, device fence, or global mixed reload on this path.
+        if constexpr (Cols == 32) {
+            if (m.a[0].q8_mixed) pack_mixed(m, k, bx, col, mixed);
+        }
     }
-    if (m.a[0].q8_mixed != nullptr) q8_tail<T, UC, TH>(m, bx * UC);
+    if constexpr (Cols != 32) {
+        if (m.a[0].q8_mixed && m.a[0].q8_cnt) q8_tail<T, UC, TH>(m, bx * UC);
+    }
 }
 
 template <int T, bool A8 = false, bool F16 = false>
 __global__ void STRATA_GR_LAUNCH_BOUNDS(TH, 2) rdna_gr_up(RdnaGr m) {
     up_body<T, A8, F16>(m, blockIdx.x);
+}
+
+template <int T, bool F16>
+__global__ void STRATA_GR_LAUNCH_BOUNDS(hc_up_pair::kThreads, 2) rdna_gr_up_pair(RdnaGr m) {
+    up_body<T, false, F16, hc_up_pair::kColumns>(m, blockIdx.x);
 }
 
 __device__ __forceinline__ bool grid_barrier_bounded(unsigned* bar, unsigned nblocks, uint64_t t0) {
@@ -629,7 +675,9 @@ __global__ void STRATA_GR_LAUNCH_BOUNDS((Pair ? hc_down_pair::kPairThreads : TH)
         }
         if (q + 1 < HQ) {
 #pragma unroll
-            for (int r = 0; r < RW; ++r) wcur[r] = wnxt[r];
+            for (int r = 0; r < RW; ++r) {
+                if (act[r]) wcur[r] = wnxt[r];  // inactive injection rows did not load wnxt
+            }
         }
     }
 #pragma unroll
@@ -672,6 +720,9 @@ __device__ __forceinline__ void up_stream_body(const RdnaGr& m) {
     STRATA_HIP_LDS_BARRIER();
     for (int idx = t; idx < T * PR; idx += TH_CUR) {
         const int k = idx / PR, j = idx - k * PR;
+        // Only CTA zero publishes injection; the final mixer has no such
+        // partials at all. Do not load an unwritten scratch tail.
+        if (j >= LR && (bx != 0 || !m.a[0].w_inject)) continue;
         const float* p = m.part + (size_t) k * 2 * HC * PR + j;
         float s = 0.0f;
 #pragma unroll
@@ -723,7 +774,7 @@ __device__ __forceinline__ void up_stream_body(const RdnaGr& m) {
         for (int cc = 0; cc < HC; ++cc) s += g[k][cc][col];
         m.a[k].mixed[bx * UC_CUR + col] = s / (float) HC;
     }
-    if (m.a[0].q8_mixed != nullptr) q8_tail<T, UC_CUR, TH_CUR>(m, bx * UC_CUR);
+    if (m.a[0].q8_mixed && m.a[0].q8_cnt) q8_tail<T, UC_CUR, TH_CUR>(m, bx * UC_CUR);
 }
 
 template <int T>
@@ -774,7 +825,7 @@ bool rdna_gr_is_gfx1101(int dev) {
             (void) cudaGetLastError();
             return false;
         }
-        result = gfx_arch_is(p.gcnArchName, "gfx1101") ? 2 : 1;
+        result = gfx_arch_is(p.gcnArchName, "gfx1101") && p.warpSize == 32 ? 2 : 1;
         support[dev].store(result, std::memory_order_relaxed);
     }
     return result == 2;
@@ -842,8 +893,23 @@ void launch_gr(const RdnaGr& m, cudaStream_t st, unsigned long long* sb, int si,
         }
     }
     if (sb) gpu_stamp(sb, si + 1, st);
+    bool paired_up = false;
+    if constexpr (T <= 3 && N == 2048 && LR == 256 && HC == 4) {
+        const bool requested = rdna_gr_env_bool("STRATA_RDNA_GR_UP_PAIR", false);
+        paired_up = hc_up_pair::eligible(requested, requested && rdna_gr_is_gfx1101(dev), T, N, HC, LR, stream_opt, fine_up);
+    }
     const auto up = [&](auto fmt) {
         constexpr bool F16 = decltype(fmt)::value;
+        if constexpr (T <= 3 && N == 2048 && LR == 256 && HC == 4) {
+            if (paired_up) {
+                rdna_gr_up_pair<T, F16><<<N / hc_up_pair::kColumns, hc_up_pair::kThreads, 0, st>>>(m);
+                strata::dispatch::kernel(strata::dispatch::kHc, 45, 1, LR, D, T);
+                static std::atomic_flag noted = ATOMIC_FLAG_INIT;
+                if (!noted.test_and_set(std::memory_order_relaxed))
+                    std::fprintf(stderr, "strata HC Up pair: gfx1101 2048x256 UC32 T=%d\n", T);
+                return;
+            }
+        }
         if (fine_up) {
             rdna_gr_up_fine<T, F16><<<UB_FINE, TH_FINE, 0, st>>>(m);
         } else if (stream_opt) {
@@ -854,6 +920,8 @@ void launch_gr(const RdnaGr& m, cudaStream_t st, unsigned long long* sb, int si,
     };
     if (m.a[0].up_fp16) up(std::true_type{});
     else up(std::false_type{});
+    if (hc_up_pair::separate_pack(m.a[0].q8_mixed != nullptr, m.a[0].q8_cnt != nullptr, paired_up))
+        rdna_gr_pack_rows<<<dim3(N / TH, T), TH, 0, st>>>(m);
 }
 
 }  // namespace
@@ -907,6 +975,7 @@ void rdna_gr_read_multi(const FusedGrArgs* a, int n_tok, float* scratch, void* s
         dev = current_dev;
         m.bar = g_gr_bar[dev].load(std::memory_order_acquire);
     }
+    m.vec4_sum = a[0].q8_mixed && rdna_gr_is_gfx1101(dev) && mmvq_env_flag("STRATA_Q81_VEC4", true);
     cudaStream_t st = (cudaStream_t) stream;
     switch (n_tok) {
         case 1: launch_gr<1>(m, st, sb, si, dev); break;

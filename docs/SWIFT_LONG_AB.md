@@ -6,6 +6,14 @@ It uses the [Swift A/B assets and individual contrasts](SWIFT_Q4LITE_AB.md);
 it neither consumes nor rewrites campaign records. Run one contrast at a time on
 an idle machine, keeping clocks, power, GPU visibility and display state fixed.
 
+The suite parses each content-pinned prompt once in the parent. Reuse still
+rechecks the file identity and each continuation budget, and every child must
+echo the exact full input. At the native context ceiling, the parent checks
+that echo in bounded token groups before writing the short receipt; malformed,
+missing or duplicate echoes fail closed. The separate decode and prefill
+timers still come from the engine, not this parent-side parsing.
+
+
 ## Run
 
 Build the `q4_lite` native executable. Use the matching split Swift 40-layer
@@ -34,6 +42,9 @@ dispatch marker is required in B only; confirm device execution separately.
 [`--arm shelf-qsa-wave`](research/shelf_qsa_wave_2026_12_15.md) instead
 keeps prefix enabled for A and B. Both markers are required, with the
 new first-byte wave aggregation on B only.
+[`--arm qsa-compact`](research/SWIFT_QSA_COMPACT_2026_12_16.md) likewise
+keeps prefix enabled and measures the compact suffix and DPP scan on B.
+Do not combine these contrasts.
 The [Swift QSA phase diagnostic](research/swift_qsa_phases_2026_12_14.md)
 matches a separate synchronized ROCm capture against this completed suite.
 It also describes the independent scorer parity check and two-build test.

@@ -1,8 +1,8 @@
-// Host proof of exact row coverage and single-source staging for
-// ordinary Swift paired Down CTA dispatch.
+// Host proof of Swift Down/Up paired CTA ownership and Q8_1 reduction order.
 #include "strata/kernels/hc_down_pair.hpp"
-
+#include "strata/kernels/hc_up_pair.hpp"
 #include <array>
+#include <random>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -13,7 +13,79 @@ void check(bool ok, const char* msg) {
     if (!ok) { std::fprintf(stderr, "%s\n", msg); std::exit(1); }
 }
 
+namespace up = strata::kernels::hc_up_pair;
+using Values = std::array<float, 32>;
+
+// Emulate the exact lane exchanges used by the device writer. The separate
+// MMVQ quantizer starts with eight independent vec4s, not a full-wave XOR.
+template<bool Vec4>
+float rdna_sum(Values v) {
+    for (int step = 0; step < 5; ++step) {
+        const auto old = v;
+        const int mask = up::sum_offset<Vec4>(step);
+        for (int i = 0; i < 32; ++i) v[i] += old[i ^ mask];
+    }
+    return v[0];
+}
+
+float native_sum(Values v, bool vec4) {
+    if (vec4)
+        for (int i = 0; i < 8; ++i) v[i] = (v[4*i] + v[4*i+1]) + (v[4*i+2] + v[4*i+3]);
+    for (int width = vec4 ? 4 : 16; width; width /= 2)
+        for (int i = 0; i < width; ++i) v[i] += v[i + width];
+    return v[0];
+}
+
+void check_up() {
+    for (int rows = 0; rows <= 8; ++rows) {
+        check(up::eligible(true, true, rows, 2048, 4, 256, false, false) == (rows >= 1 && rows <= 3),
+              "only Swift T1..3");
+    }
+    check(!up::eligible(false, true, 1, 2048, 4, 256, false, false) &&
+          !up::eligible(true, false, 1, 2048, 4, 256, false, false) &&
+          !up::eligible(true, true, 1, 2560, 4, 320, false, false) &&
+          !up::eligible(true, true, 1, 2048, 4, 256, true, false) &&
+          !up::eligible(true, true, 1, 2048, 4, 256, false, true), "paired Up fallback policy");
+    for (int cols : {16, up::kColumns}) {
+        std::array<int, 8192> channels{};
+        std::array<int, 2048> writers{};
+        for (int bx = 0; bx < 2048 / cols; ++bx) {
+            for (int tid = 0; tid < cols * 4 * 4; ++tid) {
+                const int row = up::row(tid, bx, cols, 2048);
+                check(row >= 0 && row < 8192 && row % 2048 / cols == bx, "CTA owns projected column");
+                ++channels[row];
+                if (tid < 3 * cols) {
+                    const int d = bx * cols + tid % cols;
+                    ++writers[d];
+                    if (cols == 32)
+                        check(d / 32 == bx && tid / 32 == tid / cols && d % 32 == tid % 32,
+                              "one whole Q8 block per token wave");
+                }
+            }
+        }
+        for (int n : channels) check(n == 4, "one quad per projected value");
+        for (int n : writers) check(n == 3, "one output per token");
+    }
+    check(up::separate_pack(true, false, false) && !up::separate_pack(false, false, false) &&
+          !up::separate_pack(true, false, true) && !up::separate_pack(true, true, false),
+          "counter-free Q8 destination must never invoke atomic tail");
+    std::mt19937 rng(0x7800);
+    int differed = 0;
+    for (int trial = 0; trial < 4096; ++trial) {
+        Values v{};
+        for (auto& x : v) x = float(int(rng() % 1001) - 500) / float(1u << (rng() % 24));
+        if (trial == 0) { v = {}; v[0] = 1e8f; v[1] = 1.f; v[16] = -1e8f; }
+        const float vec = rdna_sum<true>(v), scalar = rdna_sum<false>(v);
+        check(vec == native_sum(v, true) && scalar == native_sum(v, false), "native Q8_1 reduction order");
+        if (trial == 0) check(vec == 0.0f && scalar == 1.0f, "distinguishable even after half packing");
+        differed += vec != scalar;
+    }
+    check(differed > 0, "scalar and float4 trees must be distinguishable");
+    std::printf("HC Up pair: full row coverage, Q8 ownership and 4096 sums (%d distinct float32 trees)\n", differed);
+}
+
 int main() {
+    check_up();
     check(h::can_pair(true, true, 1, 2048, 4, 256, 2), "exact gfx1101 Swift shape with opt-in");
     check(!h::can_pair(false, true, 1, 2048, 4, 256, 2), "default-off");
     check(!h::can_pair(true, false, 1, 2048, 4, 256, 2), "another device");

@@ -37,7 +37,7 @@ DEVICE_FILTERS = ("ROCR_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES", "CUDA_VISIBLE_D
 # minimum-prompt dispatches, or branches that require a witnessed copy hit.
 STANDALONE_ARMS = bench.STREAMED_KV_ARMS | bench.PREFILL_LAYOUT_ARMS | {
     "ple-copy", "ple-q8-transfer", "ple-q8-image", "lt-warm", "nibble-layer", "shelf-qsa-dense",
-    "qsa-pair-reload", "ple-compact-plan", "ple-flight-join", "ple-dense-read", "mtp-lookup-handoff", "h11p-iq3-wide",
+    "qsa-pair-reload", "ple-compact-plan", "ple-flight-join", "ple-dense-read", "mtp-lookup-handoff", "h11p-iq3-wide", "gdn-register-l2",
 }
 ARMS = sorted(k for k, (flag, *_) in bench.ARMS.items() if flag and k not in STANDALONE_ARMS)
 
@@ -179,7 +179,7 @@ def declared_unscaled_context(path, needed):
     return limit
 
 
-def prepare(a, cache):
+def prepare(a, cache, prompt_cache=None):
     require(a.arm in ARMS or a.arm in {"binary", bench.PLAIN_SPEC},
             "this case-specific contrast requires the standalone Swift A/B runner")
     require(40960 <= a.max_context <= MAX_NATIVE_CONTEXT, "need --max-context >= 40960 (ceiling 1048576)")
@@ -210,7 +210,7 @@ def prepare(a, cache):
     binaries = {"A": a.binary, "B": a.candidate_binary if a.arm == "binary" else a.binary}
     hashes = {side: bench.input_hash(path, stamps[path], cache) for side, path in binaries.items()}
     require(vocab == 248320 and draft == 95324, "expected Swift Qwen4 and 95,324 draft IDs")
-    prompts = {k: bench.read_prompt(p, vocab, long_new if k == "long" else 256, a.max_context)
+    prompts = {k: bench.read_prompt(p, vocab, long_new if k == "long" else 256, a.max_context, stamp=stamps[p], cache=prompt_cache)
                for k, p in paths.items()}
     require(len(prompts["ja"]) <= 2048 and len(prompts["code"]) <= 2048 and prompts["ja"] != prompts["code"],
             "JA and code need distinct 2..2048-token inputs")
@@ -255,7 +255,7 @@ def prepare(a, cache):
         "input_sha256": {str(f): digests[f] for f in stamps if f in digests},
         # Allow a separately profiled QSA replay on the same host.
         # File identity is not a content digest for un-hashed PLE / MTP files.
-        **({"input_stamps": {str(f): list(s) for f, s in stamps.items()}} if a.arm in {"qsa-prefix", "shelf-qsa-wave"} else {}),
+        **({"input_stamps": {str(f): list(s) for f, s in stamps.items()}} if a.arm in {"qsa-prefix", "shelf-qsa-wave", "qsa-compact"} else {}),
         "native_sha256": digests[a.native],
         "arm": a.arm, "workload": a.workload, "repeats": a.repeats, "plan": plan,
         "vram": vram, "env": env,
@@ -329,8 +329,8 @@ def run(a):
     modes = a.arm == bench.PLAIN_SPEC
     require(not a.require_plan or (not a.dry_run and (a.arm == "binary" or modes)),
             "--require-plan is for live fully hashed comparisons only")
-    cache = {}
-    stamps, cases, result = prepare(a, cache)
+    cache, prompt_cache = {}, {}
+    stamps, cases, result = prepare(a, cache, prompt_cache)
     if a.require_plan:
         # Never execute commands or accept thresholds from a preview. Rebuild
         # the plan locally and compare even the large asset hashes afresh.
@@ -388,7 +388,8 @@ def run(a):
 
         # Private Linux tmpfs; never persist synchronized multi-MiB LOGS.
         with tempfile.TemporaryDirectory(dir="/dev/shm", prefix="swift-long-") as tmp:
-            report, ids = bench.run(case, hash_cache=cache, dump_dir=Path(tmp), check_run=check_run,
+            report, ids = bench.run(case, hash_cache=cache, prompt_cache=prompt_cache,
+                                    dump_dir=Path(tmp), check_run=check_run,
                                     pinned_inputs=stamps, compact_stdout=a.long_at_cap and long)
         unchanged()
         require(report["status"] == "measured; not a promotion gate"

@@ -129,6 +129,31 @@ options without `--session3-controls`, since the matched fixed cache is a
 different experiment. Short JA and code are separate controls; the historical
 T=3 record does not establish plain T=1 throughput or current-candidate speed.
 
+### Isolate the next Swift hot paths
+
+Reuse the current receipt, native Q4_K drafter (where used), and identical
+physical power/display state. Pass one arm per run; do not stack flags.
+
+- `--arm hc-up-pair`: true T=1, with no drafter/suffix/lookup. Both sides use
+  the regular RDNA HC path with Q8 fusion and streamed/fine Up disabled. B
+  must log the **T=1** UC32 launch. Use both short JA and code; repeat on a
+  long prompt with an unchanged continuation budget.
+- `--arm mtp-direct-rows --session3-controls`: native Q4_K/Q4_K, 95,324
+  existing draft IDs, greedy T=3, no suffix/lookup. Match all accepted-depth
+  and draft-source counters in addition to exact committed IDs and logits;
+  B must show the direct-residual marker from a completed nonempty draft.
+- `--arm gdn-register-l2`: use a fresh input containing **at least 4,097
+  IDs** (4,096 batched prefill positions and the first decode anchor).
+  Confirm the same eligible GDN geometry and chunk schedule on both sides.
+  If specifically measuring 8,192 batched positions, supply 8,193 input IDs;
+  this is not interchangeable with the standard 8,192-input TTFT case.
+
+All are isolated candidates, not default switches or speed claims. The
+standalone harness only checks the sampled exact-logit window; use the
+[long-context suite](SWIFT_LONG_AB.md), held-out quality, Needle and the
+[stability harness](SWIFT_NATIVE_STABILITY.md) for separate acceptance evidence.
+
+
 ## One arm at a time
 
 A/B are explicit control → treatment, **not necessarily** stock → opt-in. Unrelated

@@ -138,6 +138,11 @@ class SwiftLong(fixtures.SwiftFiles):
         self.args = [arg for k, v in p.items() for arg in ("--" + k, str(v))]
         self.args += ["--arm", "guard"]
 
+    def test_direct_mtp_rejects_unpinned_assets_even_in_long_preview(self):
+        self.assertEqual(suite.main(self.args + ["--arm", "mtp-direct-rows", "--dry-run"]), 1)
+        self.assertIn("pinned Session 3 native Q4_K", self.stderr.getvalue())
+        self.assertFalse(self.paths["out"].exists())
+
     def test_inplace_heretic_binary_plan_has_same_matched_controls_on_both_sides(self):
         args, repin = fixtures.SwiftBench.setup_inplace(self)
         native = Path(args[1])

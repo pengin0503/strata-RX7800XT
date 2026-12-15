@@ -65,6 +65,20 @@ __global__ void __launch_bounds__(1024) row_top_prob_kernel(const float* __restr
 #endif
 }
 
+__device__ __forceinline__ void publish_mtp_result(const int32_t* ids, int row, int32_t* tok_dst,
+                                                  int32_t* out, int j, const float* probs, float* out_p) {
+    const int32_t tok = ids[row];
+    *tok_dst = tok;
+    if (probs != nullptr && out_p != nullptr) ((volatile float*) out_p)[j] = probs[row];
+    __threadfence_system();
+    if (out != nullptr) ((volatile int32_t*) out)[j] = tok;
+}
+
+__global__ void __launch_bounds__(1) mtp_publish_single_kernel(const int32_t* ids, int32_t* tok_dst, int32_t* out,
+                                                              int j, const float* probs, float* out_p) {
+    publish_mtp_result(ids, 0, tok_dst, out, j, probs, out_p);
+}
+
 __global__ void STRATA_VK_LAUNCH_BOUNDS(256, 2) mtp_select_kernel(const float* __restrict__ R_src, int64_t stride, const int32_t* __restrict__ ids,
                                   const int32_t* __restrict__ row_dev, float* __restrict__ R_dst,
                                   int32_t* __restrict__ tok_dst, int32_t* out, int j, const float* probs, float* out_p) {
@@ -84,11 +98,7 @@ __global__ void STRATA_VK_LAUNCH_BOUNDS(256, 2) mtp_select_kernel(const float* _
     }
     __syncthreads();
     if (blockIdx.x == 0 && threadIdx.x == 0) {
-        const int32_t tok = ids[row];
-        *tok_dst = tok;
-        if (probs != nullptr && out_p != nullptr) ((volatile float*) out_p)[j] = probs[row];
-        __threadfence_system();
-        if (out != nullptr) ((volatile int32_t*) out)[j] = tok;
+        publish_mtp_result(ids, row, tok_dst, out, j, probs, out_p);
     }
 }
 
@@ -140,6 +150,12 @@ void mtp_select(const float* R_src, int64_t R_stride, const int32_t* ids, const 
     mtp_select_kernel<<<1, 256, 0, (cudaStream_t) stream>>>(R_src, R_stride, ids, row_dev, R_dst, tok_dst, out, j,
                                                             probs, out_p);
     check("mtp_select");
+}
+
+void mtp_publish_single(const int32_t* ids, int32_t* tok_dst, int32_t* out, int j, void* stream,
+                        const float* probs, float* out_p) {
+    mtp_publish_single_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(ids, tok_dst, out, j, probs, out_p);
+    check("mtp_publish_single");
 }
 
 void force_token(int32_t* tok, const int32_t* force, int j, void* stream) {

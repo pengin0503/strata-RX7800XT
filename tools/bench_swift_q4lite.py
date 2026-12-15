@@ -68,6 +68,7 @@ ARMS = {
     "shelf-ngram": ("SHELF_NGRAM", "0", "1", {"SHELF_NGRAM_PROBE": "1"}),
     "shelf-periodic": ("SHELF_PERIODIC", "0", "1", {"SHELF_NGRAM_PROBE": "1"}),
     "qsa-prefix": ("QSA_PREFIX", "0", "1", {}),
+    "qsa-compact": ("QSA_COMPACT", "0", "1", {"QSA_PREFIX": "1"}),
     "shelf-qsa-wave": ("SHELF_QSA_WAVE", "0", "1", {"QSA_PREFIX": "1"}),
     "guard": ("VERIFY_FUSED_GUARD", "0", "1", {"ARGMAX_ROWS": "1", "NAN_GUARD": "1"}),
     "commit-batch": ("COMMIT_BATCH", "0", "1", {"GDN_SPLIT": "0", "GDN_COMMIT_SPLIT": "1"}),
@@ -109,6 +110,14 @@ ARMS = {
         "PF_FUSED": "1", "PF_MOE_FUSED_DEQUANT": "1", "PF_H11P_B_SHORT": "1",
         "PF_P1A": "0", "PF_DM16": "0", "PREFILL_CPU_SHARE": "0", "PF_KV_AB_PROBE": "1",
     }),
+    "hc-up-pair": ("RDNA_GR_UP_PAIR", "0", "1", {
+        "GR_RDNA": "1", "RDNA_GR_STREAM": "0", "RDNA_GR_FINE_UP": "0",
+        "HC_Q8": "0", "HC_REQ8": "0", "HC_PERSIST": "0", "QFUSE_HC": "0",
+    }),
+    "mtp-direct-rows": ("MTP_DIRECT_ROWS", "0", "1", {"MTP_CATCHUP_ALL": "0"}),
+    "gdn-register-l2": ("PF_GDN_REG_L2", "0", "1", {
+        "GDN_CONVL2": "1", "GDN_FUSE": "0", "PF_KV_AB_PROBE": "1",
+    }),
     "autosam": ("MTP_AUTOSAM", "0", "1", {"MTP_AUTOSAM_MIN_MATCH": "4"}),
     "topk-mid": ("SWIFT_TOPK_MID", None, "6", {"VERIFY_DEVICE_HITS": "1"}),
     "topk-mass": ("SWIFT_TOPK_MASS", None, "0.92", {"VERIFY_DEVICE_HITS": "1"}),
@@ -135,6 +144,8 @@ ARMS = {
 PARTIAL_DEVICE_HITS_ARMS = {"topk-mid", "topk-mass", "resident-router", "mall-cold"}
 PAGED_KV_ARMS = {"kv-paged-prefill", "kv-page-candidates"}
 STREAMED_KV_ARMS = {"kv-hot", "kv-cold-q4"} | PAGED_KV_ARMS
+PLAIN_ONLY_ARMS = {"dense-t1-pair", "hc-up-pair"}
+ISOLATED_MTP_ARMS = {"mtp-q4-ordered", "mtp-direct-rows"}
 PREFILL_LAYOUT_ARMS = {"qsa-score-slab"} | PAGED_KV_ARMS
 COMPUTE_WRAPPER = Path(__file__).with_name("RUN-WITH-GFX1101-COMPUTE-PROFILE.sh")
 LIMIT = 0.006
@@ -201,7 +212,7 @@ def arm_env(arm, cap_mib=DISPLAY_CAP_MIB):
 
 
 def plain_mode(a, side):
-    return a.arm == "dense-t1-pair" or (a.arm == PLAIN_SPEC and side == "A")
+    return a.arm in PLAIN_ONLY_ARMS or (a.arm == PLAIN_SPEC and side == "A")
 
 
 def measured_candidate_dispatch(arm, side, diagnostic, draft):
@@ -230,6 +241,19 @@ def measured_candidate_dispatch(arm, side, diagnostic, draft):
                     "invalid H11P IQ3 wide workload or type")
             reached.append({"routed_rows": rows, "gate_up_type": gu, "down_type": down})
         return reached
+    if arm in {"hc-up-pair", "mtp-direct-rows"}:
+        marker = {"hc-up-pair": "strata HC Up pair: gfx1101 2048x256 UC32 T=1",
+                  "mtp-direct-rows": "strata mtp: direct residual rows"}[arm]
+        prefix = marker.rsplit(":", 1)[0] + ":" if arm == "hc-up-pair" else marker
+        lines = [line for line in diagnostic.splitlines() if line.startswith(prefix)]
+        require(lines == ([marker] if side == "B" else []), f"unexpected or missing {arm} dispatch")
+        return bool(lines)
+    if arm == "gdn-register-l2":
+        active, width, channels, hk, hv = map(int, counter(
+            diagnostic, r"strata prefill: gfx1101 GDN register L2 active=([01]) T=(\d+) C=(\d+) HK=(\d+) HV=(\d+)$"))
+        require(active == (side == "B") and width >= 4096 and (channels, hk, hv) == (8192, 16, 32),
+                "unexpected GDN register L2 path or geometry")
+        return {"active": bool(active), "tokens": width, "geometry": [channels, hk, hv]}
     return None
 
 
@@ -243,9 +267,12 @@ def h11p_schedule(diagnostic, prompt_tokens):
 def candidate_pair(arm, a, b):
     if arm == "h11p-iq3-wide":
         require(a["h11p_schedule"] == b["h11p_schedule"], "unmatched H11P short-B route or prefill chunk shape")
-    if arm == "mtp-q4-ordered":
+    if arm == "gdn-register-l2":
+        require(a["gdn_conv_schedule"] == b["gdn_conv_schedule"],
+                "unmatched GDN register L2 geometry or prefill chunks")
+    if arm in ISOLATED_MTP_ARMS:
         require(all(a[k] == b[k] for k in ("speculation", "accepted_per_round", "draft_sources")),
-                "ordered MTP changed neural proposals or acceptance distribution")
+                f"{arm} changed neural proposals or acceptance distribution")
 
 
 def require(ok, reason):
@@ -462,7 +489,10 @@ def matched_env(a, cap):
 
 def validate_assets(a, prompts, arm=None, candidate=None, *, hash_cache=None):
     require_session3_controls(a, arm)
-    if arm in {"qsa-prefix", "shelf-qsa-wave"}:
+    require(arm != "mtp-direct-rows" or (getattr(a, "mtp_expert_layout", None) == "q4-k"
+                                        and getattr(a, "inplace_receipt", None)),
+            "direct MTP rows use the pinned Session 3 native Q4_K MTP and Swift pack")
+    if arm in {"qsa-prefix", "shelf-qsa-wave", "qsa-compact"}:
         require(8192 <= a.max_context // 4 + 2 <= 11264, f"{arm} needs register<11> stride 8192..11264")
     pack, mtp = a.pack, a.mtp
     candidate_binary = getattr(a, "candidate_binary", None)
@@ -587,9 +617,20 @@ def validate_assets(a, prompts, arm=None, candidate=None, *, hash_cache=None):
     return stamps, vocab, len(ids), digests
 
 
-def read_prompt(path, vocab, max_new, max_context=32768):
-    prompt = [int(s) for s in _PROMPT_SPLIT_RE.split(path.read_text().strip()) if s]
-    require(len(prompt) >= 2 and min(prompt) >= 0 and max(prompt) < vocab, "bad prompt IDs")
+def read_prompt(path, vocab, max_new, max_context=32768, *, stamp=None, cache=None):
+    if cache is not None and path in cache:
+        original, original_vocab, prompt = cache[path]
+        require(stamp == original == input_stamp(path), f"input changed during suite: {path}")
+        require(vocab == original_vocab, "prompt vocabulary changed during suite")
+    else:
+        if cache is not None:
+            require(stamp == input_stamp(path), f"input changed before parsing: {path}")
+        prompt = [int(s) for s in _PROMPT_SPLIT_RE.split(path.read_text().strip()) if s]
+        require(len(prompt) >= 2 and min(prompt) >= 0 and max(prompt) < vocab, "bad prompt IDs")
+        if cache is not None:
+            require(stamp == input_stamp(path), f"input changed while parsing: {path}")
+            cache[path] = stamp, vocab, prompt
+    # The cached IDs are read-only. Every generation budget is still checked.
     require(max_new >= 2 and len(prompt) + max_new <= max_context, "invalid generation/context length")
     return prompt
 
@@ -763,7 +804,7 @@ def expert_placement(text, slots):
     require(0 < float(ram_gib) < math.inf and int(resident) == slots, "resident expert complement changed")
     return dict(slots=slots, gpu_gib=float(gpu_gib), ram_gib=float(ram_gib), ram_mode=lock)
 
-def validate(a, *, hash_cache=None):
+def validate(a, *, hash_cache=None, prompt_cache=None):
     slots = getattr(a, "expert_cache_slots", None)
     if a.arm in PREFILL_LAYOUT_ARMS:
         require(slots is not None, "matched prefill arena comparison requires --expert-cache-slots")
@@ -792,7 +833,7 @@ def validate(a, *, hash_cache=None):
         a, [a.tokens], a.arm, a.candidate_profile, hash_cache=hash_cache)
     require(4096 <= a.max_context <= 1048576, "context must be between 4096 and 1048576 cells")
     require(a.kv_resident == 0 or 4096 <= a.kv_resident < a.max_context, "invalid streamed KV window")
-    prompt = read_prompt(a.tokens, vocab, a.max_new, a.max_context)
+    prompt = read_prompt(a.tokens, vocab, a.max_new, a.max_context, stamp=stamps[a.tokens], cache=prompt_cache)
     require(a.arm not in STREAMED_KV_ARMS or (a.kv_resident >= 8192 and len(prompt) > a.kv_resident + 16),
             "streamed KV arm needs --kv-resident >=8192 and a longer prompt")
     require(a.arm != "kv-page-candidates" or (a.kv_resident + 3) // 4 < 32 * 514,
@@ -804,8 +845,10 @@ def validate(a, *, hash_cache=None):
             "compact Direct PLE needs at least 4,096 rows")
     require(a.arm != "qsa-pair-reload" or len(prompt) - 1 >= 512, "QSA pair-reload needs batched prefill")
     require(a.arm != "h11p-iq3-wide" or len(prompt) - 1 >= 4096, "H11P IQ3 wide needs at least 4096 prefilled IDs")
-    require(a.arm != "mtp-q4-ordered" or (a.max_new >= 8 and draft == 95324),
-            "ordered MTP A/B needs 95,324 draft IDs and at least 8 new tokens")
+    require(a.arm != "gdn-register-l2" or len(prompt) - 1 >= 4096,
+            "GDN register L2 needs at least 4096 prefilled IDs")
+    require(a.arm not in ISOLATED_MTP_ARMS or (a.max_new >= 8 and draft == 95324),
+            "isolated MTP A/B needs 95,324 draft IDs and at least 8 new tokens")
     require(a.arm not in {"ple-q8-transfer", "ple-q8-image"} or len(prompt) - 1 >= 4096, "PLE transfer requires >=4096 prefill tokens")
     require(a.decode_bin_tokens == 0 or a.decode_bin_tokens >= 8, "--decode-bin-tokens must be 0 or >= 8")
     require(a.arm not in SPEC_ARMS or not a.decode_bin_tokens,
@@ -838,10 +881,12 @@ def command(a, side):
     if getattr(a, "session3_controls", False):
         extra = ["--suffix-draft", 0, "--vram-reserve-mib", 64, "--pcie-frac", 1]
     else:
-        extra = ["--suffix-draft", 0 if a.arm == "mtp-q4-ordered" else suffix]
+        extra = ["--suffix-draft", 0 if a.arm in ISOLATED_MTP_ARMS else suffix]
     if plain:
         extra += ["--mtp-max-t", 1]
-    if a.arm in {PLAIN_SPEC, "dense-t1-pair"}:
+    if a.arm == "mtp-direct-rows":
+        extra += ["--mtp-max-t", 3, "--lookup-max-t", 0]
+    if a.arm == PLAIN_SPEC or a.arm in PLAIN_ONLY_ARMS:
         extra += ["--lookup-max-t", 0, "--adapt-every", 0, "--adapt-swaps", 0, "--no-prefill-borrow"]
     if a.arm in {"q4-packed", "mtp-q4-ordered"} or (side == "B" and a.arm == "q4-head"):
         extra += ["--mtp-q4", "head"]
@@ -951,8 +996,72 @@ def check_rate(name, n, duration, speed):
             (duration + 0.05) * (speed + 0.005), f"inconsistent {name} duration and rate")
 
 
+def prompt_digest(prompt):
+    digest = hashlib.sha256()
+    for start in range(0, len(prompt), 4096):
+        if start:
+            digest.update(b" ")
+        digest.update(" ".join(map(str, prompt[start:start + 4096])).encode("ascii"))
+    return digest.hexdigest()
+
+
+def prompt_echo_matches(line, start, prompt):
+    # The runtime emits one line. Compare bounded groups without allocating
+    # another prompt-sized list of strings and Python integers.
+    n = 0
+    while start < len(line):
+        end = min(start + 65536, len(line))
+        while end < len(line) and not line[end].isspace():
+            end += 1
+            # Native IDs have at most ten digits; reject a malformed numeral
+            # instead of extending the scratch split without bound.
+            if end - start > 65536 + 32:
+                return False
+        words = line[start:end].split()
+        if n + len(words) > len(prompt):
+            return False
+        try:
+            if list(map(int, words)) != prompt[n:n + len(words)]:
+                return False
+        except ValueError:
+            return False
+        n += len(words)
+        start = end
+    return n == len(prompt)
+
+
+def compact_prompt_log(source, dest, prompt, receipt, *, verify=True):
+    lines = []
+    first_echo = None
+    valid = False
+    count = 0
+    for line in source:
+        match = re.match(r"prompt +:", line)
+        if not match:
+            lines.append(line)
+            continue
+        count += 1
+        if count == 1:
+            first_echo = len(lines)
+            valid = verify and prompt_echo_matches(line, match.end(), prompt)
+            lines.append("prompt echo omitted (not yet verified)\n")
+    if count == 1 and valid:
+        lines[first_echo] = receipt + "\n"
+    # Do not keep the long echo in the diagnostic text used by subsequent
+    # counter extraction. On failure, retain everything else for diagnosis.
+    text = "".join(lines)
+    dest.write(text)
+    if verify:
+        require(count == 1 and valid, "prompt changed (missing, duplicate or mismatched engine echo)")
+    return text
+
+
 def parse(text, prompt, count):
     require(list(map(int, counter(text, r"prompt +: (.+)").split())) == prompt, "prompt changed")
+    return parse_counters(text, len(prompt), count)
+
+
+def parse_counters(text, prompt_tokens, count):
     ids = list(map(int, counter(text, r"output +: (.+)").split()))
     require(len(ids) == count, "short output")
     resident = counter(text, r"resident RAM +.*?, (\d+) blob reads from the file")
@@ -967,7 +1076,7 @@ def parse(text, prompt, count):
         prefill_bytes = int(counter(text, r"prefill expert file bytes: (\d+)$"))
         require(prefill_bytes == 0, "expert spill (prefill file bytes)")
     metrics["expert_prefill_file_bytes"] = prefill_bytes
-    for name, n in (("decode", count), ("prefill", len(prompt) - 1)):
+    for name, n in (("decode", count), ("prefill", prompt_tokens - 1)):
         pattern = rf"{name} +(\d+) tokens in ([\d.]+) ms +-> +([\d.]+) tok/s"
         if name == "prefill":
             pattern += r" +\(time to first token ([\d.]+) ms\)"
@@ -1154,9 +1263,9 @@ def quality_kl(x, y, exact):
     return compute_row_kl(x, y)
 
 
-def run(a, *, hash_cache=None, dump_dir=None, check_run=None, pinned_inputs=None, compact_stdout=False):
+def run(a, *, hash_cache=None, prompt_cache=None, dump_dir=None, check_run=None, pinned_inputs=None, compact_stdout=False):
     """Return the report and verified output IDs. Suite-only scratch is caller-owned."""
-    stamps, prompt, vocab, draft, digests = validate(a, hash_cache=hash_cache)
+    stamps, prompt, vocab, draft, digests = validate(a, hash_cache=hash_cache, prompt_cache=prompt_cache)
     if pinned_inputs is not None:
         require(stamps.items() <= pinned_inputs.items(), "input changed during suite preflight")
     require(not compact_stdout or (dump_dir and dump_dir.resolve().is_relative_to(Path("/dev/shm"))),
@@ -1169,7 +1278,7 @@ def run(a, *, hash_cache=None, dump_dir=None, check_run=None, pinned_inputs=None
         "profile": "Linux-ROCm10.2-headless" if headless else "Linux-ROCm10.2-display",
         "decode_bin_tokens": a.decode_bin_tokens,
         # The same IDs can be encoded with different commas and whitespace.
-        "prompt_ids_sha256": hashlib.sha256(" ".join(map(str, prompt)).encode("ascii")).hexdigest(),
+        "prompt_ids_sha256": prompt_digest(prompt),
         "draft_tokens": draft, "prompt_tokens": len(prompt), "target_vocab": vocab,
         "asset_layout": "native-gguf-in-place" if getattr(a, "inplace_receipt", None) else "packed-experts",
         "mtp_expert_layout": "Q4_K/Q4_K" if getattr(a, "mtp_expert_layout", "q4-0") == "q4-k" else "Q4_0/Q4_0",
@@ -1252,17 +1361,12 @@ def run(a, *, hash_cache=None, dump_dir=None, check_run=None, pinned_inputs=None
                 if compact_stdout:
                     captured_bytes = os.fstat(stdout.fileno()).st_size
                     stdout.seek(0)
-                    output = stdout.read()
-                    # Keep failure logs useful without dumping a second copy
-                    # of the immutable input to the results disk.
-                    receipt = "prompt echo omitted (not yet verified)"
-                    try:
-                        if proc is not None and proc.returncode == 0:
-                            parsed = parse(output, prompt, count)
-                            receipt = f"prompt receipt: {len(prompt)} IDs sha256={report['prompt_ids_sha256']}"
-                    finally:
-                        condensed = re.sub(r"^prompt +:[^\n]*", receipt, output, flags=re.M)
-                        log.write_text(condensed, encoding="utf-8")
+                    receipt = f"prompt receipt: {len(prompt)} IDs sha256={report['prompt_ids_sha256']}"
+                    with log.open("w", encoding="utf-8") as condensed:
+                        output = compact_prompt_log(stdout, condensed, prompt, receipt,
+                                                    verify=proc is not None and proc.returncode == 0)
+                    if proc is not None and proc.returncode == 0:
+                        parsed = parse_counters(output, len(prompt), count)
         if power:
             require(compute_profile_plan(a.compute_card) == power, "GPU power profile was not restored")
         require(proc.returncode == 0, f"{label}: engine exited {proc.returncode}; see {err}")
@@ -1297,14 +1401,13 @@ def run(a, *, hash_cache=None, dump_dir=None, check_run=None, pinned_inputs=None
         if side == "B" and a.arm == "resident-router":
             require("experimental Swift resident routing ranks 7..8" in diagnostic,
                     "Swift resident routing not active (requires partial residency and device-hit plan)")
-        if a.arm in {"qsa-prefix", "shelf-qsa-wave"}:
+        if a.arm in {"qsa-prefix", "shelf-qsa-wave", "qsa-compact"}:
             # Selection at launch/capture, not evidence of sparse work or GPU execution.
-            wave = a.arm == "shelf-qsa-wave"
-            kind = "shelf-wave" if wave and side == "B" else "prefix"
+            kind = {"shelf-qsa-wave": "shelf-wave", "qsa-compact": "compact"}.get(a.arm, "prefix") if side == "B" else "prefix"
             lines = [line for line in diagnostic.splitlines()
                      if line.startswith("qsa topk: gfx1101 ") and " register<11>" in line]
             expected = f"qsa topk: gfx1101 {kind} register<11> selected stride={a.max_context // 4 + 2}"
-            require(not lines if not wave and side == "A" else bool(lines) and all(line == expected for line in lines),
+            require(not lines if a.arm == "qsa-prefix" and side == "A" else bool(lines) and all(line == expected for line in lines),
                     f"{a.arm}: missing or unexpected register<11> dispatch")
         if side == "B" and a.arm == "nibble-layer":
             require(f"Swift mirror layer {a.nibble_layer}: 276 MiB, 256 GGUF round trips" in diagnostic,
@@ -1327,6 +1430,11 @@ def run(a, *, hash_cache=None, dump_dir=None, check_run=None, pinned_inputs=None
             metrics["measured_candidate_dispatch"] = dispatch
         if a.arm == "h11p-iq3-wide":
             metrics["h11p_schedule"] = h11p_schedule(diagnostic, len(prompt))
+        if a.arm == "gdn-register-l2":
+            chunks = prefill_chunk_shape(diagnostic, len(prompt))
+            require(dispatch["tokens"] == next((t for t in chunks if t >= 4096), None),
+                    "GDN dispatch does not match the first eligible fresh prefill chunk")
+            metrics["gdn_conv_schedule"] = [dispatch["tokens"], *dispatch["geometry"], *chunks]
         if report["session3_controls"]:
             room = re.findall(r"^strata generate: cap-aware cache room (\d+) MiB after (\d+) MiB pending$", diagnostic, re.M)
             require(len(room) == 1 and int(room[0][0]) > 0 and "trying a smaller expert cache" not in diagnostic,
@@ -1342,12 +1450,12 @@ def run(a, *, hash_cache=None, dump_dir=None, check_run=None, pinned_inputs=None
             metrics["speculation"] = read_speculation(output, spec_settings(a.arm, side)[0], count=count)
         else:
             totals = spec_totals(output, count)
-            width = 3 if not plain and (report["session3_controls"] or a.arm == "mtp-q4-ordered") else 5
+            width = 3 if not plain and (report["session3_controls"] or a.arm in ISOLATED_MTP_ARMS) else 5
             require(totals["width"] == width, f"expected {width}-row verifier for this --spec 3 comparison")
             metrics["speculation"] = totals
-            if a.arm in {PLAIN_SPEC, "dense-t1-pair", "mtp-q4-ordered"}:
+            if a.arm in {PLAIN_SPEC} | PLAIN_ONLY_ARMS | ISOLATED_MTP_ARMS:
                 metrics.update(mode_evidence(output, totals, count, plain, quality=dump is not None,
-                                             suffix_disabled=a.arm == "mtp-q4-ordered"))
+                                             suffix_disabled=a.arm in ISOLATED_MTP_ARMS))
         if a.arm == "gdn-commit-factors":
             metrics["recorded_gdn_commits"] = gdn_factor_evidence(diagnostic, side, not dump,
                                                                   metrics["speculation"]["rounds"])
@@ -1391,7 +1499,7 @@ def run(a, *, hash_cache=None, dump_dir=None, check_run=None, pinned_inputs=None
             require(report.setdefault("expert_placement", placement) == placement,
                     "expert placement differs across the comparison")
         if trace:
-            windows = [] if a.arm == PLAIN_SPEC else None
+            windows = [] if a.arm in {PLAIN_SPEC} | PLAIN_ONLY_ARMS | ISOLATED_MTP_ARMS else None
             metrics["decode_bins"] = decode_bins(
                 trace, output, count, a.decode_bin_tokens, metrics["decode_ms"],
                 context_left=a.max_context - len(prompt), windows=windows, plain=plain)
@@ -1446,10 +1554,10 @@ def run(a, *, hash_cache=None, dump_dir=None, check_run=None, pinned_inputs=None
         rows.append(committed(dump, len(prompt) - 1, n, vocab, q_metrics["speculation"]))
     report["quality_runs"] = quality_runs
     candidate_pair(a.arm, *quality_runs)
-    exact = a.arm in {"lt-warm", "ple-q8-transfer", "ple-q8-image", "shelf-qsa-dense", "shelf-qsa-wave",
+    exact = a.arm in {"lt-warm", "ple-q8-transfer", "ple-q8-image", "shelf-qsa-dense", "shelf-qsa-wave", "qsa-compact",
                       "ple-compact-plan", "ple-flight-join", "ple-dense-read", "kv-paged-prefill", "kv-page-candidates",
                       "qsa-score-slab", "qsa-pair-reload", "gdn-commit-factors",
-                      "dense-t1-pair", "mtp-q4-ordered", "h11p-iq3-wide"}
+                      "h11p-iq3-wide", "gdn-register-l2"} | PLAIN_ONLY_ARMS | ISOLATED_MTP_ARMS
     report["quality_kl"] = [quality_kl(x, y, exact) for x, y in zip(*rows, strict=True)]
     if dump_dir is not None:
         # Reclaim suite tmpfs pages before the measured runs.

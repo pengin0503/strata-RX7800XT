@@ -62,7 +62,7 @@ __global__ void __launch_bounds__(128, 4) gdn_conv_tiled_kernel(const float* __r
 // Aurora (S23, opt-in STRATA_GDN_CONVL2=1): gdn_conv_tiled_kernel with gdn_l2_kernel folded in.  A block's 128 threads
 // (4 Wave32 waves) are the 128 channels of one head, so for the q / k heads (block < 2 HK) the norm's sum of squares is
 // the block's: the same warp_sum, the same four partials added in the same order, the same v * rsqrtf(ss + eps) on the
-// same stored value - the same bits, without writing h and reading it back (16 tokens per round).
+// same stored value. This version rereads h for both the reduction and the final store (16 tokens per round).
 __global__ void __launch_bounds__(128, 4) gdn_conv_l2_kernel(const float* __restrict__ hist,
                                                              const float* __restrict__ qkv,
                                                              const float* __restrict__ w, float* __restrict__ h,
@@ -104,6 +104,64 @@ __global__ void __launch_bounds__(128, 4) gdn_conv_l2_kernel(const float* __rest
         if (tb + 16 < t1) __syncthreads();
     }
 }
+
+#if defined(__HIPCC__) && defined(__linux__)
+// Same 64-token ownership and causal halo as CONVL2=1, but retain each
+// eight-token strip of SiLU results until the four Wave32 sums arrive.
+// Alternating buffers let the next strip fill while peers read the last;
+// the next barrier retires those reads before the same buffer is reused.
+__global__ void __launch_bounds__(128, 4) gdn_conv_reg_l2_kernel(
+        const float* __restrict__ hist, const float* __restrict__ qkv,
+        const float* __restrict__ w, float* __restrict__ h, int64_t T, float eps) {
+    constexpr int strip = 8;
+    static_assert(CONV_TILE % strip == 0);
+    const int c = blockIdx.x * S + threadIdx.x;
+    const int64_t t0 = (int64_t) blockIdx.y * CONV_TILE;
+    if (t0 >= T) return;
+    const int64_t t1 = t0 + CONV_TILE < T ? t0 + CONV_TILE : T;
+    auto input = [&](int64_t t) -> float { return t >= 0 ? qkv[t * C + c] : hist[c * 3 + (int) (t + 3)]; };
+    float v0 = input(t0 - 3), v1 = input(t0 - 2), v2 = input(t0 - 1);
+    const float4 wf = *reinterpret_cast<const float4*>(w + c * 4);
+    auto silu = [&](float x) -> float {
+        // Match CONVL2=1's gfx1101 contraction: tap 1 is rounded
+        // first. Unrolling the ordinary expression reverses taps 0/1.
+        const float s01 = __fmaf_rn(v0, wf.x, __fmul_rn(v1, wf.y));
+        const float s = __fmaf_rn(x, wf.w, __fmaf_rn(v2, wf.z, s01));
+        v0 = v1; v1 = v2; v2 = x;
+        return s / (1.0f + __expf(-s));
+    };
+    if (blockIdx.x >= 2 * HK) {
+        for (int64_t t = t0; t < t1; ++t) h[t * C + c] = silu(qkv[t * C + c]);
+        return;
+    }
+    __shared__ __align__(16) float part[2][strip][4];
+    int b = 0;
+    for (int64_t tb = t0; tb < t1; tb += strip, b ^= 1) {
+        float val[strip];
+#pragma unroll
+        for (int j = 0; j < strip; ++j) {
+            // Clamp only the final strip's (never stored) padding. This
+            // keeps eight independent QKV loads available to the scheduler.
+            const int64_t t = tb + j < t1 ? tb + j : t1 - 1;
+            const float v = silu(qkv[t * C + c]);
+            val[j] = v;
+            float sq = __fmaf_rn(v, v, warp_xor_f32<16>(__fmul_rn(v, v)));
+            sq = __fadd_rn(sq, warp_xor_f32<8>(sq));
+            sq = __fadd_rn(sq, warp_xor_f32<4>(sq));
+            sq = __fadd_rn(sq, warp_xor_f32<2>(sq));
+            sq = __fadd_rn(sq, warp_xor_f32<1>(sq));
+            if ((threadIdx.x & 31) == 0) part[b][j][threadIdx.x >> 5] = sq;
+        }
+        __syncthreads();
+#pragma unroll
+        for (int j = 0; j < strip; ++j) {
+            if (tb + j >= t1) break;
+            const float ss = part[b][j][0] + part[b][j][1] + part[b][j][2] + part[b][j][3];
+            h[(tb + j) * C + c] = val[j] * rsqrtf(ss + eps);
+        }
+    }
+}
+#endif
 
 // STRATA_GDN_CONVL2=2: the conv, SiLU and q / k L2 norm in ONE pass, a Wave32 wave per (head, run of CONVW_TOK tokens):
 // a lane owns four consecutive channels of the head's 128 (a float4 each way), walks the tokens keeping the three

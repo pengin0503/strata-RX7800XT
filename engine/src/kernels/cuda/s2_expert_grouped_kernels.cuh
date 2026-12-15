@@ -516,11 +516,8 @@ hit_select_multi_kernel(const int32_t* __restrict__ ids, const int32_t* __restri
         const int e = ids[i];
         if (e >= 0 && e < n_expert) s = res_row[e];
     }
-#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && (__AMDGCN_WAVEFRONT_SIZE == 32)
-    const unsigned hit = (unsigned) __ballot(s >= 0);
-#elif defined(__HIP_PLATFORM_AMD__)
-    const unsigned long long hit64 = static_cast<unsigned long long>(__ballot(s >= 0));
-    const unsigned hit = static_cast<unsigned>((warp & 1) ? (hit64 >> 32) : (hit64 & 0xffffffffull));
+#if defined(__HIP_PLATFORM_AMD__)
+    const unsigned hit = strata::core::wave32_ballot_segment(__ballot(s >= 0), warpSize, warp);
 #else
     const unsigned hit = (unsigned) __ballot_sync(kWarpFullMask, s >= 0);
 #endif

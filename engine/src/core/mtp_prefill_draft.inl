@@ -89,7 +89,7 @@ bool MtpDrafter::capture_prefill(int T, std::string& err) {
         {pos_, m_pos_, (int64_t) T * g_->n_head},
     };
     copy_from_mapped_multi(inputs, 3, cs_);
-    const bool ok = record_forward(T, -1, cs_, err);   // K/V only, rows [0, T)
+    const bool ok = record_front(T, 0, Rin_, cs_, err);   // K/V only, rows [0, T)
     if (eager) return ok;
     return finish_capture(cs_, ok, prefill_exec_[T], "prefill", err);
 }
@@ -100,9 +100,17 @@ bool MtpDrafter::capture_prefill_dev(int T, std::string& err) {
     if (eager && !g_mtp_eager_run) return true;
     if (!eager && prefill_dev_exec_[T]) return true;
     if (!eager && cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) { err = "mtp: begin capture"; return false; }
-    const bool ok = record_forward(T, -1, cs_, err);   // K/V only, rows [0, T); tok_/step_/pos_ filled before launch
+    const bool ok = record_front(T, 0, Rin_, cs_, err);   // K/V only, rows [0, T); tok_/step_/pos_ filled before launch
     if (eager) return ok;
     return finish_capture(cs_, ok, prefill_dev_exec_[T], "prefill (device inputs)", err);
+}
+
+void MtpDrafter::publish_draft(int j, MtpRowFlow flow) {
+    using namespace strata::kernels;
+    if (flow.direct)
+        mtp_publish_single(out_ids_, tok_, m_out_, j, cs_, probs_, m_prob_);
+    else
+        mtp_select(R_, g_->hc * g_->n_embd, out_ids_, row_ + 1, Rin_, tok_, m_out_, j, cs_, probs_, m_prob_);
 }
 
 bool MtpDrafter::capture_round(int T, bool coupled, std::string& err) {
@@ -119,30 +127,30 @@ bool MtpDrafter::capture_round(int T, bool coupled, std::string& err) {
     bool ok = true;
     // coupled: the request's chain and the penalty history's base, for this round's drafts
     if (coupled) coupled_draft_stage(m_cparams_, m_chist_, cparams_, cring_, kCoupledHistCap, cs_);
-    // the catch-up: the layer's front for the window's T cells (their K/V), then its rest for row a only, on row
-    // a's intermediates copied to row 0, at the cell the host staged in step row 2*max_t - 1; the draft chain is
-    // one graph per step (`capture_step`) so the host can stop it when a draft is unlikely
+    // Catch up all T cells, then run the tail for accepted row a only.
+    // In direct mode T == a + 1, so the existing last step record suffices.
+    const MtpRowFlow flow{direct_rows_ && !coupled, T};
     const int ra = 2 * max_t_ - 1;
     const int64_t N = g_->n_embd, NH = g_->n_head;
-    // record_front reads [0,T), record_rest reads ra. capture_step stages
-    // each later row itself. Copying 2*T included ra twice at full width.
+    // The legacy path additionally needs the dynamic row, residual copy
+    // and duplicate step/position record. Each chain step stages its own.
     const MappedCopy in[7] = {{tok_, m_tok_, T}, {step_, m_step_, (int64_t) T * 4}, {pos_, m_pos_, T * NH},
                               {row_, m_row_, 2}, {Rin_, window_R_, T * HCN}, {step_ + ra * 4, m_step_ + ra * 4, 4},
                               {pos_ + ra * NH, m_pos_ + ra * NH, NH}};
-    copy_from_mapped_multi(in, 7, cs_);
-    ok = record_front(T, 0, cs_, err);
+    const float* residual = flow.stage(in, cs_);
+    ok = record_front(T, 0, residual, cs_, err);
     if (ok) {
-        if (T > 1) {
+        if (T > 1 && !flow.direct) {
             // K and V already consumed these Q8_1 rows. Q is the next
             // reader and mixed_ is overwritten before its next use.
             copy_mtp_row_to_first(row_, R_, HCN, inj_, g_->hc, xq_, native_q8_1_bytes((int) N), cs_);
         }
         coupled_rec_ = coupled;
         coupled_j_ = 0;
-        ok = record_rest(ra, cs_, err);
+        ok = record_rest(flow.step_row(max_t_), flow, cs_, err);
         coupled_rec_ = false;
     }
-    if (ok) mtp_select(R_, HCN, out_ids_, row_ + 1, Rin_, tok_, m_out_, 0, cs_, probs_, m_prob_);
+    if (ok) publish_draft(0, flow);
     if (ok) g_mp.stamp(16, cs_);
     g_mp.base = -1;
     if (ok && force_on_ && !coupled) force_token(tok_, m_force_, 0, cs_);   // chain_launch: step 1's input
@@ -151,7 +159,7 @@ bool MtpDrafter::capture_round(int T, bool coupled, std::string& err) {
 }
 
 // Chain step j (1..max_t-2): one row at the cell staged in step row `max_t + j - 1`, from the previous step's
-// residual and token (left in Rin_[0] / tok_[0] by mtp_select); draft j and its probability to the mapped outputs.
+// residual and token (R_[0] or its staged copy, and tok_[0]); draft j and its probability to the mapped outputs.
 bool MtpDrafter::capture_step(int j, bool coupled, std::string& err) {
     if (j < 1 || j >= max_t_ - 1 || j >= 9) { err = "mtp: step index out of range"; return false; }
     const bool eager = mtp_hip_graph_disabled();
@@ -159,7 +167,7 @@ bool MtpDrafter::capture_step(int j, bool coupled, std::string& err) {
     cudaGraphExec_t& exec = coupled ? step_exec_c_[j] : step_exec_[j];
     if (!eager && exec) return true;
     using namespace strata::kernels;
-    const int64_t HCN = g_->hc * g_->n_embd;
+    const MtpRowFlow flow{direct_rows_ && !coupled, 1};
     const int row = max_t_ + j - 1;
     g_mp.init();
     if (!eager && cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) { err = "mtp: begin capture"; return false; }
@@ -169,9 +177,9 @@ bool MtpDrafter::capture_step(int j, bool coupled, std::string& err) {
     coupled_rec_ = coupled;
     coupled_j_ = j;
     g_mp.base = j < kMpGraphs ? j : -1;
-    bool ok = record_forward(1, row, cs_, err);
+    bool ok = record_front(1, row, flow.next(R_, Rin_), cs_, err) && record_rest(row, flow, cs_, err);
     coupled_rec_ = false;
-    if (ok) mtp_select(R_, HCN, out_ids_, row_ + 1, Rin_, tok_, m_out_, j, cs_, probs_, m_prob_);
+    if (ok) publish_draft(j, flow);
     if (ok) g_mp.stamp(16, cs_);
     g_mp.base = -1;
     if (ok && force_on_ && !coupled) force_token(tok_, m_force_, j, cs_);   // chain_launch: step j+1's input
@@ -378,6 +386,10 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
     // rows is not caught up - no later read reaches a cell past the one being drafted and the next round writes it first
     if (!mtp_catchup_all()) T = a + 1;
     const bool cp = coupled_active_;   // coupled draft sampling for this request: its own graphs
+    if (direct_rows_ && !cp && a != T - 1) {
+        err = "mtp: catch-up mode changed after direct row graph selection";
+        return false;
+    }
     if (!capture_round(T, cp, err)) return false;
     // Draft j writes its K/V at cell p + a + j, and the K/V ends at max_cells (its page table has no page past it):
     // near the context's end the round drafts only the cells that exist
@@ -575,6 +587,10 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
         }
         c.position = p + a + 1;
         c.anchor = tokens[a];
+    }
+    if (direct_rows_ && !cp && n > 0) {
+        static const int marker = std::fprintf(stderr, "strata mtp: direct residual rows\n");
+        (void) marker;
     }
     if (!distill_cap) mtp_adaptive_spec_record(this, p, n);
     for (int j = n; j < max_t_ - 1; ++j) { drafts[j] = 0; if (probs) probs[j] = 0.0f; }

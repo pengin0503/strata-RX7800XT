@@ -73,6 +73,42 @@ template <typename T> std::vector<T> down(const T* d, size_t n) {
     return h;
 }
 
+// Independent of the 2,560-wide expert fixture: only ID-to-slot compaction.
+bool check_hit_select() {
+    constexpr int N = 128;
+    std::vector<int32_t> ids(N), resident(N);
+    std::iota(ids.begin(), ids.end(), 0);
+    auto* data = dalloc<int32_t>(4 * N + 1);
+    auto* slots = data + 2 * N;
+    auto* dst = slots + N;
+    auto* count = dst + N;
+    up(data, ids);
+    bool ok = true;
+    for (int n : {31, 32, 33, 63, 64, 65, 96, 97, 127, 128}) {
+        for (int pattern = 0; pattern < 3; ++pattern) {
+            std::vector<int32_t> want_slots(N, -1), want_dst(N, -1);
+            int hits = 0;
+            for (int i = 0; i < N; ++i) {
+                const bool hit = pattern == 0 || (pattern == 1 ? (i & 32) != 0 : i % 5 == 0);
+                resident[i] = hit ? N - i - 1 : -1;
+                if (hit && i < n) {
+                    want_slots[hits] = resident[i];
+                    want_dst[hits++] = i;
+                }
+            }
+            up(data + N, resident);
+            ck(cudaMemset(slots, 0xff, (2 * N + 1) * sizeof(int32_t)), "hit sentinel");
+            k::moe_hit_select_multi(data, data + N, n, N, slots, dst, count, nullptr);
+            if (down(count, 1)[0] != hits || down(slots, N) != want_slots || down(dst, N) != want_dst) {
+                std::fprintf(stderr, "hit selection mismatch: n=%d pattern=%d\n", n, pattern);
+                ok = false;
+            }
+        }
+    }
+    ck(cudaFree(data), "hit fixture free");
+    return ok;
+}
+
 float f16f(const uint8_t* p) { return k::f32_from_f16((uint16_t) (p[0] | (p[1] << 8))); }
 void put16(uint8_t* p, float f) {
     const uint16_t h = k::f16_from_f32(f);
@@ -698,6 +734,15 @@ void bench() {
 }  // namespace
 
 int main(int argc, char** argv) {
+    if (argc == 2 && std::strcmp(argv[1], "--hit-select") == 0) {
+#if defined(STRATA_USE_HIP)
+        int count = 0;
+        const auto status = cudaGetDeviceCount(&count);
+        if (status == hipErrorNoDevice || (status == cudaSuccess && !count)) return 77;
+        ck(status, "device count");
+#endif
+        return check_hit_select() ? 0 : 1;
+    }
     bool do_bench = false;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--bench") == 0) do_bench = true;

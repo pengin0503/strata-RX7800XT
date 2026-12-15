@@ -381,6 +381,28 @@ void gdn_gates(const float* ab, const float* dt, const float* ssm_a, float* gate
     check("gdn_gates");
 }
 
+#if defined(__HIPCC__) && defined(__linux__)
+static bool gdn_reg_eligible(int64_t T) {
+    if (T < 4096) return false;
+    static strata::core::PerDeviceFlag<> capable;
+    int dev = 0;
+    return hipGetDevice(&dev) == hipSuccess && capable.get(dev, [](int d) {
+        hipDeviceProp_t p{};
+        return hipGetDeviceProperties(&p, d) == hipSuccess && p.warpSize == 32 &&
+               strata::kernels::gfx_arch_is(p.gcnArchName, "gfx1101");
+    });
+}
+bool gdn_conv_reg_l2(float* history, const float* qkv, const float* conv_w, float* h, int64_t T, float eps, void* stream) {
+    if (!gdn_reg_eligible(T)) return false;
+    const GpuStream hs = (GpuStream) stream;
+    gdn_conv_reg_l2_kernel<<<dim3(C / S, (unsigned) ((T + CONV_TILE - 1) / CONV_TILE)), S, 0, hs>>>(
+        history, qkv, conv_w, h, T, eps);
+    gdn_conv_hist_kernel<<<C / S, S, 0, hs>>>(history, qkv, T);
+    check("gdn_conv_reg_l2");
+    return true;
+}
+#endif
+
 void gdn_conv(float* history, const float* qkv, const float* conv_w, float* h, int64_t T, float eps, void* stream) {
     if (T <= 0) return;
     const bool serial = pf_env_gdn_conv_serial();   // the old walk (A/B)
@@ -390,6 +412,21 @@ void gdn_conv(float* history, const float* qkv, const float* conv_w, float* h, i
     } else {
         const int fused_mode = pf_env_gdn_convl2();
         const bool fused = fused_mode != 0;
+#if defined(__HIPCC__) && defined(__linux__)
+        if (fused_mode == 1 && T >= 4096) {
+            const char* opt = std::getenv("STRATA_PF_GDN_REG_L2");
+            const bool active = opt && std::strcmp(opt, "1") == 0 &&
+                                gdn_conv_reg_l2(history, qkv, conv_w, h, T, eps, stream);
+            const char* probe = std::getenv("STRATA_PF_KV_AB_PROBE");
+            if (probe && std::strcmp(probe, "1") == 0 && (active || gdn_reg_eligible(T))) {
+                static std::atomic_flag said = ATOMIC_FLAG_INIT;
+                if (!said.test_and_set(std::memory_order_relaxed))
+                    std::fprintf(stderr, "strata prefill: gfx1101 GDN register L2 active=%d T=%lld C=%d HK=%d HV=%d\n",
+                                 (int) active, (long long) T, C, HK, HV);
+            }
+            if (active) return;
+        }
+#endif
         if (fused_mode >= 2) {
             gdn_conv_w_kernel<<<dim3(C / 128, (unsigned) ((T + 4 * CONVW_TOK - 1) / (4 * CONVW_TOK))), 128, 0, hs>>>(
                 history, qkv, conv_w, h, T, eps);

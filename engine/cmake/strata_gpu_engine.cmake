@@ -717,6 +717,12 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     # tool, run by hand with the STRATA_GDN_* knobs under test - no add_test
     add_executable(hip_gdn_stage_bench tests/hip/gdn_stage_bench.cpp)
     target_link_libraries(hip_gdn_stage_bench PRIVATE strata_prefill strata_hip_runtime)
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_HIP_ARCHITECTURES MATCHES "gfx1101" AND
+       STRATA_GEOMETRY STREQUAL "q4_lite" AND NOT STRATA_GEOMETRY_FILE)
+      add_test(NAME hip_gdn_register_l2_parity COMMAND hip_gdn_stage_bench 4096 4097)
+      set_tests_properties(hip_gdn_register_l2_parity PROPERTIES ENVIRONMENT "GDN_BENCH_REG_CHECK=1"
+                           SKIP_RETURN_CODE 77 TIMEOUT 120)
+    endif()
     # #313: the RDNA3 / RDNA3.5 WMMA dense GEMMs (opt-in STRATA_WMMA_GEMM=1) against a reference
     add_executable(hip_prefill_wmma_gemm_parity tests/hip/prefill_wmma_gemm_parity.cpp)
     target_include_directories(hip_prefill_wmma_gemm_parity PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/prefill")
@@ -1119,6 +1125,11 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
       set_tests_properties(hc_fp16_parity_mode${hc_mode} PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 90
         ENVIRONMENT "STRATA_GR_RDNA=1;STRATA_RDNA_GR_STREAM=$<BOOL:${hc_mode}>;STRATA_RDNA_GR_FINE_UP=$<EQUAL:${hc_mode},2>")
     endforeach()
+    foreach(vec4 IN ITEMS 0 1)
+      add_test(NAME hc_up_pair_parity_vec4_${vec4} COMMAND hc_fp16_parity --up-pair)
+      set_tests_properties(hc_up_pair_parity_vec4_${vec4} PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 90
+        ENVIRONMENT "STRATA_GR_RDNA=1;STRATA_RDNA_GR_STREAM=0;STRATA_RDNA_GR_FINE_UP=0;STRATA_Q81_VEC4=${vec4}")
+    endforeach()
     foreach(hc_mode IN ITEMS 0 1)
       add_test(NAME hc_down_pair_parity_mode${hc_mode} COMMAND hc_fp16_parity --down-pair)
       set_tests_properties(hc_down_pair_parity_mode${hc_mode} PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 90
@@ -1345,6 +1356,12 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     add_test(NAME qsa_topk_shelf_wave COMMAND qsa_topk_parity 40960 8 3 40960 0)
     set_tests_properties(qsa_topk_shelf_wave PROPERTIES ENVIRONMENT "STRATA_QSA_PREFIX=1;STRATA_SHELF_QSA_WAVE=1")
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+      # Exit 0 is not sufficient when both sides may have used the same
+      # fallback. Require the candidate marker without masking errors or skip 77.
+      add_test(NAME qsa_topk_compact COMMAND bash -c
+        [=[out=$("$1" --compact 2>&1); rc=$?; printf '%s\n' "$out"; if [ "$rc" -ne 0 ]; then exit "$rc"; fi; grep -Fxq 'qsa topk: gfx1101 compact register<11> selected stride=10242' <<< "$out"]=]
+        -- "$<TARGET_FILE:qsa_topk_parity>")
+      set_tests_properties(qsa_topk_compact PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 90)
       add_test(NAME qsa_topk_wide_mask_replay COMMAND qsa_topk_parity --wide-mask-replay)
       set_tests_properties(qsa_topk_wide_mask_replay PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
     endif()
@@ -1441,6 +1458,10 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   target_include_directories(s2_expert_grouped_parity PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(s2_expert_grouped_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
   add_test(NAME s2_expert_grouped_parity COMMAND s2_expert_grouped_parity --selftest)
+  if(STRATA_ENABLE_HIP)
+    add_test(NAME s2_hit_select_parity COMMAND s2_expert_grouped_parity --hit-select)
+    set_tests_properties(s2_hit_select_parity PROPERTIES SKIP_RETURN_CODE 77)
+  endif()
 
   # Plan v0.3 P3: native MMVQ for 1..8 tokens (bitwise selftest + --bench timing); synthetic data, no model.
   if(STRATA_BUILD_TESTS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/bench/micro/native_mmvq_multi.cpp")

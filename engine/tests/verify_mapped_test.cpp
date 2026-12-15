@@ -1,5 +1,6 @@
 // CPU descriptor oracle: the graph kernels themselves need gfx1101 replay.
 #include "strata/core/verify_mapped.hpp"
+#include "strata/core/mtp_row_flow.hpp"
 #include "strata/kernels/mapped_copy_grid.hpp"
 
 #include "strata/kernels/qsa.hpp"
@@ -49,6 +50,59 @@ void copy_from_mapped_multi(const MappedCopy* copies, int n, void* stream) {
 
 int main() {
     using namespace strata::core;
+    // A direct MTP round borrows the verifier rows and only uploads the
+    // catch-up tokens, steps and positions. Poison unused staging and all
+    // rejected rows so an accidental row-zero or max-T selection is visible.
+    {
+        using Flow = MtpRowFlow;
+        CHECK(!Flow::eligible(nullptr, "gfx1101", 32, true, false, false, false));
+        CHECK(!Flow::eligible("1x", "gfx1101", 32, true, false, false, false));
+        CHECK(!Flow::eligible("1", "gfx11010", 32, true, false, false, false));
+        CHECK(!Flow::eligible("1", "gfx1101", 64, true, false, false, false));
+        for (int flags = 0; flags < 16; ++flags)
+            CHECK(Flow::eligible("1", "gfx1101:xnack-", 32, flags & 1, flags & 2, flags & 4, flags & 8)
+                  == (flags == 1));
+        for (int mt = 2; mt <= 8; ++mt)
+        for (int T = 1; T <= mt; ++T)
+        for (bool direct : {false, true}) {
+            constexpr int heads = 16, stride = 4 * 2048;
+            const Flow route{direct, T};
+            const int ra = 2 * mt - 1;
+            std::vector<int32_t> host(2 * mt * heads), dst(host.size(), -1), steps(8 * mt, -1), tokens(mt, -1);
+            std::iota(host.begin(), host.end(), 19);
+            std::copy_n(host.begin() + (T - 1) * heads, heads, host.begin() + ra * heads);
+            std::vector<float> win(mt * stride, -1), rin(mt * stride, -2), r(stride, -3);
+            std::iota(win.begin(), win.begin() + T * stride, 1.f);
+            int32_t row[2] = {-1, -1}, from[2] = {T - 1, 0};
+            const strata::kernels::MappedCopy in[7] = {
+                {tokens.data(), host.data(), T}, {steps.data(), host.data(), T * 4}, {dst.data(), host.data(), T * heads},
+                {row, from, 2}, {rin.data(), win.data(), T * stride},
+                {steps.data() + ra * 4, host.data() + (T - 1) * 4, 4},
+                {dst.data() + ra * heads, host.data() + ra * heads, heads}};
+            launches = words = descriptors = 0;
+            const float* input = route.stage(in, &stream_id);
+            CHECK(launches == 1 && descriptors == (direct ? 3 : 7));
+            CHECK(words == T * (heads + 5) + (direct ? 0 : T * stride + heads + 6));
+            CHECK(input == (direct ? win.data() : rin.data()) && std::equal(win.begin(), win.begin() + T * stride, input));
+            CHECK(rin.back() == (direct || T < mt ? -2 : win.back()));
+            CHECK(row[0] == (direct ? -1 : T - 1) && row[1] == (direct ? -1 : 0));
+            CHECK(route.front_row() == (direct ? T - 1 : 0));
+            CHECK(std::equal(host.begin(), host.begin() + T, tokens.begin()));
+            CHECK(std::equal(host.begin(), host.begin() + T * 4, steps.begin()));
+            CHECK(std::equal(host.begin(), host.begin() + T * heads, dst.begin()));
+            CHECK(steps[route.step_row(mt) * 4] == host[(T - 1) * 4]);
+            CHECK(dst[route.step_row(mt) * heads] == host[(T - 1) * heads]);
+            std::copy_n(input + (T - 1) * stride, stride, r.data());
+            for (int j = 1; j < mt - 1; ++j) {
+                if (!direct) std::copy(r.begin(), r.end(), rin.begin());
+                const auto* next = route.next(r.data(), rin.data());
+                CHECK(next == (direct ? r.data() : rin.data()) && std::equal(r.begin(), r.end(), next));
+                for (float& f : r) f += 7.f;
+            }
+            CHECK(route.reuse_q8(true, false) == direct);
+            CHECK(!route.reuse_q8(false, false) && !route.reuse_q8(true, true));
+        }
+    }
     std::mt19937 gen(945);
     {
         int rows[16];

@@ -355,8 +355,10 @@ struct TopRow {
 };
 
 // grid (kTopBlocks, rows), 1024 / kTopBlocks threads: thread j of block b is row_top_prob's thread b * blockDim + j
-__global__ void STRATA_VK_LAUNCH_BOUNDS(1024 / kTopBlocks, 4) row_top_prob_split_kernel(const float* __restrict__ logits, int n_vocab, const int32_t* __restrict__ ids,
-                                          float* __restrict__ probs, TopRow* __restrict__ rows) {
+template <bool Map, typename Id>
+__global__ void STRATA_VK_LAUNCH_BOUNDS(1024 / kTopBlocks, 4) row_top_prob_split_kernel(const float* __restrict__ logits, int n_vocab, Id* __restrict__ ids,
+                                          float* __restrict__ probs, TopRow* __restrict__ rows,
+                                          const int32_t* __restrict__ dvocab) {
     const int row = (int) blockIdx.y;
     const int32_t id = ids[row];
     if (id < 0 || id >= n_vocab) {
@@ -390,6 +392,9 @@ __global__ void STRATA_VK_LAUNCH_BOUNDS(1024 / kTopBlocks, 4) row_top_prob_split
     tot = vk_warp_sum_f32(tot);
     if (threadIdx.x == 0) {
         probs[row] = (tot > 0.0f && isfinite(tot)) ? (1.0f / tot) : 0.0f;
+        // Every block consumed the local ID before publishing its partials.
+        // Only the last block can safely replace it with the full-vocabulary ID.
+        if constexpr (Map) ids[row] = dvocab[id];
         rows[row].counter = 0;
     }
 }
@@ -615,8 +620,8 @@ uint64_t row_top_prob_scratch_bytes(int n_rows) { return (uint64_t) n_rows * siz
 void row_top_prob_split(const float* logits, int n_rows, int n_vocab, const int32_t* ids, float* probs, void* scratch,
                         void* stream) {
     if (n_rows <= 0 || n_vocab <= 0) return;
-    row_top_prob_split_kernel<<<dim3(kTopBlocks, (unsigned) n_rows), 1024 / kTopBlocks, 0, (cudaStream_t) stream>>>(
-        logits, n_vocab, ids, probs, (TopRow*) scratch);
+    row_top_prob_split_kernel<false><<<dim3(kTopBlocks, (unsigned) n_rows), 1024 / kTopBlocks, 0, (cudaStream_t) stream>>>(
+        logits, n_vocab, ids, probs, (TopRow*) scratch, nullptr);
     check("row_top_prob_split");
 }
 
@@ -663,6 +668,23 @@ void draft_head2_argmax_prob(const float*, int, int, const int32_t*, void*, int3
     std::exit(1);
 }
 #endif
+
+void draft_top_prob(const float* logits, int n_rows, int n_vocab, int32_t* ids, const int32_t* dvocab,
+                    float* probs, void* scratch, void* stream) {
+    if (n_rows <= 0 || n_vocab <= 0) return;
+    const bool split = multi_block_head_ops();
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+    if (split && dvocab) {
+        row_top_prob_split_kernel<true><<<dim3(kTopBlocks, (unsigned) n_rows), 1024 / kTopBlocks, 0,
+                                          (cudaStream_t) stream>>>(logits, n_vocab, ids, probs, (TopRow*) scratch, dvocab);
+        check("draft_top_prob");
+        return;
+    }
+#endif
+    if (split) row_top_prob_split(logits, n_rows, n_vocab, ids, probs, scratch, stream);
+    else row_top_prob(logits, n_rows, n_vocab, ids, probs, stream);
+    if (dvocab) map_ids(ids, dvocab, n_rows, stream);
+}
 
 namespace {
 // grid (kNonfiniteBlocks, rows): block b of row t scans [b * per_block, +per_block) and writes its own word.  The

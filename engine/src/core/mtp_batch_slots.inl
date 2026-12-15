@@ -424,9 +424,7 @@ bool MtpDrafter::record_rest_slots(int T, int32_t* step_d, const int32_t* pos_d,
                 sp_g.temperature = 0.0f;
                 sample_tokens(head_logits_, T, (int) nv, nullptr, 0, sp_g, out_ids_, cs);
             }
-            if (multi_block_head_ops()) row_top_prob_split(head_logits_, T, (int) nv, out_ids_, probs_, top_scratch_, cs);
-            else row_top_prob(head_logits_, T, (int) nv, out_ids_, probs_, cs);
-            if (sub) map_ids(out_ids_, dvocab_, T, cs);
+            draft_top_prob(head_logits_, T, (int) nv, out_ids_, sub ? dvocab_ : nullptr, probs_, top_scratch_, cs);
         }
         }
         const MappedCopy out_c[2] = {{m_bm_out_, out_ids_, T}, {m_bm_prob_, probs_, T}};

@@ -9146,11 +9146,33 @@ int main(int argc, char** argv) {
         const int asked = o.expert_cache;
         const uint64_t budget = (uint64_t) asked * nibble_max_slot_bytes();
         size_t free_room = free_b > ((size_t) o.vram_reserve_mib << 20) ? free_b - ((size_t) o.vram_reserve_mib << 20) : 0;
+#if defined(__linux__) && defined(STRATA_USE_HIP)
+        // Avoid a 25% retry cliff when a few slots exceed the safe cap.
+        // Manual sizing and the allocation-time guard remain independent.
+        const char* fit_mode = std::getenv("STRATA_VRAM_FIT_MODE");
+        const bool fit_cap = auto_cache && !multi_gpu && stages.empty() && o.peer_device < 1 &&
+                             fit_mode && std::strcmp(fit_mode, "cap") == 0;
+        if (fit_cap) {
+            const uint64_t pending = uint64_t(pipe_first) + uint64_t(post_cache_extra_b);
+            const uint64_t room = strata::core::hip_auto_cache_room(
+                uint64_t(o.vram_reserve_mib) << 20, pending, free_room);
+            free_room = std::min<uint64_t>(free_room, room);
+            std::fprintf(stderr, "strata generate: cap-aware cache room %llu MiB after %llu MiB pending\n",
+                         (unsigned long long)(free_room >> 20), (unsigned long long)(pending >> 20));
+        }
+#endif
         const uint64_t cap = std::min<uint64_t>(budget, (uint64_t) free_room);
         uint64_t sum = 0;
         for (int64_t l = 0; l < g.n_layers; ++l)
             sum += (uint64_t) strata::core::ExpertCache::slot_stride((int64_t) nib::slot_bytes(l), slot_guard);
         int64_t q = sum > 0 ? (int64_t) (cap / sum) : 0;
+#if defined(__linux__) && defined(STRATA_USE_HIP)
+        if (fit_cap && q == 0) {
+            // An empty sized_slots vector would otherwise request the original uniform allocation.
+            std::fprintf(stderr, "strata generate: cap-aware cache cannot fit one slot per layer\n");
+            return 1;
+        }
+#endif
         if (q > g.n_expert) q = g.n_expert;
         if (q > 0) {
             per_layer_bytes = sum;

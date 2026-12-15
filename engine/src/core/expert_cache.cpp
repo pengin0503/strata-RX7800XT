@@ -1,5 +1,6 @@
 // src/core/expert_cache.cpp - R4's slot storage and residency table.  Read the header first.
 #include "strata/core/expert_cache.hpp"
+#include "strata/core/auto_cache.hpp"
 #include "strata/core/layer_knapsack_cache.hpp"
 #include "strata/core/expert_cache_refuse.hpp"
 #if defined(STRATA_USE_HIP) && defined(_WIN32)
@@ -184,6 +185,21 @@ uint64_t safe_hip_cap_bytes_if_enabled() noexcept {
 }
 
 }  // namespace
+
+#if defined(__linux__) && defined(STRATA_USE_HIP)
+uint64_t hip_auto_cache_room(uint64_t reserve, uint64_t pending, uint64_t fallback) {
+    const uint64_t cap = safe_hip_cap_bytes_if_enabled();
+    if (!cap) return fallback;
+    // HIP can omit desktop allocations. Use the tighter observation and
+    // keep the requested reserve inside the cap for late display growth.
+    const auto info = query_linux_amdgpu_sysfs_vram();
+    size_t free = 0, total = 0;
+    if (cudaMemGetInfo(&free, &total) != cudaSuccess || total < free) return fallback;
+    uint64_t used = total - free;
+    if (info.ok) used = std::max(used, info.used_bytes);
+    return cache_room_under_cap(cap, used, free, reserve, pending);
+}
+#endif
 
 // See the header.  NVIDIA's DGX Spark Porting Guide (section 5.5, "Memory reporting on UMA systems") recommends the same:
 // not to rely on cudaMemGetInfo alone but to count the memory the OS can reclaim.  Swap is not counted here (unlike

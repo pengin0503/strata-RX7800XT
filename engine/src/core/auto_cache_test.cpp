@@ -14,6 +14,12 @@ constexpr int64_t MiB = 1ll << 20;
 }
 
 int main() {
+    check(cache_room_under_cap(15360, 4110, 12258, 512, 413) == 10325, "cap binds before per-layer rounding");
+    check(cache_room_under_cap(15872, 3000, 12258, 700, 413) == 11145, "physical free memory binds");
+    check(cache_room_under_cap(0, 300, 900, 100, 50) == 750, "unset cap");
+    check(cache_room_under_cap(100, 101, 800, 1, 1) == 0, "already past cap");
+    check(cache_room_under_cap(100, 90, 800, 1, 10) == 0, "late allocations use remaining cap");
+    check(cache_room_under_cap(100, 1, 5, 6, 0) == 0, "reserve exceeds free memory");
     const int64_t blob = 2560ll * 1024;   // 2.5 MiB
     const int64_t min_slots = 300;
     // the A4000 of #4474: 9951 MiB free after the weights, 700 reserved + 184 draft head

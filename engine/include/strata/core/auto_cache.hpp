@@ -22,6 +22,23 @@ namespace strata::core {
 /// MiB the load allocates after the cache that no setting prices (see above; measured 244-247, a little margin).
 constexpr int64_t kLateAllocMib = 256;
 
+// Both limits apply to the same memory. Charge pending allocations once,
+// before rounding down to a whole number of per-layer quotas.
+constexpr uint64_t cache_room_under_cap(uint64_t cap, uint64_t used, uint64_t free,
+                                        uint64_t reserve, uint64_t pending) {
+    uint64_t room = free;
+    if (cap) {
+        const uint64_t left = cap > used ? cap - used : 0;
+        if (left < room) room = left;
+    }
+    room = room > reserve ? room - reserve : 0;
+    return room > pending ? room - pending : 0;
+}
+
+#if defined(__linux__) && defined(STRATA_USE_HIP)
+uint64_t hip_auto_cache_room(uint64_t reserve, uint64_t pending, uint64_t fallback);
+#endif
+
 struct AutoCacheSlots {
     int64_t slots = 0;       ///< the cache's slot count (of the largest blob), >= 0
     bool late_priced = false; ///< kLateAllocMib was left out of the cache

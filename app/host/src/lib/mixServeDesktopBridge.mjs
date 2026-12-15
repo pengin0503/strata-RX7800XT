@@ -15,14 +15,6 @@ export const DESKTOP_KV_MIB_PER_1K = Object.freeze({
   k8v4: 7.68,
 });
 
-export const DESKTOP_THINK_BUDGET_OPTIONS = Object.freeze([
-  512,
-  768,
-  1536,
-  2048,
-  4096,
-]);
-
 export const DESKTOP_THINK_BUDGET_SLIDER = Object.freeze({
   min: 256,
   max: 4096,

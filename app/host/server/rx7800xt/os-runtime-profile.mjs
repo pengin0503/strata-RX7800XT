@@ -27,6 +27,11 @@ export const OS_RUNTIME_PROFILES = Object.freeze({
     tMemMaxC: 84,
     pptMaxW: 212,
     electricityRateJpyPerKwh: 31,
+    verifyAsyncLaunchAllowed: false,
+    recommendedEnv: Object.freeze({
+      STRATA_HIP_GRAPH: '0',
+      STRATA_HIP_SAFE_CAP_MIB: '14848',
+    }),
   }),
 
   linux_rocm_display: Object.freeze({
@@ -46,6 +51,12 @@ export const OS_RUNTIME_PROFILES = Object.freeze({
     tMemMaxC: 84,
     pptMaxW: 212,
     electricityRateJpyPerKwh: 31,
+    verifyAsyncLaunchAllowed: true,
+    hipblasltTableDefault: 'on',
+    recommendedEnv: Object.freeze({
+      STRATA_HIPBLASLT_TABLE: 'on',
+      STRATA_HIP_SAFE_CAP_MIB: '15360',
+    }),
   }),
 
   linux_rocm_headless: Object.freeze({
@@ -65,6 +76,12 @@ export const OS_RUNTIME_PROFILES = Object.freeze({
     tMemMaxC: 84,
     pptMaxW: 212,
     electricityRateJpyPerKwh: 31,
+    verifyAsyncLaunchAllowed: true,
+    hipblasltTableDefault: 'on',
+    recommendedEnv: Object.freeze({
+      STRATA_HIPBLASLT_TABLE: 'on',
+      STRATA_HIP_SAFE_CAP_MIB: '15872',
+    }),
   }),
 });
 
@@ -203,6 +220,11 @@ export function detectOsRuntimeProfile(options = {}) {
   return hasDisplaySession
     ? OS_RUNTIME_PROFILES.linux_rocm_display
     : OS_RUNTIME_PROFILES.linux_rocm_headless;
+}
+
+/** Alias for detectOsRuntimeProfile. */
+export function resolveOsRuntimeProfile(options = {}) {
+  return detectOsRuntimeProfile(options);
 }
 
 /** For advisory displays only: never substitute another OS's limits when

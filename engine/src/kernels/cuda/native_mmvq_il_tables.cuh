@@ -1,7 +1,7 @@
 // Split from native_mmvq.cu: per-architecture interleaved MMVQ row/PF tables and public IL dispatch.
 #pragma once
 
-#if !defined(__HIPCC__) && !defined(__HIP_PLATFORM_AMD__)
+#if !defined(STRATA_HIP_GFX906)
 std::size_t native_q8_1_il_bytes(int n_in, int ncols) {
     validate_shape(n_in, ncols);
     return std::size_t(n_in / Q8K) * std::size_t(native_q8_1_il_cp(ncols)) * (16 * sizeof(int) + sizeof(float));
@@ -164,6 +164,16 @@ constexpr IlRows kIlRows_75[] = {
     {14, {{0, 0, 1, 2, 1}, {0, 2, 2, 4, 4}, {0, 4, 4, 4, 4}}},   // Q6_K
     {11, {{1, 2, 4, 4, 4}, {1, 2, 4, 4, 4}, {1, 2, 2, 2, 2}}},   // Q3_K
 };
+// RDNA3 (gfx1101): ported from ggml-org/llama.cpp PR #34732 (commit 10e2aca0: "HIP: use 2 rows per block in MMVQ
+// for RDNA at 2-8 columns"). Opt-in via STRATA_HIP_MMVQ_IL_RDNA3=1 (default OFF); bitwise equal to native_mmvq.
+constexpr int kIlCcRdna3 = 1101;
+constexpr IlRows kIlRows_rdna3[] = {
+    {23, {{2, 2, 2, 2, 2}, {2, 2, 2, 2, 2}, {2, 2, 2, 2, 2}}},   // IQ4_XS
+    {12, {{2, 2, 2, 2, 2}, {2, 2, 2, 2, 2}, {2, 2, 2, 2, 2}}},   // Q4_K
+    {13, {{2, 2, 2, 2, 2}, {2, 2, 2, 2, 2}, {2, 2, 2, 2, 2}}},   // Q5_K
+    {14, {{2, 2, 2, 2, 2}, {2, 2, 2, 2, 2}, {2, 2, 2, 2, 2}}},   // Q6_K
+    {11, {{2, 2, 2, 2, 2}, {2, 2, 2, 2, 2}, {2, 2, 2, 2, 2}}},   // Q3_K
+};
 // 147-verify: 5-8 columns (a verify window of 5+ rows) by n_out class, per architecture; 0 = native_mmvq's kernels.  Every
 // choice is bitwise native_mmvq's output (mmvq_il_parity, T 1-8), so a table is only speed.  Measured on an RTX PRO 5000
 // Blackwell (sm_120) with mmvq_il_parity --bench --emit-table; other cards have no table yet and keep native_mmvq's
@@ -190,12 +200,20 @@ constexpr IlRows58 kIlRows58_70[] = {   // V100-SXM2-16GB (200W/1020MHz, two run
     {14, {{0, 2, 2, 2, 2}, {0, 2, 2, 2, 2}, {0, 2, 2, 2, 2}, {0, 2, 2, 2, 2}}},   // Q6_K
     {11, {{0, 1, 2, 1, 1}, {1, 2, 2, 2, 2}, {1, 2, 2, 2, 2}, {1, 2, 1, 1, 1}}},   // Q3_K
 };
+constexpr IlRows58 kIlRows58_rdna3[] = {   // RDNA3 (gfx1101): 2 rows per block at 5-8 columns (PR #34732)
+    {23, {{2, 2, 2, 2, 2}, {2, 2, 2, 2, 2}, {2, 2, 2, 2, 2}, {2, 2, 2, 2, 2}}},   // IQ4_XS
+    {12, {{2, 2, 2, 2, 2}, {2, 2, 2, 2, 2}, {2, 2, 2, 2, 2}, {2, 2, 2, 2, 2}}},   // Q4_K
+    {13, {{2, 2, 2, 2, 2}, {2, 2, 2, 2, 2}, {2, 2, 2, 2, 2}, {2, 2, 2, 2, 2}}},   // Q5_K
+    {14, {{2, 2, 2, 2, 2}, {2, 2, 2, 2, 2}, {2, 2, 2, 2, 2}, {2, 2, 2, 2, 2}}},   // Q6_K
+    {11, {{2, 2, 2, 2, 2}, {2, 2, 2, 2, 2}, {2, 2, 2, 2, 2}, {2, 2, 2, 2, 2}}},   // Q3_K
+};
 struct Il58Arch { int cc; const IlRows58* t; size_t n; };
 constexpr Il58Arch kIl58Arch[] = {
     {70, kIlRows58_70, sizeof(kIlRows58_70) / sizeof(IlRows58)},
     {80, kIlRows58_80, sizeof(kIlRows58_80) / sizeof(IlRows58)},
     {120, kIlRows58_120, sizeof(kIlRows58_120) / sizeof(IlRows58)},
     {1201, kIlRows58_120, sizeof(kIlRows58_120) / sizeof(IlRows58)},   // a 12.0 card with 80+ SMs (il_cc)
+    {kIlCcRdna3, kIlRows58_rdna3, sizeof(kIlRows58_rdna3) / sizeof(IlRows58)},   // RDNA3 opt-in (STRATA_HIP_MMVQ_IL_RDNA3=1)
 };
 // One column: rows a warp by n_out class, 0 = native_mmvq's single-column kernels (STRATA_MMVQ_IL_T1=0 turns this off).
 struct Il1Rows { int type; uint8_t r[5]; };
@@ -255,6 +273,7 @@ constexpr IlArch kIlArch[] = {
     // 147-verify: RTX PRO 5000 Blackwell (110 SMs).  Only 12.0 cards with 80+ SMs (il_cc's 1201) take it: the shared table
     // was measured on an RTX 5070 (48 SMs) and stays that card's
     {1201, kIlRows_120, sizeof(kIlRows_120) / sizeof(IlRows)},
+    {kIlCcRdna3, kIlRows_rdna3, sizeof(kIlRows_rdna3) / sizeof(IlRows)},   // RDNA3 opt-in (STRATA_HIP_MMVQ_IL_RDNA3=1)
 };
 // STRATA_MMVQ_IL_ROWS="type:ncols:r0,r1,r2,r3,r4;..." overrides single rows of the table for every card (type = ggml
 // type 23/12/13/14, ncols 1-4, r* = rows a warp 0/1/2/4 for the five n_out classes). Read dynamically (fast-path when unset).
@@ -318,6 +337,19 @@ int native_mmvq_il_rows_for(int cc, int type, int ncols, int n_out) {
     return 0;
 }
 namespace {
+#if defined(__HIPCC__)
+// Dynamic opt-in toggle for HIP Wave32 native_mmvq_il (default OFF when unset or 0; enabled when STRATA_HIP_MMVQ_IL=1).
+bool hip_mmvq_il_enabled() {
+    const char* v = std::getenv("STRATA_HIP_MMVQ_IL");
+    if (!v || v[0] == '\0' || mmvq_env_disabled(v)) return false;
+    return mmvq_env_enabled(v) || mmvq_parse_env_int(v, 0) != 0;
+}
+// Dynamic opt-in toggle for RDNA3 (gfx1101) 2-rows-per-block table at 2-8 columns (default OFF).
+bool hip_mmvq_il_rdna3_enabled() {
+    const char* v = std::getenv("STRATA_HIP_MMVQ_IL_RDNA3");
+    return v && v[0] == '1' && v[1] == '\0';
+}
+#else
 // Thread-safe immutable hardware attribute cache (major, minor, sms); dynamic STRATA_* env vars are evaluated live.
 struct IlHwInfo {
     int major = 0;
@@ -351,7 +383,12 @@ IlHwInfo il_hw_info() {
         }
     }
 }
+#endif
 int il_cc() {
+#if defined(__HIPCC__)
+    if (hip_mmvq_il_rdna3_enabled()) return kIlCcRdna3;
+    return hip_mmvq_il_enabled() ? 80 : 0;
+#else
     const IlHwInfo hw = il_hw_info();
     if (!hw.valid) return 0;
     int cc = hw.major * 10 + hw.minor;
@@ -361,6 +398,7 @@ int il_cc() {
     // STRATA_MMVQ_IL_SM80=0: an sm_80 card takes the shared table as before kIlRows_80 (A/B)
     if (cc == 80 && !strata::sm80_default_on(std::getenv("STRATA_MMVQ_IL_SM80"), strata::qwen_defaults_026())) cc = 81;
     return cc;
+#endif
 }
 int il_rows(int type, int ncols, int n_out) { return native_mmvq_il_rows_for(il_cc(), type, ncols, n_out); }
 int il_pf_table(int type, int ncols, int n_out) {
@@ -386,6 +424,7 @@ void native_mmvq_il_tune(int rows) { g_tune_rows = rows; }
 void native_mmvq_il_pf(int pf) { g_il_pf = pf; }
 
 namespace {
+#if !defined(__HIPCC__)
 // sm_80 and newer (measured on sm_86 and sm_120), Volta (sm_70) and Pascal (sm_60, sm_61), each with its own table
 // above; Turing keeps native_mmvq's kernels unless STRATA_SM75_PERF=1 (kIlRows_75)
 // Volta (PR 1401): opt-in with STRATA_SM70_TABLE=1 until the author confirms on a V100 with the final code
@@ -398,7 +437,22 @@ bool sm60_table_on() { return mmvq_env_flag("STRATA_SM60_TABLE", true); }
 // Pascal (sm_61: Tesla P40 / P4, GTX 10 series; native dp4a): the same interleaved kernels (bitwise equal to
 // native_mmvq's, mmvq_il_parity), its own table kIlRows_61.  STRATA_SM61_TABLE=0 keeps native_mmvq's kernels.
 bool sm61_table_on() { return mmvq_env_flag("STRATA_SM61_TABLE", true); }
+#endif
 bool il_arch_ok() {
+#if defined(__HIPCC__)
+    if (!hip_mmvq_il_enabled() && !hip_mmvq_il_rdna3_enabled()) return false;
+    static std::atomic<int> ok[16]{};   // 0 = uninit, 1 = wave32, -1 = not wave32
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) return false;
+    int v = ok[dev].load(std::memory_order_acquire);
+    if (v == 0) {
+        cudaDeviceProp p{};
+        v = (cudaGetDeviceProperties(&p, dev) == cudaSuccess && p.warpSize == 32) ? 1 : -1;
+        if (v < 0) (void) cudaGetLastError();
+        ok[dev].store(v, std::memory_order_release);
+    }
+    return v > 0;
+#else
     const IlHwInfo hw = il_hw_info();
     if (!hw.valid) return false;
     const int major = hw.major, minor = hw.minor;
@@ -406,6 +460,7 @@ bool il_arch_ok() {
            (major == 7 && minor == 5 && sm75_il_on(major, minor)) ||
            (major == 6 && minor == 0 && sm60_table_on()) ||
            (major == 6 && minor == 1 && sm61_table_on());
+#endif
 }
 }  // namespace
 
@@ -446,7 +501,7 @@ void native_mmvq_il(int ggml_type, const void* weights, const void* x_q8_1, cons
     launch_check();
 }
 
-#else  // HIP (RX 7800 XT / gfx1101 Wave32): no interleaved path, forward directly to native_mmvq
+#else  // STRATA_HIP_GFX906: no interleaved path, forward directly to native_mmvq
 std::size_t native_q8_1_il_bytes(int n_in, int ncols) { return native_q8_1_bytes(n_in, ncols) * 2; }
 void native_quantize_q8_1_il(const float*, void*, void*, int, int, void*) {
     throw std::invalid_argument("native_quantize_q8_1_il is CUDA only");
@@ -462,5 +517,5 @@ void native_mmvq_il(int ggml_type, const void* weights, const void* x_q8_1, cons
 }
 void native_mmvq_il_tune(int) {}
 void native_mmvq_il_pf(int) {}
-#endif  // !__HIPCC__
+#endif  // !STRATA_HIP_GFX906
 

@@ -44,7 +44,7 @@ MIX_S_BASE_WEIGHTS_MIB: float = 12.437 * 1024.0
 MIX_S_RUNTIME_FIXED_MIB: float = 0.44 * 1024.0
 PEAK_VRAM_SAFETY_MARGIN_MIB: float = 512.0
 PREFILL_SCRATCH_MIB_PER_TOKEN: float = 0.45
-PREFILL_CHUNK_LADDER: Tuple[int, ...] = (2048, 1536, 1024, 512, 256)
+PREFILL_CHUNK_LADDER: Tuple[int, ...] = (4096, 2048, 1536, 1024, 512, 256)
 
 # LoRA VRAM estimation bounds & filename heuristics (MiB).
 LORA_VRAM_FILE_CAP_MIB: float = 2048.0
@@ -417,8 +417,8 @@ def select_kv_format(n_ctx: int, requested: str = "auto") -> str:
 def compute_safe_prefill_chunk(
     n_ctx: int,
     kv_format: str,
-    os_profile: str = "linux-display",
-    requested_chunk: int = 2048,
+    os_profile: str = "linux-headless",
+    requested_chunk: int = 4096,
     lora_vram_mib: float = 0.0,
 ) -> MixServeBudget:
     """Compute resident/peak VRAM and step down prefill chunk to preserve 512 MiB margin."""
@@ -476,11 +476,11 @@ def build_mix_serve_plan(
     *,
     n_ctx: int = 32768,
     kv_format: str = "auto",
-    os_profile: str = "linux-display",
+    os_profile: str = "linux-headless",
     frspec_profile: str = "default",
     temperature: float = 0.6,
     enable_mtp_rejection_sampling: bool = True,
-    requested_prefill_chunk: int = 2048,
+    requested_prefill_chunk: int = 4096,
     use_hip_graph: bool = True,
     loras: object = None,
     base_env: Optional[Mapping[str, str]] = None,

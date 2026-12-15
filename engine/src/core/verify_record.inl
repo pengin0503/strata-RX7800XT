@@ -682,7 +682,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, bool& bitplane, std::string
                 float* gate = gate_L_ + (size_t) gi * MT * HV;
                 float* beta = beta_L_ + (size_t) gi * MT * HV;
                 const bool use_mk = mk_window_ok && tb == 0 && n >= 1 && n <= 8 &&
-                                    wqkv->native_type == 8 && wg->native_type == 8 && wout->native_type == 8;
+                                    wqkv->native_type == 8 && wg->native_type == 8 && wout->native_type == 8 &&
+                                    !strata::kernels::native_q8_0_is_inplace(wqkv->native_data) &&
+                                    !strata::kernels::native_q8_0_is_inplace(wg->native_data) &&
+                                    !strata::kernels::native_q8_0_is_inplace(wout->native_data);
                 if (use_mk) {
                     mk_in_graph_ = true;
                     strata::kernels::MkGdnArgs mka;

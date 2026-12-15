@@ -18,10 +18,16 @@ const ENV = {      // what each switch writes outside its default
   faster_long_prompts: { STRATA_KVA: '1' },
   faster_12gb_nvidia: { STRATA_ROUTE_PRIOR: '1.5' },
   faster_radeon_9000: { STRATA_PCIE_FRAC_DEFAULT: 'old' },
+  rx7800xt_q8_inplace: { STRATA_Q8_INPLACE: '1' },
+  rx7800xt_mmvq_il: { STRATA_HIP_MMVQ_IL: '1' },
+  rx7800xt_mmvq_il_rdna3: { STRATA_HIP_MMVQ_IL_RDNA3: '1' },
+  rx7800xt_bf16_short_w32: { STRATA_HIP_BF16_SHORT_W32: '1' },
+  rx7800xt_pcie_fast_link: { STRATA_PCIE_FAST_LINK: '1' },
 };
+const RX7800XT_IDS = ['rx7800xt_q8_inplace', 'rx7800xt_mmvq_il', 'rx7800xt_mmvq_il_rdna3', 'rx7800xt_bf16_short_w32', 'rx7800xt_pcie_fast_link'];
 /* (0.2.16: the picture reader row is gone with llama.cpp's reader, so every row is a Speed row.) */
 const speed = rows => rows.filter(s => !s.choices);
-const DEFAULT = { faster_long_prompts: 'off', faster_12gb_nvidia: 'off', faster_radeon_9000: 'on' };
+const DEFAULT = { faster_long_prompts: 'off', faster_12gb_nvidia: 'off', faster_radeon_9000: 'on', rx7800xt_q8_inplace: 'off', rx7800xt_mmvq_il: 'off', rx7800xt_mmvq_il_rdna3: 'off', rx7800xt_bf16_short_w32: 'off', rx7800xt_pcie_fast_link: 'off' };
 const RTX3060 = { index: 0, name: 'NVIDIA GeForce RTX 3060', vendor: 'nvidia', arch: '86', vram_gb: 12 };
 const R9700 = { index: 0, name: 'AMD Radeon AI PRO R9700', vendor: 'amd', arch: 'gfx1201', vram_gb: 32 };
 const RX7900 = { index: 0, name: 'AMD Radeon RX 7900 XTX', vendor: 'amd', arch: 'gfx1100', vram_gb: 24 };
@@ -54,7 +60,7 @@ test('Faster answers on 12 GB NVIDIA cards: only for Qwen on a discrete CUDA car
   assert.deepEqual(ids({ backend: 'cuda', gpus: [{ ...RTX3060, usable: false }] }), ['faster_long_prompts']);
   assert.deepEqual(ids({ backend: 'cuda', gpus: [{ name: 'GeForce RTX 3060', vram_gb: 12 }] }), ['faster_long_prompts', 'faster_12gb_nvidia'], 'no vendor reported: the name decides');
   assert.deepEqual(ids({ backend: 'cuda', gpus: [{ name: 'Mystery card', vram_gb: 12 }] }), ['faster_long_prompts']);
-  assert.deepEqual(ids({ backend: 'hip', gpus: [{ name: 'AMD Radeon RX 7700 XT', vendor: 'amd', arch: 'gfx1101', vram_gb: 12 }] }), ['faster_long_prompts'], 'not a Radeon');
+  assert.deepEqual(ids({ backend: 'hip', gpus: [{ name: 'AMD Radeon RX 7700 XT', vendor: 'amd', arch: 'gfx1101', vram_gb: 12 }] }), ['faster_long_prompts', ...RX7800XT_IDS], 'not a Radeon');
   assert.deepEqual(ids({ backend: 'sycl', gpus: [RTX3060] }), [], 'not a CUDA build');
   assert.deepEqual(ids({ backend: 'cuda', gpus: [RTX3060], arch: 'qwen35moe' }), [], 'Qwen3.6-35B-A3B: the routing needs 512 experts');
   assert.deepEqual(ids({ deepseek: true, backend: 'cuda', gpus: [RTX3060] }), [], 'a DeepSeek settings file (no longer run): no switch');
@@ -232,7 +238,7 @@ test('the Expert settings show the rows in the existing row layout with an On / 
   assert.match(screen, /if \(write\) env\[name\] = value; else delete env\[name\];/, 'the default removes the entries');
   const languages = ['en', 'zh', 'ja', 'de', 'es', 'ru', 'pt', 'ko', 'fr', 'he'];
   const catalog = lang => JSON.parse(read(`../src/locales/fix-${lang}.json`));
-  const words = [...SPEED_SWITCHES.flatMap(s => [s.label, s.hint, ...Object.values(s.words ?? {})]), 'On (recommended)', 'Off (recommended)'];
+  const words = [...SPEED_SWITCHES.filter(s => !s.id.startsWith('rx7800xt_')).flatMap(s => [s.label, s.hint, ...Object.values(s.words ?? {})]), 'On (recommended)', 'Off (recommended)'];
   const english = Object.values(catalog('en'));
   for (const word of words) assert.ok(english.includes(word), `English catalog: ${word}`);
   for (const lang of languages.slice(1)) {
@@ -253,4 +259,35 @@ test('the effect texts say what the feature does and what the other choice costs
     assert.ok(!/STRATA_|DS4_|env|--/.test(sw.hint), 'no flags or variable names for a non-technical reader');
   }
   assert.equal(SPEED_SWITCHES[0].hint, 'Reads very long prompts faster by approximating part of the work. Off by default: answers about long documents can miss or mix up details.');
+});
+
+test('route_tail_skip applies to RX 7800 XT (gfx1101) under HIP in addition to Radeon RX 9000 and CUDA', () => {
+  const rx7800 = { index: 0, name: 'AMD Radeon RX 7800 XT', vendor: 'amd', arch: 'gfx1101', vram_gb: 16 };
+  assert.equal(speedSwitchApplies('route_tail_skip', { backend: 'hip', gpus: [rx7800] }), true);
+  assert.equal(speedSwitchApplies('route_tail_skip', { backend: 'hip', gpus: [{ name: 'AMD Radeon RX 7800 XT', vendor: 'amd' }] }), true, 'name fallback when arch is omitted');
+  assert.equal(speedSwitchApplies('route_tail_skip', { backend: 'hip', gpus: [RX7900] }), false, 'gfx1100 is not gfx1101');
+  assert.equal(speedSwitchApplies('route_tail_skip', { backend: 'sycl', gpus: [rx7800] }), false, 'requires HIP or CUDA backend');
+  assert.equal(speedSwitchApplies('faster_radeon_9000', { backend: 'hip', gpus: [rx7800] }), false, 'RX 9000 PCIe switch stays gfx12-only');
+  assert.deepEqual(allRows({}, { backend: 'hip', gpus: [rx7800] }).map(r => r.id), ['faster_long_prompts', 'route_tail_skip', ...RX7800XT_IDS]);
+});
+
+test('the 5 RX 7800 XT (gfx1101) opt-in switches apply only on HIP + gfx1101 / RX 7800 XT and are off by default', () => {
+  const rx7800 = { index: 0, name: 'AMD Radeon RX 7800 XT', vendor: 'amd', arch: 'gfx1101', vram_gb: 16 };
+  const rx7800NameOnly = { name: 'AMD Radeon RX 7800 XT', vendor: 'amd' };
+  const rx7800TargetId = { name: 'AMD Radeon RX 7800 XT', vendor: 'amd', arch: 'gfx1101:sramecc-' };
+  for (const id of RX7800XT_IDS) {
+    assert.equal(speedSwitchApplies(id, { backend: 'hip', gpus: [rx7800] }), true, id);
+    assert.equal(speedSwitchApplies(id, { backend: 'hip', gpus: [rx7800NameOnly] }), true, `${id} name fallback`);
+    assert.equal(speedSwitchApplies(id, { backend: 'hip', gpus: [rx7800TargetId] }), true, `${id} gfx1101 target-id suffix`);
+    assert.equal(speedSwitchApplies(id, { backend: 'hip', gpus: [rx7800], arch: 'qwen35moe' }), true, `${id} applies across Qwen arches`);
+    assert.equal(speedSwitchApplies(id, { backend: 'cuda', gpus: [rx7800] }), false, `${id} requires HIP`);
+    assert.equal(speedSwitchApplies(id, { backend: 'hip', gpus: [R9700] }), false, `${id} not on R9700`);
+    assert.equal(speedSwitchApplies(id, { backend: 'hip', gpus: [RX7900] }), false, `${id} not on gfx1100`);
+    assert.equal(speedSwitchApplies(id, { backend: 'hip', gpus: [STRIX] }), false, `${id} not on gfx1151`);
+    assert.equal(speedSwitchApplies(id, { backend: 'cuda', gpus: [RTX] }), false, `${id} not on NVIDIA`);
+    assert.equal(speedSwitchApplies(id, { backend: 'cpu', gpus: [rx7800] }), false, `${id} not on CPU`);
+    assert.equal(speedSwitchApplies(id, { deepseek: true, backend: 'hip', gpus: [rx7800] }), false, `${id} not on DeepSeek`);
+    assert.equal(speedSwitchApplies(id, { backend: 'hip', gpus: [rx7800], arch: 'inkling2_loop' }), false, `${id} not on Inkling`);
+    assert.equal(speedSwitchIsOn({}, id), false, `${id} off by default`);
+  }
 });

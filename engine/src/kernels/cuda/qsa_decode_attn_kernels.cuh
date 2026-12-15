@@ -68,14 +68,23 @@ __device__ __forceinline__ int head_of_lane(int lane) {
     return ((lane >> 4) & 1) * 8 + ((lane >> 3) & 1) * 4 + ((lane >> 2) & 1) * 2 + ((lane >> 1) & 1);
 }
 
+// Compile-time KV_MODE for E4M3 FP8 pools (same layout as INT8 mode 1; keeps modes 1/3/4 free of FP8 decode code).
+constexpr int kKvModeFp8 = 5;
+
+template <bool FP8>
+__device__ __forceinline__ float q8_code(int8_t c) {
+    if constexpr (FP8) return kv_fp8_to_f32(static_cast<uint8_t>(c));
+    else return (float) c;
+}
+
 // One V element of pool row `row`, dimension `d` (the value loop's own thread index), per KV format.
 template <int KV_MODE, bool NT_KV = false>
 __device__ __forceinline__ float load_v1(const QsaAttnPools& p, long long row, int d) {
     if constexpr (KV_MODE == 0) {
         return __half2float(__ushort_as_half(kv_load_u16<NT_KV>(p.v_pool + row * HD + d)));
-    } else if constexpr (KV_MODE == 1) {
+    } else if constexpr (KV_MODE == 1 || KV_MODE == kKvModeFp8) {
         const float sc = __half2float(__ushort_as_half(kv_load_u16<NT_KV>(p.v_scale + row * (HD / KV_Q8_GROUP) + d / KV_Q8_GROUP)));
-        return (float) kv_load_i8<NT_KV>(p.v_q + row * HD + d) * sc;
+        return q8_code<KV_MODE == kKvModeFp8>(kv_load_i8<NT_KV>(p.v_q + row * HD + d)) * sc;
     } else if constexpr (KV_MODE == 4) {   // K8+TQ4(V): 4-bit Gaussian Lloyd-Max V unpacked via v_perm_b32
         constexpr int bytes_per_head = (HD / QK4_0) * sizeof(block_q4_0);
         const int b = d / QK4_0;
@@ -116,19 +125,19 @@ __device__ __forceinline__ void load8_f16(const QsaAttnPools& p, bool value, lon
         out[2 * j + 1] = f.y;
     }
 }
-template <bool NT_KV = false>
+template <bool FP8 = false, bool NT_KV = false>
 __device__ __forceinline__ void load8_q8_prescaled(const int8_t* base_codes, int d0, float sc, float* out) {
     const uint2 raw = kv_load_u2<NT_KV>(reinterpret_cast<const uint2*>(base_codes + d0));
     const int8_t* c = reinterpret_cast<const int8_t*>(&raw);
 #pragma unroll
-    for (int j = 0; j < 8; ++j) out[j] = (float) c[j] * sc;
+    for (int j = 0; j < 8; ++j) out[j] = q8_code<FP8>(c[j]) * sc;
 }
-template <bool NT_KV = false>
+template <bool FP8 = false, bool NT_KV = false>
 __device__ __forceinline__ void load8_q8(const QsaAttnPools& p, bool value, long long row, int d0, float* out) {
     const int8_t* codes = (value ? p.v_q : p.k_q) + row * HD;
     const uint16_t sbits = kv_load_u16<NT_KV>((value ? p.v_scale : p.k_scale) + row * (HD / KV_Q8_GROUP) + d0 / KV_Q8_GROUP);
     const float sc = __half2float(__ushort_as_half(sbits));
-    load8_q8_prescaled<NT_KV>(codes, d0, sc, out);
+    load8_q8_prescaled<FP8, NT_KV>(codes, d0, sc, out);
 }
 template <bool NT_KV = false>
 __device__ __forceinline__ void load8_q4(const QsaAttnPools& p, bool value, long long row, int d0, float* out) {
@@ -189,16 +198,17 @@ __device__ __forceinline__ void load8_tq4(const QsaAttnPools& p, bool value, lon
 template <int KV_MODE, bool NT_KV = false>
 __device__ __forceinline__ void load8(const QsaAttnPools& p, bool value, long long row, int d0, float* out) {
     if constexpr (KV_MODE == 0) load8_f16<NT_KV>(p, value, row, d0, out);
-    else if constexpr (KV_MODE == 1) load8_q8<NT_KV>(p, value, row, d0, out);
+    else if constexpr (KV_MODE == 1) load8_q8<false, NT_KV>(p, value, row, d0, out);
+    else if constexpr (KV_MODE == kKvModeFp8) load8_q8<true, NT_KV>(p, value, row, d0, out);
     else if constexpr (KV_MODE == 3) {
         // hybrid K8V4: both sides are defined - K unrotated INT8, V rotated Q4_0 - so a value=true call
         // reads the Q4_0 pool instead of dereferencing the null v_q (no call site does today; PR review)
         if (value) load8_q4<NT_KV>(p, value, row, d0, out);
-        else load8_q8<NT_KV>(p, value, row, d0, out);
+        else load8_q8<false, NT_KV>(p, value, row, d0, out);
     } else if constexpr (KV_MODE == 4) {
         // hybrid K8+TQ4(V): K unrotated INT8, V rotated 4-bit Gaussian Lloyd-Max unpacked via v_perm_b32
         if (value) load8_tq4<NT_KV>(p, value, row, d0, out);
-        else load8_q8<NT_KV>(p, value, row, d0, out);
+        else load8_q8<false, NT_KV>(p, value, row, d0, out);
     } else load8_q4<NT_KV>(p, value, row, d0, out);
 }
 
@@ -247,8 +257,8 @@ template <int KV_MODE, bool NT_KV = false>
 __device__ __forceinline__ float load_v1_prescaled(const QsaAttnPools& p, long long row, int d, float sc) {
     if constexpr (KV_MODE == 0) {
         return __half2float(__ushort_as_half(kv_load_u16<NT_KV>(p.v_pool + row * HD + d)));
-    } else if constexpr (KV_MODE == 1) {
-        return (float) kv_load_i8<NT_KV>(p.v_q + row * HD + d) * sc;
+    } else if constexpr (KV_MODE == 1 || KV_MODE == kKvModeFp8) {
+        return q8_code<KV_MODE == kKvModeFp8>(kv_load_i8<NT_KV>(p.v_q + row * HD + d)) * sc;
     } else if constexpr (KV_MODE == 4) {
         constexpr int bytes_per_head = (HD / QK4_0) * sizeof(block_q4_0);
         const int b = d / QK4_0;
@@ -298,16 +308,16 @@ __device__ __forceinline__ void load_v4_prescaled(const QsaAttnPools& p, long lo
         v1 = (float) static_cast<int8_t>((vals >> 8) & 0xFFu) * ds.y;
         v2 = (float) static_cast<int8_t>((vals >> 16) & 0xFFu) * ds.z;
         v3 = (float) static_cast<int8_t>((vals >> 24) & 0xFFu) * ds.w;
-    } else if constexpr (KV_MODE == 1) {
-        // Issue all 4 INT8 V loads together (coalesced 32B/wave across d=t) before dequant multiply.
+    } else if constexpr (KV_MODE == 1 || KV_MODE == kKvModeFp8) {
+        // Issue all 4 8-bit V loads together (coalesced 32B/wave across d=t) before dequant multiply.
         const int8_t q0 = kv_load_i8<NT_KV>(p.v_q + r0 * HD + d);
         const int8_t q1 = kv_load_i8<NT_KV>(p.v_q + r1 * HD + d);
         const int8_t q2 = kv_load_i8<NT_KV>(p.v_q + r2 * HD + d);
         const int8_t q3 = kv_load_i8<NT_KV>(p.v_q + r3 * HD + d);
-        v0 = (float) q0 * ds.x;
-        v1 = (float) q1 * ds.y;
-        v2 = (float) q2 * ds.z;
-        v3 = (float) q3 * ds.w;
+        v0 = q8_code<KV_MODE == kKvModeFp8>(q0) * ds.x;
+        v1 = q8_code<KV_MODE == kKvModeFp8>(q1) * ds.y;
+        v2 = q8_code<KV_MODE == kKvModeFp8>(q2) * ds.z;
+        v3 = q8_code<KV_MODE == kKvModeFp8>(q3) * ds.w;
     } else {
         v0 = load_v1_prescaled<KV_MODE, NT_KV>(p, r0, d, ds.x);
         v1 = load_v1_prescaled<KV_MODE, NT_KV>(p, r1, d, ds.y);
@@ -319,7 +329,7 @@ __device__ __forceinline__ void load_v4_prescaled(const QsaAttnPools& p, long lo
 template <int KV_MODE, bool NT_KV = false>
 __device__ __forceinline__ void stage_v_scales_lds(const QsaAttnPools& p, const long long* srow, int n_here,
                                                    int t, float (*sv_scale)[CHUNK]) {
-    if constexpr (KV_MODE == 1) {
+    if constexpr (KV_MODE == 1 || KV_MODE == kKvModeFp8) {
         const int sc_c = t >> 2, sc_g = t & 3;
         const long long sc_r = (sc_c < n_here) ? srow[sc_c] : -1LL;
         sv_scale[sc_g][sc_c] = (sc_r >= 0)
@@ -667,7 +677,7 @@ __device__ __forceinline__ void attn_chunk_pre75_body(const float* __restrict__ 
         }
     }
     STRATA_HIP_LDS_BARRIER();
-    constexpr int kVScGroups = (KV_MODE == 1) ? (HD / KV_Q8_GROUP) : ((KV_MODE >= 2) ? (HD / QK4_0) : 0);
+    constexpr int kVScGroups = (KV_MODE == 1 || KV_MODE == kKvModeFp8) ? (HD / KV_Q8_GROUP) : ((KV_MODE >= 2) ? (HD / QK4_0) : 0);
     static_assert(CHUNK * G + kVScGroups * CHUNK <= G * HD, "spt + sv_scale exceeds dead sq LDS");
     float (*const sv_scale)[CHUNK] = reinterpret_cast<float (*)[CHUNK]>(&sq[0][0] + CHUNK * G);
     if constexpr (KV_MODE >= 1) stage_v_scales_lds<KV_MODE, NT_KV>(p, srow, n_here, t, sv_scale);
@@ -686,7 +696,7 @@ __device__ __forceinline__ void attn_chunk_pre75_body(const float* __restrict__ 
     }
     STRATA_HIP_LDS_BARRIER();
     // values: thread t owns dimension t for all 12 heads.
-    const int vsc_idx = (KV_MODE == 1) ? (t / KV_Q8_GROUP) : (t / QK4_0);
+    const int vsc_idx = (KV_MODE == 1 || KV_MODE == kKvModeFp8) ? (t / KV_Q8_GROUP) : (t / QK4_0);
     float acc[G];
 #pragma unroll
     for (int h = 0; h < G; ++h) acc[h] = 0.0f;

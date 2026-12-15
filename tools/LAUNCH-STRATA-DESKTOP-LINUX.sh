@@ -19,7 +19,7 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 DRY_RUN=1
 CHECK_ONLY=0
 MODE="desktop"
-HIP_GRAPH=0
+HIP_GRAPH=1
 MODELS_DIR="/mnt/win_k/Models"
 STRATA_HOST="${STRATA_HOST:-127.0.0.1}"
 STRATA_PORT="${STRATA_PORT:-8080}"
@@ -55,7 +55,7 @@ Options:
   --execute, --run             Actually launch the target process (disables --dry-run)
   --check-only                 Run preflight audit only and exit (0=OK/WARN, 1=FAIL)
   --mode <desktop|cli>         Launch mode: desktop (default) or cli
-  --hip-graph                  Opt-in Linux HIP Graph (STRATA_HIP_GRAPH=1; default: 0)
+  --hip-graph                  Enable Linux HIP Graph (STRATA_HIP_GRAPH=1; default: 1)
   --no-hip-graph               Explicitly disable HIP Graph (STRATA_HIP_GRAPH=0)
   --models-dir <path>          Path to read-only models directory (default: /mnt/win_k/Models)
   --host <addr>                CLI server bind host (default: 127.0.0.1)
@@ -245,16 +245,53 @@ parse_args() {
   fi
 }
 
-# 1. Enforce forbidden environment variable unsets and hard invariants
+# 1. Enforce forbidden environment variable unsets, hard invariants, and verified gfx1101 ROCm 10.2 optimizations
 sanitize_environment() {
   unset GPU_MAX_HW_QUEUES || true
   unset HSA_OVERRIDE_GFX_VERSION || true
   unset STRATA_DRIVE_TEMP || true
   unset PAL_DISABLE_SDMA || true
 
+  # Core ROCm 10.2 / RX 7800 XT invariants & memory/runtime defaults
   export STRATA_KV_FP8="0"
   export STRATA_HC_Q8="0"
+  export STRATA_HIP_VMM="0"
   export STRATA_HIP_GRAPH="${HIP_GRAPH}"
+  export STRATA_HIPBLASLT_TABLE="${STRATA_HIPBLASLT_TABLE:-on}"
+  export STRATA_HIPBLASLT_WORKSPACE_GROWTH="${STRATA_HIPBLASLT_WORKSPACE_GROWTH:-1}"
+  export HIP_FORCE_DEV_KERNARG="${HIP_FORCE_DEV_KERNARG:-1}"
+  export HSA_NO_SCRATCH_RECLAIM="${HSA_NO_SCRATCH_RECLAIM:-1}"
+  export STRATA_PREFILL_CPU_SHARE="${STRATA_PREFILL_CPU_SHARE:-0}"
+  export STRATA_ARENA_RAM_FALLBACK="${STRATA_ARENA_RAM_FALLBACK:-0}"
+  export STRATA_SSD_KEEPALIVE="${STRATA_SSD_KEEPALIVE:-0}"
+
+  # Verified dKLD=0.0 Wave S/T/U/X/AA gfx1101 prefill & decode speed flags
+  export STRATA_WMMA_SPLITK_HINTS="${STRATA_WMMA_SPLITK_HINTS:-1}"
+  export STRATA_IQ3S_MT1="${STRATA_IQ3S_MT1:-1}"
+  export STRATA_PF_KQ_OCC="${STRATA_PF_KQ_OCC:-1}"
+  export STRATA_DP4A_K_USE_DSY="${STRATA_DP4A_K_USE_DSY:-1}"
+  export STRATA_Q8_WAVE="${STRATA_Q8_WAVE:-1}"
+  export STRATA_ATTN_RDNA3_DPP="${STRATA_ATTN_RDNA3_DPP:-0}"
+  export STRATA_SCORES_DX_NQ16="${STRATA_SCORES_DX_NQ16:-1}"
+  export STRATA_QSA_PATTN_W32="${STRATA_QSA_PATTN_W32:-1}"
+  export STRATA_QSA_DECODE_PERMLANE="${STRATA_QSA_DECODE_PERMLANE:-1}"
+  export STRATA_RDNA3_WMMA_SWIZZLE="${STRATA_RDNA3_WMMA_SWIZZLE:-1}"
+  export STRATA_Q4_BF16_ROUTER="${STRATA_Q4_BF16_ROUTER:-1}"
+  export STRATA_Q4_ELASTIC_MTP="${STRATA_Q4_ELASTIC_MTP:-1}"
+  export STRATA_Q4_HC_WAVE32_FUSE="${STRATA_Q4_HC_WAVE32_FUSE:-1}"
+  export STRATA_Q4_MIXERS_WAVE32="${STRATA_Q4_MIXERS_WAVE32:-1}"
+  export STRATA_Q4_MTP_WAVE32="${STRATA_Q4_MTP_WAVE32:-1}"
+  export STRATA_Q4_PF_I8="${STRATA_Q4_PF_I8:-1}"
+  export STRATA_MIX_PF_ASYNC_PLE="${STRATA_MIX_PF_ASYNC_PLE:-1}"
+  export STRATA_SYSFS_VRAM_ACCOUNTING="${STRATA_SYSFS_VRAM_ACCOUNTING:-1}"
+  export STRATA_EXPERT_CACHE_PER_LAYER="${STRATA_EXPERT_CACHE_PER_LAYER:-1}"
+  export STRATA_GDN_VGPR_VERIFY="${STRATA_GDN_VGPR_VERIFY:-0}"
+
+  # Auto-resolve hipBLASLt tuning table if present and unset
+  if [[ -z "${STRATA_HIPBLASLT_TUNING:-}" && -f "${REPO_ROOT}/terminal/tools/hip/gfx1101-hipblaslt-100500.txt" ]]; then
+    export STRATA_HIPBLASLT_TUNING="${REPO_ROOT}/terminal/tools/hip/gfx1101-hipblaslt-100500.txt"
+  fi
+
   export STRATA_MODELS_DIR="${MODELS_DIR}"
   export STRATA_LAUNCH_MODE="${MODE}"
 }
@@ -461,6 +498,7 @@ detect_dgpu_display_profile() {
     DETECTED_DRM_CARD="none"
     export STRATA_OS_PROFILE="linux_rocm_headless"
     export STRATA_VRAM_CAP_MIB="15872"
+    export STRATA_HIP_SAFE_CAP_MIB="15872"
     return 0
   fi
 
@@ -490,10 +528,12 @@ detect_dgpu_display_profile() {
     DETECTED_CONNECTED_OUTPUTS="${connected_list[*]}"
     export STRATA_OS_PROFILE="linux_rocm_display"
     export STRATA_VRAM_CAP_MIB="15360"
+    export STRATA_HIP_SAFE_CAP_MIB="15360"
   else
     DETECTED_CONNECTED_OUTPUTS="none"
     export STRATA_OS_PROFILE="linux_rocm_headless"
     export STRATA_VRAM_CAP_MIB="15872"
+    export STRATA_HIP_SAFE_CAP_MIB="15872"
   fi
 }
 
@@ -703,9 +743,16 @@ print_dry_run_plan() {
   printf 'ENV HIP_VISIBLE_DEVICES=%s\n' "${HIP_VISIBLE_DEVICES}"
   printf 'ENV STRATA_OS_PROFILE=%s\n' "${STRATA_OS_PROFILE}"
   printf 'ENV STRATA_VRAM_CAP_MIB=%s\n' "${STRATA_VRAM_CAP_MIB}"
+  printf 'ENV STRATA_HIP_SAFE_CAP_MIB=%s\n' "${STRATA_HIP_SAFE_CAP_MIB}"
   printf 'ENV STRATA_KV_FP8=%s\n' "${STRATA_KV_FP8}"
   printf 'ENV STRATA_HC_Q8=%s\n' "${STRATA_HC_Q8}"
+  printf 'ENV STRATA_HIP_VMM=%s\n' "${STRATA_HIP_VMM}"
   printf 'ENV STRATA_HIP_GRAPH=%s\n' "${STRATA_HIP_GRAPH}"
+  printf 'ENV STRATA_HIPBLASLT_TABLE=%s\n' "${STRATA_HIPBLASLT_TABLE}"
+  printf 'ENV STRATA_HIPBLASLT_WORKSPACE_GROWTH=%s\n' "${STRATA_HIPBLASLT_WORKSPACE_GROWTH}"
+  printf 'ENV STRATA_HIPBLASLT_TUNING=%s\n' "${STRATA_HIPBLASLT_TUNING:-<unset>}"
+  printf 'ENV HIP_FORCE_DEV_KERNARG=%s\n' "${HIP_FORCE_DEV_KERNARG}"
+  printf 'ENV HSA_NO_SCRATCH_RECLAIM=%s\n' "${HSA_NO_SCRATCH_RECLAIM}"
   printf 'ENV STRATA_MODELS_DIR=%s\n' "${STRATA_MODELS_DIR}"
   printf 'ENV STRATA_LAUNCH_MODE=%s\n' "${STRATA_LAUNCH_MODE}"
   if [[ "${MODE}" == "desktop" ]]; then

@@ -85,10 +85,12 @@ function lineOf(text, key) {
 const show = v => { const t = JSON.stringify(v); return t === undefined ? 'nothing' : t.length > 40 ? `${t.slice(0, 37)}…` : t; };
 
 /**
- * Non-blocking Windows 11 / RX 7800 XT (gfx1101) HIP environment safety checks.
- * Flags GPU_MAX_HW_QUEUES when set and STRATA_HIP_GRAPH when enabled (=1/true/on/yes).
+ * Non-blocking RX 7800 XT (gfx1101) HIP environment safety checks.
+ * Always flags GPU_MAX_HW_QUEUES on all platforms (degrades 16K prefill / hangs on TheRock #9306).
+ * Only flags STRATA_HIP_GRAPH when enabled (=1/true/on/yes) on Windows (win32 / win11_wddm);
+ * on Linux ROCm 10.2, STRATA_HIP_GRAPH=1 is safe and recommended.
  */
-export function checkRx7800XtWin11Env(env) {
+export function checkRx7800XtWin11Env(env, opts = {}) {
   if (!env || typeof env !== 'object' || Array.isArray(env)) return [];
   const warnings = [];
   const hwQueues = env.GPU_MAX_HW_QUEUES;
@@ -98,11 +100,13 @@ export function checkRx7800XtWin11Env(env) {
       code: 'win11-hip-hw-queues',
       key: 'env',
       params: { name: 'GPU_MAX_HW_QUEUES', value: show(hwQueues) },
-      message: 'GPU_MAX_HW_QUEUES is set; on Windows 11 RX 7800 XT (gfx1101) it should remain unset to avoid HIP queue instability.',
+      message: 'GPU_MAX_HW_QUEUES is set; leave it unset to avoid HIP queue instability, 16K prefill regression, and ROCm queue hangs (TheRock #9306).',
     });
   }
+  const platform = opts?.profile?.platform ?? opts?.platform ?? process.platform;
+  const isWin = platform === 'win32' || opts?.profile?.id === 'win11_wddm' || opts?.profile === 'win11_wddm';
   const hipGraph = env.STRATA_HIP_GRAPH;
-  if (typeof hipGraph === 'string' && TRUTHY_ENV_RE.test(hipGraph.trim())) {
+  if (isWin && typeof hipGraph === 'string' && TRUTHY_ENV_RE.test(hipGraph.trim())) {
     warnings.push({
       level: 'warning',
       code: 'win11-hip-graph',
@@ -163,13 +167,16 @@ function validateRunConfig(text, opts) {
           if (typeof v !== 'string' || name.includes('\0') || v.includes('\0')) add('error', 'env-value', key, { name }, `"env" entry ${name} must be quoted text, for example "1", not ${show(v)}.`);
         }
         if (profile?.platform === 'win32') {
-          for (const w of checkRx7800XtWin11Env(value)) add(w.level, w.code, w.key, w.params, w.message);
+          for (const w of checkRx7800XtWin11Env(value, { profile })) add(w.level, w.code, w.key, w.params, w.message);
         } else if (profile && typeof value.GPU_MAX_HW_QUEUES === 'string') {
-          // Queue overrides are discouraged on both profiles; Linux does allow HIP graphs.
+          // Queue overrides are discouraged on all platforms; Linux ROCm 10.2 allows HIP graphs.
           const queue = { GPU_MAX_HW_QUEUES: value.GPU_MAX_HW_QUEUES };
           for (const v of validateRuntimeEnvForProfile(profile, queue).violations) {
             add('warning', 'rx7800xt-hip-hw-queues', key, { name: v.key, value: show(v.value) }, v.reasonEn);
           }
+        } else if (typeof value.GPU_MAX_HW_QUEUES === 'string' && value.GPU_MAX_HW_QUEUES.trim() !== '') {
+          add('warning', 'rx7800xt-hip-hw-queues', key, { name: 'GPU_MAX_HW_QUEUES', value: show(value.GPU_MAX_HW_QUEUES) },
+              'GPU_MAX_HW_QUEUES is set; leave it unset to avoid 16K prefill regression and ROCm HIP queue hangs (TheRock #9306).');
         }
       }
     } else if (key === 'sampling') {

@@ -17,7 +17,6 @@ import { appendText } from './deliverables';
 import { tidyAnswer } from './answer-text';
 import { isProgressiveActivityUpdate } from './work-log';
 import { validWhileBusy, type WhileBusy } from './while-busy';
-import { applyManualAutoTuneOverrides, computeZeroConfigAutoTune, type OsProfileId } from './zeroConfigAutoTuner.mjs';
 import { saveLastLoadedModel } from './mixServeDesktopBridge.mjs';
 import {
   CONTENT_FS_MAX,
@@ -153,38 +152,6 @@ export function createStreamCoalescer(opts: StreamCoalescerOptions): StreamCoale
 }
 
 /* ----------------------------------------------------- stream frame helpers */
-
-export function buildAutoTunePayload(state: AppState, sessionId: string, body: string): Record<string, unknown> {
-  if (state.remoteModel) return {};
-  const cur = state.sessions.find(s => s.id === sessionId);
-  const osProfile: OsProfileId = state.hardware?.host?.platform === 'win32'
-    ? 'windows_11_wddm'
-    : 'ubuntu_2404_display';
-  const native = nativeState();
-  const active = native?.instances?.find(i => i.id === native.defaultId && i.status === 'ready');
-  const tuned = applyManualAutoTuneOverrides(
-    computeZeroConfigAutoTune({
-      promptText: body,
-      usedTokens: sessionContextUsed(cur),
-      currentCtx: active?.metrics?.engine?.max_context ?? active?.context,
-      promptTokens: Math.ceil(body.length / 4),
-      osProfile,
-    }),
-    cur?.preferences?.rx7800xtOverrides ?? null,
-  );
-  return {
-    rx7800xtAutoTune: {
-      // Do not turn an automatic preview into a new sampling default.
-      ...(Number.isFinite(cur?.preferences?.rx7800xtOverrides?.temperature)
-        ? { temperature: tuned.temperature } : {}),
-      n_ctx: tuned.nCtx,
-      n_batch: tuned.nBatch,
-      n_ubatch: tuned.nUbatch,
-      draft_n: tuned.draftN,
-      os_profile: tuned.osProfile,
-    },
-  };
-}
 
 export function applyActivityUpdate(m: ChatMessage, text: string): ChatMessage {
   const existing = m.activity;

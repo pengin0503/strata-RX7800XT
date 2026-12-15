@@ -23,6 +23,9 @@ const GPU_COUNTER_RE = /^G\s+(luid_0x[0-9a-f]+_0x[0-9a-f]+)\s+(\d+(?:\.\d+)?)\s+
 /** Stock RX 7800 XT (gfx1101) Windows 11 safe HIP VRAM allocation cap (14848 MiB = 14.5 GiB). */
 export const RX_7800_XT_SAFE_HIP_CAP_MIB = 14848;
 export const RX_7800_XT_SAFE_HIP_CAP_GB = RX_7800_XT_SAFE_HIP_CAP_MIB / 1024;
+/** Ubuntu Linux ROCm RX 7800 XT (gfx1101) safe HIP VRAM caps (15360 MiB display, 15872 MiB headless). */
+export const RX_7800_XT_LINUX_DISPLAY_SAFE_HIP_CAP_MIB = 15360;
+export const RX_7800_XT_LINUX_HEADLESS_SAFE_HIP_CAP_MIB = 15872;
 
 export const DX_ADAPTERS_SCRIPT = utf8Script(
   "Get-ChildItem HKLM:\\SOFTWARE\\Microsoft\\DirectX | ForEach-Object { $p = Get-ItemProperty $_.PSPath; " +
@@ -37,11 +40,44 @@ export function isRx7800Xt(nameOrDevice) {
 }
 
 /**
- * Compute VRAM headroom relative to the RX 7800 XT (gfx1101) 14848 MiB safe HIP cap.
+ * Resolve the RX 7800 XT (gfx1101) safe HIP VRAM cap in MiB.
+ * Preserves the 14848 MiB Windows 11 default when platform is omitted or 'win32',
+ * and returns 15872 MiB (headless) or 15360 MiB (display) when platform === 'linux'.
+ */
+export function rx7800xtSafeHipCapMib({ platform, displayAttachedOnDgpu, env } = {}) {
+  if (String(platform ?? '').trim().toLowerCase() !== 'linux') {
+    return RX_7800_XT_SAFE_HIP_CAP_MIB;
+  }
+  if (typeof displayAttachedOnDgpu === 'boolean') {
+    return displayAttachedOnDgpu
+      ? RX_7800_XT_LINUX_DISPLAY_SAFE_HIP_CAP_MIB
+      : RX_7800_XT_LINUX_HEADLESS_SAFE_HIP_CAP_MIB;
+  }
+  const safeEnv = env && typeof env === 'object' ? env : {};
+  const dgpuDisplay = String(safeEnv.STRATA_DGPU_DISPLAY ?? '').trim().toLowerCase();
+  if (dgpuDisplay === '1' || dgpuDisplay === 'true' || dgpuDisplay === 'yes' || dgpuDisplay === 'on') {
+    return RX_7800_XT_LINUX_DISPLAY_SAFE_HIP_CAP_MIB;
+  }
+  if (dgpuDisplay === '0' || dgpuDisplay === 'false' || dgpuDisplay === 'no' || dgpuDisplay === 'off') {
+    return RX_7800_XT_LINUX_HEADLESS_SAFE_HIP_CAP_MIB;
+  }
+  const hasDisplay = Boolean(
+    (safeEnv.DISPLAY !== undefined && safeEnv.DISPLAY !== null && String(safeEnv.DISPLAY).trim() !== '') ||
+    (safeEnv.WAYLAND_DISPLAY !== undefined && safeEnv.WAYLAND_DISPLAY !== null && String(safeEnv.WAYLAND_DISPLAY).trim() !== ''),
+  );
+  return hasDisplay
+    ? RX_7800_XT_LINUX_DISPLAY_SAFE_HIP_CAP_MIB
+    : RX_7800_XT_LINUX_HEADLESS_SAFE_HIP_CAP_MIB;
+}
+
+/**
+ * Compute VRAM headroom relative to the RX 7800 XT (gfx1101) safe HIP cap.
+ * Defaults to 14848 MiB for Windows callers; when platform === 'linux', uses 15872 MiB (headless) / 15360 MiB (display).
  * Returns null-valued usage fields when vramUsedGb is unavailable instead of inventing 0.
  */
-export function safeHipCapHeadroom(vramUsedGb, { capMib = RX_7800_XT_SAFE_HIP_CAP_MIB } = {}) {
-  const safeCapMib = typeof capMib === 'number' && Number.isFinite(capMib) && capMib >= 0 ? capMib : RX_7800_XT_SAFE_HIP_CAP_MIB;
+export function safeHipCapHeadroom(vramUsedGb, { capMib, platform, displayAttachedOnDgpu, env } = {}) {
+  const defaultCapMib = rx7800xtSafeHipCapMib({ platform, displayAttachedOnDgpu, env });
+  const safeCapMib = typeof capMib === 'number' && Number.isFinite(capMib) && capMib >= 0 ? capMib : defaultCapMib;
   const capGb = Math.round((safeCapMib / 1024) * 100) / 100;
   if (typeof vramUsedGb !== 'number' || !Number.isFinite(vramUsedGb) || vramUsedGb < 0) {
     return { capMib: safeCapMib, capGb, usedMib: null, headroomMib: null, headroomGb: null, utilizationPct: null, overCap: false };
@@ -58,6 +94,8 @@ export function safeHipCapHeadroom(vramUsedGb, { capMib = RX_7800_XT_SAFE_HIP_CA
     overCap: usedMib > safeCapMib,
   };
 }
+
+export const rx7800xtHeadroom = safeHipCapHeadroom;
 
 /** luid_0x<high>_0x<low> in the spelling of the performance counters, from the registry's 64-bit number. */
 export function luidName(value) {

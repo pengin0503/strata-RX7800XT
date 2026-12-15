@@ -1,11 +1,19 @@
 /** Bounded metadata/tensor-directory reader. Tensor weights are never read into memory. */
 import { closeSync, fstatSync, openSync, readSync } from 'node:fs';
-const MAX_HEADER = 96 * 1024 ** 2, MAX_COUNT = 2_000_000;
+const MAX_HEADER = 256 * 1024 ** 2, MAX_COUNT = 2_000_000;
 const MAX_SAFE_BIGINT = BigInt(Number.MAX_SAFE_INTEGER);
 const MIN_SAFE_BIGINT = BigInt(Number.MIN_SAFE_INTEGER);
 const widths = Object.assign(Object.create(null), { 0:1, 1:1, 2:2, 3:2, 4:4, 5:4, 6:4, 7:1, 10:8, 11:8, 12:8 });
-// ggml block width / bytes. See gguf-py/gguf/constants.py, GGML_QUANT_SIZES.
-const tensorSizes = Object.assign(Object.create(null), {0:[1,4],1:[1,2],2:[32,18],3:[32,20],6:[32,22],7:[32,24],8:[32,34],9:[32,36],10:[256,84],11:[256,110],12:[256,144],13:[256,176],14:[256,210],15:[256,292],16:[256,66],17:[256,74],18:[256,98],19:[256,50],20:[32,18],21:[256,110],22:[256,82],23:[256,136],24:[1,1],25:[1,2],26:[1,4],27:[1,8],28:[1,8],29:[256,56],30:[1,2],34:[256,54],35:[256,66],39:[32,17],40:[64,36],41:[128,18],42:[64,18]});
+// ggml block width / bytes. See gguf-py/gguf/constants.py, GGML_QUANT_SIZES and terminal/tools/gguf_reader.py.
+const tensorSizes = Object.assign(Object.create(null), {
+  0:[1,4], 1:[1,2], 2:[32,18], 3:[32,20], 6:[32,22], 7:[32,24], 8:[32,34], 9:[32,36],
+  10:[256,84], 11:[256,110], 12:[256,144], 13:[256,176], 14:[256,210], 15:[256,292],
+  16:[256,66], 17:[256,74], 18:[256,98], 19:[256,50], 20:[32,18], 21:[256,110],
+  22:[256,82], 23:[256,136], 24:[1,1], 25:[1,2], 26:[1,4], 27:[1,8], 28:[1,8],
+  29:[256,56], 30:[1,2], 31:[32,18], 32:[32,18], 33:[32,18], 34:[256,54], 35:[256,66],
+  36:[32,18], 37:[32,18], 38:[32,18], 39:[32,17], 40:[64,36], 41:[128,18], 42:[64,18], 43:[1,1],
+  143:[128,28], 144:[128,34], 145:[128,26], 146:[128,30], 147:[128,42], 148:[128,50], 149:[128,58],
+});
 export function readGGUF(file) {
  const fd=openSync(file,'r');
  try {
@@ -24,7 +32,7 @@ export function readGGUF(file) {
    if(type===0||type===7)return b.readUInt8();if(type===1)return b.readInt8();if(type===2)return b.readUInt16LE();if(type===3)return b.readInt16LE();if(type===4)return b.readUInt32LE();if(type===5)return b.readInt32LE();if(type===6)return b.readFloatLE();if(type===10){const n=b.readBigUInt64LE();if(n>MAX_SAFE_BIGINT)throw new Error('GGUF integer is too large.');return Number(n);}if(type===11){const n=b.readBigInt64LE();if(n>MAX_SAFE_BIGINT||n<MIN_SAFE_BIGINT)throw new Error('GGUF integer is too large.');return Number(n);}return b.readDoubleLE();
   }
   if(bytes(4).toString()!=='GGUF')throw new Error('This is not a GGUF model file.');
-  const version=u32();if(![2,3].includes(version))throw new Error('This GGUF version or byte order is not supported.');
+  const version=u32();if(version<2||version>16)throw new Error('This GGUF version or byte order is not supported.');
   const tensorCount=u64(),count=u64();if(tensorCount>MAX_COUNT||count>100_000)throw new Error('GGUF metadata contains too many entries.');
   const metadata=Object.create(null),keys=new Set();
   for(let i=0;i<count;i++){
@@ -33,14 +41,25 @@ export function readGGUF(file) {
    const item=value(u32(),keep);if(keep)metadata[key]=key==='tokenizer.chat_template'?!!item:item;
   }
   const alignment=metadata['general.alignment']??32;if(!Number.isInteger(alignment)||alignment<1||alignment>4096||(alignment&(alignment-1)))throw new Error('GGUF tensor alignment is invalid.');
-  let tensorEnd=0n,parameters=0n;const names=new Set();
+  let tensorEnd=0n,parameters=0n;const names=new Set(),unknownTypes=new Set();
   for(let i=0;i<tensorCount;i++){
    const name=string(true,1024);if(names.has(name))throw new Error('GGUF contains duplicate tensor names.');names.add(name);
    const dims=u32();if(dims<1||dims>4)throw new Error('GGUF tensor dimensions are invalid.');let elements=1n;for(let d=0;d<dims;d++){const size=u64();if(size<1)throw new Error('GGUF tensor dimensions are invalid.');elements*=BigInt(size);if(elements>MAX_SAFE_BIGINT)throw new Error('GGUF tensor dimensions are invalid.');}
-   const type=u32(),offset=u64(),block=Object.hasOwn(tensorSizes,type)?tensorSizes[type]:null;if(!block)throw new Error('This GGUF tensor format is not supported by the importer yet.');const blockElems=BigInt(block[0]),blockBytes=BigInt(block[1]);if(offset%alignment||elements%blockElems!==0n)throw new Error('GGUF tensor layout is invalid.');const end=BigInt(offset)+(elements/blockElems)*blockBytes;if(end>tensorEnd)tensorEnd=end;parameters+=elements;if(parameters>MAX_SAFE_BIGINT)throw new Error('GGUF tensor dimensions are invalid.');
+   const type=u32(),offset=u64(),block=Object.hasOwn(tensorSizes,type)?tensorSizes[type]:null;
+   if(block){
+    const blockElems=BigInt(block[0]),blockBytes=BigInt(block[1]);
+    if(offset%alignment||elements%blockElems!==0n)throw new Error('GGUF tensor layout is invalid.');
+    const end=BigInt(offset)+(elements/blockElems)*blockBytes;
+    if(end>tensorEnd)tensorEnd=end;
+   }else{
+    unknownTypes.add(type);
+    const start=BigInt(offset);
+    if(start>tensorEnd)tensorEnd=start;
+   }
+   parameters+=elements;if(parameters>MAX_SAFE_BIGINT)throw new Error('GGUF tensor dimensions are invalid.');
   }
   const dataOffset=BigInt(Math.ceil(p/alignment)*alignment);
   if(tensorEnd+dataOffset>BigInt(stat.size))throw new Error('The GGUF file is incomplete. Download all of its weights before adding it.');
-  return {metadata,version,tensorCount,parameters:Number(parameters),size:stat.size,mtimeMs:stat.mtimeMs,ctimeMs:stat.ctimeMs};
+  return {metadata,version,tensorCount,parameters:Number(parameters),size:stat.size,mtimeMs:stat.mtimeMs,ctimeMs:stat.ctimeMs,unknownTypes:[...unknownTypes]};
  } finally {try{closeSync(fd);}catch{/* never mask original error */}}
 }

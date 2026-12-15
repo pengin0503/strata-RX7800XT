@@ -399,6 +399,8 @@ def with_component_engine(cfg: dict) -> dict:
     """A run config that names "component:strata-engine" gets the engine package for this PC: the path in `exe`, and
     the package's own folder first on the library path (the GPU runtime libraries ship beside the binary)."""
     if not engine_component.is_reference(cfg.get("exe")):
+        if cfg.get("backend") == "hip" and cfg.get("exe"):
+            cfg = hipblaslt_tuning.apply(dict(cfg), Path(cfg["exe"]).parent, say=lambda line: print(line, flush=True))
         return cfg
     cfg = dict(cfg)
     cfg["exe"] = _component_exe(cfg["exe"], cfg)

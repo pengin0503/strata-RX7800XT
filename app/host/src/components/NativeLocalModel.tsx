@@ -14,27 +14,23 @@ import { ownFilesVision } from '../lib/own-files-vision';
 import { cleanDisplayName, customTarget, suggestedDisplayName } from '../lib/custom-models';
 
 /** `custom`: the files are not a build Strata publishes (a fine-tune, a merge, another maker's quantization) but have the layout of a model its engines run: they are used in place under a name the person chooses. */
-interface Preview { path: string; preview: { model_dir?: string; file_kind?: 'gguf' | 'strata'; plain_issues?: string[]; already_set_up?: { data_dir?: string | null; pack?: string | null } | null; file_count: number; total_bytes: number; file_set_status: string; issues: string[]; messages?: string[]; projectors?: { name: string; status: string; pinned: boolean; plain: string }[]; reads_pictures?: boolean; candidate_selection: { family: string; model: string; custom?: boolean; launch_only?: boolean; suggested_label?: string; family_title?: string; base_family?: string; base_model?: string } | null } }
+interface Preview { path: string; preview: { model_dir?: string; file_kind?: 'gguf' | 'strata' | 'mix'; plain_issues?: string[]; already_set_up?: { data_dir?: string | null; pack?: string | null } | null; file_count: number; total_bytes: number; file_set_status: string; issues: string[]; messages?: string[]; projectors?: { name: string; status: string; pinned: boolean; plain: string }[]; reads_pictures?: boolean; candidate_selection: { family: string; model: string; custom?: boolean; launch_only?: boolean; suggested_label?: string; family_title?: string; base_family?: string; base_model?: string } | null } }
 
-/** The model families Strata's own engines run, in the words of the unsupported-variant message. */
-export const SUPPORTED_FAMILIES_TEXT = 'Strata runs Qwen3.8-Flash-Next, Qwen3.6-35B-A3B, HY-4 Flash and Inkling-2-Mini, and compatible fine-tunes and quantizations of them. Download one from Models, or choose its .strata or .gguf files.';
+/** Supported local model file formats and families for Strata's local loader. */
+export const SUPPORTED_FAMILIES_TEXT = 'Choose a complete local .gguf, .strata, or .mix model file (or a folder containing one complete model, such as Qwen3.8-Flash-Next, Qwen3.6-35B-A3B, HY-4 Flash, Inkling-2-Mini, or other local GGUF/Strata/Mix builds).';
 
 /** The words for why a folder of model files cannot be used: a sentence and what to do, the checker's own codes under Details. */
 export function problem(issues: string[]): { message: string; next: string } {
     const safeIssues = Array.isArray(issues) ? issues : [];
     const has = (re: RegExp) => safeIssues.some(i => re.test(i));
     if (has(/multiple_model_groups/))
-        return { message: 'This folder holds more than one model.', next: 'Type the full path of the .gguf file of the one you want, or choose the folder of that model.' };
+        return { message: 'This folder holds more than one model.', next: 'Type the full path of the .gguf, .strata, or .mix file of the one you want, or choose a folder containing only that model.' };
     if (has(/incomplete_or_invalid_shard_set/))
-        return { message: 'Some parts of this model are missing.', next: 'Put every part of one model (all the -0000N-of-0000M files) in one folder, then check again.' };
-    if (has(/unsupported_architecture|unsupported_or_missing_architecture/))
-        return { message: 'This model type isn’t supported by the Strata engine.', next: 'Add it as a Custom model API instead: start it with llama-server, then open Settings > Models > Add model provider > Custom model API.' };
-    if (has(/unrecognized_or_unsupported_model_variant|expert_quantization|tokenizer/))
-        return { message: 'Strata can’t run these files yet.', next: SUPPORTED_FAMILIES_TEXT };
-    return { message: 'These files could not be checked.', next: 'Check that the folder holds complete .strata or .gguf files, then try again. The file named under Details says what is wrong with it.' };
+        return { message: 'Some parts of this model are missing.', next: 'Put every part of one model (all the -0000N-of-0000M shard files) in one folder, then check again.' };
+    return { message: 'These files could not be checked.', next: 'Check that the path points to a readable, complete .gguf, .strata, or .mix file (or a folder with one complete model), then try again. The file named under Details says what is wrong with it.' };
 }
 
-/** "Use local model files": choose the folder of a model you already have, or one .strata or .gguf file, Strata checks it, and prepares and loads it without copying
+/** "Use local model files": choose the folder of a model you already have, or one .gguf, .strata, or .mix file, Strata checks it, and prepares and loads it without copying
  *  or downloading the model files. The same page layout and cards as the optimized models page. */
 export function NativeLocalModel({ onBack }: { onBack: () => void }) {
     const native = useNative(), ime = useImeKeys();
@@ -50,9 +46,9 @@ export function NativeLocalModel({ onBack }: { onBack: () => void }) {
     const [label, setLabel] = useState('');
     const selection = checked?.preview?.candidate_selection;
     const isCustom = selection?.custom === true;
-    const usable = !!checked?.preview && checked.preview.file_set_status === 'plausible' && !!selection;
-    /* Hy4-Flash GGUF files (NVIDIA builds): the checker accepts them but this release starts them from the terminal only (`strata launch`, the line is in the checker's messages), so there is no Prepare and load here. */
-    const launchOnly = selection?.launch_only === true;
+    const previewIssues = Array.isArray(checked?.preview?.issues) ? checked.preview.issues : [];
+    const hasStructuralFileError = previewIssues.some(i => /multiple_model_groups|incomplete_or_invalid_shard_set/.test(i));
+    const usable = !!checked?.preview && !!selection && !hasStructuralFileError;
     const version = selection ? nativeCatalogModels(native?.catalog?.families ?? []).flatMap(f => f.sizes).find(s => s.sourceFamily === selection.family && s.model === selection.model) : undefined;
     const family = selection ? nativeCatalogModels(native?.catalog?.families ?? []).find(f => f.sizes.some(s => s.sourceFamily === selection.family && s.model === selection.model)) : undefined;
     async function check(path: string) {
@@ -85,14 +81,14 @@ export function NativeLocalModel({ onBack }: { onBack: () => void }) {
      * folder, so the prepared data is not made a second time. A folder the installer would not accept as a data folder is not passed. */
     const ownDataFolder = (() => { const d = checked?.preview?.already_set_up?.pack ? checked.preview.already_set_up.data_dir : null; return d && /strata/i.test(d.split(/[\\/]/).filter(Boolean).pop() ?? '') ? d : null; })();
     async function prepare() {
-        if (!usable || !selection || !checked || launchOnly)
+        if (!usable || !selection || !checked)
             return;
         setPending(true);
         setError('');
         try {
             const isInkling = selection.family === 'inkling-2-mini';
             // A custom build is used from the very file that was picked (the folder can hold the official files too); it is saved under the name the person chose, never over the official build of the same size.
-            const localTarget = isCustom ? customTarget(checked.path, checked.preview.model_dir, true) : isInkling && /\.(gguf|strata)$/i.test(checked.path) ? checked.path : (checked.preview.model_dir ?? checked.path);
+            const localTarget = isCustom ? customTarget(checked.path, checked.preview.model_dir, true) : (isInkling || /\.mix$/i.test(checked.path)) && /\.(gguf|strata|mix)$/i.test(checked.path) ? checked.path : (checked.preview.model_dir ?? checked.path);
             const customName = isCustom ? cleanDisplayName(label) : '';
             if (isCustom && !customName)
                 throw new Error('Give this model a name.');
@@ -118,9 +114,9 @@ export function NativeLocalModel({ onBack }: { onBack: () => void }) {
     return <Screen plainHeader title={tr("Models")} actions={<Btn onClick={onBack}>{tr("Back")}</Btn>}>
   <div className="native-model-layout">
    <div className="stack stack--lg">
-    <section className="st-card native-choice"><h2 className="h3">{tr("Use local model files (.strata or .gguf)…")}</h2>
-     <p className="small muted">{tr("Already have a supported model on this computer, such as a compatible fine-tune or quantization? Choose the folder that holds its files, or one of its .strata or .gguf files. Strata checks them, prepares the model and loads it. Nothing is copied or downloaded, and your files are never changed.")}</p>
-     <label className="input-field"><span>{tr("Folder with the model files, or one .strata or .gguf file")}</span><input className="st-input" value={typed} placeholder={tr("Full path to the folder or the file")} spellCheck={false} onChange={e => setTyped(e.target.value)} {...ime.events} onKeyDown={e => {
+    <section className="st-card native-choice"><h2 className="h3">{tr("Use local model files (.gguf, .strata, or .mix)…")}</h2>
+     <p className="small muted">{tr("Already have a local model on this computer, such as a fine-tune, merge, or quantization? Choose the folder that holds its files, or one of its .gguf, .strata, or .mix files. Strata checks them, prepares the model and loads it. Nothing is copied or downloaded, and your files are never changed.")}</p>
+     <label className="input-field"><span>{tr("Folder with the model files, or one .gguf, .strata, or .mix file")}</span><input className="st-input" value={typed} placeholder={tr("Full path to the folder or the file")} spellCheck={false} onChange={e => setTyped(e.target.value)} {...ime.events} onKeyDown={e => {
          if (ime.owns(e) || e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229 || e.keyCode === 229 || e.key === 'Process') {
              if (e.key === 'Enter' || e.key === 'Escape') {
                  e.preventDefault();
@@ -143,14 +139,14 @@ export function NativeLocalModel({ onBack }: { onBack: () => void }) {
               }
               return;
           }
-          if (e.key === 'Enter' && !launchOnly && !pending && !active && cleanDisplayName(label)) {
+          if (e.key === 'Enter' && !pending && !active && cleanDisplayName(label)) {
               e.preventDefault();
               void prepare();
           }
       }}/><small className="muted">{tr("This is how the model is listed in Strata. Your files stay where they are.")}</small></label> : null)}
       <p className="small muted">{tr("{0} files · {1}", [fileCount, sizeGb(totalBytes / 1024 ** 3)])}</p>
       {tr(checked.preview?.messages?.map(m => <p className="small muted" key={m}>{tr(m)}</p>))}
-      {tr(launchOnly ? null : <div className="native-model-actions"><Btn variant="primary" icon="models" disabled={pending || !!active || (isCustom && !cleanDisplayName(label))} onClick={() => void prepare()}>{tr(pending ? 'Checking…' : 'Prepare and load')}</Btn></div>)}
+      <div className="native-model-actions"><Btn variant="primary" icon="models" disabled={pending || !!active || (isCustom && !cleanDisplayName(label))} onClick={() => void prepare()}>{tr(pending ? 'Checking…' : 'Prepare and load')}</Btn></div>
      </> : <>
       <h2 className="h3">{tr(found!.message)}</h2>
       <p className="small muted">{tr(found!.next)}</p>

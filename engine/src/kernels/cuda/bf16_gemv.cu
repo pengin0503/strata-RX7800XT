@@ -64,6 +64,50 @@ __global__ void __launch_bounds__(THREADS, 4) bf16_gemv_naive_kernel(const uint1
     y[o] = acc;
 }
 
+#if defined(__HIPCC__)
+bool hip_bf16_short_w32_enabled() {
+    const char* v = std::getenv("STRATA_HIP_BF16_SHORT_W32");
+    return v && v[0] == '1' && v[1] == '\0';
+}
+
+/// Opt-in Wave32 1-warp-per-row zero-LDS kernel for short BF16 rows (64 < n_in <= 512, even n_in).
+/// Ported from ggml-org/llama.cpp PR #34392 (commit 1f073164): 8 rows/block (256 threads),
+/// uint32_t (2x BF16) vectorized loads, exact FP32 accumulation, pure Wave32 __shfl_xor_sync reduction.
+template <int NW>
+__global__ void __launch_bounds__(THREADS, 4) bf16_gemv_short_w32_kernel(
+        const uint16_t* __restrict__ x, const uint16_t* __restrict__ w,
+        float* __restrict__ y, long long n_in, long long n_out) {
+    constexpr int kWarpSize = 32;
+    constexpr int rows_per_block = THREADS / kWarpSize;  // 8
+    const int lane = threadIdx.x & (kWarpSize - 1);
+    const int warp_id = threadIdx.x >> 5;
+    const long long row = static_cast<long long>(blockIdx.x) * rows_per_block + warp_id;
+    if (row >= n_out) return;
+
+    const long long n_in2 = n_in >> 1;
+    const uint32_t* x2 = reinterpret_cast<const uint32_t*>(x);
+    const uint32_t* r2 = reinterpret_cast<const uint32_t*>(w + row * n_in);
+
+    float acc = 0.0f;
+#pragma unroll
+    for (int k = 0; k < NW; ++k) {
+        const long long col2 = static_cast<long long>(k) * kWarpSize + lane;
+        if (col2 < n_in2) {
+            const uint32_t xv = x2[col2];
+            const uint32_t wv = r2[col2];
+            acc += __uint_as_float(xv << 16) * __uint_as_float(wv << 16);
+            acc += __uint_as_float(xv & 0xFFFF0000u) * __uint_as_float(wv & 0xFFFF0000u);
+        }
+    }
+
+#pragma unroll
+    for (int off = kWarpSize >> 1; off > 0; off >>= 1) {
+        acc += __shfl_xor_sync(0xFFFFFFFFu, acc, off);
+    }
+    if (lane == 0) y[row] = acc;
+}
+#endif
+
 /// One WARP per output row, lanes striding the reduction axis.
 __global__ void __launch_bounds__(THREADS, 4) bf16_gemv_warp_kernel(const uint16_t* __restrict__ x, const uint16_t* __restrict__ w,
                                       float* __restrict__ y, long long n_in, long long n_out) {
@@ -206,11 +250,43 @@ inline void finish(void* stream, const char* what) {
 #endif
 }
 
+#if defined(__HIPCC__)
+void launch_bf16_gemv_short_w32(const uint16_t* x, const uint16_t* w, float* y,
+                                int64_t n_in, int64_t n_out, void* stream) {
+    constexpr int kWarpSize = 32;
+    constexpr int rows_per_block = THREADS / kWarpSize;  // 8
+    const unsigned grid = static_cast<unsigned>((n_out + rows_per_block - 1) / rows_per_block);
+    const cudaStream_t s = static_cast<cudaStream_t>(stream);
+    const int nw = static_cast<int>((n_in + 63) / 64);  // 2..8 for 64 < n_in <= 512
+    switch (nw) {
+    case 2: bf16_gemv_short_w32_kernel<2><<<grid, THREADS, 0, s>>>(x, w, y, n_in, n_out); break;
+    case 3: bf16_gemv_short_w32_kernel<3><<<grid, THREADS, 0, s>>>(x, w, y, n_in, n_out); break;
+    case 4: bf16_gemv_short_w32_kernel<4><<<grid, THREADS, 0, s>>>(x, w, y, n_in, n_out); break;
+    case 5: bf16_gemv_short_w32_kernel<5><<<grid, THREADS, 0, s>>>(x, w, y, n_in, n_out); break;
+    case 6: bf16_gemv_short_w32_kernel<6><<<grid, THREADS, 0, s>>>(x, w, y, n_in, n_out); break;
+    case 7: bf16_gemv_short_w32_kernel<7><<<grid, THREADS, 0, s>>>(x, w, y, n_in, n_out); break;
+    case 8: bf16_gemv_short_w32_kernel<8><<<grid, THREADS, 0, s>>>(x, w, y, n_in, n_out); break;
+    default:
+        bf16_gemv_warp_kernel<<<grid, THREADS, 0, s>>>(x, w, y, n_in, n_out);
+        finish(stream, "bf16_gemv(warp)");
+        return;
+    }
+    finish(stream, "bf16_gemv(short_w32)");
+}
+#endif
+
 }  // namespace
 
 void bf16_gemv(const uint16_t* x, const uint16_t* w, float* y, int64_t n_in, int64_t n_out, void* stream) {
     if (n_in <= 0 || n_out <= 0) return;
 #if defined(__HIP_PLATFORM_AMD__)
+#if defined(__HIPCC__)
+    if (hip_bf16_short_w32_enabled() && n_in > 64 && n_in <= 512 && (n_in & 1) == 0 &&
+        ((reinterpret_cast<uintptr_t>(x) & 3u) == 0u) && ((reinterpret_cast<uintptr_t>(w) & 3u) == 0u)) {
+        launch_bf16_gemv_short_w32(x, w, y, n_in, n_out, stream);
+        return;
+    }
+#endif
     const int warps = THREADS / 32;
     const unsigned grid = (unsigned) ((n_out + warps - 1) / warps);
     bf16_gemv_warp_kernel<<<grid, THREADS, 0, (cudaStream_t) stream>>>(x, w, y, n_in, n_out);
@@ -244,6 +320,13 @@ void bf16_gemv_split(const uint16_t* x, const uint16_t* w, float* y, int64_t n_i
                      int threads_per_row, void* stream) {
     if (n_in <= 0 || n_out <= 0) return;
     if (threads_per_row == 32) {
+#if defined(__HIPCC__) && defined(__HIP_PLATFORM_AMD__)
+        if (hip_bf16_short_w32_enabled() && n_in > 64 && n_in <= 512 && (n_in & 1) == 0 &&
+            ((reinterpret_cast<uintptr_t>(x) & 3u) == 0u) && ((reinterpret_cast<uintptr_t>(w) & 3u) == 0u)) {
+            launch_bf16_gemv_short_w32(x, w, y, n_in, n_out, stream);
+            return;
+        }
+#endif
         const int warps = THREADS / 32;
         const unsigned grid = (unsigned) ((n_out + warps - 1) / warps);
         bf16_gemv_warp_kernel<<<grid, THREADS, 0, (cudaStream_t) stream>>>(x, w, y, n_in, n_out);

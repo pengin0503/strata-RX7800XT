@@ -225,8 +225,8 @@ def tensor_types(path: Path, *, shapes: dict[str, tuple[int, ...]] | None = None
             if reader.take(4) != b"GGUF":
                 raise ProfileError("file does not begin with a GGUF header", 5)
             version, tensors, keys = reader.u32(), reader.u64(), reader.u64()
-            if version != 3:
-                raise ProfileError("Strata metadata preflight requires GGUF v3", 5)
+            if version not in (2, 3):
+                raise ProfileError("Strata metadata preflight requires GGUF v2 or v3", 5)
             if not 0 <= tensors <= MAX_TENSORS or keys > MAX_METADATA_KEYS:
                 raise ProfileError("GGUF tensor or metadata count exceeds the inspection limit", 5)
             for _ in range(keys):
@@ -306,8 +306,8 @@ def inspect_metadata(path: Path) -> dict:
             if reader.take(4) != b"GGUF":
                 raise ProfileError("file does not begin with a GGUF header", 5)
             version, tensors, keys = reader.u32(), reader.u64(), reader.u64()
-            if version != 3:
-                raise ProfileError("Strata metadata preflight requires GGUF v3", 5)
+            if version not in (2, 3):
+                raise ProfileError("Strata metadata preflight requires GGUF v2 or v3", 5)
             # tensors == 0 is a real file: a split set made with llama.cpp's gguf-split (Unsloth's) keeps only the metadata in its first shard
             if not 0 <= tensors <= MAX_TENSORS or keys > MAX_METADATA_KEYS:
                 raise ProfileError("GGUF tensor or metadata count exceeds the inspection limit", 5)
@@ -336,6 +336,7 @@ def inspect_metadata(path: Path) -> dict:
             expert_types: dict[str, int] = {}
             required_payload_bytes = 0
             extents: list[tuple[int, int]] = []
+            has_unknown_geometry = False
             for _ in range(tensors):
                 name = reader.string(capture=True)
                 if not name or len(name) > 256:
@@ -352,13 +353,17 @@ def inspect_metadata(path: Path) -> dict:
                 type_id, offset = reader.u32(), reader.u64()
                 type_name = GGML_TYPES.get(type_id)
                 geometry = BLOCK_GEOMETRY.get(type_name) if type_name else None
-                if geometry is None or elements % geometry[0]:
-                    raise ProfileError("GGUF tensor has an unsupported encoding or shape", 5)
                 if offset % alignment:
                     raise ProfileError("GGUF tensor offset is not aligned", 5)
-                needed = offset + elements // geometry[0] * geometry[1]
-                required_payload_bytes = max(required_payload_bytes, needed)
-                extents.append((offset, needed))
+                if geometry is None:
+                    type_name = f"TYPE_{type_id}"
+                    has_unknown_geometry = True
+                else:
+                    if elements % geometry[0]:
+                        raise ProfileError("GGUF tensor has an unsupported encoding or shape", 5)
+                    needed = offset + elements // geometry[0] * geometry[1]
+                    required_payload_bytes = max(required_payload_bytes, needed)
+                    extents.append((offset, needed))
                 tensor_types[type_name] = tensor_types.get(type_name, 0) + 1
                 if "_exps" in name or ".experts." in name:
                     expert_types[type_name] = expert_types.get(type_name, 0) + 1
@@ -368,7 +373,7 @@ def inspect_metadata(path: Path) -> dict:
                 raise ProfileError("GGUF tensor byte ranges overlap", 5)
             if tensors and data_start + required_payload_bytes > details.st_size:
                 raise ProfileError("GGUF tensor payload is shorter than its directory requires", 5)
-            if tensors == 1 and details.st_size - (data_start + required_payload_bytes) >= 64:
+            if tensors == 1 and not has_unknown_geometry and details.st_size - (data_start + required_payload_bytes) >= 64:
                 raise ProfileError("single-tensor GGUF shard has unexplained trailing bytes", 5)
             return {"architecture": found.get("general.architecture"),
                     "projector_type": found.get("clip.projector_type"),

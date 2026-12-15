@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Safe Linux launcher for Strata Tauri Native Desktop App on Ubuntu 24.04.5 LTS + ROCm 10.2 + Wayland/X11.
-# Applies WebKitGTK DMABUF fallback only when unset so explicit user env overrides always win.
+# Automatically enables verified RX 7800 XT (gfx1101, ROCm 10.2) prefill & decode optimizations
+# and applies WebKitGTK DMABUF fallback only when unset so explicit user env overrides always win.
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -8,15 +9,28 @@ RELEASE_DIR="${REPO_ROOT}/app/desktop/src-tauri/target/release"
 APP_BIN="${STRATA_DESKTOP_BIN:-}"
 DRY_RUN=0
 BROWSER_MODE=0
+HIP_GRAPH="${STRATA_HIP_GRAPH:-1}"
 PASS_ARGS=()
 
 for arg in "$@"; do
-  if [[ "${arg}" == "--dry-run" ]]; then
-    DRY_RUN=1
-  else
-    [[ "${arg}" == "--browser" ]] && BROWSER_MODE=1
-    PASS_ARGS+=("${arg}")
-  fi
+  case "${arg}" in
+    --dry-run)
+      DRY_RUN=1
+      ;;
+    --hip-graph)
+      HIP_GRAPH=1
+      ;;
+    --no-hip-graph)
+      HIP_GRAPH=0
+      ;;
+    --browser)
+      BROWSER_MODE=1
+      PASS_ARGS+=("${arg}")
+      ;;
+    *)
+      PASS_ARGS+=("${arg}")
+      ;;
+  esac
 done
 
 # Sanitize forbidden ROCm / RX 7800 XT environment variables so desktop sessions never leak them.
@@ -24,6 +38,97 @@ unset GPU_MAX_HW_QUEUES || true
 unset HSA_OVERRIDE_GFX_VERSION || true
 unset STRATA_DRIVE_TEMP || true
 unset PAL_DISABLE_SDMA || true
+
+# Detect headless (15872 MiB) vs display (15360 MiB) on RX 7800 XT dGPU (1002:747e) when cap is unset.
+detect_dgpu_safe_cap_mib() {
+  local drm_root="/sys/class/drm"
+  local card_path card_name vendor device target_card="" status_file conn_status
+
+  if [[ ! -d "${drm_root}" ]]; then
+    printf '15872\n'
+    return 0
+  fi
+
+  for card_path in "${drm_root}"/card[0-9]*; do
+    [[ -d "${card_path}" ]] || continue
+    card_name="$(basename "${card_path}")"
+    [[ "${card_name}" == *-* ]] && continue
+    vendor=""
+    device=""
+    [[ -r "${card_path}/device/vendor" ]] && vendor="$(tr -d '[:space:]' < "${card_path}/device/vendor" | tr '[:upper:]' '[:lower:]')"
+    [[ -r "${card_path}/device/device" ]] && device="$(tr -d '[:space:]' < "${card_path}/device/device" | tr '[:upper:]' '[:lower:]')"
+    if [[ "${vendor}" == "0x1002" && "${device}" == "0x747e" ]]; then
+      target_card="${card_name}"
+      break
+    fi
+  done
+
+  if [[ -n "${target_card}" ]]; then
+    for status_file in "${drm_root}/${target_card}"-*/status; do
+      [[ -r "${status_file}" ]] || continue
+      conn_status="$(tr -d '[:space:]' < "${status_file}" | tr '[:upper:]' '[:lower:]')"
+      if [[ "${conn_status}" == "connected" ]]; then
+        printf '15360\n'
+        return 0
+      fi
+    done
+  fi
+
+  printf '15872\n'
+}
+
+if [[ -z "${STRATA_HIP_SAFE_CAP_MIB:-}" ]]; then
+  STRATA_HIP_SAFE_CAP_MIB="$(detect_dgpu_safe_cap_mib)"
+fi
+export STRATA_HIP_SAFE_CAP_MIB
+export STRATA_VRAM_CAP_MIB="${STRATA_VRAM_CAP_MIB:-${STRATA_HIP_SAFE_CAP_MIB}}"
+if [[ -z "${STRATA_OS_PROFILE:-}" ]]; then
+  if [[ "${STRATA_HIP_SAFE_CAP_MIB}" == "15360" ]]; then
+    export STRATA_OS_PROFILE="linux_rocm_display"
+  else
+    export STRATA_OS_PROFILE="linux_rocm_headless"
+  fi
+fi
+
+# Core ROCm 10.2 / RX 7800 XT invariants & memory/runtime defaults
+export STRATA_HIP_GRAPH="${HIP_GRAPH}"
+export STRATA_HIPBLASLT_TABLE="${STRATA_HIPBLASLT_TABLE:-on}"
+export STRATA_HIPBLASLT_WORKSPACE_GROWTH="${STRATA_HIPBLASLT_WORKSPACE_GROWTH:-1}"
+export HIP_FORCE_DEV_KERNARG="${HIP_FORCE_DEV_KERNARG:-1}"
+export HSA_NO_SCRATCH_RECLAIM="${HSA_NO_SCRATCH_RECLAIM:-1}"
+export STRATA_HC_Q8="0"
+export STRATA_KV_FP8="0"
+export STRATA_HIP_VMM="0"
+export STRATA_PREFILL_CPU_SHARE="${STRATA_PREFILL_CPU_SHARE:-0}"
+export STRATA_ARENA_RAM_FALLBACK="${STRATA_ARENA_RAM_FALLBACK:-0}"
+export STRATA_SSD_KEEPALIVE="${STRATA_SSD_KEEPALIVE:-0}"
+
+# Verified dKLD=0.0 Wave S/T/U/X/AA gfx1101 prefill & decode speed flags
+export STRATA_WMMA_SPLITK_HINTS="${STRATA_WMMA_SPLITK_HINTS:-1}"
+export STRATA_IQ3S_MT1="${STRATA_IQ3S_MT1:-1}"
+export STRATA_PF_KQ_OCC="${STRATA_PF_KQ_OCC:-1}"
+export STRATA_DP4A_K_USE_DSY="${STRATA_DP4A_K_USE_DSY:-1}"
+export STRATA_Q8_WAVE="${STRATA_Q8_WAVE:-1}"
+export STRATA_ATTN_RDNA3_DPP="${STRATA_ATTN_RDNA3_DPP:-0}"
+export STRATA_SCORES_DX_NQ16="${STRATA_SCORES_DX_NQ16:-1}"
+export STRATA_QSA_PATTN_W32="${STRATA_QSA_PATTN_W32:-1}"
+export STRATA_QSA_DECODE_PERMLANE="${STRATA_QSA_DECODE_PERMLANE:-1}"
+export STRATA_RDNA3_WMMA_SWIZZLE="${STRATA_RDNA3_WMMA_SWIZZLE:-1}"
+export STRATA_Q4_BF16_ROUTER="${STRATA_Q4_BF16_ROUTER:-1}"
+export STRATA_Q4_ELASTIC_MTP="${STRATA_Q4_ELASTIC_MTP:-1}"
+export STRATA_Q4_HC_WAVE32_FUSE="${STRATA_Q4_HC_WAVE32_FUSE:-1}"
+export STRATA_Q4_MIXERS_WAVE32="${STRATA_Q4_MIXERS_WAVE32:-1}"
+export STRATA_Q4_MTP_WAVE32="${STRATA_Q4_MTP_WAVE32:-1}"
+export STRATA_Q4_PF_I8="${STRATA_Q4_PF_I8:-1}"
+export STRATA_MIX_PF_ASYNC_PLE="${STRATA_MIX_PF_ASYNC_PLE:-1}"
+export STRATA_SYSFS_VRAM_ACCOUNTING="${STRATA_SYSFS_VRAM_ACCOUNTING:-1}"
+export STRATA_EXPERT_CACHE_PER_LAYER="${STRATA_EXPERT_CACHE_PER_LAYER:-1}"
+export STRATA_GDN_VGPR_VERIFY="${STRATA_GDN_VGPR_VERIFY:-0}"
+
+# Auto-resolve hipBLASLt tuning table if present and unset
+if [[ -z "${STRATA_HIPBLASLT_TUNING:-}" && -f "${REPO_ROOT}/terminal/tools/hip/gfx1101-hipblaslt-100500.txt" ]]; then
+  export STRATA_HIPBLASLT_TUNING="${REPO_ROOT}/terminal/tools/hip/gfx1101-hipblaslt-100500.txt"
+fi
 
 # Preserve any user ROCm overlay at the front of LD_LIBRARY_PATH while ensuring /opt/rocm/lib is reachable
 # when launched from a GUI .desktop entry (which does not source ~/.bashrc).
@@ -78,6 +183,14 @@ fi
 if [[ "${DRY_RUN}" == "1" ]]; then
   echo "[strata-desktop-launch] DRY_RUN=1"
   echo "  APP_BIN=${APP_BIN:-<not-built-yet>}"
+  echo "  STRATA_OS_PROFILE=${STRATA_OS_PROFILE}"
+  echo "  STRATA_HIP_SAFE_CAP_MIB=${STRATA_HIP_SAFE_CAP_MIB}"
+  echo "  STRATA_HIP_GRAPH=${STRATA_HIP_GRAPH}"
+  echo "  STRATA_HIPBLASLT_TABLE=${STRATA_HIPBLASLT_TABLE}"
+  echo "  STRATA_HIPBLASLT_WORKSPACE_GROWTH=${STRATA_HIPBLASLT_WORKSPACE_GROWTH}"
+  echo "  STRATA_HIPBLASLT_TUNING=${STRATA_HIPBLASLT_TUNING:-<unset>}"
+  echo "  HIP_FORCE_DEV_KERNARG=${HIP_FORCE_DEV_KERNARG}"
+  echo "  HSA_NO_SCRATCH_RECLAIM=${HSA_NO_SCRATCH_RECLAIM}"
   echo "  WEBKIT_DISABLE_DMABUF_RENDERER=${WEBKIT_DISABLE_DMABUF_RENDERER}"
   echo "  STRATA_FORCE_CPU_WEBKIT=${STRATA_FORCE_CPU_WEBKIT:-0}"
   echo "  STRATA_NODE_BIN=${STRATA_NODE_BIN:-<bundled>}"

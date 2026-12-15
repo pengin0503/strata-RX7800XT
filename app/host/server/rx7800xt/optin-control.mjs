@@ -1,0 +1,586 @@
+/**
+ * RX 7800 XT (gfx1101, ROCm 10.2) Opt-In Experimental Flags Store & Paired A/B Runner.
+ *
+ * Manages the 5 opt-in upstream optimization flags (default OFF), atomic JSON persistence,
+ * strict bit-exact + 0-SSD A/B winner evaluation, and safe shell-free execution of
+ * `tools/bench_rx7800xt_upstream_optin_ab.py`.
+ */
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
+import { homedir, tmpdir } from 'node:os';
+import { spawn } from 'node:child_process';
+
+export const OPTIN_FLAG_SPECS = Object.freeze([
+  Object.freeze({
+    key: 'STRATA_Q8_INPLACE',
+    label: 'In-Place Q8_0 Packing',
+    pr: 'PR #9013',
+    description: '+0 MiB VRAM in-place Q8_0 packing',
+    defaultValue: '0',
+    category: 'vram',
+  }),
+  Object.freeze({
+    key: 'STRATA_HIP_MMVQ_IL',
+    label: 'HIP Wave32 Interleaved MMVQ',
+    pr: 'PR #9686',
+    description: 'HIP Wave32 interleaved MMVQ kernel',
+    defaultValue: '0',
+    category: 'decode',
+  }),
+  Object.freeze({
+    key: 'STRATA_HIP_MMVQ_IL_RDNA3',
+    label: 'RDNA3 2-Rows/Block MMVQ',
+    pr: 'llama.cpp PR #34732',
+    description: 'RDNA3 2-rows/block interleaved MMVQ kernel',
+    defaultValue: '0',
+    category: 'decode',
+  }),
+  Object.freeze({
+    key: 'STRATA_HIP_BF16_SHORT_W32',
+    label: 'Wave32 Short BF16 Mat-Vec',
+    pr: 'llama.cpp PR #34392',
+    description: 'Wave32 1-warp/row short BF16 mat-vec kernel',
+    defaultValue: '0',
+    category: 'decode',
+  }),
+  Object.freeze({
+    key: 'STRATA_PCIE_FAST_LINK',
+    label: 'PCIe Fast-Link Transfer',
+    pr: 'PR #8859',
+    description: 'PCIe fast-link host/device transfer path',
+    defaultValue: '0',
+    category: 'transfer',
+  }),
+]);
+
+export const OPTIN_FLAG_KEYS = Object.freeze(OPTIN_FLAG_SPECS.map(spec => spec.key));
+const OPTIN_FLAG_KEY_SET = new Set(OPTIN_FLAG_KEYS);
+
+export const OPTIN_PRESETS = Object.freeze({
+  safe_default: Object.freeze({
+    STRATA_Q8_INPLACE: '0',
+    STRATA_HIP_MMVQ_IL: '0',
+    STRATA_HIP_MMVQ_IL_RDNA3: '0',
+    STRATA_HIP_BF16_SHORT_W32: '0',
+    STRATA_PCIE_FAST_LINK: '0',
+  }),
+  vram_saver: Object.freeze({
+    STRATA_Q8_INPLACE: '1',
+    STRATA_HIP_MMVQ_IL: '0',
+    STRATA_HIP_MMVQ_IL_RDNA3: '0',
+    STRATA_HIP_BF16_SHORT_W32: '0',
+    STRATA_PCIE_FAST_LINK: '0',
+  }),
+  max_experimental: Object.freeze({
+    STRATA_Q8_INPLACE: '1',
+    STRATA_HIP_MMVQ_IL: '1',
+    STRATA_HIP_MMVQ_IL_RDNA3: '1',
+    STRATA_HIP_BF16_SHORT_W32: '1',
+    STRATA_PCIE_FAST_LINK: '1',
+  }),
+});
+
+const MAX_CAPTURED_OUTPUT_BYTES = 64 * 1024;
+const AB_SCRIPT_REL = 'tools/bench_rx7800xt_upstream_optin_ab.py';
+
+export function resolveOptinStorePath(env = process.env) {
+  const override = typeof env?.STRATA_RX7800XT_OPTIN_FILE === 'string'
+    ? env.STRATA_RX7800XT_OPTIN_FILE.trim()
+    : '';
+  if (override) return resolve(override);
+  return join(homedir(), '.config', 'strata', 'rx7800xt-optin-flags.json');
+}
+
+export function validateOptinFlags(flags) {
+  if (!flags || typeof flags !== 'object' || Array.isArray(flags)) {
+    throw new Error('Opt-in flags must be a plain object.');
+  }
+  const validated = {};
+  for (const [key, value] of Object.entries(flags)) {
+    if (!OPTIN_FLAG_KEY_SET.has(key)) {
+      throw new Error(`Unknown RX 7800 XT opt-in flag: ${key}`);
+    }
+    if (value !== '0' && value !== '1') {
+      throw new Error(`Invalid value for ${key}: expected '0' or '1'.`);
+    }
+    validated[key] = value;
+  }
+  return validated;
+}
+
+export function loadOptinFlags(storePath = resolveOptinStorePath()) {
+  if (typeof storePath !== 'string' || !storePath.trim()) return {};
+  try {
+    if (!existsSync(storePath)) return {};
+    const rawText = readFileSync(storePath, 'utf8').replace(/^\uFEFF/, '');
+    const parsed = JSON.parse(rawText);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    const source = parsed.flags && typeof parsed.flags === 'object' && !Array.isArray(parsed.flags)
+      ? parsed.flags
+      : parsed;
+    const out = {};
+    for (const [key, value] of Object.entries(source)) {
+      if (OPTIN_FLAG_KEY_SET.has(key) && (value === '0' || value === '1')) {
+        out[key] = value;
+      }
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+export function saveOptinFlags(flags, storePath = resolveOptinStorePath()) {
+  const validated = validateOptinFlags(flags);
+  if (typeof storePath !== 'string' || !storePath.trim()) {
+    throw new Error('Invalid opt-in store path.');
+  }
+  const targetPath = resolve(storePath);
+  mkdirSync(dirname(targetPath), { recursive: true });
+  const payload = {
+    version: 1,
+    updatedAt: new Date().toISOString(),
+    flags: validated,
+  };
+  const tmpPath = `${targetPath}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}.tmp`;
+  try {
+    writeFileSync(tmpPath, JSON.stringify(payload, null, 2) + '\n', { encoding: 'utf8', mode: 0o600 });
+    renameSync(tmpPath, targetPath);
+  } catch (err) {
+    try { rmSync(tmpPath, { force: true }); } catch { /* ignore */ }
+    throw err;
+  }
+  return { ...validated };
+}
+
+export function normalizeOptinFlagsWithDefaults(savedFlags = {}) {
+  const normalized = {};
+  for (const spec of OPTIN_FLAG_SPECS) {
+    const v = savedFlags?.[spec.key];
+    normalized[spec.key] = (v === '0' || v === '1') ? v : spec.defaultValue;
+  }
+  return normalized;
+}
+
+function extractArmEnv(armRow) {
+  const candidates = [
+    armRow?.arm?.env_overrides,
+    armRow?.env_overrides,
+    armRow?.env,
+    armRow?.flags,
+  ];
+  for (const candidate of candidates) {
+    if (candidate && typeof candidate === 'object' && !Array.isArray(candidate)) {
+      return candidate;
+    }
+  }
+  return {};
+}
+
+function extractArmName(armRow, index) {
+  const raw = armRow?.arm?.name ?? armRow?.name ?? `arm_${index}`;
+  return String(raw);
+}
+
+function isBaselineArm(armRow, name) {
+  if (armRow?.arm?.is_baseline === true || armRow?.is_baseline === true) return true;
+  if (String(armRow?.verdict ?? '').toUpperCase() === 'BASELINE') return true;
+  return name.toLowerCase() === 'baseline';
+}
+
+/**
+ * Inspect a JSON report from `tools/bench_rx7800xt_upstream_optin_ab.py` and promote
+ * ONLY arms that strictly pass bit-exact parity, 0-SSD invariance, and positive gain.
+ */
+export function evaluateAbWinners(report) {
+  const winners = {};
+  const rejected = [];
+  const promotedArmNames = [];
+
+  if (!report || typeof report !== 'object') {
+    return {
+      winners,
+      rejected,
+      summary: {
+        mode: 'invalid',
+        totalArms: 0,
+        evaluatedArms: 0,
+        promotedArms: [],
+        rejectedArms: [],
+        winnerCount: 0,
+        allGatesPassed: false,
+      },
+    };
+  }
+
+  if (report.mode === 'dry_run') {
+    const dryArms = Array.isArray(report.arms) ? report.arms : [];
+    return {
+      winners,
+      rejected,
+      summary: {
+        mode: 'dry_run',
+        totalArms: dryArms.length,
+        evaluatedArms: 0,
+        promotedArms: [],
+        rejectedArms: [],
+        winnerCount: 0,
+        allGatesPassed: null,
+      },
+    };
+  }
+
+  const armRows = Array.isArray(report?.summary?.arms)
+    ? report.summary.arms
+    : (Array.isArray(report?.arms) ? report.arms : []);
+
+  let evaluatedArms = 0;
+
+  for (let i = 0; i < armRows.length; i++) {
+    const row = armRows[i];
+    if (!row || typeof row !== 'object') continue;
+    const name = extractArmName(row, i);
+    if (isBaselineArm(row, name)) continue;
+    evaluatedArms += 1;
+
+    const rawBitExact = row.bit_exact !== undefined ? row.bit_exact : row.bit_exact_ok;
+    const rawZeroSsd = row.zero_ssd !== undefined ? row.zero_ssd : row.zero_ssd_ok;
+    const rawGain = row.gain_pct !== undefined
+      ? row.gain_pct
+      : (row.decode_tok_s_delta_pct !== undefined ? row.decode_tok_s_delta_pct : row.delta_pct);
+    const gainPct = rawGain === null || rawGain === undefined || rawGain === '' ? null : Number(rawGain);
+    const status = typeof row.status === 'string' ? row.status.trim().toUpperCase() : null;
+    const verdict = typeof row.verdict === 'string' ? row.verdict.trim().toUpperCase() : null;
+    const gateFailures = Array.isArray(row.gate_failures) ? row.gate_failures : [];
+
+    const reasons = [];
+    if (gateFailures.length > 0) {
+      reasons.push(...gateFailures.map(String));
+    }
+    if (verdict === 'REJECT' || verdict === 'ROLLBACK') {
+      reasons.push(`verdict:${verdict}`);
+    }
+    if (status === 'FAIL' || status === 'REJECT' || status === 'ERROR') {
+      reasons.push(`status:${status}`);
+    }
+
+    const explicitBitExact = typeof rawBitExact === 'boolean' ? rawBitExact : null;
+    const explicitZeroSsd = typeof rawZeroSsd === 'boolean' ? rawZeroSsd : null;
+
+    if (explicitBitExact === false) reasons.push('bit_exact_failed');
+    if (explicitZeroSsd === false) reasons.push('zero_ssd_failed');
+
+    const positiveGain = gainPct !== null && Number.isFinite(gainPct) && gainPct > 0;
+    if (!positiveGain) reasons.push('non_positive_gain');
+
+    const strictGatesPassed = explicitBitExact === true && explicitZeroSsd === true;
+    const statusPassFallback = explicitBitExact === null && explicitZeroSsd === null && status === 'PASS';
+
+    if (!strictGatesPassed && !statusPassFallback) {
+      if (explicitBitExact === null) reasons.push('bit_exact_unverified');
+      if (explicitZeroSsd === null) reasons.push('zero_ssd_unverified');
+    }
+
+    const envMap = extractArmEnv(row);
+    const enabledFlags = Object.entries(envMap)
+      .filter(([k, v]) => OPTIN_FLAG_KEY_SET.has(k) && (v === '1' || v === 1 || v === true))
+      .map(([k]) => k);
+
+    if (reasons.length === 0 && positiveGain && (strictGatesPassed || statusPassFallback)) {
+      if (enabledFlags.length === 0) {
+        rejected.push({
+          name,
+          reasons: ['no_optin_flags_enabled'],
+          gainPct,
+          bitExact: explicitBitExact,
+          zeroSsd: explicitZeroSsd,
+          verdict,
+          status,
+        });
+      } else {
+        for (const flagKey of enabledFlags) {
+          winners[flagKey] = '1';
+        }
+        promotedArmNames.push(name);
+      }
+    } else {
+      rejected.push({
+        name,
+        reasons: Array.from(new Set(reasons)),
+        gainPct,
+        bitExact: explicitBitExact,
+        zeroSsd: explicitZeroSsd,
+        verdict,
+        status,
+      });
+    }
+  }
+
+  return {
+    winners,
+    rejected,
+    summary: {
+      mode: report.mode ?? 'execute',
+      totalArms: armRows.length,
+      evaluatedArms,
+      promotedArms: promotedArmNames,
+      rejectedArms: rejected.map(r => r.name),
+      winnerCount: Object.keys(winners).length,
+      allGatesPassed: report?.summary?.all_gates_passed ?? (rejected.length === 0 && evaluatedArms > 0),
+    },
+  };
+}
+
+function validateSafeCliArg(value, fieldName) {
+  if (value === undefined || value === null || value === '') return null;
+  if (typeof value !== 'string') {
+    throw new Error(`${fieldName} must be a string.`);
+  }
+  const trimmed = value.trim();
+  if (!trimmed) return null;
+  if (trimmed.includes('\0')) {
+    throw new Error(`${fieldName} contains invalid NUL byte.`);
+  }
+  if (trimmed.startsWith('-')) {
+    throw new Error(`${fieldName} must not start with '-'.`);
+  }
+  return trimmed;
+}
+
+function appendBounded(current, chunk) {
+  const text = Buffer.isBuffer(chunk) ? chunk.toString('utf8') : String(chunk ?? '');
+  if (!text) return current;
+  const combined = current + text;
+  if (combined.length <= MAX_CAPTURED_OUTPUT_BYTES) return combined;
+  return combined.slice(-MAX_CAPTURED_OUTPUT_BYTES);
+}
+
+export function createOptinAbRunner({
+  repoRoot = process.cwd(),
+  storePath = null,
+  onReload = null,
+  spawnFn = spawn,
+  env = process.env,
+} = {}) {
+  let state = {
+    status: 'idle',
+    startedAt: null,
+    finishedAt: null,
+    dryRun: false,
+    report: null,
+    winners: {},
+    rejected: [],
+    summary: null,
+    error: null,
+  };
+  let activeChild = null;
+  let activeDone = null;
+
+  function getState() {
+    return {
+      status: state.status,
+      startedAt: state.startedAt,
+      finishedAt: state.finishedAt,
+      dryRun: state.dryRun,
+      report: state.report,
+      winners: { ...state.winners },
+      rejected: Array.isArray(state.rejected) ? state.rejected.map(r => ({ ...r })) : [],
+      summary: state.summary ? { ...state.summary } : null,
+      error: state.error,
+    };
+  }
+
+  function resolveStore() {
+    return storePath ?? resolveOptinStorePath(env);
+  }
+
+  function start({ model, engine, runs = 3, dryRun = false } = {}) {
+    if (state.status === 'running') {
+      return { ok: false, error: 'already_running', detail: 'An A/B benchmark run is already in progress.', state: getState() };
+    }
+
+    const parsedRuns = Number(runs);
+    if (!Number.isInteger(parsedRuns) || parsedRuns < 1 || parsedRuns > 20) {
+      return { ok: false, error: 'invalid_runs', detail: 'runs must be an integer between 1 and 20.' };
+    }
+
+    let modelArg;
+    let engineArg;
+    try {
+      modelArg = validateSafeCliArg(model, 'model');
+      engineArg = validateSafeCliArg(engine, 'engine');
+    } catch (err) {
+      return { ok: false, error: 'invalid_argument', detail: err instanceof Error ? err.message : String(err) };
+    }
+
+    const isDryRun = Boolean(dryRun);
+    if (!isDryRun && !modelArg) {
+      return { ok: false, error: 'missing_model', detail: 'model path is required unless dryRun is true.' };
+    }
+
+    const resolvedRepoRoot = resolve(repoRoot);
+    const scriptPath = resolve(resolvedRepoRoot, AB_SCRIPT_REL);
+    if (!existsSync(scriptPath)) {
+      return { ok: false, error: 'benchmark_script_not_found', detail: `Missing ${AB_SCRIPT_REL}` };
+    }
+
+    const outJsonPath = join(
+      tmpdir(),
+      `strata-rx7800xt-optin-ab-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.json`,
+    );
+
+    const args = [scriptPath, '--runs', String(parsedRuns), '--out-json', outJsonPath];
+    if (isDryRun) args.push('--dry-run');
+    if (modelArg) args.push('--model', modelArg);
+    if (engineArg) args.push('--engine', engineArg);
+
+    state = {
+      status: 'running',
+      startedAt: new Date().toISOString(),
+      finishedAt: null,
+      dryRun: isDryRun,
+      report: null,
+      winners: {},
+      rejected: [],
+      summary: null,
+      error: null,
+    };
+
+    activeDone = new Promise(resolveDone => {
+      let stdout = '';
+      let stderr = '';
+      let settled = false;
+
+      const finish = (nextState) => {
+        if (settled) return;
+        settled = true;
+        activeChild = null;
+        try { rmSync(outJsonPath, { force: true }); } catch { /* ignore */ }
+        state = nextState;
+        resolveDone(getState());
+      };
+
+      let child;
+      try {
+        child = spawnFn('python3', args, {
+          cwd: resolvedRepoRoot,
+          shell: false,
+          windowsHide: true,
+          stdio: ['ignore', 'pipe', 'pipe'],
+        });
+      } catch (err) {
+        finish({
+          ...state,
+          status: 'error',
+          finishedAt: new Date().toISOString(),
+          error: err instanceof Error ? err.message : String(err),
+        });
+        return;
+      }
+
+      activeChild = child;
+      child.stdout?.on('data', chunk => { stdout = appendBounded(stdout, chunk); });
+      child.stderr?.on('data', chunk => { stderr = appendBounded(stderr, chunk); });
+
+      child.on('error', err => {
+        finish({
+          ...state,
+          status: 'error',
+          finishedAt: new Date().toISOString(),
+          error: err instanceof Error ? err.message : String(err),
+        });
+      });
+
+      child.on('close', code => {
+        let parsedReport = null;
+        try {
+          if (existsSync(outJsonPath)) {
+            parsedReport = JSON.parse(readFileSync(outJsonPath, 'utf8'));
+          }
+        } catch {
+          parsedReport = null;
+        }
+
+        if (parsedReport && typeof parsedReport === 'object') {
+          const evaluated = evaluateAbWinners(parsedReport);
+          finish({
+            ...state,
+            status: 'completed',
+            finishedAt: new Date().toISOString(),
+            report: parsedReport,
+            winners: evaluated.winners,
+            rejected: evaluated.rejected,
+            summary: evaluated.summary,
+            error: code === 0 ? null : (stderr.trim().slice(-500) || `Benchmark exited with code ${code}`),
+          });
+          return;
+        }
+
+        const errMsg = stderr.trim().slice(-500) || stdout.trim().slice(-500) || `Benchmark process failed (exit ${code ?? 'unknown'}).`;
+        finish({
+          ...state,
+          status: 'error',
+          finishedAt: new Date().toISOString(),
+          error: errMsg,
+        });
+      });
+    });
+
+    return { ok: true, state: getState(), done: activeDone };
+  }
+
+  async function applyWinners({ reload = false } = {}) {
+    if (state.status === 'running') {
+      return { ok: false, error: 'benchmark_running', detail: 'Wait for the running A/B benchmark to finish before applying winners.' };
+    }
+    if (state.status !== 'completed' || !state.report) {
+      return { ok: false, error: 'no_completed_run', detail: 'No completed A/B benchmark run available.' };
+    }
+
+    const targetStorePath = resolveStore();
+    const existing = loadOptinFlags(targetStorePath);
+    const merged = { ...existing, ...state.winners };
+    const saved = saveOptinFlags(merged, targetStorePath);
+    const normalized = normalizeOptinFlagsWithDefaults(saved);
+
+    let reloaded = false;
+    let reloadNote = null;
+    if (reload === true) {
+      if (typeof onReload === 'function') {
+        try {
+          const res = await onReload({ reason: 'optin_ab_apply_winners', flags: normalized });
+          reloaded = res?.reloaded !== false;
+          reloadNote = typeof res?.reloadNote === 'string'
+            ? res.reloadNote
+            : (typeof res?.note === 'string' ? res.note : 'Engine reload triggered.');
+        } catch (err) {
+          reloaded = false;
+          reloadNote = `Engine reload failed: ${err instanceof Error ? err.message : String(err)}`;
+        }
+      } else {
+        reloaded = false;
+        reloadNote = 'No engine reload hook configured; restart or reload the active model to apply new flags.';
+      }
+    }
+
+    return {
+      ok: true,
+      winners: { ...state.winners },
+      appliedCount: Object.keys(state.winners).length,
+      flags: normalized,
+      savedFlags: saved,
+      storePath: targetStorePath,
+      reloaded,
+      reloadNote,
+    };
+  }
+
+  return {
+    getState,
+    status: getState,
+    start,
+    applyWinners,
+    waitForCompletion: () => activeDone,
+    isRunning: () => activeChild !== null && state.status === 'running',
+  };
+}

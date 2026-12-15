@@ -12,6 +12,21 @@ import { browseLocalModels, inspectLocalModel, createLocalModels } from '../serv
 import { ggufFixture } from './helpers/local-gguf.mjs';
 const cwd=fileURLToPath(new URL('..',import.meta.url)),pause=ms=>new Promise(r=>setTimeout(r,ms));
 function fixture(t){const root=mkdtempSync(join(tmpdir(),'strata-local-model-'));t.after(()=>rmSync(root,{recursive:true,force:true}));return root;}
+function writeRawGGUF(file,{version=3,entries=[],tensors=[],payloadBytes=64}={}){
+ const u32=n=>{const b=Buffer.alloc(4);b.writeUInt32LE(n);return b;};
+ const u64=n=>{const b=Buffer.alloc(8);b.writeBigUInt64LE(BigInt(n));return b;};
+ const str=s=>Buffer.concat([u64(Buffer.byteLength(s)),Buffer.from(s)]);
+ const scalar=(type,value)=>type===8?str(value):type===9?Buffer.concat([u32(8),u64(value.length),...value.map(str)]):u32(value);
+ const header=Buffer.concat([
+  Buffer.from('GGUF'),u32(version),u64(tensors.length),u64(entries.length),
+  ...entries.map(([key,type,value])=>Buffer.concat([str(key),u32(type),scalar(type,value)])),
+  ...tensors.map(({name='test.weight',dims=[16],type=0,offset=0})=>Buffer.concat([str(name),u32(dims.length),...dims.map(u64),u32(type),u64(offset)])),
+ ]);
+ const pad=Buffer.alloc((32-header.length%32)%32);
+ const bytes=Buffer.concat([header,pad,Buffer.alloc(payloadBytes)]);
+ writeFileSync(file,bytes);
+ return bytes;
+}
 
 test('bounded reader gets real metadata and rejects fake extensions, partial tensors, unsupported versions and duplicate metadata',t=>{
  const root=fixture(t),file=join(root,'huihui.gguf');ggufFixture(file,{version:2});const info=readGGUF(file);assert.equal(info.metadata['general.architecture'],'qwen3next');assert.equal(info.metadata['tokenizer.ggml.tokens'].count,1);assert.equal(info.parameters,16);
@@ -20,9 +35,10 @@ test('bounded reader gets real metadata and rejects fake extensions, partial ten
  ggufFixture(file,{truncate:10});assert.throws(()=>readGGUF(file),/incomplete/);
  ggufFixture(file,{version:1});assert.throws(()=>readGGUF(file),/version/);
  ggufFixture(file,{extra:[['general.name',8,'duplicate']]});assert.throws(()=>readGGUF(file),/duplicate/);
- ggufFixture(file,{arch:'clip'});assert.throws(()=>inspectLocalModel(file),/architecture.*not supported/);
  ggufFixture(file,{tensorCount:0});assert.throws(()=>inspectLocalModel(file),/missing tensors/);
  ggufFixture(file,{context:512});assert.throws(()=>inspectLocalModel(file),/context_length/);
+ const mmproj=join(root,'mmproj-model-f16.gguf');ggufFixture(mmproj);assert.throws(()=>inspectLocalModel(mmproj),/mmproj/);
+ const adapter=join(root,'lora.gguf');writeRawGGUF(adapter,{entries:[['general.architecture',8,'llama'],['general.type',8,'adapter']],tensors:[{dims:[16],type:0,offset:0}]});assert.throws(()=>inspectLocalModel(adapter),/adapter/);
  const oversized=Buffer.alloc(24);oversized.write('GGUF');oversized.writeUInt32LE(3,4);oversized.writeBigUInt64LE(2n**63n,8);writeFileSync(file,oversized);assert.throws(()=>readGGUF(file),/unsupported integer/);
 });
 
@@ -85,4 +101,71 @@ test('the Flash-Next family\'s own architecture (qwen4exp) is accepted by the im
  ggufFixture(file,{arch:'qwen4exp'});
  const info=inspectLocalModel(file);
  assert.equal(info.variant.local.architecture,'qwen4exp');
+});
+
+test('arbitrary and missing GGUF architectures, optional metadata, and missing tokenizer import without error',t=>{
+ const root=fixture(t);
+ for(const arch of ['deepseek2','mistral','custom_arch']){
+  const file=join(root,`${arch}.gguf`);
+  ggufFixture(file,{arch});
+  const preview=inspectLocalModel(file);
+  assert.equal(preview.variant.local.architecture,arch);
+ }
+ const minimal=join(root,'minimal-no-arch-no-tok.gguf');
+ writeRawGGUF(minimal,{
+  version:4,
+  entries:[['general.name',8,'Minimal Custom Model']],
+  tensors:[{name:'w.weight',dims:[32],type:39,offset:0}],
+  payloadBytes:128,
+ });
+ const preview=inspectLocalModel(minimal);
+ assert.equal(preview.variant.local.architecture,'custom');
+ assert.equal(preview.variant.contextMax,32768);
+ assert.equal(preview.variant.layerCount,1);
+ assert.equal(preview.variant.name,'Minimal Custom Model');
+});
+
+test('unknown GGML tensor type ID (e.g. 99) and newer tensor types import without throwing',t=>{
+ const root=fixture(t);
+ const unknownFile=join(root,'future-quant-99.gguf');
+ writeRawGGUF(unknownFile,{
+  entries:[['general.architecture',8,'custom_arch'],['general.name',8,'Future Quant 99']],
+  tensors:[{name:'blk.0.ffn_down.weight',dims:[64],type:99,offset:0}],
+  payloadBytes:256,
+ });
+ const info=readGGUF(unknownFile);
+ assert.equal(info.tensorCount,1);
+ assert.deepEqual(info.unknownTypes,[99]);
+ const preview=inspectLocalModel(unknownFile);
+ assert.equal(preview.variant.local.architecture,'custom_arch');
+
+ const modernFile=join(root,'modern-quants.gguf');
+ writeRawGGUF(modernFile,{
+  entries:[['general.architecture',8,'deepseek2']],
+  tensors:[
+   {name:'t.tq1',dims:[256],type:34,offset:0},
+   {name:'t.tq2',dims:[256],type:35,offset:64},
+   {name:'t.mxfp4',dims:[32],type:39,offset:160},
+   {name:'t.fp8',dims:[16],type:43,offset:192},
+  ],
+  payloadBytes:512,
+ });
+ const modernInfo=readGGUF(modernFile);
+ assert.deepEqual(modernInfo.unknownTypes,[]);
+ assert.equal(modernInfo.tensorCount,4);
+});
+
+test('.mix files are listed in browseLocalModels and accepted by inspectLocalModel',t=>{
+ const root=fixture(t),mixFile=join(root,'Qwen4-35B-A3B-mix-s.mix');
+ const payload=Buffer.alloc(256,0x4d);
+ payload.write('SMIX\x00\x01',0,'latin1');
+ writeFileSync(mixFile,payload);
+ const listing=browseLocalModels(root);
+ assert.deepEqual(listing.entries.map(e=>e.name),['Qwen4-35B-A3B-mix-s.mix']);
+ assert.equal(listing.entries[0].kind,'model');
+ const preview=inspectLocalModel(mixFile);
+ assert.equal(preview.variant.quant,'MIX');
+ assert.equal(preview.variant.local.architecture,'mix');
+ assert.equal(preview.variant.local.path,mixFile);
+ assert.deepEqual(preview.files,['Qwen4-35B-A3B-mix-s.mix']);
 });

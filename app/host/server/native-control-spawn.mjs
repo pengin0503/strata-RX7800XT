@@ -8,6 +8,7 @@ import { withoutParallel, FALLBACK_NOTE } from './native-parallel.mjs';
 import { saferStart } from './native-resources.mjs';
 import { plainError, PHASE_TEXT, UPDATE_WAITING_FOR_LOCK, APP_UPDATER_NOT_READY, APP_CHECK_FAILED, CONTROL_UPDATED } from './update-messages.mjs';
 import { engineRefusal } from './engine-version.mjs';
+import { loadOptinFlags } from './rx7800xt/optin-control.mjs';
 
 const MAX_MCP_BUFFER_BYTES = 16 * 1024 * 1024;
 
@@ -32,21 +33,71 @@ export function safeReadJson(path, fallback = {}) {
   }
 }
 
-/** Propagate ROCm/HIP and optional CUDA library/binary paths on Linux launches without clobbering user env. */
+/** Verified RX 7800 XT (gfx1101) Linux ROCm 10.2 optimization defaults (applied only when unset). */
+export const LINUX_ROCM_RX7800XT_DEFAULTS = Object.freeze({
+  HIP_FORCE_DEV_KERNARG: '1',
+  HSA_NO_SCRATCH_RECLAIM: '1',
+  STRATA_HIP_SAFE_CAP_MIB: '15872',
+  STRATA_HIP_GRAPH: '1',
+  STRATA_HIP_VMM: '0',
+  STRATA_HC_Q8: '0',
+  STRATA_KV_FP8: '0',
+  STRATA_HIPBLASLT_TABLE: 'on',
+  STRATA_HIPBLASLT_WORKSPACE_GROWTH: '1',
+  STRATA_PREFILL_CPU_SHARE: '0',
+  STRATA_ARENA_RAM_FALLBACK: '0',
+  STRATA_SSD_KEEPALIVE: '0',
+  // Verified ΔKLD=0.0 Wave S/T/U/X/AA gfx1101 speed flags
+  STRATA_WMMA_SPLITK_HINTS: '1',
+  STRATA_IQ3S_MT1: '1',
+  STRATA_PF_KQ_OCC: '1',
+  STRATA_DP4A_K_USE_DSY: '1',
+  STRATA_Q8_WAVE: '1',
+  STRATA_SCORES_DX_NQ16: '1',
+  STRATA_QSA_PATTN_W32: '1',
+  STRATA_QSA_DECODE_PERMLANE: '1',
+  STRATA_RDNA3_WMMA_SWIZZLE: '1',
+  STRATA_Q4_BF16_ROUTER: '1',
+  STRATA_Q4_ELASTIC_MTP: '1',
+  STRATA_Q4_HC_WAVE32_FUSE: '1',
+  STRATA_Q4_MIXERS_WAVE32: '1',
+  STRATA_Q4_MTP_WAVE32: '1',
+  STRATA_Q4_PF_I8: '1',
+  STRATA_MIX_PF_ASYNC_PLE: '1',
+  STRATA_SYSFS_VRAM_ACCOUNTING: '1',
+  STRATA_EXPERT_CACHE_PER_LAYER: '1',
+  STRATA_ATTN_RDNA3_DPP: '0',
+  STRATA_GDN_VGPR_VERIFY: '0',
+});
+
+/** Propagate ROCm/HIP and optional CUDA library/binary paths plus verified RX 7800 XT ROCm defaults on Linux launches without clobbering user env. */
 export function linuxRocmEnv(baseEnv) {
   if (process.platform !== 'linux' || !baseEnv || typeof baseEnv !== 'object') return baseEnv;
-  let rocm = typeof baseEnv.ROCM_PATH === 'string' && baseEnv.ROCM_PATH.trim() ? baseEnv.ROCM_PATH.trim() : '';
+  const next = { ...baseEnv };
+  delete next.GPU_MAX_HW_QUEUES;
+  delete next.HSA_OVERRIDE_GFX_VERSION;
+  if (baseEnv.STRATA_RX7800XT_AUTO_OPT !== '0') {
+    for (const [key, value] of Object.entries(LINUX_ROCM_RX7800XT_DEFAULTS)) {
+      if (next[key] === undefined) next[key] = value;
+    }
+    const optinFile = typeof baseEnv.STRATA_RX7800XT_OPTIN_FILE === 'string' && baseEnv.STRATA_RX7800XT_OPTIN_FILE.trim()
+      ? baseEnv.STRATA_RX7800XT_OPTIN_FILE.trim()
+      : undefined;
+    const optinFlags = loadOptinFlags(optinFile);
+    for (const [key, value] of Object.entries(optinFlags)) {
+      if ((value === '0' || value === '1') && next[key] === undefined) next[key] = value;
+    }
+  }
+  let rocm = typeof next.ROCM_PATH === 'string' && next.ROCM_PATH.trim() ? next.ROCM_PATH.trim() : '';
   if (!rocm) {
     try { if (existsSync('/opt/rocm')) rocm = '/opt/rocm'; } catch { /* ignore */ }
   }
   const cudaCandidates = [];
   for (const key of ['CUDA_HOME', 'CUDA_PATH']) {
-    const val = typeof baseEnv[key] === 'string' ? baseEnv[key].trim() : '';
+    const val = typeof next[key] === 'string' ? next[key].trim() : '';
     if (val && !cudaCandidates.includes(val)) cudaCandidates.push(val);
   }
   try { if (existsSync('/usr/local/cuda') && !cudaCandidates.includes('/usr/local/cuda')) cudaCandidates.push('/usr/local/cuda'); } catch { /* ignore */ }
-  if (!rocm && cudaCandidates.length === 0) return baseEnv;
-  let next = baseEnv;
   const ensureList = (key, dir) => {
     try {
       if (!existsSync(dir)) return;
@@ -54,7 +105,6 @@ export function linuxRocmEnv(baseEnv) {
     const current = typeof next[key] === 'string' ? next[key] : '';
     const parts = current ? current.split(delimiter).filter(Boolean) : [];
     if (parts.includes(dir)) return;
-    if (next === baseEnv) next = { ...baseEnv };
     next[key] = current ? `${current}${delimiter}${dir}` : dir;
   };
   if (rocm) {

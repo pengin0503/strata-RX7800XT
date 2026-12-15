@@ -1,18 +1,16 @@
-/** Local GGUF references. Adding/removing a reference never copies or deletes the user's weights. */
+/** Local GGUF, STRATA, and MIX references. Adding/removing a reference never copies or deletes the user's weights. */
 import { accessSync, closeSync, constants, mkdirSync, openSync, readSync, readdirSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { basename, dirname, extname, isAbsolute, join } from 'node:path';
 import { homedir } from 'node:os';
 import { readGGUF } from './gguf.mjs';
 
-const ARCHITECTURES = new Set(['qwen2', 'qwen2moe', 'qwen3', 'qwen3moe', 'qwen3next', 'qwen35', 'qwen35moe', 'qwen4exp', 'llama', 'gemma', 'gemma2', 'gemma3', 'phi3', 'inkling2', 'inkling2_loop', 'hy4', 'hy4flash']);
-/** Architectures only Strata's own engines run (the other names above are also read by the llama-server route): their GGUF metadata keys can differ, so a missing size key falls back to a plain default instead of refusing a file the engine reads. */
-const ENGINE_ARCHITECTURES = new Set(['qwen4exp', 'qwen35moe', 'inkling2', 'inkling2_loop', 'hy4', 'hy4flash']);
 const STRATA_MAGIC = Buffer.from([0x53, 0x54, 0x52, 0x41, 0x54, 0x41, 0x00, 0x01]);
 export const STRATA_MIN_BYTES = 32;
+export const MIX_MIN_BYTES = 16;
 /** A name the person sees: printable characters only, no path separators, at most 160 characters. */
 export const cleanLabel = value => String(value ?? '').replace(/[\x00-\x1f\x7f\\/]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 160);
-const QUANTS = { 0: 'F32', 1: 'F16', 2: 'Q4_0', 3: 'Q4_1', 7: 'Q8_0', 8: 'Q5_0', 9: 'Q5_1', 10: 'Q2_K', 11: 'Q3_K_S', 12: 'Q3_K_M', 13: 'Q3_K_L', 14: 'Q4_K_S', 15: 'Q4_K_M', 16: 'Q5_K_S', 17: 'Q5_K_M', 18: 'Q6_K', 19: 'IQ2_XXS', 20: 'IQ2_XS', 21: 'Q2_K_S', 22: 'IQ3_XS', 23: 'IQ3_XXS', 24: 'IQ1_S', 25: 'IQ4_NL', 26: 'IQ3_S', 27: 'IQ3_M', 28: 'IQ2_S', 29: 'IQ2_M', 30: 'IQ4_XS', 31: 'IQ1_M', 32: 'BF16' };
+const QUANTS = { 0: 'F32', 1: 'F16', 2: 'Q4_0', 3: 'Q4_1', 7: 'Q8_0', 8: 'Q5_0', 9: 'Q5_1', 10: 'Q2_K', 11: 'Q3_K_S', 12: 'Q3_K_M', 13: 'Q3_K_L', 14: 'Q4_K_S', 15: 'Q4_K_M', 16: 'Q5_K_S', 17: 'Q5_K_M', 18: 'Q6_K', 19: 'IQ2_XXS', 20: 'IQ2_XS', 21: 'Q2_K_S', 22: 'IQ3_XS', 23: 'IQ3_XXS', 24: 'IQ1_S', 25: 'IQ4_NL', 26: 'IQ3_S', 27: 'IQ3_M', 28: 'IQ2_S', 29: 'IQ2_M', 30: 'IQ4_XS', 31: 'IQ1_M', 32: 'BF16', 36: 'TQ1_0', 37: 'TQ2_0', 38: 'MXFP4' };
 const clean = value => String(value ?? '').replace(/[\x00-\x1f\x7f]/g, ' ').trim().slice(0, 160);
 const safeNonNeg = value => (typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : 0);
 
@@ -38,7 +36,7 @@ export function browseLocalModels(input) {
       try {
         const path = join(directory, e.name), s = statSync(path);
         if (s.isDirectory()) return { name: e.name, path, kind: 'folder' };
-        if (s.isFile() && ['.gguf', '.strata'].includes(extname(e.name).toLowerCase())) {
+        if (s.isFile() && ['.gguf', '.strata', '.mix'].includes(extname(e.name).toLowerCase())) {
           return { name: e.name, path, kind: 'model', bytes: s.size };
         }
       } catch {}
@@ -53,7 +51,8 @@ export function inspectLocalModel(input) {
   let file = fullPath(input);
   const ext = extname(file).toLowerCase();
   if (ext === '.strata') return inspectStrataFile(file);
-  if (ext !== '.gguf') throw new Error('Select a .strata or .gguf model file. Folders and adapters cannot be loaded as a chat model.');
+  if (ext === '.mix') return inspectMixFile(file);
+  if (ext !== '.gguf') throw new Error('Select a .strata, .mix, or .gguf model file. Folders and adapters cannot be loaded as a chat model.');
   if (/^mmproj/i.test(basename(file))) throw new Error('This is a picture reader (mmproj), not a model. Choose the model’s own .gguf file; a model that reads pictures needs its reader in the same folder.');
   if (!statSync(file).isFile()) throw new Error('Select the model’s .gguf file, rather than its folder.');
   accessSync(file, constants.R_OK);
@@ -72,13 +71,14 @@ export function inspectLocalModel(input) {
       throw new Error('The first shard is missing or invalid. Keep all model shards in the same folder.');
     }
   }
-  const m = selected.metadata, arch = m['general.architecture'];
-  if (!ARCHITECTURES.has(arch)) throw new Error(`The declared architecture ${clean(arch) || '(missing)'} is not supported by this importer. This model type isn’t supported by the Strata engine; add it as a Custom model API (llama-server) instead.`);
+  const m = selected.metadata;
+  const rawArch = m['general.architecture'];
+  const arch = typeof rawArch === 'string' && rawArch.trim() ? rawArch.trim() : 'custom';
   if (m['general.type'] && m['general.type'] !== 'model') throw new Error('This is an adapter or auxiliary file. Choose the full model GGUF.');
-  if (!m['tokenizer.ggml.model'] || !m['tokenizer.ggml.tokens']?.count) throw new Error('This GGUF does not include its tokenizer. Choose the full model, not an adapter. A picture reader (mmproj) goes next to its model, not in its place.');
-  const integer = (key, min, max, engineDefault) => {
+  const hasTokenizer = Boolean(m['tokenizer.ggml.model'] && m['tokenizer.ggml.tokens']?.count);
+  const integer = (key, min, max, fallback) => {
     const value = m[key];
-    if (value === undefined && engineDefault !== undefined && ENGINE_ARCHITECTURES.has(arch)) return engineDefault;
+    if (value === undefined && fallback !== undefined) return fallback;
     if (!Number.isInteger(value) || value < min || value > max) throw new Error(`Missing or invalid ${key} metadata. This model cannot be configured safely.`);
     return value;
   };
@@ -87,7 +87,7 @@ export function inspectLocalModel(input) {
   const embedding = integer(`${arch}.embedding_length`, 1, 1_000_000, 1024);
   const heads = integer(`${arch}.attention.head_count`, 1, 8192, 8);
   const kvHeads = m[`${arch}.attention.head_count_kv`] ?? heads;
-  const keyLength = m[`${arch}.attention.key_length`] ?? embedding / heads;
+  const keyLength = m[`${arch}.attention.key_length`] ?? Math.max(1, Math.floor(embedding / heads));
   const valueLength = m[`${arch}.attention.value_length`] ?? keyLength;
   const experts = m[`${arch}.expert_count`] ?? 0;
   if (![kvHeads, keyLength, valueLength].every(n => Number.isInteger(n) && n >= 1 && n <= 1_000_000) || !Number.isInteger(experts) || experts < 0 || experts > 100_000) {
@@ -142,6 +142,7 @@ export function inspectLocalModel(input) {
     variant,
     files: names,
     warnings: [
+      ...(hasTokenizer ? [] : ['No embedded tokenizer metadata was declared; the engine will look for a companion tokenizer if needed.']),
       ...(local.hasChatTemplate ? [] : ['No chat template was declared. Response formatting depends on the engine.']),
       'Memory is estimated from metadata; engine support and actual allocation are checked when loading.',
     ],
@@ -179,6 +180,27 @@ function inspectStrataFile(file) {
   const local = { path: file, files: [{ path: file, bytes: stat.size, mtimeMs: stat.mtimeMs, ctimeMs: stat.ctimeMs }], architecture: 'strata', hasChatTemplate: false, contextLength: 32768, shards: 1, metadataSignature: createHash('sha256').update(`${stat.size}:${basename(file)}`).digest('hex') };
   const variant = {
     id, name, family: 'Local models', quant: 'STRATA', label: `${name} · STRATA`, params: '',
+    blurb: 'Local model file. Engine compatibility is checked when loading.', role: 'option', tier: 'local',
+    ramClass: { minGb: gb + 2, maxGb: gb + 6, label: 'From the file size' }, diskGb: gb, downloadGb: 0,
+    contextMax: 32768, layerCount: 1, experts: 0, kvKbPerToken: 0,
+    hasDraft: false, kvModes: ['INT8', 'FP16'], tags: ['local'], source: { repo: 'local', file: basename(file), bytes: stat.size }, local,
+  };
+  return { variant, files: [basename(file)], warnings: ['Memory is estimated from the file size; engine support and actual allocation are checked when loading.'] };
+}
+
+/** A local .mix file: verified as a readable non-empty file (no tensor parse; Strata's mix engine reads its manifest when it loads). */
+function inspectMixFile(file) {
+  const stat = statSync(file);
+  if (!stat.isFile()) throw new Error('Select the model’s .mix file, rather than its folder.');
+  if (/vision|engram/i.test(basename(file))) throw new Error('This is a picture reader or helper shard, not a model. Choose the model’s own .mix file; Strata finds helper files next to it.');
+  accessSync(file, constants.R_OK);
+  if (stat.size < MIX_MIN_BYTES) throw new Error('This .mix file is empty or cut short.');
+  const name = cleanLabel(basename(file).replace(/\.mix$/i, '')) || 'Local model';
+  const id = `local-${createHash('sha256').update(file).digest('hex').slice(0, 24)}`;
+  const gb = stat.size / 1024 ** 3;
+  const local = { path: file, files: [{ path: file, bytes: stat.size, mtimeMs: stat.mtimeMs, ctimeMs: stat.ctimeMs }], architecture: 'mix', hasChatTemplate: false, contextLength: 32768, shards: 1, metadataSignature: createHash('sha256').update(`${stat.size}:${basename(file)}`).digest('hex') };
+  const variant = {
+    id, name, family: 'Local models', quant: 'MIX', label: `${name} · MIX`, params: '',
     blurb: 'Local model file. Engine compatibility is checked when loading.', role: 'option', tier: 'local',
     ramClass: { minGb: gb + 2, maxGb: gb + 6, label: 'From the file size' }, diskGb: gb, downloadGb: 0,
     contextMax: 32768, layerCount: 1, experts: 0, kvKbPerToken: 0,

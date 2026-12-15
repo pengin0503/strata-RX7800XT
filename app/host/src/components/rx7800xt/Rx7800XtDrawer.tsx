@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useId, useRef, useState, type CSSProperties } from 'react';
+import { memo, useCallback, useEffect, useId, useMemo, useRef, useState, type CSSProperties } from 'react';
 import { Btn, Dialog, Panel, PanelHead, Pill, Seg } from '../ui';
 import { api } from '../../lib/client';
 import { tr } from '../../lib/i18n';
@@ -12,6 +12,16 @@ type UltraKpiLevel = 'GREEN' | 'YELLOW' | 'RED' | 'UNKNOWN';
 type GovernorState = 'normal' | 'guarded' | 'degraded' | 'critical';
 type Rx7800XtLocaleKey = keyof typeof en;
 type PillTone = 'accent' | 'warn' | 'danger' | 'plain';
+type OptinFlagKey =
+  | 'STRATA_Q8_INPLACE'
+  | 'STRATA_HIP_MMVQ_IL'
+  | 'STRATA_HIP_MMVQ_IL_RDNA3'
+  | 'STRATA_HIP_BF16_SHORT_W32'
+  | 'STRATA_PCIE_FAST_LINK';
+type OptinFlagsMap = Record<OptinFlagKey, boolean>;
+type OptinFlagsWireMap = Record<OptinFlagKey, '0' | '1'>;
+type OptinPresetId = 'safe_default' | 'vram_saver' | 'all_optin';
+type AbRunStatus = 'idle' | 'running' | 'completed' | 'failed';
 
 interface ProfileItem { id: string; name: string; labelKey?: Rx7800XtLocaleKey; active?: boolean; }
 interface ProfilesResponse { activeId?: string; mtpEnabled?: boolean; mtpRefreshDate?: string; profiles: ProfileItem[]; }
@@ -131,6 +141,55 @@ interface GovernorStatusResponse {
     ramHeadroomOk?: boolean;
   };
 }
+interface OptinFlagsResponse {
+  flags?: Partial<Record<string, boolean | number | string>>;
+  savedFlags?: Partial<Record<string, boolean | number | string>>;
+  activeAutoFlags?: Record<string, string | number | boolean>;
+  effectiveEnv?: Record<string, string | number | boolean>;
+  effectiveFlags?: Record<string, string | number | boolean> | string[];
+  activeFlags?: Record<string, string | number | boolean> | string[];
+  baselineFlags?: Record<string, string | number | boolean>;
+  reloaded?: boolean;
+  reloadNote?: string | null;
+  updatedAt?: string;
+}
+interface OptinAbArmResult {
+  arm?: string | { name?: string; is_baseline?: boolean };
+  name?: string;
+  flag?: string;
+  gain_pct?: number | null;
+  decode_tok_s_delta_pct?: number | null;
+  speedupPct?: number | null;
+  deltaPct?: number | null;
+  speedup_pct?: number | null;
+  delta_pct?: number | null;
+  bitExact?: boolean | null;
+  bit_exact?: boolean | null;
+  bit_exact_ok?: boolean | null;
+  bitExactOk?: boolean | null;
+  zeroSsd?: boolean | null;
+  zero_ssd?: boolean | null;
+  zero_ssd_ok?: boolean | null;
+  zeroSsdOk?: boolean | null;
+  winner?: boolean;
+}
+interface OptinAbStatusResponse {
+  status?: AbRunStatus | string;
+  dryRun?: boolean;
+  runs?: number;
+  results?: OptinAbArmResult[];
+  arms?: OptinAbArmResult[];
+  report?: {
+    mode?: string;
+    arms?: OptinAbArmResult[];
+    summary?: {
+      arms?: OptinAbArmResult[];
+    };
+  } | null;
+  winners?: string[] | Record<string, boolean | number | string>;
+  error?: string | null;
+  updatedAt?: string;
+}
 
 const TEMPLATE_VAR_RE = /\{(\d+)\}/g;
 
@@ -154,6 +213,67 @@ const LEVEL_TEXT_KEYS: Readonly<Record<string, Rx7800XtLocaleKey>> = {
   RED: 'levelRed',
 };
 
+const AB_STATUS_KEYS: Readonly<Record<AbRunStatus, Rx7800XtLocaleKey>> = {
+  idle: 'abStatusIdle',
+  running: 'abStatusRunning',
+  completed: 'abStatusCompleted',
+  failed: 'abStatusFailed',
+};
+
+const OPTIN_FLAGS: readonly { key: OptinFlagKey; descKey: Rx7800XtLocaleKey }[] = [
+  { key: 'STRATA_Q8_INPLACE', descKey: 'optinFlagQ8InplaceDesc' },
+  { key: 'STRATA_HIP_MMVQ_IL', descKey: 'optinFlagMmvqIlDesc' },
+  { key: 'STRATA_HIP_MMVQ_IL_RDNA3', descKey: 'optinFlagMmvqIlRdna3Desc' },
+  { key: 'STRATA_HIP_BF16_SHORT_W32', descKey: 'optinFlagBf16ShortW32Desc' },
+  { key: 'STRATA_PCIE_FAST_LINK', descKey: 'optinFlagPcieFastLinkDesc' },
+];
+
+const OPTIN_FLAG_KEY_SET = new Set<string>(OPTIN_FLAGS.map((f) => f.key));
+
+const DEFAULT_OPTIN_FLAGS: Readonly<OptinFlagsMap> = {
+  STRATA_Q8_INPLACE: false,
+  STRATA_HIP_MMVQ_IL: false,
+  STRATA_HIP_MMVQ_IL_RDNA3: false,
+  STRATA_HIP_BF16_SHORT_W32: false,
+  STRATA_PCIE_FAST_LINK: false,
+};
+
+const OPTIN_PRESETS: readonly { id: OptinPresetId; labelKey: Rx7800XtLocaleKey; flags: Readonly<OptinFlagsMap> }[] = [
+  {
+    id: 'safe_default',
+    labelKey: 'optinPresetSafe',
+    flags: { ...DEFAULT_OPTIN_FLAGS },
+  },
+  {
+    id: 'vram_saver',
+    labelKey: 'optinPresetVram',
+    flags: {
+      STRATA_Q8_INPLACE: true,
+      STRATA_HIP_MMVQ_IL: false,
+      STRATA_HIP_MMVQ_IL_RDNA3: false,
+      STRATA_HIP_BF16_SHORT_W32: false,
+      STRATA_PCIE_FAST_LINK: false,
+    },
+  },
+  {
+    id: 'all_optin',
+    labelKey: 'optinPresetAll',
+    flags: {
+      STRATA_Q8_INPLACE: true,
+      STRATA_HIP_MMVQ_IL: true,
+      STRATA_HIP_MMVQ_IL_RDNA3: true,
+      STRATA_HIP_BF16_SHORT_W32: true,
+      STRATA_PCIE_FAST_LINK: true,
+    },
+  },
+];
+
+const BASELINE_ACTIVE_FLAGS: readonly string[] = [
+  'STRATA_HIP_GRAPH=1',
+  'STRATA_HIPBLASLT_TABLE=on',
+  'STRATA_HIP_SAFE_CAP_MIB=15872',
+];
+
 const METRIC_ROW_STYLE: CSSProperties = { paddingBlock: 6 };
 const M0_STYLE: CSSProperties = { margin: 0 };
 const STACK_GAP_14: CSSProperties = { gap: 14 };
@@ -164,10 +284,14 @@ const DL_STYLE: CSSProperties = { gap: 2, marginTop: 8, marginBottom: 0 };
 const ROW_WRAP_8: CSSProperties = { gap: 8, flexWrap: 'wrap' };
 const ROW_WRAP_6: CSSProperties = { gap: 6, flexWrap: 'wrap' };
 const ALERT_HEADER_STYLE: CSSProperties = { gap: 6, alignItems: 'center', flexWrap: 'wrap' };
-const ACTION_ROW_STYLE: CSSProperties = { gap: 8, marginTop: 10 };
+const ACTION_ROW_STYLE: CSSProperties = { gap: 8, marginTop: 10, flexWrap: 'wrap' };
 const MT10_STYLE: CSSProperties = { marginTop: 10 };
 const MT12_STYLE: CSSProperties = { marginTop: 12 };
 const PROFILES_LIST_STYLE: CSSProperties = { gap: 8, marginTop: 8 };
+const OPTIN_ROW_STYLE: CSSProperties = { gap: 10, alignItems: 'center', paddingBlock: 4 };
+const OPTIN_TEXT_STYLE: CSSProperties = { minWidth: 0, flex: 1 };
+const ACTIVE_FLAGS_ROW_STYLE: CSSProperties = { gap: 6, flexWrap: 'wrap', marginTop: 6 };
+const AB_TABLE_STYLE: CSSProperties = { width: '100%', fontSize: 12 };
 
 function formatTemplate(template: string, values?: readonly unknown[]): string {
   if (!values) return template;
@@ -190,6 +314,147 @@ function isFin(v: unknown): v is number {
 function firstFin(...vals: unknown[]): number | null {
   for (const v of vals) {
     if (isFin(v)) return v;
+  }
+  return null;
+}
+
+function isFlagTruthy(v: unknown): boolean {
+  if (typeof v === 'boolean') return v;
+  if (typeof v === 'number') return v !== 0;
+  if (typeof v === 'string') {
+    const s = v.trim().toLowerCase();
+    return s === '1' || s === 'true' || s === 'on' || s === 'yes';
+  }
+  return false;
+}
+
+function normalizeOptinFlags(raw?: Partial<Record<string, boolean | number | string>> | null): OptinFlagsMap {
+  return {
+    STRATA_Q8_INPLACE: isFlagTruthy(raw?.STRATA_Q8_INPLACE),
+    STRATA_HIP_MMVQ_IL: isFlagTruthy(raw?.STRATA_HIP_MMVQ_IL),
+    STRATA_HIP_MMVQ_IL_RDNA3: isFlagTruthy(raw?.STRATA_HIP_MMVQ_IL_RDNA3),
+    STRATA_HIP_BF16_SHORT_W32: isFlagTruthy(raw?.STRATA_HIP_BF16_SHORT_W32),
+    STRATA_PCIE_FAST_LINK: isFlagTruthy(raw?.STRATA_PCIE_FAST_LINK),
+  };
+}
+
+function serializeOptinFlags(flags: Readonly<OptinFlagsMap>): OptinFlagsWireMap {
+  return {
+    STRATA_Q8_INPLACE: flags.STRATA_Q8_INPLACE ? '1' : '0',
+    STRATA_HIP_MMVQ_IL: flags.STRATA_HIP_MMVQ_IL ? '1' : '0',
+    STRATA_HIP_MMVQ_IL_RDNA3: flags.STRATA_HIP_MMVQ_IL_RDNA3 ? '1' : '0',
+    STRATA_HIP_BF16_SHORT_W32: flags.STRATA_HIP_BF16_SHORT_W32 ? '1' : '0',
+    STRATA_PCIE_FAST_LINK: flags.STRATA_PCIE_FAST_LINK ? '1' : '0',
+  };
+}
+
+function flagsEqual(a: Readonly<OptinFlagsMap>, b: Readonly<OptinFlagsMap>): boolean {
+  return OPTIN_FLAGS.every(({ key }) => a[key] === b[key]);
+}
+
+function extractActiveFlagEntries(
+  resp: OptinFlagsResponse | null,
+  savedFlags: Readonly<OptinFlagsMap>,
+): { label: string; isOptin: boolean }[] {
+  const seen = new Map<string, { label: string; isOptin: boolean }>();
+
+  const addEntry = (key: string, val: string) => {
+    const trimmedKey = key.trim();
+    if (!trimmedKey) return;
+    seen.set(trimmedKey, {
+      label: `${trimmedKey}=${val}`,
+      isOptin: OPTIN_FLAG_KEY_SET.has(trimmedKey),
+    });
+  };
+
+  const ingest = (source?: Record<string, string | number | boolean> | string[]) => {
+    if (!source) return;
+    if (Array.isArray(source)) {
+      for (const item of source) {
+        if (typeof item !== 'string' || !item.trim()) continue;
+        const eq = item.indexOf('=');
+        if (eq > 0) {
+          addEntry(item.slice(0, eq), item.slice(eq + 1));
+        } else {
+          addEntry(item, '1');
+        }
+      }
+      return;
+    }
+    for (const [k, v] of Object.entries(source)) {
+      if (v === false || v === null || v === undefined || v === '' || v === 0 || v === '0' || v === 'off') {
+        seen.delete(k.trim());
+        continue;
+      }
+      addEntry(k, typeof v === 'boolean' ? '1' : String(v));
+    }
+  };
+
+  for (const base of BASELINE_ACTIVE_FLAGS) {
+    const eq = base.indexOf('=');
+    addEntry(base.slice(0, eq), base.slice(eq + 1));
+  }
+  ingest(resp?.activeAutoFlags);
+  ingest(resp?.baselineFlags);
+  ingest(resp?.effectiveEnv ?? resp?.effectiveFlags ?? resp?.activeFlags);
+
+  for (const { key } of OPTIN_FLAGS) {
+    if (savedFlags[key]) {
+      addEntry(key, '1');
+    } else if (!resp?.effectiveEnv && !resp?.effectiveFlags && !resp?.activeFlags) {
+      seen.delete(key);
+    }
+  }
+
+  return Array.from(seen.values());
+}
+
+function extractAbArmName(row: OptinAbArmResult, idx: number): string {
+  if (typeof row.arm === 'string' && row.arm.trim()) return row.arm.trim();
+  if (row.arm && typeof row.arm === 'object' && typeof row.arm.name === 'string' && row.arm.name.trim()) {
+    return row.arm.name.trim();
+  }
+  if (typeof row.name === 'string' && row.name.trim()) return row.name.trim();
+  if (typeof row.flag === 'string' && row.flag.trim()) return row.flag.trim();
+  return `#${idx + 1}`;
+}
+
+function extractAbWinners(raw?: OptinAbStatusResponse['winners']): string[] {
+  if (!raw) return [];
+  if (Array.isArray(raw)) {
+    return raw.filter((w): w is string => typeof w === 'string' && w.trim().length > 0);
+  }
+  if (typeof raw === 'object') {
+    return Object.entries(raw)
+      .filter(([, v]) => isFlagTruthy(v))
+      .map(([k]) => k);
+  }
+  return [];
+}
+
+function normalizeAbStatus(raw?: string): AbRunStatus {
+  const s = (raw ?? '').trim().toLowerCase();
+  if (s === 'running' || s === 'in_progress') return 'running';
+  if (s === 'completed' || s === 'done' || s === 'ok' || s === 'passed') return 'completed';
+  if (s === 'failed' || s === 'error') return 'failed';
+  return 'idle';
+}
+
+function abStatusTone(status: AbRunStatus): PillTone {
+  if (status === 'completed') return 'accent';
+  if (status === 'running') return 'warn';
+  if (status === 'failed') return 'danger';
+  return 'plain';
+}
+
+function formatDeltaPct(val: number | null): string {
+  if (!isFin(val)) return '—';
+  return `${val >= 0 ? '+' : ''}${val.toFixed(1)}%`;
+}
+
+function firstBool(...vals: unknown[]): boolean | null {
+  for (const v of vals) {
+    if (typeof v === 'boolean') return v;
   }
   return null;
 }
@@ -244,6 +509,7 @@ export function Rx7800XtDrawer({
     [language],
   );
   const panelId = useId();
+  const activeFlagsId = useId();
   const mountedRef = useRef(true);
   const busyRef = useRef(false);
   const refreshAbortRef = useRef<AbortController | null>(null);
@@ -256,6 +522,11 @@ export function Rx7800XtDrawer({
   const [bootCheck, setBootCheck] = useState<BootCheckResponse | null>(null);
   const [ultraTelemetry, setUltraTelemetry] = useState<UltraTelemetryResponse | null>(null);
   const [governorStatus, setGovernorStatus] = useState<GovernorStatusResponse | null>(null);
+  const [optinResp, setOptinResp] = useState<OptinFlagsResponse | null>(null);
+  const [savedOptinFlags, setSavedOptinFlags] = useState<OptinFlagsMap>(() => ({ ...DEFAULT_OPTIN_FLAGS }));
+  const [draftOptinFlags, setDraftOptinFlags] = useState<OptinFlagsMap>(() => ({ ...DEFAULT_OPTIN_FLAGS }));
+  const [activeFlagsOpen, setActiveFlagsOpen] = useState(true);
+  const [abStatus, setAbStatus] = useState<OptinAbStatusResponse | null>(null);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -310,6 +581,30 @@ export function Rx7800XtDrawer({
     [loadInto],
   );
 
+  const loadOptinFlags = useCallback(
+    async (signal?: AbortSignal) => {
+      const sig = signal ?? refreshAbortRef.current?.signal;
+      try {
+        const data = await api.get<OptinFlagsResponse>('/api/rx7800xt/optin-flags', sig);
+        if (!mountedRef.current || sig?.aborted) return;
+        const parsed = data && typeof data === 'object' ? data : null;
+        setOptinResp(parsed);
+        const normalized = normalizeOptinFlags(parsed?.flags);
+        setSavedOptinFlags(normalized);
+        setDraftOptinFlags(normalized);
+      } catch {
+        if (mountedRef.current && !sig?.aborted) setOptinResp(null);
+      }
+    },
+    [],
+  );
+
+  const loadAbStatus = useCallback(
+    (signal?: AbortSignal) =>
+      loadInto((sig) => api.get<OptinAbStatusResponse>('/api/rx7800xt/optin-ab/status', sig), setAbStatus, signal),
+    [loadInto],
+  );
+
   useEffect(() => {
     if (!open) {
       refreshAbortRef.current?.abort();
@@ -325,19 +620,38 @@ export function Rx7800XtDrawer({
       void loadUltraTelemetry(ac.signal);
       void loadGovernorStatus(ac.signal);
     }
+    if (tab === 'tune') {
+      void loadOptinFlags(ac.signal);
+      void loadAbStatus(ac.signal);
+    }
     if (tab === 'tools') void loadProfiles(ac.signal);
     return () => ac.abort();
-  }, [open, tab, loadBootCheck, loadGovernorStatus, loadProfiles, loadTelemetry, loadUltraTelemetry]);
+  }, [open, tab, loadAbStatus, loadBootCheck, loadGovernorStatus, loadOptinFlags, loadProfiles, loadTelemetry, loadUltraTelemetry]);
 
-  const runAction = useCallback(async (fn: () => Promise<void>, okMessage: string) => {
+  const abState = normalizeAbStatus(abStatus?.status);
+  const abRunning = abState === 'running';
+
+  useEffect(() => {
+    if (!open || tab !== 'tune' || !abRunning) return;
+    const ac = new AbortController();
+    const id = window.setInterval(() => {
+      void loadAbStatus(ac.signal);
+    }, 3000);
+    return () => {
+      window.clearInterval(id);
+      ac.abort();
+    };
+  }, [open, tab, abRunning, loadAbStatus]);
+
+  const runAction = useCallback(async (fn: () => Promise<string | void>, okMessage: string) => {
     if (busyRef.current) return;
     busyRef.current = true;
     setBusy(true);
     setNotice('');
     setError('');
     try {
-      await fn();
-      if (mountedRef.current) setNotice(okMessage);
+      const customMessage = await fn();
+      if (mountedRef.current) setNotice(typeof customMessage === 'string' && customMessage.trim() ? customMessage : okMessage);
     } catch (e) {
       if (mountedRef.current) setError(e instanceof Error ? e.message : String(e));
     } finally {
@@ -478,6 +792,20 @@ export function Rx7800XtDrawer({
   const paretoDominant =
     ultraTelemetry?.pareto?.dominant ?? Boolean(ultraTelemetry?.overall?.allGreen);
 
+  const optinDirty = !flagsEqual(draftOptinFlags, savedOptinFlags);
+  const activeFlagEntries = useMemo(
+    () => extractActiveFlagEntries(optinResp, savedOptinFlags),
+    [optinResp, savedOptinFlags],
+  );
+  const abResults = useMemo(() => {
+    if (Array.isArray(abStatus?.report?.summary?.arms)) return abStatus.report.summary.arms;
+    if (Array.isArray(abStatus?.report?.arms)) return abStatus.report.arms;
+    if (Array.isArray(abStatus?.results)) return abStatus.results;
+    if (Array.isArray(abStatus?.arms)) return abStatus.arms;
+    return [];
+  }, [abStatus]);
+  const abWinners = useMemo(() => extractAbWinners(abStatus?.winners), [abStatus]);
+
   const profileItems = Array.isArray(profiles?.profiles) ? profiles.profiles : [];
   const currentLevelLabel = t(LEVEL_TEXT_KEYS[health?.level ?? ''] ?? 'levelOffline');
   const sessionCurrencyUnit = !language || language === 'ja' ? '円' : 'JPY';
@@ -516,6 +844,10 @@ export function Rx7800XtDrawer({
                 void loadBootCheck();
                 void loadUltraTelemetry();
                 void loadGovernorStatus();
+              }
+              if (tab === 'tune') {
+                void loadOptinFlags(ac.signal);
+                void loadAbStatus(ac.signal);
               }
               if (tab === 'tools') void loadProfiles(ac.signal);
             }}
@@ -645,30 +977,256 @@ export function Rx7800XtDrawer({
           ) : null}
 
           {tab === 'tune' ? (
-            <section aria-label={t('tuneTitle')}>
-              <Panel pad>
-                <PanelHead title={t('tuneTitle')} sub={t('tuneSub')} icon="gauge" />
-                <div className="row" style={ACTION_ROW_STYLE}>
-                  <Btn
-                    variant="primary"
-                    disabled={busy}
-                    aria-busy={busy}
-                    aria-label={t('tuneStart')}
-                    onClick={() => void runAction(async () => { await api.post('/api/rx7800xt/tune/start', { minutes: 15 }); }, t('tuneStart'))}
-                  >
-                    {t('tuneStart')}
-                  </Btn>
-                  <Btn
-                    disabled={busy}
-                    aria-busy={busy}
-                    aria-label={t('tuneStop')}
-                    onClick={() => void runAction(async () => { await api.post('/api/rx7800xt/tune/stop', {}); }, t('tuneStop'))}
-                  >
-                    {t('tuneStop')}
-                  </Btn>
-                </div>
-              </Panel>
-            </section>
+            <>
+              <section aria-label={t('tuneTitle')}>
+                <Panel pad>
+                  <PanelHead title={t('tuneTitle')} sub={t('tuneSub')} icon="gauge" />
+                  <div className="row" style={ACTION_ROW_STYLE}>
+                    <Btn
+                      variant="primary"
+                      disabled={busy}
+                      aria-busy={busy}
+                      aria-label={t('tuneStart')}
+                      onClick={() => void runAction(async () => { await api.post('/api/rx7800xt/tune/start', { minutes: 15 }); }, t('tuneStart'))}
+                    >
+                      {t('tuneStart')}
+                    </Btn>
+                    <Btn
+                      disabled={busy}
+                      aria-busy={busy}
+                      aria-label={t('tuneStop')}
+                      onClick={() => void runAction(async () => { await api.post('/api/rx7800xt/tune/stop', {}); }, t('tuneStop'))}
+                    >
+                      {t('tuneStop')}
+                    </Btn>
+                  </div>
+                </Panel>
+              </section>
+
+              <section aria-label={t('optinSectionTitle')}>
+                <Panel pad>
+                  <div className="row row--between" style={ROW_WRAP_8}>
+                    <PanelHead title={t('optinSectionTitle')} sub={t('optinSectionSub')} icon="sliders" />
+                    {optinDirty ? <Pill badge tone="warn">{t('optinUnsaved')}</Pill> : null}
+                  </div>
+                  <div className="row" style={ACTION_ROW_STYLE}>
+                    {OPTIN_PRESETS.map((preset) => {
+                      const isActive = flagsEqual(draftOptinFlags, preset.flags);
+                      const label = t(preset.labelKey);
+                      return (
+                        <Btn
+                          key={preset.id}
+                          size="sm"
+                          active={isActive}
+                          disabled={busy}
+                          aria-pressed={isActive}
+                          aria-label={label}
+                          onClick={() => setDraftOptinFlags({ ...preset.flags })}
+                        >
+                          {label}
+                        </Btn>
+                      );
+                    })}
+                  </div>
+                  <div className="stack" style={PROFILES_LIST_STYLE}>
+                    {OPTIN_FLAGS.map((flag) => {
+                      const checked = draftOptinFlags[flag.key];
+                      return (
+                        <div key={flag.key} className="row row--between" style={OPTIN_ROW_STYLE}>
+                          <div className="stack" style={{ ...STACK_GAP_2, ...OPTIN_TEXT_STYLE }}>
+                            <code className="small strong">{flag.key}</code>
+                            <span className="small muted">{t(flag.descKey)}</span>
+                          </div>
+                          <button
+                            type="button"
+                            role="switch"
+                            aria-checked={checked}
+                            aria-label={t('optinToggleLabel', [flag.key])}
+                            className="st-toggle"
+                            disabled={busy}
+                            onClick={() =>
+                              setDraftOptinFlags((prev) => ({
+                                ...prev,
+                                [flag.key]: !prev[flag.key],
+                              }))
+                            }
+                          />
+                        </div>
+                      );
+                    })}
+                  </div>
+                  <div className="row" style={ACTION_ROW_STYLE}>
+                    <Btn
+                      variant="primary"
+                      icon="refresh"
+                      disabled={busy}
+                      aria-busy={busy}
+                      aria-label={t('optinApplyReload')}
+                      onClick={() =>
+                        void runAction(async () => {
+                          const res = await api.post<OptinFlagsResponse>('/api/rx7800xt/optin-flags', {
+                            flags: serializeOptinFlags(draftOptinFlags),
+                            reload: true,
+                          });
+                          await loadOptinFlags();
+                          onRefreshHealth();
+                          return typeof res?.reloadNote === 'string' && res.reloadNote.trim()
+                            ? `${t('optinApplyDone')} (${res.reloadNote})`
+                            : t('optinApplyDone');
+                        }, t('optinApplyDone'))
+                      }
+                    >
+                      {t('optinApplyReload')}
+                    </Btn>
+                  </div>
+                  <div style={MT12_STYLE}>
+                    <Btn
+                      size="sm"
+                      variant="ghost"
+                      iconRight="chevron"
+                      aria-expanded={activeFlagsOpen}
+                      aria-controls={activeFlagsId}
+                      onClick={() => setActiveFlagsOpen((v) => !v)}
+                    >
+                      {t('optinActiveFlagsTitle', [String(activeFlagEntries.length)])}
+                    </Btn>
+                    {activeFlagsOpen ? (
+                      <div id={activeFlagsId} className="row" style={ACTIVE_FLAGS_ROW_STYLE}>
+                        {activeFlagEntries.map((entry) => (
+                          <Pill key={entry.label} badge tone={entry.isOptin ? 'accent' : 'plain'}>
+                            {entry.label}
+                          </Pill>
+                        ))}
+                      </div>
+                    ) : null}
+                  </div>
+                </Panel>
+              </section>
+
+              <section aria-label={t('abSectionTitle')}>
+                <Panel pad>
+                  <div className="row row--between" style={ROW_WRAP_8}>
+                    <PanelHead title={t('abSectionTitle')} sub={t('abSectionSub')} icon="bolt" />
+                    <Pill tone={abStatusTone(abState)} dot>{t(AB_STATUS_KEYS[abState])}</Pill>
+                  </div>
+                  <div className="row" style={ACTION_ROW_STYLE}>
+                    <Btn
+                      variant="primary"
+                      icon="play"
+                      disabled={busy || abRunning}
+                      aria-busy={busy || abRunning}
+                      aria-label={t('abRunBtn')}
+                      onClick={() =>
+                        void runAction(async () => {
+                          await api.post('/api/rx7800xt/optin-ab/run', { runs: 3 });
+                          await loadAbStatus();
+                        }, t('abRunStarted'))
+                      }
+                    >
+                      {t('abRunBtn')}
+                    </Btn>
+                    <Btn
+                      disabled={busy || abRunning}
+                      aria-busy={busy || abRunning}
+                      aria-label={t('abDryRunBtn')}
+                      onClick={() =>
+                        void runAction(async () => {
+                          await api.post('/api/rx7800xt/optin-ab/run', { dryRun: true, runs: 1 });
+                          await loadAbStatus();
+                        }, t('abDryRunStarted'))
+                      }
+                    >
+                      {t('abDryRunBtn')}
+                    </Btn>
+                    <Btn
+                      variant="primary"
+                      icon="check"
+                      disabled={busy || abRunning || abWinners.length === 0}
+                      aria-busy={busy}
+                      aria-label={t('abApplyWinnersBtn')}
+                      onClick={() =>
+                        void runAction(async () => {
+                          const res = await api.post<OptinFlagsResponse>('/api/rx7800xt/optin-ab/apply-winners', { reload: true });
+                          await loadOptinFlags();
+                          await loadAbStatus();
+                          onRefreshHealth();
+                          return typeof res?.reloadNote === 'string' && res.reloadNote.trim()
+                            ? `${t('abApplyWinnersDone')} (${res.reloadNote})`
+                            : t('abApplyWinnersDone');
+                        }, t('abApplyWinnersDone'))
+                      }
+                    >
+                      {abWinners.length > 0
+                        ? t('abApplyWinnersWithCount', [String(abWinners.length)])
+                        : t('abApplyWinnersBtn')}
+                    </Btn>
+                  </div>
+                  {abStatus?.error ? (
+                    <p className="small inline-error" role="alert" style={MT10_STYLE}>{abStatus.error}</p>
+                  ) : null}
+                  {abWinners.length > 0 ? (
+                    <p className="small muted" style={MT10_STYLE}>
+                      {t('abWinnersLabel', [abWinners.join(', ')])}
+                    </p>
+                  ) : null}
+                  {abResults.length > 0 ? (
+                    <div className="st-tablewrap" style={MT10_STYLE}>
+                      <table className="st-table" style={AB_TABLE_STYLE}>
+                        <thead>
+                          <tr>
+                            <th scope="col">{t('abColArm')}</th>
+                            <th scope="col" className="num">{t('abColDelta')}</th>
+                            <th scope="col">{t('abColBitExact')}</th>
+                            <th scope="col">{t('abColZeroSsd')}</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {abResults.map((row, idx) => {
+                            const armName = extractAbArmName(row, idx);
+                            const delta = firstFin(
+                              row.gain_pct,
+                              row.decode_tok_s_delta_pct,
+                              row.speedupPct,
+                              row.deltaPct,
+                              row.speedup_pct,
+                              row.delta_pct,
+                            );
+                            const bitExact = firstBool(row.bit_exact, row.bit_exact_ok, row.bitExact, row.bitExactOk);
+                            const zeroSsd = firstBool(row.zero_ssd, row.zero_ssd_ok, row.zeroSsd, row.zeroSsdOk);
+                            return (
+                              <tr key={`${armName}-${idx}`}>
+                                <td><code className="small">{armName}</code></td>
+                                <td className="num">{formatDeltaPct(delta)}</td>
+                                <td>
+                                  {bitExact === null ? (
+                                    '—'
+                                  ) : (
+                                    <Pill badge tone={bitExact ? 'accent' : 'danger'}>
+                                      {bitExact ? t('abPass') : t('abFail')}
+                                    </Pill>
+                                  )}
+                                </td>
+                                <td>
+                                  {zeroSsd === null ? (
+                                    '—'
+                                  ) : (
+                                    <Pill badge tone={zeroSsd ? 'accent' : 'danger'}>
+                                      {zeroSsd ? t('abPass') : t('abFail')}
+                                    </Pill>
+                                  )}
+                                </td>
+                              </tr>
+                            );
+                          })}
+                        </tbody>
+                      </table>
+                    </div>
+                  ) : (
+                    <p className="small muted" style={MT10_STYLE}>{t('abEmpty')}</p>
+                  )}
+                </Panel>
+              </section>
+            </>
           ) : null}
 
           {tab === 'tools' ? (

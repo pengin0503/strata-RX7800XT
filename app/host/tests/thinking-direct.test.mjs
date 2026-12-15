@@ -21,8 +21,8 @@ test('Off is sent as none and Max as high for Qwen (Max as max for Hy4-Flash); t
   assert.equal(strataChatOptions({ arch: 'hy4flash', thinking: 'Max', thinkingBudget: 999999 }).reasoning_budget_tokens, 262144);
 });
 
-test('the budget travels from the slider to the request', () => {
-  assert.match(composer, /CHAT_BUDGET_STEPS/);
+test('the budget travels from the composer menu to the request', () => {
+  assert.match(composer, /THINKING_BUDGETS/);
   assert.match(composer, /thinkingBudget: value/);
   assert.match(store, /const latestSess = state\.sessions\.find\(s => s.id === sessionId\);\s*const latestPrefs = latestSess\?\.preferences;/);
   assert.match(store, /thinkingBudget: latestPrefs\?\.thinkingBudget \?\? 0/);

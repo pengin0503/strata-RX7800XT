@@ -118,9 +118,15 @@ export function diffEnvFingerprint(prev, next) {
  *  - PR #8737: Blocked MTP flags (STRATA_MTP_COND_GRAPH, STRATA_MTP_DUAL_STREAM,
  *    STRATA_MTP_FAST_PROB_SAMPLE) and STRATA_MTP_Q8_SM60 must be unset or "0"
  *  - PR #8737: STRATA_MTP_STOCH_TAU / STRATA_MTP_CONF_TAU require STRATA_SPEC_PROB_GATE="top"
+ *  - Platform-aware STRATA_HIP_GRAPH: on Linux, "0", "1", or unset are all OK; Win11 WDDM requires "0"
+ *  - Linux gfx1101: STRATA_HIPBLASLT_TABLE must not be "off"
  */
-export function validateRx7800xtEnv(env = {}) {
+export function validateRx7800xtEnv(env = {}, options = {}) {
   const src = env && typeof env === 'object' ? env : {};
+  const opts = options && typeof options === 'object' ? options : {};
+  const normalizedPlatform = normalizeField(opts.platform ?? process.platform, 'linux').toLowerCase();
+  const isLinux = normalizedPlatform === 'linux';
+  const normalizedGpuArch = normalizeField(opts.gpuArch ?? src.STRATA_GPU_ARCH ?? 'gfx1101', 'gfx1101').toLowerCase();
   const checks = [];
   const issues = [];
 
@@ -172,6 +178,38 @@ export function validateRx7800xtEnv(env = {}) {
       detail: gate === '' ? '<unset>' : gate,
     });
     if (!gateOk) issues.push('pr8737_mtp_tau_requires_top_prob_gate');
+  }
+
+  const hipGraphRaw = normalizeField(src.STRATA_HIP_GRAPH, '');
+  const hipGraphNorm = hipGraphRaw.toLowerCase();
+  const hipGraphOk = isLinux
+    ? (hipGraphRaw === '' || hipGraphNorm === '0' || hipGraphNorm === '1')
+    : (hipGraphNorm === '0');
+  checks.push({
+    id: 'strata_hip_graph',
+    name: 'STRATA_HIP_GRAPH',
+    label: isLinux ? 'STRATA_HIP_GRAPH=0|1 or unset (Linux ROCm)' : 'STRATA_HIP_GRAPH=0 (Win11 WDDM)',
+    ok: hipGraphOk,
+    detail: hipGraphRaw === '' ? '<unset>' : hipGraphRaw,
+  });
+  if (!hipGraphOk) {
+    issues.push(isLinux ? 'invalid_strata_hip_graph' : 'win11_wddm_requires_strata_hip_graph_0');
+  }
+
+  if (isLinux && normalizedGpuArch === 'gfx1101') {
+    const hipblasltRaw = normalizeField(src.STRATA_HIPBLASLT_TABLE, '');
+    const hipblasltNorm = hipblasltRaw.toLowerCase();
+    const hipblasltOk = hipblasltNorm !== 'off' && hipblasltNorm !== '0' && hipblasltNorm !== 'false';
+    checks.push({
+      id: 'strata_hipblaslt_table',
+      name: 'STRATA_HIPBLASLT_TABLE',
+      label: 'STRATA_HIPBLASLT_TABLE!=off (Linux gfx1101)',
+      ok: hipblasltOk,
+      detail: hipblasltRaw === '' ? 'on (default)' : hipblasltRaw,
+    });
+    if (!hipblasltOk) {
+      issues.push('linux_gfx1101_hipblaslt_table_disabled');
+    }
   }
 
   return {

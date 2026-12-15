@@ -211,6 +211,7 @@ export function saferStart(config,hardware,model,failure){
   env.STRATA_ARENA_PIN_GIB=String(gib);
   return {config:{...config,env},words:`Windows would not lock as much memory as the model asked for, so Strata started again and locks ${gib} GB of the model instead of all of it. Replies may start a little slower.`,detail:`STRATA_ARENA_PIN_GIB=${gib}`};
  }
+ if(env.STRATA_ARENA_RAM_FALLBACK==='0'&&!ranOut)return null;
  if(['--resident-experts','--mmap-experts'].some(f=>args.includes(f)))return null;
  const at=args.indexOf('--resident-budget-gib');
  if(at>=0){

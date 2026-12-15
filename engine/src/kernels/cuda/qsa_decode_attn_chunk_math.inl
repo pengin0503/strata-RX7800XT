@@ -35,7 +35,7 @@
                 const int l = ((m & 1) << 4) | ((m & 2) << 2) | (m & 4) | ((m & 8) >> 2) | ((m & 16) >> 4);
                 float k8[8];
                 if constexpr (KV_MODE == 1 || KV_MODE == 3 || KV_MODE == 4) {
-                    load8_q8_prescaled<NT_KV>(k_q_row, l * 8, k_sc[(l * 8) / KV_Q8_GROUP], k8);
+                    load8_q8_prescaled<false, NT_KV>(k_q_row, l * 8, k_sc[(l * 8) / KV_Q8_GROUP], k8);
                 } else {
                     load8<KV_MODE, NT_KV>(p, false, row_c, l * 8, k8);
                 }
@@ -103,7 +103,7 @@
     STRATA_HIP_LDS_BARRIER();
 #if !defined(STRATA_MTP_PRESERVE_QUERY_TILE)
     // R28: Alias cell-major spt[CHUNK][G] and hoisted V-scales sv_scale into dead sq[G][HD] (zero extra LDS/barriers).
-    constexpr int kVScGroups = (KV_MODE == 1) ? (HD / KV_Q8_GROUP) : ((KV_MODE >= 2) ? (HD / QK4_0) : 0);
+    constexpr int kVScGroups = (KV_MODE == 1 || KV_MODE == kKvModeFp8) ? (HD / KV_Q8_GROUP) : ((KV_MODE >= 2) ? (HD / QK4_0) : 0);
     static_assert(CHUNK * G + kVScGroups * CHUNK <= G * HD, "spt + sv_scale exceeds dead sq LDS");
     float (*const spt)[G] = reinterpret_cast<float (*)[G]>(&sq[0][0]);
     float (*const sv_scale)[CHUNK] = reinterpret_cast<float (*)[CHUNK]>(&sq[0][0] + CHUNK * G);
@@ -128,7 +128,7 @@
     }
     STRATA_HIP_LDS_BARRIER();
     // values: thread t owns dimension t for all G heads (4-cell batched V loads, broadcast float4 spt fold, prescaled V).
-    const int vsc_idx = (KV_MODE == 1) ? (t / KV_Q8_GROUP) : (t / QK4_0);
+    const int vsc_idx = (KV_MODE == 1 || KV_MODE == kKvModeFp8) ? (t / KV_Q8_GROUP) : (t / QK4_0);
     float acc[G];
 #pragma unroll
     for (int h = 0; h < G; ++h) acc[h] = 0.0f;

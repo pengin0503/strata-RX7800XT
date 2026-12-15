@@ -4668,6 +4668,82 @@ def pre26_metal_defaults(env: dict, cfg: dict, *, platform_name: str | None = No
     return added
 
 
+
+_RX7800XT_LINUX_OPT_DEFAULTS = (
+    ("HIP_FORCE_DEV_KERNARG", "1"),
+    ("HSA_NO_SCRATCH_RECLAIM", "1"),
+    ("STRATA_HIP_SAFE_CAP_MIB", "15872"),
+    ("STRATA_HIP_GRAPH", "1"),
+    ("STRATA_HIP_VMM", "0"),
+    ("STRATA_HC_Q8", "0"),
+    ("STRATA_KV_FP8", "0"),
+    ("STRATA_HIPBLASLT_TABLE", "on"),
+    ("STRATA_HIPBLASLT_WORKSPACE_GROWTH", "1"),
+    ("STRATA_PREFILL_CPU_SHARE", "0"),
+    ("STRATA_ARENA_RAM_FALLBACK", "0"),
+    ("STRATA_SSD_KEEPALIVE", "0"),
+    # Verified ΔKLD=0.0 Wave S/T/U/X/AA gfx1101 flags
+    ("STRATA_WMMA_SPLITK_HINTS", "1"),
+    ("STRATA_IQ3S_MT1", "1"),
+    ("STRATA_PF_KQ_OCC", "1"),
+    ("STRATA_DP4A_K_USE_DSY", "1"),
+    ("STRATA_Q8_WAVE", "1"),
+    ("STRATA_ATTN_RDNA3_DPP", "0"),
+    ("STRATA_SCORES_DX_NQ16", "1"),
+    ("STRATA_QSA_PATTN_W32", "1"),
+    ("STRATA_QSA_DECODE_PERMLANE", "1"),
+    ("STRATA_RDNA3_WMMA_SWIZZLE", "1"),
+    ("STRATA_Q4_BF16_ROUTER", "1"),
+    ("STRATA_Q4_ELASTIC_MTP", "1"),
+    ("STRATA_Q4_HC_WAVE32_FUSE", "1"),
+    ("STRATA_Q4_MIXERS_WAVE32", "1"),
+    ("STRATA_Q4_MTP_WAVE32", "1"),
+    ("STRATA_Q4_PF_I8", "1"),
+    ("STRATA_MIX_PF_ASYNC_PLE", "1"),
+    ("STRATA_SYSFS_VRAM_ACCOUNTING", "1"),
+    ("STRATA_EXPERT_CACHE_PER_LAYER", "1"),
+    ("STRATA_GDN_VGPR_VERIFY", "0"),
+)
+
+_HIPBLASLT_OFF_WORDS = ("off", "0", "no", "false", "none", "disable", "disabled")
+
+
+def _is_rx7800xt_linux_hip_active(cfg: dict) -> bool:
+    if not sys.platform.startswith("linux") or gpu_all_off(cfg):
+        return False
+    backend = str(cfg.get("backend") or "").strip().lower()
+    if backend == "hip":
+        return True
+    if backend in ("cpu", "cuda", "sycl", "metal", "vulkan"):
+        return False
+    if is_mix_serve_config(cfg):
+        return True
+    exe = str(cfg.get("exe") or "").lower()
+    return "gfx1101" in exe or "rocm" in exe
+
+
+def _apply_rx7800xt_linux_opt_env(env: dict, cfg: dict) -> None:
+    """Apply verified RX 7800 XT (gfx1101, Linux ROCm) prefill & decode optimizations."""
+    # Always drop env vars that degrade 16K prefill / hang or override native gfx1101.
+    env.pop("GPU_MAX_HW_QUEUES", None)
+    env.pop("HSA_OVERRIDE_GFX_VERSION", None)
+    if env.get("STRATA_RX7800XT_AUTO_OPT") == "0" or env.get("STRATA_DEFAULTS") == "026":
+        return
+    for k, v in _RX7800XT_LINUX_OPT_DEFAULTS:
+        env.setdefault(k, v)
+    table_mode = str(env.get("STRATA_HIPBLASLT_TABLE") or "").strip().lower()
+    if not env.get("STRATA_HIPBLASLT_TUNING") and table_mode not in _HIPBLASLT_OFF_WORDS:
+        try:
+            from strata_control import hipblaslt_tuning as _ht
+            detected_archs = _ht.present_archs(cfg)
+        except Exception:
+            detected_archs = []
+        if not detected_archs or "gfx1101" in detected_archs:
+            tuning_file = Path(ROOT) / "tools" / "hip" / "gfx1101-hipblaslt-100500.txt"
+            if tuning_file.is_file():
+                env["STRATA_HIPBLASLT_TUNING"] = str(tuning_file)
+
+
 def child_env(cfg: dict, *, offline: bool = False) -> dict:
     """The engine's environment: the CUDA libraries setup installed (pip's nvidia packages, or the toolkit that
     compiled it) first on the library search path."""
@@ -4733,6 +4809,8 @@ def child_env(cfg: dict, *, offline: bool = False) -> dict:
         auto = hip_auto_devices(cfg, env)
         if auto:
             env["HIP_VISIBLE_DEVICES"] = ",".join(str(i) for i in auto)
+    if _is_rx7800xt_linux_hip_active(cfg):
+        _apply_rx7800xt_linux_opt_env(env, cfg)
     return env
 
 

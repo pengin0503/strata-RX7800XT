@@ -26,7 +26,7 @@ import stage_tuning  # noqa: E402
 #: (platform, variant) -> (archs of the package, hipBLASLt version it bundles, architectures that must carry a table)
 PACKAGES = {
     ("windows-x86_64", "rx9070"): (("gfx1200", "gfx1201"), 100500, {"gfx1201"}),
-    ("windows-x86_64", "rdna3"): (("gfx1100", "gfx1101", "gfx1102", "gfx1151"), 100500, {"gfx1100", "gfx1151"}),
+    ("windows-x86_64", "rdna3"): (("gfx1100", "gfx1101", "gfx1102", "gfx1151"), 100500, {"gfx1100", "gfx1101", "gfx1151"}),
     ("linux-x86_64", "rx9070"): (("gfx1200", "gfx1201"), 100200, set()),                    # no table for 1.2.0 on RDNA4 (docs/AMD_HIP.md)
     ("linux-x86_64", "rx7900"): (("gfx1100", "gfx1101", "gfx1102"), 100200, {"gfx1100"}),
     ("linux-x86_64", "halo"): (("gfx1151",), 100401, {"gfx1151"}),
@@ -156,10 +156,10 @@ class Decision(TempDir):
     def test_the_default_is_the_owners_decision(self):
         """A table changes the bits of the prompt's dense GEMMs (notes-021-hip.md); the owner chose: on by default for Strix Halo only."""
         self.assertFalse(ht.AUTO_USES_TABLE)
-        self.assertEqual(ht.AUTO_ARCHS, ("gfx1151", "gfx1150", "gfx1103"))
+        self.assertEqual(ht.AUTO_ARCHS, ("gfx1151", "gfx1150", "gfx1103", "gfx1101"))
 
     def test_auto_uses_the_table_on_strix_halo_only(self):
-        for arch, used in (("gfx1151", True), ("gfx1201", False), ("gfx1100", False)):
+        for arch, used in (("gfx1151", True), ("gfx1101", True), ("gfx1201", False), ("gfx1100", False)):
             root = self.root / arch
             root.mkdir()
             pkg = fake_package(root, tables=((arch, 100500),))
@@ -193,6 +193,31 @@ class Decision(TempDir):
         sysfs.write_text("-1\n", encoding="utf-8")
         cmdline.write_text("ro amdgpu.cwsr_enable=0 quiet\n", encoding="utf-8")
         self.assertIs(ht.amdgpu_cwsr_disabled(platform="linux", sysfs_path=sysfs, cmdline_path=cmdline), True)
+
+    def test_gfx1101_auto_resolves_from_local_build_without_tuning_subfolder(self):
+        local_build = self.root / "build-gfx1101-linux"
+        local_build.mkdir()
+        expected = TABLES / "gfx1101-hipblaslt-100500.txt"
+        self.assertTrue(expected.is_file())
+        d = ht.resolve(local_build, ["gfx1101"], environ=AUTO)
+        self.assertEqual(d.path, expected)
+        self.assertEqual(d.level, "info")
+        self.assertIn("gfx1101-hipblaslt-100500.txt", d.message)
+        # apply() injects STRATA_HIPBLASLT_TABLE=on and STRATA_HIPBLASLT_TUNING=<path>
+        cfg = {"backend": "hip", "env": {"STRATA_RESIDENT_PIN": "0"}}
+        lines = []
+        out = ht.apply(cfg, local_build, ["gfx1101"], environ=AUTO, say=lines.append)
+        self.assertIsNot(out, cfg)
+        self.assertEqual(out["env"][ht.SWITCH], "on")
+        self.assertEqual(out["env"][ht.ENGINE_VAR], str(expected))
+        self.assertEqual(out["env"]["STRATA_RESIDENT_PIN"], "0")
+        self.assertNotIn(ht.ENGINE_VAR, cfg["env"])
+        # explicit off or explicit user table is always honored
+        out_off = ht.apply(cfg, local_build, ["gfx1101"], environ={ht.SWITCH: "off"}, say=lambda _: None)
+        self.assertIs(out_off, cfg)
+        custom = str(self.root / "custom.txt")
+        out_custom = ht.apply(cfg, local_build, ["gfx1101"], environ={ht.ENGINE_VAR: custom}, say=lambda _: None)
+        self.assertIs(out_custom, cfg)
 
     def test_a_table_the_person_set_is_never_replaced(self):
         pkg = fake_package(self.root)

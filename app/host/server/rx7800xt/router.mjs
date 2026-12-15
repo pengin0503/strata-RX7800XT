@@ -28,6 +28,12 @@
  *   - GET  /api/rx7800xt/prefix-cache/stats -> radix-prefix-cache.mjs (hit-rate & snapshot stats)
  *   - GET  /api/rx7800xt/governor/status   -> multitask-governor.mjs (state & free-RAM headroom)
  *   - POST /api/rx7800xt/governor/evaluate -> multitask-governor.mjs (degradation/recovery plan)
+ * Opt-in experimental flags & paired A/B benchmark routes:
+ *   - GET  /api/rx7800xt/optin-flags      -> optin-control.mjs (specs, presets, flags, effectiveEnv)
+ *   - POST /api/rx7800xt/optin-flags      -> optin-control.mjs (save flags/preset + optional reload)
+ *   - POST /api/rx7800xt/optin-ab/run     -> optin-control.mjs (start paired A/B benchmark)
+ *   - GET  /api/rx7800xt/optin-ab/status  -> optin-control.mjs (A/B benchmark async state)
+ *   - POST /api/rx7800xt/optin-ab/apply-winners -> optin-control.mjs (persist A/B winners + optional reload)
  */
 import {
   VRAM_CAP_GIB,
@@ -40,7 +46,18 @@ import { createDocsPackEngine } from './docs-pack.mjs';
 import { createSseHub, createSseStream } from './sse-guard.mjs';
 import { RX7800XT_GSQ_RCO_PROFILES } from './gsq-rco-parity.mjs';
 import { validateRx7800xtEnv } from './env-fingerprint.mjs';
-import { detectOsRuntimeProfile, buildDrawerOsSummary } from './os-runtime-profile.mjs';
+import { detectOsRuntimeProfile, reportingOsRuntimeProfile, buildDrawerOsSummary } from './os-runtime-profile.mjs';
+import {
+  OPTIN_FLAG_SPECS,
+  OPTIN_PRESETS,
+  resolveOptinStorePath,
+  validateOptinFlags,
+  loadOptinFlags,
+  saveOptinFlags,
+  normalizeOptinFlagsWithDefaults,
+  createOptinAbRunner,
+} from './optin-control.mjs';
+import { LINUX_ROCM_RX7800XT_DEFAULTS } from '../native-control-spawn.mjs';
 
 const LOOPBACK_ADDRS = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1', 'localhost']);
 const DEFAULT_JPY_PER_KWH = 31;
@@ -174,6 +191,10 @@ export function createRx7800xtRouter({
   linuxTelemetryProvider = null,
   ultraTelemetryProvider = null,
   tunerController = null,
+  optinStorePath = null,
+  engineReloadHook = null,
+  onEngineReload = null,
+  optinAbRunner = null,
   workspaceRoot = process.cwd(),
   telemetryLoader = () => import('./hwinfo-vsb.mjs'),
   linuxTelemetryLoader = () => import('./linux-rocm-telemetry.mjs'),
@@ -214,6 +235,48 @@ export function createRx7800xtRouter({
   const voiceSseHub = createSseHub();
   let activeTelemetrySseClients = 0;
   let tunerState = { running: false, minutes: 15, startedAt: null, stopRequested: false };
+  const reloadHook = typeof engineReloadHook === 'function'
+    ? engineReloadHook
+    : (typeof onEngineReload === 'function' ? onEngineReload : null);
+  let abRunnerInstance = optinAbRunner ?? null;
+
+  function currentOptinStorePath() {
+    return optinStorePath ?? resolveOptinStorePath(env);
+  }
+
+  async function triggerEngineReload(reason, flags) {
+    if (typeof reloadHook === 'function') {
+      try {
+        const result = await reloadHook({ reason, flags });
+        const reloaded = result?.reloaded !== false;
+        const reloadNote = typeof result?.reloadNote === 'string'
+          ? result.reloadNote
+          : (typeof result?.note === 'string' ? result.note : 'Engine reload triggered.');
+        return { reloaded, reloadNote };
+      } catch (err) {
+        return {
+          reloaded: false,
+          reloadNote: `Engine reload failed: ${err instanceof Error ? err.message : String(err)}`,
+        };
+      }
+    }
+    return {
+      reloaded: false,
+      reloadNote: 'No engine reload hook configured; restart or reload the active model to apply new flags.',
+    };
+  }
+
+  function getOptinAbRunner() {
+    if (!abRunnerInstance) {
+      abRunnerInstance = createOptinAbRunner({
+        repoRoot: workspaceRoot,
+        storePath: optinStorePath,
+        env,
+        onReload: ({ reason, flags }) => triggerEngineReload(reason, flags),
+      });
+    }
+    return abRunnerInstance;
+  }
 
   function broadcastVoiceEvent(eventName, data) {
     const entry = { event: eventName, data, timestamp: new Date().toISOString() };
@@ -374,18 +437,29 @@ export function createRx7800xtRouter({
       const gwTimeoutRaw = env.STRATA_GATEWAY_HEADERS_TIMEOUT_MS;
       const gwTimeoutNum = gwTimeoutRaw !== undefined && gwTimeoutRaw !== '' ? Number(gwTimeoutRaw) : null;
       const gwTimeoutOk = gwTimeoutNum === null || gwTimeoutNum === 0 || (Number.isFinite(gwTimeoutNum) && gwTimeoutNum >= 60_000);
-      const envValidation = validateRx7800xtEnv(env);
+      const osProfile = reportingOsRuntimeProfile({ platform, env });
+      const expectedCapMib = osProfile ? osProfile.vramCapMiB : VRAM_CAP_MIB;
+      const safeCapRaw = env.STRATA_HIP_SAFE_CAP_MIB;
+      const safeCapTrimmed = safeCapRaw !== undefined && safeCapRaw !== null ? String(safeCapRaw).trim() : '';
+      const safeCapNum = safeCapTrimmed !== '' ? Number(safeCapTrimmed) : null;
+      const safeCapOk = safeCapNum === null || (Number.isFinite(safeCapNum) && safeCapNum > 0 && safeCapNum <= expectedCapMib);
+      const envValidation = validateRx7800xtEnv(env, { platform });
       const items = [
         { id: 'gpu_max_hw_queues', label: 'GPU_MAX_HW_QUEUES unset', ok: !env.GPU_MAX_HW_QUEUES, detail: env.GPU_MAX_HW_QUEUES || 'UNSET' },
         { id: 'strata_rdna23_spec', label: 'STRATA_RDNA23_SPEC unset', ok: !env.STRATA_RDNA23_SPEC, detail: env.STRATA_RDNA23_SPEC || 'UNSET' },
         ...envValidation.checks,
         { id: 'strata_hc_q8', label: 'STRATA_HC_Q8=0 (#8345)', ok: env.STRATA_HC_Q8 === '0', detail: env.STRATA_HC_Q8 ?? '<unset>' },
-        { id: 'strata_hip_graph', label: platform === 'linux' ? 'STRATA_HIP_GRAPH=0|1' : 'STRATA_HIP_GRAPH=0', ok: platform === 'linux' ? (env.STRATA_HIP_GRAPH === '0' || env.STRATA_HIP_GRAPH === '1') : env.STRATA_HIP_GRAPH === '0', detail: env.STRATA_HIP_GRAPH ?? '<unset>' },
+        { id: 'strata_hip_safe_cap_mib', label: `STRATA_HIP_SAFE_CAP_MIB <= ${expectedCapMib}${osProfile ? ` (${osProfile.id})` : ''}`, ok: safeCapOk, detail: safeCapTrimmed !== '' ? safeCapTrimmed : `${expectedCapMib} (default)` },
         { id: 'strata_hip_vmm', label: 'STRATA_HIP_VMM!=1 (#8720)', ok: env.STRATA_HIP_VMM !== '1', detail: env.STRATA_HIP_VMM ?? '<default-off>' },
         { id: 'strata_no_qwen4_memory_guard', label: 'STRATA_NO_QWEN4_MEMORY_GUARD!=0 (#8676)', ok: env.STRATA_NO_QWEN4_MEMORY_GUARD !== '0', detail: env.STRATA_NO_QWEN4_MEMORY_GUARD ?? '<unset>' },
         { id: 'strata_gateway_headers_timeout_ms', label: 'STRATA_GATEWAY_HEADERS_TIMEOUT_MS >= 60s or 0 (#8711)', ok: gwTimeoutOk, detail: gwTimeoutRaw ?? '900000 (default)' },
       ];
-      return sendJson(res, 200, { ok: items.every(i => i.ok), items });
+      return sendJson(res, 200, {
+        ok: items.every(i => i.ok),
+        profileId: osProfile?.id ?? null,
+        safeCapMib: expectedCapMib,
+        items,
+      });
     }
 
     if (method === 'GET' && path === '/api/rx7800xt/profiles') {
@@ -1196,6 +1270,153 @@ export function createRx7800xtRouter({
       }
       tunerState = { ...tunerState, running: false, stopRequested: true };
       return sendJson(res, 200, { ok: true, ...tunerState });
+    }
+
+    if (method === 'GET' && path === '/api/rx7800xt/optin-flags') {
+      const storePath = currentOptinStorePath();
+      const savedFlags = loadOptinFlags(storePath);
+      const flags = normalizeOptinFlagsWithDefaults(savedFlags);
+      const activeAutoFlags = { ...LINUX_ROCM_RX7800XT_DEFAULTS };
+      const effectiveEnv = {};
+      const autoOptDisabled = env?.STRATA_RX7800XT_AUTO_OPT === '0';
+      if (!autoOptDisabled) {
+        for (const [key, value] of Object.entries(LINUX_ROCM_RX7800XT_DEFAULTS)) {
+          effectiveEnv[key] = env?.[key] !== undefined ? env[key] : value;
+        }
+        for (const [key, value] of Object.entries(savedFlags)) {
+          if (env?.[key] === undefined) effectiveEnv[key] = value;
+        }
+      }
+      for (const spec of OPTIN_FLAG_SPECS) {
+        if (env?.[spec.key] !== undefined) {
+          effectiveEnv[spec.key] = env[spec.key];
+        } else if (effectiveEnv[spec.key] === undefined) {
+          effectiveEnv[spec.key] = flags[spec.key];
+        }
+      }
+      return sendJson(res, 200, {
+        ok: true,
+        specs: OPTIN_FLAG_SPECS,
+        presets: OPTIN_PRESETS,
+        flags,
+        savedFlags,
+        activeAutoFlags,
+        effectiveEnv,
+        storePath,
+      });
+    }
+
+    if (method === 'POST' && path === '/api/rx7800xt/optin-flags') {
+      const parsed = await readBodyOr400(req, res);
+      if (!parsed.ok) return;
+      const body = parsed.body;
+      const storePath = currentOptinStorePath();
+      const hasPreset = body.preset !== undefined && body.preset !== null && body.preset !== '';
+      const hasFlags = body.flags !== undefined;
+      const wantsReload = body.reload === true;
+
+      if (!hasPreset && !hasFlags && !wantsReload) {
+        return sendJson(res, 400, { ok: false, error: 'missing_flags_or_preset' });
+      }
+
+      let nextSaved = loadOptinFlags(storePath);
+      let appliedPreset = null;
+
+      if (hasPreset) {
+        if (typeof body.preset !== 'string' || !Object.hasOwn(OPTIN_PRESETS, body.preset)) {
+          return sendJson(res, 400, {
+            ok: false,
+            error: 'invalid_preset',
+            allowedPresets: Object.keys(OPTIN_PRESETS),
+          });
+        }
+        appliedPreset = body.preset;
+        nextSaved = { ...OPTIN_PRESETS[body.preset] };
+      }
+
+      if (hasFlags) {
+        let validated;
+        try {
+          validated = validateOptinFlags(body.flags);
+        } catch (err) {
+          return sendJson(res, 400, {
+            ok: false,
+            error: 'invalid_optin_flags',
+            detail: err instanceof Error ? err.message : String(err),
+          });
+        }
+        nextSaved = { ...nextSaved, ...validated };
+      }
+
+      if (hasPreset || hasFlags) {
+        saveOptinFlags(nextSaved, storePath);
+      }
+
+      const flags = normalizeOptinFlagsWithDefaults(nextSaved);
+      const reloadResult = wantsReload
+        ? await triggerEngineReload('optin_flags_update', flags)
+        : { reloaded: false, reloadNote: null };
+
+      return sendJson(res, 200, {
+        ok: true,
+        flags,
+        savedFlags: nextSaved,
+        preset: appliedPreset,
+        storePath,
+        reloaded: reloadResult.reloaded,
+        reloadNote: reloadResult.reloadNote,
+      });
+    }
+
+    if (method === 'POST' && path === '/api/rx7800xt/optin-ab/run') {
+      const parsed = await readBodyOr400(req, res);
+      if (!parsed.ok) return;
+      const body = parsed.body;
+      const runner = getOptinAbRunner();
+      const started = runner.start({
+        model: body.model,
+        engine: body.engine,
+        runs: body.runs !== undefined ? body.runs : 3,
+        dryRun: body.dryRun === true,
+      });
+      if (!started.ok) {
+        const status = started.error === 'already_running' ? 409 : 400;
+        return sendJson(res, status, {
+          ok: false,
+          error: started.error,
+          detail: started.detail ?? null,
+          ...(started.state ? { state: started.state } : {}),
+        });
+      }
+      return sendJson(res, 202, {
+        ok: true,
+        ...started.state,
+      });
+    }
+
+    if (method === 'GET' && path === '/api/rx7800xt/optin-ab/status') {
+      const runner = getOptinAbRunner();
+      return sendJson(res, 200, {
+        ok: true,
+        ...runner.getState(),
+      });
+    }
+
+    if (method === 'POST' && path === '/api/rx7800xt/optin-ab/apply-winners') {
+      const parsed = await readBodyOr400(req, res);
+      if (!parsed.ok) return;
+      const body = parsed.body;
+      const runner = getOptinAbRunner();
+      const applied = await runner.applyWinners({ reload: body.reload === true });
+      if (!applied.ok) {
+        const status = applied.error === 'benchmark_running' || applied.error === 'no_completed_run' ? 409 : 400;
+        return sendJson(res, status, {
+          ok: false,
+          error: applied.error,
+          detail: applied.detail ?? null,
+        });
+      }
+      return sendJson(res, 200, applied);
     }
 
     return sendJson(res, 404, { error: 'not_found', path });

@@ -75,9 +75,6 @@ bool q8_sm60_on() {
 #endif
 }
 bool q8_inplace_on() {
-#if defined(__HIPCC__)
-    return false;
-#else
     const bool yes = mmvq_env_flag("STRATA_Q8_INPLACE", false);
     if (yes) {
         static std::atomic<bool> logged{false};
@@ -85,7 +82,6 @@ bool q8_inplace_on() {
             std::fprintf(stderr, "strata q8 inplace: eligible dense Q8_0 matrices packed in-place (+0 MiB VRAM)\n");
     }
     return yes;
-#endif
 }
 #if !defined(__HIPCC__)
 int q8_inplace_min_out() {
@@ -234,9 +230,20 @@ bool q8_packed_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in,
         }
     }
 #endif
-    if (registry.empty() || (ncols > 1 && !g_multi_exact)) return false;   // packed = the EXACT layout only
+    if (registry.empty()) return false;
     const auto found = registry.find(weights);
-    if (found == registry.end() || found->second.n_in != n_in || found->second.n_out != n_out) return false;
+    if (found == registry.end()) return false;
+    const bool in_place = static_cast<const void*>(found->second.qs) == weights;
+    if (found->second.n_in != n_in || found->second.n_out != n_out) {
+        if (in_place) {
+            std::fprintf(stderr,
+                         "strata q8 inplace: shape mismatch on in-place tensor (registered %d x %d, called %d x %d, ncols=%d)\n",
+                         found->second.n_out, found->second.n_in, n_out, n_in, ncols);
+            std::abort();
+        }
+        return false;
+    }
+    if (!in_place && ncols > 1 && !g_multi_exact) return false;   // non-inplace packed = the EXACT layout only
     validate_shape(n_in, ncols, 32);
     validate_pointer(x_q8_1);
     validate_pointer(y);
@@ -426,21 +433,23 @@ bool native_q8_0_packed_eligible(int n_in, int n_out) {
 }
 
 bool native_q8_0_inplace_enabled() {
-#if defined(__HIPCC__)
-    return false;
-#else
     return q8_inplace_on();
-#endif
 }
 
 bool native_q8_0_inplace_eligible(int n_in, int n_out) {
 #if defined(__HIPCC__)
-    (void) n_in; (void) n_out;
-    return false;
+    return q8_packed_shape(n_in, n_out);
 #else
     return n_in >= 128 && n_in % 32 == 0 && n_out >= q8_inplace_min_out() &&
            q8sm60::smem_bytes(q8sm60::MAX_COLS, n_in) <= q8sm60::device_max_smem();
 #endif
+}
+
+bool native_q8_0_is_inplace(const void* weights) {
+    auto& reg = q8_packed_registry();
+    if (reg.empty() || !weights) return false;
+    const auto it = reg.find(weights);
+    return it != reg.end() && static_cast<const void*>(it->second.qs) == weights;
 }
 
 bool native_q8_0_packed_lookup(const void* gguf_weights, const int8_t** qs, const void** d_half,

@@ -203,22 +203,12 @@ export const CONTENT_FONT_RANGE = { min: CONTENT_FS_MIN, max: CONTENT_FS_MAX };
 
 export const CHAT_MODE_CHOICES: ChatMode[] = ['chat', 'manual', 'plan', 'bypass'];
 export const CHAT_EFFORT_CHOICES = ['Off', 'Low', 'Medium', 'High', 'Max'];
-/** The thinking-budget slider's detent steps (0 = no limit). Includes 768: 512 runs out and 1024 overshoots for the models pen tunes (Qwen4-35B-A3B / Qwen3.8-Flash-Next). Kept under the old name too, so existing imports keep working. */
-export const CHAT_BUDGET_STEPS: number[] = [0, 256, 512, 768, 1024, 2048, 4096, 8192, 16384, 32768];
-export const CHAT_BUDGET_CHOICES: number[] = CHAT_BUDGET_STEPS;
-/** The most a chat's thinking budget may be set to from the composer/defaults sliders. */
-export const CHAT_BUDGET_MAX = 32768;
+/** Upstream thinking-budget menu choices (0 = no limit). */
+export const CHAT_BUDGET_CHOICES: number[] = [0, 2048, 8192, 32768];
 
-/** A stored budget is kept as written when it is any integer in range (768 survives a reload); out of range clamps to the nearest bound instead of silently resetting to "no limit". */
 export function validThinkingBudget(value: unknown): number {
   const n = Number(value);
-  if (!Number.isFinite(n)) return 0;
-  return Math.min(CHAT_BUDGET_MAX, Math.max(0, Math.round(n)));
-}
-/** How a budget reads wherever it is shown: 0 is "No limit", whole thousands read as K (2048 → "2K"), anything else is the number itself (768 stays "768"). */
-export function formatThinkingBudget(value: number): string {
-  if (!value) return tr('No limit');
-  return value >= 1024 && value % 1024 === 0 ? `${value / 1024}K` : String(value);
+  return CHAT_BUDGET_CHOICES.includes(n) ? n : CHAT_DEFAULTS.thinkingBudget;
 }
 export const CHAT_DEFAULTS: ChatDefaults = { mode: 'manual', thinking: 'Medium', thinkingBudget: 0 };
 

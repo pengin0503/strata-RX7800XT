@@ -1,6 +1,6 @@
 /**
  * Custom builds: the person's own compatible fine-tunes, merges and quantizations of a model Strata's engines already run, kept in place
- * (.strata or .gguf files on their own disk). Control writes one run config per build (`strata-<family>-custom-<name>.json`, with `custom: true`);
+ * (.strata, .gguf, or .mix files on their own disk). Control writes one run config per build (`strata-<family>-custom-<name>.json`, with `custom: true`);
  * this file turns those installed rows into versions of their parent model, so they are listed beside the official builds and are picked the same way.
  * Pure logic only (no screen code): the cleaning of the name, the choice of group and the size figures.
  */
@@ -50,13 +50,13 @@ export function suggestedDisplayName(suggested: unknown, path: string): string {
   const fromCheck = cleanDisplayName(suggested);
   if (fromCheck) return fromCheck;
   const file = String(path ?? '').split(/[\\/]/).filter(Boolean).pop() ?? '';
-  return cleanDisplayName(file.replace(/-\d{5}-of-\d{5}(?=\.gguf$)/i, '').replace(/\.(gguf|strata)$/i, ''));
+  return cleanDisplayName(file.replace(/-\d{5}-of-\d{5}(?=\.(?:gguf|strata|mix)$)/i, '').replace(/\.(gguf|strata|mix)$/i, ''));
 }
 
 /** The file to hand to the installer for a custom build: the picked file itself (a folder can hold the official files too), else the checked folder. */
 export function customTarget(picked: string, modelDir: string | undefined, isCustom: boolean): string {
   const p = typeof picked === 'string' ? picked : '';
-  return isCustom && /\.(gguf|strata)$/i.test(p) ? p : (modelDir ?? p);
+  return isCustom && /\.(gguf|strata|mix)$/i.test(p) ? p : (modelDir ?? p);
 }
 
 const finite = (n: unknown): n is number => typeof n === 'number' && Number.isFinite(n) && n >= 0;

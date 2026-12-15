@@ -1,5 +1,5 @@
 import { tr } from '../lib/i18n';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState, type DragEvent } from 'react';
 import { Screen } from './layout';
 import { VersionPicker, versionName } from './VersionPicker';
 import { FamilySwitch } from './FamilySwitch';
@@ -21,7 +21,7 @@ import { plainFailureText } from '../lib/plain-errors';
 import { api } from '../lib/client';
 import { go, setSettingsSection, selectRemoteModel, pushToast } from '../lib/store';
 import { installedListPending, nativeAction, useNative, type NativeJob } from '../lib/native';
-import { saveLastLoadedModel } from '../lib/mixServeDesktopBridge.mjs';
+import { saveLastLoadedModel, loadLastLoadedModel, clearLastLoadedModel, type RememberedModelRecord } from '../lib/mixServeDesktopBridge.mjs';
 import { tuneEffective } from '../lib/native-tune';
 import { tunedFields } from '../lib/tune-values';
 import { shownVision, steadyNoReader } from '../lib/pictures-choice';
@@ -35,8 +35,49 @@ import { useImeKeys } from '../lib/ime-keys';
 import { NativePresets } from './NativePresets';
 import { NativeTune } from './NativeTune';
 import { NativeTuneBadge } from './NativeTuneBadge';
+import { loadsAsIs } from '../lib/load-decision';
 import { commitWarning } from '../lib/commit-warning';
 import { nativeCatalogModels, catalogVersionLabel, fetchesPictures, hasKvChoice, HY4_FAMILY, INKLING_FAMILY } from '../lib/native-catalog';
+const LOCAL_MODEL_FILE_RE = /\.(gguf|strata|mix)$/i;
+function isLocalModelFilePath(value: string): boolean {
+    const trimmed = value.trim();
+    if (!trimmed || trimmed.includes('\0')) return false;
+    return /^(?:\/|[A-Za-z]:[\\/])/.test(trimmed) && LOCAL_MODEL_FILE_RE.test(trimmed);
+}
+function decodeDroppedModelUri(line: string): string | null {
+    const raw = line.trim();
+    if (!raw || raw.startsWith('#')) return null;
+    if (/^file:\/\//i.test(raw)) {
+        let pathPart = raw.replace(/^file:\/\/(?:localhost)?/i, '');
+        try { pathPart = decodeURIComponent(pathPart); } catch { /* keep raw */ }
+        pathPart = pathPart.replace(/^\/([A-Za-z]:[\\/])/, '$1');
+        return isLocalModelFilePath(pathPart) ? pathPart : null;
+    }
+    return isLocalModelFilePath(raw) ? raw : null;
+}
+function extractDroppedLocalModel(dt: DataTransfer | null): { path: string | null; strippedName: string | null; sawFiles: boolean } {
+    if (!dt) return { path: null, strippedName: null, sawFiles: false };
+    const files = Array.from(dt.files ?? []);
+    let strippedName: string | null = null;
+    for (const f of files) {
+        const candidatePath = typeof (f as File & { path?: unknown }).path === 'string' ? (f as File & { path?: string }).path!.trim() : '';
+        if (candidatePath && isLocalModelFilePath(candidatePath)) {
+            return { path: candidatePath, strippedName: null, sawFiles: true };
+        }
+        if (!strippedName && typeof f.name === 'string' && LOCAL_MODEL_FILE_RE.test(f.name)) {
+            strippedName = f.name;
+        }
+    }
+    for (const mime of ['text/uri-list', 'text/plain']) {
+        const raw = dt.getData(mime);
+        if (!raw) continue;
+        for (const line of raw.split(/\r?\n/)) {
+            const parsed = decodeDroppedModelUri(line);
+            if (parsed) return { path: parsed, strippedName: null, sawFiles: true };
+        }
+    }
+    return { path: null, strippedName, sawFiles: files.length > 0 };
+}
 export function NativeModels({ onOtherModels, onReady, onImport, onConnectEngine }: {
     onOtherModels: () => void;
     onImport?: () => void;
@@ -57,6 +98,13 @@ export function NativeModels({ onOtherModels, onReady, onImport, onConnectEngine
     const mounted = useRef(true); useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
     const presetPending = useRef(false), visionPicks = useRef(new Map<string, string>());   // Read pictures per version: what the person set, or what the version opened with; later reports of the host never overwrite it
     const [deleting, setDeleting] = useState<string | null>(null);
+    const [remembered, setRemembered] = useState<RememberedModelRecord | null>(() => {
+        try { return loadLastLoadedModel(); } catch { return null; }
+    });
+    const [resumeDismissed, setResumeDismissed] = useState(false);
+    const [dragOver, setDragOver] = useState(false);
+    const [dropHint, setDropHint] = useState('');
+    const dragDepth = useRef(0);
     const families = nativeCatalogModels(native?.catalog?.families ?? [], native?.installed?.models);
     const selectedFamily = families.find(f => f.family === family || f.sizes.some(size => size.sourceFamily === family)) ?? families[0], selectedSize = selectedFamily?.sizes.find(s => s.id === size) ?? selectedFamily?.sizes[0];
     const isHy4Selected = selectedFamily?.family === HY4_FAMILY || selectedFamily?.family === INKLING_FAMILY;
@@ -90,13 +138,16 @@ export function NativeModels({ onOtherModels, onReady, onImport, onConnectEngine
         setResourceProfile(loadedSelected.resourceProfile); }, [loadedSelected?.id, loadedSelected?.resourceProfile]);
     useEffect(() => {
         if (!loadedSelected) return;
-        try { saveLastLoadedModel({
-            path: loadedSelected.model,
-            name: loadedSelected.label,
-            plePath: null,
-            format: 'native',
-            loadedAt: new Date().toISOString(),
-        }); } catch { /* ignore storage errors */ }
+        try {
+            const saved = saveLastLoadedModel({
+                path: loadedSelected.model,
+                name: loadedSelected.label,
+                plePath: null,
+                format: 'native',
+                loadedAt: new Date().toISOString(),
+            });
+            if (saved) setRemembered(saved);
+        } catch { /* ignore storage errors */ }
     }, [loadedSelected?.id, loadedSelected?.model, loadedSelected?.label]);
     // After a tuning, Expert mode shows the values the tuning set (the active preset's), not the ones the model was prepared with.
     const [tunedNow, setTunedNow] = useState<{ name: string; fields: ReturnType<typeof tunedFields> } | null>(null);
@@ -229,7 +280,7 @@ export function NativeModels({ onOtherModels, onReady, onImport, onConnectEngine
     // The model is on this computer and only its picture files are missing: the Load fetches those files itself (about 0.9 GB, once) and goes on; it does not run the installer again.
     const picturesByLoad = fetchesPictures(selectedSize, native?.packaged);
     async function load() { if (!selectedSize)
-        return; setPlan(null); setDrafterGb(null); await perform(async () => { if (installed?.ready && context === installed.context && (!selectedSize?.images || vision === 'no' || picturesByLoad || installed.images && installed.images !== 'off') && (!installed.kv || kv === installed.kv || kv === tunedNow?.fields.kv) && (lowRam === (installed.lowRamMode ?? 'auto') || lowRam === tunedNow?.fields.lowRam)) {
+        return; setPlan(null); setDrafterGb(null); await perform(async () => { if (installed && loadsAsIs(installed, { context, vision, kv, lowRam, imagesOffered: !!selectedSize?.images, picturesByLoad, tunedKv: tunedNow?.fields.kv, tunedLowRam: tunedNow?.fields.lowRam })) {
         const result = await nativeAction<NativeJob>('operations', { kind: 'load', args: { model: selectedSize.id, resourceProfile, vision: selectedSize?.images ? vision : 'no', ...(noReader ? { visionUnavailable: true } : {}), ...(contextPicked && !installed.contextChosen ? { contextChosen: true } : {}), multiple: expert && multiple, ...(draftingChoices ? { values: { drafting } } : {}), ...(roleCards.length > 1 ? (roles && (customRoles || savedDiffers) ? { gpuRoles: effectiveRoles, ...(!isHy4Selected ? { layerSplit: expert && cardsGpus.length > 1 ? split : 'auto' } : {}) } : cardsGpus.length ? { gpus: cardsGpus, gpusFromRecommendation: true, ...(!isHy4Selected ? { layerSplit: expert && cardsGpus.length > 1 ? split : 'auto' } : {}) } : {}) : {}) } });
         if (mounted.current && result?.id) setJobId(result.id);
     }
@@ -258,9 +309,116 @@ export function NativeModels({ onOtherModels, onReady, onImport, onConnectEngine
     // The drafter note belongs to the download that is running; the not-enough-disk message belongs to the version it was said for.
     useEffect(() => { if (!active) setDrafterGb(null); }, [!!active]);
     useEffect(() => { setPlan(null); }, [selectedSize?.id]);
+    const isRememberedLoaded = !!remembered && (native?.instances ?? []).some(
+        i => (i.status === 'ready' || i.status === 'loading') && (i.model === remembered.path || (!!remembered.name && i.label === remembered.name))
+    );
+    const showResumeBanner = !!remembered && !resumeDismissed && !isRememberedLoaded;
+    function openLocalModelPath(modelPath: string) {
+        const clean = modelPath.trim();
+        if (!clean) return;
+        window.location.hash = `#/models/local?path=${encodeURIComponent(clean)}`;
+        (onImport ?? onOtherModels)();
+    }
+    async function resumeLastModel() {
+        if (!remembered) return;
+        const exactInstalled = downloaded.find(m => m.ready && !m.retired && (m.model === remembered.path || m.config === remembered.path))
+            ?? (remembered.name ? downloaded.find(m => m.ready && !m.retired && (m.display_name === remembered.name || m.model_name === remembered.name)) : undefined);
+        if (exactInstalled) {
+            const v = allSizes.find(x => x.id === exactInstalled.model);
+            const fam = v ? families.find(x => x.sizes.includes(v)) : undefined;
+            if (fam) setFamily(fam.family);
+            if (v) setSize(v.id);
+            setError('');
+            setLoadedError('');
+            await perform(async () => {
+                const result = await nativeAction<NativeJob>('operations', {
+                    kind: 'load',
+                    args: {
+                        model: exactInstalled.model,
+                        resourceProfile: exactInstalled.resourceProfile ?? resourceProfile,
+                        vision: exactInstalled.visionEnabled ? (exactInstalled.visionDevice ?? 'yes') : 'no',
+                        multiple: expert && multiple,
+                    },
+                });
+                if (mounted.current && result?.id) setJobId(result.id);
+            });
+            return;
+        }
+        if (isLocalModelFilePath(remembered.path)) {
+            openLocalModelPath(remembered.path);
+            return;
+        }
+        const catalogMatch = allSizes.find(x => x.id === remembered.path || x.model === remembered.path);
+        if (catalogMatch) {
+            const fam = families.find(x => x.sizes.includes(catalogMatch));
+            if (fam) setFamily(fam.family);
+            setSize(catalogMatch.id);
+            return;
+        }
+        (onImport ?? onOtherModels)();
+    }
+    function dismissRemembered() {
+        setResumeDismissed(true);
+        setRemembered(null);
+        try { clearLastLoadedModel(); } catch { /* ignore storage errors */ }
+    }
+    const hasDragFiles = (e: DragEvent<HTMLDivElement>) => Array.from(e.dataTransfer?.types ?? []).some(t => t === 'Files' || t === 'text/uri-list');
+    function handleDragEnter(e: DragEvent<HTMLDivElement>) {
+        if (!hasDragFiles(e)) return;
+        e.preventDefault();
+        dragDepth.current += 1;
+        setDragOver(true);
+    }
+    function handleDragOver(e: DragEvent<HTMLDivElement>) {
+        if (!hasDragFiles(e)) return;
+        e.preventDefault();
+        e.dataTransfer.dropEffect = 'copy';
+        if (!dragOver) setDragOver(true);
+    }
+    function handleDragLeave(e: DragEvent<HTMLDivElement>) {
+        if (!hasDragFiles(e)) return;
+        dragDepth.current = Math.max(0, dragDepth.current - 1);
+        if (dragDepth.current === 0) setDragOver(false);
+    }
+    function handleDrop(e: DragEvent<HTMLDivElement>) {
+        if (!hasDragFiles(e)) return;
+        e.preventDefault();
+        e.stopPropagation();
+        dragDepth.current = 0;
+        setDragOver(false);
+        const dropped = extractDroppedLocalModel(e.dataTransfer);
+        if (dropped.path) {
+            setDropHint('');
+            openLocalModelPath(dropped.path);
+        } else if (dropped.strippedName) {
+            setDropHint(tr('Your browser hid the full path for "{0}". Use Browse local file to load it.', [dropped.strippedName]));
+        } else if (dropped.sawFiles) {
+            setDropHint(tr('Drop a local .gguf, .strata, or .mix model file, or use Browse local file.'));
+        }
+    }
     return <Screen plainHeader title={tr("Models")} actions={<Btn icon="sliders" aria-pressed={expert} aria-expanded={expert} aria-controls="native-expert-settings" onClick={() => { setExpert(v => !v); setMultiple(false); }}>{tr(expert ? 'Close expert mode' : 'Expert mode')}</Btn>}>
-  <div className="native-model-layout native-model-layout--fit">
+  <div className="native-model-layout native-model-layout--fit" style={{ position: 'relative' }} data-dropping={dragOver || undefined} onDragEnter={handleDragEnter} onDragOver={handleDragOver} onDragLeave={handleDragLeave} onDrop={handleDrop}>
    <div className="stack">
+    {showResumeBanner && remembered ? <section className="st-card native-resume-banner" role="region" aria-label={tr("Resume last model")} style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap', padding: '10px 14px' }}>
+     <span style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
+      <Icon name="clock" size={16}/>
+      <span style={{ minWidth: 0 }}>
+       <strong className="small">{tr("Resume last model")}</strong>{' '}
+       <span className="small muted">{remembered.name || remembered.path}</span>
+      </span>
+     </span>
+     <span style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+      <Btn size="sm" variant="primary" icon="play" disabled={pending || listPending || !!active || (!native?.available && !isLocalModelFilePath(remembered.path))} onClick={() => void resumeLastModel()}>{tr("Resume")}</Btn>
+      <Btn size="sm" variant="ghost" onClick={dismissRemembered}>{tr("Dismiss")}</Btn>
+     </span>
+    </section> : null}
+    {dropHint ? <section className="st-card native-drop-hint" role="status" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap', padding: '8px 14px' }}>
+     <span className="small muted" style={{ display: 'flex', alignItems: 'center', gap: 8 }}><Icon name="info" size={15}/>{dropHint}</span>
+     <span style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+      <Btn size="sm" variant="secondary" icon="folder" onClick={() => { setDropHint(''); (onImport ?? onOtherModels)(); }}>{tr("Browse local file")}</Btn>
+      <Btn size="sm" variant="ghost" onClick={() => setDropHint('')}>{tr("Dismiss")}</Btn>
+     </span>
+    </section> : null}
     {tr(retiredModels.length ? <section className="st-card native-retired" role="status">{retiredModels.map(m => <p key={m.model} className="small"><strong>{m.model_name ?? m.model}</strong> <span className="muted">{m.retired?.line}</span></p>)}</section> : null)}
     {tr(native && native.instances.length > 0 && expert ? <section className="st-card native-running"><h2 className="h4">{tr(native.instances.length === 1 ? 'Loaded model' : 'Loaded models')}</h2>{tr(native.instances.map(i => <div key={i.id}><span><strong>{tr(i.label)}</strong><small>{tr((i.gpus ?? []).length ? i.gpus.map((g, n) => `GPU ${g + 1}${i.gpus.length > 1 && n === i.gpus.length - 1 ? ' (Main)' : ''}`).join(' + ') : 'Automatic GPU')} · {tr(i.status === 'ready' ? i.phase : i.status)}{tr(native.defaultId === i.id ? ' · Chat default' : '')}</small>{tr(i.error ? <small className="inline-error">{tr(plainFailureText(i.error).message)}</small> : null)}</span>{tr(expert && multiple && native.defaultId !== i.id ? <Btn size="sm" variant="ghost" onClick={() => void loadedAction(`instances/${i.id}/default`)}>{tr("Use in chat")}</Btn> : null)}<Btn size="sm" disabled={pending || !!active} onClick={() => void loadedAction(`instances/${i.id}/unload`)}>{tr("Unload")}</Btn></div>))}{tr(loadedError ? <ErrorNotice message={loadedError} next={tr("Stop or answer the chat that is still using this model, then try again.")} onDismiss={() => setLoadedError('')}/> : null)}</section> : null)}
     <section className="st-card native-choice">{tr(families.length ? <div className="native-family-block"><div className="native-choice__head"><span className="native-choice__label">{tr("Model")}</span></div><FamilySwitch families={families} selected={selectedFamily?.family} onPick={f => { setFamily(f.family); setSize((f.sizes.find(s => native?.installed?.models.some(m => m.model === s.id && m.ready)) ?? f.sizes.find(s => s.files_on_disk) ?? f.sizes[0])?.id ?? ''); setVision('yes'); setError(''); setLoadedError(''); }}/></div> : null)}{tr(selectedFamily && (!selectedSize || selectedSize.needsNewerEngine) ? <><h2 className="h3">{tr("This model needs a newer engine.")}</h2><p className="small muted">{tr("Update your engine or import a local GGUF for this model.")}</p><Btn onClick={() => { setSettingsSection('About'); go('settings'); }}>{tr("Update engine")}</Btn><Btn variant="ghost" onClick={onImport ?? onOtherModels}>{tr("Use a local GGUF\u2026")}</Btn></> : null)}{tr(!selectedFamily && !listPending ? <><h2 className="h3">{tr("Set up Strata")}</h2><p className="small muted">{tr("Connect your local installation to choose an optimized model.")}</p><Btn variant="primary" onClick={onConnectEngine ?? (() => { setSettingsSection('About'); go('settings'); })}>{tr("Connect engine")}</Btn>{tr(native?.error ? <p className="small inline-error">{tr(native.error)}</p> : null)}<Btn variant="ghost" onClick={onOtherModels}>{tr("Other local models")}</Btn></> : null)}
@@ -296,6 +454,11 @@ export function NativeModels({ onOtherModels, onReady, onImport, onConnectEngine
     {tr(expert ? <section id="native-expert-settings" className="st-card native-execution"><h2 className="h4">{tr("Expert settings")}</h2>{tr(tunedNow ? <p className="small muted native-tuned-note">{tr("Showing the values of your tuning '{0}'.", [tunedNow.name])}</p> : null)}<label className="native-toggle"><span><strong>{tr("Run multiple models")}</strong><small>{tr("Loading another model keeps the others loaded.")}</small></span><button className="st-toggle" role="switch" aria-label={tr("Run multiple models")} aria-checked={multiple} onClick={() => setMultiple(v => !v)}/></label>{tr(cardsGpus.length > 1 && !isHy4Selected ? <label className="native-setting-row"><span><strong>{tr("Layer split")}</strong></span><input className="st-input" value={split} placeholder={tr("auto or 16,32")} {...ime.events} onKeyDown={e => { if (ime.owns(e) || e.nativeEvent.isComposing || e.keyCode === 229 || e.key === 'Process') { if (e.key === 'Enter' || e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); } return; } }} onChange={e => setSplit(e.target.value)}/></label> : null)}{tr(hasKvChoice(selectedFamily?.family) || !isHy4Selected ? <div className="native-field-grid" data-single={!hasKvChoice(selectedFamily?.family) || isHy4Selected || undefined}>{tr(hasKvChoice(selectedFamily?.family) ? <label className="input-field"><span>{tr("Context memory")}</span><Select ariaLabel={tr("Native KV format")} value={kv} options={KV_CHOICES.map(c => ({ value: c.value, label: c.label, title: c.hint }))} onChange={setKv}/>{tr(KV_CHOICES.find(c => c.value === kv)?.hint ? <small className="muted native-kv-hint">{tr(KV_CHOICES.find(c => c.value === kv)!.hint)}</small> : null)}</label> : null)}{tr(!isHy4Selected ? <label className="input-field"><span>{tr("Low-RAM mode")}</span><Select ariaLabel={tr("Native low RAM mode")} value={lowRam} options={['auto', 'resident', 'mmap'].map(v => ({ value: v, label: v === 'auto' ? 'Automatic' : v === 'resident' ? 'Keep experts in RAM' : 'Read experts from disk' }))} onChange={setLowRam}/></label> : null)}</div> : null)}{tr(installed ? <><NativeSettingsFile model={installed.model}/><NativeSettings model={installed.model}/></> : <p className="small muted native-unprepared-note">{tr("More engine parameters become available after preparing this version.")}</p>)}</section> : null)}
    </div>
    <aside className="stack stack--lg"><PcComputer gpuName={pcGpu?.name} ramGb={pcRam} vramGb={pcVram} vramAllGb={pcGpus.reduce((n, g) => n + (Number.isFinite(g.vram_gb) && g.vram_gb > 0 ? g.vram_gb : 0), 0) || undefined} loaded={loadedModels} selectedLoaded={!!selectedSize && loadedModels.some(m => m.id === selectedSize.id)} inUse={keptModels.length ? { ramGb: Math.round(keptRam), vramGb: Math.round(keptVramOn(chosenCards)) } : null} fit={selectedSize ? fitOn(selectedSize, labelHardware, true, { context, kv }) : null}/><section className="st-card"><h2 className="h4">{tr("Model files")}</h2><code className="native-path">{native?.downloadDirectory ?? installed?.dataFolder ?? native?.installed?.data_folder ?? 'Choose an installation'}</code><div className="model-files__actions"><Btn size="sm" variant="secondary" onClick={() => { setSettingsSection('Storage'); go('settings'); }}>{tr("Storage settings")}</Btn><Btn size="sm" variant="secondary" onClick={onOtherModels} className="other-models">{tr("Other local models\u2026")}</Btn></div></section><div className="native-api-link"><Btn size="sm" variant="ghost" icon="link" onClick={() => { setSettingsSection('Models'); go('settings'); }}>{tr("Connect an API model")}</Btn></div></aside>
+   {dragOver ? <div className="dropzone native-model-dropzone" aria-hidden="true" style={{ position: 'absolute', inset: 0, zIndex: 20, pointerEvents: 'none', display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', gap: 8, borderRadius: 12, border: '2px dashed var(--accent, #3b82f6)', background: 'color-mix(in srgb, var(--surface, #111) 88%, transparent)', backdropFilter: 'blur(4px)' }}>
+    <Icon name="model-file" size={28}/>
+    <strong>{tr("Drop a local model file to load")}</strong>
+    <span className="small muted">{tr("Supports .gguf, .strata, and .mix")}</span>
+   </div> : null}
   </div>
   
   <NativeDeleteDialog id={deleting} onClose={() => setDeleting(null)}/>

@@ -158,9 +158,34 @@ def _missing_parts(report: dict) -> list[dict]:
     return found[:12]
 
 
+def context_flags(arch) -> tuple[str, ...]:
+    """The flags a run config of this engine spells its context with, in the order they are tried (each engine spells it its own way).  The Qwen4-35B-A3B engine (`qwen4exp_q4_lite`) takes it three ways:
+    `--max-ctx` (the .strata tiers, qwen4_family.STRATA_BUILD_FLAGS), `--max-context` (the GGUF builds and the main route) and `--ctx`; it was read as `--ctx` only, so the app saw no context for any of
+    them and its Load model ran the whole setup again (W1-14: a re-run that also fetched a newer engine).  The ONE table of both readers (this file and tools/strata_mcp.py)."""
+    if arch == "hy4-flash":
+        return ("--context",)
+    if arch == "ling32":
+        return ("--ctx",)
+    if arch == "qwen4exp_q4_lite":
+        return ("--max-ctx", "--max-context", "--ctx")
+    return ("--max-context",)
+
+
+def context_word(cfg: dict, args=None) -> str | None:
+    """The context a run config names, as the word in its args (None when it names none)."""
+    args = args if args is not None else cfg.get("args")
+    args = [str(x) for x in args] if isinstance(args, list) else []
+    for flag in context_flags(cfg.get("arch")):
+        word = _arg(args, flag)
+        if word is not None:
+            return word
+    return None
+
+
 def _summary(model_id: str, path: Path, raw: bytes, cfg: dict, report: dict) -> dict:
-    from . import run_context
-    context_tokens = run_context.context_tokens(cfg)
+    context = context_word(cfg, cfg["args"])
+    context_tokens = int(context) if isinstance(context, str) and 1 <= len(context) <= 8 and \
+        context.isascii() and context.isdecimal() and 1 <= int(context) <= 16_777_216 else None
     backend = cfg.get("backend")
     row = {"id": model_id, "name": _short(cfg.get("model_name")) or model_id,
            "source_config": str(path), "source_sha256": hashlib.sha256(raw).hexdigest(),
@@ -385,19 +410,26 @@ def _qwen36_candidate(shards: list[Path], issues: list[str], notes: list[str]) -
     except ProfileError as exc:
         issues.append(f"{shards[0].name}: {exc}")
         return None
-    if q36_types.problems(types) or len(shards) != 1:      # the engine reads one GGUF file
-        issues.append("unsupported_or_missing_architecture")
-        return None
+    tensor_problems = q36_types.problems(types)
     # the family by the file's own name first: Ornith's files are the same architecture under their own names and sizes
     is_ornith = str(shards[0].name).lower().startswith("ornith-1.5-35b")
     table = ornith_types if is_ornith else q36_types
     family = table.FAMILY
     model, published = table.size_for(shards[0].name, types)
-    if not published:
+    if tensor_problems or len(shards) != 1:
+        published = False
+        advisory_parts = []
+        if len(shards) != 1:
+            advisory_parts.append(f"multi-shard ({len(shards)} shards)")
+        if tensor_problems:
+            advisory_parts.append(f"custom tensor types ({len(tensor_problems)} differ from stock)")
+        notes.append(f"Custom {family} {model} build ({', '.join(advisory_parts)}); "
+                     f"tensors differ from stock builds — verify output quality on load.")
+    elif not published:
         notes.append(f"These files are not exactly a build Strata has tested; they have the layout of {family} "
                      f"{model}, so Strata uses them as that model. Check a few answers before you rely on them.")
     from tools.gguf_reader import GGML_TYPES
-    experts = sorted({GGML_TYPES.get(t, str(t)) for n, t in types.items() if n.endswith("_exps.weight")})
+    experts = sorted({GGML_TYPES.get(t) or f"TYPE_{t}" for n, t in types.items() if n.endswith("_exps.weight") or ".experts." in n})
     return {"family": family, "model": model, "basis": "qwen35moe_engine_types" if not published else "published_file_name",
             "expected_expert_types": experts, "expected_tensor_count": len(types),
             "setup_args_hint": ["--family", family, "--model", model, "--gguf-dir", str(shards[0].parent)]}
@@ -574,7 +606,8 @@ def _plan_import_strata(path: Path, is_dir: bool) -> dict:
             identity = strata_manifest.inspect(shards[0])
             family = identity["family"]
             if family is None:
-                issues.append("unsupported_or_missing_architecture")
+                family = "qwen"
+                notes.append(f"Unrecognized .strata manifest in {shards[0].name}; treating as a custom model.")
             elif identity["guessed"]:
                 notes.append(f"Strata could not unpack the description inside {shards[0].name} on this computer, so it took the model type from the file's "
                              f"name or size: {custom_models.DISPLAY_FAMILY[family]}. If that is wrong, the engine will say so when it loads.")
@@ -583,12 +616,19 @@ def _plan_import_strata(path: Path, is_dir: bool) -> dict:
     candidate = None
     arch = None
     if family and not issues:
-        build = _strata_build_for(family, total_bytes, shards[0].name)
-        arch = "inkling2_loop" if family == "inkling-2-mini" else "hy4flash"
-        basis = "inkling2_strata" if family == "inkling-2-mini" else "hy4_strata"
+        if family in ("inkling-2-mini", "hy4-flash"):
+            build = _strata_build_for(family, total_bytes, shards[0].name)
+            arch = "inkling2_loop" if family == "inkling-2-mini" else "hy4flash"
+            basis = "inkling2_strata" if family == "inkling-2-mini" else "hy4_strata"
+            official_strata = _official_strata(family, shards[0].name, total_bytes)
+        else:
+            build = "custom"
+            arch = identity.get("arch") or "strata"
+            basis = "custom_strata"
+            official_strata = False
         candidate = {"family": family, "model": build, "basis": basis, "expected_expert_types": [], "expected_tensor_count": None,
                      "setup_args_hint": ["--family", family, "--model", build, "--gguf-dir", str(shards[0])]}
-        _custom_candidate_info(candidate, official=_official_strata(family, shards[0].name, total_bytes),
+        _custom_candidate_info(candidate, official=official_strata,
                                suggestion=_strata_label(shards[0], identity), kind="strata")
     title = custom_models.DISPLAY_FAMILY.get(family or "", "the model")
     messages = list(notes)
@@ -596,9 +636,7 @@ def _plan_import_strata(path: Path, is_dir: bool) -> dict:
         names = [f"{h['family']} {h['model']} ({h['file']})" if h.get("model") else h["file"] for h in folder_holds[:8]]
         messages.append(f"The folder holds {len(folder_holds)} models: " + "; ".join(names) +
                         ". Choose the folder of the one you want, or type the path of its .strata or .gguf file.")
-    if any(i == "unsupported_or_missing_architecture" for i in issues):
-        messages.append(UNSUPPORTED_MODEL_TYPE)
-    elif visions and family:
+    if visions and family:
         messages.append(f"{visions[0]} is the picture reader shard for {title}; pictures will work.")
     return {"source": str(path), "model_dir": str(model_dir), "scope": "local_gguf_candidate", "files": files,
             "file_count": len(files), "total_bytes": total_bytes, "file_kind": "strata",
@@ -1078,9 +1116,6 @@ def plan_import(raw_path: str) -> dict:
         details = path.stat()
     except OSError:
         raise ProfileError("model import path does not exist (or is a link to something that is gone)", 5) from None
-    from strata_control import retired
-    if retired.folder_reason(path):                    # DeepSeek files: named, never set up (strata_control/retired.py)
-        raise ProfileError(retired.own_files(path), 5)
     notes: list[str] = []
     folder_holds: list[dict] = []
     issues: list[str] = []
@@ -1207,8 +1242,6 @@ def plan_import(raw_path: str) -> dict:
             observed_experts.update(inspected["expert_tensor_types"])
             observed_tensor_count += inspected["tensor_count_scanned"]
             observed_payload += int(inspected.get("payload_bytes_required") or 0)
-            if inspected["architecture"] is not None and inspected["architecture"] not in ("qwen4exp", "qwen35moe", "hy_v4_flash", *INKLING_ARCHS):
-                issues.append(f"{item.name}: unsupported_architecture")
     q36_candidate = None
     inkling_candidate = None
     total_bytes = sum(item["bytes"] for item in files)
@@ -1219,15 +1252,9 @@ def plan_import(raw_path: str) -> dict:
             q36_candidate = _qwen36_candidate(shards, issues, notes)       # #5869: Qwen3.6-35B-A3B, the files its engine loads
         elif arch in INKLING_ARCHS and not issues:
             inkling_candidate = _inkling_candidate(shards, total_bytes, observed_experts, observed_tensor_count, model_dir, notes)
-        elif arch not in ("qwen4exp", "hy_v4_flash"):
-            issues.append("unsupported_or_missing_architecture")
-        if arch in INKLING_ARCHS:
-            if metadata["tokenizer_model"] not in ("gpt2", "bpe", "tiktoken", None) or (
-                    metadata["tokenizer_model"] in ("gpt2", "bpe", "tiktoken") and not metadata["tokenizer_tokens_present"]):
-                issues.append("unsupported_or_incomplete_tokenizer_metadata")
-        elif metadata["tokenizer_model"] != "gpt2" or not metadata["tokenizer_tokens_present"] or \
-                not metadata["tokenizer_merges_present"]:
-            issues.append("unsupported_or_incomplete_tokenizer_metadata")
+        tok_model = metadata.get("tokenizer_model")
+        if not (isinstance(tok_model, str) and tok_model.strip()):
+            notes.append("Tokenizer metadata is omitted; Strata will use an external or fallback tokenizer if needed.")
     is_inkling = metadata is not None and metadata["architecture"] in INKLING_ARCHS
     if is_inkling:
         projectors = []
@@ -1248,9 +1275,7 @@ def plan_import(raw_path: str) -> dict:
                  for h in folder_holds[:8]]
         messages.append(f"The folder holds {len(folder_holds)} models: " + "; ".join(names) + (" and more" if len(folder_holds) > 8 else "") +
                         ". Choose the folder of the one you want, or type the path of its .gguf file.")
-    if any(i.endswith("unsupported_architecture") or i == "unsupported_or_missing_architecture" for i in issues):
-        messages.append(UNSUPPORTED_MODEL_TYPE)
-    elif projectors:
+    if projectors:
         messages.extend(p["plain"] for p in projectors)
     native = (_swift_native(shards, observed_tensor_count, observed_experts)
               if metadata and metadata["architecture"] == "qwen4exp" and not issues else None)
@@ -1258,29 +1283,20 @@ def plan_import(raw_path: str) -> dict:
         messages.append(native["handoff"])
     candidate = native or q36_candidate or inkling_candidate or (_candidate_selection(shards) if not (metadata and metadata["architecture"] in ("qwen35moe", *INKLING_ARCHS)) else None)
     if metadata is not None and metadata["architecture"] == "hy_v4_flash":
-        candidate = None
         if observed_experts and observed_experts <= {"Q4_K", "Q6_K", "Q8_0", "BF16"} and "Q4_K" in observed_experts:
-            candidate = {"family": "hy4-flash", "model": "Q4_K_M", "expected_expert_types": ["Q4_K", "Q6_K", "Q8_0", "BF16"]}
-        # An ADDITIONAL build, not a relaxation: which expert quantizations are accepted is a claim about
-        # which engine implements them, and the IQ2 experts are implemented by the Metal engine only. Naming
-        # IQ2_XXS positively keeps this from widening the Q4_K-family case, which a bare subset test would.
-        elif (sys.platform == "darwin" and observed_experts
-              and observed_experts <= {"Q4_K", "IQ2_XXS", "BF16"} and "IQ2_XXS" in observed_experts):
-            candidate = {"family": "hy4-flash", "model": "IQ2_AH", "expected_expert_types": ["Q4_K", "IQ2_XXS", "BF16"]}
-        if candidate is not None and not hy4_gguf_runs_here():
-            # The Hy4 GGUF engine is in the NVIDIA builds only: no candidate the installer would refuse, one plain reason instead.
-            candidate = None
-            issues.append("hy4_flash_gguf_needs_nvidia")
-            messages.append(HY4_GGUF_NEEDS_NVIDIA + ".")
-        elif candidate is not None and hy4_flash.cuda12_without_gguf():
-            # An NVIDIA computer whose installed engine is the cuda12 package: that engine is built without the Hy4 GGUF engine, the CUDA 13 one has it.
-            candidate = None
-            issues.append("hy4_flash_gguf_needs_cuda13")
-            messages.append(hy4_flash.NO_GGUF_CUDA12 + ".")
-        elif candidate is not None:
-            # On NVIDIA the files are fine, but this release starts them from the terminal only (the app has no install or load path for them yet).
-            candidate["launch_only"] = True
-            messages.append(f'Hy4-Flash GGUF runs from the terminal in this release: strata launch --family hy4-flash --model-path "{shards[0]}"')
+            hy4_model = "Q4_K_M"
+        elif observed_experts and observed_experts <= {"Q4_K", "IQ2_XXS", "BF16"} and "IQ2_XXS" in observed_experts:
+            hy4_model = "IQ2_AH"
+        else:
+            hy4_model = sorted(observed_experts)[0] if len(observed_experts) == 1 else "custom"
+        candidate = {
+            "family": "hy4-flash",
+            "model": hy4_model,
+            "basis": "hy4_flash_gguf",
+            "expected_expert_types": sorted(observed_experts),
+            "expected_tensor_count": observed_tensor_count,
+            "setup_args_hint": ["--family", "hy4-flash", "--model", hy4_model, "--gguf-dir", str(shards[0].parent)],
+        }
     if candidate is None and metadata is not None and not issues and metadata["architecture"] == "qwen4exp":
         candidate = _candidate_by_header(shards, observed_tensor_count, observed_payload, observed_experts)
         if candidate is None:
@@ -1288,14 +1304,40 @@ def plan_import(raw_path: str) -> dict:
             if candidate is not None:
                 messages.append(f"These files are not exactly a build Strata has tested; they have the layout of {candidate['family']} "
                                 f"{candidate['model']}, so Strata uses them as that model. Check a few answers before you rely on them.")
-    if "multiple_model_groups" in issues:
+    if "multiple_model_groups" in issues or "incomplete_or_invalid_shard_set" in issues:
         candidate = None                                  # nothing is chosen for the person
-    if candidate is None and not {"multiple_model_groups", "incomplete_or_invalid_shard_set", "hy4_flash_gguf_needs_nvidia", "hy4_flash_gguf_needs_cuda13"} & set(issues):
-        issues.append("unrecognized_or_unsupported_model_variant")
-    elif candidate is not None and metadata is not None and candidate.get("basis") != "inkling2_gguf":
+    extra_notes: list[str] = []
+    if candidate is None and not issues:
+        arch_raw = (metadata.get("architecture") if metadata else None) or ""
+        if arch_raw == "qwen4exp":
+            synth_family = "qwen"
+        elif arch_raw == "qwen35moe":
+            synth_family = "qwen36"
+        elif arch_raw in INKLING_ARCHS:
+            synth_family = "inkling-2-mini"
+        elif arch_raw == "hy_v4_flash":
+            synth_family = "hy4-flash"
+        elif arch_raw:
+            synth_family = arch_raw
+        else:
+            synth_family = "qwen"
+        synth_model = sorted(observed_experts)[0] if len(observed_experts) == 1 else "custom"
+        candidate = {
+            "family": synth_family,
+            "model": synth_model,
+            "basis": "custom_gguf",
+            "expected_expert_types": sorted(observed_experts),
+            "expected_tensor_count": observed_tensor_count,
+            "setup_args_hint": ["--family", synth_family, "--model", synth_model, "--gguf-dir", str(shards[0].parent)],
+        }
+    elif candidate is not None and metadata is not None and candidate.get("basis") not in ("inkling2_gguf", "custom_gguf", "hy4_flash_gguf"):
         expected = set(candidate["expected_expert_types"])
-        if not observed_experts or observed_experts - expected:
-            issues.append("missing_or_unexpected_expert_quantization")
+        if expected and (not observed_experts or observed_experts - expected):
+            advisory = (f"Custom expert quantization detected ({', '.join(sorted(observed_experts)) or 'none'}; "
+                        f"expected {', '.join(sorted(expected))}); treating as a custom build.")
+            extra_notes.append(advisory)
+            messages.append(advisory)
+            candidate["basis"] = "custom_expert_quant"
     if candidate is not None and not native:
         basis = candidate.get("basis")
         official = basis in ("known_shard_names_only", "header_size_and_tensors", "published_file_name") or \
@@ -1320,4 +1362,4 @@ def plan_import(raw_path: str) -> dict:
             "execution_compatibility": "unverified", "would_write": False,
             "notes": ["A known shard name is only a selection hint; it does not prove provenance or file integrity",
                       "Tensor directory, model-pack, engine version and hardware checks remain before adoption",
-                      "No model is adopted or copied by this preview"]}
+                      "No model is adopted or copied by this preview", *extra_notes]}

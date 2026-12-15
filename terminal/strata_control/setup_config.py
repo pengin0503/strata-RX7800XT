@@ -27,6 +27,79 @@ from strata_control import atomic
 #: every size on a single-card Windows Strix Halo (no size threshold: a new model of unknown size could hang the same way).
 UMA_WIN_RESERVE_MIB = 700
 
+#: Verified Linux ROCm 10.2 RX 7800 XT (gfx1101, 15872 MiB headless cap) Delta-KLD=0.0 optimization defaults
+#: (core ROCm invariants + Wave S/T/U/X/AA flags; injected via setdefault so explicit user overrides always win).
+GFX1101_LINUX_OPT_ENV: dict[str, str] = {
+    "STRATA_HIPBLASLT_TABLE": "on",
+    "STRATA_HIPBLASLT_WORKSPACE_GROWTH": "1",
+    "STRATA_HIP_SAFE_CAP_MIB": "15872",
+    "STRATA_HIP_GRAPH": "1",
+    "STRATA_HIP_VMM": "0",
+    "STRATA_HC_Q8": "0",
+    "STRATA_KV_FP8": "0",
+    "HIP_FORCE_DEV_KERNARG": "1",
+    "HSA_NO_SCRATCH_RECLAIM": "1",
+    # Wave L / N-Q / S / T / U verified Delta-KLD=0.0 flags
+    "STRATA_WMMA_SPLITK_HINTS": "1",
+    "STRATA_IQ3S_MT1": "1",
+    "STRATA_PF_KQ_OCC": "1",
+    "STRATA_DP4A_K_USE_DSY": "1",
+    "STRATA_Q8_WAVE": "1",
+    "STRATA_ATTN_RDNA3_DPP": "0",
+    "STRATA_AVG_BLOB_SIZING": "1",
+    "STRATA_KV_GROW_COLD_VICTIM": "1",
+    "STRATA_SHADOW_SAM": "1",
+    "STRATA_ZEN5_PHYS_CAP": "1",
+    "STRATA_ZEN5_6WORKERS": "0",
+    "STRATA_SH_STREAM": "1",
+    "STRATA_RDNA_Q6K_V2": "1",
+    "STRATA_EXP8_DYN_LDS_NT": "1",
+    "STRATA_I8_IQ_DOWN": "1",
+    "STRATA_NATIVE_ROUTER_256": "1",
+    "STRATA_GDN_MMA": "1",
+    "STRATA_PLE_Q5_1_SIMD": "1",
+    "STRATA_HOST_EXPERT_SPILLOVER_ONLY": "1",
+    "STRATA_PLE_PREFETCH_OVERLAP": "1",
+    "STRATA_KV_ROT": "1",
+    "STRATA_QWEN4_SUBWARP": "1",
+    "STRATA_QWEN4_DRAFT_HEAD2": "1",
+    "STRATA_GDN_STATE_VEC2": "1",
+    "STRATA_TOPK_MULTI": "1",
+    "STRATA_SCORES_DX": "1",
+    "STRATA_KV_GROW_HOLD": "1",
+    # Wave X verified Delta-KLD=0.0 flags
+    "STRATA_ROUTE_WIN": "1",
+    "STRATA_QSA_ROWS": "1",
+    "STRATA_MTP_HIP_PRIO": "1",
+    "STRATA_ATTN_PRE75": "1",
+    "STRATA_VERIFY_QDEDUP": "1",
+    "STRATA_Q4_HC_WAVE32_FUSE": "1",
+    "STRATA_Q4_MIXERS_WAVE32": "1",
+    "STRATA_Q4_MTP_WAVE32": "1",
+    # Wave AA & Waves 11-18 bit-exact verified Delta-KLD=0.0 flags
+    "STRATA_SCORES_DX_NQ16": "1",
+    "STRATA_QSA_PATTN_W32": "1",
+    "STRATA_QSA_DECODE_PERMLANE": "1",
+    "STRATA_RDNA3_WMMA_SWIZZLE": "1",
+    "STRATA_GDN_VGPR_VERIFY": "0",
+    "STRATA_Q4_BF16_ROUTER": "1",
+    "STRATA_Q4_ELASTIC_MTP": "1",
+    "STRATA_SYSFS_VRAM_ACCOUNTING": "1",
+    "STRATA_EXPERT_CACHE_PER_LAYER": "1",
+    "STRATA_ZEN5_FAST_POOL": "1",
+    "STRATA_ZERO_SYNC_DECODE": "1",
+    "STRATA_ZERO_COPY_MOE_MAILBOX": "1",
+    "STRATA_DECODE_MEGA_FUSE": "1",
+    "STRATA_Q4_CONV_TILE": "1",
+    "STRATA_Q4_ROUTER_N": "1",
+    "STRATA_Q4_EAGER_VERIFY_OPT": "1",
+    "STRATA_MIX_MOE_DEDUP_VGPR128": "0",
+    "STRATA_MIX_BM64_TEMPLATE_SPLIT": "1",
+    "STRATA_MIX_PF_GPU_ROUTE_PLAN": "1",
+    "STRATA_Q4_GDN_CONV_FOLD": "1",
+    "STRATA_SPEC_PROB": "1",
+}
+
 
 @dataclass
 class SetupInputs:
@@ -461,6 +534,35 @@ def config_for(inp: SetupInputs, lib) -> SetupConfig:
             table = hipblaslt_table(gpu_arch, lib_dirs, meta.get("hipblaslt_version"), [eng / "tuning"])
             if table:
                 cfg.setdefault("env", {})["STRATA_HIPBLASLT_TUNING"] = str(table)
+        if gpu_arch and gfx_arch_is(gpu_arch, "gfx1101") and not WIN:
+            # Linux RX 7800 XT (gfx1101, Ubuntu 24.04.5 LTS, ROCm 10.2, 15872 MiB):
+            # Upgrade conservative `--prefill auto` to `--prefill auto:16384` unless explicitly overridden.
+            if getattr(a, "prefill", None) is None and "--prefill" in args[:-1]:
+                pf_idx = args.index("--prefill") + 1
+                if args[pf_idx] == "auto":
+                    args[pf_idx] = "auto:16384"
+            env = cfg.setdefault("env", {})
+            for k, v in GFX1101_LINUX_OPT_ENV.items():
+                env.setdefault(k, v)
+            # Resolve gfx1101-hipblaslt-*.txt from [eng / "tuning", ROOT / "tools" / "hip"] even when CONTROL is True.
+            if "STRATA_HIPBLASLT_TUNING" not in env:
+                table = (
+                    hipblaslt_table(gpu_arch, lib_dirs, (meta or {}).get("hipblaslt_version"), [eng / "tuning"])
+                    if eng else None
+                )
+                if not table:
+                    search_dirs = [
+                        *([Path(eng) / "tuning"] if eng else []),
+                        *([Path(ROOT) / "tools" / "hip"] if ROOT else []),
+                    ]
+                    for folder in search_dirs:
+                        if folder.is_dir():
+                            matches = sorted(folder.glob("gfx1101-hipblaslt-*.txt"), reverse=True)
+                            if matches:
+                                table = matches[0]
+                                break
+                if table:
+                    env.setdefault("STRATA_HIPBLASLT_TUNING", str(table))
         if GFX1103_OPT_IN and gpu_arch and gfx_arch_is(gpu_arch, "gfx1103") and not WIN:
             # the 780M's KFD queues are evicted (a GPU reset) while transparent huge pages move the pinned expert arena
             cfg.setdefault("env", {})["STRATA_NO_ARENA_THP"] = "1"

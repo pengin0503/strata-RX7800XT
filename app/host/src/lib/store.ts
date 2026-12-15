@@ -22,14 +22,7 @@ import { applyPlanFrame, applyQueueFrame, queueMessage } from './plan';
 import { timeSkipPrompt } from './time-skip';
 import type { PreviewArtifact } from './artifacts';
 import { lifecyclePolicy } from './lifecycle';
-import {
-  clearLastLoadedModel,
-  loadDesktopMixUiPrefs,
-  loadLastLoadedModel,
-  saveDesktopMixUiPrefs,
-  type DesktopMixRuntimeConfig,
-  type RememberedModelRecord,
-} from './mixServeDesktopBridge.mjs';
+import { saveLastLoadedModel } from './mixServeDesktopBridge.mjs';
 import { newestServingState } from './serving-state';
 import { photoData, uploadChatPhotos, photoHistorySlots, pendingChatPhotos, takeChatPhotos } from './chat-photos';
 import { readHistoryPictures, lostPicturesNote } from './history-pictures';
@@ -48,8 +41,6 @@ import {
   ARCHIVED_CHAT_RETENTION_MS,
   browserStorage,
   CHAT_BUDGET_CHOICES,
-  CHAT_BUDGET_STEPS,
-  formatThinkingBudget,
   CHAT_DEFAULTS,
   CHAT_EFFORT_CHOICES,
   CHAT_MODE_CHOICES,
@@ -86,7 +77,6 @@ import {
   applyStartFrame,
   applyStatsFrame,
   bootstrapTiming,
-  buildAutoTunePayload,
   createEngineAndUiActions,
   createStreamCoalescer,
   getWithRetry,
@@ -99,8 +89,6 @@ export {
   ARCHIVED_CHAT_RETENTION_MS,
   bootstrapTiming,
   CHAT_BUDGET_CHOICES,
-  CHAT_BUDGET_STEPS,
-  formatThinkingBudget,
   CHAT_DEFAULTS,
   CHAT_EFFORT_CHOICES,
   CHAT_MODE_CHOICES,
@@ -807,7 +795,6 @@ export async function sendMessage(text: string, options: { fromLoop?: boolean; g
         thinking: resolveDefaultThinking(state, sessionId),
         thinkingBudget: latestPrefs?.thinkingBudget ?? 0,
         mode: latestPrefs?.mode ?? 'manual',
-        ...buildAutoTunePayload(state, sessionId, body),
         workspaceId: workspaceIdForSession(state.workspaces, latestSess) ?? state.activeWorkspace,
       },
       (frame) => {
@@ -1013,60 +1000,3 @@ if (typeof matchMedia === 'function') {
   else mq?.addListener?.(onScheme);
 }
 
-export function extendActiveSessionThinkingBudget(nextBudget: number) {
-  if (!Number.isFinite(nextBudget)) return;
-  const clamped = Math.max(256, Math.min(4096, Math.round(nextBudget)));
-  try {
-    const mixPrefs = loadDesktopMixUiPrefs();
-    saveDesktopMixUiPrefs({ ...mixPrefs, thinkBudget: clamped });
-  } catch { /* restricted WebKitGTK storage */ }
-  if (state.activeSession) setChatPreferences(state.activeSession, { thinkingBudget: clamped });
-}
-
-let rxReloadInFlight = false;
-if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
-  window.addEventListener('strata:rx7800xt-mix-config', (ev: Event) => {
-    const detail = (ev as CustomEvent<Partial<DesktopMixRuntimeConfig> | undefined>).detail;
-    if (!detail) return;
-    const patch: NonNullable<Session['preferences']> = {};
-    // Legacy callers may send the full config. The bar sends budget only:
-    // changing it should not reset a separate temperature or context choice.
-    if (detail.budget) {
-      const cur = state.sessions.find(s => s.id === state.activeSession);
-      patch.rx7800xtOverrides = {
-        ...(cur?.preferences?.rx7800xtOverrides ?? {}),
-        ...(Number.isFinite(detail.temperature) ? { temperature: detail.temperature } : {}),
-        ...(Number.isFinite(detail.budget.nCtx) && detail.budget.nCtx > 0 ? { nCtx: detail.budget.nCtx } : {}),
-        ...(typeof detail.budget.osProfile === 'string' && detail.budget.osProfile ? { osProfile: detail.budget.osProfile } : {}),
-      };
-    }
-    if (typeof detail.thinkBudget === 'number' && Number.isFinite(detail.thinkBudget) && detail.thinkBudget >= 0) {
-      patch.thinkingBudget = detail.thinkBudget;
-    }
-    if (Object.keys(patch).length) setChatPreferences(state.activeSession ?? undefined, patch);
-  });
-
-  window.addEventListener('strata:rx7800xt-reload-model', (ev: Event) => {
-    if (rxReloadInFlight) return;
-    let detail = (ev as CustomEvent<RememberedModelRecord | undefined>).detail ?? null;
-    if (!detail) { try { detail = loadLastLoadedModel(); } catch { detail = null; } }
-    if (!detail?.path) { try { clearLastLoadedModel(); } catch { } go('models'); return; }
-    const finish = () => { rxReloadInFlight = false; };
-    const target = rememberedTarget(detail, nativeState(), state.library?.variants);
-    // The catalog may still be booting. Do not erase a valid model id just
-    // because this snapshot cannot resolve it yet.
-    if (!target) { go('models'); return; }
-    rxReloadInFlight = true;
-    if ('variant' in target) {
-      void loadVariant(target.variant).then(ok => {
-        if (ok) selectRemoteModel(null);
-        else go('models');
-      }).catch(() => { go('models'); }).finally(finish);
-      return;
-    }
-    const action = 'instance' in target
-      ? nativeAction(`instances/${target.instance}/default`)
-      : nativeAction('operations', { kind: 'load', args: { model: target.native } });
-    void action.then(() => { selectRemoteModel(null); }).catch(() => { go('models'); }).finally(finish);
-  });
-}

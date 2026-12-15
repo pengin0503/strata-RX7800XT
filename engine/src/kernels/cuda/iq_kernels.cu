@@ -53,8 +53,50 @@ static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "iq_kernels requires Wave32 on RX 7
 #include <type_traits>
 
 namespace strata::kernels {
+// STRATA_HIP_WAVE32_KERNELS (CMake option, OFF by default; upstream PR #9510): opt-in wave32 HIP IQ2/IQ3
+// decode kernel variants (SWAR sign negation, smaller IQ3 LDS staging without sign-mask tables, 24-bit scale
+// multiplies, Wave32 DPP reductions, LDS-only barriers).  OFF (default, and every CUDA / gfx906 build) keeps
+// the default kernels.
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && defined(STRATA_HIP_WAVE32_KERNELS) && STRATA_HIP_WAVE32_KERNELS
+#define STRATA_IQ_W32 1
+#if !defined(STRATA_IQ3_SWAR_NEG)
+#define STRATA_IQ3_SWAR_NEG 1
+#endif
+#else
+#define STRATA_IQ_W32 0
+#endif
+#if STRATA_IQ_W32 && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
+    defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__))
+#define STRATA_IQ_W32_DPP 1
+#else
+#define STRATA_IQ_W32_DPP 0
+#endif
+#if STRATA_IQ_W32
+// Carry-free branchless sign negation for IQ2/IQ3 codebooks on wave32 HIP (v_perm_b32 avoids quarter-rate v_mul_lo_u32).
+__device__ __forceinline__ int iq_sign_negate4(uint32_t g, uint32_t s4) {
+    const uint32_t t = __umul24(s4 & 0xFu, 0x00204081u) & 0x01010101u;
+    const uint32_t m = __builtin_amdgcn_perm(0u, 0x0000FF00u, t);
+    return (int) ((g ^ m) + t);
+}
+__device__ __forceinline__ uint32_t iq_ksigns8(uint32_t v) {
+    const uint32_t sv = v & 0x7Fu;
+    return sv | ((__popc(sv) & 1u) << 7);
+}
+// Exact signed 24-bit multiply (1-cycle v_mul_i32_i24 on RDNA vs 4-cycle v_mul_lo_u32) for IQ2/IQ3 sub-block scales.
+__device__ __forceinline__ int iq_mul24(int a, int b) { return __mul24(a, b); }
+#else
+__device__ __forceinline__ int iq_mul24(int a, int b) { return a * b; }
+#endif
 #include "iq_kernels_vecdot.cuh"
 #include "iq_kernels_split.cuh"
+// Opt-in staging barrier helper from upstream PR #9510 (iq_sync_lds under STRATA_HIP_WAVE32_KERNELS, else __syncthreads).
+__device__ __forceinline__ void iq_sync_lds_w32() {
+#if STRATA_IQ_W32
+    iq_sync_lds();
+#else
+    __syncthreads();
+#endif
+}
 #include "iq_kernels_rowdot.cuh"
 #include "iq_kernels_grouped.cuh"
 #include "iq_kernels_expdec_quant.cuh"
@@ -611,7 +653,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     const bool lds_gu = !nib_layout(L) && (em0 == 5 || em0 == 6 || em0 == 7 || em0 == 8) && ((kExpLds16 && L.gu_type == 16) || L.gu_type == 18 || L.gu_type == 21 || L.gu_type == 22 || L.gu_type == 23);
     if (lds_gu) {
         const dim3 gl((unsigned) ((2 * L.n_ff + LDS_RB - 1) / LDS_RB), (unsigned) cap_groups);
-        static const int gu_lowvgpr = env_int_or("STRATA_GU_LDS_LOWVGPR", 2);
+        const int gu_lowvgpr = env_int_or("STRATA_GU_LDS_LOWVGPR", 2);
         if (em0 >= 7 && gu_lowvgpr >= 1 && cap_entries <= 8) {
             const size_t sh1 = (size_t) (L.n_embd / 32) * sizeof(block_q8_1);
             switch (L.gu_type) {
@@ -722,7 +764,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     if ((em0d == 7 || em0d == 8) && lds_down_ok) {
         const dim3 gl((unsigned) ((L.n_embd + LDS_RB - 1) / LDS_RB), (unsigned) cap_groups);
         const size_t sh = (size_t) lds_nt * (size_t) (L.n_ff / 32) * sizeof(block_q8_1);
-        static const bool use_n16_split = [] {
+        const bool use_n16_split = [] {
             const char* v = std::getenv("STRATA_DOWN_LDS_N16");
 #if defined(__HIP_PLATFORM_AMD__)
             return v == nullptr || v[0] != '0';

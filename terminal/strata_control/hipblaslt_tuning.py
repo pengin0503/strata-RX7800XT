@@ -34,9 +34,10 @@ SWITCH = "STRATA_HIPBLASLT_TABLE"            # on | auto | off
 AUTO_USES_TABLE = False
 #: The owner's decision (2026-10-19): "auto" uses the table on these architectures only. gfx1151 (Strix Halo): a community A/B measured
 #: 251 -> 529 prompt tok/s (2.11x) with the table; on gfx1201 the gain was ~1% and decode lost ~2% (notes-021-hip.md), so it stays opt-in there.
-AUTO_ARCHS = ("gfx1151", "gfx1150", "gfx1103")
+AUTO_ARCHS = ("gfx1151", "gfx1150", "gfx1103", "gfx1101")
 ENGINE_VAR = "STRATA_HIPBLASLT_TUNING"       # what the engine reads: the path of one table
 TABLE_DIR = "tuning"                         # inside an engine package
+REPO_TOOLS_HIP = Path(__file__).resolve().parents[1] / "tools" / "hip"
 HEADER = "STRATA_HIPBLASLT_TUNING_V1"
 HEADER_V2 = "STRATA_HIPBLASLT_TUNING_V2"
 MIN_V2_VERSION = 100500                      # ROCm 10.2.0 (hipBLASLt 1.5.0): getAlgoName() kernel names are stable across >= 100500
@@ -217,8 +218,48 @@ def amdgpu_cwsr_disabled(*, platform: str | None = None,
     return None
 
 
+def _find_table_in(tables: dict[tuple[str, int], Path], arch: str, version: int | None) -> tuple[Path | None, int | None]:
+    """Locate the best matching tuning table for ``arch`` and ``version`` (or >= MIN_V2_VERSION when version is unknown)."""
+    if version is not None:
+        path = tables.get((arch, version))
+        if path is not None:
+            return path, version
+        if version >= MIN_V2_VERSION:
+            v2_cands = sorted(((v, p) for (a, v), p in tables.items()
+                               if a == arch and v >= MIN_V2_VERSION and header_format_version(p, arch, v) == 2),
+                              key=lambda item: item[0], reverse=True)
+            if v2_cands:
+                file_ver, path = v2_cands[0]
+                return path, file_ver
+        return None, None
+    cands = []
+    for (a, v), p in tables.items():
+        if a == arch and v >= MIN_V2_VERSION:
+            fmt = header_format_version(p, arch, v)
+            if fmt is not None:
+                cands.append((fmt, v, p))
+    if cands:
+        cands.sort(key=lambda item: (item[0], item[1]), reverse=True)
+        _, file_ver, path = cands[0]
+        return path, file_ver
+    return None, None
+
+
+def _decide_for_match(path: Path, arch: str, file_ver: int, *, environ=None, cfg: dict | None = None) -> Decision:
+    if not header_ok(path, arch, file_ver):
+        return Decision(None, f"hipBLASLt tuning table: {path.name} is not used, its header does not match its name; plain hipBLAS", "warn")
+    if mode(environ, cfg) == "auto" and not (AUTO_USES_TABLE or arch in AUTO_ARCHS):
+        return Decision(None, f"hipBLASLt tuning table: {path.name} is in this package and not used by default (faster prompts, but answers can differ "
+                              f"in the last digits); {SWITCH}=on uses it")
+    if mode(environ, cfg) == "auto" and arch == "gfx1103" and amdgpu_cwsr_disabled() is False:
+        return Decision(None, f"hipBLASLt tuning table: {path.name} skipped on gfx1103 because amdgpu.cwsr_enable is not 0 "
+                              f"(#6132/#6574; can trigger KFD/MES warm-up resets); add amdgpu.cwsr_enable=0 to kernel cmdline "
+                              f"or set {SWITCH}=on to force; plain hipBLAS", "warn")
+    return Decision(path, f"hipBLASLt tuning table: {path.name} (faster prompts; {SWITCH}=off turns it off)")
+
+
 def resolve(folder, archs_present, *, environ=None, cfg: dict | None = None) -> Decision:
-    """The table for an installed AMD engine package ``folder`` on a PC whose GPUs are ``archs_present`` (in the order the engine sees them).
+    """The table for an installed AMD engine package (or local build) ``folder`` on a PC whose GPUs are ``archs_present`` (in the order the engine sees them).
     Never raises; an empty message means there is nothing worth a line (not an AMD package, or the person chose already)."""
     folder = Path(folder)
     if switched_off(environ, cfg):
@@ -227,54 +268,58 @@ def resolve(folder, archs_present, *, environ=None, cfg: dict | None = None) -> 
     if chosen:
         return Decision(None, f"hipBLASLt tuning table: {chosen} (set by you; the engine checks it against this GPU and hipBLASLt)")
     tuning = folder / TABLE_DIR
-    if not tuning.is_dir():
-        return Decision(None, "")                      # a package without tables (CUDA, Metal, an older HIP package): nothing to say
     version = package_version(folder)
     archs = [a for a in archs_present if isinstance(a, str)]
-    if version is None:
-        return Decision(None, "hipBLASLt tuning table: not used, this engine package does not say which hipBLASLt it carries "
-                              "(BUILD.json hipblaslt_version); the prompt's dense matrix products use plain hipBLAS", "warn")
-    if not archs:
-        return Decision(None, "hipBLASLt tuning table: not used, this PC's AMD GPU architecture could not be read; plain hipBLAS", "warn")
-    tables = tables_in(tuning)
+    if tuning.is_dir():
+        if version is None:
+            return Decision(None, "hipBLASLt tuning table: not used, this engine package does not say which hipBLASLt it carries "
+                                  "(BUILD.json hipblaslt_version); the prompt's dense matrix products use plain hipBLAS", "warn")
+        if not archs:
+            return Decision(None, "hipBLASLt tuning table: not used, this PC's AMD GPU architecture could not be read; plain hipBLAS", "warn")
+        tables = tables_in(tuning)
+        for arch in dict.fromkeys(archs):
+            path, file_ver = _find_table_in(tables, arch, version)
+            if path is not None and file_ver is not None:
+                return _decide_for_match(path, arch, file_ver, environ=environ, cfg=cfg)
+        if REPO_TOOLS_HIP.is_dir():
+            repo_tables = tables_in(REPO_TOOLS_HIP)
+            for arch in dict.fromkeys(archs):
+                path, file_ver = _find_table_in(repo_tables, arch, version)
+                if path is not None and file_ver is not None:
+                    return _decide_for_match(path, arch, file_ver, environ=environ, cfg=cfg)
+        other = sorted({v for (a, v) in tables if a in archs})
+        if other:
+            return Decision(None, f"hipBLASLt tuning table: not used, this engine carries hipBLASLt {version} and the tables for {', '.join(dict.fromkeys(archs))} "
+                                  f"are for {', '.join(str(v) for v in other)} (solution ids are valid for one version only); plain hipBLAS", "warn")
+        return Decision(None, f"hipBLASLt tuning table: none for {', '.join(dict.fromkeys(archs))} with hipBLASLt {version}; plain hipBLAS")
+    if (folder / "BUILD.json").is_file() and version is None:
+        return Decision(None, "")                      # a package without tables (CUDA, Metal, an older HIP package): nothing to say
+    if not archs or not REPO_TOOLS_HIP.is_dir():
+        return Decision(None, "")
+    effective_version = version
+    if effective_version is None:
+        env_now = os.environ if environ is None else environ
+        rocm_root = env_now.get("ROCM_PATH") or "/opt/rocm"
+        effective_version = version_from_header(rocm_root)
+    repo_tables = tables_in(REPO_TOOLS_HIP)
     for arch in dict.fromkeys(archs):
-        path = tables.get((arch, version))
-        file_ver = version
-        if path is None and version >= MIN_V2_VERSION:
-            v2_cands = sorted(((v, p) for (a, v), p in tables.items()
-                               if a == arch and v >= MIN_V2_VERSION and header_format_version(p, arch, v) == 2),
-                              key=lambda item: item[0], reverse=True)
-            if v2_cands:
-                file_ver, path = v2_cands[0]
-        if path is None:
-            continue
-        if not header_ok(path, arch, file_ver):
-            return Decision(None, f"hipBLASLt tuning table: {path.name} is not used, its header does not match its name; plain hipBLAS", "warn")
-        if mode(environ, cfg) == "auto" and not (AUTO_USES_TABLE or arch in AUTO_ARCHS):
-            return Decision(None, f"hipBLASLt tuning table: {path.name} is in this package and not used by default (faster prompts, but answers can differ "
-                                  f"in the last digits); {SWITCH}=on uses it")
-        if mode(environ, cfg) == "auto" and arch == "gfx1103" and amdgpu_cwsr_disabled() is False:
-            return Decision(None, f"hipBLASLt tuning table: {path.name} skipped on gfx1103 because amdgpu.cwsr_enable is not 0 "
-                                  f"(#6132/#6574; can trigger KFD/MES warm-up resets); add amdgpu.cwsr_enable=0 to kernel cmdline "
-                                  f"or set {SWITCH}=on to force; plain hipBLAS", "warn")
-        return Decision(path, f"hipBLASLt tuning table: {path.name} (faster prompts; {SWITCH}=off turns it off)")
-    other = sorted({v for (a, v) in tables if a in archs})
-    if other:
-        return Decision(None, f"hipBLASLt tuning table: not used, this engine carries hipBLASLt {version} and the tables for {', '.join(dict.fromkeys(archs))} "
-                              f"are for {', '.join(str(v) for v in other)} (solution ids are valid for one version only); plain hipBLAS", "warn")
-    return Decision(None, f"hipBLASLt tuning table: none for {', '.join(dict.fromkeys(archs))} with hipBLASLt {version}; plain hipBLAS")
+        path, file_ver = _find_table_in(repo_tables, arch, effective_version)
+        if path is not None and file_ver is not None:
+            return _decide_for_match(path, arch, file_ver, environ=environ, cfg=cfg)
+    return Decision(None, "")
 
 
 def apply(cfg: dict, folder, archs_present=None, *, environ=None, say=print) -> dict:
-    """``cfg`` for a start from engine package ``folder``. One log line through ``say`` for an AMD package (nothing for other backends).
+    """``cfg`` for a start from engine package or local build ``folder``. One log line through ``say`` for an AMD package (nothing for other backends).
     The engine finds ``tuning/<arch>-hipblaslt-<version>.txt`` beside itself (src/prefill/gemm.cu: gfx1151 on its own, any card with
-    ``STRATA_HIPBLASLT_TABLE=on``), so no table path is put in the config any more.  What the engine cannot see is the run config's
-    ``"hipblaslt_table"``: a true / false there is passed as ``env[STRATA_HIPBLASLT_TABLE]`` = on / off (a copy; the shell's own switch
-    and a table the person named are left as they are)."""
+    ``STRATA_HIPBLASLT_TABLE=on``). When a table is resolved from the repo fallback (e.g. a local build without ``tuning/``) or auto-enabled
+    for ``gfx1101``, ``STRATA_HIPBLASLT_TABLE=on`` and ``STRATA_HIPBLASLT_TUNING=<path>`` are injected into ``cfg["env"]`` unless the user
+    explicitly set ``STRATA_HIPBLASLT_TABLE=off`` or ``STRATA_HIPBLASLT_TUNING``."""
     if cfg.get("backend") not in (None, "hip"):
         return cfg
     folder = Path(folder)
-    if not (folder / TABLE_DIR).is_dir() and package_version(folder) is None:
+    has_build_meta = (folder / "BUILD.json").is_file()
+    if not (folder / TABLE_DIR).is_dir() and package_version(folder) is None and (has_build_meta or not REPO_TOOLS_HIP.is_dir()):
         return cfg                                      # not a package with tables or a hipBLASLt version: nothing to decide
     if archs_present is None:
         archs_present = present_archs(cfg)
@@ -283,10 +328,23 @@ def apply(cfg: dict, folder, archs_present=None, *, environ=None, say=print) -> 
         say(("[strata] " if decision.level == "info" else "[strata] note: ") + decision.message)
     value = cfg.get("hipblaslt_table")
     env_now = os.environ if environ is None else environ
-    if isinstance(value, bool) and SWITCH not in (cfg.get("env") or {}) and not str(env_now.get(SWITCH, "")).strip() and not user_choice(environ, cfg):
-        out = dict(cfg)
-        out["env"] = {**(cfg.get("env") or {}), SWITCH: "on" if value else "off"}
-        return out
+    cfg_env = cfg.get("env") or {}
+    has_explicit_switch = SWITCH in cfg_env or bool(str(env_now.get(SWITCH, "")).strip())
+    if not user_choice(environ, cfg):
+        if decision.path is not None and not switched_off(environ, cfg):
+            from_fallback = decision.path.parent != (folder / TABLE_DIR)
+            is_gfx1101_auto = mode(environ, cfg) == "auto" and decision.path.name.startswith("gfx1101-")
+            if from_fallback or is_gfx1101_auto:
+                updates = {ENGINE_VAR: str(decision.path)}
+                if not has_explicit_switch:
+                    updates[SWITCH] = "on"
+                out = dict(cfg)
+                out["env"] = {**cfg_env, **updates}
+                return out
+        if isinstance(value, bool) and not has_explicit_switch:
+            out = dict(cfg)
+            out["env"] = {**cfg_env, SWITCH: "on" if value else "off"}
+            return out
     return cfg
 
 

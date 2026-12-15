@@ -371,6 +371,15 @@ Past about 135K cells (and from about 90K cells on a prompt read) the top-k sele
 the same ids as the reference radix. On an R9700 a fresh 500K-token prompt reads 34% faster than with the reference kernel
 (716 -> 962 tok/s; 1,284 tok/s with the exact scorer above).
 
+### Opt-in in-place Q8_0 packing (STRATA_Q8_INPLACE=1)
+
+`STRATA_Q8_INPLACE=1` (off by default) repacks eligible dense `Q8_0` matrices (`n_in` a multiple of 32 in 128..4096 and
+`n_out >= 2048`) in place at load time into separate `qs` and `d` planes with **+0 MiB** extra VRAM (unlike
+`STRATA_Q8_PACKED=1`, which allocates a second copy). On HIP, decode runs the bitwise-exact `native_q8_0_packed_kernel`
+(Delta-KLD = 0.0) and prefill dequantization reads the packed planes directly; paths that require raw GGUF `Q8_0`
+blocks (GDN megakernel, dense int8 tensor-core decode, and dense HIP MMQ prefill) automatically skip in-place packed
+matrices.
+
 ## Linux: verify timeouts while the kernel reclaims host memory
 
 A `verify: timed out at layer N` or "no progress for 60 s" message does not by itself mean a kernel bug. Two community

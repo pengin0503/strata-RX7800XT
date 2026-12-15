@@ -19,6 +19,7 @@ Pure functions, no I/O: setup.py, strata_cli/launch and tools/strata_mcp.py impo
 from __future__ import annotations
 
 import math
+import sys
 from typing import Any
 
 DENSE_GB = 5.0                 # = native-fit.ts DENSE_GB
@@ -473,6 +474,17 @@ def is_mac_metal_card(card: dict | None, backend: str = "") -> bool:
     return "apple" in text or "metal" in text
 
 
+def is_gfx1101_card(card: dict | None) -> bool:
+    """AMD Radeon RX 7800 XT / Navi 32 (gfx1101, 16 GiB discrete RDNA3)."""
+    if not isinstance(card, dict):
+        return False
+    arch = str(card.get("arch") or "").strip().lower()
+    if arch == "gfx1101" or arch.startswith("gfx1101:"):
+        return True
+    name = str(card.get("name") or "").lower()
+    return "rx 7800 xt" in name or "gfx1101" in name
+
+
 def unsloth_kv_default(vram_gb: float, ctx: int, uma: bool = False, explicit_kv: str | None = None) -> str:
     """#6354: default KV cache precision for Unsloth quants.
 
@@ -701,6 +713,8 @@ def unsloth_tier_plan(model: str, vram_gb: float, ram_gb: float, ctx: int = 3276
     elif adapt["mode"] == "mid_coverage_fast":
         flags += ["--adapt-every", str(adapt["adapt_every"]), "--adapt-swaps", str(adapt["adapt_swaps"]),
                   "--adapt-decay", f"{adapt['adapt_decay']:g}"]
+    if be == "hip" and sys.platform != "win32" and is_gfx1101_card(card) and est_slots > 0 and vram >= 15.0 and slack_mib >= 1024.0:
+        flags += ["--prefill", "auto:16384"]
 
     # Cold tier (RAM + SSD): never overcommit host RAM
     kv_ram_gb = (c * 13 * UNSLOTH_KV_BYTES_PER_TOK.get(kv, 1056) / 1e9) if kv_res is not None else 0.0

@@ -1,10 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
-import { build } from 'esbuild';
-import { KNOWN_KEYS, checkAndParseRunConfig, checkRunConfig, describeIssues, nearestKey } from '../server/run-config-check.mjs';
+import { fileURLToPath } from 'node:url';
+import { KNOWN_KEYS, checkAndParseRunConfig, checkRunConfig, checkRx7800XtWin11Env, describeIssues, nearestKey } from '../server/run-config-check.mjs';
 import { NATIVE_FIELDS } from '../server/native-settings.mjs';
 import { openTextFile, textEditorCommand } from '../server/open-text-file.mjs';
+import { LINUX_ROCM_RX7800XT_DEFAULTS, linuxRocmEnv } from '../server/native-control-spawn.mjs';
+import { saferStart } from '../server/native-resources.mjs';
 
 const good = `{
   "exe": "/opt/strata/strata",
@@ -127,9 +129,12 @@ test('the text editor: Notepad on Windows, text mode on a Mac, the system text-f
   assert.deepEqual(seen, [['xdg-open', '/s/strata-q.json']], 'with no text editor known the file’s own program opens it');
 });
 
-test('every issue sentence exists in all nine languages and keeps its slots', async () => {
+test('every issue sentence exists in all nine languages and keeps its slots', async t => {
+  let build;
+  try { ({ build } = await import('esbuild')); } catch { t.skip('esbuild not installed'); return; }
   const languages = ['en', 'zh', 'ja', 'de', 'es', 'ru', 'pt', 'ko', 'fr', 'he'];
-  const compiled = await build({ stdin: { contents: "export * from './src/lib/run-config-issues'; export * from './src/lib/i18n';", resolveDir: process.cwd() }, bundle: true, write: false, platform: 'node', format: 'esm' });
+  const hostRoot = fileURLToPath(new URL('..', import.meta.url));
+  const compiled = await build({ stdin: { contents: "export * from './src/lib/run-config-issues'; export * from './src/lib/i18n';", resolveDir: hostRoot }, bundle: true, write: false, platform: 'node', format: 'esm' });
   const { issueText, setTranslationLanguage, loadCatalog } = await import(`data:text/javascript;base64,${Buffer.from(compiled.outputFiles[0].text).toString('base64')}`);
   for (const l of ['zh', 'ja', 'de', 'es', 'ru', 'pt', 'ko', 'fr', 'he']) await loadCatalog(l);  // the non-English catalogs load on first use (src/lib/i18n.ts loadCatalog); load them before the first tr()
   const samples = [
@@ -205,4 +210,87 @@ test('the start check matches serve limits and rejects conflicting sampling alia
   };
   assert.deepEqual(checkAndParseRunConfig(JSON.stringify(cfg)), { ok: true, issues: [], config: cfg });
   assert.equal(checkRunConfig('{"max_queue":4096,"queue_timeout":600}').ok, true);
+});
+
+test('RX 7800 XT HIP env checks: STRATA_HIP_GRAPH=1 is safe on Linux ROCm 10.2, flagged only on Windows; GPU_MAX_HW_QUEUES warns on all platforms', () => {
+  const rxHw = { gpus: [{ name: 'AMD Radeon RX 7800 XT', vendor: 'amd', arch: 'gfx1101', vram_gb: 16 }] };
+
+  // Direct checkRx7800XtWin11Env: Linux never warns on STRATA_HIP_GRAPH=1, still warns on GPU_MAX_HW_QUEUES.
+  assert.deepEqual(checkRx7800XtWin11Env({ STRATA_HIP_GRAPH: '1' }, { platform: 'linux' }), []);
+  if (process.platform === 'linux') {
+    assert.deepEqual(checkRx7800XtWin11Env({ STRATA_HIP_GRAPH: '1' }), []);
+    assert.deepEqual(checkRx7800XtWin11Env({ GPU_MAX_HW_QUEUES: '2', STRATA_HIP_GRAPH: '1' }).map(w => w.code), ['win11-hip-hw-queues']);
+  }
+  assert.deepEqual(
+    checkRx7800XtWin11Env({ GPU_MAX_HW_QUEUES: '2', STRATA_HIP_GRAPH: '1' }, { platform: 'win32' }).map(w => w.code),
+    ['win11-hip-hw-queues', 'win11-hip-graph'],
+  );
+  assert.deepEqual(
+    checkRx7800XtWin11Env({ STRATA_HIP_GRAPH: 'true' }, { profile: 'win11_wddm' }).map(w => w.code),
+    ['win11-hip-graph'],
+  );
+
+  // Full run-config check on Linux RX 7800 XT: STRATA_HIP_GRAPH=1 produces zero issues; GPU_MAX_HW_QUEUES warns non-blocking.
+  const linuxOk = checkRunConfig(JSON.stringify({ env: { STRATA_HIP_GRAPH: '1' } }), { hardware: rxHw, platform: 'linux', env: {} });
+  assert.deepEqual(linuxOk, { ok: true, issues: [] });
+
+  const linuxQueue = checkRunConfig(JSON.stringify({ env: { GPU_MAX_HW_QUEUES: '4', STRATA_HIP_GRAPH: '1' } }), { hardware: rxHw, platform: 'linux', env: {} });
+  assert.equal(linuxQueue.ok, true);
+  assert.deepEqual(linuxQueue.issues.map(i => [i.level, i.code]), [['warning', 'rx7800xt-hip-hw-queues']]);
+
+  // Without hardware context, GPU_MAX_HW_QUEUES still warns on all platforms while STRATA_HIP_GRAPH=1 does not.
+  const noHwQueue = checkRunConfig(JSON.stringify({ env: { GPU_MAX_HW_QUEUES: '2', STRATA_HIP_GRAPH: '1' } }));
+  assert.equal(noHwQueue.ok, true);
+  assert.deepEqual(noHwQueue.issues.map(i => [i.level, i.code]), [['warning', 'rx7800xt-hip-hw-queues']]);
+
+  // Explicit Windows profile still warns on both GPU_MAX_HW_QUEUES and STRATA_HIP_GRAPH=1.
+  const winBoth = checkRunConfig(JSON.stringify({ env: { GPU_MAX_HW_QUEUES: '4', STRATA_HIP_GRAPH: '1' } }), { hardware: rxHw, platform: 'win32', env: {} });
+  assert.equal(winBoth.ok, true);
+  assert.deepEqual(winBoth.issues.map(i => [i.level, i.code]), [
+    ['warning', 'win11-hip-hw-queues'],
+    ['warning', 'win11-hip-graph'],
+  ]);
+});
+
+test('linuxRocmEnv strips forbidden ROCm vars and propagates verified RX 7800 XT ROCm 10.2 defaults without clobbering overrides', () => {
+  if (process.platform !== 'linux') return;
+  const input = {
+    PATH: '/usr/bin',
+    GPU_MAX_HW_QUEUES: '4',
+    HSA_OVERRIDE_GFX_VERSION: '11.0.0',
+    STRATA_HIP_SAFE_CAP_MIB: '15360',
+    STRATA_HIP_GRAPH: '0',
+  };
+  const out = linuxRocmEnv(input);
+  assert.equal('GPU_MAX_HW_QUEUES' in out, false);
+  assert.equal('HSA_OVERRIDE_GFX_VERSION' in out, false);
+  // Explicit user overrides win
+  assert.equal(out.STRATA_HIP_SAFE_CAP_MIB, '15360');
+  assert.equal(out.STRATA_HIP_GRAPH, '0');
+  // Unset defaults are populated
+  for (const [k, v] of Object.entries(LINUX_ROCM_RX7800XT_DEFAULTS)) {
+    if (k === 'STRATA_HIP_SAFE_CAP_MIB' || k === 'STRATA_HIP_GRAPH') continue;
+    assert.equal(out[k], v, `${k} should default to ${v}`);
+  }
+  // Input object is not mutated
+  assert.equal(input.GPU_MAX_HW_QUEUES, '4');
+
+  // Opt-out via STRATA_RX7800XT_AUTO_OPT=0 still deletes forbidden vars but does not inject defaults
+  const optedOut = linuxRocmEnv({
+    PATH: '/usr/bin',
+    GPU_MAX_HW_QUEUES: '2',
+    HSA_OVERRIDE_GFX_VERSION: '11.0.1',
+    STRATA_RX7800XT_AUTO_OPT: '0',
+  });
+  assert.equal('GPU_MAX_HW_QUEUES' in optedOut, false);
+  assert.equal('HSA_OVERRIDE_GFX_VERSION' in optedOut, false);
+  assert.equal(optedOut.STRATA_HIP_GRAPH, undefined);
+  assert.equal(optedOut.HIP_FORCE_DEV_KERNARG, undefined);
+});
+
+test('saferStart does not needlessly downgrade healthy Linux RX 7800 XT launches when STRATA_ARENA_RAM_FALLBACK=0 on non-OOM exit', () => {
+  const cfg = { args: ['--native', 'm.gguf'], env: { STRATA_ARENA_RAM_FALLBACK: '0' } };
+  const hw = { ram_gb: 32, gpus: [{ index: 0, name: 'AMD Radeon RX 7800 XT', vendor: 'amd', arch: 'gfx1101', vram_gb: 16, drives_display: false }] };
+  assert.equal(saferStart(cfg, hw, { arenaGb: 24 }, 'server_exited'), null);
+  assert.ok(saferStart(cfg, hw, { arenaGb: 24 }, 'server_exited: out of memory'), 'real OOM still gets saferStart recovery');
 });

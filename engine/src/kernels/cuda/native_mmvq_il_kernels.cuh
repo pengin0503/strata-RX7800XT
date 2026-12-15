@@ -3,7 +3,37 @@
 
 namespace {
 
-#if !defined(__HIPCC__)   // CUDA only: the HIP paths keep native_mmvq's kernels
+#if !defined(STRATA_HIP_GFX906)   // Wave32 (CUDA + HIP RDNA Wave32 opt-in)
+#if defined(__HIPCC__)
+// HIP Wave32 fallbacks for the CUDA PTX P1/P2 helpers defined under !__HIPCC__ in native_mmvq_quant_single.cuh.
+__device__ __forceinline__ int ldg_nc_u16(const void* p) { return int(*static_cast<const uint16_t*>(p)); }
+__device__ __forceinline__ int ldg_nc_s8(const void* p) { return int(*static_cast<const int8_t*>(p)); }
+__device__ __forceinline__ int ldg_nc_u8(const void* p) { return int(*static_cast<const uint8_t*>(p)); }
+__device__ __forceinline__ int ldg_nc_s32(const void* p) { return *static_cast<const int32_t*>(p); }
+__device__ __forceinline__ const void* madw(const void* base, int k, int stride) {
+    return static_cast<const uint8_t*>(base) + std::int64_t(k) * std::int64_t(stride);
+}
+__device__ __forceinline__ int ldg_nc_b2(const void* p, int i32) {   // load_int_b2 pinned: two u16, little-endian
+    const auto* x = static_cast<const uint16_t*>(p) + 2 * i32;
+    return ldg_nc_u16(x) | (ldg_nc_u16(x + 1) << 16);
+}
+__device__ __forceinline__ float i2f_small(int p_plus_magic) { return __int_as_float(p_plus_magic) - 12582912.0f; }
+constexpr int kI2fMagic = 0x4B400000;
+__device__ __forceinline__ int sub32_bytes(int x) { return (x + 0x60606060) ^ 0x80808080; }
+__device__ __forceinline__ float q6_q8_dot_fast(int vl, int vh, const int* __restrict__ u, int sc0, int sc1, float d,
+                                              const float* __restrict__ d8) {
+    float sumf = 0.0f;
+    const int scs[2] = {sc0, sc1};
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        const int vil = (vl >> (4 * i)) & 0x0f0f0f0f;
+        const int vih = ((vh >> (4 * i)) << 4) & 0x30303030;
+        const int vi = sub32_bytes(vil | vih);
+        sumf += d8[i] * i2f_small(STRATA_DP4A(vi, u[i], 0) * scs[i] + kI2fMagic);
+    }
+    return d * sumf;
+}
+#endif  // __HIPCC__
 // ============================ ncols = 2..4 from interleaved activations (fork F4, Eddoursul) ============================
 //
 // `native_quantize_q8_1_il` also writes the columns interleaved (native_mmvq.hpp), so one load reads the same int of
@@ -612,7 +642,7 @@ int g_il_pf = -1;   // native_mmvq_il_pf (tests, benchmarks): the variant for ev
 int il_pf_env() {
     const char* v = std::getenv("STRATA_MMVQ_IL_PF");
     if (!v || v[0] == '\0' || mmvq_env_disabled(v)) return 0;
-    return std::atoi(v);
+    return mmvq_parse_env_int(v, 0);
 }
 int il_pf_table(int type, int ncols, int n_out);   // the sm_80 table below: pf << 4 | rows, 0 = today's kernel and table
 // the variant of one launch (g_il_pf, else STRATA_MMVQ_IL_PF: 0 / unset today's kernel, 1 the measured table, 2-6 that
@@ -648,7 +678,7 @@ int il_pad() {
     const char* e = std::getenv("STRATA_IL_PAD");
     if (!e || e[0] == '\0') return 1;
     if (mmvq_env_disabled(e)) return 0;
-    return std::atoi(e);
+    return mmvq_parse_env_int(e, 1);
 }
 
 template <typename I, int R>
@@ -738,6 +768,6 @@ __global__ void native_quantize_q8_1_il_kernel(const float* __restrict__ x, Q81B
     if (lane == 0) dl[std::size_t(b) * cp + c] = __low2float(ds);
 }
 
-#endif  // !__HIPCC__
+#endif  // !STRATA_HIP_GFX906
 
 } // namespace

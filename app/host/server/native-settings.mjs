@@ -44,6 +44,7 @@ export const ENV_FLAG=/^STRATA_[A-Z0-9_]+$/;
 export const SPEED_SWITCHES=SPEED_SWITCH_TABLE.map(s=>({id:s.id,label:s.label,group:s.group??'Speed',hint:s.hint,default:s.default,env:s.env,...(s.legacy?{legacy:s.legacy}:{}),...(s.words?{words:s.words}:{}),...(s.choices?{choices:s.choices,choiceNote:s.choiceNote}:{})}));
 const SPEED_SWITCH_MAP=new Map(SPEED_SWITCHES.map(s=>[s.id,s]));
 const GFX12=/^gfx120[01]$/i, RADEON_9000=/\b(?:RX\s*9\d{3}|AI\s*PRO\s*R97\d{2}|R97\d{2})\b/i;
+const GFX1101=/^gfx1101(?::|$)/i, RX_7800_XT=/\bRX\s*7800\s*XT\b/i;
 /**
  * Which switches make sense for this model on this PC: only those are shown. `backend` is the engine's (cuda, hip, sycl, metal, cpu). `arch` is the "arch"
  * of the model's run config: setup writes it only for the families with an engine path of their own (Qwen3.6-35B-A3B "qwen35moe");
@@ -59,14 +60,17 @@ const smallNvidia=gpus=>(Array.isArray(gpus)?gpus:[]).some(g=>{
 });
 /** A Radeon RX 9000 / AI PRO R9700 (gfx1200 / gfx1201, or the name where the arch is not known). */
 const radeon9000=gpus=>(Array.isArray(gpus)?gpus:[]).some(g=>g&&typeof g==='object'&&(!g.vendor||g.vendor==='amd')&&(GFX12.test(String(g.arch??''))||(!g.arch&&RADEON_9000.test(String(g.name??'')))));
+/** A Radeon RX 7800 XT (gfx1101, or the name where the arch is not known). */
+const radeon7800xt=gpus=>(Array.isArray(gpus)?gpus:[]).some(g=>g&&typeof g==='object'&&(!g.vendor||g.vendor==='amd')&&(GFX1101.test(String(g.arch??''))||(!g.arch&&RX_7800_XT.test(String(g.name??'')))));
 export function speedSwitchApplies(id,context){
  const {deepseek=false,backend=null,gpus=[],arch=null}=context&&typeof context==='object'?context:{};
  if(deepseek)return false;                                              // a DeepSeek settings file (no longer run): no switch
  if(arch==='hy4flash'||arch==='inkling2_loop')return false;              // Hy4-Flash & Inkling-2-Mini read none of these Qwen environment switches
  if(id==='faster_long_prompts')return !arch&&(backend==='cuda'||backend==='hip');
  if(id==='faster_12gb_nvidia')return !arch&&backend==='cuda'&&smallNvidia(gpus);   // the engine's routing needs the Flash-Next shape (512 experts, top-10) and a CUDA build
- if(id==='route_tail_skip')return backend==='cuda'||(backend==='hip'&&radeon9000(gpus));   // the engine reads STRATA_ROUTE_TAIL_SKIP on CUDA and gfx1200/gfx1201 only
+ if(id==='route_tail_skip')return backend==='cuda'||(backend==='hip'&&(radeon9000(gpus)||radeon7800xt(gpus)));   // the engine reads STRATA_ROUTE_TAIL_SKIP on CUDA, gfx1200/gfx1201, and gfx1101 (RX 7800 XT)
  if(id==='faster_radeon_9000')return backend==='hip'&&radeon9000(gpus);
+ if(id==='rx7800xt_q8_inplace'||id==='rx7800xt_mmvq_il'||id==='rx7800xt_mmvq_il_rdna3'||id==='rx7800xt_bf16_short_w32'||id==='rx7800xt_pcie_fast_link')return backend==='hip'&&radeon7800xt(gpus);
  return false;
 }
 /** The switch is outside its default when every entry it writes is in the environment with its value; anything less or other (a hand-edited file, STRATA_KVA=0) is the default state and is left alone. */

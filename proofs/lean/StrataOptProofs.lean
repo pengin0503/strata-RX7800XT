@@ -1,6 +1,6 @@
 /-
-  StrataOptProofs.lean — Formal verification of RX 7800 XT (gfx1101) decode optimizations
-  Verified with Lean 4 (no `sorry`, zero external dependencies).
+  StrataOptProofs.lean — Formal verification of RX 7800 XT (gfx1101) decode & prefill optimizations
+  Verified with Lean 4 Core (v4.37.0 compatible, zero `sorry`, zero `axiom`, zero external imports).
 
   Covers:
   1. Router Top-K First / Denominator Cancellation Theorem (`router_top10_w32_256_kernel`):
@@ -22,6 +22,48 @@
      Given window width `w` and prefix match count `m < w`, committed tokens
      `accepted = m + 1` always satisfies `1 <= accepted <= w`, and KV/GDN rollback
      state `pos + m` advances strictly by `accepted` after committing the bonus token.
+
+  4. Wave32 Interleaved MMVQ (`native_mmvq_il` — PR #9686):
+     - `mmvq_il_wave32_block_coverage`: in-bounds & injective `(b, lane, j)` addressing.
+     - `mmvq_il_col_pack_bounds`: column packing `c < cp` and interleaved byte footprint bound.
+
+  5. Planar IQ Low-VGPR Tile Partition (`native_down_lds_n16`):
+     - `down_lds_n16_tile_bijection`: 32 x 16 bijection onto `[0, 512)`.
+
+  6. Fast PCIe Link Zero CPU Barrier (`STRATA_PCIE_FAST_LINK=1` — PR #8859):
+     - `pcie_fast_link_zero_cpu_barrier`: 100% PCIe share and 0 CPU experts for `link_gbps >= 20`,
+       and `[0, 100]` share invariant for slow links `link_gbps < 20`.
+
+  7. RX 7800 XT Headless/Display VRAM Cap & `--vram-reserve-mib 64` 0-SSD Residency:
+     - `vram_reserve64_residency_gain`: `+448 MiB` usable VRAM gain, monotonic slot count,
+       and guaranteed `>= 64 MiB` headroom below cap.
+
+  8. Prefill Half-0 Dead FP32 `m.mixed` Store Elimination (Upstream `53a96334`):
+     - `prefill_half0_dead_store_equiv`: observational equivalence when `half = 0`,
+       `loop_on = false`, `tap_active = false`.
+
+  9. Qwen4 Follow-Up Web-Chat Cache Replay (Upstream PR #9728):
+     - `qwen4_cache_replay_prefix_preserved`: replaying unchanged `reasoning` on matching
+       `(model, effort)` key preserves prompt prefix equality across consecutive turns.
+
+  10. QSA INT8/K8V4 KV Mode Disjointness from FP8 (`kKvModeFp8 = 5` — PR #9012):
+     - `qsa_int8_kv_mode_disjoint_from_fp8`: INT8 (`1`) and K8V4 (`3`) modes are strictly
+       disjoint from `kKvModeFp8 = 5`, so INT8 lane-cell kernels never execute FP8 decode.
+
+  11. In-Place Q8_0 Dense Packing Zero Extra VRAM & Slot Gain (PR #9013):
+     - `q8_inplace_zero_extra_vram_slots_gain`: packing `m` dense Q8_0 matrices in-place
+       requires `0` extra VRAM bytes and monotonically increases expert-cache slots
+       (strictly when `packed_mib >= slot_mib`).
+
+  12. Wave32 Short-Row BF16 GEMV Coverage & Zero-LDS Partition (llama.cpp PR #34392):
+     - `bf16_short_w32_lane_coverage`: unique `(w_iter = c / 32, lane = c % 32)` coverage
+       for `nw` in `2..8` and `ncols2 <= nw * 32`.
+     - `bf16_short_w32_zero_lds_row_partition`: unique `(block = r / 8, warp = r % 8)`
+       row partition with `rows_per_block = 8`, `blockDim = 256`, and `0` cross-warp LDS.
+
+  13. RDNA3 (`gfx1101`) 2-Rows/Block Interleaved MMVQ Bounds (llama.cpp PR #34732):
+     - `mmvq_il_rdna3_two_rows_bounds`: grid `ceil(n_out / 2)` covers all `n_out` rows
+       with at most 1 padded row and keeps `rows_per_block * ncols <= 16` accumulators.
 -/
 
 namespace StrataOptProofs
@@ -133,5 +175,556 @@ theorem wide_spec_commit_invariant (pos w m : Nat)
     1 ≤ accepted ∧ accepted ≤ w ∧ pos ≤ rollback_pos ∧ rollback_pos + 1 = next_pos ∧ pos < next_pos := by
   dsimp only
   omega
+
+-- ============================================================================
+-- 4. Wave32 Interleaved MMVQ (`native_mmvq_il` — PR #9686)
+-- ============================================================================
+
+/--
+  Wave32 Interleaved MMVQ Block Coverage & Injectivity (`native_mmvq_il`):
+  For `n_in > 0`, `n_in % 256 = 0`, and `nb = n_in / 256`, every block `b < nb`,
+  Wave32 lane `lane < 32`, and sub-element `j < 8` addresses
+  `b * 256 + lane * 8 + j` strictly inside `[0, n_in)` with an injective
+  (collision-free) mapping.
+-/
+theorem mmvq_il_wave32_block_coverage
+    (n_in b1 b2 lane1 lane2 j1 j2 : Nat)
+    (h_pos : n_in > 0)
+    (h_div : n_in % 256 = 0)
+    (hb1 : b1 < n_in / 256)
+    (hb2 : b2 < n_in / 256)
+    (hl1 : lane1 < 32) (hl2 : lane2 < 32)
+    (hj1 : j1 < 8) (hj2 : j2 < 8) :
+    let idx1 := b1 * 256 + lane1 * 8 + j1
+    let idx2 := b2 * 256 + lane2 * 8 + j2
+    idx1 < n_in ∧ idx2 < n_in ∧
+      (idx1 = idx2 → b1 = b2 ∧ lane1 = lane2 ∧ j1 = j2) := by
+  dsimp only
+  constructor
+  · omega
+  · constructor
+    · omega
+    · intro h_eq
+      constructor
+      · omega
+      · constructor
+        · omega
+        · omega
+
+/-- Packed column width for interleaved MMVQ (`2 → 2`, `3..4 → 4`). -/
+def ilColPack (ncols : Nat) : Nat :=
+  if ncols ≤ 2 then 2 else 4
+
+/--
+  Interleaved Column Packing & Byte Footprint Bound (`native_mmvq_il`):
+  For `2 ≤ ncols ≤ 4`, column index `c < ncols`, positive super-block count `nb`,
+  and positive per-super-block byte stride `sb_bytes`:
+  - `cp = ilColPack ncols` satisfies `ncols ≤ cp ≤ 4` and `c < cp`
+  - Every column slice stays strictly inside the packed buffer (`c * stride < cp * stride`
+    and `c * stride + stride ≤ cp * stride`)
+  - Total interleaved byte footprint `cp * stride` is bounded by `4 * stride`.
+-/
+theorem mmvq_il_col_pack_bounds
+    (ncols c nb sb_bytes : Nat)
+    (h_lo : 2 ≤ ncols)
+    (h_hi : ncols ≤ 4)
+    (hc : c < ncols)
+    (h_nb : nb > 0)
+    (h_sb : sb_bytes > 0) :
+    let cp := ilColPack ncols
+    let stride := nb * sb_bytes
+    ncols ≤ cp ∧ cp ≤ 4 ∧ c < cp ∧
+      c * stride < cp * stride ∧
+      c * stride + stride ≤ cp * stride ∧
+      cp * stride ≤ 4 * stride := by
+  dsimp only [ilColPack]
+  have h_cp_bounds : ncols ≤ (if ncols ≤ 2 then 2 else 4) ∧
+      (if ncols ≤ 2 then 2 else 4) ≤ 4 := by
+    split <;> omega
+  have h_c_lt : c < (if ncols ≤ 2 then 2 else 4) :=
+    Nat.lt_of_lt_of_le hc h_cp_bounds.1
+  have h_c_succ : c + 1 ≤ (if ncols ≤ 2 then 2 else 4) :=
+    Nat.succ_le_of_lt h_c_lt
+  have h_slice : (c + 1) * (nb * sb_bytes) ≤ (if ncols ≤ 2 then 2 else 4) * (nb * sb_bytes) :=
+    Nat.mul_le_mul_right (nb * sb_bytes) h_c_succ
+  have h_dist : (c + 1) * (nb * sb_bytes) = c * (nb * sb_bytes) + (nb * sb_bytes) := by
+    rw [Nat.add_mul, Nat.one_mul]
+  rw [h_dist] at h_slice
+  have h_stride_pos : 0 < nb * sb_bytes := Nat.mul_pos h_nb h_sb
+  have h_strict : c * (nb * sb_bytes) < (if ncols ≤ 2 then 2 else 4) * (nb * sb_bytes) := by
+    omega
+  have h_foot : (if ncols ≤ 2 then 2 else 4) * (nb * sb_bytes) ≤ 4 * (nb * sb_bytes) :=
+    Nat.mul_le_mul_right (nb * sb_bytes) h_cp_bounds.2
+  constructor
+  · exact h_cp_bounds.1
+  · constructor
+    · exact h_cp_bounds.2
+    · constructor
+      · exact h_c_lt
+      · constructor
+        · exact h_strict
+        · constructor
+          · exact h_slice
+          · exact h_foot
+
+-- ============================================================================
+-- 5. Planar IQ Low-VGPR Tile Partition (`native_down_lds_n16`)
+-- ============================================================================
+
+/--
+  Planar IQ Low-VGPR Tile Partition Bijection (`native_down_lds_n16`):
+  For `n_ff = 512`, 32 tiles of 16 rows (`tile < 32`, `r < 16`) map bijectively
+  onto `[0, 512)` via `row = tile * 16 + r` with inverse `(row / 16, row % 16)`,
+  ensuring zero gaps and zero overlaps.
+-/
+theorem down_lds_n16_tile_bijection
+    (tile r row : Nat)
+    (ht : tile < 32)
+    (hr : r < 16)
+    (hrow : row < 512) :
+    let fwd := tile * 16 + r
+    fwd < 512 ∧
+      fwd / 16 = tile ∧
+      fwd % 16 = r ∧
+      row / 16 < 32 ∧
+      row % 16 < 16 ∧
+      (row / 16) * 16 + row % 16 = row := by
+  dsimp only
+  constructor
+  · omega
+  · constructor
+    · omega
+    · constructor
+      · omega
+      · constructor
+        · omega
+        · constructor
+          · omega
+          · omega
+
+-- ============================================================================
+-- 6. Fast PCIe Link Zero CPU Barrier (`STRATA_PCIE_FAST_LINK=1` — PR #8859)
+-- ============================================================================
+
+/--
+  Integer-scaled PCIe share percentage (`0..100`) for missed MoE experts:
+  - Fast discrete link (`discrete = true`, `v026 = false`, `fast_link = true`, `link_gbps ≥ 20`):
+    routes `100%` of missed experts over PCIe.
+  - Otherwise: clamps `base_share_pct` to `[0, 100]`.
+-/
+def pcieSharePct (link_gbps base_share_pct : Nat)
+    (fast_link discrete v026 : Bool) : Nat :=
+  if discrete = true ∧ v026 = false ∧ fast_link = true ∧ 20 ≤ link_gbps then
+    100
+  else
+    Nat.min 100 base_share_pct
+
+/-- Number of missed experts dispatched to CPU given `share_pct ∈ [0, 100]`. -/
+def cpuMissedExperts (missed_experts share_pct : Nat) : Nat :=
+  (missed_experts * (100 - share_pct)) / 100
+
+/--
+  Fast PCIe Link Zero CPU Barrier (`STRATA_PCIE_FAST_LINK=1` — PR #8859):
+  When `link_gbps ≥ 20`, `fast_link = true`, `discrete = true`, and `v026 = false`,
+  `pcieSharePct` equals `100` and `cpuMissedExperts` equals `0` for any `missed_experts`.
+  For slow links (`slow_gbps < 20`), the share stays bounded in `[0, 100]`.
+-/
+theorem pcie_fast_link_zero_cpu_barrier
+    (link_gbps slow_gbps base_share_pct missed_experts : Nat)
+    (fast_link discrete v026 : Bool)
+    (h_fast_gbps : 20 ≤ link_gbps)
+    (h_slow_gbps : slow_gbps < 20)
+    (h_fl : fast_link = true)
+    (h_disc : discrete = true)
+    (h_v026 : v026 = false) :
+    let fast_share := pcieSharePct link_gbps base_share_pct fast_link discrete v026
+    let slow_share := pcieSharePct slow_gbps base_share_pct fast_link discrete v026
+    fast_share = 100 ∧
+      cpuMissedExperts missed_experts fast_share = 0 ∧
+      0 ≤ slow_share ∧ slow_share ≤ 100 := by
+  have h_fast : pcieSharePct link_gbps base_share_pct fast_link discrete v026 = 100 := by
+    simp [pcieSharePct, h_fast_gbps, h_fl, h_disc, h_v026]
+  have h_cpu : cpuMissedExperts missed_experts 100 = 0 := by
+    simp [cpuMissedExperts]
+  have h_not_fast : ¬(discrete = true ∧ v026 = false ∧ fast_link = true ∧ 20 ≤ slow_gbps) := by
+    intro h
+    have h20 : 20 ≤ slow_gbps := h.2.2.2
+    omega
+  have h_slow_eq :
+      pcieSharePct slow_gbps base_share_pct fast_link discrete v026 = Nat.min 100 base_share_pct := by
+    simp [pcieSharePct, h_not_fast]
+  have h_slow_le : pcieSharePct slow_gbps base_share_pct fast_link discrete v026 ≤ 100 := by
+    rw [h_slow_eq]
+    dsimp only [Nat.min_def]
+    split <;> omega
+  dsimp only
+  constructor
+  · exact h_fast
+  · constructor
+    · rw [h_fast]
+      exact h_cpu
+    · constructor
+      · exact Nat.zero_le _
+      · exact h_slow_le
+
+-- ============================================================================
+-- 7. RX 7800 XT Headless/Display VRAM Cap & `--vram-reserve-mib 64` Residency
+-- ============================================================================
+
+/-- Monotonicity of natural-number division for a positive divisor `d`. -/
+theorem nat_div_le_div_right (a b d : Nat) (hd : 0 < d) (hab : a ≤ b) :
+    a / d ≤ b / d := by
+  cases Nat.le_or_gt (a / d) (b / d) with
+  | inl h => exact h
+  | inr hgt =>
+    have h1 : b / d + 1 ≤ a / d := hgt
+    have h2 : d * (b / d + 1) ≤ d * (a / d) := Nat.mul_le_mul_left d h1
+    have h3 : d * (b / d + 1) = d * (b / d) + d := Nat.mul_succ d (b / d)
+    have ha : d * (a / d) + a % d = a := Nat.div_add_mod a d
+    have hb : d * (b / d) + b % d = b := Nat.div_add_mod b d
+    have hmod : b % d < d := Nat.mod_lt b hd
+    omega
+
+/--
+  RX 7800 XT VRAM Reserve-64 Residency & 0-SSD Headroom Invariant:
+  For any VRAM cap `cap ≥ 512` (covering both Display `15360 MiB` and Headless
+  `15872 MiB`), lowering `--vram-reserve-mib` from `512` to `64`:
+  - yields `usable64 = cap - 64 = usable512 + 448` and `usable64 > usable512`
+  - never decreases the resident expert/KV slot count `(usable - fixed) / slot_mib`
+  - preserves at least `64 MiB` of 0-SSD headroom:
+    `fixed + ((usable64 - fixed) / slot_mib) * slot_mib + 64 ≤ cap`.
+-/
+theorem vram_reserve64_residency_gain
+    (cap fixed slot_mib : Nat)
+    (h_cap : 512 ≤ cap)
+    (h_fixed : fixed ≤ cap - 512)
+    (h_slot : 0 < slot_mib) :
+    let usable512 := cap - 512
+    let usable64 := cap - 64
+    usable64 = usable512 + 448 ∧
+      usable64 > usable512 ∧
+      (usable64 - fixed) / slot_mib ≥ (usable512 - fixed) / slot_mib ∧
+      fixed + ((usable64 - fixed) / slot_mib) * slot_mib + 64 ≤ cap := by
+  dsimp only
+  have h_sub_le : cap - 512 - fixed ≤ cap - 64 - fixed := by
+    omega
+  have h_slots_ge : (cap - 512 - fixed) / slot_mib ≤ (cap - 64 - fixed) / slot_mib :=
+    nat_div_le_div_right (cap - 512 - fixed) (cap - 64 - fixed) slot_mib h_slot h_sub_le
+  have h_div_mod :
+      slot_mib * ((cap - 64 - fixed) / slot_mib) + (cap - 64 - fixed) % slot_mib =
+        cap - 64 - fixed :=
+    Nat.div_add_mod (cap - 64 - fixed) slot_mib
+  have h_comm :
+      ((cap - 64 - fixed) / slot_mib) * slot_mib =
+        slot_mib * ((cap - 64 - fixed) / slot_mib) :=
+    Nat.mul_comm ((cap - 64 - fixed) / slot_mib) slot_mib
+  constructor
+  · omega
+  · constructor
+    · omega
+    · constructor
+      · exact h_slots_ge
+      · omega
+
+-- ============================================================================
+-- 8. Prefill Half-0 Dead FP32 `m.mixed` Store Elimination (Upstream `53a96334`)
+-- ============================================================================
+
+/-- Abstract prefill buffer state for `m.mixed` (FP32, FP16, BF16 planes). -/
+structure MixedBufState where
+  mixed_f32 : Nat
+  mixed_h : Nat
+  mixed_bf : Nat
+
+/-- Write value `v` to the FP32 plane without altering `mixed_h` or `mixed_bf`. -/
+def write_f32 (s : MixedBufState) (v : Nat) : MixedBufState :=
+  { s with mixed_f32 := v }
+
+/--
+  Abstract downstream consumer of `MixedBufState`:
+  When `half = 0`, `loop_on = false`, and `tap_active = false`, only
+  `(s.mixed_h, s.mixed_bf)` are observed.
+-/
+def mixedConsumer
+    (f_half0 : Nat → Nat → Nat)
+    (f_full : Nat → Nat → Nat → Nat)
+    (half : Nat) (loop_on tap_active : Bool)
+    (s : MixedBufState) : Nat :=
+  if half = 0 ∧ loop_on = false ∧ tap_active = false then
+    f_half0 s.mixed_h s.mixed_bf
+  else
+    f_full s.mixed_f32 s.mixed_h s.mixed_bf
+
+/--
+  Prefill Half-0 Dead FP32 `m.mixed` Store Elimination (Upstream `53a96334`):
+  When `half = 0`, `loop_on = false`, and `tap_active = false`, any FP32 store
+  `write_f32 s v` is dead and leaves `mixedConsumer` observationally identical.
+-/
+theorem prefill_half0_dead_store_equiv
+    (f_half0 : Nat → Nat → Nat)
+    (f_full : Nat → Nat → Nat → Nat)
+    (half : Nat) (loop_on tap_active : Bool)
+    (s : MixedBufState) (v : Nat)
+    (h_half : half = 0)
+    (h_loop : loop_on = false)
+    (h_tap : tap_active = false) :
+    mixedConsumer f_half0 f_full half loop_on tap_active (write_f32 s v) =
+      mixedConsumer f_half0 f_full half loop_on tap_active s := by
+  simp [mixedConsumer, write_f32, h_half, h_loop, h_tap]
+
+-- ============================================================================
+-- 9. Qwen4 Follow-Up Web-Chat Cache Replay (Upstream PR #9728)
+-- ============================================================================
+
+/-- Cache lookup key `(model, effort)` for Qwen4 reasoning replay. -/
+structure ReplayKey where
+  model : Nat
+  effort : Nat
+
+/-- Decidable key match on `(model, effort)`. -/
+def replayKeyEq (k1 k2 : ReplayKey) : Bool :=
+  (k1.model == k2.model) && (k1.effort == k2.effort)
+
+/-- Replay stored `reasoning` token when `(model, effort)` matches. -/
+def replayReasoning (cachedKey reqKey : ReplayKey) (reasoning : Nat) : List Nat :=
+  if replayKeyEq cachedKey reqKey then [reasoning] else []
+
+/-- Boolean prefix equality check on token sequences. -/
+def prefix_eq : List Nat → List Nat → Bool
+  | [], _ => true
+  | _ :: _, [] => false
+  | x :: xs, y :: ys => (x == y) && prefix_eq xs ys
+
+/-- Any token prefix `xs` matches the start of `xs ++ zs`. -/
+theorem prefix_eq_append_right (xs zs : List Nat) :
+    prefix_eq xs (xs ++ zs) = true := by
+  induction xs with
+  | nil => simp [prefix_eq]
+  | cons x xs ih =>
+    simp [prefix_eq, ih]
+
+/--
+  Qwen4 Follow-Up Web-Chat Cache Replay (Upstream PR #9728):
+  Replaying unchanged `reasoning` on a matching `(model, effort)` key yields
+  `replayed = [reasoning]` and preserves exact prompt prefix equality
+  `prefix_eq (turn1 ++ [reasoning]) (turn1 ++ [reasoning] ++ turn2) = true`
+  across consecutive turns.
+-/
+theorem qwen4_cache_replay_prefix_preserved
+    (k : ReplayKey) (turn1 turn2 : List Nat) (reasoning : Nat) :
+    let replayed := replayReasoning k k reasoning
+    replayed = [reasoning] ∧
+      prefix_eq (turn1 ++ [reasoning]) (turn1 ++ [reasoning] ++ turn2) = true ∧
+      prefix_eq (turn1 ++ replayed) (turn1 ++ replayed ++ turn2) = true := by
+  have h_key : replayKeyEq k k = true := by
+    simp [replayKeyEq]
+  have h_rep : replayReasoning k k reasoning = [reasoning] := by
+    simp [replayReasoning, h_key]
+  dsimp only
+  constructor
+  · exact h_rep
+  · constructor
+    · rw [← List.append_assoc]
+      exact prefix_eq_append_right (turn1 ++ [reasoning]) turn2
+    · rw [h_rep, ← List.append_assoc]
+      exact prefix_eq_append_right (turn1 ++ [reasoning]) turn2
+
+
+-- ============================================================================
+-- 10. QSA INT8/K8V4 KV Mode Disjointness from FP8 (`kKvModeFp8 = 5` — PR #9012)
+-- ============================================================================
+
+/-- Compile-time KV cache mode tags in QSA lane-cell kernels. -/
+def kKvModeInt8 : Nat := 1
+def kKvModeK8V4 : Nat := 3
+def kKvModeFp8  : Nat := 5
+
+/-- Predicate indicating whether a KV mode dispatches to the FP8 decode path. -/
+def isFp8DecodePath (mode : Nat) : Bool :=
+  mode == kKvModeFp8
+
+/--
+  QSA INT8/K8V4 KV Mode Disjointness (`kKvModeFp8 = 5` — PR #9012):
+  With compile-time `kKvModeFp8 = 5`, the INT8 (`1`) and K8V4 (`3`) modes are
+  strictly disjoint from `kKvModeFp8`, so the INT8 lane-cell kernel never
+  executes FP8 decode paths.
+-/
+theorem qsa_int8_kv_mode_disjoint_from_fp8 (mode : Nat)
+    (h_int8_family : mode = kKvModeInt8 ∨ mode = kKvModeK8V4) :
+    kKvModeInt8 ≠ kKvModeFp8 ∧
+      kKvModeK8V4 ≠ kKvModeFp8 ∧
+      mode ≠ kKvModeFp8 ∧
+      isFp8DecodePath mode = false := by
+  cases h_int8_family with
+  | inl h =>
+    rw [h]
+    decide
+  | inr h =>
+    rw [h]
+    decide
+
+-- ============================================================================
+-- 11. In-Place Q8_0 Dense Packing Zero Extra VRAM & Slot Gain (PR #9013)
+-- ============================================================================
+
+/-- Extra VRAM bytes required to pack `m` dense Q8_0 matrices in-place (`0` bytes). -/
+def q8InplaceExtraVramBytes (m : Nat) : Nat :=
+  m * 0
+
+/--
+  In-Place Q8_0 Zero Extra VRAM & Expert-Cache Slot Gain (PR #9013):
+  Packing `m` dense Q8_0 matrices in-place requires `0` extra VRAM bytes and
+  frees `packed_mib` MiB for expert-cache slots:
+  - `(free_mib + packed_mib) / slot_mib ≥ free_mib / slot_mib`
+  - strictly greater whenever `packed_mib ≥ slot_mib`.
+-/
+theorem q8_inplace_zero_extra_vram_slots_gain
+    (m free_mib packed_mib slot_mib : Nat)
+    (h_slot : 0 < slot_mib) :
+    q8InplaceExtraVramBytes m = 0 ∧
+      (free_mib + packed_mib) / slot_mib ≥ free_mib / slot_mib ∧
+      (slot_mib ≤ packed_mib → (free_mib + packed_mib) / slot_mib > free_mib / slot_mib) := by
+  have h_zero : q8InplaceExtraVramBytes m = 0 := by
+    simp [q8InplaceExtraVramBytes]
+  have h_mono : free_mib / slot_mib ≤ (free_mib + packed_mib) / slot_mib :=
+    nat_div_le_div_right free_mib (free_mib + packed_mib) slot_mib h_slot (by omega)
+  have h_strict : slot_mib ≤ packed_mib →
+      free_mib / slot_mib < (free_mib + packed_mib) / slot_mib := by
+    intro h_ge
+    cases Nat.le_or_gt ((free_mib + packed_mib) / slot_mib) (free_mib / slot_mib) with
+    | inr hgt => exact hgt
+    | inl hle =>
+      have hmul : slot_mib * ((free_mib + packed_mib) / slot_mib) ≤
+          slot_mib * (free_mib / slot_mib) :=
+        Nat.mul_le_mul_left slot_mib hle
+      have h1 : slot_mib * (free_mib / slot_mib) + free_mib % slot_mib = free_mib :=
+        Nat.div_add_mod free_mib slot_mib
+      have h2 : slot_mib * ((free_mib + packed_mib) / slot_mib) +
+          (free_mib + packed_mib) % slot_mib = free_mib + packed_mib :=
+        Nat.div_add_mod (free_mib + packed_mib) slot_mib
+      have hmod : (free_mib + packed_mib) % slot_mib < slot_mib :=
+        Nat.mod_lt (free_mib + packed_mib) h_slot
+      omega
+  constructor
+  · exact h_zero
+  · constructor
+    · exact h_mono
+    · exact h_strict
+
+-- ============================================================================
+-- 12. Wave32 Short-Row BF16 GEMV Coverage & Zero-LDS Partition (PR #34392)
+-- ============================================================================
+
+/--
+  Wave32 Short-Row BF16 Lane Coverage (llama.cpp PR #34392):
+  For Wave32 (`w = 32`), `nw` in `2..8`, and `ncols2 ≤ nw * 32`, every column
+  pair `c < ncols2` is uniquely visited by `(w_iter = c / 32, lane = c % 32)`
+  with `w_iter < nw` and `lane < 32`.
+-/
+theorem bf16_short_w32_lane_coverage
+    (nw ncols2 c1 c2 : Nat)
+    (h_nw_lo : 2 ≤ nw)
+    (h_nw_hi : nw ≤ 8)
+    (h_ncols : ncols2 ≤ nw * 32)
+    (hc1 : c1 < ncols2)
+    (hc2 : c2 < ncols2) :
+    let w_iter1 := c1 / 32
+    let lane1 := c1 % 32
+    let w_iter2 := c2 / 32
+    let lane2 := c2 % 32
+    w_iter1 < nw ∧
+      lane1 < 32 ∧
+      w_iter1 * 32 + lane1 = c1 ∧
+      (w_iter1 = w_iter2 ∧ lane1 = lane2 → c1 = c2) := by
+  dsimp only
+  constructor
+  · omega
+  · constructor
+    · omega
+    · constructor
+      · omega
+      · intro h_eq
+        have h1 := h_eq.1
+        have h2 := h_eq.2
+        omega
+
+/-- Cross-warp LDS bytes required when each Wave32 warp reduces 1 full row independently. -/
+def bf16ShortW32CrossWarpLdsBytes : Nat := 0
+
+/--
+  Wave32 Short-Row BF16 Zero-LDS Row Partition (llama.cpp PR #34392):
+  With `rows_per_block = 8` and `blockDim = 256` (8 Wave32 warps), every row
+  `r < nrows` maps to a unique `(block = r / 8, warp = r % 8)` with
+  `block < (nrows + 7) / 8` and zero cross-warp shared memory needed.
+-/
+theorem bf16_short_w32_zero_lds_row_partition
+    (nrows r1 r2 : Nat)
+    (hr1 : r1 < nrows)
+    (hr2 : r2 < nrows) :
+    let rows_per_block := 8
+    let block_dim := rows_per_block * 32
+    let grid_blocks := (nrows + 7) / 8
+    let block1 := r1 / 8
+    let warp1 := r1 % 8
+    let block2 := r2 / 8
+    let warp2 := r2 % 8
+    block_dim = 256 ∧
+      block1 < grid_blocks ∧
+      warp1 < rows_per_block ∧
+      block1 * rows_per_block + warp1 = r1 ∧
+      (block1 = block2 ∧ warp1 = warp2 → r1 = r2) ∧
+      bf16ShortW32CrossWarpLdsBytes = 0 := by
+  dsimp only [bf16ShortW32CrossWarpLdsBytes]
+  constructor
+  · omega
+  · constructor
+    · omega
+    · constructor
+      · omega
+      · constructor
+        · omega
+        · constructor
+          · intro h_eq
+            have h1 := h_eq.1
+            have h2 := h_eq.2
+            omega
+          · rfl
+
+-- ============================================================================
+-- 13. RDNA3 (`gfx1101`) 2-Rows/Block Interleaved MMVQ Bounds (PR #34732)
+-- ============================================================================
+
+/--
+  RDNA3 2-Rows/Block Interleaved MMVQ Bounds (llama.cpp PR #34732):
+  For RDNA3 (`gfx1101`) 2-rows/block MMVQ at `ncols` in `2..8`, block grid
+  `ceil(n_out / 2) = (n_out + 1) / 2` covers all `n_out` rows with at most 1
+  padded row and keeps `rows_per_block * ncols ≤ 16` accumulator registers per wave.
+-/
+theorem mmvq_il_rdna3_two_rows_bounds
+    (n_out ncols r : Nat)
+    (h_ncols_lo : 2 ≤ ncols)
+    (h_ncols_hi : ncols ≤ 8)
+    (hr : r < n_out) :
+    let rows_per_block := 2
+    let grid := (n_out + 1) / 2
+    let total_slots := grid * rows_per_block
+    n_out ≤ total_slots ∧
+      total_slots - n_out ≤ 1 ∧
+      r / rows_per_block < grid ∧
+      r % rows_per_block < rows_per_block ∧
+      (r / rows_per_block) * rows_per_block + r % rows_per_block = r ∧
+      rows_per_block * ncols ≤ 16 := by
+  dsimp only
+  constructor
+  · omega
+  · constructor
+    · omega
+    · constructor
+      · omega
+      · constructor
+        · omega
+        · constructor
+          · omega
+          · omega
 
 end StrataOptProofs

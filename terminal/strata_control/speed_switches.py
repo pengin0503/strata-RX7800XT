@@ -28,7 +28,7 @@ class Switch:
     label: str                    # the words the app shows
     effect: str                   # one plain sentence: what it does and what the other choice does
     env: tuple[tuple[str, str], ...]   # the environment entries written when the switch is NOT in its default state
-    only: str                     # "qwen-gpu" | "qwen-cuda-12gb" | "qwen-radeon-9000" | "qwen-any": where it applies
+    only: str                     # "qwen-gpu" | "qwen-cuda-12gb" | "qwen-radeon-9000" | "qwen-rx7800xt" | "qwen-any": where it applies
     default: str = "on"           # "on" | "off": what a launch without the entries does
     legacy: tuple[tuple[str, str], ...] = ()    # entries an earlier 0.2.7 test build wrote for the same state: they read as the switch being set, and are removed with it
     terminal_only: bool = False   # shown in the Terminal's Advanced table only, never in the app
@@ -66,6 +66,22 @@ SWITCHES: tuple[Switch, ...] = (
            choices=(("7", "On"),) + tuple((str(r), str(r)) for r in (1, 2, 3, 4, 5, 6, 8, 9)),
            choice_note="Lower numbers skip more parts and are faster; answers can change more. Only 7 has been measured.",
            choice_sets="set 7 to turn it on, or 1 to 9 to choose how much is skipped"),
+    # RX 7800 XT (gfx1101) opt-in HIP optimizations: all OFF by default, scoped exclusively to HIP + gfx1101 / RX 7800 XT.
+    Switch("rx7800xt_q8_inplace", "In-place Q8_0 packing (+0 MiB VRAM)",
+           "Packs Q8_0 activations in place on Radeon RX 7800 XT without extra graphics memory overhead. Off by default: turn on to test lower memory bandwidth on gfx1101.",
+           (("STRATA_Q8_INPLACE", "1"),), "qwen-rx7800xt", default="off"),
+    Switch("rx7800xt_mmvq_il", "HIP Wave32 interleaved MMVQ",
+           "Uses Wave32 interleaved matrix-vector kernels on Radeon RX 7800 XT for faster token generation. Off by default: turn on to test interleaved HIP decode kernels.",
+           (("STRATA_HIP_MMVQ_IL", "1"),), "qwen-rx7800xt", default="off"),
+    Switch("rx7800xt_mmvq_il_rdna3", "RDNA3 2-rows/block MMVQ (2–8 cols)",
+           "Runs two rows per block for 2 to 8 column batched matrix-vector multiplies on Radeon RX 7800 XT. Off by default: turn on for faster small-batch RDNA3 decode.",
+           (("STRATA_HIP_MMVQ_IL_RDNA3", "1"),), "qwen-rx7800xt", default="off"),
+    Switch("rx7800xt_bf16_short_w32", "Wave32 1-warp/row short BF16 mat-vec",
+           "Uses one Wave32 warp per row for short BF16 matrix-vector ops on Radeon RX 7800 XT. Off by default: turn on to reduce launch overhead on small layers.",
+           (("STRATA_HIP_BF16_SHORT_W32", "1"),), "qwen-rx7800xt", default="off"),
+    Switch("rx7800xt_pcie_fast_link", "PCIe fast-link transfer",
+           "Uses the fast-link PCIe transfer path for host-to-GPU expert streaming on Radeon RX 7800 XT. Off by default: turn on to test lower transfer latency.",
+           (("STRATA_PCIE_FAST_LINK", "1"),), "qwen-rx7800xt", default="off"),
     # Inkling-2-Mini opt-in router tail skip (lane TAILSKIP, owner 2026-11-26): two presets, both OFF by default and never the default.  `strata launch --turbo` and
     # `--turbo-max` write STRATA_INK_TAIL_SKIP=turbo / turbo-max, the engine expands the names (engine/src/inkling2/cuda/ink_tail_skip.cuh).  Terminal only.
     # turbo: Pass 2 only, about 3 % of the expert reads skipped, KL about 1e-3.  turbo-max: about 16 % skipped, KL about 1.3e-2.  docs/INKLING_TURBO.md.
@@ -93,6 +109,8 @@ SWITCHES: tuple[Switch, ...] = (
 BY_ID = {s.id: s for s in SWITCHES}
 
 _GFX12 = re.compile(r"^gfx120[01]$", re.IGNORECASE)
+_GFX1101 = re.compile(r"^gfx1101(?::|$)", re.IGNORECASE)
+_RX_7800_XT = re.compile(r"\bRX\s*7800\s*XT\b", re.IGNORECASE)
 _R9700 = re.compile(r"\bR97\d{2}\b", re.IGNORECASE)
 _RADEON_9000 = re.compile(r"\b(?:RX\s*9\d{3}|AI\s*PRO\s*R97\d{2}|R97\d{2})\b", re.IGNORECASE)
 
@@ -121,6 +139,16 @@ def _radeon_9000(gpus: Iterable[Mapping[str, Any]] | None) -> bool:
     return False
 
 
+def _gfx1101(gpus: Iterable[Mapping[str, Any]] | None) -> bool:
+    for g in gpus or []:
+        if g.get("vendor") not in (None, "", "amd"):
+            continue
+        arch = str(g.get("arch") or "")
+        if _GFX1101.match(arch) or (not arch and _RX_7800_XT.search(str(g.get("name") or ""))):
+            return True
+    return False
+
+
 def applies(switch: Switch | str, cfg: Mapping[str, Any] | None, gpus: Iterable[Mapping[str, Any]] | None, backend: str | None = None) -> bool:
     """Does the switch make sense for this model on this PC? ``backend`` is the engine's (cuda, hip, sycl, metal, cpu); the run config's own wins.
     "Faster long prompts" is for Qwen3.8-Flash-Next models only (a config without an "arch")."""
@@ -140,6 +168,8 @@ def applies(switch: Switch | str, cfg: Mapping[str, Any] | None, gpus: Iterable[
         return not (cfg or {}).get("arch") and backend == "cuda" and _small_nvidia(gpus)
     if sw.only == "qwen-radeon-9000":
         return backend == "hip" and _radeon_9000(gpus)
+    if sw.only == "qwen-rx7800xt":
+        return backend == "hip" and _gfx1101(gpus)
     if sw.only == "inkling-tail":
         # the Inkling engine has the skip on CUDA and HIP (its direct MoE path)
         return str((cfg or {}).get("arch") or "").lower() == "inkling2_loop" and backend in ("cuda", "hip")
@@ -148,8 +178,8 @@ def applies(switch: Switch | str, cfg: Mapping[str, Any] | None, gpus: Iterable[
         return (str((cfg or {}).get("arch") or "").lower() == "inkling2_loop" and backend == "hip"
                 and any(_R9700.search(str(g.get("name") or "")) for g in (gpus or [])))
     if sw.only == "tail-skip":
-        # the engine reads STRATA_ROUTE_TAIL_SKIP on CUDA builds and on HIP gfx1200/gfx1201 only
-        return backend == "cuda" or (backend == "hip" and _radeon_9000(gpus))
+        # the engine reads STRATA_ROUTE_TAIL_SKIP on CUDA builds and on HIP gfx1200/gfx1201/gfx1101
+        return backend == "cuda" or (backend == "hip" and (_radeon_9000(gpus) or _gfx1101(gpus)))
     return False
 
 

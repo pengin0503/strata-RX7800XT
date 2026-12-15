@@ -397,20 +397,38 @@ struct HipLtState {
     }
 };
 
-std::string own_tuning_dir() {
+std::string own_exe_dir() {
 #if defined(_WIN32)
     char p[4096] = {};
     const DWORD n = GetModuleFileNameA(nullptr, p, (DWORD) sizeof(p));
     std::string s(p, n);
     const size_t k = s.find_last_of("\\/");
-    return k == std::string::npos ? std::string() : s.substr(0, k + 1) + "tuning/";
+    return k == std::string::npos ? std::string() : s.substr(0, k + 1);
 #else
     char p[4096] = {};
     const ssize_t n = readlink("/proc/self/exe", p, sizeof(p) - 1);
     std::string s(p, n > 0 ? (size_t) n : 0);
     const size_t k = s.find_last_of('/');
-    return k == std::string::npos ? std::string() : s.substr(0, k + 1) + "tuning/";
+    return k == std::string::npos ? std::string() : s.substr(0, k + 1);
 #endif
+}
+
+std::string own_tuning_dir() {
+    const std::string exe_dir = own_exe_dir();
+    return exe_dir.empty() ? std::string() : exe_dir + "tuning/";
+}
+
+std::vector<std::string> own_tuning_dirs() {
+    std::vector<std::string> dirs;
+    const std::string exe_dir = own_exe_dir();
+    if (!exe_dir.empty()) dirs.push_back(exe_dir + "tuning/");
+    if (const char* env_dir = std::getenv("STRATA_HIPBLASLT_TUNING_DIR"); env_dir && *env_dir) {
+        std::string d(env_dir);
+        if (d.back() != '/' && d.back() != '\\') d.push_back('/');
+        dirs.push_back(std::move(d));
+    }
+    if (!exe_dir.empty()) dirs.push_back(exe_dir + "../terminal/tools/hip/");
+    return dirs;
 }
 
 std::unique_ptr<HipLtState> create_hipblaslt_state(void* workspace, size_t workspace_bytes) {
@@ -466,7 +484,7 @@ std::unique_ptr<HipLtState> create_hipblaslt_state(void* workspace, size_t works
 
     state->workspace_device = device;
     const char* growth = std::getenv("STRATA_HIPBLASLT_WORKSPACE_GROWTH");
-    state->geometric_workspace = arch == "gfx1101" && growth && std::strcmp(growth, "1") == 0;
+    state->geometric_workspace = arch == "gfx1101" && !(growth && std::strcmp(growth, "0") == 0);
     bool cwsr_safe = true;
 #if defined(__linux__)
     if (arch == "gfx1103") {
@@ -497,21 +515,23 @@ std::unique_ptr<HipLtState> create_hipblaslt_state(void* workspace, size_t works
                                  "to force; using hipBLASEx\n");
             return nullptr;
         }
-        const std::string dir = own_tuning_dir();
-        if (dir.empty()) return nullptr;
-        path_own = dir + arch + "-hipblaslt-" + std::to_string(version) + ".txt";
-        std::FILE* f = std::fopen(path_own.c_str(), "rb");
-        if (f != nullptr) {
-            std::fclose(f);
-        } else {
+        const std::vector<std::string> dirs = own_tuning_dirs();
+        if (dirs.empty()) return nullptr;
+        for (const std::string& dir : dirs) {
+            std::string candidate = dir + arch + "-hipblaslt-" + std::to_string(version) + ".txt";
+            std::FILE* f = std::fopen(candidate.c_str(), "rb");
+            if (f != nullptr) {
+                std::fclose(f);
+                path_own = std::move(candidate);
+                break;
+            }
             // ROCm 10.2+ (hipBLASLt >= 100500): allow a V2 kernel-name table calibrated on >= 100500 when no exact version file exists.
-            path_own.clear();
-            int best_v = -1;
-            const std::string prefix = arch + "-hipblaslt-";
-            std::error_code ec;
             if (version >= 100500) {
+                int best_v = -1;
+                const std::string prefix = arch + "-hipblaslt-";
+                std::error_code ec;
                 for (const auto& ent : std::filesystem::directory_iterator(dir, ec)) {
-                    if (!ent.is_regular_file(ec)) continue;
+                    if (ec || !ent.is_regular_file(ec)) continue;
                     const std::string nm = ent.path().filename().string();
                     if (nm.rfind(prefix, 0) != 0 || nm.size() <= prefix.size() + 4 || nm.substr(nm.size() - 4) != ".txt") continue;
                     const int fv = std::atoi(nm.c_str() + prefix.size());
@@ -523,9 +543,10 @@ std::unique_ptr<HipLtState> create_hipblaslt_state(void* workspace, size_t works
                         path_own = ent.path().string();
                     }
                 }
+                if (!path_own.empty()) break;
             }
-            if (path_own.empty()) return nullptr;
         }
+        if (path_own.empty()) return nullptr;
         path = path_own.c_str();
     }
     if (!cwsr_safe) {

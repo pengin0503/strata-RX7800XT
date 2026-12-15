@@ -1252,7 +1252,7 @@ def prepare_mix_serve_launch(
     kv_format = str(cfg.get("kv_format") or cfg.get("kv") or "auto")
     os_profile = str(
         cfg.get("os_profile")
-        or ("win11-wddm" if sys.platform == "win32" else "linux-display")
+        or ("win11-wddm" if sys.platform == "win32" else "linux-headless")
     )
     frspec_profile = str(cfg.get("frspec_profile") or "default")
     sampling = cfg.get("sampling") if isinstance(cfg.get("sampling"), dict) else {}
@@ -1265,8 +1265,14 @@ def prepare_mix_serve_launch(
         temperature = 0.6
     if not math.isfinite(temperature) or temperature < 0.0:
         temperature = 0.6
-    requested_chunk = int(cfg.get("prefill_chunk") or 2048)
-    use_hip_graph = bool(cfg.get("use_hip_graph", sys.platform != "win32"))
+    default_chunk = (
+        4096
+        if mix_serve_adapter.normalize_os_profile(os_profile) in ("linux-headless", "linux-display")
+        else 2048
+    )
+    requested_chunk = int(cfg.get("prefill_chunk") or default_chunk)
+    raw_hip_graph = cfg.get("use_hip_graph")
+    use_hip_graph = (sys.platform != "win32") if raw_hip_graph is None else bool(raw_hip_graph)
     raw_loras = cfg.get("loras")
     if raw_loras is None:
         raw_loras = cfg.get("lora")

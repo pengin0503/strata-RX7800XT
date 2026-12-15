@@ -25,7 +25,7 @@
 #include "strata/core/dispatch_stats.hpp"
 #include "strata/core/defaults_026.hpp"
 #include "s26_tsum.cuh"
-#if !defined(__HIPCC__)
+#if !defined(STRATA_HIP_GFX906)
 #include "q8_1_il.cuh"
 #endif
 #include "strata/kernels/pdl.hpp"
@@ -53,6 +53,16 @@ namespace strata::kernels {
 bool rdna_q6k_mmvq(const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream);
 bool rdna_kq_mmvq(int type, const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream);
 bool rdna_q80_wmma_mmvq(const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream);
+
+namespace {
+int mmvq_parse_env_int(const char* v, int default_val) {
+    if (!v || v[0] == '\0') return default_val;
+    char* end = nullptr;
+    const long parsed = std::strtol(v, &end, 10);
+    if (end == v) return default_val;
+    return static_cast<int>(parsed);
+}
+}  // namespace
 
 #include "native_mmvq_quant_single.cuh"
 #include "native_mmvq_multi.cuh"
@@ -579,7 +589,7 @@ std::size_t native_mmvq_weight_bytes(int ggml_type, int n_in, int n_out) {
 
 static int dense_i8_tc_min_t() {
     const char* e = std::getenv("STRATA_DENSE_I8_TC_MIN_T");
-    return (e != nullptr && e[0] != '\0' && !mmvq_env_disabled(e)) ? std::max(1, std::atoi(e)) : 9;
+    return (e != nullptr && e[0] != '\0' && !mmvq_env_disabled(e)) ? std::max(1, mmvq_parse_env_int(e, 9)) : 9;
 }
 
 #include "native_shared_q8_swiglu.cuh"
@@ -588,7 +598,8 @@ static int dense_i8_tc_min_t() {
 void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* y,
                  int n_in, int n_out, int ncols, void* stream) {
     if (n_out >= 1024 && ncols >= dense_i8_tc_min_t() && ncols <= 16 &&
-        dense_i8_tc_type_ok(ggml_type) && dense_i8_tc_decode_enabled()) {
+        dense_i8_tc_type_ok(ggml_type) && dense_i8_tc_decode_enabled() &&
+        !native_q8_0_is_inplace(weights)) {
         if (dense_i8_tc_mmvq(ggml_type, weights, x_q8_1, y, n_in, n_out, ncols, stream)) {
             strata::dispatch::kernel(strata::dispatch::kDense, 30, ggml_type, n_in, n_out, ncols);
             return;

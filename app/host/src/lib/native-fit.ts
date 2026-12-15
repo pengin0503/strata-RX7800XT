@@ -157,7 +157,7 @@ export type VersionFit = 'fits' | 'ssd' | 'unknown';
 export function versionFit(v: FitInput & { on_this_pc?: string | null }, hw: FitHardware | null | undefined, cache?: CacheChoice | null): VersionFit {
   const fit = fitOn(v, hw, true, cache);
   if (!fit.known) return 'unknown';
-  // Tencent Hy4-Flash & Inkling-2-Mini: catalog verdict from hy4_fit.py / inkling_fit.py
+  // Tencent Hy4-Flash & Inkling-2-Mini: catalog verdict from hy4_fit.py / inkling_fit.py (never refuses/marks unsupported)
   if (v.hy4) return v.hy4.mode === 'cross_tier_ssd' ? 'ssd' : 'fits';
   if (v.inkling) return v.inkling.mode === 'cross_tier_ssd' ? 'ssd' : 'fits';
   const size = typeof v.fit_gb === 'number' && Number.isFinite(v.fit_gb) && v.fit_gb >= 0 ? v.fit_gb : fit.memoryGb;
@@ -201,6 +201,14 @@ function resolveVramGb(hw: FitHardware | null | undefined): number {
   return hw?.gpus?.length ? pooledVramGb(hw.gpus) : 0;
 }
 
+function normalizeVendor(vendor: string | null | undefined): string | null {
+  const v = vendor?.trim().toLowerCase();
+  if (!v || /^(multi|all|heterogeneous)$/.test(v)) return null;
+  if (v === 'rocm' || v === 'hip') return 'amd';
+  if (v === 'cuda') return 'nvidia';
+  return v;
+}
+
 /**
  * The cards a model can be placed on: the ones this engine can drive (strata_control/gpu_fit.py `usable_cards` and `for_vendor`, same rule).
  * A card the engine has no code for, a card of the other make (an engine drives one make; the report numbers each make from 0, so
@@ -215,8 +223,8 @@ export function runCards<T extends RunCard>(gpus: T[] | null | undefined, engine
     if (mem >= 48) return true;
     return /gfx1151|strix\s*halo|\b80[456]0s\b/i.test(`${g.name ?? ''} ${g.arch ?? ''}`) && (mem === 0 || mem >= 32);
   };
-  const vendorFilter = engineVendor && !/^(multi|all|heterogeneous)$/i.test(engineVendor.trim()) ? engineVendor.toLowerCase() : null;
-  const mine = (gpus ?? []).filter((g): g is T => !!g && g.usable !== false && (!vendorFilter || !g.vendor || g.vendor.toLowerCase() === vendorFilter));
+  const vendorFilter = normalizeVendor(engineVendor);
+  const mine = (gpus ?? []).filter((g): g is T => !!g && g.usable !== false && (!vendorFilter || !g.vendor || normalizeVendor(g.vendor) === vendorFilter));
   const hasReal = mine.some(g => !sharesMemory(g) && Number.isFinite(g.vram_gb) && g.vram_gb >= 3.5);
   return mine.filter(g => !(hasReal && sharesMemory(g) && !isBigUmaCard(g)));
 }

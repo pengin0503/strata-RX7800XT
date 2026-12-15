@@ -24,11 +24,22 @@ ENV = {      # what each switch writes outside its default
     "faster_12gb_nvidia": {"STRATA_ROUTE_PRIOR": "1.5"},
     "faster_radeon_9000": {"STRATA_PCIE_FRAC_DEFAULT": "old"},
     "route_tail_skip": {"STRATA_ROUTE_TAIL_SKIP": "7"},          # 0.2.16: a choice; 0.2.17: Off by default, On = 7 (test_tail_skip_choice.py)
+    "rx7800xt_q8_inplace": {"STRATA_Q8_INPLACE": "1"},
+    "rx7800xt_mmvq_il": {"STRATA_HIP_MMVQ_IL": "1"},
+    "rx7800xt_mmvq_il_rdna3": {"STRATA_HIP_MMVQ_IL_RDNA3": "1"},
+    "rx7800xt_bf16_short_w32": {"STRATA_HIP_BF16_SHORT_W32": "1"},
+    "rx7800xt_pcie_fast_link": {"STRATA_PCIE_FAST_LINK": "1"},
     "inkling_turbo": {"STRATA_INK_TAIL_SKIP": "turbo"},        # Inkling opt-in tail skip, Terminal only (test_turbo_flags.py)
     "inkling_fast_kernels": {"STRATA_INK_FAST_KERNELS": "1"},   # Inkling opt-in fast kernel set of the R9700, Terminal only (test_fast_kernels_flag.py)
     "qwen_defaults_026": {"STRATA_DEFAULTS": "026"},         # the Terminal's troubleshooting switch: not in the app
 }
-DEFAULT = {"faster_long_prompts": "off", "faster_12gb_nvidia": "off", "faster_radeon_9000": "on", "route_tail_skip": "off", "inkling_turbo": "off", "inkling_fast_kernels": "off", "qwen_defaults_026": "off"}
+DEFAULT = {
+    "faster_long_prompts": "off", "faster_12gb_nvidia": "off", "faster_radeon_9000": "on", "route_tail_skip": "off",
+    "rx7800xt_q8_inplace": "off", "rx7800xt_mmvq_il": "off", "rx7800xt_mmvq_il_rdna3": "off",
+    "rx7800xt_bf16_short_w32": "off", "rx7800xt_pcie_fast_link": "off",
+    "inkling_turbo": "off", "inkling_fast_kernels": "off", "qwen_defaults_026": "off",
+}
+RX7800XT_IDS = ["rx7800xt_q8_inplace", "rx7800xt_mmvq_il", "rx7800xt_mmvq_il_rdna3", "rx7800xt_bf16_short_w32", "rx7800xt_pcie_fast_link"]
 RTX3060 = {"name": "NVIDIA GeForce RTX 3060", "vendor": "nvidia", "arch": "86", "vram_gb": 12.0}
 RTX4070S = {"name": "NVIDIA GeForce RTX 4070 SUPER", "vendor": "nvidia", "arch": "89", "vram_gb": 12.0}
 RTX4060TI16 = {"name": "NVIDIA GeForce RTX 4060 Ti 16GB", "vendor": "nvidia", "arch": "89", "vram_gb": 16.0}
@@ -90,7 +101,7 @@ class Contract(unittest.TestCase):
         self.assertEqual(ids(QWEN, [{**RTX3060, "uma": True}]), ["faster_long_prompts"], "not a chip that shares system memory")
         self.assertEqual(ids(QWEN, [{**RTX3060, "integrated": True}]), ["faster_long_prompts"])
         self.assertEqual(ids(QWEN, [{**RTX3060, "usable": False}]), ["faster_long_prompts"])
-        self.assertEqual(ids({**QWEN, "backend": "hip"}, [{"name": "AMD Radeon RX 7700 XT", "vendor": "amd", "arch": "gfx1101", "vram_gb": 12.0}]), ["faster_long_prompts"], "not a Radeon")
+        self.assertEqual(ids({**QWEN, "backend": "hip"}, [{"name": "AMD Radeon RX 7700 XT", "vendor": "amd", "arch": "gfx1101", "vram_gb": 12.0}]), ["faster_long_prompts", *RX7800XT_IDS], "not a Radeon")
         self.assertEqual(ids({**QWEN, "backend": "sycl"}, [RTX3060]), [], "not a CUDA build")
         self.assertEqual(ids(QWEN36, [RTX3060]), [], "Qwen3.6-35B-A3B: the routing needs 512 experts")
         self.assertEqual(ids(QWEN, [{"name": "GeForce RTX 3060", "vram_gb": 12.0}]), ["faster_long_prompts", "faster_12gb_nvidia"], "no vendor reported: the name decides")
@@ -153,6 +164,16 @@ class Contract(unittest.TestCase):
         self.assertFalse(W.is_on({"STRATA_KVA": "0"}, "faster_long_prompts"), "stored by the old off switch: harmless, and Off is what it is now")
         self.assertFalse(W.is_on({"STRATA_KVA": "yes"}, "faster_long_prompts"), "only 1 turns it on")
         self.assertEqual(W.set_switch({"PATH": "/bin", "STRATA_KVA": "0"}, "faster_long_prompts", False), {"PATH": "/bin"}, "choosing Off cleans it up")
+
+    def test_rx7800xt_switches_apply_only_on_hip_gfx1101(self):
+        rx7800 = {"name": "AMD Radeon RX 7800 XT", "vendor": "amd", "arch": "gfx1101", "vram_gb": 16.0}
+        self.assertEqual(ids({**QWEN, "backend": "hip"}, [rx7800]), ["faster_long_prompts", *RX7800XT_IDS])
+        self.assertEqual(ids({**QWEN, "backend": "hip"}, [{"name": "AMD Radeon RX 7800 XT", "vendor": "amd"}]), ["faster_long_prompts", *RX7800XT_IDS])
+        self.assertEqual(ids({**QWEN, "backend": "cuda"}, [rx7800]), ["faster_long_prompts"])
+        self.assertEqual(ids({**QWEN, "backend": "hip"}, [R9700]), ["faster_long_prompts", "faster_radeon_9000"])
+        self.assertEqual(ids({**QWEN, "backend": "hip"}, [RX7900]), ["faster_long_prompts"])
+        self.assertEqual(ids(QWEN, [RTX]), ["faster_long_prompts"])
+        self.assertEqual(ids({**QWEN, "backend": "cpu"}, [rx7800]), [])
 
 
 class Terminal(unittest.TestCase):

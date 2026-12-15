@@ -1,5 +1,6 @@
 // src/kernels/q8_wave_parity.cpp - STRATA_Q8_WAVE's dense Q8_0 GEMV (native_q8_0_wave_mmvq: one wave32 per row)
-// Windows + gfx1101 fixed: clears both STRATA_Q8_WAVE and STRATA_Q8_PACKED, uses g_stream consistently, destroys events/stream.
+// Windows + gfx1101 fixed: forces the pre-wave reference path (STRATA_Q8_WAVE=0), clears STRATA_Q8_PACKED, uses g_stream
+// consistently, destroys events/stream.
 #include "strata/kernels/native_mmvq.hpp"
 
 #include <cuda_fp16.h>
@@ -71,10 +72,10 @@ double time_us(bool wave, const std::vector<void*>& ws, const void* xq, float* y
 int main(int argc, char** argv) {
     const bool bench = argc > 1 && std::string(argv[1]) == "--bench";
 #if defined(_WIN32)
-    _putenv("STRATA_Q8_WAVE=");
+    _putenv("STRATA_Q8_WAVE=0");
     _putenv("STRATA_Q8_PACKED=");
 #else
-    unsetenv("STRATA_Q8_WAVE");
+    setenv("STRATA_Q8_WAVE", "0", 1);
     unsetenv("STRATA_Q8_PACKED");
 #endif
     ck(cudaStreamCreate(&g_stream), "stream");

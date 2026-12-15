@@ -416,7 +416,7 @@ bool native_mmvq_pair(int ggml_type, const void* w1, const void* w2, const void*
     return true;
 }
 
-// STRATA_Q8_WAVE=1 (opt-in, default OFF): dense Q8_0 GEMV of 1..4 columns as one Wave32 per R rows (RX 7800 XT gfx1101).
+// Dense Q8_0 GEMV of 1..4 columns as one Wave32 per R rows (default ON on RX 7800 XT gfx1101; STRATA_Q8_WAVE=0 disables).
 namespace {
 #if defined(__HIP_PLATFORM_AMD__)
 #define STRATA_Q8_WAVE32_BOUNDS __launch_bounds__(128, 4)
@@ -493,11 +493,11 @@ void q8_wave_launch(const Q80Block* w, const Q81Block* x, float* y, int n_out, i
 }
 }  // namespace
 bool q8_wave_on() {
-    const bool yes = mmvq_env_flag("STRATA_Q8_WAVE", false);
+    const bool yes = mmvq_env_flag("STRATA_Q8_WAVE", dev_class() == 4);
     if (yes) {
         static std::atomic<bool> logged{false};
         if (!logged.exchange(true, std::memory_order_relaxed))
-            std::fprintf(stderr, "strata q8 wave: dense Q8_0 GEMVs of 1-4 columns as one wave32 per row (STRATA_Q8_WAVE=1, bitwise)\n");
+            std::fprintf(stderr, "strata q8 wave: dense Q8_0 GEMVs of 1-4 columns as one wave32 per row (gfx1101 default, bitwise; STRATA_Q8_WAVE=0 disables)\n");
     }
     return yes;
 }

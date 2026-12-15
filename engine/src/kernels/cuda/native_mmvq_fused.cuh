@@ -51,7 +51,7 @@ void launch_fused_cols(const mmvq_fusion::Plan& plan, const Q81Block* x, int n_i
 unsigned native_mmvq_fused(const NativeMmvqProjection* p, int count, const void* x_q8_1,
                            int n_in, int ncols, void* stream) {
 #if defined(__HIP_PLATFORM_AMD__)
-    if (!mmvq_env_flag("STRATA_FUSE_DENSE_PROJ", false) || !g_multi_exact || !stream || !x_q8_1 ||
+    if (!mmvq_env_flag("STRATA_FUSE_DENSE_PROJ", true) || !g_multi_exact || !stream || !x_q8_1 ||
         (reinterpret_cast<std::uintptr_t>(x_q8_1) & 3))
         return 0;
     const auto plan = mmvq_fusion::plan(p, count, n_in, ncols);

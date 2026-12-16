@@ -867,6 +867,180 @@ class SwiftBench(SwiftFiles):
             with self.assertRaises(ValueError):
                 read("B", bad)
 
+    def test_df2_prefix_requires_completed_exact_solo_gfx1101_per_cap(self):
+        arm = "df2-causal-prefix"
+        a, b = bench.arm_env(arm)
+        self.assertEqual(b, a | {"STRATA_DF2_CAUSAL_PREFIX": "1"})
+        startup = ("strata generate: GPU 0: AMD Radeon RX 7800 XT (gfx1101)\n"
+                   "strata generate: DFlash2 drafter on (draft.df2p, graphs captured in 191 ms), "
+                   "no MTP layer is loaded (--draft-fallback none)\n"
+                   "strata dflash2: 4-token draft head (0.0 MiB), drafter 392 MiB of VRAM (Q4_0 weights)\n"
+                   "strata dflash2: selector codebooks: Q4_0 rows (about 174 MiB less than bf16)\n")
+        for cap in (4, 6):
+            offers = 5 * (cap-1)
+            output = (f"speculation 6 rounds of {cap}, drafts accepted 2 of {offers} ({2/offers:.3f}), 1.33 tokens per round\n"
+                      + "accepted per round 0:4 1:2 " + " ".join(f"{i}:0" for i in range(2,cap)) + "\n")
+            def row(mode, completed=5, omitted=0, digest="f01cba9812345678"):
+                return (f"strata dflash2: causal prefix mode={mode} physical=8 active={cap} drafts={cap-1} "
+                        f"layers=1 completed={completed} ineligible={omitted} digest={digest}\n")
+            def read(side, text, out=output):
+                return bench.df2_prefix_evidence(out, text, side, cap, 4, 8)
+            baseline, candidate = read("A", startup + row(0)), read("B", startup + row(1))
+            bench.candidate_pair(arm, baseline, candidate)
+            for bad in (startup, startup + row(0), startup + row(1, completed=4),
+                        startup + row(1, omitted=1), startup + row(1) + row(1),
+                        startup.replace("gfx1101", "gfx1201") + row(1),
+                        startup.replace("4-token", "9-token") + row(1),
+                        startup.replace("no MTP layer is loaded", "the MTP layer stays") + row(1),
+                        startup + row(1).replace("physical=8", "physical=16"),
+                        startup + row(1).replace(f"active={cap}", "active=8")):
+                with self.assertRaises(ValueError):
+                    read("B", bad)
+            with self.assertRaises(ValueError):
+                read("B", startup + row(1), output + "lookup chain 1 windows, chained drafts accepted 0 of 1\n")
+            with self.assertRaises(ValueError):
+                bench.candidate_pair(arm, baseline, read("B", startup + row(1, digest="f01cba9812345679")))
+
+    @staticmethod
+    def df2_prefix_pack(*, wrong=None):
+        mats = ["fc.weight", "candidate_selector.hidden_projection.weight",
+                "candidate_selector.predecessor_codebook", "candidate_selector.successor_codebook",
+                *("layers.0." + name + ".weight" for name in (
+                    "self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj", "self_attn.o_proj",
+                    "mlp.gate_proj", "mlp.up_proj", "mlp.down_proj",
+                    "attention_conv.kernel_projection", "mlp_conv.kernel_projection"))]
+        lines = ["cfg hidden 2048", "cfg layers 1", "cfg heads 16", "cfg kv_heads 2",
+                 "cfg head_dim 128", "cfg rank 256"]
+        for i, name in enumerate(mats):
+            dtype = ("bf16" if "codebook" in name else "q8_0") if name == wrong else "q4_0"
+            cols = 256 if "codebook" in name else 32
+            size = cols * 2 if dtype == "bf16" else cols // 32 * (34 if dtype == "q8_0" else 18)
+            lines.append(f"t {name} {dtype} 1 {cols} {i * 512} {size}")
+        lines.append("end")
+        index = ("\n".join(lines) + "\n").encode()
+        index += b" " * (-(len(index) + 12) % 4096)
+        return b"DF2P" + struct.pack("<II", 1, len(index)) + index + bytes(len(mats) * 512)
+
+    def test_df2_prefix_rejects_pinned_non_q4_members_even_if_runtime_branding_says_q4(self):
+        argv, df2 = self.df2_prefix_args()
+        args = bench.parse_args(argv + ["--df2-cap", "4", "--dry-run"])
+        for name in ("layers.0.self_attn.v_proj.weight", "candidate_selector.successor_codebook"):
+            with self.subTest(name=name):
+                df2.write_bytes(self.df2_prefix_pack(wrong=name))
+                receipt = args.inplace_receipt
+                manifest = json.loads(receipt.read_text())
+                manifest["inputs_sha256"][df2.name] = hashlib.sha256(df2.read_bytes()).hexdigest()
+                receipt.write_text(json.dumps(manifest))
+                with self.assertRaisesRegex(ValueError, "DF2P Q4_0 layout"):
+                    bench.run(args)
+
+    def df2_prefix_args(self):
+        opts, _ = self.setup_inplace()
+        paths = self.paths
+        df2 = paths["vocab"].parent / "dflash2-q4.df2p"
+        df2.write_bytes(self.df2_prefix_pack())
+        receipt = df2.parent / "actual-assets.json"
+        manifest = json.loads(receipt.read_text())
+        files = manifest["inputs_sha256"]
+        files[df2.name] = hashlib.sha256(df2.read_bytes()).hexdigest()
+        receipt.write_text(json.dumps(manifest))
+        argv = [arg for i, arg in enumerate(self.args) if arg != "--mtp" and (i == 0 or self.args[i-1] != "--mtp")]
+        argv += list(opts) + ["--arm", "df2-causal-prefix", "--df2-pack", str(df2),
+                              "--decode-wall-receipt", "--expert-cache-slots", "40", "--max-new", "8"]
+        return argv, df2
+
+    def test_full_expert_placement_can_have_a_proven_zero_ram_complement(self):
+        def placement(slots, ram="0.00", lock="pageable"):
+            return (f"strata generate: expert cache {slots} slots, 9.00 GiB of VRAM; policy is\n"
+                    f"strata generate: pre-filled {slots} of {slots} slots from the profile in 0.1 s (4000 MB/s); slot 0 verified\n"
+                    f"strata generate: resident RAM mode: {ram} GiB of experts in RAM ({lock}), "
+                    f"{slots} in the GPU cache; adaptive swaps off")
+        self.assertEqual(bench.expert_placement(placement(10240), 10240)["ram_gib"], 0.0)
+        self.assertEqual(bench.expert_placement(placement(10200, "0.02"), 10200)["ram_gib"], 0.02)
+        for note, slots in ((placement(10200), 10200), (placement(10240, lock="locked"), 10240)):
+            with self.assertRaisesRegex(ValueError, "resident expert complement changed"):
+                bench.expert_placement(note, slots)
+
+    def test_df2_prefix_dry_run_pins_only_actual_assets_and_cap(self):
+        argv, df2 = self.df2_prefix_args()
+        for cap in (4, 6):
+            args = bench.parse_args(argv + ["--df2-cap", str(cap), "--dry-run"])
+            plan, _ = bench.run(args)
+            self.assertIn(str(df2), plan["inputs"])
+            self.assertFalse(any(str(self.paths["mtp"]) in name for name in plan["inputs"]))
+            self.assertEqual(plan["commands"]["A"], plan["commands"]["B"])
+            cmd = plan["commands"]["A"]
+            self.assertNotIn("--mtp", cmd)
+            self.assertIn("--greedy", cmd)
+            for flag, value in (("--draft","dflash2"),("--draft-fallback","none"),("--draft-model",str(df2)),
+                                ("--spec",str(cap)),("--draft-cap",str(cap)),("--mtp-max-t",str(cap)),
+                                ("--suffix-draft","0"),("--lookup-chain","0"),("--pipeline-windows","0")):
+                self.assertEqual(cmd[cmd.index(flag)+1], value)
+            self.assertEqual(plan["env"]["A"]["STRATA_HIP_GRAPH"], "1")
+            self.assertEqual(plan["env"]["A"]["STRATA_DF2_ATTN_MODE"], "causal")
+            self.assertEqual(plan["env"]["A"] | {"STRATA_DF2_CAUSAL_PREFIX": "1"}, plan["env"]["B"])
+        df2.write_bytes(b"wrong draft pack bytes")
+        with self.assertRaisesRegex(ValueError, "receipt digest mismatch"):
+            bench.run(args)
+
+    def test_df2_prefix_two_caps_complete_quality_and_timed_runs(self):
+        argv, df2 = self.df2_prefix_args()
+        self.paths["mtp"].rename(self.paths["mtp"].with_name("unavailable-mtp"))
+        self.paths["binary"].write_text("""#!/usr/bin/env python3
+import os, struct, sys
+def flag(name):
+    return sys.argv[sys.argv.index(name)+1]
+assert "--mtp" not in sys.argv and "--greedy" in sys.argv
+assert flag("--draft-fallback") == "none"
+cap = int(flag("--draft-cap"))
+assert int(flag("--mtp-max-t")) == int(flag("--spec")) == cap
+count = int(flag("--max-new"))
+rounds = count-2
+offered = (rounds-1)*(cap-1)
+mode = int(os.environ["STRATA_DF2_CAUSAL_PREFIX"])
+def log(text):
+    print(text, file=sys.stderr)
+log("strata generate: GPU 0: AMD Radeon RX 7800 XT (gfx1101)")
+log(f"strata generate: DFlash2 drafter on ({flag('--draft-model')}, graphs captured in 191 ms), no MTP layer is loaded (--draft-fallback none)")
+log("strata dflash2: 4-token draft head (0.0 MiB), drafter 392 MiB of VRAM (Q4_0 weights)")
+log("strata dflash2: selector codebooks: Q4_0 rows (about 174 MiB less than bf16)")
+log("strata generate: expert cache 40 slots, 0.4 GiB of VRAM; policy is")
+log("strata generate: pre-filled 40 of 40 slots from the profile in 0.1 s (1 MB/s); slot 0 verified")
+log("strata generate: resident RAM mode: 7.0 GiB of experts in RAM (page-locked), 40 in the GPU cache; adaptive swaps off")
+log("the GGUF shards in place, no experts.bin")
+if "STRATA_LOGITS_DUMP" in os.environ:
+    with open(os.environ["STRATA_LOGITS_DUMP"], "wb") as dump:
+        where = 2
+        for i in range(rounds):
+            t = cap if i else 1
+            dump.write(struct.pack("<4iq", 0x53474F4C, t, 4, i, where))
+            dump.write(struct.pack("<4f", 2, 0, 1, 0)*t)
+            where += 2 if i in (1,2) else 1
+print("prompt : 1 2 3")
+print("output :", "1 "*count)
+print("resident RAM 1.00 GiB of experts in RAM, 0 exchanged with the VRAM tier, 0 blob reads from the file")
+print("expert tiers decode: RAM 2 blobs, files 0 blobs, 0.0 MB read from the files")
+print("prefill expert file bytes: 0")
+print(f"decode {count} tokens in 1.0 ms -> {count * 1000:.2f} tok/s")
+print("prefill 2 tokens in 1.0 ms -> 2000.00 tok/s (time to first token 1.1 ms)")
+print(f"speculation {rounds} rounds of {cap}, drafts accepted 2 of {offered} ({2/offered:.3f}), {1+2/rounds:.2f} tokens per round")
+print(f"accepted per round 0:{rounds-2} 1:2", " ".join(f"{i}:0" for i in range(2,cap)))
+print(f"native decode wall: committed={count} rounds={rounds} wall_us=2000 final_drain_us=4")
+log(f"strata dflash2: causal prefix mode={mode} physical=8 active={cap} drafts={cap-1} layers=1 completed={rounds-1} ineligible=0 digest={cap:016x}")
+""")
+        for cap in (4, 6):
+            out = df2.parent / f"cap{cap}-out"
+            args = bench.parse_args(argv + ["--df2-cap", str(cap), "--out", str(out)])
+            with patch.object(bench, "swap", return_value=(0, 0, 0)), patch.object(bench, "swap_used_kib", return_value=0):
+                report, ids = bench.run(args)
+            self.assertEqual(report["status"], "measured; not a promotion gate")
+            self.assertEqual(ids, [1]*8)
+            self.assertTrue(report["gates"]["zero_ssd"]["pass"])
+            self.assertIn("quality_all_windows_sha256", report)
+            self.assertEqual([r["side"] for r in report["runs"]], list("ABBAAB"))
+            self.assertTrue(all(r["df2_prefix_route"]["active_rows"] == cap for r in report["runs"]))
+            self.assertEqual(report["summary"]["B"]["committed_per_wall_second"]["median"], 4000)
+
     def test_qsa_identity_rows_rejects_remapped_or_incomplete_staged_geometry(self):
         text = "strata prefill: KV comparison chunks=8191,1\n"
         def log(mode):

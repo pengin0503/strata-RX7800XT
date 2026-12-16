@@ -237,6 +237,11 @@ private:
     uint8_t selector_graph_[kRows + 1] = {}, selector_queued_ = 0;
     bool topk_lane_winners_ = false, topk_probe_ = false;
     uint8_t topk_graph_[kRows + 1] = {}, topk_queued_ = 0;
+    int prefix_mode_ = -1, prefix_drafts_ = 0;
+    uint8_t prefix_graph_[kRows + 1] = {}, prefix_queued_ = 0;
+    bool prefix_probe_ = false, prefix_last_replay_ = false;
+    uint64_t prefix_completed_ = 0, prefix_ineligible_ = 0;
+    uint64_t prefix_digest_ = 14695981039346656037ull;  // FNV-1a over ID and FP32 prob bytes
     const float* graph_taps_ = nullptr;
     int ndraft_ = kDrafts;          ///< drafts a window can use (set_max_drafts)
     int64_t have_ctx_ = 0;

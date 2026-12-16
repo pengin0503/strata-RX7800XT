@@ -58,6 +58,12 @@ bool Dflash2Drafter::record_block(cudaStream_t cs, std::string& err, bool rope) 
     const bool attention = !skip("attn"), mlp = !skip("mlp");
     const char* mode_env = std::getenv("STRATA_DF2_ATTN_MODE");
     const bool causal = dflash2_causal_attention(mode_env ? mode_env : "", kGeometryName);
+    const bool complete = L_ > 0 && !(omitted && *omitted);
+    const bool prefix_ok = prefix_mode_ >= 0 && complete && !prof_ && !df2_hip_graph_disabled() &&
+                           !std::getenv("STRATA_DF2_DUMP");
+    const auto admitted = df2_causal_prefix(prefix_mode_ >= 0, causal, prefix_ok, N_, ndraft_);
+    const Df2CausalPrefix prefix = prefix_mode_ == 1 ? admitted : Df2CausalPrefix{};
+    prefix_queued_ = admitted.final_begin ? (uint8_t) (prefix_mode_ + 1) : 0;
     const int B = kRows;
     if (rope) df2_rope_table_inv(d_meta_ + 8, B, rope_inv_, rt_blk_, cs);
     stamp("df2_rope_table");
@@ -78,25 +84,33 @@ bool Dflash2Drafter::record_block(cudaStream_t cs, std::string& err, bool rope) 
         if (small) df2_norm_rope_qk(q_, k_, lp.q_norm, lp.k_norm, rt_blk_, qn_, kblk_, B, NH_, NKV_, eps_, cs);
         stamp("df2_norm_rope_qk");
         if (fork_) cudaStreamWaitEvent(cs, ev_ctx_[l], 0);   // the context update has written this layer's ring
-        if (attention) df2_attention(qn_, kring_[l], vring_[l], kblk_, v_, d_meta_ + 17, kRing, window_, part_, xqp_, xdp_, cs, tag_, d_meta_ + 18, NH_, NKV_, causal);
+        // The earlier layers need their full outputs: even a masked
+        // future V can affect the last layer's 0*Inf/NaN PV behavior.
+        // Only the *last* layer can leave dead outputs unwritten. Its Q/K/V
+        // producers and all GEMM calls keep the original physical width.
+        const bool last = l + 1 == L_;
+        const int live = last ? prefix.active_rows : B;
+        if (attention) df2_attention(qn_, kring_[l], vring_[l], kblk_, v_, d_meta_ + 17, kRing, window_, part_, xqp_, xdp_, cs, tag_, d_meta_ + 18, NH_, NKV_, causal, live);
         stamp("df2_attention");
         if (qkvo) CtxBatch::gemm1(lp.o_proj, o_, B, cs, xqp_, xdp_);
         stamp("gemm:o_proj");
-        if (small) df2_conv_rms_quant(o_, dyn_ + dyn_half, dyn_cols, lp.base_a + 2 * N_, h_, lp.post_attention_layernorm, xn_, B, N_, group_, eps_, xqp_, xdp_, cs);
+        if (small) df2_conv_rms_quant(o_, dyn_ + dyn_half, dyn_cols, lp.base_a + 2 * N_, h_, lp.post_attention_layernorm, xn_, live, N_, group_, eps_, xqp_, xdp_, cs);
         stamp("df2_conv_rms_quant");
         if (tiny) CtxBatch::gemm1(lp.mkp, dyn_, B, cs, xqp_, xdp_);
         stamp("gemm:mkp");
-        if (small) df2_conv_quant(xn_, dyn_, dyn_cols, lp.base_m, B, N_, group_, xqp_, xdp_, cs);
+        if (small) df2_conv_quant(xn_, dyn_, dyn_cols, lp.base_m, live, N_, group_, xqp_, xdp_, cs);
         stamp("df2_conv_quant");
         if (mlp) CtxBatch::gemm2(lp.gate_proj, lp.up_proj, gate_, up_, B, cs, xqp_, xdp_);
         stamp("gemm:gp");
-        if (small) df2_swiglu_quant(gate_, up_, B, I_, xqp_, xdp_, cs);
+        if (small) df2_swiglu_quant(gate_, up_, live, I_, xqp_, xdp_, cs);
         stamp("df2_swiglu_quant");
         if (mlp) CtxBatch::gemm1(lp.down_proj, mlp_, B, cs, xqp_, xdp_);
         stamp("gemm:mlp.down_proj");
         // the next layer's input norm, or after the last layer the final norm (-> fn_, the rows the head and the selector read)
-        const float* next_gamma = (l + 1 < L_) ? cb->layers[l + 1].input_layernorm : cb->final_norm;
-        if (small) df2_conv_rms_quant(mlp_, dyn_ + dyn_half, dyn_cols, lp.base_m + 2 * N_, h_, next_gamma, l + 1 < L_ ? xn_ : fn_, B, N_, group_, eps_, xqp_, xdp_, cs);
+        const float* next_gamma = last ? cb->final_norm : cb->layers[l + 1].input_layernorm;
+        if (small) df2_conv_rms_quant(mlp_, dyn_ + dyn_half, dyn_cols, lp.base_m + 2 * N_, h_, next_gamma,
+                                      last ? fn_ : xn_, last ? prefix.final_rows() : B, N_, group_, eps_, xqp_, xdp_, cs,
+                                      last ? prefix.final_begin : 0);
         stamp("df2_conv_rms_quant");
     }
     native_quantize_q8_1(fn_ + N_, xq_, N_, ndraft_, cs);   // rows 1..7, the head's format
@@ -105,7 +119,6 @@ bool Dflash2Drafter::record_block(cudaStream_t cs, std::string& err, bool rope) 
     // df2_gemm may read eight columns; the allocated 5*N_*8 planes
     // cover the discarded ninth row too. The native head uses separate
     // xq_/xil_ bytes. The fork event still dominates both selector inputs.
-    const bool complete = L_ > 0 && !(omitted && *omitted);
     const int offset = df2_selector_offset(reuse_selector_, complete, N_, cb->sel_hidden_proj.cols, ndraft_);
     if (!offset) df2_quant_rows(fn_ + N_, N_, ndraft_, xqp_, xdp_, cs);
     const auto* sel_q = xqp_ + offset;
@@ -180,6 +193,7 @@ bool Dflash2Drafter::capture(int n, const float* taps, std::string& err) {
     }
     selector_graph_[n] = selector_queued_;
     topk_graph_[n] = topk_queued_;
+    prefix_graph_[n] = prefix_queued_;
     return true;
 }
 
@@ -483,6 +497,7 @@ bool Dflash2Drafter::draft_launch(const float* taps, int n_new, int64_t pos0, in
         if (cudaGraphLaunch(exec_[n_new], cs_) != cudaSuccess) { err = std::string("dflash2 draft: ") + cudaGetErrorString(cudaGetLastError()); return false; }
         selector_queued_ = selector_graph_[n_new];
         topk_queued_ = topk_graph_[n_new];
+        prefix_queued_ = prefix_graph_[n_new];
     }
     if (timing_) cudaEventRecord(ev_b_, cs_);
     launch_t0_ = t0;
@@ -506,6 +521,32 @@ bool Dflash2Drafter::draft_finish(int32_t* drafts, float* probs, std::string& er
         const bool made = i < ndraft_;
         drafts[i] = made ? ((volatile int32_t*) h_out_)[i] : 0;
         if (probs) probs[i] = made ? ((volatile float*) h_out_)[16 + i] : 0.0f;
+    }
+    prefix_last_replay_ = prefix_queued_ == 2;
+    if (prefix_probe_) {
+        bool ok = prefix_queued_ != 0 && (!prefix_drafts_ || ndraft_ == prefix_drafts_);
+        for (int i = 0; ok && i < ndraft_; ++i) {
+            const float prob = ((volatile float*) h_out_)[16 + i];
+            ok = drafts[i] >= 0 && prob > 0.0f && prob <= 1.0f;
+        }
+        if (!ok) ++prefix_ineligible_;
+        else {
+            prefix_drafts_ = ndraft_;
+            ++prefix_completed_;
+            auto word = [&](uint32_t u) {
+                for (int b = 0; b < 32; b += 8) {
+                    prefix_digest_ ^= (u >> b) & 255u;
+                    prefix_digest_ *= 1099511628211ull;
+                }
+            };
+            for (int i = 0; i < ndraft_; ++i) {
+                const float prob = ((volatile float*) h_out_)[16 + i];
+                uint32_t bits;
+                std::memcpy(&bits, &prob, sizeof(bits));
+                word((uint32_t) drafts[i]);
+                word(bits);
+            }
+        }
     }
     if (selector_queued_ && ndraft_ >= 1 && ndraft_ <= kDrafts) {
         static std::atomic<bool> noted[3][kDrafts]{};
@@ -549,6 +590,10 @@ bool Dflash2Drafter::debug_ring(std::vector<float>& kv, std::vector<int64_t>& ta
 }
 
 bool Dflash2Drafter::debug_rows(std::vector<float>& rows, std::string& err) {
+    if (prefix_last_replay_ || (launched_ && prefix_queued_ == 2)) {
+        err = "dflash2: full debug rows require STRATA_DF2_CAUSAL_PREFIX=0";
+        return false;
+    }
     const OnDevice on_device(device_);
     rows.resize((size_t) kRows * (size_t) N_);
     if (cudaMemcpyAsync(rows.data(), fn_, rows.size() * 4, cudaMemcpyDeviceToHost, cs_) != cudaSuccess ||

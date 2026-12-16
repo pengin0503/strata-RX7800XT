@@ -107,6 +107,7 @@ if(STRATA_BUILD_HARDWARE_FREE_TESTS)
     batch_layout_fast_test
     guarded_head_test
     df2_topk_lane_test
+    df2_causal_prefix_test
     q6_head_dpp_layout_test
     hc_down_pair_plan_test
     hc_exact_q8_plan_test

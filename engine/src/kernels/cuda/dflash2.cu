@@ -293,10 +293,12 @@ __global__ void __launch_bounds__(256) conv_quant_kernel(const float* __restrict
     quant_block(acc, blk, b, H, xq, xd);
 }
 
+template<int Begin>
 __global__ void __launch_bounds__(1024) conv_rms_quant_kernel(const float* __restrict__ x, const float* __restrict__ dyn, int dyn_stride, const float* __restrict__ base,
                                                               float* __restrict__ h, const float* __restrict__ gamma, float* __restrict__ xn, int H, int group,
                                                               float eps, int8_t* __restrict__ xq, float* __restrict__ xd) {
-    const int b = blockIdx.x, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int b = blockIdx.x + Begin;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int groups = H / group, nb = H / 32;
     __shared__ __align__(16) float red[32];
     float v[3];
@@ -650,12 +652,19 @@ void df2_rope_table(const int32_t* pos, int rows, float theta, float* table, voi
 
 void df2_attention(const float* q, const float* kring, const float* vring, const float* kblk, const float* vblk, const int32_t* anchor_pos,
                    int ring_slots, int window, float* part, void* xq, float* xd, void* stream, const int64_t* tag, const int32_t* epoch,
-                   int nh, int nkv, bool causal) {
+                   int nh, int nkv, bool causal, int live_queries) {
+    // This controls only queries and merge output. Keep all key tiles,
+    // including masked V lanes; zero*Inf must not change to zero*zero.
+    const bool prefix = causal && live_queries > 0 && live_queries < kDf2Rows;
     const int n_qgrp = nh >> 2;
     if (nh <= 0 || n_qgrp <= 0) return;
 #if defined(__HIP_PLATFORM_AMD__)
     if (g_attn_variant == 0 && df2_attn_wmma_enabled()) {
-        attn_part_wmma_gfx11_kernel<<<dim3(n_qgrp, kDf2MaxChunks), 128, 0, (cudaStream_t) stream>>>(q, kring, vring, kblk, vblk, anchor_pos, ring_slots, window, part, tag, epoch, nh, nkv, causal);
+        const dim3 grid(n_qgrp, kDf2MaxChunks);
+        if (prefix && live_queries <= 4)
+            attn_part_wmma_gfx11_kernel<true><<<grid, 128, 0, (cudaStream_t) stream>>>(q, kring, vring, kblk, vblk, anchor_pos, ring_slots, window, part, tag, epoch, nh, nkv, causal);
+        else
+            attn_part_wmma_gfx11_kernel<false><<<grid, 128, 0, (cudaStream_t) stream>>>(q, kring, vring, kblk, vblk, anchor_pos, ring_slots, window, part, tag, epoch, nh, nkv, causal);
         check("attn_part_wmma_gfx11");
     } else
 #elif !defined(__HIPCC__)
@@ -671,15 +680,25 @@ void df2_attention(const float* q, const float* kring, const float* vring, const
         attn_part_kernel<<<dim3(n_qgrp, kDf2MaxChunks), 128, 0, (cudaStream_t) stream>>>(q, kring, vring, kblk, vblk, anchor_pos, ring_slots, window, part, g_attn_variant, tag, epoch, nh, nkv, causal);
         check("attn_part");
     }
-    attn_merge_kernel<<<n_qgrp * 32, HD, 0, (cudaStream_t) stream>>>(part, static_cast<int8_t*>(xq), xd, nh);
+    if (prefix)
+        attn_merge_kernel<true><<<dim3(live_queries * kDf2Gqa, n_qgrp), HD, 0, (cudaStream_t) stream>>>(part, static_cast<int8_t*>(xq), xd, nh);
+    else
+        attn_merge_kernel<false><<<n_qgrp * 32, HD, 0, (cudaStream_t) stream>>>(part, static_cast<int8_t*>(xq), xd, nh);
     check("attn_merge");
 }
 
 void df2_conv_rms_quant(const float* x, const float* dyn, int dyn_stride, const float* base, float* h, const float* gamma, float* xn, int rows, int H, int group,
-                        float eps, void* xq, float* xd, void* stream) {
+                        float eps, void* xq, float* xd, void* stream, int begin_row) {
     if (rows <= 0 || H <= 0) return;
     if (H > 3 * 1024) throw std::invalid_argument("df2_conv_rms_quant: H too large");
-    conv_rms_quant_kernel<<<(unsigned) rows, 1024, 0, (cudaStream_t) stream>>>(x, dyn, dyn_stride, base, h, gamma, xn, H, group, eps, static_cast<int8_t*>(xq), xd);
+    if (begin_row != 0 && (begin_row != 1 || rows >= kDf2Rows))
+        throw std::invalid_argument("df2_conv_rms_quant: invalid absolute row span");
+    if (begin_row)
+        conv_rms_quant_kernel<1><<<(unsigned) rows, 1024, 0, (cudaStream_t) stream>>>(
+            x, dyn, dyn_stride, base, h, gamma, xn, H, group, eps, static_cast<int8_t*>(xq), xd);
+    else
+        conv_rms_quant_kernel<0><<<(unsigned) rows, 1024, 0, (cudaStream_t) stream>>>(
+            x, dyn, dyn_stride, base, h, gamma, xn, H, group, eps, static_cast<int8_t*>(xq), xd);
     check("conv_rms_quant");
 }
 

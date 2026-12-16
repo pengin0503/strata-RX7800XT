@@ -30,7 +30,14 @@ class TestRound31QualityWiringAndSlimming(unittest.TestCase):
 
     def test_dflash2_shared_align16_and_strict_aliasing_fixes(self):
         dflash = (ROOT / "engine/src/kernels/cuda/dflash2_kernels.cuh").read_text(encoding="utf-8")
-        self.assertGreaterEqual(dflash.count("__shared__ __align__(16) float m_s[32]"), 3)
+        # Check the actual score/normalizer buffers in each attention part.
+        # WMMA now keeps 32 slots in the reference and 16 in the half-query route.
+        for name, slots in (("attn_part_kernel", "32"), ("attn_part_tc_kernel", "32"),
+                            ("attn_part_wmma_gfx11_kernel", "q_count")):
+            block = dflash.split(name + "(", 1)[1].split("\n}\n", 1)[0]
+            self.assertIn(f"__shared__ __align__(16) float m_s[{slots}], l_s[{slots}], corr_s[{slots}]", block)
+            if slots == "q_count":
+                self.assertIn("constexpr int q_count = HalfQueries ? 16 : 32;", block)
         for rel in [
             "engine/src/kernels/cuda/i8_expert.cuh",
             "engine/src/kernels/cuda/mla_latent_attn_tc.inc",

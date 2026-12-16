@@ -1,11 +1,13 @@
 // src/core/dflash2.cpp - see include/strata/core/dflash2.hpp.
 #include "strata/core/dflash2.hpp"
 #include "strata/core/dflash2_attention_mode.hpp"
+#include "strata/core/dflash2_selector_layout.hpp"
 
 #include "strata/core/native_head.hpp"
 #include "strata/core/on_device.hpp"
 #include "strata/core/weights.hpp"
 #include "strata/kernels/dflash2.hpp"
+#include "strata/kernels/df2_causal_prefix.hpp"
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/kernels/elementwise.hpp"
 #include "strata/kernels/native_mmvq.hpp"
@@ -98,6 +100,11 @@ bool df2_validate_quant_tensor(int64_t rows, int64_t cols, uint64_t bytes, uint6
 
 Dflash2Drafter::~Dflash2Drafter() {
     if (device_ < 0) return;
+    if (prefix_probe_ && prefix_completed_ && prefix_drafts_ > 0) {
+        std::fprintf(stderr, "strata dflash2: causal prefix mode=%d physical=8 active=%d drafts=%d layers=1 completed=%llu ineligible=%llu digest=%016llx\n",
+                     prefix_mode_, prefix_drafts_ + 1, prefix_drafts_, (unsigned long long) prefix_completed_,
+                     (unsigned long long) prefix_ineligible_, (unsigned long long) prefix_digest_);
+    }
     prof_report();
     prof_free();
     const OnDevice on_device(device_);
@@ -219,6 +226,7 @@ struct Dflash2Drafter::CtxBatch {
             const Tensor& succ_t = d.find("candidate_selector.successor_codebook");
             sel_pred_cb = reinterpret_cast<const uint16_t*>(d.blob_ + pred_t.off);
             sel_succ_cb = reinterpret_cast<const uint16_t*>(d.blob_ + succ_t.off);
+            // load() validates both layouts before allocation; clones copy the validated index.
             sel_pred_q4 = (pred_t.dtype == "q4_0");
             for (int l = 0; l < d.L_; ++l) {
                 const std::string p = "layers." + std::to_string(l) + ".";
@@ -464,6 +472,19 @@ bool Dflash2Drafter::load(const std::string& path, int device, std::string& err)
         err = "dflash2: the pack's shape is not a supported drafter (expected Flash-Next 32/8/2560 or Qwen4 16/2/2048)";
         return false;
     }
+    // select_kernel uses one layout flag for both row strides and decoders.
+    // Refuse mixed or unsupported books before uploading or tiling any weight.
+    try {
+        const auto& pred = find("candidate_selector.predecessor_codebook");
+        const auto& succ = find("candidate_selector.successor_codebook");
+        if (!dflash2_selector_codebooks_compatible(pred.dtype, succ.dtype)) {
+            err = "dflash2: selector codebooks must both be BF16 or both be Q4_0";
+            return false;
+        }
+    } catch (const std::exception& e) {
+        err = e.what();
+        return false;
+    }
     if (cudaMalloc((void**) &blob_, total) != cudaSuccess) { err = "dflash2: the pack does not fit in VRAM (" + std::to_string(total >> 20) + " MiB)"; return false; }
     vram_ += total;
     uint64_t max_bytes = 0;
@@ -561,18 +582,22 @@ bool Dflash2Drafter::alloc(std::string& err) {
 #if defined(STRATA_USE_HIP) && defined(__linux__)
     const char* reuse = std::getenv("STRATA_DF2_SELECTOR_REUSE");
     const char* topk = std::getenv("STRATA_DF2_TOPK_LANE_WINNERS");
+    const char* prefix = std::getenv("STRATA_DF2_CAUSAL_PREFIX");
     const char* probe = std::getenv("STRATA_AB_DECODE_PROBE");
     const bool observe = probe && std::strcmp(probe, "1") == 0;
     probe_selector_ = observe && reuse && (reuse[0] == '0' || reuse[0] == '1') && !reuse[1];
     const bool topk_trial = topk && (topk[0] == '0' || topk[0] == '1') && !topk[1];
     const bool reuse_trial = reuse && std::strcmp(reuse, "1") == 0;
-    if ((reuse_trial || topk_trial) && N_ == 2048) {
+    const bool prefix_trial = prefix && (prefix[0] == '0' || prefix[0] == '1') && !prefix[1];
+    if ((reuse_trial || topk_trial || prefix_trial) && N_ == 2048) {
         hipDeviceProp_t p{};
         if (hipGetDeviceProperties(&p, device_) != hipSuccess) (void)hipGetLastError();
         else if (p.warpSize == 32 && kernels::gfx_arch_is(p.gcnArchName, "gfx1101")) {
             reuse_selector_ = reuse_trial;
             topk_lane_winners_ = topk_trial && topk[0] == '1';
             topk_probe_ = topk_trial && observe;
+            prefix_mode_ = prefix_trial ? prefix[0] - '0' : -1;
+            prefix_probe_ = prefix_trial && observe;
         }
     }
 #endif

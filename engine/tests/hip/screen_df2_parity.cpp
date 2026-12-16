@@ -25,7 +25,9 @@ template<class T> struct Buffer {
 
 static void selector(hipStream_t s, std::mt19937& rng) {
     constexpr int width = 2048, rows = 8, count = width * rows;
-    Buffer<float> x(count), dyn(rows * 512), base(2 * width), h(count), gamma(width), y(count);
+    Buffer<float> x(count), dyn(rows * 512), base(2 * width), h(count), gamma(width), y(count), h_live(count), y_live(count);
+    Buffer<uint8_t> q_live(count);
+    Buffer<float> d_live(count / 32);
     Buffer<uint8_t> q(count), q_ref(count);
     Buffer<float> d(count / 32), d_ref(count / 32);
     auto fill = [&](float* dest, int n, bool zero) {
@@ -39,6 +41,7 @@ static void selector(hipStream_t s, std::mt19937& rng) {
     for (int trial = 0; trial < 16; ++trial) {
         fill(x.ptr, count, trial == 0);
         fill(h.ptr, count, trial == 0);
+        HIP(hipMemcpyAsync(h_live.ptr, h.ptr, count * sizeof(float), hipMemcpyDeviceToDevice, s));
         k::df2_conv_rms_quant(x.ptr, dyn.ptr + 256, 512, base.ptr, h.ptr, gamma.ptr,
                               y.ptr, rows, width, 16, 1e-6f, q.ptr, d.ptr, s);
         for (int n = 1; n < rows; ++n) {
@@ -53,6 +56,16 @@ static void selector(hipStream_t s, std::mt19937& rng) {
             };
             equal(q.ptr + off, q_ref.ptr, n * width);
             equal(d.ptr + off / 32, d_ref.ptr, n * width / 32 * sizeof(float));
+            if (n == 1 + trial % 6) {
+                // The shortened final norm must still convolve row 1
+                // with the real anchor row 0, not a rebased slice.
+                k::df2_conv_rms_quant(x.ptr, dyn.ptr + 256, 512, base.ptr, h_live.ptr, gamma.ptr,
+                                      y_live.ptr, n, width, 16, 1e-6f, q_live.ptr, d_live.ptr, s, 1);
+                equal(y.ptr + width, y_live.ptr + width, n * width * sizeof(float));
+                equal(h.ptr + width, h_live.ptr + width, n * width * sizeof(float));
+                equal(q.ptr + width, q_live.ptr + width, n * width);
+                equal(d.ptr + width / 32, d_live.ptr + width / 32, n * width / 32 * sizeof(float));
+            }
         }
     }
 }
@@ -155,6 +168,117 @@ static void topk_lane_winners(hipStream_t s, std::mt19937& rng) {
     }
 }
 
+// Compare all retained partials (not only the final quantized columns).
+// Masked future V is intentionally hostile in one shape; both paths must
+// exhibit the existing PV behavior, not silently substitute a zero tile.
+static void causal_prefix(hipStream_t s, std::mt19937& rng) {
+    constexpr int h = 128, nh = 16, nkv = 2, width = nh * h, ring_slots = 2064;
+    constexpr int nqg = nh / k::kDf2Gqa, chunk_words = nqg * 32 * 130;
+    constexpr int part_words = k::kDf2MaxChunks * chunk_words;
+    Buffer<float> q(8 * width), kr(nkv * ring_slots * h), vr(nkv * ring_slots * h);
+    Buffer<float> kb(8 * nkv * h), vb(8 * nkv * h), ref(part_words), got(part_words);
+    Buffer<uint8_t> qref(8 * width), qgot(8 * width);
+    Buffer<float> dref(8 * width / 32), dgot(8 * width / 32);
+    Buffer<int32_t> anchor(1);
+    std::vector<float> block_v(8 * nkv * h);
+    auto fill = [&](float* dest, size_t count) {
+        std::vector<float> x(count);
+        for (auto& v : x) v = float(int(rng() % 2049) - 1024) / 2048.f;
+        HIP(hipMemcpy(dest, x.data(), count * sizeof(float), hipMemcpyHostToDevice));
+    };
+    fill(q.ptr, 8 * width);
+    fill(kr.ptr, nkv * ring_slots * h);
+    fill(vr.ptr, nkv * ring_slots * h);
+    fill(kb.ptr, 8 * nkv * h);
+    for (float& v : block_v) v = float(int(rng() % 2049) - 1024) / 1024.f;
+    // The diagnostic variant used for measurement cannot change QK/PV in
+    // this fixture. STRATA_DFLASH_WMMA=0 can exercise FP32 in another process.
+    k::df2_attention_variant(0);
+    for (int active : {2, 3, 4, 5, 6, 7}) for (bool causal : {false, true}) {
+        hipGraph_t graph;
+        hipGraphExec_t exec;
+        HIP(hipStreamBeginCapture(s, hipStreamCaptureModeGlobal));
+        k::df2_attention(q.ptr, kr.ptr, vr.ptr, kb.ptr, vb.ptr, anchor.ptr, ring_slots, 2048,
+                         ref.ptr, qref.ptr, dref.ptr, s, nullptr, nullptr, nh, nkv, causal, 8);
+        k::df2_attention(q.ptr, kr.ptr, vr.ptr, kb.ptr, vb.ptr, anchor.ptr, ring_slots, 2048,
+                         got.ptr, qgot.ptr, dgot.ptr, s, nullptr, nullptr, nh, nkv, causal, active);
+        HIP(hipStreamEndCapture(s, &graph));
+        HIP(hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+        for (int p : {0, 25, 121, 127, 2047, 2049, 32768}) {
+            auto v = block_v;
+            if (p == 127 || p == 2047) {
+                v[7 * nkv * h + 0] = std::numeric_limits<float>::quiet_NaN();
+                v[7 * nkv * h + 1] = p == 127 ? 65536.f : std::numeric_limits<float>::infinity();
+            }
+            HIP(hipMemcpyAsync(vb.ptr, v.data(), v.size() * sizeof(float), hipMemcpyHostToDevice, s));
+            HIP(hipMemcpyAsync(anchor.ptr, &p, sizeof(p), hipMemcpyHostToDevice, s));
+            HIP(hipMemsetAsync(qgot.ptr, 0x5a, 8 * width, s));
+            HIP(hipMemsetAsync(dgot.ptr, 0x5a, 8 * width / 32 * sizeof(float), s));
+            HIP(hipGraphLaunch(exec, s));
+            std::vector<float> pa(part_words), pb(part_words);
+            std::vector<uint8_t> qa(8 * width), qb(8 * width), da(8 * width / 8), db(8 * width / 8);
+            HIP(hipMemcpyAsync(pa.data(), ref.ptr, pa.size() * sizeof(float), hipMemcpyDeviceToHost, s));
+            HIP(hipMemcpyAsync(pb.data(), got.ptr, pb.size() * sizeof(float), hipMemcpyDeviceToHost, s));
+            HIP(hipMemcpyAsync(qa.data(), qref.ptr, qa.size(), hipMemcpyDeviceToHost, s));
+            HIP(hipMemcpyAsync(qb.data(), qgot.ptr, qb.size(), hipMemcpyDeviceToHost, s));
+            HIP(hipMemcpyAsync(da.data(), dref.ptr, da.size(), hipMemcpyDeviceToHost, s));
+            HIP(hipMemcpyAsync(db.data(), dgot.ptr, db.size(), hipMemcpyDeviceToHost, s));
+            HIP(hipStreamSynchronize(s));
+            const int keep = causal ? active : 8;
+            for (int i = 0; i < k::kDf2MaxChunks * nqg; ++i)
+                CHECK(std::memcmp(pa.data() + i * 32 * 130, pb.data() + i * 32 * 130, keep * 4 * 130 * sizeof(float)) == 0);
+            CHECK(std::memcmp(qa.data(), qb.data(), keep * width) == 0);
+            CHECK(std::memcmp(da.data(), db.data(), keep * width / 8) == 0);
+            for (size_t j = keep * width; j < qb.size(); ++j) CHECK(qb[j] == 0x5a);
+            for (size_t j = keep * width / 8; j < db.size(); ++j) CHECK(db[j] == 0x5a);
+        }
+        HIP(hipGraphExecDestroy(exec));
+        HIP(hipGraphDestroy(graph));
+    }
+}
+
+// The runtime keeps eight physical GEMM columns even when the final
+// layer's short producers leave dead planes untouched. Deliberately vary
+// those ignored columns (including nonfinite scales), never the live rows.
+static void fixed_width_tail(hipStream_t s, std::mt19937& rng) {
+    constexpr int width = 2048, nout = 32, cols = 8, blocks = width * nout / 32;
+    Buffer<uint8_t> orig(blocks * 34), tiled(width * nout + 2 * blocks);
+    Buffer<uint8_t> xa(cols * width), xb(cols * width);
+    Buffer<float> da(cols * width / 32), db(cols * width / 32), ya(cols * nout), yb(cols * nout);
+    for (bool q4 : {false, true}) {
+        const int block_bytes = q4 ? 18 : 34;
+        std::vector<uint8_t> raw(blocks * block_bytes);
+        for (auto& v : raw) v = uint8_t(rng());
+        for (int b = 0; b < blocks; ++b) raw[b * block_bytes + 1] = 0x20;
+        HIP(hipMemcpyAsync(orig.ptr, raw.data(), raw.size(), hipMemcpyHostToDevice, s));
+        auto* scale = tiled.ptr + width * nout / (q4 ? 2 : 1);
+        if (q4) k::df2_q4_tile(orig.ptr, tiled.ptr, scale, width, blocks, s);
+        else k::df2_q8_tile(orig.ptr, tiled.ptr, scale, width, blocks, s);
+        for (int live : {2, 3, 4, 5, 6, 7}) {
+            std::vector<uint8_t> input(cols * width), poison;
+            std::vector<float> scales(cols * width / 32), poison_d;
+            for (auto& v : input) v = uint8_t(rng());
+            for (auto& v : scales) v = float(1 + rng() % 128) / 8192.f;
+            poison = input; poison_d = scales;
+            for (size_t i = live * width; i < poison.size(); ++i) poison[i] = uint8_t(rng());
+            for (size_t i = live * width / 32; i < poison_d.size(); ++i)
+                poison_d[i] = i % 2 ? std::numeric_limits<float>::quiet_NaN() : std::numeric_limits<float>::infinity();
+            HIP(hipMemcpyAsync(xa.ptr, input.data(), input.size(), hipMemcpyHostToDevice, s));
+            HIP(hipMemcpyAsync(xb.ptr, poison.data(), poison.size(), hipMemcpyHostToDevice, s));
+            HIP(hipMemcpyAsync(da.ptr, scales.data(), scales.size() * sizeof(float), hipMemcpyHostToDevice, s));
+            HIP(hipMemcpyAsync(db.ptr, poison_d.data(), poison_d.size() * sizeof(float), hipMemcpyHostToDevice, s));
+            const k::Df2Mat a{tiled.ptr, ya.ptr, nout, q4}, b{tiled.ptr, yb.ptr, nout, q4};
+            k::df2_gemm(&a, 1, xa.ptr, da.ptr, width, cols, s);
+            k::df2_gemm(&b, 1, xb.ptr, db.ptr, width, cols, s);
+            std::vector<float> fa(live * nout), fb(live * nout);
+            HIP(hipMemcpyAsync(fa.data(), ya.ptr, fa.size() * sizeof(float), hipMemcpyDeviceToHost, s));
+            HIP(hipMemcpyAsync(fb.data(), yb.ptr, fb.size() * sizeof(float), hipMemcpyDeviceToHost, s));
+            HIP(hipStreamSynchronize(s));
+            CHECK(std::memcmp(fa.data(), fb.data(), fa.size() * sizeof(float)) == 0);
+        }
+    }
+}
+
 int main(int argc, char** argv) {
     int count = 0;
     if (hipGetDeviceCount(&count) != hipSuccess || !count) return 77;
@@ -168,7 +292,9 @@ int main(int argc, char** argv) {
     std::mt19937 rng(7);
     selector(s, rng);
     topk_lane_winners(s, rng);
+    causal_prefix(s, rng);
+    fixed_width_tail(s, rng);
     screen(s, rng, std::atoi(argv[1]));
     HIP(hipStreamDestroy(s));
-    std::puts("PASS: DFlash2 selector planes, screened pick IDs and flags, exact DFlash2 Top-16");
+    std::puts("PASS: DFlash2 selector planes, screened pick IDs and flags, exact DFlash2 Top-16 and causal prefix");
 }

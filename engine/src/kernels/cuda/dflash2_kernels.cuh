@@ -417,20 +417,22 @@ constexpr int AS_H = 136;   // 16-byte aligned FP16 Q/K stride (272 B)
 constexpr int VS_H = 40;    // 16-byte aligned FP16 transposed V[d][t] stride (80 B = 32 keys + 8 pad)
 constexpr int PS_H = 40;    // 16-byte aligned FP16 P[q][t] stride (80 B = 32 keys + 8 pad)
 
+template<bool HalfQueries>
 __global__ void __launch_bounds__(128, 2) attn_part_wmma_gfx11_kernel(
     const float* __restrict__ q, const float* __restrict__ kring, const float* __restrict__ vring,
     const float* __restrict__ kblk, const float* __restrict__ vblk,
     const int32_t* __restrict__ anchor_pos, int ring_slots, int window, float* __restrict__ part,
     const int64_t* __restrict__ tag, const int32_t* __restrict__ epoch_ptr, int nh, int nkv, bool causal) {
 #if STRATA_DF2_WMMA_GFX11
-    __shared__ __align__(16) _Float16 Qs[32 * AS_H];
+    constexpr int q_count = HalfQueries ? 16 : 32;
+    __shared__ __align__(16) _Float16 Qs[q_count * AS_H];
     __shared__ __align__(16) union {
         _Float16 Ks[32 * AS_H];
         _Float16 Vt[HD * VS_H];
     } KV;
-    __shared__ __align__(16) _Float16 Ps[32 * PS_H];
-    __shared__ __align__(16) float Sc[32 * 33];
-    __shared__ __align__(16) float m_s[32], l_s[32], corr_s[32];
+    __shared__ __align__(16) _Float16 Ps[q_count * PS_H];
+    __shared__ __align__(16) float Sc[q_count * 33];
+    __shared__ __align__(16) float m_s[q_count], l_s[q_count], corr_s[q_count];
     __shared__ __align__(16) unsigned char kvalid[32];
 
     const int qgrp = blockIdx.x, n_qgrp = nh >> 2, kvh = qgrp / (n_qgrp / nkv), chunk = blockIdx.y, tid = threadIdx.x;
@@ -445,22 +447,23 @@ __global__ void __launch_bounds__(128, 2) attn_part_wmma_gfx11_kernel(
     if (k_begin >= nkeys) {
         const float v0 = (tid == 0) ? -INFINITY : 0.0f;
 #pragma unroll 4
-        for (int r = 0; r < 32; ++r) pbase[r * 130 + tid] = v0;
-        if (tid < 64) pbase[(tid >> 1) * 130 + 128 + (tid & 1)] = 0.0f;
+        for (int r = 0; r < q_count; ++r) pbase[r * 130 + tid] = v0;
+        if (tid < 2 * q_count) pbase[(tid >> 1) * 130 + 128 + (tid & 1)] = 0.0f;
         return;
     }
     const float scale = rsqrtf((float) HD);
-    for (int i = tid; i < 32 * HD / 4; i += 128) {
+    for (int i = tid; i < q_count * HD / 4; i += 128) {
         const int a = i >> 5, d4 = i & 31;
         const int row = a >> 2, g = a & 3;
         const float4 v = __ldg(reinterpret_cast<const float4*>(q + ((size_t) row * nh + qgrp * kDf2Gqa + g) * HD + d4 * 4));
         _Float16 h4[4] = {(_Float16) (v.x * scale), (_Float16) (v.y * scale), (_Float16) (v.z * scale), (_Float16) (v.w * scale)};
         *reinterpret_cast<uint2*>(&Qs[a * AS_H + d4 * 4]) = *reinterpret_cast<const uint2*>(h4);
     }
-    if (tid < 32) { m_s[tid] = -INFINITY; l_s[tid] = 0.0f; }
+    if (tid < q_count) { m_s[tid] = -INFINITY; l_s[tid] = 0.0f; }
 
     // Each wave covers 16 queries (q_tile = (wave >> 1) * 16) and 64 output dims (d_base = (wave & 1) * 64, 4 tiles of 16)
     const int q_tile = (wave >> 1) * 16;
+    const bool query_wave = !HalfQueries || q_tile == 0;
     const int k_tile = (wave & 1) * 16;
     const int d_base = (wave & 1) * 64;
     df2_f8 O[4];
@@ -506,29 +509,31 @@ __global__ void __launch_bounds__(128, 2) attn_part_wmma_gfx11_kernel(
         fetch(k0, vreg, vring, vblk);
         STRATA_HIP_LDS_BARRIER();
 
-        // S = Q * K^T: all 4 Wave32s active on 2x2 grid of 16x16 tiles, 8 K-steps of 16
-        df2_f8 sc_acc = df2_f8{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+        // S = Q * K^T: keep each live wave's 16x16 tile and all 8 K-steps
+        if (query_wave) {
+            df2_f8 sc_acc = df2_f8{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
 #pragma unroll
-        for (int d = 0; d < HD; d += 16) {
-            const df2_h16 qa = df2_ld_h16(&Qs[(q_tile + l16) * AS_H + d]);
-            const df2_h16 kb = df2_ld_h16(&KV.Ks[(k_tile + l16) * AS_H + d]);
-            sc_acc = df2_wmma_f16(qa, kb, sc_acc);
-        }
+            for (int d = 0; d < HD; d += 16) {
+                const df2_h16 qa = df2_ld_h16(&Qs[(q_tile + l16) * AS_H + d]);
+                const df2_h16 kb = df2_ld_h16(&KV.Ks[(k_tile + l16) * AS_H + d]);
+                sc_acc = df2_wmma_f16(qa, kb, sc_acc);
+            }
 #pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            const int qi = q_tile + 2 * i + hi;
-            const int t = k_tile + l16;
-            const int k = k0 + t;
-            const int row = qi >> 2;
-            bool ok = k < nkeys;
-            if (ok && k < nctx) ok = (lo + k) > (s + row - window) && kvalid[t];
-            else if (ok) ok = df2_block_key_visible(causal, row, k - nctx);
-            Sc[qi * 33 + t] = ok ? sc_acc[i] : -INFINITY;
+            for (int i = 0; i < 8; ++i) {
+                const int qi = q_tile + 2 * i + hi;
+                const int t = k_tile + l16;
+                const int k = k0 + t;
+                const int row = qi >> 2;
+                bool ok = k < nkeys;
+                if (ok && k < nctx) ok = (lo + k) > (s + row - window) && kvalid[t];
+                else if (ok) ok = df2_block_key_visible(causal, row, k - nctx);
+                Sc[qi * 33 + t] = ok ? sc_acc[i] : -INFINITY;
+            }
         }
         STRATA_HIP_LDS_BARRIER();
 
         // Online softmax: 4 lanes per query, DPP register reduction, writes row-major FP16 Ps[qi][t]
-        {
+        if (!HalfQueries || tid < 4 * q_count) {
             const int qi = tid >> 2, sub = tid & 3;
             float v[8], tmax = -INFINITY;
 #pragma unroll
@@ -567,30 +572,34 @@ __global__ void __launch_bounds__(128, 2) attn_part_wmma_gfx11_kernel(
         STRATA_HIP_LDS_BARRIER();
 
         // Rescale O and accumulate O += P * V via 2 K-steps of 16 keys across 4 dim tiles (64 dims/wave)
+        if (query_wave) {
 #pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            const float cr = corr_s[q_tile + 2 * i + hi];
+            for (int i = 0; i < 8; ++i) {
+                const float cr = corr_s[q_tile + 2 * i + hi];
 #pragma unroll
-            for (int dt = 0; dt < 4; ++dt) O[dt][i] *= cr;
-        }
-        const df2_h16 pa0 = df2_ld_h16(&Ps[(q_tile + l16) * PS_H + 0]);
-        const df2_h16 pa1 = df2_ld_h16(&Ps[(q_tile + l16) * PS_H + 16]);
+                for (int dt = 0; dt < 4; ++dt) O[dt][i] *= cr;
+            }
+            const df2_h16 pa0 = df2_ld_h16(&Ps[(q_tile + l16) * PS_H + 0]);
+            const df2_h16 pa1 = df2_ld_h16(&Ps[(q_tile + l16) * PS_H + 16]);
 #pragma unroll
-        for (int dt = 0; dt < 4; ++dt) {
-            const df2_h16 vb0 = df2_ld_h16(&KV.Vt[(d_base + dt * 16 + l16) * VS_H + 0]);
-            const df2_h16 vb1 = df2_ld_h16(&KV.Vt[(d_base + dt * 16 + l16) * VS_H + 16]);
-            O[dt] = df2_wmma_f16(pa0, vb0, O[dt]);
-            O[dt] = df2_wmma_f16(pa1, vb1, O[dt]);
+            for (int dt = 0; dt < 4; ++dt) {
+                const df2_h16 vb0 = df2_ld_h16(&KV.Vt[(d_base + dt * 16 + l16) * VS_H + 0]);
+                const df2_h16 vb1 = df2_ld_h16(&KV.Vt[(d_base + dt * 16 + l16) * VS_H + 16]);
+                O[dt] = df2_wmma_f16(pa0, vb0, O[dt]);
+                O[dt] = df2_wmma_f16(pa1, vb1, O[dt]);
+            }
         }
     }
-    if (tid < 32) { pbase[tid * 130] = m_s[tid]; pbase[tid * 130 + 1] = l_s[tid]; }
+    if (tid < q_count) { pbase[tid * 130] = m_s[tid]; pbase[tid * 130 + 1] = l_s[tid]; }
+    if (query_wave) {
 #pragma unroll
-    for (int dt = 0; dt < 4; ++dt) {
-        const int col = d_base + dt * 16 + l16;
+        for (int dt = 0; dt < 4; ++dt) {
+            const int col = d_base + dt * 16 + l16;
 #pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            const int qi = q_tile + 2 * i + hi;
-            pbase[(size_t) qi * 130 + 2 + col] = O[dt][i];
+            for (int i = 0; i < 8; ++i) {
+                const int qi = q_tile + 2 * i + hi;
+                pbase[(size_t) qi * 130 + 2 + col] = O[dt][i];
+            }
         }
     }
 #else
@@ -884,9 +893,11 @@ __device__ __forceinline__ void quant_block(float v, int blk, int col, int K, in
 #else
 #define STRATA_DF2_MERGE_BOUNDS __launch_bounds__(HD)
 #endif
+template<bool Prefix>
 __global__ void STRATA_DF2_MERGE_BOUNDS attn_merge_kernel(const float* __restrict__ part, int8_t* __restrict__ xq, float* __restrict__ xd, int nh) {
     const int a = blockIdx.x;                      // qgrp * 32 + qi
-    const int qgrp = a >> 5, qi = a & 31, d = threadIdx.x, n_qgrp = nh >> 2;
+    const int qgrp = Prefix ? (int) blockIdx.y : a >> 5;
+    const int qi = Prefix ? a : a & 31, d = threadIdx.x, n_qgrp = nh >> 2;
     const size_t chunk_stride = (size_t) n_qgrp * 32 * 130;
     const float* const p0 = part + ((size_t) qgrp * 32 + qi) * 130;
     float mcs[kDf2MaxChunks];

@@ -126,11 +126,12 @@ WIDE_MASK_ARM = "qsa-wide-masks"
 MTP_LIVE_ARM = "mtp-attn-live-chunks"
 MTP_LIVE_CAP = 32768
 PACKED_IDS_ARM = "mtp-q4-packed-ids"
+DF2_PREFIX_ARM = "df2-causal-prefix"
 T4_PROB_ARMS = {"mtp-unused-prob", PACKED_IDS_ARM}
 PLE_WINDOW_ARM = "ple-window-dedup"
 MTP_SERIAL_META_ARM = "mtp-serial-meta"
 PINNED_MTP_ARMS = MTP_R26_ARMS | {MTP_LIVE_ARM, PLE_WINDOW_ARM, MTP_SERIAL_META_ARM}
-PINNED_DECODE_ARMS = R26_DECODE_ARMS | PINNED_MTP_ARMS | {WIDE_MASK_ARM, PACKED_IDS_ARM}
+PINNED_DECODE_ARMS = R26_DECODE_ARMS | PINNED_MTP_ARMS | {WIDE_MASK_ARM, PACKED_IDS_ARM, DF2_PREFIX_ARM}
 Q6_WIDE_CONTROLS = {
     "AB_DECODE_PROBE": "1", "RDNA_Q6K": "1", "RDNA_Q6K_V2": "0",
     "RDNA3_Q6K_HEAD_W32": "0", "RDNA3_Q6K_HEAD_DPP": "0", "RDNA3_NT_MOE_LOAD": "1",
@@ -159,6 +160,10 @@ PFG_CONTROLS = {
     "PF_F16": "0", "PF_KV_AB_PROBE": "1",
 }
 ARMS = {
+    DF2_PREFIX_ARM: ("DF2_CAUSAL_PREFIX", "0", "1", {
+        "AB_DECODE_PROBE": "1", "HIP_GRAPH": "1", "DF2_ATTN_MODE": "causal",
+        "DF2_FORK": "0", "DF2_SELECTOR_REUSE": "0",
+    }),
     MTP_SERIAL_META_ARM: ("MTP_SERIAL_META", "0", "1", {
         **MTP_R26_CONTROLS, "MTP_DIRECT_ROWS": "1", "MTP_MULTI_COPY": "1", "MTP_BATCH": "0",
         "MTP_CATCHUP_ALL": "0", "MTP_COMPACT_BIND": "0", "MTP_SHARE_Q81": "0", "MTP_RETAIN_SERIAL_TAIL": "0",
@@ -895,6 +900,9 @@ def mtp_serial_meta_evidence(diagnostic, side, totals):
 
 
 def candidate_pair(arm, a, b):
+    if arm == DF2_PREFIX_ARM:
+        require(all(a[k] == b[k] for k in ("speculation", "accepted_per_round", "df2_prefix_route")),
+                "DFlash2 pair changed draft ID/probability digest, acceptance, placement or completed route")
     if arm == MTP_SERIAL_META_ARM:
         before, after = a["mtp_serial_meta"], b["mtp_serial_meta"]
         require(all(before[k] == after[k] for k in ("gpu", "front_rows")),
@@ -1091,9 +1099,10 @@ def gguf_header(path, stamp, cache):
 
 def inplace_assets(a):
     pack = Path(a.pack)
+    df2 = getattr(a, "df2_pack", None)
+    drafter = [df2] if df2 is not None else [Path(a.mtp) / f for f in ("dense.txt", "dense.bin", "experts.txt", "experts.bin")]
     return [a.native, a.ple, a.profile, a.vocab,
-            *(pack / f for f in ("index.txt", "dense.bin", "native_experts.txt")),
-            *(Path(a.mtp) / f for f in ("dense.txt", "dense.bin", "experts.txt", "experts.bin"))]
+            *(pack / f for f in ("index.txt", "dense.bin", "native_experts.txt")), *drafter]
 
 
 def no_packed_override(pack):
@@ -1215,6 +1224,54 @@ def matched_env(a, cap):
     return envs
 
 
+def require_df2_q4_layout(path, size):
+    # A pinned hash identifies the pack but not its tensor formats. The
+    # runtime's summary can say Q4 if just one projection used Q4. Verify
+    # the small DF2P v1 index; never read or unpack the tensor payload here.
+    bad = "DF2P Q4_0 layout requires all Swift drafter projections and both Q4_0 codebooks"
+    with path.open("rb") as stream:
+        header = stream.read(12)
+        require(len(header) == 12, bad)
+        magic, version, length = struct.unpack("<4sII", header)
+        require(magic == b"DF2P" and version == 1 and 0 < length <= 1 << 20 and 12 + length < size, bad)
+        raw = stream.read(length)
+    require(len(raw) == length and raw.isascii(), bad)
+    config, tensors = {}, {}
+    ended = False
+    for line in raw.decode("ascii").splitlines():
+        fields = line.split()
+        if not fields:
+            continue
+        require(not ended, bad)
+        if fields == ["end"]:
+            ended = True
+        elif fields[0] == "cfg":
+            require(len(fields) == 3 and fields[1] not in config, bad)
+            config[fields[1]] = fields[2]
+        else:
+            require(len(fields) == 7 and fields[0] == "t" and fields[1] not in tensors
+                    and fields[2] in ("f32", "q4_0")
+                    and all(re.fullmatch(r"[0-9]{1,20}", x) for x in fields[3:]), bad)
+            rows, cols, start, nbytes = map(int, fields[3:])
+            dtype = fields[2]
+            expected = rows * cols * 4 if dtype == "f32" else rows * (cols // 32) * 18
+            require(rows > 0 and cols > 0 and (dtype != "q4_0" or cols % 32 == 0)
+                    and 0 < nbytes == expected and start % 256 == 0 and 12 + length + start + nbytes <= size, bad)
+            tensors[fields[1]] = (dtype, cols)
+    require(ended and config.get("layers") in set(map(str, range(1, 9)))
+            and all(config.get(k) == v for k, v in (("hidden", "2048"), ("heads", "16"),
+                                                   ("kv_heads", "2"), ("head_dim", "128"), ("rank", "256"))), bad)
+    matrices = {"fc.weight", "candidate_selector.hidden_projection.weight"}
+    for i in range(int(config["layers"])):
+        matrices.update(f"layers.{i}.{name}.weight" for name in (
+            "self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj", "self_attn.o_proj",
+            "mlp.gate_proj", "mlp.up_proj", "mlp.down_proj",
+            "attention_conv.kernel_projection", "mlp_conv.kernel_projection"))
+    require(all(tensors.get(name, (None,))[0] == "q4_0" for name in matrices)
+            and all(tensors.get(f"candidate_selector.{name}_codebook") == ("q4_0", 256)
+                    for name in ("predecessor", "successor")), bad)
+
+
 def validate_assets(a, prompts, arm=None, candidate=None, *, hash_cache=None, header_cache=None):
     require_session3_controls(a, arm)
     require(arm not in {"mtp-direct-rows", "mtp-round-chain"}
@@ -1223,6 +1280,16 @@ def validate_assets(a, prompts, arm=None, candidate=None, *, hash_cache=None, he
     if arm in QSA_SELECTORS:
         require(8192 <= a.max_context // 4 + 2 <= 11264, f"{arm} needs register<11> stride 8192..11264")
     pack, mtp = a.pack, a.mtp
+    df2_pack = getattr(a, "df2_pack", None)
+    df2_cap = getattr(a, "df2_cap", None)
+    df2 = arm == DF2_PREFIX_ARM
+    if df2:
+        require(df2_pack is not None and df2_cap in (4, 6) and mtp is None
+                and getattr(a, "inplace_receipt", None) and not getattr(a, "session3_controls", False),
+                "DFlash2 contrast needs --df2-pack, --df2-cap 4|6, a pinned in-place pack and no --mtp/Session 3")
+    else:
+        require(mtp is not None and df2_pack is None and df2_cap is None,
+                "MTP assets required outside the DFlash2 contrast; no DFlash2 overrides")
     candidate_binary = getattr(a, "candidate_binary", None)
     require((arm == "binary") == bool(candidate_binary), "binary comparison requires exactly two executables")
     binaries = [a.binary, candidate_binary] if candidate_binary else [a.binary]
@@ -1298,13 +1365,14 @@ def validate_assets(a, prompts, arm=None, candidate=None, *, hash_cache=None, he
         for role, col in (("gate", 1), ("up", 1), ("down", 2)):
             name = f"blk.{i}.ffn_{role}_exps.weight"
             require(target_types.get(name) == int(row[col]), f"index/type mismatch: {name}")
-    type_pairs = [line.split() for line in (mtp / "experts.txt").read_text().splitlines() if line.strip()]
-    types = dict(type_pairs)
-    require(len(types) == len(type_pairs), "duplicate MTP expert layout field")
-    q4k = getattr(a, "mtp_expert_layout", "q4-0") == "q4-k"
-    kind = "12" if q4k else "2"
-    require(types["gu_type"] == types["d_type"] == kind and (not q4k or types.get("format") == "native"),
-            "expected native Q4_K/Q4_K MTP" if q4k else "expected Q4_0/Q4_0 MTP")
+    if not df2:
+        type_pairs = [line.split() for line in (mtp / "experts.txt").read_text().splitlines() if line.strip()]
+        types = dict(type_pairs)
+        require(len(types) == len(type_pairs), "duplicate MTP expert layout field")
+        q4k = getattr(a, "mtp_expert_layout", "q4-0") == "q4-k"
+        kind = "12" if q4k else "2"
+        require(types["gu_type"] == types["d_type"] == kind and (not q4k or types.get("format") == "native"),
+                "expected native Q4_K/Q4_K MTP" if q4k else "expected Q4_0/Q4_0 MTP")
     dims = [int(s.split()[8]) for s in (pack / "index.txt").read_text().splitlines()
             if s.startswith("output.weight ")]
     require(len(dims) == 1 and dims[0] > 0 and dims ==
@@ -1345,6 +1413,8 @@ def validate_assets(a, prompts, arm=None, candidate=None, *, hash_cache=None, he
         for path in stamps:
             if path not in digests:
                 digests[path] = input_hash(path, stamps[path], hash_cache)
+    if df2:
+        require_df2_q4_layout(df2_pack, stamps[df2_pack][0])
     require(all(input_stamp(path) == stamp for path, stamp in stamps.items()), "input changed during preflight")
     return stamps, vocab, len(ids), digests
 
@@ -1990,7 +2060,11 @@ def expert_placement(text, slots):
               r"\((page-locked|locked|pageable)\), (\d+) in the GPU cache; adaptive swaps "
               r"(off|exchange them with the GPU cache \(no file reads\))$")
     require(automatic or swaps == "off", "adaptive swaps in a fixed placement contrast")
-    require(0 < float(ram_gib) < math.inf and int(resident) == slots, "resident expert complement changed")
+    # The complete 40 x 256 arena can prove an empty host complement.
+    # Rounded zero is not a valid receipt for a partial placement.
+    ram = float(ram_gib)
+    zero_complement = ram == 0 and slots == 40 * 256 and swaps == "off" and lock == "pageable"
+    require((0 < ram < math.inf or zero_complement) and int(resident) == slots, "resident expert complement changed")
     return dict(slots=slots, gpu_gib=float(gpu_gib), ram_gib=float(ram_gib), ram_mode=lock,
                 adaptive_swaps=swaps != "off")
 
@@ -2099,6 +2173,9 @@ def validate(a, *, hash_cache=None, prompt_cache=None, header_cache=None):
         require(getattr(a, "session3_controls", False) and not a.decode_bin_tokens,
                 "fixed T3 requires Session 3 controls and untraced timing (no draft probabilities)")
         require(len(prompt) + a.max_new + 2 <= a.max_context, "fixed T3 needs final-window headroom")
+    if a.arm == DF2_PREFIX_ARM:
+        require(a.max_new >= 8 and len(prompt) + a.max_new + a.df2_cap - 1 <= a.max_context,
+                "DFlash2 cap trial needs at least 8 outputs and full last-window context headroom")
     if a.arm in T4_PROB_ARMS:
         require(not getattr(a, "session3_controls", False) and len(prompt) + a.max_new + 3 <= a.max_context,
                 "isolated T4 needs final-window headroom and no Session 3 controls")
@@ -2109,7 +2186,11 @@ def validate(a, *, hash_cache=None, prompt_cache=None, header_cache=None):
 
 
 def engine_command(a, profile, extra, *, spec=3, plain=False):
-    draft = [] if plain else ["--mtp", a.mtp, "--mtp-draft-vocab", a.vocab]
+    if getattr(a, "arm", None) == DF2_PREFIX_ARM:
+        draft = ["--draft", "dflash2", "--draft-model", a.df2_pack, "--draft-fallback", "none",
+                 "--mtp-draft-vocab", a.vocab, "--draft-tap", "block-input"]
+    else:
+        draft = [] if plain else ["--mtp", a.mtp, "--mtp-draft-vocab", a.vocab]
     cache = getattr(a, "uniform_slot_budget", None) or getattr(a, "expert_cache_slots", None) or "auto"
     resident = getattr(a, "kv_resident", 0)
     kv = ["--kv-resident", resident] if resident else []
@@ -2126,6 +2207,8 @@ def command(a, side):
     profile = a.candidate_profile if side == "B" and a.arm == "profile" else a.profile
     spec, suffix = spec_settings(a.arm, side)
     plain = plain_mode(a, side)
+    if a.arm == DF2_PREFIX_ARM:
+        spec, suffix = a.df2_cap, 0
     if a.arm in T4_PROB_ARMS:
         spec = 4
     # Native IQ rejects --spec 1. Keep the same five-row verifier capacity
@@ -2143,6 +2226,10 @@ def command(a, side):
         extra += ["--mtp-max-t", 3, "--lookup-max-t", 0]
     if a.arm == MTP_LIVE_ARM:
         extra += ["--mtp-window", MTP_LIVE_CAP]
+    if a.arm == DF2_PREFIX_ARM:
+        extra += ["--draft-cap", spec, "--mtp-max-t", spec, "--draft-conf", 0, "--spec-min-p", 0,
+                  "--lookup-chain", 0, "--lookup-max-t", 0, "--adapt-every", 0, "--adapt-swaps", 0,
+                  "--no-prefill-borrow", "--pipeline-windows", 0]
     if a.arm in T4_PROB_ARMS:
         extra += ["--mtp-max-t", 4, "--lookup-max-t", 0, "--adapt-every", 0, "--adapt-swaps", 0,
                   "--no-prefill-borrow", "--pipeline-windows", 0]
@@ -2432,8 +2519,7 @@ def packed_ids_evidence(diagnostic, side, totals):
     return prob
 
 
-def mode_evidence(text, totals, count, plain, quality, *, suffix_disabled=False):
-    rounds, width, offered, accepted = (totals[k] for k in ("rounds", "width", "drafts", "accepted"))
+def accepted_per_round(text, rounds, width, accepted):
     fields = counter(text, r"accepted per round +([^\n]+)$").split()
     hist = []
     for depth, entry in enumerate(fields):
@@ -2442,7 +2528,38 @@ def mode_evidence(text, totals, count, plain, quality, *, suffix_disabled=False)
         hist.append(int(value[1]))
     require(len(hist) == width and hist[0] >= 1 and sum(hist) == rounds
             and sum(d * v for d, v in enumerate(hist)) == accepted, "inconsistent accepted per round histogram")
-    metrics = {"accepted_per_round": hist}
+    return hist
+
+
+def df2_prefix_evidence(output, diagnostic, side, cap, vocab, count):
+    gpu = native_gpu_evidence(diagnostic, required=True)
+    counter(diagnostic, r"strata generate: DFlash2 drafter on \(.+, graphs captured in \d+ ms\), "
+                        r"no MTP layer is loaded \(--draft-fallback none\)$")
+    subset = int(counter(diagnostic, r"strata dflash2: (\d+)-token draft head \([\d.]+ MiB\), "
+                                    r"drafter \d+ MiB of VRAM \(Q4_0 weights\)$"))
+    require(subset == vocab and re.search(r"^strata dflash2: selector codebooks: Q4_0 rows ", diagnostic, re.M)
+            and not re.search(r"^strata mtp:", diagnostic, re.M),
+            "wrong DFlash2 subset, MTP fallback or Q4 selector layout")
+    require(not re.search(r"^(suffix drafts|lookup chain|follow|probabilistic accept) +", output, re.M),
+            "DFlash2 prefix compared a different draft or acceptance policy")
+    spec = read_speculation(output, cap, count=count)
+    totals = {k: spec[k] for k in ("rounds", "width", "accepted")}
+    totals["drafts"] = spec["offered"]
+    hist = accepted_per_round(output, totals["rounds"], cap, totals["accepted"])
+    values = _one_receipt(diagnostic, "strata dflash2: causal prefix ",
+                          r"mode=([01]) physical=(\d+) active=(\d+) drafts=(\d+) layers=(\d+) "
+                          r"completed=(\d+) ineligible=(\d+) digest=([0-9a-f]{16})")
+    mode, physical, active, drafts, layers, completed, ineligible = map(int, values[:-1])
+    require((mode, physical, active, drafts, layers, ineligible) == (int(side == "B"), 8, cap, cap-1, 1, 0)
+            and 0 < completed == totals["rounds"] - 1 and totals["drafts"] == completed * drafts,
+            "DFlash2 prefix did not cover every final-layer graph replay at the requested cap")
+    return dict(speculation=totals, accepted_per_round=hist,
+                df2_prefix_route=dict(gpu=gpu, completed=completed, active_rows=active, digest=values[-1]))
+
+
+def mode_evidence(text, totals, count, plain, quality, *, suffix_disabled=False):
+    rounds, width, offered, accepted = (totals[k] for k in ("rounds", "width", "drafts", "accepted"))
+    metrics = {"accepted_per_round": accepted_per_round(text, rounds, width, accepted)}
     if plain:
         require(rounds == count and offered == accepted == 0
                 and not re.search(r"^(suffix drafts|lookup chain|follow) +", text, re.M),
@@ -2714,6 +2831,9 @@ def run(a, *, hash_cache=None, prompt_cache=None, header_cache=None, dump_dir=No
         },
         "status": "dry-run" if a.dry_run else "incomplete",
     }
+    if a.arm == DF2_PREFIX_ARM:
+        report.pop("mtp_expert_layout")
+        report["df2_cap"] = a.df2_cap
     if getattr(a, "parallel_input_hash", False):
         report["parallel_input_hash"] = True
     if compact_stdout:
@@ -2810,7 +2930,7 @@ def run(a, *, hash_cache=None, prompt_cache=None, header_cache=None, dump_dir=No
         if plain:
             require(not re.search(r"^strata mtp:|^strata generate: DFlash2 drafter on", diagnostic, re.M),
                     "plain run loaded a drafter")
-        else:
+        elif a.arm != DF2_PREFIX_ARM:
             require(f"draft head over {draft} tokens " in diagnostic, "draft subset not confirmed")
             if report["mtp_expert_layout"] == "Q4_K/Q4_K":
                 require(re.search(r"^strata mtp: draft layer loaded \(native Q4_K/Q4_K\),", diagnostic, re.M),
@@ -2871,7 +2991,10 @@ def run(a, *, hash_cache=None, prompt_cache=None, header_cache=None, dump_dir=No
             metrics["joined_ple_rows"] = ple_flight_join_evidence(output, side, timed=dump is None)
         if a.arm == "ple-dense-read":
             metrics["dense_ple_reads"] = ple_dense_evidence(output, side)
-        if a.arm in SPEC_ARMS:
+        if a.arm == DF2_PREFIX_ARM:
+            require(not getattr(a, "stop_eos", False), "DFlash2 cap trial requires the full generation budget")
+            metrics.update(df2_prefix_evidence(output, diagnostic, side, a.df2_cap, draft, count))
+        elif a.arm in SPEC_ARMS:
             metrics["speculation"] = read_speculation(output, spec_settings(a.arm, side)[0], count=count)
         else:
             totals = spec_totals(output, count, widths=(4,) if a.arm in T4_PROB_ARMS else (3, 5))
@@ -3101,7 +3224,7 @@ def run(a, *, hash_cache=None, prompt_cache=None, header_cache=None, dump_dir=No
         dump_stamps.append(stamp)
     report["quality_runs"] = quality_runs
     candidate_pair(a.arm, *quality_runs)
-    exact = a.arm in DRAFT_PREFILL_ARMS | {"fetch-rebase", "mmvf-tile2", "mmvf-index-kq", "qsa-wave-rank",
+    exact = a.arm in DRAFT_PREFILL_ARMS | {DF2_PREFIX_ARM, "fetch-rebase", "mmvf-tile2", "mmvf-index-kq", "qsa-wave-rank",
                       "lt-warm", "ple-q8-transfer", "ple-q8-image", "ple-q8-groups", "shelf-qsa-dense", "shelf-qsa-wave", "qsa-compact",
                       "ple-compact-plan", "ple-flight-join", "ple-dense-read", "kv-paged-prefill", "kv-page-candidates",
                       "qsa-score-slab", "qsa-pair-reload", "gdn-commit-factors",
@@ -3185,8 +3308,11 @@ def add_asset_args(parser):
 
 def parse_args(argv):
     parser = argparse.ArgumentParser(description=__doc__)
-    for arg in ("binary", "pack", "native", "ple", "profile", "mtp", "vocab", "tokens", "out"):
+    for arg in ("binary", "pack", "native", "ple", "profile", "vocab", "tokens", "out"):
         parser.add_argument("--" + arg, type=Path, required=True)
+    parser.add_argument("--mtp", type=Path, help="MTP pack; not used by the isolated DFlash2 contrast")
+    parser.add_argument("--df2-pack", type=Path, help="pinned DFlash2 pack for the isolated prefix comparison")
+    parser.add_argument("--df2-cap", type=int, choices=(4, 6), help="fixed total verification rows on both sides")
     parser.add_argument("--candidate-profile", type=Path)
     add_asset_args(parser)
     parser.add_argument("--decode-bin-tokens", type=int, default=0,

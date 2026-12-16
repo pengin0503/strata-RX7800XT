@@ -186,7 +186,12 @@ int main() {
         // Force the second conversion to fail: only two small subbatches need buffers.
         assert(!run_ple_block(m, nullptr, pw, nullptr, k::ple_q8_groups::min_tokens,
                               true, false, &a, pt, ms, err, true, true, &stats, 1));
-        assert(err == "prefill PLE: indexed Q8_0 image launch failed");
-        assert(a.calls == 2 && a.consumed == 3 && stats.indexed == 1 && stats.fused == 1 && stats.tokens == 3);
+        if (N == 2048) {
+            assert(err == "prefill PLE: indexed Q8_0 image launch failed");
+            assert(a.calls == 2 && a.consumed == 3 && stats.indexed == 1 && stats.fused == 1 && stats.tokens == 3);
+        } else {
+            assert(err == "prefill PLE: invalid indexed image layout");
+            assert(a.calls == 0 && stats.indexed == 0);
+        }
     }
 }

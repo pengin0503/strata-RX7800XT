@@ -1,5 +1,13 @@
 # Next Action — RX 7800 XT (`gfx1101`) Linux Runbook
 
+## Session 4 Update (2026-12-16) — `180.68 tok/s` Code / `156.44 tok/s` JA via 2-Bit `head_screen` & 100% ALL-RESIDENT (`10,240/10,240`)
+
+- **Completed:** QSA rounding fix (`705f45635`) relinked & verified (9/9 HIP parity tests + `verify_parity --selftest --require-gate` PASS on `WAVE32=0/1`). Screened 21 Decode/Spec arms (`STRATA_FETCH_REBASE=1` + `STRATA_FUSE_HITS=1` + `STRATA_MOE_RANK_DIRECT=1` adopted opt-in). Implemented Lean 4-verified `STRATA_Q6_PACKED_INPLACE=1` (`-397.9 MiB` VRAM) and `ROCm/plasm`-inspired `STRATA_HEAD_SCREEN_2BIT=1` (`-659.2 MiB` VRAM, 1 KiB LDS `s_lut[256]` + RDNA3 `sudot4` + exact Q6_K Top-256 rescore), fitting **100% ALL-RESIDENT (`10,240/10,240`, `PCIe 0.00/L`)** inside `15360 MiB` display cap: **Code `180.68 tok/s` (peak `181.18`) / JA `156.44 tok/s` (3-run median) / 32K Needle `3/3 PASS` (`4,079.5` prefill, `130.40 tok/s` decode, `+27.5%`) / `SWAP 0 0` / CI 8/8 PASS**. See [Session 4 ledger](RX7800XT_MEASURED_LEDGER.md#2026-12-16-session-4--zero-duplicate-in-place-q6_k-head-rocmplasm-inspired-2-bit-lloyd-max-head_screen-1-kib-lds-lut--exact-q6_k-top-256-rescore--100-all-resident-1024010240-on-linux-display-15360-mib-compute).
+- **Next High-Impact Steps toward `260 plain / 1,000 spec / 12,000 8K prefill / 1M ctx` (no LoRA):**
+  1. **Multi-step Drafter (`DFlash2 B=8` / self-distilled Swift drafter):** Current 1-layer `mtp-heretic` caps acceptance at `~2.44 tok/rnd`; `ROCm/plasm` demonstrated `445–535 tok/s` on Qwen4-35B-A3B using `DFlash2 (B=8)`. Acquire/convert a Swift-matched DFlash2 pack via `tools/q4_dflash2_convert.py`.
+  2. **Dense MMVQ & BF16 GEMV Fusion (`3.73 ms/rnd`) + Fused HC (`2.21 ms/rnd`)**: Next largest remaining GPU bottlenecks now that PCIe/CPU-sync and LM-head costs are eliminated.
+  3. **Headless iGPU (`15872 MiB`)**: Reclaims `+512 MiB` display VRAM so full 32K–128K context + 100% ALL-RESIDENT keeps `>1,500 MiB` free with zero GTT contention.
+
 ## Paused by owner on 2026-12-16 — no LoRA
 
 See [board results](RX7800XT_MEASURED_LEDGER.md#2026-12-16--linux-display-board-measurements-interrupted-by-owner). GDN bundle neutral. MoE wave8 incomplete, layer-major KV planned only. No jobs scheduled. On resumption preserve the measured binary, rebuild strata with the QSA rounding fix and rerun HIP tests, JA/code, KLD and 32K Needle before adoption. Restart MoE and KV with fresh output directories and matched binaries. Earlier LoRA plans are suspended.

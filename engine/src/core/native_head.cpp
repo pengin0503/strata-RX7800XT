@@ -6,6 +6,7 @@
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/verify_kernels.hpp"
 #include "strata/kernels/vhead_bitplane.hpp"
+#include "strata/kernels/head_screen_2bit.hpp"
 #include "strata/platform/memory.hpp"
 
 #include <cuda_runtime.h>
@@ -112,6 +113,7 @@ NativeHead::~NativeHead() {
 
 void NativeHead::unload() {
     if (bitplane_) { strata::kernels::vhead_bitplane_destroy(bitplane_); bitplane_ = nullptr; }
+    if (head_screen_2bit_) { strata::kernels::head_screen_2bit_destroy(head_screen_2bit_); head_screen_2bit_ = nullptr; }
     if (peer_device_ >= 0) {
         ScopedDev on1(peer_device_);
         if (ev_done_) cudaEventDestroy((cudaEvent_t) ev_done_);
@@ -159,6 +161,7 @@ void NativeHead::unload() {
     n_in_ = n_out_ = 0;
     type_ = -1;
     device_ = -1;
+    pending_q6_inplace_ = false;
 }
 
 bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int64_t n_out, std::string& err,
@@ -281,10 +284,16 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
         (void) peer_device;
 #endif
         // SHORT OF VRAM: the head in mapped pinned host memory. Taken only when the allocation in VRAM fails
-        // (or STRATA_HEAD_HOST=1 asks for it); the GEMV kernels read the same pointer either way.
-        cudaError_t status = ask_host ? cudaErrorMemoryAllocation : cudaMalloc(&weights, bytes);
+        // (or STRATA_HEAD_HOST=1 / STRATA_HEAD_SCREEN_2BIT=1 asks for it); the GEMV kernels read the same pointer either way.
+        const bool want_head_screen_2bit = ((int) tensor->type == 14) && (n_in == 2048) &&
+                                           strata::kernels::head_screen_2bit_enabled();
+        const bool want_q6_inplace = !ask_host && !want_head_screen_2bit && (int) tensor->type == 14 &&
+                                     strata::kernels::native_q6_k_packed_enabled() &&
+                                     strata::kernels::native_q6_k_packed_inplace_enabled();
+        const size_t alloc_bytes = want_q6_inplace ? (bytes + 1024u) : bytes;
+        cudaError_t status = (ask_host || want_head_screen_2bit) ? cudaErrorMemoryAllocation : cudaMalloc(&weights, alloc_bytes);
         const bool discrete = current_device_spill_allowed();
-        if (status != cudaSuccess && discrete && !env_head_host_off() && !strata::kernels::native_q6_k_packed_enabled()) {
+        if (status != cudaSuccess && (want_head_screen_2bit || (discrete && !env_head_host_off() && !strata::kernels::native_q6_k_packed_enabled()))) {
             (void) cudaGetLastError();
             void* hp = nullptr;
             void* dp = nullptr;
@@ -295,8 +304,13 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
                 host = hp;
                 weights = dp;
                 status = cudaSuccess;
-                std::fprintf(stderr, "strata generate: short of GPU memory: the output head (%llu MiB) stays in pinned host memory and is read over PCIe for every logits row: "
-                                     "decode is slower\n", (unsigned long long) (bytes >> 20));
+                if (want_head_screen_2bit) {
+                    std::fprintf(stderr, "strata generate: STRATA_HEAD_SCREEN_2BIT=1: exact Q6_K head (%llu MiB) in pinned mapped host memory (0 MiB VRAM)\n",
+                                 (unsigned long long) (bytes >> 20));
+                } else {
+                    std::fprintf(stderr, "strata generate: short of GPU memory: the output head (%llu MiB) stays in pinned host memory and is read over PCIe for every logits row: "
+                                         "decode is slower\n", (unsigned long long) (bytes >> 20));
+                }
             } else {
                 if (hp) cudaFreeHost(hp);
                 (void) cudaGetLastError();
@@ -334,8 +348,15 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
         n_in_ = (int) n_in;
         n_out_ = (int) n_out;
         type_ = (int) tensor->type;
-        if (type_ == 14 && strata::kernels::native_q6_k_packed_enabled())   // STRATA_Q6_PACKED=1
-            strata::kernels::native_q6_k_pack(weights_, n_in_, n_out_, "output head");
+        if (want_head_screen_2bit && host_ != nullptr) {
+            head_screen_2bit_ = strata::kernels::head_screen_2bit_create(raw, weights_, n_in_, n_out_);
+        } else if (type_ == 14 && strata::kernels::native_q6_k_packed_enabled()) {   // STRATA_Q6_PACKED=1
+            if (want_q6_inplace && host_ == nullptr) {
+                pending_q6_inplace_ = true;
+            } else {
+                strata::kernels::native_q6_k_pack(weights_, n_in_, n_out_, "output head");
+            }
+        }
         if (type_ == 8)   // STRATA_Q8_SM60=1 (a no-op otherwise); the MTP draft head reads the same matrix
             strata::kernels::native_q8_0_sm60_pack(weights_, n_in_, n_out_, "output head");
         if (host_ == nullptr && (type_ == 8 || type_ == 14) && strata::kernels::vhead_bitplane_enabled() &&
@@ -370,6 +391,16 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
         err = std::string("native head: ") + error.what();
         return false;
     }
+}
+
+void NativeHead::finalize_q6_pack() {
+    if (!pending_q6_inplace_ || weights_ == nullptr || host_ != nullptr || type_ != 14) return;
+    ScopedDev on0(device_);
+    if (!strata::kernels::native_q6_k_pack_in_place(weights_, n_in_, n_out_, "output head")) {
+        // Fallback to out-of-place pack if in-place somehow failed
+        strata::kernels::native_q6_k_pack(weights_, n_in_, n_out_, "output head");
+    }
+    pending_q6_inplace_ = false;
 }
 
 bool NativeHead::to_host(std::string& err) {

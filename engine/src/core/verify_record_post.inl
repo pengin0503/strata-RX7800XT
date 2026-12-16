@@ -71,7 +71,7 @@
             // eligible; leave split, bypass, adaptive and peer scatter alone.
             return rank_direct_env && hits_in_combine && G == 1 && !batch_rec_ &&
                    lb_ == 0 && le_ == g.n_layers && next_ == nullptr &&
-                   !device_plan_ && !always_publish_ && !adapt_gate_ && !p2p_scatter_ &&
+                   !always_publish_ && !adapt_gate_ && !p2p_scatter_ &&
                    !env_nonzero("STRATA_P2P_DECODE_SCATTER") && m_bal_ == nullptr &&
                    m_ymiss_ && hit_out && ((uintptr_t) hit_out & 15u) == 0 &&
                    native_moe_combine_hits_supported(m_ymiss_ + (size_t) tb * K * N,
@@ -159,7 +159,7 @@
                 // every CTA has fetched its stripe. The next host plan overwrites both.
                 const auto bytes = static_cast<int64_t>(lay.blob_bytes(l));
 #if defined(STRATA_USE_HIP) && defined(__linux__)
-                if (fetch_rebase_ && !device_plan_ && !no_pcie_share_ && !batch_rec_ && G == 1 &&
+                if (fetch_rebase_ && !no_pcie_share_ && !batch_rec_ && G == 1 &&
                     lb_ == 0 && le_ == g.n_layers && !next_ && !remote_opt_ && !always_publish_ &&
                     fetch_blobs_rebased(p_ptr2, p_counts + 2, stage, bytes, p_dst2, p_ptr, cs)) {
                     p_ptr2 = p_ptr;
@@ -191,10 +191,13 @@
             const bool fuse_rows = !rank_direct && !device_plan_ && fuse_rows_on() && !prof_on_ && !remote_opt_ && dec_batch && m_bal_ == nullptr;   // 143-amdk
             if (rank_direct) {
                 // GPU resident and staged groups above are stream-ordered.
-                // Keep the CPU release/acquire boundary, omit the row copy.
-                wait_flag_ge(m_flag_, ring, cs);
+                // Keep the CPU release/acquire boundary (skipped on device-planned 0-miss layers), omit the row copy.
+                if (device_plan_)
+                    wait_flag_ge_or(m_flag_, ring, skip_ + grp, cs);
+                else
+                    wait_flag_ge(m_flag_, ring, cs);
                 stamp(l, 23, grp);
-                strata::dispatch::note("experts layer: rank-owned direct combine (host plan, no CPU parts copy)");
+                strata::dispatch::note("experts layer: rank-owned direct combine (no CPU parts copy)");
             } else if (device_plan_) {   // no CPU share when the device planned the group: its rows are zeros
                 wait_flag_ge_or(m_flag_, ring, skip_ + grp, cs);
                 copy_or_zero_from_mapped(parts_out, m_ymiss_ + (size_t) tb * K * N, (long long) n * K * N,
@@ -523,6 +526,16 @@
                 if (head_->is_split() && T <= head_->max_split_t()) {
                     head_->run_verify_split(xq_, xil_, head_logits_, h0, HT, mmvq_il, arg_scratch_, m_out_ + h0,
                                             nf_dst, cs);
+                } else if (head_->head_screen_2bit() != nullptr && HT <= 6 && !logits_dump &&
+                           !lm_head_lora_runtime().ready && argmax_rows_wanted() &&
+                           (sampling_.greedy || sampling_.temperature <= 0.f) &&
+                           strata::kernels::head_screen_2bit_argmax(
+                               head_->head_screen_2bit(), nullptr, xq_, (int) HT,
+                               m_out_ + h0, cs, nf_dst, strata::kernels::kNonfiniteBlocks)) {
+                    if (!bitplane && h0 > 0) {
+                        pick_head(head_logits_, h0, m_out_, nan_guard_on() ? m_nf_ : nullptr);
+                    }
+                    bitplane = true;
                 } else if (use_bitplane && strata::kernels::vhead_bitplane_argmax(head_->bitplane(), xq_, HT, m_out_ + h0, cs,
                                                                            nf_dst, strata::kernels::kNonfiniteBlocks)) {
                     if (!bitplane && h0 > 0) {

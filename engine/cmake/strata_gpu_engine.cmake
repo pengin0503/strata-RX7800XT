@@ -101,6 +101,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
                           src/kernels/cuda/rdna_mmvq.cu
                           src/kernels/cuda/megakernel_gdn.cu
                           src/kernels/cuda/vhead_bitplane.cu
+                          src/kernels/cuda/head_screen_2bit.cu
                           src/kernels/cuda/dense_i8_tc.cu
                           src/kernels/cuda/alesha_v3_loop_kernels.cu
                           src/kernels/ngram.cpp

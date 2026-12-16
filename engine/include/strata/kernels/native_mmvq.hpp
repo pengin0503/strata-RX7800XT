@@ -134,7 +134,9 @@ void native_q8_0_sm60_release(const void* weights);
 /// owned here: native_q6_k_pack builds it from the device matrix (false: not eligible or failed; nothing changes),
 /// native_q6_k_unpack frees it. STRATA_Q6P_SELFTEST=1 checks it bitwise and times it at load.
 bool native_q6_k_packed_enabled();
+bool native_q6_k_packed_inplace_enabled();
 bool native_q6_k_pack(const void* weights, int n_in, int n_out, const char* what);
+bool native_q6_k_pack_in_place(void* weights, int n_in, int n_out, const char* what);
 void native_q6_k_unpack(const void* weights);
 
 void native_iq4_nl_mmvq(const void* weights, const void* x_q8_1, float* y,

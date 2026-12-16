@@ -586,6 +586,44 @@ bool native_q6_k_packed_enabled() {
     return mmvq_env_flag("STRATA_Q6_PACKED", false);
 }
 
+bool native_q6_k_packed_inplace_enabled() {
+    return mmvq_env_flag("STRATA_Q6_PACKED_INPLACE", false);
+}
+
+bool native_q6_k_pack_in_place(void* weights, int n_in, int n_out, const char* what) {
+    if (!weights || n_in <= 0 || n_in % 256 || n_in / 256 < WARPS * WARP / 32 || n_out < 2048) return false;
+    if (q6_packed_registry().count(weights)) return true;
+    const std::size_t nb = std::size_t(n_in / 256) * std::size_t(n_out);
+    const std::size_t bytes = nb * sizeof(Q6KBlock);
+    std::vector<Q6KBlock> host(nb);
+    if (cudaMemcpy(host.data(), weights, bytes, cudaMemcpyDeviceToHost) != cudaSuccess) { cudaGetLastError(); return false; }
+    // planes: ql | qh | scales | d, each 256-byte aligned (total <= bytes + 768 <= bytes + 1024)
+    const std::size_t o_qh = (nb * 128 + 255) & ~std::size_t(255);
+    const std::size_t o_sc = (o_qh + nb * 64 + 255) & ~std::size_t(255);
+    const std::size_t o_d = (o_sc + nb * 16 + 255) & ~std::size_t(255);
+    const std::size_t total = o_d + nb * 2;
+    if (total > bytes + 1024) return false;
+    std::vector<uint8_t> packed(total, 0);
+    for (std::size_t b = 0; b < nb; ++b) {
+        std::memcpy(packed.data() + b * 128, host[b].ql, 128);
+        std::memcpy(packed.data() + o_qh + b * 64, host[b].qh, 64);
+        std::memcpy(packed.data() + o_sc + b * 16, host[b].scales, 16);
+        std::memcpy(packed.data() + o_d + b * 2, &host[b].d, 2);
+    }
+    if (cudaMemcpy(weights, packed.data(), total, cudaMemcpyHostToDevice) != cudaSuccess) {
+        cudaGetLastError();
+        return false;
+    }
+    auto* base = static_cast<uint8_t*>(weights);
+    q6_packed_registry()[weights] = Q6Packed{weights, reinterpret_cast<const int*>(base),
+                                             reinterpret_cast<const int*>(base + o_qh),
+                                             reinterpret_cast<const int8_t*>(base + o_sc),
+                                             reinterpret_cast<const half*>(base + o_d), n_in, n_out};
+    std::fprintf(stderr, "strata: STRATA_Q6_PACKED_INPLACE=1 packed the %s in place (%d x %d, +0.0 MiB VRAM, saved %.1f MiB)\n",
+                 what, n_out, n_in, total / 1048576.0);
+    return true;
+}
+
 bool native_q6_k_pack(const void* weights, int n_in, int n_out, const char* what) {
     if (!weights || n_in <= 0 || n_in % 256 || n_in / 256 < WARPS * WARP / 32 || n_out < 2048) return false;
     if (q6_packed_registry().count(weights)) return true;
@@ -701,6 +739,6 @@ void native_q6_k_unpack(const void* weights) {
     auto& registry = q6_packed_registry();
     const auto found = registry.find(weights);
     if (found == registry.end()) return;
-    cudaFree(found->second.base);
+    if (found->second.base != weights) cudaFree(found->second.base);
     registry.erase(found);
 }

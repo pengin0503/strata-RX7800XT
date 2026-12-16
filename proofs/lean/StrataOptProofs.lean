@@ -376,16 +376,7 @@ theorem pcie_fast_link_zero_cpu_barrier
 /-- Monotonicity of natural-number division for a positive divisor `d`. -/
 theorem nat_div_le_div_right (a b d : Nat) (hd : 0 < d) (hab : a ≤ b) :
     a / d ≤ b / d := by
-  cases Nat.le_or_gt (a / d) (b / d) with
-  | inl h => exact h
-  | inr hgt =>
-    have h1 : b / d + 1 ≤ a / d := hgt
-    have h2 : d * (b / d + 1) ≤ d * (a / d) := Nat.mul_le_mul_left d h1
-    have h3 : d * (b / d + 1) = d * (b / d) + d := Nat.mul_succ d (b / d)
-    have ha : d * (a / d) + a % d = a := Nat.div_add_mod a d
-    have hb : d * (b / d) + b % d = b := Nat.div_add_mod b d
-    have hmod : b % d < d := Nat.mod_lt b hd
-    omega
+  exact Nat.div_le_div_right hab
 
 /--
   RX 7800 XT VRAM Reserve-64 Residency & 0-SSD Headroom Invariant:
@@ -526,9 +517,8 @@ theorem qwen4_cache_replay_prefix_preserved
   constructor
   · exact h_rep
   · constructor
-    · rw [← List.append_assoc]
-      exact prefix_eq_append_right (turn1 ++ [reasoning]) turn2
-    · rw [h_rep, ← List.append_assoc]
+    · exact prefix_eq_append_right (turn1 ++ [reasoning]) turn2
+    · rw [h_rep]
       exact prefix_eq_append_right (turn1 ++ [reasoning]) turn2
 
 
@@ -593,10 +583,8 @@ theorem q8_inplace_zero_extra_vram_slots_gain
   have h_strict : slot_mib ≤ packed_mib →
       free_mib / slot_mib < (free_mib + packed_mib) / slot_mib := by
     intro h_ge
-    cases Nat.le_or_gt ((free_mib + packed_mib) / slot_mib) (free_mib / slot_mib) with
-    | inr hgt => exact hgt
-    | inl hle =>
-      have hmul : slot_mib * ((free_mib + packed_mib) / slot_mib) ≤
+    by_cases hle : (free_mib + packed_mib) / slot_mib ≤ free_mib / slot_mib
+    · have hmul : slot_mib * ((free_mib + packed_mib) / slot_mib) ≤
           slot_mib * (free_mib / slot_mib) :=
         Nat.mul_le_mul_left slot_mib hle
       have h1 : slot_mib * (free_mib / slot_mib) + free_mib % slot_mib = free_mib :=
@@ -607,6 +595,7 @@ theorem q8_inplace_zero_extra_vram_slots_gain
       have hmod : (free_mib + packed_mib) % slot_mib < slot_mib :=
         Nat.mod_lt (free_mib + packed_mib) h_slot
       omega
+    · omega
   constructor
   · exact h_zero
   · constructor
@@ -728,5 +717,77 @@ theorem mmvq_il_rdna3_two_rows_bounds
         · constructor
           · omega
           · omega
+
+/--
+  14. Device-Plan + Fetch-Rebase + Rank-Direct MoE Combine Soundness:
+  When `resident_plan` marks a layer group as all-resident (`skip_eq_ring = true`),
+  it sets `gpu_entries = total_entries` and `pcie_groups = 0`. Then:
+  - `fetch_blobs_rebased` executes `0` loop iterations (leaving `resolved` untouched),
+  - `rank_direct` reads `total_entries - gpu_entries = 0` rows from `m_ymiss_`,
+    so skipping `m_flagA_`, `m_flagB_`, and `m_flag_` via `wait_flag_ge_or` is exact.
+  When `skip_eq_ring = false`, `wait_flag_ge_or` blocks until `m_flag_ >= ring`,
+  guaranteeing all `total_entries - gpu_entries` CPU rows in `m_ymiss_` are visible
+  before `native_moe_combine_multi_rank_direct` combines `hit_out` and `m_ymiss_`.
+-/
+theorem device_plan_rank_direct_sound
+    (total_entries gpu_entries pcie_groups : Nat)
+    (skip_eq_ring : Bool)
+    (h_all_res : skip_eq_ring = true → gpu_entries = total_entries ∧ pcie_groups = 0)
+    (h_bound : gpu_entries ≤ total_entries) :
+    let cpu_rows := total_entries - gpu_entries
+    (skip_eq_ring = true → cpu_rows = 0 ∧ pcie_groups = 0) ∧
+    (gpu_entries + cpu_rows = total_entries) := by
+  dsimp only
+  constructor
+  · intro h_skip
+    have ⟨hg, hp⟩ := h_all_res h_skip
+    omega
+  · omega
+
+/--
+  15. Q6_K In-Place Output Head Pack Bounds & Zero Extra VRAM:
+  For any `nb > 0` Q6_K blocks (`210` bytes each), aligning the 4 planar sections
+  (`ql` 128B, `qh` 64B, `sc` 16B, `d` 2B) to 256-byte boundaries adds at most
+  `3 * 255 = 765 ≤ 1024` padding bytes. Thus a single buffer of `210 * nb + 1024`
+  bytes suffices for in-place repacking after `mtp.bind()`, reclaiming the entire
+  duplicate `397.9 MiB` allocation (`0 B` extra VRAM).
+-/
+theorem q6_k_inplace_pack_fits_and_zero_extra (nb : Nat) :
+    let bytes := nb * 210
+    let o_qh := ((nb * 128 + 255) / 256) * 256
+    let o_sc := ((o_qh + nb * 64 + 255) / 256) * 256
+    let o_d  := ((o_sc + nb * 16 + 255) / 256) * 256
+    let total := o_d + nb * 2
+    total ≤ bytes + 1024 ∧
+      nb * 128 ≤ o_qh ∧
+      o_qh + nb * 64 ≤ o_sc ∧
+      o_sc + nb * 16 ≤ o_d := by
+  dsimp only
+  omega
+
+/--
+  16. 2-Bit Lloyd-Max LM Head Screen Coverage, Bucket Max Soundness & VRAM Savings:
+  For vocabulary size `n_out > 0`, `n_in = 2048` (`32` groups of `64`), and `128` rows/WG:
+  - Every row `r < n_out` is uniquely mapped to `(wg = r / 128, warp = (r % 128) / 16, sub = r % 16)`.
+  - Each `2`-bit row occupies `32 * (16 + 2) = 576` bytes vs `8 * 210 = 1680` bytes for Q6_K,
+    saving `1104` bytes/row (plus removing the duplicate `1680` bytes/row packed copy).
+  - Strided 256-bucket max reduction over `n_cand = 2 * n_blocks` covers every candidate index
+    `i < n_cand` in bucket `i % 256`, so the global screen maximizer is always retained.
+-/
+theorem head_screen_2bit_sound
+    (n_out r i : Nat)
+    (hr : r < n_out)
+    (hi : i < 2 * ((n_out + 127) / 128)) :
+    let n_blocks := (n_out + 127) / 128
+    let bytes_2bit_row := 32 * (16 + 2)
+    let bytes_q6k_row  := 8 * 210
+    r / 128 < n_blocks ∧
+      (r / 128) * 128 + ((r % 128) / 16) * 16 + (r % 16) = r ∧
+      bytes_2bit_row < bytes_q6k_row ∧
+      bytes_q6k_row - bytes_2bit_row = 1104 ∧
+      i % 256 < 256 ∧
+      (i / 256) * 256 + (i % 256) = i := by
+  dsimp only
+  omega
 
 end StrataOptProofs

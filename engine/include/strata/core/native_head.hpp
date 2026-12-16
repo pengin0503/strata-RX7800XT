@@ -9,6 +9,7 @@ namespace strata { class GgufSplitValidation; }
 
 namespace strata::kernels {
 struct BitplaneHeadHandle;
+struct HeadScreen2BitHandle;
 }
 
 namespace strata::core {
@@ -43,6 +44,8 @@ public:
     /// Moves the loaded weights from VRAM to mapped pinned host memory (a card too short for it: every logits row then reads them over PCIe).  False: not loaded, already
     /// on the host, or a repacked layout that stays in VRAM.
     bool to_host(std::string& err);
+    /// Complete deferred in-place Q6_K packing after drafter bind (idempotent, 0 extra VRAM).
+    void finalize_q6_pack();
     bool on_host() const { return host_ != nullptr; }
     bool run(const float* mixed, float* logits, void* stream, std::string& err) const;
     /// Multi-token (n_tok = 1..4 native chunk, or arbitrary n_tok > 0 chunked) exact target lm_head projection.
@@ -66,6 +69,8 @@ public:
     size_t row_bytes() const { return n_out_ > 0 ? (size_t) (bytes_ / (uint64_t) n_out_) : 0; }
     /// Exact 2-stage bit-plane LM head handle (Q8_0 / Q6_K on sm_80+ or gfx1101 Wave32; nullptr if unavailable or disabled).
     strata::kernels::BitplaneHeadHandle* bitplane() const { return bitplane_; }
+    /// 2-bit Lloyd-Max vocabulary screen + exact Q6_K Top-256 rescore handle (STRATA_HEAD_SCREEN_2BIT=1).
+    strata::kernels::HeadScreen2BitHandle* head_screen_2bit() const { return head_screen_2bit_; }
     /// 50/50 P2P output head split across primary `device()` and `peer_device()` (STRATA_PEER_HEAD_SPLIT=1).
     bool is_split() const { return peer_weights_ != nullptr; }
     int peer_device() const { return peer_device_; }
@@ -84,10 +89,12 @@ private:
     void* scratch_ = nullptr;
     void* scratch_il_ = nullptr;
     strata::kernels::BitplaneHeadHandle* bitplane_ = nullptr;
+    strata::kernels::HeadScreen2BitHandle* head_screen_2bit_ = nullptr;
     uint64_t bytes_ = 0;
     int n_in_ = 0, n_out_ = 0;
     int type_ = -1;
     int device_ = -1;
+    bool pending_q6_inplace_ = false;
     int peer_device_ = -1;
     int split_rows0_ = 0, split_rows1_ = 0, max_split_t_ = 0;
     void* peer_weights_ = nullptr;

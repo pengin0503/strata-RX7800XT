@@ -64,6 +64,25 @@ class StreamAssembly(unittest.TestCase):
         self.assertEqual(msg["tool_calls"], [{"id": None, "type": "function",
                                               "function": {"name": "LS", "arguments": "{}"}}])
 
+    def test_lp_held_prefix_replays_without_rescanning_the_backlog(self):
+        class Entry(dict):
+            visits = 0
+
+            def __getitem__(self, name):
+                if name == "token":
+                    Entry.visits += 1
+                return super().__getitem__(name)
+
+        sample = [Entry(token=token) for _ in range(512) for token in ("", "日", "本")]
+        lp = server.LogprobEntries(SimpleNamespace(tok=object(), stop_ids=set()))
+        with mock.patch.object(lp, "take", side_effect=[sample] + [[]] * 1023):
+            for k in range(1024):
+                got = lp.spell(None, "日" if k % 2 == 0 else "本")
+                self.assertEqual(got, sample[k // 2 * 3 + (0 if k % 2 == 0 else 2):
+                                             k // 2 * 3 + (2 if k % 2 == 0 else 3)])
+        self.assertLessEqual(Entry.visits, len(sample) * 2)
+        self.assertFalse(lp.pending)
+
     def test_logprobs_use_each_raw_entry_once(self):
         tok = SimpleNamespace(token_bytes=mock.Mock(side_effect=lambda t: bytes([t])))
         engine = SimpleNamespace(lp_lines=server.LPLines())

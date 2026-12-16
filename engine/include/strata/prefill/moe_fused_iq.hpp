@@ -58,6 +58,15 @@ bool p1a_takes_pair(int gu_type, int d_type);
 /// STRATA_PF_F16=2 on gfx11 WMMA targets (gfx1100..gfx1151): 128-token pair FP16 WMMA kernel (native_h11p_kernel).
 bool h11p_wanted();
 bool h11p_takes_pair(int gu_type, int d_type);
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+// Last production call on this host thread. Product masks use bit 0
+// for gate/up and bit 1 for down. Observe after experts_native() and
+// synchronize its stream before using output as parity evidence.
+struct H11pProductRoute {
+    unsigned short_b = 0, fold = 0, b_tail_zero = 0, wide_iq3 = 0, pair_prefix = 0, iq3_scale = 0;
+};
+H11pProductRoute h11p_product_route();
+#endif
 /// (CUDA, STRATA_PF_FUSED_TQ=1) a Hadamard-folded down for the next experts_native calls of a trellis pair: the gate/up writes H as FP32
 /// into the first n_ff floats of each row's own down-output row in `dm` (no other buffer), which is rotated there (y = H_128 (signs * h) /
 /// sqrt(128) per 128 features; signs nullptr = identity, else n_ff values on the device) and quantized into `ha` before the down product

@@ -450,7 +450,8 @@ class Catalog:
     def hardware(self, fresh: bool = False) -> dict:
         if self._hardware_override is not None:
             hw = dict(self._hardware_override)
-            hw.setdefault("disk_free_gb", self.strata.disk_free(self.strata.data_dir()))
+            if "disk_free_gb" not in hw:
+                hw["disk_free_gb"] = self.strata.disk_free(self.strata.data_dir())
             return hw
         # #7183: a screen that lives for hours never waits for a re-read: an answer older than ten minutes is shown at once and the PC is read
         # again in the background (a read is 12 s on a Windows PC with a slow PowerShell start-up)
@@ -626,44 +627,59 @@ class Catalog:
         free_val = _finite_float(free, -1.0)
         if free_val < 0.0:
             return
-        try:
-            base = Path(self.data_dir())
-        except Exception:                                  # noqa: BLE001
-            base = None
         own_key = tuple(own) if own is not None else None
-        hy4_files = None
-        inkling_files = None
+        base, looked_up = None, False
+        inspected = {}
         for r in rows:
             if r.installed or r.verdict in (NO, DISK) or (own_key is not None and (r.family, r.model) == own_key):
                 continue
+            download = max(_finite_float(r.download_gb, 0.0), 0.0)
+            # Already-downloaded data can only reduce the space needed.
+            if download + DISK_ROOM_GB <= free_val:
+                continue
+            if not looked_up:
+                looked_up = True
+                try:
+                    base = Path(self.data_dir())
+                except Exception:                      # noqa: BLE001
+                    pass
             got = 0.0
             if base is not None:
                 try:
                     folder = self.model_folder(base, r.family, r.model)
-                    if r.family == "hy4-flash":
-                        if hy4_files is None:
-                            from strata_control import hy4_family
-                            hy4_files = hy4_family.FILES
-                        with os.scandir(folder) as it:
-                            got = sum(e.stat().st_size for e in it if e.name.endswith(".strata") and e.name in hy4_files) / 1e9
-                    elif r.family == "inkling-2-mini":
-                        if inkling_files is None:
-                            from strata_control import inkling_family
-                            inkling_files = inkling_family.ALL_FILES
-                        with os.scandir(folder) as it:
-                            got = sum(e.stat().st_size for e in it if e.name.endswith(".strata") and e.name in inkling_files) / 1e9
-                    else:
-                        with os.scandir(folder) as it:
-                            got = sum(e.stat().st_size for e in it
-                                      if e.name.endswith(".gguf") and not e.name.lower().startswith("mmproj")) / 1e9
+                    kind = r.family if r.family in ("hy4-flash", "inkling-2-mini") else "gguf"
+                    # Multiple catalog rows can use the same family folder.
+                    # Do not redo the live disk read within this refresh.
+                    key = (folder, kind)
+                    if key not in inspected:
+                        inspected[key] = self._downloaded_gb(folder, kind)
+                    got = inspected[key]
                 except OSError:
-                    got = 0.0
-            need = max(_finite_float(r.download_gb, 0.0) - got, 0.0) + DISK_ROOM_GB
+                    pass
+            need = max(download - got, 0.0) + DISK_ROOM_GB
             if need > free_val:
                 r.mem_verdict, r.mem_words = r.verdict, r.words
                 r.verdict = DISK
                 r.words = "not enough disk space"                  # (a model that is also slow says so in the sentence under the list)
                 r.disk_need_gb, r.disk_free_gb = need, free_val
+
+    @staticmethod
+    def _downloaded_gb(folder: Path, kind: str) -> float:
+        if kind == "hy4-flash":
+            from strata_control import hy4_family
+            allowed = hy4_family.FILES
+        elif kind == "inkling-2-mini":
+            from strata_control import inkling_family
+            allowed = inkling_family.ALL_FILES
+        else:
+            allowed = None
+        with os.scandir(folder) as entries:
+            if allowed is not None:
+                size = sum(e.stat().st_size for e in entries if e.name.endswith(".strata") and e.name in allowed)
+            else:
+                size = sum(e.stat().st_size for e in entries
+                           if e.name.endswith(".gguf") and not e.name.lower().startswith("mmproj"))
+        return size / 1e9
 
     def unavailable(self, hw: dict | None = None) -> list[tuple[str, str]]:
         """(title, the plain reason) of each model of the signed feed that this engine does not run: nothing for a feed without such a model. The model list
@@ -894,10 +910,10 @@ class Catalog:
             cfg = json.loads(path.read_text(encoding="utf-8-sig", errors="replace"), parse_constant=_reject_non_finite_json)
             if not isinstance(cfg, dict):
                 return True
-            gone = {m.kind for m in discovery.footprint(cfg, path).missing()}
+            fp = discovery.footprint(cfg, path, resolve_data_dir=False)
+            return all(weight.exists() for weight in fp.weights) and (fp.pack is None or fp.pack.exists())
         except (OSError, ValueError, AttributeError, TypeError):
             return True
-        return not (gone & {"weights", "pack"})
 
     def data_dir_choice(self) -> tuple[Path, str]:
         """(the data folder, where it came from): the person's own setting, the desktop app's folder, a Documents/Strata that holds models,

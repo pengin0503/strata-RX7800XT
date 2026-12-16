@@ -12,6 +12,14 @@
 
 namespace strata::core {
 
+enum class MtpVocabSpan : uint8_t { unavailable, valid, too_large };
+constexpr MtpVocabSpan mtp_vocab_span(uint64_t bytes, int64_t full_vocab) noexcept {
+    if (!bytes || bytes % sizeof(int32_t) != 0) return MtpVocabSpan::unavailable;
+    if (full_vocab < 1 || full_vocab > INT32_MAX || bytes / sizeof(int32_t) > uint64_t(full_vocab))
+        return MtpVocabSpan::too_large;
+    return MtpVocabSpan::valid;
+}
+
 // A slot may borrow the immutable subset but always owns its logits.
 constexpr uint64_t mtp_logits_bytes(int rows, int64_t vocab, int64_t subset, bool compact) noexcept {
     if (rows < 1 || vocab < 1 || subset < 0 || subset > vocab) return 0;

@@ -1,5 +1,6 @@
 // src/core/mtp.cpp - see include/strata/core/mtp.hpp.
 #include "strata/core/mtp.hpp"
+#include "strata/kernels/mtp_attn_live_chunks.hpp"
 #include "strata/core/mtp_row_flow.hpp"
 #include "strata/core/dispatch_stats.hpp"
 #include "strata/core/mtp_dense_io.hpp"
@@ -47,8 +48,6 @@
 #include "strata/kernels/mtp_q4_packed.hpp"
 
 #include <algorithm>
-#include <mutex>
-#include <unordered_map>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -184,16 +183,19 @@ bool opened_file_size(FILE* f, uint64_t& n) {
 
 // Read directly into the int32 array retained for host diagnostics.
 // As before, an absent, incomplete or empty file selects the full head.
-bool read_vocab(const std::string& path, std::vector<int32_t>& ids) {
+MtpVocabSpan read_vocab(const std::string& path, int64_t full_vocab, std::vector<int32_t>& ids) {
     FileCloser file{std::fopen(path.c_str(), "rb")};
     uint64_t bytes = 0;
-    if (!file.f || !opened_file_size(file.f, bytes) || !bytes || bytes % sizeof(int32_t) ||
-        bytes / sizeof(int32_t) > ids.max_size()) return false;
+    if (!file.f || !opened_file_size(file.f, bytes)) return MtpVocabSpan::unavailable;
+    const auto span = mtp_vocab_span(bytes, full_vocab);
+    if (span != MtpVocabSpan::valid) return span;
+    if (bytes / sizeof(int32_t) > ids.max_size()) return MtpVocabSpan::too_large;
 #if !defined(_WIN32)
     strata::platform::advise_willneed(fileno(file.f), 0, bytes);
 #endif
     ids.resize(std::size_t(bytes / sizeof(int32_t)));
-    return std::fread(ids.data(), 1, std::size_t(bytes), file.f) == bytes;
+    return std::fread(ids.data(), 1, std::size_t(bytes), file.f) == bytes
+        ? MtpVocabSpan::valid : MtpVocabSpan::unavailable;
 }
 
 const char* mtp_ggml_type_name(int t) {
@@ -250,62 +252,32 @@ int64_t MtpDrafter::reserve_mib(const std::string& rt_dir, int64_t base_mib) {
     return base_mib + (int64_t) extra_mib;
 }
 
-namespace {
-struct MtpTailSyncEntry {
-    cudaEvent_t ev = nullptr;
-    bool pending = false;
-};
-std::mutex& mtp_tail_mu() { static std::mutex m; return m; }
-std::unordered_map<const MtpDrafter*, MtpTailSyncEntry>& mtp_tail_map() {
-    static std::unordered_map<const MtpDrafter*, MtpTailSyncEntry> mp;
-    return mp;
-}
-
-bool mtp_tail_record(const MtpDrafter* self, cudaStream_t cs) {
-    std::lock_guard<std::mutex> lk(mtp_tail_mu());
-    auto& e = mtp_tail_map().try_emplace(self).first->second;
-    if (e.ev == nullptr) {
-        if (cudaEventCreateWithFlags(&e.ev, cudaEventDisableTiming) != cudaSuccess) {
+bool MtpDrafter::record_tail() {
+    return tail_fence_.record([]() {
+        cudaEvent_t ev = nullptr;
+        if (cudaEventCreateWithFlags(&ev, cudaEventDisableTiming) != cudaSuccess) {
             (void) cudaGetLastError();
-            return false;
+            return cudaEvent_t{};
         }
-    }
-    if (cudaEventRecord(e.ev, cs) != cudaSuccess) {
+        return ev;
+    }, [this](cudaEvent_t ev) {
+        if (cudaEventRecord(ev, cs_) == cudaSuccess) return true;
         (void) cudaGetLastError();
         return false;
-    }
-    e.pending = true;
-    return true;
-}
-bool mtp_tail_wait(const MtpDrafter* self, std::string* err) {
-    cudaEvent_t ev = nullptr;
-    {
-        std::lock_guard<std::mutex> lk(mtp_tail_mu());
-        auto it = mtp_tail_map().find(self);
-        if (it == mtp_tail_map().end() || it->second.ev == nullptr || !it->second.pending) {
-            return true;
-        }
-        it->second.pending = false;
-        ev = it->second.ev;
-    }
-    const cudaError_t se = cudaEventSynchronize(ev);
-    if (se != cudaSuccess) {
-        if (err) *err = std::string("mtp draft tail sync: ") + cudaGetErrorString(se);
-        (void) cudaGetLastError();
-        return false;
-    }
-    return true;
-}
-void mtp_tail_destroy(const MtpDrafter* self) {
-    std::lock_guard<std::mutex> lk(mtp_tail_mu());
-    auto it = mtp_tail_map().find(self);
-    if (it != mtp_tail_map().end()) {
-        cudaEvent_t ev = it->second.ev;
-        mtp_tail_map().erase(it);
-        if (ev != nullptr) (void) cudaEventDestroy(ev);
-    }
+    });
 }
 
+bool MtpDrafter::wait_tail(std::string* err) {
+    return tail_fence_.wait([err](cudaEvent_t ev) {
+        const auto status = cudaEventSynchronize(ev);
+        if (status == cudaSuccess) return true;
+        if (err) *err = std::string("mtp draft tail sync: ") + cudaGetErrorString(status);
+        (void) cudaGetLastError();
+        return false;
+    });
+}
+
+namespace {
 #if defined(STRATA_USE_HIP)
 bool mtp_q4_fused_argmax_on() {
     if (const char* v = std::getenv("STRATA_MTP_Q4_FUSED_ARGMAX"); v != nullptr && *v != '\0') {
@@ -328,89 +300,18 @@ float mtp_adaptive_env_f(const char* name, float def, float lo, float hi) {
     const float x = std::strtof(v, &end);
     return (end != v && *end == '\0' && std::isfinite(x) && x >= lo && x <= hi) ? x : def;
 }
-struct MtpAdaptiveSpec {
-    float ema_acc = 0.0f;
-    float ema_prop = 0.0f;
-    int samples = 0;
-    int cur_cap = 0;
-    int prev_prop = 0;
-    int cooldown = 0;
-    int full_streak = 0;
-    int64_t last_p = -1;
-};
-std::mutex& mtp_adaptive_mu() { static std::mutex m; return m; }
-std::unordered_map<const MtpDrafter*, MtpAdaptiveSpec>& mtp_adaptive_map() {
-    static std::unordered_map<const MtpDrafter*, MtpAdaptiveSpec> mp;
-    return mp;
-}
-void mtp_adaptive_spec_reset(const MtpDrafter* self) {
-    std::lock_guard<std::mutex> lk(mtp_adaptive_mu());
-    mtp_adaptive_map().erase(self);
-}
-void mtp_adaptive_spec_destroy(const MtpDrafter* self) {
-    std::lock_guard<std::mutex> lk(mtp_adaptive_mu());
-    mtp_adaptive_map().erase(self);
-}
-int mtp_adaptive_spec_cap(const MtpDrafter* self, int64_t p, int a, int max_steps) {
+int mtp_adaptive_spec_cap(MtpAdaptiveSpec& st, int64_t p, int a, int max_steps) {
     if (max_steps <= 1 || !mtp_adaptive_spec_enabled()) return max_steps;
     const float lo = mtp_adaptive_env_f("STRATA_MTP_ADAPTIVE_LO", 0.45f, 0.05f, 0.90f);
     const float hi = mtp_adaptive_env_f("STRATA_MTP_ADAPTIVE_HI", 0.62f, lo + 0.05f, 0.98f);
-    std::lock_guard<std::mutex> lk(mtp_adaptive_mu());
-    auto& st = mtp_adaptive_map()[self];
-    if (st.cur_cap <= 0 || p <= st.last_p) {
-        st = MtpAdaptiveSpec{};
-        st.cur_cap = max_steps;
-        return max_steps;
-    }
-    if (st.prev_prop > 0) {
-        const int acc = std::max(0, std::min(a, st.prev_prop));
-        constexpr float kAlpha = 0.25f;
-        if (st.samples == 0) {
-            st.ema_acc = (float) acc;
-            st.ema_prop = (float) st.prev_prop;
-        } else {
-            st.ema_acc = (1.0f - kAlpha) * st.ema_acc + kAlpha * (float) acc;
-            st.ema_prop = (1.0f - kAlpha) * st.ema_prop + kAlpha * (float) st.prev_prop;
-        }
-        if (st.samples < 1000000) ++st.samples;
-        if (acc == st.prev_prop && st.prev_prop == st.cur_cap) {
-            ++st.full_streak;
-        } else {
-            st.full_streak = 0;
-        }
-        if (st.cooldown > 0) --st.cooldown;
-        if (st.full_streak >= 2 && st.cur_cap < max_steps) {
-            ++st.cur_cap;
-            st.full_streak = 0;
-            st.cooldown = 2;
-        } else if (st.cooldown == 0 && st.samples >= 2 && st.ema_prop > 0.0f) {
-            const float rate = st.ema_acc / st.ema_prop;
-            if (rate < lo && st.cur_cap > 1) {
-                --st.cur_cap;
-                st.cooldown = 3;
-            } else if (rate > hi && st.cur_cap < max_steps) {
-                ++st.cur_cap;
-                st.cooldown = 3;
-            }
-        }
-    }
-    st.cur_cap = std::max(1, std::min(st.cur_cap, max_steps));
-    return st.cur_cap;
-}
-void mtp_adaptive_spec_record(const MtpDrafter* self, int64_t p, int n_proposed) {
-    if (!mtp_adaptive_spec_enabled()) return;
-    std::lock_guard<std::mutex> lk(mtp_adaptive_mu());
-    auto& st = mtp_adaptive_map()[self];
-    st.last_p = p;
-    st.prev_prop = std::max(0, n_proposed);
+    return st.cap(p, a, max_steps, lo, hi);
 }
 }  // namespace
 
 MtpDrafter::~MtpDrafter() {
     if (cs_) cudaStreamSynchronize(cs_);
     if (side_) cudaStreamSynchronize(side_);
-    mtp_tail_destroy(this);
-    mtp_adaptive_spec_destroy(this);
+    tail_fence_.release([](cudaEvent_t ev) { (void) cudaEventDestroy(ev); });
     for (auto& e : prefill_exec_) if (e) cudaGraphExecDestroy(e);
     for (auto& e : prefill_dev_exec_) if (e) cudaGraphExecDestroy(e);
     if (pf_dev_) cudaFree(pf_dev_);
@@ -438,8 +339,10 @@ MtpDrafter::~MtpDrafter() {
     if (sh_fork_) cudaEventDestroy(sh_fork_);
     if (sh_join_) cudaEventDestroy(sh_join_);
     if (owns_weights_ && dense_) {
-        for (const auto& t : tensors_)   // the STRATA_MTP_Q8_SM60 registrations first (a no-op for the rest)
-            if (t.kind == "q8_0") strata::kernels::native_q8_0_sm60_release(dense_ + t.off);
+        for (size_t i = 0; i < kMtpDenseQ8Count; ++i) {  // only validated live projections could be registered
+            const auto& t = dense_plan_.slots[i];
+            if (t.bytes) strata::kernels::native_q8_0_sm60_release(dense_ + t.off);
+        }
         cudaFree(dense_);
     }
     if (owns_weights_ && experts_) cudaFree(experts_);
@@ -460,24 +363,25 @@ MtpDrafter::~MtpDrafter() {
     for (void* h : hosts) if (h) cudaFreeHost(h);
 }
 
-const float* MtpDrafter::f32(const char* name) const {
-    for (const auto& t : tensors_) if (t.name == name && t.kind == "f32") return (const float*) (dense_ + t.off);
-    return nullptr;
+const void* MtpDrafter::tensor_native(const char* name, std::string_view kind) const {
+    if (!dense_ || !name) return nullptr;
+    const auto id = mtp_dense_id(name);
+    return mtp_dense_kind(id) == kind && dense_plan_[id].bytes ? dense_ + dense_plan_[id].off : nullptr;
 }
-const uint16_t* MtpDrafter::bf16(const char* name) const {
-    for (const auto& t : tensors_) if (t.name == name && t.kind == "bf16") return (const uint16_t*) (dense_ + t.off);
-    return nullptr;
+
+const float* MtpDrafter::f32(MtpDenseId id) const {
+    return reinterpret_cast<const float*>(dense_ + dense_plan_[id].off);
 }
-const void* MtpDrafter::q8(const char* name) const {
-    for (const auto& t : tensors_) if (t.name == name && t.kind == "q8_0") return dense_ + t.off;
-    return nullptr;
+const uint16_t* MtpDrafter::bf16(MtpDenseId id) const {
+    return reinterpret_cast<const uint16_t*>(dense_ + dense_plan_[id].off);
 }
-const void* MtpDrafter::wq(const char* name, int& type) const {
-    if (dense4_ != nullptr)
-        for (const auto& e : q4_off_)
-            if (e.first == name) { type = GGML_Q4_0; return dense4_ + e.second; }
+const void* MtpDrafter::wq(MtpDenseId id, int& type) const {
+    if (dense4_ != nullptr) {
+        type = GGML_Q4_0;
+        return dense4_ + q4_off_[size_t(id)];
+    }
     type = GGML_Q8_0;
-    return q8(name);
+    return dense_ + dense_plan_[id].off;
 }
 
 #include "mtp_load_bind.inl"

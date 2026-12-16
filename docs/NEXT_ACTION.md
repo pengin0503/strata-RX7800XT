@@ -97,6 +97,12 @@ adds controlled Q6_K full-projection T1 and native Swift T3 MTP arms,
 with positive runtime receipts. Use those registered names, not inherited
 ambient flags, when comparing pinned assets on the board.
 
+The [route inventory](research/SWIFT_ROUTE_INVENTORY.md) and
+[R27 integration ledger](research/SWIFT_ROUTE_REFORM_R27_2026_12_16.md)
+show which source-read flags have standalone or short/32K A/B coverage.
+Use the reached-route, exact-logit and matched-placement checks before
+counting a candidate as measured. Fixture-only contracts remain separate.
+
 ## Swift cache and kernel validation — 2026-12-15
 
 See the [per-layer cache screen](RX7800XT_MEASURED_LEDGER.md#2026-12-15--swift-per-layer-expert-cache-under-the-linux-display-cap) and [run data](bench-results/swift-cap-20261215.json). On native q4_lite Linux HIP with auto per-layer slots, compare unset vs `STRATA_VRAM_FIT_MODE=cap`. Leave it opt-in. Retain the existing allocation guard. The HIP-only prototype exceeded the card-wide limit and is rejected. Keep `STRATA_QSA_GATE_WAVE32` off by default.

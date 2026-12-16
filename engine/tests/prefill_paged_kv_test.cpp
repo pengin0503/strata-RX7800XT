@@ -3,6 +3,7 @@
 #include "strata/kernels/qsa_page_candidates.hpp"
 #include "strata/kernels/qsa_identity_pages.hpp"
 #include "strata/kernels/qsa_merge_owner.hpp"
+#include "strata/kernels/kv_stream.hpp"
 
 #include <algorithm>
 #include <cstring>
@@ -195,6 +196,42 @@ int main() {
         }
     }
 
+    {
+        using strata::prefill::paged_kv_contiguous_span;
+        uint64_t compared = 0;
+        for (int64_t slots : {1024, 1025, 1027, 2048, 4096, 8192, 20000})
+            for (int64_t cap : {1, 4, 19, 2051, 4092})
+                for (int64_t pos : {int64_t(0), cap - 1, cap, cap + 1, slots * 4 - 33, slots * 4 - 31,
+                                     slots * 4 - 1, slots * 4, slots * 4 + 1, int64_t(1 << 20) - 258, INT32_MAX - int64_t(258)})
+                    for (int rows : {1, 31, 32, 33, 257}) {
+                        std::vector<int32_t> steps(size_t(rows) * kStepCount, 0);
+                        for (int i = 0; i < rows; ++i) {
+                            const int64_t live = pos + i + 1;
+                            steps[i*kStepCount+kStepNKv] = int32_t(live);
+                            steps[i*kStepCount+kStepWidth] = int32_t(std::min(live, cap));
+                        }
+                        for (bool causal : {false, true}) for (int64_t i = 0; i < rows;) {
+                            auto control = paged_kv_span(steps.data()+i*kStepCount, rows-i, slots, cap, 4, causal);
+                            auto next = paged_kv_contiguous_span(pos+i, rows-i, slots, cap, 4, causal);
+                            CHECK(control.rows == next.rows && control.resolve_first == next.resolve_first &&
+                                  control.resolve_rows == next.resolve_rows);
+                            CHECK(next.rows > 0);
+                            ++compared;
+                            i += next.rows;
+                        }
+                    }
+        CHECK(!paged_kv_contiguous_span(-1, 64, 1024, 2051, 4, true).rows);
+        CHECK(!paged_kv_contiguous_span(INT64_MAX, 64, 1024, 2051, 4, false).rows);
+        CHECK(!paged_kv_contiguous_span(INT32_MAX - 1, 2, 1024, 2051, 4, false).rows);
+        std::printf("%llu contiguous paged-KV spans equal generic planner\n", (unsigned long long) compared);
+    }
+    {
+        CHECK(!kv_epoch_needs_clear(0) && kv_epoch_successor(0) == 1);
+        CHECK(!kv_epoch_needs_clear(INT32_MAX - 1) && kv_epoch_successor(INT32_MAX - 1) == INT32_MAX);
+        CHECK(kv_epoch_needs_clear(INT32_MAX) && kv_epoch_successor(INT32_MAX) == 1);
+        CHECK(kv_epoch_needs_clear(INT32_MIN) && kv_epoch_successor(INT32_MIN) == 1);
+        CHECK(kv_epoch_needs_clear(-1) && kv_epoch_successor(-1) == 1);
+    }
     page_candidate_checks();
     joint_plan_checks();
     CHECK(paged_kv_supported(1024, 2051, 4, 4));

@@ -929,7 +929,7 @@ bool NativeDense::load_exact_hc_q8(const std::vector<std::string>& shards, Weigh
         // same pack index as the ordinary loader and never transfer BF16.
         // A single slab bounds device allocations in both modes.
         WeightTable::Bf16Reader read_bf16(table);
-        std::vector<uint16_t> canonical(h::kElements);
+        std::unique_ptr<uint16_t[]> canonical(new uint16_t[h::kElements]);
         // No raw mirror: encode directly from the live, bounds-checked
         // mapping. Success overwrites every byte of this private slot.
         std::unique_ptr<uint8_t[]> planar(new uint8_t[h::kMatrixBytes]);
@@ -944,15 +944,15 @@ bool NativeDense::load_exact_hc_q8(const std::vector<std::string>& shards, Weigh
         for (size_t i = 0; i < sources.size(); ++i) {
             const auto& source = sources[i];
             if (compact) {
-                if (!read_bf16.read(source.tensor->name, canonical, reason)) return false;
-            } else if (cudaMemcpy(canonical.data(), source.dst->data, canonical.size() * sizeof(uint16_t),
+                if (!read_bf16.read_into(source.tensor->name, *source.dst, canonical.get(), h::kElements, reason)) return false;
+            } else if (cudaMemcpy(canonical.get(), source.dst->data, h::kElements * sizeof(uint16_t),
                                   cudaMemcpyDeviceToHost) != cudaSuccess) {
                 (void) cudaGetLastError();
                 reason = "canonical readback failed: " + source.tensor->name;
                 return false;
             }
             const auto* mapped = source.file->tensor_data(*source.tensor);
-            if (!h::encode_matching<true>(mapped, h::kMatrixBytes, canonical.data(), canonical.size(),
+            if (!h::encode_matching<true>(mapped, h::kMatrixBytes, canonical.get(), h::kElements,
                                           planar.get(), h::kMatrixBytes)) {
                 reason = "source is not bit-exact BF16: " + source.tensor->name;
                 return false;

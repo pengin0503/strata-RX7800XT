@@ -265,12 +265,7 @@ bool read_next(std::FILE* f, void* dst, size_t n, std::string& err, const char* 
     return true;
 }
 
-bool read_at(std::FILE* f, uint64_t off, void* dst, size_t n, std::string& err, const char* what) {
-    if (f == nullptr || (n > 0 && dst == nullptr)) {
-        err = std::string(what) + ": invalid read arguments";
-        return false;
-    }
-    if (n == 0) return true;
+bool seek_to(std::FILE* f, uint64_t off, std::string& err, const char* what) {
 #if defined(_WIN32)
     if (off > (uint64_t) (std::numeric_limits<long long>::max)()) {
         err = std::string(what) + ": seek offset overflow";
@@ -284,6 +279,16 @@ bool read_at(std::FILE* f, uint64_t off, void* dst, size_t n, std::string& err, 
     }
     if (fseeko(f, (off_t) off, SEEK_SET) != 0) { err = std::string(what) + ": seek failed"; return false; }
 #endif
+    return true;
+}
+
+bool read_at(std::FILE* f, uint64_t off, void* dst, size_t n, std::string& err, const char* what) {
+    if (f == nullptr || (n > 0 && dst == nullptr)) {
+        err = std::string(what) + ": invalid read arguments";
+        return false;
+    }
+    if (n == 0) return true;
+    if (!seek_to(f, off, err, what)) return false;
     return read_next(f, dst, n, err, what);
 }
 
@@ -292,14 +297,14 @@ bool read_at(std::FILE* f, uint64_t off, void* dst, size_t n, std::string& err, 
 constexpr size_t kHostTile = 1u << 20;
 template<class Consume>
 bool read_host_tiles(std::FILE* f, uint64_t off, uint64_t bytes, void* tile,
-                     std::string& err, const char* what, Consume consume) {
+                     std::string& err, const char* what, Consume consume, bool positioned = false) {
     if (off > INT64_MAX || bytes > INT64_MAX - off) {
         err = std::string(what) + ": source offset overflow";
         return false;
     }
     for (uint64_t done = 0; done < bytes;) {
         const size_t n = (size_t)std::min<uint64_t>(bytes - done, kHostTile);
-        if (!(done ? read_next(f, tile, n, err, what) : read_at(f, off, tile, n, err, what))) return false;
+        if (!(done || positioned ? read_next(f, tile, n, err, what) : read_at(f, off, tile, n, err, what))) return false;
         consume(done, n);
         done += n;
     }
@@ -512,13 +517,22 @@ bool WeightTable::read_bf16_host(const std::string& name, std::vector<uint16_t>&
 }
 
 WeightTable::Bf16Reader::~Bf16Reader() {
-    for (std::FILE* f : files_) if (f) std::fclose(f);
+    for (const auto& file : files_) if (file.handle) std::fclose(file.handle);
 }
 
 bool WeightTable::Bf16Reader::read(const std::string& name, std::vector<uint16_t>& out, std::string& err) {
     const auto it = table_.table_.find(name);
     if (it == table_.table_.end()) { err = name + ": no such tensor"; return false; }
-    const WeightRef& r = it->second;
+    return read_impl(name, it->second, nullptr, 0, &out, err);
+}
+
+bool WeightTable::Bf16Reader::read_into(const std::string& name, const WeightRef& ref,
+                                        uint16_t* dst, size_t count, std::string& err) {
+    return read_impl(name, ref, dst, count, nullptr, err);
+}
+
+bool WeightTable::Bf16Reader::read_impl(const std::string& name, const WeightRef& r, uint16_t* dst, size_t count,
+                                        std::vector<uint16_t>* resize, std::string& err) {
     const char* fn = file_name(r.file_id);
     if (fn == nullptr || r.kind != WeightKind::Bf16InF32) { err = name + ": not a bf16 row of a pack file"; return false; }
     if (r.elements < 0) { err = name + ": negative element count"; return false; }
@@ -531,27 +545,49 @@ bool WeightTable::Bf16Reader::read(const std::string& name, std::vector<uint16_t
     }
     const bool raw16 = r.src_bytes == bytes2;
     if (!raw16 && r.src_bytes != bytes4) { err = name + ": unexpected source size"; return false; }
-    auto& file = files_[r.file_id];  // file_name validated the id
-    if (!file) {
-        const auto path = table_.pack_dir_ + "/" + fn;
-        file = std::fopen(path.c_str(), "rb");
-        if (!file) { err = "cannot open " + path; return false; }
-        advise_sequential(file);
+    if (r.src_off > INT64_MAX || r.src_bytes > INT64_MAX - r.src_off) {
+        err = name + ": source offset overflow";
+        return false;
     }
-    out.resize((size_t)elems);
-    if (raw16) return read_at(file, r.src_off, out.data(), (size_t)bytes2, err, name.c_str());
+    if (!resize && (count != elems || (!dst && count))) {
+        err = name + ": wrong BF16 destination extent";
+        return false;
+    }
+    auto& file = files_[r.file_id];  // file_name validated the id
+    if (!file.handle) {
+        const auto path = table_.pack_dir_ + "/" + fn;
+        file.handle = std::fopen(path.c_str(), "rb");
+        if (!file.handle) { err = "cannot open " + path; return false; }
+        advise_sequential(file.handle);
+    }
+    if (resize) {
+        resize->resize((size_t)elems);
+        dst = resize->data();
+    }
+    if (!elems) return true;
+    auto* f = file.handle;
+    const bool contiguous = file.next == r.src_off;
+    file.next = UINT64_MAX;   // never assume position after failure
+    if (!contiguous && !seek_to(f, r.src_off, err, name.c_str())) return false;
+    if (raw16) {
+        if (!read_next(f, dst, (size_t)bytes2, err, name.c_str())) return false;
+        file.next = r.src_off + bytes2;
+        return true;
+    }
     const size_t needed = std::min<uint64_t>(bytes4, kHostTile);
     if (needed > tile_capacity_) {
         tile_.reset(new uint8_t[needed]);
         tile_capacity_ = needed;
     }
-    return read_host_tiles(file, r.src_off, bytes4, tile_.get(), err, name.c_str(), [&](uint64_t done, size_t n) {
+    const bool ok = read_host_tiles(f, r.src_off, bytes4, tile_.get(), err, name.c_str(), [&](uint64_t done, size_t n) {
         for (size_t i = 0; i < n / 4; ++i) {
             uint32_t bits;
             std::memcpy(&bits, tile_.get() + 4 * i, 4);
-            out[done / 4 + i] = uint16_t(bits >> 16);
+            dst[done / 4 + i] = uint16_t(bits >> 16);
         }
-    });
+    }, true);
+    if (ok) file.next = r.src_off + bytes4;
+    return ok;
 }
 
 bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t arena_bytes, std::string& err,

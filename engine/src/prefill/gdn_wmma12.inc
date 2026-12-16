@@ -107,7 +107,7 @@ __global__ void __launch_bounds__(128) gdn_conv_l2_h16_kernel(const float* __res
 // writer (one lane per channel). Other tiles source their halo from QKV.
 // V has no L2 work: let a subset produce the gates for the subsequent
 // prep and scan, whose stream ordering already waits for all CTAs.
-template<bool Tail>
+template<bool Tail, bool NormOnce = false>
 __global__ void __launch_bounds__(128) gdn_conv_bundle_kernel(
         float* __restrict__ hist, const float* __restrict__ qkv, const float* __restrict__ w,
         _Float16* __restrict__ h, int64_t T, float eps, GdnGateWork job) {
@@ -125,9 +125,12 @@ __global__ void __launch_bounds__(128) gdn_conv_bundle_kernel(
         v0 = qkv[(t0 - 3) * C + c]; v1 = qkv[(t0 - 2) * C + c]; v2 = qkv[(t0 - 1) * C + c];
     }
     const float w0 = w[c * 4], w1 = w[c * 4 + 1], w2 = w[c * 4 + 2], w3 = w[c * 4 + 3];
-    // Ping-pong the partials. The next strip's publication barrier
-    // retires all reads before that slot can be overwritten.
-    __shared__ __align__(16) float part[2][16][4];
+    // Either ping-pong partials through a single barrier per strip,
+    // or publish one inverse root per row through a second barrier.
+    // In the latter case the next strip's first barrier retires all
+    // reads of inv before it is overwritten.
+    __shared__ __align__(16) float part[NormOnce ? 1 : 2][16][4];
+    __shared__ __align__(16) float inv[NormOnce ? 16 : 1];
 #pragma unroll 1
     for (int strip = 0; strip < 4; ++strip) {
         const int64_t tb = t0 + strip * 16;
@@ -158,12 +161,20 @@ __global__ void __launch_bounds__(128) gdn_conv_bundle_kernel(
                 sq = __fadd_rn(sq, warp_xor_f32<4>(sq));
                 sq = __fadd_rn(sq, warp_xor_f32<2>(sq));
                 sq = __fadd_rn(sq, warp_xor_f32<1>(sq));
-                if ((threadIdx.x & 31) == 0) part[strip & 1][j][threadIdx.x >> 5] = sq;
+                if ((threadIdx.x & 31) == 0) part[NormOnce ? 0 : strip & 1][j][threadIdx.x >> 5] = sq;
             }
             __syncthreads();
+            if constexpr (NormOnce) {
+                const unsigned j = threadIdx.x;
+                if (j < 16) inv[j] = gdn_conv_norm_factor(part[0][j], eps, [](float q) { return rsqrtf(q); });
+                __syncthreads();
 #pragma unroll
-            for (int j = 0; j < 16; ++j)
-                val[j] *= gdn_conv_norm_factor(part[strip & 1][j], eps, [](float q) { return rsqrtf(q); });
+                for (int q = 0; q < 16; ++q) val[q] *= inv[q];
+            } else {
+#pragma unroll
+                for (int j = 0; j < 16; ++j)
+                    val[j] *= gdn_conv_norm_factor(part[strip & 1][j], eps, [](float q) { return rsqrtf(q); });
+            }
         }
 #pragma unroll
         for (int j = 0; j < 16; ++j)

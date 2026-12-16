@@ -330,8 +330,10 @@
 #if defined(STRATA_USE_HIP)
                     if (sel_long_ && lb_ == 0 && le_ == g.n_layers && next_ == nullptr) {
                         // Same score producer, only the wide top-k tail changes on gfx1101.
+                        int actual = -1;
                         qsa_block_topk_long(scores_ + (size_t) tb * max_blocks_, step_ + tb * kStepCount, n, max_blocks_,
-                                            cap_, s, sel_ + (size_t) tb * cap_, ns, -1, nullptr);
+                                            cap_, s, sel_ + (size_t) tb * cap_, ns, -1, nullptr, wide_masks ? &actual : nullptr);
+                        if (wide_masks) masks_coverage.note(actual, n);
                         return;
                     }
 #endif

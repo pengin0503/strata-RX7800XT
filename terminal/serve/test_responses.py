@@ -14,6 +14,7 @@ import sys
 import threading
 import time
 import unittest
+from unittest import mock
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -413,6 +414,39 @@ class Server(unittest.TestCase):
 
 
 class OverHttp(Server):
+    def test_non_streaming_without_monitor_does_not_build_unobserved_events(self):
+        built = []
+        event = responses.Assembler.event
+
+        def record(asm, kind, **fields):
+            built.append(kind)
+            return event(asm, kind, **fields)
+
+        with mock.patch.object(responses.Assembler, "event", record):
+            code, whole = self.post({"input": "hi", "include": ["reasoning.encrypted_content"]})
+            self.assertEqual(code, 200)
+            self.assertEqual(built, ["response.completed"])
+            built.clear()
+            code, stream = self.post({"input": "hi", "stream": True, "include": ["reasoning.encrypted_content"]})
+            self.assertEqual(code, 200)
+        self.assertGreater(len(built), 8)
+        final = stream[-1]["response"]
+        self.assertEqual(whole["usage"], final["usage"])
+        self.assertEqual([{k: v for k, v in x.items() if k != "id"} for x in whole["output"]],
+                         [{k: v for k, v in x.items() if k != "id"} for x in final["output"]])
+
+    def test_missing_finish_is_not_a_successful_responses_reply(self):
+        from serve.frontend import Event
+        for streaming in (False, True):
+            with mock.patch.object(self.svc, "run", return_value=iter([("event", Event("content", "partial"))])):
+                code, body = self.post({"input": "hi", "stream": streaming})
+            if streaming:
+                self.assertEqual((code, body[-1]["type"]), (200, "response.failed"))
+                self.assertEqual(body[-1]["response"]["status"], "failed")
+            else:
+                self.assertEqual(code, 503)
+                self.assertIn("without an answer", body["error"]["message"])
+
     def test_non_streaming_text_with_reasoning(self):
         code, r = self.post({"model": "m", "input": "hi", "store": False})
         self.assertEqual(code, 200)

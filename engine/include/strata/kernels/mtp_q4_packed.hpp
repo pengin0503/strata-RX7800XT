@@ -11,6 +11,17 @@ constexpr int width = 2048;
 constexpr int blocks = width / 32;
 constexpr int row_bytes = blocks * 18;
 
+#if defined(__HIPCC__) || defined(__CUDACC__)
+__host__ __device__
+#endif
+inline bool better_id(float best, int32_t best_id, float value, int32_t id, int32_t none) {
+    // Same choice as the probability reducer, independent of sum_exp.
+    // In particular, -Inf can beat the empty sentinel and both zero
+    // signs are ties (lower local/subset ID wins).
+    return id >= 0 && id < none && value == value &&
+           (best_id >= none || value > best || (value == best && id < best_id));
+}
+
 // During load reuse the final Q4 allocation to gather chunks of native weights.
 // The common Q6_K source is *wider*: a whole-subset gather would overrun it.
 inline int64_t gather_rows_per_chunk(int64_t rows, int64_t native_stride) {
@@ -57,6 +68,7 @@ inline bool ordered_eligible(const char* flag, int rows, int cols) {
     return flag && std::strcmp(flag, "1") == 0 && ordered_shape(rows, cols);
 }
 
+// Null out_probs selects a dedicated winner-only reducer, not softmax.
 void project_argmax_prob(const uint8_t* packed, const void* xq, int rows, int cols,
                          const int32_t* dvocab, void* scratch, int32_t* out_ids,
                          float* out_probs, void* stream);

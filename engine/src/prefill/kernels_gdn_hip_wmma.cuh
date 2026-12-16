@@ -294,11 +294,11 @@ __global__ void __launch_bounds__(32 * GW_VPK, 4) gdn_wmma_prep_kernel(const flo
 // tiles once for its key, then solves BOTH value heads in parallel:
 // the two 16-lane DPP rows have independent prefix sums and triangular
 // systems. Keep the original prep intact as the reference for all modes.
-template<bool CausalP = false, bool Factors = false>
+template<bool CausalP = false, bool Factors = false, bool InlineGate = false>
 __global__ void __launch_bounds__(64, 4) gdn_gram_once_kernel(const _Float16* __restrict__ h16,
                                                             const float* __restrict__ gate,
                                                             const float* __restrict__ beta,
-                                                            _Float16* __restrict__ tp, int64_t T) {
+                                                            _Float16* __restrict__ tp, int64_t T, GdnGateWork job = {}) {
     __shared__ __align__(16) float sa[2][2][GW_CK * GW_SA_LD], sg[2][2][GW_CK], sb[2][2][GW_CK];
     const int w = threadIdx.x >> 5, l = threadIdx.x & 31, c = l & 15, hi = l >> 4;
     const int ch = blockIdx.y, qh = gdn_gram_key(blockIdx.x, w);
@@ -317,8 +317,15 @@ __global__ void __launch_bounds__(64, 4) gdn_gram_once_kernel(const _Float16* __
         qk = GwTraits<false>::mma(qa, ka, qk);
     }
     const int vh = gdn_gram_value(qh, hi);
-    const float g = gw_incl_scan16(ok ? gate[row * HV + vh] : 0.0f);
-    const float b = ok ? beta[row * HV + vh] : 0.0f;
+    static_assert(!InlineGate || Factors);
+    GdnGatePair gb{};
+    if constexpr (InlineGate) {
+        if (ok) gb = gdn_make_gate(job.ab, job.dt, job.ssm_a, row, vh);
+    } else {
+        if (ok) gb = {gate[row * HV + vh], beta[row * HV + vh]};
+    }
+    const float g = gw_incl_scan16(gb.gate);
+    const float b = gb.beta;
     sg[w][hi][c] = g;
     sb[w][hi][c] = b;
     gw_lds_wait();
@@ -823,12 +830,26 @@ bool gdn_chunked_split_on() {
 __global__ void __launch_bounds__(S, 8) gdn_out_norm_kernel(const float* __restrict__ z, const float* __restrict__ gamma,
                                                          float eps, float* __restrict__ y, uint16_t* __restrict__ y16,
                                                          int64_t ld16);
+struct GdnFactorModes {
+    GdnGramRoute gram = GdnGramRoute::other;
+    GdnOnceRoute decay = GdnOnceRoute::other, factors = GdnOnceRoute::other;
+};
+[[maybe_unused]] GdnFactorModes gdn_factor_modes(bool gfx1101, bool swizzle, bool split, int64_t t) {
+    GdnFactorModes out;
+    out.gram = gdn_gram_route(std::getenv("STRATA_PF_GDN_GRAM_ONCE"), gfx1101, swizzle, split, t, HK, HV);
+    out.decay = gdn_once_route(std::getenv("STRATA_PF_GDN_DECAY_ONCE"), gfx1101, swizzle, split, t, HK, HV);
+    if (out.gram == GdnGramRoute::once && out.decay == GdnOnceRoute::once)
+        out.factors = gdn_once_route(std::getenv("STRATA_PF_GDN_FACTORS_ONCE"), gfx1101, swizzle, split, t, HK, HV);
+    return out;
+}
+
 template <bool H16, bool BF16>
 void gdn_launch_gfx11_wmma(float* state, const float* h, const _Float16* h16, const float* gate, const float* beta,
                            const float* z, const float* gamma, float eps, float* y, uint16_t* y16, int64_t T,
                            hipStream_t s, int64_t ld16, bool gfx1101_wave32 = false, GdnGramRoute* gram = nullptr,
                            GdnOnceRoute* decay = nullptr, GdnOnceRoute* rms = nullptr, GdnOnceRoute* v_half = nullptr,
-                           GdnScanRoute* evidence = nullptr) {
+                           GdnScanRoute* evidence = nullptr, const GdnFactorModes* planned = nullptr,
+                           const GdnGateWork* gram_job = nullptr) {
     using ElemT = typename GwTraits<BF16>::elem_t;
     const int64_t nch = (T + GW_CK - 1) / GW_CK;
     const bool swizzle = rdna3_wmma_swizzle_enabled();
@@ -870,8 +891,10 @@ void gdn_launch_gfx11_wmma(float* state, const float* h, const _Float16* h16, co
     GdnOnceRoute factor_route = GdnOnceRoute::other;
 #if defined(__linux__)
     if constexpr (H16 && !BF16 && HK == 16 && HV == 32 && S == 128) {
-        route = gdn_gram_route(std::getenv("STRATA_PF_GDN_GRAM_ONCE"), gfx1101_wave32, swizzle, split, T, HK, HV);
-        scan = gdn_once_route(std::getenv("STRATA_PF_GDN_DECAY_ONCE"), gfx1101_wave32, swizzle, split, T, HK, HV);
+        const auto fm = planned ? *planned : gdn_factor_modes(gfx1101_wave32, swizzle, split, T);
+        route = fm.gram;
+        scan = fm.decay;
+        factor_route = fm.factors;
         if (scan != GdnOnceRoute::once) {
             half = gdn_once_route(std::getenv("STRATA_PF_GDN_V_HALF"), gfx1101_wave32, swizzle, split, T, HK, HV);
             if (half != GdnOnceRoute::once) {
@@ -884,12 +907,14 @@ void gdn_launch_gfx11_wmma(float* state, const float* h, const _Float16* h16, co
             // Factors ride in dead P cells. Pair the producer and
             // consumer: neither can be selected on its own.
             static_assert(GW_CK == 16);
-            if (scan == GdnOnceRoute::once)
-                factor_route = gdn_once_route(std::getenv("STRATA_PF_GDN_FACTORS_ONCE"), gfx1101_wave32,
-                                              swizzle, split, T, HK, HV);
-            if (factor_route == GdnOnceRoute::once)
-                gdn_gram_once_kernel<false, true><<<dim3(HK / 2, (unsigned) nch), 64, 0, s>>>(
-                    h16, gate, beta, tp, T);
+            if (factor_route == GdnOnceRoute::once) {
+                if (gram_job)
+                    gdn_gram_once_kernel<false, true, true><<<dim3(HK / 2, (unsigned) nch), 64, 0, s>>>(
+                        h16, nullptr, nullptr, tp, T, *gram_job);
+                else
+                    gdn_gram_once_kernel<false, true><<<dim3(HK / 2, (unsigned) nch), 64, 0, s>>>(
+                        h16, gate, beta, tp, T);
+            }
             else if (causal == GdnOnceRoute::once)
                 gdn_gram_once_kernel<true><<<dim3(HK / 2, (unsigned) nch), 64, 0, s>>>(h16, gate, beta, tp, T);
             else
@@ -897,7 +922,7 @@ void gdn_launch_gfx11_wmma(float* state, const float* h, const _Float16* h16, co
         }
     }
 #else
-    (void) gfx1101_wave32;
+    (void) gfx1101_wave32; (void) planned; (void) gram_job;
 #endif
     if (swizzle) {
         gdn_wmma_prep_kernel<H16, BF16, true><<<dim3(HK, (unsigned) nch), 32 * GW_VPK, 0, s>>>(h, h16, gate, beta, tp, T);
@@ -1042,34 +1067,55 @@ bool gdn_fused_impl(float* history, const float* qkv, const float* conv_w, float
         norm = gdn_once_route(std::getenv("STRATA_PF_GDN_CONV_NORM_ONCE"), (arch_bits & 8u) != 0,
                              rdna3_wmma_swizzle_enabled(), gdn_chunked_split_on(), T, HK, HV);
 #endif
-    GdnOnceRoute bundle = GdnOnceRoute::other;
+    GdnOnceRoute bundle = GdnOnceRoute::other, gram_gate = GdnOnceRoute::other;
+    GdnFactorModes planned;
+    const GdnFactorModes* preplanned = nullptr;
 #if defined(__linux__)
-    if (job && use_gfx11 && !use_bf16_mma && C == 8192 && norm != GdnOnceRoute::once)
+    if (job && use_gfx11 && !use_bf16_mma && C == 8192)
         bundle = gdn_bundle_route(std::getenv("STRATA_PF_GDN_CONV_BUNDLE"), (arch_bits & 8u) != 0,
                                   rdna3_wmma_swizzle_enabled(), gdn_chunked_split_on(), T, HK, HV);
+    const char* inline_opt = job ? std::getenv("STRATA_PF_GDN_GRAM_GATE") : nullptr;
+    if (inline_opt && use_gfx11 && !use_bf16_mma && S == 128 && HK == 16 && HV == 32 &&
+        bundle != GdnOnceRoute::once) {
+        const bool swizzle = rdna3_wmma_swizzle_enabled(), split = gdn_chunked_split_on();
+        const bool gfx = (arch_bits & 8u) != 0;
+        planned = gdn_factor_modes(gfx, swizzle, split, T);
+        preplanned = &planned;
+        gram_gate = gdn_gram_gate_route(inline_opt, gfx, swizzle, split, T, HK, HV,
+                                        planned.gram, planned.decay, planned.factors, bundle);
+    }
     if (bundle == GdnOnceRoute::once) {
-        if (T % CONV_TILE)
+        const bool tail = T % CONV_TILE != 0;
+        if (norm == GdnOnceRoute::once) {
+            if (tail)
+                gdn_conv_bundle_kernel<true, true><<<conv_grid, 128, 0, s>>>(history, qkv, conv_w, h16, T, l2eps, *job);
+            else
+                gdn_conv_bundle_kernel<false, true><<<conv_grid, 128, 0, s>>>(history, qkv, conv_w, h16, T, l2eps, *job);
+        } else if (tail) {
             gdn_conv_bundle_kernel<true><<<conv_grid, 128, 0, s>>>(history, qkv, conv_w, h16, T, l2eps, *job);
-        else
+        } else {
             gdn_conv_bundle_kernel<false><<<conv_grid, 128, 0, s>>>(history, qkv, conv_w, h16, T, l2eps, *job);
+        }
     } else
 #endif
     {
-        if (job) gdn_gates(job->ab, job->dt, job->ssm_a, job->gate, job->beta, T, stream);
+        if (job && gram_gate != GdnOnceRoute::once)
+            gdn_gates(job->ab, job->dt, job->ssm_a, job->gate, job->beta, T, stream);
         if (norm == GdnOnceRoute::once)
             gdn_conv_l2_h16_kernel<true><<<conv_grid, 128, 0, s>>>(history, qkv, conv_w, h16, T, l2eps);
         else
             gdn_conv_l2_h16_kernel<><<<conv_grid, 128, 0, s>>>(history, qkv, conv_w, h16, T, l2eps);
         gdn_conv_hist_kernel<<<C / 128, 128, 0, s>>>(history, qkv, T);
     }
-    if (scan) scan->bundle = bundle;
+    if (scan) { scan->bundle = bundle; scan->gram_gate = gram_gate; }
     if (conv_norm) *conv_norm = norm;
     if (use_gfx11) {
         if (use_bf16_mma)
             gdn_launch_gfx11_wmma<true, true>(state, nullptr, h16, gate, beta, z, gamma, eps, y, y16, T, s, ld16);
         else
             gdn_launch_gfx11_wmma<true, false>(state, nullptr, h16, gate, beta, z, gamma, eps, y, y16, T, s, ld16,
-                                                (arch_bits & 8u) != 0, gram, decay, rms, v_half, scan);
+                                                (arch_bits & 8u) != 0, gram, decay, rms, v_half, scan,
+                                                preplanned, gram_gate == GdnOnceRoute::once ? job : nullptr);
         check("gdn_conv_recurrence_fused");
         return true;
     }

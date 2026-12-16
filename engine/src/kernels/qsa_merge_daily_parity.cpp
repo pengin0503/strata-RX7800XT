@@ -476,6 +476,16 @@ int check_mtp_live_chunks() {
             return 1;
         }
         ck(cudaStreamSynchronize(cs), "warm live chunks");
+        int observed = -1;
+        const auto observe = [&] {
+            return k::try_mtp_attn_live_chunks(h.q, pool, h.ids, h.steps, cap, h.s, candidate_scratch, h.attn_new, cs, &observed);
+        };
+        if (setenv("STRATA_MTP_ATTN_LIVE_CHUNKS", "0", 1) || observe() || observed != 0 ||
+            setenv("STRATA_MTP_ATTN_LIVE_CHUNKS", "1", 1) || !observe() || observed != 1) {
+            std::fprintf(stderr, "FAIL: live attention control/candidate observation\n");
+            return 1;
+        }
+        ck(cudaStreamSynchronize(cs), "warm observed live chunks");
         cudaGraph_t graph = nullptr;
         cudaGraphExec_t exec = nullptr;
         ck(cudaStreamBeginCapture(cs, cudaStreamCaptureModeThreadLocal), "capture begin");
@@ -510,7 +520,7 @@ int check_mtp_live_chunks() {
         const char* merge = std::getenv("STRATA_ATTN_MERGE_V2");
         const std::string saved = merge ? merge : "";
         setenv("STRATA_ATTN_MERGE_V2", "0", 1);
-        const bool v1_refused = !candidate();
+        const bool v1_refused = !candidate() && !observe() && observed == -1;
         if (saved.empty()) unsetenv("STRATA_ATTN_MERGE_V2");
         else setenv("STRATA_ATTN_MERGE_V2", saved.c_str(), 1);
         if (!v1_refused) {

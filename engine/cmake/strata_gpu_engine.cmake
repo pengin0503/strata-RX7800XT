@@ -752,15 +752,28 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
       add_test(NAME hip_gdn_conv_norm_once_parity COMMAND hip_gdn_stage_bench 2048 2049 2063 2064 2065 8191 8192)
       set_tests_properties(hip_gdn_conv_norm_once_parity PROPERTIES ENVIRONMENT "GDN_BENCH_CONV_NORM_CHECK=1"
                            SKIP_RETURN_CODE 77 TIMEOUT 120)
+      add_test(NAME hip_gdn_gram_gate_parity COMMAND hip_gdn_stage_bench 2048 2049 2063 8191 8192)
+      set_tests_properties(hip_gdn_gram_gate_parity PROPERTIES ENVIRONMENT "GDN_BENCH_GRAM_GATE_CHECK=1"
+                           SKIP_RETURN_CODE 77 TIMEOUT 180)
       add_test(NAME hip_gdn_factors_once_parity COMMAND hip_gdn_stage_bench 2048 2049 2063 8191 8192)
       set_tests_properties(hip_gdn_factors_once_parity PROPERTIES ENVIRONMENT "GDN_BENCH_FACTORS_CHECK=1"
                            SKIP_RETURN_CODE 77 TIMEOUT 120)
       add_test(NAME hip_gdn_conv_bundle_parity COMMAND hip_gdn_stage_bench 2048 2049 2063 2064 2065 8191 8192 32767)
       set_tests_properties(hip_gdn_conv_bundle_parity PROPERTIES ENVIRONMENT "GDN_BENCH_CONV_BUNDLE_CHECK=1"
                            SKIP_RETURN_CODE 77 TIMEOUT 180)
+      add_test(NAME hip_gdn_conv_bundle_norm_parity COMMAND hip_gdn_stage_bench 2048 2049 2063 2064 2065 8191 8192)
+      set_tests_properties(hip_gdn_conv_bundle_norm_parity PROPERTIES ENVIRONMENT "GDN_BENCH_CONV_BUNDLE_NORM_CHECK=1"
+                           SKIP_RETURN_CODE 77 TIMEOUT 180)
       add_test(NAME hip_gdn_v_half_parity COMMAND hip_gdn_stage_bench 2048 2049 2061 8191 8192)
       set_tests_properties(hip_gdn_v_half_parity PROPERTIES ENVIRONMENT "GDN_BENCH_V_HALF_CHECK=1"
                            SKIP_RETURN_CODE 77 TIMEOUT 120)
+      add_executable(hip_prefill_h11p_products_parity tests/hip/prefill_h11p_products_parity.cpp)
+      target_link_libraries(hip_prefill_h11p_products_parity PRIVATE strata_prefill strata_hip_runtime)
+      add_test(NAME hip_prefill_h11p_products_parity COMMAND hip_prefill_h11p_products_parity)
+      add_test(NAME hip_prefill_h11p_scale_parity COMMAND hip_prefill_h11p_products_parity --wide-scale)
+      set_tests_properties(hip_prefill_h11p_products_parity hip_prefill_h11p_scale_parity
+                           PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180)
+      list(APPEND _strata_hip_tests hip_prefill_h11p_products_parity)
       add_executable(hip_prefill_moe_metadata_parity tests/hip/prefill_moe_metadata_parity.cpp)
       target_link_libraries(hip_prefill_moe_metadata_parity PRIVATE strata_prefill strata_hip_runtime)
       add_test(NAME hip_prefill_moe_metadata_parity COMMAND hip_prefill_moe_metadata_parity)

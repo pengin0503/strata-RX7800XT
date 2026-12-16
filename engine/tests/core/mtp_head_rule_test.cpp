@@ -11,6 +11,13 @@ static int failed = 0;
 int main() {
     using namespace strata::core;
     constexpr int64_t vocab = 248320, sub = 95324;
+    CHECK(mtp_vocab_span(0, vocab) == MtpVocabSpan::unavailable);
+    CHECK(mtp_vocab_span(sub * 4 - 1, vocab) == MtpVocabSpan::unavailable);
+    CHECK(mtp_vocab_span(sub * 4, vocab) == MtpVocabSpan::valid);
+    CHECK(mtp_vocab_span(vocab * 4, vocab) == MtpVocabSpan::valid);
+    CHECK(mtp_vocab_span(vocab * 4 + 4, vocab) == MtpVocabSpan::too_large);
+    CHECK(mtp_vocab_span(UINT64_MAX - 3, vocab) == MtpVocabSpan::too_large);
+    CHECK(mtp_vocab_span(4, INT64_MAX) == MtpVocabSpan::too_large);
     CHECK(mtp_logits_bytes(3, vocab, sub, true) == 1143888);
     CHECK(mtp_logits_bytes(3, vocab, sub, false) == 2979840);
     CHECK(mtp_logits_bytes(3, vocab, 0, true) == 2979840);

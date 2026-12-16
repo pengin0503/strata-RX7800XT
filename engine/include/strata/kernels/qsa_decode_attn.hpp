@@ -73,7 +73,7 @@ bool try_qsa_decode_attn_page_wave(const float* q, const QsaAttnPools& pools, co
 /// no work queued: callers keep their existing attention variant.
 bool try_mtp_attn_live_chunks(const float* q, const QsaAttnPools& pools, const int32_t* ids,
                               const int32_t* step, int64_t cap, const QsaShapes& s,
-                              float* scratch, float* attn, void* stream);
+                              float* scratch, float* attn, void* stream, int* observed = nullptr);
 
 /// Up to this many queries of different slots in one qsa_decode_attn_slots call.
 constexpr int kQsaAttnMaxSlots = 8;

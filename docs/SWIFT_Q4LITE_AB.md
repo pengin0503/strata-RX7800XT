@@ -159,6 +159,13 @@ standalone harness only checks the sampled exact-logit window; use the
 [stability harness](SWIFT_NATIVE_STABILITY.md) for separate acceptance evidence.
 
 
+See the [route inventory](research/SWIFT_ROUTE_INVENTORY.md) for the
+R27 additions and their scope: `mtp-attn-live-chunks`, `qsa-wide-masks`,
+`pf-shared-pfg`, `pf-shared-pfg-padded`, `h11p-iq3-scale-reuse`,
+`mtp-q4-packed-ids`, `gdn-gram-gate`, and `gdn-conv-bundle-norm`.
+Each is measured separately, with execution receipts rather than treating
+an environment variable as evidence of dispatch.
+
 ## One arm at a time
 
 A/B are explicit control → treatment, **not necessarily** stock → opt-in. Unrelated

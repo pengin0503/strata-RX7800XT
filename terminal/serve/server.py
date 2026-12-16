@@ -38,6 +38,7 @@ import base64
 import hashlib
 import itertools
 from array import array
+from io import BytesIO
 import json
 import math
 import os
@@ -8219,12 +8220,15 @@ def make_handler(svc: Service):
             """Decode a chunked body: at most `limit` bytes (BadBody 413 beyond it - the size is checked before a chunk
             is read, so a huge announced chunk is never allocated), BadBody 400 for a malformed one.  keep=False reads
             and drops it (the drain); `deadline` (monotonic) ends the read early."""
-            parts, total = [], 0
+            # Accumulate as bytes, not a Python object per incoming
+            # chunk followed by a second body allocation at the join.
+            body = BytesIO() if keep else None
+            total = 0
             while True:
                 if deadline is not None:
                     wait = deadline - time.monotonic()
                     if wait <= 0:
-                        return b"".join(parts)
+                        return body.getvalue() if body is not None else b""
                     self.connection.settimeout(wait)
                 line = self.rfile.readline(1025)
                 if not line.endswith(b"\n"):
@@ -8239,7 +8243,7 @@ def make_handler(svc: Service):
                     for _ in range(64):                       # the trailers, including the final blank line
                         trailer = self.rfile.readline(8193)
                         if trailer == b"\r\n":
-                            return b"".join(parts)
+                            return body.getvalue() if body is not None else b""
                         if not trailer.endswith(b"\r\n"):
                             raise BadBody(400, "malformed or incomplete chunked request trailers")
                     raise BadBody(400, "too many chunked request trailers")
@@ -8252,14 +8256,14 @@ def make_handler(svc: Service):
                     if deadline is not None:
                         wait = deadline - time.monotonic()
                         if wait <= 0:
-                            return b"".join(parts)
+                            return body.getvalue() if body is not None else b""
                         self.connection.settimeout(wait)
                     piece = self.rfile.read(min(left, 1 << 20))
                     if not piece:
                         raise BadBody(400, "the chunked request body ended early")
                     left -= len(piece)
-                    if keep:
-                        parts.append(piece)
+                    if body is not None:
+                        body.write(piece)
                 if self.rfile.read(2) != b"\r\n":
                     raise BadBody(400, "malformed chunked request body")
 
@@ -9652,13 +9656,16 @@ def make_handler(svc: Service):
             def events():
                 yield from asm.start()
                 done = None
-                quiet = time.monotonic()                     # #7132: the last time a byte went out
+                quiet = time.monotonic() if asm.emit_intermediate else None  # last byte sent (#7132)
                 for kind, x in svc.run(ids, thinking, tools, max_new, req, cancel, force):
                     if kind == "ping":
-                        quiet = time.monotonic()
-                        yield None
+                        if quiet is not None:
+                            quiet = time.monotonic()
+                            yield None
                     elif kind == "event":
                         out = asm.feed(x)
+                        if quiet is None:
+                            continue
                         if out:
                             quiet = time.monotonic()
                             yield from out
@@ -9675,6 +9682,12 @@ def make_handler(svc: Service):
                     if svc.draining:
                         raise ServerStopping("this instance is draining; retry against the next instance")
                     raise ClientGone()
+                else:
+                    # No terminal engine event is an interrupted generation,
+                    # not an empty or unfinished success response.
+                    lost = EngineDied("the engine ended the request without an answer")
+                    lost.restarts = False
+                    raise lost
             items = self._capture(events(), "responses")
             if not req.get("stream"):
                 try:
@@ -9814,7 +9827,8 @@ def make_handler(svc: Service):
                 names = {**found_names, **names}
             include = req.get("include") if isinstance(req.get("include"), list) else []
             asm = responses_api.Assembler(req, svc.model_for(req), len(ids), names,
-                                          "reasoning.encrypted_content" in include, validator is not None)
+                                          "reasoning.encrypted_content" in include, validator is not None,
+                                          emit_intermediate=bool(req.get("stream")) or self.record is not None)
             # the request is also the sampling dict, as on the chat path (temperature, top_p, top_k, seed, ...)
             return ids, thinking, tools, max_new, asm, validator, req, force
 

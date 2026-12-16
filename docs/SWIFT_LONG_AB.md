@@ -50,6 +50,36 @@ matches a separate synchronized ROCm capture against this completed suite.
 It also describes the independent scorer parity check and two-build test.
 Never mix profiler timings into this suite.
 
+### Fixed placement, same-binary Decode arms
+
+The harness can also schedule fixed-placement exact-path candidates over JA,
+code, and the two 32K continuations (2K and 8K outputs). These arms **do not
+collect 1K trace bins**: several serial MTP policies intentionally change
+behavior when legacy confidence tracing is enabled. The result reports the
+untraced full Decode wall time and explicitly marks late bins unmeasured.
+
+Use a current local in-place receipt with `--inplace-receipt` and
+`--receipt-root`, a fixed total slot count with `--expert-cache-slots`, and
+`--decode-wall-receipt`. Leave `--session3-controls` unset; that policy
+uses auto placement. Use `--mtp-expert-layout q4-k --max-context 40962`
+for T3 (two extra cells for the final verifier window), or 40963 for the
+T4 `mtp-unused-prob` or `mtp-q4-packed-ids` arms. T1 does not need extra context headroom.
+
+```bash
+args=("${common[@]}" --binary "$PWD/build-swift-gfx1101/strata"
+      --arm mtp-attn-live-chunks --mtp-expert-layout q4-k --max-context 40962
+      --inplace-receipt "$swift/actual-assets.json" --receipt-root "$swift"
+      --expert-cache-slots "$MATCHED_SWIFT_SLOTS" --decode-wall-receipt
+      --out results/swift-live-attention)
+python3 tools/bench_swift_long.py "${args[@]}" --dry-run > swift-live-plan.json
+python3 tools/bench_swift_long.py "${args[@]}" --require-plan swift-live-plan.json
+```
+
+Use the [source/route inventory](research/SWIFT_ROUTE_INVENTORY.md) for
+the list of fixed-placement and standalone-only contrasts. Wide QSA masks
+deliberately remain standalone: the 2K short controls cannot exercise the
+same 131K+ selector. No arm is a default promotion.
+
 ### Rebaseline plain vs speculative decode and fresh 8K prefill
 
 Use the same executable and artifacts for both sides. This is a controlled

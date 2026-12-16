@@ -81,6 +81,21 @@ struct KvStreamMap {
 };
 
 inline constexpr int kKvCtlInts = 16;   ///< [0] epoch [1] hand [2] misses [3] overflow; u64 at [4] misses, [6] lookups, [8] calls
+// Nonnegative epochs reserve -1 for unmarked slots. Before reusing 1,
+// clear old tags; otherwise an old epoch-1 hit can look pinned forever.
+#if defined(__HIPCC__) || defined(__CUDACC__)
+__host__ __device__
+#endif
+inline constexpr bool kv_epoch_needs_clear(int32_t prior) {
+    return uint32_t(prior) >= uint32_t(INT32_MAX);
+}
+#if defined(__HIPCC__) || defined(__CUDACC__)
+__host__ __device__
+#endif
+inline constexpr int32_t kv_epoch_successor(int32_t prior) {
+    return kv_epoch_needs_clear(prior) ? 1 : prior + 1;
+}
+
 /// Bytes of the map's arrays besides the page table (which the state already has): 5 per-slot ints + ctl.
 inline uint64_t kv_stream_map_bytes(int64_t n_slots) { return (uint64_t) n_slots * 4 * 5 + kKvCtlInts * 4; }
 

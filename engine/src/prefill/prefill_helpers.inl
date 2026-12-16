@@ -64,10 +64,10 @@ HcReq8ScratchTable& hc_req8_scratch_table() {
 }
 ColdTrace g_cold;
 bool native_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* X, float* Y, int64_t T, const std::string& name,
-                 std::string& err, int64_t ldy = 0, int64_t ldx = 0) {
+                 std::string& err, int64_t ldy = 0, int64_t ldx = 0, int64_t* pfg_ld = nullptr) {
     if (!w->native_data) { err = "prefill: " + name + " has no native GGUF blocks (run with --native)"; return false; }
     const bool ct = g_cold.begin();
-    gm.native(X, w->native_type, w->native_data, Y, T, w->ne1, w->ne0, ldy, 0.0f, ldx);
+    gm.native(X, w->native_type, w->native_data, Y, T, w->ne1, w->ne0, ldy, 0.0f, ldx, pfg_ld);
     if (ct) g_cold.end("native", name, T, w->ne1, w->ne0);
     return true;
 }
@@ -75,19 +75,34 @@ bool native_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* X, float* Y
 // scalar gate are intentionally outside the contrast.
 bool native_shared_gate_up(Gemm& gm, const core::WeightRef* gate, const core::WeightRef* up, const uint16_t* x,
                            float* gtmp, float* utmp, uint16_t* h, int64_t t, const core::LayerView& v,
-                           void* stream, std::string& err) {
+                           void* stream, std::string& err, int64_t layer, int64_t pos) {
+    int64_t control_ld = 0, gate_ld = 0, up_ld = 0;
+    auto receipt = [&](int mode, int64_t ld) {
+        std::fprintf(stderr, "strata prefill: gfx1101 shared PFG mode=%d layer=%lld pos=%lld rows=%lld stride=%lld\n",
+                     mode, (long long)layer, (long long)pos, (long long)t, (long long)ld);
+    };
 #if defined(STRATA_USE_HIP) && defined(STRATA_WMMA_GFX11)
     constexpr int q8 = (int) strata::quant::Type::Q8_0;
     constexpr uint64_t payload = 512 * 2048 / 32 * strata::quant::kBlockQ8_0;
+    const char* probe = std::getenv("STRATA_PF_KV_AB_PROBE");
+    const bool observe = probe && std::strcmp(probe, "1") == 0;
     if (gate->native_type == q8 && up->native_type == q8 && gate->native_bytes == payload &&
         up->native_bytes == payload && gate->ne0 == up->ne0 && gate->ne1 == up->ne1 &&
-        gm.native_shared_pfg(x, gate->native_data, up->native_data, h, t, gate->ne1, gate->ne0)) return true;
+        gm.native_shared_pfg(x, gate->native_data, up->native_data, h, t, gate->ne1, gate->ne0,
+                             observe ? &control_ld : nullptr)) {
+        if (observe && control_ld > 0) receipt(1, control_ld);
+        return true;
+    }
 #endif
-    if (!native_proj(gm, gate, x, gtmp, t, v.name("ffn_gate_shexp.weight"), err)) return false;
-    if (!native_proj(gm, up, x, utmp, t, v.name("ffn_up_shexp.weight"), err)) return false;
+    if (!native_proj(gm, gate, x, gtmp, t, v.name("ffn_gate_shexp.weight"), err, 0, 0,
+                     control_ld ? &gate_ld : nullptr)) return false;
+    if (!native_proj(gm, up, x, utmp, t, v.name("ffn_up_shexp.weight"), err, 0, 0,
+                     control_ld ? &up_ld : nullptr)) return false;
     swiglu_pair(gtmp, utmp, h, t, stream);
+    if (control_ld && control_ld == gate_ld && control_ld == up_ld) receipt(0, control_ld);
     return true;
 }
+
 bool bf16_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* X, float* Y, int64_t T, const std::string& name,
                std::string& err, int64_t ldy = 0, const uint16_t* X_lo = nullptr, int64_t ldx = 0,
                void* stream = nullptr, bool x_f16 = false) {
@@ -367,7 +382,8 @@ bool run_gdn_mixer(ImplT& m, const core::ModelGeometry& g, const core::LayerView
     const GdnGateWork work{m.ab, (const float*) wdt->data, (const float*) wsa->data, m.gate, m.beta};
     const GdnGateWork* job = nullptr;
 #if defined(STRATA_USE_HIP) && defined(__linux__)
-    if (!kva_state_only && T >= 2048 && std::getenv("STRATA_PF_GDN_CONV_BUNDLE")) job = &work;
+    if (!kva_state_only && T >= 2048 && (std::getenv("STRATA_PF_GDN_CONV_BUNDLE") ||
+                                                std::getenv("STRATA_PF_GDN_GRAM_GATE"))) job = &work;
 #endif
     auto gates = [&] { gdn_gates(work.ab, work.dt, work.ssm_a, work.gate, work.beta, T, cs); };
     if (!job) gates();
@@ -381,7 +397,7 @@ bool run_gdn_mixer(ImplT& m, const core::ModelGeometry& g, const core::LayerView
                                               (const float*) wnm->data, EPS, EPS, m.y, m.y_h, T, cs, ld_y, &gram, &decay, &rms, &conv_norm, &v_half, &scan, job);
     if (job && !fused_gdn) gates();
     if (fused_gdn && (gram != GdnOnceRoute::other || decay != GdnOnceRoute::other || conv_norm != GdnOnceRoute::other || v_half != GdnOnceRoute::other ||
-                      scan.factors != GdnOnceRoute::other || scan.bundle != GdnOnceRoute::other || scan.direct_out != GdnOnceRoute::other || scan.causal_p != GdnOnceRoute::other)) {
+                      scan.gram_gate != GdnOnceRoute::other || scan.factors != GdnOnceRoute::other || scan.bundle != GdnOnceRoute::other || scan.direct_out != GdnOnceRoute::other || scan.causal_p != GdnOnceRoute::other)) {
         const char* probe = std::getenv("STRATA_PF_KV_AB_PROBE");
         if (probe && std::strcmp(probe, "1") == 0) {
             auto receipt = [&](const char* stage, GdnOnceRoute mode) {
@@ -392,6 +408,7 @@ bool run_gdn_mixer(ImplT& m, const core::ModelGeometry& g, const core::LayerView
             };
             receipt("conv bundle", scan.bundle);
             receipt("Gram", gram);
+            receipt("Gram gate", scan.gram_gate);
             receipt("factors", scan.factors);
             receipt("decay", decay);
             receipt("RMS", rms);
@@ -527,7 +544,7 @@ inline void report_qsa_score_slab(const QsaScoreSlab& slab, int64_t tiles, int64
 // then allow the next union to evict it. No full-prefix image or DMA.
 template <typename ImplT>
 bool run_qsa_paged_attn(ImplT& m, const core::QsaState& st, const strata::kernels::QsaShapes& s,
-                        int64_t T, int64_t ld, bool old_attn, bool fuse_gate, bool allow_pattn,
+                        int64_t T, int64_t p0, int64_t ld, bool old_attn, bool fuse_gate, bool allow_pattn,
                         cudaStream_t cs, std::string& err, strata::prefill::PrefillQsaStepView view) {
     using namespace strata::kernels;
     if (!paged_kv_state(st, s) || m.attn_batch <= 0) {
@@ -542,9 +559,16 @@ bool run_qsa_paged_attn(ImplT& m, const core::QsaState& st, const strata::kernel
     // group. The MALL override, however, chooses a kernel from the batch
     // working set. Preserve the old boundaries if that override is enabled.
     const bool causal_groups = m.kv_strict_pages && !universal_kv_mall_hint_enabled();
+    // Both prefill walks generate these immutable per-subchunk steps
+    // with qsa_step_fill. Preserve the generic path if the indexer's
+    // width does not correspond to this score-slab cap.
+    const bool contiguous = p0 >= 0 && T > 0 && T <= INT32_MAX && p0 <= INT32_MAX - T &&
+                            s.idx_top_k == m.cap - s.idx_block + 1;
     for (int64_t at = 0; at < T;) {
-        const PagedKvSpan span = paged_kv_span(view.host + at * kStepCount, T - at,
-                                              st.n_slots, m.cap, s.page_size, causal_groups);
+        const PagedKvSpan span = contiguous ? paged_kv_contiguous_span(p0 + at, T - at, st.n_slots, m.cap,
+                                                                    s.page_size, causal_groups)
+                                            : paged_kv_span(view.host + at * kStepCount, T - at, st.n_slots, m.cap,
+                                                            s.page_size, causal_groups);
         if (span.rows <= 0) {
             err = "prefill: cannot cover the requested QSA pages in the resident KV pool";
             return false;

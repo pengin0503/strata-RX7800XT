@@ -65,8 +65,10 @@ int main(int argc, char** argv) {
     cudaDeviceProp props{};
     ck(cudaGetDevice(&dev), "device"); ck(cudaGetDeviceProperties(&props, dev), "props");
 #if defined(__linux__)
-    const bool check_factors = std::getenv("GDN_BENCH_FACTORS_CHECK") != nullptr;
-    const bool check_bundle = std::getenv("GDN_BENCH_CONV_BUNDLE_CHECK") != nullptr;
+    const bool check_gram_gate = std::getenv("GDN_BENCH_GRAM_GATE_CHECK") != nullptr;
+    const bool check_factors = check_gram_gate || std::getenv("GDN_BENCH_FACTORS_CHECK") != nullptr;
+    const bool check_bundle_norm = std::getenv("GDN_BENCH_CONV_BUNDLE_NORM_CHECK") != nullptr;
+    const bool check_bundle = check_bundle_norm || std::getenv("GDN_BENCH_CONV_BUNDLE_CHECK") != nullptr;
     const bool check_causal_p = std::getenv("GDN_BENCH_CAUSAL_P_CHECK") != nullptr;
     const bool check_direct_out = std::getenv("GDN_BENCH_DIRECT_OUT_CHECK") != nullptr;
     const bool check_vhalf = std::getenv("GDN_BENCH_V_HALF_CHECK") != nullptr;
@@ -96,6 +98,14 @@ int main(int argc, char** argv) {
     for (auto& x : gamma) x = 0.5f + r.u(r.g);
     for (auto& x : state0) x = 0.05f * r.n(r.g);
 #if defined(__linux__)
+    if (check_gram_gate) {
+        for (int j = 0; j < 3; ++j) {
+            dt[j] = 0.0f;
+            const float z = j == 0 ? std::nextafter(20.0f, 0.0f) :
+                            j == 1 ? 20.0f : std::nextafter(20.0f, 21.0f);
+            for (int64_t t = 0; t < Tmax; ++t) ab[t * 2 * HV + j] = z;
+        }
+    }
     if (check_bundle) {
         // Opposite contraction orders give 0 versus -2^-12 before
         // SiLU. Check both the last and penultimate cell of the strip.
@@ -126,7 +136,7 @@ int main(int argc, char** argv) {
     };
 #if defined(__linux__)
     if (std::getenv("GDN_BENCH_GRAM_CHECK") || check_decay || check_rms || check_conv || check_vhalf || check_direct_out || check_causal_p || check_bundle || check_factors) {
-        const char* trial = check_factors ? "factors" : check_bundle ? "conv bundle" : check_causal_p ? "causal P" : check_direct_out ? "direct out" : check_vhalf ? "V half" : check_conv ? "conv norm" : check_rms ? "RMS" : check_decay ? "decay" : "Gram";
+        const char* trial = check_gram_gate ? "Gram gate" : check_factors ? "factors" : check_bundle_norm ? "conv bundle+norm" : check_bundle ? "conv bundle" : check_causal_p ? "causal P" : check_direct_out ? "direct out" : check_vhalf ? "V half" : check_conv ? "conv norm" : check_rms ? "RMS" : check_decay ? "decay" : "Gram";
         using namespace strata::prefill;
         if (setenv("STRATA_GDN_CHUNKED", "1", 1) || setenv("STRATA_GDN_FUSE_GFX11", "1", 1) ||
             setenv("STRATA_GDN_FUSE", "1", 1) || setenv("STRATA_GDN_CHUNKED_MIN", "2048", 1) ||
@@ -138,10 +148,11 @@ int main(int argc, char** argv) {
             const size_t tp_bytes = size_t((T + 15) / 16) * HV * 512 * sizeof(uint16_t);
             const size_t cells = size_t(T) * ld + 8;
             const GdnGateWork job{dab, ddt, dssm, dgate, dbeta};
-            if (!check_bundle) gdn_gates(dab, ddt, dssm, dgate, dbeta, T, nullptr);
+            if (!check_bundle && !check_gram_gate) gdn_gates(dab, ddt, dssm, dgate, dbeta, T, nullptr);
             auto run = [&](bool once) {
                 const bool use_gram = check_factors || check_causal_p || (!check_bundle && !check_direct_out && !check_vhalf && !check_conv && !check_rms && !check_decay && once);
                 const bool use_decay = check_factors || check_rms || (check_decay && once);
+                const bool use_norm = check_bundle_norm || (check_conv && once);
                 if (check_bundle) {
                     ck(cudaMemset(dgate + T * HV, 0x59, 64 * HV * 4), "guard gates");
                     ck(cudaMemset(dbeta + T * HV, 0x59, 64 * HV * 4), "guard beta");
@@ -150,11 +161,17 @@ int main(int argc, char** argv) {
                     ck(cudaMemset(dgate, once ? 0xaa : 0x55, size_t(T) * HV * 4), "poison gates");
                     ck(cudaMemset(dbeta, once ? 0xaa : 0x55, size_t(T) * HV * 4), "poison beta");
                 }
-                if (setenv("STRATA_PF_GDN_FACTORS_ONCE", check_factors ? (once ? "1" : "0") : "", 1) ||
+                if (check_gram_gate) {
+                    ck(cudaMemset(dgate, 0x37, size_t(T) * HV * sizeof(float)), "poison gate");
+                    ck(cudaMemset(dbeta, 0x37, size_t(T) * HV * sizeof(float)), "poison beta");
+                    if (setenv("STRATA_PF_GDN_CONV_BUNDLE", "", 1)) return false;
+                }
+                if (setenv("STRATA_PF_GDN_GRAM_GATE", check_gram_gate ? (once ? "1" : "0") : "", 1) ||
+                    setenv("STRATA_PF_GDN_FACTORS_ONCE", check_factors ? (check_gram_gate || once ? "1" : "0") : "", 1) ||
                     setenv("STRATA_PF_GDN_GRAM_ONCE", use_gram ? "1" : "0", 1) ||
                     setenv("STRATA_PF_GDN_DECAY_ONCE", use_decay ? "1" : "0", 1) ||
                     setenv("STRATA_PF_GDN_RMS_SHARE", check_rms && once ? "1" : "0", 1) ||
-                    setenv("STRATA_PF_GDN_CONV_NORM_ONCE", check_conv && once ? "1" : "0", 1) ||
+                    setenv("STRATA_PF_GDN_CONV_NORM_ONCE", use_norm ? "1" : "0", 1) ||
                     setenv("STRATA_PF_GDN_V_HALF", check_vhalf && once ? "1" : "0", 1) ||
                     setenv("STRATA_PF_GDN_DIRECT_OUT", check_direct_out && once ? "1" : "0", 1) ||
                     setenv("STRATA_PF_GDN_CAUSAL_P", check_causal_p && once ? "1" : "0", 1)) return false;
@@ -166,15 +183,17 @@ int main(int argc, char** argv) {
                 GdnScanRoute scan{};
                 return gdn_conv_recurrence_fused(dhist, dqkv, dcw, dh, dstate, dgate, dbeta, dz, dgamma,
                                                 1e-6f, 1e-6f, dy, dy16, T, nullptr, ld, &gram, &decay, &rms, &norm, &vhalf, &scan,
-                                                check_bundle ? &job : nullptr) &&
+                                                check_bundle || check_gram_gate ? &job : nullptr) &&
+                       scan.gram_gate == (!check_gram_gate ? GdnOnceRoute::other :
+                                          once ? GdnOnceRoute::once : GdnOnceRoute::control) &&
                        scan.factors == (!check_factors ? GdnOnceRoute::other :
-                                        once ? GdnOnceRoute::once : GdnOnceRoute::control) &&
+                                        check_gram_gate || once ? GdnOnceRoute::once : GdnOnceRoute::control) &&
                        scan.bundle == (!check_bundle ? GdnOnceRoute::other :
                                        once ? GdnOnceRoute::once : GdnOnceRoute::control) &&
                        gram == (use_gram ? GdnOnceRoute::once : GdnOnceRoute::control) &&
                        decay == (use_decay ? GdnOnceRoute::once : GdnOnceRoute::control) &&
                        rms == (!use_decay ? GdnOnceRoute::other : check_rms && once ? GdnOnceRoute::once : GdnOnceRoute::control) &&
-                       norm == (check_conv && once ? GdnOnceRoute::once : GdnOnceRoute::control) &&
+                       norm == (use_norm ? GdnOnceRoute::once : GdnOnceRoute::control) &&
                        vhalf == (use_decay ? GdnOnceRoute::other : check_vhalf && once ? GdnOnceRoute::once : GdnOnceRoute::control) &&
                        scan.direct_out == (use_decay || (check_vhalf && once) ? GdnOnceRoute::other :
                                           check_direct_out && once ? GdnOnceRoute::once : GdnOnceRoute::control) &&
@@ -182,13 +201,18 @@ int main(int argc, char** argv) {
                                          check_causal_p && once ? GdnOnceRoute::once : GdnOnceRoute::control);
             };
             if (!run(false)) return 2;
-            const auto tp = down(reinterpret_cast<const uint8_t*>(dy), tp_bytes);
+            auto tp = down(reinterpret_cast<const uint8_t*>(dy), tp_bytes);
             const auto out = down(dy16, cells);
             const auto gates = check_bundle ? down(dgate, size_t(T) * HV) : std::vector<float>{};
             const auto beta = check_bundle ? down(dbeta, size_t(T) * HV) : std::vector<float>{};
             const auto h16 = (check_bundle || check_conv) ? down(reinterpret_cast<const uint16_t*>(dh), size_t(T) * C) : std::vector<uint16_t>{};
             const auto state = down(dstate, S * ROW), hist = down(dhist, C * 3);
             if (!run(true)) return 2;
+            if (check_gram_gate) {
+                for (auto* p : {dgate, dbeta})
+                    for (auto b : down(reinterpret_cast<const uint8_t*>(p), size_t(T) * HV * sizeof(float)))
+                        if (b != 0x37) return 1;
+            }
             if (check_bundle) {
                 for (auto* ptr : {dgate, dbeta})
                     for (auto b : down(reinterpret_cast<const uint8_t*>(ptr + T * HV), 64 * HV * 4))
@@ -211,6 +235,14 @@ int main(int argc, char** argv) {
                         const size_t off = tile + (256 + row * 16 + c) * 2;
                         const size_t word = (off - tile) / 4;
                         if (!factors[word] && (got_tp[off] != 0xaa || got_tp[off + 1] != 0xaa)) return 1;
+                        if (check_gram_gate) {
+                            // Both sides already use the packed factors.
+                            // Verify them directly before normalizing P;
+                            // remaining padded cells keep distinct poison.
+                            if (factors[word] && (tp[off] != got_tp[off] || tp[off + 1] != got_tp[off + 1])) return 1;
+                            if (!factors[word] && (tp[off] != 0x55 || tp[off + 1] != 0x55)) return 1;
+                            tp[off] = tp[off + 1] = 0;
+                        }
                         got_tp[off] = got_tp[off + 1] = 0;
                     }
                 }

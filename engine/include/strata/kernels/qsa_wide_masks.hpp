@@ -11,6 +11,12 @@
 
 namespace strata::kernels {
 
+// Separate decode-only 0/1 trial: the existing legacy switch also
+// controls prefill and therefore cannot isolate a decode A/B.
+inline constexpr int qsa_verify_masks_mode(const char* flag) {
+    return flag && (flag[0] == '0' || flag[0] == '1') && !flag[1] ? flag[0] - '0' : -1;
+}
+
 struct QsaWideMasks {
     static constexpr int kLanes = 32;
     static constexpr int kMaxBlocks = 1 << 18; // four cells per block, up to 1M live cells

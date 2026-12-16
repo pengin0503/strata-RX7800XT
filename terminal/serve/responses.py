@@ -688,8 +688,9 @@ class Assembler:
     answer is the `response` of the last event, so both modes are the same items."""
 
     def __init__(self, req: dict, model: str, prompt_tokens: int, names: dict, encrypted: bool,
-                 json_mode: bool = False):
+                 json_mode: bool = False, *, emit_intermediate: bool = True):
         self.names, self.encrypted, self.json_mode = names, encrypted, json_mode
+        self.emit_intermediate = emit_intermediate
         self.prompt_tokens = prompt_tokens
         self.seq = 0
         self.item = None                             # the open output item
@@ -730,6 +731,8 @@ class Assembler:
         return copy.deepcopy(self.response)
 
     def start(self) -> list[dict]:
+        if not self.emit_intermediate:
+            return []
         return [self.event("response.created", response=self.snapshot()),
                 self.event("response.in_progress", response=self.snapshot())]
 
@@ -740,12 +743,15 @@ class Assembler:
     def _open(self, item) -> list[dict]:
         self.response["output"].append(item)
         self.item = item
-        out = [self.event("response.output_item.added", output_index=self.index, item=copy.deepcopy(item))]
+        out = []
+        if self.emit_intermediate:
+            out.append(self.event("response.output_item.added", output_index=self.index, item=copy.deepcopy(item)))
         if item["type"] == "message":
             part = {"type": "output_text", "text": "", "annotations": [], "logprobs": []}
             item["content"].append(part)
-            out.append(self.event("response.content_part.added", item_id=item["id"], output_index=self.index,
-                                  content_index=0, part=copy.deepcopy(part)))
+            if self.emit_intermediate:
+                out.append(self.event("response.content_part.added", item_id=item["id"], output_index=self.index,
+                                      content_index=0, part=copy.deepcopy(part)))
         return out
 
     @property
@@ -758,9 +764,15 @@ class Assembler:
         item, self.item = self.item, None
         if item is None:
             return []
+        item["status"] = status or ("incomplete" if item["type"] in CALL_ITEMS else "completed")
+        if item["type"] == "reasoning" and self.encrypted:
+            content = item.get("content") or []
+            item["encrypted_content"] = ENCRYPTED_PREFIX + base64.b64encode(
+                json.dumps({"text": content[0]["text"] if content else ""}, ensure_ascii=False).encode("utf-8")).decode("ascii")
+        if not self.emit_intermediate:
+            return []
         output = self.response["output"]
         at, out = (len(output) - 1 if output and output[-1] is item else output.index(item)), []
-        item["status"] = status or ("incomplete" if item["type"] in CALL_ITEMS else "completed")
         if item["type"] == "message":
             content = item.get("content") or []
             if content:
@@ -774,9 +786,6 @@ class Assembler:
             text = content[0]["text"] if content else ""
             out.append(self.event("response.reasoning_text.done", item_id=item["id"], output_index=at,
                                   content_index=0, text=text))
-            if self.encrypted:
-                item["encrypted_content"] = ENCRYPTED_PREFIX + base64.b64encode(
-                    json.dumps({"text": text}, ensure_ascii=False).encode("utf-8")).decode("ascii")
         elif item["type"] == "function_call":
             out.append(self.event("response.function_call_arguments.done", item_id=item["id"], output_index=at,
                                   name=item["name"], arguments=item["arguments"]))
@@ -802,8 +811,9 @@ class Assembler:
                 out += self._open({"id": new_id("rs"), "type": "reasoning", "status": "in_progress", "summary": [],
                                    "content": [{"type": "reasoning_text", "text": ""}]})
             self._append(ev.text)
-            out.append(self.event("response.reasoning_text.delta", item_id=self.item["id"], output_index=self.index,
-                                  content_index=0, delta=ev.text))
+            if self.emit_intermediate:
+                out.append(self.event("response.reasoning_text.delta", item_id=self.item["id"], output_index=self.index,
+                                      content_index=0, delta=ev.text))
         elif kind == "content":
             if not ev.text:
                 return out
@@ -816,8 +826,9 @@ class Assembler:
                 out += self._open({"id": new_id("msg"), "type": "message", "status": "in_progress",
                                    "role": "assistant", "content": []})
             self._append(ev.text)
-            out.append(self.event("response.output_text.delta", item_id=self.item["id"], output_index=self.index,
-                                  content_index=0, delta=ev.text, logprobs=[]))
+            if self.emit_intermediate:
+                out.append(self.event("response.output_text.delta", item_id=self.item["id"], output_index=self.index,
+                                      content_index=0, delta=ev.text, logprobs=[]))
         elif kind == "tool_start":
             out += self.close()
             out += self._call_started()
@@ -829,8 +840,9 @@ class Assembler:
             delta = ev.text or ""
             if item["type"] == "function_call":         # a custom tool's input is sent whole, at its end
                 self._append(delta)
-                out.append(self.event("response.function_call_arguments.delta", item_id=item["id"],
-                                      output_index=self.index, delta=delta))
+                if self.emit_intermediate:
+                    out.append(self.event("response.function_call_arguments.delta", item_id=item["id"],
+                                          output_index=self.index, delta=delta))
         elif kind == "tool_call":
             if ev.call is None:
                 return out
@@ -842,13 +854,15 @@ class Assembler:
                 item = self.item
                 if item["type"] == "function_call":
                     item["arguments"] = json.dumps(ev.call.arguments, ensure_ascii=False)
-                    out.append(self.event("response.function_call_arguments.delta", item_id=item["id"],
-                                          output_index=self.index, delta=item["arguments"]))
+                    if self.emit_intermediate:
+                        out.append(self.event("response.function_call_arguments.delta", item_id=item["id"],
+                                              output_index=self.index, delta=item["arguments"]))
             if item["type"] == "custom_tool_call":
                 value = ev.call.arguments.get("input") if isinstance(ev.call.arguments, dict) else None
                 item["input"] = value if isinstance(value, str) else json.dumps(ev.call.arguments, ensure_ascii=False)
-                out.append(self.event("response.custom_tool_call_input.delta", item_id=item["id"],
-                                      output_index=self.index, delta=item["input"]))
+                if self.emit_intermediate:
+                    out.append(self.event("response.custom_tool_call_input.delta", item_id=item["id"],
+                                          output_index=self.index, delta=item["input"]))
             elif item["type"] == "tool_search_call":    # the client reads an object, sent whole: no argument deltas
                 item["arguments"] = ev.call.arguments if isinstance(ev.call.arguments, dict) else {}
             out += self.close("completed")
@@ -861,8 +875,9 @@ class Assembler:
         out = self._open({"id": new_id("msg"), "type": "message", "status": "in_progress", "role": "assistant",
                           "content": []})
         self.item["content"][0]["text"] = text
-        out.append(self.event("response.output_text.delta", item_id=self.item["id"], output_index=self.index,
-                              content_index=0, delta=text, logprobs=[]))
+        if self.emit_intermediate:
+            out.append(self.event("response.output_text.delta", item_id=self.item["id"], output_index=self.index,
+                                  content_index=0, delta=text, logprobs=[]))
         return out + self.close(status)
 
     def _call_started(self) -> list[dict]:

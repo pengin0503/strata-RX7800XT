@@ -171,41 +171,52 @@ __device__ __forceinline__ void packed_arg_combine(float& bv, int32_t& bi, float
     }
 }
 
-template <int kMaxOff = 16>
+template<bool NeedProb>
+__device__ __forceinline__ void packed_arg_selected(float& bv, int32_t& bi, float& bs,
+                                                   float ov, int32_t oi, float os, int32_t none) {
+    if constexpr (NeedProb) {
+        packed_arg_combine(bv, bi, bs, ov, oi, os, none);
+    } else if (better_id(bv, bi, ov, oi, none)) {
+        bv = ov;
+        bi = oi;
+    }
+}
+
+template <int kMaxOff = 16, bool NeedProb = true>
 __device__ __forceinline__ void packed_arg_warp_reduce(float& bv, int32_t& bi, float& bs, int32_t none) {
     if constexpr (kMaxOff >= 16) {
-        packed_arg_combine(bv, bi, bs,
+        packed_arg_selected<NeedProb>(bv, bi, bs,
                            mmvq_shfl_xor_f32<16>(bv),
                            static_cast<int32_t>(mmvq_shfl_xor_u32<16>(static_cast<unsigned int>(bi))),
                            mmvq_shfl_xor_f32<16>(bs), none);
     }
     if constexpr (kMaxOff >= 8) {
-        packed_arg_combine(bv, bi, bs,
+        packed_arg_selected<NeedProb>(bv, bi, bs,
                            mmvq_shfl_xor_f32<8>(bv),
                            static_cast<int32_t>(mmvq_shfl_xor_u32<8>(static_cast<unsigned int>(bi))),
                            mmvq_shfl_xor_f32<8>(bs), none);
     }
     if constexpr (kMaxOff >= 4) {
-        packed_arg_combine(bv, bi, bs,
+        packed_arg_selected<NeedProb>(bv, bi, bs,
                            mmvq_shfl_xor_f32<4>(bv),
                            static_cast<int32_t>(mmvq_shfl_xor_u32<4>(static_cast<unsigned int>(bi))),
                            mmvq_shfl_xor_f32<4>(bs), none);
     }
     if constexpr (kMaxOff >= 2) {
-        packed_arg_combine(bv, bi, bs,
+        packed_arg_selected<NeedProb>(bv, bi, bs,
                            mmvq_shfl_xor_f32<2>(bv),
                            static_cast<int32_t>(mmvq_shfl_xor_u32<2>(static_cast<unsigned int>(bi))),
                            mmvq_shfl_xor_f32<2>(bs), none);
     }
     if constexpr (kMaxOff >= 1) {
-        packed_arg_combine(bv, bi, bs,
+        packed_arg_selected<NeedProb>(bv, bi, bs,
                            mmvq_shfl_xor_f32<1>(bv),
                            static_cast<int32_t>(mmvq_shfl_xor_u32<1>(static_cast<unsigned int>(bi))),
                            mmvq_shfl_xor_f32<1>(bs), none);
     }
 }
 
-template <bool NT>
+template <bool NT, bool NeedProb>
 __launch_bounds__(256, 2)
 __global__ void native_q4_0_packed_mtp_argmax_pass1_kernel(const uint8_t* __restrict__ packed,
                                                            const Q81Block* __restrict__ x,
@@ -236,7 +247,12 @@ __global__ void native_q4_0_packed_mtp_argmax_pass1_kernel(const uint8_t* __rest
     for (int row = b_idx * kWarps + warp; row < rows; row += stride) {
         const float val = dot_packed_row<NT>(packed + std::size_t(row) * row_bytes, lane, b, u0, u1, u4, u5, ds);
         if (lane == 0) {
-            if (val > bv) {
+            if constexpr (!NeedProb) {
+                if (better_id(bv, bi, val, row, rows)) {
+                    bv = val;
+                    bi = row;
+                }
+            } else if (val > bv) {
                 bs = (bi < rows) ? (bs * __expf(bv - val) + 1.0f) : 1.0f;
                 bv = val;
                 bi = row;
@@ -258,23 +274,25 @@ __global__ void native_q4_0_packed_mtp_argmax_pass1_kernel(const uint8_t* __rest
     if (lane == 0) {
         sm[warp] = bv;
         si[warp] = bi;
-        ss[warp] = bs;
+        if constexpr (NeedProb) ss[warp] = bs;
     }
     __syncthreads();
 
     if (warp == 0) {
         float wv = (lane < kWarps) ? sm[lane] : __int_as_float(0xff800000);
         int32_t wi = (lane < kWarps) ? si[lane] : rows;
-        float ws = (lane < kWarps) ? ss[lane] : 0.0f;
-        packed_arg_warp_reduce<4>(wv, wi, ws, rows);
+        float ws = 0.0f;
+        if constexpr (NeedProb) ws = (lane < kWarps) ? ss[lane] : 0.0f;
+        packed_arg_warp_reduce<4, NeedProb>(wv, wi, ws, rows);
         if (lane == 0) {
             scratch[col].max_val[b_idx] = wv;
             scratch[col].max_idx[b_idx] = wi;
-            scratch[col].sum_exp[b_idx] = ws;
+            if constexpr (NeedProb) scratch[col].sum_exp[b_idx] = ws;
         }
     }
 }
 
+template<bool NeedProb>
 __launch_bounds__(32)
 __global__ void native_q4_0_packed_mtp_argmax_pass2_kernel(const PackedArgRow* __restrict__ scratch,
                                                            int nb, int rows,
@@ -289,13 +307,13 @@ __global__ void native_q4_0_packed_mtp_argmax_pass2_kernel(const PackedArgRow* _
     int32_t bi = rows;
     float bs = 0.0f;
     for (int i = lane; i < nb; i += 32) {
-        packed_arg_combine(bv, bi, bs, r.max_val[i], r.max_idx[i], r.sum_exp[i], rows);
+        packed_arg_selected<NeedProb>(bv, bi, bs, r.max_val[i], r.max_idx[i], NeedProb ? r.sum_exp[i] : 0.0f, rows);
     }
-    packed_arg_warp_reduce<16>(bv, bi, bs, rows);
+    packed_arg_warp_reduce<16, NeedProb>(bv, bi, bs, rows);
     if (lane == 0) {
         const int32_t idx = (bi >= 0 && bi < rows) ? bi : 0;
         out_ids[col] = (dvocab != nullptr) ? dvocab[idx] : idx;
-        if (out_probs != nullptr) {
+        if (NeedProb && out_probs != nullptr) {
             const float p = (bi < rows && bs > 0.0f && isfinite(bs)) ? (1.0f / bs) : 0.0f;
             out_probs[col] = isfinite(p) ? p : 0.0f;
         }
@@ -401,7 +419,7 @@ void project_argmax_prob(const uint8_t* packed, const void* xq, int rows, int co
                          const int32_t* dvocab, void* scratch, int32_t* out_ids,
                          float* out_probs, void* stream) {
     validate_shape(width, cols, 32);
-    if (rows <= 0 || cols > 65535) throw std::invalid_argument("invalid packed MTP head shape");
+    if (rows <= 0 || rows > INT32_MAX - ordered_chains || cols > 65535) throw std::invalid_argument("invalid packed MTP head shape");
     if (!packed || reinterpret_cast<std::uintptr_t>(packed) % 16)
         throw std::invalid_argument("packed MTP weights must be 16-byte aligned");
     validate_pointer(xq);
@@ -414,14 +432,18 @@ void project_argmax_prob(const uint8_t* packed, const void* xq, int rows, int co
     const auto* xq_ptr = static_cast<const Q81Block*>(xq);
     auto* sc_ptr = static_cast<PackedArgRow*>(scratch);
     const dim3 grid{static_cast<unsigned>(nb), static_cast<unsigned>(cols)};
-    if (use_nt) {
-        native_q4_0_packed_mtp_argmax_pass1_kernel<true><<<grid, dim3(32, 8), 0, cs>>>(packed, xq_ptr, rows, sc_ptr);
-    } else {
-        native_q4_0_packed_mtp_argmax_pass1_kernel<false><<<grid, dim3(32, 8), 0, cs>>>(packed, xq_ptr, rows, sc_ptr);
-    }
-    launch_check();
-    native_q4_0_packed_mtp_argmax_pass2_kernel<<<unsigned(cols), 32, 0, cs>>>(sc_ptr, nb, rows, dvocab, out_ids, out_probs);
-    launch_check();
+    auto launch = [&]<bool NeedProb>() {
+        if (use_nt) {
+            native_q4_0_packed_mtp_argmax_pass1_kernel<true, NeedProb><<<grid, dim3(32, 8), 0, cs>>>(packed, xq_ptr, rows, sc_ptr);
+        } else {
+            native_q4_0_packed_mtp_argmax_pass1_kernel<false, NeedProb><<<grid, dim3(32, 8), 0, cs>>>(packed, xq_ptr, rows, sc_ptr);
+        }
+        launch_check();
+        native_q4_0_packed_mtp_argmax_pass2_kernel<NeedProb><<<unsigned(cols), 32, 0, cs>>>(sc_ptr, nb, rows, dvocab, out_ids, out_probs);
+        launch_check();
+    };
+    if (out_probs) launch.template operator()<true>();
+    else launch.template operator()<false>();
 }
 
 void project_ordered_argmax_prob(const uint8_t* packed, const void* xq, int rows,

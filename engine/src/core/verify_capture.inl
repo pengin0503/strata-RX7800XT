@@ -64,8 +64,13 @@ bool Verifier::capture(int T, std::string& err) {
     const char* page_flag = std::getenv("STRATA_VERIFY_QSA_PAGE_WAVE");
     const bool observe_page = page_flag && (page_flag[0] == '0' || page_flag[0] == '1') && !page_flag[1] &&
         env_opt_bool("STRATA_AB_DECODE_PROBE") == 1;
+    uint8_t wide_masks = 0;
+    const bool observe_masks = strata::kernels::qsa_verify_masks_mode(std::getenv("STRATA_VERIFY_QSA_WIDE_MASKS")) >= 0 &&
+        env_opt_bool("STRATA_AB_DECODE_PROBE") == 1;
     const bool ok = record_window(T, cs_, bitplane, rerr, &hc_folded, &hc_input,
-                                  observe_wide ? &wide : nullptr, observe_page ? &page_wave : nullptr);
+                                  observe_wide ? &wide : nullptr, observe_page ? &page_wave : nullptr,
+                                  observe_masks ? &wide_masks : nullptr);
+    if (observe_masks && !wide_masks) wide_masks = kQsaWideMasksProbeFallback;
     if (observe_wide && wide == strata::kernels::q6_head_reduce::WideRoute::other)
         wide = strata::kernels::q6_head_reduce::WideRoute::probe_fallback;
     if (observe_page && !page_wave)
@@ -207,7 +212,7 @@ bool Verifier::capture(int T, std::string& err) {
     const bool made = instantiate_evicting(exec_t, graph, {}, "verify: instantiate: ", err, T, iflags);
     cudaGraphDestroy(graph);
     if (!made) return false;
-    replay_heads_.remember(exec_t, bitplane, hc_folded, hc_input, wide, page_wave);
+    replay_heads_.remember(exec_t, bitplane, hc_folded, hc_input, wide, page_wave, wide_masks);
     const cudaError_t ue = cudaGraphUpload(exec_t, cs_);
     const cudaError_t us = cudaStreamSynchronize(cs_);
     std::fprintf(stderr, "strata verify: captured the %d-token window (upload %s, sync %s) in %.1f ms\n", T,

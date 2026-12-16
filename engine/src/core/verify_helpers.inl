@@ -156,6 +156,8 @@ inline bool select_long_on() {
     // Reuse the length-keyed graph slot for the exact gfx1101 wide emit.
     // No change to scores or allocation of CUDA's multi-CTA scratch.
     static const bool on = [] {
+        const int mode = strata::kernels::qsa_verify_masks_mode(std::getenv("STRATA_VERIFY_QSA_WIDE_MASKS"));
+        if (mode >= 0) return mode == 1 || env_opt_bool("STRATA_AB_DECODE_PROBE") == 1;
         const char* v = std::getenv("STRATA_QSA_WIDE_MASKS");
         return v && std::strcmp(v, "1") == 0;
     }();

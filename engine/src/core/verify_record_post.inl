@@ -582,8 +582,11 @@
     stamp(g.n_layers, 1, 0);
     if (tap_on_ && !batch_rec_ && tap_file_ != nullptr && !tap_split_ && tap_dev_ != nullptr && m_tap_ != nullptr)
         copy_from_mapped(m_tap_, tap_dev_, (int64_t) T * (int64_t) tap_layers_.size() * N, cs);
-    if (page_wave && lb_ == 0 && le_ == g.n_layers && nQall == 10 && g.n_layers == 40 && ss.alesha_loop == nullptr)
-        *page_wave = page_coverage.complete(nQall * T, sel_dense_);
+    if ((page_wave || wide_masks) && lb_ == 0 && le_ == g.n_layers && nQall == 10 &&
+        g.n_layers == 40 && ss.alesha_loop == nullptr) {
+        if (page_wave) *page_wave = page_coverage.complete(nQall * T, sel_dense_);
+        if (wide_masks) *wide_masks = masks_coverage.complete(nQall * T, false);
+    }
     if (hc_folded) *hc_folded = request_fold && fold_receipt.complete(G);
     if (hc_input) {
         *hc_input = 0;

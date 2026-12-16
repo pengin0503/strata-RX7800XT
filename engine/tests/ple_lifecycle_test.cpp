@@ -170,6 +170,12 @@ int main(int argc, char** argv) {
                 setenv("STRATA_PLE_RAM_NOPIN", "1", 1);
                 setenv("STRATA_PLE_RAM_NOPIN_HEADROOM_MIB", "0", 1);
             }
+            if (cp2) {
+                REQUIRE(setenv("STRATA_PLE_RAM_NOPIN_HEADROOM_MIB", "9999999999999999999999999", 1) == 0);
+                REQUIRE(!rd.open(path, 0, 4, 1, 0, err, true, rb));
+                REQUIRE(!rd.is_open() && err.find("headroom") != std::string::npos);
+                REQUIRE(setenv("STRATA_PLE_RAM_NOPIN_HEADROOM_MIB", "0", 1) == 0);
+            }
             REQUIRE(rd.open(path, 0, 4, 1, 0, err, true, rb));
             std::atomic<unsigned> ready{0}, errors{0};
             std::vector<std::thread> pool;

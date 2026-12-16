@@ -6,6 +6,7 @@
 #include <cuda_runtime.h>
 
 #include <cstdio>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -30,6 +31,16 @@ int main() {
     }
     using strata::core::ExpertCache;
     std::string err;
+
+    // Byte-sized slots are still int32-indexed. Invalid geometry must
+    // not reach the VRAM query, allocator, or per-layer cursor cast.
+    {
+        ExpertCache bad;
+        check(!bad.open(int64_t(std::numeric_limits<int32_t>::max()) + 1, 3, 4, 1, err) && !bad.valid(),
+              "uniform 1-byte slots obey the same int32 limit");
+        check(!bad.open_sized({1024, 2048}, std::numeric_limits<int64_t>::max(), 2, err) && !bad.valid(),
+              "sized cache rejects overflowing residency geometry");
+    }
 
     // slot_stride: the blob plus the guard, 256-byte aligned; guard 0 is the old (b + 255) / 256 * 256
     for (int64_t b : {1, 255, 256, 257, 1000, 2457600, 2949120, 3047424}) {

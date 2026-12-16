@@ -255,6 +255,8 @@ private:
     std::size_t blocking_staging_bytes_ = 0;
 #endif
     int64_t slot_end(int64_t n) const { return off_.empty() ? n * blob_ : (int64_t) off_[(size_t) n]; }
+    bool open_storage(uint64_t bytes, int64_t slots, int64_t layers, int64_t experts,
+                      int64_t max_blob, std::vector<uint64_t> offsets, int64_t guard, std::string& err);
     bool open_segmented(uint64_t want, std::string& err);
     void release_segmented();
     uint8_t* base_ = nullptr;

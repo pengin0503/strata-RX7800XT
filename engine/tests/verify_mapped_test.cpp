@@ -1,6 +1,8 @@
 // CPU descriptor oracle: the graph kernels themselves need gfx1101 replay.
 #include "strata/core/verify_mapped.hpp"
 #include "strata/core/mtp_row_flow.hpp"
+#include "strata/core/mtp_tail_fence.hpp"
+#include "strata/core/mtp_adaptive.hpp"
 #include "strata/kernels/mapped_copy_grid.hpp"
 #include "strata/kernels/fetch_tiles.hpp"
 
@@ -249,6 +251,37 @@ int main() {
         CHECK(flow.next(r, rin) == (direct || retained ? r : rin));
         CHECK(flow.front_row() == (direct ? 2 : 0));
         CHECK(flow.needs_tail_record() == !direct);
+    }
+    {
+        strata::core::MtpTailFence<int> left, right;
+        int creates = 0, records = 0, waits = 0, destroys = 0;
+        auto create = [&] { return ++creates; };
+        auto record = [&](int e) { CHECK(e == 1); ++records; return true; };
+        auto wait = [&](int e) { CHECK(e == 1); ++waits; return true; };
+        CHECK(left.wait(wait) && right.wait(wait) && !waits);
+        CHECK(!left.record([] { return 0; }, record) && !records);
+        CHECK(!left.record(create, [](int) { return false; }) && creates == 1);
+        CHECK(left.record(create, record) && creates == 1 && records == 1);
+        CHECK(!left.record(create, record) && records == 1);
+        CHECK(right.wait(wait) && !waits);
+        CHECK(!left.wait([](int) { return false; }) && !left.record(create, record));
+        CHECK(left.wait(wait) && left.wait(wait) && waits == 1);
+        CHECK(left.record(create, record) && creates == 1 && records == 2);
+        left.drained(); // existing stream sync (idle) also clears ownership
+        CHECK(left.wait(wait) && waits == 1);
+        left.release([&](int e) { CHECK(e == 1); ++destroys; });
+        left.release([&](int) { CHECK(false); });
+        CHECK(destroys == 1);
+    }
+    {
+        strata::core::MtpAdaptiveSpec left, right;
+        const auto cap = [&](auto& state, int p, int a) { return state.cap(p, a, 2, .45f, .62f); };
+        CHECK(cap(left, 1, 0) == 2); left.record(1, 2);
+        CHECK(cap(left, 2, 0) == 2); left.record(2, 2);
+        CHECK(cap(left, 3, 0) == 1); left.record(3, 1);
+        CHECK(cap(right, 3, 0) == 2);
+        CHECK(cap(left, 1, 0) == 2); // rewind resets the historical policy only for this slot
+        CHECK(left.cap(1, 0, 0, .45f, .62f) == 0);
     }
     test_mtp_prefill_slice();
     test_mtp_front_trials();

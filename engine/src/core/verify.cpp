@@ -15,6 +15,7 @@
 #include "strata/core/format_agnostic_opt.hpp"
 #include "strata/core/zero_copy_moe_mailbox.hpp"
 #include "strata/kernels/gfx_arch.hpp"
+#include "strata/kernels/qsa_wide_masks.hpp"
 #include "strata/kernels/gdn_commit_log.hpp"
 #include "strata/kernels/router_top10.hpp"
 #include "strata/core/verify.hpp"
@@ -780,7 +781,10 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
 #endif
     // Only a successfully completed replay counts. Captured but unused
     // variants, errors and the recursive megakernel retry above do not.
-    if (!pre) report_qsa_page_wave(T);
+    if (!pre) {
+        report_qsa_page_wave(T);
+        report_qsa_wide_masks(T);
+    }
     if (const auto wide = replay_heads_.wide_head();
         !pre && wide != strata::kernels::q6_head_reduce::WideRoute::other && T >= 1 && T <= 3) {
         const int mode = int(wide) - 1;
@@ -833,6 +837,20 @@ void Verifier::report_qsa_page_wave(int T) const {
     else
         std::fprintf(stderr, "strata verify: QSA page Wave32 mode=%d dense=%d rows=%d layers=10\n",
                      (route - 1) & 1, (route - 1) >> 1, T);
+}
+
+void Verifier::report_qsa_wide_masks(int T) const {
+    const auto route = replay_heads_.wide_masks();
+    if (route < 1 || route > kQsaWideMasksProbeFallback || T < 1 || T > 3) return;
+    static std::atomic<bool> noted[kQsaWideMasksProbeFallback][3]{};
+    auto& seen = noted[route - 1][T - 1];
+    if (seen.load(std::memory_order_relaxed) || seen.exchange(true, std::memory_order_relaxed)) return;
+    if (route == kQsaWideMasksProbeFallback)
+        std::fprintf(stderr, "strata verify: QSA wide masks mode=unobserved rows=%d layers=0 pitch=%lld\n", T,
+                     (long long) max_blocks_);
+    else
+        std::fprintf(stderr, "strata verify: QSA wide masks mode=%d rows=%d layers=10 pitch=%lld\n", route - 1, T,
+                     (long long) max_blocks_);
 }
 
 #include "verify_runtime.inl"

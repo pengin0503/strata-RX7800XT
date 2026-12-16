@@ -428,10 +428,18 @@ void hadamard128_rows(float* x, int64_t rows, int64_t cols, const float* signs, 
     ck(cudaGetLastError(), "hadamard128_rows");
 }
 
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+static thread_local H11pProductRoute g_h11p_product_route;
+H11pProductRoute h11p_product_route() { return g_h11p_product_route; }
+#endif
+
 void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n, const void* scratch, const void* xa,
                     const int32_t* src, void* ha, float* dm, void* stream) {
     g_dm16_used = false;
     g_p1a_used = false;
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+    g_h11p_product_route = {};
+#endif
     if (b.e1 <= b.e0 || n <= 0) return;
     const DevInfo& d = dev_info();
 #if !defined(__HIPCC__)
@@ -474,14 +482,20 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
                 return v && v[0] == '1' && v[1] == '\0';
             }();
             const bool b_try = short_b && d.g1101 && !d16_h && n >= 32768;
-            bool b_short_used = false;
             static const bool wide_iq3 = [] {
                 const char* v = std::getenv("STRATA_PF_H11P_IQ3_WIDE");
                 return v && v[0] == '1' && v[1] == '\0';
             }();
-            unsigned wide_products = 0;
-            int fold = -1, b_tail_zero = -1;
+            unsigned wide_products = 0, short_products = 0, fold_products = 0, tail_products = 0, prefix_products = 0;
+            unsigned scale_products = 0;
+            int fold = -1, b_tail_zero = -1, reuse_scale = -1;
 #if defined(__linux__)
+            if (b_try && wide_iq3 && kMoeEmbd == 2048 && kMoeFF == 512 &&
+                (g.gu_type == T_IQ3_XXS || g.gu_type == T_IQ3_S) &&
+                (g.d_type == T_IQ3_XXS || g.d_type == T_IQ3_S)) {
+                const char* v = std::getenv("STRATA_PF_H11P_IQ3_SCALE_REUSE");
+                if (v && (*v == '0' || *v == '1') && !v[1]) reuse_scale = *v - '0';
+            }
             if (b_try && !wide_iq3 && kMoeEmbd == 2048 && kMoeFF == 512 && dm &&
                 !(reinterpret_cast<uintptr_t>(dm) & 15) && !(reinterpret_cast<uintptr_t>(h16) & 15) &&
                 (g.gu_type == T_IQ3_XXS || g.gu_type == T_IQ3_S) &&
@@ -519,7 +533,8 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
                                     items, (int64_t) d.sms * nh_blocks_wgp<T, GU, false, true, false, false, true>());
                                 native_h11p_kernel<T, GU, false, true, false, false, false, true><<<grid, NW_THREADS, 0, s>>>(
                                     b, g, tb, GU ? x16 : h16, src, GU ? h16 : nullptr, GU ? nullptr : dm);
-                                b_short_used = true;
+                                short_products |= GU ? 1u : 2u;
+                                tail_products |= GU ? 1u : 2u;
                                 return;
                             }
                             if (fold == 1 || fold == (GU ? 2 : 3)) {
@@ -527,7 +542,18 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
                                     items, (int64_t) d.sms * nh_blocks_wgp<T, GU, false, true, false, true>());
                                 native_h11p_kernel<T, GU, false, true, false, false, true><<<grid, NW_THREADS, 0, s>>>(
                                     b, g, tb, GU ? x16 : h16, src, GU ? h16 : nullptr, GU ? nullptr : dm);
-                                b_short_used = true;
+                                short_products |= GU ? 1u : 2u;
+                                fold_products |= GU ? 1u : 2u;
+                                return;
+                            }
+                            if (reuse_scale == 1) {
+                                const unsigned grid = (unsigned) std::min<int64_t>(
+                                    items, (int64_t) d.sms * nh_blocks_wgp<T, GU, false, true, true, false, false, true>());
+                                native_h11p_kernel<T, GU, false, true, true, false, false, false, true><<<grid, NW_THREADS, 0, s>>>(
+                                    b, g, tb, GU ? x16 : h16, src, GU ? h16 : nullptr, GU ? nullptr : dm);
+                                scale_products |= GU ? 1u : 2u;
+                                short_products |= GU ? 1u : 2u;
+                                wide_products |= GU ? 1u : 2u;
                                 return;
                             }
                             if (wide_iq3) {
@@ -535,7 +561,7 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
                                     items, (int64_t) d.sms * nh_blocks_wgp<T, GU, false, true, true>());
                                 native_h11p_kernel<T, GU, false, true, true><<<grid, NW_THREADS, 0, s>>>(
                                     b, g, tb, GU ? x16 : h16, src, GU ? h16 : nullptr, GU ? nullptr : dm);
-                                b_short_used = true;
+                                short_products |= GU ? 1u : 2u;
                                 wide_products |= GU ? 1u : 2u;
                                 return;
                             }
@@ -544,7 +570,7 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
                             items, (int64_t) d.sms * nh_blocks_wgp<T, GU, false, true>());
                         native_h11p_kernel<T, GU, false, true><<<grid, NW_THREADS, 0, s>>>(
                             b, g, tb, GU ? x16 : h16, src, GU ? h16 : nullptr, GU ? nullptr : dm);
-                        b_short_used = true;
+                        short_products |= GU ? 1u : 2u;
                         return;
                     }
                 }
@@ -561,6 +587,7 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
                     items, (int64_t) d.sms * nh_blocks_wgp<T, GU, false>());
 #if !defined(STRATA_FUSED_GEO_N_EMBD)
                 if (pair_prefix == 1) {
+                    prefix_products |= GU ? 1u : 2u;
                     native_h11p_kernel<T, GU, false, false, false, true><<<grid, NW_THREADS, 0, s>>>(
                         b, g, tb, GU ? x16 : h16, src, GU ? h16 : nullptr, GU ? nullptr : dm);
                     return;
@@ -603,11 +630,22 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
 #undef STRATA_NH_D
             ck(cudaGetLastError(), "experts_native (h11p)");
 #if !defined(STRATA_FUSED_GEO_N_EMBD)
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+            g_h11p_product_route = {short_products, fold_products, tail_products, wide_products, prefix_products, scale_products};
+#else
+            (void) fold_products; (void) tail_products; (void) prefix_products; (void) scale_products;
+#endif
             if (pair_prefix >= 0) {
                 const char* probe = std::getenv("STRATA_PF_KV_AB_PROBE");
                 if (probe && std::strcmp(probe, "1") == 0)
                     std::fprintf(stderr, "strata prefill: h11p pair prefix mode=%d rows=%lld begin=%d end=%d gu=%d down=%d\n",
                                  pair_prefix, (long long) n, b.e0, b.e1, g.gu_type, g.d_type);
+            }
+            if (reuse_scale >= 0) {
+                const char* probe = std::getenv("STRATA_PF_KV_AB_PROBE");
+                if (probe && std::strcmp(probe, "1") == 0)
+                    std::fprintf(stderr, "strata prefill: h11p IQ3 scale reuse mode=%d rows=%lld begin=%d end=%d gu=%d down=%d\n",
+                                 reuse_scale, (long long)n, b.e0, b.e1, g.gu_type, g.d_type);
             }
             if (b_tail_zero >= 0) {
                 const char* probe = std::getenv("STRATA_PF_KV_AB_PROBE");
@@ -627,7 +665,7 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
                 std::fprintf(stderr, "strata prefill: h11p IQ3 wide (%lld routed rows, gate/up %d, down %d)\n",
                              (long long) n, (wide_products & 1u) ? g.gu_type : -1, (wide_products & 2u) ? g.d_type : -1);
             static std::atomic<bool> told_short_b{false};
-            if (b_short_used && !told_short_b.exchange(true, std::memory_order_relaxed))
+            if (short_products && !told_short_b.exchange(true, std::memory_order_relaxed))
                 std::fprintf(stderr, "strata prefill: h11p short B staging (%lld routed rows, gate/up %d, down %d)\n",
                              (long long) n, g.gu_type, g.d_type);
 #endif
@@ -845,6 +883,9 @@ bool native_wide() { const DevInfo& d = dev_info(); return d.occ_nt > 0 || d.ws;
 
 void experts_native(const WideBatch& b, const NativeGeom& g, int n_expert, int64_t n, const void* scratch, const void* xa,
                     const int32_t* src, void* ha, float* dm, void* stream) {
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+    g_h11p_product_route = {};
+#endif
     if (b.e1 <= b.e0 || n <= 0) return;
     const DevInfo& d = dev_info();
 #if !defined(__HIPCC__)

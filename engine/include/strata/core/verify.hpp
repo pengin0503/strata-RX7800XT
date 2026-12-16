@@ -623,6 +623,7 @@ private:
     bool no_pcie_share_ = false;          ///< set_no_pcie_share: --pcie-frac 0 without dynamic PCIe staging
     VerifyReplayHeads<cudaGraphExec_t> replay_heads_;
     void report_qsa_page_wave(int T) const;
+    void report_qsa_wide_masks(int T) const;
     void begin_head_replay(cudaGraphExec_t exec) {
         split_logits_materialized_ = false;
         replay_heads_.begin(exec);
@@ -658,7 +659,8 @@ private:
     bool capture_commit(std::string& err);
     bool record_window(int T, cudaStream_t cs, bool& bitplane, std::string& err, bool* hc_folded = nullptr,
                        uint8_t* hc_input = nullptr,
-                       strata::kernels::q6_head_reduce::WideRoute* q6_wide = nullptr, uint8_t* page_wave = nullptr);
+                       strata::kernels::q6_head_reduce::WideRoute* q6_wide = nullptr, uint8_t* page_wave = nullptr,
+                       uint8_t* wide_masks = nullptr);
     // #649: STRATA_VERIFY_TRACE=1 - a host event ring (trace_ev) and GPU breadcrumbs: the profiler's stamp points,
     // per layer and token group, written to mapped memory (null when the trace is off)
     void trace_ev(const char* what, int64_t step, int64_t layer, int64_t aux) const;

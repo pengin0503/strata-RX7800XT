@@ -73,6 +73,7 @@ private:
 // Count only covered attention rows in the recorded executable. A mixed
 // mode or a partial graph must never produce a replay receipt.
 inline constexpr uint8_t kQsaPageWaveProbeFallback = 5;
+inline constexpr uint8_t kQsaWideMasksProbeFallback = 3;
 
 struct QsaPageWaveCoverage {
     int mode = -1;
@@ -99,9 +100,9 @@ public:
     // eager capture of a different QSA selector may never be replayed.
     using WideRoute = strata::kernels::q6_head_reduce::WideRoute;
     void remember(Exec exec, bool bitplane, bool folded = false, uint8_t input = 0, WideRoute wide = WideRoute::other,
-                  uint8_t page_wave = 0) {
-        if (bitplane || folded || wide != WideRoute::other || page_wave)
-            flags_[exec] = {bitplane, folded, folded ? input : uint8_t{0}, wide, page_wave};
+                  uint8_t page_wave = 0, uint8_t wide_masks = 0) {
+        if (bitplane || folded || wide != WideRoute::other || page_wave || wide_masks)
+            flags_[exec] = {bitplane, folded, folded ? input : uint8_t{0}, wide, page_wave, wide_masks};
         else forget(exec);
     }
     void forget(Exec exec) { if (!flags_.empty()) flags_.erase(exec); }
@@ -115,9 +116,10 @@ public:
     uint8_t input_routes() const { return current_.input; }
     WideRoute wide_head() const { return current_.wide; }
     uint8_t page_wave() const { return current_.page_wave; }
+    uint8_t wide_masks() const { return current_.wide_masks; }
     void materialized() const { current_.lazy = false; }
 private:
-    struct Flags { bool lazy = false, folded = false; uint8_t input = 0; WideRoute wide = WideRoute::other; uint8_t page_wave = 0; };
+    struct Flags { bool lazy = false, folded = false; uint8_t input = 0; WideRoute wide = WideRoute::other; uint8_t page_wave = 0, wide_masks = 0; };
     std::map<Exec, Flags> flags_;
     mutable Flags current_{};
 };

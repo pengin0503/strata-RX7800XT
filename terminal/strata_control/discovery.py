@@ -374,7 +374,7 @@ def _mtp_ready(path: Path) -> bool:
         return False
 
 
-def footprint(cfg: dict, config: Path | None = None) -> Footprint:
+def footprint(cfg: dict, config: Path | None = None, *, resolve_data_dir: bool = True) -> Footprint:
     args = [str(a) for a in cfg.get("args") or []]
     fp = Footprint(config=config)
     for flag in ("--native", "--model", "--gguf"):
@@ -401,7 +401,8 @@ def footprint(cfg: dict, config: Path | None = None) -> Footprint:
         if v and not v.startswith("--") and v.lower().endswith(".strata"):
             fp.mmproj = Path(v)
         fp.pictures_wanted = True
-    fp.data_dir = data_dir_of(fp)
+    if resolve_data_dir:
+        fp.data_dir = data_dir_of(fp)
     return fp
 
 

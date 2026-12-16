@@ -456,6 +456,16 @@ bool run(int fmt) {
         // Alternate both dispatches on the same live INT8 map. The policy may change placement,
         // but never what attention reads, including partial pages and repeated hits across queries.
         if (fmt == k::kKvInt8) m.hot = batches % 2 ? k::KvHotConfig{8192, 16} : k::KvHotConfig{};
+        // Force rollover with every slot stamped 1. Future-page misses
+        // must not read these stale stamps as current non-evictable hits.
+        // Probe both solo and grouped launches on the established map.
+        const bool rollover = batches == 100 || batches == 102;
+        if (rollover) {
+            std::vector<int32_t> old_stamp(n_slots, 1);
+            const int32_t last_epoch = INT32_MAX;
+            ck(cudaMemcpy(m.slot_stamp, old_stamp.data(), n_slots * 4, cudaMemcpyHostToDevice), "stale stamps");
+            ck(cudaMemcpy(m.ctl, &last_epoch, sizeof(last_epoch), cudaMemcpyHostToDevice), "last epoch");
+        }
         // Cover all four pool layouts on both launchers, independently of
         // the INT8 hot policy above, without doubling the number of windows.
         if (batches & 2) {
@@ -486,6 +496,14 @@ bool run(int fmt) {
         }
         for (int64_t sl = 0; sl < n_slots; ++sl)
             if (sb[sl] >= 0 && pt[sb[sl]] != sl) { if (bad++ < 5) std::fprintf(stderr, "  slot %lld not in the table\n", (long long) sl); break; }
+        if (rollover) {
+            int32_t ctl[4]{};
+            ck(cudaMemcpy(ctl, m.ctl, sizeof(ctl), cudaMemcpyDeviceToHost), "epoch after rollover");
+            if (ctl[0] != 1 || ctl[2] <= 0 || ctl[3] != 0) {
+                std::fprintf(stderr, "  %s pos %lld: clock rollover did not reclaim stale stamps\n", name, (long long) pos);
+                ++bad;
+            }
+        }
         ++batches;
     }
     const k::KvStreamCounters c = k::kv_stream_counters(m);

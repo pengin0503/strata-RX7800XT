@@ -3,6 +3,7 @@
 #include "strata/core/host_graph_launch.hpp"
 #include "strata/core/alesha_v3_loop.hpp"
 #include "strata/core/verify_replay.hpp"
+#include "strata/kernels/qsa_wide_masks.hpp"
 #include "strata/core/verify_proposal_inputs.hpp"
 #include "strata/core/verify_sample_tail.hpp"
 #include <array>
@@ -303,6 +304,19 @@ void replay() {
     heads.forget(22);
     heads.begin(22);
     check(heads.page_wave() == 0, "eviction discards QSA route");
+    using strata::kernels::qsa_verify_masks_mode;
+    check(qsa_verify_masks_mode("0") == 0 && qsa_verify_masks_mode("1") == 1 &&
+          qsa_verify_masks_mode("01") == -1 && qsa_verify_masks_mode(nullptr) == -1, "exact decode trial switch");
+    heads.remember(27, false, false, 0, WideRoute::other, 0, 1);
+    heads.remember(28, false, false, 0, WideRoute::other, 0, 2);
+    check(heads.wide_masks() == 0, "unreplayed wide masks capture");
+    heads.begin(27);
+    check(heads.wide_masks() == 1, "wide-mask stock replay");
+    heads.begin(28);
+    check(heads.wide_masks() == 2, "wide-mask candidate replay");
+    heads.forget(28);
+    heads.begin(28);
+    check(heads.wide_masks() == 0, "eviction discards wide-mask route");
     heads.remember(4, true);
     heads.remember(5, false);
     for (int pass = 0; pass < 3; ++pass) {

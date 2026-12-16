@@ -22,7 +22,7 @@ static void ordered(const uint8_t* packed, uint8_t* xq, float* logits, const flo
     int32_t *ids, *map;
     float *prob;
     void* scratch;
-    HIP_OK(hipMalloc((void**) &ids, 2 * sizeof(int32_t)));
+    HIP_OK(hipMalloc((void**) &ids, 3 * sizeof(int32_t)));
     HIP_OK(hipMalloc((void**) &prob, 2 * sizeof(float)));
     HIP_OK(hipMalloc((void**) &map, rows * sizeof(int32_t)));
     HIP_OK(hipMalloc(&scratch, p::ordered_chains / p::ordered_chain_width * (2 * sizeof(float) + sizeof(int32_t))));
@@ -34,23 +34,24 @@ static void ordered(const uint8_t* packed, uint8_t* xq, float* logits, const flo
     HIP_OK(hipStreamBeginCapture(s, hipStreamCaptureModeGlobal));
     p::project_argmax_prob(packed, xq, rows, 1, mapping, scratch, ids, prob, s);
     p::project_ordered_argmax_prob(packed, xq, rows, mapping, logits, ids + 1, prob + 1, s);
+    p::project_argmax_prob(packed, xq, rows, 1, mapping, scratch, ids + 2, nullptr, s);
     HIP_OK(hipStreamEndCapture(s, &graph));
     HIP_OK(hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
     // Replay with changed activations (all equal: the first row must win).
     for (int replay = 0; replay < 2; ++replay) {
         if (replay) HIP_OK(hipMemsetAsync(xq, 0, k::native_q8_1_bytes(p::width, 1), s));
         HIP_OK(hipMemsetAsync(logits, 0xff, size_t(rows) * sizeof(float), s));
-        HIP_OK(hipMemsetAsync(ids, 0xff, 2 * sizeof(int32_t), s));
+        HIP_OK(hipMemsetAsync(ids, 0xff, 3 * sizeof(int32_t), s));
         HIP_OK(hipMemsetAsync(prob, 0xff, 2 * sizeof(float), s));
         HIP_OK(hipGraphLaunch(exec, s));
-        int32_t hids[2];
+        int32_t hids[3];
         float hprob[2];
         std::vector<float> actual(rows);
         HIP_OK(hipMemcpyAsync(actual.data(), logits, actual.size() * sizeof(float), hipMemcpyDeviceToHost, s));
         HIP_OK(hipMemcpyAsync(hids, ids, sizeof hids, hipMemcpyDeviceToHost, s));
         HIP_OK(hipMemcpyAsync(hprob, prob, sizeof hprob, hipMemcpyDeviceToHost, s));
         HIP_OK(hipStreamSynchronize(s));
-        if (hids[0] < 0 || hids[0] != hids[1] || !(hprob[0] > 0.0f && hprob[0] <= 1.0f) ||
+        if (hids[0] < 0 || hids[0] != hids[1] || hids[0] != hids[2] || !(hprob[0] > 0.0f && hprob[0] <= 1.0f) ||
             std::memcmp(hprob, hprob + 1, sizeof(float)) ||
             (replay && hids[0] != (mapped ? vocab[0] : 0))) {
             std::fprintf(stderr, "ordered rows=%d replay=%d id=%d/%d p=%a/%a\n",

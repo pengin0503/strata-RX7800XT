@@ -141,6 +141,82 @@ class SwiftLong(fixtures.SwiftFiles):
         self.args = [arg for k, v in p.items() for arg in ("--" + k, str(v))]
         self.args += ["--arm", "guard"]
 
+    def test_pinned_decode_arms_plan_distinct_short_and_full_long_untraced(self):
+        args, _ = fixtures.SwiftBench.setup_inplace(self, 95324)
+        opts = self.args[:-2] + list(args) + ["--expert-cache-slots", "40", "--decode-wall-receipt",
+                                            "--max-context", "40963", "--dry-run"]
+        for arm in sorted(suite.UNTRACED_FIXED_ARMS):
+            with self.subTest(arm=arm):
+                a = suite.argument_parser().parse_args(opts + ["--arm", arm])
+                plan = suite.run(a)
+                self.assertEqual([(x["name"], x["max_new"]) for x in plan["plan"]],
+                                 [("ja", 256), ("code", 256), ("long_2048", 2048), ("long_8192", 8192)])
+                self.assertIs(plan["launch_scope"]["late_bins_measured"], False)
+                self.assertEqual(plan["expert_cache_slots_requested"], 40)
+                self.assertIn(str(a.long), plan["input_sha256"])
+                for case in plan["plan"]:
+                    self.assertEqual(case["decode_bin_tokens"], 0)
+                    self.assertEqual(case["commands"]["A"], case["commands"]["B"])
+                    cmd = case["commands"]["A"]
+                    self.assertEqual(cmd[cmd.index("--mtp-max-t") + 1],
+                                     "1" if arm.startswith("q6") else "4" if arm in suite.bench.T4_PROB_ARMS else "3")
+        for arm in ("qsa-page-wave", "qsa-page-wave-dense", "mtp-kv-no-inject", "qsa-merge-owner"):
+            self.assertNotIn(arm, suite.ARMS)
+
+    def test_pinned_long_requires_wall_assets_slots_and_full_t3_headroom(self):
+        args, _ = fixtures.SwiftBench.setup_inplace(self, 95324)
+        baseline = self.args[:-2] + list(args) + ["--max-context", "40962", "--arm", "mtp-share-q81", "--dry-run"]
+        cases = [
+            (baseline + ["--expert-cache-slots", "40"], "decode-wall-receipt"),
+            (baseline + ["--decode-wall-receipt"], "expert-cache-slots"),
+            (baseline + ["--expert-cache-slots", "40", "--decode-wall-receipt",
+                         "--max-context", "40961"], "headroom"),
+        ]
+        for argv, reason in cases:
+            with self.subTest(reason=reason), self.assertRaisesRegex(ValueError, reason):
+                suite.run(suite.argument_parser().parse_args(argv))
+        self.assertFalse(self.paths["out"].exists())
+
+    def test_pinned_q6_long_live_preserves_scope_and_rejects_changed_plan(self):
+        args, _ = fixtures.SwiftBench.setup_inplace(self, 95324)
+        binary = self.paths["binary"]
+        binary.write_text(MODE_ENGINE.replace(
+            "ms += duration", "ms += 0.0001") + """
+assert not trace and plain
+mode = int(os.environ["STRATA_RDNA3_Q6K_HEAD_WIDE"])
+print("strata generate: the GGUF shards in place, no experts.bin", file=sys.stderr)
+print(f"strata Q6 head wide: mode={mode} rows=248320 T=1", file=sys.stderr)
+assert os.environ["STRATA_DECODE_WALL_RECEIPT"] == "1"
+print(f"native decode wall: committed={n} rounds={rounds} wall_us={round(ms*1000)+101} final_drain_us=5")
+""")
+        cli = self.args[:-2] + list(args) + ["--arm", "q6-head-wide-pair", "--expert-cache-slots", "40",
+                                           "--decode-wall-receipt"]
+        parser = suite.argument_parser()
+        plan = suite.run(parser.parse_args(cli + ["--dry-run"]))
+        plan_file = binary.with_name("long-plan.json")
+        plan_file.write_text(json.dumps(plan))
+        result = suite.run(parser.parse_args(cli + ["--require-plan", str(plan_file)]))
+        self.assertEqual(set(result["cases"]), {"ja", "code", "long_2048", "long_8192"})
+        self.assertIs(result["screen"]["late_bins_measured"], False)
+        self.assertEqual(len(result["verified_dry_run_sha256"]), 64)
+        for case, metrics in result["cases"].items():
+            self.assertNotIn("trace", metrics)
+            self.assertIn("decode_wall_us", metrics["untraced"])
+            raw = (self.paths["out"] / case / "report.json").read_bytes()
+            details = json.loads(raw)
+            self.assertEqual(len(details["runs"]), 6)
+            self.assertEqual(metrics["case_report"], {
+                "path": f"{case}/report.json",
+                "sha256": hashlib.sha256(raw).hexdigest(),
+                "quality_all_windows_sha256": details["quality_all_windows_sha256"],
+            })
+            if case.startswith("long"):
+                self.assertLess(details["runs"][0]["retained_stdout_bytes"], details["runs"][0]["captured_stdout_bytes"])
+        binary.write_text(binary.read_text() + "\n# drift")
+        with self.assertRaisesRegex(ValueError, "differ from the dry-run plan"):
+            suite.run(parser.parse_args(cli + ["--require-plan", str(plan_file), "--out", str(binary.with_name("drift"))]))
+        self.assertFalse(binary.with_name("drift").exists())
+
     def test_direct_mtp_rejects_unpinned_assets_even_in_long_preview(self):
         self.assertEqual(suite.main(self.args + ["--arm", "mtp-direct-rows", "--dry-run"]), 1)
         self.assertIn("pinned Session 3 native Q4_K", self.stderr.getvalue())

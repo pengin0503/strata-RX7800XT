@@ -1,5 +1,8 @@
 #include "strata/core/mtp_dense_io.hpp"
+#include "strata/core/mtp_dense_plan.hpp"
+#include "strata/core/mtp_expert_snapshot.hpp"
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <cstdio>
 #include <memory>
@@ -12,6 +15,42 @@ struct Tensor {std::string name, kind; int64_t rows, cols; uint64_t off, bytes;}
 
 int main() {
     std::string err;
+    {
+        using Snapshot = strata::core::MtpExpertSnapshot;
+        Snapshot snap;
+        std::array<uint8_t, 5> device{7, 19, 61, 123, 9}, saved{};
+        const auto expected = device;
+        bool fail_copy = true;
+        int d2h = 0, h2d = 0;
+        auto copy = [&] {
+            ++d2h;
+            saved[0] = device[0];  // driver can fail after a partial copy
+            if (fail_copy) return false;
+            saved = device;
+            return true;
+        };
+        CHECK(snap.ensure(true, device.data(), device.size(), copy) == Snapshot::Failed);
+        fail_copy = false;
+        CHECK(snap.ensure(true, device.data(), device.size(), copy) == Snapshot::Copied);
+        for (int room = 0; room < 3; ++room) {
+            if (room) CHECK(snap.ensure(true, device.data(), device.size(), copy) == Snapshot::Reused);
+            device.fill(uint8_t(room)); // borrowed region is now dirty
+            ++h2d;
+            device = saved;            // same-address reclaim from pinned bytes
+            CHECK(device == expected);
+        }
+        CHECK(d2h == 2 && h2d == 3);
+        CHECK(snap.ensure(false, device.data(), device.size(), copy) == Snapshot::Copied && d2h == 3);
+        CHECK(snap.ensure(true, device.data() + 1, device.size() - 1, copy) == Snapshot::Copied && d2h == 4);
+        snap.invalidate();  // new owner can reuse the same numeric device address
+        CHECK(snap.ensure(true, device.data() + 1, device.size() - 1, copy) == Snapshot::Copied && d2h == 5);
+        fail_copy = true; // replacing a good snapshot with a failed copy poisons the old image
+        CHECK(snap.ensure(false, device.data() + 1, device.size() - 1, copy) == Snapshot::Failed && d2h == 6);
+        fail_copy = false;
+        CHECK(snap.ensure(true, device.data() + 1, device.size() - 1, copy) == Snapshot::Copied && d2h == 7);
+        Snapshot independent;
+        CHECK(independent.ensure(true, device.data() + 1, device.size() - 1, copy) == Snapshot::Copied && d2h == 8);
+    }
     constexpr size_t cap = 8192;
     std::vector<unsigned char> src(4 * cap + 71), dst(src.size(), 0);
     for (size_t i = 0; i < src.size(); ++i) src[i] = static_cast<unsigned char>(i * 53 + i / 17);
@@ -58,5 +97,67 @@ int main() {
         auto broken=fields; broken.push_back(wrong);
         CHECK(!validate(broken,140032,err) && !err.empty());
     }
+    const auto shape = strata::core::MtpDenseGeometry{2048, 16, 2, 256, 4, 256, 640, 512};
+    using namespace strata::core;
+    std::vector<Tensor> swift;
+    uint64_t at = 0;
+    auto add = [&](const char* name, const char* kind, int64_t rows, int64_t cols) {
+        const auto bytes = uint64_t(rows * cols) * (std::string_view(kind) == "f32" ? 4u : 2u);
+        const auto raw = std::string_view(kind) == "q8_0" ? uint64_t(rows * cols / 32 * 34) : bytes;
+        swift.push_back({name, kind, rows, cols, at, raw});
+        at += raw;
+    };
+    add("fc_embedding.weight","q8_0",2048,2048);
+    add("fc_hidden.weight","q8_0",2048,2048);
+    add("self_attn.q_proj.weight","q8_0",8192,2048);
+    add("self_attn.k_proj.weight","q8_0",512,2048);
+    add("self_attn.v_proj.weight","q8_0",512,2048);
+    add("self_attn.o_proj.weight","q8_0",2048,4096);
+    add("mlp.shared_expert.gate_proj.weight","q8_0",640,2048);
+    add("mlp.shared_expert.up_proj.weight","q8_0",640,2048);
+    add("mlp.shared_expert.down_proj.weight","q8_0",2048,640);
+    add("pre_fc_norm_embedding.weight","f32",1,2048);
+    add("pre_fc_norm_hidden.weight","f32",4,2048);
+    add("self_attn.q_norm.weight","f32",1,256);
+    add("self_attn.k_norm.weight","f32",1,256);
+    add("mlp.gate.weight","bf16",512,2048);
+    add("mlp.shared_expert_gate.weight","bf16",1,2048);
+    add("attn_hyper_connection.hc_norm.weight","f32",1,8192);
+    add("attn_hyper_connection.input_mix_weight_down.weight","bf16",256,8192);
+    add("attn_hyper_connection.input_mix_weight_up.weight","bf16",8192,256);
+    add("attn_hyper_connection.block_inject_weight.weight","bf16",4,8192);
+    add("mlp_hyper_connection.hc_norm.weight","f32",1,8192);
+    add("mlp_hyper_connection.input_mix_weight_down.weight","bf16",256,8192);
+    add("mlp_hyper_connection.input_mix_weight_up.weight","bf16",8192,256);
+    add("mlp_hyper_connection.block_inject_weight.weight","bf16",4,8192);
+    add("hyper_connection_mixer.hc_norm.weight","f32",1,8192);
+    add("hyper_connection_mixer.input_mix_weight_down.weight","bf16",256,8192);
+    add("hyper_connection_mixer.input_mix_weight_up.weight","bf16",8192,256);
+    add("self_attn.indexer.index_qk_proj.weight","q8_0",640,2048);
+    const auto plan = [&](const auto& fields, MtpDenseGeometry g, MtpDensePlan& data) {
+        return validate(fields, at, err) && resolve_mtp_dense(fields, g, data, err);
+    };
+    MtpDensePlan layout;
+    CHECK(plan(swift, shape, layout));
+    CHECK(layout[MtpDenseId::Query].off == swift[2].off && layout[MtpDenseId::Output].cols == 4096);
+    auto shuffled = swift;
+    std::reverse(shuffled.begin(), shuffled.end());
+    CHECK(plan(shuffled, shape, layout));
+    for (size_t i = 0; i + 1 < swift.size(); ++i) {
+        auto wrong = swift;
+        wrong.erase(wrong.begin() + i);
+        CHECK(validate(wrong, at, err) && !resolve_mtp_dense(wrong, shape, layout, err));
+    }
+    // Self-consistent tiny projection and misplaced matrix axes used to
+    // pass the generic span check before the kernel read the full tensor.
+    auto wrong = swift;
+    wrong[2].rows = 1; wrong[2].bytes /= 8192;
+    CHECK(validate(wrong, at, err) && !resolve_mtp_dense(wrong, shape, layout, err));
+    wrong = swift;
+    std::swap(wrong[16].rows, wrong[16].cols);
+    CHECK(validate(wrong, at, err) && !resolve_mtp_dense(wrong, shape, layout, err));
+    auto impossible = shape; impossible.heads = INT64_MAX;
+    CHECK(!resolve_mtp_dense(swift, impossible, layout, err));
+    CHECK(layout[MtpDenseId::Query].off == swift[2].off);  // failed plan cannot replace a valid one
     std::puts("mtp_dense_io_test: byte identical bounded and full upload; malformed layout rejected");
 }

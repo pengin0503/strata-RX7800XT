@@ -127,7 +127,7 @@
                     // the shared expert and its scalar gate
                     auto shared_expert = [&]() -> bool {
                         if (!native_shared_gate_up(m.gemm, wsg, wsu, m.mixed_h, m.sgate, m.sup, m.sh_h,
-                                                   T, v, m.cs, err)) return false;
+                                                   T, v, m.cs, err, l, p0)) return false;
                         if (!native_proj(m.gemm, wsd, m.sh_h, m.shared, T, v.name("ffn_down_shexp.weight"), err)) return false;
                         if (wgi->kind != core::WeightKind::Bf16InF32) { err = "prefill: shared gate is not BF16"; return false; }
                         m.gemm.bf16(m.mixed_bf, (const uint16_t*) wgi->data, m.sg, T, 1, N);

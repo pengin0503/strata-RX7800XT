@@ -7,6 +7,7 @@ launching strata. No discovery, profile writes or model defaults from the old su
 import argparse
 import array
 from collections import Counter
+from contextlib import closing
 import hashlib
 import json
 import math
@@ -86,6 +87,10 @@ QSA_R17_CONTROLS = {
 LM_PREFILL_CONTROLS = {"PREFILL_LAYER_MAJOR": "1", "LM_HIP": "1", "PREFILL_LM_R": "vram",
                        "PREFILL_LM_TOKENS": "32768", "PREFILL_MMQ": "0", "PF_FUSED": "0"}
 H11P_FOLD_ARMS = {"h11p-fold-gu": 2, "h11p-fold-down": 3}
+GDN_COMPOSED_ARMS = {
+    "gdn-gram-gate": ("Gram gate", ("Gram", "decay", "factors")),
+    "gdn-conv-bundle-norm": ("conv bundle", ("conv norm",)),
+}
 H11P_FOLD_CONTROLS = {
     "PF_FUSED": "1", "PF_MOE_FUSED_DEQUANT": "1", "PF_F16": "2", "PF_DM16": "0",
     "PF_H11P_B_SHORT": "1", "PF_H11P_IQ3_WIDE": "0", "PF_H11P_PAIR_PREFIX": "0",
@@ -93,7 +98,7 @@ H11P_FOLD_CONTROLS = {
 }
 STRUCTURAL_PREFILL_ARMS = {"hc-up-compact-prefill", "lm-qsa-steps", "lm-kv-reuse", "qsa-score-stripe",
                            "qsa-query-suffix", "qsa-terminal-state", "gdn-gram-once", "gdn-decay-once", "ple-key-reuse",
-                           "h11p-pair-prefix", *H11P_FOLD_ARMS, "gdn-conv-bundle", "moe-route-wave8", *GDN_R17_KINDS, *MOE_R17_KINDS, *QSA_R17_ARMS}
+                           "h11p-pair-prefix", *H11P_FOLD_ARMS, "gdn-conv-bundle", *GDN_COMPOSED_ARMS, "moe-route-wave8", *GDN_R17_KINDS, *MOE_R17_KINDS, *QSA_R17_ARMS}
 GDN_H16_CONTROLS = {
     "GDN_CHUNKED": "1", "GDN_FUSE": "1", "GDN_FUSE_GFX11": "1", "GDN_CHUNKED_MIN": "2048",
     "GDN_MMA": "0", "GDN_CHUNKED_SPLIT": "0", "RDNA3_WMMA_SWIZZLE": "0",
@@ -104,6 +109,13 @@ Q6_WIDE_ARMS = {"q6-head-wide": 1, "q6-head-wide-pair": 2}
 MTP_R26_ARMS = {"mtp-compact-bind", "mtp-share-q81", "mtp-retain-tail"}
 QSA_PAGE_WAVE_ARMS = {"qsa-page-wave": 0, "qsa-page-wave-dense": 1}
 R26_DECODE_ARMS = Q6_WIDE_ARMS.keys() | MTP_R26_ARMS | QSA_PAGE_WAVE_ARMS.keys()
+WIDE_MASK_ARM = "qsa-wide-masks"
+MTP_LIVE_ARM = "mtp-attn-live-chunks"
+MTP_LIVE_CAP = 32768
+PACKED_IDS_ARM = "mtp-q4-packed-ids"
+T4_PROB_ARMS = {"mtp-unused-prob", PACKED_IDS_ARM}
+PINNED_MTP_ARMS = MTP_R26_ARMS | {MTP_LIVE_ARM}
+PINNED_DECODE_ARMS = R26_DECODE_ARMS | {WIDE_MASK_ARM, MTP_LIVE_ARM, PACKED_IDS_ARM}
 Q6_WIDE_CONTROLS = {
     "AB_DECODE_PROBE": "1", "RDNA_Q6K": "1", "RDNA_Q6K_V2": "0",
     "RDNA3_Q6K_HEAD_W32": "0", "RDNA3_Q6K_HEAD_DPP": "0", "RDNA3_NT_MOE_LOAD": "1",
@@ -122,8 +134,33 @@ QSA_PAGE_WAVE_CONTROLS = {
     "UNIVERSAL_KV_MALL_HINT": "0", "QSA_PHOTON_HIP": "0", "ATTN_MERGE_V2": "1",
 }
 H11P_TAIL_ARM = "h11p-b-tail-zero"
-STRUCTURAL_PREFILL_ARMS.add(H11P_TAIL_ARM)
+H11P_SCALE_ARM = "h11p-iq3-scale-reuse"
+PFG_ARMS = {"pf-shared-pfg": 0, "pf-shared-pfg-padded": 1}
+STRUCTURAL_PREFILL_ARMS.update({H11P_TAIL_ARM, H11P_SCALE_ARM, *PFG_ARMS})
+PFG_CONTROLS = {
+    "PF_GEMM": "1", "PF_SWITCH_MIN_T": "4096", "PF_W16_CACHE_MIB": "0",
+    "WMMA_GEMM_V2": "0", "WMMA_GEMM": "0", "RDNA3_WMMA_SWIZZLE": "0",
+    "PREFILL_LAYER_MAJOR": "0", "PREFILL_CPU_SHARE": "0", "DEQUANT_SIDE": "0",
+    "PF_F16": "0", "PF_KV_AB_PROBE": "1",
+}
 ARMS = {
+    PACKED_IDS_ARM: ("MTP_SKIP_UNUSED_PROB", "0", "1", {
+        **MTP_R26_CONTROLS, "MTP_Q4_PACKED": "1", "MTP_Q4_PACKED_IDS": "1",
+        "MTP_Q4_FUSED_ARGMAX": "1", "MTP_Q4_ORDERED": "0", "MTP_CATCHUP_ALL": "0",
+        "ARGMAX_ROWS": "1", "MTP_BATCH": "0", "MTP_COMPACT_BIND": "0",
+        "MTP_SHARE_Q81": "0", "MTP_RETAIN_SERIAL_TAIL": "0",
+    }),
+    MTP_LIVE_ARM: ("MTP_ATTN_LIVE_CHUNKS", "0", "1", {
+        **QSA_PAGE_WAVE_CONTROLS, **MTP_R26_CONTROLS, "MTP_BATCH": "0",
+        "MTP_SHARE_Q81": "0", "MTP_COMPACT_BIND": "0", "MTP_RETAIN_SERIAL_TAIL": "0",
+        "MTP_ATTN_LIVE_CHUNKS_TRACE": "0",
+    }),
+    WIDE_MASK_ARM: ("VERIFY_QSA_WIDE_MASKS", "0", "1", {
+        **QSA_PAGE_WAVE_CONTROLS, "QSA_WIDE_MASKS": "0", "VERIFY_QSA_PAGE_WAVE": "0",
+        "VERIFY_QSA_DENSE": "0", "TOPK_OLD": "0",
+    }),
+    **{arm: ("PF_SHARED_PFG", "0", "1", {**PFG_CONTROLS, "PF_PAD": str(pad)})
+       for arm, pad in PFG_ARMS.items()},
     **{arm: ("RDNA3_Q6K_HEAD_WIDE", "0", str(mode), Q6_WIDE_CONTROLS) for arm, mode in Q6_WIDE_ARMS.items()},
     "mtp-compact-bind": ("MTP_COMPACT_BIND", "0", "1", {**MTP_R26_CONTROLS, "MTP_SHARE_Q81": "0", "MTP_RETAIN_SERIAL_TAIL": "0"}),
     "mtp-share-q81": ("MTP_SHARE_Q81", "0", "1", {**MTP_R26_CONTROLS, "MTP_COMPACT_BIND": "0", "MTP_RETAIN_SERIAL_TAIL": "0"}),
@@ -133,6 +170,9 @@ ARMS = {
     }),
     **{arm: ("VERIFY_QSA_PAGE_WAVE", "0", "1", {**QSA_PAGE_WAVE_CONTROLS, "VERIFY_QSA_DENSE": str(dense)})
        for arm, dense in QSA_PAGE_WAVE_ARMS.items()},
+    H11P_SCALE_ARM: ("PF_H11P_IQ3_SCALE_REUSE", "0", "1", {
+        **H11P_FOLD_CONTROLS, "PF_H11P_FOLD": "0", "PF_H11P_IQ3_WIDE": "1", "PF_H11P_B_TAIL_ZERO": "0",
+    }),
     H11P_TAIL_ARM: ("PF_H11P_B_TAIL_ZERO", "0", "1", {**H11P_FOLD_CONTROLS, "PF_H11P_FOLD": "0"}),
     **{arm: ("PF_H11P_FOLD", "0", str(mode), H11P_FOLD_CONTROLS) for arm, mode in H11P_FOLD_ARMS.items()},
     **{arm: (None, None, None, {}) for arm in SPEC_ARMS},
@@ -318,6 +358,14 @@ ARMS = {
     "gdn-factors-once": ("PF_GDN_FACTORS_ONCE", "0", "1", {
         **GDN_H16_CONTROLS, "PF_GDN_DECAY_ONCE": "1", "PF_GDN_GRAM_ONCE": "1",
     }),
+    "gdn-gram-gate": ("PF_GDN_GRAM_GATE", "0", "1", {
+        **GDN_H16_CONTROLS, "PF_GDN_CONV_BUNDLE": "0", "PF_GDN_GRAM_ONCE": "1",
+        "PF_GDN_DECAY_ONCE": "1", "PF_GDN_FACTORS_ONCE": "1",
+    }),
+    "gdn-conv-bundle-norm": ("PF_GDN_CONV_BUNDLE", "0", "1", {
+        **GDN_H16_CONTROLS, "PF_GDN_CONV_NORM_ONCE": "1", "PF_GDN_GRAM_GATE": "0",
+        "PF_GDN_GRAM_ONCE": "0", "PF_GDN_DECAY_ONCE": "0", "PF_GDN_FACTORS_ONCE": "0",
+    }),
     "gdn-conv-bundle": ("PF_GDN_CONV_BUNDLE", "0", "1", {
         **GDN_H16_CONTROLS, "PF_GDN_DECAY_ONCE": "0", "PF_GDN_GRAM_ONCE": "0",
     }),
@@ -391,7 +439,7 @@ QSA_SELECTORS = {
 PARTIAL_DEVICE_HITS_ARMS = {"topk-mid", "topk-mass", "resident-router", "mall-cold"}
 PAGED_KV_ARMS = {"kv-paged-prefill", "kv-page-candidates"}
 STREAMED_KV_ARMS = {"lm-kv-reuse", "kv-hot", "kv-cold-q4", "qsa-identity-rows"} | PAGED_KV_ARMS
-PLAIN_ONLY_ARMS = {"qsa-merge-owner", "dense-t1-pair", "hc-up-pair", "mmvf-tile2-plain", "q6-head-reduce"} | HC_EXACT_ARMS | STRUCTURAL_PREFILL_ARMS | Q6_WIDE_ARMS.keys() | QSA_PAGE_WAVE_ARMS.keys()
+PLAIN_ONLY_ARMS = {"qsa-merge-owner", "dense-t1-pair", "hc-up-pair", "mmvf-tile2-plain", "q6-head-reduce"} | HC_EXACT_ARMS | STRUCTURAL_PREFILL_ARMS | Q6_WIDE_ARMS.keys() | QSA_PAGE_WAVE_ARMS.keys() | {WIDE_MASK_ARM}
 ISOLATED_MTP_ARMS = {"mtp-q4-ordered", "mtp-direct-rows", "mtp-round-chain",
                     "gdn-replay-prefix", "terminal-verify-commit", "hc-fold-multi",
                     "hc-input-multi", "mtp-unused-prob", *HC_R17_MULTI}
@@ -399,7 +447,7 @@ PREFILL_LAYOUT_ARMS = {"qsa-score-slab"} | PAGED_KV_ARMS
 COMPUTE_WRAPPER = Path(__file__).with_name("RUN-WITH-GFX1101-COMPUTE-PROFILE.sh")
 LIMIT = 0.006
 FIXED_T3_ARMS = {"mtp-id-only", "mtp-tail-relay"}
-ISOLATED_MTP_ARMS |= FIXED_T3_ARMS | MTP_R18_ARMS | MTP_R26_ARMS
+ISOLATED_MTP_ARMS |= FIXED_T3_ARMS | MTP_R18_ARMS | PINNED_MTP_ARMS | T4_PROB_ARMS
 
 _LT_LAUNCH_RE = re.compile(
     r"^prefill gemm: Swift Lt launch warmed=([01]) dtype=(b?f16) "
@@ -654,6 +702,11 @@ def h11p_fold_evidence(text, side, prompt_tokens, mode):
                                 gu_types={18, 21}, down_types={18, 21}, minimum=32768)
 
 
+def h11p_scale_evidence(text, side, prompt_tokens):
+    return _h11p_batch_receipts(text, prompt_tokens, kind="IQ3 scale reuse", mode=int(side == "B"),
+                                gu_types={18, 21}, down_types={18, 21}, minimum=32768)
+
+
 def mtp_kv_injection_evidence(text, side, prompt_tokens):
     prefix = "strata mtp: K/V-only injection "
     rows, pos = [], 0
@@ -745,7 +798,38 @@ def r26_decode_evidence(arm, side, diagnostic):
     raise ValueError(f"not an R26 decode arm: {arm}")
 
 
+def qsa_wide_masks_evidence(diagnostic, side, context):
+    mode, rows, layers, pitch = map(int, _one_receipt(
+        diagnostic, "strata verify: QSA wide masks ", r"mode=([01]) rows=(\d+) layers=(\d+) pitch=(\d+)"))
+    require((mode, rows, layers, pitch) == (int(side == "B"), 1, 10, context // 4 + 2)
+            and 33792 < pitch <= 262146,
+            "QSA wide masks did not replay the intended exact wide selector for all ten layers")
+    return {"mode": mode, "rows": rows, "layers": layers, "pitch": pitch}
+
+
+def mtp_live_attention_evidence(diagnostic, side, totals):
+    mode, cap, groups, heads, completed, ineligible = map(int, _one_receipt(
+        diagnostic, "strata mtp: live attention chunks ",
+        r"mode=([01]) cap=(\d+) groups=(\d+) heads=(\d+) completed=(\d+) ineligible=(\d+)"))
+    # groups is the candidate geometry on both sides, not a stock grid counter.
+    require((mode, cap, groups, heads) == (int(side == "B"), MTP_LIVE_CAP, 120, 2)
+            and totals["width"] == 3 and completed == totals["drafts"] == 2 * (totals["rounds"] - 1)
+            and completed > 0 and ineligible == 0,
+            "MTP live attention did not complete the intended serial capped-grid schedule")
+    return {"mode": mode, "cap": cap, "groups": groups, "heads": heads, "completed": completed}
+
+
 def candidate_pair(arm, a, b):
+    if arm == PACKED_IDS_ARM:
+        require(a["unused_draft_probability"] == b["unused_draft_probability"],
+                "packed Q4 IDs compared different GPU modes or draft schedules")
+    if arm == MTP_LIVE_ARM:
+        require(all(a["mtp_live_attention_route"][k] == b["mtp_live_attention_route"][k]
+                    for k in ("gpu", "cap", "heads", "completed")),
+                "MTP live attention compared different GPU modes or completed draft schedules")
+    if arm == WIDE_MASK_ARM:
+        require(a["qsa_wide_masks_route"]["gpu"] == b["qsa_wide_masks_route"]["gpu"],
+                "wide selector compared different GPU modes")
     if arm in R26_DECODE_ARMS:
         require(a["r26_decode_route"]["gpu"] == b["r26_decode_route"]["gpu"],
                 "R26 decode compared different GPU modes")
@@ -1171,7 +1255,7 @@ def validate_assets(a, prompts, arm=None, candidate=None, *, hash_cache=None, he
         }
         for path, expected in digests.items():
             require(input_hash(path, stamps[path], hash_cache) == expected, f"stale or mismatched iq_pack digest: {path}")
-    if candidate_binary or arm == PLAIN_SPEC:
+    if candidate_binary or arm == PLAIN_SPEC or (inplace and getattr(a, "pin_all_inputs", False)):
         # Pin even large PLE/MTP files to the exact bytes in this comparison.
         # These hashes identify inputs, not proof of upstream provenance.
         digests.update(binary_hashes)
@@ -1524,6 +1608,13 @@ def gdn_bundle_evidence(text, side, prompt_tokens):
     return gdn_gram_once_evidence(text, side, prompt_tokens, kind="conv bundle")
 
 
+def gdn_composed_evidence(text, arm, side, prompt_tokens):
+    comparison, prerequisites = GDN_COMPOSED_ARMS[arm]
+    for prerequisite in prerequisites:
+        gdn_gram_once_evidence(text, "B", prompt_tokens, kind=prerequisite)
+    return gdn_gram_once_evidence(text, side, prompt_tokens, kind=comparison)
+
+
 def moe_wave8_evidence(text, side, prompt_tokens):
     chunks = prefill_chunk_shape(text, prompt_tokens)
     expected = Counter(chunks * 40)
@@ -1694,6 +1785,18 @@ def prefill_chunk_shape(text, prompt_tokens):
     return chunks
 
 
+def shared_pfg_evidence(text, side, padded, prompt_tokens):
+    chunks = prefill_chunk_shape(text, prompt_tokens)
+    require(chunks == [8192], "shared PFG needs one uncached 8192-row prefill chunk")
+    prefix = "strata prefill: gfx1101 shared PFG"
+    mode, stride = int(side == "B"), 2048 + 64 * padded
+    expected = {f"{prefix} mode={mode} layer={i} pos=0 rows=8192 stride={stride}" for i in range(40)}
+    got = [line for line in text.splitlines() if line.startswith(prefix)]
+    require(len(got) == 40 and set(got) == expected,
+            "shared PFG needs an executed S23 reference/candidate on all 40 layers with the same leading dimension")
+    return chunks
+
+
 def check_qsa_dispatch(diagnostic, arm, side, context):
     # Selection at launch/capture, not evidence of sparse work or GPU execution.
     kind = QSA_SELECTORS[arm][side == "B"]
@@ -1740,12 +1843,12 @@ def expert_placement(text, slots):
 
 def validate(a, *, hash_cache=None, prompt_cache=None, header_cache=None):
     slots = getattr(a, "expert_cache_slots", None)
-    if a.arm in R26_DECODE_ARMS:
+    if a.arm in PINNED_DECODE_ARMS:
         require(slots is not None and getattr(a, "inplace_receipt", None) and not a.decode_bin_tokens
                 and getattr(a, "decode_wall_receipt", False),
-                "R26 decode contrasts need pinned assets, fixed expert slots and untraced decode-wall receipt")
-        require(a.arm not in MTP_R26_ARMS or a.mtp_expert_layout == "q4-k",
-                "R26 MTP contrasts require the native Q4_K/Q4_K Swift pack")
+                "pinned decode contrasts need pinned assets, fixed expert slots and untraced decode-wall receipt")
+        require(a.arm not in PINNED_MTP_ARMS | {PACKED_IDS_ARM} or a.mtp_expert_layout == "q4-k",
+                "pinned MTP contrasts require the native Q4_K/Q4_K Swift pack")
     if a.arm in PREFILL_LAYOUT_ARMS:
         require(slots is not None, "matched prefill arena comparison requires --expert-cache-slots")
     if a.arm in R18_FIXED_PLACEMENT:
@@ -1754,6 +1857,9 @@ def validate(a, *, hash_cache=None, prompt_cache=None, header_cache=None):
         require(slots is not None, "exact HC Up trial requires matched --expert-cache-slots")
     if a.arm in STRUCTURAL_PREFILL_ARMS:
         require(slots is not None, "structural Prefill trial requires matched --expert-cache-slots")
+    if a.arm in PFG_ARMS:
+        require(getattr(a, "inplace_receipt", None) and not a.decode_bin_tokens,
+                "shared PFG needs content-pinned in-place assets and untraced timing")
     if a.arm in {"gdn-replay-prefix", "terminal-verify-commit", "hc-fold-multi", "hc-input-multi", "mtp-unused-prob"} | HC_R17_MULTI:
         require(slots is not None and not a.decode_bin_tokens,
                 f"{a.arm} requires matched --expert-cache-slots and untraced timing")
@@ -1803,11 +1909,13 @@ def validate(a, *, hash_cache=None, prompt_cache=None, header_cache=None):
     require(a.arm != "h11p-iq3-wide" or len(prompt) - 1 >= 4096, "H11P IQ3 wide needs at least 4096 prefilled IDs")
     require(a.arm != "lm-kv-reuse" or (len(prompt) == 32768 and a.kv_resident == 8192
             and not a.decode_bin_tokens), "layer-major KV reuse needs a clean 32K prompt and --kv-resident 8192")
+    if a.arm in PFG_ARMS:
+        require(len(prompt) == 8193, "shared PFG needs exactly 8193 prompt IDs (8192 prefilled rows)")
     if a.arm in STRUCTURAL_PREFILL_ARMS:
         min_rows = {"hc-up-compact-prefill": 1024, "lm-qsa-steps": 32767, "lm-kv-reuse": 32767, "qsa-score-stripe": 8191,
                     "qsa-query-suffix": 8191, "qsa-terminal-state": 8191, "gdn-gram-once": 8191,
                     "ple-key-reuse": 8191, "gdn-decay-once": 8191, "h11p-pair-prefix": 8191,
-                    "gdn-conv-bundle": 8191, "moe-route-wave8": 8191, H11P_TAIL_ARM: 8191, **dict.fromkeys(H11P_FOLD_ARMS, 8191),
+                    "gdn-conv-bundle": 8191, "moe-route-wave8": 8191, H11P_TAIL_ARM: 8191, H11P_SCALE_ARM: 8191, **dict.fromkeys(H11P_FOLD_ARMS, 8191), **dict.fromkeys(PFG_ARMS, 8192), **dict.fromkeys(GDN_COMPOSED_ARMS, 8191),
                     **dict.fromkeys(GDN_R17_KINDS, 8191), **dict.fromkeys(MOE_R17_KINDS.keys() | QSA_R17_ARMS, 8191)}[a.arm]
         require(len(prompt) - 1 >= min_rows, f"{a.arm} needs at least {min_rows} fresh Prefill rows")
     require(a.arm != "gdn-register-l2" or len(prompt) - 1 >= 4096,
@@ -1817,8 +1925,13 @@ def validate(a, *, hash_cache=None, prompt_cache=None, header_cache=None):
     require(a.arm not in {"ple-q8-transfer", "ple-q8-image", "ple-q8-groups"} or len(prompt) - 1 >= 4096,
             "PLE transfer requires >=4096 prefill tokens")
     require(a.decode_bin_tokens == 0 or a.decode_bin_tokens >= 8, "--decode-bin-tokens must be 0 or >= 8")
-    if a.arm in MTP_R26_ARMS:
-        require(len(prompt) + a.max_new + 2 <= a.max_context, "R26 T3 needs final-window headroom")
+    if a.arm in PINNED_MTP_ARMS:
+        require(len(prompt) + a.max_new + 2 <= a.max_context, "pinned T3 needs final-window headroom")
+    if a.arm == MTP_LIVE_ARM:
+        require(a.max_context >= MTP_LIVE_CAP, "MTP live attention needs at least 32768 target context cells")
+    if a.arm == WIDE_MASK_ARM:
+        require(len(prompt) >= 131072 and not a.kv_resident and 33792 < a.max_context // 4 + 2 <= 262146,
+                "QSA wide masks needs a prompt of at least 131072 IDs, resident INT8 and a genuinely wide selector pitch")
     if a.arm in QSA_PAGE_WAVE_ARMS:
         dense = QSA_PAGE_WAVE_ARMS[a.arm]
         require(not a.kv_resident and (len(prompt) + a.max_new <= 2051 if dense else len(prompt) >= 2052),
@@ -1827,7 +1940,7 @@ def validate(a, *, hash_cache=None, prompt_cache=None, header_cache=None):
         require(getattr(a, "session3_controls", False) and not a.decode_bin_tokens,
                 "fixed T3 requires Session 3 controls and untraced timing (no draft probabilities)")
         require(len(prompt) + a.max_new + 2 <= a.max_context, "fixed T3 needs final-window headroom")
-    if a.arm == "mtp-unused-prob":
+    if a.arm in T4_PROB_ARMS:
         require(not getattr(a, "session3_controls", False) and len(prompt) + a.max_new + 3 <= a.max_context,
                 "isolated T4 needs final-window headroom and no Session 3 controls")
     require(a.arm not in SPEC_ARMS or not a.decode_bin_tokens,
@@ -1841,7 +1954,7 @@ def engine_command(a, profile, extra, *, spec=3, plain=False):
     cache = getattr(a, "expert_cache_slots", None) or "auto"
     resident = getattr(a, "kv_resident", 0)
     kv = ["--kv-resident", resident] if resident else []
-    prefill = 8192 if getattr(a, "arm", None) == "gdn-conv-bundle" else 16384
+    prefill = 8192 if getattr(a, "arm", None) in {"gdn-conv-bundle", "gdn-conv-bundle-norm", *PFG_ARMS} else 16384
     return list(map(str, (a.binary, "--pack", a.pack, "--native", a.native,
                           "--ple-gguf", a.ple, "--ple-io", "direct",
                           "--expert-profile", profile, "--expert-cache", cache,
@@ -1854,7 +1967,7 @@ def command(a, side):
     profile = a.candidate_profile if side == "B" and a.arm == "profile" else a.profile
     spec, suffix = spec_settings(a.arm, side)
     plain = plain_mode(a, side)
-    if a.arm == "mtp-unused-prob":
+    if a.arm in T4_PROB_ARMS:
         spec = 4
     # Native IQ rejects --spec 1. Keep the same five-row verifier capacity
     # while the plain path uses a single row and never loads a drafter.
@@ -1867,12 +1980,14 @@ def command(a, side):
     if plain:
         extra += ["--mtp-max-t", 1]
     if a.arm in {"mtp-direct-rows", "mtp-round-chain", "gdn-replay-prefix", "terminal-verify-commit", "hc-fold-multi",
-                 "hc-input-multi"} | HC_R17_MULTI | MTP_R18_ARMS | MTP_R26_ARMS:
+                 "hc-input-multi"} | HC_R17_MULTI | MTP_R18_ARMS | PINNED_MTP_ARMS:
         extra += ["--mtp-max-t", 3, "--lookup-max-t", 0]
-    if a.arm == "mtp-unused-prob":
+    if a.arm == MTP_LIVE_ARM:
+        extra += ["--mtp-window", MTP_LIVE_CAP]
+    if a.arm in T4_PROB_ARMS:
         extra += ["--mtp-max-t", 4, "--lookup-max-t", 0, "--adapt-every", 0, "--adapt-swaps", 0,
                   "--no-prefill-borrow", "--pipeline-windows", 0]
-    if a.arm in {"terminal-verify-commit", "hc-fold-multi", "hc-input-multi"} | HC_R17_MULTI | MTP_R18_ARMS | MTP_R26_ARMS:
+    if a.arm in {"terminal-verify-commit", "hc-fold-multi", "hc-input-multi"} | HC_R17_MULTI | MTP_R18_ARMS | PINNED_MTP_ARMS:
         extra += ["--adapt-every", 0, "--adapt-swaps", 0, "--no-prefill-borrow", "--pipeline-windows", 0]
     elif a.arm == "gdn-replay-prefix":
         extra += ["--spec-split", "--adapt-every", 0, "--adapt-swaps", 0, "--no-prefill-borrow"]
@@ -1882,9 +1997,9 @@ def command(a, side):
         extra += ["--lookup-max-t", 0, "--adapt-every", 0, "--adapt-swaps", 0, "--no-prefill-borrow"]
     if a.arm in FIXED_T3_ARMS:
         extra += ["--mtp-max-t", 3, "--lookup-max-t", 0]
-    if a.arm in QSA_PAGE_WAVE_ARMS or a.arm in Q6_WIDE_ARMS:
+    if a.arm in QSA_PAGE_WAVE_ARMS or a.arm in Q6_WIDE_ARMS or a.arm == WIDE_MASK_ARM:
         extra += ["--pipeline-windows", 0]
-    if a.arm in {"q4-packed", "mtp-q4-ordered"} or (side == "B" and a.arm == "q4-head"):
+    if a.arm in {"q4-packed", "mtp-q4-ordered", PACKED_IDS_ARM} or (side == "B" and a.arm == "q4-head"):
         extra += ["--mtp-q4", "head"]
     if a.arm == "fetch-rebase" and not getattr(a, "session3_controls", False):
         extra += ["--pcie-frac", 1]
@@ -2149,6 +2264,15 @@ def unused_draft_probability_evidence(text, side, totals):
 
 
 
+def packed_ids_evidence(diagnostic, side, totals):
+    prob = unused_draft_probability_evidence(diagnostic, side, totals)
+    mode, vocab, done = map(int, _one_receipt(
+        diagnostic, "strata mtp: packed Wave32 IDs ", r"mode=([01]) rows=(\d+) completed=(\d+)"))
+    require((mode, vocab, done) == (int(side == "B"), prob["vocab"], prob["neural"]),
+            "packed Q4 IDs path and confidence-elision schedule disagree")
+    return prob
+
+
 def mode_evidence(text, totals, count, plain, quality, *, suffix_disabled=False):
     rounds, width, offered, accepted = (totals[k] for k in ("rounds", "width", "drafts", "accepted"))
     fields = counter(text, r"accepted per round +([^\n]+)$").split()
@@ -2175,7 +2299,10 @@ def mode_evidence(text, totals, count, plain, quality, *, suffix_disabled=False)
     require(0 <= sfx_rounds < rounds and sfx_accepted <= min(sfx_offered, accepted)
             and sfx_offered <= min(sfx_rounds * (width - 1), offered), "inconsistent suffix drafts")
     mtp_offered, mtp_accepted = offered - sfx_offered, accepted - sfx_accepted
-    require(mtp_accepted <= mtp_offered <= 2 * (rounds - 1 - sfx_rounds), "inconsistent MTP drafts")
+    # Width five includes suffix capacity, not four neural proposals.
+    # The separate native T4 contrast disables suffix and requires three.
+    neural_depth = 3 if width == 4 and suffix_disabled else 2
+    require(mtp_accepted <= mtp_offered <= neural_depth * (rounds - 1 - sfx_rounds), "inconsistent MTP drafts")
     require(quality or mtp_offered > 0, "no MTP draft proposals in the speculative sample")
     metrics["draft_sources"] = {"suffix": {"rounds": sfx_rounds, "offered": sfx_offered, "accepted": sfx_accepted},
                                "mtp": {"offered": mtp_offered, "accepted": mtp_accepted}}
@@ -2329,12 +2456,25 @@ def quality_kl(x, y, exact):
     return compute_row_kl(x, y)
 
 
-def exact_window_dump_sha(a, b):
-    # Only after the ordinary LOGS validator checked record geometry and
-    # counts. Here the entire later group matters, even on early rejection.
-    digest_a = sha(a)
-    require(digest_a == sha(b), "exact-path comparison changed verifier window logits (including rejected rows)")
-    return digest_a
+def quality_pair_logits(paths, stamps, pos, count, vocab, totals, *, exact, audit_all):
+    """Validate both pinned dumps one row per side at a time."""
+    def unchanged():
+        require(all(input_stamp(p) == st for p, st in zip(paths, stamps, strict=True)),
+                "LOGS changed before or during paired quality validation")
+
+    unchanged()
+    digests = [hashlib.sha256(), hashlib.sha256()] if audit_all else [None, None]
+    readers = [committed(p, pos, count, vocab, spec, digest=digest)
+               for p, spec, digest in zip(paths, totals, digests, strict=True)]
+    with closing(readers[0]) as a, closing(readers[1]) as b:
+        kl = [quality_kl(x, y, exact) for x, y in zip(a, b, strict=True)]
+    unchanged()
+    require(len(kl) == count, "incomplete verify prefix")
+    if not audit_all:
+        return kl, None
+    a_sha, b_sha = (d.hexdigest() for d in digests)
+    require(a_sha == b_sha, "exact-path comparison changed verifier window logits (including rejected rows)")
+    return kl, a_sha
 
 
 def run(a, *, hash_cache=None, prompt_cache=None, header_cache=None, dump_dir=None, check_run=None,
@@ -2477,7 +2617,7 @@ def run(a, *, hash_cache=None, prompt_cache=None, header_cache=None, dump_dir=No
                         "MTP expert layout not confirmed (native Q4_K/Q4_K)")
         if "--mtp-q4" in report["commands"][side]:
             require("tokens as Q4_0" in diagnostic and ("Q4_0 packed Wave32" in diagnostic) ==
-                    (a.arm == "mtp-q4-ordered" or (a.arm == "q4-packed" and side == "B")), "wrong draft head path")
+                    (a.arm in {"mtp-q4-ordered", PACKED_IDS_ARM} or (a.arm == "q4-packed" and side == "B")), "wrong draft head path")
         if side == "B" and a.arm == "dpp":
             require("RDNA3 Wave32 DPP NC=4 kernel active" in diagnostic, "DPP not active")
         if side == "B" and a.arm in {"topk-mid", "topk-mass"}:
@@ -2531,8 +2671,8 @@ def run(a, *, hash_cache=None, prompt_cache=None, header_cache=None, dump_dir=No
         if a.arm in SPEC_ARMS:
             metrics["speculation"] = read_speculation(output, spec_settings(a.arm, side)[0], count=count)
         else:
-            totals = spec_totals(output, count, widths=(4,) if a.arm == "mtp-unused-prob" else (3, 5))
-            width = 4 if a.arm == "mtp-unused-prob" else (
+            totals = spec_totals(output, count, widths=(4,) if a.arm in T4_PROB_ARMS else (3, 5))
+            width = 4 if a.arm in T4_PROB_ARMS else (
                 3 if not plain and (report["session3_controls"] or a.arm in ISOLATED_MTP_ARMS) else 5)
             require(totals["width"] == width, f"expected {width}-row verifier for this --spec 3 comparison")
             metrics["speculation"] = totals
@@ -2557,12 +2697,21 @@ def run(a, *, hash_cache=None, prompt_cache=None, header_cache=None, dump_dir=No
                                                                   metrics["speculation"]["rounds"])
         if a.arm == "gdn-replay-prefix":
             metrics["gdn_replay_prefix"] = gdn_replay_prefix_evidence(diagnostic, side, metrics["speculation"])
+        if a.arm == MTP_LIVE_ARM:
+            metrics["mtp_live_attention_route"] = mtp_live_attention_evidence(diagnostic, side, metrics["speculation"])
+            metrics["mtp_live_attention_route"]["gpu"] = native_gpu_evidence(diagnostic, required=True)
+        if a.arm == WIDE_MASK_ARM:
+            metrics["qsa_wide_masks_route"] = qsa_wide_masks_evidence(diagnostic, side, a.max_context)
+            metrics["qsa_wide_masks_route"]["gpu"] = native_gpu_evidence(diagnostic, required=True)
         if a.arm in R26_DECODE_ARMS:
             metrics["r26_decode_route"] = r26_decode_evidence(a.arm, side, diagnostic)
             metrics["r26_decode_route"]["gpu"] = native_gpu_evidence(diagnostic, required=True)
         if a.arm == "mtp-kv-no-inject":
             metrics["mtp_kv_injection"] = mtp_kv_injection_evidence(diagnostic, side, len(prompt))
-        if a.arm == "mtp-unused-prob":
+        if a.arm == PACKED_IDS_ARM:
+            metrics["unused_draft_probability"] = packed_ids_evidence(diagnostic, side, metrics["speculation"])
+            metrics["unused_draft_probability"]["gpu"] = native_gpu_evidence(diagnostic, required=True)
+        elif a.arm in T4_PROB_ARMS:
             metrics["unused_draft_probability"] = unused_draft_probability_evidence(diagnostic, side, metrics["speculation"])
         if a.arm == "terminal-verify-commit":
             metrics["terminal_verify_commit"] = terminal_verify_commit_evidence(
@@ -2589,7 +2738,10 @@ def run(a, *, hash_cache=None, prompt_cache=None, header_cache=None, dump_dir=No
         if a.arm in STREAMED_KV_ARMS:
             metrics["kv"] = kv_evidence(diagnostic, a.arm, side, a.kv_resident, a.max_context, len(prompt))
         if a.arm in STRUCTURAL_PREFILL_ARMS:
-            if a.arm == "hc-up-compact-prefill":
+            if a.arm in PFG_ARMS:
+                native_gpu_evidence(diagnostic, required=True)
+                schedule = shared_pfg_evidence(diagnostic, side, PFG_ARMS[a.arm], len(prompt))
+            elif a.arm == "hc-up-compact-prefill":
                 schedule = compact_prefill_upmix(diagnostic, side, len(prompt))
             elif a.arm == "lm-qsa-steps":
                 schedule = lm_qsa_steps(diagnostic, side, len(prompt))
@@ -2605,6 +2757,9 @@ def run(a, *, hash_cache=None, prompt_cache=None, header_cache=None, dump_dir=No
                 schedule = gdn_gram_once_evidence(diagnostic, side, len(prompt))
             elif a.arm == "gdn-decay-once":
                 schedule = gdn_decay_once_evidence(diagnostic, side, len(prompt))
+            elif a.arm in GDN_COMPOSED_ARMS:
+                native_gpu_evidence(diagnostic, required=True)
+                schedule = gdn_composed_evidence(diagnostic, a.arm, side, len(prompt))
             elif a.arm == "gdn-conv-bundle":
                 schedule = gdn_bundle_evidence(diagnostic, side, len(prompt))
             elif a.arm == "moe-route-wave8":
@@ -2617,6 +2772,9 @@ def run(a, *, hash_cache=None, prompt_cache=None, header_cache=None, dump_dir=No
                 schedule = h11p_pair_prefix_evidence(diagnostic, side, len(prompt))
             elif a.arm in H11P_FOLD_ARMS:
                 schedule = h11p_fold_evidence(diagnostic, side, len(prompt), H11P_FOLD_ARMS[a.arm])
+            elif a.arm == H11P_SCALE_ARM:
+                native_gpu_evidence(diagnostic, required=True)
+                schedule = h11p_scale_evidence(diagnostic, side, len(prompt))
             elif a.arm == H11P_TAIL_ARM:
                 schedule = _h11p_batch_receipts(diagnostic, len(prompt), kind="B tail zero",
                     mode=int(side == "B"), gu_types={18, 21}, down_types={18, 21}, minimum=32768)
@@ -2700,8 +2858,8 @@ def run(a, *, hash_cache=None, prompt_cache=None, header_cache=None, dump_dir=No
             zero_ssd_pass=(metrics["expert_prefill_file_bytes"] == 0 and before[:2] == after[:2]
                            and swap_used_before == swap_used_after == 0),
         )
-        if a.arm in R26_DECODE_ARMS:
-            require(result["zero_ssd_pass"], "R26 decode contrast used expert file I/O or swap")
+        if a.arm in PINNED_DECODE_ARMS or a.arm in PFG_ARMS or a.arm in GDN_COMPOSED_ARMS or a.arm == H11P_SCALE_ARM:
+            require(result["zero_ssd_pass"], f"{a.arm}: contrast used expert file I/O or swap")
         if check_run:
             check_run(ids, diagnostic, result)
         return ids, result
@@ -2710,19 +2868,23 @@ def run(a, *, hash_cache=None, prompt_cache=None, header_cache=None, dump_dir=No
     # Separate warm-up/quality pair: the dump synchronises and changes the head
     # path. A timed run must not inherit it. Bound the dump to eight tokens.
     n = min(8, a.max_new)
-    rows = []
-    quality_runs = []
+    dumps, dump_stamps, quality_runs = [], [], []
     audit_all = a.arm in {"gdn-replay-prefix", "terminal-verify-commit", "hc-fold-multi",
-                          "hc-input-multi", "mtp-unused-prob"} | HC_R17_MULTI | MTP_R18_ARMS | R26_DECODE_ARMS
-    quality_digests = [hashlib.sha256(), hashlib.sha256()] if audit_all else [None, None]
-    for side, digest in zip("AB", quality_digests, strict=True):
+                          "hc-input-multi", "mtp-unused-prob"} | HC_R17_MULTI | MTP_R18_ARMS | PINNED_DECODE_ARMS
+    for side in "AB":
         dump = (dump_dir or a.out) / (side + ".logs.bin")
         ids, q_metrics = launch("quality-" + side, side, n, dump)
         quality_runs.append(q_metrics)
         if side == "A":
             reference = ids
         require(ids == reference, "quality pair output mismatch")
-        rows.append(committed(dump, len(prompt) - 1, n, vocab, q_metrics["speculation"], digest=digest))
+        spec = q_metrics["speculation"]
+        stamp = input_stamp(dump)
+        offered = spec["drafts"] if "drafts" in spec else spec["offered"]
+        require(stamp[0] == 24 * spec["rounds"] + 4 * vocab * (spec["rounds"] + offered),
+                "incomplete or excess LOGS bytes")
+        dumps.append(dump)
+        dump_stamps.append(stamp)
     report["quality_runs"] = quality_runs
     candidate_pair(a.arm, *quality_runs)
     exact = a.arm in DRAFT_PREFILL_ARMS | {"fetch-rebase", "mmvf-tile2", "mmvf-index-kq", "qsa-wave-rank",
@@ -2730,16 +2892,15 @@ def run(a, *, hash_cache=None, prompt_cache=None, header_cache=None, dump_dir=No
                       "ple-compact-plan", "ple-flight-join", "ple-dense-read", "kv-paged-prefill", "kv-page-candidates",
                       "qsa-score-slab", "qsa-pair-reload", "gdn-commit-factors",
                       "h11p-iq3-wide", "gdn-register-l2"} | PLAIN_ONLY_ARMS | ISOLATED_MTP_ARMS
-    report["quality_kl"] = [quality_kl(x, y, exact) for x, y in zip(*rows, strict=True)]
-    if audit_all:
-        digest_a, digest_b = (d.hexdigest() for d in quality_digests)
-        require(digest_a == digest_b, "exact-path comparison changed verifier window logits (including rejected rows)")
-        report["quality_all_windows_sha256"] = digest_a
+    report["quality_kl"], quality_digest = quality_pair_logits(
+        dumps, dump_stamps, len(prompt) - 1, n, vocab,
+        [r["speculation"] for r in quality_runs], exact=exact, audit_all=audit_all)
+    if quality_digest is not None:
+        report["quality_all_windows_sha256"] = quality_digest
     if dump_dir is not None:
         # Reclaim suite tmpfs pages before the measured runs.
         for side in "AB":
             (dump_dir / (side + ".logs.bin")).unlink()
-    require(len(report["quality_kl"]) == n, "incomplete verify prefix")
     save()
     max_kl = check_kld_gate(report["quality_kl"], LIMIT)
     report["gates"]["kld"] = {"max": max_kl, "limit": LIMIT, "pass": True}

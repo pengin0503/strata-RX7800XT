@@ -777,10 +777,14 @@ void launch_mtp_attn_live_chunks(const float*, const QsaAttnPools&, const int32_
 
 bool try_mtp_attn_live_chunks(const float* q, const QsaAttnPools& pools, const int32_t* ids,
                               const int32_t* step, int64_t cap, const QsaShapes& s,
-                              float* scratch, float* attn, void* stream) {
+                              float* scratch, float* attn, void* stream, int* observed) {
+    if (observed) *observed = -1;
 #if defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_HIP_GFX906)
     static const bool enabled = env_is_1("STRATA_MTP_ATTN_LIVE_CHUNKS");
-    if (!enabled || (qsa_hip_dev_caps() & 16u) == 0 || cap % CHUNK != 0 || cap > INT32_MAX ||
+    const char* flag = observed ? std::getenv("STRATA_MTP_ATTN_LIVE_CHUNKS") : nullptr;
+    const int mode_trial = observed ? (flag && (flag[0] == '0' || flag[0] == '1') && !flag[1] ? flag[0]-'0' : -1)
+                                   : enabled ? 1 : -1;
+    if (mode_trial < 0 || (qsa_hip_dev_caps() & 16u) == 0 || cap % CHUNK != 0 || cap > INT32_MAX ||
         !valid_attn_geom(s, cap, q, attn, scratch, ids, step) || !pools.page_table ||
         !attn_merge_v2() || lane_cell_attn() || rdna3_dpp_attn()) return false;
 #if defined(STRATA_ATTN_PRE75_BUILT)
@@ -792,6 +796,11 @@ bool try_mtp_attn_live_chunks(const float* q, const QsaAttnPools& pools, const i
     const AttnScratchLayout L = make_scratch_layout(cap, s, scratch, /*batched=*/true);
     const int mode = attn_kernel_mode(pools);
     if (mode == kKvModeFp8) return false;
+    if (!pools.k_pool && !pools.k_q && !pools.k_q4) return false;
+    if (mode_trial == 0) {
+        if (observed) *observed = 0;
+        return false; // eligible, matched ordinary attention
+    }
     const bool nt_kv = attn_nt_kv_stream(mode, 1, cap, s);
     cudaStream_t st = (cudaStream_t) stream;
     launch_mtp_attn_live_chunks(q, pools, ids, step, s, L.scale, L.part_acc, L.part_m, L.part_l,
@@ -801,6 +810,7 @@ bool try_mtp_attn_live_chunks(const float* q, const QsaAttnPools& pools, const i
     // same v2 merger as stock gfx1101 reads exactly ceil(width/CHUNK).
     launch_merge_batch(step, cap, s, scratch, attn, 1, /*v2=*/1, st);
     check_attn_cuda("mtp_attn_live_chunks");
+    if (observed) *observed = 1;
     static const bool trace = env_is_1("STRATA_MTP_ATTN_LIVE_CHUNKS_TRACE");
     static std::atomic<bool> reported{false};
     if (trace && !reported.exchange(true, std::memory_order_relaxed))

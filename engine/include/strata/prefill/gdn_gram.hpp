@@ -8,6 +8,7 @@ enum class GdnOnceRoute : int { other = -1, control = 0, once = 1 };
 using GdnGramRoute = GdnOnceRoute;
 struct GdnScanRoute {
     GdnOnceRoute factors = GdnOnceRoute::other;
+    GdnOnceRoute gram_gate = GdnOnceRoute::other;
     GdnOnceRoute bundle = GdnOnceRoute::other;
     GdnOnceRoute direct_out = GdnOnceRoute::other;
     GdnOnceRoute causal_p = GdnOnceRoute::other;
@@ -20,6 +21,14 @@ inline GdnOnceRoute gdn_once_route(const char* opt, bool gfx1101_wave32, bool sw
     if (!opt || !*opt || opt[1] || !gfx1101_wave32 || swizzle || split || rows < 2048 || hk != 16 || hv != 32)
         return GdnOnceRoute::other;
     return *opt == '1' ? GdnOnceRoute::once : *opt == '0' ? GdnOnceRoute::control : GdnOnceRoute::other;
+}
+
+inline GdnOnceRoute gdn_gram_gate_route(const char* flag, bool gfx1101_wave32, bool swizzle, bool split,
+                                        int64_t rows, int hk, int hv, GdnOnceRoute gram, GdnOnceRoute decay,
+                                        GdnOnceRoute factors, GdnOnceRoute bundle) {
+    if (gram != GdnOnceRoute::once || decay != GdnOnceRoute::once ||
+        factors != GdnOnceRoute::once || bundle == GdnOnceRoute::once) return GdnOnceRoute::other;
+    return gdn_once_route(flag, gfx1101_wave32, swizzle, split, rows, hk, hv);
 }
 
 // Supplying this job asks the fused path to produce gate and beta before

@@ -5,9 +5,20 @@
 // is three slices of three tensors, possibly in two shards (UD-Q4_K_XL's layer 11).  Nothing is read at open; a
 // blob is assembled when it is asked for (`blob`, into a small pool of buffers) or copied where it is needed
 // (`copy_blob`: the RAM copy, the prompt path's pinned stager buffers).
+namespace {
+using ExpertGgufFiles = std::map<std::string, std::unique_ptr<strata::GgufFile>>;
+bool check_experts_gguf_files(const std::string&, const strata::kernels::cpu::ExpertLayout&, std::string&,
+                             ExpertGgufFiles&);
+}
 bool FileExpertSource::open_gguf(std::string& err) {
     const auto& lay = strata::kernels::cpu::expert_layout();
-    if (!check_experts_gguf(gguf_, lay, err)) { err = "FileExpertSource: " + err; return false; }
+#if defined(_WIN32)
+    const bool checked = check_experts_gguf(gguf_, lay, err);
+#else
+    ExpertGgufFiles files;
+    const bool checked = check_experts_gguf_files(gguf_, lay, err, files);
+#endif
+    if (!checked) { err = "FileExpertSource: " + err; return false; }
     const size_t cut = gguf_.find_last_of("/\\");
     const std::string dir = cut == std::string::npos ? std::string() : gguf_.substr(0, cut + 1);
     std::map<std::string, size_t> index;
@@ -77,9 +88,11 @@ bool FileExpertSource::open_gguf(std::string& err) {
                 m.bytes = (uint64_t) sz.QuadPart;
                 m.base = (const uint8_t*) view;
 #else
-                const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+                const auto f = files.find(path);
+                const int fd = f != files.end() ? f->second->duplicate_readonly_fd() : -1;
                 struct stat st{};
-                if (fd < 0 || fstat(fd, &st) != 0 || st.st_size <= 0) {
+                if (fd < 0 || fstat(fd, &st) != 0 || st.st_size <= 0 ||
+                    uint64_t(st.st_size) != f->second->file_size()) {
                     if (fd >= 0) ::close(fd);
                     cleanup_maps();
                     err = "FileExpertSource: cannot open " + path;

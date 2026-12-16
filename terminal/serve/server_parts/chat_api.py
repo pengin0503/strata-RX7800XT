@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import collections
 import codecs
+from bisect import bisect_left
+from itertools import islice
 import json
 import math
 from serve.structured import extract_json
@@ -51,36 +53,48 @@ class LogprobEntries:
         self.tok, self.stop_ids = svc.tok, svc.stop_ids
         self.allowed = frozenset(allowed)
         self.inc = codecs.getincrementaldecoder("utf-8")(errors="replace")
-        self.pending = []                          # entries read but not yet given to a piece of text
+        self.pending = collections.deque()          # entries read but not yet given to a piece of text
         self.owner = owner                         # the request's cancel Event (LPLines)
         self.lines = None                          # this request's current LPLines, kept once seen
 
     def spell(self, eng, text: str) -> list:
         """The entries whose tokens spell `text`, the next piece of the reply."""
         fresh = self.take(eng)
-        if not self.pending:
-            # Empty pieces before a split UTF-8 character belong to that
-            # character. Only a single entry can skip boundary alignment.
-            if len(fresh) <= 1:
-                return fresh
-            self.pending = fresh
-        else:
-            self.pending.extend(fresh)
-        at = [0]
-        for e in self.pending:
-            at.append(at[-1] + len(e["token"]))
-        joined = "".join(e["token"] for e in self.pending)
-        i = joined.find(text)
-        while i >= 0 and text:
-            if i in at:
-                a = at.index(i)                    # the first token there
-                end = i + len(text)
-                b = next((j for j in range(a + 1, len(at)) if at[j] == end), None)
-                if b is not None:
-                    out, self.pending = self.pending[a:b], self.pending[b:]
-                    return out
-            i = joined.find(text, i + 1)
-        out, self.pending = self.pending, []
+        pending = self.pending
+        if not pending and len(fresh) <= 1:
+            return fresh
+        pending.extend(fresh)
+        if text:
+            # When a held parser releases multiple deltas, their token
+            # entries are commonly already queued in exact output order.
+            # Seek the first boundary at offset zero without replaying or
+            # copying the entire unsent suffix on each delta.
+            at = 0
+            for end, e in enumerate(pending, 1):
+                token = e["token"]
+                if not text.startswith(token, at):
+                    break
+                at += len(token)
+                if at == len(text):
+                    return [pending.popleft() for _ in range(end)]
+
+            starts = [0]
+            for entry in pending:
+                starts.append(starts[-1] + len(entry["token"]))
+            joined = "".join(e["token"] for e in pending)
+            i = joined.find(text)
+            while i >= 0:
+                a = bisect_left(starts, i)          # first boundary even when some tokens are empty
+                if a < len(starts) and starts[a] == i:
+                    b = bisect_left(starts, i + len(text), a + 1)
+                    if b < len(starts) and starts[b] == i + len(text):
+                        out = list(islice(pending, a, b))
+                        for _ in range(b):
+                            pending.popleft()
+                        return out
+                i = joined.find(text, i + 1)
+        out = list(pending)
+        pending.clear()
         return out
 
     def raw(self, t):

@@ -67,7 +67,7 @@ class TestQwen435BSwiftGgufR25R26(unittest.TestCase):
         self.assertRegex(work, r"nh_wmma\(.*?if \(s \+ 1 < NS\) \{ STRATA_HIP_LDS_BARRIER\(\); "
                               r"if constexpr \(BSHORT\) \{ if \(b_on\) "
                               r"h11p_copy_b_stage\(bdst, bsrc, s \+ 1\); put\(raw\); "
-                              r"if \(s \+ 2 < NS\) nh_load_unit<WT, WIDE_IQ3>\(unit\(s \+ 2\), sub\(s \+ 2\), raw\); "
+                              r"if \(s \+ 2 < NS\) nh_load_unit<WT, WIDE_IQ3, IQ3SCALE>\(unit\(s \+ 2\), sub\(s \+ 2\), raw\); "
                               r"\} else \{ put\(raw\); if \(b_on\) \{ bdst\[0\] = b0;")
         wave = self._read("engine/include/strata/core/hip_wave32_primitives.cuh")
         self.assertIn("#define STRATA_HIP_LDS_BARRIER() (::strata::core::hip_lds_barrier())", wave)

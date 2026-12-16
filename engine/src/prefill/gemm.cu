@@ -664,7 +664,8 @@ void Gemm::bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64
 }
 
 void Gemm::f16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy,
-               float beta) {
+               float beta, int64_t* pfg_ld) {
+    if (pfg_ld) *pfg_ld = 0;
     if (T <= 0 || N <= 0) return;
     if (ldy <= 0) ldy = N;
 #ifdef STRATA_USE_HIP
@@ -677,7 +678,10 @@ void Gemm::f16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_
         }
         if (T >= 64 && N >= 512 && K >= 32 && (K % 32 == 0)) {
             const PfGemmEnv pf = pf_gemm_env();
-            if (pf.pf_on && T >= pf.min_t && strata_pf_gemm_f16(X, W, Y, T, N, K, ldy, beta, stream_)) return;   // S23: opt-in
+            if (pf.pf_on && T >= pf.min_t && strata_pf_gemm_f16(X, W, Y, T, N, K, ldy, beta, stream_)) {
+                if (pfg_ld) *pfg_ld = K;
+                return;  // S23: opt-in
+            }
         }
         if (wf.wmma_on && !wf.wmma_v2 && strata_wmma_gemm_f16(X, W, Y, T, N, K, ldy, beta, stream_)) {
             return;
@@ -854,9 +858,13 @@ void Gemm::f16_inplace(const uint16_t* X, const uint16_t* W, float* Y, int64_t T
 }
 
 bool Gemm::native_shared_pfg(const uint16_t* x, const void* gate, const void* up, uint16_t* h,
-                             int64_t t, int64_t n, int64_t k) {
+                             int64_t t, int64_t n, int64_t k, int64_t* eligible_ld) {
+    if (eligible_ld) *eligible_ld = 0;
 #if defined(STRATA_USE_HIP) && defined(STRATA_WMMA_GFX11) && !defined(STRATA_PREFILL_MMQ)
-    if (t < shared_pfg::kMinTokens || !env_cfg::flag_default_off("STRATA_PF_SHARED_PFG")) return false;
+    const bool enabled = env_cfg::flag_default_off("STRATA_PF_SHARED_PFG");
+    const char* setting = eligible_ld && !enabled ? std::getenv("STRATA_PF_SHARED_PFG") : nullptr;
+    const bool control = setting && std::strcmp(setting, "0") == 0;
+    if (t < shared_pfg::kMinTokens || (!enabled && !control)) return false;
     const PfGemmEnv pf = pf_gemm_env();
     if (!pf.pf_on || t < pf.min_t || wmma_gemm_flags().wmma_v2 || f16_io_ || side_scratch_ ||
         env_cfg::f16_range() || env_cfg::dbg_nan() || env_cfg::flag_default_off("STRATA_COLD_TRACE")) return false;
@@ -868,6 +876,8 @@ bool Gemm::native_shared_pfg(const uint16_t* x, const void* gate, const void* up
         ((reinterpret_cast<uintptr_t>(gate) | reinterpret_cast<uintptr_t>(up) | reinterpret_cast<uintptr_t>(h)) & 1u) != 0u ||
         !strata_pf_shared_pfg_available()) return false;
     const int64_t ld = shared_pfg::weight_stride(pf.pad_on);
+    if (eligible_ld) *eligible_ld = ld;
+    if (control) return false;
     uint16_t* const w_up = scratch_ + n * ld;
     constexpr int q8_0 = 8;
     // The reference's decoder handles plain and registered packed Q8_0.
@@ -899,7 +909,8 @@ bool Gemm::native_shared_pfg(const uint16_t* x, const void* gate, const void* up
 }
 
 void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float* Y, int64_t T, int64_t N, int64_t K,
-                  int64_t ldy, float beta, int64_t ldx) {
+                  int64_t ldy, float beta, int64_t ldx, int64_t* pfg_ld) {
+    if (pfg_ld) *pfg_ld = 0;
 #ifdef STRATA_USE_HIP
     // S23 (opt-in STRATA_PF_PAD=1, with STRATA_PF_GEMM=1 on chunks of STRATA_PF_SWITCH_MIN_T+ tokens): the weight
     // dequantized into the scratch with row stride K + 64 halves, so no 4 KB-multiple stride camps on the memory
@@ -914,7 +925,10 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
             if (strata::kernels::dequant_f16_ld(ggml_type, W_blocks, 0, N, K, ldw, scratch_, stream_)) {
                 const bool ran = strata_pf_gemm_f16_ld(X, ldx > 0 ? ldx : K, scratch_, ldw, Y, T, N, K, ldy, beta, stream_);
                 if (side_scratch_) (void) cudaEventRecord((cudaEvent_t) side_free_[0], (cudaStream_t) stream_);
-                if (ran) return;
+                if (ran) {
+                    if (pfg_ld) *pfg_ld = ldw;
+                    return;
+                }
             }
         }
     }
@@ -1094,7 +1108,7 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
         return;
     }
     strata::kernels::dequant_f16(ggml_type, W_blocks, 0, N, K, scratch_, stream_);
-    f16(X, scratch_, Y, T, N, K, ldy, beta);
+    f16(X, scratch_, Y, T, N, K, ldy, beta, pfg_ld);
 }
 
 }  // namespace strata::prefill

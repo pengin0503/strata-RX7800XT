@@ -6,6 +6,7 @@
 #include "strata/ngram/ple_keepalive.hpp"
 #include "strata/ngram/ple_cp2.hpp"
 #include "strata/platform/aux_cpus.hpp"
+#include "strata/platform/cgroup_mem.hpp"
 #include "strata/core/progress.hpp"   // #4682: a completed table read is progress for the serve watchdog
 
 #include <algorithm>
@@ -212,6 +213,48 @@ void free_nopin_ram(uint8_t* ptr) noexcept {
 #else
     std::free(ptr);
 #endif
+}
+
+// Admission for both raw and compressed resident tables: do not count
+// host MemAvailable in excess of the cgroup's available room.
+bool resident_ram_fits(uint64_t bytes, std::string& reason) {
+    uint64_t headroom = 2ull << 30;
+    if (const char* env = std::getenv("STRATA_PLE_RAM_NOPIN_HEADROOM_MIB"); env && *env) {
+        errno = 0;
+        char* end = nullptr;
+        const long long mib = std::strtoll(env, &end, 10);
+        if (end != env && !*end && mib >= 0 && (errno == 0 || errno == ERANGE)) {
+            const uint64_t max = (std::numeric_limits<uint64_t>::max)();
+            headroom = uint64_t(mib) >= (max >> 20) ? max : uint64_t(mib) << 20;
+        }
+    }
+    uint64_t available = (std::numeric_limits<uint64_t>::max)();
+#ifdef _WIN32
+    MEMORYSTATUSEX ms{};
+    ms.dwLength = sizeof(ms);
+    if (GlobalMemoryStatusEx(&ms))
+        available = std::min<uint64_t>(ms.ullAvailPhys, ms.ullAvailPageFile);
+#elif defined(__linux__)
+    if (std::ifstream meminfo("/proc/meminfo"); meminfo) {
+        std::string line;
+        while (std::getline(meminfo, line)) {
+            unsigned long long kib = 0;
+            if (std::sscanf(line.c_str(), "MemAvailable: %llu kB", &kib) == 1 && kib <= (available >> 10)) {
+                available = uint64_t(kib) << 10;
+                break;
+            }
+        }
+    }
+    const auto room = strata::platform::cgroup_mem::probe_cgroup_room(0);
+    // Even tiny quotas count, regardless of 'limited' classification.
+    available = std::min(available, room.available_bytes);
+#endif
+    if (bytes <= available && headroom <= available - bytes) return true;
+    char msg[192];
+    std::snprintf(msg, sizeof msg, "%.2f GiB table exceeds available RAM/commit (%.2f GiB) after %.2f GiB headroom",
+                  double(bytes) / 1073741824.0, double(available) / 1073741824.0, double(headroom) / 1073741824.0);
+    reason = msg;
+    return false;
 }
 
 #ifdef __linux__
@@ -1460,6 +1503,11 @@ bool PleReader::open(const std::string& path, uint64_t table_offset, uint64_t n_
             return false;
 #endif
         }
+        std::string refusal;
+        if (!resident_ram_fits(payload_bytes, refusal)) {
+            err = "PleReader: cannot load STRATA_PLE_CP2_PATH: " + refusal;
+            return false;
+        }
         uint8_t* buf = alloc_nopin_ram(static_cast<size_t>(payload_bytes));
         if (buf == nullptr) {
             err = "PleReader: failed to allocate non-pinned RAM for .ple2 table";
@@ -1531,68 +1579,10 @@ bool PleReader::open(const std::string& path, uint64_t table_offset, uint64_t n_
         if (file_ok) file_sz = static_cast<uint64_t>(raw_sz);
 #endif
         if (file_ok && table_offset <= file_sz && total_bytes <= file_sz - table_offset) {
-            bool nopin_ram_ok = true;
-#if defined(_WIN32) || defined(__linux__)
-            uint64_t headroom_bytes = 2048ull * 1024ull * 1024ull;
-            if (const char* hr_env = std::getenv("STRATA_PLE_RAM_NOPIN_HEADROOM_MIB");
-                hr_env != nullptr && hr_env[0] != '\0') {
-                errno = 0;
-                char* end = nullptr;
-                const long long hr_mib = std::strtoll(hr_env, &end, 10);
-                if (end != hr_env && *end == '\0') {
-                    if (errno == ERANGE && hr_mib > 0) {
-                        headroom_bytes = (std::numeric_limits<uint64_t>::max)();
-                    } else if (errno == 0 && hr_mib >= 0) {
-                        const uint64_t mib = static_cast<uint64_t>(hr_mib);
-                        constexpr uint64_t kMaxMib = (std::numeric_limits<uint64_t>::max)() >> 20;
-                        headroom_bytes = (mib >= kMaxMib) ? (std::numeric_limits<uint64_t>::max)() : (mib << 20);
-                    }
-                }
-            }
-#endif
-#ifdef _WIN32
-            MEMORYSTATUSEX ms{};
-            ms.dwLength = sizeof(ms);
-            if (GlobalMemoryStatusEx(&ms)) {
-                const uint64_t avail_phys = static_cast<uint64_t>(ms.ullAvailPhys);
-                const uint64_t avail_commit = static_cast<uint64_t>(ms.ullAvailPageFile);
-                const bool phys_ok = total_bytes <= avail_phys && (avail_phys - total_bytes) >= headroom_bytes;
-                const bool commit_ok = total_bytes <= avail_commit && (avail_commit - total_bytes) >= headroom_bytes;
-                if (!phys_ok || !commit_ok) {
-                    nopin_ram_ok = false;
-                    std::fprintf(stderr,
-                                 "PleReader: STRATA_PLE_RAM_NOPIN=1 OOM guard refused %.2f GiB "
-                                 "(avail_phys=%.2f GiB, avail_commit=%.2f GiB, headroom=%.2f GiB); skipping RAM load\n",
-                                 static_cast<double>(total_bytes) / (1024.0 * 1024.0 * 1024.0),
-                                 static_cast<double>(avail_phys) / (1024.0 * 1024.0 * 1024.0),
-                                 static_cast<double>(avail_commit) / (1024.0 * 1024.0 * 1024.0),
-                                 static_cast<double>(headroom_bytes) / (1024.0 * 1024.0 * 1024.0));
-                }
-            }
-#elif defined(__linux__)
-            std::ifstream meminfo("/proc/meminfo");
-            if (meminfo.is_open()) {
-                std::string line;
-                while (std::getline(meminfo, line)) {
-                    if (line.rfind("MemAvailable:", 0) == 0) {
-                        unsigned long long avail_kib = 0;
-                        if (std::sscanf(line.c_str() + 13, "%llu", &avail_kib) == 1) {
-                            const uint64_t avail_bytes = static_cast<uint64_t>(avail_kib) * 1024ull;
-                            if (total_bytes > avail_bytes || (avail_bytes - total_bytes) < headroom_bytes) {
-                                nopin_ram_ok = false;
-                                std::fprintf(stderr,
-                                             "PleReader: STRATA_PLE_RAM_NOPIN=1 OOM guard refused %.2f GiB "
-                                             "(MemAvailable=%.2f GiB, headroom=%.2f GiB); skipping RAM load\n",
-                                             static_cast<double>(total_bytes) / (1024.0 * 1024.0 * 1024.0),
-                                             static_cast<double>(avail_bytes) / (1024.0 * 1024.0 * 1024.0),
-                                             static_cast<double>(headroom_bytes) / (1024.0 * 1024.0 * 1024.0));
-                            }
-                        }
-                        break;
-                    }
-                }
-            }
-#endif
+            std::string refusal;
+            const bool nopin_ram_ok = resident_ram_fits(total_bytes, refusal);
+            if (!nopin_ram_ok)
+                std::fprintf(stderr, "PleReader: STRATA_PLE_RAM_NOPIN=1 refused: %s; skipping RAM load\n", refusal.c_str());
             uint8_t* buf = nopin_ram_ok ? alloc_nopin_ram(static_cast<size_t>(total_bytes)) : nullptr;
             if (buf != nullptr) {
 #ifdef __linux__

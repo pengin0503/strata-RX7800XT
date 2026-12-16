@@ -6,6 +6,7 @@ apply an otherwise valid JSON body.
 """
 import json
 import socket
+import tracemalloc
 import unittest
 from pathlib import Path
 
@@ -56,6 +57,36 @@ class ChunkedBody(unittest.TestCase):
 
     def chat(self, extra: bytes, body: bytes):
         return self.send(b"/v1/chat/completions HTTP/1.1" + CRLF + b"Content-Type: application/json" + CRLF + extra, body)
+
+    def test_chunked_accumulator_only_keeps_one_body(self):
+        n, size = 192, 16384
+
+        class Body:
+            chunks = 0
+
+            def readline(self, _):
+                if self.chunks < n:
+                    self.chunks += 1
+                    return b"4000\r\n"
+                if self.chunks == n:
+                    self.chunks += 1
+                    return b"0\r\n"
+                return b"\r\n"
+
+            def read(self, num):
+                return b"\r\n" if num == 2 else bytes([self.chunks]) * num
+
+        handler = object.__new__(self.httpd.RequestHandlerClass)
+        handler.rfile = Body()
+        tracemalloc.start()
+        try:
+            body = handler._read_chunked(n * size)
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        self.assertEqual(len(body), n * size)
+        self.assertEqual(body[::size], bytes(range(1, n + 1)))
+        self.assertLess(peak, n * size * 1.5)
 
     def test_a_chunked_chat_request_is_read(self):
         req = json.dumps({"messages": [{"role": "user", "content": "hi"}], "max_tokens": 20}).encode()

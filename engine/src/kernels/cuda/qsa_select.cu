@@ -479,23 +479,32 @@ bool qsa_block_topk_cluster(const float* scores, const int32_t* steps, int64_t n
 }
 
 #if defined(__HIPCC__) && defined(STRATA_USE_HIP) && defined(__linux__)
-bool try_qsa_block_topk_wide_masks(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks,
-                                  int64_t cap, const QsaShapes& s, int32_t* ids, void* stream) {
+static bool qsa_wide_masks_eligible(int64_t nq, int64_t max_blocks, int64_t cap, const QsaShapes& s) {
     if (nq <= 0 || max_blocks <= 0 || max_blocks > QsaWideMasks::kMaxPitch ||
-        s.idx_block != R || s.idx_top_k != 2048 || cap != 2051 || !env_is_1("STRATA_QSA_WIDE_MASKS"))
-        return false;
+        s.idx_block != R || s.idx_top_k != 2048 || cap != 2051) return false;
     const auto* device = qsa_current_device_props();
-    if (!device || device->warp_size != 32 || !gfx_arch_is(device->gcn_arch_name, "gfx1101")) return false;
+    return device && device->warp_size == 32 && gfx_arch_is(device->gcn_arch_name, "gfx1101");
+}
+
+static void qsa_launch_wide_masks(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks,
+                                 int64_t cap, int32_t* ids, void* stream) {
     block_topk_wide_kernel<false, true><<<(unsigned) nq, TK_T, 0, (cudaStream_t) stream>>>(scores, steps, max_blocks, cap, ids);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) { std::fprintf(stderr, "qsa_block_topk mask replay: %s\n", cudaGetErrorString(e)); std::exit(1); }
+}
+
+bool try_qsa_block_topk_wide_masks(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks,
+                                  int64_t cap, const QsaShapes& s, int32_t* ids, void* stream) {
+    if (!env_is_1("STRATA_QSA_WIDE_MASKS") || !qsa_wide_masks_eligible(nq, max_blocks, cap, s)) return false;
+    qsa_launch_wide_masks(scores, steps, nq, max_blocks, cap, ids, stream);
     return true;
 }
 #endif
 
 static void qsa_block_topk_impl(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks,
                                 int64_t cap, const QsaShapes& s, int32_t* ids, void* stream, int64_t active_blocks,
-                                bool old, [[maybe_unused]] bool long_decode = false) {
+                                bool old, [[maybe_unused]] bool long_decode = false,
+                                [[maybe_unused]] int* observed_masks = nullptr) {
     // keys in registers when every query's blocks fit (contexts up to ~135K cells), else (CUDA) the same threads
     // reading them from memory; the same ids. STRATA_TOPK_OLD=1: the original kernel
     if (nq <= 0) return;
@@ -578,7 +587,18 @@ static void qsa_block_topk_impl(const float* scores, const int32_t* steps, int64
 #if defined(__HIPCC__) && defined(STRATA_USE_HIP) && defined(__linux__)
         // Decode opts into a length-keyed graph variant; no live positions
         // are latched in arguments. Prefill already knows each tile's bound.
-        if ((long_decode || (counted && reach >= 32768)) &&
+        const int trial = long_decode ? qsa_verify_masks_mode(std::getenv("STRATA_VERIFY_QSA_WIDE_MASKS")) : -1;
+        if (trial >= 0 && qsa_wide_masks_eligible(nq, max_blocks, cap, s)) {
+            // Explicitly select the matched stock wide kernel or the
+            // mask replay; only an eligible stock dispatch can witness A.
+            if (trial == 1) qsa_launch_wide_masks(scores, steps, nq, max_blocks, cap, ids, stream);
+            else block_topk_wide_kernel<false><<<(unsigned) nq, TK_T, 0, (cudaStream_t) stream>>>(scores, steps, max_blocks, cap, ids);
+            const cudaError_t e = cudaGetLastError();
+            if (e != cudaSuccess) { std::fprintf(stderr, "qsa_block_topk wide trial: %s\n", cudaGetErrorString(e)); std::exit(1); }
+            if (observed_masks) *observed_masks = trial;
+            return;
+        }
+        if (trial < 0 && (long_decode || (counted && reach >= 32768)) &&
             try_qsa_block_topk_wide_masks(scores, steps, nq, max_blocks, cap, s, ids, stream)) {
             static thread_local bool reported[2]{};
             if (!reported[long_decode]) {
@@ -808,7 +828,8 @@ int64_t qsa_topk_multi_scratch_ints(int64_t nq) {
 }
 
 void qsa_block_topk_long(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
-                         const QsaShapes& s, int32_t* ids, void* stream, int64_t active_blocks, int32_t* multi_scratch) {
+                         const QsaShapes& s, int32_t* ids, void* stream, int64_t active_blocks, int32_t* multi_scratch, int* observed_masks) {
+    if (observed_masks) *observed_masks = -1;
     if (nq <= 0) return;
     // several CTAs per query through the caller's scratch (decode calls: no active count, a few queries)
     const bool old = topk_old_env();
@@ -819,7 +840,7 @@ void qsa_block_topk_long(const float* scores, const int32_t* steps, int64_t nq, 
             qsa_block_topk_multi(scores, steps, nq, max_blocks, cap, ids, stream, multi_scratch))
             return;
     }
-    qsa_block_topk_impl(scores, steps, nq, max_blocks, cap, s, ids, stream, active_blocks, old, active_blocks <= 0);
+    qsa_block_topk_impl(scores, steps, nq, max_blocks, cap, s, ids, stream, active_blocks, old, active_blocks <= 0, observed_masks);
 }
 
 void qsa_block_scores_long(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps, int64_t nq,

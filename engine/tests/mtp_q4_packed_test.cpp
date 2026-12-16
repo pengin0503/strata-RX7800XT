@@ -1,6 +1,8 @@
 #include "strata/kernels/mtp_q4_packed.hpp"
 #include <array>
 #include <cstdio>
+#include <limits>
+#include <numeric>
 #include <random>
 #include <vector>
 
@@ -8,6 +10,29 @@ namespace p = strata::kernels::mtp_q4_packed;
 #define CHECK(expr) do { if (!(expr)) { std::fprintf(stderr, "failed at line %d: %s\n", __LINE__, #expr); return 1; } } while (0)
 
 int main() {
+    constexpr auto inf = std::numeric_limits<float>::infinity();
+    constexpr auto nan = std::numeric_limits<float>::quiet_NaN();
+    CHECK(p::better_id(-inf, 6, -inf, 5, 6));
+    CHECK(p::better_id(inf, 2, inf, 1, 6));
+    CHECK(p::better_id(+0.f, 2, -0.f, 1, 6));
+    CHECK(!p::better_id(-inf, 6, nan, 0, 6));
+    CHECK(!p::better_id(+0.f, 0, inf, 6, 6));
+    CHECK(!p::better_id(-0.f, 1, +0.f, 2, 6));
+    // ID-only must not treat a signed-zero tie as unequal or drop -Inf.
+    const std::vector<float> logits{nan, -inf, -0.f, +0.f, inf, inf};
+    for (int n = 1; n <= int(logits.size()); ++n) {
+        const int expected[] = {1, 1, 2, 2, 4, 4};
+        std::vector<int> order(n);
+        std::iota(order.begin(), order.end(), 0);
+        do {
+            int pick = n;
+            float score = -inf;
+            for (int i : order) if (p::better_id(score, pick, logits[i], i, n)) {
+                pick = i; score = logits[i];
+            }
+            CHECK(pick == expected[n-1]);
+        } while (std::next_permutation(order.begin(), order.end()));
+    }
     CHECK(p::eligible("1", "gfx1101:xnack-", 32, 2048, 95324, 1680));
     CHECK(!p::eligible(nullptr, "gfx1101", 32, 2048, 95324, 1680));
     CHECK(!p::eligible("10", "gfx1101", 32, 2048, 95324, 1680));

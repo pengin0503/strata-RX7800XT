@@ -101,6 +101,55 @@ class SettingsRules(unittest.TestCase):
 
 
 class CatalogRules(unittest.TestCase):
+    def test_known_free_space_never_reprobes_the_host(self):
+        with Home():
+            cat = catalog({**HW_12, "disk_free_gb": 600.0})
+            with mock.patch.object(cat.strata, "disk_free") as probe:
+                self.assertEqual(cat.hardware()["disk_free_gb"], 600.0)
+            probe.assert_not_called()
+
+    def test_installed_tag_needs_weights_and_pack_not_optional_reads(self):
+        from strata_control import discovery
+        with Home():
+            cat = catalog(HW_12)
+            model = cat.root / "local.gguf"
+            model.write_bytes(b"weights")
+            pack = cat.root / "local-pack"
+            pack.mkdir()
+            conf = cat.root / "strata-local.json"
+            conf.write_text(json.dumps({"args": ["--native", str(model), "--pack", str(pack),
+                                                 "--mtp", str(cat.root / "absent-mtp")]}))
+            with mock.patch.object(discovery, "_mtp_ready", wraps=discovery._mtp_ready) as mtp, \
+                    mock.patch.object(discovery, "data_dir_of", wraps=discovery.data_dir_of) as where:
+                self.assertTrue(cat.installed_with_files("local"))
+                model.unlink()
+                self.assertFalse(cat.installed_with_files("local"))
+            mtp.assert_not_called()
+            where.assert_not_called()
+
+    def test_disk_planning_only_touches_sizes_that_might_not_fit(self):
+        from strata_cli.launch.catalog import ModelRow
+        def row(family, label, download):
+            return ModelRow(family, family, label, label, "", download, 0, 0, 0,
+                            "fits", "fits", False, False, False)
+
+        with Home():
+            cat = catalog(HW_12)
+            plans = [row("hy4-flash", "SQ-64", 100), row("hy4-flash", "SQ-128", 120),
+                     row("qwen", "tiny", 1)]
+            with mock.patch.object(cat, "data_dir", return_value=cat.root) as base, \
+                    mock.patch.object(cat, "model_folder", return_value=cat.root) as folders, \
+                    mock.patch("strata_cli.launch.catalog.os.scandir", wraps=os.scandir) as scans:
+                cat.apply_disk(plans, {"disk_free_gb": 40})
+            self.assertEqual([r.verdict for r in plans], ["disk", "disk", "fits"])
+            self.assertEqual([c.args[1] for c in folders.call_args_list], ["hy4-flash"] * 2)
+            scans.assert_called_once_with(cat.root)
+            base.assert_called_once()
+            with mock.patch.object(cat, "data_dir") as base:
+                cat.apply_disk(plans, {"disk_free_gb": 4096})
+            self.assertEqual([r.verdict for r in plans], ["fits", "fits", "fits"])
+            base.assert_not_called()
+
     def test_one_source_of_truth_and_fit_numbers(self):
         with Home():
             cat = catalog(HW_12)

@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 
 namespace strata::kernels {
 namespace {
@@ -200,8 +201,14 @@ __device__ __forceinline__ void resolve_body(KvStreamMap m, const int32_t* __res
                                              const int32_t* __restrict__ steps, int n_q, int cap, int page_size) {
     __shared__ int s_nmiss, s_lookups, s_cut;
     __shared__ __align__(16) int warp_sums[32];
-    int epoch = m.ctl[0] + 1;
-    if (epoch <= 0) epoch = 1;
+    const int32_t prior = m.ctl[0];
+    const int32_t epoch = kv_epoch_successor(prior);
+    if (kv_epoch_needs_clear(prior)) {
+        for (int64_t j = threadIdx.x; j < m.n_slots; j += RT) m.slot_stamp[j] = -1;
+        // Retire global-memory stamp stores; the ordinary LDS-only
+        // barrier below does not provide this memory ordering.
+        __syncthreads();
+    }
     if (threadIdx.x == 0) { s_nmiss = 0; s_lookups = 0; }
     kv_stream_lds_barrier();
     // 1. hits take this epoch and their reference bit; a missing block is claimed exactly once (-1 -> -2).
@@ -754,10 +761,11 @@ KvStreamCounters kv_stream_counters(const KvStreamMap& m) {
     int32_t c[kKvCtlInts] = {};
     KvStreamCounters r;
     if (m.ctl == nullptr || cudaMemcpy(c, m.ctl, sizeof(c), cudaMemcpyDeviceToHost) != cudaSuccess) return r;
-    const unsigned long long* u = reinterpret_cast<const unsigned long long*>(c + 4);
-    r.misses = u[0];
-    r.lookups = u[1];
-    r.calls = u[2];
+    // The wire image is an int32 array, which need not have alignment
+    // or effective type suitable for a host uint64_t pointer.
+    std::memcpy(&r.misses, c + 4, sizeof(r.misses));
+    std::memcpy(&r.lookups, c + 6, sizeof(r.lookups));
+    std::memcpy(&r.calls, c + 8, sizeof(r.calls));
     r.overflow = c[3] != 0;
     r.overflow_count = (uint32_t) c[3];
     return r;

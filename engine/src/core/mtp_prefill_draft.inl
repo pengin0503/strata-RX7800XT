@@ -141,6 +141,13 @@ bool MtpDrafter::capture_fixed_pair(int T, std::string& err) {
 }
 #endif
 
+// The production flag still works outside measurement. Only these
+// ordinary serial round/step graphs may contribute to the A/B receipt.
+static MtpFrontTrial mtp_live_attention_probe() {
+    return env_flag_1("STRATA_AB_DECODE_PROBE")
+        ? mtp_front_trial(std::getenv("STRATA_MTP_ATTN_LIVE_CHUNKS")) : MtpFrontTrial::None;
+}
+
 bool MtpDrafter::capture_round(int T, bool coupled, std::string& err) {
     if (T < 1 || T > max_t_ || T >= 9) { err = "mtp: round T out of range"; return false; }
     const bool eager = mtp_hip_graph_disabled();
@@ -170,6 +177,8 @@ bool MtpDrafter::capture_round(int T, bool coupled, std::string& err) {
     const float* residual = flow.stage(in, cs_);
     MtpFrontTrial qkv = MtpFrontTrial::None, shared_q81 = MtpFrontTrial::None;
     const bool observe_shared = !coupled && !force_on_ && shared_q81_requested_ != MtpFrontTrial::None;
+    const bool observe_attention = !coupled && !force_on_ && mtp_live_attention_probe() != MtpFrontTrial::None;
+    int live_attention = -1;
     bool query_ready = false, published = false;
     ok = record_front(T, 0, residual, cs_, err, false, !coupled && !force_on_ ? &qkv : nullptr, &query_ready);
     if (ok) {
@@ -181,7 +190,8 @@ bool MtpDrafter::capture_round(int T, bool coupled, std::string& err) {
         coupled_rec_ = coupled;
         coupled_j_ = 0;
         ok = record_rest(flow.step_row(max_t_), flow, cs_, err, query_ready,
-                         observe_shared ? &shared_q81 : nullptr, retain ? &published : nullptr);
+                         observe_shared ? &shared_q81 : nullptr, retain ? &published : nullptr,
+                         observe_attention ? &live_attention : nullptr);
         coupled_rec_ = false;
     }
     if (ok && !published) publish_draft(0, flow);
@@ -192,6 +202,7 @@ bool MtpDrafter::capture_round(int T, bool coupled, std::string& err) {
     if (!coupled) {
         qkv_trial_[0][T] = qkv;
         shared_q81_trial_[0][T] = shared_q81;
+        live_attention_trial_[0][T] = uint8_t(live_attention + 1);
         fused_serial_tail_[0][T] = published;
     }
     return true;
@@ -219,11 +230,14 @@ bool MtpDrafter::capture_step(int j, bool coupled, std::string& err) {
     g_mp.base = j < kMpGraphs ? j : -1;
     MtpFrontTrial qkv = MtpFrontTrial::None, shared_q81 = MtpFrontTrial::None;
     const bool observe_shared = !coupled && !force_on_ && shared_q81_requested_ != MtpFrontTrial::None;
+    const bool observe_attention = !coupled && !force_on_ && mtp_live_attention_probe() != MtpFrontTrial::None;
+    int live_attention = -1;
     bool query_ready = false, published = false;
     bool ok = record_front(1, row, flow.next(R_, Rin_), cs_, err, false,
                            !coupled && !force_on_ ? &qkv : nullptr, &query_ready) &&
               record_rest(row, flow, cs_, err, query_ready,
-                          observe_shared ? &shared_q81 : nullptr, retain ? &published : nullptr);
+                          observe_shared ? &shared_q81 : nullptr, retain ? &published : nullptr,
+                         observe_attention ? &live_attention : nullptr);
     coupled_rec_ = false;
     if (ok && !published) publish_draft(j, flow);
     if (ok) g_mp.stamp(16, cs_);
@@ -233,6 +247,7 @@ bool MtpDrafter::capture_step(int j, bool coupled, std::string& err) {
     if (!coupled) {
         qkv_trial_[1][j] = qkv;
         shared_q81_trial_[1][j] = shared_q81;
+        live_attention_trial_[1][j] = uint8_t(live_attention + 1);
         fused_serial_tail_[1][j] = published;
     }
     return true;
@@ -240,7 +255,7 @@ bool MtpDrafter::capture_step(int j, bool coupled, std::string& err) {
 
 void MtpDrafter::kv_restore(int64_t upto) {
     const OnDevice on_device(device_);
-    (void) mtp_tail_wait(this, nullptr);
+    if (!wait_tail(nullptr)) return;
     if (st_.kv_mode != 2 || upto <= 0) return;
     // the ring's blocks below `upto`, from the host copy: a checkpoint resume may have left later cells in them
     const strata::kernels::QsaShapes s = shapes_of(*g_);
@@ -366,6 +381,9 @@ bool MtpDrafter::prefill(const float* R_rows, const int32_t* next_tokens, int64_
         ms_prefill += ms_since(t0);
         return true;
     }
+    // This mapped path shares its host records with a zero-sync draft.
+    // FIFO alone protects device buffers, not these host writes.
+    if (first < n && !wait_tail(&err)) return false;
     for (int64_t c = first; c < n;) {
         const int T = (int) std::min<int64_t>(max_t_, n - c);
         if (!capture_prefill(T, err)) return false;
@@ -476,10 +494,17 @@ bool MtpDrafter::enable_fixed_t3(const std::vector<int64_t>& prompt) {
 
 int MtpDrafter::stage_unused_probability_mode(int requested) {
 #if defined(STRATA_USE_HIP) && defined(__linux__) && !defined(STRATA_HIP_GFX906)
+    // Optional extension of the existing confidence-safety contract.
+    // Keep the packed ordered-softmax route entirely separate.
+    const bool packed_ids = dhead_q4_packed_ && n_dvocab_ == 95324 &&
+        mtp_front_trial(std::getenv("STRATA_MTP_Q4_PACKED_IDS")) == MtpFrontTrial::Candidate &&
+        mtp_q4_fused_argmax_on() &&
+        !strata::kernels::mtp_q4_packed::ordered_eligible(std::getenv("STRATA_MTP_Q4_ORDERED"), (int)n_dvocab_, 1);
     if (requested < 0 || requested > 1 || unused_probability_mode_ >= 0 || rounds ||
         fixed_t3_ != strata::spec::FixedT3::off || !g_ || g_->n_embd != 2048 || !native_experts_ ||
-        !owns_draft_head_ || !dhead_ || !dvocab_ || n_dvocab_ != 95324 || q4_head_ ||
-        dhead_q4_packed_ || force_on_ || chain_rule_ || coupled_active_ || max_t_ < 2 || max_t_ > 8 ||
+        !owns_draft_head_ || !dhead_ || !dvocab_ || n_dvocab_ != 95324 ||
+        ((q4_head_ || dhead_q4_packed_) && !packed_ids) || force_on_ || chain_rule_ ||
+        coupled_active_ || max_t_ < 2 || max_t_ > 8 ||
         max_drafts_ < 1 || mtp_catchup_all() || mtp_adaptive_spec_enabled() || mtp_distill::capture_path() ||
         top2_env() || env_flag_1("STRATA_QWEN4_DRAFT_HEAD2") || env_flag_1("STRATA_MTP_ROUND_CHAIN") ||
         env_flag_1("STRATA_MTP_PROFILE") || env_flag_1("STRATA_DRAFT_TIMING")) return -1;
@@ -499,8 +524,11 @@ int MtpDrafter::stage_unused_probability_mode(int requested) {
 }
 
 void MtpDrafter::report_unused_probability() const {
-    if (unused_probability_mode_ >= 0 && unused_probability_steps_ > 0)
-        std::fprintf(stderr, "strata mtp: unused probability mode=%d rows=%lld neural=%lld\n",
+    if (unused_probability_mode_ < 0 || unused_probability_steps_ <= 0) return;
+    std::fprintf(stderr, "strata mtp: unused probability mode=%d rows=%lld neural=%lld\n",
+                 unused_probability_mode_, (long long) n_dvocab_, (long long) unused_probability_steps_);
+    if (dhead_q4_packed_)
+        std::fprintf(stderr, "strata mtp: packed Wave32 IDs mode=%d rows=%lld completed=%lld\n",
                      unused_probability_mode_, (long long) n_dvocab_, (long long) unused_probability_steps_);
 }
 
@@ -510,6 +538,19 @@ void MtpDrafter::report_shared_q81() const {
     std::fprintf(stderr, "strata mtp: shared routed Q8_1 mode=%u rows=1 completed=%llu ineligible=%llu\n",
                  mode - 1, (unsigned long long) shared_q81_completed_[mode],
                  (unsigned long long) (shared_q81_completed_[0] + shared_q81_completed_[3 - mode]));
+}
+
+void MtpDrafter::report_live_attention_chunks() const {
+    using namespace strata::kernels::mtp_attn_live;
+    const auto trial = mtp_live_attention_probe();
+    if (trial == MtpFrontTrial::None || g_ == nullptr) return;
+    const unsigned mode = unsigned(trial);
+    const uint64_t good = live_attention_completed_[mode];
+    const uint64_t refused = live_attention_completed_[0] + live_attention_completed_[3 - mode];
+    if (!good && !refused) return;
+    std::fprintf(stderr, "strata mtp: live attention chunks mode=%u cap=%lld groups=%d heads=%lld completed=%llu ineligible=%llu\n",
+                 mode - 1, (long long) cap_, grid_chunks(int(cap_ / kCellsPerChunk), int(g_->n_head_kv)),
+                 (long long) g_->n_head_kv, (unsigned long long) good, (unsigned long long) refused);
 }
 
 void MtpDrafter::observe_fixed_t3(int accepted) {
@@ -558,7 +599,20 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
     // near the context's end the round drafts only the cells that exist
     int max_steps = (int) std::max<int64_t>(0, std::min<int64_t>(std::min(max_t_ - 1, max_drafts_), st_.max_cells - (p + a)));
     const bool distill_cap = mtp_distill::capture_path() != nullptr;
-    if (!distill_cap) max_steps = mtp_adaptive_spec_cap(this, p, a, max_steps);
+    if (!distill_cap) max_steps = mtp_adaptive_spec_cap(adaptive_spec_, p, a, max_steps);
+    if (max_steps == 0) {
+        // The old path prepared a round graph and overwrote its input
+        // records, but never replayed it. Nothing consumes those records.
+        if (!wait_tail(&err)) return false;
+        const auto t0 = Clock::now();
+        std::fill_n(drafts, max_t_ - 1, 0);
+        if (probs) std::fill_n(probs, max_t_ - 1, 0.f);
+        if (n_drafts) *n_drafts = 0;
+        if (!distill_cap && mtp_adaptive_spec_enabled()) adaptive_spec_.record(p, 0);
+        ms_draft += ms_since(t0);
+        ++rounds;
+        return true;
+    }
     bool joined_pair = false;
 #if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
     const MtpRowFlow route{direct_rows_ && !cp, T};
@@ -578,7 +632,7 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
         for (int j = 1; j < max_steps; ++j)
             if (!capture_step(j, cp, err)) return false;
     }
-    if (!mtp_tail_wait(this, &err)) return false;
+    if (!wait_tail(&err)) return false;
     const Clock::time_point t0 = Clock::now();
     const int64_t NH = g_->n_head;
     std::copy_n(tokens, T, h_tok_);
@@ -702,7 +756,7 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
         if (neural < max_steps) prefetch_ple(drafts[1]);
         const bool skip_fast_tail = zero_sync && !force_on_ && !distill_cap && all_ready;
         if (skip_fast_tail) {
-            if (!mtp_tail_record(this, cs_) && cudaStreamSynchronize(cs_) != cudaSuccess) {
+            if (!record_tail() && cudaStreamSynchronize(cs_) != cudaSuccess) {
                 err = std::string("mtp draft: ") + cudaGetErrorString(cudaGetLastError());
                 return false;
             }
@@ -767,7 +821,7 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
         const Clock::time_point t_pre_sync = Clock::now();
         const bool skip_tail_sync = zero_sync && !dt && !g_mp.on && !force_on_ && !distill_cap;
         if (skip_tail_sync) {
-            if (!mtp_tail_record(this, cs_) && cudaStreamSynchronize(cs_) != cudaSuccess) {
+            if (!record_tail() && cudaStreamSynchronize(cs_) != cudaSuccess) {
                 err = std::string("mtp draft: ") + cudaGetErrorString(cudaGetLastError());
                 return false;
             }
@@ -823,7 +877,7 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
         static const int marker = std::fprintf(stderr, "strata mtp: direct residual rows\n");
         (void) marker;
     }
-    if (!distill_cap) mtp_adaptive_spec_record(this, p, n);
+    if (!distill_cap && mtp_adaptive_spec_enabled()) adaptive_spec_.record(p, n);
     if (unused_probability_mode_ >= 0) {
         for (int j = 0; j < n; ++j) {
             if (drafts[j] < 0 || drafts[j] >= n_vocab_) { err = "mtp: missing controlled draft output"; return false; }
@@ -838,6 +892,13 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
             const auto route = !cp && !joined_pair && drafts[j] >= 0 && drafts[j] < n_vocab_
                 ? shared_q81_trial_[j == 0 ? 0 : 1][j == 0 ? T : j] : MtpFrontTrial::None;
             ++shared_q81_completed_[unsigned(route)];
+        }
+    }
+    if (mtp_live_attention_probe() != MtpFrontTrial::None) {
+        for (int j = 0; j < neural_steps; ++j) {
+            const unsigned route = !cp && !joined_pair && drafts[j] >= 0 && drafts[j] < n_vocab_
+                ? live_attention_trial_[j == 0 ? 0 : 1][j == 0 ? T : j] : 0;
+            ++live_attention_completed_[route];
         }
     }
     if (retain_serial_tail_ && !cp && !joined_pair && !fused_serial_tail_reported_) {
@@ -876,7 +937,7 @@ bool MtpDrafter::lookup_context(const float* verified_R, const int32_t* outputs,
     const OnDevice on_device(device_);
     // A prior draft can return as soon as mapped IDs arrive. The old graph
     // must have finished with h_tok_/h_step_/h_pos_ before prefill uses them.
-    if (!mtp_tail_wait(this, &err)) return false;
+    if (!wait_tail(&err)) return false;
     // Match draft_long's partition of accepted rows, including the
     // last one-row pass after a wide lookup, to keep projection shapes.
     if (n_keep <= max_t_) {
@@ -978,6 +1039,7 @@ bool MtpDrafter::chain_launch(int T, const int32_t* tokens, int64_t p, int a, co
         for (int j = 1; j < n_out; ++j)
             if (step_exec_[j] == nullptr) { err = "mtp: chain graphs not prepared"; return false; }
     }
+    if (!wait_tail(&err)) return false;
     const Clock::time_point t0 = Clock::now();
     const int64_t NH = g_->n_head;
     for (int t = 0; t < T; ++t) {
@@ -1103,14 +1165,14 @@ bool MtpDrafter::draft_first(int T, const float* R_row, int32_t token, int64_t c
             return false;
         }
     int32_t stack_toks[32];
-    int32_t* tok_ptr = stack_toks;
+    int32_t* first_tokens = stack_toks;
     thread_local std::vector<int32_t> heap_toks;
     if (T <= 32) {
-        for (int t = 0; t < T; ++t) stack_toks[t] = token;
+        std::fill_n(stack_toks, T, token);
     } else {
         heap_toks.assign((size_t) T, token);
-        tok_ptr = heap_toks.data();
+        first_tokens = heap_toks.data();
     }
-    mtp_adaptive_spec_reset(this);
-    return draft(T, tok_ptr, cell, 0, drafts, err, probs, min_p, n_drafts, result);
+    adaptive_spec_ = {};
+    return draft(T, first_tokens, cell, 0, drafts, err, probs, min_p, n_drafts, result);
 }

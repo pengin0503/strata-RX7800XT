@@ -35,10 +35,15 @@ DEVICE_FILTERS = ("ROCR_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES", "CUDA_VISIBLE_D
 # Only contrasts that can run on both short and long prompts with common
 # inputs. Use bench_swift_q4lite.py alone for fixed-placement prefill arenas,
 # minimum-prompt dispatches, or branches that require a witnessed copy hit.
-STANDALONE_ARMS = bench.R26_DECODE_ARMS | bench.STREAMED_KV_ARMS | bench.PREFILL_LAYOUT_ARMS | bench.DRAFT_PREFILL_ARMS | bench.FIXED_T3_ARMS | bench.HC_EXACT_ARMS | bench.STRUCTURAL_PREFILL_ARMS | {
+# These live arms are valid at both lengths but require a fixed placement
+# and cannot use legacy trace bins. Do not advertise them as traced tests.
+UNTRACED_FIXED_ARMS = (bench.Q6_WIDE_ARMS.keys() | bench.PINNED_MTP_ARMS | bench.T4_PROB_ARMS | bench.HC_R17_MULTI |
+                       {"gdn-replay-prefix", "terminal-verify-commit", "hc-fold-multi",
+                        "hc-input-multi", "mtp-fuse-qkv"})
+STANDALONE_ARMS = (bench.PINNED_DECODE_ARMS - UNTRACED_FIXED_ARMS) | bench.STREAMED_KV_ARMS | bench.PREFILL_LAYOUT_ARMS | bench.DRAFT_PREFILL_ARMS | bench.FIXED_T3_ARMS | bench.HC_EXACT_ARMS | bench.STRUCTURAL_PREFILL_ARMS | {
     "ple-copy", "ple-q8-transfer", "ple-q8-image", "ple-q8-groups", "lt-warm", "nibble-layer", "shelf-qsa-dense",
     "qsa-pair-reload", "ple-compact-plan", "ple-flight-join", "ple-dense-read",
-    "mtp-lookup-handoff", "h11p-iq3-wide", "gdn-register-l2",
+    "mtp-lookup-handoff", "h11p-iq3-wide", "gdn-register-l2", "mtp-kv-no-inject", "qsa-merge-owner",
 }
 ARMS = sorted(k for k, (flag, *_) in bench.ARMS.items() if flag and k not in STANDALONE_ARMS)
 
@@ -188,18 +193,31 @@ def prepare(a, cache, prompt_cache=None, header_cache=None):
     if a.arm == "binary":
         a.candidate_binary = a.candidate_binary.absolute()
     modes = a.arm == bench.PLAIN_SPEC
-    require(modes == (a.prefill_8k is not None) == (a.expert_cache_slots is not None),
-            "--prefill-8k and --expert-cache-slots are required only with --plain-vs-spec")
+    fixed = a.arm in UNTRACED_FIXED_ARMS
+    require(modes == (a.prefill_8k is not None), "--prefill-8k is required only with --plain-vs-spec")
+    require((modes or fixed) == (a.expert_cache_slots is not None),
+            "--expert-cache-slots is required for --plain-vs-spec or a fixed-placement arm")
+    if fixed:
+        require(a.inplace_receipt and a.decode_wall_receipt and not a.session3_controls,
+                "fixed placement requires pinned assets and --decode-wall-receipt, not --session3-controls")
+        require(a.arm in bench.Q6_WIDE_ARMS or a.mtp_expert_layout == "q4-k",
+                "fixed speculative contrasts require native --mtp-expert-layout q4-k")
+    a.pin_all_inputs = fixed
     paths = {"ja": a.ja, "code": a.code, "long": a.long}
-    if modes:
+    if modes or fixed:
         require(40 <= a.expert_cache_slots <= 40 * 256 and a.expert_cache_slots % 40 == 0,
                 "--expert-cache-slots must give 1..256 slots per layer across all 40 layers")
+    if modes:
         paths["prefill_8192"] = a.prefill_8k
     require(not a.long_at_cap or modes, "--long-at-cap requires matched --plain-vs-spec runs")
     require(a.long_max_new is None or a.long_at_cap, "--long-max-new requires --long-at-cap")
     long_new = a.long_max_new or 8192
     long_prompt = a.max_context - long_new if a.long_at_cap else LONG
     require(long_prompt >= LONG, "need at least 32768 input IDs in addition to the output budget")
+    if fixed and a.arm not in bench.Q6_WIDE_ARMS:
+        reserve = 3 if a.arm in bench.T4_PROB_ARMS else 2
+        require(long_prompt + long_new + reserve <= a.max_context,
+                f"fixed speculative contrast needs {reserve} extra context cells of final-window headroom")
     stamps, vocab, draft, digests = bench.validate_assets(a, paths.values(), a.arm, hash_cache=cache, header_cache=header_cache)
     context = None
     if a.long_at_cap:
@@ -228,7 +246,10 @@ def prepare(a, cache, prompt_cache=None, header_cache=None):
     matrix = [("ja", 256, 0), ("code", 256, 0)]
     if modes:
         matrix.append(("prefill_8192", 256, 0))
-    matrix += [("long", 2048, 0), ("long", 2048, BIN), ("long", long_new, 0), ("long", long_new, BIN)]
+    for count in (2048, long_new):
+        matrix.append(("long", count, 0))
+        if not fixed:
+            matrix.append(("long", count, BIN))
     for role, count, step in matrix:
         key = f"long_{count}" if role == "long" else role
         name = key + ("_trace" if step else "")
@@ -247,8 +268,8 @@ def prepare(a, cache, prompt_cache=None, header_cache=None):
                          decode_bin_tokens=step, commands=commands))
     return stamps, cases, {
         **({"context_at_cap": context} if context is not None else {}),
-        **({"decode_modes": {"A": "plain native T=1", "B": "native MTP+suffix"},
-            "expert_cache_slots_requested": a.expert_cache_slots} if modes else {}),
+        **({"decode_modes": {"A": "plain native T=1", "B": "native MTP+suffix"}} if modes else {}),
+        **({"expert_cache_slots_requested": a.expert_cache_slots} if modes or fixed else {}),
         "status": "dry-run" if a.dry_run else "incomplete", "adoption": False,
         "binary_sha256": hashes["A"], "binary_sha256_by_side": hashes,
         "input_sha256": {str(f): digests[f] for f in stamps if f in digests},
@@ -262,7 +283,8 @@ def prepare(a, cache, prompt_cache=None, header_cache=None):
         "launch_scope": {"process": "fresh exec per sample after separate quality pair",
                          **({"parallel_input_hash": True} if a.parallel_input_hash else {}),
                          **({"prompt_state": "fresh; no prompt or session reuse"} if modes else {}),
-                         **({"long_stdout": "tmpfs; prompt IDs verified before elision"} if a.long_at_cap else {}),
+                         **({"late_bins_measured": False} if fixed else {}),
+                         **({"long_stdout": "tmpfs; prompt IDs verified before elision"} if a.long_at_cap or fixed else {}),
                          "cpu_page_cache": "uncontrolled after input hashing and quality launches",
                          "storage_cold_measured": False, "warm_process_measured": False},
         "quality_scope": "8 generated positions only; full greedy IDs checked separately, no corpus KLD or Needle",
@@ -270,7 +292,7 @@ def prepare(a, cache, prompt_cache=None, header_cache=None):
     }
 
 
-def screen(cases, *, modes=False, long_new=8192):
+def screen(cases, *, modes=False, long_new=8192, traced=True):
     # Zero tolerance by design. A median observation is not statistical
     # significance. Never average a short regression away with long wins.
     long_cases = ("long_2048", f"long_{long_new}")
@@ -278,8 +300,9 @@ def screen(cases, *, modes=False, long_new=8192):
     if modes:
         expected.add("prefill_8192")
     require(set(cases) == expected
-            and all("trace" in cases[k] for k in long_cases),
-            "incomplete suite: need both controls and traced/untraced long pairs")
+            and all(("trace" in cases[k]) == traced for k in long_cases)
+            and all("trace" not in cases[k] for k in expected - set(long_cases)),
+            "incomplete suite: need both controls and the planned traces only")
     regressions = []
     trace_slowdowns = []
     mixed, order_disagreement, trace_changed, prefill_changed = [], [], [], []
@@ -330,7 +353,8 @@ def screen(cases, *, modes=False, long_new=8192):
 
 def run(a):
     modes = a.arm == bench.PLAIN_SPEC
-    require(not a.require_plan or (not a.dry_run and (a.arm == "binary" or modes)),
+    fixed = a.arm in UNTRACED_FIXED_ARMS
+    require(not a.require_plan or (not a.dry_run and (a.arm == "binary" or modes or fixed)),
             "--require-plan is for live fully hashed comparisons only")
     cache, prompt_cache, header_cache = {}, {}, {}
     stamps, cases, result = prepare(a, cache, prompt_cache, header_cache)
@@ -370,14 +394,15 @@ def run(a):
             check_times(metrics)
             gpu = native_diagnostics(diagnostic, planned["prompt_tokens"], metrics)
             inner = "inner_prefill_ms" in metrics
-            if modes or a.session3_controls or a.arm == "fetch-rebase":
+            if modes or fixed or a.session3_controls or a.arm == "fetch-rebase":
                 placement = metrics["expert_placement"]
                 require(runtime.setdefault("expert_placement", placement) == placement,
                         "expert cache or resident RAM placement changed")
-            if modes:
+            if modes or fixed:
                 require(gpu and inner, "missing RX 7800 XT or inner prefill evidence")
                 chunks = metrics["prefill_chunks"]
                 require(prefill_chunks.setdefault(key, chunks) == chunks, "prefill chunk count changed")
+            if modes:
                 # First-token latency includes observing the final prompt
                 # position; don't count it as a position in kernel prefill.
                 metrics["prompt_through_first_token_tok_s"] = planned["prompt_tokens"] * 1000 / metrics["ttft_ms"]
@@ -393,7 +418,7 @@ def run(a):
         with tempfile.TemporaryDirectory(dir="/dev/shm", prefix="swift-long-") as tmp:
             report, ids = bench.run(case, hash_cache=cache, prompt_cache=prompt_cache, header_cache=header_cache,
                                     dump_dir=Path(tmp), check_run=check_run,
-                                    pinned_inputs=stamps, compact_stdout=a.long_at_cap and long)
+                                    pinned_inputs=stamps, compact_stdout=(a.long_at_cap or fixed) and long)
         unchanged()
         require(report["status"] == "measured; not a promotion gate"
                 and report["vram"] == result["vram"] and report["env"] == result["env"]
@@ -423,8 +448,24 @@ def run(a):
                     "input_plus_output": planned["prompt_tokens"] + len(ids)} if a.long_at_cap else {}),
                 "untraced": {m: paired(runs, lambda r: r[m]) for m in fields},
             }
+            if fixed:
+                # Keep the verdict and detailed route receipts inseparable,
+                # even when the suite directory is moved to another host.
+                details = case.out / "report.json"
+                raw = details.read_bytes()
+                expected = (json.dumps(report, indent=2, allow_nan=False) + "\n").encode("utf-8")
+                digest = report.get("quality_all_windows_sha256")
+                require(raw == expected and isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest),
+                        "fixed placement per-case route or full-window proof missing or altered")
+                result["cases"][key]["case_report"] = {
+                    "path": details.relative_to(a.out).as_posix(),
+                    "sha256": hashlib.sha256(raw).hexdigest(),
+                    "quality_all_windows_sha256": digest,
+                }
     unchanged()
-    result["screen"] = screen(result["cases"], modes=modes, long_new=a.long_max_new or 8192)
+    result["screen"] = screen(result["cases"], modes=modes, long_new=a.long_max_new or 8192, traced=not fixed)
+    if fixed:
+        result["screen"]["late_bins_measured"] = False
     result["screen"]["missing_native_diagnostics"] = [
         key for key, present in (("engine_gpu", runtime["engine_gpu"]),
                                  ("inner_prefill", runtime["inner_prefill_reported"])) if not present]
@@ -449,7 +490,7 @@ def argument_parser(description=__doc__):
                         help="test native context exactly filled by --long plus the longest continuation")
     parser.add_argument("--long-max-new", type=int, choices=(8192, 32768, 131072),
                         help="longest continuation at cap (default 8192); keep a 2048-token control")
-    parser.add_argument("--expert-cache-slots", type=int, help="matched per-layer allocation (total slots) for --plain-vs-spec")
+    parser.add_argument("--expert-cache-slots", type=int, help="matched per-layer allocation (total slots) for --plain-vs-spec or fixed-placement arms")
     contrast.add_argument("--candidate-binary", type=Path,
                           help="compare --binary (A) with this executable (B), no flag contrast")
     parser.add_argument("--require-plan", type=Path,

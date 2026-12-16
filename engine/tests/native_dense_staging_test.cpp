@@ -324,6 +324,18 @@ int main() {
             auto& state = *static_cast<State*>(ptr);
             return state.dense.load_exact_hc_up(state.shards, staged, reason, true);
         }};
+        // The input buffer is overwrite-only. A partial pack read must
+        // fail closed without inspecting its unwritten tail.
+        fs::resize_file(bin, matrix - 1);
+        CHECK(!compact_table.load(dir.string(), arena.data(), sized, err, &skip, false, &setup));
+        CHECK(err == "blk.0.hc_attn_up.weight: short read" && compact_table.all().empty() &&
+              !compact_dense.allocated_bytes() && arena[0] == 0xa5);
+        {
+            std::fstream f(bin, std::ios::binary | std::ios::in | std::ios::out);
+            f.seekp((std::streamoff)canonical);
+            f.put(42);
+            CHECK(bool(f));
+        }
         CHECK(mutate(1));
         const auto prior_copies = staging_mock::copies;
         const auto prior_readback = staging_mock::sync_device_to_host;

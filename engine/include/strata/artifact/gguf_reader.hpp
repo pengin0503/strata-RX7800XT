@@ -268,6 +268,11 @@ public:
     uint64_t file_size() const { return size_; }
     uint64_t alignment() const { return header_->alignment; }
     const std::string& path() const { return path_; }
+#if !defined(_WIN32)
+    // A backend that needs its own mapping / lifetime must still use the
+    // file whose tensor directory was validated, not reopen the path.
+    int duplicate_readonly_fd() const noexcept { return ::fcntl(fd_, F_DUPFD_CLOEXEC, 0); }
+#endif
 
     const TensorInfo* find(std::string_view name) const {
         const auto it = header_->tensor_index.find(name);

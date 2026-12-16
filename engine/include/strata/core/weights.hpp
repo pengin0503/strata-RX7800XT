@@ -209,10 +209,16 @@ private:
         Bf16Reader(const Bf16Reader&) = delete;
         Bf16Reader& operator=(const Bf16Reader&) = delete;
         bool read(const std::string& name, std::vector<uint16_t>& out, std::string& err);
+        // A roster that already holds a validated WeightRef can use an
+        // overwrite-only fixed buffer, avoiding a second name lookup.
+        bool read_into(const std::string& name, const WeightRef& ref, uint16_t* dst, size_t count, std::string& err);
 
     private:
+        bool read_impl(const std::string& name, const WeightRef& ref, uint16_t* dst, size_t count,
+                       std::vector<uint16_t>* resize, std::string& err);
+        struct File { std::FILE* handle = nullptr; uint64_t next = 0; };
         const WeightTable& table_;
-        std::array<std::FILE*, 4> files_{};
+        std::array<File, 4> files_{};
         std::unique_ptr<uint8_t[]> tile_;
         size_t tile_capacity_ = 0;
     };

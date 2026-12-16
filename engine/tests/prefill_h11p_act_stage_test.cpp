@@ -27,6 +27,20 @@ void check_iq3() {
             seed = seed * 1664525u + 1013904223u;
             b = seed >> 24;
         }
+        // Replay actual K-step prefetch order. Four stages share one
+        // weight block. Odd/even lanes read different code units within it.
+        for (int uj : {0, 1}) {
+            uint32_t got[4]{0, 0, 0, 0x12345678u};
+            for (int stage = 0; stage < blocks*4; ++stage) {
+                const auto* bp = bytes.data() + shift + (stage/4)*size;
+                const int sub = 2 * (stage % 4) + uj;
+                const auto scale = strata::prefill::h11p_iq3_d_at(bp, stage, got[3]);
+                strata::prefill::h11p_iq3_wide_unit_d<S>(bp, sub, scale, got);
+                uint32_t ref[4]{};
+                strata::prefill::h11p_iq3_wide_unit<S>(bp, sub, ref);
+                assert(std::memcmp(got, ref, sizeof(got)) == 0);
+            }
+        }
         for (int i = 0; i < blocks; ++i) {
             const auto* bp = bytes.data() + shift + i * size;
             const auto u32 = [&](int off) {

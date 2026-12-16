@@ -86,11 +86,14 @@ __device__ __forceinline__ uint2 nh_nt_ld64(const uint8_t* p) {
     return ld64(p);
 #endif
 }
-template <int T, bool WIDE_IQ3, int NW>
+template <int T, bool WIDE_IQ3, bool IQ3SCALE, int NW>
 __device__ __forceinline__ void nh_load_unit(const uint8_t* bp, int ib, uint32_t (&w)[NW]) {
     if constexpr (WIDE_IQ3) {
         static_assert(T == T_IQ3_XXS || T == T_IQ3_S);
-        h11p_iq3_wide_unit<T == T_IQ3_S>(bp, ib, w);
+        if constexpr (IQ3SCALE)
+            h11p_iq3_wide_unit_d<T == T_IQ3_S>(bp, ib, h11p_iq3_d_at(bp, ib >> 1, w[3]), w);
+        else
+            h11p_iq3_wide_unit<T == T_IQ3_S>(bp, ib, w);
     } else if constexpr (T == T_IQ3_XXS) {
         // Stream qs (64B) + signs (32B) non-temporally; keep block scale d cached in L1/L2/MALL.
         const uint2 q01 = nh_nt_ld64(bp + 2 + 8 * ib);
@@ -219,7 +222,7 @@ __host__ __device__ constexpr int nh_wpe(int t, bool gu) {
     return 1;
 }
 
-template <int WT, bool GU, bool D16 = false, bool BSHORT = false, bool WIDE_IQ3 = false, bool PAIR_PREFIX = false, bool FOLD = false, bool TAILZERO = false>
+template <int WT, bool GU, bool D16 = false, bool BSHORT = false, bool WIDE_IQ3 = false, bool PAIR_PREFIX = false, bool FOLD = false, bool TAILZERO = false, bool IQ3SCALE = false>
 __global__ void __launch_bounds__(NW_THREADS) __attribute__((amdgpu_waves_per_eu(nh_wpe(WT, GU))))
 native_h11p_kernel(const Batch b, const NativeGeom geo, const Tables tb, const _Float16* __restrict__ act,
                    const int32_t* __restrict__ src, _Float16* __restrict__ out, float* __restrict__ dm) {
@@ -359,7 +362,8 @@ native_h11p_kernel(const Batch b, const NativeGeom geo, const Tables tb, const _
             else ::strata::prefill::h11p_copy_b_stage(dst, input, stage);
         };
         uint32_t raw[raw_words(WT)] = {};
-        nh_load_unit<WT, WIDE_IQ3>(unit(0), sub(0), raw);
+        static_assert(!IQ3SCALE || (BSHORT && WIDE_IQ3 && (WT == T_IQ3_S || WT == T_IQ3_XXS)));
+        nh_load_unit<WT, WIDE_IQ3, IQ3SCALE>(unit(0), sub(0), raw);
         uint4* bdst = reinterpret_cast<uint4*>(&bt[ur][32 * uj]);
         uint4 b0{}, b1{}, b2{}, b3{};
         if constexpr (BSHORT) {
@@ -368,13 +372,13 @@ native_h11p_kernel(const Batch b, const NativeGeom geo, const Tables tb, const _
             // the legacy prefetch into compiler private scratch accesses.
             put(raw);
             if (b_on) h11p_copy_b_stage(bdst, bsrc, 0);
-            if (NS > 1) nh_load_unit<WT, WIDE_IQ3>(unit(1), sub(1), raw);
+            if (NS > 1) nh_load_unit<WT, WIDE_IQ3, IQ3SCALE>(unit(1), sub(1), raw);
         } else {
             if (b_on) { b0 = bsrc[0]; b1 = bsrc[1]; b2 = bsrc[2]; b3 = bsrc[3]; }
             put(raw);
             if (b_on) { bdst[0] = b0; bdst[1] = b1; bdst[2] = b2; bdst[3] = b3; }
             if (NS > 1) {
-                nh_load_unit<WT, WIDE_IQ3>(unit(1), sub(1), raw);
+                nh_load_unit<WT, WIDE_IQ3, IQ3SCALE>(unit(1), sub(1), raw);
                 if (b_on) { b0 = bsrc[8]; b1 = bsrc[9]; b2 = bsrc[10]; b3 = bsrc[11]; }
             }
         }
@@ -428,12 +432,12 @@ native_h11p_kernel(const Batch b, const NativeGeom geo, const Tables tb, const _
                 if constexpr (BSHORT) {
                     if (b_on) h11p_copy_b_stage(bdst, bsrc, s + 1);
                     put(raw);
-                    if (s + 2 < NS) nh_load_unit<WT, WIDE_IQ3>(unit(s + 2), sub(s + 2), raw);
+                    if (s + 2 < NS) nh_load_unit<WT, WIDE_IQ3, IQ3SCALE>(unit(s + 2), sub(s + 2), raw);
                 } else {
                     put(raw);
                     if (b_on) { bdst[0] = b0; bdst[1] = b1; bdst[2] = b2; bdst[3] = b3; }
                     if (s + 2 < NS) {
-                        nh_load_unit<WT, WIDE_IQ3>(unit(s + 2), sub(s + 2), raw);
+                        nh_load_unit<WT, WIDE_IQ3, IQ3SCALE>(unit(s + 2), sub(s + 2), raw);
                         if (b_on) { b0 = bsrc[8 * (s + 2)]; b1 = bsrc[8 * (s + 2) + 1]; b2 = bsrc[8 * (s + 2) + 2]; b3 = bsrc[8 * (s + 2) + 3]; }
                     }
                 }
@@ -538,7 +542,7 @@ native_h11p_kernel(const Batch b, const NativeGeom geo, const Tables tb, const _
 }
 
 // Resident blocks per WGP on RX 7800 XT (gfx1101: 30 WGPs, 128 KiB LDS/WGP, 1536 VGPRs/SIMD, 24-VGPR granularity).
-template <int T, bool GU, bool D16 = false, bool BSHORT = false, bool WIDE_IQ3 = false, bool FOLD = false, bool TAILZERO = false>
+template <int T, bool GU, bool D16 = false, bool BSHORT = false, bool WIDE_IQ3 = false, bool FOLD = false, bool TAILZERO = false, bool IQ3SCALE = false>
 int nh_blocks_wgp() {
     static std::atomic<int> cache[32]{};
     int dev = 0;
@@ -549,7 +553,7 @@ int nh_blocks_wgp() {
     const int cached = cache[dev].load(std::memory_order_acquire);
     if (cached > 0) return cached;
     hipFuncAttributes fa{};
-    if (hipFuncGetAttributes(&fa, reinterpret_cast<const void*>(native_h11p_kernel<T, GU, D16, BSHORT, WIDE_IQ3, false, FOLD, TAILZERO>)) != hipSuccess || fa.numRegs <= 0) {
+    if (hipFuncGetAttributes(&fa, reinterpret_cast<const void*>(native_h11p_kernel<T, GU, D16, BSHORT, WIDE_IQ3, false, FOLD, TAILZERO, IQ3SCALE>)) != hipSuccess || fa.numRegs <= 0) {
         (void) hipGetLastError();
         cache[dev].store(2, std::memory_order_release);
         return 2;

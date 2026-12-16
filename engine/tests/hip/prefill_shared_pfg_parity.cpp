@@ -68,10 +68,18 @@ void run(int t, int pad, int prio, hipStream_t stream, strata::prefill::Gemm& ge
     hip_ok(hipMemcpy(h.data(), dh.p, h.size() * sizeof(uint16_t), hipMemcpyDeviceToHost));
     check(std::all_of(h.begin(), h.end(), [](uint16_t v) { return v == kCanary; }), "declined call wrote H");
 
-    gemm.native(dx.p, Q8_0, wg.p, g.p, t, kFeatures, kInput);
-    gemm.native(dx.p, Q8_0, wu.p, u.p, t, kFeatures, kInput);
+    const auto expected_stride = weight_stride(pad);
+    int64_t trial_stride = 0, gate_stride = 0, up_stride = 0;
+    setenv("STRATA_PF_SHARED_PFG", "0", 1);
+    check(!gemm.native_shared_pfg(dx.p, wg.p, wu.p, dh.p, t, kFeatures, kInput, &trial_stride) &&
+          trial_stride == expected_stride, "matched control must be eligible but not launch the paired kernel");
+    gemm.native(dx.p, Q8_0, wg.p, g.p, t, kFeatures, kInput, 0, 0.0f, 0, &gate_stride);
+    gemm.native(dx.p, Q8_0, wu.p, u.p, t, kFeatures, kInput, 0, 0.0f, 0, &up_stride);
+    check(gate_stride == expected_stride && up_stride == expected_stride, "control did not launch two stock PFG products");
     strata::prefill::swiglu_pair(g.p, u.p, dref.p, t, stream);
-    check(gemm.native_shared_pfg(dx.p, wg.p, wu.p, dh.p, t, kFeatures, kInput), "candidate did not run");
+    setenv("STRATA_PF_SHARED_PFG", "1", 1);
+    check(gemm.native_shared_pfg(dx.p, wg.p, wu.p, dh.p, t, kFeatures, kInput, &trial_stride) &&
+          trial_stride == expected_stride, "candidate did not run at matched stride");
     hip_ok(hipStreamSynchronize(stream));
     hip_ok(hipMemcpy(ref.data(), dref.p, ref.size() * sizeof(uint16_t), hipMemcpyDeviceToHost));
     hip_ok(hipMemcpy(h.data(), dh.p, h.size() * sizeof(uint16_t), hipMemcpyDeviceToHost));

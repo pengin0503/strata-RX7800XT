@@ -192,8 +192,8 @@ bool MtpDrafter::record_front(int T, int row0, const float* residual, cudaStream
     const int32_t* pos = pos_ + row0 * NH;
     // --mtp-q4: each projection's format and weights for this pass (Q8_0 unless the Q4_0 copies exist)
     int wt_fc_embedding, wt_fc_hidden;
-    const void* wp_fc_embedding = wq("fc_embedding.weight", wt_fc_embedding);
-    const void* wp_fc_hidden = wq("fc_hidden.weight", wt_fc_hidden);
+    const void* wp_fc_embedding = wq(MtpDenseId::FcEmbedding, wt_fc_embedding);
+    const void* wp_fc_hidden = wq(MtpDenseId::FcHidden, wt_fc_hidden);
     try {
         // ---- the two input branches
         const WeightRef* we = wt_->find("token_embd.weight");
@@ -212,14 +212,14 @@ bool MtpDrafter::record_front(int T, int row0, const float* residual, cudaStream
             embedding_gather_dev(codes, scales, offsets, tok_, T, we->ne0, we->code_bits, we->code_bias, we->group_elems,
                                  (uint64_t) (we->ne0 / (8 / we->code_bits)), (uint64_t) (we->ne0 / we->group_elems), emb_, cs);
         }
-        native_qsa_rms_norm_weighted(emb_, f32("pre_fc_norm_embedding.weight"), en_, (int) N, T, EPS, cs);
+        native_qsa_rms_norm_weighted(emb_, f32(MtpDenseId::EmbedNorm), en_, (int) N, T, EPS, cs);
         native_quantize_q8_1(en_, xq_, (int) N, T, cs);
         native_mmvq(wt_fc_embedding, wp_fc_embedding, xq_, e2_, (int) N, (int) N, T, cs);
         g_mp.stamp(1, cs);
         if (hnorm_stream_)   // --mtp-hnorm stream: one RMS per stream, each scaled by its slice of the weight
-            native_qsa_rms_norm_grouped(residual, f32("pre_fc_norm_hidden.weight"), hn_, (int) N, (int) HC, (int) (T * HC), EPS, cs);
+            native_qsa_rms_norm_grouped(residual, f32(MtpDenseId::HiddenNorm), hn_, (int) N, (int) HC, (int) (T * HC), EPS, cs);
         else
-            native_qsa_rms_norm_weighted(residual, f32("pre_fc_norm_hidden.weight"), hn_, (int) (HC * N), T, EPS, cs);
+            native_qsa_rms_norm_weighted(residual, f32(MtpDenseId::HiddenNorm), hn_, (int) (HC * N), T, EPS, cs);
         for (int c0 = 0; c0 < T * HC; c0 += 8) {
             const int nc = (int) std::min<int64_t>(8, T * HC - c0);
             native_quantize_q8_1(hn_ + (size_t) c0 * N, xq_, (int) N, nc, cs);
@@ -231,12 +231,12 @@ bool MtpDrafter::record_front(int T, int row0, const float* residual, cudaStream
         const bool qfuse_hc = mtp_qfuse_hc_on();
         bool q8_attn = false;
         {
-            const float* w_attn_norm = f32("attn_hyper_connection.hc_norm.weight");
-            const uint16_t* w_attn_down = bf16("attn_hyper_connection.input_mix_weight_down.weight");
-            const uint16_t* w_attn_up = bf16("attn_hyper_connection.input_mix_weight_up.weight");
+            const float* w_attn_norm = f32(MtpDenseId::AttnNorm);
+            const uint16_t* w_attn_down = bf16(MtpDenseId::AttnDown);
+            const uint16_t* w_attn_up = bf16(MtpDenseId::AttnUp);
             // Only explicit K/V-only captures omit this side output.
             // Keep the tensor lookup/check even when its data is not used.
-            const uint16_t* w_attn_inj = bf16("attn_hyper_connection.block_inject_weight.weight");
+            const uint16_t* w_attn_inj = bf16(MtpDenseId::AttnInject);
             FusedGrArgs fa[kFusedGrMaxT];
             for (int t = 0; t < T; ++t) {
                 fa[t].R = R_ + (size_t) t * HC * N; fa[t].R_out = R_ + (size_t) t * HC * N; fa[t].apply = false;
@@ -292,8 +292,8 @@ bool MtpDrafter::project_kv(int tokens, cudaStream_t cs, MtpFrontTrial* qkv_tria
     const int width = (int) g_->n_embd;
     const int rows = (int) (g_->n_head_kv * g_->head_dim);
     NativeMmvqProjection kv[3] = {{0, rows, nullptr, kcur_}, {0, rows, nullptr, vcur_}, {}};
-    kv[0].weights = wq("self_attn.k_proj.weight", kv[0].type);
-    kv[1].weights = wq("self_attn.v_proj.weight", kv[1].type);
+    kv[0].weights = wq(MtpDenseId::Key, kv[0].type);
+    kv[1].weights = wq(MtpDenseId::Value, kv[1].type);
     unsigned done = 0;
 #if defined(STRATA_USE_HIP) && defined(__linux__) && !defined(STRATA_HIP_GFX906)
     if (qkv_trial && tokens == 1) {
@@ -303,7 +303,7 @@ bool MtpDrafter::project_kv(int tokens, cudaStream_t cs, MtpFrontTrial* qkv_tria
             props.warpSize == 32 && gfx_arch_is(props.gcnArchName, "gfx1101")) {
             kv[2].rows = (int) (g_->n_head * 2 * g_->head_dim);
             kv[2].y = qfull_;
-            kv[2].weights = wq("self_attn.q_proj.weight", kv[2].type);
+            kv[2].weights = wq(MtpDenseId::Query, kv[2].type);
             if (mtp_qkv_shape(tokens, width, rows, kv[2].rows, kv[0].type, kv[1].type, kv[2].type)) {
                 if (mode == MtpFrontTrial::Candidate) done = native_mmvq_fused(kv, 3, xq_, width, 1, cs);
                 if (mode == MtpFrontTrial::Reference || done == 7u) *qkv_trial = mode;
@@ -332,7 +332,7 @@ void MtpDrafter::prepare_heads(HeadKind kind, int tokens, const int32_t* positio
     const int dim = (int) g_->head_dim, rot = (int) shapes_of(*g_).n_rot;
     const int rows = tokens * heads;
     float* dst = query ? qcur_ : kcur_;
-    const float* gamma = f32(query ? "self_attn.q_norm.weight" : "self_attn.k_norm.weight");
+    const float* gamma = f32(query ? MtpDenseId::QueryNorm : MtpDenseId::KeyNorm);
     const bool native = native_rope_enabled();
     if (native && native_norm_rope_usable(dim, rot)) {
         const RopePositionLayout layout = tokens > 1 && heads != pitch
@@ -372,7 +372,7 @@ void MtpDrafter::project_attention_output(int tokens, cudaStream_t cs) {
     using namespace strata::kernels;
     const int heads = (int) g_->n_head, dim = (int) g_->head_dim;
     int type;
-    const void* weights = wq("self_attn.o_proj.weight", type);
+    const void* weights = wq(MtpDenseId::Output, type);
     if (!try_qsa_gate_q8_1(attn_, qfull_, attn32_, xq_, heads, dim, tokens, cs)) {
         native_qsa_gate_apply(attn_, qfull_, attn32_, tokens * heads, dim, cs);
         native_quantize_q8_1(attn32_, xq_, heads * dim, tokens, cs);
@@ -381,7 +381,8 @@ void MtpDrafter::project_attention_output(int tokens, cudaStream_t cs) {
 }
 
 bool MtpDrafter::record_rest(int step_row, MtpRowFlow flow, cudaStream_t cs, std::string& err, bool query_ready,
-                             MtpFrontTrial* shared_q81, bool* published) {
+                             MtpFrontTrial* shared_q81, bool* published, int* live_attention) {
+    if (live_attention) *live_attention = -1;
     using namespace strata::kernels;
     if (g_ == nullptr || ss_ == nullptr || wt_ == nullptr || step_row < 0) {
         err = "mtp: record_rest arguments out of range";
@@ -405,7 +406,7 @@ bool MtpDrafter::record_rest(int step_row, MtpRowFlow flow, cudaStream_t cs, std
         const auto* q_input = xq_ + selected * native_q8_1_bytes((int) N);
         if (!query_ready) {
             int wt_q_proj;
-            const void* wp_q_proj = wq("self_attn.q_proj.weight", wt_q_proj);
+            const void* wp_q_proj = wq(MtpDenseId::Query, wt_q_proj);
             native_mmvq(wt_q_proj, wp_q_proj, q_input, qfull_, (int) N, (int) (NH * 2 * HD), T, cs);
         }
         prepare_heads(HeadKind::Query, T, pos, nullptr, cs);
@@ -417,7 +418,7 @@ bool MtpDrafter::record_rest(int step_row, MtpRowFlow flow, cudaStream_t cs, std
         // STRATA_QSA_SPLIT_ATTN=1: the draft layer's attention over its window, split the same way
         const bool split_attn = strata::core::resolve_fusion_flag("STRATA_QSA_SPLIT_ATTN", /*fallback_mega_fuse=*/true);
         if (!(split_attn && qsa_decode_attn_split(qcur_, pools, ident_, step, cap_, s, attn_scratch_, (uint64_t) attn_scratch_floats_, attn_, T, cs)) &&
-            !try_mtp_attn_live_chunks(qcur_, pools, ident_, step, cap_, s, attn_scratch_, attn_, cs))
+            !try_mtp_attn_live_chunks(qcur_, pools, ident_, step, cap_, s, attn_scratch_, attn_, cs, live_attention))
             qsa_decode_attn_batch(qcur_, pools, ident_, step, cap_, s, attn_scratch_, attn_, T, cs);
         if (st_.kv_rot) fwht256_inplace_cuda(attn_, (int64_t) T * NH, cs);
         g_mp.stamp(6, cs);
@@ -433,10 +434,10 @@ bool MtpDrafter::record_rest(int step_row, MtpRowFlow flow, cudaStream_t cs, std
                 // row zero instead of needing a standalone row copy.
                 fa[t].R = R_ + selected * HC * N; fa[t].R_out = R_; fa[t].apply = true;
                 fa[t].bo_prev = bo_; fa[t].inj_prev = inj_ + selected * HC;
-                fa[t].w_norm = f32("mlp_hyper_connection.hc_norm.weight");
-                fa[t].w_down = bf16("mlp_hyper_connection.input_mix_weight_down.weight");
-                fa[t].w_up = bf16("mlp_hyper_connection.input_mix_weight_up.weight");
-                fa[t].w_inject = bf16("mlp_hyper_connection.block_inject_weight.weight");
+                fa[t].w_norm = f32(MtpDenseId::MlpNorm);
+                fa[t].w_down = bf16(MtpDenseId::MlpDown);
+                fa[t].w_up = bf16(MtpDenseId::MlpUp);
+                fa[t].w_inject = bf16(MtpDenseId::MlpInject);
                 fa[t].eps = EPS; fa[t].lo = lo_ + t * g.hc_lr; fa[t].rs = rs_ + t * HC;
                 fa[t].inject_out = inj2_ + t * HC; fa[t].mixed = mixed_ + t * N;
                 if (qfuse_hc) fa[t].q8_mixed = (native_experts_ ? hit_xq_ : xq_) + (size_t) t * (N / 32) * 36;
@@ -447,9 +448,9 @@ bool MtpDrafter::record_rest(int step_row, MtpRowFlow flow, cudaStream_t cs, std
         // ---- MoE: router, the 512 resident experts, the shared expert (on a branch beside them on CUDA), the
         // combine, the write
         NativeSharedWeights nsw;
-        nsw.gate_data = wq("mlp.shared_expert.gate_proj.weight", nsw.gate_type);
-        nsw.up_data = wq("mlp.shared_expert.up_proj.weight", nsw.up_type);
-        nsw.down_data = wq("mlp.shared_expert.down_proj.weight", nsw.down_type);
+        nsw.gate_data = wq(MtpDenseId::SharedGate, nsw.gate_type);
+        nsw.up_data = wq(MtpDenseId::SharedUp, nsw.up_type);
+        nsw.down_data = wq(MtpDenseId::SharedDown, nsw.down_type);
         nsw.q8_1 = xq_;   // the routed experts read hit_xq_
         if (q8_mlp && T == 1) nsw.x_q8_1 = native_experts_ ? hit_xq_ : xq_;
         const SForm none{};
@@ -476,7 +477,7 @@ bool MtpDrafter::record_rest(int step_row, MtpRowFlow flow, cudaStream_t cs, std
             for (int t = 0; t < T; ++t) {
                 if (need_bf16_x) f32_to_bf16_bulk(mixed_ + t * N, x_bf16_, N, sh_cs);
                 shared_expert(nullptr, nullptr, x_bf16_, none, nullptr, nullptr, nullptr, none, nullptr, nullptr, nullptr,
-                              none, nullptr, nullptr, nullptr, bf16("mlp.shared_expert_gate.weight"), sh_scratch_,
+                              none, nullptr, nullptr, nullptr, bf16(MtpDenseId::SharedScalar), sh_scratch_,
                               shared_ + t * N, N, g.n_ff, 32, sh_cs, mixed_ + t * N, &nsw);
             }
         };
@@ -487,11 +488,11 @@ bool MtpDrafter::record_rest(int step_row, MtpRowFlow flow, cudaStream_t cs, std
         // #783 PR-c (stuchapin909): a multi-token window routes in two launches (one router GEMV reading the weight once,
         // one top-10 over all rows - each row bitwise the single-token call) and combines in one
         if (T > 1 && native_router_enabled() && g.n_expert == 512 && K == 10) {
-            bf16_gemv_fp32_mmvf_multi(mixed_, N, bf16("mlp.gate.weight"), logits_, g.n_expert, (int) N, (int) g.n_expert, T, cs);
+            bf16_gemv_fp32_mmvf_multi(mixed_, N, bf16(MtpDenseId::Router), logits_, g.n_expert, (int) N, (int) g.n_expert, T, cs);
             native_router_top10_multi(logits_, ids_, w_, T, cs);
         } else {
         for (int t = 0; t < T; ++t) {
-            bf16_gemv_fp32_mmvf(mixed_ + t * N, bf16("mlp.gate.weight"), logits_ + t * g.n_expert, (int) N, (int) g.n_expert, cs);
+            bf16_gemv_fp32_mmvf(mixed_ + t * N, bf16(MtpDenseId::Router), logits_ + t * g.n_expert, (int) N, (int) g.n_expert, cs);
             if (native_router_enabled() && g.n_expert == 512 && K == 10) native_router_top10(logits_ + t * g.n_expert, ids_ + t * K, w_ + t * K, cs);
             else router_top10(logits_ + t * g.n_expert, 1, (int) g.n_expert, (int) K, ids_ + t * K, w_ + t * K, cs);
         }
@@ -566,9 +567,9 @@ bool MtpDrafter::record_rest(int step_row, MtpRowFlow flow, cudaStream_t cs, std
             for (int t = 0; t < T; ++t) {
                 fa[t].R = R_ + (size_t) t * HC * N; fa[t].R_out = R_ + (size_t) t * HC * N; fa[t].apply = true;
                 fa[t].bo_prev = y_ + t * N; fa[t].inj_prev = inj2_ + t * HC;
-                fa[t].w_norm = f32("hyper_connection_mixer.hc_norm.weight");
-                fa[t].w_down = bf16("hyper_connection_mixer.input_mix_weight_down.weight");
-                fa[t].w_up = bf16("hyper_connection_mixer.input_mix_weight_up.weight");
+                fa[t].w_norm = f32(MtpDenseId::FinalNorm);
+                fa[t].w_down = bf16(MtpDenseId::FinalDown);
+                fa[t].w_up = bf16(MtpDenseId::FinalUp);
                 fa[t].w_inject = nullptr;
                 fa[t].eps = EPS; fa[t].lo = lo_ + t * g.hc_lr; fa[t].rs = rs_ + t * HC;
                 fa[t].inject_out = dummy_inj_; fa[t].mixed = sample_ + t * N;
@@ -580,18 +581,18 @@ bool MtpDrafter::record_rest(int step_row, MtpRowFlow flow, cudaStream_t cs, std
             FusedGrArgs fa[kFusedGrMaxT];
             for (int t = 0; t < T; ++t) {
                 fa[t].R = R_ + (size_t) t * HC * N; fa[t].R_out = R_ + (size_t) t * HC * N; fa[t].apply = false;
-                fa[t].w_norm = f32("hyper_connection_mixer.hc_norm.weight");
-                fa[t].w_down = bf16("hyper_connection_mixer.input_mix_weight_down.weight");
-                fa[t].w_up = bf16("hyper_connection_mixer.input_mix_weight_up.weight");
+                fa[t].w_norm = f32(MtpDenseId::FinalNorm);
+                fa[t].w_down = bf16(MtpDenseId::FinalDown);
+                fa[t].w_up = bf16(MtpDenseId::FinalUp);
                 fa[t].eps = EPS; fa[t].lo = lo_ + t * g.hc_lr; fa[t].rs = rs_ + t * HC; fa[t].mixed = sample_ + t * N;
                 if (qfuse_hc) fa[t].q8_mixed = xq_ + (size_t) t * (N / 32) * 36;
             }
             q8_head = fused_gr_read_multi(fa, T, xn_, cs);
         } else {
             for (int t = 0; t < T; ++t)
-                gr_read(R_ + (size_t) t * HC * N, f32("hyper_connection_mixer.hc_norm.weight"),
-                        bf16("hyper_connection_mixer.input_mix_weight_down.weight"),
-                        bf16("hyper_connection_mixer.input_mix_weight_up.weight"), nullptr, EPS, gs, own_gr_,
+                gr_read(R_ + (size_t) t * HC * N, f32(MtpDenseId::FinalNorm),
+                        bf16(MtpDenseId::FinalDown),
+                        bf16(MtpDenseId::FinalUp), nullptr, EPS, gs, own_gr_,
                         sample_ + t * N, dummy_inj_, cs);
         }
         g_mp.stamp(13, cs);
@@ -602,13 +603,14 @@ bool MtpDrafter::record_rest(int step_row, MtpRowFlow flow, cudaStream_t cs, std
 #if defined(STRATA_USE_HIP)
         if (dhead_q4_packed_ && !coupled_rec_ && !top2_env() && mtp_q4_fused_argmax_on()) {
             const char* order_flag = std::getenv("STRATA_MTP_Q4_ORDERED");
-            const bool ordered = mtp_q4_packed::ordered_eligible(order_flag, (int) nv, T);
+            const bool only_ids = draft_ids_only();
+            const bool ordered = !only_ids && mtp_q4_packed::ordered_eligible(order_flag, (int) nv, T);
             if (ordered) {
                 mtp_q4_packed::project_ordered_argmax_prob(dhead_, xq_, (int) nv, dvocab_,
                                                            head_logits_, out_ids_, probs_, cs);
             } else {
                 mtp_q4_packed::project_argmax_prob(dhead_, xq_, (int) nv, T, sub ? dvocab_ : nullptr,
-                                                  arg_scratch_, out_ids_, probs_, cs);
+                                                  arg_scratch_, out_ids_, only_ids ? nullptr : probs_, cs);
             }
             if (order_flag && (ordered || std::strcmp(order_flag, "0") == 0)) {
                 // Selection at enqueue/capture, not evidence of completed drafts.

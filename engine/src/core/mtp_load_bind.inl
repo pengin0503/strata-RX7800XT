@@ -1,27 +1,30 @@
 // Included by mtp.cpp inside namespace strata::core.
 
-// --mtp-q4: every Q8_0 tensor of dense.bin as Q4_0 (ggml's reference quantizer), in one device buffer
-bool MtpDrafter::make_q4_dense(const std::vector<uint8_t>& blob, std::string& err) {
+// --mtp-q4: each live Q8_0 projection as Q4_0 (ggml's reference quantizer), in one device buffer
+bool MtpDrafter::make_q4_dense(const uint8_t* blob, std::string& err) {
 #ifdef STRATA_MTP_Q4
     uint64_t total = 0;
-    std::vector<std::pair<const Tensor*, uint64_t>> plan;
-    plan.reserve(tensors_.size());
-    for (const auto& t : tensors_) {
-        if (t.kind != "q8_0" || t.cols % 32 != 0) continue;
-        plan.push_back({&t, total});
-        total += ((uint64_t) t.rows * (uint64_t) (t.cols / 32) * 18 + 255) & ~255ull;
+    // Convert live Q8_0 projections only. The dense attention drafter
+    // never consumes sparse indexer tensors in historical sidecars.
+    for (size_t i = 0; i < kMtpDenseQ8Count; ++i) {
+        const auto& t = dense_plan_.slots[i];
+        q4_off_[i] = total;
+        const uint64_t bytes = uint64_t(t.rows) * (uint64_t(t.cols) / 32) * 18;
+        total += (bytes + 255) & ~255ull;
     }
     std::vector<uint8_t> host((size_t) total);
     std::vector<float> row;
-    q4_off_.reserve(q4_off_.size() + plan.size());
-    for (const auto& [t, off] : plan) {
-        row.resize((size_t) t->cols);
-        const uint64_t in_row = (uint64_t) (t->cols / 32) * 34, out_row = (uint64_t) (t->cols / 32) * 18;
-        for (int64_t r = 0; r < t->rows; ++r) {
-            if (!mtp_to_float(GGML_Q8_0, blob.data() + t->off + (uint64_t) r * in_row, row.data(), t->cols)) { err = "mtp: --mtp-q4 cannot read a Q8_0 projection"; return false; }
-            mtp_quant_q4_0(row.data(), host.data() + off + (uint64_t) r * out_row, t->cols);
+    for (size_t i = 0; i < kMtpDenseQ8Count; ++i) {
+        const auto& t = dense_plan_.slots[i];
+        row.resize((size_t) t.cols);
+        const uint64_t in_row = (uint64_t) (t.cols / 32) * 34, out_row = (uint64_t) (t.cols / 32) * 18;
+        for (int r = 0; r < t.rows; ++r) {
+            if (!mtp_to_float(GGML_Q8_0, blob + t.off + (uint64_t) r * in_row, row.data(), t.cols)) {
+                err = "mtp: --mtp-q4 cannot read a Q8_0 projection";
+                return false;
+            }
+            mtp_quant_q4_0(row.data(), host.data() + q4_off_[i] + (uint64_t) r * out_row, t.cols);
         }
-        q4_off_.push_back({t->name, off});
     }
     if (cudaMalloc((void**) &dense4_, (size_t) total) != cudaSuccess) { err = "mtp: the Q4_0 projections do not fit"; return false; }
     if (cudaMemcpyAsync(dense4_, host.data(), (size_t) total, cudaMemcpyHostToDevice, cs_) != cudaSuccess ||
@@ -31,7 +34,7 @@ bool MtpDrafter::make_q4_dense(const std::vector<uint8_t>& blob, std::string& er
         return false;
     }
     vram_ += total;
-    std::fprintf(stderr, "strata mtp: --mtp-q4: %zu projections as Q4_0 (%.1f MiB)\n", plan.size(), (double) total / 1048576.0);
+    std::fprintf(stderr, "strata mtp: --mtp-q4: %zu projections as Q4_0 (%.1f MiB)\n", kMtpDenseQ8Count, (double) total / 1048576.0);
     return true;
 #else
     (void) blob;
@@ -157,6 +160,10 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
     rt_dir_ = rt_dir;
     // (the draft layer's kernels - the resident grouping, the grouped experts, the fused reads - are built for the narrow window)
     if (max_t < 1 || max_t > strata::kernels::kVerifyNarrowT) { err = "mtp: max_t out of range"; return false; }
+    // A fresh load invalidates the image even if the allocator returns the
+    // same numeric address. No other decode writer changes the expert weights.
+    experts_snapshot_.invalidate();
+    experts_snapshot_reported_ = false;
     if (shared != nullptr) {
         if (shared->device_ != device_ || shared->g_ != &g || shared->dense_ == nullptr ||
             shared->experts_ == nullptr || shared->rt_dir_ != rt_dir) {
@@ -168,7 +175,8 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
         native_experts_ = shared->native_experts_;
         expert_layout_ = shared->expert_layout_;
         expert_blob_bytes_ = shared->expert_blob_bytes_;
-        tensors_ = shared->tensors_;
+        dense_plan_ = shared->dense_plan_;
+        dense_bytes_ = shared->dense_bytes_;
         owns_weights_ = false;
         owns_draft_head_ = false;
     }
@@ -232,14 +240,15 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
         std::ifstream idx(rt_dir + "/dense.txt");
         if (!idx) { err = "mtp: cannot open " + rt_dir + "/dense.txt (run tools/mtp_rt.py)"; return false; }
         std::string line;
-        tensors_.reserve(64);
+        std::vector<Tensor> tensors;
+        tensors.reserve(64);
         while (std::getline(idx, line)) {
             if (line.empty()) continue;
             std::istringstream is(line);
             Tensor t;
             is >> t.name >> t.kind >> t.rows >> t.cols >> t.off >> t.bytes;
             if (!is) { err = "mtp: malformed dense.txt line: " + line; return false; }
-            tensors_.push_back(std::move(t));
+            tensors.push_back(std::move(t));
         }
         // Size/validate and read the same opened file, even if its directory entry is replaced.
         FileCloser dense_file{std::fopen((rt_dir + "/dense.bin").c_str(), "rb")};
@@ -248,7 +257,11 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
             err = "mtp: cannot read dense.bin";
             return false;
         }
-        if (!mtp_dense_io::validate(tensors_, dense_bytes, err)) return false;
+        const MtpDenseGeometry shape{g.n_embd, g.n_head, g.n_head_kv, g.head_dim, g.hc, g.hc_lr, g.n_ff, g.n_expert};
+        if (idx.bad() || !idx.eof()) { err = "mtp: reading dense.txt failed"; return false; }
+        if (!mtp_dense_io::validate(tensors, dense_bytes, err) ||
+            !resolve_mtp_dense(tensors, shape, dense_plan_, err)) return false;
+        dense_bytes_ = dense_bytes;
         const cudaError_t alloc = cudaMalloc((void**) &dense_, (size_t) dense_bytes);
         if (alloc != cudaSuccess) {
             size_t free_bytes = 0, total_bytes = 0;
@@ -261,8 +274,9 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
         // The bounded uploader is an opt-in until its per-window synchronization
         // is measured on hardware. Q4 projection requantization needs all source bytes.
         const bool bounded_dense = !q4_ && env_flag_1("STRATA_MTP_DENSE_STREAM");
-        std::vector<uint8_t> blob;
-        if (!bounded_dense) blob.resize((size_t) dense_bytes);
+        // read_chunks fills the entire file image before any consumer sees
+        // it; avoid zero-initializing this possibly 100+ MiB host buffer.
+        std::unique_ptr<uint8_t[]> blob(bounded_dense ? nullptr : new uint8_t[(size_t) dense_bytes]);
 #if !defined(_WIN32)
         strata::platform::advise_willneed(fileno(dense_file.f), 0,
             bounded_dense ? std::min<uint64_t>(dense_bytes, mtp_dense_io::kWindowBytes) : dense_bytes);
@@ -277,9 +291,9 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
             return false;
         };
         if (!mtp_dense_io::read_chunks(dense_file.f, (size_t) dense_bytes,
-                                       bounded_dense ? nullptr : blob.data(), upload, err)) return false;
+                                       blob.get(), upload, err)) return false;
         vram_ += dense_bytes;
-        if (q4_ && !make_q4_dense(blob, err)) return false;
+        if (q4_ && !make_q4_dense(blob.get(), err)) return false;
     }
     // ---- the 512 routed experts, one blob each (legacy S2 Q2_0 unless rt_dir/experts.txt declares native GGUF)
     if (shared == nullptr) {
@@ -410,26 +424,22 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
         }
         vram_ += bytes;
     }
-    const char* required[] = {"fc_embedding.weight", "fc_hidden.weight", "self_attn.q_proj.weight", "self_attn.k_proj.weight",
-                              "self_attn.v_proj.weight", "self_attn.o_proj.weight", "mlp.shared_expert.gate_proj.weight",
-                              "mlp.shared_expert.up_proj.weight", "mlp.shared_expert.down_proj.weight"};
-    for (const char* n : required) if (!q8(n)) { err = std::string("mtp: ") + n + " is missing (q8_0)"; return false; }
     // STRATA_MTP_Q8_SM60=1: opt-in dynamic env toggle preserved for compatibility.
     if (shared == nullptr && dense4_ == nullptr && mtp_q8_sm60()) {
         int packed = 0;
         uint64_t packed_bytes = 0;
-        for (const char* n : required)
-            for (const auto& t : tensors_)
-                if (t.name == n && t.kind == "q8_0" &&
-                    strata::kernels::native_q8_0_sm60_pack_quiet(dense_ + t.off, (int) t.cols, (int) t.rows,
-                                                                 ("MTP " + t.name).c_str())) {
-                    ++packed;
-                    packed_bytes += t.bytes;   // a copy is the same 34 bytes per 32 values
-                }
+        for (size_t i = 0; i < kMtpDenseQ8Count; ++i) {
+            const auto& t = dense_plan_.slots[i];
+            if (strata::kernels::native_q8_0_sm60_pack_quiet(dense_ + t.off, t.cols, t.rows,
+                                                           ("MTP " + std::string(kMtpDenseNames[i])).c_str())) {
+                ++packed;
+                packed_bytes += t.bytes;
+            }
+        }
         vram_ += packed_bytes;
         if (packed > 0)
             std::fprintf(stderr, "strata mtp: %d of %zu projections on the Q8_0 packed GEMV (STRATA_MTP_Q8_SM60=1, %.1f "
-                                 "MiB more VRAM)\n", packed, sizeof(required) / sizeof(required[0]),
+                                 "MiB more VRAM)\n", packed, kMtpDenseQ8Count,
                          (double) packed_bytes / 1048576.0);
     }
 
@@ -586,8 +596,8 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
             : std::string("Q2_0 S2");
         std::fprintf(stderr, "strata mtp: draft layer loaded (%s), %.0f MiB of VRAM (experts %.0f, dense %.0f), files read in %.2f s (%.0f MiB/s)\n",
                      fmt_desc.c_str(), (double) vram_ / 1048576.0, exp_bytes_d / 1048576.0,
-                     (double) tensors_.back().off / 1048576.0, files_s,
-                     files_s > 0 ? (exp_bytes_d + (double) tensors_.back().off) / 1048576.0 / files_s : 0.0);
+                     (double) dense_bytes_ / 1048576.0, files_s,
+                     files_s > 0 ? (exp_bytes_d + (double) dense_bytes_) / 1048576.0 / files_s : 0.0);
     }
     return true;
 }
@@ -657,13 +667,31 @@ bool MtpDrafter::experts_lend(std::string& err) {
         }
         experts_host_bytes_ = bytes;
     }
-    // The block stays in VRAM, where it is: the prompt path's room slots ARE these bytes (set_ring_room_base), so
-    // this snapshot is what they are worth again once the prompt has read over them.
-    if (cudaMemcpyAsync(experts_host_, experts_, (size_t) bytes, cudaMemcpyDeviceToHost, cs_) != cudaSuccess ||
-        cudaStreamSynchronize(cs_) != cudaSuccess) {
+    if (experts_host_bytes_ != bytes) {
+        err = "mtp: the prompt room's pinned snapshot has the wrong expert size";
+        return false;
+    }
+    bool reuse = false;
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+    reuse = env_flag_1("STRATA_MTP_ROOM_REUSE_SNAPSHOT");
+#endif
+    // The room overwrites the device allocation while borrowed; only the
+    // initial upload and a successful reclaim write the immutable bank back.
+    // Keep the existing idle/chain checks even when no fresh DMA is needed.
+    const auto snapshot = experts_snapshot_.ensure(reuse, experts_, bytes, [&] {
+        if (cudaMemcpyAsync(experts_host_, experts_, (size_t) bytes, cudaMemcpyDeviceToHost, cs_) == cudaSuccess &&
+            cudaStreamSynchronize(cs_) == cudaSuccess) return true;
         (void) cudaGetLastError();
+        return false;
+    });
+    if (snapshot == MtpExpertSnapshot::Failed) {
         err = "mtp: copying the 512 experts to host memory failed (they stay the decode's)";
         return false;
+    }
+    if (snapshot == MtpExpertSnapshot::Reused && !experts_snapshot_reported_) {
+        std::fprintf(stderr, "strata mtp: reused prompt room expert snapshot bytes=%llu\n",
+                     (unsigned long long) bytes);
+        experts_snapshot_reported_ = true;
     }
     experts_lent_ = true;
     return true;
@@ -853,6 +881,7 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
     const WeightRef* wo = wt.find("output.weight");
     if (!wo) { err = "mtp: output.weight is missing"; return false; }
     n_vocab_ = wo->ne1;
+    if (n_vocab_ <= 0 || n_vocab_ > INT32_MAX) { err = "mtp: invalid full vocabulary size"; return false; }
     if (head == nullptr || !head->loaded()) { err = "mtp: the draft layer needs the native head (--native)"; return false; }
     const char* compact_flag = std::getenv("STRATA_MTP_COMPACT_BIND");
     const bool compact = compact_flag && compact_flag[0] == '1';
@@ -896,7 +925,12 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
     // the draft head's token subset, when tools/draft_vocab.py wrote one
     if (dhead_ == nullptr && shared == nullptr && !full_head_env()) {
         std::vector<int32_t> ids;
-        if (read_vocab(vocab_file(), ids)) {
+        const auto span = read_vocab(vocab_file(), n_vocab_, ids);
+        if (span == MtpVocabSpan::too_large) {
+            err = "mtp: draft vocabulary has more rows than the full vocabulary";
+            return false;  // reject before allocating, reading or advising this file
+        }
+        if (span == MtpVocabSpan::valid) {
             const int64_t n_ids = int64_t(ids.size());
             const size_t vocab_bytes = ids.size() * sizeof(int32_t);
             bool ids_valid = n_ids > 0 && n_ids <= n_vocab_;

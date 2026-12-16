@@ -20,6 +20,10 @@
 #pragma once
 
 #include "strata/core/layer.hpp"
+#include "strata/core/mtp_adaptive.hpp"
+#include "strata/core/mtp_dense_plan.hpp"
+#include "strata/core/mtp_expert_snapshot.hpp"
+#include "strata/core/mtp_tail_fence.hpp"
 #include "strata/core/pinned_ring.hpp"
 #include "strata/core/session.hpp"
 #include "strata/kernels/iq_kernels.hpp"
@@ -97,8 +101,9 @@ public:
     /// path's Prefill::draft_kv - touches the dense tensors and the K/V state instead.  So a long prompt may take
     /// their bytes: the prompt path's ring is pointed AT this block (Prefill::set_ring_room_base), and every expert
     /// blob it stages overwrites an expert.  `experts_lend` copies the block into pinned host memory first (taken
-    /// once, so the `experts_reclaim` after the prompt is a DMA and not another read of experts.bin); `reclaim`
-    /// copies it back IN PLACE.
+    /// before the first loan, so the `experts_reclaim` after the prompt is a DMA and not another read of experts.bin).
+    /// STRATA_MTP_ROOM_REUSE_SNAPSHOT=1 keeps that immutable snapshot across Linux HIP prompts; `reclaim` copies
+    /// it back IN PLACE on every close.
     /// THE BLOCK IS NEVER FREED, NEVER REALLOCATED AND NEVER MOVES: the round and step graphs were captured with its
     /// address as the MoE kernel's argument, and lending it in place is what keeps them valid - nothing is dropped
     /// and no round pays a re-capture.
@@ -152,6 +157,7 @@ public:
     int stage_unused_probability_mode(int requested);
     void report_unused_probability() const;
     void report_shared_q81() const;
+    void report_live_attention_chunks() const;
 
     /// One round: catch-up over T cells from `p` (rows = the window's final residuals, `tokens` = the window's
     /// argmaxes: row t pairs R_{p+t} with the token at p+t+1), then the draft chain from row `a` (the last
@@ -252,9 +258,9 @@ public:
 
     /// E-9: the prompt path computes this layer's prompt K/V in batches (Prefill::draft_kv): its tensors, its K/V
     /// state, the first cell a round can still read, its device, and a wait for its own stream.
-    const float* tensor_f32(const char* name) const { return f32(name); }
-    const uint16_t* tensor_bf16(const char* name) const { return bf16(name); }
-    const void* tensor_q8(const char* name) const { return q8(name); }
+    const float* tensor_f32(const char* name) const { return static_cast<const float*>(tensor_native(name, "f32")); }
+    const uint16_t* tensor_bf16(const char* name) const { return static_cast<const uint16_t*>(tensor_native(name, "bf16")); }
+    const void* tensor_q8(const char* name) const { return tensor_native(name, "q8_0"); }
     QsaState& kv_state_rw() { return st_; }
     /// The first cell whose K/V the draft layer can still read: the window's start for this prompt, and never below
     /// the KVA floor (cells built from approximated rows are not read, so they are not built either).
@@ -278,6 +284,7 @@ public:
     int device() const { return device_; }
     bool idle(std::string& err) {
         if (cs_ && cudaStreamSynchronize(cs_) != cudaSuccess) { err = "mtp: its stream failed"; return false; }
+        tail_fence_.drained();
         return true;
     }
 
@@ -295,7 +302,7 @@ private:
                       bool omit_injection = false, MtpFrontTrial* qkv_trial = nullptr, bool* query_ready = nullptr);
     /// Tail reads the selected R_, inj_ and Q8_1 row and always produces R_[0].
     bool record_rest(int step_row, MtpRowFlow flow, cudaStream_t cs, std::string& err, bool query_ready = false,
-                     MtpFrontTrial* shared_q81 = nullptr, bool* published = nullptr);
+                     MtpFrontTrial* shared_q81 = nullptr, bool* published = nullptr, int* live_attention = nullptr);
     void publish_draft(int j, MtpRowFlow flow);
     // STRATA_BATCH_MTP_FUSED=1: lazy staging, multi-slot front/rest recording, and LRU graph cache
     bool ensure_batch_mtp_buffers(std::string& err);
@@ -314,6 +321,9 @@ private:
     bool capture_prefill_dev(int T, std::string& err);   ///< E-4: without the mapped staging (inputs copied on device)
     bool capture_round(int T, bool coupled, std::string& err);
     bool capture_step(int j, bool coupled, std::string& err);
+    bool record_tail();
+    bool wait_tail(std::string* err);
+    MtpTailFence<cudaEvent_t> tail_fence_;
     cudaGraphExec_t step_exec_[9] = {};
 #if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
     bool capture_fixed_pair(int T, std::string& err);
@@ -331,9 +341,9 @@ private:
     int32_t *h_chist_ = nullptr, *m_chist_ = nullptr, *cring_ = nullptr, *dinv_ = nullptr;
     int32_t *h_q_ = nullptr, *m_q_ = nullptr;   ///< STRATA_SPEC_PROB: the drafts' q lists (mapped, max_t_ rows)
     void* cscratch_ = nullptr;
-    const float* f32(const char* name) const;
-    const uint16_t* bf16(const char* name) const;
-    const void* q8(const char* name) const;
+    const void* tensor_native(const char* name, std::string_view kind) const;
+    const float* f32(MtpDenseId id) const;
+    const uint16_t* bf16(MtpDenseId id) const;
 
     const ModelGeometry* g_ = nullptr;
     SessionState* ss_ = nullptr;
@@ -343,17 +353,18 @@ private:
     const float* window_R_ = nullptr;
     int max_t_ = 0;
     int device_ = -1;   ///< the device `load` ran on: the public calls switch to it (layer split)
+    MtpAdaptiveSpec adaptive_spec_;
     int max_drafts_ = 1 << 30;
     bool hnorm_stream_ = false;
     bool q4_ = false, q4_head_ = false;
     uint8_t* dense4_ = nullptr;              ///< --mtp-q4: Q4_0 copies of the Q8_0 tensors
-    std::vector<std::pair<std::string, uint64_t>> q4_off_;
+    std::array<uint64_t, kMtpDenseQ8Count> q4_off_{};
     int dhead_type_ = -1;                    ///< the draft head subset's ggml type (the main head's, or Q4_0)
     std::string dvocab_path_;
     std::string vocab_file() const { return dvocab_path_.empty() ? rt_dir_ + "/draft_vocab.bin" : dvocab_path_; }
     /// a projection's weights for the draft layer's own pass: the Q4_0 copy under --mtp-q4, else the Q8_0 original
-    const void* wq(const char* name, int& type) const;
-    bool make_q4_dense(const std::vector<uint8_t>& blob, std::string& err);
+    const void* wq(MtpDenseId id, int& type) const;
+    bool make_q4_dense(const uint8_t* blob, std::string& err);
     bool make_q4_head(std::string& err, bool packed);
     bool dhead_q4_packed_ = false;   ///< private Wave32 layout, not raw ggml even though the type is Q4_0
     void project_draft_head(int width, int rows, int cols, void* stream);
@@ -387,6 +398,8 @@ private:
     MtpFrontTrial qkv_trial_[2][9] = {};      ///< (ordinary round or later step, graph key)
     MtpFrontTrial shared_q81_trial_[2][9] = {};  ///< route of each recorded uncoupled serial round/step
     MtpFrontTrial shared_q81_requested_{};
+    uint8_t live_attention_trial_[2][9]{};    ///< 0=ineligible, 1=stock, 2=live chunks for captured serial tails
+    uint64_t live_attention_completed_[3]{}; ///< actual neural work with a returned ID, not captures
     uint64_t shared_q81_completed_[3]{};        ///< ineligible, reference, candidate (after valid IDs)
     bool qkv_reported_[2] = {};               ///< only count graphs whose output was really published
     PinnedRing pf_ring_;          ///< #1996: the records above go up from a pinned slot, not from the pageable vector they are built in
@@ -397,7 +410,8 @@ private:
     cudaGraphExec_t round_exec_[9] = {};
 
     struct Tensor { std::string name, kind; int64_t rows = 0, cols = 0; uint64_t off = 0, bytes = 0; };
-    std::vector<Tensor> tensors_;
+    MtpDensePlan dense_plan_;
+    uint64_t dense_bytes_ = 0;
     uint8_t* dense_ = nullptr;
     uint8_t* experts_ = nullptr;
     bool native_experts_ = false;
@@ -407,6 +421,8 @@ private:
     // (the block itself stays where it is - see experts_lend)
     void* experts_host_ = nullptr;
     uint64_t experts_host_bytes_ = 0;
+    MtpExpertSnapshot experts_snapshot_;
+    bool experts_snapshot_reported_ = false;
     bool experts_lent_ = false;
     // Slot drafters borrow immutable weights and head; each still owns its state and scratch.
     bool owns_weights_ = true;

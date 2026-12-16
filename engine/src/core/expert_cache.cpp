@@ -370,7 +370,7 @@ bool ExpertCache::open(int64_t n_slots, int64_t n_layers, int64_t n_expert, int6
 
     const uint64_t max_arena_bytes = std::min<uint64_t>((uint64_t) (std::numeric_limits<size_t>::max)(),
                                                         (uint64_t) (std::numeric_limits<int64_t>::max)());
-    if ((blob_bytes > 1 && n_slots > (std::numeric_limits<int32_t>::max)()) ||
+    if (n_slots > (std::numeric_limits<int32_t>::max)() ||
         (uint64_t) n_slots > max_arena_bytes / (uint64_t) blob_bytes ||
         (uint64_t) n_layers > ((std::numeric_limits<size_t>::max)() / sizeof(int32_t)) / (uint64_t) n_expert) {
         err = "ExpertCache: requested slot arena or residency table size overflows";
@@ -378,6 +378,32 @@ bool ExpertCache::open(int64_t n_slots, int64_t n_layers, int64_t n_expert, int6
     }
     const uint64_t want = (uint64_t) n_slots * (uint64_t) blob_bytes;
 
+    if (!open_storage(want, n_slots, n_layers, n_expert, blob_bytes, {}, 0, err)) return false;
+    if (blob_bytes > 1 && expert_cache_per_layer_env_enabled()) {
+        std::fprintf(stderr,
+                     "strata: STRATA_EXPERT_CACHE_PER_LAYER=1 (#8415): uniform open (%lld layers, %lld slots x %lld B = %.2f GiB; "
+                     "use open_sized for non-uniform per-layer savings)\n",
+                     (long long) n_layers, (long long) n_slots, (long long) blob_bytes,
+                     (double) want / 1073741824.0);
+    }
+#if !defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__)
+    if (blob_bytes > 1 && sota_expert_cache_hook_active()) {
+        sota_expert_cache_emit_telemetry_once("expert_cache.open", n_layers, n_expert, n_slots, blob_bytes);
+    }
+    if (blob_bytes > 1 && layer_knapsack_cache_enabled()) {
+        const std::uint64_t clamped = clamp_knapsack_vram_budget(static_cast<std::uint64_t>(want));
+        std::fprintf(stderr,
+                     "strata: STRATA_LAYER_KNAPSACK_CACHE=1: knapsack budget active (requested=%.2f GiB, clamped=%.2f GiB, layers=%lld, experts=%lld)\n",
+                     (double) want / 1073741824.0, (double) clamped / 1073741824.0,
+                     (long long) n_layers, (long long) n_expert);
+    }
+#endif
+    return true;
+}
+
+bool ExpertCache::open_storage(uint64_t want, int64_t n_slots, int64_t n_layers, int64_t n_expert,
+                               int64_t blob_bytes, std::vector<uint64_t> offsets, int64_t guard,
+                               std::string& err) {
     // Opt-in RX 7800 XT Safe HIP Cap (14848 MiB) guard: prevents WDDM shared-VRAM spill.
     const uint64_t safe_cap_b = safe_hip_cap_bytes_if_enabled();
     if (safe_cap_b > 0 && want > safe_cap_b) {
@@ -429,7 +455,7 @@ bool ExpertCache::open(int64_t n_slots, int64_t n_layers, int64_t n_expert, int6
         if ((uint64_t) free_b < want) {
             char buf[320];
             std::snprintf(buf, sizeof buf,
-                          "ExpertCache: %lld slots x %lld B = %.2f GiB, but only %.2f GiB of VRAM is free "
+                          "ExpertCache: arena for %lld slots (max blob %lld B) = %.2f GiB, but only %.2f GiB of VRAM is free "
                           "(%.2f GiB of %.2f GiB total). Lower --expert-cache.",
                           (long long) n_slots, (long long) blob_bytes, (double) want / 1073741824.0,
                           (double) free_b / 1073741824.0,
@@ -491,6 +517,8 @@ bool ExpertCache::open(int64_t n_slots, int64_t n_layers, int64_t n_expert, int6
     n_layers_ = n_layers;
     n_expert_ = n_expert;
     blob_ = blob_bytes;
+    off_ = std::move(offsets);
+    guard_ = guard;
 #if defined(STRATA_USE_HIP)
     if (!ensure_blocking_staging((std::size_t) blob_, err)) {
         close();
@@ -508,25 +536,6 @@ bool ExpertCache::open(int64_t n_slots, int64_t n_layers, int64_t n_expert, int6
         layer_slot_range(l, lo, hi);
         layer_next_[(size_t) l] = (int32_t) lo;
     }
-    if (blob_bytes > 1 && expert_cache_per_layer_env_enabled()) {
-        std::fprintf(stderr,
-                     "strata: STRATA_EXPERT_CACHE_PER_LAYER=1 (#8415): uniform open (%lld layers, %lld slots x %lld B = %.2f GiB; "
-                     "use open_sized for non-uniform per-layer savings)\n",
-                     (long long) n_layers, (long long) n_slots, (long long) blob_bytes,
-                     (double) want / 1073741824.0);
-    }
-#if !defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__)
-    if (blob_bytes > 1 && sota_expert_cache_hook_active()) {
-        sota_expert_cache_emit_telemetry_once("expert_cache.open", n_layers, n_expert, n_slots, blob_bytes);
-    }
-    if (blob_bytes > 1 && layer_knapsack_cache_enabled()) {
-        const std::uint64_t clamped = clamp_knapsack_vram_budget(static_cast<std::uint64_t>(want));
-        std::fprintf(stderr,
-                     "strata: STRATA_LAYER_KNAPSACK_CACHE=1: knapsack budget active (requested=%.2f GiB, clamped=%.2f GiB, layers=%lld, experts=%lld)\n",
-                     (double) want / 1073741824.0, (double) clamped / 1073741824.0,
-                     (long long) n_layers, (long long) n_expert);
-    }
-#endif
     return true;
 }
 
@@ -567,31 +576,18 @@ bool ExpertCache::open_sized(const std::vector<int64_t>& slot_bytes, int64_t n_l
         off[i + 1] = off[i] + stride;
         mx = slot_bytes[i] > mx ? slot_bytes[i] : mx;
     }
-    if (off.back() > (uint64_t) (std::numeric_limits<int64_t>::max)()) {
-        err = "ExpertCache: sized slot arena exceeds int64 limit";
+    const uint64_t bytes = off.back();
+    if (bytes > std::min<uint64_t>((std::numeric_limits<int64_t>::max)(), (std::numeric_limits<size_t>::max)())) {
+        err = "ExpertCache: sized slot arena exceeds addressable byte limit";
         return false;
     }
-    // one allocation of the summed size, through the uniform path's checks: n "slots" of 1 byte
-    if (!open((int64_t) off.back(), n_layers, n_expert, 1, err)) return false;
-    slots_ = (int64_t) slot_bytes.size();
-    live_slots_ = slots_;
-    blob_ = mx;
-    off_ = std::move(off);
-    guard_ = guard_req_;
-#if defined(STRATA_USE_HIP)
-    if (!ensure_blocking_staging((std::size_t) blob_, err)) {
-        close();
+    if ((uint64_t) n_layers > ((std::numeric_limits<size_t>::max)() / sizeof(int32_t)) / (uint64_t) n_expert) {
+        err = "ExpertCache: residency table size overflows";
         return false;
     }
-#endif
-    // #369: each layer's cursor at the bottom of its own range, as open() seeds it - open() above ran on byte-sized
-    // "slots", so its seeds are not slot indices
-    layer_next_.assign((size_t) (n_layers > 0 ? n_layers : 0), 0);
-    for (int64_t l = 0; l < n_layers; ++l) {
-        int64_t lo = 0, hi = 0;
-        layer_slot_range(l, lo, hi);
-        layer_next_[(size_t) l] = (int32_t) lo;
-    }
+    close();
+    if (!open_storage(bytes, (int64_t)slot_bytes.size(), n_layers, n_expert, mx, std::move(off), guard, err))
+        return false;
     if (expert_cache_per_layer_env_enabled()) {
         const PerLayerHeterogeneousBudget hb = compute_heterogeneous_slot_budget(
             slot_bytes, n_layers, 256ULL, (uint64_t) (guard_ > 0 ? guard_ : 0));

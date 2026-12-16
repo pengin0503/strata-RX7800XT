@@ -232,7 +232,7 @@ void arena() {
                     const bool enabled = setting != nullptr && std::strcmp(setting, "1") == 0;
                     check(enabled ? released > 0 : released == 0, "GGUF mapped release honors its opt-in switch");
 #else
-                    check(released == 0, "GGUF mapped release remains unchanged outside Windows");
+                    check(released > 0, "GGUF mapped release trims complete expert pages outside Windows");
 #endif
                     copies = copies && fs.copy_blob(l, e, buf.data()) &&
                              std::memcmp(buf.data(), dst.data() + L.blob_offset(l, e), n) == 0;
@@ -270,6 +270,35 @@ void arena() {
             check(pre && fs.file_blob_bytes() > 0 && fs.file_ms() >= 0.0,
                   "prefetch on 2 threads, then blob(): the same bytes");
         }
+#if defined(__linux__)
+        if (opened) {
+            // The file behind B changes after validation. The mmap still
+            // contains the correct old weights; never mix in an O_DIRECT
+            // handle to the new inode even though the size is unchanged.
+            const auto backup = B.string() + ".old";
+            std::filesystem::rename(B, backup);
+            auto other = tb;
+            other.front().seed = 99;
+            fixture::write(B, {}, other);
+            const int probe = ::open(B.c_str(), O_RDONLY | O_DIRECT | O_CLOEXEC);
+            if (probe >= 0) {
+                ::close(probe);
+                std::string why;
+                check(!fs.open_prompt_direct(why) && why.find("changed") != std::string::npos,
+                      "prompt-direct rejects an identically sized replacement inode");
+                why.clear();
+                check(!fs.set_unbuffered(0, why, true) && why.find("changed") != std::string::npos,
+                      "ordinary direct rejects an identically sized replacement inode");
+            } else {
+                std::puts("  direct replacement check skipped: synthetic filesystem has no O_DIRECT");
+            }
+            std::vector<uint8_t> old((size_t) L.blob_bytes(1));
+            check(fs.copy_blob(1, 0, old.data()) &&
+                  std::memcmp(old.data(), dst.data() + L.blob_offset(1, 0), old.size()) == 0,
+                  "mapped fallback retains the originally validated shard");
+            std::filesystem::rename(backup, B);
+        }
+#endif
         fs.close();
         {   // the end of the startup reads runs release_startup_stage (end_startup_unbuffered's stage-pool step): experts.bin lets go of
             // its stage buffers, the GGUF in place keeps its pool, so a later blob() assembles the expert into a buffer of its own size
@@ -342,6 +371,24 @@ void arena() {
         check(ob && !fb.gguf_mode() && !fb.transient(1, 1) && b11 != nullptr &&
                   std::memcmp(b11, dst.data() + L.blob_offset(1, 1), (size_t) L.blob_bytes(1)) == 0,
               "with experts.bin the mapped file is used (unchanged behaviour)");
+#ifdef __linux__
+        std::string direct_why;
+        if (ob && fb.set_unbuffered(0, direct_why, true)) {
+            void* storage = nullptr;
+            const size_t n = (size_t) L.blob_bytes(0);
+            check(n % 4096 == 0 && posix_memalign(&storage, 4096, n + 4096) == 0,
+                  "one whole expert has a sector-aligned destination");
+            if (storage != nullptr) {
+                for (size_t slide : {size_t{0}, size_t{1}}) {
+                    auto* data = static_cast<uint8_t*>(storage) + slide;
+                    std::memset(data, 0xCC, n);
+                    check(fb.copy_blob(0, 0, data) && std::memcmp(data, dst.data(), n) == 0,
+                          slide == 0 ? "aligned direct blob equals packed source" : "unaligned bounce retains packed source");
+                }
+                std::free(storage);
+            }
+        }
+#endif
         fb.close();
         fs::remove(pack / "experts.bin");
     }

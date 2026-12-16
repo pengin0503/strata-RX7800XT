@@ -320,7 +320,7 @@
                     const bool old_attn = run_prompt_attn_old;
                     const int64_t ld_a = run_pf_pad && T >= std::max<int64_t>(run_pf_switch_min_t, 64) ? ZV + ZV_PAD : 0;
                     if (m.kv_paged) {
-                        if (!run_qsa_paged_attn(m, st, s, T, ld_a, old_attn, run_qsa_fuse_gate, true, cs, err, {m.steps_host.data(), m.steps_dev})) return false;
+                        if (!run_qsa_paged_attn(m, st, s, T, p0, ld_a, old_attn, run_qsa_fuse_gate, true, cs, err, {m.steps_host.data(), m.steps_dev})) return false;
                         pt.mark(kPfQsa, cs);
                     } else {
                         const bool gate_asked = !st.kv_rot && !st.kv_hybrid && run_qsa_fuse_gate;

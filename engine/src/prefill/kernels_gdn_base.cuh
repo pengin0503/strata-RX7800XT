@@ -5,12 +5,18 @@
 static_assert(S == 128, "kernels_gdn_base.cuh: expected S == 128 for RX 7800 XT Wave32 layout");
 
 // ---------------------------------------------------------------- GDN
+struct GdnGatePair { float gate, beta; };
+__device__ __forceinline__ GdnGatePair gdn_make_gate(const float* ab, const float* dt, const float* ssm_a,
+                                                   int64_t t, int h) {
+    const float v = ab[t * 2 * HV + h] + dt[h];
+    return {(v > 20.0f ? v : log1pf(__expf(v))) * ssm_a[h],
+            sigm(ab[t * 2 * HV + HV + h])};
+}
 __device__ __forceinline__ void gdn_gate_at(const float* ab, const float* dt, const float* ssm_a,
                                            float* gate, float* beta, int64_t i) {
-    const int64_t t = i / HV, h = i % HV;
-    const float v = ab[t * 2 * HV + h] + dt[h];
-    gate[i] = (v > 20.0f ? v : log1pf(__expf(v))) * ssm_a[h];
-    beta[i] = sigm(ab[t * 2 * HV + HV + h]);
+    const auto value = gdn_make_gate(ab, dt, ssm_a, i / HV, int(i % HV));
+    gate[i] = value.gate;
+    beta[i] = value.beta;
 }
 
 __global__ void __launch_bounds__(256, 4) gdn_gates_kernel(const float* __restrict__ ab, const float* __restrict__ dt,

@@ -49,21 +49,24 @@ public:
     /// shape (so the caller falls back to bf16(), with the same ldx).
     bool bf16_hcd_exact(const uint16_t* X, int64_t ldx, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K);
 
-    /// Y = X . W^T with both in FP16 (bits).
+    /// Y = X . W^T with both in FP16 (bits). Optional PFG witness
+    /// receives the actual weight stride (zero for another product).
     void f16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy = 0,
-             float beta = 0.0f);
+             float beta = 0.0f, int64_t* pfg_ld = nullptr);
 
     /// W given as native GGUF blocks of `ggml_type`, dequantized to FP16 in the scratch, X in FP16.  `ldx` (> K) is
     /// X's padded row stride, taken only by STRATA_PF_PAD's path (0 = K).
     /// On an MMQ build a beta = 0 product whose type is covered, whose K is a multiple of 256 values and whose matrix fits
     /// the card's shared memory runs through llama.cpp's int8 MMQ instead (opt-in: STRATA_DENSE_MMQ=1).
     void native(const uint16_t* X, int ggml_type, const void* W_blocks, float* Y, int64_t T, int64_t N, int64_t K,
-                int64_t ldy = 0, float beta = 0.0f, int64_t ldx = 0);
+                int64_t ldy = 0, float beta = 0.0f, int64_t ldx = 0, int64_t* pfg_ld = nullptr);
 
     /// Native Q8_0 shared gate/up and SwiGLU on the matching gfx1101 S23
-    /// FP16 WMMA path. False leaves h and scratch untouched (fallback).
+    /// FP16 WMMA path. False leaves h and scratch untouched. With an
+    /// explicit 0 and eligible_ld supplied, witness eligible controls
+    /// without launching or writing anything; native() verifies their dispatch.
     bool native_shared_pfg(const uint16_t* x, const void* gate, const void* up, uint16_t* h,
-                           int64_t t, int64_t n, int64_t k);
+                           int64_t t, int64_t n, int64_t k, int64_t* eligible_ld = nullptr);
 
     /// HIP gfx103x (prompt_f16()): bf16() takes X as the FP16 image the prompt path's kernels write (set_act_f16),
     /// and bf16() / f16() / native() run the GEMM with FP16 out (rocBLAS's tuned kernels there), widened in place in

@@ -123,7 +123,7 @@ bool FileExpertSource::read_direct(const Fill* fills, size_t n) const {
     constexpr uint64_t kSector = 4096, kMerge = 32ull << 20;
     constexpr long kDepth = 256;   // requests in flight per thread; a larger batch is read in waves of this many
     struct Window { int file; uint64_t a0, size, skip, n, at; uint8_t* dst; size_t req; uint64_t in_req; };
-    struct Req { int fd; uint64_t a0, size, pos; };
+    struct Req { int fd; uint64_t a0, size, pos; uint8_t* final = nullptr; };
     struct Scratch {
         uint8_t* buf = nullptr;
         size_t cap = 0;
@@ -222,6 +222,26 @@ bool FileExpertSource::read_direct(const Fill* fills, size_t n) const {
             x.in_req = 0;
         }
     }
+    // A standalone aligned slice of one blob can go straight into its
+    // private output. Multi-blob batches retain bounce/scatter semantics
+    // (several consumers/overlapping output buffers are not ruled out).
+    if (n == 1 && sc.req.size() == sc.win.size()) {
+        for (const Window& win : sc.win) {
+            auto& req = sc.req[win.req];
+            auto* final = win.dst + win.at;
+            if (win.skip == 0 && win.in_req == 0 && win.n == req.size &&
+                (reinterpret_cast<uintptr_t>(final) & kSectorMask) == 0)
+                req.final = final;
+        }
+        total = 0;
+        for (auto& req : sc.req) {
+            req.pos = total;
+            if (!req.final) total += req.size;   // bounded by the previous total
+        }
+    }
+    const auto io_buffer = [&](const Req& req) {
+        return req.final ? req.final : sc.buf + req.pos;
+    };
     if (total > sc.cap) {
         std::free(sc.buf);
         sc.buf = nullptr;
@@ -261,7 +281,7 @@ bool FileExpertSource::read_direct(const Fill* fills, size_t n) const {
         }
         uint64_t got_b = 0;
         while (got_b < r.size && (got_b & kSectorMask) == 0) {
-            const ssize_t pr = ::pread(r.fd, sc.buf + r.pos + got_b,
+            const ssize_t pr = ::pread(r.fd, io_buffer(r) + got_b,
                                        (size_t) (r.size - got_b), (off_t) (r.a0 + got_b));
             if (pr < 0) { if (errno == EINTR) continue; ok = false; break; }
             if (pr == 0) break;   // genuine EOF
@@ -289,7 +309,7 @@ bool FileExpertSource::read_direct(const Fill* fills, size_t n) const {
                 std::memset(&c, 0, sizeof c);
                 c.aio_lio_opcode = IOCB_CMD_PREAD;
                 c.aio_fildes = (uint32_t) r.fd;
-                c.aio_buf = (uint64_t) (uintptr_t) (sc.buf + r.pos);
+                c.aio_buf = (uint64_t) (uintptr_t) io_buffer(r);
                 c.aio_nbytes = r.size;
                 c.aio_offset = (int64_t) r.a0;
                 c.aio_data = (uint64_t) (w0 + j);
@@ -332,7 +352,7 @@ bool FileExpertSource::read_direct(const Fill* fills, size_t n) const {
                         const Req& req = sc.req[(size_t) e.data];
                         uint64_t got_b = (uint64_t) res;
                         while (got_b < req.size && (got_b & kSectorMask) == 0) {
-                            const ssize_t pr = ::pread(req.fd, sc.buf + req.pos + got_b,
+                            const ssize_t pr = ::pread(req.fd, io_buffer(req) + got_b,
                                                        (size_t) (req.size - got_b), (off_t) (req.a0 + got_b));
                             if (pr < 0) { if (errno == EINTR) continue; ok = false; break; }
                             if (pr == 0) break;   // genuine EOF
@@ -351,14 +371,15 @@ bool FileExpertSource::read_direct(const Fill* fills, size_t n) const {
         const Window& x = sc.win[wi];
         // a request may run past the end of the file: only the role's own bytes have to arrive
         if (sc.got[x.req] < 0 || (uint64_t) sc.got[x.req] < x.in_req + x.skip + x.n) return false;
+        if (sc.req[x.req].final) continue;
 #if defined(__GNUC__) || defined(__clang__)
         if (wi + 1 < sc.win.size()) {
             const Window& nxt = sc.win[wi + 1];
-            __builtin_prefetch(sc.buf + sc.req[nxt.req].pos + nxt.in_req + nxt.skip, 0, 1);
+            __builtin_prefetch(io_buffer(sc.req[nxt.req]) + nxt.in_req + nxt.skip, 0, 1);
             __builtin_prefetch(nxt.dst + nxt.at, 1, 1);
         }
 #endif
-        std::memcpy(x.dst + x.at, sc.buf + sc.req[x.req].pos + x.in_req + x.skip, (size_t) x.n);
+        std::memcpy(x.dst + x.at, io_buffer(sc.req[x.req]) + x.in_req + x.skip, (size_t) x.n);
     }
     return true;
 #else

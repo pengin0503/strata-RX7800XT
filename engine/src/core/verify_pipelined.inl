@@ -312,6 +312,7 @@ bool Verifier::pl_finish(int32_t* out, std::string& err) {
         for (int t = 0; t < T; ++t) out[t] = ((volatile int32_t*) h_out_)[t];
     note_nonfinite(T, nullptr);
     report_qsa_page_wave(T);
+    report_qsa_wide_masks(T);
     progress_beat();
     return true;
 }

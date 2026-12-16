@@ -133,7 +133,9 @@ void ExpertSource::record_inputs(const std::string& pack_experts, const std::str
             inputs_.push_back({"expert blk." + std::to_string(l) + ".ffn_" + roles[r], expert_gguf_file(gguf, lay, l, r)});
 }
 
-bool check_experts_gguf(const std::string& gguf, const strata::kernels::cpu::ExpertLayout& lay, std::string& err) {
+namespace {
+bool check_experts_gguf_files(const std::string& gguf, const strata::kernels::cpu::ExpertLayout& lay, std::string& err,
+                             ExpertGgufFiles& files) {
     static const char* roles[3] = {"gate", "up", "down"};
     if (lay.n_layers < 0 || lay.n_expert < 0 ||
         lay.fmt.size() < (size_t) lay.n_layers || lay.bytes.size() < (size_t) lay.n_layers ||
@@ -142,7 +144,6 @@ bool check_experts_gguf(const std::string& gguf, const strata::kernels::cpu::Exp
         return false;
     }
     try {
-        std::map<std::string, std::unique_ptr<strata::GgufFile>> files;
         for (int64_t l = 0; l < lay.n_layers; ++l) {
             const auto& fm = lay.fmt[(size_t) l];
             const uint64_t blob = lay.bytes[(size_t) l];
@@ -154,7 +155,7 @@ bool check_experts_gguf(const std::string& gguf, const strata::kernels::cpu::Exp
             for (int r = 0; r < 3; ++r) {
                 const std::string path = expert_gguf_file(gguf, lay, l, r);
                 auto& f = files[path];
-                if (!f) f = std::make_unique<strata::GgufFile>(path);
+                if (!f) f = std::make_unique<strata::GgufFile>(path, strata::GgufFile::Mapping::OnPayload);
                 const std::string name = "blk." + std::to_string(l) + ".ffn_" + roles[r] + "_exps.weight";
                 const strata::TensorInfo* t = f->find(name);
                 const uint64_t want_type = (uint64_t) (r < 2 ? fm.gu_type : fm.d_type);
@@ -198,6 +199,13 @@ bool check_experts_gguf(const std::string& gguf, const strata::kernels::cpu::Exp
         err = std::string("native experts from the GGUF: ") + e.what();
         return false;
     }
+}
+
+}  // namespace
+
+bool check_experts_gguf(const std::string& gguf, const strata::kernels::cpu::ExpertLayout& lay, std::string& err) {
+    ExpertGgufFiles files;
+    return check_experts_gguf_files(gguf, lay, err, files);
 }
 
 // Plan v0.3 P6: the arena from the model's GGUF shards.  Each layer's gate, up and down tensors hold the 512

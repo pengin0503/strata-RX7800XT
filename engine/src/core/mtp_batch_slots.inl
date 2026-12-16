@@ -121,8 +121,8 @@ bool MtpDrafter::record_front_slots(int T, const int32_t* tok_d, const int32_t* 
     const int64_t N = g.n_embd, HC = g.hc, NH = g.n_head, HD = g.head_dim, NKV = g.n_head_kv;
     const QsaShapes s = shapes_of(g);
     int wt_fc_embedding, wt_fc_hidden;
-    const void* wp_fc_embedding = wq("fc_embedding.weight", wt_fc_embedding);
-    const void* wp_fc_hidden = wq("fc_hidden.weight", wt_fc_hidden);
+    const void* wp_fc_embedding = wq(MtpDenseId::FcEmbedding, wt_fc_embedding);
+    const void* wp_fc_hidden = wq(MtpDenseId::FcHidden, wt_fc_hidden);
     try {
         const WeightRef* we = wt_->find("token_embd.weight");
         if (!we) { err = "mtp batch: token_embd.weight is missing"; return false; }
@@ -139,13 +139,13 @@ bool MtpDrafter::record_front_slots(int T, const int32_t* tok_d, const int32_t* 
             embedding_gather_dev(codes, scales, offsets, tok_d, T, we->ne0, we->code_bits, we->code_bias, we->group_elems,
                                  (uint64_t) (we->ne0 / (8 / we->code_bits)), (uint64_t) (we->ne0 / we->group_elems), emb_, cs);
         }
-        native_qsa_rms_norm_weighted(emb_, f32("pre_fc_norm_embedding.weight"), en_, (int) N, T, EPS, cs);
+        native_qsa_rms_norm_weighted(emb_, f32(MtpDenseId::EmbedNorm), en_, (int) N, T, EPS, cs);
         native_quantize_q8_1(en_, xq_, (int) N, T, cs);
         native_mmvq(wt_fc_embedding, wp_fc_embedding, xq_, e2_, (int) N, (int) N, T, cs);
         if (hnorm_stream_)
-            native_qsa_rms_norm_grouped(Rin_d, f32("pre_fc_norm_hidden.weight"), hn_, (int) N, (int) HC, (int) (T * HC), EPS, cs);
+            native_qsa_rms_norm_grouped(Rin_d, f32(MtpDenseId::HiddenNorm), hn_, (int) N, (int) HC, (int) (T * HC), EPS, cs);
         else
-            native_qsa_rms_norm_weighted(Rin_d, f32("pre_fc_norm_hidden.weight"), hn_, (int) (HC * N), T, EPS, cs);
+            native_qsa_rms_norm_weighted(Rin_d, f32(MtpDenseId::HiddenNorm), hn_, (int) (HC * N), T, EPS, cs);
         for (int c0 = 0; c0 < T * HC; c0 += 8) {
             const int nc = (int) std::min<int64_t>(8, T * HC - c0);
             native_quantize_q8_1(hn_ + (size_t) c0 * N, xq_, (int) N, nc, cs);
@@ -155,10 +155,10 @@ bool MtpDrafter::record_front_slots(int T, const int32_t* tok_d, const int32_t* 
         const bool qfuse_hc = mtp_qfuse_hc_on();
         bool q8_attn = false;
         {
-            const float* w_attn_norm = f32("attn_hyper_connection.hc_norm.weight");
-            const uint16_t* w_attn_down = bf16("attn_hyper_connection.input_mix_weight_down.weight");
-            const uint16_t* w_attn_up = bf16("attn_hyper_connection.input_mix_weight_up.weight");
-            const uint16_t* w_attn_inj = bf16("attn_hyper_connection.block_inject_weight.weight");
+            const float* w_attn_norm = f32(MtpDenseId::AttnNorm);
+            const uint16_t* w_attn_down = bf16(MtpDenseId::AttnDown);
+            const uint16_t* w_attn_up = bf16(MtpDenseId::AttnUp);
+            const uint16_t* w_attn_inj = bf16(MtpDenseId::AttnInject);
             FusedGrArgs fa[kFusedGrMaxT];
             for (int t = 0; t < T; ++t) {
                 fa[t].R = R_ + (size_t) t * HC * N; fa[t].R_out = R_ + (size_t) t * HC * N; fa[t].apply = false;
@@ -209,7 +209,7 @@ bool MtpDrafter::record_rest_slots(int T, int32_t* step_d, const int32_t* pos_d,
     const QsaShapes s = shapes_of(g);
     const GrShapes gs{g.n_embd, g.hc, g.hc_lr};
     int wt_q_proj;
-    const void* wp_q_proj = wq("self_attn.q_proj.weight", wt_q_proj);
+    const void* wp_q_proj = wq(MtpDenseId::Query, wt_q_proj);
     try {
         // ---- batched Q projection + Q norm + RoPE (xq_ already holds mixed_[0..T-1] from Pass 2 record_front_slots)
         native_mmvq(wt_q_proj, wp_q_proj, xq_, qfull_, (int) N, (int) (NH * 2 * HD), T, cs);
@@ -240,10 +240,10 @@ bool MtpDrafter::record_rest_slots(int T, int32_t* step_d, const int32_t* pos_d,
         const bool qfuse_hc = mtp_qfuse_hc_on();
         bool q8_mlp = false;
         {
-            const float* w_mlp_norm = f32("mlp_hyper_connection.hc_norm.weight");
-            const uint16_t* w_mlp_down = bf16("mlp_hyper_connection.input_mix_weight_down.weight");
-            const uint16_t* w_mlp_up = bf16("mlp_hyper_connection.input_mix_weight_up.weight");
-            const uint16_t* w_mlp_inj = bf16("mlp_hyper_connection.block_inject_weight.weight");
+            const float* w_mlp_norm = f32(MtpDenseId::MlpNorm);
+            const uint16_t* w_mlp_down = bf16(MtpDenseId::MlpDown);
+            const uint16_t* w_mlp_up = bf16(MtpDenseId::MlpUp);
+            const uint16_t* w_mlp_inj = bf16(MtpDenseId::MlpInject);
             FusedGrArgs fa[kFusedGrMaxT];
             for (int t = 0; t < T; ++t) {
                 fa[t].R = R_ + (size_t) t * HC * N; fa[t].R_out = R_ + (size_t) t * HC * N; fa[t].apply = true;
@@ -261,15 +261,15 @@ bool MtpDrafter::record_rest_slots(int T, int32_t* step_d, const int32_t* pos_d,
 
         // ---- MoE: batched router + grouped 512 resident experts + shared expert on cs (HIP single-stream)
         NativeSharedWeights nsw;
-        nsw.gate_data = wq("mlp.shared_expert.gate_proj.weight", nsw.gate_type);
-        nsw.up_data = wq("mlp.shared_expert.up_proj.weight", nsw.up_type);
-        nsw.down_data = wq("mlp.shared_expert.down_proj.weight", nsw.down_type);
+        nsw.gate_data = wq(MtpDenseId::SharedGate, nsw.gate_type);
+        nsw.up_data = wq(MtpDenseId::SharedUp, nsw.up_type);
+        nsw.down_data = wq(MtpDenseId::SharedDown, nsw.down_type);
         nsw.q8_1 = xq_;
         const bool need_bf16_x = !shared_expert_native_bf16_enabled();
         const char* fuse_head_gr_v = std::getenv("STRATA_FUSE_HEAD_GR");
         const bool fuse_head_gr = fuse_head_gr_v != nullptr && std::atoi(fuse_head_gr_v) != 0;
         const bool head_mix_multi_on = mtp_head_mix_multi_on();
-        const uint16_t* w_gate = bf16("mlp.gate.weight");
+        const uint16_t* w_gate = bf16(MtpDenseId::Router);
         if (T > 1 && native_router_enabled() && g.n_expert == 512 && K == 10) {
             bf16_gemv_fp32_mmvf_multi(mixed_, N, w_gate, logits_, g.n_expert, (int) N, (int) g.n_expert, T, cs);
             native_router_top10_multi(logits_, ids_, w_, T, cs);
@@ -300,7 +300,7 @@ bool MtpDrafter::record_rest_slots(int T, int32_t* step_d, const int32_t* pos_d,
             nsw.x_q8_1 = hit_xq_;
             strata::dispatch::note("mtp: shared routed Q8_1 batch");
         }
-        shared_expert_multi(T, mixed_, bm_x_bf16_, nsw, bf16("mlp.shared_expert_gate.weight"),
+        shared_expert_multi(T, mixed_, bm_x_bf16_, nsw, bf16(MtpDenseId::SharedScalar),
                             bm_sh_gate_, bm_sh_up_, bm_sh_g_, shared_, N, g.n_ff, cs,
                             q8_mlp ? (const void*) (native_experts_ ? hit_xq_ : xq_) : nullptr, 0);
         const char* no_multi_gr_v = std::getenv("STRATA_NO_MULTI_GR");
@@ -325,9 +325,9 @@ bool MtpDrafter::record_rest_slots(int T, int32_t* step_d, const int32_t* pos_d,
         }
 
         // ---- final mixer + batched draft head (1x lm_head weight read for all T slots)
-        const float* w_mix_norm = f32("hyper_connection_mixer.hc_norm.weight");
-        const uint16_t* w_mix_down = bf16("hyper_connection_mixer.input_mix_weight_down.weight");
-        const uint16_t* w_mix_up = bf16("hyper_connection_mixer.input_mix_weight_up.weight");
+        const float* w_mix_norm = f32(MtpDenseId::FinalNorm);
+        const uint16_t* w_mix_down = bf16(MtpDenseId::FinalDown);
+        const uint16_t* w_mix_up = bf16(MtpDenseId::FinalUp);
         bool q8_head = false;
         if (fuse_head_gr) {
             FusedGrArgs fa[kFusedGrMaxT];
@@ -470,9 +470,9 @@ bool MtpDrafter::draft_slots(const BatchSlotDraft* items, int n_items, std::stri
         return false;
     }
     const OnDevice on_device(device_);
-    if (!mtp_tail_wait(this, &err)) return false;
+    if (!wait_tail(&err)) return false;
     for (int i = 0; i < n_items; ++i)
-        if (items[i].slot != this && !mtp_tail_wait(items[i].slot, &err)) return false;
+        if (items[i].slot != this && !items[i].slot->wait_tail(&err)) return false;
     if (!ensure_batch_mtp_buffers(err)) return false;
 
     // Canonicalize order by slot pointer so round-robin slot rotation reuses the exact same captured graphs (<= 16 for 4 slots).

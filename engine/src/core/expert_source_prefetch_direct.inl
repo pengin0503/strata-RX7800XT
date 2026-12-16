@@ -619,6 +619,26 @@ bool win32_map_readonly(const std::string& path, uint64_t expected_bytes, const 
 }  // namespace
 #endif
 
+#if defined(__linux__)
+namespace {
+int open_bound_direct(const std::string& path, int mapped_fd, std::string& why) {
+    const int fd = ::open(path.c_str(), O_RDONLY | O_DIRECT | O_CLOEXEC);
+    if (fd < 0) {
+        why = "cannot open " + path + " with O_DIRECT (" + std::strerror(errno) + ")";
+        return -1;
+    }
+    struct stat expected{}, actual{};
+    if (mapped_fd < 0 || ::fstat(mapped_fd, &expected) != 0 || ::fstat(fd, &actual) != 0 ||
+        expected.st_dev != actual.st_dev || expected.st_ino != actual.st_ino || expected.st_size != actual.st_size) {
+        ::close(fd);
+        why = "expert file identity changed before O_DIRECT open: " + path;
+        return -1;
+    }
+    return fd;
+}
+}
+#endif
+
 bool FileExpertSource::open_direct(std::string& why) {
 #if defined(_WIN32)
     direct_sector_ = 4096;
@@ -646,9 +666,10 @@ bool FileExpertSource::open_direct(std::string& why) {
 #elif defined(__linux__)
     // O_DIRECT: the reads bypass the page cache, as FILE_FLAG_NO_BUFFERING does (4 KiB-aligned windows, read_direct)
     for (const std::string& path : paths_) {
-        const int fd = ::open(path.c_str(), O_RDONLY | O_DIRECT | O_CLOEXEC);
+        std::string detail;
+        const int fd = open_bound_direct(path, maps_.empty() ? fd_ : maps_[direct_.size()].fd, detail);
         if (fd < 0) {
-            why += "; cannot open " + path + " with O_DIRECT (" + std::strerror(errno) + "), read through the file cache";
+            why += "; " + detail + ", read through the file cache";
             for (void* d : direct_) close_direct(d);
             direct_.clear();
             return false;
@@ -674,9 +695,8 @@ bool FileExpertSource::open_prompt_direct(std::string& why) {
     if (!direct_.empty()) { why = "the file tier reads unbuffered already"; return false; }
     if (!pdirect_.empty()) return true;
     for (const std::string& path : paths_) {
-        const int fd = ::open(path.c_str(), O_RDONLY | O_DIRECT | O_CLOEXEC);
+        const int fd = open_bound_direct(path, maps_.empty() ? fd_ : maps_[pdirect_.size()].fd, why);
         if (fd < 0) {
-            why = "cannot open " + path + " with O_DIRECT (" + std::strerror(errno) + ")";
             for (void* d : pdirect_) close_direct(d);
             pdirect_.clear();
             return false;

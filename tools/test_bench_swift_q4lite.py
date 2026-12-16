@@ -816,6 +816,160 @@ class SwiftBench(SwiftFiles):
             self.assertEqual(eb, ea | {"STRATA_RDNA_GR_INPUT_ONCE": "1"})
             self.assertEqual(ea["STRATA_RDNA_GR_DOWN_RW"], "2")
 
+    def test_gdn_compositions_require_both_producer_and_consumer(self):
+        def receipt(kind, mode):
+            return "\n".join(f"strata prefill: gfx1101 GDN {kind} once mode={mode} layer={i} pos=0 rows=8192 HK=16 HV=32 H16=1 BF16=0"
+                              for i in range(40) if i % 4 != 3)
+        prefix = "strata prefill: KV comparison chunks=8192\n"
+        for arm, target, prerequisites in (
+            ("gdn-gram-gate", "Gram gate", ("Gram", "decay", "factors")),
+            ("gdn-conv-bundle-norm", "conv bundle", ("conv norm",)),
+        ):
+            a, b = bench.arm_env(arm)
+            changed = {k for k in b if a.get(k) != b[k]}
+            self.assertEqual(changed, {"STRATA_" + bench.ARMS[arm][0]})
+            for side in "AB":
+                route = receipt(target, int(side == "B"))
+                required = [receipt(k, 1) for k in prerequisites]
+                good = prefix + "\n".join([route, *required])
+                self.assertEqual(bench.gdn_composed_evidence(good, arm, side, 8193), {"chunks": [8192], "layers": 30})
+                for dropped in required + [route]:
+                    with self.assertRaises(ValueError):
+                        bench.gdn_composed_evidence(good.replace(dropped, ""), arm, side, 8193)
+
+    def test_packed_ids_arm_requires_real_paired_t4_on_the_same_head(self):
+        args, _ = self.setup_inplace(95324)
+        self.assertEqual(self.run_bench(*args, "--arm", "mtp-q4-packed-ids", "--expert-cache-slots", "40",
+                                        "--decode-wall-receipt", "--max-new", "8", "--dry-run"), 0)
+        plan = json.loads(self.stdout.getvalue())
+        a, b = plan["env"]["A"], plan["env"]["B"]
+        self.assertEqual(b, a | {"STRATA_MTP_SKIP_UNUSED_PROB": "1"})
+        for flag in ("STRATA_MTP_Q4_PACKED_IDS", "STRATA_MTP_Q4_PACKED", "STRATA_MTP_Q4_FUSED_ARGMAX"):
+            self.assertEqual(a[flag], "1")
+        self.assertEqual(a["STRATA_MTP_Q4_ORDERED"], "0")
+        for cmd in plan["commands"].values():
+            self.assertEqual(cmd[cmd.index("--mtp-q4") + 1], "head")
+            self.assertEqual(cmd[cmd.index("--mtp-max-t") + 1], "4")
+        diagnostic = ("strata mtp: unused probability mode=1 rows=95324 neural=6\n"
+                      "strata mtp: packed Wave32 IDs mode=1 rows=95324 completed=6")
+        totals = dict(rounds=3, width=4, drafts=6)
+        self.assertEqual(bench.packed_ids_evidence(diagnostic, "B", totals)["neural"], 6)
+        for bad in (diagnostic.splitlines()[0], diagnostic.replace("completed=6", "completed=5"),
+                    diagnostic.replace("mode=1", "mode=0"), diagnostic.replace("neural=6", "neural=4")):
+            with self.assertRaises(ValueError):
+                bench.packed_ids_evidence(bad, "B", totals)
+
+    def test_h11p_scale_uses_same_wide_iq3_schedule(self):
+        arm = "h11p-iq3-scale-reuse"
+        a, b = bench.arm_env(arm)
+        self.assertEqual(b, a | {"STRATA_PF_H11P_IQ3_SCALE_REUSE": "1"})
+        self.assertEqual(a["STRATA_PF_H11P_IQ3_WIDE"], "1")
+        self.assertEqual(a["STRATA_PF_H11P_FOLD"], "0")
+        diagnostic = ("strata prefill: KV comparison chunks=8192\n"
+                      "strata prefill: h11p IQ3 scale reuse mode=1 rows=65536 begin=0 end=128 gu=18 down=21")
+        self.assertEqual(bench.h11p_scale_evidence(diagnostic, "B", 8193),
+                         {"chunks": [8192], "batches": [[65536, 0, 128, 18, 21]]})
+        for malformed in ("", diagnostic.replace("gu=18", "gu=12"),
+                          diagnostic.replace("65536", "66666"), diagnostic.replace("mode=1", "mode=0")):
+            with self.subTest(malformed=malformed), self.assertRaises(ValueError):
+                bench.h11p_scale_evidence(malformed, "B", 8193)
+
+    def test_mtp_live_attention_isolates_capped_serial_draft_and_rejects_fallback(self):
+        arm = "mtp-attn-live-chunks"
+        args, _ = self.setup_inplace(95324)
+        opts = (*args, "--arm", arm, "--expert-cache-slots", "40", "--decode-wall-receipt",
+                "--max-context", "40962", "--max-new", "8", "--dry-run")
+        self.assertEqual(self.run_bench(*opts), 0, self.stderr.getvalue())
+        plan = json.loads(self.stdout.getvalue())
+        a, b = plan["env"]["A"], plan["env"]["B"]
+        self.assertEqual(b, a | {"STRATA_MTP_ATTN_LIVE_CHUNKS": "1"})
+        self.assertEqual(a["STRATA_MTP_BATCH"], "0")
+        for cmd in plan["commands"].values():
+            for flag, expected in (("--mtp-window", "32768"), ("--mtp-max-t", "3"),
+                                   ("--suffix-draft", "0"), ("--pipeline-windows", "0")):
+                self.assertEqual(cmd[cmd.index(flag) + 1], expected)
+        marker = "strata mtp: live attention chunks mode=1 cap=32768 groups=120 heads=2 completed=10 ineligible=0"
+        totals = dict(rounds=6, drafts=10, width=3)
+        self.assertEqual(bench.mtp_live_attention_evidence(marker, "B", totals)["completed"], 10)
+        reference = marker.replace("mode=1", "mode=0")
+        self.assertEqual(bench.mtp_live_attention_evidence(reference, "A", totals)["completed"], 10)
+        for partial in (dict(totals, drafts=9), dict(totals, rounds=7), dict(totals, width=5)):
+            with self.assertRaises(ValueError):
+                bench.mtp_live_attention_evidence(marker, "B", partial)
+        for bad in ("", marker + "\n" + marker, marker.replace("cap=32768", "cap=8192"),
+                    marker.replace("heads=2", "heads=1"), marker.replace("completed=10", "completed=0"),
+                    marker.replace("ineligible=0", "ineligible=1"), marker.replace("groups=120", "groups=119")):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                bench.mtp_live_attention_evidence(bad, "B", totals)
+
+    def test_qsa_wide_masks_requires_completed_matching_wide_decode_only(self):
+        arm = "qsa-wide-masks"
+        args, _ = self.setup_inplace(95324)
+        opts = (*args, "--arm", arm, "--expert-cache-slots", "40",
+                "--decode-wall-receipt", "--max-context", "262144", "--dry-run")
+        self.paths["tokens"].write_text("2 " * 131071)
+        self.assertNotEqual(self.run_bench(*opts), 0)
+        self.assertIn("131072", self.stderr.getvalue())
+        self.paths["tokens"].write_text("2 " * 131072)
+        self.assertEqual(self.run_bench(*opts), 0, self.stderr.getvalue())
+        plan = json.loads(self.stdout.getvalue())
+        self.assertEqual(plan["env"]["B"], plan["env"]["A"] | {"STRATA_VERIFY_QSA_WIDE_MASKS": "1"})
+        self.assertEqual(plan["env"]["A"]["STRATA_QSA_WIDE_MASKS"], "0")
+        self.assertTrue(all("--mtp" not in cmd for cmd in plan["commands"].values()))
+        receipt = "strata verify: QSA wide masks mode=1 rows=1 layers=10 pitch=65538"
+        self.assertEqual(bench.qsa_wide_masks_evidence(receipt, "B", 262144)["pitch"], 65538)
+        for bad in ("", receipt + "\n" + receipt, receipt.replace("65538", "33792"),
+                    receipt.replace("mode=1", "mode=unobserved"), receipt.replace("rows=1", "rows=3"),
+                    receipt.replace("layers=10", "layers=9"), receipt.replace("mode=1", "mode=0")):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                bench.qsa_wide_masks_evidence(bad, "B", 262144)
+
+    def test_shared_pfg_cli_pins_assets_and_fresh_8k_context(self):
+        args, _ = self.setup_inplace(95324)
+        opts = (*args, "--arm", "pf-shared-pfg-padded", "--expert-cache-slots", "40", "--dry-run")
+        self.paths["tokens"].write_text("2 " * 8192)
+        self.assertNotEqual(self.run_bench(*opts), 0)
+        self.assertIn("exactly 8193", self.stderr.getvalue())
+        self.paths["tokens"].write_text("2 " * 8193)
+        self.assertEqual(self.run_bench(*opts), 0, self.stderr.getvalue())
+        plan = json.loads(self.stdout.getvalue())
+        for cmd in plan["commands"].values():
+            self.assertEqual(cmd[cmd.index("--prefill") + 1], "8192")
+            self.assertNotIn("--mtp", cmd)
+        self.assertEqual(plan["env"]["A"]["STRATA_PF_PAD"], "1")
+
+    def test_shared_pfg_requires_all_layers_and_the_same_s23_layout(self):
+        prefix = "strata prefill: gfx1101 shared PFG"
+        for mode in (0, 1):
+            for pad, stride in ((0, 2048), (1, 2112)):
+                lines = [f"{prefix} mode={mode} layer={i} pos=0 rows=8192 stride={stride}"
+                         for i in range(40)]
+                text = "strata prefill: KV comparison chunks=8192\n" + "\n".join(lines)
+                self.assertEqual(bench.shared_pfg_evidence(text, "AB"[mode], pad, 8193), [8192])
+                for corrupt in (text.replace(lines[18], lines[19]), text.replace(lines[18], ""),
+                                text.replace("pos=0", "pos=64", 1), text.replace(f"stride={stride}", "stride=4", 1),
+                                text + "\n" + prefix, text.replace("chunks=8192", "chunks=4096,4096"),
+                                text.replace(f"mode={mode}", f"mode={1-mode}", 1)):
+                    with self.subTest(mode=mode, pad=pad), self.assertRaises(ValueError):
+                        bench.shared_pfg_evidence(corrupt, "AB"[mode], pad, 8193)
+        for arm, pad in (("pf-shared-pfg", "0"), ("pf-shared-pfg-padded", "1")):
+            a, b = bench.arm_env(arm)
+            self.assertEqual(b, a | {"STRATA_PF_SHARED_PFG": "1"})
+            self.assertEqual(a["STRATA_PF_PAD"], pad)
+            self.assertEqual(a["STRATA_PF_GEMM"], "1")
+
+    def test_source_counters_accept_all_three_native_t4_proposals(self):
+        totals = dict(rounds=3, width=4, drafts=6, accepted=3)
+        self.assertEqual(bench.mode_evidence("accepted per round 0:2 1:0 2:0 3:1", totals, 6, False,
+                                            quality=False, suffix_disabled=True)["draft_sources"]["mtp"],
+                         dict(offered=6, accepted=3))
+        with self.assertRaisesRegex(ValueError, "inconsistent MTP drafts"):
+            bench.mode_evidence("accepted per round 0:2 1:0 2:0 3:1",
+                                dict(totals, drafts=7), 6, False, quality=False, suffix_disabled=True)
+        with self.assertRaisesRegex(ValueError, "inconsistent MTP drafts"):
+            bench.mode_evidence("accepted per round 0:2 1:0 2:0 3:1 4:0\nsuffix drafts 0 windows, drafts accepted 0 of 0",
+                                dict(totals, width=5), 6, False, quality=False)
+
     def test_unused_draft_probability_requires_actual_t4_proposals(self):
         arm = "mtp-unused-prob"
         a = "strata mtp: unused probability mode=0 rows=95324 neural=27"
@@ -890,12 +1044,18 @@ class SwiftBench(SwiftFiles):
         totals = dict(rounds=2, width=3, accepted=0, drafts=1)
         a.write_bytes(dump)
         b.write_bytes(dump)
-        self.assertEqual(bench.exact_window_dump_sha(a, b), hashlib.sha256(dump).hexdigest())
+        def compare(stamps):
+            return bench.quality_pair_logits((a, b), stamps, 4, 2, 1, (totals, totals),
+                                             exact=True, audit_all=True)
+        before = (bench.input_stamp(a), bench.input_stamp(b))
+        self.assertEqual(compare(before), ([0., 0.], hashlib.sha256(dump).hexdigest()))
         b.write_bytes(dump[:-4] + struct.pack("<f", 3.))
         self.assertEqual(list(bench.committed(a, 4, 2, 1, totals)),
                          list(bench.committed(b, 4, 2, 1, totals)))
+        with self.assertRaisesRegex(ValueError, "LOGS changed"):
+            compare(before)
         with self.assertRaisesRegex(ValueError, "including rejected"):
-            bench.exact_window_dump_sha(a, b)
+            compare((bench.input_stamp(a), bench.input_stamp(b)))
 
     def test_committed_one_pass_digests_complete_raw_windows(self):
         p = self.paths["out"]
@@ -2074,7 +2234,7 @@ print(f"strata PLE image: offset=0 tokens=4096 native=1 f16=0 low=0 expanded={3*
         for arm in bench.ARMS.keys() - {"mtp-direct-rows", "mtp-round-chain"}:
             self.stdout.seek(0)
             self.stdout.truncate()
-            if arm in bench.FIXED_T3_ARMS or arm in bench.R26_DECODE_ARMS:
+            if arm in bench.FIXED_T3_ARMS or arm in bench.PINNED_DECODE_ARMS or arm in bench.PFG_ARMS:
                 # Covered by the dedicated pinned-asset subprocess fixtures.
                 continue
             opts = ["--dry-run", "--arm", arm]

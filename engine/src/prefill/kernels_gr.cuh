@@ -56,13 +56,16 @@ __global__ void __launch_bounds__(256) gr_norm_kernel(const float* __restrict__ 
     }
 #endif
 }
-// F-1: the row scale only (and the BF16 image); gr_mix_r_kernel recomputes r * rs * w itself, in the same order,
-// so the FP32 copy of the normalized rows (T x 10240 floats) is neither written nor read
-__global__ void __launch_bounds__(256) gr_norm_rs_kernel(const float* __restrict__ R, const float* __restrict__ w, float eps,
-                                  float* __restrict__ rs_out, uint16_t* __restrict__ xn16,
-                                  uint16_t* __restrict__ xn16_lo, int64_t ldx, int f16img) {
 #if defined(__HIPCC__)
-    __shared__ __align__(16) float sh[8];   // 256 threads = 8 x Wave32 on gfx1101
+// In E-9 the two FP32 projections remain live through the mixer. Present their
+// broadcast sum directly to both consumers instead of materializing T x HC x N.
+// Only residual addressing changes: retain F-1's lane order and reduction.
+template<bool View>
+__device__ __forceinline__ void gr_norm_rs_body(
+        const float* __restrict__ R, const float* __restrict__ embed,
+        const float* __restrict__ w, float eps, float* __restrict__ rs_out,
+        uint16_t* __restrict__ xn16, uint16_t* __restrict__ xn16_lo,
+        int64_t ldx, int f16img, float* sh) {
     const int64_t row = blockIdx.x;                 // t * 4 + c
     const int c = (int) (row % HC);
     const float* r = R + row * N;
@@ -72,7 +75,8 @@ __global__ void __launch_bounds__(256) gr_norm_rs_kernel(const float* __restrict
     int k = 0;
 #pragma unroll
     for (int d = threadIdx.x; d < N; d += 256, ++k) {
-        const float x = r[d];
+        // Force the same FP32 rounding boundary as the standalone broadcast store.
+        const float x = View ? __fadd_rn(r[d], embed[(row / HC) * N + d]) : r[d];
         rv[k] = x;
         ss += x * x;
     }
@@ -86,6 +90,25 @@ __global__ void __launch_bounds__(256) gr_norm_rs_kernel(const float* __restrict
         xn16[xo + d] = f16img ? bf_to_hf_conv(h) : h;
         if (xn16_lo) xn16_lo[xo + d] = bf_lo(v, h);
     }
+}
+#if defined(__linux__)
+__global__ void __launch_bounds__(256) draft_hc_norm_kernel(
+        const float* __restrict__ h, const float* __restrict__ e,
+        const float* __restrict__ w, float eps,
+        float* __restrict__ rs, uint16_t* __restrict__ xn16) {
+    __shared__ __align__(16) float sh[8];
+    gr_norm_rs_body<true>(h, e, w, eps, rs, xn16, nullptr, D, 0, sh);
+}
+#endif
+#endif
+// F-1: the row scale only (and the BF16 image); gr_mix_r_kernel recomputes r * rs * w itself, in the same order,
+// so the FP32 copy of the normalized rows (T x 10240 floats) is neither written nor read
+__global__ void __launch_bounds__(256) gr_norm_rs_kernel(const float* __restrict__ R, const float* __restrict__ w, float eps,
+                                  float* __restrict__ rs_out, uint16_t* __restrict__ xn16,
+                                  uint16_t* __restrict__ xn16_lo, int64_t ldx, int f16img) {
+#if defined(__HIPCC__)
+    __shared__ __align__(16) float sh[8];   // 256 threads = 8 x Wave32 on gfx1101
+    gr_norm_rs_body<false>(R, nullptr, w, eps, rs_out, xn16, xn16_lo, ldx, f16img, sh);
 #else
     __shared__ __align__(16) float sh[32];
     const int64_t row = blockIdx.x;                 // t * 4 + c
@@ -104,17 +127,22 @@ __global__ void __launch_bounds__(256) gr_norm_rs_kernel(const float* __restrict
     }
 #endif
 }
-__global__ void __launch_bounds__(256) gr_mix_r_kernel(const float* __restrict__ R, const float* __restrict__ rs, const float* __restrict__ w,
-                                const float* __restrict__ g, float* __restrict__ mixed, uint16_t* __restrict__ mixed16,
-                                int64_t T, uint16_t* __restrict__ mixed_h, uint16_t* __restrict__ mixed16_lo) {
+template<bool View>
+__device__ __forceinline__ void gr_mix_r_body(
+        const float* __restrict__ R, const float* __restrict__ embed, const float* __restrict__ rs,
+        const float* __restrict__ w, const float* __restrict__ g, float* __restrict__ mixed,
+        uint16_t* __restrict__ mixed16, int64_t T, uint16_t* __restrict__ mixed_h,
+        uint16_t* __restrict__ mixed16_lo) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= T * N) return;
     const int64_t t = i / N, d = i % N;
+    const float e = View ? embed[i] : 0.0f;  // reused for all HC streams
     float s = 0.0f;
 #pragma unroll
     for (int c = 0; c < HC; ++c) {
         const int64_t j = t * D + c * N + d;
-        const float x = R[j] * rs[t * HC + c] * w[c * N + d];   // gr_norm_kernel's value, bit for bit
+        const float r = View ? __fadd_rn(R[j], e) : R[j];
+        const float x = r * rs[t * HC + c] * w[c * N + d];   // gr_norm_kernel's value, bit for bit
         s = fmaf(x, sigm(g[j]), s);
     }
     s = gr_div_hc(s);
@@ -125,6 +153,20 @@ __global__ void __launch_bounds__(256) gr_mix_r_kernel(const float* __restrict__
         if (mixed16_lo) mixed16_lo[i] = bf_lo(s, h);
     }
     if (mixed_h) mixed_h[i] = hf(s);
+}
+#if defined(__HIPCC__) && defined(__linux__)
+__global__ void __launch_bounds__(256) draft_hc_mix_kernel(
+        const float* __restrict__ h, const float* __restrict__ e,
+        const float* __restrict__ rs, const float* __restrict__ w,
+        const float* __restrict__ gated, uint16_t* __restrict__ mixed_h, int64_t T) {
+    // Both K/V projections consume only mixed_h under the FP16 contract.
+    gr_mix_r_body<true>(h, e, rs, w, gated, nullptr, nullptr, T, mixed_h, nullptr);
+}
+#endif
+__global__ void __launch_bounds__(256) gr_mix_r_kernel(const float* __restrict__ R, const float* __restrict__ rs, const float* __restrict__ w,
+                                const float* __restrict__ g, float* __restrict__ mixed, uint16_t* __restrict__ mixed16,
+                                int64_t T, uint16_t* __restrict__ mixed_h, uint16_t* __restrict__ mixed16_lo) {
+    gr_mix_r_body<false>(R, nullptr, rs, w, g, mixed, mixed16, T, mixed_h, mixed16_lo);
 }
 // F-2: gr_write_kernel for one row (t, c), then gr_norm_rs_kernel's reduction over it with the next half's norm
 // weights - the same thread-to-element mapping (256 threads, stride 256) and block_sum, so rs and the BF16 image are

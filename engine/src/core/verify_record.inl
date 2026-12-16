@@ -848,7 +848,8 @@ std::string Verifier::profile_by_t_report() {
                                           "k/v+norm-rope", "kv+idx append", "q+q-idx", "scores+topk", "kv-resolve",
                                           "attention", "gate", "", "out-proj", "router+plan", "shared+quant",
                                           "waitA", "VRAM hits", "waitB", "PCIe grp", "waitCPU", "copy+combine",
-                                          "(gap)", "head", "hc0 norm", "hc0 down", "hc0 up", "hc1 norm", "hc1 down", "hc1 up"};
+                                          "(gap)", "head", "hc0 norm", "hc0 down", "hc0 up", "hc1 norm", "hc1 down", "hc1 up",
+                                          "router (proj+topk)"};
     std::string out;
     char b[96];
     for (int T = 1; T <= 16; ++T) {
@@ -878,9 +879,16 @@ std::string Verifier::route_stats_report() {
     if (!rs_on_ || rs_dev_ == nullptr || g_ == nullptr) return std::string();
     const int64_t L = g_->n_layers;
     std::vector<unsigned long long> h((size_t) 17 * (size_t) L * 16);
-    cudaMemcpyAsync(h.data(), rs_dev_, h.size() * 8, cudaMemcpyDeviceToHost, cs_);
-    cudaMemsetAsync(rs_dev_, 0, h.size() * 8, cs_);
-    cudaStreamSynchronize(cs_);
+    const bool copied = cudaMemcpyAsync(h.data(), rs_dev_, h.size() * sizeof(h[0]), cudaMemcpyDeviceToHost, cs_) == cudaSuccess;
+    const bool cleared = cudaMemsetAsync(rs_dev_, 0, h.size() * sizeof(h[0]), cs_) == cudaSuccess;
+    // Drain any queued copy even if the clear failed. Never print plausible
+    // all-zero route counts when an operation on the stats buffer failed.
+    if (cudaStreamSynchronize(cs_) != cudaSuccess || !copied || !cleared) {
+        std::memset(rs_win_, 0, sizeof rs_win_);
+        return "route stats unavailable: counter readback failed\n";
+    }
+    const char* mode = std::getenv("STRATA_ROUTE_STATS");
+    const bool layers = mode && std::strcmp(mode, "1:layers") == 0;
     std::string out;
     char b[160];
     for (int T = 1; T <= 16; ++T) {
@@ -898,6 +906,23 @@ std::string Verifier::route_stats_report() {
             out += b;
         }
         out += "\n";
+        if (layers) {
+            // Use raw per-layer expert payloads, not a padded cache stride.
+            // Each entry is a sum of first occurrences over windows of T.
+            const auto& layout = strata::kernels::cpu::expert_layout();
+            if (!layout.native || layout.bytes.size() != (size_t) L)
+                continue;
+            for (int64_t l = 0; l < L; ++l) {
+                std::snprintf(b, sizeof b, "route layer: T=%d windows=%lld layer=%lld blob=%llu fresh=",
+                              T, (long long) rs_win_[T], (long long) l, (unsigned long long) layout.blob_bytes(l));
+                out += b;
+                for (int r = 0; r < T; ++r) {
+                    if (r) out += ',';
+                    out += std::to_string(h[((size_t) T * (size_t) L + (size_t) l) * 16 + (size_t) r]);
+                }
+                out += '\n';
+            }
+        }
     }
     std::memset(rs_win_, 0, sizeof rs_win_);
     return out;

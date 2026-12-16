@@ -237,10 +237,10 @@ struct ArgRow {
 };
 
 // grid (blocks, rows): block b scans [b * per_block, +per_block) of its row
-template<bool Guard>
+template<bool Guard, bool Map = false>
 __device__ __forceinline__ void argmax_body(const float* __restrict__ logits, int n, int per_block, int idx_offset,
                                            ArgRow* __restrict__ rows, float* __restrict__ out_val, int32_t* out,
-                                           uint32_t* flags) {
+                                           uint32_t* flags, const int32_t* dvocab = nullptr) {
     const int row = (int) blockIdx.y, b = (int) blockIdx.x, nb = (int) gridDim.x;
     unsigned* counter = &rows[row].counter;
     float* pv = rows[row].v;
@@ -330,7 +330,9 @@ __device__ __forceinline__ void argmax_body(const float* __restrict__ logits, in
     arg_block<false>(bv, bi, n, bad, sv, si);
     if (threadIdx.x == 0) {
         if (out_val != nullptr) out_val[row] = bv;
-        out[row] = bi < n ? (bi + idx_offset) : idx_offset;   // no value above -inf: first index in slice
+        // Resolve ties and the no-value case in local vocabulary order.
+        if constexpr (Map) out[row] = dvocab[bi < n ? bi : 0];
+        else out[row] = bi < n ? (bi + idx_offset) : idx_offset;
         *counter = 0;
     }
 }
@@ -346,6 +348,12 @@ argmax_rows_kernel(const float* __restrict__ logits, int n, int per_block, int i
 }
 
 #if defined(STRATA_USE_HIP)
+__global__ void __launch_bounds__(kArgThreads, 2)
+draft_mapped_argmax_kernel(const float* __restrict__ logits, int n, int span, ArgRow* __restrict__ rows,
+                           const int32_t* dvocab, int32_t* out) {
+    argmax_body<false, true>(logits, n, span, 0, rows, nullptr, out, nullptr, dvocab);
+}
+
 __global__ void __launch_bounds__(kArgThreads, 2)
 guarded_argmax_rows_kernel(const float* __restrict__ logits, int n, int span, ArgRow* __restrict__ rows,
                            int32_t* out, uint32_t* flags) {
@@ -374,14 +382,23 @@ struct TopRow {
 };
 
 // grid (kTopBlocks, rows), 1024 / kTopBlocks threads: thread j of block b is row_top_prob's thread b * blockDim + j
-template <bool Map, typename Id>
-__global__ void STRATA_VK_LAUNCH_BOUNDS(1024 / kTopBlocks, 4) row_top_prob_split_kernel(const float* __restrict__ logits, int n_vocab, Id* __restrict__ ids,
-                                          float* __restrict__ probs, TopRow* __restrict__ rows,
-                                          const int32_t* __restrict__ dvocab) {
+template <bool Map, bool Publish, typename Id>
+__device__ __forceinline__ void split_prob_body(const float* __restrict__ logits, int n_vocab, Id* __restrict__ ids,
+                                               float* __restrict__ probs, TopRow* __restrict__ rows,
+                                               const int32_t* __restrict__ dvocab, int32_t* tok, int32_t* out) {
     const int row = (int) blockIdx.y;
     const int32_t id = ids[row];
     if (id < 0 || id >= n_vocab) {
-        if (blockIdx.x == 0 && threadIdx.x == 0) probs[row] = 0.0f;
+        if (blockIdx.x == 0 && threadIdx.x == 0) {
+            if constexpr (Publish) {
+                // The continuation is already queued: guard its embedding
+                // fetch, and force the host to reject this negative pick.
+                *tok = 0;
+                *(volatile float*) probs = 0.f;
+                __threadfence_system();
+                *(volatile int32_t*) out = -1;
+            } else probs[row] = 0.f;
+        }
         return;
     }
     float* parts = rows[row].parts;
@@ -410,13 +427,43 @@ __global__ void STRATA_VK_LAUNCH_BOUNDS(1024 / kTopBlocks, 4) row_top_prob_split
     float tot = ((volatile const float*) parts)[threadIdx.x];
     tot = vk_warp_sum_f32(tot);
     if (threadIdx.x == 0) {
-        probs[row] = (tot > 0.0f && isfinite(tot)) ? (1.0f / tot) : 0.0f;
+        const float p = (tot > 0.0f && isfinite(tot)) ? (1.0f / tot) : 0.0f;
         // Every block consumed the local ID before publishing its partials.
         // Only the last block can safely replace it with the full-vocabulary ID.
-        if constexpr (Map) ids[row] = dvocab[id];
-        rows[row].counter = 0;
+        if constexpr (Publish) {
+            const int32_t mapped = dvocab[id];
+            rows[row].counter = 0;
+            publish_mtp_result(&mapped, 0, tok, out, 0, &p, probs);
+        } else {
+            probs[row] = p;
+            if constexpr (Map) ids[row] = dvocab[id];
+            rows[row].counter = 0;
+        }
     }
 }
+
+template <bool Map, typename Id>
+__global__ void STRATA_VK_LAUNCH_BOUNDS(1024 / kTopBlocks, 4) row_top_prob_split_kernel(const float* __restrict__ logits, int n_vocab,
+                                          Id* __restrict__ ids, float* __restrict__ probs,
+                                          TopRow* __restrict__ rows, const int32_t* __restrict__ dvocab) {
+    split_prob_body<Map, false>(logits, n_vocab, ids, probs, rows, dvocab, nullptr, nullptr);
+}
+
+#if defined(STRATA_USE_HIP)
+__global__ void STRATA_VK_LAUNCH_BOUNDS(1024 / kTopBlocks, 4)
+draft_publish_kernel(const float* logits, int n_vocab, const int32_t* id, float* out_p, TopRow* rows,
+                     const int32_t* dvocab, int32_t* tok, int32_t* out) {
+    split_prob_body<false, true>(logits, n_vocab, id, out_p, rows, dvocab, tok, out);
+}
+
+__global__ void __launch_bounds__(32)
+mtp_pair_inputs_kernel(MtpPairLayout layout, const int32_t* ids, const int32_t* base,
+                       int32_t* tokens, int32_t* step, int32_t* pos) {
+    const int lane = threadIdx.x;
+    const int32_t p = __shfl(lane == 0 ? *base : 0, 0, 32);
+    layout.stage_lane(lane, p, ids, tokens, step, pos);
+}
+#endif
 
 // Wave S2 (STRATA_QWEN4_DRAFT_HEAD2=1, opt-in, default OFF, Delta-KLD=0.0):
 // Zero-atomic 2-pass Wave32 fused argmax + top-1 softmax probability + optional dvocab id mapping.
@@ -599,6 +646,15 @@ void argmax_rows(const float* logits, int n_rows, int n, void* scratch, int32_t*
 }
 
 #if defined(STRATA_USE_HIP)
+void draft_mapped_argmax(const float* logits, int n_rows, int n, const int32_t* dvocab,
+                          void* scratch, int32_t* out, void* stream) {
+    if (n_rows <= 0 || n <= 0) return;
+    const int nb = std::min(kArgMaxBlocks, std::max(1, (n + 4095) / 4096));
+    draft_mapped_argmax_kernel<<<dim3((unsigned) nb, (unsigned) n_rows), kArgThreads, 0, (cudaStream_t) stream>>>(
+        logits, n, (n + nb - 1) / nb, (ArgRow*) scratch, dvocab, out);
+    check("draft_mapped_argmax");
+}
+
 #if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
 inline bool is_rdna3_or_gfx12_head_device();
 #endif
@@ -643,6 +699,21 @@ void row_top_prob_split(const float* logits, int n_rows, int n_vocab, const int3
         logits, n_vocab, ids, probs, (TopRow*) scratch, nullptr);
     check("row_top_prob_split");
 }
+
+#if defined(STRATA_USE_HIP)
+void mtp_pair_inputs(const int32_t* ids, const int32_t* base, int rows, int heads,
+                     int32_t* tokens, int32_t* step, int32_t* pos, void* stream) {
+    mtp_pair_inputs_kernel<<<1, 32, 0, (cudaStream_t) stream>>>(MtpPairLayout{rows, heads}, ids, base, tokens, step, pos);
+    check("mtp_pair_inputs");
+}
+
+void draft_top_prob_publish(const float* logits, int n_vocab, const int32_t* id, const int32_t* dvocab,
+                            void* scratch, int32_t* tok, int32_t* out, float* out_p, void* stream) {
+    draft_publish_kernel<<<kTopBlocks, 1024 / kTopBlocks, 0, (cudaStream_t) stream>>>(
+        logits, n_vocab, id, out_p, (TopRow*) scratch, dvocab, tok, out);
+    check("draft_top_prob_publish");
+}
+#endif
 
 uint64_t draft_head2_scratch_bytes(int n_rows) { return (uint64_t) n_rows * sizeof(DraftHead2Row); }
 

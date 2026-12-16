@@ -17,6 +17,7 @@
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -29,7 +30,8 @@ using namespace strata::kernels;
 
 #if defined(STRATA_USE_HIP)
 // Reference: the existing packed transfer's FP32 expansion, to_f16 and to_bf16 on this GPU.
-bool check_ple_images(const uint8_t* raw, const float* expanded, int64_t n) {
+bool check_ple_images(const uint8_t* raw, const float* expanded, int64_t n,
+                      const uint8_t* slab = nullptr, size_t distinct = 0) {
     using namespace strata::prefill;
     struct Images {
         uint16_t* data = nullptr;
@@ -54,9 +56,19 @@ bool check_ple_images(const uint8_t* raw, const float* expanded, int64_t n) {
         if (!f16_range_read(a, count_a, true) || cudaMemset(hi, 0x5a, bytes) != cudaSuccess) return false;
         if (native) to_f16(expanded, key, n, nullptr);
         to_bf16(expanded, hi, n, nullptr, lo);
+        auto enqueue = [&]() {
+            if (!slab) return enqueue_ple_q8_image(raw, hi, lo, key, n, nullptr);
+            for (int64_t start = 0; start < n / 2048; start += 1399) {
+                const int64_t offset = start * 2048;
+                const int64_t count = std::min<int64_t>(1399 * 2048, n - offset);
+                if (!enqueue_ple_q8_group_image(slab, n / 2048, distinct, start, hi + offset, lo ? lo + offset : nullptr,
+                                                key ? key + offset : nullptr, count, nullptr)) return false;
+            }
+            return true;
+        };
         if (cudaMemcpy(ref.data(), hi, bytes, cudaMemcpyDeviceToHost) != cudaSuccess ||
             !f16_range_read(a, count_a, true) || cudaMemset(hi, 0x5a, bytes) != cudaSuccess ||
-            !enqueue_ple_q8_image(raw, hi, lo, key, n, nullptr) ||
+            !enqueue() ||
             cudaMemcpy(got.data(), hi, bytes, cudaMemcpyDeviceToHost) != cudaSuccess ||
             !f16_range_read(b, count_b, true)) return false;
         // Include untouched planes, signed zeros and NaN bits. Native + act-FP16 must count both images.
@@ -68,8 +80,42 @@ bool check_ple_images(const uint8_t* raw, const float* expanded, int64_t n) {
     }
     set_act_f16(false);
     set_f16_range(false);
-    std::printf("  Q8_0 packed vs fused: six image and range comparisons: %s\n", ok ? "OK" : "FAILED");
+    std::printf("  Q8_0 packed vs %s: six image and range comparisons: %s\n", slab ? "indexed" : "fused", ok ? "OK" : "FAILED");
     return ok;
+}
+
+// Replay every 16-bit scale in permuted, repeated groups. A nonzero start and
+// uneven slices catch applying s0 to the dictionary or advancing the map twice.
+bool check_group_images(const std::vector<uint8_t>& seed) {
+    using namespace strata::prefill;
+    constexpr size_t T = 4096, U = 2048, count = 2 * T, B = 1088;
+    if (seed.size() < U * B) return false;
+    std::vector<uint8_t> slab(count * 4 + U * B), dense(count * B);
+    std::memcpy(slab.data() + count * 4, seed.data(), U * B);
+    for (uint32_t g = 0; g < count; ++g) {
+        const uint32_t slot = (g * 47 + 23) % U;
+        std::memcpy(slab.data() + g * 4, &slot, 4);
+        std::memcpy(dense.data() + g * B, seed.data() + slot * B, B);
+    }
+    struct Device {
+        uint8_t* slab = nullptr;
+        uint8_t* raw = nullptr;
+        float* expanded = nullptr;
+        ~Device() { if (expanded) (void) cudaFree(expanded); if (raw) (void) cudaFree(raw); if (slab) (void) cudaFree(slab); }
+    } d;
+    if (cudaMalloc((void**) &d.slab, slab.size()) != cudaSuccess ||
+        cudaMalloc((void**) &d.raw, dense.size()) != cudaSuccess ||
+        cudaMalloc((void**) &d.expanded, T * 2048 * sizeof(float)) != cudaSuccess ||
+        cudaMemcpy(d.slab, slab.data(), slab.size(), cudaMemcpyHostToDevice) != cudaSuccess ||
+        cudaMemcpy(d.raw, dense.data(), dense.size(), cudaMemcpyHostToDevice) != cudaSuccess ||
+        !enqueue_dequant_q8_0(d.raw, d.expanded, T * 2048, nullptr)) return false;
+    auto* hi = reinterpret_cast<uint16_t*>(d.expanded);
+    if (enqueue_ple_q8_group_image(d.slab, T, U, T, hi, nullptr, nullptr, 2048, nullptr) ||
+        enqueue_ple_q8_group_image(d.slab, T, U, 0, hi, nullptr, nullptr, 2047, nullptr) ||
+        enqueue_ple_q8_group_image(d.slab, T, 0, 0, hi, nullptr, nullptr, 2048, nullptr) ||
+        enqueue_ple_q8_group_image(d.slab, T, U, 0, reinterpret_cast<uint16_t*>(d.slab + count * 4), nullptr, nullptr, 2048, nullptr))
+        return false;
+    return check_ple_images(d.raw, d.expanded, T * 2048, d.slab, U);
 }
 #endif
 
@@ -146,6 +192,9 @@ int main() {
             for (int i = 5; i < 34; ++i) b[i] = uint8_t(rng());
         }
         bad += check(raw, rows, "Q8_0 signed codes, all scales, zero row", true);
+#if defined(STRATA_USE_HIP)
+        if (NG_N_EMBD == 2048 && !check_group_images(raw)) ++bad;
+#endif
     }
     {   // random rows
         const int64_t rows = 4096 + 37;

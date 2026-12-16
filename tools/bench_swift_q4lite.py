@@ -55,6 +55,7 @@ PRESENCE_ONLY_FLAGS = frozenset({
 # (switch, A, B, common prerequisites). Do not assume "off" is the shipped
 # default. In particular GDN_COMMIT_SPLIT/COMMIT_BATCH/MTP_MULTI_COPY and
 # FUSED_SWIGLU_Q81 are default-on ablations. KQ_ALL tests getenv != nullptr.
+DRAFT_PREFILL_ARMS = {"pf-draft-rows", "pf-draft-hc-view"}
 MMVF_TILE2_CONTROLS = {"MMVF_WAVE": "0", "MMVF_ROWS": "0", "MMVF_CHECK": "0"}
 ARMS = {
     **{arm: (None, None, None, {}) for arm in SPEC_ARMS},
@@ -74,6 +75,7 @@ ARMS = {
     "qsa-wave-rank": ("QSA_WAVE_RANK", "0", "1", {"QSA_PREFIX": "1", "QSA_COMPACT": "1", "SHELF_QSA_WAVE": "0"}),
     "fetch-rebase": ("FETCH_REBASE", "0", "1", {}),
     "pf-draft-rows": ("PF_DRAFT_ROWS", "0", "1", {"MTP_BATCH": "1", "MTP_BATCH_F16": "1"}),
+    "pf-draft-hc-view": ("PF_DRAFT_HC_VIEW", "0", "1", {"MTP_BATCH": "1", "MTP_BATCH_F16": "1"}),
     "mmvf-tile2": ("MMVF_TILE2", "0", "1", MMVF_TILE2_CONTROLS),
     "mmvf-tile2-plain": ("MMVF_TILE2", "0", "1", MMVF_TILE2_CONTROLS),
     "mmvf-index-kq": ("MMVF_INDEX_KQ", "0", "1", {
@@ -104,10 +106,15 @@ ARMS = {
     "ple-flight-join": ("PLE_JOIN_INFLIGHT", "0", "1", {"PLE_BATCH_PREFETCH": "1",
                                                         "PLE_PARTIAL_PREFETCH": "1", "PLE_RETIRED_PAGES": "1"}),
     "mtp-lookup-handoff": ("MTP_LOOKUP_HANDOFF", "0", "1", {}),
+    "mtp-id-only": ("MTP_ID_ONLY", "0", "1", {"MTP_CATCHUP_ALL": "0"}),
+    "mtp-tail-relay": ("MTP_TAIL_RELAY", "0", "1", {"MTP_CATCHUP_ALL": "0"}),
     "ple-q8-transfer": ("PLE_Q8_TRANSFER", "0", "1", {"PLE_TRANSFER_PROBE": "1", "PLE_BATCH": "1",
                                                       "PLE_COPY_STREAM_GENERIC": "1", "PLE_COMPACT": "0"}),
     "ple-q8-image": ("PLE_Q8_IMAGE", "0", "1", {"PLE_Q8_TRANSFER": "1", "PLE_TRANSFER_PROBE": "1",
                                                 "PLE_BATCH": "1", "PLE_COPY_STREAM_GENERIC": "1", "PLE_COMPACT": "0"}),
+    "ple-q8-groups": ("PLE_Q8_GROUPS", "0", "1", {"PLE_Q8_TRANSFER": "1", "PLE_Q8_IMAGE": "1",
+                                                  "PLE_TRANSFER_PROBE": "1", "PLE_BATCH": "1",
+                                                  "PLE_COPY_STREAM_GENERIC": "1", "PLE_COMPACT": "0"}),
     "swizzle": ("RDNA3_WMMA_SWIZZLE", "0", "1", {}),
     "dense-fusion": ("FUSE_DENSE_PROJ", "0", "1", {}),
     "dense-t1-pair": ("FUSE_DENSE_T1", "0", "1", {
@@ -125,6 +132,8 @@ ARMS = {
         "HC_Q8": "0", "HC_REQ8": "0", "HC_PERSIST": "0", "QFUSE_HC": "0",
     }),
     "mtp-direct-rows": ("MTP_DIRECT_ROWS", "0", "1", {"MTP_CATCHUP_ALL": "0"}),
+    "mtp-round-chain": ("MTP_ROUND_CHAIN", "0", "1",
+                        {"MTP_DIRECT_ROWS": "1", "MTP_CATCHUP_ALL": "0", "MTP_HIP_GRAPH": "1"}),
     "gdn-register-l2": ("PF_GDN_REG_L2", "0", "1", {
         "GDN_CONVL2": "1", "GDN_FUSE": "0", "PF_KV_AB_PROBE": "1",
     }),
@@ -162,10 +171,12 @@ PARTIAL_DEVICE_HITS_ARMS = {"topk-mid", "topk-mass", "resident-router", "mall-co
 PAGED_KV_ARMS = {"kv-paged-prefill", "kv-page-candidates"}
 STREAMED_KV_ARMS = {"kv-hot", "kv-cold-q4"} | PAGED_KV_ARMS
 PLAIN_ONLY_ARMS = {"dense-t1-pair", "hc-up-pair", "mmvf-tile2-plain"}
-ISOLATED_MTP_ARMS = {"mtp-q4-ordered", "mtp-direct-rows"}
+ISOLATED_MTP_ARMS = {"mtp-q4-ordered", "mtp-direct-rows", "mtp-round-chain"}
 PREFILL_LAYOUT_ARMS = {"qsa-score-slab"} | PAGED_KV_ARMS
 COMPUTE_WRAPPER = Path(__file__).with_name("RUN-WITH-GFX1101-COMPUTE-PROFILE.sh")
 LIMIT = 0.006
+FIXED_T3_ARMS = {"mtp-id-only", "mtp-tail-relay"}
+ISOLATED_MTP_ARMS |= FIXED_T3_ARMS
 
 _LT_LAUNCH_RE = re.compile(
     r"^prefill gemm: Swift Lt launch warmed=([01]) dtype=(b?f16) "
@@ -275,8 +286,8 @@ def measured_candidate_dispatch(arm, side, diagnostic, draft):
         require(bool(lines) == (side == "B") and len(lines) == len(set(lines))
                 and all(line in expected for line in lines), f"unexpected or missing {arm} dispatch")
         return sorted(expected[line] for line in lines)
-    if arm == "pf-draft-rows":
-        prefix = "strata prefill: STRATA_PF_DRAFT_ROWS="
+    if arm in DRAFT_PREFILL_ARMS:
+        prefix = f"strata prefill: STRATA_{ARMS[arm][0]}="
         lines = [line for line in diagnostic.splitlines() if line.startswith(prefix)]
         require(lines, "missing draft row dispatch")
         schedule = []
@@ -287,6 +298,13 @@ def measured_candidate_dispatch(arm, side, diagnostic, draft):
             require(rows >= 64 and 1 <= batches <= (rows + 63) // 64, "invalid draft row geometry")
             schedule.append([rows, batches])
         return schedule
+    if arm == "mtp-round-chain":
+        lines = diagnostic.splitlines()
+        require(lines.count("strata mtp: direct residual rows") == 1, "fixed pair requires direct residual rows")
+        pairs = [line for line in lines if line.startswith("strata mtp: fixed pair")]
+        marker = "strata mtp: fixed pair published drafts=2 graphs=1"
+        require(pairs == ([marker] if side == "B" else []), "unexpected or missing fixed pair publication")
+        return bool(pairs)
     if arm in {"hc-up-pair", "mtp-direct-rows", "fetch-rebase"}:
         marker = {"fetch-rebase": "strata fetch rebase: gfx1101 staged expert tiles",
                   "hc-up-pair": "strata HC Up pair: gfx1101 2048x256 UC32 T=1",
@@ -311,8 +329,26 @@ def h11p_schedule(diagnostic, prompt_tokens):
     return dict(first_short_b=[rows, gu, down], chunks=prefill_chunk_shape(diagnostic, prompt_tokens))
 
 
+def fixed_t3_evidence(arm, side, diagnostic, totals, *, timed):
+    prefix = "strata mtp fixed T3: "
+    lines = [line for line in diagnostic.splitlines() if line.startswith(prefix)]
+    windows = totals["rounds"] - 1
+    require(totals["drafts"] == 2 * windows, "not a fixed-width T3 run")
+    require(len(lines) == int(side == "B"), "unexpected or missing fixed T3 execution")
+    if side == "A":
+        return None
+    mode = "ids" if arm == "mtp-id-only" else "relay"
+    match = re.fullmatch(prefix + mode + r" rows=95324 neural=(\d+) probes=(\d+) relays=(\d+) accepted=(\d+)", lines[0])
+    require(match, "invalid fixed T3 execution")
+    neural, probes, relays, accepted = map(int, match.groups())
+    require(neural + relays == totals["drafts"] and accepted <= relays <= probes <= windows
+            and 2 * accepted <= totals["accepted"], "inconsistent fixed T3 evidence")
+    require(probes == 0 if mode == "ids" else not timed or relays > 0, "no isolated fixed T3 work deletion")
+    return dict(neural=neural, probes=probes, relays=relays, accepted=accepted)
+
+
 def candidate_pair(arm, a, b):
-    if arm == "pf-draft-rows":
+    if arm in DRAFT_PREFILL_ARMS:
         require(a["measured_candidate_dispatch"] == b["measured_candidate_dispatch"],
                 "unmatched draft row schedule")
     if arm == "h11p-iq3-wide":
@@ -320,7 +356,9 @@ def candidate_pair(arm, a, b):
     if arm == "gdn-register-l2":
         require(a["gdn_conv_schedule"] == b["gdn_conv_schedule"],
                 "unmatched GDN register L2 geometry or prefill chunks")
-    if arm in ISOLATED_MTP_ARMS:
+    # Relay deliberately changes proposal 1; retain exact committed
+    # logits and IDs but judge the actual new acceptance separately.
+    if arm in ISOLATED_MTP_ARMS and arm != "mtp-tail-relay":
         require(all(a[k] == b[k] for k in ("speculation", "accepted_per_round", "draft_sources")),
                 f"{arm} changed neural proposals or acceptance distribution")
 
@@ -355,8 +393,21 @@ def lt_launches(text, side):
     return sorted({f"{dtype} {t} {n} {k} {solution}" for _, dtype, t, n, k, solution in found})
 
 
-def ple_transfer(text, side, tokens, *, image=False):
+def ple_transfer(text, side, tokens, *, image=False, groups=False):
     """Verify the actual layouts submitted to the batched consumer, including short FP32 tails."""
+    image = image or groups
+    indexed = {}
+    for line in text.splitlines():
+        if "strata PLE groups:" not in line:
+            continue
+        marker = re.fullmatch(
+            r"strata PLE groups: offset=(\d+) tokens=(\d+) distinct=(\d+) indexed=(\d+)", line)
+        require(marker and groups and side == "B", "unexpected or malformed PLE group dispatch")
+        start, count, distinct, calls = map(int, marker.groups())
+        require(start not in indexed and count >= 4096 and 0 < distinct <= 2 * count * 7 // 8 and calls > 0,
+                "invalid PLE group dictionary or duplicate dispatch")
+        indexed[start] = count, distinct, calls
+    require(not groups or side == "A" or indexed, "no PLE group reuse in eligible chunks")
     chunks = []
     offset = 0
     for line in text.splitlines():
@@ -369,11 +420,15 @@ def ple_transfer(text, side, tokens, *, image=False):
         start, count, packed, size, early, wait = map(int, match.groups())
         require(start == offset and 0 < count <= 16384 and offset + count <= tokens,
                 "invalid PLE transfer chunk coverage")
-        require(packed == ((image or side == "B") and count >= 4096) and size == count * (2176 if packed else 8192),
+        covered, distinct, calls = indexed.pop(start, (count, 0, 0))
+        expected = 8 * count + distinct * 1088 if distinct else count * (2176 if packed else 8192)
+        require(covered == count and packed == ((image or side == "B") and count >= 4096) and size == expected,
                 "wrong PLE transfer layout or payload")
         chunks.append(dict(offset=start, tokens=count, packed=packed, bytes=size, early=early, host_wait_us=wait))
+        if groups:
+            chunks[-1].update(distinct=distinct, indexed=calls)
         offset += count
-    require(offset == tokens and any(c["tokens"] >= 4096 for c in chunks),
+    require(not indexed and offset == tokens and any(c["tokens"] >= 4096 for c in chunks),
             "missing or incomplete eligible PLE transfer")
     if image:
         packed_chunks = [chunk for chunk in chunks if chunk["packed"]]
@@ -387,8 +442,10 @@ def ple_transfer(text, side, tokens, *, image=False):
             start, count, native, f16, low, expanded, fused = map(int, marker.groups())
             require(start == chunk["offset"] and count == chunk["tokens"] and not (f16 and low),
                     "inconsistent PLE image layout or coverage")
-            require(0 < expanded + fused <= count and (expanded == 0 if side == "B" else fused == 0),
+            require(0 < expanded + fused <= count and (expanded == 0 if groups or side == "B" else fused == 0),
                     "wrong PLE image dispatch")
+            if groups and chunk["distinct"]:
+                require(chunk["indexed"] == fused, "partial indexed PLE image coverage")
             chunk.update(native=native, f16=f16, low=low, expanded=expanded, fused=fused)
     return chunks
 
@@ -569,6 +626,9 @@ def require_session3_controls(a, arm):
 def matched_env(a, cap):
     require_session3_controls(a, a.arm)
     envs = dict(zip("AB", arm_env(a.arm, cap)))
+    if getattr(a, "decode_wall_receipt", False):
+        for env in envs.values():
+            env["STRATA_DECODE_WALL_RECEIPT"] = "1"
     if getattr(a, "session3_controls", False):
         for env in envs.values():
             env.update(STRATA_VRAM_FIT_MODE="cap", STRATA_HIP_GRAPH="1", STRATA_VERIFY_DEVICE_HITS="1",
@@ -578,8 +638,8 @@ def matched_env(a, cap):
 
 def validate_assets(a, prompts, arm=None, candidate=None, *, hash_cache=None, header_cache=None):
     require_session3_controls(a, arm)
-    require(arm != "mtp-direct-rows" or (getattr(a, "mtp_expert_layout", None) == "q4-k"
-                                        and getattr(a, "inplace_receipt", None)),
+    require(arm not in {"mtp-direct-rows", "mtp-round-chain"}
+            or (getattr(a, "mtp_expert_layout", None) == "q4-k" and getattr(a, "inplace_receipt", None)),
             "direct MTP rows use the pinned Session 3 native Q4_K MTP and Swift pack")
     if arm in QSA_SELECTORS:
         require(8192 <= a.max_context // 4 + 2 <= 11264, f"{arm} needs register<11> stride 8192..11264")
@@ -965,15 +1025,20 @@ def validate(a, *, hash_cache=None, prompt_cache=None, header_cache=None):
     require(a.arm != "ple-copy" or len(prompt) - 1 > 16384, "PLE overlap needs multiple prefill chunks")
     require(a.arm not in {"ple-compact-plan", "ple-dense-read"} or len(prompt) - 1 >= 256,
             "compact Direct PLE needs at least 4,096 rows")
-    require(a.arm != "pf-draft-rows" or len(prompt) - 1 >= 64, "batched draft needs >=64 prefill tokens")
+    require(a.arm not in DRAFT_PREFILL_ARMS or len(prompt) - 1 >= 64, "batched draft needs >=64 prefill tokens")
     require(a.arm != "qsa-pair-reload" or len(prompt) - 1 >= 512, "QSA pair-reload needs batched prefill")
     require(a.arm != "h11p-iq3-wide" or len(prompt) - 1 >= 4096, "H11P IQ3 wide needs at least 4096 prefilled IDs")
     require(a.arm != "gdn-register-l2" or len(prompt) - 1 >= 4096,
             "GDN register L2 needs at least 4096 prefilled IDs")
     require(a.arm not in ISOLATED_MTP_ARMS or (a.max_new >= 8 and draft == 95324),
             "isolated MTP A/B needs 95,324 draft IDs and at least 8 new tokens")
-    require(a.arm not in {"ple-q8-transfer", "ple-q8-image"} or len(prompt) - 1 >= 4096, "PLE transfer requires >=4096 prefill tokens")
+    require(a.arm not in {"ple-q8-transfer", "ple-q8-image", "ple-q8-groups"} or len(prompt) - 1 >= 4096,
+            "PLE transfer requires >=4096 prefill tokens")
     require(a.decode_bin_tokens == 0 or a.decode_bin_tokens >= 8, "--decode-bin-tokens must be 0 or >= 8")
+    if a.arm in FIXED_T3_ARMS:
+        require(getattr(a, "session3_controls", False) and not a.decode_bin_tokens,
+                "fixed T3 requires Session 3 controls and untraced timing (no draft probabilities)")
+        require(len(prompt) + a.max_new + 2 <= a.max_context, "fixed T3 needs final-window headroom")
     require(a.arm not in SPEC_ARMS or not a.decode_bin_tokens,
             "spec-width arms require untraced timings; legacy bins assume width 3")
     require(a.repeats >= 3, "at least three timed pairs required")
@@ -1007,10 +1072,12 @@ def command(a, side):
         extra = ["--suffix-draft", 0 if a.arm in ISOLATED_MTP_ARMS else suffix]
     if plain:
         extra += ["--mtp-max-t", 1]
-    if a.arm == "mtp-direct-rows":
+    if a.arm in {"mtp-direct-rows", "mtp-round-chain"}:
         extra += ["--mtp-max-t", 3, "--lookup-max-t", 0]
     if a.arm == PLAIN_SPEC or a.arm in PLAIN_ONLY_ARMS:
         extra += ["--lookup-max-t", 0, "--adapt-every", 0, "--adapt-swaps", 0, "--no-prefill-borrow"]
+    if a.arm in FIXED_T3_ARMS:
+        extra += ["--mtp-max-t", 3, "--lookup-max-t", 0]
     if a.arm in {"q4-packed", "mtp-q4-ordered"} or (side == "B" and a.arm == "q4-head"):
         extra += ["--mtp-q4", "head"]
     if a.arm == "fetch-rebase" and not getattr(a, "session3_controls", False):
@@ -1215,6 +1282,23 @@ def parse_counters(text, prompt_tokens, count):
             require(math.isfinite(float(ttft[0])) and float(ttft[0]) >= duration, "invalid time to first token")
             metrics["ttft_ms"] = float(ttft[0])
     return ids, metrics
+
+
+def decode_wall_evidence(text, metrics, count):
+    """Native first round through final drain, not TTFT + sum of round timers."""
+    lines = [line for line in text.splitlines() if line.startswith("native decode wall")]
+    require(len(lines) == 1, "missing or duplicate native decode wall")
+    receipt = re.fullmatch(r"native decode wall: committed=(\d+) rounds=(\d+) wall_us=(\d+) final_drain_us=(\d+)",
+                           lines[0])
+    require(receipt, "malformed native decode wall")
+    committed, rounds, wall, drain = map(int, receipt.groups())
+    # Legacy stdout timers round to 0.1 ms, the new wall truncates to us.
+    # Prefill is disjoint. TTFT includes the first decode round; don't add it.
+    require(committed == count and rounds == metrics["speculation"]["rounds"]
+            and 0 <= drain < wall and metrics["decode_ms"] * 1000 <= wall - drain + 51
+            and metrics["prefill_ms"] * 1000 + wall <= metrics["process_seconds"] * 1e6 + 51,
+            "inconsistent native decode wall")
+    return dict(decode_wall_us=wall, final_drain_us=drain, committed_per_wall_second=committed * 1e6 / wall)
 
 
 def spec_totals(text, count):
@@ -1557,7 +1641,7 @@ def run(a, *, hash_cache=None, prompt_cache=None, header_cache=None, dump_dir=No
             metrics["measured_candidate_dispatch"] = dispatch
         if a.arm == "fetch-rebase":
             metrics["pcie_experts_per_layer"] = pcie_fetch_rate(output, timed=dump is None)
-        if a.arm == "pf-draft-rows":
+        if a.arm in DRAFT_PREFILL_ARMS:
             require(sum(rows for rows, _ in dispatch) < len(prompt), "draft rows exceed fresh prefill")
             require(report.setdefault("draft_row_schedule", dispatch) == dispatch,
                     "draft row schedule differs across the comparison")
@@ -1586,6 +1670,19 @@ def run(a, *, hash_cache=None, prompt_cache=None, header_cache=None, dump_dir=No
             if a.arm in {PLAIN_SPEC} | PLAIN_ONLY_ARMS | ISOLATED_MTP_ARMS:
                 metrics.update(mode_evidence(output, totals, count, plain, quality=dump is not None,
                                              suffix_disabled=a.arm in ISOLATED_MTP_ARMS))
+        if a.arm in FIXED_T3_ARMS:
+            evidence = fixed_t3_evidence(a.arm, side, diagnostic, totals, timed=dump is None)
+            if evidence:
+                metrics["measured_candidate_dispatch"] = evidence
+                if a.arm == "mtp-tail-relay":
+                    sources = metrics["draft_sources"]
+                    passed, used = evidence["accepted"], evidence["relays"]
+                    full = metrics["accepted_per_round"][2]
+                    require(passed <= full and used - passed <= totals["rounds"] - 1 - full,
+                            "relay counts disagree with acceptance histogram")
+                    sources["mtp"]["offered"] -= used
+                    sources["mtp"]["accepted"] -= passed
+                    sources["relay"] = dict(offered=used, accepted=passed)
         if a.arm == "gdn-commit-factors":
             metrics["recorded_gdn_commits"] = gdn_factor_evidence(diagnostic, side, not dump,
                                                                   metrics["speculation"]["rounds"])
@@ -1641,9 +1738,16 @@ def run(a, *, hash_cache=None, prompt_cache=None, header_cache=None, dump_dir=No
         # Process wall time includes init and shutdown, unlike engine TTFT.
         require(math.isfinite(elapsed) and elapsed > 0, "invalid process elapsed seconds")
         metrics["process_seconds"] = elapsed
-        if a.arm in {"ple-q8-transfer", "ple-q8-image"}:
-            image = a.arm == "ple-q8-image"
-            chunks = ple_transfer(diagnostic, side, len(prompt) - 1, image=image)
+        if getattr(a, "decode_wall_receipt", False):
+            metrics.update(decode_wall_evidence(output, metrics, count))
+        if a.arm in {"ple-q8-transfer", "ple-q8-image", "ple-q8-groups"}:
+            groups = a.arm == "ple-q8-groups"
+            image = groups or a.arm == "ple-q8-image"
+            chunks = ple_transfer(diagnostic, side, len(prompt) - 1, image=image, groups=groups)
+            if groups and side == "B":
+                group_plan = [c["distinct"] for c in chunks]
+                require(report.setdefault("ple_group_plan", group_plan) == group_plan,
+                        "PLE group plan changed across launches")
             if image:
                 plan = [[c["native"], c["f16"], c["low"], c["expanded"] + c["fused"]]
                         for c in chunks if c["packed"]]
@@ -1687,8 +1791,8 @@ def run(a, *, hash_cache=None, prompt_cache=None, header_cache=None, dump_dir=No
         rows.append(committed(dump, len(prompt) - 1, n, vocab, q_metrics["speculation"]))
     report["quality_runs"] = quality_runs
     candidate_pair(a.arm, *quality_runs)
-    exact = a.arm in {"fetch-rebase", "mmvf-tile2", "mmvf-index-kq", "pf-draft-rows", "qsa-wave-rank",
-                      "lt-warm", "ple-q8-transfer", "ple-q8-image", "shelf-qsa-dense", "shelf-qsa-wave", "qsa-compact",
+    exact = a.arm in DRAFT_PREFILL_ARMS | {"fetch-rebase", "mmvf-tile2", "mmvf-index-kq", "qsa-wave-rank",
+                      "lt-warm", "ple-q8-transfer", "ple-q8-image", "ple-q8-groups", "shelf-qsa-dense", "shelf-qsa-wave", "qsa-compact",
                       "ple-compact-plan", "ple-flight-join", "ple-dense-read", "kv-paged-prefill", "kv-page-candidates",
                       "qsa-score-slab", "qsa-pair-reload", "gdn-commit-factors",
                       "h11p-iq3-wide", "gdn-register-l2"} | PLAIN_ONLY_ARMS | ISOLATED_MTP_ARMS
@@ -1724,6 +1828,8 @@ def run(a, *, hash_cache=None, prompt_cache=None, header_cache=None, dump_dir=No
     for side in "AB":
         report["summary"][side] = {}
         metrics = ("prefill", "decode", "ttft_ms", "prefill_ms", "decode_ms")
+        if getattr(a, "decode_wall_receipt", False):
+            metrics += ("decode_wall_us", "final_drain_us", "committed_per_wall_second")
         if a.arm == "lt-warm":
             metrics += ("process_seconds",)
         for metric in metrics:
@@ -1751,6 +1857,8 @@ def run(a, *, hash_cache=None, prompt_cache=None, header_cache=None, dump_dir=No
 
 
 def add_asset_args(parser):
+    parser.add_argument("--decode-wall-receipt", action="store_true",
+                        help="require native committed-token time including final drain, on both sides")
     parser.add_argument("--parallel-input-hash", action="store_true",
                         help="overlap native and PLE SHA-256 before timing (in-place receipt only; default serial)")
     parser.add_argument("--inplace-receipt", type=Path,

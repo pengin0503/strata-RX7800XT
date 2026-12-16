@@ -2,6 +2,7 @@
 // their outputs immediately; an early write to the loaned value buffer would corrupt the conversion.
 #include "strata/kernels/ngram.hpp"
 #include "strata/kernels/ple.hpp"
+#include "strata/kernels/ple_q8_groups.hpp"
 #include "strata/kernels/native_ple_postops.hpp"
 #include "strata/kernels/quantize_act.hpp"
 
@@ -43,8 +44,8 @@ void to_bf16(const float* x, uint16_t* hi, int64_t n, void* cs, uint16_t* lo) {
     assert((lo != nullptr) == a.lo);
     if (lo) std::fill_n(lo, n, 999);
 }
-bool enqueue_ple_q8_image(const uint8_t* raw, uint16_t* hi, uint16_t* lo, uint16_t* key, int64_t n, void* cs) {
-    assert(a.image && a.packed && cs == &a && raw == a.raw + a.consumed * (N / 32) * 34);
+bool mock_q8_image(uint16_t* hi, uint16_t* lo, uint16_t* key, int64_t n, void* cs) {
+    assert(a.image && a.packed && cs == &a);
     assert(n == std::min<int64_t>(3, T - a.consumed) * N);
     assert(hi && bool(lo) == a.lo && bool(key) == a.native && (!key || (key != hi && key != lo)));
     if (++a.calls == a.fail) return false;
@@ -55,6 +56,16 @@ bool enqueue_ple_q8_image(const uint8_t* raw, uint16_t* hi, uint16_t* lo, uint16
         if (key) key[i] = hi[i] + 500;   // deliberately different from the value image
     }
     return true;
+}
+bool enqueue_ple_q8_image(const uint8_t* raw, uint16_t* hi, uint16_t* lo, uint16_t* key, int64_t n, void* cs) {
+    assert(raw == a.raw + a.consumed * (N / 32) * 34);
+    return mock_q8_image(hi, lo, key, n, cs);
+}
+bool enqueue_ple_q8_group_image(const uint8_t* raw, size_t tokens, size_t distinct, size_t s0,
+                               uint16_t* hi, uint16_t* lo, uint16_t* key, int64_t n, void* cs) {
+    assert(raw == a.raw && tokens == k::ple_q8_groups::min_tokens && distinct == 1);
+    assert(s0 == size_t(a.consumed));
+    return mock_q8_image(hi, lo, key, n, cs);
 }
 struct Gemm {
     void bf16(const uint16_t* x, const uint16_t* w, float* y, int64_t nb,
@@ -156,5 +167,26 @@ int main() {
         assert(a.consumed == (ok ? T : 3) && a.keys == 0 && a.values == 0);
         assert(std::all_of(raw.begin(), raw.end(), [](float f) { return f == -1; }));
         assert(std::all_of(scratch.end() - 4, scratch.end(), [](float f) { return f == -123.0f; }));
+    }
+    {
+        const size_t bytes = 3 * ple_batch_token_bytes(false, false);
+        std::vector<float> scratch(bytes / 4, -123.0f);
+        Model m{reinterpret_cast<uint8_t*>(scratch.data()), bytes, raw.data(), residual.data(), false};
+        a = {reinterpret_cast<const uint8_t*>(raw.data()), emb.data(), residual.data(),
+             nullptr, 0, 0, 0, 0, 2, true, true, false, true, false};
+        k::PleWeights pw{};
+        pw.value_bf16 = &wv;
+        pw.key_native_data = &wk;
+        PfTimer pt;
+        double ms = 0;
+        std::string err;
+        PleImageStats stats;
+        assert(!run_ple_block(m, nullptr, pw, nullptr, T, true, false, &a, pt, ms, err, true, true, &stats, 1));
+        assert(err == "prefill PLE: invalid indexed image layout" && a.calls == 0);
+        // Force the second conversion to fail: only two small subbatches need buffers.
+        assert(!run_ple_block(m, nullptr, pw, nullptr, k::ple_q8_groups::min_tokens,
+                              true, false, &a, pt, ms, err, true, true, &stats, 1));
+        assert(err == "prefill PLE: indexed Q8_0 image launch failed");
+        assert(a.calls == 2 && a.consumed == 3 && stats.indexed == 1 && stats.fused == 1 && stats.tokens == 3);
     }
 }

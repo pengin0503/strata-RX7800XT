@@ -135,6 +135,50 @@ for line in sys.stdin:
             finally:
                 e.close()
 
+    def test_long_wire_capacity_only_with_a_valid_explicit_advertisement(self):
+        cap = "idwirecap1=1048576"
+        self.assertEqual(server._PromptWire.negotiated_limit(["idsuffix1", cap], 1048576), 1048576)
+        for tags, context in (([], 1048576), ([cap, cap], 1048576), ([cap], 917504),
+                              (["idwirecap1=1048577"], 2097152), (["idwirecap1=+1048576"], 1048576),
+                              (["idwirecap1=" + "9" * 5000], 1048576), (["idwirecap1=1"], 1048576)):
+            self.assertEqual(server._PromptWire.negotiated_limit(tags, context), 524288)
+
+    def test_long_wire_copies_only_the_modified_tail_on_a_real_pipe(self):
+        script = """import sys
+flags = sys.argv[1]
+print('READY 1048576 stop ' + flags, flush=True)
+for line in sys.stdin:
+    if line.startswith('QUIT'):
+        break
+    if line.startswith('GEN '):
+        payload = line.split(maxsplit=2)[2].strip()
+        k = ord(payload[0])
+        print('T ' + str(k))
+        print('T ' + str(len(payload) & 0xffff))
+        print('T ' + str(len(payload) >> 16))
+        print('DONE 3 917504 1 1 stop 0 0 0', flush=True)
+"""
+        popen = server.subprocess.Popen
+        prefix = [248319] * 917503
+        for tag in ("", " idwirecap1=1048576"):
+            with self.subTest(tag=tag), mock.patch.object(server.subprocess, "Popen", lambda cmd, **kw:
+                    popen([sys.executable, "-c", script, "idsuffix1 idprefix2" + tag], **kw)):
+                e = server.StrataEngine("strata", [])
+                try:
+                    first = list(e.generate(prefix + [7], 8, {}, threading.Event()))
+                    second = list(e.generate(prefix + [9], 8, {}, threading.Event()))
+                    size = second[1] + (second[2] << 16)
+                    if tag:
+                        self.assertEqual(first[0], ord("@"))
+                        self.assertEqual(second[0], ord("^"))
+                        self.assertEqual(size, len("^2:1:917504:917503:9"))
+                    else:
+                        self.assertEqual(first[0], ord("2"))
+                        self.assertEqual(second[0], ord("2"))
+                        self.assertEqual(size, len(server._prompt_csv(prefix + [9])))
+                finally:
+                    e.close()
+
     def test_negotiated_suffix_real_pipe(self):
         # A second process records actual wire frames. Evict its mirror once
         # and require a *single* legacy retry before any generation.

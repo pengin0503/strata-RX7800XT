@@ -12,15 +12,19 @@ constexpr bool ple_batch_budget_ok(uint64_t bytes, bool low, bool recompute) {
 }
 
 struct PleImageStats {
-    int64_t expanded = 0, fused = 0, tokens = 0;
+    int64_t expanded = 0, fused = 0, indexed = 0, tokens = 0;
     bool low = false;
 };
 
 template <typename ImplT>
 bool run_ple_block(ImplT& m, float* ple_hist, const strata::kernels::PleWeights& pw, void* ple_scratch, int64_t T,
                    bool ple_batch, bool recompute, cudaStream_t cs, PfTimer& pt, double& ms_ple, std::string& err, bool packed_q8 = false,
-                   bool fuse_q8 = false, PleImageStats* images = nullptr) {
+                   bool fuse_q8 = false, PleImageStats* images = nullptr, size_t distinct = 0) {
     if (images) *images = {};
+    if (distinct && (!fuse_q8 || !packed_q8 || N != 2048 || !strata::kernels::ple_q8_groups::valid(T, distinct))) {
+        err = "prefill PLE: invalid indexed image layout";
+        return false;
+    }
     if (packed_q8 && !ple_batch) {
         err = "prefill PLE: packed rows require batched projections";
         return false;
@@ -54,9 +58,15 @@ bool run_ple_block(ImplT& m, float* ple_hist, const strata::kernels::PleWeights&
             uint16_t* key_image = fused && !pw.key_bf16 ? reinterpret_cast<uint16_t*>(qn) : nullptr;
             if (packed_q8) {
 #if defined(STRATA_USE_HIP)
-                const uint8_t* raw = reinterpret_cast<const uint8_t*>(m.ple_emb) +
-                                     (size_t) s0 * strata::kernels::PLE_N_HEADS * strata::kernels::PLE_ROW_BYTES_Q8_0;
-                if (fused) {
+                const uint8_t* slab = reinterpret_cast<const uint8_t*>(m.ple_emb);
+                const uint8_t* raw = slab + (size_t) s0 * strata::kernels::PLE_N_HEADS * strata::kernels::PLE_ROW_BYTES_Q8_0;
+                if (distinct) {
+                    if (!enqueue_ple_q8_group_image(slab, T, distinct, s0, e16, e16_lo, key_image, nb * N, cs)) {
+                        err = "prefill PLE: indexed Q8_0 image launch failed";
+                        return false;
+                    }
+                    if (images) ++images->indexed;
+                } else if (fused) {
                     if (!enqueue_ple_q8_image(raw, e16, e16_lo, key_image, nb * N, cs)) {
                         err = "prefill PLE: Q8_0 image launch failed";
                         return false;

@@ -797,12 +797,29 @@ class _PromptWire:
     idprefix2: ^serial:base:total:keep:csv (additional capability) can
     replace a suffix or truncate the prior prompt without changing v1.
     Only the FIFO owner prepares/commits; the pipe object bounds lifetime.
+    An explicit, unique idwirecap1 token can raise the exact mirror from
+    2 MiB to at most 4 MiB for a long-context engine.
     """
-    def __init__(self, proc, branch=False):
+    LEGACY_LIMIT = 524288
+    MAX_LIMIT = 1048576
+
+    def __init__(self, proc, branch=False, limit=LEGACY_LIMIT):
         self.proc = proc
         self.branch = branch
+        self.limit = max(self.LEGACY_LIMIT, min(self.MAX_LIMIT, limit))
         self.serial = 0
         self.previous = b""
+
+    @classmethod
+    def negotiated_limit(cls, capabilities, context):
+        tags = [s for s in capabilities if s.startswith("idwirecap1=")]
+        if len(tags) == 1:
+            m = re.fullmatch(r"idwirecap1=([0-9]{1,7})", tags[0])
+            if m:
+                limit = int(m[1])
+                if cls.LEGACY_LIMIT < limit <= min(cls.MAX_LIMIT, context):
+                    return limit
+        return cls.LEGACY_LIMIT
 
     @staticmethod
     def _shared_ids(a, b):
@@ -829,9 +846,9 @@ class _PromptWire:
 
     def prepare(self, ids):
         prior, self.previous = self.previous, b""
-        # Keep nonstandard conversions, short requests, and >2 MiB on the
-        # legacy path. Freeze exactly the IDs serialized (also on retry).
-        if (type(ids) not in (list, tuple) or not 4096 <= len(ids) <= 524288 or
+        # Keep nonstandard conversions, shorts and prompts above the
+        # negotiated bound on the legacy path. Freeze exact IDs for retry.
+        if (type(ids) not in (list, tuple) or not 4096 <= len(ids) <= self.limit or
                 not all(type(t) is int for t in ids)):
             return _prompt_csv(ids), None, None
         try:
@@ -1019,7 +1036,10 @@ class StrataEngine:
                 self.can_hold = "hold" in f[2:]
                 self.can_hold_batch = "holdb" in f[2:]
                 if "idsuffix1" in f[2:] and not self.batch and array("i").itemsize == 4:
-                    self._prompt_wire = _PromptWire(proc, branch="idprefix2" in f[2:])
+                    self._prompt_wire = _PromptWire(
+                        proc, branch="idprefix2" in f[2:],
+                        limit=_PromptWire.negotiated_limit(f[2:], self.max_context),
+                    )
                 break
         loading.set()
         if self.max_context <= 0:

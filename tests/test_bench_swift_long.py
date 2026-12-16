@@ -110,6 +110,7 @@ class SwiftLong(fixtures.SwiftFiles):
         for arm in ("qsa-score-slab", "qsa-pair-reload", "kv-paged-prefill", "ple-compact-plan", "mtp-lookup-handoff"):
             self.assertNotIn(arm, suite.ARMS)
         self.assertNotIn("pf-draft-rows", suite.ARMS)
+        self.assertNotIn("pf-draft-hc-view", suite.ARMS)
         for arm in ("gdn-commit-factors", "mmvf-tile2", "mmvf-index-kq", "qsa-wave-rank", "fetch-rebase"):
             self.assertIn(arm, suite.ARMS)
 

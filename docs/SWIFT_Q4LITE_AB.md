@@ -186,6 +186,7 @@ controlled environment settings. Use the same binary containing the relevant por
 | T4-4/5 | `ple-copy`, `swizzle` | generic PLE copy (Q8_0, not compact IQ4_NL; >16,385 prompt IDs) or WMMA swizzle |
 | M01 | `ple-q8-transfer` | Keep the generic copy stream on. Transfer host-expanded FP32 → original Q8_0, then expand each subbatch on the GPU. Needs a ≥4,096-token prefill chunk. |
 | M01 follow-up | `ple-q8-image` | Packed Q8_0 on **both** sides. Compare GPU expansion followed by casts against direct projection images on gfx1101. |
+| R8 | `ple-q8-groups` | Fused Q8_0 on both sides. Deduplicate eight-head groups before the reader, then use the inverse map during image generation. |
 | T4-6 | `mall-cold` | Compare baseline off against the **changed** cold-wait-only 128-byte path. B needs actual touched CTAs and zero invalid evidence. The earlier unrestricted mode is not retried. |
 | T4-7 | `profile` | `--profile` → `--candidate-profile` with distinct contents; no training in measured runs |
 
@@ -345,6 +346,49 @@ the packed baseline byte for byte in the relocatable device objects. CPU replay
 of the kernel arithmetic checked all 65,536 FP16 scale encodings × 256 signed
 codes for the six projection modes, with range tracking off and on. Neither
 that replay nor the compiled ISA establishes device parity or faster TTFT.
+
+### Indexed Swift PLE: remove repeated rows before Direct, not after DMA
+
+Use the same commands with `--arm ple-q8-groups` (standalone). Both sides
+use the packed, fused gfx1101 path above. B alone sets `STRATA_PLE_Q8_GROUPS=1`
+(default off). Run the q4_lite `ple_reader_test --selftest` and, on device,
+`ple_iq4nl_dequant_test` first. The latter permutes and repeats groups across
+uneven subbatches, checking all FP16 scale bit patterns and six image modes
+against expansion and casting on the same device. Exit 77 is a skip.
+
+* Each chunk has two 8-head groups per token (bigram, trigram). Reuse requires
+  all eight table IDs in order, never just a matching hash. For T tokens and U
+  distinct groups, submit 8U rows to the reader instead of 16T. The pinned
+  buffer holds a 2T-entry uint32 map followed by U unmodified 1,088-byte Q8
+  groups. A single transfer carries **8T + 1,088U** bytes instead of 2,176T.
+  One CTA reads one mapped group and writes the usual dense projection images
+  straight into the original slots. No additional GPU launch, allocation,
+  scatter pass or change to GEMM dimensions, gates or history.
+* No cross-chunk ownership. Snapshot the completed slot's layout before
+  rotating slots; all subbatches index the same dictionary. No grouping for
+  T outside 4,096–65,536, U > 7/8 of the original count, a 32-probe collision
+  chain or allocation failure. The planner's ID and hash arrays need at most
+  5 MiB at 65,536 (640 KiB at 8K), not another pinned image. Fallback keeps
+  the original format; reader or enqueue errors remain fatal. Even dense
+  fallback incurs some planning cost. Measure mixed workloads.
+* Each B process must prove at least one reduced chunk and all its indexed
+  subbatches; transfer bytes include the map. Other chunks may be ordinary
+  packed images or short FP32 tails. Check the exact image schedule, chunk
+  plan, committed IDs and sampled logits; do not promote from byte counts.
+
+**Host replay, not device performance:** concatenating the five 1,000-ID
+segments of `terminal/data/quant_quality/v1/set.ids.json` in file order,
+using `ngram_rows` with `ple_artifact_consts()` and a one-to-one renumbering
+of referenced rows into the synthetic Q8 fixture gave U=6,763 of 10,000.
+All 80,000 output rows matched dense storage after indexing. The Direct
+reader received 54,104 rows instead of 80,000; the planned transfer fell
+from 10,880,000 to 7,398,144 bytes (−32.0%, including the 40,000-byte map).
+With row cache disabled, read jobs did **not** fall within either pair:
+1,797 each (default) and 1,690 each (forced pread + compact/lazy). This is
+a tmpfs fixture, not real model placement or an SSD saving. The new ROCm
+10.2 gfx1101 Wave32 kernels compiled with 9–12 VGPR, 14 SGPR, no private
+scratch or spills. Recheck cold and warm TTFT, CPU planning, real copy and
+I/O counters and quality on the actual device.
 
 ## T4-7: collect a Swift candidate before measuring
 

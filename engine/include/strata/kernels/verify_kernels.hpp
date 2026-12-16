@@ -229,6 +229,17 @@ void mtp_select(const float* R_src, int64_t R_stride, const int32_t* ids, const 
 /// Publish row-zero token and probability, leaving the residual in its producer's buffer.
 void mtp_publish_single(const int32_t* ids, int32_t* tok_dst, int32_t* out, int j, void* stream,
                         const float* probs, float* out_p);
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+/// Serial Wave32 direct rows: 1..8 accepted inputs and one continuation.
+/// Only the accepted IDs and base cell are mapped. Device step/position
+/// buffers have rows+1 records; the continuation always consumes token 0.
+void mtp_pair_inputs(const int32_t* ids, const int32_t* base, int rows, int heads,
+                     int32_t* tokens, int32_t* step, int32_t* pos, void* stream);
+/// Single-row split probability + vocab mapping. Publish the same pick
+/// directly to the next embedding and the two mapped output scalars.
+void draft_top_prob_publish(const float* logits, int n_vocab, const int32_t* id, const int32_t* dvocab,
+                            void* scratch, int32_t* tok, int32_t* out, float* out_p, void* stream);
+#endif
 /// --pipeline-windows, the drafter's chain teacher forced: `*tok = force[j]` when force[j] >= 0 (`force` is mapped
 /// host memory, read when the kernel runs), else `*tok` is left as it is.
 void force_token(int32_t* tok, const int32_t* force, int j, void* stream);
@@ -248,6 +259,12 @@ void row_top_prob(const float* logits, int n_rows, int n_vocab, const int32_t* i
 /// so).  Graph-capturable.
 uint64_t argmax_rows_scratch_bytes(int n_rows);
 void argmax_rows(const float* logits, int n_rows, int n, void* scratch, int32_t* out, void* stream);
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+/// Same reduction and ties as argmax_rows; map only the final winner,
+/// without a full logit scan for an unobserved draft probability.
+void draft_mapped_argmax(const float* logits, int n_rows, int n, const int32_t* dvocab,
+                          void* scratch, int32_t* out, void* stream);
+#endif
 /// Same reduction as argmax_rows, adding `idx_offset` to each winning index and optionally writing each row's winning logit to `out_val`.
 void argmax_rows_val_idx(const float* logits, int n_rows, int n, int idx_offset, void* scratch, float* out_val,
                          int32_t* out_idx, void* stream);

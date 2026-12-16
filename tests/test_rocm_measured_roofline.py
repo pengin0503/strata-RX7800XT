@@ -30,6 +30,45 @@ class MeasuredRooflineTest(unittest.TestCase):
         self.assertAlmostEqual(r['conditional_tokens_per_s'], 2/0.009)
         self.assertAlmostEqual(r['trace_gap_fraction'], 0.1)
 
+    def test_target_budget_uses_trace_not_memory_plus_compute(self):
+        trace, counters, k = evidence()
+        with self.assertRaises(ValueError):
+            analyze(trace, counters, k, target_tok_s=1000)
+        counters['clock_profile'] = '5 COMPUTE'
+        k.update(agent='1', clock_profile='5 COMPUTE')
+        with self.assertRaises(ValueError):
+            analyze(trace, counters, dict(k, agent=None), target_tok_s=1000)
+        r = analyze(trace, counters, k, target_tok_s=1000)
+        self.assertEqual(r['token_basis'], 'committed_tokens')
+        self.assertEqual(r['dram_bytes_per_token'], 2250000000)
+        self.assertEqual(r['operations_per_token'], 25000000000)
+        self.assertAlmostEqual(r['target']['window_ms'], 2.0)
+        self.assertEqual(r['target']['dram_bytes_per_token'], 500000000)
+        self.assertEqual(r['target']['dram_excess_per_token'], 1750000000)
+        self.assertEqual(r['target']['ops_excess_per_token'], 0)
+        counters.pop('operations')
+        self.assertIsNone(analyze(trace, counters, k, target_tok_s=1000)['target'])
+        counters['operations'] = 900000000000
+        self.assertIsNone(analyze(trace, counters, k, target_tok_s=1000)['target'])
+        with self.assertRaises(ValueError):
+            analyze(trace, counters, k, target_tok_s=float('nan'))
+
+    def test_prefill_never_counts_drafts_and_calibration_fails_on_device_mismatch(self):
+        t, c, k = evidence()
+        c['fresh_prefill_tokens'] = 8191
+        with self.assertRaises(ValueError):
+            analyze(t, c, k)
+        del c['committed_tokens']
+        result = analyze(t, c | {'clock_profile':'auto'}, k | {'agent':'1', 'clock_profile':'auto'}, target_tok_s=12000)
+        self.assertEqual(result['token_basis'], 'fresh_prefill_tokens')
+        self.assertAlmostEqual(result['target']['window_ms'], 8191/12)
+        for bad in ({'agent':'wrong'}, {'clock_profile':'different'}):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                analyze(t, c, k | bad)
+        with self.assertRaises(ValueError):
+            analyze(t, c | {'clock_profile':'5 COMPUTE'}, k)
+        self.assertEqual(analyze(t, c | {'clock_profile':'5 COMPUTE'}, k | {'clock_profile':'5 COMPUTE'})['clock_profile'], '5 COMPUTE')
+
     def test_compute_both_and_unattributed(self):
         for dram, ops, diagnosis in [(500000000,450000000000,'near_compute_ceiling'),
                                      (4500000000,450000000000,'both_near_ceiling'),

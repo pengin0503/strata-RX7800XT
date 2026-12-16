@@ -57,7 +57,7 @@ int test_argmax(std::mt19937& rng, cudaStream_t s) {
     uint8_t* st = dev<uint8_t>(row_top_prob_scratch_bytes(8));
     check(cudaMemset(sa, 0, argmax_rows_scratch_bytes(8)), "memset");
     check(cudaMemset(st, 0, row_top_prob_scratch_bytes(8)), "memset");
-    for (const int n : {248320, 40525, 4097, 33}) {
+    for (const int n : {248320, 95324, 40525, 4097, 33}) {
         for (const int rows : {4, 8, 1, 3, 8, 2}) {
             std::vector<float> h((size_t) rows * n);
             for (float& v : h) v = nd(rng);
@@ -117,6 +117,15 @@ int test_argmax(std::mt19937& rng, cudaStream_t s) {
                     }
                 }
             }
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+            for (int rep = 0; rep < 3; ++rep) {
+                draft_mapped_argmax(d_l, rows, n, d_table, sa, d_out, s);
+                check(cudaStreamSynchronize(s), "draft_mapped_argmax");
+                const auto mapped = down(d_out, rows);
+                for (int r = 0; r < rows; ++r)
+                    if (mapped[r] != table.at(local[r])) ++bad;
+            }
+#endif
             (void) cudaFree(d_table);
             (void) cudaFree(d_l); (void) cudaFree(d_ref); (void) cudaFree(d_out); (void) cudaFree(d_p1); (void) cudaFree(d_p2);
         }
@@ -226,6 +235,92 @@ int test_gate_q8(std::mt19937& rng, cudaStream_t s, bool required) {
     std::printf("gate Q8_1: %d/6 fused cases exercised\n", ran);
     return bad + (required && ran != 6);
 }
+
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+// Replay both publications on one scratch. The slot seen by the next
+// embedding must be the mapped ID, not the local argmax. Also change the
+// input packet on each replay to catch captured (instead of live) cells.
+int test_mtp_pair(cudaStream_t s) {
+    using namespace strata::kernels;
+    if (!multi_block_head_ops()) return 0;
+    constexpr int n = 95324, heads = 16, rows = 3;
+    int bad = 0;
+    auto* scratch = dev<uint8_t>(row_top_prob_scratch_bytes(2));
+    auto* table = dev<int32_t>(n);
+    auto* logits = dev<float>(2*n);
+    auto* ids = dev<int32_t>(2);
+    auto* ref_ids = dev<int32_t>(2);
+    auto* ref_probs = dev<float>(2);
+    auto* tok = dev<int32_t>(rows);
+    auto* seen = dev<int32_t>(2);
+    auto* step = dev<int32_t>(4*(rows+1));
+    auto* pos = dev<int32_t>(heads*(rows+1));
+    std::vector<int32_t> vocab(n);
+    for (int i = 0; i < n; ++i) vocab[i] = 2*n-i;
+    up(table, vocab);
+    check(cudaMemsetAsync(scratch, 0, row_top_prob_scratch_bytes(2), s), "pair scratch");
+    struct Packet { int32_t cells, input[rows], out[4]; float prob[4]; };
+    Packet *h, *d;
+    check(cudaHostAlloc((void**)&h, sizeof(Packet), cudaHostAllocMapped), "pair packet");
+    check(cudaHostGetDevicePointer((void**)&d, h, 0), "pair alias");
+    check(cudaStreamSynchronize(s), "pair prep");
+    cudaGraph_t graph = nullptr;
+    cudaGraphExec_t exec = nullptr;
+    check(cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal), "pair capture");
+    mtp_pair_inputs(d->input, &d->cells, rows, heads, tok, step, pos, s);
+    for (int j = 0; j < 2; ++j) {
+        draft_top_prob_publish(logits+j*n, n, ids+j, table, scratch, tok, d->out+1+j, d->prob+1+j, s);
+        check(cudaMemcpyAsync(seen+j, tok, sizeof(int32_t), cudaMemcpyDeviceToDevice, s), "consume pair pick");
+    }
+    check(cudaStreamEndCapture(s, &graph), "pair capture end");
+    check(cudaGraphInstantiate(&exec, graph, 0), "pair executable");
+    for (int base : {0, 1, 31, 1024, 8191, 32767, 1048572}) {
+        std::vector<float> x(2*n);
+        const std::vector<int32_t> local{base % n, n-1-base % n};
+        for (int i = 0; i < 2*n; ++i) x[i] = float((i+base)%193)*0.0125f;
+        x[local[0]] = x[n+local[1]] = 8.f;
+        if (base == 31) x[n + 2] = NAN;
+        if (base == 1024) std::fill_n(x.begin(), n, -INFINITY);
+        up(logits, x); up(ids, local); up(ref_ids, local);
+        draft_top_prob(logits, 2, n, ref_ids, table, ref_probs, scratch, s);
+        h->cells = base;
+        for (int i = 0; i < rows; ++i) h->input[i] = base+i;
+        std::fill_n(h->out, 4, -1); std::fill_n(h->prob, 4, -1.f);
+        check(cudaGraphLaunch(exec, s), "pair launch");
+        check(cudaStreamSynchronize(s), "pair replay");
+        const auto ref = down(ref_ids, 2);
+        const auto ts = down(tok, rows);
+        const auto ps = down(pos, heads*(rows+1));
+        const auto ss = down(step, 4*(rows+1));
+        if (!std::equal(ts.begin()+1, ts.end(), h->input+1) || ref != down(seen, 2) ||
+            !std::equal(ref.begin(), ref.end(), h->out+1) || h->out[0] != -1 || h->out[3] != -1 ||
+            std::memcmp(h->prob+1, down(ref_probs, 2).data(), 2*sizeof(float)) ||
+            h->prob[0] != -1.f || h->prob[3] != -1.f) ++bad;
+        for (int i = 0; i <= rows; ++i) {
+            const int c = base+i;
+            const int32_t expected[] = {c, c+1, (c+1)/4, c+1};
+            if (!std::equal(expected, expected+4, ss.begin()+4*i)) ++bad;
+            for (int j = 0; j < heads; ++j) if (ps[i*heads+j] != c) ++bad;
+        }
+    }
+    // The first ID is outside the *local* subset yet inside the full
+    // vocabulary. It must not feed an invalid index to the next gather
+    // or accidentally count as a successfully published draft.
+    up(ids, std::vector<int32_t>{n, -1});
+    h->out[1] = h->out[2] = 7;
+    h->prob[1] = h->prob[2] = 1.f;
+    check(cudaGraphLaunch(exec, s), "pair invalid local IDs");
+    check(cudaStreamSynchronize(s), "pair invalid replay");
+    if (down(seen, 2) != std::vector<int32_t>{0, 0} || h->out[1] != -1 || h->out[2] != -1 ||
+        h->prob[1] != 0.f || h->prob[2] != 0.f) ++bad;
+    (void) cudaGraphExecDestroy(exec); (void) cudaGraphDestroy(graph);
+    (void) cudaFreeHost(h); (void) cudaFree(scratch); (void) cudaFree(table);
+    (void) cudaFree(logits); (void) cudaFree(ids); (void) cudaFree(ref_ids); (void) cudaFree(ref_probs);
+    (void) cudaFree(tok); (void) cudaFree(seen); (void) cudaFree(step); (void) cudaFree(pos);
+    std::printf("mtp pair replay: %s\n", bad ? "FAIL" : "PASS");
+    return bad;
+}
+#endif
 
 // A direct tail keeps R on device and only publishes the probability/token.
 // Check all legal slots plus both neighboring guards, including signed zero.
@@ -456,6 +551,9 @@ int main(int argc, char** argv) {
     bad += test_quantize_q8_0_scaled(rng, s);
     bad += test_mtp_catchup(rng, s);
     bad += test_mtp_publish(s);
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+    bad += test_mtp_pair(s);
+#endif
     bad += test_gate_q8(rng, s, require_gate);
     if (do_bench && bad == 0) bench_head_ops(s);
     (void) cudaStreamDestroy(s);

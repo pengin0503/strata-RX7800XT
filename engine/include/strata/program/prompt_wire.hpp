@@ -189,9 +189,20 @@ inline void adopt_prompt_ids(std::vector<int64_t>& current, std::vector<int64_t>
 // idsuffix1 on an ordered, single-writer pipe. @serial:base:total:csv
 // either installs a full text prompt (base=0), or appends to the exact
 // preceding prompt. Never a KV handle: generation still sees every ID.
-// Keep at most 2 MiB of token data, independent of context or KV capacity.
+// The original 2 MiB bound is the default. The server may advertise a
+// context-bounded mirror up to 4 MiB with idwirecap1, without changing frames.
 class PromptWire {
 public:
+    static constexpr size_t legacy_capacity = 524288;
+    static constexpr size_t maximum_capacity = 1048576;
+    static constexpr size_t capacity_for_context(int64_t context) noexcept {
+        if (context <= static_cast<int64_t>(legacy_capacity)) return legacy_capacity;
+        return context >= static_cast<int64_t>(maximum_capacity) ? maximum_capacity : static_cast<size_t>(context);
+    }
+
+    explicit PromptWire(size_t capacity = legacy_capacity)
+        : capacity_(std::clamp(capacity, legacy_capacity, maximum_capacity)) {}
+    size_t capacity() const noexcept { return capacity_; }
     enum class Result { ok, miss, bad };
     uint64_t serial() const { return serial_; }
     void clear() { previous_.clear(); }  // never reuse a serial on this pipe
@@ -218,7 +229,7 @@ public:
         };
         uint64_t next, base, total;
         if (!field(next) || !field(base) || !field(total) || next <= serial_ || base >= next ||
-            total == 0 || total > 524288) return bad();
+            total == 0 || total > capacity_) return bad();
         uint64_t keep = base ? previous_.size() : 0;
         if (branch && (!base || !field(keep) || !keep || keep > total)) return bad();
         const bool miss = base && (base != serial_ || previous_.empty());
@@ -246,7 +257,7 @@ public:
             // The validated prefix is already in previous_. Only narrow
             // the new IDs; cap geometric vector growth at the protocol limit.
             if (previous_.capacity() < total)
-                previous_.reserve(std::max<size_t>(total, std::min<size_t>(524288, previous_.capacity() * 2)));
+                previous_.reserve(std::max<size_t>(total, std::min(capacity_, previous_.capacity() * 2)));
             previous_.insert(previous_.end(), ids.begin() + previous_.size(), ids.end());
         } else {
             previous_.assign(ids.begin(), ids.end());
@@ -255,6 +266,7 @@ public:
     }
 
 private:
+    const size_t capacity_;
     uint64_t serial_ = 0;
     std::vector<int32_t> previous_;
 };

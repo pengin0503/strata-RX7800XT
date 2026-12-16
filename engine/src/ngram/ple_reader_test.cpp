@@ -720,10 +720,72 @@ void ple_files_are_told_from_model_shards(const std::string& dir) {
     std::printf("ple_gguf_table_only: %zu files checked\n", cases.size());
 }
 
+// Exact transfer semantics: two groups can share seven IDs without being interchangeable.
+// Cover both slot reuse and a transition back to dense storage with the SAME output slab.
+void q8_group_transfer(const std::string& dir) {
+    if (k::NG_N_EMBD != 2048 || (std::getenv("STRATA_PLE_CHECK") && std::atoi(std::getenv("STRATA_PLE_CHECK"))) ||
+        (std::getenv("STRATA_PLE_STREAM_GATHER") && std::strcmp(std::getenv("STRATA_PLE_STREAM_GATHER"), "1") == 0)) return;
+    const auto& fmt = k::ple_format_info(k::PleFormat::Q8_0);
+    const auto path = write_format_table(dir, fmt, 16384);
+    k::PleIoOptions io;
+    io.cache_rows = 512;
+    io.max_inflight = 8;
+    std::string err;
+    k::PleTable table;
+    if (!table.open(path, err, io)) { CHECK(false, "Q8 groups open: %s", err.c_str()); return; }
+    constexpr size_t T = 4096, G = 2 * T, B = 1088;
+    std::vector<float> dest(T * 2048 + 2, -1.0f);
+    std::vector<uint32_t> rows(T * 16);
+    size_t distinct = 123;
+    bool packed = true;
+    const auto requests = [&]() {
+        unsigned long long n = 0;
+        return std::sscanf(table.io_report().c_str(), "ple io: %llu rows", &n) == 1 ? n : ~0ull;
+    };
+    struct Case { unsigned groups, slots; };
+    // Exact threshold, one extra group, all unique, then all repeated in the same slab.
+    for (auto [groups, slots] : {Case{1024, 1024}, Case{7168, 7168}, Case{7169, 0}, Case{8192, 0}, Case{2, 2}}) {
+        for (size_t i = 0; i < G; ++i) {
+            uint32_t* r = rows.data() + i * 8;
+            for (unsigned j = 0; j < 7; ++j) r[j] = (i % 2) * 8 + j;
+            r[7] = i % groups ? groups + i % groups : UINT32_MAX;
+        }
+        const auto before = requests();
+        const uint64_t prior = table.bytes_read();
+        std::fill(dest.begin(), dest.end(), -1.0f);
+        CHECK(table.gather_batch(rows.data(), T, dest.data() + 1, err, &packed, nullptr, 0, false, &distinct) &&
+              packed && distinct == slots, "wrong Q8 groups: %zu expected %u: %s", distinct, slots, err.c_str());
+        if (g_fail) return;
+        const size_t fetched = slots ? slots : G;
+        CHECK(requests() - before == fetched * 8 && table.bytes_read() - prior == fetched * B, "Q8 groups reader accounting");
+        const auto* data = reinterpret_cast<const uint8_t*>(dest.data() + 1);
+        const size_t map = slots ? G * 4 : 0;
+        CHECK(dest.front() == -1.0f && dest[1 + (map + fetched * B) / 4] == -1.0f, "Q8 groups guard overwritten");
+        for (size_t i = 0; i < G && !g_fail; ++i) {
+            uint32_t slot = (uint32_t) i;
+            if (slots) std::memcpy(&slot, data + i * 4, 4);
+            if (slot >= fetched) { CHECK(false, "Q8 group overrun"); return; }
+            for (int j = 0; j < 8; ++j) {
+                uint8_t want[136]{};
+                if (rows[i * 8 + j] != UINT32_MAX) expected_row(rows[i * 8 + j], 136, want);
+                CHECK(!std::memcmp(data + map + slot * B + j * 136, want, 136), "Q8 group %zu head %d", i, j);
+            }
+        }
+    }
+    CHECK(table.issue(rows.data()), "Q8 groups pending issue");
+    CHECK(!table.gather_batch(rows.data(), T, dest.data(), err, &packed, nullptr, 0, false, &distinct) &&
+          !packed && !distinct, "Q8 groups stale descriptor on error");
+    CHECK(table.collect(dest.data(), err), "Q8 groups pending collect");
+    CHECK(table.gather_batch(rows.data(), T - 1, dest.data(), err, &packed, nullptr, 0, false, &distinct) &&
+          packed && !distinct, "Q8 groups short chunk");
+    if (!g_fail) std::printf("  Q8 groups: exact reader 65536 -> 8192 rows, H2D payload 8912896 -> 1146880 B; dense fallback and reuse OK\n");
+}
+
 void all_formats_round_trip(const std::string& dir) {
     ple_files_are_told_from_model_shards(dir);     // #6026: which --ple-gguf files stay out of the dense shard list
     bf16_widening_is_exact();                      // BF16's own claim: a shift, exact for every pattern
     bad_sizes_are_refused(dir);
+    q8_group_transfer(dir);
     prefetched_keys_are_reused(dir);
     table_is_consistent_under_concurrent_use(dir);
     CHECK(k::ple_format_count() > 0, "no formats");

@@ -1,5 +1,6 @@
 // Host-only contracts for the native generate/serve argument and environment parser.
 #include "../src/program/generate_env_config.hpp"
+#include "strata/program/decode_wall_receipt.hpp"
 
 #include <cstdio>
 #include <limits>
@@ -31,6 +32,17 @@ int main() {
     CHECK(!env_cfg::spec_cost_on());
     env("STRATA_SPEC_COST", "1");
     CHECK(env_cfg::spec_cost_on());
+
+    // Five emitted IDs, even if the final three-row window committed
+    // internal state past the output cap. Drain time is part of wall time.
+    const auto wall = native_decode_wall_receipt(30, 35, 3, 13250, 250);
+    CHECK(wall && wall->committed == 5 && wall->rounds == 3 &&
+          wall->wall_us == 13250 && wall->final_drain_us == 250);
+    CHECK(!native_decode_wall_receipt(30, 30, 0, 10, 0));
+    CHECK(!native_decode_wall_receipt(30, 29, 1, 10, 0));
+    CHECK(!native_decode_wall_receipt(0, 2, 3, 10, 0));
+    CHECK(!native_decode_wall_receipt(0, 2, 2, 10, 11));
+    CHECK(!native_decode_wall_receipt(0, 2, 2, 10, -1));
 
     using namespace generate_numeric;
     CHECK(number<int>(" +011 ") == 11);

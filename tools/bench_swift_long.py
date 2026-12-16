@@ -35,9 +35,9 @@ DEVICE_FILTERS = ("ROCR_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES", "CUDA_VISIBLE_D
 # Only contrasts that can run on both short and long prompts with common
 # inputs. Use bench_swift_q4lite.py alone for fixed-placement prefill arenas,
 # minimum-prompt dispatches, or branches that require a witnessed copy hit.
-STANDALONE_ARMS = bench.STREAMED_KV_ARMS | bench.PREFILL_LAYOUT_ARMS | {
-    "ple-copy", "ple-q8-transfer", "ple-q8-image", "lt-warm", "nibble-layer", "shelf-qsa-dense",
-    "pf-draft-rows", "qsa-pair-reload", "ple-compact-plan", "ple-flight-join", "ple-dense-read",
+STANDALONE_ARMS = bench.STREAMED_KV_ARMS | bench.PREFILL_LAYOUT_ARMS | bench.DRAFT_PREFILL_ARMS | bench.FIXED_T3_ARMS | {
+    "ple-copy", "ple-q8-transfer", "ple-q8-image", "ple-q8-groups", "lt-warm", "nibble-layer", "shelf-qsa-dense",
+    "qsa-pair-reload", "ple-compact-plan", "ple-flight-join", "ple-dense-read",
     "mtp-lookup-handoff", "h11p-iq3-wide", "gdn-register-l2",
 }
 ARMS = sorted(k for k, (flag, *_) in bench.ARMS.items() if flag and k not in STANDALONE_ARMS)
@@ -146,7 +146,8 @@ def trace_summary(runs, count, untraced):
     # Compare like-for-like aggregate metrics; trace writes occur outside
     # the round timer and cache state can also change between batches.
     comparison = {}
-    for metric in ("decode_ms", "process_seconds"):
+    metrics = ("decode_ms", "process_seconds") + (("decode_wall_us",) if "decode_wall_us" in untraced else ())
+    for metric in metrics:
         traced = paired(runs, lambda r: r[metric])
         plain = untraced[metric]
         comparison[metric] = {
@@ -303,14 +304,17 @@ def screen(cases, *, modes=False, long_new=8192):
         directions = set()
         if "inner_prefill_ms" in case["untraced"]:
             directions.add(inspect(f"{key}.inner_prefill_ms", case["untraced"]["inner_prefill_ms"]))
-        for metric in ("prefill_ms", "ttft_ms", "decode_ms", "process_seconds"):
+        metrics = ("prefill_ms", "ttft_ms", "decode_ms", "process_seconds")
+        if "decode_wall_us" in case["untraced"]:
+            metrics += ("decode_wall_us",)
+        for metric in metrics:
             label = f"{key}.{metric}"
             plain = inspect(label, case["untraced"][metric])
             if metric in ("prefill_ms", "ttft_ms"):
                 directions.add(plain)
             if plain > 0:
                 regressions.append(label)
-            if "trace" in case and metric in ("decode_ms", "process_seconds"):
+            if "trace" in case and metric in ("decode_ms", "decode_wall_us", "process_seconds"):
                 traced = case["trace"]["comparison"][metric]["traced"]
                 if inspect(f"{key}.trace.{metric}", traced) != plain:
                     trace_changed.append(label)
@@ -411,6 +415,8 @@ def run(a):
             case_result["trace"] = trace_summary(runs, case.max_new, case_result["untraced"])
         else:
             fields = ("prefill_ms", "prefill", "ttft_ms", "decode_ms", "decode", "process_seconds")
+            if getattr(a, "decode_wall_receipt", False):
+                fields += ("decode_wall_us", "committed_per_wall_second")
             if runtime["inner_prefill_reported"]:
                 fields += ("inner_prefill_ms", "inner_prefill_tok_s", "prefill_chunks")
             if modes:

@@ -569,6 +569,13 @@ bool MtpDrafter::record_rest(int step_row, MtpRowFlow flow, cudaStream_t cs, std
 #endif
         project_draft_head((int) N, (int) nv, T, cs);
         g_mp.stamp(14, cs);
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+        if (fixed_t3_ == strata::spec::FixedT3::ids) {
+            draft_mapped_argmax(head_logits_, T, (int) nv, dvocab_, arg_scratch_, out_ids_, cs);
+            g_mp.stamp(15, cs);
+            return true;
+        }
+#endif
         if (coupled_rec_) {
             // coupled draft sampling: the target's chain and Philox draw for the row that will verify this draft
             // (counter = this cell + 1, from its step record), penalties over the ring; T == 1 (full layer)
@@ -594,7 +601,13 @@ bool MtpDrafter::record_rest(int step_row, MtpRowFlow flow, cudaStream_t cs, std
                 sp.temperature = 0.0f;
                 sample_tokens(head_logits_, T, (int) nv, nullptr, 0, sp, out_ids_, cs);
             }
-            draft_top_prob(head_logits_, T, (int) nv, out_ids_, sub ? dvocab_ : nullptr, probs_, top_scratch_, cs);
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+            if (flow.pair_slot >= 0)
+                draft_top_prob_publish(head_logits_, (int) nv, out_ids_, dvocab_, top_scratch_, tok_,
+                                       m_out_ + flow.pair_slot, m_prob_ + flow.pair_slot, cs);
+            else
+#endif
+                draft_top_prob(head_logits_, T, (int) nv, out_ids_, sub ? dvocab_ : nullptr, probs_, top_scratch_, cs);
         }
         g_mp.stamp(15, cs);
     } catch (const std::exception& e) {

@@ -55,6 +55,7 @@
 #include "strata/kernels/cpu/pool.hpp"
 #include "strata/kernels/native_qsa_indexer.hpp"
 #include "strata/kernels/ngram.hpp"
+#include "strata/kernels/ple_q8_groups.hpp"
 #include "strata/kernels/ple.hpp"
 #include "strata/kernels/quantize_act.hpp"
 #include "strata/kernels/native_ple_postops.hpp"

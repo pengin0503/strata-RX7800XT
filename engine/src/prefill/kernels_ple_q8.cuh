@@ -4,12 +4,8 @@
 #pragma once
 
 template <bool Native, bool Low>
-__global__ void __launch_bounds__(256, 4)
-ple_q8_image_kernel(const uint8_t* __restrict__ raw, uint16_t* __restrict__ hi, uint16_t* __restrict__ lo,
-                    uint16_t* __restrict__ key, unsigned groups) {
-    const unsigned g = blockIdx.x * blockDim.x + threadIdx.x;
-    if (g >= groups) return;
-    const uint8_t* block = raw + (g >> 3) * 34u;
+__device__ __forceinline__ void ple_q8_image_store(const uint8_t* block, uint16_t* hi, uint16_t* lo,
+                                                   uint16_t* key, unsigned g) {
     const bool as_f16 = g_act_f16 != 0;
     const bool diagnostics = (Native || as_f16) && g_f16_range_on;
     const float scale = strata::kernels::f32_from_f16(uint16_t(block[0] | (block[1] << 8)));
@@ -41,4 +37,27 @@ ple_q8_image_kernel(const uint8_t* __restrict__ raw, uint16_t* __restrict__ hi, 
     __builtin_memcpy(__builtin_assume_aligned(hi + g * 4, 8), h, sizeof h);
     if constexpr (Low) __builtin_memcpy(__builtin_assume_aligned(lo + g * 4, 8), l, sizeof l);
     if constexpr (Native) __builtin_memcpy(__builtin_assume_aligned(key + g * 4, 8), k, sizeof k);
+}
+
+template <bool Native, bool Low>
+__global__ void __launch_bounds__(256, 4)
+ple_q8_image_kernel(const uint8_t* __restrict__ raw, uint16_t* __restrict__ hi, uint16_t* __restrict__ lo,
+                    uint16_t* __restrict__ key, unsigned groups) {
+    const unsigned g = blockIdx.x * blockDim.x + threadIdx.x;
+    if (g >= groups) return;
+    ple_q8_image_store<Native, Low>(raw + (g >> 3) * 34u, hi, lo, key, g);
+}
+
+template <bool Native, bool Low>
+__global__ void __launch_bounds__(256, 4)
+ple_q8_group_image_kernel(const uint8_t* __restrict__ map, const uint8_t* __restrict__ dict, unsigned distinct,
+                          uint16_t* __restrict__ hi, uint16_t* __restrict__ lo, uint16_t* __restrict__ key) {
+    namespace q = strata::kernels::ple_q8_groups;
+    static_assert(q::values == 256 * 4);
+    // All lanes in the CTA use the same slot; local stores are still dense and in prompt order.
+    unsigned slot;
+    __builtin_memcpy(&slot, __builtin_assume_aligned(map + blockIdx.x * 4, 4), 4);
+    if (slot >= distinct) __builtin_trap();  // invalid internal map, never read beyond the upload
+    const unsigned g = blockIdx.x * 256 + threadIdx.x;
+    ple_q8_image_store<Native, Low>(dict + slot * q::bytes + (threadIdx.x >> 3) * 34u, hi, lo, key, g);
 }

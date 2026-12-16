@@ -143,6 +143,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
 #else
     constexpr bool ple_q8_transfer = false, ple_q8_image = false;
 #endif
+    const bool ple_group_transfer = ple_q8_image && env_cfg::is_true_token(std::getenv("STRATA_PLE_Q8_GROUPS"));
     const bool ple_direct_q8 = (ple_probe || ple_q8_transfer) && ss.ple.table->mode() == strata::kernels::PleIo::Direct &&
                                std::strcmp(ss.ple.table->format(), "Q8_0") == 0;
     const int64_t warm_c = ple_on ? ple_warm_chunk() : 0;
@@ -151,6 +152,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         return std::min(C, n - c0);
     };
     bool ple_packed[2] = {};  // Each slot is published by its own future, exactly like m.ple_compact.
+    size_t ple_slot_groups[2] = {};  // Published by the same per-slot gather future as ple_packed.
     int64_t ple_keys_at[2] = {-1, -1};  // One gather owns both CPU-only key slots, not both upload slots.
     const bool ple_chunk_hints = ple_q8_transfer && ple_direct_q8 &&
         env_cfg::is_true_token(std::getenv("STRATA_PLE_COMPACT_PLAN")) &&
@@ -170,10 +172,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         ple_keys_at[buf] = c0;
     };
     auto ple_gather = [&m, &ss, &ple_keys, &ple_keys_at, &chunk_len_at, n, ple_chunk_hints, &ple_packed,
-                       pack = ple_q8_transfer && ple_direct_q8]
+                       &ple_slot_groups, ple_group_transfer, pack = ple_q8_transfer && ple_direct_q8]
                       (int64_t c0, int64_t T, int buf, std::string& e) -> bool {
         const bool accept_hint = ple_chunk_hints && ple_keys_at[buf] == c0;
         ple_packed[buf] = false;
+        ple_slot_groups[buf] = 0;
         ple_keys(c0, T, buf);
         if (ple_compact_on() && m.ple_pageable[buf].empty() && m.ple_raw_dev != nullptr &&
             ss.ple.table->gather_raw_iq4nl(m.ple_rows[buf].data(), (size_t) T, (uint8_t*) m.ple_emb_host[buf])) {
@@ -191,7 +194,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         }
         return ss.ple.table->gather_batch(m.ple_rows[buf].data(), (size_t) T, m.ple_emb_host[buf], e,
                                            request_q8 ? &ple_packed[buf] : nullptr, next_rows, (size_t)next_T,
-                                           accept_hint);
+                                           accept_hint, request_q8 && ple_group_transfer ? &ple_slot_groups[buf] : nullptr);
     };
     std::string ple_next_err;
     std::future<bool> ple_next;
@@ -373,7 +376,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 } ple_read_guard{cs, ple_used_side_generic};
                 PleImageStats images;
                 if (!run_ple_block(m, ss.ple.hist, ss.ple.w, ss.ple.scratch, T, ple_batch, ple_recompute, cs, pt, stats_.ms_ple, err,
-                                   ple_q8_chunk, ple_q8_image, ple_probe ? &images : nullptr))
+                                   ple_q8_chunk, ple_q8_image, ple_probe ? &images : nullptr, ple_chunk_groups))
                     return false;
                 // T4-4: m.ple_emb is read only by run_ple_block at layer 1; release it immediately on m.cs so the
                 // next chunk's async H2D upload on m.ple_copy overlaps with layers 1..LE-1 and next chunk's layer 0.
@@ -396,6 +399,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                          "expanded=%lld fused=%lld\n",
                                  (long long) c0, (long long) images.tokens, int(!ss.ple.w.key_bf16), int(m.f16_io),
                                  int(images.low), (long long) images.expanded, (long long) images.fused);
+                if (ple_probe && images.indexed)
+                    std::fprintf(stderr, "strata PLE groups: offset=%lld tokens=%lld distinct=%zu indexed=%lld\n",
+                                 (long long) c0, (long long) images.tokens, ple_chunk_groups, (long long) images.indexed);
             }
             if (kva_cap_layer && !kva_capture.write(l, m.R, T, p0, D, cs)) { err = kva_capture.err; return false; }
             if (kva_subst) {

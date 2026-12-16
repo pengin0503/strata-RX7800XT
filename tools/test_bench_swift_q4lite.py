@@ -32,6 +32,9 @@ class SwiftFiles(unittest.TestCase):
             ("pf-draft-rows", "STRATA_PF_DRAFT_ROWS",
              "strata prefill: STRATA_PF_DRAFT_ROWS=0 rows=8191 batches=128",
              "strata prefill: STRATA_PF_DRAFT_ROWS=1 rows=8191 batches=128"),
+            ("pf-draft-hc-view", "STRATA_PF_DRAFT_HC_VIEW",
+             "strata prefill: STRATA_PF_DRAFT_HC_VIEW=0 rows=8191 batches=128",
+             "strata prefill: STRATA_PF_DRAFT_HC_VIEW=1 rows=8191 batches=128"),
             ("mmvf-tile2", "STRATA_MMVF_TILE2", "", "strata mmvf tile2: 2048x256 T=1 gfx1101"),
             ("mmvf-index-kq", "STRATA_MMVF_INDEX_KQ", "", "strata mmvf index KQ: 2048x(128+512) T=3 gfx1101"),
             ("dense-t1-pair", "STRATA_FUSE_DENSE_T1",
@@ -213,6 +216,8 @@ class SwiftBench(SwiftFiles):
         self.assertEqual(bench.measured_candidate_dispatch("mmvf-tile2", "B", both, 95324), [1, 3])
         for arm, bad in (("mmvf-tile2", marker + "\n" + marker),
                          ("mmvf-tile2", marker.replace("T=1", "T=2")),
+                         ("pf-draft-hc-view", "strata prefill: STRATA_PF_DRAFT_ROWS=1 rows=64 batches=1"),
+                         ("pf-draft-hc-view", "strata prefill: STRATA_PF_DRAFT_HC_VIEW=1 rows=64 batches=2"),
                          ("pf-draft-rows", "strata prefill: STRATA_PF_DRAFT_ROWS=1 rows=0 batches=1"),
                          ("pf-draft-rows", "strata prefill: STRATA_PF_DRAFT_ROWS=1 rows=64 batches=2"),
                          ("fetch-rebase", "strata fetch rebase: configured")):
@@ -225,6 +230,9 @@ class SwiftBench(SwiftFiles):
         with self.assertRaisesRegex(ValueError, "draft row"):
             bench.candidate_pair("pf-draft-rows", dict(measured_candidate_dispatch=[[8192, 32]]),
                                  dict(measured_candidate_dispatch=[[8192, 31]]))
+        with self.assertRaisesRegex(ValueError, "draft row"):
+            bench.candidate_pair("pf-draft-hc-view", dict(measured_candidate_dispatch=[[8192, 32]]),
+                                 dict(measured_candidate_dispatch=[[8191, 32]]))
         rank = "qsa topk: gfx1101 wave-rank register<11> selected stride=10242"
         for fallback in ("qsa topk: gfx1101 compact register<11> selected stride=10242",
                          "qsa topk: gfx1101 wide mask replay decode stride=10242"):
@@ -240,6 +248,35 @@ class SwiftBench(SwiftFiles):
         for side in "AB":
             cmd = bench.command(args, side)
             self.assertEqual(cmd[cmd.index("--pcie-frac") + 1], "1")
+
+    def test_fixed_mtp_pair_requires_published_ids_and_equal_rounds(self):
+        arm = "mtp-round-chain"
+        a, b = bench.arm_env(arm)
+        self.assertEqual(a["STRATA_MTP_DIRECT_ROWS"], "1")
+        self.assertEqual(a["STRATA_MTP_ROUND_CHAIN"], "0")
+        self.assertEqual(b, a | {"STRATA_MTP_ROUND_CHAIN": "1"})
+        direct = "strata mtp: direct residual rows"
+        done = "strata mtp: fixed pair published drafts=2 graphs=1"
+        good = direct + "\n" + done
+        bench.measured_candidate_dispatch(arm, "A", direct, 95324)
+        self.assertTrue(bench.measured_candidate_dispatch(arm, "B", good, 95324))
+        for side, diag in (("A", good), ("A", ""), ("B", direct), ("B", done),
+                           ("B", good + "\n" + done), ("B", good.replace("graphs=1", "graphs=2")),
+                           ("B", good.replace("published", "captured"))):
+            with self.assertRaises(ValueError):
+                bench.measured_candidate_dispatch(arm, side, diag, 95324)
+        hist = dict(speculation={"rounds": 8}, accepted_per_round=[7, 1, 0], draft_sources={})
+        bench.candidate_pair(arm, hist, hist)
+        with self.assertRaises(ValueError):
+            bench.candidate_pair(arm, hist, dict(hist, accepted_per_round=[6, 2, 0]))
+        args, _ = self.setup_inplace(95324)
+        self.assertEqual(self.run_bench(*args, "--dry-run", "--arm", arm,
+                                        "--max-new", "8", "--session3-controls"), 0, self.stderr.getvalue())
+        for cmd in json.loads(self.stdout.getvalue())["commands"].values():
+            for flag, value in (("--lookup-max-t", "0"), ("--suffix-draft", "0"),
+                                ("--mtp-max-t", "3"), ("--spec", "3")):
+                self.assertEqual(cmd[cmd.index(flag) + 1], value)
+            self.assertNotIn("--mtp-q4", cmd)
 
     def test_r6_arms_need_the_real_route(self):
         baseline = "strata prefill: gfx1101 GDN register L2 active=0 T=8192 C=8192 HK=16 HV=32"
@@ -325,6 +362,40 @@ class SwiftBench(SwiftFiles):
                 self.assertEqual(cmd[cmd.index(flag) + 1], value)
             self.assertIn("--mtp-draft-vocab", cmd)
             self.assertNotIn("--mtp-q4", cmd)
+
+    def test_fixed_t3_modes_need_no_confidence_and_verified_dispatch(self):
+        args, _ = self.setup_inplace(95324)
+        for arm, key in (("mtp-id-only", "MTP_ID_ONLY"), ("mtp-tail-relay", "MTP_TAIL_RELAY")):
+            with self.subTest(arm=arm):
+                options = (*args, "--dry-run", "--arm", arm, "--max-new", "8", "--session3-controls")
+                self.assertNotEqual(self.run_bench(*options, "--decode-bin-tokens", "8"), 0)
+                self.stdout.seek(0)
+                self.stdout.truncate()
+                self.assertEqual(self.run_bench(*options), 0, self.stderr.getvalue())
+                plan = json.loads(self.stdout.getvalue())
+                self.assertEqual(plan["env"]["A"] | {"STRATA_" + key: "1"}, plan["env"]["B"])
+                for cmd in plan["commands"].values():
+                    for flag, value in (("--lookup-max-t", "0"), ("--suffix-draft", "0"),
+                                        ("--mtp-max-t", "3"), ("--spec", "3")):
+                        self.assertEqual(cmd[cmd.index(flag) + 1], value)
+                    self.assertNotIn("--mtp-q4", cmd)
+        ids = "strata mtp fixed T3: ids rows=95324 neural=10 probes=0 relays=0 accepted=0"
+        relay = "strata mtp fixed T3: relay rows=95324 neural=7 probes=4 relays=3 accepted=2"
+        totals = dict(rounds=6, drafts=10, accepted=6)
+        for arm, line in (("mtp-id-only", ids), ("mtp-tail-relay", relay)):
+            evidence = bench.fixed_t3_evidence(arm, "B", line, totals, timed=True)
+            self.assertEqual(evidence["neural"] + evidence["relays"], 10)
+            for invalid in ("", line + "\n" + line, line.replace("95324", "48000"),
+                            line.replace("accepted=", "accepted=9"), line + " configured",
+                            line.replace("neural=", "neural=9"), line.replace("probes=", "probes=9")):
+                with self.assertRaises(ValueError):
+                    bench.fixed_t3_evidence(arm, "B", invalid, totals, timed=True)
+            with self.assertRaises(ValueError):
+                bench.fixed_t3_evidence(arm, "A", line, totals, timed=True)
+        miss = ids.replace("ids", "relay")
+        bench.fixed_t3_evidence("mtp-tail-relay", "B", miss, totals, timed=False)
+        with self.assertRaises(ValueError):
+            bench.fixed_t3_evidence("mtp-tail-relay", "B", miss, totals, timed=True)
 
     def test_measured_inplace_assets_without_packed_experts(self):
         args, _ = self.setup_inplace()
@@ -1148,6 +1219,46 @@ print(f"strata PLE transfer: offset=0 tokens=4096 direct_q8=1 batch=1 side=1 pac
 """
         return stub
 
+    def test_ple_q8_groups_requires_smaller_transfer_and_fused_indexed_rows(self):
+        opts = ["--arm", "ple-q8-groups"]
+        self.assertIn(opts[-1], bench.ARMS)
+        p = self.paths
+        stub = self.ple_stub().replace('print(f"strata PLE transfer:', '''idx = int(os.environ["STRATA_PLE_Q8_GROUPS"])
+assert mode == 1 and os.environ["STRATA_PLE_Q8_IMAGE"] == "1"
+print(f"strata PLE transfer:''').replace("4096*(2176 if mode else 8192)", "1146880 if idx else 8912896") + """
+print("strata PLE image: offset=0 tokens=4096 native=1 f16=0 low=0 expanded=0 fused=3", file=sys.stderr)
+if idx:
+    print("strata PLE groups: offset=0 tokens=4096 distinct=1024 indexed=3", file=sys.stderr)
+"""
+        p["binary"].write_text(stub)
+        self.assertEqual(self.run_bench(*opts), 0, self.stderr.getvalue())
+        report = json.loads((p["out"] / "report.json").read_text())
+        for r in report["runs"] + report["quality_runs"]:
+            event = r["ple_transfer"][0]
+            self.assertEqual((event["bytes"], event["distinct"]), (8912896, 0) if r["side"] == "A" else (1146880, 1024))
+        for i, (old, new) in enumerate((("indexed=3", "indexed=2"), ("distinct=1024", "distinct=1025"),
+                                        ("1146880", "1114112"), ("if idx:", "if True:"),
+                                        ("if idx:", "if False:"), ("idx = int(", "idx = 0 if 'STRATA_LOGITS_DUMP' not in os.environ else int("),
+                                        ("2, 0, 1, 0", "2, -0.0 if os.environ['STRATA_PLE_Q8_GROUPS']=='1' else 0, 1, 0"))):
+            p["binary"].write_text(stub.replace(old, new))
+            self.assertNotEqual(self.run_bench(*opts, "--out", str(p["out"].parent / f"bad-groups-{i}")), 0)
+
+    def test_ple_groups_accepts_only_proven_indexed_chunks_alongside_dense_and_fp32(self):
+        events = (
+            "strata PLE transfer: offset=0 tokens=4096 direct_q8=1 batch=1 side=1 packed=1 bytes=7831552 early=1 host_wait_us=0\n"
+            "strata PLE image: offset=0 tokens=4096 native=0 f16=0 low=1 expanded=0 fused=4\n"
+            "strata PLE groups: offset=0 tokens=4096 distinct=7168 indexed=4\n"
+            "strata PLE transfer: offset=4096 tokens=4096 direct_q8=1 batch=1 side=1 packed=1 bytes=8912896 early=0 host_wait_us=4\n"
+            "strata PLE image: offset=4096 tokens=4096 native=0 f16=0 low=1 expanded=0 fused=4\n"
+            "strata PLE transfer: offset=8192 tokens=1 direct_q8=1 batch=1 side=1 packed=0 bytes=8192 early=1 host_wait_us=0\n")
+        chunks = bench.ple_transfer(events, "B", 8193, groups=True)
+        self.assertEqual([c["distinct"] for c in chunks], [7168, 0, 0])
+        for bad in (events.replace("distinct=7168", "distinct=7169").replace("7831552", "7832640"),
+                    events + events.splitlines()[2], events.replace("groups: offset=0", "groups: offset=4096"),
+                    events.replace("expanded=0 fused=4", "expanded=1 fused=3")):
+            with self.assertRaises(ValueError):
+                bench.ple_transfer(bad, "B", 8193, groups=True)
+
     def test_ple_q8_image_requires_packed_control_and_dispatch(self):
         opts = ["--arm", "ple-q8-image"]
         self.assertIn(opts[-1], bench.ARMS)
@@ -1253,9 +1364,11 @@ print(f"strata PLE image: offset=0 tokens=4096 native=1 f16=0 low=0 expanded={3*
             if "index_sha256" in doc:
                 doc["index_sha256"] = hashlib.sha256(index.read_bytes()).hexdigest()
             meta.write_text(json.dumps(doc))
-        for arm in bench.ARMS.keys() - {"mtp-direct-rows"}:
+        for arm in bench.ARMS.keys() - {"mtp-direct-rows", "mtp-round-chain"}:
             self.stdout.seek(0)
             self.stdout.truncate()
+            if arm in bench.FIXED_T3_ARMS:  # covered with native in-place Session 3 assets above
+                continue
             opts = ["--dry-run", "--arm", arm]
             if arm == "profile":
                 candidate = self.paths["profile"].with_name("swift.bin")
@@ -1271,8 +1384,8 @@ print(f"strata PLE image: offset=0 tokens=4096 native=1 f16=0 low=0 expanded={3*
                 opts.extend(["--nibble-layer", "4"])
             if arm == "mtp-q4-ordered":
                 opts.extend(["--max-new", "8"])
-            if arm in ("ple-copy", "ple-q8-transfer", "ple-q8-image", "ple-compact-plan",
-                       "ple-dense-read", "mtp-lookup-handoff", "qsa-pair-reload", "h11p-iq3-wide", "gdn-register-l2", "pf-draft-rows"):
+            if arm in ("ple-copy", "ple-q8-transfer", "ple-q8-image", "ple-q8-groups", "ple-compact-plan",
+                       "ple-dense-read", "mtp-lookup-handoff", "qsa-pair-reload", "h11p-iq3-wide", "gdn-register-l2", "pf-draft-rows", "pf-draft-hc-view"):
                 self.paths["tokens"].write_text("2 " * 16386)
             if arm in bench.STREAMED_KV_ARMS:
                 self.paths["tokens"].write_text("2 " * 16386)

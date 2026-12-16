@@ -24,6 +24,7 @@
 #include "strata/core/session.hpp"
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/sampler.hpp"
+#include "strata/spec/mtp_fixed_t3.hpp"
 
 #include <cuda_runtime.h>
 
@@ -139,6 +140,12 @@ public:
     /// budget is the actual producer max_steps; failure/entry resets both fields.
     /// With result supplied, n_drafts (if supplied too) is also reset on entry.
     struct DraftResult { int generated = 0; int budget = 0; };
+
+    /// Single-request native CLI only. Latch before capturing any round;
+    /// true means the caller consumes IDs only (no probability or q view).
+    bool enable_fixed_t3(const std::vector<int64_t>& prompt);
+    void observe_fixed_t3(int accepted);
+    void report_fixed_t3() const;
 
     /// One round: catch-up over T cells from `p` (rows = the window's final residuals, `tokens` = the window's
     /// argmaxes: row t pairs R_{p+t} with the token at p+t+1), then the draft chain from row `a` (the last
@@ -299,6 +306,10 @@ private:
     bool capture_round(int T, bool coupled, std::string& err);
     bool capture_step(int j, bool coupled, std::string& err);
     cudaGraphExec_t step_exec_[9] = {};
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+    bool capture_fixed_pair(int T, std::string& err);
+    cudaGraphExec_t pair_exec_[9] = {};   ///< [accepted rows], exactly two drafts on one stream
+#endif
     // coupled draft sampling: its own round/step graphs (the argmax ones stay as they were), the request's
     // parameters and the penalty ring (mapped staging + device copies), the split scratch, token id -> subset index
     bool setup_coupled(std::string& err);
@@ -393,6 +404,11 @@ private:
     uint8_t* dhead_ = nullptr;
     int32_t* dvocab_ = nullptr;
     int64_t n_dvocab_ = 0;
+    strata::spec::FixedT3 fixed_t3_ = strata::spec::FixedT3::off;
+    strata::spec::MtpTailRelay tail_relay_;
+    std::vector<bool> relay_vocab_;
+    int64_t fixed_steps_ = 0, relay_probes_ = 0, relay_hits_ = 0, relay_accepted_ = 0;
+    bool relay_pending_ = false;
     std::string rt_dir_;
     int64_t window_ = 0;        // attention over the last window_ cells (0 = every cell)
     int64_t cell_floor_ = 0;    // KVA: no draft cell below this one is read or built (set_cell_floor)

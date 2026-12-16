@@ -100,7 +100,63 @@ static void test_fetch_rebase() {
     }
 }
 
+// The pair graph covers an already-approved fixed chain of two. Reproduce
+// stage_step_pos independently, including the exact next cell at a page,
+// prompt or context boundary. No accepted prefix may pull in a rejected ID.
+static void test_mtp_pair() {
+    using strata::core::MtpRowFlow;
+    constexpr int cap = 1048576;
+    for (int t = 1; t <= 8; ++t) {
+        const MtpRowFlow flow{true, t};
+        for (int steps = 0; steps < 8; ++steps)
+        for (bool rule : {false, true})
+        for (bool direct : {false, true})
+        for (const float minp : {0.f, 0.1f}) {
+            const MtpRowFlow f{direct, t};
+            CHECK(f.pair_eligible("1", steps, minp, rule, cap - t - 1, cap)
+                  == (direct && !rule && minp == 0.f && steps == 2));
+        }
+        for (const char* flag : {"", "0", "1x", "2"})
+            CHECK(!flow.pair_eligible(flag, 2, 0, false, 0, cap));
+        CHECK(!flow.pair_eligible(nullptr, 2, 0, false, 0, cap));
+        CHECK(!flow.pair_eligible("1", 2, 0, false, -1, cap));
+        CHECK(!flow.pair_eligible("1", 2, 0, false, cap - t, cap));
+        CHECK(!flow.pair_eligible("1", 2, 0, false, INT32_MAX - t, INT64_MAX));
+        CHECK(!flow.pair_eligible("1", 2, 0, false, 0, t));
+        for (int heads : {1, 16, 24, 32, 64})
+        for (int p : {0, 3, 63, 8191, 32767, cap - t - 1, INT32_MAX - t - 1}) {
+            const strata::kernels::MtpPairLayout layout{t, heads};
+            std::vector<int32_t> tok(t+2, -1), step(4*(t+1)+2, -1), pos(heads*(t+1)+2, -1);
+            std::vector<int32_t> ids(t);
+            std::iota(ids.begin(), ids.end(), 100);
+            for (int lane = 31; lane >= 0; --lane)
+                layout.stage_lane(lane, p, ids.data(), tok.data()+1, step.data()+1, pos.data()+1);
+            CHECK(tok.front() == -1 && tok.back() == -1 && std::equal(ids.begin(), ids.end(), tok.begin()+1));
+            CHECK(step.front() == -1 && step.back() == -1 && pos.front() == -1 && pos.back() == -1);
+            for (int i = 0; i <= t; ++i) {
+                const int cell = p+i;
+                const int32_t want[] = {cell, cell+1, (cell+1)/4, cell+1};
+                CHECK(std::equal(want, want+4, step.begin()+1+4*i));
+                for (int h = 0; h < heads; ++h) CHECK(pos[1+i*heads+h] == cell);
+            }
+            for (int fail : {0, 1, 2}) {
+                int count = 0;
+                bool ok = flow.record_pair([&](MtpRowFlow f, int start, int tail) {
+                    const int j = count++;
+                    CHECK(f.direct && f.pair_slot == j);
+                    CHECK(f.rows == (j ? 1 : t) && f.front_row() == (j ? 0 : t-1));
+                    CHECK(start == (j ? t : 0) && tail == t-1+j);
+                    CHECK(step[1+tail*4] == p+t-1+j);
+                    return fail != j;
+                });
+                CHECK(ok == (fail == 2) && count == std::min(fail+1, 2));
+            }
+        }
+    }
+}
+
 int main() {
+    test_mtp_pair();
     test_fetch_rebase();
     using namespace strata::core;
     // A direct MTP round borrows the verifier rows and only uploads the

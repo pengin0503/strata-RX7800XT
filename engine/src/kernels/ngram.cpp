@@ -2,6 +2,7 @@
 //
 // See include/strata/kernels/ngram.hpp for the semantics, the rival readings, and the note on MADV_RANDOM.
 #include "strata/kernels/ngram.hpp"
+#include "strata/kernels/ple_q8_groups.hpp"
 #include "strata/artifact/gguf_reader.hpp"
 #include "strata/artifact/dequant.hpp"
 #include "strata/kernels/f16_bits.hpp"
@@ -30,6 +31,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <mutex>
+#include <new>
 #include <thread>
 #include <vector>
 #include <stdexcept>
@@ -855,6 +857,53 @@ bool PleTable::collect(float* out2560, std::string& err) {
 
 bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, std::string& err, bool* packed_q8,
                             const uint32_t* next_rows, size_t next_tokens, bool accept_hint) {
+    return gather_batch(rows, n_tokens, out, err, packed_q8, next_rows, next_tokens, accept_hint, nullptr);
+}
+
+namespace {
+// First occurrence wins. Hash collisions never authorize reuse: compare all eight
+// head IDs (including out-of-table IDs). No state survives a chunk, model or slot.
+// The map goes straight into the existing pinned slab. Dense fallback overwrites it.
+size_t plan_q8_groups(const uint32_t* rows, size_t tokens, uint8_t* map, std::vector<uint32_t>& ids) {
+    namespace q = ple_q8_groups;
+    if (NG_N_EMBD != 2048 || tokens < q::min_tokens || tokens > q::max_tokens) return 0;
+    static_assert(HEADS_PER_NGRAM == q::heads && PLE_N_HEADS == q::per_token * q::heads);
+    const size_t count = tokens * q::per_token;
+    size_t capacity = 1;
+    while (capacity < 2 * count) capacity *= 2;
+    try {
+        std::vector<uint32_t> slots(capacity, UINT32_MAX);
+        ids.reserve(count * q::heads);
+        for (size_t i = 0; i < count; ++i) {
+            const auto* key = rows + i * q::heads;
+            uint32_t hash = 2166136261u;
+            for (size_t h = 0; h < q::heads; ++h) hash = (hash ^ key[h]) * 16777619u;
+            hash ^= hash >> 16;
+            const uint32_t step = (hash >> 13) | 1u;
+            for (int probe = 0;; ++probe, hash += step) {
+                if (probe == 32) return 0;  // bound even a pathological key distribution
+                uint32_t& slot = slots[hash & (capacity - 1)];
+                if (slot == UINT32_MAX) {
+                    slot = (uint32_t) (ids.size() / q::heads);
+                    if (!q::valid(tokens, slot + 1)) return 0;
+                    ids.insert(ids.end(), key, key + q::heads);
+                } else if (std::memcmp(ids.data() + slot * q::heads, key, q::heads * sizeof(uint32_t))) {
+                    continue;
+                }
+                std::memcpy(map + i * sizeof slot, &slot, sizeof slot);
+                break;
+            }
+        }
+        return ids.size() / q::heads;
+    } catch (const std::bad_alloc&) {
+        return 0;  // no reader ticket yet; discard the incomplete plan
+    }
+}
+}  // namespace
+
+bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, std::string& err, bool* packed_q8,
+                            const uint32_t* next_rows, size_t next_tokens, bool accept_hint, size_t* q8_groups) {
+    if (q8_groups) *q8_groups = 0;
     if (packed_q8) *packed_q8 = false;
     if (n_tokens == 0) return true;
     if (rows == nullptr || out == nullptr) { err = "PleTable::gather_batch: null buffer"; return false; }
@@ -980,11 +1029,18 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
             raw = prompt_raw.data();
         }
         const bool with_hint = direct_q8 && next_rows && next_tokens <= ((1u << 20) / PLE_N_HEADS);
-        const auto ticket = impl_->reader.issue(rows, n, raw, with_hint ? next_rows : nullptr,
+        std::vector<uint32_t> ids;
+        const size_t groups = direct_q8 && q8_groups ? plan_q8_groups(rows, n_tokens, raw, ids) : 0;
+        const size_t requested = groups ? ids.size() : n;
+        if (groups) raw += ple_q8_groups::map_bytes(n_tokens);
+        else if (ids.capacity()) std::vector<uint32_t>().swap(ids);
+        const auto ticket = impl_->reader.issue(groups ? ids.data() : rows, requested, raw,
+                                                with_hint ? next_rows : nullptr,
                                                 with_hint ? next_tokens * PLE_N_HEADS : 0, direct_q8 && accept_hint);
         if (!impl_->reader.collect(ticket, err)) return false;
         if (direct_q8) {
-            impl_->bytes_read += (uint64_t) n * impl_->rb;
+            impl_->bytes_read += (uint64_t) requested * impl_->rb;
+            if (q8_groups) *q8_groups = groups;
             *packed_q8 = true;
             return true;
         }

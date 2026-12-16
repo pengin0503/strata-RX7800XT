@@ -170,6 +170,23 @@ int main() {
     CHECK(known_ids.size() == wire_count && known_ids.front() == 248319 && known_ids[4095] == 123456);
     CHECK(known_ids[4096] == 65432 && known_ids.back() == 65432);
     CHECK(known_ids.capacity() <= exact.capacity());
+    {
+        constexpr size_t cap = 1048576;
+        CHECK(PromptWire::capacity_for_context(262144) == 524288);
+        CHECK(PromptWire::capacity_for_context(917504) == 917504);
+        CHECK(PromptWire::capacity_for_context(INT64_MAX) == cap);
+        std::string frame = "@1:0:1048576:7";
+        frame.reserve(2 * cap + 32);
+        for (size_t i = 1; i < cap; ++i) frame += ",9";
+        PromptWire legacy, extended(cap);
+        CHECK(legacy.parse(frame.c_str(), ids, err) == Result::bad && ids.empty());
+        CHECK(extended.parse(frame.c_str(), ids, err) == Result::ok);
+        CHECK(ids.size() == cap && ids.front() == 7 && ids.back() == 9);
+        CHECK(extended.parse("^2:1:1048576:1048575:42", ids, err, true) == Result::ok);
+        CHECK(ids.size() == cap && ids.front() == 7 && ids[cap - 2] == 9 && ids.back() == 42);
+        CHECK(extended.parse("@3:2:1048577:2", ids, err) == Result::bad && ids.empty());
+        CHECK(extended.parse("@4:2:1048576:", ids, err) == Result::miss && ids.empty());
+    }
     PromptWire branches;
     CHECK(branches.parse("@1:0:4:1,2,3,4", ids, err) == Result::ok);
     CHECK(branches.parse("^2:1:4:2:5,6", ids, err, true) == Result::ok);

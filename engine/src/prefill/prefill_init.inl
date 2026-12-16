@@ -674,14 +674,18 @@ bool Prefill::draft_kv(core::MtpDrafter& mtp, const float* R_rows, const int32_t
     // Pooled FP16 alone does not consume the intermediate FP32 images.
 #if defined(STRATA_USE_HIP) && defined(__linux__)
     const char* rows_env = std::getenv("STRATA_PF_DRAFT_ROWS");
+    const char* hc_env = std::getenv("STRATA_PF_DRAFT_HC_VIEW");
+    const auto ab = [](const char* s) { return s && (s[0] == '0' || s[0] == '1') && !s[1]; };
     cudaDeviceProp props{};
-    const bool report_rows = rows_env && (rows_env[0] == '0' || rows_env[0] == '1') && !rows_env[1] && nemb && !q8 &&
-        !mtp.hnorm_per_stream() && Nn == 2048 && g.hc == 4 &&
+    const bool eligible = (ab(rows_env) || ab(hc_env)) && nemb && !q8 && Nn == 2048 && g.hc == 4 &&
         cached_device_properties(m.device, props) && props.warpSize == 32 &&
         strata::kernels::gfx_arch_is(props.gcnArchName, "gfx1101");
+    const bool report_rows = eligible && ab(rows_env) && !mtp.hnorm_per_stream();
     const bool paired_rows = report_rows && rows_env[0] == '1';
+    const bool report_hc = eligible && ab(hc_env);
+    const bool hc_view = report_hc && hc_env[0] == '1';
 #else
-    constexpr bool report_rows = false, paired_rows = false;
+    constexpr bool report_rows = false, paired_rows = false, report_hc = false, hc_view = false;
 #endif
     for (int64_t b0 = r0; b0 < n; b0 += B) {
         const int64_t nb = std::min(B, n - b0), c0 = cell0 + b0;
@@ -729,14 +733,28 @@ bool Prefill::draft_kv(core::MtpDrafter& mtp, const float* R_rows, const int32_t
             if (!q8) to_f16(hn, hn16, nb * HCN, m.cs);
         }
         proj(hn, hn16, w_fh, h2, nb * g.hc, Nn, Nn, 1);
-        strata::kernels::add_streams_broadcast(h2, e2, Rm, Nn, (int) g.hc, (int) nb, m.cs);
-        gr_norm_rs(Rm, w_hn, EPS, grs, xn16, nb, m.cs);
+        // Do not reuse e2/h2 until after both consumers. Keep the stock scratch
+        // reservations (Rm, mixed) to preserve batch scheduling and alignment.
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+        if (hc_view) {
+            draft_hc_norm(h2, e2, w_hn, EPS, grs, xn16, nb, m.cs);
+        } else
+#endif
+        {
+            strata::kernels::add_streams_broadcast(h2, e2, Rm, Nn, (int) g.hc, (int) nb, m.cs);
+            gr_norm_rs(Rm, w_hn, EPS, grs, xn16, nb, m.cs);
+        }
         m.gemm.bf16(xn16, w_dn, lo, nb, LR, HCN);
         gr_silu(lo, lo16, nb, m.cs);
         m.gemm.bf16(lo16, w_up, gated, nb, HCN, LR);
-        gr_mix_r(Rm, grs, w_hn, gated, mixed, nullptr, nb, m.cs, mixed_h);
-        proj(mixed, mixed_h, w_k, Kc, nb, KV, Nn, 0);
-        proj(mixed, mixed_h, w_v, Vc, nb, KV, Nn, 0);
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+        if (hc_view)
+            draft_hc_mix(h2, e2, grs, w_hn, gated, mixed_h, nb, m.cs);
+        else
+#endif
+            gr_mix_r(Rm, grs, w_hn, gated, mixed, nullptr, nb, m.cs, mixed_h);
+        proj(hc_view ? nullptr : mixed, mixed_h, w_k, Kc, nb, KV, Nn, 0);
+        proj(hc_view ? nullptr : mixed, mixed_h, w_v, Vc, nb, KV, Nn, 0);
         rms_rows(Kc, w_kn, nb * g.n_head_kv, g.head_dim, g.head_dim, EPS, m.cs);
         rope(Kc, nb, g.n_head_kv, g.head_dim, KV, c0, strata::kernels::rope_scaling(), m.cs);
         if (st.kv_rot) {
@@ -759,6 +777,9 @@ bool Prefill::draft_kv(core::MtpDrafter& mtp, const float* R_rows, const int32_t
     if (report_rows)
         std::fprintf(stderr, "strata prefill: STRATA_PF_DRAFT_ROWS=%d rows=%lld batches=%lld\n",
                      (int) paired_rows, (long long) (n - r0), (long long) (1 + (n - r0 - 1) / B));
+    if (report_hc)
+        std::fprintf(stderr, "strata prefill: STRATA_PF_DRAFT_HC_VIEW=%d rows=%lld batches=%lld\n",
+                     (int) hc_view, (long long) (n - r0), (long long) (1 + (n - r0 - 1) / B));
     if (timing)
         std::fprintf(stderr, "strata draft kv: %lld cells from %lld (first needed %lld), batch %lld: drafter idle %.1f ms, "
                      "the batches %.1f ms, all %.1f ms\n", (long long) n, (long long) cell0, (long long) (cell0 + r0),

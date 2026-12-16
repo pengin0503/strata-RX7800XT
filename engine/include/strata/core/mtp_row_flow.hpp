@@ -2,6 +2,7 @@
 
 #include "strata/kernels/elementwise.hpp"
 #include "strata/kernels/gfx_arch.hpp"
+#include "strata/kernels/mtp_pair_layout.hpp"
 
 namespace strata::core {
 
@@ -11,6 +12,20 @@ namespace strata::core {
 struct MtpRowFlow {
     bool direct;
     int rows;
+    int pair_slot = -1;  // only the two tails in the joined graph publish directly
+
+    bool pair_eligible(const char* flag, int steps, float min_p, bool rule, int64_t base, int64_t cap) const {
+        return direct && steps == 2 && min_p <= 0.f && !rule && flag && std::strcmp(flag, "1") == 0 &&
+               rows >= 1 && rows <= 8 && base >= 0 && base <= INT32_MAX - rows - 1 && base + rows < cap;
+    }
+
+    // Only the first leg consumes verifier rows. The next leg reads R_[0]
+    // after the first tail, and the continuation step lives at offset rows.
+    template<class Record>
+    bool record_pair(Record record) const {
+        return record(MtpRowFlow{true, rows, 0}, 0, rows - 1) &&
+               record(MtpRowFlow{true, 1, 1}, rows, rows);
+    }
 
     static bool eligible(const char* flag, const char* arch, int wave, bool native, bool shared, bool force, bool all) {
         return flag && std::strcmp(flag, "1") == 0 && strata::kernels::gfx_arch_is(arch, "gfx1101") &&

@@ -136,6 +136,7 @@
 #include "strata/program/adapt_decay.hpp"
 #include "strata/program/batch_read.hpp"
 #include "strata/program/prompt_wire.hpp"
+#include "strata/program/decode_wall_receipt.hpp"
 #include "strata/program/serve_commands.hpp"
 #include <string_view>
 #include "strata/program/logits_selection.hpp"
@@ -16168,13 +16169,16 @@ int main(int argc, char** argv) {
             }
         }
         g_gpu_pause_idle.idle(gpu_pause_now());   // AMD on Linux: the gap before the first request starts here (the start-up's own pauses are not a "between")
-        strata::program::PromptWire prompt_wire;
+        strata::program::PromptWire prompt_wire(strata::program::PromptWire::capacity_for_context(o.max_context));
         const char* wire_env = std::getenv("STRATA_PROMPT_SUFFIX");
         const bool suffix_enabled = o.batch <= 0 && wire_env && std::strcmp(wire_env, "1") == 0;
         const char* branch_env = std::getenv("STRATA_PROMPT_PREFIX");
         const bool prefix_enabled = suffix_enabled && branch_env && std::strcmp(branch_env, "1") == 0;
-        if (suffix_enabled) std::printf("READY %lld stop hold holdb idsuffix1%s\n", (long long) o.max_context,
-                                        prefix_enabled ? " idprefix2" : "");
+        if (suffix_enabled && prompt_wire.capacity() > strata::program::PromptWire::legacy_capacity)
+            std::printf("READY %lld stop hold holdb idsuffix1%s idwirecap1=%zu\n", (long long) o.max_context,
+                        prefix_enabled ? " idprefix2" : "", prompt_wire.capacity());
+        else if (suffix_enabled) std::printf("READY %lld stop hold holdb idsuffix1%s\n", (long long) o.max_context,
+                                             prefix_enabled ? " idprefix2" : "");
         else std::printf("READY %lld stop hold holdb\n", (long long) o.max_context);   // "stop": this engine honours STOP; "hold": GEN hold=N:ID; "holdb": the --batch slots end at the hold too (BDONE hold)
         std::fflush(stdout);
         std::string line;
@@ -24796,6 +24800,15 @@ int main(int argc, char** argv) {
             !gated_proposal && !mtp.coupled() && sp.greedy && !cli_phase.enabled && follow.empty() && o.spec_corrupt <= 0 &&
             !spec_cost && mtp_cum_thresh <= 0.0 && o.spec_min_p <= 0.0 && t_cycle.empty();
         strata::spec::MtpLookupHandoff mtp_lookup;
+        // Only this CLI's single native greedy request has a lifetime-wide
+        // no-confidence contract. Trace probabilities must stay real.
+        const bool fixed_t3 = native_pack && use_mtp && !multi_gpu && !spec_uses_df2 && !chain_wide &&
+            !gated_proposal && !mtp.coupled() && sp.greedy && !cli_phase.enabled &&
+            o.spec == 3 && S_mtp == 3 && o.batch == 0 && o.pipeline_windows < 2 &&
+            o.suffix_draft == 0 && o.lookup_chain == 0 && o.spec_corrupt == 0 &&
+            !spec_cost && mtp_cum_thresh == 0.0 && o.spec_min_p == 0.0 && o.draft_conf <= 0.0 &&
+            follow.empty() && t_cycle.empty() && !env_is_set("STRATA_SPEC_TRACE") &&
+            mtp.enable_fixed_t3(o.tokens);
         const bool cli_chain_fixed = env_is_set("STRATA_LOOKUP_CHAIN_FIXED");
         const char* const cli_dump_first_logits = std::getenv("STRATA_DUMP_FIRST_LOGITS");
         // the next round's drafts after a commit: the MTP chain, or the DFlash2 block from the committed rows' taps
@@ -24840,7 +24853,7 @@ int main(int argc, char** argv) {
                 return true;
             }
 #endif
-            return mtp.draft_long(T_, outv.data(), p, a_, drafts.data(), err, dprob.data(), (float) o.spec_min_p,
+            return mtp.draft_long(T_, outv.data(), p, a_, drafts.data(), err, fixed_t3 ? nullptr : dprob.data(), (float) o.spec_min_p,
                                   nullptr, (gated_proposal || chain_wide) ? &generation : nullptr);
         };
         int win_cap = o.spec;   // the widest window the VRAM allows (lowered on an out-of-memory capture, see below)
@@ -24860,6 +24873,10 @@ int main(int argc, char** argv) {
         auto drain = [] { return cudaDeviceSynchronize() == cudaSuccess; };
 #endif
         const auto gdn_log_start = ver.recorded_gdn_commits();
+        const char* wall_env = native_pack ? std::getenv("STRATA_DECODE_WALL_RECEIPT") : nullptr;
+        const bool record_decode_wall = wall_env && std::strcmp(wall_env, "1") == 0;
+        const int64_t emitted_before = static_cast<int64_t>(produced.size());
+        const auto wall_start = record_decode_wall ? Clock::now() : Clock::time_point{};
         while ((int64_t) produced.size() < max_new) {
 #if defined(STRATA_USE_HIP) && defined(__linux__)
             if (phase_id && !phases.begin(produced.size(), drain)) {
@@ -25072,6 +25089,7 @@ int main(int argc, char** argv) {
                     return o.stop_eos && std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) t) != o.eos_ids.end();
                 }) - 1;
             }
+            if (fixed_t3) mtp.observe_fixed_t3(a);
             if (mtp_lookup_on) mtp_lookup.observe(from_sfx, a + 1);
             const bool initial_round = first_window;   // a single-row window: no proposal to learn from
             if (first_window) {
@@ -25179,15 +25197,31 @@ int main(int argc, char** argv) {
                              (long long) produced.size(), (long long) rounds);
         }
         // A short tail/EOS can leave a lagged transfer with no next window.
+        const auto drain_start = record_decode_wall ? Clock::now() : Clock::time_point{};
         if (!apply_pending(true)) return 1;
         // the last commit (set_commit_async) before anything reads the session again
         if (!ver.wait_commit(err)) {
             std::fprintf(stderr, "strata generate: %s\n", err.c_str());
             return 1;
         }
+        if (record_decode_wall) {
+            // Time the existing waits, without adding any GPU synchronization.
+            const auto end = Clock::now();
+            const auto us = [](auto duration) {
+                return std::chrono::duration_cast<std::chrono::microseconds>(duration).count();
+            };
+            if (const auto wall = strata::program::native_decode_wall_receipt(
+                    emitted_before, static_cast<int64_t>(produced.size()), rounds,
+                    us(end - wall_start), us(end - drain_start))) {
+                std::printf("native decode wall: committed=%lld rounds=%lld wall_us=%lld final_drain_us=%lld\n",
+                            (long long) wall->committed, (long long) wall->rounds,
+                            (long long) wall->wall_us, (long long) wall->final_drain_us);
+            }
+        }
         if (const auto logged = ver.recorded_gdn_commits() - gdn_log_start; logged > 0)
             std::fprintf(stderr, "strata GDN: recorded-factor multi-row decode commits=%llu\n", (unsigned long long) logged);
         report_wide_lookup_chain(wide_chain_use);
+        if (fixed_t3) mtp.report_fixed_t3();
         if (mtp_lookup_on)
             std::fprintf(stderr, "strata MTP lookup: %lld neural rounds bypassed (generate)\n", (long long) mtp_lookup.bypasses());
         hashes.close();
@@ -25222,9 +25256,15 @@ int main(int argc, char** argv) {
             {   // STRATA_VERIFY_PROFILE / STRATA_ROUTE_STATS: the same split per window width (bench only)
                 const std::string pt = ver.profile_by_t_report();
                 if (!pt.empty()) std::printf("GPU stages per window width (ms):\n%s", pt.c_str());
-                const std::string rs = ver.route_stats_report();
-                if (!rs.empty()) std::printf("routed experts per window width:\n%s", rs.c_str());
             }
+        }
+        // Export natural window widths without forcing STRATA_SPEC_T_CYCLE
+        // (which would change the draft policy). This readback is diagnostic
+        // only, after the existing final drain, never inside the decode loop.
+        const char* route_mode = std::getenv("STRATA_ROUTE_STATS");
+        if (!t_cycle.empty() || (route_mode && std::strcmp(route_mode, "1:layers") == 0)) {
+            const std::string rs = ver.route_stats_report();
+            if (!rs.empty()) std::printf("routed experts per window width:\n%s", rs.c_str());
         }
         std::printf("%-24s", "accepted per round");
         for (size_t i = 0; i < accepted_hist.size(); ++i) std::printf(" %zu:%lld", i, (long long) accepted_hist[i]);

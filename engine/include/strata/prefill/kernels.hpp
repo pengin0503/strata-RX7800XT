@@ -8,6 +8,7 @@
 #include "strata/kernels/kv_stream.hpp"
 #include "strata/kernels/rope_scaling.hpp"
 
+#include <cstddef>
 #include <cstdint>
 
 namespace strata::prefill {
@@ -23,6 +24,13 @@ void gr_norm_rs(const float* R, const float* w_norm, float eps, float* rs, uint1
 /// gr_mix with xn recomputed from R, rs and w_norm exactly as gr_norm computes it (the same bits).
 void gr_mix_r(const float* R, const float* rs, const float* w_norm, const float* gated, float* mixed, uint16_t* mixed16,
               int64_t T, void* stream, uint16_t* mixed_h = nullptr, uint16_t* mixed16_lo = nullptr);
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+/// E-9 FP16 projections: virtual residual h[t,c,d] + e[t,d]; both inputs remain live until mix.
+void draft_hc_norm(const float* h, const float* e, const float* w, float eps,
+                   float* rs, uint16_t* xn16, int64_t T, void* stream);
+void draft_hc_mix(const float* h, const float* e, const float* rs, const float* w,
+                  const float* gated, uint16_t* mixed_h, int64_t T, void* stream);
+#endif
 /// F-2: gr_write, then gr_norm_rs of the next half (its norm weights) over the rows just written - the same bits as
 /// the two calls, without reading R back.
 /// S23 (opt-in STRATA_HC_UPMIX=1): the up projection (lo16 x w_up^T, BF16, FP32 accumulate) with gr_mix_r as its
@@ -196,6 +204,10 @@ bool kv_append_paged_dma(const float* K, const float* V, int64_t T, int64_t pos0
 /// saturated FP16 native key in one enqueue. Outputs must be disjoint, 8-byte aligned and separate
 /// from raw. No synchronization. Failure is terminal for the subbatch, not a request to re-enqueue.
 bool enqueue_ple_q8_image(const uint8_t* raw, uint16_t* hi, uint16_t* lo, uint16_t* key, int64_t n, void* stream);
+/// Indexed Swift Q8_0 images. Pass the entire immutable packed chunk, its token count,
+/// distinct group count and subbatch start (in tokens); n still counts output elements.
+bool enqueue_ple_q8_group_image(const uint8_t* slab, size_t tokens, size_t distinct, size_t start,
+                                uint16_t* hi, uint16_t* lo, uint16_t* key, int64_t n, void* stream);
 #endif
 
 /// fp32 -> fp16 bits and fp32 -> bf16, n elements (the two activation images of the prompt GEMMs).

@@ -2,6 +2,7 @@
 #include "strata/core/expert_cache.hpp"
 #include "strata/core/serve_stop_bound.hpp"
 #include "strata/spec/window_rule.hpp"
+#include "strata/spec/mtp_fixed_t3.hpp"
 #include "strata/spec/mtp_lookup_handoff.hpp"
 #include "strata/spec/wide_lookup_chain.hpp"
 #include "strata/core/mtp_distill.hpp"
@@ -86,6 +87,79 @@ bool distill_checks(const std::string& path) {
     }
     return true;
 }
+bool fixed_t3_checks() {
+    using namespace strata::spec;
+    auto selected = [](const char* id, const char* relay, const char* graph = nullptr,
+                       bool eligible = true, int width = 3, int vocab = 95324) {
+        return fixed_t3_mode(id, relay, graph, eligible, width, vocab);
+    };
+    CHECK(selected(nullptr, nullptr) == FixedT3::off);
+    CHECK(selected("1", nullptr) == FixedT3::ids);
+    CHECK(selected("0", "1") == FixedT3::relay);
+    CHECK(selected("1", "1") == FixedT3::off);
+    CHECK(selected("10", nullptr) == FixedT3::off);
+    CHECK(selected("1", "0", "1") == FixedT3::off);
+    CHECK(selected(nullptr, "1", nullptr, false) == FixedT3::off);
+    CHECK(selected(nullptr, "1", nullptr, true, 2) == FixedT3::off);
+    CHECK(selected("1", nullptr, nullptr, true, 3, 48000) == FixedT3::off);
+
+    MtpTailRelay h;
+    CHECK(!h.offer());
+    // Single short matches don't qualify, identical repeats do. The
+    // second ID is conditional on a real, agreeing neural first ID.
+    h.start();
+    for (int id : {1,2,3,4,5,1,2,3}) h.append(id);
+    CHECK(!h.offer());
+    for (int id : {4,5,1,2,3}) h.append(id);
+    auto o = h.offer();
+    CHECK(o && o.tail_for(4) == 5 && o.tail_for(0) == -1 && o.tail_for(-1) == -1);
+    for (int id : {4,6,1,2,3}) h.append(id);
+    CHECK(!h.offer());  // conflicting evidence revoked the short match
+    h.start();
+    for (int id : {1,2,3,4,5,6,7,8,0,1,2,3,4,5,6,7}) h.append(id);
+    CHECK(h.offer().tail_for(8) == 0);
+    h.verdict(0);   // first draft rejected: tail not evaluated
+    CHECK(h.offer().tail_for(8) == 0);
+    h.verdict(1);   // first accepted, second rejected: cool down
+    CHECK(!h.offer());
+    for (int i = 0; i < 16; ++i)
+        for (int id : {8,0,1,2,3,4,5,6,7}) h.append(id);
+    CHECK(h.offer().tail_for(8) == 0);
+    h.start();
+    CHECK(!h.offer());  // never leak previous prompt state
+
+    // Fixed-width target. Inject both first/second mismatches, EOS and
+    // output limits. Only target-covered emissions may enter history.
+    for (int first_ok = 0; first_ok <= 1; ++first_ok)
+        for (int tail_ok = 0; tail_ok <= 1; ++tail_ok)
+            for (int eos = 0; eos <= 12; ++eos)
+                for (int cap = 1; cap <= 12; ++cap) {
+                    h.start();
+                    for (int id : {1,2,3,4,5,6,7,8,9,1,2,3,4,5,6,7}) h.append(id);
+                    const int target[] = {first_ok ? 8 : 99, tail_ok ? 9 : 88, 10,11,12,13,14,15,16,17,18,19,20,21};
+                    int written = 0;
+                    while (written < cap && (!eos || written < eos)) {
+                        const int neural = written == 0 ? 8 : target[written];
+                        const int shortcut = h.offer().tail_for(neural);
+                        CHECK(written != 0 || shortcut == 9);
+                        const int second = shortcut >= 0 ? shortcut : target[written + 1];
+                        int kept = 1 + (neural == target[written] ? 1 + (second == target[written + 1]) : 0);
+                        if (shortcut >= 0) h.verdict(kept - 1);
+                        kept = serve_stop_bound(kept, cap - written, target + written, [&](int32_t id) {
+                            return eos && id == target[eos - 1];
+                        });
+                        for (int j = 0; j < kept; ++j) {
+                            const int emitted = (j == 0 && kept > 1) ? neural : (j == 1 && kept > 2) ? second : target[written];
+                            CHECK(emitted == target[written]);
+                            h.append(emitted);
+                            ++written;
+                        }
+                    }
+                    CHECK(written == (eos ? std::min(cap, eos) : cap));
+                }
+    return true;
+}
+
 bool window_checks() {
     using strata::spec::verify_room;
     // Native GEN: 32K + 8K at the eight-row admission margin. Six valid
@@ -317,7 +391,7 @@ int main() {
         ("strata-native-core-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     if (!fs::create_directory(dir)) return 1;
     const auto path = (dir / "test.bin").string();
-    const bool ok = profile_checks(path) && distill_checks(path) && score_checks() && window_checks() && q4_sampling_checks() && mtp_lookup_handoff_checks() &&
+    const bool ok = profile_checks(path) && distill_checks(path) && score_checks() && fixed_t3_checks() && window_checks() && q4_sampling_checks() && mtp_lookup_handoff_checks() &&
                     mtp_lookup_replay_checks() && wide_lookup_chain_checks();
     fs::remove_all(dir);
     return ok ? 0 : 1;

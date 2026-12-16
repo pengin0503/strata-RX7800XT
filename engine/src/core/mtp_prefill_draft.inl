@@ -107,11 +107,35 @@ bool MtpDrafter::capture_prefill_dev(int T, std::string& err) {
 
 void MtpDrafter::publish_draft(int j, MtpRowFlow flow) {
     using namespace strata::kernels;
+    const float* confidence = fixed_t3_ == strata::spec::FixedT3::ids ? nullptr : probs_;
     if (flow.direct)
-        mtp_publish_single(out_ids_, tok_, m_out_, j, cs_, probs_, m_prob_);
+        mtp_publish_single(out_ids_, tok_, m_out_, j, cs_, confidence, m_prob_);
     else
-        mtp_select(R_, g_->hc * g_->n_embd, out_ids_, row_ + 1, Rin_, tok_, m_out_, j, cs_, probs_, m_prob_);
+        mtp_select(R_, g_->hc * g_->n_embd, out_ids_, row_ + 1, Rin_, tok_, m_out_, j, cs_, confidence, m_prob_);
 }
+
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+// Only after the policy and the context independently admit both drafts.
+// Keep both front shapes and both attention windows. The second front now
+// reads the first tail's R_[0] and tok_[0] without another host launch.
+bool MtpDrafter::capture_fixed_pair(int T, std::string& err) {
+    if (T < 1 || T > max_t_ || T >= 9 || !direct_rows_ || !window_R_) {
+        err = "mtp: invalid fixed pair";
+        return false;
+    }
+    if (pair_exec_[T]) return true;
+    if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
+        err = "mtp: fixed pair begin capture";
+        return false;
+    }
+    strata::kernels::mtp_pair_inputs(m_tok_, m_step_, T, (int) g_->n_head, tok_, step_, pos_, cs_);
+    const bool ok = MtpRowFlow{true, T}.record_pair([&](MtpRowFlow flow, int start, int tail) {
+        return record_front(flow.rows, start, flow.pair_slot == 0 ? window_R_ : R_, cs_, err) &&
+               record_rest(tail, flow, cs_, err);
+    });
+    return finish_capture(cs_, ok, pair_exec_[T], "fixed pair", err);
+}
+#endif
 
 bool MtpDrafter::capture_round(int T, bool coupled, std::string& err) {
     if (T < 1 || T > max_t_ || T >= 9) { err = "mtp: round T out of range"; return false; }
@@ -374,6 +398,57 @@ struct DraftTiming {
 DraftTiming g_dt;
 }  // namespace
 
+bool MtpDrafter::enable_fixed_t3(const std::vector<int64_t>& prompt) {
+#if defined(STRATA_USE_HIP) && defined(__linux__) && !defined(STRATA_HIP_GFX906)
+    using namespace strata::spec;
+    const auto mode = fixed_t3_mode(std::getenv("STRATA_MTP_ID_ONLY"), std::getenv("STRATA_MTP_TAIL_RELAY"),
+                                    std::getenv("STRATA_MTP_ROUND_CHAIN"), !rounds, max_t_, n_dvocab_);
+    if (mode == FixedT3::off || !g_ || g_->n_embd != 2048 || !native_experts_ || !owns_draft_head_ ||
+        !dhead_ || !dvocab_ || q4_head_ || dhead_q4_packed_ || force_on_ || chain_rule_ || coupled_active_ ||
+        mtp_catchup_all() || mtp_adaptive_spec_enabled() || mtp_distill::capture_path() || top2_env() ||
+        env_flag_1("STRATA_QWEN4_DRAFT_HEAD2") || max_drafts_ < 2) return false;
+    for (auto exec : round_exec_) if (exec) return false;
+    for (auto exec : step_exec_) if (exec) return false;
+    const OnDevice on_device(device_);
+    cudaDeviceProp prop{};
+    if (cudaGetDeviceProperties(&prop, device_) != cudaSuccess || prop.warpSize != 32 ||
+        !strata::kernels::gfx_arch_is(prop.gcnArchName, "gfx1101") || !strata::kernels::argmax_rows_wanted()) return false;
+    if (mode == FixedT3::relay) {
+        // No change of vocabulary: even the history-derived tail must be
+        // an ID in the loaded subset. Only the host index consumes RAM.
+        if (n_vocab_ <= 0 || (int64_t) dvocab_host_.size() != n_dvocab_) return false;
+        relay_vocab_.assign((size_t) n_vocab_, false);
+        for (int32_t id : dvocab_host_) relay_vocab_[(size_t) id] = true;
+        tail_relay_.start();
+        for (int64_t id : prompt) {
+            if (id < 0 || id >= n_vocab_) return false;
+            tail_relay_.append((int32_t) id);
+        }
+    }
+    fixed_t3_ = mode;
+    return true;
+#else
+    (void) prompt;
+    return false;
+#endif
+}
+
+void MtpDrafter::observe_fixed_t3(int accepted) {
+    if (!relay_pending_) return;
+    tail_relay_.verdict(accepted);
+    if (accepted == 2) ++relay_accepted_;
+    relay_pending_ = false;
+}
+
+void MtpDrafter::report_fixed_t3() const {
+    using namespace strata::spec;
+    if (fixed_t3_ != FixedT3::off)
+        std::fprintf(stderr, "strata mtp fixed T3: %s rows=%lld neural=%lld probes=%lld relays=%lld accepted=%lld\n",
+                     fixed_t3_ == FixedT3::ids ? "ids" : "relay", (long long) n_dvocab_,
+                     (long long) fixed_steps_, (long long) relay_probes_, (long long) relay_hits_,
+                     (long long) relay_accepted_);
+}
+
 bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* drafts, std::string& err,
                        float* probs, float min_p, int* n_drafts, DraftResult* result) {
     if (result) { *result = {}; if (n_drafts) *n_drafts = 0; }
@@ -386,28 +461,51 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
     // rows is not caught up - no later read reaches a cell past the one being drafted and the next round writes it first
     if (!mtp_catchup_all()) T = a + 1;
     const bool cp = coupled_active_;   // coupled draft sampling for this request: its own graphs
+    if (fixed_t3_ != strata::spec::FixedT3::off &&
+        (cp || probs || result || n_drafts || min_p != 0 || chain_rule_ || force_on_ || a != T - 1)) {
+        err = "mtp: fixed T3 cannot supply a probability, forced or adaptive chain";
+        return false;
+    }
     if (direct_rows_ && !cp && a != T - 1) {
         err = "mtp: catch-up mode changed after direct row graph selection";
         return false;
     }
-    if (!capture_round(T, cp, err)) return false;
     // Draft j writes its K/V at cell p + a + j, and the K/V ends at max_cells (its page table has no page past it):
     // near the context's end the round drafts only the cells that exist
     int max_steps = (int) std::max<int64_t>(0, std::min<int64_t>(std::min(max_t_ - 1, max_drafts_), st_.max_cells - (p + a)));
     const bool distill_cap = mtp_distill::capture_path() != nullptr;
     if (!distill_cap) max_steps = mtp_adaptive_spec_cap(this, p, a, max_steps);
-    for (int j = 1; j < max_steps; ++j)
-        if (!capture_step(j, cp, err)) return false;
+    bool joined_pair = false;
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+    const MtpRowFlow route{direct_rows_ && !cp, T};
+    joined_pair = route.pair_eligible(std::getenv("STRATA_MTP_ROUND_CHAIN"), max_steps, min_p,
+                                      !!chain_rule_, p, st_.max_cells) &&
+                  probs && !distill_cap && !force_on_ && !mtp_catchup_all() && !mtp_hip_graph_disabled() &&
+                  dhead_ && dvocab_ && !dhead_q4_packed_ && !top2_env() &&
+                  !env_flag_1("STRATA_QWEN4_DRAFT_HEAD2") && !env_flag_1("STRATA_MTP_PROFILE") &&
+                  !env_flag_1("STRATA_DRAFT_TIMING") && !env_flag_1("STRATA_MTP_ID_ONLY") &&
+                  !env_flag_1("STRATA_MTP_TAIL_RELAY") && strata::kernels::multi_block_head_ops();
+    if (joined_pair) {
+        if (!capture_fixed_pair(T, err)) return false;
+    } else
+#endif
+    {
+        if (!capture_round(T, cp, err)) return false;
+        for (int j = 1; j < max_steps; ++j)
+            if (!capture_step(j, cp, err)) return false;
+    }
     if (!mtp_tail_wait(this, &err)) return false;
     const Clock::time_point t0 = Clock::now();
     const int64_t NH = g_->n_head;
-    for (int t = 0; t < T; ++t) {
-        h_tok_[t] = tokens[t];
-        stage_step_pos(h_step_, h_pos_, NH, t, p + t);
+    std::copy_n(tokens, T, h_tok_);
+    if (joined_pair) {
+        h_step_[0] = (int32_t) p;
+    } else {
+        for (int t = 0; t < T; ++t) stage_step_pos(h_step_, h_pos_, NH, t, p + t);
+        stage_step_pos(h_step_, h_pos_, NH, 2 * max_t_ - 1, coupled_draft_cell(p, a, 0));   // p + a: draft 0's cell
+        for (int j = 1; j < max_steps; ++j)
+            stage_step_pos(h_step_, h_pos_, NH, max_t_ + j - 1, coupled_draft_cell(p, a, j));
     }
-    stage_step_pos(h_step_, h_pos_, NH, 2 * max_t_ - 1, coupled_draft_cell(p, a, 0));   // p + a: draft 0's cell
-    for (int j = 1; j < max_steps; ++j)
-        stage_step_pos(h_step_, h_pos_, NH, max_t_ + j - 1, coupled_draft_cell(p, a, j));
     for (int j = 0; j < max_steps; ++j) ((volatile int32_t*) h_out_)[j] = -1;
     h_row_[0] = a;
     h_row_[1] = 0;
@@ -453,13 +551,18 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
             ScopedMtpEager se;
             return capture_round(T, cp, err);
         }
-        if (cudaGraphLaunch(cp ? round_exec_c_[T] : round_exec_[T], cs_) != cudaSuccess) {
+        cudaGraphExec_t exec = cp ? round_exec_c_[T] : round_exec_[T];
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+        if (joined_pair) exec = pair_exec_[T];
+#endif
+        if (cudaGraphLaunch(exec, cs_) != cudaSuccess) {
             err = std::string("mtp draft: ") + cudaGetErrorString(cudaGetLastError());
             return false;
         }
         return true;
     };
     auto launch_step = [&](int j) -> bool {
+        if (joined_pair) return true;  // j == 1 is already enqueued
         if (eager_mode) {
             ScopedMtpEager se;
             return capture_step(j, cp, err);
@@ -472,20 +575,42 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
     };
     if (min_p <= 0.0f && !chain_rule_ && max_steps > 0) {
         if (!launch_round()) return false;
-        for (int j = 1; j < max_steps; ++j) {
+        int neural = max_steps;
+        if (fixed_t3_ == strata::spec::FixedT3::relay) {
+            // The round's front has already queued real K/V at p..p+a.
+            // The previous provisional cell p_old+a_old+1 is overwritten
+            // on every round, whether or not its neural step was issued.
+            for (int t = 0; t <= a; ++t) tail_relay_.append(tokens[t]);
+            const auto offer = tail_relay_.offer();
+            if (max_steps == 2 && st_.max_cells - (p + a) >= 4 && offer &&
+                (size_t) offer.second < relay_vocab_.size() && relay_vocab_[(size_t) offer.second]) {
+                // Only a witnessed candidate incurs a host dependency.
+                ++relay_probes_;
+                (void) cudaStreamQuery(cs_);
+                wait_draft_slot((const volatile int32_t*) h_out_, 0, poll_mask, cs_);
+                const int32_t tail = offer.tail_for(((volatile int32_t*) h_out_)[0]);
+                if (tail >= 0) {
+                    drafts[1] = tail;
+                    relay_pending_ = true;
+                    neural = 1;
+                }
+            }
+        }
+        for (int j = 1; j < neural; ++j) {
             if (!launch_step(j)) return false;
         }
         (void) cudaStreamQuery(cs_);
         prefetch_ple(tokens[a]);
         progress_at("mtp draft: waiting for the GPU");   // #2065
         bool all_ready = true;
-        for (int j = 0; j < max_steps; ++j) {
+        for (int j = 0; j < neural; ++j) {
             wait_draft_slot((const volatile int32_t*) h_out_, j, poll_mask, cs_);
             drafts[j] = ((volatile int32_t*) h_out_)[j];
             if (probs) probs[j] = ((volatile float*) h_prob_)[j];
             if (drafts[j] < 0) all_ready = false;
             else prefetch_ple(drafts[j]);
         }
+        if (neural < max_steps) prefetch_ple(drafts[1]);
         const bool skip_fast_tail = zero_sync && !force_on_ && !distill_cap && all_ready;
         if (skip_fast_tail) {
             if (!mtp_tail_record(this, cs_) && cudaStreamSynchronize(cs_) != cudaSuccess) {
@@ -498,10 +623,17 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
                 return false;
             }
             strata_load_fence();
-            for (int j = 0; j < max_steps; ++j) {
+            for (int j = 0; j < neural; ++j) {
                 drafts[j] = ((volatile int32_t*) h_out_)[j];
                 if (probs) probs[j] = ((volatile float*) h_prob_)[j];
             }
+        }
+        if (fixed_t3_ != strata::spec::FixedT3::off) {
+            for (int j = 0; j < neural; ++j) {
+                if (drafts[j] < 0 || drafts[j] >= n_vocab_) { err = "mtp: missing fixed T3 output"; return false; }
+            }
+            fixed_steps_ += neural;
+            relay_hits_ += max_steps - neural;
         }
         n = max_steps;
     } else if (max_steps > 0) {
@@ -587,6 +719,14 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
         }
         c.position = p + a + 1;
         c.anchor = tokens[a];
+    }
+    if (joined_pair) {
+        if (n != 2 || drafts[0] < 0 || drafts[1] < 0 || drafts[0] >= n_vocab_ || drafts[1] >= n_vocab_) {
+            err = "mtp: fixed pair failed to publish both IDs";
+            return false;
+        }
+        static const int marker = std::fprintf(stderr, "strata mtp: fixed pair published drafts=2 graphs=1\n");
+        (void) marker;
     }
     if (direct_rows_ && !cp && n > 0) {
         static const int marker = std::fprintf(stderr, "strata mtp: direct residual rows\n");

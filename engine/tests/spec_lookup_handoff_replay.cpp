@@ -3,6 +3,7 @@
 #include "strata/spec/draft_policy.hpp"
 #include "strata/spec/draft_source.hpp"
 #include "strata/spec/mtp_lookup_handoff.hpp"
+#include "strata/spec/mtp_fixed_t3.hpp"
 #include "strata/spec/suffix_drafter.hpp"
 #include "strata/spec/wide_lookup_chain.hpp"
 
@@ -85,7 +86,68 @@ Counts simulate(const std::vector<int32_t>& history, const std::vector<int32_t>&
     return n;
 }
 
+// A fixed T=3 baseline, not a Swift rollout. Every position has precomputed
+// proposal errors (first 80%, second 75% roughly correct) independent of
+// arm and round number. Assume all fixture IDs are in the draft vocabulary.
+void replay_tail(const std::vector<int32_t>& prompt, const std::vector<int32_t>& target, bool perfect = false) {
+    struct Tally { int rounds = 0, neural = 0, probes = 0, relays = 0, hits = 0; };
+    Tally sum[2];
+    for (int seed = 0; seed < 20; ++seed) {
+        for (int mode = 0; mode < 2; ++mode) {
+            auto& c = sum[mode];
+            MtpTailRelay relay;
+            if (mode) {
+                relay.start();
+                for (const int32_t token : prompt) relay.append(token);
+            }
+            int pos = 0;
+            const int n = (int) target.size();
+            while (pos < n) {
+                ++c.rounds;
+                int keep = 1;
+                if (pos != 0) {
+                    auto synthetic = [&](int j) {
+                        if (pos + j >= n) return -1;
+                        if (perfect) return target[pos + j];
+                        uint32_t q = (uint32_t) (pos + j) * 2654435761u +
+                                     (uint32_t) seed * 2246822519u + (uint32_t) j * 1013904223u;
+                        q ^= q >> 16;
+                        return target[pos + j] + (q % (j == 0 ? 5u : 4u) == 0 ? 1000000 : 0);
+                    };
+                    const int first = synthetic(0);
+                    const auto offer = relay.offer();
+                    const int tail = offer.tail_for(first);
+                    const bool shortcut = tail >= 0;
+                    const int second = shortcut ? tail : synthetic(1);
+                    c.probes += bool(offer);
+                    c.neural += shortcut ? 1 : 2;
+                    c.relays += shortcut;
+                    if (first == target[pos]) {
+                        ++keep;
+                        if (pos + 1 < n && second == target[pos + 1]) ++keep;
+                    }
+                    if (shortcut) {
+                        c.hits += keep == 3;
+                        relay.verdict(keep - 1);
+                    }
+                }
+                keep = std::min(keep, n - pos);
+                if (mode) for (int j = 0; j < keep; ++j) relay.append(target[pos + j]);
+                pos += keep;
+            }
+            if (pos != n || c.neural + c.relays != 2 * (c.rounds - seed - 1)) std::abort();
+        }
+    }
+    // Keep the real downside visible: at perfect neural accuracy,
+    // conflicting continuations can save neural work but cost target rounds.
+    if (perfect && !(sum[1].neural < sum[0].neural && sum[1].rounds > sum[0].rounds)) std::abort();
+    std::printf("relay history=%zu target=%zu perfect=%d rounds=%d/%d neural=%d/%d probes=%d relays=%d accepted=%d\n",
+                prompt.size(), target.size(), perfect, sum[0].rounds, sum[1].rounds, sum[0].neural, sum[1].neural,
+                sum[1].probes, sum[1].relays, sum[1].hits);
+}
+
 void compare(const std::vector<int32_t>& history, const std::vector<int32_t>& target, bool copy) {
+    replay_tail(history, target);
     for (int mode : {0, 1, 2}) {
         Counts sum[2]{};
         for (unsigned seed = 0; seed < 20; ++seed)
@@ -173,5 +235,12 @@ int main(int argc, char** argv) {
     for (int i = 0; i < 32768; ++i) long_prompt[i] = i + 100;
     for (int i = 0; i < 8192; ++i) novel[i] = i + 40000;
     compare(long_prompt, novel, false);
+    // Recent copy and an adversarial repeated anchor with conflicting tails.
+    replay_tail(long_prompt, {long_prompt.end() - 8192, long_prompt.end()});
+    std::vector<int32_t> conflicts;
+    for (int i = 0; i < 1024; ++i)
+        conflicts.insert(conflicts.end(), {1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,100 + i});
+    replay_tail({}, conflicts);
+    replay_tail({}, conflicts, true);
     compare(long_prompt, {long_prompt.begin() + 2048, long_prompt.begin() + 10240}, true);
 }

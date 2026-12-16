@@ -215,6 +215,11 @@ public:
     // The reader borrows their IDs during this call, not their output slab.
     bool gather_batch(const uint32_t* rows, size_t n_tokens, float* out, std::string& err, bool* packed_q8 = nullptr,
                       const uint32_t* next_rows = nullptr, size_t next_tokens = 0, bool accept_hint = false);
+    /// Swift packed transfer only. A positive *q8_groups means a 2*n_tokens uint32 index
+    /// followed by that many distinct eight-head groups (ple_q8_groups.hpp); zero retains
+    /// the conventional packed_q8 contract. Only publish a layout on successful collect.
+    bool gather_batch(const uint32_t* rows, size_t n_tokens, float* out, std::string& err, bool* packed_q8,
+                      const uint32_t* next_rows, size_t next_tokens, bool accept_hint, size_t* q8_groups);
     /// STRATA_PLE_COMPACT: the same rows as their raw IQ4_NL bytes (n_tokens x 16 rows of PLE_ROW_BYTES; a row past the
     /// table: scale 0 and code 8 everywhere, which decode to the +0.0f gather_batch writes) for ple_iq4nl_dequant on the device.  False (nothing
     /// written) unless the table is in memory (--ple-io ram / mmap) and IQ4_NL.

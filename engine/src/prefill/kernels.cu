@@ -4,6 +4,7 @@
 #include "strata/prefill/paged_kv.hpp"
 #include "strata/prefill/qsa_rope_layout.hpp"
 #include "strata/kernels/f16_bits.hpp"
+#include "strata/kernels/ple_q8_groups.hpp"
 #include "strata/core/hip_wave32_primitives.cuh"
 #if !defined(__HIPCC__)
 #include "strata/prefill/gdn_chunk.hpp"
@@ -228,15 +229,20 @@ bool f16_range_read(float& max_abs, unsigned long long& over, bool reset) {
 }
 
 #if defined(__HIPCC__)
-bool enqueue_ple_q8_image(const uint8_t* raw, uint16_t* hi, uint16_t* lo, uint16_t* key, int64_t n, void* stream) {
-    if (!raw || !hi || n <= 0 || n > INT_MAX || n % 32) return false;
+static bool ple_q8_disjoint(const uint8_t* raw, uintptr_t packed, uint16_t* hi, uint16_t* lo, uint16_t* key, int64_t n) {
+    if (!raw || !hi) return false;
     const auto h = uintptr_t(hi), l = uintptr_t(lo), k = uintptr_t(key);
     const auto overlap = [bytes = uintptr_t(n) * 2](uintptr_t a, uintptr_t b, uintptr_t a_bytes) {
         return a && b && (a > b ? a - b < bytes : b - a < a_bytes);
     };
-    const auto r = uintptr_t(raw), packed = uintptr_t(n / 32) * 34, plane = uintptr_t(n) * 2;
+    const auto r = uintptr_t(raw), plane = uintptr_t(n) * 2;
     if (((h | l | k) & 7u) || overlap(h, l, plane) || overlap(h, k, plane) || overlap(l, k, plane) ||
         overlap(r, h, packed) || overlap(r, l, packed) || overlap(r, k, packed)) return false;
+    return true;
+}
+
+bool enqueue_ple_q8_image(const uint8_t* raw, uint16_t* hi, uint16_t* lo, uint16_t* key, int64_t n, void* stream) {
+    if (n <= 0 || n > INT_MAX || n % 32 || !ple_q8_disjoint(raw, uintptr_t(n / 32) * 34, hi, lo, key, n)) return false;
     const unsigned groups = unsigned(n / 4);
     const unsigned blocks = (groups + 255) / 256;
     // Keep the exact act16 / hf_sat conversion and diagnostics. All selected planes share one read.
@@ -246,6 +252,31 @@ bool enqueue_ple_q8_image(const uint8_t* raw, uint16_t* hi, uint16_t* lo, uint16
     } else {
         if (lo) ple_q8_image_kernel<false, true><<<blocks, 256, 0, (GpuStream) stream>>>(raw, hi, lo, key, groups);
         else ple_q8_image_kernel<false, false><<<blocks, 256, 0, (GpuStream) stream>>>(raw, hi, lo, key, groups);
+    }
+    return cudaGetLastError() == cudaSuccess;
+}
+
+bool enqueue_ple_q8_group_image(const uint8_t* slab, size_t tokens, size_t distinct, size_t start,
+                                uint16_t* hi, uint16_t* lo, uint16_t* key, int64_t n, void* stream) {
+    namespace q = strata::kernels::ple_q8_groups;
+    constexpr size_t width = q::per_token * q::values;
+    if (!q::valid(tokens, distinct) || start >= tokens || n <= 0 || size_t(n) % width ||
+        size_t(n) / width > tokens - start || (uintptr_t(slab) & 3u) ||
+        !ple_q8_disjoint(slab, q::payload(tokens, distinct), hi, lo, key, n)) return false;
+    // start is relative to this chunk, not the prompt. All subbatches address the same dictionary.
+    const uint8_t* map = slab + q::map_bytes(start);
+    const uint8_t* dict = slab + q::map_bytes(tokens);
+    const unsigned blocks = unsigned(size_t(n) / q::values);
+    auto launch = [&](auto native, auto low) {
+        ple_q8_group_image_kernel<decltype(native)::value, decltype(low)::value>
+            <<<blocks, 256, 0, (GpuStream) stream>>>(map, dict, unsigned(distinct), hi, lo, key);
+    };
+    if (key) {
+        if (lo) launch(std::true_type{}, std::true_type{});
+        else launch(std::true_type{}, std::false_type{});
+    } else {
+        if (lo) launch(std::false_type{}, std::true_type{});
+        else launch(std::false_type{}, std::false_type{});
     }
     return cudaGetLastError() == cudaSuccess;
 }
@@ -291,6 +322,22 @@ void gr_mix_r(const float* R, const float* rs, const float* w_norm, const float*
                                                                          mixed_h, mixed16_lo);
     check("gr_mix_r");
 }
+
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+void draft_hc_norm(const float* h, const float* e, const float* w, float eps,
+                   float* rs, uint16_t* xn16, int64_t T, void* stream) {
+    if (T <= 0) return;
+    draft_hc_norm_kernel<<<(unsigned) (T * HC), 256, 0, (GpuStream) stream>>>(h, e, w, eps, rs, xn16);
+    check("draft_hc_norm");
+}
+
+void draft_hc_mix(const float* h, const float* e, const float* rs, const float* w,
+                  const float* gated, uint16_t* mixed_h, int64_t T, void* stream) {
+    if (T <= 0) return;
+    draft_hc_mix_kernel<<<blocks_for(T * N), 256, 0, (GpuStream) stream>>>(h, e, rs, w, gated, mixed_h, T);
+    check("draft_hc_mix");
+}
+#endif
 
 bool gr_upmix(const uint16_t* lo16, const uint16_t* w_up, const float* R, const float* rs, const float* w_norm,
               float* mixed, uint16_t* mixed16, uint16_t* mixed_h, int64_t T, void* stream) {

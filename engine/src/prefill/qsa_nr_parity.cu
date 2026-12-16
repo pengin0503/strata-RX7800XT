@@ -8,6 +8,8 @@
 //   qsa_nr_parity           the checks;   qsa_nr_parity --bench   and the timings at T = 2048 / 8191
 #include "strata/kernels/rope_scaling.hpp"
 #include "strata/kernels/gfx_arch.hpp"
+#include "strata/kernels/verify_kernels.hpp"
+#include "strata/core/geometry.hpp"
 #include "strata/prefill/kernels.hpp"
 
 #include <cuda_runtime.h>
@@ -106,6 +108,52 @@ int draft_rows_parity() {
                          std::mismatch(a.begin(), a.end(), b.begin()).first - a.begin());
             return 1;
         }
+    }
+    // With E-9's projection outputs as the sources, compare all three inputs to
+    // downstream GEMMs (the BF16 image, its FP32 scales and final FP16 mix).
+    // Same offsets and short last batches, no reference/candidate buffer alias.
+    constexpr int HC = D / N;
+    if (strata::core::kCompiledGeometry.n_embd == N && strata::core::kCompiledGeometry.hc == HC) {
+        std::vector<float> gate(total * D);
+        fill(gate, rng, 3.f);
+        auto *dg = up(gate), *mix = dalloc<float>(total * N);
+        auto *sr = dalloc<float>(total * HC), *sv = dalloc<float>(total * HC);
+        for (int rows : {1, 63, 64, 65, 127, 257, 319}) {
+            const size_t bytes = total * (N + D) * 2, scales = total * HC * 4;
+            if (!ck(cudaMemset(ref, 0xa5, bytes), "HC reference guard") ||
+                !ck(cudaMemset(got, 0xa5, bytes), "HC view guard") ||
+                !ck(cudaMemset(sr, 0x5a, scales), "HC scale reference guard") ||
+                !ck(cudaMemset(sv, 0x5a, scales), "HC scale view guard")) return 2;
+            for (int b = start; b < start + rows; b += 128) {
+                const int n = std::min(128, start + rows - b);
+                const auto *hidden = dh + b * D, *embed = de + b * N, *g = dg + b * D;
+                const int off = total * N + b * D;
+                // Poison active output spans differently: even paired missing stores must fail.
+                if (!ck(cudaMemset(got + off, 0x6b, n * D * 2), "HC image poison") ||
+                    !ck(cudaMemset(got + b * N, 0x6b, n * N * 2), "HC mix poison") ||
+                    !ck(cudaMemset(sv + b * HC, 0x6b, n * HC * 4), "HC scale poison")) return 2;
+                strata::kernels::add_streams_broadcast(hidden, embed, tmp, N, HC, n, nullptr);
+                gr_norm_rs(tmp, dwh, eps, sr + b * HC, ref + off, n, nullptr);
+                gr_mix_r(tmp, sr + b * HC, dwh, g, mix, nullptr, n, nullptr, ref + b * N);
+                draft_hc_norm(hidden, embed, dwh, eps, sv + b * HC, got + off, n, nullptr);
+                draft_hc_mix(hidden, embed, sv + b * HC, dwh, g, got + b * N, n, nullptr);
+            }
+            if (!ck(cudaDeviceSynchronize(), "E-9 HC view")) return 2;
+            std::vector<uint16_t> a(bytes / 2), b(bytes / 2);
+            std::vector<uint32_t> ar(total * HC), br(total * HC);
+            if (!ck(cudaMemcpy(a.data(), ref, bytes, cudaMemcpyDeviceToHost), "reference") ||
+                !ck(cudaMemcpy(b.data(), got, bytes, cudaMemcpyDeviceToHost), "candidate") ||
+                !ck(cudaMemcpy(ar.data(), sr, scales, cudaMemcpyDeviceToHost), "reference rs") ||
+                !ck(cudaMemcpy(br.data(), sv, scales, cudaMemcpyDeviceToHost), "candidate rs")) return 2;
+            if (a != b || ar != br) {
+                std::fprintf(stderr, "FAIL: E-9 HC view %d first image/scale difference %td/%td\n", rows,
+                             std::mismatch(a.begin(), a.end(), b.begin()).first - a.begin(),
+                             std::mismatch(ar.begin(), ar.end(), br.begin()).first - ar.begin());
+                return 1;
+            }
+        }
+        for (auto* p : {dg, mix, sr, sv}) (void) cudaFree(p);
+        std::puts("PASS: E-9 HC broadcast view, scale and mix images");
     }
     for (auto* p : {de, dh}) {
         const auto& v = p == de ? e : h;

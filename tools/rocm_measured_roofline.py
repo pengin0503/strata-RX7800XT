@@ -28,7 +28,7 @@ def label(value, name):
     return value
 
 
-def analyze(trace, counters, calibration):
+def analyze(trace, counters, calibration, *, target_tok_s=None):
     """No implicit hardware peaks, invented counters, or kernel critical-path attribution."""
     start = integer(trace['start_ns'], 'start timestamp')
     end = integer(trace['end_ns'], 'end timestamp', start+1)
@@ -48,7 +48,15 @@ def analyze(trace, counters, calibration):
     label(calibration['source'], 'calibration source')
     kind = label(counters['operation_kind'], 'operation kind')
     require(calibration['operation_kind'] == kind, 'operation convention mismatch')
-    tokens = integer(counters['committed_tokens'], 'committed token count', 1)
+    if target_tok_s is not None or 'agent' in calibration:
+        require(calibration.get('agent') == trace['agent'], 'calibration device mismatch')
+    clock = None
+    if target_tok_s is not None or 'clock_profile' in counters or 'clock_profile' in calibration:
+        clock = label(counters.get('clock_profile'), 'clock profile')
+        require(calibration.get('clock_profile') == clock, 'calibration clock profile mismatch')
+    bases = [key for key in ('committed_tokens', 'fresh_prefill_tokens') if key in counters]
+    require(len(bases) == 1, 'supply exactly one of committed_tokens and fresh_prefill_tokens')
+    tokens = integer(counters[bases[0]], bases[0], 1)
     bw = positive(calibration['dram_bytes_per_s'], 'calibrated DRAM rate')
     throughput = positive(calibration['operations_per_s'], 'calibrated operation rate')
     sec = window / 1e9
@@ -85,7 +93,23 @@ def analyze(trace, counters, calibration):
         if max(mem_util, comp_util) <= 1.0:
             minimum = positive(max(mem_sec, comp_sec)*1000, 'conditional time bound')
             conditional = positive(tokens/max(mem_sec, comp_sec), 'conditional token bound')
-    return dict(diagnosis=diagnosis, agent=trace['agent'], trace_sha256=digest,
+    # Invert both ceilings independently. Even perfect overlap cannot
+    # compensate for exceeding one resource's whole-window budget.
+    target = None
+    if target_tok_s is not None:
+        goal = positive(target_tok_s, 'target rate')
+        if minimum is not None:
+            b = positive(bw / goal, 'target DRAM budget')
+            o = positive(throughput / goal, 'target operations budget')
+            target = dict(tok_s=goal, window_ms=positive(tokens * 1000 / goal, 'target window'),
+                          dram_bytes_per_token=b, ops_per_token=o,
+                          dram_excess_per_token=max(0, dram / tokens - b),
+                          ops_excess_per_token=max(0, ops / tokens - o))
+    return dict(diagnosis=diagnosis, token_basis=bases[0], token_count=tokens,
+                clock_profile=clock, target=target,
+                dram_bytes_per_token=dram / tokens if dram is not None else None,
+                operations_per_token=ops / tokens if ops is not None else None,
+                agent=trace['agent'], trace_sha256=digest,
                 start_ns=start, end_ns=end, operation_kind=kind,
                 counter_source=counters['source'], calibration_source=calibration['source'],
                 memory_utilization=mem_util, compute_utilization=comp_util,
@@ -99,10 +123,12 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ('trace', 'counters', 'calibration'):
         parser.add_argument('--'+name, type=Path, required=True)
+    parser.add_argument('--target-tok-s', type=float,
+                        help='invert empirical ceilings into per-token resource budgets for this window')
     a = parser.parse_args(argv)
     try:
         result = analyze(*(json.loads(getattr(a, k).read_text(encoding='utf-8'))
-                           for k in ('trace', 'counters', 'calibration')))
+                           for k in ('trace', 'counters', 'calibration')), target_tok_s=a.target_tok_s)
         print(json.dumps(result, indent=2, allow_nan=False))
         return 0
     except (OSError, ValueError, TypeError, KeyError, OverflowError) as exc:

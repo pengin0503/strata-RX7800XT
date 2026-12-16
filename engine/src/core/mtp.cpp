@@ -423,6 +423,9 @@ MtpDrafter::~MtpDrafter() {
     if (dense4_) cudaFree(dense4_);
     for (auto& e : round_exec_) if (e) cudaGraphExecDestroy(e);
     for (auto& e : step_exec_) if (e) cudaGraphExecDestroy(e);
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+    for (auto& e : pair_exec_) if (e) (void) cudaGraphExecDestroy(e);
+#endif
     for (auto& e : round_exec_c_) if (e) cudaGraphExecDestroy(e);
     for (auto& e : step_exec_c_) if (e) cudaGraphExecDestroy(e);
     for (auto& kv : bm_graphs_) if (kv.second) cudaGraphExecDestroy(kv.second);

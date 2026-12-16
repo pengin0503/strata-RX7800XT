@@ -137,7 +137,7 @@
         bool ple_used_side = false;
         bool ple_used_side_generic = false;
         bool ple_q8_chunk = false, ple_early = false;
-        size_t ple_upload_bytes = 0;
+        size_t ple_upload_bytes = 0, ple_chunk_groups = 0;
         long long ple_host_wait_us = 0;
         // T4-4: two-phase async PLE H2D upload. When the gather thread has already finished before layer 0 (always
         // true for chunks >= 1 in multi-chunk 16K-192K prefills, and for chunk 0 when STRATA_PLE_PREISSUE finishes
@@ -163,7 +163,14 @@
             ple_early = !wait_gather;
             // Snapshot the layout now: ple_land starts the next gather and rotates ple_buf before projection.
             ple_q8_chunk = ple_packed[ple_buf];
-            ple_upload_bytes = (size_t) T * (ple_q8_chunk ? strata::kernels::PLE_N_HEADS * strata::kernels::PLE_ROW_BYTES_Q8_0
+            ple_chunk_groups = ple_slot_groups[ple_buf];
+            if (ple_chunk_groups && (!ple_q8_chunk || !ple_group_transfer ||
+                                     !strata::kernels::ple_q8_groups::valid(T, ple_chunk_groups))) {
+                err = "prefill: invalid PLE group upload layout";
+                return false;
+            }
+            ple_upload_bytes = ple_chunk_groups ? strata::kernels::ple_q8_groups::payload(T, ple_chunk_groups)
+                                 : (size_t) T * (ple_q8_chunk ? strata::kernels::PLE_N_HEADS * strata::kernels::PLE_ROW_BYTES_Q8_0
                                              : m.ple_compact[ple_buf] ? strata::kernels::PLE_N_HEADS * strata::kernels::PLE_ROW_BYTES
                                                                       : N * sizeof(float));
             const bool ple_side_compact = m.ple_compact[ple_buf] && m.ple_copy != nullptr && m.ple_raw_free != nullptr;

@@ -1,11 +1,6 @@
 # R24 GPU-MCU Phase 2 — Lane 07: In-WGP Constrained Sampling
 
-- **Repository**: `pengin0503/strata-RX7800XT`
-- **Target Hardware**: AMD Radeon RX 7800 XT (`gfx1101`, RDNA3, 30 WGP / 60 CU, Wave32, 64 KiB CTA-LDS cap)
-- **OS / Runtime**: Ubuntu 24.04.5 LTS, ROCm 10.2
-- **Namespace**: `strata::r24::gpu_mcu`
-- **Header**: `engine/gpu_mcu/r24_in_wgp_constrained_sampling.hpp`
-- **Test Suite**: `tests/r24_in_wgp_constrained_sampling_test.cpp`
+[R24 host verification](LANE_10_R24_GPU_MCU_MASTER_SUMMARY.md#host-verification) · [Source](../../engine/gpu_mcu/r24_in_wgp_constrained_sampling.hpp) · [Test](../../tests/r24_in_wgp_constrained_sampling_test.cpp)
 
 ## 1. Architecture Overview
 
@@ -70,14 +65,4 @@ Every candidate token `t` in `[0, vocab_size)` is processed in deterministic ord
 
 ## 6. Verification Summary
 
-Compiled and executed on Debian/Ubuntu g++ (C++20):
-
-```bash
-g++ -std=c++20 -O2 -Wall -Wextra -Werror \
-  -I/working_dir/c_8b7d42dce979610d/artifacts/r24_swarm/lane_07 \
-  tests/r24_in_wgp_constrained_sampling_test.cpp \
-  -o /tmp/r24_lane07_test && /tmp/r24_lane07_test
-```
-
-- **Warnings**: `0`
 - **Tests**: `7/7 PASSED` (LDS budget & alignment, Repetition/Presence/Frequency bit-exact parity, 262,144-vocab O(1) bitset & ring wrap-around, DRY suffix penalty scaling/cap parity, multi-step constrained flat JSON generation `{"a":"","b":42}`, all 11 fail-closed fallback reasons, and 8-wave deterministic tie-breaking).

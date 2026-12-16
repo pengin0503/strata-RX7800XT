@@ -319,7 +319,7 @@ private:
 #endif
     // coupled draft sampling: its own round/step graphs (the argmax ones stay as they were), the request's
     // parameters and the penalty ring (mapped staging + device copies), the split scratch, token id -> subset index
-    bool setup_coupled(std::string& err);
+    bool setup_coupled(std::string& err, const MtpDrafter* shared);
     cudaGraphExec_t round_exec_c_[9] = {};
     cudaGraphExec_t step_exec_c_[9] = {};
     bool coupled_ok_ = false, coupled_active_ = false;
@@ -357,6 +357,10 @@ private:
     void project_draft_head(int width, int rows, int cols, void* stream);
     void record_top2(int j);
     std::vector<int32_t> top2_, dvocab_host_;
+    // Same ownership and lifetime as the immutable device vocabulary.
+    const std::vector<int32_t>* borrowed_vocab_ = nullptr;
+    const std::vector<int32_t>& host_vocab() const { return borrowed_vocab_ ? *borrowed_vocab_ : dvocab_host_; }
+    bool borrowed_inverse_ = false;
     std::vector<float> lg_host_;
     // --pipeline-windows 2 (chain_launch)
     bool stage_source_R(int T, std::string& err);   ///< set_source_R's rows into the bound buffer
@@ -457,6 +461,7 @@ private:
     float* sh_scratch_ = nullptr;
     uint16_t* x_bf16_ = nullptr;
     float* head_logits_ = nullptr;
+    uint64_t head_logits_bytes_ = 0;
     float* dummy_inj_ = nullptr;
     int64_t cap_ = 0, attn_scratch_floats_ = 0;
 

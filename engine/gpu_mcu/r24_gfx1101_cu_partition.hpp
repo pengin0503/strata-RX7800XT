@@ -15,6 +15,8 @@
 //   - Default-OFF opt-in
 // ============================================================================
 
+#include "../include/strata/common/rdna3_wave32_primitives.hpp"
+
 #include <algorithm>
 #include <array>
 #include <cctype>
@@ -44,12 +46,13 @@ namespace strata::r24::gpu_mcu {
 // ----------------------------------------------------------------------------
 // 1. gfx1101 (RDNA3 / RX 7800 XT) Hardware Constants
 // ----------------------------------------------------------------------------
-inline constexpr uint32_t kRequiredWgps          = 30u;
-inline constexpr uint32_t kCusPerWgp             = 2u;
-inline constexpr uint32_t kTotalCus              = 60u;
-inline constexpr uint32_t kSimdsPerWgp           = 4u;
-inline constexpr uint32_t kWaveSize              = 32u;
-inline constexpr uint32_t kMaxWavesPerSimd       = 16u;
+using Gfx1101 = strata::common::Gfx1101HardwareSpec;
+inline constexpr uint32_t kRequiredWgps          = Gfx1101::kNumWgps;
+inline constexpr uint32_t kCusPerWgp             = Gfx1101::kCusPerWgp;
+inline constexpr uint32_t kTotalCus              = Gfx1101::kNumCus;
+inline constexpr uint32_t kSimdsPerWgp           = Gfx1101::kSimdsPerCu * kCusPerWgp;
+inline constexpr uint32_t kWaveSize              = Gfx1101::kWaveSize;
+inline constexpr uint32_t kMaxWavesPerSimd       = Gfx1101::kMaxWavesPerSimd;
 inline constexpr uint32_t kMaxWavesPerWgp        = kSimdsPerWgp * kMaxWavesPerSimd;  // 64
 inline constexpr uint32_t kVgprsPerSimd          = 1536u;
 inline constexpr uint32_t kVgprAllocGranularity  = 24u;
@@ -58,7 +61,12 @@ inline constexpr uint32_t kWgpLdsBytes           = 131072u;  // 128 KiB per-WGP 
 inline constexpr uint32_t kLdsAllocGranularity   = 1024u;
 inline constexpr uint32_t kMaxThreadsPerBlock    = 1024u;
 inline constexpr uint32_t kMaxCtasPerWgp         = 32u;      // 16 workgroups/CU * 2 CU/WGP
-inline constexpr uint32_t kStrictCoopCtaTarget   = 120u;     // 30 WGP * 4 SIMD/WGP
+inline constexpr uint32_t kStrictCoopCtaTarget   = kRequiredWgps * kSimdsPerWgp;     // 30 WGP * 4 SIMD/WGP
+
+// Existing lane spellings share the same geometry, including mixed-header builds.
+inline constexpr uint32_t kGfx1101WgpCount = kRequiredWgps;
+inline constexpr uint32_t kGfx1101CuCount = kTotalCus;
+inline constexpr uint32_t kGfx1101WaveSize = kWaveSize;
 
 inline constexpr uint32_t kHipWgpMaskWords       = 1u;       // 30 bits fit in 1 uint32_t
 inline constexpr uint32_t kAqlCuMaskWords        = 2u;       // 60 bits fit in 2 uint32_t

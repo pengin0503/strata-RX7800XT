@@ -14,6 +14,8 @@ namespace fs = std::filesystem;
 using strata::core::NativeDense;
 using strata::core::WeightTable;
 static std::vector<int> hints;
+static int pack_mode = 0, registered = 0;
+static bool reject_second = false;
 
 namespace strata::platform {
 uint64_t total_physical_memory() { return 0; }
@@ -28,13 +30,21 @@ namespace strata::kernels {
 bool native_mmvq_supported(int type) noexcept { return type == 8; }
 size_t native_mmvq_weight_bytes(int, int x, int y) { return size_t(x / 32) * y * 34; }
 size_t native_q8_1_bytes(int x, int y) { return size_t(x / 32) * y * 36; }
-bool native_q8_0_packed_enabled() { return false; }
-bool native_q8_0_inplace_enabled() { return false; }
-bool native_q8_0_packed_eligible(int, int) { std::abort(); }
-bool native_q8_0_inplace_eligible(int, int) { std::abort(); }
-void native_q8_0_pack_host(const void*, void*, int, int) { std::abort(); }
-void native_q8_0_packed_register(const void*, const void*, int, int) { std::abort(); }
-void native_q8_0_packed_unregister(const void*) { std::abort(); }
+bool native_q8_0_packed_enabled() { return pack_mode == 1; }
+bool native_q8_0_inplace_enabled() { return pack_mode == 2; }
+bool native_q8_0_packed_eligible(int, int) { return true; }
+bool native_q8_0_inplace_eligible(int, int) { return true; }
+void native_q8_0_pack_host(const void* input, void* output, int x, int y) {
+    // A distinguishable, full-size mock transform, not a kernel oracle.
+    const auto* bytes = static_cast<const uint8_t*>(input);
+    std::reverse_copy(bytes, bytes + x / 32 * y * 34, static_cast<uint8_t*>(output));
+}
+void native_q8_0_packed_register(const void* key, const void* packed, int, int) {
+    if ((key == packed) != (pack_mode == 2)) std::abort();
+    if (reject_second && registered == 1) throw std::runtime_error("mock registry failure");
+    ++registered;
+}
+void native_q8_0_packed_unregister(const void*) { --registered; }
 void fused_gr_quantize_q8_0(const uint16_t*, uint8_t*, int64_t, void*) { std::abort(); }
 void fused_gr_dequant_q8_0(const uint8_t*, uint16_t*, int64_t, void*) { std::abort(); }
 } // namespace strata::kernels
@@ -186,6 +196,33 @@ int main() {
     NativeDense::set_layer_range(-1, -1);
     fixture::write(path, arch, ts);
     CHECK(dense.load(shards, table, err, true) && exact(q, 1) && exact(key, 2) && exact(k, 3));
+    // Alternate Q8 reordering and BF16 conversion at equal size. A
+    // registry allocation can fail after all uploads have succeeded.
+    const std::string gate = "blk.1.attn_gate.weight";
+    dense.release();
+    fixture::write(path, arch, {ts.front(), {gate, {256,4}, 30, 0}, ts.back()});
+    std::ofstream(dir / "index.txt") << "# align 256 pool 2048 tensors 3\n" << q << shape << k << shape
+        << gate << " 0 4 0 2048 0 2048 256 4 0 0 0 0 0 0 0 0 0 0\n";
+    const std::set<std::string> skip{q, k};
+    for (int mode : {1, 2}) {
+        pack_mode = mode;
+        CHECK(table.load(dir.string(), arena.data(), arena.size(), err, &skip));
+        reject_second = true;
+        CHECK(!dense.load(shards, table, err, false) && err == "native dense: mock registry failure");
+        CHECK(!registered && !table.find(q)->native_data && !table.find(k)->native_data &&
+              !table.find(gate)->native_data && !dense.allocated_bytes());
+        reject_second = false;
+        CHECK(dense.load(shards, table, err, false) && registered == 2);
+        CHECK(table.find(gate)->native_type == 8 && staging_mock::queue.empty());
+        for (const auto& name : {q, k}) {
+            const auto* data = static_cast<const uint8_t*>(table.find(name)->native_data);
+            for (size_t i = 0; i < 1088; ++i)
+                CHECK(data[i] == fixture::pattern(name == q ? 1 : 3, mode == 1 ? i : 1087-i));
+        }
+        dense.release();
+        CHECK(!registered);
+    }
+    pack_mode = 0;
 #if defined(__linux__)
     // The real compact loader, complete geometry and real pack-file offsets,
     // but sparse zero inputs and a mock device. The 80th tensor fails first;

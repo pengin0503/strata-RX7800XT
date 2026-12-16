@@ -4,6 +4,8 @@
 // Target: AMD Radeon RX 7800 XT (gfx1101, RDNA3, 60 CUs, Wave32, 64 MiB MALL, ROCm 10.2)
 // Track A Exact: Delta-KLD = 0.0, < 1e-6 parity vs single-pass FlashAttention, 0-ULP deterministic merge.
 
+#include "strata/common/rdna3_wave32_primitives.hpp"
+
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -17,8 +19,8 @@
 namespace strata::kernels::r22 {
 
 inline constexpr uint32_t kRx7800XtNumCUs = 60u;
-inline constexpr uint32_t kWave32Size = 32u;
-inline constexpr uint64_t kRx7800XtMallBytes = 64ull * 1024ull * 1024ull;  // 64 MiB MALL
+using strata::common::kWave32Size;
+using strata::common::kRx7800XtMallBytes;
 inline constexpr uint32_t kRx7800XtLdsBytesPerCu = 64u * 1024u;            // 64 KiB LDS per CU
 inline constexpr uint32_t kMaxHeadDim = 256u;
 inline constexpr uint32_t kMaxGqaGroupSize = 16u;

@@ -1,5 +1,7 @@
 #pragma once
 
+#include "strata/common/rdna3_wave32_primitives.hpp"
+
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -12,7 +14,7 @@
 
 namespace strata::kernels::r21 {
 
-inline constexpr std::uint32_t kWave32Size = 32U;
+using strata::common::kWave32Size;
 inline constexpr std::uint32_t kMaxSpecWindow = 6U;
 inline constexpr std::uint32_t kDefaultGdnLayers = 30U;
 inline constexpr std::uint32_t kDefaultGdnHeads = 32U;

@@ -1,5 +1,7 @@
 #pragma once
 
+#include "strata/common/rx7800xt_os_mem_guard.hpp"
+
 #include <algorithm>
 #include <cctype>
 #include <cstddef>
@@ -32,7 +34,7 @@ namespace strata::memory::r22 {
 // ============================================================================
 
 inline constexpr uint64_t kKiB = 1024ULL;
-inline constexpr uint64_t kMiB = 1024ULL * 1024ULL;
+using strata::common::kMiB;
 inline constexpr uint64_t kMallTotalBytes = 64ULL * kMiB;
 inline constexpr uint64_t kDefaultMallCapBytes = 56ULL * kMiB;
 inline constexpr uint64_t kDefaultMinHeadroomBytes = 8ULL * kMiB;

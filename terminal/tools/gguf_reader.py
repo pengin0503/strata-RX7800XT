@@ -18,7 +18,7 @@ import dataclasses
 import os
 import pathlib
 import struct
-from typing import Any
+from typing import Any, Callable
 
 GGUF_MAGIC = 0x46554747  # "GGUF" little-endian
 
@@ -94,17 +94,28 @@ _META_FMT = {"u8": "B", "i8": "b", "u16": "H", "i16": "h", "u32": "I", "i32": "i
 
 
 class GGUFFile:
-    def __init__(self, path: pathlib.Path):
+    def __init__(self, path: pathlib.Path, *, keep_metadata: Callable[[str], bool] | None = None):
+        """Load the tensor directory and, by default, all metadata.
+
+        A projection checks the format and bounds of omitted metadata without
+        decoding or allocating its values. Alignment is always retained.
+        """
         self.path = pathlib.Path(path)
         self.metadata: dict[str, Any] = {}
         self.tensors: list[TensorInfo] = []
         self.version = 0
         self.alignment = 32
         with self.path.open("rb") as fh:
-            self._size = os.fstat(fh.fileno()).st_size
+            opened = os.fstat(fh.fileno())
+            self._size = opened.st_size
             self._pos = 0
             try:
-                self._parse(fh)
+                self._parse(fh, keep_metadata)
+                if keep_metadata is not None:
+                    closed = os.fstat(fh.fileno())
+                    if (opened.st_size, opened.st_mtime_ns, opened.st_ctime_ns) != (
+                            closed.st_size, closed.st_mtime_ns, closed.st_ctime_ns):
+                        raise ValueError("GGUF changed while parsing its projected header")
             except ValueError as e:
                 raise ValueError(f"{self.path.name}: {e}") from None
         self.data_start = self._data_start
@@ -128,7 +139,13 @@ class GGUFFile:
             raise ValueError(f"{count:,} {what} cannot fit in the {self._size - self._pos:,} bytes left")
         return count
 
-    def _parse(self, fh) -> None:
+    def _skip(self, fh, n: int) -> None:
+        self._count(fh, n, 1, "bytes of omitted metadata")
+        if n:
+            fh.seek(n, os.SEEK_CUR)
+            self._pos += n
+
+    def _parse(self, fh, keep_metadata=None) -> None:
         (magic,) = self._unpack(fh, "<I")
         if magic != GGUF_MAGIC:
             raise ValueError(f"not a GGUF file (magic {magic:#x})")
@@ -137,7 +154,13 @@ class GGUFFile:
             raise ValueError(f"GGUF v{self.version}, this reader handles v3")
         for _ in range(self._count(fh, n_kv, 12, "metadata entries")):      # key length (8) + value type (4)
             key = self._str(fh)
-            self.metadata[key] = self._value(fh)
+            keep = keep_metadata is None or key == "general.alignment" or keep_metadata(key)
+            if keep:
+                # Retain the legacy _value(fh) override hook used by GGUF
+                # rewriting tools to record metadata offsets.
+                self.metadata[key] = self._value(fh)
+            else:
+                GGUFFile._value(self, fh, False)
         for _ in range(self._count(fh, n_tensors, 24, "tensors")):           # name length, n_dims, type, offset
             name = self._str(fh)
             (n_dims,) = self._unpack(fh, "<I")
@@ -162,21 +185,37 @@ class GGUFFile:
             raise ValueError(f"unknown metadata value type {t}")
         return GGUF_META[t]
 
-    def _value(self, fh):
+    def _value(self, fh, keep=True):
         (t,) = self._unpack(fh, "<I")
         name, size = self._meta_type(t)
         if name == "string":
-            return self._str(fh)
+            if keep:
+                return self._str(fh)
+            (n,) = self._unpack(fh, "<Q")
+            self._skip(fh, n)
+            return None
         if name == "array":
             et, count = self._unpack(fh, "<IQ")
             ename, esize = self._meta_type(et)
             if ename == "array":
                 raise ValueError("nested metadata arrays are not supported")
             if ename == "string":
-                return [self._str(fh) for _ in range(self._count(fh, count, 8, "array strings"))]
+                self._count(fh, count, 8, "array strings")
+                if keep:
+                    return [self._str(fh) for _ in range(count)]
+                for _ in range(count):
+                    (n,) = self._unpack(fh, "<Q")
+                    self._skip(fh, n)
+                return None
             self._count(fh, count, esize, "array elements")
-            return list(self._unpack(fh, f"<{count}{_META_FMT[ename]}"))
-        return self._unpack(fh, f"<{_META_FMT[name]}")[0]
+            if keep:
+                return list(self._unpack(fh, f"<{count}{_META_FMT[ename]}"))
+            self._skip(fh, count * esize)
+            return None
+        if keep:
+            return self._unpack(fh, f"<{_META_FMT[name]}")[0]
+        self._skip(fh, size)
+        return None
 
     # ------------------------------------------------------------------ helpers
     def by_type(self) -> dict[str, int]:

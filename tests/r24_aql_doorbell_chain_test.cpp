@@ -7,6 +7,7 @@
 #include "engine/gpu_mcu/r24_aql_doorbell_chain.hpp"
 
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -253,17 +254,28 @@ bool test_dual_lane_chain_synchronization() {
   CHECK(bank.wait_until_reached(ChainLane::Lane1, lane1_target, 100u));
   CHECK(is_chain_pending(bank.load_completed(ChainLane::Lane0), lane0_target));
 
-  // Now complete Lane 0 (crossing UINT64_MAX -> 2).
-  std::thread t0([&]() {
-    const auto st = DualLaneChainBank::execute_epilogue_from_slot(slot0, kMinKernargSlotStride);
-    if (st != ChainRecStatus::Ok) {
-      std::abort();
-    }
-  });
-
+  // Test the spin bound before publication; host s_sleep counts ticks but
+  // does not actually deschedule this thread to let the producer run.
   uint32_t spins = 0u;
-  CHECK(bank.wait_until_reached(ChainLane::Lane0, lane0_target, 100000u, &spins));
+  CHECK(!bank.wait_until_reached(ChainLane::Lane0, lane0_target, 32u, &spins));
+  CHECK(spins == 32u);
+
+  // Complete Lane 0 concurrently across wrap. Yield between bounded polls,
+  // including on single-core CI workers. Always join before CHECK can return.
+  ChainRecStatus status{};
+  std::thread t0([&]() {
+    status = DualLaneChainBank::execute_epilogue_from_slot(slot0, kMinKernargSlotStride);
+  });
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  bool reached = false;
+  do {
+    reached = bank.wait_until_reached(ChainLane::Lane0, lane0_target, 32u);
+    if (reached) break;
+    std::this_thread::yield();
+  } while (std::chrono::steady_clock::now() < deadline);
   t0.join();
+  CHECK(status == ChainRecStatus::Ok);
+  CHECK(reached);
 
   CHECK(bank.load_completed(ChainLane::Lane0) == 2u);
   CHECK(bank.load_completed(ChainLane::Lane1) == 103u);

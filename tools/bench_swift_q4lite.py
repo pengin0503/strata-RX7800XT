@@ -6,6 +6,7 @@ launching strata. No discovery, profile writes or model defaults from the old su
 """
 import argparse
 import array
+from collections import Counter
 import hashlib
 import json
 import math
@@ -82,9 +83,17 @@ QSA_R17_CONTROLS = {
     "PREFILL_LAYER_MAJOR": "0", "PF_KV_AB_PROBE": "1", "SHELF_QSA_DENSE": "0",
     "PF_QSA_TERMINAL_STATE": "0", "PF_QSA_QUERY_SUFFIX": "0",
 }
-STRUCTURAL_PREFILL_ARMS = {"hc-up-compact-prefill", "lm-qsa-steps", "qsa-score-stripe",
+LM_PREFILL_CONTROLS = {"PREFILL_LAYER_MAJOR": "1", "LM_HIP": "1", "PREFILL_LM_R": "vram",
+                       "PREFILL_LM_TOKENS": "32768", "PREFILL_MMQ": "0", "PF_FUSED": "0"}
+H11P_FOLD_ARMS = {"h11p-fold-gu": 2, "h11p-fold-down": 3}
+H11P_FOLD_CONTROLS = {
+    "PF_FUSED": "1", "PF_MOE_FUSED_DEQUANT": "1", "PF_F16": "2", "PF_DM16": "0",
+    "PF_H11P_B_SHORT": "1", "PF_H11P_IQ3_WIDE": "0", "PF_H11P_PAIR_PREFIX": "0",
+    "PF_P1A": "0", "PREFILL_CPU_SHARE": "0", "PREFILL_LAYER_MAJOR": "0", "PF_KV_AB_PROBE": "1",
+}
+STRUCTURAL_PREFILL_ARMS = {"hc-up-compact-prefill", "lm-qsa-steps", "lm-kv-reuse", "qsa-score-stripe",
                            "qsa-query-suffix", "qsa-terminal-state", "gdn-gram-once", "gdn-decay-once", "ple-key-reuse",
-                           "h11p-pair-prefix", *GDN_R17_KINDS, *MOE_R17_KINDS, *QSA_R17_ARMS}
+                           "h11p-pair-prefix", *H11P_FOLD_ARMS, "gdn-conv-bundle", "moe-route-wave8", *GDN_R17_KINDS, *MOE_R17_KINDS, *QSA_R17_ARMS}
 GDN_H16_CONTROLS = {
     "GDN_CHUNKED": "1", "GDN_FUSE": "1", "GDN_FUSE_GFX11": "1", "GDN_CHUNKED_MIN": "2048",
     "GDN_MMA": "0", "GDN_CHUNKED_SPLIT": "0", "RDNA3_WMMA_SWIZZLE": "0",
@@ -92,6 +101,7 @@ GDN_H16_CONTROLS = {
     "PF_GDN_RMS_SHARE": "0", "PF_GDN_CONV_NORM_ONCE": "0", "PF_GDN_V_HALF": "0", "PF_GDN_DIRECT_OUT": "0", "PF_GDN_CAUSAL_P": "0",
 }
 ARMS = {
+    **{arm: ("PF_H11P_FOLD", "0", str(mode), H11P_FOLD_CONTROLS) for arm, mode in H11P_FOLD_ARMS.items()},
     **{arm: (None, None, None, {}) for arm in SPEC_ARMS},
     "commit-split": ("GDN_COMMIT_SPLIT", "0", "1", {"GDN_SPLIT": "0", "COMMIT_BATCH": "0"}),
     "gdn-rolling": ("GDN_ROLLING_COMMIT", "0", "1",
@@ -217,9 +227,10 @@ ARMS = {
         "PREFILL_LAYER_MAJOR": "0", "PREFILL_BF16X2": "0", "HC_UPMIX": "1", "HC_UPMIX_CHECK": "0",
         "PF_HC_FUSE": "0", "PF_SWITCH_MIN_T": "0", "PF_KV_AB_PROBE": "1",
     }),
-    "lm-qsa-steps": ("PF_LM_QSA_STEPS", "0", "1", {
-        "PREFILL_LAYER_MAJOR": "1", "LM_HIP": "1", "PREFILL_LM_R": "vram",
-        "PREFILL_LM_TOKENS": "32768", "PREFILL_MMQ": "0", "PF_FUSED": "0",
+    "lm-qsa-steps": ("PF_LM_QSA_STEPS", "0", "1", LM_PREFILL_CONTROLS),
+    "lm-kv-reuse": ("PF_LM_KV_REUSE", "0", "1", {
+        **LM_PREFILL_CONTROLS, "PF_KV_PAGED": "0", "KV_HOST_DMA": "1",
+        "PF_LM_QSA_STEPS": "0", "SHELF_QSA_DENSE": "0",
     }),
     "qsa-score-stripe": ("PF_QSA_SCORE_STRIPE", "0", "1", {
         "PREFILL_LAYER_MAJOR": "0", "SCORES_THREAD": "0", "PF_KV_AB_PROBE": "1",
@@ -270,6 +281,13 @@ ARMS = {
     }),
     "gdn-direct-out": ("PF_GDN_DIRECT_OUT", "0", "1", {
         **GDN_H16_CONTROLS, "PF_GDN_DECAY_ONCE": "0", "PF_GDN_GRAM_ONCE": "0",
+    }),
+    "gdn-conv-bundle": ("PF_GDN_CONV_BUNDLE", "0", "1", {
+        **GDN_H16_CONTROLS, "PF_GDN_DECAY_ONCE": "0", "PF_GDN_GRAM_ONCE": "0",
+    }),
+    "moe-route-wave8": ("PF_MOE_ROUTE_WAVE8", "0", "1", {
+        **MOE_R17_CONTROLS, "PF_MOE_COMBINE_REUSE": "0", "PF_MOE_DIRECT_IDS": "0",
+        "PF_MOE_GROUP_COPY_PAIR": "0", "PF_FUSED": "0",
     }),
     "moe-group-copy-pair": ("PF_MOE_GROUP_COPY_PAIR", "0", "1", {
         **MOE_R17_CONTROLS, "PF_MOE_COMBINE_REUSE": "0", "PF_MOE_DIRECT_IDS": "0", "PF_FUSED": "0", "GROUP_COPY": "0",
@@ -336,7 +354,7 @@ QSA_SELECTORS = {
 }
 PARTIAL_DEVICE_HITS_ARMS = {"topk-mid", "topk-mass", "resident-router", "mall-cold"}
 PAGED_KV_ARMS = {"kv-paged-prefill", "kv-page-candidates"}
-STREAMED_KV_ARMS = {"kv-hot", "kv-cold-q4", "qsa-identity-rows"} | PAGED_KV_ARMS
+STREAMED_KV_ARMS = {"lm-kv-reuse", "kv-hot", "kv-cold-q4", "qsa-identity-rows"} | PAGED_KV_ARMS
 PLAIN_ONLY_ARMS = {"qsa-merge-owner", "dense-t1-pair", "hc-up-pair", "mmvf-tile2-plain", "q6-head-reduce"} | HC_EXACT_ARMS | STRUCTURAL_PREFILL_ARMS
 ISOLATED_MTP_ARMS = {"mtp-q4-ordered", "mtp-direct-rows", "mtp-round-chain",
                     "gdn-replay-prefix", "terminal-verify-commit", "hc-fold-multi",
@@ -569,25 +587,35 @@ def h11p_schedule(diagnostic, prompt_tokens):
     return dict(first_short_b=[rows, gu, down], chunks=prefill_chunk_shape(diagnostic, prompt_tokens))
 
 
-def h11p_pair_prefix_evidence(text, side, prompt_tokens):
-    prefix = "strata prefill: h11p pair prefix "
-    # Same supported pairs as h11p_takes_pair with fused dequant enabled.
-    gu_types = {12, 13, 16, 17, 18, 21, 22, 23, 42}
-    down_types = gu_types | {6, 7, 8, 20}
+def _h11p_batch_receipts(text, prompt_tokens, *, kind, mode, gu_types, down_types, minimum, fp4=False):
+    prefix = f"strata prefill: h11p {kind} "
     batches = []
     for line in text.splitlines():
         if not line.startswith(prefix):
             continue
-        m = re.fullmatch(prefix + r"mode=([01]) rows=(\d+) begin=(\d+) end=(\d+) gu=(\d+) down=(\d+)", line)
-        require(m, "malformed H11P pair-prefix receipt")
-        mode, rows, begin, end, gu, down = map(int, m.groups())
-        require(mode == (side == "B") and 0 < rows <= 8 * (prompt_tokens - 1)
+        m = re.fullmatch(prefix + r"mode=([0-3]) rows=(\d+) begin=(\d+) end=(\d+) gu=(\d+) down=(\d+)", line)
+        require(m, f"malformed H11P {kind} receipt")
+        actual, rows, begin, end, gu, down = map(int, m.groups())
+        require(actual == mode and minimum <= rows <= 8 * (prompt_tokens - 1)
                 and 0 <= begin < end <= 256 and end - begin <= 128
-                and ((gu in gu_types and down in down_types) or gu == down == 40),
-                "invalid H11P route or expert span")
+                and ((gu in gu_types and down in down_types) or (fp4 and gu == down == 40)),
+                f"invalid H11P {kind} route or expert span")
         batches.append([rows, begin, end, gu, down])
-    require(batches, "no actual H11P pair-prefix batches")
+    require(batches, f"no actual H11P {kind} batches")
     return dict(chunks=prefill_chunk_shape(text, prompt_tokens), batches=sorted(batches))
+
+
+def h11p_pair_prefix_evidence(text, side, prompt_tokens):
+    # Same supported pairs as h11p_takes_pair with fused dequant enabled.
+    gu_types = {12, 13, 16, 17, 18, 21, 22, 23, 42}
+    return _h11p_batch_receipts(text, prompt_tokens, kind="pair prefix", mode=int(side == "B"),
+                                gu_types=gu_types, down_types=gu_types | {6, 7, 8, 20},
+                                minimum=1, fp4=True)
+
+
+def h11p_fold_evidence(text, side, prompt_tokens, mode):
+    return _h11p_batch_receipts(text, prompt_tokens, kind="fold", mode=mode if side == "B" else 0,
+                                gu_types={18, 21}, down_types={18, 21}, minimum=32768)
 
 
 def mtp_kv_injection_evidence(text, side, prompt_tokens):
@@ -787,14 +815,11 @@ def gguf_header(path, stamp, cache):
         original, header = cache[path]
         require(stamp == original == input_stamp(path), f"input changed during suite: {path}")
         return header
-    header = GGUFFile(path)
+    header = GGUFFile(path, keep_metadata=lambda k:
+                      k in ("general.name", "general.architecture", "qwen4exp.context_length")
+                      or k.startswith("qwen4exp.rope.scaling."))
     if cache is not None:
         require(stamp == input_stamp(path), f"input changed while reading header: {path}")
-        # Only these metadata keys are read by validate_assets and the native
-        # capacity gate; keep even malformed values so validation still fails.
-        header.metadata = {k: v for k, v in header.metadata.items()
-                           if k in ("general.name", "general.architecture", "qwen4exp.context_length")
-                           or k.startswith("qwen4exp.rope.scaling.")}
         cache[path] = stamp, header
     return header
 
@@ -1297,6 +1322,18 @@ def lm_qsa_steps(text, side, prompt_tokens):
     return dict(supers=supers, chunks=chunks, rows=rows, cap=cap)
 
 
+def lm_kv_reuse_evidence(text, side, prompt_tokens):
+    schedule = lm_qsa_steps(text, "A", prompt_tokens)
+    require(schedule == {"supers": 1, "chunks": 2, "rows": 32767, "cap": 32768}
+            and "strata prefill: paged KV " not in text and not _KV_COLD_RE.search(text),
+            "need a fresh, staged 32K layer-major comparison")
+    mode, copied, reused, page = map(int, counter(
+        text, r"strata prefill: layer-major KV reuse=([01]) copied_pages=(\d+) reused_pages=(\d+) page_size=(\d+)$"))
+    require((mode, copied, reused, page) == ((0, 40960, 0, 4) if side == "A" else (1, 0, 40960, 4)),
+            "wrong layer-major KV prefix reuse or incomplete coverage")
+    return schedule
+
+
 def stripe_qsa_evidence(text, side):
     prefix = "qsa prefill: exact 4x128 score stripe "
     lines = [line for line in text.splitlines() if line.startswith(prefix)]
@@ -1381,6 +1418,26 @@ def gdn_gram_once_evidence(text, side, prompt_tokens, *, kind="Gram"):
 def gdn_decay_once_evidence(text, side, prompt_tokens):
     return gdn_gram_once_evidence(text, side, prompt_tokens, kind="decay")
 
+
+
+def gdn_bundle_evidence(text, side, prompt_tokens):
+    return gdn_gram_once_evidence(text, side, prompt_tokens, kind="conv bundle")
+
+
+def moe_wave8_evidence(text, side, prompt_tokens):
+    chunks = prefill_chunk_shape(text, prompt_tokens)
+    expected = Counter(chunks * 40)
+    prefix = "strata prefill: gfx1101 MoE route wave8 "
+    for line in text.splitlines():
+        if not line.startswith(prefix):
+            continue
+        m = re.fullmatch(prefix + r"mode=([01]) rows=(\d+) experts=256 topk=8", line)
+        require(m, "malformed MoE Wave32 router receipt")
+        mode, rows = map(int, m.groups())
+        require(mode == (side == "B") and expected[rows] > 0, "unexpected MoE Wave32 router coverage")
+        expected[rows] -= 1
+    require(not any(expected.values()), "missing MoE Wave32 router calls")
+    return dict(chunks=chunks, layers=40)
 
 
 def gdn_r17_once_evidence(text, arm, side, prompt_tokens):
@@ -1638,10 +1695,13 @@ def validate(a, *, hash_cache=None, prompt_cache=None, header_cache=None):
     require(a.arm != "qsa-identity-rows" or a.kv_resident >= 8192 and len(prompt) >= 32768,
             "staged QSA identity-row trial needs a 32K prompt and --kv-resident >=8192")
     require(a.arm != "h11p-iq3-wide" or len(prompt) - 1 >= 4096, "H11P IQ3 wide needs at least 4096 prefilled IDs")
+    require(a.arm != "lm-kv-reuse" or (len(prompt) == 32768 and a.kv_resident == 8192
+            and not a.decode_bin_tokens), "layer-major KV reuse needs a clean 32K prompt and --kv-resident 8192")
     if a.arm in STRUCTURAL_PREFILL_ARMS:
-        min_rows = {"hc-up-compact-prefill": 1024, "lm-qsa-steps": 32767, "qsa-score-stripe": 8191,
+        min_rows = {"hc-up-compact-prefill": 1024, "lm-qsa-steps": 32767, "lm-kv-reuse": 32767, "qsa-score-stripe": 8191,
                     "qsa-query-suffix": 8191, "qsa-terminal-state": 8191, "gdn-gram-once": 8191,
                     "ple-key-reuse": 8191, "gdn-decay-once": 8191, "h11p-pair-prefix": 8191,
+                    "gdn-conv-bundle": 8191, "moe-route-wave8": 8191, **dict.fromkeys(H11P_FOLD_ARMS, 8191),
                     **dict.fromkeys(GDN_R17_KINDS, 8191), **dict.fromkeys(MOE_R17_KINDS.keys() | QSA_R17_ARMS, 8191)}[a.arm]
         require(len(prompt) - 1 >= min_rows, f"{a.arm} needs at least {min_rows} fresh Prefill rows")
     require(a.arm != "gdn-register-l2" or len(prompt) - 1 >= 4096,
@@ -1669,12 +1729,13 @@ def engine_command(a, profile, extra, *, spec=3, plain=False):
     cache = getattr(a, "expert_cache_slots", None) or "auto"
     resident = getattr(a, "kv_resident", 0)
     kv = ["--kv-resident", resident] if resident else []
+    prefill = 8192 if getattr(a, "arm", None) == "gdn-conv-bundle" else 16384
     return list(map(str, (a.binary, "--pack", a.pack, "--native", a.native,
                           "--ple-gguf", a.ple, "--ple-io", "direct",
                           "--expert-profile", profile, "--expert-cache", cache,
                           "--expert-cache-per-layer", "--resident-experts", "--kv", "int8",
                           *draft, "--spec", spec, *extra,
-                          "--prefill", 16384, "--max-context", getattr(a, "max_context", 32768), *kv, "--greedy")))
+                          "--prefill", prefill, "--max-context", getattr(a, "max_context", 32768), *kv, "--greedy")))
 
 
 def command(a, side):
@@ -2163,8 +2224,10 @@ def exact_window_dump_sha(a, b):
 
 
 def run(a, *, hash_cache=None, prompt_cache=None, header_cache=None, dump_dir=None, check_run=None,
-        pinned_inputs=None, compact_stdout=False):
+        pinned_inputs=None, compact_stdout=False, check_spec_sources=False):
     """Return the report and verified output IDs. Suite-only scratch is caller-owned."""
+    require(not check_spec_sources or getattr(a, "session3_controls", False) and a.arm not in SPEC_ARMS,
+            "strict spec sources need matched Session 3 controls")
     stamps, prompt, vocab, draft, digests = validate(
         a, hash_cache=hash_cache, prompt_cache=prompt_cache, header_cache=header_cache)
     if pinned_inputs is not None:
@@ -2359,9 +2422,9 @@ def run(a, *, hash_cache=None, prompt_cache=None, header_cache=None, dump_dir=No
                 3 if not plain and (report["session3_controls"] or a.arm in ISOLATED_MTP_ARMS) else 5)
             require(totals["width"] == width, f"expected {width}-row verifier for this --spec 3 comparison")
             metrics["speculation"] = totals
-            if a.arm in {PLAIN_SPEC} | PLAIN_ONLY_ARMS | ISOLATED_MTP_ARMS:
+            if check_spec_sources or a.arm in {PLAIN_SPEC} | PLAIN_ONLY_ARMS | ISOLATED_MTP_ARMS:
                 metrics.update(mode_evidence(output, totals, count, plain, quality=dump is not None,
-                                             suffix_disabled=a.arm in ISOLATED_MTP_ARMS))
+                                             suffix_disabled=check_spec_sources or a.arm in ISOLATED_MTP_ARMS))
         if a.arm in FIXED_T3_ARMS:
             evidence = fixed_t3_evidence(a.arm, side, diagnostic, totals, timed=dump is None)
             if evidence:
@@ -2413,6 +2476,8 @@ def run(a, *, hash_cache=None, prompt_cache=None, header_cache=None, dump_dir=No
                 schedule = compact_prefill_upmix(diagnostic, side, len(prompt))
             elif a.arm == "lm-qsa-steps":
                 schedule = lm_qsa_steps(diagnostic, side, len(prompt))
+            elif a.arm == "lm-kv-reuse":
+                schedule = lm_kv_reuse_evidence(diagnostic, side, len(prompt))
             elif a.arm == "qsa-query-suffix":
                 schedule = qsa_query_suffix_evidence(diagnostic, side, len(prompt))
                 metrics["qsa_query_suffix_skipped_rows"] = schedule["dense_rows"] * schedule["layers"] if side == "B" else 0
@@ -2423,12 +2488,18 @@ def run(a, *, hash_cache=None, prompt_cache=None, header_cache=None, dump_dir=No
                 schedule = gdn_gram_once_evidence(diagnostic, side, len(prompt))
             elif a.arm == "gdn-decay-once":
                 schedule = gdn_decay_once_evidence(diagnostic, side, len(prompt))
+            elif a.arm == "gdn-conv-bundle":
+                schedule = gdn_bundle_evidence(diagnostic, side, len(prompt))
+            elif a.arm == "moe-route-wave8":
+                schedule = moe_wave8_evidence(diagnostic, side, len(prompt))
             elif a.arm in GDN_R17_KINDS:
                 schedule = gdn_r17_once_evidence(diagnostic, a.arm, side, len(prompt))
             elif a.arm == "qsa-rope-share":
                 schedule = qsa_r17_rope_evidence(diagnostic, side, len(prompt))
             elif a.arm == "h11p-pair-prefix":
                 schedule = h11p_pair_prefix_evidence(diagnostic, side, len(prompt))
+            elif a.arm in H11P_FOLD_ARMS:
+                schedule = h11p_fold_evidence(diagnostic, side, len(prompt), H11P_FOLD_ARMS[a.arm])
             elif a.arm == "qsa-identity-rows":
                 schedule = qsa_identity_rows_evidence(diagnostic, side, len(prompt))
             elif a.arm == "qsa-index-tail":

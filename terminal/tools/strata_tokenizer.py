@@ -22,6 +22,7 @@ if sys.platform == "win32":
 
 import bisect
 import heapq
+from collections import OrderedDict, deque
 from codecs import charmap_decode
 from itertools import zip_longest
 import json
@@ -260,8 +261,10 @@ class Tokenizer:
         self._piece_ids: dict[str, list[int]] = {}
         # New pieces enter the trial zone; a repeated lookup promotes them to hot,
         # and a full cache evicts trial entries before hot ones.
-        self._piece_trial: dict[str, None] = {}
-        self._piece_hot: dict[str, None] = {}
+        # next(iter(dict)) repeatedly walks deleted slots from the start
+        # under churn. Trial needs arbitrary promotion; hot is FIFO only.
+        self._piece_trial: OrderedDict[str, None] = OrderedDict()
+        self._piece_hot: deque[str] = deque()
         self._piece_lock = threading.Lock()  # mutations spanning the three cache dictionaries
         self._bytes_cache: dict[int, bytes] = {}
         # How far a special-token match can look ahead of where it starts (PromptEncoder's margin).
@@ -374,8 +377,6 @@ class Tokenizer:
         no longer the ones it was pushed with is stale and skipped."""
         parts = list(word)
         n = len(parts)
-        nxt = list(range(1, n)) + [-1]
-        prv = list(range(-1, n - 1))
         ranks_get = self.ranks.get
         heappop = heapq.heappop
         heappush = heapq.heappush
@@ -384,6 +385,11 @@ class Tokenizer:
             r = ranks_get((parts[i], parts[i + 1]))
             if r is not None:
                 heap.append((r, i, parts[i], parts[i + 1]))
+        if not heap:
+            return parts
+        nxt = list(range(1, n + 1))
+        nxt[-1] = -1
+        prv = list(range(-1, n - 1))
         heapq.heapify(heap)
         while heap:
             r, i, left, right = heappop(heap)
@@ -432,9 +438,7 @@ class Tokenizer:
             if piece in ids:
                 return
             while len(ids) >= max_cache:
-                zone = trial if trial else hot
-                old = next(iter(zone))
-                del zone[old]
+                old = trial.popitem(last=False)[0] if trial else hot.popleft()
                 del ids[old]
             ids[piece] = got
             trial[piece] = None
@@ -478,7 +482,7 @@ class Tokenizer:
                 with cache_lock:
                     if piece in trial:
                         del trial[piece]
-                        hot[piece] = None
+                        hot.append(piece)
             out_extend(got)
         return out
 
@@ -623,12 +627,16 @@ class Tokenizer:
 def common_prefix_len(a: str, b: str) -> int:
     """Length of the longest common prefix, by slices (C speed) rather than a loop over characters."""
     n = min(len(a), len(b))
+    # Append-only turns need no slices. For edits each probe copies
+    # at most 64 KiB per operand even with four-byte Python characters.
+    if n >= 4096 and (a.startswith(b) if len(a) >= len(b) else b.startswith(a)):
+        return n
     lo, step = 0, 4096
     while lo < n:                                       # whole chunks first, doubling
         hi = min(n, lo + step)
         if a[lo:hi] != b[lo:hi]:
             break
-        lo, step = hi, min(step * 2, 1 << 20)
+        lo, step = hi, min(step * 2, 16384)
     else:
         return n
     while hi - lo > 1:                                  # the first difference is in [lo, hi): bisect it
@@ -691,32 +699,44 @@ class PromptEncoder:
         self.lock = threading.Lock()
         self.last_reused = 0                            # characters taken from an earlier prompt (for tests)
 
-    def encode(self, text: str, plain=(), store: bool = True) -> list[int]:
-        plain = tuple(sorted(plain))
+    def _source(self, text, plain, promote=False):
+        """Return (exact hit, source, mark index, char cut, ID cut, shifted spans).
+
+        Count and encode must use identical margins and tie-breaking. Check
+        every exact hit before probing other clients' long shared prefixes.
+        """
         with self.lock:
             entries = self.entries                      # replaced, never changed in place
-        margin = max(0, self.tok.max_special_len - 1)
-        src, cut_k = None, -1
         for e in entries:
             if e[0] == text and e[1] == plain:
-                # Complete input equality needs no special boundary or
-                # look-ahead. Never resurrect a concurrently forgotten item.
-                if store and e is not entries[0]:
+                if promote and e is not entries[0]:
                     with self.lock:
                         if any(item is e for item in self.entries):
                             self.entries = [e] + [item for item in self.entries if item is not e]
-                self.last_reused = len(text)
-                return list(e[2])
+                return True, e, -1, len(text), len(e[2]), ()
+        margin = max(0, self.tok.max_special_len - 1)
+        src, cut_k = None, -1
+        best = -1
+        for e in entries:
+            # Entries without a usable mark cannot supply any IDs. A tie
+            # must keep the earlier entry, including on a concurrent forget.
+            if not e[3] or e[3][-1] <= best or min(len(e[0]), len(text)) - margin <= best:
+                continue
             same = plain_agree_until(e[1], plain, common_prefix_len(e[0], text))
-            k = bisect.bisect_right(e[3], same - margin) - 1   # the last boundary c with c <= same - margin
-            if k >= 0 and (src is None or e[3][k] > src[3][cut_k]):
-                src, cut_k = e, k
+            k = bisect.bisect_right(e[3], same - margin) - 1
+            if k >= 0 and e[3][k] > best:
+                src, cut_k, best = e, k, e[3][k]
         if src is None:
-            c = n = 0
-            rest = plain
-        else:
-            c, n = src[3][cut_k], src[4][cut_k]
-            rest = tuple((max(x - c, 0), y - c) for x, y in plain if y > c)
+            return False, None, -1, 0, 0, plain
+        rest = tuple((max(x - best, 0), y - best) for x, y in plain if y > best)
+        return False, src, cut_k, best, src[4][cut_k], rest
+
+    def encode(self, text: str, plain=(), store: bool = True) -> list[int]:
+        plain = tuple(sorted(plain))
+        exact, src, cut_k, c, n, rest = self._source(text, plain, promote=store)
+        if exact:
+            self.last_reused = c
+            return list(src[2])
         # A count-only request consumes no new marks. Keep support for
         # external tokenizers whose only promised API is encode_marked.
         if not store and type(self.tok) is Tokenizer:
@@ -749,24 +769,10 @@ class PromptEncoder:
         """Token count of `text` with the same prefix reuse as encode(..., store=False), without copying the
         prefix's ids or storing an entry."""
         plain = tuple(sorted(plain))
-        with self.lock:
-            entries = self.entries
-        margin = max(0, self.tok.max_special_len - 1)
-        src, cut_k = None, -1
-        for e in entries:
-            if e[0] == text and e[1] == plain:
-                self.last_reused = len(text)
-                return len(e[2])
-            same = plain_agree_until(e[1], plain, common_prefix_len(e[0], text))
-            k = bisect.bisect_right(e[3], same - margin) - 1
-            if k >= 0 and (src is None or e[3][k] > src[3][cut_k]):
-                src, cut_k = e, k
-        if src is None:
-            c = n = 0
-            rest = plain
-        else:
-            c, n = src[3][cut_k], src[4][cut_k]
-            rest = tuple((max(x - c, 0), y - c) for x, y in plain if y > c)
+        exact, _, _, c, n, rest = self._source(text, plain)
+        if exact:
+            self.last_reused = c
+            return n
         encode_count = getattr(self.tok, "encode_count", None)
         if encode_count is not None:
             tail = encode_count(text[c:], parse_special=True, plain=rest)

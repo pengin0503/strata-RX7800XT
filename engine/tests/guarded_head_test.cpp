@@ -10,6 +10,36 @@ static_assert(g::stripes == head_fixture::stripes);
 
 namespace q = strata::kernels::q6_head_reduce;
 
+static int check_q6_wide() {
+    for (int t : {1, 2, 3}) for (int vocab : {65536, 95324, 248320}) {
+        CHECK(q::wide_rows("1", 2048, vocab, t) == 1 && q::wide_rows("2", 2048, vocab, t) == 2);
+        CHECK(!q::wide_rows(nullptr, 2048, vocab, t) && !q::wide_rows("2x", 2048, vocab, t));
+        CHECK(!q::wide_rows("2", 1024, vocab, t) && !q::wide_rows("1", 2048, 65535, t));
+        CHECK(!q::wide_rows("2", 2048, vocab + 1, t));
+    }
+    CHECK(!q::wide_rows("2", 2048, q::vocab, 0) && !q::wide_rows("1", 2048, q::vocab, 4));
+    CHECK(!q::wide_rows("0", 2048, q::vocab, 1) && !q::wide_rows("3", 2048, q::vocab, 1));
+    // Independent Q6_K v1 addressing. Check both byte orders of adjacent
+    // signed scale pairs and every phase of the 210-byte block stride.
+    alignas(8) uint8_t w[8 * 210 + 6];
+    for (int seed = 0; seed < 256; ++seed) {
+        for (size_t i = 0; i < sizeof(w); ++i) w[i] = uint8_t(seed + i * 37);
+        for (int sb = 0; sb < 8; ++sb) for (int pad = 0; pad < 8; pad += 2) {
+            const auto* b = w + pad + 210 * sb;
+            uint64_t tile[26];
+            for (int i = 0; i < 26; ++i) std::memcpy(tile + i, b + i * 8, 8);
+            for (int l = 0; l < 32; ++l) {
+                const int h = l / 16, g = l / 4 % 4, off = l % 4 * 8;
+                const int sc = h * 8 + 2 * g + off / 16;
+                CHECK(!std::memcmp(tile + q::low_lane(l), b + h * 64 + (g % 2) * 32 + off, 8));
+                CHECK(!std::memcmp(tile + q::high_lane(l), b + 128 + h * 32 + off, 8));
+                CHECK(q::scale_byte(tile[q::scale_lane(l)], l) == int(int8_t(b[192 + sc])));
+            }
+        }
+    }
+    return 0;
+}
+
 static int check_partial_head() {
     constexpr int n = q::vocab;
     constexpr float neg = -std::numeric_limits<float>::infinity();
@@ -65,6 +95,7 @@ static int check_partial_head() {
 }
 
 int main() {
+    CHECK(check_q6_wide() == 0);
     CHECK(check_partial_head() == 0);
     for (int n : {-1, 0, 4095, 524289, std::numeric_limits<int>::max()}) CHECK(!g::plan(n).blocks());
     size_t ranges = 0;

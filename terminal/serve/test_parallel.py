@@ -1358,7 +1358,7 @@ class BatchDraftCounters(FakeEngineCase):
 
 
 class EngineOwnedDefaults(unittest.TestCase):
-    """The parallel stack, the GDN speedups, the Q8_0 hyper-connection read and the Metal fp16 windows are the engine's own defaults
+    """The parallel stack, the GDN speedups and the Metal fp16 windows are the engine's own defaults
     (src/core/arch_defaults.cpp, generate.cpp): the server adds none of them, and a value the config or the shell sets still reaches the engine."""
     NAMES = ("STRATA_CKPT_POOL", "STRATA_CKPT_POOL_READY", "STRATA_SLOT_CKPT_MOVE", "STRATA_SLOT_COPY_DIRECT", "STRATA_SLOT_COPY_BATCHSYNC",
              "STRATA_BATCH_GDN_GROUPS", "STRATA_BATCH_ATTN_ROWS", "STRATA_BATCH_SELF_COMMIT", "STRATA_QSA_SLOTS",
@@ -1377,7 +1377,10 @@ class EngineOwnedDefaults(unittest.TestCase):
         for cfg in ({"parallel": 8, "args": []}, {"args": ["--batch", "4"]}, {"parallel": 8, "args": [], "backend": "hip"}, {}):
             env = self.env_for(cfg)
             for k in self.NAMES:
-                self.assertNotIn(k, env, (k, cfg))
+                if k == "STRATA_HC_Q8" and server._is_rx7800xt_linux_hip_active(cfg):
+                    self.assertEqual(env.get(k), "0", (k, cfg))
+                else:
+                    self.assertNotIn(k, env, (k, cfg))
 
     def test_explicit_values_reach_the_engine(self):
         env = self.env_for({"parallel": 8, "args": [], "env": {"STRATA_BATCH_GDN_GROUPS": "0"}}, {"STRATA_CKPT_POOL": "0"})

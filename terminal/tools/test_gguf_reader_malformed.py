@@ -134,6 +134,41 @@ class ReaderCompatibility(unittest.TestCase):
         self.assertEqual((g.tensors[0].name, g.tensors[0].shape, g.tensors[0].expected_bytes()), ('w', [8], 32))
         S.check_shards([self.path])
 
+    def test_header_projection_matches_full_tensor_directory_and_kept_keys(self):
+        string_array = gstr(b"tokenizer.ggml.tokens") + struct.pack("<IIQ", 9, 8, 1024) + gstr(b"abc") * 1024
+        numeric_array = gstr(b"tokenizer.ggml.types") + struct.pack("<IIQ", 9, 5, 1024) + bytes(4096)
+        keep = gstr(b"general.name") + struct.pack("<I", 8) + gstr(b"Swift")
+        align = gstr(b"general.alignment") + struct.pack("<II", 4, 64)
+        self.path.write_bytes(header(1, string_array + numeric_array + keep + align, 4) + tensor(b"out", 8, 0, 0))
+        full = GGUFFile(self.path)
+        with mock.patch.object(GGUFFile, "_read", autospec=True, side_effect=GGUFFile._read) as read:
+            projected = GGUFFile(self.path, keep_metadata={"general.name"}.__contains__)
+        self.assertEqual(projected.metadata, {"general.name": "Swift", "general.alignment": 64})
+        self.assertEqual((projected.tensors, projected.data_start), (full.tensors, full.data_start))
+        self.assertTrue(all(c.args[-1] != 4096 for c in read.call_args_list))
+        self.assertEqual(sum(c.args[-1] == 3 for c in read.call_args_list), 1)  # tensor name only
+
+    def test_legacy_value_override_remains_compatible(self):
+        class Directory(GGUFFile):
+            def _value(self, handle):
+                self.offset_before_value = self._pos
+                return super()._value(handle)
+
+        kv = gstr(b"general.file_type") + struct.pack("<II", 4, 7)
+        self.path.write_bytes(header(0, kv, 1))
+        parsed = Directory(self.path)
+        self.assertEqual(parsed.metadata, {"general.file_type": 7})
+        self.assertEqual(parsed.offset_before_value, len(header(0)) + len(gstr(b"general.file_type")))
+
+    def test_projection_still_checks_omitted_lengths_and_types(self):
+        omitted = gstr(b"omit")
+        for raw in (struct.pack("<IQ", 8, 999), struct.pack("<IIQ", 9, 5, 1024),
+                    struct.pack("<IIQ", 9, 8, 1) + gstr(b"abc")[:-1],
+                    struct.pack("<IIQ", 9, 99, 0), struct.pack("<I", 99)):
+            with self.subTest(raw=raw), self.assertRaises(ValueError):
+                self.path.write_bytes(header(0, omitted + raw, 1))
+                GGUFFile(self.path, keep_metadata=lambda _: False)
+
     def test_metadata_only_file_needs_no_alignment_padding(self):
         raw = header(0, gstr(b'general.name') + struct.pack('<I', 8) + gstr(b't'), 1)
         self.path.write_bytes(raw)

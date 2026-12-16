@@ -69,7 +69,7 @@ void stripe_case(int ctx, int rows, int pitch) {
 void query_suffix() {
     using namespace strata::kernels;
     const auto slab = qsa_score_slab(2050, 256, false);
-    CHECK(!qsa_query_dead_rows(slab, nullptr, 8191, 2051));
+    CHECK(!qsa_dense_batches(slab, nullptr, 8191, 2051));
     int schedules = 0;
     for (int p0 : {0, 1, 3, 4, 257, 511, 1024, 1987, 2049, 2051})
         for (int t : {1, 64, 255, 256, 2051, 2052, 2111, 2112, 2113, 4097, 8191}) {
@@ -83,8 +83,8 @@ void query_suffix() {
             }
             for (bool compact : {false, true}) for (int batch : {16, 33, 64, 127, 256}) {
                 auto plan = qsa_score_slab(2570, batch, compact);
-                const auto dense = qsa_dense_score_free_prefix(steps.data(), t, 2051);
-                const auto dead = qsa_query_dead_rows(plan, steps.data(), t, dense);
+                const auto dense = qsa_dense_batches(plan, steps.data(), t, 2051);
+                const auto dead = qsa_query_dead_rows(t, dense);
                 int live = t;
                 for (int r = 0; r < t;) {
                     auto nb = qsa_score_batch(plan, steps.data(), t, r).rows;
@@ -93,6 +93,9 @@ void query_suffix() {
                     r += int(nb);
                 }
                 const int expected = live == t || t - live < 64 ? 0 : (live / 64) * 64;
+                // The single identity launch must cover exactly the old
+                // whole batches, never the dense part of a straddling tile.
+                CHECK(dense == live);
                 CHECK(dead == expected);
                 CHECK(dead % 64 == 0 && dead <= live);
                 // Recover each projected row and the absolute RoPE position

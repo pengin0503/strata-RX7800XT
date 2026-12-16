@@ -1,5 +1,7 @@
 #pragma once
 
+#include "strata/common/rdna3_wave32_primitives.hpp"
+
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -22,7 +24,7 @@
 namespace strata::kernels::r22 {
 
 // Target hardware constants: AMD Radeon RX 7800 XT (gfx1101, RDNA3)
-inline constexpr std::uint32_t kWave32Size = 32U;
+using strata::common::kWave32Size;
 inline constexpr std::uint32_t kComputeUnits = 60U;
 inline constexpr std::uint64_t kMallCacheBytes = 64ULL * 1024ULL * 1024ULL;
 inline constexpr std::size_t kLdsAlignmentBytes = 16U;

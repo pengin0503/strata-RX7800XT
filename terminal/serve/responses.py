@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import base64
 import copy
+import io
 import json
 import math
 import re
@@ -692,6 +693,7 @@ class Assembler:
         self.prompt_tokens = prompt_tokens
         self.seq = 0
         self.item = None                             # the open output item
+        self._fragments = None                      # open item, not yet materialized for the wire
         self.json_text = []                          # structured output: the answer, held until it is checked
         self.called = False                          # a tool call was made: this turn is not the final answer
         reasoning = req.get("reasoning") if isinstance(req.get("reasoning"), dict) else {}
@@ -714,7 +716,17 @@ class Assembler:
         self.seq += 1
         return e
 
+    def _materialize(self):
+        # Only snapshots (including keep-alives and failure) and closing
+        # need the full item. A delta must not recopy every previous one.
+        if self._fragments is not None:
+            if self.item["type"] == "function_call":
+                self.item["arguments"] = self._fragments.getvalue()
+            else:
+                self.item["content"][0]["text"] = self._fragments.getvalue()
+
     def snapshot(self) -> dict:
+        self._materialize()
         return copy.deepcopy(self.response)
 
     def start(self) -> list[dict]:
@@ -741,6 +753,8 @@ class Assembler:
         return len(self.response["output"]) - 1
 
     def close(self, status=None) -> list[dict]:
+        self._materialize()
+        self._fragments = None
         item, self.item = self.item, None
         if item is None:
             return []
@@ -772,6 +786,11 @@ class Assembler:
         out.append(self.event("response.output_item.done", output_index=at, item=copy.deepcopy(item)))
         return out
 
+    def _append(self, text):
+        if self._fragments is None:
+            self._fragments = io.StringIO()
+        self._fragments.write(text)
+
     def feed(self, ev: Event) -> list[dict]:
         out = []
         kind = ev.kind
@@ -782,7 +801,7 @@ class Assembler:
                 out += self.close()
                 out += self._open({"id": new_id("rs"), "type": "reasoning", "status": "in_progress", "summary": [],
                                    "content": [{"type": "reasoning_text", "text": ""}]})
-            self.item["content"][0]["text"] += ev.text
+            self._append(ev.text)
             out.append(self.event("response.reasoning_text.delta", item_id=self.item["id"], output_index=self.index,
                                   content_index=0, delta=ev.text))
         elif kind == "content":
@@ -796,7 +815,7 @@ class Assembler:
                 out += self.close()
                 out += self._open({"id": new_id("msg"), "type": "message", "status": "in_progress",
                                    "role": "assistant", "content": []})
-            self.item["content"][0]["text"] += ev.text
+            self._append(ev.text)
             out.append(self.event("response.output_text.delta", item_id=self.item["id"], output_index=self.index,
                                   content_index=0, delta=ev.text, logprobs=[]))
         elif kind == "tool_start":
@@ -809,7 +828,7 @@ class Assembler:
                 return out
             delta = ev.text or ""
             if item["type"] == "function_call":         # a custom tool's input is sent whole, at its end
-                item["arguments"] += delta
+                self._append(delta)
                 out.append(self.event("response.function_call_arguments.delta", item_id=item["id"],
                                       output_index=self.index, delta=delta))
         elif kind == "tool_call":
@@ -919,6 +938,8 @@ class Assembler:
     def failed(self, message: str, code: str = "server_error") -> dict:
         """response.failed: an error after the stream started (the HTTP status is already sent)."""
         if self.item is not None:
+            self._materialize()
+            self._fragments = None
             self.item["status"] = "incomplete"
             self.item = None
         self.response["status"] = "failed"

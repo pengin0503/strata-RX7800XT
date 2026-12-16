@@ -9,6 +9,8 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <cmath>
+#include <cfloat>
 #include <numeric>
 #include <random>
 #include <vector>
@@ -86,6 +88,37 @@ static void parity(int n, int k, int experts, int pattern, std::mt19937& rng) {
             expected += weight * projected(ref_src[ref_slot[i]], ids[i]);
         }
         assert(std::memcmp(&actual, &expected, sizeof(float)) == 0);  // the original routed-rank accumulation order
+    }
+}
+
+static void qsa_stage_prefix() {
+    // The staging pool belongs to one layer at a time. Compare all live
+    // cells with a fresh prefix upload after every partial-page append.
+    for (int page : {4, 16, 64}) {
+        int host[2][128], stage[128]{};
+        std::iota(host[0], host[0] + 128, 100);
+        std::iota(host[1], host[1] + 128, 300);
+        LmKvPrefix prefix;
+        int token = 500;
+        auto append = [&](int seg, int pos, int n, bool eligible, bool reuse) {
+            assert(prefix.advance(seg, pos, n, eligible) == reuse);
+            if (!reuse) std::copy_n(host[seg], ((pos + page - 1) / page) * page, stage);
+            for (int i = pos; i < pos + n; ++i) host[seg][i] = stage[i] = token++;
+            assert(std::equal(stage, stage + pos + n, host[seg]));
+        };
+        append(0, 7, 8, true, false);
+        append(0, 15, 1, true, true);
+        append(0, 16, 23, true, true);
+        append(1, 39, 1, true, false);
+        append(1, 41, 2, true, false);
+        append(1, 42, 4, true, false);
+        append(1, 46, 1, false, false);
+        append(1, 47, 1, true, false);
+        append(1, 48, 1, true, true);
+        prefix = {}; // next layer or super-chunk
+        append(1, 49, 1, true, false);
+        assert(!prefix.advance(1, 50, INT64_MAX, true));
+        assert(!prefix.advance(1, 50, 1, true));
     }
 }
 
@@ -232,9 +265,44 @@ static void h11p_pairs() {
     assert(h11p_pair_count(INT32_MAX) == INT32_MAX / 2 + 1);
 }
 
+// Use rounded probabilities, including ties across lanes and repeated
+// winners in the same lane. Compare the split reduction against a stable
+// full sort and the original lane-owned denominator (not a rank sum).
+static void route_wave8_oracle() {
+    std::mt19937 rng(21254);
+    for (int test = 0; test < 2048; ++test) {
+        float p[256], lanes[32][8], ref[32]{}, got[32]{};
+        int ids[256];
+        for (int i = 0; i < 256; ++i) {
+            float a = float(rng() % 4096) / 4096.0f;
+            if (test % 8 == 0) a = -FLT_MAX; // sanitized all-NaN row
+            if (test % 8 == 1) a = i % 32 == 31 ? 0.5f : 0.0f;
+            if (test % 8 == 2) a = float(rng() % 3) * 0.125f;
+            if (test % 8 == 3) a = i < 7 ? 1.f : i < 9 ? 0.5f : 0.f;
+            if (test % 8 == 4) a = i % 32 == 0 ? std::ldexp(1.f, -i / 8) : 0.f;
+            ids[i] = i;
+            p[i] = lanes[i % 32][i / 32] = a;
+        }
+        std::stable_sort(ids, ids+256, [&](int i, int j) { return p[i] > p[j]; });
+        for (int rank = 0; rank < 8; ++rank) {
+            float score = -INFINITY;
+            for (auto& lane : lanes) score = std::max(score, *std::max_element(lane, lane+8));
+            int winner = 256;
+            for (int l = 0; l < 32; ++l) winner = std::min(winner, moe_wave8_candidate(lanes[l], score, l));
+            assert(winner == ids[rank] && score == p[ids[rank]]);
+            for (int l = 0; l < 32; ++l) moe_wave8_remove(lanes[l], winner, l);
+            ref[ids[rank] & 31] += p[ids[rank]];
+            got[winner & 31] += score;
+        }
+        assert(std::memcmp(ref, got, sizeof(ref)) == 0);
+    }
+}
+
 int main() {
+    route_wave8_oracle();
     h11p_pairs();
     metadata_guards();
+    qsa_stage_prefix();
     qsa_super_steps();
     ple_key_reuse();
     assert(!route_tiles(kRouteMinEntries - 1, 256).tiles);

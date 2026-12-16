@@ -1,10 +1,6 @@
 # R24 GPU-MCU Lane 02: AQL Packet Publication, Doorbell Controller & Dual-Lane Chain Counter
 
-- **Target**: AMD Radeon RX 7800 XT (`gfx1101`, RDNA3, 30 WGP / 60 CU, Wave32)
-- **Platform**: Ubuntu 24.04.5 LTS, ROCm 10.2
-- **Namespace**: `strata::r24::gpu_mcu`
-- **Header**: `engine/gpu_mcu/r24_aql_doorbell_chain.hpp`
-- **Verification**: `tests/r24_aql_doorbell_chain_test.cpp`
+[R24 host verification](LANE_10_R24_GPU_MCU_MASTER_SUMMARY.md#host-verification) · [Source](../../engine/gpu_mcu/r24_aql_doorbell_chain.hpp) · [Test](../../tests/r24_aql_doorbell_chain_test.cpp)
 
 ## 1. Architecture Overview
 
@@ -12,7 +8,7 @@ Lane 02 implements the clean-room, header-only C++20 AQL dispatch publication pa
 
 ### Device (`gfx1101`) vs. Host Primitives
 
-Under `#ifdef __HIPCC__` (device compile), `strata::r24::gpu_mcu::primitives` lowers directly to RDNA3 ISA / Clang scoped atomics:
+Under `__HIPCC__ && __HIP_DEVICE_COMPILE__`, `strata::r24::gpu_mcu::primitives` lowers directly to RDNA3 ISA / Clang scoped atomics:
 - `__scoped_atomic_store_n` / `__scoped_atomic_load_n` with `__MEMORY_SCOPE_SYSTEM`
 - `__builtin_amdgcn_s_sleep` for bounded spin-wait backoff
 - `s_waitcnt vmcnt(0) lgkmcnt(0)` before system-visible completion and doorbell stores

@@ -504,57 +504,6 @@ struct PageIndex {
         while (n / 2 < estimate) n *= 2;
         slots.assign(n, EMPTY);
     }
-    // After deduplication the hash table is dead and already has room
-    // for two index arrays. Stable byte passes on one representative row
-    // per distinct starting page give the exact 64-bit page order (positive
-    // row stride). Permute jobs once after ordering, not per pass.
-    void order(std::vector<Job>& jobs, bool indexed) {
-        const size_t n = jobs.size();
-        const auto less = [](const Job& a, const Job& b) { return a.offset < b.offset; };
-        if (!indexed || n <= 4096 || slots.size() / 2 < n) {
-            std::sort(jobs.begin(), jobs.end(), less);
-            return;
-        }
-        if (std::is_sorted(jobs.begin(), jobs.end(), less)) return;
-        uint32_t* source = slots.data();
-        uint32_t* target = source + n;
-        uint32_t counts[4][256]{};
-        for (size_t i = 0; i < n; ++i) {
-            const uint32_t row = jobs[i].inline_use.row;
-            source[i] = static_cast<uint32_t>(i);
-            for (unsigned pass = 0; pass < 4; ++pass) ++counts[pass][(row >> (8 * pass)) & 255u];
-        }
-        for (unsigned pass = 0; pass < 4; ++pass) {
-            auto* count = counts[pass];
-            uint32_t next = 0;
-            for (unsigned b = 0; b < 256; ++b) {
-                const uint32_t size = count[b];
-                count[b] = next;
-                next += size;
-            }
-            for (size_t i = 0; i < n; ++i) {
-                const uint32_t index = source[i];
-                const uint32_t row = jobs[index].inline_use.row;
-                target[count[(row >> (8 * pass)) & 255u]++] = index;
-            }
-            std::swap(source, target);
-        }
-        // source[dst] = original index. Close one cycle at a time, marking
-        // each completed destination as a fixed point in the same buffer.
-        for (size_t at = 0; at < n; ++at) {
-            if (source[at] == at) continue;
-            Job first = std::move(jobs[at]);
-            size_t dst = at;
-            while (source[dst] != at) {
-                const size_t src = source[dst];
-                jobs[dst] = std::move(jobs[src]);
-                source[dst] = static_cast<uint32_t>(dst);
-                dst = src;
-            }
-            jobs[dst] = std::move(first);
-            source[dst] = static_cast<uint32_t>(dst);
-        }
-    }
     // Returns jobs.size() when the caller must append the new job.
     size_t index(uint64_t page, const std::vector<Job>& jobs) {
         size_t i = probe(page, jobs);
@@ -624,7 +573,6 @@ struct PleReader::Impl {
     std::vector<TicketSlot> tickets;      // flat active tickets (pre-reserved; zero heap alloc on issue/collect)
     PageIndex scratch_by_page;
     std::vector<Job> scratch_jobs;        // reusable batch job buffer (zero-alloc steady state)
-    std::vector<PleJobOrderEntry> scratch_order;
     bool indexed_job_order = false;
     bool compact_plan = false;
     bool compact_streamed = false;
@@ -640,8 +588,10 @@ struct PleReader::Impl {
     bool lookahead_enabled = false;
     bool lookahead_ready = false;
     std::vector<uint64_t> lookahead_pages;
-    std::vector<uint32_t> lookahead_want, lookahead_keys;
-    std::vector<uint8_t> lookahead_raw, lookahead_valid;
+    std::vector<uint32_t> lookahead_keys;
+    std::vector<uint8_t> lookahead_valid;
+    std::unique_ptr<uint8_t[]> lookahead_raw;
+    size_t lookahead_capacity = 0;
     uint32_t next_ticket = 1;
     RowCache cache;
     std::unique_ptr<PleRetiredPages> retired_pages;  // indexes only free, completed I/O slots
@@ -895,14 +845,15 @@ struct PleReader::Impl {
         lookahead_ready = false;
         lookahead_keys.clear();
         lookahead_valid.clear();
-        lookahead_raw.clear();
+        // The payload is private scratch. Only a complete copy and a
+        // freshly set valid bit can expose a row in a subsequent ticket.
     }
 
     // Filter next-chunk IDs using the exact union of required pages. A row
     // straddling two independently requested pages is still only kept if
     // a single actual queued extent contains it. Nothing here extends I/O.
     size_t plan_lookahead(size_t requests, const uint32_t* rows, size_t n) {
-        lookahead_want.clear();
+        lookahead_keys.clear();
         if (!lookahead_enabled || !rows || n < LOOKAHEAD_MIN_HITS || n > COMPACT_MAX_ROWS ||
             requests < (1u << 18) || compact_keys.size() < requests / 3) return 0;
         const size_t max_rows = LOOKAHEAD_BYTES / row_bytes;
@@ -936,27 +887,27 @@ struct PleReader::Impl {
         // keys. Keep this read-only experiment for dense demand windows.
         if (covered_pages * 20 < pages) return 0;
         const size_t cap = std::min(n, max_rows * 2);
-        for (size_t i = 0; i < n && lookahead_want.size() < cap; ++i) {
+        for (size_t i = 0; i < n && lookahead_keys.size() < cap; ++i) {
             if (rows[i] >= n_rows) continue;
             const uint64_t at = table_offset + (uint64_t)rows[i] * row_bytes;
             if (has(at / PAGE) && has((at + row_bytes - 1) / PAGE) && !cache.find(rows[i], false))
-                lookahead_want.push_back(rows[i]);
+                lookahead_keys.push_back(rows[i]);
         }
-        if (lookahead_want.size() < LOOKAHEAD_MIN_HITS) return 0;
-        std::sort(lookahead_want.begin(), lookahead_want.end());
-        lookahead_want.erase(std::unique(lookahead_want.begin(), lookahead_want.end()), lookahead_want.end());
+        if (lookahead_keys.size() < LOOKAHEAD_MIN_HITS) return 0;
+        std::sort(lookahead_keys.begin(), lookahead_keys.end());
+        lookahead_keys.erase(std::unique(lookahead_keys.begin(), lookahead_keys.end()), lookahead_keys.end());
         // Exact current demands already enter the normal cache. Spend this
         // separate budget on other rows on those pages, not copies of hits.
         if (cache.sets) {
             size_t i = 0, kept = 0;
-            for (const uint32_t row : lookahead_want) {
+            for (const uint32_t row : lookahead_keys) {
                 while (i < compact_keys.size() && (compact_keys[i] >> 32) < row) ++i;
                 if (i == compact_keys.size() || (compact_keys[i] >> 32) != row)
-                    lookahead_want[kept++] = row;
+                    lookahead_keys[kept++] = row;
             }
-            lookahead_want.resize(kept);
+            lookahead_keys.resize(kept);
         }
-        return lookahead_want.size() >= LOOKAHEAD_MIN_HITS ? std::min(max_rows, lookahead_want.size()) : 0;
+        return lookahead_keys.size() >= LOOKAHEAD_MIN_HITS ? std::min(max_rows, lookahead_keys.size()) : 0;
     }
 
     void use_lookahead(uint8_t* out) {
@@ -967,7 +918,7 @@ struct PleReader::Impl {
             while (h < lookahead_keys.size() && lookahead_keys[h] < row) ++h;
             if (h < lookahead_keys.size() && lookahead_keys[h] == row && lookahead_valid[h]) {
                 const size_t dst = static_cast<size_t>(static_cast<uint32_t>(key)) * row_bytes;
-                std::memcpy(out + dst, lookahead_raw.data() + h * row_bytes, row_bytes);
+                std::memcpy(out + dst, lookahead_raw.get() + h * row_bytes, row_bytes);
                 ++stats.lookahead_hits;
             } else {
                 compact_keys[kept++] = key;
@@ -1124,20 +1075,13 @@ struct PleReader::Impl {
         if (keys.size() < 256) {
             std::sort(keys.begin(), keys.end());
         } else if (!std::is_sorted(keys.begin(), keys.end())) {
-            uint32_t counts[4][256]{};
-            for (const uint64_t key : keys)
-                for (unsigned p = 0; p < 4; ++p) ++counts[p][(key >> (32 + p * 8)) & 255u];
+            PleRowRadix digits;
+            for (const uint64_t key : keys) digits.add(static_cast<uint32_t>(key >> 32));
             if (compact_sort.capacity() < keys.size()) compact_sort.reserve(keys.size());
             compact_sort.resize(keys.size());
             for (unsigned p = 0; p < 4; ++p) {
-                auto* count = counts[p];
-                if (std::any_of(count, count + 256, [&](uint32_t x) { return x == keys.size(); })) continue;
-                uint32_t pos = 0;
-                for (unsigned b = 0; b < 256; ++b) {
-                    const uint32_t size = count[b];
-                    count[b] = pos;
-                    pos += size;
-                }
+                auto* count = digits.positions(p, static_cast<uint32_t>(keys.front() >> 32), keys.size());
+                if (!count) continue;
                 for (const uint64_t key : keys) compact_sort[count[(key >> (32 + p * 8)) & 255u]++] = key;
                 keys.swap(compact_sort);
             }
@@ -1149,11 +1093,16 @@ struct PleReader::Impl {
             try {
                 lookahead_limit = plan_lookahead(n, next_rows, next_n);
                 if (lookahead_limit) {
-                    lookahead_keys.reserve(lookahead_limit);
                     const size_t bytes = lookahead_limit * rb;
-                    if (lookahead_raw.capacity() < bytes) lookahead_raw.reserve(bytes);
-                    lookahead_raw.resize(bytes);
+                    if (bytes > lookahead_capacity) {
+                        lookahead_raw.reset();
+                        lookahead_capacity = 0;
+                        lookahead_raw.reset(new uint8_t[bytes]);
+                        lookahead_capacity = bytes;
+                    }
                     lookahead_valid.assign(lookahead_limit, 0);
+                } else {
+                    clear_lookahead(); // a rejected shortlist is not ready to use
                 }
             } catch (const std::bad_alloc&) {
                 // None of the current demand has been queued. Dropping
@@ -1176,24 +1125,28 @@ struct PleReader::Impl {
             return 1;  // virtual queue head; pump adds submitted jobs
         }
         const size_t queue_begin = queue.size();
+        // Compact sorted hints in place before any jobs are visible.
+        // The accepted prefix can never overtake the candidate cursor.
+        uint32_t accepted = 0;
         for (size_t i = 0; i < keys.size();) {
             Job j = next_compact_job(i);
-            j.ranges.hint_first = (uint32_t)lookahead_keys.size();
+            j.ranges.hint_first = accepted;
             if (lookahead_limit) {
                 // Hints borrow actual demand extents. Keep their byte-range
                 // check separate; an optional short row must not fail demand.
-                while (lookahead_pos < lookahead_want.size() && lookahead_keys.size() < lookahead_limit) {
-                    const uint32_t row = lookahead_want[lookahead_pos];
+                while (lookahead_pos < lookahead_keys.size() && accepted < lookahead_limit) {
+                    const uint32_t row = lookahead_keys[lookahead_pos];
                     const uint64_t at = table_offset + static_cast<uint64_t>(row) * rb;
                     if (at < j.offset) { ++lookahead_pos; continue; }
                     if (at - j.offset >= j.length || rb > j.length - (at - j.offset)) break;
-                    lookahead_keys.push_back(row);
+                    lookahead_keys[accepted++] = row;
                     ++lookahead_pos;
                 }
             }
-            j.ranges.hint_end = (uint32_t)lookahead_keys.size();
+            j.ranges.hint_end = accepted;
             queue.push_back(std::move(j));
         }
+        lookahead_keys.resize(accepted);
         return static_cast<uint32_t>(queue.size() - queue_begin);
     }
 
@@ -1271,7 +1224,7 @@ struct PleReader::Impl {
             for (uint32_t h = j.ranges.hint_first; h < j.ranges.hint_end; ++h) {
                 const uint64_t src = table_offset + static_cast<uint64_t>(lookahead_keys[h]) * row_bytes - j.offset;
                 if (src + row_bytes <= c.bytes) {
-                    std::memcpy(lookahead_raw.data() + static_cast<size_t>(h) * row_bytes, buf + src, row_bytes);
+                    std::memcpy(lookahead_raw.get() + static_cast<size_t>(h) * row_bytes, buf + src, row_bytes);
                     lookahead_valid[h] = 1;
                 }
             }
@@ -1795,13 +1748,12 @@ void PleReader::close() {
     std::vector<uint64_t>().swap(m.compact_sort);
     m.clear_lookahead();
     std::vector<uint64_t>().swap(m.lookahead_pages);
-    std::vector<uint32_t>().swap(m.lookahead_want);
     std::vector<uint32_t>().swap(m.lookahead_keys);
-    std::vector<uint8_t>().swap(m.lookahead_raw);
+    m.lookahead_raw.reset();
+    m.lookahead_capacity = 0;
     std::vector<uint8_t>().swap(m.lookahead_valid);
     m.scratch_by_page.clear();
     std::vector<Job>().swap(m.scratch_jobs);
-    std::vector<PleJobOrderEntry>().swap(m.scratch_order);
     m.delayed.clear();
     m.inflight.clear();
     m.free_slots.clear();
@@ -2104,12 +2056,14 @@ PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_
             jobs.push_back(std::move(j));
         }
         // Sorted by offset: prefill chunks then read the SSD in near-sequential order.
+        auto* order = order_ple_jobs(jobs, by_page.slots, m.indexed_job_order);
         if (empty_queue && (!m.indexed_job_order || jobs.size() > 4096)) {
-            by_page.order(jobs, m.indexed_job_order);
+            if (order) permute_ple_jobs(jobs, order);
             n_jobs = static_cast<uint32_t>(jobs.size());
             m.queue.swap(jobs);  // transfer all uses in O(1), without a second full-size buffer
         } else {
-            emit_sorted_ple_jobs(jobs, m.scratch_order, m.indexed_job_order, queue_page);
+            for (size_t i = 0; i < jobs.size(); ++i)
+                queue_page(std::move(jobs[order ? order[i] : i]));
         }
     }
     // Every nonresident in-bounds row contributes at most one dependent

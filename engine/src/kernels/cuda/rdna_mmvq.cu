@@ -269,6 +269,61 @@ __device__ __forceinline__ int dot2(int w0, int w1, const int* q, int acc) {
     return dot4_s8(w1, q[1], acc);
 }
 
+// Full-logit alternative to raw v1. The 210-byte stride only promises
+// halfword alignment; never round a pointer down or read outside the block.
+// 24 lanes load QL/QH and two load the scales, without duplicate owners.
+// Each row keeps v1's lane partition, FMA sequence and ascending reduction.
+template<int NC, int Rows>
+__global__ void STRATA_MMVQ_LAUNCH_BOUNDS(256, 2) rdna_q6k_wide_kernel(
+    const uint8_t* __restrict__ w, const Q81* __restrict__ x, float* __restrict__ y, int n_out) {
+    namespace qr = q6_head_reduce;
+    const int lane = threadIdx.x & 31;
+    const int first = (blockIdx.x * 8 + (threadIdx.x >> 5)) * Rows;
+    if (first >= n_out) return;
+    constexpr int blocks = qr::width / QK;
+    const int qd = (lane >> 2) & 3, hs = 2 * qd, ns = qd >= 2 ? 4 : 0;
+    float acc[Rows][NC] = {};
+#pragma unroll 2
+    for (int sb = 0; sb < blocks; ++sb) {
+        uint64_t act[NC];
+        float scale[NC];
+#pragma unroll
+        for (int c = 0; c < NC; ++c) {
+            const Q81* xb = x + c * (qr::width / 32) + sb * 8 + (lane >> 2);
+            act[c] = ld64u(reinterpret_cast<const uint8_t*>(xb->qs) + (lane & 3) * 8);
+            scale[c] = __low2float(xb->ds);
+        }
+#pragma unroll
+        for (int r = 0; r < Rows; ++r) {
+            const auto* b = w + ((first + r) * blocks + sb) * BB_Q6K;
+            using U64A2 = uint64_t __attribute__((aligned(2), may_alias));
+            const unsigned long long data = lane < 26 ?
+                __builtin_nontemporal_load(reinterpret_cast<const U64A2*>(b + lane * 8)) : 0;
+            const auto lo = __shfl(data, qr::low_lane(lane), 32);
+            const auto hi = __shfl(data, qr::high_lane(lane), 32);
+            const int sc = qr::scale_byte(__shfl(data, qr::scale_lane(lane), 32), lane);
+            const int w0 = q6k_unpack4(uint32_t(lo), uint32_t(hi), ns, hs);
+            const int w1 = q6k_unpack4(uint32_t(lo >> 32), uint32_t(hi >> 32), ns, hs);
+            const float d = __half2float(__ushort_as_half(ld16w<false>(b + 208)));
+            const float ds = d * float(sc);
+#pragma unroll
+            for (int c = 0; c < NC; ++c) {
+                int dot = dot4_s8(w0, int(uint32_t(act[c])), 0);
+                dot = dot4_s8(w1, int(uint32_t(act[c] >> 32)), dot);
+                acc[r][c] = fmaf(ds * scale[c], float(dot), acc[r][c]);
+            }
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < Rows; ++r) {
+#pragma unroll
+        for (int c = 0; c < NC; ++c) {
+            const float v = wsum32(acc[r][c]);
+            if (lane == 0) y[c * n_out + first + r] = v;
+        }
+    }
+}
+
 template <int NC, bool NT = false, int UNR = (NC <= 2 ? 5 : NC <= 4 ? 3 : 2)>
 __global__ void STRATA_MMVQ_LAUNCH_BOUNDS(256, (NC <= 4 ? 2 : 1)) rdna_q6k_kernel(
     const uint8_t* __restrict__ w, const Q81* __restrict__ x, float* __restrict__ y, int n_in, int n_out) {
@@ -842,6 +897,21 @@ bool rdna_q6k_mmvq(const void* w, const void* xq, float* y, int n_in, int n_out,
     const int xs = n_in / 32;
     const bool use_v2 = (env_bits & kEnvQ6kV2) != 0u;
     const bool use_nt = rdna3_use_nt_weights((size_t) n_out * (size_t) (n_in / QK) * BB_Q6K, env_bits);
+    if (use_nt && !use_head_w32 && !use_v2 && n_out >= 65536 && (query_arch_flags() & 8u)) {
+        const int rows = q6_head_reduce::wide_rows(std::getenv("STRATA_RDNA3_Q6K_HEAD_WIDE"), n_in, n_out, ncols);
+        if (rows) {
+            strata::dispatch::kernel(strata::dispatch::kHead, 55 + rows, 14, n_in, n_out, ncols);
+            const unsigned groups = (unsigned(n_out / rows) + 7u) / 8u;
+            auto launch = [&]<int R>() {
+                if (ncols == 1) rdna_q6k_wide_kernel<1, R><<<groups, 256, 0, s>>>(wb, x, y, n_out);
+                else if (ncols == 2) rdna_q6k_wide_kernel<2, R><<<groups, 256, 0, s>>>(wb, x, y, n_out);
+                else rdna_q6k_wide_kernel<3, R><<<groups, 256, 0, s>>>(wb, x, y, n_out);
+            };
+            if (rows == 1) launch.template operator()<1>();
+            else launch.template operator()<2>();
+            return true;
+        }
+    }
     if (use_head_w32 && use_nt && (env_bits & kEnvHeadDpp) != 0 &&
         rdna_q6_head_dpp_mmvq(w, xq, y, n_in, n_out, ncols, stream)) {
         return true;

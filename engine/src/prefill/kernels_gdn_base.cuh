@@ -5,15 +5,20 @@
 static_assert(S == 128, "kernels_gdn_base.cuh: expected S == 128 for RX 7800 XT Wave32 layout");
 
 // ---------------------------------------------------------------- GDN
+__device__ __forceinline__ void gdn_gate_at(const float* ab, const float* dt, const float* ssm_a,
+                                           float* gate, float* beta, int64_t i) {
+    const int64_t t = i / HV, h = i % HV;
+    const float v = ab[t * 2 * HV + h] + dt[h];
+    gate[i] = (v > 20.0f ? v : log1pf(__expf(v))) * ssm_a[h];
+    beta[i] = sigm(ab[t * 2 * HV + HV + h]);
+}
+
 __global__ void __launch_bounds__(256, 4) gdn_gates_kernel(const float* __restrict__ ab, const float* __restrict__ dt,
                                                            const float* __restrict__ ssm_a, float* __restrict__ gate,
                                                            float* __restrict__ beta, int64_t T) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= T * HV) return;
-    const int64_t t = i / HV, h = i % HV;
-    const float v = ab[t * 2 * HV + h] + dt[h];
-    gate[i] = (v > 20.0f ? v : log1pf(__expf(v))) * ssm_a[h];
-    beta[i] = sigm(ab[t * 2 * HV + HV + h]);
+    gdn_gate_at(ab, dt, ssm_a, gate, beta, i);
 }
 
 // One thread per channel, walks the chunk; then a second kernel normalises.

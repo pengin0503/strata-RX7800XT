@@ -1,19 +1,15 @@
 # R24 GPU-MCU Lane 09: Online In-WGP Hidden-State Monitoring & Real-Time Vector Steering
 
-**Target Platform**: AMD Radeon RX 7800 XT (`gfx1101`, RDNA3, 30 WGP / 60 CU, Wave32, 64 KiB CTA-LDS cap) on Ubuntu 24.04.5 LTS / ROCm 10.2  
-**Repository**: `pengin0503/strata-RX7800XT`  
-**Phase / Track**: Phase 3 — Track A (Read-Only Passive Monitor, `Delta-KLD = 0.0`) & Track B (Opt-In Online Vector Steering, default-OFF)  
-**Header**: `engine/gpu_mcu/r24_online_hidden_monitor_steering.hpp` (`namespace strata::r24::gpu_mcu`)  
-**Unit Test**: `tests/r24_online_hidden_monitor_steering_test.cpp`
+[R24 host verification](LANE_10_R24_GPU_MCU_MASTER_SUMMARY.md#host-verification) · [Source](../../engine/gpu_mcu/r24_online_hidden_monitor_steering.hpp) · [Test](../../tests/r24_online_hidden_monitor_steering_test.cpp)
 
 ## 1. Architecture Overview
 
-Lane 09 implements Point 3 of the R24 GPU-MCU architecture: between-layer hidden-state introspection and optional real-time concept/refusal vector steering executed directly inside the dedicated **Control WGP** (256 threads = 8 Wave32s) with zero CPU roundtrip and no bulk activation dump to host RAM.
+Lane 09 models the proposed GPU-MCU path: between-layer hidden-state introspection and optional real-time concept/refusal vector steering executed directly inside the dedicated **Control WGP** (256 threads = 8 Wave32s) with zero CPU roundtrip and no bulk activation dump to host RAM.
 
 The engine enforces strict separation between two operating tracks:
 
 1. **Track A — Passive Online Monitor (`MonitorOperatingMode::kPassiveMonitor`, default)**
-   - Entry point `evaluate_passive(const float* hidden, ...)` accepts a read-only `const float*` view of `hidden[d_model]`, guaranteeing `Delta-KLD = 0.0` and bit-exact `0-ULP` invariance at the type-system level.
+   - Entry point `evaluate_passive(const float* hidden, ...)` accepts a read-only `const float*` view of `hidden[d_model]`, preventing writes through that view. The host test checks input bits, not model KLD.
    - Evaluates exact dot product and cosine similarity against up to 16 registered probe vectors (`kMaxProbes = 16`, e.g., refusal direction, hallucination/uncertainty direction, state-transition probes) using `double` accumulation across the 256-thread / 8-Wave32 reduction topology.
    - Tracks a per-probe 4-state hysteresis machine (`kIdle -> kWarning -> kTriggered -> kCooldown -> kIdle`).
    - Emits a compact **32-byte** `MonitorEventRecord` to a lock-free GPU ring buffer (`MonitorRingBuffer<Capacity>`) **only** when `score >= threshold` (according to `ProbeTriggerDirection`) or a state-machine transition occurs.
@@ -61,14 +57,6 @@ The engine enforces strict separation between two operating tracks:
 
 ## 4. Hard Invariants & Verification Results
 
-Compiled with:
-```bash
-g++ -std=c++20 -O2 -Wall -Wextra -Werror \
-  -I/working_dir/c_8b7d42dce979610d/artifacts/r24_swarm/lane_09 \
-  tests/r24_online_hidden_monitor_steering_test.cpp -o /tmp/r24_lane09_test
-```
-
-- **Compiler warnings**: `0` (verified under `-Wall -Wextra -Werror`).
 - **Hard invariants**:
   - `alignas(16)` enforced on all ABI structs (`MonitorEventRecord`, `ProbeDescriptor`, `ProbeRuntimeState`, `OnlineMonitorConfig`, `WgpReductionScratch`, `MonitorRingBuffer`, `ProbeEvaluationResult`, `MonitorStepSummary`, `BandwidthComparisonReport`).
   - Zero environment-variable lookups (`std::getenv` / raw `atoi`).

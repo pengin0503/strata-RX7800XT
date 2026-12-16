@@ -1,7 +1,5 @@
 // Standalone C++20 verification suite for R19 9-pillar primitives.
-// Compile & run on any host (hardware-free):
-//   g++ -std=c++20 -O2 -Wall -Wextra -Iengine/include \
-//       engine/tests/r19_nine_pillar_primitives_test.cpp -o r19_test && ./r19_test
+// Run from the repository root: bash tools/RUN-R20-R21-R22-ALL-TESTS-LINUX.sh r19
 
 #include <cassert>
 #include <cmath>

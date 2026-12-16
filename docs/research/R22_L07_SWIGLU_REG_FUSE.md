@@ -49,7 +49,7 @@ Compiled and executed with:
 
 - **Bit-exact parity**: `1,000 / 1,000` FFN blocks (24 targeted edge-case blocks + 976 randomized blocks, 32,000 elements) matched the unfused 3-pass reference with **0 `qs[32]` mismatches**, **0 metadata (`d`, `s`, `d_f16`, `s_f16`, `q_sum`) mismatches**, and **0 ULP** error across both `ExpertRole::kSharedExpert` and `ExpertRole::kRoutedExpert`.
 - **Edge cases verified**: all-zero / negative-zero blocks (`5` zero blocks), `denorm_min` and `1e-42` subnormals, large `1e36` magnitudes, extreme negative gate spikes (`g <= -120`, `silu(g) -> -0.0f`), single-lane negative/positive outlier spikes (`-127` / `+127`), `silu` minimum (`g ≈ -1.2785`), halfway rounding ties, and `+Inf` / `NaN` guards (`2` non-finite blocks guarded identically).
-- **Default-OFF check**: Verified `SwiGluRegFuseConfig{}.enabled == false` dispatches to `ExecutionPath::kUnfusedFallback` and `parse_opt_in_flag` safely parses `STRATA_R22_SWIGLU_Q8_REG_FUSE`.
+- **Default-OFF check**: Verified `SwiGluRegFuseConfig{}.enabled == false` dispatches to `SwiGluExecutionPath::kUnfusedFallback` and `parse_opt_in_flag` safely parses `STRATA_R22_SWIGLU_Q8_REG_FUSE`.
 
 ## 4. Physical RX 7800 XT A/B Gate (Required Before Enabling)
 

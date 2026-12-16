@@ -901,6 +901,11 @@ UNCHECKED_DPP_PATTERNS: Tuple[Tuple[str, re.Pattern[str]], ...] = (
     ),
 )
 
+# Every rule below requires at least one literal anchor on the same line.
+# This rejects ordinary lines before the five complete pattern checks.
+AUDIT_ANCHOR_RE = re.compile(r"getenv|GPU_MAX_HW_QUEUES|bound_ctrl|__builtin_amdgcn_mov_dpp", re.IGNORECASE)
+CPP_LEXER_SPECIAL_RE = re.compile(r"""[/"']""")
+
 PRAGMA_ONCE_RE = re.compile(r"^\s*#\s*pragma\s+once\b", re.MULTILINE)
 
 
@@ -986,6 +991,14 @@ def _strip_cpp_comments_preserve_lines(source: str) -> str:
             i += 1
             continue
 
+        special = CPP_LEXER_SPECIAL_RE.search(source, i)
+        if special is None:
+            result.append(source[i:])
+            break
+        if special.start() > i:
+            result.append(source[i:special.start()])
+            i = special.start()
+            continue
         if ch == "/" and nxt == "/":
             in_line_comment = True
             result.append("  ")
@@ -1023,13 +1036,10 @@ def audit_directory(target_dir: str | Path) -> DirectoryAuditReport:
     missing_pragma_once_count = 0
 
     for path in sorted(root.rglob("*")):
-        if not path.is_file():
+        ext = path.suffix.lower()
+        if ext not in CPP_SOURCE_EXTS or not path.is_file():
             continue
         if any(part.startswith(".") or part == "__pycache__" for part in path.parts):
-            continue
-
-        ext = path.suffix.lower()
-        if ext not in CPP_SOURCE_EXTS:
             continue
 
         scanned_files += 1
@@ -1056,6 +1066,8 @@ def audit_directory(target_dir: str | Path) -> DirectoryAuditReport:
                 )
 
         for idx, line_text in enumerate(lines, start=1):
+            if not AUDIT_ANCHOR_RE.search(line_text):
+                continue
             for rule_id, pattern in FORBIDDEN_ENV_PATTERNS:
                 if pattern.search(line_text):
                     forbidden_env_count += 1

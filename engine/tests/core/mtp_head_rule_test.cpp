@@ -9,6 +9,18 @@ static int failed = 0;
 #define CHECK(x) do { if (!(x)) { std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #x); ++failed; } } while (0)
 
 int main() {
+    using namespace strata::core;
+    constexpr int64_t vocab = 248320, sub = 95324;
+    CHECK(mtp_logits_bytes(3, vocab, sub, true) == 1143888);
+    CHECK(mtp_logits_bytes(3, vocab, sub, false) == 2979840);
+    CHECK(mtp_logits_bytes(3, vocab, 0, true) == 2979840);
+    CHECK(mtp_logits_bytes(0, vocab, sub, false) == 0 && mtp_logits_bytes(4, vocab, vocab + 1, true) == 0);
+    CHECK(mtp_logits_bytes(16, INT64_MAX, 0, false) == 0);
+    const std::vector<int32_t> ids{4, 2, 4, 0, 3};
+    CHECK(mtp_host_token(ids, 0) == 4 && mtp_host_token(ids, 4) == 3);
+    CHECK(mtp_host_token({}, 0) == -1 && mtp_host_token(ids, -1) == -1 && mtp_host_token(ids, 5) == -1);
+    CHECK(mtp_inverse_vocab(ids, 6) == std::vector<int32_t>({3, -1, 1, 4, 0, -1}));
+    CHECK(mtp_inverse_vocab({4, -1, 2}, 4).empty() && mtp_inverse_vocab({0, -1}, 4).empty());
     const int64_t n = 2560;
     const int64_t iq4_xs = n / 256 * 136;   // 1360
     const int64_t q4_0 = n / 32 * 18;       // 1440

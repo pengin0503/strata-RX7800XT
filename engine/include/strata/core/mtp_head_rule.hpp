@@ -8,8 +8,32 @@
 #include <algorithm>
 #include <cstdint>
 #include <limits>
+#include <vector>
 
 namespace strata::core {
+
+// A slot may borrow the immutable subset but always owns its logits.
+constexpr uint64_t mtp_logits_bytes(int rows, int64_t vocab, int64_t subset, bool compact) noexcept {
+    if (rows < 1 || vocab < 1 || subset < 0 || subset > vocab) return 0;
+    const auto width = uint64_t(compact && subset ? subset : vocab);
+    if (width > SIZE_MAX / sizeof(float) / uint64_t(rows)) return 0;
+    return width * sizeof(float) * uint64_t(rows);
+}
+
+inline int32_t mtp_host_token(const std::vector<int32_t>& ids, int64_t index) noexcept {
+    return index >= 0 && uint64_t(index) < ids.size() ? ids[std::size_t(index)] : -1;
+}
+
+inline std::vector<int32_t> mtp_inverse_vocab(const std::vector<int32_t>& ids, int64_t vocab) {
+    if (vocab < 1 || vocab > INT32_MAX || ids.empty() || ids.size() > uint64_t(vocab)) return {};
+    std::vector<int32_t> inv(std::size_t(vocab), -1);
+    for (std::size_t i = 0; i < ids.size(); ++i) {
+        const auto id = ids[i];
+        if (id < 0 || id >= vocab) return {};
+        if (inv[id] < 0) inv[id] = int32_t(i);   // first occurrence wins
+    }
+    return inv;
+}
 
 /// RX 7800 XT (gfx1101) safe MALL pin cap (52 MiB out of 64 MiB Infinity Cache).
 inline constexpr uint64_t kMtpHeadMallSafeCapBytes = 52ULL * 1024ULL * 1024ULL;

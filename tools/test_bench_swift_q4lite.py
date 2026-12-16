@@ -8,6 +8,7 @@ import struct
 import tempfile
 import threading
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 if __package__:
@@ -26,6 +27,43 @@ def gguf(tensors):
 
 
 class SwiftFiles(unittest.TestCase):
+    def test_lm_kv_reuse_requires_fresh_two_chunk_staging_and_exact_page_counts(self):
+        a, b = bench.arm_env("lm-kv-reuse")
+        self.assertEqual(a.items() ^ b.items(),
+                         {("STRATA_PF_LM_KV_REUSE", "0"), ("STRATA_PF_LM_KV_REUSE", "1")})
+        marker = ("strata prefill: layer-major QSA steps reuse=0 layers=10 supers=1 chunks=2 "
+                  "rows=32767 writes=20 bytes=5242720 cap=32768 vram=1\n")
+        control = "strata prefill: layer-major KV reuse=0 copied_pages=40960 reused_pages=0 page_size=4"
+        trial = "strata prefill: layer-major KV reuse=1 copied_pages=0 reused_pages=40960 page_size=4"
+        self.assertEqual(bench.lm_kv_reuse_evidence(marker + control, "A", 32768),
+                         bench.lm_kv_reuse_evidence(marker + trial, "B", 32768))
+        for line in ("", trial.replace("40960", "40959"), control, trial + "\n" + trial,
+                     trial + "\nstrata prefill: paged KV (unexpected)"):
+            with self.subTest(line=line), self.assertRaises(ValueError):
+                bench.lm_kv_reuse_evidence(marker + line, "B", 32768)
+
+    def test_gdn_bundle_and_wave8_require_the_full_eligible_schedule(self):
+        sched = "strata prefill: KV comparison chunks=8192\n"
+        for arm, width in (("gdn-conv-bundle", "8192"), ("lm-kv-reuse", "16384")):
+            args = SimpleNamespace(arm=arm, binary="strata", pack="pack", native="swift",
+                                   ple="ple", tokens="ids", max_new=8, profile="profile")
+            cmd = bench.command(args, "A")
+            self.assertEqual(cmd.count("--prefill"), 1)
+            self.assertEqual(cmd[cmd.index("--prefill") + 1], width)
+        for side, mode in (("A", 0), ("B", 1)):
+            gdn = [f"strata prefill: gfx1101 GDN conv bundle once mode={mode} layer={l} "
+                   "pos=0 rows=8192 HK=16 HV=32 H16=1 BF16=0"
+                   for l in range(40) if l % 4 != 3]
+            moe = [f"strata prefill: gfx1101 MoE route wave8 mode={mode} rows=8192 experts=256 topk=8"] * 40
+            self.assertEqual(bench.gdn_bundle_evidence(sched + "\n".join(gdn), side, 8193)["layers"], 30)
+            short_tail = (sched + "\n".join(gdn)).replace("8192", "8191")
+            self.assertEqual(bench.gdn_bundle_evidence(short_tail, side, 8192)["layers"], 30)
+            self.assertEqual(bench.moe_wave8_evidence(sched + "\n".join(moe), side, 8193)["layers"], 40)
+            for fn, lines in ((bench.gdn_bundle_evidence, gdn), (bench.moe_wave8_evidence, moe)):
+                for bad in (lines[:-1], lines + lines[:1], [line.replace("rows=8192", "rows=8191") for line in lines]):
+                    with self.subTest(fn=fn.__name__), self.assertRaises(ValueError):
+                        fn(sched + "\n".join(bad), side, 8193)
+
     def test_measured_candidate_arms_isolate_flags_and_prove_dispatch(self):
         cases = [
             ("fetch-rebase", "STRATA_FETCH_REBASE", "", "strata fetch rebase: gfx1101 staged expert tiles"),
@@ -670,6 +708,20 @@ class SwiftBench(SwiftFiles):
         ea, eb = bench.arm_env(arm)
         self.assertEqual(eb, ea | {"STRATA_PF_H11P_PAIR_PREFIX": "1"})
         self.assertEqual(ea["STRATA_PF_F16"], "2")
+
+    def test_h11p_fold_modes_check_exact_iq3_shapes(self):
+        prefix = "strata prefill: KV comparison chunks=8191\nstrata prefill: h11p fold "
+        row = "mode=0 rows=32768 begin=0 end=64 gu=18 down=21"
+        for arm, mode in (("h11p-fold-gu", 2), ("h11p-fold-down", 3)):
+            a, b = bench.arm_env(arm)
+            self.assertEqual(b, a | {"STRATA_PF_H11P_FOLD": str(mode)})
+            good = prefix + row.replace("mode=0", f"mode={mode}")
+            self.assertEqual(bench.h11p_fold_evidence(prefix + row, "A", 8192, mode),
+                             bench.h11p_fold_evidence(good, "B", 8192, mode))
+            for invalid in (good.replace("end=64", "end=129"), good.replace("down=21", "down=20"),
+                            good.replace("32768", "32767"), prefix + row):
+                with self.assertRaises(ValueError):
+                    bench.h11p_fold_evidence(invalid, "B", 8192, mode)
 
     def test_qsa_identity_rows_rejects_remapped_or_incomplete_staged_geometry(self):
         text = "strata prefill: KV comparison chunks=8191,1\n"

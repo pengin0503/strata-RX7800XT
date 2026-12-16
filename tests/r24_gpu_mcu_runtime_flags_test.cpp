@@ -1,5 +1,22 @@
 #include "engine/gpu_mcu/r24_gpu_mcu_runtime_flags.hpp"
 
+// Compile all nine lanes together: separate test executables used to hide
+// conflicting packet types and multiple definitions of topology constants.
+#include "engine/gpu_mcu/r24_aql_doorbell_chain.hpp"
+#include "engine/gpu_mcu/r24_autonomous_decode_burst.hpp"
+#include "engine/gpu_mcu/r24_gfx1101_cu_partition.hpp"
+#include "engine/gpu_mcu/r24_in_wgp_constrained_sampling.hpp"
+#include "engine/gpu_mcu/r24_in_wgp_dynamic_moe.hpp"
+#include "engine/gpu_mcu/r24_micro_fsm_lifecycle.hpp"
+#include "engine/gpu_mcu/r24_online_hidden_monitor_steering.hpp"
+#include "engine/gpu_mcu/r24_spec_autonomous_loop.hpp"
+
+namespace mcu = strata::r24::gpu_mcu;
+static_assert(std::is_same_v<decltype(mcu::FsmLdsArena::retained_packets),
+                             mcu::AqlKernelDispatchPacket[mcu::kMaxRetainedPackets]>);
+static_assert(mcu::kRequiredWgps == strata::gpu_mcu::kRx7800XtTotalWgp);
+static_assert(mcu::kWorkerWgpCount == strata::gpu_mcu::kRx7800XtExclusiveWorkerWgp);
+
 #include <cstdlib>
 #include <iostream>
 #include <string>

@@ -10,6 +10,8 @@
 //  3. Zero DPP `bound_ctrl=false` hazards (device path uses Wave32 __shfl_xor butterfly reduction).
 //  4. All structs are strictly `alignas(16)` with compile-time size/alignment static assertions.
 
+#include "strata/common/rdna3_wave32_primitives.hpp"
+
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -30,7 +32,7 @@
 
 namespace strata::kernels::r22 {
 
-inline constexpr uint32_t kWave32Size = 32u;
+using strata::common::kWave32Size;
 inline constexpr uint32_t kQ8_1BlockSize = 32u;          // 1:1 with RDNA3 Wave32 lane width
 inline constexpr uint32_t kWireBytesPerBlockQ8_1 = 36u;  // 2B d_f16 + 2B s_f16 + 32B qs[32]
 inline constexpr uint32_t kDefaultNumMoeLayers = 40u;
@@ -48,7 +50,7 @@ enum class ExpertRole : uint8_t {
     kRoutedExpert = 1,
 };
 
-enum class ExecutionPath : uint8_t {
+enum class SwiGluExecutionPath : uint8_t {
     kUnfusedFallback = 0,
     kRegisterFusedWave32 = 1,
 };
@@ -237,7 +239,7 @@ struct alignas(16) SwiGluRegFuseAccounting {
 };
 
 struct alignas(16) SwiGluFuseResult {
-    ExecutionPath path = ExecutionPath::kUnfusedFallback;
+    SwiGluExecutionPath path = SwiGluExecutionPath::kUnfusedFallback;
     ExpertRole role = ExpertRole::kRoutedExpert;
     uint32_t blocks_processed = 0u;
     uint32_t zero_blocks = 0u;
@@ -472,7 +474,7 @@ inline SwiGluFuseResult unfused_reference_3pass(
     ExpertRole role,
     bool emit_f16_metadata = true) {
     SwiGluFuseResult res{};
-    res.path = ExecutionPath::kUnfusedFallback;
+    res.path = SwiGluExecutionPath::kUnfusedFallback;
     res.role = role;
 
     const size_t n = gate_in.size();
@@ -560,7 +562,7 @@ inline SwiGluFuseResult prepare_down_proj_q8_1(
     }
 
     SwiGluFuseResult res{};
-    res.path = ExecutionPath::kRegisterFusedWave32;
+    res.path = SwiGluExecutionPath::kRegisterFusedWave32;
     res.role = role;
 
     const size_t n = gate_in.size();

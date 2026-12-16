@@ -1,6 +1,7 @@
 // src/core/mtp.cpp - see include/strata/core/mtp.hpp.
 #include "strata/core/mtp.hpp"
 #include "strata/core/mtp_row_flow.hpp"
+#include "strata/core/dispatch_stats.hpp"
 #include "strata/core/mtp_dense_io.hpp"
 #include "strata/core/zero_sync_decode.hpp"
 #include "strata/core/format_agnostic_opt.hpp"
@@ -181,25 +182,18 @@ bool opened_file_size(FILE* f, uint64_t& n) {
     return true;
 }
 
-bool read_file(const std::string& path, std::vector<uint8_t>& out) {
-    FILE* f = std::fopen(path.c_str(), "rb");
-    if (f == nullptr) return false;
-    FileCloser closer{f};
-#if defined(__linux__)
-    struct stat st{};
-    if (fstat(fileno(f), &st) != 0 || st.st_size < 0) return false;
-    const long long n = (long long) st.st_size;
-    strata::platform::advise_willneed(fileno(f), 0, (uint64_t) n);
-#else
-    if (STRATA_FILE_SEEK64(f, 0, SEEK_END) != 0) return false;
-    const long long n = (long long) STRATA_FILE_TELL64(f);
-    if (n < 0 || STRATA_FILE_SEEK64(f, 0, SEEK_SET) != 0) return false;
+// Read directly into the int32 array retained for host diagnostics.
+// As before, an absent, incomplete or empty file selects the full head.
+bool read_vocab(const std::string& path, std::vector<int32_t>& ids) {
+    FileCloser file{std::fopen(path.c_str(), "rb")};
+    uint64_t bytes = 0;
+    if (!file.f || !opened_file_size(file.f, bytes) || !bytes || bytes % sizeof(int32_t) ||
+        bytes / sizeof(int32_t) > ids.max_size()) return false;
 #if !defined(_WIN32)
-    strata::platform::advise_willneed(fileno(f), 0, (uint64_t) n);
+    strata::platform::advise_willneed(fileno(file.f), 0, bytes);
 #endif
-#endif
-    out.resize((size_t) n);
-    return n == 0 || std::fread(out.data(), 1, (size_t) n, f) == (size_t) n;
+    ids.resize(std::size_t(bytes / sizeof(int32_t)));
+    return std::fread(ids.data(), 1, std::size_t(bytes), file.f) == bytes;
 }
 
 const char* mtp_ggml_type_name(int t) {
@@ -434,7 +428,7 @@ MtpDrafter::~MtpDrafter() {
     if (bm_arena_) cudaFree(bm_arena_);
     if (cparams_) cudaFree(cparams_);
     if (cring_) cudaFree(cring_);
-    if (dinv_) cudaFree(dinv_);
+    if (dinv_ && !borrowed_inverse_) cudaFree(dinv_);
     if (cscratch_) cudaFree(cscratch_);
     if (h_cparams_) cudaFreeHost(h_cparams_);
     if (h_chist_) cudaFreeHost(h_chist_);

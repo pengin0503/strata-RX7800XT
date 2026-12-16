@@ -195,7 +195,7 @@ void test_lds_budget_and_alignment() {
   std::printf("  sizeof(PlanNode[64])       = %zu B (align=%zu)\n", sizeof(PlanNode[kMaxPlanNodes]), alignof(PlanNode));
   std::printf("  sizeof(KernargSource[64])  = %zu B (align=%zu)\n", sizeof(KernargSource[kMaxKernargSources]), alignof(KernargSource));
   std::printf("  sizeof(VariantEntry[32])   = %zu B (align=%zu)\n", sizeof(VariantEntry[kMaxVariants]), alignof(VariantEntry));
-  std::printf("  sizeof(RetainedPacket[32]) = %zu B (align=%zu)\n", sizeof(RetainedPacket[kMaxRetainedPackets]), alignof(RetainedPacket));
+  std::printf("  sizeof(AqlKernelDispatchPacket[32]) = %zu B (align=%zu)\n", sizeof(AqlKernelDispatchPacket[kMaxRetainedPackets]), alignof(AqlKernelDispatchPacket));
   std::printf("  sizeof(LayerSchedule[64])  = %zu B (align=%zu)\n", sizeof(LayerScheduleEntry[kMaxScheduleLayers]), alignof(LayerScheduleEntry));
   std::printf("  sizeof(scratch)            = %zu B\n", kFsmScratchBytes);
   std::printf("  sizeof(FsmLdsArena)        = %zu B (%.2f KiB / 64.00 KiB cap, %zu B headroom)\n",
@@ -476,7 +476,7 @@ void test_40_layer_single_epoch_schedule() {
   std::uint32_t wait_calls = 0u;
 
   DeviceFsmHooks hooks{};
-  hooks.on_dispatch_packet = [&](const RetainedPacket& pkt, std::uint32_t layer_idx,
+  hooks.on_dispatch_packet = [&](const AqlKernelDispatchPacket& pkt, std::uint32_t layer_idx,
                                  std::uint32_t node_idx) {
     if (node_idx == 1u) {
       const std::uint64_t expected_ka =

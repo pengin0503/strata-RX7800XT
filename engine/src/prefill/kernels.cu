@@ -733,15 +733,16 @@ void gdn_recurrence(float* state, const float* h, const float* gate, const float
 bool gdn_conv_recurrence_fused(float* history, const float* qkv, const float* conv_w, float* hbuf, float* state, const float* gate,
                                const float* beta, const float* z, const float* gamma, float eps, float l2eps, float* y,
                                uint16_t* y16, int64_t T, void* stream, int64_t ld16, GdnGramRoute* gram,
-                               GdnOnceRoute* decay, GdnOnceRoute* rms, GdnOnceRoute* conv_norm, GdnOnceRoute* v_half, GdnScanRoute* scan) {
+                               GdnOnceRoute* decay, GdnOnceRoute* rms, GdnOnceRoute* conv_norm, GdnOnceRoute* v_half, GdnScanRoute* scan, const GdnGateWork* job) {
     if (gram) *gram = GdnGramRoute::other;
     if (decay) *decay = GdnOnceRoute::other;
     if (rms) *rms = GdnOnceRoute::other;
     if (conv_norm) *conv_norm = GdnOnceRoute::other;
     if (v_half) *v_half = GdnOnceRoute::other;
     if (scan) *scan = {};
+    if (job && (!job->ab || !job->dt || !job->ssm_a || job->gate != gate || job->beta != beta)) return false;
 #if defined(__HIPCC__)
-    return gdn_fused_impl(history, qkv, conv_w, hbuf, state, gate, beta, z, gamma, eps, l2eps, y, y16, T, stream, ld16, gram, decay, rms, conv_norm, v_half, scan);
+    return gdn_fused_impl(history, qkv, conv_w, hbuf, state, gate, beta, z, gamma, eps, l2eps, y, y16, T, stream, ld16, gram, decay, rms, conv_norm, v_half, scan, job);
 #else
     (void) history; (void) qkv; (void) conv_w; (void) hbuf; (void) state; (void) gate; (void) beta; (void) z; (void) gamma; (void) eps;
     (void) l2eps; (void) y; (void) y16; (void) T; (void) stream; (void) ld16;
@@ -755,8 +756,31 @@ void gdn_recurrence_state_only(float* state, const float* h, const float* gate, 
                         stream, 0, /*with_out=*/false);
 }
 
+#if defined(__HIPCC__) && defined(__linux__)
+int moe_route_wave8(const char* flag, const float* logits, int32_t* ids, float* weights,
+                    int64_t T, int64_t experts, void* stream) {
+    const int mode = moe_metadata_mode(flag);
+    if (mode < 0 || T <= 0 || T > INT32_MAX / 8 || experts != 256 || KU != 8 ||
+        !logits || !ids || !weights || !moe_metadata_gfx1101()) return -1;
+    if (mode == 0) return 0;
+    route_kernel<8, true><<<(unsigned) ((T + 7) >> 3), 256, 0, (GpuStream) stream>>>(logits, ids, weights, T);
+    check("moe_route_wave8");
+    return 1;
+}
+#endif
+
 void route(const float* logits, int32_t* ids, float* weights, int64_t T, int64_t n_expert, void* stream) {
     if (T <= 0) return;
+#if defined(__HIPCC__) && defined(__linux__)
+    if (const char* mode = std::getenv("STRATA_PF_MOE_ROUTE_WAVE8")) {
+        const int picked = moe_route_wave8(mode, logits, ids, weights, T, n_expert, stream);
+        const char* probe = std::getenv("STRATA_PF_KV_AB_PROBE");
+        if (picked >= 0 && probe && std::strcmp(probe, "1") == 0)
+            std::fprintf(stderr, "strata prefill: gfx1101 MoE route wave8 mode=%d rows=%lld experts=256 topk=8\n",
+                         picked, (long long) T);
+        if (picked == 1) return;
+    }
+#endif
     if (n_expert == 512)
         route_kernel<16><<<(unsigned) ((T + 7) >> 3), 256, 0, (GpuStream) stream>>>(logits, ids, weights, T);
     else if (n_expert == 256)

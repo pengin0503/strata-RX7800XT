@@ -102,6 +102,76 @@ __global__ void __launch_bounds__(128) gdn_conv_l2_h16_kernel(const float* __res
     }
 }
 
+#if defined(__linux__)
+// Native gfx1101 tiles. The only block reading history is also its only
+// writer (one lane per channel). Other tiles source their halo from QKV.
+// V has no L2 work: let a subset produce the gates for the subsequent
+// prep and scan, whose stream ordering already waits for all CTAs.
+template<bool Tail>
+__global__ void __launch_bounds__(128) gdn_conv_bundle_kernel(
+        float* __restrict__ hist, const float* __restrict__ qkv, const float* __restrict__ w,
+        _Float16* __restrict__ h, int64_t T, float eps, GdnGateWork job) {
+    static_assert(CONV_TILE == 64 && S == 128);
+    const int c = blockIdx.x * S + threadIdx.x;
+    const int64_t t0 = int64_t(blockIdx.y) * CONV_TILE;
+    const int64_t i = gdn_bundle_gate(blockIdx.y, blockIdx.x, threadIdx.x, T);
+    if (i >= 0) gdn_gate_at(job.ab, job.dt, job.ssm_a, job.gate, job.beta, i);
+    float v0, v1, v2;
+    if (gdn_bundle_history_owner(blockIdx.y)) {
+        v0 = hist[c * 3]; v1 = hist[c * 3 + 1]; v2 = hist[c * 3 + 2];
+#pragma unroll
+        for (int k = 0; k < 3; ++k) hist[c * 3 + k] = qkv[gdn_bundle_tail(T, c, k)];
+    } else {
+        v0 = qkv[(t0 - 3) * C + c]; v1 = qkv[(t0 - 2) * C + c]; v2 = qkv[(t0 - 1) * C + c];
+    }
+    const float w0 = w[c * 4], w1 = w[c * 4 + 1], w2 = w[c * 4 + 2], w3 = w[c * 4 + 3];
+    // Ping-pong the partials. The next strip's publication barrier
+    // retires all reads before that slot can be overwritten.
+    __shared__ __align__(16) float part[2][16][4];
+#pragma unroll 1
+    for (int strip = 0; strip < 4; ++strip) {
+        const int64_t tb = t0 + strip * 16;
+        if constexpr (Tail) if (tb >= T) break;  // uniform across this CTA
+        float val[16];
+#pragma unroll
+        for (int j = 0; j < 16; ++j) {
+            // Padding after the final live row has no successor. Clamp
+            // only those reads, never store a dummy result. ROCm 10.2
+            // gfx1101 H16 rounds tap 0 first at cells 0..14, but tap 1
+            // first at cell 15 (the back edge of each 16-row strip).
+            const int64_t row = Tail ? gdn_bundle_row(tb + j, T) : tb + j;
+            const float x = qkv[row * C + c];
+            const float s01 = j == 15 ? __fmaf_rn(v0, w0, __fmul_rn(v1, w1))
+                                      : __fmaf_rn(v1, w1, __fmul_rn(v0, w0));
+            const float s = __fmaf_rn(x, w3, __fmaf_rn(v2, w2, s01));
+            val[j] = s / (1.0f + __expf(-s));
+            v0 = v1; v1 = v2; v2 = x;
+        }
+        if (blockIdx.x < 2 * HK) {
+#pragma unroll
+            for (int j = 0; j < 16; ++j) {
+                // Reference's first add is contracted with the local
+                // square. Keep that exact order with DPP instead of DS.
+                const float v = val[j];
+                float sq = __fmaf_rn(v, v, warp_xor_f32<16>(__fmul_rn(v, v)));
+                sq = __fadd_rn(sq, warp_xor_f32<8>(sq));
+                sq = __fadd_rn(sq, warp_xor_f32<4>(sq));
+                sq = __fadd_rn(sq, warp_xor_f32<2>(sq));
+                sq = __fadd_rn(sq, warp_xor_f32<1>(sq));
+                if ((threadIdx.x & 31) == 0) part[strip & 1][j][threadIdx.x >> 5] = sq;
+            }
+            __syncthreads();
+#pragma unroll
+            for (int j = 0; j < 16; ++j)
+                val[j] *= gdn_conv_norm_factor(part[strip & 1][j], eps, [](float q) { return rsqrtf(q); });
+        }
+#pragma unroll
+        for (int j = 0; j < 16; ++j)
+            if (!Tail || tb + j < T) h[(tb + j) * C + c] = (_Float16) val[j];
+    }
+}
+#endif
+
 // H16: h is the FP16 conv output of gdn_conv_l2_h16_kernel (the matrix-core operands are FP16 anyway; v keeps 11 bits, the
 // same rounding the y operand takes a step later), else the FP32 h of gdn_conv.
 template<bool H16>

@@ -4,9 +4,9 @@ Split from serve/server_parts/engines.py; re-exported there for 100% symbol comp
 """
 from __future__ import annotations
 
-from itertools import islice
 import math
 import os
+import re
 import sys
 
 
@@ -29,24 +29,36 @@ class ByteTokenizer:
 
     def encode_marked(self, text, parse_special=False, plain=()):
         """encode() and its resume points (after each special), as strata_tokenizer's for PromptEncoder."""
+        specials = [(k, s) for k, s in enumerate(self.SPECIALS) if s and (parse_special or s in self.ALWAYS)]
+        if not specials:
+            return list(text.encode("utf-8")), []
+        starts = re.compile("[" + re.escape("".join(dict.fromkeys(s[0] for _, s in specials))) + "]")
         out, marks, i = [], [], 0
-        while i < len(text):
-            for k, s in enumerate(self.SPECIALS):
-                if (parse_special or s in self.ALWAYS) and text.startswith(s, i) and not any(
-                        a <= i < b for a, b in plain):
+        while (m := starts.search(text, i)) is not None:
+            pos = m.start()
+            if pos > i:
+                out.extend(text[i:pos].encode("utf-8"))
+            for k, s in specials:
+                if text.startswith(s, pos) and not any(a <= pos < b for a, b in plain):
                     out.append(256 + k)
-                    i += len(s)
+                    i = pos + len(s)
                     marks.append((i, len(out)))
                     break
             else:
-                out.extend(text[i].encode("utf-8"))
-                i += 1
+                # A suppressed or partial match can overlap another one.
+                i = pos + 1
+                out.extend(text[pos:i].encode("utf-8"))
+        if i < len(text):
+            out.extend(text[i:].encode("utf-8"))
         return out, marks
 
     def decode(self, ids, errors="replace"):
         raw = bytearray()
         for t in ids:
-            raw += self.SPECIALS[t - 256].encode() if t >= 256 else bytes([t])
+            if t < 256:
+                raw.append(t)
+            else:
+                raw.extend(self.SPECIALS[t - 256].encode())
         return raw.decode("utf-8", errors=errors)
 
 
@@ -292,6 +304,31 @@ def apply_mix_track1_4_env(cfg: dict, env: dict[str, str]) -> dict[str, str]:
     return out
 
 
+def matching_tokens(a, b, limit: int, block: int = 4096) -> int:
+    """Exact common ID prefix for checkpoints, pinning and RESUME.
+
+    A bounded slice enters the native list/tuple equality loop. At most
+    one differing block needs scalar checks, even for mixed types.
+    """
+    n = min(limit, len(a), len(b))
+    if n <= 0 or a is b:
+        return n
+    if a[0] != b[0]:
+        return 0
+    if n == len(a) == len(b) and a == b:
+        return n
+    for start in range(0, n, block):
+        end = min(start + block, n)
+        left, right = a[start:end], b[start:end]
+        if type(left) is not type(right):
+            left, right = list(left), list(right)
+        if left != right:
+            for i in range(start, end):
+                if a[i] != b[i]:
+                    return i
+    return n
+
+
 def validate_resume_prefix_extension(
     prev_tokens: list[int] | tuple[int, ...] | None,
     prompt_tokens: list[int] | tuple[int, ...] | None,
@@ -302,7 +339,7 @@ def validate_resume_prefix_extension(
         return 0
     if reported_reused > len(prev_tokens) or reported_reused > len(prompt_tokens):
         return 0
-    if any(a != b for a, b in zip(islice(prompt_tokens, reported_reused), islice(prev_tokens, reported_reused))):
+    if matching_tokens(prompt_tokens, prev_tokens, reported_reused) != reported_reused:
         return 0
     return int(reported_reused)
 

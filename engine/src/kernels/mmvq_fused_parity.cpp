@@ -199,6 +199,34 @@ static void compare_shared(hipStream_t s, int n_in, int rows, bool fused, bool i
         std::exit(1);
     }
 
+    // Serial MTP uses the separate single-row entry point. Compare against
+    // its original path (no precomputed input) including scalar gate + scale.
+    Device bf, scratch;
+    bf.alloc(2 * n_in * sizeof(uint16_t));
+    scratch.alloc(shared_expert_scratch_bytes(rows));
+    check(hipMemsetAsync(bf.ptr, 0, 2 * n_in * sizeof(uint16_t), s));
+    const auto* z = static_cast<const uint16_t*>(bf.ptr);
+    const SForm none{};
+    auto serial = [&](bool precomputed, void* result) {
+        // If not precomputed, reserve a full input-width quantization buffer.
+        nw.q8_1 = precomputed ? dst : src;
+        nw.x_q8_1 = precomputed ? src : nullptr;
+        if (precomputed) native_quantize_q8_1(static_cast<float*>(ax.ptr), src, n_in, 1, s);
+        check(hipMemsetAsync(scratch.ptr, 0xa5, shared_expert_scratch_bytes(rows), s));
+        shared_expert(nullptr, nullptr, z, none, nullptr, nullptr, nullptr, none, nullptr, nullptr, nullptr,
+                      none, nullptr, nullptr, nullptr, z + n_in, static_cast<float*>(scratch.ptr),
+                      static_cast<float*>(result), n_in, rows, 32, s, static_cast<float*>(ax.ptr), &nw);
+    };
+    serial(false, expected_out.ptr);
+    serial(true, out.ptr);
+    check(hipStreamSynchronize(s));
+    check(hipMemcpy(o.data(), out.ptr, o.size(), hipMemcpyDeviceToHost));
+    check(hipMemcpy(r.data(), expected_out.ptr, r.size(), hipMemcpyDeviceToHost));
+    check(hipMemcpy(up_bytes.data(), static_cast<float*>(scratch.ptr) + rows, up_bytes.size(), hipMemcpyDeviceToHost));
+    if (o != r || ((up_bytes == std::vector<unsigned char>(up_bytes.size(), 0xa5)) != used)) {
+        std::fprintf(stderr, "serial shared Q8_1 output or dispatch mismatch\n");
+        std::exit(1);
+    }
 }
 
 int main(int argc, char** argv) {

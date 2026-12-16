@@ -316,7 +316,16 @@ class SearchPlan(unittest.TestCase):
                                   None, runtime, {}, lambda: None)
         with patch.object(search.bench, 'swap_used_kib', return_value=0):
             out = self.paths['out']
-            timing = run_one(out, NATIVE_FIXTURE)
+            log_reads = []
+            read_text = Path.read_text
+            def counted(path, *args, **kwargs):
+                if path.suffix == '.log' and path.is_relative_to(out):
+                    log_reads.append(path)
+                return read_text(path, *args, **kwargs)
+            with patch.object(Path, 'read_text', counted):
+                timing = run_one(out, NATIVE_FIXTURE)
+            self.assertEqual(len(log_reads), 10)
+            self.assertEqual(len(set(log_reads)), 10)
             self.assertEqual(timing['decode_wall_us']['paired_B_over_A']['raw'], [1]*4)
             r = json.loads((out / arm / 'code' / 'report.json').read_bytes())
             self.assertTrue(all(v['accepted_per_round'] == [1, 0, 85] for v in r['runs']))

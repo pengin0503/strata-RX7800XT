@@ -105,7 +105,7 @@ bool gdn_conv_recurrence_fused(float* history, const float* qkv, const float* co
                                const float* beta, const float* z, const float* gamma, float eps, float l2eps, float* y,
                                uint16_t* y16, int64_t T, void* stream, int64_t ld16 = 0, GdnGramRoute* gram = nullptr,
                                GdnOnceRoute* decay = nullptr, GdnOnceRoute* rms = nullptr, GdnOnceRoute* conv_norm = nullptr,
-                               GdnOnceRoute* v_half = nullptr, GdnScanRoute* scan = nullptr);
+                               GdnOnceRoute* v_half = nullptr, GdnScanRoute* scan = nullptr, const GdnGateWork* job = nullptr);
 /// KVA (CUDA/HIP only): the same recurrence kernels as gdn_recurrence, bit for bit, without the output
 /// normalization: state, h, gate, beta and the scratch `y` only.  The output projection and the gated residual
 /// write have no consumer when only the state advances, and their input (z, the gate projection) is not needed
@@ -148,6 +148,8 @@ void moe_combine(const float* D, const int32_t* slot, const float* w, const floa
 #if defined(STRATA_USE_HIP) && defined(__linux__)
 bool moe_metadata_gfx1101();
 // Return 1 after enqueue, 0 for an eligible stock control, -1 for other routes.
+int moe_route_wave8(const char* flag, const float* logits, int32_t* ids, float* weights,
+                    int64_t T, int64_t experts, void* stream);
 int moe_combine_reuse(const char* flag, const void* Dm, const int32_t* slot, const float* w,
                       const float* shared, const float* sg, float* bo, int64_t T, void* stream, bool dm16);
 #endif

@@ -7,6 +7,7 @@ namespace strata::prefill {
 enum class GdnOnceRoute : int { other = -1, control = 0, once = 1 };
 using GdnGramRoute = GdnOnceRoute;
 struct GdnScanRoute {
+    GdnOnceRoute bundle = GdnOnceRoute::other;
     GdnOnceRoute direct_out = GdnOnceRoute::other;
     GdnOnceRoute causal_p = GdnOnceRoute::other;
 };
@@ -19,6 +20,41 @@ inline GdnOnceRoute gdn_once_route(const char* opt, bool gfx1101_wave32, bool sw
         return GdnOnceRoute::other;
     return *opt == '1' ? GdnOnceRoute::once : *opt == '0' ? GdnOnceRoute::control : GdnOnceRoute::other;
 }
+
+// Supplying this job asks the fused path to produce gate and beta before
+// consuming them. If it declines the entire call the caller still owns it.
+struct GdnGateWork {
+    const float *ab, *dt, *ssm_a;
+    float *gate, *beta;
+};
+
+inline GdnOnceRoute gdn_bundle_route(const char* opt, bool gfx1101_wave32, bool swizzle, bool split,
+                                     int64_t rows, int hk, int hv) {
+    return gdn_once_route(opt, gfx1101_wave32, swizzle, split, rows, hk, hv);
+}
+
+// Four gate rows per V CTA, in the first 16 of 32 unnormalised heads.
+#if defined(__HIPCC__) || defined(__CUDACC__)
+__host__ __device__
+#endif
+constexpr int64_t gdn_bundle_gate(int tile, int head, int lane, int64_t rows) {
+    const int64_t i = int64_t(tile) * 64 * 32 + (head - 32) * 128 + lane;
+    return head >= 32 && head < 48 && i < rows * 32 ? i : -1;
+}
+#if defined(__HIPCC__) || defined(__CUDACC__)
+__host__ __device__
+#endif
+constexpr int64_t gdn_bundle_row(int64_t t, int64_t rows) {
+    return t < rows ? t : rows - 1;
+}
+#if defined(__HIPCC__) || defined(__CUDACC__)
+__host__ __device__
+#endif
+constexpr bool gdn_bundle_history_owner(int tile) { return tile == 0; }
+#if defined(__HIPCC__) || defined(__CUDACC__)
+__host__ __device__
+#endif
+constexpr int64_t gdn_bundle_tail(int64_t rows, int c, int k) { return (rows - 3 + k) * 8192 + c; }
 
 inline GdnGramRoute gdn_gram_route(const char* opt, bool gfx1101_wave32, bool swizzle, bool split,
                                    int64_t rows, int hk, int hv) {

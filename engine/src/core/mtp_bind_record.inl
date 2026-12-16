@@ -522,6 +522,10 @@ bool MtpDrafter::record_rest(int step_row, MtpRowFlow flow, cudaStream_t cs, std
             // vector. Its read-only input is live on this stream; an early
             // side-branch must never consume this step's not-yet-made input.
             if (flow.reuse_q8(native_experts_, branch_on)) nsw.x_q8_1 = hit_xq_;
+            else if (mtp_reuse_routed_q81(std::getenv("STRATA_MTP_SHARE_Q81"), native_experts_, q8_mlp, branch_on)) {
+                nsw.x_q8_1 = hit_xq_;
+                strata::dispatch::note("mtp: shared routed Q8_1 serial");
+            }
             shared_rows();
         }
         g_mp.stamp(11, cs);

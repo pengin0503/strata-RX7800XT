@@ -1,5 +1,9 @@
 #pragma once
 
+#include "r24_gfx1101_cu_partition.hpp"
+
+#include "r24_aql_doorbell_chain.hpp"
+
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -15,6 +19,7 @@
 #if defined(__clang__)
 #pragma STDC FP_CONTRACT OFF
 #elif defined(__GNUC__)
+#pragma GCC push_options
 #pragma GCC optimize("fp-contract=off")
 #endif
 
@@ -23,12 +28,9 @@ namespace strata::r24::gpu_mcu {
 // ============================================================================
 // Target Architecture Constants: AMD Radeon RX 7800 XT (gfx1101, RDNA3)
 // ============================================================================
-inline constexpr uint32_t kGfx1101WgpCount = 30;
-inline constexpr uint32_t kGfx1101CuCount = 60;
-inline constexpr uint32_t kWaveSize = 32;
 inline constexpr uint32_t kWgpThreads = 256;
 inline constexpr uint32_t kWavesPerWgp = kWgpThreads / kWaveSize;  // 8 Wave32 waves
-inline constexpr uint32_t kCtaLdsCapBytes = 64u * 1024u;           // 64 KiB CTA-LDS cap
+inline constexpr uint32_t kCtaLdsCapBytes = kMaxCtaLdsBytes;           // 64 KiB CTA-LDS cap
 inline constexpr uint32_t kRouterLdsBudgetBytes = 24u * 1024u;     // <= 24 KiB router LDS cap
 
 // Hard invariant: RDNA3 DPP cross-lane ops must keep bound_ctrl enabled.
@@ -324,28 +326,6 @@ enum class MoeKernelVariant : uint32_t {
   kVariantDenseWmma = 1,
 };
 
-// Standard 64-byte HSA/ROCm AQL Kernel Dispatch Packet layout (16B+ aligned).
-struct alignas(16) AqlKernelDispatchPacket {
-  uint16_t header;
-  uint16_t setup;
-  uint16_t workgroup_size_x;
-  uint16_t workgroup_size_y;
-  uint16_t workgroup_size_z;
-  uint16_t reserved0;
-  uint32_t grid_size_x;
-  uint32_t grid_size_y;
-  uint32_t grid_size_z;
-  uint32_t private_segment_size;
-  uint32_t group_segment_size;
-  uint64_t kernel_object;
-  uint64_t kernarg_address;
-  uint64_t reserved2;
-  uint64_t completion_signal;
-};
-
-static_assert(sizeof(AqlKernelDispatchPacket) == 64, "AQL packet must be 64 bytes");
-static_assert(alignof(AqlKernelDispatchPacket) >= 16, "AQL packet must be alignas(16)");
-
 struct alignas(16) MoeDispatchBindingConfig {
   uint32_t total_experts = kMaxExperts;
   uint32_t workgroup_count_x = 16;  // Output-tile CTAs per expert
@@ -633,3 +613,7 @@ inline uint32_t float_ulp_distance(float a, float b) noexcept {
 }
 
 }  // namespace strata::r24::gpu_mcu
+
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC pop_options
+#endif

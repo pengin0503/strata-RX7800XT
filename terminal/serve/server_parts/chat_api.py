@@ -1,5 +1,4 @@
-"""Moved unchanged out of serve/server.py (file split, cleanup step 5): the OpenAI part. `serve.server` imports these names back,
-so every caller and test still reaches them as `serve.server.<name>`."""
+"""Chat completion collectors and logprob alignment; re-exported by serve.server."""
 from __future__ import annotations
 
 import collections
@@ -50,7 +49,7 @@ class LogprobEntries:
 
     def __init__(self, svc, allowed=(), owner=None):
         self.tok, self.stop_ids = svc.tok, svc.stop_ids
-        self.allowed = [i for i in allowed]
+        self.allowed = frozenset(allowed)
         self.inc = codecs.getincrementaldecoder("utf-8")(errors="replace")
         self.pending = []                          # entries read but not yet given to a piece of text
         self.owner = owner                         # the request's cancel Event (LPLines)
@@ -58,7 +57,15 @@ class LogprobEntries:
 
     def spell(self, eng, text: str) -> list:
         """The entries whose tokens spell `text`, the next piece of the reply."""
-        self.pending += self.take(eng)
+        fresh = self.take(eng)
+        if not self.pending:
+            # Empty pieces before a split UTF-8 character belong to that
+            # character. Only a single entry can skip boundary alignment.
+            if len(fresh) <= 1:
+                return fresh
+            self.pending = fresh
+        else:
+            self.pending.extend(fresh)
         at = [0]
         for e in self.pending:
             at.append(at[-1] + len(e["token"]))
@@ -109,18 +116,18 @@ class LogprobEntries:
                 b = self.raw(t)
                 e = {"token": self.inc.decode(b), "logprob": lp, "bytes": list(b),
                      "top_logprobs": []}
-                if self.allowed:
-                    alts = [(i, v) for i, v in alts if i in self.allowed]
                 for i, v in alts:
+                    if self.allowed and i not in self.allowed:
+                        continue
                     alt = self.raw(i)
                     e["top_logprobs"].append({"token": alt.decode("utf-8", "replace"),
                                               "logprob": v, "bytes": list(alt)})
                 if self.allowed:
-                    e = self._renormalise(e, t, lp)
+                    e = self._renormalise(e, t, lp, b)
                 out.append(e)
         return out
 
-    def _renormalise(self, e, t, lp):
+    def _renormalise(self, e, t, lp, b):
         """Keep only the named ids and normalise over them, so they sum to 1.
 
         The line carries the chosen token's own logprob on its head and the named ids after it, and never
@@ -135,7 +142,6 @@ class LogprobEntries:
         cand = e["top_logprobs"]
         own = None
         if t in self.allowed:                      # named, and not repeated on the line: it is a candidate
-            b = self.raw(t)
             own = {"token": b.decode("utf-8", "replace"), "logprob": lp, "bytes": list(b)}
             cand = [own] + cand
         if not cand:
@@ -168,29 +174,46 @@ def openai_collect(chunks) -> dict:
             continue
         if c.get("strata_mcp"):
             mcp.append(c["strata_mcp"])
-        for k, v in (c["choices"][0].get("logprobs") or {}).items():
-            lps.setdefault(k, []).extend(v)
-        d = c["choices"][0]["delta"]
-        content.append(d.get("content") or "")
-        reasoning.append(d.get("reasoning_content") or "")
-        for tc in d.get("tool_calls") or []:       # streamed calls arrive in pieces: merge them by index
-            cur = by_index.setdefault(tc.get("index", len(by_index)), {"id": None, "type": "function",
-                                                                        "function": {"name": "", "arguments": ""}})
+        choice = c["choices"][0]
+        if choice.get("logprobs"):
+            for k, v in choice["logprobs"].items():
+                if k not in lps:
+                    lps[k] = []
+                lps[k].extend(v)
+        d = choice["delta"]
+        if d.get("content"):
+            content.append(d["content"])
+        if d.get("reasoning_content"):
+            reasoning.append(d["reasoning_content"])
+        for tc in d.get("tool_calls") or ():       # streamed calls arrive in pieces: merge them by index
+            index = tc.get("index", len(by_index))
+            if index not in by_index:
+                by_index[index] = {"id": None, "type": "function", "function": {"name": [], "arguments": []}}
+            cur = by_index[index]
             cur["id"] = tc.get("id") or cur["id"]
             fn = tc.get("function") or {}
-            cur["function"]["name"] += fn.get("name") or ""
-            cur["function"]["arguments"] += fn.get("arguments") or ""
+            for key in ("name", "arguments"):
+                if fn.get(key):
+                    cur["function"][key].append(fn[key])
         last = c
-    calls = [by_index[i] for i in sorted(by_index)]
-    if last["choices"][0]["finish_reason"] != "tool_calls":
-        calls = [c for c in calls if _is_json(c["function"]["arguments"])]   # a call the output ended inside (#211)
+    calls = []
+    complete = last["choices"][0]["finish_reason"] == "tool_calls"
+    for i in sorted(by_index):
+        call = by_index[i]
+        fn = call["function"]
+        fn["arguments"] = "".join(fn["arguments"])
+        if complete or _is_json(fn["arguments"]):   # a call the output ended inside (#211)
+            fn["name"] = "".join(fn["name"])
+            calls.append(call)
     # null content only beside tool calls, as OpenAI sends it; a reply that ran out of tokens while thinking gets ""
     # so strict OpenAI clients and proxies that require a string do not fail on it.
-    msg = {"role": "assistant", "content": "".join(content) or (None if calls else "")}
-    if "".join(reasoning).strip() and "".join(reasoning).strip() == "".join(content).strip():
-        reasoning = []              # a turn with no </think>: the text is the answer; it is not also reasoning
-    if "".join(reasoning):
-        msg["reasoning_content"] = "".join(reasoning)
+    text = "".join(content)
+    thought = "".join(reasoning)
+    msg = {"role": "assistant", "content": text or (None if calls else "")}
+    if thought:
+        stripped = thought.strip()
+        if not stripped or stripped != text.strip():  # unclosed thinking sent as the answer: do not duplicate it
+            msg["reasoning_content"] = thought
     if calls:
         msg["tool_calls"] = calls
     if mcp:
@@ -274,3 +297,51 @@ def _with_reasoning(lps: dict, entries: list) -> dict:
     if lps.get("reasoning_content"):
         out["reasoning_content"] = lps["reasoning_content"]
     return out
+
+
+def anthropic_collect(events) -> dict:
+    msg, blocks = None, []
+    for item in events:
+        if item is None:                           # a heartbeat
+            continue
+        name, e = item
+        if name == "message_start":
+            msg = e["message"]
+        elif name == "content_block_start":
+            blocks.append(dict(e["content_block"]))
+        elif name == "content_block_delta":
+            d, b = e["delta"], blocks[-1]
+            if d["type"] == "text_delta":
+                key, part = "text", d["text"]
+            elif d["type"] == "thinking_delta":
+                key, part = "thinking", d["thinking"]
+            else:                                  # input_json_delta pieces: parsed when complete
+                key, part = "_json", d["partial_json"]
+            if isinstance(b.get(key, ""), str):
+                b[key] = [b.get(key, "")]
+            b[key].append(part)
+        elif name == "content_block_stop" and blocks and "_json" in blocks[-1]:
+            b = blocks[-1]
+            try:
+                b["input"] = json.loads("".join(b.pop("_json")) or "{}")
+            except ValueError:                     # a call the output ended inside (#211): it has no input to give
+                blocks.pop()
+        elif name == "message_delta":
+            msg["stop_reason"] = e["delta"]["stop_reason"]
+            msg["stop_sequence"] = e["delta"].get("stop_sequence")
+            msg["usage"].update(e["usage"])
+            if e.get("strata_rejected_tool_calls"):
+                msg["strata_rejected_tool_calls"] = e["strata_rejected_tool_calls"]
+            if e.get("strata_unread_tool_markup"):
+                msg["strata_unread_tool_markup"] = e["strata_unread_tool_markup"]
+    for block in blocks:
+        for key in ("text", "thinking", "_json"):
+            if isinstance(block.get(key), list):
+                block[key] = "".join(block[key])
+    for i in range(len(blocks) - 1):    # a turn with no </think>: the text is the answer; it is not also a thinking block
+        a, b = blocks[i], blocks[i + 1]
+        if a.get("type") == "thinking" and b.get("type") == "text" and a.get("thinking", "").strip() == b.get("text", "").strip():
+            del blocks[i]
+            break
+    msg["content"] = blocks
+    return msg

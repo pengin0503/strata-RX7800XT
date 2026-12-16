@@ -219,7 +219,7 @@ __host__ __device__ constexpr int nh_wpe(int t, bool gu) {
     return 1;
 }
 
-template <int WT, bool GU, bool D16 = false, bool BSHORT = false, bool WIDE_IQ3 = false, bool PAIR_PREFIX = false>
+template <int WT, bool GU, bool D16 = false, bool BSHORT = false, bool WIDE_IQ3 = false, bool PAIR_PREFIX = false, bool FOLD = false>
 __global__ void __launch_bounds__(NW_THREADS) __attribute__((amdgpu_waves_per_eu(nh_wpe(WT, GU))))
 native_h11p_kernel(const Batch b, const NativeGeom geo, const Tables tb, const _Float16* __restrict__ act,
                    const int32_t* __restrict__ src, _Float16* __restrict__ out, float* __restrict__ dm) {
@@ -430,7 +430,41 @@ native_h11p_kernel(const Batch b, const NativeGeom geo, const Tables tb, const _
                 }
             }
         }
-        if constexpr (GU) {
+        if constexpr (FOLD) {
+            static_assert(!D16 && BSHORT && (WT == T_IQ3_XXS || WT == T_IQ3_S));
+            // Each lane owns eight adjacent gate/up pairs, or 16
+            // contiguous down channels. Exchange on the entire wave,
+            // even when only some output rows are live.
+#pragma unroll
+            for (int nt = 0; nt < 4; ++nt) {
+                if (64 * wn + 16 * nt >= nrows) break;
+                const int r = 64 * wn + 16 * nt + l16;
+                float v[GU ? 8 : 16];
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const auto p = h11p_fold_pair(acc[0][nt][i], acc[1][nt][i], hi, [](float x) {
+                        return __int_as_float(__builtin_amdgcn_permlanex16(
+                            __float_as_int(x), __float_as_int(x), 0x76543210u, 0xfedcba98u, false, false));
+                    });
+                    if constexpr (GU) v[i] = p.even / (1.0f + __expf(-p.even)) * p.odd;
+                    else { v[2*i] = p.even; v[2*i+1] = p.odd; }
+                }
+                if (r < nrows) {
+                    if constexpr (GU) {
+                        uint32_t hw[4];
+#pragma unroll
+                        for (int j = 0; j < 4; ++j)
+                            hw[j] = nh_pack(nh_clamp_f16(v[2*j]), nh_clamp_f16(v[2*j+1]));
+                        *reinterpret_cast<uint4*>(out + (size_t)(row0 + r) * kMoeFF + fb * 64 + 16 * wm + 8 * hi) =
+                            make_uint4(hw[0], hw[1], hw[2], hw[3]);
+                    } else {
+                        auto* dst = reinterpret_cast<float4*>(dm + (size_t)(row0 + r) * kMoeEmbd + rbase + 32 * wm + 16 * hi);
+#pragma unroll
+                        for (int j = 0; j < 4; ++j) dst[j] = make_float4(v[4*j], v[4*j+1], v[4*j+2], v[4*j+3]);
+                    }
+                }
+            }
+        } else if constexpr (GU) {
             if (on) {
 #pragma unroll
                 for (int mt = 0; mt < 2; ++mt)
@@ -495,7 +529,7 @@ native_h11p_kernel(const Batch b, const NativeGeom geo, const Tables tb, const _
 }
 
 // Resident blocks per WGP on RX 7800 XT (gfx1101: 30 WGPs, 128 KiB LDS/WGP, 1536 VGPRs/SIMD, 24-VGPR granularity).
-template <int T, bool GU, bool D16 = false, bool BSHORT = false, bool WIDE_IQ3 = false>
+template <int T, bool GU, bool D16 = false, bool BSHORT = false, bool WIDE_IQ3 = false, bool FOLD = false>
 int nh_blocks_wgp() {
     static std::atomic<int> cache[32]{};
     int dev = 0;
@@ -506,7 +540,7 @@ int nh_blocks_wgp() {
     const int cached = cache[dev].load(std::memory_order_acquire);
     if (cached > 0) return cached;
     hipFuncAttributes fa{};
-    if (hipFuncGetAttributes(&fa, reinterpret_cast<const void*>(native_h11p_kernel<T, GU, D16, BSHORT, WIDE_IQ3>)) != hipSuccess || fa.numRegs <= 0) {
+    if (hipFuncGetAttributes(&fa, reinterpret_cast<const void*>(native_h11p_kernel<T, GU, D16, BSHORT, WIDE_IQ3, false, FOLD>)) != hipSuccess || fa.numRegs <= 0) {
         (void) hipGetLastError();
         cache[dev].store(2, std::memory_order_release);
         return 2;

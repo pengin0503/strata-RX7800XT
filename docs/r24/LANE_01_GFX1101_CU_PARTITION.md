@@ -1,10 +1,6 @@
 # Lane 01 (Phase 1): gfx1101 CU/WGP Partitioning & Occupancy Gate
 
-- **Target Repository**: `pengin0503/strata-RX7800XT`
-- **Target Hardware**: AMD Radeon RX 7800 XT (`gfx1101`, RDNA3, 30 WGP / 60 CU, 4 SIMD/WGP, Wave32, 1,536 VGPR/SIMD, 16 GiB GDDR6)
-- **OS / Runtime**: Ubuntu 24.04.5 LTS, ROCm 10.2
-- **Header**: `engine/gpu_mcu/r24_gfx1101_cu_partition.hpp` (`namespace strata::r24::gpu_mcu`)
-- **Tests**: `tests/r24_gfx1101_cu_partition_test.cpp`
+[R24 host verification](LANE_10_R24_GPU_MCU_MASTER_SUMMARY.md#host-verification) · [Source](../../engine/gpu_mcu/r24_gfx1101_cu_partition.hpp) · [Test](../../tests/r24_gfx1101_cu_partition_test.cpp)
 
 ## 1. Hardware Constants (`gfx1101`)
 

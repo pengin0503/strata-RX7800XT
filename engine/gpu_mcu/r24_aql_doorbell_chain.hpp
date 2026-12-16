@@ -352,6 +352,33 @@ static_assert(offsetof(AqlDispatchPacket, kernel_object) == 32);
 static_assert(offsetof(AqlDispatchPacket, kernarg_address) == 40);
 static_assert(offsetof(AqlDispatchPacket, completion_signal) == 56);
 
+// The FSM and dynamic MoE rewriter edit this local image, never the queue
+// slot itself. Keep separate header/setup fields and 16-byte LDS alignment.
+// 64-byte HSA AQL kernel dispatch / barrier-AND packet template retained in LDS
+struct alignas(16) AqlKernelDispatchPacket {
+  std::uint16_t header{0u};
+  std::uint16_t setup{0u};
+  std::uint16_t workgroup_size_x{0u};
+  std::uint16_t workgroup_size_y{0u};
+  std::uint16_t workgroup_size_z{0u};
+  std::uint16_t reserved0{0u};
+  std::uint32_t grid_size_x{0u};
+  std::uint32_t grid_size_y{0u};
+  std::uint32_t grid_size_z{0u};
+  std::uint32_t private_segment_size{0u};
+  std::uint32_t group_segment_size{0u};
+  std::uint64_t kernel_object{0u};
+  std::uint64_t kernarg_address{0u};
+  std::uint64_t reserved2{0u};
+  std::uint64_t completion_signal{0u};
+};
+static_assert(sizeof(AqlKernelDispatchPacket) == 64u, "AqlKernelDispatchPacket must match 64-byte HSA AQL packet");
+
+static_assert(alignof(AqlKernelDispatchPacket) == 16);
+static_assert(offsetof(AqlKernelDispatchPacket, kernel_object) == offsetof(AqlDispatchPacket, kernel_object));
+static_assert(offsetof(AqlKernelDispatchPacket, kernarg_address) == offsetof(AqlDispatchPacket, kernarg_address));
+static_assert(offsetof(AqlKernelDispatchPacket, completion_signal) == offsetof(AqlDispatchPacket, completion_signal));
+
 // RetainedPacket<KernargTag>: Pre-validated AQL dispatch template for fast
 // repeated GPU-MCU launches with minimal per-dispatch mutation.
 template <typename KernargTag = void>

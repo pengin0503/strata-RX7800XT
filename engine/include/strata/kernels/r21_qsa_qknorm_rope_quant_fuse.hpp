@@ -4,6 +4,8 @@
 // Target: AMD Radeon RX 7800 XT (gfx1101, RDNA3, Wave32, 10 QSA layers, ROCm 10.2)
 // Track A Exact: Delta-KLD = 0.0, bit-exact FP32 Q/K and exact INT8 K parity vs unfused 3-pass.
 
+#include "strata/common/rdna3_wave32_primitives.hpp"
+
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -15,7 +17,7 @@
 
 namespace strata::kernels::r21 {
 
-inline constexpr uint32_t kWave32Size = 32u;
+using strata::common::kWave32Size;
 inline constexpr uint32_t kMaxHeadDim = 256u;
 inline constexpr uint32_t kMaxHalfDim = kMaxHeadDim / 2u;
 inline constexpr uint32_t kDefaultQsaLayers = 10u;

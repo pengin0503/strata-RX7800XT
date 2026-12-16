@@ -61,6 +61,42 @@ void ok(hipError_t e) {
     std::exit(1);
 }
 
+// Compare the actual half-wave crossbar on arbitrary FP32 payloads,
+// including signed zeros, NaNs and subnormals, without doing arithmetic.
+__global__ void fold_check(const uint32_t* in, uint32_t* out) {
+#if defined(__gfx1101__)
+    const int lane = threadIdx.x;
+    const int pos = 64 * blockIdx.x;
+    const auto p = strata::prefill::h11p_fold_pair(__uint_as_float(in[pos + lane]),
+            __uint_as_float(in[pos + lane + 32]), lane >> 4, [](float x) {
+                return __int_as_float(__builtin_amdgcn_permlanex16(
+                    __float_as_int(x), __float_as_int(x), 0x76543210u, 0xfedcba98u, false, false));
+            });
+    out[pos + 2*lane] = __float_as_uint(p.even);
+    out[pos + 2*lane + 1] = __float_as_uint(p.odd);
+#else
+    (void) in; (void) out;
+#endif
+}
+
+bool fold_parity() {
+    constexpr int words = 65536;
+    std::vector<uint32_t> in(words), out(words);
+    uint32_t x = 199;
+    for (auto& u : in) { x = 1664525u*x + 1013904223u; u = x; }
+    in[0] = 0; in[16] = 0x80000000u; in[32] = 1; in[48] = 0x7f800001u;
+    uint32_t *a = nullptr, *b = nullptr;
+    ok(hipMalloc(&a, words*4)); ok(hipMalloc(&b, words*4));
+    ok(hipMemcpy(a, in.data(), words*4, hipMemcpyHostToDevice));
+    fold_check<<<words/64,32>>>(a,b);
+    ok(hipGetLastError());
+    ok(hipMemcpy(out.data(), b, words*4, hipMemcpyDeviceToHost));
+    ok(hipFree(a)); ok(hipFree(b));
+    for (int i = 0; i < words; ++i)
+        if (out[i] != in[(i & ~31) + ((i & 31) >> 1) + (i & 1)*16]) return false;
+    return true;
+}
+
 template<bool S>
 bool iq3_parity() {
     constexpr int blocks = 256, size = S ? 110 : 98;
@@ -98,6 +134,7 @@ int main() {
     if (hipGetDeviceCount(&ndev) != hipSuccess || ndev == 0 ||
         hipGetDeviceProperties(&prop, 0) != hipSuccess || prop.warpSize != 32 ||
         !strata::kernels::gfx_arch_is(prop.gcnArchName, "gfx1101")) return 77;
+    if (!fold_parity()) return 1;
     if (!iq3_parity<false>() || !iq3_parity<true>()) return 1;
     std::puts("4096 exact gfx1101 IQ3_XXS/S raw units passed");
     std::vector<uint4> input(kRows * 2048 / 8), output(kCases * kPitch);

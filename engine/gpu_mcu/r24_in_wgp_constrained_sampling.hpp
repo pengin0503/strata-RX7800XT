@@ -14,6 +14,8 @@
 //     sets fallback_to_host = true with explicit SamplingFallbackReason.
 // =============================================================================
 
+#include "r24_gfx1101_cu_partition.hpp"
+
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -37,7 +39,6 @@ namespace strata::r24::gpu_mcu {
 // -----------------------------------------------------------------------------
 // Architectural Constants (RDNA3 / gfx1101)
 // -----------------------------------------------------------------------------
-inline constexpr uint32_t kWaveSize = 32u;
 inline constexpr uint32_t kWavesPerCta = 8u;
 inline constexpr uint32_t kThreadsPerCta = kWaveSize * kWavesPerCta;  // 256
 inline constexpr uint32_t kMaxVocabSize = 262144u;                   // 256 KiB tokens

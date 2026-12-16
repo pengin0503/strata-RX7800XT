@@ -1,10 +1,10 @@
-# Hardware-free C++17 unit tests in ../tests/.
+# Hardware-free C++17 and C++20 unit tests.
 # Opt-in via -DSTRATA_BUILD_HARDWARE_FREE_TESTS=ON so default ROCm/Vulkan builds
 # are completely unaffected.
 
 include_guard(GLOBAL)
 
-option(STRATA_BUILD_HARDWARE_FREE_TESTS "Build hardware-free C++17 unit tests" OFF)
+option(STRATA_BUILD_HARDWARE_FREE_TESTS "Build hardware-free C++ unit tests" OFF)
 
 if(STRATA_BUILD_HARDWARE_FREE_TESTS)
   enable_testing()
@@ -115,6 +115,46 @@ if(STRATA_BUILD_HARDWARE_FREE_TESTS)
     gdn_rolling_test
   )
 
+  # Linux research fixtures share the HOST compiler, assertions and CTest
+  # registration. List them explicitly: deleting a source must fail configure.
+  if(STRATA_CHECKS_ONLY STREQUAL "HOST" AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    list(APPEND _strata_hardware_free_tests
+      r19_nine_pillar_primitives_test
+      r20_adaptive_spec_engine_test
+      r20_gdn_compact_decode_test
+      r20_moe_cross_row_dma_test
+      r20_moe_shared_fusion_plan_test
+      r20_q6_head_norm_prune_test
+      r20_qsa_kv_hot_window_test
+      r21_gdn_state_vgpr_fusion_test
+      r21_hip_graph_supernode_plan_test
+      r21_mtp_draft_head_prune_test
+      r21_ple_window_dedup_test
+      r21_prefill_causal_prefix_elision_test
+      r21_qsa_qknorm_rope_quant_fuse_test
+      r21_residual_delta_gate_test
+      r21_router_wave32_top8_fuse_test
+      r21_shared_q8_act_reuse_test
+      r22_gdn_conv1d_silu_ring_fuse_test
+      r22_kv_zero_copy_rollback_test
+      r22_mall_residency_scheduler_test
+      r22_moe_token_group_pack_test
+      r22_qsa_flash_decode_splitkv_test
+      r22_swiglu_dequant_register_fuse_test
+      r22_target_head_batch_fusion_test
+      r22_tiered_kv_compression_guard_test
+      r24_aql_doorbell_chain_test
+      r24_autonomous_decode_burst_test
+      r24_gfx1101_cu_partition_test
+      r24_gpu_mcu_runtime_flags_test
+      r24_in_wgp_constrained_sampling_test
+      r24_in_wgp_dynamic_moe_test
+      r24_micro_fsm_lifecycle_test
+      r24_online_hidden_monitor_steering_test
+      r24_spec_autonomous_loop_test
+    )
+  endif()
+
   foreach(_strata_hf_test IN LISTS _strata_hardware_free_tests)
     set(_strata_hf_src "${_strata_hf_tests_dir}/${_strata_hf_test}.cpp")
     if(NOT EXISTS "${_strata_hf_src}")
@@ -167,6 +207,15 @@ if(STRATA_BUILD_HARDWARE_FREE_TESTS)
         WORKING_DIRECTORY "${_strata_hf_repo_root}"
       )
       set_tests_properties(${_strata_hf_test} PROPERTIES LABELS "hardware_free")
+      if(_strata_hf_test MATCHES "^(r[0-9]+)_")
+        set(_round "${CMAKE_MATCH_1}")
+        target_compile_features(${_strata_hf_test} PRIVATE cxx_std_20)
+        set_property(TEST ${_strata_hf_test} APPEND PROPERTY LABELS "${_round}")
+        if(NOT TARGET ${_round}_host)
+          add_custom_target(${_round}_host)
+        endif()
+        add_dependencies(${_round}_host ${_strata_hf_test})
+      endif()
     endif()
   endforeach()
 

@@ -8,6 +8,7 @@ import json
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 from contextlib import redirect_stdout
 from dataclasses import replace
 from pathlib import Path
@@ -18,6 +19,26 @@ import r21_cumulative_elimination_ledger as ledger
 
 
 class TestCumulativeEliminationLedger(unittest.TestCase):
+    def test_audit_filters_lines_before_running_rule_patterns(self) -> None:
+        with tempfile.TemporaryDirectory() as dirname:
+            root = Path(dirname)
+            root.joinpath("candidate.hpp").write_text(
+                "#pragma once\n" + "int innocent;\n" * 2048
+                + "static const int x = atoi(getenv(key));\n"
+                + "// GPU_MAX_HW_QUEUES\n"
+                + "int bound_ctrl = false;\n", encoding="utf-8")
+            original = ledger.FORBIDDEN_ENV_PATTERNS
+            from unittest.mock import Mock
+            wrapped = tuple((rule, Mock(wraps=pattern)) for rule, pattern in original)
+            with patch.object(ledger, "FORBIDDEN_ENV_PATTERNS", wrapped):
+                report = ledger.audit_directory(root)
+            self.assertEqual([(v.rule_id, v.line) for v in report.violations], [
+                ("FORBIDDEN_STATIC_CONST_GETENV", 2050),
+                ("FORBIDDEN_RAW_ATOI_GETENV", 2050),
+                ("UNCHECKED_DPP_BOUND_CTRL_FALSE", 2052),
+            ])
+            self.assertLess(sum(p.search.call_count for _, p in wrapped), 20)
+
     def test_exact_20_lanes_and_integrity(self) -> None:
         self.assertEqual(len(ledger.ALL_20_LANES), 20)
         r20 = [l for l in ledger.ALL_20_LANES if l.wave == "R20"]

@@ -1,12 +1,8 @@
 # R24 GPU-MCU Lane 03 (Phase 1): Resident Micro-FSM & Lifecycle Contract
 
-## Target Platform
-- **Repository:** `pengin0503/strata-RX7800XT`
-- **GPU Architecture:** AMD Radeon RX 7800 XT (`gfx1101`, RDNA3, 30 WGP / 60 CU, Wave32)
-- **Resident Launch Geometry:** 1 CTA × 256 threads (8 Wave32 waves), `__launch_bounds__(256, 1)`
-- **Hardware LDS Cap:** 65,536 bytes (64 KiB) per CTA
-- **OS / Runtime:** Ubuntu 24.04.5 LTS, ROCm 10.2
-- **Namespace:** `strata::r24::gpu_mcu`
+[R24 host verification](LANE_10_R24_GPU_MCU_MASTER_SUMMARY.md#host-verification) · [Source](../../engine/gpu_mcu/r24_micro_fsm_lifecycle.hpp) · [Test](../../tests/r24_micro_fsm_lifecycle_test.cpp)
+
+Resident launch geometry: 1 CTA × 256 threads (8 Wave32 waves), `__launch_bounds__(256, 1)`.
 
 ## 1. Compact LDS Arena Layout (`FsmLdsArena`)
 
@@ -20,7 +16,7 @@ All structures in `FsmLdsArena` enforce `alignas(16)` and compile-time `static_a
 | `PlanNode` | 32 B | 64 | 2,048 B | 16 B | Compact FSM instruction graph nodes |
 | `KernargSource` | 32 B | 64 | 2,048 B | 16 B | Base pointer, per-layer stride, patch metadata, dynamic override |
 | `VariantEntry` | 32 B | 32 | 1,024 B | 16 B | Kernel object descriptors, grid/workgroup dims, LDS/private sizes |
-| `RetainedPacket` | 64 B | 32 | 2,048 B | 16 B | 64-byte HSA AQL dispatch / barrier-AND packet templates |
+| `AqlKernelDispatchPacket` | 64 B | 32 | 2,048 B | 16 B | 64-byte HSA AQL dispatch / barrier-AND packet templates |
 | `LayerScheduleEntry` | 32 B | 64 | 2,048 B | 16 B | Multi-layer schedule table supporting 40-layer single-epoch execution |
 | `scratch` | 1 B | 4,096 | 4,096 B | 16 B | Scratchpad for In-WGP router, HC4 combine, spec & monitor staging |
 | **Total `FsmLdsArena`** | — | — | **13,856 B (13.53 KiB)** | **16 B** | **51,680 B (50.47 KiB) headroom under 64 KiB cap** |
@@ -29,7 +25,7 @@ All structures in `FsmLdsArena` enforce `alignas(16)` and compile-time `static_a
 
 | Flag | Bit | Behavior |
 |---|---:|---|
-| `kNodeDispatch` | `1 << 0` | Materializes `RetainedPacket` + `VariantEntry` + strided `KernargSource` and submits to worker queue |
+| `kNodeDispatch` | `1 << 0` | Materializes `AqlKernelDispatchPacket` + `VariantEntry` + strided `KernargSource` and submits to worker queue |
 | `kNodeWait` | `1 << 1` | Waits on completion signal using 3-stage backoff policy |
 | `kNodeWaitChain` | `1 << 2` | Waits on chained dispatch completion with periodic `stop_requested` polling |
 | `kNodeChainCapable` | `1 << 3` | Marks dispatch eligible for device-side chaining without host round-trip |
@@ -91,7 +87,7 @@ This eliminates host round-trips across all 40 transformer layers while maintain
 
 - `alignas(16)` enforced via `static_assert` on all LDS, packet, schedule, and control structures.
 - **Zero** `static const ... std::getenv`, **zero** raw `atoi(getenv)`, and **zero** DPP `bound_ctrl=false`.
-- Verified with `g++ -std=c++20 -O2 -Wall -Wextra` (0 warnings, all 6 test suites PASS):
+- Host checks:
   1. 64 KiB LDS budget & 16-byte alignment assertions
   2. 3-stage `WaitChain` backoff & 4,096-spin periodic `stop_requested` polling
   3. Normal boot → multi-epoch (MTP & Batch) → stop → drain → clean free

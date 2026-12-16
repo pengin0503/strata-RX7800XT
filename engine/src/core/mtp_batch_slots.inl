@@ -296,6 +296,10 @@ bool MtpDrafter::record_rest_slots(int T, int32_t* step_d, const int32_t* pos_d,
                            hit_xs_, hit_scratch_, parts_, cs);
         }
         if (need_bf16_x) f32_to_bf16_bulk(mixed_, bm_x_bf16_, (int64_t) T * N, cs);
+        if (mtp_reuse_routed_q81(std::getenv("STRATA_MTP_SHARE_Q81"), native_experts_, q8_mlp, false)) {
+            nsw.x_q8_1 = hit_xq_;
+            strata::dispatch::note("mtp: shared routed Q8_1 batch");
+        }
         shared_expert_multi(T, mixed_, bm_x_bf16_, nsw, bf16("mlp.shared_expert_gate.weight"),
                             bm_sh_gate_, bm_sh_up_, bm_sh_g_, shared_, N, g.n_ff, cs,
                             q8_mlp ? (const void*) (native_experts_ ? hit_xq_ : xq_) : nullptr, 0);

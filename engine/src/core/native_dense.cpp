@@ -419,7 +419,8 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                 }
             }
         } up_stream;
-        std::vector<uint8_t> pack_host;
+        // Host packing and quantization are serial producers. Every
+        // upload from this slot is drained before either can reuse it.
         std::vector<uint8_t> q8_buf;
         std::vector<uint16_t> bf16_host;
         std::set<const WeightRef*> seen;
@@ -599,10 +600,10 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                 DevicePtr data(allocation);
                 if (status == cudaSuccess) {
                     if (do_inplace) {
-                        pack_host.resize(bytes);
-                        strata::kernels::native_q8_0_pack_host(gguf.tensor_data(tensor), pack_host.data(), (int) ref.ne0,
+                        q8_buf.resize(bytes);
+                        strata::kernels::native_q8_0_pack_host(gguf.tensor_data(tensor), q8_buf.data(), (int) ref.ne0,
                                                                (int) ref.ne1);
-                        status = uploads.copy(data.get(), pack_host.data(), bytes);
+                        status = uploads.copy(data.get(), q8_buf.data(), bytes);
                         if (status == cudaSuccess) status = uploads.sync();
                     } else {
                         status = uploads.copy(data.get(), gguf.tensor_data(tensor), bytes);
@@ -626,14 +627,14 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                 DevicePtr packed;
                 if (!do_inplace && q8_packed_on && tensor.type == 8 && tensor.name != "blk.1.ple_key.weight" &&
                     strata::kernels::native_q8_0_packed_eligible((int) ref.ne0, (int) ref.ne1)) {
-                    pack_host.resize(bytes);
-                    strata::kernels::native_q8_0_pack_host(gguf.tensor_data(tensor), pack_host.data(), (int) ref.ne0,
+                    q8_buf.resize(bytes);
+                    strata::kernels::native_q8_0_pack_host(gguf.tensor_data(tensor), q8_buf.data(), (int) ref.ne0,
                                                            (int) ref.ne1);
                     void* packed_allocation = nullptr;
                     auto packed_status = cudaMalloc(&packed_allocation, bytes);
                     packed.reset(packed_allocation);
                     if (packed_status == cudaSuccess) {
-                        packed_status = uploads.copy(packed.get(), pack_host.data(), bytes);
+                        packed_status = uploads.copy(packed.get(), q8_buf.data(), bytes);
                         if (packed_status == cudaSuccess) packed_status = uploads.sync();
                     }
                     if (packed_status != cudaSuccess) {
@@ -767,29 +768,48 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
         void* allocation = nullptr;
         const auto status = cudaMalloc(&allocation, strata::kernels::native_q8_1_bytes(max_in));
         DevicePtr scratch(allocation);
-        if (status != cudaSuccess) { err = std::string("native dense scratch: ") + cudaGetErrorString(status); return false; }        // All checks and allocations finish before publishing any reference.
-        weights_.reserve(pending.size());
+        if (status != cudaSuccess) { err = std::string("native dense scratch: ") + cudaGetErrorString(status); return false; }
+        // Register before publishing references. A late registry allocation
+        // failure must not leave a borrowed pointer to a freed pending item.
         uint64_t packed_bytes = 0, inplace_bytes = 0;
         size_t packed_count = 0, inplace_count = 0;
+        if (q8_inplace_on || q8_packed_on) {
+            for (const auto& item : pending) {
+                if (item.inplace_packed) { ++inplace_count; inplace_bytes += item.bytes; }
+                else if (item.packed) { ++packed_count; packed_bytes += item.bytes; }
+            }
+            packed_keys_.reserve(packed_count + inplace_count);
+        }
+        weights_.reserve(weights_.size() + pending.size() + packed_count);
+        scratch_ = scratch.release();
+        bytes_ = total + hc_q8_bytes;
+        layer_bytes_ = std::move(per_layer);
+        allocated_ = allocated;
+        if (hc_q8_skipped != 0 && manifest_on)   // STRATA_MANIFEST: what the stage filter did not copy
+            strata::core::manifest::instance().tensors("dense_hc_q8_out_of_stage_not_copied", "Q8_0", hc_q8_skipped, hc_q8_skipped_bytes);
+        if (packed_count || inplace_count) {
+            try {
+                for (auto& item : pending) {
+                    if (!item.inplace_packed && !item.packed) continue;
+                    strata::kernels::native_q8_0_packed_register(item.data.get(),
+                        item.inplace_packed ? item.data.get() : item.packed.get(),
+                        (int)item.ref->ne0, (int)item.ref->ne1);
+                    packed_keys_.push_back(item.data.get());
+                }
+            } catch (...) {
+                // Unregister while the pending device allocations are live.
+                for (const void* key : packed_keys_) strata::kernels::native_q8_0_packed_unregister(key);
+                packed_keys_.clear();
+                throw;
+            }
+        }
+        // No further allocations or throwing callbacks.
         for (auto& item : pending) {
             item.ref->native_data = item.data.get();
             item.ref->native_type = item.type;
             item.ref->native_bytes = item.bytes;
-            item.ref->native_q8_1 = scratch.get();
-            if (item.inplace_packed) {
-                strata::kernels::native_q8_0_packed_register(item.data.get(), item.data.get(), (int) item.ref->ne0,
-                                                             (int) item.ref->ne1);
-                packed_keys_.push_back(item.data.get());
-                inplace_bytes += item.bytes;
-                ++inplace_count;
-            } else if (item.packed) {
-                strata::kernels::native_q8_0_packed_register(item.data.get(), item.packed.get(), (int) item.ref->ne0,
-                                                             (int) item.ref->ne1);
-                packed_keys_.push_back(item.data.get());
-                packed_bytes += item.bytes;
-                ++packed_count;
-                weights_.push_back(item.packed.release());
-            }
+            item.ref->native_q8_1 = scratch_;
+            if (item.packed) weights_.push_back(item.packed.release());
             weights_.push_back(item.data.release());
         }
         if (packed_count)
@@ -798,12 +818,6 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
         if (inplace_count)
             std::fprintf(stderr, "native dense: STRATA_Q8_INPLACE=1 packed %zu Q8_0 matrices in-place (%.1f MiB, +0.0 MiB VRAM)\n",
                          inplace_count, inplace_bytes / 1048576.0);
-        scratch_ = scratch.release();
-        bytes_ = total + hc_q8_bytes;
-        layer_bytes_ = std::move(per_layer);
-        allocated_ = allocated;
-        if (hc_q8_skipped != 0 && manifest_on)   // STRATA_MANIFEST: what the stage filter did not copy
-            strata::core::manifest::instance().tensors("dense_hc_q8_out_of_stage_not_copied", "Q8_0", hc_q8_skipped, hc_q8_skipped_bytes);
         if (hc_q8)
             std::fprintf(stderr, "strata: STRATA_HC_Q8=1: %.2f GiB of Q8_0 hyper-connection projections for the verify read\n",
                          (double) hc_q8_bytes / 1073741824.0);
@@ -887,7 +901,9 @@ bool NativeDense::load_exact_hc_q8(const std::vector<std::string>& shards, Weigh
         // same pack index as the ordinary loader and never transfer BF16.
         // A single slab bounds device allocations in both modes.
         std::vector<uint16_t> canonical(h::kElements);
-        std::vector<uint8_t> raw(h::kMatrixBytes), planar(h::kMatrixBytes);
+        // No raw mirror: encode directly from the live, bounds-checked
+        // mapping. Success overwrites every byte of this private slot.
+        std::unique_ptr<uint8_t[]> planar(new uint8_t[h::kMatrixBytes]);
         void* ptr = nullptr;
         const auto alloc = cudaMalloc(&ptr, h::kSlabBytes);
         DevicePtr slab(ptr);
@@ -898,7 +914,6 @@ bool NativeDense::load_exact_hc_q8(const std::vector<std::string>& shards, Weigh
         }
         for (size_t i = 0; i < sources.size(); ++i) {
             const auto& source = sources[i];
-            std::memcpy(raw.data(), source.file->tensor_data(*source.tensor), raw.size());
             if (compact) {
                 if (!table.read_bf16_host(source.tensor->name, canonical, reason)) return false;
             } else if (cudaMemcpy(canonical.data(), source.dst->data, canonical.size() * sizeof(uint16_t),
@@ -907,12 +922,13 @@ bool NativeDense::load_exact_hc_q8(const std::vector<std::string>& shards, Weigh
                 reason = "canonical readback failed: " + source.tensor->name;
                 return false;
             }
-            if (!h::encode_matching(raw.data(), raw.size(), canonical.data(), canonical.size(),
-                                    planar.data(), planar.size())) {
+            const auto* mapped = source.file->tensor_data(*source.tensor);
+            if (!h::encode_matching<true>(mapped, h::kMatrixBytes, canonical.data(), canonical.size(),
+                                          planar.get(), h::kMatrixBytes)) {
                 reason = "source is not bit-exact BF16: " + source.tensor->name;
                 return false;
             }
-            if (cudaMemcpy(static_cast<uint8_t*>(slab.get()) + i * h::kMatrixBytes, planar.data(), planar.size(),
+            if (cudaMemcpy(static_cast<uint8_t*>(slab.get()) + i * h::kMatrixBytes, planar.get(), h::kMatrixBytes,
                            cudaMemcpyHostToDevice) != cudaSuccess) {
                 (void) cudaGetLastError();
                 reason = "compressed upload failed: " + source.tensor->name;

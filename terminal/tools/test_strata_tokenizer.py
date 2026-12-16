@@ -354,6 +354,53 @@ def toy() -> ST.Tokenizer:
     return ST.Tokenizer(tokens, merges)
 
 
+class LongPromptWork(unittest.TestCase):
+    def test_exact_secondary_hit_skips_all_prefix_probes(self):
+        from unittest.mock import patch
+        t = byte_tokenizer(["<end>"])
+        enc = ST.PromptEncoder(t)
+        first = enc.encode("先<end> prompt")
+        enc.encode("次<end> prompt")
+        with patch.object(ST, "common_prefix_len", side_effect=AssertionError("redundant probe")):
+            self.assertEqual(enc.count("先<end> prompt"), len(first))
+            self.assertEqual(enc.encode("先<end> prompt"), first)
+
+    def test_direct_extension_and_bounded_interior_probes(self):
+        class Probe(str):
+            largest = 0
+
+            def __getitem__(self, key):
+                if isinstance(key, slice):
+                    Probe.largest = max(Probe.largest, key.stop - key.start)
+                return super().__getitem__(key)
+        a = Probe("😀日本語" * 290000)
+        self.assertEqual(ST.common_prefix_len(a, Probe(a + "!")), len(a))
+        self.assertEqual(Probe.largest, 0)
+        self.assertEqual(ST.common_prefix_len(a, Probe(str(a)[:-2] + "X")), len(a) - 2)
+        self.assertLessEqual(Probe.largest, 16384)
+
+    def test_no_ranked_pair_skips_heap_links(self):
+        from unittest.mock import patch
+        t = toy()
+        with patch.object(ST.heapq, "heapify", side_effect=AssertionError("no merges")):
+            self.assertEqual(t._bpe("x" * 8192), list("x" * 8192))
+
+    def test_fifo_churn_uses_direct_head_removal(self):
+        from unittest.mock import patch
+        t = toy()
+        t.PIECE_CACHE_MAX = 4
+        t.encode("alpha beta gamma delta")
+        t.encode("alpha beta")
+        with patch.object(ST, "iter", side_effect=AssertionError("rescan from start"), create=True):
+            t._remember_piece("z", [1])
+            t._remember_piece("y", [2])
+            self.assertEqual(list(t._piece_trial), ["z", "y"])
+            t.PIECE_CACHE_MAX = 2
+            t._remember_piece("w", [3])
+            self.assertEqual(list(t._piece_hot), [" beta"])
+            self.assertEqual(set(t._piece_ids), {" beta", "w"})
+
+
 class PieceCache(unittest.TestCase):
     def test_same_ids_cold_warm_and_off(self):
         rng = random.Random(7)

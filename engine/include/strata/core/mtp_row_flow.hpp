@@ -46,6 +46,13 @@ inline constexpr int64_t mtp_first_live_chunk(int64_t n, int64_t cell0, int64_t 
     return dead >= n ? n : dead / chunk * chunk;
 }
 
+// An ordinary serial tail or a slot batch can use the routed experts'
+// read-only Q8_1 input after they run. Do not claim an HC-produced image
+// (already reused), a side branch starting before quantization, or S2.
+inline bool mtp_reuse_routed_q81(const char* flag, bool native, bool hc_ready, bool early_branch) {
+    return native && !hc_ready && !early_branch && flag && flag[0] == '1' && !flag[1];
+}
+
 // A serial draft catches up exactly [0, a]. Its graph is keyed by that
 // width, so the input to the one-row attention/MLP tail is known at capture.
 // Forced chains and full-window catch-up can select an interior row instead.

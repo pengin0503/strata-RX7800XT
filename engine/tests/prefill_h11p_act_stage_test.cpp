@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cassert>
 #include <cstdint>
 #include <cstdio>
@@ -93,6 +94,54 @@ void compare(int k, int rows, bool gathered) {
 }
 
 int main() {
+    // GU uses even as gate and odd as up. Down writes the same pair
+    // in adjacent output columns. Exercise every partial tile length.
+    for (int n = 1; n <= 128; ++n) {
+        std::vector<int> stores(n*128);
+        for (int wave = 0; wave < 8; ++wave) for (int nt = 0; nt < 4; ++nt)
+            for (int lane = 0; lane < 32; ++lane) for (int i = 0; i < 8; ++i) {
+                const int r = 64*(wave/4) + 16*nt + lane%16;
+                if (r >= n) continue;
+                const int hi = lane/16;
+                const int base = r*128 + 32*(wave%4) + 2*i;
+                const float a = float(base+hi), b = float(base+16+hi);
+                auto exchange = [&](float x) {
+                    assert(x == (hi ? a : b));
+                    return float(hi ? base+16 : base+1);
+                };
+                const auto p = strata::prefill::h11p_fold_pair(a,b,hi,exchange);
+                const int off = base+16*hi;
+                assert(p.even == off && p.odd == off+1);
+                ++stores[off]; ++stores[off+1];
+            }
+        for (int x : stores) assert(x == 1);
+    }
+    // Use independent FP32 accumulators and a real peer-lane lookup,
+    // not just monotone tags. Check the untouched down payload plus
+    // the exact input ordering of the SiLU path before its FP16 cast.
+    auto bits = [](float x) { uint32_t n; std::memcpy(&n, &x, sizeof(n)); return n; };
+    uint32_t seed = 271828;
+    for (int wave = 0; wave < 4096; ++wave) {
+        float acc[2][32];
+        for (auto& tile : acc) for (auto& x : tile) {
+            seed = seed * 1664525u + 1013904223u;
+            std::memcpy(&x, &seed, sizeof(seed));
+        }
+        for (int lane = 0; lane < 32; ++lane) {
+            const int hi = lane / 16;
+            const auto p = strata::prefill::h11p_fold_pair(acc[0][lane], acc[1][lane], hi, [&](float x) {
+                assert(bits(x) == bits(acc[1-hi][lane]));
+                return acc[hi][lane ^ 16];
+            });
+            const float gate = acc[hi][lane % 16], up = acc[hi][lane % 16 + 16];
+            assert(bits(gate) == bits(p.even));
+            assert(bits(up) == bits(p.odd));
+            if (std::isfinite(gate) && std::isfinite(up)) {
+                const auto silu = [](float g, float u) { return g / (1.f + std::exp(-g)) * u; };
+                assert(bits(silu(gate, up)) == bits(silu(p.even, p.odd)));
+            }
+        }
+    }
     check_iq3<false>();
     check_iq3<true>();
     std::puts("32896 exact IQ3_XXS/S raw activation-stage weight units passed");

@@ -244,10 +244,7 @@ def measure(job, key, plan, stamps, cache, ids, decode, runtime, reference, unch
         require(runtime.setdefault('placements', {}).setdefault(job.arm, placement) == placement, 'changed expert placement')
         long_suite.check_times(metrics)
         quality = metrics['label'].startswith('quality-')
-        if 'accepted_per_round' not in metrics:
-            log = (job.out / (metrics['label'] + '.log')).read_text()
-            metrics.update(bench.mode_evidence(log, metrics['speculation'], len(output), False, quality,
-                                               suffix_disabled=True))
+        require('accepted_per_round' in metrics, 'missing in-process mode evidence')
         if key == 'needle':
             if role in reference:
                 require(output == reference[role][:len(output)], 'changed retrieval output across controls')
@@ -264,7 +261,7 @@ def measure(job, key, plan, stamps, cache, ids, decode, runtime, reference, unch
     unchanged()
     with tempfile.TemporaryDirectory(dir='/dev/shm', prefix='swift-search-') as tmp:
         report, output = bench.run(job, **cache, dump_dir=Path(tmp), check_run=verify, pinned_inputs=stamps,
-                                   compact_stdout=prompt_n >= 8192)
+                                   compact_stdout=prompt_n >= 8192, check_spec_sources=True)
     unchanged()
     require(report['status'] == 'measured; not a promotion gate' and report['vram'] == plan['vram']
             and report['env'] == arm['env'] and report['commands'] == dict.fromkeys('AB', arm['commands'][key])

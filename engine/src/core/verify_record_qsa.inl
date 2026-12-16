@@ -250,13 +250,7 @@
                     if (any_streamed) rows_ok = false;
                 }
                 auto idx_select = [&](cudaStream_t ns) {
-                    if (sel_dense_) {
-                        // Every row's visible cells fit the selection width: emit the identity IDs without
-                        // materializing or scoring a block-score matrix.
-                        qsa_block_topk_ref(nullptr, step_ + tb * kStepCount, n, max_blocks_, cap_, s,
-                                           sel_ + (size_t) tb * cap_, ns);
-                        return;
-                    }
+                    if (sel_dense_) return;  // input stream already emitted this group's rows
                     if (batch_rec_) {
                         const int n_rows = te - tb;
                         if (stream_opt_ok) {
@@ -631,6 +625,15 @@
                 const int run = verify_kv_rows(n, st.kv_mode, st.n_slots, cap_, s.page_size, s.idx_block);
                 if (run < 1) { err = "verify: insufficient streamed KV slots for one row"; return false; }
                 const QsaAttnPools pools = qsa_attn_pools(st);
+                // A dense group's last row names the full union [0,n_kv).
+                // All group appends are complete, one row fits by the run
+                // check above, and no other resolve can evict a page before
+                // the last consumer. Keep attention's original run sizes.
+                const bool dense_kv = sel_dense_ && st.kv_mode == 1 && s.idx_block == 4 && s.page_size == 4;
+                if (dense_kv)
+                    kv_stream_resolve(st.map, pools, st.host, qsa_kv_format(st),
+                                      sel_ + (size_t) (te - 1) * cap_, step_ + (te - 1) * kStepCount,
+                                      1, cap_, s, cs, true);
                 for (int first = tb; first < te; first += run) {
                     const int m = std::min(run, te - first);
                     auto* ids = sel_ + (size_t) first * cap_;
@@ -638,7 +641,7 @@
                     auto* scratch = attn_scratch_ + (size_t) first * attn_scratch_floats_;
                     auto* q = qcur_ + first * NH * HD;
                     auto* dst = attn_ + first * NH * HD;
-                    qsa_kv_resolve(st, *g_, ids, steps, m, cap_, cs);
+                    if (!dense_kv) qsa_kv_resolve(st, *g_, ids, steps, m, cap_, cs);
                     if (first == tb) {
                         stamp(l, 12, grp);
                         if (qbr && !join(0)) return false;   // all queries

@@ -28,6 +28,17 @@ class TestR22CumulativeEliminationLedger(unittest.TestCase):
         self.assertEqual(len(r22), 10)
         self.assertEqual(ledger.validate_ledger_integrity(ledger.ALL_30_LANES), [])
 
+    def test_reuses_earlier_ledger_without_changing_r22_notes(self) -> None:
+        import r21_cumulative_elimination_ledger as earlier
+
+        self.assertIs(ledger.audit_directory, earlier.audit_directory)
+        self.assertIs(ledger.compute_roofline_snapshot, earlier.compute_roofline_snapshot)
+        self.assertIs(ledger.REGIME_BASELINES, earlier.REGIME_BASELINES)
+        self.assertEqual(len(ledger.R20_R21_LANES), 20)
+        self.assertTrue(all(a is b for a, b in zip(
+            ledger.R20_R21_LANES[:-1], earlier.ALL_20_LANES[:-1])))
+        self.assertNotEqual(ledger.R20_R21_LANES[-1].notes, earlier.ALL_20_LANES[-1].notes)
+
     def test_r21_verified_anchors_unchanged(self) -> None:
         # T1 anchors
         t1 = ledger.compute_regime_progression(ledger.Regime.T1)

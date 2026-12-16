@@ -7,7 +7,7 @@ __device__ __forceinline__ void qsa_lds_barrier() {
 }
 
 // ---------------------------------------------------------------- MoE
-template <int REG>
+template <int REG, bool Wave8 = false>
 __global__ void __launch_bounds__(256) route_kernel(const float* __restrict__ logits, int32_t* __restrict__ ids, float* __restrict__ wout,
                              int64_t T) {
     const int64_t t = (int64_t) blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
@@ -28,6 +28,30 @@ __global__ void __launch_bounds__(256) route_kernel(const float* __restrict__ lo
 #pragma unroll
     for (int i = 0; i < REG; ++i) { v[i] *= rcp; if (isnan(v[i])) v[i] = -FLT_MAX; }
     float selected = 0.0f, selected_sum = 0.0f;
+    if constexpr (Wave8) {
+        // Split the lexicographic reduction into a probability maximum
+        // and an ID minimum, each a single-value DPP butterfly. Preserve
+        // the FP32 softmax above AND the original per-lane accumulation.
+        static_assert(REG == 8);
+        int chosen = 0;
+#pragma unroll
+        for (int rank = 0; rank < KU; ++rank) {
+            float best = v[0];
+#pragma unroll
+            for (int i = 1; i < REG; ++i) best = fmaxf(best, v[i]);
+            best = warp_max(best);
+            int ex = moe_wave8_candidate(v, best, lane);
+            ex = min(ex, warp_xor_i32<16>(ex));
+            ex = min(ex, warp_xor_i32<8>(ex));
+            ex = min(ex, warp_xor_i32<4>(ex));
+            ex = min(ex, warp_xor_i32<2>(ex));
+            ex = min(ex, warp_xor_i32<1>(ex));
+            moe_wave8_remove(v, ex, lane);
+            if ((ex & 31) == lane) selected_sum += best;
+            if (rank == lane) { chosen = ex; selected = best; }
+        }
+        if (lane < KU) ids[t * KU + lane] = chosen;
+    } else
     for (int rank = 0; rank < KU; ++rank) {
         float best = v[0];
         int ex = lane;

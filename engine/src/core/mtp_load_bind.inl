@@ -619,7 +619,7 @@ void MtpDrafter::record_top2(int j) {
         if (b1 < 0 || v > lg_host_[(size_t) b1]) { b2 = b1; b1 = i; }
         else if (b2 < 0 || v > lg_host_[(size_t) b2]) b2 = i;
     }
-    top2_[(size_t) j] = b2 < 0 ? -1 : dhead_ != nullptr ? dvocab_host_[(size_t) b2] : (int32_t) b2;
+    top2_[(size_t) j] = b2 < 0 ? -1 : dhead_ != nullptr ? mtp_host_token(host_vocab(), b2) : (int32_t) b2;
 }
 
 // ---- the prompt room (see the header): the 512 experts leave the device while a prompt is read, and come back
@@ -673,7 +673,8 @@ bool MtpDrafter::experts_reclaim(std::string& err) {
 }
 
 uint64_t MtpDrafter::bind_bytes(uint64_t head_row_bytes, int64_t n_vocab) const {
-    uint64_t bytes = head_logits_ ? 0 : (uint64_t) max_t_ * (uint64_t) n_vocab * sizeof(float);
+    // Keep full headroom until bind validates the actual subset and owner.
+    uint64_t bytes = head_logits_ ? 0 : mtp_logits_bytes(max_t_, n_vocab, 0, false);
     uint64_t vsize = 0;
     if (dhead_ == nullptr && owns_draft_head_ && !full_head_env() &&
         file_size_bytes(vocab_file(), vsize) && vsize >= 4 && vsize % 4 == 0) {
@@ -710,7 +711,7 @@ bool MtpDrafter::draft_head_view(const NativeHead* head, const std::string& voca
     return true;
 }
 
-bool MtpDrafter::setup_coupled(std::string& err) {
+bool MtpDrafter::setup_coupled(std::string& err, const MtpDrafter* shared) {
     const int64_t nv = dhead_ != nullptr ? n_dvocab_ : n_vocab_;
     const size_t scratch = strata::kernels::coupled_draft_scratch_bytes((int) nv);
     if (scratch == 0) {
@@ -734,24 +735,19 @@ bool MtpDrafter::setup_coupled(std::string& err) {
     cudaMemsetAsync(cring_, 0xff, ring, cs_);   // -1: no token
     std::fill(h_chist_, h_chist_ + kCoupledHistCap, -1);
     vram_ += sizeof(strata::kernels::SamplerParams) + ring + scratch;
-    if (dhead_ != nullptr) {   // token id -> subset index (-1: not in the draft head), for the penalties
-        const int32_t* sub_ptr = nullptr;
-        std::vector<int32_t> sub_buf;
-        if (dvocab_host_.size() == (size_t) n_dvocab_) {
-            sub_ptr = dvocab_host_.data();
-        } else {
-            sub_buf.resize((size_t) n_dvocab_);
-            if (cudaMemcpyAsync(sub_buf.data(), dvocab_, sub_buf.size() * sizeof(int32_t), cudaMemcpyDeviceToHost, cs_) != cudaSuccess ||
-                cudaStreamSynchronize(cs_) != cudaSuccess) {
-                (void) cudaGetLastError();
-                err = "mtp: reading draft vocab for coupled sampler failed";
-                return false;
-            }
-            sub_ptr = sub_buf.data();
+    // Only the immutable inverse may be borrowed. Ring, history, logits,
+    // scratch and parameters are still private to each slot. The owner
+    // synchronized its upload before setting coupled_ok_.
+    if (dhead_ && shared && shared->coupled_ok_ && shared->dinv_) {
+        dinv_ = shared->dinv_;
+        borrowed_inverse_ = true;
+    }
+    if (dhead_ && !borrowed_inverse_) {
+        const auto inv = mtp_inverse_vocab(host_vocab(), n_vocab_);
+        if (inv.empty() || int64_t(host_vocab().size()) != n_dvocab_) {
+            err = "mtp: invalid coupled draft vocabulary";
+            return false;
         }
-        std::vector<int32_t> inv((size_t) n_vocab_, -1);
-        for (size_t i = 0; i < (size_t) n_dvocab_; ++i)
-            if (sub_ptr[i] >= 0 && sub_ptr[i] < n_vocab_ && inv[(size_t) sub_ptr[i]] < 0) inv[(size_t) sub_ptr[i]] = (int32_t) i;
         if (cudaMalloc((void**) &dinv_, inv.size() * sizeof(int32_t)) != cudaSuccess) {
             err = "mtp: the coupled draft sampler's token map does not fit";
             return false;
@@ -846,11 +842,23 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
     if (!wo) { err = "mtp: output.weight is missing"; return false; }
     n_vocab_ = wo->ne1;
     if (head == nullptr || !head->loaded()) { err = "mtp: the draft layer needs the native head (--native)"; return false; }
-    if (head_logits_ == nullptr &&
-        cudaMalloc((void**) &head_logits_, (size_t) max_t_ * (size_t) n_vocab_ * sizeof(float)) != cudaSuccess) {
-        err = "mtp: the draft logits do not fit";
-        return false;
-    }
+    const bool compact = env_flag_1("STRATA_MTP_COMPACT_BIND");
+    auto reserve_logits = [&](int64_t subset) {
+        const uint64_t bytes = mtp_logits_bytes(max_t_, n_vocab_, subset, compact);
+        if (!bytes || (head_logits_ && bytes > head_logits_bytes_)) {
+            err = "mtp: invalid or growing draft logits layout";
+            return false;   // never move a buffer already captured by graphs
+        }
+        if (head_logits_) return true;
+        if (cudaMalloc((void**) &head_logits_, (size_t) bytes) != cudaSuccess) {
+            err = "mtp: the draft logits do not fit";
+            return false;
+        }
+        head_logits_bytes_ = bytes;
+        vram_ += bytes;
+        return true;
+    };
+    if (!compact && !reserve_logits(0)) return false;
     if (mtp_distill::capture_path() || mtp_distill::head_path()) {
         if (!q4_head_ || full_head_env() || head->is_split() || head->device() != device_ ||
             (mtp_distill::capture_path() && (mtp_distill::head_path() || shared || max_t_ != 2))) {
@@ -859,7 +867,7 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
         }
     }
     if (shared != nullptr) {
-        if (shared->head_ != head || shared->device_ != device_ ||
+        if (shared == this || shared->head_ != head || shared->device_ != device_ ||
             shared->n_vocab_ != n_vocab_) {
             err = "mtp: incompatible shared draft head";
             return false;
@@ -868,16 +876,16 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
         dhead_q4_packed_ = shared->dhead_q4_packed_;
         dhead_type_ = shared->dhead_type_;   // the subset's type (the main head's, or Q4_0): -1 failed every --batch-mtp step
         dvocab_ = shared->dvocab_;
+        borrowed_vocab_ = &shared->host_vocab();
         n_dvocab_ = shared->n_dvocab_;
         owns_draft_head_ = false;
     }
     // the draft head's token subset, when tools/draft_vocab.py wrote one
     if (dhead_ == nullptr && shared == nullptr && !full_head_env()) {
-        std::vector<uint8_t> raw;
-        if (read_file(vocab_file(), raw) && raw.size() >= 4 && raw.size() % 4 == 0) {
-            const int64_t n_ids = (int64_t) (raw.size() / 4);
-            std::vector<int32_t> ids((size_t) n_ids);
-            std::memcpy(ids.data(), raw.data(), raw.size());
+        std::vector<int32_t> ids;
+        if (read_vocab(vocab_file(), ids)) {
+            const int64_t n_ids = int64_t(ids.size());
+            const size_t vocab_bytes = ids.size() * sizeof(int32_t);
             bool ids_valid = n_ids > 0 && n_ids <= n_vocab_;
             for (int64_t i = 0; ids_valid && i < n_ids; ++i) {
                 if (ids[(size_t) i] < 0 || ids[(size_t) i] >= n_vocab_) ids_valid = false;
@@ -898,7 +906,7 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
 #endif
             const int64_t head_cap = packed ? strata::kernels::mtp_q4_packed::row_bytes
                                             : strata::core::mtp_draft_head_row_cap(row_bytes, g_->n_embd, q4_head_);
-            if (cudaMalloc((void**) &dvocab_, raw.size()) != cudaSuccess) {
+            if (cudaMalloc((void**) &dvocab_, vocab_bytes) != cudaSuccess) {
                 (void) cudaGetLastError();
                 dvocab_ = nullptr;
                 err = "mtp: the draft head does not fit";
@@ -914,7 +922,8 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
                 draft_head_hint(n_dvocab_, row_bytes);
                 return false;
             }
-            if (cudaMemcpyAsync(dvocab_, raw.data(), raw.size(), cudaMemcpyHostToDevice, cs_) != cudaSuccess) {
+            dvocab_host_ = std::move(ids);   // retain upload source through every failure path
+            if (cudaMemcpyAsync(dvocab_, dvocab_host_.data(), vocab_bytes, cudaMemcpyHostToDevice, cs_) != cudaSuccess) {
                 (void) cudaGetLastError();
                 (void) cudaFree(dhead_);
                 (void) cudaFree(dvocab_);
@@ -923,7 +932,6 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
                 err = "mtp: draft vocab upload failed";
                 return false;
             }
-            dvocab_host_ = std::move(ids);
             const int head_dev = head->device();
             if (head_dev >= 0 && head_dev != device_) {
                 // the main head is on another card (the drafter on the first stage of a layer split, 0.1.44): the rows are
@@ -936,8 +944,8 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
                     const OnDevice on_head(head_dev);
                     cudaStream_t hs = nullptr;
                     ok_x = cudaStreamCreateWithFlags(&hs, cudaStreamNonBlocking) == cudaSuccess &&
-                           cudaMalloc((void**) &head_buf, tmp_aligned + raw.size()) == cudaSuccess &&
-                           cudaMemcpyAsync(head_buf + tmp_aligned, raw.data(), raw.size(), cudaMemcpyHostToDevice, hs) == cudaSuccess;
+                           cudaMalloc((void**) &head_buf, tmp_aligned + vocab_bytes) == cudaSuccess &&
+                           cudaMemcpyAsync(head_buf + tmp_aligned, dvocab_host_.data(), vocab_bytes, cudaMemcpyHostToDevice, hs) == cudaSuccess;
                     if (ok_x) {
                         strata::kernels::gather_rows((const uint8_t*) head->weights(), row_bytes,
                                                      reinterpret_cast<const int32_t*>(head_buf + tmp_aligned),
@@ -962,7 +970,7 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
                     return false;
                 }
             }
-            vram_ += (uint64_t) (n_dvocab_ * head_cap) + raw.size();
+            vram_ += (uint64_t) (n_dvocab_ * head_cap) + vocab_bytes;
             std::fprintf(stderr, "strata mtp: draft head over %lld tokens (%.1f MiB)\n", (long long) n_dvocab_,
                          (double) (n_dvocab_ * head_cap) / 1048576.0);
             dhead_type_ = head->type();
@@ -994,6 +1002,11 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
                              "(rt/draft_vocab.bin or --mtp-draft-vocab FILE is absent or empty, or STRATA_MTP_FULL_HEAD=1 excludes it); "
                              "drafting runs over the full head. Install a subset (tools/draft_vocab.py) to use it\n");
     }
-    if (coupled_draft_env() && cparams_ == nullptr && !setup_coupled(err)) return false;
+    if (compact && !reserve_logits(dhead_ ? n_dvocab_ : 0)) return false;
+    if (coupled_draft_env() && cparams_ == nullptr && !setup_coupled(err, compact ? shared : nullptr)) return false;
+    if (compact)
+        std::fprintf(stderr, "strata mtp: compact bind rows=%lld logits=%llu borrowed_inverse=%d\n",
+                     (long long) (dhead_ ? n_dvocab_ : n_vocab_), (unsigned long long) head_logits_bytes_,
+                     int(borrowed_inverse_));
     return true;
 }

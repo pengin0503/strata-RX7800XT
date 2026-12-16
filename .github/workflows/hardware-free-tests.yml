@@ -48,6 +48,10 @@ jobs:
           python-version: "3.12"
       - name: Run Python hardware-free unit tests
         run: python3 -m unittest discover -s tests -p 'test_*.py' -v
+      - name: Run research ledger and screening contract tests
+        run: |
+          python3 -m unittest -v tools.test_rx7800xt_r19_roofline_triage
+          python3 -m unittest discover -s tools -p 'test_r2*.py' -v
 
   host-cmake:
     name: Swift q4_lite CMake and CTest

@@ -124,11 +124,66 @@ static int reduce_parity() {
     return 0;
 }
 
+// Exercise the real v1 entry point, not a standalone layout simulation.
+// 95,324 draft rows include a partial last workgroup for both job sizes.
+static int wide_parity() {
+    using namespace strata::kernels;
+    constexpr int n = 95324, width = 2048;
+    for (const char* key : {"STRATA_RDNA_Q6K", "STRATA_RDNA3_NT_MOE_LOAD", "STRATA_DISPATCH_STATS"})
+        check(setenv(key, "1", 1) == 0, "select raw V1");
+    for (const char* key : {"STRATA_RDNA3_Q6K_HEAD_W32", "STRATA_RDNA_Q6K_V2", "STRATA_Q6_PACKED"})
+        check(setenv(key, "0", 1) == 0, "exclude other kernels");
+    unsetenv("STRATA_DISPATCH_REPORT");
+    std::mt19937 rng(0x62001101);
+    std::vector<uint8_t> weights(size_t(n) * 8 * 210), x(3 * 64 * 36);
+    for (auto& b : weights) b = uint8_t(rng());
+    for (size_t i = 208; i < weights.size(); i += 210) {
+        const uint16_t d = uint16_t((rng() & 0x83ff) | 0x3400);
+        std::memcpy(weights.data() + i, &d, 2);
+    }
+    Device<uint8_t> w(weights.size()), ax(x.size());
+    w.upload(weights);
+    std::vector<uint8_t>().swap(weights);
+    Device<float> control(n * 3), candidate(n * 3);
+    std::vector<float> ref(n * 3), trial(n * 3);
+    hipStream_t stream{};
+    ck(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking));
+    for (int t = 1; t <= 3; ++t) {
+        for (auto& b : x) b = uint8_t(rng());
+        for (size_t i = 0; i < x.size(); i += 36) {
+            const uint16_t d = uint16_t((rng() & 0x83ff) | 0x3000);
+            std::memcpy(x.data() + i, &d, 2);
+        }
+        ax.upload(x);
+        for (const char* mode : {"0", "1", "2"}) {
+            check(setenv("STRATA_RDNA3_Q6K_HEAD_WIDE", mode, 1) == 0, "select full-logit reader");
+            auto& dst = *mode == '0' ? control : candidate;
+            ck(hipMemsetAsync(dst.p, 0xff, dst.n * sizeof(float), stream));
+            native_q6_k_mmvq(w.p, ax.p, dst.p, width, n, t, stream);
+            ck(hipStreamSynchronize(stream));
+            if (*mode == '0') {
+                control.read(ref);
+                for (int i = 0; i < n * t; ++i) check(std::isfinite(ref[i]), "missing baseline logit");
+                continue;
+            }
+            char key[128];
+            std::snprintf(key, sizeof(key), "\"cat\": 4, \"var\": %d, \"type\": 14, \"ncols\": %d", 55 + *mode - '0', t);
+            check(strata::dispatch::Stats::get().json().find(key) != std::string::npos, "wide dispatch missing");
+            candidate.read(trial);
+            check(!std::memcmp(ref.data(), trial.data(), trial.size() * sizeof(float)), "wide logits or tail");
+        }
+    }
+    ck(hipStreamDestroy(stream));
+    std::puts("Q6 wide head: all logits and tail guards matched raw v1, T=1..3");
+    return 0;
+}
+
 int main(int argc, const char* const* argv) {
     using namespace strata::kernels;
     const bool route = argc == 2 && std::string_view(argv[1]) == "--route";
     const bool reduce = argc == 2 && std::string_view(argv[1]) == "--reduce";
-    check(argc == 1 || route || reduce, "usage: q6_head_dpp_parity [--route|--reduce]");
+    const bool wide = argc == 2 && std::string_view(argv[1]) == "--wide";
+    check(argc == 1 || route || reduce || wide, "usage: q6_head_dpp_parity [--route|--reduce|--wide]");
     int count = 0;
     const auto ec = hipGetDeviceCount(&count);
     if (ec == hipErrorNoDevice || (ec == hipSuccess && count == 0)) return 77;
@@ -137,6 +192,7 @@ int main(int argc, const char* const* argv) {
     ck(hipGetDeviceProperties(&prop, 0));
     if (!gfx_arch_is(prop.gcnArchName, "gfx1101") || prop.warpSize != 32) return 77;
     if (reduce) return reduce_parity();
+    if (wide) return wide_parity();
     check(setenv("STRATA_RDNA3_Q6K_HEAD_W32", "1", 1) == 0 &&
           setenv("STRATA_RDNA3_Q6K_HEAD_DPP", route ? "1" : "0", 1) == 0 &&
           setenv("STRATA_RDNA3_NT_MOE_LOAD", "1", 1) == 0 &&

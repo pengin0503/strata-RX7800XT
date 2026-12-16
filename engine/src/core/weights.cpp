@@ -247,6 +247,24 @@ const char* file_name(int id) {
     }
 }
 
+bool read_next(std::FILE* f, void* dst, size_t n, std::string& err, const char* what) {
+    uint8_t* out = static_cast<uint8_t*>(dst);
+    size_t done = 0;
+    while (done < n) {
+        errno = 0;
+        const size_t got = std::fread(out + done, 1, n - done, f);
+        done += got;
+        if (done == n) break;
+        if (std::ferror(f) && errno == EINTR) {
+            std::clearerr(f);
+            continue;
+        }
+        err = std::string(what) + ": short read";
+        return false;
+    }
+    return true;
+}
+
 bool read_at(std::FILE* f, uint64_t off, void* dst, size_t n, std::string& err, const char* what) {
     if (f == nullptr || (n > 0 && dst == nullptr)) {
         err = std::string(what) + ": invalid read arguments";
@@ -266,19 +284,24 @@ bool read_at(std::FILE* f, uint64_t off, void* dst, size_t n, std::string& err, 
     }
     if (fseeko(f, (off_t) off, SEEK_SET) != 0) { err = std::string(what) + ": seek failed"; return false; }
 #endif
-    uint8_t* out = static_cast<uint8_t*>(dst);
-    size_t done = 0;
-    while (done < n) {
-        errno = 0;
-        const size_t got = std::fread(out + done, 1, n - done, f);
-        done += got;
-        if (done == n) break;
-        if (std::ferror(f) && errno == EINTR) {
-            std::clearerr(f);
-            continue;
-        }
-        err = std::string(what) + ": short read";
+    return read_next(f, dst, n, err, what);
+}
+
+// Skipped HC tensors have no DMA slot. Read one contiguous span with
+// one seek and bounded input storage, consuming only whole blocks.
+constexpr size_t kHostTile = 1u << 20;
+template<class Consume>
+bool read_host_tiles(std::FILE* f, uint64_t off, uint64_t bytes, void* tile,
+                     std::string& err, const char* what, Consume consume) {
+    if (off > INT64_MAX || bytes > INT64_MAX - off) {
+        err = std::string(what) + ": source offset overflow";
         return false;
+    }
+    for (uint64_t done = 0; done < bytes;) {
+        const size_t n = (size_t)std::min<uint64_t>(bytes - done, kHostTile);
+        if (!(done ? read_next(f, tile, n, err, what) : read_at(f, off, tile, n, err, what))) return false;
+        consume(done, n);
+        done += n;
     }
     return true;
 }
@@ -505,24 +528,15 @@ bool WeightTable::read_bf16_host(const std::string& name, std::vector<uint16_t>&
     if (!f.f) { err = "cannot open " + pack_dir_ + "/" + fn; return false; }
     advise_sequential(f.f);
     out.resize((size_t) elems);
-    bool ok = true;
-    if (raw16) {
-        ok = read_at(f.f, r.src_off, out.data(), (size_t) (elems * 2), err, name.c_str());
-    } else {
-        std::vector<uint32_t> tmp((size_t) std::min<uint64_t>(elems, 1u << 22));
-        for (uint64_t done = 0; ok && done < elems;) {
-            const uint64_t n = std::min<uint64_t>(tmp.size(), elems - done);
-            uint64_t off_at = 0;
-            if (add_overflow_u64(r.src_off, done * 4, off_at)) {
-                err = name + ": source offset overflow";
-                return false;
-            }
-            ok = read_at(f.f, off_at, tmp.data(), (size_t) (n * 4), err, name.c_str());
-            for (uint64_t i = 0; ok && i < n; ++i) out[(size_t) (done + i)] = (uint16_t) (tmp[(size_t) i] >> 16);
-            done += n;
+    if (raw16) return read_at(f.f, r.src_off, out.data(), (size_t)bytes2, err, name.c_str());
+    std::unique_ptr<uint8_t[]> tile(new uint8_t[std::min<uint64_t>(bytes4, kHostTile)]);
+    return read_host_tiles(f.f, r.src_off, bytes4, tile.get(), err, name.c_str(), [&](uint64_t done, size_t n) {
+        for (size_t i = 0; i < n / 4; ++i) {
+            uint32_t bits;
+            std::memcpy(&bits, tile.get() + 4 * i, 4);
+            out[done / 4 + i] = uint16_t(bits >> 16);
         }
-    }
-    return ok;
+    });
 }
 
 bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t arena_bytes, std::string& err,
@@ -859,13 +873,23 @@ bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t a
 #if !defined(_WIN32)
             // Bounded read-ahead prefault window: overlap sequential reads without flooding RAM / causing SSD swap.
             if (prefault_budget > 0) {
-                uint64_t advised = 0;
+                // Merge adjacent short hints only up to the platform's
+                // 128 KiB WILLNEED step. No skipped bytes or index holes.
+                constexpr uint64_t step = 128ull << 10;
+                const int fd = fileno(cur.f);
+                uint64_t advised = 0, start = 0, span = 0;
                 for (size_t j = row_i; j < rows.size() && advised < prefault_budget; ++j) {
                     if (rows[j].file != r.file || skipped[j] || rows[j].src_bytes == 0) continue;
                     const uint64_t take = std::min(rows[j].src_bytes, prefault_budget - advised);
-                    strata::platform::advise_willneed(fileno(cur.f), rows[j].src_off, take);
+                    if (span && (start + span != rows[j].src_off || span >= step || take > step - span)) {
+                        strata::platform::advise_willneed(fd, start, span);
+                        span = 0;
+                    }
+                    if (!span) start = rows[j].src_off;
+                    span += take;
                     advised += take;
                 }
+                if (span) strata::platform::advise_willneed(fd, start, span);
             }
 #endif
         }
@@ -1044,7 +1068,9 @@ void WeightTable::hc_q8_names(int64_t n_layers, std::set<std::string>& out) {
 
 bool WeightTable::load_hc_q8(const std::string& pack_dir, uint64_t& bytes, std::string& err) {
     bytes = 0;
-    std::vector<WeightRef*> todo;
+    struct Pending { WeightRef* w; uint8_t* codes; float* scales; };
+    std::vector<Pending> todo;
+    uint64_t largest = 0;
     for (auto& [name, w] : table_) {
         const bool hc = name.find(".hc_attn_down.") != std::string::npos || name.find(".hc_attn_up.") != std::string::npos ||
                         name.find(".hc_ffn_down.") != std::string::npos || name.find(".hc_ffn_up.") != std::string::npos;
@@ -1057,11 +1083,13 @@ bool WeightTable::load_hc_q8(const std::string& pack_dir, uint64_t& bytes, std::
             err = "STRATA_HC_REQ8: " + name + " is not a BF16 tensor of whole 32-value blocks";
             return false;
         }
-        todo.push_back(&w);
+        todo.push_back({&w, nullptr, nullptr});
+        largest = std::max(largest, w.src_bytes);
     }
     if (todo.empty()) return true;
     uint64_t total = 0;
-    for (const WeightRef* w : todo) {
+    for (const auto& pc : todo) {
+        const auto* w = pc.w;
         uint64_t q_bytes = 0, sc_bytes = 0, step = 0;
         if (align_up_u64((uint64_t) w->elements, 256, q_bytes) ||
             align_up_u64(((uint64_t) w->elements / 32) * 4, 256, sc_bytes) ||
@@ -1080,16 +1108,18 @@ bool WeightTable::load_hc_q8(const std::string& pack_dir, uint64_t& bytes, std::
     }
     uint8_t* dev = dev_guard.p;
     // Coalesce all quantized codes + scales into one host buffer and issue a single async H2D DMA.
-    std::vector<uint8_t> host_all((size_t) total, 0);
-    std::vector<float> src;
-    std::vector<uint16_t> h_raw16;
-    struct PendingCommit { WeightRef* w; uint8_t* codes; float* scales; uint64_t bytes; };
-    std::vector<PendingCommit> pending;
-    pending.reserve(todo.size());
+    // Quantization writes all codes and scales. Only the alignment
+    // gaps need explicit initialization before the combined upload.
+    std::unique_ptr<uint8_t[]> host_all(new uint8_t[(size_t)total]);
+    // A whole 32-value block is 64 or 128 bytes; every tile boundary
+    // is also a block boundary. Promoted floats are consumed in place.
+    static_assert(kHostTile % 128 == 0);
+    std::unique_ptr<float[]> tile(new float[std::min<uint64_t>(largest, kHostTile) / sizeof(float)]);
     FileGuard cur;
     int cur_file = -1;
     uint64_t at = 0;
-    for (WeightRef* w : todo) {
+    for (auto& pc : todo) {
+        WeightRef* w = pc.w;
         if (w->file_id != cur_file) {
             const char* fn = file_name(w->file_id);
             if (fn == nullptr) {
@@ -1104,75 +1134,73 @@ bool WeightTable::load_hc_q8(const std::string& pack_dir, uint64_t& bytes, std::
         }
         const size_t n_elems = (size_t) w->elements;
         const bool raw16 = w->src_bytes == (uint64_t) w->elements * 2;
-        bool ok = false;
-        if (raw16) {
-            h_raw16.resize(n_elems);
-            ok = read_at(cur.f, w->src_off, h_raw16.data(), n_elems * 2, err, "STRATA_HC_REQ8");
-        } else {
-            src.resize(n_elems);
-            ok = read_at(cur.f, w->src_off, src.data(), n_elems * 4, err, "STRATA_HC_REQ8");
-        }
-        if (!ok) return false;
         const size_t nb = n_elems / 32;
-        uint8_t* codes = dev + at;
-        int8_t* h_q = reinterpret_cast<int8_t*>(host_all.data() + at);
+        pc.codes = dev + at;
+        int8_t* h_q = reinterpret_cast<int8_t*>(host_all.get() + at);
         uint64_t q_al = 0, sc_al = 0;
         (void) align_up_u64(n_elems, 256, q_al);
         at += q_al;
-        float* scales = reinterpret_cast<float*>(dev + at);
-        float* h_sc = reinterpret_cast<float*>(host_all.data() + at);
+        pc.scales = reinterpret_cast<float*>(dev + at);
+        float* h_sc = reinterpret_cast<float*>(host_all.get() + at);
         (void) align_up_u64(nb * 4, 256, sc_al);
         at += sc_al;
-        float blk[32];
-        for (size_t b = 0; b < nb; ++b) {   // Q8_0's rule: d = amax / 127, q = round-to-nearest-even(x / d)
-            const float* vals = nullptr;
-            if (raw16) {
-                if (b + 2 < nb) prefetch_nta_read(h_raw16.data() + (b + 2) * 32);
-                for (int j = 0; j < 32; ++j) {
-                    const uint32_t bits = (uint32_t) h_raw16[b * 32 + j] << 16;
-                    std::memcpy(&blk[j], &bits, 4);
+        std::memset(h_q + n_elems, 0, q_al - n_elems);
+        std::memset(h_sc + nb, 0, sc_al - nb * 4);
+        const size_t block_bytes = raw16 ? 64 : 128;
+        auto quantize = [&](uint64_t done, size_t n) {
+            for (size_t i = 0; i < n; i += block_bytes) {
+                const size_t b = (done + i) / block_bytes;
+                const auto* src = reinterpret_cast<const uint8_t*>(tile.get()) + i;
+                if (i + 2 * block_bytes < n) prefetch_nta_read(src + 2 * block_bytes);
+                float blk[32];
+                const float* vals = tile.get() + i / sizeof(float);
+                if (raw16) {
+                    for (int j = 0; j < 32; ++j) {
+                        uint16_t code;
+                        std::memcpy(&code, src + j * 2, 2);
+                        const uint32_t bits = uint32_t(code) << 16;
+                        std::memcpy(&blk[j], &bits, 4);
+                    }
+                    vals = blk;
                 }
-                vals = blk;
-            } else {
-                if (b + 2 < nb) prefetch_nta_read(src.data() + (b + 2) * 32);
-                vals = src.data() + b * 32;
+                float amax = 0.f;
+                bool non_finite = false;
+                for (int j = 0; j < 32; ++j) {
+                    const float a = std::fabs(vals[j]);
+                    if (!std::isfinite(a)) { non_finite = true; break; }
+                    if (a > amax) amax = a;
+                }
+                const float d = non_finite ? 0.f : (amax / 127.f);
+                const float id = (d > 0.f && std::isfinite(1.f / d)) ? (1.f / d) : 0.f;
+                h_sc[b] = d;
+                if (id == 0.f) {
+                    std::memset(h_q + b * 32, 0, 32);
+                    continue;
+                }
+                for (int j = 0; j < 32; ++j) {
+                    const float scaled = vals[j] * id;
+                    const float qf = std::isfinite(scaled) ? std::clamp(std::nearbyint(scaled), -127.f, 127.f) : 0.f;
+                    h_q[b * 32 + j] = (int8_t) qf;
+                }
             }
-            float amax = 0.f;
-            bool non_finite = false;
-            for (int j = 0; j < 32; ++j) {
-                const float a = std::fabs(vals[j]);
-                if (!std::isfinite(a)) { non_finite = true; break; }
-                if (a > amax) amax = a;
-            }
-            const float d = non_finite ? 0.f : (amax / 127.f);
-            const float id = (d > 0.f && std::isfinite(1.f / d)) ? (1.f / d) : 0.f;
-            h_sc[b] = d;
-            if (id == 0.f) {
-                std::memset(h_q + b * 32, 0, 32);
-                continue;
-            }
-            for (int j = 0; j < 32; ++j) {
-                const float scaled = vals[j] * id;
-                const float qf = std::isfinite(scaled) ? std::clamp(std::nearbyint(scaled), -127.f, 127.f) : 0.f;
-                h_q[b * 32 + j] = (int8_t) qf;
-            }
-        }
-        pending.push_back(PendingCommit{w, codes, scales, n_elems + nb * 4});
+        };
+        if (!read_host_tiles(cur.f, w->src_off, w->src_bytes, tile.get(), err, "STRATA_HC_REQ8", quantize))
+            return false;
     }
     cur.close();
     StreamGuard upload_stream;
-    if (cudaMemcpyAsync(dev, host_all.data(), (size_t) total, cudaMemcpyHostToDevice, upload_stream.s) != cudaSuccess ||
+    if (cudaMemcpyAsync(dev, host_all.get(), (size_t) total, cudaMemcpyHostToDevice, upload_stream.s) != cudaSuccess ||
         upload_stream.sync() != cudaSuccess) {
         (void) cudaGetLastError();
         err = "STRATA_HC_REQ8: upload failed";
         return false;
     }
     (void) dev_guard.release();
-    for (const PendingCommit& pc : pending) {
+    for (const auto& pc : todo) {
         pc.w->data = pc.codes;
         pc.w->q8_scale = pc.scales;
         pc.w->resident = true;
-        pc.w->bytes = pc.bytes;
+        pc.w->bytes = (uint64_t)pc.w->elements / 32 * 36;
     }
     bytes = total;
     return true;

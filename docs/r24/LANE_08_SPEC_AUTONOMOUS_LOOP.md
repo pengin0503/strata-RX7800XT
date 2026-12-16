@@ -1,17 +1,10 @@
 # R24 GPU-MCU Phase 3 (Track B Opt-In) — Lane 08: Autonomous Speculative Decoding Loop
 
-**Repository:** `pengin0503/strata-RX7800XT`  
-**Target Hardware:** AMD Radeon RX 7800 XT (`gfx1101`, RDNA3, 30 WGP / 60 CU, Wave32, 64 KiB CTA-LDS cap)  
-**Target Environment:** Ubuntu 24.04.5 LTS, ROCm 10.2  
-**Namespace:** `strata::r24::gpu_mcu`  
-**Header:** `engine/gpu_mcu/r24_spec_autonomous_loop.hpp`  
-**Test Suite:** `tests/r24_spec_autonomous_loop_test.cpp`
-
----
+[R24 host verification](LANE_10_R24_GPU_MCU_MASTER_SUMMARY.md#host-verification) · [Source](../../engine/gpu_mcu/r24_spec_autonomous_loop.hpp) · [Test](../../tests/r24_spec_autonomous_loop_test.cpp)
 
 ## 1. Architecture & Autonomous FSM
 
-Lane 08 implements a clean-room C++20 header-only Phase 3 **Autonomous Speculative Decoding Loop** (`Draft -> Verify -> Accept`) that executes bursts of `1..256` rounds (default `8`) entirely on the GPU-MCU with **0 host roundtrips per round**.
+Lane 08 implements a clean-room C++20 header-only Phase 3 **Autonomous Speculative Decoding Loop** (`Draft -> Verify -> Accept`) that models bursts of `1..256` rounds (default `8`) entirely on the GPU-MCU with **0 host roundtrips per round**.
 
 ### Control/Worker WGP Split (`gfx1101`)
 - **Control WGP (`WGP 0`)**: Drives the autonomous FSM, evaluates draft HeadScreen margins, builds the Wave32 verify mini-tree (`kMaxTreeNodes = 32`, 1 lane per tree node), runs `ShadowNgramTable` ingestion during `bg0` concurrently with Worker Verify, executes exact acceptance + Top-2 rescue, and emits the `KvRescuePlan`.
@@ -75,9 +68,7 @@ At each draft step, HeadScreen computes top-1 and top-2 logits `(v1, v2)` and `m
 
 ---
 
-## 5. Verification Results (`g++ -std=c++20 -O2 -Wall -Wextra -Werror`)
-
-All 5 test suites compile with **0 warnings** and **PASS**:
+## 5. Synthetic host fixtures
 
 | Test | Key Verified Metrics |
 | :--- | :--- |
@@ -85,4 +76,4 @@ All 5 test suites compile with **0 warnings** and **PASS**:
 | **Test 2 — Dynamic K Early Cutoff** | Draft steps reduced `463 -> 231` (**50.1% saved**), `76` early cutoffs, `0` mismatches |
 | **Test 3 — Shadow N-gram Table** | `full_skip`: **21/23 rounds (91.3%)**, `126` draft steps skipped; `replace`: `27` hits; `extend`: `27` hits (`107` tokens); 20k-token ring wrap-around `OK` |
 | **Test 4 — Top-2 Mini-Tree & KV Rescue** | `77/146` rescues succeeded; throughput `2.05 -> 3.05 tok/round` (**+48.8%**); `constrained_sampling` guard = `0` branches; KV & hidden state bit-exact |
-| **Test 5 — Greedy & Stochastic Parity** | Greedy 3,072 steps: **0 mismatches** (`6.05 tok/verify-round`, `0` host roundtrips); Analytical KLD: single=`1.56e-16`, top2=`1.77e-16`, one-hot=`2.04e-16` (`< 1e-12`); Live 100k MC KLD=`4.60e-05` (`11,321` Top-2 rescues) |
+| **Test 5 — Greedy & Stochastic Parity** | Greedy 3,072 steps: **0 mismatches** (`6.05 tok/verify-round`, `0` host roundtrips); Analytical KLD: single=`1.56e-16`, top2=`1.77e-16`, one-hot=`2.04e-16` (`< 1e-12`); Synthetic 100k MC KLD=`4.60e-05` (`11,321` Top-2 rescues) |

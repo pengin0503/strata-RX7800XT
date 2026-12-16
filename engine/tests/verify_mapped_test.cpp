@@ -222,6 +222,14 @@ static void test_mtp_front_trials() {
 }
 
 int main() {
+    for (bool native : {false, true}) for (bool hc_ready : {false, true})
+        for (bool early_branch : {false, true}) {
+            using strata::core::mtp_reuse_routed_q81;
+            CHECK(mtp_reuse_routed_q81("1", native, hc_ready, early_branch) == (native && !hc_ready && !early_branch));
+            CHECK(!mtp_reuse_routed_q81(nullptr, native, hc_ready, early_branch));
+            CHECK(!mtp_reuse_routed_q81("0", native, hc_ready, early_branch));
+            CHECK(!mtp_reuse_routed_q81("11", native, hc_ready, early_branch));
+        }
     test_mtp_prefill_slice();
     test_mtp_front_trials();
     test_mtp_pair();

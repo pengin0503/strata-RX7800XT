@@ -24,6 +24,7 @@ from strata_control import reader_room
 from strata_control import gpu_roles
 
 from serve.server_parts.base import ENGINE_SILENCE_S
+from serve.server_parts.engines_mix import ByteTokenizer, is_mix_serve_config, matching_tokens  # noqa: F401
 
 
 class Engine(Protocol):
@@ -1186,57 +1187,6 @@ def engine_arch_note(cfg: dict, cards: dict[int, int] | None = None, built: dict
         return None
 
 
-class ByteTokenizer:
-    """Tiny stand-in tokenizer for tests without the pack: one id per UTF-8 byte, specials as ids >= 256."""
-    SPECIALS = ["<|im_start|>", "<|im_end|>", "<|endoftext|>", "<|vision_start|>", "<|image_pad|>", "<|vision_end|>"]
-
-    ALWAYS = ()                                     # specials matched without parse_special (type 4, as <think>)
-
-    @property
-    def max_special_len(self):
-        return max(len(s) for s in self.SPECIALS)
-
-    @property
-    def control_tokens(self):
-        return [s for s in self.SPECIALS if s not in self.ALWAYS]
-
-    def encode(self, text, parse_special=False, plain=()):
-        return self.encode_marked(text, parse_special, plain)[0]
-
-    def encode_marked(self, text, parse_special=False, plain=()):
-        """encode() and its resume points (after each special), as strata_tokenizer's for PromptEncoder."""
-        out, marks, i = [], [], 0
-        while i < len(text):
-            for k, s in enumerate(self.SPECIALS):
-                if (parse_special or s in self.ALWAYS) and text.startswith(s, i) and not any(
-                        a <= i < b for a, b in plain):
-                    out.append(256 + k)
-                    i += len(s)
-                    marks.append((i, len(out)))
-                    break
-            else:
-                out.extend(text[i].encode("utf-8"))
-                i += 1
-        return out, marks
-
-    def decode(self, ids, errors="replace"):
-        raw = bytearray()
-        for t in ids:
-            raw += self.SPECIALS[t - 256].encode() if t >= 256 else bytes([t])
-        return raw.decode("utf-8", errors=errors)
-
-
-def is_mix_serve_config(cfg: dict, exe: str | None = None) -> bool:
-    """Return True when the run config targets ``strata-mix`` (any MIX1 v1 ``*_mix1`` arch or binary)."""
-    if not isinstance(cfg, dict):
-        return False
-    arch = str(cfg.get("arch") or "").strip().lower()
-    if arch == "qwen4exp_mix1" or arch.endswith("_mix1") or cfg.get("engine_kind") == "strata-mix":
-        return True
-    candidate = str(exe or cfg.get("exe") or "")
-    return os.path.basename(candidate).lower().startswith("strata-mix")
-
-
 def prepare_mix_serve_launch(
     cfg: dict,
     exe: str,
@@ -1320,7 +1270,7 @@ def validate_resume_prefix_extension(
         return 0
     if reported_reused > len(prev_tokens) or reported_reused > len(prompt_tokens):
         return 0
-    if list(prompt_tokens[:reported_reused]) != list(prev_tokens[:reported_reused]):
+    if matching_tokens(prompt_tokens, prev_tokens, reported_reused) != reported_reused:
         return 0
     return int(reported_reused)
 

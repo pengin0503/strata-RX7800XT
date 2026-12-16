@@ -51,27 +51,39 @@ inline uint16_t canonical_bf16(float s, uint8_t byte) noexcept {
     return uint16_t((bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16);
 }
 
-// Nonoverlapping caller-owned buffers. A rejected tensor leaves `planar`
-// untouched, including a mismatch in the last of the signed codes.
+// Nonoverlapping caller-owned buffers. By default a rejected tensor leaves
+// planar untouched. A private, discardable upload slot can instead snapshot
+// and verify one mapped block at a time. Only true allows publication.
+template<bool PrivateScratch = false>
 inline bool encode_matching(const uint8_t* raw, size_t raw_bytes, const uint16_t* canonical,
                             size_t elements, uint8_t* planar, size_t planar_bytes) noexcept {
     if (!raw || !canonical || !planar || !elements || elements % kBlockCodes) return false;
     const size_t blocks = elements / kBlockCodes;
     if (blocks > SIZE_MAX / kSourceBlock || raw_bytes != blocks * kSourceBlock ||
         planar_bytes != raw_bytes) return false;
-    for (size_t b = 0; b < blocks; ++b) {
-        const uint8_t* src = raw + b * kSourceBlock;
-        const uint16_t h = uint16_t(unsigned(src[0]) | (unsigned(src[1]) << 8));
-        if (!finite_scale(h)) return false;
-        const float s = strata::kernels::f32_from_f16(h);
-        for (size_t j = 0; j < kBlockCodes; ++j)
-            if (canonical[b * kBlockCodes + j] != canonical_bf16(s, src[2 + j])) return false;
-    }
-    for (size_t b = 0; b < blocks; ++b) {
+    const auto stage = [&](size_t b) {
         const uint8_t* src = raw + b * kSourceBlock;
         std::memcpy(planar + b * kBlockCodes, src + 2, kBlockCodes);
         std::memcpy(planar + elements + 2 * b, src, 2);
+    };
+    for (size_t b = 0; b < blocks; ++b) {
+        const uint8_t* scale = raw + b * kSourceBlock;
+        const uint8_t* codes = scale + 2;
+        if constexpr (PrivateScratch) {
+            // Verify the actual upload bytes, never re-read the mapping
+            // after the check (e.g. if the source was modified in place).
+            stage(b);
+            scale = planar + elements + 2 * b;
+            codes = planar + b * kBlockCodes;
+        }
+        const uint16_t h = uint16_t(unsigned(scale[0]) | (unsigned(scale[1]) << 8));
+        if (!finite_scale(h)) return false;
+        const float s = strata::kernels::f32_from_f16(h);
+        for (size_t j = 0; j < kBlockCodes; ++j)
+            if (canonical[b * kBlockCodes + j] != canonical_bf16(s, codes[j])) return false;
     }
+    if constexpr (!PrivateScratch)
+        for (size_t b = 0; b < blocks; ++b) stage(b);
     return true;
 }
 } // namespace strata::kernels::hc_exact_q8

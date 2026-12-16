@@ -25,6 +25,51 @@ using Column = std::array<float, 128>;
 // partial 16-row tiles, against that consumer rather than the producer.
 void check_prefill_gram() {
     using namespace strata::prefill;
+    // Full and partial native H16 tiles. Visit in reverse to expose any dependency
+    // on the last CTA publishing history after the first has consumed it.
+    CHECK(gdn_bundle_route("1", true, false, false, 2048, 16, 32) == GdnOnceRoute::once);
+    CHECK(gdn_bundle_route("0", true, false, false, 8192, 16, 32) == GdnOnceRoute::control);
+    std::vector<int> sizes{8191, 8192, 32767, 32768};
+    for (int t = 2048; t <= 2112; ++t) sizes.push_back(t);
+    for (int T : sizes) {
+        CHECK(gdn_bundle_route("1", true, false, false, T, 16, 32) == GdnOnceRoute::once);
+        std::vector<int> gates(T * 32), history(8192);
+        for (int tile = (T - 1) / 64; tile >= 0; --tile)
+            for (int block = 0; block < 64; ++block) for (int lane = 0; lane < 128; ++lane) {
+                const int c = block * 128 + lane;
+                const auto i = gdn_bundle_gate(tile, block, lane, T);
+                if (i >= 0) {
+                    CHECK(i < T * 32 && i / 32 / 64 == tile);
+                    ++gates[i];
+                }
+                if (gdn_bundle_history_owner(tile)) {
+                    CHECK(tile == 0);
+                    ++history[c];
+                    for (int j = 0; j < 3; ++j)
+                        CHECK(gdn_bundle_tail(T, c, j) == int64_t(T - 3 + j) * 8192 + c);
+                }
+            }
+        // Clamped dummy inputs never become a real tap. Count every
+        // live output once and replay all three halo inputs for each.
+        int published = 0;
+        for (int t0 = 0; t0 < T; t0 += 64) {
+            int a = t0-3, b = t0-2, c = t0-1;
+            for (int tb = t0; tb < t0+64 && tb < T; tb += 16) {
+                for (int j = 0; j < 16; ++j) {
+                    int x = int(gdn_bundle_row(tb+j, T));
+                    CHECK(x >= 0 && x < T);
+                    if (tb+j < T) {
+                        CHECK(x == published && a == x-3 && b == x-2 && c == x-1);
+                        ++published;
+                    }
+                    a = b; b = c; c = x;
+                }
+            }
+        }
+        CHECK(published == T);
+        for (int n : gates) CHECK(n == 1);
+        for (int n : history) CHECK(n == 1);
+    }
     auto pick = [](const char* mode, bool gfx = true, bool swizzle = false, bool split = false,
                    int64_t rows = 2048, int hk = 16, int hv = 32) {
         return gdn_gram_route(mode, gfx, swizzle, split, rows, hk, hv);

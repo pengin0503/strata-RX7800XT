@@ -1,5 +1,16 @@
 #include "strata/kernels/r22_swiglu_dequant_register_fuse.hpp"
 
+// Compile these sibling contracts together; isolated tests missed duplicate
+// Wave32/MALL definitions and incompatible QSA and SwiGLU path enums.
+#include "strata/kernels/r21_gdn_state_vgpr_fusion.hpp"
+#include "strata/kernels/r21_qsa_qknorm_rope_quant_fuse.hpp"
+#include "strata/kernels/r22_gdn_conv1d_silu_ring_fuse.hpp"
+#include "strata/kernels/r22_qsa_flash_decode_splitkv.hpp"
+#include "strata/kernels/r22_target_head_batch_fusion.hpp"
+#include "strata/memory/r22_kv_zero_copy_rollback.hpp"
+#include "strata/memory/r22_mall_residency_scheduler.hpp"
+
+#include <type_traits>
 #include <bit>
 #include <cmath>
 #include <cstdint>
@@ -12,6 +23,10 @@
 namespace {
 
 using namespace strata::kernels::r22;
+
+static_assert(!std::is_same_v<SwiGluExecutionPath, ExecutionPath>);
+static_assert(kWave32Size == strata::kernels::r21::kWave32Size);
+static_assert(kRx7800XtMallBytes == 64 * strata::memory::r22::kMiB);
 
 int g_failures = 0;
 
@@ -57,9 +72,9 @@ void test_default_off_and_opt_in_parser() {
     const auto res_off = prepare_down_proj_q8_1(off_cfg, ExpertRole::kSharedExpert, gate, up, out_off);
     const auto res_on = prepare_down_proj_q8_1(on_cfg, ExpertRole::kSharedExpert, gate, up, out_on);
 
-    expect_true(res_off.path == ExecutionPath::kUnfusedFallback, "Disabled config must execute UnfusedFallback");
+    expect_true(res_off.path == SwiGluExecutionPath::kUnfusedFallback, "Disabled config must execute UnfusedFallback");
     expect_true(res_off.intermediate_vram_bytes_touched == 32u * 6u * 4u, "Unfused path must account for 6x intermediate VRAM");
-    expect_true(res_on.path == ExecutionPath::kRegisterFusedWave32, "Enabled config must execute RegisterFusedWave32");
+    expect_true(res_on.path == SwiGluExecutionPath::kRegisterFusedWave32, "Enabled config must execute RegisterFusedWave32");
     expect_true(res_on.intermediate_vram_bytes_touched == 0u, "Fused path must incur ZERO intermediate VRAM traffic");
     expect_true(blocks_bit_exact_equal(out_off[0], out_on[0]), "Default-OFF fallback and fused path must match bit-exactly");
 }

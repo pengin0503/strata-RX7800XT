@@ -1,14 +1,10 @@
 # R24 GPU-MCU Lane 06 (Phase 2): In-WGP Dynamic MoE Routing, AQL Dispatch Rewriting & `hc=4` Fusion
 
-- **Repository**: `pengin0503/strata-RX7800XT`
-- **Target Hardware**: AMD Radeon RX 7800 XT (`gfx1101`, RDNA3, 30 WGP / 60 CU, Wave32, 64 KiB CTA-LDS cap)
-- **Software Stack**: Ubuntu 24.04.5 LTS, ROCm 10.2, C++20 (`namespace strata::r24::gpu_mcu`)
-- **Primary Header**: `engine/gpu_mcu/r24_in_wgp_dynamic_moe.hpp`
-- **Verification Suite**: `tests/r24_in_wgp_dynamic_moe_test.cpp`
+[R24 host verification](LANE_10_R24_GPU_MCU_MASTER_SUMMARY.md#host-verification) · [Source](../../engine/gpu_mcu/r24_in_wgp_dynamic_moe.hpp) · [Test](../../tests/r24_in_wgp_dynamic_moe_test.cpp)
 
 ## 1. Architecture Overview
 
-Lane 06 implements three tightly coupled Phase 2 GPU-MCU building blocks that eliminate host-side MoE routing synchronization, wasted empty-expert CTAs, and intermediate HBM round-trips between MoE Combine, `hc=4` Hyper-Connections, and RMSNorm:
+Lane 06 models three Phase 2 building blocks intended to eliminate host-side MoE routing synchronization, wasted empty-expert CTAs, and intermediate HBM round-trips between MoE Combine, `hc=4` Hyper-Connections, and RMSNorm:
 
 1. **256-Thread In-WGP Cooperative Router (`route_in_wgp_cooperative`)**:
    - Executes across 8 Wave32 waves (256 threads) inside a single WGP.
@@ -51,9 +47,7 @@ Lane 06 implements three tightly coupled Phase 2 GPU-MCU building blocks that el
 - **Zero environment-variable lookups**: No `std::getenv`, no `static const ... std::getenv`, and no `atoi(getenv)` anywhere in headers or tests.
 - **RDNA3 DPP `bound_ctrl` invariant**: `kRdna3DppBoundCtrl = true` enforced via `static_assert` in all Wave32 butterfly reduction primitives.
 
-## 4. Verification Results
-
-Compiled with `g++ -std=c++20 -O2 -Wall -Wextra` (GCC 12.2.0): **0 warnings, all tests PASS**.
+## 4. Host fixture results
 
 | Test Case | Key Verified Metrics | Result |
 | :--- | :--- | :--- |

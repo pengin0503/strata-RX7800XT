@@ -363,6 +363,17 @@ class TestPostflightGatesAndVerdicts(unittest.TestCase):
 
 
 class TestBootstrapDeterminismAndOutputs(unittest.TestCase):
+    def test_shared_resamples_keep_both_previous_intervals(self) -> None:
+        datasets = ((), (5.0,), (0.1, 0.2, -3.125, 4.5),
+                    tuple((j % 11 - 4) / 7 for j in range(89)))
+        for a in datasets:
+            b = tuple(x * 4.25 - 0.001 for x in a)
+            for seed in (0, 7, 42):
+                expected = tuple(runner.deterministic_bootstrap_ci(row, seed=seed, resamples=43)
+                                 for row in (a, b))
+                self.assertEqual(runner._bootstrap_intervals((a, b), seed=seed, resamples=43,
+                                                             ci_level=0.95), expected)
+
     def test_deterministic_bootstrap_ci_reproducible(self) -> None:
         samples = [3.1, 4.2, 3.8, 4.5, 3.9, 4.0]
         ci1 = runner.deterministic_bootstrap_ci(samples, resamples=1000, seed=20261216)
@@ -428,11 +439,14 @@ class TestBootstrapDeterminismAndOutputs(unittest.TestCase):
             loaded = json.loads(json_path.read_text(encoding="utf-8"))
             self.assertEqual(loaded["schema_version"], runner.SCHEMA_VERSION)
             self.assertEqual(loaded["verdict"], runner.VERDICT_PROMOTE)
+            self.assertEqual(loaded["execution_evidence"], "simulated")
+            self.assertFalse(loaded["promotion_allowed"])
             self.assertEqual(loaded["target"]["safe_cap_mib"], 15872)
 
             md_text = md_path.read_text(encoding="utf-8")
             self.assertIn("r22-gdn-mfma-recurrence", md_text)
-            self.assertIn("**PROMOTE**", md_text)
+            self.assertIn("simulated screening only", md_text)
+            self.assertNotIn("**PROMOTE**", md_text)
 
     def test_cli_list_flags_and_suite_dry_run(self) -> None:
         buf = io.StringIO()

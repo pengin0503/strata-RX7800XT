@@ -15,6 +15,8 @@
 //   - ZERO unsafe Wave32 DPP bound-control disablement
 // =============================================================================
 
+#include "r24_gfx1101_cu_partition.hpp"
+
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -31,10 +33,7 @@ namespace strata::r24::gpu_mcu {
 // -----------------------------------------------------------------------------
 // RDNA3 (gfx1101) & Phase 3 Autonomous Loop Constants
 // -----------------------------------------------------------------------------
-inline constexpr uint32_t kGfx1101WgpCount = 30;
-inline constexpr uint32_t kGfx1101CuCount = 60;
-inline constexpr uint32_t kGfx1101WaveSize = 32;
-inline constexpr uint32_t kGfx1101CtaLdsCapBytes = 65536;  // 64 KiB
+inline constexpr uint32_t kGfx1101CtaLdsCapBytes = kMaxCtaLdsBytes;  // 64 KiB
 inline constexpr uint32_t kControlWgpIndex = 0;
 inline constexpr uint32_t kWorkerWgpCount = kGfx1101WgpCount - 1;
 

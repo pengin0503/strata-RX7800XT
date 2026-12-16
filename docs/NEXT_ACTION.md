@@ -85,6 +85,13 @@ to independent receipts. Match residency and preserve physical quality
 checks before comparing speed.
 
 
+## R24 integration follow-through — 2026-12-16
+
+The [consolidation and work-removal ledger](research/SWIFT_CONSOLIDATION_WORK_REMOVAL_2026_12_16.md)
+separates host-verified work reduction from unmeasured gfx1101 candidates.
+For board time, run the isolated GDN, MoE or layer-major KV registered arms
+using pinned assets, not the R19 research backlog or an R22 simulation.
+
 ## Swift cache and kernel validation — 2026-12-15
 
 See the [per-layer cache screen](RX7800XT_MEASURED_LEDGER.md#2026-12-15--swift-per-layer-expert-cache-under-the-linux-display-cap) and [run data](bench-results/swift-cap-20261215.json). On native q4_lite Linux HIP with auto per-layer slots, compare unset vs `STRATA_VRAM_FIT_MODE=cap`. Leave it opt-in. Retain the existing allocation guard. The HIP-only prototype exceeded the card-wide limit and is rejected. Keep `STRATA_QSA_GATE_WAVE32` off by default.

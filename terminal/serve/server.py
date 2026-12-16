@@ -64,9 +64,6 @@ from urllib.parse import parse_qs, urlsplit, unquote
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 sys.path.insert(0, str(ROOT))   # run as a script (run-<model>.bat) as well as a module
-from serve.server_parts.anthropic_api import (  # noqa: F401  (moved unchanged, file split)
-    anthropic_collect,
-)
 from serve.server_parts.base import (  # noqa: F401  (moved unchanged, file split)
     ANSWER_RESERVE_MIN,
     INKLING_ROOM_MIN_CAP,
@@ -131,6 +128,7 @@ from serve.server_parts.core import (  # noqa: F401  (moved unchanged, file spli
     carry_leg,
     closest_declared,
     dead_markup_tail,
+    end_token_ids,
     markup_names,
     prefill_leg_stats,
     prompt_tokens_seen,
@@ -143,13 +141,11 @@ from serve.server_parts.core import (  # noqa: F401  (moved unchanged, file spli
     tool_retry_note,
     top_logprobs,
 )
-from serve.server_parts.end_tokens import (  # noqa: F401  (moved unchanged, file split)
-    end_token_ids,
-)
 from serve.server_parts.engines import (  # noqa: F401  (moved unchanged, file split)
     is_mix_serve_config,
     prepare_mix_serve_launch,
     validate_resume_prefix_extension,
+    matching_tokens,
     ByteTokenizer,
     ClientGone,
     ENGINE_REQUEST,
@@ -280,11 +276,12 @@ from serve.server_parts.http_api import (  # noqa: F401  (moved unchanged, file 
     with_current_reader,
     with_history_tools,
 )
-from serve.server_parts.openai_api import (  # noqa: F401  (moved unchanged, file split)
+from serve.server_parts.chat_api import (  # noqa: F401
     LPLines,
     LogprobEntries,
     PP_DONE_TAIL,
     _structured_logprobs,
+    anthropic_collect,
     logprob_span,
     openai_collect,
 )
@@ -2875,14 +2872,7 @@ class StrataEngine:
 
     def _matching_tokens(self, a: list[int], b: list[int], limit: int) -> int:
         """Exact prefix, no hashes. Scan equal blocks in C; inspect only the first unequal block."""
-        n = min(limit, len(a), len(b))
-        for start in range(0, n, self._SLOT_BLOCK):
-            end = min(start + self._SLOT_BLOCK, n)
-            if a[start:end] != b[start:end]:
-                for i in range(start, end):
-                    if a[i] != b[i]:
-                        return i
-        return n
+        return matching_tokens(a, b, limit, self._SLOT_BLOCK)
 
     def _last_turn(self, held: list[int], start: int, stop: int) -> int:
         """Last turn marker in [start, stop), without reversing the entire stream."""
@@ -2919,17 +2909,20 @@ class StrataEngine:
             if n >= 1 and len(prompt) > n and self._matching_tokens(ck, prompt, n) == n:
                 return n
             return 0
-        last = self._last_turn(h, 0, len(h))
-        if last < 0:
+        # A full checkpoint can only be at a positive offset shared by
+        # both prompts and before the prompt's end. A *later* marker
+        # anywhere in the held stream disqualifies it. Locate the first
+        # such marker in C, without copying or reversing a long answer.
+        i = min(self._slot_agree(b, prompt, agreed), len(prompt) - 1)
+        if i < 1:
             return 0
-        lo = self._slot_agree(b, prompt, agreed)
-        if 0 < last < len(prompt) and last <= lo:
-            return last
-        # a branch: the same history with the last question replaced agrees with the held stream only up to an
-        # EARLIER message boundary, where the engine may hold a checkpoint of this chat
-        # (STRATA_CACHE_MESSAGE_BOUNDARY, prefixes of at least BRANCH_BOUNDARY_MIN tokens).  The engine finds that
-        # source itself but copies it into the slot chosen here, so another chat's slot would be overwritten (#2518).
-        i = min(lo, len(prompt) - 1, last - 1)
+        try:
+            h.index(self.TURN_ID, i + 1)
+        except ValueError:
+            return max(0, self._last_turn(h, 1, i + 1))
+        # A branch can still use an earlier message-boundary checkpoint.
+        # The engine finds that source itself but copies it into the slot
+        # chosen here, so another chat's slot would be overwritten (#2518).
         if i < self.BRANCH_BOUNDARY_MIN:
             return 0
         i = self._last_turn(h, self.BRANCH_BOUNDARY_MIN, i + 1)
@@ -6741,14 +6734,6 @@ class Service:
             return {}
         what = ",".join(f"{k}={v}" for k, v in spec.items())
 
-        def lcp(a, b):
-            n = 0
-            for x, y in zip(a, b):
-                if x != y:
-                    break
-                n += 1
-            return n
-
         def head_ids(msgs):
             """The ids the rendered `msgs` start with (a message's trailing marker cut at PREFIX_END when it is there)."""
             marked, marked_tools, changed = mark_think_literals(msgs, tools, self.literals)
@@ -6778,7 +6763,7 @@ class Service:
                       "prefix must leave at least the last one", flush=True)
                 return {}
             head = head_ids(messages[:k])
-            n = lcp(head, ids)
+            n = matching_tokens(head, ids, len(head))
         else:
             i, chars = spec["message"], spec["chars"]
             text = messages[i].get("content") if 0 <= i < len(messages) else None
@@ -6787,7 +6772,7 @@ class Service:
                 return {}
             cut = messages[:i] + [{**messages[i], "content": text[:chars] + self.PREFIX_END}]
             head = head_ids(cut)
-            n = lcp(head, ids)
+            n = matching_tokens(head, ids, len(head))
         if n < 1 or n >= len(ids) - 1:
             print(f"[strata] strata_prefix {what} ignored: it leaves no usable prefix of the {len(ids)}-token prompt "
                   f"(common start {n})", flush=True)
@@ -6838,7 +6823,7 @@ class Service:
                 elif ev.kind == "tool_call":
                     s["phase"] = "tool call complete"
                 if ev.text:
-                    s["tail"] = ((s.get("tail") or "") + ev.text)[-600:]
+                    s["tail"] = ev.text[-600:] if len(ev.text) >= 600 else ((s.get("tail") or "") + ev.text)[-600:]
 
     def _progress(self, last_print, every=1.0, st=None):
         """A progress line in the server window every `every` seconds while a request runs."""
@@ -7153,7 +7138,12 @@ class Service:
                         gen = self.engine.generate(prompt, max_new - n, pass_sampling, cancel, embeddings=emb) if emb \
                             else self.engine.generate(prompt, max_new - n, pass_sampling, cancel)
                         recover_prompt = None
-                        seg, wrap, leaving = [], False, False   # this pass's tokens; the budget is reached; closed
+                        # Only a possible continuation needs this pass's generated
+                        # IDs. Loop recovery and diagnostics use raw_ids separately.
+                        can_continue = (held or budget or force or hold.armed or self.inkling or
+                                        (thinking and self.reasoning_close_retry))
+                        seg = [] if can_continue else None
+                        wrap, leaving = False, False
                         nonfinite = False               # #879: the engine ended this pass on non-finite logits
                         opens = False                   # the thinking is over: write the forced call's opening
                         try:
@@ -7189,7 +7179,8 @@ class Service:
                                     break
                                 if raw_ids is not None:
                                     raw_ids.append(t)
-                                seg.append(t)
+                                if seg is not None:
+                                    seg.append(t)
                                 thinking_n += (parser.state in ("reasoning", "rcall") or getattr(parser, "reasoning_now", False))
                                 run_len = run_len + 1 if t == run_tok else 1
                                 run_tok = t
@@ -7197,7 +7188,8 @@ class Service:
                                     repeated = True     # #606: a degenerate output, not an answer: end it here
                                     break
                                 piece = detok.push(t)
-                                tail = (tail + piece)[-2:]
+                                if force:
+                                    tail = (tail + piece)[-2:]
                                 if inkling_special_ids is not None:
                                     evs = cut(parser.feed_token(piece, is_special=(t in inkling_special_ids)))
                                 else:
@@ -7206,7 +7198,7 @@ class Service:
                                 self._note(n, evs, st, rate)
                                 last_print = self._progress(last_print, st=st)
                                 for ev in evs:
-                                    if self.reasoning_loop_recovery and ev.kind == "reasoning":
+                                    if self.reasoning_loop_recovery and not recovery_count and ev.kind == "reasoning":
                                         reasoning_text += ev.text or ""
                                     if ev.kind in ("content", "tool_start", "tool_call"):
                                         answered = True
@@ -7298,6 +7290,7 @@ class Service:
                             break
                         if recover_prompt is not None and not cancel.is_set() and n < max_new:
                             recovery_count += 1
+                            reasoning_text = ""   # at most one recovery; no more coverage checks
                             # Only the two settings that keep the same words coming are raised (temperature to at
                             # least 1.0, presence penalty to at least 1.5): a client's top_p and top_k are never
                             # touched, and its own request dict is copied, not changed.

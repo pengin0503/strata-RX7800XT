@@ -49,11 +49,12 @@ inline QsaScoreBatch qsa_score_batch(const QsaScoreSlab& p, const int32_t* steps
     return {lo, pitch(lo)};
 }
 
-// Mixed chunks: only whole batches bypass the scorer, and a partial
-// 64-row projection tile must not move any live row to a different lane.
-// Consume the original slab plan rather than assuming a fixed batch size.
-inline int64_t qsa_query_dead_rows(const QsaScoreSlab& p, const int32_t* steps, int64_t total, int64_t dense) {
-    if (!steps || dense <= 0 || dense >= total || total > INT32_MAX) return 0;
+// Combine only complete original batches. A mixed boundary batch must
+// retain its original arithmetic and score pitch. Validate the same step
+// image the attention kernels consume before issuing a scoreless selector.
+inline int64_t qsa_dense_batches(const QsaScoreSlab& p, const int32_t* steps, int64_t total, int64_t cap) {
+    if (total > INT32_MAX) return 0;
+    const int64_t dense = strata::kernels::qsa_dense_score_free_prefix(steps, total, cap);
     int64_t done = 0;
     while (done < dense) {
         const auto tile = qsa_score_batch(p, steps, total, done);
@@ -61,7 +62,12 @@ inline int64_t qsa_query_dead_rows(const QsaScoreSlab& p, const int32_t* steps, 
         if (tile.rows > dense - done) break;
         done += tile.rows;
     }
-    if (total - done < 64) return 0;
+    return done;
+}
+
+// Never move a projected row to a different lane or shorten a small tail.
+inline int64_t qsa_query_dead_rows(int64_t total, int64_t done) {
+    if (done <= 0 || done >= total || total - done < 64) return 0;
     return done - done % 64;
 }
 

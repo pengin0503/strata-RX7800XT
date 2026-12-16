@@ -5,28 +5,79 @@
 #include <vector>
 
 namespace strata::ngram {
-struct PleJobOrderEntry { uint64_t offset; uint32_t index; };
 
-// The page planner has already deduplicated offsets. For large batches,
-// sort compact keys rather than repeatedly moving jobs and their use lists.
-// Scratch belongs to the reader and is reused only under its existing lock.
-template<class Job, class Emit>
-void emit_sorted_ple_jobs(std::vector<Job>& jobs, std::vector<PleJobOrderEntry>& scratch,
-                          bool indexed, Emit&& emit) {
-    // Bound additional retained scratch to 4096 entries; larger tickets
-    // use the existing sorter rather than retaining an unbounded index.
-    if (!indexed || jobs.size() < 256 || jobs.size() > 4096) {
-        std::sort(jobs.begin(), jobs.end(), [](const Job& a, const Job& b) { return a.offset < b.offset; });
-        for (auto& j : jobs) emit(std::move(j));
-        return;
+// Both compact gathers and page jobs order by a 32-bit row. Its file
+// position is monotone even for offsets above 4 GiB.
+struct PleRowRadix {
+    uint32_t counts[4][256]{};
+
+    void add(uint32_t row) noexcept {
+        for (unsigned p = 0; p < 4; ++p) ++counts[p][(row >> (8 * p)) & 255u];
     }
-    scratch.clear();
-    if (scratch.capacity() < jobs.size()) scratch.reserve(4096);
-    for (size_t i = 0; i < jobs.size(); ++i)
-        scratch.push_back({jobs[i].offset, static_cast<uint32_t>(i)});
-    std::sort(scratch.begin(), scratch.end(), [](const PleJobOrderEntry& a, const PleJobOrderEntry& b) {
-        return a.offset < b.offset;
-    });
-    for (const auto& e : scratch) emit(std::move(jobs[e.index]));
+
+    // Use a representative row to recognize a constant digit in O(1).
+    // Otherwise consume this histogram once as the stable scatter cursor.
+    uint32_t* positions(unsigned p, uint32_t row, size_t n) noexcept {
+        auto* count = counts[p];
+        if (count[(row >> (8 * p)) & 255u] == n) return nullptr;
+        uint32_t pos = 0;
+        for (unsigned b = 0; b < 256; ++b) {
+            const uint32_t size = count[b];
+            count[b] = pos;
+            pos += size;
+        }
+        return count;
+    }
+};
+
+// Page offsets are distinct after deduplication; the first row of each
+// page suffices. Reuse the retired hash slots as two index arrays.
+// Return nullptr for identity order (including an in-place fallback).
+template<class Job>
+uint32_t* order_ple_jobs(std::vector<Job>& jobs, std::vector<uint32_t>& slots, bool indexed) {
+    const size_t n = jobs.size();
+    const auto less = [](const Job& a, const Job& b) { return a.offset < b.offset; };
+    if (!indexed || n < 256 || n > slots.size() / 2) {
+        std::sort(jobs.begin(), jobs.end(), less);
+        return nullptr;
+    }
+    if (std::is_sorted(jobs.begin(), jobs.end(), less)) return nullptr;
+    uint32_t* source = slots.data();
+    uint32_t* target = source + n;
+    PleRowRadix digits;
+    for (size_t i = 0; i < n; ++i) {
+        source[i] = static_cast<uint32_t>(i);
+        digits.add(jobs[i].inline_use.row);
+    }
+    for (unsigned p = 0; p < 4; ++p) {
+        auto* count = digits.positions(p, jobs.front().inline_use.row, n);
+        if (!count) continue;
+        for (size_t i = 0; i < n; ++i) {
+            const uint32_t index = source[i];
+            const uint32_t row = jobs[index].inline_use.row;
+            target[count[(row >> (8 * p)) & 255u]++] = index;
+        }
+        std::swap(source, target);
+    }
+    return source;
 }
-}  // namespace strata::ngram
+
+// Only the queue-swap path needs the jobs themselves in sorted order.
+// source[dst] = original index. Mark each completed cycle in the same array.
+template<class Job>
+void permute_ple_jobs(std::vector<Job>& jobs, uint32_t* source) {
+    for (size_t at = 0; at < jobs.size(); ++at) {
+        if (source[at] == at) continue;
+        Job first = std::move(jobs[at]);
+        size_t dst = at;
+        while (source[dst] != at) {
+            const size_t src = source[dst];
+            jobs[dst] = std::move(jobs[src]);
+            source[dst] = static_cast<uint32_t>(dst);
+            dst = src;
+        }
+        jobs[dst] = std::move(first);
+        source[dst] = static_cast<uint32_t>(dst);
+    }
+}
+} // namespace strata::ngram

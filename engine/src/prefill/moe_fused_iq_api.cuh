@@ -480,6 +480,17 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
                 return v && v[0] == '1' && v[1] == '\0';
             }();
             unsigned wide_products = 0;
+            int fold = -1;
+#if defined(__linux__)
+            if (b_try && !wide_iq3 && kMoeEmbd == 2048 && kMoeFF == 512 && dm &&
+                !(reinterpret_cast<uintptr_t>(dm) & 15) && !(reinterpret_cast<uintptr_t>(h16) & 15) &&
+                (g.gu_type == T_IQ3_XXS || g.gu_type == T_IQ3_S) &&
+                (g.d_type == T_IQ3_XXS || g.d_type == T_IQ3_S)) {
+                const char* v = std::getenv("STRATA_PF_H11P_FOLD");
+                // 0: stock, 1: both, 2: gate/up only, 3: down only.
+                if (v && *v >= '0' && *v <= '3' && !v[1]) fold = *v - '0';
+            }
+#endif
 #if defined(__linux__)
             const int pair_prefix = !b_try && !d16_h && d.g1101 ? h11p_pair_group_mode(n_expert) : -1;
 #else
@@ -499,6 +510,14 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
                         // Keep the short-B gate intact, including gfx1101, row
                         // count and FP32-down; change only the IQ3 payload reader.
                         if constexpr (T == T_IQ3_XXS || T == T_IQ3_S) {
+                            if (fold == 1 || fold == (GU ? 2 : 3)) {
+                                const unsigned grid = (unsigned) std::min<int64_t>(
+                                    items, (int64_t) d.sms * nh_blocks_wgp<T, GU, false, true, false, true>());
+                                native_h11p_kernel<T, GU, false, true, false, false, true><<<grid, NW_THREADS, 0, s>>>(
+                                    b, g, tb, GU ? x16 : h16, src, GU ? h16 : nullptr, GU ? nullptr : dm);
+                                b_short_used = true;
+                                return;
+                            }
                             if (wide_iq3) {
                                 const unsigned grid = (unsigned) std::min<int64_t>(
                                     items, (int64_t) d.sms * nh_blocks_wgp<T, GU, false, true, true>());
@@ -577,6 +596,12 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
                 if (probe && std::strcmp(probe, "1") == 0)
                     std::fprintf(stderr, "strata prefill: h11p pair prefix mode=%d rows=%lld begin=%d end=%d gu=%d down=%d\n",
                                  pair_prefix, (long long) n, b.e0, b.e1, g.gu_type, g.d_type);
+            }
+            if (fold >= 0) {
+                const char* probe = std::getenv("STRATA_PF_KV_AB_PROBE");
+                if (probe && std::strcmp(probe, "1") == 0)
+                    std::fprintf(stderr, "strata prefill: h11p fold mode=%d rows=%lld begin=%d end=%d gu=%d down=%d\n",
+                                 fold, (long long)n, b.e0, b.e1, g.gu_type, g.d_type);
             }
             static std::atomic<unsigned> told_wide{0};
             if (wide_products && (told_wide.load(std::memory_order_relaxed) & wide_products) != wide_products &&

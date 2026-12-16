@@ -959,7 +959,7 @@ bool gdn_rec_wmma(float* state, const float* h, const float* gate, const float* 
 }
 bool gdn_fused_impl(float* history, const float* qkv, const float* conv_w, float* hbuf, float* state, const float* gate,
                     const float* beta, const float* z, const float* gamma, float eps, float l2eps, float* y, uint16_t* y16,
-                    int64_t T, void* stream, int64_t ld16, GdnGramRoute* gram, GdnOnceRoute* decay, GdnOnceRoute* rms, GdnOnceRoute* conv_norm, GdnOnceRoute* v_half, GdnScanRoute* scan) {
+                    int64_t T, void* stream, int64_t ld16, GdnGramRoute* gram, GdnOnceRoute* decay, GdnOnceRoute* rms, GdnOnceRoute* conv_norm, GdnOnceRoute* v_half, GdnScanRoute* scan, const GdnGateWork* job) {
     if (T < kGdnWmmaMin || !history || !qkv || !conv_w || !hbuf || !state || !gate || !beta || !z || !gamma || !y || !y16) return false;
     if (ld16 <= 0) ld16 = (int64_t) HV * S;
     if (ld16 < (int64_t) HV * S || ld16 % 8 != 0) return false;
@@ -997,12 +997,28 @@ bool gdn_fused_impl(float* history, const float* qkv, const float* conv_w, float
         norm = gdn_once_route(std::getenv("STRATA_PF_GDN_CONV_NORM_ONCE"), (arch_bits & 8u) != 0,
                              rdna3_wmma_swizzle_enabled(), gdn_chunked_split_on(), T, HK, HV);
 #endif
-    if (norm == GdnOnceRoute::once)
-        gdn_conv_l2_h16_kernel<true><<<conv_grid, 128, 0, s>>>(history, qkv, conv_w, h16, T, l2eps);
-    else
-        gdn_conv_l2_h16_kernel<><<<conv_grid, 128, 0, s>>>(history, qkv, conv_w, h16, T, l2eps);
+    GdnOnceRoute bundle = GdnOnceRoute::other;
+#if defined(__linux__)
+    if (job && use_gfx11 && !use_bf16_mma && C == 8192 && norm != GdnOnceRoute::once)
+        bundle = gdn_bundle_route(std::getenv("STRATA_PF_GDN_CONV_BUNDLE"), (arch_bits & 8u) != 0,
+                                  rdna3_wmma_swizzle_enabled(), gdn_chunked_split_on(), T, HK, HV);
+    if (bundle == GdnOnceRoute::once) {
+        if (T % CONV_TILE)
+            gdn_conv_bundle_kernel<true><<<conv_grid, 128, 0, s>>>(history, qkv, conv_w, h16, T, l2eps, *job);
+        else
+            gdn_conv_bundle_kernel<false><<<conv_grid, 128, 0, s>>>(history, qkv, conv_w, h16, T, l2eps, *job);
+    } else
+#endif
+    {
+        if (job) gdn_gates(job->ab, job->dt, job->ssm_a, job->gate, job->beta, T, stream);
+        if (norm == GdnOnceRoute::once)
+            gdn_conv_l2_h16_kernel<true><<<conv_grid, 128, 0, s>>>(history, qkv, conv_w, h16, T, l2eps);
+        else
+            gdn_conv_l2_h16_kernel<><<<conv_grid, 128, 0, s>>>(history, qkv, conv_w, h16, T, l2eps);
+        gdn_conv_hist_kernel<<<C / 128, 128, 0, s>>>(history, qkv, T);
+    }
+    if (scan) scan->bundle = bundle;
     if (conv_norm) *conv_norm = norm;
-    gdn_conv_hist_kernel<<<C / 128, 128, 0, s>>>(history, qkv, T);
     if (use_gfx11) {
         if (use_bf16_mma)
             gdn_launch_gfx11_wmma<true, true>(state, nullptr, h16, gate, beta, z, gamma, eps, y, y16, T, s, ld16);

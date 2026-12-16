@@ -1,14 +1,9 @@
 # R24 GPU-MCU Phase 2 — Lane 05: Autonomous Multi-Step Decode Burst Loop
 
-## Target Hardware & Runtime
-- **GPU**: AMD Radeon RX 7800 XT (`gfx1101`, RDNA3, 30 WGP / 60 CU, 16 GiB GDDR6)
-- **OS / Stack**: Ubuntu 24.04.5 LTS, ROCm 10.2
-- **Namespace**: `strata::r24::gpu_mcu`
-- **Header**: `engine/gpu_mcu/r24_autonomous_decode_burst.hpp` (clean-room C++20 header-only)
-- **Verification**: `tests/r24_autonomous_decode_burst_test.cpp`
+[R24 host verification](LANE_10_R24_GPU_MCU_MASTER_SUMMARY.md#host-verification) · [Source](../../engine/gpu_mcu/r24_autonomous_decode_burst.hpp) · [Test](../../tests/r24_autonomous_decode_burst_test.cpp)
 
 ## Overview
-Phase 2 eliminates per-token host-GPU synchronization roundtrips during decode by executing an autonomous multi-step decode burst loop (`1..32` tokens per host epoch; defaults: `16` for `Batch`, `8` for `Serve`) across `c = 1..16` concurrent requests with arbitrary sparse slot holes. Every host epoch performs physical slot compaction, disjoint KV page verification, and Banker-safe worst-case KV page pre-reservation before entering the device-side decode loop, followed by post-burst unused-page trimming or atomic fault rollback.
+The Phase 2 prototype models eliminating per-token host-GPU synchronization roundtrips during decode by executing an autonomous multi-step decode burst loop (`1..32` tokens per host epoch; defaults: `16` for `Batch`, `8` for `Serve`) across `c = 1..16` concurrent requests with arbitrary sparse slot holes. Every host epoch performs physical slot compaction, disjoint KV page verification, and Banker-safe worst-case KV page pre-reservation before entering the device-side decode loop, followed by post-burst unused-page trimming or atomic fault rollback.
 
 ## Architecture & Core Components
 
@@ -40,17 +35,17 @@ For each step `step_idx` and compacted row `r in [0, active_count)`:
 - **Dynamic Environment Parsing**: `query_hip_safe_cap_mib` and `query_burst_steps` parse environment variables dynamically per call via `std::from_chars` with range clamping—zero static caching of `std::getenv` and zero raw `atoi`.
 - **RDNA3 Wave Safety**: Zero DPP `bound_ctrl=false` usage anywhere in the codebase.
 
-## Verification & Benchmark Results
-Compiled with `g++ -std=c++20 -O2 -Wall -Wextra -Werror` (**0 warnings, 0 failures**).
+## Synthetic host fixture
 
-| Workload Bucket | Episodes | Requests | Tokens | Baseline Host Epochs | Burst Host Epochs | Roundtrips Saved | Reduction | Rollbacks (0 Leaked) | KV Cap Clamps (0 SSD) | Unused Pages Trimmed | Track A Delta-KLD |
+The parity column is a token-ID mismatch flag, not a measured KL divergence. The pool counters model page ownership; they do not measure OS spill.
+
+| Workload Bucket | Episodes | Requests | Tokens | Baseline Host Epochs | Burst Host Epochs | Roundtrips Saved | Reduction | Rollbacks (0 Leaked) | KV Cap Clamps (0 SSD) | Unused Pages Trimmed | Token mismatches |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| `c=1` (batch=16 / serve=8) | 300 | 300 | 9,157 | 9,157 | 1,020 | 8,137 | 8.98x (-88.86%) | 30 | 0 | 41 | 0.0 |
-| `c=4` (sparse holes) | 300 | 1,200 | 35,214 | 14,379 | 2,011 | 12,368 | 7.15x (-86.01%) | 30 | 0 | 851 | 0.0 |
-| `c=16` (tight KV cap) | 300 | 4,800 | 137,712 | 17,682 | 4,296 | 13,386 | 4.12x (-75.70%) | 30 | 104 | 31,711 | 0.0 |
-| `mix` (`c=1..16`, `B=1..32`) | 300 | 2,549 | 72,303 | 15,459 | 3,492 | 11,967 | 4.43x (-77.41%) | 59 | 0 | 7,804 | 0.0 |
-| **Total** | **1,200** | **8,849** | **254,386** | **56,677** | **10,819** | **45,858** | **5.24x (-80.91%)** | **149** | **104** | **40,407** | **0.0 (0 mismatches)** |
+| `c=1` (batch=16 / serve=8) | 300 | 300 | 9,157 | 9,157 | 1,020 | 8,137 | 8.98x (-88.86%) | 30 | 0 | 41 | 0 |
+| `c=4` (sparse holes) | 300 | 1,200 | 35,214 | 14,379 | 2,011 | 12,368 | 7.15x (-86.01%) | 30 | 0 | 851 | 0 |
+| `c=16` (tight KV cap) | 300 | 4,800 | 137,712 | 17,682 | 4,296 | 13,386 | 4.12x (-75.70%) | 30 | 104 | 31,711 | 0 |
+| `mix` (`c=1..16`, `B=1..32`) | 300 | 2,549 | 72,303 | 15,459 | 3,492 | 11,967 | 4.43x (-77.41%) | 59 | 0 | 7,804 | 0 |
+| **Total** | **1,200** | **8,849** | **254,386** | **56,677** | **10,819** | **45,858** | **5.24x (-80.91%)** | **149** | **104** | **40,407** | **0** |
 
-- **Total Wall-Clock Runtime**: `260.66 ms`
-- **Track A Parity**: `Delta-KLD = 0.0` (100% token-for-token identical across all 254,386 generated tokens vs host-driven 1-step decode).
+- **Parity**: `compute_token_parity_delta_kld` compares token IDs only (zero for an exact match, infinity otherwise).
 - **Memory Safety**: 0 leaked KV pages across all 1,200 episodes and 149 mid-burst fault rollbacks; `ssd_spill_bytes == 0` throughout.

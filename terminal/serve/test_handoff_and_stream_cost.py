@@ -12,6 +12,69 @@ from serve.server import (ByteTokenizer, ChatTemplate, MockEngine, Service, Stop
                           add_carry, answer_speed, carry_leg, prompt_tokens_seen, request_stats, request_timings)
 
 
+class StreamAssembly(unittest.TestCase):
+    class Piece(str):
+        def __radd__(self, other):
+            raise AssertionError("collector recopied the accumulated prefix")
+
+    def test_responses_partial_snapshots_and_failure(self):
+        from serve.responses import Assembler
+        from serve.frontend import Event, ToolCall
+        asm = Assembler({}, "m", 8, {}, True)
+        for kind in ("reasoning", "content"):
+            asm.feed(Event(kind, self.Piece("前")))
+            before = asm.in_progress()["response"]
+            asm.feed(Event(kind, self.Piece("後")))
+            self.assertEqual(before["output"][-1]["content"][0]["text"], "前")
+            self.assertEqual(asm.snapshot()["output"][-1]["content"][0]["text"], "前後")
+        call = ToolCall("lookup", {})
+        asm.feed(Event("tool_start", call=call))
+        for s in ('{"x":', '"値"'):
+            asm.feed(Event("tool_args", self.Piece(s), call))
+        failed = asm.failed("test")["response"]
+        self.assertEqual(failed["output"][-1]["arguments"], '{"x":"値"')
+        self.assertEqual(failed["output"][-1]["status"], "incomplete")
+        self.assertEqual(failed["output"][1]["content"][0]["text"], "前後")
+
+    def test_chat_collectors_preserve_blocks_and_indices(self):
+        def events():
+            yield "message_start", {"message": {}}
+            for key, parts in (("thinking", ["A", "B"]), ("text", ["C", "D"]),
+                               ("partial_json", ['{"x":', '1}']), ("partial_json", ["{"])):
+                yield "content_block_start", {"content_block": (
+                    {"type": "tool_use", "input": {}} if key == "partial_json" else {"type": key, key: ""})}
+                for s in parts:
+                    yield None
+                    yield "content_block_delta", {"delta": {"type": key + "_delta", key: self.Piece(s)}}
+                yield "content_block_stop", {}
+        self.assertEqual(server.anthropic_collect(events())["content"], [
+            {"type": "thinking", "thinking": "AB"}, {"type": "text", "text": "CD"},
+            {"type": "tool_use", "input": {"x": 1}}])
+
+    def test_chat_interleaved_calls_and_missing_close(self):
+        def chunks():
+            for i, name, part in ((1, "L", "{"), (0, "B", "{"), (1, "S", "}")):
+                d = {"reasoning_content": " R ", "content": " R ", "tool_calls": [
+                    {"index": i, "function": {"name": self.Piece(name), "arguments": self.Piece(part)}}]}
+                yield {"id": "", "model": "m", "created": 0, "usage": {},
+                       "choices": [{"delta": d, "finish_reason": "length"}]}
+        msg = server.openai_collect(chunks())["choices"][0]["message"]
+        self.assertNotIn("reasoning_content", msg)
+        self.assertEqual(msg["content"], " R " * 3)
+        self.assertEqual(msg["tool_calls"], [{"id": None, "type": "function",
+                                              "function": {"name": "LS", "arguments": "{}"}}])
+
+    def test_logprobs_use_each_raw_entry_once(self):
+        tok = SimpleNamespace(token_bytes=mock.Mock(side_effect=lambda t: bytes([t])))
+        engine = SimpleNamespace(lp_lines=server.LPLines())
+        engine.lp_lines.extend([(65, "LP -1 66:-1 67:-3"), (68, "LP -1 69:nan")])
+        lp = server.LogprobEntries(SimpleNamespace(tok=tok, stop_ids=set()), [65, 66, 65])
+        entry, = lp.spell(engine, "A")
+        self.assertEqual([x["token"] for x in entry["top_logprobs"]], ["A", "B"])
+        self.assertEqual(tok.token_bytes.call_count, 2)
+        self.assertIsNot(entry["bytes"], entry["top_logprobs"][0]["bytes"])
+
+
 class NativeAccounting(unittest.TestCase):
     def test_handoffs_keep_all_draft_and_expert_work_once(self):
         stub = SimpleNamespace()
@@ -101,6 +164,73 @@ class NativeAccounting(unittest.TestCase):
 class StreamCost(unittest.TestCase):
     def service(self, engine, tok):
         return Service(engine, tok, ChatTemplate(Path(__file__).with_name("chat_template.jinja")))
+
+    def test_plain_pass_drops_consumed_token_ids(self):
+        import weakref
+
+        class Token:
+            pass
+
+        refs = weakref.WeakSet()
+
+        class Engine(MockEngine):
+            def generate(self, ids, max_new, sampling, cancel, embeddings=None):
+                for _ in range(80):
+                    token = Token()
+                    refs.add(token)
+                    yield token
+
+        tok = ByteTokenizer()
+        tok.token_bytes = lambda t: b"a"
+        service = self.service(Engine(tok, "ok"), tok)
+        with mock.patch.dict(server.os.environ, {"STRATA_DEBUG": ""}):
+            for kind, value in service.run([1], False, [], 80, {}, threading.Event()):
+                self.assertLessEqual(len(refs), 3)
+        self.assertEqual((kind, value["completion_tokens"]), ("done", 80))
+
+    def test_long_monitor_piece_only_copies_visible_tail(self):
+        tok = ByteTokenizer()
+        service = self.service(MockEngine(tok, "ok"), tok)
+        service.status.update(busy=True, first_token=None, tail="prior")
+        text = StreamAssembly.Piece("漢" * 10000)
+        service._note(1, [server.Event("content", text)])
+        self.assertEqual(service.status["tail"], "漢" * 600)
+
+    def test_prefix_bounds_and_no_marker_scan_after_first_id_divergence(self):
+        class Bounded(list):
+            def __getitem__(self, key):
+                if isinstance(key, slice) and len(range(*key.indices(len(self)))) > 4096:
+                    raise AssertionError("copied the whole RESUME prefix")
+                return super().__getitem__(key)
+
+        engine = StrataEngine("missing-executable", [], lazy=True)
+        engine.slot_held = [Bounded(range(32768))]
+        with mock.patch.object(engine, "_last_turn", side_effect=AssertionError("impossible checkpoint")):
+            self.assertEqual(engine._slot_prefix(0, [9], {}), 0)
+        # The checkpoint cannot fit when another turn begins just
+        # after early divergence; do not slice back through a long reply.
+        engine.slot_held[0] = [1, 2, engine.TURN_ID] + [5] * 64000
+        with mock.patch.object(engine, "_last_turn", side_effect=AssertionError("unrelated tail")):
+            self.assertEqual(engine._slot_prefix(0, [1, 9], {}), 0)
+        engine.slot_held[0] = Bounded(range(32768))
+        resume = server.validate_resume_prefix_extension
+        self.assertEqual(resume(engine.slot_held[0], tuple(range(32769)), 32768), 32768)
+        self.assertEqual(resume(engine.slot_held[0], tuple(range(32767)) + (-1,), 32768), 0)
+
+    def test_standin_uses_whole_plain_runs_and_preserves_spans(self):
+        class Text(str):
+            def __getitem__(self, key):
+                if not isinstance(key, slice):
+                    raise AssertionError("per-character UTF-8 encoding")
+                return super().__getitem__(key)
+
+        tok = ByteTokenizer()
+        part = "東京" * 4096 + "<|im_end|>"
+        text = Text(part + "<|im_end|>")
+        ids, marks = tok.encode_marked(text, True, [(len(part) - 10, len(part))])
+        self.assertEqual(ids, list(part.encode()) + [257])
+        self.assertEqual(marks, [(len(text), len(ids))])
+        self.assertEqual(tok.decode(ids), text)
 
     def test_fast_live_window_and_stall_are_not_the_whole_request_mean(self):
         tok = ByteTokenizer()

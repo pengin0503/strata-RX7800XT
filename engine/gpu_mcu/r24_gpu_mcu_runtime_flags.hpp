@@ -1,5 +1,7 @@
 #pragma once
 
+#include "../include/strata/common/rdna3_wave32_primitives.hpp"
+
 #include <array>
 #include <cctype>
 #include <charconv>
@@ -15,8 +17,8 @@
 namespace strata::gpu_mcu {
 
 // Hardware constants for AMD Radeon RX 7800 XT (gfx1101, RDNA3)
-inline constexpr std::uint32_t kRx7800XtTotalWgp = 30U;
-inline constexpr std::uint32_t kRx7800XtExclusiveWorkerWgp = 29U;
+inline constexpr std::uint32_t kRx7800XtTotalWgp = strata::common::Gfx1101HardwareSpec::kNumWgps;
+inline constexpr std::uint32_t kRx7800XtExclusiveWorkerWgp = kRx7800XtTotalWgp - 1U;
 inline constexpr std::uint32_t kRx7800XtDefaultSafeCapMib = 15872U;
 inline constexpr std::uint32_t kRx7800XtMinSafeCapMib = 256U;
 inline constexpr std::uint32_t kMaxBurstCount = 64U;

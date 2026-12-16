@@ -517,12 +517,21 @@ void shared_expert(const uint8_t* x_q8_0, const uint8_t* x_q8k, const uint16_t* 
     } else
 #endif
     {
-        run_gate_up_separate();
-        if (native_projection && native_down && fused_swiglu_q81_enabled()) {
-            native_swiglu_quantize_q8_1(gate, up, native->q8_1, (int) n_ff, 1, stream);
-        } else {
-            launch_swiglu(native_projection, gate, up, gate, (int) n_ff, cs);
-            quantize_down_intermediate();
+        // Serial MTP can now use the same opt-in STRATA_SHARED_Q8_SWIGLU
+        // producer as shared_expert_multi. Keep scalar gate and down unchanged.
+        const bool fuse_product = native_down && fused_swiglu_q81_enabled();
+        const bool ready = fuse_product && native_gate && native_up && native->x_q8_1 &&
+            native->gate_type == 8 && native->up_type == 8 &&
+            native_q8_0_shared_swiglu(native->gate_data, native->up_data, native->x_q8_1,
+                                      gate, native->q8_1, (int) n_embd, (int) n_ff, stream);
+        if (!ready) {
+            run_gate_up_separate();
+            if (fuse_product) {
+                native_swiglu_quantize_q8_1(gate, up, native->q8_1, (int) n_ff, 1, stream);
+            } else {
+                launch_swiglu(native_projection, gate, up, gate, (int) n_ff, cs);
+                quantize_down_intermediate();
+            }
         }
     }
     if (native_down) {

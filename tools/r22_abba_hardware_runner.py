@@ -23,7 +23,7 @@ Capabilities:
 - Paired median/mean delta (both pair-level and drift-cancelled block-level),
   geometric mean ratio, sign consistency, linear drift slope estimator, and
   deterministic bootstrap 95% confidence intervals.
-- Automatic PROMOTE / HOLD / REJECT verdict with deterministic exit codes.
+- Statistical PROMOTE / HOLD / REJECT screen with legacy exit codes; no permission to promote.
 - Dual execution backends: live SubprocessExecutor and deterministic
   SimulatedExecutor (dry-run / CI mode without GPU).
 - Machine-readable JSON receipt (schema r22.abba.receipt.v1) and concise
@@ -1220,23 +1220,28 @@ def deterministic_bootstrap_ci(
     stat_fn: Callable[[Sequence[float]], float] = statistics.mean,
 ) -> Tuple[float, float]:
     """Compute a deterministic percentile bootstrap CI using stdlib random.Random."""
-    n = len(samples)
-    if n == 0:
-        return (0.0, 0.0)
-    if n == 1:
-        v = float(samples[0])
-        return (v, v)
+    return _bootstrap_intervals((samples,), resamples=resamples, seed=seed,
+                                ci_level=ci_level, stat_fn=stat_fn)[0]
+
+
+def _bootstrap_intervals(series, *, resamples, seed, ci_level, stat_fn=statistics.mean):
+    """Reuse each seeded resample across metrics without changing their intervals."""
+    n = len(series[0])
+    if any(len(samples) != n for samples in series):
+        raise ValueError("bootstrap metrics must share paired sample indices")
+    if n < 2:
+        return tuple((float(samples[0]),) * 2 if n else (0.0, 0.0)
+                     for samples in series)
     rng = random.Random(seed)
-    boot_stats: List[float] = []
+    draws = [[] for _ in series]
     for _ in range(max(1, resamples)):
-        draw = [samples[rng.randrange(n)] for _ in range(n)]
-        boot_stats.append(float(stat_fn(draw)))
-    boot_stats.sort()
-    alpha = max(0.0, min(1.0, 1.0 - ci_level))
-    return (
-        _percentile(boot_stats, alpha / 2.0),
-        _percentile(boot_stats, 1.0 - alpha / 2.0),
-    )
+        indices = [rng.randrange(n) for _ in range(n)]
+        for samples, stats in zip(series, draws, strict=True):
+            stats.append(float(stat_fn([samples[i] for i in indices])))
+    alpha = max(0.0, min(1.0, 1.0 - ci_level)) / 2.0
+    for stats in draws:
+        stats.sort()
+    return tuple((_percentile(stats, alpha), _percentile(stats, 1.0 - alpha)) for stats in draws)
 
 
 def _estimate_linear_drift_slope(trials: Sequence[TrialMetrics]) -> float:
@@ -1345,18 +1350,13 @@ def compute_paired_stats(
         )
 
     geomean_ratio = math.exp(sum(math.log(r) for r in ratios) / len(ratios))
-    ci_low_pct, ci_high_pct = deterministic_bootstrap_ci(
-        paired_deltas_pct,
+    (ci_low_pct, ci_high_pct), (ci_low_tok, ci_high_tok) = _bootstrap_intervals(
+        (paired_deltas_pct, paired_deltas_tok_s),
         resamples=gate_cfg.bootstrap_resamples,
         seed=gate_cfg.bootstrap_seed,
         ci_level=gate_cfg.ci_level,
     )
-    ci_low_tok, ci_high_tok = deterministic_bootstrap_ci(
-        paired_deltas_tok_s,
-        resamples=gate_cfg.bootstrap_resamples,
-        seed=gate_cfg.bootstrap_seed,
-        ci_level=gate_cfg.ci_level,
-    )
+
 
     return PairedStats(
         num_blocks=len(block_deltas_pct),
@@ -1738,6 +1738,11 @@ def run_abba_experiment(
 
     receipt: Dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
+        # This generic adapter accepts caller stdout and does not bind the
+        # actual GPU, benchmark binary or model assets. Its legacy verdict is
+        # a statistical screen, never approval to change production defaults.
+        "execution_evidence": "simulated" if isinstance(executor, SimulatedExecutor) else "unverified",
+        "promotion_allowed": False,
         "generated_at_utc": ts,
         "target": {
             "repo": TARGET_REPO,
@@ -1783,7 +1788,7 @@ def run_abba_experiment(
 def render_markdown_summary(receipts: Sequence[Dict[str, Any]]) -> str:
     """Render one or more ABBA receipts as a concise Markdown summary table."""
     lines: List[str] = [
-        "| Arm | Track | Mode (Cap MiB) | Pairs | Base tok/s | Cand tok/s | Median Δ% | Mean Δ% | 95% CI% | Peak VRAM | SSD Spill | Max ΔKLD | Gates | Verdict |",
+        "| Arm | Track | Mode (Cap MiB) | Pairs | Base tok/s | Cand tok/s | Median Δ% | Mean Δ% | 95% CI% | Peak VRAM | SSD Spill | Max ΔKLD | Gates | Screening Result |",
         "| :--- | :---: | :--- | ---: | ---: | ---: | ---: | ---: | :--- | ---: | ---: | ---: | :---: | :---: |",
     ]
     for r in receipts:
@@ -1819,7 +1824,7 @@ def render_markdown_summary(receipts: Sequence[Dict[str, Any]]) -> str:
         lines.append(
             f"| `{arm_name}` | {track} | {mode} ({cap}) | {pairs} | {base_tps} | {cand_tps} "
             f"| {med_pct} | {mean_pct} | {ci_str} | {vram_str} | {spill_str} | {kld_str} "
-            f"| {gate_label} | **{verdict}** |"
+            f"| {gate_label} | {verdict} ({r.get('execution_evidence', 'unverified')} screening only) |"
         )
     return "\n".join(lines)
 

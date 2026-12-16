@@ -15,7 +15,9 @@
 
 namespace strata::platform {
 uint64_t total_physical_memory() { return 0; }
-void advise_willneed(int, uint64_t, uint64_t) {}
+using Hints = std::vector<std::pair<uint64_t, uint64_t>>;
+static Hints hints;
+void advise_willneed(int, uint64_t off, uint64_t size) { hints.emplace_back(off, size); }
 }  // namespace strata::platform
 
 #define CHECK(x) do { if (!(x)) { std::fprintf(stderr, "line %d: %s (%s)\n", __LINE__, #x, err.c_str()); return 1; } } while (0)
@@ -24,6 +26,10 @@ int main() {
     namespace fs = std::filesystem;
     using namespace staging_mock;
     std::string err;
+#if !defined(_WIN32)
+    using namespace strata::platform;
+    CHECK(setenv("STRATA_WEIGHT_PREFAULT_MIB", "1", 1) == 0);
+#endif
     unsigned exact = 0;
     for (unsigned bits = 0; bits < 65536; ++bits) {
         using namespace strata::kernels;
@@ -55,6 +61,7 @@ int main() {
     auto load = [&](const std::string& index, const Bytes& src, size_t size, const std::set<std::string>* skip = nullptr, bool hc_fp16 = false) {
         std::ofstream(dir / "index.txt") << "# align 256 pool " << size << " tensors 1\n" << index;
         std::ofstream(dir / "dense.bin", std::ios::binary).write(reinterpret_cast<const char*>(src.data()), src.size());
+        strata::platform::hints.clear();
         pinned = copies = done = 0;
         arena.assign(size, 0xcd);
         return table.load(dir.string(), arena.data(), size, err, skip, hc_fp16);
@@ -66,6 +73,9 @@ int main() {
     const std::string multi = "raw 0 0 0 8388640 0 8388640 2048 4096 0 0 0 0 0 8388600 32 8 0 0\n";
     CHECK(load(multi, raw, raw.size()));
     CHECK(arena == raw && queue.empty());
+#if !defined(_WIN32)
+    CHECK((hints == Hints{{0, 1u << 20}}));
+#endif
     std::printf("verbatim: %zu pinned bytes, %zu uploads\n", pinned, copies);
     CHECK(pinned == 2 * chunk && copies == 3);
 
@@ -123,6 +133,7 @@ int main() {
         const std::string kept = "kept 0 0 0 1 16 1 1 1 0 0 0 0 0 0 0 0 0 0\n";
         std::ofstream(dir / "index.txt") << "# align 256 pool 256 tensors 2\n" << hc << kept;
         arena.assign(256, 0xcd);
+        strata::platform::hints.clear();
         pinned = copies = done = 0;
         CHECK(!table.load(dir.string(), arena.data(), arena.size(), err, &skip, false, &check));
         CHECK(err == "synthetic mismatch" && state.called && copies == 0 && pinned == 0 &&
@@ -180,6 +191,9 @@ int main() {
         "last 0 0 163840 32768 163840 32768 1 1 0 0 0 0 0 0 0 0 0 0\n";
     CHECK(load(large_spans, grouped, grouped.size()));
     CHECK(arena == grouped && copies == 2 && queue.empty());
+#if !defined(_WIN32)
+    CHECK((hints == Hints{{0, 131072}, {131072, 65536}}));
+#endif
     grouped.pop_back();
     err.clear();
     CHECK(!load(large_spans, grouped, grouped.size() + 1));
@@ -191,12 +205,18 @@ int main() {
     CHECK(load("first 0 0 0 2 0 2 1 1 0 0 0 0 0 0 0 0 0 0\n"
                "next 0 0 4 2 2 2 1 1 0 0 0 0 0 0 0 0 0 0\n", {1,2,99,99,3,4}, 4));
     CHECK(arena == Bytes({1,2,3,4}) && copies == 1);
+#if !defined(_WIN32)
+    CHECK((hints == Hints{{0, 2}, {4, 2}}));
+#endif
     // Pending bytes belong to that open file, even when the next file's
     // offset and destination could be mistaken for its continuation.
     std::ofstream(dir / "embd.bin", std::ios::binary).write("\x05\x06\x07\x08", 4);
     CHECK(load("first 0 0 0 2 0 2 1 1 0 0 0 0 0 0 0 0 0 0\n"
                "next 1 0 2 2 2 2 1 1 0 0 0 0 0 0 0 0 0 0\n", {1,2,99,99}, 4));
     CHECK(arena == Bytes({1,2,7,8}) && copies == 2);
+#if !defined(_WIN32)
+    CHECK((hints == Hints{{0, 2}, {2, 2}}));
+#endif
     CHECK(fs::remove(dir / "embd.bin"));
 
     // HC consumes its raw Copy immediately and must not see an unfilled
@@ -249,5 +269,53 @@ int main() {
     CHECK(load("x 0 0 0 4 4 4 1 1 0 0 0 0 0 0 0 0 0 0\n"
                "y 0 0 4 4 0 4 1 1 0 0 0 0 0 0 0 0 0 0\n", src, 8));
     CHECK(arena == Bytes({0,0,0,64, 0,0,128,63}));
+    // Skipped HC readback and optional REQ8 share bounded input chunks.
+    // Both inputs cross the staging limit. The final block also forces
+    // alignment padding on the code and scale planes.
+    {
+        constexpr size_t blocks = 32769, n = blocks * 32;
+        constexpr size_t padded_codes = (n + 255) & ~size_t(255);
+        constexpr size_t padded_scales = (blocks * 4 + 255) & ~size_t(255);
+        const std::string down = "blk.0.hc_attn_down.weight", up = "blk.0.hc_attn_up.weight";
+        const std::set<std::string> skip{down, up};
+        const std::string tail = " 0 " + std::to_string(n * 2) + " 32 32769 0 0 0 0 0 0 0 0 0 0\n";
+        const std::string rows = down + " 0 4 0 " + std::to_string(n * 2) + tail +
+            up + " 0 1 " + std::to_string(n * 2) + " " + std::to_string(n * 4) + tail;
+        Bytes pack(n * 6);
+        for (size_t b = 0; b < blocks; ++b) {
+            const uint16_t first = b == 1 ? 0x7f80 : 0x42fe; // infinity or 127
+            const uint16_t last = b + 1 == blocks ? 0xc228 : 0x3f80; // -42 or 1
+            std::memcpy(&pack[b*64], &first, 2);
+            std::memcpy(&pack[b*64+62], &last, 2);
+            std::memcpy(&pack[n*2+b*128+2], &first, 2);
+            std::memcpy(&pack[n*2+b*128+126], &last, 2);
+        }
+        CHECK(load(rows, pack, 1, &skip));
+        uint64_t bytes = 0;
+        std::vector<uint16_t> host;
+        CHECK(table.read_bf16_host(up, host, err));
+        CHECK(host.size() == n && !std::memcmp(host.data(), pack.data(), n * 2));
+        fs::resize_file(dir / "dense.bin", pack.size() - 1);
+        CHECK(!table.read_bf16_host(up, host, err));
+        CHECK(!table.load_hc_q8(dir.string(), bytes, err));
+        CHECK(bytes == 0 && !copies && !table.find(down)->resident && !table.find(up)->resident);
+        CHECK(load(rows, pack, 1, &skip));
+        CHECK(table.load_hc_q8(dir.string(), bytes, err));
+        CHECK(bytes == 2*(padded_codes+padded_scales) && copies == 1 && queue.empty());
+        for (const auto& name : skip) {
+            const auto* ref = table.find(name);
+            CHECK(ref->resident && ref->bytes == n + blocks*4);
+            const auto* q = static_cast<const int8_t*>(ref->data);
+            for (size_t b = 0; b < blocks; ++b) {
+                CHECK(ref->q8_scale[b] == (b == 1 ? 0.f : 1.f));
+                CHECK(q[b*32] == (b == 1 ? 0 : 127));
+                CHECK(q[b*32+31] == (b == 1 ? 0 : b+1 == blocks ? -42 : 1));
+            }
+            for (size_t i = n; i < padded_codes; ++i) CHECK(q[i] == 0);
+            const auto* sc = reinterpret_cast<const uint8_t*>(ref->q8_scale);
+            for (size_t i = blocks*4; i < padded_scales; ++i) CHECK(sc[i] == 0);
+        }
+        CHECK(cudaFree(const_cast<void*>(table.find(down)->data)) == cudaSuccess);
+    }
     std::puts("weight_staging_test: PASS");
 }

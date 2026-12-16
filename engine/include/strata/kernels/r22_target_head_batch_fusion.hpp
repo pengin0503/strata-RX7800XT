@@ -16,6 +16,8 @@
 //   - alignas(16) on every LDS struct (size multiple of 16 bytes)
 //   - Default-OFF opt-in config & runtime env flag
 
+#include "strata/common/rdna3_wave32_primitives.hpp"
+
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -45,7 +47,7 @@ inline constexpr const char* kTargetHeadBatchFuseEnvVar =
 inline constexpr std::uint32_t kTargetVocabSize = 95324u;
 inline constexpr std::uint32_t kDefaultHiddenDim = 2048u;
 inline constexpr std::uint32_t kMaxDraftBatch = 6u;
-inline constexpr std::uint32_t kWave32Size = 32u;
+using strata::common::kWave32Size;
 
 inline constexpr std::uint32_t kQ6KBlockElems = 256u;
 inline constexpr std::uint32_t kQ6KBlockBytes = 210u;
@@ -68,7 +70,7 @@ inline constexpr std::size_t kTargetNormMetadataBytes =
     static_cast<std::size_t>(kTargetBlocks) * sizeof(std::uint32_t);  // 4,852 B
 
 inline constexpr std::uint32_t kRx7800XtComputeUnits = 60u;
-inline constexpr std::uint64_t kRx7800XtMallBytes = 64ull * 1024ull * 1024ull;
+using strata::common::kRx7800XtMallBytes;
 inline constexpr double kRx7800XtEmpiricalBwGBs = 540.0;
 
 static_assert(kWave32Size == 32u, "gfx1101 requires Wave32 execution width");

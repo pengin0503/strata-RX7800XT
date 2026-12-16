@@ -24,6 +24,20 @@ STRATA_Q6_REDUCE_HD constexpr int first(int stripe, int block) {
 STRATA_Q6_REDUCE_HD constexpr int low_lane(int lane) { return (lane >> 4) * 8 + (lane & 7); }
 STRATA_Q6_REDUCE_HD constexpr int high_lane(int lane) { return 16 + (lane >> 4) * 4 + (lane & 3); }
 
+// Full-logit Q6_K v1: the two remaining 8-byte owners hold all 16
+// signed scales. GGUF is little endian, one scale per two lanes.
+STRATA_Q6_REDUCE_HD constexpr int scale_lane(int lane) { return 24 + (lane >> 4); }
+STRATA_Q6_REDUCE_HD constexpr int scale_byte(uint64_t scales, int lane) {
+    return int(int8_t(scales >> (((lane >> 1) & 7) * 8)));
+}
+// Require a whole number of Wave32 jobs; partial workgroups are OK.
+constexpr int wide_rows(const char* flag, int n_in, int n_out, int t) {
+    if (!flag || (flag[0] != '1' && flag[0] != '2') || flag[1] ||
+        n_in != width || n_out < 65536 || n_out > guard::max_vocab || t < 1 || t > 3) return 0;
+    const int count = flag[0] - '0';
+    return n_out % count == 0 ? count : 0;
+}
+
 // Start with {-infinity, vocab}. Within one wave logits arrive in token
 // order; across waves they do not. Preserve both the first maximal token and
 // the nonfinite bit even if it belongs to a losing or all-invalid group.

@@ -60,6 +60,11 @@ struct Gfx1101HardwareSpec {
     }
 };
 
+// Legacy lane names are imported into the R21/R22 namespaces with using.
+// A repeated using-declaration is legal; duplicate inline definitions are not.
+inline constexpr uint32_t kWave32Size = Gfx1101HardwareSpec::kWaveSize;
+inline constexpr uint64_t kRx7800XtMallBytes = Gfx1101HardwareSpec::kMallBytes;
+
 // ============================================================================
 // 2. Opt-in Default-OFF Environment Guards
 // ============================================================================

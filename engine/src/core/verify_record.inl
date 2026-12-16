@@ -381,6 +381,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, bool& bitplane, std::string
         copy_i32_from_mapped(step_, m_step_, (int64_t) T * kStepCount, in_s);
         copy_i32_from_mapped(pos_, m_pos_, (int64_t) MT * (NH + NKV + IQ), in_s);
     }
+    // Variant 2: all QSA layers see the same chronological IDs, in a
+    // dedicated T x cap allocation (not shared with router IDs). Rebuild
+    // once per replay from this window's uploaded steps. The existing
+    // input join precedes the first mixer, including side-stream forks.
+    if (sel_dense_) qsa_block_topk_ref(nullptr, step_, T, max_blocks_, cap_, s, sel_, in_s);
     // per-ROW positions of the K rows [t][NKV] and the indexer query rows [t][IQ] (for batched RoPE)
     const int32_t* pos_k = pos_ + MT * NH;
     const int32_t* pos_i = pos_ + MT * (NH + NKV);

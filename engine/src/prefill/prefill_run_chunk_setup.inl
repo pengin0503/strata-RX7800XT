@@ -241,8 +241,8 @@
         }
         // ---- the QSA step records of every position in the chunk
         for (int64_t t = 0; t < T; ++t) strata::kernels::qsa_step_fill(m.steps_host.data() + t * strata::kernels::kStepCount, p0 + t, s);
-        [[maybe_unused]] const int64_t dense_qsa_prefix = run_dense_qsa_elide
-                ? strata::kernels::qsa_dense_score_free_prefix(m.steps_host.data(), T, m.cap) : 0;
+        const int64_t dense_qsa_prefix = run_dense_qsa_elide
+                ? qsa_dense_batches(m.score_slab, m.steps_host.data(), T, m.cap) : 0;
 #if defined(STRATA_USE_HIP) && defined(STRATA_WMMA_GFX11) && defined(__linux__)
         // Explicit 0/1 probes use the same WMMA variant in both arms.
         // Unset, fully dense, non-Swift, split and diagnostic runs retain
@@ -252,7 +252,7 @@
                                 suffix_opt && !std::strcmp(suffix_opt, "0") ? 0 : -1;
         const int64_t query_dead = suffix_mode >= 0 && !kva_run && !kva.capture && !m.f16_io && !m.mixed_bf_lo &&
                 N == 2048 && kIdxQHeads == 4 && kIdxK == 128 && m.cap == 2051 && !std::getenv("STRATA_COLD_TRACE")
-            ? qsa_query_dead_rows(m.score_slab, m.steps_host.data(), T, dense_qsa_prefix) : 0;
+            ? qsa_query_dead_rows(T, dense_qsa_prefix) : 0;
 #endif
         if (!m.steps_up.upload(m.steps_dev, m.steps_host.data(), (size_t) T * strata::kernels::kStepCount, m.cs)) {
             err = "prefill: the QSA step records' upload failed";

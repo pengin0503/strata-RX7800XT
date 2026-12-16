@@ -75,9 +75,11 @@ int main() {
     }
     out.fill(0xa5);
     const auto poison = out;
+    auto scratch = out;
     auto fail = [&] (size_t nb, size_t ne, size_t no) {
         assert(!h::encode_matching(raw.data(), nb, decoded.data(), ne, out.data(), no));
         assert(out == poison);
+        assert(!h::encode_matching<true>(raw.data(), nb, decoded.data(), ne, scratch.data(), no));
     };
     fail(67, 64, 68); fail(68, 63, 68); fail(68, 64, 67);
     decoded[63] ^= 1;
@@ -87,6 +89,10 @@ int main() {
     fail(68, 64, 68);
     raw[35] = 0;
     assert(h::encode_matching(raw.data(), raw.size(), decoded.data(), decoded.size(), out.data(), out.size()));
+    scratch.fill(0x5a);
+    assert(h::encode_matching<true>(raw.data(), raw.size(), decoded.data(), decoded.size(),
+                                    scratch.data(), scratch.size()));
+    assert(scratch == out);
     for (size_t b = 0; b < 2; ++b) {
         for (size_t j = 0; j < 32; ++j) assert(out[32*b+j] == raw[34*b+2+j]);
         assert(out[64+2*b] == raw[34*b] && out[65+2*b] == raw[34*b+1]);

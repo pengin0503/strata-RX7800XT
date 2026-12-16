@@ -557,6 +557,27 @@ int main() {
         CHECK(reader.open("mock", kOffset, 550000, kDepth, 0, err, worker, kRow));
         CHECK(reader.collect(reader.issue(next.data(), next.size(), later.data()), err));
         CHECK(accepted == 3 * distinct && reader.snapshot().lookahead_hits == 0);
+        // Prime every scratch slot with a *different* ID. Reuse the
+        // allocation and return the first optional row short: no old
+        // bytes can leak across the two generations.
+        auto other = next;
+        for (auto& row : other) ++row;
+        CHECK(reader.collect(reader.issue(current.data(), current.size(), now.data(), other.data(), other.size()), err));
+        CHECK(reader.collect(reader.issue(other.data(), other.size(), later.data(), nullptr, 0, true), err));
+        CHECK(reader.snapshot().lookahead_hits == distinct);
+        accepted = 0;
+        mode = Mode::ShortHint;
+        CHECK(reader.collect(reader.issue(current.data(), current.size(), now.data(), next.data(), next.size()), err));
+        CHECK(reader.collect(reader.issue(next.data(), next.size(), later.data(), nullptr, 0, true), err));
+        CHECK(accepted == distinct + 1 && reader.snapshot().lookahead_hits == 2 * distinct - 1);
+        for (size_t j = 0; j < kRow; ++j)
+            CHECK(later[(distinct - 1) * kRow + j] == pattern(kOffset + (uint64_t)next.back() * kRow + j));
+        // Enough candidates before deduplication but too few after it:
+        // no rejected key may survive as a pending hint.
+        std::fill(other.begin(), other.end(), next.back());
+        CHECK(reader.collect(reader.issue(current.data(), current.size(), now.data(), other.data(), other.size()), err));
+        CHECK(reader.collect(reader.issue(next.data(), next.size(), later.data(), nullptr, 0, true), err));
+        CHECK(accepted == 3 * distinct + 1 && reader.snapshot().lookahead_hits == 2 * distinct - 1);
         reader.close();
 
         // A partial optional row is not a foreground read failure. Then

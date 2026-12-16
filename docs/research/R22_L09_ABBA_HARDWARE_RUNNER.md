@@ -1,9 +1,9 @@
-# R22 Lane 09: Physical-Hardware ABBA Benchmark Orchestrator & Automated Promotion Gate
+# R22 Lane 09: ABBA Scheduling and Statistical Screening Prototype
 
 - **Repository / Branch**: `pengin0503/strata-RX7800XT` (`rx7800xt-opt`)
 - **Hardware / Stack**: AMD Radeon RX 7800 XT (`gfx1101`, 16 GiB GDDR6, 60 CUs, Wave32, 64 MiB MALL), Ubuntu 24.04.5 LTS, ROCm 10.2
 - **Safe VRAM Caps**: `STRATA_HIP_SAFE_CAP_MIB=15872` (headless) / `15360` (display)
-- **Track / Pillars**: Track A (`Delta-KLD == 0.0`), Pillar 5 (Fast Measurement) & Pillar 9 (Automated ABBA Promotion Gate)
+- **Track / Pillars**: Track A (`Delta-KLD == 0.0`), Pillar 5 (Fast Measurement) & Pillar 9 (ABBA Screening)
 - **Date**: 2026-12-16
 - **Deliverables**:
   - `tools/r22_abba_hardware_runner.py` (zero-dependency Python 3.10+ stdlib CLI & library)
@@ -15,14 +15,14 @@ Unmeasured HIP, MALL, Q8, and speculative-decode opt-in flags across R20, R21, a
 
 `r22_abba_hardware_runner.py` closes this loop with a single zero-dependency orchestrator that:
 1. Schedules **interleaved A-B-B-A blocks** (`repeats >= 1`, 2 pairs / 4 trials per block) so Arm A occupies slots `{0, 3}` (mean position `1.5`) and Arm B occupies slots `{1, 2}` (mean position `1.5`), exactly cancelling linear thermal/clock drift.
-2. Enforces **strict pre-flight and post-flight hardware/correctness gates** before any statistical verdict can promote a flag.
+2. Enforces **strict pre-flight and post-flight hardware/correctness gates** on the fields supplied by its adapter.
 3. Computes paired median/mean deltas (pair-level and drift-cancelled block-level), geometric mean speedup ratio, sign consistency, estimated linear drift slope, and a **deterministic bootstrap 95% confidence interval** (`random.Random(seed)`).
-4. Emits an automatic **`PROMOTE` / `HOLD` / `REJECT`** verdict alongside a machine-readable JSON receipt (`r22.abba.receipt.v1`) and a concise Markdown summary table.
+4. Emits a statistical **`PROMOTE` / `HOLD` / `REJECT`** screen alongside a machine-readable JSON receipt (`r22.abba.receipt.v1`) and a concise Markdown summary table.
 5. Provides a deterministic **`SimulatedExecutor` (`--dry-run`)** so the entire scheduling, gating, statistical, and receipt pipeline is unit-tested in CI without a live GPU.
 
 ## 2. Opt-In Environment Flag Catalog Coverage
 
-The built-in `FLAG_CATALOG` covers **39 opt-in flags** spanning:
+The built-in `FLAG_CATALOG` includes **39 candidate flag names**, including unintegrated prototypes. It is not a dispatch registry:
 - **Core RX 7800 XT (R8–R19)**: 13 flags (`STRATA_HIP_BF16_SHORT_W32`, `STRATA_HIP_MMVQ_IL_RDNA3`, `STRATA_Q8_INPLACE`, `STRATA_HIP_GRAPH`, `STRATA_MALL_PREFETCH`, `STRATA_PREFILL_CHUNK`, `STRATA_HC_Q8`, `STRATA_HC_UP_EXACT_Q8`, `STRATA_HC_UP_COMPACT_Q8`, `STRATA_MTP_ROUND_CHAIN`, `STRATA_MTP_TAIL_RELAY`, `STRATA_R19_ADAPTIVE_SPEC_DEPTH`, `STRATA_KV_INT8_ZERO_SPILL`).
 - **R20 (8 flags)**: `STRATA_R20_GDN_COMPACT_Q8`, `STRATA_R20_Q6_HEAD_PRUNE`, `STRATA_R20_MOE_CROSS_ROW_DMA`, `STRATA_R20_MOE_SHARED_FUSION`, `STRATA_R20_ARENA_PLANNER`, `STRATA_R20_SPEC_TREE_CODESIGN` (Track B), `STRATA_R20_QSA_KV_HOT_WINDOW` (Track B), `STRATA_R20_FA_W32_FUSED`.
 - **R21 (9 flags)**: `STRATA_R21_GDN_STATE_VGPR_FUSE`, `STRATA_R21_QSA_QKNORM_ROPE_FUSE`, `STRATA_R21_ROUTER_W32_TOP8`, `STRATA_R21_SHARED_Q8_ACT_REUSE`, `STRATA_R21_MTP_DRAFT_HEAD_PRUNE`, `STRATA_R21_PREFILL_PREFIX_ELISION`, `STRATA_R21_PLE_WINDOW_DEDUP` (Track B), `STRATA_R21_HIP_GRAPH_SUPERNODE`, `STRATA_R21_RESIDUAL_DELTA_GATE` (Track B).
@@ -43,7 +43,14 @@ Arbitrary custom flags are also supported via repeatable `--flag KEY=VALUE`, and
 | Post-Flight | Delta-KLD Gate | Track A: `delta_kld == 0.0` & exact output hash match; Track B: `delta_kld <= kld_tolerance` (+ optional `needle_score`) | `KLD_DRIFT_TRACK_A`, `KLD_DRIFT_TRACK_B`, `OUTPUT_TOKEN_MISMATCH_TRACK_A` |
 | Post-Flight | Structural Parity | Exact ABBA order, identical `expert_cache_slots` & `prompt_sha256`, wall-vs-round gap `<= 5%`, optional B-only dispatch receipts (`A == 0`, `B > 0`) | `ABBA_ORDER_MISMATCH`, `EXPERT_CACHE_SLOT_MISMATCH`, `WALL_ROUND_GAP_EXCEEDED`, `INACTIVE_CANDIDATE_FLAG` |
 
-## 4. Promotion Verdict & Exit Codes
+## 4. Statistical Verdict & Legacy Exit Codes
+
+The generic subprocess interface trusts the caller's JSON and does not
+authenticate the board, binary, input assets or selected runtime kernel.
+It reports `execution_evidence=unverified`; dry runs report
+`execution_evidence=simulated`. Both set `promotion_allowed=false`.
+The legacy `PROMOTE` label/zero exit code means the statistical screen
+passed, not that the candidate may be enabled by default.
 
 | Verdict | Exit Code | Condition |
 | :--- | :---: | :--- |
@@ -66,17 +73,12 @@ python3 tools/r22_abba_hardware_runner.py \
   --md-out /tmp/r22_l01_summary.md
 ```
 
-### Physical RX 7800 XT Subprocess Run (Ubuntu 24.04.5 / ROCm 10.2)
-```bash
-python3 tools/r22_abba_hardware_runner.py \
-  --arm r22-moe-persistent-dispatch \
-  --mode headless \
-  --repeats 3 \
-  --warmup 1 \
-  --cmd "python3 tools/bench_single_trial.py --arm {arm} --run-id {run_id} --json" \
-  --json-out /tmp/r22_l03_hw_receipt.json \
-  --md-out /tmp/r22_l03_hw_summary.md
-```
+### Physical RX 7800 XT
+
+For native Swift, use the [existing A/B runbook](../SWIFT_Q4LITE_AB.md)
+and a registered `tools/bench_swift_q4lite.py --arm` with pinned
+binary/assets, matching placement, route coverage and quality receipts.
+Do not attempt to run unintegrated research flags by sweeping this catalog.
 
 ### Sweep All R22 Track A Flags (Dry-Run)
 ```bash
@@ -85,5 +87,5 @@ python3 tools/r22_abba_hardware_runner.py --suite r22-track-a --dry-run --repeat
 
 ### Verification Command
 ```bash
-python3 -m unittest artifacts/r22_swarm/lane_09/tools/test_r22_abba_hardware_runner.py -v
+python3 -m unittest tools.test_r22_abba_hardware_runner -v
 ```

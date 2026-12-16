@@ -204,6 +204,10 @@ class TestKldAndPrecisionLocks(unittest.TestCase):
         )
         # Exclude negative test fixtures that intentionally test rejection of STRATA_HC_Q8=1
         allow_negative_tests = {"test_rx7800xt_os_profile_generator.py"}
+        negative_fixture_lines = {
+            "test_r20_pareto_arm_search.py": {'[exact_arm], extra_env={"STRATA_HC_Q8": "1"}'},
+            "test_r22_abba_hardware_runner.py": {'"STRATA_HC_Q8": "1",'},
+        }
         violations: list[str] = []
         for path in _iter_top_level_tools() + sorted(CONFIGS_DIR.glob("*")):
             if not path.is_file() or path.name in allow_negative_tests:
@@ -212,6 +216,9 @@ class TestKldAndPrecisionLocks(unittest.TestCase):
             for ln, line in enumerate(txt.splitlines(), 1):
                 stripped = line.lstrip()
                 if stripped.startswith("#"):
+                    continue
+                if (path.parent == TOOLS_DIR
+                        and line.strip() in negative_fixture_lines.get(path.name, ())):
                     continue
                 if hc_enable_re.search(line) or kv_enable_re.search(line):
                     violations.append(f"{path.relative_to(REPO_ROOT)}:{ln}: {line.strip()}")

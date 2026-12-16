@@ -11,6 +11,9 @@
 // - No environment-variable static caching or unsafe integer env parsing
 // - No unchecked DPP bound control (all Wave32 cooperative ops use safe bounds / LDS)
 
+#include "r24_gfx1101_cu_partition.hpp"
+#include "r24_aql_doorbell_chain.hpp"
+
 #include <atomic>
 #include <chrono>
 #include <cstddef>
@@ -43,14 +46,14 @@ namespace strata::r24::gpu_mcu {
 // Hardware & Architecture Constants (AMD Radeon RX 7800 XT / gfx1101 / RDNA3)
 // ============================================================================
 
-inline constexpr std::uint32_t kRdna3WgpCount = 30u;
-inline constexpr std::uint32_t kRdna3CuCount = 60u;
-inline constexpr std::uint32_t kRdna3WaveSize = 32u;
+inline constexpr std::uint32_t kRdna3WgpCount = kRequiredWgps;
+inline constexpr std::uint32_t kRdna3CuCount = kTotalCus;
+inline constexpr std::uint32_t kRdna3WaveSize = kWaveSize;
 inline constexpr std::uint32_t kFsmCtaThreads = 256u;
 inline constexpr std::uint32_t kFsmCtaWaves = kFsmCtaThreads / kRdna3WaveSize;  // 8 Wave32s
 inline constexpr std::uint32_t kFsmMinBlocksPerCu = 1u;
 
-inline constexpr std::size_t kRdna3MaxLdsBytes = 65536u;       // 64 KiB hard per-CTA cap
+inline constexpr std::size_t kRdna3MaxLdsBytes = kMaxCtaLdsBytes;       // 64 KiB hard per-CTA cap
 inline constexpr std::size_t kCoreFsmLdsTargetBytes = 32768u;  // 32 KiB core FSM target
 
 inline constexpr std::size_t kMaxPlanNodes = 64u;
@@ -259,27 +262,6 @@ struct alignas(16) VariantEntry {
 static_assert(alignof(VariantEntry) >= 16u, "VariantEntry must be 16-byte aligned");
 static_assert(sizeof(VariantEntry) == 32u, "VariantEntry size must remain 32 bytes");
 
-// 64-byte HSA AQL kernel dispatch / barrier-AND packet template retained in LDS
-struct alignas(16) RetainedPacket {
-  std::uint16_t header{0u};
-  std::uint16_t setup{0u};
-  std::uint16_t workgroup_size_x{0u};
-  std::uint16_t workgroup_size_y{0u};
-  std::uint16_t workgroup_size_z{0u};
-  std::uint16_t reserved0{0u};
-  std::uint32_t grid_size_x{0u};
-  std::uint32_t grid_size_y{0u};
-  std::uint32_t grid_size_z{0u};
-  std::uint32_t private_segment_size{0u};
-  std::uint32_t group_segment_size{0u};
-  std::uint64_t kernel_object{0u};
-  std::uint64_t kernarg_address{0u};
-  std::uint64_t reserved2{0u};
-  std::uint64_t completion_signal{0u};
-};
-static_assert(alignof(RetainedPacket) >= 16u, "RetainedPacket must be 16-byte aligned");
-static_assert(sizeof(RetainedPacket) == 64u, "RetainedPacket must match 64-byte HSA AQL packet");
-
 // Multi-layer schedule entry enabling 40-layer single-epoch execution without host return
 struct alignas(16) LayerScheduleEntry {
   std::uint16_t layer_index{0u};
@@ -302,7 +284,7 @@ struct alignas(16) FsmLdsArena {
   PlanNode plan_nodes[kMaxPlanNodes]{};
   KernargSource kernarg_sources[kMaxKernargSources]{};
   VariantEntry variant_table[kMaxVariants]{};
-  RetainedPacket retained_packets[kMaxRetainedPackets]{};
+  AqlKernelDispatchPacket retained_packets[kMaxRetainedPackets]{};
   LayerScheduleEntry layer_schedule[kMaxScheduleLayers]{};
   alignas(16) std::uint8_t scratch[kFsmScratchBytes]{};
 };
@@ -437,7 +419,7 @@ template <typename ReadyPred, typename StopPred, typename SleepHook>
 // ============================================================================
 
 struct alignas(16) DeviceFsmHooks {
-  std::function<bool(const RetainedPacket&, std::uint32_t layer_idx, std::uint32_t node_idx)>
+  std::function<bool(const AqlKernelDispatchPacket&, std::uint32_t layer_idx, std::uint32_t node_idx)>
       on_dispatch_packet{};
   std::function<bool(std::uint32_t signal_slot, std::uint32_t expected_value, std::uint32_t layer_idx)>
       on_poll_signal{};
@@ -546,7 +528,7 @@ struct alignas(16) DeviceFsmHooks {
         }
       }
 
-      // 3. Dispatch packet from RetainedPacket + VariantTable + KernargSource
+      // 3. Dispatch packet from AqlKernelDispatchPacket + VariantTable + KernargSource
       if ((flags & kNodeDispatch) != 0u) {
         if (node.packet_idx >= kMaxRetainedPackets) {
           lds.run_ctx.fault_code = static_cast<std::uint32_t>(FsmFaultCode::kInvalidPacketSlot);
@@ -561,7 +543,7 @@ struct alignas(16) DeviceFsmHooks {
           return FsmFaultCode::kInvalidVariantSlot;
         }
 
-        RetainedPacket pkt = lds.retained_packets[node.packet_idx];
+        AqlKernelDispatchPacket pkt = lds.retained_packets[node.packet_idx];
         const VariantEntry& var = lds.variant_table[node.variant_idx];
         const KernargSource& ka =
             lds.kernarg_sources[node.kernarg_idx < kMaxKernargSources ? node.kernarg_idx : 0u];

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import unittest
 
+from tools import bench_swift_q4lite as bench
 from tools import rx7800xt_r19_roofline_triage as r19
 
 
@@ -40,15 +41,26 @@ class TestR19RooflineTriage(unittest.TestCase):
         self.assertEqual(low, 1)
         self.assertGreaterEqual(high, 4)
 
-    def test_triage_prunes_slower_arms_and_respects_exact_only(self) -> None:
-        exact_slate = r19.rank_arms_for_triage(include_codesign=False, max_arms=20)
-        self.assertTrue(all(a["track"] == "A_EXACT" for a in exact_slate))
+    def test_runnable_slate_derives_flags_from_registry(self) -> None:
+        slate = r19.rank_arms_for_triage(max_arms=30)
+        self.assertTrue(slate)
+        for entry in slate:
+            with self.subTest(arm=entry["arm"]):
+                flag, a, b, controls = bench.ARMS[entry["arm"]]
+                self.assertEqual(entry["env_flag"], f"STRATA_{flag}={b}")
+                self.assertEqual(entry["baseline_env_flag"], f"STRATA_{flag}={a}")
+                self.assertEqual(entry["fixed_env"], {f"STRATA_{k}": v for k, v in controls.items()})
+        exact = r19.rank_arms_for_triage(include_codesign=False, max_arms=30)
+        self.assertTrue(all(a["track"] == "A_EXACT" for a in exact))
+        offline = r19.build_report(max_arms=30)["research_backlog"]
+        self.assertEqual({arm["arm"] for arm in offline},
+                         {"r19-head-block-norm-prune", "r19-adaptive-spec-depth"})
+        self.assertTrue(all(arm["status"] == "DESIGN_ONLY" for arm in offline))
 
-        obs = {"hc-up-compact-q8": [0.97, 0.96, 0.98]}
-        pruned_slate = r19.rank_arms_for_triage(observations=obs, max_arms=20)
-        hc_entry = next(a for a in pruned_slate if a["arm"] == "hc-up-compact-q8")
-        self.assertEqual(hc_entry["status"], "PRUNED_SLOWER")
-        self.assertEqual(pruned_slate[-1]["arm"], "hc-up-compact-q8")
+    def test_naked_ratios_cannot_prune_or_reorder(self) -> None:
+        paired = r19.rank_arms_for_triage(max_arms=30)
+        obs = {"hc-up-compact-q8": [0.98], "gdn-direct-out": [9.9, float("inf")]}
+        self.assertEqual(paired, r19.rank_arms_for_triage(observations=obs, max_arms=30))
 
 
 if __name__ == "__main__":

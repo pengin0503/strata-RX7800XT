@@ -364,7 +364,13 @@ bool run_gdn_mixer(ImplT& m, const core::ModelGeometry& g, const core::LayerView
     if (!bf16_proj(m.gemm, wa, m.mixed_bf, m.ab, T, v.name("ssm_alpha.weight"), err, 2 * HV, m.mixed_bf_lo)) return false;
     if (!bf16_proj(m.gemm, wb, m.mixed_bf, m.ab + HV, T, v.name("ssm_beta.weight"), err, 2 * HV, m.mixed_bf_lo)) return false;
     pt.mark(kPfGdnConv, cs);
-    gdn_gates(m.ab, (const float*) wdt->data, (const float*) wsa->data, m.gate, m.beta, T, cs);
+    const GdnGateWork work{m.ab, (const float*) wdt->data, (const float*) wsa->data, m.gate, m.beta};
+    const GdnGateWork* job = nullptr;
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+    if (!kva_state_only && T >= 2048 && std::getenv("STRATA_PF_GDN_CONV_BUNDLE")) job = &work;
+#endif
+    auto gates = [&] { gdn_gates(work.ab, work.dt, work.ssm_a, work.gate, work.beta, T, cs); };
+    if (!job) gates();
     bool fused_gdn = false;
 #if defined(STRATA_USE_HIP)
     GdnOnceRoute gram = GdnOnceRoute::other, decay = GdnOnceRoute::other, rms = GdnOnceRoute::other;
@@ -372,9 +378,10 @@ bool run_gdn_mixer(ImplT& m, const core::ModelGeometry& g, const core::LayerView
     GdnScanRoute scan;
     if (!kva_state_only)
         fused_gdn = gdn_conv_recurrence_fused(conv, m.qkv, (const float*) wc->data, m.hbuf, state, m.gate, m.beta, m.z,
-                                              (const float*) wnm->data, EPS, EPS, m.y, m.y_h, T, cs, ld_y, &gram, &decay, &rms, &conv_norm, &v_half, &scan);
+                                              (const float*) wnm->data, EPS, EPS, m.y, m.y_h, T, cs, ld_y, &gram, &decay, &rms, &conv_norm, &v_half, &scan, job);
+    if (job && !fused_gdn) gates();
     if (fused_gdn && (gram != GdnOnceRoute::other || decay != GdnOnceRoute::other || conv_norm != GdnOnceRoute::other || v_half != GdnOnceRoute::other ||
-                      scan.direct_out != GdnOnceRoute::other || scan.causal_p != GdnOnceRoute::other)) {
+                      scan.bundle != GdnOnceRoute::other || scan.direct_out != GdnOnceRoute::other || scan.causal_p != GdnOnceRoute::other)) {
         const char* probe = std::getenv("STRATA_PF_KV_AB_PROBE");
         if (probe && std::strcmp(probe, "1") == 0) {
             auto receipt = [&](const char* stage, GdnOnceRoute mode) {
@@ -383,6 +390,7 @@ bool run_gdn_mixer(ImplT& m, const core::ModelGeometry& g, const core::LayerView
                                          "HK=16 HV=32 H16=1 BF16=0\n",
                                  stage, (int) mode, (long long) layer, (long long) pos, (long long) T);
             };
+            receipt("conv bundle", scan.bundle);
             receipt("Gram", gram);
             receipt("decay", decay);
             receipt("RMS", rms);
@@ -408,6 +416,55 @@ bool run_gdn_mixer(ImplT& m, const core::ModelGeometry& g, const core::LayerView
     if (!kva_state_only)
         if (!native_proj(m.gemm, wo, m.y_h, m.bo, T, v.name("ssm_out.weight"), err, 0, ld_y)) return false;
     return true;
+}
+
+// Shelf-style all-visible selection, shared by both prefill walks. Only
+// chronological identity rows are eligible; scores, keys and attention
+// remain unchanged for every mixed or sparse batch.
+struct DenseQsa {
+    uint64_t launches = 0, rows = 0;
+    static bool enabled(int device, bool full_stage, bool old) {
+#if defined(STRATA_USE_HIP)
+        if (!full_stage || old || !env_cfg::is_true_token(std::getenv("STRATA_SHELF_QSA_DENSE")) ||
+            std::getenv("STRATA_SEL_OVERLAP") || std::getenv("STRATA_IDX_FP16_CHECK") ||
+            std::getenv("STRATA_QSA_DUMP") || strata::kernels::qsa_two_pass_on()) return false;
+        cudaDeviceProp prop{};
+        return cached_device_properties(device, prop) && strata::kernels::gfx_arch_is(prop.gcnArchName, "gfx1101");
+#else
+        (void) device; (void) full_stage; (void) old;
+        return false;
+#endif
+    }
+    template<class ImplT>
+    void emit(ImplT& m, const strata::kernels::QsaShapes& s, const int32_t* steps, int64_t count) {
+#if defined(STRATA_USE_HIP)
+        if (!count) return;
+        // This kernel returns before addressing scores. m.sel_ids aliases
+        // other layers' scratch, so rebuild once per layer, not per run.
+        strata::kernels::qsa_block_topk_ref(nullptr, steps, count, m.max_blocks, m.cap, s, m.sel_ids, m.cs);
+        ++launches;
+        rows += count;
+#else
+        (void) m; (void) s; (void) steps; (void) count;
+#endif
+    }
+    void report() const {
+        if (env_cfg::is_true_token(std::getenv("STRATA_SHELF_QSA_PROBE")))
+            std::fprintf(stderr, "prefill Shelf QSA dense: batches=%llu rows=%llu\n",
+                         (unsigned long long) launches, (unsigned long long) rows);
+    }
+};
+
+template<class ImplT>
+void qsa_select_tile(ImplT& m, const core::QsaState& st, const strata::kernels::QsaShapes& s,
+                     const int32_t* steps, int64_t offset, int64_t nb, int64_t pitch, int64_t active,
+                     bool old, bool scored = false) {
+    using namespace strata::kernels;
+    const auto* q = m.q_idx + offset * kIdxQW;
+    if (!scored && (old || !qsa_block_scores_tc(st.idx_pooled, st.idx_dead, q, steps, nb, pitch, s,
+                                                 m.sel_scores, m.cs, active)))
+        qsa_block_scores(st.idx_pooled, st.idx_dead, q, steps, nb, pitch, s, m.sel_scores, m.cs, active);
+    qsa_block_topk(m.sel_scores, steps, nb, pitch, m.cap, s, m.sel_ids + offset * m.cap, m.cs, active);
 }
 
 template <typename ImplT>

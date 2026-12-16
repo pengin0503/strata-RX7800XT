@@ -1,5 +1,7 @@
 #pragma once
 
+#include "strata/common/rx7800xt_os_mem_guard.hpp"
+
 #include <algorithm>
 #include <cerrno>
 #include <cstddef>
@@ -26,7 +28,7 @@ namespace strata::memory::r22 {
 //   - alignas(16) on all public structs.
 //   - Zero block leaks, zero double-frees, bit-exact KV/GDN state restoration (Delta-KLD = 0.0).
 
-inline constexpr uint64_t kMiB = 1024ULL * 1024ULL;
+using strata::common::kMiB;
 inline constexpr uint64_t kHeadlessSafeCapMiB = 15872ULL;
 inline constexpr uint64_t kDisplaySafeCapMiB = 15360ULL;
 inline constexpr uint64_t kDefaultGdnStateBytes = 60ULL * kMiB;  // 60 MiB GDN recurrent state

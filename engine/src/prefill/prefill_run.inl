@@ -309,19 +309,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
     const bool run_sel_overlap = std::getenv("STRATA_SEL_OVERLAP") != nullptr;
     const bool run_idx_fp16_check = std::getenv("STRATA_IDX_FP16_CHECK") != nullptr;
     const char* const run_qsa_dump = std::getenv("STRATA_QSA_DUMP");
-    // Shelf's all-visible selector emits chronological IDs without scoring.
-    // Adapt that contract to Strata's existing HIP identity writer; other
-    // architectures, stages and diagnostic routes stay on their old path.
-#if defined(STRATA_USE_HIP)
-    const bool run_dense_qsa_elide = !run_sel_overlap && !run_select_old && !run_qsa_dump && !run_idx_fp16_check && !m.pp &&
-            LB == 0 && LE == g.n_layers && env_cfg::is_true_token(std::getenv("STRATA_SHELF_QSA_DENSE")) && [&] {
-                cudaDeviceProp prop;
-                return cached_device_properties(m.device, prop) &&
-                       strata::kernels::gfx_arch_is(prop.gcnArchName, "gfx1101");
-            }();
-#else
-    constexpr bool run_dense_qsa_elide = false;
-#endif
+    const bool run_dense_qsa_elide = DenseQsa::enabled(m.device, !m.pp && LB == 0 && LE == g.n_layers, run_select_old);
 #if defined(STRATA_USE_HIP)
     const bool run_skip_attn_mix_store =
         env_cfg::is_true_token(std::getenv("STRATA_PF_SKIP_ATTN_MIX_STORE")) && [&] {
@@ -331,7 +319,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
 #else
     constexpr bool run_skip_attn_mix_store = false;
 #endif
-    uint64_t n_dense_qsa_batches = 0, n_dense_qsa_rows = 0;
+    DenseQsa dense_qsa;
     const char* const run_dbg_feat_path = env_cfg::dbg_feat_path();
     const char* const run_dbg_route_ovr_path = env_cfg::dbg_route_override_path();
     const bool run_force_slow_layer = [] { const char* e = std::getenv("STRATA_DBG_FORCE_SLOW_LAYER"); return e && e[0] == '1'; }();
@@ -858,9 +846,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                      (unsigned long long) hc_restores, (unsigned long long) hc_stock_upmix, (unsigned long long) hc_direct_upmix);
     ss.ple_prev[0] = prev[0];
     ss.ple_prev[1] = prev[1];
-    if (env_cfg::is_true_token(std::getenv("STRATA_SHELF_QSA_PROBE")))
-        std::fprintf(stderr, "prefill Shelf QSA dense: batches=%llu rows=%llu\n",
-                     (unsigned long long) n_dense_qsa_batches, (unsigned long long) n_dense_qsa_rows);
+    dense_qsa.report();
     #include "prefill_run_post.inl"
     return true;
 }

@@ -7,13 +7,15 @@
 
 > **IMPORTANT:** All throughput and latency projections below are **THEORETICAL MODEL CEILINGS ONLY — PENDING PHYSICAL RX 7800 XT ABBA RECEIPTS (`r22.abba.receipt.v1`)**. No R24 GPU-MCU feature may be enabled by default until physical RX 7800 XT paired ABBA verification passes with `Delta-KLD = 0.0` (Track A) and `0-SSD` unintended spill.
 
-## 1. Deliverables Created
+## 1. Prototype contracts
 
-1. `engine/gpu_mcu/r24_gpu_mcu_runtime_flags.hpp` — Header-only C++20 dynamic `std::getenv` registry for all 13 R24 GPU-MCU flags (+ `STRATA_ALLOW_TRACK_B` gate), `alignas(16)` POD config struct (`sizeof == 32`, `alignof == 16`), fail-closed Track A/B enforcement, and `r22.abba.receipt.v1` JSON receipt serializer.
-2. `tests/r24_gpu_mcu_runtime_flags_test.cpp` — Standalone C++20 verification suite (8 test suites covering alignment, default-OFF state, dynamic `getenv` mutation, strict parsing/clamping, Track B gating, `TOP2_TREE` vs `CONSTRAINED_SAMPLING` exclusion, master enable gate, and JSON receipt serialization).
-3. `tools/r24_gpu_mcu_roofline_ledger.py` — Standard-library-only Python 3 Roofline model comparing **R20–R23 HIP Graph Baseline (30 WGP)** vs **R24 GPU-MCU Exclusive (29 Worker WGP)** vs **R24 GPU-MCU Shared-WGP0 (30 WGP)** across 5 RX 7800 XT scenarios at both 540 GB/s empirical and 624 GB/s raw GDDR6 bandwidth.
-4. `tests/test_r24_gpu_mcu_roofline_ledger.py` — Python `unittest` suite (5 tests verifying all 5 scenarios, honest `-3.33%` compute-core penalty on Prefill 8K, non-double-counting overhead budgets, roofline ceilings, Track A/B isolation, and CLI Markdown/JSON outputs).
-5. `docs/r24/LANE_10_R24_GPU_MCU_MASTER_SUMMARY.md` — This master integration summary.
+The C++20 lanes are header-level experiments, not an integrated inference path. The target is Wave32, 64 KiB LDS per CTA and 128 KiB per WGP. The headless cap above is not the display cap (15,360 MiB). HOST checks do not exercise HIP/HSA queues or measure GPU throughput, KLD, stability, or disk spill.
+
+- Phase 1: [01 CU/WGP partition](LANE_01_GFX1101_CU_PARTITION.md) · [02 AQL publication and chains](LANE_02_AQL_DOORBELL_CHAIN.md) · [03 Micro-FSM and lifecycle](LANE_03_MICRO_FSM_LIFECYCLE.md) · [04 Spill and plan gates](LANE_04_SPILL_ZERO_AND_CERT.md)
+- Phase 2: [05 Autonomous burst](LANE_05_AUTONOMOUS_DECODE_BURST.md) · [06 Dynamic MoE](LANE_06_IN_WGP_DYNAMIC_MOE.md) · [07 Constrained sampling](LANE_07_IN_WGP_CONSTRAINED_SAMPLING.md)
+- Phase 3: [08 Speculative loop](LANE_08_SPEC_AUTONOMOUS_LOOP.md) · [09 Hidden monitor and steering](LANE_09_ONLINE_HIDDEN_MONITOR_STEERING.md) · [10 Runtime flags](../../engine/gpu_mcu/r24_gpu_mcu_runtime_flags.hpp) and [Roofline model](../../tools/r24_gpu_mcu_roofline_ledger.py)
+
+Lanes use `strata::r24::gpu_mcu`; the flag registry uses `strata::gpu_mcu`. The [registry test](../../tests/r24_gpu_mcu_runtime_flags_test.cpp) compiles all nine headers together. Geometry comes from [Gfx1101HardwareSpec](../../engine/include/strata/common/rdna3_wave32_primitives.hpp) and the partition contract. The FSM and MoE rewriter share the 16-byte-aligned `AqlKernelDispatchPacket` image. Do not cast it to `RetainedPacket<>`: the publication template requires 64-byte alignment and a packed first word.
 
 ## 2. R24 GPU-MCU Runtime Flag Registry (13 MCU Flags + 1 Track B Gate)
 
@@ -71,9 +73,25 @@ All flags are read dynamically via `std::getenv` on every `load_runtime_flags_fr
 - **Non-Double-Counted Overhead Accounting:** Host-roundtrip elimination, chain-counter barrier bubble savings, and dynamic MoE wasted-CTA reduction are modeled as strictly disjoint microsecond budgets (`saved <= baseline_budget` per component), keeping all memory-bound decode scenarios strictly beneath the `540 GB/s` empirical / `624 GB/s` raw GDDR6 ceiling.
 - **Track B Speculative Attribution (`T3`):** Effective accepted tokens rise from `2.40` (fixed-K baseline) to `3.25` (`+0.28` Dynamic K, `+0.34` Top-2 Tree, `+0.23` Shadow N-gram) with an explicit `+180 us` on-device verification cost deducted per step.
 
-## 4. Verification Results
+## Host verification
 
-- **C++20 Compilation & Unit Tests:** `g++ -std=c++20 -O2 -Wall -Wextra -Werror -I/working_dir/c_8b7d42dce979610d/artifacts/r24_swarm/lane_10 tests/r24_gpu_mcu_runtime_flags_test.cpp` -> **0 warnings**, `ALL R24 GPU-MCU RUNTIME FLAGS TESTS PASSED (8/8 suites)`.
-- **Static Hygiene Check:** Zero `static const ... getenv`, zero raw `atoi(`.
-- **Python Unit Tests:** `python3 -m unittest discover -s /working_dir/c_8b7d42dce979610d/artifacts/r24_swarm/lane_10/tests -v` -> **Ran 5 tests, OK**.
-- **Roofline Ledger CLI:** `python3 tools/r24_gpu_mcu_roofline_ledger.py` executed cleanly for both 540 GB/s empirical and 624 GB/s raw tables.
+Run from the repository root on Linux with CMake 3.24+, a C++20 compiler and Python 3. The wrapper builds in a private temporary directory and removes it on exit.
+
+```bash
+# R24 only: nine native tests, verifier and ledger unit tests, then the model.
+bash tools/RUN-R24-ALL-TESTS-LINUX.sh
+
+# All R19–R24 native fixtures plus the R20–R22 and R24 Python suites and ledgers.
+# R19 Python triage stays in RUN-R19-FAST-SCREEN-LINUX.sh.
+bash tools/RUN-R20-R21-R22-ALL-TESTS-LINUX.sh all
+```
+
+For repeated runs, reuse the regular HOST build. The R20, R20+R21, R20+R21+R22 and R24 shell commands keep their original scopes. The corresponding CMake targets and labels select individual rounds, not cumulative groups.
+
+```bash
+cmake -S engine -B build/host -DSTRATA_CHECKS_ONLY=HOST -DCMAKE_BUILD_TYPE=Release
+cmake --build build/host --target r24_host --parallel 2
+ctest --test-dir build/host -L '^r24$' --no-tests=error --output-on-failure
+python3 -m unittest discover -s tests -p 'test_r24_*.py' -v
+python3 tools/r24_gpu_mcu_roofline_ledger.py
+```

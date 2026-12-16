@@ -124,7 +124,9 @@
                     // the scores on tensor cores (3xTF32: FP32-level, not bitwise), below sm_80 the FP32 tiled kernel with STRATA_SELECT_SIMT=1;
                     // STRATA_SELECT_OLD=1: the warp kernel
                     const bool old_sel = run_select_old;
-                    for (int64_t next = 0; next < T;) {
+                    const int64_t identity_rows = tp_on ? 0 : dense_qsa_prefix;
+                    dense_qsa.emit(m, s, m.steps_dev, identity_rows);
+                    for (int64_t next = identity_rows; next < T;) {
                         const int64_t t0 = next;
                         const auto tile = qsa_score_batch(m.score_slab, m.steps_host.data(), T, t0);
                         if (tile.rows < 1) { err = "prefill: QSA scores do not fit the planned slab"; return false; }
@@ -132,17 +134,6 @@
                         const int64_t pitch = tile.pitch;
                         next += nb;
                         const int32_t* steps0 = m.steps_dev + t0 * strata::kernels::kStepCount;
-#if defined(STRATA_USE_HIP)
-                        if (t0 + nb <= dense_qsa_prefix && !tp_on) {
-                            // The guarded reference identity path writes only the live
-                            // cells. It does not even compute a pointer into scores.
-                            strata::kernels::qsa_block_topk_ref(nullptr, steps0, nb, pitch,
-                                                                m.cap, s, m.sel_ids + t0 * m.cap, m.cs);
-                            ++n_dense_qsa_batches;
-                            n_dense_qsa_rows += (uint64_t) nb;
-                            continue;
-                        }
-#endif
                         if (m.score_slab.compact) {
                             ++qsa_score_tiles;
                             qsa_score_peak_pitch = std::max(qsa_score_peak_pitch, pitch);
@@ -157,13 +148,7 @@
                                                                              steps0, nb, m.sel_batch, pitch, s,
                                                                              m.sel_scores, m.attn, tp_bytes, m.cs, active);
 #endif
-                        if (!tp_call && (old_sel || !strata::kernels::qsa_block_scores_tc(st.idx_pooled, st.idx_dead, m.q_idx + t0 * kIdxQW,
-                                                                             steps0, nb, pitch, s, m.sel_scores,
-                                                                             m.cs, active)))
-                            strata::kernels::qsa_block_scores(st.idx_pooled, st.idx_dead, m.q_idx + t0 * kIdxQW, steps0, nb,
-                                                              pitch, s, m.sel_scores, m.cs, active);
-                        strata::kernels::qsa_block_topk(m.sel_scores, steps0, nb, pitch, m.cap, s,
-                                                        m.sel_ids + t0 * m.cap, m.cs, active);
+                        qsa_select_tile(m, st, s, steps0, t0, nb, pitch, active, old_sel, tp_call);
 #if !defined(STRATA_GPU_METAL)
                         // STRATA_SELECT_TWO_PASS_CHECK=1 (diagnostic, one GPU): today's scores and ids for the same
                         // queries, compared with the two-pass ones (counts at the prompt's end).  Their buffers are the

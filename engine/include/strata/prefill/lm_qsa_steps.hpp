@@ -14,6 +14,23 @@ struct PrefillQsaStepView {
     const int32_t* device;
 };
 
+// One LM layer walk, one stream, one full-size identity KV stage.
+// After staging [0,pos) (or reusing it), append fills [pos,pos+rows).
+// Never carry ownership across a new walk, gap, segment or packed pool.
+struct LmKvPrefix {
+    int64_t segment = -1, end = -1;
+    bool advance(int64_t seg, int64_t pos, int64_t rows, bool eligible) {
+        if (!eligible || seg < 0 || pos < 0 || rows <= 0 || pos > INT32_MAX - rows) {
+            *this = {};
+            return false;
+        }
+        const bool reuse = segment == seg && end == pos;
+        segment = seg;
+        end = pos + rows;
+        return reuse;
+    }
+};
+
 struct LmQsaStepSpan {
     int64_t row0; // physical super-chunk offset
     int64_t pos0; // absolute position in this sub-chunk's own sequence

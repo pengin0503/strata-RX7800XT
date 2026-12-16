@@ -137,7 +137,20 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
     const bool lm_gr_unfused = gr_unfused();
     const bool lm_qsa_fuse_nr = qsa_fuse_nr();
     const bool lm_qsa_fuse_gate = qsa_fuse_gate();
+    int kv_reuse = -1;
+    uint64_t copied_pages = 0, reused_pages = 0;
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+    if (const char* v = std::getenv("STRATA_PF_LM_KV_REUSE"); v &&
+        (v[0] == '0' || v[0] == '1') && !v[1] && !m.pp && LB == 0 && LE == L &&
+        !m.kv_paged && m.stage.present()) {
+        cudaDeviceProp prop{};
+        if (cached_device_properties(m.device, prop) && prop.warpSize == 32 &&
+            strata::kernels::gfx_arch_is(prop.gcnArchName, "gfx1101")) kv_reuse = v[0] - '0';
+    }
+#endif
     const bool lm_select_old = env_cfg::select_old();
+    const bool lm_dense = DenseQsa::enabled(m.device, !m.pp && LB == 0 && LE == L, lm_select_old);
+    DenseQsa dense_qsa;
     const bool lm_prompt_attn_old = env_cfg::prompt_attn_old();
     const bool lm_group_gather = env_cfg::prefill_group_gather();
     const bool lm_stream_ahead = stream_ahead_enabled();
@@ -268,6 +281,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
             if (!lb.r_dev && l > 0) issue_up(0);
             int64_t qsa_index = 0, gdn_index = 0;
             for (int64_t i = 0; i < std::min(l, L); ++i) (core::is_qsa_layer(g, i) ? qsa_index : gdn_index) += 1;
+            LmKvPrefix prefix;
             const int64_t qsa_index0 = qsa_index, gdn_index0 = gdn_index;
             for (int64_t c = 0; c < nc; ++c) {
                 if (should_stop && should_stop()) { err = "cancelled"; return false; }
@@ -431,7 +445,9 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                         if (!native_proj(m.gemm, wv, m.mixed_h, m.Vc, T, v.name("attn_v.weight"), err)) return false;
                         if (!native_proj(m.gemm, wq, m.mixed_h, m.Qf, T, v.name("attn_q.weight"), err)) return false;
                         if (!bf16_proj(m.gemm, wik, m.mixed_bf, m.idx_raw, T, v.name("indexer.k_proj.weight"), err, 0, m.mixed_bf_lo)) return false;
-                        if (!bf16_proj(m.gemm, wiq, m.mixed_bf, m.q_idx, T, v.name("indexer.q_proj.weight"), err, 0, m.mixed_bf_lo)) return false;
+                        const int64_t identity_rows = lm_dense ? qsa_dense_batches(m.score_slab, step_host, T, m.cap) : 0;
+                        const bool all_dense = identity_rows == T;
+                        if (!all_dense && !bf16_proj(m.gemm, wiq, m.mixed_bf, m.q_idx, T, v.name("indexer.q_proj.weight"), err, 0, m.mixed_bf_lo)) return false;
                         if (lm_qsa_fuse_nr) {
                             rms_rope_rows(m.Kc, 512, 256, m.Kc, 512, (const float*) wkn->data, T, 2, 256, EPS, p0, strata::kernels::rope_scaling(), cs);
                         } else {
@@ -443,7 +459,14 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                             err = "prefill (layer-major): a segment did not provide the planned paged KV layout";
                             return false;
                         }
-                        if (staged) {
+                        // Append mirrors the exact same values into this identity
+                        // stage and the host copy. Attention only reads it. In
+                        // particular a partial last page is live up to p0 only.
+                        const bool reuse = kv_reuse == 1 && prefix.advance(sub.seg, p0, T,
+                            staged && st.host.present() && !st.host.cold.active());
+                        if (staged && kv_reuse >= 0)
+                            (reuse ? reused_pages : copied_pages) += (p0 + s.page_size - 1) / s.page_size;
+                        if (staged && !reuse) {
                             pt.mark(kPfKvStage, cs);
                             strata::kernels::kv_stage_from_host(pools_of(m.stage, m.ident_table), st.host,
                                                                 core::qsa_kv_format(st),
@@ -451,10 +474,11 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                             pt.mark(kPfQsa, cs);
                         }
                         run_qsa_kv_append(m, st, s, T, p0, staged, cs);
-                        run_qsa_query_prep(m, st, wqn, wiqn, T, p0, cs, qsa_query_span(p0, T, 0, N, kIdxQW));
+                        run_qsa_query_prep(m, st, wqn, wiqn, T, p0, cs, qsa_query_span(p0, T, all_dense ? T : 0, N, kIdxQW));
                         if (!run_qsa_indexer_append(m, st, s, wikn, T, p0, cs, pt, err, {step_host, step_dev})) return false;
                         pt.mark(kPfQsaSel, cs);
-                        for (int64_t next = 0; next < T;) {
+                        dense_qsa.emit(m, s, step_dev, identity_rows);
+                        for (int64_t next = identity_rows; next < T;) {
                             const int64_t q0 = next;
                             const auto tile = qsa_score_batch(m.score_slab, step_host, T, q0);
                             if (tile.rows < 1) { err = "prefill (layer-major): invalid QSA score slab"; return false; }
@@ -468,14 +492,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                             const int32_t* steps0 = step_dev + q0 * strata::kernels::kStepCount;
                             const int64_t active = (int64_t) step_host[(size_t) ((q0 + nb - 1) * strata::kernels::kStepCount +
                                                                                     strata::kernels::kStepNBid)] + 1;
-                            const bool old_sel = lm_select_old;
-                            if (old_sel || !strata::kernels::qsa_block_scores_tc(st.idx_pooled, st.idx_dead, m.q_idx + q0 * 512,
-                                                                                 steps0, nb, pitch, s, m.sel_scores,
-                                                                                 cs, active))
-                                strata::kernels::qsa_block_scores(st.idx_pooled, st.idx_dead, m.q_idx + q0 * 512, steps0, nb,
-                                                                  pitch, s, m.sel_scores, cs, active);
-                            strata::kernels::qsa_block_topk(m.sel_scores, steps0, nb, pitch, m.cap, s,
-                                                            m.sel_ids + q0 * m.cap, cs, active);
+                            qsa_select_tile(m, st, s, steps0, q0, nb, pitch, active, lm_select_old);
                         }
                         const strata::kernels::QsaAttnPools pools = staged ? pools_of(m.stage, m.ident_table)
                                                                            : core::qsa_attn_pools(st);
@@ -586,6 +603,10 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
         err = std::string("prefill: expert copy stream: ") + cudaGetErrorString(cst);
         return false;
     }
+    if (kv_reuse >= 0)
+        std::fprintf(stderr, "strata prefill: layer-major KV reuse=%d copied_pages=%llu reused_pages=%llu page_size=%lld\n",
+                     kv_reuse, (unsigned long long) copied_pages, (unsigned long long) reused_pages, (long long) s.page_size);
+    dense_qsa.report();
     report_qsa_score_slab(m.score_slab, qsa_score_tiles, qsa_score_peak_pitch);
     if (m.kv_paged) {
         for (size_t i = 0; i < segs.size(); ++i)

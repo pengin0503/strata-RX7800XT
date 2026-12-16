@@ -2,6 +2,7 @@
 #include "strata/prefill/kernels.hpp"
 #include "strata/kernels/gfx_arch.hpp"
 #include <hip/hip_runtime.h>
+#include <algorithm>
 #include <bit>
 #include <cmath>
 #include <cstdio>
@@ -38,6 +39,8 @@ int main() {
     hipDeviceProp_t props{};
     ck(hipGetDevice(&dev)); ck(hipGetDeviceProperties(&props, dev));
     if (props.warpSize != 32 || !strata::kernels::gfx_arch_is(props.gcnArchName, "gfx1101")) return 77;
+    // Never admit an ambient candidate as the reference.
+    if (unsetenv("STRATA_PF_MOE_ROUTE_WAVE8")) return 2;
     hipStream_t stream{};
     ck(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking));
     std::mt19937 rng(10998271);
@@ -97,6 +100,23 @@ int main() {
         ck(hipStreamSynchronize(stream));
         if (std::memcmp(host, ids.data(), slots.size()*4) || !exact(w, dw.down(weights.size()))) return 1;
         for (size_t i = slots.size(); i < slots.size()+guard; ++i) if (host[i] != -77) return 1;
+        for (bool use_host : {false, true}) {
+            std::vector<float> poison(weights.size()+guard, 13.0f);
+            dw.up(poison);
+            std::fill_n(host, slots.size()+guard, -99);
+            ck(hipMemsetAsync(di.p, 0x77, (slots.size()+guard)*4, stream));
+            int32_t* dest = use_host ? mapped : di.p;
+            if (moe_route_wave8("1", dl.p, dest, dw.p, T, 512, stream) != -1 ||
+                moe_route_wave8("0", dl.p, dest, dw.p, T, 256, stream) != 0 ||
+                moe_route_wave8("1", dl.p, dest, dw.p, T, 256, stream) != 1) return 2;
+            ck(hipStreamSynchronize(stream));
+            const auto device_ids = di.down(slots.size()+guard);
+            const auto actual = dw.down(weights.size()+guard);
+            const auto* out = use_host ? host : device_ids.data();
+            if (std::memcmp(out, ids.data(), slots.size()*4) || std::memcmp(actual.data(), w.data(), w.size()*4)) return 1;
+            for (size_t j = slots.size(); j < slots.size()+guard; ++j)
+                if (out[j] != (use_host ? -99 : 0x77777777) || actual[j] != 13.f) return 1;
+        }
         ck(hipHostFree(host));
     }
     for (int N : {1, 7, 256, 257, 32001, 65528, 65537}) {

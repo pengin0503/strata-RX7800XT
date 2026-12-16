@@ -31,6 +31,8 @@
 //   - CTA-LDS scratch strictly <= 65536 bytes (64 KiB cap)
 // ============================================================================
 
+#include "r24_gfx1101_cu_partition.hpp"
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -52,10 +54,8 @@ namespace strata::r24::gpu_mcu {
 // ----------------------------------------------------------------------------
 // Hardware & Architectural Constants (RX 7800 XT / gfx1101 / RDNA3)
 // ----------------------------------------------------------------------------
-inline constexpr uint32_t kGfx1101WaveSize        = 32u;
 inline constexpr uint32_t kControlWgpThreads      = 256u;
 inline constexpr uint32_t kControlWgpWaves        = kControlWgpThreads / kGfx1101WaveSize; // 8 waves
-inline constexpr uint32_t kMaxCtaLdsBytes         = 65536u; // 64 KiB CTA-LDS cap
 inline constexpr uint32_t kMaxProbes              = 16u;
 inline constexpr bool     kDppBoundCtrl           = true;   // Hard invariant: DPP bound_ctrl strictly true
 inline constexpr float    kDefaultNormEpsilon     = 1.0e-12f;

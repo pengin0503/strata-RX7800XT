@@ -23,7 +23,7 @@ bash tools/ROCM-ENV-DOCTOR-LINUX.sh
 | RX 7800 XTで画面出力 | 15,360 MiB |
 | [iGPUで画面出力し、RX 7800 XTをヘッドレスで使う](docs/ASUS_B650_TUF_IGPU_HEADLESS_BIOS_GUIDE.md) | 15,872 MiB |
 
-OSのスワップと、意図しないSSDへの退避は使いません。意図してSSDに置いたPLEの読み込みは別に計測します。Windows/WDDMは現行の対象外です。LinuxのCUDA・CPUフォールバックは残していますが、最適化の主対象はRX 7800 XTです。
+OSのスワップと、意図しないSSDへの退避は使いません。意図してSSDに置いたPLEの読み込みは別に計測します。Windows/WDDMは現行の対象外です。RTX 3060（sm_86）を含むLinux CUDAとCPUフォールバックは残していますが、最適化の主対象はRX 7800 XTです。
 
 **実測の目安:** Session 5の短文投機生成は、Code **194.44 tok/s**、日本語 **168.65 tok/s**（各3回の中央値、dGPU画面出力）。通常生成や長文の速度ではなく、後続の変更を含む測定でもありません。構成・比較条件は[実測台帳](docs/RX7800XT_MEASURED_LEDGER.md)に記録しています。
 

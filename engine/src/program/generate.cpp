@@ -30,6 +30,7 @@
 #include "strata/core/volta_forever.hpp"
 #include "strata/core/device_error_exit.hpp"
 #if defined(STRATA_USE_HIP) && defined(__linux__)
+#include "strata/kernels/hc_exact_q8.hpp"
 #include "strata/kernels/fused_gr.hpp"   // fused_gr_check, called early on an integrated gfx11 (kfd_quiet.hpp, LOAD)
 #endif
 #include "strata/core/page_cache_drop.hpp"
@@ -5511,6 +5512,47 @@ int main(int argc, char** argv) {
                              "hyper-connection projections (STRATA_HC_Q8)\n");
     const bool hc_q8 = hc_req8_env && !multi_gpu && !native_hc_q8;
     if (hc_q8) strata::core::WeightTable::hc_q8_names(g.n_layers, skip);
+    const bool hc_fp16_requested = env_atoi_ne0("STRATA_HC_EXACT_FP16");
+    const auto exact_env = [](const char* key) {
+        const char* value = std::getenv(key);
+        return value && std::strcmp(value, "1") == 0;
+    };
+    const bool hc_mirror_requested = exact_env("STRATA_HC_EXACT_Q8");
+    const bool hc_compact_requested = exact_env("STRATA_HC_EXACT_Q8_COMPACT");
+    const auto exact_hc_eligible = [&](bool compact) {
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+        return !o.serve && o.batch == 0 && split_devs.empty() && split_at.empty() &&
+            !multi_gpu && o.peer_device < 0 && !o.vram_elastic && native_pack && !o.keep_canonical &&
+            !o.native_dense_gguf.empty() && !o.vision && !hc_q8 && !hc_fp16_requested && !native_hc_q8 &&
+            o.mtp.empty() && o.draft.empty() && o.lookup_max_t == 0 && o.suffix_draft == 0 &&
+            !env_atoi_ne0("STRATA_HC_PERSIST") && g.n_layers == 40 && g.n_embd == 2048 && g.hc == 4 && g.hc_lr == 256 &&
+            o.gr_native_mmvf && !o.no_fused_gr && !o.gpu_stages && o.dump_layers.empty() &&
+            o.dump_halves.empty() && !o.stage_timing && (!compact ||
+                (o.mtp_max_t == 1 && o.spec >= 2 && o.lookup_chain == 0 && o.spec_oracle.empty() &&
+                 o.spec_follow.empty() && o.spec_corrupt == 0 && o.pipeline_windows <= 0 &&
+                 !std::getenv("STRATA_SPEC_T_CYCLE") && !std::getenv("STRATA_SPEC_COST"))) &&
+            strata::kernels::rdna_gr_up_exact_q8_supported(compact);
+#else
+        (void) compact;
+        return false;
+#endif
+    };
+    bool hc_compact = hc_compact_requested && !hc_mirror_requested && exact_hc_eligible(true);
+    std::set<std::string> hc_compact_names;
+    namespace exact_hc = strata::kernels::hc_exact_q8;
+    if (hc_compact) {
+        for (size_t l = 0; l < exact_hc::kLayers; ++l) {
+            const auto prefix = "blk." + std::to_string(l);
+            hc_compact_names.insert(prefix + ".hc_attn_up.weight");
+            hc_compact_names.insert(prefix + ".hc_ffn_up.weight");
+        }
+        // Never erase a canonical skip owned by a different feature on fallback.
+        hc_compact = std::none_of(hc_compact_names.begin(), hc_compact_names.end(),
+                                 [&](const auto& name) { return skip.count(name) != 0; });
+        if (hc_compact) skip.insert(hc_compact_names.begin(), hc_compact_names.end());
+    }
+    if (hc_compact_requested && !hc_compact)
+        std::fprintf(stderr, "strata HC Up compact Q8: inactive: requires native Swift gfx1101 true T1; no alternative HC or window policy\n");
     uint64_t pool_bytes = 0;
     if (!strata::core::WeightTable::pool_bytes(o.pack, pool_bytes, err, skip.empty() ? nullptr : &skip)) {
         std::fprintf(stderr, "strata generate: %s\n", err.c_str());
@@ -5564,7 +5606,6 @@ int main(int argc, char** argv) {
     };
     // The exact alias is an arena storage format, selected only when the
     // actual reader is our single-device native verifier and prefiller.
-    const bool hc_fp16_requested = env_atoi_ne0("STRATA_HC_EXACT_FP16");
     bool hc_fp16 = false;
 #if defined(STRATA_USE_HIP) && defined(__linux__)
     hc_fp16 = hc_fp16_requested && !o.serve && o.batch == 0 && split_devs.empty() &&
@@ -5577,11 +5618,48 @@ int main(int argc, char** argv) {
 #endif
     if (hc_fp16_requested && !hc_fp16)
         std::fprintf(stderr, "strata hc: exact FP16 inactive (needs native single gfx1101 generate + RDNA GR; no split, HC Q8 or serve)\n");
+    strata::core::NativeDense native_dense;
     strata::core::WeightTable wt;
-    if (!wt.load(o.pack, arena, pool_bytes, err, skip.empty() ? nullptr : &skip, hc_fp16)) {
+    struct CompactHcSetup {
+        strata::core::NativeDense& dense;
+        const std::vector<std::string>& shards;
+        bool declined = false;
+    } hc_setup{native_dense, o.native_dense_gguf};
+    const strata::core::WeightTable::BeforeUpload hc_before{&hc_setup,
+        [](void* ctx, strata::core::WeightTable& staging, std::string& why) {
+            auto& state = *static_cast<CompactHcSetup*>(ctx);
+            state.declined = !state.dense.load_exact_hc_up(state.shards, staging, why, true);
+            return !state.declined;
+        }};
+    auto load_pack = [&]() {
+        return wt.load(o.pack, arena, pool_bytes, err, skip.empty() ? nullptr : &skip, hc_fp16,
+                       hc_compact ? &hc_before : nullptr);
+    };
+    bool pack_ok = load_pack();
+    if (!pack_ok && hc_setup.declined) {
+        // Proof failed before any canonical DMA. The optional slab was not
+        // published; re-size the ordinary BF16 arena without changing assets.
+        std::fprintf(stderr, "strata HC Up compact Q8: inactive: %s; retaining BF16\n", err.c_str());
+        hc_compact = false;
+        for (const auto& name : hc_compact_names) skip.erase(name);
+        if (cudaFree(arena) != cudaSuccess) {
+            std::fprintf(stderr, "strata generate: compact weight arena release failed\n");
+            return 1;
+        }
+        arena = nullptr;
+        err.clear();
+        if (strata::core::WeightTable::pool_bytes(o.pack, pool_bytes, err, skip.empty() ? nullptr : &skip)) {
+            if (cudaMalloc(&arena, pool_bytes) == cudaSuccess) pack_ok = load_pack();
+            else err = "cannot allocate the canonical HC weight arena after optional compact rejection";
+        }
+    }
+    if (!pack_ok) {
         std::fprintf(stderr, "strata generate: %s\n", err.c_str());
         return 1;
     }
+    if (hc_compact)
+        std::fprintf(stderr, "strata HC Up compact Q8: prepared 80 matrices, omitted 335544320 canonical bytes, "
+                             "resident 178257920 bytes, prefill view 4194304 bytes\n");
     if (hc_fp16)
         std::fprintf(stderr, "strata hc: exact FP16 resident=%zu prefill_view_elements=%zu\n",
                      wt.report().hc_fp16_tensors, wt.report().hc_fp16_max_elements);
@@ -5596,23 +5674,13 @@ int main(int argc, char** argv) {
                  (unsigned long long) (pool_bytes >> 20), o.pack.c_str(), load_s(), skip.size());
     mem_mark("the pack weights");
 
-    strata::core::NativeDense native_dense;
     if (!o.native_dense_gguf.empty()) {
         if (!native_dense.load(o.native_dense_gguf, wt, err, o.native_ple_key)) {
             std::fprintf(stderr, "strata generate: native dense projections: %s\n", err.c_str());
             return 1;
         }
-        if (const char* exact = std::getenv("STRATA_HC_EXACT_Q8"); exact && std::strcmp(exact, "1") == 0) {
-            bool eligible = false;
-#if defined(STRATA_USE_HIP) && defined(__linux__)
-            eligible = !o.serve && o.batch == 0 && split_devs.empty() && split_at.empty() &&
-                !multi_gpu && o.peer_device < 0 && !o.vram_elastic && native_pack && !o.keep_canonical &&
-                !o.vision && !hc_q8 && !hc_fp16_requested && !strata::core::NativeDense::hc_q8_requested() &&
-                o.mtp.empty() && o.draft.empty() && o.lookup_max_t == 0 && o.suffix_draft == 0 &&
-                !env_atoi_ne0("STRATA_HC_PERSIST") && g.n_layers == 40 && g.n_embd == 2048 && g.hc == 4 && g.hc_lr == 256 &&
-                o.gr_native_mmvf && !o.no_fused_gr && !o.gpu_stages && o.dump_layers.empty() &&
-                o.dump_halves.empty() && !o.stage_timing && strata::kernels::rdna_gr_up_exact_q8_supported();
-#endif
+        if (hc_mirror_requested) {
+            const bool eligible = exact_hc_eligible(false);
             std::string reason;
             if (!eligible) reason = "requires native Swift gfx1101 one-shot T1 RDNA GR; no drafter, lookup, split, or alternate HC";
             if (eligible && native_dense.load_exact_hc_up(o.native_dense_gguf, wt, reason))
@@ -7382,7 +7450,7 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata generate: session_init failed\n");
             return 1;
         }
-        ss.hc_fp16_view_elements = wt.report().hc_fp16_max_elements;
+        ss.hc_fp16_view_elements = wt.report().hc_up_view_elements();
         if (!session_with_rope && ss.qsa_alloc > 0) {
             const uint64_t bytes = (uint64_t) o.max_context * (g.n_rot / 2) * 2 * sizeof(float);
             std::fprintf(stderr, "strata generate: QSA device angles, omitted %llu bytes of RoPE tables per session arena\n",

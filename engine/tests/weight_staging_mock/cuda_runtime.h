@@ -10,6 +10,7 @@ struct Copy { void* dst; const void* src; size_t bytes; };
 inline std::deque<Copy> queue;
 inline bool fail_record = false, fail_stream = false;
 inline size_t pinned = 0, copies = 0, done = 0, syncs = 0, sync_copies = 0;
+inline size_t sync_host_to_device = 0, sync_device_to_host = 0;
 inline void flush(size_t end) {
     while (done < end) {
         const Copy c = queue.front();
@@ -65,9 +66,11 @@ inline int cudaMemcpyAsync(void* dst, const void* src, size_t bytes, int, cudaSt
     return 0;
 }
 
-inline int cudaMemcpy(void* dst, const void* src, size_t bytes, int) {
+inline int cudaMemcpy(void* dst, const void* src, size_t bytes, int direction) {
     if (!staging_mock::queue.empty()) std::abort();
     std::memcpy(dst, src, bytes);
     ++staging_mock::sync_copies;
+    if (direction == cudaMemcpyHostToDevice) staging_mock::sync_host_to_device += bytes;
+    if (direction == cudaMemcpyDeviceToHost) staging_mock::sync_device_to_host += bytes;
     return cudaSuccess;
 }

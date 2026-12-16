@@ -69,7 +69,7 @@ struct Written {
 
 /// Writes `path`; `cut` bytes are dropped from the end (a truncated download).
 inline Written write(const std::filesystem::path& path, const std::vector<Kv>& kv, const std::vector<Tensor>& ts,
-                     uint64_t cut = 0) {
+                     uint64_t cut = 0, bool sparse_zero = false) {
     std::vector<uint8_t> b;
     auto put = [&](const void* p, size_t n) { b.insert(b.end(), (const uint8_t*) p, (const uint8_t*) p + n); };
     auto put32 = [&](uint32_t v) { put(&v, 4); };
@@ -116,6 +116,16 @@ inline Written write(const std::filesystem::path& path, const std::vector<Kv>& k
     }
     w.data_start = (b.size() + 31) / 32 * 32;
     b.resize((size_t) w.data_start, 0);
+    if (sparse_zero) {
+        if (cut || ts.empty()) throw std::runtime_error("fixture: sparse layout requires whole tensors");
+        w.size = w.data_start + w.offsets.back() + bytes.back();
+        std::ofstream f(path, std::ios::binary | std::ios::trunc);
+        f.write((const char*) b.data(), (std::streamsize) b.size());
+        f.seekp((std::streamoff) (w.size - 1));
+        f.put(0);
+        if (!f) throw std::runtime_error("fixture: cannot write sparse " + path.string());
+        return w;
+    }
     for (size_t i = 0; i < ts.size(); ++i) {
         b.resize((size_t) (w.data_start + w.offsets[i]), 0);
         for (uint64_t j = 0; j < bytes[i]; ++j) b.push_back(pattern(ts[i].seed, j));

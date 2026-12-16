@@ -153,6 +153,17 @@ bool Verifier::record_window(int T, cudaStream_t cs, bool& bitplane, std::string
     using namespace strata::kernels;
     const ModelGeometry& g = *g_;
     const WeightTable& wt = *wt_;
+    if (wt.report().hc_compact_up_elements) {
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+        const bool compact_supported = T == 1 && !batch_rec_ && rdna_gr_up_exact_q8_supported(true);
+#else
+        const bool compact_supported = false;
+#endif
+        if (!compact_supported) {
+            err = "verify: compact exact HC Up requires the admitted single-row RDNA reader";
+            return false;
+        }
+    }
     SessionState& ss = *ss_;
     const int64_t N = g.n_embd, HC = g.hc, K = ss.k, C = g.ssm_conv_channels, ZV = g.ssm_value_dim;
     const int64_t HV = g.ssm_v_heads, HK = g.ssm_k_heads, NH = g.n_head, HD = g.head_dim, NKV = g.n_head_kv;

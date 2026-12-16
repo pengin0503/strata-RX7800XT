@@ -1,4 +1,4 @@
-// Exact resident-FP16 HC Up versus canonical BF16 through the real RDNA
+// Exact FP16 and planar HC Up versus canonical BF16 through the real RDNA
 // verifier reader. Synthetic, gfx1101 only; exit 77 means no evidence.
 #include "strata/core/geometry.hpp"
 #include "strata/core/dispatch_stats.hpp"
@@ -62,6 +62,13 @@ int main(int argc, char** argv) {
             return 1;
         unsetenv("STRATA_DISPATCH_REPORT");
     }
+    if (exact) {
+        // A down-paired experiment may keep the previous mirror policy,
+        // but cannot enter the compact path even in a one-token window.
+        if (!rdna_gr_up_exact_q8_supported(true) || setenv("STRATA_RDNA_GR_DOWN_PAIR", "1", 1) ||
+            !rdna_gr_up_exact_q8_supported() || rdna_gr_up_exact_q8_supported(true) ||
+            setenv("STRATA_RDNA_GR_DOWN_PAIR", "0", 1)) return 1;
+    }
     const auto dispatches = [paired_up, exact](int rows) {
         const auto j = strata::dispatch::Stats::get().json();
         const auto key = exact ?
@@ -114,7 +121,7 @@ int main(int argc, char** argv) {
     if (!exact && !hc_fp16::convert_matrix(hw.data(), hw.size())) std::abort();
     Device<float> R(hr.size()), bo(hb.size()), inj(hi.size()), norm(hn.size()), scratch(D * TM),
                   lo(LR * TM), rs(HC * TM), io(HC * TM), mix(N * TM + 1);
-    Device<uint16_t> down(wd.size()), up(wu.size()), inject(wi.size()), packed(hw.size()), converted(hw.size());
+    Device<uint16_t> down(wd.size()), up(wu.size()), inject(wi.size()), packed(hw.size()), converted(hw.size() + 16);
     Device<uint8_t> quant(QB * TM), native(QB * TM);
     Device<unsigned> qcnt(N / 32);
     Device<uint8_t> view(exact ? mirror.size() : 1);
@@ -123,13 +130,18 @@ int main(int argc, char** argv) {
     down.upload(wd); up.upload(wu); inject.upload(wi); packed.upload(hw);
     hipStream_t stream{};
     ck(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking));
-    if (!exact) {
-        hc_exact_fp16_to_bf16(packed.ptr, converted.ptr, hw.size(), stream);
+    {
+        // Bracket the one-matrix stream scratch with 16-byte guards.
+        ck(hipMemsetAsync(converted.ptr, 0xa5, converted.n * sizeof(uint16_t), stream));
+        if (exact) hc_exact_q8_to_bf16(view.ptr, converted.ptr + 8, hw.size(), stream);
+        else hc_exact_fp16_to_bf16(packed.ptr, converted.ptr + 8, hw.size(), stream);
         ck(hipStreamSynchronize(stream));
         std::vector<unsigned char> reverted;
         converted.append(reverted);
-        if (std::memcmp(reverted.data(), wu.data(), wu.size() * sizeof(uint16_t))) {
-            std::fprintf(stderr, "HC FP16: the prefill view did not recover BF16 bytes\n");
+        std::vector<unsigned char> expected(reverted.size(), 0xa5);
+        std::memcpy(expected.data() + 16, wu.data(), wu.size() * sizeof(uint16_t));
+        if (reverted != expected) {
+            std::fprintf(stderr, "HC: the prefill view did not recover BF16 bytes or corrupted a guard\n");
             return 1;
         }
     }
@@ -142,7 +154,10 @@ int main(int argc, char** argv) {
             const auto slot = [=](int t) { return mode == 2 ? rows - 1 - t : t; };
             float* const mixed = mix.ptr + (mode == 3 ? 1 : 0);
             std::vector<unsigned char> oracle;
-            for (bool variant : {false,true}) {
+            // 0: canonical, 1: mirror (includes fallback cases), 2: no
+            // canonical Up address whatsoever. Compact requires exact T1.
+            const int last = exact && rows == 1 && mode != 3 ? 2 : 1;
+            for (int variant = 0; variant <= last; ++variant) {
                 const bool f16 = paired_up ? paired_f16 : variant && !paired_down && !exact;
                 const bool active = exact && variant && rows == 1 && mode != 3;
                 if (exact && setenv("STRATA_RDNA_GR_STREAM", mode == 3 ? "1" : "0", 1)) return 1;
@@ -168,6 +183,7 @@ int main(int argc, char** argv) {
                     if (exact && variant) {
                         a[t].up_exact_q8 = true;
                         a[t].q8_up = view.ptr;
+                        if (variant == 2) a[t].w_up = nullptr;
                     }
                     a[t].w_inject = use_inject ? inject.ptr : nullptr;
                     a[t].lo = lo.ptr + t * LR; a[t].rs = rs.ptr + t * HC; a[t].inject_out = io.ptr + t * HC;
@@ -225,7 +241,7 @@ int main(int argc, char** argv) {
             }
         }
     ck(hipStreamDestroy(stream));
-    std::puts(exact ? "HC Up exact Q8: T1 replay + canonical wider/stream fallback, graph and native Q8_1 PASS" :
+    std::puts(exact ? "HC Up exact Q8: compact prefill + T1 replay + canonical wider/stream fallback, graph and native Q8_1 PASS" :
               paired_up ? "HC Up pair: BF16/FP16, no-counter, unaligned, graph and native Q8_1 bytes PASS" :
               paired_down ? "HC Down pair: raw partials, state, graph and Q8_1 bytes PASS"
                           : "HC Up FP16: canonical BF16 prefill, state, graph and Q8_1 bytes PASS");

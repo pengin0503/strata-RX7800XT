@@ -1,5 +1,6 @@
 """Decision mechanics and native subprocess fixtures, not physical evidence."""
 import copy
+import itertools
 import json
 from pathlib import Path
 import unittest
@@ -106,6 +107,93 @@ class SearchPolicy(unittest.TestCase):
         self.cases['trace8']['slow_bins'] = []
         self.assertEqual(search.decide(self.cases, 2)['state'], 'retest')
 
+    def test_rejection_only_prefixes_keep_exactly_the_complete_policy_retests(self):
+        # Independent dimensions: gain, tie, noisy order, hold, repeated harm.
+        table = [timing(r) for r in ([0.94]*4, [1]*4, [1.2, 0.8]*2, [1.01]*4, [1.04]*4)]
+        metrics = ('ja', 'code', 'fresh8', 'long2', 'long8')
+        for choice in itertools.product(range(len(table)), repeat=len(metrics)):
+            fixture = dict(zip(metrics, (table[i] for i in choice)))
+            fixture['needle'] = self.controls['needle']
+            for slow in ([], [7168]):
+                fixture['trace8'] = {'slow_bins': slow}
+                previous, measured = {}, {}
+                for stage, names in enumerate(search.STAGES):
+                    previous.update((k, fixture[k]) for k in names)
+                    old = search.decide(previous, stage)
+                    if old['state'] != 'continue':
+                        break
+                for stage in range(len(search.STAGES)):
+                    new = search.run_stage(measured, stage, fixture.__getitem__)
+                    if new['state'] != 'continue':
+                        break
+                self.assertEqual(new['state'] == 'retest', old['state'] == 'retest', (choice, slow))
+                self.assertLessEqual(len(measured), len(previous))
+                if new['state'] == 'retest':
+                    self.assertEqual(set(measured), set(search.BUDGETS))
+                elif new['state'] == 'pruned':
+                    self.assertEqual(new['skipped_cases'], [k for k in search.BUDGETS if k not in measured])
+                    self.assertTrue(new['slower_medians'])
+
+    def test_one_abba_cannot_decide_and_every_retest_costs_70_launches(self):
+        # One apparently decisive block in either direction is insufficient.
+        for ratio in (0.50, 1.50):
+            with self.assertRaisesRegex(ValueError, 'two complete ABBA'):
+                search.run_stage({}, 0, lambda key: timing([ratio] * 2))
+        # The second JA block cancels the first. Independent long2 gain,
+        # Needle and all trace bins remain mandatory with either order.
+        for first, second in ((1.50, 0.50), (0.50, 1.50)):
+            fixture = {**self.cases, 'ja': timing([first, first, second, second]),
+                       'long8': timing([1]*4), 'trace8': {'slow_bins': []}}
+            launched, measured = [], {}
+            def launch(key):
+                launched.extend([key] * search.LAUNCHES)
+                return fixture[key]
+            for stage, state in enumerate(('continue', 'continue', 'retest')):
+                self.assertEqual(search.run_stage(measured, stage, launch)['state'], state)
+            self.assertEqual(launched, [k for k in search.BUDGETS for _ in range(10)])
+            self.assertEqual(len(launched), 70)
+            self.assertEqual(measured, fixture)
+
+    def test_rejection_never_runs_or_credits_skipped_cases(self):
+        # Simulate the new scheduling boundary separately from hardware gates.
+        for key, metric, ratio, count in [('ja', 'process_seconds', 1.01, 10),
+                                           ('code', 'prefill_ms', 1.04, 20),
+                                           ('fresh8', 'ttft_ms', 1.01, 40),
+                                           ('long8', 'decode_wall_us', 1.04, 60)]:
+            fixture = {**self.cases, 'long8': timing([0.94]*4)}
+            fixture[key] = dict(fixture[key])
+            fixture[key][metric] = timing([ratio]*4)['decode_wall_us']
+            launched, cases = [], {}
+            def launch(name):
+                launched.extend([name] * search.LAUNCHES)
+                return fixture[name]
+            for stage in range(len(search.STAGES)):
+                decision = search.run_stage(cases, stage, launch)
+                if decision['state'] != 'continue':
+                    break
+            self.assertEqual(len(launched), count)
+            self.assertEqual(decision['state'], 'pruned')
+            self.assertEqual(decision['stopped_after'], key)
+            self.assertEqual(decision['slower_medians'], [f'{key}.{metric}'])
+            self.assertEqual('needle' in cases, count >= 30)
+            self.assertNotIn('trace8', cases)
+
+    def test_incomplete_or_invalid_evidence_blocks_instead_of_pruning(self):
+        with self.assertRaises(ValueError):
+            search.run_stage({'ja': self.controls['ja']}, 1, self.fail)
+        with self.assertRaises(ValueError):
+            search.run_stage({}, 0, lambda key: {'passed': 2, 'total': 3}
+                             if key == 'needle' else self.controls[key])
+        for trace in ({}, {'slow_bins': None}, {'slow_bins': [8193]}, {'slow_bins': [1024, 1024]}):
+            with self.assertRaises(ValueError):
+                search.decide({**self.cases, 'long8': timing([1]*4), 'trace8': trace}, 2)
+        with self.assertRaises(ValueError):
+            search.decide({**self.cases, 'long8': timing([1]*4), 'trace8': {'slow_bins': [7168]}}, 3)
+        def invalid(name):
+            raise ValueError('invalid dispatch')
+        with self.assertRaisesRegex(ValueError, 'invalid dispatch'):
+            search.run_stage({}, 0, invalid)
+
     def test_needle_answers_must_be_exact_order_and_before_first_eos(self):
         answers = ['TQ-81736', 'OX-49215', 'SZ-63084']
         def decode(ids):
@@ -183,6 +271,20 @@ class SearchPlan(unittest.TestCase):
         self.assertFalse(plan['adoption'])
         self.assertNotIn('decisions', plan)
 
+    def test_parallel_hash_once_per_pinned_file_and_preview_requires_matching_mode(self):
+        self.cli.append('--parallel-input-hash')
+        with patch.object(search.bench, 'sha', wraps=search.bench.sha) as digest:
+            plan = self.preview()
+        for name in ('native', 'ple'):
+            self.assertEqual(sum(c.args[0] == self.paths[name] for c in digest.call_args_list), 1)
+        self.assertTrue(plan['parallel_input_hash'])
+        path = self.paths['ja'].with_name('preview.json')
+        path.write_text(json.dumps(plan))
+        with patch.object(search.stability, 'physical_device', side_effect=AssertionError):
+            self.assertEqual(search.main(self.cli[:-1] + ['--run-plan', str(path)]), 4)
+        self.assertIn('preview', self.stderr.getvalue())
+        self.assertFalse(self.paths['out'].exists())
+
     def test_reject_duplicate_prompt_and_non_95k_vocab(self):
         self.paths['code'].write_text('1 2 3')
         self.assertEqual(search.main(self.cli), 4)
@@ -222,8 +324,28 @@ class SearchPlan(unittest.TestCase):
             self.assertEqual(len(r['runs']), 8)
             with self.assertRaisesRegex(ValueError, 'T=3'):
                 run_one(out.with_name('wrong'), NATIVE_FIXTURE.replace('T=3 gfx1101', 'T=1 gfx1101'))
+            wrong = out.with_name('wrong') / arm / 'code'
+            self.assertEqual(sorted(p.stem for p in wrong.glob('*.log')), ['1-A', '1-B', 'quality-A', 'quality-B'])
+            self.assertEqual(json.loads((wrong / 'report.json').read_bytes())['status'], 'incomplete')
             with self.assertRaisesRegex(ValueError, 'GPU'):
                 run_one(out.with_name('missing'), NATIVE_FIXTURE.replace('GPU 0:', 'CPU 0:'))
+
+    def test_real_children_finish_both_abba_blocks_before_ja_prune(self):
+        arm = 'mmvf-index-kq'
+        self.paths['binary'].write_text(NATIVE_FIXTURE)
+        a = search.arguments(self.cli + ['--arm', arm])
+        plan, jobs, stamps, cache, ids = search.prepare(a)
+        runtime = {'device': {'swap': search.bench.swap()[:2]}}
+        def launch(name):
+            return search.measure(jobs[arm][name], name, plan, stamps, cache, ids, None, runtime, {}, lambda: None)
+        cases = {}
+        with patch.object(search.bench, 'swap_used_kib', return_value=0):
+            decision = search.run_stage(cases, 0, launch)
+        self.assertEqual(decision['state'], 'pruned')
+        self.assertIn('ja.decode_wall_us', decision['repeated_harm'])
+        self.assertEqual(list(cases), ['ja'])
+        self.assertEqual(len(list(a.out.rglob('*.log'))), 10)
+        self.assertFalse((a.out / arm / 'needle').exists())
 
     def test_real_preview_pins_slate_order(self):
         self.cli += ['--arm', 'fetch-rebase', '--arm', 'mtp-direct-rows']

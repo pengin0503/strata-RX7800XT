@@ -13,7 +13,7 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
     m.T = chunk > 0 ? chunk : 1;
     return strata::metal_engine::window_ensure(g, ss, ss.qsa_states[ss.qsa_primary()].max_cells, err);
 #endif
-    if (wt.report().hc_fp16_max_elements != ss.hc_fp16_view_elements) {
+    if (wt.report().hc_up_view_elements() != ss.hc_fp16_view_elements) {
         err = "prefill: exact HC FP16 scratch does not match the loaded weights"; return false;
     }
     m.wt = &wt; m.g = &g; m.ss = &ss; m.src = src; m.cache = cache; m.host_res = host_res;

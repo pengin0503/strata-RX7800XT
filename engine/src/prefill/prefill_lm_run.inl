@@ -352,9 +352,9 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                                           *wu = need(v, su.c_str(), err), *wi = need(v, si.c_str(), err);
                     if (!wn || !wd || !wu || !wi) return false;
                     core::WeightRef wd_q8, wu_q8;
+                    pt.mark(kPfHc, cs);
                     if (!hc_acquire_views(wd, wu, wd_q8, wu_q8,
                                            m.hc_fp16_up, m.ss->hc_fp16_view_elements, cs, err)) return false;
-                    pt.mark(kPfHc, cs);
                     if (lm_gr_unfused) gr_norm(m.R, (const float*) wn->data, EPS, m.xn, m.xn16, T, cs, m.xn16_lo);
                     else if (!normed) gr_norm_rs(m.R, (const float*) wn->data, EPS, m.grs, m.xn16, T, cs, m.xn16_lo);
                     normed = false;

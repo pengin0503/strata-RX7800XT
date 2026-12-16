@@ -298,6 +298,37 @@ class SwiftBench(SwiftFiles):
             self.assertNotIn("--mtp", cmd)
             self.assertEqual(cmd[cmd.index("--mtp-max-t") + 1], "1")
 
+    def test_compact_hc_rejects_mirror_fallback_or_wrong_residency(self):
+        arm = "hc-up-compact-q8"
+        prepared = ("strata HC Up compact Q8: prepared 80 matrices, omitted 335544320 canonical bytes, "
+                    "resident 178257920 bytes, prefill view 4194304 bytes")
+        marker = "strata HC Up exact Q8: gfx1101 2048x256 T=1"
+        restore = "strata HC Up compact Q8: prefill BF16 restore"
+        valid = "\n".join((prepared, restore, marker))
+        self.assertTrue(bench.measured_candidate_dispatch(arm, "B", valid, 95324))
+        self.assertTrue(bench.measured_candidate_dispatch(arm, "B", "\n".join((prepared, marker, restore)), 95324))
+        for diag in ("", marker, prepared, prepared + "\n" + marker, valid + "\n" + marker,
+                     valid.replace("335544320","335544319"),
+                     valid.replace("4194304","0"),
+                     valid.replace(prepared, "strata HC Up exact Q8: prepared 80 matrices, +178257920 bytes residency"),
+                     valid + "\nstrata HC Up compact Q8: inactive: mismatched"):
+            with self.assertRaises(ValueError):
+                bench.measured_candidate_dispatch(arm, "B", diag, 95324)
+        with self.assertRaises(ValueError):
+            bench.measured_candidate_dispatch(arm, "A", valid, 95324)
+        opts, _ = self.setup_inplace(95324)
+        self.assertNotEqual(self.run_bench(*opts, "--dry-run", "--arm", arm), 0)
+        self.assertIn("--expert-cache-slots", self.stderr.getvalue())
+        self.assertEqual(self.run_bench(*opts, "--dry-run", "--arm", arm,
+                                        "--expert-cache-slots", "4000"), 0, self.stderr.getvalue())
+        plan = json.loads(self.stdout.getvalue())
+        self.assertEqual(plan["commands"]["A"], plan["commands"]["B"])
+        self.assertEqual(plan["env"]["B"], plan["env"]["A"] | {"STRATA_HC_EXACT_Q8_COMPACT": "1"})
+        self.assertEqual(plan["env"]["A"]["STRATA_HC_EXACT_Q8"], "0")
+        for cmd in plan["commands"].values():
+            self.assertNotIn("--mtp", cmd)
+            self.assertEqual(cmd[cmd.index("--mtp-max-t") + 1], "1")
+
     def test_exact_hc_up_requires_residency_dispatch_and_fixed_experts(self):
         arm = "hc-up-exact-q8"
         marker = "strata HC Up exact Q8: gfx1101 2048x256 T=1"
@@ -1435,7 +1466,7 @@ print(f"strata PLE image: offset=0 tokens=4096 native=1 f16=0 low=0 expanded={3*
             if arm in bench.STREAMED_KV_ARMS:
                 self.paths["tokens"].write_text("2 " * 16386)
                 opts.extend(["--kv-resident", "8192"])
-            if arm in ("kv-paged-prefill", "kv-page-candidates", "hc-up-exact-q8"):
+            if arm in ("kv-paged-prefill", "kv-page-candidates", "hc-up-exact-q8", "hc-up-compact-q8"):
                 opts.extend(["--expert-cache-slots", "4000"])
             if arm == "qsa-score-slab":
                 opts.extend(["--expert-cache-slots", "4000", "--max-context", "131072"])

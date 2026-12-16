@@ -868,11 +868,31 @@ bool rdna_gr_is_gfx1101(int dev) {
     return result == 2;
 }
 
+// Sample the same flags for admission and dispatch. In particular never
+// re-select an alternate Up after launching Down without a canonical view.
+template <int T>
+hc_up_exact_q8::Reader gr_reader() {
+    constexpr bool swift = N == 2048 && HC == 4 && LR == 256;
+    return {rdna_gr_env_bool("STRATA_RDNA_GR_STREAM", false),
+            rdna_gr_env_bool("STRATA_RDNA_GR_FINE_UP", false),
+            swift && T <= 3 && rdna_gr_env_bool("STRATA_RDNA_GR_UP_PAIR", false),
+            swift && T == 1 && rdna_gr_env_bool("STRATA_RDNA_GR_DOWN_PAIR", false)};
+}
+
 template <int T>
 void launch_gr(const RdnaGr& m, cudaStream_t st, unsigned long long* sb, int si, int dev,
                const uint8_t* exact_up = nullptr) {
+    const bool scaled = m.a[0].s_down != nullptr && m.a[0].s_up != nullptr;
+    const auto reader = scaled ? hc_up_exact_q8::Reader{} : gr_reader<T>();
+    const bool compact = !m.a[0].w_up;
+    const bool use_exact = T == 1 && exact_up && !scaled &&
+        reader.accepts(rdna_gr_is_gfx1101(dev), N, HC, LR, compact);
+    if (compact && !use_exact) {
+        std::fprintf(stderr, "rdna_gr: compact HC Up has no fallback for this reader\n");
+        std::exit(1);
+    }
     if (sb) gpu_stamp(sb, si, st);
-    if (m.a[0].s_down != nullptr && m.a[0].s_up != nullptr) {
+    if (scaled) {
         constexpr int kFusedBlocks = (LR / (2 * WV) + 1) * 2 * HC;  // 168 blocks
         if (rdna_gr_env_bool("STRATA_GR_FUSED", false) && m.bar != nullptr && sb == nullptr && dev >= 0 && dev < 64) {
             int8_t can_fuse = g_gr_can_fuse[dev].load(std::memory_order_relaxed);
@@ -899,13 +919,13 @@ void launch_gr(const RdnaGr& m, cudaStream_t st, unsigned long long* sb, int si,
         rdna_gr_up<T, true><<<UB, TH, 0, st>>>(m);
         return;
     }
-    const bool stream_opt = rdna_gr_env_bool("STRATA_RDNA_GR_STREAM", false);
-    const bool fine_up = rdna_gr_env_bool("STRATA_RDNA_GR_FINE_UP", false);
+    const bool stream_opt = reader.stream;
+    const bool fine_up = reader.fine;
     const int rw = gr_down_rw_requested();
     const int rows = m.a[0].w_inject ? PR : LR;
     bool paired = false;
     if constexpr (T == 1 && N == 2048 && LR == 256 && HC == 4) {
-        const bool requested = rdna_gr_env_bool("STRATA_RDNA_GR_DOWN_PAIR", false);
+        const bool requested = reader.down_pair;
         if (hc_down_pair::can_pair(requested, requested && rdna_gr_is_gfx1101(dev), T, N, HC, LR, rw)) {
             const auto grid = dim3(hc_down_pair::group_count(rows, 2, hc_down_pair::wave_count(true)), 2 * HC);
             if (stream_opt)
@@ -933,7 +953,7 @@ void launch_gr(const RdnaGr& m, cudaStream_t st, unsigned long long* sb, int si,
     if (sb) gpu_stamp(sb, si + 1, st);
     bool paired_up = false;
     if constexpr (T <= 3 && N == 2048 && LR == 256 && HC == 4) {
-        const bool requested = rdna_gr_env_bool("STRATA_RDNA_GR_UP_PAIR", false);
+        const bool requested = reader.up_pair;
         paired_up = hc_up_pair::eligible(requested, requested && rdna_gr_is_gfx1101(dev), T, N, HC, LR, stream_opt, fine_up);
     }
     const auto up = [&](auto fmt) {
@@ -956,18 +976,16 @@ void launch_gr(const RdnaGr& m, cudaStream_t st, unsigned long long* sb, int si,
             rdna_gr_up<T, false, F16><<<UB, TH, 0, st>>>(m);
         }
     };
-    bool used_exact = false;
     if constexpr (T == 1 && N == 2048 && LR == 256 && HC == 4) {
-        if (exact_up && hc_up_exact_q8::eligible(rdna_gr_is_gfx1101(dev), N, HC, LR, stream_opt, fine_up, paired_up)) {
+        if (use_exact) {
             rdna_gr_up_exact_q8<T><<<UB, TH, 0, st>>>(m, exact_up);
             strata::dispatch::kernel(strata::dispatch::kHc, 46, 1, LR, D, T);
             static std::atomic_flag noted = ATOMIC_FLAG_INIT;
             if (!noted.test_and_set(std::memory_order_relaxed))
                 std::fprintf(stderr, "strata HC Up exact Q8: gfx1101 2048x256 T=1\n");
-            used_exact = true;
         }
     }
-    if (!used_exact) {
+    if (!use_exact) {
         if (m.a[0].up_fp16) up(std::true_type{});
         else up(std::false_type{});
     }
@@ -994,11 +1012,8 @@ bool rdna_gr_up_fp16_supported() {
     return rdna_gr_is_gfx1101(dev);
 }
 
-bool rdna_gr_up_exact_q8_supported() {
-    return hc_up_exact_q8::eligible(rdna_gr_up_fp16_supported(), N, HC, LR,
-                                   rdna_gr_env_bool("STRATA_RDNA_GR_STREAM", false),
-                                   rdna_gr_env_bool("STRATA_RDNA_GR_FINE_UP", false),
-                                   rdna_gr_env_bool("STRATA_RDNA_GR_UP_PAIR", false));
+bool rdna_gr_up_exact_q8_supported(bool compact) {
+    return gr_reader<1>().accepts(rdna_gr_up_fp16_supported(), N, HC, LR, compact);
 }
 
 void rdna_gr_init() {
@@ -1051,7 +1066,7 @@ void rdna_gr_read_multi(const FusedGrArgs* a, int n_tok, float* scratch, void* s
 
 bool rdna_gr_enabled() { return false; }
 bool rdna_gr_up_fp16_supported() { return false; }
-bool rdna_gr_up_exact_q8_supported() { return false; }
+bool rdna_gr_up_exact_q8_supported(bool) { return false; }
 void rdna_gr_read_multi(const FusedGrArgs*, int, float*, void*, unsigned long long*, int, const uint8_t*) {}
 void rdna_gr_init() {}
 

@@ -14,13 +14,25 @@ inline const uint8_t* peel(FusedGrArgs& a, int rows) {
     const auto* p = a.q8_up;
     a.up_exact_q8 = false;
     a.q8_up = nullptr;
+    // A compact read has no canonical Up address to fall back to. It
+    // must still have the aligned BF16 Down reader required by RDNA.
+    const bool valid_down = a.w_down && !(reinterpret_cast<uintptr_t>(a.w_down) & 15u);
     return rows == 1 && p && !(reinterpret_cast<uintptr_t>(p) & 15u) &&
-           a.w_up && !a.up_fp16 && !a.q8_down && !a.q8_inject && !a.s_down && !a.s_up ? p : nullptr;
+           (a.w_up || valid_down) && !a.up_fp16 && !a.q8_down && !a.q8_inject && !a.s_down && !a.s_up ? p : nullptr;
 }
 
 inline constexpr bool eligible(bool gfx1101, int n, int hc, int lr, bool stream, bool fine, bool pair) {
     return gfx1101 && n == 2048 && hc == 4 && lr == 256 && !stream && !fine && !pair;
 }
+
+// The compact reader deliberately admits only the baseline Down. A mirror
+// can keep its independent Down-pair experiment, or use canonical fallback.
+struct Reader {
+    bool stream = false, fine = false, up_pair = false, down_pair = false;
+    constexpr bool accepts(bool gfx1101, int n, int hc, int lr, bool compact) const {
+        return eligible(gfx1101, n, hc, lr, stream, fine, up_pair || (compact && down_pair));
+    }
+};
 
 // Every admitted finite half scale times a signed byte is exact in FP32
 // (at most 18 significant bits). Round at the same boundary as iq_pack.
@@ -39,6 +51,16 @@ uint32_t operand_bits(float scale, uint32_t word, int byte) {
     std::memcpy(&u, &product, sizeof(u));
 #endif
     return (u + 0x7fffu + ((u >> 16) & 1u)) & 0xffff0000u;
+}
+
+// Two contiguous little-endian BF16 outputs; first is 0 or 2.
+#if defined(__HIPCC__)
+__host__ __device__ __forceinline__
+#else
+inline
+#endif
+uint32_t bf16_pair(float scale, uint32_t word, int first) {
+    return (operand_bits(scale, word, first) >> 16) | operand_bits(scale, word, first + 1);
 }
 
 }  // namespace strata::kernels::hc_up_exact_q8

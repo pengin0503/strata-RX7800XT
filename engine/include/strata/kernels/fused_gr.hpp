@@ -31,8 +31,9 @@ struct FusedGrArgs {
     // In the alignment padding after apply. Only the RDNA Up reader
     // accepts this storage tag, shared by all rows of a verify window.
     bool up_fp16 = false;
-    // With this tag q8_up borrows the verified planar code/half-scale
-    // mirror of w_up. q8_down must be null; w_up stays canonical BF16.
+    // With this tag q8_up borrows a verified planar code/half-scale
+    // image. q8_down must be null; w_up is canonical BF16 for a mirror
+    // or null for compact storage (strict Swift RDNA T1, no fallback).
     bool up_exact_q8 = false;
     const float* bo_prev = nullptr;    ///< that half's block output, n_embd
     const float* inj_prev = nullptr;   ///< that half's injection, hc
@@ -66,13 +67,16 @@ bool fused_gr_supported(int64_t n_embd, int64_t hc, int64_t hc_lr);
 bool rdna_gr_enabled();
 /// Current device can consume an exact-FP16 Up alias in its RDNA GR reader.
 bool rdna_gr_up_fp16_supported();
-/// Current reader, geometry and flags admit a planar exact Up mirror.
-bool rdna_gr_up_exact_q8_supported();
+/// Current reader, geometry and flags admit the planar exact Up layout.
+bool rdna_gr_up_exact_q8_supported(bool compact = false);
 /// STRATA_HC_Q8: n int8 codes with one fp32 scale per 32 -> bf16 (the prompt path's GEMMs take bf16).
 void hc_q8_to_bf16(const void* codes, const float* scales, uint16_t* out, long long n, void* stream);
 void fused_gr_read(const FusedGrArgs& a, void* stream);
 /// Materialize an exact-HC FP16 matrix into caller-owned BF16 scratch.
 void hc_exact_fp16_to_bf16(const uint16_t* src, uint16_t* dst, size_t elements, void* stream);
+/// Restore one validated planar Swift Up into a disjoint, 16-byte-aligned
+/// 8192 x 256 BF16 stream scratch for the duration of its prefill consumer.
+void hc_exact_q8_to_bf16(const uint8_t* planar, uint16_t* out, size_t count, void* stream);
 /// STRATA_HC_Q8 on a bf16 pack: `out` (n_blocks * 34 bytes) = the Q8_0 blocks (fp16 d = amax / 127, round(x / d), ggml's
 /// reference rounding) of `n_blocks * 32` bf16 values on the device.
 /// The inverse for a path with no Q8 kernel: bf16 (round to nearest even) of d * q for `n_blocks` Q8_0 blocks.

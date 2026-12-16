@@ -57,6 +57,11 @@ PRESENCE_ONLY_FLAGS = frozenset({
 # FUSED_SWIGLU_Q81 are default-on ablations. KQ_ALL tests getenv != nullptr.
 DRAFT_PREFILL_ARMS = {"pf-draft-rows", "pf-draft-hc-view"}
 MMVF_TILE2_CONTROLS = {"MMVF_WAVE": "0", "MMVF_ROWS": "0", "MMVF_CHECK": "0"}
+HC_EXACT_CONTROLS = {
+    "GR_RDNA": "1", "RDNA_GR_STREAM": "0", "RDNA_GR_FINE_UP": "0", "RDNA_GR_UP_PAIR": "0",
+    "HC_Q8": "0", "HC_REQ8": "0", "HC_EXACT_FP16": "0", "HC_PERSIST": "0", "QFUSE_HC": "0",
+}
+HC_EXACT_ARMS = {"hc-up-exact-q8", "hc-up-compact-q8"}
 ARMS = {
     **{arm: (None, None, None, {}) for arm in SPEC_ARMS},
     "commit-split": ("GDN_COMMIT_SPLIT", "0", "1", {"GDN_SPLIT": "0", "COMMIT_BATCH": "0"}),
@@ -138,10 +143,9 @@ ARMS = {
         "GR_RDNA": "1", "RDNA_GR_STREAM": "0", "RDNA_GR_FINE_UP": "0",
         "HC_Q8": "0", "HC_REQ8": "0", "HC_PERSIST": "0", "QFUSE_HC": "0",
     }),
-    "hc-up-exact-q8": ("HC_EXACT_Q8", "0", "1", {
-        "GR_RDNA": "1", "RDNA_GR_STREAM": "0", "RDNA_GR_FINE_UP": "0", "RDNA_GR_UP_PAIR": "0",
-        "HC_Q8": "0", "HC_REQ8": "0", "HC_EXACT_FP16": "0", "HC_PERSIST": "0", "QFUSE_HC": "0",
-    }),
+    "hc-up-exact-q8": ("HC_EXACT_Q8", "0", "1", HC_EXACT_CONTROLS),
+    "hc-up-compact-q8": ("HC_EXACT_Q8_COMPACT", "0", "1",
+                          {**HC_EXACT_CONTROLS, "HC_EXACT_Q8": "0", "RDNA_GR_DOWN_PAIR": "0"}),
     "mtp-direct-rows": ("MTP_DIRECT_ROWS", "0", "1", {"MTP_CATCHUP_ALL": "0"}),
     "mtp-round-chain": ("MTP_ROUND_CHAIN", "0", "1",
                         {"MTP_DIRECT_ROWS": "1", "MTP_CATCHUP_ALL": "0", "MTP_HIP_GRAPH": "1"}),
@@ -181,7 +185,7 @@ QSA_SELECTORS = {
 PARTIAL_DEVICE_HITS_ARMS = {"topk-mid", "topk-mass", "resident-router", "mall-cold"}
 PAGED_KV_ARMS = {"kv-paged-prefill", "kv-page-candidates"}
 STREAMED_KV_ARMS = {"kv-hot", "kv-cold-q4"} | PAGED_KV_ARMS
-PLAIN_ONLY_ARMS = {"dense-t1-pair", "hc-up-pair", "hc-up-exact-q8", "mmvf-tile2-plain", "q6-head-reduce"}
+PLAIN_ONLY_ARMS = {"dense-t1-pair", "hc-up-pair", "mmvf-tile2-plain", "q6-head-reduce"} | HC_EXACT_ARMS
 ISOLATED_MTP_ARMS = {"mtp-q4-ordered", "mtp-direct-rows", "mtp-round-chain"}
 PREFILL_LAYOUT_ARMS = {"qsa-score-slab"} | PAGED_KV_ARMS
 COMPUTE_WRAPPER = Path(__file__).with_name("RUN-WITH-GFX1101-COMPUTE-PROFILE.sh")
@@ -270,12 +274,20 @@ def measured_candidate_dispatch(arm, side, diagnostic, draft):
         require(lines == ([prefix + " gfx1101 2048x248320 T=1 rows=32"] if side == "B" else []),
                 "unexpected or missing Q6 head reduction")
         return bool(lines)
-    if arm == "hc-up-exact-q8":
-        prefix = "strata HC Up exact Q8:"
-        expected = [prefix + " prepared 80 matrices, +178257920 bytes residency",
-                    prefix + " gfx1101 2048x256 T=1"] if side == "B" else []
-        lines = [line for line in diagnostic.splitlines() if line.startswith(prefix)]
-        require(lines == expected, "unexpected or missing exact HC Up residency or dispatch")
+    if arm in HC_EXACT_ARMS:
+        exact, compact = "strata HC Up exact Q8:", "strata HC Up compact Q8:"
+        if arm == "hc-up-compact-q8":
+            expected = [compact + " prepared 80 matrices, omitted 335544320 canonical bytes, "
+                        "resident 178257920 bytes, prefill view 4194304 bytes",
+                        compact + " prefill BF16 restore"]
+        else:
+            expected = [exact + " prepared 80 matrices, +178257920 bytes residency"]
+        expected.append(exact + " gfx1101 2048x256 T=1")
+        lines = [line for line in diagnostic.splitlines() if line.startswith((exact, compact))]
+        # Graph capture may select a decode kernel before prefill has run.
+        # Both execution paths are independently witnessed; preparation is first.
+        good = not lines if side == "A" else (lines[:1] == expected[:1] and sorted(lines[1:]) == sorted(expected[1:]))
+        require(good, "unexpected or missing exact HC Up residency, prefill or decode dispatch")
         return bool(lines)
     if arm == "dense-t1-pair":
         marker = "strata dense T1: fused 2048x(8192+4096) gfx1101"
@@ -1014,7 +1026,7 @@ def validate(a, *, hash_cache=None, prompt_cache=None, header_cache=None):
     slots = getattr(a, "expert_cache_slots", None)
     if a.arm in PREFILL_LAYOUT_ARMS:
         require(slots is not None, "matched prefill arena comparison requires --expert-cache-slots")
-    if a.arm == "hc-up-exact-q8":
+    if a.arm in HC_EXACT_ARMS:
         require(slots is not None, "exact HC Up trial requires matched --expert-cache-slots")
     if a.arm == "qsa-score-slab":
         require(a.max_context >= 131072, "compact QSA score comparison needs at least 128K context capacity")

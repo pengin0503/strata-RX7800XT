@@ -101,6 +101,28 @@ static void check_exact_up() {
         check(ex::peel(a, n) == (n == 1 ? planar : nullptr), "T=1 only");
         check(!a.q8_up && !a.up_exact_q8 && a.w_up == &canonical, "canonical fallback");
     }
+    auto compact = exact;
+    compact.w_up = nullptr;
+    alignas(16) uint16_t down[16]{};
+    compact.w_down = down;
+    for (int n = 1; n <= 16; ++n) {
+        auto a = compact;
+        check(ex::peel(a, n) == (n == 1 ? planar : nullptr), "compact T=1 only");
+        check(!a.q8_up && !a.up_exact_q8 && !a.w_up, "compact cannot masquerade as canonical or legacy Q8");
+    }
+    for (int mode = 0; mode < 9; ++mode) {
+        auto a = compact;
+        if (mode == 0) a.w_down = nullptr;
+        if (mode == 1) a.w_down = down + 1;
+        if (mode == 2) a.q8_up = planar + 1;
+        if (mode == 3) a.q8_up = nullptr;
+        if (mode == 4) a.up_fp16 = true;
+        if (mode == 5) a.q8_down = planar;
+        if (mode == 6) a.q8_inject = planar;
+        if (mode == 7) a.s_down = &a.eps;
+        if (mode == 8) a.s_up = &a.eps;
+        check(!ex::peel(a, 1) && !a.q8_up && !a.up_exact_q8, "reject invalid compact packet");
+    }
     plain.q8_up = planar;
     check(!ex::peel(plain, 1) && plain.q8_up == planar, "leave old Q8 route alone");
     for (int mode = 0; mode < 5; ++mode) {
@@ -112,8 +134,11 @@ static void check_exact_up() {
         if (mode == 4) a.s_up = &a.eps;
         check(!ex::peel(a, 1) && !a.q8_up && !a.up_exact_q8, "strip ineligible exact view");
     }
-    for (int f = 0; f < 16; ++f)
-        check(ex::eligible(f & 1, 2048, 4, 256, f & 2, f & 4, f & 8) == (f == 1), "architecture and flags");
+    for (int f = 0; f < 32; ++f) {
+        const ex::Reader policy{bool(f & 2), bool(f & 4), bool(f & 8), bool(f & 16)};
+        check(policy.accepts(f & 1, 2048, 4, 256, false) == ((f & 15) == 1), "mirror architecture and flags");
+        check(policy.accepts(f & 1, 2048, 4, 256, true) == (f == 1), "compact architecture and flags");
+    }
     check(!ex::eligible(true, 2560, 4, 320, false, false, false), "non-Swift fallback");
 
 }

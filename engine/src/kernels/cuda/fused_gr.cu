@@ -12,6 +12,7 @@
 #include "strata/core/bw_dense_defaults.hpp"
 #include "strata/kernels/fused_gr.hpp"
 #include "strata/kernels/hc_up_exact_q8.hpp"
+#include "strata/kernels/hc_exact_q8.hpp"
 #include "strata/kernels/bf16_bits.hpp"
 #include "strata/kernels/f16_bits.hpp"
 #include "strata/kernels/verify_kernels.hpp"
@@ -235,16 +236,17 @@ static bool fused_gr_read_multi_slice(const FusedGrArgs* a, int n_tok, float* xn
     for (int t = 0; t < n_tok; ++t) {
         m.a[t] = a[t];
         const FusedGrArgs& x = a[t];
-        if (!x.R || !x.w_norm || !((x.w_down && x.w_up) || (x.q8_down && x.q8_up)) || !x.lo || !x.rs || !x.mixed || (x.w_inject && !x.inject_out) ||
+        if (x.up_exact_q8) exact_up = hc_up_exact_q8::peel(m.a[t], window_rows);
+        const bool projections = x.up_exact_q8 ? x.w_down && !x.q8_down && (x.w_up || exact_up)
+                                               : (x.w_down && x.w_up) || (x.q8_down && x.q8_up);
+        if (!x.R || !x.w_norm || !projections || !x.lo || !x.rs || !x.mixed || (x.w_inject && !x.inject_out) ||
             (x.apply && (!x.bo_prev || !x.inj_prev || !x.R_out)) || x.w_down != a[0].w_down || x.w_up != a[0].w_up ||
             x.w_inject != a[0].w_inject || x.w_norm != a[0].w_norm || x.q8_down != a[0].q8_down ||
             x.q8_up != a[0].q8_up || x.q8_inject != a[0].q8_inject ||
-            x.up_fp16 != a[0].up_fp16 || x.up_exact_q8 != a[0].up_exact_q8 ||
-            (x.up_exact_q8 && (x.q8_down || !x.w_down || !x.w_up))) {
+            x.up_fp16 != a[0].up_fp16 || x.up_exact_q8 != a[0].up_exact_q8) {
             std::fprintf(stderr, "fused_gr_read_multi: invalid arguments for token %d\n", t);
             std::exit(1);
         }
-        if (x.up_exact_q8) exact_up = hc_up_exact_q8::peel(m.a[t], window_rows);
     }
     if (a[0].up_fp16 && (!rdna_gr_up_fp16_supported() ||
         a[0].s_down || a[0].s_up || a[0].q8_down || m.a[0].q8_up ||
@@ -276,6 +278,10 @@ static bool fused_gr_read_multi_slice(const FusedGrArgs* a, int n_tok, float* xn
         rdna_gr_read_multi(m.a, n_tok, xn_scratch, stream, stamp_buf, stamp_i0, exact_up);
         check_fgr_launch("fused_gr_read_multi rdna");
         return q8;
+    }
+    if (!m.a[0].w_up) {
+        std::fprintf(stderr, "fused_gr_read_multi: compact HC Up requires the RDNA reader\n");
+        std::exit(1);
     }
     // the two-kernel read above (another summation order): STRATA_GR_V3=0 / 1, unset = gr_v3_default_on (a 12.0 card with > 13 GiB)
     const int v3_env = fgr_env_bool_tri("STRATA_GR_V3");
@@ -458,6 +464,13 @@ bool fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, voi
         std::fprintf(stderr, "fused_gr_read_multi: invalid arguments (%d tokens)\n", n_tok);
         std::exit(1);
     }
+    // Reject even a malformed later slice before any earlier slice launches.
+    for (int t = 0; t < n_tok; ++t) {
+        if (a[t].up_exact_q8 && !a[t].w_up) {
+            std::fprintf(stderr, "fused_gr_read_multi: compact HC Up requires one token\n");
+            std::exit(1);
+        }
+    }
     bool q8 = false;
     for (int c0 = 0; c0 < n_tok; c0 += kFusedGrMaxT) {
         const int ct = n_tok - c0 < kFusedGrMaxT ? n_tok - c0 : kFusedGrMaxT;
@@ -523,6 +536,43 @@ void hc_exact_fp16_to_bf16(const uint16_t* src, uint16_t* dst, size_t n, void* s
     if (!n) return;
     hc_exact_fp16_to_bf16_kernel<<<unsigned((n - 1) / 256 + 1), 256, 0, (cudaStream_t) stream>>>(src, dst, n);
     check_fgr_launch("hc_exact_fp16_to_bf16");
+}
+
+#if defined(__HIPCC__)
+// One 64-bit code read and one 128-bit store per lane. Four neighbouring
+// lanes share a half scale. The decoded BF16 image is never read by T1.
+__global__ void hc_exact_q8_to_bf16_kernel(const uint2* __restrict__ codes,
+                                           const uint16_t* __restrict__ scales,
+                                           uint4* __restrict__ out) {
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint2 q = codes[i];
+    const float d = __half2float(__ushort_as_half(scales[i / 4]));
+    using hc_up_exact_q8::bf16_pair;
+    out[i] = make_uint4(bf16_pair(d, q.x, 0), bf16_pair(d, q.x, 2),
+                        bf16_pair(d, q.y, 0), bf16_pair(d, q.y, 2));
+}
+#endif
+
+void hc_exact_q8_to_bf16(const uint8_t* planar, uint16_t* out, size_t count, void* stream) {
+#if defined(__HIPCC__)
+    namespace h = hc_exact_q8;
+    static_assert(h::kElements % (8 * 256) == 0 && h::kBlockCodes == 32);
+    const auto src = reinterpret_cast<uintptr_t>(planar), dst = reinterpret_cast<uintptr_t>(out);
+    const bool overlap = src <= dst ? dst - src < h::kMatrixBytes : src - dst < 2 * h::kElements;
+    if (!planar || !out || count != h::kElements || ((src | dst) & 15u) || overlap) {
+        std::fprintf(stderr, "hc_exact_q8_to_bf16: invalid Swift matrix or view\n");
+        std::exit(1);
+    }
+    hc_exact_q8_to_bf16_kernel<<<h::kElements / (8 * 256), 256, 0, (cudaStream_t) stream>>>(
+        reinterpret_cast<const uint2*>(planar), reinterpret_cast<const uint16_t*>(planar + h::kElements),
+        reinterpret_cast<uint4*>(out));
+    check_fgr_launch("hc_exact_q8_to_bf16");
+    strata::dispatch::kernel(strata::dispatch::kHc, 47, 1, h::kInput, h::kOutput, 1);
+#else
+    (void) planar; (void) out; (void) count; (void) stream;
+    std::fprintf(stderr, "hc_exact_q8_to_bf16: requires HIP\n");
+    std::exit(1);
+#endif
 }
 
 bool fused_gr_supported(int64_t n_embd, int64_t hc, int64_t hc_lr) {

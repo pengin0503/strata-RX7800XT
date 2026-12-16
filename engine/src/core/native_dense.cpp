@@ -422,7 +422,9 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
         std::vector<uint16_t> bf16_host;
         std::set<const WeightRef*> seen;
         int max_in = 0;
-        uint64_t total = 0, hc_q8_bytes = 0, allocated = 0, hc_q8_skipped_bytes = 0, hc_q8_skipped = 0;
+        // A compact slab admitted during WeightTable's pre-upload step is
+        // already resident, so account for it before projecting any budgets.
+        uint64_t total = bytes_, hc_q8_bytes = 0, allocated = allocated_, hc_q8_skipped_bytes = 0, hc_q8_skipped = 0;
         const bool dense_27b_guard = qwen4_27b_dense_vram_guard_enabled();
         Qwen427BDenseConfig dense_guard_cfg{};
         dense_guard_cfg.enabled = dense_27b_guard;
@@ -443,7 +445,7 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
             }
             return true;
         };
-        std::vector<uint64_t> per_layer;
+        auto per_layer = layer_bytes_;
         per_layer.reserve(64);
         uint64_t split_count = 0, split_tensors = 0;
         std::set<uint64_t> split_numbers;
@@ -821,11 +823,12 @@ bool NativeDense::gguf_carries_q8_hc(const std::vector<std::string>& shards) {
     return false;
 }
 
-bool NativeDense::load_exact_hc_up(const std::vector<std::string>& shards, WeightTable& table, std::string& reason) {
+bool NativeDense::load_exact_hc_up(const std::vector<std::string>& shards, WeightTable& table, std::string& reason,
+                                      bool compact) {
     namespace h = strata::kernels::hc_exact_q8;
     reason.clear();
-    if (!scratch_ || exact_hc_up_slab_ || shards.empty()) {
-        reason = "native weights must be ready and this image not yet published";
+    if ((compact ? scratch_ != nullptr : scratch_ == nullptr) || exact_hc_up_slab_ || shards.empty()) {
+        reason = "exact HC Up called outside its load phase or already published";
         return false;
     }
     struct Source {
@@ -855,7 +858,11 @@ bool NativeDense::load_exact_hc_up(const std::vector<std::string>& shards, Weigh
                     return false;
                 }
                 auto& w = found->second;
-                if (w.kind != WeightKind::Bf16InF32 || !w.resident || !w.data || w.hc_fp16 || w.q8_scale ||
+                const bool expected_storage = compact
+                    ? !w.resident && !w.data && w.source_bf16_raw16 && w.src_bytes == h::kElements * sizeof(uint16_t)
+                    : w.resident && w.data;
+                if (w.kind != WeightKind::Bf16InF32 || !expected_storage || w.quantized() ||
+                    w.codes_bytes || w.scales_bytes || w.offset_bytes || w.hc_fp16 || w.q8_scale ||
                     w.hc_q8 || w.hc_up_exact_q8 || w.ne0 != h::kInput || w.ne1 != h::kOutput ||
                     w.elements != h::kElements || w.bytes != h::kElements * sizeof(uint16_t)) {
                     reason = "incompatible canonical BF16 matrix: " + tensor.name;
@@ -869,10 +876,10 @@ bool NativeDense::load_exact_hc_up(const std::vector<std::string>& shards, Weigh
             reason = "an HC Up matrix of the 40-layer roster is absent";
             return false;
         }
-        // This initial decode-only trial deliberately keeps every canonical
-        // fallback. A single slab bounds its residency and allocation count.
-        // Copy each canonical matrix back once rather than trusting a reopened
-        // pack file that may not be the one from which the GPU was populated.
+        // The mirror proves against live BF16. Compact mode has not
+        // uploaded any Up matrix, so use the validated raw16 span from the
+        // same pack index as the ordinary loader and never transfer BF16.
+        // A single slab bounds device allocations in both modes.
         std::vector<uint16_t> canonical(h::kElements);
         std::vector<uint8_t> raw(h::kMatrixBytes), planar(h::kMatrixBytes);
         void* ptr = nullptr;
@@ -886,8 +893,10 @@ bool NativeDense::load_exact_hc_up(const std::vector<std::string>& shards, Weigh
         for (size_t i = 0; i < sources.size(); ++i) {
             const auto& source = sources[i];
             std::memcpy(raw.data(), source.file->tensor_data(*source.tensor), raw.size());
-            if (cudaMemcpy(canonical.data(), source.dst->data, canonical.size() * sizeof(uint16_t),
-                           cudaMemcpyDeviceToHost) != cudaSuccess) {
+            if (compact) {
+                if (!table.read_bf16_host(source.tensor->name, canonical, reason)) return false;
+            } else if (cudaMemcpy(canonical.data(), source.dst->data, canonical.size() * sizeof(uint16_t),
+                                  cudaMemcpyDeviceToHost) != cudaSuccess) {
                 (void) cudaGetLastError();
                 reason = "canonical readback failed: " + source.tensor->name;
                 return false;
@@ -913,6 +922,7 @@ bool NativeDense::load_exact_hc_up(const std::vector<std::string>& shards, Weigh
         }
         bytes_ += h::kSlabBytes;
         allocated_ += alloc_bytes(h::kSlabBytes);
+        if (compact) table.report_.hc_compact_up_elements = h::kElements;
         return true;
     } catch (const std::exception& e) {
         reason = e.what();

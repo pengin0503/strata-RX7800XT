@@ -38,6 +38,8 @@ int main() {
                 const uint16_t oracle = integer_oracle(uint16_t(half), code);
                 assert(h::canonical_bf16(scale, code) == oracle);
                 assert(strata::kernels::hc_up_exact_q8::operand_bits(scale, packed, j) == uint32_t(oracle) << 16);
+                const uint32_t pair = strata::kernels::hc_up_exact_q8::bf16_pair(scale, packed, j & 2u);
+                assert(uint16_t(pair >> (16 * (j & 1))) == oracle);
                 const float product = scale * float(code < 128 ? code : int(code) - 256);
                 uint32_t bits = 0;
                 std::memcpy(&bits, &product, sizeof bits);

@@ -220,6 +220,7 @@ WeightRef make_weight_ref(const IndexRow& r, void* data, bool resident) {
     wr.ne1 = r.ne1;
     wr.elements = r.ne0 * (r.ne1 > 0 ? r.ne1 : 1);
     wr.kind = r.kind;
+    wr.source_bf16_raw16 = r.raw16 && r.kind == WeightKind::Bf16InF32;
     wr.code_bits = r.code_bits;
     wr.code_bias = r.code_bias;
     wr.group_elems = r.group_elems;
@@ -525,7 +526,7 @@ bool WeightTable::read_bf16_host(const std::string& name, std::vector<uint16_t>&
 }
 
 bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t arena_bytes, std::string& err,
-                       const std::set<std::string>* skip, bool exact_hc_fp16) {
+                       const std::set<std::string>* skip, bool exact_hc_fp16, const BeforeUpload* before_upload) {
     // A retry may target the very same arena: exposing the old table
     // after a failed partial upload would be just as unsafe as the new one.
     table_.clear();
@@ -764,6 +765,8 @@ bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t a
                 return false;
             }
     }
+
+    if (before_upload && !before_upload->prepare(before_upload->context, next, err)) return false;
 
     // Each in-flight transfer owns its output until its event completes. The
     // CPU finishes each conversion before enqueueing, so its input can be

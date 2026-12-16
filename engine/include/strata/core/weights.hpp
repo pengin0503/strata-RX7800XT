@@ -104,6 +104,7 @@ struct WeightRef {
     /// does not change the canonical (pack) WeightKind. Raw BF16 readers must
     /// obtain a materialized view or refuse before inspecting these bytes.
     bool hc_fp16 = false;
+    bool source_bf16_raw16 = false;  ///< index kind 4; used for compact exact proof
     /// STRATA_HC_Q8 (experiment): non-null when `data` holds int8 codes [ne1][ne0] of a BF16 hyper-connection
     /// projection quantized Q8_0-style (one fp32 scale per 32 contiguous values, `q8_scale[ne1][ne0 / 32]`).
     const float* q8_scale = nullptr;
@@ -118,6 +119,10 @@ struct LoadReport {
     double upload_ms = 0.0;
     size_t hc_fp16_tensors = 0;        ///< resident exact-FP16 HC matrices
     size_t hc_fp16_max_elements = 0;   ///< per-matrix prefill view limit
+    size_t hc_compact_up_elements = 0; ///< one exact BF16 view, if canonical Up was omitted
+    size_t hc_up_view_elements() const noexcept {
+        return hc_compact_up_elements ? hc_compact_up_elements : hc_fp16_max_elements;
+    }
 };
 
 /// A single auto-split search's compact arena costs. Each lookup first checks the
@@ -165,8 +170,15 @@ public:
     /// because the failure mode otherwise is a device write past the end of the arena.
     /// With `skip`, the named tensors are not read: their rows keep their metadata with `data == nullptr` and
     /// `resident == false`, and the other tensors are packed into the compacted arena `pool_bytes` sized.
+    struct BeforeUpload {
+        void* context;
+        // Metadata and pack source reads are available, but no ordinary tensor
+        // is uploaded yet. No reference may escape on false.
+        bool (*prepare)(void* context, WeightTable& staging, std::string& err);
+    };
     bool load(const std::string& pack_dir, void* arena_base, uint64_t arena_bytes, std::string& err,
-              const std::set<std::string>* skip = nullptr, bool exact_hc_fp16 = false);
+              const std::set<std::string>* skip = nullptr, bool exact_hc_fp16 = false,
+              const BeforeUpload* before_upload = nullptr);
 
     /// A SKIPPED bf16 tensor's values read back from the pack file (the promoted-f32 and the raw 16-bit forms), for
     /// the host-side Q8_0 quantizer of STRATA_HC_Q8 (the tensor then has no copy in the arena).

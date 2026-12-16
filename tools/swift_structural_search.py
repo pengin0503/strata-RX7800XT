@@ -6,6 +6,7 @@ the preview locally, then runs only fresh A/B pairs on the selected RX 7800 XT.
 Each contrast has its own control. Never rank different controls or set defaults.
 """
 import argparse
+from functools import partial
 import json
 import os
 from pathlib import Path
@@ -61,11 +62,7 @@ def summarize(runs):
     return {metric: long_suite.paired(runs, lambda r: r[metric]) for metric in METRICS}
 
 
-def decide(cases, stage):
-    """No scalar score: a fast code case cannot offset a JA regression."""
-    expected = {key for group in STAGES[:stage + 1] for key in group}
-    require(set(cases) == expected and cases['needle'] == {'passed': 3, 'total': 3},
-            'incomplete measurement stage or missing retrieval evidence')
+def timing_findings(cases):
     regressions, uncertain, gains = [], [], []
     for name, case in cases.items():
         if name in ('needle', 'trace8'):
@@ -82,7 +79,22 @@ def decide(cases, stage):
             if (metric == 'decode_wall_us' and timing['max'] < 1
                     and max(timing['abba_geomeans']) <= 0.95):
                 gains.append(name)
-    slow = cases.get('trace8', {}).get('slow_bins', [])
+    return regressions, uncertain, gains
+
+
+def decide(cases, stage):
+    """No scalar score: a fast code case cannot offset a JA regression."""
+    require(0 <= stage < len(STAGES), 'invalid measurement stage')
+    expected = {key for group in STAGES[:stage + 1] for key in group}
+    require(set(cases) == expected and cases['needle'] == {'passed': 3, 'total': 3},
+            'incomplete measurement stage or missing retrieval evidence')
+    regressions, uncertain, gains = timing_findings(cases)
+    trace = cases.get('trace8', {'slow_bins': []})
+    require(isinstance(trace, dict) and isinstance(trace.get('slow_bins'), list),
+            'missing late trace evidence')
+    slow = trace['slow_bins']
+    require(all(type(b) is int and 0 < b <= BUDGETS['trace8'] and b % long_suite.BIN == 0
+                for b in slow) and slow == sorted(set(slow)), 'invalid late trace evidence')
     if regressions:
         state = 'eliminate'
     elif stage == 0:
@@ -95,9 +107,29 @@ def decide(cases, stage):
                 consistent_decode_gain=gains, slow_trace_bins=slow)
 
 
-def check_samples(arm, runs, *, at_cap=False):
-    """Only freshly generated, fully checked reports enter the paired reducer."""
-    first = runs[0]
+def run_stage(cases, stage, measure_case):
+    """Skip only impossible retests, never award a pass from a prefix."""
+    require(0 <= stage < len(STAGES), 'invalid measurement stage')
+    eligible = not cases if stage == 0 else decide(cases, stage - 1)['state'] == 'continue'
+    require(eligible, 'ineligible measurement stage')
+    for name in STAGES[stage]:
+        cases[name] = measure_case(name)
+        if name == STAGES[stage][-1]:
+            break
+        # A slower median in a finished case is a permanent veto at stages
+        # 1 and 2, even if all remaining measurements were arbitrarily fast.
+        # No mid-pair decisions and no pruning just because a gain is absent.
+        harms, slower, gains = timing_findings(cases)
+        if slower:
+            return dict(state='pruned', stopped_after=name, repeated_harm=harms,
+                        slower_medians=slower, consistent_decode_gain=gains,
+                        skipped_cases=[key for key in BUDGETS if key not in cases])
+    return decide(cases, stage)
+
+
+def check_samples(arm, runs, *, at_cap=False, reference=None):
+    """Validate each timed child as it finishes, including against the first."""
+    first = runs[0] if reference is None else reference
     for r in runs:
         spec = r['speculation']
         require(r['zero_ssd_pass'] is True and r['swap_before'] == r['swap_after'] == first['swap_before'],
@@ -161,6 +193,7 @@ def prepare(a):
                 prompt_ids_sha256=prompt_hashes, prompt_tokens={k: len(v) for k, v in ids.items()},
                 arm_order=arms, stages=STAGES, pairs=PAIRS, trace_tokens={'trace8': long_suite.BIN},
                 card=a.card, vram=vram, vram_profile=a.vram_profile,
+                parallel_input_hash=a.parallel_input_hash, prune_after_complete_case=True,
                 device_filters={k: os.environ.get(k) for k in long_suite.DEVICE_FILTERS},
                 max_engine_launches=len(arms) * len(BUDGETS) * LAUNCHES, arms={})
     jobs = {}
@@ -195,6 +228,7 @@ def measure(job, key, plan, stamps, cache, ids, decode, runtime, reference, unch
     role = key if key in ids else 'long'
     prompt_n = len(ids[role])
     arm = plan['arms'][job.arm]
+    timed = []
 
     def verify(output, diagnostic, metrics):
         unchanged()
@@ -222,6 +256,10 @@ def measure(job, key, plan, stamps, cache, ids, decode, runtime, reference, unch
         else:
             long_suite.check_ids(output, 8 if quality else job.max_new, role == 'long', reference.get(role))
         metrics['output_sha256_le_i32'] = long_suite.id_digest(output)
+        if not quality:
+            check_samples(job.arm, (metrics,), reference=timed[0] if timed else None,
+                          at_cap=prompt_n + job.max_new == job.max_context)
+            timed.append(metrics)
 
     unchanged()
     with tempfile.TemporaryDirectory(dir='/dev/shm', prefix='swift-search-') as tmp:
@@ -234,7 +272,8 @@ def measure(job, key, plan, stamps, cache, ids, decode, runtime, reference, unch
             and report['quality_kl'] == [0.0] * 8 and report['gates']['kld']['pass'] is True
             and report['gates']['zero_ssd']['pass'] is True, 'incomplete or changed comparison')
     runs = report['runs']
-    check_samples(job.arm, runs, at_cap=prompt_n + job.max_new == job.max_context)
+    require(runs == timed and [r['side'] for r in report['quality_runs']] == ['A', 'B'],
+            'missing or unverified launches')
     stats = summarize(runs)
     if len(output) > len(reference.get(role, [])):
         reference[role] = output
@@ -276,15 +315,17 @@ def run(a):
     queue.write_state(a.out / 'plan.json', plan)
     active = list(jobs)
     refs = {}
-    for stage, names in enumerate(STAGES):
+
+    def run_case(arm, name):
+        job = jobs[arm][name]
+        case = measure(job, name, plan, stamps, cache, ids, decode, runtime, refs, unchanged)
+        result['report_sha256'][f'{arm}/{name}'] = bench.sha(job.out / 'report.json')
+        result['engine_launches'] += LAUNCHES
+        return case
+
+    for stage in range(len(STAGES)):
         for arm in list(active):
-            for name in names:
-                job = jobs[arm][name]
-                result['cases'][arm][name] = measure(job, name, plan, stamps, cache, ids,
-                                                     decode, runtime, refs, unchanged)
-                result['report_sha256'][f'{arm}/{name}'] = bench.sha(job.out / 'report.json')
-                result['engine_launches'] += LAUNCHES
-            decision = decide(result['cases'][arm], stage)
+            decision = run_stage(result['cases'][arm], stage, partial(run_case, arm))
             if decision['state'] != 'continue':
                 active.remove(arm)
             result['decisions'][arm].append(decision)
@@ -303,6 +344,8 @@ def arguments(argv):
         parser.add_argument('--' + name, required=True, type=Path)
     parser.add_argument('--card', required=True, help='DRM card, e.g. card1; no power settings changed')
     parser.add_argument('--vram-profile', choices=('auto', 'display'), default='display')
+    parser.add_argument('--parallel-input-hash', action='store_true',
+                        help='overlap the native and PLE SHA-256 reads before any engine launches')
     parser.add_argument('--arm', action='append', choices=ARMS, help='limit the slate; repeat to include more arms')
     parser.add_argument('--run-plan', type=Path, help='run only after exact comparison with saved dry-run JSON')
     parser.set_defaults(dry_run=False, session3_controls=True, decode_wall_receipt=True, mtp_expert_layout='q4-k', repeats=PAIRS, max_context=40960,

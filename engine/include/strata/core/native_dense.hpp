@@ -26,7 +26,11 @@ public:
               bool include_ple_key = false, int64_t layer_lo = 0, int64_t layer_hi = -1);
     /// Optional single-GPU Swift decode trial. Compare every source value with the
     /// live canonical BF16 matrix before publishing one owned planar slab.
-    bool load_exact_hc_up(const std::vector<std::string>& shards, WeightTable& table, std::string& reason);
+    // In compact mode run before the normal upload, using the skipped rows
+    // of the very same pack parse. The caller must supply a scoped BF16
+    // prefill view and only admit the native single-row decode reader.
+    bool load_exact_hc_up(const std::vector<std::string>& shards, WeightTable& table, std::string& reason,
+                          bool compact = false);
     /// Frees the uploaded matrices and the scratch, so `load` can run again.  The WeightRefs that pointed at them
     /// must not be used afterwards (the caller reloads their table too).
     void release();

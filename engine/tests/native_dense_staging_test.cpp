@@ -3,6 +3,7 @@
 #include "strata/core/native_dense.hpp"
 #include "strata/core/weights.hpp"
 #include "strata/kernels/fused_gr.hpp"
+#include "strata/kernels/hc_exact_q8.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/platform/memory.hpp"
 #include <cuda_runtime.h>
@@ -180,5 +181,85 @@ int main() {
     NativeDense::set_layer_range(-1, -1);
     fixture::write(path, arch, ts);
     CHECK(dense.load(shards, table, err, true) && exact(q, 1) && exact(key, 2) && exact(k, 3));
+#if defined(__linux__)
+    // The real compact loader, complete geometry and real pack-file offsets,
+    // but sparse zero inputs and a mock device. The 80th tensor fails first;
+    // no partially populated table escapes. Retry with the original bytes.
+    {
+        namespace h = strata::kernels::hc_exact_q8;
+        const size_t matrix = h::kElements * sizeof(uint16_t);
+        const size_t canonical = h::kMatrices * matrix;
+        const auto sparse = (dir / "compact.gguf").string();
+        const std::vector<std::string> shards{ sparse };
+        std::vector<fixture::Tensor> tensors{{q, {256,4}, 8, 0}};
+        std::set<std::string> skip{q};
+        std::ofstream index(dir / "index.txt");
+        index << "# align 256 pool " << canonical + 256 << " tensors 82\n"
+              << q << shape
+              << "kept 0 0 " << canonical << " 1 " << canonical << " 1 1 1 0 0 0 0 0 0 0 0 0 0\n";
+        size_t slot = 0;
+        for (size_t l = 0; l < h::kLayers; ++l)
+            for (auto* role : {".hc_attn_up.weight", ".hc_ffn_up.weight"}) {
+                const auto name = "blk." + std::to_string(l) + role;
+                CHECK(h::slot(name) == slot);
+                skip.insert(name);
+                tensors.push_back({name, {h::kInput, h::kOutput}, 8, 0});
+                index << name << " 0 4 " << slot * matrix << " " << matrix << " "
+                      << slot * matrix << " " << matrix << " " << h::kInput << " " << h::kOutput
+                      << " 0 0 0 0 0 0 0 0 0 0\n";
+                ++slot;
+            }
+        index.close();
+        fixture::write(sparse, arch, tensors, 0, true);
+        const auto bin = dir / "dense.bin";
+        {
+            std::ofstream f(bin, std::ios::binary | std::ios::trunc);
+            f.seekp((std::streamoff) canonical);
+            f.put(42);
+            CHECK(bool(f));
+        }
+        auto mutate = [&](char value) {
+            std::fstream f(bin, std::ios::binary | std::ios::in | std::ios::out);
+            f.seekp((std::streamoff) canonical - 1);
+            f.put(value);
+            return bool(f);
+        };
+        uint64_t sized = 0;
+        CHECK(WeightTable::pool_bytes(dir.string(), sized, err, &skip) && sized == 256);
+        std::vector<uint8_t> arena(sized, 0xa5);
+        WeightTable compact_table;
+        NativeDense compact_dense;
+        struct State { NativeDense& dense; const std::vector<std::string>& shards; } state{compact_dense, shards};
+        const WeightTable::BeforeUpload setup{&state, [](void* ptr, WeightTable& staged, std::string& reason) {
+            auto& state = *static_cast<State*>(ptr);
+            return state.dense.load_exact_hc_up(state.shards, staged, reason, true);
+        }};
+        CHECK(mutate(1));
+        const auto prior_copies = staging_mock::copies;
+        const auto prior_readback = staging_mock::sync_device_to_host;
+        CHECK(!compact_table.load(dir.string(), arena.data(), sized, err, &skip, false, &setup));
+        CHECK(err == "source is not bit-exact BF16: blk.39.hc_ffn_up.weight");
+        CHECK(compact_table.all().empty() && compact_dense.allocated_bytes() == 0);
+        CHECK(staging_mock::copies == prior_copies && staging_mock::sync_device_to_host == prior_readback &&
+              arena[0] == 0xa5);
+        CHECK(mutate(0));
+        auto upload0 = staging_mock::sync_host_to_device;
+        CHECK(compact_table.load(dir.string(), arena.data(), sized, err, &skip, false, &setup));
+        CHECK(compact_table.report().arena_bytes == sized && arena[0] == 42 &&
+              compact_table.report().hc_up_view_elements() == h::kElements);
+        CHECK(compact_dense.allocated_bytes() == h::kSlabBytes &&
+              staging_mock::sync_host_to_device - upload0 == h::kSlabBytes &&
+              staging_mock::sync_device_to_host == prior_readback);
+        const auto* start = compact_table.find("blk.0.hc_attn_up.weight")->hc_up_exact_q8;
+        CHECK(start != nullptr && !(reinterpret_cast<uintptr_t>(start) & 15u));
+        for (const auto& t : tensors) if (t.name != q) {
+            const auto* w = compact_table.find(t.name);
+            CHECK(w && !w->data && !w->resident && w->hc_up_exact_q8 == start + h::slot(t.name) * h::kMatrixBytes);
+        }
+        CHECK(compact_dense.load(shards, compact_table, err, false));
+        CHECK(compact_dense.weight_bytes() == h::kSlabBytes + 1088 && compact_dense.bytes_in(39, 40) == h::kMatrixBytes * 2);
+        std::puts("compact HC: verified all 80 matrices, no canonical DMA, late mismatch rolled back");
+    }
+#endif
     std::puts("native_dense_staging_test: PASS");
 }

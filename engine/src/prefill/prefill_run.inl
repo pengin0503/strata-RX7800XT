@@ -425,9 +425,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 if (!wn || !wd || !wu || !wi) return false;
                 // Scratch only when the resident HC layout needs a BF16 view here.
                 core::WeightRef wd_q8, wu_q8;
+                pt.mark(kPfHc, cs);
                 if (!hc_acquire_views(wd, wu, wd_q8, wu_q8,
                                            m.hc_fp16_up, m.ss->hc_fp16_view_elements, m.cs, err)) return false;
-                pt.mark(kPfHc, cs);
                 const int64_t ldx = run_hc_pad && T >= std::max<int64_t>(run_pf_switch_min_t, 64) && !run_gr_unfused &&
                                             !m.xn16_lo ? D + XN_PAD : D;
                 const bool xf16 = m.xn_f16 && !m.xn16_lo && ldx == D;

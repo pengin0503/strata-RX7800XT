@@ -98,6 +98,39 @@ int main() {
     const Bytes hh{0x00,0x3c, 0x00,0xb8, 0x00,0x80, 0x01,0x00, 0x00,0x01, 0,0, 0,0, 0,0};
     CHECK(load(hc, hw, hw.size()));
     CHECK(arena == hw && table.report().hc_fp16_tensors == 0);
+    // Recovery must observe the same skipped metadata/host bits, and no
+    // canonical GPU transfer may escape if optional verification declines.
+    {
+        using T = strata::core::WeightTable;
+        struct Context { bool called{}, accept{}; const Bytes* exact{}; };
+        Context state{false, false, &hw};
+        const T::BeforeUpload check = {&state, [](void* ptr, T& next, std::string& reason) {
+            auto& state = *static_cast<Context*>(ptr);
+            state.called = true;
+            const auto* w = next.find("blk.0.hc_attn_up.weight");
+            std::vector<uint16_t> host;
+            if (!w || w->resident || w->data || !w->source_bf16_raw16 ||
+                !next.read_bf16_host("blk.0.hc_attn_up.weight", host, reason) ||
+                host.size() * 2 != state.exact->size() ||
+                std::memcmp(host.data(), state.exact->data(), state.exact->size()) != 0) {
+                reason = "wrong skipped metadata or source bytes";
+                return false;
+            }
+            if (!state.accept) reason = "synthetic mismatch";
+            return state.accept;
+        }};
+        const std::set<std::string> skip{"blk.0.hc_attn_up.weight"};
+        const std::string kept = "kept 0 0 0 1 16 1 1 1 0 0 0 0 0 0 0 0 0 0\n";
+        std::ofstream(dir / "index.txt") << "# align 256 pool 256 tensors 2\n" << hc << kept;
+        arena.assign(256, 0xcd);
+        pinned = copies = done = 0;
+        CHECK(!table.load(dir.string(), arena.data(), arena.size(), err, &skip, false, &check));
+        CHECK(err == "synthetic mismatch" && state.called && copies == 0 && pinned == 0 &&
+              queue.empty() && table.all().empty() && arena.front() == 0xcd);
+        state.accept = true;
+        CHECK(table.load(dir.string(), arena.data(), arena.size(), err, &skip, false, &check));
+        CHECK(copies == 1 && arena[0] == hw[0] && !table.find(*skip.begin())->data);
+    }
     CHECK(load(hc, hw, hw.size(), nullptr, true));
     CHECK(arena == hh && pinned == 512 && copies == 1 && table.report().hc_fp16_tensors == 1);
     CHECK(table.report().hc_fp16_max_elements == 8 && table.find("blk.0.hc_attn_up.weight")->hc_fp16);

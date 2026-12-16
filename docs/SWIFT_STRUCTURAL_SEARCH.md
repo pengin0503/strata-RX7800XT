@@ -49,8 +49,11 @@ commands only for the existing verified headless selection. Use one or more
 `--arm NAME` options in both commands to narrow the slate. Without them the
 upper bound is **280** serial engine launches (4 contrasts × 7 cases ×
 10 processes). For each invocation large files are hashed once before
-timing; this is not a cold-storage test. The preview does not launch the
-engine or create results. The live run rebuilds rather than executes the
+timing; this is not a cold-storage test. On storage that benefits from two
+simultaneous reads, add `--parallel-input-hash` to **both** commands.
+Only native and PLE SHA-256 reads overlap; the worker joins before timing.
+Serial reads remain the default. Changing the mode invalidates the preview.
+The preview does not launch the engine or create results. The live run rebuilds rather than executes the
 supplied preview, checking runner and asset digests, arm order, normalized
 prompt IDs, vocabulary, caps, commands, controls and budgets. Only freshly
 generated measurements are eligible, never imported summaries.
@@ -66,21 +69,47 @@ proposals, accepted-depth histogram, exact output IDs and eight byte-exact
 sampled logit rows (KLD 0). No shortening, ending thinking early, expert
 file spill or system swap. Intentional PLE reads are separate. A missing
 dispatch, corrupt measurement or changed pinned input **blocks** the
-search rather than recording a performance loss. Incomplete progress
-cannot be used as a final verdict.
+search rather than recording a performance loss. Timed children are
+checked against the first as they finish; invalid evidence stops the run
+immediately, leaving an incomplete report. Incomplete progress cannot be
+used as a final verdict.
+
+**Rejection only.** After a complete case (quality pair plus two ABBA
+blocks), any slower B/A median in an untraced control is already a veto at
+the second and final stages. Even arbitrarily large gains elsewhere cannot
+undo it. Before launching more cases in the same stage, stop that contrast
+as `pruned`, listing `stopped_after`, `slower_medians`, `repeated_harm` and
+`skipped_cases`. Missing gains alone never trigger this shortcut. A pruned
+contrast has **no result** for omitted cases, including retrieval. It is
+not a quality failure or proof of a slowdown. No process is shared between
+cases. A `retest` still needs all seven cases (70 launches).
+
+| First veto, all earlier checks pass | Previous launches | Now |
+|---|---:|---:|
+| JA, >3% harm in every pair | 30 | 10 |
+| JA, slower median only; no repeated harm through the short stage | 50 | 10 |
+| Code, >3% harm in every pair | 30 | 20 |
+| Fresh 8K, slower median | 50 | 40 |
+| 32K + 8,192 untraced, slower median | 70 | 60 |
+
+These are schedule counts, not GPU speedups. `engine_launches_saved` is
+relative to the full preview, not relative to the previous scheduler.
+Verify on CPU with `python3 -m unittest tests.test_swift_structural_search`.
+The synthetic comparison covers 5⁵ × 2 timing/trace combinations and real
+child-process fixtures, not real model throughput.
 
 1. JA and code, plus retrieval. All eight timed Needle outputs must give
    exactly the three codes in order **before** the first EOS. A fixed 64-token
    retrieval buffer is used only for correctness, never as speed evidence.
    A latency harm exceeding 3% **in every pair** of any untraced control
-   metric eliminates the arm, avoiding 40 launches. Neutral short cases
+   metric eliminates the arm, avoiding at least 40 launches. Neutral short cases
    remain eligible for long-context gains.
 2. Fresh 8K + 256 and 32K thinking + 2,048. Keep only contrasts with an
    untraced decode wall improvement in all pairs of at least one case and
    B/A geometric mean ≤0.95 in **both** ABBA blocks of that case. A slower
    paired median for any case's decode wall, prefill, TTFT or process wall
    puts the arm on hold; a repeated harm still eliminates it. Either
-   disposition here avoids 20 more launches. Holds reflect the fixed search
+   disposition here avoids at least 20 more launches. Holds reflect the fixed search
    budget, not proof that smaller gains or late-only effects cannot exist.
 3. Survivors receive the same 32K input + 8,192 thinking tokens untraced
    and independently traced by 1K bins. Require exact common continuation

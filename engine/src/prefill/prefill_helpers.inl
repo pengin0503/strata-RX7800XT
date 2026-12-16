@@ -294,6 +294,29 @@ inline bool ple_prefill_recompute_enabled(int device) {
 inline bool hc_acquire_views(const core::WeightRef*& wd, const core::WeightRef*& wu,
                             core::WeightRef& wd_view, core::WeightRef& wu_view,
                             uint16_t* up, uint64_t capacity, cudaStream_t cs, std::string& err) {
+    if (!wu->data && wu->hc_up_exact_q8) {
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+        if (!up || wu->kind != core::WeightKind::Bf16InF32 || wu->elements <= 0 ||
+            uint64_t(wu->elements) != capacity) {
+            err = "prefill: compact exact HC Up view exceeds the planned scratch";
+            return false;
+        }
+        // The view and both HC GEMMs are ordered on cs. Reuse only after
+        // that half's consumer, not another stream or the decode graph.
+        strata::kernels::hc_exact_q8_to_bf16(wu->hc_up_exact_q8, up, size_t(wu->elements), cs);
+        static std::atomic_flag noted = ATOMIC_FLAG_INIT;
+        if (!noted.test_and_set(std::memory_order_relaxed))
+            std::fprintf(stderr, "strata HC Up compact Q8: prefill BF16 restore\n");
+        wu_view = *wu;
+        wu_view.data = up;
+        wu_view.hc_up_exact_q8 = nullptr;
+        wu = &wu_view;
+        return true;
+#else
+        err = "prefill: compact exact HC Up requires Linux HIP";
+        return false;
+#endif
+    }
     if (wu->hc_fp16) {
         if (!up || !wu->data || wu->elements <= 0 || uint64_t(wu->elements) > capacity) {
             err = "prefill: exact HC FP16 Up view exceeds the planned scratch";

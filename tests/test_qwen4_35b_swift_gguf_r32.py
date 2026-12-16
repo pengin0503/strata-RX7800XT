@@ -41,13 +41,15 @@ class TestRound32LinuxExclusiveAndFusedPle(unittest.TestCase):
         q4_eng = (ROOT / "engine/src/q4lite/q4_engine.cu").read_text(encoding="utf-8")
         self.assertIn("STRATA_Q4_TC_MIN_N", q4_eng)
 
-    def test_readme_points_to_current_linux_setup_and_preserves_history(self):
+    def test_readme_points_to_current_linux_setup_and_measurements(self):
         readme = (ROOT / "README.md").read_text(encoding="utf-8")
         rocm_readme = (ROOT / "README-RX7800XT.md").read_text(encoding="utf-8")
         self.assertIn("Ubuntu 24.04.5 LTS", readme)
         self.assertIn("RTX 3060", readme)
         self.assertIn("docs/NEXT_ACTION.md#pre-flight-verification-commands-linux-strata", readme)
-        self.assertRegex(readme, r"/blob/[0-9a-f]{40}/README[.]md")
+        self.assertIn("tools/BUILD-TAURI-DESKTOP-LINUX.sh", readme)
+        self.assertIn("docs/RX7800XT_MEASURED_LEDGER.md", readme)
+        self.assertIn("docs/SWIFT_Q4LITE_AB.md", readme)
         self.assertIn("](README.md)", rocm_readme)
         self.assertNotIn("| OS | Windows |", readme)
         # Fused PLE wiring is asserted in the engine, not in README prose.

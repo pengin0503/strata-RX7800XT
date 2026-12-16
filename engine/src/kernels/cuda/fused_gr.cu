@@ -39,7 +39,8 @@
 namespace strata::kernels {
 bool rdna_gr_enabled();
 void rdna_gr_read_multi(const FusedGrArgs* a, int n_tok, float* scratch, void* stream,
-                        unsigned long long* sb, int si, const uint8_t* exact_up, bool* fold_once, HcInputStage* input);
+                        unsigned long long* sb, int si, const uint8_t* exact_up, bool* fold_once, HcInputStage* input,
+                        const uint8_t* exact_down = nullptr);
 void rdna_gr_init();
 }  // namespace strata::kernels
 
@@ -234,17 +235,40 @@ static bool fused_gr_read_multi_slice(const FusedGrArgs* a, int n_tok, float* xn
     }
     GrMulti m;
     const uint8_t* exact_up = nullptr;
+    const uint8_t* exact_down = nullptr;
     for (int t = 0; t < n_tok; ++t) {
         m.a[t] = a[t];
         const FusedGrArgs& x = a[t];
-        if (x.up_exact_q8) exact_up = hc_up_exact_q8::peel(m.a[t], window_rows);
-        const bool projections = x.up_exact_q8 ? x.w_down && !x.q8_down && (x.w_up || exact_up)
-                                               : (x.w_down && x.w_up) || (x.q8_down && x.q8_up);
+        if (x.down_exact_q8) {
+            const uint8_t* pd = m.a[t].q8_down;
+            m.a[t].q8_down = nullptr;
+            m.a[t].down_exact_q8 = false;
+            if (window_rows <= 4 && pd && !(reinterpret_cast<uintptr_t>(pd) & 15u) &&
+                !x.up_fp16 && !x.q8_inject && !x.s_down && !x.s_up) {
+                exact_down = pd;
+            }
+            if (x.up_exact_q8) {
+                const uint8_t* pu = m.a[t].q8_up;
+                m.a[t].q8_up = nullptr;
+                m.a[t].up_exact_q8 = false;
+                if (window_rows <= 4 && pu && !(reinterpret_cast<uintptr_t>(pu) & 15u) &&
+                    !x.up_fp16 && !x.q8_inject && !x.s_down && !x.s_up) {
+                    exact_up = pu;
+                }
+            }
+        } else if (x.up_exact_q8) {
+            exact_up = hc_up_exact_q8::peel(m.a[t], window_rows);
+        }
+        const bool projections = x.down_exact_q8
+            ? (x.w_down && x.w_up)
+            : (x.up_exact_q8 ? x.w_down && !x.q8_down && (x.w_up || exact_up)
+                             : (x.w_down && x.w_up) || (x.q8_down && x.q8_up));
         if (!x.R || !x.w_norm || !projections || !x.lo || !x.rs || !x.mixed || (x.w_inject && !x.inject_out) ||
             (x.apply && (!x.bo_prev || !x.inj_prev || !x.R_out)) || x.w_down != a[0].w_down || x.w_up != a[0].w_up ||
             x.w_inject != a[0].w_inject || x.w_norm != a[0].w_norm || x.q8_down != a[0].q8_down ||
             x.q8_up != a[0].q8_up || x.q8_inject != a[0].q8_inject ||
-            x.up_fp16 != a[0].up_fp16 || x.up_exact_q8 != a[0].up_exact_q8) {
+            x.up_fp16 != a[0].up_fp16 || x.up_exact_q8 != a[0].up_exact_q8 ||
+            x.down_exact_q8 != a[0].down_exact_q8) {
             std::fprintf(stderr, "fused_gr_read_multi: invalid arguments for token %d\n", t);
             std::exit(1);
         }
@@ -276,7 +300,7 @@ static bool fused_gr_read_multi_slice(const FusedGrArgs* a, int n_tok, float* xn
         return q8;
     }
     if (rdna_gr_enabled()) {
-        rdna_gr_read_multi(m.a, n_tok, xn_scratch, stream, stamp_buf, stamp_i0, exact_up, fold_once, input);
+        rdna_gr_read_multi(m.a, n_tok, xn_scratch, stream, stamp_buf, stamp_i0, exact_up, fold_once, input, exact_down);
         check_fgr_launch("fused_gr_read_multi rdna");
         return q8;
     }

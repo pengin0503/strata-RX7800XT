@@ -316,23 +316,58 @@ def write_gguf(
     return final_size
 
 
+def _load_safetensors_numpy(sf: Path) -> Dict[str, np.ndarray]:
+    """Dependency-free safetensors reader supporting BF16, F16, F32, F64."""
+    weights: Dict[str, np.ndarray] = {}
+    with sf.open("rb") as f:
+        hdr_len = struct.unpack("<Q", f.read(8))[0]
+        hdr = json.loads(f.read(hdr_len).decode("utf-8"))
+        data_base = 8 + hdr_len
+        for k, meta in hdr.items():
+            if k == "__metadata__":
+                continue
+            dt = meta["dtype"]
+            shape = tuple(int(x) for x in meta["shape"])
+            off0, off1 = meta["data_offsets"]
+            f.seek(data_base + off0)
+            raw = f.read(off1 - off0)
+            if dt == "BF16":
+                u16 = np.frombuffer(raw, dtype="<u2")
+                u32 = u16.astype(np.uint32) << np.uint32(16)
+                arr = u32.view(np.float32).reshape(shape).copy()
+            elif dt == "F16":
+                arr = np.frombuffer(raw, dtype="<f2").astype(np.float32).reshape(shape).copy()
+            elif dt == "F32":
+                arr = np.frombuffer(raw, dtype="<f4").reshape(shape).copy()
+            elif dt == "F64":
+                arr = np.frombuffer(raw, dtype="<f8").astype(np.float32).reshape(shape).copy()
+            else:
+                raise ValueError(f"Unsupported safetensors dtype {dt} for tensor {k}")
+            weights[k] = arr
+    return weights
+
+
 def load_safetensors_dir(model_dir: Path) -> Dict[str, np.ndarray]:
     """Load all safetensors shards from model_dir as float32 numpy arrays."""
-    try:
-        from safetensors import safe_open
-    except ImportError as exc:
-        raise RuntimeError("Install `safetensors` and `torch` (`pip install safetensors torch`) to convert real weights.") from exc
-
     st_files = sorted(model_dir.glob("*.safetensors"))
     if not st_files:
         raise FileNotFoundError(f"No .safetensors files found in {model_dir}")
 
+    try:
+        from safetensors import safe_open
+        use_st = True
+    except ImportError:
+        use_st = False
+
     weights: Dict[str, np.ndarray] = {}
     for sf in st_files:
-        with safe_open(str(sf), framework="pt", device="cpu") as f:
-            for k in f.keys():
-                t = f.get_tensor(k)
-                weights[k] = t.float().numpy()
+        if use_st:
+            with safe_open(str(sf), framework="pt", device="cpu") as f:
+                for k in f.keys():
+                    t = f.get_tensor(k)
+                    weights[k] = t.float().numpy()
+        else:
+            weights.update(_load_safetensors_numpy(sf))
     return weights
 
 

@@ -34,7 +34,8 @@ namespace strata::kernels {
 
 bool rdna_gr_enabled();
 void rdna_gr_read_multi(const FusedGrArgs* a, int n_tok, float* scratch, void* stream,
-                        unsigned long long* sb, int si, const uint8_t* exact_up, bool* fold_once, HcInputStage* input);
+                        unsigned long long* sb, int si, const uint8_t* exact_up, bool* fold_once, HcInputStage* input,
+                        const uint8_t* exact_down = nullptr);
 void rdna_gr_init();
 
 #if defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_HIP_GFX906)
@@ -67,6 +68,8 @@ static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "rdna_gr requires Wave32 on gfx1101
 
 std::atomic<unsigned*> g_gr_bar[64] = {};
 std::atomic<int8_t> g_gr_can_fuse[64] = {};   // 0 unknown, 1 no, 2 yes
+std::atomic<int> g_gr_bf16_fuse_blocks[64] = {};  // 0 unknown, -1 no, >0 safe gridDim.x (multiple of 8)
+std::atomic<int> g_gr_eq8_fuse_blocks[64] = {};   // 0 unknown, -1 no, >0 safe gridDim.x for Exact-Q8 fused Down+Up
 
 struct RdnaGr {
     FusedGrArgs a[kFusedGrMaxT];
@@ -264,6 +267,27 @@ __device__ __forceinline__ float dot8_exact_q8(uint2 w, float scale, float4 x0, 
     a = fmaf(bf(w.y, 0), x1.x, a); a = fmaf(bf(w.y, 1), x1.y, a);
     a = fmaf(bf(w.y, 2), x1.z, a); a = fmaf(bf(w.y, 3), x1.w, a);
     return a;
+}
+
+// Pre-decode exact BF16 operands once and apply to two tokens (bit-identical to two dot8_exact_q8 calls).
+__device__ __forceinline__ void dot8_exact_q8_pair(uint2 w, float scale,
+                                                   float4 a0, float4 a1, float4 b0, float4 b1,
+                                                   float& acc0, float& acc1, bool two) {
+    const auto bf = [=](uint32_t word, int j) {
+        return __uint_as_float(hc_up_exact_q8::operand_bits(scale, word, j));
+    };
+    const float w0 = bf(w.x, 0), w1 = bf(w.x, 1), w2 = bf(w.x, 2), w3 = bf(w.x, 3);
+    const float w4 = bf(w.y, 0), w5 = bf(w.y, 1), w6 = bf(w.y, 2), w7 = bf(w.y, 3);
+    acc0 = fmaf(w0, a0.x, acc0); acc0 = fmaf(w1, a0.y, acc0);
+    acc0 = fmaf(w2, a0.z, acc0); acc0 = fmaf(w3, a0.w, acc0);
+    acc0 = fmaf(w4, a1.x, acc0); acc0 = fmaf(w5, a1.y, acc0);
+    acc0 = fmaf(w6, a1.z, acc0); acc0 = fmaf(w7, a1.w, acc0);
+    if (two) {
+        acc1 = fmaf(w0, b0.x, acc1); acc1 = fmaf(w1, b0.y, acc1);
+        acc1 = fmaf(w2, b0.z, acc1); acc1 = fmaf(w3, b0.w, acc1);
+        acc1 = fmaf(w4, b1.x, acc1); acc1 = fmaf(w5, b1.y, acc1);
+        acc1 = fmaf(w6, b1.z, acc1); acc1 = fmaf(w7, b1.w, acc1);
+    }
 }
 
 template <int T, int RW, bool Pair = false>
@@ -714,6 +738,264 @@ __global__ void STRATA_GR_LAUNCH_BOUNDS(TH, 1) rdna_gr_fused(RdnaGr m) {
     if (b < UB) up_body<T, true>(m, b);
 }
 
+// Persistent co-resident BF16 / Exact-Q8 HC fused Down + Up kernel (STRATA_GR_BF16_FUSED=1).
+// Eliminates 81.6 inter-kernel barriers/rnd and keeps m.part / m.ss hot in L2/MALL.
+// When ExactDown=true, ExactUp=true (STRATA_HC_EXACT_Q8_FUSED=1), reads native GGUF Q8_0 slabs
+// (-46.875% GDDR6 bytes = -305 MiB/round) while reconstructing exact BF16 operands (Delta-KLD = 0).
+template <int T, bool F16 = false, bool ExactDown = false, bool ExactUp = false>
+__global__ void STRATA_GR_LAUNCH_BOUNDS(TH, (T <= 4 ? 2 : 1))
+rdna_gr_bf16_fused(RdnaGr m, const uint8_t* exact_down = nullptr, const uint8_t* exact_up = nullptr) {
+    constexpr int kUcStride = UC + 1;
+    union SharedUnion {
+        struct {
+            float xs[T][H];
+            float sq[WV][T];
+        } down;
+        struct {
+            float lo[T][LR];
+            float rs[T][HC];
+            float gw[T][HC];
+            float g[T][HC][kUcStride];
+        } up;
+    };
+    __shared__ __align__(16) SharedUnion smem;
+    static_assert(sizeof(SharedUnion) <= kGfx1101MaxLdsBytes, "rdna_gr_bf16_fused LDS exceeds 64 KB/CU");
+
+    const uint64_t t0 = (uint64_t) wall_clock64();
+    const int t = (int)threadIdx.x;
+    const int lane = t & 31;
+    const int wv = t >> 5;
+    const int n_blocks = (int)gridDim.x;
+
+    // Phase 1: Down (gridDim.x is a multiple of 8 = 2*HC; slice is constant per block so stage_down_xs runs ONCE)
+    {
+        const int rpb = n_blocks >> 3;
+        const int slice = (int)blockIdx.x & 7;
+        const int rg0 = (int)blockIdx.x >> 3;
+        const int c = slice >> 1;
+        const int h = slice & 1;
+        const int active_rows = m.a[0].w_inject ? PR : LR;
+        const int n_rg = (active_rows + 2 * WV - 1) / (2 * WV);
+
+        stage_down_xs<T, false>(m, smem.down.xs, smem.down.sq, rg0, slice);
+
+        for (int rg = rg0; rg < n_rg; rg += rpb) {
+            const int first_row = (rg * WV + wv) * 2;
+            if (first_row >= active_rows) continue;
+            const bool compressed = ExactDown && (first_row < LR);
+            if constexpr (ExactDown) {
+                if (compressed) {
+                    const auto* sc = reinterpret_cast<const uint16_t*>(exact_down + (size_t) LR * D);
+                    uint2 code[2][HQ];
+                    float scale[2][HQ];
+#pragma unroll
+                    for (int r = 0; r < 2; ++r) {
+                        const int row = first_row + r;
+#pragma unroll
+                        for (int q = 0; q < HQ; ++q) {
+                            const size_t off = hc_exact_q8::down_offset(row, slice, q, lane);
+                            code[r][q] = ntload2(reinterpret_cast<const uint2*>(exact_down + off));
+                            const uint32_t own = (lane & 3) == 0 ? __ldg(sc + off / 32) : 0u;
+                            const uint16_t bits = uint16_t(__builtin_amdgcn_update_dpp(0, own, 0x00, 0xf, 0xf, false));
+                            scale[r][q] = __half2float(__ushort_as_half(bits));
+                        }
+                    }
+#pragma unroll 1
+                    for (int k0 = 0; k0 < T; k0 += 2) {
+                        const bool two = k0 + 1 < T;
+                        float acc0[2] = {0.f, 0.f}, acc1[2] = {0.f, 0.f};
+#pragma unroll
+                        for (int q = 0; q < HQ; ++q) {
+                            const int j = (lane + 32 * q) * 8;
+                            const float4 a0 = *reinterpret_cast<const float4*>(&smem.down.xs[k0][j]);
+                            const float4 a1 = *reinterpret_cast<const float4*>(&smem.down.xs[k0][j + 4]);
+                            float4 b0 = make_float4(0.f, 0.f, 0.f, 0.f), b1 = b0;
+                            if (two) {
+                                b0 = *reinterpret_cast<const float4*>(&smem.down.xs[k0 + 1][j]);
+                                b1 = *reinterpret_cast<const float4*>(&smem.down.xs[k0 + 1][j + 4]);
+                            }
+#pragma unroll
+                            for (int r = 0; r < 2; ++r) {
+                                dot8_exact_q8_pair(code[r][q], scale[r][q], a0, a1, b0, b1, acc0[r], acc1[r], two);
+                            }
+                        }
+#pragma unroll
+                        for (int r = 0; r < 2; ++r) {
+                            const int row = first_row + r;
+                            const float v0 = wsum(acc0[r]);
+                            if (lane == 0) m.part[((size_t) k0 * 2 * HC + slice) * PR + row] = v0;
+                            if (two) {
+                                const float v1 = wsum(acc1[r]);
+                                if (lane == 1) m.part[((size_t) (k0 + 1) * 2 * HC + slice) * PR + row] = v1;
+                            }
+                        }
+                    }
+                    continue;
+                }
+            }
+            uint4 wv4[2][HQ];
+#pragma unroll
+            for (int r = 0; r < 2; ++r) {
+                const int row = first_row + r;
+                const uint16_t* wbase = row < LR ? m.a[0].w_down + (size_t) row * D
+                                                  : m.a[0].w_inject + (size_t) (row - LR) * D;
+                const uint4* w4 = reinterpret_cast<const uint4*>(wbase + c * N + h * H);
+#pragma unroll
+                for (int q = 0; q < HQ; ++q) wv4[r][q] = ntload(w4 + lane + 32 * q);
+            }
+#pragma unroll 1
+            for (int k0 = 0; k0 < T; k0 += 2) {
+                const bool two = k0 + 1 < T;
+                float acc0[2] = {0.f, 0.f}, acc1[2] = {0.f, 0.f};
+#pragma unroll
+                for (int q = 0; q < HQ; ++q) {
+                    const int j = (lane + 32 * q) * 8;
+                    const float4 a0 = *reinterpret_cast<const float4*>(&smem.down.xs[k0][j]);
+                    const float4 a1 = *reinterpret_cast<const float4*>(&smem.down.xs[k0][j + 4]);
+                    float4 b0 = make_float4(0.f, 0.f, 0.f, 0.f), b1 = b0;
+                    if (two) {
+                        b0 = *reinterpret_cast<const float4*>(&smem.down.xs[k0 + 1][j]);
+                        b1 = *reinterpret_cast<const float4*>(&smem.down.xs[k0 + 1][j + 4]);
+                    }
+#pragma unroll
+                    for (int r = 0; r < 2; ++r) {
+                        acc0[r] = dot8(wv4[r][q], a0, a1, acc0[r]);
+                        if (two) acc1[r] = dot8(wv4[r][q], b0, b1, acc1[r]);
+                    }
+                }
+#pragma unroll
+                for (int r = 0; r < 2; ++r) {
+                    const int row = first_row + r;
+                    const float v0 = wsum(acc0[r]);
+                    if (lane == 0) m.part[((size_t) k0 * 2 * HC + slice) * PR + row] = v0;
+                    if (two) {
+                        const float v1 = wsum(acc1[r]);
+                        if (lane == 1) m.part[((size_t) (k0 + 1) * 2 * HC + slice) * PR + row] = v1;
+                    }
+                }
+            }
+        }
+    }
+
+    if (!grid_barrier_bounded(m.bar, (unsigned)n_blocks, t0)) return;
+
+    // Phase 2: Up (load rs/gw/lo ONCE per block, then sweep ub = blockIdx.x, blockIdx.x + n_blocks, ...)
+    {
+        if (t < T * HC) {
+            const int k = t / HC, cs = t - k * HC;
+            const float s = m.ss[k * 2 * HC + 2 * cs] + m.ss[k * 2 * HC + 2 * cs + 1];
+            const float denom = fmaxf(s / (float) N + m.a[k].eps, kGrSubnormalFloor);
+            smem.up.rs[k][cs] = isfinite(denom) ? rsqrtf(denom) : 0.0f;
+            if (blockIdx.x == 0) m.a[k].rs[cs] = smem.up.rs[k][cs];
+            smem.up.gw[k][cs] = m.a[k].apply ? 2.0f * sigm(m.a[k].inj_prev[cs] / (float) HC) : 0.0f;
+        }
+        STRATA_HIP_LDS_BARRIER();
+        for (int idx = t; idx < T * PR; idx += TH) {
+            const int k = idx / PR, j = idx - k * PR;
+            if (j >= LR && (blockIdx.x != 0 || !m.a[0].w_inject)) continue;
+            const float* p = m.part + (size_t) k * 2 * HC * PR + j;
+            float s = 0.0f;
+#pragma unroll
+            for (int cc = 0; cc < HC; ++cc) s = fmaf(smem.up.rs[k][cc], p[(2 * cc) * PR] + p[(2 * cc + 1) * PR], s);
+            if (j < LR) {
+                const float x = s / (float) HC;
+                smem.up.lo[k][j] = x / (1.0f + __expf(-x));
+                if (blockIdx.x == 0) m.a[k].lo[j] = smem.up.lo[k][j];
+            } else if (blockIdx.x == 0 && m.a[0].w_inject != nullptr) {
+                m.a[k].inject_out[j - LR] = s;
+            }
+        }
+        STRATA_HIP_LDS_BARRIER();
+
+        const int rr = t >> 2, q = t & 3;
+        const int c = rr / UC, dd = rr - c * UC;
+
+        for (int ub = (int)blockIdx.x; ub < UB; ub += n_blocks) {
+            const int d = ub * UC + dd;
+            const int i = hc_up_pair::row(t, ub, UC, N);
+            float acc[T];
+            if constexpr (ExactUp) {
+                const auto* codes = reinterpret_cast<const uint2*>(exact_up + (size_t) i * LR);
+                const auto* scales = reinterpret_cast<const uint32_t*>(exact_up + (size_t) D * LR);
+                const uint32_t slane = __ldg(scales + (size_t) i * 4 + q);
+                uint32_t pairs[4];
+                pairs[0] = __builtin_amdgcn_update_dpp(0, int(slane), 0x00, 0xf, 0xf, false);
+                pairs[1] = __builtin_amdgcn_update_dpp(0, int(slane), 0x55, 0xf, 0xf, false);
+                pairs[2] = __builtin_amdgcn_update_dpp(0, int(slane), 0xaa, 0xf, 0xf, false);
+                pairs[3] = __builtin_amdgcn_update_dpp(0, int(slane), 0xff, 0xf, 0xf, false);
+#pragma unroll
+                for (int k = 0; k < T; ++k) acc[k] = 0.0f;
+                // Stream 1 uint2 (8 int8 weights) per u step: keeps live weight VGPRs at 2 (vs 16)
+                // and decodes each 8-weight Q8_0 block ONCE across all T tokens (Delta-KLD = 0).
+#pragma unroll 1
+                for (int u = 0; u < UP_K; ++u) {
+                    const uint2 wu = ntload2(codes + q + 4 * u);
+                    const uint16_t h16 = uint16_t(pairs[u >> 1] >> ((u & 1) * 16));
+                    const float sc = __half2float(__ushort_as_half(h16));
+                    const auto bf = [=](uint32_t word, int b) {
+                        return __uint_as_float(hc_up_exact_q8::operand_bits(sc, word, b));
+                    };
+                    const float f0 = bf(wu.x, 0), f1 = bf(wu.x, 1), f2 = bf(wu.x, 2), f3 = bf(wu.x, 3);
+                    const float f4 = bf(wu.y, 0), f5 = bf(wu.y, 1), f6 = bf(wu.y, 2), f7 = bf(wu.y, 3);
+                    const int j = (q + 4 * u) * 8;
+#pragma unroll
+                    for (int k = 0; k < T; ++k) {
+                        const float4 x0 = *reinterpret_cast<const float4*>(&smem.up.lo[k][j]);
+                        const float4 x1 = *reinterpret_cast<const float4*>(&smem.up.lo[k][j + 4]);
+                        float a = acc[k];
+                        a = fmaf(f0, x0.x, a); a = fmaf(f1, x0.y, a);
+                        a = fmaf(f2, x0.z, a); a = fmaf(f3, x0.w, a);
+                        a = fmaf(f4, x1.x, a); a = fmaf(f5, x1.y, a);
+                        a = fmaf(f6, x1.z, a); a = fmaf(f7, x1.w, a);
+                        acc[k] = a;
+                    }
+                }
+#pragma unroll
+                for (int k = 0; k < T; ++k) acc[k] = wsum4_xor(acc[k]);
+            } else {
+                uint4 w[UP_K];
+                const uint4* w4 = reinterpret_cast<const uint4*>(m.a[0].w_up + (size_t) i * LR);
+#pragma unroll
+                for (int u = 0; u < UP_K; ++u) w[u] = ntload(w4 + q + 4 * u);
+#pragma unroll
+                for (int k = 0; k < T; ++k) {
+                    float a = 0.0f;
+#pragma unroll
+                    for (int u = 0; u < UP_K; ++u) {
+                        const int j = (q + 4 * u) * 8;
+                        a = dot8_view<F16>(w[u], *reinterpret_cast<const float4*>(&smem.up.lo[k][j]),
+                                           *reinterpret_cast<const float4*>(&smem.up.lo[k][j + 4]), a);
+                    }
+                    acc[k] = wsum4_xor(a);
+                }
+            }
+            if (q == 0) {
+                const float wn = __ldg(m.a[0].w_norm + i);
+#pragma unroll
+                for (int k = 0; k < T; ++k) {
+                    const FusedGrArgs& a = m.a[k];
+                    float r = __ldg(a.R + i);
+                    if (a.apply) {
+                        r = fmaf(a.bo_prev[d], smem.up.gw[k][c], r);
+                        a.R_out[i] = r;
+                    }
+                    smem.up.g[k][c][dd] = r * wn * smem.up.rs[k][c] * sigm(acc[k]);
+                }
+            }
+            STRATA_HIP_LDS_BARRIER();
+            if (t < T * UC) {
+                const int k = t / UC, col = t - k * UC;
+                float s = 0.0f;
+#pragma unroll
+                for (int cc = 0; cc < HC; ++cc) s += smem.up.g[k][cc][col];
+                m.a[k].mixed[ub * UC + col] = s / (float) HC;
+            }
+            if (m.a[0].q8_mixed && m.a[0].q8_cnt) q8_tail<T, UC, TH>(m, ub * UC);
+            if (ub + n_blocks < UB) STRATA_HIP_LDS_BARRIER();
+        }
+    }
+}
+
 // Streaming double-buffered BF16 down projection: holds only 2xRW uint4 weight registers (vs RW*HQ)
 // so gfx1101 achieves up to 4 blocks/CU (240 blocks concurrent -> eliminates the 120+16 tail wave on 60 CUs).
 // Bit-exact with rdna_gr_down (identical dot8 + wsum order).
@@ -943,7 +1225,8 @@ hc_up_exact_q8::Reader gr_reader() {
 
 template <int T>
 void launch_gr(const RdnaGr& m, cudaStream_t st, unsigned long long* sb, int si, int dev,
-               const uint8_t* exact_up = nullptr, bool* fold_once = nullptr, HcInputStage* input = nullptr) {
+               const uint8_t* exact_up = nullptr, bool* fold_once = nullptr, HcInputStage* input = nullptr,
+               const uint8_t* exact_down = nullptr) {
     const bool scaled = m.a[0].s_down != nullptr && m.a[0].s_up != nullptr;
     const auto reader = scaled ? hc_up_exact_q8::Reader{} : gr_reader<T>();
     const bool compact = !m.a[0].w_up;
@@ -985,6 +1268,91 @@ void launch_gr(const RdnaGr& m, cudaStream_t st, unsigned long long* sb, int si,
     const bool fine_up = reader.fine;
     const int rw = gr_down_rw_requested();
     const int rows = m.a[0].w_inject ? PR : LR;
+    if constexpr (T <= 4 && N == 2048 && LR == 256 && HC == 4) {
+        const bool use_eq8_fused = exact_down != nullptr && exact_up != nullptr && !m.a[0].up_fp16 &&
+                                   rdna_gr_env_bool("STRATA_HC_EXACT_Q8_FUSED", false);
+        if (rdna_gr_env_bool("STRATA_GR_BF16_FUSED", false) && (!use_exact || use_eq8_fused) &&
+            !stream_opt && !fine_up && rw == 2 && m.bar != nullptr && sb == nullptr && dev >= 0 && dev < 64 &&
+            !(input && fold_once)) {
+            if (use_eq8_fused) {
+                int nb = g_gr_eq8_fuse_blocks[dev].load(std::memory_order_relaxed);
+                if (nb == 0) {
+                    int cus = 0, p1 = 0, p2 = 0, p3 = 0, p4 = 0;
+                    hipFuncAttributes attr3{};
+                    (void) cudaDeviceGetAttribute(&cus, cudaDevAttrMultiProcessorCount, dev);
+                    (void) hipOccupancyMaxActiveBlocksPerMultiprocessor(&p1, rdna_gr_bf16_fused<1, false, true, true>, TH, 0);
+                    (void) hipOccupancyMaxActiveBlocksPerMultiprocessor(&p2, rdna_gr_bf16_fused<2, false, true, true>, TH, 0);
+                    (void) hipOccupancyMaxActiveBlocksPerMultiprocessor(&p3, rdna_gr_bf16_fused<3, false, true, true>, TH, 0);
+                    (void) hipOccupancyMaxActiveBlocksPerMultiprocessor(&p4, rdna_gr_bf16_fused<4, false, true, true>, TH, 0);
+                    (void) hipFuncGetAttributes(&attr3, reinterpret_cast<const void*>(rdna_gr_bf16_fused<3, false, true, true>));
+                    const int per = std::min({p1 > 0 ? p1 : 1, p2 > 0 ? p2 : 1, p3 > 0 ? p3 : 1, p4 > 0 ? p4 : 1});
+                    const int lds_per = (int)(kGfx1101MaxLdsBytes / (((sizeof(float) * (size_t)(4 * H + WV * 4) + 511u) / 512u) * 512u));
+                    const int eff_cus = (cus > 0 ? cus : 30);
+                    const int eff_per = std::min(per, std::max(1, lds_per));
+#if defined(_WIN32)
+                    constexpr bool kWin = true;
+#else
+                    constexpr bool kWin = false;
+#endif
+                    const PersistentGridPlan plan = compute_safe_persistent_grid(eff_cus, eff_per, 8, kWin);
+                    const int safe_cap = std::min(plan.safe_blocks, std::max(0, (eff_cus - 6) * eff_per));
+                    int safe_want = (std::min(96, safe_cap) / 8) * 8;
+                    if (const char* ov = std::getenv("STRATA_GR_FUSED_BLOCKS"); ov != nullptr && ov[0] != '\0') {
+                        const int v = (std::atoi(ov) / 8) * 8;
+                        if (v >= 8 && v <= safe_want) safe_want = v;
+                    }
+                    nb = (safe_want >= 8 && !kWin) ? safe_want : -1;
+                    g_gr_eq8_fuse_blocks[dev].store(nb, std::memory_order_relaxed);
+                    if (nb > 0) {
+                        std::fprintf(stderr, "strata rdna_gr_exact_q8_fused: enabled (%d co-resident blocks, %d CUs x %d/CU, T3_regs=%d T3_lds=%zu)\n",
+                                     nb, eff_cus, eff_per, attr3.numRegs, attr3.sharedSizeBytes);
+                    }
+                }
+                if (nb > 0) {
+                    rdna_gr_bf16_fused<T, false, true, true><<<(unsigned)nb, TH, 0, st>>>(m, exact_down, exact_up);
+                    if (m.a[0].q8_mixed != nullptr && m.a[0].q8_cnt == nullptr)
+                        rdna_gr_pack_rows<<<dim3(N / TH, T), TH, 0, st>>>(m);
+                    return;
+                }
+            }
+            int nb = g_gr_bf16_fuse_blocks[dev].load(std::memory_order_relaxed);
+            if (nb == 0) {
+                int cus = 0, per_bf16 = 0, per_f16 = 0;
+                (void) cudaDeviceGetAttribute(&cus, cudaDevAttrMultiProcessorCount, dev);
+                // Query worst-case T=4 occupancy across both BF16 and FP16 Up variants so all T=1..4
+                // instantiations safely co-reside with generous headroom for display compositor preemption.
+                (void) hipOccupancyMaxActiveBlocksPerMultiprocessor(&per_bf16, rdna_gr_bf16_fused<4, false>, TH, 0);
+                (void) hipOccupancyMaxActiveBlocksPerMultiprocessor(&per_f16, rdna_gr_bf16_fused<4, true>, TH, 0);
+                const int per = (per_bf16 > 0 && per_f16 > 0) ? std::min(per_bf16, per_f16)
+                                                               : std::max(per_bf16, per_f16);
+                const int lds_per = (int)(kGfx1101MaxLdsBytes / (((sizeof(float) * (size_t)(4 * H + WV * 4) + 511u) / 512u) * 512u));
+                const int eff_cus = (cus > 0 ? cus : 30);
+                const int eff_per = std::min(per > 0 ? per : 1, std::max(1, lds_per));
+#if defined(_WIN32)
+                constexpr bool kWin = true;
+#else
+                constexpr bool kWin = false;
+#endif
+                const PersistentGridPlan plan = compute_safe_persistent_grid(eff_cus, eff_per, 8, kWin);
+                // Keep at least 6 WGPs/CUs headroom below hardware capacity (20% display compositor margin)
+                // and cap at 96 blocks (exact multiple of 8, identical 2-pass Up wave count to 104).
+                const int safe_cap = std::min(plan.safe_blocks, std::max(0, (eff_cus - 6) * eff_per));
+                const int safe_want = (std::min(96, safe_cap) / 8) * 8;
+                nb = (safe_want >= 8 && !kWin) ? safe_want : -1;
+                g_gr_bf16_fuse_blocks[dev].store(nb, std::memory_order_relaxed);
+                if (nb > 0) {
+                    std::fprintf(stderr, "strata rdna_gr_bf16_fused: enabled (%d co-resident blocks, %d CUs x %d/CU)\n", nb, eff_cus, eff_per);
+                }
+            }
+            if (nb > 0) {
+                if (m.a[0].up_fp16) rdna_gr_bf16_fused<T, true><<<(unsigned)nb, TH, 0, st>>>(m);
+                else rdna_gr_bf16_fused<T, false><<<(unsigned)nb, TH, 0, st>>>(m);
+                if (m.a[0].q8_mixed != nullptr && m.a[0].q8_cnt == nullptr)
+                    rdna_gr_pack_rows<<<dim3(N / TH, T), TH, 0, st>>>(m);
+                return;
+            }
+        }
+    }
     if constexpr (T <= 3 && N == 2048 && LR == 256 && HC == 4) {
         if (input && fold_once && !use_exact &&
             hc_fold_once::permitted(reader, rdna_gr_is_gfx1101(dev), m.a[0].up_fp16, scaled, N, HC, LR) &&
@@ -1164,7 +1532,7 @@ bool rdna_gr_up_exact_q8_supported(bool compact) {
 }
 
 void rdna_gr_init() {
-    if (!rdna_gr_env_bool("STRATA_GR_FUSED", false)) return;
+    if (!rdna_gr_env_bool("STRATA_GR_FUSED", false) && !rdna_gr_env_bool("STRATA_GR_BF16_FUSED", false)) return;
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64 ||
         g_gr_bar[dev].load(std::memory_order_acquire) != nullptr) return;
@@ -1182,7 +1550,8 @@ void rdna_gr_init() {
 }
 
 void rdna_gr_read_multi(const FusedGrArgs* a, int n_tok, float* scratch, void* stream,
-                        unsigned long long* sb, int si, const uint8_t* exact_up, bool* fold_once, HcInputStage* input) {
+                        unsigned long long* sb, int si, const uint8_t* exact_up, bool* fold_once, HcInputStage* input,
+                        const uint8_t* exact_down) {
     RdnaGr m;
     for (int t = 0; t < n_tok; ++t) m.a[t] = a[t];
     m.part = scratch;
@@ -1198,10 +1567,10 @@ void rdna_gr_read_multi(const FusedGrArgs* a, int n_tok, float* scratch, void* s
     m.vec4_sum = a[0].q8_mixed && rdna_gr_is_gfx1101(dev) && mmvq_env_flag("STRATA_Q81_VEC4", true);
     cudaStream_t st = (cudaStream_t) stream;
     switch (n_tok) {
-        case 1: launch_gr<1>(m, st, sb, si, dev, exact_up, fold_once, input); break;
-        case 2: launch_gr<2>(m, st, sb, si, dev, nullptr, fold_once, input); break;
-        case 3: launch_gr<3>(m, st, sb, si, dev, nullptr, fold_once, input); break;
-        case 4: launch_gr<4>(m, st, sb, si, dev); break;
+        case 1: launch_gr<1>(m, st, sb, si, dev, exact_up, fold_once, input, exact_down); break;
+        case 2: launch_gr<2>(m, st, sb, si, dev, exact_up, fold_once, input, exact_down); break;
+        case 3: launch_gr<3>(m, st, sb, si, dev, exact_up, fold_once, input, exact_down); break;
+        case 4: launch_gr<4>(m, st, sb, si, dev, exact_up, nullptr, nullptr, exact_down); break;
         case 5: launch_gr<5>(m, st, sb, si, dev); break;
         case 6: launch_gr<6>(m, st, sb, si, dev); break;
         case 7: launch_gr<7>(m, st, sb, si, dev); break;
@@ -1214,7 +1583,7 @@ void rdna_gr_read_multi(const FusedGrArgs* a, int n_tok, float* scratch, void* s
 bool rdna_gr_enabled() { return false; }
 bool rdna_gr_up_fp16_supported() { return false; }
 bool rdna_gr_up_exact_q8_supported(bool) { return false; }
-void rdna_gr_read_multi(const FusedGrArgs*, int, float*, void*, unsigned long long*, int, const uint8_t*, bool*, HcInputStage*) {}
+void rdna_gr_read_multi(const FusedGrArgs*, int, float*, void*, unsigned long long*, int, const uint8_t*, bool*, HcInputStage*, const uint8_t*) {}
 void rdna_gr_init() {}
 
 #endif

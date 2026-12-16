@@ -1042,3 +1042,39 @@ Base `705f45635` (QSA rounding fix relinked and verified 9/9 HIP parity tests PA
 - **CI & Formal Verification:** `~/.elan/bin/lean proofs/lean/StrataOptProofs.lean` (**16 theorems, 0 errors**), `python3 tools/ci_hardware_free_all.py --quick` (**8/8 PASS**).
 - **Remaining Gap to First-Target Spec (`260` plain / `1,000` spec / `12,000` 8K prefill / `1M` ctx):** Spec decode reached `180.68 tok/s` Code / `156.44 tok/s` JA (5.5× below `1,000 tok/s`; 1-layer `mtp-heretic` plateaus at `~2.44 tok/rnd`, requiring multi-step DFlash2 `B=8` drafter as proven at `445–535 tok/s` in `ROCm/plasm`, plus iGPU headless `15872 MiB` so full 32K+ context keeps `>1,500 MiB` free VRAM).
 
+## 2026-12-16 Session 5 — Zero-LUT/Zero-Spill `head_screen_2bit`, Multi-WGP Parallel `router_top10_resident_plan`, `72`-Block LDS-Safe `rdna_gr_bf16_fused`, Low-VGPR `native_gu_fused` (`OCC=4`) & DFlash2 Bring-Up → **`194.44 tok/s` Code / `168.65 tok/s` JA** (100% Bit-Exact) on Linux Display (`15360 MiB`, `COMPUTE`)
+
+Base `d84d2d5b5`, Ubuntu 24.04.5 LTS + apt ROCm 10.2 (`gfx1101`, `manual` + `pp_power_profile_mode=5 COMPUTE`), display on RX 7800 XT (`STRATA_HIP_SAFE_CAP_MIB=15360`, idle VRAM `747.4 MiB`), `MemorySwapMax=0`, `SWAP: 0 0` (`0-SSD PASS`). Assets: Swift Qwen4 Heretic `GSQ-RCO-IQ3_XXS` single-GGUF trunk + direct `PLE-Q8_0` + `mtp-heretic` (`--mtp-q4 head`, `draft_vocab_ja_code_95k.bin`, `--spec 3 --suffix-draft 3 --lookup-max-t 0`, no LoRA), inputs `/tmp/swift-inj4/{code,ja}.ids`.
+
+### 1. Pure-GPU Structural Kernel Upgrades (All Opt-In, 100% Bit-Exact, Lean 4 Verified Theorems 17–22)
+1. **Zero-LUT, Zero-Bank-Conflict, Zero-Spill `head_screen_2bit.cu`** (`STRATA_HEAD_SCREEN_2BIT=1`, Lean 4 Theorem 17):
+   - Replaced `s_lut[256]` + 16-way bank-conflicted `s_xqs[T][512]` with byte-striped 2-bit codes `q ∈ {0,1,2,3}` representing `(2*q - 3) ∈ {-3,-1,+1,+3}`, decoded via `(word >> (2*k)) & 0x03030303u` directly into RDNA3 `sudot4`, NT loads, register-hoisted `T <= 2`, transposed bank-conflict-free LDS `s_xqs[T][16][32]` for `T = 3..8`, two-half unpack (eliminating `48 B` flat-scratch spill at `T=3`), `maxT = 8`, and configurable `STRATA_HEAD_SCREEN_TOPK=256|512`.
+   - `rocprofv3`: `head_screen_2bit_p1_kernel<3>` dropped **`821.2 us → 331.7 us` (`2.48× faster`, `-489.5 us/rnd`)** before zero-spill cleanup; `K=256` and `K=512` gave identical output hashes (`a35687824c45` / `e83f823436ef`).
+2. **Multi-WGP Parallel `router_top10_resident_plan`** (`STRATA_FUSE_ROUTER_PLAN=1`, `router_top10.cu` + `verify_record_ffn.inl`, Lean 4 Theorems 18 & 20):
+   - Fused `router_top10_w32_256` + `resident_plan` into a single launch (`-40` launches/rnd), launching `gridDim.x = n_tokens` blocks (`NT = 256`) so all `T` tokens evaluate exact FP64 `exp(double)` in parallel across distinct WGPs (`3×` faster FP64 exp at `T=3`), with agent-scope `ACQ_REL` self-resetting last-block arrival counter running `resident_plan`.
+3. **LDS-Safe Persistent Co-Resident BF16 HC Fused Down+Up** (`STRATA_GR_BF16_FUSED=1`, `rdna_gr.cu`, Lean 4 Theorems 19 & 22):
+   - Fused `rdna_gr_down` + `grid_barrier_bounded` + `rdna_gr_up` (`-81.6` inter-kernel barriers/rnd).
+   - Fixed RDNA3 `T=4` LDS co-residency (`16,512 B` → `16,896 B` aligned → `lds_per = floor(65536 / 16896) = 3` blocks/CU, `(30 - 6) * 3 = 72` co-resident blocks with `6 WGPs` compositor margin), eliminating `T=4` persistent-barrier stalls (DFlash2 `conf0.35_cap4` recovered `42.22 → 155.99 tok/s`, `3.69×`!).
+4. **Low-VGPR MoE Fused Gate+Up+SwiGLU+Q8 (`STRATA_EXP_MODE_DEC=8`, `STRATA_GU_FUSED_OCC=4`) + Fused GDN History Commit (`STRATA_GDN_FUSE_HISTORY=1`)**:
+   - Extended `MIN_BLOCKS=3|4` launch bounds in `iq_kernels.cu` to `TG = 16, 17, 21 (IQ3_S), 22 (IQ2_S)` (formerly `v=192..208` at `MIN_BLOCKS=2`).
+   - Added `STRATA_GDN_FUSE_HISTORY=1` alongside `STRATA_GDN_ROLLING_COMMIT=1` so all 30 GDN layers commit state + conv history in batched kernels.
+
+### 2. Real-Hardware 3-Run Median & Diagnostics (Ubuntu Display `15360 MiB`, `COMPUTE`, `Idle VRAM 747.4 MiB`)
+
+| Benchmark (`--spec 3 --suffix-draft 3`, `10,240/10,240` ALL-RESIDENT, `SWAP: 0 0`) | Session 4 Record (`d84d2d5b5`) | **Session 5 Record (Phase 5B)** | Delta vs Session 4 | Parity / VRAM |
+|---|---:|---:|---:|---|
+| **Code Spec 256 tok** (3-run median, bit-exact) | `180.68 tok/s` (peak `181.18`) | **`194.44 tok/s`** (`194.68 / 194.23 / 194.44`, `12.42 ms/rnd`) | **`+7.62%`** (`+13.76 tok/s`) | 3/3 bit-exact `a35687824c45`, `1,277 MiB` free |
+| **JA Spec 256 tok** (3-run median, bit-exact) | `156.44 tok/s` (peak `156.46`) | **`168.65 tok/s`** (`168.65 / 168.40 / 168.84`, `12.34 ms/rnd`) | **`+7.80%`** (`+12.21 tok/s`) | 3/3 bit-exact `e83f823436ef`, `1,273 MiB` free |
+| **DFlash2 Q4 (`RadixArk/Qwen4-35B-A3B-Dflash2`, `dflash2-q4.df2p`)** | — | **`155.99 tok/s`** (`cap4`, `12.82 ms/rnd`) / **`158.55 tok/s`** (`cap6`, `13.68 ms/rnd`) | `3.69×` vs pre-LDS-fix `42.22` | `hash=ed887c64d879`, `392 MiB` drafter VRAM (`-254 MiB` vs MTP) |
+
+### 3. Confirmed Opt-In / Rejections from Session 5 (Do Not Enable by Default on Display Mode)
+- **`STRATA_HC_EXACT_Q8_FUSED=1`** (Lean 4 Theorem 21, exact Q8_0 fused HC Down+Up, `-300 MiB/rnd` GDDR6 reads): **100% bit-exact** (`a35687824c45` / `e83f823436ef`, `T3_regs=123`, `T3_lds=12392`, 0 stalls), **but mirror mode (`+340 MiB` VRAM, free `1,277 → 936 MiB`, card `15,809 MiB`) triggered GTT paging and regressed to `175.05 / 151.52 tok/s`**. Keep opt-in / OFF on display mode until compact mode (`-150 MiB` net VRAM) or headless iGPU (`15872 MiB`).
+- **`STRATA_RDNA_KQ_ALL=1`**: Single-run Code hit `202.12 tok/s` (`1266.6 ms`, hash `059ffa2299f8`, `101` rounds), **but per-round latency was slower (`12.54 ms/rnd` vs bit-exact `12.42 ms/rnd`)** because it disabled `native_mmvq_fused`, and JA regressed on trajectory drift (`149.95` vs `153.36`). Keep OFF.
+- **`STRATA_GDN_VERIFY_RDNA3=1`**: Non-exact FMA order drifted JA from `124 → 135` rounds (`-7.2%`). Keep OFF.
+- **`STRATA_HIP_ROUTER_FAST_EXP=1` / `STRATA_HIP_ROUTER_LOGIT_FIRST=1` / `STRATA_EXP8_DYN_LDS_NT=1`**: Trajectory drift or slower (`-1.9%` to `-8.1%`). Keep OFF.
+
+- **Repro Env (Session 5 Best Bit-Exact Stack):**
+  `STRATA_HIP_SAFE_CAP_MIB=15360 STRATA_HC_Q8=0 STRATA_KV_FP8=0 STRATA_HIP_GRAPH=1 STRATA_VRAM_FIT_MODE=cap STRATA_PREFILL_CPU_SHARE=0 STRATA_SH_STREAM=1 STRATA_EXP_MODE_DEC=8 STRATA_DECODE_MEGA_FUSE=1 STRATA_QSA_DECODE_PERMLANE=1 STRATA_GDN_STATE_VEC2=1 STRATA_FUSE_DENSE_PROJ=1 STRATA_MTP_Q4_PACKED=1 STRATA_GDN_ROLLING_COMMIT=1 STRATA_GDN_FUSE_HISTORY=1 STRATA_GU_LDS_LOWVGPR=2 STRATA_GU_FUSED_OCC=4 STRATA_FETCH_REBASE=1 STRATA_FUSE_HITS=1 STRATA_MOE_RANK_DIRECT=1 STRATA_HEAD_SCREEN_2BIT=1 STRATA_FUSE_ROUTER_PLAN=1 STRATA_GR_BF16_FUSED=1` (plus `STRATA_PF_*` prefill switches).
+- **CI & Formal Verification:** `~/.elan/bin/lean proofs/lean/StrataOptProofs.lean` (**22/22 theorems PASS, 0 errors, 0 `sorry`**), `python3 tools/ci_hardware_free_all.py --quick` (**8/8 PASS**).
+- **Remaining Gap to First-Target Spec (`260` plain / `1,000` spec / `12,000` 8K prefill / `1M` ctx):** Spec decode reached **`194.44 tok/s` Code / `168.65 tok/s` JA** (`12.34–12.42 ms/rnd`, `5.14×` below `1,000 tok/s`). Next session must run pending **32K Needle 3/3**, **Plain `T=1` decode** (`--spec 5 --suffix-draft 0 --mtp-max-t 1` without `--mtp`), **18-task quality evaluation** (`tools/task_quality_harness.py`), fresh **`rocprofv3`** trace, then test **Heretic/Agent-matched DFlash2 drafters** (`dari-ai/Qwen4-35B-A3B-DFlash2-Agent` / `BlackwellBoy/Qwen4-35B-A3B-BE-DFlash2`), **Compact Exact-Q8 HC Up** (`-150 MiB` net VRAM), **8K prefill**, and **headless iGPU (`15872 MiB`)**.
+

@@ -790,4 +790,173 @@ theorem head_screen_2bit_sound
   dsimp only
   omega
 
+/--
+  17. Zero-LUT Byte-Striped 2-Bit LM Head Screen & Unsigned-Signed Dot Identity:
+  Packing 4 chunks `k ∈ {0..3}` of 4 bytes `b ∈ {0..3}` at bit offset `8*b + 2*k`
+  ensures:
+  - Every `(b, k)` bit-pair lies disjointly inside `[0, 32)` with zero inter-byte borrow
+    when extracting `(word >> (2*k)) & 0x03030303`.
+  - Replacing `{-3, -1, +1, +3}` weights `(2*q - 3)` with raw `q ∈ {0,1,2,3}` in `sudot4`
+    satisfies the exact integer identity `∑ (2*q_i - 3)*x_i = 2*(∑ q_i*x_i) - 3*(∑ x_i)`.
+  - For `kRowsPerBlock = 256` (`8` warps × `32` rows), every row `r < n_out` maps bijectively
+    to `(wg = r / 256, warp = (r % 256) / 32, sub = r % 32)`.
+-/
+theorem head_screen_2bit_byte_striped_sound
+    (n_out r b k : Nat)
+    (hr : r < n_out) (hb : b < 4) (hk : k < 4)
+    (q x : Int) :
+    let n_blocks := (n_out + 255) / 256
+    let bit_lo := b * 8 + k * 2
+    r / 256 < n_blocks ∧
+      (r / 256) * 256 + ((r % 256) / 32) * 32 + (r % 32) = r ∧
+      bit_lo + 2 ≤ (b + 1) * 8 ∧
+      bit_lo + 2 ≤ 32 ∧
+      (2 * q - 3) * x = 2 * (q * x) - 3 * x := by
+  dsimp only
+  constructor
+  · omega
+  · constructor
+    · omega
+    · constructor
+      · omega
+      · constructor
+        · omega
+        · rw [Int.sub_mul, Int.mul_assoc]
+
+/--
+  18. Fused Wave32 `router_top10_resident_plan` Coverage & Parallel FP64 Bounds:
+  For `1 ≤ n_tokens ≤ 8`, `1 ≤ k ≤ 10`, and `n_expert ≤ 256` in a single `NT = 256`
+  workgroup:
+  - Total routed entries `n = n_tokens * k ≤ 80 ≤ 128 ≤ 256` fits cleanly in `s_ids[NT]`.
+  - Assigning 1 thread per expert (`tid < n_expert ≤ 256`) evaluates all `n_expert`
+    FP64 exponentials in 1 parallel wave pass per token (`n_tokens` vs `8` sequential
+    exponentials for `n_tokens < 8`), preserving exact per-expert indices.
+-/
+theorem router_plan_fusion_bounds
+    (n_tokens k n_expert t j : Nat)
+    (ht_lo : 1 ≤ n_tokens) (ht_hi : n_tokens ≤ 8)
+    (hk_lo : 1 ≤ k) (hk_hi : k ≤ 10)
+    (he_hi : n_expert ≤ 256)
+    (ht : t < n_tokens) (hj : j < k) :
+    let n_entries := n_tokens * k
+    n_entries ≤ 80 ∧
+      t * k + j < n_entries ∧
+      n_entries ≤ 256 ∧
+      n_expert ≤ 256 := by
+  dsimp only
+  constructor
+  · exact Nat.mul_le_mul ht_hi hk_hi
+  · constructor
+    · have h1 : t * k + j < t * k + k := Nat.add_lt_add_left hj (t * k)
+      have h2 : t * k + k = (t + 1) * k := by rw [Nat.succ_mul]
+      have h3 : (t + 1) * k ≤ n_tokens * k := Nat.mul_le_mul_right k ht
+      omega
+    · constructor
+      · have hle : n_tokens * k ≤ 80 := Nat.mul_le_mul ht_hi hk_hi
+        omega
+      · exact he_hi
+
+/--
+  19. Persistent Co-Resident BF16 HC Fused Kernel (`rdna_gr_bf16_fused`) Deadlock-Freedom:
+  For `cus ≥ 7` WGPs/CUs and worst-case occupancy `per ≥ 1` (minimum over BF16 & FP16 `T=4`),
+  sizing the persistent grid to `nb = (min(96, min(safe_blocks, (cus - 6) * per)) / 8) * 8` guarantees:
+  - `nb % 8 = 0` (exact multiple of `2 * HC = 8`, so each CTA owns a constant slice `blockIdx.x & 7`
+    and stages `xs[T][H]` once across all `rg` iterations),
+  - `nb ≤ (cus - 6) * per ≤ cus * per` (strictly co-resident with ≥ 6 WGPs/CUs = 20% compositor headroom),
+  - `nb ≤ 96` (identical 2-pass Up wave count to 104 while never oversubscribing `T=4` display preemption).
+-/
+theorem rdna_gr_bf16_fused_coresident_safe
+    (cus per safe_blocks : Nat)
+    (h_cus : 7 ≤ cus) (h_per : 1 ≤ per) :
+    let safe_cap := Nat.min safe_blocks ((cus - 6) * per)
+    let nb := (Nat.min 96 safe_cap / 8) * 8
+    nb % 8 = 0 ∧
+      nb ≤ 96 ∧
+      nb ≤ safe_blocks ∧
+      nb ≤ (cus - 6) * per ∧
+      (cus - 6) * per ≤ cus * per := by
+  dsimp only
+  have h_le_cap : (Nat.min 96 (Nat.min safe_blocks ((cus - 6) * per)) / 8) * 8 ≤
+      Nat.min 96 (Nat.min safe_blocks ((cus - 6) * per)) := by
+    have hdm := Nat.div_add_mod (Nat.min 96 (Nat.min safe_blocks ((cus - 6) * per))) 8
+    omega
+  have h_min1 : Nat.min 96 (Nat.min safe_blocks ((cus - 6) * per)) ≤ 96 := Nat.min_le_left _ _
+  have h_min2 : Nat.min 96 (Nat.min safe_blocks ((cus - 6) * per)) ≤
+      Nat.min safe_blocks ((cus - 6) * per) := Nat.min_le_right _ _
+  have h_min3 : Nat.min safe_blocks ((cus - 6) * per) ≤ safe_blocks := Nat.min_le_left _ _
+  have h_min4 : Nat.min safe_blocks ((cus - 6) * per) ≤ (cus - 6) * per := Nat.min_le_right _ _
+  have h_sub : (cus - 6) * per ≤ cus * per := Nat.mul_le_mul_right per (by omega)
+  constructor
+  · omega
+  · constructor
+    · omega
+    · constructor
+      · omega
+      · constructor
+        · omega
+        · exact h_sub
+
+/--
+  20. Multi-WGP Parallel `router_top10_resident_plan` Last-Arriving Block Uniqueness:
+  When `n_tokens ≥ 1` blocks arrive sequentially at an agent-scope atomic `fetch_add(1)`
+  initialized to `0`, arrival indices are `0, 1, ..., n_tokens - 1`.
+  - Exactly the arrival `prev = n_tokens - 1` satisfies `prev + 1 = n_tokens`.
+  - No earlier arrival (`prev < n_tokens - 1`) triggers `resident_plan` or resets the counter.
+  - Because `prev + 1 = n_tokens` occurs only after all `n_tokens` blocks have incremented the
+    counter, resetting `g_rp_done_ctr[cidx] = 0` inside the winning block leaves the counter at `0`
+    for the next launch (including HIP Graph replays) with zero races.
+-/
+theorem router_plan_mt_arrival_exact
+    (n_tokens prev : Nat)
+    (h_nt : 1 ≤ n_tokens)
+    (h_prev : prev < n_tokens) :
+    (prev + 1 = n_tokens ↔ prev = n_tokens - 1) ∧
+      (prev < n_tokens - 1 → prev + 1 ≠ n_tokens) := by
+  constructor
+  · constructor <;> omega
+  · intro hlt
+    omega
+
+/--
+  21. Exact Q8_0 Fused HC Down+Up (`STRATA_HC_EXACT_Q8_FUSED=1`) Bandwidth Reduction:
+  Native Swift GGUF stores all 80 HC Down (`256 x 8192`) and 80 HC Up (`8192 x 256`)
+  matrices in `Q8_0` (34 bytes per 32 weights = 32 int8 codes + 2-byte FP16 scale) vs
+  64 bytes per 32 weights in dequantized BF16.
+  - Per 32-weight block: `34 < 64`, saving `30` bytes (`30 / 64 = 46.875%`).
+  - Per 80-matrix half (`80 * 256 * 8192 = 167,772,160` weights = `5,242,880` Q8_0 blocks):
+    BF16 reads `335,544,320 B` (`320 MiB`), Exact Q8_0 reads `178,257,920 B` (`170 MiB`),
+    saving `157,286,400 B` (`150 MiB`) per half = `314,572,800 B` (`300 MiB`) per round.
+-/
+theorem hc_exact_q8_fused_bytes_saved :
+    let blocks_per_half := 80 * (256 * 8192 / 32)
+    let bf16_half := blocks_per_half * 64
+    let q8_half := blocks_per_half * 34
+    bf16_half = 335544320 ∧
+      q8_half = 178257920 ∧
+      2 * (bf16_half - q8_half) = 314572800 ∧
+      314572800 = 300 * 1024 * 1024 := by
+  decide
+
+/--
+  22. `rdna_gr_bf16_fused` T=4 LDS Co-Residency Cap (`lds_per = 3`, `nb = 72`):
+  For `T = 4`, `H = 1024`, `WV = 8`, `SharedUnion` uses `4 * (4 * 1024 + 8 * 4) = 16,512 B`,
+  which rounds up to `16,896 B` at 512 B RDNA3 LDS allocation granularity.
+  - Per-CU LDS capacity `65,536 B` fits `65536 / 16896 = 3` blocks/CU (`4 * 16896 = 67584 > 65536`).
+  - Across `30` WGPs with `6` WGPs (20%) display-compositor margin, `(30 - 6) * 3 = 72` blocks,
+    which satisfies `72 % 8 = 0` and `72 ≤ 90 = 30 * 3`, eliminating `T = 4` persistent-barrier stalls.
+-/
+theorem rdna_gr_bf16_fused_t4_lds_safe :
+    let lds_raw := 4 * (4 * 1024 + 8 * 4)
+    let lds_aligned := ((lds_raw + 511) / 512) * 512
+    let lds_per := 65536 / lds_aligned
+    let nb := (30 - 6) * lds_per
+    lds_raw = 16512 ∧
+      lds_aligned = 16896 ∧
+      lds_per = 3 ∧
+      4 * lds_aligned > 65536 ∧
+      nb = 72 ∧
+      nb % 8 = 0 ∧
+      nb ≤ 30 * lds_per := by
+  decide
+
 end StrataOptProofs

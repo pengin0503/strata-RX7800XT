@@ -1,5 +1,24 @@
 # Next Action — RX 7800 XT (`gfx1101`) Linux Runbook
 
+## Session 5 Update (2026-12-16) — **`194.44 tok/s` Code / `168.65 tok/s` JA** (100% Bit-Exact, 3-Run Median) via Zero-Spill 2-Bit `head_screen`, Multi-WGP `router_plan`, `72`-Block `rdna_gr_bf16_fused` & DFlash2 Bring-Up
+
+- **Completed (all opt-in, Lean 4 22/22 theorems PASS, CI 8/8 PASS, `SWAP: 0 0`):**
+  - Zero-LUT/zero-bank-conflict/zero-spill byte-striped `head_screen_2bit.cu` (`821.2 → 331.7 us` `2.48×`, `maxT=8`, configurable `K=256|512`).
+  - Multi-WGP parallel `router_top10_resident_plan` (`STRATA_FUSE_ROUTER_PLAN=1`, `gridDim.x=n_tokens`, agent-scope self-resetting arrival counter).
+  - LDS-safe `72`-block persistent `rdna_gr_bf16_fused` (`STRATA_GR_BF16_FUSED=1`, `6 WGPs` compositor margin, eliminated `T=4` stalls: DFlash2 `cap4` recovered `42.22 → 155.99 tok/s`).
+  - Low-VGPR `native_gu_fused` (`STRATA_EXP_MODE_DEC=8`, `STRATA_GU_FUSED_OCC=4`) + `STRATA_GDN_FUSE_HISTORY=1`.
+  - **3-Run Medians (Linux Display `15360 MiB`, `COMPUTE`, `1,273–1,277 MiB` free VRAM, `0` PCIe experts):**
+    - **Code Spec 256 tok:** **`194.44 tok/s`** (`194.68 / 194.23 / 194.44`, `12.42 ms/rnd`, **`+7.62%`** vs Session 4 `180.68`, **`+20.75%`** vs Win11 `161.03`, 3/3 bit-exact `a35687824c45`).
+    - **JA Spec 256 tok:** **`168.65 tok/s`** (`168.65 / 168.40 / 168.84`, `12.34 ms/rnd`, **`+7.80%`** vs Session 4 `156.44`, **`+33.40%`** vs Win11 `126.42`, 3/3 bit-exact `e83f823436ef`).
+    - **DFlash2 Q4 (`RadixArk/Qwen4-35B-A3B-Dflash2` → `~/models/heretic-iq3xxs/dflash2-q4.df2p`, `392 MiB` VRAM):** **`155.99 tok/s`** (`cap4`, `12.82 ms/rnd`) / **`158.55 tok/s`** (`cap6`, `13.68 ms/rnd`), `0` stalls (`hash=ed887c64d879`).
+    - **Opt-in `STRATA_HC_EXACT_Q8_FUSED=1` (mirror `+340 MiB`):** 100% bit-exact (`a35687824c45` / `e83f823436ef`), `0` stalls, but mirror VRAM spilled to GTT on display mode (`175.05 / 151.52 tok/s`) — keep OFF on display mode until compact mode (`-150 MiB` net VRAM) or headless `15872 MiB`.
+  - See [Session 5 ledger](RX7800XT_MEASURED_LEDGER.md#2026-12-16-session-5--zero-lutzero-spill-head_screen_2bit-multi-wgp-parallel-router_top10_resident_plan-72-block-lds-safe-rdna_gr_bf16_fused-low-vgpr-native_gu_fused-occ4--dflash2-bring-up--19444-toks-code--16865-toks-ja-100-bit-exact-on-linux-display-15360-mib-compute).
+- **Immediate Resume Queue (Next Session — driving toward `260 plain / 1,000 spec / 12,000 8K prefill / 1M ctx` + coequal quality):**
+  1. **Verification Gates for Session 5 Stack:** Run **32K Needle 3/3** (`needle.ids`), **Plain `T=1` decode** (without `--mtp`, using `--spec 5 --suffix-draft 0 --mtp-max-t 1` + `STRATA_FUSE_DENSE_T1=1`), **18-task Quality Harness** (`tools/task_quality_harness.py --compare-reports` vs `docs/bench-results/swift-quality-18task-base-20261215.json`), and fresh **`rocprofv3`** trace of the `12.42 ms/rnd` stack.
+  2. **Multi-Step DFlash2 Breakthrough (`300–500+ tok/s`):** Evaluate `dari-ai/Qwen4-35B-A3B-DFlash2-Agent` (reported `5.0+ tok/rnd` on coding/agent loops) and `BlackwellBoy/Qwen4-35B-A3B-BE-DFlash2` (uncensored derivative) via `terminal/tools/dflash2_pack.py --q4_0 --q4_0-selector`, plus optimize `T=4..8` verify kernels.
+  3. **Compact Exact-Q8 HC Up (`-150 MiB` net VRAM + `-150 MiB/rnd` GDDR6 reads, `ΔKLD=0`) + Dense MMVQ / GDN Fusion:** Avoid mirror GTT overhead by skipping the 320 MiB BF16 `hc_*_up` copy (already supported for prefill restore in `prefill_helpers.inl`), and profile/optimize 8K Prefill (`4,080 → 12,000 tok/s`).
+  4. **Headless iGPU (`15872 MiB`):** Reclaims `+512 MiB` display VRAM for `>1,750 MiB` free headroom, 32K–1M context, and Exact-Q8 fused HC without GTT pressure.
+
 ## Session 4 Update (2026-12-16) — `180.68 tok/s` Code / `156.44 tok/s` JA via 2-Bit `head_screen` & 100% ALL-RESIDENT (`10,240/10,240`)
 
 - **Completed:** QSA rounding fix (`705f45635`) relinked & verified (9/9 HIP parity tests + `verify_parity --selftest --require-gate` PASS on `WAVE32=0/1`). Screened 21 Decode/Spec arms (`STRATA_FETCH_REBASE=1` + `STRATA_FUSE_HITS=1` + `STRATA_MOE_RANK_DIRECT=1` adopted opt-in). Implemented Lean 4-verified `STRATA_Q6_PACKED_INPLACE=1` (`-397.9 MiB` VRAM) and `ROCm/plasm`-inspired `STRATA_HEAD_SCREEN_2BIT=1` (`-659.2 MiB` VRAM, 1 KiB LDS `s_lut[256]` + RDNA3 `sudot4` + exact Q6_K Top-256 rescore), fitting **100% ALL-RESIDENT (`10,240/10,240`, `PCIe 0.00/L`)** inside `15360 MiB` display cap: **Code `180.68 tok/s` (peak `181.18`) / JA `156.44 tok/s` (3-run median) / 32K Needle `3/3 PASS` (`4,079.5` prefill, `130.40 tok/s` decode, `+27.5%`) / `SWAP 0 0` / CI 8/8 PASS**. See [Session 4 ledger](RX7800XT_MEASURED_LEDGER.md#2026-12-16-session-4--zero-duplicate-in-place-q6_k-head-rocmplasm-inspired-2-bit-lloyd-max-head_screen-1-kib-lds-lut--exact-q6_k-top-256-rescore--100-all-resident-1024010240-on-linux-display-15360-mib-compute).

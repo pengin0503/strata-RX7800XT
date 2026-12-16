@@ -644,7 +644,15 @@ bool Verifier::record_window(int T, cudaStream_t cs, bool& bitplane, std::string
                 a.w_up = w_up_p; a.w_inject = w_inj_p;
                 a.up_fp16 = wu[half]->hc_fp16;
                 a.q8_down = q8_down_p; a.q8_up = q8_up_p;
-                if (n == 1 && wu[half]->hc_up_exact_q8) {
+                static const bool eq8_fused_ok = env_opt_bool("STRATA_GR_BF16_FUSED") == 1 &&
+                                                 env_opt_bool("STRATA_HC_EXACT_Q8_FUSED") == 1;
+                if (eq8_fused_ok && n <= 4 && !q8_down_p && !q8_up_p &&
+                    wu[half]->hc_up_exact_q8 && wd[half]->hc_down_exact_q8) {
+                    a.q8_up = wu[half]->hc_up_exact_q8;
+                    a.up_exact_q8 = true;
+                    a.q8_down = wd[half]->hc_down_exact_q8;
+                    a.down_exact_q8 = true;
+                } else if (n == 1 && wu[half]->hc_up_exact_q8) {
                     a.q8_up = wu[half]->hc_up_exact_q8;
                     a.up_exact_q8 = true;
                 }

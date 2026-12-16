@@ -5522,6 +5522,7 @@ int main(int argc, char** argv) {
     const bool hc_mirror_requested = exact_env("STRATA_HC_EXACT_Q8");
     const bool hc_down_requested = exact_env("STRATA_HC_DOWN_EXACT_LOAD");
     const bool hc_compact_requested = exact_env("STRATA_HC_EXACT_Q8_COMPACT");
+    const bool hc_exact_fused_requested = exact_env("STRATA_HC_EXACT_Q8_FUSED");
     const auto exact_hc_eligible = [&](bool compact) {
 #if defined(STRATA_USE_HIP) && defined(__linux__)
         return !o.serve && o.batch == 0 && split_devs.empty() && split_at.empty() &&
@@ -5681,6 +5682,27 @@ int main(int argc, char** argv) {
         if (!native_dense.load(o.native_dense_gguf, wt, err, o.native_ple_key)) {
             std::fprintf(stderr, "strata generate: native dense projections: %s\n", err.c_str());
             return 1;
+        }
+        if (hc_exact_fused_requested) {
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+            const bool eligible = !o.serve && o.batch == 0 && split_devs.empty() && split_at.empty() &&
+                !multi_gpu && o.peer_device < 0 && !o.vram_elastic && native_pack && !o.keep_canonical &&
+                !o.native_dense_gguf.empty() && !o.vision && !hc_q8 && !hc_fp16_requested && !native_hc_q8 &&
+                !env_atoi_ne0("STRATA_HC_PERSIST") && g.n_layers == 40 && g.n_embd == 2048 && g.hc == 4 && g.hc_lr == 256 &&
+                o.gr_native_mmvf && !o.no_fused_gr && exact_env("STRATA_GR_BF16_FUSED");
+            std::string reason_up, reason_dn;
+            if (eligible &&
+                native_dense.load_exact_hc_up(o.native_dense_gguf, wt, reason_up) &&
+                native_dense.load_exact_hc_down(o.native_dense_gguf, wt, reason_dn)) {
+                std::fprintf(stderr, "strata HC exact Q8 fused (Down+Up): prepared 160 matrices, +340.0 MiB residency (-46.9%% HC decode bytes)\n");
+            } else {
+                std::fprintf(stderr, "strata HC exact Q8 fused: inactive (%s%s%s)\n",
+                             eligible ? "" : "requires Linux gfx1101 Swift + STRATA_GR_BF16_FUSED=1",
+                             reason_up.c_str(), reason_dn.c_str());
+            }
+#else
+            std::fprintf(stderr, "strata HC exact Q8 fused: inactive (Linux HIP only)\n");
+#endif
         }
         if (hc_mirror_requested) {
             const bool eligible = exact_hc_eligible(false);

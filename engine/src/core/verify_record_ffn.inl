@@ -18,6 +18,7 @@
                                        native_router_topk_supported((int) NE, (int) K);
         const bool native_router_batched = dec_batch && n > 1 && w_router != nullptr && native_router_enabled() &&
                                            ((NE == 512 && K == 10) || native_router_256);
+        bool fused_router_plan_done = false;
         if (native_router_batched) {
             try {
                 if (w_sgi != nullptr)
@@ -29,10 +30,22 @@
                                           NE, n, cs);
                 if (NE == 512 && K == 10)
                     native_router_top10_multi(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, n, cs);
-                else
-                    // Match T=1 moe_route() bit-for-bit (Wave32 1-wave double-precision router_top10_w32_256_kernel
-                    // on gfx1101) so speculative T>1 windows never diverge from plain T=1 decode.
-                    router_top10(logits_ + tb * NE, n, (int) NE, (int) K, ids_ + tb * K, w_ + tb * K, cs);
+                else {
+                    const bool can_fuse_rp = ar_on() && hits_.d_res != nullptr &&
+                                             !(rs_on_ && G == 1 && n <= 16 && T <= 16) &&
+                                             !(dev_hits && swift_resident_margin_ > 0.f) &&
+                                             router_fuse_plan_enabled();
+                    if (can_fuse_rp) {
+                        fused_router_plan_done = router_top10_resident_plan(
+                            logits_ + tb * NE, n, (int) NE, (int) K, ids_ + tb * K, w_ + tb * K,
+                            hits_.d_res + l * g.n_expert, hits_.cache_base, slot_off_d_, (long long) hits_.blob,
+                            plan_ + (size_t) grp * (size_t) (plan_i32_ + 16), (long long) max_t_ * K, m_plan_err_, cs);
+                    }
+                    if (!fused_router_plan_done)
+                        // Match T=1 moe_route() bit-for-bit (Wave32 1-wave double-precision router_top10_w32_256_kernel
+                        // on gfx1101) so speculative T>1 windows never diverge from plain T=1 decode.
+                        router_top10(logits_ + tb * NE, n, (int) NE, (int) K, ids_ + tb * K, w_ + tb * K, cs);
+                }
             } catch (const std::exception& e) { err = "verify router: " + std::string(e.what()); return false; }
         } else if (dec_batch && route_window_on()) {
             // a router the native one does not take (it is 512 x 10 only: the Coder's 256 experts) for the whole
@@ -95,9 +108,11 @@
                                     static_cast<float>(cold_topk_cfg.weight_threshold), cs);
         }
         if (ar_on()) {
-            resident_plan(ids_ + tb * K, n * (int) K, (int) K, hits_.d_res + l * g.n_expert, (int) g.n_expert,
-                          hits_.cache_base, slot_off_d_, (long long) hits_.blob,
-                          plan_ + (size_t) grp * (size_t) (plan_i32_ + 16), (long long) max_t_ * K, nullptr, 0, cs, m_plan_err_);
+            if (!fused_router_plan_done) {
+                resident_plan(ids_ + tb * K, n * (int) K, (int) K, hits_.d_res + l * g.n_expert, (int) g.n_expert,
+                              hits_.cache_base, slot_off_d_, (long long) hits_.blob,
+                              plan_ + (size_t) grp * (size_t) (plan_i32_ + 16), (long long) max_t_ * K, nullptr, 0, cs, m_plan_err_);
+            }
         } else {
             const bool swift_mid = dev_hits && swift_topk_.enabled() && SwiftMidTopK::middle(l);
 #if defined(STRATA_USE_HIP)

@@ -18,17 +18,18 @@
 namespace strata::kernels {
 
 struct HeadScreen2BitHandle {
-    uint4* d_codes = nullptr;       // [n_out][n_groups] (16 B per 64 weights)
+    uint4* d_codes = nullptr;       // [n_out][n_groups] (16 B per 64 weights, byte-striped 2-bit)
     half* d_scales = nullptr;       // [n_out][n_groups] (2 B per 64 weights)
     const void* d_q6k_exact = nullptr;  // mapped pinned host or VRAM exact Q6_K weights
     float* d_cand_scores = nullptr; // [max_t][n_cand]
     int32_t* d_cand_ids = nullptr;  // [max_t][n_cand]
-    int32_t* d_top_ids = nullptr;   // [max_t][256]
-    float* d_top_scores = nullptr;  // [max_t][256]
+    int32_t* d_top_ids = nullptr;   // [max_t][top_k]
+    float* d_top_scores = nullptr;  // [max_t][top_k]
     int n_in = 0;
     int n_out = 0;
     int n_groups = 0;
     int n_blocks_p1 = 0;
+    int top_k = 256;
     int max_t = 8;
     size_t vram_bytes = 0;
 };
@@ -36,13 +37,26 @@ struct HeadScreen2BitHandle {
 namespace {
 
 constexpr int kGroup = 64;
-constexpr int kRowsPerBlock = 128;  // 8 warps * 16 rows/warp
+constexpr int kRowsPerWarp = 32;
 constexpr int kWarpsP1 = 8;
-constexpr int kTopK = 256;
+constexpr int kRowsPerBlock = kWarpsP1 * kRowsPerWarp;  // 256 rows/block -> 970 blocks
+constexpr int kCandsPerBlock = 4;                       // Top-4 per block (3880 candidates total)
+constexpr int kBuckets = 256;
 
-// Optimal 2-bit Gaussian Lloyd-Max decision threshold (midpoint of 0.45278 and 1.51042)
-// Integer LUT {-100, -30, +30, +100} matches 1.510418 / 0.452780 = 3.3359 within 0.08%
-constexpr float kLmTh = 0.9815988f;
+// Optimal 2-bit symmetric uniform Gaussian threshold for levels {-3, -1, +1, +3} (2*q - 3, q in {0,1,2,3}):
+// Eliminates LDS LUT & bank conflicts entirely: unpack is 1 shift + 1 AND -> direct dp4a/sudot4.
+constexpr float kLmTh = 0.9957f;
+
+inline int head_screen_topk_config() {
+    static std::atomic<int> cache{-1};
+    int v = cache.load(std::memory_order_relaxed);
+    if (v < 0) {
+        const char* e = std::getenv("STRATA_HEAD_SCREEN_TOPK");
+        v = (e && std::atoi(e) >= 512) ? 512 : 256;
+        cache.store(v, std::memory_order_relaxed);
+    }
+    return v;
+}
 
 #pragma pack(push, 1)
 struct Q6KBlockLocal {
@@ -153,48 +167,100 @@ __device__ __forceinline__ int sub32_bytes_local(int v) {
     return (lo & 0x00ff00ff) | ((hi & 0x00ff00ff) << 8);
 }
 
-// Stage 1: 2-bit Lloyd-Max vocabulary screen for n_in = 2048 (32 groups of 64 = 64 Q8_1 blocks)
-// Uses Q8_1 input directly in shared memory (~6.9 KiB for T=3) + RDNA3 v_dot4_i32_i8 (16 sudot4/group).
+#if defined(__HIP_PLATFORM_AMD__)
+typedef unsigned int hs_u32x4 __attribute__((ext_vector_type(4)));
+__device__ __forceinline__ uint4 hs_ntload_u4(const uint4* p) {
+    const hs_u32x4 v = __builtin_nontemporal_load(reinterpret_cast<const hs_u32x4*>(p));
+    return make_uint4(v.x, v.y, v.z, v.w);
+}
+__device__ __forceinline__ uint16_t hs_ntload_u16(const uint16_t* p) {
+    return __builtin_nontemporal_load(p);
+}
+#else
+__device__ __forceinline__ uint4 hs_ntload_u4(const uint4* p) { return __ldg(p); }
+__device__ __forceinline__ uint16_t hs_ntload_u16(const uint16_t* p) { return __ldg(p); }
+#endif
+
+// Stage 1: Zero-LUT, zero-bank-conflict 2-bit vocabulary screen for n_in = 2048 (32 groups of 64 = 64 Q8_1 blocks).
+// Weights are byte-striped 2-bit codes q in {0,1,2,3} representing symmetric levels (2*q - 3) in {-3,-1,+1,+3}.
+// Dot product per 32-elem block: d8 * (2 * sum(q_i * x_i) - 3 * sum(x_i)), using RDNA3 v_dot4_i32_i8 directly.
+// For T <= 3, x_q8_1 lives entirely in lane registers (0 LDS reads in row loop).
+// For T >= 4 (e.g. DFlash2 B=8), x_q8_1 lives in bank-conflict-free transposed LDS s_xqs[T][16][32].
 template <int T>
-__global__ void __launch_bounds__(256, 4)
+__global__ void __launch_bounds__(256, (T <= 3 ? 4 : 2))
 head_screen_2bit_p1_kernel(const uint4* __restrict__ codes,
                            const half* __restrict__ scales,
                            const Q81BlockLocal* __restrict__ x_q8_1,
                            float* __restrict__ cand_scores,
                            int32_t* __restrict__ cand_ids,
                            int n_out, int n_blocks_p1) {
-    // Each token has 64 Q8_1 blocks (each 32 int8 = 8 int32 + 1 float d8)
-    __shared__ __align__(16) int s_xqs[T][512];   // T * 64 * 8 int32 = T * 2048 B
-    __shared__ __align__(16) float s_xd[T][64];   // T * 64 float     = T * 256 B
-    __shared__ __align__(16) int s_lut[256];      // 1 KiB LUT: 1 byte (4x 2-bit) -> packed int8x4 for sudot4
+    constexpr bool kRegX = (T <= 2);
+    __shared__ __align__(16) int s_xqs[kRegX ? 1 : T][kRegX ? 1 : 16][kRegX ? 1 : 32];
     const int tid = (int)threadIdx.x;
     const int warp = tid >> 5;
     const int lane = tid & 31;
 
-    // Build 256-entry 2-bit->int8x4 LUT in 1 parallel step (256 threads = 1 entry/thread)
-    {
-        const int lut_i8[4] = {-100, -30, 30, 100};
-        const int b = tid;
-        s_lut[b] = (lut_i8[(b >> 0) & 3] & 0xFF)
-                 | ((lut_i8[(b >> 2) & 3] & 0xFF) << 8)
-                 | ((lut_i8[(b >> 4) & 3] & 0xFF) << 16)
-                 | ((lut_i8[(b >> 6) & 3] & 0xFF) << 24);
-    }
+    int rx0[kRegX ? T : 1][8];
+    int rx1[kRegX ? T : 1][8];
+    float d0_2[T];
+    float d1_2[T];
+    float bias[T];
 
-    // Cooperatively load T * 64 Q8_1 blocks into shared memory
-    for (int t = 0; t < T; ++t) {
-        const Q81BlockLocal* xt = x_q8_1 + (size_t)t * 64u;
-        // 256 threads load 512 int32s (2 per thread)
-        for (int idx = tid; idx < 512; idx += 256) {
-            const int blk = idx >> 3;
-            const int w = idx & 7;
-            s_xqs[t][idx] = reinterpret_cast<const int*>(xt[blk].qs)[w];
+    const int blk0 = lane * 2;
+
+    if constexpr (kRegX) {
+#pragma unroll
+        for (int t = 0; t < T; ++t) {
+            const Q81BlockLocal* xt0 = x_q8_1 + (size_t)t * 64u + blk0;
+            const Q81BlockLocal* xt1 = xt0 + 1;
+            const int* q0p = reinterpret_cast<const int*>(xt0->qs);
+            const int* q1p = reinterpret_cast<const int*>(xt1->qs);
+            int sx0 = 0, sx1 = 0;
+#pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                const int v0 = __ldg(q0p + k);
+                const int v1 = __ldg(q1p + k);
+                rx0[t][k] = v0;
+                rx1[t][k] = v1;
+                sx0 = dp4a_local(0x01010101, v0, sx0);
+                sx1 = dp4a_local(0x01010101, v1, sx1);
+            }
+            const float d0 = __low2float(__ldg(&xt0->ds));
+            const float d1 = __low2float(__ldg(&xt1->ds));
+            d0_2[t] = 2.0f * d0;
+            d1_2[t] = 2.0f * d1;
+            bias[t] = -3.0f * fmaf((float)sx0, d0, (float)sx1 * d1);
         }
-        if (tid < 64) {
-            s_xd[t][tid] = __low2float(xt[tid].ds);
+    } else {
+        // Cooperatively populate transposed bank-conflict-free s_xqs[t][k][lane]
+        for (int t = 0; t < T; ++t) {
+            const Q81BlockLocal* xt = x_q8_1 + (size_t)t * 64u;
+            for (int idx = tid; idx < 512; idx += 256) {
+                const int ln = idx >> 4;   // 0..31
+                const int kk = idx & 15;   // 0..15 (0..7 = blk0, 8..15 = blk1)
+                const int blk = ln * 2 + (kk >> 3);
+                const int w = kk & 7;
+                s_xqs[t][kk][ln] = __ldg(reinterpret_cast<const int*>(xt[blk].qs) + w);
+            }
+        }
+        __syncthreads();
+#pragma unroll
+        for (int t = 0; t < T; ++t) {
+            const Q81BlockLocal* xt0 = x_q8_1 + (size_t)t * 64u + blk0;
+            const Q81BlockLocal* xt1 = xt0 + 1;
+            int sx0 = 0, sx1 = 0;
+#pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                sx0 = dp4a_local(0x01010101, s_xqs[t][k][lane], sx0);
+                sx1 = dp4a_local(0x01010101, s_xqs[t][k + 8][lane], sx1);
+            }
+            const float d0 = __low2float(__ldg(&xt0->ds));
+            const float d1 = __low2float(__ldg(&xt1->ds));
+            d0_2[t] = 2.0f * d0;
+            d1_2[t] = 2.0f * d1;
+            bias[t] = -3.0f * fmaf((float)sx0, d0, (float)sx1 * d1);
         }
     }
-    __syncthreads();
 
     float best1_s[T];
     int32_t best1_i[T];
@@ -206,60 +272,99 @@ head_screen_2bit_p1_kernel(const uint4* __restrict__ codes,
         best2_s[t] = -1e30f; best2_i[t] = 0;
     }
 
-    const int row0 = (int)blockIdx.x * kRowsPerBlock + warp * 16;
-    const int blk0 = lane * 2;       // Q8_1 block 0 of this 64-element group
-    const int blk1 = lane * 2 + 1;   // Q8_1 block 1 of this 64-element group
-    const int qs_off0 = blk0 * 8;
-    const int qs_off1 = blk1 * 8;
+    const int row0 = (int)blockIdx.x * kRowsPerBlock + warp * kRowsPerWarp;
+    const uint16_t* scales_u16 = reinterpret_cast<const uint16_t*>(scales);
 
-    for (int r = 0; r < 16; ++r) {
+    for (int r = 0; r < kRowsPerWarp; ++r) {
         const int row = row0 + r;
         if (row >= n_out) break;
         const size_t idx = (size_t)row * 32u + (size_t)lane;
-        const uint4 c = __ldg(codes + idx);
-        const float sc = __half2float(__ldg(scales + idx));
+        const uint4 c = hs_ntload_u4(codes + idx);
+        const float sc = __half2float(__ushort_as_half(hs_ntload_u16(scales_u16 + idx)));
 
-        // 1 LDS lookup per 4 weights (16 lookups total instead of ~320 shift/mask ops)
-        int w0[8], w1[8];
-        w0[0] = s_lut[(c.x >>  0) & 0xFFu];
-        w0[1] = s_lut[(c.x >>  8) & 0xFFu];
-        w0[2] = s_lut[(c.x >> 16) & 0xFFu];
-        w0[3] = s_lut[(c.x >> 24) & 0xFFu];
-        w0[4] = s_lut[(c.y >>  0) & 0xFFu];
-        w0[5] = s_lut[(c.y >>  8) & 0xFFu];
-        w0[6] = s_lut[(c.y >> 16) & 0xFFu];
-        w0[7] = s_lut[(c.y >> 24) & 0xFFu];
-        w1[0] = s_lut[(c.z >>  0) & 0xFFu];
-        w1[1] = s_lut[(c.z >>  8) & 0xFFu];
-        w1[2] = s_lut[(c.z >> 16) & 0xFFu];
-        w1[3] = s_lut[(c.z >> 24) & 0xFFu];
-        w1[4] = s_lut[(c.w >>  0) & 0xFFu];
-        w1[5] = s_lut[(c.w >>  8) & 0xFFu];
-        w1[6] = s_lut[(c.w >> 16) & 0xFFu];
-        w1[7] = s_lut[(c.w >> 24) & 0xFFu];
-
+        // Half 0 (c.x, c.y -> 32 elems -> dot0[T]): decode 8 words once, reuse across all T tokens
+        int dot0[T];
+        {
+            const int q0 = (int)( c.x        & 0x03030303u);
+            const int q1 = (int)((c.x >> 2)  & 0x03030303u);
+            const int q2 = (int)((c.x >> 4)  & 0x03030303u);
+            const int q3 = (int)((c.x >> 6)  & 0x03030303u);
+            const int q4 = (int)( c.y        & 0x03030303u);
+            const int q5 = (int)((c.y >> 2)  & 0x03030303u);
+            const int q6 = (int)((c.y >> 4)  & 0x03030303u);
+            const int q7 = (int)((c.y >> 6)  & 0x03030303u);
 #pragma unroll
-        for (int t = 0; t < T; ++t) {
-            int dot0 = 0, dot1 = 0;
-#pragma unroll
-            for (int k = 0; k < 8; ++k) {
-                dot0 = dp4a_local(w0[k], s_xqs[t][qs_off0 + k], dot0);
-                dot1 = dp4a_local(w1[k], s_xqs[t][qs_off1 + k], dot1);
+            for (int t = 0; t < T; ++t) {
+                int d = 0;
+                if constexpr (kRegX) {
+                    d = dp4a_local(q0, rx0[t][0], d);
+                    d = dp4a_local(q1, rx0[t][1], d);
+                    d = dp4a_local(q2, rx0[t][2], d);
+                    d = dp4a_local(q3, rx0[t][3], d);
+                    d = dp4a_local(q4, rx0[t][4], d);
+                    d = dp4a_local(q5, rx0[t][5], d);
+                    d = dp4a_local(q6, rx0[t][6], d);
+                    d = dp4a_local(q7, rx0[t][7], d);
+                } else {
+                    d = dp4a_local(q0, s_xqs[t][0][lane], d);
+                    d = dp4a_local(q1, s_xqs[t][1][lane], d);
+                    d = dp4a_local(q2, s_xqs[t][2][lane], d);
+                    d = dp4a_local(q3, s_xqs[t][3][lane], d);
+                    d = dp4a_local(q4, s_xqs[t][4][lane], d);
+                    d = dp4a_local(q5, s_xqs[t][5][lane], d);
+                    d = dp4a_local(q6, s_xqs[t][6][lane], d);
+                    d = dp4a_local(q7, s_xqs[t][7][lane], d);
+                }
+                dot0[t] = d;
             }
-            const float gsum = sc * ((float)dot0 * s_xd[t][blk0] + (float)dot1 * s_xd[t][blk1]);
-            const float s = warp_sum32(gsum);
-            if (lane == 0) {
-                if (s > best1_s[t]) {
-                    best2_s[t] = best1_s[t]; best2_i[t] = best1_i[t];
-                    best1_s[t] = s;          best1_i[t] = row;
-                } else if (s > best2_s[t]) {
-                    best2_s[t] = s;          best2_i[t] = row;
+        }
+        // Half 1 (c.z, c.w -> 32 elems -> dot1) + reduction + Top-2 update (reuses q0..q7 VGPRs -> 0 scratch spill)
+        {
+            const int q0 = (int)( c.z        & 0x03030303u);
+            const int q1 = (int)((c.z >> 2)  & 0x03030303u);
+            const int q2 = (int)((c.z >> 4)  & 0x03030303u);
+            const int q3 = (int)((c.z >> 6)  & 0x03030303u);
+            const int q4 = (int)( c.w        & 0x03030303u);
+            const int q5 = (int)((c.w >> 2)  & 0x03030303u);
+            const int q6 = (int)((c.w >> 4)  & 0x03030303u);
+            const int q7 = (int)((c.w >> 6)  & 0x03030303u);
+#pragma unroll
+            for (int t = 0; t < T; ++t) {
+                int dot1 = 0;
+                if constexpr (kRegX) {
+                    dot1 = dp4a_local(q0, rx1[t][0], dot1);
+                    dot1 = dp4a_local(q1, rx1[t][1], dot1);
+                    dot1 = dp4a_local(q2, rx1[t][2], dot1);
+                    dot1 = dp4a_local(q3, rx1[t][3], dot1);
+                    dot1 = dp4a_local(q4, rx1[t][4], dot1);
+                    dot1 = dp4a_local(q5, rx1[t][5], dot1);
+                    dot1 = dp4a_local(q6, rx1[t][6], dot1);
+                    dot1 = dp4a_local(q7, rx1[t][7], dot1);
+                } else {
+                    dot1 = dp4a_local(q0, s_xqs[t][8][lane], dot1);
+                    dot1 = dp4a_local(q1, s_xqs[t][9][lane], dot1);
+                    dot1 = dp4a_local(q2, s_xqs[t][10][lane], dot1);
+                    dot1 = dp4a_local(q3, s_xqs[t][11][lane], dot1);
+                    dot1 = dp4a_local(q4, s_xqs[t][12][lane], dot1);
+                    dot1 = dp4a_local(q5, s_xqs[t][13][lane], dot1);
+                    dot1 = dp4a_local(q6, s_xqs[t][14][lane], dot1);
+                    dot1 = dp4a_local(q7, s_xqs[t][15][lane], dot1);
+                }
+                const float gsum = sc * fmaf((float)dot0[t], d0_2[t], fmaf((float)dot1, d1_2[t], bias[t]));
+                const float s = warp_sum32(gsum);
+                if (lane == 0) {
+                    if (s > best1_s[t]) {
+                        best2_s[t] = best1_s[t]; best2_i[t] = best1_i[t];
+                        best1_s[t] = s;          best1_i[t] = row;
+                    } else if (s > best2_s[t]) {
+                        best2_s[t] = s;          best2_i[t] = row;
+                    }
                 }
             }
         }
     }
 
-    // Reduce 8 warps' Top-2 to WG Top-2 in shared memory
+    // Reduce 8 warps' Top-2 (16 candidates) to WG Top-4 in shared memory
     __shared__ float s_b1_s[T][kWarpsP1];
     __shared__ int32_t s_b1_i[T][kWarpsP1];
     __shared__ float s_b2_s[T][kWarpsP1];
@@ -275,59 +380,77 @@ head_screen_2bit_p1_kernel(const uint4* __restrict__ codes,
 
     if (tid < T) {
         const int t = tid;
-        float w1s = -1e30f, w2s = -1e30f;
-        int32_t w1i = 0, w2i = 0;
+        float top_s[kCandsPerBlock] = {-1e30f, -1e30f, -1e30f, -1e30f};
+        int32_t top_i[kCandsPerBlock] = {0, 0, 0, 0};
+        auto insert_cand = [&](float val, int32_t id) {
+            if (val <= top_s[3]) return;
+            int pos = 3;
+            while (pos > 0 && val > top_s[pos - 1]) {
+                top_s[pos] = top_s[pos - 1];
+                top_i[pos] = top_i[pos - 1];
+                --pos;
+            }
+            top_s[pos] = val;
+            top_i[pos] = id;
+        };
         for (int w = 0; w < kWarpsP1; ++w) {
-            const float a = s_b1_s[t][w]; const int32_t ai = s_b1_i[t][w];
-            if (a > w1s) { w2s = w1s; w2i = w1i; w1s = a; w1i = ai; }
-            else if (a > w2s) { w2s = a; w2i = ai; }
-            const float b = s_b2_s[t][w]; const int32_t bi = s_b2_i[t][w];
-            if (b > w1s) { w2s = w1s; w2i = w1i; w1s = b; w1i = bi; }
-            else if (b > w2s) { w2s = b; w2i = bi; }
+            insert_cand(s_b1_s[t][w], s_b1_i[t][w]);
+            insert_cand(s_b2_s[t][w], s_b2_i[t][w]);
         }
-        const size_t n_cand = (size_t)n_blocks_p1 * 2u;
-        const size_t out_off = (size_t)t * n_cand + (size_t)blockIdx.x * 2u;
-        cand_scores[out_off + 0] = w1s;
-        cand_ids[out_off + 0]    = w1i;
-        cand_scores[out_off + 1] = w2s;
-        cand_ids[out_off + 1]    = w2i;
+        const size_t n_cand = (size_t)n_blocks_p1 * (size_t)kCandsPerBlock;
+        const size_t out_off = (size_t)t * n_cand + (size_t)blockIdx.x * (size_t)kCandsPerBlock;
+#pragma unroll
+        for (int c = 0; c < kCandsPerBlock; ++c) {
+            cand_scores[out_off + c] = top_s[c];
+            cand_ids[out_off + c]    = top_i[c];
+        }
     }
 }
 
-// Stage 2: 256-bucket strided max reduction (zero-sort, ~2 us, provably retains global max)
+// Stage 2: 256-bucket strided Top-1 (K=256) or Top-2 (K=512) reduction (zero-sort, provably retains global max)
+template <int PER_BUCKET>
 __global__ void __launch_bounds__(256)
-head_screen_top256_kernel(const float* __restrict__ cand_scores,
-                          const int32_t* __restrict__ cand_ids,
-                          int32_t* __restrict__ top_ids,
-                          int n_cand) {
+head_screen_topk_kernel(const float* __restrict__ cand_scores,
+                        const int32_t* __restrict__ cand_ids,
+                        int32_t* __restrict__ top_ids,
+                        int n_cand, int top_k) {
     const int t = (int)blockIdx.x;
     const int b = (int)threadIdx.x;
     const float* cs = cand_scores + (size_t)t * (size_t)n_cand;
     const int32_t* ci = cand_ids + (size_t)t * (size_t)n_cand;
-    float best_s = -1e30f;
-    int32_t best_id = 0;
-    for (int i = b; i < n_cand; i += kTopK) {
+    float best1_s = -1e30f, best2_s = -1e30f;
+    int32_t best1_id = 0, best2_id = 0;
+    for (int i = b; i < n_cand; i += kBuckets) {
         const float s = cs[i];
-        if (s > best_s) {
-            best_s = s;
-            best_id = ci[i];
+        const int32_t id = ci[i];
+        if (s > best1_s) {
+            best2_s = best1_s; best2_id = best1_id;
+            best1_s = s;       best1_id = id;
+        } else if constexpr (PER_BUCKET >= 2) {
+            if (s > best2_s) {
+                best2_s = s; best2_id = id;
+            }
         }
     }
-    top_ids[(size_t)t * kTopK + b] = best_id;
+    int32_t* out = top_ids + (size_t)t * (size_t)top_k;
+    out[b] = best1_id;
+    if constexpr (PER_BUCKET >= 2) {
+        out[kBuckets + b] = best2_id;
+    }
 }
 
-// Stage 3a: Exact Q6_K x Q8_1 rescore on only the 256 candidate rows per token
+// Stage 3a: Exact Q6_K x Q8_1 rescore on only the top_k (256 or 512) candidate rows per token
 // Matches native_q6_k_mmvq / native_q6_k_packed_kernel arithmetic exactly.
 __global__ void __launch_bounds__(64, 4)
 head_rescore_q6k_kernel(const uint8_t* __restrict__ q6k_rows,
                         const Q81BlockLocal* __restrict__ x_q8_1,
                         const int32_t* __restrict__ top_ids,
                         float* __restrict__ top_scores,
-                        int n_in) {
+                        int n_in, int top_k) {
     const int cand = (int)blockIdx.x;
     const int t = (int)blockIdx.y;
     const int tid = (int)threadIdx.x;  // 0..63 (2 warps)
-    const int row = top_ids[(size_t)t * kTopK + cand];
+    const int row = top_ids[(size_t)t * (size_t)top_k + cand];
     const int nb = n_in / 256;
     const int x_stride = n_in / 32;
     const int iqs = tid & 31;
@@ -370,28 +493,42 @@ head_rescore_q6k_kernel(const uint8_t* __restrict__ q6k_rows,
     if ((tid & 31) == 0) s_w[tid >> 5] = acc;
     __syncthreads();
     if (tid == 0) {
-        top_scores[(size_t)t * kTopK + cand] = s_w[0] + s_w[1];
+        top_scores[(size_t)t * (size_t)top_k + cand] = s_w[0] + s_w[1];
     }
 }
 
-// Stage 3b: Final argmax over 256 exact scores + NaN guard update
+// Stage 3b: Final argmax over top_k (256 or 512) exact scores + NaN guard update
 __global__ void __launch_bounds__(256)
 head_rescore_argmax_kernel(const float* __restrict__ top_scores,
                            const int32_t* __restrict__ top_ids,
                            int32_t* __restrict__ out_tokens,
                            uint32_t* __restrict__ nf_flags,
-                           int nf_blocks) {
+                           int nf_blocks, int top_k) {
     const int t = (int)blockIdx.x;
     const int tid = (int)threadIdx.x;
-    const float s = top_scores[(size_t)t * kTopK + tid];
-    const int32_t id = top_ids[(size_t)t * kTopK + tid];
-    const int bad = isnan(s) || isinf(s);
+    const float* ts = top_scores + (size_t)t * (size_t)top_k;
+    const int32_t* ti = top_ids + (size_t)t * (size_t)top_k;
+
+    float best_s = -1e30f;
+    int32_t best_id = 0;
+    int bad = 0;
+    for (int i = tid; i < top_k; i += 256) {
+        const float s = ts[i];
+        const int32_t id = ti[i];
+        const int b = isnan(s) || isinf(s);
+        bad |= b;
+        const float sv = b ? -1e30f : s;
+        if (i == tid || sv > best_s || (sv == best_s && id < best_id)) {
+            best_s = sv;
+            best_id = id;
+        }
+    }
 
     __shared__ float s_val[256];
     __shared__ int32_t s_id[256];
     __shared__ int s_bad[256];
-    s_val[tid] = bad ? -1e30f : s;
-    s_id[tid] = id;
+    s_val[tid] = best_s;
+    s_id[tid] = best_id;
     s_bad[tid] = bad;
     __syncthreads();
 
@@ -462,12 +599,17 @@ HeadScreen2BitHandle* head_screen_2bit_create(const void* h_q6k_raw, const void*
                     uint32_t words[4] = {0, 0, 0, 0};
                     if (sigma > 0.0f) {
                         const float inv = 1.0f / sigma;
+                        // Byte-striped packing: word w holds 4 chunks k=0..3 of 4 bytes b=0..3
+                        // so (word >> (k*2)) & 0x03030303u yields packed uint8x4 codes directly for sudot4.
                         for (int w = 0; w < 4; ++w) {
                             uint32_t packed = 0;
-                            for (int j = 0; j < 16; ++j) {
-                                const float v = wg[w * 16 + j] * inv;
-                                uint32_t q = (v < -kLmTh) ? 0u : (v < 0.0f) ? 1u : (v < kLmTh) ? 2u : 3u;
-                                packed |= (q << (j * 2));
+                            const float* base = wg + w * 16;
+                            for (int k = 0; k < 4; ++k) {
+                                for (int b = 0; b < 4; ++b) {
+                                    const float v = base[k * 4 + b] * inv;
+                                    const uint32_t q = (v < -kLmTh) ? 0u : (v < 0.0f) ? 1u : (v < kLmTh) ? 2u : 3u;
+                                    packed |= (q << (b * 8 + k * 2));
+                                }
                             }
                             words[w] = packed;
                         }
@@ -485,12 +627,13 @@ HeadScreen2BitHandle* head_screen_2bit_create(const void* h_q6k_raw, const void*
     h->n_out = n_out;
     h->n_groups = n_groups;
     h->n_blocks_p1 = (n_out + kRowsPerBlock - 1) / kRowsPerBlock;
-    h->max_t = 6;
+    h->top_k = head_screen_topk_config();
+    h->max_t = 8;
 
     const size_t codes_b = n_total_groups * sizeof(uint4);
     const size_t scales_b = n_total_groups * sizeof(half);
-    const size_t cand_b = (size_t)h->max_t * (size_t)h->n_blocks_p1 * 2u * sizeof(float);
-    const size_t top_b = (size_t)h->max_t * kTopK * sizeof(float);
+    const size_t cand_b = (size_t)h->max_t * (size_t)h->n_blocks_p1 * (size_t)kCandsPerBlock * sizeof(float);
+    const size_t top_b = (size_t)h->max_t * (size_t)h->top_k * sizeof(float);
 
     bool ok = cudaMalloc(&h->d_codes, codes_b) == cudaSuccess &&
               cudaMalloc(&h->d_scales, scales_b) == cudaSuccess &&
@@ -507,8 +650,8 @@ HeadScreen2BitHandle* head_screen_2bit_create(const void* h_q6k_raw, const void*
     }
     h->vram_bytes = codes_b + scales_b + cand_b * 2 + top_b * 2;
     std::fprintf(stderr,
-                 "strata: STRATA_HEAD_SCREEN_2BIT=1 built 2-bit Lloyd-Max LM head screen (%d x %d, %.1f MiB VRAM, exact Q6_K rescore K=%d)\n",
-                 n_out, n_in, (double)h->vram_bytes / 1048576.0, kTopK);
+                 "strata: STRATA_HEAD_SCREEN_2BIT=1 built zero-LUT 2-bit LM head screen (%d x %d, %.1f MiB VRAM, exact Q6_K rescore K=%d, maxT=%d)\n",
+                 n_out, n_in, (double)h->vram_bytes / 1048576.0, h->top_k, h->max_t);
     return h;
 }
 
@@ -541,16 +684,22 @@ bool head_screen_2bit_argmax(HeadScreen2BitHandle* h, const float* /*x_f32*/, co
         case 4: head_screen_2bit_p1_kernel<4><<<g1, 256, 0, cs>>>(h->d_codes, h->d_scales, xq, h->d_cand_scores, h->d_cand_ids, h->n_out, h->n_blocks_p1); break;
         case 5: head_screen_2bit_p1_kernel<5><<<g1, 256, 0, cs>>>(h->d_codes, h->d_scales, xq, h->d_cand_scores, h->d_cand_ids, h->n_out, h->n_blocks_p1); break;
         case 6: head_screen_2bit_p1_kernel<6><<<g1, 256, 0, cs>>>(h->d_codes, h->d_scales, xq, h->d_cand_scores, h->d_cand_ids, h->n_out, h->n_blocks_p1); break;
+        case 7: head_screen_2bit_p1_kernel<7><<<g1, 256, 0, cs>>>(h->d_codes, h->d_scales, xq, h->d_cand_scores, h->d_cand_ids, h->n_out, h->n_blocks_p1); break;
+        case 8: head_screen_2bit_p1_kernel<8><<<g1, 256, 0, cs>>>(h->d_codes, h->d_scales, xq, h->d_cand_scores, h->d_cand_ids, h->n_out, h->n_blocks_p1); break;
         default: return false;
     }
-    const int n_cand = h->n_blocks_p1 * 2;
-    head_screen_top256_kernel<<<(unsigned)T, kTopK, 0, cs>>>(h->d_cand_scores, h->d_cand_ids, h->d_top_ids, n_cand);
-    head_rescore_q6k_kernel<<<dim3(kTopK, (unsigned)T), 64, 0, cs>>>(
+    const int n_cand = h->n_blocks_p1 * kCandsPerBlock;
+    if (h->top_k >= 512) {
+        head_screen_topk_kernel<2><<<(unsigned)T, kBuckets, 0, cs>>>(h->d_cand_scores, h->d_cand_ids, h->d_top_ids, n_cand, h->top_k);
+    } else {
+        head_screen_topk_kernel<1><<<(unsigned)T, kBuckets, 0, cs>>>(h->d_cand_scores, h->d_cand_ids, h->d_top_ids, n_cand, h->top_k);
+    }
+    head_rescore_q6k_kernel<<<dim3((unsigned)h->top_k, (unsigned)T), 64, 0, cs>>>(
         reinterpret_cast<const uint8_t*>(h->d_q6k_exact),
         reinterpret_cast<const Q81BlockLocal*>(x_q8_1),
-        h->d_top_ids, h->d_top_scores, h->n_in);
-    head_rescore_argmax_kernel<<<(unsigned)T, kTopK, 0, cs>>>(
-        h->d_top_scores, h->d_top_ids, out_tokens, nonfinite_flags, nf_blocks);
+        h->d_top_ids, h->d_top_scores, h->n_in, h->top_k);
+    head_rescore_argmax_kernel<<<(unsigned)T, 256, 0, cs>>>(
+        h->d_top_scores, h->d_top_ids, out_tokens, nonfinite_flags, nf_blocks, h->top_k);
     return cudaGetLastError() == cudaSuccess;
 }
 

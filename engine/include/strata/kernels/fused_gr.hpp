@@ -35,6 +35,9 @@ struct FusedGrArgs {
     // image. q8_down must be null; w_up is canonical BF16 for a mirror
     // or null for compact storage (strict Swift RDNA T1, no fallback).
     bool up_exact_q8 = false;
+    // Opt-in STRATA_HC_EXACT_Q8_FUSED=1 (T=1..4): q8_down borrows verified planar
+    // exact Q8_0 HC Down alongside canonical w_down/w_up (peeled before launch_q8).
+    bool down_exact_q8 = false;
     const float* bo_prev = nullptr;    ///< that half's block output, n_embd
     const float* inj_prev = nullptr;   ///< that half's injection, hc
     const float* w_norm = nullptr;     ///< (hc * n_embd) f32

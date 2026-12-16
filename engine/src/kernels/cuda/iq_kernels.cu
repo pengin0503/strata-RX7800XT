@@ -455,6 +455,37 @@ void dispatch_iq3xxs_flags(LaunchFn&& fn) {
     }
 }
 
+int gu_fused_occ_runtime() noexcept {
+    const char* e = std::getenv("STRATA_GU_FUSED_OCC");
+    if (!e || e[0] == '\0' || e[1] != '\0') return 2;
+    if (e[0] == '3') return 3;
+    if (e[0] == '4') return 4;
+    return 2;
+}
+
+template<int TG>
+void launch_gu_fused_iq(dim3 gl, size_t sh, cudaStream_t s,
+                        const unsigned long long* grp_ptr, const int32_t* grp_start,
+                        const int32_t* n_groups, const int32_t* ent_tok, const block_q8_1* X,
+                        const NativeExpertLayout& L, block_q8_1* hq, int lds_nt, bool qwen4_subwarp) {
+    const int occ = gu_fused_occ_runtime();
+#if defined(__HIP_PLATFORM_AMD__)
+    if (occ == 4) {
+        native_gu_fused_kernel<TG, (STRATA_IQ3_SWAR_NEG != 0), STRATA_LDS_DEFAULT_NT(TG), 4>
+            <<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq, lds_nt, qwen4_subwarp);
+        return;
+    }
+    if (occ == 3) {
+        native_gu_fused_kernel<TG, (STRATA_IQ3_SWAR_NEG != 0), STRATA_LDS_DEFAULT_NT(TG), 3>
+            <<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq, lds_nt, qwen4_subwarp);
+        return;
+    }
+#else
+    (void) occ;
+#endif
+    native_gu_fused_kernel<TG><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq, lds_nt, qwen4_subwarp);
+}
+
 void launch_gu_fused_iq3xxs(dim3 gl, size_t sh, cudaStream_t s,
                             const unsigned long long* grp_ptr, const int32_t* grp_start,
                             const int32_t* n_groups, const int32_t* ent_tok, const block_q8_1* X,
@@ -605,16 +636,16 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
 #ifdef STRATA_Q6K_EXPERTS
             case 14: native_gu_fused_kernel<14><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq, lds_nt, g_qwen4_subwarp); break;
 #endif
-            case 16: native_gu_fused_kernel<16><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq, lds_nt, g_qwen4_subwarp); break;
-            case 17: native_gu_fused_kernel<17><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq, lds_nt, g_qwen4_subwarp); break;
+            case 16: launch_gu_fused_iq<16>(gl, sh, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq, lds_nt, g_qwen4_subwarp); break;
+            case 17: launch_gu_fused_iq<17>(gl, sh, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq, lds_nt, g_qwen4_subwarp); break;
             case 18: launch_gu_fused_iq3xxs(gl, sh, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq, lds_nt, g_qwen4_subwarp); break;
             case 20: native_gu_fused_kernel<20><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq, lds_nt, g_qwen4_subwarp); break;
-            case 21: native_gu_fused_kernel<21><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq, lds_nt, g_qwen4_subwarp); break;
+            case 21: launch_gu_fused_iq<21>(gl, sh, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq, lds_nt, g_qwen4_subwarp); break;
             case 23: native_gu_fused_kernel<23><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq, lds_nt, g_qwen4_subwarp); break;
             case 29: native_gu_fused_kernel<29><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq, lds_nt, g_qwen4_subwarp); break;
             case 40: native_gu_fused_kernel<40><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq, lds_nt, g_qwen4_subwarp); break;
             case 42: native_gu_fused_kernel<42><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq, lds_nt, g_qwen4_subwarp); break;
-            default: native_gu_fused_kernel<22><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq, lds_nt, g_qwen4_subwarp); break;
+            default: launch_gu_fused_iq<22>(gl, sh, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq, lds_nt, g_qwen4_subwarp); break;
         }
         check("native_expert_grouped/gu fused");
     }

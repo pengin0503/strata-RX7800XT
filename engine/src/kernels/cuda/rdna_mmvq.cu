@@ -964,7 +964,7 @@ __global__ void STRATA_MMVQ_LAUNCH_BOUNDS(256, 2) q6_head_partial_kernel(
 // replay. The stream edge between the two kernels replaces global atomics.
 __global__ void STRATA_MMVQ_LAUNCH_BOUNDS(512, 1) q6_head_finish_kernel(
     const float* __restrict__ scratch, int32_t* __restrict__ out, uint32_t* __restrict__ flags) {
-    __shared__ qr::Pick winners[guarded_head::stripes];
+    __shared__ __align__(16) qr::Pick winners[guarded_head::stripes];
     const int stripe = threadIdx.x >> 5, lane = threadIdx.x & 31;
     qr::Pick best{__int_as_float(0xff800000), qr::vocab};
     for (int j = lane; j < qr::parts; j += 32) {

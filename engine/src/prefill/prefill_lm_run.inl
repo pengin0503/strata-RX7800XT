@@ -209,6 +209,10 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
         {"hc_attn_norm.weight", "hc_attn_down.weight", "hc_attn_up.weight", "hc_attn_inject.weight"},
         {"hc_ffn_norm.weight",  "hc_ffn_down.weight",  "hc_ffn_up.weight",  "hc_ffn_inject.weight"},
     };
+    constexpr int step_words = strata::kernels::kStepCount;
+    std::vector<strata::prefill::LmQsaStepSpan> step_spans;
+    std::vector<int32_t> step_image;
+    uint64_t step_writes = 0, step_upload_bytes = 0, step_chunks = 0;
     for (size_t sci = 0; sci < supers.size(); ++sci) {
         const std::vector<LmSub>& subs = supers[sci];
         int64_t Sn = 0;
@@ -220,6 +224,33 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
         if (tap_on && tap_super_rows > tap_cap_) { err = "prefill: the DFlash2 tap staging is smaller than the super-chunk's tapped rows"; return false; }
 #endif
         const int64_t nc = (int64_t) subs.size();
+        if (lb.qsa_steps_probe) step_chunks += uint64_t(nc);
+        if (lb.qsa_steps) {
+            if (Sn <= 0 || Sn > lb.S) { err = "prefill: shared QSA steps do not fit the super-chunk"; return false; }
+            step_spans.clear();
+            step_spans.reserve(subs.size());
+            for (const auto& sb : subs) {
+                if (sb.seg < 0 || size_t(sb.seg) >= segs.size() || sb.c0 < 0 ||
+                    segs[size_t(sb.seg)].pos0 < 0 || sb.c0 > INT32_MAX - segs[size_t(sb.seg)].pos0) {
+                    err = "prefill: invalid segment for shared QSA steps";
+                    return false;
+                }
+                step_spans.push_back({sb.t0, segs[size_t(sb.seg)].pos0 + sb.c0, sb.T});
+            }
+            step_image.resize(size_t(Sn) * step_words);
+            if (!strata::prefill::write_lm_qsa_steps(step_image.data(), lb.S, step_spans, Sn,
+                    [&](int32_t* dst, int64_t pos) { strata::kernels::qsa_step_fill(dst, pos, s); })) {
+                err = "prefill: incomplete shared QSA step image";
+                return false;
+            }
+            const size_t bytes = step_image.size() * sizeof(int32_t);
+            if (m.up_ring.h2d(lb.qsa_steps, step_image.data(), bytes, cs) != cudaSuccess) {
+                err = "prefill: shared layer-major QSA steps could not be uploaded";
+                return false;
+            }
+            ++step_writes;
+            step_upload_bytes += bytes;
+        }
         int64_t last_seg0 = -1;
         for (int64_t c = 0; c < nc; ++c) if (subs[(size_t) c].seg == 0) last_seg0 = c;
         ++lm_supers;
@@ -333,14 +364,17 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                     if (!run_ple_block(m, ssp->ple_hist, m.ss->ple.w, m.ss->ple.scratch, T, ple_batch, ple_recompute, cs, pt, stats_.ms_ple, err))
                         return false;
                 }
-                if (core::is_qsa_layer(g, l)) {
+                const int32_t* step_host = lb.qsa_steps ? step_image.data() + size_t(t0) * step_words : m.steps_host.data();
+                const int32_t* step_dev = lb.qsa_steps ? lb.qsa_steps + size_t(t0) * step_words : m.steps_dev;
+                if (!lb.qsa_steps && core::is_qsa_layer(g, l)) {
                     for (int64_t t = 0; t < T; ++t)
-                        strata::kernels::qsa_step_fill(m.steps_host.data() + t * strata::kernels::kStepCount, p0 + t, s);
-                    if (m.up_ring.h2d(m.steps_dev, m.steps_host.data(), (size_t) T * strata::kernels::kStepCount * 4, cs) !=
-                        cudaSuccess) {
+                        strata::kernels::qsa_step_fill(m.steps_host.data() + t * step_words, p0 + t, s);
+                    const size_t bytes = size_t(T) * step_words * sizeof(int32_t);
+                    if (m.up_ring.h2d(m.steps_dev, m.steps_host.data(), bytes, cs) != cudaSuccess) {
                         err = "prefill: the QSA step records' upload failed";
                         return false;
                     }
+                    if (lb.qsa_steps_probe) { ++step_writes; step_upload_bytes += bytes; }
                 }
                 bool normed = false;
                 for (int half = 0; half < 2; ++half) {
@@ -417,11 +451,11 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                             pt.mark(kPfQsa, cs);
                         }
                         run_qsa_kv_append(m, st, s, T, p0, staged, cs);
-                        if (!run_qsa_q_and_indexer_prep(m, st, s, wqn, wiqn, wikn, T, p0, cs, true, pt, err)) return false;
+                        if (!run_qsa_q_and_indexer_prep(m, st, s, wqn, wiqn, wikn, T, p0, cs, true, pt, err, {step_host, step_dev})) return false;
                         pt.mark(kPfQsaSel, cs);
                         for (int64_t next = 0; next < T;) {
                             const int64_t q0 = next;
-                            const auto tile = qsa_score_batch(m.score_slab, m.steps_host.data(), T, q0);
+                            const auto tile = qsa_score_batch(m.score_slab, step_host, T, q0);
                             if (tile.rows < 1) { err = "prefill (layer-major): invalid QSA score slab"; return false; }
                             const int64_t nb = tile.rows;
                             const int64_t pitch = tile.pitch;
@@ -430,8 +464,8 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                                 qsa_score_peak_pitch = std::max(qsa_score_peak_pitch, pitch);
                             }
                             next += nb;
-                            const int32_t* steps0 = m.steps_dev + q0 * strata::kernels::kStepCount;
-                            const int64_t active = (int64_t) m.steps_host[(size_t) ((q0 + nb - 1) * strata::kernels::kStepCount +
+                            const int32_t* steps0 = step_dev + q0 * strata::kernels::kStepCount;
+                            const int64_t active = (int64_t) step_host[(size_t) ((q0 + nb - 1) * strata::kernels::kStepCount +
                                                                                     strata::kernels::kStepNBid)] + 1;
                             const bool old_sel = lm_select_old;
                             if (old_sel || !strata::kernels::qsa_block_scores_tc(st.idx_pooled, st.idx_dead, m.q_idx + q0 * 512,
@@ -447,18 +481,18 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                         pt.mark(kPfQsaAttn, cs);
                         const bool old_attn = lm_prompt_attn_old;
                         if (m.kv_paged) {
-                            if (!run_qsa_paged_attn(m, st, s, T, 0, old_attn, lm_qsa_fuse_gate, false, cs, err)) return false;
+                            if (!run_qsa_paged_attn(m, st, s, T, 0, old_attn, lm_qsa_fuse_gate, false, cs, err, {step_host, step_dev})) return false;
                             pt.mark(kPfQsa, cs);
                         } else {
                             const bool gated = !old_attn && !st.kv_rot && !st.kv_hybrid && lm_qsa_fuse_gate &&
-                                               strata::kernels::qsa_prompt_attn_batch_gated(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s,
+                                               strata::kernels::qsa_prompt_attn_batch_gated(m.q, pools, m.sel_ids, step_dev, m.cap, s,
                                                                                             m.Qf, m.attn_h, ZV, T, cs);
-                            if (!gated && (old_attn || !strata::kernels::qsa_prompt_attn_batch(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s,
+                            if (!gated && (old_attn || !strata::kernels::qsa_prompt_attn_batch(m.q, pools, m.sel_ids, step_dev, m.cap, s,
                                                                                                 m.attn, T, cs)))
                                 for (int64_t q0 = 0; q0 < T; q0 += m.attn_batch) {
                                     const int64_t nb = std::min(m.attn_batch, T - q0);
                                     strata::kernels::qsa_decode_attn_batch(m.q + q0 * kQW, pools, m.sel_ids + q0 * m.cap,
-                                                                           m.steps_dev + q0 * strata::kernels::kStepCount, m.cap,
+                                                                           step_dev + q0 * strata::kernels::kStepCount, m.cap,
                                                                            s, m.attn_scratch, m.attn + q0 * kQW, nb, cs);
                                 }
                             if (st.kv_rot || st.kv_hybrid) strata::kernels::fwht256_inplace_cuda(m.attn, T * kNHead, cs);
@@ -557,6 +591,11 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
             if (!check_paged_kv(*ss_of(i), err)) return false;
     }
     stats_.ms_total += ms_since(t_start);
+    if (lb.qsa_steps_probe)
+        std::fprintf(stderr, "strata prefill: layer-major QSA steps reuse=%d layers=%lld supers=%lld chunks=%llu rows=%lld writes=%llu bytes=%llu cap=%lld vram=%d\n",
+                     int(lb.qsa_steps != nullptr), (long long) g.n_qsa_layers(), (long long) lm_supers,
+                     (unsigned long long) step_chunks, (long long) n, (unsigned long long) step_writes,
+                     (unsigned long long) step_upload_bytes, (long long) S, int(lb.r_dev));
     std::fprintf(stderr, "strata prefill: layer-major (layers %lld..%lld): %lld tokens in %lld super-chunk(s) of up to %lld (R in %s, %lld MiB VRAM free before), "
                          "%lld expert blobs streamed (%.1f MB), %lld resident, %lld expert groups (%lld on the FP16 path, %lld fused); %.0f ms (host: "
                          "enqueueing the attention halves %.0f, the experts %.0f: waiting for the attention halves "

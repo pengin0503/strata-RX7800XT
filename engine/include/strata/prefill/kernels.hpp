@@ -37,6 +37,13 @@ void draft_hc_mix(const float* h, const float* e, const float* rs, const float* 
 /// epilogue - `gated` is never written.  gfx11 and CUDA sm_80+; false (nothing launched) elsewhere.
 bool gr_upmix(const uint16_t* lo16, const uint16_t* w_up, const float* R, const float* rs, const float* w_norm,
               float* mixed, uint16_t* mixed16, uint16_t* mixed_h, int64_t T, void* stream);
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+/// Like gr_upmix for an already verified Swift HC Up planar matrix. This
+/// preserves S23's activation mode and K order, not a vendor GEMM's order.
+/// Restricted to gfx1101 and the Swift shape. False means no launch.
+bool gr_upmix_exact_q8(const uint16_t* lo16, const uint8_t* planar, const float* R, const float* rs, const float* w_norm,
+                       float* mixed, uint16_t* mixed16, uint16_t* mixed_h, int64_t T, void* stream);
+#endif
 void gr_write_norm_rs(float* R, const float* bo, const float* inj, int64_t inj_ld, const float* w_norm_next, float eps,
                       float* rs, uint16_t* xn16, int64_t T, void* stream, uint16_t* xn16_lo = nullptr,
                       int64_t ldx = 0, bool f16img = false);

@@ -62,6 +62,7 @@ HC_EXACT_CONTROLS = {
     "HC_Q8": "0", "HC_REQ8": "0", "HC_EXACT_FP16": "0", "HC_PERSIST": "0", "QFUSE_HC": "0",
 }
 HC_EXACT_ARMS = {"hc-up-exact-q8", "hc-up-compact-q8"}
+STRUCTURAL_PREFILL_ARMS = {"hc-up-compact-prefill", "lm-qsa-steps", "qsa-score-stripe"}
 ARMS = {
     **{arm: (None, None, None, {}) for arm in SPEC_ARMS},
     "commit-split": ("GDN_COMMIT_SPLIT", "0", "1", {"GDN_SPLIT": "0", "COMMIT_BATCH": "0"}),
@@ -146,6 +147,18 @@ ARMS = {
     "hc-up-exact-q8": ("HC_EXACT_Q8", "0", "1", HC_EXACT_CONTROLS),
     "hc-up-compact-q8": ("HC_EXACT_Q8_COMPACT", "0", "1",
                           {**HC_EXACT_CONTROLS, "HC_EXACT_Q8": "0", "RDNA_GR_DOWN_PAIR": "0"}),
+    "hc-up-compact-prefill": ("PF_HC_UPMIX_Q8", "0", "1", {
+        **HC_EXACT_CONTROLS, "HC_EXACT_Q8": "0", "HC_EXACT_Q8_COMPACT": "1", "RDNA_GR_DOWN_PAIR": "0",
+        "PREFILL_LAYER_MAJOR": "0", "PREFILL_BF16X2": "0", "HC_UPMIX": "1", "HC_UPMIX_CHECK": "0",
+        "PF_HC_FUSE": "0", "PF_SWITCH_MIN_T": "0", "PF_KV_AB_PROBE": "1",
+    }),
+    "lm-qsa-steps": ("PF_LM_QSA_STEPS", "0", "1", {
+        "PREFILL_LAYER_MAJOR": "1", "LM_HIP": "1", "PREFILL_LM_R": "vram",
+        "PREFILL_LM_TOKENS": "32768", "PREFILL_MMQ": "0", "PF_FUSED": "0",
+    }),
+    "qsa-score-stripe": ("PF_QSA_SCORE_STRIPE", "0", "1", {
+        "PREFILL_LAYER_MAJOR": "0", "SCORES_THREAD": "0", "PF_KV_AB_PROBE": "1",
+    }),
     "mtp-direct-rows": ("MTP_DIRECT_ROWS", "0", "1", {"MTP_CATCHUP_ALL": "0"}),
     "mtp-round-chain": ("MTP_ROUND_CHAIN", "0", "1",
                         {"MTP_DIRECT_ROWS": "1", "MTP_CATCHUP_ALL": "0", "MTP_HIP_GRAPH": "1"}),
@@ -185,7 +198,7 @@ QSA_SELECTORS = {
 PARTIAL_DEVICE_HITS_ARMS = {"topk-mid", "topk-mass", "resident-router", "mall-cold"}
 PAGED_KV_ARMS = {"kv-paged-prefill", "kv-page-candidates"}
 STREAMED_KV_ARMS = {"kv-hot", "kv-cold-q4"} | PAGED_KV_ARMS
-PLAIN_ONLY_ARMS = {"dense-t1-pair", "hc-up-pair", "mmvf-tile2-plain", "q6-head-reduce"} | HC_EXACT_ARMS
+PLAIN_ONLY_ARMS = {"dense-t1-pair", "hc-up-pair", "mmvf-tile2-plain", "q6-head-reduce"} | HC_EXACT_ARMS | STRUCTURAL_PREFILL_ARMS
 ISOLATED_MTP_ARMS = {"mtp-q4-ordered", "mtp-direct-rows", "mtp-round-chain"}
 PREFILL_LAYOUT_ARMS = {"qsa-score-slab"} | PAGED_KV_ARMS
 COMPUTE_WRAPPER = Path(__file__).with_name("RUN-WITH-GFX1101-COMPUTE-PROFILE.sh")
@@ -970,6 +983,52 @@ def qsa_score_slab_evidence(text, side, context):
     return dict(cells=cells, reference=reference, tiles=tiles, peak_pitch=pitch)
 
 
+def compact_prefill_upmix(text, side, prompt_tokens):
+    mode, matrices, rows, restored, stock, direct = map(int, counter(
+        text, r"strata prefill: compact Upmix mode=([01]) matrices=(\d+) rows=(\d+) "
+              r"restored=(\d+) stock=(\d+) direct=(\d+)$"))
+    compact = "strata HC Up compact Q8:"
+    exact = "strata HC Up exact Q8: gfx1101 2048x256 T=1"
+    expected = [compact + " prepared 80 matrices, omitted 335544320 canonical bytes, "
+                "resident 178257920 bytes, prefill view 4194304 bytes", exact]
+    if side == "A":
+        expected.append(compact + " prefill BF16 restore")
+    witnessed = [line for line in text.splitlines()
+                 if line.startswith((compact, "strata HC Up exact Q8:"))]
+    require(sorted(witnessed) == sorted(expected), "wrong compact setup or restore dispatch")
+    chunks = prefill_chunk_shape(text, prompt_tokens)
+    require(matrices == 80 * len(chunks) and rows == 80 * (prompt_tokens - 1),
+            "compact Upmix did not cover every matrix of the matched prompt")
+    want = (0, matrices, matrices, 0) if side == "A" else (1, 0, 0, matrices)
+    require((mode, restored, stock, direct) == want, "unexpected stock or direct compact Upmix coverage")
+    return dict(chunks=chunks, matrices=matrices, rows=rows)
+
+
+def lm_qsa_steps(text, side, prompt_tokens):
+    mode, layers, supers, chunks, rows, writes, nbytes, cap, vram = map(int, counter(
+        text, r"strata prefill: layer-major QSA steps reuse=([01]) layers=(\d+) supers=(\d+) chunks=(\d+) "
+              r"rows=(\d+) writes=(\d+) bytes=(\d+) cap=(\d+) vram=([01])$"))
+    require(mode == int(side == "B") and layers == 10 and 0 < supers <= chunks <= rows
+            and rows == prompt_tokens - 1 and 0 < cap <= 32768 and rows <= supers * cap and vram == 1,
+            "invalid layer-major QSA step scope")
+    require((writes, nbytes) == ((supers, rows * 16) if side == "B" else (layers * chunks, layers * rows * 16)),
+            "wrong layer-major QSA step upload totals")
+    return dict(supers=supers, chunks=chunks, rows=rows, cap=cap)
+
+
+def stripe_qsa_evidence(text, side):
+    prefix = "qsa prefill: exact 4x128 score stripe "
+    lines = [line for line in text.splitlines() if line.startswith(prefix)]
+    require(len(lines) == int(side == "B"), "missing or unexpected QSA scorer stripe dispatch")
+    if side == "A":
+        return None
+    match = re.fullmatch(prefix + r"arch=gfx1101 rows=(\d+) active=(\d+) pitch=(\d+)", lines[0])
+    require(match, "malformed QSA scorer stripe receipt")
+    rows, active, pitch = map(int, match.groups())
+    require(32 <= rows <= 256 and 1025 <= active <= pitch, "invalid QSA scorer stripe extent")
+    return dict(rows=rows, active=active, pitch=pitch)
+
+
 def prefill_chunk_shape(text, prompt_tokens):
     raw = counter(text, r"strata prefill: KV comparison chunks=([0-9]+(?:,[0-9]+)*)$")
     chunks = [int(n) for n in raw.split(",")]
@@ -1028,6 +1087,8 @@ def validate(a, *, hash_cache=None, prompt_cache=None, header_cache=None):
         require(slots is not None, "matched prefill arena comparison requires --expert-cache-slots")
     if a.arm in HC_EXACT_ARMS:
         require(slots is not None, "exact HC Up trial requires matched --expert-cache-slots")
+    if a.arm in STRUCTURAL_PREFILL_ARMS:
+        require(slots is not None, "structural Prefill trial requires matched --expert-cache-slots")
     if a.arm == "qsa-score-slab":
         require(a.max_context >= 131072, "compact QSA score comparison needs at least 128K context capacity")
     if slots is not None:
@@ -1066,6 +1127,9 @@ def validate(a, *, hash_cache=None, prompt_cache=None, header_cache=None):
     require(a.arm not in DRAFT_PREFILL_ARMS or len(prompt) - 1 >= 64, "batched draft needs >=64 prefill tokens")
     require(a.arm != "qsa-pair-reload" or len(prompt) - 1 >= 512, "QSA pair-reload needs batched prefill")
     require(a.arm != "h11p-iq3-wide" or len(prompt) - 1 >= 4096, "H11P IQ3 wide needs at least 4096 prefilled IDs")
+    if a.arm in STRUCTURAL_PREFILL_ARMS:
+        min_rows = {"hc-up-compact-prefill": 1024, "lm-qsa-steps": 32767, "qsa-score-stripe": 8191}[a.arm]
+        require(len(prompt) - 1 >= min_rows, f"{a.arm} needs at least {min_rows} fresh Prefill rows")
     require(a.arm != "gdn-register-l2" or len(prompt) - 1 >= 4096,
             "GDN register L2 needs at least 4096 prefilled IDs")
     require(a.arm not in ISOLATED_MTP_ARMS or (a.max_new >= 8 and draft == 95324),
@@ -1745,6 +1809,17 @@ def run(a, *, hash_cache=None, prompt_cache=None, header_cache=None, dump_dir=No
             metrics["shelf_ngram"] = shelf_ngram_evidence(diagnostic, side, a.arm)
         if a.arm in STREAMED_KV_ARMS:
             metrics["kv"] = kv_evidence(diagnostic, a.arm, side, a.kv_resident, a.max_context, len(prompt))
+        if a.arm in STRUCTURAL_PREFILL_ARMS:
+            if a.arm == "hc-up-compact-prefill":
+                schedule = compact_prefill_upmix(diagnostic, side, len(prompt))
+            elif a.arm == "lm-qsa-steps":
+                schedule = lm_qsa_steps(diagnostic, side, len(prompt))
+            else:
+                schedule = prefill_chunk_shape(diagnostic, len(prompt))
+                metrics["qsa_score_stripe"] = stripe_qsa_evidence(diagnostic, side)
+            require(report.setdefault("structural_prefill_schedule", schedule) == schedule,
+                    "structural Prefill comparison used a different schedule")
+            metrics["structural_prefill_schedule"] = schedule
         if a.arm in PREFILL_LAYOUT_ARMS:
             require("strata generate: prompt path allocates its own buffers (no cache slots to borrow)" in diagnostic
                     and "strata generate: prompt path borrows" not in diagnostic,

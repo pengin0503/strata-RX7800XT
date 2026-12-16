@@ -298,6 +298,48 @@ class SwiftBench(SwiftFiles):
             self.assertNotIn("--mtp", cmd)
             self.assertEqual(cmd[cmd.index("--mtp-max-t") + 1], "1")
 
+    def test_compact_prefill_requires_matched_stock_upmix_and_full_direct_coverage(self):
+        prefix = ("strata HC Up compact Q8: prepared 80 matrices, omitted 335544320 canonical bytes, "
+                  "resident 178257920 bytes, prefill view 4194304 bytes\n"
+                  "strata HC Up exact Q8: gfx1101 2048x256 T=1\n"
+                  "strata prefill: KV comparison chunks=16384,16383\n")
+        restore = "strata HC Up compact Q8: prefill BF16 restore\n"
+        a = prefix + restore + "strata prefill: compact Upmix mode=0 matrices=160 rows=2621360 restored=160 stock=160 direct=0"
+        b = prefix + "strata prefill: compact Upmix mode=1 matrices=160 rows=2621360 restored=0 stock=0 direct=160"
+        self.assertEqual(bench.compact_prefill_upmix(a, "A", 32768), bench.compact_prefill_upmix(b, "B", 32768))
+        for bad in (b + "\n" + restore, b.replace("stock=0 direct=160", "stock=1 direct=159"),
+                    b.replace("restored=0", "restored=1"), b.replace("matrices=160", "matrices=80"),
+                    b.replace("16384,16383", "16384,16382"), b.replace("mode=1", "mode=0")):
+            with self.assertRaises(ValueError):
+                bench.compact_prefill_upmix(bad, "B", 32768)
+        with self.assertRaises(ValueError):
+            bench.compact_prefill_upmix(a.replace("stock=160", "stock=159"), "A", 32768)
+
+    def test_qsa_score_stripe_declines_malformed_or_partial_dispatch(self):
+        line = "qsa prefill: exact 4x128 score stripe arch=gfx1101 rows=193 active=8192 pitch=8193"
+        self.assertEqual(bench.stripe_qsa_evidence(line, "B")["active"], 8192)
+        self.assertIsNone(bench.stripe_qsa_evidence("", "A"))
+        for bad in (line.replace("193", "31", 1), line.replace("active=8192", "active=1024"),
+                    line.replace("pitch=8193", "pitch=8191"), line.replace("gfx1101", "gfx1201"), line + "\n" + line):
+            with self.assertRaises(ValueError):
+                bench.stripe_qsa_evidence(bad, "B")
+        with self.assertRaises(ValueError):
+            bench.stripe_qsa_evidence(line, "A")
+
+    def test_layer_major_qsa_steps_receipt_requires_real_matched_super_schedule(self):
+        p = "strata prefill: layer-major QSA steps "
+        a = p + "reuse=0 layers=10 supers=1 chunks=2 rows=32767 writes=20 bytes=5242720 cap=32768 vram=1"
+        b = p + "reuse=1 layers=10 supers=1 chunks=2 rows=32767 writes=1 bytes=524272 cap=32768 vram=1"
+        self.assertEqual(bench.lm_qsa_steps(a, "A", 32768), bench.lm_qsa_steps(b, "B", 32768))
+        for bad in (b.replace("524272", "524271"), b.replace("layers=10", "layers=9"),
+                    b.replace("writes=1", "writes=2"), b.replace("rows=32767", "rows=32766"),
+                    b + "\n" + b, b.replace("reuse=1", "reuse=0"), b.replace("chunks=2", "chunks=0"),
+                    b.replace("vram=1","vram=0"), b.replace("cap=32768","cap=16384")):
+            with self.assertRaises(ValueError):
+                bench.lm_qsa_steps(bad, "B", 32768)
+        with self.assertRaises(ValueError):
+            bench.lm_qsa_steps(a.replace("writes=20", "writes=2"), "A", 32768)
+
     def test_compact_hc_rejects_mirror_fallback_or_wrong_residency(self):
         arm = "hc-up-compact-q8"
         prepared = ("strata HC Up compact Q8: prepared 80 matrices, omitted 335544320 canonical bytes, "
@@ -1466,11 +1508,19 @@ print(f"strata PLE image: offset=0 tokens=4096 native=1 f16=0 low=0 expanded={3*
             if arm in bench.STREAMED_KV_ARMS:
                 self.paths["tokens"].write_text("2 " * 16386)
                 opts.extend(["--kv-resident", "8192"])
+            restore_tokens = None
+            if arm in bench.STRUCTURAL_PREFILL_ARMS:
+                restore_tokens = self.paths["tokens"].read_bytes()
+                self.paths["tokens"].write_text("2 " * 32768)
+                opts.extend(["--expert-cache-slots", "4000", "--max-context", "40960"])
             if arm in ("kv-paged-prefill", "kv-page-candidates", "hc-up-exact-q8", "hc-up-compact-q8"):
                 opts.extend(["--expert-cache-slots", "4000"])
             if arm == "qsa-score-slab":
                 opts.extend(["--expert-cache-slots", "4000", "--max-context", "131072"])
-            self.assertEqual(self.run_bench(*opts), 0, arm)
+            rc = self.run_bench(*opts)
+            if restore_tokens is not None:
+                self.paths["tokens"].write_bytes(restore_tokens)
+            self.assertEqual(rc, 0, (arm, self.stderr.getvalue()))
             plan = json.loads(self.stdout.getvalue())
             a, b = (plan["commands"][side] for side in "AB")
             self.assertEqual("--mtp-q4" in a, arm in ("q4-packed", "mtp-q4-ordered"))

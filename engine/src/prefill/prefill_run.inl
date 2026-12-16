@@ -255,6 +255,16 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
     const bool run_hcd_exact = hcd_exact();
     const bool run_hc_pad = run_pf_hcdown || run_hcd_exact || run_pf_hc_fuse;
     const bool run_hc_upmix = hc_upmix();
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+    const char* upmix_q8 = std::getenv("STRATA_PF_HC_UPMIX_Q8");
+    const bool report_hc_upmix_q8 = upmix_q8 && (upmix_q8[0] == '0' || upmix_q8[0] == '1') &&
+        !upmix_q8[1] && m.wt->report().hc_compact_up_elements && LB == 0 && LE == g.n_layers && !m.pp;
+    const bool run_hc_upmix_q8 = report_hc_upmix_q8 && upmix_q8[0] == '1';
+#else
+    constexpr bool report_hc_upmix_q8 = false, run_hc_upmix_q8 = false;
+#endif
+    uint64_t hc_compact_uses = 0, hc_restores = 0, hc_stock_upmix = 0, hc_direct_upmix = 0;
+    uint64_t hc_compact_rows = 0;
     const int64_t run_pf_switch_min_t = pf_switch_min_t();
     const bool run_pf_pad = pf_pad();
     const bool run_cvec_fuse = cvec_fuse();
@@ -423,11 +433,28 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 const core::WeightRef *wn = need(v, sn.c_str(), err), *wd = need(v, sd.c_str(), err),
                                       *wu = need(v, su.c_str(), err), *wi = need(v, si.c_str(), err);
                 if (!wn || !wd || !wu || !wi) return false;
-                // Scratch only when the resident HC layout needs a BF16 view here.
+                // The Q8 consumer may only replace an otherwise selected
+                // S23 Upmix. Keep the same activation/mix mode and a normal
+                // scoped BF16 fallback when that launch declines.
+                const bool upmix_ok = wu->q8_scale == nullptr && (run_hc_upmix || run_pf_hc_fuse) &&
+                    T >= std::max(run_pf_switch_min_t, hc_upmix_min_t()) && !run_gr_unfused &&
+                    !m.lo16_lo && !m.mixed_bf_lo && wu->kind == core::WeightKind::Bf16InF32 &&
+                    wu->ne0 == LR && wu->ne1 == D;
+                const bool compact_up = !wu->data && wu->hc_up_exact_q8;
+                const bool report_up = report_hc_upmix_q8 && compact_up;
+                if (report_up) { ++hc_compact_uses; hc_compact_rows += uint64_t(T); }
+                const bool defer_up = run_hc_upmix_q8 && compact_up && upmix_ok && run_hc_upmix_checks <= 0 &&
+                    wd->data && !wd->hc_q8 && wu->elements == D * LR &&
+                    uint64_t(wu->elements) == m.ss->hc_fp16_view_elements;
                 core::WeightRef wd_q8, wu_q8;
                 pt.mark(kPfHc, cs);
-                if (!hc_acquire_views(wd, wu, wd_q8, wu_q8,
-                                           m.hc_fp16_up, m.ss->hc_fp16_view_elements, m.cs, err)) return false;
+                const auto acquire_hc = [&] {
+                    if (!hc_acquire_views(wd, wu, wd_q8, wu_q8,
+                            m.hc_fp16_up, m.ss->hc_fp16_view_elements, m.cs, err)) return false;
+                    if (report_up) ++hc_restores;
+                    return true;
+                };
+                if (!defer_up && !acquire_hc()) return false;
                 const int64_t ldx = run_hc_pad && T >= std::max<int64_t>(run_pf_switch_min_t, 64) && !run_gr_unfused &&
                                             !m.xn16_lo ? D + XN_PAD : D;
                 const bool xf16 = m.xn_f16 && !m.xn16_lo && ldx == D;
@@ -467,8 +494,15 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                         run_hc_upmix_checks > 0;
                 float* const mixed_out = need_mixed ? m.mixed : nullptr;
                 bool upmixed = false;
-                if (wu->q8_scale == nullptr && (run_hc_upmix || run_pf_hc_fuse) && T >= std::max(run_pf_switch_min_t, hc_upmix_min_t()) && !run_gr_unfused && !m.lo16_lo && !m.mixed_bf_lo &&
-                    wu->kind == core::WeightKind::Bf16InF32 && wu->data && wu->ne0 == LR && wu->ne1 == D) {
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+                if (defer_up) {
+                    upmixed = gr_upmix_exact_q8(m.lo16, wu->hc_up_exact_q8, m.R, m.grs, (const float*) wn->data,
+                                               mixed_out, m.mixed_bf, m.mixed_h, T, m.cs);
+                    if (upmixed) ++hc_direct_upmix;
+                    else if (!acquire_hc()) return false;
+                }
+#endif
+                if (!upmixed && upmix_ok && wu->data) {
                     const int want_checks = run_hc_upmix_checks;
                     static int done_checks = 0;
                     if (want_checks > done_checks) {
@@ -493,6 +527,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         upmixed = gr_upmix(m.lo16, (const uint16_t*) wu->data, m.R, m.grs, (const float*) wn->data,
                                            mixed_out, m.mixed_bf, m.mixed_h, T, m.cs);
                     }
+                    if (report_up && upmixed) ++hc_stock_upmix;
                 }
                 if (!upmixed && !bf16_proj(m.gemm, wu, m.lo16, m.gated, T, su, err, 0, m.lo16_lo, 0, m.cs)) return false;
                 pt.mark(kPfHcInj, cs);
@@ -700,6 +735,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             host_chunk_ms += ms_since(toc2);
         }
     }
+    if (report_hc_upmix_q8)
+        std::fprintf(stderr, "strata prefill: compact Upmix mode=%d matrices=%llu rows=%llu restored=%llu stock=%llu direct=%llu\n",
+                     int(run_hc_upmix_q8), (unsigned long long) hc_compact_uses, (unsigned long long) hc_compact_rows,
+                     (unsigned long long) hc_restores, (unsigned long long) hc_stock_upmix, (unsigned long long) hc_direct_upmix);
     ss.ple_prev[0] = prev[0];
     ss.ple_prev[1] = prev[1];
     if (env_cfg::is_true_token(std::getenv("STRATA_SHELF_QSA_PROBE")))

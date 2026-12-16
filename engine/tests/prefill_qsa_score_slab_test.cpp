@@ -1,3 +1,4 @@
+#include "strata/kernels/qsa_score_stripe.hpp"
 #include "strata/prefill/qsa_score_slab.hpp"
 #include "strata/prefill/qsa_rope_layout.hpp"
 
@@ -12,7 +13,72 @@
 using namespace strata::prefill;
 #define CHECK(x) do { if (!(x)) { std::fprintf(stderr, "line %d: %s\n", __LINE__, #x); std::exit(1); } } while (0)
 
+namespace {
+using Stripe = strata::kernels::QsaScoreStripe;
+
+// Replay the producer-to-consumer addresses, including rows whose tail
+// coincides with the next row's *pooled* block. Count logical operands,
+// not DRAM traffic; the warp reference loads 4 query heads + one key.
+void stripe_case(int ctx, int rows, int pitch) {
+    constexpr int head = 128 * sizeof(float);
+    CHECK(Stripe::eligible(rows, pitch, ctx / 4 + 1));
+    uint64_t stock = 0, staged = 0, pooled = 0, dead = 0;
+    for (int group = 0; group < Stripe::groups(rows); ++group) {
+        const int q0 = group * Stripe::queries;
+        const int n = Stripe::rows(rows, q0);
+        CHECK(n == std::min(rows - q0, 4));
+        int last[4] = {};
+        int top = -1;
+        for (int q = 0; q < n; ++q) {
+            last[q] = (ctx - rows + q0 + q + 1) / 4;
+            top = std::max(top, last[q]);
+            stock += uint64_t(last[q] + 1) * 5 * head;
+        }
+        std::vector<int8_t> seen(n * pitch);
+        for (int x = 0; x < Stripe::stripes(ctx / 4 + 1); ++x) {
+            staged += n * 4 * head;
+            for (int wave = 0; wave < Stripe::waves; ++wave) {
+                const int end = Stripe::end(x, top);
+                for (int b = Stripe::first(x, wave); b < end; b += Stripe::waves) {
+                    CHECK(b < pitch && b <= top);
+                    if (b < top) pooled += head;
+                    bool used_tail = false;
+                    for (int q = 0; q < n; ++q) {
+                        if (b > last[q]) continue;
+                        CHECK(!seen[q * pitch + b]);
+                        const bool tail = b == last[q];
+                        used_tail |= tail;
+                        seen[q * pitch + b] = tail ? 2 : 1;
+                    }
+                    if (used_tail) dead += head;
+                }
+            }
+        }
+        for (int q = 0; q < n; ++q)
+            for (int b = 0; b < pitch; ++b)
+                CHECK(seen[q * pitch + b] == (b < last[q] ? 1 : b == last[q] ? 2 : 0));
+    }
+    CHECK(staged + pooled + dead < stock / 10);
+    if (rows == 256 || ctx == 1048576)
+        std::printf("QSA score stripe ctx=%d rows=%d reference=%llu B stripe=%llu B\n", ctx, rows,
+                    (unsigned long long) stock, (unsigned long long) (staged + pooled + dead));
+}
+void score_stripe() {
+    CHECK(!Stripe::eligible(31, 2049, 2049));
+    CHECK(!Stripe::eligible(257, 2049, 2049));
+    CHECK(!Stripe::eligible(64, 262146, 1024));  // live, not reserved
+    CHECK(!Stripe::eligible(64, 262146, 0));     // captured decode
+    CHECK(!Stripe::eligible(64, 1024, 1025));
+    CHECK(!Stripe::eligible(64, INT64_MAX, INT64_MAX));
+    for (int ctx : {4096, 4097, 4098, 4099, 4607, 4608, 8192, 32768, 65539})
+        for (int n : {32, 33, 63, 64, 65, 127, 255, 256})
+            stripe_case(ctx, n, ctx / 4 + (n & 1 ? 1 : 32));
+    stripe_case(1048576, 64, 262146);
+}
+}  // namespace
+
 int main() {
+    score_stripe();
     CHECK(qsa_pair_reload_layout(0x10000, 0x10000, 4, 2, 512, 256, 512, 256));
     CHECK(qsa_pair_reload_layout(0x10000, 0x40000, 4, 16, 8192, 512, 4096, 256));
     CHECK(!qsa_pair_reload_layout(0x10000, 0x10004, 1, 1, 256, 256, 256, 256));

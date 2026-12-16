@@ -14,6 +14,7 @@
 #include <vector>
 
 namespace strata::kernels {
+extern int qsa_stripe_launches;
 // Test-only host wrapper copied from the unchanged baseline; both arms receive the SAME active bound.
 void qsa_block_scores_reference(const float*, const float*, const float*, const int32_t*, int64_t,
                                 int64_t, const QsaShapes&, float*, void*, int64_t);
@@ -39,6 +40,7 @@ struct Buffer {
 };
 struct Case { int64_t context, queries, capacity; int mode; int bound; bool timing; };
 int cases_done = 0, engaged = 0;
+bool stripe = false;
 uint64_t scores_checked = 0, ids_checked = 0;
 
 void check(Case c) {
@@ -94,7 +96,13 @@ void check(Case c) {
                            nq, nb, s, b.as<float>(), nullptr, bound);
     };
     ck(cudaMemset(a.p, 0xa5, a.bytes)); ck(cudaMemset(b.p, 0x5a, b.bytes));
+    const int before = k::qsa_stripe_launches;
     reference(); candidate(); ck(cudaDeviceSynchronize());
+    if (stripe) {
+        const bool expect = nq >= 32 && nq <= 256 && bound >= 1025 && bound <= nb;
+        require(k::qsa_stripe_launches - before == int(expect), "wrong production score stripe dispatch");
+        engaged += expect;
+    }
     std::vector<uint32_t> av(nq*nb), bv(nq*nb);
     ck(cudaMemcpy(av.data(), a.p, a.bytes, cudaMemcpyDeviceToHost));
     ck(cudaMemcpy(bv.data(), b.p, b.bytes, cudaMemcpyDeviceToHost));
@@ -162,6 +170,27 @@ int main(int argc, char** argv) {
     int devices = 0;
     if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0) { std::puts("SKIP no GPU"); return 77; }
     cudaDeviceProp properties{}; ck(cudaGetDeviceProperties(&properties, 0));
+    stripe = argc > 1 && std::strcmp(argv[1], "--stripe") == 0;
+    if (stripe) {
+        if (!k::gfx_arch_is(properties.gcnArchName, "gfx1101") || properties.warpSize != 32) {
+            std::puts("SKIP requires gfx1101 Wave32"); return 77;
+        }
+        const char* request = std::getenv("STRATA_PF_QSA_SCORE_STRIPE");
+        const char* thread = std::getenv("STRATA_SCORES_THREAD");
+        require(request && !std::strcmp(request, "1") && thread && !std::strcmp(thread, "0"),
+                "run with STRATA_PF_QSA_SCORE_STRIPE=1 STRATA_SCORES_THREAD=0");
+        for (int n : {31, 32, 33, 34, 35, 64, 255, 256, 257}) check({8192, n, 8192, 0, 0, false});
+        for (int ctx : {4095, 4096, 4097, 4098, 4099, 4607, 4608})
+            check({ctx, 65, 32768, 0, 0, false});
+        for (int bound : {1, 2, 3}) check({8192, 65, 32768, 0, bound, false});
+        for (int mode : {1, 2, 3, 4, 5}) check({32771, 65, 32771, mode, 0, false});
+        check({1048576, 64, 1048576, 0, 0, false});
+        check({32768, 256, 32768, 0, 0, true});
+        require(engaged > 0, "no score stripe launches");
+        std::printf("QUALIFIED cases=%d stripe_cases=%d scores=%llu ids=%llu bitwise_scores=true bitwise_ids=true guards=true\n",
+                    cases_done, engaged, (unsigned long long)scores_checked, (unsigned long long)ids_checked);
+        return 0;
+    }
     if (!k::gfx_arch_is(properties.gcnArchName, "gfx1100") && !k::gfx_arch_is_gfx12(properties.gcnArchName)) { std::puts("SKIP requires gfx1100 or gfx12"); return 77; }
     const char* st_main_env = std::getenv("STRATA_SCORES_THREAD");
     require(st_main_env != nullptr && std::strcmp(st_main_env, "1") == 0,

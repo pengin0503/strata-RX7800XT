@@ -413,9 +413,9 @@ __global__ void __launch_bounds__(256, 4) to_bf16_kernel(const float* __restrict
 }
 
 // S23 (opt-in STRATA_HC_UPMIX=1, gfx11): the hyper-connection read's up projection with gr_mix_r as its epilogue.  The
-// up GEMM's FP32 output `gated` (T x 10240: 671 MB per 16K chunk) is never written or read back: a block computes a
-// tile of 64 tokens x 64 columns for all 4 streams on the matrix cores (BF16 in, FP32 accumulate over K = 320; the
-// lo16 and w_up tiles staged in LDS), and each lane already holds the 4 streams' values of its (token, column) - the
+// up GEMM's FP32 output `gated` (T x D) is never written or read back. A block computes 256-token x 16-column
+// tiles for all 4 streams on the matrix cores (FP32 accumulate over K = LR, w_up staged in LDS). Each lane
+// already holds the 4 streams' values of its (token, column) - the
 // mix (x_c = R * rs * w, sum of x_c * sigmoid(gated_c), / 4) runs in registers, in gr_mix_r_kernel's order.  The
 // GEMM sums K in another order than hipBLASLt: rounding-level, hence opt-in and quality-gated.
 #if defined(__HIPCC__)
@@ -448,14 +448,22 @@ __device__ __forceinline__ um_f8 um_wmma_h(um_h16 a, um_h16 b, um_f8 c) {
 #endif
 }
 __device__ __forceinline__ um_h16 um_frag_h(const uint16_t* p) { return um_frag_t<um_h16>(p); }
-// The block's w_up rows (16 columns x 4 streams x all 320 k) are staged in LDS once; each wave streams its own 16
+__device__ __forceinline__ uint4 um_image(uint4 v, bool f16) {
+    if (f16) {
+        uint32_t* w32 = reinterpret_cast<uint32_t*>(&v);
+#pragma unroll
+        for (int j = 0; j < 4; ++j)
+            w32[j] = (uint32_t) bf_to_hf_conv((uint16_t) (w32[j] & 0xffffu)) | ((uint32_t) bf_to_hf_conv((uint16_t) (w32[j] >> 16)) << 16);
+    }
+    return v;
+}
+// The block's w_up rows (16 columns x 4 streams x all LR coefficients) are staged in LDS once; each wave streams its own 16
 // tokens' lo16 rows from global memory (every A fragment feeds the 4 streams' WMMAs) - one barrier per block.
-template <bool Swizzle = false>
-__global__ void __launch_bounds__(512) gr_upmix_kernel(const uint16_t* __restrict__ lo16, const uint16_t* __restrict__ wu,
-                                                       const float* __restrict__ R, const float* __restrict__ rs,
-                                                       const float* __restrict__ w, float* __restrict__ mixed,
-                                                       uint16_t* __restrict__ mixed16, uint16_t* __restrict__ mixed_h,
-                                                       int64_t T) {
+template <bool Swizzle = false, bool Planar = false>
+__global__ void __launch_bounds__(512) gr_upmix_kernel(
+        const uint16_t* __restrict__ lo16, const std::conditional_t<Planar, uint8_t, uint16_t>* __restrict__ wu,
+        const float* __restrict__ R, const float* __restrict__ rs, const float* __restrict__ w,
+        float* __restrict__ mixed, uint16_t* __restrict__ mixed16, uint16_t* __restrict__ mixed_h, int64_t T) {
     __shared__ __align__(16) uint16_t sB[HC * UM_D][UM_LD];
     const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5, l16 = lane & 15, hi = lane >> 4;
     // blocks ordered column-tile fastest: the blocks in flight share a token tile, so the epilogue's R reads run
@@ -464,61 +472,84 @@ __global__ void __launch_bounds__(512) gr_upmix_kernel(const uint16_t* __restric
     if constexpr (Swizzle) {
         rdna3_swizzle_tile_id<8>(blockIdx.x, blockIdx.y, gridDim.x, gridDim.y, t_blk, d_blk);
     }
-    const int64_t t0 = (int64_t) t_blk * UM_T + 16 * wave;
+    const int64_t first = (int64_t) t_blk * UM_T + 16 * wave;
     const int d0 = d_blk * UM_D;
     const bool f16 = g_act_f16 != 0;   // uniform: the FP16 prompt path
-    constexpr int LR8 = LR >> 3;
-    for (int i = tid; i < HC * UM_D * LR8; i += 512) {
-        const int rr = i / LR8, q = i - rr * LR8;
-        const int c = rr >> 4, dd = rr & 15;
-        uint4 v = *reinterpret_cast<const uint4*>(wu + (size_t) (c * N + d0 + dd) * LR + 8 * q);
-        if (f16) {
-            uint32_t* w32 = reinterpret_cast<uint32_t*>(&v);
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+    if constexpr (Planar) {
+        // One lane owns each 32-code group. Restore the BF16 operand as
+        // in hc_exact_q8_to_bf16 *before* S23's optional F16 conversion.
+        namespace h = strata::kernels::hc_exact_q8;
+        using strata::kernels::hc_up_exact_q8::bf16_pair;
+        constexpr int groups = int(h::kInput / h::kBlockCodes);
+        static_assert(h::kBlockCodes == 32 && 4 * UM_D * groups == 512);
+        const int rr = tid / groups, g = tid % groups;
+        const int row = (rr / UM_D) * N + d0 + rr % UM_D;
+        const int block = row * groups + g;
+        const auto* scales = reinterpret_cast<const uint16_t*>(wu + h::kElements);
+        const float scale = __half2float(__ushort_as_half(scales[block]));
 #pragma unroll
-            for (int j = 0; j < 4; ++j)
-                w32[j] = (uint32_t) bf_to_hf_conv((uint16_t) (w32[j] & 0xffffu)) | ((uint32_t) bf_to_hf_conv((uint16_t) (w32[j] >> 16)) << 16);
+        for (int j = 0; j < 4; ++j) {
+            const uint2 q = reinterpret_cast<const uint2*>(wu)[block * 4 + j];
+            const uint4 v = make_uint4(bf16_pair(scale, q.x, 0), bf16_pair(scale, q.x, 2),
+                                       bf16_pair(scale, q.y, 0), bf16_pair(scale, q.y, 2));
+            *reinterpret_cast<uint4*>(&sB[rr][g * 32 + 8 * j]) = um_image(v, f16);
         }
-        *reinterpret_cast<uint4*>(&sB[rr][8 * q]) = v;
+    } else
+#endif
+    {
+        constexpr int LR8 = LR >> 3;
+        for (int i = tid; i < HC * UM_D * LR8; i += 512) {
+            const int rr = i / LR8, q = i - rr * LR8;
+            const int c = rr >> 4, dd = rr & 15;
+            const uint4 v = *reinterpret_cast<const uint4*>(wu + (size_t) (c * N + d0 + dd) * LR + 8 * q);
+            *reinterpret_cast<uint4*>(&sB[rr][8 * q]) = um_image(v, f16);
+        }
     }
     qsa_lds_barrier();
-    if (t0 >= T) return;
-    const int64_t ta = t0 + l16 < T ? t0 + l16 : T - 1;
-    const uint16_t* arow = lo16 + ta * LR;
-    um_f8 acc[HC];
+    // Planar blocks reuse the decoded tile across grid-stride token groups.
+    // LDS remains read-only: a ragged wave may exit independently. Each
+    // wave owns the same 16 positions in every group. Stock takes one pass.
+    for (int64_t t0 = first; t0 < T; t0 += int64_t(gridDim.y) * UM_T) {
+        const int64_t ta = t0 + l16 < T ? t0 + l16 : T - 1;
+        const uint16_t* arow = lo16 + ta * LR;
+        um_f8 acc[HC];
 #pragma unroll
-    for (int c = 0; c < HC; ++c) acc[c] = um_f8{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
-    if constexpr (Swizzle) { STRATA_RDNA3_WMMA_SETPRIO(1); }
-    if (f16) {
+        for (int c = 0; c < HC; ++c) acc[c] = um_f8{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+        if constexpr (Swizzle) { STRATA_RDNA3_WMMA_SETPRIO(1); }
+        if (f16) {
 #pragma unroll
-        for (int ks = 0; ks < LR; ks += 16) {
-            const um_h16 a = um_frag_h(arow + ks);
+            for (int ks = 0; ks < LR; ks += 16) {
+                const um_h16 a = um_frag_h(arow + ks);
 #pragma unroll
-            for (int c = 0; c < HC; ++c) acc[c] = um_wmma_h(a, um_frag_h(&sB[c * UM_D + l16][ks]), acc[c]);
+                for (int c = 0; c < HC; ++c) acc[c] = um_wmma_h(a, um_frag_h(&sB[c * UM_D + l16][ks]), acc[c]);
+            }
+        } else {
+#pragma unroll
+            for (int ks = 0; ks < LR; ks += 16) {
+                const um_b16 a = um_frag(arow + ks);
+#pragma unroll
+                for (int c = 0; c < HC; ++c) acc[c] = um_wmma(a, um_frag(&sB[c * UM_D + l16][ks]), acc[c]);
+            }
         }
-    } else {
+        if constexpr (Swizzle) { STRATA_RDNA3_WMMA_SETPRIO(0); }
+        const int d = d0 + l16;
 #pragma unroll
-        for (int ks = 0; ks < LR; ks += 16) {
-            const um_b16 a = um_frag(arow + ks);
+        for (int i = 0; i < 8; ++i) {
+            const int64_t t = t0 + 2 * i + hi;
+            if (t >= T) continue;
+            float s = 0.0f;
 #pragma unroll
-            for (int c = 0; c < HC; ++c) acc[c] = um_wmma(a, um_frag(&sB[c * UM_D + l16][ks]), acc[c]);
+            for (int c = 0; c < HC; ++c) {
+                const float x = R[t * D + c * N + d] * rs[t * HC + c] * w[c * N + d];   // gr_mix_r_kernel's order
+                s = fmaf(x, sigm(acc[c][i]), s);
+            }
+            s /= (float) HC;
+            if (mixed) mixed[t * N + d] = s;
+            if (mixed16) mixed16[t * N + d] = act16(s);
+            if (mixed_h) mixed_h[t * N + d] = hf(s);
         }
-    }
-    if constexpr (Swizzle) { STRATA_RDNA3_WMMA_SETPRIO(0); }
-    const int d = d0 + l16;
-#pragma unroll
-    for (int i = 0; i < 8; ++i) {
-        const int64_t t = t0 + 2 * i + hi;
-        if (t >= T) continue;
-        float s = 0.0f;
-#pragma unroll
-        for (int c = 0; c < HC; ++c) {
-            const float x = R[t * D + c * N + d] * rs[t * HC + c] * w[c * N + d];   // gr_mix_r_kernel's order
-            s = fmaf(x, sigm(acc[c][i]), s);
-        }
-        s /= (float) HC;
-        if (mixed) mixed[t * N + d] = s;
-        if (mixed16) mixed16[t * N + d] = act16(s);
-        if (mixed_h) mixed_h[t * N + d] = hf(s);
+        if constexpr (!Planar) break;
     }
 }
 #endif

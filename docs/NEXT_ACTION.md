@@ -50,6 +50,10 @@ removes the duplicate BF16 Up set, using a single scoped prefill image.
 Keep the separate prefill cost and the unchanged decode parity gates in the
 same experiment before deciding whether the extra capacity is useful.
 
+The [Prefill reuse follow-up](research/SWIFT_PREFILL_REUSE_2026_12_16.md)
+starts with direct compact S23, immutable QSA step records and pooled
+score inputs. Compare each separately against the same reader and layout.
+
 
 ## Swift cache and kernel validation — 2026-12-15
 

@@ -4,6 +4,7 @@
 #include "strata/core/geometry.hpp"
 #include "strata/kernels/qsa_select.hpp"
 #include "strata/kernels/qsa_prefix.hpp"
+#include "strata/kernels/qsa_score_stripe.hpp"
 #include "strata/kernels/qsa_two_pass.hpp"
 #include "strata/kernels/qsa_two_pass_status.hpp"
 #include "strata/kernels/gfx_arch.hpp"
@@ -164,6 +165,33 @@ void qsa_block_scores(const float* pooled, const float* dead, const float* q_idx
             return;
         }
     }
+#if defined(__linux__)
+    // Only replace the prompt warp fallback. Explicit thread, tensor, INT8
+    // and legacy selectors keep their priority, including diagnostic arms.
+    if (QsaScoreStripe::eligible(nq, max_blocks, active_blocks) &&
+        env_is_1("STRATA_PF_QSA_SCORE_STRIPE") && !std::getenv("STRATA_SELECT_OLD") &&
+        !qsa_idx8_hip_config().enabled) {
+        const auto* p = qsa_current_device_props();
+        if (p && p->warp_size == 32 && gfx_arch_is(p->gcn_arch_name, "gfx1101")) {
+            const dim3 stripe(QsaScoreStripe::stripes((int) reach), QsaScoreStripe::groups((int) nq));
+            block_scores_stripe_kernel<<<stripe, SCORE_WARPS * 32, 0, (cudaStream_t) stream>>>(
+                pooled, dead, q_idx, steps, (int) nq, max_blocks, (int) reach, scores);
+            const cudaError_t e = cudaGetLastError();
+            if (e != cudaSuccess) {
+                std::fprintf(stderr, "qsa_block_scores stripe: %s\n", cudaGetErrorString(e));
+                std::exit(1);
+            }
+#ifdef STRATA_QSA_STRIPE_PARITY
+            ++qsa_stripe_launches;
+#endif
+            static std::atomic<bool> logged{false};
+            if (!logged.exchange(true, std::memory_order_relaxed))
+                std::fprintf(stderr, "qsa prefill: exact 4x128 score stripe arch=gfx1101 rows=%lld active=%lld pitch=%lld\n",
+                             (long long) nq, (long long) reach, (long long) max_blocks);
+            return;
+        }
+    }
+#endif
 #else
     // prompt calls (an active-block count): the thread-per-head kernel, the same bits (opt-in: scores_thread_on); else the
     // warp kernel below

@@ -1,6 +1,11 @@
 // Test-only translation unit: production scorer plus the unchanged warp dispatch.
 // The production library does not compile this reference wrapper.
+// This executable includes the production dispatcher. Count actual accepted
+// launches, not a prediction based on the environment or requested shape.
+namespace strata::kernels { int qsa_stripe_launches = 0; }
+#define STRATA_QSA_STRIPE_PARITY 1
 #include "qsa_select.cu"
+#undef STRATA_QSA_STRIPE_PARITY
 
 namespace strata::kernels {
 void qsa_block_scores_reference(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps, int64_t nq,

@@ -101,6 +101,8 @@ void Prefill::lm_release() {
     m.lm.xa = nullptr;
     m.lm.ids = m.lm.tab = nullptr;
     m.lm.S = 0;
+    m.lm.qsa_steps = nullptr;
+    m.lm.qsa_steps_probe = false;
 }
 
 int64_t Prefill::lm_prepare(int64_t n, std::string& why, int64_t cap) {
@@ -188,10 +190,22 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, int64_t cap) {
     const int64_t G = m.group_cap > 0 ? std::min(m.T * K, m.group_cap) : m.T * K;
     bool fz = false;   // a layer's groups run on the fused kernels: the super-chunk's int8 rows (LmBufs::xa)
     for (int64_t l = 0; l < g.n_layers && !fz; ++l) fz = lm_fused_layer(l, m.group_cap > 0);
+    bool qsa_steps_probe = false, qsa_steps_reuse = false;
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+    if (const char* v = std::getenv("STRATA_PF_LM_QSA_STEPS"); v &&
+        (v[0] == '0' || v[0] == '1') && v[1] == '\0' && !split && g.n_qsa_layers() > 1) {
+        cudaDeviceProp prop{};
+        qsa_steps_probe = cached_device_properties(m.device, prop) && prop.warpSize == 32 &&
+            strata::kernels::gfx_arch_is(prop.gcnArchName, "gfx1101");
+        qsa_steps_reuse = qsa_steps_probe && v[0] == '1';
+    }
+#endif
+    constexpr uint64_t step_bytes = strata::kernels::kStepCount * sizeof(int32_t);
     const auto dev_bytes = [&](int64_t s, bool r_dev) {
         const uint64_t per = (uint64_t) (2 * N + HC + 2 * K) * 4 + (uint64_t) N * 2 + (r_dev ? (uint64_t) D * 4 : 0);
         return (uint64_t) s * per + (uint64_t) lm_table_ints(s * K, G) * 4 + 4096 +
-               (r_dev ? 0 : (uint64_t) m.T * D * 4 + 256) + (fz ? (uint64_t) fused::act_bytes(s, N) + 256 : 0);
+               (r_dev ? 0 : (uint64_t) m.T * D * 4 + 256) + (fz ? (uint64_t) fused::act_bytes(s, N) + 256 : 0) +
+               (qsa_steps_reuse ? uint64_t(s) * step_bytes + 256 : 0);
     };
     size_t free_b = 0, total_b = 0;
     query_vram_free(free_b, total_b);
@@ -264,6 +278,8 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, int64_t cap) {
     lb.tab_n = tab;
     lb.R2 = r_dev ? nullptr : (float*) carve_b((size_t) m.T * D * 4);
     lb.xa = fz ? carve_b(fused::act_bytes(s_use, N)) : nullptr;
+    lb.qsa_steps = qsa_steps_reuse ? reinterpret_cast<int32_t*>(carve_b(size_t(s_use) * step_bytes)) : nullptr;
+    lb.qsa_steps_probe = qsa_steps_probe;
     for (int b = 0; b < 2; ++b)
         for (cudaEvent_t* e : {&lb.ev_in[b], &lb.ev_done[b], &lb.ev_out[b]})
             if (*e == nullptr && cudaEventCreateWithFlags(e, cudaEventDisableTiming) != cudaSuccess) {

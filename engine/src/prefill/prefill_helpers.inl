@@ -445,7 +445,7 @@ inline void report_qsa_score_slab(const QsaScoreSlab& slab, int64_t tiles, int64
 template <typename ImplT>
 bool run_qsa_paged_attn(ImplT& m, const core::QsaState& st, const strata::kernels::QsaShapes& s,
                         int64_t T, int64_t ld, bool old_attn, bool fuse_gate, bool allow_pattn,
-                        cudaStream_t cs, std::string& err) {
+                        cudaStream_t cs, std::string& err, strata::prefill::PrefillQsaStepView view) {
     using namespace strata::kernels;
     if (!paged_kv_state(st, s) || m.attn_batch <= 0) {
         err = "prefill: the paged KV layout or slot capacity changed";
@@ -460,7 +460,7 @@ bool run_qsa_paged_attn(ImplT& m, const core::QsaState& st, const strata::kernel
     // working set. Preserve the old boundaries if that override is enabled.
     const bool causal_groups = m.kv_strict_pages && !universal_kv_mall_hint_enabled();
     for (int64_t at = 0; at < T;) {
-        const PagedKvSpan span = paged_kv_span(m.steps_host.data() + at * kStepCount, T - at,
+        const PagedKvSpan span = paged_kv_span(view.host + at * kStepCount, T - at,
                                               st.n_slots, m.cap, s.page_size, causal_groups);
         if (span.rows <= 0) {
             err = "prefill: cannot cover the requested QSA pages in the resident KV pool";
@@ -468,7 +468,7 @@ bool run_qsa_paged_attn(ImplT& m, const core::QsaState& st, const strata::kernel
         }
         const int64_t begin = at + span.resolve_first;
         kv_stream_resolve(st.map, pools, st.host, core::qsa_kv_format(st),
-                          m.sel_ids + begin * m.cap, m.steps_dev + begin * kStepCount,
+                          m.sel_ids + begin * m.cap, view.device + begin * kStepCount,
                           span.resolve_rows, m.cap, s, cs, m.kv_strict_pages);
         if (m.kv_strict_pages && !m.kv_strict_pages_reported) {
             std::fprintf(stderr, "strata prefill: exact QSA page candidates (paged resolve)\n");
@@ -487,7 +487,7 @@ bool run_qsa_paged_attn(ImplT& m, const core::QsaState& st, const strata::kernel
         auto* qf = m.Qf + at * kQFull;
         auto* output16 = m.attn_h + at * ld16;
         auto* ids = m.sel_ids + at * m.cap;
-        auto* steps = m.steps_dev + at * kStepCount;
+        auto* steps = view.device + at * kStepCount;
         const bool gated = !old_attn && !rotate && fuse_gate &&
             qsa_prompt_attn_batch_gated(q, pools, ids, steps, m.cap, s, qf, output16, ld16, span.rows, cs, T);
         if (!gated) {
@@ -543,7 +543,7 @@ template <typename ImplT>
 bool run_qsa_q_and_indexer_prep(ImplT& m, const core::QsaState& st, const strata::kernels::QsaShapes& s,
                                 const core::WeightRef* wqn, const core::WeightRef* wiqn, const core::WeightRef* wikn,
                                 int64_t T, int64_t p0, cudaStream_t cs, bool need_indexer_query, PfTimer& pt,
-                                std::string& err) {
+                                std::string& err, strata::prefill::PrefillQsaStepView view) {
     if (qsa_fuse_nr()) {
         rms_rope_rows(m.Qf, kQFull, 2 * kHeadDim, m.q, kQW, (const float*) wqn->data, T, kNHead, kHeadDim, EPS, p0,
                       strata::kernels::rope_scaling(), cs);
@@ -572,7 +572,7 @@ bool run_qsa_q_and_indexer_prep(ImplT& m, const core::QsaState& st, const strata
                                                              strata::kernels::rope_scaling(), cs);
         }
         for (int64_t t = 0; per_token && t < T; ++t) {
-            const int32_t* step_t = m.steps_dev + t * strata::kernels::kStepCount;
+            const int32_t* step_t = view.device + t * strata::kernels::kStepCount;
             strata::kernels::native_qsa_indexer_append(m.idx_raw + t * kIdxK, step_t + strata::kernels::kStepPos, 0,
                                                        (const float*) wikn->data, EPS, ib, s, st.max_cells,
                                                        strata::kernels::rope_scaling(), cs);

@@ -35,7 +35,7 @@ DEVICE_FILTERS = ("ROCR_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES", "CUDA_VISIBLE_D
 # Only contrasts that can run on both short and long prompts with common
 # inputs. Use bench_swift_q4lite.py alone for fixed-placement prefill arenas,
 # minimum-prompt dispatches, or branches that require a witnessed copy hit.
-STANDALONE_ARMS = bench.STREAMED_KV_ARMS | bench.PREFILL_LAYOUT_ARMS | bench.DRAFT_PREFILL_ARMS | bench.FIXED_T3_ARMS | bench.HC_EXACT_ARMS | {
+STANDALONE_ARMS = bench.STREAMED_KV_ARMS | bench.PREFILL_LAYOUT_ARMS | bench.DRAFT_PREFILL_ARMS | bench.FIXED_T3_ARMS | bench.HC_EXACT_ARMS | bench.STRUCTURAL_PREFILL_ARMS | {
     "ple-copy", "ple-q8-transfer", "ple-q8-image", "ple-q8-groups", "lt-warm", "nibble-layer", "shelf-qsa-dense",
     "qsa-pair-reload", "ple-compact-plan", "ple-flight-join", "ple-dense-read",
     "mtp-lookup-handoff", "h11p-iq3-wide", "gdn-register-l2",

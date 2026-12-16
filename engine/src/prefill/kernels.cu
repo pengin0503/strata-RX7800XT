@@ -12,6 +12,11 @@
 #endif
 #include "strata/kernels/mrope.hpp"
 #include "strata/kernels/gfx_arch.hpp"
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+#include "strata/kernels/hc_up_exact_q8.hpp"
+#include "strata/kernels/hc_exact_q8.hpp"
+#include "strata/core/dispatch_stats.hpp"
+#endif
 #include "strata/kernels/router_top10.hpp"
 #if !defined(__HIPCC__)
 #include "strata/core/emulate.hpp"
@@ -378,6 +383,41 @@ bool gr_upmix(const uint16_t* lo16, const uint16_t* w_up, const float* R, const 
     return true;
 #endif
 }
+
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+bool gr_upmix_exact_q8(const uint16_t* lo16, const uint8_t* planar, const float* R, const float* rs, const float* w_norm,
+                       float* mixed, uint16_t* mixed16, uint16_t* mixed_h, int64_t T, void* stream) {
+    namespace h = strata::kernels::hc_exact_q8;
+    if constexpr (N != 2048 || HC != 4 || LR != h::kInput || D != h::kOutput) {
+        return false;
+    } else {
+        if (T <= 0 || T > INT_MAX || !lo16 || !planar || !R || !rs || !w_norm ||
+            (!mixed && !mixed16 && !mixed_h) ||
+            ((reinterpret_cast<uintptr_t>(lo16) | reinterpret_cast<uintptr_t>(planar)) & 15u)) return false;
+        static strata::core::PerDeviceFlag<> gfx1101;
+        int dev = 0;
+        if (hipGetDevice(&dev) != hipSuccess) { (void) hipGetLastError(); return false; }
+        if (!gfx1101.get(dev, [](int d) {
+                hipDeviceProp_t p{};
+                return hipGetDeviceProperties(&p, d) == hipSuccess && p.warpSize == 32 &&
+                       strata::kernels::gfx_arch_is(p.gcnArchName, "gfx1101");
+            })) return false;
+        // 128 column tiles x up to four token tiles: over eight CTAs/CU
+        // on long prompts, at most four reconstructions of a matrix per call.
+        const dim3 grid(N / UM_D, unsigned(std::min<int64_t>(4, (T + UM_T - 1) / UM_T)));
+        if (rdna3_wmma_swizzle_enabled()) {
+            gr_upmix_kernel<true, true><<<grid, 512, 0, (GpuStream) stream>>>(
+                lo16, planar, R, rs, w_norm, mixed, mixed16, mixed_h, T);
+        } else {
+            gr_upmix_kernel<false, true><<<grid, 512, 0, (GpuStream) stream>>>(
+                lo16, planar, R, rs, w_norm, mixed, mixed16, mixed_h, T);
+        }
+        check("gr_upmix_exact_q8");
+        strata::dispatch::kernel(strata::dispatch::kHc, 48, 1, LR, D, int(T));
+        return true;
+    }
+}
+#endif
 
 void gr_write_norm_rs(float* R, const float* bo, const float* inj, int64_t inj_ld, const float* w_norm_next, float eps,
                       float* rs, uint16_t* xn16, int64_t T, void* stream, uint16_t* xn16_lo, int64_t ldx, bool f16img) {

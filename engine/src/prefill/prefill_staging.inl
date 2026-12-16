@@ -698,6 +698,8 @@ struct Prefill::Impl {
     // and its experts - device buffers per prompt (lm_prepare / lm_release), pinned host buffers kept
     struct LmBufs {
         int64_t S = 0;                       // tokens of a super-chunk (0: not allocated)
+        int32_t* qsa_steps = nullptr;       // immutable for a super-chunk's layer visits
+        bool qsa_steps_probe = false;
         bool r_dev = false;                  // its residual rows in VRAM (else R_host, copied per sub-chunk)
         void* dev = nullptr;                 // the one device allocation the pointers below are carved from
         float *mixed = nullptr, *acc = nullptr, *inj = nullptr, *R = nullptr, *w = nullptr;

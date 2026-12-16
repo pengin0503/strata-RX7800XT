@@ -1,4 +1,5 @@
 #include "strata/prefill/route_tiles.hpp"
+#include "strata/prefill/lm_qsa_steps.hpp"
 
 #include <algorithm>
 #include <cassert>
@@ -85,7 +86,43 @@ static void parity(int n, int k, int experts, int pattern, std::mt19937& rng) {
     }
 }
 
+static void qsa_super_steps() {
+    // Uneven chunks, a nonzero absolute base and a second independent
+    // sequence whose absolute positions restart. Verify exact pointers.
+    const std::vector<LmQsaStepSpan> spans{{0, 8193, 16383}, {16383, 24576, 11},
+                                           {16394, 1048576 - 16373, 16373}};
+    constexpr int64_t rows = 32767, words = 4;
+    std::vector<int32_t> arena((rows + 1) * words, -333);
+    auto fill = [](int32_t* out, int64_t p) {
+        out[0] = int32_t(p); out[1] = int32_t(p + 1);
+        out[2] = int32_t((p + 1) / 4);
+        out[3] = int32_t((p + 1) % 4 + 64);
+    };
+    assert(write_lm_qsa_steps(arena.data(), rows, spans, rows, fill));
+    std::vector<int32_t> old;
+    for (const auto& s : spans) for (int64_t j = 0; j < s.rows; ++j) {
+        int32_t v[4];
+        fill(v, s.pos0 + j);
+        old.insert(old.end(), v, v + 4);
+    }
+    assert(std::equal(old.begin(), old.end(), arena.begin()) && arena[rows * words] == -333);
+    const auto good = arena;
+    for (int mode = 0; mode < 5; ++mode) {
+        auto broken = spans;
+        if (mode == 0) broken[1].row0--;
+        if (mode == 1) broken[1].row0++;
+        if (mode == 2) broken[2].pos0 = INT32_MAX;
+        if (mode == 3) broken[2].rows = 0;
+        if (mode == 4) broken[2].pos0 = -1;
+        assert(!write_lm_qsa_steps(arena.data(), rows, broken, rows, fill));
+        assert(arena == good);
+    }
+    assert(!write_lm_qsa_steps(arena.data(), rows - 1, spans, rows, fill) && arena == good);
+    assert(!write_lm_qsa_steps(arena.data(), rows, spans, rows - 1, fill) && arena == good);
+}
+
 int main() {
+    qsa_super_steps();
     assert(!route_tiles(kRouteMinEntries - 1, 256).tiles);
     assert(!route_tiles(kRouteMinEntries, 0).tiles);
     assert(!route_tiles(kRouteMinEntries, 513).tiles);

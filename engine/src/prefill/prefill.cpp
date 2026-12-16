@@ -3,6 +3,7 @@
 #include "strata/prefill/prefill.hpp"
 #include "strata/core/tap_plan.hpp"
 #include "strata/prefill/lm_walk_rule.hpp"
+#include "strata/prefill/lm_qsa_steps.hpp"
 #include "strata/prefill/copy_events.hpp"
 #include "strata/prefill/paged_kv.hpp"
 #include "strata/prefill/qsa_score_slab.hpp"

@@ -57,7 +57,7 @@
                     // about 0.24 GB/s, 50 us a prompt token); STRATA_KV_HOST_DMA=0 gives the kernel's stores back.
                     run_qsa_kv_append(m, st, s, T, p0, staged, cs);
                     if (staged) pf_step("reading the prompt (batched, step sync): the K/V append at layer", l);
-                    if (!run_qsa_q_and_indexer_prep(m, st, s, wqn, wiqn, wikn, T, p0, cs, !dense_qsa_all, pt, err)) return false;
+                    if (!run_qsa_q_and_indexer_prep(m, st, s, wqn, wiqn, wikn, T, p0, cs, !dense_qsa_all, pt, err, {m.steps_host.data(), m.steps_dev})) return false;
                     // KVA: the KV pages and the indexer's keys/pool are complete for this chunk.  Nothing that
                     // reads them (query side, selection, attention, output projection, the MoE half) has a
                     // consumer left, so the layer ends here.
@@ -299,7 +299,7 @@
                     const bool old_attn = run_prompt_attn_old;
                     const int64_t ld_a = run_pf_pad && T >= std::max<int64_t>(run_pf_switch_min_t, 64) ? ZV + ZV_PAD : 0;
                     if (m.kv_paged) {
-                        if (!run_qsa_paged_attn(m, st, s, T, ld_a, old_attn, run_qsa_fuse_gate, true, cs, err)) return false;
+                        if (!run_qsa_paged_attn(m, st, s, T, ld_a, old_attn, run_qsa_fuse_gate, true, cs, err, {m.steps_host.data(), m.steps_dev})) return false;
                         pt.mark(kPfQsa, cs);
                     } else {
                         const bool gated = !old_attn && !st.kv_rot && !st.kv_hybrid && run_qsa_fuse_gate &&

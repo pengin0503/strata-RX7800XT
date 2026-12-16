@@ -141,6 +141,11 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     add_test(NAME qsa_scores_gfx1100_parity COMMAND qsa_scores_gfx1100_parity --full)
     set_tests_properties(qsa_scores_gfx1100_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180
       ENVIRONMENT "STRATA_SCORES_THREAD=1;STRATA_SCORES_THREAD_TRACE=1")
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+      add_test(NAME hip_qsa_score_stripe_parity COMMAND qsa_scores_gfx1100_parity --stripe)
+      set_tests_properties(hip_qsa_score_stripe_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300
+        ENVIRONMENT "STRATA_SCORES_THREAD=0;STRATA_PF_QSA_SCORE_STRIPE=1")
+    endif()
   endif()
   # Also usable with release builds (no ggml or test-suite dependencies).
   if(STRATA_ENABLE_HIP AND (STRATA_BUILD_TESTS OR STRATA_PARITY_MTP_Q4_PACKED))

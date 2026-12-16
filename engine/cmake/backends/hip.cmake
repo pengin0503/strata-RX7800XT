@@ -113,6 +113,14 @@ macro(strata_hip_prompt_tests)
     add_test(NAME hip_gr_upmix_parity COMMAND hip_gr_upmix_parity --max-t 8192)
     set_tests_properties(hip_gr_upmix_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
     list(APPEND _strata_hip_tests hip_gr_upmix_parity)
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_HIP_ARCHITECTURES MATCHES "gfx1101" AND
+       STRATA_GEOMETRY STREQUAL "q4_lite" AND NOT STRATA_GEOMETRY_FILE)
+      foreach(swizzle IN ITEMS 0 1)
+        add_test(NAME hip_gr_upmix_exact_q8_${swizzle} COMMAND hip_gr_upmix_parity --exact-q8 --max-t 8192)
+        set_tests_properties(hip_gr_upmix_exact_q8_${swizzle} PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180
+                             ENVIRONMENT "STRATA_RDNA3_WMMA_SWIZZLE=${swizzle}")
+      endforeach()
+    endif()
     # STRATA_PF_FUSED_Q8D=1 (gfx12, opt-in): the pinned UD-IQ4_XS's i-quant / Q8_0 pairs on the fused kernels without the K-quant switch (--no-kq);
     # off gfx12 the pairs are not covered without STRATA_PF_FUSED_KQ and the test skips (77, as without a card)
     add_test(NAME hip_prefill_fused_iq_q8d COMMAND hip_prefill_fused_iq "--only=S / Q8_0" --edge --no-timing --no-kq)

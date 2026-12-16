@@ -1,11 +1,14 @@
 // src/prefill/gr_upmix_parity.cu - the hyper-connection read's fused up projection + mix (gr_upmix, STRATA_HC_UPMIX=1)
-// against the default pair (Gemm::bf16 - cuBLAS - writing `gated`, then gr_mix_r), on synthetic inputs of the model's
-// shapes (N = 2560, 4 streams, K = 320).  Where cuBLAS's kernel sums K in the fused kernel's order the outputs are the
+// against the default pair (Gemm::bf16 - cuBLAS - writing `gated`, then gr_mix_r), on synthetic inputs of the compiled
+// geometry.  Where cuBLAS's kernel sums K in the fused kernel's order the outputs are the
 // same bits (CUDA 13.3 on an RTX 5090 from 33 tokens - the prompt path's default there); elsewhere FP32 rounding: the
 // check bounds max |diff| / max |value| of `mixed`, counts the BF16 / FP16 images that differ, and measures both
 // against an FP64 reference on sampled tokens (the fused one must be as close to it as cuBLAS).
 //   gr_upmix_parity            the checks (T = 1 .. 32768)
 //   gr_upmix_parity --bench    and the timings of the pair and the fused kernel at T = 2048 / 8192 / 32768
+//   hip_gr_upmix_parity --exact-q8    bitwise S23 vs compact, both activation modes (Linux gfx1101 / q4_lite)
+#include "strata/core/geometry.hpp"
+#include "strata/kernels/fused_gr.hpp"
 #include "strata/prefill/gemm.hpp"
 #include "strata/prefill/kernels.hpp"
 #include "strata/kernels/gfx_arch.hpp"
@@ -23,7 +26,8 @@
 
 namespace {
 
-constexpr int N = 2560, HC = 4, D = N * HC, LR = 320;
+constexpr auto geom = strata::core::kCompiledGeometry;
+constexpr int N = geom.n_embd, HC = geom.hc, D = N * HC, LR = geom.hc_lr;
 
 uint16_t to_bf16(float f) {
     uint32_t u;
@@ -99,11 +103,11 @@ struct Inputs {
         d_R = dalloc<float>(R.size());
         d_rs = dalloc<float>(rs.size());
         d_w = dalloc<float>(w.size());
-        cudaMemcpy(d_lo16, lo16.data(), lo16.size() * 2, cudaMemcpyHostToDevice);
-        cudaMemcpy(d_wu, wu.data(), wu.size() * 2, cudaMemcpyHostToDevice);
-        cudaMemcpy(d_R, R.data(), R.size() * 4, cudaMemcpyHostToDevice);
-        cudaMemcpy(d_rs, rs.data(), rs.size() * 4, cudaMemcpyHostToDevice);
-        cudaMemcpy(d_w, w.data(), w.size() * 4, cudaMemcpyHostToDevice);
+        if (!ck(cudaMemcpy(d_lo16, lo16.data(), lo16.size() * 2, cudaMemcpyHostToDevice), "lo16")) std::exit(2);
+        if (!ck(cudaMemcpy(d_wu, wu.data(), wu.size() * 2, cudaMemcpyHostToDevice), "wu")) std::exit(2);
+        if (!ck(cudaMemcpy(d_R, R.data(), R.size() * 4, cudaMemcpyHostToDevice), "R")) std::exit(2);
+        if (!ck(cudaMemcpy(d_rs, rs.data(), rs.size() * 4, cudaMemcpyHostToDevice), "rs")) std::exit(2);
+        if (!ck(cudaMemcpy(d_w, w.data(), w.size() * 4, cudaMemcpyHostToDevice), "w")) std::exit(2);
     }
     ~Inputs() { cudaFree(d_lo16); cudaFree(d_wu); cudaFree(d_R); cudaFree(d_rs); cudaFree(d_w); }
 };
@@ -118,6 +122,82 @@ struct Outputs {
     }
     ~Outputs() { cudaFree(mixed); cudaFree(bf); cudaFree(h); }
 };
+
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+// Different poison on each side catches even a common missing output. One
+// extra row catches an overstore at the ragged end; mixed may be disabled.
+template<class U>
+bool same_images(U* a, U* b, size_t n, bool written, const char* name) {
+    const size_t bytes = (n + N) * sizeof(U);
+    std::vector<uint8_t> x(bytes), y(bytes);
+    if (!ck(cudaMemcpy(x.data(), a, bytes, cudaMemcpyDeviceToHost), name) ||
+        !ck(cudaMemcpy(y.data(), b, bytes, cudaMemcpyDeviceToHost), name)) return false;
+    const size_t live = written ? n * sizeof(U) : 0;
+    if (std::memcmp(x.data(), y.data(), live) != 0) return false;
+    for (size_t i = live; i < bytes; ++i)
+        if (x[i] != 0xff || y[i] != 0xa5) return false;
+    return true;
+}
+
+// Compare *the same* opted-in S23 WMMA and mix, not S23 against hipBLASLt.
+// Include BF16 halfway cases, signed zero and subnormal half scales.
+int check_compact(cudaStream_t st, int64_t limit, bool f16) {
+    constexpr size_t elems = size_t(D) * LR;
+    Inputs in(limit, 867, f16);
+    Outputs ref(limit + 1), got(limit + 1);
+    std::mt19937 rng(518);
+    std::vector<uint8_t> image(elems + elems / 16);
+    for (size_t j = 0; j < elems / 32; ++j) {
+        const uint16_t scale = uint16_t((j & 1 ? 0x8000 : 0) |
+            (j % 53 == 0 ? j % 3 : 0x1400 + (rng() & 1023)));
+        std::memcpy(image.data() + elems + j * 2, &scale, 2);
+        for (size_t k = 32 * j; k < 32 * j + 32; ++k) {
+            const int q = int(rng() & 255) - 128;
+            image[k] = uint8_t(q);
+            in.wu[k] = to_bf16(from_f16(scale) * float(q));
+        }
+    }
+    auto* const plane = dalloc<uint8_t>(image.size());
+    struct Cleanup {
+        uint8_t* p;
+        ~Cleanup() { (void) cudaFree(p); strata::prefill::set_act_f16(false); }
+    } cleanup{plane};
+    strata::prefill::set_act_f16(f16);
+    if (!ck(cudaMemcpy(plane, image.data(), image.size(), cudaMemcpyHostToDevice), "planar")) return 1;
+    strata::kernels::hc_exact_q8_to_bf16(plane, in.d_wu, elems, st);
+    std::vector<uint16_t> restored(elems);
+    if (!ck(cudaStreamSynchronize(st), "restore") ||
+        !ck(cudaMemcpy(restored.data(), in.d_wu, elems * 2, cudaMemcpyDeviceToHost), "BF16") ||
+        restored != in.wu) return 1;
+    auto run = [&](const uint8_t* p, int64_t t, bool omit) {
+        return strata::prefill::gr_upmix_exact_q8(in.d_lo16, p, in.d_R, in.d_rs, in.d_w,
+                                                  omit ? nullptr : got.mixed, got.bf, got.h, t, st);
+    };
+    if (run(nullptr, 1, false) || run(plane + 1, 1, false) || run(plane, 0, false)) return 1;
+    for (int64_t t : {1, 15, 16, 17, 255, 256, 257, 513, 1023, 1024, 1025, 2049, 4099, 8192}) {
+        if (t > limit) continue;
+        const size_t n = size_t(t) * N;
+        const bool omit = (t == 257 || t == 2049 || t == 4099);
+        auto poison = [&](Outputs& o, int byte) {
+            return ck(cudaMemsetAsync(o.mixed, byte, (n + N) * 4, st), "mixed") &&
+                   ck(cudaMemsetAsync(o.bf, byte, (n + N) * 2, st), "mixed16") &&
+                   ck(cudaMemsetAsync(o.h, byte, (n + N) * 2, st), "mixed_h");
+        };
+        if (!poison(ref, 0xff) || !poison(got, 0xa5) ||
+            !strata::prefill::gr_upmix(in.d_lo16, in.d_wu, in.d_R, in.d_rs, in.d_w,
+                                      omit ? nullptr : ref.mixed, ref.bf, ref.h, t, st) ||
+            !run(plane, t, omit) || !ck(cudaStreamSynchronize(st), "upmix") ||
+            !same_images(ref.mixed, got.mixed, n, !omit, "mixed") ||
+            !same_images(ref.bf, got.bf, n, true, "mixed16") ||
+            !same_images(ref.h, got.h, n, true, "mixed_h")) {
+            std::printf("FAIL exact Q8 T=%lld F16=%d omit=%d\n", (long long)t, f16, omit);
+            return 1;
+        }
+    }
+    std::printf("S23 vs planar: bitwise, T<=%lld F16=%d\n", (long long)limit, f16);
+    return 0;
+}
+#endif
 
 // mixed[t][d] in FP64 from the same BF16 inputs (the exact result both GPU paths round)
 double exact_mixed(const Inputs& in, int64_t t, int d) {
@@ -262,14 +342,29 @@ int main(int argc, char** argv) {
         if (major < 8) { std::printf("gr_upmix_parity: sm_%d0, the fused read needs sm_80+: skipped\n", major); return 77; }
 #endif
     }
-    bool do_bench = false;
+    bool do_bench = false, exact_q8 = false;
     int64_t Tmax = 32768;   // --max-t N: smaller sizes only (an iGPU that shares its memory: 2,048 tokens need about 0.4 GB)
     for (int i = 1; i < argc; ++i) {
         if (std::string(argv[i]) == "--bench") do_bench = true;
+        else if (std::string(argv[i]) == "--exact-q8") exact_q8 = true;
         else if (std::string(argv[i]) == "--max-t" && i + 1 < argc) Tmax = std::atoll(argv[++i]);
     }
     cudaStream_t st = nullptr;
     if (!ck(cudaStreamCreate(&st), "stream")) return 1;
+    if (exact_q8) {
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+        int dev = 0;
+        cudaDeviceProp prop{};
+        if (N != 2048 || HC != 4 || LR != 256 || cudaGetDevice(&dev) != cudaSuccess ||
+            cudaGetDeviceProperties(&prop, dev) != cudaSuccess ||
+            !strata::kernels::gfx_arch_is(prop.gcnArchName, "gfx1101")) return 77;
+        if (Tmax < 1025 || do_bench) return 1;
+        const auto limit = std::min<int64_t>(8192, Tmax);
+        return check_compact(st, limit, false) + check_compact(st, limit, true);
+#else
+        return 77;
+#endif
+    }
     strata::prefill::Gemm gm;
     std::string err;
     if (!gm.init(st, (int64_t) D * LR, err)) { std::printf("FAIL: %s\n", err.c_str()); return 1; }

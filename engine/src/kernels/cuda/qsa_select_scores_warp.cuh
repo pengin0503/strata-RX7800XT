@@ -250,6 +250,75 @@ __global__ void __launch_bounds__(SCORE_WARPS * 32, 2) block_scores_slot_groups_
 }
 
 #if defined(__HIPCC__)
+#if defined(__linux__)
+// One CTA consumes a 4-row x 128-key stripe. Stage each query just once,
+// then keep its lane fragments across the wave's 16 keys. Adjacent rows
+// share pooled reads but NOT the choice of tail: the same column can be a
+// dead key for one query and an already-completed block for its neighbour.
+// No pooled[top] load, cross-stripe state, extra tail launch or score padding.
+__global__ void __launch_bounds__(SCORE_WARPS * 32, 2) block_scores_stripe_kernel(
+    const float* __restrict__ pooled, const float* __restrict__ dead, const float* __restrict__ q_idx,
+    const int32_t* __restrict__ steps, int nq, int64_t pitch, int reach, float* __restrict__ out) {
+    using S = QsaScoreStripe;
+    static_assert(S::waves == SCORE_WARPS && IDX_DIM == 32 * 4);
+    constexpr int vectors = IDX_HEADS * 32;
+    __shared__ __align__(16) float4 queries[S::queries * vectors];
+    __shared__ __align__(16) int2 limits[S::queries];
+    const int t = threadIdx.x, lane = t & 31;
+    const int q0 = blockIdx.y * S::queries, rows = S::rows(nq, q0);
+    if (t < S::queries) {
+        int2 lim = make_int2(-1, 0);
+        if (t < rows) {
+            const int32_t* st = steps + (q0 + t) * kStepCount;
+            lim = make_int2(st[kStepNBid], st[kStepNKv] % R);
+        }
+        limits[t] = lim;
+    }
+#pragma unroll
+    for (int i = t; i < S::queries * vectors; i += S::waves * 32)
+        if (i < rows * vectors) queries[i] = reinterpret_cast<const float4*>(q_idx)[q0 * vectors + i];
+    STRATA_HIP_LDS_BARRIER();
+
+    int2 lim[S::queries];
+    float4 qr[S::queries][IDX_HEADS];
+    int top = -1;
+#pragma unroll
+    for (int q = 0; q < S::queries; ++q) {
+        lim[q] = limits[q];
+        top = lim[q].x > top ? lim[q].x : top;
+#pragma unroll
+        for (int h = 0; h < IDX_HEADS; ++h)
+            qr[q][h] = q < rows ? queries[q * vectors + h * 32 + lane] : float4{};
+    }
+    const int end = S::end(blockIdx.x, top < reach ? top : reach - 1);
+    for (int b = S::first(blockIdx.x, t >> 5); b < end; b += S::waves) {
+        const float4 kp = b < top ? reinterpret_cast<const float4*>(pooled)[int64_t(b) * 32 + lane] : float4{};
+        bool need_dead = false;
+#pragma unroll
+        for (int q = 0; q < S::queries; ++q) need_dead |= b == lim[q].x;
+        const float4 kd = need_dead ? reinterpret_cast<const float4*>(dead)[lane] : float4{};
+#pragma unroll
+        for (int q = 0; q < S::queries; ++q) {
+            if (b > lim[q].x) continue;  // also skips out-of-range rows
+            const bool tail = b == lim[q].x;
+            const float4 k4 = tail ? float4(kd) : float4(kp);
+            float score = 0.0f;
+#pragma unroll
+            for (int h = 0; h < IDX_HEADS; ++h) {
+                const float4 q4 = qr[q][h];
+                float d = k4.x * q4.x + k4.y * q4.y + k4.z * q4.z + k4.w * q4.w;
+                d = qsa_warp_sum_f32(d);
+                score += d > 0.0f ? d : 0.0f;
+            }
+            if (lane == 0) {
+                if (tail && lim[q].y != 0) score += 1e9f;
+                out[(q0 + q) * pitch + b] = score;
+            }
+        }
+    }
+}
+#endif
+
 // Optional gfx1100 port of PR1825 (14bf3215): same FP32 expression and reduction tree.
 // Decode and the original top-k stay unchanged. No additional persistent weight/state allocation.
 constexpr int TS_Q = 64;     // queries per CTA (8 per wave, four lanes per query)

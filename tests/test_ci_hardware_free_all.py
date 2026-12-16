@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -179,6 +181,38 @@ class TestCiHardwareFreeAll(unittest.TestCase):
         self.assertIn(b"FAILED (failures=1)", out[0])
         self.assertIn(b"truncated", out[0])
         self.assertEqual(self.mod._parse_unittest_counts(out[0].decode())["tests_ran"], 6)
+
+    @unittest.skipUnless(shutil.which("bash"), "bash is required to check the CI fan-in")
+    def test_hardware_free_workflow_parallel_branches_fail_closed(self) -> None:
+        workflow = SCRIPT_PATH.parents[1] / ".github" / "workflows" / "hardware-free-tests.yml"
+        yml = workflow.read_text(encoding="utf-8")
+        self.assertIn("    needs: [host-python, host-cmake, host-sanitizers]\n", yml)
+        self.assertIn("    if: ${{ always() }}\n", yml)
+        self.assertIn("name: Shell, Python, C++ ASan/UBSan & Schema Checks", yml)
+        branches = dict((k, body) for k, body in re.findall(
+            r"(?ms)^  ([a-z-]+):\n(.*?)(?=^  [a-z-]+:\n|\Z)", yml))
+        for job, contract in (
+            ("host-python", "unittest discover -s tests -p 'test_*.py' -v"),
+            ("host-cmake", "ctest --test-dir"),
+            ("host-sanitizers", "-fsanitize=address,undefined"),
+        ):
+            self.assertIn(contract, branches[job])
+            self.assertNotIn("needs:", branches[job])
+        gate = branches["hardware-free-tests"]
+        marker = "      - name: Require all isolated checks\n"
+        self.assertIn(marker, gate)
+        body = gate.split(marker, 1)[1].split("        run: |\n", 1)[1].split("\n      - ", 1)[0]
+        shell = "\n".join(line[10:] for line in body.splitlines())
+        names = ("HOST_PYTHON", "HOST_CMAKE", "HOST_SANITIZERS")
+        for name in names:
+            for outcome in ("failure", "cancelled", "skipped", ""):
+                env = dict(os.environ, **dict.fromkeys(names, "success"))
+                env[name] = outcome
+                self.assertNotEqual(subprocess.run(["bash", "-e", "-c", shell], env=env,
+                                                  capture_output=True).returncode, 0)
+        env = dict(os.environ, **dict.fromkeys(names, "success"))
+        self.assertEqual(subprocess.run(["bash", "-e", "-c", shell], env=env,
+                                       capture_output=True).returncode, 0)
 
     @unittest.skipUnless(shutil.which("bash"), "bash is required to check the CI shell step")
     def test_ci_checks_every_shell_script(self) -> None:

@@ -36,28 +36,25 @@ jobs:
           python3 -m unittest -v tools.test_bench_swift_q4lite tools.test_capture_swift_profile \
             tools.test_swift_compute_profile tools.test_swift_vram_profile tools.test_verify_kld_gate tools.test_task_quality_harness
 
-  hardware-free-tests:
-    name: Shell, Python, C++ ASan/UBSan & Schema Checks
+  host-python:
+    name: Full hardware-free Python suite
     runs-on: ubuntu-latest
-
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
-
       - name: Set up Python 3
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-
-      - name: Check shell script syntax
-        run: |
-          for script in tools/*.sh; do
-            bash -n -- "$script"
-          done
-
       - name: Run Python hardware-free unit tests
         run: python3 -m unittest discover -s tests -p 'test_*.py' -v
 
+  host-cmake:
+    name: Swift q4_lite CMake and CTest
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
       - name: Build and test Swift q4_lite host checks
         run: |
           cmake -S engine -B "$RUNNER_TEMP/strata-swift-host" -DSTRATA_CHECKS_ONLY=HOST \
@@ -65,6 +62,12 @@ jobs:
           cmake --build "$RUNNER_TEMP/strata-swift-host" --parallel 2
           ctest --test-dir "$RUNNER_TEMP/strata-swift-host" --no-tests=error --output-on-failure
 
+  host-sanitizers:
+    name: Hardware-free C++ sanitizers
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
       - name: Compile and run C++ unit tests (ASan + UBSan)
         run: |
           set -euo pipefail
@@ -77,6 +80,43 @@ jobs:
               -I. -Iengine/include -Iengine/src/mix "${src}" -o "${bin}"
             echo "=== Running ${bin} ==="
             "${bin}"
+          done
+
+  hardware-free-tests:
+    name: Shell, Python, C++ ASan/UBSan & Schema Checks
+    runs-on: ubuntu-latest
+    # Preserve the existing required check name. Fail rather than passing
+    # or being skipped when a prerequisite fails or is unexpectedly skipped.
+    needs: [host-python, host-cmake, host-sanitizers]
+    if: ${{ always() }}
+
+    steps:
+      - name: Require all isolated checks
+        env:
+          HOST_PYTHON: ${{ needs.host-python.result }}
+          HOST_CMAKE: ${{ needs.host-cmake.result }}
+          HOST_SANITIZERS: ${{ needs.host-sanitizers.result }}
+        run: |
+          set -eu
+          for result in "$HOST_PYTHON" "$HOST_CMAKE" "$HOST_SANITIZERS"; do
+            if [ "$result" != success ]; then
+              echo "Required hardware-free checks did not all succeed." >&2
+              exit 1
+            fi
+          done
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Check shell script syntax
+        run: |
+          for script in tools/*.sh; do
+            bash -n -- "$script"
           done
 
       - name: Validate gfx1101 Mix-1 Shape LUT template

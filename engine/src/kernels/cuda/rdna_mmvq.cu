@@ -989,13 +989,30 @@ __device__ __forceinline__ uint64_t q6_payload(const uint8_t* p, int sb) {
     return lo | (mid << 16) | (hi << 48);
 }
 
+// V_PERMLANE16 selects one of sixteen DWORDs by destination nibble.
+// Repeat the same selector in the low and high 8 lanes of each row.
+template<uint32_t Pattern>
+__device__ __forceinline__ uint64_t q6_row_broadcast(uint64_t payload) {
+#if defined(__gfx1101__)
+    const auto perm = [](uint32_t v) {
+        return uint32_t(__builtin_amdgcn_permlane16(0, v, Pattern, Pattern, true, true));
+    };
+    return uint64_t(perm(uint32_t(payload))) | (uint64_t(perm(uint32_t(payload >> 32))) << 32);
+#else
+    const int lane = (Pattern >> (4 * (threadIdx.x & 7))) & 15;
+    return __shfl(static_cast<unsigned long long>(payload), lane, 16);
+#endif
+}
+
 // Exact greedy target. Every Wave32 owns Rows consecutive *complete* rows
 // inside a single nonfinite stripe. Read its activation fragments just once;
 // only lane zero's reduced logits contribute, as in rdna_q6k_kernel.
-template<int Rows, bool Wide>
+template<int Mode>
 __global__ void STRATA_MMVQ_LAUNCH_BOUNDS(256, 2) q6_head_partial_kernel(
     const uint8_t* __restrict__ w, const Q81* __restrict__ x, float* __restrict__ scratch) {
     const int lane = threadIdx.x & 31;
+    constexpr int Rows = qr::for_mode(Mode).rows_per_wave;
+    constexpr bool Wide = Mode >= 1, Bias = Mode >= 3, Local = Mode == 4;
     const int job = blockIdx.x * q6_waves + (threadIdx.x >> 5);
     static_assert(qr::vocab % (guarded_head::stripes * Rows) == 0);
     const int start = job * Rows;
@@ -1006,11 +1023,14 @@ __global__ void STRATA_MMVQ_LAUNCH_BOUNDS(256, 2) q6_head_partial_kernel(
     const int hs = 2 * qd, ns = qd >= 2 ? 4 : 0;
     uint64_t tile[blocks];
     float scale[blocks];
+    int bias[blocks];
+    const auto dp = [](int w, int x, int sum) { return dot4_s8(w, x, sum); };
 #pragma unroll
     for (int sb = 0; sb < blocks; ++sb) {
         const Q81* xb = x + sb * 8 + (lane >> 2);
         tile[sb] = ld64u(reinterpret_cast<const uint8_t*>(xb->qs) + l);
         scale[sb] = __low2float(xb->ds);
+        if constexpr (Bias) bias[sb] = qr::activation_bias(tile[sb], dp);
     }
     qr::Pick best{__int_as_float(0xff800000), qr::vocab};
 #pragma unroll 1
@@ -1024,7 +1044,24 @@ __global__ void STRATA_MMVQ_LAUNCH_BOUNDS(256, 2) q6_head_partial_kernel(
             // overread). All lanes participate in every shuffle.
             unsigned long long payload = 0;
             float ds;
-            if constexpr (Wide) {
+            uint64_t lo, hi;
+            if constexpr (Local) {
+                using U64A2 = uint64_t __attribute__((aligned(2), may_alias));
+                const int offset = qr::row_owner_offset(lane);
+                if (offset >= 0)
+                    payload = __builtin_nontemporal_load(reinterpret_cast<const U64A2*>(b + offset));
+                lo = q6_row_broadcast<qr::row_ql>(payload);
+                hi = q6_row_broadcast<qr::row_qh>(payload);
+                const int scale_code = qr::scale_byte(q6_row_broadcast<qr::row_scale>(payload), lane);
+                const unsigned tail = unsigned(payload >> 48);
+#if defined(__gfx1101__)
+                const unsigned d16 = warpSize == 32 ? __builtin_amdgcn_readlane(tail, qr::row_d_owner)
+                                                     : __shfl(tail, qr::row_d_owner, 32);
+#else
+                const unsigned d16 = __shfl(tail, qr::row_d_owner, 32);
+#endif
+                ds = __half2float(__ushort_as_half(uint16_t(d16))) * float(scale_code);
+            } else if constexpr (Wide) {
                 using U64A2 = uint64_t __attribute__((aligned(2), may_alias));
                 if (lane < 27)
                     payload = __builtin_nontemporal_load(reinterpret_cast<const U64A2*>(b + qr::owner_offset(lane)));
@@ -1036,12 +1073,19 @@ __global__ void STRATA_MMVQ_LAUNCH_BOUNDS(256, 2) q6_head_partial_kernel(
                 const float d = __half2float(__ushort_as_half(ld16w<false>(b + 208)));
                 ds = d * float(int8_t(ld8w<false>(b + sc)));
             }
-            const auto lo = __shfl(static_cast<unsigned long long>(payload), qr::low_lane(lane), 32);
-            const auto hi = __shfl(static_cast<unsigned long long>(payload), qr::high_lane(lane), 32);
-            const int w0 = q6k_unpack4(uint32_t(lo), uint32_t(hi), ns, hs);
-            const int w1 = q6k_unpack4(uint32_t(lo >> 32), uint32_t(hi >> 32), ns, hs);
-            int dot = dot4_s8(w0, int(uint32_t(tile[sb])), 0);
-            dot = dot4_s8(w1, int(uint32_t(tile[sb] >> 32)), dot);
+            if constexpr (!Local) {
+                lo = __shfl(static_cast<unsigned long long>(payload), qr::low_lane(lane), 32);
+                hi = __shfl(static_cast<unsigned long long>(payload), qr::high_lane(lane), 32);
+            }
+            int dot;
+            if constexpr (Bias) {
+                dot = qr::biased_dot(lo, hi, ns, hs, tile[sb], bias[sb], dp);
+            } else {
+                const int w0 = q6k_unpack4(uint32_t(lo), uint32_t(hi), ns, hs);
+                const int w1 = q6k_unpack4(uint32_t(lo >> 32), uint32_t(hi >> 32), ns, hs);
+                dot = dot4_s8(w0, int(uint32_t(tile[sb])), 0);
+                dot = dot4_s8(w1, int(uint32_t(tile[sb] >> 32)), dot);
+            }
             acc = fmaf(ds * scale[sb], float(dot), acc);
         }
         const float v = wsum32(acc);
@@ -1091,17 +1135,22 @@ bool rdna_q6_head_reduce(const void* w, const void* xq, float* scratch, int32_t*
         !rdna3_use_nt_weights(size_t(qr::vocab) * (qr::width / QK) * BB_Q6K, bits)) return false;
 
     const auto s = (cudaStream_t) stream;
-    auto launch = [&]<int Rows, bool Wide>(int marker) {
-        constexpr int parts = qr::vocab / (guarded_head::stripes * Rows);
+    auto launch = [&]<int Mode>() {
+        constexpr int parts = qr::for_mode(Mode).parts_per_stripe;
         static_assert((parts * guarded_head::stripes) % q6_waves == 0);
         constexpr unsigned groups = parts * guarded_head::stripes / q6_waves;
+        constexpr int marker = Mode ? 57 + Mode : 55;
         strata::dispatch::kernel(strata::dispatch::kHead, marker, 14, qr::width, qr::vocab, 1);
-        q6_head_partial_kernel<Rows, Wide><<<groups, 256, 0, s>>>(static_cast<const uint8_t*>(w), static_cast<const Q81*>(xq), scratch);
+        q6_head_partial_kernel<Mode><<<groups, 256, 0, s>>>(static_cast<const uint8_t*>(w), static_cast<const Q81*>(xq), scratch);
         q6_head_finish_kernel<parts><<<1, guarded_head::stripes * 32, 0, s>>>(scratch, out, flags);
     };
-    if (layout == 2) launch.template operator()<qr::layout("2").rows_per_wave, true>(59);
-    else if (layout == 1) launch.template operator()<qr::rows, true>(58);
-    else launch.template operator()<qr::rows, false>(55);
+    switch (layout) {
+        case 4: launch.template operator()<4>(); break;
+        case 3: launch.template operator()<3>(); break;
+        case 2: launch.template operator()<2>(); break;
+        case 1: launch.template operator()<1>(); break;
+        default: launch.template operator()<0>(); break;
+    }
     return true;
 }
 

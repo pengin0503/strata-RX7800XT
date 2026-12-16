@@ -2,6 +2,8 @@
 // for the MTP. The target still verifies every proposed token.
 #pragma once
 
+#include "strata/spec/window_rule.hpp"
+
 #include <cstdint>
 
 namespace strata::spec {
@@ -59,6 +61,38 @@ private:
     int rows_ = 0;
     bool need_witness_ = false;
     int64_t bypasses_ = 0;
+};
+
+// DFlash2 tests the committed suffix before the next verification window.
+// IDs stay in the caller's request-local proposal buffer, not a second copy.
+// No intervening append or write is permitted before take(). An equal prefix
+// at a smaller budget is NOT enough: numeric or SAM selection may change.
+class Df2LookupHandoff {
+public:
+    using Probe = MtpLookupHandoff::Probe;
+
+    template<class Suffix>
+    static Probe probe(int budget, Suffix& suffix, int32_t* out) {
+        const int n = suffix.propose(budget, out);
+        return {n, suffix.last_match(), suffix.last_source()};
+    }
+
+    template<class Suffix>
+    bool prepare(int min_match, int budget, Suffix& suffix, int32_t* out) {
+        budget_ = budget;
+        probe_ = min_match > 0 ? probe(budget, suffix, out) : Probe{};
+        return skip_draft_for_lookup(true, min_match, probe_.count, probe_.match);
+    }
+
+    Probe take(int budget) noexcept {
+        const Probe saved = budget == budget_ ? probe_ : Probe{};
+        probe_ = {};
+        return saved;
+    }
+
+private:
+    Probe probe_;
+    int budget_ = 0;
 };
 
 }  // namespace strata::spec

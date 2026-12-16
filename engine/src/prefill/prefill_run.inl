@@ -332,8 +332,18 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         strata::kernels::cpu::expert_layout().native ? std::getenv("STRATA_PF_QSA_PAGE_WAVE") : nullptr;
     const int page_wave_mode = page_wave_env && (page_wave_env[0] == '0' || page_wave_env[0] == '1') &&
         !page_wave_env[1] ? page_wave_env[0] - '0' : -1;
+    // Isolate the shared-row trial from runs that can omit selected IDs
+    // or change which queries are projected. An explicit 0 is the paired
+    // normal-WMMA baseline; absent/invalid flags keep the ordinary path.
+    const char* stage_opt = std::getenv("STRATA_PA_STAGE_ROWS");
+    const char* suffix = std::getenv("STRATA_PF_QSA_QUERY_SUFFIX");
+    const int stage_rows_mode = stage_opt && stage_opt[0] >= '0' && stage_opt[0] <= '2' && !stage_opt[1] &&
+        !m.kv_paged && !m.pp && LB == 0 && LE == g.n_layers && !kva_run && !kva.capture &&
+        page_wave_mode < 0 && attn_identity_mode < 0 && (!suffix || std::strcmp(suffix, "1")) &&
+        strata::kernels::cpu::expert_layout().native ? stage_opt[0] - '0' : -1;
 #else
     constexpr int page_wave_mode = -1;
+    constexpr int stage_rows_mode = -1;
 #endif
     DenseQsa dense_qsa;
     const char* const run_dbg_feat_path = env_cfg::dbg_feat_path();

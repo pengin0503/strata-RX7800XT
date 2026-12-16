@@ -142,7 +142,8 @@ public:
     bool draft_launch(const float* taps_dev, int n_new, int64_t pos0, int32_t anchor, std::string& err);
     bool draft_finish(int32_t* drafts, float* probs, std::string& err);
 
-    /// Captures the eight round graphs (n_new = 1..8) on `taps` now, so no round pays for a capture.
+    /// Normally pre-captures all eight round graphs. Compact warmup leaves
+    /// widths beyond the ordinary committed cap for first use.
     bool prepare(const float* taps_dev, std::string& err);
 
     /// The most drafts a window will use (the engine's widest window - 1, 1..kDrafts; default kDrafts).  The head, the top-k and the selector's walk run for that
@@ -189,6 +190,9 @@ private:
     float* dpend_ = nullptr;        ///< pinned host: deferred taps, row = position % kRing2048
     int64_t dpend_lo_ = 0, dpend_hi_ = 0;
     bool make_streams(std::string& err);
+    int stream_priority_ = 0;
+    bool ensure_fork_stream(std::string& err);
+    int warm_mode_ = -1;
     uint64_t vram_ = 0;
     bool q4_ = false;   // the pack's matrices are Q4_0 (tools/dflash2_pack.py --q4_0)
     int N_ = 2560, L_ = 5, NH_ = 32, NKV_ = 8, HD_ = 128, I_ = 7680, window_ = 2048, group_ = 16, rank_ = 256, mask_token_ = 0;
@@ -234,6 +238,9 @@ private:
     uint32_t* topscratch_ = nullptr;
     cudaGraphExec_t exec_[kRows + 1] = {};
     // Match selector evidence to the graph actually submitted, not the last one captured.
+    int mask_mode_ = -1;
+    bool standard_embed_ = false, mask_probe_ = false;
+    uint8_t mask_graph_[kRows + 1] = {}, mask_queued_ = 0;
     bool reuse_selector_ = false, probe_selector_ = false;
     uint8_t selector_graph_[kRows + 1] = {}, selector_queued_ = 0;
     bool topk_lane_winners_ = false, topk_probe_ = false;

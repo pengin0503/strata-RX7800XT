@@ -1,5 +1,6 @@
 """GPU-free, real protocol and stream tests, including slot/solo transitions."""
 import json
+import random
 import threading
 import time
 import unittest
@@ -372,6 +373,32 @@ class StreamCost(unittest.TestCase):
         self.assertEqual(resume(engine.slot_held[0], tuple(range(32769)), 32768), 32768)
         self.assertEqual(resume(engine.slot_held[0], tuple(range(32767)) + (-1,), 32768), 0)
 
+    def test_pick_slot_skips_scanning_after_maximal_exact_prefix(self):
+        engine = StrataEngine("missing-executable", [], lazy=True)
+        engine.batch, engine.slot_order = 3, [1, 0, 2]
+        engine.slot_busy = [False] * 3
+        turn = engine.TURN_ID
+        prompt = [1] * 32767 + [turn]
+        engine.slot_held = [prompt[:32767], prompt[:32767], prompt[:32767]]
+        with mock.patch.object(engine, "_slot_prefix", wraps=engine._slot_prefix) as scan:
+            self.assertEqual(engine.pick_slot(prompt), 1)
+        self.assertEqual(scan.call_count, 1)
+
+    def test_pipelined_slot_selection_never_reindexes_spreading_order(self):
+        class NoIndex(list):
+            def index(self, *args):
+                raise AssertionError("quadratic reindex of slot order")
+
+        engine = StrataEngine("missing-executable", [], lazy=True)
+        engine.batch, engine.slot_gs = 12, 4
+        engine.slot_order = NoIndex(g * 4 + i for i in range(4) for g in range(3))
+        for mask in range(1 << engine.batch):
+            engine.slot_busy = [bool(mask & (1 << b)) for b in range(engine.batch)]
+            free = [b for b in engine.slot_order if not engine.slot_busy[b]]
+            want = next((b for b in free if any(engine.slot_busy[b + 1:b - b % 4 + 4])),
+                        free[0] if free else None)
+            self.assertEqual(engine.pick_slot([1, 2, 3]), want, mask)
+
     def test_standin_uses_whole_plain_runs_and_preserves_spans(self):
         class Text(str):
             def __getitem__(self, key):
@@ -623,6 +650,68 @@ class CoalesceWait(unittest.TestCase):
 
 
 class LongStopList(unittest.TestCase):
+    def test_single_long_stop_does_not_rebuild_the_buffer_at_each_delta(self):
+        class CountedStop(str):
+            slices = 0
+
+            def __getitem__(self, key):
+                if isinstance(key, slice):
+                    self.slices += 1
+                return super().__getitem__(key)
+
+        stop = CountedStop("あ" * 2047 + "終")
+        matcher = StopMatcher([stop])
+        for _ in range(2047):
+            self.assertEqual(matcher.push("あ"), "")
+        # The candidate retains an integer match length, not a rebuilt copy.
+        self.assertEqual(matcher._long_stop_matched, 2047)
+        self.assertEqual(stop.slices, 0)
+        self.assertEqual(matcher.push("あ"), "あ")  # overlapping suffix still live
+        self.assertEqual(matcher.held, "あ" * 2047)
+        self.assertEqual(matcher.push("終余り"), "")
+        self.assertEqual(matcher.hit, stop)
+        self.assertEqual(matcher.flush(), "")
+
+    def test_single_long_stop_does_not_prepare_unused_failure_links(self):
+        stop = "a" + "b" * 8191
+        matcher = StopMatcher([stop])
+        self.assertEqual(matcher.push(" a"), " ")
+        self.assertIsNone(matcher._long_stop_fail)
+        self.assertEqual(matcher.push("c"), "ac")
+        self.assertIsNone(matcher._long_stop_fail)
+        self.assertEqual(matcher.push("ab"), "")
+        self.assertEqual(matcher.push("c"), "abc")
+        self.assertEqual(len(matcher._long_stop_fail), 2)
+        self.assertEqual(matcher.flush(), "")
+
+    def test_single_long_stop_matches_native_search_and_holdback_per_chunk(self):
+        rng = random.Random(32211)
+        for stop in ("ab" * 31 + "🌏x", "あ" * 255 + "終", "abcdefgh" * 8 + "重"):
+            for _ in range(160):
+                dirty = "".join(rng.choice((stop, stop[:-1], "終", "a", "あ", "\n", "🌏"))
+                                for _ in range(10))
+                matcher = StopMatcher([stop])
+                held, hit, offset = "", None, 0
+                while offset < len(dirty):
+                    step = rng.randrange(1, 79)
+                    part = dirty[offset:offset + step]
+                    offset += step
+                    if hit is not None:
+                        self.assertEqual(matcher.push(part), "")
+                        continue
+                    buf = held + part
+                    found = buf.find(stop)
+                    if found >= 0:
+                        expected, held, hit = buf[:found], "", stop
+                    else:
+                        k = next((i for i in range(min(len(buf), len(stop) - 1), 0, -1)
+                                  if buf.endswith(stop[:i])), 0)
+                        expected, held = buf[:len(buf) - k], buf[len(buf) - k:]
+                    self.assertEqual(matcher.push(part), expected)
+                    self.assertEqual((matcher.held, matcher.hit), (held, hit))
+                self.assertEqual(matcher.flush(), held)
+                self.assertEqual(matcher.flush(), "")
+
     def test_marker_free_deltas_need_no_stop_scans(self):
         for stops in (["</s>"], ["<a>", "⭐️", "終わり", "END", "<b>"],
                       ["<stop-%d>" % i for i in range(65)]):

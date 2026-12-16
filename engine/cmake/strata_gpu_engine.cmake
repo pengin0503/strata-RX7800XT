@@ -794,6 +794,9 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
         set_tests_properties(hip_gdn_bundle_inline_gate_${norm} PROPERTIES ENVIRONMENT "GDN_BENCH_BUNDLE_GATE_CHECK=${norm}"
                              SKIP_RETURN_CODE 77 TIMEOUT 180)
       endforeach()
+      add_test(NAME hip_gdn_fp32_bundle_parity COMMAND hip_gdn_stage_bench 2048 2049 2063 2064 2065 8191 8192)
+      set_tests_properties(hip_gdn_fp32_bundle_parity PROPERTIES ENVIRONMENT "GDN_BENCH_FP32_BUNDLE_CHECK=1"
+                           SKIP_RETURN_CODE 77 TIMEOUT 180)
       add_test(NAME hip_gdn_conv_bundle_norm_parity COMMAND hip_gdn_stage_bench 2048 2049 2063 2064 2065 8191 8192)
       set_tests_properties(hip_gdn_conv_bundle_norm_parity PROPERTIES ENVIRONMENT "GDN_BENCH_CONV_BUNDLE_NORM_CHECK=1"
                            SKIP_RETURN_CODE 77 TIMEOUT 180)
@@ -872,7 +875,10 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_HIP_ARCHITECTURES MATCHES "gfx1101")
       add_test(NAME hip_qsa_identity_rows_parity COMMAND hip_prompt_attn_wmma --identity-stage)
       add_test(NAME hip_qsa_prefill_page_wave_parity COMMAND hip_prompt_attn_wmma --page-wave)
-      set_tests_properties(hip_qsa_identity_rows_parity hip_qsa_prefill_page_wave_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180)
+      add_test(NAME hip_qsa_staged_rows_parity COMMAND hip_prompt_attn_wmma --staged-rows)
+      add_test(NAME hip_qsa_staged_rows_fast_parity COMMAND hip_prompt_attn_wmma --staged-rows-fast)
+      set_tests_properties(hip_qsa_identity_rows_parity hip_qsa_prefill_page_wave_parity
+        hip_qsa_staged_rows_parity hip_qsa_staged_rows_fast_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180)
     endif()
     # The core pinned-memory object references cpu::expert_layout().
     # Keep the provider after strata_core even for a standalone parity link.
@@ -1244,7 +1250,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     add_test(NAME q6_head_dpp_route COMMAND q6_head_dpp_parity --route)
     add_test(NAME q6_head_reduce_parity COMMAND q6_head_dpp_parity --reduce)
     set_tests_properties(q6_head_reduce_parity PROPERTIES ENVIRONMENT "STRATA_Q6_HEAD_REDUCE_LAYOUT=0")
-    foreach(layout IN ITEMS 1 2)
+    foreach(layout IN ITEMS 1 2 3 4)
       add_test(NAME q6_head_reduce_layout_${layout} COMMAND q6_head_dpp_parity --reduce)
       set_tests_properties(q6_head_reduce_layout_${layout} PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 90
         ENVIRONMENT "STRATA_Q6_HEAD_REDUCE_LAYOUT=${layout}")

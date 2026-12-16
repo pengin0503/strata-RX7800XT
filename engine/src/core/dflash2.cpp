@@ -1,5 +1,6 @@
 // src/core/dflash2.cpp - see include/strata/core/dflash2.hpp.
 #include "strata/core/dflash2.hpp"
+#include "strata/core/df2_round_profile.hpp"
 #include "strata/core/dflash2_attention_mode.hpp"
 #include "strata/core/dflash2_selector_layout.hpp"
 
@@ -320,9 +321,9 @@ bool Dflash2Drafter::ensure_ctx_batch(std::string& err) {
               dev(&cb->xqc, (size_t) B * tap_n + 4096) && dev(&cb->xdc, (size_t) B * (tap_n / 32) + 64) &&
               dev(&cb->fcy, (size_t) B * N_) && dev(&cb->kc, (size_t) B * NKV_ * HD_) &&
               dev(&cb->vc, (size_t) B * NKV_ * HD_);
-    for (int i = 0; ok && i < 2; ++i) {
+    for (int i = 0; ok && log_on_ && i < 2; ++i) {
         ok = cudaEventCreateWithFlags(&cb->ev[i], cudaEventDisableTiming) == cudaSuccess;
-        if (ok && log_on_) {
+        if (ok) {
             ok = cudaHostAlloc((void**) &cb->h_logq[i], (size_t) B * N_, cudaHostAllocDefault) == cudaSuccess &&
                  cudaHostAlloc((void**) &cb->h_logd[i], (size_t) B * (N_ / 32) * sizeof(float), cudaHostAllocDefault) == cudaSuccess;
         }
@@ -338,20 +339,14 @@ bool Dflash2Drafter::ensure_ctx_batch(std::string& err) {
 }
 
 // STRATA_DF2_PROFILE=1 (measurement only): the round runs without its graph and an event follows every stage; the per-stage averages print at exit
-struct Dflash2Drafter::Prof {
-    std::vector<cudaEvent_t> ev;
-    std::vector<std::string> name;
-    std::vector<std::pair<std::string, double>> total;
-    int64_t rounds = 0;
-};
+struct Dflash2Drafter::Prof : Df2RoundProfile<cudaEvent_t> {};
 
 void Dflash2Drafter::prof_free() {
     if (prof_ != nullptr) {
-        if (device_ >= 0 && !prof_->ev.empty()) {
+        if (device_ >= 0) {
             const OnDevice on_device(device_);
-            for (cudaEvent_t e : prof_->ev)
+            for (cudaEvent_t e : prof_->events)
                 if (e != nullptr) (void) cudaEventDestroy(e);
-            prof_->ev.clear();
         }
         delete prof_;
         prof_ = nullptr;
@@ -366,41 +361,33 @@ static bool skip_part(const char* what) {
 
 void Dflash2Drafter::stamp(const char* name) {
     if (!prof_) return;
-    cudaEvent_t e = nullptr;
-    if (cudaEventCreate(&e) != cudaSuccess || e == nullptr) {
+    prof_->stamp(name, [](cudaEvent_t& e) {
+        if (cudaEventCreate(&e) == cudaSuccess) return true;
+        e = nullptr;
         (void) cudaGetLastError();
-        return;
-    }
-    if (cudaEventRecord(e, cs_) != cudaSuccess) {
-        (void) cudaEventDestroy(e);
+        return false;
+    }, [this](cudaEvent_t e) {
+        if (cudaEventRecord(e, cs_) == cudaSuccess) return true;
         (void) cudaGetLastError();
-        return;
-    }
-    prof_->ev.push_back(e);
-    prof_->name.push_back(name);
+        return false;
+    });
 }
 
 void Dflash2Drafter::prof_collect() {
-    if (!prof_ || prof_->ev.size() < 2) return;
-    cudaStreamSynchronize(cs_);
-    for (size_t i = 1; i < prof_->ev.size(); ++i) {
-        float ms = 0;
-        cudaEventElapsedTime(&ms, prof_->ev[i - 1], prof_->ev[i]);
-        auto it = std::find_if(prof_->total.begin(), prof_->total.end(), [&](const auto& t) { return t.first == prof_->name[i]; });
-        if (it == prof_->total.end()) prof_->total.emplace_back(prof_->name[i], ms); else it->second += ms;
-    }
-    for (cudaEvent_t e : prof_->ev) cudaEventDestroy(e);
-    prof_->ev.clear();
-    prof_->name.clear();
-    ++prof_->rounds;
+    prof_->harvest([](cudaEvent_t a, cudaEvent_t b, float& ms) {
+        return cudaEventElapsedTime(&ms, a, b) == cudaSuccess;
+    });
 }
 
 void Dflash2Drafter::prof_report() const {
-    if (!prof_ || prof_->rounds == 0) return;
+    if (!prof_) return;
+    if (prof_->dropped)
+        std::fprintf(stderr, "strata dflash2 profile: discarded %lld incomplete rounds\n", (long long) prof_->dropped);
+    if (prof_->rounds == 0) return;
     double sum = 0;
     for (const auto& t : prof_->total) sum += t.second;
     std::fprintf(stderr, "strata dflash2 profile (%lld rounds, ms per round, total %.3f):", (long long) prof_->rounds, sum / (double) prof_->rounds);
-    for (const auto& t : prof_->total) std::fprintf(stderr, " %s %.3f", t.first.c_str(), t.second / (double) prof_->rounds);
+    for (const auto& t : prof_->total) std::fprintf(stderr, " %s %.3f", t.first.data(), t.second / (double) prof_->rounds);
     std::fputc(10, stderr);
 }
 
@@ -537,30 +524,18 @@ bool Dflash2Drafter::make_streams(std::string& err) {
     // the draft round runs while the verifier's async commit still has work on the card: a high-priority stream keeps it from queueing behind that
     // (CUDA by default; on HIP only with STRATA_DF2_PRIO=1, where the engine's other streams keep the default priority)
     int prio_lo = 0, prio_hi = 0;
-    bool stream_err = false;
 #if defined(STRATA_USE_HIP)
     const bool hi_prio = df2_env_flag("STRATA_DF2_PRIO", false);
     if (hi_prio) hipDeviceGetStreamPriorityRange(&prio_lo, &prio_hi);
-    stream_err = hipStreamCreateWithPriority(&cs_, hipStreamNonBlocking, hi_prio ? prio_hi : 0) != cudaSuccess ||
-                 hipStreamCreateWithPriority(&cs2_, hipStreamNonBlocking, hi_prio ? prio_hi : 0) != cudaSuccess;
+    stream_priority_ = hi_prio ? prio_hi : 0;
+    const auto status = hipStreamCreateWithPriority(&cs_, hipStreamNonBlocking, stream_priority_);
 #else
     const bool hi_prio = df2_env_flag("STRATA_DF2_PRIO", true);
     cudaDeviceGetStreamPriorityRange(&prio_lo, &prio_hi);
-    stream_err = cudaStreamCreateWithPriority(&cs_, cudaStreamNonBlocking, hi_prio ? prio_hi : 0) != cudaSuccess ||
-                 cudaStreamCreateWithPriority(&cs2_, cudaStreamNonBlocking, hi_prio ? prio_hi : 0) != cudaSuccess;
+    stream_priority_ = hi_prio ? prio_hi : 0;
+    const auto status = cudaStreamCreateWithPriority(&cs_, cudaStreamNonBlocking, stream_priority_);
 #endif
-    if (stream_err) {
-        err = "dflash2: stream";
-        return false;
-    }
-    for (auto& e : ev_hs_)
-        if (cudaEventCreateWithFlags(&e, cudaEventDisableTiming) != cudaSuccess) { err = "dflash2: events"; return false; }
-    if (cudaEventCreateWithFlags(&ev_fork_, cudaEventDisableTiming) != cudaSuccess || cudaEventCreateWithFlags(&ev_join_, cudaEventDisableTiming) != cudaSuccess) {
-        err = "dflash2: events";
-        return false;
-    }
-    for (int l = 0; l < 8; ++l)
-        if (cudaEventCreateWithFlags(&ev_ctx_[l], cudaEventDisableTiming) != cudaSuccess) { err = "dflash2: events"; return false; }
+    if (status != cudaSuccess) { err = "dflash2: stream"; return false; }
     const bool prof_on = df2_env_flag("STRATA_DF2_PROFILE", false);
     const bool timing_on = df2_env_flag("STRATA_DF2_TIMING", false);
     if (prof_on) prof_ = new Prof();
@@ -576,10 +551,40 @@ bool Dflash2Drafter::make_streams(std::string& err) {
     return true;
 }
 
+// No additional stream or synchronization objects on the default single-
+// stream path. Allocate before the first forked capture (never inside it).
+// On a partial failure, the destructor owns every successfully made handle;
+// a retry fills only missing ones and cannot record a half-initialized fork.
+bool Dflash2Drafter::ensure_fork_stream(std::string& err) {
+    if (!cs2_) {
+#if defined(STRATA_USE_HIP)
+        const auto status = hipStreamCreateWithPriority(&cs2_, hipStreamNonBlocking, stream_priority_);
+#else
+        const auto status = cudaStreamCreateWithPriority(&cs2_, cudaStreamNonBlocking, stream_priority_);
+#endif
+        if (status != cudaSuccess || !cs2_) { cs2_ = nullptr; err = "dflash2: fork stream"; return false; }
+    }
+    auto ensure = [&](cudaEvent_t& e) {
+        if (e) return true;
+        if (cudaEventCreateWithFlags(&e, cudaEventDisableTiming) == cudaSuccess && e) return true;
+        e = nullptr;
+        err = "dflash2: fork events";
+        return false;
+    };
+    if (!ensure(ev_fork_) || !ensure(ev_join_) || !ensure(ev_hs_[0]) || !ensure(ev_hs_[1])) return false;
+    for (int l = 0; l < L_; ++l)
+        if (!ensure(ev_ctx_[l])) return false;
+    return true;
+}
+
 bool Dflash2Drafter::alloc(std::string& err) {
     if (!ctx_batch_) ctx_batch_ = new CtxBatch();
     if (!ctx_batch_->ptrs_ready && !ctx_batch_->resolve(*this, err)) return false;
 #if defined(STRATA_USE_HIP) && defined(__linux__)
+    const char* warm = std::getenv("STRATA_DF2_WARM_CAP");
+    const bool warm_trial = warm && (warm[0] == '0' || warm[0] == '1') && !warm[1];
+    const char* mask = std::getenv("STRATA_DF2_MASK_REUSE");
+    const bool mask_trial = mask && (mask[0] == '0' || mask[0] == '1') && !mask[1];
     const char* reuse = std::getenv("STRATA_DF2_SELECTOR_REUSE");
     const char* topk = std::getenv("STRATA_DF2_TOPK_LANE_WINNERS");
     const char* prefix = std::getenv("STRATA_DF2_CAUSAL_PREFIX");
@@ -591,10 +596,13 @@ bool Dflash2Drafter::alloc(std::string& err) {
     const bool topk_trial = topk && (topk[0] == '0' || topk[0] == '1') && !topk[1];
     const bool reuse_trial = reuse && std::strcmp(reuse, "1") == 0;
     const bool prefix_trial = prefix && (prefix[0] == '0' || prefix[0] == '1') && !prefix[1];
-    if ((reuse_trial || topk_trial || prefix_trial || tail_trial) && N_ == 2048) {
+    if ((warm_trial || mask_trial || reuse_trial || topk_trial || prefix_trial || tail_trial) && N_ == 2048) {
         hipDeviceProp_t p{};
         if (hipGetDeviceProperties(&p, device_) != hipSuccess) (void)hipGetLastError();
         else if (p.warpSize == 32 && kernels::gfx_arch_is(p.gcnArchName, "gfx1101")) {
+            warm_mode_ = warm_trial ? warm[0] - '0' : -1;
+            mask_mode_ = mask_trial ? mask[0] - '0' : -1;
+            mask_probe_ = mask_trial && observe;
             reuse_selector_ = reuse_trial;
             topk_lane_winners_ = topk_trial && topk[0] == '1';
             topk_probe_ = topk_trial && observe;
@@ -648,6 +656,7 @@ bool Dflash2Drafter::alloc(std::string& err) {
 
 bool Dflash2Drafter::bind_raw(EmbedFn embed, const void* head_w, int head_type, int64_t head_rows, const std::vector<int32_t>& vocab, std::string& err) {
     const OnDevice on_device(device_);
+    standard_embed_ = false;  // bind_raw can provide a position-dependent embedding callback
     embed_ = std::move(embed);
     head_w_ = head_w;
     head_type_ = head_type;
@@ -807,6 +816,7 @@ bool Dflash2Drafter::bind(const WeightTable& wt, const NativeHead* head, const s
         head_rows = (int64_t) vocab.size();
     }
     if (!bind_raw(embed, hw, head->type(), head_rows, vocab, err)) return false;
+    standard_embed_ = true;
     std::fprintf(stderr, "strata dflash2: %lld-token draft head (%.1f MiB%s), drafter %.0f MiB of VRAM (%s weights)\n", (long long) n_dvocab_,
                  (double) (n_dvocab_ * row_bytes) / 1048576.0, dhead_shared_ ? ", the MTP drafter's copy, no second one" : "", (double) vram_ / 1048576.0, q4_ ? "Q4_0" : "Q8_0");
     // the pack's selector codebooks as Q4_0 rows (tools/dflash2_pack.py --q4_0-selector; strata_control/drafting.py reads this text from the program to know it can use that pack)

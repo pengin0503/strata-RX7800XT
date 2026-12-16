@@ -1,4 +1,5 @@
 #include "strata/core/df2_host_log.hpp"
+#include "strata/core/df2_round_profile.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -116,7 +117,77 @@ static void plans() {
         }
     }
 }
+// Fake monotonic events: only stamps *inside* draft rounds allocate or record.
+// Check reuse at the eight-layer upper bound and atomic rejection of errors.
+static void profiling() {
+    Df2RoundProfile<int> p;
+    int made=0, recorded=0;
+    auto stamp=[&](const char* name, bool fail=false) {
+        p.stamp(name,[&](int& e) { e=++made; return true; },
+                    [&](int) { ++recorded; return !fail; });
+    };
+    auto elapsed=[](int a, int b, float& ms){ms=0.25f; return b==a+1;};
+    for(int i=0;i<100000;++i) stamp("unused");
+    CHECK(!made && !recorded);
+    for(int r=0;r<256;++r) {
+        p.start();
+        stamp("start");
+        for(int i=1;i<132;++i) stamp(i%2?"odd":"even");
+        p.seal();
+        stamp("unused");
+        CHECK(p.harvest(elapsed));
+        CHECK(made==132 && recorded==(r+1)*132);
+    }
+    CHECK(p.rounds==256 && p.total.size()==2 && p.total[0].second==256*66*.25 && p.total[1].second==256*65*.25);
+    const auto before=p.total;
+    p.start(); stamp("start"); stamp("odd"); stamp("error",true); stamp("late"); p.seal();
+    CHECK(!p.harvest(elapsed));
+    p.start(); stamp("start"); stamp("odd"); stamp("late"); p.seal();
+    CHECK(!p.harvest([](int a,int,float& ms){ms=.125f;return a!=2;}));
+    p.start(); stamp("start"); stamp("odd"); p.seal();
+    CHECK(!p.harvest([](int,int,float& ms){ms=-1.f;return true;}));
+    p.start(); for(int i=0;i<200;++i) stamp("overflow"); p.seal();
+    CHECK(!p.harvest(elapsed));
+    CHECK(p.rounds==256 && p.dropped==4 && p.total==before && made==132);
+    p.start();stamp("start"); stamp("changed");p.seal();CHECK(p.harvest(elapsed));
+    CHECK(p.total.size()==3 && p.total[2].second==.25 && p.rounds==257);
+    Df2RoundProfile<int> broken;
+    broken.start(); broken.stamp("start",[](int&){return false;},[](int){return true;}); broken.seal();
+    CHECK(!broken.harvest(elapsed) && broken.dropped==1);
+}
+
+static void handoff_plans() {
+    constexpr int B=64, slots=2064;
+    for (int n=1;n<=8193;++n) for (bool log:{false,true}) {
+        const int64_t first=df2_first_context_batch(log,n,slots,B);
+        unsigned records=0, waits=0;
+        bool pending[2]={false,false};
+        for (int r=0;r<n;r+=B) {
+            CHECK((r>=first)==(log || r+std::min(B,n-r)>n-slots));
+            if(!log) continue;
+            const int s=(r/B)&1;
+            CHECK(pending[s]==(r>=2*B));
+            waits+=pending[s];
+            pending[s]=df2_log_needs_fence(n-r,B);
+            records+=pending[s];
+        }
+        CHECK(records==waits && !pending[0] && !pending[1]);
+        CHECK(records==(log ? unsigned(std::max(0,(n+B-1)/B-2)) : 0u));
+    }
+    CHECK(df2_first_context_batch(false,1048576,slots,B)==16351*B);
+    for (int d=1;d<=7;++d) {
+        CHECK(df2_warm_graphs(false,d)==8 && df2_warm_graphs(true,d)==d+1);
+        for (int w=1;w<=8;++w) {
+            const bool prepared=w<=df2_warm_graphs(true,d);
+            CHECK(prepared || w>d+1);
+        }
+    }
+    for (int d:{-1,0,8,9,123456}) CHECK(df2_warm_graphs(true,d)==8);
+}
+
 int main() {
+    handoff_plans();
+    profiling();
     lineage(2048);
     lineage(2560);
     plans();

@@ -2203,19 +2203,15 @@ class StrataEngine:
             now = time.monotonic()
             return max(sum(1 for t in self.arrivals if now - t <= COALESCE_BURST_MS / 1000.0), 1 + len(self.wait_lens))
 
-        def followers_locked():
-            out = []
-            for e in list(self.wait_lens):
-                if len(out) >= COALESCE_PREFILL - 1:
-                    break
-                prompt = e[3] if len(e) > 4 else None
-                rq = e[4] if len(e) > 4 else None
-                if prompt is None or rq is None or rq is cancel or rq.is_set() or getattr(rq, "_strata_preslot", None) is not None:
-                    continue
-                if getattr(rq, "_strata_co", False) or len(prompt) < 32 or total + len(prompt) > COALESCE_TOKENS:
-                    continue
-                out.append((e, prompt))
-            return out
+        def follower(e):
+            if len(e) <= 4:
+                return None
+            prompt, rq = e[3], e[4]
+            if prompt is None or rq is None or rq is cancel or rq.is_set() or getattr(rq, "_strata_preslot", None) is not None:
+                return None
+            if getattr(rq, "_strata_co", False) or len(prompt) < 32 or total + len(prompt) > COALESCE_TOKENS:
+                return None
+            return prompt, rq
 
         with self.slot_cv:
             recent = seen_locked()
@@ -2233,11 +2229,20 @@ class StrataEngine:
             if COALESCE_WAIT_MS > 0:
                 deadline = time.monotonic() + COALESCE_WAIT_MS / 1000.0
                 while not cancel.is_set():
-                    followers = followers_locked()
-                    free = sum(1 for b in range(self.batch) if not self.slot_busy[b])
+                    free = self.slot_busy.count(False)
                     room = COALESCE_TOKENS - total
-                    if (free <= 0 or len(followers) >= COALESCE_PREFILL - 1 or len(followers) >= free
-                            or room < 32 or (followers and sum(len(p) for _, p in followers) >= room)):
+                    cap = min(free, COALESCE_PREFILL - 1)
+                    if cap <= 0 or room < 32:
+                        break
+                    count, tokens = 0, 0
+                    for e in self.wait_lens:           # slot_cv guards the queue
+                        candidate = follower(e)
+                        if candidate is not None:
+                            count += 1
+                            tokens += len(candidate[0])
+                            if count >= cap or tokens >= room:
+                                break
+                    if count >= cap or tokens >= room:
                         break                        # capacity or token room is full: no reason to wait
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
@@ -2246,15 +2251,13 @@ class StrataEngine:
             if cancel.is_set():
                 return
         with self.slot_cv:
-            for e in list(self.wait_lens):
+            for e in self.wait_lens:
                 if len(picked) >= COALESCE_PREFILL - 1:
                     break
-                prompt = e[3] if len(e) > 4 else None
-                rq = e[4] if len(e) > 4 else None
-                if prompt is None or rq is None or rq is cancel or rq.is_set() or getattr(rq, "_strata_preslot", None) is not None:
+                candidate = follower(e)
+                if candidate is None:
                     continue
-                if getattr(rq, "_strata_co", False) or len(prompt) < 32 or total + len(prompt) > COALESCE_TOKENS:
-                    continue
+                prompt, rq = candidate
                 slot = self.pick_slot(prompt)
                 if slot is None:
                     break
@@ -2278,11 +2281,9 @@ class StrataEngine:
         each; a longer one that has waited STRATA_ADMIT_MAX_WAIT_S counts as short (it is never held back for good).
         Off (unset or 0): whoever gets the lock first, as before.  Only the order changes, never what is read."""
         now = time.monotonic()
-        ordered = [e for e in self.wait_lens if len(e) > 2 and e[2]]
-        if not ordered:
-            return None
-        return min(ordered, key=lambda e: (0 if e[0] <= ADMIT_SHORT_FIRST or now - e[1] >= ADMIT_MAX_WAIT_S else 1,
-                                           e[1]))
+        return min((e for e in self.wait_lens if len(e) > 2 and e[2]), default=None,
+                   key=lambda e: (0 if e[0] <= ADMIT_SHORT_FIRST or now - e[1] >= ADMIT_MAX_WAIT_S else 1,
+                                  e[1]))
 
     SOLO_AGAIN_MAX = 2      # how often a request left alone in a slot goes back to the solo path
     SOLO_AGAIN_MIN_LEFT = 32  # ... only with at least this many tokens still allowed (max_tokens)
@@ -2985,17 +2986,24 @@ class StrataEngine:
             # its slots up to its last busy one, so first fill a hole below a busy slot of the same group (it costs no
             # extra row), then follow the spreading order
             # (reported on #793: least-recently-used picks left leading holes, [_ B], that cost a whole row each)
-            def fills_hole(b):
-                g0 = b - b % gs
-                return any(self.slot_busy[x] for x in range(b + 1, g0 + gs))
-            return min(free, key=lambda b: (not fills_hole(b), self.slot_order.index(b)))
+            last_busy = [-1] * ((self.batch + gs - 1) // gs)
+            for b, busy in enumerate(self.slot_busy):
+                if busy:
+                    last_busy[b // gs] = b
+            return next((b for b in free if b < last_busy[b // gs]), free[0])
         agreed = {}
         # Preserve the first free slot on ties and reuse its exact result below.
         best, best_prefix = free[0], -1
+        max_prefix = max(0, len(prompt) - 1)  # last prompt token is always evaluated
+        inkling = getattr(self, "inkling_engine", False)
         for b in free:
+            if not inkling and len(self.slot_held[b]) <= best_prefix:
+                continue                        # cannot improve the current stable tie
             prefix = self._slot_prefix(b, prompt, agreed)
             if prefix > best_prefix:
                 best, best_prefix = b, prefix
+                if best_prefix == max_prefix:
+                    break                       # no later slot can improve on this
         # #7226: slot 0 holds a long chat and another slot is free: the drafter's preference gives way (the chat keeps its slot; the request takes an empty or the
         # least recently used slot below).  STRATA_INKLING_KEEP_CHATS=0 brings back the 0.2.22 rule.
         keep0 = getattr(self, "inkling_engine", False) and self._keeps_slot0_chat() and any(b != 0 for b in free)

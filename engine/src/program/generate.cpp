@@ -22570,14 +22570,14 @@ int main(int argc, char** argv) {
             const int df2_skip_min = strata::spec::df2_lookup_skip_min(0);
 #endif
             bool df2_deferred = false;
+            strata::spec::Df2LookupHandoff df2_lookup;
             int dfr_n = 0;
             int64_t dfr_pos = 0;
             int32_t dfr_anchor = 0;
             // a long suffix match: the next round's DFlash2 draft is deferred to that round's start (spec/window_rule.hpp skip_draft_for_lookup)
             auto defer_df2 = [&](int a_) -> bool {
                 if (o.suffix_draft <= 0 || df2_skip_min <= 0 || !req_df2) return false;
-                const int ks = sfx.propose(S_look - 1, sbuf.data());
-                if (!strata::spec::skip_draft_for_lookup(true, df2_skip_min, ks, sfx.last_match())) return false;
+                if (!df2_lookup.prepare(df2_skip_min, S_look - 1, sfx, sbuf.data())) return false;
                 df2_deferred = true; dfr_n = a_ + 1; dfr_pos = p; dfr_anchor = outv[(size_t) a_];
                 return true;
             };
@@ -22625,11 +22625,14 @@ int main(int argc, char** argv) {
                 int sfx_match = 0;
                 bool dfr_lookup = false;
                 int dfr_T = 0, dfr_match = 0;
+                auto suffix_probe = mtp_lookup.probe();
 #if defined(STRATA_HAVE_DFLASH2)
+                if (req_df2) suffix_probe = df2_lookup.take(look_room - 1);
                 if (df2_deferred) {   // the draft skipped for a long lookup match: the lookup if the policy takes it, else the draft now (same taps and rows)
                     df2_deferred = false;
-                    const int kd = sfx.propose(look_room - 1, sbuf.data());
-                    const int md = sfx.last_match();
+                    if (suffix_probe.count < 0)
+                        suffix_probe = strata::spec::Df2LookupHandoff::probe(look_room - 1, sfx, sbuf.data());
+                    const int kd = suffix_probe.count, md = suffix_probe.match;
                     const strata::spec::DraftPolicy::Pick pk = kd > 0 ? policy.choose(S_mtp, kd, md) : strata::spec::DraftPolicy::Pick{};
                     if (kd > 0 && pk.lookup) {
                         dfr_lookup = true; dfr_T = pk.t; dfr_match = md;
@@ -22676,9 +22679,8 @@ int main(int argc, char** argv) {
                     // a repeat of earlier context (prompt lookup) where the MTP's own first guess agrees: the policy takes it
                     // when its expected tokens per ms, from the measured acceptance and window costs, beat the MTP window's
                     if (o.suffix_draft > 0 && !first_window) {
-                        const auto cached = mtp_lookup.probe();
-                        const int k = cached.count >= 0 ? cached.count : sfx.propose(look_room - 1, sbuf.data());
-                        sfx_match = cached.count >= 0 ? cached.match : sfx.last_match();
+                        const int k = suffix_probe.count >= 0 ? suffix_probe.count : sfx.propose(look_room - 1, sbuf.data());
+                        sfx_match = suffix_probe.count >= 0 ? suffix_probe.match : sfx.last_match();
                         if (df2_trace != nullptr) {
                             tr_k = std::min(k, 16);
                             tr_match = sfx_match;
@@ -22720,8 +22722,7 @@ int main(int argc, char** argv) {
                         }
                     }
                 }
-                if (dfr_lookup) {   // the lookup window chosen before the draft (the draft was skipped)
-                    sfx.propose(look_room - 1, sbuf.data());
+                if (dfr_lookup) {   // sbuf still holds the probe: any learning padding starts after its last ID
                     T = dfr_T; from_sfx = true; sfx_match = dfr_match;
                     if (o.lookup_max_t > 0) {
                         const int t = graph_fits(T);
@@ -24925,6 +24926,7 @@ int main(int argc, char** argv) {
         const int df2_skip_min = strata::spec::df2_lookup_skip_min(0);
 #endif
         bool df2_deferred = false;
+        strata::spec::Df2LookupHandoff df2_lookup;
         int dfr_n = 0;
         int64_t dfr_pos = 0;
         int32_t dfr_anchor = 0;
@@ -24971,12 +24973,10 @@ int main(int argc, char** argv) {
         auto draft_next = [&](int T_, int a_) -> bool {
 #if defined(STRATA_HAVE_DFLASH2)
             if (use_df2) {
-                if (o.suffix_draft > 0 && !first_window) {   // a long suffix match: no draft now (spec/window_rule.hpp skip_draft_for_lookup); the next round decides
-                    const int ks = sfx.propose(o.spec - 1, sbuf.data());
-                    if (strata::spec::skip_draft_for_lookup(true, df2_skip_min, ks, sfx.last_match())) {
-                        df2_deferred = true; dfr_n = a_ + 1; dfr_pos = p; dfr_anchor = outv[(size_t) a_];
-                        return true;
-                    }
+                if (o.suffix_draft > 0 && !first_window &&
+                    df2_lookup.prepare(df2_skip_min, o.spec - 1, sfx, sbuf.data())) {
+                    df2_deferred = true; dfr_n = a_ + 1; dfr_pos = p; dfr_anchor = outv[(size_t) a_];
+                    return true;
                 }
                 // wait_commit_first hoisted before CLI spec decode loop
                 if (wait_commit_first && !ver.wait_commit(err)) return false;
@@ -25064,11 +25064,14 @@ int main(int argc, char** argv) {
             const Clock::time_point t0 = Clock::now();
             bool dfr_lookup = false;
             int dfr_T = 0, dfr_match = 0;
+            auto suffix_probe = mtp_lookup.probe();
 #if defined(STRATA_HAVE_DFLASH2)
+            if (use_df2) suffix_probe = df2_lookup.take(o.spec - 1);
             if (df2_deferred) {   // the draft this round skipped for a long lookup match: the lookup if the policy takes it, else the draft now (same taps, same rows)
                 df2_deferred = false;
-                const int kd = sfx.propose(o.spec - 1, sbuf.data());
-                const int md = sfx.last_match();
+                if (suffix_probe.count < 0)
+                    suffix_probe = strata::spec::Df2LookupHandoff::probe(o.spec - 1, sfx, sbuf.data());
+                const int kd = suffix_probe.count, md = suffix_probe.match;
                 const strata::spec::DraftPolicy::Pick pk = kd > 0 ? policy.choose(S_mtp, kd, md) : strata::spec::DraftPolicy::Pick{};
                 if (kd > 0 && pk.lookup) {
                     dfr_lookup = true; dfr_T = pk.t; dfr_match = md;
@@ -25117,9 +25120,8 @@ int main(int argc, char** argv) {
                 std::copy(dprob.begin(), dprob.begin() + (std::ptrdiff_t) o.spec, dwin.begin());
             if (!t_cycle.empty() && !first_window) T = t_cycle[(size_t) (rounds % (int64_t) t_cycle.size())];
             if (o.suffix_draft > 0 && !first_window) {
-                const auto cached = mtp_lookup.probe();
-                const int k = cached.count >= 0 ? cached.count : sfx.propose(o.spec - 1, sbuf.data());
-                sfx_match = cached.count >= 0 ? cached.match : sfx.last_match();
+                const int k = suffix_probe.count >= 0 ? suffix_probe.count : sfx.propose(o.spec - 1, sbuf.data());
+                sfx_match = suffix_probe.count >= 0 ? suffix_probe.match : sfx.last_match();
                 // a probabilistic window must not condition the source on the draw: the policy copy fixed at the start chooses, and the
                 // lookup is taken without asking whether the MTP's first guess agrees
                 const bool probabilistic = use_mtp && !spec_uses_df2 && mtp.prob();   // DFlash2's candidates are not draws from the MTP's q
@@ -25130,8 +25132,7 @@ int main(int argc, char** argv) {
                 }
             }
             }
-            if (dfr_lookup) {   // the lookup window chosen before the draft (the draft was skipped)
-                sfx.propose(o.spec - 1, sbuf.data());
+            if (dfr_lookup) {   // sbuf still holds the probe: any learning padding starts after its last ID
                 T = dfr_T; from_sfx = true; sfx_match = dfr_match;
             }
             // The window's rows sit at p .. p + T - 1, and past the context there is no cell to verify them in: near

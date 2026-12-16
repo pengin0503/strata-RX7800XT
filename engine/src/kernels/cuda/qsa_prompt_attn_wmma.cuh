@@ -87,7 +87,7 @@ __device__ __forceinline__ wb8 i8_to_b(const uint32_t* x) {   // PA_KL int8 code
 // STRATA_PA_FAST=1): SPLIT = false, one FP16 image each - half the matrix work, rounding-level (FP16 attention).
 // GATE = true (STRATA_QSA_FUSE_GATE): the attention output gate of the QSA layer in the epilogue.
 // RPF (STRATA_PA_RPF): chunk ci + 1's id and page-table reads are issued before chunk ci's compute.
-template <bool SPLIT, bool GATE, bool RPF, int TR, bool BF16 = false, bool NT_KV = false, bool IDENTITY = false, bool PAGE_WAVE = false>
+template <bool SPLIT, bool GATE, bool RPF, int TR, bool BF16 = false, bool NT_KV = false, bool IDENTITY = false, bool PAGE_WAVE = false, bool STAGE_ROWS = false, bool STAGE_Q = false>
 __device__ __forceinline__ void prompt_attn_wmma_body(const float* __restrict__ q, QsaAttnPools p,
                                                       const int32_t* __restrict__ ids,
                                                       const int32_t* __restrict__ steps, int n_kv_heads,
@@ -101,15 +101,37 @@ __device__ __forceinline__ void prompt_attn_wmma_body(const float* __restrict__ 
     const int qi = blockIdx.x, kvh = blockIdx.y;
     const int n_head = n_kv_heads * G;
     q += (size_t) qi * n_head * HD + (size_t) kvh * G * HD;
-    attn += (size_t) qi * n_head * HD + (size_t) kvh * G * HD;
+    if constexpr (!GATE) attn += (size_t) qi * n_head * HD + (size_t) kvh * G * HD;
     ids += (size_t) qi * cap;
     const int n = __ldg(steps + (size_t) qi * kStepCount + kStepWidth);
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
     const int col = lane & 15, half = lane >> 4;   // fragment column / k half
     const int dim0 = warp * 64;
 
+    // FlashInfer decode.cuh (1f30a397) shares paged offsets across
+    // consumers. Here one non-softmax wave resolves arbitrary selected
+    // ranks, then all four Wave32 dimension slices consume the same row.
+    // Unlike that CUDA pipeline we need no cp.async or extra barrier.
+    __shared__ __align__(16) long long staged_rows[STAGE_ROWS ? WCH : 1];
+    auto publish = [&](int start) {
+        staged_rows[lane] = qsa_staged_row4(start + lane, n, kvh,
+            [&](int rank) { return __ldg(ids + rank); },
+            [&](int blk) { return __ldg(p.page_table + blk); });
+    };
+    if constexpr (STAGE_ROWS) {
+        static_assert(RPF && TR && !BF16 && !PAGE_WAVE && !IDENTITY);
+        if (warp == 3) publish(0);  // published by the Q-max barrier below
+    }
+
     float qm = 0.0f;
-    for (int i = t; i < G * HD; i += THREADS) qm = fmaxf(qm, fabsf(q[i]));
+    for (int i = t; i < G * HD; i += THREADS) {
+        const float v = q[i];
+        qm = fmaxf(qm, fabsf(v));
+        if constexpr (STAGE_Q && G == 8) {
+            const int head = i / HD;
+            S.v4[(i / 64) & 3][head][qsa_staged_q_slot(head, i & 63)] = __float_as_uint(v);
+        }
+    }
     qm = qsa_pa_warp_max_desc(qm);
     if (lane == 0) S.qmax[warp] = qm;
     if (t < R) { S.mrow[t] = -INFINITY; S.lsum[t] = 0.0f; S.alpha[t] = 0.0f; }
@@ -125,11 +147,19 @@ __device__ __forceinline__ void prompt_attn_wmma_body(const float* __restrict__ 
     for (int kk = 0; kk < 4; ++kk) {
         float x[PA_KL];
         if (col < G) {
-            const float4* src = reinterpret_cast<const float4*>(q + (size_t) col * HD + dim0 + kk * 16);
+            if constexpr (STAGE_Q && G == 8) {
+                // Q-max barrier publishes the full image. The first
+                // Q.K barrier retires all Q reads before V reuses it.
 #pragma unroll
-            for (int j = 0; j < PA_KL / 4; ++j) {
-                const float4 a = src[j];
-                x[4 * j] = a.x; x[4 * j + 1] = a.y; x[4 * j + 2] = a.z; x[4 * j + 3] = a.w;
+                for (int j = 0; j < PA_KL; ++j)
+                    x[j] = __uint_as_float(S.v4[warp][col][qsa_staged_q_slot(col, kk * 16 + j)]);
+            } else {
+                const float4* src = reinterpret_cast<const float4*>(q + (size_t) col * HD + dim0 + kk * 16);
+#pragma unroll
+                for (int j = 0; j < PA_KL / 4; ++j) {
+                    const float4 a = src[j];
+                    x[4 * j] = a.x; x[4 * j + 1] = a.y; x[4 * j + 2] = a.z; x[4 * j + 3] = a.w;
+                }
             }
         } else {
 #pragma unroll
@@ -298,6 +328,12 @@ __device__ __forceinline__ void prompt_attn_wmma_body(const float* __restrict__ 
             }
         }
         hip_lds_barrier();
+        // The barrier above retires every read of the current map.
+        // Refill alongside waves 0/1 doing softmax. The V staging barrier
+        // publishes this map before the next iteration can read it.
+        if constexpr (STAGE_ROWS) {
+            if (warp == 3 && ci + 1 < n_chunks) publish((ci + 1) * WCH);
+        }
         // online softmax over the four groups' sum (fixed order): row t/8, 4 cells per thread
         if (!TR || t < G * 8) {   // (TR: the 4th wave has only the padding rows 12..15 and skips: a whole wave, so the shuffles stay uniform)
             const int r = t >> 3, sub = t & 7;
@@ -427,7 +463,13 @@ __device__ __forceinline__ void prompt_attn_wmma_body(const float* __restrict__ 
         // no barrier here: `v`/`vs` are this wave's own, and `p`/`alpha`/`valid` are rewritten only after the next
         // chunk's first barrier (which every wave reaches after its p.v)
     };
-    if constexpr (RPF) {
+    if constexpr (STAGE_ROWS) {
+        for (int ci = 0; ci < n_chunks; ++ci) {
+            Chunk d;
+            fetch(staged_rows[lane], d);
+            chunk(d, ci);
+        }
+    } else if constexpr (RPF) {
         long long nrow = n_chunks > 0 ? row_of(0) : -1;
         for (int ci = 0; ci < n_chunks; ++ci) {
             Chunk d;
@@ -478,6 +520,17 @@ __global__ void __launch_bounds__(THREADS, TR ? (G <= 8 ? 5 : 4) : 3) prompt_att
     prompt_attn_wmma_body<SPLIT, GATE, RPF, TR, BF16, NT_KV, IDENTITY, PAGE_WAVE>(q, p, ids, steps, n_kv_heads, page_size,
                                                                     scale_log2, attn, cap, qf, o16, ld16, identity_pages);
 }
+
+#if defined(__linux__) && !defined(STRATA_HIP_GFX906)
+template <bool SPLIT, bool GATE, bool NT, bool STAGE_Q>
+__global__ void __launch_bounds__(THREADS, G <= 8 ? 5 : 4) prompt_attn_staged_rows_kernel(
+        const float* q, QsaAttnPools p, const int32_t* ids, const int32_t* steps, float scale,
+        float* attn, int cap, const float* qf, uint16_t* o16, int64_t ld16) {
+    prompt_attn_wmma_body<SPLIT, GATE, true, 1, false, NT, false, false, true, STAGE_Q>(
+        q, p, ids, steps, 2, 4, scale, attn, cap, qf, o16, ld16, 0);
+}
+
+#endif
 
 int hip_wmma_mode_env() {   // -1 unset (the arch default), 0 off, 1 forced, 2 auto
     static std::atomic<int> cached{-2};
@@ -670,6 +723,21 @@ void pa_launch(dim3 grid, cudaStream_t st, const float* q, const QsaAttnPools& p
 }
 
 #if defined(__linux__) && !defined(STRATA_HIP_GFX906)
+template <bool SPLIT, bool GATE, bool STAGE_Q>
+void pa_launch_staged_rows(dim3 grid, cudaStream_t st, const float* q, const QsaAttnPools& pools,
+                           const int32_t* ids, const int32_t* steps, float scale_log2,
+                           float* attn, int cap, const float* qf, uint16_t* o16, int64_t ld16) {
+    constexpr uint64_t kv_cell_bytes = 2ULL * (HD + (HD / KV_Q8_GROUP) * 2);
+    const uint64_t active_bytes = estimate_kv_working_set_bytes(grid.x, cap, 2, kv_cell_bytes);
+    if (kv_mall_stream_nt(active_bytes)) {
+        prompt_attn_staged_rows_kernel<SPLIT, GATE, true, STAGE_Q><<<grid, THREADS, 0, st>>>(
+            q, pools, ids, steps, scale_log2, attn, cap, qf, o16, ld16);
+    } else {
+        prompt_attn_staged_rows_kernel<SPLIT, GATE, false, STAGE_Q><<<grid, THREADS, 0, st>>>(
+            q, pools, ids, steps, scale_log2, attn, cap, qf, o16, ld16);
+    }
+}
+
 template <bool GATE, bool PAGE_WAVE = false>
 void pa_launch_exact_map(dim3 grid, cudaStream_t st, const float* q, const QsaAttnPools& pools,
                               const int32_t* ids, const int32_t* steps, float scale_log2,

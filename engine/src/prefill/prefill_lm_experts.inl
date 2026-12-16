@@ -3,9 +3,15 @@
         const auto th0 = Clock::now();
         if (G <= 0) { err = "prefill (layer-major): invalid group row cap"; return false; }
         const int64_t rows = Sn * K;
+        // Router and every gather use cs. lb.w is a dedicated super-chunk
+        // slab, not expert scratch; its next producer follows the final gather.
+        const bool weight_eligible = lm_weight_mode >= 0 && m.Dm && lb.acc && lb.w &&
+            moe_lm_weight_eligible(Sn, G, N, K, NEr, lm_csr_mode,
+                ((reinterpret_cast<uintptr_t>(m.Dm) | reinterpret_cast<uintptr_t>(lb.acc)) & 15) == 0);
+        const bool device_weights = weight_eligible && lm_weight_mode == 1;
         int32_t* idsw = lb.idsw_host;
         if (cudaMemcpyAsync(idsw, lb.ids, (size_t) rows * 4, cudaMemcpyDeviceToHost, cs) != cudaSuccess ||
-            cudaMemcpyAsync(idsw + rows, lb.w, (size_t) rows * 4, cudaMemcpyDeviceToHost, cs) != cudaSuccess) {
+            (!device_weights && cudaMemcpyAsync(idsw + rows, lb.w, (size_t) rows * 4, cudaMemcpyDeviceToHost, cs) != cudaSuccess)) {
             err = std::string("prefill (layer-major): router D2H copy failed: ") + cudaGetErrorString(cudaGetLastError());
             return false;
         }
@@ -87,14 +93,20 @@
         // the tables: rows sorted by expert (token order within one), then per group its bounds and per-token CSR
         int32_t* th = lb.tab_host;
         int32_t* row_tok = th;
-        auto& row_w = lm_row_w; row_w.resize((size_t) rows);
+        auto& row_w = lm_row_w;
+        if (!device_weights) row_w.resize((size_t) rows);
         {
             auto& fill = lm_fill; fill.assign(off.begin(), off.end() - 1);
-            for (int64_t i = 0; i < rows; ++i) {
-                const int32_t e = ids_h[(size_t) i];
-                const int32_t p = fill[(size_t) e]++;
-                row_tok[p] = (int32_t) (i / K);
-                row_w[(size_t) p] = w_h[(size_t) i];
+            if (device_weights) {
+                // Keep the original rank until CSR placement, no extra staging slab.
+                for (int32_t i = 0; i < rows; ++i) row_tok[fill[ids_h[i]]++] = i;
+            } else {
+                for (int64_t i = 0; i < rows; ++i) {
+                    const int32_t e = ids_h[(size_t) i];
+                    const int32_t p = fill[(size_t) e]++;
+                    row_tok[p] = (int32_t) (i / K);
+                    row_w[(size_t) p] = w_h[(size_t) i];
+                }
             }
         }
         auto& ents = lm_ents; ents.clear();
@@ -133,13 +145,13 @@
         if (full > (int64_t) lb.tab_n || full > (int64_t) lb.tab_host_n || grps.size() > ents.size()) {
             err = "prefill (layer-major): the tables overflow"; return false;
         }
-        // Compact form: [row_tok][exact bounds][ordered rows][ordered weights]
+        // Compact form: [row_tok][exact bounds][ordered rows][optional ordered weights]
         // [group 0 tokens + offsets][group 1 tokens + offsets]... .
         // Sum(nu) <= rows and groups <= E, so the original arena suffices.
         const int64_t groups = (int64_t) grps.size();
         const int64_t b_end = rows + (compact ? E + groups : 2 * max_entries);
         const int64_t ur_at = compact ? b_end : b_end + 2 * rows + max_entries;
-        const int64_t ut_at = compact ? ur_at + 2 * rows : b_end;
+        const int64_t ut_at = compact ? ur_at + (device_weights ? rows : 2 * rows) : b_end;
         const int64_t uo_base = compact ? ut_at : ut_at + rows;
         int32_t* bounds = th + rows;
         int32_t* u_rows = th + ur_at;
@@ -158,8 +170,11 @@
             bounds[b_used++] = gp.nr;
             gp.u_at = u_used;
             if (compact) {
-                gp.nu = detail::mmq_compact_csr(row_tok + gp.r0, row_w.data() + gp.r0, gp.nr, slot, fillp,
-                                                u_tok + u_used, u_rows + gp.r0, u_w + gp.r0);
+                gp.nu = device_weights
+                    ? detail::mmq_device_weight_csr(row_tok + gp.r0, gp.nr, slot, fillp,
+                                                   u_tok + u_used, u_rows + gp.r0)
+                    : detail::mmq_compact_csr(row_tok + gp.r0, row_w.data() + gp.r0, gp.nr, slot, fillp,
+                                             u_tok + u_used, u_rows + gp.r0, u_w + gp.r0);
                 gp.uo_at = u_used + gp.nu;
                 u_used += 2 * gp.nu + 1;
                 continue;
@@ -202,6 +217,17 @@
         const int32_t* d_u_off = lb.tab + uo_base;
         const int32_t* d_u_rows = lb.tab + ur_at;
         const float* d_u_w = (const float*) (d_u_rows + rows);
+        auto scatter_group = [&](const LmGrp& gp) {
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+            if (device_weights) {
+                moe_scatter_device_weights(m.Dm, d_u_tok + gp.u_at, d_u_off + gp.uo_at, d_u_rows + gp.r0,
+                                           lb.w, gp.nu, lb.acc, cs);
+                return;
+            }
+#endif
+            moe_scatter_add(m.Dm, d_u_tok + gp.u_at, d_u_off + gp.uo_at, d_u_rows + gp.r0,
+                            d_u_w + gp.r0, gp.nu, lb.acc, cs);
+        };
         ms_host_tables += ms_since(th1);
         // P4-SMALL / MMQ group gather: a fused layer or grouped-MMQ layer holds its open group's staged slots until
         // the group's launch (`STAGE_GRP` slots).
@@ -336,8 +362,7 @@
                 m.gemm.f16(m.Hh + o * kFF, m.dq_d[dq], m.Dm + o * N, nr, N, kFF);
                 if (j + 1 < gp.j1) continue;
                 pt.mark(kPfCombine, cs);
-                moe_scatter_add(m.Dm, d_u_tok + gp.u_at, d_u_off + gp.uo_at, d_u_rows + gp.r0,
-                                d_u_w + gp.r0, gp.nu, lb.acc, cs);
+                scatter_group(gp);
                 ++lm_groups;
                 ++lm_groups_f16;
                 ++gi;
@@ -368,7 +393,7 @@
                     fz_nrel = 0;
                 }
                 pt.mark(kPfCombine, cs);
-                moe_scatter_add(m.Dm, d_u_tok + gp.u_at, d_u_off + gp.uo_at, d_u_rows + gp.r0, d_u_w + gp.r0, gp.nu, lb.acc, cs);
+                scatter_group(gp);
                 ++lm_groups;
                 ++lm_groups_fz;
                 ++gi;
@@ -445,12 +470,14 @@
             dn.total_rows = gp.nr; dn.max_rows = gp.maxr; dn.dst = m.Dm; dn.ld_dst = N;
             m.mmq_ctx->run(dn, cs);
             pt.mark(kPfCombine, cs);
-            moe_scatter_add(m.Dm, d_u_tok + gp.u_at, d_u_off + gp.uo_at, d_u_rows + gp.r0,
-                                             d_u_w + gp.r0, gp.nu, lb.acc, cs);
+            scatter_group(gp);
             ++lm_groups;
             ++gi;
             core::progress_beat();
         }
+        if (lm_csr_probe && weight_eligible && !grps.empty())
+            std::fprintf(stderr, "strata prefill: LM device weights mode=%d layer=%lld routes=%lld groups=%zu words=%lld\n",
+                         lm_weight_mode, (long long) l, (long long) rows, grps.size(), (long long) at);
         ms_experts += ms_since(th0);
         return true;
     };

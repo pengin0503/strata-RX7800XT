@@ -152,14 +152,14 @@ inline void mmq_scatter_slots(const int32_t* ids, int32_t routes, const std::vec
 // A single layer-major group's CSR payload: tokens in first-appearance
 // order, immediately followed by nu+1 offsets; no uninitialized capacity
 // crosses PCIe. 'slot' starts and ends all -1. Capacity: 2*rows+1 words.
-inline int32_t mmq_compact_csr(const int32_t* ids, const float* weights, int32_t rows,
-                               std::vector<int32_t>& slot, std::vector<int32_t>& fill,
-                               int32_t* table, int32_t* ordered, float* out_weights) {
+template<class TokenAt, class Place>
+inline int32_t mmq_compact_csr_impl(int32_t rows, std::vector<int32_t>& slot, std::vector<int32_t>& fill,
+                                    int32_t* table, TokenAt token_at, Place place) {
     int32_t nu = 0;
     const auto cap = std::min(slot.size(), size_t(rows));
     if (fill.size() < cap) fill.resize(cap);
     for (int32_t r = 0; r < rows; ++r) {
-        const int32_t t = ids[r];
+        const int32_t t = token_at(r);
         auto& u = slot[t];
         if (u == -1) {
             table[nu] = t;
@@ -178,12 +178,33 @@ inline int32_t mmq_compact_csr(const int32_t* ids, const float* weights, int32_t
     }
     offsets[nu] = rows;
     for (int32_t r = 0; r < rows; ++r) {
-        const auto p = fill[slot[ids[r]]]++;
-        ordered[p] = r;
-        std::memcpy(out_weights + p, weights + r, sizeof(float));
+        const int32_t t = token_at(r);
+        place(r, t, fill[slot[t]]++);
     }
     for (int32_t u = 0; u < nu; ++u) slot[table[u]] = -1;
     return nu;
+}
+
+inline int32_t mmq_compact_csr(const int32_t* ids, const float* weights, int32_t rows,
+                               std::vector<int32_t>& slot, std::vector<int32_t>& fill,
+                               int32_t* table, int32_t* ordered, float* out_weights) {
+    return mmq_compact_csr_impl(rows, slot, fill, table, [&](int r) { return ids[r]; },
+        [&](int r, int, int p) {
+            ordered[p] = r;
+            std::memcpy(out_weights + p, weights + r, sizeof(float));
+        });
+}
+
+// Each row is visited exactly once during placement. Strip its low
+// rank bits in situ, leaving ordinary token IDs for the expert kernels.
+// Keep the exact CSR order even when ranks are permuted across groups.
+inline int32_t mmq_device_weight_csr(int32_t* routes, int32_t rows, std::vector<int32_t>& slot,
+                                     std::vector<int32_t>& fill, int32_t* table, int32_t* ordered) {
+    return mmq_compact_csr_impl(rows, slot, fill, table, [&](int r) { return routes[r] >> 3; },
+        [&](int r, int t, int p) {
+            ordered[p] = (r << 3) | (routes[r] & 7);
+            routes[r] = t;
+        });
 }
 
 // Layer-major prefill (`lm_experts`): orders `uniq` by readiness tier (Tier 0 VRAM resident, Tier 1 pinned host RAM,

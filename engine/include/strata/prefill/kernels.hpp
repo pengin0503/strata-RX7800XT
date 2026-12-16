@@ -79,6 +79,10 @@ void gdn_gates(const float* ab, const float* dt, const float* ssm_a, float* gate
 /// the L2 norm of the q and k heads of every token.  h: [T, C].
 void gdn_conv(float* history, const float* qkv, const float* conv_w, float* h, int64_t T, float eps, void* stream);
 #if defined(STRATA_USE_HIP) && defined(__linux__)
+// A positive result owns gates, history and all FP32 convolution outputs;
+// control or declined means no kernel was enqueued.
+GdnOnceRoute gdn_conv_fp32_bundle(const char* flag, float* history, const float* qkv, const float* conv_w,
+                                   float* h, int64_t T, float eps, GdnGateWork job, void* stream);
 /// HIP parity entry point: launch only the eligible gfx1101 register-L2 kernel and history update.
 /// A false result means no launch. Production additionally requires the explicit opt-in and CONVL2=1.
 bool gdn_conv_reg_l2(float* history, const float* qkv, const float* conv_w, float* h, int64_t T, float eps, void* stream);
@@ -150,6 +154,12 @@ void moe_combine(const float* D, const int32_t* slot, const float* w, const floa
 /// moe_combine with the expert rows as FP16 (2,560 halves a row, fused::dm_f16_used()); shared and bo 16-byte aligned.
 #if defined(STRATA_USE_HIP) && defined(__linux__)
 bool moe_metadata_gfx1101();
+/// Compact layer-major CSR: ordered[j] = 8 * local_row + router_rank.
+/// The FP32 weight table stays in device memory, indexed by token and rank.
+/// gfx1101 only; hidden 2048, K=8, Dm/acc 16-byte aligned.
+void moe_scatter_device_weights(const float* Dm, const int32_t* tok, const int32_t* off,
+                                const int32_t* ordered, const float* weights, int64_t n_u,
+                                float* acc, void* stream);
 // Return 1 after enqueue, 0 for an eligible stock control, -1 for other routes.
 int moe_route_wave8(const char* flag, const float* logits, int32_t* ids, float* weights,
                     int64_t T, int64_t experts, void* stream);

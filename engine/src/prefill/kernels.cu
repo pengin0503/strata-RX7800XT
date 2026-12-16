@@ -470,6 +470,24 @@ void gdn_gates(const float* ab, const float* dt, const float* ssm_a, float* gate
 }
 
 #if defined(__HIPCC__) && defined(__linux__)
+GdnOnceRoute gdn_conv_fp32_bundle(const char* flag, float* history, const float* qkv, const float* conv_w,
+                                   float* h, int64_t T, float eps, GdnGateWork job, void* stream) {
+    if (C != 8192 || !gdn_fp32_disjoint(T, history, qkv, conv_w, h, job))
+        return GdnOnceRoute::other;
+    const auto route = gdn_fp32_route(flag, moe_metadata_gfx1101(), pf_env_gdn_conv_serial(),
+                                      pf_env_gdn_convl2(), T, HK, HV);
+    if (route != GdnOnceRoute::once) return route;
+    const dim3 grid(C / S, (unsigned) ((T + CONV_TILE - 1) / CONV_TILE));
+    if (T % CONV_TILE)
+        gdn_conv_bundle_kernel<true, true, true, float><<<grid, S, 0, (GpuStream) stream>>>(
+            history, qkv, conv_w, h, T, eps, job);
+    else
+        gdn_conv_bundle_kernel<false, true, true, float><<<grid, S, 0, (GpuStream) stream>>>(
+            history, qkv, conv_w, h, T, eps, job);
+    check("gdn_conv_fp32_bundle");
+    return route;
+}
+
 static bool gdn_reg_eligible(int64_t T) {
     if (T < 4096) return false;
     static strata::core::PerDeviceFlag<> capable;
@@ -1163,6 +1181,15 @@ void moe_combine(const float* Dm, const int32_t* slot, const float* w, const flo
 }
 
 #if defined(__HIPCC__) && defined(__linux__)
+void moe_scatter_device_weights(const float* Dm, const int32_t* tok, const int32_t* off,
+                                const int32_t* ordered, const float* weights, int64_t n_u,
+                                float* acc, void* stream) {
+    if (n_u <= 0) return;
+    moe_scatter_device_weights_kernel<<<(unsigned) n_u, 256, 0, (GpuStream) stream>>>(
+        reinterpret_cast<const float4*>(Dm), tok, off, ordered, weights, reinterpret_cast<float4*>(acc));
+    check("moe_scatter_device_weights");
+}
+
 bool moe_metadata_gfx1101() {
     static strata::core::PerDeviceFlag<> able;
     int dev = 0;

@@ -7,6 +7,7 @@
 #include "strata/kernels/head_screen_math.hpp"
 #include <hip/hip_runtime.h>
 #include "../../src/kernels/cuda/head_screen_parity.hpp"
+#include <algorithm>
 #include <cstdio>
 #include <limits>
 #include <cstdlib>
@@ -379,6 +380,51 @@ static void context_tail(hipStream_t s, std::mt19937& rng) {
     }
 }
 
+// Two independent input rows (anchor and mask); rows 2..7 must be fully
+// reconstructed, including the raw residual needed by the first convolution.
+static void mask_reuse(hipStream_t s) {
+    constexpr int width = 2048, rows = 8, size = rows*width;
+    Buffer<float> h(size), ref(size), out(size), expected(size), d(size/32), rd(size/32), g(width);
+    Buffer<int8_t> q(size), rq(size);
+    std::vector<float> x(size), gamma(width);
+    std::mt19937 rng(227);
+    hipGraph_t graph;
+    hipGraphExec_t exec;
+    HIP(hipStreamBeginCapture(s, hipStreamCaptureModeGlobal));
+    k::df2_rms_quant(ref.ptr, g.ptr, expected.ptr, rows, width, 1e-6f, rq.ptr, rd.ptr, s);
+    k::df2_mask_rms_quant(h.ptr, g.ptr, out.ptr, 1e-6f, q.ptr, d.ptr, s);
+    HIP(hipStreamEndCapture(s, &graph));
+    HIP(hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+    for (int trial = 0; trial < 64; ++trial) {
+        for (float& v : gamma) v = static_cast<float>(int(rng()%1025)-512) / 512;
+        for (int i = 0; i < 2*width; ++i)
+            x[i] = trial ? static_cast<float>(int(rng()%1025)-512) / 512 : i & 1 ? -0.f : 0.f;
+        if (trial==1) x[width+477] = std::numeric_limits<float>::denorm_min();
+        if (trial==2) x[width+858] = std::numeric_limits<float>::infinity();
+        if (trial==3) x[width+1444] = std::numeric_limits<float>::quiet_NaN();
+        if (trial==4) std::copy_n(x.begin(), width, x.begin()+width);
+        for (int i = 2; i < rows; ++i) std::copy_n(x.begin()+width, width, x.begin()+i*width);
+        HIP(hipMemcpyAsync(g.ptr,gamma.data(),width*4,hipMemcpyHostToDevice,s));
+        HIP(hipMemcpyAsync(ref.ptr,x.data(),size*4,hipMemcpyHostToDevice,s));
+        HIP(hipMemsetAsync(h.ptr,0xa5,size*4,s));
+        HIP(hipMemcpyAsync(h.ptr,x.data(),2*width*4,hipMemcpyHostToDevice,s));
+        HIP(hipGraphLaunch(exec,s));
+        auto equal = [&](const void* a, const void* b, size_t bytes) {
+            std::vector<uint8_t> va(bytes), vb(bytes);
+            HIP(hipMemcpyAsync(va.data(),a,bytes,hipMemcpyDeviceToHost,s));
+            HIP(hipMemcpyAsync(vb.data(),b,bytes,hipMemcpyDeviceToHost,s));
+            HIP(hipStreamSynchronize(s));
+            CHECK(va == vb);
+        };
+        equal(h.ptr,ref.ptr,size*4);
+        equal(out.ptr,expected.ptr,size*4);
+        equal(q.ptr,rq.ptr,size);
+        equal(d.ptr,rd.ptr,size/8);
+    }
+    HIP(hipGraphExecDestroy(exec));
+    HIP(hipGraphDestroy(graph));
+}
+
 int main(int argc, char** argv) {
     int count = 0;
     if (hipGetDeviceCount(&count) != hipSuccess || !count) return 77;
@@ -390,6 +436,7 @@ int main(int argc, char** argv) {
     hipStream_t s;
     HIP(hipStreamCreateWithFlags(&s, hipStreamNonBlocking));
     std::mt19937 rng(7);
+    mask_reuse(s);
     selector(s, rng);
     topk_lane_winners(s, rng);
     causal_prefix(s, rng);

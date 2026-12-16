@@ -105,6 +105,24 @@ struct Df2HostLog {
     }
 };
 
+// With no log, only tiles intersecting the retained ring matter. Keep the
+// first partial tile intact; the optional tail plan can reduce it further.
+inline constexpr int64_t df2_first_context_batch(bool logging, int64_t n, int slots, int batch) {
+    return logging || n <= slots ? 0 : ((n - slots) / batch) * batch;
+}
+
+// Only a staging slot that is about to be reused needs its own fence:
+// the terminal stream synchronization already covers both final slots.
+inline constexpr bool df2_log_needs_fence(int64_t remaining, int batch) {
+    return remaining > 2LL*batch;
+}
+
+// Pre-warm common committed widths only. Wider context updates remain
+// legal: the regular per-width graph miss path captures them on demand.
+inline constexpr int df2_warm_graphs(bool compact, int drafts) {
+    return compact && drafts >= 1 && drafts < 7 ? drafts + 1 : 8;
+}
+
 // On HIP df2_gemm dispatches each consecutive 8-column tile independently.
 // Only complete tiles overwritten by later positions before the next draft
 // can be dropped. With logging, fc and hidden_norm still feed every log row.

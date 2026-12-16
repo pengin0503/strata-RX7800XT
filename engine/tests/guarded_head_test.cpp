@@ -49,27 +49,77 @@ static int check_q6_wide() {
             uint16_t d;
             std::memcpy(&d, b + 208, 2);
             CHECK((tile[26] >> 48) == d);
+            uint64_t rows[32]{};
+            int owners = 0;
+            for (int l = 0; l < 32; ++l) {
+                const int start = q::row_owner_offset(l);
+                if (start == -1) continue;
+                CHECK(start >= 0 && !(start & 1) && start + 8 <= 210);
+                std::memcpy(rows + l, b + start, 8);
+                ++owners;
+            }
+            CHECK(owners == 27 && (rows[q::row_d_owner] >> 48) == d);
             for (int l = 0; l < 32; ++l) {
                 const int h = l / 16, g = l / 4 % 4, off = l % 4 * 8;
                 const int sc = h * 8 + 2 * g + off / 16;
                 CHECK(!std::memcmp(tile + q::low_lane(l), b + h * 64 + (g % 2) * 32 + off, 8));
                 CHECK(!std::memcmp(tile + q::high_lane(l), b + 128 + h * 32 + off, 8));
                 CHECK(q::scale_byte(tile[q::scale_lane(l)], l) == int(int8_t(b[192 + sc])));
+                auto broadcast = [&](uint32_t pattern) {
+                    return rows[16 * h + ((pattern >> (4 * (l & 7))) & 15)];
+                };
+                CHECK(broadcast(q::row_ql) == tile[q::low_lane(l)]);
+                CHECK(broadcast(q::row_qh) == tile[q::high_lane(l)]);
+                CHECK(broadcast(q::row_scale) == tile[q::scale_lane(l)]);
             }
         }
     }
     return 0;
 }
 
+// Compare the production bias + raw code dot with an independent scalar
+// unpack. Exercise all signed activation bytes in each of the eight slots,
+// both nibbles and all four high-bit planes, including -128 activations.
+static int check_bias() {
+    auto dot = [](int w, int a, int acc) {
+        for (int i = 0; i < 4; ++i)
+            acc += int(int8_t(uint32_t(w) >> (8 * i))) * int(int8_t(uint32_t(a) >> (8 * i)));
+        return acc;
+    };
+    for (int seed = 0; seed < 256; ++seed) {
+        uint64_t x = 0;
+        for (int i = 0; i < 8; ++i)
+            x |= uint64_t(uint8_t(seed + i * 71)) << (8 * i);
+        const int bias = q::activation_bias(x, dot);
+        for (int ordinal = 0; ordinal < 64; ++ordinal) for (int g = 0; g < 4; ++g) {
+            uint64_t lo = 0, hi = 0;
+            int ref = 0;
+            for (int i = 0; i < 8; ++i) {
+                const int code = (ordinal + 17 * i) & 63;
+                const int ls = 8 * i + (g >= 2 ? 4 : 0), hs = 8 * i + 2 * g;
+                lo |= uint64_t(code & 15) << ls;
+                hi |= uint64_t(code >> 4) << hs;
+                ref += (code - 32) * int(int8_t(seed + i * 71));
+            }
+            // Poison unselected bits to catch a missing mask.
+            lo |= (g >= 2 ? 0x0f0f0f0f0f0f0f0full : 0xf0f0f0f0f0f0f0f0ull);
+            hi |= ~(0x0303030303030303ull << (2 * g));
+            CHECK(q::biased_dot(lo, hi, g >= 2 ? 4 : 0, 2 * g, x, bias, dot) == ref);
+        }
+    }
+    return 0;
+}
+
 static int check_partial_head(int mode) {
-    const auto plan = q::layout(mode == 2 ? "2" : mode == 1 ? "1" : nullptr);
+    const char flag[] = {char('0' + mode), 0};
+    const auto plan = q::layout(mode ? flag : nullptr);
     CHECK(plan.mode == mode);
-    CHECK(plan.rows_per_wave == (mode == 2 ? 160 : 32));
+    CHECK(plan.rows_per_wave == (mode >= 2 ? 160 : 32));
     CHECK(plan.parts_per_stripe * plan.rows_per_wave * g::stripes == q::vocab);
-    CHECK(plan.parts_per_stripe * sizeof(q::Pick) * g::stripes == (mode == 2 ? 12416u : 62080u));
+    CHECK(plan.parts_per_stripe * sizeof(q::Pick) * g::stripes == (mode >= 2 ? 12416u : 62080u));
     CHECK(plan.parts_per_stripe * g::stripes % 8 == 0);
     CHECK(!q::layout("").mode && !q::layout("0").mode && !q::layout("1x").mode &&
-          !q::layout("2x").mode && !q::layout("-1").mode && !q::layout("3").mode);
+          !q::layout("2x").mode && !q::layout("-1").mode && !q::layout("3x").mode && !q::layout("4x").mode && !q::layout("5").mode);
     constexpr int n = q::vocab;
     constexpr float neg = -std::numeric_limits<float>::infinity();
     CHECK(q::shape_ok(2048, 248320, 1));
@@ -197,7 +247,8 @@ static int check_screened_head() {
 int main() {
     CHECK(check_screened_head() == 0);
     CHECK(check_q6_wide() == 0);
-    for (int mode : {0, 1, 2}) CHECK(check_partial_head(mode) == 0);
+    CHECK(check_bias() == 0);
+    for (int mode : {0, 1, 2, 3, 4}) CHECK(check_partial_head(mode) == 0);
     for (int n : {-1, 0, 4095, 524289, std::numeric_limits<int>::max()}) CHECK(!g::plan(n).blocks());
     size_t ranges = 0;
     for (int n = 4096; n <= 524288; ++n) {

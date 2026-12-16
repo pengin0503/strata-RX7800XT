@@ -687,22 +687,23 @@ bool qsa_prompt_attn_matrix_cores_gfx12() {
 
 bool qsa_hip_wmma_active() { return qsa_prompt_attn_matrix_cores_requested(); }
 
-template <bool PAGE_WAVE>
+template <bool PAGE_WAVE, bool STAGE_ROWS = false>
 static bool qsa_prompt_attn_map_trial(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
                                     int64_t cap, const QsaShapes& s, float* attn, int64_t rows, int64_t pos0,
                                     QsaIdentityPages proof, void* stream, int mode,
-                                    const float* qf, uint16_t* o16, int64_t ld16, int64_t policy_rows = 0) {
+                                    const float* qf, uint16_t* o16, int64_t ld16, int64_t policy_rows = 0, bool* used_fast = nullptr) {
 #if defined(__HIPCC__) && defined(__linux__) && !defined(STRATA_HIP_GFX906)
-    const int64_t logical_rows = PAGE_WAVE && policy_rows > 0 ? policy_rows : rows;
+    const int64_t logical_rows = (PAGE_WAVE || STAGE_ROWS) && policy_rows > 0 ? policy_rows : rows;
     if (G != 8 || rows <= 0 || rows > 65535 || logical_rows < 256 || logical_rows < rows ||
-        logical_rows > 65535 || cap != 2051 || mode < 0 || mode > 1 || pos0 < 0 ||
+        logical_rows > 65535 || cap != 2051 || mode < 0 || mode > (STAGE_ROWS ? 2 : 1) || pos0 < 0 ||
         pos0 > INT64_MAX - rows || !pools.page_table || s.page_size != 4 || s.n_head_kv != 2 ||
-        (PAGE_WAVE ? (s.idx_block != 4 || s.idx_top_k != 2048 || pa_stat_env())
-                   : !proof.covers(pools.page_table, s.page_size, s.n_head_kv, pos0, pos0 + rows)) ||
+        ((STAGE_ROWS || PAGE_WAVE) && pa_stat_env()) ||
+        (PAGE_WAVE && (s.idx_block != 4 || s.idx_top_k != 2048)) ||
+        (!STAGE_ROWS && !PAGE_WAVE && !proof.covers(pools.page_table, s.page_size, s.n_head_kv, pos0, pos0 + rows)) ||
         s.head_dim != HD || s.n_head != 16 || !q || !ids || !steps || !pools.k_q || !pools.v_q ||
         !pools.k_scale || !pools.v_scale || pools.k_q4 || pools.v_q4 ||
         (qf ? (!o16 || ld16 < s.n_head * HD || attn) : (!attn || o16)) ||
-        pa_fast_env() || rdna3_bf16_fa_on() || pa_trim_env() < 1 || !pa_rpf_env() ||
+        (!STAGE_ROWS && pa_fast_env()) || rdna3_bf16_fa_on() || pa_trim_env() < 1 || !pa_rpf_env() ||
         !hip_wmma_usable(logical_rows, cap)) return false;
     int dev = 0;
     if (hipGetDevice(&dev) != hipSuccess || dev < 0 || dev >= 64) { (void) hipGetLastError(); return false; }
@@ -719,10 +720,26 @@ static bool qsa_prompt_attn_map_trial(const float* q, const QsaAttnPools& pools,
     if (pools.fp8) return false;
 #endif
     auto st = static_cast<cudaStream_t>(stream);
+    if constexpr (STAGE_ROWS) {
+        if (used_fast) *used_fast = pa_fast_env() && logical_rows >= pa_switch_min_t_env();
+    }
     if (mode == 0) return launch_wmma(q, pools, ids, steps, cap, s, attn, rows, st, qf, o16, ld16, logical_rows);
     const float scale = 1.4426950408889634f / sqrtf((float) HD);
     const dim3 grid(unsigned(rows), 2);
-    if (qf)
+    if constexpr (STAGE_ROWS) {
+        const bool fast = pa_fast_env() && logical_rows >= pa_switch_min_t_env();
+        auto launch = [&]<bool SPLIT, bool GATE>() {
+            if (mode == 2) pa_launch_staged_rows<SPLIT, GATE, true>(grid, st, q, pools, ids, steps, scale, attn, int(cap), qf, o16, ld16);
+            else pa_launch_staged_rows<SPLIT, GATE, false>(grid, st, q, pools, ids, steps, scale, attn, int(cap), qf, o16, ld16);
+        };
+        if (qf) {
+            if (fast) launch.template operator()<false, true>();
+            else launch.template operator()<true, true>();
+        } else {
+            if (fast) launch.template operator()<false, false>();
+            else launch.template operator()<true, false>();
+        }
+    } else if (qf)
         pa_launch_exact_map<true, PAGE_WAVE>(grid, st, q, pools, ids, steps, scale, nullptr, int(cap), qf, o16, ld16, int(proof.pages));
     else
         pa_launch_exact_map<false, PAGE_WAVE>(grid, st, q, pools, ids, steps, scale, attn, int(cap), nullptr, nullptr, 0, int(proof.pages));
@@ -733,6 +750,7 @@ static bool qsa_prompt_attn_map_trial(const float* q, const QsaAttnPools& pools,
     }
     return true;
 #else
+    (void) used_fast;
     (void) q; (void) pools; (void) ids; (void) steps; (void) cap; (void) s; (void) attn; (void) rows;
     (void) pos0; (void) proof; (void) stream; (void) mode; (void) qf; (void) o16; (void) ld16; (void) policy_rows;
     return false;
@@ -750,6 +768,13 @@ bool qsa_prompt_attn_page_wave(const float* q, const QsaAttnPools& pools, const 
                                int64_t cap, const QsaShapes& s, float* attn, int64_t rows, void* stream, int mode,
                                const float* qf, uint16_t* o16, int64_t ld16, int64_t policy_rows) {
     return qsa_prompt_attn_map_trial<true>(q, pools, ids, steps, cap, s, attn, rows, 0, {}, stream, mode, qf, o16, ld16, policy_rows);
+}
+
+bool qsa_prompt_attn_staged_rows(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
+                                 int64_t cap, const QsaShapes& s, float* attn, int64_t rows, void* stream, int mode,
+                                 const float* qf, uint16_t* o16, int64_t ld16, int64_t policy_rows, bool* used_fast) {
+    return qsa_prompt_attn_map_trial<false, true>(q, pools, ids, steps, cap, s, attn, rows, 0, {}, stream, mode,
+                                                  qf, o16, ld16, policy_rows, used_fast);
 }
 
 bool qsa_prompt_attn_batch_gated(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,

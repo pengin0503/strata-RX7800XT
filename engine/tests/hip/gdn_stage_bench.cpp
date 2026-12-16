@@ -65,6 +65,8 @@ int main(int argc, char** argv) {
     cudaDeviceProp props{};
     ck(cudaGetDevice(&dev), "device"); ck(cudaGetDeviceProperties(&props, dev), "props");
 #if defined(__linux__)
+    const bool check_fp32_bundle = std::getenv("GDN_BENCH_FP32_BUNDLE_CHECK") != nullptr;
+    if (check_fp32_bundle && (HK != 16 || HV != 32 || C != 8192)) return 77;
     const char* bundle_gate = std::getenv("GDN_BENCH_BUNDLE_GATE_CHECK");
     const bool check_bundle_gate = bundle_gate != nullptr;
     const bool check_gram_gate = check_bundle_gate || std::getenv("GDN_BENCH_GRAM_GATE_CHECK") != nullptr;
@@ -79,8 +81,8 @@ int main(int argc, char** argv) {
     const bool check_conv = std::getenv("GDN_BENCH_CONV_NORM_CHECK") != nullptr;
     const bool check_rms = std::getenv("GDN_BENCH_RMS_CHECK") != nullptr;
     const bool check_decay = std::getenv("GDN_BENCH_DECAY_CHECK") != nullptr;
-    if (check_bundle && *std::min_element(lens.begin(), lens.end()) < 2048) return 2;
-    if ((std::getenv("GDN_BENCH_REG_CHECK") || std::getenv("GDN_BENCH_GRAM_CHECK") || check_decay || check_rms || check_conv || check_vhalf || check_direct_out || check_causal_p || check_bundle || check_factors) &&
+    if ((check_bundle || check_fp32_bundle) && *std::min_element(lens.begin(), lens.end()) < 2048) return 2;
+    if ((check_fp32_bundle || std::getenv("GDN_BENCH_REG_CHECK") || std::getenv("GDN_BENCH_GRAM_CHECK") || check_decay || check_rms || check_conv || check_vhalf || check_direct_out || check_causal_p || check_bundle || check_factors) &&
         (!strata::kernels::gfx_arch_is(props.gcnArchName, "gfx1101") || props.warpSize != 32)) return 77;
 #endif
     std::printf("device=%s CUs=%d\n", props.gcnArchName, props.multiProcessorCount);
@@ -102,7 +104,7 @@ int main(int argc, char** argv) {
     for (auto& x : gamma) x = 0.5f + r.u(r.g);
     for (auto& x : state0) x = 0.05f * r.n(r.g);
 #if defined(__linux__)
-    if (check_gram_gate) {
+    if (check_gram_gate || check_fp32_bundle) {
         for (int j = 0; j < 3; ++j) {
             dt[j] = 0.0f;
             const float z = j == 0 ? std::nextafter(20.0f, 0.0f) :
@@ -110,7 +112,7 @@ int main(int argc, char** argv) {
             for (int64_t t = 0; t < Tmax; ++t) ab[t * 2 * HV + j] = z;
         }
     }
-    if (check_bundle) {
+    if (check_bundle || check_fp32_bundle) {
         // Opposite contraction orders give 0 versus -2^-12 before
         // SiLU. Check both the last and penultimate cell of the strip.
         for (int j : {14, 15}) {
@@ -129,7 +131,11 @@ int main(int argc, char** argv) {
     uint16_t* dy16 = nullptr;
     const int64_t ld = ROW + 8;
     ck(cudaMalloc(&dgate, (Tmax+64) * HV * 4), "m"); ck(cudaMalloc(&dbeta, (Tmax+64) * HV * 4), "m");
-    ck(cudaMalloc(&dh, Tmax * C * 4), "m"); ck(cudaMalloc(&dhist, C * 3 * 4), "m");
+    size_t extra_h = 0;
+#if defined(__linux__)
+    if (check_fp32_bundle) extra_h = 64 * C;
+#endif
+    ck(cudaMalloc(&dh, (Tmax * C + extra_h) * 4), "m"); ck(cudaMalloc(&dhist, C * 3 * 4), "m");
     ck(cudaMalloc(&dstate, S * ROW * 4), "m"); ck(cudaMalloc(&dy, Tmax * ROW * 4), "m");
     ck(cudaMalloc(&dy16, (Tmax * ld + 8) * 2), "m");
     cudaEvent_t e0, e1, e2;
@@ -139,6 +145,41 @@ int main(int argc, char** argv) {
         ck(cudaMemcpy(dstate, state0.data(), state0.size() * 4, cudaMemcpyHostToDevice), "reset");
     };
 #if defined(__linux__)
+    if (check_fp32_bundle) {
+        using namespace strata::prefill;
+        if (unsetenv("STRATA_GDN_CONV_SERIAL") || setenv("STRATA_GDN_CONVL2", "0", 1)) return 2;
+        const GdnGateWork job{dab, ddt, dssm, dgate, dbeta};
+        for (int64_t T : lens) {
+            const size_t cells = size_t(T) * C, gw = size_t(T + 64) * HV;
+            const auto run = [&](const char* mode) {
+                reset();
+                ck(cudaMemset(dh, *mode == '0' ? 0x55 : 0xaa, cells*4), "poison H");
+                ck(cudaMemset(dh + cells, 0x5a, extra_h*4), "H guard");
+                ck(cudaMemset(dgate, 0x5a, gw*4), "gate guard");
+                ck(cudaMemset(dbeta, 0x5a, gw*4), "beta guard");
+                const auto path = gdn_conv_fp32_bundle(mode, dhist, dqkv, dcw, dh, T, 1e-6f, job, nullptr);
+                if (path == GdnOnceRoute::control) {
+                    gdn_gates(dab, ddt, dssm, dgate, dbeta, T, nullptr);
+                    gdn_conv(dhist, dqkv, dcw, dh, T, 1e-6f, nullptr);
+                }
+                return path;
+            };
+            if (run("0") != GdnOnceRoute::control) return 2;
+            const auto ref = down(dh, cells + extra_h), history = down(dhist, C*3);
+            const auto gate = down(dgate, gw), beta = down(dbeta, gw);
+            if (run("1") != GdnOnceRoute::once) return 2;
+            const auto same = [](const auto& a, const auto& b) {
+                return !std::memcmp(a.data(), b.data(), a.size() * sizeof(float));
+            };
+            if (!same(ref, down(dh, cells + extra_h)) || !same(history, down(dhist, C*3)) ||
+                !same(gate, down(dgate, gw)) || !same(beta, down(dbeta, gw))) {
+                std::fprintf(stderr, "FP32 bundle mismatch T=%lld\n", (long long)T);
+                return 1;
+            }
+            std::printf("PASS GDN FP32 bundle T=%lld C=%d HV=%d\n", (long long)T, C, HV);
+        }
+        return 0;
+    }
     if (std::getenv("GDN_BENCH_GRAM_CHECK") || check_decay || check_rms || check_conv || check_vhalf || check_direct_out || check_causal_p || check_bundle || check_factors) {
         const char* trial = check_compact ? "compact scan" : check_bundle_gate ? "conv bundle+Gram gate" : check_gram_gate ? "Gram gate" : check_factors ? "factors" : check_bundle_norm ? "conv bundle+norm" : check_bundle ? "conv bundle" : check_causal_p ? "causal P" : check_direct_out ? "direct out" : check_vhalf ? "V half" : check_conv ? "conv norm" : check_rms ? "RMS" : check_decay ? "decay" : "Gram";
         using namespace strata::prefill;
@@ -282,7 +323,7 @@ int main(int argc, char** argv) {
             reset();
             ck(cudaMemset(dh, 0x55, cells * 4), "poison A");
             strata::prefill::gdn_conv(dhist, dqkv, dcw, dh, T, 1e-6f, nullptr);
-            const auto ref = down(dh, cells), history = down(dhist, C * 3);
+            const auto ref = down(dh, cells + extra_h), history = down(dhist, C * 3);
             reset();
             ck(cudaMemset(dh, 0xaa, cells * 4), "poison B");
             if (!strata::prefill::gdn_conv_reg_l2(dhist, dqkv, dcw, dh, T, 1e-6f, nullptr)) {

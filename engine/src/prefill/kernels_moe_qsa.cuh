@@ -276,6 +276,43 @@ __global__ void __launch_bounds__(256, 4) moe_scatter_add_kernel(const float* __
     acc[(int64_t) u_tok[u] * N + d] += s;
 }
 
+#if defined(__HIPCC__) && defined(__linux__)
+// Reimplement the inverse gather and per-token LDS route cache approach
+// from Radiance libr3d/r3d_moe_gather.hip for the *partial* groups in
+// Strata's layer-major walk. Only the rank indexes the original weights;
+// accumulation follows the group's CSR order, not sorted rank order.
+// Dm and acc are FP32; neither BF16 narrowing nor global atomics here.
+__global__ void __launch_bounds__(256, 4) moe_scatter_device_weights_kernel(
+    const float4* __restrict__ dm, const int32_t* __restrict__ tok, const int32_t* __restrict__ off,
+    const int32_t* __restrict__ ordered, const float* __restrict__ weights, float4* __restrict__ acc) {
+    constexpr int n4 = 2048 / 4;
+    const int u = blockIdx.x, tid = threadIdx.x;
+    const int t = tok[u], start = off[u], count = off[u + 1] - start;
+    __shared__ __align__(16) int row[8];
+    __shared__ __align__(16) float weight[8];
+    if (tid < count) {  // at most eight routes for this token across all groups
+        const int code = ordered[start + tid];
+        row[tid] = code >> 3;
+        weight[tid] = weights[t * 8 + (code & 7)];
+    }
+    STRATA_HIP_LDS_BARRIER();
+    float4 lo{}, hi{};
+    const int64_t out = int64_t(t) * n4 + tid;
+    const float4 a = acc[out], b = acc[out + 256];
+    for (int j = 0; j < count; ++j) {
+        const int64_t src = int64_t(row[j]) * n4 + tid;
+        const float w = weight[j];
+        const float4 x = dm[src], y = dm[src + 256];
+        lo.x = fmaf(w, x.x, lo.x); lo.y = fmaf(w, x.y, lo.y);
+        lo.z = fmaf(w, x.z, lo.z); lo.w = fmaf(w, x.w, lo.w);
+        hi.x = fmaf(w, y.x, hi.x); hi.y = fmaf(w, y.y, hi.y);
+        hi.z = fmaf(w, y.z, hi.z); hi.w = fmaf(w, y.w, hi.w);
+    }
+    acc[out]       = make_float4(a.x + lo.x, a.y + lo.y, a.z + lo.z, a.w + lo.w);
+    acc[out + 256] = make_float4(b.x + hi.x, b.y + hi.y, b.z + hi.z, b.w + hi.w);
+}
+#endif
+
 // ---------------------------------------------------------------- QSA helpers
 __global__ void __launch_bounds__(256, 4) rms_rows_kernel(float* __restrict__ x, const float* __restrict__ w, int64_t cols, int64_t ld, float eps) {
     __shared__ __align__(16) float sh[32];

@@ -8,6 +8,7 @@
 //      DFlash2 with --draft-conf > 0 or with the cost rule off) a copy of the old code returns the same window;
 //   3. the q rule.
 #include "strata/spec/window_rule.hpp"
+#include "strata/spec/mtp_lookup_handoff.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -43,6 +44,38 @@ int old_rule(const WindowRuleIn& in) {
 
 int main() {
     std::printf("window_rule_test\n");
+    {
+        // A shorter budget can change *which* source wins, not just k.
+        struct FakeSuffix {
+            int probes = 0, width = 0;
+            int propose(int k, int32_t* out) {
+                ++probes;
+                width = k;
+                if (k <= 1) return 0;
+                *out = k < 5 ? 11 : 77;
+                return k;
+            }
+            int last_match() const { return width <= 1 ? 0 : width < 5 ? 8 : 14; }
+            int last_source() const { return width < 5 ? 2 : 1; }
+        } suffix;
+        Df2LookupHandoff h;
+        int32_t buf[8]{};
+        check(!h.prepare(0, 6, suffix, buf) && suffix.probes == 0 && h.take(6).count < 0,
+              "disabled DFlash2 skip does not probe or replace ordinary lookup");
+        check(h.prepare(10, 6, suffix, buf) && suffix.probes == 1 && buf[0] == 77,
+              "long suffix defers the draft");
+        const auto p = h.take(6);
+        check(p.count == 6 && p.match == 14 && p.source == 1 && h.take(6).count < 0,
+              "same-width handoff is consumed exactly once");
+        check(!h.prepare(15, 6, suffix, buf) && h.take(6).count == 6,
+              "non-deferring hit is still reusable");
+        check(!h.prepare(10, 1, suffix, buf) && h.take(1).count == 0, "reuse a miss");
+        check(h.prepare(10, 6, suffix, buf) && h.take(3).count < 0 && h.take(6).count < 0,
+              "near context limit: discard old budget even if width changes back");
+        const auto shorter = Df2LookupHandoff::probe(3, suffix, buf);
+        check(shorter.count == 3 && shorter.match == 8 && shorter.source == 2 && buf[0] == 11,
+              "new budget reruns selection rather than clipping");
+    }
     const float p[8] = {0.9f, 0.8f, 0.3f, 0.9f, 0.9f, 0.9f, 0.9f, 0.9f};
     {   // 1. the table
         WindowRuleIn in;

@@ -2,6 +2,8 @@
 
 ## Session 5 Update (2026-12-16) — **`194.44 tok/s` Code / `168.65 tok/s` JA** (100% Bit-Exact, 3-Run Median) via Zero-Spill 2-Bit `head_screen`, Multi-WGP `router_plan`, `72`-Block `rdna_gr_bf16_fused` & DFlash2 Bring-Up
 
+**R32 external ports (not measured):** [Radiance, Plasm, llama.cpp and FlashInfer adaptations](research/SWIFT_EXTERNAL_PORTS_R32_2026_12_17.md#board-gate). Start with isolated GDN FP32 and MoE metadata controls and the DFlash2 mask reuse pair; none are a replacement for the Session 5 measured baseline.
+
 **Follow-up code (not measured):** [Session 5 optimization and verification notes](research/SWIFT_SESSION5_OPTIMIZATION_FOLLOWUP_2026_12_16.md). [R29 speculative-work budget and matched checks](research/SWIFT_SPEC_WINDOW_WORK_R29_2026_12_16.md). [DFlash2 cap 4/cap 6 matched comparison](research/SWIFT_DF2_PREFIX_AB_R30_2026_12_16.md) covers the new opt-in final-layer active-prefix path, not a measured speedup.
 
 - **Completed (all opt-in, Lean 4 22/22 theorems PASS, CI 8/8 PASS, `SWAP: 0 0`):**

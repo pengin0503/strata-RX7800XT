@@ -15,6 +15,7 @@
 #include "strata/platform/memory.hpp"
 #if defined(__linux__)
 #include "strata/platform/linux_mem_tune.hpp"
+#include <unistd.h>
 #endif
 
 #include <cerrno>
@@ -351,6 +352,26 @@ struct PleTable::Impl {
     static constexpr size_t kMaxPrefetch = 16;
     strata::ngram::PlePrefetchSlots<PLE_N_HEADS, kMaxPrefetch, PLE_ROW_BYTES_MAX,
                                     strata::ngram::PleReader::Ticket> prefetches;
+#if defined(__linux__)
+    size_t hint_page = 0;
+    bool hint_reported = false;
+    strata::ngram::PleHintReceipt<PLE_N_HEADS * kMaxPrefetch> hinted;
+    void hint_mmap(const uint32_t* ids, size_t count, bool remember) {
+        if (!data || !g_ple_prefetch || locked || faulted) { hinted.n = 0; return; }
+        if (!remember && hinted.consume(ids, count)) return;
+        const bool ok = strata::ngram::ple_page_hints(reinterpret_cast<uintptr_t>(data), rb, n_rows,
+            ids, count, hint_page, [this](uintptr_t p, size_t n) {
+                if (madvise(reinterpret_cast<void*>(p), n, MADV_WILLNEED)) return false;
+                if (!hint_reported) {
+                    hint_reported = true;
+                    std::fprintf(stderr, "strata ple: merged mmap hints active (page=%zu)\n", hint_page);
+                }
+                return true;
+            });
+        if (!ok) hinted.n = 0;
+        else if (remember) hinted.record(ids, count);
+    }
+#endif
     // Both whole verify groups and MTP's incremental prefetches may
     // reuse earlier rows. Keep every submitted ticket at its original
     // address; the inverse map points only to already-issued row storage.
@@ -512,7 +533,7 @@ struct PleTable::Impl {
         }
         bytes_read += ok_rows * (uint64_t) rb;
     }
-    void prefetch_mmap_rows16(const uint32_t* rows16) const {
+    void prefetch_mmap_rows16(const uint32_t* rows16, [[maybe_unused]] bool remember = false) {
         if (data == nullptr || !g_ple_prefetch || locked || faulted) return;
 #if defined(_WIN32)
         WIN32_MEMORY_RANGE_ENTRY ranges[PLE_N_HEADS];
@@ -525,6 +546,7 @@ struct PleTable::Impl {
         }
         if (n > 0) (void) PrefetchVirtualMemory(GetCurrentProcess(), n, ranges, 0);
 #elif defined(__linux__)
+        if (hint_page) { hint_mmap(rows16, PLE_N_HEADS, remember); return; }
         for (int h = 0; h < PLE_N_HEADS; ++h) {
             if (rows16[h] >= n_rows) continue;
             const uintptr_t r0 = (uintptr_t) (data + (size_t) rows16[h] * rb);
@@ -845,6 +867,13 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
                      strata::platform::linux_mem_tune::tune_decision_name(tune_res.plan.decision),
                      tune_res.note.c_str());
     }
+    if (io.mode == PleIo::Mmap && !impl_->locked && !impl_->faulted) {
+        const char* v = std::getenv("STRATA_PLE_MMAP_MERGE");
+        if (v && !std::strcmp(v, "1")) {
+            const long page = ::sysconf(_SC_PAGESIZE);
+            if (page > 0) impl_->hint_page = size_t(page);
+        }
+    }
 #endif
     impl_->mode = io.mode;
     return true;
@@ -865,13 +894,16 @@ void PleTable::prefetch_rows(const uint32_t* rows16) {
         }
         return;
     }
-    impl_->prefetch_mmap_rows16(rows16);
+    impl_->prefetch_mmap_rows16(rows16, true);
 }
 
 void PleTable::prefetch_batch(const uint32_t* rows, size_t n_tokens) {
     if (!rows || !n_tokens || n_tokens > std::numeric_limits<size_t>::max() / PLE_N_HEADS) return;
     {
         std::lock_guard<std::recursive_mutex> lk(impl_->mu);
+#if defined(__linux__)
+        if (impl_->hint_page) { impl_->hint_mmap(rows, n_tokens * PLE_N_HEADS, true); return; }
+#endif
         if (impl_->mode == PleIo::Direct && impl_->reader.is_open() &&
             impl_->prefetches.append(*impl_, rows, n_tokens, impl_->rb))
             return;
@@ -885,6 +917,10 @@ void PleTable::close() {
     impl_->drain_prefetches();
     impl_->reader.close();
     impl_->window.reset();
+#if defined(__linux__)
+    impl_->hint_page = impl_->hinted.n = 0;
+    impl_->hint_reported = false;
+#endif
     impl_->resident_decode = impl_->pending_borrowed = false;
     impl_->resident_rows = 0;
     impl_->pending_ready = false;
@@ -1273,6 +1309,9 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
     constexpr size_t kWin = 4096;   // rows a window
     auto hint = [&](size_t a, size_t b) {
         if (impl_->data == nullptr || !g_ple_prefetch || impl_->locked || impl_->faulted) return;
+#if defined(__linux__)
+        if (impl_->hint_page) { impl_->hint_mmap(rows + a, b - a, false); return; }
+#endif
 #if defined(_WIN32)
         WIN32_MEMORY_RANGE_ENTRY ranges[kWin];
         ULONG_PTR k = 0;

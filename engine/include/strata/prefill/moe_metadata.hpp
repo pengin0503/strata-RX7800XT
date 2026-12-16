@@ -82,6 +82,15 @@ void moe_expand_slot(uint32_t bits, int32_t word, int32_t* slot, int32_t* src) {
     }
 }
 
+// The host row permutation temporarily holds token*8+rank. A group
+// descriptor then holds group-local row*8+rank. Both must fit int32.
+// Compact CSR admission already enforces Linux gfx1101 and single GPU.
+inline bool moe_lm_weight_eligible(int64_t tokens, int64_t group_cap, int hidden, int topk,
+                                    int experts, int compact_mode, bool aligned) {
+    return compact_mode == 1 && aligned && hidden == 2048 && topk == 8 && experts == 256 &&
+           tokens > 0 && tokens <= INT32_MAX / 8 && group_cap > 0 && group_cap <= INT32_MAX / 8;
+}
+
 inline bool moe_combine_reuse_eligible(int64_t rows, int hidden, int topk,
                                       bool gfx1101, bool aligned, bool peer_sum, bool per_row_scale) {
     return gfx1101 && aligned && !peer_sum && !per_row_scale && hidden == 2048 && topk == 8 &&

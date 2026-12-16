@@ -2,6 +2,7 @@
 #include "strata/q4lite/q4_ple.hpp"
 
 #include <algorithm>
+#include <cstring>
 
 namespace strata::q4lite {
 
@@ -49,9 +50,12 @@ void PleHash::init(int ngram_size, int heads_per_ngram, int64_t vocab_base, int 
     vocab.clear();
     offset.clear();
     total_rows = 0;
+    // Adjacent heads need successive primes, not independent rescans of
+    // the entire prefix. Preserve the old non-positive ordinal behavior.
+    uint64_t sz = static_cast<uint64_t>(vocab_base) - 1;
     for (int h = 0; h < n_heads; ++h) {
-        const int global_head = ple_layer_index * n_heads + h;
-        const uint64_t sz = nth_prime_after(static_cast<uint64_t>(vocab_base) - 1, global_head + 1);
+        const int ordinal = ple_layer_index * n_heads + h + 1;
+        if (ordinal > 0) sz = nth_prime_after(sz, h ? 1 : ordinal);
         vocab.push_back(sz);
         offset.push_back(total_rows);
         total_rows += sz;
@@ -60,6 +64,52 @@ void PleHash::init(int ngram_size, int heads_per_ngram, int64_t vocab_base, int 
 
 void PleHash::rows(const int32_t* tok, int n, const int32_t* ctx, uint32_t* out) const {
     if (n <= 0 || ngram < 2 || ngram > 8) return;
+    // Q4-lite and MIX use this geometry on the token, spec and prompt
+    // paths. Preserve the snapshot path for overlapping inputs and output.
+    const auto src = reinterpret_cast<uintptr_t>(tok), dst = reinterpret_cast<uintptr_t>(out);
+    if (ngram == 3 && heads_per == 8 && n_heads == 16 &&
+        (src <= dst ? dst - src >= uint64_t(n) * sizeof(*tok)
+                    : src - dst >= uint64_t(n) * 16 * sizeof(*out))) {
+#if defined(__SIZEOF_INT128__)
+        // Same exact reciprocal as the native PLE path. MIX may replace
+        // these vectors directly without init(), so compare all 16 values.
+        static thread_local uint64_t keys[16] = {}, inv[16] = {};
+        if (std::memcmp(keys, vocab.data(), sizeof(keys)) != 0) {
+            for (int h = 0; h < 16; ++h) {
+                keys[h] = vocab[h];
+                inv[h] = keys[h] ? UINT64_MAX / keys[h] : 0;
+            }
+        }
+#endif
+        int32_t older = ctx[0], recent = ctx[1];
+        for (int i = 0; i < n; ++i) {
+            const int32_t token = tok[i];
+            // Only EOS cuts history in this format. Negative tokens are
+            // hashed as-is; do not apply the native path's sentinel rule.
+            const uint64_t bi = uint64_t(token) * mult[0] ^ uint64_t(recent) * mult[1];
+            const uint64_t tri = bi ^ uint64_t(recent == eos ? eos : older) * mult[2];
+            auto group = [&](int base, uint64_t mixed) {
+                for (int h = base; h < base + 8; ++h) {
+                    const uint64_t d = vocab[h];
+#if defined(__SIZEOF_INT128__)
+                    const uint64_t q = uint64_t((__uint128_t(mixed) * inv[h]) >> 64);
+                    uint64_t r = mixed - q * d;
+                    if (r >= d) r -= d;
+                    if (!d) r = 0;
+#else
+                    const uint64_t r = d ? mixed % d : 0;
+#endif
+                    out[h] = uint32_t(r + offset[h]);
+                }
+            };
+            group(0, bi);
+            group(8, tri);
+            out += 16;
+            older = recent;
+            recent = token;
+        }
+        return;
+    }
     const int c = ngram - 1;
     const size_t total = static_cast<size_t>(c) + static_cast<size_t>(n);
     int32_t stack_hist[64];

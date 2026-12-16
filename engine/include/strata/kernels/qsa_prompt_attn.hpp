@@ -57,6 +57,15 @@ bool qsa_prompt_attn_page_wave(const float* q, const QsaAttnPools& pools, const 
                                const float* qf = nullptr, uint16_t* o16 = nullptr, int64_t ld16 = 0,
                                int64_t policy_rows = 0);
 
+/// Paired Q4-Lite WMMA trial on materialized IDs (arbitrary order).
+/// Mode 0 uses ordinary WMMA; 1 broadcasts one LDS row map per CTA.
+/// Mode 2 also uses the V tile to retain the raw query during Q-max.
+/// The fast/split policy, NT selection and optional gate are unchanged.
+bool qsa_prompt_attn_staged_rows(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
+                                 int64_t cap, const QsaShapes& s, float* attn, int64_t rows, void* stream, int mode,
+                                 const float* qf = nullptr, uint16_t* o16 = nullptr, int64_t ld16 = 0,
+                                 int64_t policy_rows = 0, bool* used_fast = nullptr);
+
 /// HIP only (false in every other build): the prompt attention runs on the RDNA4 matrix cores on the current device -
 /// the default on gfx12 (STRATA_HIP_WMMA=0 turns it off), STRATA_HIP_WMMA=1 on gfx11 as well.  The prompt path sizes its
 /// expert ring for it (prefill.cpp).

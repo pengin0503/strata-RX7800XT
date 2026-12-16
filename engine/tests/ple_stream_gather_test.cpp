@@ -51,7 +51,57 @@ static void parallel_decode() {
         for(size_t i=0;i<n;++i){assert(seen[i].load()==1);assert(out[i]==uint32_t(i*17));}
     }
 }
+static void mmap_hint_windows() {
+    for (size_t page : {4096u, 16384u, 65536u}) for (size_t rb : {72u, 90u, 136u, 170u, 320u}) {
+        for (size_t length : {1u, 16u, 255u, 4096u, 4097u, 8192u}) {
+            std::vector<uint32_t> rows(length);
+            constexpr uint32_t limit = 22000;
+            const uintptr_t base = page*16 + page-35; // row zero straddles two pages
+            std::vector<bool> want(2000), have(2000);
+            size_t valid = 0, calls = 0;
+            for (size_t i=0; i<length; ++i) {
+                const uint32_t id = i%19 == 1 ? limit : (i%23 == 0 ? 0 : uint32_t((i*2731u)%limit));
+                rows[i] = id;
+                if (id >= limit) continue;
+                ++valid;
+                const auto start = base + id*rb;
+                for (size_t j=start/page; j<=(start+rb-1)/page; ++j) want.at(j)=true;
+            }
+            const auto before = rows;
+            const auto ok = strata::ngram::ple_page_hints(base, rb, limit, rows.data(), rows.size(), page,
+                [&](uintptr_t p, size_t n) {
+                    assert(p%page == 0 && n && p+n <= base+limit*rb);
+                    for (size_t j=p/page; j<=(p+n-1)/page; ++j) have.at(j)=true;
+                    ++calls;
+                    return true;
+                });
+            assert(ok && want == have && rows == before && calls <= valid);
+        }
+    }
+    std::vector<uint32_t> repeats(4096, 0);
+    size_t runs=0;
+    assert(strata::ngram::ple_page_hints(4096, 136, 5, repeats.data(), repeats.size(), 4096,
+           [&](uintptr_t, size_t){++runs; return true;}) && runs==1);
+    repeats[0]=1;
+    assert(!strata::ngram::ple_page_hints(4096, 136, 5, repeats.data(), 16, 4096,
+            [](uintptr_t, size_t){return false;}));
+    strata::ngram::PleHintReceipt<64> ticket;
+    ticket.record(repeats.data(),16);
+    ticket.record(repeats.data()+16,32);
+    assert(ticket.consume(repeats.data(),48));
+    assert(!ticket.consume(repeats.data(),48));
+    ticket.record(repeats.data(),48);
+    ++repeats[25];
+    assert(!ticket.consume(repeats.data(),48));
+    ticket.record(repeats.data(),48);
+    ticket.record(repeats.data(),32);
+    assert(!ticket.consume(repeats.data(),48));
+    ticket.record(repeats.data(),65);
+    assert(!ticket.consume(repeats.data(),65));
+}
+
 int main(){
+    mmap_hint_windows();
     parallel_decode();
     constexpr size_t chunk=16;
     for(size_t rb:{90u,136u,170u,320u}) for(size_t n:{1u,16u,17u,32u,33u,83u}) {

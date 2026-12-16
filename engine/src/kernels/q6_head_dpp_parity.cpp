@@ -43,7 +43,8 @@ static int reduce_parity() {
     unsetenv("STRATA_DISPATCH_REPORT");
     for (const char* key : {"STRATA_RDNA_Q6K", "STRATA_RDNA3_NT_MOE_LOAD", "STRATA_VERIFY_FUSED_GUARD"})
         check(setenv(key, "1", 1) == 0, "enable raw V1 control");
-    for (const char* key : {"STRATA_RDNA3_Q6K_HEAD_W32", "STRATA_RDNA3_Q6K_HEAD_DPP", "STRATA_RDNA_Q6K_V2", "STRATA_Q6_PACKED"})
+    for (const char* key : {"STRATA_RDNA3_Q6K_HEAD_W32", "STRATA_RDNA3_Q6K_HEAD_DPP", "STRATA_RDNA_Q6K_V2",
+                            "STRATA_Q6_PACKED", "STRATA_RDNA3_Q6K_HEAD_WIDE"})
         check(setenv(key, "0", 1) == 0, "disable alternate control");
     check(setenv("STRATA_DENSE_I8_TC_MIN_T", "9", 1) == 0, "pin tensor-core threshold");
     std::mt19937 rng(0x4811101);
@@ -79,7 +80,7 @@ static int reduce_parity() {
     ck(hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
     char key[128];
     std::snprintf(key, sizeof(key), "\"cat\": 4, \"var\": %d, \"type\": 14, \"ncols\": 1",
-                  layout.mode == 2 ? 59 : layout.mode == 1 ? 58 : 55);
+                  layout.mode ? 57 + layout.mode : 55);
     check(strata::dispatch::Stats::get().json().find(key) != std::string::npos, "reducer layout missing");
     std::vector<float> ref(n), partial(n);
     std::vector<int32_t> picks(ids.n);

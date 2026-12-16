@@ -235,6 +235,39 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
     // Loader fix (0.1.15+loaderfix.2): the two reads below are the whole "drafter files" cost; reporting
     // them apart from the rest of the stage is what makes the next regression visible.
     const auto t_files = std::chrono::steady_clock::now();
+    // The existing expert upload owns two 16 MiB slots. An opt-in dense
+    // upload can borrow them first, with the same peak pinned allocation.
+    struct PinnedStage {
+        uint8_t* ptr = nullptr;
+        cudaEvent_t ev[2] = {};
+        void release() {
+            for (auto& e : ev) if (e) { (void)cudaEventDestroy(e); e = nullptr; }
+            if (ptr) { (void)cudaFreeHost(ptr); ptr = nullptr; }
+        }
+        ~PinnedStage() { release(); }
+        bool init() {
+            if (ptr) return true;
+            if (cudaHostAlloc((void**)&ptr, 2 * mtp_dense_io::kWindowBytes, cudaHostAllocDefault) == cudaSuccess &&
+                cudaEventCreateWithFlags(&ev[0], cudaEventDisableTiming) == cudaSuccess &&
+                cudaEventCreateWithFlags(&ev[1], cudaEventDisableTiming) == cudaSuccess) return true;
+            (void)cudaGetLastError();
+            release();
+            return false;
+        }
+        bool upload(FILE* f, size_t bytes, uint8_t* base, cudaStream_t stream, std::string& err,
+                    const char* label, const mtp_dense_io::DenseRanges* ranges = nullptr) {
+            auto wait = [&](int slot) { return cudaEventSynchronize(ev[slot]) == cudaSuccess; };
+            auto push = [&](int slot, uint8_t* src, size_t off, size_t n, bool record) {
+                return cudaMemcpyAsync(base + off, src, n, cudaMemcpyHostToDevice, stream) == cudaSuccess &&
+                       (!record || cudaEventRecord(ev[slot], stream) == cudaSuccess);
+            };
+            auto drain = [&] { return cudaStreamSynchronize(stream) == cudaSuccess; };
+            if (mtp_dense_io::upload_pair(f, bytes, ptr, mtp_dense_io::kWindowBytes,
+                                          wait, push, drain, err, label, ranges)) return true;
+            (void)cudaGetLastError();
+            return false;
+        }
+    } stage;
     // ---- the index and the dense weights
     if (shared == nullptr) {
         std::ifstream idx(rt_dir + "/dense.txt");
@@ -261,6 +294,20 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
         if (idx.bad() || !idx.eof()) { err = "mtp: reading dense.txt failed"; return false; }
         if (!mtp_dense_io::validate(tensors, dense_bytes, err) ||
             !resolve_mtp_dense(tensors, shape, dense_plan_, err)) return false;
+        const uint64_t file_bytes = dense_bytes;
+        mtp_dense_io::DenseRanges ranges;
+        const mtp_dense_io::DenseRanges* live = nullptr;
+        bool pipeline = false;
+#if defined(__linux__) && defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+        pipeline = !q4_ && env_flag_1("STRATA_MTP_DENSE_PIPELINE");
+        if (env_flag_1("STRATA_MTP_DENSE_LIVE")) {
+            if (!ranges.compact(dense_plan_, file_bytes)) {
+                err = "mtp: invalid live dense ranges"; return false;
+            }
+            live = &ranges;
+            dense_bytes = ranges.bytes;
+        }
+#endif
         dense_bytes_ = dense_bytes;
         const cudaError_t alloc = cudaMalloc((void**) &dense_, (size_t) dense_bytes);
         if (alloc != cudaSuccess) {
@@ -271,27 +318,44 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
                   (info == cudaSuccess ? std::to_string(free_bytes >> 20) + " MiB" : "unknown");
             return false;
         }
-        // The bounded uploader is an opt-in until its per-window synchronization
-        // is measured on hardware. Q4 projection requantization needs all source bytes.
         const bool bounded_dense = !q4_ && env_flag_1("STRATA_MTP_DENSE_STREAM");
-        // read_chunks fills the entire file image before any consumer sees
-        // it; avoid zero-initializing this possibly 100+ MiB host buffer.
-        std::unique_ptr<uint8_t[]> blob(bounded_dense ? nullptr : new uint8_t[(size_t) dense_bytes]);
+        const bool paired = pipeline && stage.init();
+        // The Q4 projection converter still consumes all nine live Q8
+        // matrices. Keep their full (possibly rebased) image in that case.
+        std::unique_ptr<uint8_t[]> blob(bounded_dense || pipeline ? nullptr : new uint8_t[(size_t) dense_bytes]);
 #if !defined(_WIN32)
-        strata::platform::advise_willneed(fileno(dense_file.f), 0,
-            bounded_dense ? std::min<uint64_t>(dense_bytes, mtp_dense_io::kWindowBytes) : dense_bytes);
+        uint64_t hint = bounded_dense || pipeline ? std::min<uint64_t>(dense_bytes, mtp_dense_io::kWindowBytes)
+                                                 : dense_bytes;
+        if (live) {
+            for (size_t i = 0; i < live->count && hint; ++i) {
+                const auto& s = live->spans[i];
+                const size_t n = std::min<uint64_t>(s.bytes, hint);
+                strata::platform::advise_willneed(fileno(dense_file.f), s.source, n);
+                hint -= n;
+            }
+        } else {
+            strata::platform::advise_willneed(fileno(dense_file.f), 0, hint);
+        }
 #endif
-        // Pay no extra pin budget. Keep the source alive through each
-        // synchronous completion on this drafter's own stream.
-        auto upload = [&](const void* src, size_t off, size_t n) {
-            const auto copied = cudaMemcpyAsync(dense_ + off, src, n, cudaMemcpyHostToDevice, cs_);
-            const auto completed = cudaStreamSynchronize(cs_);
-            if (copied == cudaSuccess && completed == cudaSuccess) return true;
-            (void) cudaGetLastError();
-            return false;
-        };
-        if (!mtp_dense_io::read_chunks(dense_file.f, (size_t) dense_bytes,
-                                       blob.get(), upload, err)) return false;
+        if (paired) {
+            if (!stage.upload(dense_file.f, (size_t)dense_bytes, dense_, cs_, err, "dense.bin", live))
+                return false;
+        } else {
+            // Synchronous completion before reusing or releasing pageable storage.
+            auto upload = [&](const void* src, size_t off, size_t n) {
+                const auto copied = cudaMemcpyAsync(dense_ + off, src, n, cudaMemcpyHostToDevice, cs_);
+                const auto completed = cudaStreamSynchronize(cs_);
+                if (copied == cudaSuccess && completed == cudaSuccess) return true;
+                (void) cudaGetLastError();
+                return false;
+            };
+            if (!mtp_dense_io::read_chunks(dense_file.f, (size_t) dense_bytes, blob.get(), upload, err,
+                                           mtp_dense_io::kWindowBytes, live)) return false;
+        }
+        if (pipeline || live)
+            std::fprintf(stderr, "strata mtp: dense upload paired=%d live=%d file=%llu resident=%llu spans=%zu\n",
+                         int(paired), int(live != nullptr), (unsigned long long)file_bytes,
+                         (unsigned long long)dense_bytes, live ? live->count : size_t{1});
         vram_ += dense_bytes;
         if (q4_ && !make_q4_dense(blob.get(), err)) return false;
     }
@@ -342,17 +406,19 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
                 return false;
             }
         }
+        if (g.n_expert <= 0 || !expert_blob_bytes_ || uint64_t(g.n_expert) > SIZE_MAX / expert_blob_bytes_) {
+            err = "mtp: invalid expert upload size"; return false;
+        }
         const uint64_t bytes = (uint64_t) g.n_expert * expert_blob_bytes_;
+        FileCloser closer{std::fopen((rt_dir + "/experts.bin").c_str(), "rb")};
+        FILE* f = closer.f;
         uint64_t actual_bytes = 0;
-        if (!file_size_bytes(rt_dir + "/experts.bin", actual_bytes)) { err = "mtp: cannot open experts.bin"; return false; }
+        if (!f || !opened_file_size(f, actual_bytes)) { err = "mtp: cannot open experts.bin"; return false; }
         if (actual_bytes != bytes) {
             err = "mtp: experts.bin size mismatch (got " + std::to_string(actual_bytes) + " B, expected " +
                   std::to_string(bytes) + " B" + (native_experts_ ? "" : "; missing experts.txt?") + ")";
             return false;
         }
-        FILE* f = std::fopen((rt_dir + "/experts.bin").c_str(), "rb");
-        if (f == nullptr) { err = "mtp: cannot open experts.bin"; return false; }
-        FileCloser closer{f};
         if (cudaMalloc((void**) &experts_, bytes) != cudaSuccess) { err = "mtp: the 512 experts do not fit in VRAM"; return false; }
 #if !defined(_WIN32)
 #if defined(POSIX_FADV_SEQUENTIAL)
@@ -360,66 +426,23 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
 #endif
         strata::platform::advise_willneed(fileno(f), 0, bytes);
 #endif
-        // Coalesced double-buffered pinned staging (2 x 16 MiB) overlaps NVMe fread with PCIe H2D DMA on cs_.
-        constexpr uint64_t kSlotBytes = 16u << 20;
-        struct PinnedStage {
-            uint8_t* ptr = nullptr;
-            cudaEvent_t ev[2] = {};
-            ~PinnedStage() {
-                for (cudaEvent_t e : ev) if (e != nullptr) (void) cudaEventDestroy(e);
-                if (ptr != nullptr) (void) cudaFreeHost(ptr);
-            }
-        } stage;
-        bool use_pinned = (cudaHostAlloc((void**) &stage.ptr, (size_t) (2 * kSlotBytes), cudaHostAllocDefault) == cudaSuccess &&
-                           cudaEventCreateWithFlags(&stage.ev[0], cudaEventDisableTiming) == cudaSuccess &&
-                           cudaEventCreateWithFlags(&stage.ev[1], cudaEventDisableTiming) == cudaSuccess);
-        if (!use_pinned) {
-            (void) cudaGetLastError();
-            std::vector<uint8_t> chunk(32u << 20);
-            for (uint64_t off = 0; off < bytes;) {
-                const uint64_t n = std::min<uint64_t>(chunk.size(), bytes - off);
-                if (std::fread(chunk.data(), 1, (size_t) n, f) != (size_t) n) { err = "mtp: experts.bin is truncated"; return false; }
-                if (cudaMemcpyAsync(experts_ + off, chunk.data(), (size_t) n, cudaMemcpyHostToDevice, cs_) != cudaSuccess ||
-                    cudaStreamSynchronize(cs_) != cudaSuccess) {
-                    (void) cudaGetLastError();
-                    err = "mtp: experts.bin upload failed";
-                    return false;
-                }
-                off += n;
-            }
+        if (stage.init()) {
+            if (!stage.upload(f, (size_t)bytes, experts_, cs_, err, "experts.bin")) return false;
+            stage.release();  // free the pin budget before the draft KV window
         } else {
-            bool busy[2] = {false, false};
-            int slot = 0;
-            for (uint64_t off = 0; off < bytes;) {
-                const uint64_t n = std::min<uint64_t>(kSlotBytes, bytes - off);
-                if (busy[slot] && cudaEventSynchronize(stage.ev[slot]) != cudaSuccess) {
-                    (void) cudaStreamSynchronize(cs_);
+            const size_t cap = std::min<size_t>(bytes, 2 * mtp_dense_io::kWindowBytes);
+            std::unique_ptr<uint8_t[]> chunk(new uint8_t[cap]);
+            mtp_dense_io::Reader reader(f, nullptr);
+            for (size_t off = 0; off < bytes;) {
+                const size_t n = std::min(cap, size_t(bytes - off));
+                if (!reader.read(chunk.get(), n)) { err = "mtp: experts.bin is truncated"; return false; }
+                const auto copied = cudaMemcpyAsync(experts_ + off, chunk.get(), n, cudaMemcpyHostToDevice, cs_);
+                if (cudaStreamSynchronize(cs_) != cudaSuccess || copied != cudaSuccess) {
                     (void) cudaGetLastError();
-                    err = "mtp: experts.bin upload sync failed";
-                    return false;
-                }
-                busy[slot] = false;
-                uint8_t* buf = stage.ptr + (size_t) slot * kSlotBytes;
-                if (std::fread(buf, 1, (size_t) n, f) != (size_t) n) {
-                    (void) cudaStreamSynchronize(cs_);
-                    err = "mtp: experts.bin is truncated";
-                    return false;
-                }
-                if (cudaMemcpyAsync(experts_ + off, buf, (size_t) n, cudaMemcpyHostToDevice, cs_) != cudaSuccess ||
-                    cudaEventRecord(stage.ev[slot], cs_) != cudaSuccess) {
-                    (void) cudaGetLastError();
-                    (void) cudaStreamSynchronize(cs_);
                     err = "mtp: experts.bin upload failed";
                     return false;
                 }
-                busy[slot] = true;
-                slot ^= 1;
                 off += n;
-            }
-            if (cudaStreamSynchronize(cs_) != cudaSuccess) {
-                (void) cudaGetLastError();
-                err = "mtp: experts.bin upload sync failed";
-                return false;
             }
         }
         vram_ += bytes;

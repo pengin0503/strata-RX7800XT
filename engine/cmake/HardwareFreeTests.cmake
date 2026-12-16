@@ -77,6 +77,7 @@ if(STRATA_BUILD_HARDWARE_FREE_TESTS)
     conversation_token_match_test
     ple_stream_gather_test
     ple_job_order_test
+    q4_ple_hash_test
     ple_retired_pages_test
     ple_keepalive_test
     hipblaslt_workspace_test
@@ -204,6 +205,8 @@ if(STRATA_BUILD_HARDWARE_FREE_TESTS)
       elseif(_strata_hf_test STREQUAL "flag_order_host_test")
         target_include_directories(flag_order_host_test BEFORE PRIVATE
           "${_strata_hf_repo_root}/engine/tests/flag_order_mock")
+      elseif(_strata_hf_test STREQUAL "q4_ple_hash_test")
+        target_sources(q4_ple_hash_test PRIVATE "${_strata_hf_repo_root}/engine/src/q4lite/q4_ple.cpp")
       elseif(_strata_hf_test STREQUAL "layer_lookup_test")
         target_sources(layer_lookup_test PRIVATE "${_strata_hf_repo_root}/engine/src/core/layout.cpp")
       endif()

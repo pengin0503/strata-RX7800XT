@@ -20,22 +20,57 @@ STRATA_Q6_REDUCE_HD constexpr int first(int stripe, int block) {
     return (stripe * parts + block) * rows;
 }
 
-// Only the number of consecutive complete rows assigned to one wave
-// changes. A job never crosses a guard stripe: 15520 = 485*32 = 97*160.
+// No job crosses a guard stripe: 15520 = 485*32 = 97*160. Layout 3
+// keeps layout 2 geometry but moves the Q6 bias into the activation tile.
+// Layout 4 additionally assigns each half-block to one 16-lane row.
 struct Layout {
     int mode, rows_per_wave, parts_per_stripe;
     STRATA_Q6_REDUCE_HD constexpr int start(int stripe, int part) const {
         return (stripe * parts_per_stripe + part) * rows_per_wave;
     }
 };
+inline constexpr int num_layouts = 5;
+constexpr Layout for_mode(int mode) {
+    if (mode >= 2 && mode < num_layouts) return {mode, 5 * rows, parts / 5};
+    return {mode == 1 ? 1 : 0, rows, parts};
+}
 constexpr Layout layout(const char* flag) {
-    if (flag && *flag && !flag[1]) {
-        if (*flag == '2') return {2, 5 * rows, parts / 5};
-        if (*flag == '1') return {1, rows, parts};
-    }
-    return {0, rows, parts};
+    return for_mode(flag && *flag && !flag[1] ? *flag - '0' : 0);
 }
 static_assert(parts % 5 == 0);
+
+// Adapt the signed DP4A correction from ggml-org/llama.cpp at
+// 15f00d21603db490f0a563b12e85080ae44a91d6, ggml/src/ggml-cuda/vecdotq.cuh
+// (vec_dot_q6_K_q8_1_impl_mmvq; MIT, see engine/third_party/ggml/LICENSE).
+// One pair of corrections per activation octet, not per weight row.
+// Dot accepts signed bytes, so raw codes 0..63 work unchanged. Even the
+// loose bound 8 * (63 + 32) * 128 fits int32, before the first FP op.
+template<class Dot>
+STRATA_Q6_REDUCE_HD inline int activation_bias(uint64_t x, Dot dot) {
+    constexpr int minus32 = int(0xe0e0e0e0u);
+    return dot(minus32, int(x >> 32), dot(minus32, int(uint32_t(x)), 0));
+}
+template<class Dot>
+STRATA_Q6_REDUCE_HD inline int biased_dot(uint64_t lo, uint64_t hi, int ns, int hs, uint64_t x, int bias, Dot dot) {
+    const auto codes = [=](uint32_t l, uint32_t h) {
+        return int(((l >> ns) & 0x0f0f0f0fu) | (((h >> hs) & 0x03030303u) << 4));
+    };
+    const int first = dot(codes(uint32_t(lo), uint32_t(hi)), int(uint32_t(x)), bias);
+    return dot(codes(uint32_t(lo >> 32), uint32_t(hi >> 32)), int(x >> 32), first);
+}
+
+// Two 16-lane rows can exchange QL, QH and signed scales locally.
+// In each, 0..7 carry QL, 8..11 QH, 12 scales. Lane 13 in the first
+// row owns the halfword scale d at the tail of the same 210-byte block.
+inline constexpr int row_d_owner = 13;
+inline constexpr uint32_t row_ql = 0x76543210u, row_qh = 0xba98ba98u, row_scale = 0xccccccccu;
+STRATA_Q6_REDUCE_HD constexpr int row_owner_offset(int lane) {
+    const int h = lane >> 4, l = lane & 15;
+    if (l < 8) return 64 * h + 8 * l;
+    if (l < 12) return 128 + 32 * h + 8 * (l - 8);
+    if (l == 12) return 192 + 8 * h;
+    return lane == row_d_owner ? 202 : -1;
+}
 
 // A 27th halfword-aligned owner backs up six bytes to include the FP16
 // superblock scale without touching the next block, even for the last row.

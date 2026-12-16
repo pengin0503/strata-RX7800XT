@@ -35,7 +35,46 @@ void check_prefill_gram() {
             CHECK(actual == expect);
         }
     }
-    // Full and partial native H16 tiles. Visit in reverse to expose any dependency
+    // The FP32 path must not steal a serial, fused, non-Swift or
+    // short call. An ineligible control may not emit a positive receipt.
+    for (int bits = 0; bits < 32; ++bits) {
+        for (const char* opt : {"0", "1", "01", "1 ", ""}) {
+            const auto route = gdn_fp32_route(opt, bits&1, bits&2, bits&4 ? 1 : 0, 8192,
+                                               bits&8 ? 8 : 16, bits&16 ? 64 : 32);
+            CHECK(route == (bits != 1 ? GdnOnceRoute::other :
+                *opt == '0' && !opt[1] ? GdnOnceRoute::control :
+                *opt == '1' && !opt[1] ? GdnOnceRoute::once : GdnOnceRoute::other));
+        }
+    }
+    CHECK(gdn_fp32_route(nullptr, true, false, 0, 4096, 16, 32) == GdnOnceRoute::other);
+    CHECK(gdn_fp32_route("1", true, false, 0, 2047, 16, 32) == GdnOnceRoute::other);
+    // Synthetic addresses only; test exact-end adjacency, all 26 pairs
+    // involving writes, partial overlap and read-only sharing.
+    {
+        float* ptr[9];
+        const auto valid = [&] {
+            return gdn_fp32_disjoint(2048, ptr[0], ptr[4], ptr[5], ptr[1],
+                                     {ptr[6], ptr[7], ptr[8], ptr[2], ptr[3]});
+        };
+        for (int i = 0; i < 9; ++i) ptr[i] = reinterpret_cast<float*>(uintptr_t(i+1) << 27);
+        CHECK(valid());
+        for (int i = 0; i < 9; ++i) {
+            auto saved = ptr[i];
+            ptr[i] = nullptr;
+            CHECK(!valid());
+            ptr[i] = reinterpret_cast<float*>(UINTPTR_MAX - 3);
+            CHECK(!valid());
+            for (int j = 0; j < i && j < 4; ++j) {
+                ptr[i] = reinterpret_cast<float*>(reinterpret_cast<uintptr_t>(ptr[j]) + 4);
+                CHECK(!valid());
+            }
+            ptr[i] = saved;
+        }
+        ptr[8] = ptr[7];
+        ptr[2] = reinterpret_cast<float*>(reinterpret_cast<uintptr_t>(ptr[1]) + 2048*8192*4);
+        CHECK(valid());
+    }
+    // Full and partial native H16 and FP32 tiles. Visit in reverse to expose any dependency
     // on the last CTA publishing history after the first has consumed it.
     CHECK(gdn_bundle_route("1", true, false, false, 2048, 16, 32) == GdnOnceRoute::once);
     CHECK(gdn_bundle_route("0", true, false, false, 8192, 16, 32) == GdnOnceRoute::control);
@@ -43,6 +82,7 @@ void check_prefill_gram() {
     for (int t = 2048; t <= 2112; ++t) sizes.push_back(t);
     for (int T : sizes) {
         CHECK(gdn_bundle_route("1", true, false, false, T, 16, 32) == GdnOnceRoute::once);
+        CHECK(gdn_fp32_route("1", true, false, 0, T, 16, 32) == GdnOnceRoute::once);
         std::vector<int> gates(T * 32), history(8192);
         for (int tile = (T - 1) / 64; tile >= 0; --tile)
             for (int block = 0; block < 64; ++block) for (int lane = 0; lane < 128; ++lane) {

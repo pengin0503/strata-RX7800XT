@@ -13,6 +13,25 @@ STRATA_QSA_PAGE_INLINE int qsa_dense_page_count(int width, int n_kv) {
     return width > 0 && width == n_kv ? (width - 1) / 4 + 1 : 0;
 }
 
+// Map Q[8][256] to the physical V tile [4][8][64] before its first
+// use. Keep four-word groups intact, skewing consecutive heads by four
+// banks, so both WMMA half-waves can use the same raw bits.
+STRATA_QSA_PAGE_INLINE constexpr int qsa_staged_q_slot(int head, int dim) {
+    return dim ^ (head << 2);
+}
+
+// Q4-Lite prompt WMMA stages a full Wave32 of 64-bit row offsets once
+// for all four dimension groups. No ordering or density assumption: a
+// missing physical page, a negative ID and an inactive lane all mask out.
+template <class ReadId, class ReadPage>
+STRATA_QSA_PAGE_INLINE long long qsa_staged_row4(int rank, int width, int kvh, ReadId id, ReadPage page) {
+    if (rank >= width) return -1;
+    const int cell = id(rank);
+    if (cell < 0) return -1;
+    const int physical = page(cell >> 2);
+    return physical < 0 ? -1LL : 8LL * physical + kvh * 4 + (cell & 3);
+}
+
 // A selected page contributes the contiguous prefix [0,k). Its first
 // local lane owns the page-table load; clamp at a Wave32 boundary after
 // a partial selected page moved subsequent starts off the four-lane grid.

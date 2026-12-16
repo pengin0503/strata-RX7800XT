@@ -613,7 +613,7 @@ bool try_q6_head_reduce(const void* w, const void* xq, float* scratch, int n_in,
     const auto layout = q6_head_reduce::layout(std::getenv("STRATA_Q6_HEAD_REDUCE_LAYOUT"));
     if (!rdna_q6_head_reduce(w, xq, scratch, out, flags, stream, layout.mode)) return false;
     launch_check();
-    static std::atomic<bool> announced[3]{};
+    static std::atomic<bool> announced[q6_head_reduce::num_layouts]{};
     auto& seen = announced[layout.mode];
     if (!seen.load(std::memory_order_relaxed) && !seen.exchange(true, std::memory_order_relaxed)) {
         if (layout.mode)

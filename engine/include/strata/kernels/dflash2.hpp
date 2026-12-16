@@ -81,6 +81,12 @@ inline constexpr int df2_selector_offset(bool enabled, bool final_ready, int wid
 void df2_quant_rows(const float* x, int K, int ncols, void* xq, float* xd, void* stream);
 /// RMS norm (weights gamma) of `rows` rows of N, written to xn (optional) and quantized.
 void df2_rms_quant(const float* h, const float* gamma, float* xn, int rows, int N, float eps, void* xq, float* xd, void* stream);
+
+#if (defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)) && defined(__linux__)
+/// Native gfx1101 DFlash2 block only: h[0:2] = anchor,mask. Populate all
+/// eight 2048-wide h/xn/Q8 rows and their 64 scales/row in the RMS launch.
+void df2_mask_rms_quant(float* h, const float* gamma, float* xn, float eps, void* xq, float* xd, void* stream);
+#endif
 /// df2_conv without residual, then quantized.
 void df2_conv_quant(const float* x, const float* dyn, int dyn_stride, const float* base, int rows, int H, int group, void* xq, float* xd, void* stream);
 /// silu(gate) * up of `rows` rows of I, quantized.

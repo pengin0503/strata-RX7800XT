@@ -159,5 +159,89 @@ int main() {
     auto impossible = shape; impossible.heads = INT64_MAX;
     CHECK(!resolve_mtp_dense(swift, impossible, layout, err));
     CHECK(layout[MtpDenseId::Query].off == swift[2].off);  // failed plan cannot replace a valid one
+    // Offsets may be interleaved with historical auxiliary tensors. Compact
+    // in file order, preserving the low eight address bits of every slot.
+    MtpDensePlan sparse = layout;
+    std::array<size_t, kMtpDenseCount> original{};
+    size_t extent = 512;
+    for (size_t j = 0; j < kMtpDenseCount; ++j) {
+        const size_t i = kMtpDenseCount - 1 - j;
+        extent += j == 12 ? 1024 + 6 : 2;
+        original[i] = extent;
+        sparse.slots[i] = {extent, 8, 1, 4};
+        extent += 8;
+    }
+    DenseRanges ranges;
+    CHECK(ranges.compact(sparse, src.size()));
+    CHECK(ranges.count == 2 && ranges.bytes == extent - 1536);
+    std::vector<uint8_t> restored(ranges.bytes), held(ranges.bytes);
+    std::rewind(file.get());
+    CHECK(read_chunks(file.get(), ranges.bytes, held.data(),
+        [&](const void* p, size_t off, size_t n) {
+            if (off || n != ranges.bytes) return false;
+            std::copy_n((const uint8_t*)p, n, restored.begin());
+            return true;
+        }, err, 51, &ranges));
+    CHECK(held == restored);
+    for (size_t i = 0; i < kMtpDenseCount; ++i) {
+        CHECK(original[i] % 256 == sparse.slots[i].off % 256);
+        CHECK(std::equal(src.begin()+original[i], src.begin()+original[i]+8,
+                         restored.begin()+sparse.slots[i].off));
+    }
+    auto bad = sparse;
+    bad.slots[0].off = bad.slots[1].off;
+    DenseRanges rejected;
+    CHECK(!rejected.compact(bad, src.size()));
+    bad = sparse;
+    bad.slots[2].off = UINT64_MAX - 1;
+    CHECK(!rejected.compact(bad, src.size()));
+
+    // Delayed copies consume slot pointers only at wait/drain, exposing
+    // premature reuse; failures must drain even a partially queued copy.
+    for (int fault = 0; fault < 6; ++fault) {
+        constexpr size_t stride = 51;
+        std::array<uint8_t, stride * 2> stage{};
+        struct Pending { const uint8_t* p = nullptr; size_t off = 0, n = 0; };
+        std::array<Pending, 2> pending{};
+        std::vector<uint8_t> written(restored.size());
+        int waits = 0, submits = 0, drains = 0, records = 0;
+        auto finish = [&](int slot) {
+            auto& item = pending[slot];
+            if (item.p) std::copy_n(item.p, item.n, written.begin() + item.off);
+            item = {};
+        };
+        auto wait = [&](int slot) {
+            ++waits;
+            if (!pending[slot].p || fault == 1) return false;
+            finish(slot);
+            return true;
+        };
+        auto push = [&](int slot, uint8_t* p, size_t off, size_t n, bool record) {
+            if (pending[slot].p || p != stage.data() + slot * stride) return false;
+            ++submits;
+            records += record;
+            pending[slot] = {p, off, n};
+            return fault != 2 || submits != 2;
+        };
+        auto drain = [&]() {
+            ++drains;
+            finish(0); finish(1);
+            return fault != 3;
+        };
+        std::rewind(file.get());
+        if (fault == 4) CHECK(std::fseek(file.get(), long(src.size()-2*stride), SEEK_SET) == 0);
+        const size_t done = fault == 5 ? stride : ranges.bytes;
+        const bool ok = upload_pair(file.get(), done, stage.data(), stride, wait, push, drain,
+                                    err, "dense.bin", fault >= 4 ? nullptr : &ranges);
+        CHECK(ok == (fault == 0 || fault == 5));
+        CHECK(drains == 1 && !pending[0].p && !pending[1].p);
+        if (fault == 0) CHECK(written == restored && waits == submits-2 && records == waits);
+        if (fault == 4) CHECK(submits == 2 && err.find("truncated") != std::string::npos);
+        if (fault == 5) CHECK(submits == 1 && !records && !waits &&
+                              std::equal(src.begin(), src.begin()+stride, written.begin()));
+    }
+    DenseRanges swift_ranges;
+    CHECK(swift_ranges.compact(layout, at));
+    CHECK(swift_ranges.count == 1 && swift_ranges.bytes == at - swift.back().bytes);
     std::puts("mtp_dense_io_test: byte identical bounded and full upload; malformed layout rejected");
 }

@@ -410,8 +410,8 @@ class SwiftBench(SwiftFiles):
 
     def test_q6_layout_reduction_compares_only_matching_complete_reducers(self):
         prefix = "strata Q6 head reduce: gfx1101 2048x248320 T=1 rows="
-        markers = [prefix + "32", prefix + "32 layout=1", prefix + "160 layout=2"]
-        for mode, arm in enumerate(("q6-reduce-wide", "q6-reduce-compact"), start=1):
+        markers = [prefix + "32", prefix + "32 layout=1", prefix + "160 layout=2", prefix + "160 layout=3", prefix + "160 layout=4"]
+        for mode, arm in enumerate(("q6-reduce-wide", "q6-reduce-compact", "q6-reduce-bias", "q6-reduce-permlane"), start=1):
             a, b = bench.arm_env(arm)
             self.assertEqual(a["STRATA_Q6_HEAD_REDUCE"], "1")
             self.assertEqual(a["STRATA_Q6_HEAD_REDUCE_LAYOUT"], str(mode - 1))
@@ -861,6 +861,49 @@ class SwiftBench(SwiftFiles):
             with self.assertRaises(ValueError):
                 read("B", bad)
 
+    def test_df2_port_arms_isolate_the_intended_switch_and_receipt(self):
+        for arm, flag in (("df2-mask-reuse", "MASK_REUSE"), ("df2-warm-cap", "WARM_CAP")):
+            a, b = bench.arm_env(arm)
+            self.assertEqual(a | {f"STRATA_DF2_{flag}": "1"}, b)
+            self.assertEqual(a["STRATA_DF2_CAUSAL_PREFIX"], "0")
+        mask = bench.df2_port_receipt
+        for side, mode in (("A", 0), ("B", 1)):
+            row = f"strata dflash2: mask reuse={mode} width=2048 rows={8 if mode == 0 else 2}"
+            self.assertTrue(mask("df2-mask-reuse", row, side, 4))
+            for bad in (row.replace("2048", "2560"), row.replace(f"reuse={mode}", "reuse=ineligible"), row + "\n" + row):
+                with self.assertRaises(ValueError):
+                    mask("df2-mask-reuse", bad, side, 4)
+            for cap in (4, 6):
+                expected = cap if mode == 1 else 8
+                line = f"strata dflash2: warm cap={mode} prepared={expected} drafts={cap-1}"
+                self.assertTrue(mask("df2-warm-cap", line, side, cap))
+                with self.assertRaises(ValueError):
+                    mask("df2-warm-cap", line.replace(f"prepared={expected}", "prepared=3"), side, cap)
+
+    def test_staged_qsa_arms_require_executed_mode_on_each_eligible_layer(self):
+        for name, mode in (("pf-qsa-stage-rows", 1), ("pf-qsa-stage-q", 2)):
+            a, b = bench.arm_env(name)
+            self.assertEqual(a["STRATA_PA_STAGE_ROWS"], str(mode - 1))
+            self.assertEqual(a | {"STRATA_PA_STAGE_ROWS": str(mode)}, b)
+            self.assertEqual(a["STRATA_PF_KV_PAGED"], "0")
+            for unset in ("STRATA_PF_QSA_PAGE_WAVE", "STRATA_PF_QSA_IDENTITY_ROWS"):
+                self.assertNotIn(unset, a)
+                self.assertNotIn(unset, b)
+            def log(m):
+                return [f"strata prefill: QSA staged rows mode={m} layer={layer} pos={pos} rows=8192 gated=1 fast=0"
+                        for pos in (0, 8192) for layer in range(3, 40, 4)]
+            def read(m, lines):
+                return bench.qsa_prefill_stage_rows_evidence(
+                    "strata prefill: KV comparison chunks=8192,8192,55\n" + "\n".join(lines), 16440, m)
+            trial = log(mode)
+            self.assertEqual(read(mode - 1, log(mode - 1)), read(mode, trial))
+            for bad in (log(mode - 1), trial[:-1], trial[:-1] + trial[:1],
+                        *([trial[0].replace(old, new), *trial[1:]] for old, new in
+                          (("gated=1", "gated=0"), ("pos=0", "pos=8192"),
+                           ("rows=8192", "rows=8191"), ("fast=0", "fast=1")))):
+                with self.assertRaises(ValueError):
+                    read(mode, bad)
+
     def test_qsa_paged_wave_controls_and_complete_group_coverage(self):
         a, b = bench.arm_env("pf-qsa-paged-wave")
         self.assertEqual(a | {"STRATA_PF_QSA_PAGE_WAVE": "1"}, b)
@@ -902,7 +945,9 @@ class SwiftBench(SwiftFiles):
             def read(side, text, out=output):
                 return bench.df2_prefix_evidence(out, text, side, cap, 4, 8)
             baseline, candidate = read("A", startup + row(0)), read("B", startup + row(1))
-            bench.candidate_pair(arm, baseline, candidate)
+            self.assertEqual(baseline["df2_capture_ms"], 191)
+            self.assertEqual(candidate["df2_capture_ms"], 191)
+            bench.candidate_pair(arm, baseline, candidate | {"df2_capture_ms": 97})
             for bad in (startup, startup + row(0), startup + row(1, completed=4),
                         startup + row(1, omitted=1), startup + row(1) + row(1),
                         startup.replace("gfx1101", "gfx1201") + row(1),

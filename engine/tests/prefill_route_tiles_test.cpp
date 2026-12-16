@@ -463,7 +463,61 @@ static void compact_lm_groups() {
     }
 }
 
+// Reconstruct grouped rows from the original (token, rank) permutation,
+// not a presorted list. Groups may split a token, or contain all 8 slots.
+static void lm_device_weights() {
+    using namespace strata::prefill::detail;
+    assert(moe_lm_weight_eligible(8192, 65536, 2048, 8, 256, 1, true));
+    assert(!moe_lm_weight_eligible(8192, 65536, 2048, 8, 256, 0, true));
+    assert(!moe_lm_weight_eligible(8192, 65536, 2048, 8, 256, 1, false));
+    assert(!moe_lm_weight_eligible(1, 9, 2560, 8, 256, 1, true));
+    assert(!moe_lm_weight_eligible(1, 9, 2048, 10, 256, 1, true));
+    assert(!moe_lm_weight_eligible(1, 9, 2048, 8, 512, 1, true));
+    for (int64_t bad : {int64_t(0), int64_t(-1), int64_t(INT32_MAX / 8) + 1, INT64_MAX}) {
+        assert(!moe_lm_weight_eligible(bad, 64, 2048, 8, 256, 1, true));
+        assert(!moe_lm_weight_eligible(1, bad, 2048, 8, 256, 1, true));
+    }
+    std::mt19937 rng(110132);
+    for (int tokens : {1, 7, 129, 8192, 32768}) {
+        const int rows = tokens * 8;
+        std::vector<int32_t> route(rows), slot(tokens, -1), fill;
+        std::vector<uint32_t> weights(rows);
+        std::iota(route.begin(), route.end(), 0);
+        for (auto& bits : weights) bits = rng();
+        for (int group : {1, 7, 8, 31, 256, 65537, 262144}) {
+            if (group != 8) std::shuffle(route.begin(), route.end(), rng);
+            else std::iota(route.rbegin(), route.rend(), 0);
+            auto ids = route;
+            std::vector<int32_t> table(2*rows+2, -1), packed(rows+1, -1);
+            std::vector<int32_t> ref(2*rows+2, -1), ordered(rows);
+            std::vector<float> w(rows), wo(rows);
+            std::vector<int32_t> tok(rows);
+            for (int i=0; i<rows; ++i) {
+                tok[i] = route[i] / 8;
+                std::memcpy(&w[i], &weights[route[i]], sizeof(float));
+            }
+            for (int i=0; i<rows; i+=group) {
+                const int n = std::min(rows-i, group);
+                int nu = mmq_compact_csr(tok.data()+i, w.data()+i, n, slot, fill, ref.data(), ordered.data(), wo.data());
+                int got = mmq_device_weight_csr(ids.data()+i, n, slot, fill, table.data(), packed.data());
+                assert(nu == got && std::equal(ref.begin(), ref.begin()+2*nu+1, table.begin()));
+                for (int u=0; u<nu; ++u) {
+                    const int t = table[u];
+                    assert(slot[t] == -1);
+                    for (int j=table[nu+u]; j<table[nu+u+1]; ++j) {
+                        const int row = packed[j] >> 3, idx = t*8+(packed[j]&7);
+                        assert(ordered[j] == row && idx == route[i+row]);
+                        assert(!std::memcmp(&wo[j], &weights[idx], sizeof(float)));
+                    }
+                }
+            }
+            assert(ids == tok && table.back() == -1 && packed.back() == -1);
+        }
+    }
+}
+
 int main() {
+    lm_device_weights();
     packed_moe_routes();
     compact_lm_groups();
     route_wave8_oracle();

@@ -53,6 +53,34 @@ inline GdnOnceRoute gdn_bundle_route(const char* opt, bool gfx1101_wave32, bool 
     return gdn_once_route(opt, gfx1101_wave32, swizzle, split, rows, hk, hv);
 }
 
+// Stock tiled FP32 conv + separate L2 only. The H16 path has first
+// refusal and its own independent control; never change scan precision.
+inline GdnOnceRoute gdn_fp32_route(const char* opt, bool gfx1101_wave32, bool serial, int conv_l2,
+                                    int64_t rows, int hk, int hv) {
+    if (serial || conv_l2 != 0 || rows < 2048 || rows > INT32_MAX || hk != 16 || hv != 32 ||
+        !gfx1101_wave32 || !opt || !*opt || opt[1]) return GdnOnceRoute::other;
+    return *opt == '1' ? GdnOnceRoute::once : *opt == '0' ? GdnOnceRoute::control : GdnOnceRoute::other;
+}
+
+// Disallow write/write and write/read overlap: unlike separate launches,
+// the producer CTAs may now interleave. Read-only slabs may share space.
+inline bool gdn_fp32_disjoint(int64_t rows, float* history, const float* qkv, const float* conv_w,
+                               float* h, GdnGateWork job) {
+    if (rows < 1 || rows > INT32_MAX) return false;
+    const uint64_t n = rows;
+    const float* ptr[] = {history, h, job.gate, job.beta, qkv, conv_w, job.ab, job.dt, job.ssm_a};
+    const uint64_t sizes[] = {8192*3, n*8192, n*32, n*32, n*8192, 8192*4, n*64, 32, 32};
+    for (int i = 0; i < 9; ++i) {
+        const auto a = reinterpret_cast<uintptr_t>(ptr[i]);
+        if (!a || a % alignof(float) || sizes[i]*sizeof(float) > UINTPTR_MAX - a) return false;
+        for (int j = 0; j < i && j < 4; ++j) {
+            const auto b = reinterpret_cast<uintptr_t>(ptr[j]);
+            if (a < b + sizes[j]*sizeof(float) && b < a + sizes[i]*sizeof(float)) return false;
+        }
+    }
+    return true;
+}
+
 // Four gate rows per V CTA, in the first 16 of 32 unnormalised heads.
 #if defined(__HIPCC__) || defined(__CUDACC__)
 __host__ __device__

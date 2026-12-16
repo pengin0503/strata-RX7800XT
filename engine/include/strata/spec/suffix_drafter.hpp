@@ -5,7 +5,8 @@
 // accepts many tokens at once. It needs no model and costs microseconds.
 //
 // Default index: every trigram of the history (prompt + accepted output) maps to its WAYS most recent end positions in a
-// fixed-size open-addressing table, so memory is bounded (24 bytes per slot) and appends are amortized O(1).
+// fixed-size open-addressing table of 4-byte heads, plus a 4-byte predecessor per indexed token.
+// Proposals use only the last four positions; older links allow exact prompt-tail rollback.
 // A proposal checks those candidates, extends each match backwards up to `max_match`, and takes the longest
 // (most recent on ties). Matches shorter than `min_match` propose nothing.
 //
@@ -55,12 +56,12 @@ public:
     static bool shelf_index_from_env() noexcept;
     /// Dynamic check for `STRATA_SWIFT_SAM_HYBRID` (never static-const cached, never presence-only).
     static bool swift_sam_hybrid_from_env() noexcept;
-    size_t index_bytes() const { return table_.capacity() * sizeof(Slot) + auto_sam_.capacity() * sizeof(AutoPair) +
+    size_t index_bytes() const { return (table_.capacity() + previous_.capacity()) * sizeof(uint32_t) + auto_sam_.capacity() * sizeof(AutoPair) +
             (shelf2_.capacity() + shelf4_.capacity()) * sizeof(ShelfBucket); }
 
     void reset();
-    /// Begin a new request from validated token IDs. Reuse the index only when the
-    /// entire committed history is an exact prefix; pending drafts are never indexed.
+    /// Begin a request from validated IDs. Reuse only an exact common prefix; a
+    /// short edited tail can be undone on the default index. Never index pending drafts.
     void set_prompt(const std::vector<int64_t>& ids);
     /// Add tokens to the history (the prompt, then every accepted token).
     void append(const int32_t* tokens, size_t n);
@@ -98,15 +99,6 @@ public:
 private:
     template <class T> void append_ids(const T* tokens, size_t n);
 
-    struct Slot {
-        uint64_t key = 0;             // trigram hash | 1 (0 = empty)
-        uint32_t pos[WAYS] = {};      // newest first; end positions start at 2, so 0 = unused
-        int count() const {
-            int n = 1;
-            while (n < WAYS && pos[n]) ++n;
-            return n;
-        }
-    };
     struct AutoPair {
         uint32_t pos[2] = {};   // most recent completed ends, 0 = unused (first possible end is 3)
     };
@@ -116,7 +108,8 @@ private:
     static constexpr size_t kShelfBuckets = 1u << 14;
     struct CandidateView { const uint32_t* pos; int count; };
     CandidateView candidates(int32_t a, int32_t b, int32_t c, int32_t d, uint32_t* pos);
-    Slot* find_slot(uint64_t key, bool insert);
+    uint32_t* find_head(uint64_t key);
+    CandidateView recent(uint32_t end, int limit, uint32_t* pos) const;
     uint64_t key_at(size_t end) const;
     int propose_lookup(int max_k, int32_t* out, bool& repeated);
     void sync_shadow_sam();
@@ -125,14 +118,13 @@ private:
     int cons_single_ = 0;
     int digit0_ = -1;
     std::vector<int32_t> hist_;
-    std::vector<Slot> table_;
+    std::vector<uint32_t> table_, previous_; // trigram ends start at 2, 0 means empty
     std::vector<AutoPair> auto_sam_;
     std::vector<ShelfBucket> shelf2_, shelf4_;
     bool periodic_ = false;
     bool shelf_probe_ = false;
     bool shelf_repeat_noted_ = false;
     size_t mask_ = 0;
-    size_t live_slot_ = 0;  // default table only; table_.size() denotes a failed insertion
     int last_match_ = 0;
     int last_source_ = 0;
     bool shadow_sam_on_ = false;

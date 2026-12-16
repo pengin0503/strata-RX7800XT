@@ -399,12 +399,13 @@ bool run_gdn_mixer(ImplT& m, const core::ModelGeometry& g, const core::LayerView
     const GdnGateWork work{m.ab, (const float*) wdt->data, (const float*) wsa->data, m.gate, m.beta};
     const GdnGateWork* job = nullptr;
 #if defined(STRATA_USE_HIP) && defined(__linux__)
-    if (!kva_state_only && T >= 2048 && (std::getenv("STRATA_PF_GDN_CONV_BUNDLE") ||
+    const char* fp32_bundle = !kva_state_only && T >= 2048 ? std::getenv("STRATA_PF_GDN_FP32_BUNDLE") : nullptr;
+    if (!kva_state_only && T >= 2048 && (fp32_bundle || std::getenv("STRATA_PF_GDN_CONV_BUNDLE") ||
                                                 std::getenv("STRATA_PF_GDN_GRAM_GATE"))) job = &work;
 #endif
     auto gates = [&] { gdn_gates(work.ab, work.dt, work.ssm_a, work.gate, work.beta, T, cs); };
     if (!job) gates();
-    bool fused_gdn = false;
+    bool fused_gdn = false, prepared_fp32 = false;
 #if defined(STRATA_USE_HIP)
     GdnOnceRoute gram = GdnOnceRoute::other, decay = GdnOnceRoute::other, rms = GdnOnceRoute::other;
     GdnOnceRoute conv_norm = GdnOnceRoute::other, v_half = GdnOnceRoute::other;
@@ -412,7 +413,17 @@ bool run_gdn_mixer(ImplT& m, const core::ModelGeometry& g, const core::LayerView
     if (!kva_state_only)
         fused_gdn = gdn_conv_recurrence_fused(conv, m.qkv, (const float*) wc->data, m.hbuf, state, m.gate, m.beta, m.z,
                                               (const float*) wnm->data, EPS, EPS, m.y, m.y_h, T, cs, ld_y, &gram, &decay, &rms, &conv_norm, &v_half, &scan, job);
-    if (job && !fused_gdn) gates();
+#if defined(__linux__)
+    if (!fused_gdn && fp32_bundle) {
+        const auto mode = gdn_conv_fp32_bundle(fp32_bundle, conv, m.qkv, (const float*) wc->data,
+                                               m.hbuf, T, EPS, work, cs);
+        prepared_fp32 = mode == GdnOnceRoute::once;
+        if (mode != GdnOnceRoute::other && env_cfg::is_true_token(std::getenv("STRATA_PF_KV_AB_PROBE")))
+            std::fprintf(stderr, "strata prefill: gfx1101 GDN FP32 bundle mode=%d layer=%lld pos=%lld rows=%lld\n",
+                         (int) mode, (long long) layer, (long long) pos, (long long) T);
+    }
+#endif
+    if (job && !fused_gdn && !prepared_fp32) gates();
     if (fused_gdn && (gram != GdnOnceRoute::other || decay != GdnOnceRoute::other || conv_norm != GdnOnceRoute::other || v_half != GdnOnceRoute::other ||
                       scan.gram_gate != GdnOnceRoute::other || scan.factors != GdnOnceRoute::other || scan.bundle != GdnOnceRoute::other || scan.direct_out != GdnOnceRoute::other || scan.causal_p != GdnOnceRoute::other)) {
         const char* probe = std::getenv("STRATA_PF_KV_AB_PROBE");
@@ -439,7 +450,7 @@ bool run_gdn_mixer(ImplT& m, const core::ModelGeometry& g, const core::LayerView
 #else
     (void) layer; (void) pos;
 #endif
-    if (!fused_gdn) gdn_conv(conv, m.qkv, (const float*) wc->data, m.hbuf, T, EPS, cs);
+    if (!fused_gdn && !prepared_fp32) gdn_conv(conv, m.qkv, (const float*) wc->data, m.hbuf, T, EPS, cs);
     pt.mark(kPfGdnRec, cs);
     if (!fused_gdn) {
         if (kva_state_only && !kva_gdn_norm) {

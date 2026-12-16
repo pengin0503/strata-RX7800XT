@@ -9,6 +9,61 @@
 
 namespace strata::ngram {
 
+// Only coalesce hints; never permute the actual gather. Sort row numbers
+// (4 B) rather than two machine addresses per row. Merge overlapping and
+// immediately adjacent pages, but never bridge a single unrequested page.
+// Keep the last byte within the mapping even for a partial final page.
+template<class Hint>
+bool ple_page_hints(uintptr_t base, size_t rb, uint64_t count, const uint32_t* rows,
+                    size_t n, size_t page, Hint&& hint) {
+    if (!base || !rb || !page || !rows || count > (UINTPTR_MAX - base) / rb) return false;
+    constexpr size_t window = 4096;
+    uint32_t order[window];
+    bool ok = true;
+    while (n) {
+        const size_t batch = std::min(n, window);
+        const uint32_t* ids = rows;
+        if (!std::is_sorted(rows, rows + batch)) {
+            std::copy_n(rows, batch, order);
+            std::sort(order, order + batch);
+            ids = order;
+        }
+        uintptr_t start = 0, end = 0;  // inclusive, unrounded last byte
+        for (size_t i = 0; i < batch && ids[i] < count; ++i) {
+            if (i && ids[i] == ids[i-1]) continue;
+            const uintptr_t at = base + size_t(ids[i]) * rb;
+            const uintptr_t first = at - at % page;
+            if (!end || (first > end && first - end > page)) {
+                if (end) ok &= hint(start, size_t(end - start + 1));
+                start = first;
+            }
+            end = at + rb - 1;
+        }
+        if (end) ok &= hint(start, size_t(end - start + 1));
+        n -= batch; rows += batch;
+    }
+    return ok;
+}
+
+// One-shot record of successful hints. Ownership is per open table, under
+// its existing mutex. A hit suppresses only madvise, not the actual load.
+template<size_t Capacity>
+struct PleHintReceipt {
+    uint32_t keys[Capacity];
+    size_t n = 0;
+    void record(const uint32_t* rows, size_t count) {
+        if (count > Capacity - n) n = 0;
+        if (count > Capacity) return;
+        std::copy_n(rows, count, keys + n);
+        n += count;
+    }
+    bool consume(const uint32_t* rows, size_t count) {
+        const bool hit = n && n == count && std::equal(keys, keys + n, rows);
+        n = 0;
+        return hit;
+    }
+};
+
 // At most two bounded raw chunks; issue the next before decoding the current.
 // Reader::collect must retire the ticket even on I/O failure. Decode is called
 // only with collected data; the other chunk must remain alive through collect.

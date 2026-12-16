@@ -365,7 +365,21 @@
                         if (staged_identity)
                             std::fprintf(stderr, "strata prefill: QSA identity rows mode=%d layer=%lld pos=%lld rows=%lld pages=%lld gated=%d\n",
                                 attn_identity_mode, (long long) l, (long long) p0, (long long) T, (long long) m.ident_pages, int(gate_asked));
-                        const bool gated = gate_asked && (page_wave || staged_identity ||
+                        bool stage_fast = false;
+                        const bool shared_rows = stage_rows_mode >= 0 && !old_attn && !tp_on &&
+                            T >= 256 && T <= 65535 && st.kv_int8 && !st.kv_rot && !st.kv_hybrid && !st.kv_q4 &&
+                            strata::kernels::qsa_prompt_attn_staged_rows(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s,
+                                gate_asked ? nullptr : m.attn, T, m.cs, stage_rows_mode,
+                                gate_asked ? m.Qf : nullptr, gate_asked ? m.attn_h : nullptr, gate_asked ? ld_o : 0,
+                                T, &stage_fast);
+                        if (shared_rows) {
+                            const char* probe = std::getenv("STRATA_PF_KV_AB_PROBE");
+                            if (probe && !std::strcmp(probe, "1"))
+                                std::fprintf(stderr, "strata prefill: QSA staged rows mode=%d layer=%lld pos=%lld rows=%lld gated=%d fast=%d\n",
+                                             stage_rows_mode, (long long) l, (long long) p0, (long long) T,
+                                             int(gate_asked), int(stage_fast));
+                        }
+                        const bool gated = gate_asked && (page_wave || staged_identity || shared_rows ||
                             (!old_attn && strata::kernels::qsa_prompt_attn_batch_gated(m.q, pools, m.sel_ids, m.steps_dev,
                                 m.cap, s, m.Qf, m.attn_h, ld_o, T, m.cs)));
                         {
@@ -378,7 +392,7 @@
                         // STRATA_PATTN_SM60=1 (qsa_pattn.hpp, sm_6x, int8 K/V): the decode kernels' output bit for bit from a
                         // score kernel and a value kernel that merges as it folds (no partials, no merge kernel), ~100
                         // queries a batch in the same scratch; any refusal or launch failure runs the loop below
-                        if (!page_wave && !staged_identity && !gated && (old_attn || !strata::kernels::qsa_prompt_attn_batch(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s,
+                        if (!page_wave && !staged_identity && !shared_rows && !gated && (old_attn || !strata::kernels::qsa_prompt_attn_batch(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s,
                                                                                             m.attn, T, m.cs)))
 #if !defined(STRATA_GPU_METAL)   // qsa_pattn.cu is in the CUDA / HIP kernel library only
                             if (!(strata::kernels::pattn_mode() != 0 &&

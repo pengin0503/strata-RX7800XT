@@ -69,6 +69,51 @@ static void check_candidates(const std::vector<int32_t>& ids, uint64_t& reads, u
     ++rows;
 }
 
+// Unlike block-prefix reconstruction, staging must work for any selection
+// order. Exercise every possible tail and poison all out-of-range reads.
+static void staged_row_checks() {
+    // The Q-max pass fills an otherwise idle V tile. Compare the exact
+    // FP32 image, not rounded elements: every address must be written
+    // once and both halves of the WMMA wave must recover the same query.
+    uint32_t tile[4][8][64]{};
+    for (int t = 0; t < 128; ++t)
+        for (int i = t; i < 8 * 256; i += 128) {
+            const int group = i / 64 % 4, head = i / 256;
+            const int slot = qsa_staged_q_slot(head, i % 64);
+            CHECK(slot >= 0 && slot < 64 && tile[group][head][slot] == 0);
+            tile[group][head][slot] = 1u + uint32_t(i);
+        }
+    for (int t = 0; t < 128; ++t) {
+        const int head = t % 16, group = t / 32;
+        if (head >= 8) continue;
+        for (int i = 0; i < 64; ++i)
+            CHECK(tile[group][head][qsa_staged_q_slot(head, i)] == 1u + uint32_t(head * 256 + group * 64 + i));
+    }
+    std::mt19937 rng(46072);
+    std::vector<int32_t> pages(4096), ids(2051);
+    for (auto& p : pages) p = int(rng() % 4096);
+    for (size_t i = 0; i < pages.size(); i += 13) pages[i] = -1;
+    pages[1] = INT32_MAX;  // row offsets must not wrap to 32 bits
+    for (auto& id : ids) id = int(rng() % (4 * pages.size()));
+    ids[0] = 7; ids[1] = -1; ids[2] = 0; ids[32] = ids[31];
+    for (int n = 0; n <= int(ids.size()); ++n) {
+        for (int h = 0; h < 2; ++h) {
+            int lookups = 0, maps = 0, expected_maps = 0;
+            for (int pos = 0; pos < ((n + 31) & ~31); ++pos) {
+                const auto row = qsa_staged_row4(pos, n, h,
+                    [&](int i) { CHECK(i >= 0 && i < n); ++lookups; return ids[i]; },
+                    [&](int b) { CHECK(b >= 0 && b < int(pages.size())); ++maps; return pages[b]; });
+                const int cell = pos < n ? ids[pos] : -1;
+                expected_maps += cell >= 0;
+                const int pg = cell < 0 ? -1 : pages[cell / 4];
+                const int64_t expected = pg < 0 ? -1 : (int64_t(pg) * 2 + h) * 4 + cell % 4;
+                CHECK(row == expected);
+            }
+            CHECK(lookups == n && maps == expected_maps);
+        }
+    }
+}
+
 static void page_candidate_checks() {
     CHECK(qsa_dense_page_count(2051, 2051) == 513);
     CHECK(qsa_dense_page_count(2051, 2052) == 0);
@@ -263,6 +308,7 @@ int main() {
     CHECK(!paged_wave_restore_dense(0, 0, 2051, false));
     CHECK(!paged_wave_restore_dense(2048, 0, 0, false));
     CHECK(!paged_wave_restore_dense(2048, -1, 2051, false));
+    staged_row_checks();
     page_candidate_checks();
     joint_plan_checks();
     CHECK(paged_kv_supported(1024, 2051, 4, 4));

@@ -1,7 +1,9 @@
 // Bounded host staging for the drafter's dense runtime pack.
 #pragma once
 
+#include "strata/core/mtp_dense_plan.hpp"
 #include <algorithm>
+#include <limits>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
@@ -61,27 +63,124 @@ bool validate(const std::vector<Tensor>& tensors, uint64_t file_bytes, std::stri
     return true;
 }
 
+// A dense drafter addresses only the resolved roster, including when slots
+// share an owner's plan or convert its projections to Q4. Drop whole 256 B
+// holes (e.g. a historical sparse indexer), retaining the same alignment.
+// The range list is in file order, NOT the order of MtpDenseId.
+struct DenseRanges {
+    struct Span { size_t source, bytes; };
+    std::array<Span, kMtpDenseCount> spans{};
+    size_t count = 0, bytes = 0;
+
+    bool compact(MtpDensePlan& plan, uint64_t size) {
+        if (!size || size > SIZE_MAX) return false;
+        auto next = plan;
+        std::array<MtpDensePlan::Entry*, kMtpDenseCount> order;
+        for (size_t i = 0; i < order.size(); ++i) order[i] = &next.slots[i];
+        std::sort(order.begin(), order.end(), [](auto a, auto b) { return a->off < b->off; });
+        DenseRanges out;
+        size_t end = 0;
+        for (auto* t : order) {
+            if (!t->bytes || t->off < end || t->off > size || t->bytes > size - t->off) return false;
+            const size_t gap = size_t(t->off) - end;
+            const size_t skip = gap & ~size_t{255};
+            if (!out.count || skip) out.spans[out.count++] = {end + skip, 0};
+            end = size_t(t->off + t->bytes);
+            out.spans[out.count-1].bytes += gap - skip + size_t(t->bytes);
+            t->off = out.bytes + gap - skip;
+            out.bytes = size_t(t->off + t->bytes);
+        }
+        plan = next;
+        *this = out;
+        return true;
+    }
+};
+
+// Single open file. Only reposition for a genuine hole; join partial ranges
+// directly in their final output buffer, including spans crossing a slot.
+class Reader {
+    FILE* in_;
+    const DenseRanges* ranges_;
+    size_t span_ = 0, used_ = 0;
+public:
+    Reader(FILE* in, const DenseRanges* ranges) : in_(in), ranges_(ranges) {}
+    bool read(uint8_t* dst, size_t left) {
+        while (left) {
+            size_t n = left;
+            if (ranges_) {
+                if (span_ >= ranges_->count) return false;
+                const auto& range = ranges_->spans[span_];
+                if (!used_ && range.source) {
+#if defined(_WIN32)
+                    if (range.source > INT64_MAX || _fseeki64(in_, (int64_t) range.source, SEEK_SET)) return false;
+#else
+                    if (range.source > uint64_t((std::numeric_limits<off_t>::max)()) ||
+                        ::fseeko(in_, (off_t) range.source, SEEK_SET)) return false;
+#endif
+                }
+                n = std::min(n, range.bytes - used_);
+                if (!n) return false;
+                used_ += n;
+                if (used_ == range.bytes) { ++span_; used_ = 0; }
+            }
+            left -= n;
+            while (n) {
+                errno = 0;
+                const size_t got = std::fread(dst, 1, n, in_);
+                dst += got; n -= got;
+                if (!n) break;
+                if (std::ferror(in_) && errno == EINTR) { std::clearerr(in_); continue; }
+                return false;
+            }
+        }
+        return true;
+    }
+};
+
+// Two existing pinned slots. Wait only for reuse; the final two submissions
+// never need events. Drain the stream even on a partial submit/read failure,
+// before either the slots or the destination can be destroyed.
+template<class Wait, class Push, class Drain>
+bool upload_pair(FILE* in, size_t bytes, uint8_t* stage, size_t cap,
+                 Wait&& wait, Push&& push, Drain&& drain, std::string& err,
+                 const char* label, const DenseRanges* ranges = nullptr) {
+    if (!in || !bytes || !stage || !cap || cap > SIZE_MAX / 2 || (ranges && bytes != ranges->bytes)) {
+        err = "mtp: invalid paired upload"; return false;
+    }
+    Reader reader(in, ranges);
+    const char* failure = nullptr;
+    int slot = 0;
+    for (size_t off = 0; off < bytes; slot ^= 1) {
+        const size_t left = bytes - off, n = std::min(cap, left);
+        if (off >= cap * 2 && !wait(slot)) { failure = " upload sync failed"; break; }
+        auto* buf = stage + slot * cap;
+        if (!reader.read(buf, n)) { failure = " is truncated or unreadable"; break; }
+        if (!push(slot, buf, off, n, left > 2 * cap)) { failure = " upload failed"; break; }
+        off += n;
+    }
+    if (!drain() && !failure) failure = " upload sync failed";
+    if (!failure) return true;
+    err = std::string("mtp: ") + label + failure;
+    return false;
+}
+
 /// upload must finish reading src before it returns, even on a failure.
 /// "kept" is the whole caller-owned source for the Q4 conversion, otherwise one
 /// bounded pageable window is reused. Neither form allocates pinned memory.
 template<class Upload>
 bool read_chunks(FILE* in, size_t bytes, void* kept, Upload&& upload, std::string& err,
-                 size_t window_bytes = kWindowBytes) {
-    if (!in || !bytes || !window_bytes) {
+                 size_t window_bytes = kWindowBytes, const DenseRanges* ranges = nullptr) {
+    if (!in || !bytes || !window_bytes || (ranges && bytes != ranges->bytes)) {
         err = "mtp: invalid dense.bin read";
         return false;
     }
     const size_t cap = kept ? bytes : std::min(bytes, window_bytes);
     std::unique_ptr<uint8_t[]> stage(kept ? nullptr : new uint8_t[cap]);  // fread overwrites every uploaded byte
     auto* buf = kept ? static_cast<uint8_t*>(kept) : stage.get();
+    Reader reader(in, ranges);
     for (size_t off = 0; off < bytes;) {
         const size_t n = std::min(cap, bytes - off);
-        size_t got = 0;
-        while (got < n) {
-            errno = 0;
-            got += std::fread(buf + got, 1, n - got, in);
-            if (got == n) break;
-            if (std::ferror(in) && errno == EINTR) { std::clearerr(in); continue; }
+        if (!reader.read(buf, n)) {
             err = "mtp: dense.bin is truncated or unreadable";
             return false;
         }

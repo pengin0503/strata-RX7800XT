@@ -107,10 +107,14 @@ __global__ void __launch_bounds__(128) gdn_conv_l2_h16_kernel(const float* __res
 // writer (one lane per channel). Other tiles source their halo from QKV.
 // V has no L2 work: let a subset produce the gates for the subsequent
 // prep and scan, whose stream ordering already waits for all CTAs.
-template<bool Tail, bool NormOnce = false, bool WriteGates = true>
+// Extend the existing H16 bundle to FP32: like Radiance's RDNA3
+// r3d_gdn_conv_w4_h128.hip the first tile owns history and gate work
+// belongs to convolution, but keep Strata's layout, SiLU and L2 order.
+template<bool Tail, bool NormOnce = false, bool WriteGates = true, class Out = _Float16>
 __global__ void __launch_bounds__(128) gdn_conv_bundle_kernel(
         float* __restrict__ hist, const float* __restrict__ qkv, const float* __restrict__ w,
-        _Float16* __restrict__ h, int64_t T, float eps, GdnGateWork job) {
+        Out* __restrict__ h, int64_t T, float eps, GdnGateWork job) {
+    constexpr bool fp32 = std::is_same_v<Out, float>;
     static_assert(CONV_TILE == 64 && S == 128);
     const int c = blockIdx.x * S + threadIdx.x;
     const int64_t t0 = int64_t(blockIdx.y) * CONV_TILE;
@@ -146,7 +150,9 @@ __global__ void __launch_bounds__(128) gdn_conv_bundle_kernel(
             // first at cell 15 (the back edge of each 16-row strip).
             const int64_t row = Tail ? gdn_bundle_row(tb + j, T) : tb + j;
             const float x = qkv[row * C + c];
-            const float s01 = j == 15 ? __fmaf_rn(v0, w0, __fmul_rn(v1, w1))
+            // For tiled FP32 the stock gfx1101 loop rounds tap 1
+            // first in EVERY cell. Never substitute the H16 rule.
+            const float s01 = (fp32 || j == 15) ? __fmaf_rn(v0, w0, __fmul_rn(v1, w1))
                                       : __fmaf_rn(v1, w1, __fmul_rn(v0, w0));
             const float s = __fmaf_rn(x, w3, __fmaf_rn(v2, w2, s01));
             val[j] = s / (1.0f + __expf(-s));
@@ -180,7 +186,7 @@ __global__ void __launch_bounds__(128) gdn_conv_bundle_kernel(
         }
 #pragma unroll
         for (int j = 0; j < 16; ++j)
-            if (!Tail || tb + j < T) h[(tb + j) * C + c] = (_Float16) val[j];
+            if (!Tail || tb + j < T) h[(tb + j) * C + c] = Out(val[j]);
     }
 }
 #endif

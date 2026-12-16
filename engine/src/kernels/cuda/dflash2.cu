@@ -278,6 +278,47 @@ __global__ void __launch_bounds__(256) rms_quant_kernel(const float* __restrict_
     }
 }
 
+#if defined(__HIP_PLATFORM_AMD__) && defined(__linux__)
+// Match rms_quant_kernel's lane order and runtime division, then retain
+// quant_block's values in registers instead of reading back the first mask.
+// Only the second group fans out; the anchor never touches any mask row.
+__global__ void __launch_bounds__(256) mask_rms_quant_kernel(float* __restrict__ h, const float* __restrict__ gamma,
+                                                            float* __restrict__ xn, int N, float eps, int8_t* __restrict__ xq, float* __restrict__ xd) {
+    const int col = blockIdx.x, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    __shared__ __align__(16) float red[8];
+    float ss = 0.0f;
+    for (int i = tid; i < N; i += 256) { const float v = h[(size_t) col * N + i]; ss += v * v; }
+    ss = df2_wave_sum(ss);
+    if (lane == 0) red[warp] = ss;
+    df2_lds_barrier();
+    float tot = 0.0f;
+#pragma unroll
+    for (int w = 0; w < 8; ++w) tot += red[w];
+    const float scale = rsqrtf(tot / (float) N + eps);
+    for (int blk = warp; blk * 32 < N; blk += 8) {
+        const int i = blk * 32 + lane;
+        const float raw = h[(size_t) col * N + i];
+        const float v = raw * scale * gamma[i];
+        const float amax = df2_wave_max(fabsf(v));
+        const float inv = amax > 0.0f ? 127.0f / amax : 0.0f;
+        const int8_t code = (int8_t) __float2int_rn(v * inv);
+        const float d = amax / 127.0f;
+        xn[col*N + i] = v;
+        xq[col*N + i] = code;
+        if (lane == 0) xd[col*(N/32) + blk] = d;
+        if (col == 1) {
+#pragma unroll
+            for (int r = 2; r < kDf2Rows; ++r) {
+                h[r*N + i] = raw;
+                xn[r*N + i] = v;
+                xq[r*N + i] = code;
+                if (lane == 0) xd[r*(N/32) + blk] = d;
+            }
+        }
+    }
+}
+#endif
+
 __global__ void __launch_bounds__(256) conv_quant_kernel(const float* __restrict__ x, const float* __restrict__ dyn, int dyn_stride, const float* __restrict__ base, int H, int group,
                                   int8_t* __restrict__ xq, float* __restrict__ xd) {
     const int blk = blockIdx.x * 8 + (threadIdx.x >> 5), b = blockIdx.y, lane = threadIdx.x & 31;
@@ -872,6 +913,13 @@ void df2_quant_rows(const float* x, int K, int ncols, void* xq, float* xd, void*
     quant_rows_kernel<<<dim3((unsigned) gx, (unsigned) ncols), 256, 0, (cudaStream_t) stream>>>(x, K, static_cast<int8_t*>(xq), xd);
     check("quant_rows");
 }
+
+#if defined(__HIP_PLATFORM_AMD__) && defined(__linux__)
+void df2_mask_rms_quant(float* h, const float* gamma, float* xn, float eps, void* xq, float* xd, void* stream) {
+    mask_rms_quant_kernel<<<2, 256, 0, (cudaStream_t) stream>>>(h, gamma, xn, 2048, eps, static_cast<int8_t*>(xq), xd);
+    check("mask_rms_quant");
+}
+#endif
 
 void df2_rms_quant(const float* h, const float* gamma, float* xn, int rows, int N, float eps, void* xq, float* xd, void* stream) {
     if (rows <= 0 || N <= 0) return;

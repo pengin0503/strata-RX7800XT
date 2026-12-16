@@ -415,7 +415,8 @@ SuffixDrafter::SuffixDrafter(int min_match, int max_match, size_t capacity_token
         shelf2_.resize(kShelfBuckets);
         shelf4_.resize(kShelfBuckets);
     } else {
-        table_.assign(cap, Slot{});
+        table_.resize(cap);
+        previous_.reserve(clamped_cap);
     }
     mask_ = cap - 1;
     hist_.reserve(clamped_cap);
@@ -490,7 +491,7 @@ void SuffixDrafter::reset() {
         if (!table_.empty() && n <= table_.size() / 64) {
             for (size_t end = 2; end < n; ++end) {
                 size_t i = (key_at(end) >> 1) & mask_;
-                while (table_[i].key) { table_[i] = {}; i = (i + 1) & mask_; }
+                while (table_[i]) { table_[i] = 0; i = (i + 1) & mask_; }
             }
         } else if (!auto_sam_.empty() && n <= auto_sam_.size() / 64) {
             for (size_t end = 4; end < n; ++end)
@@ -502,11 +503,12 @@ void SuffixDrafter::reset() {
                 if (end >= 4) shelf4_[quad_key(hist_[end - 4], hist_[end - 3], hist_[end - 2], hist_[end - 1]) & mask] = {};
             }
         } else {
-            std::fill(table_.begin(), table_.end(), Slot{});
+            std::fill(table_.begin(), table_.end(), 0u);
             std::fill(auto_sam_.begin(), auto_sam_.end(), AutoPair{});
             std::fill(shelf2_.begin(), shelf2_.end(), ShelfBucket{});
             std::fill(shelf4_.begin(), shelf4_.end(), ShelfBucket{});
         }
+        previous_.clear();
         hist_.clear();
     }
     last_match_ = 0;
@@ -520,19 +522,25 @@ uint64_t SuffixDrafter::key_at(size_t end) const {
     return trigram_key(hist_[end - 2], hist_[end - 1], hist_[end]);
 }
 
-SuffixDrafter::Slot* SuffixDrafter::find_slot(uint64_t key, bool insert) {
-    // The low bit is the occupied tag, not entropy. Keep the exact stored
-    // key (including its collision semantics), but use all starting buckets.
+// Position-only buckets, after Radiance core/sched/ngram.cpp. Recompute
+// Strata's complete legacy hash from the indexed end even on collisions:
+// equal hashes still share one chain, then match_* checks actual IDs.
+uint32_t* SuffixDrafter::find_head(uint64_t key) {
     for (size_t i = (key >> 1) & mask_, probes = 0; probes <= mask_; i = (i + 1) & mask_, ++probes) {
-        Slot& s = table_[i];
-        if (s.key == key) return &s;
-        if (s.key == 0) {
-            if (!insert) return nullptr;
-            s.key = key;
-            return &s;
-        }
+        uint32_t& head = table_[i];
+        if (!head || key_at(head) == key) return &head;
     }
-    return nullptr;                                         // table full: the history outgrew its capacity
+    return nullptr;  // full table, new key
+}
+
+SuffixDrafter::CandidateView SuffixDrafter::recent(uint32_t end, int limit, uint32_t* pos) const {
+    int count = 0;
+    while (end) {
+        pos[count++] = end;
+        if (count == limit) break;
+        end = previous_[end];
+    }
+    return {pos, count};
 }
 
 SuffixDrafter::CandidateView SuffixDrafter::candidates(int32_t a, int32_t b, int32_t c, int32_t d, uint32_t* pos) {
@@ -554,15 +562,35 @@ SuffixDrafter::CandidateView SuffixDrafter::candidates(int32_t a, int32_t b, int
         return {pos, n};
     }
     if (auto_sam_.empty()) {
-        const Slot* slot = find_slot(trigram_key(b, c, d), false);
-        return slot ? CandidateView{slot->pos, slot->count()} : CandidateView{nullptr, 0};
+        const auto* head = find_head(trigram_key(b, c, d));
+        return recent(head ? *head : 0, WAYS, pos);
     }
     const AutoPair& pair = auto_sam_[quad_key(a, b, c, d) & mask_];
     return {pair.pos, pair.pos[1] ? 2 : pair.pos[0] ? 1 : 0};
 }
 
 void SuffixDrafter::set_prompt(const std::vector<int64_t>& ids) {
-    if (hist_.size() > ids.size() || !std::equal(hist_.begin(), hist_.end(), ids.begin())) reset();
+    const size_t common = ids.size() < hist_.size() - hist_.size() / 2 ? 0 : static_cast<size_t>(
+        std::mismatch(hist_.begin(), hist_.end(), ids.begin(), ids.end()).first - hist_.begin());
+    if (common < hist_.size()) {
+        // llama.cpp common/ngram-map.cpp retains the unchanged part of a
+        // shortened request. Here unwind the exact insertion order instead:
+        // clearing a new key cannot break an older probe chain (its bucket
+        // was empty at that time). Restore evicted occurrences directly.
+        // Rebuild on large edits, possibly saturated tables or indexed SAM.
+        if (!table_.empty() && !sam_holder_ && hist_.size() <= table_.size() &&
+            common >= hist_.size() - common) {
+            for (size_t end = hist_.size(); end > std::max<size_t>(2, common);) {
+                --end;
+                *find_head(key_at(end)) = previous_[end];
+            }
+            previous_.resize(common);
+            hist_.resize(common);
+            shelf_repeat_noted_ = false;
+        } else {
+            reset();
+        }
+    }
     last_match_ = last_source_ = 0;
     const size_t keep = hist_.size();
     if (ids.size() > keep) append_ids(ids.data() + keep, ids.size() - keep);
@@ -576,21 +604,38 @@ template <class T>
 void SuffixDrafter::append_ids(const T* tokens, size_t n) {
     if (tokens == nullptr || n == 0) return;
     const size_t first = hist_.size();
+    // Growing past the nominal capacity (or appending to a copy) must not
+    // leave unindexed history if a second allocation fails after insertion.
+    if (!table_.empty() && n <= hist_.max_size() - first && first + n > previous_.capacity()) {
+        previous_.reserve(std::max(first + n, previous_.capacity() * 2));
+    }
     // A single insert grows geometrically across short accepted windows; reserving
     // exactly size+n on each overflow copied the entire history for every batch.
     if (n == 1) hist_.push_back(static_cast<int32_t>(*tokens));
     else hist_.insert(hist_.end(), tokens, tokens + n);
     if (!table_.empty()) {
-        Slot* s = nullptr;
-        for (size_t end = std::max<size_t>(first, 2); end < hist_.size() && end <= UINT32_MAX; ++end) {
-            s = find_slot(key_at(end), true);
-            if (!s) continue;
-            for (int w = WAYS - 1; w > 0; --w) s->pos[w] = s->pos[w - 1];
-            s->pos[0] = static_cast<uint32_t>(end);
+        if (previous_.size() < 2) previous_.resize(std::min<size_t>(2, hist_.size()), 0);
+        // Resolve keys in small ordered batches. The table can be much
+        // larger than L2: warm home buckets while hashing later trigrams,
+        // but never publish a link until its predecessors are committed.
+        const auto publish = [&](size_t end, uint64_t key) {
+            auto* head = find_head(key);
+            previous_.push_back(head ? *head : 0);
+            if (head) *head = static_cast<uint32_t>(end);
+        };
+        size_t end = std::max<size_t>(first, 2);
+#if defined(__GNUC__) || defined(__clang__)
+        constexpr size_t kGroup = 32;
+        for (; end + kGroup <= hist_.size() && end <= UINT32_MAX - (kGroup - 1); end += kGroup) {
+            uint64_t keys[kGroup];
+            for (size_t k = 0; k < kGroup; ++k) {
+                keys[k] = key_at(end + k);
+                __builtin_prefetch(table_.data() + ((keys[k] >> 1) & mask_), 1, 2);
+            }
+            for (size_t k = 0; k < kGroup; ++k) publish(end + k, keys[k]);
         }
-        // The current trigram was just inserted. An index, not a pointer,
-        // survives copies of the drafter. A full miss must not reuse a hit.
-        live_slot_ = s ? static_cast<size_t>(s - table_.data()) : table_.size();
+#endif
+        for (; end < hist_.size() && end <= UINT32_MAX; ++end) publish(end, key_at(end));
         return;
     }
     if (!auto_sam_.empty()) {
@@ -628,11 +673,9 @@ int SuffixDrafter::propose_lookup(int max_k, int32_t* out, bool& repeated) {
     uint32_t scratch[kCandidateCap];
     CandidateView c;
     if (!table_.empty() && cur <= UINT32_MAX) {
-        if (live_slot_ == table_.size()) return 0;
-        const Slot& live = table_[live_slot_];
-        // The current end cannot follow itself. Pending queries still
-        // search all four ends, including this one, via candidates().
-        c = {live.pos + 1, live.count() - 1};
+        // The live end takes one way but cannot follow itself. Its link
+        // is also zero for a failed insertion into a saturated table.
+        c = recent(previous_[cur], WAYS - 1, scratch);
     } else {
         c = candidates(hist_[cur - 3], hist_[cur - 2], hist_[cur - 1], hist_[cur], scratch);
     }

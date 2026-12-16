@@ -90,6 +90,9 @@ QSA_PAGE_WAVE_PF_CONTROLS = {
     "RDNA3_BF16_FA": "0", "PROMPT_ATTN_OLD": "0", "SHELF_QSA_DENSE": "1",
     "QSA_SEL_BATCH": "256", "PF_QSA_SCORE_COMPACT": "0", "KVA": "0", "SELECT_TWO_PASS": "0",
 }
+QSA_STAGE_ROWS_ARMS = {"pf-qsa-stage-rows": 1, "pf-qsa-stage-q": 2}
+QSA_STAGE_ROWS_CONTROLS = {**QSA_PAGE_WAVE_PF_CONTROLS, "PF_KV_PAGED": "0", "KV_HOT_RECENT": "0"}
+R18_FIXED_PLACEMENT |= QSA_STAGE_ROWS_ARMS.keys()
 LM_PREFILL_CONTROLS = {"PREFILL_LAYER_MAJOR": "1", "LM_HIP": "1", "PREFILL_LM_R": "vram",
                        "PREFILL_LM_TOKENS": "32768", "PREFILL_MMQ": "0", "PF_FUSED": "0"}
 H11P_FOLD_ARMS = {"h11p-fold-gu": 2, "h11p-fold-down": 3}
@@ -111,7 +114,7 @@ H11P_FOLD_CONTROLS = {
 }
 STRUCTURAL_PREFILL_ARMS = {*H11P_SHORT_PREFIX, "hc-up-compact-prefill", "lm-qsa-steps", "lm-kv-reuse", "qsa-score-stripe",
                            "qsa-query-suffix", "qsa-terminal-state", "gdn-gram-once", "gdn-decay-once", "ple-key-reuse",
-                           "h11p-pair-prefix", *H11P_FOLD_ARMS, "gdn-conv-bundle", *GDN_COMPOSED_ARMS, "moe-route-wave8", *GDN_R17_KINDS, *MOE_R17_KINDS, *QSA_R17_ARMS}
+                           "h11p-pair-prefix", *H11P_FOLD_ARMS, "gdn-conv-bundle", *GDN_COMPOSED_ARMS, "moe-route-wave8", *GDN_R17_KINDS, *MOE_R17_KINDS, *QSA_R17_ARMS, *QSA_STAGE_ROWS_ARMS}
 GDN_H16_CONTROLS = {
     "GDN_CHUNKED": "1", "GDN_FUSE": "1", "GDN_FUSE_GFX11": "1", "GDN_CHUNKED_MIN": "2048",
     "GDN_MMA": "0", "GDN_CHUNKED_SPLIT": "0", "RDNA3_WMMA_SWIZZLE": "0",
@@ -127,11 +130,15 @@ MTP_LIVE_ARM = "mtp-attn-live-chunks"
 MTP_LIVE_CAP = 32768
 PACKED_IDS_ARM = "mtp-q4-packed-ids"
 DF2_PREFIX_ARM = "df2-causal-prefix"
+DF2_PORT_FLAGS = {"df2-mask-reuse": "DF2_MASK_REUSE", "df2-warm-cap": "DF2_WARM_CAP"}
+DF2_ARMS = {DF2_PREFIX_ARM, *DF2_PORT_FLAGS}
+DF2_CONTROLS = {"AB_DECODE_PROBE": "1", "HIP_GRAPH": "1", "DF2_ATTN_MODE": "causal",
+                "DF2_FORK": "0", "DF2_SELECTOR_REUSE": "0"}
 T4_PROB_ARMS = {"mtp-unused-prob", PACKED_IDS_ARM}
 PLE_WINDOW_ARM = "ple-window-dedup"
 MTP_SERIAL_META_ARM = "mtp-serial-meta"
 PINNED_MTP_ARMS = MTP_R26_ARMS | {MTP_LIVE_ARM, PLE_WINDOW_ARM, MTP_SERIAL_META_ARM}
-PINNED_DECODE_ARMS = R26_DECODE_ARMS | PINNED_MTP_ARMS | {WIDE_MASK_ARM, PACKED_IDS_ARM, DF2_PREFIX_ARM}
+PINNED_DECODE_ARMS = R26_DECODE_ARMS | PINNED_MTP_ARMS | {WIDE_MASK_ARM, PACKED_IDS_ARM} | DF2_ARMS
 Q6_WIDE_CONTROLS = {
     "AB_DECODE_PROBE": "1", "RDNA_Q6K": "1", "RDNA_Q6K_V2": "0",
     "RDNA3_Q6K_HEAD_W32": "0", "RDNA3_Q6K_HEAD_DPP": "0", "RDNA3_NT_MOE_LOAD": "1",
@@ -160,10 +167,9 @@ PFG_CONTROLS = {
     "PF_F16": "0", "PF_KV_AB_PROBE": "1",
 }
 ARMS = {
-    DF2_PREFIX_ARM: ("DF2_CAUSAL_PREFIX", "0", "1", {
-        "AB_DECODE_PROBE": "1", "HIP_GRAPH": "1", "DF2_ATTN_MODE": "causal",
-        "DF2_FORK": "0", "DF2_SELECTOR_REUSE": "0",
-    }),
+    DF2_PREFIX_ARM: ("DF2_CAUSAL_PREFIX", "0", "1", DF2_CONTROLS),
+    **{arm: (flag, "0", "1", {**DF2_CONTROLS, "DF2_CAUSAL_PREFIX": "0"})
+       for arm, flag in DF2_PORT_FLAGS.items()},
     MTP_SERIAL_META_ARM: ("MTP_SERIAL_META", "0", "1", {
         **MTP_R26_CONTROLS, "MTP_DIRECT_ROWS": "1", "MTP_MULTI_COPY": "1", "MTP_BATCH": "0",
         "MTP_CATCHUP_ALL": "0", "MTP_COMPACT_BIND": "0", "MTP_SHARE_Q81": "0", "MTP_RETAIN_SERIAL_TAIL": "0",
@@ -368,6 +374,8 @@ ARMS = {
     "qsa-merge-owner": ("QSA_MERGE_OWNER", "0", "1", {
         "ATTN_MERGE_V2": "1", "QSA_PHOTON_HIP": "0",
     }),
+    **{arm: ("PA_STAGE_ROWS", str(mode - 1), str(mode), QSA_STAGE_ROWS_CONTROLS)
+       for arm, mode in QSA_STAGE_ROWS_ARMS.items()},
     "pf-qsa-page-wave": ("PF_QSA_PAGE_WAVE", "0", "1", {**QSA_PAGE_WAVE_PF_CONTROLS, "PF_KV_PAGED": "0"}),
     "pf-qsa-paged-wave": ("PF_QSA_PAGE_WAVE", "0", "1", {
         **QSA_PAGE_WAVE_PF_CONTROLS, "PF_KV_PAGED": "1", "PF_KV_PAGE_CANDIDATES": "1", "KV_HOST_DMA": "1",
@@ -475,8 +483,9 @@ ARMS = {
     "profile": (None, None, None, {}),
 }
 # Keep the exact raw Q6 reducer active on *both* sides. Isolate the
-# 27-owner loads first, then change only the work per Wave32.
-Q6_LAYOUT_ARMS = {"q6-reduce-wide": 1, "q6-reduce-compact": 2}
+# 27-owner loads first, then rows per Wave32, bias correction, and lane exchange.
+Q6_LAYOUT_ARMS = {"q6-reduce-wide": 1, "q6-reduce-compact": 2, "q6-reduce-bias": 3,
+                  "q6-reduce-permlane": 4}
 for _arm, _layout in Q6_LAYOUT_ARMS.items():
     ARMS[_arm] = ("Q6_HEAD_REDUCE_LAYOUT", str(_layout - 1), str(_layout),
                   {**ARMS["q6-head-reduce"][3], "Q6_HEAD_REDUCE": "1"})
@@ -628,7 +637,7 @@ def measured_candidate_dispatch(arm, side, diagnostic, draft):
     if arm in Q6_LAYOUT_ARMS:
         prefix = "strata Q6 head reduce:"
         mode = Q6_LAYOUT_ARMS[arm] - int(side == "A")
-        marker = prefix + " gfx1101 2048x248320 T=1 rows=" + ("32", "32 layout=1", "160 layout=2")[mode]
+        marker = prefix + " gfx1101 2048x248320 T=1 rows=" + ("32", "32 layout=1", "160 layout=2", "160 layout=3", "160 layout=4")[mode]
         lines = [line for line in diagnostic.splitlines() if line.startswith(prefix)]
         require(lines == [marker], "missing, repeated or mismatched Q6 reduction layout")
         return True
@@ -913,7 +922,7 @@ def mtp_serial_meta_evidence(diagnostic, side, totals):
 
 
 def candidate_pair(arm, a, b):
-    if arm == DF2_PREFIX_ARM:
+    if arm in DF2_ARMS:
         require(all(a[k] == b[k] for k in ("speculation", "accepted_per_round", "df2_prefix_route")),
                 "DFlash2 pair changed draft ID/probability digest, acceptance, placement or completed route")
     if arm == MTP_SERIAL_META_ARM:
@@ -1295,7 +1304,7 @@ def validate_assets(a, prompts, arm=None, candidate=None, *, hash_cache=None, he
     pack, mtp = a.pack, a.mtp
     df2_pack = getattr(a, "df2_pack", None)
     df2_cap = getattr(a, "df2_cap", None)
-    df2 = arm == DF2_PREFIX_ARM
+    df2 = arm in DF2_ARMS
     if df2:
         require(df2_pack is not None and df2_cap in (4, 6) and mtp is None
                 and getattr(a, "inplace_receipt", None) and not getattr(a, "session3_controls", False),
@@ -1844,6 +1853,23 @@ def qsa_r17_rope_evidence(text, side, prompt_tokens):
     return dict(chunks=chunks, layers=10)
 
 
+def qsa_prefill_stage_rows_evidence(text, prompt_tokens, mode):
+    chunks = prefill_chunk_shape(text, prompt_tokens)
+    require(256 <= chunks[0] <= 65535, "staged QSA needs an eligible materialized-ID chunk")
+    prefix = "strata prefill: QSA staged rows "
+    expected = set()
+    pos = 0
+    for rows in chunks:
+        if 256 <= rows <= 65535:
+            for layer in range(3, 40, 4):
+                expected.add(f"{prefix}mode={mode} layer={layer} pos={pos} rows={rows} gated=1 fast=0")
+        pos += rows
+    actual = [line for line in text.splitlines() if line.startswith(prefix)]
+    require(len(actual) == len(expected) and set(actual) == expected,
+            "missing, duplicate or unmatched QSA staged-rows dispatch")
+    return dict(chunks=chunks, layers=10)
+
+
 def qsa_prefill_page_wave_evidence(text, side, prompt_tokens):
     chunks = prefill_chunk_shape(text, prompt_tokens)
     # The pinned Shelf selector elides complete 256-row tiles only.
@@ -2102,6 +2128,8 @@ def validate(a, *, hash_cache=None, prompt_cache=None, header_cache=None):
         require(slots is not None, "exact HC Up trial requires matched --expert-cache-slots")
     if a.arm in STRUCTURAL_PREFILL_ARMS:
         require(slots is not None, "structural Prefill trial requires matched --expert-cache-slots")
+    if a.arm in QSA_STAGE_ROWS_ARMS:
+        require(not a.kv_resident, "staged QSA trial needs the nonpaged resident KV control")
     if a.arm in PFG_ARMS:
         require(getattr(a, "inplace_receipt", None) and not a.decode_bin_tokens,
                 "shared PFG needs content-pinned in-place assets and untraced timing")
@@ -2162,7 +2190,7 @@ def validate(a, *, hash_cache=None, prompt_cache=None, header_cache=None):
                     "ple-key-reuse": 8191, "gdn-decay-once": 8191, "h11p-pair-prefix": 8191,
                     **dict.fromkeys(H11P_SHORT_PREFIX, 8191),
                     "gdn-conv-bundle": 8191, "moe-route-wave8": 8191, H11P_TAIL_ARM: 8191, H11P_SCALE_ARM: 8191, **dict.fromkeys(H11P_FOLD_ARMS, 8191), **dict.fromkeys(PFG_ARMS, 8192), **dict.fromkeys(GDN_COMPOSED_ARMS, 8191),
-                    **dict.fromkeys(GDN_R17_KINDS, 8191), **dict.fromkeys(MOE_R17_KINDS.keys() | QSA_R17_ARMS, 8191)}[a.arm]
+                    **dict.fromkeys(GDN_R17_KINDS, 8191), **dict.fromkeys(MOE_R17_KINDS.keys() | QSA_R17_ARMS | QSA_STAGE_ROWS_ARMS.keys(), 8191)}[a.arm]
         require(len(prompt) - 1 >= min_rows, f"{a.arm} needs at least {min_rows} fresh Prefill rows")
     require(a.arm != "gdn-register-l2" or len(prompt) - 1 >= 4096,
             "GDN register L2 needs at least 4096 prefilled IDs")
@@ -2186,7 +2214,7 @@ def validate(a, *, hash_cache=None, prompt_cache=None, header_cache=None):
         require(getattr(a, "session3_controls", False) and not a.decode_bin_tokens,
                 "fixed T3 requires Session 3 controls and untraced timing (no draft probabilities)")
         require(len(prompt) + a.max_new + 2 <= a.max_context, "fixed T3 needs final-window headroom")
-    if a.arm == DF2_PREFIX_ARM:
+    if a.arm in DF2_ARMS:
         require(a.max_new >= 8 and len(prompt) + a.max_new + a.df2_cap - 1 <= a.max_context,
                 "DFlash2 cap trial needs at least 8 outputs and full last-window context headroom")
     if a.arm in T4_PROB_ARMS:
@@ -2199,7 +2227,7 @@ def validate(a, *, hash_cache=None, prompt_cache=None, header_cache=None):
 
 
 def engine_command(a, profile, extra, *, spec=3, plain=False):
-    if getattr(a, "arm", None) == DF2_PREFIX_ARM:
+    if getattr(a, "arm", None) in DF2_ARMS:
         draft = ["--draft", "dflash2", "--draft-model", a.df2_pack, "--draft-fallback", "none",
                  "--mtp-draft-vocab", a.vocab, "--draft-tap", "block-input"]
     else:
@@ -2207,7 +2235,7 @@ def engine_command(a, profile, extra, *, spec=3, plain=False):
     cache = getattr(a, "uniform_slot_budget", None) or getattr(a, "expert_cache_slots", None) or "auto"
     resident = getattr(a, "kv_resident", 0)
     kv = ["--kv-resident", resident] if resident else []
-    prefill = 8192 if getattr(a, "arm", None) in {"gdn-conv-bundle", "gdn-conv-bundle-norm", "gdn-bundle-inline-gate", "gdn-inline-gate-history", *PFG_ARMS} else 16384
+    prefill = 8192 if getattr(a, "arm", None) in {"gdn-conv-bundle", "gdn-conv-bundle-norm", "gdn-bundle-inline-gate", "gdn-inline-gate-history", *PFG_ARMS, *QSA_STAGE_ROWS_ARMS} else 16384
     return list(map(str, (a.binary, "--pack", a.pack, "--native", a.native,
                           "--ple-gguf", a.ple, "--ple-io", "direct",
                           "--expert-profile", profile, "--expert-cache", cache,
@@ -2220,7 +2248,7 @@ def command(a, side):
     profile = a.candidate_profile if side == "B" and a.arm == "profile" else a.profile
     spec, suffix = spec_settings(a.arm, side)
     plain = plain_mode(a, side)
-    if a.arm == DF2_PREFIX_ARM:
+    if a.arm in DF2_ARMS:
         spec, suffix = a.df2_cap, 0
     if a.arm in T4_PROB_ARMS:
         spec = 4
@@ -2239,7 +2267,7 @@ def command(a, side):
         extra += ["--mtp-max-t", 3, "--lookup-max-t", 0]
     if a.arm == MTP_LIVE_ARM:
         extra += ["--mtp-window", MTP_LIVE_CAP]
-    if a.arm == DF2_PREFIX_ARM:
+    if a.arm in DF2_ARMS:
         extra += ["--draft-cap", spec, "--mtp-max-t", spec, "--draft-conf", 0, "--spec-min-p", 0,
                   "--lookup-chain", 0, "--lookup-max-t", 0, "--adapt-every", 0, "--adapt-swaps", 0,
                   "--no-prefill-borrow", "--pipeline-windows", 0]
@@ -2559,10 +2587,25 @@ def accepted_per_round(text, rounds, width, accepted):
     return hist
 
 
+def df2_port_receipt(arm, diagnostic, side, cap):
+    mode = int(side == "B")
+    if arm == "df2-mask-reuse":
+        got = tuple(map(int, _one_receipt(diagnostic, "strata dflash2: mask reuse=",
+                                        r"([01]) width=(\d+) rows=(\d+)")))
+        require(got == (mode, 2048, 2 if mode else 8), "DFlash2 mask reuse used a different embed path")
+        return dict(mode=mode, width=got[1], embedding_rows=got[2])
+    if arm == "df2-warm-cap":
+        got = tuple(map(int, _one_receipt(diagnostic, "strata dflash2: warm cap=",
+                                        r"([01]) prepared=(\d+) drafts=(\d+)")))
+        require(got == (mode, cap if mode else 8, cap - 1), "DFlash2 warmup used a different cap")
+        return dict(mode=mode, warmed=got[1], drafts=got[2])
+    raise ValueError(f"unknown DFlash2 port arm: {arm}")
+
+
 def df2_prefix_evidence(output, diagnostic, side, cap, vocab, count):
     gpu = native_gpu_evidence(diagnostic, required=True)
-    counter(diagnostic, r"strata generate: DFlash2 drafter on \(.+, graphs captured in \d+ ms\), "
-                        r"no MTP layer is loaded \(--draft-fallback none\)$")
+    capture_ms = int(counter(diagnostic, r"strata generate: DFlash2 drafter on \(.+, graphs captured in (\d+) ms\), "
+                                         r"no MTP layer is loaded \(--draft-fallback none\)$"))
     subset = int(counter(diagnostic, r"strata dflash2: (\d+)-token draft head \([\d.]+ MiB\), "
                                     r"drafter \d+ MiB of VRAM \(Q4_0 weights\)$"))
     require(subset == vocab and re.search(r"^strata dflash2: selector codebooks: Q4_0 rows ", diagnostic, re.M)
@@ -2581,7 +2624,7 @@ def df2_prefix_evidence(output, diagnostic, side, cap, vocab, count):
     require((mode, physical, active, drafts, layers, ineligible) == (int(side == "B"), 8, cap, cap-1, 1, 0)
             and 0 < completed == totals["rounds"] - 1 and totals["drafts"] == completed * drafts,
             "DFlash2 prefix did not cover every final-layer graph replay at the requested cap")
-    return dict(speculation=totals, accepted_per_round=hist,
+    return dict(speculation=totals, accepted_per_round=hist, df2_capture_ms=capture_ms,
                 df2_prefix_route=dict(gpu=gpu, completed=completed, active_rows=active, digest=values[-1]))
 
 
@@ -2879,7 +2922,7 @@ def run(a, *, hash_cache=None, prompt_cache=None, header_cache=None, dump_dir=No
         },
         "status": "dry-run" if a.dry_run else "incomplete",
     }
-    if a.arm == DF2_PREFIX_ARM:
+    if a.arm in DF2_ARMS:
         report.pop("mtp_expert_layout")
         report["df2_cap"] = a.df2_cap
     if getattr(a, "parallel_input_hash", False):
@@ -2978,7 +3021,7 @@ def run(a, *, hash_cache=None, prompt_cache=None, header_cache=None, dump_dir=No
         if plain:
             require(not re.search(r"^strata mtp:|^strata generate: DFlash2 drafter on", diagnostic, re.M),
                     "plain run loaded a drafter")
-        elif a.arm != DF2_PREFIX_ARM:
+        elif a.arm not in DF2_ARMS:
             require(f"draft head over {draft} tokens " in diagnostic, "draft subset not confirmed")
             if report["mtp_expert_layout"] == "Q4_K/Q4_K":
                 require(re.search(r"^strata mtp: draft layer loaded \(native Q4_K/Q4_K\),", diagnostic, re.M),
@@ -3039,9 +3082,12 @@ def run(a, *, hash_cache=None, prompt_cache=None, header_cache=None, dump_dir=No
             metrics["joined_ple_rows"] = ple_flight_join_evidence(output, side, timed=dump is None)
         if a.arm == "ple-dense-read":
             metrics["dense_ple_reads"] = ple_dense_evidence(output, side)
-        if a.arm == DF2_PREFIX_ARM:
+        if a.arm in DF2_ARMS:
             require(not getattr(a, "stop_eos", False), "DFlash2 cap trial requires the full generation budget")
-            metrics.update(df2_prefix_evidence(output, diagnostic, side, a.df2_cap, draft, count))
+            prefix_side = "A" if a.arm in DF2_PORT_FLAGS else side
+            metrics.update(df2_prefix_evidence(output, diagnostic, prefix_side, a.df2_cap, draft, count))
+            if a.arm in DF2_PORT_FLAGS:
+                metrics["df2_port_route"] = df2_port_receipt(a.arm, diagnostic, side, a.df2_cap)
         elif a.arm in SPEC_ARMS:
             metrics["speculation"] = read_speculation(output, spec_settings(a.arm, side)[0], count=count)
         else:
@@ -3157,6 +3203,10 @@ def run(a, *, hash_cache=None, prompt_cache=None, header_cache=None, dump_dir=No
             elif a.arm == H11P_TAIL_ARM:
                 schedule = _h11p_batch_receipts(diagnostic, len(prompt), kind="B tail zero",
                     mode=int(side == "B"), gu_types={18, 21}, down_types={18, 21}, minimum=32768)
+            elif a.arm in QSA_STAGE_ROWS_ARMS:
+                native_gpu_evidence(diagnostic, required=True)
+                mode = QSA_STAGE_ROWS_ARMS[a.arm] - int(side == "A")
+                schedule = qsa_prefill_stage_rows_evidence(diagnostic, len(prompt), mode)
             elif a.arm == "pf-qsa-page-wave":
                 native_gpu_evidence(diagnostic, required=True)
                 schedule = qsa_prefill_page_wave_evidence(diagnostic, side, len(prompt))
@@ -3271,7 +3321,7 @@ def run(a, *, hash_cache=None, prompt_cache=None, header_cache=None, dump_dir=No
         dump_stamps.append(stamp)
     report["quality_runs"] = quality_runs
     candidate_pair(a.arm, *quality_runs)
-    exact = a.arm in DRAFT_PREFILL_ARMS | {DF2_PREFIX_ARM, "fetch-rebase", "mmvf-tile2", "mmvf-index-kq", "qsa-wave-rank",
+    exact = a.arm in DRAFT_PREFILL_ARMS | DF2_ARMS | {"fetch-rebase", "mmvf-tile2", "mmvf-index-kq", "qsa-wave-rank",
                       "lt-warm", "ple-q8-transfer", "ple-q8-image", "ple-q8-groups", "shelf-qsa-dense", "shelf-qsa-wave", "qsa-compact",
                       "ple-compact-plan", "ple-flight-join", "ple-dense-read", "kv-paged-prefill", "kv-page-candidates",
                       "qsa-score-slab", "qsa-pair-reload", "gdn-commit-factors",
@@ -3313,8 +3363,10 @@ def run(a, *, hash_cache=None, prompt_cache=None, header_cache=None, dump_dir=No
         metrics = ("prefill", "decode", "ttft_ms", "prefill_ms", "decode_ms")
         if getattr(a, "decode_wall_receipt", False):
             metrics += ("decode_wall_us", "final_drain_us", "committed_per_wall_second")
-        if a.arm == "lt-warm":
+        if a.arm == "lt-warm" or a.arm in DF2_ARMS:
             metrics += ("process_seconds",)
+        if a.arm in DF2_ARMS:
+            metrics += ("df2_capture_ms",)
         for metric in metrics:
             values = [r[metric] for r in report["runs"] if r["side"] == side]
             report["summary"][side][metric] = {

@@ -151,6 +151,9 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
     if (const int mode = moe_metadata_mode(std::getenv("STRATA_PF_LM_CSR_COMPACT"));
         mode >= 0 && !m.pp && LB == 0 && LE == L && moe_metadata_gfx1101()) lm_csr_mode = mode;
 #endif
+    // The compact admission above also checks device and pipeline topology.
+    const int lm_weight_mode = lm_csr_mode == 1
+        ? moe_metadata_mode(std::getenv("STRATA_PF_LM_DEVICE_WEIGHTS")) : -1;
     const bool lm_csr_probe = lm_csr_mode >= 0 &&
         moe_metadata_mode(std::getenv("STRATA_PF_KV_AB_PROBE")) == 1;
     const bool lm_mmq_tier_sort = detail::mmq_tier_sort_requested();

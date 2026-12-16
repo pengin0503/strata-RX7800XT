@@ -373,7 +373,11 @@ class PickSlot(unittest.TestCase):
         self.assertEqual(e._slot_prefix(0, prompt, {}), e.BRANCH_BOUNDARY_MIN)
         with mock.patch.object(e, "_slot_prefix", wraps=e._slot_prefix) as prefix:
             self.assertEqual(e.pick_slot(prompt), 0)
-            self.assertEqual(prefix.call_count, 2)   # once per free slot, not a second scan for the winner
+            self.assertEqual(prefix.call_count, 1)   # slot 1 cannot reach the winning boundary
+        e.slot_held[1] = [51] * (e.BRANCH_BOUNDARY_MIN + 1)
+        with mock.patch.object(e, "_slot_prefix", wraps=e._slot_prefix) as prefix:
+            self.assertEqual(e.pick_slot(prompt), 0)
+            self.assertEqual(prefix.call_count, 2)   # a possible competitor is still scanned, once
         e.inkling_engine = True
         e.slot_busy[0] = True
         e.slot_prompt[0] = held

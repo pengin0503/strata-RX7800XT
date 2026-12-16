@@ -10,6 +10,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <numeric>
 #include <random>
 #include <vector>
 
@@ -87,6 +88,43 @@ int main() {
             if (!exact(rb.down(control.size()), actual)) { std::fprintf(stderr, "combine T=%d fp16=%d differs\n", T, int(fp16)); return 1; }
             for (size_t i = s.size(); i < actual.size(); ++i) if (actual[i] != 17.0f) return 1;
         }
+        // Compare per-group accumulators directly (including inactive tokens
+        // and tail sentinels), so errors cannot cancel across partial groups.
+        std::iota(slots.begin(), slots.end(), 0);
+        for (int group : {K, T*K}) {
+            if (group == K) std::shuffle(slots.begin(), slots.end(), rng);
+            else std::reverse(slots.begin(), slots.end());
+            std::vector<float> initial = s;
+            initial.resize(s.size()+guard, 11.f);
+            rb.up(initial); ob.up(initial);
+            const int routes = int(slots.size());
+            Device<int32_t> meta(2*routes+1), packed(routes), ordered(routes);
+            Device<float> w_ref(routes);
+            std::vector<int32_t> slot(T, -1), fill;
+            for (int first = 0; first < routes; first += group) {
+                std::vector<int32_t> ids(group), coded(group), ut(2*group+1), ut_ref(2*group+1);
+                std::vector<int32_t> rows(group), words(group);
+                std::vector<float> w0(group), ws(group);
+                for (int r = 0; r < group; ++r) {
+                    coded[r] = slots[first+r]; ids[r] = coded[r] / K;
+                    w0[r] = weights[coded[r]];
+                }
+                const int nu = detail::mmq_compact_csr(ids.data(), w0.data(), group, slot, fill,
+                                                       ut_ref.data(), rows.data(), ws.data());
+                if (nu != detail::mmq_device_weight_csr(coded.data(), group, slot, fill, ut.data(), words.data())
+                    || coded != ids || ut_ref != ut) return 1;
+                meta.up(ut); packed.up(words); ordered.up(rows); w_ref.up(ws);
+                moe_scatter_add(dd.p + first*N, meta.p, meta.p+nu, ordered.p, w_ref.p, nu, rb.p, stream);
+                moe_scatter_device_weights(dd.p + first*N, meta.p, meta.p+nu, packed.p, dw.p, nu, ob.p, stream);
+                ck(hipStreamSynchronize(stream));
+                const auto actual = ob.down(initial.size());
+                if (!exact(rb.down(initial.size()), actual) ||
+                    !std::equal(actual.begin()+s.size(), actual.end(), initial.begin()+s.size())) {
+                    std::fprintf(stderr, "LM gather T=%d first=%d group=%d differs\n", T, first, group);
+                    return 1;
+                }
+            }
+        }
         int32_t *host = nullptr, *mapped = nullptr;
         ck(hipHostMalloc(&host, (slots.size()+guard)*sizeof(int32_t), hipHostMallocMapped));
         ck(hipHostGetDevicePointer(reinterpret_cast<void**>(&mapped), host, 0));
@@ -162,5 +200,5 @@ int main() {
         ck(hipHostFree(host));
     }
     ck(hipStreamDestroy(stream));
-    std::puts("PASS MoE combine FP16/FP32 and mapped router IDs: 5 chunk shapes");
+    std::puts("PASS MoE combine FP16/FP32, LM device weights and mapped router IDs: 5 chunk shapes");
 }

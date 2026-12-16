@@ -95,6 +95,67 @@ void bench_reset() {
 }
 
 void unit_tests() {
+    {   // True hash collision, not just a shared home. The first and last
+        // terms of trigram_key cancel for the second trigram below.
+        static_assert(1134903170ull * 0x9E3779B97F4A7C15ull == (0xb87296d5ull << 1));
+        SuffixDrafter d(3, 64, 32);
+        std::vector<int64_t> h{0, 7, 0, 123};
+        for (int i = 0; i < 3; ++i) h.insert(h.end(), {1134903170, 7, -1200449835, 300+i});
+        h.insert(h.end(), {0, 7, 0});
+        d.set_prompt(h);
+        int32_t out[2]{};
+        check(!d.propose(1, out), "legacy hash collision consumes a way but cannot manufacture a match");
+        h.erase(h.begin() + 12, h.begin() + 16);
+        d.set_prompt(h);
+        check(d.propose(1, out) == 1 && out[0] == 123, "rollback restores evicted colliding key");
+    }
+    {   // Prompt edits can expose older (previously evicted) occurrences. Compare
+        // the live and pending four-way views after deleting and replacing tails.
+        SuffixDrafter d(3, 64, 40960 + 4096);
+        check(d.index_bytes() <= 768 * 1024, "position index and occurrence links fit 768 KiB at 40K");
+        std::vector<int64_t> h;
+        for (int i = 0; i < 100; ++i) h.insert(h.end(), {i, 7, 8, 9, i + 200});
+        d.set_prompt(h);
+        int32_t out[8]{};
+        for (int n = 99; n >= 2; --n) {
+            h.resize(5 * n - 1);
+            d.set_prompt(h);
+            check(d.propose(1, out) == 1 && out[0] == 200 + n - 2, "shrink exposes latest committed continuation");
+            h.push_back(n + 700);
+            d.set_prompt(h);
+            const int32_t pending[] = {7,8,9};
+            check(d.propose_after(pending, 3, 1, out) == 1 && out[0] == n + 700,
+                  "edited continuation supersedes previous turn");
+        }
+    }
+    {   // Wraparound clusters, duplicate keys and nearly full tables. A
+        // reverse removal must leave a fresh table's exact candidate order.
+        uint32_t seed = 731;
+        auto next = [&]() { seed = 1664525u * seed + 1013904223u; return seed >> 12; };
+        for (int consensus : {0, 5}) {
+            SuffixDrafter warm(3, 64, 32);
+            warm.set_consensus(consensus);
+            std::vector<int64_t> ids(60);
+            for (auto& id : ids) id = next() % 5;
+            for (int j = 0; j < 1024; ++j) {
+                const size_t edit = next() % 26 + 1;
+                ids.resize(60 - edit);
+                if (j % 3 == 0) warm.set_prompt(ids);
+                for (size_t i = 0; i < edit; ++i) ids.push_back(next() % 5);
+                warm.set_prompt(ids);
+                SuffixDrafter fresh(3, 64, 32);
+                fresh.set_consensus(consensus);
+                fresh.set_prompt(ids);
+                for (int k = 0; k <= 4; ++k) {
+                    int32_t a[8]{}, b[8]{}, pending[] = {1,2,3,4};
+                    const int n = warm.propose_after(pending, k, 8, a);
+                    check(n == fresh.propose_after(pending, k, 8, b) &&
+                          warm.last_match() == fresh.last_match() && warm.last_source() == fresh.last_source() &&
+                          std::equal(a, a + n, b), "edited index matches fresh lookup and consensus");
+                }
+            }
+        }
+    }
     {   // Decimal parsing and formatting must stay integer-exact even
         // when a float round-trip would collapse all these samples.
         std::vector<int32_t> h{25};

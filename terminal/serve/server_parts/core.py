@@ -2,6 +2,7 @@
 so every caller and test still reaches them as `serve.server.<name>`."""
 from __future__ import annotations
 
+from array import array
 import codecs
 import io
 import math
@@ -147,6 +148,13 @@ class StopMatcher:
     """Cuts the answer's text at the first stop string.  Text that could still be the start of a stop string is held
     back (only that tail, never more), so a stop string split across tokens or chunks is still found and never sent."""
 
+    def __new__(cls, stops: list[str]):
+        # Keep the normal small-stop hot path unchanged. Cap the table at
+        # 256 KiB, and use it only for a single long delimiter.
+        if cls is StopMatcher and len(stops) == 1 and 64 <= len(stops[0]) <= 65536:
+            return object.__new__(_LongStopMatcher)
+        return object.__new__(cls)
+
     def __init__(self, stops: list[str]):
         self.stops, self.held, self.hit = tuple(dict.fromkeys(stops)), "", None
         self._initials = frozenset(s[0] for s in self.stops if s)
@@ -212,6 +220,90 @@ class StopMatcher:
 
     def flush(self) -> str:
         held, self.held = self.held, ""
+        return held
+
+
+class _LongStopMatcher(StopMatcher):
+    """Incremental KMP for a single long delimiter with overlapping prefixes."""
+
+    def __init__(self, stops: list[str]):
+        self.stops = tuple(stops)
+        self.hit = None
+        self._long_stop_matched = 0
+        self._long_stop_fail = None
+
+    @property
+    def held(self) -> str:
+        return self.stops[0][:self._long_stop_matched] if self._long_stop_matched else ""
+
+    def push(self, text: str) -> str:
+        if self.hit is not None or not text:
+            return ""
+        stop = self.stops[0]
+        # The pending text is exactly stop[:matched]. Do not reconstruct
+        # or rescan it just because another fragment arrived.
+        pending = matched = self._long_stop_matched
+        size = len(stop)
+        start = 0
+        if not matched:
+            # A large unsplit chunk can search for full matches in C. Once
+            # ruled out, only its last size-1 characters may need holdback.
+            if len(text) >= size:
+                found = text.find(stop)
+                if found >= 0:
+                    self.hit = stop
+                    return text[:found]
+                start = len(text) - size + 1
+            start = text.find(stop[0], start)
+            if start < 0:
+                return text
+        # Pure continuation cannot require a failure link. Compare it in C,
+        # and leave the bounded table unallocated until actual overlap.
+        room = size - matched
+        available = len(text) - start
+        piece = text if not start and available <= room else text[start:start + room]
+        if stop.startswith(piece, matched):
+            finished = available >= room
+            self._long_stop_matched = 0 if finished else matched + available
+            if finished:
+                self.hit = stop
+            return text[:start] if start else ""
+        fail = self._long_stop_fail
+        end = len(text)
+        for i in range(start, end):
+            c = text[i]
+            while matched and stop[matched] != c:
+                if matched == 1:
+                    matched = 0
+                    break
+                if fail is None:
+                    self._long_stop_fail = fail = array("I", [0])
+                if len(fail) < matched:
+                    k = fail[-1]
+                    for j in range(len(fail), matched):
+                        key = stop[j]
+                        while k and stop[k] != key:
+                            k = fail[k - 1]
+                        if stop[k] == key:
+                            k += 1
+                        fail.append(k)
+                matched = fail[matched - 1]
+            if stop[matched] == c:
+                matched += 1
+                if matched == size:
+                    self.hit = stop
+                    end = i + 1
+                    break
+        safe = pending + end - matched
+        self._long_stop_matched = 0 if self.hit is not None else matched
+        if safe <= pending:
+            return stop[:safe] if safe else ""
+        return (stop[:pending] + text[:safe - pending]
+                if pending else text[:safe])
+
+    def flush(self) -> str:
+        held = self.held
+        self._long_stop_matched = 0
         return held
 
 

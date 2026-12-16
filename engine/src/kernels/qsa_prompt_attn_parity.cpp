@@ -345,7 +345,7 @@ int run(int fmt, int64_t ctx, int64_t nq, int reps) {   // fmt 1 int8, 0 fp16, 2
 }  // namespace
 
 #if defined(STRATA_USE_HIP) && defined(__linux__)
-int identity_stage_parity(bool page_wave) {
+int identity_stage_parity(bool page_wave, bool staged = false, bool fast = false) {
     cudaDeviceProp props{};
     int devices = 0;
     if (cudaGetDeviceCount(&devices) != cudaSuccess || !devices ||
@@ -354,7 +354,8 @@ int identity_stage_parity(bool page_wave) {
     const auto s = k::qsa_real_shapes();
     if (s.n_head != 16 || s.n_head_kv != 2 || s.head_dim != 256 || s.page_size != 4) return 77;
     setenv("STRATA_HIP_WMMA", "1", 1);
-    setenv("STRATA_PA_FAST", "0", 1);
+    setenv("STRATA_PA_FAST", fast ? "1" : "0", 1);
+    setenv("STRATA_PF_SWITCH_MIN_T", "0", 1);
     setenv("STRATA_PA_TRIM", "2", 1);
     setenv("STRATA_PA_RPF", "1", 1);
     setenv("STRATA_RDNA3_BF16_FA", "0", 1);
@@ -405,6 +406,12 @@ int identity_stage_parity(bool page_wave) {
             }
         }
     }
+    if (staged) {
+        for (int pg = 0; pg < pages; ++pg) table[pg] = pg % 13 == 1 ? -1 : (pg * 127) % pages;
+        // Keep arbitrary IDs, including duplicates and negative sentinels.
+        for (int t = 0; t < nq; ++t)
+            if (steps[t*k::kStepCount+k::kStepWidth] >= 33) sel[size_t(t)*cap+32] = sel[size_t(t)*cap+31];
+    }
     auto* table_d = up(table);
     auto* q_d = up(q);
     auto* qf_d = up(qf);
@@ -433,6 +440,12 @@ int identity_stage_parity(bool page_wave) {
     if (k::qsa_prompt_attn_identity_stage(q_d,p,sel_d,steps_d,cap,s,ad,nq,0,{},nullptr,1) ||
         k::qsa_prompt_attn_identity_stage(q_d,p,sel_d,steps_d,cap,s,ad,255,0,proof,nullptr,1) ||
         k::qsa_prompt_attn_identity_stage(q_d,p,sel_d,steps_d,cap,s,ad,nq,cells-nq+1,proof,nullptr,1)) return 1;
+    if (staged) {
+        auto invalid = s; invalid.page_size = 8;
+        if (k::qsa_prompt_attn_staged_rows(q_d,p,sel_d,steps_d,cap,invalid,ad,nq,nullptr,1) ||
+            k::qsa_prompt_attn_staged_rows(q_d,p,sel_d,steps_d,cap,s,ad,255,nullptr,2) ||
+            k::qsa_prompt_attn_staged_rows(q_d,p,sel_d,steps_d,cap,s,ad,nq,nullptr,3)) return 1;
+    }
     if (page_wave) {
         auto invalid = s; invalid.idx_block = 8;
         if (k::qsa_prompt_attn_page_wave(q_d,p,sel_d,steps_d,cap,invalid,ad,nq,nullptr,1) ||
@@ -440,26 +453,32 @@ int identity_stage_parity(bool page_wave) {
             k::qsa_prompt_attn_page_wave(q_d,p,sel_d,steps_d,cap,s,ad,nq,nullptr,2)) return 1;
     }
     for (int gate = 0; gate < 2; ++gate) {
-        // Check each matched path at full width, then replay mode 1
+        // Check each matched path at full width, then replay each candidate
         // over subgroups down to one row with the original logical T.
-        for (int pass = 0; pass < (page_wave ? 3 : 2); ++pass) {
-            const int mode = pass > 0;
+        for (int pass = 0; pass < (staged ? 5 : page_wave ? 3 : 2); ++pass) {
+            const int mode = (pass + 1) / 2;
             auto* out = gate ? nullptr : mode ? bd : ad;
             auto* hf = gate ? mode ? bhd : ahd : nullptr;
             auto* gate_input = gate ? qf_d : nullptr;
-            if (page_wave) {
+            if (page_wave || staged) {
                 for (int at = 0; at < nq;) {
-                    const int n = pass == 2 ? std::min(1 + at % 31, nq - at) : nq;
+                    const int n = pass > 0 && pass % 2 == 0 ? std::min(1 + at % 31, nq - at) : nq;
                     const auto off = size_t(at) * dim;
-                    if (!k::qsa_prompt_attn_page_wave(q_d+off,p,(mode ? candidate_ids : sel_d)+size_t(at)*cap,
-                            steps_d+at*k::kStepCount,cap,s,out ? out+off : nullptr,n,nullptr,mode,
-                            gate_input ? gate_input+2*off : nullptr,hf ? hf+off : nullptr,gate ? dim : 0,nq)) return 1;
+                    auto launch = [&](auto fn, auto... extra) {
+                        return fn(q_d+off,p,(mode ? candidate_ids : sel_d)+size_t(at)*cap,
+                                  steps_d+at*k::kStepCount,cap,s,out ? out+off : nullptr,n,nullptr,mode,
+                                  gate_input ? gate_input+2*off : nullptr,hf ? hf+off : nullptr,gate ? dim : 0,nq,extra...);
+                    };
+                    if (staged) {
+                        bool used_fast = !fast;
+                        if (!launch(k::qsa_prompt_attn_staged_rows, &used_fast) || used_fast != fast) return 1;
+                    } else if (!launch(k::qsa_prompt_attn_page_wave)) return 1;
                     at += n;
                 }
             } else if (!k::qsa_prompt_attn_identity_stage(q_d,p,sel_d,steps_d,cap,s,out,
                         nq,cells-nq,proof,nullptr,mode,gate_input,hf,gate ? dim : 0)) return 1;
-            if (pass == 1 && page_wave) {
-                ck(cudaDeviceSynchronize(), "full-width page wave");
+            if ((page_wave && pass == 1) || (staged && pass > 0 && pass < 4)) {
+                ck(cudaDeviceSynchronize(), "mapped prompt attention");
                 if (gate) {
                     ck(cudaMemcpy(ah.data(), ahd, ah.size()*2, cudaMemcpyDeviceToHost), "reference gate");
                     ck(cudaMemcpy(bh.data(), bhd, bh.size()*2, cudaMemcpyDeviceToHost), "candidate gate");
@@ -489,7 +508,8 @@ int identity_stage_parity(bool page_wave) {
             if (std::memcmp(a.data(), b.data(), a.size()*4) != 0) return 1;
         }
     }
-    if (page_wave) std::puts("QSA prefill page wave: 263 exact rows (raw and gated), poisoned interiors and remaps");
+    if (staged) std::puts("QSA shared rows: 263 exact rows (raw and gated), arbitrary IDs, misses and remaps");
+    else if (page_wave) std::puts("QSA prefill page wave: 263 exact rows (raw and gated), poisoned interiors and remaps");
     else std::puts("QSA staged identity: 263 exact rows (raw and gated), arbitrary IDs and masked cells");
     return 0;
 }
@@ -498,6 +518,8 @@ int identity_stage_parity(bool page_wave) {
 int main(int argc, char** argv) {
 #if defined(STRATA_USE_HIP) && defined(__linux__)
     if (argc > 1 && std::strcmp(argv[1], "--identity-stage") == 0) return identity_stage_parity(false);
+    if (argc > 1 && std::strcmp(argv[1], "--staged-rows") == 0) return identity_stage_parity(false, true);
+    if (argc > 1 && std::strcmp(argv[1], "--staged-rows-fast") == 0) return identity_stage_parity(false, true, true);
     if (argc > 1 && std::strcmp(argv[1], "--page-wave") == 0) return identity_stage_parity(true);
 #endif
 #if defined(__HIP_PLATFORM_AMD__)

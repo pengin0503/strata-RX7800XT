@@ -246,8 +246,13 @@ __global__ void qsa_gate_vec4_kernel(const float* __restrict__ attn, const float
     const size_t gate_index = size_t(tid) + size_t(head + 1) * (HD / 4);
     const float4 a = reinterpret_cast<const float4*>(attn)[tid];
     const float4 g = reinterpret_cast<const float4*>(q_full)[gate_index];
-    const float4 v = make_float4(qsa_gate_value(a.x, g.x), qsa_gate_value(a.y, g.y),
-                                 qsa_gate_value(a.z, g.z), qsa_gate_value(a.w, g.w));
+    float4 v = make_float4(qsa_gate_value(a.x, g.x), qsa_gate_value(a.y, g.y),
+                           qsa_gate_value(a.z, g.z), qsa_gate_value(a.w, g.w));
+#if defined(__HIP_PLATFORM_AMD__) && defined(__HIP_DEVICE_COMPILE__)
+    // Preserve the staged FP32 gate result before the Q8_1 sum. HIP can
+    // otherwise contract the final product with the first reduction add.
+    asm("" : "+v"(v.x), "+v"(v.y), "+v"(v.z), "+v"(v.w));
+#endif
     store_q81_vec4(v, y, tid >> 3, tid & 7, true);
 }
 

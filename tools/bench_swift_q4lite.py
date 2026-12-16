@@ -1843,6 +1843,10 @@ def expert_placement(text, slots):
 
 def validate(a, *, hash_cache=None, prompt_cache=None, header_cache=None):
     slots = getattr(a, "expert_cache_slots", None)
+    budget = getattr(a, "uniform_slot_budget", None)
+    if budget is not None:
+        require(slots is not None and 0 < budget <= 40 * 256,
+                "uniform slot budget requires a fixed actual expert slot count and a valid budget")
     if a.arm in PINNED_DECODE_ARMS:
         require(slots is not None and getattr(a, "inplace_receipt", None) and not a.decode_bin_tokens
                 and getattr(a, "decode_wall_receipt", False),
@@ -1951,7 +1955,7 @@ def validate(a, *, hash_cache=None, prompt_cache=None, header_cache=None):
 
 def engine_command(a, profile, extra, *, spec=3, plain=False):
     draft = [] if plain else ["--mtp", a.mtp, "--mtp-draft-vocab", a.vocab]
-    cache = getattr(a, "expert_cache_slots", None) or "auto"
+    cache = getattr(a, "uniform_slot_budget", None) or getattr(a, "expert_cache_slots", None) or "auto"
     resident = getattr(a, "kv_resident", 0)
     kv = ["--kv-resident", resident] if resident else []
     prefill = 8192 if getattr(a, "arm", None) in {"gdn-conv-bundle", "gdn-conv-bundle-norm", *PFG_ARMS} else 16384
@@ -2981,6 +2985,8 @@ def parse_args(argv):
     parser.add_argument("--max-new", type=int, default=256)
     parser.add_argument("--max-context", type=int, default=32768)
     parser.add_argument("--kv-resident", type=int, default=0, help="explicit K/V streaming window, in cells")
+    parser.add_argument("--uniform-slot-budget", type=int,
+                        help="pass this uniform --expert-cache budget while verifying --expert-cache-slots actual slots")
     parser.add_argument("--expert-cache-slots", type=int, help="verify identical per-layer allocation; required for fixed-layout prefill arms")
     parser.add_argument("--lt-tuning", type=Path, help="gfx1101 calibration shared by both lt-warm runs")
     parser.add_argument("--compute-card", help="explicit cardN for the compute-profile arm only (may require privileges)")

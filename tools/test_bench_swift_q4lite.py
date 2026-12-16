@@ -231,6 +231,18 @@ print('prefill  2 tokens in 0.5 ms  ->  4221.60 tok/s  (time to first token 4.4 
 
 
 class SwiftBench(SwiftFiles):
+    def test_uniform_cache_budget_is_separate_from_actual_layer_slots(self):
+        args = bench.parse_args(self.args + ["--arm", "gdn-conv-bundle",
+                                            "--uniform-slot-budget", "5400", "--expert-cache-slots", "6160"])
+        for side in "AB":
+            cmd = bench.command(args, side)
+            self.assertEqual(cmd[cmd.index("--expert-cache") + 1], "5400")
+        self.assertEqual(args.expert_cache_slots, 6160)
+        args.expert_cache_slots = None
+        with self.assertRaisesRegex(ValueError, "uniform slot budget"):
+            bench.validate(args)
+
+
     def test_compact_stdout_verifies_before_receipt_and_rejects_duplicates(self):
         prefix = "start\n"
         suffix = "output  : 8 9\n"

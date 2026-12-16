@@ -1,0 +1,15 @@
+{
+  "inputs_sha256": {
+    "heretic-iq3xxs/heretic-iq3xxs-trunk40.gguf": "7805f21f19c8cdc471c6401111a8c75e7a66fcb155fb4092d9adef2fd99b1844",
+    "qwen4-mix-s/Qwen4-35B-A3B-PLE-Q8_0.gguf": "4123e1f2fbab2d0d6c820e1c83043209a2dabfa642841c243c4a97123b869422",
+    "heretic-iq3xxs/expert-profile-swift-heretic.bin": "622edcceac56157c68da47d4c8a607828fcecfd5dd3b61e381f179d4386f3c65",
+    "heretic-iq3xxs/draft_vocab_ja_code_95k.bin": "4dd208a0c5a8f944c856499a5cc8becbdaab2d5d235eff5abd7045aeb32107f2",
+    "heretic-iq3xxs/pack-heretic-iq3xxs/index.txt": "644379cbabe15d711d2166d36ad5e55c27beb341cd04e7b1e2692856488c3a7b",
+    "heretic-iq3xxs/pack-heretic-iq3xxs/dense.bin": "1e26656d382c3de670d23f31943852800a27743adf058b4bef27f846f537dfbd",
+    "heretic-iq3xxs/pack-heretic-iq3xxs/native_experts.txt": "b258fe80a5ce5125870d0b026a9e9c83cd8af3e15c3b391774ef2248805aaee3",
+    "heretic-iq3xxs/mtp-heretic/dense.txt": "1ed06ae9a88f9dec320c9f731d9707964e3aa4cc65f45df734fc0df637085fa3",
+    "heretic-iq3xxs/mtp-heretic/dense.bin": "f4f65cad0a3655304cbaaefb46ffa5b66ef754b6c16619f0f65ae64422b0c9f1",
+    "heretic-iq3xxs/mtp-heretic/experts.txt": "88d7b3e5c3a0c240555d35623a8dbdea0e523dc6a2618a35d24580f389aadd86",
+    "heretic-iq3xxs/mtp-heretic/experts.bin": "c123e97c0b9d763cb3954f72882f55e6d3319ca54f586571283e834df0298f4b"
+  }
+}

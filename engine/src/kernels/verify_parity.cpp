@@ -224,8 +224,11 @@ int test_gate_q8(std::mt19937& rng, cudaStream_t s, bool required) {
         check(cudaStreamSynchronize(s), "gate parity");
         if (fused) {
             ++ran;
-            if (down(ref, bytes) != down(out, bytes)) {
-                std::printf("gate Q8_1 mismatch head_dim=%d rows=%d\n", hd, rows);
+            const auto expected = down(ref, bytes), actual = down(out, bytes);
+            if (expected != actual) {
+                const auto offset = std::mismatch(expected.begin(), expected.end(), actual.begin()).first - expected.begin();
+                std::printf("gate Q8_1 mismatch head_dim=%d rows=%d byte=%zu expected=%u actual=%u\n",
+                            hd, rows, size_t(offset), unsigned(expected[offset]), unsigned(actual[offset]));
                 ++bad;
             }
         }

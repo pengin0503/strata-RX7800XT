@@ -1,5 +1,9 @@
 # Next Action — RX 7800 XT (`gfx1101`) Linux Runbook
 
+## Paused by owner on 2026-12-16 — no LoRA
+
+See [board results](RX7800XT_MEASURED_LEDGER.md#2026-12-16--linux-display-board-measurements-interrupted-by-owner). GDN bundle neutral. MoE wave8 incomplete, layer-major KV planned only. No jobs scheduled. On resumption preserve the measured binary, rebuild strata with the QSA rounding fix and rerun HIP tests, JA/code, KLD and 32K Needle before adoption. Restart MoE and KV with fresh output directories and matched binaries. Earlier LoRA plans are suspended.
+
 **Last Updated**: `2026-12-16`
 **Target Hardware**: AMD Radeon RX 7800 XT (`gfx1101`, 16 GiB VRAM) + AMD Ryzen 7 9700X (with iGPU) on **ASUS TUF GAMING B650-PLUS WIFI**
 **Preferred Ubuntu Target**: Permanent Ryzen 7 9700X iGPU display (board DP 1.4) + **headless RX 7800 XT (`15872 MiB` / `15.50 GiB`)** in `~/Strata`

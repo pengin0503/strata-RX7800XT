@@ -1,0 +1,411 @@
+{
+  "arm": "moe-route-wave8",
+  "repeats": 3,
+  "vram": {
+    "cap_mib": 15360,
+    "reason": "display default"
+  },
+  "profile": "Linux-ROCm10.2-display",
+  "decode_bin_tokens": 0,
+  "prompt_ids_sha256": "e4c1fc2a7e19cd38c177395caea7d9b5726b2b0594f03b00a673f58a63450a4c",
+  "draft_tokens": 95324,
+  "prompt_tokens": 8192,
+  "target_vocab": 248320,
+  "asset_layout": "native-gguf-in-place",
+  "mtp_expert_layout": "Q4_K/Q4_K",
+  "session3_controls": false,
+  "inputs": {
+    "/home/pengin0503/Strata/build-linux-gfx1101-q4lite/strata": {
+      "bytes": 68071816,
+      "mtime_ns": 1797418241002574495,
+      "sha256": "aaa9df688cb0107fa9c1c6744b4e4da8e0e563f162ca34bbc1d84d2994d0f2a5"
+    },
+    "/home/pengin0503/models/heretic-iq3xxs/heretic-iq3xxs-trunk40.gguf": {
+      "bytes": 15051128064,
+      "mtime_ns": 1797162196418140415,
+      "sha256": "7805f21f19c8cdc471c6401111a8c75e7a66fcb155fb4092d9adef2fd99b1844"
+    },
+    "/home/pengin0503/models/qwen4-mix-s/Qwen4-35B-A3B-PLE-Q8_0.gguf": {
+      "bytes": 21760488352,
+      "mtime_ns": 1797070206025321654,
+      "sha256": "4123e1f2fbab2d0d6c820e1c83043209a2dabfa642841c243c4a97123b869422"
+    },
+    "/home/pengin0503/models/heretic-iq3xxs/expert-profile-swift-heretic.bin": {
+      "bytes": 81944,
+      "mtime_ns": 1797334909183149470,
+      "sha256": "622edcceac56157c68da47d4c8a607828fcecfd5dd3b61e381f179d4386f3c65"
+    },
+    "/home/pengin0503/models/heretic-iq3xxs/draft_vocab_ja_code_95k.bin": {
+      "bytes": 381296,
+      "mtime_ns": 1797163407661575378,
+      "sha256": "4dd208a0c5a8f944c856499a5cc8becbdaab2d5d235eff5abd7045aeb32107f2"
+    },
+    "/home/pengin0503/models/heretic-iq3xxs/pack-heretic-iq3xxs/index.txt": {
+      "bytes": 79250,
+      "mtime_ns": 1797162201125987278,
+      "sha256": "644379cbabe15d711d2166d36ad5e55c27beb341cd04e7b1e2692856488c3a7b"
+    },
+    "/home/pengin0503/models/heretic-iq3xxs/pack-heretic-iq3xxs/dense.bin": {
+      "bytes": 1868714496,
+      "mtime_ns": 1797162201074141649,
+      "sha256": "1e26656d382c3de670d23f31943852800a27743adf058b4bef27f846f537dfbd"
+    },
+    "/home/pengin0503/models/heretic-iq3xxs/pack-heretic-iq3xxs/native_experts.txt": {
+      "bytes": 2674,
+      "mtime_ns": 1797162201798043858,
+      "sha256": "b258fe80a5ce5125870d0b026a9e9c83cd8af3e15c3b391774ef2248805aaee3"
+    },
+    "/home/pengin0503/models/heretic-iq3xxs/mtp-heretic/dense.txt": {
+      "bytes": 1642,
+      "mtime_ns": 1797162664646170125,
+      "sha256": "1ed06ae9a88f9dec320c9f731d9707964e3aa4cc65f45df734fc0df637085fa3"
+    },
+    "/home/pengin0503/models/heretic-iq3xxs/mtp-heretic/dense.bin": {
+      "bytes": 67713024,
+      "mtime_ns": 1797162664645272249,
+      "sha256": "f4f65cad0a3655304cbaaefb46ffa5b66ef754b6c16619f0f65ae64422b0c9f1"
+    },
+    "/home/pengin0503/models/heretic-iq3xxs/mtp-heretic/experts.txt": {
+      "bytes": 88,
+      "mtime_ns": 1797162664130911104,
+      "sha256": "88d7b3e5c3a0c240555d35623a8dbdea0e523dc6a2618a35d24580f389aadd86"
+    },
+    "/home/pengin0503/models/heretic-iq3xxs/mtp-heretic/experts.bin": {
+      "bytes": 452984832,
+      "mtime_ns": 1797162664129272097,
+      "sha256": "c123e97c0b9d763cb3954f72882f55e6d3319ca54f586571283e834df0298f4b"
+    },
+    "/home/pengin0503/Strata/docs/bench-results/swift-pin-20261216.json": {
+      "bytes": 1323,
+      "mtime_ns": 1797418535485366076,
+      "sha256": "06738390e90b896ddb067535b1ead9427002baa6abf9e1d519b8a807f4b43294"
+    },
+    "/tmp/board8k.ids": {
+      "bytes": 45322,
+      "mtime_ns": 1797418563732343387,
+      "sha256": "2fd8c20429c2357a367eeb085be38ba274c3e0d695c82d58c06b0ba068bc0ddc"
+    }
+  },
+  "commands": {
+    "A": [
+      "/home/pengin0503/Strata/build-linux-gfx1101-q4lite/strata",
+      "--pack",
+      "/home/pengin0503/models/heretic-iq3xxs/pack-heretic-iq3xxs",
+      "--native",
+      "/home/pengin0503/models/heretic-iq3xxs/heretic-iq3xxs-trunk40.gguf",
+      "--ple-gguf",
+      "/home/pengin0503/models/qwen4-mix-s/Qwen4-35B-A3B-PLE-Q8_0.gguf",
+      "--ple-io",
+      "direct",
+      "--expert-profile",
+      "/home/pengin0503/models/heretic-iq3xxs/expert-profile-swift-heretic.bin",
+      "--expert-cache",
+      "5400",
+      "--expert-cache-per-layer",
+      "--resident-experts",
+      "--kv",
+      "int8",
+      "--spec",
+      "5",
+      "--suffix-draft",
+      "0",
+      "--mtp-max-t",
+      "1",
+      "--lookup-max-t",
+      "0",
+      "--adapt-every",
+      "0",
+      "--adapt-swaps",
+      "0",
+      "--no-prefill-borrow",
+      "--prefill",
+      "16384",
+      "--max-context",
+      "32768",
+      "--greedy",
+      "--tokens-file",
+      "/tmp/board8k.ids",
+      "--max-new",
+      "64"
+    ],
+    "B": [
+      "/home/pengin0503/Strata/build-linux-gfx1101-q4lite/strata",
+      "--pack",
+      "/home/pengin0503/models/heretic-iq3xxs/pack-heretic-iq3xxs",
+      "--native",
+      "/home/pengin0503/models/heretic-iq3xxs/heretic-iq3xxs-trunk40.gguf",
+      "--ple-gguf",
+      "/home/pengin0503/models/qwen4-mix-s/Qwen4-35B-A3B-PLE-Q8_0.gguf",
+      "--ple-io",
+      "direct",
+      "--expert-profile",
+      "/home/pengin0503/models/heretic-iq3xxs/expert-profile-swift-heretic.bin",
+      "--expert-cache",
+      "5400",
+      "--expert-cache-per-layer",
+      "--resident-experts",
+      "--kv",
+      "int8",
+      "--spec",
+      "5",
+      "--suffix-draft",
+      "0",
+      "--mtp-max-t",
+      "1",
+      "--lookup-max-t",
+      "0",
+      "--adapt-every",
+      "0",
+      "--adapt-swaps",
+      "0",
+      "--no-prefill-borrow",
+      "--prefill",
+      "16384",
+      "--max-context",
+      "32768",
+      "--greedy",
+      "--tokens-file",
+      "/tmp/board8k.ids",
+      "--max-new",
+      "64"
+    ]
+  },
+  "env": {
+    "A": {
+      "STRATA_HIP_SAFE_CAP_MIB": "15360",
+      "STRATA_NATIVE_ROUTER_256": "1",
+      "STRATA_HC_Q8": "0",
+      "STRATA_KV_FP8": "0",
+      "STRATA_PF_DM16": "0",
+      "STRATA_PREFILL_CPU_SHARE": "0",
+      "STRATA_PREFILL_LAYER_MAJOR": "0",
+      "STRATA_KVA": "0",
+      "STRATA_PF_KV_AB_PROBE": "1",
+      "STRATA_PF_MOE_COMBINE_REUSE": "0",
+      "STRATA_PF_MOE_DIRECT_IDS": "0",
+      "STRATA_PF_MOE_GROUP_COPY_PAIR": "0",
+      "STRATA_PF_FUSED": "0",
+      "STRATA_PF_MOE_ROUTE_WAVE8": "0"
+    },
+    "B": {
+      "STRATA_HIP_SAFE_CAP_MIB": "15360",
+      "STRATA_NATIVE_ROUTER_256": "1",
+      "STRATA_HC_Q8": "0",
+      "STRATA_KV_FP8": "0",
+      "STRATA_PF_DM16": "0",
+      "STRATA_PREFILL_CPU_SHARE": "0",
+      "STRATA_PREFILL_LAYER_MAJOR": "0",
+      "STRATA_KVA": "0",
+      "STRATA_PF_KV_AB_PROBE": "1",
+      "STRATA_PF_MOE_COMBINE_REUSE": "0",
+      "STRATA_PF_MOE_DIRECT_IDS": "0",
+      "STRATA_PF_MOE_GROUP_COPY_PAIR": "0",
+      "STRATA_PF_FUSED": "0",
+      "STRATA_PF_MOE_ROUTE_WAVE8": "1"
+    }
+  },
+  "runs": [
+    {
+      "expert_file_reads": 0,
+      "expert_decode_file_reads": 0,
+      "expert_decode_file_mb": 0.0,
+      "expert_prefill_file_bytes": 0,
+      "decode": 62.88,
+      "decode_ms": 1017.9,
+      "prefill": 2231.35,
+      "prefill_ms": 3670.9,
+      "ttft_ms": 7304.0,
+      "speculation": {
+        "rounds": 64,
+        "width": 5,
+        "accepted": 0,
+        "drafts": 0
+      },
+      "accepted_per_round": [
+        64,
+        0,
+        0,
+        0,
+        0
+      ],
+      "structural_prefill_schedule": {
+        "chunks": [
+          8191
+        ],
+        "layers": 40
+      },
+      "expert_placement": {
+        "slots": 6160,
+        "gpu_gib": 6.78,
+        "ram_gib": 4.49,
+        "ram_mode": "page-locked",
+        "adaptive_swaps": false
+      },
+      "process_seconds": 27.708845105000364,
+      "side": "A",
+      "label": "1-A",
+      "swap_before": [
+        0,
+        0
+      ],
+      "swap_after": [
+        0,
+        0
+      ],
+      "pgmajfault_delta": 2572,
+      "swap_used_kib_before": 0,
+      "swap_used_kib_after": 0,
+      "zero_ssd_pass": true
+    }
+  ],
+  "kl_limit": 0.006,
+  "gates": {
+    "kld": {
+      "max": 0.0,
+      "limit": 0.006,
+      "pass": true
+    },
+    "zero_ssd": {
+      "pass": false,
+      "max_swap_used_kib": null
+    },
+    "needle": {
+      "required": "3/3",
+      "passed": null,
+      "total": null,
+      "pass": null,
+      "status": "not_run_in_ab_harness"
+    }
+  },
+  "status": "incomplete",
+  "parallel_input_hash": true,
+  "structural_prefill_schedule": {
+    "chunks": [
+      8191
+    ],
+    "layers": 40
+  },
+  "expert_placement": {
+    "slots": 6160,
+    "gpu_gib": 6.78,
+    "ram_gib": 4.49,
+    "ram_mode": "page-locked",
+    "adaptive_swaps": false
+  },
+  "quality_runs": [
+    {
+      "expert_file_reads": 0,
+      "expert_decode_file_reads": 0,
+      "expert_decode_file_mb": 0.0,
+      "expert_prefill_file_bytes": 0,
+      "decode": 39.03,
+      "decode_ms": 205.0,
+      "prefill": 2245.63,
+      "prefill_ms": 3647.5,
+      "ttft_ms": 7239.2,
+      "speculation": {
+        "rounds": 8,
+        "width": 5,
+        "accepted": 0,
+        "drafts": 0
+      },
+      "accepted_per_round": [
+        8,
+        0,
+        0,
+        0,
+        0
+      ],
+      "structural_prefill_schedule": {
+        "chunks": [
+          8191
+        ],
+        "layers": 40
+      },
+      "expert_placement": {
+        "slots": 6160,
+        "gpu_gib": 6.78,
+        "ram_gib": 4.49,
+        "ram_mode": "page-locked",
+        "adaptive_swaps": false
+      },
+      "process_seconds": 24.453770609999992,
+      "side": "A",
+      "label": "quality-A",
+      "swap_before": [
+        0,
+        0
+      ],
+      "swap_after": [
+        0,
+        0
+      ],
+      "pgmajfault_delta": 1091,
+      "swap_used_kib_before": 0,
+      "swap_used_kib_after": 0,
+      "zero_ssd_pass": true
+    },
+    {
+      "expert_file_reads": 0,
+      "expert_decode_file_reads": 0,
+      "expert_decode_file_mb": 0.0,
+      "expert_prefill_file_bytes": 0,
+      "decode": 39.6,
+      "decode_ms": 202.0,
+      "prefill": 2242.13,
+      "prefill_ms": 3653.2,
+      "ttft_ms": 7356.7,
+      "speculation": {
+        "rounds": 8,
+        "width": 5,
+        "accepted": 0,
+        "drafts": 0
+      },
+      "accepted_per_round": [
+        8,
+        0,
+        0,
+        0,
+        0
+      ],
+      "structural_prefill_schedule": {
+        "chunks": [
+          8191
+        ],
+        "layers": 40
+      },
+      "expert_placement": {
+        "slots": 6160,
+        "gpu_gib": 6.78,
+        "ram_gib": 4.49,
+        "ram_mode": "page-locked",
+        "adaptive_swaps": false
+      },
+      "process_seconds": 26.852761525999995,
+      "side": "B",
+      "label": "quality-B",
+      "swap_before": [
+        0,
+        0
+      ],
+      "swap_after": [
+        0,
+        0
+      ],
+      "pgmajfault_delta": 1673,
+      "swap_used_kib_before": 0,
+      "swap_used_kib_after": 0,
+      "zero_ssd_pass": true
+    }
+  ],
+  "quality_kl": [
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0
+  ]
+}

@@ -60,6 +60,9 @@ void bf16_gemv_fp32_mmvf_cols(const float* x, const uint16_t* w, float* y, int64
 /// the weight read once, every output bit-identical to its own single-row call.
 void bf16_gemv_fp32_mmvf_multi(const float* x, int64_t ldx, const uint16_t* w, float* y, int64_t ldy,
                                int64_t n_in, int64_t n_out, int n_tok, void* stream);
+/// One Wave32 per output row. Returns false without launching for unsupported shapes or alignment.
+bool bf16_gemv_fp32_mmvf_wave(const float* x, int64_t ldx, const uint16_t* w, float* y, int64_t ldy,
+                              int64_t n_in, int64_t n_out, int n_tok, void* stream);
 #if defined(__linux__) && defined(STRATA_USE_HIP)
 /// Opt-in K=2048, T=1/3 contiguous router (256, no query) or indexer (128+512).
 /// All buffers are disjoint. False leaves both outputs untouched, with no launch.

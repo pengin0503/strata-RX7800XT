@@ -1,0 +1,97 @@
+Test project /home/pengin0503/Strata/build-linux-gfx1101-q4lite
+      Start 30: hip_gdn_gram_once_parity
+ 1/33 Test #30: hip_gdn_gram_once_parity ...........   Passed    1.45 sec
+      Start 31: hip_gdn_decay_once_parity
+ 2/33 Test #31: hip_gdn_decay_once_parity ..........   Passed    1.07 sec
+      Start 32: hip_gdn_rms_share_parity
+ 3/33 Test #32: hip_gdn_rms_share_parity ...........   Passed    1.10 sec
+      Start 33: hip_gdn_conv_norm_once_parity
+ 4/33 Test #33: hip_gdn_conv_norm_once_parity ......   Passed    1.37 sec
+      Start 34: hip_gdn_gram_gate_parity
+ 5/33 Test #34: hip_gdn_gram_gate_parity ...........   Passed    1.10 sec
+      Start 35: hip_gdn_factors_once_parity
+ 6/33 Test #35: hip_gdn_factors_once_parity ........   Passed    1.08 sec
+      Start 36: hip_gdn_conv_bundle_parity
+ 7/33 Test #36: hip_gdn_conv_bundle_parity .........   Passed    4.12 sec
+      Start 37: hip_gdn_conv_bundle_norm_parity
+ 8/33 Test #37: hip_gdn_conv_bundle_norm_parity ....   Passed    1.39 sec
+      Start 38: hip_gdn_v_half_parity
+ 9/33 Test #38: hip_gdn_v_half_parity ..............   Passed    1.07 sec
+      Start 39: hip_prefill_h11p_products_parity
+10/33 Test #39: hip_prefill_h11p_products_parity ...   Passed    0.27 sec
+      Start 40: hip_prefill_h11p_scale_parity
+11/33 Test #40: hip_prefill_h11p_scale_parity ......   Passed    0.21 sec
+      Start 41: hip_prefill_moe_metadata_parity
+12/33 Test #41: hip_prefill_moe_metadata_parity ....   Passed    0.15 sec
+      Start 42: hip_gdn_direct_out_parity
+13/33 Test #42: hip_gdn_direct_out_parity ..........   Passed    1.07 sec
+      Start 43: hip_gdn_causal_p_parity
+14/33 Test #43: hip_gdn_causal_p_parity ............   Passed    1.08 sec
+      Start 44: hip_gdn_register_l2_parity
+15/33 Test #44: hip_gdn_register_l2_parity .........   Passed    0.60 sec
+      Start 45: hip_prefill_wmma_gemm_parity
+16/33 Test #45: hip_prefill_wmma_gemm_parity .......   Passed    0.50 sec
+      Start 46: hip_prefill_shared_pfg_parity
+17/33 Test #46: hip_prefill_shared_pfg_parity ......   Passed    0.38 sec
+      Start 47: hip_prefill_hcd_exact_parity
+18/33 Test #47: hip_prefill_hcd_exact_parity .......***Skipped   0.06 sec
+      Start 48: hip_prefill_gr_write_norm_parity
+19/33 Test #48: hip_prefill_gr_write_norm_parity ...   Passed    1.70 sec
+      Start 50: hip_qsa_identity_rows_parity
+20/33 Test #50: hip_qsa_identity_rows_parity .......   Passed    0.10 sec
+      Start 59: mmvq_fused_off
+21/33 Test #59: mmvq_fused_off .....................   Passed    0.11 sec
+      Start 60: mmvq_fused_plain_cached
+22/33 Test #60: mmvq_fused_plain_cached ............   Passed    0.21 sec
+      Start 61: mmvq_fused_plain_stream
+23/33 Test #61: mmvq_fused_plain_stream ............   Passed    0.22 sec
+      Start 62: mmvq_fused_plain_wave
+24/33 Test #62: mmvq_fused_plain_wave ..............   Passed    0.21 sec
+      Start 63: mmvq_fused_plain_rdna
+25/33 Test #63: mmvq_fused_plain_rdna ..............   Passed    0.21 sec
+      Start 69: mmvq_fused_parity_ts0
+26/33 Test #69: mmvq_fused_parity_ts0 ..............   Passed    0.56 sec
+      Start 70: mmvq_fused_parity_ts1
+27/33 Test #70: mmvq_fused_parity_ts1 ..............   Passed    0.58 sec
+      Start 80: verify_parity
+28/33 Test #80: verify_parity ......................***Failed    0.25 sec
+argmax_rows, row_top_prob_split: bitwise equal to the one-block kernels (ties, NaN, -inf, 1-8 rows on one scratch)
+copy_from_mapped_multi: bitwise equal to individual mapped copies (multi=1 and fallback=0, aligned + 1025w + 4B-aligned)
+quantize_q8_0_scaled: bitwise equal to CPU act_quant_q8_1 reference (zero, .5 ties, normal)
+mtp pair replay: PASS
+gate Q8_1 mismatch head_dim=128 rows=8
+gate Q8_1 mismatch head_dim=256 rows=1
+gate Q8_1: 6/6 fused cases exercised
+verify_parity: FAIL
+
+      Start 81: gr_parity
+29/33 Test #81: gr_parity ..........................   Passed    1.36 sec
+      Start 90: rope_parity
+30/33 Test #90: rope_parity ........................   Passed    0.06 sec
+      Start 91: rope_parity_fused
+31/33 Test #91: rope_parity_fused ..................   Passed    0.06 sec
+      Start 92: gr_parity_scalar_q81
+32/33 Test #92: gr_parity_scalar_q81 ...............   Passed    1.35 sec
+      Start 93: verify_parity_gate_wave32
+33/33 Test #93: verify_parity_gate_wave32 ..........***Failed    0.22 sec
+argmax_rows, row_top_prob_split: bitwise equal to the one-block kernels (ties, NaN, -inf, 1-8 rows on one scratch)
+copy_from_mapped_multi: bitwise equal to individual mapped copies (multi=1 and fallback=0, aligned + 1025w + 4B-aligned)
+quantize_q8_0_scaled: bitwise equal to CPU act_quant_q8_1 reference (zero, .5 ties, normal)
+mtp pair replay: PASS
+gate Q8_1 mismatch head_dim=128 rows=8
+gate Q8_1 mismatch head_dim=256 rows=1
+gate Q8_1: 6/6 fused cases exercised
+verify_parity: FAIL
+
+
+94% tests passed, 2 tests failed out of 33
+
+Total Test time (real) =  25.25 sec
+
+The following tests did not run:
+	 47 - hip_prefill_hcd_exact_parity (Skipped)
+
+The following tests FAILED:
+	 80 - verify_parity (Failed)
+	 93 - verify_parity_gate_wave32 (Failed)
+Errors while running CTest

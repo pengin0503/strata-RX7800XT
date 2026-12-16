@@ -1,5 +1,9 @@
 # AGY Last Handoff
 
+## Paused by owner on 2026-12-16 — no LoRA
+
+See [board results](RX7800XT_MEASURED_LEDGER.md#2026-12-16--linux-display-board-measurements-interrupted-by-owner). GDN bundle neutral. MoE wave8 incomplete, layer-major KV planned only. No jobs scheduled. On resumption preserve the measured binary, rebuild strata with the QSA rounding fix and rerun HIP tests, JA/code, KLD and 32K Needle before adoption. Restart MoE and KV with fresh output directories and matched binaries. Earlier LoRA plans are suspended.
+
 - **Timestamp (UTC)**: `2026-12-16T10:30:33+00:00`
 - **Repository**: `/home/pengin0503/Strata`
 

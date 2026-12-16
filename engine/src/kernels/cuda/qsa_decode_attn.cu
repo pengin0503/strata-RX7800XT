@@ -1,5 +1,6 @@
 // src/kernels/cuda/qsa_decode_attn.cu - see include/strata/kernels/qsa_decode_attn.hpp.
 #include "strata/kernels/qsa_decode_attn.hpp"
+#include "strata/kernels/qsa_merge_owner.hpp"
 #include "strata/core/sm75_series.hpp"
 #include "strata/core/sm120_series.hpp"
 #include "strata/core/geometry.hpp"
@@ -8,7 +9,7 @@
 #include "strata/kernels/octave_kv_gfx1101.hpp"
 #include "strata/kernels/mtp_attn_live_chunks.hpp"
 #include "strata/kernels/qsa_photon_hip_wave32.hpp"
-#if defined(STRATA_HIP_GFX906)
+#if defined(STRATA_USE_HIP)
 #include "strata/kernels/gfx_arch.hpp"
 #endif
 
@@ -134,7 +135,7 @@ constexpr int kMergeU = 4;              // 4 x float4 = 64B/thread in flight
 constexpr int kMergeU = 8;
 #endif
 
-template <int U>
+template <int U, bool OWNER = false>
 __global__ void STRATA_QSA_ATTN_LAUNCH_BOUNDS(kMergeThreads, 8)
 attn_merge_v2_kernel(const float* __restrict__ part_acc,
                      const float* __restrict__ part_m,
@@ -148,6 +149,7 @@ attn_merge_v2_kernel(const float* __restrict__ part_acc,
 
     const int width = __ldg(steps + (size_t) blockIdx.y * kStepCount + kStepWidth);
     const int n_act = (width > 0 && n_chunks > 0) ? min(n_chunks, (width - 1) / CHUNK + 1) : 0;
+    const bool owner = OWNER && qsa_merge_owner_active(n_act);
     const int h = blockIdx.x;
     const int kvh = h / G, hl = h % G;
     const int t = threadIdx.x;          // 0..63 (float4 index in [0..HD/4))
@@ -197,13 +199,13 @@ attn_merge_v2_kernel(const float* __restrict__ part_acc,
 #pragma unroll
             for (int u = 0; u < U; ++u) {
                 ww[u] = sm_w[k + u];
-                ll[u] = sm_l[k + u];
+                if (!owner) ll[u] = sm_l[k + u];
                 aa[u] = __ldg(pa4 + (size_t) (c0 + k + u) * G * kHd4);
             }
 #pragma unroll
             for (int u = 0; u < U; ++u) {
                 const bool live = (ww[u] >= 0.0f);
-                L     = live ? fmaf(ll[u],   ww[u], L)     : L;
+                if (!owner && live) L = fmaf(ll[u], ww[u], L);
                 acc.x = live ? fmaf(aa[u].x, ww[u], acc.x) : acc.x;
                 acc.y = live ? fmaf(aa[u].y, ww[u], acc.y) : acc.y;
                 acc.z = live ? fmaf(aa[u].z, ww[u], acc.z) : acc.z;
@@ -213,18 +215,19 @@ attn_merge_v2_kernel(const float* __restrict__ part_acc,
         for (int k = k_full; k < tile_n; ++k) {
             const float w = sm_w[k];
             if (w >= 0.0f) {
-                const float l = sm_l[k];
                 const float4 a = __ldg(pa4 + (size_t) (c0 + k) * G * kHd4);
-                L     = fmaf(l,   w, L);
+                if (!owner) L = fmaf(sm_l[k], w, L);
                 acc.x = fmaf(a.x, w, acc.x);
                 acc.y = fmaf(a.y, w, acc.y);
                 acc.z = fmaf(a.z, w, acc.z);
                 acc.w = fmaf(a.w, w, acc.w);
             }
         }
+        if (owner && lane == 0) L = qsa_merge_owner_fold(L, sm_l, sm_w, tile_n);
         if (c0 + kMergeThreads < n_act) STRATA_HIP_LDS_BARRIER();
     }
 
+    if (owner) L = __shfl_sync(0xffffffffu, L, 0, 32);
     const bool ok = (L > 0.0f && isfinite(L));
     const float4 out = ok ? make_float4(acc.x / L, acc.y / L, acc.z / L, acc.w / L)
                           : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
@@ -571,6 +574,22 @@ void dispatch_kv_mode(int kv_mode, Fn&& fn) {
     }
 }
 
+#if defined(__HIPCC__) && defined(__linux__) && !defined(STRATA_HIP_GFX906)
+bool qsa_merge_owner_gfx1101() {
+    int dev = 0;
+    if (hipGetDevice(&dev) != hipSuccess || dev < 0 || dev >= 64) { (void) hipGetLastError(); return false; }
+    static std::atomic<int> per_device[64]{};
+    int ok = per_device[dev].load(std::memory_order_relaxed);
+    if (!ok) {
+        hipDeviceProp_t p{};
+        if (hipGetDeviceProperties(&p, dev) != hipSuccess) { (void) hipGetLastError(); return false; }
+        ok = p.warpSize == 32 && gfx_arch_is(p.gcnArchName, "gfx1101") ? 1 : -1;
+        per_device[dev].store(ok, std::memory_order_relaxed);
+    }
+    return ok == 1;
+}
+#endif
+
 // the merge of `n_q` queries' partials: v2 = 0 attn_merge_kernel, 1 attn_merge_v2_kernel (bitwise the same output)
 void launch_merge(int v2, const float* part_acc, const float* part_m, const float* part_l, int n_chunks,
                   const int32_t* steps, float* attn, long long stride, unsigned n_head, unsigned n_q, cudaStream_t st,
@@ -579,6 +598,25 @@ void launch_merge(int v2, const float* part_acc, const float* part_m, const floa
                                                              nullptr, nullptr, 0, attn, n_head, n_q, st)) {
         return;
     }
+#if defined(__HIPCC__) && defined(__linux__) && !defined(STRATA_HIP_GFX906)
+    const char* opt = v2 == 1 ? std::getenv("STRATA_QSA_MERGE_OWNER") : nullptr;
+    const int observe = opt && (opt[0] == '0' || opt[0] == '1') && !opt[1] ? opt[0] - '0' : -1;
+    const bool use = n_q == 1 && n_head == 16 && G == 8 && qsa_merge_owner_active(n_chunks) &&
+                     (v2 == 2 || observe >= 0) && qsa_merge_owner_gfx1101();
+    if (use && observe >= 0) {
+        static thread_local bool reported[2]{};
+        if (!reported[observe]) {
+            std::fprintf(stderr, "strata qsa decode: merge owner mode=%d rows=1 heads=16 cap_chunks=%d min_live_chunks=%d\n",
+                         observe, n_chunks, kQsaMergeOwnerMinChunks);
+            reported[observe] = true;
+        }
+    }
+    if (use && (v2 == 2 || observe == 1)) {
+        attn_merge_v2_kernel<kMergeU, true><<<dim3(n_head, n_q), kMergeThreads, 0, st>>>(part_acc, part_m, part_l, n_chunks,
+                                                                                       steps, attn, stride);
+        return;
+    }
+#endif
     if (v2)
         attn_merge_v2_kernel<kMergeU><<<dim3(n_head, n_q), kMergeThreads, 0, st>>>(part_acc, part_m, part_l, n_chunks,
                                                                                    steps, attn, stride);
@@ -943,7 +981,7 @@ void qsa_decode_attn_chunks_only(const float* q, const QsaAttnPools& pools, cons
 void qsa_decode_attn_merge_only(const int32_t* steps, int64_t cap, const QsaShapes& s, const float* scratch,
                                 float* attn, int64_t n_q, int v2, void* stream) {
     if (n_q <= 0 || n_q > 65535 || s.head_dim != HD || s.n_head != (int64_t) G * s.n_head_kv || cap <= 0 || !scratch ||
-        (v2 != 0 && v2 != 1) || !steps || !attn) {
+        (v2 != 0 && v2 != 1 && v2 != 2) || !steps || !attn) {
         std::fprintf(stderr, "qsa_decode_attn_merge_only: unsupported geometry or missing buffers\n");
         std::exit(1);
     }

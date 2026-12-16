@@ -40,11 +40,12 @@ template<class T> struct Device {
 int main(int argc, char** argv) {
     const bool paired_down = argc == 2 && std::strcmp(argv[1], "--down-pair") == 0;
     const bool paired_up = argc == 2 && std::strcmp(argv[1], "--up-pair") == 0;
+    const bool mtp_kv_only = argc == 2 && std::strcmp(argv[1], "--mtp-kv-only") == 0;
     const bool fold = argc == 2 && std::strcmp(argv[1], "--fold-once") == 0;
     // Also exercise exact mirror and compact Up when the same reader is
     // admissible; variant 1 keeps the ordinary BF16 Up pointer.
     const bool exact = fold || (argc == 2 && std::strcmp(argv[1], "--exact-q8") == 0);
-    if (argc > 1 && !paired_down && !paired_up && !exact) return 1;
+    if (argc > 1 && !paired_down && !paired_up && !exact && !mtp_kv_only) return 1;
     if (setenv("STRATA_RDNA_GR_UP_PAIR", "0", 1) || setenv("STRATA_RDNA_GR_DOWN_PAIR", "0", 1) ||
         setenv("STRATA_QFUSE_HC_LOCAL", "1", 1)) return 1;
     int gpus = 0;
@@ -59,7 +60,7 @@ int main(int argc, char** argv) {
         return 1;
     }
     constexpr auto geometry = strata::core::kCompiledGeometry;
-    if (paired_down || paired_up || exact) {
+    if (paired_down || paired_up || exact || mtp_kv_only) {
         if (geometry.n_embd != 2048 || geometry.hc != 4 || geometry.hc_lr != 256) return 77;
         if (setenv("STRATA_RDNA_GR_DOWN_RW", "2", 1) != 0 || setenv("STRATA_DISPATCH_STATS", "1", 1) != 0)
             return 1;
@@ -104,7 +105,8 @@ int main(int argc, char** argv) {
     const auto hr = activations(TM * D), hb = activations(TM * N), hi = activations(TM * HC);
     auto hn = activations(D);
     for (auto& v : hn) v += 1.0f;
-    const auto wd = weights(D * LR), wi = weights(D * HC);
+    auto wd = weights(D * LR);
+    const auto wi = weights(D * HC);
     auto wu = weights(D * LR);
     wu[0] = 0x0000; wu[1] = 0x8000; wu[2] = 0x3380; wu[3] = 0xb380;  // ±0 and ±min half subnormal
     std::vector<uint8_t> mirror;
@@ -123,6 +125,21 @@ int main(int argc, char** argv) {
             }
         }
     }
+    std::vector<uint8_t> down_mirror;
+    if (fold) {
+        down_mirror.resize(wd.size() + wd.size()/16);
+        for (size_t b = 0; b < wd.size()/32; ++b) {
+            const uint16_t h = b % 31 == 0 ? uint16_t((b & 1u) << 15)
+                : uint16_t((rng() & 0x83ffu) | ((1u + rng() % 4u) << 10));
+            std::memcpy(down_mirror.data() + wd.size() + 2*b, &h, 2);
+            for (size_t j = 0; j < 32; ++j) {
+                const size_t i = b*32 + j;
+                const uint8_t q = uint8_t(rng());
+                down_mirror[i] = q;
+                wd[i] = bf16_from_f32(f32_from_f16(h) * float(q < 128 ? q : int(q) - 256));
+            }
+        }
+    }
     auto hw = wu;
     if (!exact && !hc_fp16::convert_matrix(hw.data(), hw.size())) std::abort();
     Device<float> stage(fold ? D * TM + 8 : 1);
@@ -133,10 +150,59 @@ int main(int argc, char** argv) {
     Device<unsigned> qcnt(N / 32);
     Device<uint8_t> view(exact ? mirror.size() : 1);
     if (exact) view.upload(mirror);
+    Device<uint8_t> exact_down(fold ? down_mirror.size() : 1);
+    if (fold) exact_down.upload(down_mirror);
     bo.upload(hb); inj.upload(hi); norm.upload(hn);
     down.upload(wd); up.upload(wu); inject.upload(wi); packed.upload(hw);
     hipStream_t stream{};
     ck(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking));
+    if (mtp_kv_only) {
+        // Both front graphs keep their widths and all live outputs. The MTP
+        // K/V-only call passes null injection weights and destination.
+        if (!rdna_gr_up_exact_q8_supported(true)) return 1;
+        for (int rows : {1, 2, 3, TM}) for (bool use_q8 : {false, true}) {
+            std::vector<unsigned char> ref;
+            for (bool omit : {false, true}) {
+                R.upload(hr);
+                for (auto* p : {&lo, &rs, &io, &mix, &scratch})
+                    ck(hipMemsetAsync(p->ptr, 0xa5, p->n * sizeof(float), stream));
+                ck(hipMemsetAsync(quant.ptr, 0xa5, quant.n, stream));
+                ck(hipMemsetAsync(qcnt.ptr, 0, qcnt.n * sizeof(unsigned), stream));
+                FusedGrArgs a[TM];
+                for (int t = 0; t < rows; ++t) {
+                    a[t].R = R.ptr + t * D;
+                    a[t].w_norm = norm.ptr; a[t].w_down = down.ptr; a[t].w_up = up.ptr;
+                    a[t].w_inject = omit ? nullptr : inject.ptr;
+                    a[t].lo = lo.ptr + t * LR; a[t].rs = rs.ptr + t * HC;
+                    a[t].inject_out = omit ? nullptr : io.ptr + t * HC;
+                    a[t].mixed = mix.ptr + t * N;
+                    if (use_q8) a[t].q8_mixed = quant.ptr + t * QB;
+                }
+                hipGraph_t graph{};
+                hipGraphExec_t exec{};
+                ck(hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal));
+                const bool wrote_q8 = fused_gr_read_multi(a, rows, scratch.ptr, stream);
+                ck(hipStreamEndCapture(stream, &graph));
+                ck(hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+                ck(hipGraphLaunch(exec, stream));
+                ck(hipStreamSynchronize(stream));
+                ck(hipGraphExecDestroy(exec)); ck(hipGraphDestroy(graph));
+                std::vector<unsigned char> have, inj_bytes;
+                R.append(have); lo.append(have); rs.append(have); mix.append(have); quant.append(have);
+                io.append(inj_bytes);
+                const bool untouched = inj_bytes == std::vector<unsigned char>(inj_bytes.size(), 0xa5);
+                if (wrote_q8 != use_q8 || untouched != omit || (omit && ref != have)) {
+                    std::fprintf(stderr, "MTP K/V-only HC: mismatch rows=%d q8=%d omit=%d\n",
+                                 rows, int(use_q8), int(omit));
+                    return 1;
+                }
+                if (!omit) ref.swap(have);
+            }
+        }
+        ck(hipStreamDestroy(stream));
+        std::puts("MTP K/V-only HC: exact captured R, RMS, low rank, mixed and Q8_1; injection untouched");
+        return 0;
+    }
     {
         // Bracket the one-matrix stream scratch with 16-byte guards.
         ck(hipMemsetAsync(converted.ptr, 0xa5, converted.n * sizeof(uint16_t), stream));
@@ -164,8 +230,8 @@ int main(int argc, char** argv) {
             // 0: canonical. Fold adds a canonical comparison before the
             // exact-Q8 mirror and compact (no canonical Up address) cases.
             const int last = exact && rows == 1 && mode != 3 ? (fold ? 3 : 2) : 1;
-            // Try baseline staged, paired Down, local Up Q8 and both.
-            for (int variant = 0; variant <= last + (fold ? 4 : 0); ++variant) {
+            // In T1 add exact Down and one misaligned-view fallback.
+            for (int variant = 0; variant <= last + (fold ? (rows == 1 ? 6 : 4) : 0); ++variant) {
                 const bool stage_try = fold && variant > last;
                 const bool f16 = paired_up ? paired_f16 : variant && !paired_down && !exact;
                 const bool active = exact && variant && rows <= (fold ? 3 : 1) && mode != 3;
@@ -211,15 +277,17 @@ int main(int argc, char** argv) {
                 if (stage_try) {
                     constexpr auto dp = HcInputStage::kDownPair, uq = HcInputStage::kLocalQ8;
                     const unsigned k = unsigned(variant - last - 1);
-                    input.requested = ((k & 1u) ? dp : 0) | ((k & 2u) ? uq : 0);
+                    if (k < 4) input.requested = ((k & 1u) ? dp : 0) | ((k & 2u) ? uq : 0);
+                    else input.exact_down = exact_down.ptr + unsigned(k == 5);
                 }
                 const bool wrote = stage_try
                     ? fused_gr_read_multi_staged(a, rows, scratch.ptr, stream, nullptr, 0, &folded, input)
                     : fused_gr_read_multi(a, rows, scratch.ptr, stream, nullptr, 0,
                                           fold && variant ? &folded : nullptr);
                 const auto expected_mods = input.issued
-                    ? input.requested & ((rows == 1 ? HcInputStage::kDownPair : 0) |
-                                         (use_q8 ? HcInputStage::kLocalQ8 : 0)) : 0;
+                    ? (input.requested & ((rows == 1 ? HcInputStage::kDownPair : 0) |
+                                          (use_q8 ? HcInputStage::kLocalQ8 : 0))) |
+                      (input.exact_down == exact_down.ptr ? HcInputStage::kExactDown : 0) : 0;
                 if (input.applied != expected_mods) {
                     std::fprintf(stderr, "HC input mods: T=%d mode=%d inject=%d issued=%d got=%u expected=%u\n",
                                  rows, mode, use_inject, input.issued, input.applied, expected_mods);

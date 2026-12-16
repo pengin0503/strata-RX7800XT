@@ -1229,15 +1229,23 @@ struct PleReader::Impl {
         record_latency(now_us() - j.issued_us);
         stats.bytes += c.bytes;
         const uint8_t* buf = slot_buf(s);
-        const uint64_t compact_last = j.compact
-            ? table_offset + (compact_keys[j.ranges.end - 1] >> 32) * row_bytes - j.offset + row_bytes : 0;
-        bool short_read = compact_last > c.bytes || (j.has_inline_use && j.inline_use.in_page + row_bytes > c.bytes);
-        if (!short_read) {
-            for (const Use& u : j.extra_uses) {
-                if (u.in_page + row_bytes > c.bytes) { short_read = true; break; }
+        // The planners bound every demand span by the submitted extent
+        // (and joins independently check that same extent before publishing).
+        // Walk the uses only for a short completion, e.g. a partial EOF
+        // page. Never scatter until all required bytes have been checked.
+        bool short_read = false;
+        if (c.bytes < j.length) {
+            const uint64_t compact_last = j.compact
+                ? table_offset + (compact_keys[j.ranges.end - 1] >> 32) * row_bytes - j.offset + row_bytes : 0;
+            short_read = compact_last > c.bytes || (j.has_inline_use && j.inline_use.in_page + row_bytes > c.bytes);
+            if (!short_read) {
+                for (const Use& u : j.extra_uses) {
+                    if (u.in_page + row_bytes > c.bytes) { short_read = true; break; }
+                }
             }
+            if (!short_read && j.joinable) short_read = flight_join->short_read(s, c.bytes);
         }
-        if (short_read || (j.joinable && flight_join->short_read(s, c.bytes))) {
+        if (short_read) {
             error = "PleReader: short read inside the table";
             cancel_queued();
             if (j.joinable) retire_joined(s, nullptr);

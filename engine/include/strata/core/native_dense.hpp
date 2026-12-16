@@ -30,7 +30,13 @@ public:
     // of the very same pack parse. The caller must supply a scoped BF16
     // prefill view and only admit the native single-row decode reader.
     bool load_exact_hc_up(const std::vector<std::string>& shards, WeightTable& table, std::string& reason,
-                          bool compact = false);
+                          bool compact = false) {
+        return load_exact_hc_q8(shards, table, reason, compact, false);
+    }
+    /// Additional mirror only: no canonical Down is skipped or substituted.
+    bool load_exact_hc_down(const std::vector<std::string>& shards, WeightTable& table, std::string& reason) {
+        return load_exact_hc_q8(shards, table, reason, false, true);
+    }
     /// Frees the uploaded matrices and the scratch, so `load` can run again.  The WeightRefs that pointed at them
     /// must not be used afterwards (the caller reloads their table too).
     void release();
@@ -77,10 +83,13 @@ public:
     size_t tensor_count() const { return weights_.size() - packed_keys_.size(); }
 
 private:
+    bool load_exact_hc_q8(const std::vector<std::string>& shards, WeightTable& table, std::string& reason,
+                          bool compact, bool down);
     std::vector<void*> weights_;
     std::vector<const void*> packed_keys_;   // GGUF-layout pointers registered with STRATA_Q8_PACKED=1
     void* scratch_ = nullptr;
     void* exact_hc_up_slab_ = nullptr;
+    void* exact_hc_down_slab_ = nullptr;
     uint64_t bytes_ = 0;
     uint64_t allocated_ = 0;
     std::vector<uint64_t> layer_bytes_;   ///< uploaded bytes per layer

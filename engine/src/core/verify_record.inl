@@ -465,7 +465,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, bool& bitplane, std::string
     const bool fuse_nr_id = nat_qsa && nat_rope && native_norm_rope_usable((int) ID, (int) s.n_rot);
 
     // ---------------------------------------------------------------- pre(l, group): up to the ring
-    hc_fold_once::Receipt fold_receipt, input_receipt, down_pair_receipt, local_q8_receipt;
+    hc_fold_once::Receipt fold_receipt, input_receipt, down_pair_receipt, local_q8_receipt, exact_down_receipt;
     const bool request_fold = hc_folded && hc_fold_once::requested(
         std::getenv("STRATA_RDNA_GR_FOLD_ONCE"), std::getenv("STRATA_RDNA_GR_FOLD_MULTI"),
         T, batch_rec_, lb_, le_, g.n_layers);
@@ -477,6 +477,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, bool& bitplane, std::string
         hc_fold_once::input_requested(std::getenv("STRATA_RDNA_GR_INPUT_ONCE"), request_fold, NH * 2 * HD);
     const uint8_t input_mods = request_input ? hc_fold_once::input_mods(
         std::getenv("STRATA_RDNA_GR_INPUT_DOWN_PAIR"), std::getenv("STRATA_RDNA_GR_INPUT_UP_Q8"), T) : 0;
+    const bool request_exact_down = request_input && T == 1 && env_opt_bool("STRATA_RDNA_GR_INPUT_DOWN_Q8") == 1;
     auto pre = [&](int64_t l, int grp, int64_t step_idx, bool clear_pending = false) -> bool {
         const int tb = tb_[grp], te = te_[grp], n = te - tb;
         stamp(l, 0, grp);
@@ -651,12 +652,14 @@ bool Verifier::record_window(int T, cudaStream_t cs, bool& bitplane, std::string
             const int stamp_i = (int) (l * kProfPer + (half == 0 ? 27 : 30));
             HcInputStage stage{request_input ? qfull_ + (size_t) tb * NH * 2 * HD : nullptr,
                                (size_t) n * NH * 2 * HD, false, input_mods};
+            if (request_exact_down) stage.exact_down = wd[half]->hc_down_exact_q8;
             const bool packed = request_input
                 ? fused_gr_read_multi_staged(fa, n, work, cs, stamps, stamp_i, &folded, stage)
                 : fused_gr_read_multi(fa, n, work, cs, stamps, stamp_i, request_fold ? &folded : nullptr);
             if (stage.issued) input_receipt.record(l, half, grp);
             if (stage.applied & HcInputStage::kDownPair) down_pair_receipt.record(l, half, grp);
             if (stage.applied & HcInputStage::kLocalQ8) local_q8_receipt.record(l, half, grp);
+            if (stage.applied & HcInputStage::kExactDown) exact_down_receipt.record(l, half, grp);
             if (folded) fold_receipt.record(l, half, grp);
             return packed;
         };

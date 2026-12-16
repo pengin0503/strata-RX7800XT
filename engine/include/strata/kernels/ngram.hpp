@@ -24,6 +24,7 @@
 
 #include "strata/core/geometry.hpp"
 
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -126,6 +127,11 @@ uint64_t ngram_mixed(const int64_t* ctx, const uint64_t* mult, int n);
 /// The window is built once per token and then only its PREFIXES are used, which is what makes the bigram
 /// heads (0..7) and the trigram heads (8..15) agree about the recent history.
 void ngram_rows(const int32_t* tokens, const int32_t* prev, int n_tokens, const PleConsts& c, uint32_t* out);
+
+/// Same keys for a contiguous prompt. prev seeds the two predecessors
+/// of tokens[0], oldest first; later positions advance through this span.
+void ngram_contiguous_rows(const int64_t* tokens, size_t n_tokens, const int32_t prev[2],
+                           const PleConsts& c, uint32_t* out);
 
 /// The IQ4_NL codebook: `{-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113}`,
 /// which is `kvalues_iq4nl` from `ggml-common.h` L1121 and also the manifest's `codebooks.IQ4NL`.

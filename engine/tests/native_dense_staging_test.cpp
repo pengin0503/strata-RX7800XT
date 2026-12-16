@@ -111,6 +111,11 @@ int main() {
             CHECK(dense.allocated_bytes() == original && staging_mock::copies == copies_before &&
                   staging_mock::sync_copies == sync_copies_before);
             CHECK(table.find(key)->data == canonical && !table.find(q)->hc_up_exact_q8);
+            CHECK(!dense.load_exact_hc_down(shards, table, err));
+            CHECK(err == "an HC Down matrix of the 40-layer roster is absent");
+            CHECK(dense.allocated_bytes() == original && staging_mock::copies == copies_before &&
+                  staging_mock::sync_copies == sync_copies_before);
+            CHECK(table.find(key)->data == canonical && !table.find(q)->hc_down_exact_q8);
         }
     }
     // Explicit reload applies its own range even to the otherwise replicated PLE key.

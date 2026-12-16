@@ -166,7 +166,20 @@ bool mtp_head_mix_multi_on() {
 }
 }  // namespace
 
-bool MtpDrafter::record_front(int T, int row0, const float* residual, cudaStream_t cs, std::string& err) {
+// The baseline UC16 BF16 reader admits the comparison. Neither mode
+// changes the ordinary MTP graphs or the default batched prompt path.
+MtpFrontTrial MtpDrafter::kv_only_trial() const {
+#if defined(STRATA_USE_HIP) && defined(__linux__) && !defined(STRATA_HIP_GFX906)
+    const auto trial = mtp_front_trial(std::getenv("STRATA_MTP_KV_ONLY_NO_INJECT"));
+    if (trial != MtpFrontTrial::None && g_->n_embd == 2048 && g_->hc == 4 && g_->hc_lr == 256 &&
+        strata::kernels::rdna_gr_up_exact_q8_supported(true))
+        return trial;
+#endif
+    return MtpFrontTrial::None;
+}
+
+bool MtpDrafter::record_front(int T, int row0, const float* residual, cudaStream_t cs, std::string& err,
+                              bool omit_injection, MtpFrontTrial* qkv_trial, bool* query_ready) {
     using namespace strata::kernels;
     if (g_ == nullptr || wt_ == nullptr || T < 1 || T > kFusedGrMaxT || row0 < 0 || !residual) {
         err = "mtp: record_front arguments out of range";
@@ -221,6 +234,8 @@ bool MtpDrafter::record_front(int T, int row0, const float* residual, cudaStream
             const float* w_attn_norm = f32("attn_hyper_connection.hc_norm.weight");
             const uint16_t* w_attn_down = bf16("attn_hyper_connection.input_mix_weight_down.weight");
             const uint16_t* w_attn_up = bf16("attn_hyper_connection.input_mix_weight_up.weight");
+            // Only explicit K/V-only captures omit this side output.
+            // Keep the tensor lookup/check even when its data is not used.
             const uint16_t* w_attn_inj = bf16("attn_hyper_connection.block_inject_weight.weight");
             FusedGrArgs fa[kFusedGrMaxT];
             for (int t = 0; t < T; ++t) {
@@ -228,9 +243,10 @@ bool MtpDrafter::record_front(int T, int row0, const float* residual, cudaStream
                 fa[t].w_norm = w_attn_norm;
                 fa[t].w_down = w_attn_down;
                 fa[t].w_up = w_attn_up;
-                fa[t].w_inject = w_attn_inj;
+                fa[t].w_inject = omit_injection ? nullptr : w_attn_inj;
                 fa[t].eps = EPS; fa[t].lo = lo_ + (size_t) t * (size_t) g.hc_lr; fa[t].rs = rs_ + (size_t) t * (size_t) HC;
-                fa[t].inject_out = inj_ + (size_t) t * (size_t) HC; fa[t].mixed = mixed_ + (size_t) t * (size_t) N;
+                fa[t].inject_out = omit_injection ? nullptr : inj_ + (size_t) t * (size_t) HC;
+                fa[t].mixed = mixed_ + (size_t) t * (size_t) N;
                 if (qfuse_hc) fa[t].q8_mixed = xq_ + (size_t) t * (N / 32) * 36;
             }
             q8_attn = fused_gr_read_multi(fa, T, xn_, cs);
@@ -238,7 +254,8 @@ bool MtpDrafter::record_front(int T, int row0, const float* residual, cudaStream
         g_mp.stamp(3, cs);
         // ---- attention: K/V into the layer's own cache
         if (!q8_attn) native_quantize_q8_1(mixed_, xq_, (int) N, T, cs);
-        project_kv(T, cs);
+        const bool projected_query = project_kv(T, cs, qkv_trial);
+        if (query_ready) *query_ready = projected_query;
         // #783 PR-d (stuchapin909): the T tokens' K norm, K/V rotation and K/V append each run once over all T rows
         // (every row is independent; the rope keeps its per-token positions). STRATA_NO_BATCH_KV_STEP=1 appends per token.
         const char* no_batch_kv_env = std::getenv("STRATA_NO_BATCH_KV_STEP");
@@ -270,18 +287,38 @@ bool MtpDrafter::record_front(int T, int row0, const float* residual, cudaStream
     return true;
 }
 
-void MtpDrafter::project_kv(int tokens, cudaStream_t cs) {
+bool MtpDrafter::project_kv(int tokens, cudaStream_t cs, MtpFrontTrial* qkv_trial) {
     using namespace strata::kernels;
     const int width = (int) g_->n_embd;
     const int rows = (int) (g_->n_head_kv * g_->head_dim);
-    NativeMmvqProjection kv[] = {{0, rows, nullptr, kcur_}, {0, rows, nullptr, vcur_}};
+    NativeMmvqProjection kv[3] = {{0, rows, nullptr, kcur_}, {0, rows, nullptr, vcur_}, {}};
     kv[0].weights = wq("self_attn.k_proj.weight", kv[0].type);
     kv[1].weights = wq("self_attn.v_proj.weight", kv[1].type);
-    const unsigned done = tokens > 1 && kv[0].type == kv[1].type
-        ? native_mmvq_fused(kv, 2, xq_, width, tokens, cs) : 0;
-    for (int i = 0; i < 2; ++i)
-        if (!(done & (1u << i)))
-            native_mmvq(kv[i].type, kv[i].weights, xq_, kv[i].y, width, rows, tokens, cs);
+    unsigned done = 0;
+#if defined(STRATA_USE_HIP) && defined(__linux__) && !defined(STRATA_HIP_GFX906)
+    if (qkv_trial && tokens == 1) {
+        const auto mode = mtp_front_trial(std::getenv("STRATA_MTP_FUSE_QKV"));
+        cudaDeviceProp props{};
+        if (mode != MtpFrontTrial::None && cudaGetDeviceProperties(&props, device_) == cudaSuccess &&
+            props.warpSize == 32 && gfx_arch_is(props.gcnArchName, "gfx1101")) {
+            kv[2].rows = (int) (g_->n_head * 2 * g_->head_dim);
+            kv[2].y = qfull_;
+            kv[2].weights = wq("self_attn.q_proj.weight", kv[2].type);
+            if (mtp_qkv_shape(tokens, width, rows, kv[2].rows, kv[0].type, kv[1].type, kv[2].type)) {
+                if (mode == MtpFrontTrial::Candidate) done = native_mmvq_fused(kv, 3, xq_, width, 1, cs);
+                if (mode == MtpFrontTrial::Reference || done == 7u) *qkv_trial = mode;
+            }
+        }
+    }
+#else
+    (void) qkv_trial;
+#endif
+    if (tokens > 1 && kv[0].type == kv[1].type) done = native_mmvq_fused(kv, 2, xq_, width, tokens, cs);
+    mtp_unfused_projections(done, 2, [&](int i) {
+        native_mmvq(kv[i].type, kv[i].weights, xq_, kv[i].y, width, rows, tokens, cs);
+    });
+    // No query is marked ready unless its own projection was dispatched.
+    return mtp_qkv_ready(done);
 }
 
 // Single-session and slot batches have the same projection layout. Only the
@@ -343,7 +380,7 @@ void MtpDrafter::project_attention_output(int tokens, cudaStream_t cs) {
     native_mmvq(type, weights, xq_, bo_, heads * dim, (int) g_->n_embd, tokens, cs);
 }
 
-bool MtpDrafter::record_rest(int step_row, MtpRowFlow flow, cudaStream_t cs, std::string& err) {
+bool MtpDrafter::record_rest(int step_row, MtpRowFlow flow, cudaStream_t cs, std::string& err, bool query_ready) {
     using namespace strata::kernels;
     if (g_ == nullptr || ss_ == nullptr || wt_ == nullptr || step_row < 0) {
         err = "mtp: record_rest arguments out of range";
@@ -359,15 +396,17 @@ bool MtpDrafter::record_rest(int step_row, MtpRowFlow flow, cudaStream_t cs, std
     const int32_t* step = step_ + step_row * 4;
     const int32_t* pos = pos_ + step_row * NH;
     // --mtp-q4: the q and o projections' format and weights (Q8_0 unless the Q4_0 copies exist)
-    int wt_q_proj;
-    const void* wp_q_proj = wq("self_attn.q_proj.weight", wt_q_proj);
     try {
         // ---- dense attention over every cell
         // The front's K/V append has finished. Q consumes the selected
         // packed row before the output projection reuses xq_ as scratch.
         const size_t selected = flow.front_row();
         const auto* q_input = xq_ + selected * native_q8_1_bytes((int) N);
-        native_mmvq(wt_q_proj, wp_q_proj, q_input, qfull_, (int) N, (int) (NH * 2 * HD), T, cs);
+        if (!query_ready) {
+            int wt_q_proj;
+            const void* wp_q_proj = wq("self_attn.q_proj.weight", wt_q_proj);
+            native_mmvq(wt_q_proj, wp_q_proj, q_input, qfull_, (int) N, (int) (NH * 2 * HD), T, cs);
+        }
         prepare_heads(HeadKind::Query, T, pos, nullptr, cs);
         g_mp.stamp(5, cs);
         const QsaAttnPools pools = qsa_attn_pools(st_);

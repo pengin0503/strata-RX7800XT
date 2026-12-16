@@ -797,6 +797,11 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
                 if (!noted_pair.load(std::memory_order_relaxed) && !noted_pair.exchange(true, std::memory_order_relaxed))
                     std::fprintf(stderr, "strata HC input down pair: gfx1101 2048x256 T=1 layers=40 halves=80\n");
             }
+            if (routes & strata::kernels::HcInputStage::kExactDown) {
+                static std::atomic<bool> noted_q8_down{false};
+                if (!noted_q8_down.load(std::memory_order_relaxed) && !noted_q8_down.exchange(true, std::memory_order_relaxed))
+                    std::fprintf(stderr, "strata HC input Down Q8: gfx1101 2048x256 T=1 layers=40 halves=80\n");
+            }
             if (routes & strata::kernels::HcInputStage::kLocalQ8) {
                 static std::atomic<bool> noted_q8[3] = {false, false, false};
                 auto& marker = noted_q8[T - 1];

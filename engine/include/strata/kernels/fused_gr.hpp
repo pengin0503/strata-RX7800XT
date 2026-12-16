@@ -101,12 +101,13 @@ bool fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, voi
 /// BF16 reader. This descriptor is host-only and never captured. On
 /// fallback neither the plane nor the ordinary reader's policy changes.
 struct HcInputStage {
-    enum Route : uint8_t { kInput = 1, kDownPair = 2, kLocalQ8 = 4 };
+    enum Route : uint8_t { kInput = 1, kDownPair = 2, kLocalQ8 = 4, kExactDown = 8 };
     float* data = nullptr;
     size_t elements = 0;
     bool issued = false;
     uint8_t requested = 0;
     uint8_t applied = 0;
+    const uint8_t* exact_down = nullptr;    // Proven, independent planar view; never treated as legacy Q8
 };
 bool fused_gr_read_multi_staged(const FusedGrArgs* a, int n_tok, float* xn_scratch, void* stream,
                                 unsigned long long* stamp_buf, int stamp_i0, bool* fold_once, HcInputStage& input);

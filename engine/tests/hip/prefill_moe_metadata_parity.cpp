@@ -99,6 +99,24 @@ int main() {
         for (size_t i = slots.size(); i < slots.size()+guard; ++i) if (host[i] != -77) return 1;
         ck(hipHostFree(host));
     }
+    for (int N : {1, 7, 256, 257, 32001, 65528, 65537}) {
+        constexpr int pad = 11;
+        std::vector<int32_t> input_a(N + pad), input_b(N + pad), poison(N + pad, -777);
+        for (int i = 0; i < N + pad; ++i) {
+            input_a[i] = (int32_t) rng(); input_b[i] = (int32_t) rng();
+        }
+        Device<int32_t> a(N+pad), b(N+pad), out_a(N+pad), out_b(N+pad);
+        a.up(input_a); b.up(input_b); out_a.up(poison); out_b.up(poison);
+        if (copy_i32_pair("0", out_a.p, a.p, out_b.p, b.p, N, stream) != 0 ||
+            copy_i32_pair("1", out_a.p, a.p, out_b.p, b.p, N, stream) != 1 ||
+            copy_i32_pair("1", out_a.p, a.p, out_b.p, b.p, 0, stream) >= 0 ||
+            copy_i32_pair("1", out_a.p, a.p, out_a.p, b.p, N, stream) >= 0 ||
+            copy_i32_pair("1", out_a.p+1, a.p, out_a.p, b.p, N+1, stream) >= 0) return 2;
+        ck(hipStreamSynchronize(stream));
+        const auto fa = out_a.down(N+pad), fb = out_b.down(N+pad);
+        if (std::memcmp(fa.data(), input_a.data(), N*4) || std::memcmp(fb.data(), input_b.data(), N*4)) return 1;
+        for (int i = N; i < N+pad; ++i) if (fa[i] != -777 || fb[i] != -777) return 1;
+    }
     ck(hipStreamDestroy(stream));
     std::puts("PASS MoE combine FP16/FP32 and mapped router IDs: 5 chunk shapes");
 }

@@ -344,7 +344,81 @@ int run(int fmt, int64_t ctx, int64_t nq, int reps) {   // fmt 1 int8, 0 fp16, 2
 }
 }  // namespace
 
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+int identity_stage_parity() {
+    cudaDeviceProp props{};
+    int devices = 0;
+    if (cudaGetDeviceCount(&devices) != cudaSuccess || !devices ||
+        cudaGetDeviceProperties(&props, 0) != cudaSuccess ||
+        std::strncmp(props.gcnArchName, "gfx1101", 7) || props.warpSize != 32) return 77;
+    const auto s = k::qsa_real_shapes();
+    if (s.n_head != 16 || s.n_head_kv != 2 || s.head_dim != 256 || s.page_size != 4) return 77;
+    setenv("STRATA_HIP_WMMA", "1", 1);
+    setenv("STRATA_PA_FAST", "0", 1);
+    setenv("STRATA_PA_TRIM", "2", 1);
+    setenv("STRATA_PA_RPF", "1", 1);
+    setenv("STRATA_RDNA3_BF16_FA", "0", 1);
+    constexpr int cap = 2051, nq = 263, pages = 4096, dim = 16 * 256, cells = pages * 4;
+    const int widths[] = {0, 1, 15, 16, 17, 31, 32, 33, 2048, 2051};
+    std::vector<int32_t> table(pages), sel(size_t(nq)*cap, -1), steps(size_t(nq)*k::kStepCount);
+    std::vector<float> q(size_t(nq)*dim), qf(size_t(nq)*2*dim);
+    std::vector<int8_t> keys(size_t(cells)*2*256), values(keys.size());
+    std::vector<uint16_t> scales(size_t(cells)*2*4);
+    std::mt19937 rng(34109);
+    for (int pg = 0; pg < pages; ++pg) table[pg] = pg;
+    for (auto& x : keys) x = int8_t(int(rng()%255)-127);
+    for (auto& x : values) x = int8_t(int(rng()%255)-127);
+    for (auto& x : scales) x = f2h(float(1+rng()%63) / 4096.0f);
+    for (auto* v : {&q, &qf}) for (auto& x : *v) x = float(int(rng()%4096)-2048) / 1024.0f;
+    for (int t = 0; t < nq; ++t) {
+        const int width = widths[t % std::size(widths)];
+        steps[t*k::kStepCount+k::kStepWidth] = width;
+        for (int j = 0; j < width; ++j) {
+            // Deliberately arbitrary and non-monotonic; identity removes
+            // mapping, not ID lookup and not invalid-cell masking.
+            sel[size_t(t)*cap+j] = j % 113 ? int(rng() % cells) : -1;
+        }
+    }
+    auto* table_d = up(table);
+    auto* q_d = up(q);
+    auto* qf_d = up(qf);
+    auto* sel_d = up(sel);
+    auto* steps_d = up(steps);
+    std::vector<float> a(q.size(), 0.0f), b(a);
+    std::vector<uint16_t> ah(q.size(), 0), bh(ah);
+    auto* ad = up(a); auto* bd = up(b);
+    auto* ahd = up(ah); auto* bhd = up(bh);
+    k::QsaAttnPools p{};
+    p.k_q = up(keys); p.v_q = up(values);
+    p.k_scale = up(scales); p.v_scale = up(scales); p.page_table = table_d;
+    const k::QsaIdentityPages proof{table_d, pages};
+    if (k::qsa_prompt_attn_identity_stage(q_d,p,sel_d,steps_d,cap,s,ad,nq,0,{},nullptr,1) ||
+        k::qsa_prompt_attn_identity_stage(q_d,p,sel_d,steps_d,cap,s,ad,255,0,proof,nullptr,1) ||
+        k::qsa_prompt_attn_identity_stage(q_d,p,sel_d,steps_d,cap,s,ad,nq,cells-nq+1,proof,nullptr,1)) return 1;
+    for (int gate = 0; gate < 2; ++gate) {
+        for (int mode = 0; mode < 2; ++mode)
+            if (!k::qsa_prompt_attn_identity_stage(q_d,p,sel_d,steps_d,cap,s,gate ? nullptr : mode ? bd : ad,
+                   nq,cells-nq,proof,nullptr,mode,gate ? qf_d : nullptr,gate ? mode ? bhd : ahd : nullptr,gate ? dim : 0)) return 1;
+        ck(cudaDeviceSynchronize(), "identity attention");
+        if (gate) {
+            ck(cudaMemcpy(ah.data(), ahd, ah.size()*2, cudaMemcpyDeviceToHost), "reference gate");
+            ck(cudaMemcpy(bh.data(), bhd, bh.size()*2, cudaMemcpyDeviceToHost), "candidate gate");
+            if (ah != bh) return 1;
+        } else {
+            ck(cudaMemcpy(a.data(), ad, a.size()*4, cudaMemcpyDeviceToHost), "reference attention");
+            ck(cudaMemcpy(b.data(), bd, b.size()*4, cudaMemcpyDeviceToHost), "candidate attention");
+            if (std::memcmp(a.data(), b.data(), a.size()*4) != 0) return 1;
+        }
+    }
+    std::puts("QSA staged identity: 263 exact rows (raw and gated), arbitrary IDs and masked cells");
+    return 0;
+}
+#endif
+
 int main(int argc, char** argv) {
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+    if (argc > 1 && std::strcmp(argv[1], "--identity-stage") == 0) return identity_stage_parity();
+#endif
 #if defined(__HIP_PLATFORM_AMD__)
     // S6: on AMD the kernel under test is the RDNA4 matrix-core one (opt-in in the engine); other cards skip
     {

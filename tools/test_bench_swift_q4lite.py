@@ -172,6 +172,23 @@ class SwiftBench(SwiftFiles):
         bench.compact_prompt_log(io.StringIO(good), out, [1, 2, 3], receipt, verify=False)
         self.assertEqual(out.getvalue(), "prompt echo omitted (not yet verified)\n")
 
+    def test_prompt_receipt_fast_path_reuses_canonical_chunks_and_keeps_legacy_validation(self):
+        ids = list(range(8700))
+        raw = " ".join(map(str, ids))
+        digest, echo = bench.prompt_identity(ids, keep_echo=True)
+        self.assertEqual(digest, hashlib.sha256(raw.encode("ascii")).hexdigest())
+        self.assertGreater(len(echo), 1)
+        line = "prompt  : " + raw + "\n"
+        out = io.StringIO()
+        with patch.object(bench, "prompt_echo_matches", side_effect=AssertionError("no ID reparsing")):
+            self.assertIn("verified", bench.compact_prompt_log(io.StringIO(line), out, ids, "verified", echo=echo))
+        for line in ("prompt :\t+" + raw + " \n", "prompt : " + raw + "\r\n"):
+            self.assertIn("verified", bench.compact_prompt_log(io.StringIO(line), io.StringIO(), ids, "verified", echo=echo))
+        for bad in (raw + " 7", raw.replace("4095 4096", "4095 4097"), raw[:-1]):
+            with self.assertRaisesRegex(ValueError, "prompt changed"):
+                bench.compact_prompt_log(io.StringIO("prompt  : " + bad + "\n"), io.StringIO(), ids, "verified", echo=echo)
+        self.assertEqual(bench.prompt_identity(ids), (digest, ()))
+
     def test_prompt_digest_is_canonical_across_batch_boundaries(self):
         ids = list(range(20001))
         self.assertEqual(bench.prompt_digest(ids), hashlib.sha256(" ".join(map(str, ids)).encode("ascii")).hexdigest())
@@ -483,7 +500,8 @@ class SwiftBench(SwiftFiles):
         for arm, flag, kind, decay in (
                 ("gdn-rms-share", "RMS_SHARE", "RMS", "1"),
                 ("gdn-conv-norm-once", "CONV_NORM_ONCE", "conv norm", "0"),
-                ("gdn-v-half", "V_HALF", "V half", "0")):
+                ("gdn-v-half", "V_HALF", "V half", "0"),
+                ("gdn-direct-out", "DIRECT_OUT", "direct out", "0")):
             a, b = bench.arm_env(arm)
             self.assertEqual(b, a | {"STRATA_PF_GDN_" + flag: "1"})
             self.assertEqual(a["STRATA_PF_GDN_DECAY_ONCE"], decay)
@@ -505,11 +523,29 @@ class SwiftBench(SwiftFiles):
                 with self.assertRaises(ValueError):
                     read("B", prerequisite[:-1] + all_good)
 
+    def test_gdn_causal_p_requires_completed_gram_prerequisite(self):
+        diag = "strata prefill: KV comparison chunks=8191\n"
+        def trace(kind, mode):
+            return [f"strata prefill: gfx1101 GDN {kind} once mode={mode} layer={l} pos=0 "
+                    "rows=8191 HK=16 HV=32 H16=1 BF16=0" for l in range(40) if l % 4 != 3]
+        def read(side, lines):
+            return bench.gdn_r17_once_evidence(diag + "\n".join(lines), "gdn-causal-p", side, 8192)
+        gram, a, b = trace("Gram", 1), trace("causal P", 0), trace("causal P", 1)
+        self.assertEqual(read("A", gram + a), read("B", gram + b))
+        for invalid in (b, gram[:-1] + b, trace("Gram", 0) + b, gram + b[:-1], gram + a):
+            with self.assertRaises(ValueError):
+                read("B", invalid)
+        ea, eb = bench.arm_env("gdn-causal-p")
+        self.assertEqual(eb, ea | {"STRATA_PF_GDN_CAUSAL_P": "1"})
+        self.assertEqual(ea["STRATA_PF_GDN_GRAM_ONCE"], "1")
+        self.assertEqual(ea["STRATA_PF_GDN_DIRECT_OUT"], "0")
+
     def test_moe_receipts_cover_all_prefill_chunks_and_layers(self):
         chunks = "strata prefill: KV comparison chunks=8190,1\n"
         for arm, label, extra, flag in (
                 ("moe-combine-reuse", "combine reuse", " dm16=0", "COMBINE_REUSE"),
-                ("moe-direct-ids", "direct IDs", "", "DIRECT_IDS")):
+                ("moe-direct-ids", "direct IDs", "", "DIRECT_IDS"),
+                ("moe-group-copy-pair", "group copy pair", "", "GROUP_COPY_PAIR")):
             def receipts(mode):
                 return [f"strata prefill: MoE {label} mode={mode} layer={layer} pos={pos} rows={rows}{extra}"
                         for pos, rows in ((0, 8190), (8190, 1)) for layer in range(40)]
@@ -578,6 +614,85 @@ class SwiftBench(SwiftFiles):
         for arm, variable in (("qsa-rope-share", "PF_QSA_ROPE_SHARE"), ("qsa-index-tail", "PF_QSA_INDEX_TAIL")):
             a, b = bench.arm_env(arm)
             self.assertEqual(b, a | {"STRATA_" + variable: "1"})
+
+    def test_hc_down_q8_requires_mirror_on_both_sides_and_completion_on_b_only(self):
+        arm = "hc-input-down-q8"
+        common = ["strata HC fold once: gfx1101 2048x256 T=1 layers=40 halves=80",
+                  "strata HC input once: gfx1101 2048x256 T=1 layers=40 halves=80",
+                  "strata HC Down exact Q8: prepared 80 matrices, +178257920 bytes residency"]
+        b = ["strata HC input Down Q8: gfx1101 2048x256 T=1 layers=40 halves=80"]
+        read = lambda side, lines: bench.measured_candidate_dispatch(arm, side, "\n".join(lines), 95324)
+        self.assertEqual(read("A", common), read("B", common + b))
+        for side, log in (("A", common[:-1]), ("A", common + b), ("B", common),
+                          ("B", common[:-1] + b), ("B", common + b + b)):
+            with self.assertRaises(ValueError):
+                read(side, log)
+        a, b = bench.arm_env(arm)
+        self.assertEqual(b, a | {"STRATA_RDNA_GR_INPUT_DOWN_Q8": "1"})
+        self.assertEqual(a["STRATA_HC_DOWN_EXACT_LOAD"], "1")
+        self.assertEqual(a["STRATA_RDNA_GR_INPUT_DOWN_PAIR"], "0")
+
+    def test_r18_mtp_receipts_validate_real_draft_or_complete_prefill(self):
+        prefix = "strata mtp: K/V-only injection "
+        def evidence(mode):
+            return f"{prefix}mode={mode} pos=0 rows=4096\n{prefix}mode={mode} pos=4096 rows=4095"
+        a, b = evidence(0), evidence(1)
+        read = lambda side, text: bench.mtp_kv_injection_evidence(text, side, 8192)
+        self.assertEqual(read("A", a), read("B", b))
+        for invalid in (b.splitlines()[0], b.replace("pos=4096", "pos=4095"),
+                        b.replace("rows=4095", "rows=4096"), a):
+            with self.assertRaises(ValueError):
+                read("B", invalid)
+        arm = "mtp-fuse-qkv"
+        marker = "strata mtp: single-row QKV mode=1 K=512 V=512 Q=8192"
+        self.assertTrue(bench.measured_candidate_dispatch(arm, "B", marker, 95324))
+        self.assertTrue(bench.measured_candidate_dispatch(arm, "A", marker.replace("mode=1", "mode=0"), 95324))
+        for invalid in ("", marker + "\n" + marker, marker.replace("Q=8192", "Q=4096")):
+            with self.assertRaises(ValueError):
+                bench.measured_candidate_dispatch(arm, "B", invalid, 95324)
+
+    def test_h11p_pair_prefix_audits_native_batch_multiset(self):
+        clue = "strata prefill: KV comparison chunks=8191\n"
+        start = "strata prefill: h11p pair prefix "
+        a = [start + "mode=0 rows=12345 begin=0 end=32 gu=18 down=18",
+             start + "mode=0 rows=5431 begin=32 end=80 gu=18 down=21"]
+        b = [line.replace("mode=0", "mode=1") for line in reversed(a)]
+        read = lambda side, log: bench.h11p_pair_prefix_evidence(clue + "\n".join(log), side, 8192)
+        self.assertEqual(read("A", a), read("B", b))
+        for invalid in ([], [b[0].replace("end=80", "end=32"), *b[1:]],
+                        [b[0].replace("end=80", "end=161"), *b[1:]],
+                        [b[0].replace("gu=18", "gu=255"), *b[1:]],
+                        [b[0].replace("down=21", "down=255"), *b[1:]], a):
+            with self.assertRaises(ValueError):
+                read("B", invalid)
+        self.assertNotEqual(read("A", a), read("B", b[:1]))
+        arm = "h11p-pair-prefix"
+        ea, eb = bench.arm_env(arm)
+        self.assertEqual(eb, ea | {"STRATA_PF_H11P_PAIR_PREFIX": "1"})
+        self.assertEqual(ea["STRATA_PF_F16"], "2")
+
+    def test_qsa_identity_rows_rejects_remapped_or_incomplete_staged_geometry(self):
+        text = "strata prefill: KV comparison chunks=8191,1\n"
+        def log(mode):
+            return [f"strata prefill: QSA identity rows mode={mode} layer={layer} pos=0 rows=8191 pages=8192 gated=1"
+                    for layer in range(3, 40, 4)]
+        read = lambda side, lines: bench.qsa_identity_rows_evidence(text + "\n".join(lines), side, 8193)
+        b = log(1)
+        self.assertEqual(read("A", log(0)), read("B", b))
+        for bad in (b[:-1], b + b[:1], [b[0].replace("gated=1", "gated=0"), *b[1:]],
+                    [b[0].replace("pages=8192", "pages=2000"), *b[1:]], log(0)):
+            with self.assertRaises(ValueError):
+                read("B", bad)
+
+    def test_qsa_merge_owner_requires_matching_completed_dispatch_mode(self):
+        marker = "strata qsa decode: merge owner mode=1 rows=1 heads=16 cap_chunks=33 min_live_chunks=32"
+        read = lambda side, text: bench.measured_candidate_dispatch("qsa-merge-owner", side, text, 95324)
+        self.assertTrue(read("B", marker))
+        self.assertTrue(read("A", marker.replace("mode=1", "mode=0")))
+        for invalid in ("", marker + "\n" + marker, marker.replace("rows=1", "rows=2"),
+                        marker.replace("min_live_chunks=32", "min_live_chunks=1")):
+            with self.assertRaises(ValueError):
+                read("B", invalid)
 
     def test_hc_input_once_needs_full_fold_and_each_candidate_width(self):
         for arm, widths, fold in (("hc-input-once", (1,), "once"), ("hc-input-multi", (2, 3), "multi")):
@@ -674,6 +789,24 @@ class SwiftBench(SwiftFiles):
                          list(bench.committed(b, 4, 2, 1, totals)))
         with self.assertRaisesRegex(ValueError, "including rejected"):
             bench.exact_window_dump_sha(a, b)
+
+    def test_committed_one_pass_digests_complete_raw_windows(self):
+        p = self.paths["out"]
+        vocab, magic = 65000, 0x53474F4C
+        a, b, c = (struct.pack("<f", x) * vocab for x in (-0.0, 1.0, 2.0))
+        data = struct.pack("<4iq", magic, 1, vocab, 0, 5) + a
+        data += struct.pack("<4iq", magic, 2, vocab, 1, 6) + b + c
+        totals = dict(rounds=2, width=3, accepted=0, drafts=1)
+        for raw in (data, data[:-4] + struct.pack("<f", 7.0)):
+            p.write_bytes(raw)
+            digest = hashlib.sha256()
+            rows = list(bench.committed(p, 5, 2, vocab, totals, digest=digest))
+            self.assertEqual([x.tobytes() for x in rows], [a, b])
+            self.assertEqual(digest.hexdigest(), hashlib.sha256(raw).hexdigest())
+        for truncated in (data[:-1], data[:-4], data + b"partial"):
+            p.write_bytes(truncated)
+            with self.assertRaises((ValueError, struct.error)):
+                list(bench.committed(p, 5, 2, vocab, totals, digest=hashlib.sha256()))
 
     def test_layer_major_qsa_steps_receipt_requires_real_matched_super_schedule(self):
         p = "strata prefill: layer-major QSA steps "
@@ -1849,13 +1982,13 @@ print(f"strata PLE image: offset=0 tokens=4096 native=1 f16=0 low=0 expanded={3*
                 opts.extend(["--compute-card", "card2"])
             if arm == "nibble-layer":
                 opts.extend(["--nibble-layer", "4"])
-            if arm in ("mtp-q4-ordered", "gdn-replay-prefix", "terminal-verify-commit", "hc-fold-multi",
+            if arm in ("mtp-q4-ordered", "gdn-replay-prefix", "terminal-verify-commit", "hc-fold-multi", "mtp-fuse-qkv", "mtp-kv-no-inject",
                        "mtp-unused-prob", "hc-input-multi", *bench.HC_R17_MULTI):
                 opts.extend(["--max-new", "8"])
             if arm in ("ple-copy", "ple-q8-transfer", "ple-q8-image", "ple-q8-groups", "ple-compact-plan",
                        "ple-dense-read", "mtp-lookup-handoff", "qsa-pair-reload", "h11p-iq3-wide", "gdn-register-l2", "pf-draft-rows", "pf-draft-hc-view"):
                 self.paths["tokens"].write_text("2 " * 16386)
-            if arm in bench.STREAMED_KV_ARMS:
+            if arm in bench.STREAMED_KV_ARMS - {"qsa-identity-rows"}:
                 self.paths["tokens"].write_text("2 " * 16386)
                 opts.extend(["--kv-resident", "8192"])
             restore_tokens = None
@@ -1867,6 +2000,14 @@ print(f"strata PLE image: offset=0 tokens=4096 native=1 f16=0 low=0 expanded={3*
                        "gdn-replay-prefix", "terminal-verify-commit", "hc-fold-once", "hc-fold-multi",
                        "mtp-unused-prob", "hc-input-once", "hc-input-multi", *bench.HC_R17_T1, *bench.HC_R17_MULTI):
                 opts.extend(["--expert-cache-slots", "4000"])
+            if arm == "mtp-fuse-qkv":
+                opts.extend(["--expert-cache-slots", "4000"])
+            if arm == "qsa-identity-rows":
+                opts.extend(["--kv-resident", "8192"])
+            if arm in {"mtp-kv-no-inject", "qsa-merge-owner"}:
+                restore_tokens = self.paths["tokens"].read_bytes()
+                self.paths["tokens"].write_text("2 " * 8192)
+                opts.extend(["--expert-cache-slots", "4000", "--max-context", "16384"])
             if arm == "qsa-score-slab":
                 opts.extend(["--expert-cache-slots", "4000", "--max-context", "131072"])
             rc = self.run_bench(*opts)

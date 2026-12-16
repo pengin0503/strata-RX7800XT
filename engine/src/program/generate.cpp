@@ -5520,6 +5520,7 @@ int main(int argc, char** argv) {
         return value && std::strcmp(value, "1") == 0;
     };
     const bool hc_mirror_requested = exact_env("STRATA_HC_EXACT_Q8");
+    const bool hc_down_requested = exact_env("STRATA_HC_DOWN_EXACT_LOAD");
     const bool hc_compact_requested = exact_env("STRATA_HC_EXACT_Q8_COMPACT");
     const auto exact_hc_eligible = [&](bool compact) {
 #if defined(STRATA_USE_HIP) && defined(__linux__)
@@ -5689,6 +5690,15 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "strata HC Up exact Q8: prepared 80 matrices, +178257920 bytes residency\n");
             else
                 std::fprintf(stderr, "strata HC Up exact Q8: inactive: %s\n", reason.c_str());
+        }
+        if (hc_down_requested) {
+            const bool eligible = exact_hc_eligible(false) && !hc_mirror_requested && !hc_compact_requested;
+            std::string reason;
+            if (!eligible) reason = "requires native Swift gfx1101 one-shot T1 RDNA GR and canonical HC Up";
+            if (eligible && native_dense.load_exact_hc_down(o.native_dense_gguf, wt, reason))
+                std::fprintf(stderr, "strata HC Down exact Q8: prepared 80 matrices, +178257920 bytes residency\n");
+            else
+                std::fprintf(stderr, "strata HC Down exact Q8: inactive: %s\n", reason.c_str());
         }
         std::fprintf(stderr, "strata generate: %zu native projection matrices, %.2f MiB of weights, in %.1f s\n",
                      native_dense.tensor_count(), (double) native_dense.weight_bytes() / (1024.0 * 1024.0), load_s());

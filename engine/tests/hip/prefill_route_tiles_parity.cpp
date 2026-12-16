@@ -1,6 +1,8 @@
 // Directly exercise the production launch and routing layout, no model.
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/prefill/moe_fused.hpp"
+#include "strata/prefill/h11p_pair_prefix.hpp"
+#include "strata/core/geometry.hpp"
 #include "strata/prefill/route_tiles.hpp"
 
 #include <cuda_runtime.h>
@@ -59,13 +61,27 @@ void run(int n, int k, int experts, int pattern, bool local) {
     hip_ok(cudaMemcpy(group.data(), scratch.ptr, group.size() * sizeof(int32_t), cudaMemcpyDeviceToHost));
     const auto *counts = group.data(), *off = counts + experts, *starts = counts + 3 * experts + 1;
     const auto *tiles = counts + tile_at;
-    int tile = 0;
-    for (int e = 0; e < experts; ++e) {
-        check(counts[e] == cnt[e] && off[e] == begin[e] && starts[e] == tile, "wrong expert tables");
-        for (int row = begin[e]; row < begin[e + 1]; row += fused::kTileRows, ++tile)
-            check(tiles[2 * tile] == e && tiles[2 * tile + 1] == row, "wrong GEMM tile");
+    const auto& geom = strata::core::kCompiledGeometry;
+    const bool pair = h11p_pair_table_mode(true, experts, int(geom.n_embd), int(geom.n_ff)) == 1;
+    auto check_tables = [&] {
+        int tile = 0, pairs = 0;
+        for (int e = 0; e < experts; ++e) {
+            pairs += (cnt[e] + 127) / 128;
+            check(counts[e] == (pair ? pairs : cnt[e]) && off[e] == begin[e] && starts[e] == tile, "wrong expert tables");
+            for (int row = begin[e]; row < begin[e + 1]; row += fused::kTileRows, ++tile)
+                check(tiles[2 * tile] == e && tiles[2 * tile + 1] == row, "wrong GEMM tile");
+        }
+        check(tile == ntiles && off[experts] == n && starts[experts] == tile, "wrong expert table sentinel");
+    };
+    check_tables();
+    if (pair) {
+        Buffer<int32_t> dbegin(experts + 1);
+        hip_ok(cudaMemset(scratch.ptr, 0xa5, bytes));
+        hip_ok(cudaMemcpy(dbegin.ptr, begin.data(), begin.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+        fused::group_bounds(dbegin.ptr, experts, scratch.ptr, nullptr);
+        hip_ok(cudaMemcpy(group.data(), scratch.ptr, group.size() * sizeof(int32_t), cudaMemcpyDeviceToHost));
+        check_tables();
     }
-    check(tile == ntiles && off[experts] == n && starts[experts] == tile, "wrong expert table sentinel");
 
     std::vector<uint8_t> guard(128);
     hip_ok(cudaMemcpy(guard.data(), scratch.ptr + bytes, guard.size(), cudaMemcpyDeviceToHost));

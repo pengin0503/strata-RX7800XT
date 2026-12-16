@@ -87,14 +87,14 @@ __device__ __forceinline__ wb8 i8_to_b(const uint32_t* x) {   // PA_KL int8 code
 // STRATA_PA_FAST=1): SPLIT = false, one FP16 image each - half the matrix work, rounding-level (FP16 attention).
 // GATE = true (STRATA_QSA_FUSE_GATE): the attention output gate of the QSA layer in the epilogue.
 // RPF (STRATA_PA_RPF): chunk ci + 1's id and page-table reads are issued before chunk ci's compute.
-template <bool SPLIT, bool GATE, bool RPF, int TR, bool BF16 = false, bool NT_KV = false>
+template <bool SPLIT, bool GATE, bool RPF, int TR, bool BF16 = false, bool NT_KV = false, bool IDENTITY = false>
 __device__ __forceinline__ void prompt_attn_wmma_body(const float* __restrict__ q, QsaAttnPools p,
                                                       const int32_t* __restrict__ ids,
                                                       const int32_t* __restrict__ steps, int n_kv_heads,
                                                       int page_size, float scale_log2,
                                                       float* __restrict__ attn, int cap,
                                                       const float* __restrict__ qf,
-                                                      uint16_t* __restrict__ o16, int64_t ld16) {
+                                                      uint16_t* __restrict__ o16, int64_t ld16, int identity_pages) {
     constexpr int R = TR ? G : 16;
     __shared__ __align__(16) SmemWT<R> S;
     static_assert(sizeof(S) <= 65536u, "prompt_attn_wmma_body LDS exceeds gfx1101 64 KB/CU");
@@ -167,7 +167,9 @@ __device__ __forceinline__ void prompt_attn_wmma_body(const float* __restrict__ 
         long long r = -1;
         if (c0 + lane < n) {
             const int cell = __ldg(ids + c0 + lane);
-            if (cell >= 0) {
+            if constexpr (IDENTITY) {
+                r = qsa_identity_row(cell, kvh, identity_pages);
+            } else if (cell >= 0) {
                 const int blk = ps_pow2 ? (cell >> ps_shift) : (cell / page_size);
                 const int off = ps_pow2 ? (cell & ps_mask)   : (cell % page_size);
                 const long long page = (long long) __ldg(p.page_table + blk);
@@ -437,15 +439,16 @@ __device__ __forceinline__ void prompt_attn_wmma_body(const float* __restrict__ 
         }
 }
 
-template <bool SPLIT, bool GATE = false, bool RPF = false, int TR = 0, bool BF16 = false, bool NT_KV = false>
+template <bool SPLIT, bool GATE = false, bool RPF = false, int TR = 0, bool BF16 = false, bool NT_KV = false, bool IDENTITY = false>
 __global__ void __launch_bounds__(THREADS, TR ? (G <= 8 ? 5 : 4) : 3) prompt_attn_wmma_kernel(const float* __restrict__ q, QsaAttnPools p,
                                                                       const int32_t* __restrict__ ids,
                                                                       const int32_t* __restrict__ steps, int n_kv_heads,
                                                                       int page_size, float scale_log2,
                                                                       float* __restrict__ attn, int cap,
                                                                       const float* __restrict__ qf = nullptr,
-                                                                      uint16_t* __restrict__ o16 = nullptr, int64_t ld16 = 0) {
-    prompt_attn_wmma_body<SPLIT, GATE, RPF, TR, BF16, NT_KV>(q, p, ids, steps, n_kv_heads, page_size, scale_log2, attn, cap, qf, o16, ld16);
+                                                                      uint16_t* __restrict__ o16 = nullptr, int64_t ld16 = 0, int identity_pages = 0) {
+    prompt_attn_wmma_body<SPLIT, GATE, RPF, TR, BF16, NT_KV, IDENTITY>(q, p, ids, steps, n_kv_heads, page_size,
+                                                                    scale_log2, attn, cap, qf, o16, ld16, identity_pages);
 }
 
 int hip_wmma_mode_env() {   // -1 unset (the arch default), 0 off, 1 forced, 2 auto
@@ -637,6 +640,23 @@ void pa_launch(dim3 grid, cudaStream_t st, const float* q, const QsaAttnPools& p
         pa_launch_nt<SPLIT, GATE, false>(grid, st, q, pools, ids, steps, n_kv_heads, page_size, scale_log2, attn, cap, qf, o16, ld16);
     }
 }
+
+#if defined(__linux__) && !defined(STRATA_HIP_GFX906)
+template <bool GATE>
+void pa_launch_staged_identity(dim3 grid, cudaStream_t st, const float* q, const QsaAttnPools& pools,
+                              const int32_t* ids, const int32_t* steps, float scale_log2,
+                              float* attn, int cap, const float* qf, uint16_t* o16, int64_t ld16, int pages) {
+    constexpr uint64_t kv_cell_bytes = 2ULL * (HD + (HD / KV_Q8_GROUP) * 2);
+    const uint64_t active_bytes = estimate_kv_working_set_bytes(grid.x, cap, 2, kv_cell_bytes);
+    if (kv_mall_stream_nt(active_bytes)) {
+        prompt_attn_wmma_kernel<true, GATE, true, 1, false, true, true><<<grid, THREADS, 0, st>>>(
+            q, pools, ids, steps, 2, 4, scale_log2, attn, cap, qf, o16, ld16, pages);
+    } else {
+        prompt_attn_wmma_kernel<true, GATE, true, 1, false, false, true><<<grid, THREADS, 0, st>>>(
+            q, pools, ids, steps, 2, 4, scale_log2, attn, cap, qf, o16, ld16, pages);
+    }
+}
+#endif
 
 bool launch_wmma(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps, int64_t cap,
                  const QsaShapes& s, float* attn, int64_t n_q, cudaStream_t st, const float* gate_qf = nullptr,

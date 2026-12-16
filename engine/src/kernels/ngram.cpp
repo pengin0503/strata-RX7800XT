@@ -133,62 +133,80 @@ uint64_t ngram_mixed(const int64_t* ctx, const uint64_t* mult, int n) {
     return mixed;
 }
 
-void ngram_rows(const int32_t* tokens, const int32_t* prev, int n_tokens, const PleConsts& c, uint32_t* out) {
-    if (n_tokens <= 0 || tokens == nullptr || prev == nullptr || out == nullptr) return;
-    const int n_prev = NGRAM_SIZE - 1;
+namespace {
+class PleRowHash {
+public:
+    explicit PleRowHash(const PleConsts& c) : c_(c) {
 #if defined(__SIZEOF_INT128__)
-    // Exact 64-bit reciprocal modulo via 128-bit multiply (Zen 5 BMI2 `mulx`: 3c latency vs ~35c `div`).
-    // For inv = floor((2^64 - 1) / d), rem = x - floor(x * inv / 2^64) * d is strictly in [0, 2*d - 1]
-    // for every uint64_t x and every d >= 1, so one branchless subtraction is bit-exact.
-    // Verify/decode usually calls this with one token but the same moduli
-    // for the whole session. Key by all values, not the address of a reloadable
-    // PleConsts. Offsets and multipliers are always taken from the current call.
-    static thread_local uint64_t moduli[PLE_N_HEADS] = {};
-    static thread_local uint64_t inv[PLE_N_HEADS] = {};
-    if (std::memcmp(moduli, c.vocab, sizeof(moduli)) != 0) {
-        for (int h = 0; h < PLE_N_HEADS; ++h) {
-            moduli[h] = c.vocab[h];
-            inv[h] = moduli[h] ? (~uint64_t{0}) / moduli[h] : 0;
+        // Exact reciprocal modulo. q = high64(x * floor((2^64-1)/d))
+        // is at most one below floor(x/d) for every uint64_t x, d >= 1.
+        // Key by values, not the address of a reloadable PleConsts.
+        static thread_local uint64_t moduli[PLE_N_HEADS] = {};
+        static thread_local uint64_t inv[PLE_N_HEADS] = {};
+        if (std::memcmp(moduli, c.vocab, sizeof(moduli)) != 0) {
+            for (int h = 0; h < PLE_N_HEADS; ++h) {
+                moduli[h] = c.vocab[h];
+                inv[h] = moduli[h] ? (~uint64_t{0}) / moduli[h] : 0;
+            }
+        }
+        inv_ = inv;
+#endif
+    }
+
+    void rows(int32_t token, int32_t older, int32_t recent, uint32_t* dst) const {
+        static_assert(NGRAM_SIZE == 3);
+        // Context is OLDEST FIRST. Only a predecessor can cut the
+        // sequence, replacing itself and every older position with EOS.
+        const bool recent_cut = recent < 0 || recent == PLE_EOS_TOKEN_ID;
+        const int32_t p1 = recent_cut ? PLE_EOS_TOKEN_ID : recent;
+        const int32_t p2 = recent_cut || older < 0 || older == PLE_EOS_TOKEN_ID ? PLE_EOS_TOKEN_ID : older;
+        const uint64_t bi = (uint64_t)token * c_.mult[0] ^ (uint64_t)p1 * c_.mult[1];
+        const uint64_t tri = bi ^ (uint64_t)p2 * c_.mult[2];
+        group<0>(bi, dst);
+        group<HEADS_PER_NGRAM>(tri, dst);
+    }
+
+private:
+    template <int Base>
+    void group(uint64_t mixed, uint32_t* dst) const {
+        for (int h = Base; h < Base + HEADS_PER_NGRAM; ++h) {
+            const uint64_t d = c_.vocab[h];
+#if defined(__SIZEOF_INT128__)
+            if (d == 0) { dst[h] = (uint32_t)c_.offset[h]; continue; }
+            const uint64_t q = static_cast<uint64_t>((static_cast<__uint128_t>(mixed) * inv_[h]) >> 64);
+            uint64_t rem = mixed - q * d;
+            if (rem >= d) rem -= d;
+            dst[h] = (uint32_t)(rem + c_.offset[h]);
+#else
+            dst[h] = (uint32_t)((d ? mixed % d : 0) + c_.offset[h]);
+#endif
         }
     }
-#endif
-    for (int i = 0; i < n_tokens; ++i) {
-        int64_t ctx[NGRAM_SIZE];
-        ctx[0] = tokens[i];
-        bool cut = false;
-        for (int s = 1; s < NGRAM_SIZE; ++s) {
-            // `prev` is OLDEST FIRST, so predecessor `s` positions back is entry (n_prev - s): s=1 reads the
-            // NEWEST.  Reading index (s-1) instead walks the window backwards, which still produces indices
-            // in range and so cannot be caught by a range check - only by an oracle.
-            const int32_t t = cut ? TOKEN_NULL : prev[i * n_prev + (n_prev - s)];
-            // The cut is evaluated BEFORE the value is stored, so the position whose predecessor was EOS is
-            // itself EOS.  Storing first and then cutting would leave position s holding the real token while
-            // position s+1 became EOS - one token of history too much.
-            cut = cut || t < 0 || t == PLE_EOS_TOKEN_ID;
-            ctx[s] = cut ? PLE_EOS_TOKEN_ID : t;
-        }
-        uint64_t mixed = (uint64_t) ctx[0] * c.mult[0];
-        uint32_t* dst = out + (size_t) i * PLE_N_HEADS;
-        for (int n = 2; n <= NGRAM_SIZE; ++n) {
-            mixed ^= (uint64_t) ctx[n - 1] * c.mult[n - 1];
-            const int base = (n - 2) * HEADS_PER_NGRAM;
+
+    const PleConsts& c_;
 #if defined(__SIZEOF_INT128__)
-            for (int g = 0; g < HEADS_PER_NGRAM; ++g) {
-                const int h = base + g;
-                const uint64_t d = c.vocab[h];
-                if (d == 0) { dst[h] = (uint32_t) c.offset[h]; continue; }
-                const uint64_t q = static_cast<uint64_t>((static_cast<__uint128_t>(mixed) * inv[h]) >> 64);
-                uint64_t rem = mixed - q * d;
-                if (rem >= d) rem -= d;
-                dst[h] = (uint32_t) (rem + c.offset[h]);
-            }
-#else
-            for (int g = 0; g < HEADS_PER_NGRAM; ++g) {
-                const int h = base + g;
-                dst[h] = (uint32_t) ((c.vocab[h] > 0 ? mixed % c.vocab[h] : 0) + c.offset[h]);
-            }
+    const uint64_t* inv_;
 #endif
-        }
+};
+}  // namespace
+
+void ngram_rows(const int32_t* tokens, const int32_t* prev, int n_tokens, const PleConsts& c, uint32_t* out) {
+    if (n_tokens <= 0 || tokens == nullptr || prev == nullptr || out == nullptr) return;
+    const PleRowHash hash(c);
+    for (size_t i = 0; i < static_cast<size_t>(n_tokens); ++i)
+        hash.rows(tokens[i], prev[2*i], prev[2*i+1], out + i * PLE_N_HEADS);
+}
+
+void ngram_contiguous_rows(const int64_t* tokens, size_t n_tokens, const int32_t prev[2],
+                           const PleConsts& c, uint32_t* out) {
+    if (!n_tokens || tokens == nullptr || prev == nullptr || out == nullptr) return;
+    const PleRowHash hash(c);  // one modulus-cache lookup for the entire chunk
+    int32_t older = prev[0], recent = prev[1];
+    for (size_t i = 0; i < n_tokens; ++i) {
+        const int32_t token = static_cast<int32_t>(tokens[i]);
+        hash.rows(token, older, recent, out + i * PLE_N_HEADS);
+        older = recent;
+        recent = token;
     }
 }
 

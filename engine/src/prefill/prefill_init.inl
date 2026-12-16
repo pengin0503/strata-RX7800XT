@@ -208,8 +208,10 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
             if (m.ident_table) { (void) hipFree(m.ident_table); m.ident_table = nullptr; }
             (void) hipGetLastError();
             ok = false;
-        } else
+        } else {
             m.owned.push_back(m.ident_table);
+            m.ident_pages = pages;
+        }
     }
     if (!ok) { err = "prefill: host buffers or events for a chunk of " + std::to_string(chunk) + " tokens"; return false; }
 #if defined(STRATA_USE_HIP) && defined(__linux__)

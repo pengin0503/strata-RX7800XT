@@ -12,6 +12,7 @@
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/kernels/hc_down_pair.hpp"
 #include "strata/kernels/hc_fold_once.hpp"
+#include "strata/kernels/hc_exact_q8.hpp"
 #include "strata/kernels/hc_up_pair.hpp"
 #include "strata/kernels/hc_up_exact_q8.hpp"
 #include "strata/kernels/q8_1_finite.hpp"
@@ -252,23 +253,46 @@ __global__ void STRATA_GR_LAUNCH_BOUNDS(TH, 2) rdna_gr_input_once(RdnaGr m, floa
     }
 }
 
+// Each quad shares one FP16 scale per 32 consecutive signed codes. Keep
+// the original eight sequential FP32 FMAs and reduce the same lane tree.
+__device__ __forceinline__ float dot8_exact_q8(uint2 w, float scale, float4 x0, float4 x1, float a) {
+    const auto bf = [=](uint32_t word, int j) {
+        return __uint_as_float(hc_up_exact_q8::operand_bits(scale, word, j));
+    };
+    a = fmaf(bf(w.x, 0), x0.x, a); a = fmaf(bf(w.x, 1), x0.y, a);
+    a = fmaf(bf(w.x, 2), x0.z, a); a = fmaf(bf(w.x, 3), x0.w, a);
+    a = fmaf(bf(w.y, 0), x1.x, a); a = fmaf(bf(w.y, 1), x1.y, a);
+    a = fmaf(bf(w.y, 2), x1.z, a); a = fmaf(bf(w.y, 3), x1.w, a);
+    return a;
+}
+
 template <int T, int RW, bool Pair = false>
 __global__ void STRATA_GR_LAUNCH_BOUNDS((Pair ? hc_down_pair::kPairThreads : TH), (T <= 4 ? 2 : 1)) rdna_gr_down(RdnaGr m) {
-    constexpr bool Staged = false;
+    constexpr bool Staged = false, Q8Down = false;
+    constexpr const uint8_t* exact_down = nullptr;
 #include "rdna_gr_down_body.inl"
 }
 
 template<int T>
 __global__ void STRATA_GR_LAUNCH_BOUNDS(TH, 2) rdna_gr_down_staged(RdnaGr m) {
     constexpr int RW = 2;
-    constexpr bool Pair = false, Staged = true;
+    constexpr bool Pair = false, Staged = true, Q8Down = false;
+    constexpr const uint8_t* exact_down = nullptr;
 #include "rdna_gr_down_body.inl"
 }
 
 template<int T>
 __global__ void STRATA_GR_LAUNCH_BOUNDS(hc_down_pair::kPairThreads, 2) rdna_gr_down_staged_pair(RdnaGr m) {
     constexpr int RW = 2;
-    constexpr bool Pair = true, Staged = true;
+    constexpr bool Pair = true, Staged = true, Q8Down = false;
+    constexpr const uint8_t* exact_down = nullptr;
+#include "rdna_gr_down_body.inl"
+}
+
+template<int T>
+__global__ void STRATA_GR_LAUNCH_BOUNDS(TH, 2) rdna_gr_down_staged_exact(RdnaGr m, const uint8_t* exact_down) {
+    constexpr int RW = 2;
+    constexpr bool Pair = false, Staged = true, Q8Down = true;
 #include "rdna_gr_down_body.inl"
 }
 
@@ -441,19 +465,6 @@ __device__ __forceinline__ void q8_tail(const RdnaGr& m, int d0) {
         const float xi = *reinterpret_cast<const volatile float*>(m.a[k].mixed + c0 + lane);
         pack_mixed(m, k, c0 / 32, lane, xi);
     }
-}
-
-// Each quad shares one FP16 scale per 32 consecutive signed codes. Keep
-// the original eight sequential FP32 FMAs and reduce the same lane tree.
-__device__ __forceinline__ float dot8_exact_q8(uint2 w, float scale, float4 x0, float4 x1, float a) {
-    const auto bf = [=](uint32_t word, int j) {
-        return __uint_as_float(hc_up_exact_q8::operand_bits(scale, word, j));
-    };
-    a = fmaf(bf(w.x, 0), x0.x, a); a = fmaf(bf(w.x, 1), x0.y, a);
-    a = fmaf(bf(w.x, 2), x0.z, a); a = fmaf(bf(w.x, 3), x0.w, a);
-    a = fmaf(bf(w.y, 0), x1.x, a); a = fmaf(bf(w.y, 1), x1.y, a);
-    a = fmaf(bf(w.y, 2), x1.z, a); a = fmaf(bf(w.y, 3), x1.w, a);
-    return a;
 }
 
 // Match the stock UC16 reduction tree, once per row in a single launch.
@@ -997,7 +1008,16 @@ void launch_gr(const RdnaGr& m, cudaStream_t st, unsigned long long* sb, int si,
                     down_pair = true;
                 }
             }
-            if (!down_pair)
+            bool used_exact_down = false;
+            if constexpr (T == 1) {
+                // The paired contrast uses its independent canonical reader.
+                if (!down_pair && input->exact_down && !(reinterpret_cast<uintptr_t>(input->exact_down) & 15u)) {
+                    rdna_gr_down_staged_exact<T><<<dim3((PR + 2 * WV - 1) / (2 * WV), 2 * HC), TH, 0, st>>>(
+                        prepared, input->exact_down);
+                    used_exact_down = true;
+                }
+            }
+            if (!down_pair && !used_exact_down)
                 rdna_gr_down_staged<T><<<dim3((PR + 2 * WV - 1) / (2 * WV), 2 * HC), TH, 0, st>>>(prepared);
             if (hipPeekAtLastError() != hipSuccess) return;
             if (sb) gpu_stamp(sb, si + 1, st);
@@ -1017,6 +1037,10 @@ void launch_gr(const RdnaGr& m, cudaStream_t st, unsigned long long* sb, int si,
             if (down_pair) {
                 input->applied |= HcInputStage::kDownPair;
                 strata::dispatch::kernel(strata::dispatch::kHc, 51, 1, D, LR, T);
+            }
+            if (used_exact_down) {
+                input->applied |= HcInputStage::kExactDown;
+                strata::dispatch::kernel(strata::dispatch::kHc, 53, 1, D, LR, T);
             }
             if (local_q8) {
                 input->applied |= HcInputStage::kLocalQ8;

@@ -51,6 +51,10 @@ int main() {
     for (size_t i = 0; i < 40; ++i) {
         assert(h::slot("blk." + std::to_string(i) + ".hc_attn_up.weight") == 2 * i);
         assert(h::slot("blk." + std::to_string(i) + ".hc_ffn_up.weight") == 2 * i + 1);
+        assert(h::slot("blk." + std::to_string(i) + ".hc_attn_down.weight", true) == 2 * i);
+        assert(h::slot("blk." + std::to_string(i) + ".hc_ffn_down.weight", true) == 2 * i + 1);
+        assert(h::slot("blk." + std::to_string(i) + ".hc_ffn_inject.weight", true) == h::kMatrices);
+        assert(h::slot("blk." + std::to_string(i) + ".hc_ffn_up.weight", true) == h::kMatrices);
     }
     for (const char* name : {"blk.40.hc_ffn_up.weight", "blk.04.hc_attn_up.weight",
                              "blk.2.hc_ffn_down.weight", "output_hc_up.weight",
@@ -87,5 +91,13 @@ int main() {
         for (size_t j = 0; j < 32; ++j) assert(out[32*b+j] == raw[34*b+2+j]);
         assert(out[64+2*b] == raw[34*b] && out[65+2*b] == raw[34*b+1]);
     }
+    for (unsigned s = 0; s < 8; ++s) for (unsigned p = 0; p < 4; ++p)
+        for (unsigned l = 0; l < 32; ++l) {
+            const size_t idx = h::down_offset(255, s, p, l);
+            const size_t group = h::down_offset(255, s, p, l & ~3u)/32;
+            assert(idx/32 == group && idx%32 == (l%4)*8);
+            assert(idx == 255*8192 + s*1024 + (p*32+l)*8);
+            assert(idx + 8 <= h::kElements);
+        }
     std::puts("HC exact Q8 seed, exhaustive BF16 oracle, format, and fail-closed validation: PASS");
 }

@@ -187,8 +187,43 @@ static void test_mtp_prefill_slice() {
     std::cout << "MTP prefill partition: " << checked << " live/dead ranges matched\n";
 }
 
+static void test_mtp_front_trials() {
+    using namespace strata::core;
+    CHECK(mtp_front_trial(nullptr) == MtpFrontTrial::None);
+    for (const char* flag : {"", "01", "11", "on", " 0"})
+        CHECK(mtp_front_trial(flag) == MtpFrontTrial::None);
+    CHECK(mtp_front_trial("0") == MtpFrontTrial::Reference);
+    CHECK(mtp_front_trial("1") == MtpFrontTrial::Candidate);
+    for (int rows = 0; rows <= 8; ++rows)
+        for (int n : {2048, 2560})
+            for (int kv : {512, 256})
+                for (int q : {8192, 4096})
+                    for (int type : {8, 12, 14}) {
+                        const bool expected = rows == 1 && n == 2048 && kv == 512 && q == 8192 && type == 8;
+                        CHECK(mtp_qkv_shape(rows, n, kv, q, type, type, type) == expected);
+                        CHECK(!mtp_qkv_shape(rows, n, kv, q, type, type, 2));
+                    }
+    // A partial fusion can replace only those projections whose bit was
+    // returned. The selected tail still needs Q unless bit two was set.
+    for (unsigned mask = 0; mask < 8; ++mask) {
+        unsigned calls = 0;
+        mtp_unfused_projections(mask, 2, [&](int i) { calls |= 1u << i; });
+        CHECK((calls & mask) == 0 && (calls | (mask & 3)) == 3);
+        CHECK(mtp_qkv_ready(mask) == bool(mask & 4));
+    }
+    for (auto mode : {MtpFrontTrial::None, MtpFrontTrial::Reference, MtpFrontTrial::Candidate}) {
+        MtpFrontCoverage coverage;
+        coverage.note(mode, 3);
+        coverage.note(mode, 2);
+        CHECK(coverage.total == 5 && coverage.complete() == mode);
+        coverage.note(mode == MtpFrontTrial::Reference ? MtpFrontTrial::Candidate : MtpFrontTrial::Reference, 1);
+        CHECK(coverage.total == 6 && coverage.complete() == MtpFrontTrial::None);
+    }
+}
+
 int main() {
     test_mtp_prefill_slice();
+    test_mtp_front_trials();
     test_mtp_pair();
     test_fetch_rebase();
     using namespace strata::core;

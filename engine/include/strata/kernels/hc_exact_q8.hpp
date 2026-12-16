@@ -16,7 +16,7 @@ inline constexpr size_t kMatrixBytes = kElements / kBlockCodes * kSourceBlock;
 inline constexpr size_t kSlabBytes = kMatrixBytes * kMatrices;
 static_assert(kMatrixBytes % 16 == 0);
 
-constexpr size_t slot(std::string_view name) noexcept {
+constexpr size_t slot(std::string_view name, bool down = false) noexcept {
     if (name.substr(0, 4) != "blk.") return kMatrices;
     name.remove_prefix(4);
     size_t layer = 0, digits = 0;
@@ -26,8 +26,17 @@ constexpr size_t slot(std::string_view name) noexcept {
     }
     if (digits == 0 || (digits > 1 && name[0] == '0')) return kMatrices;
     const auto tail = name.substr(digits);
-    return tail == ".hc_attn_up.weight" ? 2 * layer :
-           tail == ".hc_ffn_up.weight" ? 2 * layer + 1 : kMatrices;
+    return tail == (down ? ".hc_attn_down.weight" : ".hc_attn_up.weight") ? 2 * layer :
+           tail == (down ? ".hc_ffn_down.weight" : ".hc_ffn_up.weight") ? 2 * layer + 1 : kMatrices;
+}
+
+// Row-major [down-output][HC*embedding], with eight disjoint
+// channel/half slices. Four adjacent lanes share one FP16 scale.
+#if defined(__HIPCC__)
+__host__ __device__
+#endif
+constexpr size_t down_offset(unsigned row, unsigned slice, unsigned pass, unsigned lane) noexcept {
+    return size_t(row) * kOutput + size_t(slice) * 1024 + (pass * 32 + lane) * 8;
 }
 
 constexpr bool finite_scale(uint16_t bits) noexcept { return (bits & 0x7c00u) != 0x7c00u; }

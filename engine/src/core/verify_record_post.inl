@@ -580,6 +580,7 @@
             *hc_input = HcInputStage::kInput;
             if (down_pair_receipt.complete(G)) *hc_input |= HcInputStage::kDownPair;
             if (local_q8_receipt.complete(G)) *hc_input |= HcInputStage::kLocalQ8;
+            if (exact_down_receipt.complete(G)) *hc_input |= HcInputStage::kExactDown;
         }
     }
     return true;

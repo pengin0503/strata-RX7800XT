@@ -219,7 +219,7 @@ __host__ __device__ constexpr int nh_wpe(int t, bool gu) {
     return 1;
 }
 
-template <int WT, bool GU, bool D16 = false, bool BSHORT = false, bool WIDE_IQ3 = false>
+template <int WT, bool GU, bool D16 = false, bool BSHORT = false, bool WIDE_IQ3 = false, bool PAIR_PREFIX = false>
 __global__ void __launch_bounds__(NW_THREADS) __attribute__((amdgpu_waves_per_eu(nh_wpe(WT, GU))))
 native_h11p_kernel(const Batch b, const NativeGeom geo, const Tables tb, const _Float16* __restrict__ act,
                    const int32_t* __restrict__ src, _Float16* __restrict__ out, float* __restrict__ dm) {
@@ -263,11 +263,16 @@ native_h11p_kernel(const Batch b, const NativeGeom geo, const Tables tb, const _
     }
     const int ne = b.e1 - b.e0;
     if (ne <= 0 || ne > kMaxBatch) return;
-    if (tid < ne) spp[tid + 1] = (tb.ts[b.e0 + tid + 1] - tb.ts[b.e0 + tid] + 1) >> 1;
-    STRATA_HIP_LDS_BARRIER();
-    if (tid == 0) {
-        spp[0] = 0;
-        for (int i = 1; i <= ne; ++i) spp[i] += spp[i - 1];
+    if constexpr (PAIR_PREFIX) {
+        if (tid == 0) spp[0] = 0;
+        if (tid < ne) spp[tid + 1] = h11p_local_pair_prefix(tb.cnt, b.e0, b.e0 + tid);
+    } else {
+        if (tid < ne) spp[tid + 1] = (tb.ts[b.e0 + tid + 1] - tb.ts[b.e0 + tid] + 1) >> 1;
+        STRATA_HIP_LDS_BARRIER();
+        if (tid == 0) {
+            spp[0] = 0;
+            for (int i = 1; i <= ne; ++i) spp[i] += spp[i - 1];
+        }
     }
     uint32_t kv[4] = {0, 0, 0, 0};
     if constexpr (WT == T_IQ4_XS || WT == T_IQ4_NL) {

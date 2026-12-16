@@ -306,8 +306,19 @@
                         }
                         detail::mmq_scatter_rows(ids_h, T, (int32_t) K, m.off, fill, slot_h, src_h);
                         if (grp_mapped) {
-                            copy_i32(m.slot_dev, m.grp_dev + m.grp_tk, T * K, m.cs);
-                            copy_i32(m.src_dev, m.grp_dev + 2 * m.grp_tk, T * K, m.cs);
+                            int pair = -1;
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+                            if ((size_t) (T * K) <= m.grp_tk)
+                                pair = copy_i32_pair(run_moe_copy_pair, m.slot_dev, m.grp_dev + m.grp_tk,
+                                                     m.src_dev, m.grp_dev + 2 * m.grp_tk, T * K, m.cs);
+#endif
+                            if (pair != 1) {
+                                copy_i32(m.slot_dev, m.grp_dev + m.grp_tk, T * K, m.cs);
+                                copy_i32(m.src_dev, m.grp_dev + 2 * m.grp_tk, T * K, m.cs);
+                            }
+                            if (pair >= 0 && kv_compare_chunks)
+                                std::fprintf(stderr, "strata prefill: MoE group copy pair mode=%d layer=%lld pos=%lld rows=%lld\n",
+                                             pair, (long long) l, (long long) p0, (long long) T);
                         } else {
                             if (m.up_ring.h2d(m.slot_dev, m.slot_host.data(), (size_t) T * K * 4, m.cs) != cudaSuccess ||   // #1996
                                 m.up_ring.h2d(m.src_dev, m.src_host.data(), (size_t) T * K * 4, m.cs) != cudaSuccess) {

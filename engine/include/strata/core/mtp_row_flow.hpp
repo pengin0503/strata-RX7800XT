@@ -6,6 +6,36 @@
 
 namespace strata::core {
 
+enum class MtpFrontTrial : uint8_t { None, Reference, Candidate };
+
+inline MtpFrontTrial mtp_front_trial(const char* flag) {
+    if (!flag || (flag[0] != '0' && flag[0] != '1') || flag[1]) return MtpFrontTrial::None;
+    return flag[0] == '0' ? MtpFrontTrial::Reference : MtpFrontTrial::Candidate;
+}
+
+struct MtpFrontCoverage {
+    int64_t total = 0;
+    unsigned seen = 0;
+    void note(MtpFrontTrial mode, int rows) {
+        total += rows;
+        seen |= 1u << unsigned(mode);
+    }
+    MtpFrontTrial complete() const {
+        return seen == (1u << unsigned(MtpFrontTrial::Reference)) ? MtpFrontTrial::Reference :
+               seen == (1u << unsigned(MtpFrontTrial::Candidate)) ? MtpFrontTrial::Candidate : MtpFrontTrial::None;
+    }
+};
+
+inline constexpr bool mtp_qkv_shape(int rows, int width, int kv, int q, int kt, int vt, int qt) {
+    return rows == 1 && width == 2048 && kv == 512 && q == 8192 && kt == 8 && vt == 8 && qt == 8;
+}
+inline constexpr bool mtp_qkv_ready(unsigned mask) { return (mask & 4u) != 0; }
+template <class Project>
+void mtp_unfused_projections(unsigned mask, int count, Project project) {
+    for (int i = 0; i < count; ++i)
+        if (!(mask & (1u << i))) project(i);
+}
+
 // The old prefill loop skipped only whole groups whose end was <= floor.
 // Keep that partition (including a partial group crossing the floor) so
 // the projection shapes and all K/V bytes actually consumed stay the same.

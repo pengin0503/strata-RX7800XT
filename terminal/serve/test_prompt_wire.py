@@ -58,6 +58,22 @@ class PromptWire(unittest.TestCase):
             for x in (ids + ["02"], ids + [2**32], ids + [True], [7] * 524289):
                 self.assertEqual(wire.prepare(x), (server._prompt_csv(x), None, None))
 
+    def test_branch_prefix_scans_original_buffers_without_copying_chunks(self):
+        class NoSlice(bytes):
+            def __getitem__(self, item):
+                if isinstance(item, slice):
+                    raise AssertionError("prefix scanner copied a chunk")
+                return super().__getitem__(item)
+
+        root = b"\x12\x34\x56\x78" * 30000
+        for token in (4095, 4096, 16384, 20480, 29999):
+            for byte in range(4):
+                bad = bytearray(root)
+                bad[4 * token + byte] ^= 1
+                self.assertEqual(server._PromptWire._shared_ids(NoSlice(root), NoSlice(bad)),
+                                 token if token >= 4096 else 0)
+        self.assertEqual(server._PromptWire._shared_ids(NoSlice(root), NoSlice(root[:-4])), 29999)
+
     def test_branch_frames_and_legacy_fallback(self):
         self.assertEqual(server._PromptWire._shared_ids(b"1234", b"1234"), 0)
         for capable in (False, True):

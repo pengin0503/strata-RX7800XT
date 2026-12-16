@@ -39,6 +39,7 @@ namespace strata::core {
 
 class NativeHead;
 struct MtpRowFlow;
+enum class MtpFrontTrial : uint8_t;
 
 class MtpDrafter {
 public:
@@ -289,9 +290,10 @@ private:
     }
     /// The layer's front for T rows at step rows [row0, +T): the embedding, the fc projections, the attention
     /// hyper-connection read (R_, inj_, mixed_) and the K/V appended.
-    bool record_front(int T, int row0, const float* residual, cudaStream_t cs, std::string& err);
+    bool record_front(int T, int row0, const float* residual, cudaStream_t cs, std::string& err,
+                      bool omit_injection = false, MtpFrontTrial* qkv_trial = nullptr, bool* query_ready = nullptr);
     /// Tail reads the selected R_, inj_ and Q8_1 row and always produces R_[0].
-    bool record_rest(int step_row, MtpRowFlow flow, cudaStream_t cs, std::string& err);
+    bool record_rest(int step_row, MtpRowFlow flow, cudaStream_t cs, std::string& err, bool query_ready = false);
     void publish_draft(int j, MtpRowFlow flow);
     // STRATA_BATCH_MTP_FUSED=1: lazy staging, multi-slot front/rest recording, and LRU graph cache
     bool ensure_batch_mtp_buffers(std::string& err);
@@ -302,7 +304,8 @@ private:
     bool capture_batch_slots(const std::vector<uintptr_t>& key, int n_cu, QsaState* const* states_cu, int n_acc,
                              QsaState* const* states_acc, cudaGraphExec_t& out_exec, std::string& err);
     enum class HeadKind { Key, Query };
-    void project_kv(int tokens, cudaStream_t cs);
+    bool project_kv(int tokens, cudaStream_t cs, MtpFrontTrial* qkv_trial = nullptr);
+    MtpFrontTrial kv_only_trial() const;
     void prepare_heads(HeadKind kind, int tokens, const int32_t* positions, QsaState* const* states, cudaStream_t cs);
     void project_attention_output(int tokens, cudaStream_t cs);
     bool capture_prefill(int T, std::string& err);
@@ -371,6 +374,9 @@ private:
     cudaStream_t cs_ = nullptr;
     cudaGraphExec_t prefill_exec_[9] = {};
     cudaGraphExec_t prefill_dev_exec_[9] = {};
+    MtpFrontTrial prefill_trial_[2][9] = {};  ///< (mapped or device inputs, captured width)
+    MtpFrontTrial qkv_trial_[2][9] = {};      ///< (ordinary round or later step, graph key)
+    bool qkv_reported_[2] = {};               ///< only count graphs whose output was really published
     PinnedRing pf_ring_;          ///< #1996: the records above go up from a pinned slot, not from the pageable vector they are built in
     int32_t* pf_dev_ = nullptr;   ///< E-4: a prompt's rows' token / step / position records, uploaded at once
     int64_t pf_cap_ = 0;          ///< its capacity in ints

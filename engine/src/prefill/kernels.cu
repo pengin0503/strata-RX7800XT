@@ -733,14 +733,15 @@ void gdn_recurrence(float* state, const float* h, const float* gate, const float
 bool gdn_conv_recurrence_fused(float* history, const float* qkv, const float* conv_w, float* hbuf, float* state, const float* gate,
                                const float* beta, const float* z, const float* gamma, float eps, float l2eps, float* y,
                                uint16_t* y16, int64_t T, void* stream, int64_t ld16, GdnGramRoute* gram,
-                               GdnOnceRoute* decay, GdnOnceRoute* rms, GdnOnceRoute* conv_norm, GdnOnceRoute* v_half) {
+                               GdnOnceRoute* decay, GdnOnceRoute* rms, GdnOnceRoute* conv_norm, GdnOnceRoute* v_half, GdnScanRoute* scan) {
     if (gram) *gram = GdnGramRoute::other;
     if (decay) *decay = GdnOnceRoute::other;
     if (rms) *rms = GdnOnceRoute::other;
     if (conv_norm) *conv_norm = GdnOnceRoute::other;
     if (v_half) *v_half = GdnOnceRoute::other;
+    if (scan) *scan = {};
 #if defined(__HIPCC__)
-    return gdn_fused_impl(history, qkv, conv_w, hbuf, state, gate, beta, z, gamma, eps, l2eps, y, y16, T, stream, ld16, gram, decay, rms, conv_norm, v_half);
+    return gdn_fused_impl(history, qkv, conv_w, hbuf, state, gate, beta, z, gamma, eps, l2eps, y, y16, T, stream, ld16, gram, decay, rms, conv_norm, v_half, scan);
 #else
     (void) history; (void) qkv; (void) conv_w; (void) hbuf; (void) state; (void) gate; (void) beta; (void) z; (void) gamma; (void) eps;
     (void) l2eps; (void) y; (void) y16; (void) T; (void) stream; (void) ld16;
@@ -816,6 +817,16 @@ __global__ void __launch_bounds__(256, 4) copy_i32_kernel(int32_t* __restrict__ 
     for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x)
         dst[i] = src[i];
 }
+#if defined(__HIPCC__) && defined(__linux__)
+__global__ void __launch_bounds__(256, 4) copy_i32_pair_kernel(
+    int32_t* __restrict__ a, const int32_t* __restrict__ sa,
+    int32_t* __restrict__ b, const int32_t* __restrict__ sb, int64_t n) {
+    int32_t* const dst = blockIdx.y ? b : a;
+    const int32_t* const src = blockIdx.y ? sb : sa;
+    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x)
+        dst[i] = src[i];
+}
+#endif
 __global__ void __launch_bounds__(256, 4) copy_f4_kernel(float4* __restrict__ dst, const float4* __restrict__ src, int64_t n4) {
     for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n4; i += (int64_t) gridDim.x * blockDim.x)
         dst[i] = src[i];
@@ -835,6 +846,27 @@ void copy_i32(int32_t* dst, const int32_t* src, int64_t n, void* stream) {
     copy_i32_kernel<<<blocks_capped(n, 256), 256, 0, (GpuStream) stream>>>(dst, src, n);
     check("copy_i32");
 }
+
+#if defined(__HIPCC__) && defined(__linux__)
+int copy_i32_pair(const char* flag, int32_t* dst_a, const int32_t* src_a,
+                  int32_t* dst_b, const int32_t* src_b, int64_t n, void* stream) {
+    const int mode = moe_metadata_mode(flag);
+    if (mode < 0 || n <= 0 || n > INT32_MAX || !moe_metadata_gfx1101()) return -1;
+    const auto bytes = uintptr_t(n) * sizeof(int32_t);
+    const uintptr_t ptrs[] = {reinterpret_cast<uintptr_t>(dst_a), reinterpret_cast<uintptr_t>(src_a),
+                              reinterpret_cast<uintptr_t>(dst_b), reinterpret_cast<uintptr_t>(src_b)};
+    for (int i = 0; i < 4; ++i) {
+        if (!ptrs[i] || ptrs[i] % alignof(int32_t) || bytes > UINTPTR_MAX - ptrs[i]) return -1;
+        for (int j = 0; j < i; ++j)
+            if (ptrs[i] >= ptrs[j] ? ptrs[i] - ptrs[j] < bytes : ptrs[j] - ptrs[i] < bytes) return -1;
+    }
+    if (mode == 0) return 0;
+    copy_i32_pair_kernel<<<dim3(blocks_capped(n, 256), 2), 256, 0, (GpuStream) stream>>>(
+        dst_a, src_a, dst_b, src_b, n);
+    check("copy_i32_pair");
+    return 1;
+}
+#endif
 
 void gather_rows16(const uint16_t* x16, const int32_t* src, uint16_t* dst16, int64_t n, int64_t width, void* stream) {
     if (n <= 0 || width < 8) return;

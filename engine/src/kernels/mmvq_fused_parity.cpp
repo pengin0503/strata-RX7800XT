@@ -29,7 +29,7 @@ struct Device {
     ~Device() { if (ptr) check(hipFree(ptr)); }
 };
 
-static void compare(hipStream_t s, int cols, std::array<int, 3> type, std::array<int, 3> rows, unsigned expected) {
+static void compare(hipStream_t s, int cols, std::array<int, 3> type, std::array<int, 3> rows, unsigned expected, bool capture = false) {
     constexpr int n_in = 2048, guard = 17;
     const int count = rows[2] ? 3 : 2;
     std::mt19937 rng(1234 + type[0] + cols);
@@ -67,12 +67,21 @@ static void compare(hipStream_t s, int cols, std::array<int, 3> type, std::array
         std::exit(1);
     }
     native_mmvq_set_multi_exact(true);
+    hipGraph_t graph = nullptr;
+    hipGraphExec_t exec = nullptr;
+    if (capture) check(hipStreamBeginCapture(s, hipStreamCaptureModeThreadLocal));
     const unsigned mask = native_mmvq_fused(p, count, xq.ptr, n_in, cols, s);
+    if (capture) {
+        check(hipStreamEndCapture(s, &graph));
+        check(hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+        check(hipGraphLaunch(exec, s));
+    }
     if (mask != expected) {
         std::fprintf(stderr, "type=%d T=%d: dispatch mask %u, expected %u\n", type[0], cols, mask, expected);
         std::exit(1);
     }
     check(hipStreamSynchronize(s));
+    if (capture) { check(hipGraphExecDestroy(exec)); check(hipGraphDestroy(graph)); }
     for (int i = 0; i < count; ++i) {
         std::vector<float> got(rows[i] * cols + 2 * guard), want(got.size());
         check(hipMemcpy(got.data(), actual[i].ptr, got.size() * sizeof(float), hipMemcpyDeviceToHost));
@@ -202,6 +211,12 @@ int main(int argc, char** argv) {
     if (!gfx_arch_is(prop.gcnArchName, "gfx1101")) return 77;
     hipStream_t s;
     check(hipStreamCreateWithFlags(&s, hipStreamNonBlocking));
+    if (argc == 2 && !std::strcmp(argv[1], "--mtp-qkv")) {
+        for (bool captured : {false, true}) compare(s, 1, {8,8,8}, {512,512,8192}, 7, captured);
+        check(hipStreamDestroy(s));
+        std::puts("MTP Q8_0 QKV: 9,216 FP32 outputs match in direct and captured launches");
+        return 0;
+    }
     if (argc == 2 && !std::strcmp(argv[1], "--expect-fallback")) {
         compare(s, 3, {13,13,13}, {5,7,9}, 0);
         compare(s, 1, {13,13,13}, {4,8,12}, 0);

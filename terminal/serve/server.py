@@ -824,20 +824,24 @@ class _PromptWire:
     @staticmethod
     def _shared_ids(a, b):
         # Native i32 snapshots in this process. Exact byte comparisons,
-        # rounded DOWN to whole tokens. Bound temporary slices to 64 KiB.
+        # rounded DOWN to whole tokens. Compare short buffer views in
+        # bytes.startswith's native loop without copying either operand.
         minimum = 4096 * 4
         end = min(len(a), len(b))
-        if end < minimum or a[:minimum] != b[:minimum]:
+        if end < minimum:
+            return 0
+        right = memoryview(b)
+        if not a.startswith(right[:minimum]):
             return 0
         lo = minimum
         while lo < end:
             hi = min(lo + 65536, end)
-            if a[lo:hi] == b[lo:hi]:
+            if a.startswith(right[lo:hi], lo, hi):
                 lo = hi
                 continue
             while hi - lo > 4:
                 mid = lo + ((hi - lo) // 8) * 4
-                if a[lo:mid] == b[lo:mid]:
+                if a.startswith(right[lo:mid], lo, mid):
                     lo = mid
                 else:
                     hi = mid

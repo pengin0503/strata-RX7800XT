@@ -174,12 +174,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 pv[1] = at(c0 + (int64_t) hits.rows_built + 1);
             }
         }
-        for (int64_t t = (int64_t) hits.rows_built; t < T; ++t) {
-            const int32_t tok = (int32_t) tokens[c0 + t];
-            strata::kernels::ngram_rows(&tok, pv, 1, ss.ple.consts,
-                                        m.ple_rows[buf].data() + t * strata::kernels::PLE_N_HEADS);
-            pv[0] = pv[1];
-            pv[1] = tok;
+        if (hits.rows_built < (size_t) T) {
+            const size_t first = hits.rows_built;
+            strata::kernels::ngram_contiguous_rows(tokens + c0 + first, (size_t) T - first, pv, ss.ple.consts,
+                                                  m.ple_rows[buf].data() + first * strata::kernels::PLE_N_HEADS);
         }
         if (ple_key_mode >= 0)
             std::fprintf(stderr, "strata prefill: PLE key reuse mode=%d row0=%lld rows=%lld cache=%zu bigram=%zu trigram=%zu\n",
@@ -288,6 +286,13 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
     const bool run_qsa_fuse_gate = qsa_fuse_gate();
     const bool run_select_old = env_cfg::select_old();
     const bool run_prompt_attn_old = env_cfg::prompt_attn_old();
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+    const char* identity_env = std::getenv("STRATA_PF_QSA_IDENTITY_ROWS");
+    const int attn_identity_mode = identity_env && (identity_env[0] == '0' || identity_env[0] == '1') &&
+        !identity_env[1] && strata::kernels::cpu::expert_layout().native ? identity_env[0] - '0' : -1;
+#else
+    constexpr int attn_identity_mode = -1;
+#endif
     const bool run_stream_ahead = stream_ahead_enabled();
     const double run_cpu_share_env = cpu_share_env();
     const bool run_pf_peer_cpu = pf_peer_cpu();
@@ -409,6 +414,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
 #if defined(STRATA_USE_HIP) && defined(__linux__)
     const char* run_moe_combine_reuse = std::getenv("STRATA_PF_MOE_COMBINE_REUSE");
     const int run_moe_direct_ids = moe_metadata_mode(std::getenv("STRATA_PF_MOE_DIRECT_IDS"));
+    const char* const run_moe_copy_pair = std::getenv("STRATA_PF_MOE_GROUP_COPY_PAIR");
 #endif
     std::vector<int64_t> kv_chunk_shape;
     int64_t qsa_score_tiles = 0, qsa_score_peak_pitch = 0;

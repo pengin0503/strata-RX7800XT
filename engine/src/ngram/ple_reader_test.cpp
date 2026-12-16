@@ -819,7 +819,58 @@ void q8_group_transfer(const std::string& dir) {
     if (!g_fail) std::printf("  Q8 groups: exact reader 65536 -> 8192 rows, H2D payload 8912896 -> 1146880 B; dense fallback and reuse OK\n");
 }
 
+void contiguous_keys_match_ordered_oracle() {
+    std::mt19937_64 rng(938);
+    k::PleConsts c = k::ple_artifact_consts();
+    const int64_t special[]{0, 3, -1, k::PLE_EOS_TOKEN_ID, -13, INT32_MAX, INT32_MIN, 1};
+    constexpr size_t n = 4127;
+    std::vector<int64_t> tokens(n);
+    std::vector<uint32_t> want(n * k::PLE_N_HEADS), got(want.size() + 2, 0xcabdu);
+    for (unsigned pass = 0; pass < 9; ++pass) {
+        for (size_t i = 0; i < n; ++i)
+            tokens[i] = i % 4 ? special[rng() % 8] : static_cast<int32_t>(rng());
+        if (pass) {
+            // Same object reloaded with different values. Verify unsigned
+            // wrap, large/non-power-of-two moduli, offsets, and zero fallback.
+            for (uint64_t& v : c.vocab) v = rng();
+            c.vocab[pass] = 1;
+            c.vocab[pass + 1] = 0;
+            for (uint64_t& v : c.offset) v = rng();
+            for (uint64_t& v : c.mult) v = rng();
+        }
+        const int32_t start[]{int32_t(special[pass % 8]), int32_t(special[(pass + 2) % 8])};
+        int32_t older = start[0], recent = start[1];
+        auto cut = [](int32_t v) { return v < 0 || v == k::PLE_EOS_TOKEN_ID; };
+        for (size_t t = 0; t < n; ++t) {
+            const int32_t tok = int32_t(tokens[t]);
+            const auto bi = uint64_t(tok) * c.mult[0] ^
+                            uint64_t(cut(recent) ? k::PLE_EOS_TOKEN_ID : recent) * c.mult[1];
+            const auto tri = bi ^ uint64_t(cut(recent) || cut(older) ? k::PLE_EOS_TOKEN_ID : older) * c.mult[2];
+            for (int h = 0; h < k::PLE_N_HEADS; ++h) {
+                const uint64_t x = h < k::HEADS_PER_NGRAM ? bi : tri;
+                want[t*k::PLE_N_HEADS+h] = uint32_t((c.vocab[h] ? x % c.vocab[h] : 0) + c.offset[h]);
+            }
+            older = recent;
+            recent = tok;
+        }
+        for (size_t count : {size_t(1), size_t(255), size_t(4096), n}) {
+            // Prove seed history at caller chunk boundaries, including
+            // the one-token boundary where exactly one predecessor is new.
+            for (size_t i = 0; i < n; i += count) {
+                const int32_t prev[]{i >= 2 ? int32_t(tokens[i-2]) : start[i],
+                                     i ? int32_t(tokens[i-1]) : start[1]};
+                k::ngram_contiguous_rows(tokens.data()+i, std::min(n-i,count), prev, c,
+                                         got.data()+1+i*k::PLE_N_HEADS);
+            }
+            CHECK(std::equal(want.begin(), want.end(), got.begin()+1), "ordered PLE key mismatch");
+            CHECK(got.front()==0xcabdu && got.back()==0xcabdu, "ordered PLE key guard overwritten");
+        }
+    }
+    std::printf("contiguous PLE key parity: %zu tokens, 9 configurations, 4 boundary sizes\n", n);
+}
+
 void all_formats_round_trip(const std::string& dir) {
+    contiguous_keys_match_ordered_oracle();
     ple_files_are_told_from_model_shards(dir);     // #6026: which --ple-gguf files stay out of the dense shard list
     bf16_widening_is_exact();                      // BF16's own claim: a shift, exact for every pattern
     bad_sizes_are_refused(dir);

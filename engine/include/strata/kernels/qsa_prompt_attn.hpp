@@ -19,6 +19,7 @@
 #pragma once
 
 #include "strata/kernels/qsa_decode_attn.hpp"
+#include "strata/kernels/qsa_identity_pages.hpp"
 
 #include <cstdint>
 
@@ -37,6 +38,15 @@ bool qsa_prompt_attn_batch(const float* q, const QsaAttnPools& pools, const int3
 bool qsa_prompt_attn_batch_gated(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
                                  int64_t cap, const QsaShapes& s, const float* qf, uint16_t* o16, int64_t ld16, int64_t n_q,
                                  void* stream, int64_t policy_rows = 0);
+
+/// Matched A/B dispatch for the normal split-FP16-hi/lo gfx1101 WMMA
+/// schedule on an allocator-certified full-prefix identity staging image.
+/// Both modes decline unsupported configurations before dispatch; B elides
+/// only the page table lookup. Exactly one of attn or the paired qf/o16 is used.
+bool qsa_prompt_attn_identity_stage(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
+                                    int64_t cap, const QsaShapes& s, float* attn, int64_t rows, int64_t pos0,
+                                    QsaIdentityPages proof, void* stream, int mode,
+                                    const float* qf = nullptr, uint16_t* o16 = nullptr, int64_t ld16 = 0);
 
 /// HIP only (false in every other build): the prompt attention runs on the RDNA4 matrix cores on the current device -
 /// the default on gfx12 (STRATA_HIP_WMMA=0 turns it off), STRATA_HIP_WMMA=1 on gfx11 as well.  The prompt path sizes its

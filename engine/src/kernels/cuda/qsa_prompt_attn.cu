@@ -686,6 +686,53 @@ bool qsa_prompt_attn_matrix_cores_gfx12() {
 
 bool qsa_hip_wmma_active() { return qsa_prompt_attn_matrix_cores_requested(); }
 
+bool qsa_prompt_attn_identity_stage(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
+                                    int64_t cap, const QsaShapes& s, float* attn, int64_t rows, int64_t pos0,
+                                    QsaIdentityPages proof, void* stream, int mode,
+                                    const float* qf, uint16_t* o16, int64_t ld16) {
+#if defined(__HIPCC__) && defined(__linux__) && !defined(STRATA_HIP_GFX906)
+    if (G != 8 || rows < 256 || rows > 65535 || cap != 2051 || mode < 0 || mode > 1 || pos0 < 0 ||
+        pos0 > INT64_MAX - rows || !proof.covers(pools.page_table, s.page_size, s.n_head_kv, pos0, pos0 + rows) ||
+        s.head_dim != HD || s.n_head != 16 || !q || !ids || !steps || !pools.k_q || !pools.v_q ||
+        !pools.k_scale || !pools.v_scale || pools.k_q4 || pools.v_q4 ||
+        (qf ? (!o16 || ld16 < s.n_head * HD || attn) : (!attn || o16)) ||
+        pa_fast_env() || rdna3_bf16_fa_on() || pa_trim_env() < 1 || !pa_rpf_env() ||
+        !hip_wmma_usable(rows, cap)) return false;
+    int dev = 0;
+    if (hipGetDevice(&dev) != hipSuccess || dev < 0 || dev >= 64) { (void) hipGetLastError(); return false; }
+    static std::atomic<int> arch_ok[64]{};
+    int arch = arch_ok[dev].load(std::memory_order_relaxed);
+    if (!arch) {
+        hipDeviceProp_t p{};
+        if (hipGetDeviceProperties(&p, dev) != hipSuccess) { (void) hipGetLastError(); return false; }
+        arch = p.warpSize == 32 && gfx_arch_is(p.gcnArchName, "gfx1101") ? 1 : -1;
+        arch_ok[dev].store(arch, std::memory_order_relaxed);
+    }
+    if (arch != 1) return false;
+#if defined(STRATA_KV_FP8) && STRATA_KV_FP8
+    if (pools.fp8) return false;
+#endif
+    auto st = static_cast<cudaStream_t>(stream);
+    if (mode == 0) return launch_wmma(q, pools, ids, steps, cap, s, attn, rows, st, qf, o16, ld16);
+    const float scale = 1.4426950408889634f / sqrtf((float) HD);
+    const dim3 grid(unsigned(rows), 2);
+    if (qf)
+        pa_launch_staged_identity<true>(grid, st, q, pools, ids, steps, scale, nullptr, int(cap), qf, o16, ld16, int(proof.pages));
+    else
+        pa_launch_staged_identity<false>(grid, st, q, pools, ids, steps, scale, attn, int(cap), nullptr, nullptr, 0, int(proof.pages));
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) {
+        std::fprintf(stderr, "qsa prompt identity attention: %s; using ordinary attention\n", cudaGetErrorString(e));
+        return false;
+    }
+    return true;
+#else
+    (void) q; (void) pools; (void) ids; (void) steps; (void) cap; (void) s; (void) attn; (void) rows;
+    (void) pos0; (void) proof; (void) stream; (void) mode; (void) qf; (void) o16; (void) ld16;
+    return false;
+#endif
+}
+
 bool qsa_prompt_attn_batch_gated(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
                                  int64_t cap, const QsaShapes& s, const float* qf, uint16_t* o16, int64_t ld16, int64_t n_q,
                                  void* stream, int64_t policy_rows) {

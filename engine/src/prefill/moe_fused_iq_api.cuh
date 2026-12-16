@@ -480,6 +480,11 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
                 return v && v[0] == '1' && v[1] == '\0';
             }();
             unsigned wide_products = 0;
+#if defined(__linux__)
+            const int pair_prefix = !b_try && !d16_h && d.g1101 ? h11p_pair_group_mode(n_expert) : -1;
+#else
+            constexpr int pair_prefix = -1;
+#endif
 #endif
             auto launch_h11p = [&](auto qtype, auto is_gu) {
                 constexpr int T = decltype(qtype)::value;
@@ -523,6 +528,13 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
                 }
                 const unsigned grid = (unsigned) std::min<int64_t>(
                     items, (int64_t) d.sms * nh_blocks_wgp<T, GU, false>());
+#if !defined(STRATA_FUSED_GEO_N_EMBD)
+                if (pair_prefix == 1) {
+                    native_h11p_kernel<T, GU, false, false, false, true><<<grid, NW_THREADS, 0, s>>>(
+                        b, g, tb, GU ? x16 : h16, src, GU ? h16 : nullptr, GU ? nullptr : dm);
+                    return;
+                }
+#endif
                 native_h11p_kernel<T, GU, false><<<grid, NW_THREADS, 0, s>>>(
                     b, g, tb, GU ? x16 : h16, src, GU ? h16 : nullptr, GU ? nullptr : dm);
             };
@@ -560,6 +572,12 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
 #undef STRATA_NH_D
             ck(cudaGetLastError(), "experts_native (h11p)");
 #if !defined(STRATA_FUSED_GEO_N_EMBD)
+            if (pair_prefix >= 0) {
+                const char* probe = std::getenv("STRATA_PF_KV_AB_PROBE");
+                if (probe && std::strcmp(probe, "1") == 0)
+                    std::fprintf(stderr, "strata prefill: h11p pair prefix mode=%d rows=%lld begin=%d end=%d gu=%d down=%d\n",
+                                 pair_prefix, (long long) n, b.e0, b.e1, g.gu_type, g.d_type);
+            }
             static std::atomic<unsigned> told_wide{0};
             if (wide_products && (told_wide.load(std::memory_order_relaxed) & wide_products) != wide_products &&
                 (told_wide.fetch_or(wide_products, std::memory_order_relaxed) & wide_products) != wide_products)

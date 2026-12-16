@@ -35,6 +35,7 @@
 #if defined(__HIPCC__)
 #include "strata/prefill/h11p_act_stage.hpp"
 #include "strata/prefill/h11p_iq3.hpp"
+#include "strata/prefill/h11p_pair_prefix.hpp"
 #include "moe_f16_common.cuh"
 #include "moe_f16_kq.hpp"
 #include "moe_p1a.hpp"

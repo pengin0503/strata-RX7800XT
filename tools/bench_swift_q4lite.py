@@ -56,12 +56,14 @@ PRESENCE_ONLY_FLAGS = frozenset({
 # default. In particular GDN_COMMIT_SPLIT/COMMIT_BATCH/MTP_MULTI_COPY and
 # FUSED_SWIGLU_Q81 are default-on ablations. KQ_ALL tests getenv != nullptr.
 DRAFT_PREFILL_ARMS = {"pf-draft-rows", "pf-draft-hc-view"}
+MTP_R18_ARMS = {"mtp-kv-no-inject", "mtp-fuse-qkv"}
+R18_FIXED_PLACEMENT = MTP_R18_ARMS | {"qsa-identity-rows", "qsa-merge-owner"}
 MMVF_TILE2_CONTROLS = {"MMVF_WAVE": "0", "MMVF_ROWS": "0", "MMVF_CHECK": "0"}
 HC_EXACT_CONTROLS = {
     "GR_RDNA": "1", "RDNA_GR_STREAM": "0", "RDNA_GR_FINE_UP": "0", "RDNA_GR_UP_PAIR": "0",
     "HC_Q8": "0", "HC_REQ8": "0", "HC_EXACT_FP16": "0", "HC_PERSIST": "0", "QFUSE_HC": "0",
 }
-HC_R17_T1 = {"hc-input-down-pair", "hc-input-local-q8"}
+HC_R17_T1 = {"hc-input-down-pair", "hc-input-local-q8", "hc-input-down-q8"}
 HC_R17_MULTI = {"hc-input-local-q8-multi"}
 HC_EXACT_ARMS = HC_R17_T1 | {"hc-up-exact-q8", "hc-up-compact-q8", "hc-fold-once", "hc-input-once"}
 HC_INPUT_CONTROLS = {**HC_EXACT_CONTROLS, "HC_EXACT_Q8": "0", "HC_EXACT_Q8_COMPACT": "0",
@@ -73,21 +75,21 @@ MOE_R17_CONTROLS = {
     "KVA": "0", "PF_KV_AB_PROBE": "1",
 }
 MOE_R17_KINDS = {"moe-combine-reuse": ("combine reuse", " dm16=0"),
-                 "moe-direct-ids": ("direct IDs", "")}
-GDN_R17_KINDS = {"gdn-rms-share": "RMS", "gdn-conv-norm-once": "conv norm", "gdn-v-half": "V half"}
-QSA_R17_ARMS = {"qsa-rope-share", "qsa-index-tail"}
+                 "moe-direct-ids": ("direct IDs", ""), "moe-group-copy-pair": ("group copy pair", "")}
+GDN_R17_KINDS = {"gdn-rms-share": "RMS", "gdn-conv-norm-once": "conv norm", "gdn-v-half": "V half", "gdn-direct-out": "direct out", "gdn-causal-p": "causal P"}
+QSA_R17_ARMS = {"qsa-rope-share", "qsa-index-tail", "qsa-identity-rows"}
 QSA_R17_CONTROLS = {
     "PREFILL_LAYER_MAJOR": "0", "PF_KV_AB_PROBE": "1", "SHELF_QSA_DENSE": "0",
     "PF_QSA_TERMINAL_STATE": "0", "PF_QSA_QUERY_SUFFIX": "0",
 }
 STRUCTURAL_PREFILL_ARMS = {"hc-up-compact-prefill", "lm-qsa-steps", "qsa-score-stripe",
                            "qsa-query-suffix", "qsa-terminal-state", "gdn-gram-once", "gdn-decay-once", "ple-key-reuse",
-                           *GDN_R17_KINDS, *MOE_R17_KINDS, *QSA_R17_ARMS}
+                           "h11p-pair-prefix", *GDN_R17_KINDS, *MOE_R17_KINDS, *QSA_R17_ARMS}
 GDN_H16_CONTROLS = {
     "GDN_CHUNKED": "1", "GDN_FUSE": "1", "GDN_FUSE_GFX11": "1", "GDN_CHUNKED_MIN": "2048",
     "GDN_MMA": "0", "GDN_CHUNKED_SPLIT": "0", "RDNA3_WMMA_SWIZZLE": "0",
     "PREFILL_LAYER_MAJOR": "0", "KVA": "0", "PF_KV_AB_PROBE": "1",
-    "PF_GDN_RMS_SHARE": "0", "PF_GDN_CONV_NORM_ONCE": "0", "PF_GDN_V_HALF": "0",
+    "PF_GDN_RMS_SHARE": "0", "PF_GDN_CONV_NORM_ONCE": "0", "PF_GDN_V_HALF": "0", "PF_GDN_DIRECT_OUT": "0", "PF_GDN_CAUSAL_P": "0",
 }
 ARMS = {
     **{arm: (None, None, None, {}) for arm in SPEC_ARMS},
@@ -167,6 +169,11 @@ ARMS = {
     }),
     "mtp-q4-ordered": ("MTP_Q4_ORDERED", "0", "1",
                        {"MTP_Q4_PACKED": "1", "MTP_Q4_FUSED_ARGMAX": "1"}),
+    "h11p-pair-prefix": ("PF_H11P_PAIR_PREFIX", "0", "1", {
+        "PF_FUSED": "1", "PF_MOE_FUSED_DEQUANT": "1", "PF_F16": "2",
+        "PF_H11P_B_SHORT": "0", "PF_H11P_IQ3_WIDE": "0", "PF_P1A": "0", "PF_DM16": "0",
+        "PREFILL_CPU_SHARE": "0", "PREFILL_LAYER_MAJOR": "0", "PF_KV_AB_PROBE": "1",
+    }),
     "h11p-iq3-wide": ("PF_H11P_IQ3_WIDE", "0", "1", {
         "PF_FUSED": "1", "PF_MOE_FUSED_DEQUANT": "1", "PF_H11P_B_SHORT": "1",
         "PF_P1A": "0", "PF_DM16": "0", "PREFILL_CPU_SHARE": "0", "PF_KV_AB_PROBE": "1",
@@ -193,6 +200,9 @@ ARMS = {
     }),
     "hc-input-down-pair": ("RDNA_GR_INPUT_DOWN_PAIR", "0", "1", {
         **HC_R17_CONTROLS, "RDNA_GR_FOLD_ONCE": "1", "RDNA_GR_FOLD_MULTI": "0",
+    }),
+    "hc-input-down-q8": ("RDNA_GR_INPUT_DOWN_Q8", "0", "1", {
+        **HC_R17_CONTROLS, "HC_DOWN_EXACT_LOAD": "1", "RDNA_GR_FOLD_ONCE": "1", "RDNA_GR_FOLD_MULTI": "0",
     }),
     "hc-input-local-q8": ("RDNA_GR_INPUT_UP_Q8", "0", "1", {
         **HC_R17_CONTROLS, "RDNA_GR_FOLD_ONCE": "1", "RDNA_GR_FOLD_MULTI": "0",
@@ -238,6 +248,14 @@ ARMS = {
     "qsa-index-tail": ("PF_QSA_INDEX_TAIL", "0", "1", {
         **QSA_R17_CONTROLS, "PF_QSA_ROPE_SHARE": "0",
     }),
+    "qsa-merge-owner": ("QSA_MERGE_OWNER", "0", "1", {
+        "ATTN_MERGE_V2": "1", "QSA_PHOTON_HIP": "0",
+    }),
+    "qsa-identity-rows": ("PF_QSA_IDENTITY_ROWS", "0", "1", {
+        **QSA_R17_CONTROLS, "PF_KV_PAGED": "0", "KV_ROT": "0", "QSA_FUSE_GATE": "1",
+        "HIP_WMMA": "1", "PA_FAST": "0", "PA_TRIM": "2", "PA_RPF": "1",
+        "RDNA3_BF16_FA": "0", "PROMPT_ATTN_OLD": "0", "KV_HOT_RECENT": "0",
+    }),
     "gdn-rms-share": ("PF_GDN_RMS_SHARE", "0", "1", {
         **GDN_H16_CONTROLS, "PF_GDN_DECAY_ONCE": "1", "PF_GDN_GRAM_ONCE": "0",
     }),
@@ -246,6 +264,15 @@ ARMS = {
     }),
     "gdn-v-half": ("PF_GDN_V_HALF", "0", "1", {
         **GDN_H16_CONTROLS, "PF_GDN_DECAY_ONCE": "0", "PF_GDN_GRAM_ONCE": "0",
+    }),
+    "gdn-causal-p": ("PF_GDN_CAUSAL_P", "0", "1", {
+        **GDN_H16_CONTROLS, "PF_GDN_DECAY_ONCE": "0", "PF_GDN_GRAM_ONCE": "1",
+    }),
+    "gdn-direct-out": ("PF_GDN_DIRECT_OUT", "0", "1", {
+        **GDN_H16_CONTROLS, "PF_GDN_DECAY_ONCE": "0", "PF_GDN_GRAM_ONCE": "0",
+    }),
+    "moe-group-copy-pair": ("PF_MOE_GROUP_COPY_PAIR", "0", "1", {
+        **MOE_R17_CONTROLS, "PF_MOE_COMBINE_REUSE": "0", "PF_MOE_DIRECT_IDS": "0", "PF_FUSED": "0", "GROUP_COPY": "0",
     }),
     "moe-combine-reuse": ("PF_MOE_COMBINE_REUSE", "0", "1", {
         **MOE_R17_CONTROLS, "PF_MOE_DIRECT_IDS": "0",
@@ -259,6 +286,17 @@ ARMS = {
     "mtp-direct-rows": ("MTP_DIRECT_ROWS", "0", "1", {"MTP_CATCHUP_ALL": "0"}),
     "mtp-round-chain": ("MTP_ROUND_CHAIN", "0", "1",
                         {"MTP_DIRECT_ROWS": "1", "MTP_CATCHUP_ALL": "0", "MTP_HIP_GRAPH": "1"}),
+    "mtp-kv-no-inject": ("MTP_KV_ONLY_NO_INJECT", "0", "1", {
+        **HC_EXACT_CONTROLS, "RDNA_GR_DOWN_PAIR": "0", "MTP_BATCH": "0", "MTP_PREFILL_SYNC": "1",
+        "MTP_FUSE_QKV": "0",
+    }),
+    "mtp-fuse-qkv": ("MTP_FUSE_QKV", "0", "1", {
+        "FUSE_DENSE_T1": "1", "RDNA_Q6K": "1", "MTP_KV_ONLY_NO_INJECT": "0",
+        "Q8_WAVE": "0", "Q8_PACKED": "0", "MMVQ_NT_WEIGHTS": "0",
+        "MTP_ID_ONLY": "0", "MTP_ROUND_CHAIN": "0", "MTP_TAIL_RELAY": "0", "MTP_SKIP_UNUSED_PROB": "0",
+        "SIDE_MIXER": "0", "DF_BRANCH": "0", "DENSE_I8_TC_MIN_T": "9",
+        "HIP_MMVQ_IL": "0", "HIP_MMVQ_IL_RDNA3": "0",
+    }),
     "mtp-unused-prob": ("MTP_SKIP_UNUSED_PROB", "0", "1", {
         "MTP_ID_ONLY": "0", "MTP_TAIL_RELAY": "0", "MTP_ROUND_CHAIN": "0", "MTP_CATCHUP_ALL": "0",
         "ARGMAX_ROWS": "1",
@@ -298,8 +336,8 @@ QSA_SELECTORS = {
 }
 PARTIAL_DEVICE_HITS_ARMS = {"topk-mid", "topk-mass", "resident-router", "mall-cold"}
 PAGED_KV_ARMS = {"kv-paged-prefill", "kv-page-candidates"}
-STREAMED_KV_ARMS = {"kv-hot", "kv-cold-q4"} | PAGED_KV_ARMS
-PLAIN_ONLY_ARMS = {"dense-t1-pair", "hc-up-pair", "mmvf-tile2-plain", "q6-head-reduce"} | HC_EXACT_ARMS | STRUCTURAL_PREFILL_ARMS
+STREAMED_KV_ARMS = {"kv-hot", "kv-cold-q4", "qsa-identity-rows"} | PAGED_KV_ARMS
+PLAIN_ONLY_ARMS = {"qsa-merge-owner", "dense-t1-pair", "hc-up-pair", "mmvf-tile2-plain", "q6-head-reduce"} | HC_EXACT_ARMS | STRUCTURAL_PREFILL_ARMS
 ISOLATED_MTP_ARMS = {"mtp-q4-ordered", "mtp-direct-rows", "mtp-round-chain",
                     "gdn-replay-prefix", "terminal-verify-commit", "hc-fold-multi",
                     "hc-input-multi", "mtp-unused-prob", *HC_R17_MULTI}
@@ -307,7 +345,7 @@ PREFILL_LAYOUT_ARMS = {"qsa-score-slab"} | PAGED_KV_ARMS
 COMPUTE_WRAPPER = Path(__file__).with_name("RUN-WITH-GFX1101-COMPUTE-PROFILE.sh")
 LIMIT = 0.006
 FIXED_T3_ARMS = {"mtp-id-only", "mtp-tail-relay"}
-ISOLATED_MTP_ARMS |= FIXED_T3_ARMS
+ISOLATED_MTP_ARMS |= FIXED_T3_ARMS | MTP_R18_ARMS
 
 _LT_LAUNCH_RE = re.compile(
     r"^prefill gemm: Swift Lt launch warmed=([01]) dtype=(b?f16) "
@@ -384,6 +422,18 @@ def pcie_fetch_rate(text, *, timed=True):
 
 def measured_candidate_dispatch(arm, side, diagnostic, draft):
     """Validate the arm's launch or completion evidence, not GPU parity."""
+    if arm == "qsa-merge-owner":
+        marker = "strata qsa decode: merge owner "
+        lines = [line for line in diagnostic.splitlines() if line.startswith(marker)]
+        require(lines == [marker + f"mode={int(side == 'B')} rows=1 heads=16 cap_chunks=33 min_live_chunks=32"],
+                "unexpected or missing T1 long QSA merge launch")
+        return True
+    if arm == "mtp-fuse-qkv":
+        prefix = "strata mtp: single-row QKV "
+        lines = [line for line in diagnostic.splitlines() if line.startswith(prefix)]
+        require(lines == [prefix + f"mode={int(side == 'B')} K=512 V=512 Q=8192"],
+                "missing or unexpected completed single-row MTP QKV dispatch")
+        return True
     if arm in {"hc-input-once", "hc-input-multi"} | HC_R17_T1 | HC_R17_MULTI:
         multi = arm == "hc-input-multi" or arm in HC_R17_MULTI
         r17 = arm in HC_R17_T1 | HC_R17_MULTI
@@ -399,7 +449,11 @@ def measured_candidate_dispatch(arm, side, diagnostic, draft):
         require(widths[-1] in folded and shared == (folded if side == "B" or r17 else []),
                 "HC input reuse did not match the executed fold widths")
         if r17:
-            kind = "down pair" if arm == "hc-input-down-pair" else "local Q8"
+            if arm == "hc-input-down-q8":
+                require([line for line in diagnostic.splitlines() if line.startswith("strata HC Down exact Q8:")] ==
+                        ["strata HC Down exact Q8: prepared 80 matrices, +178257920 bytes residency"],
+                        "HC Down Q8 mirror or matched residency is missing")
+            kind = {"hc-input-down-pair": "down pair", "hc-input-down-q8": "Down Q8"}.get(arm, "local Q8")
             require(witnessed(f"strata HC input {kind}:") == (shared if side == "B" else []),
                     "HC R17 candidate did not cover every shared-input width")
         return folded
@@ -515,6 +569,44 @@ def h11p_schedule(diagnostic, prompt_tokens):
     return dict(first_short_b=[rows, gu, down], chunks=prefill_chunk_shape(diagnostic, prompt_tokens))
 
 
+def h11p_pair_prefix_evidence(text, side, prompt_tokens):
+    prefix = "strata prefill: h11p pair prefix "
+    # Same supported pairs as h11p_takes_pair with fused dequant enabled.
+    gu_types = {12, 13, 16, 17, 18, 21, 22, 23, 42}
+    down_types = gu_types | {6, 7, 8, 20}
+    batches = []
+    for line in text.splitlines():
+        if not line.startswith(prefix):
+            continue
+        m = re.fullmatch(prefix + r"mode=([01]) rows=(\d+) begin=(\d+) end=(\d+) gu=(\d+) down=(\d+)", line)
+        require(m, "malformed H11P pair-prefix receipt")
+        mode, rows, begin, end, gu, down = map(int, m.groups())
+        require(mode == (side == "B") and 0 < rows <= 8 * (prompt_tokens - 1)
+                and 0 <= begin < end <= 256 and end - begin <= 128
+                and ((gu in gu_types and down in down_types) or gu == down == 40),
+                "invalid H11P route or expert span")
+        batches.append([rows, begin, end, gu, down])
+    require(batches, "no actual H11P pair-prefix batches")
+    return dict(chunks=prefill_chunk_shape(text, prompt_tokens), batches=sorted(batches))
+
+
+def mtp_kv_injection_evidence(text, side, prompt_tokens):
+    prefix = "strata mtp: K/V-only injection "
+    rows, pos = [], 0
+    for line in text.splitlines():
+        if not line.startswith(prefix):
+            continue
+        m = re.fullmatch(prefix + r"mode=([01]) pos=(\d+) rows=(\d+)", line)
+        require(m, "malformed MTP K/V-only injection receipt")
+        mode, start, count = map(int, m.groups())
+        require(mode == (side == "B") and start == pos and 0 < count <= prompt_tokens - 1 - pos,
+                "MTP K/V-only comparison changed the live interval")
+        rows.append(count)
+        pos += count
+    require(rows and pos == prompt_tokens - 1, "missing completed MTP fallback Prefill rows")
+    return rows
+
+
 def fixed_t3_evidence(arm, side, diagnostic, totals, *, timed):
     prefix = "strata mtp fixed T3: "
     lines = [line for line in diagnostic.splitlines() if line.startswith(prefix)]
@@ -534,6 +626,8 @@ def fixed_t3_evidence(arm, side, diagnostic, totals, *, timed):
 
 
 def candidate_pair(arm, a, b):
+    if arm == "mtp-kv-no-inject":
+        require(a["mtp_kv_injection"] == b["mtp_kv_injection"], "MTP fallback grouping differs across A/B")
     if arm in DRAFT_PREFILL_ARMS:
         require(a["measured_candidate_dispatch"] == b["measured_candidate_dispatch"],
                 "unmatched draft row schedule")
@@ -1294,6 +1388,8 @@ def gdn_r17_once_evidence(text, arm, side, prompt_tokens):
         # RMS sharing is conditional on the existing decay path. Prove
         # that prerequisite in both sides, rather than trusting the flag.
         gdn_decay_once_evidence(text, "B", prompt_tokens)
+    if arm == "gdn-causal-p":
+        gdn_gram_once_evidence(text, "B", prompt_tokens)
     return gdn_gram_once_evidence(text, side, prompt_tokens, kind=GDN_R17_KINDS[arm])
 
 
@@ -1320,6 +1416,33 @@ def qsa_r17_rope_evidence(text, side, prompt_tokens):
         seen.add(pos)
     require(seen == set(eligible), "QSA RoPE reuse missed a planned chunk")
     return dict(chunks=chunks, layers=10)
+
+
+def qsa_identity_rows_evidence(text, side, prompt_tokens):
+    chunks = prefill_chunk_shape(text, prompt_tokens)
+    expected = set()
+    pos = 0
+    for rows in chunks:
+        if 256 <= rows <= 65535:
+            for layer in range(3, 40, 4):
+                expected.add((pos, rows, layer))
+        pos += rows
+    require(expected, "no staged QSA identity-row chunks")
+    prefix = "strata prefill: QSA identity rows "
+    allocation = None
+    for line in text.splitlines():
+        if not line.startswith(prefix):
+            continue
+        m = re.fullmatch(prefix + r"mode=([01]) layer=(\d+) pos=(\d+) rows=(\d+) pages=(\d+) gated=([01])", line)
+        require(m, "malformed staged QSA identity-row receipt")
+        mode, layer, pos, rows, pages, gated = map(int, m.groups())
+        key = (pos, rows, layer)
+        require(mode == (side == "B") and key in expected and gated == 1 and pages * 4 >= pos + rows
+                and (allocation is None or pages == allocation), "staged identity-row route changed geometry")
+        allocation = pages
+        expected.remove(key)
+    require(not expected, "staged QSA identity-row dispatch missing layers")
+    return dict(chunks=chunks, layers=10, pages=allocation)
 
 
 def qsa_r17_tail_evidence(text, side, prompt_tokens):
@@ -1462,6 +1585,8 @@ def validate(a, *, hash_cache=None, prompt_cache=None, header_cache=None):
     slots = getattr(a, "expert_cache_slots", None)
     if a.arm in PREFILL_LAYOUT_ARMS:
         require(slots is not None, "matched prefill arena comparison requires --expert-cache-slots")
+    if a.arm in R18_FIXED_PLACEMENT:
+        require(slots is not None and not a.decode_bin_tokens, f"{a.arm} needs fixed expert placement and clean timing")
     if a.arm in HC_EXACT_ARMS:
         require(slots is not None, "exact HC Up trial requires matched --expert-cache-slots")
     if a.arm in STRUCTURAL_PREFILL_ARMS:
@@ -1506,11 +1631,17 @@ def validate(a, *, hash_cache=None, prompt_cache=None, header_cache=None):
             "compact Direct PLE needs at least 4,096 rows")
     require(a.arm not in DRAFT_PREFILL_ARMS or len(prompt) - 1 >= 64, "batched draft needs >=64 prefill tokens")
     require(a.arm != "qsa-pair-reload" or len(prompt) - 1 >= 512, "QSA pair-reload needs batched prefill")
+    require(a.arm != "mtp-kv-no-inject" or 8191 <= len(prompt) - 1 <= 32768,
+            "MTP K/V-only fallback trial needs 8K to 32K conditioning without a pruned prefix")
+    require(a.arm != "qsa-merge-owner" or len(prompt) >= 8192,
+            "QSA merge owner trial needs at least 8K prompt tokens")
+    require(a.arm != "qsa-identity-rows" or a.kv_resident >= 8192 and len(prompt) >= 32768,
+            "staged QSA identity-row trial needs a 32K prompt and --kv-resident >=8192")
     require(a.arm != "h11p-iq3-wide" or len(prompt) - 1 >= 4096, "H11P IQ3 wide needs at least 4096 prefilled IDs")
     if a.arm in STRUCTURAL_PREFILL_ARMS:
         min_rows = {"hc-up-compact-prefill": 1024, "lm-qsa-steps": 32767, "qsa-score-stripe": 8191,
                     "qsa-query-suffix": 8191, "qsa-terminal-state": 8191, "gdn-gram-once": 8191,
-                    "ple-key-reuse": 8191, "gdn-decay-once": 8191,
+                    "ple-key-reuse": 8191, "gdn-decay-once": 8191, "h11p-pair-prefix": 8191,
                     **dict.fromkeys(GDN_R17_KINDS, 8191), **dict.fromkeys(MOE_R17_KINDS.keys() | QSA_R17_ARMS, 8191)}[a.arm]
         require(len(prompt) - 1 >= min_rows, f"{a.arm} needs at least {min_rows} fresh Prefill rows")
     require(a.arm != "gdn-register-l2" or len(prompt) - 1 >= 4096,
@@ -1563,12 +1694,12 @@ def command(a, side):
     if plain:
         extra += ["--mtp-max-t", 1]
     if a.arm in {"mtp-direct-rows", "mtp-round-chain", "gdn-replay-prefix", "terminal-verify-commit", "hc-fold-multi",
-                 "hc-input-multi"} | HC_R17_MULTI:
+                 "hc-input-multi"} | HC_R17_MULTI | MTP_R18_ARMS:
         extra += ["--mtp-max-t", 3, "--lookup-max-t", 0]
     if a.arm == "mtp-unused-prob":
         extra += ["--mtp-max-t", 4, "--lookup-max-t", 0, "--adapt-every", 0, "--adapt-swaps", 0,
                   "--no-prefill-borrow", "--pipeline-windows", 0]
-    if a.arm in {"terminal-verify-commit", "hc-fold-multi", "hc-input-multi"} | HC_R17_MULTI:
+    if a.arm in {"terminal-verify-commit", "hc-fold-multi", "hc-input-multi"} | HC_R17_MULTI | MTP_R18_ARMS:
         extra += ["--adapt-every", 0, "--adapt-swaps", 0, "--no-prefill-borrow", "--pipeline-windows", 0]
     elif a.arm == "gdn-replay-prefix":
         extra += ["--spec-split", "--adapt-every", 0, "--adapt-swaps", 0, "--no-prefill-borrow"]
@@ -1688,13 +1819,29 @@ def check_rate(name, n, duration, speed):
             (duration + 0.05) * (speed + 0.005), f"inconsistent {name} duration and rate")
 
 
-def prompt_digest(prompt):
-    digest = hashlib.sha256()
+def prompt_identity(prompt, *, keep_echo=False):
+    # The engine prints each ID with one leading ASCII space. Store the
+    # same bounded chunks only when repeated stdout validation needs them;
+    # strip the very first space for the existing receipt's canonical hash.
+    digest, echo = hashlib.sha256(), []
     for start in range(0, len(prompt), 4096):
-        if start:
-            digest.update(b" ")
-        digest.update(" ".join(map(str, prompt[start:start + 4096])).encode("ascii"))
-    return digest.hexdigest()
+        text = " " + " ".join(map(str, prompt[start:start + 4096]))
+        digest.update((text if start else text[1:]).encode("ascii"))
+        if keep_echo:
+            echo.append(text)
+    return digest.hexdigest(), tuple(echo)
+
+
+def prompt_digest(prompt):
+    return prompt_identity(prompt)[0]
+
+
+def canonical_echo_matches(line, start, echo):
+    for chunk in echo:
+        if not line.startswith(chunk, start):
+            return False
+        start += len(chunk)
+    return start == len(line) or (len(line) - start <= 2 and line[start:] in ("\n", "\r\n"))
 
 
 def prompt_echo_matches(line, start, prompt):
@@ -1722,7 +1869,7 @@ def prompt_echo_matches(line, start, prompt):
     return n == len(prompt)
 
 
-def compact_prompt_log(source, dest, prompt, receipt, *, verify=True):
+def compact_prompt_log(source, dest, prompt, receipt, *, verify=True, echo=()):
     lines = []
     first_echo = None
     valid = False
@@ -1735,7 +1882,8 @@ def compact_prompt_log(source, dest, prompt, receipt, *, verify=True):
         count += 1
         if count == 1:
             first_echo = len(lines)
-            valid = verify and prompt_echo_matches(line, match.end(), prompt)
+            valid = verify and ((echo and canonical_echo_matches(line, match.end(), echo))
+                                or prompt_echo_matches(line, match.end(), prompt))
             lines.append("prompt echo omitted (not yet verified)\n")
     if count == 1 and valid:
         lines[first_echo] = receipt + "\n"
@@ -1934,14 +2082,16 @@ def decode_bins(path, text, count, step, decode_ms, *, context_left=None, window
     return bins
 
 
-def committed(path, pos, count, vocab, totals):
+def committed(path, pos, count, vocab, totals, *, digest=None):
     # verify.cpp LOGS: the next header gives the accepted prefix + 1. Look
     # ahead by seeking over speculative rows instead of keeping all windows
     # in RAM. Even the discarded suffix must be complete on disk.
     end, record, drafts, accepted = pos + count, 0, 0, 0
     offered = totals["drafts"] if "drafts" in totals else totals["offered"]
     with path.open("rb") as stream:
-        size = os.fstat(stream.fileno()).st_size
+        initial = os.fstat(stream.fileno())
+        size = initial.st_size
+        discard = memoryview(bytearray(256 * 1024)) if digest is not None else None
         header = stream.read(24)
         require(header, "missing first verify record")
         while header:
@@ -1949,6 +2099,8 @@ def committed(path, pos, count, vocab, totals):
             require(magic == 0x53474F4C and 1 <= t <= totals["width"] and v == vocab and seq == record
                     and (record or t == 1) and record < totals["rounds"]
                     and pos <= p < end and (record or p == pos), "invalid LOGS header")
+            if digest is not None:
+                digest.update(header)
             offset = stream.tell()
             next_offset = offset + t * vocab * 4
             require(next_offset <= size, "incomplete verify window")
@@ -1970,11 +2122,27 @@ def committed(path, pos, count, vocab, totals):
             for _ in range(next_pos - p):
                 row = array.array("f")
                 row.fromfile(stream, vocab)
+                if digest is not None:
+                    # Hash file-order bytes before converting on big-endian
+                    # hosts. The exact receipt also covers signed zero.
+                    digest.update(memoryview(row).cast("B"))
                 if sys.byteorder != "little":
                     row.byteswap()
                 yield row
+            if digest is not None:
+                remaining = (t - (next_pos - p)) * vocab * 4
+                while remaining:
+                    nread = stream.readinto(discard[:min(remaining, len(discard))])
+                    require(nread is not None and nread > 0, "incomplete rejected verifier rows")
+                    digest.update(discard[:nread])
+                    remaining -= nread
             stream.seek(next_offset + len(header))
             record += 1
+        if digest is not None:
+            final = os.fstat(stream.fileno())
+            require((initial.st_size, initial.st_mtime_ns, initial.st_ctime_ns)
+                    == (final.st_size, final.st_mtime_ns, final.st_ctime_ns),
+                    "LOGS changed during exact quality validation")
 
 
 def quality_kl(x, y, exact):
@@ -2006,12 +2174,13 @@ def run(a, *, hash_cache=None, prompt_cache=None, header_cache=None, dump_dir=No
     vram = detect_vram() if a.vram_profile == "auto" else {"cap_mib": DISPLAY_CAP_MIB, "reason": "display default"}
     require(vram["cap_mib"] in VALID_CAP_MIBS, f"invalid detected VRAM cap: {vram['cap_mib']}")
     headless = vram["cap_mib"] == HEADLESS_CAP_MIB
+    prompt_hash, prompt_echo = prompt_identity(prompt, keep_echo=compact_stdout and not a.dry_run)
     report = {
         "arm": a.arm, "repeats": a.repeats, "vram": vram,
         "profile": "Linux-ROCm10.2-headless" if headless else "Linux-ROCm10.2-display",
         "decode_bin_tokens": a.decode_bin_tokens,
         # The same IDs can be encoded with different commas and whitespace.
-        "prompt_ids_sha256": prompt_digest(prompt),
+        "prompt_ids_sha256": prompt_hash,
         "draft_tokens": draft, "prompt_tokens": len(prompt), "target_vocab": vocab,
         "asset_layout": "native-gguf-in-place" if getattr(a, "inplace_receipt", None) else "packed-experts",
         "mtp_expert_layout": "Q4_K/Q4_K" if getattr(a, "mtp_expert_layout", "q4-0") == "q4-k" else "Q4_0/Q4_0",
@@ -2099,7 +2268,7 @@ def run(a, *, hash_cache=None, prompt_cache=None, header_cache=None, dump_dir=No
                     receipt = f"prompt receipt: {len(prompt)} IDs sha256={report['prompt_ids_sha256']}"
                     with log.open("w", encoding="utf-8") as condensed:
                         output = compact_prompt_log(stdout, condensed, prompt, receipt,
-                                                    verify=proc is not None and proc.returncode == 0)
+                                                    verify=proc is not None and proc.returncode == 0, echo=prompt_echo)
                     if proc is not None and proc.returncode == 0:
                         parsed = parse_counters(output, len(prompt), count)
         if power:
@@ -2211,6 +2380,8 @@ def run(a, *, hash_cache=None, prompt_cache=None, header_cache=None, dump_dir=No
                                                                   metrics["speculation"]["rounds"])
         if a.arm == "gdn-replay-prefix":
             metrics["gdn_replay_prefix"] = gdn_replay_prefix_evidence(diagnostic, side, metrics["speculation"])
+        if a.arm == "mtp-kv-no-inject":
+            metrics["mtp_kv_injection"] = mtp_kv_injection_evidence(diagnostic, side, len(prompt))
         if a.arm == "mtp-unused-prob":
             metrics["unused_draft_probability"] = unused_draft_probability_evidence(diagnostic, side, metrics["speculation"])
         if a.arm == "terminal-verify-commit":
@@ -2256,6 +2427,10 @@ def run(a, *, hash_cache=None, prompt_cache=None, header_cache=None, dump_dir=No
                 schedule = gdn_r17_once_evidence(diagnostic, a.arm, side, len(prompt))
             elif a.arm == "qsa-rope-share":
                 schedule = qsa_r17_rope_evidence(diagnostic, side, len(prompt))
+            elif a.arm == "h11p-pair-prefix":
+                schedule = h11p_pair_prefix_evidence(diagnostic, side, len(prompt))
+            elif a.arm == "qsa-identity-rows":
+                schedule = qsa_identity_rows_evidence(diagnostic, side, len(prompt))
             elif a.arm == "qsa-index-tail":
                 schedule = qsa_r17_tail_evidence(diagnostic, side, len(prompt))
             elif a.arm in MOE_R17_KINDS:
@@ -2344,14 +2519,17 @@ def run(a, *, hash_cache=None, prompt_cache=None, header_cache=None, dump_dir=No
     n = min(8, a.max_new)
     rows = []
     quality_runs = []
-    for side in "AB":
+    audit_all = a.arm in {"gdn-replay-prefix", "terminal-verify-commit", "hc-fold-multi",
+                          "hc-input-multi", "mtp-unused-prob"} | HC_R17_MULTI | MTP_R18_ARMS
+    quality_digests = [hashlib.sha256(), hashlib.sha256()] if audit_all else [None, None]
+    for side, digest in zip("AB", quality_digests, strict=True):
         dump = (dump_dir or a.out) / (side + ".logs.bin")
         ids, q_metrics = launch("quality-" + side, side, n, dump)
         quality_runs.append(q_metrics)
         if side == "A":
             reference = ids
         require(ids == reference, "quality pair output mismatch")
-        rows.append(committed(dump, len(prompt) - 1, n, vocab, q_metrics["speculation"]))
+        rows.append(committed(dump, len(prompt) - 1, n, vocab, q_metrics["speculation"], digest=digest))
     report["quality_runs"] = quality_runs
     candidate_pair(a.arm, *quality_runs)
     exact = a.arm in DRAFT_PREFILL_ARMS | {"fetch-rebase", "mmvf-tile2", "mmvf-index-kq", "qsa-wave-rank",
@@ -2360,9 +2538,10 @@ def run(a, *, hash_cache=None, prompt_cache=None, header_cache=None, dump_dir=No
                       "qsa-score-slab", "qsa-pair-reload", "gdn-commit-factors",
                       "h11p-iq3-wide", "gdn-register-l2"} | PLAIN_ONLY_ARMS | ISOLATED_MTP_ARMS
     report["quality_kl"] = [quality_kl(x, y, exact) for x, y in zip(*rows, strict=True)]
-    if a.arm in {"gdn-replay-prefix", "terminal-verify-commit", "hc-fold-multi", "hc-input-multi", "mtp-unused-prob"} | HC_R17_MULTI:
-        report["quality_all_windows_sha256"] = exact_window_dump_sha(
-            (dump_dir or a.out) / "A.logs.bin", (dump_dir or a.out) / "B.logs.bin")
+    if audit_all:
+        digest_a, digest_b = (d.hexdigest() for d in quality_digests)
+        require(digest_a == digest_b, "exact-path comparison changed verifier window logits (including rejected rows)")
+        report["quality_all_windows_sha256"] = digest_a
     if dump_dir is not None:
         # Reclaim suite tmpfs pages before the measured runs.
         for side in "AB":

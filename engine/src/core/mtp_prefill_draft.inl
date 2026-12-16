@@ -89,9 +89,11 @@ bool MtpDrafter::capture_prefill(int T, std::string& err) {
         {pos_, m_pos_, (int64_t) T * g_->n_head},
     };
     copy_from_mapped_multi(inputs, 3, cs_);
-    const bool ok = record_front(T, 0, Rin_, cs_, err);   // K/V only, rows [0, T)
-    if (eager) return ok;
-    return finish_capture(cs_, ok, prefill_exec_[T], "prefill", err);
+    const MtpFrontTrial trial = kv_only_trial();
+    const bool ok = record_front(T, 0, Rin_, cs_, err, trial == MtpFrontTrial::Candidate);
+    if (!(eager ? ok : finish_capture(cs_, ok, prefill_exec_[T], "prefill", err))) return false;
+    prefill_trial_[0][T] = trial;
+    return true;
 }
 
 bool MtpDrafter::capture_prefill_dev(int T, std::string& err) {
@@ -100,9 +102,11 @@ bool MtpDrafter::capture_prefill_dev(int T, std::string& err) {
     if (eager && !g_mtp_eager_run) return true;
     if (!eager && prefill_dev_exec_[T]) return true;
     if (!eager && cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) { err = "mtp: begin capture"; return false; }
-    const bool ok = record_front(T, 0, Rin_, cs_, err);   // K/V only, rows [0, T); tok_/step_/pos_ filled before launch
-    if (eager) return ok;
-    return finish_capture(cs_, ok, prefill_dev_exec_[T], "prefill (device inputs)", err);
+    const MtpFrontTrial trial = kv_only_trial();
+    const bool ok = record_front(T, 0, Rin_, cs_, err, trial == MtpFrontTrial::Candidate);
+    if (!(eager ? ok : finish_capture(cs_, ok, prefill_dev_exec_[T], "prefill (device inputs)", err))) return false;
+    prefill_trial_[1][T] = trial;
+    return true;
 }
 
 void MtpDrafter::publish_draft(int j, MtpRowFlow flow) {
@@ -163,7 +167,9 @@ bool MtpDrafter::capture_round(int T, bool coupled, std::string& err) {
                               {row_, m_row_, 2}, {Rin_, window_R_, T * HCN}, {step_ + ra * 4, m_step_ + ra * 4, 4},
                               {pos_ + ra * NH, m_pos_ + ra * NH, NH}};
     const float* residual = flow.stage(in, cs_);
-    ok = record_front(T, 0, residual, cs_, err);
+    MtpFrontTrial qkv = MtpFrontTrial::None;
+    bool query_ready = false;
+    ok = record_front(T, 0, residual, cs_, err, false, !coupled && !force_on_ ? &qkv : nullptr, &query_ready);
     if (ok) {
         if (T > 1 && !flow.direct) {
             // K and V already consumed these Q8_1 rows. Q is the next
@@ -172,15 +178,16 @@ bool MtpDrafter::capture_round(int T, bool coupled, std::string& err) {
         }
         coupled_rec_ = coupled;
         coupled_j_ = 0;
-        ok = record_rest(flow.step_row(max_t_), flow, cs_, err);
+        ok = record_rest(flow.step_row(max_t_), flow, cs_, err, query_ready);
         coupled_rec_ = false;
     }
     if (ok) publish_draft(0, flow);
     if (ok) g_mp.stamp(16, cs_);
     g_mp.base = -1;
     if (ok && force_on_ && !coupled) force_token(tok_, m_force_, 0, cs_);   // chain_launch: step 1's input
-    if (eager) return ok;
-    return finish_capture(cs_, ok, exec, coupled ? "round (coupled)" : "round", err);
+    if (!(eager ? ok : finish_capture(cs_, ok, exec, coupled ? "round (coupled)" : "round", err))) return false;
+    if (!coupled) qkv_trial_[0][T] = qkv;
+    return true;
 }
 
 // Chain step j (1..max_t-2): one row at the cell staged in step row `max_t + j - 1`, from the previous step's
@@ -202,14 +209,19 @@ bool MtpDrafter::capture_step(int j, bool coupled, std::string& err) {
     coupled_rec_ = coupled;
     coupled_j_ = j;
     g_mp.base = j < kMpGraphs ? j : -1;
-    bool ok = record_front(1, row, flow.next(R_, Rin_), cs_, err) && record_rest(row, flow, cs_, err);
+    MtpFrontTrial qkv = MtpFrontTrial::None;
+    bool query_ready = false;
+    bool ok = record_front(1, row, flow.next(R_, Rin_), cs_, err, false,
+                           !coupled && !force_on_ ? &qkv : nullptr, &query_ready) &&
+              record_rest(row, flow, cs_, err, query_ready);
     coupled_rec_ = false;
     if (ok) publish_draft(j, flow);
     if (ok) g_mp.stamp(16, cs_);
     g_mp.base = -1;
     if (ok && force_on_ && !coupled) force_token(tok_, m_force_, j, cs_);   // chain_launch: step j+1's input
-    if (eager) return ok;
-    return finish_capture(cs_, ok, exec, coupled ? "step (coupled)" : "step", err);
+    if (!(eager ? ok : finish_capture(cs_, ok, exec, coupled ? "step (coupled)" : "step", err))) return false;
+    if (!coupled) qkv_trial_[1][j] = qkv;
+    return true;
 }
 
 void MtpDrafter::kv_restore(int64_t upto) {
@@ -277,6 +289,13 @@ bool MtpDrafter::prefill(const float* R_rows, const int32_t* next_tokens, int64_
     // graph on the one stream, with a single sync at the end.  STRATA_MTP_PREFILL_SYNC=1 keeps the per-group loop,
     // =0 forces E-4 (HIP defaults to 1 to avoid deep un-synced hipGraphLaunch queue stalls under KV streaming).
     const bool per_group_sync = prefill_per_group_sync();
+    MtpFrontCoverage injection;
+    const auto report_injection = [&] {
+        const auto trial = injection.complete();
+        if (trial != MtpFrontTrial::None)
+            std::fprintf(stderr, "strata mtp: K/V-only injection mode=%u pos=%lld rows=%lld\n",
+                         unsigned(trial) - 1, (long long) (cell0 + first), (long long) injection.total);
+    };
     const int64_t NHp = g_->n_head, per_row = 1 + 4 + NHp;
     if (!per_group_sync) {
         const int64_t live = n - first;
@@ -317,6 +336,7 @@ bool MtpDrafter::prefill(const float* R_rows, const int32_t* next_tokens, int64_
                 err = std::string("mtp prefill: ") + cudaGetErrorString(cudaGetLastError());
                 return false;
             }
+            if (sync) injection.note(prefill_trial_[1][T], T);
             c += T;
         }
         if (!sync) {   // the caller orders on stream(); the records are staged (a pageable copy returns once taken)
@@ -328,6 +348,7 @@ bool MtpDrafter::prefill(const float* R_rows, const int32_t* next_tokens, int64_
             err = std::string("mtp prefill: ") + cudaGetErrorString(cudaGetLastError());
             return false;
         }
+        report_injection();
         ms_prefill += ms_since(t0);
         return true;
     }
@@ -354,8 +375,10 @@ bool MtpDrafter::prefill(const float* R_rows, const int32_t* next_tokens, int64_
             err = std::string("mtp prefill: ") + cudaGetErrorString(cudaGetLastError());
             return false;
         }
+        injection.note(prefill_trial_[0][T], T);
         c += T;
     }
+    report_injection();
     ms_prefill += ms_since(t0);
     return true;
 }
@@ -586,31 +609,34 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
     const bool eager_mode = mtp_hip_graph_disabled();
     const uint32_t poll_mask = zero_sync ? 4095u : 1023u;
     int n = 0;
+    MtpFrontTrial qkv_launched[8]{};
     auto launch_round = [&]() -> bool {
         if (eager_mode) {
             ScopedMtpEager se;
-            return capture_round(T, cp, err);
-        }
-        cudaGraphExec_t exec = cp ? round_exec_c_[T] : round_exec_[T];
+            if (!capture_round(T, cp, err)) return false;
+        } else {
+            cudaGraphExec_t exec = cp ? round_exec_c_[T] : round_exec_[T];
 #if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
-        if (joined_pair) exec = pair_exec_[T];
+            if (joined_pair) exec = pair_exec_[T];
 #endif
-        if (cudaGraphLaunch(exec, cs_) != cudaSuccess) {
-            err = std::string("mtp draft: ") + cudaGetErrorString(cudaGetLastError());
-            return false;
+            if (cudaGraphLaunch(exec, cs_) != cudaSuccess) {
+                err = std::string("mtp draft: ") + cudaGetErrorString(cudaGetLastError());
+                return false;
+            }
         }
+        if (!cp && !joined_pair) qkv_launched[0] = qkv_trial_[0][T];
         return true;
     };
     auto launch_step = [&](int j) -> bool {
         if (joined_pair) return true;  // j == 1 is already enqueued
         if (eager_mode) {
             ScopedMtpEager se;
-            return capture_step(j, cp, err);
-        }
-        if (cudaGraphLaunch(cp ? step_exec_c_[j] : step_exec_[j], cs_) != cudaSuccess) {
+            if (!capture_step(j, cp, err)) return false;
+        } else if (cudaGraphLaunch(cp ? step_exec_c_[j] : step_exec_[j], cs_) != cudaSuccess) {
             err = std::string("mtp draft step: ") + cudaGetErrorString(cudaGetLastError());
             return false;
         }
+        if (!cp) qkv_launched[j] = qkv_trial_[1][j];
         return true;
     };
     if (min_p <= 0.0f && !chain_rule_ && max_steps > 0) {
@@ -778,6 +804,15 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
             if (drafts[j] < 0 || drafts[j] >= n_vocab_) { err = "mtp: missing controlled draft output"; return false; }
         }
         unused_probability_steps_ += n;
+    }
+    for (int j = 0; j < n; ++j) {
+        const auto trial = qkv_launched[j];
+        if (trial == MtpFrontTrial::None || drafts[j] < 0 || drafts[j] >= n_vocab_) continue;
+        const unsigned mode = unsigned(trial) - 1;
+        if (!qkv_reported_[mode]) {
+            std::fprintf(stderr, "strata mtp: single-row QKV mode=%u K=512 V=512 Q=8192\n", mode);
+            qkv_reported_[mode] = true;
+        }
     }
     for (int j = n; j < max_t_ - 1; ++j) { drafts[j] = 0; if (probs) probs[j] = 0.0f; }
     if (n_drafts) *n_drafts = n;

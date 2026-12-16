@@ -6,6 +6,10 @@ namespace strata::prefill {
 
 enum class GdnOnceRoute : int { other = -1, control = 0, once = 1 };
 using GdnGramRoute = GdnOnceRoute;
+struct GdnScanRoute {
+    GdnOnceRoute direct_out = GdnOnceRoute::other;
+    GdnOnceRoute causal_p = GdnOnceRoute::other;
+};
 
 // Called only from the H16/FP16 specialization. An explicit 0 requests a
 // control receipt, distinct from an unset flag or an ineligible fallback.
@@ -64,6 +68,29 @@ __host__ __device__
 #endif
 inline float gdn_conv_norm_factor(const float* parts, float eps, Inv inverse_root) {
     return inverse_root(parts[0] + parts[1] + parts[2] + parts[3] + eps);
+}
+
+// Wave32 WMMA FP32 accumulator: column is lane mod 16; its eight
+// cells span the even rows in the low half-wave, odd in the high half.
+#if defined(__HIPCC__) || defined(__CUDACC__)
+__host__ __device__
+#endif
+constexpr int gdn_out_row(int thread, int cell) { return 2 * cell + ((thread & 31) >> 4); }
+#if defined(__HIPCC__) || defined(__CUDACC__)
+__host__ __device__
+#endif
+constexpr int gdn_out_col(int thread) { return 16 * (thread >> 5) + (thread & 15); }
+
+// The T slab occupies words [0,128), followed by P. P's strict
+// upper triangle is literal +0. A diagonal word can contain one
+// live low half and a dead high half; never read it as a live cell.
+#if defined(__HIPCC__) || defined(__CUDACC__)
+__host__ __device__
+#endif
+constexpr uint32_t gdn_causal_p_mask(unsigned word) {
+    if (word < 128) return 0xffffffffu;
+    const unsigned p = word - 128, row = p >> 3, col = 2 * (p & 7);
+    return col > row ? 0u : col == row ? 0xffffu : 0xffffffffu;
 }
 
 }  // namespace strata::prefill

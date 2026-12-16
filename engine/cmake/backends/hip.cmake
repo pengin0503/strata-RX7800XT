@@ -73,6 +73,13 @@ macro(strata_hip_prompt_tests)
       set_tests_properties(hip_prefill_route_tiles_${route} PROPERTIES SKIP_RETURN_CODE 77
                            ENVIRONMENT "STRATA_PF_ROUTE_LOCAL=${route}" TIMEOUT 30)
     endforeach()
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND STRATA_GEOMETRY STREQUAL "q4_lite" AND NOT STRATA_GEOMETRY_FILE)
+      foreach(route 0 1)
+        add_test(NAME hip_prefill_h11p_pair_prefix_${route} COMMAND hip_prefill_route_tiles_parity)
+        set_tests_properties(hip_prefill_h11p_pair_prefix_${route} PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60
+          ENVIRONMENT "STRATA_PF_ROUTE_LOCAL=${route};STRATA_PF_H11P_PAIR_PREFIX=1")
+      endforeach()
+    endif()
     list(APPEND _strata_hip_tests hip_prefill_route_tiles_parity)
     add_executable(hip_prefill_h11p_act_stage_parity tests/hip/prefill_h11p_act_stage_parity.cu)
     set_source_files_properties(tests/hip/prefill_h11p_act_stage_parity.cu PROPERTIES LANGUAGE HIP)

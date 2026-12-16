@@ -18,6 +18,7 @@
 // for the k of a half-block: mma k index 16h + 4t + j stands for weight (and activation) 16h + t + 4j.  The
 // activations are stored in it (perm32), and a lane's two B registers (h = 0 and 1) are adjacent: one 8-byte load.
 #include "strata/prefill/moe_fused.hpp"
+#include "strata/prefill/h11p_pair_prefix.hpp"
 #include "strata/core/hip_wave32_primitives.cuh"
 #include "strata/prefill/pf_fused_override.hpp"
 #include "strata/prefill/route_tiles.hpp"
@@ -266,6 +267,7 @@ __device__ __forceinline__ void write_expert_tiles(Tables tb, int e, int o, int 
 }
 
 // one block, a thread per expert (E <= 1024)
+template<bool Pair = false>
 __global__ void __launch_bounds__(kGroupMaxThreads, 1)
 scan_kernel(Tables tb, int E) {
     __shared__ __align__(16) int sh[32];
@@ -274,6 +276,12 @@ scan_kernel(Tables tb, int E) {
     const int c = e < E ? max(0, tb.cnt[e]) : 0, nt = (c + kTileRows - 1) / kTileRows;
     int rows = 0, tiles = 0;
     const int o = block_excl_sum(c, &rows, sh), to = block_excl_sum(nt, &tiles, sh);
+    if constexpr (Pair) {
+        int total = 0;
+        const int pairs = h11p_pair_count(nt);
+        const int p = block_excl_sum(pairs, &total, sh);
+        if (e < E) tb.cnt[e] = p + pairs;
+    }
     if (e < E) write_expert_tiles(tb, e, o, o, to, nt);
     if (e == 0) {
         tb.off[E] = rows;
@@ -283,6 +291,7 @@ scan_kernel(Tables tb, int E) {
 
 // group_bounds: one gathered group's tables, expert e of the group (a local index) with the rows [bounds[e], bounds[e + 1]);
 // one block, a thread per expert (E <= 1024), the same tables scan_kernel writes
+template<bool Pair = false>
 __global__ void __launch_bounds__(kGroupMaxThreads, 1)
 bounds_kernel(const int32_t* __restrict__ bounds, Tables tb, int E) {
     __shared__ __align__(16) int sh[32];
@@ -292,10 +301,13 @@ bounds_kernel(const int32_t* __restrict__ bounds, Tables tb, int E) {
     const int c = e < E ? max(0, bounds[e + 1] - o) : 0, nt = (c + kTileRows - 1) / kTileRows;
     int tiles = 0;
     const int to = block_excl_sum(nt, &tiles, sh);
-    if (e < E) {
-        tb.cnt[e] = c;
-        write_expert_tiles(tb, e, o, o + c, to, nt);
-    }
+    if constexpr (Pair) {
+        int total = 0;
+        const int pairs = h11p_pair_count(nt);
+        const int p = block_excl_sum(pairs, &total, sh);
+        if (e < E) tb.cnt[e] = p + pairs;
+    } else if (e < E) tb.cnt[e] = c;
+    if (e < E) write_expert_tiles(tb, e, o, o + c, to, nt);
     if (e == 0) {
         tb.off[E] = bounds[E];
         tb.ts[E] = tiles;
@@ -337,6 +349,7 @@ route_tile_hist_kernel(const int32_t* __restrict__ ids, int64_t n, RouteTiles pl
         offsets[blockIdx.x * plan.experts + e] = local[e];
 }
 
+template<bool Pair = false>
 __global__ void __launch_bounds__(512, 1)
 route_tile_scan_kernel(RouteTiles plan, int32_t* __restrict__ offsets, Tables tb) {
     __shared__ __align__(16) int sh[32];
@@ -353,10 +366,13 @@ route_tile_scan_kernel(RouteTiles plan, int32_t* __restrict__ offsets, Tables tb
     const int nt = (c + kTileRows - 1LL) / kTileRows;
     int rows = 0, tiles = 0;
     const int o = block_excl_sum(c, &rows, sh), to = block_excl_sum(nt, &tiles, sh);
-    if (e < plan.experts) {
-        tb.cnt[e] = c;
-        write_expert_tiles(tb, e, o, o + c, to, nt);
-    }
+    if constexpr (Pair) {
+        int total = 0;
+        const int pairs = h11p_pair_count(nt);
+        const int p = block_excl_sum(pairs, &total, sh);
+        if (e < plan.experts) tb.cnt[e] = p + pairs;
+    } else if (e < plan.experts) tb.cnt[e] = c;
+    if (e < plan.experts) write_expert_tiles(tb, e, o, o + c, to, nt);
     if (e == 0) { tb.off[plan.experts] = rows; tb.ts[plan.experts] = tiles; }
 }
 
@@ -980,6 +996,18 @@ void quantize_act(const float* x, int64_t rows, int64_t cols, void* xa, void* st
     ck(cudaGetLastError(), "quantize_act");
 }
 
+#if defined(__HIPCC__) && defined(__linux__)
+int h11p_pair_group_mode(int n_expert) {
+#if !defined(STRATA_HIP_GFX906)
+    if (h11p_pair_prefix_mode() < 0) return -1;
+    return h11p_pair_table_mode(dev_info().route_gfx1101, n_expert, kMoeEmbd, kMoeFF);
+#else
+    (void) n_expert;
+    return -1;
+#endif
+}
+#endif
+
 bool group(const int32_t* ids, int64_t n, int k, int n_expert, void* scratch, int32_t* slot, int32_t* src,
            void* stream) {
     if (n_expert < 1 || n_expert > 1024) {
@@ -989,13 +1017,21 @@ bool group(const int32_t* ids, int64_t n, int k, int n_expert, void* scratch, in
     const cudaStream_t s = (cudaStream_t) stream;
     const Tables tb = tables(scratch, n_expert);
 #if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+#if defined(__linux__)
+    const bool pair = h11p_pair_group_mode(n_expert) == 1;
+#else
+    constexpr bool pair = false;
+#endif
     const auto plan = route_tiles(n, n_expert);
     if (route_tile_requested() && plan.tiles > 0 && dev_info().route_gfx1101) {
         auto* offsets = reinterpret_cast<int32_t*>(static_cast<uint8_t*>(scratch) + group_base_bytes(n, n_expert));
         const size_t lds = n_expert * sizeof(int32_t);
         route_tile_hist_kernel<<<plan.tiles, kQuantThreads, lds, s>>>(ids, n, plan, offsets);
         ck(cudaGetLastError(), "route tile histogram");
-        route_tile_scan_kernel<<<1, (n_expert + 31) / 32 * 32, 0, s>>>(plan, offsets, tb);
+        if (pair)
+            route_tile_scan_kernel<true><<<1, (n_expert + 31) / 32 * 32, 0, s>>>(plan, offsets, tb);
+        else
+            route_tile_scan_kernel<><<<1, (n_expert + 31) / 32 * 32, 0, s>>>(plan, offsets, tb);
         ck(cudaGetLastError(), "route tile scan");
         if (k == 8)
             route_tile_place_kernel<8><<<plan.tiles, kQuantThreads, lds, s>>>(ids, n, k, plan, offsets, tb.off, slot, src);
@@ -1014,7 +1050,12 @@ bool group(const int32_t* ids, int64_t n, int k, int n_expert, void* scratch, in
         const unsigned nb = std::min<unsigned>(blocks(n, 1024), 4u * (unsigned) std::max(dev_info().sms, 1));
         count_kernel<<<nb, 1024, (size_t) n_expert * 4, s>>>(ids, n, n_expert, tb.cnt);
     }
-    scan_kernel<<<1, (unsigned) ((n_expert + 31) / 32 * 32), 0, s>>>(tb, n_expert);
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+    if (pair)
+        scan_kernel<true><<<1, (unsigned) ((n_expert + 31) / 32 * 32), 0, s>>>(tb, n_expert);
+    else
+#endif
+        scan_kernel<><<<1, (unsigned) ((n_expert + 31) / 32 * 32), 0, s>>>(tb, n_expert);
     if (n > 0) place_kernel<<<blocks(n, 256), 256, 0, s>>>(ids, n, k, n_expert, tb, slot, src);
     ck(cudaGetLastError(), "group");
     return false;
@@ -1025,7 +1066,14 @@ void group_bounds(const int32_t* bounds, int n_expert, void* scratch, void* stre
         std::fprintf(stderr, "prefill fused experts: a group of %d experts (the grouping takes 1 to 1024)\n", n_expert);
         std::exit(1);
     }
-    bounds_kernel<<<1, (unsigned) ((n_expert + 31) / 32 * 32), 0, (cudaStream_t) stream>>>(bounds, tables(scratch, n_expert), n_expert);
+    const auto tb = tables(scratch, n_expert);
+    const auto blocks = (unsigned) ((n_expert + 31) / 32 * 32);
+#if defined(__HIPCC__) && defined(__linux__) && !defined(STRATA_HIP_GFX906)
+    if (h11p_pair_group_mode(n_expert) == 1)
+        bounds_kernel<true><<<1, blocks, 0, (cudaStream_t) stream>>>(bounds, tb, n_expert);
+    else
+#endif
+        bounds_kernel<><<<1, blocks, 0, (cudaStream_t) stream>>>(bounds, tb, n_expert);
     ck(cudaGetLastError(), "group_bounds");
 }
 

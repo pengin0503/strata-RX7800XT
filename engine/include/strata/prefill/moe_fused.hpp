@@ -64,6 +64,12 @@ size_t act_bytes(int64_t rows, int64_t cols);
 /// Bytes of the grouping tables for `n` routed rows over `n_expert` experts.
 size_t group_bytes(int64_t n, int n_expert);
 
+// Exact shared mode for both producers and H11P consumers of the count
+// words. Use the same device capability cache as the grouping scan.
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+int h11p_pair_group_mode(int n_expert);
+#endif
+
 /// x [rows][cols] FP32 -> `xa` (act_bytes(rows, cols)).
 void quantize_act(const float* x, int64_t rows, int64_t cols, void* xa, void* stream);
 

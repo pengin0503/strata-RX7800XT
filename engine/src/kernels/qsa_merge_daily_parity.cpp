@@ -353,6 +353,34 @@ void bench(Harness& hx, std::mt19937& rng) {
     ck(cudaEventDestroy(e1), "destroy event");
 }
 #if defined(STRATA_USE_HIP)
+int check_merge_owner() {
+    std::mt19937 rng(0x3113u);
+    constexpr int cap = 8192;
+    Harness h;
+    h.init(rng, 1, cap);
+    if (h.s.n_head != 16 || h.s.n_head_kv != 2) return 77;
+    const int dims = int(h.s.n_head * h.s.head_dim);
+    std::vector<float> ref(dims), got(dims);
+    if (setenv("STRATA_QSA_MERGE_OWNER", "", 1) != 0) return 2;
+    for (int fmt : {kFmtF16, kFmtInt8, kFmtQ4, kFmtK8V4})
+        for (int width : {0, 1, 32, 1984, 1985, 2048, 2051, 4095, 4096, 4097, 8191, 8192}) {
+            h.prepare({fmt, cap, 1, {width}}, rng);
+            const auto p = h.pools.view(fmt, h.table);
+            k::qsa_decode_attn_chunks_only(h.q, p, h.ids, h.steps, cap, h.s, h.scratch, 1, 0, nullptr);
+            k::qsa_decode_attn_merge_only(h.steps, cap, h.s, h.scratch, h.attn_old, 1, 1, nullptr);
+            k::qsa_decode_attn_merge_only(h.steps, cap, h.s, h.scratch, h.attn_new, 1, 2, nullptr);
+            ck(cudaDeviceSynchronize(), "denominator owner");
+            ck(cudaMemcpy(ref.data(), h.attn_old, ref.size() * 4, cudaMemcpyDeviceToHost), "reference");
+            ck(cudaMemcpy(got.data(), h.attn_new, got.size() * 4, cudaMemcpyDeviceToHost), "owner");
+            if (std::memcmp(ref.data(), got.data(), ref.size() * 4) != 0) {
+                std::fprintf(stderr, "QSA merge owner mismatch fmt=%d width=%d\n", fmt, width);
+                return 1;
+            }
+        }
+    std::puts("QSA merge owner: 48 bit-identical width/format cases");
+    return 0;
+}
+
 int check_mtp_live_chunks() {
     std::mt19937 rng(0x4d5450);
     constexpr int cap = 32768;
@@ -433,12 +461,13 @@ int main(int argc, char** argv) {
     int device = 0;
     bool do_bench = false;
 #if defined(STRATA_USE_HIP)
-    bool mtp_live = false;
+    bool mtp_live = false, merge_owner = false;
 #endif
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--bench") == 0) do_bench = true;
 #if defined(STRATA_USE_HIP)
         else if (std::strcmp(argv[i], "--mtp-live") == 0) mtp_live = true;
+        else if (std::strcmp(argv[i], "--merge-owner") == 0) merge_owner = true;
 #endif
         else if (std::strcmp(argv[i], "--device") == 0 && i + 1 < argc) device = std::atoi(argv[++i]);
         else {
@@ -455,12 +484,12 @@ int main(int argc, char** argv) {
     cudaDeviceProp prop{};
     ck(cudaGetDeviceProperties(&prop, device), "cudaGetDeviceProperties");
 #if defined(STRATA_USE_HIP)
-    if (mtp_live) {
+    if (mtp_live || merge_owner) {
         if (std::strncmp(prop.gcnArchName, "gfx1101", 7) != 0 || prop.warpSize != 32) {
             std::puts("SKIP: requires gfx1101 Wave32");
             return 77;
         }
-        return check_mtp_live_chunks();
+        return merge_owner ? check_merge_owner() : check_mtp_live_chunks();
     }
 #endif
     std::printf("qsa_merge_daily_parity on device %d (%s, %d.%d)\n", device, prop.name, prop.major, prop.minor);

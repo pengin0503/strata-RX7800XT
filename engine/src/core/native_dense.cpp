@@ -356,6 +356,8 @@ void NativeDense::release() {
     if (scratch_) cudaFree(scratch_);
     if (exact_hc_up_slab_) (void) cudaFree(exact_hc_up_slab_);
     exact_hc_up_slab_ = nullptr;
+    if (exact_hc_down_slab_) (void) cudaFree(exact_hc_down_slab_);
+    exact_hc_down_slab_ = nullptr;
     for (void* p : weights_) cudaFree(p);
     scratch_ = nullptr;
     weights_.clear();
@@ -823,12 +825,13 @@ bool NativeDense::gguf_carries_q8_hc(const std::vector<std::string>& shards) {
     return false;
 }
 
-bool NativeDense::load_exact_hc_up(const std::vector<std::string>& shards, WeightTable& table, std::string& reason,
-                                      bool compact) {
+bool NativeDense::load_exact_hc_q8(const std::vector<std::string>& shards, WeightTable& table, std::string& reason,
+                                      bool compact, bool down) {
     namespace h = strata::kernels::hc_exact_q8;
     reason.clear();
-    if ((compact ? scratch_ != nullptr : scratch_ == nullptr) || exact_hc_up_slab_ || shards.empty()) {
-        reason = "exact HC Up called outside its load phase or already published";
+    auto*& storage = down ? exact_hc_down_slab_ : exact_hc_up_slab_;
+    if ((compact ? scratch_ != nullptr : scratch_ == nullptr) || storage || shards.empty() || (down && compact)) {
+        reason = "exact HC view outside its load phase, unsupported, or already published";
         return false;
     }
     struct Source {
@@ -842,11 +845,12 @@ bool NativeDense::load_exact_hc_up(const std::vector<std::string>& shards, Weigh
         for (const auto& path : shards) {
             auto file = std::make_unique<strata::GgufFile>(path, strata::GgufFile::Mapping::OnPayload);
             for (const auto& tensor : file->tensors()) {
-                const size_t index = h::slot(tensor.name);
+                const size_t index = h::slot(tensor.name, down);
                 if (index >= sources.size()) continue;
                 const auto found = table.table_.find(tensor.name);
                 if (sources[index].tensor || tensor.type != 8 || tensor.shape.size() != 2 ||
-                    tensor.shape[0] != h::kInput || tensor.shape[1] != h::kOutput ||
+                    tensor.shape[0] != (down ? h::kOutput : h::kInput) ||
+                    tensor.shape[1] != (down ? h::kInput : h::kOutput) ||
                     found == table.table_.end()) {
                     reason = "non-Q8_0, duplicate or incompatible source: " + tensor.name;
                     return false;
@@ -863,7 +867,8 @@ bool NativeDense::load_exact_hc_up(const std::vector<std::string>& shards, Weigh
                     : w.resident && w.data;
                 if (w.kind != WeightKind::Bf16InF32 || !expected_storage || w.quantized() ||
                     w.codes_bytes || w.scales_bytes || w.offset_bytes || w.hc_fp16 || w.q8_scale ||
-                    w.hc_q8 || w.hc_up_exact_q8 || w.ne0 != h::kInput || w.ne1 != h::kOutput ||
+                    w.hc_q8 || (down ? w.hc_down_exact_q8 : w.hc_up_exact_q8) ||
+                    w.ne0 != int64_t(down ? h::kOutput : h::kInput) || w.ne1 != int64_t(down ? h::kInput : h::kOutput) ||
                     w.elements != h::kElements || w.bytes != h::kElements * sizeof(uint16_t)) {
                     reason = "incompatible canonical BF16 matrix: " + tensor.name;
                     return false;
@@ -873,7 +878,8 @@ bool NativeDense::load_exact_hc_up(const std::vector<std::string>& shards, Weigh
             files.push_back(std::move(file));
         }
         if (std::any_of(sources.begin(), sources.end(), [](const Source& s) { return !s.dst; })) {
-            reason = "an HC Up matrix of the 40-layer roster is absent";
+            reason = down ? "an HC Down matrix of the 40-layer roster is absent"
+                          : "an HC Up matrix of the 40-layer roster is absent";
             return false;
         }
         // The mirror proves against live BF16. Compact mode has not
@@ -915,9 +921,10 @@ bool NativeDense::load_exact_hc_up(const std::vector<std::string>& shards, Weigh
         }
         // Do all potentially throwing work before publishing any borrowed pointer.
         layer_bytes_.resize(std::max(layer_bytes_.size(), h::kLayers));
-        exact_hc_up_slab_ = slab.release();
+        storage = slab.release();
         for (size_t i = 0; i < sources.size(); ++i) {
-            sources[i].dst->hc_up_exact_q8 = static_cast<const uint8_t*>(exact_hc_up_slab_) + i * h::kMatrixBytes;
+            auto& target = down ? sources[i].dst->hc_down_exact_q8 : sources[i].dst->hc_up_exact_q8;
+            target = static_cast<const uint8_t*>(storage) + i * h::kMatrixBytes;
             layer_bytes_[i / 2] += h::kMatrixBytes;
         }
         bytes_ += h::kSlabBytes;

@@ -97,6 +97,8 @@ struct WeightRef {
     const void* hc_q8 = nullptr;
     /// Optional exact decode-only HC Up image owned by NativeDense; canonical BF16 remains valid.
     const uint8_t* hc_up_exact_q8 = nullptr;
+    /// Independent exact Q8_0 mirror of the canonical BF16 Down; same owner.
+    const uint8_t* hc_down_exact_q8 = nullptr;
     /// Plan v0.3 P1: false when the loader SKIPPED this tensor's canonical bytes because another form serves it
     /// (native GGUF projections, the native head).  The metadata above stays valid; `data` is null.
     bool resident = true;

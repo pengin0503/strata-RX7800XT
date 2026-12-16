@@ -14,11 +14,33 @@
                                    : (rg * WV + wv) * RW);
     const int active_rows = m.a[0].w_inject ? PR : LR;
     const bool active = first_row < active_rows;
+    static_assert(!Q8Down || (T == 1 && Staged && !Pair && D == 8192 && H == 1024 && LR == 256));
+    // A wave's two rows are entirely within Down or entirely within
+    // injection (256 and 4 both divide by RW). Injection stays BF16.
+    const bool compressed = Q8Down && first_row < LR;
     uint4 wv4[RW][HQ];
+    uint2 code[RW][HQ];
+    float scale[RW][HQ];
     if (active) {
 #pragma unroll
         for (int r = 0; r < RW; ++r) {
             const int row = first_row + r;
+            if constexpr (Q8Down) {
+                if (compressed) {
+                    const auto* sc = reinterpret_cast<const uint16_t*>(exact_down + LR * D);
+#pragma unroll
+                    for (int q = 0; q < HQ; ++q) {
+                        const size_t off = hc_exact_q8::down_offset(row, slice, q, lane);
+                        code[r][q] = ntload2(reinterpret_cast<const uint2*>(exact_down + off));
+                        // One reader per quad; the broadcast stays within
+                        // the original wave, which owns one whole row.
+                        const uint32_t own = (lane & 3) == 0 ? __ldg(sc + off / 32) : 0u;
+                        const uint16_t bits = uint16_t(__builtin_amdgcn_update_dpp(0, own, 0x00, 0xf, 0xf, false));
+                        scale[r][q] = __half2float(__ushort_as_half(bits));
+                    }
+                    continue;
+                }
+            }
             const uint16_t* wbase = row < LR ? m.a[0].w_down + (size_t) row * D
                                               : m.a[0].w_inject + (size_t) (row - LR) * D;
             const uint4* w4 = reinterpret_cast<const uint4*>(wbase + c * N + h * H);
@@ -58,6 +80,12 @@
             }
 #pragma unroll
             for (int r = 0; r < RW; ++r) {
+                if constexpr (Q8Down) {
+                    if (compressed) {
+                        acc0[r] = dot8_exact_q8(code[r][q], scale[r][q], a0, a1, acc0[r]);
+                        continue;
+                    }
+                }
                 acc0[r] = dot8(wv4[r][q], a0, a1, acc0[r]);
                 if (two) acc1[r] = dot8(wv4[r][q], b0, b1, acc1[r]);
             }

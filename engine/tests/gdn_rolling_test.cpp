@@ -168,6 +168,57 @@ void check_prefill_conv_norm() {
     CHECK(reassociation_changes > 0);
 }
 
+// A Wave32 owns eight output rows per lane. Simulate both the old
+// transposed LDS consumer and the new direct ownership, all tail lengths
+// and padded strides. A wrong parity must not pass on duplicate data.
+void check_prefill_direct_out() {
+    using namespace strata::prefill;
+    constexpr int s = 128, ld = s + 8;
+    for (int keep = 1; keep <= 16; ++keep) {
+        float o[16][s], z[16][s];
+        for (int t = 0; t < 16; ++t) for (int c = 0; c < s; ++c) {
+            o[t][c] = (float((t * 7 + c) % 17) - 8.f) * 0.0625f;
+            z[t][c] = (float((t * 11 + c) % 41) - 20.f) * 0.15625f;
+        }
+        float a[16][ld], b[16][ld];
+        std::memset(a, 0x5a, sizeof(a)); std::memset(b, 0x5a, sizeof(b));
+        auto value = [&](int t, int c) { return o[t][c] * (1.f / (1.f + std::exp(-z[t][c]))); };
+        int wrote[16][s] = {};
+        for (int th = 0; th < 256; ++th) {
+            const int t = th >> 4, c = (th & 15) * 8;
+            if (t < keep) for (int v = 0; v < 8; ++v) a[t][c + v] = value(t, c + v);
+            for (int v = 0; v < 8; ++v) {
+                const int row = gdn_out_row(th, v), col = gdn_out_col(th);
+                CHECK(0 <= row && row < 16 && 0 <= col && col < s);
+                if (row < keep) { b[row][col] = value(row, col); ++wrote[row][col]; }
+            }
+        }
+        for (int t = 0; t < 16; ++t) for (int c = 0; c < s; ++c) CHECK(wrote[t][c] == (t < keep));
+        CHECK(!std::memcmp(a, b, sizeof(a)));
+    }
+}
+
+// Each raw P dword contains two FP16 cells from a single row. Check
+// all 256 words of T/P with distinct payloads on live and poisoned
+// cells; this must not touch T or provide old scratch to the MMA.
+void check_prefill_causal_p() {
+    using namespace strata::prefill;
+    int zero = 0, partial = 0, full = 0;
+    for (int word = 0; word < 256; ++word) {
+        const int pm = word - 128, row = pm / 8, c = 2 * (pm & 7);
+        for (uint32_t bits : {0x55aa7c01u, 0x80008000u, 0x7e01fc00u, 0x12344567u}) {
+            const uint32_t expected = pm < 0 ? bits : c < row ? bits : c == row ? bits & 0xffffu : 0u;
+            const uint32_t mask = gdn_causal_p_mask(word);
+            CHECK((bits & mask) == expected);
+        }
+        if (pm >= 0) {
+            const uint32_t mask = gdn_causal_p_mask(word);
+            zero += mask == 0; partial += mask == 0xffffu; full += mask == 0xffffffffu;
+        }
+    }
+    CHECK(zero == 56 && partial == 8 && full == 64);
+}
+
 void check_guard() {
     using namespace strata::kernels::gdn_rolling;
     constexpr int hv = 2, c = 512, rows = 4, layers = 3;
@@ -401,6 +452,8 @@ int main() {
     check_prefill_decay();
     check_prefill_rms();
     check_prefill_conv_norm();
+    check_prefill_direct_out();
+    check_prefill_causal_p();
     check_guard();
     std::printf("%d split-window replay column steps OK\n", check_verifier_replay());
     const int logged_cases = check_recorded_factors();

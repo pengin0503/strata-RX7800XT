@@ -217,6 +217,33 @@ int main() {
         }
     }
     unsetenv("STRATA_PLE_WIDE_SUBMIT");
+    // A partial completion may cover the first (inline) row but not
+    // all later scatter uses. Compare only after validating the whole
+    // demanded extent; reject it without writing any caller row.
+    for (bool worker : {false, true}) {
+        std::string err;
+        strata::ngram::PleReader reader;
+        mode = Mode::ShortHint;  // exactly kOffset + kRow bytes; not the whole page
+        calls = accepted = peak = max_batch = 0;
+        CHECK(reader.open("mock", kOffset, 160001536, 1, 0, err, worker, kRow));
+        const uint32_t row = 0;
+        uint8_t valid[kRow];
+        CHECK(reader.collect(reader.issue(&row, 1, valid), err));
+        CHECK(accepted == 1 && reader.snapshot().bytes == kOffset + kRow);
+        for (unsigned j = 0; j < kRow; ++j) CHECK(valid[j] == pattern(kOffset + j));
+        reader.close();
+
+        calls = accepted = peak = max_batch = 0;
+        CHECK(reader.open("mock", kOffset, 160001536, 1, 0, err, worker, kRow));
+        const uint32_t mixed[]{0, 2, 1};
+        uint8_t aborted[sizeof(mixed) / sizeof(row) * kRow];
+        std::fill_n(aborted, sizeof(aborted), 0xde);
+        CHECK(!reader.collect(reader.issue(mixed, 3, aborted), err));
+        CHECK(err.find("short read") != std::string::npos);
+        CHECK(accepted == 1 && reader.snapshot().bytes == kOffset + kRow);
+        CHECK(std::all_of(std::begin(aborted), std::end(aborted), [](uint8_t v) { return v == 0xde; }));
+        reader.close();
+    }
     // Distinct pages, straddlers and duplicates on both sides of the
     // 4096-index cutoff. Two simultaneous tickets force an append after a
     // partially drained queue (depth 1). Repeat after drain to exercise reuse.
@@ -341,6 +368,40 @@ int main() {
         }
         CHECK(accepted == 4);
         CHECK(reader.snapshot().requests == (extend ? 64u : 80u));
+        slots.clear();
+        reader.close();
+    }
+    // Three occupied slots, one new slot. Requests sharing 15 of
+    // 16 IDs are still distinct; a rejected extension must not publish
+    // any tentative slot mapping or read anything new.
+    {
+        std::string err;
+        strata::ngram::PleReader reader;
+        mode = Mode::Normal;
+        calls = accepted = peak = max_batch = 0;
+        CHECK(reader.open("mock", kOffset, 160001536, kDepth, 0, err, false, kRow));
+        using Slots = strata::ngram::PlePrefetchSlots<16,4,320,strata::ngram::PleReader::Ticket>;
+        Slots slots;
+        uint32_t old[3*16]{}, want[4*16]{};
+        for (unsigned t = 0; t < 3; ++t) old[t*16+15] = 100*(t+1);
+        CHECK(slots.append(reader, old, 3, kRow));
+        for (unsigned t = 0; t < 4; ++t) want[t*16+15] = 200 + t*100;
+        size_t matched[4];
+        bool used[4]{};
+        const unsigned before = accepted;
+        CHECK(slots.match_window(reader, want, 4, kRow, true, matched, used) == 2);
+        CHECK(slots.size() == 3 && accepted == before);
+        CHECK(matched[0] == 1 && matched[1] == 2 && matched[2] == 3 && matched[3] == 3);
+        CHECK(!used[0] && used[1] && used[2]);
+        want[3*16+15] = want[2*16+15];
+        CHECK(slots.match_window(reader, want, 4, kRow, true, matched, used) == 0);
+        CHECK(slots.size() == 4 && matched[2] == 3 && matched[3] == 3 && used[3] && !used[0]);
+        CHECK(reader.snapshot().requests == 4u * 16);
+        for (size_t i = slots.size(); i-- > 0;) CHECK(slots.collect(reader, i, err));
+        for (size_t i = 0; i < 4; ++i) {
+            for (size_t j = 0; j < 16 * kRow; ++j)
+                CHECK(slots.raw(matched[i], kRow)[j] == pattern(kOffset + uint64_t(want[i*16+j/kRow])*kRow + j%kRow));
+        }
         slots.clear();
         reader.close();
     }

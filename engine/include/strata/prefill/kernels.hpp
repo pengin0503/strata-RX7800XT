@@ -105,7 +105,7 @@ bool gdn_conv_recurrence_fused(float* history, const float* qkv, const float* co
                                const float* beta, const float* z, const float* gamma, float eps, float l2eps, float* y,
                                uint16_t* y16, int64_t T, void* stream, int64_t ld16 = 0, GdnGramRoute* gram = nullptr,
                                GdnOnceRoute* decay = nullptr, GdnOnceRoute* rms = nullptr, GdnOnceRoute* conv_norm = nullptr,
-                               GdnOnceRoute* v_half = nullptr);
+                               GdnOnceRoute* v_half = nullptr, GdnScanRoute* scan = nullptr);
 /// KVA (CUDA/HIP only): the same recurrence kernels as gdn_recurrence, bit for bit, without the output
 /// normalization: state, h, gate, beta and the scratch `y` only.  The output projection and the gated residual
 /// write have no consumer when only the state advances, and their input (z, the gate projection) is not needed
@@ -127,6 +127,12 @@ void swiglu_pair(const float* g, const float* u, uint16_t* h16, int64_t n, void*
 /// dst[i] = src[i] for n int32s, as a kernel: either side may be mapped host memory, and the copy never waits
 /// behind the copy engine's queue (the prompt path's grouping tables, while the expert stream fills it).
 void copy_i32(int32_t* dst, const int32_t* src, int64_t n, void* stream);
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+// Like two parallel copy_i32 calls, with disjoint sources/destinations.
+// Returns 1 on paired launch, 0 for eligible stock control, -1 otherwise.
+int copy_i32_pair(const char* flag, int32_t* dst_a, const int32_t* src_a,
+                  int32_t* dst_b, const int32_t* src_b, int64_t n, void* stream);
+#endif
 /// dst[0, n) = src[0, n) in 16-byte loads (both 16-byte aligned; src may be mapped host memory: read over PCIe by
 /// the kernel, not queued on a copy engine).
 void copy_f32_wide(float* dst, const float* src, int64_t n, void* stream);

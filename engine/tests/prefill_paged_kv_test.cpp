@@ -1,8 +1,12 @@
 // Host oracle for the residency batches used by the prompt path.
 #include "strata/prefill/paged_kv.hpp"
 #include "strata/kernels/qsa_page_candidates.hpp"
+#include "strata/kernels/qsa_identity_pages.hpp"
+#include "strata/kernels/qsa_merge_owner.hpp"
 
 #include <algorithm>
+#include <cstring>
+#include <limits>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -127,6 +131,52 @@ static void joint_plan_checks() {
 }
 
 int main() {
+    // The scalar merge owner must retain the chronological FP32 FMA
+    // chain even across the last partial tile and poisoned masked chunks.
+    {
+        CHECK(!qsa_merge_owner_active(31) && qsa_merge_owner_active(32));
+        const float poison = std::numeric_limits<float>::quiet_NaN();
+        std::mt19937 random(42482);
+        for (int count : {1, 31, 32, 33, 63, 64, 65, 127, 512}) {
+            for (int trial = 0; trial < 128; ++trial) {
+                std::vector<float> l(count), w(count);
+                float ref = 0.0f, got = 0.0f;
+                for (int c = 0; c < count; ++c) {
+                    const float a = float(random() % 8192) / 8192.f;
+                    w[c] = c % 13 == 0 ? -1.0f : float(random() % 16384) / 16384.f;
+                    l[c] = w[c] < 0 ? poison : (c % 5 == 0 ? a * 16777216.f : a);
+                    if (w[c] >= 0.0f) ref = std::fma(l[c], w[c], ref);
+                }
+                for (int at = 0; at < count; at += 64)
+                    got = qsa_merge_owner_fold(got, l.data()+at, w.data()+at, std::min(count-at, 64));
+                CHECK(std::memcmp(&ref, &got, sizeof(float)) == 0);
+            }
+        }
+    }
+
+    {
+        // Identity is an explicit property of the staged image, never of a
+        // normal resident/remapped table. Include 1M and 64-bit row offsets.
+        int32_t identity[5]{0,1,2,3,4}, remap[5]{4,3,2,1,0};
+        const QsaIdentityPages proof{identity, 5};
+        CHECK(proof.covers(identity, 4, 2, 16, 20));
+        CHECK(!proof.covers(remap, 4, 2, 16, 20));
+        CHECK(!proof.covers(identity, 8, 2, 16, 20));
+        CHECK(!proof.covers(identity, 4, 2, 16, 21));
+        CHECK(!proof.covers(identity, 4, 2, -1, 20));
+        CHECK(!proof.covers(identity, 4, 1, 16, 20));
+        CHECK(!QsaIdentityPages{}.covers(identity, 4, 2, 16, 20));
+        for (int64_t pages : std::vector<int64_t>{5, 262144, INT32_MAX}) {
+            for (int64_t cell : std::vector<int64_t>{-1, 0, 3, 4, (pages-1)*4, pages*4-1, pages*4}) {
+                for (int h : {0, 1}) {
+                    int64_t want = -1;
+                    if (cell >= 0 && cell / 4 < pages) want = (cell / 4 * 2 + h) * 4 + cell % 4;
+                    CHECK(qsa_identity_row(cell, h, pages) == want);
+                }
+            }
+        }
+    }
+
     page_candidate_checks();
     joint_plan_checks();
     CHECK(paged_kv_supported(1024, 2051, 4, 4));

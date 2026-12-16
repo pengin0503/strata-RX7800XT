@@ -1,4 +1,5 @@
 #include "strata/prefill/route_tiles.hpp"
+#include "strata/prefill/h11p_pair_prefix.hpp"
 #include "strata/prefill/moe_metadata.hpp"
 #include "strata/prefill/lm_qsa_steps.hpp"
 #include "strata/kernels/ple_ngram_reuse.hpp"
@@ -205,7 +206,34 @@ static void metadata_guards() {
     assert(!moe_combine_reuse_eligible(8191, 2048, 10, true, true, false, false));
 }
 
+static void h11p_pairs() {
+    std::mt19937 rng(32271);
+    for (int width : {1, 2, 15, 32, 127, 128, 256}) {
+        std::vector<int> tile(width + 1), pair(width);
+        for (int trial = 0; trial < 80; ++trial) {
+            int prefix = 0;
+            tile[0] = 0;
+            for (int e = 0; e < width; ++e) {
+                const int count = int((rng() % 520) * (e % 7 != 0));
+                const int tiles = (count + 63) / 64;
+                tile[e + 1] = tile[e] + tiles;
+                assert(h11p_pair_count(tiles) == (count + 127) / 128);
+                pair[e] = prefix += h11p_pair_count(tiles);
+            }
+            for (int begin = 0; begin < width; ++begin) {
+                int control = 0;
+                for (int end = begin; end < std::min(width, begin + 128); ++end) {
+                    control += (tile[end + 1] - tile[end] + 1) >> 1;
+                    assert(h11p_local_pair_prefix(pair.data(), begin, end) == control);
+                }
+            }
+        }
+    }
+    assert(h11p_pair_count(INT32_MAX) == INT32_MAX / 2 + 1);
+}
+
 int main() {
+    h11p_pairs();
     metadata_guards();
     qsa_super_steps();
     ple_key_reuse();

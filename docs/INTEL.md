@@ -112,8 +112,9 @@ build-sycl/strata --pack <iq pack> --native <shard1> --ple-gguf <shard2> \
 | `STRATA_VERIFY_NO_HOST=1` | The host waits for the whole window graph instead of per-layer rings. Required on `xe` whenever part of the experts is not in VRAM. |
 | `--no-prefill-borrow` | The prompt path does not lend expert slots. The port borrows by default only above a 32K context (`--prefill-borrow` / `--no-prefill-borrow` decide explicitly). |
 
-With `--tokens-file` instead of `--tokens` for long prompts (80K ids exceed Linux's single-argument limit). With a native pack
-`--prefill-until N` skips the token loop, so compare output tokens between paths, never only timings.
+With `--tokens-file` instead of `--tokens` for long prompts (80K ids exceed Linux's single-argument limit). A native one-shot
+passes the last prompt token straight to the verifier. It rejects a positive `--prefill-until N` smaller than the
+prompt length minus one: there is no token loop to finish that prefix. Compare output tokens, never only timings.
 
 Serve the port with `terminal/serve/server.py --engine strata` and `engine/sycl/serve/strata-sycl.sh` as the `exe`, which starts the binary inside
 the oneAPI runtime image with the serve pipes attached. Paths in the config's `args` are the container's. A config:

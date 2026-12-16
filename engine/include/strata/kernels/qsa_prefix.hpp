@@ -59,6 +59,43 @@ struct QsaPrefix {
     STRATA_QSA_HD constexpr uint32_t high() const { return low | suffix; }
 };
 
+// After one or two bytes, a <=128-cell winning bin contains <=32
+// positive-weight blocks. The only possible non-full block is the tail.
+// Its marker fits above the remaining 24 key bits, even for key ~0u.
+struct QsaWaveRank {
+    // 11 blocks/lane * 1024 lanes * 4 cells < 2^16, so even the full
+    // 32-wave sum cannot carry between bins. High halves may set bit 31.
+    static_assert(11 * 1024 * 4 < 65536);
+    STRATA_QSA_HD static constexpr uint32_t addend(unsigned digit, int weight) {
+        return uint32_t(weight) << ((digit & 1u) * 16);
+    }
+    struct Cut { int digit, cells, above; };
+    STRATA_QSA_HD static constexpr Cut cut(int pair, int odd, int even, int before, int width) {
+        // Descending keys: odd is visited first. Equality stays in odd.
+        return before + odd >= width ? Cut{2 * pair + 1, odd, before}
+                                     : Cut{2 * pair, even, before + odd};
+    }
+    static constexpr int flag = 1024;
+    STRATA_QSA_HD static constexpr bool eligible(int shift, int cells) {
+        return shift >= 16 && cells <= 128;
+    }
+    STRATA_QSA_HD static constexpr bool matches(uint32_t key, uint32_t low, int shift) {
+        return (key & (~0u << shift)) == low;
+    }
+    STRATA_QSA_HD static constexpr uint32_t pack(uint32_t key, int weight) {
+        return suffix(key) | (weight < 4 ? 0x01000000u : 0u);
+    }
+    STRATA_QSA_HD static constexpr uint32_t suffix(uint32_t packed) { return packed & 0x00ffffffu; }
+    STRATA_QSA_HD static constexpr bool partial(uint32_t packed) { return (packed >> 24) != 0; }
+    STRATA_QSA_HD static constexpr int cells(int count, unsigned has_tail, int tail_cells) {
+        return 4 * count - (has_tail ? 4 - tail_cells : 0);
+    }
+    // Exactly one pivot writes the threshold, even if several keys tie.
+    STRATA_QSA_HD static constexpr bool wins(unsigned eq, unsigned pivot, int before, int ties, int width) {
+        return !(eq & ((1u << pivot) - 1u)) && before < width && width <= before + ties;
+    }
+};
+
 }  // namespace strata::kernels
 
 #undef STRATA_QSA_HD

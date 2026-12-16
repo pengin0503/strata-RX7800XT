@@ -21,6 +21,17 @@ static std::vector<Option> issue_options(int64_t full_ring) {
 }
 
 int main() {
+    // A native first verify window consumes the last prompt ID, not a
+    // continuation of an incomplete prefix. Canonical still has a token loop.
+    CHECK(conditioning_rows(0, 1, true) == -1);
+    for (int64_t prompt : {1, 2, 3, 8192, 32768, 917504}) {
+        const int64_t all = prompt - 1;
+        for (int64_t limit : std::vector<int64_t>{-1, 0, 1, all - 1, all, prompt, INT64_MAX}) {
+            const bool partial = limit > 0 && limit < all;
+            CHECK(conditioning_rows(prompt, limit, true) == (partial ? -1 : all));
+            CHECK(conditioning_rows(prompt, limit, false) == (partial ? limit : all));
+        }
+    }
     // #2824: 2x RTX 3060, 32 GB, IQ2_XS: the experts total 33.0 GiB, the GPU caches 13.84, the RAM copy 12.0 of the rest
     Host h;
     h.page_cache = gib(14.5);

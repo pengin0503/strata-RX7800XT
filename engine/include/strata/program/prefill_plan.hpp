@@ -29,6 +29,16 @@
 // 4096 / 6144 / 8192, which is 1,275 tok/s of compute plus ~1.9 s of streaming per chunk (a 20 GB stream at ~10 GB/s).
 namespace strata::program::prefill_plan {
 
+// A canonical one-shot can finish the conditioning prefix in its token
+// loop. A native one-shot goes directly to the first verification window;
+// handing it a partial prefix would generate from the wrong prompt ID and
+// still credit the full prompt in the throughput counter. -1 means invalid.
+constexpr int64_t conditioning_rows(int64_t prompt, int64_t until, bool native_pack) {
+    if (prompt < 1) return -1;
+    if (until > 0 && until < prompt - 1) return native_pack ? -1 : until;
+    return prompt - 1;
+}
+
 constexpr double kGiB = 1073741824.0;
 
 struct Host {

@@ -267,7 +267,7 @@ def main(argv=None):
             assets = SimpleNamespace(**{k: Path(v) for k, v in m['assets'].items()})
             files = bench.input_files(assets, map(Path, m['prompts'].values()))
             stamps = {p: bench.input_stamp(p) for p in files}
-            cache = {}
+            cache, header_cache, prompt_cache = {}, {}, {}
 
             def unchanged():
                 require(runner_digest() == runner_sha, 'runner changed')
@@ -276,7 +276,8 @@ def main(argv=None):
 
             def preflight(argv):
                 args = bench.parse_args(argv[2:] + ['--dry-run'])
-                plan, _ = bench.run(args, hash_cache=cache, pinned_inputs=stamps)
+                plan, _ = bench.run(args, hash_cache=cache, header_cache=header_cache,
+                                    prompt_cache=prompt_cache, pinned_inputs=stamps)
                 unchanged()
                 return plan
 

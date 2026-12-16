@@ -5,7 +5,7 @@
 **Preferred Ubuntu Target**: Permanent Ryzen 7 9700X iGPU display (board DP 1.4) + **headless RX 7800 XT (`15872 MiB` / `15.50 GiB`)** in `~/Strata`
 **Working branch**: `rx7800xt-opt` is the integration mainline; isolate local experiments and recheck the head before publishing.
 **CI Status**: check both [hardware-free workflows for the exact revision](https://github.com/pengin0503/strata-RX7800XT/actions); green host checks do not imply a physical GPU run.
-**Active inference configuration**: The `strata` native GGUF (`q4_lite`) executable with packed **Swift Qwen4 Heretic GSQ-RCO IQ3_XXS**, `Qwen4-35B-A3B-PLE-Q8_0.gguf` using `--ple-io direct`, `mtp-rt-q4`, and the 95K JA+Code draft vocabulary. Use this pair for current optimization and quality runs. `strata-mix` / `mix-s.mix` remains a historical reference and source of candidate implementations, not a substitute for the Swift baseline. Keep kernel and scheduling logic independent of the model name where practical.
+**Active measured configuration**: Use the native `strata` GGUF executable (`q4_lite`), **Swift Qwen4 Heretic GSQ-RCO IQ3_XXS** single-GGUF trunk, direct Q8_0 PLE, the **Swift-matched `mtp-heretic` native Q4_K/Q4_K** pack and the 95,324-ID JA+Code draft vocabulary from [Session 3](RX7800XT_MEASURED_LEDGER.md#2026-12-15-session-3--lean-4-formal-proofs-top-k-first-router_top10-low-vgpr-native_gu_lds_n1n2-mtp-heretic--vram-cap-headroom-recovery). Pin the actual profile and model files with the [in-place receipt](SWIFT_Q4LITE_AB.md#repeat-the-measured-layout-swift-heretic-comparison). The older `mtp-rt-q4` and `strata-mix` / `mix-s.mix` are distinct references, not interchangeable baseline assets. Keep kernels and scheduling independent of the model name where practical.
 
 > **Cold-Start Entry Point**: Starting a fresh coding-agent session on Ubuntu (`~/Strata`) with zero prior chat history? Start with [`AGENTS.md`](../AGENTS.md), run `python3 tools/agy_context_pack.py --compact` (or `bash tools/AGY-LINUX-ONECLICK-BOOTSTRAP.sh`), and follow this runbook. For copy-paste Japanese prompts, see [`AGY_LINUX_COLDSTART_PLAYBOOK.md`](AGY_LINUX_COLDSTART_PLAYBOOK.md). For **ASUS TUF GAMING B650-PLUS WIFI** BIOS & permanent DP 1.4 swap steps, see [`ASUS_B650_TUF_IGPU_HEADLESS_BIOS_GUIDE.md`](ASUS_B650_TUF_IGPU_HEADLESS_BIOS_GUIDE.md). For Wave 5 `~/Strata` bring-up & Priority 1→5 auto-pipeline, see [`RX7800XT_WAVE5_AUTO_PIPELINE_GUIDE.md`](RX7800XT_WAVE5_AUTO_PIPELINE_GUIDE.md). For 5-pillar Zero-Config Auto-Tuner ("おまかせ / Auto" mode), see [`STRATA_ZERO_CONFIG_AUTOTUNER_SPEC.md`](STRATA_ZERO_CONFIG_AUTOTUNER_SPEC.md).
 
@@ -22,6 +22,12 @@ The [second hot-path follow-through](research/SWIFT_RX7800XT_HOT_PATHS_R6_2026_1
 adds isolated HC Up, direct MTP rows, GDN register normalization and QSA
 compact-radix comparisons. GPU candidates stay opt-in; start with the
 content-pinned native receipt and recheck each arm separately.
+
+
+The [R7 dataflow and verification follow-up](research/SWIFT_RX7800XT_ARCHITECTURE_R7_2026_12_16.md)
+separates PCIe pointer publication, BF16 projection dispatch, prefill-to-draft
+input transforms, and late QSA selection. Verify each arm independently
+with the corrected placement and fallback checks.
 
 
 ## Swift cache and kernel validation — 2026-12-15

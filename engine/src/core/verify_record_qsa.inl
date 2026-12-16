@@ -114,7 +114,19 @@
                 // the in-line code with its stream as a parameter; with the switch off they run on cs in the same order
                 // as before (STRATA_DF_BRANCH, the same idea for fewer of these steps, is off whenever this is on).
                 // norm_rope_s is defined above using window-hoisted fuse_nr_hd / fuse_nr_id.
+                bool idx_kq_ready = false;
                 auto idx_key = [&](cudaStream_t ns) {
+#if defined(__linux__) && defined(STRATA_USE_HIP)
+                    // idx_raw_L_ and qidx_ are distinct arena slices. Only move
+                    // the projection: normalize/rotate at the original query site.
+                    // Both indexer launches run on ns (cs, or the same side fork).
+                    if (mmvf_tile2::index_allowed(n, qb, sel_dense_, qbr, batch_rec_)) {
+                        idx_kq_ready = bf16_gemv_fp32_mmvf_tile2(
+                            mixed_ + tb * N, (const uint16_t*) wik->data, idx_raw + tb * ID,
+                            (const uint16_t*) wiq->data, qidx_ + tb * IQ * ID, N, ID, IQ * ID, n, ns);
+                        if (idx_kq_ready) return;
+                    }
+#endif
                     if (qb) bf16_gemv_fp32_mmvf_multi(mixed_ + tb * N, N, (const uint16_t*) wik->data, idx_raw + tb * ID, ID, N, ID, n, ns);
                     else for (int t = tb; t < te; ++t)
                         bf16_gemv_fp32_mmvf(mixed_ + t * N, (const uint16_t*) wik->data, idx_raw + t * ID, (int) N, (int) ID, ns);
@@ -154,13 +166,15 @@
                 auto idx_query = [&](cudaStream_t ns) {
                     if (sel_dense_) return;   // the identity selector never reads the indexer query
                     if (qb) {
-                        bf16_gemv_fp32_mmvf_multi(mixed_ + tb * N, N, (const uint16_t*) wiq->data, qidx_ + tb * IQ * ID, IQ * ID,
-                                                  N, IQ * ID, n, ns);
+                        if (!idx_kq_ready)
+                            bf16_gemv_fp32_mmvf_multi(mixed_ + tb * N, N, (const uint16_t*) wiq->data, qidx_ + tb * IQ * ID,
+                                                      IQ * ID, N, IQ * ID, n, ns);
                         norm_rope_s(qidx_ + tb * IQ * ID, wiqn, (int) (n * IQ), (int) ID, pos_i + tb * IQ, ns);
                     } else
                         for (int t = tb; t < te; ++t) {
                             float* qx = qidx_ + t * IQ * ID;
-                            bf16_gemv_fp32_mmvf(mixed_ + t * N, (const uint16_t*) wiq->data, qx, (int) N, (int) (IQ * ID), ns);
+                            if (!idx_kq_ready)
+                                bf16_gemv_fp32_mmvf(mixed_ + t * N, (const uint16_t*) wiq->data, qx, (int) N, (int) (IQ * ID), ns);
                             norm_rope_s(qx, wiqn, (int) IQ, (int) ID, pos_ + t * NH, ns);
                         }
                 };

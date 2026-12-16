@@ -154,6 +154,12 @@ void f16_to_f32_wide(float* dst, const uint16_t* src, int64_t n, void* stream);
 // ---- QSA helpers
 /// In place: x[r, :] = x[r, :] * rsqrt(mean x^2 + eps) * w  over rows of `cols` (row stride `ld`).
 void rms_rows(float* x, const float* w, int64_t rows, int64_t cols, int64_t ld, float eps, void* stream);
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+/// E-9 Swift: read-only 2048-wide embeddings and 8192-wide pooled residuals;
+/// each side produces the FP16 image of rms_rows followed by to_f16.
+void draft_rows_f16(const float* emb, const float* residual, const float* we, const float* wh,
+                    uint16_t* en16, uint16_t* hn16, int64_t rows, float eps, void* stream);
+#endif
 /// NEOX rotary on the first 64 dims of each head: x [T, heads, dim] at positions pos0 + t.  The rope
 /// scaling (rope_scaling.hpp) rides in as the process config - none is today's arithmetic exactly.
 void rope(float* x, int64_t T, int64_t heads, int64_t dim, int64_t ld, int64_t pos0,

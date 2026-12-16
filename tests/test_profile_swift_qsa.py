@@ -145,7 +145,23 @@ class Profile(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     prof.classify(fn, side, test_arm)
 
+    def test_wave_rank_profile_requires_compact_baseline_and_exact_rank_kernel(self):
+        compact = "void strata::kernels::block_topk_compact_kernel(float*, int*)"
+        rank = compact.replace("compact", "wave_rank")
+        self.assertEqual(prof.classify(compact, "A", "qsa-wave-rank"), "topk")
+        self.assertEqual(prof.classify(rank, "B", "qsa-wave-rank"), "topk")
+        for fn, side, arm in ((compact, "B", "qsa-wave-rank"), (rank, "A", "qsa-wave-rank"),
+                              (rank, "B", "qsa-compact"), ("block_topk_reg_kernel<11,true>()", "A", "qsa-wave-rank")):
+            with self.assertRaises(ValueError):
+                prof.classify(fn, side, arm)
+
     def test_matched_profile_separate_from_suite(self):
+        self.matched_profile(False)
+
+    def test_session3_wave_rank_profile_uses_three_rows_without_suffix(self):
+        self.matched_profile(True)
+
+    def matched_profile(self, session3):
         import json
         import subprocess
         from unittest.mock import patch
@@ -162,13 +178,33 @@ class Profile(unittest.TestCase):
 print('strata generate: GPU 0: AMD Radeon RX 7800 XT (gfx1101)', file=sys.stderr)
 print('strata: Swift phases', os.environ['STRATA_SWIFT_PHASE_ID'], 'pid=717 (synchronized diagnostic only)', file=sys.stderr)
 print('suffix drafts    0 windows, drafts accepted 0 of 0')
+print('qsa topk: gfx1101 prefix register<11> selected stride=10242', file=sys.stderr)
 """)
         args = f.args[:-2] + ["--arm", "qsa-prefix"]
+        if session3:
+            inplace, _ = fixtures.fixtures.SwiftBench.setup_inplace(f, 95324)
+            args = f.args[:-2] + list(inplace) + ["--session3-controls", "--arm", "qsa-wave-rank"]
+            engine = p["binary"].read_text().replace("rounds of 5", "rounds of 3").replace(
+                "0.8 0.5 0.0 0.0", "0.8 0.5").split("print('suffix drafts")[0]
+            p["binary"].write_text(engine + """
+assert arg('--suffix-draft') == '0' and arg('--spec') == '3'
+assert os.environ['STRATA_QSA_WAVE_RANK'] == '1'
+print('qsa topk: gfx1101 wave-rank register<11> selected stride=10242', file=sys.stderr)
+print('strata generate: experts via mmap (--mmap-experts; the GGUF shards in place, no experts.bin)', file=sys.stderr)
+print('strata mtp: draft layer loaded (native Q4_K/Q4_K), 200 MiB', file=sys.stderr)
+print('strata generate: cap-aware cache room 9600 MiB after 32 MiB pending', file=sys.stderr)
+print('strata generate: expert cache 4000 slots, 9.00 GiB of VRAM; policy is', file=sys.stderr)
+print('strata generate: pre-filled 4000 of 4000 slots from the profile in 0.1 s (4000 MB/s); slot 0 verified', file=sys.stderr)
+print('strata generate: resident RAM mode: 1.00 GiB of experts in RAM (locked), 4000 in the GPU cache; adaptive swaps off', file=sys.stderr)
+""")
         suite = prof.suite
         _, _, plan = suite.prepare(suite.argument_parser().parse_args(args), {})
         ref = self.path / "suite.json"
         plan.update(status="measured; timing screen only", runtime={"engine_gpu": "0: AMD Radeon RX 7800 XT (gfx1101)"},
                     quality_kl={c["name"]: [0.0]*8 for c in plan["plan"]})
+        if session3:
+            plan["runtime"]["expert_placement"] = dict(slots=4000, gpu_gib=9., ram_gib=1.,
+                                                         ram_mode="locked", adaptive_swaps=False)
         digest = suite.id_digest([i % 23 for i in range(2048)])
         plan["cases"]["long_2048"] = {"output_sha256_le_i32": digest}
         ref.write_text(json.dumps(plan))
@@ -186,6 +222,9 @@ print('suffix drafts    0 windows, drafts accepted 0 of 0')
             result = real_run(argv[argv.index("--")+1:], **kwargs)
             rows = [(i, min(3, 2049 - i), min(2, 2048 - i), 0) for i in range(1, 2048, 3)]
             for name, data in zip(("marker_api", "kernel", "memory_copy"), records(rows, "B")):
+                if session3 and name == "kernel":
+                    for row in data[1:]:
+                        row[7] = row[7].replace("block_topk_reg_kernel<11, true>", "block_topk_wave_rank_kernel")
                 emit(folder, name, data)
             return result
 

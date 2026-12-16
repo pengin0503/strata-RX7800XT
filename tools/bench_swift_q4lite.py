@@ -55,6 +55,7 @@ PRESENCE_ONLY_FLAGS = frozenset({
 # (switch, A, B, common prerequisites). Do not assume "off" is the shipped
 # default. In particular GDN_COMMIT_SPLIT/COMMIT_BATCH/MTP_MULTI_COPY and
 # FUSED_SWIGLU_Q81 are default-on ablations. KQ_ALL tests getenv != nullptr.
+MMVF_TILE2_CONTROLS = {"MMVF_WAVE": "0", "MMVF_ROWS": "0", "MMVF_CHECK": "0"}
 ARMS = {
     **{arm: (None, None, None, {}) for arm in SPEC_ARMS},
     "commit-split": ("GDN_COMMIT_SPLIT", "0", "1", {"GDN_SPLIT": "0", "COMMIT_BATCH": "0"}),
@@ -70,6 +71,15 @@ ARMS = {
     "qsa-prefix": ("QSA_PREFIX", "0", "1", {}),
     "qsa-compact": ("QSA_COMPACT", "0", "1", {"QSA_PREFIX": "1"}),
     "shelf-qsa-wave": ("SHELF_QSA_WAVE", "0", "1", {"QSA_PREFIX": "1"}),
+    "qsa-wave-rank": ("QSA_WAVE_RANK", "0", "1", {"QSA_PREFIX": "1", "QSA_COMPACT": "1", "SHELF_QSA_WAVE": "0"}),
+    "fetch-rebase": ("FETCH_REBASE", "0", "1", {}),
+    "pf-draft-rows": ("PF_DRAFT_ROWS", "0", "1", {"MTP_BATCH": "1", "MTP_BATCH_F16": "1"}),
+    "mmvf-tile2": ("MMVF_TILE2", "0", "1", MMVF_TILE2_CONTROLS),
+    "mmvf-tile2-plain": ("MMVF_TILE2", "0", "1", MMVF_TILE2_CONTROLS),
+    "mmvf-index-kq": ("MMVF_INDEX_KQ", "0", "1", {
+        "MMVF_WAVE": "0", "MMVF_ROWS": "0", "MMVF_CHECK": "0", "DF_BRANCH": "0",
+        "VERIFY_QSA_DENSE": "0", "DEC_BATCH": "1",
+    }),
     "guard": ("VERIFY_FUSED_GUARD", "0", "1", {"ARGMAX_ROWS": "1", "NAN_GUARD": "1"}),
     "commit-batch": ("COMMIT_BATCH", "0", "1", {"GDN_SPLIT": "0", "GDN_COMMIT_SPLIT": "1"}),
     "mtp-copy": ("MTP_MULTI_COPY", "0", "1", {}),
@@ -141,10 +151,17 @@ ARMS = {
     "q4-packed": ("MTP_Q4_PACKED", "0", "1", {}),
     "profile": (None, None, None, {}),
 }
+# Ordered baseline/candidate selectors. The plain selector emits no marker.
+QSA_SELECTORS = {
+    "qsa-prefix": (None, "prefix"),
+    "qsa-compact": ("prefix", "compact"),
+    "shelf-qsa-wave": ("prefix", "shelf-wave"),
+    "qsa-wave-rank": ("compact", "wave-rank"),
+}
 PARTIAL_DEVICE_HITS_ARMS = {"topk-mid", "topk-mass", "resident-router", "mall-cold"}
 PAGED_KV_ARMS = {"kv-paged-prefill", "kv-page-candidates"}
 STREAMED_KV_ARMS = {"kv-hot", "kv-cold-q4"} | PAGED_KV_ARMS
-PLAIN_ONLY_ARMS = {"dense-t1-pair", "hc-up-pair"}
+PLAIN_ONLY_ARMS = {"dense-t1-pair", "hc-up-pair", "mmvf-tile2-plain"}
 ISOLATED_MTP_ARMS = {"mtp-q4-ordered", "mtp-direct-rows"}
 PREFILL_LAYOUT_ARMS = {"qsa-score-slab"} | PAGED_KV_ARMS
 COMPUTE_WRAPPER = Path(__file__).with_name("RUN-WITH-GFX1101-COMPUTE-PROFILE.sh")
@@ -215,6 +232,14 @@ def plain_mode(a, side):
     return a.arm in PLAIN_ONLY_ARMS or (a.arm == PLAIN_SPEC and side == "A")
 
 
+def pcie_fetch_rate(text, *, timed=True):
+    value = counter(text, r"pcie experts +(\d+\.\d+) distinct experts per layer read over PCIe "
+                          r"\(share 256/256 of the misses\)$")
+    rate = float(value)
+    require(math.isfinite(rate) and (not timed or rate > 0), "no measurable PCIe experts for fetch-rebase")
+    return rate
+
+
 def measured_candidate_dispatch(arm, side, diagnostic, draft):
     """Evidence of launch/capture selection, not a physical GPU parity claim."""
     if arm == "dense-t1-pair":
@@ -241,10 +266,32 @@ def measured_candidate_dispatch(arm, side, diagnostic, draft):
                     "invalid H11P IQ3 wide workload or type")
             reached.append({"routed_rows": rows, "gate_up_type": gu, "down_type": down})
         return reached
-    if arm in {"hc-up-pair", "mtp-direct-rows"}:
-        marker = {"hc-up-pair": "strata HC Up pair: gfx1101 2048x256 UC32 T=1",
+    if arm in {"mmvf-tile2", "mmvf-tile2-plain", "mmvf-index-kq"}:
+        prefix, geometry = (("strata mmvf index KQ:", "2048x(128+512)") if arm == "mmvf-index-kq"
+                            else ("strata mmvf tile2:", "2048x256"))
+        widths = (1,) if arm == "mmvf-tile2-plain" else (1, 3)
+        expected = {f"{prefix} {geometry} T={t} gfx1101": t for t in widths}
+        lines = [line for line in diagnostic.splitlines() if line.startswith(prefix)]
+        require(bool(lines) == (side == "B") and len(lines) == len(set(lines))
+                and all(line in expected for line in lines), f"unexpected or missing {arm} dispatch")
+        return sorted(expected[line] for line in lines)
+    if arm == "pf-draft-rows":
+        prefix = "strata prefill: STRATA_PF_DRAFT_ROWS="
+        lines = [line for line in diagnostic.splitlines() if line.startswith(prefix)]
+        require(lines, "missing draft row dispatch")
+        schedule = []
+        for line in lines:
+            match = re.fullmatch(prefix + r"([01]) rows=(\d+) batches=(\d+)", line)
+            require(match and int(match[1]) == (side == "B"), "unexpected draft row dispatch")
+            rows, batches = int(match[2]), int(match[3])
+            require(rows >= 64 and 1 <= batches <= (rows + 63) // 64, "invalid draft row geometry")
+            schedule.append([rows, batches])
+        return schedule
+    if arm in {"hc-up-pair", "mtp-direct-rows", "fetch-rebase"}:
+        marker = {"fetch-rebase": "strata fetch rebase: gfx1101 staged expert tiles",
+                  "hc-up-pair": "strata HC Up pair: gfx1101 2048x256 UC32 T=1",
                   "mtp-direct-rows": "strata mtp: direct residual rows"}[arm]
-        prefix = marker.rsplit(":", 1)[0] + ":" if arm == "hc-up-pair" else marker
+        prefix = marker.rsplit(":", 1)[0] + ":" if arm != "mtp-direct-rows" else marker
         lines = [line for line in diagnostic.splitlines() if line.startswith(prefix)]
         require(lines == ([marker] if side == "B" else []), f"unexpected or missing {arm} dispatch")
         return bool(lines)
@@ -265,6 +312,9 @@ def h11p_schedule(diagnostic, prompt_tokens):
 
 
 def candidate_pair(arm, a, b):
+    if arm == "pf-draft-rows":
+        require(a["measured_candidate_dispatch"] == b["measured_candidate_dispatch"],
+                "unmatched draft row schedule")
     if arm == "h11p-iq3-wide":
         require(a["h11p_schedule"] == b["h11p_schedule"], "unmatched H11P short-B route or prefill chunk shape")
     if arm == "gdn-register-l2":
@@ -282,9 +332,12 @@ def require(ok, reason):
 
 def sha(path):
     digest = hashlib.sha256()
-    with path.open("rb") as stream:
-        while chunk := stream.read(1 << 20):
-            digest.update(chunk)
+    # Reuse the same storage even for multi-GiB assets. A short read can
+    # occur before EOF; never hash the stale tail of the previous block.
+    with path.open("rb", buffering=0) as stream:
+        buf = memoryview(bytearray(min(256 << 10, max(1, os.fstat(stream.fileno()).st_size))))
+        while n := stream.readinto(buf):
+            digest.update(buf[:n])
     return digest.hexdigest()
 
 
@@ -382,6 +435,24 @@ def input_hash(path, stamp, cache):
     return digest
 
 
+def gguf_header(path, stamp, cache):
+    """Suite-local, read-only projection. No tokenizer arrays or tensor data."""
+    if cache is not None and path in cache:
+        original, header = cache[path]
+        require(stamp == original == input_stamp(path), f"input changed during suite: {path}")
+        return header
+    header = GGUFFile(path)
+    if cache is not None:
+        require(stamp == input_stamp(path), f"input changed while reading header: {path}")
+        # Only these metadata keys are read by validate_assets and the native
+        # capacity gate; keep even malformed values so validation still fails.
+        header.metadata = {k: v for k, v in header.metadata.items()
+                           if k in ("general.name", "general.architecture", "qwen4exp.context_length")
+                           or k.startswith("qwen4exp.rope.scaling.")}
+        cache[path] = stamp, header
+    return header
+
+
 def inplace_assets(a):
     pack = Path(a.pack)
     return [a.native, a.ple, a.profile, a.vocab,
@@ -403,7 +474,7 @@ def validate_inplace(a, target, rows, stamps, hash_cache):
     root = a.receipt_root.resolve()
     manifest = json.loads(a.inplace_receipt.read_text())["inputs_sha256"]
     require(isinstance(manifest, dict), "expected inputs_sha256 object in receipt")
-    digests = {}
+    expected_hashes = {}
     for path in inplace_assets(a):
         real = path.resolve()
         require(real.is_relative_to(root), f"asset outside receipt root: {path}")
@@ -411,8 +482,26 @@ def validate_inplace(a, target, rows, stamps, hash_cache):
         expected = manifest.get(key)
         require(isinstance(expected, str) and re.fullmatch(r"[0-9a-f]{64}", expected),
                 f"missing receipt SHA-256: {key}")
+        expected_hashes[path] = expected
+
+    # Never interleave storage reads by default. On a sufficiently fast
+    # source overlap only the two independent full-file SHA streams. The
+    # worker owns no shared cache and is joined before any engine launches.
+    if getattr(a, "parallel_input_hash", False) and not any(
+            p in (hash_cache or {}) for p in (a.native, a.ple)):
+        from concurrent.futures import ThreadPoolExecutor
+        if hash_cache is None:
+            hash_cache = {}
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            future = pool.submit(sha, a.ple)
+            input_hash(a.native, stamps[a.native], hash_cache)
+            ple_digest = future.result()
+        require(input_stamp(a.ple) == stamps[a.ple], "input changed while hashing PLE")
+        hash_cache[a.ple] = stamps[a.ple], ple_digest
+    digests = {}
+    for path, expected in expected_hashes.items():
         actual = input_hash(path, stamps[path], hash_cache)
-        require(actual == expected, f"receipt digest mismatch: {key}")
+        require(actual == expected, f"receipt digest mismatch: {path}")
         digests[path] = actual
     tensors = {t.name: t for t in target.tensors}
     require(len(tensors) == len(target.tensors), "duplicate GGUF tensor name")
@@ -487,12 +576,12 @@ def matched_env(a, cap):
     return envs
 
 
-def validate_assets(a, prompts, arm=None, candidate=None, *, hash_cache=None):
+def validate_assets(a, prompts, arm=None, candidate=None, *, hash_cache=None, header_cache=None):
     require_session3_controls(a, arm)
     require(arm != "mtp-direct-rows" or (getattr(a, "mtp_expert_layout", None) == "q4-k"
                                         and getattr(a, "inplace_receipt", None)),
             "direct MTP rows use the pinned Session 3 native Q4_K MTP and Swift pack")
-    if arm in {"qsa-prefix", "shelf-qsa-wave", "qsa-compact"}:
+    if arm in QSA_SELECTORS:
         require(8192 <= a.max_context // 4 + 2 <= 11264, f"{arm} needs register<11> stride 8192..11264")
     pack, mtp = a.pack, a.mtp
     candidate_binary = getattr(a, "candidate_binary", None)
@@ -503,6 +592,8 @@ def validate_assets(a, prompts, arm=None, candidate=None, *, hash_cache=None):
     inplace = getattr(a, "inplace_receipt", None)
     require(bool(inplace) == bool(getattr(a, "receipt_root", None)),
             "--inplace-receipt and --receipt-root are required together")
+    require(not getattr(a, "parallel_input_hash", False) or inplace,
+            "--parallel-input-hash requires --inplace-receipt")
     if inplace:
         no_packed_override(pack)
     for f in files:
@@ -534,7 +625,7 @@ def validate_assets(a, prompts, arm=None, candidate=None, *, hash_cache=None):
     require(a.native.resolve() != a.ple.resolve(), "need separate native and PLE assets")
     require(inplace or "swift" in str(a.native).lower(), "use an explicitly Swift-named native path")
     require(_PLE_Q8_RE.search(a.ple.name), "expected PLE-Q8_0.gguf")
-    ple = GGUFFile(a.ple)
+    ple = gguf_header(a.ple, stamps[a.ple], header_cache)
     tables = [t for t in ple.tensors if t.name == "per_layer_token_embd.weight"]
     require(len(tables) == 1 and tables[0].type_id == 8, "not a Q8_0 PLE table")
     table = tables[0]
@@ -547,7 +638,7 @@ def validate_assets(a, prompts, arm=None, candidate=None, *, hash_cache=None):
     require(size == table.shape[1] * 136 and table.offset + size <= available
             and (len(ple.tensors) > 1 or (table.offset == 0 and size == available)),
             "Swift Q8_0 PLE payload length mismatch")
-    target = GGUFFile(a.native)
+    target = gguf_header(a.native, stamps[a.native], header_cache)
     require(not _MIX_S_META_RE.search(str(target.metadata.get("general.name", ""))),
             "unexpected mix-s metadata")
     target_types = {t.name: t.type_id for t in target.tensors}
@@ -791,20 +882,51 @@ def prefill_chunk_shape(text, prompt_tokens):
     return chunks
 
 
+def check_qsa_dispatch(diagnostic, arm, side, context):
+    # Selection at launch/capture, not evidence of sparse work or GPU execution.
+    kind = QSA_SELECTORS[arm][side == "B"]
+    lines = [line for line in diagnostic.splitlines()
+             if line.startswith("qsa topk: gfx1101 ")]
+    expected = f"qsa topk: gfx1101 {kind} register<11> selected stride={context // 4 + 2}"
+    require(not lines if kind is None else bool(lines) and all(line == expected for line in lines),
+            f"{arm}: missing or unexpected register<11> dispatch")
+
+
+def cap_route(diagnostic):
+    room = re.findall(r"^strata generate: cap-aware cache room (\d+) MiB after (\d+) MiB pending$", diagnostic, re.M)
+    require(len(room) == 1 and int(room[0][0]) > 0 and not any(marker in diagnostic for marker in (
+        "trying a smaller expert cache", "shrinking the expert cache", " smaller tries - a bigger")),
+        "matched cap-aware cache route did not run without fallback")
+    return tuple(map(int, room[0]))
+
+
 def expert_placement(text, slots):
     # Startup profiles and placement can differ without changing model bytes.
     # In this contrast, hold the real VRAM allocation and RAM complement fixed.
     actual, gpu_gib = counter(text, r"strata generate: expert cache (\d+) slots, ([\d.]+) GiB of VRAM; policy is$")
-    filled, capacity = counter(text, r"strata generate: pre-filled (\d+) of (\d+) slots from the profile in ")
+    fill_rows = [line for line in text.splitlines() if line.startswith("strata generate: pre-filled ")]
+    require(len(fill_rows) == 1, "missing or duplicate expert profile fill")
+    fill = re.fullmatch(r"strata generate: pre-filled (\d+) of (\d+) slots from the profile in "
+                        r"\d+\.\d s \(\d+ MB/s\); slot 0 verified", fill_rows[0])
+    require(fill, "missing or malformed read-back-verified expert profile fill")
+    filled, capacity = fill.groups()
+    automatic = slots is None
+    if automatic:
+        slots = int(actual)
+        require(0 < slots <= 40 * 256 and slots % 40 == 0, "invalid per-layer expert cache")
     require(int(actual) == int(filled) == int(capacity) == slots and 0 < float(gpu_gib) < math.inf,
             "expert cache allocation or profile fill changed")
-    ram_gib, lock, resident = counter(
+    ram_gib, lock, resident, swaps = counter(
         text, r"strata generate: resident RAM mode: ([\d.]+) GiB of experts in RAM "
-              r"\((page-locked|locked|pageable)\), (\d+) in the GPU cache; adaptive swaps off$")
+              r"\((page-locked|locked|pageable)\), (\d+) in the GPU cache; adaptive swaps "
+              r"(off|exchange them with the GPU cache \(no file reads\))$")
+    require(automatic or swaps == "off", "adaptive swaps in a fixed placement contrast")
     require(0 < float(ram_gib) < math.inf and int(resident) == slots, "resident expert complement changed")
-    return dict(slots=slots, gpu_gib=float(gpu_gib), ram_gib=float(ram_gib), ram_mode=lock)
+    return dict(slots=slots, gpu_gib=float(gpu_gib), ram_gib=float(ram_gib), ram_mode=lock,
+                adaptive_swaps=swaps != "off")
 
-def validate(a, *, hash_cache=None, prompt_cache=None):
+
+def validate(a, *, hash_cache=None, prompt_cache=None, header_cache=None):
     slots = getattr(a, "expert_cache_slots", None)
     if a.arm in PREFILL_LAYOUT_ARMS:
         require(slots is not None, "matched prefill arena comparison requires --expert-cache-slots")
@@ -830,7 +952,7 @@ def validate(a, *, hash_cache=None, prompt_cache=None):
         require(needle_total > 0 and 0 <= needle_passed <= needle_total,
                 "invalid --needle-passed / --needle-total counts")
     stamps, vocab, draft, digests = validate_assets(
-        a, [a.tokens], a.arm, a.candidate_profile, hash_cache=hash_cache)
+        a, [a.tokens], a.arm, a.candidate_profile, hash_cache=hash_cache, header_cache=header_cache)
     require(4096 <= a.max_context <= 1048576, "context must be between 4096 and 1048576 cells")
     require(a.kv_resident == 0 or 4096 <= a.kv_resident < a.max_context, "invalid streamed KV window")
     prompt = read_prompt(a.tokens, vocab, a.max_new, a.max_context, stamp=stamps[a.tokens], cache=prompt_cache)
@@ -843,6 +965,7 @@ def validate(a, *, hash_cache=None, prompt_cache=None):
     require(a.arm != "ple-copy" or len(prompt) - 1 > 16384, "PLE overlap needs multiple prefill chunks")
     require(a.arm not in {"ple-compact-plan", "ple-dense-read"} or len(prompt) - 1 >= 256,
             "compact Direct PLE needs at least 4,096 rows")
+    require(a.arm != "pf-draft-rows" or len(prompt) - 1 >= 64, "batched draft needs >=64 prefill tokens")
     require(a.arm != "qsa-pair-reload" or len(prompt) - 1 >= 512, "QSA pair-reload needs batched prefill")
     require(a.arm != "h11p-iq3-wide" or len(prompt) - 1 >= 4096, "H11P IQ3 wide needs at least 4096 prefilled IDs")
     require(a.arm != "gdn-register-l2" or len(prompt) - 1 >= 4096,
@@ -890,6 +1013,8 @@ def command(a, side):
         extra += ["--lookup-max-t", 0, "--adapt-every", 0, "--adapt-swaps", 0, "--no-prefill-borrow"]
     if a.arm in {"q4-packed", "mtp-q4-ordered"} or (side == "B" and a.arm == "q4-head"):
         extra += ["--mtp-q4", "head"]
+    if a.arm == "fetch-rebase" and not getattr(a, "session3_controls", False):
+        extra += ["--pcie-frac", 1]
     if a.arm in PARTIAL_DEVICE_HITS_ARMS:
         extra += ["--pcie-frac", 0]
     if a.arm in {"ple-compact-plan", "ple-flight-join", "ple-dense-read"}:
@@ -1263,9 +1388,11 @@ def quality_kl(x, y, exact):
     return compute_row_kl(x, y)
 
 
-def run(a, *, hash_cache=None, prompt_cache=None, dump_dir=None, check_run=None, pinned_inputs=None, compact_stdout=False):
+def run(a, *, hash_cache=None, prompt_cache=None, header_cache=None, dump_dir=None, check_run=None,
+        pinned_inputs=None, compact_stdout=False):
     """Return the report and verified output IDs. Suite-only scratch is caller-owned."""
-    stamps, prompt, vocab, draft, digests = validate(a, hash_cache=hash_cache, prompt_cache=prompt_cache)
+    stamps, prompt, vocab, draft, digests = validate(
+        a, hash_cache=hash_cache, prompt_cache=prompt_cache, header_cache=header_cache)
     if pinned_inputs is not None:
         require(stamps.items() <= pinned_inputs.items(), "input changed during suite preflight")
     require(not compact_stdout or (dump_dir and dump_dir.resolve().is_relative_to(Path("/dev/shm"))),
@@ -1295,6 +1422,8 @@ def run(a, *, hash_cache=None, prompt_cache=None, dump_dir=None, check_run=None,
         },
         "status": "dry-run" if a.dry_run else "incomplete",
     }
+    if getattr(a, "parallel_input_hash", False):
+        report["parallel_input_hash"] = True
     if compact_stdout:
         report["stdout_capture"] = "tmpfs; prompt IDs verified before elision"
     if a.lt_tuning:
@@ -1375,6 +1504,10 @@ def run(a, *, hash_cache=None, prompt_cache=None, dump_dir=None, check_run=None,
         require(swap_used_after <= swap_used_before,
                 f"{label}: SwapUsed grew: {swap_used_before} KiB -> {swap_used_after} KiB")
         diagnostic = err.read_text(errors="replace")
+        # The final speculation counter still prints the requested width
+        # after a memory-driven reduction of the live verify window.
+        require("not enough VRAM left for a " not in diagnostic,
+                f"{label}: insufficient VRAM for requested verify window")
         if getattr(a, "inplace_receipt", None):
             check_inputs()
             require("the GGUF shards in place, no experts.bin" in diagnostic,
@@ -1401,14 +1534,8 @@ def run(a, *, hash_cache=None, prompt_cache=None, dump_dir=None, check_run=None,
         if side == "B" and a.arm == "resident-router":
             require("experimental Swift resident routing ranks 7..8" in diagnostic,
                     "Swift resident routing not active (requires partial residency and device-hit plan)")
-        if a.arm in {"qsa-prefix", "shelf-qsa-wave", "qsa-compact"}:
-            # Selection at launch/capture, not evidence of sparse work or GPU execution.
-            kind = {"shelf-qsa-wave": "shelf-wave", "qsa-compact": "compact"}.get(a.arm, "prefix") if side == "B" else "prefix"
-            lines = [line for line in diagnostic.splitlines()
-                     if line.startswith("qsa topk: gfx1101 ") and " register<11>" in line]
-            expected = f"qsa topk: gfx1101 {kind} register<11> selected stride={a.max_context // 4 + 2}"
-            require(not lines if a.arm == "qsa-prefix" and side == "A" else bool(lines) and all(line == expected for line in lines),
-                    f"{a.arm}: missing or unexpected register<11> dispatch")
+        if a.arm in QSA_SELECTORS:
+            check_qsa_dispatch(diagnostic, a.arm, side, a.max_context)
         if side == "B" and a.arm == "nibble-layer":
             require(f"Swift mirror layer {a.nibble_layer}: 276 MiB, 256 GGUF round trips" in diagnostic,
                     "Swift one-layer nibble mirror not initialized (requires the optional HIP build)")
@@ -1428,6 +1555,12 @@ def run(a, *, hash_cache=None, prompt_cache=None, dump_dir=None, check_run=None,
         dispatch = measured_candidate_dispatch(a.arm, side, diagnostic, draft)
         if dispatch is not None:
             metrics["measured_candidate_dispatch"] = dispatch
+        if a.arm == "fetch-rebase":
+            metrics["pcie_experts_per_layer"] = pcie_fetch_rate(output, timed=dump is None)
+        if a.arm == "pf-draft-rows":
+            require(sum(rows for rows, _ in dispatch) < len(prompt), "draft rows exceed fresh prefill")
+            require(report.setdefault("draft_row_schedule", dispatch) == dispatch,
+                    "draft row schedule differs across the comparison")
         if a.arm == "h11p-iq3-wide":
             metrics["h11p_schedule"] = h11p_schedule(diagnostic, len(prompt))
         if a.arm == "gdn-register-l2":
@@ -1436,10 +1569,7 @@ def run(a, *, hash_cache=None, prompt_cache=None, dump_dir=None, check_run=None,
                     "GDN dispatch does not match the first eligible fresh prefill chunk")
             metrics["gdn_conv_schedule"] = [dispatch["tokens"], *dispatch["geometry"], *chunks]
         if report["session3_controls"]:
-            room = re.findall(r"^strata generate: cap-aware cache room (\d+) MiB after (\d+) MiB pending$", diagnostic, re.M)
-            require(len(room) == 1 and int(room[0][0]) > 0 and "trying a smaller expert cache" not in diagnostic,
-                    "matched cap-aware cache route did not run without fallback")
-            metrics["cap_cache_room_mib"], metrics["cap_cache_pending_mib"] = map(int, room[0])
+            metrics["cap_cache_room_mib"], metrics["cap_cache_pending_mib"] = cap_route(diagnostic)
         if a.arm == "ple-compact-plan":
             metrics["compact_ple_plans"] = ple_compact_evidence(output, side)
         if a.arm == "ple-flight-join":
@@ -1494,8 +1624,11 @@ def run(a, *, hash_cache=None, prompt_cache=None, dump_dir=None, check_run=None,
             matched = [row for row in diagnostic.splitlines() if row == marker]
             require(len(matched) == int(side == "B"), "missing or unexpected QSA RMS/RoPE pair reload")
             metrics["qsa_pair_reload"] = bool(matched)
-        if getattr(a, "expert_cache_slots", None) is not None:
-            placement = expert_placement(diagnostic, a.expert_cache_slots)
+        if report["session3_controls"] or a.arm == "fetch-rebase" or getattr(a, "expert_cache_slots", None) is not None:
+            placement = expert_placement(diagnostic, getattr(a, "expert_cache_slots", None))
+            require(a.arm != "fetch-rebase" or placement["slots"] < 40 * 256,
+                    "fetch-rebase requires partial expert residency")
+            metrics["expert_placement"] = placement
             require(report.setdefault("expert_placement", placement) == placement,
                     "expert placement differs across the comparison")
         if trace:
@@ -1554,7 +1687,8 @@ def run(a, *, hash_cache=None, prompt_cache=None, dump_dir=None, check_run=None,
         rows.append(committed(dump, len(prompt) - 1, n, vocab, q_metrics["speculation"]))
     report["quality_runs"] = quality_runs
     candidate_pair(a.arm, *quality_runs)
-    exact = a.arm in {"lt-warm", "ple-q8-transfer", "ple-q8-image", "shelf-qsa-dense", "shelf-qsa-wave", "qsa-compact",
+    exact = a.arm in {"fetch-rebase", "mmvf-tile2", "mmvf-index-kq", "pf-draft-rows", "qsa-wave-rank",
+                      "lt-warm", "ple-q8-transfer", "ple-q8-image", "shelf-qsa-dense", "shelf-qsa-wave", "qsa-compact",
                       "ple-compact-plan", "ple-flight-join", "ple-dense-read", "kv-paged-prefill", "kv-page-candidates",
                       "qsa-score-slab", "qsa-pair-reload", "gdn-commit-factors",
                       "h11p-iq3-wide", "gdn-register-l2"} | PLAIN_ONLY_ARMS | ISOLATED_MTP_ARMS
@@ -1617,6 +1751,8 @@ def run(a, *, hash_cache=None, prompt_cache=None, dump_dir=None, check_run=None,
 
 
 def add_asset_args(parser):
+    parser.add_argument("--parallel-input-hash", action="store_true",
+                        help="overlap native and PLE SHA-256 before timing (in-place receipt only; default serial)")
     parser.add_argument("--inplace-receipt", type=Path,
                         help="opt in to a native single-GGUF expert pack with a pinned inputs_sha256 receipt")
     parser.add_argument("--receipt-root", type=Path, help="base directory for receipt paths")

@@ -6,6 +6,10 @@
 #include "strata/kernels/pdl.hpp"
 
 #include <cuda_runtime.h>
+#if defined(__linux__) && defined(STRATA_USE_HIP)
+#include "strata/kernels/gfx_arch.hpp"
+#include "strata/kernels/mmvf_tile2.hpp"
+#endif
 
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN_WAVEFRONT_SIZE)
 static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "native_bf16 requires Wave32 on RX 7800 XT (gfx1101)");
@@ -551,6 +555,105 @@ void check_mmvf_launch(const char* name) {
 
 }  // namespace
 
+#if defined(__linux__) && defined(STRATA_USE_HIP)
+namespace {
+
+// Unlike MMVF_ROWS (4 rows, variable K/T and row tails), each CTA here
+// owns exactly two complete rows. At 256 outputs that leaves 128 CTAs for
+// 60 CUs. Both matrices use independent bases and output token strides.
+template <int T, bool INDEX>
+__global__ void __launch_bounds__(256, 2)
+mmvf_tile2_kernel(const float2* __restrict__ x, const uint32_t* w, float* y,
+                  const uint32_t* query_w, float* query_y) {
+    const int t = threadIdx.x;
+    const auto rows = mmvf_tile2::map(blockIdx.x, INDEX);
+    const uint32_t* weights = (rows.query ? query_w : w) + rows.first * 1024;
+    float* out = (rows.query ? query_y : y) + rows.first;
+    float2 acc[T]{};
+    // All four independent loads per row can be in flight together; every
+    // lane consumes its four pairs in precisely the original order.
+#pragma unroll
+    for (int pass = 0; pass < 4; ++pass) {
+        const int p = mmvf_tile2::pair(t, pass);
+        const uint32_t a = __ldg(weights + p), b = __ldg(weights + 1024 + p);
+#pragma unroll
+        for (int k = 0; k < T; ++k) {
+            const float2 v = __ldg(x + k * 1024 + p);
+            acc[k].x = mmvf_tile2::dot(a, v.x, v.y, acc[k].x);
+            acc[k].y = mmvf_tile2::dot(b, v.x, v.y, acc[k].y);
+        }
+    }
+    __shared__ __align__(16) float2 partials[T][8];
+#pragma unroll
+    for (int k = 0; k < T; ++k) {
+        const float a = mmvf_warp_sum(acc[k].x), b = mmvf_warp_sum(acc[k].y);
+        if ((t & 31) == 0) partials[k][t >> 5] = make_float2(a, b);
+    }
+    STRATA_HIP_LDS_BARRIER();
+    if (t < 32) {
+#pragma unroll
+        for (int k = 0; k < T; ++k) {
+            const float2 p = t < 8 ? partials[k][t] : make_float2(0.f, 0.f);
+            const float a = mmvf_warp_sum(p.x), b = mmvf_warp_sum(p.y);
+            if (t == 0) {
+                out[k * rows.stride] = a;
+                out[k * rows.stride + 1] = b;
+            }
+        }
+    }
+}
+
+bool mmvf_tile2_device() {
+    static thread_local int last = -1;
+    static thread_local bool supported = false;
+    int device = -1;
+    if (cudaGetDevice(&device) != cudaSuccess || device < 0) return false;
+    if (device != last) {
+        cudaDeviceProp props{};
+        if (cudaGetDeviceProperties(&props, device) != cudaSuccess) return false;
+        supported = props.warpSize == 32 && gfx_arch_is(props.gcnArchName, "gfx1101");
+        last = device;
+    }
+    return supported;
+}
+
+template <int T, bool INDEX>
+void launch_tile2(const float* x, const uint16_t* w, float* y, const uint16_t* qw, float* qy, cudaStream_t stream) {
+    mmvf_tile2_kernel<T, INDEX><<<INDEX ? 320 : 128, 256, 0, stream>>>(
+        reinterpret_cast<const float2*>(x), reinterpret_cast<const uint32_t*>(w), y,
+        reinterpret_cast<const uint32_t*>(qw), qy);
+    check_mmvf_launch("bf16_gemv_fp32_mmvf_tile2");
+    // One witness per actual capture/launch shape, not a count of graph replays.
+    static const int logged = std::fprintf(stderr, INDEX ? "strata mmvf index KQ: 2048x(128+512) T=%d gfx1101\n"
+                                                         : "strata mmvf tile2: 2048x256 T=%d gfx1101\n", T);
+    (void) logged;
+}
+
+} // namespace
+
+bool bf16_gemv_fp32_mmvf_tile2(const float* x, const uint16_t* w, float* y, const uint16_t* qw, float* qy,
+                                int64_t n_in, int64_t rows, int64_t query_rows, int tokens, void* stream) {
+    if (!mmvf_tile2::shape(n_in, rows, query_rows, tokens)) return false;
+    const bool index = query_rows != 0;
+    if (!bf16_env_flag(index ? "STRATA_MMVF_INDEX_KQ" : "STRATA_MMVF_TILE2") ||
+        !x || !w || !y || (index && (!qw || !qy)) || (!index && (qw || qy)) ||
+        (reinterpret_cast<uintptr_t>(x) & 7u) ||
+        ((reinterpret_cast<uintptr_t>(w) | reinterpret_cast<uintptr_t>(y) |
+          reinterpret_cast<uintptr_t>(qw) | reinterpret_cast<uintptr_t>(qy)) & 3u) ||
+        mmvf_rows_on() || mmvf_wave_on() || bf16_env_flag("STRATA_MMVF_CHECK") || !mmvf_tile2_device())
+        return false;
+    const auto st = static_cast<cudaStream_t>(stream);
+    if (index) {
+        if (tokens == 1) launch_tile2<1, true>(x, w, y, qw, qy, st);
+        else launch_tile2<3, true>(x, w, y, qw, qy, st);
+    } else {
+        if (tokens == 1) launch_tile2<1, false>(x, w, y, nullptr, nullptr, st);
+        else launch_tile2<3, false>(x, w, y, nullptr, nullptr, st);
+    }
+    return true;
+}
+#endif
+
 bool bf16_gemv_fp32_mmvf_wave(const float* x, int64_t ldx, const uint16_t* w, float* y, int64_t ldy, int64_t n_in, int64_t n_out,
                               int n_tok, void* stream) {
     if (n_tok < 1 || n_tok > 8 || n_out <= 0 || n_out > std::numeric_limits<int>::max() || x == nullptr || w == nullptr ||
@@ -597,6 +700,10 @@ void bf16_gemv_fp32_mmvf_multi(const float* x, int64_t ldx, const uint16_t* w, f
         (reinterpret_cast<uintptr_t>(x) & 7u) != 0 || (reinterpret_cast<uintptr_t>(w) & 3u) != 0)
         throw std::invalid_argument("bf16_gemv_fp32_mmvf_multi: 1..8 rows (16 in a wide build), even n_in/ldx, aligned pointers");
     const cudaStream_t st = (cudaStream_t) stream;
+#if defined(__linux__) && defined(STRATA_USE_HIP)
+    if (n_out == 256 && n_tok == 3 && ldx == n_in && ldy == n_out &&
+        bf16_gemv_fp32_mmvf_tile2(x, w, y, nullptr, nullptr, n_in, n_out, 0, n_tok, stream)) return;
+#endif
     if (mmvf_rows_on() && n_out >= 64 && n_tok <= 8) {   // (the opt-in rows kernels hold 8 columns: a wider window takes the switch below)
         dispatch_launch_rows(x, ldx, w, y, ldy, (int) n_in, (int) n_out, n_tok, st);
         check_mmvf_launch("bf16_gemv_fp32_mmvf_multi");
@@ -654,6 +761,9 @@ void bf16_gemv_fp32_mmvf(const float* x, const uint16_t* w, float* y,
         throw std::invalid_argument("bf16_gemv_fp32_mmvf: null or misaligned pointer");
     if (mmvf_wave_on() && bf16_gemv_fp32_mmvf_wave(x, n_in, w, y, n_out, n_in, n_out, 1, stream)) return;   // STRATA_MMVF_WAVE=1
     const cudaStream_t st = (cudaStream_t) stream;
+#if defined(__linux__) && defined(STRATA_USE_HIP)
+    if (n_out == 256 && bf16_gemv_fp32_mmvf_tile2(x, w, y, nullptr, nullptr, n_in, n_out, 0, 1, stream)) return;
+#endif
 #define STRATA_MMVF_CASE(N) case N: \
     bf16_f32_mmvf_kernel<N><<<(unsigned) n_out, N, 0, st>>>(x, w, y, (int) n_in, mmvf_fast()); break
     switch (mmvf_block_size(n_in)) {

@@ -669,6 +669,20 @@ bool Prefill::draft_kv(core::MtpDrafter& mtp, const float* R_rows, const int32_t
         p.dst = y; p.ld_dst = n_out;
         m.mmq_ctx->run(p, m.cs);
     };
+    // E-9 is synchronized before the prompt scratch can be reused. Keep
+    // r0/B, scratch offsets, GEMM shapes and the K/V append order unchanged.
+    // Pooled FP16 alone does not consume the intermediate FP32 images.
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+    const char* rows_env = std::getenv("STRATA_PF_DRAFT_ROWS");
+    cudaDeviceProp props{};
+    const bool report_rows = rows_env && (rows_env[0] == '0' || rows_env[0] == '1') && !rows_env[1] && nemb && !q8 &&
+        !mtp.hnorm_per_stream() && Nn == 2048 && g.hc == 4 &&
+        cached_device_properties(m.device, props) && props.warpSize == 32 &&
+        strata::kernels::gfx_arch_is(props.gcnArchName, "gfx1101");
+    const bool paired_rows = report_rows && rows_env[0] == '1';
+#else
+    constexpr bool report_rows = false, paired_rows = false;
+#endif
     for (int64_t b0 = r0; b0 < n; b0 += B) {
         const int64_t nb = std::min(B, n - b0), c0 = cell0 + b0;
         const int32_t bh[4] = {0, (int32_t) nb, 0, (int32_t) (nb * g.hc)};
@@ -692,15 +706,28 @@ bool Prefill::draft_kv(core::MtpDrafter& mtp, const float* R_rows, const int32_t
                                                   (uint64_t) (wemb->ne0 / (8 / wemb->code_bits)),
                                                   (uint64_t) (wemb->ne0 / wemb->group_elems), emb, m.cs);
         }
-        rms_rows(emb, w_ne, nb, Nn, Nn, EPS, m.cs);
-        if (!q8) to_f16(emb, en16, nb * Nn, m.cs);
+        const float* residual = R_rows + (size_t) b0 * HCN;
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+        if (paired_rows) {
+            draft_rows_f16(emb, residual, w_ne, w_nh, en16, hn16, nb, EPS, m.cs);
+        } else
+#endif
+        {
+            rms_rows(emb, w_ne, nb, Nn, Nn, EPS, m.cs);
+            if (!q8) to_f16(emb, en16, nb * Nn, m.cs);
+        }
         proj(emb, en16, w_fe, e2, nb, Nn, Nn, 0);
-        (void) hipMemcpyAsync(hn, R_rows + (size_t) b0 * HCN, (size_t) nb * HCN * 4, hipMemcpyDeviceToDevice, m.cs);
-        if (mtp.hnorm_per_stream())
-            strata::kernels::native_qsa_rms_norm_grouped(hn, w_nh, hn, (int) Nn, (int) g.hc, (int) (nb * g.hc), EPS, m.cs);
-        else
-            rms_rows(hn, w_nh, nb, HCN, HCN, EPS, m.cs);
-        if (!q8) to_f16(hn, hn16, nb * HCN, m.cs);
+        if (!paired_rows) {
+            if (hipMemcpyAsync(hn, residual, (size_t) nb * HCN * 4, hipMemcpyDeviceToDevice, m.cs) != hipSuccess) {
+                err = "prefill: the draft residual copy failed";
+                return false;
+            }
+            if (mtp.hnorm_per_stream())
+                strata::kernels::native_qsa_rms_norm_grouped(hn, w_nh, hn, (int) Nn, (int) g.hc, (int) (nb * g.hc), EPS, m.cs);
+            else
+                rms_rows(hn, w_nh, nb, HCN, HCN, EPS, m.cs);
+            if (!q8) to_f16(hn, hn16, nb * HCN, m.cs);
+        }
         proj(hn, hn16, w_fh, h2, nb * g.hc, Nn, Nn, 1);
         strata::kernels::add_streams_broadcast(h2, e2, Rm, Nn, (int) g.hc, (int) nb, m.cs);
         gr_norm_rs(Rm, w_hn, EPS, grs, xn16, nb, m.cs);
@@ -728,6 +755,10 @@ bool Prefill::draft_kv(core::MtpDrafter& mtp, const float* R_rows, const int32_t
         return false;
     }
     mtp.ms_prefill += ms_since(t0);
+    // Matched A/B receipt only after successful completion of this chunk.
+    if (report_rows)
+        std::fprintf(stderr, "strata prefill: STRATA_PF_DRAFT_ROWS=%d rows=%lld batches=%lld\n",
+                     (int) paired_rows, (long long) (n - r0), (long long) (1 + (n - r0 - 1) / B));
     if (timing)
         std::fprintf(stderr, "strata draft kv: %lld cells from %lld (first needed %lld), batch %lld: drafter idle %.1f ms, "
                      "the batches %.1f ms, all %.1f ms\n", (long long) n, (long long) cell0, (long long) (cell0 + r0),

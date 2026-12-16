@@ -29,7 +29,10 @@ uint32_t order(float f) {
 // them before lanes 0..2 flush the nonempty fields. Compare all bins, not just
 // the one at the cut, including the empty wave and a tail in a hot bin.
 using Histogram = std::array<int, 256>;
-struct Counts { int all = 0, first = 0, grouped = 0, compact = 0, heavy = 0; };
+struct Counts {
+    int all = 0, first = 0, grouped = 0, compact = 0, heavy = 0;
+    int rank = 0, saved = 0, max_keys = 0, words = 0;
+};
 
 Histogram wave_first(const Keys& scores, int n, Counts* cost) {
     using Wave = strata::kernels::QsaWave;
@@ -70,8 +73,37 @@ Histogram wave_first(const Keys& scores, int n, Counts* cost) {
     return h;
 }
 
+// Model one wave per pivot: atomic arrival order is intentionally unrelated
+// to block order. Only the threshold and strictly higher cell count escape.
+void wave_rank(const Keys& packed, QsaPrefix& p, int& above, int n, int width) {
+    using W = strata::kernels::QsaWaveRank;
+    assert(!packed.empty() && packed.size() <= 32);
+    int winners = 0;
+    uint32_t winner = 0;
+    int prior = 0;
+    for (unsigned w = 0; w < packed.size(); ++w) {
+        const uint32_t pivot = W::suffix(packed[w]);
+        uint32_t gt = 0, eq = 0, tail = 0;
+        for (unsigned lane = 0; lane < packed.size(); ++lane) {
+            const uint32_t bit = 1u << lane;
+            if (W::suffix(packed[lane]) > pivot) gt |= bit;
+            if (W::suffix(packed[lane]) == pivot) eq |= bit;
+            if (W::partial(packed[lane])) tail |= bit;
+        }
+        const int before = above + W::cells(__builtin_popcount(gt), gt & tail, n % 4);
+        const int ties = W::cells(__builtin_popcount(eq), eq & tail, n % 4);
+        if (!W::wins(eq, w, before, ties, width)) continue;
+        ++winners;
+        prior = before;
+        winner = p.low | pivot;
+    }
+    assert(winners == 1);
+    p.low = winner;
+    above = prior;
+}
+
 // Sort complete blocks with their real partial tail; expand only the chosen cells.
-int check(const Keys& scores, int n, int width, Counts* cost = nullptr) {
+int check(const Keys& scores, int n, int width, Counts* cost = nullptr, bool wave = false) {
     assert(n >= width && width > 0 && width <= 2051 && int(scores.size()) > n / 4);
     std::vector<int> blocks((n + 3) / 4), want(width + 8, -1), out(width + 8, -1);
     std::iota(blocks.begin(), blocks.end(), 0);
@@ -93,37 +125,94 @@ int check(const Keys& scores, int n, int width, Counts* cost = nullptr) {
     auto weight = [&](int i) { return std::min(4, n - 4 * i); };
     // Leave private rows poisoned/stale once all lanes share one histogram.
     // Test the fold and the previous digit's reset independently of the oracle.
+    using W = strata::kernels::QsaWaveRank;
     std::array<Histogram, 32> partial;
+    std::array<std::array<uint32_t, 128>, 32> pairs;
     const int stride = (nb + 1023) / 1024;
     bool compact = false;
     for (int shift = 24; shift >= 0; shift -= 8) {
-        if (!compact) for (auto& h : partial) h.fill(0);
-        if (cost) ++(compact ? cost->compact : cost->heavy);
+        if (!compact) {
+            if (wave) { for (auto& h : pairs) h.fill(0); }
+            else { for (auto& h : partial) h.fill(0); }
+        }
+        if (cost && !wave) ++(compact ? cost->compact : cost->heavy);
+        if (cost && wave) cost->words += compact ? 128 : 4096;
         std::array<int, 256> hist{};
         const uint32_t mask = shift == 24 ? 0 : (~0u << (shift + 8));
         for (int i = 0; i < nb; ++i) {
             if ((scores[i] & mask) != p.low) continue;
             const int bucket = (scores[i] >> shift) & 255u;
             hist[bucket] += weight(i);
-            partial[compact ? 0 : i / (32 * stride)][bucket] += weight(i);
-            if (cost && weight(i)) ++cost->all;
+            const int row = compact ? 0 : i / (32 * stride);
+            if (wave) pairs[row][bucket >> 1] += W::addend(bucket, weight(i));
+            else partial[row][bucket] += weight(i);
+            if (cost && !wave && weight(i)) ++cost->all;
         }
-        if (shift == 24) {
+        if (shift == 24 && !wave) {
             const auto grouped = wave_first(scores, n, cost);
             assert(grouped == hist);
             hist = grouped;
         }
-        for (int b = 0; b != 256; ++b) {
-            int folded = partial[0][b];
-            if (!compact) for (int w = 1; w != 32; ++w) folded += partial[w][b];
-            assert(folded == hist[b]);
-            partial[0][b] = 0;
+        int digit = -1;
+        if (wave) {
+            int prior = above;
+            for (int pair = 127; pair >= 0; --pair) {
+                uint32_t sum = pairs[0][pair];
+                if (!compact) for (int w = 1; w < 32; ++w) sum += pairs[w][pair];
+                pairs[0][pair] = 0;
+                const int odd = int(sum >> 16), even = int(sum & 65535u);
+                assert(odd == hist[pair * 2 + 1] && even == hist[pair * 2]);
+                if (prior < width && width <= prior + odd + even) {
+                    const auto cut = W::cut(pair, odd, even, prior, width);
+                    assert(digit == -1 && cut.cells == hist[cut.digit]);
+                    assert(cut.above < width && width <= cut.above + cut.cells);
+                    digit = cut.digit;
+                    assert(cut.above == above + std::accumulate(hist.begin() + digit + 1, hist.end(), 0));
+                    above = cut.above;
+                }
+                prior += odd + even;
+            }
+            assert(digit >= 0);
+        } else {
+            for (int b = 0; b != 256; ++b) {
+                int folded = partial[0][b];
+                if (!compact) for (int w = 1; w != 32; ++w) folded += partial[w][b];
+                assert(folded == hist[b]);
+                partial[0][b] = 0;
+            }
+            digit = 255;
+            while (above + hist[digit] < width) above += hist[digit--];
         }
-        int digit = 255;
-        while (above + hist[digit] < width) above += hist[digit--];
         ++passes;
-        const int word = QsaPrefix::encode_compact(digit, hist[digit], width - above);
+        const int word = QsaPrefix::encode_compact(digit, hist[digit], width - above)
+                         | (wave && W::eligible(shift, hist[digit]) ? W::flag : 0);
         if (p.append(word, shift)) break;
+        if (word & W::flag) {
+            Keys packed;
+            for (int i = 0; i < nb; ++i) {
+                if (weight(i) && W::matches(scores[i], p.low, shift))
+                    packed.push_back(W::pack(scores[i], weight(i)));
+            }
+            assert(int(packed.size()) == (hist[digit] + 3) / 4);
+            for (unsigned seed = 1; seed <= 3; ++seed) {
+                std::shuffle(packed.begin(), packed.end(), std::mt19937(seed));
+                auto temp = p;
+                int gt = above;
+                wave_rank(packed, temp, gt, n, width);
+                int expected = 0, same = 0;
+                for (int b : blocks) {
+                    if (scores[b] > temp.low) expected += weight(b);
+                    if (scores[b] == temp.low) same += weight(b);
+                }
+                assert(expected == gt && gt < width && width <= gt + same);
+            }
+            wave_rank(packed, p, above, n, width);
+            if (cost) {
+                ++cost->rank;
+                cost->max_keys = std::max(cost->max_keys, int(packed.size()));
+            }
+            break;
+        }
         compact = QsaPrefix::compact(word);
         assert(compact == (hist[digit] <= 512));
     }
@@ -150,10 +239,27 @@ int check(const Keys& scores, int n, int width, Counts* cost = nullptr) {
     }
     assert((scan & 4095) == above && (scan >> 12) >= budget);
     assert(out == want);
+    if (!wave) {
+        const int shortened = check(scores, n, width, cost, true);
+        assert(shortened <= passes);
+        if (cost) cost->saved += passes - shortened;
+    }
     return passes;
 }
 
 void boundaries() {
+    // A 32-slot wave may hold a partial block but never a 33rd key.
+    for (int n : {125, 126, 127, 128, 129}) {
+        Keys keys(33, 0xffffffffu);
+        keys[0] = 0xffff0000u;
+        keys[n / 4] = 0xffffaaaau;
+        for (int w = 1; w < n; ++w) {
+            Counts c;
+            check(keys, n, w, &c);
+            assert(c.rank == (n <= 128));
+            if (c.rank) assert(c.max_keys == 32);
+        }
+    }
     // 128 tied full blocks fit the compact step, one more cell does not.
     Keys tied(129, 0xff112233u);
     Counts within, over;
@@ -230,6 +336,12 @@ void sustained() {
                     total, cost.first, cost.grouped, cost.all, cost.all - cost.first + cost.grouped);
         std::printf("  compact %d/%d, histogram bins folded %d -> %d\n", cost.compact, total,
                     total * 8192, cost.heavy * 8192 + cost.compact * 256);
+        std::printf("  wave-rank: hits %d/32, peak keys %d, radix passes %d -> %d\n",
+                    cost.rank, cost.max_keys, total, total - cost.saved);
+        std::printf("  wave-rank: folded words %d -> %d\n", cost.heavy * 8192 + cost.compact * 256, cost.words);
+        assert(2 * cost.words <= cost.heavy * 8192 + cost.compact * 256);
+        if (pattern == 0) assert(cost.rank > 0 && cost.saved >= cost.rank);
+        if (pattern == 2) assert(!cost.rank && !cost.saved);
         assert(cost.compact + cost.heavy == total);
         if (pattern == 0) assert(cost.compact > 0);
         if (pattern == 2) assert(cost.compact == 0);

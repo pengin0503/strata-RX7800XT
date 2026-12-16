@@ -76,7 +76,7 @@ jobs:
             bin="/tmp/cpp_tests_bin/$(basename "${src%.cpp}")"
             echo "=== Compiling ${src} ==="
             g++ -std=c++17 -O2 -Wall -Wextra -Werror \
-              -fsanitize=address,undefined -fno-omit-frame-pointer \
+              -fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer \
               -I. -Iengine/include -Iengine/src/mix "${src}" -o "${bin}"
             echo "=== Running ${bin} ==="
             "${bin}"

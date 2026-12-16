@@ -3,6 +3,7 @@
 // The per-token arithmetic of every kernel here is transcribed from its single-token original (fused_gdn.cu,
 // elementwise.cu) with the same operation order, so a verify window reproduces plain decode bit for bit.
 #include "strata/kernels/gdn_pairing.hpp"
+#include "strata/kernels/fetch_tiles.hpp"
 #include "strata/core/hip_wave32_primitives.cuh"
 #include "strata/kernels/swift_mall_cold.hpp"
 #include "strata/kernels/gdn_rolling_layout.hpp"
@@ -235,6 +236,19 @@ __global__ void STRATA_VK_LAUNCH_BOUNDS(256, 2) fetch_blobs_kernel(const unsigne
     }
 }
 
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+struct FetchLoad {
+    __device__ __forceinline__ uint4 operator()(const uint4* ptr) const { return vk_nt_load(ptr); }
+};
+
+__global__ void STRATA_VK_LAUNCH_BOUNDS(256, 2) fetch_blobs_rebased_kernel(
+        const unsigned long long* __restrict__ src, const int32_t* __restrict__ n,
+        uint4* __restrict__ stage, int per, const unsigned long long* __restrict__ dst2,
+        unsigned long long* __restrict__ resolved) {
+    fetch_tiles::copy_lane(src, *n, stage, per, dst2, resolved, blockIdx.x, gridDim.x, threadIdx.x, FetchLoad{});
+}
+#endif
+
 __global__ void __launch_bounds__(256) res_patch_kernel(int32_t* __restrict__ table, const volatile int32_t* pairs, int n) {
     for (int k = blockIdx.x * blockDim.x + threadIdx.x; k < n; k += gridDim.x * blockDim.x) table[pairs[2 * k]] = pairs[2 * k + 1];
 }
@@ -277,6 +291,21 @@ void fetch_blobs(const unsigned long long* src, const int32_t* n, uint8_t* dst, 
 void fetch_blobs(const unsigned long long* src, const int32_t* n, uint8_t* dst, int64_t blob_bytes, int cap, void* stream) {
     fetch_blobs(src, n, dst, blob_bytes, cap, stream, nullptr);
 }
+
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+bool fetch_blobs_rebased(const unsigned long long* src, const int32_t* n, uint8_t* stage, int64_t blob_bytes,
+                         const unsigned long long* dst2, unsigned long long* resolved, void* stream) {
+    const int grid = fetch_tiles::blocks(blob_bytes);
+    if (!grid || !resolved || resolved == src || resolved == dst2) return false;
+    fetch_blobs_rebased_kernel<<<grid, fetch_tiles::threads, 0, (cudaStream_t) stream>>>(
+        src, n, reinterpret_cast<uint4*>(stage), (int) (blob_bytes / 16), dst2, resolved);
+    check("fetch_blobs_rebased");
+    static std::atomic_flag noted = ATOMIC_FLAG_INIT;
+    if (!noted.test_and_set(std::memory_order_relaxed))
+        std::fprintf(stderr, "strata fetch rebase: gfx1101 staged expert tiles\n");
+    return true;
+}
+#endif
 
 void res_patch(int32_t* table, const int32_t* pairs, int n, void* stream) {
     if (n <= 0) return;

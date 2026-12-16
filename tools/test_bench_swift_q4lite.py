@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 import struct
 import tempfile
+import threading
 import unittest
 from unittest.mock import patch
 
@@ -27,6 +28,12 @@ def gguf(tensors):
 class SwiftFiles(unittest.TestCase):
     def test_measured_candidate_arms_isolate_flags_and_prove_dispatch(self):
         cases = [
+            ("fetch-rebase", "STRATA_FETCH_REBASE", "", "strata fetch rebase: gfx1101 staged expert tiles"),
+            ("pf-draft-rows", "STRATA_PF_DRAFT_ROWS",
+             "strata prefill: STRATA_PF_DRAFT_ROWS=0 rows=8191 batches=128",
+             "strata prefill: STRATA_PF_DRAFT_ROWS=1 rows=8191 batches=128"),
+            ("mmvf-tile2", "STRATA_MMVF_TILE2", "", "strata mmvf tile2: 2048x256 T=1 gfx1101"),
+            ("mmvf-index-kq", "STRATA_MMVF_INDEX_KQ", "", "strata mmvf index KQ: 2048x(128+512) T=3 gfx1101"),
             ("dense-t1-pair", "STRATA_FUSE_DENSE_T1",
              "", "strata dense T1: fused 2048x(8192+4096) gfx1101"),
             ("mtp-q4-ordered", "STRATA_MTP_Q4_ORDERED",
@@ -182,6 +189,58 @@ class SwiftBench(SwiftFiles):
             with self.assertRaisesRegex(ValueError, "input changed"):
                 bench.read_prompt(path, 4, 3, 6, stamp=observed, cache=cache)
 
+    def test_mmvf_tile2_plain_without_drafter_or_t3_dispatch(self):
+        arm = "mmvf-tile2-plain"
+        self.assertEqual(self.run_bench("--dry-run", "--arm", arm), 0, self.stderr.getvalue())
+        plan = json.loads(self.stdout.getvalue())
+        for cmd in plan["commands"].values():
+            self.assertNotIn("--mtp", cmd)
+            self.assertNotIn("--mtp-draft-vocab", cmd)
+            for flag, value in (("--spec", "5"), ("--mtp-max-t", "1"),
+                                ("--suffix-draft", "0"), ("--lookup-max-t", "0")):
+                self.assertEqual(cmd[cmd.index(flag) + 1], value)
+        valid = "strata mmvf tile2: 2048x256 T=1 gfx1101"
+        self.assertEqual(bench.measured_candidate_dispatch(arm, "B", valid, 4), [1])
+        with self.assertRaises(ValueError):
+            bench.measured_candidate_dispatch(arm, "B", valid.replace("T=1", "T=3"), 4)
+
+    def test_r7_dispatch_requires_active_work_and_unique_shapes(self):
+        for env in bench.arm_env("mmvf-index-kq"):
+            self.assertEqual(env["STRATA_VERIFY_QSA_DENSE"], "0")
+            self.assertEqual(env["STRATA_DEC_BATCH"], "1")
+        marker = "strata mmvf tile2: 2048x256 T=1 gfx1101"
+        both = marker + "\n" + marker.replace("T=1", "T=3")
+        self.assertEqual(bench.measured_candidate_dispatch("mmvf-tile2", "B", both, 95324), [1, 3])
+        for arm, bad in (("mmvf-tile2", marker + "\n" + marker),
+                         ("mmvf-tile2", marker.replace("T=1", "T=2")),
+                         ("pf-draft-rows", "strata prefill: STRATA_PF_DRAFT_ROWS=1 rows=0 batches=1"),
+                         ("pf-draft-rows", "strata prefill: STRATA_PF_DRAFT_ROWS=1 rows=64 batches=2"),
+                         ("fetch-rebase", "strata fetch rebase: configured")):
+            with self.assertRaises(ValueError):
+                bench.measured_candidate_dispatch(arm, "B", bad, 95324)
+        chunks = ("strata prefill: STRATA_PF_DRAFT_ROWS=0 rows=8192 batches=32\n"
+                  "strata prefill: STRATA_PF_DRAFT_ROWS=0 rows=4096 batches=16")
+        self.assertEqual(bench.measured_candidate_dispatch("pf-draft-rows", "A", chunks, 95324),
+                         [[8192, 32], [4096, 16]])
+        with self.assertRaisesRegex(ValueError, "draft row"):
+            bench.candidate_pair("pf-draft-rows", dict(measured_candidate_dispatch=[[8192, 32]]),
+                                 dict(measured_candidate_dispatch=[[8192, 31]]))
+        rank = "qsa topk: gfx1101 wave-rank register<11> selected stride=10242"
+        for fallback in ("qsa topk: gfx1101 compact register<11> selected stride=10242",
+                         "qsa topk: gfx1101 wide mask replay decode stride=10242"):
+            with self.assertRaises(ValueError):
+                bench.check_qsa_dispatch(rank + "\n" + fallback, "qsa-wave-rank", "B", 40960)
+        line = "pcie experts   2.20 distinct experts per layer read over PCIe (share 256/256 of the misses)"
+        self.assertEqual(bench.pcie_fetch_rate(line), 2.2)
+        self.assertEqual(bench.pcie_fetch_rate(line.replace("2.20", "0.00"), timed=False), 0.0)
+        for bad in (line.replace("2.20", "0.00"), line.replace("256/256", "128/256"), line + "\n" + line):
+            with self.assertRaises(ValueError):
+                bench.pcie_fetch_rate(bad)
+        args = bench.parse_args(self.args + ["--arm", "fetch-rebase"])
+        for side in "AB":
+            cmd = bench.command(args, side)
+            self.assertEqual(cmd[cmd.index("--pcie-frac") + 1], "1")
+
     def test_r6_arms_need_the_real_route(self):
         baseline = "strata prefill: gfx1101 GDN register L2 active=0 T=8192 C=8192 HK=16 HV=32"
         candidate = baseline.replace("active=0", "active=1")
@@ -318,6 +377,70 @@ class SwiftBench(SwiftFiles):
         with self.assertRaisesRegex(ValueError, "acceptance distribution"):
             bench.candidate_pair("mtp-q4-ordered", metrics, dict(metrics, accepted_per_round=[6, 2, 0]))
 
+    def test_sparse_hash_reads_and_parallel_receipt_keep_identity(self):
+        tail = self.paths["native"].with_name("tail")
+        for size in (0, 5, 262144, 262155, 1048597):
+            data = (b"0123456789" * (size // 10 + 1))[:size]
+            tail.write_bytes(data)
+            self.assertEqual(bench.sha(tail), hashlib.sha256(data).hexdigest())
+        args, _ = self.setup_inplace()
+        native, ple = Path(args[1]), self.paths["ple"]
+        base = bench.parse_args(self.args + list(args) + ["--dry-run"])
+        plan, _ = bench.run(base)
+        base.parallel_input_hash = True
+        rendezvous = threading.Barrier(2, timeout=5)
+        seen = []
+        def measured(path):
+            if path in (native, ple):
+                seen.append(path)
+                rendezvous.wait()
+            return hashlib.sha256(path.read_bytes()).hexdigest()
+        with patch.object(bench, "sha", side_effect=measured):
+            optimized, _ = bench.run(base)
+        self.assertCountEqual(seen, (native, ple))
+        self.assertEqual(optimized.pop("parallel_input_hash"), True)
+        self.assertEqual(plan, optimized)
+        def changed(path):
+            value = hashlib.sha256(path.read_bytes()).hexdigest()
+            if path == native:
+                tail.write_bytes(native.read_bytes())
+                tail.replace(native)
+            return value
+        with patch.object(bench, "sha", side_effect=changed):
+            with self.assertRaisesRegex(ValueError, "input changed"):
+                bench.run(base, hash_cache={})
+        ple.write_bytes(ple.read_bytes()[:-1] + b"x")
+        with self.assertRaisesRegex(ValueError, "receipt digest mismatch"):
+            bench.run(base)
+
+    def test_gguf_header_cache_retains_no_tokenizer_and_rechecks_stamps(self):
+        native = self.paths["native"]
+        key = b"tokenizer.ggml.tokens"
+        data = native.read_bytes()
+        native.write_bytes(data[:16] + struct.pack("<QQ", 1, len(key)) + key +
+                           struct.pack("<IIQQ", 9, 8, 1, 3) + b"abc" + data[24:])
+        stamp, cache = bench.input_stamp(native), {}
+        first = bench.gguf_header(native, stamp, cache)
+        self.assertNotIn(key.decode(), first.metadata)
+        self.assertEqual(first.tensors, bench.GGUFFile(native).tensors)
+        with patch.object(bench, "GGUFFile", side_effect=AssertionError("reparse")):
+            self.assertIs(bench.gguf_header(native, stamp, cache), first)
+        other = native.with_name("other")
+        other.write_bytes(native.read_bytes())
+        other.replace(native)
+        for observed in (stamp, bench.input_stamp(native)):
+            with self.assertRaisesRegex(ValueError, "input changed"):
+                bench.gguf_header(native, observed, cache)
+
+    def test_vram_window_fallback_rejected_despite_nominal_width(self):
+        path = self.paths["binary"]
+        path.write_text(path.read_text() + """
+if "STRATA_LOGITS_DUMP" not in os.environ:
+    print("strata generate: not enough VRAM left for a 5-token verify window: windows are 2 tokens at most from here", file=sys.stderr)
+""")
+        self.assertEqual(self.run_bench(), 1)
+        self.assertIn("verify window", self.stderr.getvalue())
+
     def test_rejects_mtp_mismatch_at_launch(self):
         args, _ = self.setup_inplace()
         path = self.paths["binary"]
@@ -335,6 +458,22 @@ class SwiftBench(SwiftFiles):
         self.assertIn("cap-aware cache route did not run", self.stderr.getvalue())
         code = path.read_text().replace("rounds of 5", "rounds of 3")
         code += "\nprint('strata generate: cap-aware cache room 9600 MiB after 32 MiB pending', file=sys.stderr)\n"
+        code += """
+slots = 4000
+print(f'strata generate: expert cache {slots} slots, 9.00 GiB of VRAM; policy is', file=sys.stderr)
+print(f'strata generate: pre-filled {slots} of {slots} slots from the profile in 0.1 s (4000 MB/s); slot 0 verified', file=sys.stderr)
+print(f'strata generate: resident RAM mode: 1.00 GiB of experts in RAM (locked), {slots} in the GPU cache; adaptive swaps exchange them with the GPU cache (no file reads)', file=sys.stderr)
+"""
+        for name, bad in (
+            ("retry", code + "print('strata generate: only 1 MiB free; shrinking the expert cache', file=sys.stderr)"),
+            ("summary", code + "print('strata generate: expert cache: 4000 slots (9.00 GiB) after 2 smaller tries - a bigger page file lets it use more of the free VRAM', file=sys.stderr)"),
+            ("drift", code.replace("slots = 4000", "slots = 4000 if 'STRATA_LOGITS_DUMP' in os.environ else 3960")),
+            ("missing", code.replace("pre-filled", "missing")),
+            ("malformed-fill", code.replace("(4000 MB/s); slot 0 verified", "UNVERIFIED")),
+        ):
+            with self.subTest(name=name):
+                path.write_text(bad)
+                self.assertEqual(self.run_bench(*args, "--session3-controls", "--out", str(path.parent / name)), 1)
         path.write_text(code)
         self.assertEqual(self.run_bench(*args, "--session3-controls", "--out", str(path.parent / "matched-good")),
                          0, self.stderr.getvalue())
@@ -391,14 +530,16 @@ if os.environ['STRATA_FUSE_DENSE_T1'] == '1':
         path = self.paths["binary"]
         original = path.read_text()
         for arm, switch, marker in (("shelf-qsa-wave", "STRATA_SHELF_QSA_WAVE", "shelf-wave"),
-                                    ("qsa-compact", "STRATA_QSA_COMPACT", "compact")):
+                                    ("qsa-compact", "STRATA_QSA_COMPACT", "compact"),
+                                    ("qsa-wave-rank", "STRATA_QSA_WAVE_RANK", "wave-rank")):
+            baseline = "compact" if arm == "qsa-wave-rank" else "prefix"
             args = ("--arm", arm, "--max-context", "40960")
             with patch.object(bench, "swap_used_kib", return_value=0):
                 for mode in ("silent", "both-prefix", "good"):
                     path.write_text(original + f"""
 assert os.environ['STRATA_QSA_PREFIX'] == '1'
 enabled = os.environ[{switch!r}] == '1'
-kind = {marker!r} if enabled and {mode!r} != 'both-prefix' else "prefix"
+kind = {marker!r} if enabled and {mode!r} != 'both-prefix' else {baseline!r}
 if enabled or {mode!r} != 'silent':
     print("qsa topk: gfx1101", kind, "register<11> selected stride=10242", file=sys.stderr)
 """)
@@ -1131,7 +1272,7 @@ print(f"strata PLE image: offset=0 tokens=4096 native=1 f16=0 low=0 expanded={3*
             if arm == "mtp-q4-ordered":
                 opts.extend(["--max-new", "8"])
             if arm in ("ple-copy", "ple-q8-transfer", "ple-q8-image", "ple-compact-plan",
-                       "ple-dense-read", "mtp-lookup-handoff", "qsa-pair-reload", "h11p-iq3-wide", "gdn-register-l2"):
+                       "ple-dense-read", "mtp-lookup-handoff", "qsa-pair-reload", "h11p-iq3-wide", "gdn-register-l2", "pf-draft-rows"):
                 self.paths["tokens"].write_text("2 " * 16386)
             if arm in bench.STREAMED_KV_ARMS:
                 self.paths["tokens"].write_text("2 " * 16386)

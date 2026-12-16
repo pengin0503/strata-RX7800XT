@@ -201,6 +201,12 @@ void fetch_blobs(const unsigned long long* src, const int32_t* n, uint8_t* dst, 
 /// (STRATA_ADAPT_FETCH: a VRAM cache slot).  A separate overload, so the SYCL copy keeps the one above.
 void fetch_blobs(const unsigned long long* src, const int32_t* n, uint8_t* dst, int64_t blob_bytes, int cap, void* stream,
                  const unsigned long long* dst2);
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+/// One staged PCIe fetch plus pointer publication to a separate, retired plan list.
+/// *n is bounded by the plan and staging capacities. False means no launch.
+bool fetch_blobs_rebased(const unsigned long long* src, const int32_t* n, uint8_t* stage, int64_t blob_bytes,
+                         const unsigned long long* dst2, unsigned long long* resolved, void* stream);
+#endif
 /// table[pairs[2k]] = pairs[2k + 1] for k < n, `pairs` in mapped host memory: a residency table's changed entries,
 /// stream-ordered before the window that reads it, without the copy engine (where the tier's swaps may queue).
 void res_patch(int32_t* table, const int32_t* pairs, int n, void* stream);

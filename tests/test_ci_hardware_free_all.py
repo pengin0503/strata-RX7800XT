@@ -198,6 +198,7 @@ class TestCiHardwareFreeAll(unittest.TestCase):
         ):
             self.assertIn(contract, branches[job])
             self.assertNotIn("needs:", branches[job])
+        self.assertIn("-fno-sanitize-recover=undefined", branches["host-sanitizers"])
         gate = branches["hardware-free-tests"]
         marker = "      - name: Require all isolated checks\n"
         self.assertIn(marker, gate)

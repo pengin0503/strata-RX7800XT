@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Separate synchronized ROCm diagnostic for a completed Swift qsa-prefix, qsa-compact or shelf-qsa-wave suite."""
+"""Separate synchronized ROCm diagnostic for a completed Swift register<11> selector suite."""
 from array import array
 from bisect import bisect_right
 from collections import Counter, defaultdict
@@ -140,17 +140,15 @@ def classify(name, side, arm="qsa-prefix"):
     # Match the kernel identifier, never argument types such as QsaAttnPools.
     match = re.search(r"(?:^|::|\s)(\w+)(?:<([^()]*)>)?\s*(?:\(|$)", name.replace("(anonymous namespace)::", ""))
     fn = match[1] if match else ""
-    wave = arm == "shelf-qsa-wave" and side == "B"
-    compact = arm == "qsa-compact" and side == "B"
-    if fn == "block_topk_compact_kernel":
-        require(compact and match[2] is None, "unexpected compact selector")
-        return "topk"
-    if fn == "block_topk_shelf_wave_kernel":
-        require(wave and match[2] is None, "unexpected Shelf wave selector")
+    special = {"block_topk_compact_kernel": "compact", "block_topk_shelf_wave_kernel": "shelf-wave",
+               "block_topk_wave_rank_kernel": "wave-rank"}
+    selector = bench.QSA_SELECTORS[arm][side == "B"]
+    if fn in special:
+        require(selector == special[fn] and match[2] is None, "unexpected special register selector")
         return "topk"
     if fn == "block_topk_reg_kernel":
-        require(not wave and not compact, "missing special register selector")
-        expected = "11,true" if arm in {"shelf-qsa-wave", "qsa-compact"} or side == "B" else "11,false"
+        require(selector in (None, "prefix"), "missing special register selector")
+        expected = "11,true" if selector else "11,false"
         require((match[2] or "").replace(" ", "") == expected, "wrong or truncated register selector")
         return "topk"
     if fn == "block_scores_multi_kernel":
@@ -266,14 +264,15 @@ def analyze(folder, pid, tag, side, rows, bins, arm="qsa-prefix"):
 
 
 def run(a):
-    require(a.arm in {"qsa-prefix", "shelf-qsa-wave", "qsa-compact"} and not a.require_plan and a.max_context == 40960,
-            "profile requires --arm qsa-prefix, qsa-compact or shelf-qsa-wave at --max-context 40960")
-    stamps, _, plan = suite.prepare(a, {})
+    require(a.arm in bench.QSA_SELECTORS and not a.require_plan and a.max_context == 40960,
+            "profile requires a register<11> QSA contrast at --max-context 40960")
+    prompt_cache = {}
+    stamps, _, plan = suite.prepare(a, {}, prompt_cache)
     # A reference is data, never executable input. Recreate the commands and
     # controlled environment locally (same binary and on-disk file identities).
     reference = json.loads(a.reference_suite.read_bytes())
     keys = ("arm", "workload", "plan", "input_sha256", "input_stamps", "binary_sha256_by_side",
-            "vram", "device_filters", "env", "repeats")
+            "vram", "device_filters", "env", "repeats", "launch_scope")
     require(reference["status"] == "measured; timing screen only" and all(
         plan[k] == reference[k] for k in keys), f"requires matching completed local {a.arm} suite")
     for c in plan["plan"]:
@@ -294,8 +293,10 @@ def run(a):
                   binary_sha256=plan["binary_sha256"], reference_suite=str(a.reference_suite))
     if a.dry_run:
         return result
-    prompt = bench.read_prompt(a.long, 248320, a.max_new, a.max_context)
+    prompt = bench.read_prompt(a.long, 248320, a.max_new, a.max_context, stamp=stamps[a.long], cache=prompt_cache)
     require(all(bench.input_stamp(f) == stamp for f, stamp in stamps.items()), "changed profile input")
+    if a.inplace_receipt:
+        bench.no_packed_override(a.pack)
     if a.vram_profile == "auto":
         require(bench.detect_vram() == plan["vram"], "changed GPU visibility or cap")
     require(not any(k.startswith("ROCPROF") for k in os.environ), "remove inherited rocprofiler settings")
@@ -310,6 +311,19 @@ def run(a):
     require(proc.returncode == 0, f"rocprofv3 failed: see {err}")
     require(all(bench.input_stamp(f) == stamp for f, stamp in stamps.items()), "changed profile input")
     diagnostic, output = err.read_text(errors="replace"), log.read_text()
+    require("not enough VRAM left for a " not in diagnostic, "insufficient VRAM for requested verify window")
+    bench.check_qsa_dispatch(diagnostic, a.arm, a.side, a.max_context)
+    if a.inplace_receipt:
+        bench.no_packed_override(a.pack)
+        require("the GGUF shards in place, no experts.bin" in diagnostic, "unconfirmed in-place pack")
+    if a.mtp_expert_layout == "q4-k":
+        require(re.search(r"^strata mtp: draft layer loaded \(native Q4_K/Q4_K\),", diagnostic, re.M),
+                "native Q4_K drafter not confirmed")
+    if a.session3_controls:
+        bench.cap_route(diagnostic)
+        placement = bench.expert_placement(diagnostic, None)
+        require(placement == reference["runtime"]["expert_placement"], "changed expert placement")
+        result["expert_placement"] = placement
     pid = int(bench.counter(diagnostic, rf"strata: Swift phases {tag} pid=(\d+) \(synchronized diagnostic only\)$"))
     require(pid > 0 and "draft head over 95324 tokens " in diagnostic
             and bench.counter(diagnostic, r"strata generate: native pack: (.*) experts \(largest blob ") == str(a.pack)
@@ -320,16 +334,21 @@ def run(a):
     gpu = suite.native_diagnostics(diagnostic, len(prompt), metrics)
     require(gpu and gpu == reference["runtime"]["engine_gpu"], "missing or changed native GPU")
     require(suite.id_digest(ids) == digest, "profile output differs from unprofiled run")
-    require(metrics["expert_prefill_file_bytes"] == 0 and bench.spec_totals(output, a.max_new)["width"] == 5,
+    require(metrics["expert_prefill_file_bytes"] == 0 and bench.spec_totals(output, a.max_new)["width"] == (
+                3 if a.session3_controls else 5),
             "missing spill or width evidence")
     rows = []
     bins = bench.decode_bins(trace, output, a.max_new, suite.BIN, metrics["decode_ms"],
                              context_left=a.max_context - len(prompt), windows=rows)
     suite.check_times({**metrics, "process_seconds": elapsed, "decode_bins": bins})
     suffix = [(t-1, accepted) for _, t, accepted, source in rows if source]
-    native = bench.counter(output, r"suffix drafts +(\d+) windows, drafts accepted (\d+) of (\d+)$")
-    require(tuple(map(int, native)) == (len(suffix), sum(a for _, a in suffix), sum(t for t, _ in suffix)),
-            "suffix counters disagree with trace")
+    if a.session3_controls:
+        require(not suffix and not re.search(r"^(suffix drafts|lookup chain) +", output, re.M),
+                "unexpected suffix or lookup in Session 3")
+    else:
+        native = bench.counter(output, r"suffix drafts +(\d+) windows, drafts accepted (\d+) of (\d+)$")
+        require(tuple(map(int, native)) == (len(suffix), sum(a for _, a in suffix), sum(t for t, _ in suffix)),
+                "suffix counters disagree with trace")
     phases = analyze(folder, pid, tag, a.side, rows, bins, a.arm)
     after = bench.swap()
     require(before[:2] == after[:2] and after[2] >= before[2] and bench.swap_used_kib() == 0, "swap activity")

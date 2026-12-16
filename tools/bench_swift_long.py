@@ -37,7 +37,8 @@ DEVICE_FILTERS = ("ROCR_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES", "CUDA_VISIBLE_D
 # minimum-prompt dispatches, or branches that require a witnessed copy hit.
 STANDALONE_ARMS = bench.STREAMED_KV_ARMS | bench.PREFILL_LAYOUT_ARMS | {
     "ple-copy", "ple-q8-transfer", "ple-q8-image", "lt-warm", "nibble-layer", "shelf-qsa-dense",
-    "qsa-pair-reload", "ple-compact-plan", "ple-flight-join", "ple-dense-read", "mtp-lookup-handoff", "h11p-iq3-wide", "gdn-register-l2",
+    "pf-draft-rows", "qsa-pair-reload", "ple-compact-plan", "ple-flight-join", "ple-dense-read",
+    "mtp-lookup-handoff", "h11p-iq3-wide", "gdn-register-l2",
 }
 ARMS = sorted(k for k, (flag, *_) in bench.ARMS.items() if flag and k not in STANDALONE_ARMS)
 
@@ -162,11 +163,11 @@ def trace_summary(runs, count, untraced):
     }
 
 
-def declared_unscaled_context(path, needed):
+def declared_unscaled_context(path, needed, stamp=None, header_cache=None):
     # Use model metadata, not the CLI's requested arena size or a name.
     # For a native-context claim, do not disable a model's built-in scaling
     # with an override or count an unvalidated extrapolated position.
-    md = bench.GGUFFile(path).metadata
+    md = bench.gguf_header(path, stamp, header_cache).metadata
     require(md.get("general.architecture") == "qwen4exp", "missing qwen4exp GGUF architecture")
     limit = md.get("qwen4exp.context_length")
     require(type(limit) is int and limit >= needed, "missing or insufficient qwen4exp.context_length")
@@ -179,7 +180,7 @@ def declared_unscaled_context(path, needed):
     return limit
 
 
-def prepare(a, cache, prompt_cache=None):
+def prepare(a, cache, prompt_cache=None, header_cache=None):
     require(a.arm in ARMS or a.arm in {"binary", bench.PLAIN_SPEC},
             "this case-specific contrast requires the standalone Swift A/B runner")
     require(40960 <= a.max_context <= MAX_NATIVE_CONTEXT, "need --max-context >= 40960 (ceiling 1048576)")
@@ -202,10 +203,11 @@ def prepare(a, cache, prompt_cache=None):
     long_new = a.long_max_new or 8192
     long_prompt = a.max_context - long_new if a.long_at_cap else LONG
     require(long_prompt >= LONG, "need at least 32768 input IDs in addition to the output budget")
-    stamps, vocab, draft, digests = bench.validate_assets(a, paths.values(), a.arm, hash_cache=cache)
+    stamps, vocab, draft, digests = bench.validate_assets(a, paths.values(), a.arm, hash_cache=cache, header_cache=header_cache)
     context = None
     if a.long_at_cap:
-        context = dict(gguf_declared_context=declared_unscaled_context(a.native, a.max_context),
+        context = dict(gguf_declared_context=declared_unscaled_context(
+                           a.native, a.max_context, stamps[a.native], header_cache),
                        max_new=long_new, prompt_tokens=long_prompt, input_plus_output=a.max_context)
     binaries = {"A": a.binary, "B": a.candidate_binary if a.arm == "binary" else a.binary}
     hashes = {side: bench.input_hash(path, stamps[path], cache) for side, path in binaries.items()}
@@ -255,12 +257,13 @@ def prepare(a, cache, prompt_cache=None):
         "input_sha256": {str(f): digests[f] for f in stamps if f in digests},
         # Allow a separately profiled QSA replay on the same host.
         # File identity is not a content digest for un-hashed PLE / MTP files.
-        **({"input_stamps": {str(f): list(s) for f, s in stamps.items()}} if a.arm in {"qsa-prefix", "shelf-qsa-wave", "qsa-compact"} else {}),
+        **({"input_stamps": {str(f): list(s) for f, s in stamps.items()}} if a.arm in bench.QSA_SELECTORS else {}),
         "native_sha256": digests[a.native],
         "arm": a.arm, "workload": a.workload, "repeats": a.repeats, "plan": plan,
         "vram": vram, "env": env,
         "device_filters": {key: os.environ.get(key) for key in DEVICE_FILTERS},
         "launch_scope": {"process": "fresh exec per sample after separate quality pair",
+                         **({"parallel_input_hash": True} if a.parallel_input_hash else {}),
                          **({"prompt_state": "fresh; no prompt or session reuse"} if modes else {}),
                          **({"long_stdout": "tmpfs; prompt IDs verified before elision"} if a.long_at_cap else {}),
                          "cpu_page_cache": "uncontrolled after input hashing and quality launches",
@@ -329,8 +332,8 @@ def run(a):
     modes = a.arm == bench.PLAIN_SPEC
     require(not a.require_plan or (not a.dry_run and (a.arm == "binary" or modes)),
             "--require-plan is for live fully hashed comparisons only")
-    cache, prompt_cache = {}, {}
-    stamps, cases, result = prepare(a, cache, prompt_cache)
+    cache, prompt_cache, header_cache = {}, {}, {}
+    stamps, cases, result = prepare(a, cache, prompt_cache, header_cache)
     if a.require_plan:
         # Never execute commands or accept thresholds from a preview. Rebuild
         # the plan locally and compare even the large asset hashes afresh.
@@ -367,12 +370,12 @@ def run(a):
             check_times(metrics)
             gpu = native_diagnostics(diagnostic, planned["prompt_tokens"], metrics)
             inner = "inner_prefill_ms" in metrics
-            if modes:
-                require(gpu and inner, "missing RX 7800 XT or inner prefill evidence")
-                placement = bench.expert_placement(diagnostic, a.expert_cache_slots)
+            if modes or a.session3_controls or a.arm == "fetch-rebase":
+                placement = metrics["expert_placement"]
                 require(runtime.setdefault("expert_placement", placement) == placement,
                         "expert cache or resident RAM placement changed")
-                metrics["expert_placement"] = placement
+            if modes:
+                require(gpu and inner, "missing RX 7800 XT or inner prefill evidence")
                 chunks = metrics["prefill_chunks"]
                 require(prefill_chunks.setdefault(key, chunks) == chunks, "prefill chunk count changed")
                 # First-token latency includes observing the final prompt
@@ -388,7 +391,7 @@ def run(a):
 
         # Private Linux tmpfs; never persist synchronized multi-MiB LOGS.
         with tempfile.TemporaryDirectory(dir="/dev/shm", prefix="swift-long-") as tmp:
-            report, ids = bench.run(case, hash_cache=cache, prompt_cache=prompt_cache,
+            report, ids = bench.run(case, hash_cache=cache, prompt_cache=prompt_cache, header_cache=header_cache,
                                     dump_dir=Path(tmp), check_run=check_run,
                                     pinned_inputs=stamps, compact_stdout=a.long_at_cap and long)
         unchanged()

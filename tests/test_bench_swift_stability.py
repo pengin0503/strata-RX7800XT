@@ -129,7 +129,7 @@ class NativeSoak(unittest.TestCase):
 import sys
 print('strata generate: GPU 0: AMD Radeon RX 7800 XT (gfx1101)')
 print('strata generate: expert cache 4000 slots, 4.00 GiB of VRAM; policy is')
-print('strata generate: pre-filled 4000 of 4000 slots from the profile in 1.0 s')
+print('strata generate: pre-filled 4000 of 4000 slots from the profile in 1.0 s (4000 MB/s); slot 0 verified')
 print('strata generate: resident RAM mode: 6.00 GiB of experts in RAM (page-locked), 4000 in the GPU cache; adaptive swaps off')
 print('strata generate: native pack: pack experts (largest blob 1.0 MB)')
 print('strata generate: PLE on, table 8 rows of ple')

@@ -109,7 +109,9 @@ class SwiftLong(fixtures.SwiftFiles):
     def test_standalone_prefill_and_forced_hit_arms_are_not_advertised(self):
         for arm in ("qsa-score-slab", "qsa-pair-reload", "kv-paged-prefill", "ple-compact-plan", "mtp-lookup-handoff"):
             self.assertNotIn(arm, suite.ARMS)
-        self.assertIn("gdn-commit-factors", suite.ARMS)
+        self.assertNotIn("pf-draft-rows", suite.ARMS)
+        for arm in ("gdn-commit-factors", "mmvf-tile2", "mmvf-index-kq", "qsa-wave-rank", "fetch-rebase"):
+            self.assertIn(arm, suite.ARMS)
 
     def setUp(self):
         super().setUp()
@@ -180,8 +182,10 @@ class SwiftLong(fixtures.SwiftFiles):
             'prompts': {'ja': str(p['ja']), 'code': str(p['code']), 'needle': str(p['long'])},
         }))
         args = ['--root', str(p['out']), 'plan', '--manifest', str(manifest), '--machine', 'synthetic']
-        with patch.object(suite.bench, 'sha', wraps=suite.bench.sha) as digest:
+        with patch.object(suite.bench, 'sha', wraps=suite.bench.sha) as digest, \
+                patch.object(suite.bench, 'GGUFFile', wraps=suite.bench.GGUFFile) as parsed:
             self.assertEqual(queue.main(args), 0, self.stderr.getvalue())
+            self.assertCountEqual([c.args[0] for c in parsed.call_args_list], [p['native'], p['ple']])
             self.assertEqual(sum(c.args[0] == p['native'] for c in digest.call_args_list), 1)
         self.assertFalse(p['out'].exists())
         p['code'].write_text('1 2 3')

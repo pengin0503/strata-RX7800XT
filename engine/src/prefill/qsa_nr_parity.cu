@@ -56,6 +56,70 @@ size_t diffs(const std::vector<float>& a, const std::vector<float>& b, size_t& f
     return n;
 }
 
+// The E-9 input handoff must preserve both FP16 images, including the pooled
+// (not per-stream) residual. Use an offset prefix and a final partial batch:
+// a relative vs absolute cell mixup or an overrun must not pass as parity.
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+int draft_rows_parity() {
+    using namespace strata::prefill;
+    cudaDeviceProp prop{};
+    if (!ck(cudaGetDeviceProperties(&prop, 0), "device properties")) return 2;
+    if (!strata::kernels::gfx_arch_is(prop.gcnArchName, "gfx1101") || prop.warpSize != 32) return 77;
+    constexpr int N = 2048, D = 8192, total = 333, start = 13;
+    constexpr float eps = 1e-6f;
+    std::mt19937 rng(3517);
+    std::vector<float> e(total * N), h(total * D), we(N), wh(D);
+    fill(e, rng, 1.25f); fill(h, rng, 0.625f); fill(we, rng, 2.f); fill(wh, rng, 0.75f);
+    std::fill_n(e.begin() + start * N, N, -0.0f);
+    std::fill_n(h.begin() + (start + 1) * D, D, 0.0f);
+    for (int j = 0; j < D; ++j) h[(start + 2) * D + j] *= (j < N ? 1e-5f : 1e3f);
+    we[42] = 1e6f; wh[D - 33] = -1e6f;   // FP16 saturation
+    auto up = [](const std::vector<float>& v) {
+        auto* p = dalloc<float>(v.size());
+        if (!ck(cudaMemcpy(p, v.data(), v.size() * 4, cudaMemcpyHostToDevice), "upload")) std::exit(2);
+        return p;
+    };
+    auto *de = up(e), *dh = up(h), *dwe = up(we), *dwh = up(wh);
+    auto* tmp = dalloc<float>(total * D);
+    auto *ref = dalloc<uint16_t>(total * (N + D)), *got = dalloc<uint16_t>(total * (N + D));
+    for (int rows : {1, 63, 64, 65, 127, 257, 319}) {
+        const size_t bytes = total * (N + D) * 2;
+        if (!ck(cudaMemset(ref, 0xa5, bytes), "reference guards") ||
+            !ck(cudaMemset(got, 0xa5, bytes), "candidate guards")) return 2;
+        for (int b = start; b < start + rows; b += 128) {
+            const int n = std::min(128, start + rows - b);
+            for (int cols : {N, D}) {
+                const auto* in = cols == N ? de : dh;
+                if (!ck(cudaMemcpy(tmp, in + b * cols, n * cols * 4, cudaMemcpyDeviceToDevice), "stage")) return 2;
+                rms_rows(tmp, cols == N ? dwe : dwh, n, cols, cols, eps, nullptr);
+                to_f16(tmp, ref + (cols == N ? 0 : total * N) + b * cols, n * cols, nullptr);
+            }
+            draft_rows_f16(de + b * N, dh + b * D, dwe, dwh, got + b * N,
+                           got + total * N + b * D, n, eps, nullptr);
+        }
+        if (!ck(cudaDeviceSynchronize(), "draft rows")) return 2;
+        std::vector<uint16_t> a(bytes / 2), b(bytes / 2);
+        if (!ck(cudaMemcpy(a.data(), ref, bytes, cudaMemcpyDeviceToHost), "reference") ||
+            !ck(cudaMemcpy(b.data(), got, bytes, cudaMemcpyDeviceToHost), "candidate")) return 2;
+        if (a != b) {
+            std::fprintf(stderr, "FAIL: draft rows %d first difference %td\n", rows,
+                         std::mismatch(a.begin(), a.end(), b.begin()).first - a.begin());
+            return 1;
+        }
+    }
+    for (auto* p : {de, dh}) {
+        const auto& v = p == de ? e : h;
+        std::vector<float> snapshot(v.size());
+        if (!ck(cudaMemcpy(snapshot.data(), p, v.size() * 4, cudaMemcpyDeviceToHost), "source")) return 2;
+        if (std::memcmp(v.data(), snapshot.data(), v.size() * 4) != 0) return 1;
+    }
+    for (auto* p : {de, dh, dwe, dwh, tmp}) (void) cudaFree(p);
+    (void) cudaFree(ref); (void) cudaFree(got);
+    std::puts("PASS: E-9 paired FP16 rows, source and guards");
+    return 0;
+}
+#endif
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -65,6 +129,9 @@ int main(int argc, char** argv) {
         std::printf("SKIP: no GPU\n");
         return 77;
     }
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+    if (argc > 1 && std::string(argv[1]) == "--draft-rows") return draft_rows_parity();
+#endif
     const bool bench = argc > 1 && std::string(argv[1]) == "--bench";
     const bool pair = argc > 1 && std::string(argv[1]) == "--pair-reload";
     if (pair) {

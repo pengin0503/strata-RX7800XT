@@ -19,8 +19,8 @@
         const int32_t* p_dst = p_start + capx + 1;
         const int32_t* p_tok = p_dst + capx;
         const int64_t ptr_off = ((4 + (capx + 1) + 2 * capx) + 1) & ~1ll;
-        const unsigned long long* p_ptr = (const unsigned long long*) (pl + ptr_off);
-        const unsigned long long* p_ptr2 = p_ptr + capx;
+        auto* p_ptr = reinterpret_cast<unsigned long long*>(pl + ptr_off);
+        auto* p_ptr2 = p_ptr + capx;
         const int32_t* p_start2 = pl + ptr_off + 4 * capx;
         float* hit_out = hit_out_ + (size_t) tb * K * N;
         float* parts_out = parts_ + (size_t) tb * K * N;
@@ -154,8 +154,21 @@
                 const int64_t per = G == 2 ? kStagingBlobs / 2 : kStagingBlobs;
                 uint8_t* stage = staging_ + (size_t) (grp * per) * lay.max_blob;
                 const unsigned long long* p_dst2 = (const unsigned long long*) (pl + dst2_off_);   // STRATA_ADAPT_FETCH
-                fetch_blobs(p_ptr2, p_counts + 2, stage, (int64_t) lay.blob_bytes(l), (int) per, cs, p_dst2);
-                rebase_ptrs((unsigned long long*) p_ptr2, p_counts + 2, stage, (int64_t) lay.blob_bytes(l), cs, p_dst2);
+                // The resident grouped work has consumed p_ptr on cs. Reuse its capx
+                // entries as a disjoint destination; p_ptr2 must remain immutable until
+                // every CTA has fetched its stripe. The next host plan overwrites both.
+                const auto bytes = static_cast<int64_t>(lay.blob_bytes(l));
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+                if (fetch_rebase_ && !device_plan_ && !no_pcie_share_ && !batch_rec_ && G == 1 &&
+                    lb_ == 0 && le_ == g.n_layers && !next_ && !remote_opt_ && !always_publish_ &&
+                    fetch_blobs_rebased(p_ptr2, p_counts + 2, stage, bytes, p_dst2, p_ptr, cs)) {
+                    p_ptr2 = p_ptr;
+                } else
+#endif
+                {
+                    fetch_blobs(p_ptr2, p_counts + 2, stage, bytes, (int) per, cs, p_dst2);
+                    rebase_ptrs(p_ptr2, p_counts + 2, stage, bytes, cs, p_dst2);
+                }
             }
             stamp(l, 21, grp);
             // the PCIe share is pcie_frac of the misses: a few groups when the cache is cold, usually none (always none at

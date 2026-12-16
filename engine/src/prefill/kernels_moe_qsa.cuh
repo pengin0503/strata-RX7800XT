@@ -215,6 +215,30 @@ __global__ void __launch_bounds__(256, 4) rms_rows_kernel(float* __restrict__ x,
     qsa_lds_barrier();
     for (int64_t c = threadIdx.x; c < cols; c += blockDim.x) r[c] = s * r[c] * w[c];
 }
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+// E-9 needs neither normalized FP32 image on the FP16 projection path. One
+// CTA per (row, branch), with exactly rms_rows_kernel's 256-thread stride,
+// accumulation order and block reduction, then to_f16_kernel's conversion.
+// Pass widths at runtime as in rms_rows (no constant reciprocal folding).
+__global__ void __launch_bounds__(256, 4) draft_rows_f16_kernel(
+        const float* __restrict__ emb, const float* __restrict__ residual,
+        const float* __restrict__ we, const float* __restrict__ wh,
+        uint16_t* __restrict__ en16, uint16_t* __restrict__ hn16,
+        int64_t ne, int64_t nh, float eps) {
+    __shared__ __align__(16) float sh[32];
+    const bool hidden = blockIdx.y != 0;
+    const int64_t cols = hidden ? nh : ne;
+    const int64_t off = (int64_t) blockIdx.x * cols;
+    const float* r = (hidden ? residual : emb) + off;
+    const float* w = hidden ? wh : we;
+    uint16_t* dst = (hidden ? hn16 : en16) + off;
+    float ss = 0.0f;
+    for (int64_t c = threadIdx.x; c < cols; c += blockDim.x) ss += r[c] * r[c];
+    const float s = rsqrtf(block_sum(ss, sh) / (float) cols + eps);
+    qsa_lds_barrier();
+    for (int64_t c = threadIdx.x; c < cols; c += blockDim.x) dst[c] = hf_sat(s * r[c] * w[c]);
+}
+#endif
 // TAB (#280, STRATA_ROPE_TABLE=1): the angles from the session's float64 table.  The host launches <false> whenever
 // no table applies - the default - so the default kernel is 0.1.31's code exactly (the table read is not in it;
 // with it merely skipped at run time, the compiled default path changed its results).

@@ -119,6 +119,33 @@ bool run_case(int64_t ctx, int64_t nq, int reps, int64_t capacity, bool counted,
         std::printf("QSA window incl. padding: adjacent %lld/%lld, special %lld/%lld\n",
                     (long long) adjacent, (long long) nq, (long long) special, (long long) nq);
     }
+    if (swift_window && capacity == 40960 && ctx >= 32768) {
+        // Width 2051 leaves eleven cells below the 510 high blocks.
+        // 1.x and 0.75 have the same first order byte (0xbf), but
+        // different second bytes. Force the 32-key boundary after either
+        // digit or overflow it by one. Put a short tail on either side
+        // of the cut and inside ties. No timing of these adversarial rows.
+        std::vector<float> fence(scores.size());
+        for (int mode : {0, 1, 2}) {
+            for (int tail : {0, 1, 3}) {
+                for (int64_t i = 0; i < nq; ++i) {
+                    const auto* st = steps.data() + i * k::kStepCount;
+                    auto* row = fence.data() + i * max_blocks;
+                    std::fill_n(row, max_blocks, mode == 0 ? -10.f : .75f);
+                    std::fill_n(row, 510, 16.f);
+                    const int partial = (st[k::kStepNKv] & 3) != 0;
+                    const int full = 32 + (mode == 2) - partial;
+                    for (int j = 0; j < full; ++j)
+                        row[510 + 229 * j] = 1.f + (j == 0 ? 2 : j % 2) * 0x1p-23f;
+                    if (partial) row[st[k::kStepNBid]] = 1.f + tail * 0x1p-23f;
+                }
+                if (same(fence) != nq) {
+                    std::fprintf(stderr, "QSA weighted boundary mismatch mode=%d tail=%d\n", mode, tail);
+                    hostile_ok = false;
+                }
+            }
+        }
+    }
     const int64_t same_tied = same(tied), same_equal = same(equal), same_cont = same(scores);   // d_scores: continuous
     cudaEvent_t e0, e1;
     ck(cudaEventCreate(&e0), "event");
@@ -181,8 +208,9 @@ bool check_score_free_dense() {
 int main(int argc, char** argv) {
 #if defined(STRATA_USE_HIP) && defined(__linux__)
     const bool compact = argc == 2 && std::strcmp(argv[1], "--compact") == 0;
+    const bool rank = argc == 2 && std::strcmp(argv[1], "--wave-rank") == 0;
     const bool wide = argc == 2 && std::strcmp(argv[1], "--wide-mask-replay") == 0;
-    if (compact || wide) {
+    if (compact || rank || wide) {
         cudaDeviceProp p{};
         int count = 0, device = 0;
         const auto status = cudaGetDeviceCount(&count);
@@ -195,8 +223,8 @@ int main(int argc, char** argv) {
         if (s.idx_block != 4 || s.idx_top_k != 2048 || k::qsa_selection_width(k::kTopkMaxCells, s) != 2051) return 77;
         if (unsetenv("STRATA_TOPK_OLD")) return 1;
     }
-    if (compact) {
-        if (unsetenv("STRATA_SHELF_QSA_WAVE") ||
+    if (compact || rank) {
+        if (unsetenv("STRATA_SHELF_QSA_WAVE") || setenv("STRATA_QSA_WAVE_RANK", rank ? "1" : "0", 1) ||
             setenv("STRATA_QSA_PREFIX", "1", 1) || setenv("STRATA_QSA_COMPACT", "1", 1)) return 1;
         for (const int n : {2054, 32771, 40960})
             if (!run_case(n, 8, 3, 40960, false)) return 1;

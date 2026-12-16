@@ -102,11 +102,13 @@ __device__ __forceinline__ int block_excl_scan(int v, int* s_warp, int& total) {
     return r;
 }
 
-template <int PER, bool Early, bool Wave, bool Compact = false>
+template <int PER, bool Early, bool Wave, bool Compact = false, bool WaveRank = false>
 __device__ __forceinline__ void block_topk_reg_body(const float* __restrict__ scores,
                                                     const int32_t* __restrict__ steps, int64_t max_blocks,
                                                     int64_t cap, int32_t* __restrict__ ids) {
-    __shared__ __align__(16) int hist[TK_T / 32][256];
+    constexpr int bins = WaveRank ? 128 : 256;
+    using Bin = std::conditional_t<WaveRank, uint32_t, int>;
+    __shared__ __align__(16) Bin hist[TK_T / 32][bins];
     __shared__ __align__(16) int s_warp[33];
     __shared__ int s_digit, s_above;
     const int64_t qi = blockIdx.x;
@@ -139,7 +141,7 @@ __device__ __forceinline__ void block_topk_reg_body(const float* __restrict__ sc
         // Both reads are from initialized registers, even in a wholly idle wave.
         static_assert(Early && PER == 11 && 32 * PER < 1024);
         const unsigned base = qsa_readlane((int) QsaWave::base(key[0], key[1]), 0);
-        for (int i = lane; i < 256; i += 32) hist[warp][i] = 0;
+        for (int i = lane; i < bins; i += 32) hist[warp][i] = 0;
         qsa_wave_barrier();
         int packed = 0;
 #pragma unroll
@@ -160,13 +162,14 @@ __device__ __forceinline__ void block_topk_reg_body(const float* __restrict__ sc
         }
     }
     static_assert(!Compact || (Early && PER == 11 && !Wave));
+    static_assert(!WaveRank || Compact);
     bool shared_digit = false;
     for (int shift = 24; shift >= 0; shift -= 8) {
         if (!Wave || shift != 24) {
             // A compact digit inherits a clean row from the previous fold.
             // Never wave-clear it here: other waves may already be adding.
             if (!shared_digit) {
-                for (int i = lane; i < 256; i += 32) hist[warp][i] = 0;
+                for (int i = lane; i < bins; i += 32) hist[warp][i] = 0;
                 qsa_wave_barrier();
             }
             const uint32_t hi_mask = shift == 24 ? 0u : (0xffffffffu << (shift + 8));
@@ -176,17 +179,30 @@ __device__ __forceinline__ void block_topk_reg_body(const float* __restrict__ sc
                 if (b >= b1) break;
                 const int w = weight(b);
                 if (w == 0) continue;
-                if ((key[j] & hi_mask) == (rank.low & hi_mask)) atomicAdd(&hist[shared_digit ? 0 : warp][(key[j] >> shift) & 255], w);
+                if ((key[j] & hi_mask) == (rank.low & hi_mask)) {
+                    const unsigned digit = (key[j] >> shift) & 255;
+                    auto* dest = hist[shared_digit ? 0 : warp];
+                    if constexpr (WaveRank) atomicAdd(dest + (digit >> 1), QsaWaveRank::addend(digit, w));
+                    else atomicAdd(dest + digit, w);
+                }
             }
         }
         STRATA_HIP_LDS_BARRIER();
-        // FoldRelay: threads 0-255 fold the 32 per-warp histograms in descending bin order directly into `v`
-        // and immediately run the Wave32 DPP inclusive scan, eliminating the intermediate hist[0] write + barrier.
-        int v = 0, x = 0;
-        if (t < 256) {
-            const int bin = 255 - t;
-            if (shared_digit) v = hist[0][bin];
-            else for (int w2 = 0; w2 < TK_T / 32; ++w2) v += hist[w2][bin];
+        // Fold in descending order, two adjacent digits per word in
+        // wave-rank mode. The inclusive scan only needs their combined mass.
+        int v = 0, x = 0, odd = 0;
+        if (t < bins) {
+            const int bin = bins - 1 - t;
+            Bin sum = 0;
+            if (shared_digit) sum = hist[0][bin];
+            else if constexpr (WaveRank) {
+#pragma unroll 8
+                for (int w2 = 0; w2 < TK_T / 32; ++w2) sum += hist[w2][bin];
+            } else for (int w2 = 0; w2 < TK_T / 32; ++w2) sum += hist[w2][bin];
+            if constexpr (WaveRank) {
+                odd = int(sum >> 16);
+                v = odd + int(sum & 65535u);
+            } else v = sum;
             // This thread alone reads this bin after all updates have
             // arrived. Publish the reset through the existing CTA barriers.
             if constexpr (Compact) if (shift) hist[0][bin] = 0;
@@ -194,14 +210,23 @@ __device__ __forceinline__ void block_topk_reg_body(const float* __restrict__ sc
             if (lane == 31) s_warp[warp] = x;
         }
         STRATA_HIP_LDS_BARRIER();
-        if (t < 256) {
+        if (t < bins) {
             int inc = x;
             for (int w2 = 0; w2 < warp; ++w2) inc += s_warp[w2];
             const int before = above + inc - v;
-            if (before < width && (above + inc >= width || t == 255)) {
-                if constexpr (Compact) s_digit = QsaPrefix::encode_compact(255 - t, v, (int) width - before);
-                else s_digit = Early ? QsaPrefix::encode(255 - t, v, (int) width - before) : 255 - t;
-                s_above = before;
+            if (before < width && (above + inc >= width || t == bins - 1)) {
+                if constexpr (WaveRank) {
+                    const auto cut = QsaWaveRank::cut(bins - 1 - t, odd, v - odd, before, width);
+                    const bool probe = QsaWaveRank::eligible(shift, cut.cells);
+                    s_digit = QsaPrefix::encode_compact(cut.digit, cut.cells, width - cut.above)
+                              | (probe ? QsaWaveRank::flag : 0);
+                    s_above = cut.above;
+                    if (probe) s_warp[32] = 0;  // free until the final emit scan
+                } else {
+                    if constexpr (Compact) s_digit = QsaPrefix::encode_compact(255 - t, v, (int) width - before);
+                    else s_digit = Early ? QsaPrefix::encode(255 - t, v, (int) width - before) : 255 - t;
+                    s_above = before;
+                }
             } else if (t == 0 && above >= width) {
                 s_digit = 255;
                 s_above = above;
@@ -214,6 +239,43 @@ __device__ __forceinline__ void block_topk_reg_body(const float* __restrict__ sc
         else rank.low |= (uint32_t) s_digit << shift;
         above = s_above;
         if (done) break;  // same winning word for the entire CTA
+        if constexpr (WaveRank) {
+            if (s_digit & QsaWaveRank::flag) {
+                // The fold consumed every histogram row before the barrier
+                // above. Repurpose the first 32 words, one per matching key.
+                // Order is immaterial: retain only the weighted threshold.
+                using W = QsaWaveRank;
+#pragma unroll
+                for (int j = 0; j < PER; ++j) {
+                    const int b = b0 + j;
+                    if (b < b1 && weight(b) && W::matches(key[j], rank.low, shift)) {
+                        const int slot = atomicAdd(&s_warp[32], 1);
+                        hist[0][slot] = W::pack(key[j], weight(b));
+                    }
+                }
+                STRATA_HIP_LDS_BARRIER();
+                // One pivot per wave, comparing against every candidate.
+                // The sole partial block may be above, tied or below the cut.
+                const int count = s_warp[32];
+                if (warp < count) {
+                    const uint32_t pivot = W::suffix(hist[0][warp]);
+                    const uint32_t item = lane < count ? hist[0][lane] : 0u;
+                    const unsigned gt = qsa_ballot(lane < count && W::suffix(item) > pivot);
+                    const unsigned eq = qsa_ballot(lane < count && W::suffix(item) == pivot);
+                    const unsigned tail = qsa_ballot(W::partial(item));
+                    const int before = above + W::cells(__popc(gt), gt & tail, n_kv & 3);
+                    const int ties = W::cells(__popc(eq), eq & tail, n_kv & 3);
+                    if (lane == 0 && W::wins(eq, warp, before, ties, width)) {
+                        s_digit = (int) pivot;
+                        s_above = before;
+                    }
+                }
+                STRATA_HIP_LDS_BARRIER();
+                rank.low |= uint32_t(s_digit);
+                above = s_above;
+                break;
+            }
+        }
         // Next iteration clears its own warp-local hist[warp][*] (already read before the barrier above) and
         // does not overwrite s_digit/s_above until after two CTA barriers, so no trailing barrier is needed.
     }
@@ -288,6 +350,12 @@ __global__ void __launch_bounds__(TK_T, 1) block_topk_compact_kernel(const float
                                                                     const int32_t* __restrict__ steps, int64_t max_blocks,
                                                                     int64_t cap, int32_t* __restrict__ ids) {
     block_topk_reg_body<11, true, false, true>(scores, steps, max_blocks, cap, ids);
+}
+
+__global__ void __launch_bounds__(TK_T, 1) block_topk_wave_rank_kernel(const float* __restrict__ scores,
+                                                                      const int32_t* __restrict__ steps, int64_t max_blocks,
+                                                                      int64_t cap, int32_t* __restrict__ ids) {
+    block_topk_reg_body<11, true, false, true, true>(scores, steps, max_blocks, cap, ids);
 }
 #endif
 

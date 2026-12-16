@@ -2,6 +2,7 @@
 #include "strata/core/verify_mapped.hpp"
 #include "strata/core/mtp_row_flow.hpp"
 #include "strata/kernels/mapped_copy_grid.hpp"
+#include "strata/kernels/fetch_tiles.hpp"
 
 #include "strata/kernels/qsa.hpp"
 #include "strata/kernels/native_rope.hpp"
@@ -48,7 +49,59 @@ void copy_from_mapped_multi(const MappedCopy* copies, int n, void* stream) {
 }
 }
 
+// Deliberately run block zero first. Publishing the rebased pointers into
+// the source list would let later blocks read the stale/partial destination.
+static void test_fetch_rebase() {
+    namespace tiles = strata::kernels::fetch_tiles;
+    struct alignas(16) Vec { uint64_t lo, hi; };
+    CHECK(!tiles::blocks(0) && !tiles::blocks(-8192) && !tiles::blocks(8192 + 16));
+    CHECK(!tiles::blocks(1LL << 35));
+    CHECK(tiles::blocks(1204224) == 147);
+    constexpr int cap = 16;
+    for (const int bytes : {8192, 1204224, 240 * 8192, 241 * 8192}) {
+        const int count = bytes == 8192 ? cap : 3;
+        const int per = bytes / 16;
+        const int blocks = tiles::blocks(bytes);
+        CHECK(blocks > 0 && blocks <= 240);
+        std::vector<Vec> host(count * per), stage(count * per + 2), slot(stage.size()), ref(stage.size()), cache(stage.size());
+        std::vector<uint8_t> reads(host.size());
+        unsigned long long src[cap], alternate[cap], out[cap], want[cap];
+        for (int i = 0; i < count * per; ++i) host[i] = {uint64_t(i), ~uint64_t(i)};
+        for (int n : {0, 1, 3, 16, 8, 0}) {
+            if (n > count) continue;
+            std::memset(stage.data(), 0xa5, stage.size() * sizeof(Vec));
+            std::memset(slot.data(), 0xcc, slot.size() * sizeof(Vec));
+            ref = stage;
+            cache = slot;
+            std::fill(reads.begin(), reads.end(), 0);
+            const bool adapt = n != 8;
+            for (int k = 0; k < cap; ++k) {
+                src[k] = k < n ? (uintptr_t) (host.data() + (n - 1 - k) * per) : 0;
+                alternate[k] = k < n && adapt && k % 3 == 1 ? (uintptr_t) (slot.data() + 1 + (count - 1 - k) * per) : 0;
+                out[k] = want[k] = 0xdeadbeef;
+                if (k >= n) continue;
+                want[k] = alternate[k] ? alternate[k] : (uintptr_t) (stage.data() + 1 + k * per);
+                Vec* expected = alternate[k] ? cache.data() + 1 + (count - 1 - k) * per : ref.data() + 1 + k * per;
+                std::memcpy(expected, (const void*) src[k], bytes);
+            }
+            for (int b = 0; b < blocks; ++b)
+                for (int lane = 0; lane < tiles::threads; ++lane)
+                    tiles::copy_lane(src, n, stage.data() + 1, per, adapt ? alternate : nullptr, out,
+                                     b, blocks, lane, [&](const Vec* p) {
+                                         CHECK(p >= host.data() && p < host.data() + host.size());
+                                         CHECK(!reads[p - host.data()]++);
+                                         return *p;
+                                     });
+            CHECK(std::memcmp(out, want, sizeof(out)) == 0);
+            CHECK(std::memcmp(stage.data(), ref.data(), stage.size() * sizeof(Vec)) == 0);
+            CHECK(std::memcmp(slot.data(), cache.data(), slot.size() * sizeof(Vec)) == 0);
+            CHECK(std::count(reads.begin(), reads.end(), 1) == n * per);
+        }
+    }
+}
+
 int main() {
+    test_fetch_rebase();
     using namespace strata::core;
     // A direct MTP round borrows the verifier rows and only uploads the
     // catch-up tokens, steps and positions. Poison unused staging and all
@@ -251,5 +304,5 @@ int main() {
     c[0] = {da, sa, INT64_MAX};
     CHECK(mapped_copy_grid(c, 1, 256).blocks == 32);
     CHECK(mapped_copy_grid(c, 0, 256).blocks == 0 && mapped_copy_grid(c, 9, 256).blocks == 0);
-    std::cout << "257 QSA layouts, 4096 grids, 3000 commit/snapshot layouts, 864 input shapes + 2000 packed grids OK\n";
+    std::cout << "18 staged expert plans, 257 QSA layouts, 4096 grids, 3000 commit/snapshot layouts, 864 input shapes + 2000 packed grids OK\n";
 }

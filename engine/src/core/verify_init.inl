@@ -600,6 +600,14 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     // are only allocated/uploaded when a layer in [lb_, le_) actually uses Hadamard folding.
     const auto& exp_lay = strata::kernels::cpu::expert_layout();
     const bool native_exp = exp_lay.native;
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+    // One capture marker must not certify a mixture of stock and tiled layers.
+    const char* fetch_flag = std::getenv("STRATA_FETCH_REBASE");
+    fetch_rebase_ = fetch_flag && std::strcmp(fetch_flag, "1") == 0 && is_gfx1101() &&
+                    native_exp && le_ <= static_cast<int64_t>(exp_lay.bytes.size());
+    for (int64_t l = lb_; fetch_rebase_ && l < le_; ++l)
+        fetch_rebase_ = strata::kernels::fetch_tiles::blocks(exp_lay.blob_bytes(l)) > 0;
+#endif
     bool had_gu_any = false;
     bool had_d_any = false;
     if (native_exp) {

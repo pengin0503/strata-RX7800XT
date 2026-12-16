@@ -1025,6 +1025,16 @@ void rms_rows(float* x, const float* w, int64_t rows, int64_t cols, int64_t ld, 
     check("rms_rows");
 }
 
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+void draft_rows_f16(const float* emb, const float* residual, const float* we, const float* wh,
+                    uint16_t* en16, uint16_t* hn16, int64_t rows, float eps, void* stream) {
+    if (rows <= 0) return;
+    draft_rows_f16_kernel<<<dim3((unsigned) rows, 2), 256, 0, (GpuStream) stream>>>(
+        emb, residual, we, wh, en16, hn16, 2048, 8192, eps);
+    check("draft_rows_f16");
+}
+#endif
+
 void rope(float* x, int64_t T, int64_t heads, int64_t dim, int64_t ld, int64_t pos0,
           const strata::kernels::RopeScaling& scaling, void* stream) {
     if (T <= 0 || heads <= 0) return;

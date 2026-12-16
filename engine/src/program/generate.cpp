@@ -4928,6 +4928,13 @@ int main(int argc, char** argv) {
         }
     }
     const bool native_pack = strata::kernels::cpu::expert_layout().native;
+    const int64_t n_batched = strata::program::prefill_plan::conditioning_rows(
+        (int64_t) o.tokens.size(), o.prefill_until, native_pack);
+    if (!o.serve && n_batched < 0) {
+        std::fprintf(stderr, "strata generate: %s\n", o.tokens.empty() ? "the prompt is empty" :
+                     "--prefill-until cannot skip conditioning tokens in a native pack; omit it or use at least prompt length - 1");
+        return 2;
+    }
     // STRATA_MMQ_DIRECT: the room each sized expert slot keeps after its blob (0 unless it is on: the slot costs and
     // the arena are then today's, byte for byte)
     const int64_t slot_guard = native_pack ? (int64_t) strata::prefill::Prefill::slot_guard_bytes() : 0;
@@ -23865,7 +23872,6 @@ int main(int argc, char** argv) {
     ScopedFile final_r(o.dump_final_r.empty() ? nullptr : std::fopen(o.dump_final_r.c_str(), "wb"));
     std::vector<float> final_r_host(final_r ? (size_t) (g.hc * g.n_embd) : 0);
     std::vector<std::pair<int32_t, int32_t>> lent;     // (residency index, slot) lent to the prompt path
-    const int64_t n_batched = (o.prefill_until > 0 && o.prefill_until < n_prompt - 1) ? o.prefill_until : n_prompt - 1;
     if (o.prefill_chunk > 0 && n_prompt > 1) {
         void* borrow = nullptr;
         uint64_t borrow_bytes = 0;

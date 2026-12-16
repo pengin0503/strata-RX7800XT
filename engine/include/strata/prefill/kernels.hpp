@@ -102,7 +102,8 @@ void gdn_recurrence_variant(int variant, float* state, const float* h, const flo
 /// A non-null gram reports the actual H16/FP16 prep route, not a requested switch.
 bool gdn_conv_recurrence_fused(float* history, const float* qkv, const float* conv_w, float* hbuf, float* state, const float* gate,
                                const float* beta, const float* z, const float* gamma, float eps, float l2eps, float* y,
-                               uint16_t* y16, int64_t T, void* stream, int64_t ld16 = 0, GdnGramRoute* gram = nullptr);
+                               uint16_t* y16, int64_t T, void* stream, int64_t ld16 = 0, GdnGramRoute* gram = nullptr,
+                               GdnOnceRoute* decay = nullptr);
 /// KVA (CUDA/HIP only): the same recurrence kernels as gdn_recurrence, bit for bit, without the output
 /// normalization: state, h, gate, beta and the scratch `y` only.  The output projection and the gated residual
 /// write have no consumer when only the state advances, and their input (z, the gate projection) is not needed

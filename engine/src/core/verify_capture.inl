@@ -54,8 +54,8 @@ bool Verifier::capture(int T, std::string& err) {
     prio_tails_.clear();
 #endif
     std::string rerr;
-    bool bitplane = false, hc_folded = false;
-    const bool ok = record_window(T, cs_, bitplane, rerr, &hc_folded);
+    bool bitplane = false, hc_folded = false, hc_input = false;
+    const bool ok = record_window(T, cs_, bitplane, rerr, &hc_folded, &hc_input);
     cudaGraph_t graph = nullptr;
     const cudaError_t ce = cudaStreamEndCapture(cs_, &graph);
     if (!ok) {
@@ -193,7 +193,7 @@ bool Verifier::capture(int T, std::string& err) {
     const bool made = instantiate_evicting(exec_t, graph, {}, "verify: instantiate: ", err, T, iflags);
     cudaGraphDestroy(graph);
     if (!made) return false;
-    replay_heads_.remember(exec_t, bitplane, hc_folded);
+    replay_heads_.remember(exec_t, bitplane, hc_folded, hc_input);
     const cudaError_t ue = cudaGraphUpload(exec_t, cs_);
     const cudaError_t us = cudaStreamSynchronize(cs_);
     std::fprintf(stderr, "strata verify: captured the %d-token window (upload %s, sync %s) in %.1f ms\n", T,

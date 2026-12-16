@@ -367,16 +367,22 @@ bool run_gdn_mixer(ImplT& m, const core::ModelGeometry& g, const core::LayerView
     gdn_gates(m.ab, (const float*) wdt->data, (const float*) wsa->data, m.gate, m.beta, T, cs);
     bool fused_gdn = false;
 #if defined(STRATA_USE_HIP)
-    GdnGramRoute gram = GdnGramRoute::other;
+    GdnOnceRoute gram = GdnOnceRoute::other, decay = GdnOnceRoute::other;
     if (!kva_state_only)
         fused_gdn = gdn_conv_recurrence_fused(conv, m.qkv, (const float*) wc->data, m.hbuf, state, m.gate, m.beta, m.z,
-                                              (const float*) wnm->data, EPS, EPS, m.y, m.y_h, T, cs, ld_y, &gram);
-    if (fused_gdn && gram != GdnGramRoute::other) {
+                                              (const float*) wnm->data, EPS, EPS, m.y, m.y_h, T, cs, ld_y, &gram, &decay);
+    if (fused_gdn && (gram != GdnOnceRoute::other || decay != GdnOnceRoute::other)) {
         const char* probe = std::getenv("STRATA_PF_KV_AB_PROBE");
-        if (probe && std::strcmp(probe, "1") == 0)
-            std::fprintf(stderr, "strata prefill: gfx1101 GDN Gram once mode=%d layer=%lld pos=%lld rows=%lld "
-                                 "HK=16 HV=32 H16=1 BF16=0\n",
-                         (int) gram, (long long) layer, (long long) pos, (long long) T);
+        if (probe && std::strcmp(probe, "1") == 0) {
+            auto receipt = [&](const char* stage, GdnOnceRoute mode) {
+                if (mode != GdnOnceRoute::other)
+                    std::fprintf(stderr, "strata prefill: gfx1101 GDN %s once mode=%d layer=%lld pos=%lld rows=%lld "
+                                         "HK=16 HV=32 H16=1 BF16=0\n",
+                                 stage, (int) mode, (long long) layer, (long long) pos, (long long) T);
+            };
+            receipt("Gram", gram);
+            receipt("decay", decay);
+        }
     }
 #else
     (void) layer; (void) pos;

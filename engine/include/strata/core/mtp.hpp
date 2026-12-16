@@ -146,6 +146,10 @@ public:
     bool enable_fixed_t3(const std::vector<int64_t>& prompt);
     void observe_fixed_t3(int accepted);
     void report_fixed_t3() const;
+    // Single one-shot greedy caller, after all policy dependencies have
+    // been resolved and before any graph that produces a draft exists.
+    int stage_unused_probability_mode(int requested);
+    void report_unused_probability() const;
 
     /// One round: catch-up over T cells from `p` (rows = the window's final residuals, `tokens` = the window's
     /// argmaxes: row t pairs R_{p+t} with the token at p+t+1), then the draft chain from row `a` (the last
@@ -405,6 +409,11 @@ private:
     int32_t* dvocab_ = nullptr;
     int64_t n_dvocab_ = 0;
     strata::spec::FixedT3 fixed_t3_ = strata::spec::FixedT3::off;
+    int unused_probability_mode_ = -1;
+    int64_t unused_probability_steps_ = 0;
+    bool draft_ids_only() const {
+        return fixed_t3_ == strata::spec::FixedT3::ids || unused_probability_mode_ == 1;
+    }
     strata::spec::MtpTailRelay tail_relay_;
     std::vector<bool> relay_vocab_;
     int64_t fixed_steps_ = 0, relay_probes_ = 0, relay_hits_ = 0, relay_accepted_ = 0;

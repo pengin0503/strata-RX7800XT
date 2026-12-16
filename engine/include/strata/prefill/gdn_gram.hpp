@@ -1,18 +1,24 @@
-// Native (interleaved-head) GDN prompt prep, not the grouped q4lite mixer.
+// Native (interleaved-head) GDN prompt prep and scan, not the grouped q4lite mixer.
 #pragma once
 #include <cstdint>
 
 namespace strata::prefill {
 
-enum class GdnGramRoute : int { other = -1, control = 0, once = 1 };
+enum class GdnOnceRoute : int { other = -1, control = 0, once = 1 };
+using GdnGramRoute = GdnOnceRoute;
 
 // Called only from the H16/FP16 specialization. An explicit 0 requests a
 // control receipt, distinct from an unset flag or an ineligible fallback.
-inline GdnGramRoute gdn_gram_route(const char* opt, bool gfx1101_wave32, bool swizzle, bool split,
+inline GdnOnceRoute gdn_once_route(const char* opt, bool gfx1101_wave32, bool swizzle, bool split,
                                    int64_t rows, int hk, int hv) {
     if (!opt || !*opt || opt[1] || !gfx1101_wave32 || swizzle || split || rows < 2048 || hk != 16 || hv != 32)
-        return GdnGramRoute::other;
-    return *opt == '1' ? GdnGramRoute::once : *opt == '0' ? GdnGramRoute::control : GdnGramRoute::other;
+        return GdnOnceRoute::other;
+    return *opt == '1' ? GdnOnceRoute::once : *opt == '0' ? GdnOnceRoute::control : GdnOnceRoute::other;
+}
+
+inline GdnGramRoute gdn_gram_route(const char* opt, bool gfx1101_wave32, bool swizzle, bool split,
+                                   int64_t rows, int hk, int hv) {
+    return gdn_once_route(opt, gfx1101_wave32, swizzle, split, rows, hk, hv);
 }
 
 #if defined(__HIPCC__) || defined(__CUDACC__)
@@ -23,5 +29,17 @@ constexpr int gdn_gram_key(int block, int wave) { return 2 * block + wave; }
 __host__ __device__
 #endif
 constexpr int gdn_gram_value(int key, int pass) { return key + 16 * pass; }
+
+// The state multiplier is prefix[15], even for a partial last chunk.
+// Keep both exponentials in FP32. Suffix is not prefix[15] / prefix[t]:
+// that changes rounding and can divide by zero for underflowed prefixes.
+template<class Exp>
+#if defined(__HIPCC__) || defined(__CUDACC__)
+__host__ __device__
+#endif
+inline void gdn_scan_decay(float& prefix, float& suffix, float g, float last, Exp ex) {
+    prefix = ex(g);
+    suffix = ex(last - g);
+}
 
 }  // namespace strata::prefill

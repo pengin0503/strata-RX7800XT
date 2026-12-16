@@ -4,6 +4,7 @@
 #include "strata/program/terminal_verify_commit.hpp"
 #include "strata/spec/window_rule.hpp"
 #include "strata/spec/mtp_fixed_t3.hpp"
+#include "strata/spec/mtp_no_unused_prob.hpp"
 #include "strata/spec/mtp_lookup_handoff.hpp"
 #include "strata/spec/wide_lookup_chain.hpp"
 #include "strata/core/mtp_distill.hpp"
@@ -161,6 +162,41 @@ bool fixed_t3_checks() {
     return true;
 }
 
+bool mtp_unused_prob_checks() {
+    using namespace strata::spec;
+    MtpConfidenceUse use;
+    use.serial_native_greedy = true;
+    CHECK(mtp_unused_prob_mode("0", use) == 0 && mtp_unused_prob_mode("1", use) == 1);
+    for (const char* flag : {static_cast<const char*>(nullptr), "", "1 ", "01", "on", "2"})
+        CHECK(mtp_unused_prob_mode(flag, use) < 0);
+    bool MtpConfidenceUse::* blockers[] = {&MtpConfidenceUse::policy, &MtpConfidenceUse::diagnostic,
+                                           &MtpConfidenceUse::lookup_chain, &MtpConfidenceUse::other_drafter};
+    for (auto bit : blockers) {
+        auto needed = use;
+        needed.*bit = true;
+        CHECK(mtp_unused_prob_mode("1", needed) < 0);
+    }
+    for (auto field : {&MtpConfidenceUse::min_probability, &MtpConfidenceUse::product_cut,
+                       &MtpConfidenceUse::cumulative_mass}) {
+        for (double value : {0.01, -1.0, std::numeric_limits<double>::quiet_NaN()}) {
+            auto needed = use; needed.*field = value;
+            CHECK(mtp_unused_prob_mode("1", needed) < 0);
+        }
+    }
+    use.serial_native_greedy = false;
+    CHECK(mtp_unused_prob_mode("1", use) < 0);
+    const float probabilities[] = {0.01f, 0.95f, 0.5f, 0.0f};
+    for (int cap : {2, 3, 4, 5})
+        for (bool first : {false, true}) {
+            WindowRuleIn w{};
+            w.use_mtp = w.draft_on = true; w.cap = cap; w.start = cap + 2; w.first_window = first;
+            w.dprob = probabilities;
+            const auto reference = choose_window(w);
+            w.dprob = nullptr;
+            CHECK(choose_window(w) == reference);
+        }
+    return true;
+}
 bool window_checks() {
     using strata::spec::verify_room;
     // Native GEN: 32K + 8K at the eight-row admission margin. Six valid
@@ -426,7 +462,7 @@ int main() {
         ("strata-native-core-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     if (!fs::create_directory(dir)) return 1;
     const auto path = (dir / "test.bin").string();
-    const bool ok = profile_checks(path) && distill_checks(path) && score_checks() && fixed_t3_checks() && window_checks() && q4_sampling_checks() && mtp_lookup_handoff_checks() &&
+    const bool ok = profile_checks(path) && distill_checks(path) && score_checks() && fixed_t3_checks() && mtp_unused_prob_checks() && window_checks() && q4_sampling_checks() && mtp_lookup_handoff_checks() &&
                     mtp_lookup_replay_checks() && wide_lookup_chain_checks() && terminal_commit_checks();
     fs::remove_all(dir);
     return ok ? 0 : 1;

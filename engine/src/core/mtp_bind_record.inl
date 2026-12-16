@@ -570,7 +570,7 @@ bool MtpDrafter::record_rest(int step_row, MtpRowFlow flow, cudaStream_t cs, std
         project_draft_head((int) N, (int) nv, T, cs);
         g_mp.stamp(14, cs);
 #if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
-        if (fixed_t3_ == strata::spec::FixedT3::ids) {
+        if (draft_ids_only()) {
             draft_mapped_argmax(head_logits_, T, (int) nv, dvocab_, arg_scratch_, out_ids_, cs);
             g_mp.stamp(15, cs);
             return true;

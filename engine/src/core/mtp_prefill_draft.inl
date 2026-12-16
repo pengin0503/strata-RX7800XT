@@ -107,7 +107,7 @@ bool MtpDrafter::capture_prefill_dev(int T, std::string& err) {
 
 void MtpDrafter::publish_draft(int j, MtpRowFlow flow) {
     using namespace strata::kernels;
-    const float* confidence = fixed_t3_ == strata::spec::FixedT3::ids ? nullptr : probs_;
+    const float* confidence = draft_ids_only() ? nullptr : probs_;
     if (flow.direct)
         mtp_publish_single(out_ids_, tok_, m_out_, j, cs_, confidence, m_prob_);
     else
@@ -433,6 +433,36 @@ bool MtpDrafter::enable_fixed_t3(const std::vector<int64_t>& prompt) {
 #endif
 }
 
+int MtpDrafter::stage_unused_probability_mode(int requested) {
+#if defined(STRATA_USE_HIP) && defined(__linux__) && !defined(STRATA_HIP_GFX906)
+    if (requested < 0 || requested > 1 || unused_probability_mode_ >= 0 || rounds ||
+        fixed_t3_ != strata::spec::FixedT3::off || !g_ || g_->n_embd != 2048 || !native_experts_ ||
+        !owns_draft_head_ || !dhead_ || !dvocab_ || n_dvocab_ != 95324 || q4_head_ ||
+        dhead_q4_packed_ || force_on_ || chain_rule_ || coupled_active_ || max_t_ < 2 || max_t_ > 8 ||
+        max_drafts_ < 1 || mtp_catchup_all() || mtp_adaptive_spec_enabled() || mtp_distill::capture_path() ||
+        top2_env() || env_flag_1("STRATA_QWEN4_DRAFT_HEAD2") || env_flag_1("STRATA_MTP_ROUND_CHAIN") ||
+        env_flag_1("STRATA_MTP_PROFILE") || env_flag_1("STRATA_DRAFT_TIMING")) return -1;
+    for (auto exec : round_exec_) if (exec) return -1;
+    for (auto exec : step_exec_) if (exec) return -1;
+    const OnDevice on_device(device_);
+    cudaDeviceProp prop{};
+    if (cudaGetDeviceProperties(&prop, device_) != cudaSuccess) { (void) cudaGetLastError(); return -1; }
+    if (prop.warpSize != 32 || !strata::kernels::gfx_arch_is(prop.gcnArchName, "gfx1101") ||
+        !strata::kernels::argmax_rows_wanted()) return -1;
+    unused_probability_mode_ = requested;
+    return requested;
+#else
+    (void) requested;
+    return -1;
+#endif
+}
+
+void MtpDrafter::report_unused_probability() const {
+    if (unused_probability_mode_ >= 0 && unused_probability_steps_ > 0)
+        std::fprintf(stderr, "strata mtp: unused probability mode=%d rows=%lld neural=%lld\n",
+                     unused_probability_mode_, (long long) n_dvocab_, (long long) unused_probability_steps_);
+}
+
 void MtpDrafter::observe_fixed_t3(int accepted) {
     if (!relay_pending_) return;
     tail_relay_.verdict(accepted);
@@ -464,6 +494,11 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
     if (fixed_t3_ != strata::spec::FixedT3::off &&
         (cp || probs || result || n_drafts || min_p != 0 || chain_rule_ || force_on_ || a != T - 1)) {
         err = "mtp: fixed T3 cannot supply a probability, forced or adaptive chain";
+        return false;
+    }
+    if (unused_probability_mode_ == 1 && (cp || probs || result || n_drafts || min_p != 0 ||
+                                           chain_rule_ || force_on_ || mtp_distill::capture_path())) {
+        err = "mtp: an ID-only draft cannot serve a confidence consumer";
         return false;
     }
     if (direct_rows_ && !cp && a != T - 1) {
@@ -733,6 +768,12 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
         (void) marker;
     }
     if (!distill_cap) mtp_adaptive_spec_record(this, p, n);
+    if (unused_probability_mode_ >= 0) {
+        for (int j = 0; j < n; ++j) {
+            if (drafts[j] < 0 || drafts[j] >= n_vocab_) { err = "mtp: missing controlled draft output"; return false; }
+        }
+        unused_probability_steps_ += n;
+    }
     for (int j = n; j < max_t_ - 1; ++j) { drafts[j] = 0; if (probs) probs[j] = 0.0f; }
     if (n_drafts) *n_drafts = n;
     if (result) *result = {n, max_steps};

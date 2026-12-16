@@ -61,9 +61,16 @@ HC_EXACT_CONTROLS = {
     "GR_RDNA": "1", "RDNA_GR_STREAM": "0", "RDNA_GR_FINE_UP": "0", "RDNA_GR_UP_PAIR": "0",
     "HC_Q8": "0", "HC_REQ8": "0", "HC_EXACT_FP16": "0", "HC_PERSIST": "0", "QFUSE_HC": "0",
 }
-HC_EXACT_ARMS = {"hc-up-exact-q8", "hc-up-compact-q8", "hc-fold-once"}
+HC_EXACT_ARMS = {"hc-up-exact-q8", "hc-up-compact-q8", "hc-fold-once", "hc-input-once"}
+HC_INPUT_CONTROLS = {**HC_EXACT_CONTROLS, "HC_EXACT_Q8": "0", "HC_EXACT_Q8_COMPACT": "0",
+                     "RDNA_GR_DOWN_PAIR": "0", "RDNA_GR_DOWN_RW": "2"}
 STRUCTURAL_PREFILL_ARMS = {"hc-up-compact-prefill", "lm-qsa-steps", "qsa-score-stripe",
-                           "qsa-query-suffix", "qsa-terminal-state", "gdn-gram-once", "ple-key-reuse"}
+                           "qsa-query-suffix", "qsa-terminal-state", "gdn-gram-once", "gdn-decay-once", "ple-key-reuse"}
+GDN_H16_CONTROLS = {
+    "GDN_CHUNKED": "1", "GDN_FUSE": "1", "GDN_FUSE_GFX11": "1", "GDN_CHUNKED_MIN": "2048",
+    "GDN_MMA": "0", "GDN_CHUNKED_SPLIT": "0", "RDNA3_WMMA_SWIZZLE": "0",
+    "PREFILL_LAYER_MAJOR": "0", "KVA": "0", "PF_KV_AB_PROBE": "1",
+}
 ARMS = {
     **{arm: (None, None, None, {}) for arm in SPEC_ARMS},
     "commit-split": ("GDN_COMMIT_SPLIT", "0", "1", {"GDN_SPLIT": "0", "COMMIT_BATCH": "0"}),
@@ -160,6 +167,12 @@ ARMS = {
         **HC_EXACT_CONTROLS, "HC_EXACT_Q8": "0", "HC_EXACT_Q8_COMPACT": "0",
         "RDNA_GR_DOWN_PAIR": "0", "RDNA_GR_FOLD_ONCE": "0",
     }),
+    "hc-input-once": ("RDNA_GR_INPUT_ONCE", "0", "1", {
+        **HC_INPUT_CONTROLS, "RDNA_GR_FOLD_ONCE": "1", "RDNA_GR_FOLD_MULTI": "0",
+    }),
+    "hc-input-multi": ("RDNA_GR_INPUT_ONCE", "0", "1", {
+        **HC_INPUT_CONTROLS, "RDNA_GR_FOLD_ONCE": "0", "RDNA_GR_FOLD_MULTI": "1",
+    }),
     "hc-up-compact-prefill": ("PF_HC_UPMIX_Q8", "0", "1", {
         **HC_EXACT_CONTROLS, "HC_EXACT_Q8": "0", "HC_EXACT_Q8_COMPACT": "1", "RDNA_GR_DOWN_PAIR": "0",
         "PREFILL_LAYER_MAJOR": "0", "PREFILL_BF16X2": "0", "HC_UPMIX": "1", "HC_UPMIX_CHECK": "0",
@@ -184,9 +197,10 @@ ARMS = {
         "PREFILL_BF16X2": "0", "PF_W16_CACHE_MIB": "0",
     }),
     "gdn-gram-once": ("PF_GDN_GRAM_ONCE", "0", "1", {
-        "GDN_CHUNKED": "1", "GDN_FUSE": "1", "GDN_FUSE_GFX11": "1", "GDN_CHUNKED_MIN": "2048",
-        "GDN_MMA": "0", "GDN_CHUNKED_SPLIT": "0", "RDNA3_WMMA_SWIZZLE": "0",
-        "PREFILL_LAYER_MAJOR": "0", "KVA": "0", "PF_KV_AB_PROBE": "1",
+        **GDN_H16_CONTROLS, "PF_GDN_DECAY_ONCE": "0",
+    }),
+    "gdn-decay-once": ("PF_GDN_DECAY_ONCE", "0", "1", {
+        **GDN_H16_CONTROLS, "PF_GDN_GRAM_ONCE": "0",
     }),
     "ple-key-reuse": ("PF_PLE_KEY_REUSE", "0", "1", {
         "PREFILL_LAYER_MAJOR": "0", "PF_KV_AB_PROBE": "1",
@@ -194,6 +208,10 @@ ARMS = {
     "mtp-direct-rows": ("MTP_DIRECT_ROWS", "0", "1", {"MTP_CATCHUP_ALL": "0"}),
     "mtp-round-chain": ("MTP_ROUND_CHAIN", "0", "1",
                         {"MTP_DIRECT_ROWS": "1", "MTP_CATCHUP_ALL": "0", "MTP_HIP_GRAPH": "1"}),
+    "mtp-unused-prob": ("MTP_SKIP_UNUSED_PROB", "0", "1", {
+        "MTP_ID_ONLY": "0", "MTP_TAIL_RELAY": "0", "MTP_ROUND_CHAIN": "0", "MTP_CATCHUP_ALL": "0",
+        "ARGMAX_ROWS": "1",
+    }),
     "gdn-register-l2": ("PF_GDN_REG_L2", "0", "1", {
         "GDN_CONVL2": "1", "GDN_FUSE": "0", "PF_KV_AB_PROBE": "1",
     }),
@@ -232,7 +250,8 @@ PAGED_KV_ARMS = {"kv-paged-prefill", "kv-page-candidates"}
 STREAMED_KV_ARMS = {"kv-hot", "kv-cold-q4"} | PAGED_KV_ARMS
 PLAIN_ONLY_ARMS = {"dense-t1-pair", "hc-up-pair", "mmvf-tile2-plain", "q6-head-reduce"} | HC_EXACT_ARMS | STRUCTURAL_PREFILL_ARMS
 ISOLATED_MTP_ARMS = {"mtp-q4-ordered", "mtp-direct-rows", "mtp-round-chain",
-                    "gdn-replay-prefix", "terminal-verify-commit", "hc-fold-multi"}
+                    "gdn-replay-prefix", "terminal-verify-commit", "hc-fold-multi",
+                    "hc-input-multi", "mtp-unused-prob"}
 PREFILL_LAYOUT_ARMS = {"qsa-score-slab"} | PAGED_KV_ARMS
 COMPUTE_WRAPPER = Path(__file__).with_name("RUN-WITH-GFX1101-COMPUTE-PROFILE.sh")
 LIMIT = 0.006
@@ -314,6 +333,20 @@ def pcie_fetch_rate(text, *, timed=True):
 
 def measured_candidate_dispatch(arm, side, diagnostic, draft):
     """Validate the arm's launch or completion evidence, not GPU parity."""
+    if arm in {"hc-input-once", "hc-input-multi"}:
+        multi = arm == "hc-input-multi"
+        widths = (2, 3) if multi else (1,)
+        def witnessed(prefix):
+            valid = {f"{prefix} gfx1101 2048x256 T={t} layers=40 halves=80": t for t in widths}
+            lines = [line for line in diagnostic.splitlines() if line.startswith(prefix)]
+            require(len(lines) == len(set(lines)) and all(line in valid for line in lines),
+                    "unexpected HC input/fold geometry or duplicate evidence")
+            return sorted(valid[line] for line in lines)
+        folded = witnessed("strata HC fold multi:" if multi else "strata HC fold once:")
+        shared = witnessed("strata HC input once:")
+        require(widths[-1] in folded and shared == (folded if side == "B" else []),
+                "HC input reuse did not match the executed fold widths")
+        return folded
     if arm == "hc-fold-multi":
         prefix = "strata HC fold multi:"
         lines = [line for line in diagnostic.splitlines() if line.startswith(prefix)]
@@ -456,6 +489,9 @@ def candidate_pair(arm, a, b):
     if arm == "gdn-replay-prefix":
         require(a["gdn_replay_prefix"]["commits"] == b["gdn_replay_prefix"]["commits"],
                 "GDN replay changed the number of recorded commits")
+    if arm in {"hc-input-once", "hc-input-multi"}:
+        require(a["measured_candidate_dispatch"] == b["measured_candidate_dispatch"],
+                "HC input reuse comparison did not use the same fold widths")
     if arm == "terminal-verify-commit":
         require(a["terminal_verify_commit"] == b["terminal_verify_commit"],
                 "terminal state comparison changed the last verified window")
@@ -1167,7 +1203,7 @@ def qsa_terminal_state_evidence(text, side, prompt_tokens):
     return dict(chunks=chunks, layer=39)
 
 
-def gdn_gram_once_evidence(text, side, prompt_tokens):
+def gdn_gram_once_evidence(text, side, prompt_tokens, *, kind="Gram"):
     chunks = prefill_chunk_shape(text, prompt_tokens)
     start, eligible = 0, {}
     for n in chunks:
@@ -1175,7 +1211,7 @@ def gdn_gram_once_evidence(text, side, prompt_tokens):
             eligible[start] = n
         start += n
     require(eligible, "no eligible GDN Gram prefill chunk")
-    prefix = "strata prefill: gfx1101 GDN Gram once "
+    prefix = f"strata prefill: gfx1101 GDN {kind} once "
     seen = set()
     layers = {layer for layer in range(40) if layer % 4 != 3}
     for line in text.splitlines():
@@ -1190,6 +1226,11 @@ def gdn_gram_once_evidence(text, side, prompt_tokens):
     require(seen == {(pos, layer) for pos in eligible for layer in layers},
             "GDN Gram path fell back for at least one eligible layer or chunk")
     return dict(chunks=chunks, layers=len(layers))
+
+
+def gdn_decay_once_evidence(text, side, prompt_tokens):
+    return gdn_gram_once_evidence(text, side, prompt_tokens, kind="decay")
+
 
 
 def ple_key_reuse_evidence(text, side, prompt_tokens):
@@ -1284,7 +1325,7 @@ def validate(a, *, hash_cache=None, prompt_cache=None, header_cache=None):
         require(slots is not None, "exact HC Up trial requires matched --expert-cache-slots")
     if a.arm in STRUCTURAL_PREFILL_ARMS:
         require(slots is not None, "structural Prefill trial requires matched --expert-cache-slots")
-    if a.arm in {"gdn-replay-prefix", "terminal-verify-commit", "hc-fold-multi"}:
+    if a.arm in {"gdn-replay-prefix", "terminal-verify-commit", "hc-fold-multi", "hc-input-multi", "mtp-unused-prob"}:
         require(slots is not None and not a.decode_bin_tokens,
                 f"{a.arm} requires matched --expert-cache-slots and untraced timing")
     if a.arm == "qsa-score-slab":
@@ -1328,7 +1369,7 @@ def validate(a, *, hash_cache=None, prompt_cache=None, header_cache=None):
     if a.arm in STRUCTURAL_PREFILL_ARMS:
         min_rows = {"hc-up-compact-prefill": 1024, "lm-qsa-steps": 32767, "qsa-score-stripe": 8191,
                     "qsa-query-suffix": 8191, "qsa-terminal-state": 8191, "gdn-gram-once": 8191,
-                    "ple-key-reuse": 8191}[a.arm]
+                    "ple-key-reuse": 8191, "gdn-decay-once": 8191}[a.arm]
         require(len(prompt) - 1 >= min_rows, f"{a.arm} needs at least {min_rows} fresh Prefill rows")
     require(a.arm != "gdn-register-l2" or len(prompt) - 1 >= 4096,
             "GDN register L2 needs at least 4096 prefilled IDs")
@@ -1341,6 +1382,9 @@ def validate(a, *, hash_cache=None, prompt_cache=None, header_cache=None):
         require(getattr(a, "session3_controls", False) and not a.decode_bin_tokens,
                 "fixed T3 requires Session 3 controls and untraced timing (no draft probabilities)")
         require(len(prompt) + a.max_new + 2 <= a.max_context, "fixed T3 needs final-window headroom")
+    if a.arm == "mtp-unused-prob":
+        require(not getattr(a, "session3_controls", False) and len(prompt) + a.max_new + 3 <= a.max_context,
+                "isolated T4 needs final-window headroom and no Session 3 controls")
     require(a.arm not in SPEC_ARMS or not a.decode_bin_tokens,
             "spec-width arms require untraced timings; legacy bins assume width 3")
     require(a.repeats >= 3, "at least three timed pairs required")
@@ -1364,6 +1408,8 @@ def command(a, side):
     profile = a.candidate_profile if side == "B" and a.arm == "profile" else a.profile
     spec, suffix = spec_settings(a.arm, side)
     plain = plain_mode(a, side)
+    if a.arm == "mtp-unused-prob":
+        spec = 4
     # Native IQ rejects --spec 1. Keep the same five-row verifier capacity
     # while the plain path uses a single row and never loads a drafter.
     if plain:
@@ -1374,9 +1420,13 @@ def command(a, side):
         extra = ["--suffix-draft", 0 if a.arm in ISOLATED_MTP_ARMS else suffix]
     if plain:
         extra += ["--mtp-max-t", 1]
-    if a.arm in {"mtp-direct-rows", "mtp-round-chain", "gdn-replay-prefix", "terminal-verify-commit", "hc-fold-multi"}:
+    if a.arm in {"mtp-direct-rows", "mtp-round-chain", "gdn-replay-prefix", "terminal-verify-commit", "hc-fold-multi",
+                 "hc-input-multi"}:
         extra += ["--mtp-max-t", 3, "--lookup-max-t", 0]
-    if a.arm in {"terminal-verify-commit", "hc-fold-multi"}:
+    if a.arm == "mtp-unused-prob":
+        extra += ["--mtp-max-t", 4, "--lookup-max-t", 0, "--adapt-every", 0, "--adapt-swaps", 0,
+                  "--no-prefill-borrow", "--pipeline-windows", 0]
+    if a.arm in {"terminal-verify-commit", "hc-fold-multi", "hc-input-multi"}:
         extra += ["--adapt-every", 0, "--adapt-swaps", 0, "--no-prefill-borrow", "--pipeline-windows", 0]
     elif a.arm == "gdn-replay-prefix":
         extra += ["--spec-split", "--adapt-every", 0, "--adapt-swaps", 0, "--no-prefill-borrow"]
@@ -1609,15 +1659,29 @@ def decode_wall_evidence(text, metrics, count):
     return dict(decode_wall_us=wall, final_drain_us=drain, committed_per_wall_second=committed * 1e6 / wall)
 
 
-def spec_totals(text, count):
+def spec_totals(text, count, widths=(3, 5)):
     # generate.cpp expands --spec 3 to 5 with --suffix-draft enabled.
     # The first round is TTFT: it always verifies just one row, with no
     # drafts. The last one may accept more rows than --max-new emits.
     fields = counter(text, r"speculation +(\d+) rounds of (\d+), drafts accepted (\d+) of (\d+) ")
     rounds, width, accepted, drafts = map(int, fields)
-    require(width in (3, 5), "inconsistent speculation counters")
+    require(width in widths, "inconsistent speculation counters")
     validate_counts(rounds, width, accepted, drafts, count)
     return dict(rounds=rounds, width=width, accepted=accepted, drafts=drafts)
+
+
+def unused_draft_probability_evidence(text, side, totals):
+    prefix = "strata mtp: unused probability "
+    lines = [line for line in text.splitlines() if line.startswith(prefix)]
+    require(len(lines) == 1, "missing or duplicate unused probability receipt")
+    match = re.fullmatch(prefix + r"mode=([01]) rows=(\d+) neural=(\d+)", lines[0])
+    require(match, "malformed unused probability receipt")
+    mode, vocab, neural = map(int, match.groups())
+    require(mode == (side == "B") and vocab == 95324 and totals["width"] == 4
+            and neural == totals["drafts"] == 3 * (totals["rounds"] - 1) and neural > 0,
+            "confidence elision did not cover the full native T4 draft schedule")
+    return dict(vocab=vocab, neural=neural)
+
 
 
 def mode_evidence(text, totals, count, plain, quality, *, suffix_disabled=False):
@@ -1979,8 +2043,9 @@ def run(a, *, hash_cache=None, prompt_cache=None, header_cache=None, dump_dir=No
         if a.arm in SPEC_ARMS:
             metrics["speculation"] = read_speculation(output, spec_settings(a.arm, side)[0], count=count)
         else:
-            totals = spec_totals(output, count)
-            width = 3 if not plain and (report["session3_controls"] or a.arm in ISOLATED_MTP_ARMS) else 5
+            totals = spec_totals(output, count, widths=(4,) if a.arm == "mtp-unused-prob" else (3, 5))
+            width = 4 if a.arm == "mtp-unused-prob" else (
+                3 if not plain and (report["session3_controls"] or a.arm in ISOLATED_MTP_ARMS) else 5)
             require(totals["width"] == width, f"expected {width}-row verifier for this --spec 3 comparison")
             metrics["speculation"] = totals
             if a.arm in {PLAIN_SPEC} | PLAIN_ONLY_ARMS | ISOLATED_MTP_ARMS:
@@ -2004,6 +2069,8 @@ def run(a, *, hash_cache=None, prompt_cache=None, header_cache=None, dump_dir=No
                                                                   metrics["speculation"]["rounds"])
         if a.arm == "gdn-replay-prefix":
             metrics["gdn_replay_prefix"] = gdn_replay_prefix_evidence(diagnostic, side, metrics["speculation"])
+        if a.arm == "mtp-unused-prob":
+            metrics["unused_draft_probability"] = unused_draft_probability_evidence(diagnostic, side, metrics["speculation"])
         if a.arm == "terminal-verify-commit":
             metrics["terminal_verify_commit"] = terminal_verify_commit_evidence(
                 diagnostic, side, count, metrics["speculation"], allow_eos=getattr(a, "stop_eos", False))
@@ -2041,6 +2108,8 @@ def run(a, *, hash_cache=None, prompt_cache=None, header_cache=None, dump_dir=No
                 metrics["qsa_terminal_skipped_rows"] = (len(prompt) - 1) if side == "B" else 0
             elif a.arm == "gdn-gram-once":
                 schedule = gdn_gram_once_evidence(diagnostic, side, len(prompt))
+            elif a.arm == "gdn-decay-once":
+                schedule = gdn_decay_once_evidence(diagnostic, side, len(prompt))
             elif a.arm == "ple-key-reuse":
                 evidence = ple_key_reuse_evidence(diagnostic, side, len(prompt))
                 schedule = evidence["chunks"]
@@ -2141,7 +2210,7 @@ def run(a, *, hash_cache=None, prompt_cache=None, header_cache=None, dump_dir=No
                       "qsa-score-slab", "qsa-pair-reload", "gdn-commit-factors",
                       "h11p-iq3-wide", "gdn-register-l2"} | PLAIN_ONLY_ARMS | ISOLATED_MTP_ARMS
     report["quality_kl"] = [quality_kl(x, y, exact) for x, y in zip(*rows, strict=True)]
-    if a.arm in {"gdn-replay-prefix", "terminal-verify-commit", "hc-fold-multi"}:
+    if a.arm in {"gdn-replay-prefix", "terminal-verify-commit", "hc-fold-multi", "hc-input-multi", "mtp-unused-prob"}:
         report["quality_all_windows_sha256"] = exact_window_dump_sha(
             (dump_dir or a.out) / "A.logs.bin", (dump_dir or a.out) / "B.logs.bin")
     if dump_dir is not None:

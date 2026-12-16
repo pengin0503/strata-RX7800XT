@@ -39,7 +39,7 @@
 namespace strata::kernels {
 bool rdna_gr_enabled();
 void rdna_gr_read_multi(const FusedGrArgs* a, int n_tok, float* scratch, void* stream,
-                        unsigned long long* sb, int si, const uint8_t* exact_up, bool* fold_once);
+                        unsigned long long* sb, int si, const uint8_t* exact_up, bool* fold_once, HcInputStage* input);
 void rdna_gr_init();
 }  // namespace strata::kernels
 
@@ -226,7 +226,8 @@ static int gr_variant_for(GrReadDevice device) {
 // One read of at most kFusedGrMaxT tokens: the kernels below are built for that many (the instantiations, the shared
 // memory, the by-value launch argument), whatever the window is.
 static bool fused_gr_read_multi_slice(const FusedGrArgs* a, int n_tok, float* xn_scratch, void* stream,
-                                      unsigned long long* stamp_buf, int stamp_i0, int window_rows, bool* fold_once = nullptr) {
+                                      unsigned long long* stamp_buf, int stamp_i0, int window_rows, bool* fold_once = nullptr,
+                                      HcInputStage* input = nullptr) {
     if (a == nullptr || n_tok < 1 || n_tok > kFusedGrMaxT || xn_scratch == nullptr) {
         std::fprintf(stderr, "fused_gr_read_multi: invalid arguments\n");
         std::exit(1);
@@ -275,7 +276,7 @@ static bool fused_gr_read_multi_slice(const FusedGrArgs* a, int n_tok, float* xn
         return q8;
     }
     if (rdna_gr_enabled()) {
-        rdna_gr_read_multi(m.a, n_tok, xn_scratch, stream, stamp_buf, stamp_i0, exact_up, fold_once);
+        rdna_gr_read_multi(m.a, n_tok, xn_scratch, stream, stamp_buf, stamp_i0, exact_up, fold_once, input);
         check_fgr_launch("fused_gr_read_multi rdna");
         return q8;
     }
@@ -457,6 +458,15 @@ void fused_gr_v3_print_resources() {
     one("up T4 pf3", (const void*) gr_up_v3_kernel<1, 4, true, 3>, 0);
 #endif
 }
+bool fused_gr_read_multi_staged(const FusedGrArgs* a, int n_tok, float* xn_scratch, void* stream,
+                                unsigned long long* stamp_buf, int stamp_i0, bool* fold_once, HcInputStage& input) {
+    input.issued = false;
+    if (!fold_once || n_tok < 1 || n_tok > 3 || !a || a->up_exact_q8)
+        return fused_gr_read_multi(a, n_tok, xn_scratch, stream, stamp_buf, stamp_i0, fold_once);
+    *fold_once = false;
+    return fused_gr_read_multi_slice(a, n_tok, xn_scratch, stream, stamp_buf, stamp_i0, n_tok, fold_once, &input);
+}
+
 bool fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, void* stream, unsigned long long* stamp_buf,
                          int stamp_i0, bool* fold_once) {
     if (fold_once) *fold_once = false;

@@ -574,4 +574,5 @@
     if (tap_on_ && !batch_rec_ && tap_file_ != nullptr && !tap_split_ && tap_dev_ != nullptr && m_tap_ != nullptr)
         copy_from_mapped(m_tap_, tap_dev_, (int64_t) T * (int64_t) tap_layers_.size() * N, cs);
     if (hc_folded) *hc_folded = request_fold && fold_receipt.complete(G);
+    if (hc_input) *hc_input = request_input && input_receipt.complete(G);
     return true;

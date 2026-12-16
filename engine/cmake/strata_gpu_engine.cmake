@@ -735,6 +735,9 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
       add_test(NAME hip_gdn_gram_once_parity COMMAND hip_gdn_stage_bench 2048 2049 8191 8192)
       set_tests_properties(hip_gdn_gram_once_parity PROPERTIES ENVIRONMENT "GDN_BENCH_GRAM_CHECK=1"
                            SKIP_RETURN_CODE 77 TIMEOUT 120)
+      add_test(NAME hip_gdn_decay_once_parity COMMAND hip_gdn_stage_bench 2048 2049 2061 8191 8192)
+      set_tests_properties(hip_gdn_decay_once_parity PROPERTIES ENVIRONMENT "GDN_BENCH_DECAY_CHECK=1"
+                           SKIP_RETURN_CODE 77 TIMEOUT 120)
       add_test(NAME hip_gdn_register_l2_parity COMMAND hip_gdn_stage_bench 4096 4097)
       set_tests_properties(hip_gdn_register_l2_parity PROPERTIES ENVIRONMENT "GDN_BENCH_REG_CHECK=1"
                            SKIP_RETURN_CODE 77 TIMEOUT 120)

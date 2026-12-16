@@ -786,6 +786,12 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         if (!noted.load(std::memory_order_relaxed) && !noted.exchange(true, std::memory_order_relaxed))
             std::fprintf(stderr, "strata HC fold %s: gfx1101 2048x256 T=%d layers=40 halves=80\n",
                          T == 1 ? "once" : "multi", T);
+        if (replay_heads_.input_once()) {
+            static std::atomic<bool> staged[3] = {false, false, false};
+            auto& seen = staged[T - 1];
+            if (!seen.load(std::memory_order_relaxed) && !seen.exchange(true, std::memory_order_relaxed))
+                std::fprintf(stderr, "strata HC input once: gfx1101 2048x256 T=%d layers=40 halves=80\n", T);
+        }
     }
     return true;
 }

@@ -228,7 +228,68 @@ static void check_fold_once() {
     std::printf("HC fold: 66560 ordered FP32 folds, %u reversed-order differences\n", changed);
 }
 
+static void check_input_once() {
+    namespace fold = strata::kernels::hc_fold_once;
+    using strata::kernels::HcInputStage;
+    using strata::kernels::FusedGrArgs;
+    for (const char* off : {"", "0", "true", "01", "1x", " 1"})
+        check(!fold::input_requested(off, true, 8192), "strict input-once opt-in");
+    check(!fold::input_requested(nullptr, true, 8192) && !fold::input_requested("1", false, 8192) &&
+          !fold::input_requested("1", true, 8191) && fold::input_requested("1", true, 8192),
+          "only with a full-sized idle verifier plane and the matching fold");
+    constexpr int D = 8192;
+    alignas(16) static float plane[3*D], scratch[3*D], residual[3*D], norm[D];
+    alignas(16) static uint16_t matrix[D*256];
+    FusedGrArgs a[3]{};
+    for (int t = 0; t < 3; ++t) {
+        a[t].R = a[t].R_out = residual + t*D;
+        a[t].w_norm = norm;
+        a[t].w_down = a[t].w_up = a[t].w_inject = matrix;
+    }
+    for (int n : {1,2,3}) {
+        const size_t count = size_t(n)*D;
+        const HcInputStage ok{plane, count};
+        check(fold::input_valid(ok, n, 2, a, scratch), "full idle plane");
+        check(!fold::input_valid(ok, n, 1, a, scratch) &&
+              !fold::input_valid({plane, count-1}, n, 2, a, scratch) &&
+              !fold::input_valid({nullptr, count}, n, 2, a, scratch) &&
+              !fold::input_valid({plane+1, count}, n, 2, a, scratch) &&
+              !fold::input_valid({scratch+4, count}, n, 2, a, scratch) &&
+              !fold::input_valid({norm, count}, n, 2, a, scratch) &&
+              !fold::input_valid({residual+(n-1)*D, count}, n, 2, a, scratch),
+              "reject RW1, short, null, misaligned and overlapping planes");
+        a[n-1].mixed = plane + count - 1;
+        check(!fold::input_valid(ok, n, 2, a, scratch), "last live scratch element");
+        a[n-1].mixed = nullptr;
+        a[n-1].apply = true;
+        a[n-1].R_out += 1;
+        check(!fold::input_valid(ok, n, 2, a, scratch), "only aligned in-place writes");
+        a[n-1].apply = false;
+        a[n-1].R_out -= 1;
+    }
+    // The residual is rounded after the FMA, then multiplied by the
+    // weight before scaling. Neither reassociation nor separate mul+add
+    // is an admissible way to produce an FP32 staging plane.
+    std::mt19937 rng(0x1601);
+    auto draw = [&] { return float(int(rng()%0x1000000) - 0x800000) * 0x1p-23f; };
+    int changed = 0;
+    for (int i = 0; i < 32*D; ++i) {
+        float r = i == 0 ? -0.0f : draw();
+        const float w = draw(), b = draw(), gate = draw();
+        const bool apply = i%3 != 0;
+        const float residual_ref = apply ? std::fma(b, gate, r) : r;
+        const float expected = residual_ref * w;
+        const float got = fold::input_word(r, w, apply, b, gate);
+        check(!std::memcmp(&r, &residual_ref, sizeof(r)) && !std::memcmp(&got, &expected, sizeof(got)),
+              "pending residual and weighted input must both be exact");
+        changed += (expected * gate) != ((residual_ref * gate) * w);
+    }
+    check(changed, "input arithmetic mutation control");
+    std::printf("HC input: 262144 exact residual and weighted pairs; %d reassociated differences\n", changed);
+}
+
 int main() {
+    check_input_once();
     check_fold_once();
     check_exact_up();
     check_up();

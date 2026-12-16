@@ -456,6 +456,54 @@ class SwiftBench(SwiftFiles):
                 verify("B", bad)
         self.assertRaises(ValueError, verify, "A", b)
 
+    def test_gdn_decay_once_cannot_credit_gram_or_non_h16(self):
+        def rows(mode):
+            return [f"strata prefill: gfx1101 GDN decay once mode={mode} layer={layer} pos=0 "
+                    "rows=8191 HK=16 HV=32 H16=1 BF16=0"
+                    for layer in range(40) if layer % 4 != 3]
+        text = "strata prefill: KV comparison chunks=8191\n"
+        read = lambda side, lines: bench.gdn_decay_once_evidence(text + "\n".join(lines), side, 8192)
+        a, b = read("A", rows(0)), read("B", rows(1))
+        self.assertEqual(a, b)
+        for cases in (rows(1)[:-1], [x.replace("decay", "Gram") for x in rows(1)],
+                      [x.replace("BF16=0", "BF16=1") for x in rows(1)]):
+            with self.assertRaises(ValueError):
+                read("B", cases)
+        ea, eb = bench.arm_env("gdn-decay-once")
+        self.assertEqual(eb, ea | {"STRATA_PF_GDN_DECAY_ONCE": "1"})
+        self.assertEqual(ea["STRATA_PF_GDN_GRAM_ONCE"], "0")
+
+    def test_hc_input_once_needs_full_fold_and_each_candidate_width(self):
+        for arm, widths, fold in (("hc-input-once", (1,), "once"), ("hc-input-multi", (2, 3), "multi")):
+            tags = [f"strata HC fold {fold}: gfx1101 2048x256 T={t} layers=40 halves=80" for t in widths]
+            inputs = [f"strata HC input once: gfx1101 2048x256 T={t} layers=40 halves=80" for t in widths]
+            dispatch = lambda side, log: bench.measured_candidate_dispatch(arm, side, "\n".join(log), 95324)
+            self.assertEqual(dispatch("A", tags), list(widths))
+            self.assertEqual(dispatch("B", tags + inputs), list(widths))
+            for side, bad in (("A", tags + inputs), ("B", tags), ("B", tags + inputs[:-1]),
+                              ("B", tags + inputs + inputs), ("B", tags + [i.replace("halves=80", "halves=79") for i in inputs])):
+                with self.assertRaises(ValueError):
+                    dispatch(side, bad)
+            ea, eb = bench.arm_env(arm)
+            self.assertEqual(eb, ea | {"STRATA_RDNA_GR_INPUT_ONCE": "1"})
+            self.assertEqual(ea["STRATA_RDNA_GR_DOWN_RW"], "2")
+
+    def test_unused_draft_probability_requires_actual_t4_proposals(self):
+        arm = "mtp-unused-prob"
+        a = "strata mtp: unused probability mode=0 rows=95324 neural=27"
+        b = a.replace("mode=0", "mode=1")
+        totals = {"rounds": 10, "width": 4, "drafts": 27, "accepted": 8}
+        read = lambda side, diag: bench.unused_draft_probability_evidence(diag, side, totals)
+        self.assertEqual(read("A", a), read("B", b))
+        for side, diag in (("A", b), ("B", b.replace("95324", "95325")), ("B", b.replace("27", "26")),
+                           ("B", b + "\n" + b), ("B", "")):
+            with self.assertRaises(ValueError):
+                read(side, diag)
+        ea, eb = bench.arm_env(arm)
+        self.assertEqual(eb, ea | {"STRATA_MTP_SKIP_UNUSED_PROB": "1"})
+        self.assertEqual(ea["STRATA_MTP_ID_ONLY"], "0")
+        self.assertIn(arm, bench.ISOLATED_MTP_ARMS)
+
     def test_ple_key_reuse_receipts_do_not_credit_missing_or_cold_chunks(self):
         base = "strata prefill: KV comparison chunks=8192,8191\n"
         line = "strata prefill: PLE key reuse mode={mode} row0={row0} rows={rows} cache={cache} bigram={big} trigram={tri}"
@@ -1695,7 +1743,8 @@ print(f"strata PLE image: offset=0 tokens=4096 native=1 f16=0 low=0 expanded={3*
                 opts.extend(["--compute-card", "card2"])
             if arm == "nibble-layer":
                 opts.extend(["--nibble-layer", "4"])
-            if arm in ("mtp-q4-ordered", "gdn-replay-prefix", "terminal-verify-commit", "hc-fold-multi"):
+            if arm in ("mtp-q4-ordered", "gdn-replay-prefix", "terminal-verify-commit", "hc-fold-multi",
+                       "mtp-unused-prob", "hc-input-multi"):
                 opts.extend(["--max-new", "8"])
             if arm in ("ple-copy", "ple-q8-transfer", "ple-q8-image", "ple-q8-groups", "ple-compact-plan",
                        "ple-dense-read", "mtp-lookup-handoff", "qsa-pair-reload", "h11p-iq3-wide", "gdn-register-l2", "pf-draft-rows", "pf-draft-hc-view"):
@@ -1709,7 +1758,8 @@ print(f"strata PLE image: offset=0 tokens=4096 native=1 f16=0 low=0 expanded={3*
                 self.paths["tokens"].write_text("2 " * 32768)
                 opts.extend(["--expert-cache-slots", "4000", "--max-context", "40960"])
             if arm in ("kv-paged-prefill", "kv-page-candidates", "hc-up-exact-q8", "hc-up-compact-q8",
-                       "gdn-replay-prefix", "terminal-verify-commit", "hc-fold-once", "hc-fold-multi"):
+                       "gdn-replay-prefix", "terminal-verify-commit", "hc-fold-once", "hc-fold-multi",
+                       "mtp-unused-prob", "hc-input-once", "hc-input-multi"):
                 opts.extend(["--expert-cache-slots", "4000"])
             if arm == "qsa-score-slab":
                 opts.extend(["--expert-cache-slots", "4000", "--max-context", "131072"])

@@ -148,7 +148,7 @@ inline int vr_env_qil() noexcept {
 #endif
 }  // namespace
 
-bool Verifier::record_window(int T, cudaStream_t cs, bool& bitplane, std::string& err, bool* hc_folded) {
+bool Verifier::record_window(int T, cudaStream_t cs, bool& bitplane, std::string& err, bool* hc_folded, bool* hc_input) {
     bitplane = false;
     using namespace strata::kernels;
     const ModelGeometry& g = *g_;
@@ -465,10 +465,16 @@ bool Verifier::record_window(int T, cudaStream_t cs, bool& bitplane, std::string
     const bool fuse_nr_id = nat_qsa && nat_rope && native_norm_rope_usable((int) ID, (int) s.n_rot);
 
     // ---------------------------------------------------------------- pre(l, group): up to the ring
-    hc_fold_once::Receipt fold_receipt;
+    hc_fold_once::Receipt fold_receipt, input_receipt;
     const bool request_fold = hc_folded && hc_fold_once::requested(
         std::getenv("STRATA_RDNA_GR_FOLD_ONCE"), std::getenv("STRATA_RDNA_GR_FOLD_MULTI"),
         T, batch_rec_, lb_, le_, g.n_layers);
+    // qfull_ is a separate arena slice, T * NH * 2 * HD. The Q|gate
+    // producer forks only after the first HC read on cs, and every QSA
+    // branch joins and finishes the gate before the second HC read.
+    // Split groups borrow disjoint rows, never another group's tile.
+    const bool request_input = request_fold && hc_input && qfull_ &&
+        hc_fold_once::input_requested(std::getenv("STRATA_RDNA_GR_INPUT_ONCE"), request_fold, NH * 2 * HD);
     auto pre = [&](int64_t l, int grp, int64_t step_idx, bool clear_pending = false) -> bool {
         const int tb = tb_[grp], te = te_[grp], n = te - tb;
         stamp(l, 0, grp);
@@ -638,9 +644,15 @@ bool Verifier::record_window(int T, cudaStream_t cs, bool& bitplane, std::string
             }
             if (strata::kernels::fused_gr_read_persist(fa, n, cs)) return false;   // STRATA_HC_PERSIST=1; q8_mixed is never set there
             bool folded = false;
-            const bool packed = fused_gr_read_multi(fa, n, xn_ + (size_t) tb * HC * N, cs,
-                (prof_on_ && grp == 0) ? prof_ : nullptr, (int) (l * kProfPer + (half == 0 ? 27 : 30)),
-                request_fold ? &folded : nullptr);
+            auto* const work = xn_ + (size_t) tb * HC * N;
+            auto* const stamps = (prof_on_ && grp == 0) ? prof_ : nullptr;
+            const int stamp_i = (int) (l * kProfPer + (half == 0 ? 27 : 30));
+            HcInputStage stage{request_input ? qfull_ + (size_t) tb * NH * 2 * HD : nullptr,
+                               (size_t) n * NH * 2 * HD};
+            const bool packed = request_input
+                ? fused_gr_read_multi_staged(fa, n, work, cs, stamps, stamp_i, &folded, stage)
+                : fused_gr_read_multi(fa, n, work, cs, stamps, stamp_i, request_fold ? &folded : nullptr);
+            if (stage.issued) input_receipt.record(l, half, grp);
             if (folded) fold_receipt.record(l, half, grp);
             return packed;
         };

@@ -77,6 +77,39 @@ void check_prefill_gram() {
     }
 }
 
+// Compare the single-writer decay pair with the old column-wise
+// computation. Keep the gate scan on its 16-lane DPP tree, including the
+// zero-padded tail: its lane 15 need not equal the last *live* prefix.
+void check_prefill_decay() {
+    using namespace strata::prefill;
+    int changed_tail = 0;
+    for (int tail = 1; tail <= 16; ++tail) for (int seed = 0; seed < 64; ++seed) {
+        float g[16] = {};
+        for (int l = 0; l < tail; ++l)
+            g[l] = seed == 0 ? -0.f : seed == 1 ? -96.f :
+                   -float((seed * 3181 + l * 547) % 1731) / float(l % 3 ? 877 : 243);
+        for (int k = 1; k < 16; k *= 2)
+            for (int l = 15; l >= 0; --l) g[l] += l < k ? 0.f : g[l - k];
+        float eg[16], ed[16];
+        int calls = 0;
+        for (int l = 0; l < 16; ++l)
+            gdn_scan_decay(eg[l], ed[l], g[l], g[15], [&](float x) { ++calls; return std::exp(x); });
+        CHECK(calls == 32);
+        changed_tail += eg[15] != eg[tail - 1];
+        for (int lane = 0; lane < 32; ++lane) {
+            const float last = std::exp(g[15]);
+            CHECK(!std::memcmp(&last, &eg[15], sizeof(float)));
+            for (int v = 0; v < 8; ++v) {
+                const int t = 2 * v + (lane >> 4);
+                const float prefix = std::exp(g[t]), suffix = std::exp(g[15] - g[t]);
+                CHECK(!std::memcmp(&prefix, &eg[t], sizeof(float)));
+                CHECK(!std::memcmp(&suffix, &ed[t], sizeof(float)));
+            }
+        }
+    }
+    CHECK(changed_tail > 0);
+}
+
 void check_guard() {
     using namespace strata::kernels::gdn_rolling;
     constexpr int hv = 2, c = 512, rows = 4, layers = 3;
@@ -307,6 +340,7 @@ int check(int hk, int hv) {
 
 int main() {
     check_prefill_gram();
+    check_prefill_decay();
     check_guard();
     std::printf("%d split-window replay column steps OK\n", check_verifier_replay());
     const int logged_cases = check_recorded_factors();

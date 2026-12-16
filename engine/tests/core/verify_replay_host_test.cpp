@@ -303,6 +303,17 @@ void replay() {
     heads.remember(6, true);
     heads.begin(6);
     check(!heads.folded() && heads.pending(), "fallback recapture clears only fold flag");
+    heads.remember(8, true, true, true);
+    check(!heads.input_once(), "not a receipt before execution");
+    heads.begin(8);
+    heads.materialized();
+    check(heads.folded() && heads.input_once() && !heads.pending(), "staged input survives materialization");
+    heads.remember(8, false, true);
+    heads.begin(8);
+    check(heads.folded() && !heads.input_once(), "fold-only recapture cannot inherit an input receipt");
+    heads.remember(8, true, false, true);
+    heads.begin(8);
+    check(!heads.input_once(), "no input proof without fold coverage");
     unsigned flags[16 * 2]{};
     flags[11 * 2 + 1] = 1;
     flags[15 * 2] = 1;

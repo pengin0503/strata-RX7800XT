@@ -125,6 +125,7 @@ int main(int argc, char** argv) {
     }
     auto hw = wu;
     if (!exact && !hc_fp16::convert_matrix(hw.data(), hw.size())) std::abort();
+    Device<float> stage(fold ? D * TM + 8 : 1);
     Device<float> R(hr.size()), bo(hb.size()), inj(hi.size()), norm(hn.size()), scratch(D * TM),
                   lo(LR * TM), rs(HC * TM), io(HC * TM), mix(N * TM + 1);
     Device<uint16_t> down(wd.size()), up(wu.size()), inject(wi.size()), packed(hw.size()), converted(hw.size() + 16);
@@ -163,7 +164,8 @@ int main(int argc, char** argv) {
             // 0: canonical. Fold adds a canonical comparison before the
             // exact-Q8 mirror and compact (no canonical Up address) cases.
             const int last = exact && rows == 1 && mode != 3 ? (fold ? 3 : 2) : 1;
-            for (int variant = 0; variant <= last; ++variant) {
+            for (int variant = 0; variant <= last + int(fold); ++variant) {
+                const bool stage_try = fold && variant > last;
                 const bool f16 = paired_up ? paired_f16 : variant && !paired_down && !exact;
                 const bool active = exact && variant && rows <= (fold ? 3 : 1) && mode != 3;
                 if (exact && setenv("STRATA_RDNA_GR_STREAM", mode == 3 ? "1" : "0", 1)) return 1;
@@ -180,13 +182,14 @@ int main(int argc, char** argv) {
                 ck(hipMemsetAsync(mix.ptr, 0xa5, mix.n * sizeof(float), stream));
                 ck(hipMemsetAsync(quant.ptr, 0xa5, quant.n, stream));
                 ck(hipMemsetAsync(qcnt.ptr, 0, qcnt.n * sizeof(unsigned), stream));
+                if (stage_try) ck(hipMemsetAsync(stage.ptr, 0xa5, stage.n * sizeof(float), stream));
                 FusedGrArgs a[TM];
                 for (int t = 0; t < rows; ++t) {
                     a[t].R = a[t].R_out = R.ptr + t * D; a[t].apply = apply;
                     a[t].bo_prev = bo.ptr + t * N; a[t].inj_prev = inj.ptr + t * HC;
                     a[t].w_norm = norm.ptr; a[t].w_down = down.ptr;
                     a[t].w_up = f16 ? packed.ptr : up.ptr; a[t].up_fp16 = f16;
-                    if (exact && variant > int(fold)) {
+                    if (exact && !stage_try && variant > int(fold)) {
                         a[t].up_exact_q8 = true;
                         a[t].q8_up = view.ptr;
                         if (variant == 2 + int(fold)) a[t].w_up = nullptr;
@@ -203,8 +206,15 @@ int main(int argc, char** argv) {
                 hipGraphExec_t exec{};
                 if (capture) ck(hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal));
                 bool folded = true;  // Must be cleared on fallback, even for wider windows.
-                const bool wrote = fused_gr_read_multi(a, rows, scratch.ptr, stream, nullptr, 0,
-                                                       fold && variant ? &folded : nullptr);
+                HcInputStage input{stage_try ? stage.ptr + 4 : nullptr, size_t(rows) * D, true};
+                const bool wrote = stage_try
+                    ? fused_gr_read_multi_staged(a, rows, scratch.ptr, stream, nullptr, 0, &folded, input)
+                    : fused_gr_read_multi(a, rows, scratch.ptr, stream, nullptr, 0,
+                                          fold && variant ? &folded : nullptr);
+                if (stage_try && input.issued != (active && use_inject)) {
+                    std::fprintf(stderr, "HC input: dispatch mismatch T=%d mode=%d inject=%d\n", rows, mode, use_inject);
+                    return 1;
+                }
                 if (fold && variant && folded != active) {
                     std::fprintf(stderr, "HC fold: dispatch mismatch T=%d mode=%d variant=%d\n", rows, mode, variant);
                     return 1;
@@ -243,6 +253,16 @@ int main(int argc, char** argv) {
                         return 1;
                     }
                 }
+                if (stage_try) {
+                    std::vector<unsigned char> bytes;
+                    stage.append(bytes);
+                    const size_t end = input.issued ? (4 + input.elements) * sizeof(float) : 0;
+                    for (size_t j = 0; j < bytes.size(); ++j)
+                        if ((j < 4 * sizeof(float) || j >= end) && bytes[j] != 0xa5) {
+                            std::fprintf(stderr, "HC input: clobbered inactive byte %zu, T=%d\n", j, rows);
+                            return 1;
+                        }
+                }
                 if (fold && active) {
                     // The group scratch is often immediately followed by
                     // another live group. Check every byte beyond the gate plane.
@@ -266,7 +286,7 @@ int main(int argc, char** argv) {
             }
         }
     ck(hipStreamDestroy(stream));
-    std::puts(fold ? "HC fold: T1..3 BF16, T1 mirror/compact, stream and wider fallback, graph and native Q8_1 PASS" :
+    std::puts(fold ? "HC fold: T1..3 BF16 and input staging, T1 mirror/compact, stream and wider fallback, graph and native Q8_1 PASS" :
               exact ? "HC Up exact Q8: compact prefill + T1 replay + canonical wider/stream fallback, graph and native Q8_1 PASS" :
               paired_up ? "HC Up pair: BF16/FP16, no-counter, unaligned, graph and native Q8_1 bytes PASS" :
               paired_down ? "HC Down pair: raw partials, state, graph and Q8_1 bytes PASS"

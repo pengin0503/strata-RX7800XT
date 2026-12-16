@@ -69,6 +69,11 @@ tests Prefill GDN Gram sharing, the HC fold at T2/T3, and bounded CPU PLE
 key reuse as separate changes. Keep the physical A/B and quality gates.
 
 
+The [repeated-work follow-up](research/SWIFT_REPEATED_WORK_R16_2026_12_16.md)
+isolates GDN scan decay sharing, HC residual normalization reuse, and
+unused MTP confidence. Keep their A/B runs separate.
+
+
 ## Swift cache and kernel validation — 2026-12-15
 
 See the [per-layer cache screen](RX7800XT_MEASURED_LEDGER.md#2026-12-15--swift-per-layer-expert-cache-under-the-linux-display-cap) and [run data](bench-results/swift-cap-20261215.json). On native q4_lite Linux HIP with auto per-layer slots, compare unset vs `STRATA_VRAM_FIT_MODE=cap`. Leave it opt-in. Retain the existing allocation guard. The HIP-only prototype exceeded the card-wide limit and is rejected. Keep `STRATA_QSA_GATE_WAVE32` off by default.

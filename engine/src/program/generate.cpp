@@ -166,6 +166,7 @@
 #include "strata/spec/window_rule.hpp"
 #include "strata/spec/mtp_lookup_handoff.hpp"
 #include "strata/spec/wide_lookup_chain.hpp"
+#include "strata/spec/mtp_no_unused_prob.hpp"
 #include "strata/spec/draft_source.hpp"
 #include "strata/spec/suffix_drafter.hpp"
 #include "strata/spec/spec_start.hpp"
@@ -24904,6 +24905,23 @@ int main(int argc, char** argv) {
             !spec_cost && mtp_cum_thresh == 0.0 && o.spec_min_p == 0.0 && o.draft_conf <= 0.0 &&
             follow.empty() && t_cycle.empty() && !env_is_set("STRATA_SPEC_TRACE") &&
             mtp.enable_fixed_t3(o.tokens);
+        // Ordinary suffix lookup checks the first proposed ID, not its
+        // confidence. Keep the denominator whenever a policy, trace or
+        // another draft source can read it. Freeze before the first draw.
+        const int unused_probability_mode = mtp.stage_unused_probability_mode(strata::spec::mtp_unused_prob_mode(
+            std::getenv("STRATA_MTP_SKIP_UNUSED_PROB"), {
+                .serial_native_greedy = native_pack && use_mtp && !multi_gpu && stages.empty() && !peer.valid() &&
+                    o.batch == 0 && o.pipeline_windows < 2 && o.lookup_max_t == 0 && sp.greedy && !cli_phase.enabled,
+                .policy = spec_cost || gated_proposal || mtp.coupled() || mtp.prob(),
+                .diagnostic = !follow.empty() || !oracle.empty() || !t_cycle.empty() || o.spec_corrupt != 0 ||
+                    env_is_set("STRATA_SPEC_TRACE"),
+                .lookup_chain = o.lookup_chain != 0,
+                .other_drafter = spec_uses_df2 || chain_wide || mtp_lookup_on || fixed_t3,
+                .min_probability = o.spec_min_p,
+                .product_cut = o.draft_conf,
+                .cumulative_mass = mtp_cum_thresh,
+            }));
+        const bool omit_draft_probability = unused_probability_mode == 1;
         const bool cli_chain_fixed = env_is_set("STRATA_LOOKUP_CHAIN_FIXED");
         const char* const cli_dump_first_logits = std::getenv("STRATA_DUMP_FIRST_LOGITS");
         // the next round's drafts after a commit: the MTP chain, or the DFlash2 block from the committed rows' taps
@@ -24948,7 +24966,8 @@ int main(int argc, char** argv) {
                 return true;
             }
 #endif
-            return mtp.draft_long(T_, outv.data(), p, a_, drafts.data(), err, fixed_t3 ? nullptr : dprob.data(), (float) o.spec_min_p,
+            return mtp.draft_long(T_, outv.data(), p, a_, drafts.data(), err,
+                                  fixed_t3 || omit_draft_probability ? nullptr : dprob.data(), (float) o.spec_min_p,
                                   nullptr, (gated_proposal || chain_wide) ? &generation : nullptr);
         };
         int win_cap = o.spec;   // the widest window the VRAM allows (lowered on an out-of-memory capture, see below)
@@ -25044,14 +25063,15 @@ int main(int argc, char** argv) {
                 strata::spec::WindowRuleIn wr;
                 wr.use_mtp = use_mtp; wr.draft_on = draft_on; wr.df2_active = spec_uses_df2; wr.spec_cost = spec_cost; wr.first_window = first_window;
                 wr.chain_rows = chain_rows; wr.cap = S_mtp; wr.start = T; wr.spec_min_p = o.spec_min_p;
-                wr.draft_conf = o.draft_conf; wr.dprob = dprob.data();
+                wr.draft_conf = o.draft_conf; wr.dprob = omit_draft_probability ? nullptr : dprob.data();
                 T = strata::spec::choose_window(wr);
                 if (!first_window && use_mtp && !spec_uses_df2 && mtp_cum_thresh > 0.0) {
                     T = std::min(T, strata::spec::choose_cum_mtp_window(dprob.data(), S_mtp, mtp_cum_thresh));
                 }
             }
             if (first_window) T = 1;
-            std::copy(dprob.begin(), dprob.begin() + (std::ptrdiff_t) o.spec, dwin.begin());
+            if (!omit_draft_probability)
+                std::copy(dprob.begin(), dprob.begin() + (std::ptrdiff_t) o.spec, dwin.begin());
             if (!t_cycle.empty() && !first_window) T = t_cycle[(size_t) (rounds % (int64_t) t_cycle.size())];
             if (o.suffix_draft > 0 && !first_window) {
                 const auto cached = mtp_lookup.probe();
@@ -25357,6 +25377,7 @@ int main(int argc, char** argv) {
                          terminal_width, terminal_kept, (long long) terminal_before, terminal_commit.emitted);
         report_wide_lookup_chain(wide_chain_use);
         if (fixed_t3) mtp.report_fixed_t3();
+        mtp.report_unused_probability();
         if (mtp_lookup_on)
             std::fprintf(stderr, "strata MTP lookup: %lld neural rounds bypassed (generate)\n", (long long) mtp_lookup.bypasses());
         hashes.close();

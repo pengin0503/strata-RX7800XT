@@ -65,7 +65,8 @@ int main(int argc, char** argv) {
     cudaDeviceProp props{};
     ck(cudaGetDevice(&dev), "device"); ck(cudaGetDeviceProperties(&props, dev), "props");
 #if defined(__linux__)
-    if ((std::getenv("GDN_BENCH_REG_CHECK") || std::getenv("GDN_BENCH_GRAM_CHECK")) &&
+    const bool check_decay = std::getenv("GDN_BENCH_DECAY_CHECK") != nullptr;
+    if ((std::getenv("GDN_BENCH_REG_CHECK") || std::getenv("GDN_BENCH_GRAM_CHECK") || check_decay) &&
         (!strata::kernels::gfx_arch_is(props.gcnArchName, "gfx1101") || props.warpSize != 32)) return 77;
 #endif
     std::printf("device=%s CUs=%d\n", props.gcnArchName, props.multiProcessorCount);
@@ -102,27 +103,30 @@ int main(int argc, char** argv) {
         ck(cudaMemcpy(dstate, state0.data(), state0.size() * 4, cudaMemcpyHostToDevice), "reset");
     };
 #if defined(__linux__)
-    if (std::getenv("GDN_BENCH_GRAM_CHECK")) {
+    if (std::getenv("GDN_BENCH_GRAM_CHECK") || check_decay) {
+        const char* trial = check_decay ? "decay" : "Gram";
         using namespace strata::prefill;
         if (setenv("STRATA_GDN_CHUNKED", "1", 1) || setenv("STRATA_GDN_FUSE_GFX11", "1", 1) ||
             setenv("STRATA_GDN_FUSE", "1", 1) || setenv("STRATA_GDN_CHUNKED_MIN", "2048", 1) ||
             setenv("STRATA_GDN_MMA", "0", 1) || setenv("STRATA_GDN_CHUNKED_SPLIT", "0", 1) ||
             setenv("STRATA_RDNA3_WMMA_SWIZZLE", "0", 1)) return 2;
         for (int64_t T : lens) {
-            // T/P live at the start of dy, before the unchanged scan; compare
+            // T/P live at the start of dy, before the scan; compare
             // the padded last chunk as well as every output, state and history.
             const size_t tp_bytes = size_t((T + 15) / 16) * HV * 512 * sizeof(uint16_t);
             const size_t cells = size_t(T) * ld + 8;
             gdn_gates(dab, ddt, dssm, dgate, dbeta, T, nullptr);
             auto run = [&](bool once) {
-                if (setenv("STRATA_PF_GDN_GRAM_ONCE", once ? "1" : "0", 1)) return false;
+                if (setenv("STRATA_PF_GDN_GRAM_ONCE", !check_decay && once ? "1" : "0", 1) ||
+                    setenv("STRATA_PF_GDN_DECAY_ONCE", check_decay && once ? "1" : "0", 1)) return false;
                 reset();
                 ck(cudaMemset(dy, once ? 0xaa : 0x55, tp_bytes), "poison TP");
                 ck(cudaMemset(dy16, 0x5a, cells * 2), "protect padding");
-                GdnGramRoute route = GdnGramRoute::other;
+                GdnOnceRoute gram{}, decay{};
                 return gdn_conv_recurrence_fused(dhist, dqkv, dcw, dh, dstate, dgate, dbeta, dz, dgamma,
-                                                1e-6f, 1e-6f, dy, dy16, T, nullptr, ld, &route) &&
-                       route == (once ? GdnGramRoute::once : GdnGramRoute::control);
+                                                1e-6f, 1e-6f, dy, dy16, T, nullptr, ld, &gram, &decay) &&
+                       gram == (!check_decay && once ? GdnOnceRoute::once : GdnOnceRoute::control) &&
+                       decay == (check_decay && once ? GdnOnceRoute::once : GdnOnceRoute::control);
             };
             if (!run(false)) return 2;
             const auto tp = down(reinterpret_cast<const uint8_t*>(dy), tp_bytes);
@@ -133,12 +137,12 @@ int main(int argc, char** argv) {
             if (tp != down(reinterpret_cast<const uint8_t*>(dy), tp_bytes) || out != got ||
                 std::memcmp(state.data(), down(dstate, S * ROW).data(), state.size() * sizeof(float)) ||
                 std::memcmp(hist.data(), down(dhist, C * 3).data(), hist.size() * sizeof(float))) {
-                std::fprintf(stderr, "GDN Gram mismatch T=%lld\n", (long long) T);
+                std::fprintf(stderr, "GDN %s mismatch T=%lld\n", trial, (long long) T);
                 return 1;
             }
             for (size_t i = 0; i < cells; ++i)
                 if ((i % ld >= ROW || i >= size_t(T) * ld) && got[i] != 0x5a5a) return 1;
-            std::printf("PASS GDN Gram once T=%lld TP=%zu bytes\n", (long long) T, tp_bytes);
+            std::printf("PASS GDN %s once T=%lld TP=%zu bytes\n", trial, (long long) T, tp_bytes);
         }
         return 0;
     }

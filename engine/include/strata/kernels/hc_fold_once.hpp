@@ -23,6 +23,48 @@ inline constexpr bool permitted(hc_up_exact_q8::Reader reader, bool gfx1101, boo
     return !fp16 && !scaled && reader.accepts(gfx1101, n, hc, lr, true);
 }
 
+inline bool input_requested(const char* value, bool fold, int64_t words_per_row) {
+    return fold && value && value[0] == '1' && !value[1] && words_per_row == 8192;
+}
+
+// Only borrow an entire row-aligned plane. The verifier owns the lifetime
+// of the Q|gate tile; also reject overlaps before any in-place residual write.
+inline bool input_valid(const HcInputStage& stage, int rows, int rw, const FusedGrArgs* a, const float* scratch) {
+    constexpr size_t n = 2048, d = 4*n;
+    const auto base = reinterpret_cast<uintptr_t>(stage.data);
+    if (!base || (base & 15) || rows < 1 || rows > 3 || rw != 2 || stage.elements < rows*d) return false;
+    const size_t bytes = rows*d*sizeof(float);
+    if (base > UINTPTR_MAX - bytes) return false;
+    const auto overlaps = [=](const void* ptr, size_t length) {
+        const auto start = reinterpret_cast<uintptr_t>(ptr);
+        return ptr && (start < base ? base - start < length : start - base < bytes);
+    };
+    if (overlaps(scratch, bytes) || overlaps(a->w_norm, d*sizeof(float)) ||
+        overlaps(a->w_down, d*256*sizeof(uint16_t)) || overlaps(a->w_up, d*256*sizeof(uint16_t)) ||
+        !a->w_inject || overlaps(a->w_inject, d*4*sizeof(uint16_t))) return false;
+    for (int k = 0; k < rows; ++k) {
+        const auto& r = a[k];
+        if ((r.apply && (r.R != r.R_out || (reinterpret_cast<uintptr_t>(r.R_out) & 15u))) ||
+            r.s_down || r.s_up || r.q8_down || r.q8_up || r.q8_inject || r.up_fp16 ||
+            overlaps(r.R, d*sizeof(float)) || overlaps(r.R_out, d*sizeof(float)) ||
+            overlaps(r.bo_prev, n*sizeof(float)) || overlaps(r.inj_prev, 4*sizeof(float)) ||
+            overlaps(r.inject_out, 4*sizeof(float)) || overlaps(r.rs, 4*sizeof(float)) ||
+            overlaps(r.lo, 256*sizeof(float)) || overlaps(r.mixed, n*sizeof(float)) ||
+            overlaps(r.q8_mixed, n/32*36) || overlaps(r.q8_cnt, n/32*sizeof(unsigned))) return false;
+    }
+    return true;
+}
+
+#if defined(__HIPCC__)
+__host__ __device__ __forceinline__
+#else
+inline
+#endif
+float input_word(float& r, float norm, bool apply, float b, float gate) {
+    if (apply) r = fmaf(b, gate, r);
+    return r * norm;
+}
+
 // A launch check is not a timing or parity result. Require each half in
 // each layer exactly once per group within one record_window. In particular
 // a split T=3 window needs both its two-row and its one-row dispatches.

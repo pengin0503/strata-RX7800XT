@@ -76,8 +76,8 @@ class VerifyReplayHeads {
 public:
     // HC coverage belongs to this executable, not to the capture thread:
     // eager capture of a different QSA selector may never be replayed.
-    void remember(Exec exec, bool bitplane, bool folded = false) {
-        if (bitplane || folded) flags_[exec] = {bitplane, folded};
+    void remember(Exec exec, bool bitplane, bool folded = false, bool input = false) {
+        if (bitplane || folded) flags_[exec] = {bitplane, folded, input && folded};
         else forget(exec);
     }
     void forget(Exec exec) { if (!flags_.empty()) flags_.erase(exec); }
@@ -87,9 +87,10 @@ public:
     }
     bool pending() const { return current_.lazy; }
     bool folded() const { return current_.folded; }
+    bool input_once() const { return current_.input; }
     void materialized() const { current_.lazy = false; }
 private:
-    struct Flags { bool lazy = false, folded = false; };
+    struct Flags { bool lazy = false, folded = false, input = false; };
     std::map<Exec, Flags> flags_;
     mutable Flags current_{};
 };

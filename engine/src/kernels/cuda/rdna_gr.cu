@@ -33,7 +33,7 @@ namespace strata::kernels {
 
 bool rdna_gr_enabled();
 void rdna_gr_read_multi(const FusedGrArgs* a, int n_tok, float* scratch, void* stream,
-                        unsigned long long* sb, int si, const uint8_t* exact_up, bool* fold_once);
+                        unsigned long long* sb, int si, const uint8_t* exact_up, bool* fold_once, HcInputStage* input);
 void rdna_gr_init();
 
 #if defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_HIP_GFX906)
@@ -218,69 +218,51 @@ __device__ __forceinline__ void stage_down_xs(const RdnaGr& m, float (&xs)[T][H]
     }
 }
 
+// The RW2 Down grid previously reconstructed R' * w_norm in each
+// of 17 row groups. Up then reconstructed it again to write R'. Preserve
+// Down's rg==0 lane/tree for the sum of squares, and publish both values
+// once. A whole half is dead before QSA uses this plane on the same stream.
+template<int Half>
+__global__ void STRATA_GR_LAUNCH_BOUNDS(TH, 2) rdna_gr_input_once(RdnaGr m, float* input) {
+    static_assert(Half == H && Half == TH * 4);
+    __shared__ __align__(16) float sq[WV];
+    const int slice = blockIdx.x, k = blockIdx.y, t = threadIdx.x;
+    const int c = slice >> 1, h = slice & 1;
+    const auto& a = m.a[k];
+    const float gate = a.apply ? 2.0f * sigm(a.inj_prev[c] / (float) HC) : 0.0f;
+    const int i = slice * H + t * 4;
+    float4 r = __ldg(reinterpret_cast<const float4*>(a.R + i));
+    const float4 b = a.apply ? __ldg(reinterpret_cast<const float4*>(a.bo_prev + h * H + t * 4))
+                             : make_float4(0.f, 0.f, 0.f, 0.f);
+    const float4 w = __ldg(reinterpret_cast<const float4*>(a.w_norm + i));
+    const float4 x = make_float4(hc_fold_once::input_word(r.x, w.x, a.apply, b.x, gate),
+                                 hc_fold_once::input_word(r.y, w.y, a.apply, b.y, gate),
+                                 hc_fold_once::input_word(r.z, w.z, a.apply, b.z, gate),
+                                 hc_fold_once::input_word(r.w, w.w, a.apply, b.w, gate));
+    if (a.apply) *reinterpret_cast<float4*>(a.R_out + i) = r;
+    *reinterpret_cast<float4*>(input + k * D + i) = x;
+    const float v = wsum(fmaf(r.w, r.w, fmaf(r.z, r.z, fmaf(r.y, r.y, fmaf(r.x, r.x, 0.0f)))));
+    if (!(t & 31)) sq[t >> 5] = v;
+    STRATA_HIP_LDS_BARRIER();
+    if (t == 0) {
+        float sum = 0.f;
+#pragma unroll
+        for (int wv = 0; wv < WV; ++wv) sum += sq[wv];
+        m.ss[k * 2 * HC + slice] = sum;
+    }
+}
+
 template <int T, int RW, bool Pair = false>
 __global__ void STRATA_GR_LAUNCH_BOUNDS((Pair ? hc_down_pair::kPairThreads : TH), (T <= 4 ? 2 : 1)) rdna_gr_down(RdnaGr m) {
-    __shared__ __align__(16) float xs[T][H];
-    __shared__ __align__(16) float sq[WV][T];
-    static_assert(sizeof(xs) + sizeof(sq) <= kGfx1101MaxLdsBytes,
-                  "rdna_gr_down LDS exceeds gfx1101 64 KB/CU");
-    const int t = threadIdx.x, lane = t & 31, wv = t >> 5;
-    const int rg = blockIdx.x, slice = blockIdx.y, c = slice >> 1, h = slice & 1;
-    static_assert(LR % RW == 0 && HC % RW == 0); // no wave straddles an active row boundary
-    const int first_row = (Pair ? hc_down_pair::first_row(rg, wv, RW, hc_down_pair::wave_count(true))
-                                   : (rg * WV + wv) * RW);
-    const int active_rows = m.a[0].w_inject ? PR : LR;
-    const bool active = first_row < active_rows;
-    uint4 wv4[RW][HQ];
-    if (active) {
-#pragma unroll
-        for (int r = 0; r < RW; ++r) {
-            const int row = first_row + r;
-            const uint16_t* wbase = row < LR ? m.a[0].w_down + (size_t) row * D
-                                              : m.a[0].w_inject + (size_t) (row - LR) * D;
-            const uint4* w4 = reinterpret_cast<const uint4*>(wbase + c * N + h * H);
-#pragma unroll
-            for (int q = 0; q < HQ; ++q) wv4[r][q] = ntload(w4 + lane + 32 * q);
-        }
-    }
-    stage_down_xs<T, Pair>(m, xs, sq, rg, slice);
-    // All threads must participate in the staging barrier. Only after it
-    // may an entire inactive wave (no weights initialized) leave the grid.
-    if (!active) return;
-#pragma unroll 1
-    for (int k0 = 0; k0 < T; k0 += 2) {
-        const bool two = k0 + 1 < T;
-        float acc0[RW], acc1[RW];
-#pragma unroll
-        for (int r = 0; r < RW; ++r) { acc0[r] = 0.0f; acc1[r] = 0.0f; }
-#pragma unroll
-        for (int q = 0; q < HQ; ++q) {
-            const int j = (lane + 32 * q) * 8;
-            const float4 a0 = *reinterpret_cast<const float4*>(&xs[k0][j]);
-            const float4 a1 = *reinterpret_cast<const float4*>(&xs[k0][j + 4]);
-            float4 b0 = make_float4(0.f, 0.f, 0.f, 0.f), b1 = b0;
-            if (two) {
-                b0 = *reinterpret_cast<const float4*>(&xs[k0 + 1][j]);
-                b1 = *reinterpret_cast<const float4*>(&xs[k0 + 1][j + 4]);
-            }
-#pragma unroll
-            for (int r = 0; r < RW; ++r) {
-                acc0[r] = dot8(wv4[r][q], a0, a1, acc0[r]);
-                if (two) acc1[r] = dot8(wv4[r][q], b0, b1, acc1[r]);
-            }
-        }
-#pragma unroll
-        for (int r = 0; r < RW; ++r) {
-            const int row = (Pair ? hc_down_pair::first_row(rg, wv, RW, hc_down_pair::wave_count(true))
-                                   : (rg * WV + wv) * RW) + r;
-            const float v0 = wsum(acc0[r]);
-            if (lane == 0) m.part[((size_t) k0 * 2 * HC + slice) * PR + row] = v0;
-            if (two) {
-                const float v1 = wsum(acc1[r]);
-                if (lane == 1) m.part[((size_t) (k0 + 1) * 2 * HC + slice) * PR + row] = v1;
-            }
-        }
-    }
+    constexpr bool Staged = false;
+#include "rdna_gr_down_body.inl"
+}
+
+template<int T>
+__global__ void STRATA_GR_LAUNCH_BOUNDS(TH, 2) rdna_gr_down_staged(RdnaGr m) {
+    constexpr int RW = 2;
+    constexpr bool Pair = false, Staged = true;
+#include "rdna_gr_down_body.inl"
 }
 
 template <int T>
@@ -492,7 +474,7 @@ __global__ void STRATA_GR_LAUNCH_BOUNDS(TH, 2) rdna_gr_fold_once(RdnaGr m) {
         a.inject_out[t] = hc_fold_once::reduce<PR>(p + LR + t, rs);
 }
 
-template <int T, bool A8 = false, bool F16 = false, int Cols = UC, bool Exact = false, bool Folded = false>
+template <int T, bool A8 = false, bool F16 = false, int Cols = UC, bool Exact = false, bool Folded = false, bool Staged = false>
 __device__ __forceinline__ void up_body(const RdnaGr& m, const int bx, const uint8_t* exact_up = nullptr) {
     constexpr int Threads = Cols * HC * 4;
     static_assert(Cols == UC || (Cols == 32 && !A8 && T <= 3));
@@ -548,7 +530,7 @@ __device__ __forceinline__ void up_body(const RdnaGr& m, const int bx, const uin
         if (t < T * HC) {
             const int k = t / HC, cs = t - k * HC;
             rs[k][cs] = m.a[k].rs[cs];
-            gw[k][cs] = m.ss[hc_fold_once::gate_index(T, k, cs)];
+            if constexpr (!Staged) gw[k][cs] = m.ss[hc_fold_once::gate_index(T, k, cs)];
         }
 #pragma unroll
         for (int k = 0; k < T; ++k)
@@ -607,16 +589,21 @@ __device__ __forceinline__ void up_body(const RdnaGr& m, const int bx, const uin
         acc[k] = wsum4_xor(a);
     }
     if (q == 0) {
-        const float wn = __ldg(m.a[0].w_norm + i);
+        const float wn = Staged ? 1.0f : __ldg(m.a[0].w_norm + i);
 #pragma unroll
         for (int k = 0; k < T; ++k) {
             const FusedGrArgs& a = m.a[k];
             float r = __ldg(a.R + i);
-            if (a.apply) {
-                r = fmaf(a.bo_prev[d], gw[k][c], r);
-                a.R_out[i] = r;
+            if constexpr (Staged) {
+                static_assert(Folded && !Exact);
+                g[k][c][dd] = r * rs[k][c] * sigm(acc[k]);
+            } else {
+                if (a.apply) {
+                    r = fmaf(a.bo_prev[d], gw[k][c], r);
+                    a.R_out[i] = r;
+                }
+                g[k][c][dd] = r * wn * rs[k][c] * sigm(acc[k]);
             }
-            g[k][c][dd] = r * wn * rs[k][c] * sigm(acc[k]);
         }
     }
     STRATA_HIP_LDS_BARRIER();
@@ -651,6 +638,11 @@ __global__ void STRATA_GR_LAUNCH_BOUNDS(TH, 2) rdna_gr_up_exact_q8(RdnaGr m, con
 template<int T, bool Exact>
 __global__ void STRATA_GR_LAUNCH_BOUNDS(TH, 2) rdna_gr_up_folded(RdnaGr m, const uint8_t* exact_up) {
     up_body<T, false, false, UC, Exact, true>(m, blockIdx.x, exact_up);
+}
+
+template<int T>
+__global__ void STRATA_GR_LAUNCH_BOUNDS(TH, 2) rdna_gr_up_staged(RdnaGr m) {
+    up_body<T, false, false, UC, false, true, true>(m, blockIdx.x);
 }
 
 template <int T, bool F16>
@@ -926,7 +918,7 @@ hc_up_exact_q8::Reader gr_reader() {
 
 template <int T>
 void launch_gr(const RdnaGr& m, cudaStream_t st, unsigned long long* sb, int si, int dev,
-               const uint8_t* exact_up = nullptr, bool* fold_once = nullptr) {
+               const uint8_t* exact_up = nullptr, bool* fold_once = nullptr, HcInputStage* input = nullptr) {
     const bool scaled = m.a[0].s_down != nullptr && m.a[0].s_up != nullptr;
     const auto reader = scaled ? hc_up_exact_q8::Reader{} : gr_reader<T>();
     const bool compact = !m.a[0].w_up;
@@ -968,6 +960,38 @@ void launch_gr(const RdnaGr& m, cudaStream_t st, unsigned long long* sb, int si,
     const bool fine_up = reader.fine;
     const int rw = gr_down_rw_requested();
     const int rows = m.a[0].w_inject ? PR : LR;
+    if constexpr (T <= 3 && N == 2048 && LR == 256 && HC == 4) {
+        if (input && fold_once && !use_exact &&
+            hc_fold_once::permitted(reader, rdna_gr_is_gfx1101(dev), m.a[0].up_fp16, scaled, N, HC, LR) &&
+            hc_fold_once::input_valid(*input, T, rw, m.a, m.part)) {
+            // Check every producer before enqueuing a consumer. The caller
+            // checks the error slot, so do not clear it or retry after R'.
+            rdna_gr_input_once<H><<<dim3(2 * HC, T), TH, 0, st>>>(m, input->data);
+            if (hipPeekAtLastError() != hipSuccess) return;
+            // Only this local launch packet changes. Down and Up now see
+            // R' * w_norm; do not evaluate the injection gate a second time.
+            auto prepared = m;
+            for (int k = 0; k < T; ++k) {
+                prepared.a[k].R = input->data + k * D;
+                prepared.a[k].apply = false;
+            }
+            rdna_gr_down_staged<T><<<dim3((PR + 2 * WV - 1) / (2 * WV), 2 * HC), TH, 0, st>>>(prepared);
+            if (hipPeekAtLastError() != hipSuccess) return;
+            if (sb) gpu_stamp(sb, si + 1, st);
+            rdna_gr_fold_once<T><<<T, TH, 0, st>>>(prepared);
+            if (hipPeekAtLastError() != hipSuccess) return;
+            rdna_gr_up_staged<T><<<UB, TH, 0, st>>>(prepared);
+            if (hipPeekAtLastError() != hipSuccess) return;
+            if (hc_up_pair::separate_pack(m.a[0].q8_mixed != nullptr, m.a[0].q8_cnt != nullptr, false)) {
+                rdna_gr_pack_rows<<<dim3(N / TH, T), TH, 0, st>>>(m);
+                if (hipPeekAtLastError() != hipSuccess) return;
+            }
+            *fold_once = input->issued = true;
+            strata::dispatch::kernel(strata::dispatch::kHc, 49, 1, LR, D, T);
+            strata::dispatch::kernel(strata::dispatch::kHc, 50, 1, D, LR, T);
+            return;
+        }
+    }
     bool paired = false;
     if constexpr (T == 1 && N == 2048 && LR == 256 && HC == 4) {
         const bool requested = reader.down_pair;
@@ -1099,7 +1123,7 @@ void rdna_gr_init() {
 }
 
 void rdna_gr_read_multi(const FusedGrArgs* a, int n_tok, float* scratch, void* stream,
-                        unsigned long long* sb, int si, const uint8_t* exact_up, bool* fold_once) {
+                        unsigned long long* sb, int si, const uint8_t* exact_up, bool* fold_once, HcInputStage* input) {
     RdnaGr m;
     for (int t = 0; t < n_tok; ++t) m.a[t] = a[t];
     m.part = scratch;
@@ -1115,9 +1139,9 @@ void rdna_gr_read_multi(const FusedGrArgs* a, int n_tok, float* scratch, void* s
     m.vec4_sum = a[0].q8_mixed && rdna_gr_is_gfx1101(dev) && mmvq_env_flag("STRATA_Q81_VEC4", true);
     cudaStream_t st = (cudaStream_t) stream;
     switch (n_tok) {
-        case 1: launch_gr<1>(m, st, sb, si, dev, exact_up, fold_once); break;
-        case 2: launch_gr<2>(m, st, sb, si, dev, nullptr, fold_once); break;
-        case 3: launch_gr<3>(m, st, sb, si, dev, nullptr, fold_once); break;
+        case 1: launch_gr<1>(m, st, sb, si, dev, exact_up, fold_once, input); break;
+        case 2: launch_gr<2>(m, st, sb, si, dev, nullptr, fold_once, input); break;
+        case 3: launch_gr<3>(m, st, sb, si, dev, nullptr, fold_once, input); break;
         case 4: launch_gr<4>(m, st, sb, si, dev); break;
         case 5: launch_gr<5>(m, st, sb, si, dev); break;
         case 6: launch_gr<6>(m, st, sb, si, dev); break;
@@ -1131,7 +1155,7 @@ void rdna_gr_read_multi(const FusedGrArgs* a, int n_tok, float* scratch, void* s
 bool rdna_gr_enabled() { return false; }
 bool rdna_gr_up_fp16_supported() { return false; }
 bool rdna_gr_up_exact_q8_supported(bool) { return false; }
-void rdna_gr_read_multi(const FusedGrArgs*, int, float*, void*, unsigned long long*, int, const uint8_t*, bool*) {}
+void rdna_gr_read_multi(const FusedGrArgs*, int, float*, void*, unsigned long long*, int, const uint8_t*, bool*, HcInputStage*) {}
 void rdna_gr_init() {}
 
 #endif

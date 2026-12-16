@@ -916,3 +916,21 @@ One server per arm, control first. Send `GEN 256 temperature=0 <comma-separated 
 Then use GEN 384, special tokens enabled, template `<|im_start|>user\n{prompt}<|im_end|>\n<|im_start|>assistant\n<think></think>`. Time through DONE excluding load, count all T records including emitted stop tokens. All 15 paired hashes identical, all stopped naturally. Both passed 13/15 on strata_task_bench_v1 Japanese (6/6 heuristic score ≥80 without hard flags), reasoning (6/6 score_reason) and three Python stdout predictions (1/3 exact using held_out.prefix plus trace_cases source). No generated code execution. Both emitted 2371 tokens. Total 40.373 → 36.673 s, median first token 299.762 → 278.226 ms.
 
 Separate candidate server, ten additional Python predictions, same budget, alternating variant order by case. Strip trailing im_end and surrounding whitespace before exact matching. Plain → extra verification instruction before prefix gave 2 → 1 correct, 545 → 815 input tokens, 163 → 200 output tokens, 4.834 → 7.797 s total. Reject this prompt. No demonstrated task-quality improvement. Cases now used for diagnosis need fresh holdouts for adoption.
+
+## 2026-12-16 — Native GGUF dense/head adapters with matched MTP
+
+[Conversion and CLI](NATIVE_LORA.md) and [individual task records](bench-results/native-lora-20261216.json). Same 15 prompts, scoring, direct Q8_0 PLE, cache, executable and display cap as the Swift T1 entry. Original plain data reused from that entry. Fresh process per additional arm, experiment order Japanese-Fix MTP, Japanese-Fix plain, zero-scale MTP, original MTP, STEM MTP. One sweep, greedy GEN 384 with no prompt reuse. Time from request through DONE excludes loading and conversion. Decode rate divides committed tokens by summed server decode seconds. First conversion of Japanese-Fix zero scale overlapped part of the first MTP process, so timing differences between adapters need serial repeats.
+
+Japanese-Fix scale 1 covered 24 dense projections and output.weight. Head subset size rose from 152.7 to 197.8 MiB. Original and Japanese-Fix both changed six output hashes between T1 and MTP on the same tasks. T1 and T3 differ in execution settings as well as drafting. No causal attribution to LoRA or to an earlier divergence. Zero scale and scale 1 on MTP differed in ten hashes with equal aggregate pass counts. A Super-LoRA r8 top12 attempt stopped at unsupported ssm_alpha, without publishing partial weights. STEM RFT v4 uses 12 attention projections. Its initial all-Q8 conversion failed at blk.11.attn_k. Preserving dense BF16 source format for canonical BF16 entries fixed the pack mismatch.
+
+| Arm | Passed | Length stops | Output tokens | Total seconds | Accepted / offered | Decode tok/s |
+|---|---:|---:|---:|---:|---:|---:|
+| base_plain | 13/15 | 0 | 2371 | 36.673 | 0 / 0 | — |
+| base_mtp | 10/15 | 2 | 2446 | 28.766 | 1319 / 2224 | 106.97 |
+| zero_mtp | 10/15 | 2 | 2364 | 29.000 | 1253 / 2192 | 102.97 |
+| fix_plain | 11/15 | 1 | 2272 | 36.974 | 0 / 0 | 71.45 |
+| fix_mtp | 10/15 | 2 | 2356 | 27.714 | 1282 / 2118 | 108.74 |
+| stem_mtp | 11/15 | 2 | 2274 | 25.848 | 1266 / 1986 | 114.35 |
+| stem_plain | 10/15 | 1 | 2292 | 37.591 | 0 / 0 | 72.50 |
+
+STEM plain ran last. No changes to defaults. No new KLD, Needle, long-run or independent task-quality qualification. MemorySwapMax=0, pswpin/out zero and no expert file traffic reported in measured requests. New target comparisons include quantization effects. The previous baseline lacks per-task decode_ms.

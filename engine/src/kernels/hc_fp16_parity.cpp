@@ -75,7 +75,8 @@ int main(int argc, char** argv) {
     const auto dispatches = [paired_up, exact, fold](int rows) {
         const auto j = strata::dispatch::Stats::get().json();
         const auto key = fold ?
-            j.find("\"cat\": 3, \"var\": 49, \"type\": 1, \"ncols\": 1, \"n_in\": 256, \"n_out\": 8192") :
+            j.find("\"cat\": 3, \"var\": 49, \"type\": 1, \"ncols\": " + std::to_string(rows) +
+                   ", \"n_in\": 256, \"n_out\": 8192") :
             exact ?
             j.find("\"cat\": 3, \"var\": 46, \"type\": 1, \"ncols\": 1, \"n_in\": 256, \"n_out\": 8192") :
             paired_up ?
@@ -151,20 +152,20 @@ int main(int argc, char** argv) {
         }
     }
     for (int rows : {1, 2, 3, TM}) for (bool apply : {false, true}) for (bool use_inject : {false,true})
-        for (bool paired_f16 : {false, true}) for (int mode : {0, 1, 2, 3}) {
+        for (bool paired_f16 : {false, true}) for (int mode = 0; mode <= (fold ? 4 : 3); ++mode) {
             if (!paired_up && (paired_f16 || (!exact && mode > 1))) continue;
             // No output; ordinary counters; reversed MTP destinations;
-            // counter-free with mixed misaligned for a float4 load.
+            // misaligned counter-free stream fallback (3) and folded (4).
             const bool use_q8 = mode != 0, counter = mode == 1;
             const auto slot = [=](int t) { return mode == 2 ? rows - 1 - t : t; };
-            float* const mixed = mix.ptr + (mode == 3 ? 1 : 0);
+            float* const mixed = mix.ptr + (mode >= 3 ? 1 : 0);
             std::vector<unsigned char> oracle;
             // 0: canonical. Fold adds a canonical comparison before the
             // exact-Q8 mirror and compact (no canonical Up address) cases.
             const int last = exact && rows == 1 && mode != 3 ? (fold ? 3 : 2) : 1;
             for (int variant = 0; variant <= last; ++variant) {
                 const bool f16 = paired_up ? paired_f16 : variant && !paired_down && !exact;
-                const bool active = exact && variant && rows == 1 && mode != 3;
+                const bool active = exact && variant && rows <= (fold ? 3 : 1) && mode != 3;
                 if (exact && setenv("STRATA_RDNA_GR_STREAM", mode == 3 ? "1" : "0", 1)) return 1;
                 if (paired_down &&
                     setenv("STRATA_RDNA_GR_DOWN_PAIR", variant ? "1" : "0", 1) != 0) return 1;
@@ -242,6 +243,19 @@ int main(int argc, char** argv) {
                         return 1;
                     }
                 }
+                if (fold && active) {
+                    // The group scratch is often immediately followed by
+                    // another live group. Check every byte beyond the gate plane.
+                    std::vector<unsigned char> bytes;
+                    scratch.append(bytes);
+                    const size_t used = size_t(rows) * (2 * HC * (LR + HC) + 3 * HC) * sizeof(float);
+                    for (size_t j = used; j < bytes.size(); ++j) {
+                        if (bytes[j] != 0xa5) {
+                            std::fprintf(stderr, "HC fold: clobbered scratch byte %zu, T=%d\n", j, rows);
+                            return 1;
+                        }
+                    }
+                }
                 if (paired_down) scratch.append(have);
                 if (!variant) oracle.swap(have);
                 else if (oracle != have) {
@@ -252,7 +266,7 @@ int main(int argc, char** argv) {
             }
         }
     ck(hipStreamDestroy(stream));
-    std::puts(fold ? "HC fold once: BF16, mirror, compact, stream and wider fallback, graph and native Q8_1 PASS" :
+    std::puts(fold ? "HC fold: T1..3 BF16, T1 mirror/compact, stream and wider fallback, graph and native Q8_1 PASS" :
               exact ? "HC Up exact Q8: compact prefill + T1 replay + canonical wider/stream fallback, graph and native Q8_1 PASS" :
               paired_up ? "HC Up pair: BF16/FP16, no-counter, unaligned, graph and native Q8_1 bytes PASS" :
               paired_down ? "HC Down pair: raw partials, state, graph and Q8_1 bytes PASS"

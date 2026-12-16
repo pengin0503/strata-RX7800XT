@@ -64,6 +64,10 @@ separates terminal-layer history-only Prefill, shared low-rank HC input,
 and one-shot final commit removal. Check each receipt and exact output
 before any default change.
 
+The [shared-input follow-up](research/SWIFT_SHARED_INPUT_MATH_R15_2026_12_16.md)
+tests Prefill GDN Gram sharing, the HC fold at T2/T3, and bounded CPU PLE
+key reuse as separate changes. Keep the physical A/B and quality gates.
+
 
 ## Swift cache and kernel validation — 2026-12-15
 

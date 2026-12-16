@@ -731,9 +731,10 @@ void gdn_recurrence(float* state, const float* h, const float* gate, const float
 
 bool gdn_conv_recurrence_fused(float* history, const float* qkv, const float* conv_w, float* hbuf, float* state, const float* gate,
                                const float* beta, const float* z, const float* gamma, float eps, float l2eps, float* y,
-                               uint16_t* y16, int64_t T, void* stream, int64_t ld16) {
+                               uint16_t* y16, int64_t T, void* stream, int64_t ld16, GdnGramRoute* gram) {
+    if (gram) *gram = GdnGramRoute::other;
 #if defined(__HIPCC__)
-    return gdn_fused_impl(history, qkv, conv_w, hbuf, state, gate, beta, z, gamma, eps, l2eps, y, y16, T, stream, ld16);
+    return gdn_fused_impl(history, qkv, conv_w, hbuf, state, gate, beta, z, gamma, eps, l2eps, y, y16, T, stream, ld16, gram);
 #else
     (void) history; (void) qkv; (void) conv_w; (void) hbuf; (void) state; (void) gate; (void) beta; (void) z; (void) gamma; (void) eps;
     (void) l2eps; (void) y; (void) y16; (void) T; (void) stream; (void) ld16;

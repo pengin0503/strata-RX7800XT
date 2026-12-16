@@ -91,7 +91,7 @@ constexpr int kFusedGrMaxT = 8;
 /// A window of more than kFusedGrMaxT tokens is read in slices of at most kFusedGrMaxT (every token's outputs are
 /// strictly its own, so the slices are bitwise the one read); `a` and `xn_scratch` hold up to kFusedGrWideT tokens.
 constexpr int kFusedGrWideT = kWindowMaxT;
-/// Non-null fold_once requests the ordinary T=1 verifier's fold experiment;
+/// Non-null fold_once requests the T=1..3 verifier's fold experiment on this group;
 /// the caller receives false on fallback. The host pointer is never captured.
 /// Returns true when it also wrote the q8_1 images (every token's q8_mixed set and this read supports it).
 bool fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, void* stream,

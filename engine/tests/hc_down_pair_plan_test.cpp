@@ -149,15 +149,20 @@ static void check_exact_up() {
 static void check_fold_once() {
     namespace fold = strata::kernels::hc_fold_once;
     using strata::kernels::hc_up_exact_q8::Reader;
-    check(!fold::requested(nullptr, 1, false, 0, 40, 40), "fold default off");
-    for (const char* flag : {"", "0", "true", "10", "1x", " 1"})
-        check(!fold::requested(flag, 1, false, 0, 40, 40), "strict fold flag");
     for (int rows = 0; rows <= 16; ++rows) {
-        check(fold::requested("1", rows, false, 0, 40, 40) == (rows == 1), "full T=1 window only");
-        check(!fold::requested("1", rows, true, 0, 40, 40), "no batch");
+        check(!fold::requested(nullptr, nullptr, rows, false, 0, 40, 40), "fold default off");
+        for (const char* flag : {"", "0", "true", "10", "1x", " 1"})
+            check(!fold::requested(flag, flag, rows, false, 0, 40, 40), "strict fold flags");
+        check(fold::requested("1", nullptr, rows, false, 0, 40, 40) == (rows == 1), "full T=1 window only");
+        check(fold::requested(nullptr, "1", rows, false, 0, 40, 40) == (rows == 2 || rows == 3),
+              "full T=2/3 verifier window only; never a slice of a wider window");
+        check(fold::requested("1", "1", rows, false, 0, 40, 40) == (rows >= 1 && rows <= 3),
+              "independent controls");
+        check(!fold::requested("1", "1", rows, true, 0, 40, 40), "no batch");
+        check(!fold::requested("1", "1", rows, false, 1, 40, 40) &&
+              !fold::requested("1", "1", rows, false, 0, 39, 40) &&
+              !fold::requested("1", "1", rows, false, 0, 48, 48), "no stage subset or other shape");
     }
-    check(!fold::requested("1", 1, false, 1, 40, 40) && !fold::requested("1", 1, false, 0, 39, 40) &&
-          !fold::requested("1", 1, false, 0, 48, 48), "no stage subset or other shape");
     for (unsigned flags = 0; flags < 128; ++flags) {
         const Reader reader{bool(flags & 1), bool(flags & 2), bool(flags & 4), bool(flags & 8)};
         check(fold::permitted(reader, !(flags & 16), flags & 32, flags & 64, 2048, 4, 256) == !flags,
@@ -174,6 +179,27 @@ static void check_fold_once() {
         auto copy = receipt;
         copy.record(bad[0], bad[1]);
         check(!copy.complete(), "duplicate or out-of-range call");
+    }
+    check(!receipt.complete(2), "a split window needs both groups");
+    for (int h : {0, 1}) for (int l = 0; l < 40; ++l) {
+        check(!receipt.complete(2), "partial second group");
+        receipt.record(l, h, 1);
+    }
+    check(receipt.complete(2) && !receipt.complete(1), "both groups exactly once");
+    for (int group : {-1, 0, 1, 2}) {
+        auto copy = receipt;
+        copy.record(39, 1, group);
+        check(!copy.complete(2), "duplicate or invalid group");
+    }
+    for (int rows : {1, 2, 3}) {
+        std::array<bool, 3 * 12> slots{};
+        // The producer for token zero must never overwrite another token's
+        // unconsumed sum of squares, regardless of CTA execution order.
+        for (int t = 0; t < rows; ++t) for (int c = 0; c < 4; ++c) {
+            const int i = fold::gate_index(rows, t, c);
+            check(i >= 8 * rows && i < 12 * rows && !slots[i], "disjoint gate scratch");
+            slots[i] = true;
+        }
     }
     // The fixture uses the production FP32 fold but an independent reader
     // layout and FMA recurrence. Include cancellation: a reassociated or

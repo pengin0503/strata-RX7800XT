@@ -780,12 +780,12 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
 #endif
     // Only a successfully completed replay counts. Captured but unused
     // variants, errors and the recursive megakernel retry above do not.
-    if (T == 1 && !pre && replay_heads_.folded()) {
-        static const bool logged = [] {
-            std::fprintf(stderr, "strata HC fold once: gfx1101 2048x256 T=1 layers=40 halves=80\n");
-            return true;
-        }();
-        (void) logged;
+    if (!pre && T <= 3 && replay_heads_.folded()) {
+        static std::atomic<bool> logged[3] = {false, false, false};
+        auto& noted = logged[T - 1];
+        if (!noted.load(std::memory_order_relaxed) && !noted.exchange(true, std::memory_order_relaxed))
+            std::fprintf(stderr, "strata HC fold %s: gfx1101 2048x256 T=%d layers=40 halves=80\n",
+                         T == 1 ? "once" : "multi", T);
     }
     return true;
 }

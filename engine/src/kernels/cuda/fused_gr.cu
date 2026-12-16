@@ -462,7 +462,7 @@ bool fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, voi
     if (fold_once) *fold_once = false;
     if (n_tok <= kFusedGrMaxT)
         return fused_gr_read_multi_slice(a, n_tok, xn_scratch, stream, stamp_buf, stamp_i0, n_tok,
-                                         n_tok == 1 ? fold_once : nullptr);
+                                         n_tok <= 3 ? fold_once : nullptr);
     if (n_tok > kFusedGrWideT || a == nullptr || xn_scratch == nullptr) {
         std::fprintf(stderr, "fused_gr_read_multi: invalid arguments (%d tokens)\n", n_tok);
         std::exit(1);

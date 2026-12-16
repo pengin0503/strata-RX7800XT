@@ -289,6 +289,66 @@ __global__ void __launch_bounds__(32 * GW_VPK, 4) gdn_wmma_prep_kernel(const flo
     }
 }
 
+#if defined(__linux__)
+// Native H16: two key heads per CTA. One wave computes the K.K/Q.K
+// tiles once for its key, then solves BOTH value heads in parallel:
+// the two 16-lane DPP rows have independent prefix sums and triangular
+// systems. Keep the original prep intact as the reference for all modes.
+__global__ void __launch_bounds__(64, 4) gdn_gram_once_kernel(const _Float16* __restrict__ h16,
+                                                            const float* __restrict__ gate,
+                                                            const float* __restrict__ beta,
+                                                            _Float16* __restrict__ tp, int64_t T) {
+    __shared__ __align__(16) float sa[2][2][GW_CK * GW_SA_LD], sg[2][2][GW_CK], sb[2][2][GW_CK];
+    const int w = threadIdx.x >> 5, l = threadIdx.x & 31, c = l & 15, hi = l >> 4;
+    const int ch = blockIdx.y, qh = gdn_gram_key(blockIdx.x, w);
+    const int64_t row = int64_t(ch) * GW_CK + c;
+    const bool ok = row < T;
+    const _Float16* ht = h16 + (ok ? row : 0) * C;
+    gw_f8 kk = {}, qk = {};
+#pragma unroll
+    for (int j = 0; j < S / 16; ++j) {
+        gw_h16 ka = {}, qa = {};
+        if (ok) {
+            ka = gw_ld<false>(ht + HK * S + qh * S + 16 * j);
+            qa = gw_ld<false>(ht + qh * S + 16 * j);
+        }
+        kk = GwTraits<false>::mma(ka, ka, kk);
+        qk = GwTraits<false>::mma(qa, ka, qk);
+    }
+    const int vh = gdn_gram_value(qh, hi);
+    sg[w][hi][c] = gw_incl_scan16(ok ? gate[row * HV + vh] : 0.0f);
+    sb[w][hi][c] = ok ? beta[row * HV + vh] : 0.0f;
+    gw_lds_wait();
+    constexpr int tile = GW_CK * GW_CK;
+    _Float16* chunk = tp + int64_t(ch) * HV * 2 * tile;
+    // WMMA accumulator layout still splits even/odd rows across wave
+    // halves. Each lane applies both independent decays to its own cells.
+#pragma unroll
+    for (int pass = 0; pass < 2; ++pass) {
+        _Float16* out = chunk + gdn_gram_value(qh, pass) * 2 * tile;
+        const float sg_c = sg[w][pass][c];
+#pragma unroll
+        for (int v = 0; v < 8; ++v) {
+            const int t = 2 * v + hi;
+            const float decay = (c <= t) ? __expf(sg[w][pass][t] - sg_c) : 0.0f;
+            sa[w][pass][t * GW_SA_LD + c] = (c < t) ? (sb[w][pass][t] * decay * kk[v]) : 0.0f;
+            out[tile + t * GW_CK + c] = GwTraits<false>::from_f32((c <= t) ? (decay * qk[v]) : 0.0f);
+        }
+    }
+    gw_lds_wait();
+    // Lane c of each half solves column c in the same FP32 FMA order.
+    float tc[GW_CK];
+#pragma unroll
+    for (int t = 0; t < GW_CK; ++t) {
+        float v = t == c ? 1.0f : 0.0f;
+#pragma unroll
+        for (int k = 0; k < t; ++k) v = fmaf(-sa[w][hi][t * GW_SA_LD + k], tc[k], v);
+        tc[t] = v;
+        chunk[vh * 2 * tile + t * GW_CK + c] = GwTraits<false>::from_f32(v);
+    }
+}
+#endif
+
 struct GwChunk {
     gw_f4 k0, k1, q0, q1, v0, v1;
     float g, b;
@@ -653,11 +713,12 @@ __global__ void __launch_bounds__(S, 8) gdn_out_norm_kernel(const float* __restr
 template <bool H16, bool BF16>
 void gdn_launch_gfx11_wmma(float* state, const float* h, const _Float16* h16, const float* gate, const float* beta,
                            const float* z, const float* gamma, float eps, float* y, uint16_t* y16, int64_t T,
-                           hipStream_t s, int64_t ld16) {
+                           hipStream_t s, int64_t ld16, bool gfx1101_wave32 = false, GdnGramRoute* gram = nullptr) {
     using ElemT = typename GwTraits<BF16>::elem_t;
     const int64_t nch = (T + GW_CK - 1) / GW_CK;
     const bool swizzle = rdna3_wmma_swizzle_enabled();
-    if (gdn_chunked_split_on()) {
+    const bool split = gdn_chunked_split_on();
+    if (split) {
         const int64_t max_tile_ch = (std::min<int64_t>(T, kGdnSplitTileT) + GW_CK - 1) / GW_CK;
         const size_t tp_bytes = (size_t) max_tile_ch * HV * 2 * GW_CK * GW_CK * sizeof(ElemT);
         if (ElemT* tp_sp = reinterpret_cast<ElemT*>(gdn_split_tp_buf(tp_bytes, s))) {
@@ -688,17 +749,28 @@ void gdn_launch_gfx11_wmma(float* state, const float* h, const _Float16* h16, co
         }
     }
     ElemT* tp = reinterpret_cast<ElemT*>(y);
+    GdnGramRoute route = GdnGramRoute::other;
+#if defined(__linux__)
+    if constexpr (H16 && !BF16 && HK == 16 && HV == 32 && S == 128) {
+        route = gdn_gram_route(std::getenv("STRATA_PF_GDN_GRAM_ONCE"), gfx1101_wave32, swizzle, split, T, HK, HV);
+        if (route == GdnGramRoute::once)
+            gdn_gram_once_kernel<<<dim3(HK / 2, (unsigned) nch), 64, 0, s>>>(h16, gate, beta, tp, T);
+    }
+#else
+    (void) gfx1101_wave32;
+#endif
     if (swizzle) {
         gdn_wmma_prep_kernel<H16, BF16, true><<<dim3(HK, (unsigned) nch), 32 * GW_VPK, 0, s>>>(h, h16, gate, beta, tp, T);
-    } else {
+    } else if (route != GdnGramRoute::once) {
         gdn_wmma_prep_kernel<H16, BF16, false><<<dim3(HK, (unsigned) nch), 32 * GW_VPK, 0, s>>>(h, h16, gate, beta, tp, T);
     }
+    if (gram) *gram = route;
     gdn_wmma_scan_kernel<H16, BF16><<<HV, GW_NW * 32, 0, s>>>(state, h, h16, gate, beta, z, gamma,
                                                               reinterpret_cast<const unsigned*>(tp), eps, y16, T, ld16);
 }
 #include "gdn_wmma12.inc"
 // Lock-free per-device cache for gfx11/gfx12 WMMA capability.
-// Bit 0: initialized, Bit 1: gfx11 WMMA, Bit 2: gfx12 WMMA.
+// Bit 0: initialized, Bit 1: gfx11 WMMA, Bit 2: gfx12 WMMA, Bit 3: gfx1101 Wave32.
 inline uint8_t gdn_gfx_wmma_arch_bits(int dev) {
     if (dev < 0 || dev >= 64) return 0;
     static std::atomic<uint8_t> cache[64]{};
@@ -707,7 +779,8 @@ inline uint8_t gdn_gfx_wmma_arch_bits(int dev) {
     hipDeviceProp_t p{};
     if (hipGetDeviceProperties(&p, dev) != hipSuccess) return 0;
     bits = 1u | (strata::kernels::gfx_arch_is_gfx11_wmma(p.gcnArchName) ? 2u : 0u) |
-           (strata::kernels::gfx_arch_is_gfx12_wmma(p.gcnArchName) ? 4u : 0u);
+           (strata::kernels::gfx_arch_is_gfx12_wmma(p.gcnArchName) ? 4u : 0u) |
+           (p.warpSize == 32 && strata::kernels::gfx_arch_is(p.gcnArchName, "gfx1101") ? 8u : 0u);
     cache[dev].store(bits, std::memory_order_release);
     return bits;
 }
@@ -747,7 +820,7 @@ bool gdn_rec_wmma(float* state, const float* h, const float* gate, const float* 
 }
 bool gdn_fused_impl(float* history, const float* qkv, const float* conv_w, float* hbuf, float* state, const float* gate,
                     const float* beta, const float* z, const float* gamma, float eps, float l2eps, float* y, uint16_t* y16,
-                    int64_t T, void* stream, int64_t ld16) {
+                    int64_t T, void* stream, int64_t ld16, GdnGramRoute* gram) {
     if (T < kGdnWmmaMin || !history || !qkv || !conv_w || !hbuf || !state || !gate || !beta || !z || !gamma || !y || !y16) return false;
     if (ld16 <= 0) ld16 = (int64_t) HV * S;
     if (ld16 < (int64_t) HV * S || ld16 % 8 != 0) return false;
@@ -784,7 +857,8 @@ bool gdn_fused_impl(float* history, const float* qkv, const float* conv_w, float
         if (use_bf16_mma)
             gdn_launch_gfx11_wmma<true, true>(state, nullptr, h16, gate, beta, z, gamma, eps, y, y16, T, s, ld16);
         else
-            gdn_launch_gfx11_wmma<true, false>(state, nullptr, h16, gate, beta, z, gamma, eps, y, y16, T, s, ld16);
+            gdn_launch_gfx11_wmma<true, false>(state, nullptr, h16, gate, beta, z, gamma, eps, y, y16, T, s, ld16,
+                                                (arch_bits & 8u) != 0, gram);
         check("gdn_conv_recurrence_fused");
         return true;
     }

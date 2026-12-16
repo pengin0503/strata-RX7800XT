@@ -4,6 +4,7 @@
 #include "strata/kernels/gdn_conv_fusion.hpp"
 #include "strata/kernels/gdn_commit_log.hpp"
 #include "strata/core/serve_stop_bound.hpp"
+#include "strata/prefill/gdn_gram.hpp"
 
 #include <algorithm>
 #include <array>
@@ -17,6 +18,64 @@ namespace {
 using strata::kernels::gdn_rolling::locate;
 using Column = std::array<float, 128>;
 #define CHECK(expr) do { if (!(expr)) { std::fprintf(stderr, "failed line %d: %s\n", __LINE__, #expr); std::exit(1); } } while (0)
+
+// The native prompt scan uses interleaved heads (vh % HK), not the
+// separate q4lite mixer's adjacent pairing. Check every writer, including
+// partial 16-row tiles, against that consumer rather than the producer.
+void check_prefill_gram() {
+    using namespace strata::prefill;
+    auto pick = [](const char* mode, bool gfx = true, bool swizzle = false, bool split = false,
+                   int64_t rows = 2048, int hk = 16, int hv = 32) {
+        return gdn_gram_route(mode, gfx, swizzle, split, rows, hk, hv);
+    };
+    CHECK(pick(nullptr) == GdnGramRoute::other);
+    for (auto invalid : {"", "01", "-1", "10", "1 ", "true"}) CHECK(pick(invalid) == GdnGramRoute::other);
+    CHECK(pick("0") == GdnGramRoute::control);
+    CHECK(pick("1") == GdnGramRoute::once);
+    for (auto mode : {"0", "1"}) {
+        CHECK(pick(mode, false) == GdnGramRoute::other);
+        CHECK(pick(mode, true, true) == GdnGramRoute::other);
+        CHECK(pick(mode, true, false, true) == GdnGramRoute::other);
+        CHECK(pick(mode, true, false, false, 2047) == GdnGramRoute::other);
+        CHECK(pick(mode, true, false, false, 8192, 16, 48) == GdnGramRoute::other);
+        CHECK(pick(mode, true, false, false, 8192, 8, 16) == GdnGramRoute::other);
+    }
+    // Distinct input tags expose a wrong key or a crossed half-wave.
+    // Model the two DPP rows and each WMMA cell owner, including all tails;
+    // actual WMMA/exp/FP16 results are checked separately on device.
+    for (int tail = 1; tail <= 16; ++tail) {
+        int seen[32] = {};
+        for (int bx = 0; bx < 8; ++bx) for (int w = 0; w < 2; ++w) {
+            const int qh = gdn_gram_key(bx, w);
+            CHECK(qh >= 0 && qh < 16);
+            auto tag = [=](int t, int h) { return t < tail ? 32 * t + h + 1 : 0; };
+            int sg[32], sa[2][16][16] = {};
+            for (int l = 0; l < 32; ++l) {
+                const int vh = gdn_gram_value(qh, l >> 4);
+                CHECK(vh >= 0 && vh < 32 && qh == vh % 16);
+                if ((l & 15) == 0) ++seen[vh];
+                sg[l] = tag(l & 15, vh);
+            }
+            for (int offset = 1; offset < 16; offset *= 2)
+                for (int l = 31; l >= 0; --l) if ((l & 15) >= offset) sg[l] += sg[l - offset];
+            for (int l = 0; l < 32; ++l) for (int v = 0; v < 8; ++v) {
+                const int t = 2 * v + (l >> 4), c = l & 15;
+                const int gram = tag(t, qh) * tag(c, qh);
+                for (int p = 0; p < 2; ++p) sa[p][t][c] = gram + sg[p * 16 + t];
+            }
+            for (int p = 0; p < 2; ++p) {
+                const int vh = gdn_gram_value(qh, p);
+                int prefix = 0;
+                for (int t = 0; t < 16; ++t) {
+                    prefix += tag(t, vh);
+                    for (int c = 0; c < 16; ++c)
+                        CHECK(sa[p][t][c] == tag(t, vh % 16) * tag(c, vh % 16) + prefix);
+                }
+            }
+        }
+        for (int n : seen) CHECK(n == 1);
+    }
+}
 
 void check_guard() {
     using namespace strata::kernels::gdn_rolling;
@@ -247,6 +306,7 @@ int check(int hk, int hv) {
 }  // namespace
 
 int main() {
+    check_prefill_gram();
     check_guard();
     std::printf("%d split-window replay column steps OK\n", check_verifier_replay());
     const int logged_cases = check_recorded_factors();

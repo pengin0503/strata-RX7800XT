@@ -467,28 +467,29 @@ __device__ __forceinline__ float dot8_exact_q8(uint2 w, float scale, float4 x0, 
     return a;
 }
 
-// T=1 only: match the stock UC16 reduction tree, but do it once in a
-// separate dispatch. Keep the stock path independent for parity testing.
-// Publish the four injection gates after the eight sums of squares in the
-// existing D-float scratch; lo and rs are already public outputs.
+// Match the stock UC16 reduction tree, once per row in a single launch.
+// The existing T*D scratch holds all rows' partials, then all rows' sums
+// of squares, then the disjoint gate plane. lo and rs are public outputs.
 template<int T>
 __global__ void STRATA_GR_LAUNCH_BOUNDS(TH, 2) rdna_gr_fold_once(RdnaGr m) {
-    static_assert(T == 1 && 2 * HC * PR + 3 * HC <= D);
+    static_assert(T >= 1 && T <= 3 && TH == LR && 2 * HC * PR + 3 * HC <= D);
     __shared__ __align__(16) float rs[HC];
     const int t = threadIdx.x;
-    const FusedGrArgs& a = m.a[0];
+    const int k = T == 1 ? 0 : int(blockIdx.x);
+    const FusedGrArgs& a = m.a[k];
     if (t < HC) {
-        const float s = m.ss[2 * t] + m.ss[2 * t + 1];
+        const float s = m.ss[k * 2 * HC + 2 * t] + m.ss[k * 2 * HC + 2 * t + 1];
         const float denom = fmaxf(s / (float) N + a.eps, kGrSubnormalFloor);
         rs[t] = isfinite(denom) ? rsqrtf(denom) : 0.0f;
         a.rs[t] = rs[t];
-        m.ss[2 * HC + t] = a.apply ? 2.0f * sigm(a.inj_prev[t] / (float) HC) : 0.0f;
+        m.ss[hc_fold_once::gate_index(T, k, t)] = a.apply ? 2.0f * sigm(a.inj_prev[t] / (float) HC) : 0.0f;
     }
     STRATA_HIP_LDS_BARRIER();
-    const float x = hc_fold_once::reduce<PR>(m.part + t, rs) / (float) HC;
+    const float* p = m.part + k * 2 * HC * PR;
+    const float x = hc_fold_once::reduce<PR>(p + t, rs) / (float) HC;
     a.lo[t] = x / (1.0f + __expf(-x));
     if (t < HC && a.w_inject)
-        a.inject_out[t] = hc_fold_once::reduce<PR>(m.part + LR + t, rs);
+        a.inject_out[t] = hc_fold_once::reduce<PR>(p + LR + t, rs);
 }
 
 template <int T, bool A8 = false, bool F16 = false, int Cols = UC, bool Exact = false, bool Folded = false>
@@ -541,14 +542,17 @@ __device__ __forceinline__ void up_body(const RdnaGr& m, const int bx, const uin
         for (int u = 0; u < UP_K; ++u) w[u] = ntload(w4 + q + 4 * u);
     }
     if constexpr (Folded) {
-        static_assert(T == 1 && !A8 && !F16 && Threads == LR);
+        static_assert(T <= 3 && !A8 && !F16 && Threads == LR);
         // The preceding dispatch on this stream is the publication
         // boundary. No grid spin, counters or cross-stream scratch.
-        if (t < HC) {
-            rs[0][t] = m.a[0].rs[t];
-            gw[0][t] = m.ss[2 * HC + t];
+        if (t < T * HC) {
+            const int k = t / HC, cs = t - k * HC;
+            rs[k][cs] = m.a[k].rs[cs];
+            gw[k][cs] = m.ss[hc_fold_once::gate_index(T, k, cs)];
         }
-        lo[0][t] = m.a[0].lo[t];
+#pragma unroll
+        for (int k = 0; k < T; ++k)
+            lo[k][t] = m.a[k].lo[t];
     } else {
         if (t < T * HC) {
             const int k = t / HC, cs = t - k * HC;
@@ -993,18 +997,18 @@ void launch_gr(const RdnaGr& m, cudaStream_t st, unsigned long long* sb, int si,
     }
     if (sb) gpu_stamp(sb, si + 1, st);
     bool folded = false;
-    if constexpr (T == 1 && N == 2048 && LR == 256 && HC == 4) {
+    if constexpr (T <= 3 && N == 2048 && LR == 256 && HC == 4) {
         if (fold_once && hc_fold_once::permitted(reader, rdna_gr_is_gfx1101(dev), m.a[0].up_fp16,
                                                 m.a[0].s_down || m.a[0].s_up, N, HC, LR)) {
             // Preserve a failed enqueue for the caller's check_fgr_launch;
             // a later successful dispatch must not hide the failed producer.
             if (hipPeekAtLastError() != hipSuccess) return;
-            rdna_gr_fold_once<T><<<1, TH, 0, st>>>(m);
+            rdna_gr_fold_once<T><<<T, TH, 0, st>>>(m);
             if (hipPeekAtLastError() != hipSuccess) return;
-            if (use_exact)
-                rdna_gr_up_folded<T, true><<<UB, TH, 0, st>>>(m, exact_up);
-            else
-                rdna_gr_up_folded<T, false><<<UB, TH, 0, st>>>(m, nullptr);
+            if constexpr (T == 1) {
+                if (use_exact) rdna_gr_up_folded<T, true><<<UB, TH, 0, st>>>(m, exact_up);
+            }
+            if (!use_exact) rdna_gr_up_folded<T, false><<<UB, TH, 0, st>>>(m, nullptr);
             if (hipPeekAtLastError() != hipSuccess) return;
             folded = true;
             *fold_once = true;
@@ -1112,8 +1116,8 @@ void rdna_gr_read_multi(const FusedGrArgs* a, int n_tok, float* scratch, void* s
     cudaStream_t st = (cudaStream_t) stream;
     switch (n_tok) {
         case 1: launch_gr<1>(m, st, sb, si, dev, exact_up, fold_once); break;
-        case 2: launch_gr<2>(m, st, sb, si, dev); break;
-        case 3: launch_gr<3>(m, st, sb, si, dev); break;
+        case 2: launch_gr<2>(m, st, sb, si, dev, nullptr, fold_once); break;
+        case 3: launch_gr<3>(m, st, sb, si, dev, nullptr, fold_once); break;
         case 4: launch_gr<4>(m, st, sb, si, dev); break;
         case 5: launch_gr<5>(m, st, sb, si, dev); break;
         case 6: launch_gr<6>(m, st, sb, si, dev); break;

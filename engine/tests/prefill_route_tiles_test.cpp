@@ -1,5 +1,6 @@
 #include "strata/prefill/route_tiles.hpp"
 #include "strata/prefill/lm_qsa_steps.hpp"
+#include "strata/kernels/ple_ngram_reuse.hpp"
 
 #include <algorithm>
 #include <cassert>
@@ -121,8 +122,72 @@ static void qsa_super_steps() {
     assert(!write_lm_qsa_steps(arena.data(), rows, spans, rows - 1, fill) && arena == good);
 }
 
+static void ple_key_reuse() {
+    using namespace strata::kernels;
+    auto verify = [](const std::vector<int64_t>& tokens, std::array<int32_t, 2> prev, const PleConsts& c, int split) {
+        const int64_t n = (int64_t) tokens.size();
+        std::vector<uint32_t> want((size_t) n * PLE_N_HEADS), got(want.size() + 2, 0x45161234u);
+        auto [oldest, newest] = prev;
+        const auto cut = [](int32_t t) { return t < 0 || t == PLE_EOS_TOKEN_ID; };
+        for (int64_t i = 0; i < n; ++i) {
+            const int32_t tok = (int32_t) tokens[(size_t) i];
+            const uint64_t x = uint64_t(tok) * c.mult[0] ^ uint64_t(cut(newest) ? PLE_EOS_TOKEN_ID : newest) * c.mult[1];
+            const uint64_t y = x ^ uint64_t(cut(newest) || cut(oldest) ? PLE_EOS_TOKEN_ID : oldest) * c.mult[2];
+            for (int h = 0; h < PLE_N_HEADS; ++h)
+                want[(size_t) i * PLE_N_HEADS + h] = uint32_t(c.offset[h] + (c.vocab[h] ? (h < 8 ? x : y) % c.vocab[h] : 0));
+            oldest = newest;
+            newest = tok;
+        }
+        PleKeyReuseHits hits{};
+        for (int64_t start = 0; start < n; start += split) {
+            const auto token_at = [&](int64_t i) { return i < 0 ? prev[(size_t) (i + 2)] : (int32_t) tokens[(size_t) i]; };
+            const int32_t p[2] = {token_at(start - 2), token_at(start - 1)};
+            const size_t rows = (size_t) std::min<int64_t>(split, n - start);
+            const auto rs = ple_contiguous_keys_reuse(tokens.data() + start, rows, p, c,
+                                                      got.data() + 1 + (size_t) start * PLE_N_HEADS);
+            hits.bigram += rs.bigram;
+            hits.trigram += rs.trigram;
+            assert(rs.bigram < rows && rs.trigram < rows);
+        }
+        assert(std::equal(want.begin(), want.end(), got.begin() + 1));
+        assert(got.front() == 0x45161234u && got.back() == 0x45161234u);
+        return hits;
+    };
+    PleConsts c{};
+    c.mult[0] = 23703573157769ull; c.mult[1] = 20109073645365ull; c.mult[2] = 8052911324071ull;
+    for (int h = 0; h < PLE_N_HEADS; ++h) {
+        c.offset[h] = UINT64_MAX - (uint64_t) (h * 3);
+        c.vocab[h] = h % 4 == 0 ? 0u : h % 3 == 0 ? 1u : (h == 15 ? UINT64_MAX : 20000003u + 20u * h);
+    }
+    const std::vector<int64_t> copy(8191, 8191);
+    const auto hot = verify(copy, {8191, 8191}, c, 8191);
+    assert(hot.bigram == 8190 && hot.trigram == 8190);
+    std::vector<int64_t> fuzz(32767);
+    std::mt19937 rng(139181);
+    for (size_t i = 0; i < fuzz.size(); ++i)
+        fuzz[i] = i % 17 == 0 ? -1 : (i % 29 == 0 ? PLE_EOS_TOKEN_ID : (int32_t) rng());
+    for (int split : {1, 47, 2047, 8192, 32767}) verify(fuzz, {333, -1}, c, split);
+    // Every distinct key below maps to the same slot. Reuse must compare
+    // the complete key, not just its slot, and must not span PleConsts.
+    c.mult[0] = 256; c.mult[1] = c.mult[2] = 0;
+    for (size_t i = 0; i < fuzz.size(); ++i) fuzz[i] = i % 251;
+    const auto collide = verify(fuzz, {1, 2}, c, 32767);
+    assert(collide.bigram == 0 && collide.trigram == 0);
+    int32_t prev[2] = {8191, 8191};
+    std::vector<uint32_t> out(fuzz.size() * PLE_N_HEADS, 0x71223u);
+    auto sparse = ple_contiguous_keys_reuse<true>(fuzz.data(), fuzz.size(), prev, c, out.data());
+    assert(sparse.rows_built == 512 && sparse.bigram == 0 && sparse.trigram == 0);
+    assert(out[512 * PLE_N_HEADS] == 0x71223u);
+    assert(ple_contiguous_keys_reuse<true>(copy.data(), 47, prev, c, out.data()).rows_built == 0);
+    auto dense = ple_contiguous_keys_reuse<true>(copy.data(), copy.size(), prev, c, out.data());
+    assert(dense.rows_built == copy.size() && dense.bigram == copy.size() - 1 && dense.trigram == copy.size() - 1);
+    c.offset[7] = 9; c.vocab[9] = 7;
+    verify(fuzz, {1, 2}, c, 32767);
+}
+
 int main() {
     qsa_super_steps();
+    ple_key_reuse();
     assert(!route_tiles(kRouteMinEntries - 1, 256).tiles);
     assert(!route_tiles(kRouteMinEntries, 0).tiles);
     assert(!route_tiles(kRouteMinEntries, 513).tiles);

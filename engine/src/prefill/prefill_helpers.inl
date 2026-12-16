@@ -347,7 +347,8 @@ inline bool hc_acquire_views(const core::WeightRef*& wd, const core::WeightRef*&
 template <typename ImplT>
 bool run_gdn_mixer(ImplT& m, const core::ModelGeometry& g, const core::LayerView& v, float* gdn_state_base,
                    int64_t gdn_ord0, int64_t gdn_index, uint64_t gdn_floats, int64_t T, int64_t ld_y,
-                   bool kva_state_only, bool kva_gdn_norm, cudaStream_t cs, PfTimer& pt, std::string& err) {
+                   bool kva_state_only, bool kva_gdn_norm, cudaStream_t cs, PfTimer& pt, std::string& err,
+                   int64_t layer, int64_t pos) {
     const core::WeightRef *wqkv = need(v, "attn_qkv.weight", err), *wg = need(v, "attn_gate.weight", err),
                           *wo = need(v, "ssm_out.weight", err), *wa = need(v, "ssm_alpha.weight", err),
                           *wb = need(v, "ssm_beta.weight", err), *wc = need(v, "ssm_conv1d.weight", err),
@@ -366,9 +367,19 @@ bool run_gdn_mixer(ImplT& m, const core::ModelGeometry& g, const core::LayerView
     gdn_gates(m.ab, (const float*) wdt->data, (const float*) wsa->data, m.gate, m.beta, T, cs);
     bool fused_gdn = false;
 #if defined(STRATA_USE_HIP)
+    GdnGramRoute gram = GdnGramRoute::other;
     if (!kva_state_only)
         fused_gdn = gdn_conv_recurrence_fused(conv, m.qkv, (const float*) wc->data, m.hbuf, state, m.gate, m.beta, m.z,
-                                              (const float*) wnm->data, EPS, EPS, m.y, m.y_h, T, cs, ld_y);
+                                              (const float*) wnm->data, EPS, EPS, m.y, m.y_h, T, cs, ld_y, &gram);
+    if (fused_gdn && gram != GdnGramRoute::other) {
+        const char* probe = std::getenv("STRATA_PF_KV_AB_PROBE");
+        if (probe && std::strcmp(probe, "1") == 0)
+            std::fprintf(stderr, "strata prefill: gfx1101 GDN Gram once mode=%d layer=%lld pos=%lld rows=%lld "
+                                 "HK=16 HV=32 H16=1 BF16=0\n",
+                         (int) gram, (long long) layer, (long long) pos, (long long) T);
+    }
+#else
+    (void) layer; (void) pos;
 #endif
     if (!fused_gdn) gdn_conv(conv, m.qkv, (const float*) wc->data, m.hbuf, T, EPS, cs);
     pt.mark(kPfGdnRec, cs);

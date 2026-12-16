@@ -414,7 +414,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
 #endif
                     if (half == 0 && !core::is_qsa_layer(g, l)) {
                         if (!run_gdn_mixer(m, g, v, ssp->gdn_state, ssp->gdn_ord0, gdn_index, gdn_floats, T, 0,
-                                           false, false, cs, pt, err)) return false;
+                                           false, false, cs, pt, err, l, p0)) return false;
                         ++gdn_index;
                     } else if (half == 0) {
                         const core::QsaState& st = ssp->qsa_states[qsa_index];

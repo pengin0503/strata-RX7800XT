@@ -158,17 +158,32 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         env_cfg::is_true_token(std::getenv("STRATA_PLE_COMPACT_PLAN")) &&
         env_cfg::is_true_token(std::getenv("STRATA_PLE_LOOKAHEAD")) &&
         !env_cfg::is_true_token(std::getenv("STRATA_PLE_STREAM_GATHER"));
-    auto ple_keys = [&m, &ss, tokens, prev0, &ple_keys_at](int64_t c0, int64_t T, int buf) {
+    const char* key_opt = ple_on && N == 2048 && LB == 0 && LE == g.n_layers && !m.pp
+        ? std::getenv("STRATA_PF_PLE_KEY_REUSE") : nullptr;
+    const int ple_key_mode = key_opt && (*key_opt == '0' || *key_opt == '1') && !key_opt[1] ? *key_opt - '0' : -1;
+    auto ple_keys = [&m, &ss, tokens, prev0, &ple_keys_at, ple_key_mode](int64_t c0, int64_t T, int buf) {
         if (ple_keys_at[buf] == c0) return;
         auto at = [&](int64_t i) { return i < 2 ? prev0[i] : (int32_t) tokens[i - 2]; };
         int32_t pv[2] = {at(c0), at(c0 + 1)};
-        for (int64_t t = 0; t < T; ++t) {
+        strata::kernels::PleKeyReuseHits hits;
+        if (ple_key_mode == 1) {
+            hits = strata::kernels::ple_contiguous_keys_reuse<true>(tokens + c0, (size_t) T, pv, ss.ple.consts,
+                                                                    m.ple_rows[buf].data());
+            if (hits.rows_built < (size_t) T) {
+                pv[0] = at(c0 + (int64_t) hits.rows_built);
+                pv[1] = at(c0 + (int64_t) hits.rows_built + 1);
+            }
+        }
+        for (int64_t t = (int64_t) hits.rows_built; t < T; ++t) {
             const int32_t tok = (int32_t) tokens[c0 + t];
             strata::kernels::ngram_rows(&tok, pv, 1, ss.ple.consts,
                                         m.ple_rows[buf].data() + t * strata::kernels::PLE_N_HEADS);
             pv[0] = pv[1];
             pv[1] = tok;
         }
+        if (ple_key_mode >= 0)
+            std::fprintf(stderr, "strata prefill: PLE key reuse mode=%d row0=%lld rows=%lld cache=%zu bigram=%zu trigram=%zu\n",
+                         ple_key_mode, (long long) c0, (long long) T, hits.rows_built, hits.bigram, hits.trigram);
         ple_keys_at[buf] = c0;
     };
     auto ple_gather = [&m, &ss, &ple_keys, &ple_keys_at, &chunk_len_at, n, ple_chunk_hints, &ple_packed,
@@ -588,7 +603,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     // ======================= GDN =======================
                     const int64_t ld_y = run_pf_pad && T >= std::max<int64_t>(run_pf_switch_min_t, 64) ? ZV + ZV_PAD : 0;
                     if (!run_gdn_mixer(m, g, v, ss.gdn_state, ss.gdn_ord0, gdn_index, gdn_floats, T, ld_y,
-                                       kva_state_only, kva_gdn_norm, cs, pt, err)) return false;
+                                       kva_state_only, kva_gdn_norm, cs, pt, err, l, p0)) return false;
                     ++gdn_index;
                     if (kva_state_only) {
                         release_skipped_layer(l);

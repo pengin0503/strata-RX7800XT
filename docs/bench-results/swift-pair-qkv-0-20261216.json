@@ -1,0 +1,229 @@
+{
+  "mwide": [
+    {
+      "case": "ja_03_business_email",
+      "first": 2,
+      "logits_sha256": null,
+      "tokens": 371,
+      "finish": "stop",
+      "prompt_ms": 258.1,
+      "decode_ms": 3621.4,
+      "accepted": 181,
+      "offered": 378,
+      "first_diff": {
+        "base_plain": null,
+        "base_mtp": 1
+      }
+    },
+    {
+      "case": "trace2",
+      "first": 58,
+      "logits_sha256": null,
+      "tokens": 19,
+      "finish": "stop",
+      "prompt_ms": 261.1,
+      "decode_ms": 200.9,
+      "accepted": 10,
+      "offered": 16,
+      "first_diff": {
+        "base_plain": null,
+        "base_mtp": 1
+      }
+    },
+    {
+      "case": "reason_01_mod_exp",
+      "first": 550,
+      "logits_sha256": null,
+      "tokens": 350,
+      "finish": "stop",
+      "prompt_ms": 226.8,
+      "decode_ms": 3133.6,
+      "accepted": 211,
+      "offered": 276,
+      "first_diff": {
+        "base_plain": null,
+        "base_mtp": 7
+      }
+    },
+    {
+      "case": "ja_01_tech_rdna3",
+      "first": 55771,
+      "logits_sha256": null,
+      "tokens": 173,
+      "finish": "stop",
+      "prompt_ms": 216.6,
+      "decode_ms": 1573.2,
+      "accepted": 77,
+      "offered": 190,
+      "first_diff": {
+        "base_plain": null,
+        "base_mtp": 18
+      }
+    },
+    {
+      "case": "ja_02_daily_miyazaki",
+      "first": 12,
+      "logits_sha256": null,
+      "tokens": 119,
+      "finish": "stop",
+      "prompt_ms": 258.2,
+      "decode_ms": 1519.5,
+      "accepted": 38,
+      "offered": 160,
+      "first_diff": {
+        "base_plain": null,
+        "base_mtp": 14
+      }
+    },
+    {
+      "case": "ja_04_en2ja_translate",
+      "first": 150110,
+      "logits_sha256": null,
+      "tokens": 43,
+      "finish": "stop",
+      "prompt_ms": 266.1,
+      "decode_ms": 313.7,
+      "accepted": 25,
+      "offered": 34,
+      "first_diff": {
+        "base_plain": null,
+        "base_mtp": null
+      }
+    },
+    {
+      "case": "ja_05_cjk_trap",
+      "first": 10586,
+      "logits_sha256": null,
+      "tokens": 69,
+      "finish": "stop",
+      "prompt_ms": 271.5,
+      "decode_ms": 720.9,
+      "accepted": 29,
+      "offered": 78,
+      "first_diff": {
+        "base_plain": null,
+        "base_mtp": 27
+      }
+    },
+    {
+      "case": "ja_06_summarize_rules",
+      "first": 99496,
+      "logits_sha256": null,
+      "tokens": 322,
+      "finish": "stop",
+      "prompt_ms": 582.5,
+      "decode_ms": 2338.7,
+      "accepted": 196,
+      "offered": 250,
+      "first_diff": {
+        "base_plain": null,
+        "base_mtp": null
+      }
+    },
+    {
+      "case": "reason_02_multi_step_math",
+      "first": 550,
+      "logits_sha256": null,
+      "tokens": 109,
+      "finish": "stop",
+      "prompt_ms": 447.3,
+      "decode_ms": 862.2,
+      "accepted": 66,
+      "offered": 84,
+      "first_diff": {
+        "base_plain": null,
+        "base_mtp": null
+      }
+    },
+    {
+      "case": "reason_03_logic_order",
+      "first": 550,
+      "logits_sha256": null,
+      "tokens": 348,
+      "finish": "stop",
+      "prompt_ms": 473.6,
+      "decode_ms": 3035.6,
+      "accepted": 193,
+      "offered": 308,
+      "first_diff": {
+        "base_plain": null,
+        "base_mtp": null
+      }
+    },
+    {
+      "case": "reason_04_combinatorics",
+      "first": 550,
+      "logits_sha256": null,
+      "tokens": 92,
+      "finish": "stop",
+      "prompt_ms": 434.8,
+      "decode_ms": 754.8,
+      "accepted": 54,
+      "offered": 74,
+      "first_diff": {
+        "base_plain": null,
+        "base_mtp": null
+      }
+    },
+    {
+      "case": "reason_05_calendar_time",
+      "first": 16,
+      "logits_sha256": null,
+      "tokens": 39,
+      "finish": "stop",
+      "prompt_ms": 448.3,
+      "decode_ms": 338.5,
+      "accepted": 22,
+      "offered": 32,
+      "first_diff": {
+        "base_plain": null,
+        "base_mtp": null
+      }
+    },
+    {
+      "case": "reason_06_overthink_trap",
+      "first": 550,
+      "logits_sha256": null,
+      "tokens": 292,
+      "finish": "stop",
+      "prompt_ms": 426.7,
+      "decode_ms": 2534.7,
+      "accepted": 174,
+      "offered": 234,
+      "first_diff": {
+        "base_plain": null,
+        "base_mtp": null
+      }
+    },
+    {
+      "case": "trace0",
+      "first": 58,
+      "logits_sha256": null,
+      "tokens": 16,
+      "finish": "stop",
+      "prompt_ms": 310.4,
+      "decode_ms": 128.2,
+      "accepted": 10,
+      "offered": 10,
+      "first_diff": {
+        "base_plain": null,
+        "base_mtp": null
+      }
+    },
+    {
+      "case": "trace1",
+      "first": 58,
+      "logits_sha256": null,
+      "tokens": 9,
+      "finish": "stop",
+      "prompt_ms": 251.6,
+      "decode_ms": 97.3,
+      "accepted": 4,
+      "offered": 8,
+      "first_diff": {
+        "base_plain": null,
+        "base_mtp": null
+      }
+    }
+  ]
+}

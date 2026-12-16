@@ -395,12 +395,14 @@ private:
     cudaGraphExec_t prefill_exec_[9] = {};
     cudaGraphExec_t prefill_dev_exec_[9] = {};
     MtpFrontTrial prefill_trial_[2][9] = {};  ///< (mapped or device inputs, captured width)
+    MtpFrontTrial pair_qkv_trial_[9][2] = {}; ///< [accepted rows][leg], independent of serial graphs
     MtpFrontTrial qkv_trial_[2][9] = {};      ///< (ordinary round or later step, graph key)
     MtpFrontTrial shared_q81_trial_[2][9] = {};  ///< route of each recorded uncoupled serial round/step
     MtpFrontTrial shared_q81_requested_{};
     uint8_t live_attention_trial_[2][9]{};    ///< 0=ineligible, 1=stock, 2=live chunks for captured serial tails
     uint64_t live_attention_completed_[3]{}; ///< actual neural work with a returned ID, not captures
     uint64_t shared_q81_completed_[3]{};        ///< ineligible, reference, candidate (after valid IDs)
+    bool pair_reported_[2] = {};
     bool qkv_reported_[2] = {};               ///< only count graphs whose output was really published
     PinnedRing pf_ring_;          ///< #1996: the records above go up from a pinned slot, not from the pageable vector they are built in
     int32_t* pf_dev_ = nullptr;   ///< E-4: a prompt's rows' token / step / position records, uploaded at once

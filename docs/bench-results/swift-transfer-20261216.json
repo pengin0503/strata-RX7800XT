@@ -1,0 +1,890 @@
+[
+  {
+    "target": "base",
+    "needle_max_kl": 0.0,
+    "needle_rows": 25,
+    "plain": [
+      {
+        "case": "needle",
+        "answer": "TQ-81736、OX-49215、SZ-63084",
+        "correct": true,
+        "tokens": 25,
+        "finish": "stop",
+        "input_tokens": 32768,
+        "accepted": 0,
+        "offered": 0,
+        "sha256": "9172af26f4e3009353d2421951b8fb2eea83b6c4037cd2c4b0884f726b20340a"
+      },
+      {
+        "case": "ja1",
+        "answer": "橋",
+        "correct": true,
+        "tokens": 2,
+        "finish": "stop",
+        "input_tokens": 52,
+        "accepted": 0,
+        "offered": 0,
+        "sha256": "8905b8a3334ef4acb716640f84dbb117dea6ba5bca9e8f323f1bff92ee483b5b"
+      },
+      {
+        "case": "ja2",
+        "answer": "白青赤",
+        "correct": false,
+        "tokens": 4,
+        "finish": "stop",
+        "input_tokens": 51,
+        "accepted": 0,
+        "offered": 0,
+        "sha256": "1af5753aae05f87c0aeaf51ba4bc8fe27c62a61e889f2298e37c3e2e6a140b12"
+      },
+      {
+        "case": "ja3",
+        "answer": "Q31",
+        "correct": false,
+        "tokens": 4,
+        "finish": "stop",
+        "input_tokens": 48,
+        "accepted": 0,
+        "offered": 0,
+        "sha256": "4bb16f9b696c3c5a0d6c79e3251a342f67a45321a14b22c1b82896073538286c"
+      },
+      {
+        "case": "ja4",
+        "answer": "**C**\n\n- A：火曜満室 → 条件外（1000円でも不可）\n- B：火曜空室・3000円\n- C：火曜空室・2000円 ← 料金が最も低い\n\nよって答えは **",
+        "correct": false,
+        "tokens": 64,
+        "finish": "length",
+        "input_tokens": 69,
+        "accepted": 0,
+        "offered": 0,
+        "sha256": "9127387c665b33a7c51b52462ae05a0d9fd12ff15a3946f7ca2bd2d475e40efe"
+      },
+      {
+        "case": "math1",
+        "answer": "**16**",
+        "correct": false,
+        "tokens": 5,
+        "finish": "stop",
+        "input_tokens": 30,
+        "accepted": 0,
+        "offered": 0,
+        "sha256": "88b89566627f573e0791aef73ecb5d5df99dc0c49b320e99e4f024486f57626e"
+      },
+      {
+        "case": "math2",
+        "answer": "**12**\n\nDigits must be distinct odd digits from {1,3,5,7,9}, and the number must exceed 600, so the hundreds digit is 7 or 9 (2 choices), leaving 4 × 3 = 12 ways for the tens and units digits",
+        "correct": false,
+        "tokens": 64,
+        "finish": "length",
+        "input_tokens": 46,
+        "accepted": 0,
+        "offered": 0,
+        "sha256": "cbeddf041c8f63e2178de450368229f25ec067b8387ad4c957cb9659641fd208"
+      },
+      {
+        "case": "math3",
+        "answer": "**16**",
+        "correct": false,
+        "tokens": 5,
+        "finish": "stop",
+        "input_tokens": 67,
+        "accepted": 0,
+        "offered": 0,
+        "sha256": "88b89566627f573e0791aef73ecb5d5df99dc0c49b320e99e4f024486f57626e"
+      },
+      {
+        "case": "math4",
+        "answer": "**16**\n\nReasoning: the sum is even when we pick either three evens (from {2,4,6,8}: C(4,3)=4) or one even and two odds (4·C(4,2)=4·6=24)... wait, that gives",
+        "correct": false,
+        "tokens": 64,
+        "finish": "length",
+        "input_tokens": 45,
+        "accepted": 0,
+        "offered": 0,
+        "sha256": "09641c13207e0b020f5ad0bb3cc2060cfbefe045c31a9b99777fda94179c74b2"
+      },
+      {
+        "case": "code1",
+        "answer": "a = [[1]] * 3  → three references to the same list [1]\na[0] += [2]    → in-place extend, so the shared list becomes [1, 2]\na[1] = [9]      → rebinding index 1 to a new",
+        "correct": false,
+        "tokens": 64,
+        "finish": "length",
+        "input_tokens": 59,
+        "accepted": 0,
+        "offered": 0,
+        "sha256": "e962b9ea4de35d66ecc8908b68b97d63d1e65b9913e6781514ee8f39f4432226"
+      },
+      {
+        "case": "code2",
+        "answer": "f = [lambda i=i: i*i for i in range(5)]\nprint(sum(g() for g in f[1::2]))\n\nf[1::2] picks indices 1 and 3, i.e. lambdas with i=1 and i=3, giving 1 and",
+        "correct": false,
+        "tokens": 64,
+        "finish": "length",
+        "input_tokens": 56,
+        "accepted": 0,
+        "offered": 0,
+        "sha256": "2e0a83a6caa2de06a37b6d2df6ebe9b5d789423e3d87b0f6e3b543067a02aa78"
+      },
+      {
+        "case": "code3",
+        "answer": "We need to evaluate `a[8:1:-3]` with a = '0123456789'.\n\nIndices: 0:'0',1:'1',2:'2',3:'3',4:'4',5:'5',6:'6',7:'7",
+        "correct": false,
+        "tokens": 64,
+        "finish": "length",
+        "input_tokens": 55,
+        "accepted": 0,
+        "offered": 0,
+        "sha256": "2e67664f5de6edef05b059d64d8ed99bb54d62aacb41fa94213ee37ac057fe01"
+      },
+      {
+        "case": "code4",
+        "answer": "The iterator `x` is consumed pairwise by `zip(x, x)`, so the pairs are (0,1), (2,3), (4,5), (6,7), and 8 is dropped.\n\nsum = 0*1 + 2*3 + 4*5 +",
+        "correct": false,
+        "tokens": 64,
+        "finish": "length",
+        "input_tokens": 46,
+        "accepted": 0,
+        "offered": 0,
+        "sha256": "5f095ae429140c86a2730ffabbbdff9d9451fe4725e83f464d0903cb70dab876"
+      }
+    ],
+    "paired": [
+      {
+        "case": "needle",
+        "answer": "TQ-81736、OX-49215、SZ-63084",
+        "correct": true,
+        "tokens": 25,
+        "finish": "stop",
+        "input_tokens": 32768,
+        "accepted": 15,
+        "offered": 18,
+        "sha256": "9172af26f4e3009353d2421951b8fb2eea83b6c4037cd2c4b0884f726b20340a"
+      },
+      {
+        "case": "ja1",
+        "answer": "橋",
+        "correct": true,
+        "tokens": 2,
+        "finish": "stop",
+        "input_tokens": 52,
+        "accepted": 0,
+        "offered": 2,
+        "sha256": "8905b8a3334ef4acb716640f84dbb117dea6ba5bca9e8f323f1bff92ee483b5b"
+      },
+      {
+        "case": "ja2",
+        "answer": "白青赤",
+        "correct": false,
+        "tokens": 4,
+        "finish": "stop",
+        "input_tokens": 51,
+        "accepted": 1,
+        "offered": 4,
+        "sha256": "1af5753aae05f87c0aeaf51ba4bc8fe27c62a61e889f2298e37c3e2e6a140b12"
+      },
+      {
+        "case": "ja3",
+        "answer": "Q31",
+        "correct": false,
+        "tokens": 4,
+        "finish": "stop",
+        "input_tokens": 48,
+        "accepted": 2,
+        "offered": 2,
+        "sha256": "4bb16f9b696c3c5a0d6c79e3251a342f67a45321a14b22c1b82896073538286c"
+      },
+      {
+        "case": "ja4",
+        "answer": "**C**\n\n- A：火曜満室 → 条件外（1000円でも不可）\n- B：火曜空室・3000円\n- C：火曜空室・2000円 ← 料金が最も低い\n\nよって答えは **",
+        "correct": false,
+        "tokens": 64,
+        "finish": "length",
+        "input_tokens": 69,
+        "accepted": 35,
+        "offered": 56,
+        "sha256": "9127387c665b33a7c51b52462ae05a0d9fd12ff15a3946f7ca2bd2d475e40efe"
+      },
+      {
+        "case": "math1",
+        "answer": "**16**",
+        "correct": false,
+        "tokens": 5,
+        "finish": "stop",
+        "input_tokens": 30,
+        "accepted": 2,
+        "offered": 4,
+        "sha256": "88b89566627f573e0791aef73ecb5d5df99dc0c49b320e99e4f024486f57626e"
+      },
+      {
+        "case": "math2",
+        "answer": "**12**\n\nDigits must be distinct odd digits from {1,3,5,7,9}, and the number must exceed 600, so the hundreds digit is 7 or 9 (2 choices), leaving 4 × 3 = 12 ways for the tens and units digits",
+        "correct": false,
+        "tokens": 64,
+        "finish": "length",
+        "input_tokens": 46,
+        "accepted": 38,
+        "offered": 50,
+        "sha256": "cbeddf041c8f63e2178de450368229f25ec067b8387ad4c957cb9659641fd208"
+      },
+      {
+        "case": "math3",
+        "answer": "**16**",
+        "correct": false,
+        "tokens": 5,
+        "finish": "stop",
+        "input_tokens": 67,
+        "accepted": 1,
+        "offered": 6,
+        "sha256": "88b89566627f573e0791aef73ecb5d5df99dc0c49b320e99e4f024486f57626e"
+      },
+      {
+        "case": "math4",
+        "answer": "**16**\n\nReasoning: the sum is even when we pick either three evens (from {2,4,6,8}: C(4,3)=4) or one even and two odds (4·C(4,2)=4·6=24)... wait, that gives",
+        "correct": false,
+        "tokens": 64,
+        "finish": "length",
+        "input_tokens": 45,
+        "accepted": 36,
+        "offered": 54,
+        "sha256": "09641c13207e0b020f5ad0bb3cc2060cfbefe045c31a9b99777fda94179c74b2"
+      },
+      {
+        "case": "code1",
+        "answer": "a = [[1]] * 3  → three references to the same list [1]\na[0] += [2]    → in-place extend, so the shared list becomes [1, 2]\na[1] = [9]      → rebinding index 1 to a new",
+        "correct": false,
+        "tokens": 64,
+        "finish": "length",
+        "input_tokens": 59,
+        "accepted": 38,
+        "offered": 50,
+        "sha256": "e962b9ea4de35d66ecc8908b68b97d63d1e65b9913e6781514ee8f39f4432226"
+      },
+      {
+        "case": "code2",
+        "answer": "f = [lambda i=i: i*i for i in range(5)]\nprint(sum(g() for g in f[1::2]))\n\nf[1::2] picks indices 1 and 3, i.e. lambdas with i=1 and i=3, giving 1 and",
+        "correct": false,
+        "tokens": 64,
+        "finish": "length",
+        "input_tokens": 56,
+        "accepted": 40,
+        "offered": 46,
+        "sha256": "2e0a83a6caa2de06a37b6d2df6ebe9b5d789423e3d87b0f6e3b543067a02aa78"
+      },
+      {
+        "case": "code3",
+        "answer": "We need to evaluate `a[8:1:-3]` with a = '0123456789'.\n\nIndices: 0:'0',1:'1',2:'2',3:'3',4:'4',5:'5',6:'6',7:'7",
+        "correct": false,
+        "tokens": 64,
+        "finish": "length",
+        "input_tokens": 55,
+        "accepted": 41,
+        "offered": 44,
+        "sha256": "2e67664f5de6edef05b059d64d8ed99bb54d62aacb41fa94213ee37ac057fe01"
+      },
+      {
+        "case": "code4",
+        "answer": "The iterator `x` is consumed pairwise by `zip(x, x)`, so the pairs are (0,1), (2,3), (4,5), (6,7), and 8 is dropped.\n\nsum = 0*1 + 2*3 + 4*5 +",
+        "correct": false,
+        "tokens": 64,
+        "finish": "length",
+        "input_tokens": 46,
+        "accepted": 39,
+        "offered": 48,
+        "sha256": "5f095ae429140c86a2730ffabbbdff9d9451fe4725e83f464d0903cb70dab876"
+      }
+    ],
+    "mismatches": []
+  },
+  {
+    "target": "fix",
+    "needle_max_kl": 0.0,
+    "needle_rows": 25,
+    "plain": [
+      {
+        "case": "needle",
+        "answer": "TQ-81736、OX-49215、SZ-63084",
+        "correct": true,
+        "tokens": 25,
+        "finish": "stop",
+        "input_tokens": 32768,
+        "accepted": 0,
+        "offered": 0,
+        "sha256": "9172af26f4e3009353d2421951b8fb2eea83b6c4037cd2c4b0884f726b20340a"
+      },
+      {
+        "case": "ja1",
+        "answer": "橋",
+        "correct": true,
+        "tokens": 2,
+        "finish": "stop",
+        "input_tokens": 52,
+        "accepted": 0,
+        "offered": 0,
+        "sha256": "8905b8a3334ef4acb716640f84dbb117dea6ba5bca9e8f323f1bff92ee483b5b"
+      },
+      {
+        "case": "ja2",
+        "answer": "白青赤",
+        "correct": false,
+        "tokens": 4,
+        "finish": "stop",
+        "input_tokens": 51,
+        "accepted": 0,
+        "offered": 0,
+        "sha256": "1af5753aae05f87c0aeaf51ba4bc8fe27c62a61e889f2298e37c3e2e6a140b12"
+      },
+      {
+        "case": "ja3",
+        "answer": "Q31",
+        "correct": false,
+        "tokens": 4,
+        "finish": "stop",
+        "input_tokens": 48,
+        "accepted": 0,
+        "offered": 0,
+        "sha256": "4bb16f9b696c3c5a0d6c79e3251a342f67a45321a14b22c1b82896073538286c"
+      },
+      {
+        "case": "ja4",
+        "answer": "**C**\n\n- A：火曜満室 → 条件外（千円でも不可）\n- B：火曜空室・三千円\n- C：火曜空室・二千円 ← 料金が最も低い\n\nよって答えは **C**。",
+        "correct": false,
+        "tokens": 58,
+        "finish": "stop",
+        "input_tokens": 69,
+        "accepted": 0,
+        "offered": 0,
+        "sha256": "59887b953002eb84e4215df2ffa19827fa5ad381cdac7c59499f5d4a05e5e20a"
+      },
+      {
+        "case": "math1",
+        "answer": "**16**",
+        "correct": false,
+        "tokens": 5,
+        "finish": "stop",
+        "input_tokens": 30,
+        "accepted": 0,
+        "offered": 0,
+        "sha256": "88b89566627f573e0791aef73ecb5d5df99dc0c49b320e99e4f024486f57626e"
+      },
+      {
+        "case": "math2",
+        "answer": "**12**\n\nDigits must be distinct odd digits from {1,3,5,7,9}, and the number must exceed 600, so the hundreds digit is 7 or 9 (2 choices), leaving 4 × 3 = 12 ways for the tens and units digits",
+        "correct": false,
+        "tokens": 64,
+        "finish": "length",
+        "input_tokens": 46,
+        "accepted": 0,
+        "offered": 0,
+        "sha256": "cbeddf041c8f63e2178de450368229f25ec067b8387ad4c957cb9659641fd208"
+      },
+      {
+        "case": "math3",
+        "answer": "**16**",
+        "correct": false,
+        "tokens": 5,
+        "finish": "stop",
+        "input_tokens": 67,
+        "accepted": 0,
+        "offered": 0,
+        "sha256": "88b89566627f573e0791aef73ecb5d5df99dc0c49b320e99e4f024486f57626e"
+      },
+      {
+        "case": "math4",
+        "answer": "**16**\n\nReasoning: A 3‑element subset has an even sum when it contains either zero or two odd numbers.\n\n- 0 odd, 3 even: C(4,3) = 4\n- 2 odd, 1 even: C(4,2)·",
+        "correct": false,
+        "tokens": 64,
+        "finish": "length",
+        "input_tokens": 45,
+        "accepted": 0,
+        "offered": 0,
+        "sha256": "8e3a327c51987489062d7bb5ec2ba44901328e5e3b917f2cb848910174c06738"
+      },
+      {
+        "case": "code1",
+        "answer": "a = [[1]] * 3 creates three references to the same list [1].\n\na[0] += [2] calls list.__iadd__ on that shared list, mutating it in place to [1, 2].\n\na[1] = [9] replaces the reference at index",
+        "correct": false,
+        "tokens": 64,
+        "finish": "length",
+        "input_tokens": 59,
+        "accepted": 0,
+        "offered": 0,
+        "sha256": "89a12480a9c885a17f35616d3f7f4ac62ec8fcb33a5082c4564810a021ec41c0"
+      },
+      {
+        "case": "code2",
+        "answer": "f = [lambda i=i: i*i for i in range(5)]\nprint(sum(g() for g in f[1::2]))\n\nf[1::2] = indices 1 and 3 → lambdas with i=1 and i=3 → 1 + 9 = 1",
+        "correct": false,
+        "tokens": 64,
+        "finish": "length",
+        "input_tokens": 56,
+        "accepted": 0,
+        "offered": 0,
+        "sha256": "7857e8983c508be4fdbcb99364c1b027681d2a87b6ccc7e3f0b6784e9cf568a5"
+      },
+      {
+        "case": "code3",
+        "answer": "We need to evaluate `a[8:1:-3]` with a = '0123456789'.\n\nIndices: 0:'0',1:'1',2:'2',3:'3',4:'4',5:'5',6:'6',7:'7",
+        "correct": false,
+        "tokens": 64,
+        "finish": "length",
+        "input_tokens": 55,
+        "accepted": 0,
+        "offered": 0,
+        "sha256": "2e67664f5de6edef05b059d64d8ed99bb54d62aacb41fa94213ee37ac057fe01"
+      },
+      {
+        "case": "code4",
+        "answer": "The iterator yields 0,1,2,...,8. `zip(x,x)` pairs consecutive elements: (0,1),(2,3),(4,5),(6,7), leaving 8 unused.\n\nSum = 0*1 + 2*3 + 4*5 + 6",
+        "correct": false,
+        "tokens": 64,
+        "finish": "length",
+        "input_tokens": 46,
+        "accepted": 0,
+        "offered": 0,
+        "sha256": "c984feee267d9238f39f0a3039d2da989d1406b60794ba9669c5e2466dcf0c4e"
+      }
+    ],
+    "paired": [
+      {
+        "case": "needle",
+        "answer": "TQ-81736、OX-49215、SZ-63084",
+        "correct": true,
+        "tokens": 25,
+        "finish": "stop",
+        "input_tokens": 32768,
+        "accepted": 15,
+        "offered": 18,
+        "sha256": "9172af26f4e3009353d2421951b8fb2eea83b6c4037cd2c4b0884f726b20340a"
+      },
+      {
+        "case": "ja1",
+        "answer": "橋",
+        "correct": true,
+        "tokens": 2,
+        "finish": "stop",
+        "input_tokens": 52,
+        "accepted": 0,
+        "offered": 2,
+        "sha256": "8905b8a3334ef4acb716640f84dbb117dea6ba5bca9e8f323f1bff92ee483b5b"
+      },
+      {
+        "case": "ja2",
+        "answer": "白青赤",
+        "correct": false,
+        "tokens": 4,
+        "finish": "stop",
+        "input_tokens": 51,
+        "accepted": 1,
+        "offered": 4,
+        "sha256": "1af5753aae05f87c0aeaf51ba4bc8fe27c62a61e889f2298e37c3e2e6a140b12"
+      },
+      {
+        "case": "ja3",
+        "answer": "Q31",
+        "correct": false,
+        "tokens": 4,
+        "finish": "stop",
+        "input_tokens": 48,
+        "accepted": 2,
+        "offered": 2,
+        "sha256": "4bb16f9b696c3c5a0d6c79e3251a342f67a45321a14b22c1b82896073538286c"
+      },
+      {
+        "case": "ja4",
+        "answer": "**C**\n\n- A：火曜満室 → 条件外（千円でも不可）\n- B：火曜空室・三千円\n- C：火曜空室・二千円 ← 料金が最も低い\n\nよって答えは **C**。",
+        "correct": false,
+        "tokens": 58,
+        "finish": "stop",
+        "input_tokens": 69,
+        "accepted": 31,
+        "offered": 52,
+        "sha256": "59887b953002eb84e4215df2ffa19827fa5ad381cdac7c59499f5d4a05e5e20a"
+      },
+      {
+        "case": "math1",
+        "answer": "**16**",
+        "correct": false,
+        "tokens": 5,
+        "finish": "stop",
+        "input_tokens": 30,
+        "accepted": 2,
+        "offered": 4,
+        "sha256": "88b89566627f573e0791aef73ecb5d5df99dc0c49b320e99e4f024486f57626e"
+      },
+      {
+        "case": "math2",
+        "answer": "**12**\n\nDigits must be distinct odd digits from {1,3,5,7,9}, and the number must exceed 600, so the hundreds digit is 7 or 9 (2 choices), leaving 4 × 3 = 12 ways for the tens and units digits",
+        "correct": false,
+        "tokens": 64,
+        "finish": "length",
+        "input_tokens": 46,
+        "accepted": 38,
+        "offered": 50,
+        "sha256": "cbeddf041c8f63e2178de450368229f25ec067b8387ad4c957cb9659641fd208"
+      },
+      {
+        "case": "math3",
+        "answer": "**16**",
+        "correct": false,
+        "tokens": 5,
+        "finish": "stop",
+        "input_tokens": 67,
+        "accepted": 1,
+        "offered": 6,
+        "sha256": "88b89566627f573e0791aef73ecb5d5df99dc0c49b320e99e4f024486f57626e"
+      },
+      {
+        "case": "math4",
+        "answer": "**16**\n\nReasoning: A 3‑element subset has an even sum when it contains either zero or two odd numbers.\n\n- 0 odd, 3 even: C(4,3) = 4\n- 2 odd, 1 even: C(4,2)·",
+        "correct": false,
+        "tokens": 64,
+        "finish": "length",
+        "input_tokens": 45,
+        "accepted": 38,
+        "offered": 50,
+        "sha256": "8e3a327c51987489062d7bb5ec2ba44901328e5e3b917f2cb848910174c06738"
+      },
+      {
+        "case": "code1",
+        "answer": "a = [[1]] * 3 creates three references to the same list [1].\n\na[0] += [2] calls list.__iadd__ on that shared list, mutating it in place to [1, 2].\n\na[1] = [9] replaces the reference at index",
+        "correct": false,
+        "tokens": 64,
+        "finish": "length",
+        "input_tokens": 59,
+        "accepted": 39,
+        "offered": 48,
+        "sha256": "89a12480a9c885a17f35616d3f7f4ac62ec8fcb33a5082c4564810a021ec41c0"
+      },
+      {
+        "case": "code2",
+        "answer": "f = [lambda i=i: i*i for i in range(5)]\nprint(sum(g() for g in f[1::2]))\n\nf[1::2] = indices 1 and 3 → lambdas with i=1 and i=3 → 1 + 9 = 1",
+        "correct": false,
+        "tokens": 64,
+        "finish": "length",
+        "input_tokens": 56,
+        "accepted": 40,
+        "offered": 46,
+        "sha256": "7857e8983c508be4fdbcb99364c1b027681d2a87b6ccc7e3f0b6784e9cf568a5"
+      },
+      {
+        "case": "code3",
+        "answer": "We need to evaluate `a[8:1:-3]` with a = '0123456789'.\n\nIndices: 0:'0',1:'1',2:'2',3:'3',4:'4',5:'5',6:'6',7:'7",
+        "correct": false,
+        "tokens": 64,
+        "finish": "length",
+        "input_tokens": 55,
+        "accepted": 40,
+        "offered": 46,
+        "sha256": "2e67664f5de6edef05b059d64d8ed99bb54d62aacb41fa94213ee37ac057fe01"
+      },
+      {
+        "case": "code4",
+        "answer": "The iterator yields 0,1,2,...,8. `zip(x,x)` pairs consecutive elements: (0,1),(2,3),(4,5),(6,7), leaving 8 unused.\n\nSum = 0*1 + 2*3 + 4*5 + 6",
+        "correct": false,
+        "tokens": 64,
+        "finish": "length",
+        "input_tokens": 46,
+        "accepted": 36,
+        "offered": 54,
+        "sha256": "c984feee267d9238f39f0a3039d2da989d1406b60794ba9669c5e2466dcf0c4e"
+      }
+    ],
+    "mismatches": []
+  },
+  {
+    "target": "stem",
+    "needle_max_kl": 0.0,
+    "needle_rows": 25,
+    "plain": [
+      {
+        "case": "needle",
+        "answer": "TQ-81736、OX-49215、SZ-63084",
+        "correct": true,
+        "tokens": 25,
+        "finish": "stop",
+        "input_tokens": 32768,
+        "accepted": 0,
+        "offered": 0,
+        "sha256": "9172af26f4e3009353d2421951b8fb2eea83b6c4037cd2c4b0884f726b20340a"
+      },
+      {
+        "case": "ja1",
+        "answer": "橋",
+        "correct": true,
+        "tokens": 2,
+        "finish": "stop",
+        "input_tokens": 52,
+        "accepted": 0,
+        "offered": 0,
+        "sha256": "8905b8a3334ef4acb716640f84dbb117dea6ba5bca9e8f323f1bff92ee483b5b"
+      },
+      {
+        "case": "ja2",
+        "answer": "白赤青",
+        "correct": false,
+        "tokens": 4,
+        "finish": "stop",
+        "input_tokens": 51,
+        "accepted": 0,
+        "offered": 0,
+        "sha256": "09bd8e2debc9430a3eae2fbafdf1a0d391caafbaefb73c90413474aefe94210f"
+      },
+      {
+        "case": "ja3",
+        "answer": "納品先コード: **Q31**\n\n理由:\n- 旧版は R84。\n- 昨日の会議で Q31 に変更された。\n- 「昨日の変更だけが取り消された」＝Q31 への変更が取り消され、R84 が復",
+        "correct": false,
+        "tokens": 64,
+        "finish": "length",
+        "input_tokens": 48,
+        "accepted": 0,
+        "offered": 0,
+        "sha256": "5d479c01371f66b4546ae1c1282a50a8e5b712d44e61de0a093136eaa13403df"
+      },
+      {
+        "case": "ja4",
+        "answer": "**C**\n\n- A：火曜満室 → 条件外（千円でも不可）\n- B：火曜空室・三千円\n- C：火曜空室・二千円 ← 料金が最も低い\n\nよって答えは **C**。",
+        "correct": false,
+        "tokens": 58,
+        "finish": "stop",
+        "input_tokens": 69,
+        "accepted": 0,
+        "offered": 0,
+        "sha256": "59887b953002eb84e4215df2ffa19827fa5ad381cdac7c59499f5d4a05e5e20a"
+      },
+      {
+        "case": "math1",
+        "answer": "**11**",
+        "correct": false,
+        "tokens": 5,
+        "finish": "stop",
+        "input_tokens": 30,
+        "accepted": 0,
+        "offered": 0,
+        "sha256": "54ccc1adcb4c619116fdc001c0aedf480ea0d2c4e147bf3be3358004d4146c2c"
+      },
+      {
+        "case": "math2",
+        "answer": "**12**\n\nDigits must be distinct odd digits from {1,3,5,7,9}, and the number must exceed 600, so the hundreds digit is 7 or 9 (2 choices), leaving 4 choices for the tens digit and 3 for the units digit:",
+        "correct": false,
+        "tokens": 64,
+        "finish": "length",
+        "input_tokens": 46,
+        "accepted": 0,
+        "offered": 0,
+        "sha256": "4dc11176970e6e2d099381bcebeeef0020b05f5fe2f8517959fa88a5c63f46a1"
+      },
+      {
+        "case": "math3",
+        "answer": "**16**",
+        "correct": false,
+        "tokens": 5,
+        "finish": "stop",
+        "input_tokens": 67,
+        "accepted": 0,
+        "offered": 0,
+        "sha256": "88b89566627f573e0791aef73ecb5d5df99dc0c49b320e99e4f024486f57626e"
+      },
+      {
+        "case": "math4",
+        "answer": "**16**",
+        "correct": false,
+        "tokens": 5,
+        "finish": "stop",
+        "input_tokens": 45,
+        "accepted": 0,
+        "offered": 0,
+        "sha256": "88b89566627f573e0791aef73ecb5d5df99dc0c49b320e99e4f024486f57626e"
+      },
+      {
+        "case": "code1",
+        "answer": "a = [[1]] * 3  → three references to the same list [1]\na[0] += [2]    → in-place extend, so the shared list becomes [1, 2]\na[1] = [9]      → replaces the reference at index 1 with",
+        "correct": false,
+        "tokens": 64,
+        "finish": "length",
+        "input_tokens": 59,
+        "accepted": 0,
+        "offered": 0,
+        "sha256": "f0cdf66cb9b65e1159fa776ce027a84f9f2a00c4dede48e0384c374032075574"
+      },
+      {
+        "case": "code2",
+        "answer": "f = [lambda i=i: i*i for i in range(5)]\nprint(sum(g() for g in f[1::2]))\n\nf[1::2] = indices 1 and 3 → 1*1=1, 3*3=9 → sum = 10",
+        "correct": false,
+        "tokens": 64,
+        "finish": "length",
+        "input_tokens": 56,
+        "accepted": 0,
+        "offered": 0,
+        "sha256": "6847bd275276bd4ddd692b83ee44605fc11626ca85b01909c6d7f5641a9862f1"
+      },
+      {
+        "case": "code3",
+        "answer": "a[8:1:-3] → indices 8,5,2 → '852'\na[-2:] → '9'\nOutput: 8529",
+        "correct": false,
+        "tokens": 40,
+        "finish": "stop",
+        "input_tokens": 55,
+        "accepted": 0,
+        "offered": 0,
+        "sha256": "81c7c1a03535f2efbd780a28db3ce24b2beb4cdb0538a5d0102efeda65a2f0bd"
+      },
+      {
+        "case": "code4",
+        "answer": "The iterator `x` is consumed pairwise by `zip(x, x)`, so the pairs are (0,1), (2,3), (4,5), (6,7), and 8 is dropped.\n\nsum = 0*1 + 2*3 + 4*5 +",
+        "correct": false,
+        "tokens": 64,
+        "finish": "length",
+        "input_tokens": 46,
+        "accepted": 0,
+        "offered": 0,
+        "sha256": "5f095ae429140c86a2730ffabbbdff9d9451fe4725e83f464d0903cb70dab876"
+      }
+    ],
+    "paired": [
+      {
+        "case": "needle",
+        "answer": "TQ-81736、OX-49215、SZ-63084",
+        "correct": true,
+        "tokens": 25,
+        "finish": "stop",
+        "input_tokens": 32768,
+        "accepted": 15,
+        "offered": 18,
+        "sha256": "9172af26f4e3009353d2421951b8fb2eea83b6c4037cd2c4b0884f726b20340a"
+      },
+      {
+        "case": "ja1",
+        "answer": "橋",
+        "correct": true,
+        "tokens": 2,
+        "finish": "stop",
+        "input_tokens": 52,
+        "accepted": 0,
+        "offered": 2,
+        "sha256": "8905b8a3334ef4acb716640f84dbb117dea6ba5bca9e8f323f1bff92ee483b5b"
+      },
+      {
+        "case": "ja2",
+        "answer": "白赤青",
+        "correct": false,
+        "tokens": 4,
+        "finish": "stop",
+        "input_tokens": 51,
+        "accepted": 1,
+        "offered": 4,
+        "sha256": "09bd8e2debc9430a3eae2fbafdf1a0d391caafbaefb73c90413474aefe94210f"
+      },
+      {
+        "case": "ja3",
+        "answer": "納品先コード: **Q31**\n\n理由:\n- 旧版は R84。\n- 昨日の会議で Q31 に変更された。\n- 「昨日の変更だけが取り消された」＝Q31 への変更が取り消され、R84 が復",
+        "correct": false,
+        "tokens": 64,
+        "finish": "length",
+        "input_tokens": 48,
+        "accepted": 36,
+        "offered": 54,
+        "sha256": "5d479c01371f66b4546ae1c1282a50a8e5b712d44e61de0a093136eaa13403df"
+      },
+      {
+        "case": "ja4",
+        "answer": "**C**\n\n- A：火曜満室 → 条件外（千円でも不可）\n- B：火曜空室・三千円\n- C：火曜空室・二千円 ← 料金が最も低い\n\nよって答えは **C**。",
+        "correct": false,
+        "tokens": 58,
+        "finish": "stop",
+        "input_tokens": 69,
+        "accepted": 30,
+        "offered": 54,
+        "sha256": "59887b953002eb84e4215df2ffa19827fa5ad381cdac7c59499f5d4a05e5e20a"
+      },
+      {
+        "case": "math1",
+        "answer": "**11**",
+        "correct": false,
+        "tokens": 5,
+        "finish": "stop",
+        "input_tokens": 30,
+        "accepted": 2,
+        "offered": 4,
+        "sha256": "54ccc1adcb4c619116fdc001c0aedf480ea0d2c4e147bf3be3358004d4146c2c"
+      },
+      {
+        "case": "math2",
+        "answer": "**12**\n\nDigits must be distinct odd digits from {1,3,5,7,9}, and the number must exceed 600, so the hundreds digit is 7 or 9 (2 choices), leaving 4 choices for the tens digit and 3 for the units digit:",
+        "correct": false,
+        "tokens": 64,
+        "finish": "length",
+        "input_tokens": 46,
+        "accepted": 38,
+        "offered": 50,
+        "sha256": "4dc11176970e6e2d099381bcebeeef0020b05f5fe2f8517959fa88a5c63f46a1"
+      },
+      {
+        "case": "math3",
+        "answer": "**16**",
+        "correct": false,
+        "tokens": 5,
+        "finish": "stop",
+        "input_tokens": 67,
+        "accepted": 1,
+        "offered": 6,
+        "sha256": "88b89566627f573e0791aef73ecb5d5df99dc0c49b320e99e4f024486f57626e"
+      },
+      {
+        "case": "math4",
+        "answer": "**16**",
+        "correct": false,
+        "tokens": 5,
+        "finish": "stop",
+        "input_tokens": 45,
+        "accepted": 2,
+        "offered": 4,
+        "sha256": "88b89566627f573e0791aef73ecb5d5df99dc0c49b320e99e4f024486f57626e"
+      },
+      {
+        "case": "code1",
+        "answer": "a = [[1]] * 3  → three references to the same list [1]\na[0] += [2]    → in-place extend, so the shared list becomes [1, 2]\na[1] = [9]      → replaces the reference at index 1 with",
+        "correct": false,
+        "tokens": 64,
+        "finish": "length",
+        "input_tokens": 59,
+        "accepted": 38,
+        "offered": 50,
+        "sha256": "f0cdf66cb9b65e1159fa776ce027a84f9f2a00c4dede48e0384c374032075574"
+      },
+      {
+        "case": "code2",
+        "answer": "f = [lambda i=i: i*i for i in range(5)]\nprint(sum(g() for g in f[1::2]))\n\nf[1::2] = indices 1 and 3 → 1*1=1, 3*3=9 → sum = 10",
+        "correct": false,
+        "tokens": 64,
+        "finish": "length",
+        "input_tokens": 56,
+        "accepted": 40,
+        "offered": 46,
+        "sha256": "6847bd275276bd4ddd692b83ee44605fc11626ca85b01909c6d7f5641a9862f1"
+      },
+      {
+        "case": "code3",
+        "answer": "a[8:1:-3] → indices 8,5,2 → '852'\na[-2:] → '9'\nOutput: 8529",
+        "correct": false,
+        "tokens": 40,
+        "finish": "stop",
+        "input_tokens": 55,
+        "accepted": 24,
+        "offered": 30,
+        "sha256": "81c7c1a03535f2efbd780a28db3ce24b2beb4cdb0538a5d0102efeda65a2f0bd"
+      },
+      {
+        "case": "code4",
+        "answer": "The iterator `x` is consumed pairwise by `zip(x, x)`, so the pairs are (0,1), (2,3), (4,5), (6,7), and 8 is dropped.\n\nsum = 0*1 + 2*3 + 4*5 +",
+        "correct": false,
+        "tokens": 64,
+        "finish": "length",
+        "input_tokens": 46,
+        "accepted": 39,
+        "offered": 48,
+        "sha256": "5f095ae429140c86a2730ffabbbdff9d9451fe4725e83f464d0903cb70dab876"
+      }
+    ],
+    "mismatches": []
+  }
+]

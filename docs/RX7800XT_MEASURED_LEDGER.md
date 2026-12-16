@@ -978,3 +978,30 @@ All three first-row logit hashes grouped by --spec. Greedy emissions match argma
 [Full mwide replay](bench-results/swift-window-all-20261216.json) matched all 2371 IDs across 15 requests, implying the archived plain score 13/15 vs old MTP 10/15. Zero length stops vs two. A null first_diff means equality including length. 1290/2132 accepted, 5143.0 ms prompt and 21112.6 ms decode, 112.30 committed tok/s by summed DONE decode times. One diagnostic sweep with first-logit copies, reordered prompts, no speedup claim or independent quality gain.
 
 32K screen used p then mwide with the same server arguments except context 33792, STRATA_LOGITS_DUMP in tmpfs instead of first-row dumps, GEN 64 temperature=0 on /tmp/swift-inj4/needle.ids (SHA-256 3c3cc036c95da9c91237372c858859d0aaed84fbe5d16ee0caee3f6d4f6d7d61). Strip five position-zero warmups, renumber LOGS, use bench_swift_q4lite.committed starting at 32767 with 25 rows, 25 vs 10 rounds and 0/0 vs 15/18 accepted/offered. Equal FP32 logits throughout, KLD 0. Both stopped after TQ-81736、OX-49215、SZ-63084 and im_end. Needle 3/3. Prompt 11717.7 vs 11767.3 ms, decode 377.1 vs 234.0 ms. Swap enabled but unused, pswpin/out zero, no expert file fetch during requests or unintended spill observed. Model reads at load and direct PLE separate. Guard PASS. No default change pending sustained testing.
+
+## 2026-12-16 — Paired MTP QKV and LoRA target checks [Linux-ROCm10.2-display]
+
+Base 19704b378. Same Swift trunk, direct Q8_0 PLE, greedy, 7400 actual expert slots, matched Q4_K draft, 95324 IDs, --spec 5 and --mtp-max-t 3. Display cap 15360 MiB. Peak VRAM and sustained latency unmeasured. Local Linux model files, tmpfs diagnostics and MemorySwapMax=0. No change to global defaults.
+
+First, with the previous executable (7c6fbffa…), [STEM](bench-results/swift-window-stem-20261216.json) and [Japanese-Fix](bench-results/swift-window-fix-20261216.json) each matched their own archived plain reference for all 15 requests, 2292 and 2272 tokens respectively. Each hit one length limit. This restores the corresponding scores of 10 and 11, both below the original target's 13. No adapter adoption. Build overlapped part of the diagnostic, so exclude timings.
+
+The new two-step graph passes query readiness independently from each front to its tail. Single-row native Q8_0 K/V/Q can share one launch, retaining the selected-row projection for multi-row catch-up. Trials are keyed by catch-up width and leg. The receipt requires actual draft publication. Used gfx1101 HIP binary aaa9df688cb0107fa9c1c6744b4e4da8e0e563f162ca34bbc1d84d2994d0f2a5. Both runs used direct residuals and round chaining. No dumps. [Candidate](bench-results/swift-pair-qkv-1-20261216.json) ran first, then [control](bench-results/swift-pair-qkv-0-20261216.json). Both 2371 tokens, 1290/2132 accepted and identical per-case IDs versus archived plain. Summed decode 21068.6 vs 21173.2 ms (112.54 vs 111.98 committed tok/s). Faster on 8/15 requests. NEUTRAL, a single pair cannot establish a gain.
+
+[Transfer check](bench-results/swift-transfer-20261216.json) used the new binary and a separate [12-question set](../tools/swift_transfer_cases.json) fixed before generation. Context 33792, 32K needle first then short requests, GEN 64, minimal template as in the historical Swift benchmark. Process order paired base, STEM, Japanese-Fix, then plain Japanese-Fix, STEM, base. For each target the paired run matched its own plain run on all 13 outputs. Committed needle logits matched exactly for all 25 positions in each pair, KLD 0, Needle 3/3, guard PASS. Rejected rows excluded via bench_swift_q4lite.committed. All 78 requests had zero expert file blob reads, pswpin/out stayed zero. Transfer strict exact answer after removing stop and surrounding whitespace scored 1/12 for each, with 7/6/5 length stops for base/Fix/STEM. A correct answer embedded in extra prose fails this format test. No generated code executed. Cases are now diagnostic.
+
+Reproduce in a clean environment on the owner machine. Each transfer run leaves about 2 GiB of raw dumps in its printed tmpfs directory.
+
+```bash
+for t in stem fix; do
+  TARGET=$t SUITE=all systemd-run --user --scope -p MemorySwapMax=0 bash tools/swift_window_ab.sh mwide
+done
+for q in 1 0; do
+  PAIR_QKV=$q SUITE=all systemd-run --user --scope -p MemorySwapMax=0 bash tools/swift_window_ab.sh mwide
+done
+for t in base fix stem; do
+  TARGET=$t SUITE=transfer systemd-run --user --scope -p MemorySwapMax=0 bash tools/swift_window_ab.sh
+done
+SUITE=effort systemd-run --user --scope -p MemorySwapMax=0 bash tools/swift_window_ab.sh
+```
+
+[Effort turn A/B](bench-results/swift-effort-20261216.json) on [12 different cases](../tools/swift_effort_cases.json) with the original target and paired QKV. One server, no reuse, alternating order per case. The GGUF template explicitly emits a system turn saying “Reasoning effort is set to off.” before the user. The archived minimal template omitted this turn. Adding it changed strict passes from 1 to 2 (ja5 gained, ja7 retained), length stops 6 to 4, prompt tokens 482 to 638 and output tokens 412 to 349. Prompt plus decode time from DONE increased from 6384.9 to 6462.1 ms. No exact math/code successes. Zero swap and no expert file reads during requests. Check formatting separately from numerical correctness on future tasks. This small comparison does not establish general improvement.

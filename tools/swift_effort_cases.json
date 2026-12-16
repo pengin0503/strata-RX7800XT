@@ -1,0 +1,14 @@
+[
+  ["ja5", "「駅でかいさつを通る」の「かいさつ」を漢字二字だけで書いてください。", "改札"],
+  ["ja6", "黄は緑より南。紫は緑より南で黄より北。北から順番に色名の漢字だけを並べてください。", "緑紫黄"],
+  ["ja7", "配達番号は当初M27でした。N15への変更が提案されましたが却下されました。現在の番号だけを出力してください。", "M27"],
+  ["ja8", "緊急度が高い順はP、R、Qです。Rだけ完了しました。未完了で最も緊急な案件の英字一文字だけを返してください。", "P"],
+  ["math5", "Compute 3^17 modulo 11. Reply only with the integer.", "9"],
+  ["math6", "How many two-digit positive integers have two different even digits? Reply with the integer only.", "16"],
+  ["math7", "A machine produces 18 items in 6 minutes. It runs for 25 minutes, pauses for 10, then runs for 7. Output only the total number of items made.", "96"],
+  ["math8", "How many ways are there to select two distinct numbers from 1 through 10 inclusive whose sum is odd? Order does not matter. Give only the integer.", "25"],
+  ["code5", "Print only the exact stdout of this Python 3 program. No explanation.\na = [0,1,2,3]\na[1:3] = [7]\nprint(sum(a))", "10"],
+  ["code6", "What does this Python 3 snippet print? Give only the exact stdout.\nprint('abcdefgh'[1::3])", "beh"],
+  ["code7", "Give only the exact stdout of this Python 3 code.\nx = [1, 2]\ny = x\nx = x + [3]\nprint(len(x)*len(y))", "6"],
+  ["code8", "Give only the exact stdout of this Python 3 code.\nprint(sum(i for i in range(12) if i%4 == 1))", "15"]
+]

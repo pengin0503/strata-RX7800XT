@@ -1,0 +1,14 @@
+[
+  ["ja1", "次の文の「はし」を、文脈に合う漢字一字に直してください。答えの漢字一字だけを返してください。川の両岸をつなぐはしの補修が終わった。", "橋"],
+  ["ja2", "「青い箱は赤い箱より軽い。白い箱は青い箱ほど軽くないが赤い箱より軽い。」重い順に色の漢字だけを区切りなしで書いてください。", "赤白青"],
+  ["ja3", "次の作業メモの最新の納品先コードだけを返してください。旧版はR84。昨日の会議でQ31に変更。今朝、昨日の変更だけが取り消されました。", "R84"],
+  ["ja4", "次の予約表から、火曜に空きがあり、かつ料金が最も低い部屋の記号だけを答えてください。Aは火曜満室で千円。Bは火曜空室で三千円。Cは水曜満室、火曜空室で二千円。", "C"],
+  ["math1", "Return just the decimal remainder of 7^23 divided by 17. No explanation.", "12"],
+  ["math2", "A locker code is a three-digit positive integer. All its digits are distinct and odd. How many such codes are greater than 600? Answer with only the integer.", "24"],
+  ["math3", "A tank starts empty. A pump fills it in 12 minutes, a drain empties it in 18 minutes. After 4 minutes with only the pump running, the drain opens and the pump stays on. How many more minutes until full? Reply with digits only.", "24"],
+  ["math4", "How many subsets of {1,2,3,4,5,6,7,8} have exactly three elements and an even sum? Give just the integer.", "28"],
+  ["code1", "Give only the exact stdout of this Python 3 snippet. No fences.\na = [[1]] * 3\na[0] += [2]\na[1] = [9]\nprint(sum(map(sum,a)))", "15"],
+  ["code2", "Give only the exact stdout of this Python 3 snippet. No fences.\nf = [lambda i=i: i*i for i in range(5)]\nprint(sum(g() for g in f[1::2]))", "10"],
+  ["code3", "Give only the exact stdout of this Python 3 snippet. No fences.\na = '0123456789'\nprint(a[8:1:-3] + a[-2:])", "85289"],
+  ["code4", "Give only the exact stdout of this Python 3 snippet. No fences.\nx = iter(range(9))\nprint(sum(a*b for a,b in zip(x,x)))", "68"]
+]

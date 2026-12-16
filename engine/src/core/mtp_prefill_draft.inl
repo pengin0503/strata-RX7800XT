@@ -133,11 +133,18 @@ bool MtpDrafter::capture_fixed_pair(int T, std::string& err) {
         return false;
     }
     strata::kernels::mtp_pair_inputs(m_tok_, m_step_, T, (int) g_->n_head, tok_, step_, pos_, cs_);
+    MtpFrontTrial trials[2]{};
     const bool ok = MtpRowFlow{true, T}.record_pair([&](MtpRowFlow flow, int start, int tail) {
-        return record_front(flow.rows, start, flow.pair_slot == 0 ? window_R_ : R_, cs_, err) &&
-               record_rest(tail, flow, cs_, err);
+        // Each leg consumes its own Q before the next front reuses qfull_.
+        // A multi-row catch-up still projects only the selected query in record_rest.
+        bool query_ready = false;
+        return record_front(flow.rows, start, flow.pair_slot == 0 ? window_R_ : R_, cs_, err,
+                            false, &trials[flow.pair_slot], &query_ready) &&
+               record_rest(tail, flow, cs_, err, query_ready);
     });
-    return finish_capture(cs_, ok, pair_exec_[T], "fixed pair", err);
+    if (!finish_capture(cs_, ok, pair_exec_[T], "fixed pair", err)) return false;
+    std::copy_n(trials, 2, pair_qkv_trial_[T]);
+    return true;
 }
 #endif
 
@@ -701,7 +708,8 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
                 return false;
             }
         }
-        if (!cp && !joined_pair) qkv_launched[0] = qkv_trial_[0][T];
+        if (joined_pair) std::copy_n(pair_qkv_trial_[T], 2, qkv_launched);
+        else if (!cp) qkv_launched[0] = qkv_trial_[0][T];
         return true;
     };
     auto launch_step = [&](int j) -> bool {
@@ -914,6 +922,10 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
         const auto trial = qkv_launched[j];
         if (trial == MtpFrontTrial::None || drafts[j] < 0 || drafts[j] >= n_vocab_) continue;
         const unsigned mode = unsigned(trial) - 1;
+        if (joined_pair && !pair_reported_[mode]) {
+            std::fprintf(stderr, "strata mtp: fixed pair QKV mode=%u leg=%d rows=%d\n", mode, j, T);
+            pair_reported_[mode] = true;
+        }
         if (!qkv_reported_[mode]) {
             std::fprintf(stderr, "strata mtp: single-row QKV mode=%u K=512 V=512 Q=8192\n", mode);
             qkv_reported_[mode] = true;

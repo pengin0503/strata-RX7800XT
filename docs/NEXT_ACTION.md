@@ -11,6 +11,8 @@
 
 ## Current records — 2026-12-16 native LoRA and MTP
 
+- [Paired MTP QKV and LoRA checks](RX7800XT_MEASURED_LEDGER.md#2026-12-16--paired-mtp-qkv-and-lora-target-checks-linux-rocm102-display) matched all three plain targets on the 32K screen. Paired QKV 111.98 → 112.54 committed tok/s in one pair, unconfirmed. The following historical scores used mismatched short-read widths.
+
 - On Linux display, Swift IQ3_XXS with direct Q8_0 PLE scored 13/15 plain and 10/15 with matched MTP. STEM RFT v4 + MTP took 25.848 s for 2274 tokens, 11/15 with two length stops. Single sweep, no new default.
 - [Verified output IDs and reconstructed inputs](bench-results/native-lora-replay-20261216.json) cover all 105 requests in [the seven arms](bench-results/native-lora-20261216.json). Plain vs MTP differed on 6 base, 6 Japanese-Fix and 7 STEM prompts. The first difference occurs at token 1 on two base prompts.
 - [Native LoRA conversion](NATIVE_LORA.md) worked for Japanese-Fix and STEM. Preserve dense BF16 where the pack requires it. Full Super-LoRA still needs SSM alpha/beta support.
@@ -18,7 +20,8 @@
 ## Next action queue — 2026-12-16 on rx7800xt-opt
 
 - [Width crossover](bench-results/swift-window-early-20261216.json) isolated the three early divergences to --spec. Keep --spec 5 for both arms and vary --mtp-max-t 1 vs 3. The [full base replay](bench-results/swift-window-all-20261216.json) matched all plain IDs and passed the 32K screen. Run sustained alternating Japanese/code comparisons without dumps and measure peak VRAM. Trace the first differing layer at short-read widths 3 and 5 before changing arithmetic.
-- Repeat with both LoRAs and matched MTP. Validate each target against its own plain reference and use new held-out tasks against the fixed original. Compare successful task time, token counts, truncation and TTFT. Require KLD ≤ 0.006, Needle 3/3, stability and zero unintended spill for adoption. Keep optimizations conditional on operation, dimensions, layout and device.
+- Both LoRAs matched their own 15 archived plain outputs at width 5. [Short exact answers](bench-results/swift-transfer-20261216.json) scored 1/12 on all three targets. [Adding the GGUF effort turn](bench-results/swift-effort-20261216.json) scored 2/12 vs 1/12 on a different set. Next compare the same input IDs on a higher-precision reference, isolating template, quantization and execution effects. Score numerical correctness separately from output format. Use fresh tasks for adoption and retain per-target quality, stability and spill checks.
+- For paired QKV repeat PAIR_QKV=0/1 in reversed order with long runs and peak VRAM telemetry. Keep it opt-in. Investigate the dominant expert and GDN costs before spending more time on draft launches.
 
 ## 2026-12-16 — Quality and decode follow-up
 

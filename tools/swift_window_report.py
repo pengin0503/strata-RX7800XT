@@ -19,8 +19,11 @@ def report(root, arm):
     replay = json.loads((data / 'native-lora-replay-20261216.json').read_text())
     runs = json.loads((data / replay['source']).read_text())
     cases = {tuple(v): k for k, v in replay['reconstructed_inputs'].items()}
+    target = (root / 'target').read_text().strip() if (root / 'target').exists() else 'base'
+    if target not in ('base', 'fix', 'stem'):
+        raise ValueError('Unknown target')
     refs = {key: {r['case']: replay['verified_outputs_by_sha256'][r['sha']]
-                  for r in runs[key]} for key in ('base_plain', 'base_mtp')}
+                  for r in runs[key]} for key in (target + '_plain', target + '_mtp')}
     prompts = [tuple(map(int, line.split()[-1].split(',')))
                for line in (root / 'in').read_text().splitlines() if line.startswith('GEN ')]
     if not prompts or len(set(prompts)) != len(prompts):
@@ -49,13 +52,16 @@ def report(root, arm):
             if (reused != 0 or not ids or len(ids) != int(fields[1])
                     or len(prompt) != int(fields[2]) or fields[5] not in ('stop', 'length')):
                 raise ValueError(f'Invalid replay of {case}: {line}')
-            raw = (root / f'{arm}.{len(rows)}').read_bytes()
-            logits = array('f', raw)
-            if len(logits) != 248320 or not all(map(math.isfinite, logits)):
-                raise ValueError(f'Invalid Swift logits for {case}: {len(logits)}')
-            if logits.index(max(logits)) != ids[0]:
-                raise ValueError(f'Greedy pick mismatch for {case}')
-            rows.append(dict(case=case, first=ids[0], logits_sha256=hashlib.sha256(raw).hexdigest(),
+            digest = None
+            if not (root / 'pair').exists():
+                raw = (root / f'{arm}.{len(rows)}').read_bytes()
+                logits = array('f', raw)
+                if len(logits) != 248320 or not all(map(math.isfinite, logits)):
+                    raise ValueError(f'Invalid Swift logits for {case}: {len(logits)}')
+                if logits.index(max(logits)) != ids[0]:
+                    raise ValueError(f'Greedy pick mismatch for {case}')
+                digest = hashlib.sha256(raw).hexdigest()
+            rows.append(dict(case=case, first=ids[0], logits_sha256=digest,
                              tokens=len(ids), finish=fields[5], prompt_ms=float(fields[3]),
                              decode_ms=float(fields[4]), accepted=int(fields[6]), offered=int(fields[7]),
                              first_diff={k: divergence(ids, v[case]) for k, v in refs.items()}))

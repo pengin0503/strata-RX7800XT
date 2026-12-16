@@ -60,7 +60,12 @@ class TestRound31QualityWiringAndSlimming(unittest.TestCase):
         self.assertIn("const cudaError_t se = cudaEventSynchronize(ev);", mtp)
 
         nd = (ROOT / "engine/src/core/native_dense.cpp").read_text(encoding="utf-8")
-        self.assertIn("OnDevice on(d);\n                for (int i = 0; i < 2; ++i)", nd)
+        release = nd.split("void NativeDense::release_native()", 1)[1].split("uint64_t NativeDense::bytes_in", 1)[0]
+        # NativeDense now owns one slab, not four scratch registrations.
+        # The safety contract is device ownership, not a particular loop layout.
+        self.assertRegex(release, re.compile(
+            r"const int d = hc_materialize_device_;.*?OnDevice\s+on\(d\);"
+            r".*?cudaEventDestroy\(g_hc_ev\[d\]\[i\]\).*?cudaFree\(hc_materialize_\)", re.S))
 
         q4m = (ROOT / "engine/src/q4lite/q4_model.cu").read_text(encoding="utf-8")
         self.assertIn("clear_ro_ssd_stager(this);", q4m)

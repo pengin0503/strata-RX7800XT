@@ -7,6 +7,9 @@
 
 namespace staging_mock {
 struct Copy { void* dst; const void* src; size_t bytes; };
+struct Event { int owner; size_t copies; };
+inline int device = 0;
+inline size_t events_destroyed = 0;
 inline std::deque<Copy> queue;
 inline bool fail_record = false, fail_stream = false;
 inline size_t pinned = 0, copies = 0, done = 0, syncs = 0, sync_copies = 0;
@@ -23,11 +26,11 @@ inline void flush(size_t end) {
 
 using cudaError_t = int;
 using cudaStream_t = void*;
-using cudaEvent_t = size_t*;
+using cudaEvent_t = staging_mock::Event*;
 constexpr int cudaSuccess = 0, cudaHostAllocDefault = 0, cudaEventDisableTiming = 2;
 constexpr int cudaStreamNonBlocking = 1, cudaMemcpyHostToDevice = 1, cudaMemcpyDeviceToHost = 2;
-inline int cudaGetDevice(int* d) { *d = 0; return 0; }
-inline int cudaSetDevice(int) { return 0; }
+inline int cudaGetDevice(int* d) { *d = staging_mock::device; return 0; }
+inline int cudaSetDevice(int d) { staging_mock::device = d; return 0; }
 inline const char* cudaGetErrorString(int) { return "staging mock error"; }
 inline int cudaStreamWaitEvent(cudaStream_t, cudaEvent_t, int) { std::abort(); }
 inline int cudaGetLastError() { return 0; }
@@ -52,14 +55,22 @@ inline int cudaStreamSynchronize(cudaStream_t) {
     staging_mock::flush(staging_mock::copies);
     return 0;
 }
-inline int cudaEventCreateWithFlags(cudaEvent_t* e, int) { *e = new size_t(0); return 0; }
-inline int cudaEventDestroy(cudaEvent_t e) { delete e; return 0; }
-inline int cudaEventRecord(cudaEvent_t e, cudaStream_t) {
-    if (staging_mock::fail_record) return 1;
-    *e = staging_mock::copies;
+inline int cudaEventCreateWithFlags(cudaEvent_t* e, int) {
+    *e = new staging_mock::Event{staging_mock::device, 0};
     return 0;
 }
-inline int cudaEventSynchronize(cudaEvent_t e) { staging_mock::flush(*e); return 0; }
+inline int cudaEventDestroy(cudaEvent_t e) {
+    if (e->owner != staging_mock::device) std::abort();
+    ++staging_mock::events_destroyed;
+    delete e;
+    return 0;
+}
+inline int cudaEventRecord(cudaEvent_t e, cudaStream_t) {
+    if (staging_mock::fail_record) return 1;
+    e->copies = staging_mock::copies;
+    return 0;
+}
+inline int cudaEventSynchronize(cudaEvent_t e) { staging_mock::flush(e->copies); return 0; }
 inline int cudaMemcpyAsync(void* dst, const void* src, size_t bytes, int, cudaStream_t) {
     staging_mock::queue.push_back({dst, src, bytes});
     ++staging_mock::copies;

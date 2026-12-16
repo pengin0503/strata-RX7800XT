@@ -249,6 +249,7 @@ int main() {
     CHECK(staging_mock::queue.empty() && staging_mock::syncs > before);
     CHECK(!table.find(q)->native_data && !table.find(hc_down)->hc_q8 && !table.find(hc_up)->hc_q8);
     fail_hc_kernel = staging_mock::fail_stream = false;
+    CHECK(cudaSetDevice(2) == cudaSuccess);
     CHECK(dense.load(shards, table, err, false));
     const auto* ref = table.find(hc_down);
     std::array<const uint16_t*, 4> views{};
@@ -257,9 +258,16 @@ int main() {
         CHECK(views[i] != nullptr);
         if (i) CHECK(views[i] == views[0] + i * 1024);
     }
+    CHECK(cudaSetDevice(1) == cudaSuccess);
+    const auto prior_destroyed = staging_mock::events_destroyed;
     dense.release();
+    int restored = -1;
+    CHECK(cudaGetDevice(&restored) == cudaSuccess && restored == 1 &&
+          staging_mock::events_destroyed == prior_destroyed + 2);
+    CHECK(cudaSetDevice(2) == cudaSuccess);
     auto skipped = *ref;
     CHECK(!NativeDense::hc_bf16_view(skipped, nullptr, 0, 0));
+    CHECK(cudaSetDevice(0) == cudaSuccess);
     CHECK(unsetenv("STRATA_HC_Q8") == 0);
     hc_kernel = false;
 #endif

@@ -168,9 +168,9 @@ bool mtp_head_mix_multi_on() {
 
 // The baseline UC16 BF16 reader admits the comparison. Neither mode
 // changes the ordinary MTP graphs or the default batched prompt path.
-MtpFrontTrial MtpDrafter::kv_only_trial() const {
+MtpFrontTrial MtpDrafter::kv_only_trial([[maybe_unused]] const char* name) const {
 #if defined(STRATA_USE_HIP) && defined(__linux__) && !defined(STRATA_HIP_GFX906)
-    const auto trial = mtp_front_trial(std::getenv("STRATA_MTP_KV_ONLY_NO_INJECT"));
+    const auto trial = mtp_front_trial(std::getenv(name));
     if (trial != MtpFrontTrial::None && g_->n_embd == 2048 && g_->hc == 4 && g_->hc_lr == 256 &&
         strata::kernels::rdna_gr_up_exact_q8_supported(true))
         return trial;

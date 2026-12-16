@@ -123,10 +123,21 @@ void quantize_q8_0_block(const float* v, uint8_t* o) noexcept {
     const float d = amax / 127.0f, id = d != 0.0f ? 1.0f / d : 0.0f;
     const uint16_t hb = strata::kernels::f16_from_f32(d);
     std::memcpy(o, &hb, 2);
+    // A zero reciprocal or an overflowed one gives only signed zeros,
+    // infinities or NaNs, all encoded as zero by the scalar reference.
+    if (id == 0.0f || !std::isfinite(id)) {
+        std::memset(o + 2, 0, 32);
+        return;
+    }
     for (int j = 0; j < 32; ++j) {
         const float scaled = v[j] * id;
         const float clamped = std::isfinite(scaled) ? std::clamp(scaled, -127.0f, 127.0f) : 0.0f;
-        o[2 + j] = (uint8_t) (int8_t) std::lround(clamped);
+        // lround on a bounded float, without a libm call for each weight.
+        // Subtracting its truncated integer is exact (Sterbenz, or zero);
+        // adding 0.5 first could round a value *below* a tie up to it.
+        const int whole = static_cast<int>(clamped);
+        const float rem = clamped - static_cast<float>(whole);
+        o[2 + j] = static_cast<uint8_t>(whole + (rem >= .5f) - (rem <= -.5f));
     }
 }
 // Serial full-output producers only. No value-initialization on resize,
@@ -545,7 +556,12 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
             const uint64_t payload = gguf.file_size() - gguf.data_start();
             // Borrow only for this open shard, never across a reload. Keep order
             // and defer canonical-table errors until all payload spans validate.
-            struct Projection { const TensorInfo* tensor; WeightRef* ref; };
+            struct Projection {
+                const TensorInfo* tensor;
+                WeightRef* ref;
+                const uint8_t* source; // borrowed only until this shard drains
+                bool supported;
+            };
             std::vector<Projection> projections;
             projections.reserve(std::min<size_t>(directory.size(), 256));
             for (size_t i = 0; i < directory.size(); ++i) {
@@ -584,11 +600,13 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                 if (!in_range(tensor.name) && tensor.name.find("ple") == std::string::npos) continue;
                 auto found = table.table_.find(tensor.name);
                 auto* ref = found == table.table_.end() ? nullptr : &found->second;
-                projections.push_back({&tensor, ref});
-                // Do not fault another stage's matrices or the GGUF key when
-                // --compat-bf16 keeps the canonical PLE key in the arena.
-                if (ref && ref->quantized() && strata::kernels::native_mmvq_supported(tensor.type))
-                    strata::platform::advise_willneed(gguf.tensor_data(tensor), bytes);
+                // Use a single support lookup and mapping resolution for the
+                // hint, upload and optional packed mirror. No other stage's
+                // matrix or --compat-bf16 key is faulted by the hint.
+                const bool supported = ref && strata::kernels::native_mmvq_supported(tensor.type);
+                const auto* source = supported && ref->quantized() ? gguf.tensor_data(tensor) : nullptr;
+                projections.push_back({&tensor, ref, source, supported});
+                if (source) strata::platform::advise_willneed(source, bytes);
             }
             for (const auto& projection : projections) {
                 const auto& tensor = *projection.tensor;
@@ -623,7 +641,7 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                     pending.push_back(Pending{&ref, 8, (uint64_t) q8_buf.size(), std::move(data), DevicePtr()});
                     continue;
                 }
-                if (!strata::kernels::native_mmvq_supported(tensor.type)) continue;
+                if (!projection.supported) continue;
                 // #326: the pack keeps an unquantized (--compat-bf16) key, which the PLE reads from the arena
                 if (tensor.name == "blk.1.ple_key.weight" && !ref.quantized()) continue;
                 if (!ref.quantized() || tensor.shape.size() != 2 ||
@@ -648,12 +666,12 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                 if (status == cudaSuccess) {
                     if (do_inplace) {
                         q8_buf.resize(bytes);
-                        strata::kernels::native_q8_0_pack_host(gguf.tensor_data(tensor), q8_buf.data(), (int) ref.ne0,
+                        strata::kernels::native_q8_0_pack_host(projection.source, q8_buf.data(), (int) ref.ne0,
                                                                (int) ref.ne1);
                         status = uploads.copy(data.get(), q8_buf.data(), bytes);
                         if (status == cudaSuccess) status = uploads.sync();
                     } else {
-                        status = uploads.copy(data.get(), gguf.tensor_data(tensor), bytes);
+                        status = uploads.copy(data.get(), projection.source, bytes);
                     }
                 }
                 if (status != cudaSuccess) {
@@ -668,7 +686,7 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                 DevicePtr packed;
                 if (layout == Q8Layout::Mirror) {
                     q8_buf.resize(bytes);
-                    strata::kernels::native_q8_0_pack_host(gguf.tensor_data(tensor), q8_buf.data(), (int) ref.ne0,
+                    strata::kernels::native_q8_0_pack_host(projection.source, q8_buf.data(), (int) ref.ne0,
                                                            (int) ref.ne1);
                     void* packed_allocation = nullptr;
                     auto packed_status = cudaMalloc(&packed_allocation, bytes);

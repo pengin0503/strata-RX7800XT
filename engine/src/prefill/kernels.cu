@@ -842,6 +842,12 @@ __global__ void __launch_bounds__(256, 4) copy_i32_kernel(int32_t* __restrict__ 
         dst[i] = src[i];
 }
 #if defined(__HIPCC__) && defined(__linux__)
+template<bool Narrow>
+__global__ void __launch_bounds__(256, 4) expand_moe_slots_kernel(
+    int32_t* __restrict__ slot, int32_t* __restrict__ src, const int32_t* __restrict__ packed, int32_t words) {
+    for (int64_t w = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; w < words; w += (int64_t) gridDim.x * blockDim.x)
+        moe_expand_slot<Narrow>((uint32_t) packed[w], (int32_t) w, slot, src);
+}
 __global__ void __launch_bounds__(256, 4) copy_i32_pair_kernel(
     int32_t* __restrict__ a, const int32_t* __restrict__ sa,
     int32_t* __restrict__ b, const int32_t* __restrict__ sb, int64_t n) {
@@ -872,6 +878,15 @@ void copy_i32(int32_t* dst, const int32_t* src, int64_t n, void* stream) {
 }
 
 #if defined(__HIPCC__) && defined(__linux__)
+void expand_moe_slots(int32_t* slot, int32_t* src, const int32_t* packed, int32_t n, void* stream) {
+    if (n <= 0) return;
+    if (moe_slot16(n))
+        expand_moe_slots_kernel<true><<<blocks_capped(n/2, 256), 256, 0, (GpuStream) stream>>>(slot, src, packed, n/2);
+    else
+        expand_moe_slots_kernel<false><<<blocks_capped(n, 256), 256, 0, (GpuStream) stream>>>(slot, src, packed, n);
+    check("expand_moe_slots");
+}
+
 int copy_i32_pair(const char* flag, int32_t* dst_a, const int32_t* src_a,
                   int32_t* dst_b, const int32_t* src_b, int64_t n, void* stream) {
     const int mode = moe_metadata_mode(flag);

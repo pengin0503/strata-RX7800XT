@@ -165,7 +165,7 @@ int main(int argc, char** argv) {
         // Both front graphs keep their widths and all live outputs. The MTP
         // K/V-only call passes null injection weights and destination.
         if (!rdna_gr_up_exact_q8_supported(true)) return 1;
-        for (int rows : {1, 2, 3, TM}) for (bool use_q8 : {false, true}) {
+        for (int rows = 1; rows <= TM; ++rows) for (bool use_q8 : {false, true}) {
             std::vector<unsigned char> ref;
             for (bool omit : {false, true}) {
                 R.upload(hr);

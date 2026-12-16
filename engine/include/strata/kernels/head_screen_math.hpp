@@ -14,9 +14,13 @@ inline bool enabled(const char* value) {
     return value && value[0] == '1' && !value[1];
 }
 
-// Zero means not observed, 1..8 identify the actual combination captured.
-inline uint8_t route(int k, bool wave_rescore, bool wave_pick) {
-    return uint8_t(1 + (k == 512 ? 4 : 0) + 2 * int(wave_rescore) + int(wave_pick));
+inline bool cache_x(bool requested, int t) {
+    return requested && t >= 3 && t <= 6;
+}
+
+// Zero means not observed, 1..16 identify the actual combination captured.
+inline uint8_t route(int k, bool wave_rescore, bool wave_pick, bool cached = false) {
+    return uint8_t(1 + 8 * int(cached) + (k == 512 ? 4 : 0) + 2 * int(wave_rescore) + int(wave_pick));
 }
 
 // Input is four unsigned Q6 codes (each <=63). Adding 96 maps them to

@@ -25,6 +25,16 @@ using Column = std::array<float, 128>;
 // partial 16-row tiles, against that consumer rather than the producer.
 void check_prefill_gram() {
     using namespace strata::prefill;
+    // Combining HalfV/direct stores requires the full packed-factor scan and shared RMS.
+    for (int mask = 0; mask < 16; ++mask) {
+        const auto mode = [mask](int i) { return mask & (1<<i) ? GdnOnceRoute::once : GdnOnceRoute::control; };
+        for (const char* flag : {"1", "0", "01", ""}) {
+            auto actual = gdn_compact_scan_route(flag, true, false, false, 2048, 16, 32,
+                                                 mode(0), mode(1), mode(2), mode(3));
+            const auto expect = mask != 15 ? GdnOnceRoute::other : gdn_once_route(flag, true, false, false, 2048, 16, 32);
+            CHECK(actual == expect);
+        }
+    }
     // Full and partial native H16 tiles. Visit in reverse to expose any dependency
     // on the last CTA publishing history after the first has consumed it.
     CHECK(gdn_bundle_route("1", true, false, false, 2048, 16, 32) == GdnOnceRoute::once);

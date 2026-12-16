@@ -989,14 +989,16 @@ __device__ __forceinline__ uint64_t q6_payload(const uint8_t* p, int sb) {
     return lo | (mid << 16) | (hi << 48);
 }
 
-// Exact greedy target. Every Wave32 owns 32 consecutive *complete* rows
+// Exact greedy target. Every Wave32 owns Rows consecutive *complete* rows
 // inside a single nonfinite stripe. Read its activation fragments just once;
 // only lane zero's reduced logits contribute, as in rdna_q6k_kernel.
+template<int Rows, bool Wide>
 __global__ void STRATA_MMVQ_LAUNCH_BOUNDS(256, 2) q6_head_partial_kernel(
     const uint8_t* __restrict__ w, const Q81* __restrict__ x, float* __restrict__ scratch) {
     const int lane = threadIdx.x & 31;
     const int job = blockIdx.x * q6_waves + (threadIdx.x >> 5);
-    const int start = qr::first(job / qr::parts, job % qr::parts);
+    static_assert(qr::vocab % (guarded_head::stripes * Rows) == 0);
+    const int start = job * Rows;
     constexpr int blocks = qr::width / QK;
     static_assert(blocks == 8 && blocks * BB_Q6K % 8 == 0);
     const int n = lane >> 4, qd = (lane >> 2) & 3, l = (lane & 3) * 8;
@@ -1012,20 +1014,32 @@ __global__ void STRATA_MMVQ_LAUNCH_BOUNDS(256, 2) q6_head_partial_kernel(
     }
     qr::Pick best{__int_as_float(0xff800000), qr::vocab};
 #pragma unroll 1
-    for (int row = start; row < start + qr::rows; ++row) {
+    for (int row = start; row < start + Rows; ++row) {
         float acc = 0.f;
 #pragma unroll
         for (int sb = 0; sb < blocks; ++sb) {
             const uint8_t* b = w + (row * blocks + sb) * BB_Q6K;
-            // Exactly 192 payload bytes per wave rather than 2x ql and 4x qh.
-            // GGUF's 210-byte stride guarantees only 2-byte alignment.
-            const uint64_t payload = lane < 24 ? q6_payload(b + lane * 8, sb) : 0;
+            // 24 payload owners in either path. Wide uses the same vector
+            // request for all signed scales and d (6 bytes of overlap, no
+            // overread). All lanes participate in every shuffle.
+            unsigned long long payload = 0;
+            float ds;
+            if constexpr (Wide) {
+                using U64A2 = uint64_t __attribute__((aligned(2), may_alias));
+                if (lane < 27)
+                    payload = __builtin_nontemporal_load(reinterpret_cast<const U64A2*>(b + qr::owner_offset(lane)));
+                const int scale_code = qr::scale_byte(__shfl(payload, qr::scale_lane(lane), 32), lane);
+                const unsigned d16 = __shfl(unsigned(payload >> 48), 26, 32);
+                ds = __half2float(__ushort_as_half(uint16_t(d16))) * float(scale_code);
+            } else {
+                if (lane < 24) payload = q6_payload(b + lane * 8, sb);
+                const float d = __half2float(__ushort_as_half(ld16w<false>(b + 208)));
+                ds = d * float(int8_t(ld8w<false>(b + sc)));
+            }
             const auto lo = __shfl(static_cast<unsigned long long>(payload), qr::low_lane(lane), 32);
             const auto hi = __shfl(static_cast<unsigned long long>(payload), qr::high_lane(lane), 32);
             const int w0 = q6k_unpack4(uint32_t(lo), uint32_t(hi), ns, hs);
             const int w1 = q6k_unpack4(uint32_t(lo >> 32), uint32_t(hi >> 32), ns, hs);
-            const float d = __half2float(__ushort_as_half(ld16w<false>(b + 208)));
-            const float ds = d * float(int8_t(ld8w<false>(b + sc)));
             int dot = dot4_s8(w0, int(uint32_t(tile[sb])), 0);
             dot = dot4_s8(w1, int(uint32_t(tile[sb] >> 32)), dot);
             acc = fmaf(ds * scale[sb], float(dot), acc);
@@ -1039,14 +1053,15 @@ __global__ void STRATA_MMVQ_LAUNCH_BOUNDS(256, 2) q6_head_partial_kernel(
 
 // One wave per guard stripe. Overwrite all flags (including zeros) every
 // replay. The stream edge between the two kernels replaces global atomics.
+template<int Parts>
 __global__ void STRATA_MMVQ_LAUNCH_BOUNDS(512, 1) q6_head_finish_kernel(
     const float* __restrict__ scratch, int32_t* __restrict__ out, uint32_t* __restrict__ flags) {
     __shared__ __align__(16) qr::Pick winners[guarded_head::stripes];
     const int stripe = threadIdx.x >> 5, lane = threadIdx.x & 31;
     qr::Pick best{__int_as_float(0xff800000), qr::vocab};
-    for (int j = lane; j < qr::parts; j += 32) {
+    for (int j = lane; j < Parts; j += 32) {
         qr::Pick local;
-        __builtin_memcpy(&local, scratch + 2 * (stripe * qr::parts + j), sizeof(local));
+        __builtin_memcpy(&local, scratch + 2 * (stripe * Parts + j), sizeof(local));
         best.merge(local);
     }
 #pragma unroll
@@ -1066,7 +1081,7 @@ __global__ void STRATA_MMVQ_LAUNCH_BOUNDS(512, 1) q6_head_finish_kernel(
 }
 }  // namespace
 
-bool rdna_q6_head_reduce(const void* w, const void* xq, float* scratch, int32_t* out, uint32_t* flags, void* stream) {
+bool rdna_q6_head_reduce(const void* w, const void* xq, float* scratch, int32_t* out, uint32_t* flags, void* stream, int layout) {
     const uint32_t bits = load_rdna_mmvq_env_bits();
     if (!w || !xq || !scratch || !out || !flags || !stream ||
         (reinterpret_cast<uintptr_t>(w) & 7u) != 0 ||
@@ -1076,10 +1091,17 @@ bool rdna_q6_head_reduce(const void* w, const void* xq, float* scratch, int32_t*
         !rdna3_use_nt_weights(size_t(qr::vocab) * (qr::width / QK) * BB_Q6K, bits)) return false;
 
     const auto s = (cudaStream_t) stream;
-    constexpr unsigned groups = qr::parts * guarded_head::stripes / q6_waves;
-    strata::dispatch::kernel(strata::dispatch::kHead, 55, 14, qr::width, qr::vocab, 1);
-    q6_head_partial_kernel<<<groups, 256, 0, s>>>(static_cast<const uint8_t*>(w), static_cast<const Q81*>(xq), scratch);
-    q6_head_finish_kernel<<<1, guarded_head::stripes * 32, 0, s>>>(scratch, out, flags);
+    auto launch = [&]<int Rows, bool Wide>(int marker) {
+        constexpr int parts = qr::vocab / (guarded_head::stripes * Rows);
+        static_assert((parts * guarded_head::stripes) % q6_waves == 0);
+        constexpr unsigned groups = parts * guarded_head::stripes / q6_waves;
+        strata::dispatch::kernel(strata::dispatch::kHead, marker, 14, qr::width, qr::vocab, 1);
+        q6_head_partial_kernel<Rows, Wide><<<groups, 256, 0, s>>>(static_cast<const uint8_t*>(w), static_cast<const Q81*>(xq), scratch);
+        q6_head_finish_kernel<parts><<<1, guarded_head::stripes * 32, 0, s>>>(scratch, out, flags);
+    };
+    if (layout == 2) launch.template operator()<qr::layout("2").rows_per_wave, true>(59);
+    else if (layout == 1) launch.template operator()<qr::rows, true>(58);
+    else launch.template operator()<qr::rows, false>(55);
     return true;
 }
 

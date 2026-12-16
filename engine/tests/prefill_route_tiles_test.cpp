@@ -1,6 +1,7 @@
 #include "strata/prefill/route_tiles.hpp"
 #include "strata/prefill/h11p_pair_prefix.hpp"
 #include "strata/prefill/moe_metadata.hpp"
+#include "../src/prefill/mmq_resident_sort.hpp"
 #include "strata/prefill/lm_qsa_steps.hpp"
 #include "strata/kernels/ple_ngram_reuse.hpp"
 
@@ -129,19 +130,53 @@ static void qsa_super_steps() {
                                            {16394, 1048576 - 16373, 16373}};
     constexpr int64_t rows = 32767, words = 4;
     std::vector<int32_t> arena((rows + 1) * words, -333);
-    auto fill = [](int32_t* out, int64_t p) {
+    using namespace strata::kernels;
+    QsaShapes shape{};
+    shape.idx_top_k = 2048;
+    shape.idx_block = 4;
+    int fallbacks = 0;
+    auto reference = [&](int32_t* out, int64_t p, const QsaShapes& geom) {
         out[0] = int32_t(p); out[1] = int32_t(p + 1);
-        out[2] = int32_t((p + 1) / 4);
-        out[3] = int32_t((p + 1) % 4 + 64);
+        out[2] = int32_t((p + 1) / geom.idx_block);
+        out[3] = int32_t(std::min(p + 1, geom.idx_top_k + geom.idx_block - 1));
     };
+    auto fill = [&](int32_t* out, int64_t p, int64_t n) {
+        fill_prefill_qsa_steps(out, p, n, shape, [&](int32_t* dst, int64_t pos, const QsaShapes& geom) {
+            ++fallbacks; reference(dst, pos, geom);
+        });
+    };
+    for (int b : {4, 8, 3}) {
+        shape.idx_block = b;
+        for (int start : {0, 2047, 2050, 2051, 32768, 1048575, INT32_MAX - 13}) {
+            std::vector<int32_t> expected(13 * words + 1, -33), actual = expected;
+            fallbacks = 0;
+            fill(actual.data(), start, 13);
+            for (int i = 0; i < 13; ++i) reference(expected.data() + i * words, start + i, shape);
+            assert(actual == expected && fallbacks == (b == 4 ? 0 : 13));
+        }
+    }
+    for (int interval : {1, 2, 3, 4, 7, 64}) {
+        strata::core::ModelGeometry g;
+        g.qsa_interval = interval;
+        int q = 0, d = 0;
+        for (int l = 0; l <= g.n_layers; ++l) {
+            const auto ord = lm_mixer_ordinals(g, l);
+            assert(ord.qsa == q && ord.gdn == d);
+            if (strata::core::is_qsa_layer(g, l)) ++q;
+            else ++d;
+        }
+    }
+    shape.idx_block = 4;
+    fallbacks = 0;
     assert(write_lm_qsa_steps(arena.data(), rows, spans, rows, fill));
     std::vector<int32_t> old;
     for (const auto& s : spans) for (int64_t j = 0; j < s.rows; ++j) {
         int32_t v[4];
-        fill(v, s.pos0 + j);
+        reference(v, s.pos0 + j, shape);
         old.insert(old.end(), v, v + 4);
     }
     assert(std::equal(old.begin(), old.end(), arena.begin()) && arena[rows * words] == -333);
+    assert(fallbacks == 0);
     const auto good = arena;
     for (int mode = 0; mode < 5; ++mode) {
         auto broken = spans;
@@ -332,7 +367,105 @@ static void route_wave8_oracle() {
     }
 }
 
+
+static void packed_moe_routes() {
+    std::mt19937 rng(310617);
+    using namespace strata::prefill::detail;
+    for (int tokens : {1, 2, 31, 32, 255, 257, 2048, 8191, 8192, 8193, 32768}) {
+        const int n = tokens * 8;
+        const bool narrow = moe_slot16(n);
+        assert(narrow == (tokens <= 8192));
+        assert(moe_inverse_eligible(tokens, n, 256, 8, true, true, false, false));
+        assert(!moe_inverse_eligible(tokens, n - 1, 256, 8, true, true, false, false));
+        for (int pattern = 0; pattern < 4; ++pattern) {
+            std::vector<int32_t> ids(n), cnt(256), off(257), order, fill;
+            for (int i = 0; i < n; ++i) {
+                ids[i] = pattern == 0 ? 0 : pattern == 1 ? (i & 255) : int(rng() % 256);
+                ++cnt[ids[i]];
+            }
+            for (int e = 0; e < 256; ++e) if (cnt[e]) order.push_back(e);
+            if (pattern == 3) std::shuffle(order.begin(), order.end(), rng);
+            int at = 0;
+            for (int e : order) { off[e] = at; at += cnt[e]; }
+            off.back() = at;
+            std::vector<int32_t> ref(n), from(n), out(n+8, -1), src(n+8, -1);
+            mmq_scatter_rows(ids.data(), tokens, 8, off, fill, ref.data(), from.data());
+            const int words = narrow ? n/2 : n;
+            std::vector<int32_t> packed(words+8, -1);
+            mmq_scatter_slots(ids.data(), n, off, fill, packed.data());
+            for (int i = words; i-- > 0;) {
+                if (narrow) moe_expand_slot<true>(packed[i], i, out.data(), src.data());
+                else moe_expand_slot<false>(packed[i], i, out.data(), src.data());
+            }
+            assert(std::equal(ref.begin(), ref.end(), out.begin()));
+            assert(std::equal(from.begin(), from.end(), src.begin()));
+            for (int j = 0; j < 8; ++j)
+                assert(packed[words+j] == -1 && out[n+j] == -1 && src[n+j] == -1);
+        }
+    }
+    for (int mask = 0; mask < 16; ++mask)
+        assert(moe_inverse_eligible(1, 8, 256, 8, mask&1, mask&2, mask&4, mask&8) == (mask == 3));
+    for (int64_t t : {int64_t(0), int64_t(-1), int64_t(INT32_MAX/8)+1, INT64_MAX})
+        assert(!moe_inverse_eligible(t, INT64_MAX, 256, 8, true, true, false, false));
+    assert(!moe_inverse_eligible(1, 8, 256, 7, true, true, false, false));
+    assert(!moe_inverse_eligible(1, 8, 257, 8, true, true, false, false));
+    assert(moe_mapped_room(3072+12, 1024, 512, 12));
+    assert(!moe_mapped_room(3072+11, 1024, 512, 12));
+    assert(!moe_mapped_room(4096, 1024, 1025, 12));
+    assert(!moe_mapped_room(0, 0, 1, 2));
+}
+
+static void compact_lm_groups() {
+    using namespace strata::prefill::detail;
+    std::mt19937 rng(423755);
+    for (int tokens : {1, 5, 32, 257, 8192, 32768}) {
+        for (int group : {1, 7, 512, 131072}) {
+            const int rows = tokens * 8;
+            std::vector<int32_t> ids(rows), slot(tokens, -1), fill;
+            std::vector<float> weights(rows);
+            for (int i = 0; i < rows; ++i) {
+                ids[i] = int(rng() % tokens);
+                uint32_t bits = rng();
+                std::memcpy(&weights[i], &bits, 4);
+            }
+            std::vector<int32_t> table(2*rows + (rows+group-1)/group + 4, -11), sort(rows, -1);
+            std::vector<float> ordered(rows);
+            int tail = 0;
+            std::vector<std::vector<int>> ref(tokens);
+            for (int i = 0; i < rows; i += group) {
+                const int count = std::min(group, rows-i);
+                std::vector<int32_t> ut;
+                for (int j = 0; j < count; ++j) {
+                    auto& v = ref[ids[i+j]];
+                    if (v.empty()) ut.push_back(ids[i+j]);
+                    v.push_back(j);
+                }
+                int32_t* base = table.data() + tail;
+                int nu = mmq_compact_csr(ids.data()+i, weights.data()+i, count, slot, fill, base,
+                                         sort.data()+i, ordered.data()+i);
+                assert(nu == int(ut.size()));
+                const int32_t* offsets = base + nu;
+                assert(offsets[0] == 0 && offsets[nu] == count);
+                for (int u = 0; u < nu; ++u) {
+                    assert(base[u] == ut[u] && slot[ut[u]] == -1);
+                    auto& v = ref[ut[u]];
+                    assert(offsets[u+1] - offsets[u] == int(v.size()));
+                    int p = i + offsets[u];
+                    for (int j : v) {
+                        assert(sort[p] == j && !std::memcmp(&ordered[p], &weights[i+j], 4)); ++p;
+                    }
+                    v.clear();
+                }
+                tail += 2*nu + 1;
+            }
+            for (size_t i = tail; i < table.size(); ++i) assert(table[i] == -11);
+        }
+    }
+}
+
 int main() {
+    packed_moe_routes();
+    compact_lm_groups();
     route_wave8_oracle();
     h11p_pairs();
     metadata_guards();

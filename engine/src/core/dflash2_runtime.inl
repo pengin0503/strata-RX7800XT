@@ -227,7 +227,7 @@ bool Dflash2Drafter::clone_bind(const Dflash2Drafter& parent, std::string& err) 
 }
 
 bool Dflash2Drafter::copy_state_from(Dflash2Drafter& src, std::string& err) {
-    if (src.device_ != device_ || src.L_ != L_ || src.NKV_ != NKV_) { err = "dflash2: the two drafters are not alike"; return false; }
+    if (src.device_ != device_ || src.L_ != L_ || src.NKV_ != NKV_ || src.N_ != N_) { err = "dflash2: the two drafters are not alike"; return false; }
     if (!src.context_wait(err) || !context_wait(err)) return false;
     const OnDevice on_device(device_);
     if (cudaStreamSynchronize(src.cs_) != cudaSuccess || cudaStreamSynchronize(cs_) != cudaSuccess) { err = "dflash2: sync before a state copy"; return false; }
@@ -354,19 +354,17 @@ bool Dflash2Drafter::context(const float* taps, int64_t n, int64_t pos0, std::st
                 err = std::string("dflash2: ") + cudaGetErrorString(cudaGetLastError());
                 return false;
             }
-            if (log_on_) {
-                for (int i = 0; i < slot_cnt[s]; ++i) {
-                    const int64_t pos = slot_p0[s] + i;
-                    LogChunk& ch = cur_.writable((size_t) (pos / kLogChunk));
-                    const size_t r = (size_t) (pos % kLogChunk);
-                    std::memcpy(&ch.q[r * (size_t) N_], cb->h_logq[s] + (size_t) i * (size_t) N_, (size_t) N_);
-                    std::memcpy(&ch.d[r * (size_t) (N_ / 32)], cb->h_logd[s] + (size_t) i * (size_t) (N_ / 32), (size_t) (N_ / 32) * sizeof(float));
-                    ch.ok[r] = 1;
-                }
+            if (log_on_ && !cur_.store(slot_p0[s], slot_cnt[s], N_, cb->h_logq[s], cb->h_logd[s])) {
+                err = "dflash2: inconsistent staged log layout";
+                return false;
             }
             return true;
         };
 
+        int64_t dropped_fc = 0, dropped_kv = 0, omitted_iota = 0;
+        const bool tail_eligible = context_tail_mode_ >= 0 && !std::getenv("STRATA_DF2_DUMP") &&
+                                   !std::getenv("STRATA_DF2_SKIP");
+        const bool tail = tail_eligible && context_tail_mode_ == 1;
         int b_idx = 0;
         for (int64_t r0 = 0; r0 < n; r0 += B, ++b_idx) {
             const int m = (int) std::min<int64_t>(B, n - r0);
@@ -375,10 +373,17 @@ bool Dflash2Drafter::context(const float* taps, int64_t n, int64_t pos0, std::st
             const int s = b_idx & 1;
             if (log_on_ && !flush_slot(s)) return false;
 
-            kernels::df2_iota_pos(cb->pos, (int32_t) (pos0 + r0), m, cs_);
-            kernels::df2_quant_rows(taps + (size_t) r0 * (size_t) tap_n, tap_n, m, cb->xqc, cb->xdc, cs_);
-            CtxBatch::gemm1(cb->fc, cb->fcy, m, cs_, cb->xqc, cb->xdc);
-            kernels::df2_rms_quant(cb->fcy, cb->hidden_norm, nullptr, m, N_, eps_, cb->xqc, cb->xdc, cs_);
+            const auto plan = df2_context_tail(tail, log_on_, n - r0, m, kRing);
+            const int fc_rows = m - plan.drop_fc;
+            const int kv_rows = need_kv ? m - plan.drop_kv : 0;
+            if (!tail || need_kv)
+                kernels::df2_iota_pos(cb->pos, (int32_t) (pos0 + r0 + plan.drop_kv), tail ? kv_rows : m, cs_);
+            else ++omitted_iota; // a log-only tile never consumes positions
+            dropped_fc += plan.drop_fc;
+            if (need_kv) dropped_kv += plan.drop_kv;
+            kernels::df2_quant_rows(taps + (size_t) (r0 + plan.drop_fc) * (size_t) tap_n, tap_n, fc_rows, cb->xqc, cb->xdc, cs_);
+            CtxBatch::gemm1(cb->fc, cb->fcy, fc_rows, cs_, cb->xqc, cb->xdc);
+            kernels::df2_rms_quant(cb->fcy, cb->hidden_norm, nullptr, fc_rows, N_, eps_, cb->xqc, cb->xdc, cs_);
             if (log_on_) {
                 cudaMemcpyAsync(cb->h_logq[s], cb->xqc, (size_t) m * N_, cudaMemcpyDeviceToHost, cs_);
                 cudaMemcpyAsync(cb->h_logd[s], cb->xdc, (size_t) m * (N_ / 32) * sizeof(float), cudaMemcpyDeviceToHost, cs_);
@@ -388,14 +393,16 @@ bool Dflash2Drafter::context(const float* taps, int64_t n, int64_t pos0, std::st
                 slot_cnt[s] = m;
             }
             if (need_kv) {
-                kernels::df2_rope_table_inv(cb->pos, m, rope_inv_, cb->rt, cs_);
+                const size_t start = (size_t) (plan.drop_kv - plan.drop_fc);
+                kernels::df2_rope_table_inv(cb->pos, kv_rows, rope_inv_, cb->rt, cs_);
                 for (int l = 0; l < L_; ++l) {
                     const auto& lp = cb->layers[l];
-                    CtxBatch::gemm2(lp.k_proj, lp.v_proj, cb->kc, cb->vc, m, cs_, cb->xqc, cb->xdc);
+                    CtxBatch::gemm2(lp.k_proj, lp.v_proj, cb->kc, cb->vc, kv_rows, cs_,
+                                    cb->xqc + start * N_, cb->xdc + start * (N_ / 32));
                     kernels::df2_kv_ring(cb->kc, cb->vc, lp.k_norm, cb->pos, cb->rt,
-                                         kring_[l], vring_[l], kRing, m, NKV_, eps_, cs_, tag_, d_meta_ + 18);
+                                         kring_[l], vring_[l], kRing, kv_rows, NKV_, eps_, cs_, tag_, d_meta_ + 18);
                 }
-                for (int i = 0; i < m; ++i)
+                for (int i = plan.drop_kv; i < m; ++i)
                     slot_pos_[(size_t) ((pos0 + r0 + i) % kRing)] = ((int64_t) epoch_ << 32) | (pos0 + r0 + i);
             }
         }
@@ -404,6 +411,10 @@ bool Dflash2Drafter::context(const float* taps, int64_t n, int64_t pos0, std::st
             return false;
         }
         if (log_on_ && (!flush_slot(0) || !flush_slot(1))) return false;
+        if (tail_eligible && context_tail_probe_)
+            std::fprintf(stderr, "strata dflash2: context tail mode=%d log=%d rows=%lld omitted_iota=%lld dropped_fc=%lld dropped_kv=%lld\n",
+                         context_tail_mode_, (int)log_on_, (long long)n, (long long)omitted_iota,
+                         (long long)dropped_fc, (long long)dropped_kv);
         have_ctx_ = std::max<int64_t>(have_ctx_, pos0 + n);
         ring_hi_ = std::max<int64_t>(ring_hi_, pos0 + n);
         return true;

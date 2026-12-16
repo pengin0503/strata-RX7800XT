@@ -37,7 +37,10 @@ static int reduce_parity() {
     using namespace strata::kernels;
     namespace q = q6_head_reduce;
     constexpr int n = q::vocab, row = (q::width / 256) * 210;
-    constexpr int jobs = n / q::rows;
+    const auto layout = q::layout(std::getenv("STRATA_Q6_HEAD_REDUCE_LAYOUT"));
+    const int jobs = n / layout.rows_per_wave;
+    check(setenv("STRATA_DISPATCH_STATS", "1", 1) == 0, "record actual layout");
+    unsetenv("STRATA_DISPATCH_REPORT");
     for (const char* key : {"STRATA_RDNA_Q6K", "STRATA_RDNA3_NT_MOE_LOAD", "STRATA_VERIFY_FUSED_GUARD"})
         check(setenv(key, "1", 1) == 0, "enable raw V1 control");
     for (const char* key : {"STRATA_RDNA3_Q6K_HEAD_W32", "STRATA_RDNA3_Q6K_HEAD_DPP", "STRATA_RDNA_Q6K_V2", "STRATA_Q6_PACKED"})
@@ -74,6 +77,10 @@ static int reduce_parity() {
                               bad.p + kNonfiniteBlocks, stream), "missing reduced route");
     ck(hipStreamEndCapture(stream, &graph));
     ck(hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+    char key[128];
+    std::snprintf(key, sizeof(key), "\"cat\": 4, \"var\": %d, \"type\": 14, \"ncols\": 1",
+                  layout.mode == 2 ? 59 : layout.mode == 1 ? 58 : 55);
+    check(strata::dispatch::Stats::get().json().find(key) != std::string::npos, "reducer layout missing");
     std::vector<float> ref(n), partial(n);
     std::vector<int32_t> picks(ids.n);
     std::vector<uint32_t> flags(bad.n);
@@ -103,7 +110,7 @@ static int reduce_parity() {
             float best = -std::numeric_limits<float>::infinity();
             int id = n;
             bool dirty = false;
-            for (int i = b * q::rows; i < (b + 1) * q::rows; ++i) {
+            for (int i = b * layout.rows_per_wave; i < (b + 1) * layout.rows_per_wave; ++i) {
                 dirty |= !std::isfinite(ref[i]);
                 if (ref[i] > best) { best = ref[i]; id = i; }
             }

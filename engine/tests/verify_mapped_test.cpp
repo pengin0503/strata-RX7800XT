@@ -1,6 +1,7 @@
 // CPU descriptor oracle: the graph kernels themselves need gfx1101 replay.
 #include "strata/core/verify_mapped.hpp"
 #include "strata/core/mtp_row_flow.hpp"
+#include "strata/core/mtp_slot_graphs.hpp"
 #include "strata/core/mtp_tail_fence.hpp"
 #include "strata/core/mtp_adaptive.hpp"
 #include "strata/kernels/mapped_copy_grid.hpp"
@@ -223,7 +224,82 @@ static void test_mtp_front_trials() {
     }
 }
 
+static void mtp_slot_cache_test() {
+    using Cache = strata::core::MtpSlotGraphs<int>;
+    int slots[9] = {};
+    int* states[8];
+    std::iota(states, states + 8, slots);
+    // All catch-up subsequences, widths, and injection modes must be
+    // distinct keys. Compare old pointer-vector graph bindings directly.
+    std::map<Cache::Key, std::vector<uintptr_t>> reference;
+    for (int n = 1; n <= 8; ++n) for (unsigned mask = 0; mask < (1u << n); ++mask) {
+        for (bool omit : {false, true}) {
+            if (!mask && omit) continue;
+            std::vector<uintptr_t> old{0, uintptr_t(n)};
+            for (int i = 0; i < n; ++i) if (mask & (1u << i)) {
+                ++old[0];
+                old.push_back(uintptr_t(states[i]));
+            }
+            for (int i = 0; i < n; ++i) old.push_back(uintptr_t(states[i]));
+            old.push_back(omit);
+            auto key = Cache::key(states, n, mask, omit);
+            CHECK(reference.emplace(key, old).second);
+            for (int i = 0; i < n; ++i) {
+                states[i] = slots + 8;
+                CHECK(key != Cache::key(states, n, mask, omit));
+                states[i] = slots + i;
+            }
+            CHECK(reference.at(Cache::key(states, n, mask, omit)) == old);
+        }
+    }
+    CHECK(reference.size() == 1012);
+    using strata::core::MtpSlotFronts;
+    using strata::core::MtpFrontTrial;
+    for (int n = 1; n <= 8; ++n) for (int c = 0; c <= n; ++c)
+        for (const char* flag : {static_cast<const char*>(nullptr), "0", "1", "11"})
+            for (bool profile : {false, true}) for (bool supported : {false, true}) {
+                auto request = supported ? strata::core::mtp_front_trial(flag) : MtpFrontTrial::None;
+                MtpSlotFronts plan(c, n, request, profile);
+                bool active = c && !profile && supported && flag && !flag[1];
+                bool omit = active && flag[0] == '1';
+                CHECK(plan.omit() == omit);
+                CHECK((plan.mode != MtpFrontTrial::None) == active);
+                int calls = 0;
+                CHECK(plan.record([&](bool catchup, int rows, bool skipped) {
+                    CHECK(catchup == (calls == 0 && c != 0));
+                    CHECK(rows == (catchup ? c : n));
+                    CHECK(skipped == (catchup && omit));
+                    ++calls;
+                    return true;
+                }));
+                CHECK(calls == 1 + (c > 0));
+                calls = 0;
+                CHECK(!plan.record([&](bool, int, bool) { ++calls; return false; }));
+                CHECK(calls == 1);
+            }
+    Cache cache;
+    std::vector<int> retired;
+    auto release = [&](int h) { retired.push_back(h); };
+    auto key = [&](int i) { return Cache::key(states, 8, i, false); };
+    for (int i = 0; i < 64; ++i) {
+        CHECK(!cache.find_or_evict(key(i), release));
+        cache.insert(key(i), 100 + i);
+    }
+    CHECK(retired.empty() && cache.find_or_evict(key(0), release) == 100);
+    CHECK(!cache.find_or_evict(key(64), release));
+    CHECK(retired.size() == 1 && retired[0] == 101);
+    cache.insert(key(64), 164);
+    CHECK(cache.find_or_evict(key(0), release) == 100);
+    cache.clear(release);
+    CHECK(!cache.find_or_evict(key(0), release));
+    cache.clear(release);
+    std::sort(retired.begin(), retired.end());
+    CHECK(retired.size() == 65);
+    for (int i = 0; i < 65; ++i) CHECK(retired[i] == 100 + i);
+}
+
 int main() {
+    mtp_slot_cache_test();
     for (bool native : {false, true}) for (bool hc_ready : {false, true})
         for (bool early_branch : {false, true}) {
             using strata::core::mtp_reuse_routed_q81;

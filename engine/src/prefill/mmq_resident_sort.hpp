@@ -9,6 +9,7 @@
 //     (https://arxiv.org/abs/2611.08720).
 #pragma once
 
+#include "../../include/strata/prefill/moe_metadata.hpp"
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
@@ -128,6 +129,61 @@ inline void mmq_scatter_rows(const int32_t* ids, int64_t tokens, int32_t k,
             src[(size_t)p] = (int32_t)token;
         }
     }
+}
+
+// Single-device GPU-only host grouping. The inverse permutation is
+// reconstructed on the device, never staged. Keep each increment sequenced
+// even for repeated routed IDs. Avoid writing through a uint16_t alias.
+inline void mmq_scatter_slots(const int32_t* ids, int32_t routes, const std::vector<int32_t>& off,
+                              std::vector<int32_t>& fill, int32_t* packed) {
+    fill.assign(off.begin(), off.end() - 1);
+    if (moe_slot16(routes)) {
+        for (int32_t i = 0; i < routes; i += 2) {
+            const uint32_t lo = uint32_t(fill[ids[i]]++);
+            const uint32_t hi = uint32_t(fill[ids[i+1]]++);
+            const uint32_t word = lo | (hi << 16);
+            std::memcpy(packed + i/2, &word, sizeof(word));
+        }
+    } else {
+        for (int32_t i = 0; i < routes; ++i) packed[i] = fill[ids[i]]++;
+    }
+}
+
+// A single layer-major group's CSR payload: tokens in first-appearance
+// order, immediately followed by nu+1 offsets; no uninitialized capacity
+// crosses PCIe. 'slot' starts and ends all -1. Capacity: 2*rows+1 words.
+inline int32_t mmq_compact_csr(const int32_t* ids, const float* weights, int32_t rows,
+                               std::vector<int32_t>& slot, std::vector<int32_t>& fill,
+                               int32_t* table, int32_t* ordered, float* out_weights) {
+    int32_t nu = 0;
+    const auto cap = std::min(slot.size(), size_t(rows));
+    if (fill.size() < cap) fill.resize(cap);
+    for (int32_t r = 0; r < rows; ++r) {
+        const int32_t t = ids[r];
+        auto& u = slot[t];
+        if (u == -1) {
+            table[nu] = t;
+            u = nu++;
+            fill[u] = 1;
+        } else {
+            ++fill[u];
+        }
+    }
+    int32_t* offsets = table + nu;
+    int32_t start = 0;
+    for (int32_t u = 0; u < nu; ++u) {
+        const auto n = fill[u];
+        offsets[u] = fill[u] = start;
+        start += n;
+    }
+    offsets[nu] = rows;
+    for (int32_t r = 0; r < rows; ++r) {
+        const auto p = fill[slot[ids[r]]]++;
+        ordered[p] = r;
+        std::memcpy(out_weights + p, weights + r, sizeof(float));
+    }
+    for (int32_t u = 0; u < nu; ++u) slot[table[u]] = -1;
+    return nu;
 }
 
 // Layer-major prefill (`lm_experts`): orders `uniq` by readiness tier (Tier 0 VRAM resident, Tier 1 pinned host RAM,

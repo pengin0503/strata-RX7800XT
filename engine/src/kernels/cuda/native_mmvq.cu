@@ -600,7 +600,7 @@ static int dense_i8_tc_min_t() {
 }
 
 #if defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_HIP_GFX906)
-bool rdna_q6_head_reduce(const void*, const void*, float*, int32_t*, uint32_t*, void*);
+bool rdna_q6_head_reduce(const void*, const void*, float*, int32_t*, uint32_t*, void*, int);
 #endif
 
 bool try_q6_head_reduce(const void* w, const void* xq, float* scratch, int n_in, int n_out, int t,
@@ -609,14 +609,19 @@ bool try_q6_head_reduce(const void* w, const void* xq, float* scratch, int n_in,
     // Do not skip either of the overrides ahead of rdna_q6k_mmvq in
     // native_mmvq. Fallback must happen before the first launch.
     if (!q6_head_reduce::shape_ok(n_in, n_out, t) || dense_i8_tc_min_t() <= 1 ||
-        native_q6_k_packed_enabled() || q6_packed_registry().count(w) != 0 ||
-        !rdna_q6_head_reduce(w, xq, scratch, out, flags, stream)) return false;
+        native_q6_k_packed_enabled() || q6_packed_registry().count(w) != 0) return false;
+    const auto layout = q6_head_reduce::layout(std::getenv("STRATA_Q6_HEAD_REDUCE_LAYOUT"));
+    if (!rdna_q6_head_reduce(w, xq, scratch, out, flags, stream, layout.mode)) return false;
     launch_check();
-    static const bool announced = [] {
-        std::fprintf(stderr, "strata Q6 head reduce: gfx1101 2048x248320 T=1 rows=32\n");
-        return true;
-    }();
-    (void) announced;
+    static std::atomic<bool> announced[3]{};
+    auto& seen = announced[layout.mode];
+    if (!seen.load(std::memory_order_relaxed) && !seen.exchange(true, std::memory_order_relaxed)) {
+        if (layout.mode)
+            std::fprintf(stderr, "strata Q6 head reduce: gfx1101 2048x248320 T=1 rows=%d layout=%d\n",
+                         layout.rows_per_wave, layout.mode);
+        else
+            std::fprintf(stderr, "strata Q6 head reduce: gfx1101 2048x248320 T=1 rows=32\n");
+    }
     return true;
 #else
     (void) w; (void) xq; (void) scratch; (void) n_in; (void) n_out; (void) t;

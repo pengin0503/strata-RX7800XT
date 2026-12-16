@@ -79,6 +79,23 @@ class Config(unittest.TestCase):
         self.assertEqual(common_prefix([], [1]), 0)
         self.assertEqual(common_prefix([1, 2], [1, 2]), 2)
 
+    def test_long_prefix_uses_shared_bounded_matching_and_ignores_last_token(self):
+        from unittest.mock import patch
+        from serve.server_parts.engines_mix import matching_tokens
+        from types import SimpleNamespace
+        ids = list(range(100_000))
+        engine = SimpleNamespace(held=ids.copy(), min_tokens=1, prefill=SimpleNamespace(alive=lambda: True))
+        with patch.object(sp, "matching_tokens", wraps=matching_tokens) as match:
+            self.assertEqual(SplitEngine.wants_handover(engine, ids), (False, 0))
+            match.assert_called_once_with(engine.held, ids, len(ids) - 1)
+        for mismatch in (0, 1, 4095, 4096, 4097, 99_998, 99_999):
+            previous = ids.copy()
+            previous[mismatch] = -1
+            self.assertEqual(common_prefix(tuple(previous), ids), mismatch)
+            engine.held = previous
+            expected = len(ids) - 1 - mismatch
+            self.assertEqual(SplitEngine.wants_handover(engine, ids), (bool(expected), expected))
+
 
 class FakeEngine:
     """The part of StrataEngine the SplitEngine uses.  `session` is the token list its session holds (a file is a json-free

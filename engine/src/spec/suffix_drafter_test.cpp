@@ -2,6 +2,7 @@
 //
 //   suffix_drafter_test                      unit tests
 //   suffix_drafter_test --simulate [--k K] FILE.ids ...
+//   suffix_drafter_test --bench-reset        isolated host reset timings (no inference)
 //   STRATA_MTP_AUTOSAM=1 suffix_drafter_test --simulate [--k K] FILE.ids ...   (Swift T2-3 arm)
 //
 // The simulation replays text as if a model had produced it: each step drafts up to K tokens, accepts the
@@ -14,6 +15,7 @@
 #include "strata/spec/suffix_drafter.hpp"
 
 #include <cstdio>
+#include <chrono>
 #include <climits>
 #include <algorithm>
 #include <cstdlib>
@@ -65,7 +67,87 @@ Sim simulate(const std::vector<int32_t>& history, const std::vector<int32_t>& ta
     return s;
 }
 
+// Compare the same driver linked against the baseline and the candidate.
+// Neither append time nor initialization is included. No timing assertion.
+void bench_reset() {
+    using Clock = std::chrono::steady_clock;
+    for (int ctx : {40960, 1048576}) {
+        SuffixDrafter d(3, 64, ctx + 4096);
+        std::vector<int32_t> ids(ctx);
+        uint32_t x = 173;
+        for (auto& id : ids) {
+            x = x * 1664525u + 1013904223u;
+            id = int32_t(x >> 14);
+        }
+        for (int rows : {128, ctx}) {
+            double samples[9];
+            for (double& us : samples) {
+                d.append(ids.data(), rows);
+                const auto start = Clock::now();
+                d.reset();
+                us = std::chrono::duration<double, std::micro>(Clock::now() - start).count();
+            }
+            std::sort(samples, samples + 9);
+            std::printf("context=%d rows=%d index_bytes=%zu reset_median_us=%.3f\n",
+                        ctx, rows, d.index_bytes(), samples[4]);
+        }
+    }
+}
+
 void unit_tests() {
+    {   // Decimal parsing and formatting must stay integer-exact even
+        // when a float round-trip would collapse all these samples.
+        std::vector<int32_t> h{25};
+        for (long long x = 100000000001LL; x < 100000000017LL; x += 2) {
+            for (char c : std::to_string(x)) h.push_back(c - '0');
+            h.push_back(25);
+        }
+        int32_t out[13]{};
+        const int32_t expected[] = {1,0,0,0,0,0,0,0,0,0,1,7,25};
+        check(strata::spec::numeric_progression_draft(h, 0, 13, out) == 13 &&
+              std::equal(expected, expected + 13, out), "12-digit continuation preserves integer precision");
+    }
+    {   // Switch between sparse and dense resets; no stale collision,
+        // committed row, or pending lookup may survive the preceding turn.
+        for (int mode : {0, 1, 2}) {
+            SuffixDrafter d(3, 64, 4096, mode == 1 ? 4 : 0, mode == 2);
+            const size_t bytes = d.index_bytes();
+            for (int n : {127, 128, 129, 255, 256, 257, 18, 9, 52, 0, 126}) {
+                d.reset();
+                SuffixDrafter fresh(3, 64, 4096, mode == 1 ? 4 : 0, mode == 2);
+                int32_t a[8]{}, b[8]{};
+                for (int j = 0; j < n; ++j) {
+                    const int32_t token = (j * 31 + n + j / 13) % 19;
+                    d.append(token);
+                    fresh.append(token);
+                    const int32_t tail[] = {3, 7, token};
+                    const int k = d.propose_after(tail, j % 4, 8, a);
+                    check(k == fresh.propose_after(tail, j % 4, 8, b) &&
+                          d.last_match() == fresh.last_match() && d.last_source() == fresh.last_source() &&
+                          std::equal(a, a + k, b), "reset index agrees with a fresh drafter");
+                }
+                check(d.index_bytes() == bytes, "sparse reset does not allocate a second index");
+            }
+        }
+    }
+    {   // Eight columns, 48 retained fit samples. Exercise both the
+        // truncated leading segment and incomplete final number/separator.
+        std::vector<int32_t> history{17};
+        for (int i = 0; i < 160; ++i) {
+            for (char c : std::to_string(i)) history.push_back(c - '0');
+            history.push_back(20 + i % 8);
+        }
+        int32_t out[80]{};
+        const int32_t expected[] = {1,6,0,20,1,6,1,21};
+        check(strata::spec::numeric_progression_draft(history, 0, 80, out) == 80 &&
+              std::equal(expected, expected+8, out), "eight-column numeric draft survives a sliding cut");
+        SuffixDrafter d(3,64,1024);
+        d.set_numeric(0);
+        d.append(history.data(), history.size());
+        int32_t pending[] = {1,6};
+        check(d.propose_after(pending, 2, 2, out) == 2 && d.last_match() == 64 &&
+              d.last_source() == 2 && out[0] == 0 && out[1] == 20, "full numeric budget wins the pending lookup tie");
+    }
     {
         // At --max-context 40960 the engine budgets another 4096 history IDs.
         SuffixDrafter d(3, 64, 40960 + 4096);
@@ -342,6 +424,10 @@ void unit_tests() {
 }  // namespace
 
 int main(int argc, char** argv) {
+    if (argc == 2 && std::strcmp(argv[1], "--bench-reset") == 0) {
+        bench_reset();
+        return 0;
+    }
     if (argc > 1 && std::strcmp(argv[1], "--simulate") == 0) {
         int K = 8, first = 2;
         if (argc > 3 && std::strcmp(argv[2], "--k") == 0) { K = std::atoi(argv[3]); first = 4; }

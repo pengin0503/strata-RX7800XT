@@ -201,6 +201,46 @@ int main(int argc, char** argv) {
         CHECK(table.gather_batch(mix.data(), total, reference.data(), err));
         CHECK(std::memcmp(result.data(), reference.data(), total * PLE_N_HEADS * dim * sizeof(float)) == 0);
     }
+    // No matching prefetch: use a fresh, compact R21 scratch, not the
+    // previous ticket map. Resident-decode has priority when requested.
+    table.close();
+    unsetenv("STRATA_PLE_RAM_DECODE");
+    CHECK(table.open(argv[1], err, io));
+    packed_q8 = true;
+    CHECK(table.gather_batch(rows.data(), 4, result.data(), err, &packed_q8) && !packed_q8);
+    CHECK(std::memcmp(result.data(), baseline.data(), baseline.size() * sizeof(float)) == 0);
+    CHECK(table.io_report().find("ple io: 40 rows") != std::string::npos);
+    CHECK(table.io_report().find("R21 saved=24 rows") != std::string::npos);
+    CHECK(table.bytes_read() == 64 * PLE_ROW_BYTES_Q8_0);
+    // A *different* token can be assembled entirely from the first two.
+    // Its dependency-only ticket must also work with a later issue/collect
+    // that hands the old raw store back to the next prefetch.
+    std::vector<uint32_t> composite(rows.begin(), rows.begin() + PLE_N_HEADS);
+    std::vector<float> combined(baseline.begin(), baseline.begin() + PLE_N_HEADS * dim);
+    for (int h = 9; h < PLE_N_HEADS; h += 2) {
+        composite[h] = rows[PLE_N_HEADS + h];
+        std::copy_n(baseline.data() + (PLE_N_HEADS + h) * dim, dim, combined.data() + h * dim);
+    }
+    for (bool resident : {false, true}) {
+        table.close();
+        if (resident) setenv("STRATA_PLE_RAM_DECODE", "1", 1);
+        CHECK(table.open(argv[1], err, io));
+        table.prefetch_batch(rows.data(), 2);
+        table.prefetch_rows(composite.data());
+        table.prefetch_rows(rows.data() + 2 * PLE_N_HEADS);
+        CHECK(table.gather_batch(composite.data(), 1, result.data(), err));
+        CHECK(std::memcmp(result.data(), combined.data(), combined.size() * sizeof(float)) == 0);
+        CHECK(table.io_report().find("ple io: 32 rows") != std::string::npos);
+        CHECK(table.io_report().find("R21 saved=32 rows") != std::string::npos);
+        table.prefetch_batch(rows.data(), 2);
+        table.prefetch_rows(composite.data());
+        CHECK(table.issue(composite.data()));
+        table.prefetch_rows(rows.data() + 3 * PLE_N_HEADS);
+        CHECK(table.collect(result.data(), err));
+        CHECK(std::memcmp(result.data(), combined.data(), combined.size() * sizeof(float)) == 0);
+        CHECK(table.io_report().find("ple io: 72 rows") != std::string::npos);
+        CHECK(table.io_report().find("resident decode") == std::string::npos);
+    }
     table.close();
     setenv("STRATA_PLE_CHECK", "1", 1);
     CHECK(table.open(argv[1], err, io));

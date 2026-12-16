@@ -48,6 +48,35 @@ function harness(){
  await check("imported or restored JSON",{after:({ctxt})=>ctxt.messages[1]=JSON.parse(JSON.stringify(ctxt.messages[1]))},undefined);
  await check("interrupted",{after:({ctxt})=>ctxt.messages[1].interrupted=true},undefined);
  await check("reply with skipped tool event",{after:({ctxt})=>ctxt.messages[1].tools=[{state:"skipped"}]},undefined);
+ // Actual browser reader: fragment one long SSE line across arbitrary UTF-8
+ // boundaries, include comments, multiple events, and a final unterminated DONE.
+ for (const width of [1, 7, 1024]) {
+  const f=harness(), normal=f.ctxt.fetch;
+  const thought="考🙂".repeat(1400);
+  const line=(delta,reason)=>"data: "+JSON.stringify({choices:[{delta,finish_reason:reason}]})+"\r\n";
+  const bytes=new TextEncoder().encode(": keepalive\r\n\n"+line({reasoning_content:thought})+
+      line({content:"答"})+line({content:"え"},"stop")+"data: [DONE]");
+  let off=0, released=false;
+  f.ctxt.fetch=async()=>({ok:true, body:{getReader:()=>({
+   read:async()=>off>=bytes.length?{done:true}:{done:false,value:bytes.subarray(off,off+=width)},
+   releaseLock:()=>{released=true;}
+  })}});
+  vm.runInContext(`let maxSearch = 0;
+   const find = String.prototype.indexOf;
+   String.prototype.indexOf = function(needle, start=0) {
+    if (needle === "\\n") maxSearch = Math.max(maxSearch, this.length - start);
+    return find.call(this, needle, start);
+   };`, f.ctxt);
+  await f.reply();
+  assert.equal(f.ctxt.messages[1].reasoning, thought);
+  assert.equal(f.ctxt.messages[1].text, "答え");
+  assert.ok(released);
+  assert.ok(vm.runInContext("maxSearch", f.ctxt) <= width+1, "re-scanned an unfinished SSE line");
+  f.ctxt.fetch=normal;
+  await f.reply();
+  assert.equal(f.sent[0].messages[1].reasoning_content,thought);
+  passed++;
+ }
  const h=harness();await h.reply();await h.reply();await h.reply();
  assert.equal(h.sent[2].messages[1].reasoning_content,"Synthetic reasoning");
  assert.equal(h.sent[2].messages[3].reasoning_content,"Synthetic reasoning");

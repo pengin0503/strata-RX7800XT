@@ -10,12 +10,13 @@
 #include <cuda_runtime.h>
 #include <chrono>
 #include <cstdio>
+#include <cmath>
 
 namespace fs = std::filesystem;
 using strata::core::NativeDense;
 using strata::core::WeightTable;
 static std::vector<int> hints;
-static int pack_mode = 0, registered = 0;
+static int pack_mode = 0, registered = 0, support_queries = 0;
 static bool reject_second = false;
 static bool hc_kernel = false, fail_hc_kernel = false;
 
@@ -29,7 +30,7 @@ void advise_willneed(const void* ptr, uint64_t bytes) {
 } // namespace strata::platform
 
 namespace strata::kernels {
-bool native_mmvq_supported(int type) noexcept { return type == 8; }
+bool native_mmvq_supported(int type) noexcept { ++support_queries; return type == 8; }
 size_t native_mmvq_weight_bytes(int, int x, int y) { return size_t(x / 32) * y * 34; }
 size_t native_q8_1_bytes(int x, int y) { return size_t(x / 32) * y * 36; }
 bool native_q8_0_packed_enabled() { return pack_mode == 1; }
@@ -110,7 +111,9 @@ int main() {
         CHECK(prepare(bf16));
         uint64_t price = 0;
         CHECK(NativeDense::weight_bytes_for(shards, table, true, 0, 1, price, err));
+        support_queries = 0;
         CHECK(dense.load(shards, table, err, true));
+        CHECK(support_queries == 2); // one per eligible tensor; no repeat for the hint and upload
         CHECK(price == dense.allocated_bytes() && price == (bf16 ? 1 : 2) * 1088u);
         CHECK(staging_mock::queue.empty() && exact(q, 1) && !table.find(k)->native_data);
         CHECK(bf16 ? table.find(key)->data == arena.data() && !table.find(key)->native_data : exact(key, 2));
@@ -210,7 +213,39 @@ int main() {
     // registry allocation can fail after all uploads have succeeded.
     const std::string gate = "blk.1.attn_gate.weight";
     dense.release();
-    fixture::write(path, arch, {ts.front(), {gate, {256,4}, 30, 0}, ts.back()});
+    const auto gate_file = fixture::write(path, arch, {ts.front(), {gate, {256,4}, 30, 0}, ts.back()});
+    // Compare the real native upload to the former scalar lround oracle.
+    // d=1 exposes signed half-way boundaries; other blocks cover zeros,
+    // reciprocal overflow, non-finite values and normal mixed scales.
+    std::array<uint16_t, 1024> raw{};
+    std::array<uint8_t, 1088> quantized{};
+    for (size_t b = 0; b < 32; ++b) {
+        float values[32], amax = 0;
+        for (size_t i = 0; i < 32; ++i) {
+            uint32_t u = uint32_t((b * 1097 + i * 317) & 0xffff) << 16;
+            if (b == 0 || b == 1) {
+                float x = i == 0 ? 127.f : (float(i) - 16.5f) * (b ? -1.f : 1.f);
+                std::memcpy(&u, &x, 4);
+            } else if (b == 2) u = i % 2 ? 0x80000000u : 0;
+            else if (b == 3) u = 0x00010000u;
+            else if (b == 4 && i < 3) u = i == 0 ? 0x7f800000u : i == 1 ? 0xff800000u : 0x7fc00000u;
+            raw[b * 32 + i] = uint16_t(u >> 16);
+            std::memcpy(values + i, &u, 4);
+            if (std::isfinite(values[i])) amax = std::max(amax, std::fabs(values[i]));
+        }
+        const float d = amax / 127.f, inv = d == 0 ? 0.f : 1.f / d;
+        const auto scale = strata::kernels::f16_from_f32(d);
+        std::memcpy(quantized.data() + b * 34, &scale, 2);
+        for (size_t i = 0; i < 32; ++i) {
+            const float x = values[i] * inv;
+            quantized[b * 34 + 2 + i] = std::isfinite(x) ? uint8_t(std::lround(std::clamp(x, -127.f, 127.f))) : 0;
+        }
+    }
+    {
+        std::fstream f(path, std::ios::binary | std::ios::in | std::ios::out);
+        f.seekp(gate_file.data_start + gate_file.offsets[1]);
+        CHECK(f.write(reinterpret_cast<const char*>(raw.data()), raw.size() * sizeof(uint16_t)));
+    }
     std::ofstream(dir / "index.txt") << "# align 256 pool 2048 tensors 3\n" << q << shape << k << shape
         << gate << " 0 4 0 2048 0 2048 256 4 0 0 0 0 0 0 0 0 0 0\n";
     const std::set<std::string> skip{q, k};
@@ -224,6 +259,8 @@ int main() {
         reject_second = false;
         CHECK(dense.load(shards, table, err, false) && registered == 2);
         CHECK(table.find(gate)->native_type == 8 && staging_mock::queue.empty());
+        CHECK(table.find(gate)->native_data && table.find(gate)->native_bytes == quantized.size());
+        CHECK(!std::memcmp(table.find(gate)->native_data, quantized.data(), quantized.size()));
         // Two actual packed copies are not free. In-place packing replaces
         // the native projection; the BF16 conversion is one physical matrix.
         uint64_t predicted = 0;

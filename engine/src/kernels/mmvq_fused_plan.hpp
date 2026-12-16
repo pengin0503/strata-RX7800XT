@@ -23,7 +23,8 @@ struct Plan {
     }
 };
 
-inline Plan plan(const NativeMmvqProjection* p, int count, int n_in, int ncols) {
+inline Plan plan(const NativeMmvqProjection* p, int count, int n_in, int ncols,
+                 const char* extra_t1 = nullptr) {
     if (!p || (count != 2 && count != 3) || ncols < 1 || ncols > 8 || n_in <= 0 || n_in > INT_MAX / ncols)
         return {};
     // K,V,Q may not all share a quant. Pick the matching pair, including K+Q or V+Q.
@@ -37,7 +38,10 @@ inline Plan plan(const NativeMmvqProjection* p, int count, int n_in, int ncols) 
     const int type = p[i].type;
     const bool small = type == 2 || type == 6 || type == 8;
     if (ncols == 1) {
-        if (n_in != 2048 || (type != 8 && type != 12 && type != 13 && type != 23)) return {};
+        const bool original = type == 8 || type == 12 || type == 13 || type == 23;
+        const bool extra = extra_t1 && extra_t1[0] == '1' && !extra_t1[1] &&
+                           (type == 2 || type == 6 || type == 11 || type == 14 || type == 20);
+        if (n_in != 2048 || !(original || extra)) return {};
     } else if ((!small && type != 12 && type != 13 && type != 14) || n_in % (small ? 32 : 256)) return {};
     const int tile = type == 23 ? 4 : 2;
     const bool triple = j == 1 && count == 3 && type == p[2].type;

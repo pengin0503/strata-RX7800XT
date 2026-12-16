@@ -68,7 +68,8 @@ int main(int argc, char** argv) {
     const char* bundle_gate = std::getenv("GDN_BENCH_BUNDLE_GATE_CHECK");
     const bool check_bundle_gate = bundle_gate != nullptr;
     const bool check_gram_gate = check_bundle_gate || std::getenv("GDN_BENCH_GRAM_GATE_CHECK") != nullptr;
-    const bool check_factors = check_gram_gate || std::getenv("GDN_BENCH_FACTORS_CHECK") != nullptr;
+    const bool check_compact = std::getenv("GDN_BENCH_COMPACT_SCAN_CHECK") != nullptr;
+    const bool check_factors = check_compact || check_gram_gate || std::getenv("GDN_BENCH_FACTORS_CHECK") != nullptr;
     const bool check_bundle_norm = (bundle_gate && std::strcmp(bundle_gate, "1") == 0) ||
                                    std::getenv("GDN_BENCH_CONV_BUNDLE_NORM_CHECK") != nullptr;
     const bool check_bundle = check_bundle_gate || check_bundle_norm || std::getenv("GDN_BENCH_CONV_BUNDLE_CHECK") != nullptr;
@@ -139,7 +140,7 @@ int main(int argc, char** argv) {
     };
 #if defined(__linux__)
     if (std::getenv("GDN_BENCH_GRAM_CHECK") || check_decay || check_rms || check_conv || check_vhalf || check_direct_out || check_causal_p || check_bundle || check_factors) {
-        const char* trial = check_bundle_gate ? "conv bundle+Gram gate" : check_gram_gate ? "Gram gate" : check_factors ? "factors" : check_bundle_norm ? "conv bundle+norm" : check_bundle ? "conv bundle" : check_causal_p ? "causal P" : check_direct_out ? "direct out" : check_vhalf ? "V half" : check_conv ? "conv norm" : check_rms ? "RMS" : check_decay ? "decay" : "Gram";
+        const char* trial = check_compact ? "compact scan" : check_bundle_gate ? "conv bundle+Gram gate" : check_gram_gate ? "Gram gate" : check_factors ? "factors" : check_bundle_norm ? "conv bundle+norm" : check_bundle ? "conv bundle" : check_causal_p ? "causal P" : check_direct_out ? "direct out" : check_vhalf ? "V half" : check_conv ? "conv norm" : check_rms ? "RMS" : check_decay ? "decay" : "Gram";
         using namespace strata::prefill;
         if (setenv("STRATA_GDN_CHUNKED", "1", 1) || setenv("STRATA_GDN_FUSE_GFX11", "1", 1) ||
             setenv("STRATA_GDN_FUSE", "1", 1) || setenv("STRATA_GDN_CHUNKED_MIN", "2048", 1) ||
@@ -170,11 +171,12 @@ int main(int argc, char** argv) {
                     if (!check_bundle_gate && setenv("STRATA_PF_GDN_CONV_BUNDLE", "", 1)) return false;
                 }
                 if (setenv("STRATA_PF_GDN_GRAM_GATE", check_gram_gate ? (once ? "1" : "0") : "", 1) ||
-                    setenv("STRATA_PF_GDN_FACTORS_ONCE", check_factors ? (check_gram_gate || once ? "1" : "0") : "", 1) ||
+                    setenv("STRATA_PF_GDN_FACTORS_ONCE", check_factors ? (check_compact || check_gram_gate || once ? "1" : "0") : "", 1) ||
                     setenv("STRATA_PF_GDN_GRAM_ONCE", use_gram ? "1" : "0", 1) ||
                     setenv("STRATA_PF_GDN_DECAY_ONCE", use_decay ? "1" : "0", 1) ||
-                    setenv("STRATA_PF_GDN_RMS_SHARE", check_rms && once ? "1" : "0", 1) ||
+                    setenv("STRATA_PF_GDN_RMS_SHARE", check_compact || (check_rms && once) ? "1" : "0", 1) ||
                     setenv("STRATA_PF_GDN_CONV_NORM_ONCE", use_norm ? "1" : "0", 1) ||
+                    setenv("STRATA_PF_GDN_COMPACT_SCAN", check_compact ? (once ? "1" : "0") : "", 1) ||
                     setenv("STRATA_PF_GDN_V_HALF", check_vhalf && once ? "1" : "0", 1) ||
                     setenv("STRATA_PF_GDN_DIRECT_OUT", check_direct_out && once ? "1" : "0", 1) ||
                     setenv("STRATA_PF_GDN_CAUSAL_P", check_causal_p && once ? "1" : "0", 1)) return false;
@@ -187,15 +189,17 @@ int main(int argc, char** argv) {
                 return gdn_conv_recurrence_fused(dhist, dqkv, dcw, dh, dstate, dgate, dbeta, dz, dgamma,
                                                 1e-6f, 1e-6f, dy, dy16, T, nullptr, ld, &gram, &decay, &rms, &norm, &vhalf, &scan,
                                                 check_bundle || check_gram_gate ? &job : nullptr) &&
+                       scan.compact == (!check_compact ? GdnOnceRoute::other :
+                                        once ? GdnOnceRoute::once : GdnOnceRoute::control) &&
                        scan.gram_gate == (!check_gram_gate ? GdnOnceRoute::other :
                                           once ? GdnOnceRoute::once : GdnOnceRoute::control) &&
                        scan.factors == (!check_factors ? GdnOnceRoute::other :
-                                        check_gram_gate || once ? GdnOnceRoute::once : GdnOnceRoute::control) &&
+                                        check_compact || check_gram_gate || once ? GdnOnceRoute::once : GdnOnceRoute::control) &&
                        scan.bundle == (!check_bundle ? GdnOnceRoute::other :
                                        once ? GdnOnceRoute::once : GdnOnceRoute::control) &&
                        gram == (use_gram ? GdnOnceRoute::once : GdnOnceRoute::control) &&
                        decay == (use_decay ? GdnOnceRoute::once : GdnOnceRoute::control) &&
-                       rms == (!use_decay ? GdnOnceRoute::other : check_rms && once ? GdnOnceRoute::once : GdnOnceRoute::control) &&
+                       rms == (!use_decay ? GdnOnceRoute::other : check_compact || (check_rms && once) ? GdnOnceRoute::once : GdnOnceRoute::control) &&
                        norm == (use_norm ? GdnOnceRoute::once : GdnOnceRoute::control) &&
                        vhalf == (use_decay ? GdnOnceRoute::other : check_vhalf && once ? GdnOnceRoute::once : GdnOnceRoute::control) &&
                        scan.direct_out == (use_decay || (check_vhalf && once) ? GdnOnceRoute::other :
@@ -241,7 +245,7 @@ int main(int argc, char** argv) {
                         const size_t off = tile + (256 + row * 16 + c) * 2;
                         const size_t word = (off - tile) / 4;
                         if (!factors[word] && (got_tp[off] != 0xaa || got_tp[off + 1] != 0xaa)) return 1;
-                        if (check_gram_gate) {
+                        if (check_gram_gate || check_compact) {
                             // Both sides already use the packed factors.
                             // Verify them directly before normalizing P;
                             // remaining padded cells keep distinct poison.

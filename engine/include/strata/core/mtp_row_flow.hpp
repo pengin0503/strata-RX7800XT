@@ -13,6 +13,21 @@ inline MtpFrontTrial mtp_front_trial(const char* flag) {
     return flag[0] == '0' ? MtpFrontTrial::Reference : MtpFrontTrial::Candidate;
 }
 
+// Catch-up appends K/V only. The accepted front always rewrites
+// every live injection row before the attention/MLP tail consumes it.
+struct MtpSlotFronts {
+    int catchup, accepted;
+    MtpFrontTrial mode;
+    MtpSlotFronts(int c, int n, MtpFrontTrial request, bool diagnostics)
+        : catchup(c), accepted(n),
+          mode(c > 0 && c <= n && !diagnostics ? request : MtpFrontTrial::None) {}
+    bool omit() const { return mode == MtpFrontTrial::Candidate; }
+    template<class Front>
+    bool record(Front front) const {
+        return (!catchup || front(true, catchup, omit())) && front(false, accepted, false);
+    }
+};
+
 struct MtpFrontCoverage {
     int64_t total = 0;
     unsigned seen = 0;

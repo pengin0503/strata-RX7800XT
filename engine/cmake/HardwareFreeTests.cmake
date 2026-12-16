@@ -56,11 +56,13 @@ if(STRATA_BUILD_HARDWARE_FREE_TESTS)
     kv_mall_dispatch_test
     kv_hot_window_test
     kv_pool_grow_test
+    kv_grow_rules_test
     qsa_prefix_test
     qsa_wide_masks_test
     mtp_attn_live_chunks_test
     kv_cold_q4_test
     expert_activation_test
+    router_lookahead_test
     swift_mid_topk_test
     ple_q8_transfer_test
     swift_resident_test
@@ -108,6 +110,7 @@ if(STRATA_BUILD_HARDWARE_FREE_TESTS)
     guarded_head_test
     df2_topk_lane_test
     df2_causal_prefix_test
+    df2_host_log_test
     q6_head_dpp_layout_test
     hc_down_pair_plan_test
     hc_exact_q8_plan_test
@@ -163,8 +166,8 @@ if(STRATA_BUILD_HARDWARE_FREE_TESTS)
     if(NOT EXISTS "${_strata_hf_src}")
       set(_strata_hf_src "${_strata_hf_repo_root}/engine/tests/${_strata_hf_test}.cpp")
     endif()
-    if(NOT EXISTS "${_strata_hf_src}" AND _strata_hf_test STREQUAL "verify_replay_host_test")
-      set(_strata_hf_src "${_strata_hf_repo_root}/engine/tests/core/verify_replay_host_test.cpp")
+    if(NOT EXISTS "${_strata_hf_src}" AND _strata_hf_test MATCHES "^(verify_replay_host|kv_grow_rules)_test$")
+      set(_strata_hf_src "${_strata_hf_repo_root}/engine/tests/core/${_strata_hf_test}.cpp")
     endif()
     if(NOT EXISTS "${_strata_hf_src}" AND _strata_hf_test STREQUAL "device_hits_plan_test")
       set(_strata_hf_src "${_strata_hf_repo_root}/engine/src/core/device_hits_plan_test.cpp")

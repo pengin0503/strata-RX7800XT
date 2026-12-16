@@ -17,6 +17,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <iterator>
 #include <memory>
 #include <new>
 #include <utility>
@@ -101,7 +102,8 @@ struct DevGuard {
 
 struct StreamGuard {
     cudaStream_t s = nullptr;
-    StreamGuard() {
+    explicit StreamGuard(bool needed = true) {
+        if (!needed) return;
         if (cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking) != cudaSuccess) {
             (void) cudaGetLastError();
             s = nullptr;
@@ -237,14 +239,10 @@ WeightRef make_weight_ref(const IndexRow& r, void* data, bool resident) {
     return wr;
 }
 
+// Keep the descriptor table and accepted file IDs in lockstep.
+constexpr const char* pack_files[] = {"dense.bin", "embd.bin", "experts.bin", "extra.bin"};
 const char* file_name(int id) {
-    switch (id) {
-        case 0: return "dense.bin";
-        case 1: return "embd.bin";
-        case 2: return "experts.bin";
-        case 3: return "extra.bin";   // plan v0.3 P6: a native pack's float tensors that the base pack quantized
-        default: return nullptr;
-    }
+    return id >= 0 && size_t(id) < std::size(pack_files) ? pack_files[id] : nullptr;
 }
 
 bool read_next(std::FILE* f, void* dst, size_t n, std::string& err, const char* what) {
@@ -292,6 +290,16 @@ bool read_at(std::FILE* f, uint64_t off, void* dst, size_t n, std::string& err, 
     return read_next(f, dst, n, err, what);
 }
 
+// The input is a freshly populated CPU tile. Keep this exact high-word
+// extraction free of scalar prefetch branches for both host and DMA sinks.
+void gather_bf16_high(const uint8_t* src, uint16_t* dst, size_t count) noexcept {
+    for (size_t i = 0; i < count; ++i) {
+        uint32_t bits;
+        std::memcpy(&bits, src + 4 * i, 4);
+        dst[i] = static_cast<uint16_t>(bits >> 16);
+    }
+}
+
 // Skipped HC tensors have no DMA slot. Read one contiguous span with
 // one seek and bounded input storage, consuming only whole blocks.
 constexpr size_t kHostTile = 1u << 20;
@@ -311,9 +319,21 @@ bool read_host_tiles(std::FILE* f, uint64_t off, uint64_t bytes, void* tile,
     return true;
 }
 
+// Each file owns one stdio cursor for the duration of this load. A positional
+// pread does not advance it. A failed read aborts the load; no retry uses it.
+struct PackCursor : FileGuard {
+    uint64_t next = 0;
+    bool read(uint64_t off, void* dst, size_t n, std::string& err, const char* what) {
+        if (off != next && !seek_to(f, off, err, what)) return false;
+        if (!read_next(f, dst, n, err, what)) return false;
+        next = off + n; // source extent checked before staging
+        return true;
+    }
+};
+
 // Use a positional syscall only for already-coalesced large spans.
 // Unconditional pread loses stdio readahead for short or disjoint ranges.
-bool read_copy_run(std::FILE* f, uint64_t off, uint8_t* dst, size_t bytes,
+bool read_copy_run(PackCursor& file, uint64_t off, uint8_t* dst, size_t bytes,
                    bool grouped, std::string& err, const char* what) {
 #if defined(__linux__)
     constexpr size_t kPositionalMin = 64u << 10;
@@ -323,7 +343,7 @@ bool read_copy_run(std::FILE* f, uint64_t off, uint8_t* dst, size_t bytes,
             err = std::string(what) + ": positional read offset overflow";
             return false;
         }
-        const int fd = ::fileno(f);
+        const int fd = ::fileno(file.f);
         size_t done = 0;
         while (done < bytes) {
             const ssize_t got = ::pread(fd, dst + done, bytes - done, (off_t)(off + done));
@@ -339,7 +359,7 @@ bool read_copy_run(std::FILE* f, uint64_t off, uint8_t* dst, size_t bytes,
 #else
     (void)grouped;
 #endif
-    return read_at(f, off, dst, bytes, err, what);
+    return file.read(off, dst, bytes, err, what);
 }
 
 // The price walk needs only the first seven fields. Keep its permissive parser
@@ -580,11 +600,7 @@ bool WeightTable::Bf16Reader::read_impl(const std::string& name, const WeightRef
         tile_capacity_ = needed;
     }
     const bool ok = read_host_tiles(f, r.src_off, bytes4, tile_.get(), err, name.c_str(), [&](uint64_t done, size_t n) {
-        for (size_t i = 0; i < n / 4; ++i) {
-            uint32_t bits;
-            std::memcpy(&bits, tile_.get() + 4 * i, 4);
-            dst[done / 4 + i] = uint16_t(bits >> 16);
-        }
+        gather_bf16_high(tile_.get(), dst + done / 4, n / 4);
     }, true);
     if (ok) file.next = r.src_off + bytes4;
     return ok;
@@ -848,7 +864,7 @@ bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t a
         }
     }
     PinnedGuard stage_arena;
-    StreamGuard upload_stream;
+    StreamGuard upload_stream(stage_bytes != 0);
     EventPairGuard slot_ev;
     if (stage_bytes && (cudaHostAlloc(&stage_arena.p, (size_t) stage_bytes, cudaHostAllocDefault) != cudaSuccess ||
                         !slot_ev.init())) {
@@ -860,10 +876,10 @@ bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t a
     bool slot_busy[2] = {false, false};
     int cur_slot = 0;
 
-    FileGuard cur;
-    int cur_file = -1;
+    PackCursor files[std::size(pack_files)];
+    PackCursor* cur = nullptr;
 #if !defined(_WIN32)
-    const uint64_t prefault_budget = prefault_window_bytes();
+    const uint64_t prefault_budget = stage_bytes ? prefault_window_bytes() : 0;
 #endif
 
     const double t_read0 = now_ms();
@@ -879,7 +895,7 @@ bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t a
     } copy;
     auto flush_source = [&]() {
         if (!copy.first) return true;
-        if (!read_copy_run(cur.f, copy.src_off, stage + cur_slot * stride + copy.stage_off,
+        if (!read_copy_run(*cur, copy.src_off, stage + cur_slot * stride + copy.stage_off,
                            (size_t)copy.bytes, copy.grouped, err, copy.first->name.c_str())) {
             (void)upload_stream.sync();
             return false;
@@ -909,25 +925,33 @@ bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t a
     for (size_t row_i = 0; row_i < rows.size(); ++row_i) {
         const IndexRow& r = rows[row_i];
         if (skipped[row_i]) continue;
-        if (r.file != cur_file) {
-            if (!flush()) return false;
+        if (cur != &files[r.file]) {
+            // Finish reads from the previous descriptor, but keep short
+            // contiguous output in this slot. Don't defer a ready DMA when
+            // the next row already needs a new slot.
+            if (!flush_source()) return false;
+            if (batch_bytes && (batch_off + batch_bytes != r.dst_off || r.dst_bytes > stride - batch_bytes)) {
+                if (!flush()) return false;
+            }
+            cur = &files[r.file];  // file_name validated every kept row
+        }
+        if (!cur->f) {
             const char* fn = file_name(r.file);
             const std::string p = pack_dir + "/" + fn;
-            cur.reset(std::fopen(p.c_str(), "rb"));
-            if (!cur.f) {
-                (void) upload_stream.sync();
+            cur->reset(std::fopen(p.c_str(), "rb"));
+            if (!cur->f) {
+                if (upload_stream.pending) (void) upload_stream.sync();
                 err = "cannot open " + p;
                 return false;
             }
-            cur_file = r.file;
-            advise_sequential(cur.f);
+            advise_sequential(cur->f);
 #if !defined(_WIN32)
             // Bounded read-ahead prefault window: overlap sequential reads without flooding RAM / causing SSD swap.
             if (prefault_budget > 0) {
                 // Merge adjacent short hints only up to the platform's
                 // 128 KiB WILLNEED step. No skipped bytes or index holes.
                 constexpr uint64_t step = 128ull << 10;
-                const int fd = fileno(cur.f);
+                const int fd = fileno(cur->f);
                 uint64_t advised = 0, start = 0, span = 0;
                 for (size_t j = row_i; j < rows.size() && advised < prefault_budget; ++j) {
                     if (rows[j].file != r.file || skipped[j] || rows[j].src_bytes == 0) continue;
@@ -1017,7 +1041,7 @@ bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t a
                     }
                 } else {
                     if (!flush_source()) return false;
-                    if (!read_at(cur.f, read_off2, sin, (size_t) n, err, r.name.c_str())) {
+                    if (!cur->read(read_off2, sin, (size_t) n, err, r.name.c_str())) {
                         (void) upload_stream.sync();
                         return false;
                     }
@@ -1027,17 +1051,9 @@ bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t a
                 switch (s.conv) {
                     case Conv::Copy:
                         break;
-                    case Conv::Bf16High: {
-                        const uint64_t elems = n / 4;
-                        uint16_t* o = reinterpret_cast<uint16_t*>(sout);
-                        for (uint64_t i = 0; i < elems; ++i) {
-                            if ((i & 15u) == 0 && (i + 64) < elems) prefetch_nta_read(src + (i + 64) * 4);
-                            uint32_t v;
-                            std::memcpy(&v, src + i * 4, 4);
-                            o[i] = (uint16_t) (v >> 16);
-                        }
+                    case Conv::Bf16High:
+                        gather_bf16_high(src, reinterpret_cast<uint16_t*>(sout), n / 4);
                         break;
-                    }
                     case Conv::ToF16: {
                         const uint64_t elems = n / 4;
                         uint16_t* o = reinterpret_cast<uint16_t*>(sout);
@@ -1087,10 +1103,10 @@ bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t a
         }
     }
     if (!flush()) return false;
-    cur.close();
+    for (auto& file : files) file.close();
 
     const double u_tail = now_ms();
-    if (upload_stream.sync() != cudaSuccess) {
+    if (upload_stream.pending && upload_stream.sync() != cudaSuccess) {
         (void) cudaGetLastError();
         err = std::string(gpu_api_name("cudaStreamSynchronize", "hipStreamSynchronize")) + " after the load failed";
         return false;

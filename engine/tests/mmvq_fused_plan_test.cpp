@@ -10,7 +10,7 @@ using namespace strata::kernels;
 
 #define CHECK(cond) do { if (!(cond)) { std::fprintf(stderr, "line %d: %s\n", __LINE__, #cond); std::exit(1); } } while (0)
 
-static void check(int cols, std::array<int, 3> types, std::array<int, 3> rows, unsigned mask) {
+static void check(int cols, std::array<int, 3> types, std::array<int, 3> rows, unsigned mask, const char* extra = "1") {
     int weights[3]{};
     std::vector<float> y[3];
     NativeMmvqProjection p[3];
@@ -19,7 +19,7 @@ static void check(int cols, std::array<int, 3> types, std::array<int, 3> rows, u
         y[i].resize(2 + rows[i] * cols);
         p[i] = {types[i], rows[i], &weights[i], y[i].data() + 1};
     }
-    const auto plan = mmvq_fusion::plan(p, count, 2048, cols);
+    const auto plan = mmvq_fusion::plan(p, count, 2048, cols, extra);
     CHECK(plan.mask == mask);
     const int tile = cols == 1 && plan.a.type == 23 ? 4 : 2;
     for (int b = 0; b < plan.blocks; ++b) {
@@ -61,7 +61,15 @@ int main() {
     }
     // T=1: Q4_K/Q5_K, IQ4_XS and Q8_0 cover the split Swift GDN projections,
     // QSA K/V and shared experts. A partial CTA must decline the entire fusion.
-    for (int t : {8,12,13,23}) {
+    for (const char* off : std::array<const char*, 6>{nullptr, "", "0", "01", "1x", "2"}) {
+        for (int t : {2,6,11,14,20}) {
+            check(1, {t,t,t}, {512,512,8192}, 0, off);
+            check(1, {8,t,t}, {512,512,8192}, 0, off);
+        }
+        for (int t : {8,12,13,23}) check(1, {t,t,t}, {512,512,8192}, 7, off);
+        for (int t : {2,6,14}) check(2, {t,t,t}, {512,512,8192}, 7, off);
+    }
+    for (int t : {2,6,8,11,12,13,14,20,23}) {
         check(1, {t,t,t}, {8192,4096,0}, 3);
         check(1, {t,t,t}, {512,512,8192}, 7);
         check(1, {t,t,t}, {512,512,0}, 3);
@@ -73,7 +81,8 @@ int main() {
     check(1, {8,13,8}, {512,511,512}, 5);
     check(1, {8,23,23}, {1,4,8}, 6);
     check(1, {13,8,23}, {4,4,4}, 0);
-    for (int t : {2,6,14}) check(1, {t,t,t}, {512,512,0}, 0);
+    for (int t : {7,16,17,18,21,22,29,42}) check(1, {t,t,t}, {512,512,0}, 0);
+    for (int t : {11,20}) check(2, {t,t,t}, {512,512,0}, 0);
     int w[2]; float y[2];
     NativeMmvqProjection p[] = {{12, 1, &w[0], &y[0]}, {12, 1, &w[1], &y[1]}};
     const auto ok = [&](int n, int k, int c) { return mmvq_fusion::plan(p, n, k, c).mask != 0; };

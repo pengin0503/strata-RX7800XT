@@ -14,6 +14,7 @@ its parameters, not `<parameter=arguments>` + the cut text: after a dozen cut ca
 import json
 import sys
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -105,6 +106,22 @@ class CutCalls(unittest.TestCase):
         shown = history_call(chat_prompt("gone", '{"x":"1","y":"cut', [WRITE]))
         self.assertIn("<parameter=x>\n1\n</parameter>\n<parameter=y>\ncut\n</parameter>", shown)
 
+    def test_valid_history_bypasses_schema_walk_on_all_routes(self):
+        tools = [{"name": "invoke", "input_schema": WRAPPED["function"]["parameters"]}]
+        for raw in ({"p": "日本語"}, '{"p":"日本語"}'):
+            with self.subTest(raw=raw), patch("serve.frontend.declared_parameters") as chat, \
+                    patch("serve.responses.declared_parameters") as responses:
+                chat_msgs = openai_to_messages({"tools": [WRAPPED], "messages": [{"role": "assistant",
+                    "tool_calls": [{"function": {"name": "invoke", "arguments": raw}}]}]})[0]
+                ant_msgs = anthropic_to_messages({"tools": tools, "messages": [{"role": "assistant",
+                    "content": [{"type": "tool_use", "name": "invoke", "input": raw}]}]})[0]
+                resp_msgs = input_messages({"tools": [WRAPPED["function"]], "input": [
+                    {"type": "function_call", "name": "invoke", "arguments": raw}]})
+                for msgs in (chat_msgs, ant_msgs, resp_msgs):
+                    self.assertEqual(msgs[0]["tool_calls"][0]["function"]["arguments"], {"p": "日本語"})
+                chat.assert_not_called()
+                responses.assert_not_called()
+
     def test_declared_parameters(self):
         dp = frontend.declared_parameters
         self.assertEqual(dp([WRITE], "write_file"), {"path", "content"})
@@ -165,7 +182,7 @@ class ValidHistoriesRenderAsBefore(unittest.TestCase):
             new = chat_prompt("write_file", raw, [WRITE])
             real = frontend.tool_arguments
             try:
-                frontend.tool_arguments = lambda r, declared=None: old_tool_arguments(r)
+                frontend.tool_arguments = lambda r, declared=None, **kw: old_tool_arguments(r)
                 old = chat_prompt("write_file", raw, [WRITE])
             finally:
                 frontend.tool_arguments = real

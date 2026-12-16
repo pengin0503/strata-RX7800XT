@@ -60,5 +60,62 @@ class CallScanTests(unittest.TestCase):
                 self.assertEqual(parser._call_end_checked, 0)
 
 
+class HeldBodyTests(unittest.TestCase):
+    TOOLS = [{"name": "write", "parameters": {"properties": {
+        "text": {"type": "string"}, "data": {"type": "array"}}}}]
+    HEAD = "<function=write><parameter=text>"
+    END = "</parameter></function></tool_call>"
+
+    def test_plain_body_is_held_without_rewalking_or_recopied_prefix(self):
+        # Each of these states must wait for markup, not emit an argument delta.
+        examples = [
+            (True, True, "<tool_call>" + self.HEAD, self.END),
+            (True, False, self.HEAD, "</parameter></function>"),
+            (False, True, '<tool_call>{"name":"write","arguments":{"text":"', '"}}</tool_call>'),
+            (False, False, '<tool_call>\n<invoke name="write">\n<parameter name="text">',
+             '</parameter>\n</invoke>\n</tool_call>'),
+            (False, False, "<tool_call>" + self.HEAD, self.END),
+            (False, True, "<tool_call><function=write><parameter=data>[\"", '\"]' + self.END),
+        ]
+        value = "日本語🙂" * 240
+        for thinking, stream, head, tail in examples:
+            with self.subTest(head=head, thinking=thinking, stream=stream):
+                p = frontend.OutputParser(thinking=thinking, tools=self.TOOLS, stream_tools=stream, recover=True)
+                events = p.feed(head + value)
+                prefix = p.buf
+                with patch.object(p, "_feed", side_effect=AssertionError("reparsed a plain held body")):
+                    for _ in range(500):
+                        self.assertEqual(p.feed("a🙂"), [])
+                        self.assertFalse(p.clean)
+                self.assertIs(p.buf, prefix)
+                for char in tail:
+                    events.extend(p.feed(char))
+                events.extend(p.finish())
+                value_all = value + "a🙂" * 500
+                args = {"data": [value_all]} if "<parameter=data>" in head else {"text": value_all}
+                self.assertEqual([e.call.arguments for e in events if e.kind == "tool_call"], [args])
+
+    def test_a_cut_flushes_all_text_and_reasoning_limit_crosses_on_the_same_delta(self):
+        for head in ("<tool_call>" + self.HEAD, self.HEAD):
+            p = frontend.OutputParser(thinking=True, tools=self.TOOLS, recover=True)
+            self.assertFalse(p.feed(head + "x" * 600))
+            self.assertFalse(p.feed("abc🙂"))
+            self.assertEqual(events_without_ids(p.finish("cancel")), [("reasoning", head + "x" * 600 + "abc🙂", None)])
+            p = frontend.OutputParser(thinking=True, tools=self.TOOLS, recover=True)
+            self.assertFalse(p.feed(head + "x" * 600))
+            n = frontend.RCALL_MAX - len(self.HEAD) - 600
+            self.assertFalse(p.feed("🙂" * n))
+            self.assertEqual(events_without_ids(p.feed("overflow")), [
+                ("reasoning", head + "x" * 600 + "🙂" * n + "overflow", None)])
+
+    def test_streamed_strings_and_pending_closers_are_not_deferred(self):
+        p = frontend.OutputParser(thinking=False, tools=self.TOOLS, stream_tools=True, recover=True)
+        p.feed("<tool_call>" + self.HEAD + "x" * 620)
+        self.assertEqual([(e.kind, e.text) for e in p.feed("plain")], [("tool_args", "plain")])
+        p = frontend.OutputParser(thinking=True, tools=self.TOOLS, recover=True)
+        p.feed("<tool_call>" + self.HEAD + "x" * 620 + "</thi")
+        self.assertEqual(p.feed("nk>answer")[-1].text, "answer")
+
+
 if __name__ == "__main__":
     unittest.main()

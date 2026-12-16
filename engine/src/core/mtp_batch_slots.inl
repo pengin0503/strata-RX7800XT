@@ -111,7 +111,8 @@ bool MtpDrafter::ensure_batch_mtp_buffers(std::string& err) {
 }
 
 bool MtpDrafter::record_front_slots(int T, const int32_t* tok_d, const int32_t* step_d, const int32_t* pos_d,
-                                    const float* Rin_d, QsaState* const* states, cudaStream_t cs, std::string& err) {
+                                    const float* Rin_d, QsaState* const* states, cudaStream_t cs, std::string& err,
+                                    bool omit_injection) {
     using namespace strata::kernels;
     if (T < 1 || T > kFusedGrMaxT || g_ == nullptr || wt_ == nullptr || states == nullptr) {
         err = "mtp batch front: invalid arguments";
@@ -165,9 +166,10 @@ bool MtpDrafter::record_front_slots(int T, const int32_t* tok_d, const int32_t* 
                 fa[t].w_norm = w_attn_norm;
                 fa[t].w_down = w_attn_down;
                 fa[t].w_up = w_attn_up;
-                fa[t].w_inject = w_attn_inj;
+                fa[t].w_inject = omit_injection ? nullptr : w_attn_inj;
                 fa[t].eps = EPS; fa[t].lo = lo_ + t * g.hc_lr; fa[t].rs = rs_ + t * HC;
-                fa[t].inject_out = inj_ + t * HC; fa[t].mixed = mixed_ + t * N;
+                fa[t].inject_out = omit_injection ? nullptr : inj_ + t * HC;
+                fa[t].mixed = mixed_ + t * N;
                 if (qfuse_hc) fa[t].q8_mixed = xq_ + (size_t) t * (N / 32) * 36;
             }
             q8_attn = fused_gr_read_multi(fa, T, xn_, cs);
@@ -397,30 +399,17 @@ bool MtpDrafter::record_rest_slots(int T, int32_t* step_d, const int32_t* pos_d,
     return true;
 }
 
-bool MtpDrafter::capture_batch_slots(const std::vector<uintptr_t>& key, int n_cu, QsaState* const* states_cu, int n_acc,
+bool MtpDrafter::capture_batch_slots(const MtpSlotFronts& plan, unsigned mask, bool eager, QsaState* const* states_cu,
                                      QsaState* const* states_acc, cudaGraphExec_t& out_exec, std::string& err) {
-    const bool eager = mtp_hip_graph_disabled();
-    if (eager && !g_mtp_eager_run) { out_exec = nullptr; return true; }
+    const int n_cu = plan.catchup, n_acc = plan.accepted;
+    MtpSlotGraphs<cudaGraphExec_t>::Key key;
     if (!eager) {
-        auto it = bm_graphs_.find(key);
-        if (it != bm_graphs_.end()) {
-            bm_used_[key] = ++bm_tick_;
-            out_exec = it->second;
-            return true;
-        }
-        constexpr size_t kBmGraphLimit = 64;
-        if (bm_graphs_.size() >= kBmGraphLimit && !bm_used_.empty()) {
-            auto victim = bm_used_.begin();
-            for (auto u = bm_used_.begin(); u != bm_used_.end(); ++u)
-                if (u->second < victim->second) victim = u;
+        key = bm_graphs_.key(states_acc, n_acc, mask, plan.omit());
+        out_exec = bm_graphs_.find_or_evict(key, [&](cudaGraphExec_t exec) {
             if (cs_) (void) cudaStreamSynchronize(cs_);
-            auto gi = bm_graphs_.find(victim->first);
-            if (gi != bm_graphs_.end()) {
-                if (gi->second) cudaGraphExecDestroy(gi->second);
-                bm_graphs_.erase(gi);
-            }
-            bm_used_.erase(victim);
-        }
+            if (exec) cudaGraphExecDestroy(exec);
+        });
+        if (out_exec) return true;
     }
     using namespace strata::kernels;
     const int64_t NH = g_->n_head;
@@ -447,18 +436,17 @@ bool MtpDrafter::capture_batch_slots(const std::vector<uintptr_t>& key, int n_cu
         };
         copy_from_mapped_multi(in, 3, cs_);
     }
-    bool ok = true;
-    if (n_cu > 0)
-        ok = record_front_slots(n_cu, bm_tok_, bm_step_, bm_pos_, bm_Rin_cu_, states_cu, cs_, err);
-    if (ok)
-        ok = record_front_slots(n_acc, bm_tok_ + M, bm_step_ + M * 4, bm_pos_ + M * NH, bm_Rin_acc_, states_acc, cs_, err);
+    bool ok = plan.record([&](bool catchup, int rows, bool omit) {
+        const int off = catchup ? 0 : M;
+        return record_front_slots(rows, bm_tok_ + off, bm_step_ + off * 4, bm_pos_ + off * NH,
+                                  catchup ? bm_Rin_cu_ : bm_Rin_acc_, catchup ? states_cu : states_acc, cs_, err, omit);
+    });
     if (ok)
         ok = record_rest_slots(n_acc, bm_step_ + M * 4, bm_pos_ + M * NH, states_acc, cs_, err);
     if (eager) { out_exec = nullptr; return ok; }
     cudaGraphExec_t exec = nullptr;
     if (!finish_capture(cs_, ok, exec, "batch slots", err)) return false;
-    bm_graphs_[key] = exec;
-    bm_used_[key] = ++bm_tick_;
+    bm_graphs_.insert(key, exec);
     out_exec = exec;
     return true;
 }
@@ -497,32 +485,31 @@ bool MtpDrafter::draft_slots(const BatchSlotDraft* items, int n_items, std::stri
         for (int64_t h = 0; h < NH; ++h) h_bm_pos_[row * NH + h] = (int32_t) cell;
     };
 
+    const bool eager = mtp_hip_graph_disabled();
     for (int base = 0; base < n_items; base += M) {
         const int chunk = std::min(M, n_items - base);
         QsaState* states_cu[8] = {};
         QsaState* states_acc[8] = {};
         int cu_items[8] = {};
         int n_cu = 0;
+        unsigned mask = 0;
         for (int i = 0; i < chunk; ++i) {
             const int idx = order[base + i];
             const BatchSlotDraft& it = items[idx];
             states_acc[i] = &it.slot->kv_state_rw();
             if (it.keep == 2) {
+                mask |= 1u << i;
                 cu_items[n_cu] = idx;
                 states_cu[n_cu] = states_acc[i];
                 ++n_cu;
             }
         }
-        thread_local std::vector<uintptr_t> key;
-        key.clear();
-        key.reserve((size_t) (2 + n_cu + chunk));
-        key.push_back((uintptr_t) n_cu);
-        key.push_back((uintptr_t) chunk);
-        for (int c = 0; c < n_cu; ++c) key.push_back((uintptr_t) states_cu[c]);
-        for (int i = 0; i < chunk; ++i) key.push_back((uintptr_t) states_acc[i]);
-
+        const auto trial = n_cu ? kv_only_trial("STRATA_MTP_BATCH_CATCHUP_NO_INJECT") : MtpFrontTrial::None;
+        const MtpSlotFronts plan(n_cu, chunk, trial, trial != MtpFrontTrial::None &&
+                                 (env_flag_1("STRATA_MTP_PROFILE") || env_flag_1("STRATA_DRAFT_TIMING")));
         cudaGraphExec_t exec = nullptr;
-        if (!capture_batch_slots(key, n_cu, states_cu, chunk, states_acc, exec, err)) return false;
+        auto capture = [&]() { return capture_batch_slots(plan, mask, eager, states_cu, states_acc, exec, err); };
+        if (!eager && !capture()) return false;
 
         const Clock::time_point t0 = Clock::now();
         for (int c = 0; c < n_cu; ++c) {
@@ -555,9 +542,9 @@ bool MtpDrafter::draft_slots(const BatchSlotDraft* items, int n_items, std::stri
                 return false;
             }
         }
-        if (mtp_hip_graph_disabled()) {
+        if (eager) {
             ScopedMtpEager se;
-            if (!capture_batch_slots(key, n_cu, states_cu, chunk, states_acc, exec, err)) return false;
+            if (!capture()) return false;
         } else if (cudaGraphLaunch(exec, cs_) != cudaSuccess) {
             err = std::string("mtp batch: ") + cudaGetErrorString(cudaGetLastError());
             return false;
@@ -594,6 +581,9 @@ bool MtpDrafter::draft_slots(const BatchSlotDraft* items, int n_items, std::stri
         }
         strata_load_fence();
         const double chunk_ms = ms_since(t0);
+        if (plan.mode != MtpFrontTrial::None && env_flag_1("STRATA_AB_DECODE_PROBE"))
+            std::fprintf(stderr, "strata mtp: batch catchup no-inject mode=%d catchup=%d accepted=%d eager=%d\n",
+                         int(plan.omit()), n_cu, chunk, int(eager));
         for (int i = 0; i < chunk; ++i) {
             const BatchSlotDraft& it = items[order[base + i]];
             const int32_t d0 = ((volatile int32_t*) h_bm_out_)[i];

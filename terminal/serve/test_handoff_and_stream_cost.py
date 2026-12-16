@@ -623,6 +623,18 @@ class CoalesceWait(unittest.TestCase):
 
 
 class LongStopList(unittest.TestCase):
+    def test_marker_free_deltas_need_no_stop_scans(self):
+        for stops in (["</s>"], ["<a>", "⭐️", "終わり", "END", "<b>"],
+                      ["<stop-%d>" % i for i in range(65)]):
+            matcher = StopMatcher(stops)
+            with mock.patch.object(matcher, "_search") as search:
+                for text in ("日本語", "hello", " café🙂"):
+                    self.assertEqual(matcher.push(text), text)
+                search.search.assert_not_called()
+            self.assertEqual(matcher.push("prefix<"), "prefix")
+            self.assertEqual(matcher.push(stops[0][1:]), "")
+            self.assertEqual(matcher.hit, stops[0])
+
     def test_regex_search_matches_the_ordered_reference_at_every_split(self):
         stops = ["</think>", "</think", "<stop>", "終", "abc", "bc", "<stop> end", "x"]
         unique = tuple(dict.fromkeys(stops))

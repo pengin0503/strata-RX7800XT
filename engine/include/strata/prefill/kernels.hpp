@@ -128,6 +128,9 @@ void swiglu_pair(const float* g, const float* u, uint16_t* h16, int64_t n, void*
 /// behind the copy engine's queue (the prompt path's grouping tables, while the expert stream fills it).
 void copy_i32(int32_t* dst, const int32_t* src, int64_t n, void* stream);
 #if defined(STRATA_USE_HIP) && defined(__linux__)
+// Expand a host-validated, disjoint permutation and its inverse on one
+// stream. K=8, n=tokens*8, packed two slots per word iff n <= 65536.
+void expand_moe_slots(int32_t* slot, int32_t* src, const int32_t* packed, int32_t n, void* stream);
 // Like two parallel copy_i32 calls, with disjoint sources/destinations.
 // Returns 1 on paired launch, 0 for eligible stock control, -1 otherwise.
 int copy_i32_pair(const char* flag, int32_t* dst_a, const int32_t* src_a,

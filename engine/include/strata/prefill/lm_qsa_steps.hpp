@@ -31,6 +31,37 @@ struct LmKvPrefix {
     }
 };
 
+// Full attention is the last layer of every complete interval. Use
+// absolute ordinals even for split stages starting midway through a group.
+struct LmMixerOrdinals { int64_t qsa, gdn; };
+inline LmMixerOrdinals lm_mixer_ordinals(const core::ModelGeometry& g, int64_t layer) {
+    const int64_t before = layer < g.n_layers ? layer : g.n_layers;
+    const int64_t qsa = before / g.qsa_interval;
+    return {qsa, before - qsa};
+}
+
+// Same wire format as qsa_step_fill. Specialize the common contiguous
+// four-cell case once per span; retain the scalar implementation for any
+// other shape or non-representable window, including its diagnostics.
+template<class Scalar>
+inline void fill_prefill_qsa_steps(int32_t* dst, int64_t pos0, int64_t rows,
+                                   const kernels::QsaShapes& s, Scalar scalar) {
+    using namespace strata::kernels;
+    if (!dst || rows <= 0) return;
+    if (s.idx_block != 4 || pos0 < 0 || pos0 > INT32_MAX - rows) {
+        for (int64_t row = 0; row < rows; ++row)
+            scalar(dst + size_t(row) * kStepCount, pos0 + row, s);
+        return;
+    }
+    for (int64_t row = 0; row < rows; ++row, dst += kStepCount) {
+        const int64_t cells = pos0 + row + 1;
+        dst[kStepPos] = int32_t(cells - 1);
+        dst[kStepNKv] = int32_t(cells);
+        dst[kStepNBid] = int32_t(cells / 4);
+        dst[kStepWidth] = int32_t(qsa_selection_width(cells, s));
+    }
+}
+
 struct LmQsaStepSpan {
     int64_t row0; // physical super-chunk offset
     int64_t pos0; // absolute position in this sub-chunk's own sequence
@@ -53,8 +84,7 @@ bool write_lm_qsa_steps(int32_t* dst, int64_t capacity_rows, const Spans& spans,
     }
     if (at != rows) return false;
     for (const auto& s : spans)
-        for (int64_t r = 0; r < s.rows; ++r)
-            fill(dst + size_t(s.row0 + r) * words, s.pos0 + r);
+        fill(dst + size_t(s.row0) * words, s.pos0, s.rows);
     return true;
 }
 } // namespace strata::prefill

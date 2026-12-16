@@ -144,12 +144,14 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
     }
     m.steps_host.resize(T * strata::kernels::kStepCount);
     m.steps_up.init(T * strata::kernels::kStepCount);
-    m.ids_host.resize(T * K); m.slot_host.resize(T * K); m.src_host.resize(T * K); m.cnt.resize(m.g->n_expert); m.off.resize(m.g->n_expert + 1);
+    m.cnt.resize(m.g->n_expert);
+    m.off.resize(m.g->n_expert + 1);
     {
         const size_t need = 3 * T * K + bounds_ints(m.g->n_expert) +
                             (ws::mode() != 0 ? 2 * (size_t) m.g->n_expert + 4 * ws::max_chunks((int64_t) T * K, m.g->n_expert) + 3 : 0);
         static std::atomic<int> gc_cache{-1};
-        if (m.grp_n < need && !pf_env::cached_eq1(gc_cache, "STRATA_GROUP_COPY")) {
+        if (!moe_mapped_room(m.grp_n, m.grp_tk, T * K, need - 3 * T * K) &&
+            !pf_env::cached_eq1(gc_cache, "STRATA_GROUP_COPY")) {
             if (m.grp_host) (void) hipHostFree(m.grp_host);
             m.grp_host = m.grp_dev = nullptr;
             m.grp_n = m.grp_tk = 0;
@@ -166,6 +168,12 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
                 (void) hipGetLastError();
             }
         }
+    }
+    // Only the pageable transfer fallback ever dereferences these vectors.
+    if (!m.grp_host) {
+        m.ids_host.resize(T * K);
+        m.slot_host.resize(T * K);
+        m.src_host.resize(T * K);
     }
     pf_mark("init: routing tables (pinned, mapped)", tr_last);
     if (ss.ple.ready() && stage_lb_ <= 1 && 1 < stage_le_) {

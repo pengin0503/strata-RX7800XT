@@ -152,8 +152,10 @@ std::size_t native_mmvq_weight_bytes(int ggml_type, int n_in, int n_out);
 void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* y,
                  int n_in, int n_out, int ncols, void* stream);
 /// STRATA_FUSE_DENSE_PROJ=1: combine two or three independent 2..8-column projections on gfx1101.
-/// STRATA_FUSE_DENSE_T1=1: independent plain decode path, K=2048, Q4_K/Q5_K/Q8_0
-/// (two-row tiles) or IQ4_XS (four-row tiles), full tiles only.
+/// STRATA_FUSE_DENSE_T1=1: independent plain decode path, K=2048,
+/// Q8_0/Q4_K/Q5_K (two-row tiles) or IQ4_XS (four-row tiles), full tiles only.
+/// Also setting STRATA_FUSE_DENSE_T1_EXTRA_FORMATS=1 admits Q4_0/Q5_0/IQ4_NL
+/// and native Q3_K/Q6_K through two-row tiles. Both switches default off.
 /// Same no-alias / contiguous-column contract as native_mmvq. The caller supplies 2..3
 /// descriptors (host memory), and runs the ordinary path for each *unset* bit of the
 /// returned mask. Zero means nothing was submitted. No weights or x_q8_1 are repacked.

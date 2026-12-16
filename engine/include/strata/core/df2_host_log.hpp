@@ -1,0 +1,118 @@
+#pragma once
+
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <memory>
+#include <vector>
+
+namespace strata::core {
+
+// In-memory only. One lineage never mixes different hidden widths. The live
+// log and its parked branches share chunks until a writer changes their bytes.
+struct Df2HostLog {
+    static constexpr size_t chunk_rows = 256;
+    struct Chunk {
+        std::vector<int8_t> q;
+        std::vector<float> d;
+        std::vector<uint8_t> ok;
+        explicit Chunk(size_t width) : q(chunk_rows * width), d(chunk_rows * (width / 32)), ok(chunk_rows) {}
+    };
+    std::vector<int32_t> hist;
+    std::vector<std::shared_ptr<Chunk>> chunks;
+
+    bool covers(const int32_t* ids, int64_t n) const {
+        return n == 0 || (ids && n > 0 && (uint64_t)n <= hist.size() &&
+                          std::memcmp(hist.data(), ids, (size_t)n * sizeof(int32_t)) == 0);
+    }
+
+    bool logged(int64_t pos) const {
+        if (pos < 0) return false;
+        const size_t c = (size_t)pos / chunk_rows;
+        return c < chunks.size() && chunks[c] && chunks[c]->ok[(size_t)pos % chunk_rows];
+    }
+
+    uint64_t bytes() const {
+        uint64_t b = hist.capacity() * sizeof(int32_t);
+        for (const auto& ch : chunks)
+            if (ch) b += ch->q.size() + ch->d.size() * sizeof(float) + ch->ok.size();
+        return b;
+    }
+
+    // Keep the old stash admission charge even when the physical Qwen4
+    // payload shrinks. Otherwise an extra hit could change later proposals.
+    uint64_t charge() const {
+        uint64_t b = hist.capacity() * sizeof(int32_t);
+        for (const auto& ch : chunks)
+            if (ch) b += chunk_rows * (2560 + 80 * sizeof(float) + 1);
+        return b;
+    }
+
+    bool store(int64_t pos, int rows, size_t width, const int8_t* q, const float* d) {
+        if (pos < 0 || rows <= 0 || !q || !d || (width != 2048 && width != 2560)) return false;
+        const size_t scales = width / 32;
+        for (size_t p = (size_t)pos, end = p + (size_t)rows; p < end;) {
+            const size_t c = p / chunk_rows, r = p % chunk_rows;
+            const size_t count = std::min(end - p, chunk_rows - r);
+            if (chunks.size() <= c) chunks.resize(c + 1);
+            auto& ch = chunks[c];
+            if (!ch) ch = std::make_shared<Chunk>(width);
+            else if (ch->q.size() != chunk_rows * width) return false;
+            else if (ch.use_count() > 1) ch = std::make_shared<Chunk>(*ch);
+            std::memcpy(ch->q.data() + r * width, q, count * width);
+            std::memcpy(ch->d.data() + r * scales, d, count * scales * sizeof(float));
+            std::fill_n(ch->ok.data() + r, count, uint8_t{1});
+            p += count;
+            q += count * width;
+            d += count * scales;
+        }
+        return true;
+    }
+
+    // Sparse rebuilds can have holes (already-live or never-logged rows).
+    // Coalesce only consecutive positions inside a single owned chunk.
+    bool gather(const std::vector<int32_t>& pos, size_t width, int8_t* q, float* d) const {
+        if (!q || !d || (width != 2048 && width != 2560)) return false;
+        const size_t scales = width / 32;
+        for (size_t i = 0; i < pos.size();) {
+            const size_t p = (size_t)pos[i], c = p / chunk_rows, r = p % chunk_rows;
+            if (c >= chunks.size() || !chunks[c] || chunks[c]->q.size() != chunk_rows * width) return false;
+            const auto& ch = *chunks[c];
+            size_t count = 0;
+            const size_t limit = std::min(pos.size() - i, chunk_rows - r);
+            while (count < limit && (size_t)pos[i + count] == p + count) {
+                if (!ch.ok[r + count]) return false;
+                ++count;
+            }
+            std::memcpy(q + i * width, ch.q.data() + r * width, count * width);
+            std::memcpy(d + i * scales, ch.d.data() + r * scales, count * scales * sizeof(float));
+            i += count;
+        }
+        return true;
+    }
+
+    void truncate(int64_t keep) {
+        const size_t n = (size_t)std::max<int64_t>(0, keep);
+        const size_t c = n / chunk_rows, r = n % chunk_rows;
+        if (c >= chunks.size()) return;
+        chunks.resize(c + 1);
+        auto& ch = chunks[c];
+        if (r == 0) { ch.reset(); return; }
+        if (!ch || std::find(ch->ok.begin() + r, ch->ok.end(), uint8_t{1}) == ch->ok.end()) return;
+        if (ch.use_count() > 1) ch = std::make_shared<Chunk>(*ch);
+        std::fill(ch->ok.begin() + r, ch->ok.end(), uint8_t{0});
+    }
+};
+
+// On HIP df2_gemm dispatches each consecutive 8-column tile independently.
+// Only complete tiles overwritten by later positions before the next draft
+// can be dropped. With logging, fc and hidden_norm still feed every log row.
+struct Df2ContextTail { int drop_fc, drop_kv; };
+inline constexpr Df2ContextTail df2_context_tail(bool enabled, bool logging, int64_t remaining, int rows, int slots) {
+    if (!enabled || remaining <= slots) return {0, 0};
+    const int dead = (int)std::min<int64_t>(remaining - slots, rows) / 8 * 8;
+    return {logging ? 0 : dead, dead};
+}
+
+}  // namespace strata::core

@@ -35,7 +35,6 @@ inline uint64_t mix(uint64_t x) noexcept {
 
 struct Seg {
     int s, e;
-    bool num;
 };
 
 // A column of numbers that is a polynomial (degree 0..3) of the row: the backward difference table
@@ -186,6 +185,7 @@ int match_consensus(const uint32_t* pos, int n_pos, const TokAt& tok_at, size_t 
     for (int w = 0; w < ways; ++w) {
         const size_t p = pos[w];
         if (p >= cur) continue;
+        if (p + 1 < static_cast<size_t>(min_match)) break; // all remaining ends are older
         int len = 0;
         while (len < max_match && static_cast<size_t>(len) <= p &&
                tok_at(p - static_cast<size_t>(len)) == tok_at(cur - static_cast<size_t>(len))) {
@@ -232,51 +232,44 @@ int numeric_progression_draft_span(const int32_t* h, int n, int d0, int max_k, i
     }
     if (digit_cnt < 4) return 0;
 
-    Seg segs_buf[kNumWindow];
-    int n_segs = 0;
-    for (int i = n - W; i < n;) {
-        const bool d = isd(h[i]);
-        int j = i + 1;
-        while (j < n && isd(h[j]) == d) ++j;
-        segs_buf[n_segs++] = Seg{i, j, d};
-        i = j;
-    }
-    const Seg* segs = segs_buf;
-    if (n_segs > 1) {
-        // Drop the first segment because it may be cut by the sliding window.
-        ++segs;
-        --n_segs;
-    }
-
-    int ns[kNumWindow];   // segment index of every number
+    // Only number spans are needed. The gap up to the next number
+    // (or the end) describes its separator. As before, omit a possible
+    // partial number at the left boundary of the sliding window.
+    Seg segs[kNumWindow / 2];
     int m = 0;
-    for (int k = 0; k < n_segs; ++k) {
-        if (segs[k].num) ns[m++] = k;
+    for (int i = n - W; i < n;) {
+        while (i < n && !isd(h[i])) ++i;
+        const int start = i;
+        while (i < n && isd(h[i])) ++i;
+        if (start != n - W && start < n) segs[m++] = {start, i};
     }
     if (m < 4) return 0;
-
-    const bool ends_num = segs[n_segs - 1].num;
-    const int kn = ends_num ? m - 1 : m;   // complete numbers: 0 .. kn-1
-    long long val[kNumWindow];
-    for (int i = 0; i < kn; ++i) {
-        const Seg& g = segs[ns[i]];
+    const bool ends_num = segs[m - 1].e == n;
+    const int kn = ends_num ? m - 1 : m;
+    // A fit reads at most six samples from each of at most eight
+    // columns. Preserve absolute column indices for incomplete rows.
+    constexpr int kSamples = 6, kColumns = 8;
+    long long val[kColumns * kSamples];
+    const int first = std::max(0, kn - kColumns * kSamples);
+    for (int i = first; i < kn; ++i) {
+        const Seg& g = segs[i];
         if (g.e - g.s > 12) {
-            val[i] = -1;
+            val[i - first] = -1;
             continue;
         }
         long long x = 0;
         for (int j = g.s; j < g.e; ++j) x = x * 10 + (h[j] - d0);
-        val[i] = x;
+        val[i - first] = x;
     }
 
     // Separator after number i (a full one for i <= m-2): the segment that follows it.
-    auto sep_len = [&](int i) noexcept { const Seg& g = segs[ns[i] + 1]; return g.e - g.s; };
-    auto sep_tok = [&](int i, int j) noexcept { return h[segs[ns[i] + 1].s + j]; };
+    auto sep_len = [&](int i) noexcept { return (i + 1 < m ? segs[i + 1].s : n) - segs[i].e; };
+    auto sep_tok = [&](int i, int j) noexcept { return h[segs[i].e + j]; };
     auto sep_eq = [&](int a, int b) noexcept {
         const int la = sep_len(a);
         if (la != sep_len(b)) return false;
-        const int sa = segs[ns[a] + 1].s;
-        const int sb = segs[ns[b] + 1].s;
+        const int sa = segs[a].e;
+        const int sb = segs[b].e;
         for (int j = 0; j < la; ++j) {
             if (h[sa + j] != h[sb + j]) return false;
         }
@@ -291,38 +284,31 @@ int numeric_progression_draft_span(const int32_t* h, int n, int d0, int max_k, i
         toks = heap_toks.data();
     }
 
-    for (int p = 1; p <= 8; ++p) {
+    for (int p = 1; p <= kColumns; ++p) {
         if (m < 3 * p + 1) break;
         bool same = true;
         for (int i = m - 1 - 2 * p; i <= m - 2 && same; ++i) same = sep_eq(i, i - p);
         if (!same) continue;
 
         auto tsep = [&](int c) noexcept {   // number index whose separator is the template of column c
-            int j = m - 2;
-            while (j >= 0 && j % p != c) --j;
-            return j;
+            return m - 2 - (m - 2 - c) % p;
         };
 
         ColFit fits[8];
         bool fitted[8] = {false, false, false, false, false, false, false, false};
         for (int c = 0; c < p; ++c) {
-            long long v_rev[6];
-            int v_len = 0;
-            int last = -1;
-            for (int i = kn - 1; i >= 0 && v_len < 6; --i) {
-                if (i % p == c) {
-                    if (val[i] < 0) { v_len = 0; break; }
-                    if (last < 0) last = i;
-                    v_rev[v_len++] = val[i];
-                }
+            const int last = kn - 1 - (kn - 1 - c) % p;
+            const int count = std::min(kSamples, last / p + 1);
+            if (count < 3) continue;
+            long long v[kSamples];
+            int j = 0;
+            for (int i = last - (count - 1) * p; i <= last; i += p) {
+                if (val[i - first] < 0) break;
+                v[j++] = val[i - first];
             }
-            if (last >= 0 && v_len >= 3) {
-                long long v[6];
-                for (int r = 0; r < v_len; ++r) v[r] = v_rev[v_len - 1 - r];
-                if (fit_column(v, v_len, fits[c])) {
-                    fits[c].at = last;
-                    fitted[c] = true;
-                }
+            if (j == count && fit_column(v, count, fits[c])) {
+                fits[c].at = last;
+                fitted[c] = true;
             }
         }
 
@@ -348,7 +334,7 @@ int numeric_progression_draft_span(const int32_t* h, int n, int d0, int max_k, i
             long long x = 0;
             if (!number_at(idx, x)) continue;
             const int dlen = format_nonneg_ll(x, dbuf);
-            const Seg& g = segs[n_segs - 1];
+            const Seg& g = segs[m - 1];
             const int lp = g.e - g.s;
             if (dlen < lp) continue;
             bool pre = true;
@@ -362,7 +348,7 @@ int numeric_progression_draft_span(const int32_t* h, int n, int d0, int max_k, i
         } else {
             const int t = tsep(idx % p);
             if (t < 0) continue;
-            const Seg& g = segs[n_segs - 1];   // the partial separator after number m-1
+            const Seg g{segs[m - 1].e, n};   // partial separator after number m-1
             const int lp = g.e - g.s;
             const int sl = sep_len(t);
             if (lp > sl) continue;
@@ -495,11 +481,33 @@ void SuffixDrafter::configure_from_env() {
 
 void SuffixDrafter::reset() {
     if (!hist_.empty()) {
+        // A short unrelated request should not dirty the entire index
+        // sized for --max-context. Recompute homes rather than storing a
+        // second list of touched entries. Every displaced slot lies in the
+        // occupied run starting at its home. Stopping at an earlier cleared
+        // slot is safe: that visit already cleared the rest of the run.
+        const size_t n = hist_.size();
+        if (!table_.empty() && n <= table_.size() / 64) {
+            for (size_t end = 2; end < n; ++end) {
+                size_t i = (key_at(end) >> 1) & mask_;
+                while (table_[i].key) { table_[i] = {}; i = (i + 1) & mask_; }
+            }
+        } else if (!auto_sam_.empty() && n <= auto_sam_.size() / 64) {
+            for (size_t end = 4; end < n; ++end)
+                auto_sam_[quad_key(hist_[end - 4], hist_[end - 3], hist_[end - 2], hist_[end - 1]) & mask_] = {};
+        } else if (!shelf2_.empty() && n <= kShelfBuckets / 64) {
+            constexpr size_t mask = kShelfBuckets - 1;
+            for (size_t end = 3; end < n; ++end) {
+                shelf2_[quad_key(0, 0, hist_[end - 2], hist_[end - 1]) & mask] = {};
+                if (end >= 4) shelf4_[quad_key(hist_[end - 4], hist_[end - 3], hist_[end - 2], hist_[end - 1]) & mask] = {};
+            }
+        } else {
+            std::fill(table_.begin(), table_.end(), Slot{});
+            std::fill(auto_sam_.begin(), auto_sam_.end(), AutoPair{});
+            std::fill(shelf2_.begin(), shelf2_.end(), ShelfBucket{});
+            std::fill(shelf4_.begin(), shelf4_.end(), ShelfBucket{});
+        }
         hist_.clear();
-        std::fill(table_.begin(), table_.end(), Slot{});
-        std::fill(auto_sam_.begin(), auto_sam_.end(), AutoPair{});
-        std::fill(shelf2_.begin(), shelf2_.end(), ShelfBucket{});
-        std::fill(shelf4_.begin(), shelf4_.end(), ShelfBucket{});
     }
     last_match_ = 0;
     last_source_ = 0;
@@ -674,6 +682,13 @@ int SuffixDrafter::propose_after(const int32_t* extra, int n_extra, int max_k, i
         }
     }
 
+    // Numeric proposals win ties, so a full budget cannot be beaten.
+    if (nn == max_k) {
+        std::memcpy(out, nb, static_cast<size_t>(nn) * sizeof(int32_t));
+        last_match_ = max_match_;
+        last_source_ = 2;
+        return nn;
+    }
     int nl = 0;
     bool repeated = false;
     if (safe_extra == 0) {

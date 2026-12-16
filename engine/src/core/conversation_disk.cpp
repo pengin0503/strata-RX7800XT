@@ -136,7 +136,7 @@ bool ensure_secure_cache_dir(const fs::path& dir, std::string& err) {
     return true;
 }
 
-// Self-contained POSIX/C++17 atomic file writer (temp file -> rewrite prefix at 0 -> atomic rename).
+// Self-contained POSIX/C++17 atomic file writer (temp file -> seal header checksums -> atomic rename).
 class AtomicStreamWriter {
 public:
     AtomicStreamWriter() = default;
@@ -217,7 +217,12 @@ public:
     uint64_t bytes_written() const noexcept { return bytes_written_; }
     bool used_direct() const noexcept { return false; }
 
-    bool finish_and_publish(std::string& err, const void* prefix_data, size_t prefix_len) {
+    bool finish_and_publish(std::string& err, const void* patch_data, size_t patch_offset, size_t patch_len) {
+        if (patch_offset > bytes_written_ || patch_len > bytes_written_ - patch_offset) {
+            err = "header seal lies outside the written file";
+            abort();
+            return false;
+        }
         if (!flush_buf(err)) {
             abort();
             return false;
@@ -227,14 +232,16 @@ public:
             err = "writer is not open";
             return false;
         }
-        if (prefix_data != nullptr && prefix_len > 0) {
-            const auto* p = static_cast<const uint8_t*>(prefix_data);
+        if (patch_data != nullptr && patch_len > 0) {
+            const auto* p = static_cast<const uint8_t*>(patch_data);
             size_t off = 0;
-            while (off < prefix_len) {
-                const ssize_t w = ::pwrite(fd_, p + off, prefix_len - off, static_cast<off_t>(off));
-                if (w < 0) {
-                    if (errno == EINTR) continue;
-                    err = "cannot rewrite header of " + tmp_path_.string() + ": " + std::strerror(errno);
+            while (off < patch_len) {
+                const ssize_t w = ::pwrite(fd_, p + off, patch_len - off,
+                                           static_cast<off_t>(patch_offset + off));
+                if (w <= 0) {
+                    if (w < 0 && errno == EINTR) continue;
+                    err = "cannot seal header of " + tmp_path_.string() + ": " +
+                          (w == 0 ? "short write" : std::strerror(errno));
                     abort();
                     return false;
                 }
@@ -255,9 +262,11 @@ public:
             err = "writer is not open";
             return false;
         }
-        if (prefix_data != nullptr && prefix_len > 0) {
-            if (std::fseek(fp_, 0, SEEK_SET) != 0 || std::fwrite(prefix_data, 1, prefix_len, fp_) != prefix_len) {
-                err = "cannot rewrite header of " + tmp_path_.string();
+        if (patch_data != nullptr && patch_len > 0) {
+            if (patch_offset > static_cast<size_t>(std::numeric_limits<long>::max()) ||
+                std::fseek(fp_, static_cast<long>(patch_offset), SEEK_SET) != 0 ||
+                std::fwrite(patch_data, 1, patch_len, fp_) != patch_len) {
+                err = "cannot seal header of " + tmp_path_.string();
                 abort();
                 return false;
             }
@@ -706,9 +715,11 @@ template<class T> void put(std::vector<uint8_t>& out, const T& v) {
     out.insert(out.end(), p, p + sizeof v);
 }
 
-std::vector<uint8_t> encode(const Header& h, uint32_t version) {
-    std::vector<uint8_t> out;
-    const size_t exact_bytes =
+constexpr size_t kFrameHeaderOff = sizeof(kMagic) + sizeof(uint32_t) + sizeof(uint64_t);
+constexpr size_t kFrameTrailerBytes = 2 * sizeof(uint64_t);  // body hash, then header hash
+
+std::vector<uint8_t> build_prefix_frame(const Header& h, uint32_t version) {
+    const uint64_t length =
         sizeof(uint32_t) + h.fingerprint.size() +
         sizeof(uint8_t) +
         (version == kVersionLoop ? sizeof(uint64_t) : 0) +
@@ -717,7 +728,11 @@ std::vector<uint8_t> encode(const Header& h, uint32_t version) {
         sizeof(uint64_t) + h.imgs.size() * (sizeof(int64_t) + sizeof(uint64_t)) +
         sizeof(uint64_t) + h.checkpoints.size() * (3 * sizeof(uint64_t)) +
         sizeof(uint64_t) + sizeof(uint64_t);
-    out.reserve(exact_bytes);
+    std::vector<uint8_t> out;
+    out.reserve(kFrameHeaderOff + length + sizeof(uint64_t));
+    out.insert(out.end(), kMagic, kMagic + sizeof(kMagic));
+    put(out, version);
+    put(out, length);
     put(out, static_cast<uint32_t>(h.fingerprint.size()));
     out.insert(out.end(), h.fingerprint.begin(), h.fingerprint.end());
     put(out, static_cast<uint8_t>(h.cvec));
@@ -734,7 +749,9 @@ std::vector<uint8_t> encode(const Header& h, uint32_t version) {
     put(out, static_cast<uint64_t>(h.checkpoints.size()));
     for (const auto& c : h.checkpoints) { put(out, c.tokens); put(out, c.images); put(out, c.used); }
     put(out, h.payload);
-    put(out, h.body_hash);
+    // The temp file is not published until the trailer is sealed.
+    put(out, uint64_t{0});
+    put(out, uint64_t{0});
     return out;
 }
 
@@ -1007,21 +1024,6 @@ bool read_header(BufferedStreamReader& r, Header& h) {
     Hash hash;
     hash.update(raw.data(), raw.size());
     return hash.digest() == stored && decode(raw, version, h);
-}
-
-std::vector<uint8_t> build_prefix_frame(const std::vector<uint8_t>& header, uint32_t version) {
-    const uint64_t length = header.size();
-    Hash hh;
-    hh.update(header.data(), header.size());
-    const uint64_t header_hash = hh.digest();
-    std::vector<uint8_t> frame;
-    frame.reserve(4 + 4 + 8 + header.size() + 8);
-    frame.insert(frame.end(), kMagic, kMagic + 4);
-    put(frame, version);
-    put(frame, length);
-    frame.insert(frame.end(), header.begin(), header.end());
-    put(frame, header_hash);
-    return frame;
 }
 
 ConversationCheckpoint prefix_of(const Header& h, const Header::Checkpoint& c) {
@@ -1814,8 +1816,8 @@ bool ConversationDisk::save_impl(const SavedConversation& image, bool background
     }
     sized = sized && add(body, payload);
     h.payload = payload;
-    std::vector<uint8_t> header = encode(h, version);
-    size_t total = 4 + 4 + 8 + header.size() + 8;
+    std::vector<uint8_t> prefix_frame = build_prefix_frame(h, version);
+    size_t total = prefix_frame.size();
     if (!sized || !add(total, body)) {
         error = "conversation size overflow";
         return false;
@@ -1834,9 +1836,6 @@ bool ConversationDisk::save_impl(const SavedConversation& image, bool background
     const fs::path path = options_.dir / (hex(name.digest()) + kExtension);
     AtomicStreamWriter dw;
     if (!dw.open(path, error)) return false;
-    const uint64_t length = header.size();
-    std::vector<uint8_t> prefix_frame = build_prefix_frame(header, version);
-    std::vector<uint8_t>().swap(header);  // release header buffer before streaming body
 #ifdef STRATA_HAVE_BLOSC2
     std::optional<WideAffinity> wide;
     if (options_.compress && !background) wide.emplace();
@@ -1868,18 +1867,15 @@ bool ConversationDisk::save_impl(const SavedConversation& image, bool background
     const uint64_t end = dw.bytes_written();
     bool ok = w.ok && end > 0;
     if (ok) {
-        h.body_hash = w.hash.digest();
-        constexpr size_t kFrameHeaderOff = 4 + 4 + 8;
-        ok = length >= sizeof(uint64_t) && prefix_frame.size() == kFrameHeaderOff + length + sizeof(uint64_t);
-        if (ok) {
-            std::memcpy(prefix_frame.data() + kFrameHeaderOff + length - sizeof(uint64_t), &h.body_hash,
-                        sizeof(uint64_t));
-            Hash hh;
-            hh.update(prefix_frame.data() + kFrameHeaderOff, static_cast<size_t>(length));
-            const uint64_t header_hash = hh.digest();
-            std::memcpy(prefix_frame.data() + kFrameHeaderOff + length, &header_hash, sizeof(uint64_t));
-            ok = dw.finish_and_publish(error, prefix_frame.data(), prefix_frame.size());
-        }
+        const size_t seal_offset = prefix_frame.size() - kFrameTrailerBytes;
+        const uint64_t body_hash = w.hash.digest();
+        std::memcpy(prefix_frame.data() + seal_offset, &body_hash, sizeof(body_hash));
+        Hash hh;
+        hh.update(prefix_frame.data() + kFrameHeaderOff,
+                  prefix_frame.size() - kFrameHeaderOff - sizeof(uint64_t));
+        const uint64_t header_hash = hh.digest();
+        std::memcpy(prefix_frame.data() + seal_offset + sizeof(body_hash), &header_hash, sizeof(header_hash));
+        ok = dw.finish_and_publish(error, prefix_frame.data() + seal_offset, seal_offset, kFrameTrailerBytes);
     }
     if (!ok) {
         if (error.empty()) error = !w.io_err.empty() ? w.io_err : ("cannot write " + path.string());

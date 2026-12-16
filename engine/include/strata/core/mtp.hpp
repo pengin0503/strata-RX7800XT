@@ -24,6 +24,7 @@
 #include "strata/core/mtp_dense_plan.hpp"
 #include "strata/core/mtp_expert_snapshot.hpp"
 #include "strata/core/mtp_tail_fence.hpp"
+#include "strata/core/mtp_slot_graphs.hpp"
 #include "strata/core/pinned_ring.hpp"
 #include "strata/core/session.hpp"
 #include "strata/kernels/iq_kernels.hpp"
@@ -35,7 +36,6 @@
 #include <algorithm>
 #include <cstdint>
 #include <functional>
-#include <map>
 #include <string>
 #include <vector>
 
@@ -43,6 +43,7 @@ namespace strata::core {
 
 class NativeHead;
 struct MtpRowFlow;
+struct MtpSlotFronts;
 enum class MtpFrontTrial : uint8_t;
 
 class MtpDrafter {
@@ -307,14 +308,15 @@ private:
     // STRATA_BATCH_MTP_FUSED=1: lazy staging, multi-slot front/rest recording, and LRU graph cache
     bool ensure_batch_mtp_buffers(std::string& err);
     bool record_front_slots(int T, const int32_t* tok_d, const int32_t* step_d, const int32_t* pos_d,
-                            const float* Rin_d, QsaState* const* states, cudaStream_t cs, std::string& err);
+                            const float* Rin_d, QsaState* const* states, cudaStream_t cs, std::string& err,
+                            bool omit_injection);
     bool record_rest_slots(int T, int32_t* step_d, const int32_t* pos_d, QsaState* const* states, cudaStream_t cs,
                            std::string& err);
-    bool capture_batch_slots(const std::vector<uintptr_t>& key, int n_cu, QsaState* const* states_cu, int n_acc,
+    bool capture_batch_slots(const MtpSlotFronts& plan, unsigned mask, bool eager, QsaState* const* states_cu,
                              QsaState* const* states_acc, cudaGraphExec_t& out_exec, std::string& err);
     enum class HeadKind { Key, Query };
     bool project_kv(int tokens, cudaStream_t cs, MtpFrontTrial* qkv_trial = nullptr);
-    MtpFrontTrial kv_only_trial() const;
+    MtpFrontTrial kv_only_trial(const char* name = "STRATA_MTP_KV_ONLY_NO_INJECT") const;
     void prepare_heads(HeadKind kind, int tokens, const int32_t* positions, QsaState* const* states, cudaStream_t cs);
     void project_attention_output(int tokens, cudaStream_t cs);
     bool capture_prefill(int T, std::string& err);
@@ -509,9 +511,7 @@ private:
     int32_t *h_bm_pos_ = nullptr, *m_bm_pos_ = nullptr;
     int32_t *h_bm_out_ = nullptr, *m_bm_out_ = nullptr;
     float *h_bm_prob_ = nullptr, *m_bm_prob_ = nullptr;
-    std::map<std::vector<uintptr_t>, cudaGraphExec_t> bm_graphs_;
-    std::map<std::vector<uintptr_t>, uint64_t> bm_used_;
-    uint64_t bm_tick_ = 0;
+    MtpSlotGraphs<cudaGraphExec_t> bm_graphs_;
 };
 
 }  // namespace strata::core

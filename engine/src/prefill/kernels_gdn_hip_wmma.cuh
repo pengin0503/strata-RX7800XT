@@ -463,7 +463,8 @@ __global__ void __launch_bounds__(GW_NW * 32, 1) gdn_wmma_scan_kernel(float* __r
         stp[2 * GW_CK * GW_CK];
     static_assert(!HalfV || (H16 && !BF16));
     static_assert(!Factors || (H16 && !BF16 && DecayOnce && GW_CK == 16));
-    static_assert(!DirectOut || (H16 && !BF16 && !HalfV && !ShareRms && !DecayOnce));
+    static_assert(!DirectOut || (H16 && !BF16 && ((!HalfV && !ShareRms && !DecayOnce) ||
+                                                  (HalfV && ShareRms && DecayOnce && Factors))));
     static_assert(!CausalP || (H16 && !BF16 && !HalfV && !ShareRms && !DecayOnce && !DirectOut && GW_CK == 16));
     using VCell = std::conditional_t<HalfV, _Float16, float>;
     __shared__ __attribute__((aligned(16))) VCell sv[GW_CK * S];
@@ -618,7 +619,21 @@ __global__ void __launch_bounds__(GW_NW * 32, 1) gdn_wmma_scan_kernel(float* __r
             const gw_f8 norm = {gw_rms_share<0>(inv), gw_rms_share<1>(inv), gw_rms_share<2>(inv), gw_rms_share<3>(inv),
                                 gw_rms_share<4>(inv), gw_rms_share<5>(inv), gw_rms_share<6>(inv), gw_rms_share<7>(inv)};
 #pragma unroll
-            for (int v = 0; v < 8; ++v) so[(2 * v + hi) * S + col] = o[v] * norm[v] * g_col;
+            for (int v = 0; v < 8; ++v) {
+                const float value = o[v] * norm[v] * g_col;
+                if constexpr (DirectOut) {
+                    // Exactly the WMMA cell owner. Tail rows need no z
+                    // load and no output; every lane still participates
+                    // in all chunk barriers and state updates.
+                    const int64_t row = t0 + gdn_out_row(threadIdx.x, v);
+                    const int column = gdn_out_col(threadIdx.x);
+                    if (row < T)
+                        y16[row * ld16 + vh * S + column] =
+                            __builtin_bit_cast(uint16_t, (_Float16)(value * sigm(z[row * HV * S + vh * S + column])));
+                } else {
+                    so[(2 * v + hi) * S + col] = value;
+                }
+            }
         } else
 #endif
         {
@@ -943,7 +958,13 @@ void gdn_launch_gfx11_wmma(float* state, const float* h, const _Float16* h16, co
             if (rms) *rms = share;
             const auto* tiles = reinterpret_cast<const unsigned*>(tp);
             if (factor_route == GdnOnceRoute::once) {
-                if (share == GdnOnceRoute::once)
+                const auto compact = gdn_compact_scan_route(std::getenv("STRATA_PF_GDN_COMPACT_SCAN"),
+                    gfx1101_wave32, swizzle, split, T, HK, HV, route, scan, factor_route, share);
+                if (evidence) evidence->compact = compact;
+                if (compact == GdnOnceRoute::once)
+                    gdn_wmma_scan_kernel<true, false, true, true, true, true, false, true><<<HV, GW_NW * 32, 0, s>>>(
+                        state, h, h16, nullptr, nullptr, z, gamma, tiles, eps, y16, T, ld16);
+                else if (share == GdnOnceRoute::once)
                     gdn_wmma_scan_kernel<true, false, true, true, false, false, false, true><<<HV, GW_NW * 32, 0, s>>>(
                         state, h, h16, nullptr, nullptr, z, gamma, tiles, eps, y16, T, ld16);
                 else

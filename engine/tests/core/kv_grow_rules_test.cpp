@@ -503,6 +503,65 @@ int main() {
         CHECK(kv_grow_should_save_profile(true, true, false, false));  // default OFF preserves legacy behavior
     }
 
+    // Refill search: each slot-size run needs one profile pass. An expert
+    // skipped for size must be considered again when larger rooms start.
+    {
+        std::vector<int32_t> res(1024, -1), prof;
+        for (int i = 0; i < 1024; ++i) {
+            prof.push_back(i);
+            if (i < 512) res[i] = 512 + i;
+        }
+        size_t calls = 0;
+        auto plan = kv_trim_plan_refill(0, 512, 512, 1024, {}, res, prof,
+            [](int32_t s) { return s < 256 ? 4u : 8u; },
+            [&](int32_t e) { ++calls; return e < 768 ? 8u : 4u; }, true);
+        CHECK(plan.fills.size() == 512);
+        for (int s = 0; s < (int) plan.fills.size(); ++s) {
+            CHECK(plan.fills[s].slot == s);
+            CHECK(plan.fills[s].expert == (s < 256 ? 768 + s : 256 + s));
+        }
+        CHECK(calls == 768);
+    }
+
+    // Non-aligned slots, granularities, unmapped holes and existing loans:
+    // compare the original exhaustive coverage after *each* claimed slot.
+    {
+        const uint64_t off[] = {0, 2, 3, 16, 19, 21, 29, 36, 41};
+        for (uint64_t g : {5u, 8u, 17u}) for (int mask = 0; mask < 256; ++mask)
+        for (int lo = 1; lo <= 8; ++lo) for (int need = 0; need <= 9; ++need) {
+            const auto offset = [&](int64_t i) { return off[i]; };
+            const auto mapped = [&](int64_t c) { return (mask & (1 << c)) != 0; };
+            int want = lo, reads = 0;
+            while (want > 1) {
+                int count = 0;
+                for (uint64_t c = (off[want] + g - 1) / g; c < off[8] / g; ++c) count += mapped(c);
+                if (count >= need) break;
+                --want;
+            }
+            CHECK(kv_grow_donation_lo(lo, 8, 1, need, g, offset,
+                [&](int64_t c) { ++reads; return mapped(c); }) == want);
+            CHECK(reads <= (int) (off[8] / g));
+            int end = lo;
+            for (; end < 8; ++end) {
+                bool all = true;
+                for (uint64_t c = off[end] / g; c < (off[end + 1] + g - 1) / g; ++c) all &= mapped(c);
+                if (!all) break;
+            }
+            CHECK(kv_trim_reclaim_end(lo, 8, g, offset, mapped) == end);
+        }
+    }
+    // An inaccessible blob is not a refill, and probes are lazy: never
+    // read the resident head, the oversized entry or the unused tail.
+    for (bool hetero : {false, true}) {
+        const std::vector<int32_t> res{1,-1,-1,-1,-1}, prof{0,1,2,3,4};
+        std::vector<int32_t> probes;
+        const auto plan = kv_trim_plan_refill(0, 1, 1, 2, {}, res, prof,
+            [](int32_t) { return 16u; }, [](int32_t e) { return e == 1 ? 17u : 12u; },
+            hetero, 0, 0, [&](int32_t e) { probes.push_back(e); return e != 2; });
+        CHECK(probes == std::vector<int32_t>({2,3}));
+        CHECK(plan.fills.size() == 1 && plan.fills[0].expert == 3 && plan.fills[0].slot == 0);
+    }
+
     if (failed) {
         std::fprintf(stderr, "kv_grow_rules_test: %d failed\n", failed);
         return 1;

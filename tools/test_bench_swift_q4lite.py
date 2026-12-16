@@ -408,6 +408,22 @@ class SwiftBench(SwiftFiles):
             self.assertNotIn("--mtp", cmd)
             self.assertEqual(cmd[cmd.index("--mtp-max-t") + 1], "1")
 
+    def test_q6_layout_reduction_compares_only_matching_complete_reducers(self):
+        prefix = "strata Q6 head reduce: gfx1101 2048x248320 T=1 rows="
+        markers = [prefix + "32", prefix + "32 layout=1", prefix + "160 layout=2"]
+        for mode, arm in enumerate(("q6-reduce-wide", "q6-reduce-compact"), start=1):
+            a, b = bench.arm_env(arm)
+            self.assertEqual(a["STRATA_Q6_HEAD_REDUCE"], "1")
+            self.assertEqual(a["STRATA_Q6_HEAD_REDUCE_LAYOUT"], str(mode - 1))
+            self.assertEqual(b, a | {"STRATA_Q6_HEAD_REDUCE_LAYOUT": str(mode)})
+            self.assertIn(arm, bench.PLAIN_ONLY_ARMS)
+            for side, index in (("A", mode - 1), ("B", mode)):
+                self.assertTrue(bench.measured_candidate_dispatch(arm, side, markers[index], 95324))
+                for line in ("", markers[index] + "\n" + markers[index], markers[index].replace("248320", "95324"),
+                             *(m for j, m in enumerate(markers) if index != j)):
+                    with self.assertRaises(ValueError):
+                        bench.measured_candidate_dispatch(arm, side, line, 95324)
+
     def test_compact_prefill_requires_matched_stock_upmix_and_full_direct_coverage(self):
         prefix = ("strata HC Up compact Q8: prepared 80 matrices, omitted 335544320 canonical bytes, "
                   "resident 178257920 bytes, prefill view 4194304 bytes\n"

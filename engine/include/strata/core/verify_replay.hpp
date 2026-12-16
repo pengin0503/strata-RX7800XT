@@ -74,7 +74,7 @@ private:
 // mode or a partial graph must never produce a replay receipt.
 inline constexpr uint8_t kQsaPageWaveProbeFallback = 5;
 inline constexpr uint8_t kQsaWideMasksProbeFallback = 3;
-inline constexpr uint8_t kHeadScreenProbeFallback = 9;
+inline constexpr uint8_t kHeadScreenProbeFallback = 17;
 
 struct QsaPageWaveCoverage {
     int mode = -1;

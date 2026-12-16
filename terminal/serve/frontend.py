@@ -644,18 +644,20 @@ def _stable_tool_order(tools: list[dict], name_of) -> list[dict]:
     another order are put back in that first order.  Duplicate names, or a single tool: left as sent."""
     if len(tools) < 2:
         return tools
-    names = [name_of(t) for t in tools]
-    if len(set(names)) != len(names):
-        return tools
+    names = tuple(name_of(t) for t in tools)
     key = frozenset(names)
+    if len(key) != len(names):
+        return tools
     with _TOOL_ORDERS_LOCK:
         order = _TOOL_ORDERS.get(key)
         if order is None:
-            _TOOL_ORDERS[key] = tuple(names)
+            _TOOL_ORDERS[key] = names
             while len(_TOOL_ORDERS) > _TOOL_ORDERS_MAX:
                 _TOOL_ORDERS.popitem(last=False)
             return tools
         _TOOL_ORDERS.move_to_end(key)
+    if names == order:
+        return tools
     pos = {n: k for k, n in enumerate(order)}
     return sorted(tools, key=lambda t: pos[name_of(t)])
 
@@ -708,7 +710,7 @@ def declared_parameters(tools, name):
     return None
 
 
-def tool_arguments(raw, declared=None) -> dict:
+def tool_arguments(raw, declared=None, *, tools=None, name=None) -> dict:
     """A call's arguments from a client's history -> the mapping the template renders (all three APIs).  A JSON object
     (as text or already parsed) is used as it is; empty is {}.  Text that starts like an object but is not valid JSON, a
     call max_tokens cut short, gives the members it still holds (cut_arguments): the model sees the call it wrote, with
@@ -725,6 +727,10 @@ def tool_arguments(raw, declared=None) -> dict:
         try:
             value = _json_loads(raw)
         except ValueError:
+            # Valid history never consults the schema. A long agent session
+            # should not walk every declaration once per completed call.
+            if declared is None and tools:
+                declared = declared_parameters(tools, name)
             if declared is None or "arguments" not in declared:
                 cut = cut_arguments(raw)
                 if cut is not None:
@@ -816,7 +822,7 @@ def openai_to_messages(req: dict, *, qwen4_effort: bool = False) -> tuple[list[d
                 if not isinstance(fn, dict):
                     raise ValueError("tool_calls must be a list of objects (each with a \"function\" object)")
                 calls.append({"function": {"name": fn.get("name"),
-                                           "arguments": tool_arguments(fn.get("arguments"), declared_parameters(req.get("tools"), fn.get("name")))},
+                                           "arguments": tool_arguments(fn.get("arguments"), tools=req.get("tools"), name=fn.get("name"))},
                               "_call_id": c.get("id")})
             out["tool_calls"] = calls
         messages.append(out)
@@ -858,21 +864,25 @@ def pin_billing_stamp(system: str) -> str:
     only inside its first 160 characters."""
     if not system.startswith(BILLING_HEADER):
         return system
-    s = list(system)
-    cch = system.find("cch=", len(BILLING_HEADER))
+    # The latest valid field starts at 160 and has at most 64
+    # characters before its semicolon. Never expand the body into a list.
+    header = system[:160 + len("cc_version=") + 64 + 1]
+    s = list(header)
+    cch = header.find("cch=", len(BILLING_HEADER))
     if 0 <= cch <= 160:
-        v, end = cch + 4, system.find(";", cch + 4)
+        v, end = cch + 4, header.find(";", cch + 4)
         if end > v and end - v <= 16:
             s[v:end] = "f" * (end - v)
-    cv = system.find("cc_version=")
+    cv = header.find("cc_version=")
     if 0 <= cv <= 160:
-        v, end = cv + len("cc_version="), system.find(";", cv)
+        v, end = cv + len("cc_version="), header.find(";", cv)
         if v < end and end - v <= 64:
-            parts = system[v:end].split(".")
+            parts = header[v:end].split(".")
             if len(parts) > 3:
                 tail = v + len(".".join(parts[:3])) + 1
                 s[tail:end] = "f" * (end - tail)
-    return "".join(s)
+    pinned = "".join(s)
+    return system if pinned == header else system.replace(header, pinned, 1)
 
 
 def _anthropic_tool(t: dict) -> dict:
@@ -889,13 +899,13 @@ def anthropic_tools(req: dict) -> tuple[list[dict] | None, bool]:
     return [_anthropic_tool(t) for t in tools] or None, any(t.get("defer_loading") for t in tools)
 
 
-def _anthropic_callables(req: dict) -> list[dict]:
+def _anthropic_callables(req: dict, declared=None) -> list[dict]:
     """#5952: the request's callable tools, each name once where it comes from a tool_addition: the top-level `tools`
     first (as declared, `defer_loading` ones included), then each name a system message's tool_addition adds, its
     FIRST definition.  A name the top level declares keeps the top-level definition (a later addition of it adds
     nothing).  The prompt shows an added tool with this same definition (anthropic_to_messages), so what the model
     reads and what the parser takes a call against are one schema."""
-    tools = list(_tool_list(req.get("tools"), None))      # a copy: the request's own list is not changed
+    tools = list(declared if declared is not None else _tool_list(req.get("tools"), None))
     names = {t["name"] for t in tools}
     for d in _tool_additions(req):
         if d["name"] not in names:
@@ -939,17 +949,26 @@ def _tool_additions(req: dict) -> list[dict]:
     return out
 
 
-def _tool_references(content, deferred: dict):
+def _tool_references(content, deferred: dict, rendered: dict):
     """A tool_result's tool_reference blocks (a tool search's results) -> the referenced deferred tools' definitions,
     in the form the prompt lists tools: the model sees a tool where it was loaded, and the prompt's start (its tool
     list) stays the same, so the prompt cache does too.  Any other reference is left out as before (_check_parts): a
     listed tool is in the prompt already, and an old one (its MCP server gone) must not fail the rest of the session."""
-    if not isinstance(content, list):
+    if not deferred or not isinstance(content, list):
         return content
-    return [{"type": "text", "text": "<tools>\n" + json.dumps(deferred[p.get("tool_name")], ensure_ascii=False) + "\n</tools>"}
-            if isinstance(p, dict) and p.get("type") == "tool_reference" and isinstance(p.get("tool_name"), str)
-            and p["tool_name"] in deferred else p
-            for p in content]
+    out = content
+    for i, part in enumerate(content):
+        if not isinstance(part, dict) or part.get("type") != "tool_reference":
+            continue
+        name = part.get("tool_name")
+        if not isinstance(name, str) or name not in deferred:
+            continue
+        if name not in rendered:
+            rendered[name] = "<tools>\n" + json.dumps(deferred[name], ensure_ascii=False) + "\n</tools>"
+        if out is content:
+            out = list(content)
+        out[i] = {"type": "text", "text": rendered[name]}
+    return out
 
 
 def anthropic_to_messages(req: dict, think_unasked: bool = True, *, qwen4_effort: bool = False) -> tuple[list[dict], list[dict] | None, dict]:
@@ -959,12 +978,13 @@ def anthropic_to_messages(req: dict, think_unasked: bool = True, *, qwen4_effort
     declared = _tool_list(req.get("tools"), None)
     # #4663: a `defer_loading` tool stays out of the prompt's tool list until a tool_reference loads it
     deferred = {t["name"]: _anthropic_tool(t) for t in declared if t.get("defer_loading")}
+    rendered_references = {}  # request-local: a later turn can redefine the same name
     # #5952: the names the prompt already shows the model (its tool list); a tool_addition of one of them adds nothing.
     # An added name is shown with its one callable definition (_anthropic_callables: a deferred top-level tool's own,
     # else the first addition's), where the first addition of it stands.
     shown = {t["name"] for t in declared if t["name"] not in deferred}
     callable_defs = {}
-    for t in _anthropic_callables(req):
+    for t in _anthropic_callables(req, declared):
         callable_defs.setdefault(t["name"], t)
     messages = []
     system = req.get("system")
@@ -1010,13 +1030,13 @@ def anthropic_to_messages(req: dict, think_unasked: bool = True, *, qwen4_effort
                     parts.append({"type": "text", "text": added})
             elif kind == "tool_use":
                 calls.append({"function": {"name": block.get("name"),
-                                           "arguments": tool_arguments(block.get("input"), declared_parameters(req.get("tools"), block.get("name")))},
+                                           "arguments": tool_arguments(block.get("input"), tools=req.get("tools"), name=block.get("name"))},
                               "_call_id": block.get("id")})
             elif kind == "tool_result":
                 # A tool's image (Claude Code's Read of a picture) reaches the encoder like a user's, as the OpenAI
                 # path's tool messages already do; a text-only result is one string, as before.
                 messages.append({"role": "tool", "content": _parts_of(_check_parts(
-                    _tool_references(block.get("content"), deferred),
+                    _tool_references(block.get("content"), deferred, rendered_references),
                     f"messages[{i}].content[{j}].content", TEXT_PARTS + IMAGE_PARTS)),
                                  "_call_id": block.get("tool_use_id")})
         if text or calls or reasoning or parts:
@@ -2004,6 +2024,7 @@ class OutputParser:
         self.rbare = False           # #5804: the call held in the reasoning ("rcall") opened with <function= alone
         self.batch = False           # the call being finished is followed by another in the same wrapper
         self._final = False          # #4701: the turn has ended: a call held for what might follow it is decided now
+        self._body_tail = None       # plain fragments of an opaque call; self.buf holds its non-empty prefix
         self._held = ""              # #5276/#5409: the end of a misspelt opener or a prefixed name still arriving (see _prefixed)
         self._reset_scan()
 
@@ -2705,6 +2726,11 @@ class OutputParser:
                 found.append(tname)
         return found[0] if len(found) == 1 else None
 
+    def _restore_body_tail(self):
+        if self._body_tail is not None:
+            self.buf += self._body_tail.getvalue()
+            self._body_tail = None
+
     def feed(self, delta: str) -> list[Event]:
         # A clean text token with no markup or line breaks cannot make a
         # state transition. Keep potential indented bare-call tails in the
@@ -2716,6 +2742,15 @@ class OutputParser:
             if state == "content":
                 self.lead = False
             return [Event(state, self._track(delta))]
+        if self._body_tail is not None:
+            # A reasoning call stops waiting on the *same* over-limit delta,
+            # even when no closer arrives. Count characters, excluding its wrapper.
+            if "<" not in delta and (state != "rcall" or
+                    len(self.buf) + self._body_tail.tell() + len(delta)
+                    <= RCALL_MAX + (0 if self.rbare else len(CALL_START))):
+                self._body_tail.write(delta)
+                return []
+            self._restore_body_tail()
         if self._held:
             delta, self._held = self._held + delta, ""
         self.buf += delta
@@ -2724,7 +2759,18 @@ class OutputParser:
             self._held = self._prefixed(len(delta))
             if self.ss == "raw" and len(self.buf) != raw_len:
                 self.sraw_checked = 0          # a rewritten prefix moved the raw value's tail
-        return self._feed()
+        out = self._feed()
+        # Probe once when a held body first reaches 512 chars. No closing
+        # marker anywhere, no partial alias in the rewrite lookback, and no
+        # streamed string: plain deltas cannot advance this state. Keep them
+        # out of the growing string and parser until the next '<' or finish.
+        if (self.buf and len(self.buf) - len(delta) < 512 <= len(self.buf)
+                and not self._held and not self._final and not self._scan_parts
+                and (self.state in ("rcall", "json", "invoke") or
+                     self.state == "call" and (not self.stream_tools or self.ss == "raw"))
+                and "</" not in self.buf and self.buf.find("<", -_PREFIX_LOOKBACK) < 0):
+            self._body_tail = io.StringIO()
+        return out
 
     def _feed(self) -> list[Event]:
         out: list[Event] = []
@@ -3139,6 +3185,7 @@ class OutputParser:
         how the turn ended: calls waiting from the reasoning become real calls only on a natural stop (None = stop);
         a turn cut by max tokens (or cancelled, or failed) keeps them as reasoning text (#1058)."""
         out = []
+        self._restore_body_tail()
         self._restore_scan_body()               # #4686: the call body moved out while it streamed comes back first
         if self._held:
             self.buf, self._held = self.buf + self._held, ""

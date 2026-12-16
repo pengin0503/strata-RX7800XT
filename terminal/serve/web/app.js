@@ -1800,24 +1800,23 @@ async function generateReply(opts = {}) {
       if (!frame) frame = requestAnimationFrame(paint);
     };
     try {
-    for (;;) {
-      const {value, done} = await reader.read();
-      if (done) {
-        buf += dec.decode();
-        if (buf) {
-          for (const rem of buf.split("\n")) handleSseLine(rem);
+      for (;;) {
+        const {value, done} = await reader.read();
+        // Only the newly decoded bytes can end a line. A large tool result
+        // may span many reads; never search its accumulated prefix again.
+        const chunk = done ? dec.decode() : dec.decode(value, {stream: true});
+        let pos = 0, nl;
+        while ((nl = chunk.indexOf("\n", pos)) >= 0) {
+          handleSseLine(buf + chunk.slice(pos, nl));
           buf = "";
+          pos = nl + 1;
         }
-        break;
+        if (pos < chunk.length) buf += chunk.slice(pos);
+        if (done) {
+          if (buf) handleSseLine(buf);
+          break;
+        }
       }
-      buf += dec.decode(value, {stream: true});
-      let pos = 0, nl;
-      while ((nl = buf.indexOf("\n", pos)) >= 0) {
-        handleSseLine(buf.slice(pos, nl));
-        pos = nl + 1;
-      }
-      if (pos > 0) buf = buf.slice(pos);
-    }
     } finally { try { reader.releaseLock(); } catch (_) {} }
   } catch (e) {
     if (e.name === "AbortError") m.stopped = true;

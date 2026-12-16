@@ -583,13 +583,15 @@ bool Dflash2Drafter::alloc(std::string& err) {
     const char* reuse = std::getenv("STRATA_DF2_SELECTOR_REUSE");
     const char* topk = std::getenv("STRATA_DF2_TOPK_LANE_WINNERS");
     const char* prefix = std::getenv("STRATA_DF2_CAUSAL_PREFIX");
+    const char* tail = std::getenv("STRATA_DF2_CONTEXT_TAIL");
+    const bool tail_trial = tail && (tail[0] == '0' || tail[0] == '1') && !tail[1];
     const char* probe = std::getenv("STRATA_AB_DECODE_PROBE");
     const bool observe = probe && std::strcmp(probe, "1") == 0;
     probe_selector_ = observe && reuse && (reuse[0] == '0' || reuse[0] == '1') && !reuse[1];
     const bool topk_trial = topk && (topk[0] == '0' || topk[0] == '1') && !topk[1];
     const bool reuse_trial = reuse && std::strcmp(reuse, "1") == 0;
     const bool prefix_trial = prefix && (prefix[0] == '0' || prefix[0] == '1') && !prefix[1];
-    if ((reuse_trial || topk_trial || prefix_trial) && N_ == 2048) {
+    if ((reuse_trial || topk_trial || prefix_trial || tail_trial) && N_ == 2048) {
         hipDeviceProp_t p{};
         if (hipGetDeviceProperties(&p, device_) != hipSuccess) (void)hipGetLastError();
         else if (p.warpSize == 32 && kernels::gfx_arch_is(p.gcnArchName, "gfx1101")) {
@@ -598,6 +600,8 @@ bool Dflash2Drafter::alloc(std::string& err) {
             topk_probe_ = topk_trial && observe;
             prefix_mode_ = prefix_trial ? prefix[0] - '0' : -1;
             prefix_probe_ = prefix_trial && observe;
+            context_tail_mode_ = tail_trial ? tail[0] - '0' : -1;
+            context_tail_probe_ = tail_trial && observe;
         }
     }
 #endif

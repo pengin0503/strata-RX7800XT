@@ -1,0 +1,125 @@
+#include "strata/core/df2_host_log.hpp"
+
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+
+#define CHECK(v) do { if (!(v)) { std::fprintf(stderr, "failed at %d: %s\n", __LINE__, #v); std::abort(); } } while (0)
+
+using namespace strata::core;
+static void lineage(int width) {
+    constexpr int n = 825;
+    std::vector<int8_t> q(n*width);
+    std::vector<float> d(n*(width/32));
+    for (size_t i = 0; i < q.size(); ++i) q[i] = int8_t((i*17 + i/width*7) % 255 - 127);
+    for (size_t i = 0; i < d.size(); ++i) {
+        const uint32_t bits = static_cast<uint32_t>(i * 2654435761u);
+        std::memcpy(&d[i], &bits, sizeof(bits)); // includes exceptional and non-normal FP values
+    }
+    Df2HostLog log;
+    CHECK(log.store(249, 8, width, q.data()+249*width, d.data()+249*(width/32)));
+    CHECK(log.store(257, 64, width, q.data()+257*width, d.data()+257*(width/32)));
+    CHECK(log.store(778, 47, width, q.data()+778*width, d.data()+778*(width/32)));
+    CHECK(!log.logged(-1) && !log.logged(248) && !log.logged(321) && !log.logged(700));
+    CHECK(!log.store(-1, 1, width, q.data(), d.data()));
+    CHECK(!log.store(249, 1, width == 2048 ? 2560 : 2048, q.data(), d.data()));
+    CHECK(log.bytes() == 3ull * 256 * (width + width/8 + 1));
+    CHECK(log.charge() == 3ull * 256 * (2560 + 320 + 1));
+    std::vector<int32_t> positions;
+    for (int i=0; i<n; ++i) {
+        const bool expected = (i>=249 && i<321) || i>=778;
+        CHECK(log.logged(i) == expected);
+        if (expected && i % 11 != 0) positions.push_back(i);
+    }
+    std::vector<int8_t> outq(positions.size() * width);
+    std::vector<float> outd(positions.size() * (width/32));
+    CHECK(log.gather(positions, width, outq.data(), outd.data()));
+    for (size_t i=0; i<positions.size(); ++i) {
+        CHECK(!std::memcmp(outq.data()+i*width, q.data()+positions[i]*width, width));
+        CHECK(!std::memcmp(outd.data()+i*(width/32), d.data()+positions[i]*(width/32), width/8));
+    }
+    CHECK(!log.gather({320,321}, width, outq.data(), outd.data()));
+    Df2HostLog parked = log;
+    log.truncate(790);
+    CHECK(!log.logged(790) && log.logged(789) && parked.logged(790));
+    CHECK(log.chunks[0] == parked.chunks[0] && log.chunks[3] != parked.chunks[3]);
+    log.truncate(256);
+    CHECK(log.logged(255) && !log.logged(256) && parked.logged(256));
+    CHECK(log.store(255, 8, width, q.data(), d.data()));
+    CHECK(log.gather({255,256,257,258},width,outq.data(),outd.data()));
+    CHECK(!std::memcmp(outq.data(),q.data(),4*width));
+    CHECK(parked.gather({255,256,257,258},width,outq.data(),outd.data()));
+    CHECK(!std::memcmp(outq.data(),q.data()+255*width,4*width));
+    // A shared tail with no logged rows at or after the cut does not detach.
+    Df2HostLog clean = parked;
+    clean.truncate(826);
+    CHECK(clean.chunks[3] == parked.chunks[3]);
+    parked.hist = {2,5,1};
+    CHECK(parked.charge() == 3ull * 256 * (2560 + 320 + 1) + parked.hist.capacity() * 4);
+    const int32_t other[] = {2,5,7,4};
+    CHECK(parked.covers(nullptr, 0) && !parked.covers(nullptr, 1));
+    CHECK(parked.covers(other, 2) && !parked.covers(other, 3) && !parked.covers(other, 4));
+    log.truncate(0);
+    CHECK(!log.logged(0) && !log.logged(255) && !log.logged(256));
+}
+
+// A retained column must keep its tap, physical eight-column lane, position,
+// scale and tag. Compare a tagged full ring including 64 possible cuts,
+// not just the number of launches. This is an index oracle, not GPU math.
+static void boundary_oracle() {
+    constexpr int slots = 2064, epoch = 7;
+    for (int over = 0; over < 64; ++over) for (bool logging : {false, true}) {
+        const int n = slots + over, start = 2061;
+        std::vector<int64_t> tags(slots, -1), payload(slots, -1);
+        for (int r0 = 0; r0 < n; r0 += 64) {
+            const int m = std::min(n-r0, 64);
+            const auto d = df2_context_tail(true, logging, n-r0, m, slots);
+            if (logging) CHECK(d.drop_fc == 0);
+            const int first = d.drop_kv - d.drop_fc;
+            for (int j = 0; j < m - d.drop_kv; ++j) {
+                const int p = start + r0 + d.drop_kv + j, slot = p % slots;
+                const int fc_tap = r0 + d.drop_fc + first + j;
+                const int old_lane = (p - start - r0) % 8;
+                CHECK(old_lane == j % 8 && old_lane == (first + j) % 8);
+                CHECK(std::min(8, m - (j + d.drop_kv - old_lane)) ==
+                      std::min(8, m - d.drop_kv - (j - j%8)));
+                tags[slot] = (int64_t(epoch) << 32) | p;
+                payload[slot] = int64_t(fc_tap) * 2048 + j%8;
+            }
+        }
+        for (int i = over; i < n; ++i) {
+            const int pos = start + i, slot = pos % slots;
+            CHECK(tags[slot] == ((int64_t(epoch) << 32) | pos));
+            CHECK(payload[slot] == int64_t(i) * 2048 + i%8);
+        }
+    }
+}
+
+static void plans() {
+    for (int n : {9, 63, 64, 65, 2063, 2064, 2065, 2071, 2072, 2112, 4097, 8192, 32768, 1048576}) {
+        for (bool logging : {false,true}) {
+            std::vector<int> slots(2064,-1);
+            int logged = 0;
+            for (int r0=0; r0<n; r0+=64) {
+                const int m = std::min(64, n-r0);
+                const auto keep = df2_context_tail(true,logging,n-r0,m,2064);
+                const auto base = df2_context_tail(false,logging,n-r0,m,2064);
+                CHECK(base.drop_kv == 0 && base.drop_fc == 0);
+                CHECK(keep.drop_fc % 8 == 0 && keep.drop_kv % 8 == 0);
+                CHECK(keep.drop_fc <= keep.drop_kv && keep.drop_kv <= m);
+                if (logging) { CHECK(!keep.drop_fc); logged += m; }
+                for (int i=keep.drop_kv; i<m; ++i) slots[(r0+i)%2064] = r0+i;
+            }
+            CHECK(logged == (logging ? n : 0));
+            for (int p=std::max(0,n-2064); p<n; ++p) CHECK(slots[p%2064] == p);
+        }
+    }
+}
+int main() {
+    lineage(2048);
+    lineage(2560);
+    plans();
+    boundary_oracle();
+    std::puts("DFlash2 log, rewind, sparse restore and context tail passed");
+}

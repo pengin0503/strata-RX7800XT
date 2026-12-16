@@ -75,25 +75,16 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
     std::vector<int64_t> flat_base(supers.size(), 0);
     for (size_t si = 1; si < supers.size(); ++si) flat_base[si] = flat_base[si - 1] + (int64_t) supers[si - 1].size();
     auto sub_at = [&](int64_t gi) -> const LmSub& { return supers[(size_t) flat[(size_t) gi].first][(size_t) flat[(size_t) gi].second]; };
-    const std::array<int32_t, 2> prev_none{-1, -1};
-    (void) prev_none;
     std::vector<std::array<int32_t, 2>> prev0s = prevs;
-    auto ple_gather = [&m, &segs, &ss_of, &prev0s, &sub_at](int64_t gi, int buf, std::string& e) -> bool {
+    auto ple_gather = [&m, &segs, &prev0s, &sub_at](int64_t gi, int buf, std::string& e) -> bool {
         const LmSub& sb = sub_at(gi);
         const int64_t* tokens = segs[(size_t) sb.seg].tokens;
-        core::SessionState* ssq = ss_of((size_t) sb.seg);
-        (void) ssq;
         const int64_t c0 = sb.c0, T = sb.T;
         const std::array<int32_t, 2>& prev0 = prev0s[(size_t) sb.seg];
         auto at = [&](int64_t i) { return i < 2 ? prev0[(size_t) i] : (int32_t) tokens[i - 2]; };
         int32_t pv[2] = {at(c0), at(c0 + 1)};
-        for (int64_t t = 0; t < T; ++t) {
-            const int32_t tok = (int32_t) tokens[c0 + t];
-            strata::kernels::ngram_rows(&tok, pv, 1, m.ss->ple.consts,
-                                        m.ple_rows[buf].data() + t * strata::kernels::PLE_N_HEADS);
-            pv[0] = pv[1];
-            pv[1] = tok;
-        }
+        strata::kernels::ngram_contiguous_rows(tokens + c0, (size_t) T, pv, m.ss->ple.consts,
+                                              m.ple_rows[buf].data());
         return m.ss->ple.table->gather_batch(m.ple_rows[buf].data(), (size_t) T, m.ple_emb_host[buf], e);
     };
     std::string ple_next_err;
@@ -155,6 +146,13 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
     const bool lm_prompt_attn_old = env_cfg::prompt_attn_old();
     const bool lm_group_gather = env_cfg::prefill_group_gather();
     const bool lm_stream_ahead = stream_ahead_enabled();
+    int lm_csr_mode = -1;
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+    if (const int mode = moe_metadata_mode(std::getenv("STRATA_PF_LM_CSR_COMPACT"));
+        mode >= 0 && !m.pp && LB == 0 && LE == L && moe_metadata_gfx1101()) lm_csr_mode = mode;
+#endif
+    const bool lm_csr_probe = lm_csr_mode >= 0 &&
+        moe_metadata_mode(std::getenv("STRATA_PF_KV_AB_PROBE")) == 1;
     const bool lm_mmq_tier_sort = detail::mmq_tier_sort_requested();
     auto lm_prefetch = [&](int64_t l) -> bool {
         std::fill(pf_job.begin(), pf_job.end(), -1);
@@ -190,7 +188,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
     struct LmGrp { size_t j0, j1; int32_t r0, nr, maxr; int64_t b_at, u_at, uo_at, nu; };
     const size_t ner_cap = (size_t) std::max<int32_t>(NEr, 1) + 1;
     std::vector<int32_t> lm_cnt, lm_off, lm_uniq, lm_fill, lm_slot, lm_fillp;
-    lm_cnt.reserve(ner_cap); lm_off.reserve(ner_cap); lm_fill.reserve(ner_cap);
+    lm_cnt.reserve(ner_cap); lm_off.reserve(ner_cap); lm_fill.reserve(ner_cap); lm_uniq.reserve(ner_cap);
     std::vector<char> lm_layer_pin; lm_layer_pin.reserve(ner_cap);
     std::vector<int> lm_job_of, lm_stage_of; lm_job_of.reserve(ner_cap); lm_stage_of.reserve(ner_cap);
     std::vector<float> lm_row_w;
@@ -254,7 +252,9 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
             }
             step_image.resize(size_t(Sn) * step_words);
             if (!strata::prefill::write_lm_qsa_steps(step_image.data(), lb.S, step_spans, Sn,
-                    [&](int32_t* dst, int64_t pos) { strata::kernels::qsa_step_fill(dst, pos, s); })) {
+                    [&](int32_t* dst, int64_t pos, int64_t count) {
+                        fill_prefill_qsa_steps(dst, pos, count, s, strata::kernels::qsa_step_fill);
+                    })) {
                 err = "prefill: incomplete shared QSA step image";
                 return false;
             }
@@ -281,10 +281,9 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                 (void) cudaEventRecord(lb.ev_in[c & 1], m.copy);
             };
             if (!lb.r_dev && l > 0) issue_up(0);
-            int64_t qsa_index = 0, gdn_index = 0;
-            for (int64_t i = 0; i < std::min(l, L); ++i) (core::is_qsa_layer(g, i) ? qsa_index : gdn_index) += 1;
+            const auto ordinal = lm_mixer_ordinals(g, l);
+            const bool is_qsa = l < LE && core::is_qsa_layer(g, l);
             LmKvPrefix prefix;
-            const int64_t qsa_index0 = qsa_index, gdn_index0 = gdn_index;
             strata::prefill::LmHcUpViews<core::WeightRef> hc_up_views;
             for (int64_t c = 0; c < nc; ++c) {
                 if (should_stop && should_stop()) { err = "cancelled"; return false; }
@@ -294,8 +293,6 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                 const int64_t* const tokens = sgm.tokens;
                 ssp = ss_of((size_t) sub.seg);
                 core::progress_at("reading the prompt (layer-major): layer", l, sgm.pos0 + sub.c0);
-                qsa_index = qsa_index0;
-                gdn_index = gdn_index0;
                 const int64_t c0 = sub.c0;
                 const int64_t T = sub.T, p0 = sgm.pos0 + c0;
                 const int64_t t0 = sub.t0;
@@ -328,7 +325,10 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                         });
                     {
                         std::array<int32_t, 2>& pvv = prevs[(size_t) sub.seg];
-                        for (int64_t t = 0; t < T; ++t) { pvv[0] = pvv[1]; pvv[1] = (int32_t) tokens[c0 + t]; }
+                        if (T > 0) {
+                            pvv[0] = T == 1 ? pvv[1] : (int32_t) tokens[c0 + T - 2];
+                            pvv[1] = (int32_t) tokens[c0 + T - 1];
+                        }
                     }
                 } else if (l > LB) {
                     gr_write(m.R, acc, m.inj, HC, T, cs);
@@ -383,9 +383,8 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                 }
                 const int32_t* step_host = lb.qsa_steps ? step_image.data() + size_t(t0) * step_words : m.steps_host.data();
                 const int32_t* step_dev = lb.qsa_steps ? lb.qsa_steps + size_t(t0) * step_words : m.steps_dev;
-                if (!lb.qsa_steps && core::is_qsa_layer(g, l)) {
-                    for (int64_t t = 0; t < T; ++t)
-                        strata::kernels::qsa_step_fill(m.steps_host.data() + t * step_words, p0 + t, s);
+                if (!lb.qsa_steps && is_qsa) {
+                    fill_prefill_qsa_steps(m.steps_host.data(), p0, T, s, strata::kernels::qsa_step_fill);
                     const size_t bytes = size_t(T) * step_words * sizeof(int32_t);
                     if (m.up_ring.h2d(m.steps_dev, m.steps_host.data(), bytes, cs) != cudaSuccess) {
                         err = "prefill: the QSA step records' upload failed";
@@ -447,12 +446,11 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                                                           (int64_t) tap_layers_.size() * N, N, 1, (int) (T - lo), cs);
                     }
 #endif
-                    if (half == 0 && !core::is_qsa_layer(g, l)) {
-                        if (!run_gdn_mixer(m, g, v, ssp->gdn_state, ssp->gdn_ord0, gdn_index, gdn_floats, T, 0,
+                    if (half == 0 && !is_qsa) {
+                        if (!run_gdn_mixer(m, g, v, ssp->gdn_state, ssp->gdn_ord0, ordinal.gdn, gdn_floats, T, 0,
                                            false, false, cs, pt, err, l, p0)) return false;
-                        ++gdn_index;
                     } else if (half == 0) {
-                        const core::QsaState& st = ssp->qsa_states[qsa_index];
+                        const core::QsaState& st = ssp->qsa_states[ordinal.qsa];
                         const core::WeightRef *wq = need(v, "attn_q.weight", err), *wk = need(v, "attn_k.weight", err),
                                               *wv = need(v, "attn_v.weight", err), *wo = need(v, "attn_output.weight", err),
                                               *wik = need(v, "indexer.k_proj.weight", err),
@@ -539,7 +537,6 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                             if (!gated) gate_attn(m.attn, m.Qf, m.attn_h, T, cs);
                         }
                         if (!native_proj(m.gemm, wo, m.attn_h, m.bo, T, v.name("attn_output.weight"), err)) return false;
-                        ++qsa_index;
                     } else {
                         const core::WeightRef *wr = need(v, "ffn_gate_inp.weight", err),
                                               *wgi = need(v, "ffn_gate_inp_shexp.weight", err),

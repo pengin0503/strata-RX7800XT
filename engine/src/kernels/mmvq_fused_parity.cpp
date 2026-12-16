@@ -43,12 +43,12 @@ static void compare(hipStream_t s, int cols, std::array<int, 3> type, std::array
     NativeMmvqProjection p[3]{};
     for (int i = 0; i < count; ++i) {
         const size_t bytes = native_mmvq_weight_bytes(type[i], n_in, rows[i]);
-        const size_t block = native_mmvq_weight_bytes(type[i], type[i] <= 8 ? 32 : 256, 1);
+        const size_t block = native_mmvq_weight_bytes(type[i], (type[i] <= 8 || type[i] == 20) ? 32 : 256, 1);
         std::vector<unsigned char> data(bytes);
         for (auto& b : data) b = static_cast<unsigned char>(rng());
         // Finite FP16 d (also dmin in Q4_K and Q5_K), not random NaN/Inf patterns.
         for (size_t j = 0; j < bytes; j += block) {
-            data[j + (type[i] == 14 ? block - 1 : 1)] = 0x20;
+            data[j + ((type[i] == 11 || type[i] == 14) ? block - 1 : 1)] = 0x20;
             if (type[i] == 12 || type[i] == 13) data[j + 3] = 0x1c;
         }
         w[i].alloc(bytes);
@@ -251,10 +251,16 @@ int main(int argc, char** argv) {
         check(hipStreamDestroy(s));
         return 0;
     }
+    if (argc == 2 && !std::strcmp(argv[1], "--plain-control")) {
+        for (int t : {2,6,11,14,20}) compare(s, 1, {t,t,t}, {4,8,12}, 0);
+        for (int t : {8,12,13,23}) compare(s, 1, {t,t,t}, {4,8,12}, 7);
+        check(hipStreamDestroy(s));
+        return 0;
+    }
     if (argc == 2 && (!std::strcmp(argv[1], "--plain") || !std::strcmp(argv[1], "--plain-rdna"))) {
         const bool rdna = !std::strcmp(argv[1], "--plain-rdna");
-        for (int t : {8,12,13,23}) {
-            const bool active = !rdna || t == 8;
+        for (int t : {2,6,8,11,12,13,14,20,23}) {
+            const bool active = !rdna || t == 2 || t == 6 || t == 8 || t == 11 || t == 20;
             compare(s, 1, {t,t,t}, {8192,4096,0}, active ? 3 : 0);
             compare(s, 1, {t,t,t}, {4,8,12}, active ? 7 : 0);
             compare(s, 1, {t,t,t}, {4,7,8}, 0);
@@ -262,7 +268,10 @@ int main(int argc, char** argv) {
         compare(s, 1, {8,8,13}, {512,512,8192}, 3);
         compare(s, 1, {13,8,8}, {7,2,4}, 6); // one partial CTA in Q8 wave mode
         compare(s, 1, {23,23,8}, {2,4,0}, 0);
-        compare(s, 1, {14,14,8}, {4,8,0}, 0);
+        compare(s, 1, {14,14,8}, {4,8,0}, rdna ? 0 : 3);
+        for (int t : {2,6,11,14,20}) {
+            if (!rdna || t != 14) compare(s, 1, {t,8,t}, {6,7,8}, 5, true);
+        }
         compare(s, 2, {13,13,8}, {4,8,0}, 0); // T=1 switch cannot opt in verify
         check(hipStreamDestroy(s));
         std::puts("MMVQ plain projection parity, dispatch and guards: PASS");

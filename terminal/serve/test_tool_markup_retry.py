@@ -18,7 +18,7 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from serve.frontend import ChatTemplate, OutputParser  # noqa: E402
+from serve.frontend import ChatTemplate, Event, OutputParser  # noqa: E402
 from serve.server import (ByteTokenizer, MockEngine, Service, ToolMarkupHold, closest_declared,  # noqa: E402
                           dead_markup_tail, markup_names, serve)
 
@@ -101,6 +101,52 @@ class DeadMarkupTail(unittest.TestCase):
         start, reason = dead_markup_tail(text)
         self.assertEqual((text[start:start + 11], reason), ("<tool_call>", "unreadable"))
         self.assertEqual(text[:start], "Two tries.\n")
+
+
+    def test_many_blocks_visit_each_opener_once(self):
+        from serve.server_parts import core
+        lead = "日本語\n"
+        raw = lead + ("  <tool_call>\n<function=x>\n</function>\n</tool_call>\n" * 100)
+        with mock.patch.object(core, "_line_start", wraps=core._line_start) as check:
+            self.assertEqual(dead_markup_tail(raw), (len(lead) + 2, "unreadable"))
+            self.assertLessEqual(check.call_count, 200)
+
+    def test_split_closers_release_and_exact_character_cap(self):
+        from serve.server_parts import core
+        hold = ToolMarkupHold(True)
+        for opener, closer in [("<tool_call>", "</tool_call>"), ("<function=x>", "</function>")]:
+            for i in range(len(closer) + 1):
+                first = Event("content", opener + "🙂" + closer[:i])
+                second = Event("content", closer[i:])
+                self.assertFalse(hold.push([first, second]))
+                self.assertTrue(hold.closed)
+                self.assertEqual(hold.text, first.text + second.text)
+                self.assertEqual(hold.drop(), first.text + second.text)
+                self.assertFalse(hold.held)
+                self.assertEqual(hold.text, "")
+        with mock.patch.object(core, "_MAX_HOLD_CHARS", 640):
+            events = [Event("content", "<tool_call>")] + [Event("content", "値") for _ in range(629)]
+            self.assertFalse(hold.push(events))
+            extra = Event("content", "🙂")
+            result = hold.push([extra])
+            self.assertEqual(result, events + [extra])
+            self.assertTrue(all(a is b for a, b in zip(result[1:], events[1:])))
+            self.assertEqual(hold.reply_text(), "<tool_call>" + "値" * 629 + "🙂")
+            self.assertFalse(hold.closed)
+
+    def test_marker_free_content_avoids_opener_walk(self):
+        hold = ToolMarkupHold(True)
+        events = [Event("content", text) for text in ("日本語", "hello", "🙂 x", "the model is writing")]
+        with mock.patch.object(hold, "_opener", side_effect=AssertionError("walked a marker-free fragment")):
+            self.assertEqual(hold.push(events), events)
+        self.assertEqual(hold.reply_text(), "".join(e.text for e in events))
+
+    def test_no_empty_flush_per_reasoning_delta(self):
+        hold = ToolMarkupHold(True)
+        events = [Event("reasoning", "日本語") for _ in range(200)]
+        with mock.patch.object(hold, "release", wraps=hold.release) as flush:
+            self.assertEqual(hold.push(events), events)
+            flush.assert_not_called()
 
 
 class ReportShapes(unittest.TestCase):

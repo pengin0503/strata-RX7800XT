@@ -1,10 +1,12 @@
 // Standalone gfx1101 probe, no model required. Compares the corrected
 // shortlist path against itself, NOT against a full-vocabulary argmax.
 #include "strata/kernels/dflash2.hpp"
+#include "strata/core/df2_host_log.hpp"
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/kernels/head_screen_2bit.hpp"
 #include "strata/kernels/head_screen_math.hpp"
 #include <hip/hip_runtime.h>
+#include "../../src/kernels/cuda/head_screen_parity.hpp"
 #include <cstdio>
 #include <limits>
 #include <cstdlib>
@@ -84,13 +86,17 @@ static void screen(hipStream_t s, std::mt19937& rng, int top_k) {
     Buffer<int32_t> ids(8);
     Buffer<uint32_t> flags(8 * stripes);
     HIP(hipMemcpy(weights.ptr, raw.data(), raw.size(), hipMemcpyHostToDevice));
-    // Reference and both independent switches, then their composition.
+    // Compare all eight switch combinations against the same reference.
     std::vector<int32_t> reference[8][2];
-    for (int mode = 0; mode < 4; ++mode) {
+    std::vector<uint32_t> p1_reference[8][2];
+    for (int mode = 0; mode < 8; ++mode) {
+        CHECK(!setenv("STRATA_HEAD_SCREEN_X_CACHE", mode & 4 ? "1" : "0", 1));
         CHECK(!setenv("STRATA_HEAD_SCREEN_WAVE_RESCORE", mode & 2 ? "1" : "0", 1));
         CHECK(!setenv("STRATA_HEAD_SCREEN_WAVE_PICK", mode & 1 ? "1" : "0", 1));
         auto* screen = k::head_screen_2bit_create(raw.data(), weights.ptr, width, rows);
         CHECK(screen);
+        const auto p1 = k::head_screen::parity_view(screen);
+        CHECK(p1.scores && p1.ids && p1.count == rows / 256 * 4);
         for (int t = 1; t <= 8; ++t) {
             uint8_t route = 0;
             hipGraph_t graph;
@@ -98,7 +104,7 @@ static void screen(hipStream_t s, std::mt19937& rng, int top_k) {
             HIP(hipStreamBeginCapture(s, hipStreamCaptureModeGlobal));
             CHECK(k::head_screen_2bit_argmax(screen, nullptr, x.ptr, t, ids.ptr, s, flags.ptr, stripes, &route));
             HIP(hipStreamEndCapture(s, &graph));
-            CHECK(route == k::head_screen::route(top_k, mode & 2, mode & 1));
+            CHECK(route == k::head_screen::route(top_k, mode & 2, mode & 1, (mode & 4) && t >= 3 && t <= 6));
             HIP(hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
             for (int trial = 0; trial < 2; ++trial) {
                 if (trial) HIP(hipMemsetAsync(x.ptr, 0, q8.size(), s)); // all ties
@@ -108,11 +114,18 @@ static void screen(hipStream_t s, std::mt19937& rng, int top_k) {
                 HIP(hipGraphLaunch(exec, s));
                 std::vector<int32_t> actual(t);
                 std::vector<uint32_t> guards(t * stripes);
+                // A matching final winner can hide different intermediate shortlists.
+                const size_t n = t * p1.count;
+                std::vector<uint32_t> candidates(n * 2);
+                HIP(hipMemcpyAsync(candidates.data(), p1.scores, n * sizeof(float), hipMemcpyDeviceToHost, s));
+                HIP(hipMemcpyAsync(candidates.data() + n, p1.ids, n * sizeof(int32_t), hipMemcpyDeviceToHost, s));
                 HIP(hipMemcpyAsync(actual.data(), ids.ptr, t * sizeof(int32_t), hipMemcpyDeviceToHost, s));
                 HIP(hipMemcpyAsync(guards.data(), flags.ptr, guards.size() * sizeof(uint32_t), hipMemcpyDeviceToHost, s));
                 HIP(hipStreamSynchronize(s));
                 for (auto v : guards) CHECK(v == 0);
                 for (auto id : actual) CHECK(id >= 0 && id < rows && (!trial || id == 0));
+                if (!mode) p1_reference[t - 1][trial] = candidates;
+                else CHECK(p1_reference[t - 1][trial] == candidates);
                 if (!mode) reference[t - 1][trial] = actual;
                 else CHECK(reference[t - 1][trial] == actual);
             }
@@ -279,6 +292,93 @@ static void fixed_width_tail(hipStream_t s, std::mt19937& rng) {
     }
 }
 
+// First retained HIP context batch, straddling the ring boundary. Compare
+// independently issued stock and shortened 8-column GEMMs, then overwrite
+// the dropped slots one full turn later exactly as the prompt would.
+static void context_tail(hipStream_t s, std::mt19937& rng) {
+    constexpr int n = 2048, rows = 64, slots = 2064, kv = 256, start = 2061, flags = 7;
+    constexpr int blocks = n * n / 32;
+    Buffer<uint8_t> orig(blocks * 34), tiled(blocks * 34);
+    Buffer<float> taps(n * rows), gamma(n), fc(n * rows);
+    Buffer<double> inv(64);
+    Buffer<int32_t> epoch(1);
+    HIP(hipMemcpy(epoch.ptr, &flags, sizeof(flags), hipMemcpyHostToDevice));
+    k::df2_rope_inv(1000000.f, inv.ptr, s);
+    std::vector<float> x(n * rows);
+    for (float& v : x) v = float(int(rng() % 4097) - 2048) / 2048.f;
+    HIP(hipMemcpyAsync(taps.ptr, x.data(), x.size() * sizeof(float), hipMemcpyHostToDevice, s));
+    HIP(hipMemcpyAsync(gamma.ptr, x.data(), n * sizeof(float), hipMemcpyHostToDevice, s));
+    struct State {
+        Buffer<uint8_t> q{rows * n};
+        Buffer<float> d{rows * n / 32}, kp{rows * kv}, vp{rows * kv}, rt{rows * 128};
+        Buffer<int32_t> pos{rows};
+        Buffer<float> kr{slots * kv}, vr{slots * kv};
+        Buffer<int64_t> tag{slots};
+    } ref, got;
+    auto equal = [&](const void* a, const void* b, size_t bytes) {
+        std::vector<uint8_t> va(bytes), vb(bytes);
+        HIP(hipMemcpyAsync(va.data(), a, bytes, hipMemcpyDeviceToHost, s));
+        HIP(hipMemcpyAsync(vb.data(), b, bytes, hipMemcpyDeviceToHost, s));
+        HIP(hipStreamSynchronize(s));
+        CHECK(va == vb);
+    };
+    for (bool q4 : {false,true}) {
+        const int stride = q4 ? 18 : 34;
+        std::vector<uint8_t> raw(blocks * stride);
+        for (auto& v : raw) v = uint8_t(rng());
+        for (int b = 0; b < blocks; ++b) raw[b * stride + 1] = 0x20;
+        HIP(hipMemcpyAsync(orig.ptr, raw.data(), raw.size(), hipMemcpyHostToDevice, s));
+        auto* scale = tiled.ptr + n * n / (q4 ? 2 : 1);
+        if (q4) k::df2_q4_tile(orig.ptr, tiled.ptr, scale, n, blocks, s);
+        else k::df2_q8_tile(orig.ptr, tiled.ptr, scale, n, blocks, s);
+        Buffer<uint8_t> wk(kv * n / 32 * stride), wv(kv * n / 32 * stride);
+        for (int i : {0,1}) {
+            auto* mat = i ? wv.ptr : wk.ptr;
+            auto* in = orig.ptr + i * kv * n / 32 * stride;
+            auto* scales = mat + kv * n / (q4 ? 2 : 1);
+            if (q4) k::df2_q4_tile(in, mat, scales, n, kv*n/32, s);
+            else k::df2_q8_tile(in, mat, scales, n, kv*n/32, s);
+        }
+        auto run = [&](State& b, int cf, int ck) {
+            const int count = rows - ck, diff = ck - cf;
+            HIP(hipMemsetAsync(b.kr.ptr, 0x5a, slots*kv*4, s));
+            HIP(hipMemsetAsync(b.vr.ptr, 0xa5, slots*kv*4, s));
+            HIP(hipMemsetAsync(b.tag.ptr, 0xff, slots*8, s));
+            const k::Df2Mat m{tiled.ptr, fc.ptr, n, q4};
+            k::df2_quant_rows(taps.ptr + cf*n, n, rows-cf, b.q.ptr, b.d.ptr, s);
+            k::df2_gemm(&m, 1, b.q.ptr, b.d.ptr, n, rows-cf, s);
+            k::df2_rms_quant(fc.ptr, gamma.ptr, nullptr, rows-cf, n, 1e-6f, b.q.ptr, b.d.ptr, s);
+            const k::Df2Mat pair[] = {{wk.ptr,b.kp.ptr,kv,q4}, {wv.ptr,b.vp.ptr,kv,q4}};
+            k::df2_iota_pos(b.pos.ptr, start + ck, count, s);
+            k::df2_rope_table_inv(b.pos.ptr, count, inv.ptr, b.rt.ptr, s);
+            k::df2_gemm(pair, 2, b.q.ptr + diff*n, b.d.ptr + diff*n/32, n, count, s);
+            k::df2_kv_ring(b.kp.ptr,b.vp.ptr,gamma.ptr,b.pos.ptr,b.rt.ptr,b.kr.ptr,b.vr.ptr,
+                           slots,count,2,1e-6f,s,b.tag.ptr,epoch.ptr);
+        };
+        for (int over : {7, 8, 15, 16, 47, 48, 55, 63}) for (bool logging : {false,true}) {
+            const auto plan = strata::core::df2_context_tail(true, logging, slots+over, rows, slots);
+            run(ref, 0, 0);
+            run(got, plan.drop_fc, plan.drop_kv);
+            const int live = rows - plan.drop_kv;
+            equal(ref.q.ptr + plan.drop_fc*n, got.q.ptr, (rows-plan.drop_fc)*n);
+            equal(ref.d.ptr + plan.drop_fc*n/32, got.d.ptr, (rows-plan.drop_fc)*n/8);
+            equal(ref.rt.ptr + plan.drop_kv*128, got.rt.ptr, live*128*4);
+            equal(ref.kp.ptr + plan.drop_kv*kv, got.kp.ptr, live*kv*4);
+            equal(ref.vp.ptr + plan.drop_kv*kv, got.vp.ptr, live*kv*4);
+            // Give both rings identical later rows, including the non-multiple-of-eight tail.
+            for (auto* b : {&ref, &got}) {
+                k::df2_iota_pos(b->pos.ptr,start+slots,over,s);
+                k::df2_rope_table_inv(b->pos.ptr,over,inv.ptr,b->rt.ptr,s);
+                k::df2_kv_ring(ref.kp.ptr,ref.vp.ptr,gamma.ptr,b->pos.ptr,b->rt.ptr,b->kr.ptr,b->vr.ptr,
+                               slots,over,2,1e-6f,s,b->tag.ptr,epoch.ptr);
+            }
+            equal(ref.kr.ptr,got.kr.ptr,slots*kv*4);
+            equal(ref.vr.ptr,got.vr.ptr,slots*kv*4);
+            equal(ref.tag.ptr,got.tag.ptr,slots*8);
+        }
+    }
+}
+
 int main(int argc, char** argv) {
     int count = 0;
     if (hipGetDeviceCount(&count) != hipSuccess || !count) return 77;
@@ -295,6 +395,7 @@ int main(int argc, char** argv) {
     causal_prefix(s, rng);
     fixed_width_tail(s, rng);
     screen(s, rng, std::atoi(argv[1]));
+    context_tail(s, rng);
     HIP(hipStreamDestroy(s));
-    std::puts("PASS: DFlash2 selector planes, screened pick IDs and flags, exact DFlash2 Top-16 and causal prefix");
+    std::puts("PASS: DFlash2 selector planes, screened pick IDs and flags, exact DFlash2 Top-16, causal prefix and context tail");
 }

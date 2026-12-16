@@ -4,6 +4,7 @@
 
 #include "strata/kernels/head_screen_2bit.hpp"
 #include "strata/kernels/head_screen_math.hpp"
+#include "head_screen_parity.hpp"
 #include "strata/kernels/gfx_arch.hpp"
 
 #include <cuda_fp16.h>
@@ -35,6 +36,7 @@ struct HeadScreen2BitHandle {
     int max_t = 8;
     bool wave_rescore = false;
     bool wave_pick = false;
+    bool cache_x = false;
     size_t vram_bytes = 0;
 };
 
@@ -184,7 +186,9 @@ __device__ __forceinline__ uint16_t hs_ntload_u16(const uint16_t* p) { return __
 // Dot product per 32-elem block: d8 * (2 * sum(q_i * x_i) - 3 * sum(x_i)), using RDNA3 v_dot4_i32_i8 directly.
 // For T <= 2, x_q8_1 lives entirely in lane registers (0 LDS reads in row loop).
 // For T >= 3 (e.g. DFlash2 B=8), x_q8_1 lives in bank-conflict-free transposed LDS s_xqs[T][16][32].
-template <int T>
+// CacheX retains the bias-pass fragments across all 32 rows without
+// changing the cooperative global loads. More live VGPRs can cost occupancy.
+template <int T, bool CacheX = false>
 __global__ void __launch_bounds__(256, (T <= 3 ? 4 : 2))
 head_screen_2bit_p1_kernel(const uint4* __restrict__ codes,
                            const half* __restrict__ scales,
@@ -193,13 +197,14 @@ head_screen_2bit_p1_kernel(const uint4* __restrict__ codes,
                            int32_t* __restrict__ cand_ids,
                            int n_out, int n_blocks_p1) {
     constexpr bool kRegX = (T <= 2);
+    constexpr bool keep = kRegX || CacheX;
     __shared__ __align__(16) int s_xqs[kRegX ? 1 : T][kRegX ? 1 : 16][kRegX ? 1 : 32];
     const int tid = (int)threadIdx.x;
     const int warp = tid >> 5;
     const int lane = tid & 31;
 
-    int rx0[kRegX ? T : 1][8];
-    int rx1[kRegX ? T : 1][8];
+    int rx0[keep ? T : 1][8];
+    int rx1[keep ? T : 1][8];
     float d0_2[T];
     float d1_2[T];
     float bias[T];
@@ -249,8 +254,14 @@ head_screen_2bit_p1_kernel(const uint4* __restrict__ codes,
             int sx0 = 0, sx1 = 0;
 #pragma unroll
             for (int k = 0; k < 8; ++k) {
-                sx0 = dp4a_local(0x01010101, s_xqs[t][k][lane], sx0);
-                sx1 = dp4a_local(0x01010101, s_xqs[t][k + 8][lane], sx1);
+                const int x0 = s_xqs[t][k][lane];
+                const int x1 = s_xqs[t][k + 8][lane];
+                if constexpr (CacheX) {
+                    rx0[t][k] = x0;
+                    rx1[t][k] = x1;
+                }
+                sx0 = dp4a_local(0x01010101, x0, sx0);
+                sx1 = dp4a_local(0x01010101, x1, sx1);
             }
             const float d0 = __low2float(__ldg(&xt0->ds));
             const float d1 = __low2float(__ldg(&xt1->ds));
@@ -294,7 +305,7 @@ head_screen_2bit_p1_kernel(const uint4* __restrict__ codes,
 #pragma unroll
             for (int t = 0; t < T; ++t) {
                 int d = 0;
-                if constexpr (kRegX) {
+                if constexpr (keep) {
                     d = dp4a_local(q0, rx0[t][0], d);
                     d = dp4a_local(q1, rx0[t][1], d);
                     d = dp4a_local(q2, rx0[t][2], d);
@@ -329,7 +340,7 @@ head_screen_2bit_p1_kernel(const uint4* __restrict__ codes,
 #pragma unroll
             for (int t = 0; t < T; ++t) {
                 int dot1 = 0;
-                if constexpr (kRegX) {
+                if constexpr (keep) {
                     dot1 = dp4a_local(q0, rx1[t][0], dot1);
                     dot1 = dp4a_local(q1, rx1[t][1], dot1);
                     dot1 = dp4a_local(q2, rx1[t][2], dot1);
@@ -681,11 +692,12 @@ HeadScreen2BitHandle* head_screen_2bit_create(const void* h_q6k_raw, const void*
     h->top_k = head_screen_topk_config();
     h->max_t = 8;
 #if defined(__HIP_PLATFORM_AMD__)
-    // Resolve once, before graph capture. Opting into either reduction
+    // Resolve once, before graph capture. Opting into these variants
     // never enables approximate screening or extends its eligible widths.
     const bool wave_rescore = head_screen::enabled(std::getenv("STRATA_HEAD_SCREEN_WAVE_RESCORE"));
     const bool wave_pick = head_screen::enabled(std::getenv("STRATA_HEAD_SCREEN_WAVE_PICK"));
-    if (wave_rescore || wave_pick) {
+    const bool cache_x = head_screen::enabled(std::getenv("STRATA_HEAD_SCREEN_X_CACHE"));
+    if (wave_rescore || wave_pick || cache_x) {
         int dev = -1;
         hipDeviceProp_t prop{};
         if (hipGetDevice(&dev) != hipSuccess || hipGetDeviceProperties(&prop, dev) != hipSuccess) {
@@ -693,6 +705,7 @@ HeadScreen2BitHandle* head_screen_2bit_create(const void* h_q6k_raw, const void*
         } else if (prop.warpSize == 32 && gfx_arch_is(prop.gcnArchName, "gfx1101")) {
             h->wave_rescore = wave_rescore;
             h->wave_pick = wave_pick;
+            h->cache_x = cache_x;
         }
     }
 #endif
@@ -733,6 +746,11 @@ void head_screen_2bit_destroy(HeadScreen2BitHandle* h) {
     delete h;
 }
 
+head_screen::CandidateView head_screen::parity_view(const HeadScreen2BitHandle* h) {
+    if (!h) return {};
+    return {h->d_cand_scores, h->d_cand_ids, h->n_blocks_p1 * kCandsPerBlock};
+}
+
 size_t head_screen_2bit_bytes(const HeadScreen2BitHandle* h) {
     return h ? h->vram_bytes : 0u;
 }
@@ -745,6 +763,20 @@ bool head_screen_2bit_argmax(HeadScreen2BitHandle* h, const float* /*x_f32*/, co
     auto cs = static_cast<cudaStream_t>(stream);
     const auto* xq = reinterpret_cast<const Q81BlockLocal*>(x_q8_1);
     const unsigned g1 = (unsigned)h->n_blocks_p1;
+#if defined(__HIP_PLATFORM_AMD__)
+    const bool cached = head_screen::cache_x(h->cache_x, T);
+    if (cached) {
+        switch (T) {
+            case 3: head_screen_2bit_p1_kernel<3, true><<<g1, 256, 0, cs>>>(h->d_codes, h->d_scales, xq, h->d_cand_scores, h->d_cand_ids, h->n_out, h->n_blocks_p1); break;
+            case 4: head_screen_2bit_p1_kernel<4, true><<<g1, 256, 0, cs>>>(h->d_codes, h->d_scales, xq, h->d_cand_scores, h->d_cand_ids, h->n_out, h->n_blocks_p1); break;
+            case 5: head_screen_2bit_p1_kernel<5, true><<<g1, 256, 0, cs>>>(h->d_codes, h->d_scales, xq, h->d_cand_scores, h->d_cand_ids, h->n_out, h->n_blocks_p1); break;
+            case 6: head_screen_2bit_p1_kernel<6, true><<<g1, 256, 0, cs>>>(h->d_codes, h->d_scales, xq, h->d_cand_scores, h->d_cand_ids, h->n_out, h->n_blocks_p1); break;
+            default: return false;
+        }
+    } else
+#else
+    constexpr bool cached = false;
+#endif
     switch (T) {
         case 1: head_screen_2bit_p1_kernel<1><<<g1, 256, 0, cs>>>(h->d_codes, h->d_scales, xq, h->d_cand_scores, h->d_cand_ids, h->n_out, h->n_blocks_p1); break;
         case 2: head_screen_2bit_p1_kernel<2><<<g1, 256, 0, cs>>>(h->d_codes, h->d_scales, xq, h->d_cand_scores, h->d_cand_ids, h->n_out, h->n_blocks_p1); break;
@@ -779,7 +811,7 @@ bool head_screen_2bit_argmax(HeadScreen2BitHandle* h, const float* /*x_f32*/, co
         head_rescore_argmax_kernel<<<(unsigned)T, 256, 0, cs>>>(
             h->d_top_scores, h->d_top_ids, out_tokens, nonfinite_flags, nf_blocks, h->top_k);
     if (cudaGetLastError() != cudaSuccess) return false;
-    if (route) *route = head_screen::route(h->top_k, h->wave_rescore, h->wave_pick);
+    if (route) *route = head_screen::route(h->top_k, h->wave_rescore, h->wave_pick, cached);
     return true;
 }
 

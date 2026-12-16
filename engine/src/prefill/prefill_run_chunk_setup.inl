@@ -240,7 +240,7 @@
             }
         }
         // ---- the QSA step records of every position in the chunk
-        for (int64_t t = 0; t < T; ++t) strata::kernels::qsa_step_fill(m.steps_host.data() + t * strata::kernels::kStepCount, p0 + t, s);
+        fill_prefill_qsa_steps(m.steps_host.data(), p0, T, s, strata::kernels::qsa_step_fill);
         const int64_t dense_qsa_prefix = run_dense_qsa_elide
                 ? qsa_dense_batches(m.score_slab, m.steps_host.data(), T, m.cap) : 0;
 #if defined(STRATA_USE_HIP) && defined(STRATA_WMMA_GFX11) && defined(__linux__)

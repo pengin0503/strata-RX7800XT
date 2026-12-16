@@ -727,8 +727,10 @@ print(f'strata generate: prefill {tokens} tokens in {(tokens+16383)//16384} chun
 """)
         with patch.object(suite.bench, "swap", return_value=(0, 0, 0)), \
                 patch.object(suite.bench, "swap_used_kib", return_value=0), \
-                patch.object(suite.bench, "sha", wraps=suite.bench.sha) as sha:
+                patch.object(suite.bench, "sha", wraps=suite.bench.sha) as sha, \
+                patch.object(suite.bench, "prompt_identity", wraps=suite.bench.prompt_identity) as identity:
             self.assertEqual(suite.main(self.args), 0, self.stderr.getvalue())
+        self.assertEqual(sum(len(call.args[0]) == 32768 for call in identity.call_args_list), 1)
         for path in (p["binary"], p["native"], p["pack"] / "experts.bin", p["pack"] / "dense.bin"):
             self.assertEqual(sum(call.args[0] == path for call in sha.call_args_list), 1)
         result = json.loads((p["out"] / "suite.json").read_text())

@@ -18,6 +18,7 @@
 #include <cstdlib>
 
 #include "strata/core/session.hpp"
+#include "strata/core/df2_host_log.hpp"
 
 #include <cuda_runtime.h>
 
@@ -102,7 +103,7 @@ public:
     /// `*cold` is also set when some of the window's rows could not be rebuilt (never logged).
     bool begin_request(const int32_t* ids, int64_t n, int64_t resume, bool* cold);
     /// RING LOG (STRATA_DF2_RING_LOG=0 turns it off, which restores the pre-log behaviour for A/Bs).  Every context update copies the activation rows the K/V of all
-    /// five layers are computed from (the int8 codes and block scales after hidden_norm: 2560 + 320 bytes a position, 2.9 KB, against 40 KB of K/V and 51 KB of taps)
+    /// five layers are computed from (the int8 codes and block scales after hidden_norm: 2048 + 256 bytes per Swift row, 2560 + 320 per Flash-Next row, against 40 KB of K/V and 51 KB of taps)
     /// into a host log of the lineage; a rebuild runs the layers' K/V projections, norms, rope and ring writes over the logged rows, with the same kernels, so the
     /// rebuilt K/V bytes are those of the original update.  A lineage replaced by another is moved (not copied) into a stash of STRATA_DF2_LOG_MIB (default 256) MiB.
     struct RingStats {
@@ -246,22 +247,15 @@ private:
     int ndraft_ = kDrafts;          ///< drafts a window can use (set_max_drafts)
     int64_t have_ctx_ = 0;
     // ---- ring log (see begin_request)
-    static constexpr int kLogChunk = 256;   ///< positions per log chunk (allocated on first use: a window logged near the end of a long prompt costs 8 chunks)
-    struct LogChunk { std::vector<int8_t> q; std::vector<float> d; std::vector<uint8_t> ok; };   ///< codes [256][2560], scales [256][80], row logged
-    struct Lineage {
-        std::vector<int32_t> hist;                        ///< the token of every position the ring was filled for (serve)
-        std::vector<std::shared_ptr<LogChunk>> chunks;    ///< the activation rows by position / 256 (copy on write: a stashed copy shares them)
-        bool logged(int64_t pos) const;
-        uint64_t bytes() const;
-        void truncate(int64_t keep);                      ///< forget the rows of positions >= keep
-        LogChunk& writable(size_t chunk);                 ///< the chunk, allocated or un-shared first
-    };
+    using Lineage = Df2HostLog;
+    int context_tail_mode_ = -1;
+    bool context_tail_probe_ = false;
     Lineage cur_;                                         ///< the lineage the ring belongs to
     std::deque<Lineage> stash_;                           ///< parked lineages, newest last
     bool log_on_ = false;           ///< set by init_ring_log() once the pinned staging exists
     uint64_t stash_budget_ = 256ull << 20;
-    int8_t* h_logq_ = nullptr;      ///< pinned: the last update's codes [8][2560] ...
-    float* h_logd_ = nullptr;       ///< ... and scales [8][80], filled by the update's graph
+    int8_t* h_logq_ = nullptr;      ///< pinned: the last update's codes [8][N_] ...
+    float* h_logd_ = nullptr;       ///< ... and scales [8][N_/32], filled by the update's graph
     int64_t pend_pos0_ = -1;        ///< positions the update in flight will leave in h_log*
     int pend_n_ = 0;
     int64_t slot_pos_[kRing] = {};  ///< host shadow of the device ring tags: (epoch << 32 | position) of the row each slot holds, -1 none
@@ -271,7 +265,6 @@ private:
     uint64_t rb_bytes_ = 0;
     void log_stage(int64_t pos0, int n);       ///< an update of rows [pos0, pos0 + n) is queued: remember where its h_log* rows go, mark the slots
     void log_flush();                          ///< after the stream sync: move the staged rows into the lineage's log
-    bool log_row(int64_t pos, const int8_t** q, const float** d) const;
     bool rebuild(int64_t lo, int64_t hi, int64_t* rebuilt, int64_t* missing, std::string& err);
     void stash_push(Lineage&& l);
     void invalidate_ring();                    ///< a new epoch: every slot is stale, the shadow forgets them

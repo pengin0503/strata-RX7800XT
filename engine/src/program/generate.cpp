@@ -11499,41 +11499,41 @@ int main(int argc, char** argv) {
                 return u * 1048576.0f - (float) rank[(size_t) i];
             };
             const auto& lay = strata::kernels::cpu::expert_layout();
-            auto freeable = [&]() -> int64_t {   // mapped chunks wholly inside [lo, top): a chunk a live slot shares stays
-                const int64_t c0 = (int64_t) ((xcache.slot_offset(kvg.lo) + G - 1) / G);
-                const int64_t c1 = (int64_t) (xcache.slot_offset(kvg.top) / G);
-                int64_t k = 0;
-                for (int64_t c = c0; c < c1; ++c) k += r.mapped(c) ? 1 : 0;
-                return k;
-            };
-            while ((int64_t) kvg.spare.size() + freeable() < need && kvg.lo > kvg.floor) {
-                if (owner.empty()) {
-                    owner.assign((size_t) xcache.slots(), -1);
-                    for (size_t i = 0; i < host_res.size(); ++i)
-                        if (host_res[i] >= 0 && host_res[i] < xcache.slots()) owner[(size_t) host_res[i]] = (int32_t) i;
+            const int64_t claim_lo = strata::core::kv_grow_donation_lo(
+                kvg.lo, kvg.top, kvg.floor, need - (int64_t) kvg.spare.size(), G,
+                [&](int64_t slot) { return xcache.slot_offset(slot); },
+                [&](int64_t c) { return r.mapped(c); });
+            if (claim_lo < kvg.lo) {
+                // Only donated slots need owners. No tail means no possible
+                // moves, hence no reason to materialise profile ranks.
+                owner.assign((size_t) (kvg.lo - claim_lo), -1);
+                if (kvg.top < xcache.slots()) {
                     rank.assign(host_res.size(), (int32_t) profile.size());
                     for (size_t r = 0; r < profile.size(); ++r)
                         rank[(size_t) profile[r].first * (size_t) g.n_expert + (size_t) profile[r].second] = (int32_t) r;
-                    for (size_t i = 0; i < host_res.size(); ++i) {
-                        const int32_t s = host_res[i];
-                        if (s >= kvg.top && s < xcache.slots()) {
-                            const uint64_t room = xcache.slot_offset(s + 1) - xcache.slot_offset(s);
-                            cold.push_back({heat((int32_t) i), (int32_t) i, s, room});
-                        }
-                    }
-                    std::sort(cold.begin(), cold.end(),
-                              [](const strata::core::KvColdCandidate& a, const strata::core::KvColdCandidate& b) {
-                                  return a.heat > b.heat;
-                              });
                 }
+                for (size_t i = 0; i < host_res.size(); ++i) {
+                    const int32_t s = host_res[i];
+                    if (s >= claim_lo && s < kvg.lo) owner[(size_t) (s - claim_lo)] = (int32_t) i;
+                    if (s >= kvg.top && s < xcache.slots()) {
+                        const uint64_t room = xcache.slot_offset(s + 1) - xcache.slot_offset(s);
+                        cold.push_back({heat((int32_t) i), (int32_t) i, s, room});
+                    }
+                }
+                std::sort(cold.begin(), cold.end(),
+                          [](const strata::core::KvColdCandidate& a, const strata::core::KvColdCandidate& b) {
+                              return a.heat > b.heat;
+                          });
+            }
+            while (kvg.lo > claim_lo) {
                 --kvg.lo;
                 ++gave;
-                if (const int32_t oi = owner[(size_t) kvg.lo]; oi >= 0) {
+                if (const int32_t oi = owner[(size_t) (kvg.lo - claim_lo)]; oi >= 0) {
                     const int64_t layer = oi / g.n_expert;
                     const uint64_t need_bytes = lay.blob_bytes(layer);
                     int32_t vi = -1;
                     int64_t pick = -1;
-                    if (opt_cold_victim) {
+                    if (opt_cold_victim && !cold.empty()) {
                         pick = strata::core::kv_ensure_pick_cold_victim(cold.data(), cold.size(), heat(oi), need_bytes);
                     } else if (!cold.empty() && cold.back().heat < heat(oi) && cold.back().slot_room >= need_bytes) {
                         pick = (int64_t) cold.size() - 1;
@@ -11549,7 +11549,7 @@ int main(int argc, char** argv) {
                             cold.erase(cold.begin() + static_cast<std::ptrdiff_t>(pick));
                             host_res[(size_t) oi] = vs;
                             host_res[(size_t) vi] = strata::core::kNotResident;
-                            kvg.moves.push_back({oi, (int32_t) kvg.lo, vs});
+                            if (kvg.opt_in.refill_hetero) kvg.moves.push_back({oi, (int32_t) kvg.lo, vs});
                             ++moved;
                         }
                     }
@@ -11630,27 +11630,27 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "strata: the expert cache could not take its VRAM back from the K/V\n");
         }
         const int64_t lo0 = kvg.lo;
-        while (kvg.lo < kvg.top) {   // a slot whose chunks are all mapped again holds an expert again
-            const int64_t a = (int64_t) (xcache.slot_offset(kvg.lo) / G);
-            const int64_t b = (int64_t) ((xcache.slot_offset(kvg.lo + 1) + G - 1) / G);
-            bool all = true;
-            for (int64_t c = a; c < b && all; ++c) all = r.mapped(c);
-            if (!all) break;
-            ++kvg.lo;
-        }
+        kvg.lo = strata::core::kv_trim_reclaim_end(
+            lo0, kvg.top, G, [&](int64_t slot) { return xcache.slot_offset(slot); },
+            [&](int64_t c) { return r.mapped(c); });
         // Plan move-undo (D2D) and profile refill (H2D) via kv_grow_rules.hpp (PR #8212: opt-in STRATA_KV_GROW_REFILL_HETERO=1, default OFF).
         const auto& lay = strata::kernels::cpu::expert_layout();
         std::vector<int32_t> flat_profile;
-        flat_profile.reserve(profile.size());
-        for (const auto& [l, e] : profile) {
-            if (srcp->blob_stable(l, e) != nullptr)
+        // The profile can cover all 10,240 experts. Never open or
+        // assemble a blob for a resident, a slot that cannot fit it, or
+        // the unused suffix after all slots are assigned.
+        if (lo0 < kvg.lo) {
+            flat_profile.reserve(profile.size());
+            for (const auto& [l, e] : profile)
                 flat_profile.push_back((int32_t) ((int64_t) l * g.n_expert + e));
         }
-        const strata::core::KvTrimRefillPlan plan = strata::core::kv_trim_plan_refill(
+        strata::core::KvTrimRefillPlan plan = strata::core::kv_trim_plan_refill(
             lo0, kvg.lo, kvg.top, xcache.slots(), kvg.moves, host_res, flat_profile,
             [&](int32_t s) -> uint64_t { return xcache.slot_offset(s + 1) - xcache.slot_offset(s); },
             [&](int32_t exp) -> uint64_t { return lay.blob_bytes((int64_t) exp / g.n_expert); },
-            kvg.opt_in.refill_hetero);
+            kvg.opt_in.refill_hetero, 0, 0, [&](int32_t exp) {
+                return srcp->blob_stable(exp / g.n_expert, exp % g.n_expert) != nullptr;
+            });
         if (!plan.undo_moves.empty()) {
             for (const strata::core::KvGrowMove& m : plan.undo_moves) {
                 const int64_t cur_layer = (int64_t) m.expert / g.n_expert;
@@ -11669,7 +11669,7 @@ int main(int argc, char** argv) {
             }
             for (const strata::core::KvGrowMove& m : plan.undo_moves) host_res[(size_t) m.expert] = m.src;
         }
-        kvg.moves = plan.kept_moves;
+        kvg.moves = std::move(plan.kept_moves);
         std::vector<std::pair<size_t, int32_t>> filled;   // (residency index, slot), resident once the copies landed
         filled.reserve(plan.fills.size());
         for (const strata::core::KvTrimRefillAssign& f : plan.fills) {
@@ -11684,6 +11684,7 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "strata: refilling the expert cache failed: %s\n", cudaGetErrorString(cerr));
                 return false;
             }
+            srcp->note_async_read(b, nullptr);  // do not reuse pinned staging before the DMA completes
             filled.emplace_back((size_t) f.expert, f.slot);
         }
         if (cudaDeviceSynchronize() != cudaSuccess) {

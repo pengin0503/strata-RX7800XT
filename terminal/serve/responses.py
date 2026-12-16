@@ -131,7 +131,7 @@ def _reasoning_text(item, param) -> str:
     return ""
 
 
-def _arguments(raw, param, declared=None) -> dict:
+def _arguments(raw, param, declared=None, *, tools=None, name=None) -> dict:
     """A function_call's arguments (a JSON string) -> the mapping the template renders.  Arguments that are not a JSON
     object are kept as text rather than refusing the whole conversation; a call the output ended inside (text that
     starts like an object) gives the members it still holds, as frontend.tool_arguments says (`declared` = the tool's
@@ -145,6 +145,8 @@ def _arguments(raw, param, declared=None) -> dict:
     try:
         value = _json_loads(raw)
     except ValueError:
+        if declared is None and tools:
+            declared = declared_parameters(tools, name)
         if declared is None or "arguments" not in declared:
             cut = cut_arguments(raw)
             if cut is not None:
@@ -280,7 +282,7 @@ def input_messages(req: dict) -> list[dict]:
             if item.get("namespace"):
                 name = f"{item['namespace']}.{name}"
             if kind in ("function_call", "multi_agent_call"):
-                args = _arguments(item.get("arguments"), param + ".arguments", declared_parameters(req.get("tools"), name))
+                args = _arguments(item.get("arguments"), param + ".arguments", tools=req.get("tools"), name=name)
             else:
                 args = {"input": item.get("input") if isinstance(item.get("input"), str) else ""}
             target = open_turn if open_turn is not None and not thinking else turn()

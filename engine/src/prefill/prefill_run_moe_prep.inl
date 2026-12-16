@@ -72,15 +72,14 @@
                         core::progress_at("reading the prompt (batched): waiting for the GPU (attention, router) at layer",
                                           l, p0);
                         const auto ids_sync = cudaStreamSynchronize(m.cs);
-                        if (direct_ids >= 0) {
-                            if (ids_sync != cudaSuccess) {
-                                err = "prefill: MoE direct IDs synchronization failed";
-                                return false;
-                            }
-                            if (kv_compare_chunks)
-                                std::fprintf(stderr, "strata prefill: MoE direct IDs mode=%d layer=%lld pos=%lld rows=%lld\n",
-                                             direct_ids, (long long) l, (long long) p0, (long long) T);
+                        if (ids_sync != cudaSuccess) {
+                            err = direct_ids >= 0 ? "prefill: MoE direct IDs synchronization failed"
+                                                  : "prefill: MoE routing synchronization failed";
+                            return false;
                         }
+                        if (direct_ids >= 0 && kv_compare_chunks)
+                            std::fprintf(stderr, "strata prefill: MoE direct IDs mode=%d layer=%lld pos=%lld rows=%lld\n",
+                                         direct_ids, (long long) l, (long long) p0, (long long) T);
                         core::progress_at("reading the prompt (batched): layer", l, p0);
                         if (on_routes) on_routes(l, ids_h, T * K);   // 149-prefetch: the RAM policy's prompt seed
                         if (cpu_maybe) {   // the rows buffer, once, at its largest (an expert takes at most MAXT tokens' rows)
@@ -149,7 +148,7 @@
                         // STRATA_PREFILL_ROUTED_STREAM: this layer's routing to the issuer (it drops the unrouted entries
                         // it has not issued yet; the walk below gives every unrouted entry back without reading it)
                         if (rs_on) rs_gate.publish(l, m.cnt.data());
-                        const bool pre_mmq = mmq_plan().any && mmq_plan().layer[(size_t) l];
+                        const bool pre_mmq = use_mmq;
                         const bool pre_peer_i8 = m.pp && m.pp->compact && m.pp->fr_xq != nullptr && m.pp->i8_rec != nullptr &&
                                                  !fused_l && peer_layer_i8_ok(l);
                         const bool pre_peer = pre_mmq || pre_peer_i8;
@@ -177,9 +176,9 @@
                                 if (c <= share_nt && (m.src->pinned(l, e) || !m.src->transient(l, e)))
                                     cand.emplace_back(c, e);
                             }
-                            std::sort(cand.begin(), cand.end());
                             const double share = share_env >= 0.0 ? share_env : cpu_arm ? m.cpu_share_now : 0.0;
                             const size_t take = std::min(cand.size(), (size_t) std::llround(share * (double) nstream));
+                            if (take) std::sort(cand.begin(), cand.end());
                             n_stream = nstream;
                             // The CPU thread touches no ExpertSource (its blob() counts reads without a lock, and its
                             // calls race with this thread's own blob_stable()/pinned() ones): the pointers are taken
@@ -304,8 +303,28 @@
                                                             tier_sort ? layer_res : nullptr,
                                                             layer_pin.empty() ? nullptr : layer_pin.data());
                         }
-                        detail::mmq_scatter_rows(ids_h, T, (int32_t) K, m.off, fill, slot_h, src_h);
-                        if (grp_mapped) {
+                        // A mapped, single-GPU permutation needs no host inverse. Peer
+                        // and CPU paths consume src_h directly; leave both tables intact.
+                        int inverse = -1;
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+                        if (run_moe_inverse >= 0 && !run_moe_copy_pair && !run_dbg_feat_path && !run_dbg_route_ovr_path &&
+                            m.slot_dev && m.src_dev &&
+                            moe_inverse_eligible(T, (int64_t) m.grp_tk, (int) m.g->n_expert, (int) K, moe_metadata_gfx1101(),
+                                                 grp_mapped && m.grp_dev, m.pp != nullptr, rows_cpu != 0))
+                            inverse = run_moe_inverse;
+                        if (inverse == 1) {
+                            detail::mmq_scatter_slots(ids_h, (int32_t) (T * K), m.off, fill, slot_h);
+                            expand_moe_slots(m.slot_dev, m.src_dev, m.grp_dev + m.grp_tk, (int32_t) (T * K), m.cs);
+                        }
+                        if (inverse >= 0 && kv_compare_chunks)
+                            std::fprintf(stderr, "strata prefill: MoE slot inverse mode=%d layer=%lld pos=%lld rows=%lld slot_bits=%d\n",
+                                         inverse, (long long) l, (long long) p0, (long long) T,
+                                         inverse && moe_slot16(T * K) ? 16 : 32);
+#endif
+                        if (inverse != 1) {
+                            detail::mmq_scatter_rows(ids_h, T, (int32_t) K, m.off, fill, slot_h, src_h);
+                        }
+                        if (grp_mapped && inverse != 1) {
                             int pair = -1;
 #if defined(STRATA_USE_HIP) && defined(__linux__)
                             if ((size_t) (T * K) <= m.grp_tk)
@@ -319,7 +338,7 @@
                             if (pair >= 0 && kv_compare_chunks)
                                 std::fprintf(stderr, "strata prefill: MoE group copy pair mode=%d layer=%lld pos=%lld rows=%lld\n",
                                              pair, (long long) l, (long long) p0, (long long) T);
-                        } else {
+                        } else if (!grp_mapped) {
                             if (m.up_ring.h2d(m.slot_dev, m.slot_host.data(), (size_t) T * K * 4, m.cs) != cudaSuccess ||   // #1996
                                 m.up_ring.h2d(m.src_dev, m.src_host.data(), (size_t) T * K * 4, m.cs) != cudaSuccess) {
                                 err = "prefill: the routing tables' upload failed";

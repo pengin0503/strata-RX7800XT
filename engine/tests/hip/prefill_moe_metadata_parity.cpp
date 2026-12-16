@@ -1,5 +1,6 @@
 // Matched full bytes, including poisoned guard words, on real gfx1101.
 #include "strata/prefill/kernels.hpp"
+#include "../../src/prefill/mmq_resident_sort.hpp"
 #include "strata/kernels/gfx_arch.hpp"
 #include <hip/hip_runtime.h>
 #include <algorithm>
@@ -136,6 +137,29 @@ int main() {
         const auto fa = out_a.down(N+pad), fb = out_b.down(N+pad);
         if (std::memcmp(fa.data(), input_a.data(), N*4) || std::memcmp(fb.data(), input_b.data(), N*4)) return 1;
         for (int i = N; i < N+pad; ++i) if (fa[i] != -777 || fb[i] != -777) return 1;
+    }
+    // Actual mapped packed words, randomized non-identity permutation,
+    // max slot 65535 and the immediate transition to 32-bit slots.
+    for (int T : {1, 31, 257, 8191, 8192, 8193, 32768}) {
+        const int routes = T * 8, metadata = moe_slot16(routes) ? routes / 2 : routes;
+        constexpr int guard = 16;
+        std::vector<int32_t> ids(routes), off(257), fill, slot(routes+guard, -77), src(routes+guard, -77);
+        for (auto& e : ids) { e = (int32_t)(rng() % 256); ++off[e+1]; }
+        for (int e = 0; e < 256; ++e) off[e+1] += off[e];
+        detail::mmq_scatter_rows(ids.data(), T, 8, off, fill, slot.data(), src.data());
+        int32_t *host = nullptr, *mapped = nullptr;
+        ck(hipHostMalloc(&host, (metadata+guard)*sizeof(int32_t), hipHostMallocMapped));
+        ck(hipHostGetDevicePointer(reinterpret_cast<void**>(&mapped), host, 0));
+        std::fill_n(host, metadata + guard, -777);
+        detail::mmq_scatter_slots(ids.data(), routes, off, fill, host);
+        Device<int32_t> a(routes+guard), b(routes+guard);
+        const std::vector<int32_t> poison(routes+guard, -77);
+        a.up(poison); b.up(poison);
+        expand_moe_slots(a.p, b.p, mapped, routes, stream);
+        ck(hipStreamSynchronize(stream));
+        if (slot != a.down(routes+guard) || src != b.down(routes+guard)) return 1;
+        for (int i = 0; i < guard; ++i) if (host[metadata+i] != -777) return 1;
+        ck(hipHostFree(host));
     }
     ck(hipStreamDestroy(stream));
     std::puts("PASS MoE combine FP16/FP32 and mapped router IDs: 5 chunk shapes");

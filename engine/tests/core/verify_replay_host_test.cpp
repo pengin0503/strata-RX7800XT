@@ -5,6 +5,7 @@
 #include "strata/core/verify_replay.hpp"
 #include "strata/kernels/qsa_wide_masks.hpp"
 #include "strata/kernels/dflash2.hpp"
+#include "strata/kernels/head_screen_math.hpp"
 #include "strata/core/verify_proposal_inputs.hpp"
 #include "strata/core/verify_sample_tail.hpp"
 #include <array>
@@ -329,6 +330,21 @@ void replay() {
     heads.forget(28);
     heads.begin(28);
     check(heads.wide_masks() == 0, "eviction discards wide-mask route");
+    namespace hs = strata::kernels::head_screen;
+    for (int i = 0; i < 16; ++i) {
+        const auto route = hs::route(i & 4 ? 512 : 256, i & 2, i & 1, i & 8);
+        check(route == i + 1 && route < kHeadScreenProbeFallback, "distinct screen routes");
+        heads.remember(40 + i, true, false, 0, WideRoute::other, 0, 0, route);
+        heads.begin(40 + i);
+        check(heads.screen() == route, "stored screen route");
+        heads.forget(40 + i);
+        heads.begin(40 + i);
+        check(!heads.screen(), "screen eviction");
+    }
+    for (int t = -1; t <= 16; ++t) {
+        check(!hs::cache_x(false, t) && hs::cache_x(true, t) == (t >= 3 && t <= 6),
+              "optional screen fragment cache widths");
+    }
     heads.remember(30, true, false, 0, WideRoute::other, 0, 0, 8);
     heads.remember(31, false, false, 0, WideRoute::other, 0, 0, kHeadScreenProbeFallback);
     check(!heads.screen(), "unlaunched screen is not an execution");

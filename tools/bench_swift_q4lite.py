@@ -474,6 +474,12 @@ ARMS = {
     "q4-packed": ("MTP_Q4_PACKED", "0", "1", {}),
     "profile": (None, None, None, {}),
 }
+# Keep the exact raw Q6 reducer active on *both* sides. Isolate the
+# 27-owner loads first, then change only the work per Wave32.
+Q6_LAYOUT_ARMS = {"q6-reduce-wide": 1, "q6-reduce-compact": 2}
+for _arm, _layout in Q6_LAYOUT_ARMS.items():
+    ARMS[_arm] = ("Q6_HEAD_REDUCE_LAYOUT", str(_layout - 1), str(_layout),
+                  {**ARMS["q6-head-reduce"][3], "Q6_HEAD_REDUCE": "1"})
 # Ordered baseline/candidate selectors. The plain selector emits no marker.
 QSA_SELECTORS = {
     "qsa-prefix": (None, "prefix"),
@@ -484,7 +490,7 @@ QSA_SELECTORS = {
 PARTIAL_DEVICE_HITS_ARMS = {"topk-mid", "topk-mass", "resident-router", "mall-cold"}
 PAGED_KV_ARMS = {"kv-paged-prefill", "kv-page-candidates", "pf-qsa-paged-wave"}
 STREAMED_KV_ARMS = {"lm-kv-reuse", "kv-hot", "kv-cold-q4", "qsa-identity-rows"} | PAGED_KV_ARMS
-PLAIN_ONLY_ARMS = {"qsa-merge-owner", "dense-t1-pair", "hc-up-pair", "mmvf-tile2-plain", "q6-head-reduce"} | HC_EXACT_ARMS | STRUCTURAL_PREFILL_ARMS | Q6_WIDE_ARMS.keys() | QSA_PAGE_WAVE_ARMS.keys() | {WIDE_MASK_ARM}
+PLAIN_ONLY_ARMS = {"qsa-merge-owner", "dense-t1-pair", "hc-up-pair", "mmvf-tile2-plain", "q6-head-reduce"} | Q6_LAYOUT_ARMS.keys() | HC_EXACT_ARMS | STRUCTURAL_PREFILL_ARMS | Q6_WIDE_ARMS.keys() | QSA_PAGE_WAVE_ARMS.keys() | {WIDE_MASK_ARM}
 ISOLATED_MTP_ARMS = {"mtp-q4-ordered", "mtp-direct-rows", "mtp-round-chain",
                     "gdn-replay-prefix", "terminal-verify-commit", "hc-fold-multi",
                     "hc-input-multi", "mtp-unused-prob", *HC_R17_MULTI}
@@ -619,6 +625,13 @@ def measured_candidate_dispatch(arm, side, diagnostic, draft):
         expected = prefix + " gfx1101 2048x256 T=1 layers=40 halves=80"
         require(lines == ([expected] if side == "B" else []), "missing or unexpected complete HC fold-once dispatch")
         return bool(lines)
+    if arm in Q6_LAYOUT_ARMS:
+        prefix = "strata Q6 head reduce:"
+        mode = Q6_LAYOUT_ARMS[arm] - int(side == "A")
+        marker = prefix + " gfx1101 2048x248320 T=1 rows=" + ("32", "32 layout=1", "160 layout=2")[mode]
+        lines = [line for line in diagnostic.splitlines() if line.startswith(prefix)]
+        require(lines == [marker], "missing, repeated or mismatched Q6 reduction layout")
+        return True
     if arm == "q6-head-reduce":
         prefix = "strata Q6 head reduce:"
         lines = [line for line in diagnostic.splitlines() if line.startswith(prefix)]
@@ -2368,6 +2381,21 @@ def prompt_identity(prompt, *, keep_echo=False):
     return digest.hexdigest(), tuple(echo)
 
 
+def cached_prompt_identity(path, stamp, prompt, keep_echo, cache):
+    if cache is None:
+        return prompt_identity(prompt, keep_echo=keep_echo)
+    require(input_stamp(path) == stamp, f"input changed before formatting: {path}")
+    cached_stamp, by_mode = cache.setdefault(path, (stamp, {}))
+    require(cached_stamp == stamp, f"input changed across formatted prompts: {path}")
+    if keep_echo not in by_mode:
+        if not keep_echo and True in by_mode:
+            # The digest is independent of whether canonical echo chunks were kept.
+            by_mode[False] = by_mode[True][0], ()
+        else:
+            by_mode[keep_echo] = prompt_identity(prompt, keep_echo=keep_echo)
+    return by_mode[keep_echo]
+
+
 def prompt_digest(prompt):
     return prompt_identity(prompt)[0]
 
@@ -2585,35 +2613,46 @@ def mode_evidence(text, totals, count, plain, quality, *, suffix_disabled=False)
     return metrics
 
 
-def check_mode_trace(windows, metrics, plain):
-    hist = [0] * len(metrics["accepted_per_round"])
-    hist[0] = 1  # First TTFT window is not in the trace.
-    suffix = dict(rounds=0, offered=0, accepted=0)
-    tested, kept = [0] * (len(hist) - 1), [0] * (len(hist) - 1)
-    for _, rows, accepted, sfx in windows:
-        hist[accepted] += 1
-        if sfx:
-            suffix["rounds"] += 1
-            suffix["offered"] += rows - 1
-            suffix["accepted"] += accepted
-        # A depth counts as tested only if all preceding proposals passed.
-        for j in range(min(rows - 1, accepted + 1)):
-            tested[j] += 1
-            kept[j] += j < accepted
-    require(hist == metrics["accepted_per_round"]
-            and (plain or suffix == metrics["draft_sources"]["suffix"]),
-            "trace disagrees with accepted lengths or suffix drafts")
-    return [dict(depth=i, prefix_tested=n, prefix_accepted=k, conditional_acceptance=k/n if n else None)
-            for i, (n, k) in enumerate(zip(tested, kept), 1)]
+class ModeTrace:
+    """Aggregate verified windows without retaining one record per decode round."""
+
+    def __init__(self, width):
+        self.hist = [1] + [0] * (width - 1)  # TTFT has no trace row.
+        self.test_limits = [0] * width
+        self.suffix = dict(rounds=0, offered=0, accepted=0)
+
+    def add(self, rows, accepted, suffix):
+        self.hist[accepted] += 1
+        # Tested depths form the contiguous range [1, min(proposals, accept+1)].
+        self.test_limits[min(rows - 1, accepted + 1)] += 1
+        if suffix:
+            self.suffix["rounds"] += 1
+            self.suffix["offered"] += rows - 1
+            self.suffix["accepted"] += accepted
+
+    def check(self, metrics, plain):
+        require(self.hist == metrics["accepted_per_round"]
+                and (plain or self.suffix == metrics["draft_sources"]["suffix"]),
+                "trace disagrees with accepted lengths or suffix drafts")
+        tested, kept = 0, 0
+        result = []
+        for depth in range(len(self.hist) - 1, 0, -1):
+            tested += self.test_limits[depth]
+            kept += self.hist[depth]
+            result.append(dict(depth=depth, prefix_tested=tested, prefix_accepted=kept,
+                               conditional_acceptance=kept/tested if tested else None))
+        return result[::-1]
 
 
-def decode_bins(path, text, count, step, decode_ms, *, context_left=None, windows=None, plain=False):
+def decode_bins(path, text, count, step, decode_ms, *, context_left=None, mode_metrics=None,
+                windows=None, plain=False):
     """Single-run native STRATA_SPEC_TRACE, not --serve. Keep each round's full cost
     and emitted burst together, reporting actual 1-based boundaries instead of
     interpolating across them. Token 1 belongs to TTFT and has no trace record.
     """
     totals = spec_totals(text, count)
     width = totals["width"]
+    mode = ModeTrace(width) if mode_metrics is not None else None
     emitted, rounds, accepted, drafts = 1, 1, 0, 0
     bins = []
     work = {}
@@ -2639,15 +2678,21 @@ def decode_bins(path, text, count, step, decode_ms, *, context_left=None, window
             # --max-new but the entire verification window must fit.
             require(context_left is None or emitted - 1 + t <= context_left,
                     "trace window exceeds available context")
+            suffix = sfx == "1"
+            if mode is not None:
+                mode.add(t, a, suffix)
             if windows is not None:
-                windows.append((emitted, t, a, int(sfx)))
+                # Timestamped profiler correlation still needs each round.
+                windows.append((emitted, t, a, int(suffix)))
             rounds += 1
             accepted += a
             drafts += t - 1
             committed_now = min(a + 1, count - emitted)
             emitted += committed_now
-            group = work.setdefault((t, sfx == "1"), dict(
-                rounds=0, committed=0, rejected_rows=0, clipped_rows=0, round_us=0))
+            key = (t, suffix)
+            group = work.get(key)
+            if group is None:
+                group = work[key] = dict(rounds=0, committed=0, rejected_rows=0, clipped_rows=0, round_us=0)
             group["rounds"] += 1
             group["committed"] += committed_now
             group["rejected_rows"] += t - a - 1
@@ -2674,6 +2719,8 @@ def decode_bins(path, text, count, step, decode_ms, *, context_left=None, window
     require(emitted == count and (rounds, accepted, drafts) ==
             (totals["rounds"], totals["accepted"], totals["drafts"]),
             "incomplete or inconsistent speculative trace")
+    if mode is not None:
+        mode_metrics["traced_acceptance_by_depth"] = mode.check(mode_metrics, plain)
     return bins
 
 
@@ -2788,7 +2835,7 @@ def quality_pair_logits(paths, stamps, pos, count, vocab, totals, *, exact, audi
 
 
 def run(a, *, hash_cache=None, prompt_cache=None, header_cache=None, dump_dir=None, check_run=None,
-        pinned_inputs=None, compact_stdout=False, check_spec_sources=False):
+        pinned_inputs=None, compact_stdout=False, check_spec_sources=False, prompt_identity_cache=None):
     """Return the report and verified output IDs. Suite-only scratch is caller-owned."""
     require(not check_spec_sources or getattr(a, "session3_controls", False) and a.arm not in SPEC_ARMS,
             "strict spec sources need matched Session 3 controls")
@@ -2808,7 +2855,8 @@ def run(a, *, hash_cache=None, prompt_cache=None, header_cache=None, dump_dir=No
     vram = detect_vram() if a.vram_profile == "auto" else {"cap_mib": DISPLAY_CAP_MIB, "reason": "display default"}
     require(vram["cap_mib"] in VALID_CAP_MIBS, f"invalid detected VRAM cap: {vram['cap_mib']}")
     headless = vram["cap_mib"] == HEADLESS_CAP_MIB
-    prompt_hash, prompt_echo = prompt_identity(prompt, keep_echo=compact_stdout and not a.dry_run)
+    prompt_hash, prompt_echo = cached_prompt_identity(a.tokens, stamps[a.tokens], prompt,
+                                                       compact_stdout and not a.dry_run, prompt_identity_cache)
     report = {
         "arm": a.arm, "repeats": a.repeats, "vram": vram,
         "profile": "Linux-ROCm10.2-headless" if headless else "Linux-ROCm10.2-display",
@@ -3153,12 +3201,11 @@ def run(a, *, hash_cache=None, prompt_cache=None, header_cache=None, dump_dir=No
             require(report.setdefault("expert_placement", placement) == placement,
                     "expert placement differs across the comparison")
         if trace:
-            windows = [] if a.arm in {PLAIN_SPEC} | PLAIN_ONLY_ARMS | ISOLATED_MTP_ARMS else None
+            trace_mode = a.arm in {PLAIN_SPEC} | PLAIN_ONLY_ARMS | ISOLATED_MTP_ARMS
             metrics["decode_bins"] = decode_bins(
                 trace, output, count, a.decode_bin_tokens, metrics["decode_ms"],
-                context_left=a.max_context - len(prompt), windows=windows, plain=plain)
-            if windows is not None:
-                metrics["traced_acceptance_by_depth"] = check_mode_trace(windows, metrics, plain)
+                context_left=a.max_context - len(prompt), mode_metrics=metrics if trace_mode else None,
+                plain=plain)
         # Process wall time includes init and shutdown, unlike engine TTFT.
         require(math.isfinite(elapsed) and elapsed > 0, "invalid process elapsed seconds")
         metrics["process_seconds"] = elapsed

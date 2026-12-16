@@ -362,7 +362,7 @@ def run(a):
     fixed = a.arm in UNTRACED_FIXED_ARMS
     require(not a.require_plan or (not a.dry_run and (a.arm == "binary" or modes or fixed)),
             "--require-plan is for live fully hashed comparisons only")
-    cache, prompt_cache, header_cache = {}, {}, {}
+    cache, prompt_cache, header_cache, identity_cache = {}, {}, {}, {}
     stamps, cases, result = prepare(a, cache, prompt_cache, header_cache)
     if a.require_plan:
         # Never execute commands or accept thresholds from a preview. Rebuild
@@ -424,7 +424,8 @@ def run(a):
         with tempfile.TemporaryDirectory(dir="/dev/shm", prefix="swift-long-") as tmp:
             report, ids = bench.run(case, hash_cache=cache, prompt_cache=prompt_cache, header_cache=header_cache,
                                     dump_dir=Path(tmp), check_run=check_run,
-                                    pinned_inputs=stamps, compact_stdout=(a.long_at_cap or fixed) and long)
+                                    pinned_inputs=stamps, compact_stdout=(a.long_at_cap or fixed) and long,
+                                    prompt_identity_cache=identity_cache)
         unchanged()
         require(report["status"] == "measured; not a promotion gate"
                 and report["vram"] == result["vram"] and report["env"] == result["env"]

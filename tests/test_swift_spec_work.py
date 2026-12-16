@@ -30,6 +30,60 @@ class SwiftSpecWork(unittest.TestCase):
                 self.assertEqual(w["verified_rows"], b["tokens"] + w["rejected_rows"] + w["clipped_rows"])
                 self.assertEqual(sum(x["round_us"] for x in w["by_window"]), b["round_us"])
 
+    def test_mode_trace_streaming_matches_prefix_oracle_and_rejects_bad_receipts(self):
+        def oracle(rows, width):
+            result = []
+            for d in range(1, width):
+                tested = sum(d < t and d <= a + 1 for t, a, _ in rows)
+                kept = sum(d <= a for _, a, _ in rows)
+                result.append(dict(depth=d, prefix_tested=tested, prefix_accepted=kept,
+                                   conditional_acceptance=kept/tested if tested else None))
+            return result
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "trace"
+            for w in (3, 5):
+                rows = [(t, a, int(t > 3 or a % 2))
+                        for t in range(1, w + 1) for a in range(t)]
+                # The final burst is physically present but clipped to one output.
+                count = 2 + sum(a + 1 for _, a, _ in rows[:-1])
+                total_a, total_d = sum(a for _, a, _ in rows), sum(t - 1 for t, _, _ in rows)
+                text = (f"speculation  {len(rows)+1} rounds of {w}, drafts accepted "
+                        f"{total_a} of {total_d} ({total_a/max(1,total_d):.3f})")
+                source = dict(rounds=sum(s for _, _, s in rows),
+                              offered=sum((t - 1)*s for t, _, s in rows),
+                              accepted=sum(a*s for _, a, s in rows))
+                hist = [int(i == 0) + sum(i == a for _, a, _ in rows) for i in range(w)]
+                metrics = dict(accepted_per_round=hist, draft_sources={"suffix": source})
+                path.write_text("".join(f"{t} {a} {s} 1.000" + " 0"*(w-1) + "\n"
+                                        for t, a, s in rows))
+                with self.subTest(width=w):
+                    want = bench.decode_bins(path, text, count, 16, len(rows) + 1)
+                    got = bench.decode_bins(path, text, count, 16, len(rows) + 1, mode_metrics=metrics)
+                    self.assertEqual(got, want)
+                    self.assertEqual(metrics["traced_acceptance_by_depth"], oracle(rows, w))
+                    for bad in (dict(metrics, accepted_per_round=[x+1 for x in hist]),
+                                dict(metrics, draft_sources={"suffix": dict(source, offered=-1)})):
+                        with self.assertRaisesRegex(ValueError, "trace disagrees"):
+                            bench.decode_bins(path, text, count, 16, len(rows) + 1, mode_metrics=bad)
+
+    def test_prompt_identity_reuses_canonical_work_only_for_pinned_inputs(self):
+        with tempfile.TemporaryDirectory() as top:
+            path = Path(top)/"prompt"
+            path.write_text("8,9,8")
+            ids, cache = [8, 9, 8], {}
+            stamp = bench.input_stamp(path)
+            digest, echo = bench.prompt_identity(ids, keep_echo=True)
+            first = bench.cached_prompt_identity(path, stamp, ids, True, cache)
+            self.assertEqual(first, (digest, echo))
+            self.assertIs(bench.cached_prompt_identity(path, stamp, ids, True, cache), first)
+            self.assertEqual(bench.cached_prompt_identity(path, stamp, ids, False, cache), (digest, ()))
+            path.write_text("8,9,7")  # Same byte length is not the same prompt.
+            with self.assertRaisesRegex(ValueError, "input changed"):
+                bench.cached_prompt_identity(path, stamp, [8, 9, 7], True, cache)
+            with self.assertRaisesRegex(ValueError, "input changed"):
+                bench.cached_prompt_identity(path, bench.input_stamp(path), [8, 9, 7], True, cache)
+
     def test_long_report_preserves_count_denominators_for_each_run(self):
         size = long.BIN
         with tempfile.TemporaryDirectory() as d:

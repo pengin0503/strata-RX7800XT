@@ -21,7 +21,7 @@
         const int32_t* ids_h = idsw;
         const float* w_h = (const float*) (idsw + rows);
         auto& cnt = lm_cnt; cnt.assign((size_t) NEr, 0);
-        auto& off = lm_off; off.assign((size_t) NEr + 1, 0);
+        auto& off = lm_off; off.resize((size_t) NEr + 1); off[0] = 0;
         for (int64_t i = 0; i < rows; ++i) {
             const int32_t e = ids_h[(size_t) i];
             if (e < 0 || e >= NEr) { err = "prefill (layer-major): routed id out of range"; return false; }
@@ -34,13 +34,14 @@
         // per super-chunk, then per entry its rows' FP16 inputs (lb.mixed_h, the bits run_impl's gather reads) through
         // two FP16 GEMMs into the group's Dm rows; the group's rows are added per token as on the MMQ path
         const bool fp16_l = !mmq_plan().layer[(size_t) l] && !fz_l;   // (fz_l without an MMQ layer: a build without MMQ, a layer of the plan's `fo` set)
-        for (int32_t e = 0; e < NEr; ++e) off[(size_t) e + 1] = off[(size_t) e] + cnt[(size_t) e];
         // ---- the routed experts in id order (or GPUOS readiness-tier + row-count order when STRATA_MMQ_TIER_SORT=1 /
         // STRATA_MMQ_RESIDENT_SORT_NE=1): resident ones from the cache, the others staged once (run_impl's walk)
         // (started before the tables are built: the stager's threads read while the host builds them)
         auto& uniq = lm_uniq; uniq.clear();
-        for (int32_t e = 0; e < NEr; ++e)
+        for (int32_t e = 0; e < NEr; ++e) {
+            off[(size_t) e + 1] = off[(size_t) e] + cnt[(size_t) e];
             if (cnt[(size_t) e] > 0) uniq.push_back(e);
+        }
         auto resident = [&](int32_t e) { return m.host_res && m.cache && m.host_res[(size_t) l * NEr + e] >= 0; };
         if (!fp16_l && !fz_l && lm_mmq_tier_sort) {
             const int32_t* layer_res = m.host_res && m.cache ? m.host_res + (size_t) l * NEr : nullptr;
@@ -55,7 +56,7 @@
         }
         // the stager was started with every streamed expert of the layer when its attention halves began (the
         // prefetch); an expert the routing skipped is never waited for (a later job's issue covers its buffer)
-        auto& job_of = lm_job_of; job_of.assign(uniq.size(), -1);
+        auto& job_of = lm_job_of; job_of.resize(uniq.size());
         auto& stage_of = lm_stage_of; stage_of.assign(uniq.size(), -1);
         for (size_t u = 0; u < uniq.size(); ++u) job_of[u] = pf_job[(size_t) uniq[u]];
         for (int32_t e = 0; e < NEr; ++e)   // prefetched but not routed: not read, if not started yet
@@ -97,9 +98,17 @@
             }
         }
         auto& ents = lm_ents; ents.clear();
-        for (int32_t e : uniq)
-            for (int32_t r = off[(size_t) e]; r < off[(size_t) e] + cnt[(size_t) e]; r += (int32_t) G)
-                ents.push_back({e, r, (int32_t) std::min<int64_t>(G, off[(size_t) e] + cnt[(size_t) e] - r)});
+        // Build the release index in the same traversal as the row entries.
+        // uniq has only positive counts; every expert contributes >=1 entry.
+        auto& last_ent = lm_last_ent; last_ent.clear();
+        auto& ent_u = lm_ent_u; ent_u.clear();
+        for (int32_t e : uniq) {
+            for (int64_t r = off[(size_t) e], end = r + cnt[(size_t) e]; r < end; r += G) {
+                ents.push_back({e, (int32_t) r, (int32_t) std::min<int64_t>(G, end - r)});
+                ent_u.push_back(last_ent.size());
+            }
+            last_ent.push_back(ents.size() - 1);
+        }
         auto& grps = lm_grps; grps.clear();
         for (size_t j = 0; j < ents.size();) {
             LmGrp gp{};
@@ -118,29 +127,43 @@
         }
         const int64_t E = (int64_t) ents.size();
         if (E > lm_entries_max(rows, G)) { err = "prefill (layer-major): more expert entries than the tables hold"; return false; }
-        int64_t at = rows;
-        int32_t* bounds = th + at;
-        int64_t b_used = 0;
-        at += 2 * lm_entries_max(rows, G);
-        int32_t* u_tok = th + at;
-        at += rows;
-        int32_t* u_off = th + at;
-        at += rows + lm_entries_max(rows, G);
-        int32_t* u_rows = th + at;
-        at += rows;
-        float* u_w = (float*) (th + at);
-        at += rows;
-        if (at > (int64_t) lb.tab_n || at > (int64_t) lb.tab_host_n) { err = "prefill (layer-major): the tables overflow"; return false; }
-        int64_t u_used = 0, uo_used = 0;
+        const bool compact = lm_csr_mode == 1;
+        const int64_t max_entries = lm_entries_max(rows, G);
+        const int64_t full = lm_table_ints(rows, G);
+        if (full > (int64_t) lb.tab_n || full > (int64_t) lb.tab_host_n || grps.size() > ents.size()) {
+            err = "prefill (layer-major): the tables overflow"; return false;
+        }
+        // Compact form: [row_tok][exact bounds][ordered rows][ordered weights]
+        // [group 0 tokens + offsets][group 1 tokens + offsets]... .
+        // Sum(nu) <= rows and groups <= E, so the original arena suffices.
+        const int64_t groups = (int64_t) grps.size();
+        const int64_t b_end = rows + (compact ? E + groups : 2 * max_entries);
+        const int64_t ur_at = compact ? b_end : b_end + 2 * rows + max_entries;
+        const int64_t ut_at = compact ? ur_at + 2 * rows : b_end;
+        const int64_t uo_base = compact ? ut_at : ut_at + rows;
+        int32_t* bounds = th + rows;
+        int32_t* u_rows = th + ur_at;
+        float* u_w = (float*) (u_rows + rows);
+        int32_t* u_tok = th + ut_at;
+        int32_t* u_off = th + uo_base;
+        int64_t b_used = 0, u_used = 0, uo_used = 0;
         // per group, the tokens in order of first appearance and each token's rows in row order (counting, O(rows));
         // `slot` maps a token to its place in the group (-1: not in it), reset through the group's own token list
         auto& slot = lm_slot; slot.assign((size_t) Sn, -1);
-        auto& fillp = lm_fillp; fillp.clear();
+        auto& fillp = lm_fillp;
+        if (!compact) fillp.clear();
         for (LmGrp& gp : grps) {
             gp.b_at = b_used;
             for (size_t j = gp.j0; j < gp.j1; ++j) bounds[b_used++] = ents[j].r0 - gp.r0;
             bounds[b_used++] = gp.nr;
             gp.u_at = u_used;
+            if (compact) {
+                gp.nu = detail::mmq_compact_csr(row_tok + gp.r0, row_w.data() + gp.r0, gp.nr, slot, fillp,
+                                                u_tok + u_used, u_rows + gp.r0, u_w + gp.r0);
+                gp.uo_at = u_used + gp.nu;
+                u_used += 2 * gp.nu + 1;
+                continue;
+            }
             gp.uo_at = uo_used;
             int32_t* ut = u_tok + u_used;
             int32_t* uo = u_off + uo_used;
@@ -163,6 +186,11 @@
             u_used += nu;
             uo_used += nu + 1;
         }
+        const int64_t at = compact ? ut_at + u_used : full;
+        if (at > full || b_used != E + groups) { err = "prefill (layer-major): table layout mismatch"; return false; }
+        if (lm_csr_probe)
+            std::fprintf(stderr, "strata prefill: LM CSR compact mode=%d layer=%lld rows=%lld words=%lld full=%lld\n",
+                         lm_csr_mode, (long long) l, (long long) rows, (long long) at, (long long) full);
         // (u_rows / u_w are indexed by the group's own row range [r0, r0 + nr) of the layer)
         if (cudaMemcpyAsync(lb.tab, th, (size_t) at * 4, cudaMemcpyHostToDevice, cs) != cudaSuccess) {
             err = std::string("prefill (layer-major): table H2D upload failed: ") + cudaGetErrorString(cudaGetLastError());
@@ -170,19 +198,11 @@
         }
         const int32_t* d_row_tok = lb.tab;
         const int32_t* d_bounds = lb.tab + rows;
-        const int32_t* d_u_tok = lb.tab + rows + 2 * lm_entries_max(rows, G);
-        const int32_t* d_u_off = d_u_tok + rows;
-        const int32_t* d_u_rows = d_u_off + rows + lm_entries_max(rows, G);
+        const int32_t* d_u_tok = lb.tab + ut_at;
+        const int32_t* d_u_off = lb.tab + uo_base;
+        const int32_t* d_u_rows = lb.tab + ur_at;
         const float* d_u_w = (const float*) (d_u_rows + rows);
         ms_host_tables += ms_since(th1);
-        // (the entries' last index per expert, for releasing a staged blob's ring slot)
-        auto& last_ent = lm_last_ent; last_ent.clear();
-        auto& ent_u = lm_ent_u; ent_u.resize(ents.size());
-        for (size_t j = 0; j < ents.size(); ++j) {
-            if (j == 0 || ents[j - 1].e != ents[j].e) last_ent.push_back(j);
-            else last_ent.back() = j;
-            ent_u[j] = last_ent.size() - 1;
-        }
         // P4-SMALL / MMQ group gather: a fused layer or grouped-MMQ layer holds its open group's staged slots until
         // the group's launch (`STAGE_GRP` slots).
         const bool lm_group_env = lm_group_gather;

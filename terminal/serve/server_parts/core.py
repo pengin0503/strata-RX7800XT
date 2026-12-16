@@ -3,6 +3,7 @@ so every caller and test still reaches them as `serve.server.<name>`."""
 from __future__ import annotations
 
 import codecs
+import io
 import math
 from collections.abc import Mapping, Sequence
 import os
@@ -63,8 +64,6 @@ class Detokenizer:
 OPENAI_MAX_STOP = 4                                  # OpenAI's limit on `stop`
 _TOKEN_LIMIT_INT_RE = re.compile(r"[+-]?[0-9]+")
 _CLOSEST_NORM_RE = re.compile(r"[_\-.\s]")
-_CALL_START_RE = re.compile(re.escape(CALL_START))
-_FUNC_START_RE = re.compile(re.escape(FUNC_START))
 _FUNC_NAME_RE = re.compile(r"<function=([^<>\n]+?)>")
 _JSON_CALL_NAME_RE = re.compile(r'<tool_call>\s*\{[^{}]*?"name"\s*:\s*"([^"\\\n]+)"', re.S)
 
@@ -151,6 +150,7 @@ class StopMatcher:
     def __init__(self, stops: list[str]):
         self.stops, self.held, self.hit = tuple(dict.fromkeys(stops)), "", None
         self._initials = frozenset(s[0] for s in self.stops if s)
+        self._has_empty = "" in self.stops
         # Anthropic accepts arbitrary lists; bound how much request text we
         # compile/cache as a pattern, with the original search as fallback.
         compile_search = (4 < len(self.stops) <= 64 and all(self.stops)
@@ -162,8 +162,14 @@ class StopMatcher:
         """-> the text that is safe to send now; after a match, self.hit is the stop string and nothing more comes."""
         if self.hit is not None:
             return ""
-        if not self.held and len(text) == 1 and text not in self._initials:
-            return text                             # frequent single-character output, no search or prefix slices
+        if not self.held:
+            # Short deltas without any stop initial can neither match nor
+            # start a held prefix. Keep long chunks in the native searches.
+            if len(text) == 1:
+                if text not in self._initials:
+                    return text
+            elif len(text) <= 32 and not self._has_empty and self._initials.isdisjoint(text):
+                return text
         buf = self.held + text
         if self._search is not None:
             m = self._search.search(buf)
@@ -276,9 +282,22 @@ TOOL_RETRY_MIN_ROOM = 64     # (a): the retry runs only with this many output to
 _MARKUP_OPENER = re.compile(r"<tool_call>|<function=")
 
 
-def _line_start(s: str, i: int) -> bool:
-    head = s[:i].rstrip(" \t")
-    return not head or head.endswith("\n")
+def _line_start(s: str, i: int, prev: str = "") -> bool:
+    # Only the indent and its preceding character matter. Do not copy the
+    # entire reply prefix for each opener in a generated example or file.
+    while i and s[i - 1] in " \t":
+        i -= 1
+    if i:
+        return s[i - 1] == "\n"
+    prior = prev.rstrip(" \t")
+    return not prior or prior.endswith("\n")
+
+
+def _last_opener(s: str, marker: str, end: int) -> int:
+    i = s.rfind(marker, 0, end)
+    while i >= 0 and not _line_start(s, i):
+        i = s.rfind(marker, 0, i)
+    return i
 
 
 def dead_markup_tail(text: str) -> tuple[int, str] | None:
@@ -288,26 +307,31 @@ def dead_markup_tail(text: str) -> tuple[int, str] | None:
     "unreadable": it closed (the parser read it as no call).  Text after a block's closer means the reply went on: None."""
     s = text.rstrip()
     start, reason, end = None, None, len(s)
-    while True:
-        part = s[:end]
-        iw = max((m.start() for m in _CALL_START_RE.finditer(part) if _line_start(part, m.start())), default=-1)
-        ib = max((m.start() for m in _FUNC_START_RE.finditer(part) if _line_start(part, m.start())), default=-1)
-        bare = ib > iw and (iw < 0 or CALL_END in part[iw:ib])
+    # Keep each search cursor until that opener has been consumed. Blocks
+    # may mix wrapped and bare calls; a bare opener inside an unclosed
+    # wrapper still belongs to that wrapper.
+    iw = _last_opener(s, CALL_START, end)
+    ib = _last_opener(s, FUNC_START, end)
+    close = s.find(CALL_END, iw) if iw >= 0 else -1
+    while iw >= 0 or ib >= 0:
+        bare = ib > iw and (iw < 0 or 0 <= close < ib)
         i = ib if bare else iw
-        if i < 0:
-            break
-        body = part[i:]
-        closer = FUNC_END if bare else CALL_END
-        k = body.find(closer)
-        if k >= 0 and body[k + len(closer):].strip():
+        k = s.find(FUNC_END, i, end) if bare else close
+        if k >= 0 and k + (len(FUNC_END) if bare else len(CALL_END)) < end:
             break                                       # the block closed and text follows it: not the reply's end
-        closed = k >= 0
         if reason is None:
-            reason = "unreadable" if closed or body.endswith(FUNC_END) else "cut_off"
-        elif not closed:
+            reason = "unreadable" if k >= 0 or s.endswith(FUNC_END, i, end) else "cut_off"
+        elif k < 0:
             break                                       # an unclosed block before the last one: the run starts after it
-        start, end = i, len(part[:i].rstrip())
-    if start is None or s[:start].count("```") % 2:
+        start = end = i
+        while end and s[end - 1].isspace():
+            end -= 1
+        if iw >= end:
+            iw = _last_opener(s, CALL_START, end)
+            close = s.find(CALL_END, iw, end) if iw >= 0 else -1
+        if ib >= end:
+            ib = _last_opener(s, FUNC_START, end)
+    if start is None or s.count("```", 0, start) % 2:
         return None
     return start, reason
 
@@ -343,6 +367,7 @@ def tool_retry_note(reason: str, names: list[str], declared: list[str], near: st
             "or answer in plain text if no tool is needed.")
 
 
+_CLOSER_OVERLAP = max(len(CALL_END), len(FUNC_END)) - 1
 _MAX_HOLD_CHARS = 512 * 1024  # cap unclosed tool-call markup hold buffer
 
 
@@ -354,9 +379,10 @@ class ToolMarkupHold:
     def __init__(self, armed: bool):
         self.armed = armed
         self.held: list[Event] = []
-        self.text = ""
+        self._nheld = 0
+        self._near = ""
         self.closed = False                             # a closer (`</tool_call>` / `</function>`) is in the held text
-        self.sent: list[str] = []
+        self.sent = io.StringIO()                       # do not retain each individual sent fragment
         self.prev = ""                                  # the last characters sent (a line start at the reply's start)
         self.fences = 0                                 # ``` marks sent so far
         self.calls = False                              # a tool call came out: the reply does not end in dead markup
@@ -365,15 +391,14 @@ class ToolMarkupHold:
 
     def _send(self, ev: Event) -> Event:
         if ev.text:
-            self.sent.append(ev.text)
-            self.prev = (self.prev + ev.text)[-16:]
+            self.sent.write(ev.text)
+            self.prev = ev.text[-16:] if len(ev.text) >= 16 else (self.prev + ev.text)[-16:]
             self.fences += ev.text.count("```")
         return ev
 
     def _opener(self, text: str) -> int:
         for m in _MARKUP_OPENER.finditer(text):
-            seen = self.prev + text[:m.start()]
-            if _line_start(seen, len(seen)) and (self.fences + text[:m.start()].count("```")) % 2 == 0:
+            if _line_start(text, m.start(), self.prev) and (self.fences + text.count("```", 0, m.start())) % 2 == 0:
                 return m.start()
         return -1
 
@@ -384,39 +409,51 @@ class ToolMarkupHold:
                 if ev.kind in ("tool_start", "tool_call"):
                     self.calls = True
                     (self.started if ev.kind == "tool_start" else self.finished).add(ev.call.id)
-                out += self.release()
+                if self.held:
+                    out += self.release()
                 out.append(ev)
                 continue
             text = ev.text or ""
             if not self.held:
-                p = self._opener(text) if self.armed and text else -1
+                p = self._opener(text) if self.armed and "<" in text else -1
                 if p < 0:
                     out.append(self._send(ev))
                     continue
                 if p:
                     out.append(self._send(Event("content", text[:p])))
-                ev, text = Event("content", text[p:]), text[p:]
+                text = text[p:]
+                ev = Event("content", text)
             self.held.append(ev)
-            self.text += text
-            if not self.closed:                         # (until a closer arrives the block is open: held, no scan)
-                near = self.text[-(len(text) + len(CALL_END)):]
+            # Events already own the text. A bounded overlap suffices until
+            # a closer actually needs the complete body for disambiguation.
+            self._nheld += len(text)
+            if not self.closed:
+                near = self._near + text
                 self.closed = CALL_END in near or FUNC_END in near
-            if len(self.text) > _MAX_HOLD_CHARS:
+                self._near = near[-_CLOSER_OVERLAP:]
+            if self._nheld > _MAX_HOLD_CHARS:
                 out += self.release()
             elif self.closed and text.strip() and dead_markup_tail(self.text) is None:
                 out += self.release()                   # text after the block: the reply goes on
         return out
 
+    @property
+    def text(self) -> str:
+        return "".join(ev.text or "" for ev in self.held)
+
+    def _take_held(self) -> list:
+        events, self.held = self.held, []
+        self._nheld, self._near, self.closed = 0, "", False
+        return events
+
     def release(self) -> list:
-        evs, self.held, self.text, self.closed = self.held, [], "", False
-        return [self._send(ev) for ev in evs]
+        return [self._send(ev) for ev in self._take_held()]
 
     def drop(self) -> str:
-        text, self.held, self.text, self.closed = self.text, [], "", False
-        return text
+        return "".join(ev.text or "" for ev in self._take_held())
 
     def reply_text(self) -> str:
-        return "".join(self.sent)
+        return self.sent.getvalue()
 
 
 def prompt_tokens_seen(prompt_tokens: int, last: dict) -> int:

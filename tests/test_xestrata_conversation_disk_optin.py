@@ -282,6 +282,48 @@ void test_async_eviction_and_readback_integrity() {
     fs::remove_all(dir);
 }
 
+void test_seal_large_header_and_reopen() {
+    const fs::path dir = temp_dir("large_header");
+    // Exceed the buffered-write threshold and put the checksum trailer
+    // beyond an integral page boundary, with nonempty state following it.
+    constexpr size_t n = 262151;
+    std::vector<int32_t> ids(n);
+    for (size_t i = 0; i < n; ++i) ids[i] = static_cast<int32_t>((i * 17) % 248320);
+    auto img = make_image(ids, n - 103);
+    img.live.imgs = {{17, 0xffbbee0011223300ull}, {n - 3, 0xeeccbbaa88556600ull}};
+    ConversationDiskOptions opt;
+    opt.opt_in_enabled = true;
+    opt.dir = dir;
+    opt.fingerprint = "large-header-seal";
+    opt.budget = 64u << 20;
+    std::string err;
+    {
+        ConversationDisk disk;
+        size_t written = 0;
+        check(disk.open(opt, err), "large_header: open");
+        check(disk.save(img, written, err) && written > n * sizeof(int32_t), "large_header: save");
+        check(disk.folder_bytes() == written, "large_header: accounting excludes internal seal write");
+    }
+    {
+        ConversationDisk disk;
+        check(disk.open(opt, err), "large_header: reopen");
+        check(disk.size() == 1, "large_header: validated persistent header");
+        auto prompt = ids;
+        prompt.push_back(20);
+        const auto match = disk.best(prompt, img.live.imgs, true);
+        check(match.tokens == static_cast<int64_t>(n) && match.live, "large_header: live prefix");
+        SavedConversation out;
+        check(disk.load(match, out, err), "large_header: validated checksummed body");
+        check(out.live.ids == ids && out.live.imgs == img.live.imgs && out.live.gdn == img.live.gdn,
+              "large_header: metadata and GDN exact");
+        check(out.checkpoints.size() == 1 && out.checkpoints[0].ids == img.checkpoints[0].ids &&
+              out.checkpoints[0].imgs.size() == 1 && out.checkpoints[0].imgs[0] == img.live.imgs[0],
+              "large_header: checkpoint tokens and earlier image");
+        check(out.kv.size() == 1 && out.kv[0].k.size() == img.kv[0].k.size(), "large_header: K/V intact");
+    }
+    fs::remove_all(dir);
+}
+
 void test_zero_io_reclaim_and_supersede_drop() {
     const fs::path dir = temp_dir("pending_reclaim");
     std::mutex gate_mu;
@@ -509,6 +551,7 @@ int main() {
         test_default_off_zero_ssd_invariant();
         test_queue_arithmetic();
         test_async_eviction_and_readback_integrity();
+        test_seal_large_header_and_reopen();
         test_zero_io_reclaim_and_supersede_drop();
         test_backpressure_limits_and_sync_fallback();
         test_error_handling_and_graceful_shutdown();

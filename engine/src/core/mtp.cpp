@@ -323,9 +323,7 @@ MtpDrafter::~MtpDrafter() {
 #endif
     for (auto& e : round_exec_c_) if (e) cudaGraphExecDestroy(e);
     for (auto& e : step_exec_c_) if (e) cudaGraphExecDestroy(e);
-    for (auto& kv : bm_graphs_) if (kv.second) cudaGraphExecDestroy(kv.second);
-    bm_graphs_.clear();
-    bm_used_.clear();
+    bm_graphs_.clear([](cudaGraphExec_t exec) { if (exec) cudaGraphExecDestroy(exec); });
     if (bm_arena_) cudaFree(bm_arena_);
     if (cparams_) cudaFree(cparams_);
     if (cring_) cudaFree(cring_);

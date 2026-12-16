@@ -36,6 +36,8 @@ import tempfile
 import threading
 import time
 
+from serve.server_parts.engines_mix import matching_tokens
+
 MIN_TOKENS = 2048                    # the decode engine's own tail below this is read in place
 KNOWN_KEYS = {"prefill_gpu", "decode_gpu", "min_prompt_tokens", "dir", "shared_arena", "prefill_args", "decode_args"}
 FORBIDDEN_ARGS = {                   # engine arguments that cannot be used in a split-serve engine, and why
@@ -200,6 +202,8 @@ def session_dir(spec: dict) -> str:
 
 
 def common_prefix(a, b) -> int:
+    if type(a) in (list, tuple) and type(b) in (list, tuple):
+        return matching_tokens(a, b, len(a))
     for i, (x, y) in enumerate(zip(a, b)):
         if x != y:
             return i
@@ -397,7 +401,9 @@ class SplitEngine:
         n = len(ids)
         if n < 2:
             return False, 0
-        need = (n - 1) - min(common_prefix(self.held, ids), n - 1)
+        # Only the first n-1 tokens can be handed over. Use the same bounded
+        # native equality walks as slot selection, not a Python loop per ID.
+        need = (n - 1) - matching_tokens(self.held, ids, n - 1)
         return need >= max(1, self.min_tokens) and self.prefill.alive(), need
 
     def _wait(self, fn):

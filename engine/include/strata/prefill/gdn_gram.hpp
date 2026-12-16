@@ -12,6 +12,7 @@ struct GdnScanRoute {
     GdnOnceRoute bundle = GdnOnceRoute::other;
     GdnOnceRoute direct_out = GdnOnceRoute::other;
     GdnOnceRoute causal_p = GdnOnceRoute::other;
+    GdnOnceRoute compact = GdnOnceRoute::other;
 };
 
 // Called only from the H16/FP16 specialization. An explicit 0 requests a
@@ -29,6 +30,15 @@ inline GdnOnceRoute gdn_gram_gate_route(const char* flag, bool gfx1101_wave32, b
     if (gram != GdnOnceRoute::once || decay != GdnOnceRoute::once ||
         factors != GdnOnceRoute::once) return GdnOnceRoute::other;
     return gdn_once_route(flag, gfx1101_wave32, swizzle, split, rows, hk, hv);
+}
+
+// Narrow LDS V storage and direct output on top of the packed factor
+// and shared-RMS path. Never change existing single-switch comparisons.
+inline GdnOnceRoute gdn_compact_scan_route(const char* flag, bool gfx1101_wave32, bool swizzle, bool split,
+                                           int64_t rows, int hk, int hv, GdnOnceRoute gram, GdnOnceRoute decay,
+                                           GdnOnceRoute factors, GdnOnceRoute rms) {
+    if (rms != GdnOnceRoute::once) return GdnOnceRoute::other;
+    return gdn_gram_gate_route(flag, gfx1101_wave32, swizzle, split, rows, hk, hv, gram, decay, factors);
 }
 
 // Supplying this job asks the fused path to produce gate and beta before

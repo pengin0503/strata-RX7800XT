@@ -40,8 +40,15 @@ static int check_q6_wide() {
         for (size_t i = 0; i < sizeof(w); ++i) w[i] = uint8_t(seed + i * 37);
         for (int sb = 0; sb < 8; ++sb) for (int pad = 0; pad < 8; pad += 2) {
             const auto* b = w + pad + 210 * sb;
-            uint64_t tile[26];
-            for (int i = 0; i < 26; ++i) std::memcpy(tile + i, b + i * 8, 8);
+            uint64_t tile[27];
+            for (int i = 0; i < 27; ++i) {
+                const int off = q::owner_offset(i);
+                CHECK(!(off & 1) && off >= 0 && off + 8 <= 210);
+                std::memcpy(tile + i, b + off, 8);
+            }
+            uint16_t d;
+            std::memcpy(&d, b + 208, 2);
+            CHECK((tile[26] >> 48) == d);
             for (int l = 0; l < 32; ++l) {
                 const int h = l / 16, g = l / 4 % 4, off = l % 4 * 8;
                 const int sc = h * 8 + 2 * g + off / 16;
@@ -54,7 +61,15 @@ static int check_q6_wide() {
     return 0;
 }
 
-static int check_partial_head() {
+static int check_partial_head(int mode) {
+    const auto plan = q::layout(mode == 2 ? "2" : mode == 1 ? "1" : nullptr);
+    CHECK(plan.mode == mode);
+    CHECK(plan.rows_per_wave == (mode == 2 ? 160 : 32));
+    CHECK(plan.parts_per_stripe * plan.rows_per_wave * g::stripes == q::vocab);
+    CHECK(plan.parts_per_stripe * sizeof(q::Pick) * g::stripes == (mode == 2 ? 12416u : 62080u));
+    CHECK(plan.parts_per_stripe * g::stripes % 8 == 0);
+    CHECK(!q::layout("").mode && !q::layout("0").mode && !q::layout("1x").mode &&
+          !q::layout("2x").mode && !q::layout("-1").mode && !q::layout("3").mode);
     constexpr int n = q::vocab;
     constexpr float neg = -std::numeric_limits<float>::infinity();
     CHECK(q::shape_ok(2048, 248320, 1));
@@ -77,7 +92,7 @@ static int check_partial_head() {
         if (replay == 5) {
             // Equal maxima in lanes 31,0: lane order is not token order.
             std::fill(row.begin(), row.end(), neg);
-            row[r * (n / 16) + 31 * 32 + 31] = row[r * (n / 16) + 32 * 32] = -100;
+            row[r * (n / 16) + 32 * plan.rows_per_wave - 1] = row[r * (n / 16) + 32 * plan.rows_per_wave] = -100;
         }
         const auto ref = head_fixture::reference(row.data(), n);
         head_fixture::Result got;
@@ -86,10 +101,11 @@ static int check_partial_head() {
             q::Pick lanes[32];
             for (int l = 0; l < 32; ++l) {
                 lanes[l] = {neg, n};
-                for (int block = l; block < q::parts; block += 32) {
+                for (int block = l; block < plan.parts_per_stripe; block += 32) {
                     q::Pick local{neg, n};
-                    const int base = q::first(stripe, block);
-                    for (int i = base; i < base + q::rows; ++i) {
+                    const int base = plan.start(stripe, block);
+                    CHECK(base == stripe * (n / 16) + block * plan.rows_per_wave);
+                    for (int i = base; i < base + plan.rows_per_wave; ++i) {
                         uint32_t bits;
                         std::memcpy(&bits, &row[i], sizeof(bits));
                         local.append(row[i], bits, i);
@@ -181,7 +197,7 @@ static int check_screened_head() {
 int main() {
     CHECK(check_screened_head() == 0);
     CHECK(check_q6_wide() == 0);
-    CHECK(check_partial_head() == 0);
+    for (int mode : {0, 1, 2}) CHECK(check_partial_head(mode) == 0);
     for (int n : {-1, 0, 4095, 524289, std::numeric_limits<int>::max()}) CHECK(!g::plan(n).blocks());
     size_t ranges = 0;
     for (int n = 4096; n <= 524288; ++n) {

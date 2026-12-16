@@ -20,6 +20,27 @@ STRATA_Q6_REDUCE_HD constexpr int first(int stripe, int block) {
     return (stripe * parts + block) * rows;
 }
 
+// Only the number of consecutive complete rows assigned to one wave
+// changes. A job never crosses a guard stripe: 15520 = 485*32 = 97*160.
+struct Layout {
+    int mode, rows_per_wave, parts_per_stripe;
+    STRATA_Q6_REDUCE_HD constexpr int start(int stripe, int part) const {
+        return (stripe * parts_per_stripe + part) * rows_per_wave;
+    }
+};
+constexpr Layout layout(const char* flag) {
+    if (flag && *flag && !flag[1]) {
+        if (*flag == '2') return {2, 5 * rows, parts / 5};
+        if (*flag == '1') return {1, rows, parts};
+    }
+    return {0, rows, parts};
+}
+static_assert(parts % 5 == 0);
+
+// A 27th halfword-aligned owner backs up six bytes to include the FP16
+// superblock scale without touching the next block, even for the last row.
+STRATA_Q6_REDUCE_HD constexpr int owner_offset(int lane) { return lane == 26 ? 202 : lane * 8; }
+
 // Lanes 0..15 own the sixteen 8-byte ql fragments; 16..23 own qh.
 STRATA_Q6_REDUCE_HD constexpr int low_lane(int lane) { return (lane >> 4) * 8 + (lane & 7); }
 STRATA_Q6_REDUCE_HD constexpr int high_lane(int lane) { return 16 + (lane >> 4) * 4 + (lane & 3); }

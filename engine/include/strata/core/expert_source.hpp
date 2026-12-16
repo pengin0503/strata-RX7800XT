@@ -342,7 +342,7 @@ public:
     /// prediction in progress), so the swap space can be destroyed first.
     void set_foresight(ForesightSwap* fs);
     /// Layer `layer`'s MoE input for `n_tok` tokens (host floats): predict and warm layer + 1.  Never waits: a
-    /// prediction still running for an earlier layer makes this one skip.
+    /// submission supersedes any older pending request without modifying active work.
     void submit(int64_t layer, const float* x, int64_t n_tok, const int32_t* host_res);
     /// STRATA_IO_PREFETCH_DEPTH: how many layers ahead of `layer` are predicted and warmed (default 1, the next layer).
     /// A deeper one predicts layer + j from layer's input, which is less exact the further it looks.

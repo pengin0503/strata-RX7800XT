@@ -399,9 +399,9 @@ struct PleTable::Impl {
                 }
                 physical[i] = anchor[map[i]];
             }
-            // Never submit an empty ticket. A later append re-establishes
-            // identity for any non-compacted gap.
-            if (!count || count == n) return n;
+            // A fully reused suffix is dependency-only: the original
+            // tickets still own the bytes. Keep its map for later appends.
+            if (count == n) return n;
             slots = (first + n) / PLE_N_HEADS;
             pending_saved += n - count;
             return count;
@@ -411,9 +411,9 @@ struct PleTable::Impl {
     bool resident_decode = false, pending_borrowed = false;
     uint64_t resident_rows = 0;
 
-    // An id=0 never comes from PleReader::issue. It denotes an immutable
-    // encoded-RAM borrow in this store only; real tickets keep their
-    // original retirement and error path. R21 uses its own raw layout.
+    // An id=0 never comes from PleReader::issue. It means no new I/O:
+    // an immutable encoded-RAM borrow, or (R21 only) a slot backed by
+    // earlier tickets. A window never borrows resident pointers.
     bool borrow(const uint32_t* ids, size_t n) {
         return resident_decode && !window && !check_on() && reader.prefetch_resident(ids, n);
     }
@@ -439,6 +439,7 @@ struct PleTable::Impl {
             if (!first) window->slots = window->pending_saved = 0;
             if (first + n > PLE_N_HEADS && !check_on()) {
                 const size_t count = window->append(prefetches.key(0), first, n, rb);
+                if (!count) return {}; // dependency errors propagate through the collected prefix
                 if (count < n) return reader.issue(window->unique + first, count, dst);
             }
         }
@@ -466,7 +467,7 @@ struct PleTable::Impl {
             if (ok && (prefix_ok || !window || i >= window->slots) && wanted &&
                 !std::memcmp(prefetches.key(i), wanted, sizeof rows)) {
                 // A subsequent prefetch may reuse this slot before collect().
-                pending_borrowed = !prefetches.ticket(i).id;
+                pending_borrowed = !window && !prefetches.ticket(i).id;
                 if (pending_borrowed) {
                     // No raw slot payload. Collect will use the already
                     // snapshotted IDs while the same table remains open.
@@ -1125,7 +1126,8 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
                                                     "gather_batch (miss)", do_check);
                             continue;
                         }
-                        if (impl_->resident_decode && matched[t] < prefetched && !impl_->prefetches.ticket(matched[t]).id) {
+                        if (!impl_->window && impl_->resident_decode && matched[t] < prefetched &&
+                            !impl_->prefetches.ticket(matched[t]).id) {
                             impl_->decode_borrowed(impl_->prefetches.key(matched[t]), PLE_N_HEADS,
                                                     out + t * PLE_N_HEADS * PLE_HEAD_DIM,
                                                     "gather_batch (prefetched)", do_check);
@@ -1214,12 +1216,21 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
             impl_->resident_rows += n;
             return true;
         }
+        // With no usable prefetch, an R21 verify window previously read
+        // every row again. The old slots are fully drained at this point.
+        // Rebase at zero; issue in first-use order and decode in caller order.
+        size_t demand = n;
+        if (impl_->window && !do_check && n_tokens > 1 && n_tokens <= Impl::kMaxPrefetch) {
+            auto& window = *impl_->window;
+            window.slots = window.pending_saved = 0;
+            demand = window.append(rows, 0, n, impl_->rb);
+        }
         std::unique_ptr<uint8_t[]> prompt_raw;
         uint8_t* raw;
         if (direct_q8) {
             raw = reinterpret_cast<uint8_t*>(out);
         } else if (n_tokens <= Impl::kMaxPrefetch) {
-            raw = impl_->decode_buffer(n);
+            raw = impl_->decode_buffer(demand);
         } else {
             // A successful collect overwrites every byte, including zero
             // rows for absent IDs. Never decode this scratch on failure.
@@ -1229,10 +1240,11 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
         const bool with_hint = direct_q8 && next_rows && next_tokens <= ((1u << 20) / PLE_N_HEADS);
         std::vector<uint32_t> ids;
         const size_t groups = direct_q8 && q8_groups ? plan_q8_groups(rows, n_tokens, raw, ids) : 0;
-        const size_t requested = groups ? ids.size() : n;
+        const size_t requested = groups ? ids.size() : demand;
         if (groups) raw += ple_q8_groups::map_bytes(n_tokens);
         else if (ids.capacity()) std::vector<uint32_t>().swap(ids);
-        const auto ticket = impl_->reader.issue(groups ? ids.data() : rows, requested, raw,
+        const uint32_t* request_ids = demand < n ? impl_->window->unique : rows;
+        const auto ticket = impl_->reader.issue(groups ? ids.data() : request_ids, requested, raw,
                                                 with_hint ? next_rows : nullptr,
                                                 with_hint ? next_tokens * PLE_N_HEADS : 0, direct_q8 && accept_hint);
         if (!impl_->reader.collect(ticket, err)) return false;
@@ -1242,7 +1254,14 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
             *packed_q8 = true;
             return true;
         }
-        decode_raw_rows(0, n, raw);
+        if (demand < n) {
+            const auto& map = impl_->window->physical;
+            for (size_t i = 0; i < n; ++i)
+                impl_->decode(raw + map[i] * impl_->rb, out + i * PLE_HEAD_DIM);
+            impl_->window->saved += n - demand;
+        } else {
+            decode_raw_rows(0, n, raw);
+        }
         impl_->bytes_read += (uint64_t) n * impl_->rb;
         return true;
     }

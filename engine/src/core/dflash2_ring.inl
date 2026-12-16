@@ -4,51 +4,8 @@
 // prefix, a parked conversation brought back) leaves the part of the first draft's window [n - 2047, resume) either overwritten by the later positions
 // (the slots are position % 2064) or never written for this lineage.  The drafts are then poor until the window refills, and the engine said nothing for the
 // first kind.  The K/V rows are a function of the quantized hidden rows (codes and block scales after hidden_norm) alone, so those rows are logged as the
-// updates make them (2.9 KB a position; the K/V is 40 KB and the taps 51 KB), per lineage, and a rebuild runs record_kv over them: the same kernels on the
+// updates make them (2.3 KB per Swift position, 2.9 KB for Flash-Next; the K/V is 40 KB and the taps 51 KB), per lineage, and a rebuild runs record_kv over them: the same kernels on the
 // same bytes, so the rebuilt K/V rows are bitwise those of the original update.
-
-bool Dflash2Drafter::Lineage::logged(int64_t pos) const {
-    if (pos < 0) return false;
-    const size_t c = (size_t) (pos / kLogChunk);
-    const size_t r = (size_t) (pos % kLogChunk);
-    return c < chunks.size() && chunks[c] && r < chunks[c]->ok.size() && chunks[c]->ok[r] != 0;
-}
-
-uint64_t Dflash2Drafter::Lineage::bytes() const {
-    uint64_t b = (uint64_t) hist.capacity() * 4;
-    for (const auto& c : chunks)
-        if (c) b += c->q.size() + c->d.size() * 4 + c->ok.size();
-    return b;
-}
-
-Dflash2Drafter::LogChunk& Dflash2Drafter::Lineage::writable(size_t chunk) {
-    if (chunks.size() <= chunk) chunks.resize(chunk + 1);
-    if (!chunks[chunk]) {
-        auto c = std::make_shared<LogChunk>();
-        c->q.assign((size_t) kLogChunk * 2560, 0);
-        c->d.assign((size_t) kLogChunk * 80, 0.0f);
-        c->ok.assign((size_t) kLogChunk, 0);
-        chunks[chunk] = std::move(c);
-    } else if (chunks[chunk].use_count() > 1) {
-        chunks[chunk] = std::make_shared<LogChunk>(*chunks[chunk]);   // copy on write: a stashed copy keeps the old rows
-    }
-    return *chunks[chunk];
-}
-
-void Dflash2Drafter::Lineage::truncate(int64_t keep) {
-    keep = std::max<int64_t>(0, keep);
-    const size_t c0 = (size_t) (keep / kLogChunk);
-    for (size_t c = c0 + 1; c < chunks.size(); ++c) chunks[c].reset();
-    if (chunks.size() > c0 + 1) chunks.resize(c0 + 1);
-    if (c0 < chunks.size() && chunks[c0]) {
-        if (keep % kLogChunk == 0) {
-            chunks[c0].reset();
-        } else {
-            LogChunk& ch = writable(c0);
-            for (int i = (int) (keep % kLogChunk); i < kLogChunk; ++i) ch.ok[(size_t) i] = 0;
-        }
-    }
-}
 
 uint64_t Dflash2Drafter::ring_log_bytes() const { return cur_.bytes(); }
 uint64_t Dflash2Drafter::ring_stash_bytes() const {
@@ -103,9 +60,10 @@ void Dflash2Drafter::stash_push(Lineage&& l) {
     if (!log_on_ || stash_budget_ == 0 || l.hist.size() < 128 || l.chunks.empty()) return;
     stash_.push_back(std::move(l));
     ++ring_stats.stash_stores;
-    uint64_t total = ring_stash_bytes();
+    uint64_t total = 0;
+    for (const auto& parked : stash_) total += parked.charge();
     while (!stash_.empty() && total > stash_budget_) {
-        total -= std::min(total, stash_.front().bytes());
+        total -= std::min(total, stash_.front().charge());
         stash_.pop_front();
         ++ring_stats.stash_evictions;
     }
@@ -126,16 +84,8 @@ void Dflash2Drafter::log_flush() {
         return;
     }
     const int clamped = std::min(pend_n_, kRows);
-    const size_t n_b = (size_t) N_, nb32 = (size_t) (N_ / 32);
-    for (int i = 0; i < clamped; ++i) {
-        const int64_t pos = pend_pos0_ + i;
-        LogChunk& ch = cur_.writable((size_t) (pos / kLogChunk));
-        const size_t r = (size_t) (pos % kLogChunk);
-        if ((r + 1) * n_b > ch.q.size() || (r + 1) * nb32 > ch.d.size() || r >= ch.ok.size()) break;
-        std::memcpy(&ch.q[r * n_b], h_logq_ + (size_t) i * n_b, n_b);
-        std::memcpy(&ch.d[r * nb32], h_logd_ + (size_t) i * nb32, nb32 * sizeof(float));
-        ch.ok[r] = 1;
-    }
+    // Failure is unreachable for a validated, same-geometry drafter.
+    if (!cur_.store(pend_pos0_, clamped, N_, h_logq_, h_logd_)) invalidate_ring();
     pend_pos0_ = -1;
     pend_n_ = 0;
 }
@@ -188,14 +138,11 @@ bool Dflash2Drafter::rebuild(int64_t lo, int64_t hi, int64_t* rebuilt, int64_t* 
     }
     auto* cb = ctx_batch_;
     if (!cb->ensure_rb_host(std::max(cap, rows), n_b, nb32, err)) return false;
-    for (size_t i = 0; i < rows; ++i) {
-        const int64_t p = pos[i];
-        const LogChunk& ch = *cur_.chunks[(size_t) (p / kLogChunk)];
-        const size_t r = (size_t) (p % kLogChunk);
-        std::memcpy(cb->rb_hq + i * n_b, &ch.q[r * n_b], n_b);
-        std::memcpy(cb->rb_hd + i * nb32, &ch.d[r * nb32], nb32 * sizeof(float));
-        cb->rb_hpos[i] = (int32_t) p;
+    if (!cur_.gather(pos, n_b, cb->rb_hq, cb->rb_hd)) {
+        err = "dflash2: inconsistent ring log layout";
+        return false;
     }
+    std::memcpy(cb->rb_hpos, pos.data(), rows * sizeof(int32_t));
     h_meta_[18] = epoch_;
     std::atomic_thread_fence(std::memory_order_seq_cst);
     kernels::copy_i32_from_mapped(d_meta_, m_meta_, 32, cs_);
@@ -235,25 +182,21 @@ bool Dflash2Drafter::begin_request(const int32_t* ids, int64_t n, int64_t resume
     std::string err;
     (void) context_wait(err);
     const Clock::time_point t0 = Clock::now();
-    auto lcp_of = [&](const std::vector<int32_t>& h) {
-        int64_t l = 0;
-        const int64_t lim = std::min<int64_t>((int64_t) h.size(), resume);
-        while (l < lim && h[(size_t) l] == ids[l]) ++l;
-        return l;
-    };
-    if (!log_on_) {   // the pre-log rule: a history that does not cover the resumed prefix starts the ring over
-        const int64_t lcp = lcp_of(cur_.hist);
-        const bool stale = ring_hi_ > lcp && lcp < resume;
+    if (!log_on_) {
+        // Old condition: lcp < ring_hi_ && lcp < resume. The exact
+        // mismatch position does not matter, only this common prefix.
+        const bool stale = !cur_.covers(ids, std::min(ring_hi_, resume));
         if (stale) { ++epoch_; ring_hi_ = 0; }
         if (cold) *cold = stale;
-        cur_.hist.assign(ids, ids + resume);
+        if (!resume) cur_.hist.clear();
+        else cur_.hist.assign(ids, ids + resume);
         return true;
     }
-    bool covered = lcp_of(cur_.hist) >= resume;
+    bool covered = cur_.covers(ids, resume);
     bool swapped = false;
     if (!covered) {   // a parked lineage may be the one this request resumes
         for (size_t i = stash_.size(); i-- > 0;) {
-            if (lcp_of(stash_[i].hist) < resume) continue;
+            if (!stash_[i].covers(ids, resume)) continue;
             Lineage got = std::move(stash_[i]);
             stash_.erase(stash_.begin() + (std::ptrdiff_t) i);
             stash_push(std::move(cur_));
@@ -269,7 +212,7 @@ bool Dflash2Drafter::begin_request(const int32_t* ids, int64_t n, int64_t resume
         cur_ = Lineage{};
         invalidate_ring();
         ++ring_stats.cold_starts;
-    } else if ((int64_t) cur_.hist.size() >= resume + 128) {
+    } else if (stash_budget_ && !cur_.chunks.empty() && (int64_t) cur_.hist.size() >= resume + 128) {
         // the rows past `resume` are about to be rewritten (a rewound or branching request): keep the old branch as it is, sharing the log's chunks
         Lineage copy;
         copy.hist = cur_.hist;

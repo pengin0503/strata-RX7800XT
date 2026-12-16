@@ -12,6 +12,7 @@ which changed the prompt's start (and so missed the prompt cache) each time a to
 import json
 import sys
 import unittest
+from unittest.mock import patch
 import urllib.request
 from pathlib import Path
 
@@ -52,6 +53,18 @@ class Conversion(unittest.TestCase):
         self.assertEqual(result["role"], "tool")
         self.assertEqual(json.loads(result["content"].removeprefix("<tools>\n").removesuffix("\n</tools>")),
                          {"name": MCP, "description": "Search the index.", "parameters": LOADED["input_schema"]})
+
+    def test_references_reuse_serialization_only_within_the_request(self):
+        req = {"tools": [SEARCH, LOADED], "messages": REFERENCE * 8}
+        with patch("serve.frontend.json.dumps", wraps=json.dumps) as dumps:
+            first = [m["content"] for m in anthropic_to_messages(req)[0] if m["role"] == "tool"]
+            self.assertEqual(first, [first[0]] * 8)
+            self.assertEqual(dumps.call_count, 1)
+            req["tools"][1] = {**LOADED, "description": "new schema"}
+            self.assertIn("new schema", anthropic_to_messages(req)[0][-1]["content"])
+            self.assertEqual(dumps.call_count, 2)
+        self.assertIn("Search the index.", first[0])
+        self.assertEqual(REFERENCE[-1]["content"][0]["content"][0]["type"], "tool_reference")
 
     def test_a_reference_to_a_listed_tool_adds_nothing(self):
         req = {"tools": [SEARCH, {**LOADED, "defer_loading": False}], "messages": REFERENCE}

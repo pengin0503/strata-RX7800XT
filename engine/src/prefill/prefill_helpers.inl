@@ -427,6 +427,7 @@ bool run_gdn_mixer(ImplT& m, const core::ModelGeometry& g, const core::LayerView
             receipt("Gram", gram);
             receipt("Gram gate", scan.gram_gate);
             receipt("factors", scan.factors);
+            receipt("compact scan", scan.compact);
             receipt("decay", decay);
             receipt("RMS", rms);
             receipt("conv norm", conv_norm);

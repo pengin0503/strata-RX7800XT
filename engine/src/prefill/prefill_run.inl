@@ -418,6 +418,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
 #if defined(STRATA_USE_HIP) && defined(__linux__)
     const char* run_moe_combine_reuse = std::getenv("STRATA_PF_MOE_COMBINE_REUSE");
     const int run_moe_direct_ids = moe_metadata_mode(std::getenv("STRATA_PF_MOE_DIRECT_IDS"));
+    const int run_moe_inverse = moe_metadata_mode(std::getenv("STRATA_PF_MOE_SLOT_INVERSE"));
     const char* const run_moe_copy_pair = std::getenv("STRATA_PF_MOE_GROUP_COPY_PAIR");
 #endif
     std::vector<int64_t> kv_chunk_shape;

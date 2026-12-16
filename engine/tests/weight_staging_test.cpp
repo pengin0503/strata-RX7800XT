@@ -213,12 +213,55 @@ int main() {
     std::ofstream(dir / "embd.bin", std::ios::binary).write("\x05\x06\x07\x08", 4);
     CHECK(load("first 0 0 0 2 0 2 1 1 0 0 0 0 0 0 0 0 0 0\n"
                "next 1 0 2 2 2 2 1 1 0 0 0 0 0 0 0 0 0 0\n", {1,2,99,99}, 4));
-    CHECK(arena == Bytes({1,2,7,8}) && copies == 2);
+    CHECK(arena == Bytes({1,2,7,8}) && copies == 1 && queue.empty());
 #if !defined(_WIN32)
     CHECK((hints == Hints{{0, 2}, {2, 2}}));
 #endif
+    // Alternate two files across multiple slots. Never infer continuity across
+    // a source boundary, but batch adjacent destination bytes into one DMA.
+    {
+        std::string alternating;
+        Bytes each(512), other(512), combined;
+        for (size_t i = 0; i < each.size(); ++i) {
+            each[i] = static_cast<unsigned char>(i * 11);
+            other[i] = static_cast<unsigned char>(i * 13 + 1);
+        }
+        std::ofstream(dir / "embd.bin", std::ios::binary).write(reinterpret_cast<const char*>(other.data()), other.size());
+        for (int j = 0; j < 32; ++j) {
+            const Bytes& source = j % 2 ? other : each;
+            const int off = j / 2 * 32;
+            alternating += "part" + std::to_string(j) + " " + std::to_string(j % 2) + " 0 " +
+                std::to_string(off) + " 32 " + std::to_string(j * 32) + " 32 1 1 0 0 0 0 0 0 0 0 0 0\n";
+            combined.insert(combined.end(), source.begin() + off, source.begin() + off + 32);
+        }
+        CHECK(load(alternating, each, combined.size()));
+        CHECK(arena == combined && copies == 4 && pinned == 512 && queue.empty());
+#if !defined(_WIN32)
+        CHECK((hints == Hints{{0, 512}, {0, 512}}));
+#endif
+        fs::resize_file(dir / "embd.bin", other.size() - 1);
+        CHECK(!load(alternating, each, combined.size()));
+        CHECK(copies == 3 && queue.empty() && table.all().empty());
+    }
     CHECK(fs::remove(dir / "embd.bin"));
 
+    // A positional grouped Copy does not move the stdio cursor. Subsequent
+    // promoted rows must seek or resume on the correct stream. Exercise all
+    // high words (including NaNs, subnormals and signed zeros) and a tail.
+    {
+        constexpr size_t n = 65539;
+        Bytes input(65536 + 4 * n, 0x74), reference(65536 + 2 * n, 0x74);
+        for (size_t i = 0; i < n; ++i) {
+            const uint32_t bits = uint32_t(i) << 16 | ((i * 97) & 0xffffu);
+            const uint16_t expected = uint16_t(bits >> 16);
+            std::memcpy(&input[65536 + 4 * i], &bits, 4);
+            std::memcpy(&reference[65536 + 2 * i], &expected, 2);
+        }
+        CHECK(load("a 0 0 0 32768 0 32768 1 1 0 0 0 0 0 0 0 0 0 0\n"
+                   "b 0 0 32768 32768 32768 32768 1 1 0 0 0 0 0 0 0 0 0 0\n"
+                   "bf 0 1 65536 262156 65536 131078 65539 1 0 0 0 0 0 0 0 0 0 0\n", input, reference.size()));
+        CHECK(arena == reference && copies == 2 && queue.empty());
+    }
     // HC consumes its raw Copy immediately and must not see an unfilled
     // slot. Place a pending plain Copy on each side in one DMA batch.
     const std::string hc_in_copy_run = "head 0 0 0 16 0 16 1 1 0 0 0 0 0 0 0 0 0 0\n"
@@ -237,15 +280,21 @@ int main() {
     CHECK(load(mixed, src, 256, &skip));
     CHECK(copies == 1 && arena[0] == 1 && arena[1] == 2 && !table.find("wide")->resident);
     const std::set<std::string> all{"bf", "fp", "wide", "raw16"};
+    const size_t syncs_before = syncs;
     CHECK(load(mixed, src, 256, &all));
+    CHECK(syncs == syncs_before);
     CHECK(copies == 0 && pinned == 0);
     CHECK(!load("bad 0 0 0 6 0 9 1 1 0 0 0 0 0 2 4 2 1 0\n", src, 9));
     CHECK(copies == 0 && err.find("segments cover") != std::string::npos);
     CHECK(!load(multi, src, raw.size()));
     CHECK(queue.empty());
-    // A failed second file open must drain the first file's pending DMA.
+    // A short first file still has no DMA pending when opening the second fails.
     CHECK(!load("first 0 0 0 4 0 4 1 1 0 0 0 0 0 0 0 0 0 0\n"
                 "second 1 0 0 4 4 4 1 1 0 0 0 0 0 0 0 0 0 0\n", src, 8));
+    CHECK(!copies && queue.empty() && table.all().empty());
+    // A full first slot, in contrast, must drain on second-file failure.
+    CHECK(!load("first 0 0 0 256 0 256 1 1 0 0 0 0 0 0 0 0 0 0\n"
+                "second 1 0 0 4 256 4 1 1 0 0 0 0 0 0 0 0 0 0\n", packed, 260));
     CHECK(copies == 1 && queue.empty() && err.find("cannot open") != std::string::npos);
     CHECK(table.all().empty() && table.report().tensors == 0 && !table.find("first"));
     // The arena is large enough for these reads, but a Copy segment is

@@ -108,6 +108,41 @@ inline int64_t kv_ensure_pick_cold_victim(const KvColdCandidate* cold, size_t n,
     return best;
 }
 
+/// During growth the device is quiescent: only the lower edge of the
+/// donation band moves, and mappings stay fixed until after relocation.
+/// Probe each newly covered whole chunk once, including previously vacant
+/// slots and holes; never count either shared boundary chunk.
+template <typename Offset, typename Mapped>
+inline int64_t kv_grow_donation_lo(int64_t lo, int64_t top, int64_t floor, int64_t missing, uint64_t gran,
+                                   Offset offset, Mapped mapped) {
+    if (!gran || missing <= 0 || lo <= floor) return lo;
+    uint64_t c = offset(top) / gran;
+    while (lo > floor) {
+        const uint64_t begin = offset(lo);
+        const uint64_t first = begin / gran + (begin % gran != 0);
+        while (c > first)
+            if (mapped(--c) && --missing == 0) return lo;
+        --lo;
+    }
+    return lo;
+}
+
+/// Reclaim only a contiguous prefix of completely mapped slots. A mixed
+/// layout can put many consecutive slots in the same physical chunk.
+template <typename Offset, typename Mapped>
+inline int64_t kv_trim_reclaim_end(int64_t lo, int64_t top, uint64_t gran, Offset offset, Mapped mapped) {
+    if (!gran || lo >= top) return lo;
+    uint64_t c = offset(lo) / gran;
+    while (lo < top) {
+        const uint64_t end = offset(lo + 1);
+        const uint64_t past = end / gran + (end % gran != 0);
+        while (c < past)
+            if (!mapped(c++)) return lo;
+        ++lo;
+    }
+    return lo;
+}
+
 /// Plans the contiguous unmapped slot band `[lo, top)` for one `kvg_ensure` growth step:
 /// 1. Lowers `lo` toward `floor` first so short/medium growth leaves the startup prompt loan region untouched.
 /// 2. Only when `[floor, lo)` is exhausted and `spare_chunks + freeable_chunks(lo, top) < need_chunks`, advances
@@ -286,6 +321,10 @@ struct KvTrimRefillPlan {
     std::vector<KvTrimRefillAssign> fills;  ///< ordered H2D refill assignments (`expert` -> `slot`)
 };
 
+struct KvAllBlobsAvailable {
+    constexpr bool operator()(int32_t) const { return true; }
+};
+
 /// Plans move-undo (D2D) and profile refill (H2D) for `kvg_trim` (upstream PR #8212).
 /// - When `hetero_enabled` is false (default OFF, `STRATA_KV_GROW_REFILL_HETERO=0`): preserves exact legacy
 ///   behavior (`undo_moves` empty, `kept_moves` unchanged, raw slot-index order with monotonic `profile` cursor).
@@ -298,7 +337,7 @@ struct KvTrimRefillPlan {
 ///      and reopened `undo_moves[i].dst` slots, then stable-sorts them by ascending `slot_room(s)`.
 ///   3. Matches each slot against `profile` using a `queued` bitmap (instead of a monotonic `pi` cursor),
 ///      eliminating head-of-line refill stalls on heterogeneous-layer GGUFs.
-template <typename SlotRoomFn, typename BlobBytesFn>
+template <typename SlotRoomFn, typename BlobBytesFn, typename AvailableFn = KvAllBlobsAvailable>
 inline KvTrimRefillPlan kv_trim_plan_refill(int64_t lo0, int64_t lo1, int64_t kv_top, int64_t total_slots,
                                             const std::vector<KvGrowMove>& moves,
                                             const std::vector<int32_t>& host_res,
@@ -307,16 +346,22 @@ inline KvTrimRefillPlan kv_trim_plan_refill(int64_t lo0, int64_t lo1, int64_t kv
                                             BlobBytesFn&& expert_blob_bytes,
                                             bool hetero_enabled,
                                             int64_t top1 = 0,
-                                            int64_t top0 = 0) {
+                                            int64_t top0 = 0,
+                                            AvailableFn available = {}) {
     KvTrimRefillPlan plan;
     if (total_slots <= 0) {
         plan.kept_moves = moves;
         return plan;
     }
-    const int64_t f0 = std::max<int64_t>(0, lo0);
+    const int64_t f0 = std::clamp<int64_t>(lo0, 0, total_slots);
     const int64_t f1 = std::min<int64_t>(total_slots, std::max<int64_t>(f0, lo1));
-    const int64_t t1 = std::max<int64_t>(f1, top1);
+    const int64_t t1 = std::clamp<int64_t>(top1, f1, total_slots);
     const int64_t t0 = std::min<int64_t>(total_slots, std::max<int64_t>(t1, top0));
+
+    if (f0 == f1 && t0 == t1) {
+        plan.kept_moves = moves;
+        return plan;
+    }
 
     if (!hetero_enabled) {
         plan.kept_moves = moves;
@@ -325,12 +370,13 @@ inline KvTrimRefillPlan kv_trim_plan_refill(int64_t lo0, int64_t lo1, int64_t kv
         for (int64_t s = t1; s < t0; ++s) plan.refill_slots.push_back((int32_t) s);
         size_t pi = 0;
         for (const int32_t s : plan.refill_slots) {
+            if (pi == profile.size()) break;
             const uint64_t room = slot_room(s);
             for (; pi < profile.size(); ++pi) {
                 const int32_t exp = profile[pi];
-                if (exp < 0 || (size_t) exp >= host_res.size()) continue;
+                if (exp < 0 || (size_t) exp >= host_res.size() || host_res[(size_t) exp] >= 0) continue;
                 const uint64_t bytes = expert_blob_bytes(exp);
-                if (host_res[(size_t) exp] >= 0 || bytes == 0 || bytes > room) continue;
+                if (bytes == 0 || bytes > room || !available(exp)) continue;
                 plan.fills.push_back({exp, s});
                 ++pi;
                 break;
@@ -339,10 +385,13 @@ inline KvTrimRefillPlan kv_trim_plan_refill(int64_t lo0, int64_t lo1, int64_t kv
         return plan;
     }
 
-    std::vector<int32_t> slot_owner((size_t) total_slots, -1);
-    for (size_t i = 0; i < host_res.size(); ++i) {
-        const int32_t sl = host_res[i];
-        if (sl >= 0 && (int64_t) sl < total_slots) slot_owner[(size_t) sl] = (int32_t) i;
+    std::vector<int32_t> slot_owner;
+    if (!moves.empty()) {
+        slot_owner.assign((size_t) total_slots, -1);
+        for (size_t i = 0; i < host_res.size(); ++i) {
+            const int32_t sl = host_res[i];
+            if (sl >= 0 && (int64_t) sl < total_slots) slot_owner[(size_t) sl] = (int32_t) i;
+        }
     }
 
     std::vector<uint8_t> src_taken((size_t) (f1 - f0), 0);
@@ -385,15 +434,26 @@ inline KvTrimRefillPlan kv_trim_plan_refill(int64_t lo0, int64_t lo1, int64_t kv
         return slot_room(a) < slot_room(b);
     });
 
+    // Within one room size rejected entries cannot start fitting and
+    // queued entries cannot become eligible. Restart only at a capacity
+    // change: larger rooms can admit earlier skipped profile entries.
+    if (profile.empty() || plan.refill_slots.empty()) return plan;
     std::vector<uint8_t> queued(host_res.size(), 0);
+    uint64_t last_room = 0;
+    size_t pi = 0;
     for (const int32_t s : plan.refill_slots) {
         const uint64_t room = slot_room(s);
-        for (size_t pi = 0; pi < profile.size(); ++pi) {
-            const int32_t exp = profile[pi];
-            if (exp < 0 || (size_t) exp >= host_res.size()) continue;
+        if (room != last_room) { last_room = room; pi = 0; }
+        while (pi < profile.size()) {
+            const int32_t exp = profile[pi++];
+            if (exp < 0 || (size_t) exp >= host_res.size() || host_res[(size_t) exp] >= 0 ||
+                queued[(size_t) exp]) continue;
             const uint64_t bytes = expert_blob_bytes(exp);
-            if (host_res[(size_t) exp] >= 0 || queued[(size_t) exp] || bytes == 0 || bytes > room) continue;
+            if (bytes == 0 || bytes > room) continue;
+            // A missing source is ineligible for this entire refill, just
+            // as if it had been filtered out of the profile beforehand.
             queued[(size_t) exp] = 1;
+            if (!available(exp)) continue;
             plan.fills.push_back({exp, s});
             break;
         }

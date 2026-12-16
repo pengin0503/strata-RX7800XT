@@ -24,6 +24,9 @@ public:
     /// split's stage holds its own layers' projections, not the whole model's); the others keep data == nullptr.
     bool load(const std::vector<std::string>& shards, WeightTable& table, std::string& err,
               bool include_ple_key = false, int64_t layer_lo = 0, int64_t layer_hi = -1);
+    /// Optional single-GPU Swift decode trial. Compare every source value with the
+    /// live canonical BF16 matrix before publishing one owned planar slab.
+    bool load_exact_hc_up(const std::vector<std::string>& shards, WeightTable& table, std::string& reason);
     /// Frees the uploaded matrices and the scratch, so `load` can run again.  The WeightRefs that pointed at them
     /// must not be used afterwards (the caller reloads their table too).
     void release();
@@ -73,6 +76,7 @@ private:
     std::vector<void*> weights_;
     std::vector<const void*> packed_keys_;   // GGUF-layout pointers registered with STRATA_Q8_PACKED=1
     void* scratch_ = nullptr;
+    void* exact_hc_up_slab_ = nullptr;
     uint64_t bytes_ = 0;
     uint64_t allocated_ = 0;
     std::vector<uint64_t> layer_bytes_;   ///< uploaded bytes per layer

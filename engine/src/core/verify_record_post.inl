@@ -529,6 +529,20 @@
                         pick_head(head_logits_, h0, m_out_, nan_guard_on() ? m_nf_ : nullptr);
                     }
                     bitplane = true;
+#if defined(STRATA_USE_HIP) && defined(__linux__) && !defined(STRATA_HIP_GFX906)
+                } else if (T == 1 && env_opt_bool("STRATA_Q6_HEAD_REDUCE") == 1 &&
+                           head_->type() == 14 && !head_->is_split() && !head_->on_host() && !head_->bitplane() &&
+                           !batch_rec_ && !always_publish_ && lb_ == 0 && !next_ && !remote_opt_ &&
+                           !lm_head_lora_runtime().ready && !q8_head && nf_dst && argmax_rows_wanted() &&
+                           (sampling_.greedy || sampling_.temperature <= 0.f) &&
+                           !(mmvq_il && native_mmvq_il_supported(14, 1, (int) n_vocab_)) &&
+                           try_q6_head_reduce(head_->weights(), xq_, hl, (int) N, (int) n_vocab_, T, m_out_, nf_dst, cs)) {
+                    // Like bitplane, this graph writes the pick + every guard, not logits.
+                    // ReplayHeads forces materialization for any later consumer (including
+                    // a dump or a change of sampler), using this same unfused Q8_1 input.
+                    static_assert(strata::kernels::kNonfiniteBlocks == strata::kernels::guarded_head::stripes);
+                    bitplane = true;
+#endif
                 } else {
                     if (mmvq_il && strata::kernels::native_mmvq_il_supported(head_->type(), (int) HT, (int) n_vocab_)) {
                         if (HT >= 2) strata::kernels::native_q8_1_interleave(xq_, xil_, (int) N, (int) HT, cs);

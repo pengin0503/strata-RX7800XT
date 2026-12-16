@@ -5,6 +5,8 @@
 #include "strata/kernels/fused_gr.hpp"
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/kernels/hc_fp16.hpp"
+#include "strata/kernels/f16_bits.hpp"
+#include "strata/kernels/bf16_bits.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include <hip/hip_runtime.h>
 #include <cstdio>
@@ -38,7 +40,8 @@ template<class T> struct Device {
 int main(int argc, char** argv) {
     const bool paired_down = argc == 2 && std::strcmp(argv[1], "--down-pair") == 0;
     const bool paired_up = argc == 2 && std::strcmp(argv[1], "--up-pair") == 0;
-    if (argc > 1 && !paired_down && !paired_up) return 1;
+    const bool exact = argc == 2 && std::strcmp(argv[1], "--exact-q8") == 0;
+    if (argc > 1 && !paired_down && !paired_up && !exact) return 1;
     if (setenv("STRATA_RDNA_GR_UP_PAIR", "0", 1) || setenv("STRATA_RDNA_GR_DOWN_PAIR", "0", 1) ||
         setenv("STRATA_QFUSE_HC_LOCAL", "1", 1)) return 1;
     int gpus = 0;
@@ -53,15 +56,17 @@ int main(int argc, char** argv) {
         return 1;
     }
     constexpr auto geometry = strata::core::kCompiledGeometry;
-    if (paired_down || paired_up) {
+    if (paired_down || paired_up || exact) {
         if (geometry.n_embd != 2048 || geometry.hc != 4 || geometry.hc_lr != 256) return 77;
         if (setenv("STRATA_RDNA_GR_DOWN_RW", "2", 1) != 0 || setenv("STRATA_DISPATCH_STATS", "1", 1) != 0)
             return 1;
         unsetenv("STRATA_DISPATCH_REPORT");
     }
-    const auto pair_dispatches = [paired_up](int rows) {
+    const auto dispatches = [paired_up, exact](int rows) {
         const auto j = strata::dispatch::Stats::get().json();
-        const auto key = paired_up ?
+        const auto key = exact ?
+            j.find("\"cat\": 3, \"var\": 46, \"type\": 1, \"ncols\": 1, \"n_in\": 256, \"n_out\": 8192") :
+            paired_up ?
             j.find("\"cat\": 3, \"var\": 45, \"type\": 1, \"ncols\": " + std::to_string(rows) +
                    ", \"n_in\": 256, \"n_out\": 8192") :
             j.find("\"cat\": 3, \"var\": 44, \"type\": 1, \"ncols\": 1, \"n_in\": 8192, \"n_out\": 256");
@@ -89,28 +94,48 @@ int main(int argc, char** argv) {
     const auto wd = weights(D * LR), wi = weights(D * HC);
     auto wu = weights(D * LR);
     wu[0] = 0x0000; wu[1] = 0x8000; wu[2] = 0x3380; wu[3] = 0xb380;  // ±0 and ±min half subnormal
+    std::vector<uint8_t> mirror;
+    if (exact) {
+        // Independent oracle: materialize the canonical BF16 before the
+        // upload. Deliberately include signed zeros and half subnormals.
+        mirror.resize(wu.size() + wu.size()/16);
+        const uint16_t edge[] = {0, 0x8000, 1, 0x8001, 0x3ff, 0x83ff, 0x400, 0x8400};
+        for (size_t b = 0; b < wu.size()/32; ++b) {
+            const uint16_t d = b % 31 == 0 ? edge[b % 8] : uint16_t((rng() & 0x83ff) | ((2 + rng() % 3) << 10));
+            std::memcpy(mirror.data() + wu.size() + 2*b, &d, 2);
+            for (int j = 0; j < 32; ++j) {
+                const size_t i = b*32 + j;
+                mirror[i] = uint8_t(rng());
+                wu[i] = bf16_from_f32(f32_from_f16(d) * float(int8_t(mirror[i])));
+            }
+        }
+    }
     auto hw = wu;
-    if (!hc_fp16::convert_matrix(hw.data(), hw.size())) std::abort();
+    if (!exact && !hc_fp16::convert_matrix(hw.data(), hw.size())) std::abort();
     Device<float> R(hr.size()), bo(hb.size()), inj(hi.size()), norm(hn.size()), scratch(D * TM),
                   lo(LR * TM), rs(HC * TM), io(HC * TM), mix(N * TM + 1);
     Device<uint16_t> down(wd.size()), up(wu.size()), inject(wi.size()), packed(hw.size()), converted(hw.size());
     Device<uint8_t> quant(QB * TM), native(QB * TM);
     Device<unsigned> qcnt(N / 32);
+    Device<uint8_t> view(exact ? mirror.size() : 1);
+    if (exact) view.upload(mirror);
     bo.upload(hb); inj.upload(hi); norm.upload(hn);
     down.upload(wd); up.upload(wu); inject.upload(wi); packed.upload(hw);
     hipStream_t stream{};
     ck(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking));
-    hc_exact_fp16_to_bf16(packed.ptr, converted.ptr, hw.size(), stream);
-    ck(hipStreamSynchronize(stream));
-    std::vector<unsigned char> reverted;
-    converted.append(reverted);
-    if (std::memcmp(reverted.data(), wu.data(), wu.size() * sizeof(uint16_t))) {
-        std::fprintf(stderr, "HC FP16: the prefill view did not recover BF16 bytes\n");
-        return 1;
+    if (!exact) {
+        hc_exact_fp16_to_bf16(packed.ptr, converted.ptr, hw.size(), stream);
+        ck(hipStreamSynchronize(stream));
+        std::vector<unsigned char> reverted;
+        converted.append(reverted);
+        if (std::memcmp(reverted.data(), wu.data(), wu.size() * sizeof(uint16_t))) {
+            std::fprintf(stderr, "HC FP16: the prefill view did not recover BF16 bytes\n");
+            return 1;
+        }
     }
     for (int rows : {1, 2, 3, TM}) for (bool apply : {false, true}) for (bool use_inject : {false,true})
         for (bool paired_f16 : {false, true}) for (int mode : {0, 1, 2, 3}) {
-            if (!paired_up && (paired_f16 || mode > 1)) continue;
+            if (!paired_up && (paired_f16 || (!exact && mode > 1))) continue;
             // No output; ordinary counters; reversed MTP destinations;
             // counter-free with mixed misaligned for a float4 load.
             const bool use_q8 = mode != 0, counter = mode == 1;
@@ -118,12 +143,14 @@ int main(int argc, char** argv) {
             float* const mixed = mix.ptr + (mode == 3 ? 1 : 0);
             std::vector<unsigned char> oracle;
             for (bool variant : {false,true}) {
-                const bool f16 = paired_up ? paired_f16 : variant && !paired_down;
+                const bool f16 = paired_up ? paired_f16 : variant && !paired_down && !exact;
+                const bool active = exact && variant && rows == 1 && mode != 3;
+                if (exact && setenv("STRATA_RDNA_GR_STREAM", mode == 3 ? "1" : "0", 1)) return 1;
                 if (paired_down &&
                     setenv("STRATA_RDNA_GR_DOWN_PAIR", variant ? "1" : "0", 1) != 0) return 1;
                 if (paired_up &&
                     setenv("STRATA_RDNA_GR_UP_PAIR", variant ? "1" : "0", 1) != 0) return 1;
-                const auto before = paired_down || paired_up ? pair_dispatches(rows) : 0;
+                const auto before = paired_down || paired_up || exact ? dispatches(rows) : 0;
                 R.upload(hr);
                 if (paired_down) ck(hipMemsetAsync(scratch.ptr, 0xa5, scratch.n * sizeof(float), stream));
                 ck(hipMemsetAsync(lo.ptr, 0xa5, lo.n * sizeof(float), stream));
@@ -138,6 +165,10 @@ int main(int argc, char** argv) {
                     a[t].bo_prev = bo.ptr + t * N; a[t].inj_prev = inj.ptr + t * HC;
                     a[t].w_norm = norm.ptr; a[t].w_down = down.ptr;
                     a[t].w_up = f16 ? packed.ptr : up.ptr; a[t].up_fp16 = f16;
+                    if (exact && variant) {
+                        a[t].up_exact_q8 = true;
+                        a[t].q8_up = view.ptr;
+                    }
                     a[t].w_inject = use_inject ? inject.ptr : nullptr;
                     a[t].lo = lo.ptr + t * LR; a[t].rs = rs.ptr + t * HC; a[t].inject_out = io.ptr + t * HC;
                     a[t].mixed = mixed + t * N;
@@ -145,12 +176,16 @@ int main(int argc, char** argv) {
                 }
                 // Both comparisons include a real captured and replayed
                 // command, following the executable path under test.
-                const bool capture = (paired_up || rows == (paired_down ? 1 : 3)) && use_q8 && apply;
+                const bool capture = (paired_up || exact || rows == (paired_down ? 1 : 3)) && use_q8 && apply;
                 hipGraph_t graph{};
                 hipGraphExec_t exec{};
                 if (capture) ck(hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal));
                 const bool wrote = fused_gr_read_multi(a, rows, scratch.ptr, stream);
-                if ((paired_down || paired_up) && pair_dispatches(rows) - before !=
+                if (exact && dispatches(rows) - before != unsigned(active)) {
+                    std::fprintf(stderr, "HC exact Q8: wrong dispatch T=%d mode=%d variant=%d\n", rows, mode, variant);
+                    return 1;
+                }
+                if ((paired_down || paired_up) && dispatches(rows) - before !=
                     (variant && rows <= (paired_up ? 3 : 1) ? 1u : 0u)) {
                     std::fprintf(stderr, "HC: incorrect paired dispatch T=%d variant=%d\n", rows, variant);
                     return 1;
@@ -160,7 +195,7 @@ int main(int argc, char** argv) {
                     ck(hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
                     ck(hipGraphLaunch(exec, stream));
                 }
-                if (paired_up && use_q8) {
+                if ((paired_up || exact) && use_q8) {
                     ck(hipMemsetAsync(native.ptr, 0xa5, native.n, stream));
                     for (int t = 0; t < rows; ++t)
                         native_quantize_q8_1(mixed + t * N, native.ptr + slot(t) * QB, N, 1, stream);
@@ -170,7 +205,7 @@ int main(int argc, char** argv) {
                 if (wrote != use_q8) std::abort();
                 std::vector<unsigned char> have;
                 R.append(have); lo.append(have); rs.append(have); io.append(have); mix.append(have); quant.append(have);
-                if (paired_up && use_q8) {
+                if ((paired_up || exact) && use_q8) {
                     std::vector<unsigned char> reference, counters;
                     native.append(reference);
                     qcnt.append(counters);
@@ -184,13 +219,14 @@ int main(int argc, char** argv) {
                 if (!variant) oracle.swap(have);
                 else if (oracle != have) {
                     std::fprintf(stderr, "HC %s mismatch T=%d apply=%d inject=%d q8=%d\n",
-                                 paired_up ? "Up pair" : paired_down ? "Down pair" : "Up FP16", rows, apply, use_inject, use_q8);
+                                 exact ? "Up exact Q8" : paired_up ? "Up pair" : paired_down ? "Down pair" : "Up FP16", rows, apply, use_inject, use_q8);
                     return 1;
                 }
             }
         }
     ck(hipStreamDestroy(stream));
-    std::puts(paired_up ? "HC Up pair: BF16/FP16, no-counter, unaligned, graph and native Q8_1 bytes PASS" :
+    std::puts(exact ? "HC Up exact Q8: T1 replay + canonical wider/stream fallback, graph and native Q8_1 PASS" :
+              paired_up ? "HC Up pair: BF16/FP16, no-counter, unaligned, graph and native Q8_1 bytes PASS" :
               paired_down ? "HC Down pair: raw partials, state, graph and Q8_1 bytes PASS"
                           : "HC Up FP16: canonical BF16 prefill, state, graph and Q8_1 bytes PASS");
 }

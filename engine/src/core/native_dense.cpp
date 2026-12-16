@@ -5,12 +5,14 @@
 #include "strata/core/weights.hpp"
 #include "strata/artifact/gguf_reader.hpp"
 #include "strata/kernels/f16_bits.hpp"
+#include "strata/kernels/hc_exact_q8.hpp"
 #include "strata/kernels/fused_gr.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/platform/memory.hpp"
 
 #include <cuda_runtime.h>
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <climits>
 #include <cstdio>
@@ -352,6 +354,8 @@ void NativeDense::release() {
     }
     for (const void* p : packed_keys_) strata::kernels::native_q8_0_packed_unregister(p);
     if (scratch_) cudaFree(scratch_);
+    if (exact_hc_up_slab_) (void) cudaFree(exact_hc_up_slab_);
+    exact_hc_up_slab_ = nullptr;
     for (void* p : weights_) cudaFree(p);
     scratch_ = nullptr;
     weights_.clear();
@@ -815,6 +819,105 @@ bool NativeDense::gguf_carries_q8_hc(const std::vector<std::string>& shards) {
         }
     } catch (const std::exception&) {}
     return false;
+}
+
+bool NativeDense::load_exact_hc_up(const std::vector<std::string>& shards, WeightTable& table, std::string& reason) {
+    namespace h = strata::kernels::hc_exact_q8;
+    reason.clear();
+    if (!scratch_ || exact_hc_up_slab_ || shards.empty()) {
+        reason = "native weights must be ready and this image not yet published";
+        return false;
+    }
+    struct Source {
+        strata::GgufFile* file{};
+        const strata::TensorInfo* tensor{};
+        WeightRef* dst{};
+    };
+    try {
+        std::vector<std::unique_ptr<strata::GgufFile>> files;
+        std::array<Source, h::kMatrices> sources{};
+        for (const auto& path : shards) {
+            auto file = std::make_unique<strata::GgufFile>(path, strata::GgufFile::Mapping::OnPayload);
+            for (const auto& tensor : file->tensors()) {
+                const size_t index = h::slot(tensor.name);
+                if (index >= sources.size()) continue;
+                const auto found = table.table_.find(tensor.name);
+                if (sources[index].tensor || tensor.type != 8 || tensor.shape.size() != 2 ||
+                    tensor.shape[0] != h::kInput || tensor.shape[1] != h::kOutput ||
+                    found == table.table_.end()) {
+                    reason = "non-Q8_0, duplicate or incompatible source: " + tensor.name;
+                    return false;
+                }
+                const uint64_t start = file->data_start(), size = file->file_size();
+                if (start > size || tensor.offset > size - start ||
+                    h::kMatrixBytes > size - start - tensor.offset) {
+                    reason = "truncated Q8_0 source: " + tensor.name;
+                    return false;
+                }
+                auto& w = found->second;
+                if (w.kind != WeightKind::Bf16InF32 || !w.resident || !w.data || w.hc_fp16 || w.q8_scale ||
+                    w.hc_q8 || w.hc_up_exact_q8 || w.ne0 != h::kInput || w.ne1 != h::kOutput ||
+                    w.elements != h::kElements || w.bytes != h::kElements * sizeof(uint16_t)) {
+                    reason = "incompatible canonical BF16 matrix: " + tensor.name;
+                    return false;
+                }
+                sources[index] = {file.get(), &tensor, &w};
+            }
+            files.push_back(std::move(file));
+        }
+        if (std::any_of(sources.begin(), sources.end(), [](const Source& s) { return !s.dst; })) {
+            reason = "an HC Up matrix of the 40-layer roster is absent";
+            return false;
+        }
+        // This initial decode-only trial deliberately keeps every canonical
+        // fallback. A single slab bounds its residency and allocation count.
+        // Copy each canonical matrix back once rather than trusting a reopened
+        // pack file that may not be the one from which the GPU was populated.
+        std::vector<uint16_t> canonical(h::kElements);
+        std::vector<uint8_t> raw(h::kMatrixBytes), planar(h::kMatrixBytes);
+        void* ptr = nullptr;
+        const auto alloc = cudaMalloc(&ptr, h::kSlabBytes);
+        DevicePtr slab(ptr);
+        if (alloc != cudaSuccess) {
+            (void) cudaGetLastError();
+            reason = "insufficient memory for the 170 MiB optional read slab";
+            return false;
+        }
+        for (size_t i = 0; i < sources.size(); ++i) {
+            const auto& source = sources[i];
+            std::memcpy(raw.data(), source.file->tensor_data(*source.tensor), raw.size());
+            if (cudaMemcpy(canonical.data(), source.dst->data, canonical.size() * sizeof(uint16_t),
+                           cudaMemcpyDeviceToHost) != cudaSuccess) {
+                (void) cudaGetLastError();
+                reason = "canonical readback failed: " + source.tensor->name;
+                return false;
+            }
+            if (!h::encode_matching(raw.data(), raw.size(), canonical.data(), canonical.size(),
+                                    planar.data(), planar.size())) {
+                reason = "source is not bit-exact BF16: " + source.tensor->name;
+                return false;
+            }
+            if (cudaMemcpy(static_cast<uint8_t*>(slab.get()) + i * h::kMatrixBytes, planar.data(), planar.size(),
+                           cudaMemcpyHostToDevice) != cudaSuccess) {
+                (void) cudaGetLastError();
+                reason = "compressed upload failed: " + source.tensor->name;
+                return false;
+            }
+        }
+        // Do all potentially throwing work before publishing any borrowed pointer.
+        layer_bytes_.resize(std::max(layer_bytes_.size(), h::kLayers));
+        exact_hc_up_slab_ = slab.release();
+        for (size_t i = 0; i < sources.size(); ++i) {
+            sources[i].dst->hc_up_exact_q8 = static_cast<const uint8_t*>(exact_hc_up_slab_) + i * h::kMatrixBytes;
+            layer_bytes_[i / 2] += h::kMatrixBytes;
+        }
+        bytes_ += h::kSlabBytes;
+        allocated_ += alloc_bytes(h::kSlabBytes);
+        return true;
+    } catch (const std::exception& e) {
+        reason = e.what();
+        return false;
+    }
 }
 
 bool NativeDense::apply_hc_q8_default(const std::vector<std::string>& shards) {

@@ -5602,6 +5602,24 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata generate: native dense projections: %s\n", err.c_str());
             return 1;
         }
+        if (const char* exact = std::getenv("STRATA_HC_EXACT_Q8"); exact && std::strcmp(exact, "1") == 0) {
+            bool eligible = false;
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+            eligible = !o.serve && o.batch == 0 && split_devs.empty() && split_at.empty() &&
+                !multi_gpu && o.peer_device < 0 && !o.vram_elastic && native_pack && !o.keep_canonical &&
+                !o.vision && !hc_q8 && !hc_fp16_requested && !strata::core::NativeDense::hc_q8_requested() &&
+                o.mtp.empty() && o.draft.empty() && o.lookup_max_t == 0 && o.suffix_draft == 0 &&
+                !env_atoi_ne0("STRATA_HC_PERSIST") && g.n_layers == 40 && g.n_embd == 2048 && g.hc == 4 && g.hc_lr == 256 &&
+                o.gr_native_mmvf && !o.no_fused_gr && !o.gpu_stages && o.dump_layers.empty() &&
+                o.dump_halves.empty() && !o.stage_timing && strata::kernels::rdna_gr_up_exact_q8_supported();
+#endif
+            std::string reason;
+            if (!eligible) reason = "requires native Swift gfx1101 one-shot T1 RDNA GR; no drafter, lookup, split, or alternate HC";
+            if (eligible && native_dense.load_exact_hc_up(o.native_dense_gguf, wt, reason))
+                std::fprintf(stderr, "strata HC Up exact Q8: prepared 80 matrices, +178257920 bytes residency\n");
+            else
+                std::fprintf(stderr, "strata HC Up exact Q8: inactive: %s\n", reason.c_str());
+        }
         std::fprintf(stderr, "strata generate: %zu native projection matrices, %.2f MiB of weights, in %.1f s\n",
                      native_dense.tensor_count(), (double) native_dense.weight_bytes() / (1024.0 * 1024.0), load_s());
     }

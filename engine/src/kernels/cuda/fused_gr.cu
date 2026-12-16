@@ -11,6 +11,7 @@
 #include "strata/core/geometry.hpp"
 #include "strata/core/bw_dense_defaults.hpp"
 #include "strata/kernels/fused_gr.hpp"
+#include "strata/kernels/hc_up_exact_q8.hpp"
 #include "strata/kernels/bf16_bits.hpp"
 #include "strata/kernels/f16_bits.hpp"
 #include "strata/kernels/verify_kernels.hpp"
@@ -37,7 +38,7 @@
 namespace strata::kernels {
 bool rdna_gr_enabled();
 void rdna_gr_read_multi(const FusedGrArgs* a, int n_tok, float* scratch, void* stream,
-                        unsigned long long* sb = nullptr, int si = 0);
+                        unsigned long long* sb, int si, const uint8_t* exact_up);
 void rdna_gr_init();
 }  // namespace strata::kernels
 
@@ -224,12 +225,13 @@ static int gr_variant_for(GrReadDevice device) {
 // One read of at most kFusedGrMaxT tokens: the kernels below are built for that many (the instantiations, the shared
 // memory, the by-value launch argument), whatever the window is.
 static bool fused_gr_read_multi_slice(const FusedGrArgs* a, int n_tok, float* xn_scratch, void* stream,
-                                      unsigned long long* stamp_buf, int stamp_i0) {
+                                      unsigned long long* stamp_buf, int stamp_i0, int window_rows) {
     if (a == nullptr || n_tok < 1 || n_tok > kFusedGrMaxT || xn_scratch == nullptr) {
         std::fprintf(stderr, "fused_gr_read_multi: invalid arguments\n");
         std::exit(1);
     }
     GrMulti m;
+    const uint8_t* exact_up = nullptr;
     for (int t = 0; t < n_tok; ++t) {
         m.a[t] = a[t];
         const FusedGrArgs& x = a[t];
@@ -237,13 +239,15 @@ static bool fused_gr_read_multi_slice(const FusedGrArgs* a, int n_tok, float* xn
             (x.apply && (!x.bo_prev || !x.inj_prev || !x.R_out)) || x.w_down != a[0].w_down || x.w_up != a[0].w_up ||
             x.w_inject != a[0].w_inject || x.w_norm != a[0].w_norm || x.q8_down != a[0].q8_down ||
             x.q8_up != a[0].q8_up || x.q8_inject != a[0].q8_inject ||
-            x.up_fp16 != a[0].up_fp16) {
+            x.up_fp16 != a[0].up_fp16 || x.up_exact_q8 != a[0].up_exact_q8 ||
+            (x.up_exact_q8 && (x.q8_down || !x.w_down || !x.w_up))) {
             std::fprintf(stderr, "fused_gr_read_multi: invalid arguments for token %d\n", t);
             std::exit(1);
         }
+        if (x.up_exact_q8) exact_up = hc_up_exact_q8::peel(m.a[t], window_rows);
     }
     if (a[0].up_fp16 && (!rdna_gr_up_fp16_supported() ||
-        a[0].s_down || a[0].s_up || a[0].q8_down || a[0].q8_up ||
+        a[0].s_down || a[0].s_up || a[0].q8_down || m.a[0].q8_up ||
         (reinterpret_cast<uintptr_t>(a[0].w_down) & 15u) || (reinterpret_cast<uintptr_t>(a[0].w_up) & 15u))) {
         std::fprintf(stderr, "fused_gr_read_multi: unhandled exact HC FP16 layout/policy\n");
         std::exit(1);
@@ -263,13 +267,13 @@ static bool fused_gr_read_multi_slice(const FusedGrArgs* a, int n_tok, float* xn
     m.T = n_tok;
     m.vec4_sum = q8 && mmvq_env_flag("STRATA_Q81_VEC4", true);
     cudaStream_t st = (cudaStream_t) stream;
-    if (a[0].q8_down != nullptr && a[0].q8_up != nullptr) {   // inject: Q8_0 copy, or the BF16 rows
+    if (m.a[0].q8_down != nullptr && m.a[0].q8_up != nullptr) {   // inject: Q8_0 copy, or the BF16 rows
         launch_q8(m, xn_scratch, st, stamp_buf, stamp_i0);   // S23 experiment: STRATA_HC_Q8=1
         check_fgr_launch("fused_gr_read_multi q8");
         return q8;
     }
     if (rdna_gr_enabled()) {
-        rdna_gr_read_multi(m.a, n_tok, xn_scratch, stream, stamp_buf, stamp_i0);
+        rdna_gr_read_multi(m.a, n_tok, xn_scratch, stream, stamp_buf, stamp_i0, exact_up);
         check_fgr_launch("fused_gr_read_multi rdna");
         return q8;
     }
@@ -449,7 +453,7 @@ void fused_gr_v3_print_resources() {
 }
 bool fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, void* stream, unsigned long long* stamp_buf,
                          int stamp_i0) {
-    if (n_tok <= kFusedGrMaxT) return fused_gr_read_multi_slice(a, n_tok, xn_scratch, stream, stamp_buf, stamp_i0);
+    if (n_tok <= kFusedGrMaxT) return fused_gr_read_multi_slice(a, n_tok, xn_scratch, stream, stamp_buf, stamp_i0, n_tok);
     if (n_tok > kFusedGrWideT || a == nullptr || xn_scratch == nullptr) {
         std::fprintf(stderr, "fused_gr_read_multi: invalid arguments (%d tokens)\n", n_tok);
         std::exit(1);
@@ -460,7 +464,7 @@ bool fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, voi
         FusedGrArgs s[kFusedGrMaxT];
         for (int k = 0; k < ct; ++k) s[k] = a[c0 + k];
         s[0].q8_cnt = a[0].q8_cnt;
-        q8 = fused_gr_read_multi_slice(s, ct, xn_scratch + (size_t) c0 * D, stream, c0 == 0 ? stamp_buf : nullptr, stamp_i0);
+        q8 = fused_gr_read_multi_slice(s, ct, xn_scratch + (size_t) c0 * D, stream, c0 == 0 ? stamp_buf : nullptr, stamp_i0, n_tok);
     }
     return q8;
 }

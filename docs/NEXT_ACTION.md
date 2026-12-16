@@ -35,6 +35,11 @@ stop microtuning until the physical counters identify a limit, prioritize
 deleting bytes and work, and do not promote a structural arm on synthetic
 or compiler evidence alone.
 
+The [exact HC Up trial](research/SWIFT_EXACT_HC_UP_2026_12_16.md) is an
+ordinary-decode contrast, not a replacement for BF16 elsewhere. Match
+the fixed expert placement before comparing the 170 MiB trial slab.
+Do not infer a physical win from the 150 MiB/token projection reduction.
+
 
 ## Swift cache and kernel validation — 2026-12-15
 

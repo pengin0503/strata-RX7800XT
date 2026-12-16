@@ -3,6 +3,8 @@
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/q6_head_dpp.hpp"
+#include "strata/kernels/q6_head_reduce.hpp"
+#include "../../tests/head_fixture.hpp"
 
 #include <hip/hip_runtime.h>
 #include <cmath>
@@ -29,10 +31,104 @@ template<class T> struct Device {
     void read(std::vector<T>& dst) { ck(hipMemcpy(dst.data(), p, n * sizeof(T), hipMemcpyDeviceToHost)); }
 };
 
+// Evaluate the real raw v1 head and guarded argmax beside their compact
+// alternative. Compare every local winner, not just the final token.
+static int reduce_parity() {
+    using namespace strata::kernels;
+    namespace q = q6_head_reduce;
+    constexpr int n = q::vocab, row = (q::width / 256) * 210;
+    constexpr int jobs = n / q::rows;
+    for (const char* key : {"STRATA_RDNA_Q6K", "STRATA_RDNA3_NT_MOE_LOAD", "STRATA_VERIFY_FUSED_GUARD"})
+        check(setenv(key, "1", 1) == 0, "enable raw V1 control");
+    for (const char* key : {"STRATA_RDNA3_Q6K_HEAD_W32", "STRATA_RDNA3_Q6K_HEAD_DPP", "STRATA_RDNA_Q6K_V2", "STRATA_Q6_PACKED"})
+        check(setenv(key, "0", 1) == 0, "disable alternate control");
+    check(setenv("STRATA_DENSE_I8_TC_MIN_T", "9", 1) == 0, "pin tensor-core threshold");
+    std::mt19937 rng(0x4811101);
+    std::vector<uint8_t> weights(size_t(n) * row), x(q::width / 32 * 36);
+    for (auto& v : weights) v = uint8_t(rng());
+    for (size_t i = 208; i < weights.size(); i += 210) {
+        const uint16_t d = uint16_t((rng() & 0x83ff) | 0x3400);
+        std::memcpy(weights.data() + i, &d, 2);
+    }
+    Device<uint8_t> w(weights.size()), ax(x.size()), arg(argmax_rows_scratch_bytes(1));
+    w.upload(weights);
+    std::vector<uint8_t>().swap(weights);
+    Device<float> logits(n), scratch(n);
+    Device<int32_t> ids(2);
+    Device<uint32_t> bad(2 * kNonfiniteBlocks);
+    hipStream_t stream{};
+    ck(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking));
+    ck(hipMemsetAsync(arg.p, 0, arg.n, stream));
+    ck(hipStreamSynchronize(stream));
+    check(!try_q6_head_reduce(w.p + 2, ax.p, scratch.p, q::width, n, 1, ids.p, bad.p, stream) &&
+          !try_q6_head_reduce(w.p, ax.p, scratch.p, q::width, n, 1, ids.p, nullptr, stream) &&
+          !try_q6_head_reduce(w.p, ax.p, scratch.p, q::width, n, 2, ids.p, bad.p, stream),
+          "unsupported inputs must not launch");
+
+    hipGraph_t graph{};
+    hipGraphExec_t exec{};
+    ck(hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal));
+    native_mmvq(14, w.p, ax.p, logits.p, q::width, n, 1, stream);
+    check(try_guarded_argmax_rows(logits.p, 1, n, arg.p, ids.p, bad.p, stream), "missing stock guard");
+    check(try_q6_head_reduce(w.p, ax.p, scratch.p, q::width, n, 1, ids.p + 1,
+                              bad.p + kNonfiniteBlocks, stream), "missing reduced route");
+    ck(hipStreamEndCapture(stream, &graph));
+    ck(hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+    std::vector<float> ref(n), partial(n);
+    std::vector<int32_t> picks(ids.n);
+    std::vector<uint32_t> flags(bad.n);
+    for (int pass = 0; pass < 5; ++pass) {
+        for (auto& v : x) v = uint8_t(rng());
+        for (size_t i = 0; i < x.size(); i += 36) {
+            const uint16_t d = pass == 2 ? 0x7e00 : pass == 3 ? 0 : uint16_t((rng() & 0x83ff) | 0x3000);
+            std::memcpy(x.data() + i, &d, 2);
+        }
+        ax.upload(x);
+        // Dirty only one stripe, then restore it without rebuilding the graph.
+        const uint16_t d = pass == 1 ? 0x7e00 : 0x3800;
+        ck(hipMemcpy(w.p + size_t(n / 2 - 1) * row + 208, &d, 2, hipMemcpyHostToDevice));
+        ck(hipMemsetAsync(scratch.p, 0x5a, n * sizeof(float), stream));
+        ck(hipMemsetAsync(ids.p, 0xff, ids.n * sizeof(int32_t), stream));
+        ck(hipMemsetAsync(bad.p, 0xff, bad.n * sizeof(uint32_t), stream));
+        ck(hipGraphLaunch(exec, stream));
+        ck(hipStreamSynchronize(stream));
+        logits.read(ref); scratch.read(partial); ids.read(picks); bad.read(flags);
+        const auto cpu = head_fixture::reference(ref.data(), n);
+        check(picks[0] == cpu.id && picks[1] == cpu.id, "winner");
+        for (int i = 0; i < kNonfiniteBlocks; ++i) {
+            check(cpu.flags[i] == uint32_t(pass == 2 || (pass == 1 && i == 7)), "fixture nonfinite coverage");
+            check(flags[i] == cpu.flags[i] && flags[i + kNonfiniteBlocks] == cpu.flags[i], "guard");
+        }
+        for (int b = 0; b < jobs; ++b) {
+            float best = -std::numeric_limits<float>::infinity();
+            int id = n;
+            bool dirty = false;
+            for (int i = b * q::rows; i < (b + 1) * q::rows; ++i) {
+                dirty |= !std::isfinite(ref[i]);
+                if (ref[i] > best) { best = ref[i]; id = i; }
+            }
+            q::Pick got{};
+            std::memcpy(&got, partial.data() + 2 * b, sizeof(got));
+            check(got.encoded == (dirty ? ~id : id) && !std::memcmp(&got.score, &best, sizeof(float)), "partial");
+        }
+        for (int i = 2 * jobs; i < n; ++i) {
+            uint32_t bits;
+            std::memcpy(&bits, &partial[i], 4);
+            check(bits == 0x5a5a5a5a, "scratch overrun");
+        }
+    }
+    ck(hipGraphExecDestroy(exec));
+    ck(hipGraphDestroy(graph));
+    ck(hipStreamDestroy(stream));
+    std::puts("Q6 reduced head: 5 graph replays, every partial, pick and guard matched");
+    return 0;
+}
+
 int main(int argc, const char* const* argv) {
     using namespace strata::kernels;
     const bool route = argc == 2 && std::string_view(argv[1]) == "--route";
-    check(argc == 1 || route, "usage: q6_head_dpp_parity [--route]");
+    const bool reduce = argc == 2 && std::string_view(argv[1]) == "--reduce";
+    check(argc == 1 || route || reduce, "usage: q6_head_dpp_parity [--route|--reduce]");
     int count = 0;
     const auto ec = hipGetDeviceCount(&count);
     if (ec == hipErrorNoDevice || (ec == hipSuccess && count == 0)) return 77;
@@ -40,6 +136,7 @@ int main(int argc, const char* const* argv) {
     hipDeviceProp_t prop{};
     ck(hipGetDeviceProperties(&prop, 0));
     if (!gfx_arch_is(prop.gcnArchName, "gfx1101") || prop.warpSize != 32) return 77;
+    if (reduce) return reduce_parity();
     check(setenv("STRATA_RDNA3_Q6K_HEAD_W32", "1", 1) == 0 &&
           setenv("STRATA_RDNA3_Q6K_HEAD_DPP", route ? "1" : "0", 1) == 0 &&
           setenv("STRATA_RDNA3_NT_MOE_LOAD", "1", 1) == 0 &&

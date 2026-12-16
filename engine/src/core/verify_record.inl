@@ -607,6 +607,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, bool& bitplane, std::string
                 a.w_up = w_up_p; a.w_inject = w_inj_p;
                 a.up_fp16 = wu[half]->hc_fp16;
                 a.q8_down = q8_down_p; a.q8_up = q8_up_p;
+                if (n == 1 && wu[half]->hc_up_exact_q8) {
+                    a.q8_up = wu[half]->hc_up_exact_q8;
+                    a.up_exact_q8 = true;
+                }
                 a.q8_inject = q8_inj_p;
                 a.s_down = s_down_v; a.s_up = s_up_v;
                 a.eps = EPS; a.lo = lo_ + t * g.hc_lr; a.rs = rs_ + t * HC;

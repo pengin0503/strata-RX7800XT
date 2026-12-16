@@ -93,6 +93,13 @@ ARMS = {
     "mixer": ("SIDE_MIXER", "0", "2", {}),
     "hc": ("QFUSE_HC", "0", "1", {}),
     "lt-warm": ("SWIFT_HIPBLASLT_WARM", "0", "1", {"SWIFT_HIPBLASLT_PROBE": "1"}),
+    "q6-head-reduce": ("Q6_HEAD_REDUCE", "0", "1", {
+        "RDNA_Q6K": "1", "RDNA_Q6K_V2": "0", "RDNA3_Q6K_HEAD_W32": "0",
+        "RDNA3_Q6K_HEAD_DPP": "0", "RDNA3_NT_MOE_LOAD": "1", "Q6_PACKED": "0",
+        "QFUSE": "0", "QFUSE_HC": "0", "ARGMAX_ROWS": "1", "MULTI_BLOCK_ARGMAX": "1",
+        "NAN_GUARD": "1", "VERIFY_FUSED_GUARD": "1", "VHEAD_BITPLANE": "0", "VHEAD_BITPLANE_FAST": "0",
+        "MMVQ_IL": "0", "HIP_MMVQ_IL": "0", "HIP_MMVQ_IL_RDNA3": "0", "DENSE_I8_TC_MIN_T": "9",
+    }),
     "q6k": ("RDNA_Q6K", "0", "1", {}),
     "q6k-v2": ("RDNA_Q6K_V2", "0", "1", {"RDNA_Q6K": "1"}),
     "kquant-all": ("RDNA_KQ_ALL", None, "1", {"RDNA_Q6K": "1"}),
@@ -130,6 +137,10 @@ ARMS = {
     "hc-up-pair": ("RDNA_GR_UP_PAIR", "0", "1", {
         "GR_RDNA": "1", "RDNA_GR_STREAM": "0", "RDNA_GR_FINE_UP": "0",
         "HC_Q8": "0", "HC_REQ8": "0", "HC_PERSIST": "0", "QFUSE_HC": "0",
+    }),
+    "hc-up-exact-q8": ("HC_EXACT_Q8", "0", "1", {
+        "GR_RDNA": "1", "RDNA_GR_STREAM": "0", "RDNA_GR_FINE_UP": "0", "RDNA_GR_UP_PAIR": "0",
+        "HC_Q8": "0", "HC_REQ8": "0", "HC_EXACT_FP16": "0", "HC_PERSIST": "0", "QFUSE_HC": "0",
     }),
     "mtp-direct-rows": ("MTP_DIRECT_ROWS", "0", "1", {"MTP_CATCHUP_ALL": "0"}),
     "mtp-round-chain": ("MTP_ROUND_CHAIN", "0", "1",
@@ -170,7 +181,7 @@ QSA_SELECTORS = {
 PARTIAL_DEVICE_HITS_ARMS = {"topk-mid", "topk-mass", "resident-router", "mall-cold"}
 PAGED_KV_ARMS = {"kv-paged-prefill", "kv-page-candidates"}
 STREAMED_KV_ARMS = {"kv-hot", "kv-cold-q4"} | PAGED_KV_ARMS
-PLAIN_ONLY_ARMS = {"dense-t1-pair", "hc-up-pair", "mmvf-tile2-plain"}
+PLAIN_ONLY_ARMS = {"dense-t1-pair", "hc-up-pair", "hc-up-exact-q8", "mmvf-tile2-plain", "q6-head-reduce"}
 ISOLATED_MTP_ARMS = {"mtp-q4-ordered", "mtp-direct-rows", "mtp-round-chain"}
 PREFILL_LAYOUT_ARMS = {"qsa-score-slab"} | PAGED_KV_ARMS
 COMPUTE_WRAPPER = Path(__file__).with_name("RUN-WITH-GFX1101-COMPUTE-PROFILE.sh")
@@ -253,6 +264,19 @@ def pcie_fetch_rate(text, *, timed=True):
 
 def measured_candidate_dispatch(arm, side, diagnostic, draft):
     """Evidence of launch/capture selection, not a physical GPU parity claim."""
+    if arm == "q6-head-reduce":
+        prefix = "strata Q6 head reduce:"
+        lines = [line for line in diagnostic.splitlines() if line.startswith(prefix)]
+        require(lines == ([prefix + " gfx1101 2048x248320 T=1 rows=32"] if side == "B" else []),
+                "unexpected or missing Q6 head reduction")
+        return bool(lines)
+    if arm == "hc-up-exact-q8":
+        prefix = "strata HC Up exact Q8:"
+        expected = [prefix + " prepared 80 matrices, +178257920 bytes residency",
+                    prefix + " gfx1101 2048x256 T=1"] if side == "B" else []
+        lines = [line for line in diagnostic.splitlines() if line.startswith(prefix)]
+        require(lines == expected, "unexpected or missing exact HC Up residency or dispatch")
+        return bool(lines)
     if arm == "dense-t1-pair":
         marker = "strata dense T1: fused 2048x(8192+4096) gfx1101"
         lines = [line for line in diagnostic.splitlines() if line.startswith("strata dense T1:")]
@@ -990,6 +1014,8 @@ def validate(a, *, hash_cache=None, prompt_cache=None, header_cache=None):
     slots = getattr(a, "expert_cache_slots", None)
     if a.arm in PREFILL_LAYOUT_ARMS:
         require(slots is not None, "matched prefill arena comparison requires --expert-cache-slots")
+    if a.arm == "hc-up-exact-q8":
+        require(slots is not None, "exact HC Up trial requires matched --expert-cache-slots")
     if a.arm == "qsa-score-slab":
         require(a.max_context >= 131072, "compact QSA score comparison needs at least 128K context capacity")
     if slots is not None:

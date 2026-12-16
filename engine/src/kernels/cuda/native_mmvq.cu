@@ -10,6 +10,7 @@
 //   - Preserves all public signatures and dynamic env toggles (STRATA_Q8_WAVE, STRATA_DENSE_I8_TC_MIN_T, etc.).
 
 #include "strata/kernels/native_mmvq.hpp"
+#include "strata/kernels/q6_head_reduce.hpp"
 #include "strata/core/hip_wave32_primitives.cuh"
 #include "strata/common/rdna3_wave32_primitives.hpp"
 #include "mmvq_env.hpp"
@@ -596,6 +597,32 @@ std::size_t native_mmvq_weight_bytes(int ggml_type, int n_in, int n_out) {
 static int dense_i8_tc_min_t() {
     const char* e = std::getenv("STRATA_DENSE_I8_TC_MIN_T");
     return (e != nullptr && e[0] != '\0' && !mmvq_env_disabled(e)) ? std::max(1, mmvq_parse_env_int(e, 9)) : 9;
+}
+
+#if defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_HIP_GFX906)
+bool rdna_q6_head_reduce(const void*, const void*, float*, int32_t*, uint32_t*, void*);
+#endif
+
+bool try_q6_head_reduce(const void* w, const void* xq, float* scratch, int n_in, int n_out, int t,
+                        int32_t* out, uint32_t* flags, void* stream) {
+#if defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_HIP_GFX906)
+    // Do not skip either of the overrides ahead of rdna_q6k_mmvq in
+    // native_mmvq. Fallback must happen before the first launch.
+    if (!q6_head_reduce::shape_ok(n_in, n_out, t) || dense_i8_tc_min_t() <= 1 ||
+        native_q6_k_packed_enabled() || q6_packed_registry().count(w) != 0 ||
+        !rdna_q6_head_reduce(w, xq, scratch, out, flags, stream)) return false;
+    launch_check();
+    static const bool announced = [] {
+        std::fprintf(stderr, "strata Q6 head reduce: gfx1101 2048x248320 T=1 rows=32\n");
+        return true;
+    }();
+    (void) announced;
+    return true;
+#else
+    (void) w; (void) xq; (void) scratch; (void) n_in; (void) n_out; (void) t;
+    (void) out; (void) flags; (void) stream;
+    return false;
+#endif
 }
 
 #include "native_shared_q8_swiglu.cuh"

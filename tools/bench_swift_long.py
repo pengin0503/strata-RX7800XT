@@ -38,7 +38,7 @@ DEVICE_FILTERS = ("ROCR_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES", "CUDA_VISIBLE_D
 STANDALONE_ARMS = bench.STREAMED_KV_ARMS | bench.PREFILL_LAYOUT_ARMS | bench.DRAFT_PREFILL_ARMS | bench.FIXED_T3_ARMS | {
     "ple-copy", "ple-q8-transfer", "ple-q8-image", "ple-q8-groups", "lt-warm", "nibble-layer", "shelf-qsa-dense",
     "qsa-pair-reload", "ple-compact-plan", "ple-flight-join", "ple-dense-read",
-    "mtp-lookup-handoff", "h11p-iq3-wide", "gdn-register-l2",
+    "mtp-lookup-handoff", "h11p-iq3-wide", "gdn-register-l2", "hc-up-exact-q8",
 }
 ARMS = sorted(k for k, (flag, *_) in bench.ARMS.items() if flag and k not in STANDALONE_ARMS)
 

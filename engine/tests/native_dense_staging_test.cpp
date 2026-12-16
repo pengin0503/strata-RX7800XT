@@ -97,6 +97,20 @@ int main() {
         if (!bf16) expected.push_back(fixture::pattern(2, 0));
         std::printf("BF16 pack key=%d: %zu hints, %zu uploads\n", bf16, hints.size(), dense.tensor_count());
         CHECK(hints == expected);
+        // An incomplete original roster is not an exact candidate. No readback,
+        // upload or ordinary BF16 pointer changes may precede that rejection.
+        if (bf16) {
+            const auto original = dense.allocated_bytes();
+            const auto copies_before = staging_mock::copies;
+            const auto sync_copies_before = staging_mock::sync_copies;
+            const auto* canonical = table.find(key)->data;
+            CHECK(canonical != nullptr);
+            CHECK(!dense.load_exact_hc_up(shards, table, err));
+            CHECK(err == "an HC Up matrix of the 40-layer roster is absent");
+            CHECK(dense.allocated_bytes() == original && staging_mock::copies == copies_before &&
+                  staging_mock::sync_copies == sync_copies_before);
+            CHECK(table.find(key)->data == canonical && !table.find(q)->hc_up_exact_q8);
+        }
     }
     // Explicit reload applies its own range even to the otherwise replicated PLE key.
     CHECK(prepare(false));

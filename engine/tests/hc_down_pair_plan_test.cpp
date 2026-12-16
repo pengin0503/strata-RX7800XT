@@ -1,6 +1,7 @@
 // Host proof of Swift Down/Up paired CTA ownership and Q8_1 reduction order.
 #include "strata/kernels/hc_down_pair.hpp"
 #include "strata/kernels/hc_up_pair.hpp"
+#include "strata/kernels/hc_up_exact_q8.hpp"
 #include <array>
 #include <random>
 #include <cstdint>
@@ -84,7 +85,41 @@ void check_up() {
     std::printf("HC Up pair: full row coverage, Q8 ownership and 4096 sums (%d distinct float32 trees)\n", differed);
 }
 
+
+static void check_exact_up() {
+    namespace ex = strata::kernels::hc_up_exact_q8;
+    using namespace strata::kernels;
+    alignas(16) uint8_t planar[64]{};
+    uint16_t canonical = 1;
+    FusedGrArgs plain;
+    plain.w_up = &canonical;
+    auto exact = plain;
+    exact.up_exact_q8 = true;
+    exact.q8_up = planar;
+    for (int n = 1; n <= 16; ++n) {
+        auto a = exact;
+        check(ex::peel(a, n) == (n == 1 ? planar : nullptr), "T=1 only");
+        check(!a.q8_up && !a.up_exact_q8 && a.w_up == &canonical, "canonical fallback");
+    }
+    plain.q8_up = planar;
+    check(!ex::peel(plain, 1) && plain.q8_up == planar, "leave old Q8 route alone");
+    for (int mode = 0; mode < 5; ++mode) {
+        auto a = exact;
+        if (mode == 0) a.q8_up = planar + 1;
+        if (mode == 1) a.q8_up = nullptr;
+        if (mode == 2) a.up_fp16 = true;
+        if (mode == 3) a.q8_inject = planar;
+        if (mode == 4) a.s_up = &a.eps;
+        check(!ex::peel(a, 1) && !a.q8_up && !a.up_exact_q8, "strip ineligible exact view");
+    }
+    for (int f = 0; f < 16; ++f)
+        check(ex::eligible(f & 1, 2048, 4, 256, f & 2, f & 4, f & 8) == (f == 1), "architecture and flags");
+    check(!ex::eligible(true, 2560, 4, 320, false, false, false), "non-Swift fallback");
+
+}
+
 int main() {
+    check_exact_up();
     check_up();
     check(h::can_pair(true, true, 1, 2048, 4, 256, 2), "exact gfx1101 Swift shape with opt-in");
     check(!h::can_pair(false, true, 1, 2048, 4, 256, 2), "default-off");

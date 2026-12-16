@@ -31,6 +31,9 @@ struct FusedGrArgs {
     // In the alignment padding after apply. Only the RDNA Up reader
     // accepts this storage tag, shared by all rows of a verify window.
     bool up_fp16 = false;
+    // With this tag q8_up borrows the verified planar code/half-scale
+    // mirror of w_up. q8_down must be null; w_up stays canonical BF16.
+    bool up_exact_q8 = false;
     const float* bo_prev = nullptr;    ///< that half's block output, n_embd
     const float* inj_prev = nullptr;   ///< that half's injection, hc
     const float* w_norm = nullptr;     ///< (hc * n_embd) f32
@@ -57,12 +60,14 @@ struct FusedGrArgs {
     const float* s_up = nullptr;
 };
 
-static_assert(offsetof(FusedGrArgs, bo_prev) == 3 * sizeof(void*));  // FP16 tag stays in the existing alignment padding
+static_assert(offsetof(FusedGrArgs, bo_prev) == 3 * sizeof(void*));  // Up tags stay in the existing alignment padding
 
 bool fused_gr_supported(int64_t n_embd, int64_t hc, int64_t hc_lr);
 bool rdna_gr_enabled();
 /// Current device can consume an exact-FP16 Up alias in its RDNA GR reader.
 bool rdna_gr_up_fp16_supported();
+/// Current reader, geometry and flags admit a planar exact Up mirror.
+bool rdna_gr_up_exact_q8_supported();
 /// STRATA_HC_Q8: n int8 codes with one fp32 scale per 32 -> bf16 (the prompt path's GEMMs take bf16).
 void hc_q8_to_bf16(const void* codes, const float* scales, uint16_t* out, long long n, void* stream);
 void fused_gr_read(const FusedGrArgs& a, void* stream);

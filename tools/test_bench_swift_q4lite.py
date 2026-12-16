@@ -278,6 +278,51 @@ class SwiftBench(SwiftFiles):
                 self.assertEqual(cmd[cmd.index(flag) + 1], value)
             self.assertNotIn("--mtp-q4", cmd)
 
+    def test_q6_head_reduce_requires_actual_full_head_dispatch(self):
+        arm = "q6-head-reduce"
+        marker = "strata Q6 head reduce: gfx1101 2048x248320 T=1 rows=32"
+        env_a, env_b = bench.arm_env(arm)
+        self.assertEqual(env_b, env_a | {"STRATA_Q6_HEAD_REDUCE": "1"})
+        self.assertFalse(bench.measured_candidate_dispatch(arm, "A", "", 95324))
+        self.assertTrue(bench.measured_candidate_dispatch(arm, "B", marker, 95324))
+        for side, diag in (("A",marker), ("B",""), ("B",marker + "\n" + marker),
+                           ("B",marker.replace("rows=32","rows=16")),
+                           ("B",marker.replace("248320","95324"))):
+            with self.assertRaises(ValueError):
+                bench.measured_candidate_dispatch(arm, side, diag, 95324)
+        opts, _ = self.setup_inplace(95324)
+        self.assertEqual(self.run_bench(*opts, "--dry-run", "--arm", arm), 0, self.stderr.getvalue())
+        plan = json.loads(self.stdout.getvalue())
+        self.assertEqual(plan["commands"]["A"], plan["commands"]["B"])
+        for cmd in plan["commands"].values():
+            self.assertNotIn("--mtp", cmd)
+            self.assertEqual(cmd[cmd.index("--mtp-max-t") + 1], "1")
+
+    def test_exact_hc_up_requires_residency_dispatch_and_fixed_experts(self):
+        arm = "hc-up-exact-q8"
+        marker = "strata HC Up exact Q8: gfx1101 2048x256 T=1"
+        prepared = "strata HC Up exact Q8: prepared 80 matrices, +178257920 bytes residency"
+        valid = prepared + "\n" + marker
+        self.assertFalse(bench.measured_candidate_dispatch(arm, "A", "", 95324))
+        self.assertTrue(bench.measured_candidate_dispatch(arm, "B", valid, 95324))
+        for side, diag in (("A",valid), ("B",prepared), ("B",marker), ("B",valid + "\n" + marker),
+                           ("B",valid.replace("T=1","T=2")),
+                           ("B",valid.replace("178257920","178257919")),
+                           ("B",valid + "\nstrata HC Up exact Q8: inactive: mismatched")):
+            with self.assertRaises(ValueError):
+                bench.measured_candidate_dispatch(arm, side, diag, 95324)
+        opts, _ = self.setup_inplace(95324)
+        self.assertNotEqual(self.run_bench(*opts, "--dry-run", "--arm", arm), 0)
+        self.assertIn("--expert-cache-slots", self.stderr.getvalue())
+        self.assertEqual(self.run_bench(*opts, "--dry-run", "--arm", arm,
+                                        "--expert-cache-slots", "4000"), 0, self.stderr.getvalue())
+        plan = json.loads(self.stdout.getvalue())
+        self.assertEqual(plan["commands"]["A"], plan["commands"]["B"])
+        self.assertEqual(plan["env"]["B"], plan["env"]["A"] | {"STRATA_HC_EXACT_Q8": "1"})
+        for cmd in plan["commands"].values():
+            self.assertNotIn("--mtp", cmd)
+            self.assertEqual(cmd[cmd.index("--mtp-max-t") + 1], "1")
+
     def test_r6_arms_need_the_real_route(self):
         baseline = "strata prefill: gfx1101 GDN register L2 active=0 T=8192 C=8192 HK=16 HV=32"
         candidate = baseline.replace("active=0", "active=1")
@@ -1390,7 +1435,7 @@ print(f"strata PLE image: offset=0 tokens=4096 native=1 f16=0 low=0 expanded={3*
             if arm in bench.STREAMED_KV_ARMS:
                 self.paths["tokens"].write_text("2 " * 16386)
                 opts.extend(["--kv-resident", "8192"])
-            if arm in ("kv-paged-prefill", "kv-page-candidates"):
+            if arm in ("kv-paged-prefill", "kv-page-candidates", "hc-up-exact-q8"):
                 opts.extend(["--expert-cache-slots", "4000"])
             if arm == "qsa-score-slab":
                 opts.extend(["--expert-cache-slots", "4000", "--max-context", "131072"])

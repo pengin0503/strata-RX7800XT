@@ -107,6 +107,7 @@ if(STRATA_BUILD_HARDWARE_FREE_TESTS)
     guarded_head_test
     q6_head_dpp_layout_test
     hc_down_pair_plan_test
+    hc_exact_q8_plan_test
     greedy_split_test
     split_pool_index_test
     mtp_q4_packed_test

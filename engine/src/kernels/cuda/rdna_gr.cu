@@ -12,6 +12,7 @@
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/kernels/hc_down_pair.hpp"
 #include "strata/kernels/hc_up_pair.hpp"
+#include "strata/kernels/hc_up_exact_q8.hpp"
 #include "strata/kernels/q8_1_finite.hpp"
 #include "strata/kernels/rdna3_wddm_guard.hpp"
 #include "strata/kernels/verify_kernels.hpp"
@@ -31,7 +32,7 @@ namespace strata::kernels {
 
 bool rdna_gr_enabled();
 void rdna_gr_read_multi(const FusedGrArgs* a, int n_tok, float* scratch, void* stream,
-                        unsigned long long* sb = nullptr, int si = 0);
+                        unsigned long long* sb, int si, const uint8_t* exact_up);
 void rdna_gr_init();
 
 #if defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_HIP_GFX906)
@@ -452,8 +453,21 @@ __device__ __forceinline__ void q8_tail(const RdnaGr& m, int d0) {
     }
 }
 
-template <int T, bool A8 = false, bool F16 = false, int Cols = UC>
-__device__ __forceinline__ void up_body(const RdnaGr& m, const int bx) {
+// Each quad shares one FP16 scale per 32 consecutive signed codes. Keep
+// the original eight sequential FP32 FMAs and reduce the same lane tree.
+__device__ __forceinline__ float dot8_exact_q8(uint2 w, float scale, float4 x0, float4 x1, float a) {
+    const auto bf = [=](uint32_t word, int j) {
+        return __uint_as_float(hc_up_exact_q8::operand_bits(scale, word, j));
+    };
+    a = fmaf(bf(w.x, 0), x0.x, a); a = fmaf(bf(w.x, 1), x0.y, a);
+    a = fmaf(bf(w.x, 2), x0.z, a); a = fmaf(bf(w.x, 3), x0.w, a);
+    a = fmaf(bf(w.y, 0), x1.x, a); a = fmaf(bf(w.y, 1), x1.y, a);
+    a = fmaf(bf(w.y, 2), x1.z, a); a = fmaf(bf(w.y, 3), x1.w, a);
+    return a;
+}
+
+template <int T, bool A8 = false, bool F16 = false, int Cols = UC, bool Exact = false>
+__device__ __forceinline__ void up_body(const RdnaGr& m, const int bx, const uint8_t* exact_up = nullptr) {
     constexpr int Threads = Cols * HC * 4;
     static_assert(Cols == UC || (Cols == 32 && !A8 && T <= 3));
     __shared__ __align__(16) uint32_t loq[A8 ? T : 1][LR / 4];
@@ -473,7 +487,21 @@ __device__ __forceinline__ void up_body(const RdnaGr& m, const int bx) {
     uint4 w[UP_K];
     uint2 w8[UP_K];
     float d8[UP_K];
-    if constexpr (A8) {
+    uint32_t pairs[4];
+    if constexpr (Exact) {
+        static_assert(!F16 && !A8 && T == 1 && Cols == UC && UP_K == 8, "Swift exact Up layout");
+        // 256 one-byte codes/row, then eight FP16 scales per row after
+        // the code plane. Each lane reads exactly one pair of scales.
+        const auto* codes = reinterpret_cast<const uint2*>(exact_up + size_t(i) * LR);
+        const auto* scales = reinterpret_cast<const uint32_t*>(exact_up + D * LR);
+        const uint32_t lane = __ldg(scales + i * 4 + q);
+#pragma unroll
+        for (int u = 0; u < UP_K; ++u) w8[u] = ntload2(codes + q + 4 * u);
+        pairs[0] = __builtin_amdgcn_update_dpp(0, int(lane), 0x00, 0xf, 0xf, false);
+        pairs[1] = __builtin_amdgcn_update_dpp(0, int(lane), 0x55, 0xf, 0xf, false);
+        pairs[2] = __builtin_amdgcn_update_dpp(0, int(lane), 0xaa, 0xf, 0xf, false);
+        pairs[3] = __builtin_amdgcn_update_dpp(0, int(lane), 0xff, 0xf, 0xf, false);
+    } else if constexpr (A8) {
         const int8_t* qu = reinterpret_cast<const int8_t*>(m.a[0].w_up);
         const float* su = m.a[0].s_up;
         const uint2* w2 = reinterpret_cast<const uint2*>(qu + (size_t) i * LR);
@@ -530,7 +558,11 @@ __device__ __forceinline__ void up_body(const RdnaGr& m, const int bx) {
         for (int u = 0; u < UP_K; ++u) {
             const int j = (q + 4 * u) * 8;
             if constexpr (A8) a = fmaf(d8[u] * lod[k][j >> 5], (float) dot8i(w8[u], *reinterpret_cast<const uint2*>(&loq[k][j >> 2])), a);
-            else a = dot8_view<F16>(w[u], *reinterpret_cast<const float4*>(&lo[k][j]), *reinterpret_cast<const float4*>(&lo[k][j + 4]), a);
+            else if constexpr (Exact) {
+                const uint16_t h = uint16_t(pairs[u >> 1] >> ((u & 1) * 16));
+                a = dot8_exact_q8(w8[u], __half2float(__ushort_as_half(h)), *reinterpret_cast<const float4*>(&lo[k][j]),
+                                  *reinterpret_cast<const float4*>(&lo[k][j + 4]), a);
+            } else a = dot8_view<F16>(w[u], *reinterpret_cast<const float4*>(&lo[k][j]), *reinterpret_cast<const float4*>(&lo[k][j + 4]), a);
         }
         acc[k] = wsum4_xor(a);
     }
@@ -569,6 +601,11 @@ __device__ __forceinline__ void up_body(const RdnaGr& m, const int bx) {
 template <int T, bool A8 = false, bool F16 = false>
 __global__ void STRATA_GR_LAUNCH_BOUNDS(TH, 2) rdna_gr_up(RdnaGr m) {
     up_body<T, A8, F16>(m, blockIdx.x);
+}
+
+template <int T>
+__global__ void STRATA_GR_LAUNCH_BOUNDS(TH, 2) rdna_gr_up_exact_q8(RdnaGr m, const uint8_t* exact_up) {
+    up_body<T, false, false, UC, true>(m, blockIdx.x, exact_up);
 }
 
 template <int T, bool F16>
@@ -832,7 +869,8 @@ bool rdna_gr_is_gfx1101(int dev) {
 }
 
 template <int T>
-void launch_gr(const RdnaGr& m, cudaStream_t st, unsigned long long* sb, int si, int dev) {
+void launch_gr(const RdnaGr& m, cudaStream_t st, unsigned long long* sb, int si, int dev,
+               const uint8_t* exact_up = nullptr) {
     if (sb) gpu_stamp(sb, si, st);
     if (m.a[0].s_down != nullptr && m.a[0].s_up != nullptr) {
         constexpr int kFusedBlocks = (LR / (2 * WV) + 1) * 2 * HC;  // 168 blocks
@@ -918,8 +956,21 @@ void launch_gr(const RdnaGr& m, cudaStream_t st, unsigned long long* sb, int si,
             rdna_gr_up<T, false, F16><<<UB, TH, 0, st>>>(m);
         }
     };
-    if (m.a[0].up_fp16) up(std::true_type{});
-    else up(std::false_type{});
+    bool used_exact = false;
+    if constexpr (T == 1 && N == 2048 && LR == 256 && HC == 4) {
+        if (exact_up && hc_up_exact_q8::eligible(rdna_gr_is_gfx1101(dev), N, HC, LR, stream_opt, fine_up, paired_up)) {
+            rdna_gr_up_exact_q8<T><<<UB, TH, 0, st>>>(m, exact_up);
+            strata::dispatch::kernel(strata::dispatch::kHc, 46, 1, LR, D, T);
+            static std::atomic_flag noted = ATOMIC_FLAG_INIT;
+            if (!noted.test_and_set(std::memory_order_relaxed))
+                std::fprintf(stderr, "strata HC Up exact Q8: gfx1101 2048x256 T=1\n");
+            used_exact = true;
+        }
+    }
+    if (!used_exact) {
+        if (m.a[0].up_fp16) up(std::true_type{});
+        else up(std::false_type{});
+    }
     if (hc_up_pair::separate_pack(m.a[0].q8_mixed != nullptr, m.a[0].q8_cnt != nullptr, paired_up))
         rdna_gr_pack_rows<<<dim3(N / TH, T), TH, 0, st>>>(m);
 }
@@ -943,6 +994,13 @@ bool rdna_gr_up_fp16_supported() {
     return rdna_gr_is_gfx1101(dev);
 }
 
+bool rdna_gr_up_exact_q8_supported() {
+    return hc_up_exact_q8::eligible(rdna_gr_up_fp16_supported(), N, HC, LR,
+                                   rdna_gr_env_bool("STRATA_RDNA_GR_STREAM", false),
+                                   rdna_gr_env_bool("STRATA_RDNA_GR_FINE_UP", false),
+                                   rdna_gr_env_bool("STRATA_RDNA_GR_UP_PAIR", false));
+}
+
 void rdna_gr_init() {
     if (!rdna_gr_env_bool("STRATA_GR_FUSED", false)) return;
     int dev = 0;
@@ -962,7 +1020,7 @@ void rdna_gr_init() {
 }
 
 void rdna_gr_read_multi(const FusedGrArgs* a, int n_tok, float* scratch, void* stream,
-                        unsigned long long* sb, int si) {
+                        unsigned long long* sb, int si, const uint8_t* exact_up) {
     RdnaGr m;
     for (int t = 0; t < n_tok; ++t) m.a[t] = a[t];
     m.part = scratch;
@@ -978,7 +1036,7 @@ void rdna_gr_read_multi(const FusedGrArgs* a, int n_tok, float* scratch, void* s
     m.vec4_sum = a[0].q8_mixed && rdna_gr_is_gfx1101(dev) && mmvq_env_flag("STRATA_Q81_VEC4", true);
     cudaStream_t st = (cudaStream_t) stream;
     switch (n_tok) {
-        case 1: launch_gr<1>(m, st, sb, si, dev); break;
+        case 1: launch_gr<1>(m, st, sb, si, dev, exact_up); break;
         case 2: launch_gr<2>(m, st, sb, si, dev); break;
         case 3: launch_gr<3>(m, st, sb, si, dev); break;
         case 4: launch_gr<4>(m, st, sb, si, dev); break;
@@ -993,7 +1051,8 @@ void rdna_gr_read_multi(const FusedGrArgs* a, int n_tok, float* scratch, void* s
 
 bool rdna_gr_enabled() { return false; }
 bool rdna_gr_up_fp16_supported() { return false; }
-void rdna_gr_read_multi(const FusedGrArgs*, int, float*, void*, unsigned long long*, int) {}
+bool rdna_gr_up_exact_q8_supported() { return false; }
+void rdna_gr_read_multi(const FusedGrArgs*, int, float*, void*, unsigned long long*, int, const uint8_t*) {}
 void rdna_gr_init() {}
 
 #endif

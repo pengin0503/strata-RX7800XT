@@ -9,7 +9,7 @@ namespace staging_mock {
 struct Copy { void* dst; const void* src; size_t bytes; };
 inline std::deque<Copy> queue;
 inline bool fail_record = false, fail_stream = false;
-inline size_t pinned = 0, copies = 0, done = 0, syncs = 0;
+inline size_t pinned = 0, copies = 0, done = 0, syncs = 0, sync_copies = 0;
 inline void flush(size_t end) {
     while (done < end) {
         const Copy c = queue.front();
@@ -24,7 +24,7 @@ using cudaError_t = int;
 using cudaStream_t = void*;
 using cudaEvent_t = size_t*;
 constexpr int cudaSuccess = 0, cudaHostAllocDefault = 0, cudaEventDisableTiming = 2;
-constexpr int cudaStreamNonBlocking = 1, cudaMemcpyHostToDevice = 1;
+constexpr int cudaStreamNonBlocking = 1, cudaMemcpyHostToDevice = 1, cudaMemcpyDeviceToHost = 2;
 inline int cudaGetDevice(int* d) { *d = 0; return 0; }
 inline int cudaSetDevice(int) { return 0; }
 inline const char* cudaGetErrorString(int) { return "staging mock error"; }
@@ -63,4 +63,11 @@ inline int cudaMemcpyAsync(void* dst, const void* src, size_t bytes, int, cudaSt
     staging_mock::queue.push_back({dst, src, bytes});
     ++staging_mock::copies;
     return 0;
+}
+
+inline int cudaMemcpy(void* dst, const void* src, size_t bytes, int) {
+    if (!staging_mock::queue.empty()) std::abort();
+    std::memcpy(dst, src, bytes);
+    ++staging_mock::sync_copies;
+    return cudaSuccess;
 }

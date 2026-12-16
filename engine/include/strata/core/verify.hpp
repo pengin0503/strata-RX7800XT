@@ -438,6 +438,8 @@ public:
     /// Only for a single serial verifier (before init). Separate from the
     /// experimental env switch; the caller asserts there is no slot/pipeline.
     void allow_gdn_commit_log(bool on) { gdn_commit_log_allowed_ = on; }
+    uint64_t gdn_replay_windows() const { return gdn_replay_windows_; }
+    uint64_t gdn_replay_rows() const { return gdn_replay_rows_; }
     uint64_t recorded_gdn_commits() const { return recorded_gdn_commits_; }  // multi-row windows only
     /// Plan v0.3 P6: how the PCIe share of the misses reaches the GPU: 0 = DMA into staging (the copy engine works
     /// beside the CPU; best when the CPU is compute-bound, the i-quants), 1 = the grouped kernel reads the mapped
@@ -808,6 +810,8 @@ private:
     float* gdn_commit_log_ = nullptr;
     bool gdn_commit_log_allowed_ = false;
     bool gdn_commit_log_used_ = false;
+    bool gdn_replay_prefix_ = false;   // set once at init, never sampled between groups
+    uint64_t gdn_replay_windows_ = 0, gdn_replay_rows_ = 0;
     uint64_t recorded_gdn_commits_ = 0;
     float *z_ = nullptr, *y_ = nullptr, *y_dummy_ = nullptr;
     float *qfull_ = nullptr, *qcur_ = nullptr, *kcur_ = nullptr, *vcur_ = nullptr, *idx_raw_L_ = nullptr;

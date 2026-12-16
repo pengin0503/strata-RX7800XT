@@ -771,6 +771,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         : strata::kernels::moe_hit_grouped_scratch_bytes((int64_t) (T * K), g.n_embd, g.n_ff);
 
     bool record_gdn_commit = false;
+    gdn_replay_prefix_ = false;
 #if defined(__linux__) && defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
     if (gdn_commit_log_allowed_ && env_opt_bool("STRATA_GDN_COMMIT_FACTORS") == 1 &&
         env_opt_bool("STRATA_GDN_ROLLING_COMMIT") == 1 && env_opt_bool("STRATA_GDN_FUSE_HISTORY") == 1 &&
@@ -782,6 +783,12 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         const auto ce = cudaGetDeviceProperties(&p, device_);
         if (ce != cudaSuccess) (void) cudaGetLastError();
         record_gdn_commit = ce == cudaSuccess && std::strncmp(p.gcnArchName, "gfx1101", 7) == 0;
+        // A replay receipt represents the 30 GDN layers once each. No
+        // partial stage, repeated Alesha core, or alternate state shape.
+        gdn_replay_prefix_ = record_gdn_commit && kernels::gfx_arch_is(p.gcnArchName, "gfx1101") &&
+            p.warpSize == 32 && ss.alesha_loop == nullptr && lb_ == 0 && le_ == g.n_layers &&
+            N == 2048 && g.n_layers == 40 && nG == 30 && HV == 32 && g.ssm_k_heads == 16 &&
+            C == 8192 && env_opt_bool("STRATA_GDN_REPLAY_PREFIX") == 1;
     }
 #endif
     // ---- the device arena: the same sequence counted, then carved (coalescing all small scratch cudaMallocs)

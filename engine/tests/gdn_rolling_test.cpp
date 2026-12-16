@@ -5,6 +5,7 @@
 #include "strata/kernels/gdn_commit_log.hpp"
 #include "strata/core/serve_stop_bound.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdio>
@@ -79,6 +80,60 @@ void reference(Column& s, const float* k, float v, float g, float beta) {
     for (int i = 0; i < 128; ++i) sum[i/32] = std::fma(s[i], k[i], sum[i/32]);
     const float delta = (v - g * (sum[0] + sum[1] + sum[2] + sum[3])) * beta;
     for (int i = 0; i < 128; ++i) s[i] = std::fma(g, s[i], k[i] * delta);
+}
+
+// Group A records [0, first) but never publishes state.  Group B starts
+// at the same state, rebuilds that prefix from the log and runs the tail
+// normally.  Poison every unused log word: confusing a group, head, row,
+// or column must affect the value rather than happen to read another zero.
+int check_verifier_replay() {
+    namespace log = strata::kernels::gdn_commit_log;
+    constexpr int hk = 16, hv = 32, rows = 16, c = 128 * (2 * hk + hv);
+    std::vector<float> h(rows * c);
+    for (int i = 0; i < int(h.size()); ++i) h[i] = float((i * 59 + 17) % 127 - 63) / 512;
+    std::vector<float> record(rows * log::stride(hv), NAN);
+    int cases = 0;
+    for (int t = 1; t <= rows; ++t) {
+        const int first = (t + 1) / 2;
+        CHECK(log::prefix_rows(true, 2, t) == (t == 1 ? 0 : first));
+        CHECK(!log::prefix_rows(false, 2, t));
+        CHECK(!log::prefix_rows(true, 1, t));
+        CHECK(!log::prefix_rows(true, 3, t));
+        if (t < 2) continue;
+        for (int head : {0, 1, 15, 16, 31}) for (int col : {0, 31, 32, 63, 64, 95, 96, 127}) {
+            const int qh = STRATA_GDN_QH(head, hk, hv);
+            Column base{}, control{}, got{};
+            for (int r = 0; r < 128; ++r) base[r] = float((r + col + head) % 117 - 61) / 256;
+            control = got = base;
+            std::fill(record.begin(), record.end(), NAN);
+            for (int j = 0; j < t; ++j) {
+                const float* k = h.data() + j * c + (hk + qh) * 128;
+                const float v = h[j * c + (2 * hk + head) * 128 + col];
+                const float decay = std::exp(-0.03125f * (1 + j)), b = float(j + 2) / 23;
+                if (j < first) {
+                    float dot[4]{};
+                    for (int r = 0; r < 128; ++r) dot[r / 32] = std::fma(control[r], k[r], dot[r / 32]);
+                    const float d = (v - decay * (dot[0] + dot[1] + dot[2] + dot[3])) * b;
+                    // Independent packed layout (not the reader's helpers).
+                    record[j * hv * 129 + head * 128 + col] = d;
+                    record[j * hv * 129 + hv * 128 + head] = decay;
+                    for (int rg = 0; rg < 4; ++rg) {
+                        const auto src = log::prefix_words(j, c, hk, hv, head, qh, rg, col);
+                        for (int lane = 0; lane < 32; ++lane) {
+                            auto& x = got[rg * 32 + lane];
+                            x = log::apply(x, record[src.decay], h[src.key + lane], record[src.delta]);
+                        }
+                    }
+                } else {
+                    reference(got, k, v, decay, b);
+                }
+                reference(control, k, v, decay, b);
+                CHECK(std::memcmp(got.data(), control.data(), sizeof(got)) == 0);
+                ++cases;
+            }
+        }
+    }
+    return cases;
 }
 
 // Verify writes factors, not state. Test invalidated windows, each
@@ -193,6 +248,7 @@ int check(int hk, int hv) {
 
 int main() {
     check_guard();
+    std::printf("%d split-window replay column steps OK\n", check_verifier_replay());
     const int logged_cases = check_recorded_factors();
     check_history(1, 384);
     check_history(6, 1281);

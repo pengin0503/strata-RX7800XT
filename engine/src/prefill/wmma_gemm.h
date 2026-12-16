@@ -66,8 +66,10 @@ bool strata_wmma_gemm_bf16(const uint16_t* X, const uint16_t* W, float* Y,
                            void* stream = nullptr);
 
 
-// gfx1101 native shared SwiGLU: same FP16 S23 PFG products into one FP16 image.
 #if defined(STRATA_WMMA_GFX11)
+// Indexer-query projection only: X[t,2048], W[512,2048], Y[t,512].
+bool strata_wmma_qsa_query_bf16(const uint16_t* x, const uint16_t* w, float* y, int64_t t, void* stream);
+// gfx1101 native shared SwiGLU: same FP16 S23 PFG products into one FP16 image.
 bool strata_pf_shared_pfg_available();
 bool strata_pf_shared_pfg_f16(const uint16_t* x, const uint16_t* wg, const uint16_t* wu, uint16_t* h,
                              int64_t t, int64_t ldw, void* stream);

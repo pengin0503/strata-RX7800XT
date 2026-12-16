@@ -605,6 +605,22 @@ static inline bool strata_wmma_gemm_dispatch(const uint16_t* X, const uint16_t* 
     return hipGetLastError() == hipSuccess;
 }
 
+// Accept only the baseline's native BF16 64x64 four-wave variant. A
+// suffix may change hipBLASLt's selected algorithm, so never shorten a
+// matrix and then let a generic GEMM select a different implementation.
+bool strata_wmma_qsa_query_bf16(const uint16_t* x, const uint16_t* w, float* y, int64_t t, void* stream) {
+    const char* enabled = std::getenv("STRATA_WMMA_GEMM");
+    const char* bf16 = std::getenv("STRATA_WMMA_BF16");
+    if (!enabled || std::strcmp(enabled, "1") || (bf16 && std::strcmp(bf16, "1")) ||
+        !x || !w || !y || ((uintptr_t(x) | uintptr_t(w) | uintptr_t(y)) & 15u) ||
+        t < 64 || t > (1LL << 30) || rdna3_wmma_swizzle_enabled() || wmma_gemm_v2_mode() > 0 ||
+        !strata_wmma_gfx11_device(true)) return false;
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+    if (wmma_use_unsloth()) return false;
+#endif
+    return strata_wmma_gemm_dispatch<__bf16>(x, w, y, t, 512, 2048, 512, 0.f, stream);
+}
+
 bool strata_wmma_gemm_f16(const uint16_t* X, const uint16_t* W, float* Y,
                           int64_t T, int64_t N, int64_t K, int64_t ldy, float beta,
                           void* stream) {

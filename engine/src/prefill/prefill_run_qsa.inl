@@ -24,7 +24,32 @@
                     if (!kva_state_only && !native_proj(m.gemm, wq, m.mixed_h, m.Qf, T, v.name("attn_q.weight"), err)) return false;
                     pt.mark(kPfQsaIdxG, cs);   // STRATA_PREFILL_TIMING: "qsa proj" is the k, v and q projections
                     if (!bf16_proj(m.gemm, wik, m.mixed_bf, m.idx_raw, T, v.name("indexer.k_proj.weight"), err, 0, m.mixed_bf_lo)) return false;
-                    if (!kva_state_only && !dense_qsa_all && !bf16_proj(m.gemm, wiq, m.mixed_bf, m.q_idx, T, v.name("indexer.q_proj.weight"), err, 0, m.mixed_bf_lo)) return false;
+                    // Keys always cover the full chunk. For a mixed chunk the
+                    // indexer query has no user before the first scored batch.
+                    auto query = qsa_query_span(p0, T, dense_qsa_all ? T : 0, N, kIdxQW);
+                    if (!kva_state_only && !dense_qsa_all) {
+                        bool projected = false;
+#if defined(STRATA_USE_HIP) && defined(STRATA_WMMA_GFX11) && defined(__linux__)
+                        if (query_dead && !tp_on && m.mixed_bf && m.q_idx && wiq->resident && wiq->data &&
+                            wiq->kind == core::WeightKind::Bf16InF32 &&
+                            !wiq->hc_fp16 && !wiq->q8_scale && wiq->ne0 == N && wiq->ne1 == kIdxQW &&
+                            wiq->elements == N * kIdxQW && wiq->bytes == N * kIdxQW * sizeof(uint16_t)) {
+                            const int64_t skip = suffix_mode ? query_dead : 0;
+                            const auto candidate = qsa_query_span(p0, T, skip, N, kIdxQW);
+                            if (strata_wmma_qsa_query_bf16(m.mixed_bf + candidate.x0, (const uint16_t*) wiq->data,
+                                                           m.q_idx + candidate.q0, candidate.rows, m.cs)) {
+                                query = candidate;
+                                projected = true;
+                                std::fprintf(stderr, "strata prefill: QSA query suffix mode=%d layer=%lld pos=%lld rows=%lld "
+                                                     "dead=%lld skipped=%lld projected=%lld\n",
+                                             suffix_mode, (long long) qsa_index, (long long) p0, (long long) T,
+                                             (long long) query_dead, (long long) skip, (long long) query.rows);
+                            }
+                        }
+#endif
+                        if (!projected && !bf16_proj(m.gemm, wiq, m.mixed_bf, m.q_idx, T,
+                                                     v.name("indexer.q_proj.weight"), err, 0, m.mixed_bf_lo)) return false;
+                    }
                     pt.mark(kPfQsaPrep, cs);
                     if (run_qsa_fuse_nr) {
                         rms_rope_rows(m.Kc, kKvW, kHeadDim, m.Kc, kKvW, (const float*) wkn->data, T, kNKv, kHeadDim, EPS, p0, strata::kernels::rope_scaling(), m.cs);
@@ -57,7 +82,7 @@
                     // about 0.24 GB/s, 50 us a prompt token); STRATA_KV_HOST_DMA=0 gives the kernel's stores back.
                     run_qsa_kv_append(m, st, s, T, p0, staged, cs);
                     if (staged) pf_step("reading the prompt (batched, step sync): the K/V append at layer", l);
-                    if (!run_qsa_q_and_indexer_prep(m, st, s, wqn, wiqn, wikn, T, p0, cs, !dense_qsa_all, pt, err, {m.steps_host.data(), m.steps_dev})) return false;
+                    if (!run_qsa_q_and_indexer_prep(m, st, s, wqn, wiqn, wikn, T, p0, cs, query, pt, err, {m.steps_host.data(), m.steps_dev})) return false;
                     // KVA: the KV pages and the indexer's keys/pool are complete for this chunk.  Nothing that
                     // reads them (query side, selection, attention, output projection, the MoE half) has a
                     // consumer left, so the layer ends here.

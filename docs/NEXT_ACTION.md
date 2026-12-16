@@ -54,6 +54,11 @@ The [Prefill reuse follow-up](research/SWIFT_PREFILL_REUSE_2026_12_16.md)
 starts with direct compact S23, immutable QSA step records and pooled
 score inputs. Compare each separately against the same reader and layout.
 
+The [arithmetic-elision follow-up](research/SWIFT_COMPUTE_ELISION_2026_12_16.md)
+isolates dead indexer-query rows in mixed Prefill and repeated GDN state–key
+products in split verification. Check the dispatched rows and exact outputs
+before crediting any change in TTFT or Decode throughput.
+
 
 ## Swift cache and kernel validation — 2026-12-15
 

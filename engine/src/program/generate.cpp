@@ -22567,6 +22567,7 @@ int main(int argc, char** argv) {
 #endif
             if (df2_trace != nullptr) std::fprintf(df2_trace, "# request prompt %lld df2 %d spec %d\n", (long long) n, req_df2 ? 1 : 0, S_mtp);
             const auto gdn_log_start = ver.recorded_gdn_commits();
+            const auto gdn_windows_start = ver.gdn_replay_windows(), gdn_rows_start = ver.gdn_replay_rows();
             while (!pl_ran && !cancelled && produced_n < cap_now()) {
                 // Admission leaves eight spare cells, not necessarily the
                 // full 12/16 of a wide lookup. Limit the proposal, learning
@@ -23186,6 +23187,9 @@ int main(int argc, char** argv) {
             }
             if (const auto logged = ver.recorded_gdn_commits() - gdn_log_start; logged > 0)
                 std::fprintf(stderr, "strata GDN: recorded-factor multi-row decode commits=%llu\n", (unsigned long long) logged);
+            if (const auto windows = ver.gdn_replay_windows() - gdn_windows_start; windows > 0)
+                std::fprintf(stderr, "strata GDN: replayed-prefix multi-row decode windows=%llu rows=%llu\n",
+                             (unsigned long long) windows, (unsigned long long) (ver.gdn_replay_rows() - gdn_rows_start));
             report_wide_lookup_chain(wide_chain_use);
             if (mtp_lookup_on)
                 std::fprintf(stderr, "strata MTP lookup: %lld neural rounds bypassed (serve)\n", (long long) mtp_lookup.bypasses());
@@ -24959,6 +24963,7 @@ int main(int argc, char** argv) {
         auto drain = [] { return cudaDeviceSynchronize() == cudaSuccess; };
 #endif
         const auto gdn_log_start = ver.recorded_gdn_commits();
+        const auto gdn_windows_start = ver.gdn_replay_windows(), gdn_rows_start = ver.gdn_replay_rows();
         const char* wall_env = native_pack ? std::getenv("STRATA_DECODE_WALL_RECEIPT") : nullptr;
         const bool record_decode_wall = wall_env && std::strcmp(wall_env, "1") == 0;
         const int64_t emitted_before = static_cast<int64_t>(produced.size());
@@ -25306,6 +25311,9 @@ int main(int argc, char** argv) {
         }
         if (const auto logged = ver.recorded_gdn_commits() - gdn_log_start; logged > 0)
             std::fprintf(stderr, "strata GDN: recorded-factor multi-row decode commits=%llu\n", (unsigned long long) logged);
+        if (const auto windows = ver.gdn_replay_windows() - gdn_windows_start; windows > 0)
+            std::fprintf(stderr, "strata GDN: replayed-prefix multi-row decode windows=%llu rows=%llu\n",
+                         (unsigned long long) windows, (unsigned long long) (ver.gdn_replay_rows() - gdn_rows_start));
         report_wide_lookup_chain(wide_chain_use);
         if (fixed_t3) mtp.report_fixed_t3();
         if (mtp_lookup_on)

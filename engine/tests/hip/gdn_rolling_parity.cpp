@@ -203,7 +203,7 @@ void benchmark(hipStream_t stream) {
 // Two captured equal-state verifiers and two captured commits. Change
 // n_keep after capture, advance across requests, and keep no row on
 // selected windows. A missing recorded factor is poisoned, not zeroed.
-void run_recorded(int t, bool split, hipStream_t stream) {
+void run_recorded(int t, bool split, hipStream_t stream, bool replay = false, bool pack = false) {
     constexpr int hk = 16, hv = 32, layers = 2, max_t = 16;
     constexpr int c = 128 * (2 * hk + hv), conv = 128 * hv * 128, stride = conv + 3 * c;
     constexpr int hs = max_t * c, gb = max_t * hv, y_words = max_t * hv * 128;
@@ -212,7 +212,11 @@ void run_recorded(int t, bool split, hipStream_t stream) {
     Buffer h(hs * layers, 1), qkv(hs * layers, 11), gate(gb * layers, 12), beta(gb * layers, 3);
     Buffer initial(state_words, 19), a(state_words, 41), b(state_words, 57);
     Buffer z(y_words, 67), gamma(128, 71), out_a(y_words * layers, 77), out_b(y_words * layers, 83);
-    Buffer log(log_words * layers, 89);
+    Buffer log(log_words * layers, 89), control_log(log_words * layers, 97);
+    // Packed output is group-relative even though Y and the log are window-relative.
+    constexpr size_t row_words = hv * 128 / 32 * 9; // 36 B per q8_1 block
+    Buffer qa(row_words * max_t * layers, 39), qb(row_words * max_t * layers, 43);
+    const int boundary = replay ? (t + 1) / 2 : (split && t > 2 ? t - 1 : 0);
     CHECK(setenv("STRATA_GDN_SPLIT", split ? "1" : "0", 1) == 0);
     CHECK(setenv("STRATA_GDN_ROLLING_COMMIT", "1", 1) == 0);
     CHECK(setenv("STRATA_GDN_FUSE_HISTORY", "1", 1) == 0);
@@ -228,11 +232,20 @@ void run_recorded(int t, bool split, hipStream_t stream) {
         for (int layer = 0; layer < layers; ++layer) {
             // Split window with a final group of one row: this takes the
             // generic producer even when the first group took split.
-            const int start_second = split && t > 2 ? t - 1 : 0;
+            const int start_second = boundary;
             const auto record = [&](int first, int end) {
+                auto* factors = arm ? log.p : replay ? control_log.p : nullptr;
+                if (factors) factors += layer * log_words;
+                void* q = pack ? (arm ? qb.p : qa.p) + (layer * max_t + first) * row_words : nullptr;
+                if (replay && arm && first) {
+                    k::gdn_commit_log::step_tail(st + layer * stride, h.p + layer * hs, c, gate.p + layer * gb,
+                                                 beta.p + layer * gb, z.p, gamma.p, 1e-6f, y + layer * y_words,
+                                                 hk, hv, end, stream, first, q, factors);
+                    return;
+                }
                 k::gdn_step_norm_multi(st + layer * stride, h.p + layer * hs, c, gate.p + layer * gb, beta.p + layer * gb,
                                        z.p, gamma.p, 1e-6f, y + layer * y_words, hk, hv, end, nullptr, stream, first,
-                                       nullptr, arm ? log.p + layer * log_words : nullptr);
+                                       q, factors);
             };
             if (start_second > 0) record(0, start_second);
             record(start_second, t);
@@ -253,6 +266,15 @@ void run_recorded(int t, bool split, hipStream_t stream) {
     for (int epoch = 0; epoch <= t + 4; ++epoch) {
         const int n = epoch <= t ? epoch : (epoch == t + 1 ? 0 : epoch == t + 2 ? -1 : epoch == t + 3 ? max_t + 1 : t);
         HIP_OK(hipMemsetAsync(log.p, 0xff, log_words * layers * sizeof(float), stream));
+        if (replay) {
+            HIP_OK(hipMemsetAsync(control_log.p, 0xfe, log_words * layers * sizeof(float), stream));
+            HIP_OK(hipMemsetAsync(out_a.p, 0xfe, y_words * layers * sizeof(float), stream));
+            HIP_OK(hipMemsetAsync(out_b.p, 0xff, y_words * layers * sizeof(float), stream));
+            if (pack) {
+                HIP_OK(hipMemsetAsync(qa.p, 0xca, row_words * max_t * layers * sizeof(float), stream));
+                HIP_OK(hipMemsetAsync(qb.p, 0xcb, row_words * max_t * layers * sizeof(float), stream));
+            }
+        }
         HIP_OK(hipGraphLaunch(verify_exec[0], stream));
         HIP_OK(hipGraphLaunch(verify_exec[1], stream));
         HIP_OK(hipStreamSynchronize(stream));
@@ -261,6 +283,16 @@ void run_recorded(int t, bool split, hipStream_t stream) {
             HIP_OK(hipMemcpy(out_ref.data(), out_a.p + layer * y_words, y_bytes, hipMemcpyDeviceToHost));
             HIP_OK(hipMemcpy(out_got.data(), out_b.p + layer * y_words, y_bytes, hipMemcpyDeviceToHost));
             CHECK(std::memcmp(out_ref.data(), out_got.data(), y_bytes) == 0);
+            if (replay) {
+                const auto same = [&](const float* left, const float* right, size_t nwords) {
+                    std::vector<float> a_cpu(nwords), b_cpu(nwords);
+                    HIP_OK(hipMemcpy(a_cpu.data(), left, nwords * 4, hipMemcpyDeviceToHost));
+                    HIP_OK(hipMemcpy(b_cpu.data(), right, nwords * 4, hipMemcpyDeviceToHost));
+                    CHECK(std::memcmp(a_cpu.data(), b_cpu.data(), nwords * 4) == 0);
+                };
+                same(control_log.p + layer * log_words, log.p + layer * log_words, t * k::gdn_commit_log::stride(hv));
+                if (pack) same(qa.p + layer * max_t * row_words, qb.p + layer * max_t * row_words, t * row_words);
+            }
         }
         HIP_OK(hipMemcpyAsync(keep, &n, sizeof(n), hipMemcpyHostToDevice, stream));
         HIP_OK(hipGraphLaunch(commit[0].exec, stream));
@@ -281,13 +313,14 @@ void run_recorded(int t, bool split, hipStream_t stream) {
 
 int main(int argc, char** argv) {
     CHECK(argc == 2 || argc == 3);
+    const bool replay = std::strcmp(argv[1], "prefix") == 0;
     const bool recorded = std::strcmp(argv[1], "recorded") == 0;
     const bool fuse = std::strcmp(argv[1], "fused") == 0;
     const bool bench = argc == 3;
     CHECK(!bench || (fuse && std::strcmp(argv[2], "--bench") == 0));
     const bool layers = fuse || std::strcmp(argv[1], "layers") == 0;
     const bool split = std::strcmp(argv[1], "split") == 0;
-    CHECK(recorded || layers || split || std::strcmp(argv[1], "step") == 0);
+    CHECK(replay || recorded || layers || split || std::strcmp(argv[1], "step") == 0);
     CHECK(setenv("STRATA_GDN_SPLIT", split ? "1" : "0", 1) == 0);
     CHECK(setenv("STRATA_GDN_COMMIT_SPLIT", "1", 1) == 0);
     CHECK(setenv("STRATA_DBG_GDN", "0", 1) == 0);
@@ -303,6 +336,14 @@ int main(int argc, char** argv) {
     CHECK(std::strncmp(props.gcnArchName, "gfx1101", 7) == 0 && props.warpSize == 32);
     hipStream_t stream;
     HIP_OK(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking));
+    if (replay) {
+        for (int t : {2, 3, 4, 5, 8, 9, 12, 15, 16})
+            for (bool split_gdn : {false, true}) for (bool pack : {false, true})
+                run_recorded(t, split_gdn, stream, true, pack);
+        HIP_OK(hipStreamDestroy(stream));
+        std::puts("GDN split-window factor replay: outputs, q8_1, log and commits bitwise equal");
+        return 0;
+    }
     if (recorded) {
         for (int t : {1, 3, 5, 8, 16})
             for (bool group_split : {false, true}) run_recorded(t, group_split, stream);

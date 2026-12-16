@@ -63,6 +63,58 @@ void stripe_case(int ctx, int rows, int pitch) {
         std::printf("QSA score stripe ctx=%d rows=%d reference=%llu B stripe=%llu B\n", ctx, rows,
                     (unsigned long long) stock, (unsigned long long) (staged + pooled + dead));
 }
+// The projection and its RMS/RoPE reuse the original chunk buffers. A partial
+// batch straddling the identity cutoff still consumes *all* its input rows.
+void query_suffix() {
+    using namespace strata::kernels;
+    const auto slab = qsa_score_slab(2050, 256, false);
+    CHECK(!qsa_query_dead_rows(slab, nullptr, 8191, 2051));
+    int schedules = 0;
+    for (int p0 : {0, 1, 3, 4, 257, 511, 1024, 1987, 2049, 2051})
+        for (int t : {1, 64, 255, 256, 2051, 2052, 2111, 2112, 2113, 4097, 8191}) {
+            std::vector<int32_t> steps(t * kStepCount);
+            for (int i = 0; i < t; ++i) {
+                auto* step = steps.data() + i * kStepCount;
+                step[kStepPos] = p0 + i;
+                step[kStepNKv] = p0 + i + 1;
+                step[kStepWidth] = std::min(2051, p0 + i + 1);
+                step[kStepNBid] = (p0 + i + 1) / 4;
+            }
+            for (bool compact : {false, true}) for (int batch : {16, 33, 64, 127, 256}) {
+                auto plan = qsa_score_slab(2570, batch, compact);
+                const auto dense = qsa_dense_score_free_prefix(steps.data(), t, 2051);
+                const auto dead = qsa_query_dead_rows(plan, steps.data(), t, dense);
+                int live = t;
+                for (int r = 0; r < t;) {
+                    auto nb = qsa_score_batch(plan, steps.data(), t, r).rows;
+                    CHECK(nb > 0);
+                    if (p0 + r + nb > 2051) { live = r; break; }
+                    r += int(nb);
+                }
+                const int expected = live == t || t - live < 64 ? 0 : (live / 64) * 64;
+                CHECK(dead == expected);
+                CHECK(dead % 64 == 0 && dead <= live);
+                // Recover each projected row and the absolute RoPE position
+                // from the actual slice, including a short final WMMA tile.
+                const auto span = qsa_query_span(p0, t, dead, 2048, 512);
+                CHECK(span.rows + dead == t);
+                CHECK(span.x0 == dead * 2048 && span.q0 == dead * 512);
+                for (int64_t local = 0; local < span.rows; ++local) {
+                    const auto i = (span.q0 / 512) + local;
+                    CHECK(i == span.x0 / 2048 + local);
+                    CHECK(span.pos + local == steps[i * kStepCount + kStepPos]);
+                }
+                if (!p0 && batch == 256 && t == 8191) {
+                    CHECK(dead == 2048 && span.rows == 6143);
+                    CHECK((t / 64 + 1 - (span.rows / 64 + 1)) * 8 == 256);
+                    CHECK(dead * 2048 * 512 * 10 == 21474836480LL);
+                }
+                ++schedules;
+            }
+        }
+    std::printf("%d mixed QSA indexer-query schedules checked\n", schedules);
+}
+
 void score_stripe() {
     CHECK(!Stripe::eligible(31, 2049, 2049));
     CHECK(!Stripe::eligible(257, 2049, 2049));
@@ -79,6 +131,7 @@ void score_stripe() {
 
 int main() {
     score_stripe();
+    query_suffix();
     CHECK(qsa_pair_reload_layout(0x10000, 0x10000, 4, 2, 512, 256, 512, 256));
     CHECK(qsa_pair_reload_layout(0x10000, 0x40000, 4, 16, 8192, 512, 4096, 256));
     CHECK(!qsa_pair_reload_layout(0x10000, 0x10004, 1, 1, 256, 256, 256, 256));

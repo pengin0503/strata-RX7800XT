@@ -467,7 +467,28 @@ __device__ __forceinline__ void gdn_q8_1_store(GdnQ81* __restrict__ xq, size_t i
     if ((idx & 31) == 0) xq[idx >> 5].ds = q8_1_ds(d, sum);   // #606: clamped (the QFUSE path bypassed the finite helper)
 }
 
-template <bool ALL_OUT, bool Q, bool Record = false>
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+// Group B still starts from the untouched original state. Apply A's
+// already-rounded factors in temporal order in registers: no second
+// K^T S dot, cross-wave reduction, exponentiation or delta evaluation.
+// Both the 32-column split and 128-column generic mapping have a full
+// Wave32 within each row group. Each wave supplies its own 32 K values.
+__device__ __forceinline__ void gdn_replay_prefix(float (&s)[RPG], const float* hbuf, int C,
+                                                   const float* log, int first, int h_k, int h_v,
+                                                   int head, int qh, int rg, int col) {
+#pragma unroll 1
+    for (int t = 0; t < first; ++t) {
+        const auto src = gdn_commit_log::prefix_words(t, C, h_k, h_v, head, qh, rg, col);
+        const float key = __ldg(hbuf + src.key + (col & 31));
+        const float g = __ldg(log + src.decay), d = __ldg(log + src.delta);
+#pragma unroll
+        for (int r = 0; r < RPG; ++r)
+            s[r] = gdn_commit_log::apply(s[r], g, gdn_key_lane(key, r), d);
+    }
+}
+#endif
+
+template <bool ALL_OUT, bool Q, bool Record = false, bool Replay = false>
 __global__ void STRATA_GDN_STEP_LB gdn_step_norm_multi_kernel(float* __restrict__ state,
                                                                      const float* __restrict__ hbuf, int C,
                                                                      const float* __restrict__ gate,
@@ -502,6 +523,23 @@ __global__ void STRATA_GDN_STEP_LB gdn_step_norm_multi_kernel(float* __restrict_
     const int qh = STRATA_GDN_QH(head, h_k, h_v);
     const int qk = S * h_k;             // q at [0, qk), k at [qk, 2qk), v at [2qk, ...)
     const int value_dim = S * h_v;
+    // Rebase only the new specialization. Existing kernels retain their
+    // original loop, output and two-strip indexing. The tail starts at
+    // local row zero, but replay reads the unshifted producer prefix.
+    static_assert(!Replay || (Record && ALL_OUT));
+    const float* prefix_h = hbuf;
+    const float* prefix_log = commit_log;
+    const int prefix = t_out_begin;
+    if constexpr (Replay) {
+        hbuf += size_t(prefix) * C;
+        gate += size_t(prefix) * h_v;
+        beta += size_t(prefix) * h_v;
+        y += size_t(prefix) * value_dim;
+        z += size_t(prefix) * value_dim;
+        commit_log += size_t(prefix) * gdn_commit_log::stride(h_v);
+        T -= prefix;
+        t_out_begin = 0;
+    }
     const int n = ALL_OUT ? T : (n_keep ? *n_keep : T);
     if (n > 0 && col < (S >> 2)) {
         if (rg == 0) reinterpret_cast<float4*>(sk[0])[col] = __ldg(reinterpret_cast<const float4*>(hbuf + qk + qh * S) + col);
@@ -516,6 +554,9 @@ __global__ void STRATA_GDN_STEP_LB gdn_step_norm_multi_kernel(float* __restrict_
     const size_t row_stride = (size_t) h_v * S;
 #pragma unroll
     for (int r = 0; r < RPG; ++r) s[r] = ALL_OUT ? __ldg(&base[r * row_stride]) : base[r * row_stride];
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+    if constexpr (Replay) gdn_replay_prefix(s, prefix_h, C, prefix_log, prefix, h_k, h_v, head, qh, rg, col);
+#endif
     if (n > 0) gdn_lds_barrier();
     const float* ht = hbuf;
     const float* gate_h = gate + head;
@@ -600,7 +641,7 @@ __global__ void STRATA_GDN_STEP_LB gdn_step_norm_multi_kernel(float* __restrict_
 // norm kernel below has the old kernel's code shape (S x RG threads, rg 0 holding oc), which makes it bitwise equal -
 // the 128-thread version differed from the old kernel by 1 ulp in ~7% of the outputs.
 constexpr int GS_COLS = 32;
-template <bool Record>
+template <bool Record, bool Replay = false>
 __global__ void __launch_bounds__(GS_COLS * RG, 2) gdn_step_split_kernel(float* __restrict__ state,
                                                                       const float* __restrict__ hbuf, int C,
                                                                       const float* __restrict__ gate,
@@ -617,6 +658,22 @@ __global__ void __launch_bounds__(GS_COLS * RG, 2) gdn_step_split_kernel(float* 
     const int qh = STRATA_GDN_QH(head, h_k, h_v);
     const int qk = S * h_k;
     const int value_dim = S * h_v;
+    // Rebase only the new specialization. Existing kernels retain their
+    // original loop, output and two-strip indexing. The tail starts at
+    // local row zero, but replay reads the unshifted producer prefix.
+    static_assert(!Replay || (Record));
+    const float* prefix_h = hbuf;
+    const float* prefix_log = commit_log;
+    const int prefix = t_out_begin;
+    if constexpr (Replay) {
+        hbuf += size_t(prefix) * C;
+        gate += size_t(prefix) * h_v;
+        beta += size_t(prefix) * h_v;
+        y += size_t(prefix) * value_dim;
+        commit_log += size_t(prefix) * gdn_commit_log::stride(h_v);
+        T -= prefix;
+        t_out_begin = 0;
+    }
     const int n = n_keep ? *n_keep : T;
     if (n <= 0) return;
     float s[RPG];
@@ -641,6 +698,9 @@ __global__ void __launch_bounds__(GS_COLS * RG, 2) gdn_step_split_kernel(float* 
     float bn = __ldg(beta_h);
 #pragma unroll
     for (int r = 0; r < RPG; ++r) s[r] = base[r * row_stride];
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+    if constexpr (Replay) gdn_replay_prefix(s, prefix_h, C, prefix_log, prefix, h_k, h_v, head, qh, rg, col);
+#endif
 #pragma unroll 1
     for (int t = 0; t < n; ++t, y_col += value_dim) {
         const float key = kn, qry = qn, val = vn, g = __expf(gn), b = bn;
@@ -1061,6 +1121,47 @@ void gdn_step_norm_groups(const GdnGroups& groups, const float* h, int conv_chan
     check("gdn_step_norm_groups");
 }
 
+static void gdn_launch_out_norm(const float* z, const float* gamma, float eps, float* y, int h_v, int n_tok,
+                                const int32_t* n_keep, int t_out_begin, GdnQ81* xq, cudaStream_t stream) {
+    const dim3 ng((unsigned) h_v, (unsigned) (n_tok - t_out_begin));
+    const bool gdn_verify_rdna3 = gdn_verify_rdna3_env();
+    if (gdn_verify_rdna3) {
+        if (xq) gdn_out_norm_128_kernel<true><<<ng, S, 0, stream>>>(z, gamma, eps, y, h_v, n_tok, n_keep, t_out_begin, xq);
+        else gdn_out_norm_128_kernel<false><<<ng, S, 0, stream>>>(z, gamma, eps, y, h_v, n_tok, n_keep, t_out_begin, nullptr);
+    } else {
+        if (xq) gdn_out_norm_kernel<true><<<ng, dim3(S, RG), 0, stream>>>(z, gamma, eps, y, h_v, n_tok, n_keep, t_out_begin, xq);
+        else gdn_out_norm_kernel<false><<<ng, dim3(S, RG), 0, stream>>>(z, gamma, eps, y, h_v, n_tok, n_keep, t_out_begin, nullptr);
+    }
+}
+
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+void gdn_commit_log::step_tail(float* state, const float* h, int channels, const float* gate, const float* beta,
+                               const float* z, const float* gamma, float eps, float* y, int h_k, int h_v, int tokens,
+                               void* stream, int first, void* xq_out, float* log) {
+    const bool split = gdn_split_env();
+    if (!state || !h || !gate || !beta || !z || !gamma || !y || !log || h_k <= 0 || h_v <= 0 || h_v % h_k ||
+        channels < S * (2LL * h_k + h_v) || tokens < 2 || tokens > (split ? kVerifyMaxT : kVerifyLongT) ||
+        first != prefix_rows(true, 2, tokens)) {
+        std::fprintf(stderr, "gdn_commit_log::step_tail: invalid replay arguments\n");
+        std::exit(1);
+    }
+    auto* xq = static_cast<GdnQ81*>(xq_out);
+    cudaStream_t st = (cudaStream_t) stream;
+    if (split && tokens - first >= 2) {
+        gdn_step_split_kernel<true, true><<<dim3(h_v, S / GS_COLS), dim3(GS_COLS, RG), 0, st>>>(
+            state, h, channels, gate, beta, y, h_k, h_v, tokens, nullptr, first, log);
+        gdn_launch_out_norm(z, gamma, eps, y, h_v, tokens, nullptr, first, xq, st);
+    } else {
+        const dim3 block(S, RG);
+        if (xq) gdn_step_norm_multi_kernel<true, true, true, true><<<h_v, block, 0, st>>>(
+            state, h, channels, gate, beta, z, gamma, eps, y, h_k, h_v, tokens, nullptr, first, xq, {}, log);
+        else gdn_step_norm_multi_kernel<true, false, true, true><<<h_v, block, 0, st>>>(
+            state, h, channels, gate, beta, z, gamma, eps, y, h_k, h_v, tokens, nullptr, first, nullptr, {}, log);
+    }
+    check("gdn replayed-prefix tail");
+}
+#endif
+
 void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const float* gate, const float* beta,
                          const float* z, const float* gamma, float eps, float* y, int h_k, int h_v, int n_tok,
                          const int32_t* n_keep, void* stream, int t_out_begin, void* xq_out, float* commit_log) {
@@ -1104,15 +1205,7 @@ void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const 
 #endif
                 gdn_step_split_kernel<false><<<grid, block, 0, (cudaStream_t) stream>>>(
                     state, h, conv_channels, gate, beta, y, h_k, h_v, n_tok, n_keep, t_out_begin);
-            const dim3 ng((unsigned) h_v, (unsigned) (n_tok - t_out_begin));
-            const bool gdn_verify_rdna3 = gdn_verify_rdna3_env();
-            if (gdn_verify_rdna3) {
-                if (xq) gdn_out_norm_128_kernel<true><<<ng, S, 0, (cudaStream_t) stream>>>(z, gamma, eps, y, h_v, n_tok, n_keep, t_out_begin, xq);
-                else gdn_out_norm_128_kernel<false><<<ng, S, 0, (cudaStream_t) stream>>>(z, gamma, eps, y, h_v, n_tok, n_keep, t_out_begin, nullptr);
-            } else {
-                if (xq) gdn_out_norm_kernel<true><<<ng, dim3(S, RG), 0, (cudaStream_t) stream>>>(z, gamma, eps, y, h_v, n_tok, n_keep, t_out_begin, xq);
-                else gdn_out_norm_kernel<false><<<ng, dim3(S, RG), 0, (cudaStream_t) stream>>>(z, gamma, eps, y, h_v, n_tok, n_keep, t_out_begin, nullptr);
-            }
+            gdn_launch_out_norm(z, gamma, eps, y, h_v, n_tok, n_keep, t_out_begin, xq, (cudaStream_t) stream);
         }
         check("gdn_step_norm_multi (split)");
         return;

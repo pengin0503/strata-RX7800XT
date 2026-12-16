@@ -451,7 +451,8 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                             pt.mark(kPfQsa, cs);
                         }
                         run_qsa_kv_append(m, st, s, T, p0, staged, cs);
-                        if (!run_qsa_q_and_indexer_prep(m, st, s, wqn, wiqn, wikn, T, p0, cs, true, pt, err, {step_host, step_dev})) return false;
+                        if (!run_qsa_q_and_indexer_prep(m, st, s, wqn, wiqn, wikn, T, p0, cs,
+                                                       qsa_query_span(p0, T, 0, N, kIdxQW), pt, err, {step_host, step_dev})) return false;
                         pt.mark(kPfQsaSel, cs);
                         for (int64_t next = 0; next < T;) {
                             const int64_t q0 = next;

@@ -542,7 +542,7 @@ inline bool check_paged_kv(const core::SessionState& ss, std::string& err) {
 template <typename ImplT>
 bool run_qsa_q_and_indexer_prep(ImplT& m, const core::QsaState& st, const strata::kernels::QsaShapes& s,
                                 const core::WeightRef* wqn, const core::WeightRef* wiqn, const core::WeightRef* wikn,
-                                int64_t T, int64_t p0, cudaStream_t cs, bool need_indexer_query, PfTimer& pt,
+                                int64_t T, int64_t p0, cudaStream_t cs, QsaQuerySpan query, PfTimer& pt,
                                 std::string& err, strata::prefill::PrefillQsaStepView view) {
     if (qsa_fuse_nr()) {
         rms_rope_rows(m.Qf, kQFull, 2 * kHeadDim, m.q, kQW, (const float*) wqn->data, T, kNHead, kHeadDim, EPS, p0,
@@ -553,13 +553,14 @@ bool run_qsa_q_and_indexer_prep(ImplT& m, const core::QsaState& st, const strata
         rope(m.q, T, kNHead, kHeadDim, kQW, p0, strata::kernels::rope_scaling(), cs);
     }
     if (st.kv_rot) strata::kernels::fwht256_inplace_cuda(m.q, T * kNHead, cs);
-    if (need_indexer_query) {
+    if (query.rows > 0) {
+        float* const q = m.q_idx + query.q0;
         if (qsa_fuse_nr()) {
-            rms_rope_rows(m.q_idx, kIdxQW, kIdxK, m.q_idx, kIdxQW, (const float*) wiqn->data, T, kIdxQHeads, kIdxK, EPS,
-                          p0, strata::kernels::rope_scaling(), cs);
+            rms_rope_rows(q, kIdxQW, kIdxK, q, kIdxQW, (const float*) wiqn->data, query.rows, kIdxQHeads, kIdxK, EPS,
+                          query.pos, strata::kernels::rope_scaling(), cs);
         } else {
-            rms_rows(m.q_idx, (const float*) wiqn->data, T * kIdxQHeads, kIdxK, kIdxK, EPS, cs);
-            rope(m.q_idx, T, kIdxQHeads, kIdxK, kIdxQW, p0, strata::kernels::rope_scaling(), cs);
+            rms_rows(q, (const float*) wiqn->data, query.rows * kIdxQHeads, kIdxK, kIdxK, EPS, cs);
+            rope(q, query.rows, kIdxQHeads, kIdxK, kIdxQW, query.pos, strata::kernels::rope_scaling(), cs);
         }
     }
     const strata::kernels::QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos};

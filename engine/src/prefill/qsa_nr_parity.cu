@@ -11,6 +11,8 @@
 #include "strata/kernels/verify_kernels.hpp"
 #include "strata/core/geometry.hpp"
 #include "strata/prefill/kernels.hpp"
+#include "strata/prefill/qsa_score_slab.hpp"
+#include "wmma_gemm.h"
 
 #include <cuda_runtime.h>
 
@@ -57,6 +59,78 @@ size_t diffs(const std::vector<float>& a, const std::vector<float>& b, size_t& f
     }
     return n;
 }
+
+#if defined(STRATA_WMMA_GFX11) && defined(STRATA_USE_HIP) && defined(__linux__)
+// A skipped row is poison all the way through the candidate norm + RoPE.
+// Compare both the untransformed projection and the rotated live rows with
+// the original full 64x64 WMMA launch, including a partial final tile.
+int query_suffix_parity() {
+    using namespace strata::prefill;
+    cudaDeviceProp prop{};
+    if (!ck(cudaGetDeviceProperties(&prop, 0), "device properties")) return 2;
+    if (!strata::kernels::gfx_arch_is(prop.gcnArchName, "gfx1101") || prop.warpSize != 32) return 77;
+    for (const char* e : {"STRATA_WMMA_GEMM", "STRATA_WMMA_BF16"}) if (setenv(e, "1", 1)) return 2;
+    for (const char* e : {"STRATA_WMMA_GEMM_V2", "STRATA_WMMA_UNSLOTH", "STRATA_RDNA3_WMMA_SWIZZLE"})
+        if (setenv(e, "0", 1)) return 2;
+    constexpr int k = 2048, n = 512, max_t = 8191;
+    // Finite candidate canary: a stray norm may propagate a NaN
+    // unchanged. A distinct NaN reference also exposes unwritten live rows.
+    constexpr uint32_t poison = 0x3f3f3f3fu;
+    std::mt19937 rng(24993);
+    auto matrix = [&](int rows) {
+        std::vector<uint16_t> host(rows * k);
+        for (auto& h : host) h = uint16_t(0x3d00u + (rng() & 0x1ffu) + ((rng() & 1u) << 15));
+        auto* dev = dalloc<uint16_t>(host.size());
+        if (!ck(cudaMemcpy(dev, host.data(), host.size() * 2, cudaMemcpyHostToDevice), "matrix")) std::exit(2);
+        return dev;
+    };
+    auto* x = matrix(max_t);
+    auto* w = matrix(n);
+    auto* norm = dalloc<float>(128);
+    auto* ref = dalloc<float>((max_t + 1) * n);
+    auto* got = dalloc<float>((max_t + 1) * n);
+    std::vector<float> scale(128);
+    fill(scale, rng, 0.625f);
+    if (!ck(cudaMemcpy(norm, scale.data(), 128 * 4, cudaMemcpyHostToDevice), "norm")) return 2;
+    if (strata_wmma_qsa_query_bf16(x, w, got, 63, nullptr) ||
+        strata_wmma_qsa_query_bf16(x + 1, w, got, 64, nullptr)) return 1;
+    for (int t : {2112, 2113, 4097, 8191}) {
+        for (int pos : {0, 259}) {
+            const auto span = qsa_query_span(pos, t, pos ? 1792 : 2048, k, n);
+            const size_t count = (t + 1) * n;
+            if (!ck(cudaMemset(ref, 0xff, count * 4), "ref poison") ||
+                !ck(cudaMemset(got, 0x3f, count * 4), "got poison") ||
+                !strata_wmma_gemm_bf16(x, w, ref, t, n, k, n, 0.f, nullptr) ||
+                !strata_wmma_qsa_query_bf16(x + span.x0, w, got + span.q0, span.rows, nullptr)) return 1;
+            for (int stage = 0; stage < 2; ++stage) {
+                if (stage == 1) {
+                    auto apply = [&](float* p, int rows, int begin) {
+                        rms_rope_rows(p, n, 128, p, n, norm, rows, 4, 128, 1e-6f, begin,
+                                      strata::kernels::rope_scaling(), nullptr);
+                    };
+                    apply(ref, t, pos);
+                    apply(got + span.q0, int(span.rows), int(span.pos));
+                }
+                if (!ck(cudaDeviceSynchronize(), "indexer query")) return 2;
+                std::vector<uint32_t> a(count), b(count);
+                if (!ck(cudaMemcpy(a.data(), ref, count * 4, cudaMemcpyDeviceToHost), "reference") ||
+                    !ck(cudaMemcpy(b.data(), got, count * 4, cudaMemcpyDeviceToHost), "candidate")) return 2;
+                for (size_t i = 0; i < count; ++i) {
+                    const bool live = i >= size_t(span.q0) && i < size_t(t * n);
+                    if (live ? (a[i] != b[i] || (b[i] & 0x7f800000u) == 0x7f800000u) : b[i] != poison) {
+                        std::fprintf(stderr, "FAIL: query suffix pos=%d t=%d stage=%d index=%zu\n", pos, t, stage, i);
+                        return 1;
+                    }
+                }
+            }
+        }
+    }
+    (void) cudaFree(norm); (void) cudaFree(ref); (void) cudaFree(got);
+    (void) cudaFree(x); (void) cudaFree(w);
+    std::puts("PASS: QSA projection and absolute-position RMS/RoPE suffix, untouched prefix and tail");
+    return 0;
+}
+#endif
 
 // The E-9 input handoff must preserve both FP16 images, including the pooled
 // (not per-stream) residual. Use an offset prefix and a final partial batch:
@@ -178,6 +252,9 @@ int main(int argc, char** argv) {
         return 77;
     }
 #if defined(STRATA_USE_HIP) && defined(__linux__)
+#if defined(STRATA_WMMA_GFX11)
+    if (argc > 1 && std::string(argv[1]) == "--query-suffix") return query_suffix_parity();
+#endif
     if (argc > 1 && std::string(argv[1]) == "--draft-rows") return draft_rows_parity();
 #endif
     const bool bench = argc > 1 && std::string(argv[1]) == "--bench";

@@ -62,7 +62,7 @@ HC_EXACT_CONTROLS = {
     "HC_Q8": "0", "HC_REQ8": "0", "HC_EXACT_FP16": "0", "HC_PERSIST": "0", "QFUSE_HC": "0",
 }
 HC_EXACT_ARMS = {"hc-up-exact-q8", "hc-up-compact-q8"}
-STRUCTURAL_PREFILL_ARMS = {"hc-up-compact-prefill", "lm-qsa-steps", "qsa-score-stripe"}
+STRUCTURAL_PREFILL_ARMS = {"hc-up-compact-prefill", "lm-qsa-steps", "qsa-score-stripe", "qsa-query-suffix"}
 ARMS = {
     **{arm: (None, None, None, {}) for arm in SPEC_ARMS},
     "commit-split": ("GDN_COMMIT_SPLIT", "0", "1", {"GDN_SPLIT": "0", "COMMIT_BATCH": "0"}),
@@ -72,6 +72,10 @@ ARMS = {
                     {"GDN_SPLIT": "0", "GDN_COMMIT_SPLIT": "1", "COMMIT_BATCH": "1", "GDN_ROLLING_COMMIT": "1"}),
     "gdn-commit-factors": ("GDN_COMMIT_FACTORS", "0", "1",
                            {"GDN_ROLLING_COMMIT": "1", "GDN_FUSE_HISTORY": "1", "COMMIT_BATCH": "1"}),
+    "gdn-replay-prefix": ("GDN_REPLAY_PREFIX", "0", "1", {
+        "GDN_COMMIT_FACTORS": "1", "GDN_ROLLING_COMMIT": "1", "GDN_FUSE_HISTORY": "1",
+        "GDN_COMMIT_SPLIT": "1", "COMMIT_BATCH": "1", "GDN_SPLIT": "0",
+    }),
     "shelf-qsa-dense": ("SHELF_QSA_DENSE", "0", "1", {"SHELF_QSA_PROBE": "1"}),
     "shelf-ngram": ("SHELF_NGRAM", "0", "1", {"SHELF_NGRAM_PROBE": "1"}),
     "shelf-periodic": ("SHELF_PERIODIC", "0", "1", {"SHELF_NGRAM_PROBE": "1"}),
@@ -159,6 +163,12 @@ ARMS = {
     "qsa-score-stripe": ("PF_QSA_SCORE_STRIPE", "0", "1", {
         "PREFILL_LAYER_MAJOR": "0", "SCORES_THREAD": "0", "PF_KV_AB_PROBE": "1",
     }),
+    "qsa-query-suffix": ("PF_QSA_QUERY_SUFFIX", "0", "1", {
+        "SHELF_QSA_DENSE": "1", "PREFILL_LAYER_MAJOR": "0", "PREFILL_BF16X2": "0",
+        "WMMA_GEMM": "1", "WMMA_BF16": "1", "WMMA_GEMM_V2": "0", "RDNA3_WMMA_SWIZZLE": "0",
+        "WMMA_UNSLOTH": "0", "HIP_PROMPT_F16": "0", "QSA_SEL_BATCH": "256",
+        "PF_QSA_SCORE_COMPACT": "0", "PF_KV_AB_PROBE": "1",
+    }),
     "mtp-direct-rows": ("MTP_DIRECT_ROWS", "0", "1", {"MTP_CATCHUP_ALL": "0"}),
     "mtp-round-chain": ("MTP_ROUND_CHAIN", "0", "1",
                         {"MTP_DIRECT_ROWS": "1", "MTP_CATCHUP_ALL": "0", "MTP_HIP_GRAPH": "1"}),
@@ -199,7 +209,7 @@ PARTIAL_DEVICE_HITS_ARMS = {"topk-mid", "topk-mass", "resident-router", "mall-co
 PAGED_KV_ARMS = {"kv-paged-prefill", "kv-page-candidates"}
 STREAMED_KV_ARMS = {"kv-hot", "kv-cold-q4"} | PAGED_KV_ARMS
 PLAIN_ONLY_ARMS = {"dense-t1-pair", "hc-up-pair", "mmvf-tile2-plain", "q6-head-reduce"} | HC_EXACT_ARMS | STRUCTURAL_PREFILL_ARMS
-ISOLATED_MTP_ARMS = {"mtp-q4-ordered", "mtp-direct-rows", "mtp-round-chain"}
+ISOLATED_MTP_ARMS = {"mtp-q4-ordered", "mtp-direct-rows", "mtp-round-chain", "gdn-replay-prefix"}
 PREFILL_LAYOUT_ARMS = {"qsa-score-slab"} | PAGED_KV_ARMS
 COMPUTE_WRAPPER = Path(__file__).with_name("RUN-WITH-GFX1101-COMPUTE-PROFILE.sh")
 LIMIT = 0.006
@@ -405,6 +415,9 @@ def candidate_pair(arm, a, b):
     if arm == "gdn-register-l2":
         require(a["gdn_conv_schedule"] == b["gdn_conv_schedule"],
                 "unmatched GDN register L2 geometry or prefill chunks")
+    if arm == "gdn-replay-prefix":
+        require(a["gdn_replay_prefix"]["commits"] == b["gdn_replay_prefix"]["commits"],
+                "GDN replay changed the number of recorded commits")
     # Relay deliberately changes proposal 1; retain exact committed
     # logits and IDs but judge the actual new acceptance separately.
     if arm in ISOLATED_MTP_ARMS and arm != "mtp-tail-relay":
@@ -968,6 +981,31 @@ def gdn_factor_evidence(text, side, timed, rounds):
     return n
 
 
+def gdn_replay_prefix_evidence(text, side, totals):
+    commit_prefix = "strata GDN: recorded-factor multi-row decode commits="
+    replay_prefix = "strata GDN: replayed-prefix multi-row decode windows="
+    commits = [line for line in text.splitlines() if line.startswith(commit_prefix)]
+    replay = [line for line in text.splitlines() if line.startswith(replay_prefix)]
+    require(totals["width"] == 3 and len(commits) == 1,
+            "missing, duplicate or non-T3 GDN recorded commits")
+    match = re.fullmatch(re.escape(commit_prefix) + r"(\d+)", commits[0])
+    require(match, "malformed GDN recorded-factor commit count")
+    n = int(match[1])
+    drafts = totals["drafts"]
+    require(0 < n <= totals["rounds"] - 1 and n <= drafts <= 2 * n,
+            "inconsistent GDN recorded-factor commit count")
+    require(len(replay) == int(side == "B"), "incomplete or unexpected GDN replay coverage")
+    windows = rows = 0
+    if replay:
+        match = re.fullmatch(re.escape(replay_prefix) + r"(\d+) rows=(\d+)", replay[0])
+        require(match, "malformed GDN replay coverage")
+        windows, rows = map(int, match.groups())
+        # At T=2 or T=3, ceil(T/2) is exactly T-1. A partial
+        # fallback can therefore never claim complete replay coverage.
+        require(windows == n and rows == drafts, "GDN replay rows do not match recorded T2/T3 windows")
+    return dict(commits=n, replayed_windows=windows, replayed_rows=rows)
+
+
 def qsa_score_slab_evidence(text, side, context):
     rows = [row for row in text.splitlines() if row.startswith("strata prefill: compact QSA score slab ")]
     require(len(rows) == int(side == "B"), "missing or unexpected compact QSA score prefill")
@@ -1027,6 +1065,31 @@ def stripe_qsa_evidence(text, side):
     rows, active, pitch = map(int, match.groups())
     require(32 <= rows <= 256 and 1025 <= active <= pitch, "invalid QSA scorer stripe extent")
     return dict(rows=rows, active=active, pitch=pitch)
+
+
+def qsa_query_suffix_evidence(text, side, prompt_tokens):
+    chunks = prefill_chunk_shape(text, prompt_tokens)
+    prefix = "strata prefill: QSA query suffix "
+    rows = [row for row in text.splitlines() if row.startswith(prefix)]
+    want_mode = int(side == "B")
+    # Swift admits an identity selection through cell 2051. The controlled
+    # scorer uses only whole 256-row tiles: exactly the first 2048 rows are dead.
+    dense = 2048
+    layers = 10
+    require(len(rows) == layers and chunks[0] >= dense + 64,
+            "missing or extra QSA query projection, or no mixed eligible first chunk")
+    seen = set()
+    for row in rows:
+        match = re.fullmatch(prefix + r"mode=([01]) layer=(\d+) pos=(\d+) rows=(\d+) "
+                             r"dead=(\d+) skipped=(\d+) projected=(\d+)", row)
+        require(match, "malformed QSA query suffix receipt")
+        mode, layer, pos, total, dead, skipped, projected = map(int, match.groups())
+        require(0 <= layer < layers and layer not in seen, "duplicate or invalid QSA query layer")
+        seen.add(layer)
+        require((mode, pos, total, dead, skipped, projected) ==
+                (want_mode, 0, chunks[0], dense, want_mode * dense, chunks[0] - want_mode * dense),
+                "QSA query projection does not match the controlled mixed chunk")
+    return dict(chunks=chunks, dense_rows=dense, layers=layers)
 
 
 def prefill_chunk_shape(text, prompt_tokens):
@@ -1089,6 +1152,9 @@ def validate(a, *, hash_cache=None, prompt_cache=None, header_cache=None):
         require(slots is not None, "exact HC Up trial requires matched --expert-cache-slots")
     if a.arm in STRUCTURAL_PREFILL_ARMS:
         require(slots is not None, "structural Prefill trial requires matched --expert-cache-slots")
+    if a.arm == "gdn-replay-prefix":
+        require(slots is not None and not a.decode_bin_tokens,
+                "GDN replay requires matched --expert-cache-slots and untraced timing")
     if a.arm == "qsa-score-slab":
         require(a.max_context >= 131072, "compact QSA score comparison needs at least 128K context capacity")
     if slots is not None:
@@ -1128,7 +1194,8 @@ def validate(a, *, hash_cache=None, prompt_cache=None, header_cache=None):
     require(a.arm != "qsa-pair-reload" or len(prompt) - 1 >= 512, "QSA pair-reload needs batched prefill")
     require(a.arm != "h11p-iq3-wide" or len(prompt) - 1 >= 4096, "H11P IQ3 wide needs at least 4096 prefilled IDs")
     if a.arm in STRUCTURAL_PREFILL_ARMS:
-        min_rows = {"hc-up-compact-prefill": 1024, "lm-qsa-steps": 32767, "qsa-score-stripe": 8191}[a.arm]
+        min_rows = {"hc-up-compact-prefill": 1024, "lm-qsa-steps": 32767, "qsa-score-stripe": 8191,
+                    "qsa-query-suffix": 8191}[a.arm]
         require(len(prompt) - 1 >= min_rows, f"{a.arm} needs at least {min_rows} fresh Prefill rows")
     require(a.arm != "gdn-register-l2" or len(prompt) - 1 >= 4096,
             "GDN register L2 needs at least 4096 prefilled IDs")
@@ -1174,8 +1241,10 @@ def command(a, side):
         extra = ["--suffix-draft", 0 if a.arm in ISOLATED_MTP_ARMS else suffix]
     if plain:
         extra += ["--mtp-max-t", 1]
-    if a.arm in {"mtp-direct-rows", "mtp-round-chain"}:
+    if a.arm in {"mtp-direct-rows", "mtp-round-chain", "gdn-replay-prefix"}:
         extra += ["--mtp-max-t", 3, "--lookup-max-t", 0]
+    if a.arm == "gdn-replay-prefix":
+        extra += ["--spec-split", "--adapt-every", 0, "--adapt-swaps", 0, "--no-prefill-borrow"]
     if a.arm == PLAIN_SPEC or a.arm in PLAIN_ONLY_ARMS:
         extra += ["--lookup-max-t", 0, "--adapt-every", 0, "--adapt-swaps", 0, "--no-prefill-borrow"]
     if a.arm in FIXED_T3_ARMS:
@@ -1574,6 +1643,14 @@ def quality_kl(x, y, exact):
     return compute_row_kl(x, y)
 
 
+def exact_window_dump_sha(a, b):
+    # Only after the ordinary LOGS validator checked record geometry and
+    # counts. Here the entire later group matters, even on early rejection.
+    digest_a = sha(a)
+    require(digest_a == sha(b), "exact-path comparison changed verifier window logits (including rejected rows)")
+    return digest_a
+
+
 def run(a, *, hash_cache=None, prompt_cache=None, header_cache=None, dump_dir=None, check_run=None,
         pinned_inputs=None, compact_stdout=False):
     """Return the report and verified output IDs. Suite-only scratch is caller-owned."""
@@ -1788,6 +1865,8 @@ def run(a, *, hash_cache=None, prompt_cache=None, header_cache=None, dump_dir=No
         if a.arm == "gdn-commit-factors":
             metrics["recorded_gdn_commits"] = gdn_factor_evidence(diagnostic, side, not dump,
                                                                   metrics["speculation"]["rounds"])
+        if a.arm == "gdn-replay-prefix":
+            metrics["gdn_replay_prefix"] = gdn_replay_prefix_evidence(diagnostic, side, metrics["speculation"])
         if a.arm == "mtp-lookup-handoff":
             n = mtp_handoff_evidence(diagnostic, side, not dump)
             require(n <= metrics["speculation"]["rounds"] - 1, "more MTP bypasses than possible rounds")
@@ -1814,6 +1893,9 @@ def run(a, *, hash_cache=None, prompt_cache=None, header_cache=None, dump_dir=No
                 schedule = compact_prefill_upmix(diagnostic, side, len(prompt))
             elif a.arm == "lm-qsa-steps":
                 schedule = lm_qsa_steps(diagnostic, side, len(prompt))
+            elif a.arm == "qsa-query-suffix":
+                schedule = qsa_query_suffix_evidence(diagnostic, side, len(prompt))
+                metrics["qsa_query_suffix_skipped_rows"] = schedule["dense_rows"] * schedule["layers"] if side == "B" else 0
             else:
                 schedule = prefill_chunk_shape(diagnostic, len(prompt))
                 metrics["qsa_score_stripe"] = stripe_qsa_evidence(diagnostic, side)
@@ -1910,6 +1992,9 @@ def run(a, *, hash_cache=None, prompt_cache=None, header_cache=None, dump_dir=No
                       "qsa-score-slab", "qsa-pair-reload", "gdn-commit-factors",
                       "h11p-iq3-wide", "gdn-register-l2"} | PLAIN_ONLY_ARMS | ISOLATED_MTP_ARMS
     report["quality_kl"] = [quality_kl(x, y, exact) for x, y in zip(*rows, strict=True)]
+    if a.arm == "gdn-replay-prefix":
+        report["quality_all_windows_sha256"] = exact_window_dump_sha(
+            (dump_dir or a.out) / "A.logs.bin", (dump_dir or a.out) / "B.logs.bin")
     if dump_dir is not None:
         # Reclaim suite tmpfs pages before the measured runs.
         for side in "AB":

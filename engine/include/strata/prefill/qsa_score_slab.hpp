@@ -49,4 +49,28 @@ inline QsaScoreBatch qsa_score_batch(const QsaScoreSlab& p, const int32_t* steps
     return {lo, pitch(lo)};
 }
 
+// Mixed chunks: only whole batches bypass the scorer, and a partial
+// 64-row projection tile must not move any live row to a different lane.
+// Consume the original slab plan rather than assuming a fixed batch size.
+inline int64_t qsa_query_dead_rows(const QsaScoreSlab& p, const int32_t* steps, int64_t total, int64_t dense) {
+    if (!steps || dense <= 0 || dense >= total || total > INT32_MAX) return 0;
+    int64_t done = 0;
+    while (done < dense) {
+        const auto tile = qsa_score_batch(p, steps, total, done);
+        if (tile.rows <= 0) return 0;
+        if (tile.rows > dense - done) break;
+        done += tile.rows;
+    }
+    if (total - done < 64) return 0;
+    return done - done % 64;
+}
+
+struct QsaQuerySpan {
+    int64_t x0, q0;  // element offsets; the consumer retains the full chunk stride
+    int64_t pos, rows;
+};
+inline QsaQuerySpan qsa_query_span(int64_t pos, int64_t rows, int64_t skip, int64_t x_width, int64_t q_width) {
+    return {skip * x_width, skip * q_width, pos + skip, rows - skip};
+}
+
 }  // namespace strata::prefill

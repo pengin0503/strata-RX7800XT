@@ -326,6 +326,88 @@ class SwiftBench(SwiftFiles):
         with self.assertRaises(ValueError):
             bench.stripe_qsa_evidence(line, "A")
 
+    def test_qsa_query_suffix_proves_all_layers_and_actual_chunk(self):
+        p = "strata prefill: QSA query suffix "
+        sched = "strata prefill: KV comparison chunks=8192,8192,8192,8191"
+        def receipt(side):
+            mode = int(side == "B")
+            return [p + f"mode={mode} layer={layer} pos=0 rows=8192 dead=2048 "
+                        f"skipped={2048*mode} projected={8192-2048*mode}" for layer in range(10)]
+
+        a, b = receipt("A"), receipt("B")
+        b_text = "\n".join([sched, *b])
+        expected = dict(chunks=[8192, 8192, 8192, 8191], dense_rows=2048, layers=10)
+        self.assertEqual(bench.qsa_query_suffix_evidence("\n".join([sched, *a]), "A", 32768), expected)
+        self.assertEqual(bench.qsa_query_suffix_evidence(b_text, "B", 32768), expected)
+        for bad in (b_text.replace("skipped=2048", "skipped=0", 1),
+                    b_text.replace("mode=1", "mode=0", 1),
+                    b_text.replace("layer=8", "layer=7"),
+                    b_text.replace("pos=0", "pos=8192", 1),
+                    b_text.replace("rows=8192", "rows=8191", 1),
+                    b_text.replace("dead=2048", "dead=2051"),
+                    b_text.replace("projected=6144", "projected=6150"),
+                    b_text.replace(sched, sched.replace("8192,8192", "8191,8193", 1)),
+                    b_text + "\n" + b[0], "\n".join([sched, *b[1:]])):
+            with self.subTest(diag=bad.splitlines()[1]):
+                with self.assertRaises(ValueError):
+                    bench.qsa_query_suffix_evidence(bad, "B", 32768)
+        self.assertRaises(ValueError, bench.qsa_query_suffix_evidence, b_text, "A", 32768)
+
+        env_a, env_b = bench.arm_env("qsa-query-suffix")
+        self.assertEqual(env_b, env_a | {"STRATA_PF_QSA_QUERY_SUFFIX": "1"})
+        self.assertEqual(env_a["STRATA_PF_QSA_QUERY_SUFFIX"], "0")
+        self.assertEqual(env_a["STRATA_QSA_SEL_BATCH"], "256")
+        self.assertEqual(env_a["STRATA_WMMA_BF16"], "1")
+        self.assertEqual(env_a["STRATA_SHELF_QSA_DENSE"], "1")
+        self.assertIn("qsa-query-suffix", bench.PLAIN_ONLY_ARMS)
+
+    def test_gdn_replay_prefix_requires_recorded_windows_and_matched_commits(self):
+        arm = "gdn-replay-prefix"
+        commits = "strata GDN: recorded-factor multi-row decode commits=6"
+        replay = "strata GDN: replayed-prefix multi-row decode windows=6 rows=11"
+        totals = dict(width=3, rounds=8, drafts=11)
+        evidence = bench.gdn_replay_prefix_evidence
+        a = evidence(commits, "A", totals)
+        b = evidence(commits + "\n" + replay, "B", totals)
+        self.assertEqual(a, dict(commits=6, replayed_windows=0, replayed_rows=0))
+        self.assertEqual(b, dict(commits=6, replayed_windows=6, replayed_rows=11))
+        for side, diag in (("A", commits + "\n" + replay), ("A", ""), ("B", commits), ("B", replay),
+                           ("B", commits + "\n" + replay.replace("windows=6", "windows=5")),
+                           ("B", commits + "\n" + replay.replace("rows=11", "rows=13")),
+                           ("B", commits + "\n" + replay.replace("rows=11", "rows=5")),
+                           ("B", commits + "\n" + replay.replace("rows=11", "rows=10")),
+                           ("A", commits.replace("=6", "=5")),
+                           ("B", commits + "\n" + replay + "\n" + replay),
+                           ("B", commits.replace("=6", "=0"))):
+            with self.subTest(side=side, diag=diag):
+                with self.assertRaises(ValueError):
+                    evidence(diag, side, totals)
+        common = dict(speculation=totals, accepted_per_round=[1, 2, 5], draft_sources={})
+        bench.candidate_pair(arm, common | {"gdn_replay_prefix": a}, common | {"gdn_replay_prefix": b})
+        with self.assertRaises(ValueError):
+            bench.candidate_pair(arm, common | {"gdn_replay_prefix": a},
+                                 common | {"gdn_replay_prefix": b | {"commits": 5}})
+        env_a, env_b = bench.arm_env(arm)
+        self.assertEqual(env_b, env_a | {"STRATA_GDN_REPLAY_PREFIX": "1"})
+        self.assertEqual(env_a["STRATA_GDN_REPLAY_PREFIX"], "0")
+        self.assertEqual(env_a["STRATA_GDN_COMMIT_FACTORS"], "1")
+
+    def test_gdn_quality_audits_even_the_rows_rejected_by_the_verifier(self):
+        a = self.paths["out"]
+        b = a.with_name("candidate.logs")
+        magic = 0x53474F4C
+        dump = (struct.pack("<4iqf", magic, 1, 1, 0, 4, .5)
+                + struct.pack("<4iq2f", magic, 2, 1, 1, 5, 1., 2.))
+        totals = dict(rounds=2, width=3, accepted=0, drafts=1)
+        a.write_bytes(dump)
+        b.write_bytes(dump)
+        self.assertEqual(bench.exact_window_dump_sha(a, b), hashlib.sha256(dump).hexdigest())
+        b.write_bytes(dump[:-4] + struct.pack("<f", 3.))
+        self.assertEqual(list(bench.committed(a, 4, 2, 1, totals)),
+                         list(bench.committed(b, 4, 2, 1, totals)))
+        with self.assertRaisesRegex(ValueError, "including rejected"):
+            bench.exact_window_dump_sha(a, b)
+
     def test_layer_major_qsa_steps_receipt_requires_real_matched_super_schedule(self):
         p = "strata prefill: layer-major QSA steps "
         a = p + "reuse=0 layers=10 supers=1 chunks=2 rows=32767 writes=20 bytes=5242720 cap=32768 vram=1"
@@ -1500,7 +1582,7 @@ print(f"strata PLE image: offset=0 tokens=4096 native=1 f16=0 low=0 expanded={3*
                 opts.extend(["--compute-card", "card2"])
             if arm == "nibble-layer":
                 opts.extend(["--nibble-layer", "4"])
-            if arm == "mtp-q4-ordered":
+            if arm in ("mtp-q4-ordered", "gdn-replay-prefix"):
                 opts.extend(["--max-new", "8"])
             if arm in ("ple-copy", "ple-q8-transfer", "ple-q8-image", "ple-q8-groups", "ple-compact-plan",
                        "ple-dense-read", "mtp-lookup-handoff", "qsa-pair-reload", "h11p-iq3-wide", "gdn-register-l2", "pf-draft-rows", "pf-draft-hc-view"):
@@ -1513,7 +1595,8 @@ print(f"strata PLE image: offset=0 tokens=4096 native=1 f16=0 low=0 expanded={3*
                 restore_tokens = self.paths["tokens"].read_bytes()
                 self.paths["tokens"].write_text("2 " * 32768)
                 opts.extend(["--expert-cache-slots", "4000", "--max-context", "40960"])
-            if arm in ("kv-paged-prefill", "kv-page-candidates", "hc-up-exact-q8", "hc-up-compact-q8"):
+            if arm in ("kv-paged-prefill", "kv-page-candidates", "hc-up-exact-q8", "hc-up-compact-q8",
+                       "gdn-replay-prefix"):
                 opts.extend(["--expert-cache-slots", "4000"])
             if arm == "qsa-score-slab":
                 opts.extend(["--expert-cache-slots", "4000", "--max-context", "131072"])
@@ -1527,6 +1610,11 @@ print(f"strata PLE image: offset=0 tokens=4096 native=1 f16=0 low=0 expanded={3*
             self.assertEqual("--mtp-q4" in b, arm in ("q4-packed", "q4-head", "mtp-q4-ordered"))
             self.assertEqual(a == b, arm not in ("profile", "q4-head", "compute-profile", "spec-2", "spec-4"))
             self.assertEqual(plan["env"]["A"] == plan["env"]["B"], arm in ("profile", "q4-head", "compute-profile", "spec-2", "spec-4"))
+            if arm == "gdn-replay-prefix":
+                self.assertIn("--spec-split", a)
+                for flag, value in (("--suffix-draft", "0"), ("--mtp-max-t", "3"), ("--lookup-max-t", "0"),
+                                    ("--adapt-every", "0"), ("--adapt-swaps", "0")):
+                    self.assertEqual(a[a.index(flag) + 1], value)
             self.assertNotIn("STRATA_MTP_ROOM_MIN", plan["env"]["A"])
             self.assertNotIn("--kv-grow", a)
 

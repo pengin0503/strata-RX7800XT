@@ -833,10 +833,20 @@ bool Verifier::record_window(int T, cudaStream_t cs, bool& bitplane, std::string
                                             (const float*) wnm->data, EPS, y_ + (size_t) first * ZV,
                                             (int) HK, (int) HV, t - first, keep_rows ? one_ : nullptr, cs, 0);
                     }
-                } else
-                gdn_step_norm_multi(state, hb, (int) C, gate, beta, z_, (const float*) wnm->data, EPS, y_, (int) HK,
-                                    (int) HV, te, self_commit ? one_ : nullptr, cs, tb, qfuse ? (void*) xq_ : nullptr,
-                                    gdn_commit_log_ && !self_commit ? gdn_commit_log_ + (size_t) gi * MT * (ZV + HV) : nullptr);
+                } else {
+                    float* const log = gdn_commit_log_ && !self_commit
+                        ? gdn_commit_log_ + (size_t) gi * MT * (ZV + HV) : nullptr;
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+                    // pre(l,A) has already recorded [0,tb) on cs for this same layer.
+                    // No K/V or persistent GDN state is committed between A and B.
+                    if (grp == 1 && log && tb == gdn_commit_log::prefix_rows(gdn_replay_prefix_, G, T))
+                        gdn_commit_log::step_tail(state, hb, (int) C, gate, beta, z_, (const float*) wnm->data, EPS,
+                                                  y_, (int) HK, (int) HV, te, cs, tb, qfuse ? (void*) xq_ : nullptr, log);
+                    else
+#endif
+                        gdn_step_norm_multi(state, hb, (int) C, gate, beta, z_, (const float*) wnm->data, EPS, y_, (int) HK,
+                                            (int) HV, te, self_commit ? one_ : nullptr, cs, tb, qfuse ? (void*) xq_ : nullptr, log);
+                }
                 stamp(l, 6, grp);
                 // STRATA_QFUSE: done above by gdn_step_norm_multi - but a batch's per-slot recurrence passes it no q8_1
                 // destination (#1139: the out-projection read stale bytes), so that case quantizes here as without it

@@ -1,19 +1,19 @@
 # AGY Last Handoff
 
-- **Timestamp (UTC)**: `2026-12-15T10:48:21+00:00`
+- **Timestamp (UTC)**: `2026-12-16T10:30:33+00:00`
 - **Repository**: `/home/pengin0503/Strata`
 
 ## Git State
 - **Available**: `True`
 - **Branch**: `rx7800xt-opt`
-- **HEAD**: `cd08711db`
-- **Dirty Files**: `11`
+- **HEAD**: `36a14bcdd`
+- **Dirty Files**: `14`
 - **Recent Commits**:
-  - `cd08711db Linux HIP: size native per-layer expert cache within card-wide VRAM headroom on opt-in`
-  - `95f523ab4 gfx1101: align GR and RoPE rounding, test compiled geometry and screen Wave32 QSA`
-  - `25ef78e4a Merge 7f0c44c7038c80528365b804bfc61bccd5c69151 into 15e2f3157474abb15ba6cae2ebe7a5e1407f6ded`
-  - `7f0c44c70 Resolve PR #39 on current RX 7800 XT mainline`
-  - `15e2f3157 Advance Swift gfx1101 decode, prefill and native stability`
+  - `36a14bcdd Build native GGUF LoRA projection sidecars and measure matched MTP task outcomes`
+  - `15c45ca00 Record Swift T1 fidelity recovery and compare per-task tokens and latency`
+  - `5602aaade Pair gfx1101 GDN projections with GSU3 and isolate Swift fast-stack drift`
+  - `f48361ed0 Add opt-in gfx1101 GSU3 HC inject and measure Swift fast-stack fidelity`
+  - `169e69d54 Verify MTP tail adapter ownership without requiring a local variable name`
 
 ## OS Profile
 - **Profile ID**: `linux-display` (simulated: `False`)
@@ -37,16 +37,19 @@
 - **Adoption Gates**: Experimental branches may replace implementations; adoption requires measured gains, KLD <= 0.006, Needle 3/3, stability and zero unintended spill.
 
 ## Current Records
+- On Linux display, Swift IQ3_XXS with direct Q8_0 PLE scored 13/15 plain and 10/15 with matched MTP. STEM RFT v4 + MTP took 25.848 s for 2274 tokens, 11/15 with two length stops. Single sweep, no new default.
+- [Verified output IDs and reconstructed inputs](bench-results/native-lora-replay-20261216.json) cover all 105 requests in [the seven arms](bench-results/native-lora-20261216.json). Plain vs MTP differed on 6 base, 6 Japanese-Fix and 7 STEM prompts. The first difference occurs at token 1 on two base prompts.
+- [Native LoRA conversion](NATIVE_LORA.md) worked for Japanese-Fix and STEM. Preserve dense BF16 where the pack requires it. Full Super-LoRA still needs SSM alpha/beta support.
 - **16K prefill**: 4,278.3 tok/s for the prefill chunk; 4,046.9 tok/s including overhead.
 - **32K Needle**: 4,211.6 tok/s prefill chunk, 150.97 tok/s after prefill, 3/3 needles.
 - **Short JA / Code**: 113.13 / 154.77 tok/s with the 95K draft vocabulary. Code 156.20 tok/s used a separate 64K vocabulary; don't compare it as if the vocabulary were unchanged.
 - **Historical pair**: `~/models/qwen4-mix-s/Qwen4-35B-A3B-mix-s.mix` with `Qwen4-35B-A3B-PLE-Q8_0.gguf` in the same directory.
 - **Historical executable**: `build-mix-router/strata-mix`.
-- **32K Determinism Fixed + Zero-`ds_bpermute` Decode + Bucketed WMMA Prefill Gains** (`rx7800xt-opt`, stock `auto` profile, MTP e45bb952, spec 3, int8 KV, no LoRA, `0-SSD PASS`):
-- **Priority 1 RESOLVED**: Making `STRATA_MIX_PF_HIPBLASLT_AUTOTUNE` opt-in (default OFF) restored **100% byte-exact 32K Needle repeatability (`KLD = 0.000000`, `max_abs_diff = 0.0`)**. Fixed double-sigmoid bug in `mix_router_topk_sg_kernel`. Merged `dot/correctness-pass` (PLE lifecycle wait fix) and `dot/inference-review` (PLE spec-mismatch prefetch reuse + QSA MALL fix).
-- **Decode (3-run median, 100% bit-exact `KLD = 0.000000`)**: JA **`91.09 → 96.88 tok/s` (+6.36%; `--spec 2` = `103.92 tok/s`, +14.1%)**, Code **`149.66 → 158.87 tok/s` (+6.15%, peak `160.03`)** via zero-`ds_bpermute` direct unaligned `load_raw_word<3>/<5>`, reduced-VGPR `moe_dedup` (`cnt==2` split + `__launch_bounds__`), fused `router+dedup_plan`, fused PLE `key+value`, and balanced dual-stream HIP-Graph overlap.
 
 ## Next Action Queue
+- First replay the original target on ja_03_business_email and trace2 with the saved input IDs and original GEN 384 budget. Check generated ID 1 (plain vs MTP 2 vs 97155 and 58 vs 15 respectively). Capture the last prompt row, target logits and selected ID before first emission. Repeat in reversed process order with cold caches and the same profile.
+- If logits differ, compare prefill boundaries, final hidden state and head dispatch with T1 switches removed one at a time. If logits match, inspect selection and emission. Keep verify width fixed within an arm. Run reason_01_mod_exp through six identical tokens and inspect token 7 across all three targets. Record actual IDs before detokenization.
+- Repeat with both LoRAs and matched MTP. Validate each target against its own plain reference and use new held-out tasks against the fixed original. Compare successful task time, token counts, truncation and TTFT. Require KLD ≤ 0.006, Needle 3/3, stability and zero unintended spill for adoption. Keep optimizations conditional on operation, dimensions, layout and device.
 - **Reachable Swift paths, first**: A/B the existing GDN commit, verify/sampler guard, mapped commit/PLE wait and stream overlap options individually. Run the native GGUF executable, not `strata-mix`; reject an arm that produces a flag banner but does not take the expected kernel on the Swift workload.
 - **Swift-only ports**: Prioritize exact dense projection fusion and draft head execution, then measure suffix-assisted speculation separately. Verify target logits/accepted tokens and measure accepted tokens per second, not just launch or acceptance counts. Keep experiments off by default.
 - **Quality-sensitive and long-context paths**: Gate adaptive routing and cold KV changes separately against baseline hashes, 32K Needle, memory pressure, and longer contexts before considering adoption. Existing single-format host/GPU paging alone does not prove mixed-format cold KV.

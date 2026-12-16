@@ -934,3 +934,23 @@ Japanese-Fix scale 1 covered 24 dense projections and output.weight. Head subset
 | stem_plain | 10/15 | 1 | 2292 | 37.591 | 0 / 0 | 72.50 |
 
 STEM plain ran last. No changes to defaults. No new KLD, Needle, long-run or independent task-quality qualification. MemorySwapMax=0, pswpin/out zero and no expert file traffic reported in measured requests. New target comparisons include quantization effects. The previous baseline lacks per-task decode_ms.
+
+## 2026-12-16 — Native LoRA replay audit [Linux-ROCm10.2-display]
+
+Retrospective on rx7800xt-opt at 36a14bcdd. **NEUTRAL**, OS-specific. No new GPU run. Same 15360 MiB cap, no peak VRAM sample, separate prefill rate or new gate results. [Replay file](bench-results/native-lora-replay-20261216.json) supplements [the seven arms](bench-results/native-lora-20261216.json). Source binary and suite hashes are in [the T1 record](bench-results/swift-recovery-20261216.json).
+
+Reconstructed all 15 inputs from the recorded chat template, task suite and trace_cases with the Swift trunk tokenizer. Input lengths match, original input hashes were unavailable. Recovered output IDs from retained answer strings, including alternative token boundaries and truncated byte sequences. For every request, verified count and SHA-256 of the UTF-8 Python integer list representation against the original row. The 105 rows reference 58 unique sequences by sha. Positions count emitted tokens starting at one. No inference about causality follows from a hash mismatch alone.
+
+| Prompt | Base | Japanese-Fix | STEM RFT v4 |
+|---|---:|---:|---:|
+| ja_01_tech_rdna3 | 18 | 19 | 18 |
+| ja_02_daily_miyazaki | 14 | 14 | 10 |
+| ja_03_business_email | 1 | 1 | 2 |
+| ja_05_cjk_trap | 27 | 1 | 23 |
+| reason_01_mod_exp | 7 | 7 | 7 |
+| trace1 | equal | equal | 6 |
+| trace2 | 1 | 1 | 5 |
+
+All eight remaining prompts matched within each target. The two base token-one differences also occur with Japanese-Fix. All three targets change ID 220 to 16 at position 7 on reason_01_mod_exp. Start with these early differences before investigating longer continuations. The previously fixed 126th-token issue is separate evidence.
+
+Adapter SHA-256 at conversion was 74452e42d6ed649655cab8750480180f82790af71e6c5d3cdbd3389bd3b4e0f7 for Japanese-Fix and fce81f2a180d900388ce4c2dc0c7e93be0cbd21cd004c4e8a5dce999a7134dba for STEM. The zero-scale Japanese-Fix output hash was a23267cc33c8dcc84f744ffd324a393d9fc933acb5d9a2c90c4bcbbd241f5ac8. Active artifact hashes are in [the conversion guide](NATIVE_LORA.md).

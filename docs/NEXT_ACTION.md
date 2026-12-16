@@ -9,15 +9,23 @@
 
 > **Cold-Start Entry Point**: Starting a fresh coding-agent session on Ubuntu (`~/Strata`) with zero prior chat history? Start with [`AGENTS.md`](../AGENTS.md), run `python3 tools/agy_context_pack.py --compact` (or `bash tools/AGY-LINUX-ONECLICK-BOOTSTRAP.sh`), and follow this runbook. For copy-paste Japanese prompts, see [`AGY_LINUX_COLDSTART_PLAYBOOK.md`](AGY_LINUX_COLDSTART_PLAYBOOK.md). For **ASUS TUF GAMING B650-PLUS WIFI** BIOS & permanent DP 1.4 swap steps, see [`ASUS_B650_TUF_IGPU_HEADLESS_BIOS_GUIDE.md`](ASUS_B650_TUF_IGPU_HEADLESS_BIOS_GUIDE.md). For Wave 5 `~/Strata` bring-up & Priority 1→5 auto-pipeline, see [`RX7800XT_WAVE5_AUTO_PIPELINE_GUIDE.md`](RX7800XT_WAVE5_AUTO_PIPELINE_GUIDE.md). For 5-pillar Zero-Config Auto-Tuner ("おまかせ / Auto" mode), see [`STRATA_ZERO_CONFIG_AUTOTUNER_SPEC.md`](STRATA_ZERO_CONFIG_AUTOTUNER_SPEC.md).
 
-## 2026-12-16 — Native LoRA and MTP
+## Current records — 2026-12-16 native LoRA and MTP
 
-Use [native LoRA conversion](NATIVE_LORA.md) and matched MTP together for candidate tests. Keep the original target and plain execution as controls. Compare per-task elapsed time and tokens. First isolate T1 vs T3 drift on the six differing prompts with the original head, matched cache and identical teacher-forced histories. Test with the T1 switches removed and fixed verify width before attributing the change to the draft or adapter. Validate the new target against its own reference, then independent held-out tasks against the original. Extend the canonical pack path for SSM alpha/beta before testing full Super-LoRA. Dispatch optimizations by operation, dimensions, layout and device.
+- On Linux display, Swift IQ3_XXS with direct Q8_0 PLE scored 13/15 plain and 10/15 with matched MTP. STEM RFT v4 + MTP took 25.848 s for 2274 tokens, 11/15 with two length stops. Single sweep, no new default.
+- [Verified output IDs and reconstructed inputs](bench-results/native-lora-replay-20261216.json) cover all 105 requests in [the seven arms](bench-results/native-lora-20261216.json). Plain vs MTP differed on 6 base, 6 Japanese-Fix and 7 STEM prompts. The first difference occurs at token 1 on two base prompts.
+- [Native LoRA conversion](NATIVE_LORA.md) worked for Japanese-Fix and STEM. Preserve dense BF16 where the pack requires it. Full Super-LoRA still needs SSM alpha/beta support.
+
+## Next action queue — 2026-12-16 on rx7800xt-opt
+
+- First replay the original target on ja_03_business_email and trace2 with the saved input IDs and original GEN 384 budget. Check generated ID 1 (plain vs MTP 2 vs 97155 and 58 vs 15 respectively). Capture the last prompt row, target logits and selected ID before first emission. Repeat in reversed process order with cold caches and the same profile.
+- If logits differ, compare prefill boundaries, final hidden state and head dispatch with T1 switches removed one at a time. If logits match, inspect selection and emission. Keep verify width fixed within an arm. Run reason_01_mod_exp through six identical tokens and inspect token 7 across all three targets. Record actual IDs before detokenization.
+- Repeat with both LoRAs and matched MTP. Validate each target against its own plain reference and use new held-out tasks against the fixed original. Compare successful task time, token counts, truncation and TTFT. Require KLD ≤ 0.006, Needle 3/3, stability and zero unintended spill for adoption. Keep optimizations conditional on operation, dimensions, layout and device.
 
 ## 2026-12-16 — Quality and decode follow-up
 
 Use [Swift T1](../tools/swift_quality_t1.env) as an opt-in exactness candidate. See [paired data](bench-results/swift-recovery-20261216.json) and the ledger. Repeat in reversed process order with sustained load and fresh 8K timing without dumps. Isolate HC and GDN changes against this control. Keep the 4110.75 path experimental. The extra Python verification prompt lost one correct answer and increased total latency. For another target or LoRA, freeze a new independent suite including executable coding tasks, retain PLE Q8 or higher, and compare the fixed old target under the same budget. Use `python3 tools/task_quality_harness.py --compare-reports BASE.json CAND.json` with the matching dataset. Check per-task pass, truncation, token counts, TTFT and request time alongside throughput. Revalidate each target against its own reference.
 
-## 2026-12-16 — Swift fresh 8K comparison to run first
+## 2026-12-16 — Swift fresh 8K comparison for prefill work
 
 Use the [measured configurations](RX7800XT_MEASURED_LEDGER.md#2026-12-16--swift-four-output-hc-inject-on-linux-display)
 and [run data](bench-results/swift-inject4-20261216.json). Compare new speed work with

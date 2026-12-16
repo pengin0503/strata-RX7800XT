@@ -254,6 +254,15 @@ struct Options {
     int cvec_single = -1;
     std::string script_ban_file;
 
+    // After suffix expansion: e.g. --spec 3 --suffix-draft 3 may emit
+    // T=5. No width clamp or policy override to make compact storage fit.
+    bool permits_compact_mtp_window() const {
+        return !mtp.empty() && (draft.empty() || draft == "mtp") && !draft_auto && !spec_split && spec >= 2 && spec <= 8 &&
+            (mtp_max_t == 0 || (mtp_max_t >= 2 && mtp_max_t <= spec)) &&
+            lookup_chain == 0 && lookup_max_t == 0 && pipeline_windows <= 0 &&
+            spec_oracle.empty() && spec_follow.empty() && spec_corrupt == 0;
+    }
+
     // A native one-shot's first verifier input is the final prompt ID.
     // All earlier rows are conditioning only, never logits or draft inputs.
     bool permits_state_only_prefill(int64_t rows) const {

@@ -21,6 +21,15 @@ STRATA_QSA_PAGE_INLINE int qsa_page_lane_owner(int lane, int cell) {
     return lane < offset ? 0 : lane - offset;
 }
 
+// Recover one canonical cell of a 4-rank segment from the same
+// endpoints used below. The last page contributes a contiguous prefix;
+// count backwards from its offset to find its first rank. If the entire
+// segment lies inside a page, that first rank can be negative.
+STRATA_QSA_PAGE_INLINE int qsa_page_quad_cell(int i, int last_i, int first, int last) {
+    const int back = last_i - i;
+    return back <= (last & 3) ? last - back : first + i;
+}
+
 // Segment starts at output rank 4*i (not an arbitrary subrange); len is
 // 1..4. With page_size == idx_block == 4, the chronological block selector
 // emits whole pages, at most one truncated complete block at the weighted

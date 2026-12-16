@@ -7869,7 +7869,36 @@ def prompt_progress(svc: Service):
             "time_ms": int(getattr(engine, "progress_ms", 0) or 0)}
 
 
-def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel, run=None, force=None):
+def _final_reply_runs(items):
+    """Join like fragments before creating throwaway API envelopes.
+
+    Only for an unobserved JSON reply, never SSE, live monitor capture or
+    logprobs. Keep engine pings and all transitions (including tool IDs,
+    MCP turns and incomplete calls) distinct. Service.run still sees every
+    token and computes timings, stop matches and budgets before this point.
+    """
+    pending, parts = None, []
+    for kind, x in items:
+        fragment = kind == "event" and x.kind in ("content", "reasoning", "tool_args")
+        if pending is not None and (not fragment or x.kind != pending.kind or x.call is not pending.call):
+            yield "event", Event(pending.kind, "".join(parts), pending.call)
+            pending = None
+            parts.clear()
+        if not fragment:
+            yield kind, x
+            continue
+        pending = x
+        parts.append(x.text or "")
+        if len(parts) >= 1024:  # bound retained per-token strings even for long reasoning
+            yield "event", Event(x.kind, "".join(parts), x.call)
+            pending = None
+            parts.clear()
+    # "done" always flushed the last run. After an unexpected EOF the
+    # generator may have released the turn; do not emit another fragment
+    # that could read the generation number of a replacement engine.
+
+
+def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel, run=None, force=None, *, final_only=False):
     """`run`: the events to send instead of Service.run's (run_with_mcp); its ("mcp", {...}) items become chunks with
     an empty delta and a `strata_mcp` field, which only the web app reads.  `force`: see Service.run."""
     cid, created = "chatcmpl-" + uuid.uuid4().hex[:24], int(time.time())
@@ -7902,7 +7931,11 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
     finished = set()                               # ... and the ones whose final tool_call came (#211)
     answered_done = False                          # the run's own end (its "done" event) arrived
     born = getattr(svc.engine, "gen", None)        # the engine process this request is on (read again with every event: a start inside the run is its own)
-    for kind, x in run if run is not None else svc.run(ids, thinking, tools, max_new, req, cancel, force=force, declared_only=True):
+    if run is None:
+        run = svc.run(ids, thinking, tools, max_new, req, cancel, force=force, declared_only=True)
+    if final_only and lp is None:
+        run = _final_reply_runs(run)
+    for kind, x in run:
         born = getattr(svc.engine, "gen", born)
         if kind == "ping":
             # a PP line: the prompt is being read and there is nothing to say yet.  It used to be only the SSE comment;
@@ -7987,7 +8020,11 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
             if x.get("unread_tool_markup"):
                 last["strata_unread_tool_markup"] = x["unread_tool_markup"]
             yield last
-    if not answered_done and not cancel.is_set():
+    if not answered_done:
+        if cancel is not None and cancel.is_set():
+            if final_only:
+                raise ClientGone()
+            return
         # Every admitted request ends with a "done" event that carries its finish reason. A run that simply stopped (a 200 with one chunk and no
         # finish_reason, in 0.2 s, while the engine never logged the request: #3961) used to read to the client as an empty answer that worked, and
         # /health stayed ok. It is an error now, counted in the log, so a client's retry can tell it from an answer.
@@ -8053,7 +8090,8 @@ _ANTHROPIC_EVENT_KIND = {"reasoning": "thinking", "content": "text", "tool_call"
 _ANTHROPIC_STOP_REASON = {"stop": "end_turn", "length": "max_tokens", "cancel": "end_turn"}
 
 
-def anthropic_events(svc: Service, req: dict, ids, thinking, tools, max_new, cancel, force=None, deferred=False):
+def anthropic_events(svc: Service, req: dict, ids, thinking, tools, max_new, cancel, force=None, deferred=False, *,
+                     final_only=False):
     mid = "msg_" + uuid.uuid4().hex[:24]
     yield "message_start", {"type": "message_start", "message": {
         "id": mid, "type": "message", "role": "assistant", "model": svc.model_for(req), "content": [],
@@ -8064,8 +8102,9 @@ def anthropic_events(svc: Service, req: dict, ids, thinking, tools, max_new, can
         return ("content_block_stop", {"type": "content_block_stop", "index": index})
 
     streamed, finished = set(), set()              # calls sent piece by piece; those whose final tool_call came (#211)
-    for kind, x in svc.run(ids, thinking, tools, max_new, req, cancel, force=force, declared_only=True,
-                           deferred=deferred):
+    run = svc.run(ids, thinking, tools, max_new, req, cancel, force=force, declared_only=True, deferred=deferred)
+    answered_done = False
+    for kind, x in _final_reply_runs(run) if final_only else run:
         if kind == "ping":
             yield None
             continue
@@ -8109,7 +8148,8 @@ def anthropic_events(svc: Service, req: dict, ids, thinking, tools, max_new, can
                 used_tool = True
                 yield "content_block_delta", {"type": "content_block_delta", "index": index, "delta": {
                     "type": "input_json_delta", "partial_json": json.dumps(ev.call.arguments, ensure_ascii=False)}}
-        else:
+        elif kind == "done":
+            answered_done = True
             if open_kind is not None:
                 yield close()
             stop = "stop_sequence" if x.get("stop_sequence") is not None else \
@@ -8129,6 +8169,14 @@ def anthropic_events(svc: Service, req: dict, ids, thinking, tools, max_new, can
                 delta_event["strata_unread_tool_markup"] = x["unread_tool_markup"]
             yield "message_delta", delta_event
             yield "message_stop", {"type": "message_stop"}
+    if not answered_done:
+        if cancel is not None and cancel.is_set():
+            raise ClientGone()
+        # Do not silently return an unfinished JSON message or let SSE
+        # clients mistake an interrupted response for normal termination.
+        lost = EngineDied("the engine ended the request without an answer")
+        lost.restarts = False
+        raise lost
 
 
 # ------------------------------------------------------------------------------------------------ HTTP
@@ -9543,7 +9591,8 @@ def make_handler(svc: Service):
             _debug_req("openai", req, messages, tools, max_new, thinking, len(ids))
             run = run_with_mcp(svc, svc.mcp, messages, tools, kw, ids, thinking, max_new, max_req, req, cancel,
                                {t["name"] for t in extra}) if use_mcp else None
-            chunks = openai_chunks(svc, req, ids, thinking, tools, max_new, cancel, run=run, force=force)
+            chunks = openai_chunks(svc, req, ids, thinking, tools, max_new, cancel, run=run, force=force,
+                                   final_only=not req.get("stream") and self.record is None)
             if validator is not None:
                 chunks = structured_chunks(chunks, validator)
             chunks = self._capture(chunks, "openai")
@@ -9879,7 +9928,7 @@ def make_handler(svc: Service):
                     raise ValueError(e.anthropic_text()) from None
             _debug_req("anthropic", req, messages, tools, max_new, thinking, len(ids))
             events = anthropic_events(svc, req, ids, thinking, callable_tools, max_new, cancel, force=force,
-                                      deferred=deferred)
+                                      deferred=deferred, final_only=not req.get("stream") and self.record is None)
             events = self._capture(events, "anthropic")
             if not req.get("stream"):
                 return self._json(200, anthropic_collect(events))

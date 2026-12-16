@@ -88,3 +88,39 @@ output, exact selection and token identity, matched latency/TTFT,
 late-decode bins and separate long retrieval/KLD where applicable.
 1M native completion and uninterrupted 24-hour stability are still
 open; no change here establishes them or the throughput targets.
+
+## R28: prompt WMMA page-wave (default OFF)
+
+Use `tools/bench_swift_q4lite.py --arm pf-qsa-page-wave` with a fixed
+expert placement, plain T1, resident INT8 KV, fresh prompt of at least
+8,192 IDs, and no trace. The only changed switch is
+`STRATA_PF_QSA_PAGE_WAVE=0/1`, not the **decode** switch. Both sides
+pin Shelf dense selection, 256-row selector batches, the ordinary
+split-FP16 WMMA schedule and a fused output gate. The runner requires
+positive matched dispatch receipts from all 10 Swift QSA layers of
+every eligible 256..65,535-row chunk, exact byte comparison of
+teacher-forced logits and identical emitted IDs. A missing first mixed
+chunk or a fallback is not a win. Layer-major, paged-resolve, rotated
+KV, non-native, split and diagnostic runs stay on their original paths.
+
+On the canonical four-cell selector only, each aligned four-rank
+segment intersects at most two selected pages. The last endpoint's
+offset determines how many ranks come from the last page. Quad DPP
+broadcasts reconstruct the interior; one lane per page per Wave32
+reads the actual remapping, including -1. No shortlist, attention
+arithmetic change, or assumption of an identity page table. A width
+of 2,051 needs 1,026 logical selected-ID loads per wave instead of
+2,051; dense rows need none. This is not a count of DRAM transactions.
+For a fresh mixed 8,192-row chunk, the first 2,048 dense rows no longer
+need their identity selector launch or 8,392,704 bytes of ID writes
+per layer. The 3 remaining dense rows in the mixed selector tile keep
+their producer. If WMMA declines, rebuild the deferred prefix before
+the ordinary attention path can read it. Allocated scratch is unchanged.
+
+For Q4-Lite gfx1101 run `hip_prompt_attn_wmma --page-wave` (CTest
+`hip_qsa_prefill_page_wave_parity`). It compares raw and gated WMMA,
+including remapped/missing pages, an incomplete cut, misaligned runs,
+and poisoned omitted IDs. The host replay checks the mapping, not
+the GPU arithmetic. Build inspection: 247 VGPR vs 244 for the matched
+gated kernel, 13,056 LDS bytes, no new spills. Physical parity,
+speed, cache effects and quality still require the RX 7800 XT.

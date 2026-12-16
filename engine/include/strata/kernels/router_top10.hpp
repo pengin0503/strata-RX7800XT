@@ -26,13 +26,16 @@ bool router_top10_variant(const float* logits, int n_tokens, int n_expert, int k
                           void* stream, int variant);
 
 // Opt-in (STRATA_FUSE_ROUTER_PLAN=1): fused Wave32 router_top10 + all-resident MoE plan in a single launch.
-// Eliminates 1 launch + HBM ids round-trip per layer when ar_on() (n_tokens <= 8, 65..256 experts, k <= 10).
+// Eliminates one launch per resident layer (n_tokens <= 8, 65..256 experts, k <= 10).
+// For the multi-WGP route, arrivals is one zero-initialized device word owned
+// by this plan workspace. All launches using that workspace must be ordered;
+// concurrently executable plans must have distinct words, including in graphs.
 bool router_fuse_plan_enabled();
 bool router_top10_resident_plan(const float* logits, int n_tokens, int n_expert, int k,
                                 int* ids, float* weights,
                                 const int32_t* res_layer, const uint8_t* cache_base,
                                 const unsigned long long* slot_off, long long blob,
                                 int32_t* plan, long long capx, uint32_t* plan_err,
-                                void* stream);
+                                uint32_t* arrivals, void* stream);
 
 }  // namespace strata::kernels

@@ -39,7 +39,7 @@ class TestQwen435BSwiftGgufR27R28(unittest.TestCase):
         router = (ROOT / "engine/src/kernels/cuda/router_top10.cu").read_text()
         self.assertIn("mx = warp_max_f(mx);", router)
         self.assertIn("__builtin_amdgcn_readlane(__float_as_int(my_w), i)", router)
-        wave = router.split("router_top10_w32_256_kernel(", 1)[1].split("\n}", 1)[0]
+        wave = router.split("router_top10_w32_256_wave(", 1)[1].split("\n}", 1)[0]
         self.assertIn("s += __int_as_float(__builtin_amdgcn_readlane(__float_as_int(my_score), i));", wave)
         self.assertIn("my_weight = (double) my_score;", wave)
 

@@ -59,7 +59,7 @@ PRESENCE_ONLY_FLAGS = frozenset({
 # FUSED_SWIGLU_Q81 are default-on ablations. KQ_ALL tests getenv != nullptr.
 DRAFT_PREFILL_ARMS = {"pf-draft-rows", "pf-draft-hc-view"}
 MTP_R18_ARMS = {"mtp-kv-no-inject", "mtp-fuse-qkv"}
-R18_FIXED_PLACEMENT = MTP_R18_ARMS | {"qsa-identity-rows", "qsa-merge-owner"}
+R18_FIXED_PLACEMENT = MTP_R18_ARMS | {"qsa-identity-rows", "qsa-merge-owner", "pf-qsa-page-wave"}
 MMVF_TILE2_CONTROLS = {"MMVF_WAVE": "0", "MMVF_ROWS": "0", "MMVF_CHECK": "0"}
 HC_EXACT_CONTROLS = {
     "GR_RDNA": "1", "RDNA_GR_STREAM": "0", "RDNA_GR_FINE_UP": "0", "RDNA_GR_UP_PAIR": "0",
@@ -79,7 +79,7 @@ MOE_R17_CONTROLS = {
 MOE_R17_KINDS = {"moe-combine-reuse": ("combine reuse", " dm16=0"),
                  "moe-direct-ids": ("direct IDs", ""), "moe-group-copy-pair": ("group copy pair", "")}
 GDN_R17_KINDS = {"gdn-rms-share": "RMS", "gdn-conv-norm-once": "conv norm", "gdn-v-half": "V half", "gdn-direct-out": "direct out", "gdn-causal-p": "causal P", "gdn-factors-once": "factors"}
-QSA_R17_ARMS = {"qsa-rope-share", "qsa-index-tail", "qsa-identity-rows"}
+QSA_R17_ARMS = {"qsa-rope-share", "qsa-index-tail", "qsa-identity-rows", "pf-qsa-page-wave"}
 QSA_R17_CONTROLS = {
     "PREFILL_LAYER_MAJOR": "0", "PF_KV_AB_PROBE": "1", "SHELF_QSA_DENSE": "0",
     "PF_QSA_TERMINAL_STATE": "0", "PF_QSA_QUERY_SUFFIX": "0",
@@ -91,12 +91,17 @@ GDN_COMPOSED_ARMS = {
     "gdn-gram-gate": ("Gram gate", ("Gram", "decay", "factors")),
     "gdn-conv-bundle-norm": ("conv bundle", ("conv norm",)),
 }
+H11P_SHORT_PREFIX = {
+    "h11p-short-prefix": "narrow",
+    "h11p-wide-prefix": "wide",
+    "h11p-scale-prefix": "scale",
+}
 H11P_FOLD_CONTROLS = {
     "PF_FUSED": "1", "PF_MOE_FUSED_DEQUANT": "1", "PF_F16": "2", "PF_DM16": "0",
     "PF_H11P_B_SHORT": "1", "PF_H11P_IQ3_WIDE": "0", "PF_H11P_PAIR_PREFIX": "0",
     "PF_P1A": "0", "PREFILL_CPU_SHARE": "0", "PREFILL_LAYER_MAJOR": "0", "PF_KV_AB_PROBE": "1",
 }
-STRUCTURAL_PREFILL_ARMS = {"hc-up-compact-prefill", "lm-qsa-steps", "lm-kv-reuse", "qsa-score-stripe",
+STRUCTURAL_PREFILL_ARMS = {*H11P_SHORT_PREFIX, "hc-up-compact-prefill", "lm-qsa-steps", "lm-kv-reuse", "qsa-score-stripe",
                            "qsa-query-suffix", "qsa-terminal-state", "gdn-gram-once", "gdn-decay-once", "ple-key-reuse",
                            "h11p-pair-prefix", *H11P_FOLD_ARMS, "gdn-conv-bundle", *GDN_COMPOSED_ARMS, "moe-route-wave8", *GDN_R17_KINDS, *MOE_R17_KINDS, *QSA_R17_ARMS}
 GDN_H16_CONTROLS = {
@@ -114,8 +119,9 @@ MTP_LIVE_ARM = "mtp-attn-live-chunks"
 MTP_LIVE_CAP = 32768
 PACKED_IDS_ARM = "mtp-q4-packed-ids"
 T4_PROB_ARMS = {"mtp-unused-prob", PACKED_IDS_ARM}
-PINNED_MTP_ARMS = MTP_R26_ARMS | {MTP_LIVE_ARM}
-PINNED_DECODE_ARMS = R26_DECODE_ARMS | {WIDE_MASK_ARM, MTP_LIVE_ARM, PACKED_IDS_ARM}
+PLE_WINDOW_ARM = "ple-window-dedup"
+PINNED_MTP_ARMS = MTP_R26_ARMS | {MTP_LIVE_ARM, PLE_WINDOW_ARM}
+PINNED_DECODE_ARMS = R26_DECODE_ARMS | PINNED_MTP_ARMS | {WIDE_MASK_ARM, PACKED_IDS_ARM}
 Q6_WIDE_CONTROLS = {
     "AB_DECODE_PROBE": "1", "RDNA_Q6K": "1", "RDNA_Q6K_V2": "0",
     "RDNA3_Q6K_HEAD_W32": "0", "RDNA3_Q6K_HEAD_DPP": "0", "RDNA3_NT_MOE_LOAD": "1",
@@ -232,6 +238,10 @@ ARMS = {
     "ple-compact-plan": ("PLE_COMPACT_PLAN", "0", "1", {"PLE_PAIR_PAGES": "1", "PLE_INDEXED_JOB_ORDER": "1"}),
     "ple-dense-read": ("PLE_DENSE_READ", "0", "1", {"PLE_COMPACT_PLAN": "1", "PLE_LAZY_COMPACT": "1",
                                                     "PLE_PAIR_PAGES": "1", "PLE_INDEXED_JOB_ORDER": "1"}),
+    PLE_WINDOW_ARM: ("R21_PLE_WINDOW_DEDUP", "0", "1", {
+        "PLE_BATCH_PREFETCH": "1", "PLE_PARTIAL_PREFETCH": "0", "PLE_RAM_DECODE": "0",
+        "PLE_CHECK": "0", "MTP_BATCH": "0",
+    }),
     "ple-flight-join": ("PLE_JOIN_INFLIGHT", "0", "1", {"PLE_BATCH_PREFETCH": "1",
                                                         "PLE_PARTIAL_PREFETCH": "1", "PLE_RETIRED_PAGES": "1"}),
     "mtp-lookup-handoff": ("MTP_LOOKUP_HANDOFF", "0", "1", {}),
@@ -252,6 +262,11 @@ ARMS = {
     }),
     "mtp-q4-ordered": ("MTP_Q4_ORDERED", "0", "1",
                        {"MTP_Q4_PACKED": "1", "MTP_Q4_FUSED_ARGMAX": "1"}),
+    **{arm: ("PF_H11P_PAIR_PREFIX", "0", "1", {
+        **H11P_FOLD_CONTROLS, "PF_H11P_FOLD": "0", "PF_H11P_B_TAIL_ZERO": "0",
+        "PF_ROUTE_LOCAL": "1", "PF_H11P_IQ3_WIDE": "0" if reader == "narrow" else "1",
+        "PF_H11P_IQ3_SCALE_REUSE": "1" if reader == "scale" else "0",
+    }) for arm, reader in H11P_SHORT_PREFIX.items()},
     "h11p-pair-prefix": ("PF_H11P_PAIR_PREFIX", "0", "1", {
         "PF_FUSED": "1", "PF_MOE_FUSED_DEQUANT": "1", "PF_F16": "2",
         "PF_H11P_B_SHORT": "0", "PF_H11P_IQ3_WIDE": "0", "PF_P1A": "0", "PF_DM16": "0",
@@ -334,6 +349,12 @@ ARMS = {
     }),
     "qsa-merge-owner": ("QSA_MERGE_OWNER", "0", "1", {
         "ATTN_MERGE_V2": "1", "QSA_PHOTON_HIP": "0",
+    }),
+    "pf-qsa-page-wave": ("PF_QSA_PAGE_WAVE", "0", "1", {
+        **QSA_R17_CONTROLS, "PF_KV_PAGED": "0", "KV_ROT": "0", "QSA_FUSE_GATE": "1",
+        "HIP_WMMA": "1", "PA_FAST": "0", "PA_TRIM": "2", "PA_RPF": "1",
+        "RDNA3_BF16_FA": "0", "PROMPT_ATTN_OLD": "0", "SHELF_QSA_DENSE": "1",
+        "QSA_SEL_BATCH": "256", "PF_QSA_SCORE_COMPACT": "0", "KVA": "0", "SELECT_TWO_PASS": "0",
     }),
     "qsa-identity-rows": ("PF_QSA_IDENTITY_ROWS", "0", "1", {
         **QSA_R17_CONTROLS, "PF_KV_PAGED": "0", "KV_ROT": "0", "QSA_FUSE_GATE": "1",
@@ -697,6 +718,26 @@ def h11p_pair_prefix_evidence(text, side, prompt_tokens):
                                 minimum=1, fp4=True)
 
 
+def h11p_short_prefix_evidence(text, arm, side, prompt_tokens, pairs):
+    reader = H11P_SHORT_PREFIX[arm]
+    prefix = "strata prefill: h11p short prefix "
+    require(all(line.startswith(prefix + reader + " ") for line in text.splitlines() if line.startswith(prefix)),
+            "mixed or partial H11P short-prefix product dispatch")
+    schedule = _h11p_batch_receipts(text, prompt_tokens, kind="short prefix " + reader, mode=int(side == "B"),
+                                    gu_types={18, 21}, down_types={18, 21}, minimum=32768)
+    eligible = [8 * rows for rows in schedule["chunks"] if rows >= 4096]
+    entries, tiles = map(int, counter(text, r"strata prefill: CTA-local fused MoE routing "
+                                     r"\((\d+) entries, 256 experts, (\d+) tiles\)$"))
+    require(eligible and entries == eligible[0] and tiles == min(128, (entries + 1023) // 1024),
+            "unexpected H11P short-prefix grouping workload")
+    # Expert ranges may split at transfer boundaries. Match multiplicity
+    # by chunk size, eligible tensor pair and expert, not just one marker.
+    expected = Counter((n, gu, down, e) for n in eligible for gu, down in pairs for e in range(256))
+    got = Counter((n, gu, down, e) for n, begin, end, gu, down in schedule["batches"] for e in range(begin, end))
+    require(got == expected, "incomplete or repeated H11P short-prefix batches")
+    return schedule
+
+
 def h11p_fold_evidence(text, side, prompt_tokens, mode):
     return _h11p_batch_receipts(text, prompt_tokens, kind="fold", mode=mode if side == "B" else 0,
                                 gu_types={18, 21}, down_types={18, 21}, minimum=32768)
@@ -820,6 +861,10 @@ def mtp_live_attention_evidence(diagnostic, side, totals):
 
 
 def candidate_pair(arm, a, b):
+    if arm == PLE_WINDOW_ARM:
+        before, after = a["ple_window"], b["ple_window"]
+        require(before["gpu"] == after["gpu"] and before["requests"] == after["requests"] + after["saved"],
+                "R21 requires matched GPUs and saved rows accounting for the entire request delta")
     if arm == PACKED_IDS_ARM:
         require(a["unused_draft_probability"] == b["unused_draft_probability"],
                 "packed Q4 IDs compared different GPU modes or draft schedules")
@@ -1378,6 +1423,18 @@ def ple_dense_evidence(text, side):
     return {"elided": elided, "extra_bytes": extra, "extra_cells_peak": leased}
 
 
+def ple_window_evidence(text, side):
+    # Fail closed even on the short quality pair. Repeating complete
+    # token keys alone is free on A and must never qualify as a hit.
+    rows = [row for row in text.splitlines() if row.startswith("  ple io: ")]
+    require(len(rows) == 1, "missing or duplicate Direct PLE report")
+    total = re.match(r"  ple io: ([1-9][0-9]*) rows,", rows[0])
+    saved = re.findall(r", R21 saved=([1-9][0-9]*) rows(?=,|$)", rows[0])
+    require(total and rows[0].count("R21") == len(saved) == int(side == "B"),
+            "unexpected or inactive R21; use an early repeating n-gram with distinct token keys")
+    return {"requests": int(total[1]), "saved": int(saved[0]) if saved else 0}
+
+
 def ple_flight_join_evidence(text, side, timed):
     rows = [row for row in text.splitlines() if row.startswith("  ple io: ")]
     require(len(rows) == 1, "missing or duplicate Direct PLE report")
@@ -1666,6 +1723,27 @@ def qsa_r17_rope_evidence(text, side, prompt_tokens):
     return dict(chunks=chunks, layers=10)
 
 
+def qsa_prefill_page_wave_evidence(text, side, prompt_tokens):
+    chunks = prefill_chunk_shape(text, prompt_tokens)
+    # The pinned Shelf selector elides complete 256-row tiles only.
+    require(2051 < chunks[0] <= 65535, "expected a mixed dense/sparse QSA page-wave chunk")
+    mode = int(side == "B")
+    prefix = "strata prefill: QSA page wave "
+    expected = set()
+    pos = 0
+    for rows in chunks:
+        dense = 2048 if pos == 0 else 0
+        if 256 <= rows <= 65535:
+            for layer in range(3, 40, 4):
+                expected.add(f"{prefix}mode={mode} layer={layer} pos={pos} rows={rows} "
+                             f"dense={dense} omitted={mode*dense} gated=1")
+        pos += rows
+    actual = [line for line in text.splitlines() if line.startswith(prefix)]
+    require(len(actual) == len(expected) and set(actual) == expected,
+            "missing, duplicate or unmatched QSA page-wave dispatch")
+    return dict(chunks=chunks, layers=10, dense_rows=2048)
+
+
 def qsa_identity_rows_evidence(text, side, prompt_tokens):
     chunks = prefill_chunk_shape(text, prompt_tokens)
     expected = set()
@@ -1919,6 +1997,7 @@ def validate(a, *, hash_cache=None, prompt_cache=None, header_cache=None):
         min_rows = {"hc-up-compact-prefill": 1024, "lm-qsa-steps": 32767, "lm-kv-reuse": 32767, "qsa-score-stripe": 8191,
                     "qsa-query-suffix": 8191, "qsa-terminal-state": 8191, "gdn-gram-once": 8191,
                     "ple-key-reuse": 8191, "gdn-decay-once": 8191, "h11p-pair-prefix": 8191,
+                    **dict.fromkeys(H11P_SHORT_PREFIX, 8191),
                     "gdn-conv-bundle": 8191, "moe-route-wave8": 8191, H11P_TAIL_ARM: 8191, H11P_SCALE_ARM: 8191, **dict.fromkeys(H11P_FOLD_ARMS, 8191), **dict.fromkeys(PFG_ARMS, 8192), **dict.fromkeys(GDN_COMPOSED_ARMS, 8191),
                     **dict.fromkeys(GDN_R17_KINDS, 8191), **dict.fromkeys(MOE_R17_KINDS.keys() | QSA_R17_ARMS, 8191)}[a.arm]
         require(len(prompt) - 1 >= min_rows, f"{a.arm} needs at least {min_rows} fresh Prefill rows")
@@ -2009,7 +2088,7 @@ def command(a, side):
         extra += ["--pcie-frac", 1]
     if a.arm in PARTIAL_DEVICE_HITS_ARMS:
         extra += ["--pcie-frac", 0]
-    if a.arm in {"ple-compact-plan", "ple-flight-join", "ple-dense-read"}:
+    if a.arm in {"ple-compact-plan", "ple-flight-join", "ple-dense-read", PLE_WINDOW_ARM}:
         extra += ["--stats"]
     if a.arm in PREFILL_LAYOUT_ARMS:
         extra += ["--no-prefill-borrow"]
@@ -2389,66 +2468,83 @@ def decode_bins(path, text, count, step, decode_ms, *, context_left=None, window
 
 
 def committed(path, pos, count, vocab, totals, *, digest=None):
-    # verify.cpp LOGS: the next header gives the accepted prefix + 1. Look
-    # ahead by seeking over speculative rows instead of keeping all windows
-    # in RAM. Even the discarded suffix must be complete on disk.
+    with path.open("rb") as stream:
+        yield from committed_stream(stream, pos, count, vocab, totals, digest=digest)
+
+
+def committed_stream(stream, pos, count, vocab, totals, *, digest=None,
+                     start=0, stop=None, first_seq=0):
+    # The next header gives the accepted prefix + 1. Seek over rejected
+    # rows instead of retaining windows. A serving request is a bounded view
+    # of the original capture; preserve its sequence numbers.
     end, record, drafts, accepted = pos + count, 0, 0, 0
     offered = totals["drafts"] if "drafts" in totals else totals["offered"]
-    with path.open("rb") as stream:
-        initial = os.fstat(stream.fileno())
-        size = initial.st_size
-        discard = memoryview(bytearray(256 * 1024)) if digest is not None else None
+    initial = os.fstat(stream.fileno())
+    size = initial.st_size if stop is None else stop
+    require(0 <= start < size <= initial.st_size and first_seq >= 0, "missing or invalid LOGS range")
+    stream.seek(start)
+
+    def read_header():
+        available = size - stream.tell()
+        if available == 0:
+            return b""
+        require(available >= 24, "incomplete LOGS header")
         header = stream.read(24)
-        require(header, "missing first verify record")
-        while header:
-            magic, t, v, seq, p = struct.unpack("<4iq", header)
-            require(magic == 0x53474F4C and 1 <= t <= totals["width"] and v == vocab and seq == record
-                    and (record or t == 1) and record < totals["rounds"]
-                    and pos <= p < end and (record or p == pos), "invalid LOGS header")
-            if digest is not None:
-                digest.update(header)
-            offset = stream.tell()
-            next_offset = offset + t * vocab * 4
-            require(next_offset <= size, "incomplete verify window")
-            stream.seek(next_offset)
-            header = stream.read(24)
-            next_pos = struct.unpack("<4iq", header)[-1] if header else end
-            require(0 < next_pos - p <= t and next_pos <= end, "gap or overlap in verify dump")
-            drafts += t - 1
-            if header:
-                accepted += next_pos - p - 1
-            else:
-                # EOF alone cannot delimit the final committed prefix. If
-                # a later dump vanished, its rows may appear to fit inside
-                # this window's *rejected* suffix. Require independent totals.
-                final_accepted = totals["accepted"] - accepted
-                require(record + 1 == totals["rounds"] and drafts == offered
-                        and end - p - 1 <= final_accepted < t, "LOGS window totals disagree with engine")
-            stream.seek(offset)
-            for _ in range(next_pos - p):
-                row = array.array("f")
-                row.fromfile(stream, vocab)
-                if digest is not None:
-                    # Hash file-order bytes before converting on big-endian
-                    # hosts. The exact receipt also covers signed zero.
-                    digest.update(memoryview(row).cast("B"))
-                if sys.byteorder != "little":
-                    row.byteswap()
-                yield row
-            if digest is not None:
-                remaining = (t - (next_pos - p)) * vocab * 4
-                while remaining:
-                    nread = stream.readinto(discard[:min(remaining, len(discard))])
-                    require(nread is not None and nread > 0, "incomplete rejected verifier rows")
-                    digest.update(discard[:nread])
-                    remaining -= nread
-            stream.seek(next_offset + len(header))
-            record += 1
+        require(len(header) == 24, "incomplete LOGS header")
+        return header
+
+    discard = memoryview(bytearray(256 * 1024)) if digest is not None else None
+    header = read_header()
+    require(header, "missing first verify record")
+    while header:
+        magic, t, v, seq, p = struct.unpack("<4iq", header)
+        require(magic == 0x53474F4C and 1 <= t <= totals["width"] and v == vocab and seq == first_seq + record
+                and (record or t == 1) and record < totals["rounds"]
+                and pos <= p < end and (record or p == pos), "invalid LOGS header")
         if digest is not None:
-            final = os.fstat(stream.fileno())
-            require((initial.st_size, initial.st_mtime_ns, initial.st_ctime_ns)
-                    == (final.st_size, final.st_mtime_ns, final.st_ctime_ns),
-                    "LOGS changed during exact quality validation")
+            digest.update(header)
+        offset = stream.tell()
+        next_offset = offset + t * vocab * 4
+        require(next_offset <= size, "incomplete verify window")
+        stream.seek(next_offset)
+        header = read_header()
+        next_pos = struct.unpack("<4iq", header)[-1] if header else end
+        require(0 < next_pos - p <= t and next_pos <= end, "gap or overlap in verify dump")
+        drafts += t - 1
+        if header:
+            accepted += next_pos - p - 1
+        else:
+            # EOF alone cannot delimit the final committed prefix. If
+            # a later dump vanished, its rows may appear to fit inside
+            # this window's *rejected* suffix. Require independent totals.
+            final_accepted = totals["accepted"] - accepted
+            require(record + 1 == totals["rounds"] and drafts == offered
+                    and end - p - 1 <= final_accepted < t, "LOGS window totals disagree with engine")
+        stream.seek(offset)
+        for _ in range(next_pos - p):
+            row = array.array("f")
+            row.fromfile(stream, vocab)
+            if digest is not None:
+                # Hash file-order bytes before converting on big-endian
+                # hosts. The exact receipt also covers signed zero.
+                digest.update(memoryview(row).cast("B"))
+            if sys.byteorder != "little":
+                row.byteswap()
+            yield row
+        if digest is not None:
+            remaining = (t - (next_pos - p)) * vocab * 4
+            while remaining:
+                nread = stream.readinto(discard[:min(remaining, len(discard))])
+                require(nread is not None and nread > 0, "incomplete rejected verifier rows")
+                digest.update(discard[:nread])
+                remaining -= nread
+        stream.seek(next_offset + len(header))
+        record += 1
+    if digest is not None or stop is not None:
+        final = os.fstat(stream.fileno())
+        require((initial.st_size, initial.st_mtime_ns, initial.st_ctime_ns)
+                == (final.st_size, final.st_mtime_ns, final.st_ctime_ns),
+                "LOGS changed during quality validation")
 
 
 def quality_kl(x, y, exact):
@@ -2488,6 +2584,13 @@ def run(a, *, hash_cache=None, prompt_cache=None, header_cache=None, dump_dir=No
             "strict spec sources need matched Session 3 controls")
     stamps, prompt, vocab, draft, digests = validate(
         a, hash_cache=hash_cache, prompt_cache=prompt_cache, header_cache=header_cache)
+    if a.arm in H11P_SHORT_PREFIX:
+        # The index has just been checked against the GGUF and its digest.
+        index = Path(a.pack) / "native_experts.txt"
+        pairs = [tuple(map(int, row.split()[1:3])) for row in index.read_text().splitlines()
+                 if row and not row.startswith("#")]
+        h11p_pairs = [(gu, down) for gu, down in pairs if gu in (18, 21) and down in (18, 21)]
+        require(h11p_pairs and input_stamp(index) == stamps[index], "no stable H11P short-prefix layer pairs")
     if pinned_inputs is not None:
         require(stamps.items() <= pinned_inputs.items(), "input changed during suite preflight")
     require(not compact_stdout or (dump_dir and dump_dir.resolve().is_relative_to(Path("/dev/shm"))),
@@ -2668,6 +2771,9 @@ def run(a, *, hash_cache=None, prompt_cache=None, header_cache=None, dump_dir=No
             metrics["cap_cache_room_mib"], metrics["cap_cache_pending_mib"] = cap_route(diagnostic)
         if a.arm == "ple-compact-plan":
             metrics["compact_ple_plans"] = ple_compact_evidence(output, side)
+        if a.arm == PLE_WINDOW_ARM:
+            metrics["ple_window"] = ple_window_evidence(output, side)
+            metrics["ple_window"]["gpu"] = native_gpu_evidence(diagnostic, required=True)
         if a.arm == "ple-flight-join":
             metrics["joined_ple_rows"] = ple_flight_join_evidence(output, side, timed=dump is None)
         if a.arm == "ple-dense-read":
@@ -2772,6 +2878,9 @@ def run(a, *, hash_cache=None, prompt_cache=None, header_cache=None, dump_dir=No
                 schedule = gdn_r17_once_evidence(diagnostic, a.arm, side, len(prompt))
             elif a.arm == "qsa-rope-share":
                 schedule = qsa_r17_rope_evidence(diagnostic, side, len(prompt))
+            elif a.arm in H11P_SHORT_PREFIX:
+                native_gpu_evidence(diagnostic, required=True)
+                schedule = h11p_short_prefix_evidence(diagnostic, a.arm, side, len(prompt), h11p_pairs)
             elif a.arm == "h11p-pair-prefix":
                 schedule = h11p_pair_prefix_evidence(diagnostic, side, len(prompt))
             elif a.arm in H11P_FOLD_ARMS:
@@ -2782,6 +2891,9 @@ def run(a, *, hash_cache=None, prompt_cache=None, header_cache=None, dump_dir=No
             elif a.arm == H11P_TAIL_ARM:
                 schedule = _h11p_batch_receipts(diagnostic, len(prompt), kind="B tail zero",
                     mode=int(side == "B"), gu_types={18, 21}, down_types={18, 21}, minimum=32768)
+            elif a.arm == "pf-qsa-page-wave":
+                native_gpu_evidence(diagnostic, required=True)
+                schedule = qsa_prefill_page_wave_evidence(diagnostic, side, len(prompt))
             elif a.arm == "qsa-identity-rows":
                 schedule = qsa_identity_rows_evidence(diagnostic, side, len(prompt))
             elif a.arm == "qsa-index-tail":
@@ -2862,7 +2974,7 @@ def run(a, *, hash_cache=None, prompt_cache=None, header_cache=None, dump_dir=No
             zero_ssd_pass=(metrics["expert_prefill_file_bytes"] == 0 and before[:2] == after[:2]
                            and swap_used_before == swap_used_after == 0),
         )
-        if a.arm in PINNED_DECODE_ARMS or a.arm in PFG_ARMS or a.arm in GDN_COMPOSED_ARMS or a.arm == H11P_SCALE_ARM:
+        if a.arm in PINNED_DECODE_ARMS or a.arm in PFG_ARMS or a.arm in GDN_COMPOSED_ARMS or a.arm == H11P_SCALE_ARM or a.arm in H11P_SHORT_PREFIX:
             require(result["zero_ssd_pass"], f"{a.arm}: contrast used expert file I/O or swap")
         if check_run:
             check_run(ids, diagnostic, result)

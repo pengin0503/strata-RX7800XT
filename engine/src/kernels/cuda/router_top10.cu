@@ -475,17 +475,14 @@ __device__ __forceinline__ int rp_warp_scan_inclusive_i32(int v, int lane) {
     return v;
 }
 
-#if defined(__HIPCC__)
-__device__ unsigned g_rp_done_ctr[64] = {};
-#endif
-
 template <int NT, bool VEC4, bool LOGIT_FIRST, bool FAST_EXP>
 __global__ void __launch_bounds__(NT)
 router_top10_w32_256_resident_plan_kernel(const float* __restrict__ logits, int n_tokens, int n_expert, int k,
                                           int* __restrict__ ids, float* __restrict__ weights,
                                           const int32_t* __restrict__ res, const uint8_t* cache_base,
                                           const unsigned long long* slot_off, long long blob,
-                                          int32_t* __restrict__ pl, long long capx, volatile uint32_t* plan_err) {
+                                          int32_t* __restrict__ pl, long long capx, volatile uint32_t* plan_err,
+                                          uint32_t* __restrict__ arrivals) {
     constexpr int NW = NT / 32;
     __shared__ __align__(16) int32_t s_ids[NT];
     __shared__ __align__(16) int32_t s_excl[NT];
@@ -628,10 +625,12 @@ router_top10_w32_256_resident_plan_kernel(const float* __restrict__ logits, int 
         if (n_tokens > 1) {
 #if defined(__HIPCC__)
             if (tid == 0) {
-                const unsigned cidx = (unsigned)((reinterpret_cast<uintptr_t>(pl) >> 8) & 63u);
-                const unsigned prev = __hip_atomic_fetch_add(&g_rp_done_ctr[cidx], 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
+                // This word belongs to the caller's ordered plan workspace,
+                // not a device-global hash of the address. Independent streams
+                // can finish in any order without claiming each other's rows.
+                const unsigned prev = __hip_atomic_fetch_add(arrivals, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
                 if (prev + 1u == (unsigned)n_tokens) {
-                    __hip_atomic_store(&g_rp_done_ctr[cidx], 0u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+                    __hip_atomic_store(arrivals, 0u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
                     s_is_last = 1;
                 } else {
                     s_is_last = 0;
@@ -1062,14 +1061,17 @@ bool router_top10_resident_plan(const float* logits, int n_tokens, int n_expert,
                                 const int32_t* res_layer, const uint8_t* cache_base,
                                 const unsigned long long* slot_off, long long blob,
                                 int32_t* plan, long long capx, uint32_t* plan_err,
-                                void* stream) {
+                                uint32_t* arrivals, void* stream) {
 #if defined(__HIPCC__)
     const RouterEnvConfig env = load_router_env_config();
     if (env.hip_router_old || env.dec_k1 > 0 || env.dec_k2 > 0) return false;
     if (!logits || !ids || !weights || !res_layer || !plan) return false;
     if (n_tokens <= 0 || n_tokens > 8 || n_expert <= 64 || n_expert > 256 || k <= 0 || k > 10) return false;
     const int n_entries = n_tokens * k;
-    if (n_entries > 128) return false;
+    if (n_entries > 128 || capx < n_entries || !cache_base || (!slot_off && blob <= 0))
+        return false;
+    if (n_tokens > 1 && !env.hip_logit_first && !env.hip_fast_exp && !arrivals)
+        return false;
     const bool vec4_ok = ((n_expert & 3) == 0) && ((reinterpret_cast<uintptr_t>(logits) & 15u) == 0u);
     auto cs = static_cast<cudaStream_t>(stream);
     auto launch = [&](auto nt_tag) {
@@ -1077,24 +1079,24 @@ bool router_top10_resident_plan(const float* logits, int n_tokens, int n_expert,
         if (vec4_ok) {
             if (env.hip_logit_first) {
                 router_top10_w32_256_resident_plan_kernel<NT, true, true, false><<<1, NT, 0, cs>>>(
-                    logits, n_tokens, n_expert, k, ids, weights, res_layer, cache_base, slot_off, blob, plan, capx, plan_err);
+                    logits, n_tokens, n_expert, k, ids, weights, res_layer, cache_base, slot_off, blob, plan, capx, plan_err, arrivals);
             } else if (env.hip_fast_exp) {
                 router_top10_w32_256_resident_plan_kernel<NT, true, false, true><<<1, NT, 0, cs>>>(
-                    logits, n_tokens, n_expert, k, ids, weights, res_layer, cache_base, slot_off, blob, plan, capx, plan_err);
+                    logits, n_tokens, n_expert, k, ids, weights, res_layer, cache_base, slot_off, blob, plan, capx, plan_err, arrivals);
             } else {
                 router_top10_w32_256_resident_plan_kernel<NT, true, false, false><<<(unsigned)n_tokens, NT, 0, cs>>>(
-                    logits, n_tokens, n_expert, k, ids, weights, res_layer, cache_base, slot_off, blob, plan, capx, plan_err);
+                    logits, n_tokens, n_expert, k, ids, weights, res_layer, cache_base, slot_off, blob, plan, capx, plan_err, arrivals);
             }
         } else {
             if (env.hip_logit_first) {
                 router_top10_w32_256_resident_plan_kernel<NT, false, true, false><<<1, NT, 0, cs>>>(
-                    logits, n_tokens, n_expert, k, ids, weights, res_layer, cache_base, slot_off, blob, plan, capx, plan_err);
+                    logits, n_tokens, n_expert, k, ids, weights, res_layer, cache_base, slot_off, blob, plan, capx, plan_err, arrivals);
             } else if (env.hip_fast_exp) {
                 router_top10_w32_256_resident_plan_kernel<NT, false, false, true><<<1, NT, 0, cs>>>(
-                    logits, n_tokens, n_expert, k, ids, weights, res_layer, cache_base, slot_off, blob, plan, capx, plan_err);
+                    logits, n_tokens, n_expert, k, ids, weights, res_layer, cache_base, slot_off, blob, plan, capx, plan_err, arrivals);
             } else {
                 router_top10_w32_256_resident_plan_kernel<NT, false, false, false><<<(unsigned)n_tokens, NT, 0, cs>>>(
-                    logits, n_tokens, n_expert, k, ids, weights, res_layer, cache_base, slot_off, blob, plan, capx, plan_err);
+                    logits, n_tokens, n_expert, k, ids, weights, res_layer, cache_base, slot_off, blob, plan, capx, plan_err, arrivals);
             }
         }
     };
@@ -1110,7 +1112,7 @@ bool router_top10_resident_plan(const float* logits, int n_tokens, int n_expert,
 #else
     (void)logits; (void)n_tokens; (void)n_expert; (void)k; (void)ids; (void)weights;
     (void)res_layer; (void)cache_base; (void)slot_off; (void)blob; (void)plan; (void)capx;
-    (void)plan_err; (void)stream;
+    (void)plan_err; (void)arrivals; (void)stream;
     return false;
 #endif
 }

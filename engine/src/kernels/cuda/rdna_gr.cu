@@ -539,7 +539,7 @@ __device__ __forceinline__ void up_body(const RdnaGr& m, const int bx, const uin
     float d8[UP_K];
     uint32_t pairs[4];
     if constexpr (Exact) {
-        static_assert(!F16 && !A8 && T == 1 && Cols == UC && UP_K == 8, "Swift exact Up layout");
+        static_assert(!F16 && !A8 && T <= kFusedGrMaxT && Cols == UC && UP_K == 8, "Swift exact Up layout");
         // 256 one-byte codes/row, then eight FP16 scales per row after
         // the code plane. Each lane reads exactly one pair of scales.
         const auto* codes = reinterpret_cast<const uint2*>(exact_up + size_t(i) * LR);
@@ -877,7 +877,12 @@ rdna_gr_bf16_fused(RdnaGr m, const uint8_t* exact_down = nullptr, const uint8_t*
         }
     }
 
-    if (!grid_barrier_bounded(m.bar, (unsigned)n_blocks, t0)) return;
+    if (!grid_barrier_bounded(m.bar, (unsigned)n_blocks, t0)) {
+        // After Phase 1 has committed, a timeout cannot be retried as a
+        // normal fallback. Do not let a partial compact replay look valid.
+        if constexpr (ExactUp && !ExactDown) __builtin_trap();
+        return;
+    }
 
     // Phase 2: Up (load rs/gw/lo ONCE per block, then sweep ub = blockIdx.x, blockIdx.x + n_blocks, ...)
     {
@@ -1223,6 +1228,28 @@ hc_up_exact_q8::Reader gr_reader() {
             swift && T == 1 && rdna_gr_env_bool("STRATA_RDNA_GR_DOWN_PAIR", false)};
 }
 
+// Separate cache: the canonical and dual-mirror kernels have different
+// register footprints. Resource-query failure is a split exact read, never
+// permission to use a guessed grid or a null canonical matrix.
+template <int T>
+int compact_gr_blocks(int dev) {
+    static std::atomic<int> cached[64]{};
+    int blocks = cached[dev].load(std::memory_order_relaxed);
+    if (blocks) return blocks;
+    int units = 0, active = 0;
+    hipFuncAttributes attr{};
+    const auto kernel = rdna_gr_bf16_fused<T, false, false, true>;
+    if (cudaDeviceGetAttribute(&units, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess &&
+        hipOccupancyMaxActiveBlocksPerMultiprocessor(&active, kernel, TH, 0) == hipSuccess &&
+        hipFuncGetAttributes(&attr, reinterpret_cast<const void*>(kernel)) == hipSuccess)
+        blocks = hc_up_exact_q8::compact_blocks(units, active, attr.sharedSizeBytes);
+    else
+        (void) hipGetLastError();
+    if (!blocks) blocks = -1;
+    cached[dev].store(blocks, std::memory_order_relaxed);
+    return blocks;
+}
+
 template <int T>
 void launch_gr(const RdnaGr& m, cudaStream_t st, unsigned long long* sb, int si, int dev,
                const uint8_t* exact_up = nullptr, bool* fold_once = nullptr, HcInputStage* input = nullptr,
@@ -1230,7 +1257,7 @@ void launch_gr(const RdnaGr& m, cudaStream_t st, unsigned long long* sb, int si,
     const bool scaled = m.a[0].s_down != nullptr && m.a[0].s_up != nullptr;
     const auto reader = scaled ? hc_up_exact_q8::Reader{} : gr_reader<T>();
     const bool compact = !m.a[0].w_up;
-    const bool use_exact = T == 1 && exact_up && !scaled &&
+    const bool use_exact = (T == 1 || compact) && exact_up && !scaled &&
         reader.accepts(rdna_gr_is_gfx1101(dev), N, HC, LR, compact);
     if (compact && !use_exact) {
         std::fprintf(stderr, "rdna_gr: compact HC Up has no fallback for this reader\n");
@@ -1269,6 +1296,26 @@ void launch_gr(const RdnaGr& m, cudaStream_t st, unsigned long long* sb, int si,
     const int rw = gr_down_rw_requested();
     const int rows = m.a[0].w_inject ? PR : LR;
     if constexpr (T <= 4 && N == 2048 && LR == 256 && HC == 4) {
+        // Compact MTP: only Up changes representation. Preserve the
+        // Session 5 BF16 Down ordering, including the injection tail.
+        // T1 keeps its existing two-kernel exact path. T5..8 and any
+        // unavailable persistent grid use the same split exact reader.
+        if constexpr (T >= 2) {
+            if (compact && use_exact && !exact_down && rdna_gr_env_bool("STRATA_GR_BF16_FUSED", false) &&
+                rw == 2 && m.bar && !sb && dev >= 0 && dev < 64 && !fold_once) {
+                const int nb = compact_gr_blocks<T>(dev);
+                if (nb > 0) {
+                    rdna_gr_bf16_fused<T, false, false, true><<<unsigned(nb), TH, 0, st>>>(m, nullptr, exact_up);
+                    if (m.a[0].q8_mixed && !m.a[0].q8_cnt)
+                        rdna_gr_pack_rows<<<dim3(N / TH, T), TH, 0, st>>>(m);
+                    strata::dispatch::kernel(strata::dispatch::kHc, 54, 1, LR, D, T);
+                    static std::atomic_flag noted = ATOMIC_FLAG_INIT;
+                    if (!noted.test_and_set(std::memory_order_relaxed))
+                        std::fprintf(stderr, "strata HC MTP compact Q8: recorded fused T=%d blocks=%d\n", T, nb);
+                    return;
+                }
+            }
+        }
         const bool use_eq8_fused = exact_down != nullptr && exact_up != nullptr && !m.a[0].up_fp16 &&
                                    rdna_gr_env_bool("STRATA_HC_EXACT_Q8_FUSED", false);
         if (rdna_gr_env_bool("STRATA_GR_BF16_FUSED", false) && (!use_exact || use_eq8_fused) &&
@@ -1456,9 +1503,7 @@ void launch_gr(const RdnaGr& m, cudaStream_t st, unsigned long long* sb, int si,
             if (hipPeekAtLastError() != hipSuccess) return;
             rdna_gr_fold_once<T><<<T, TH, 0, st>>>(m);
             if (hipPeekAtLastError() != hipSuccess) return;
-            if constexpr (T == 1) {
-                if (use_exact) rdna_gr_up_folded<T, true><<<UB, TH, 0, st>>>(m, exact_up);
-            }
+            if (use_exact) rdna_gr_up_folded<T, true><<<UB, TH, 0, st>>>(m, exact_up);
             if (!use_exact) rdna_gr_up_folded<T, false><<<UB, TH, 0, st>>>(m, nullptr);
             if (hipPeekAtLastError() != hipSuccess) return;
             folded = true;
@@ -1491,13 +1536,13 @@ void launch_gr(const RdnaGr& m, cudaStream_t st, unsigned long long* sb, int si,
             rdna_gr_up<T, false, F16><<<UB, TH, 0, st>>>(m);
         }
     };
-    if constexpr (T == 1 && N == 2048 && LR == 256 && HC == 4) {
+    if constexpr (N == 2048 && LR == 256 && HC == 4) {
         if (use_exact) {
             if (!folded) rdna_gr_up_exact_q8<T><<<UB, TH, 0, st>>>(m, exact_up);
             strata::dispatch::kernel(strata::dispatch::kHc, 46, 1, LR, D, T);
             static std::atomic_flag noted = ATOMIC_FLAG_INIT;
             if (!noted.test_and_set(std::memory_order_relaxed))
-                std::fprintf(stderr, "strata HC Up exact Q8: gfx1101 2048x256 T=1\n");
+                std::fprintf(stderr, "strata HC Up exact Q8: gfx1101 2048x256 T=%d\n", T);
         }
     }
     if (!use_exact && !folded) {
@@ -1571,10 +1616,10 @@ void rdna_gr_read_multi(const FusedGrArgs* a, int n_tok, float* scratch, void* s
         case 2: launch_gr<2>(m, st, sb, si, dev, exact_up, fold_once, input, exact_down); break;
         case 3: launch_gr<3>(m, st, sb, si, dev, exact_up, fold_once, input, exact_down); break;
         case 4: launch_gr<4>(m, st, sb, si, dev, exact_up, nullptr, nullptr, exact_down); break;
-        case 5: launch_gr<5>(m, st, sb, si, dev); break;
-        case 6: launch_gr<6>(m, st, sb, si, dev); break;
-        case 7: launch_gr<7>(m, st, sb, si, dev); break;
-        default: launch_gr<8>(m, st, sb, si, dev); break;
+        case 5: launch_gr<5>(m, st, sb, si, dev, exact_up); break;
+        case 6: launch_gr<6>(m, st, sb, si, dev, exact_up); break;
+        case 7: launch_gr<7>(m, st, sb, si, dev, exact_up); break;
+        default: launch_gr<8>(m, st, sb, si, dev, exact_up); break;
     }
 }
 

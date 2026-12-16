@@ -823,6 +823,9 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         shared_ = b.take<float>(T * N); parts_ = b.take<float>(T * K * N); hit_out_ = b.take<float>(T * K * N);
         hit_slot_ = nullptr; hit_dst_ = nullptr; hit_count_ = nullptr;
         plan_ = b.take<int32_t>(2 * ((uint64_t) plan_i32_ + 16));
+#if defined(STRATA_USE_HIP)
+        router_plan_arrivals_ = strata::kernels::router_fuse_plan_enabled() ? b.take<uint32_t>(2) : nullptr;
+#endif
         staging_ = b.take<uint8_t>((uint64_t) kStagingBlobs * exp_lay.max_blob);
         hit_xq_ = native_exp ? nullptr : b.take<uint8_t>(T * (N / 32) * 34);
         hit_xs_ = native_exp ? nullptr : b.take<float>(T * (N / 32));

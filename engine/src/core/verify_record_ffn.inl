@@ -34,12 +34,13 @@
                     const bool can_fuse_rp = ar_on() && hits_.d_res != nullptr &&
                                              !(rs_on_ && G == 1 && n <= 16 && T <= 16) &&
                                              !(dev_hits && swift_resident_margin_ > 0.f) &&
-                                             router_fuse_plan_enabled();
+                                             router_plan_arrivals_ != nullptr;
                     if (can_fuse_rp) {
                         fused_router_plan_done = router_top10_resident_plan(
                             logits_ + tb * NE, n, (int) NE, (int) K, ids_ + tb * K, w_ + tb * K,
                             hits_.d_res + l * g.n_expert, hits_.cache_base, slot_off_d_, (long long) hits_.blob,
-                            plan_ + (size_t) grp * (size_t) (plan_i32_ + 16), (long long) max_t_ * K, m_plan_err_, cs);
+                            plan_ + (size_t) grp * (size_t) (plan_i32_ + 16), (long long) max_t_ * K, m_plan_err_,
+                            router_plan_arrivals_ + grp, cs);
                     }
                     if (!fused_router_plan_done)
                         // Match T=1 moe_route() bit-for-bit (Wave32 1-wave double-precision router_top10_w32_256_kernel

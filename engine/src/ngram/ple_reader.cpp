@@ -1094,6 +1094,46 @@ struct PleReader::Impl {
         return head;
     }
 
+    // Immutable resident rows, private output. Publish counts under
+    // the reader lock; preserve the exact existing prefetch policy.
+    template<class Consume>
+    void visit_ram(std::unique_lock<std::mutex>& lk, const uint32_t* rows, size_t n, Consume consume) {
+        const uint8_t* ram = ram_table;
+        const uint32_t rb = row_bytes;
+        const bool was_locked = lk.owns_lock();
+        if (was_locked) lk.unlock();
+        const bool pf = ple_prefetch_overlap_on();
+        const size_t lookahead = pf ? ple_prefetch_lookahead() : 0;
+        const size_t lookahead_l2 = lookahead * 2u;
+        if (pf) {
+            const size_t pre = std::min(n, lookahead);
+            for (size_t i = 0; i < pre; ++i) {
+                if (rows[i] < n_rows)
+                    prefetch_row_lines(ram + static_cast<uint64_t>(rows[i]) * rb, rb);
+            }
+        }
+        uint64_t hits = 0;
+        for (size_t i = 0; i < n; ++i) {
+            if (pf) {
+                if (i + lookahead < n && rows[i + lookahead] < n_rows) {
+                    prefetch_row_lines(ram + static_cast<uint64_t>(rows[i + lookahead]) * rb, rb);
+                }
+                if (i + lookahead_l2 < n && rows[i + lookahead_l2] < n_rows) {
+                    prefetch_row_lines_l2(ram + static_cast<uint64_t>(rows[i + lookahead_l2]) * rb, rb);
+                }
+            }
+            if (rows[i] >= n_rows) {
+                consume(i, nullptr);
+            } else {
+                consume(i, ram + static_cast<uint64_t>(rows[i]) * rb);
+                ++hits;
+            }
+        }
+        if (was_locked) lk.lock();
+        stats.requests += static_cast<uint64_t>(n);
+        stats.cache_hits += hits;
+    }
+
     // Only large cold/mixed gathers use this path. Pack row and original
     // output index into 8 bytes instead of a per-page vector of 16-byte Uses.
     uint32_t plan_compact(uint32_t id, const uint32_t* rows, size_t n, uint8_t* out,
@@ -1781,6 +1821,26 @@ const uint8_t* PleReader::ram_row_ptr(uint32_t row) const {
 }
 uint32_t PleReader::row_bytes() const { return impl_->row_bytes; }
 
+bool PleReader::decode_resident(const uint32_t* rows, size_t n, float* out, size_t dim, uint32_t rb,
+                                float scale, void (*decode)(const uint8_t*, float, float*)) {
+    Impl& m = *impl_;
+    std::unique_lock<std::mutex> lk(m.mu, std::defer_lock);
+    if (m.shared) lk.lock();
+    if (!m.ram_table || !m.error.empty() || !m.tickets.empty() || !rows || !out || !decode ||
+        !n || n > UINT32_MAX || !dim || n > SIZE_MAX / sizeof(float) / dim ||
+        !rb || rb != m.row_bytes || rb > PAGE) return false;
+    // The staged path reads all IDs before writing floats. Keep that
+    // behaviour when the source and destination overlap.
+    const auto ids = reinterpret_cast<uintptr_t>(rows), dst = reinterpret_cast<uintptr_t>(out);
+    if (dst >= ids ? dst - ids < n * sizeof(uint32_t) : ids - dst < n * dim * sizeof(float)) return false;
+    // An absent ID has zero *encoded* bytes, not necessarily zero FP32 bits.
+    alignas(64) static constexpr uint8_t absent[PAGE] = {};
+    m.visit_ram(lk, rows, n, [&](size_t i, const uint8_t* src) {
+        decode(src ? src : absent, scale, out + i * dim);
+    });
+    return true;
+}
+
 PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_raw,
                                   const uint32_t* next_rows, size_t next_n, bool accept_hint) {
     Impl& m = *impl_;
@@ -1851,42 +1911,11 @@ PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_
         return Ticket{id};
     }
     if (m.ram_table != nullptr) {
-        const uint8_t* ram = m.ram_table;
-        const uint64_t n_rows = m.n_rows;
         const uint32_t rb = m.row_bytes;
-        const bool was_locked = lk.owns_lock();
-        if (was_locked) lk.unlock();
-        const bool pf = ple_prefetch_overlap_on();
-        const size_t lookahead = pf ? ple_prefetch_lookahead() : 0;
-        const size_t lookahead_l2 = lookahead * 2u;
-        if (pf) {
-            const size_t pre = std::min(n, lookahead);
-            for (size_t i = 0; i < pre; ++i) {
-                if (rows[i] < n_rows)
-                    prefetch_row_lines(ram + static_cast<uint64_t>(rows[i]) * rb, rb);
-            }
-        }
-        uint64_t hits = 0;
-        for (size_t i = 0; i < n; ++i) {
-            if (pf) {
-                if (i + lookahead < n && rows[i + lookahead] < n_rows) {
-                    prefetch_row_lines(ram + static_cast<uint64_t>(rows[i + lookahead]) * rb, rb);
-                }
-                if (i + lookahead_l2 < n && rows[i + lookahead_l2] < n_rows) {
-                    prefetch_row_lines_l2(ram + static_cast<uint64_t>(rows[i + lookahead_l2]) * rb, rb);
-                }
-            }
-            uint8_t* dst = out_raw + i * rb;
-            if (rows[i] >= n_rows) {
-                std::memset(dst, 0, rb);
-            } else {
-                std::memcpy(dst, ram + static_cast<uint64_t>(rows[i]) * rb, rb);
-                ++hits;
-            }
-        }
-        if (was_locked) lk.lock();
-        m.stats.requests += static_cast<uint64_t>(n);
-        m.stats.cache_hits += hits;
+        m.visit_ram(lk, rows, n, [&](size_t i, const uint8_t* src) {
+            if (src) std::memcpy(out_raw + i * rb, src, rb);
+            else std::memset(out_raw + i * rb, 0, rb);
+        });
         return Ticket{id};
     }
     // The common batches -- a decode step's 1..16 rows, the prefetch of PLE_N_HEADS = 16 -- are folded in a fixed stack

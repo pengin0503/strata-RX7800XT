@@ -1,8 +1,10 @@
-// src/kernels/cuda/head_screen_2bit.cu - 2-bit Lloyd-Max vocabulary screen + exact Q6_K Top-256 rescore
+// src/kernels/cuda/head_screen_2bit.cu - 2-bit Lloyd-Max vocabulary screen + Q6_K candidate rescore
 // Inspired by ROCm/plasm 2-bit head_screen: cuts LM-head VRAM from 795.8 MiB (duplicate Q6_K) to 136.4 MiB
-// and cuts decode LM-head bandwidth by ~3x while preserving exact Q6_K top-1 greedy parity via Top-256 rescore.
+// The screen is approximate: a true full-Q6_K winner can be absent from its bucket shortlist.
 
 #include "strata/kernels/head_screen_2bit.hpp"
+#include "strata/kernels/head_screen_math.hpp"
+#include "strata/kernels/gfx_arch.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -31,6 +33,8 @@ struct HeadScreen2BitHandle {
     int n_blocks_p1 = 0;
     int top_k = 256;
     int max_t = 8;
+    bool wave_rescore = false;
+    bool wave_pick = false;
     size_t vram_bytes = 0;
 };
 
@@ -161,12 +165,6 @@ __device__ __forceinline__ int dp4a_local(int a, int b, int c) {
 #endif
 }
 
-__device__ __forceinline__ int sub32_bytes_local(int v) {
-    const int lo = (v & 0x00ff00ff) - 0x00200020;
-    const int hi = ((v >> 8) & 0x00ff00ff) - 0x00200020;
-    return (lo & 0x00ff00ff) | ((hi & 0x00ff00ff) << 8);
-}
-
 #if defined(__HIP_PLATFORM_AMD__)
 typedef unsigned int hs_u32x4 __attribute__((ext_vector_type(4)));
 __device__ __forceinline__ uint4 hs_ntload_u4(const uint4* p) {
@@ -184,8 +182,8 @@ __device__ __forceinline__ uint16_t hs_ntload_u16(const uint16_t* p) { return __
 // Stage 1: Zero-LUT, zero-bank-conflict 2-bit vocabulary screen for n_in = 2048 (32 groups of 64 = 64 Q8_1 blocks).
 // Weights are byte-striped 2-bit codes q in {0,1,2,3} representing symmetric levels (2*q - 3) in {-3,-1,+1,+3}.
 // Dot product per 32-elem block: d8 * (2 * sum(q_i * x_i) - 3 * sum(x_i)), using RDNA3 v_dot4_i32_i8 directly.
-// For T <= 3, x_q8_1 lives entirely in lane registers (0 LDS reads in row loop).
-// For T >= 4 (e.g. DFlash2 B=8), x_q8_1 lives in bank-conflict-free transposed LDS s_xqs[T][16][32].
+// For T <= 2, x_q8_1 lives entirely in lane registers (0 LDS reads in row loop).
+// For T >= 3 (e.g. DFlash2 B=8), x_q8_1 lives in bank-conflict-free transposed LDS s_xqs[T][16][32].
 template <int T>
 __global__ void __launch_bounds__(256, (T <= 3 ? 4 : 2))
 head_screen_2bit_p1_kernel(const uint4* __restrict__ codes,
@@ -365,10 +363,10 @@ head_screen_2bit_p1_kernel(const uint4* __restrict__ codes,
     }
 
     // Reduce 8 warps' Top-2 (16 candidates) to WG Top-4 in shared memory
-    __shared__ float s_b1_s[T][kWarpsP1];
-    __shared__ int32_t s_b1_i[T][kWarpsP1];
-    __shared__ float s_b2_s[T][kWarpsP1];
-    __shared__ int32_t s_b2_i[T][kWarpsP1];
+    __shared__ __align__(16) float s_b1_s[T][kWarpsP1];
+    __shared__ __align__(16) int32_t s_b1_i[T][kWarpsP1];
+    __shared__ __align__(16) float s_b2_s[T][kWarpsP1];
+    __shared__ __align__(16) int32_t s_b2_i[T][kWarpsP1];
     if (lane == 0) {
 #pragma unroll
         for (int t = 0; t < T; ++t) {
@@ -382,20 +380,9 @@ head_screen_2bit_p1_kernel(const uint4* __restrict__ codes,
         const int t = tid;
         float top_s[kCandsPerBlock] = {-1e30f, -1e30f, -1e30f, -1e30f};
         int32_t top_i[kCandsPerBlock] = {0, 0, 0, 0};
-        auto insert_cand = [&](float val, int32_t id) {
-            if (val <= top_s[3]) return;
-            int pos = 3;
-            while (pos > 0 && val > top_s[pos - 1]) {
-                top_s[pos] = top_s[pos - 1];
-                top_i[pos] = top_i[pos - 1];
-                --pos;
-            }
-            top_s[pos] = val;
-            top_i[pos] = id;
-        };
         for (int w = 0; w < kWarpsP1; ++w) {
-            insert_cand(s_b1_s[t][w], s_b1_i[t][w]);
-            insert_cand(s_b2_s[t][w], s_b2_i[t][w]);
+            head_screen::insert_four(top_s, top_i, s_b1_s[t][w], s_b1_i[t][w]);
+            head_screen::insert_four(top_s, top_i, s_b2_s[t][w], s_b2_i[t][w]);
         }
         const size_t n_cand = (size_t)n_blocks_p1 * (size_t)kCandsPerBlock;
         const size_t out_off = (size_t)t * n_cand + (size_t)blockIdx.x * (size_t)kCandsPerBlock;
@@ -439,9 +426,13 @@ head_screen_topk_kernel(const float* __restrict__ cand_scores,
     }
 }
 
-// Stage 3a: Exact Q6_K x Q8_1 rescore on only the top_k (256 or 512) candidate rows per token
-// Matches native_q6_k_mmvq / native_q6_k_packed_kernel arithmetic exactly.
-__global__ void __launch_bounds__(64, 4)
+// Stage 3a: Q6_K x Q8_1 on the bucket shortlist. Match native Q6 signed
+// codes and per-lane products; the two even/odd FP32 reduction chains are
+// specific to this screen, not a claim about all native MMVQ layouts.
+// One wave accumulates the same two chains instead of exchanging two
+// wave sums through LDS. This changes neither the shortlist nor the tree.
+template<bool OneWave>
+__global__ void __launch_bounds__(OneWave ? 32 : 64, 4)
 head_rescore_q6k_kernel(const uint8_t* __restrict__ q6k_rows,
                         const Q81BlockLocal* __restrict__ x_q8_1,
                         const int32_t* __restrict__ top_ids,
@@ -449,7 +440,7 @@ head_rescore_q6k_kernel(const uint8_t* __restrict__ q6k_rows,
                         int n_in, int top_k) {
     const int cand = (int)blockIdx.x;
     const int t = (int)blockIdx.y;
-    const int tid = (int)threadIdx.x;  // 0..63 (2 warps)
+    const int tid = (int)threadIdx.x;
     const int row = top_ids[(size_t)t * (size_t)top_k + cand];
     const int nb = n_in / 256;
     const int x_stride = n_in / 32;
@@ -462,42 +453,102 @@ head_rescore_q6k_kernel(const uint8_t* __restrict__ q6k_rows,
     const Q6KBlockLocal* row_blks = reinterpret_cast<const Q6KBlockLocal*>(q6k_rows) + (size_t)row * (size_t)nb;
     const Q81BlockLocal* xt = x_q8_1 + (size_t)t * (size_t)x_stride;
 
-    float acc = 0.0f;
-    for (int kbx = tid >> 5; kbx < nb; kbx += 2) {
-        const Q6KBlockLocal* blk = row_blks + kbx;
-        // Unaligned 32-bit loads from 210-byte Q6KBlock
-        int vl = 0, vh_raw = 0;
-        const uint8_t* ql_p = blk->ql + iqs * 4;
-        const uint8_t* qh_p = blk->qh + qh_word * 4;
-        vl = (int)ql_p[0] | ((int)ql_p[1] << 8) | ((int)ql_p[2] << 16) | ((int)ql_p[3] << 24);
-        vh_raw = (int)qh_p[0] | ((int)qh_p[1] << 8) | ((int)qh_p[2] << 16) | ((int)qh_p[3] << 24);
-        const int vh = vh_raw >> vh_shift;
-        const int vi0 = sub32_bytes_local((vl & 0x0f0f0f0f) | ((vh << 4) & 0x30303030));
-        const int vi1 = sub32_bytes_local(((vl >> 4) & 0x0f0f0f0f) | (vh & 0x30303030));
-        const int sc0 = blk->scales[scale_offset];
-        const int sc1 = blk->scales[scale_offset + 4];
-        const float d = __half2float(__ushort_as_half(blk->d));
+    float acc[OneWave ? 2 : 1] = {};
+    for (int base = 0; base < nb; base += 2) {
+#pragma unroll
+        for (int part = 0; part < (OneWave ? 2 : 1); ++part) {
+            const int kbx = base + (OneWave ? part : tid >> 5);  // n_in=2048, exactly eight blocks
+            const Q6KBlockLocal* blk = row_blks + kbx;
+            // Unaligned 32-bit loads from 210-byte Q6KBlock
+            const uint8_t* ql_p = blk->ql + iqs * 4;
+            const uint8_t* qh_p = blk->qh + qh_word * 4;
+            const uint32_t vl = uint32_t(ql_p[0]) | (uint32_t(ql_p[1]) << 8) |
+                                (uint32_t(ql_p[2]) << 16) | (uint32_t(ql_p[3]) << 24);
+            const uint32_t vh_raw = uint32_t(qh_p[0]) | (uint32_t(qh_p[1]) << 8) |
+                                    (uint32_t(qh_p[2]) << 16) | (uint32_t(qh_p[3]) << 24);
+            const uint32_t vh = vh_raw >> vh_shift;
+            const int vi0 = int(head_screen::center_q6((vl & 0x0f0f0f0fu) | ((vh << 4) & 0x30303030u)));
+            const int vi1 = int(head_screen::center_q6(((vl >> 4) & 0x0f0f0f0fu) | (vh & 0x30303030u)));
+            const int sc0 = blk->scales[scale_offset];
+            const int sc1 = blk->scales[scale_offset + 4];
+            const float d = __half2float(__ushort_as_half(blk->d));
 
-        const Q81BlockLocal* xb = xt + kbx * 8;
-        const int u0 = reinterpret_cast<const int*>(xb[bq8_offset].qs)[iqs & 7];
-        const int u1 = reinterpret_cast<const int*>(xb[bq8_offset + 2].qs)[iqs & 7];
-        const float d80 = __low2float(xb[bq8_offset].ds);
-        const float d81 = __low2float(xb[bq8_offset + 2].ds);
-        const float sumf = d80 * (float)(dp4a_local(vi0, u0, 0) * sc0) +
-                           d81 * (float)(dp4a_local(vi1, u1, 0) * sc1);
-        acc += d * sumf;
+            const Q81BlockLocal* xb = xt + kbx * 8;
+            const int u0 = reinterpret_cast<const int*>(xb[bq8_offset].qs)[iqs & 7];
+            const int u1 = reinterpret_cast<const int*>(xb[bq8_offset + 2].qs)[iqs & 7];
+            const float d80 = __low2float(xb[bq8_offset].ds);
+            const float d81 = __low2float(xb[bq8_offset + 2].ds);
+            const float sumf = d80 * (float)(dp4a_local(vi0, u0, 0) * sc0) +
+                               d81 * (float)(dp4a_local(vi1, u1, 0) * sc1);
+            acc[part] += d * sumf;
+        }
     }
 
-    acc = warp_sum32(acc);
-    __shared__ float s_w[2];
-    if ((tid & 31) == 0) s_w[tid >> 5] = acc;
-    __syncthreads();
-    if (tid == 0) {
-        top_scores[(size_t)t * (size_t)top_k + cand] = s_w[0] + s_w[1];
+    const float even = warp_sum32(acc[0]);
+    if constexpr (OneWave) {
+        const float odd = warp_sum32(acc[1]);
+        if (tid == 0) top_scores[(size_t)t * (size_t)top_k + cand] = even + odd;
+    } else {
+        __shared__ __align__(16) float s_w[2];
+        if ((tid & 31) == 0) s_w[tid >> 5] = even;
+        __syncthreads();
+        if (tid == 0) top_scores[(size_t)t * (size_t)top_k + cand] = s_w[0] + s_w[1];
     }
 }
 
-// Stage 3b: Final argmax over top_k (256 or 512) exact scores + NaN guard update
+#if defined(__HIP_PLATFORM_AMD__)
+// All 256 lanes carry a valid candidate (K=256 or 512), so no dummy
+// candidate can win a tie. A wave-local butterfly plus one cross-wave
+// exchange replaces the 256-way LDS tree, preserving the same comparison.
+__device__ __forceinline__ head_screen::Winner screen_wave_max(head_screen::Winner a) {
+#pragma unroll
+    for (int delta = 16; delta; delta >>= 1) {
+        const head_screen::Winner b = {
+            __shfl_xor(a.score, delta, 32),
+            __shfl_xor(a.id, delta, 32),
+            __shfl_xor(a.bad, delta, 32)};
+        a = head_screen::combine(a, b);
+    }
+    return a;
+}
+
+__global__ void __launch_bounds__(256)
+head_rescore_wave_pick(const float* __restrict__ top_scores,
+                       const int32_t* __restrict__ top_ids,
+                       int32_t* __restrict__ out_tokens,
+                       uint32_t* __restrict__ nf_flags,
+                       int nf_blocks, int top_k) {
+    const int t = (int)blockIdx.x;
+    const int tid = (int)threadIdx.x;
+    const int lane = tid & 31;
+    const int wave = tid >> 5;
+    head_screen::Winner best{};
+    for (int i = tid; i < top_k; i += 256) {
+        const int idx = t * top_k + i;
+        const float score = top_scores[idx];
+        const bool bad = isnan(score) || isinf(score);
+        const head_screen::Winner item{bad ? -1e30f : score, top_ids[idx], uint32_t(bad)};
+        best = i == tid ? item : head_screen::combine(best, item);
+    }
+    __shared__ __align__(16) head_screen::Winner winners[8];
+    best = screen_wave_max(best);
+    if (lane == 0) winners[wave] = best;
+    __syncthreads();
+    if (wave == 0) {
+        // Four copies of the same eight winners; max and OR are idempotent.
+        best = screen_wave_max(winners[lane & 7]);
+        if (lane == 0) {
+            out_tokens[t] = best.id;
+            if (nf_flags && nf_blocks > 0) nf_flags[(size_t)t * nf_blocks] = best.bad;
+        }
+    }
+    if (nf_flags && nf_blocks > 0) {
+        for (int i = tid + 1; i < nf_blocks; i += 256) nf_flags[(size_t)t * nf_blocks + i] = 0u;
+    }
+}
+#endif
+
+// Stage 3b: Final argmax over top_k (256 or 512) rescored candidates + NaN guard update
 __global__ void __launch_bounds__(256)
 head_rescore_argmax_kernel(const float* __restrict__ top_scores,
                            const int32_t* __restrict__ top_ids,
@@ -524,9 +575,9 @@ head_rescore_argmax_kernel(const float* __restrict__ top_scores,
         }
     }
 
-    __shared__ float s_val[256];
-    __shared__ int32_t s_id[256];
-    __shared__ int s_bad[256];
+    __shared__ __align__(16) float s_val[256];
+    __shared__ __align__(16) int32_t s_id[256];
+    __shared__ __align__(16) int s_bad[256];
     s_val[tid] = best_s;
     s_id[tid] = best_id;
     s_bad[tid] = bad;
@@ -629,6 +680,22 @@ HeadScreen2BitHandle* head_screen_2bit_create(const void* h_q6k_raw, const void*
     h->n_blocks_p1 = (n_out + kRowsPerBlock - 1) / kRowsPerBlock;
     h->top_k = head_screen_topk_config();
     h->max_t = 8;
+#if defined(__HIP_PLATFORM_AMD__)
+    // Resolve once, before graph capture. Opting into either reduction
+    // never enables approximate screening or extends its eligible widths.
+    const bool wave_rescore = head_screen::enabled(std::getenv("STRATA_HEAD_SCREEN_WAVE_RESCORE"));
+    const bool wave_pick = head_screen::enabled(std::getenv("STRATA_HEAD_SCREEN_WAVE_PICK"));
+    if (wave_rescore || wave_pick) {
+        int dev = -1;
+        hipDeviceProp_t prop{};
+        if (hipGetDevice(&dev) != hipSuccess || hipGetDeviceProperties(&prop, dev) != hipSuccess) {
+            (void)hipGetLastError();
+        } else if (prop.warpSize == 32 && gfx_arch_is(prop.gcnArchName, "gfx1101")) {
+            h->wave_rescore = wave_rescore;
+            h->wave_pick = wave_pick;
+        }
+    }
+#endif
 
     const size_t codes_b = n_total_groups * sizeof(uint4);
     const size_t scales_b = n_total_groups * sizeof(half);
@@ -650,7 +717,7 @@ HeadScreen2BitHandle* head_screen_2bit_create(const void* h_q6k_raw, const void*
     }
     h->vram_bytes = codes_b + scales_b + cand_b * 2 + top_b * 2;
     std::fprintf(stderr,
-                 "strata: STRATA_HEAD_SCREEN_2BIT=1 built zero-LUT 2-bit LM head screen (%d x %d, %.1f MiB VRAM, exact Q6_K rescore K=%d, maxT=%d)\n",
+                 "strata: STRATA_HEAD_SCREEN_2BIT=1 built zero-LUT 2-bit LM head screen (%d x %d, %.1f MiB VRAM, approximate shortlist, Q6_K rescore K=%d, maxT=%d)\n",
                  n_out, n_in, (double)h->vram_bytes / 1048576.0, h->top_k, h->max_t);
     return h;
 }
@@ -672,7 +739,8 @@ size_t head_screen_2bit_bytes(const HeadScreen2BitHandle* h) {
 
 bool head_screen_2bit_argmax(HeadScreen2BitHandle* h, const float* /*x_f32*/, const void* x_q8_1,
                              int T, int32_t* out_tokens, void* stream,
-                             uint32_t* nonfinite_flags, int nf_blocks) {
+                             uint32_t* nonfinite_flags, int nf_blocks, uint8_t* route) {
+    if (route) *route = 0;
     if (!h || !x_q8_1 || !out_tokens || !stream || T < 1 || T > h->max_t) return false;
     auto cs = static_cast<cudaStream_t>(stream);
     const auto* xq = reinterpret_cast<const Q81BlockLocal*>(x_q8_1);
@@ -694,13 +762,25 @@ bool head_screen_2bit_argmax(HeadScreen2BitHandle* h, const float* /*x_f32*/, co
     } else {
         head_screen_topk_kernel<1><<<(unsigned)T, kBuckets, 0, cs>>>(h->d_cand_scores, h->d_cand_ids, h->d_top_ids, n_cand, h->top_k);
     }
-    head_rescore_q6k_kernel<<<dim3((unsigned)h->top_k, (unsigned)T), 64, 0, cs>>>(
-        reinterpret_cast<const uint8_t*>(h->d_q6k_exact),
-        reinterpret_cast<const Q81BlockLocal*>(x_q8_1),
-        h->d_top_ids, h->d_top_scores, h->n_in, h->top_k);
-    head_rescore_argmax_kernel<<<(unsigned)T, 256, 0, cs>>>(
-        h->d_top_scores, h->d_top_ids, out_tokens, nonfinite_flags, nf_blocks, h->top_k);
-    return cudaGetLastError() == cudaSuccess;
+    const auto* rows = reinterpret_cast<const uint8_t*>(h->d_q6k_exact);
+    const dim3 grid((unsigned)h->top_k, (unsigned)T);
+#if defined(__HIP_PLATFORM_AMD__)
+    if (h->wave_rescore)
+        head_rescore_q6k_kernel<true><<<grid, 32, 0, cs>>>(rows, xq, h->d_top_ids, h->d_top_scores, h->n_in, h->top_k);
+    else
+#endif
+        head_rescore_q6k_kernel<false><<<grid, 64, 0, cs>>>(rows, xq, h->d_top_ids, h->d_top_scores, h->n_in, h->top_k);
+#if defined(__HIP_PLATFORM_AMD__)
+    if (h->wave_pick)
+        head_rescore_wave_pick<<<(unsigned)T, 256, 0, cs>>>(
+            h->d_top_scores, h->d_top_ids, out_tokens, nonfinite_flags, nf_blocks, h->top_k);
+    else
+#endif
+        head_rescore_argmax_kernel<<<(unsigned)T, 256, 0, cs>>>(
+            h->d_top_scores, h->d_top_ids, out_tokens, nonfinite_flags, nf_blocks, h->top_k);
+    if (cudaGetLastError() != cudaSuccess) return false;
+    if (route) *route = head_screen::route(h->top_k, h->wave_rescore, h->wave_pick);
+    return true;
 }
 
 }  // namespace strata::kernels

@@ -87,7 +87,7 @@ __device__ __forceinline__ wb8 i8_to_b(const uint32_t* x) {   // PA_KL int8 code
 // STRATA_PA_FAST=1): SPLIT = false, one FP16 image each - half the matrix work, rounding-level (FP16 attention).
 // GATE = true (STRATA_QSA_FUSE_GATE): the attention output gate of the QSA layer in the epilogue.
 // RPF (STRATA_PA_RPF): chunk ci + 1's id and page-table reads are issued before chunk ci's compute.
-template <bool SPLIT, bool GATE, bool RPF, int TR, bool BF16 = false, bool NT_KV = false, bool IDENTITY = false>
+template <bool SPLIT, bool GATE, bool RPF, int TR, bool BF16 = false, bool NT_KV = false, bool IDENTITY = false, bool PAGE_WAVE = false>
 __device__ __forceinline__ void prompt_attn_wmma_body(const float* __restrict__ q, QsaAttnPools p,
                                                       const int32_t* __restrict__ ids,
                                                       const int32_t* __restrict__ steps, int n_kv_heads,
@@ -152,6 +152,7 @@ __device__ __forceinline__ void prompt_attn_wmma_body(const float* __restrict__ 
 #pragma unroll
     for (int j = 0; j < 4; ++j) acc[j] = wf8{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
 
+    const bool dense = PAGE_WAVE && n == __ldg(steps + (size_t) qi * kStepCount + kStepNKv);
     const int n_chunks = (n + WCH - 1) / WCH;
     const bool ps_pow2 = (page_size > 0) && ((page_size & (page_size - 1)) == 0);
     const int ps_shift = ps_pow2 ? (__ffs(page_size) - 1) : 0;
@@ -164,6 +165,33 @@ __device__ __forceinline__ void prompt_attn_wmma_body(const float* __restrict__ 
     // chunk ci's cell for this lane (lane = cell index): its pool row, or -1 (past the selection, or non-resident page)
     auto row_of = [&](int ci) -> long long {
         const int c0 = ci * WCH;
+        if constexpr (PAGE_WAVE) {
+            // Four consecutive output ranks meet at most two pages. Load
+            // only their endpoints (even for the final short quad). Keep
+            // exchange outside the endpoint and validity predicates so
+            // every source lane participates, including lane 3 in a tail.
+            const int rank = c0 + lane;
+            int cell = rank;
+            if (!dense) {
+                const int i = lane & 3, base = rank - i;
+                const int last_i = n - base >= 4 ? 3 : n - base - 1;
+                int endpoint = 0;
+                if (last_i >= 0 && (i == 0 || (i == 3 && last_i > 0)))
+                    endpoint = __ldg(ids + base + (i == 0 ? 0 : last_i));
+#if STRATA_PA_RDNA3_DEVICE
+                const int first = __builtin_amdgcn_update_dpp(endpoint, endpoint, 0x00, 0xf, 0xf, false);
+                const int last = __builtin_amdgcn_update_dpp(endpoint, endpoint, 0xff, 0xf, 0xf, false);
+#else
+                const int first = __shfl(endpoint, 0, 4), last = __shfl(endpoint, 3, 4);
+#endif
+                cell = qsa_page_quad_cell(i, last_i, first, last_i > 0 ? last : first);
+            }
+            const int owner = qsa_page_lane_owner(lane, cell);
+            int page = -1;
+            if (rank < n && lane == owner) page = __ldg(p.page_table + (cell >> 2));
+            page = __shfl(page, owner, 32);
+            return rank < n && page >= 0 ? (long long) page * 8 + kvh * 4 + (cell & 3) : -1;
+        }
         long long r = -1;
         if (c0 + lane < n) {
             const int cell = __ldg(ids + c0 + lane);
@@ -439,7 +467,7 @@ __device__ __forceinline__ void prompt_attn_wmma_body(const float* __restrict__ 
         }
 }
 
-template <bool SPLIT, bool GATE = false, bool RPF = false, int TR = 0, bool BF16 = false, bool NT_KV = false, bool IDENTITY = false>
+template <bool SPLIT, bool GATE = false, bool RPF = false, int TR = 0, bool BF16 = false, bool NT_KV = false, bool IDENTITY = false, bool PAGE_WAVE = false>
 __global__ void __launch_bounds__(THREADS, TR ? (G <= 8 ? 5 : 4) : 3) prompt_attn_wmma_kernel(const float* __restrict__ q, QsaAttnPools p,
                                                                       const int32_t* __restrict__ ids,
                                                                       const int32_t* __restrict__ steps, int n_kv_heads,
@@ -447,7 +475,7 @@ __global__ void __launch_bounds__(THREADS, TR ? (G <= 8 ? 5 : 4) : 3) prompt_att
                                                                       float* __restrict__ attn, int cap,
                                                                       const float* __restrict__ qf = nullptr,
                                                                       uint16_t* __restrict__ o16 = nullptr, int64_t ld16 = 0, int identity_pages = 0) {
-    prompt_attn_wmma_body<SPLIT, GATE, RPF, TR, BF16, NT_KV, IDENTITY>(q, p, ids, steps, n_kv_heads, page_size,
+    prompt_attn_wmma_body<SPLIT, GATE, RPF, TR, BF16, NT_KV, IDENTITY, PAGE_WAVE>(q, p, ids, steps, n_kv_heads, page_size,
                                                                     scale_log2, attn, cap, qf, o16, ld16, identity_pages);
 }
 
@@ -642,17 +670,17 @@ void pa_launch(dim3 grid, cudaStream_t st, const float* q, const QsaAttnPools& p
 }
 
 #if defined(__linux__) && !defined(STRATA_HIP_GFX906)
-template <bool GATE>
-void pa_launch_staged_identity(dim3 grid, cudaStream_t st, const float* q, const QsaAttnPools& pools,
+template <bool GATE, bool PAGE_WAVE = false>
+void pa_launch_exact_map(dim3 grid, cudaStream_t st, const float* q, const QsaAttnPools& pools,
                               const int32_t* ids, const int32_t* steps, float scale_log2,
                               float* attn, int cap, const float* qf, uint16_t* o16, int64_t ld16, int pages) {
     constexpr uint64_t kv_cell_bytes = 2ULL * (HD + (HD / KV_Q8_GROUP) * 2);
     const uint64_t active_bytes = estimate_kv_working_set_bytes(grid.x, cap, 2, kv_cell_bytes);
     if (kv_mall_stream_nt(active_bytes)) {
-        prompt_attn_wmma_kernel<true, GATE, true, 1, false, true, true><<<grid, THREADS, 0, st>>>(
+        prompt_attn_wmma_kernel<true, GATE, true, 1, false, true, !PAGE_WAVE, PAGE_WAVE><<<grid, THREADS, 0, st>>>(
             q, pools, ids, steps, 2, 4, scale_log2, attn, cap, qf, o16, ld16, pages);
     } else {
-        prompt_attn_wmma_kernel<true, GATE, true, 1, false, false, true><<<grid, THREADS, 0, st>>>(
+        prompt_attn_wmma_kernel<true, GATE, true, 1, false, false, !PAGE_WAVE, PAGE_WAVE><<<grid, THREADS, 0, st>>>(
             q, pools, ids, steps, 2, 4, scale_log2, attn, cap, qf, o16, ld16, pages);
     }
 }

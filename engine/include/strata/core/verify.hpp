@@ -660,7 +660,7 @@ private:
     bool record_window(int T, cudaStream_t cs, bool& bitplane, std::string& err, bool* hc_folded = nullptr,
                        uint8_t* hc_input = nullptr,
                        strata::kernels::q6_head_reduce::WideRoute* q6_wide = nullptr, uint8_t* page_wave = nullptr,
-                       uint8_t* wide_masks = nullptr);
+                       uint8_t* wide_masks = nullptr, uint8_t* head_screen = nullptr);
     // #649: STRATA_VERIFY_TRACE=1 - a host event ring (trace_ev) and GPU breadcrumbs: the profiler's stamp points,
     // per layer and token group, written to mapped memory (null when the trace is off)
     void trace_ev(const char* what, int64_t step, int64_t layer, int64_t aux) const;
@@ -826,6 +826,7 @@ private:
     int32_t* topk_scratch_ = nullptr;   // qsa_block_topk_long's multi-CTA exchange (STRATA_SELECT_LONG=1 only)
     float *logits_ = nullptr, *w_ = nullptr, *shared_ = nullptr, *parts_ = nullptr, *hit_out_ = nullptr;
     int32_t *ids_ = nullptr, *hit_slot_ = nullptr, *hit_dst_ = nullptr, *hit_count_ = nullptr;
+    uint32_t* router_plan_arrivals_ = nullptr;                  // one device word per verify group
     int32_t* plan_ = nullptr;                                     // device copy of the plan block
     uint8_t* staging_ = nullptr;                                  // VRAM slots for the PCIe share of the misses
     bool fetch_rebase_ = false;                                  // gfx1101 tiled PCIe staging + pointer publication

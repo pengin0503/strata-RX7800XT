@@ -149,7 +149,9 @@ inline int vr_env_qil() noexcept {
 }  // namespace
 
 bool Verifier::record_window(int T, cudaStream_t cs, bool& bitplane, std::string& err, bool* hc_folded, uint8_t* hc_input,
-                             strata::kernels::q6_head_reduce::WideRoute* q6_wide, uint8_t* page_wave, uint8_t* wide_masks) {
+                             strata::kernels::q6_head_reduce::WideRoute* q6_wide, uint8_t* page_wave, uint8_t* wide_masks,
+                             uint8_t* head_screen) {
+    if (head_screen) *head_screen = 0;
     QsaPageWaveCoverage page_coverage, masks_coverage;
     if (wide_masks) *wide_masks = 0;
     if (page_wave) *page_wave = 0;
@@ -163,12 +165,12 @@ bool Verifier::record_window(int T, cudaStream_t cs, bool& bitplane, std::string
     const WeightTable& wt = *wt_;
     if (wt.report().hc_compact_up_elements) {
 #if defined(STRATA_USE_HIP) && defined(__linux__)
-        const bool compact_supported = T == 1 && !batch_rec_ && rdna_gr_up_exact_q8_supported(true);
+        const bool compact_supported = hc_up_exact_q8::compact_rows(T) && !batch_rec_ && rdna_gr_up_exact_q8_supported(true);
 #else
         const bool compact_supported = false;
 #endif
         if (!compact_supported) {
-            err = "verify: compact exact HC Up requires the admitted single-row RDNA reader";
+            err = "verify: compact exact HC Up requires the admitted narrow RDNA reader";
             return false;
         }
     }
@@ -652,7 +654,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, bool& bitplane, std::string
                     a.up_exact_q8 = true;
                     a.q8_down = wd[half]->hc_down_exact_q8;
                     a.down_exact_q8 = true;
-                } else if (n == 1 && wu[half]->hc_up_exact_q8) {
+                } else if ((n == 1 || !w_up_p) && wu[half]->hc_up_exact_q8) {
                     a.q8_up = wu[half]->hc_up_exact_q8;
                     a.up_exact_q8 = true;
                 }

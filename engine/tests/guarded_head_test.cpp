@@ -1,4 +1,5 @@
 #include "head_fixture.hpp"
+#include "strata/kernels/head_screen_math.hpp"
 #include "strata/kernels/q6_head_reduce.hpp"
 #include "strata/kernels/guarded_head.hpp"
 #include <cstdio>
@@ -107,7 +108,78 @@ static int check_partial_head() {
     return 0;
 }
 
+static int check_screened_head() {
+    using namespace strata::kernels::head_screen;
+    // Every legal combination of four Q6_K codes. In particular 0x00000000
+    // must not turn into 0xdfdfe0e0 by borrowing across packed bytes.
+    for (uint32_t x = 0; x < (1u << 24); ++x) {
+        uint32_t packed = 0, expected = 0;
+        for (unsigned b = 0; b < 4; ++b) {
+            const uint32_t code = (x >> (6 * b)) & 63;
+            packed |= code << (8 * b);
+            expected |= ((code - 32u) & 255u) << (8 * b);
+        }
+        CHECK(center_q6(packed) == expected);
+    }
+    // The old variable-index loop is the oracle. Equal scores must keep
+    // arrival order, including ties displaced by a new, larger score.
+    for (int seed = 0; seed < 4096; ++seed) {
+        float ref[4]{-1e30f, -1e30f, -1e30f, -1e30f}, got[4];
+        std::memcpy(got, ref, sizeof(got));
+        int32_t ids[4]{}, actual[4]{};
+        uint32_t r = uint32_t(seed);
+        for (int i = 1; i <= 16; ++i) {
+            r = r * 1664525u + 1013904223u;
+            const float val = (r & 64u) ? float((r >> 16) % 5) : -1e30f;
+            if (val > ref[3]) {
+                int pos = 3;
+                while (pos && val > ref[pos - 1]) {
+                    ref[pos] = ref[pos - 1];
+                    ids[pos] = ids[pos - 1];
+                    --pos;
+                }
+                ref[pos] = val;
+                ids[pos] = i;
+            }
+            insert_four(got, actual, val, i);
+            CHECK(!std::memcmp(got, ref, sizeof(got)) && !std::memcmp(ids, actual, sizeof(ids)));
+        }
+    }
+    CHECK(route(256, false, false) == 1 && route(512, true, true) == 8);
+    CHECK(route(256, true, false) != route(256, false, true));
+    CHECK(!enabled(nullptr) && !enabled("") && !enabled("01") && !enabled("1x") && enabled("1"));
+    auto wave = [](Winner* a) {
+        for (int delta = 16; delta; delta >>= 1)
+            for (int lane = 0; lane < delta; ++lane)
+                a[lane] = combine(a[lane], a[lane ^ delta]);
+        return a[0];
+    };
+    for (int k : {256, 512}) for (int seed = 0; seed < 2048; ++seed) {
+        Winner lanes[256], winners[32], ref{};
+        for (int i = 0; i < k; ++i) {
+            const int id = (i * 163 + seed) % 997;
+            const bool bad = seed == 0 || (seed > 2 && i == seed % k);
+            const float s = bad ? -1e30f : seed == 1 ? (i & 1 ? 0.f : -0.f) :
+                            seed == 2 ? -1e35f : float((i * 17 + seed) % 37);
+            if (!i || s > ref.score || (s == ref.score && id < ref.id)) {
+                ref.score = s;
+                ref.id = id;
+            }
+            ref.bad |= uint32_t(bad);
+            const Winner item{s, id, uint32_t(bad)};
+            if (i < 256) lanes[i] = item;
+            else lanes[i - 256] = combine(lanes[i - 256], item);
+        }
+        for (int w = 0; w < 8; ++w) winners[w] = wave(lanes + w * 32);
+        for (int l = 8; l < 32; ++l) winners[l] = winners[l & 7];
+        const Winner actual = wave(winners);
+        CHECK(actual.id == ref.id && actual.bad == ref.bad && actual.score == ref.score);
+    }
+    return 0;
+}
+
 int main() {
+    CHECK(check_screened_head() == 0);
     CHECK(check_q6_wide() == 0);
     CHECK(check_partial_head() == 0);
     for (int n : {-1, 0, 4095, 524289, std::numeric_limits<int>::max()}) CHECK(!g::plan(n).blocks());

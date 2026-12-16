@@ -37,7 +37,7 @@ DEVICE_FILTERS = ("ROCR_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES", "CUDA_VISIBLE_D
 # minimum-prompt dispatches, or branches that require a witnessed copy hit.
 # These live arms are valid at both lengths but require a fixed placement
 # and cannot use legacy trace bins. Do not advertise them as traced tests.
-UNTRACED_FIXED_ARMS = (bench.Q6_WIDE_ARMS.keys() | bench.PINNED_MTP_ARMS | bench.T4_PROB_ARMS | bench.HC_R17_MULTI |
+UNTRACED_FIXED_ARMS = (bench.Q6_WIDE_ARMS.keys() | (bench.PINNED_MTP_ARMS - {bench.PLE_WINDOW_ARM}) | bench.T4_PROB_ARMS | bench.HC_R17_MULTI |
                        {"gdn-replay-prefix", "terminal-verify-commit", "hc-fold-multi",
                         "hc-input-multi", "mtp-fuse-qkv"})
 STANDALONE_ARMS = (bench.PINNED_DECODE_ARMS - UNTRACED_FIXED_ARMS) | bench.STREAMED_KV_ARMS | bench.PREFILL_LAYOUT_ARMS | bench.DRAFT_PREFILL_ARMS | bench.FIXED_T3_ARMS | bench.HC_EXACT_ARMS | bench.STRUCTURAL_PREFILL_ARMS | {

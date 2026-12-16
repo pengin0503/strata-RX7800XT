@@ -4,6 +4,7 @@
 #include "strata/core/alesha_v3_loop.hpp"
 #include "strata/core/verify_replay.hpp"
 #include "strata/kernels/qsa_wide_masks.hpp"
+#include "strata/kernels/dflash2.hpp"
 #include "strata/core/verify_proposal_inputs.hpp"
 #include "strata/core/verify_sample_tail.hpp"
 #include <array>
@@ -271,6 +272,17 @@ void replay() {
     check(verify_ple_wait_needed(false, true), "device plan can skip host doorbells");
     check(!verify_ple_wait_needed(false, false), "host already served layer 0");
 
+    using strata::kernels::df2_selector_offset;
+    for (int n = 1; n <= 7; ++n) {
+        const int offset = df2_selector_offset(true, true, 2048, 2048, n);
+        check(offset == 2048 && offset / 32 == 64 && offset + 2048 * n <= 8 * 2048,
+              "DFlash selector reads exactly rows 1..ndraft, not anchor row");
+        check(!df2_selector_offset(false, true, 2048, 2048, n) &&
+              !df2_selector_offset(true, false, 2048, 2048, n) &&
+              !df2_selector_offset(true, true, 2560, 2560, n) &&
+              !df2_selector_offset(true, true, 2048, 1024, n), "selector full quantize fallback");
+    }
+    for (int n : {-1, 0, 8, 9}) check(!df2_selector_offset(true, true, 2048, 2048, n), "invalid draft count");
     VerifyReplayHeads<int> heads;
     using strata::kernels::q6_head_reduce::WideRoute;
     heads.remember(7, false, false, 0, WideRoute::raw_v1);
@@ -317,6 +329,18 @@ void replay() {
     heads.forget(28);
     heads.begin(28);
     check(heads.wide_masks() == 0, "eviction discards wide-mask route");
+    heads.remember(30, true, false, 0, WideRoute::other, 0, 0, 8);
+    heads.remember(31, false, false, 0, WideRoute::other, 0, 0, kHeadScreenProbeFallback);
+    check(!heads.screen(), "unlaunched screen is not an execution");
+    heads.begin(30);
+    check(heads.screen() == 8 && heads.pending(), "screened pick has lazy logits");
+    heads.materialized();
+    check(heads.screen() == 8 && !heads.pending(), "later diagnostics do not erase a screen launch");
+    heads.begin(31);
+    check(heads.screen() == kHeadScreenProbeFallback && !heads.pending(), "unscreened graph stays distinct");
+    heads.forget(30);
+    heads.begin(30);
+    check(!heads.screen(), "no stale screen on exec reuse");
     heads.remember(4, true);
     heads.remember(5, false);
     for (int pass = 0; pass < 3; ++pass) {

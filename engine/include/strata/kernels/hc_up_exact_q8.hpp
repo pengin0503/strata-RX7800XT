@@ -3,9 +3,22 @@
 #pragma once
 
 #include "strata/kernels/fused_gr.hpp"
+#include <algorithm>
 #include <cstring>
 
 namespace strata::kernels::hc_up_exact_q8 {
+
+// The Session 5 grid is an upper bound, not a guaranteed occupancy.
+// Some HIP stacks report CUs rather than WGPs; never multiply 60 by
+// per-WGP LDS capacity. Reserve six WGPs and round down to full slices.
+inline constexpr int compact_blocks(int units, int active, size_t lds) {
+    if (units <= 6 || active < 1 || lds == 0 || lds > 65536) return 0;
+    const int by_lds = int(65536 / ((lds + 511u) & ~size_t(511)));
+    const int cap = (std::min(30, units) - 6) * std::min(active, by_lds);
+    return std::min(72, cap) / 8 * 8;
+}
+
+inline constexpr bool compact_rows(int rows) { return rows >= 1 && rows <= kFusedGrMaxT; }
 
 // Strip the alternate view from all ordinary launch packets. The old Q8
 // reader must never see this planar buffer as a sequence of 34-byte blocks.
@@ -17,7 +30,7 @@ inline const uint8_t* peel(FusedGrArgs& a, int rows) {
     // A compact read has no canonical Up address to fall back to. It
     // must still have the aligned BF16 Down reader required by RDNA.
     const bool valid_down = a.w_down && !(reinterpret_cast<uintptr_t>(a.w_down) & 15u);
-    return rows == 1 && p && !(reinterpret_cast<uintptr_t>(p) & 15u) &&
+    return (a.w_up ? rows == 1 : compact_rows(rows)) && p && !(reinterpret_cast<uintptr_t>(p) & 15u) &&
            (a.w_up || valid_down) && !a.up_fp16 && !a.q8_down && !a.q8_inject && !a.s_down && !a.s_up ? p : nullptr;
 }
 

@@ -2,6 +2,8 @@
 
 ## Session 5 Update (2026-12-16) — **`194.44 tok/s` Code / `168.65 tok/s` JA** (100% Bit-Exact, 3-Run Median) via Zero-Spill 2-Bit `head_screen`, Multi-WGP `router_plan`, `72`-Block `rdna_gr_bf16_fused` & DFlash2 Bring-Up
 
+**Follow-up code (not measured):** [Session 5 optimization and verification notes](research/SWIFT_SESSION5_OPTIMIZATION_FOLLOWUP_2026_12_16.md).
+
 - **Completed (all opt-in, Lean 4 22/22 theorems PASS, CI 8/8 PASS, `SWAP: 0 0`):**
   - Zero-LUT/zero-bank-conflict/zero-spill byte-striped `head_screen_2bit.cu` (`821.2 → 331.7 us` `2.48×`, `maxT=8`, configurable `K=256|512`).
   - Multi-WGP parallel `router_top10_resident_plan` (`STRATA_FUSE_ROUTER_PLAN=1`, `gridDim.x=n_tokens`, agent-scope self-resetting arrival counter).

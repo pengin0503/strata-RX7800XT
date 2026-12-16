@@ -542,7 +542,7 @@ native_h11p_kernel(const Batch b, const NativeGeom geo, const Tables tb, const _
 }
 
 // Resident blocks per WGP on RX 7800 XT (gfx1101: 30 WGPs, 128 KiB LDS/WGP, 1536 VGPRs/SIMD, 24-VGPR granularity).
-template <int T, bool GU, bool D16 = false, bool BSHORT = false, bool WIDE_IQ3 = false, bool FOLD = false, bool TAILZERO = false, bool IQ3SCALE = false>
+template <int T, bool GU, bool D16 = false, bool BSHORT = false, bool WIDE_IQ3 = false, bool FOLD = false, bool TAILZERO = false, bool IQ3SCALE = false, bool PREFIX = false>
 int nh_blocks_wgp() {
     static std::atomic<int> cache[32]{};
     int dev = 0;
@@ -553,7 +553,7 @@ int nh_blocks_wgp() {
     const int cached = cache[dev].load(std::memory_order_acquire);
     if (cached > 0) return cached;
     hipFuncAttributes fa{};
-    if (hipFuncGetAttributes(&fa, reinterpret_cast<const void*>(native_h11p_kernel<T, GU, D16, BSHORT, WIDE_IQ3, false, FOLD, TAILZERO, IQ3SCALE>)) != hipSuccess || fa.numRegs <= 0) {
+    if (hipFuncGetAttributes(&fa, reinterpret_cast<const void*>(native_h11p_kernel<T, GU, D16, BSHORT, WIDE_IQ3, PREFIX, FOLD, TAILZERO, IQ3SCALE>)) != hipSuccess || fa.numRegs <= 0) {
         (void) hipGetLastError();
         cache[dev].store(2, std::memory_order_release);
         return 2;

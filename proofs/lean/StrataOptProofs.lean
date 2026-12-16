@@ -903,8 +903,10 @@ theorem rdna_gr_bf16_fused_coresident_safe
   - Exactly the arrival `prev = n_tokens - 1` satisfies `prev + 1 = n_tokens`.
   - No earlier arrival (`prev < n_tokens - 1`) triggers `resident_plan` or resets the counter.
   - Because `prev + 1 = n_tokens` occurs only after all `n_tokens` blocks have incremented the
-    counter, resetting `g_rp_done_ctr[cidx] = 0` inside the winning block leaves the counter at `0`
-    for the next launch (including HIP Graph replays) with zero races.
+    counter, resetting the plan-owned arrival word in the winning block leaves it at `0`
+    for the next ordered launch (including HIP Graph replays).
+  - This arithmetic lemma assumes a separate arrival word for each concurrently
+    executable plan. It does not prove isolation for an address hash or HIP memory ordering.
 -/
 theorem router_plan_mt_arrival_exact
     (n_tokens prev : Nat)

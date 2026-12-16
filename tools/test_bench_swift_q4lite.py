@@ -776,6 +776,41 @@ class SwiftBench(SwiftFiles):
         self.assertEqual(eb, ea | {"STRATA_PF_H11P_PAIR_PREFIX": "1"})
         self.assertEqual(ea["STRATA_PF_F16"], "2")
 
+    def test_h11p_short_prefix_routes_require_matching_consumers(self):
+        clue = "strata prefill: KV comparison chunks=8191\n"
+        for arm, variant, wide, reuse in (
+            ("h11p-short-prefix", "narrow", "0", "0"),
+            ("h11p-wide-prefix", "wide", "1", "0"),
+            ("h11p-scale-prefix", "scale", "1", "1"),
+        ):
+            a, b = bench.arm_env(arm)
+            self.assertEqual(b, a | {"STRATA_PF_H11P_PAIR_PREFIX": "1"})
+            self.assertEqual(a["STRATA_PF_H11P_PAIR_PREFIX"], "0")
+            self.assertEqual(a["STRATA_PF_H11P_B_SHORT"], "1")
+            self.assertEqual(a["STRATA_PF_ROUTE_LOCAL"], "1")
+            self.assertEqual(a["STRATA_PF_H11P_IQ3_WIDE"], wide)
+            self.assertEqual(a["STRATA_PF_H11P_IQ3_SCALE_REUSE"], reuse)
+            self.assertEqual(a["STRATA_PF_H11P_FOLD"], "0")
+            self.assertEqual(a["STRATA_PF_H11P_B_TAIL_ZERO"], "0")
+            self.assertIn(arm, bench.STRUCTURAL_PREFILL_ARMS)
+            self.assertIn(arm, bench.PLAIN_ONLY_ARMS)
+            line = f"strata prefill: h11p short prefix {variant} mode=1 rows=65528 begin=0 end=128 gu=18 down=21"
+            other = line.replace("begin=0 end=128", "begin=128 end=256")
+            cta = "strata prefill: CTA-local fused MoE routing (65528 entries, 256 experts, 64 tiles)"
+            logs = "\n".join((cta, line, other))
+            read = lambda side, log: bench.h11p_short_prefix_evidence(clue + log, arm, side, 8192, [(18, 21)])
+            good = read("B", logs)
+            self.assertEqual(good, read("A", logs.replace("mode=1", "mode=0")))
+            for bad in ("", line, logs + "\n" + line, logs.replace(cta,""), logs.replace("64 tiles", "63 tiles"),
+                        logs.replace("mode=1", "mode=0"), logs.replace("65528", "32767"),
+                        logs.replace("65528", "65529"), logs.replace("gu=18", "gu=12"),
+                        logs.replace("down=21", "down=18"), logs.replace("end=128", "end=129"),
+                        logs.replace("end=128", "end=127"), logs.replace(other, line),
+                        logs.replace("short prefix " + variant, "pair prefix"),
+                        logs + "\n" + line.replace(variant, "partial")):
+                with self.assertRaises(ValueError):
+                    read("B", bad)
+
     def test_h11p_fold_modes_check_exact_iq3_shapes(self):
         prefix = "strata prefill: KV comparison chunks=8191\nstrata prefill: h11p fold "
         row = "mode=0 rows=32768 begin=0 end=64 gu=18 down=21"
@@ -789,6 +824,26 @@ class SwiftBench(SwiftFiles):
                             good.replace("32768", "32767"), prefix + row):
                 with self.assertRaises(ValueError):
                     bench.h11p_fold_evidence(invalid, "B", 8192, mode)
+
+    def test_qsa_prefill_page_wave_proves_dense_omission_and_sparse_dispatch(self):
+        a, b = bench.arm_env("pf-qsa-page-wave")
+        self.assertEqual(a | {"STRATA_PF_QSA_PAGE_WAVE": "1"}, b)
+        self.assertEqual(a["STRATA_SHELF_QSA_DENSE"], "1")
+        def log(mode):
+            return [f"strata prefill: QSA page wave mode={mode} layer={layer} pos={pos} rows=8192 "
+                    f"dense={dense} omitted={mode*dense} gated=1"
+                    for pos, dense in ((0, 2048), (8192, 0)) for layer in range(3, 40, 4)]
+        def read(side, lines):
+            return bench.qsa_prefill_page_wave_evidence(
+                "strata prefill: KV comparison chunks=8192,8192,1\n" + "\n".join(lines), side, 16386)
+        trial = log(1)
+        self.assertEqual(read("A", log(0)), read("B", trial))
+        for bad in [log(0), trial[:-1], trial + trial[:1],
+                    *([trial[0].replace(old, new), *trial[1:]] for old, new in
+                      [("omitted=2048", "omitted=0"), ("gated=1", "gated=0"), ("pos=0", "pos=8192"),
+                       ("dense=2048", "dense=2051")])]:
+            with self.assertRaises(ValueError):
+                read("B", bad)
 
     def test_qsa_identity_rows_rejects_remapped_or_incomplete_staged_geometry(self):
         text = "strata prefill: KV comparison chunks=8191,1\n"
@@ -1987,6 +2042,36 @@ new.replace(src)
         for key in ("STRATA_PLE_COMPACT_PLAN", "STRATA_PLE_LAZY_COMPACT", "STRATA_PLE_PAIR_PAGES"):
             self.assertEqual(a[key], "1")
             self.assertEqual(b[key], a[key])
+
+    def test_ple_window_dedup_needs_real_savings_and_matched_row_counts(self):
+        arm = "ple-window-dedup"
+        args, _ = self.setup_inplace(95324)
+        opts = (*args, "--arm", arm, "--expert-cache-slots", "40", "--decode-wall-receipt",
+                "--max-new", "8", "--dry-run")
+        self.assertEqual(self.run_bench(*opts), 0, self.stderr.getvalue())
+        plan = json.loads(self.stdout.getvalue())
+        a, b = plan["env"]["A"], plan["env"]["B"]
+        self.assertEqual(b, a | {"STRATA_R21_PLE_WINDOW_DEDUP": "1"})
+        self.assertEqual(a["STRATA_R21_PLE_WINDOW_DEDUP"], "0")
+        self.assertEqual(a["STRATA_PLE_BATCH_PREFETCH"], "1")
+        for cmd in plan["commands"].values():
+            self.assertIn("--stats", cmd)
+            for flag, value in (("--mtp-max-t", "3"), ("--suffix-draft", "0"), ("--pipeline-windows", "0")):
+                self.assertEqual(cmd[cmd.index(flag) + 1], value)
+        base = "  ple io: 160 rows, 90.0% row-cache hits, 8 SSD reads"
+        treat = base.replace("160", "152") + ", R21 saved=8 rows"
+        for text, side in ((base, "B"), (treat, "A"), (treat + "\n" + treat, "B"),
+                           (treat.replace("=8", "=0"), "B"), (treat.replace("=8", "=8.0"), "B"),
+                           (treat + ", R21 saved=8 rows", "B"), (treat.replace("152", "0"), "B")):
+            with self.assertRaises(ValueError):
+                bench.ple_window_evidence(text, side)
+        common = dict(speculation={"width": 3}, accepted_per_round=[1, 2], draft_sources=[1, 2])
+        a = dict(common, ple_window=bench.ple_window_evidence(base, "A") | {"gpu": "same"})
+        b = dict(common, ple_window=bench.ple_window_evidence(treat, "B") | {"gpu": "same"})
+        bench.candidate_pair(arm, a, b)
+        for bad in ({"gpu": "other"}, {"saved": 9}, {"requests": 160}):
+            with self.assertRaises(ValueError):
+                bench.candidate_pair(arm, a, dict(b, ple_window=b["ple_window"] | bad))
 
     def test_flight_join_requires_actual_inflight_work(self):
         log = "  ple io: 160 rows, 0.0% row-cache hits, 52 SSD reads, in-flight joined rows=8\n"

@@ -259,6 +259,40 @@ __device__ int block_excl_sum(int v, int* total, int* sh) {
     return r;
 }
 
+// Only the gfx1101 pair-table mode (<=256 experts, <=8 Wave32s).
+// Share the same two barriers across tiles, pairs and optionally rows.
+// The scratch is never reused afterwards. Keep full integer precision:
+// the three fields are separate lanes, not bit-packed counters.
+template<bool Bounds>
+__device__ __forceinline__ void h11p_scan_table(Tables tb, int E, int c, int nt, int* sh,
+                                                int& o, int& to, int& rows, int& tiles) {
+    const int e = threadIdx.x, lane = e & 31, w = e >> 5, nw = blockDim.x >> 5;
+    const int t = warp_incl_scan(nt, lane);
+    const int p = warp_incl_scan(h11p_pair_count(nt), lane);
+    const int r = Bounds ? 0 : warp_incl_scan(c, lane);
+    if (lane == 31) {
+        sh[w] = t;
+        sh[8 + w] = p;
+        if constexpr (!Bounds) sh[16 + w] = r;
+    }
+    STRATA_HIP_LDS_BARRIER();
+    if (w == 0) {
+        const bool live = lane < (Bounds ? 16 : 24) && (lane & 7) < nw;
+        const int total = h11p_inclusive8(live ? sh[lane] : 0, lane, [](int x, int delta) {
+            return __shfl_up_sync(kWarpFullMask, x, delta);
+        });
+        if (live) sh[lane] = total;
+    }
+    STRATA_HIP_LDS_BARRIER();
+    to = t - nt + (w ? sh[w - 1] : 0);
+    if (e < E) tb.cnt[e] = p + (w ? sh[8 + w - 1] : 0);
+    tiles = sh[nw - 1];
+    if constexpr (!Bounds) {
+        o = r - c + (w ? sh[16 + w - 1] : 0);
+        rows = sh[16 + nw - 1];
+    }
+}
+
 __device__ __forceinline__ void write_expert_tiles(Tables tb, int e, int o, int fill_val, int to, int nt) {
     tb.off[e] = o;
     tb.fill[e] = fill_val;
@@ -273,14 +307,13 @@ scan_kernel(Tables tb, int E) {
     __shared__ __align__(16) int sh[32];
     static_assert(sizeof(sh) <= kGfx1101MaxLdsBytes, "gfx1101 LDS <= 64 KB/CU");
     const int e = threadIdx.x;
-    const int c = e < E ? max(0, tb.cnt[e]) : 0, nt = (c + kTileRows - 1) / kTileRows;
-    int rows = 0, tiles = 0;
-    const int o = block_excl_sum(c, &rows, sh), to = block_excl_sum(nt, &tiles, sh);
+    const int c = e < E ? max(0, tb.cnt[e]) : 0, nt = (c + kTileRows - 1LL) / kTileRows;
+    int o = 0, to = 0, rows = 0, tiles = 0;
     if constexpr (Pair) {
-        int total = 0;
-        const int pairs = h11p_pair_count(nt);
-        const int p = block_excl_sum(pairs, &total, sh);
-        if (e < E) tb.cnt[e] = p + pairs;
+        h11p_scan_table<false>(tb, E, c, nt, sh, o, to, rows, tiles);
+    } else {
+        o = block_excl_sum(c, &rows, sh);
+        to = block_excl_sum(nt, &tiles, sh);
     }
     if (e < E) write_expert_tiles(tb, e, o, o, to, nt);
     if (e == 0) {
@@ -298,15 +331,15 @@ bounds_kernel(const int32_t* __restrict__ bounds, Tables tb, int E) {
     static_assert(sizeof(sh) <= kGfx1101MaxLdsBytes, "gfx1101 LDS <= 64 KB/CU");
     const int e = threadIdx.x;
     const int o = e < E ? bounds[e] : 0;
-    const int c = e < E ? max(0, bounds[e + 1] - o) : 0, nt = (c + kTileRows - 1) / kTileRows;
-    int tiles = 0;
-    const int to = block_excl_sum(nt, &tiles, sh);
+    const int c = e < E ? max(0, bounds[e + 1] - o) : 0, nt = (c + kTileRows - 1LL) / kTileRows;
+    int tiles = 0, to = 0;
     if constexpr (Pair) {
-        int total = 0;
-        const int pairs = h11p_pair_count(nt);
-        const int p = block_excl_sum(pairs, &total, sh);
-        if (e < E) tb.cnt[e] = p + pairs;
-    } else if (e < E) tb.cnt[e] = c;
+        int unused_o = 0, unused_rows = 0;
+        h11p_scan_table<true>(tb, E, c, nt, sh, unused_o, to, unused_rows, tiles);
+    } else {
+        to = block_excl_sum(nt, &tiles, sh);
+        if (e < E) tb.cnt[e] = c;
+    }
     if (e < E) write_expert_tiles(tb, e, o, o + c, to, nt);
     if (e == 0) {
         tb.off[E] = bounds[E];
@@ -364,14 +397,14 @@ route_tile_scan_kernel(RouteTiles plan, int32_t* __restrict__ offsets, Tables tb
         }
     }
     const int nt = (c + kTileRows - 1LL) / kTileRows;
-    int rows = 0, tiles = 0;
-    const int o = block_excl_sum(c, &rows, sh), to = block_excl_sum(nt, &tiles, sh);
+    int o = 0, to = 0, rows = 0, tiles = 0;
     if constexpr (Pair) {
-        int total = 0;
-        const int pairs = h11p_pair_count(nt);
-        const int p = block_excl_sum(pairs, &total, sh);
-        if (e < plan.experts) tb.cnt[e] = p + pairs;
-    } else if (e < plan.experts) tb.cnt[e] = c;
+        h11p_scan_table<false>(tb, plan.experts, c, nt, sh, o, to, rows, tiles);
+    } else {
+        o = block_excl_sum(c, &rows, sh);
+        to = block_excl_sum(nt, &tiles, sh);
+        if (e < plan.experts) tb.cnt[e] = c;
+    }
     if (e < plan.experts) write_expert_tiles(tb, e, o, o + c, to, nt);
     if (e == 0) { tb.off[plan.experts] = rows; tb.ts[plan.experts] = tiles; }
 }

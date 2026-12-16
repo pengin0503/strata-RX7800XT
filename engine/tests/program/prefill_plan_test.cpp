@@ -65,6 +65,48 @@ int main() {
         o.native_dense_gguf.clear();
         CHECK(!o.permits_state_only_prefill(8191));
     }
+    // Native Session 5 --spec 3 --suffix-draft 3 becomes spec=5, mtp_max_t=3.
+    // Width and admission are checked *after* that expansion, not just on MTP rows.
+    {
+        using strata::program::Options;
+        Options o;
+        o.mtp = "mtp-heretic";
+        o.lookup_max_t = 0;
+        o.mtp_max_t = 3;
+        o.spec = 5;
+        CHECK(o.permits_compact_mtp_window());
+        for (int spec = 0; spec <= 16; ++spec) for (int limit = 0; limit <= 16; ++limit) {
+            o.spec = spec; o.mtp_max_t = limit;
+            CHECK(o.permits_compact_mtp_window() ==
+                  (spec >= 2 && spec <= 8 && (limit == 0 || (limit >= 2 && limit <= spec))));
+        }
+        o.spec = 5; o.mtp_max_t = 3;
+        for (auto field : {&Options::lookup_max_t, &Options::lookup_chain, &Options::spec_corrupt, &Options::pipeline_windows}) {
+            const int old = o.*field;
+            o.*field = 2;
+            CHECK(!o.permits_compact_mtp_window());
+            o.*field = old;
+        }
+        for (auto field : {&Options::draft, &Options::spec_oracle, &Options::spec_follow}) {
+            o.*field = "x";
+            CHECK(!o.permits_compact_mtp_window());
+            (o.*field).clear();
+        }
+        o.draft = "mtp";
+        CHECK(o.permits_compact_mtp_window());
+        o.draft = "dflash2";
+        CHECK(!o.permits_compact_mtp_window());
+        o.draft_auto = true;  // parser normalizes --draft auto to dflash2 + draft_auto
+        CHECK(!o.permits_compact_mtp_window());
+        o.draft = "mtp";      // conflicting repeated options keep draft_auto set
+        CHECK(!o.permits_compact_mtp_window());
+        o.draft_auto = false;
+        o.spec_split = true;
+        CHECK(!o.permits_compact_mtp_window());
+        o.spec_split = false;
+        o.mtp.clear();
+        CHECK(!o.permits_compact_mtp_window());
+    }
     // #2824: 2x RTX 3060, 32 GB, IQ2_XS: the experts total 33.0 GiB, the GPU caches 13.84, the RAM copy 12.0 of the rest
     Host h;
     h.page_cache = gib(14.5);

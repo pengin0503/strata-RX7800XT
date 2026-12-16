@@ -44,7 +44,10 @@ int main(int argc, char** argv) {
     const bool fold = argc == 2 && std::strcmp(argv[1], "--fold-once") == 0;
     // Also exercise exact mirror and compact Up when the same reader is
     // admissible; variant 1 keeps the ordinary BF16 Up pointer.
-    const bool exact = fold || (argc == 2 && std::strcmp(argv[1], "--exact-q8") == 0);
+    const bool mtp_compact = argc == 2 && std::strcmp(argv[1], "--mtp-compact") == 0;
+    const bool mixed_fused = mtp_compact && std::getenv("STRATA_GR_BF16_FUSED") &&
+        !std::strcmp(std::getenv("STRATA_GR_BF16_FUSED"), "1");
+    const bool exact = mtp_compact || fold || (argc == 2 && std::strcmp(argv[1], "--exact-q8") == 0);
     if (argc > 1 && !paired_down && !paired_up && !exact && !mtp_kv_only) return 1;
     if (setenv("STRATA_RDNA_GR_UP_PAIR", "0", 1) || setenv("STRATA_RDNA_GR_DOWN_PAIR", "0", 1) ||
         setenv("STRATA_QFUSE_HC_LOCAL", "1", 1)) return 1;
@@ -73,13 +76,15 @@ int main(int argc, char** argv) {
             !rdna_gr_up_exact_q8_supported() || rdna_gr_up_exact_q8_supported(true) ||
             setenv("STRATA_RDNA_GR_DOWN_PAIR", "0", 1)) return 1;
     }
-    const auto dispatches = [paired_up, exact, fold](int rows) {
+    if (mixed_fused) fused_gr_check();  // allocate the barrier before graph capture
+    const auto dispatches = [paired_up, exact, fold, mixed_fused](int rows) {
         const auto j = strata::dispatch::Stats::get().json();
         const auto key = fold ?
             j.find("\"cat\": 3, \"var\": 49, \"type\": 1, \"ncols\": " + std::to_string(rows) +
                    ", \"n_in\": 256, \"n_out\": 8192") :
             exact ?
-            j.find("\"cat\": 3, \"var\": 46, \"type\": 1, \"ncols\": 1, \"n_in\": 256, \"n_out\": 8192") :
+            j.find("\"cat\": 3, \"var\": " + std::to_string(mixed_fused && rows >= 2 && rows <= 4 ? 54 : 46) +
+                   ", \"type\": 1, \"ncols\": " + std::to_string(rows) + ", \"n_in\": 256, \"n_out\": 8192") :
             paired_up ?
             j.find("\"cat\": 3, \"var\": 45, \"type\": 1, \"ncols\": " + std::to_string(rows) +
                    ", \"n_in\": 256, \"n_out\": 8192") :
@@ -218,8 +223,9 @@ int main(int argc, char** argv) {
             return 1;
         }
     }
-    for (int rows : {1, 2, 3, TM}) for (bool apply : {false, true}) for (bool use_inject : {false,true})
+    for (int rows = 1; rows <= TM; ++rows) for (bool apply : {false, true}) for (bool use_inject : {false,true})
         for (bool paired_f16 : {false, true}) for (int mode = 0; mode <= (fold ? 4 : 3); ++mode) {
+            if (!mtp_compact && rows > 3 && rows != TM) continue;
             if (!paired_up && (paired_f16 || (!exact && mode > 1))) continue;
             // No output; ordinary counters; reversed MTP destinations;
             // misaligned counter-free stream fallback (3) and folded (4).
@@ -229,12 +235,16 @@ int main(int argc, char** argv) {
             std::vector<unsigned char> oracle;
             // 0: canonical. Fold adds a canonical comparison before the
             // exact-Q8 mirror and compact (no canonical Up address) cases.
-            const int last = exact && rows == 1 && mode != 3 ? (fold ? 3 : 2) : 1;
+            const int last = exact && (rows == 1 || mtp_compact || (fold && rows <= 3)) && mode != 3
+                ? (fold ? 3 : 2) : 1;
             // In T1 add exact Down and one misaligned-view fallback.
             for (int variant = 0; variant <= last + (fold ? (rows == 1 ? 6 : 4) : 0); ++variant) {
                 const bool stage_try = fold && variant > last;
                 const bool f16 = paired_up ? paired_f16 : variant && !paired_down && !exact;
-                const bool active = exact && variant && rows <= (fold ? 3 : 1) && mode != 3;
+                // Wider mirrors keep canonical Up. The new multi-row reader
+                // must run only for the genuinely omitted Up plane.
+                const bool active = exact && variant && mode != 3 &&
+                    (rows <= (fold ? 3 : 1) || (mtp_compact && variant == 2));
                 if (exact && setenv("STRATA_RDNA_GR_STREAM", mode == 3 ? "1" : "0", 1)) return 1;
                 if (paired_down &&
                     setenv("STRATA_RDNA_GR_DOWN_PAIR", variant ? "1" : "0", 1) != 0) return 1;
@@ -368,7 +378,8 @@ int main(int argc, char** argv) {
             }
         }
     ck(hipStreamDestroy(stream));
-    std::puts(fold ? "HC fold: T1..3 BF16 and paired input staging, T1 mirror/compact, stream and wider fallback, graph and native Q8_1 PASS" :
+    std::puts(mtp_compact ? "HC compact MTP: T1..8, canonical mirror fallback, replay and Q8_1 bytes PASS" :
+              fold ? "HC fold: T1..3 BF16 and paired input staging, T1 mirror, T1..3 compact, stream and wider fallback, graph and native Q8_1 PASS" :
               exact ? "HC Up exact Q8: compact prefill + T1 replay + canonical wider/stream fallback, graph and native Q8_1 PASS" :
               paired_up ? "HC Up pair: BF16/FP16, no-counter, unaligned, graph and native Q8_1 bytes PASS" :
               paired_down ? "HC Down pair: raw partials, state, graph and Q8_1 bytes PASS"

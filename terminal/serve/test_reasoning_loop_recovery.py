@@ -36,6 +36,35 @@ class ReasoningLoopRecovery(unittest.TestCase):
         self.assertEqual(reasoning_repeat_coverage(' '.join(str(i) for i in range(4000))), 0)
         self.assertGreater(reasoning_repeat_coverage(self.loop), .9)
 
+    def test_history_limit_is_not_a_full_reply_scan(self):
+        from unittest.mock import patch
+        from serve.server_parts import base
+        old = base._RE_WORD_OR_PUNCT
+        # This tail contains the whole 30K-word window; the mixed-width
+        # prefix must neither influence coverage nor be scanned.
+        tail = " ".join(str(i) for i in range(40000)) + " ΑΣ. " * 500
+        text = "前 文 😀 " * 150000 + tail
+        with patch.object(base, "_RE_WORD_OR_PUNCT", wraps=old) as word_re:
+            got = reasoning_repeat_coverage(text)
+            self.assertLess(max(len(c.args[0]) for c in word_re.findall.call_args_list), len(text) // 2)
+        self.assertEqual(got, reasoning_repeat_coverage(tail))
+
+    def test_sparse_tail_reads_only_the_missing_history_and_preserves_words(self):
+        from unittest.mock import patch
+        from serve.server_parts import base
+        # The last two copies of the long phrase are inside the suffix.
+        # The older one is needed for triple coverage. Keep both sides of
+        # the split and the exact lowercasing of Greek at a space.
+        phrase = [f"prefix{i}ΟΣ" for i in range(50)]
+        gap = ["wideword0123456789" + str(i) for i in range(12000)]
+        tail = " ".join(phrase + gap + phrase + ["split"] + phrase)
+        text = "a " * 200000 + tail
+        with patch.object(base, "_RE_WORD_OR_PUNCT", wraps=base._RE_WORD_OR_PUNCT) as word_re:
+            got = reasoning_repeat_coverage(text)
+            self.assertLessEqual(sum(len(c.args[0]) for c in word_re.findall.call_args_list), len(text))
+        self.assertEqual(got, reasoning_repeat_coverage(tail))
+        self.assertEqual(got, 100 / 2000)
+
     def test_cross_boundary_gram_and_overlapping_coverage(self):
         # Two older copies plus one recent occurrence qualify. The middle
         # gram starts before the 2000-word boundary but still contributes.

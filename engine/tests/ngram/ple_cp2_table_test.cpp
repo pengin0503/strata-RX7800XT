@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <fstream>
 #include <string>
 #include <vector>
@@ -21,6 +22,9 @@ int main(int argc, char** argv) {
     std::string err;
     CHECK(argc == 4);
     const std::string mode(argv[3]);
+    unsetenv("STRATA_PLE_RAM_DECODE");
+    unsetenv("STRATA_R21_PLE_WINDOW_DEDUP");
+    unsetenv("STRATA_PLE_CHECK");
     setenv("STRATA_PLE_CP2_PATH", argv[2], 1);
     setenv("STRATA_STRICT_ZERO_SSD", "1", 1);
     PleIoOptions io;
@@ -58,8 +62,106 @@ int main(int argc, char** argv) {
     CHECK(table.gather_batch(rows.data(), 3, result.data(), err) && match(3 * PLE_N_HEADS));
     CHECK(table.gather_batch(rows.data(), 32, result.data(), err) && match(rows.size()));
     CHECK(table.io_report().find("0 SSD reads") != std::string::npos);
+    CHECK(table.io_report().find("resident decode") == std::string::npos);
+    table.close();
+    // Decoding packed CP2 directly from the immutable resident table
+    // must not switch precision or interpret its bytes as Q8_0.
+    setenv("STRATA_PLE_RAM_DECODE", "1", 1);
+    CHECK(table.open(argv[1], err, io));
+    bool packed_q8 = true;
+    CHECK(table.gather_batch(rows.data(), 32, result.data(), err, &packed_q8));
+    CHECK(!packed_q8 && match(rows.size()));
+    CHECK(table.io_report().find("resident decode=512 rows") != std::string::npos);
+    CHECK(table.io_report().find("0 SSD reads") != std::string::npos);
+    CHECK(table.bytes_read() == 512 * rb);
     table.close();
     unsetenv("STRATA_PLE_CP2_PATH");
+    // Real 136-byte Swift Direct row path: keep the fixture in RAM to run
+    // without O_DIRECT. Repeated head IDs, distinct 16-ID token keys.
+    setenv("STRATA_PLE_RAM_NOPIN", "1", 1);
+    setenv("STRATA_PLE_RAM_NOPIN_HEADROOM_MIB", "0", 1);
+    for (int t = 0; t < 4; ++t)
+        for (int h = 0; h < PLE_N_HEADS; ++h)
+            rows[t * PLE_N_HEADS + h] = h < 8 ? h : h + (t % 4) * 8;
+    rows[3 * PLE_N_HEADS + 15] = UINT32_MAX;
+    std::vector<float> baseline(4 * PLE_N_HEADS * dim);
+    CHECK(table.open(argv[1], err, io));
+    table.prefetch_batch(rows.data(), 4);
+    CHECK(table.gather_batch(rows.data(), 4, baseline.data(), err));
+    CHECK(table.io_report().find("ple io: 64 rows") != std::string::npos);
+    CHECK(table.io_report().find("R21") == std::string::npos);
+    table.close();
+    setenv("STRATA_R21_PLE_WINDOW_DEDUP", "1", 1);
+    CHECK(table.open(argv[1], err, io));
+    table.prefetch_batch(rows.data(), 4);
+    CHECK(table.gather_batch(rows.data(), 4, result.data(), err));
+    CHECK(std::memcmp(result.data(), baseline.data(), baseline.size() * sizeof(float)) == 0);
+    CHECK(table.io_report().find("ple io: 40 rows") != std::string::npos);
+    CHECK(table.io_report().find("R21 saved=24 rows") != std::string::npos);
+    CHECK(table.bytes_read() == 64 * PLE_ROW_BYTES_Q8_0);
+    // The real MTP producer issues a token at a time, then verify
+    // prefetches the same IDs again. Don't delay the original issue.
+    for (int t = 0; t < 4; ++t) table.prefetch_rows(rows.data() + t * PLE_N_HEADS);
+    table.prefetch_batch(rows.data(), 4);
+    CHECK(table.gather_batch(rows.data(), 4, result.data(), err));
+    CHECK(std::memcmp(result.data(), baseline.data(), baseline.size() * sizeof(float)) == 0);
+    CHECK(table.io_report().find("ple io: 80 rows") != std::string::npos);
+    CHECK(table.io_report().find("R21 saved=48 rows") != std::string::npos);
+    CHECK(table.gather_batch(rows.data(), 4, result.data(), err));
+    CHECK(std::memcmp(result.data(), baseline.data(), baseline.size() * sizeof(float)) == 0);
+    CHECK(table.io_report().find("resident decode=64 rows") != std::string::npos);
+    // A requested already-packed prompt must retain the Q8 transfer.
+    packed_q8 = false;
+    CHECK(table.gather_batch(rows.data(), 32, result.data(), err, &packed_q8) && packed_q8);
+    CHECK(table.io_report().find("resident decode=64 rows") != std::string::npos);
+    // Holding a compact ticket must not corrupt subsequent slots. Force
+    // resolution via the scalar API, then reuse the cleared store.
+    table.prefetch_batch(rows.data(), 3);
+    table.prefetch_rows(rows.data() + 3 * PLE_N_HEADS);
+    CHECK(table.issue(rows.data() + 2 * PLE_N_HEADS));
+    CHECK(table.collect(result.data(), err));
+    CHECK(std::memcmp(result.data(), baseline.data() + 2 * PLE_N_HEADS * dim, PLE_N_HEADS * dim * sizeof(float)) == 0);
+    table.prefetch_rows(rows.data() + 3 * PLE_N_HEADS);
+    CHECK(table.gather_batch(rows.data() + 3 * PLE_N_HEADS, 1, result.data(), err));
+    CHECK(std::memcmp(result.data(), baseline.data() + 3 * PLE_N_HEADS * dim, PLE_N_HEADS * dim * sizeof(float)) == 0);
+    for (const char* extend : {"0", "1"}) {
+        setenv("STRATA_PLE_PARTIAL_PREFETCH", extend, 1);
+        table.prefetch_batch(rows.data(), 2);
+        CHECK(table.gather_batch(rows.data(), 4, result.data(), err));
+        CHECK(std::memcmp(result.data(), baseline.data(), baseline.size() * sizeof(float)) == 0);
+    }
+    // Mixed ticket arities, non-compacted gaps, reused complete keys,
+    // permutation and partial-prefix misses across the full bounded store.
+    std::vector<uint32_t> mix(16 * PLE_N_HEADS);
+    std::vector<float> reference(mix.size() * dim);
+    for (unsigned trial = 0; trial < 256; ++trial) {
+        const size_t total = 1 + trial % 16;
+        for (size_t i = 0; i < total * PLE_N_HEADS; ++i) {
+            const auto t = i / PLE_N_HEADS, h = i % PLE_N_HEADS;
+            mix[i] = uint32_t((h + ((t % 3 || h >= 8) ? (trial + 7) * (t % 11) : 0)) % (n + 1));
+        }
+        for (size_t at = 0; at < total;) {
+            const size_t count = std::min(total - at, 1 + (trial / 16 + at) % 5);
+            table.prefetch_batch(mix.data() + at * PLE_N_HEADS, count);
+            at += count;
+        }
+        if (trial % 3 == 1) mix[0] = UINT32_MAX;
+        std::rotate(mix.begin(), mix.begin() + (trial / 16 % total) * PLE_N_HEADS,
+                    mix.begin() + total * PLE_N_HEADS);
+        CHECK(table.gather_batch(mix.data(), total, result.data(), err));
+        CHECK(table.gather_batch(mix.data(), total, reference.data(), err));
+        CHECK(std::memcmp(result.data(), reference.data(), total * PLE_N_HEADS * dim * sizeof(float)) == 0);
+    }
+    table.close();
+    setenv("STRATA_PLE_CHECK", "1", 1);
+    CHECK(table.open(argv[1], err, io));
+    table.prefetch_batch(rows.data(), 4);
+    CHECK(table.gather_batch(rows.data(), 4, result.data(), err));
+    CHECK(table.io_report().find("ple io: 64 rows") != std::string::npos);
+    CHECK(table.io_report().find("R21") == std::string::npos);
+    CHECK(std::memcmp(result.data(), baseline.data(), baseline.size() * sizeof(float)) == 0);
+    table.close();
+    unsetenv("STRATA_PLE_CHECK");
     unsetenv("STRATA_STRICT_ZERO_SSD");
     io.mode = PleIo::Mmap;
     CHECK(table.open(argv[1], err, io) && std::string(table.format()) == "Q8_0");

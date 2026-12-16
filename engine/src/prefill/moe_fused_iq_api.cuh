@@ -510,9 +510,16 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
             }
 #endif
 #if defined(__linux__)
+            // Grouping already installs inclusive pair offsets when requested.
+            // Consume them on BOTH short-B products or neither. Don't displace
+            // a requested fold/tail experiment or assume a mixed-format pair.
+            const bool short_iq3 = b_try && fold <= 0 && b_tail_zero <= 0 &&
+                                   (g.gu_type == T_IQ3_XXS || g.gu_type == T_IQ3_S) &&
+                                   (g.d_type == T_IQ3_XXS || g.d_type == T_IQ3_S);
             const int pair_prefix = !b_try && !d16_h && d.g1101 ? h11p_pair_group_mode(n_expert) : -1;
+            const int short_prefix = short_iq3 ? h11p_pair_group_mode(n_expert) : -1;
 #else
-            constexpr int pair_prefix = -1;
+            constexpr int pair_prefix = -1, short_prefix = -1;
 #endif
 #endif
             auto launch_h11p = [&](auto qtype, auto is_gu) {
@@ -544,6 +551,24 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
                                     b, g, tb, GU ? x16 : h16, src, GU ? h16 : nullptr, GU ? nullptr : dm);
                                 short_products |= GU ? 1u : 2u;
                                 fold_products |= GU ? 1u : 2u;
+                                return;
+                            }
+                            if (short_prefix == 1) {
+                                auto launch_prefix = [&](auto wide, auto reuse) {
+                                    constexpr bool W = decltype(wide)::value, R = decltype(reuse)::value;
+                                    const unsigned grid = (unsigned) std::min<int64_t>(
+                                        items, (int64_t) d.sms * nh_blocks_wgp<T, GU, false, true, W, false, false, R, true>());
+                                    native_h11p_kernel<T, GU, false, true, W, true, false, false, R><<<grid, NW_THREADS, 0, s>>>(
+                                        b, g, tb, GU ? x16 : h16, src, GU ? h16 : nullptr, GU ? nullptr : dm);
+                                    constexpr unsigned bit = GU ? 1u : 2u;
+                                    prefix_products |= bit;
+                                    short_products |= bit;
+                                    if constexpr (W) wide_products |= bit;
+                                    if constexpr (R) scale_products |= bit;
+                                };
+                                if (reuse_scale == 1) launch_prefix(std::true_type{}, std::true_type{});
+                                else if (wide_iq3) launch_prefix(std::true_type{}, std::false_type{});
+                                else launch_prefix(std::false_type{}, std::false_type{});
                                 return;
                             }
                             if (reuse_scale == 1) {
@@ -635,6 +660,18 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
 #else
             (void) fold_products; (void) tail_products; (void) prefix_products; (void) scale_products;
 #endif
+            if (short_prefix >= 0) {
+                const char* probe = std::getenv("STRATA_PF_KV_AB_PROBE");
+                if (probe && std::strcmp(probe, "1") == 0) {
+                    const bool complete = short_products == 3u && !fold_products && !tail_products &&
+                                          wide_products == (wide_iq3 ? 3u : 0u) &&
+                                          scale_products == (reuse_scale == 1 ? 3u : 0u) &&
+                                          prefix_products == (short_prefix ? 3u : 0u);
+                    const char* reader = !complete ? "partial" : scale_products ? "scale" : wide_products ? "wide" : "narrow";
+                    std::fprintf(stderr, "strata prefill: h11p short prefix %s mode=%d rows=%lld begin=%d end=%d gu=%d down=%d\n",
+                                 reader, int(prefix_products == 3u), (long long)n, b.e0, b.e1, g.gu_type, g.d_type);
+                }
+            }
             if (pair_prefix >= 0) {
                 const char* probe = std::getenv("STRATA_PF_KV_AB_PROBE");
                 if (probe && std::strcmp(probe, "1") == 0)

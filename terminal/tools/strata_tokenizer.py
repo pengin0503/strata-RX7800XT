@@ -627,21 +627,21 @@ class Tokenizer:
 def common_prefix_len(a: str, b: str) -> int:
     """Length of the longest common prefix, by slices (C speed) rather than a loop over characters."""
     n = min(len(a), len(b))
-    # Append-only turns need no slices. For edits each probe copies
-    # at most 64 KiB per operand even with four-byte Python characters.
+    # Append-only turns need no slices. For edits only slice the new
+    # text, at most 64 KiB per probe even with four-byte characters.
     if n >= 4096 and (a.startswith(b) if len(a) >= len(b) else b.startswith(a)):
         return n
     lo, step = 0, 4096
     while lo < n:                                       # whole chunks first, doubling
         hi = min(n, lo + step)
-        if a[lo:hi] != b[lo:hi]:
+        if not a.startswith(b[lo:hi], lo, hi):
             break
         lo, step = hi, min(step * 2, 16384)
     else:
         return n
     while hi - lo > 1:                                  # the first difference is in [lo, hi): bisect it
         mid = (lo + hi) // 2
-        if a[lo:mid] == b[lo:mid]:
+        if a.startswith(b[lo:mid], lo, mid):
             lo = mid
         else:
             hi = mid

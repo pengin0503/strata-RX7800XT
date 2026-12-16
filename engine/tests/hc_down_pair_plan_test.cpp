@@ -104,13 +104,19 @@ static void check_exact_up() {
         check(ex::peel(a, n) == (n == 1 ? planar : nullptr), "T=1 only");
         check(!a.q8_up && !a.up_exact_q8 && a.w_up == &canonical, "canonical fallback");
     }
+    check(ex::compact_blocks(30, 4, 16520) == 72, "T4 LDS cap + compositor reserve");
+    check(ex::compact_blocks(60, 4, 12392) == 72, "CU/WGP reporting must not widen Session 5 grid");
+    check(ex::compact_blocks(30, 2, 12392) == 48, "register limited launch");
+    check(ex::compact_blocks(30, 0, 12392) == 0 && ex::compact_blocks(30, 4, 0) == 0 &&
+          ex::compact_blocks(30, 4, 65537) == 0 && ex::compact_blocks(6, 4, 12392) == 0,
+          "unknown or insufficient resources use split");
     auto compact = exact;
     compact.w_up = nullptr;
     alignas(16) uint16_t down[16]{};
     compact.w_down = down;
-    for (int n = 1; n <= 16; ++n) {
+    for (int n = -1; n <= 16; ++n) {
         auto a = compact;
-        check(ex::peel(a, n) == (n == 1 ? planar : nullptr), "compact T=1 only");
+        check(ex::peel(a, n) == (n >= 1 && n <= 8 ? planar : nullptr), "compact narrow windows only");
         check(!a.q8_up && !a.up_exact_q8 && !a.w_up, "compact cannot masquerade as canonical or legacy Q8");
     }
     for (int mode = 0; mode < 9; ++mode) {
@@ -124,7 +130,10 @@ static void check_exact_up() {
         if (mode == 6) a.q8_inject = planar;
         if (mode == 7) a.s_down = &a.eps;
         if (mode == 8) a.s_up = &a.eps;
-        check(!ex::peel(a, 1) && !a.q8_up && !a.up_exact_q8, "reject invalid compact packet");
+        for (int n = 1; n <= 8; ++n) {
+            auto invalid = a;
+            check(!ex::peel(invalid, n) && !invalid.q8_up && !invalid.up_exact_q8, "reject invalid compact packet");
+        }
     }
     plain.q8_up = planar;
     check(!ex::peel(plain, 1) && plain.q8_up == planar, "leave old Q8 route alone");

@@ -379,6 +379,16 @@ class LongPromptWork(unittest.TestCase):
         self.assertEqual(ST.common_prefix_len(a, Probe(str(a)[:-2] + "X")), len(a) - 2)
         self.assertLessEqual(Probe.largest, 16384)
 
+    def test_prefix_probes_copy_at_most_one_side(self):
+        class NoSlice(str):
+            def __getitem__(self, key):
+                if isinstance(key, slice):
+                    raise AssertionError("existing prompt sliced")
+                return super().__getitem__(key)
+        prefix = "日本😀" * 12000
+        for left, right in (("X", "Y"), ("a", "🗼"), ("β", "ø")):
+            self.assertEqual(ST.common_prefix_len(NoSlice(prefix + left), prefix + right), len(prefix))
+
     def test_no_ranked_pair_skips_heap_links(self):
         from unittest.mock import patch
         t = toy()

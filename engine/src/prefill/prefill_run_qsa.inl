@@ -125,7 +125,10 @@
                     // STRATA_SELECT_OLD=1: the warp kernel
                     const bool old_sel = run_select_old;
                     const int64_t identity_rows = tp_on ? 0 : dense_qsa_prefix;
-                    dense_qsa.emit(m, s, m.steps_dev, identity_rows);
+                    const bool page_trial = page_wave_mode >= 0 && T >= 256 && T <= 65535 &&
+                        !tp_on && !st.kv_rot && !st.kv_hybrid && st.kv_int8 && !st.kv_q4;
+                    const bool implicit_dense = page_trial && page_wave_mode == 1 && identity_rows > 0;
+                    if (!implicit_dense) dense_qsa.emit(m, s, m.steps_dev, identity_rows);
                     for (int64_t next = identity_rows; next < T;) {
                         const int64_t t0 = next;
                         const auto tile = qsa_score_batch(m.score_slab, m.steps_host.data(), T, t0);
@@ -325,6 +328,21 @@
                     } else {
                         const bool gate_asked = !st.kv_rot && !st.kv_hybrid && run_qsa_fuse_gate;
                         const int64_t ld_o = ld_a > 0 ? ld_a : ZV;
+                        const bool page_wave = page_trial && strata::kernels::qsa_prompt_attn_page_wave(
+                            m.q, pools, m.sel_ids, m.steps_dev, m.cap, s, gate_asked ? nullptr : m.attn, T, m.cs,
+                            page_wave_mode, gate_asked ? m.Qf : nullptr, gate_asked ? m.attn_h : nullptr, gate_asked ? ld_o : 0);
+                        if (page_wave) {
+                            const char* probe = std::getenv("STRATA_PF_KV_AB_PROBE");
+                            if (probe && !std::strcmp(probe, "1"))
+                                std::fprintf(stderr, "strata prefill: QSA page wave mode=%d layer=%lld pos=%lld rows=%lld "
+                                                     "dense=%lld omitted=%lld gated=%d\n",
+                                    page_wave_mode, (long long) l, (long long) p0, (long long) T,
+                                    (long long) identity_rows, (long long) (implicit_dense ? identity_rows : 0), int(gate_asked));
+                        } else if (implicit_dense) {
+                            // A declined or failed WMMA launch cannot leave
+                            // the ordinary path with stale aliased IDs.
+                            dense_qsa.emit(m, s, m.steps_dev, identity_rows);
+                        }
                         const bool staged_identity = !old_attn && attn_identity_mode >= 0 && staged &&
                             !st.kv_rot && st.kv_int8 && !st.kv_hybrid && !st.kv_q4 &&
                             st.n_pages == m.ident_pages &&
@@ -334,7 +352,7 @@
                         if (staged_identity)
                             std::fprintf(stderr, "strata prefill: QSA identity rows mode=%d layer=%lld pos=%lld rows=%lld pages=%lld gated=%d\n",
                                 attn_identity_mode, (long long) l, (long long) p0, (long long) T, (long long) m.ident_pages, int(gate_asked));
-                        const bool gated = gate_asked && (staged_identity ||
+                        const bool gated = gate_asked && (page_wave || staged_identity ||
                             (!old_attn && strata::kernels::qsa_prompt_attn_batch_gated(m.q, pools, m.sel_ids, m.steps_dev,
                                 m.cap, s, m.Qf, m.attn_h, ld_o, T, m.cs)));
                         {
@@ -347,7 +365,7 @@
                         // STRATA_PATTN_SM60=1 (qsa_pattn.hpp, sm_6x, int8 K/V): the decode kernels' output bit for bit from a
                         // score kernel and a value kernel that merges as it folds (no partials, no merge kernel), ~100
                         // queries a batch in the same scratch; any refusal or launch failure runs the loop below
-                        if (!staged_identity && !gated && (old_attn || !strata::kernels::qsa_prompt_attn_batch(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s,
+                        if (!page_wave && !staged_identity && !gated && (old_attn || !strata::kernels::qsa_prompt_attn_batch(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s,
                                                                                             m.attn, T, m.cs)))
 #if !defined(STRATA_GPU_METAL)   // qsa_pattn.cu is in the CUDA / HIP kernel library only
                             if (!(strata::kernels::pattn_mode() != 0 &&

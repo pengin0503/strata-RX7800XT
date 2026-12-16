@@ -184,7 +184,26 @@ def reasoning_repeat_coverage(text):
     tail = text[-LOOP_TAIL_CHARS:].lower()
     if len(tail) == LOOP_TAIL_CHARS and any(tail[p:] == tail[:-p] for p in range(1, LOOP_TAIL_PERIOD + 1)):
         return 1.0
-    words = _RE_WORD_OR_PUNCT.findall(text.lower())[-LOOP_HISTORY_WORDS:]
+    # Don't lowercase and split a million-token history every 512 tokens.
+    # A space or newline is both a word boundary and a context break for
+    # Unicode lowercasing (e.g. final sigma). Read older disjoint blocks
+    # until the *entire* history window is present. No safe cut (a very
+    # long word): scan the remainder as in the full-history reference.
+    blocks, end, left = [], len(text), LOOP_HISTORY_WORDS
+    while end and left:
+        probe = end - 8 * LOOP_HISTORY_WORDS
+        cut = -1
+        if probe > 8 * LOOP_HISTORY_WORDS:
+            cut = text.rfind(" ", probe - 8192, probe)
+            if cut < 0:
+                cut = text.rfind("\n", probe - 8192, probe)
+        words = _RE_WORD_OR_PUNCT.findall(text[cut + 1:end].lower())
+        if len(words) > left:
+            words = words[-left:]
+        blocks.append(words)
+        left -= len(words)
+        end = max(0, cut)
+    words = blocks[0] if len(blocks) == 1 else [w for block in reversed(blocks) for w in block]
     width, window = 12, 2000
     if len(words) < window:
         return 0.0
@@ -194,7 +213,12 @@ def reasoning_repeat_coverage(text):
     recent = [tuple(words[i:i + width]) for i in range(start, len(words) - width + 1)]
     counts = collections.Counter(recent)
     if start and any(n < 3 for n in counts.values()):
+        # A novel first word cannot start a recent gram. Avoid its
+        # twelve-word slice, tuple and hash in long diverse histories.
+        first = {g[0] for g, n in counts.items() if n < 3} if start >= window else None
         for i in range(start):
+            if first is not None and words[i] not in first:
+                continue
             gram = tuple(words[i:i + width])
             n = counts.get(gram)
             if n is not None and n < 3:

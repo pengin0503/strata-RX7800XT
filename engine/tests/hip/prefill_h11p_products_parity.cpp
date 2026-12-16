@@ -48,21 +48,21 @@ bool same(const auto& a, const auto& b) {
     return a.size() == b.size() && !std::memcmp(a.data(), b.data(), a.size() * sizeof(a[0]));
 }
 
-bool exercise(int t, int block_bytes, int blob_shift, hipStream_t stream, bool scale) {
+bool exercise(int t, int block_bytes, int blob_shift, hipStream_t stream, bool scale, bool prefix, bool wide) {
     const size_t gu_row = N / 256 * block_bytes, d_row = FF / 256 * block_bytes;
     const NativeGeom geom{t, t, gu_row, d_row, gu_row * FF, gu_row * FF * 2};
     const size_t blob_size = geom.down_off + d_row * N;
     if (!h11p_takes_pair(t, t) || !native_supported(t, t)) return false;
     const int live_experts = int(bounds.size()) - 1, live_rows = bounds.back();
-    Device<uint8_t> blobs((blob_size + 16) * live_experts), scratch(group_bytes(n_routed, n_expert));
+    Device<uint8_t> blobs((blob_size + 16) * live_experts), scratch(group_bytes(n_routed, n_expert + 1));
     Device<uint16_t> x(size_t(n_input) * N), h(size_t(n_routed) * FF + guard);
     Device<float> d(size_t(n_routed) * N + guard);
-    Device<int> src(n_routed), off(n_expert + 1);
+    Device<int> src(n_routed), off(n_expert + 2);
     std::vector<uint8_t> bytes((blob_size + 16) * live_experts, 0);
     std::vector<uint16_t> input(size_t(n_input) * N);
-    std::vector<int> source(n_routed), offs(n_expert + 1, live_rows);
+    std::vector<int> source(n_routed), offs(n_expert + 2, live_rows);
     for (int i = 0; i <= live_experts; ++i) offs[i] = bounds[i];
-    offs.back() = n_routed; // a large, unlaunched expert, outside this batch
+    offs[n_expert] = offs.back() = n_routed; // a large, unlaunched expert, outside this batch
     for (int row = 0; row < n_routed; ++row) source[row] = (row * 213 + 127) & (n_input - 1);
     uint32_t s = 4121;
     auto rnd = [&] { s = s * 1664525u + 1013904223u; return s; };
@@ -80,7 +80,6 @@ bool exercise(int t, int block_bytes, int blob_shift, hipStream_t stream, bool s
         }
     }
     blobs.up(bytes); x.up(input); src.up(source); off.up(offs);
-    group_bounds(off.ptr, n_expert, scratch.ptr, stream);
     want_dm_f16(false);
     set_down_rotation(false, nullptr);
     p1a_input(x.ptr, size_t(n_routed) * FF * sizeof(uint16_t));
@@ -91,23 +90,37 @@ bool exercise(int t, int block_bytes, int blob_shift, hipStream_t stream, bool s
     // Real A/B: no quantized activations are passed. Selecting an
     // unrelated kernel will fail the route check or the device test.
     for (int mode : {0, 1, 2, 3, 4}) {
-        if (scale && mode > 1) break;
-        const int fold = scale || mode == 4 ? 0 : mode;
-        const int zero = !scale && mode == 4 ? 1 : 0;
-        flag("STRATA_PF_H11P_IQ3_SCALE_REUSE", scale ? mode : 0);
+        if ((prefix || scale) && mode > 1) break;
+        // Table format is latched for the process. An extra empty expert
+        // forces the stock scan on A without changing any live row, tile,
+        // weight, source, or short-B reader. B uses the real prefix layout.
+        const int experts = n_expert + int(prefix && !mode);
+        group_bounds(off.ptr, experts, scratch.ptr, stream);
+        const int fold = prefix || scale || mode == 4 ? 0 : mode;
+        const int zero = !prefix && !scale && mode == 4 ? 1 : 0;
+        const bool reuse = scale && (prefix || mode);
+        flag("STRATA_PF_H11P_IQ3_SCALE_REUSE", reuse);
         flag("STRATA_PF_H11P_FOLD", fold);
         flag("STRATA_PF_H11P_B_TAIL_ZERO", zero);
         check(hipMemsetAsync(h.ptr, 0xff, h_cells * 2, stream));
         check(hipMemsetAsync(d.ptr, 0xff, d_cells * 4, stream));
         check(hipMemsetAsync(h.ptr + h_cells, 0x83, guard * 2, stream));
         check(hipMemsetAsync(d.ptr + d_cells, 0x83, guard * 4, stream));
-        experts_native(batch, geom, n_expert, n_routed, scratch.ptr, nullptr, src.ptr, h.ptr, d.ptr, stream);
-        const H11pProductRoute route = h11p_product_route();
         const unsigned fold_mask = fold == 1 ? 3u : fold == 2 ? 1u : fold == 3 ? 2u : 0u;
-        if (route.short_b != 3u || route.wide_iq3 != (scale ? 3u : 0u) || route.pair_prefix ||
-            route.iq3_scale != (scale && mode == 1 ? 3u : 0u) || route.fold != fold_mask ||
-            route.b_tail_zero != (zero ? 3u : 0u)
-            || dm_f16_used() || p1a_used()) return false;
+        // A split at expert four exercises the nonzero prefix base.
+        const int step = prefix ? 4 : live_experts;
+        for (int first = 0; first < live_experts; first += step) {
+            Batch part{};
+            part.e0 = first;
+            part.e1 = first + step;
+            for (int i = 0; i < step; ++i) part.blob[i] = batch.blob[first + i];
+            experts_native(part, geom, experts, n_routed, scratch.ptr, nullptr, src.ptr, h.ptr, d.ptr, stream);
+            const H11pProductRoute route = h11p_product_route();
+            if (route.short_b != 3u || route.wide_iq3 != (wide ? 3u : 0u) ||
+                route.pair_prefix != (prefix && mode ? 3u : 0u) || route.iq3_scale != (reuse ? 3u : 0u) ||
+                route.fold != fold_mask || route.b_tail_zero != (zero ? 3u : 0u) ||
+                dm_f16_used() || p1a_used()) return false;
+        }
         check(hipStreamSynchronize(stream));
 
         auto a = h.down(h_cells + guard);
@@ -137,14 +150,19 @@ bool exercise(int t, int block_bytes, int blob_shift, hipStream_t stream, bool s
     const auto reset = h11p_product_route();
     if (reset.short_b || reset.fold || reset.b_tail_zero || reset.wide_iq3 || reset.pair_prefix || reset.iq3_scale) return false;
     p1a_input(nullptr, 0);
-    std::printf("H11P real H and down, type=%d shift=%d: %d candidates exact; rows=%d\n", t, blob_shift, scale ? 1 : 4, live_rows);
+    std::printf("H11P real H and down, type=%d shift=%d: %d candidates exact; rows=%d\n", t, blob_shift, (prefix || scale) ? 1 : 4, live_rows);
     return true;
 }
 }
 
 int main(int argc, char** argv) {
     const bool scale = argc == 2 && std::strcmp(argv[1], "--wide-scale") == 0;
-    if (argc != 1 && !scale) return 2;
+    const bool narrow = argc == 2 && std::strcmp(argv[1], "--short-prefix") == 0;
+    const bool wide_only = argc == 2 && std::strcmp(argv[1], "--wide-prefix") == 0;
+    const bool scale_prefix = argc == 2 && std::strcmp(argv[1], "--scale-prefix") == 0;
+    const bool prefix = narrow || wide_only || scale_prefix;
+    const bool wide = scale || wide_only || scale_prefix;
+    if (argc != 1 && !scale && !prefix) return 2;
     int n = 0, dev = 0;
     const auto found = hipGetDeviceCount(&n);
     if (found == hipErrorNoDevice || (found == hipSuccess && !n)) return 77;
@@ -155,11 +173,11 @@ int main(int argc, char** argv) {
         kMoeEmbd != N || kMoeFF != FF) return 77;
     flag("STRATA_PF_FUSED", 1); flag("STRATA_PF_F16", 2); flag("STRATA_PF_P1A", 0);
     flag("STRATA_PF_MOE_FUSED_DEQUANT", 1); flag("STRATA_PF_H11P_B_SHORT", 1);
-    flag("STRATA_PF_H11P_IQ3_WIDE", scale ? 1 : 0); flag("STRATA_PF_H11P_PAIR_PREFIX", 0);
+    flag("STRATA_PF_H11P_IQ3_WIDE", wide); flag("STRATA_PF_H11P_PAIR_PREFIX", prefix);
     hipStream_t stream{};
     check(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking));
     for (int shift : {0, 2, 14})
-        if (!exercise(int(strata::quant::Type::IQ3_XXS), 98, shift, stream, scale) ||
-            !exercise(int(strata::quant::Type::IQ3_S), 110, shift, stream, scale)) return 1;
+        if (!exercise(int(strata::quant::Type::IQ3_XXS), 98, shift, stream, scale || scale_prefix, prefix, wide) ||
+            !exercise(int(strata::quant::Type::IQ3_S), 110, shift, stream, scale || scale_prefix, prefix, wide)) return 1;
     check(hipStreamDestroy(stream));
 }

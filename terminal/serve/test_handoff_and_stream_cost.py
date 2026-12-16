@@ -12,6 +12,142 @@ from serve.server import (ByteTokenizer, ChatTemplate, MockEngine, Service, Stop
                           add_carry, answer_speed, carry_leg, prompt_tokens_seen, request_stats, request_timings)
 
 
+class FinalReplyCost(unittest.TestCase):
+    def invoke(self, events, anthropic=False, final_only=False, req=None):
+        svc = SimpleNamespace(model_for=lambda _: "m", engine=SimpleNamespace(),
+                              run=lambda *a, **k: iter(events), tok=object(), stop_ids=set())
+        make = server.anthropic_events if anthropic else server.openai_chunks
+        collect = server.anthropic_collect if anthropic else server.openai_collect
+        items = list(make(svc, req or {}, [1, 2], True, [], 4096, threading.Event(), final_only=final_only))
+        result = collect(items)
+        result.pop("id")
+        result.pop("created", None)
+        return items, result
+
+    def test_final_only_coalesces_text_and_tool_pieces_without_changing_calls_or_usage(self):
+        from serve.frontend import Event, ToolCall
+        a, b = ToolCall("a", {}), ToolCall("b", {})
+        events = [("ping", None)] + [("event", Event("reasoning", "考"))] * 1000
+        events += [("event", Event("content", "日"))] * 1000
+        events += [("event", Event("tool_start", call=a))]
+        events += [("event", Event("tool_args", s, a)) for s in '{"a": "長い"}']
+        events += [("event", Event("tool_call", call=a)),
+                   ("event", Event("tool_start", call=b)),
+                   ("event", Event("tool_args", "{", b)),  # truncated
+                   ("done", {"finish": "length", "completion_tokens": 2014, "reasoning_tokens": 1000,
+                             "reused": 1, "timings": {"x": 42}, "rejected_tool_calls": 1})]
+        for anthropic in (False, True):
+            before, expected = self.invoke(events, anthropic)
+            after, got = self.invoke(events, anthropic, True)
+            self.assertEqual(got, expected)
+            self.assertGreater(len(before), 2000)
+            self.assertLess(len(after), 25)
+            self.assertIn("考" * 1000, json.dumps(got, ensure_ascii=False))
+            self.assertIn("日" * 1000, json.dumps(got, ensure_ascii=False))
+
+    def test_final_only_keeps_distinct_tool_ids_and_logprob_boundaries(self):
+        from serve.frontend import Event, ToolCall
+        a, b = ToolCall("a", {}), ToolCall("b", {})
+        events = [("event", Event("tool_start", call=c)) for c in (a, b)]
+        events += [("event", Event("tool_args", s, c)) for s in "{}" for c in (a, b)]
+        events += [("event", Event("tool_call", call=c)) for c in (a, b)]
+        done = ("done", {"finish": "stop", "completion_tokens": 4})
+        got = self.invoke(events + [done], final_only=True)[1]
+        self.assertEqual(got, self.invoke(events + [done])[1])
+        self.assertEqual(len(got["choices"][0]["message"]["tool_calls"]), 2)
+        with mock.patch.object(server.LogprobEntries, "spell", side_effect=lambda _, text: [{"token": text}]) as spell:
+            _, result = self.invoke([("event", Event("content", c)) for c in "日本語"] + [done],
+                                    final_only=True, req={"logprobs": True})
+            self.assertEqual(spell.call_count, 3)
+            self.assertEqual(result["choices"][0]["logprobs"]["content"], [{"token": c} for c in "日本語"])
+
+    def test_final_only_releases_pieces_incrementally_and_does_not_restart_a_new_engine(self):
+        from serve.frontend import Event
+        def events():
+            for _ in range(8192):
+                yield "event", Event("content", "あ")
+            yield "done", {"finish": "stop", "completion_tokens": 8192}
+        pieces = [len(ev.text) for kind, ev in server._final_reply_runs(events()) if kind == "event"]
+        self.assertEqual(sum(pieces), 8192)
+        self.assertLessEqual(max(pieces), 1024)
+        svc = SimpleNamespace(model_for=lambda _: "m", engine=SimpleNamespace(gen=7),
+                              end_engine_if_unchanged=mock.Mock(return_value=False))
+        def interrupted():
+            yield "event", Event("content", "oops")
+            svc.engine.gen = 8   # the turn is released; another request restarted the engine
+        with self.assertRaises(server.EngineDied):
+            list(server.openai_chunks(svc, {}, [1], True, [], 4, threading.Event(),
+                                      run=interrupted(), final_only=True))
+        svc.end_engine_if_unchanged.assert_called_once_with(7)
+
+    def test_http_coalescing_is_only_for_unobserved_json_and_incomplete_messages_fail(self):
+        import urllib.error
+        import urllib.request
+        from serve.frontend import Event
+
+        tok = ByteTokenizer()
+        svc = Service(MockEngine(tok, "ok", max_context=8192), tok,
+                      ChatTemplate(Path(__file__).parent / "chat_template.jinja"))
+        httpd = server.serve(svc, port=0)
+        self.addCleanup(httpd.server_close)
+        self.addCleanup(httpd.shutdown)
+
+        def post(path, stream):
+            body = {"model": "m", "max_tokens": 32, "stream": stream,
+                    "messages": [{"role": "user", "content": "hi"}]}
+            req = urllib.request.Request(f"http://127.0.0.1:{httpd.server_port}/v1/{path}",
+                                         data=json.dumps(body).encode(), headers={"Content-Type": "application/json"})
+            try:
+                response = urllib.request.urlopen(req, timeout=5)
+            except urllib.error.HTTPError as error:
+                response = error
+            with response:
+                return response.status, response.read().decode()
+
+        def reply(*a, **k):
+            yield "event", Event("content", "ok")
+            yield "event", Event("content", "123")
+            yield "done", {"finish": "stop", "completion_tokens": 2}
+
+        with mock.patch.object(svc, "run", reply), mock.patch.object(
+                server, "_final_reply_runs", wraps=server._final_reply_runs) as coalesce:
+            for path in ("chat/completions", "messages"):
+                for monitor, stream in ((False, False), (True, False), (True, True), (False, True)):
+                    svc.api_monitor = monitor
+                    coalesce.reset_mock()
+                    status, data = post(path, stream)
+                    self.assertEqual(status, 200, data)
+                    self.assertEqual(coalesce.call_count, int(not monitor and not stream))
+                    if stream:
+                        self.assertIn('"ok"', data)
+                        self.assertIn('"123"', data)
+                    else:
+                        self.assertIn('"ok123"', data)
+        with mock.patch.object(svc, "run", lambda *a, **k: iter([("event", Event("content", "partial"))])):
+            self.assertEqual(post("messages", False)[0], 503)
+            status, data = post("messages", True)
+            self.assertEqual(status, 200)
+            self.assertIn("event: error", data)
+            self.assertNotIn("event: message_stop", data)
+
+    def test_cancel_without_done_is_not_a_json_reply_or_a_restart(self):
+        svc = SimpleNamespace(model_for=lambda _: "m", engine=SimpleNamespace(gen=7),
+                              run=lambda *a, **k: iter(()), end_engine_if_unchanged=mock.Mock())
+        gone = threading.Event()
+        gone.set()
+        for make in (server.openai_chunks, server.anthropic_events):
+            with self.assertRaises(server.ClientGone):
+                list(make(svc, {}, [1], False, [], 32, gone, final_only=True))
+        svc.end_engine_if_unchanged.assert_not_called()
+
+    def test_anthropic_missing_done_must_not_return_partial_success(self):
+        from serve.frontend import Event
+        svc = SimpleNamespace(model_for=lambda _: "m", run=lambda *a, **k: iter([("event", Event("content", "half"))]))
+        for options in ({}, {"final_only": True}):
+            with self.assertRaises(server.EngineDied):
+                server.anthropic_collect(server.anthropic_events(svc, {}, [1], False, [], 32, threading.Event(), **options))
+
+
 class StreamAssembly(unittest.TestCase):
     class Piece(str):
         def __radd__(self, other):

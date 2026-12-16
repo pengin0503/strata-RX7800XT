@@ -531,7 +531,8 @@
                            (sampling_.greedy || sampling_.temperature <= 0.f) &&
                            strata::kernels::head_screen_2bit_argmax(
                                head_->head_screen_2bit(), nullptr, xq_, (int) HT,
-                               m_out_ + h0, cs, nf_dst, strata::kernels::kNonfiniteBlocks)) {
+                               m_out_ + h0, cs, nf_dst, strata::kernels::kNonfiniteBlocks,
+                               h0 == 0 && HT == T && !batch_rec_ ? head_screen : nullptr)) {
                     if (!bitplane && h0 > 0) {
                         pick_head(head_logits_, h0, m_out_, nan_guard_on() ? m_nf_ : nullptr);
                     }

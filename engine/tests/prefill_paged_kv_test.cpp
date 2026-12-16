@@ -50,6 +50,10 @@ static void check_candidates(const std::vector<int32_t>& ids, uint64_t& reads, u
         int32_t page[32]{};
         for (int t = 0; t < live; ++t) {
             const int c = ids[at + t];
+            // Same endpoint reconstruction as WMMA. In particular an
+            // incomplete block can split one quad and shift all later ones.
+            const int base = t & ~3, last = std::min(base + 3, live - 1);
+            CHECK(qsa_page_quad_cell(t - base, last - base, ids[at + base], ids[at + last]) == c);
             if (qsa_page_lane_owner(t, c) == t) { page[t] = map(c >> 2); ++visits; }
         }
         CHECK(visits == int(std::count_if(ids.begin() + at, ids.begin() + at + live,
@@ -85,6 +89,16 @@ static void page_candidate_checks() {
                 for (int x = 0; x < tail; ++x) ids.push_back(100 * 4 + x);
                 check_candidates(ids, reads, rows);
             }
+    // An incomplete final page and the preceding cut can both land
+    // in the last quad. Include one-cell tails and high logical offsets.
+    for (int keep = 1; keep <= 4; ++keep) {
+        for (int tail = 0; tail < 4; ++tail) {
+            std::vector<int32_t> ids;
+            for (int i = 0; i < keep; ++i) ids.push_back(1048568 + i);
+            for (int i = 0; i < tail; ++i) ids.push_back(1048572 + i);
+            check_candidates(ids, reads, rows);
+        }
+    }
     std::mt19937 rng(1259001);
     for (int it = 0; it < 2000; ++it) {
         int32_t b = int(rng() % 13);

@@ -5523,25 +5523,31 @@ int main(int argc, char** argv) {
     const bool hc_down_requested = exact_env("STRATA_HC_DOWN_EXACT_LOAD");
     const bool hc_compact_requested = exact_env("STRATA_HC_EXACT_Q8_COMPACT");
     const bool hc_exact_fused_requested = exact_env("STRATA_HC_EXACT_Q8_FUSED");
-    const auto exact_hc_eligible = [&](bool compact) {
+    const bool hc_mtp_requested = exact_env("STRATA_HC_MTP_COMPACT_Q8");
+    const auto exact_hc_eligible = [&](bool compact, bool mtp_window = false) {
 #if defined(STRATA_USE_HIP) && defined(__linux__)
         return !o.serve && o.batch == 0 && split_devs.empty() && split_at.empty() &&
             !multi_gpu && o.peer_device < 0 && !o.vram_elastic && native_pack && !o.keep_canonical &&
             !o.native_dense_gguf.empty() && !o.vision && !hc_q8 && !hc_fp16_requested && !native_hc_q8 &&
-            o.mtp.empty() && o.draft.empty() && o.lookup_max_t == 0 && o.suffix_draft == 0 &&
+            (mtp_window ? o.permits_compact_mtp_window() :
+                (o.mtp.empty() && o.draft.empty() && o.lookup_max_t == 0 && o.suffix_draft == 0)) &&
             !env_atoi_ne0("STRATA_HC_PERSIST") && g.n_layers == 40 && g.n_embd == 2048 && g.hc == 4 && g.hc_lr == 256 &&
             o.gr_native_mmvf && !o.no_fused_gr && !o.gpu_stages && o.dump_layers.empty() &&
             o.dump_halves.empty() && !o.stage_timing && (!compact ||
-                (o.mtp_max_t == 1 && o.spec >= 2 && o.lookup_chain == 0 && o.spec_oracle.empty() &&
+                ((mtp_window || o.mtp_max_t == 1) && o.spec >= 2 && o.lookup_chain == 0 && o.spec_oracle.empty() &&
                  o.spec_follow.empty() && o.spec_corrupt == 0 && o.pipeline_windows <= 0 &&
                  !std::getenv("STRATA_SPEC_T_CYCLE") && !std::getenv("STRATA_SPEC_COST"))) &&
             strata::kernels::rdna_gr_up_exact_q8_supported(compact);
 #else
-        (void) compact;
+        (void) compact; (void) mtp_window;
         return false;
 #endif
     };
-    bool hc_compact = hc_compact_requested && !hc_mirror_requested && exact_hc_eligible(true);
+    // The measured Down+Up mirror is separate. Never silently combine
+    // that 340 MiB allocation with an omitted canonical Up plane.
+    const bool hc_mtp_compact = hc_mtp_requested && !hc_compact_requested && !hc_mirror_requested &&
+        !hc_down_requested && !hc_exact_fused_requested && exact_hc_eligible(true, true);
+    bool hc_compact = hc_mtp_compact || (hc_compact_requested && !hc_mirror_requested && exact_hc_eligible(true));
     std::set<std::string> hc_compact_names;
     namespace exact_hc = strata::kernels::hc_exact_q8;
     if (hc_compact) {
@@ -5555,6 +5561,8 @@ int main(int argc, char** argv) {
                                  [&](const auto& name) { return skip.count(name) != 0; });
         if (hc_compact) skip.insert(hc_compact_names.begin(), hc_compact_names.end());
     }
+    if (hc_mtp_requested && !(hc_mtp_compact && hc_compact))
+        std::fprintf(stderr, "strata HC MTP compact Q8: inactive: needs native single gfx1101 MTP T<=8, no split, wide lookup or alternative HC\n");
     if (hc_compact_requested && !hc_compact)
         std::fprintf(stderr, "strata HC Up compact Q8: inactive: requires native Swift gfx1101 true T1; no alternative HC or window policy\n");
     uint64_t pool_bytes = 0;

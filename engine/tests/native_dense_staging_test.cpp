@@ -4,6 +4,7 @@
 #include "strata/core/weights.hpp"
 #include "strata/kernels/fused_gr.hpp"
 #include "strata/kernels/hc_exact_q8.hpp"
+#include "strata/kernels/f16_bits.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/platform/memory.hpp"
 #include <cuda_runtime.h>
@@ -223,6 +224,14 @@ int main() {
         reject_second = false;
         CHECK(dense.load(shards, table, err, false) && registered == 2);
         CHECK(table.find(gate)->native_type == 8 && staging_mock::queue.empty());
+        // Two actual packed copies are not free. In-place packing replaces
+        // the native projection; the BF16 conversion is one physical matrix.
+        uint64_t predicted = 0;
+        CHECK(NativeDense::weight_bytes_for(shards, table, false, 0, 3, predicted, err));
+        const uint64_t actual_payload = (mode == 1 ? 5u : 3u) * 1088u;
+        CHECK(predicted == actual_payload && dense.allocated_bytes() == predicted);
+        CHECK(dense.weight_bytes() == actual_payload && dense.bytes_in(0, 3) == actual_payload);
+        CHECK(dense.bytes_in(1, 2) == 1088u);
         for (const auto& name : {q, k}) {
             const auto* data = static_cast<const uint8_t*>(table.find(name)->native_data);
             for (size_t i = 0; i < 1088; ++i)
@@ -268,6 +277,33 @@ int main() {
     auto skipped = *ref;
     CHECK(!NativeDense::hc_bf16_view(skipped, nullptr, 0, 0));
     CHECK(cudaSetDevice(0) == cudaSuccess);
+    // Both HC projections skipped. Cover a short read after growing the
+    // host staging, then a retry and all blocks of the parallel producer.
+    fixture::write(path, arch, {ts.front()});
+    std::ofstream(dir / "index.txt") << "# align 256 pool 67584 tensors 3\n" << q << shape
+        << hc_down << " 0 4 0 2048 0 2048 256 4 0 0 0 0 0 0 0 0 0 0\n"
+        << hc_up << " 0 4 2048 65536 2048 65536 256 128 0 0 0 0 0 0 0 0 0 0\n";
+    const std::set<std::string> no_hc{q, hc_down, hc_up};
+    CHECK(table.load(dir.string(), nullptr, 0, err, &no_hc));
+    CHECK(!dense.load(shards, table, err, false));
+    CHECK(staging_mock::queue.empty() && !table.find(hc_up)->hc_q8 && !table.find(hc_down)->hc_q8);
+    {
+        std::vector<uint16_t> bf(1024 + 32768, uint16_t{0xbf80}); // -1
+        std::fill_n(bf.data(), 1024, uint16_t{0x3f80});          // +1
+        std::ofstream(dir / "dense.bin", std::ios::binary).write((const char*)bf.data(), bf.size() * 2);
+    }
+    CHECK(dense.load(shards, table, err, false));
+    const auto scale = strata::kernels::f16_from_f32(1.0f / 127.0f);
+    for (const auto& name : {hc_down, hc_up}) {
+        const auto* ref = table.find(name);
+        const auto* data = static_cast<const uint8_t*>(ref->hc_q8);
+        CHECK(data);
+        for (int b = 0; b < ref->elements / 32; ++b) {
+            CHECK(std::memcmp(data + b * 34, &scale, 2) == 0);
+            for (int i = 2; i < 34; ++i) CHECK(data[b * 34 + i] == (name == hc_down ? 127 : 129));
+        }
+    }
+    dense.release();
     CHECK(unsetenv("STRATA_HC_Q8") == 0);
     hc_kernel = false;
 #endif

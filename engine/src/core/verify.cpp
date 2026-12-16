@@ -785,6 +785,31 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     if (!pre) {
         report_qsa_page_wave(T);
         report_qsa_wide_masks(T);
+        // A built screen or a captured but unused graph does not prove it ran.
+        // T>6 or a mixed chunked fallback cannot claim the complete head.
+        auto screen = replay_heads_.screen();
+        if (screen && !replay_heads_.pending()) screen = kHeadScreenProbeFallback;
+        if (screen && screen <= kHeadScreenProbeFallback && T >= 1 && T <= strata::kernels::kVerifyLongT) {
+            static std::atomic<bool> logged[kHeadScreenProbeFallback][strata::kernels::kVerifyLongT]{};
+            auto& seen = logged[screen - 1][T - 1];
+            if (!seen.load(std::memory_order_relaxed) && !seen.exchange(true, std::memory_order_relaxed)) {
+                const int bits = screen - 1;
+                if (screen == kHeadScreenProbeFallback)
+                    std::fprintf(stderr, "strata verify: head screen mode=unobserved T=%d\n", T);
+                else
+                    std::fprintf(stderr, "strata verify: head screen corrected=1 T=%d K=%d wave_rescore=%d wave_pick=%d\n",
+                                 T, bits & 4 ? 512 : 256, (bits >> 1) & 1, bits & 1);
+            }
+        }
+    }
+    // Compact storage omits every canonical Up. A completed multi-row
+    // replay therefore certifies the planar reader (fused or split), not
+    // simply a requested switch or an unused graph capture.
+    if (!pre && T > 1 && T <= strata::kernels::kFusedGrMaxT && wt_->report().hc_compact_up_elements) {
+        static std::atomic<bool> logged[strata::kernels::kFusedGrMaxT]{};
+        auto& seen = logged[T - 1];
+        if (!seen.load(std::memory_order_relaxed) && !seen.exchange(true, std::memory_order_relaxed))
+            std::fprintf(stderr, "strata HC MTP compact Q8: completed gfx1101 T=%d\n", T);
     }
     if (const auto wide = replay_heads_.wide_head();
         !pre && wide != strata::kernels::q6_head_reduce::WideRoute::other && T >= 1 && T <= 3) {

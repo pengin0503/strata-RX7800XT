@@ -98,7 +98,7 @@ struct WeightRef {
     /// S23 experiment (STRATA_HC_Q8=1): a hyper-connection projection's Q8_0 bytes as the GGUF stores them, owned by
     /// NativeDense, for the verify window's read (every other path keeps the pack's BF16 `data`)
     const void* hc_q8 = nullptr;
-    /// Optional exact decode-only HC Up image owned by NativeDense; canonical BF16 remains valid.
+    /// Validated planar HC Up owned by NativeDense. In compact mode data is null; prefill restores a scoped view.
     const uint8_t* hc_up_exact_q8 = nullptr;
     /// Independent exact Q8_0 mirror of the canonical BF16 Down; same owner.
     const uint8_t* hc_down_exact_q8 = nullptr;

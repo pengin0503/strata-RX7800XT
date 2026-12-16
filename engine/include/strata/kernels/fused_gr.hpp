@@ -33,7 +33,7 @@ struct FusedGrArgs {
     bool up_fp16 = false;
     // With this tag q8_up borrows a verified planar code/half-scale
     // image. q8_down must be null; w_up is canonical BF16 for a mirror
-    // or null for compact storage (strict Swift RDNA T1, no fallback).
+    // or null for compact storage (Swift RDNA T1 or narrow MTP).
     bool up_exact_q8 = false;
     // Opt-in STRATA_HC_EXACT_Q8_FUSED=1 (T=1..4): q8_down borrows verified planar
     // exact Q8_0 HC Down alongside canonical w_down/w_up (peeled before launch_q8).

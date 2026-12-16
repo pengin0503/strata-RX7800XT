@@ -22,6 +22,8 @@
 #include <string>
 #include <vector>
 
+namespace strata::kernels { class PleTable; }
+
 namespace strata::ngram {
 
 inline constexpr uint32_t ROW_BYTES = 90;          ///< an IQ4_NL row; `open` takes the table's own size
@@ -116,6 +118,11 @@ public:
     uint64_t cache_size() const;
 
 private:
+    friend class strata::kernels::PleTable;
+    // Synchronous private path. A refusal leaves the output and counts
+    // untouched so the normal issue/collect contract can take over.
+    bool decode_resident(const uint32_t* rows, size_t n, float* out, size_t dim, uint32_t rb,
+                         float scale, void (*decode)(const uint8_t*, float, float*));
     struct Impl;
     Impl* impl_ = nullptr;
 };

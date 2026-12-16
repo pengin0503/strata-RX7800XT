@@ -241,6 +241,40 @@ static void metadata_guards() {
 
 static void h11p_pairs() {
     std::mt19937 rng(32271);
+    // Model Wave32 carries for every valid prefix-table width. Check
+    // each row/tile/pair prefix, including tails and empty experts,
+    // against a serial sum independent of the segmented shuffle.
+    for (int experts = 1; experts <= 256; ++experts) {
+        int wave_sums[32]{}, carry[32]{}, running[3]{};
+        int rows[256]{};
+        for (int e = 0; e < experts; ++e) {
+            rows[e] = e % 5 ? int(rng() % 65537) : 0;
+            wave_sums[e / 32] += rows[e];
+            wave_sums[8 + e / 32] += (rows[e] + 63) / 64;
+            wave_sums[16 + e / 32] += (rows[e] + 127) / 128;
+        }
+        for (int lane = 0; lane < 32; ++lane) {
+            carry[lane] = h11p_inclusive8(wave_sums[lane], lane, [&](int, int delta) {
+                if ((lane & 7) < delta) return -1357; // poison cross-group reads
+                return std::accumulate(wave_sums + std::max(lane & ~7, lane - 2*delta + 1),
+                                       wave_sums + lane - delta + 1, 0);
+            });
+        }
+        int local[3]{};
+        for (int e = 0; e < experts; ++e) {
+            const int values[]{rows[e], (rows[e] + 63) / 64, (rows[e] + 127) / 128};
+            for (int col = 0; col < 3; ++col) {
+                if (e % 32 == 0) local[col] = 0;
+                local[col] += values[col];
+                running[col] += values[col];
+                const int base = e < 32 ? 0 : carry[8*col + e/32 - 1];
+                assert(local[col] + base == running[col]);
+            }
+        }
+        for (int col = 0; col < 3; ++col)
+            assert(carry[8*col + (experts - 1)/32] == running[col]);
+    }
+
     for (int width : {1, 2, 15, 32, 127, 128, 256}) {
         std::vector<int> tile(width + 1), pair(width);
         for (int trial = 0; trial < 80; ++trial) {

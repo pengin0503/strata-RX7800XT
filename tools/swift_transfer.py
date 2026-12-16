@@ -5,14 +5,17 @@ Run with PYTHONPATH=terminal/tools. The 32K request must run first.
 import hashlib
 import json
 import math
+import os
 import struct
 import sys
-import tempfile
 from pathlib import Path
 
-from bench_swift_q4lite import committed
-from strata_tokenizer import Tokenizer
-from verify_kld_gate import compute_row_kl
+if __package__:
+    from .bench_swift_q4lite import committed_stream
+    from .verify_kld_gate import compute_row_kl
+else:
+    from bench_swift_q4lite import committed_stream
+    from verify_kld_gate import compute_row_kl
 
 CASES = Path(__file__).with_name('swift_transfer_cases.json')
 NEEDLE = 'TQ-81736、OX-49215、SZ-63084'
@@ -77,32 +80,47 @@ def read_arm(root, arm, tokenizer):
 
 
 def needle_rows(path, stats, ids, width):
-    # Keep only the first request, dropping position-zero server warmup graphs.
-    # Renumber for the standard reader, which checks accepted and offered counts.
-    with tempfile.TemporaryDirectory(dir='/dev/shm') as tmp:
-        normalized = Path(tmp) / 'needle'
+    # Capture offsets only. Re-reading the committed rows directly avoids
+    # allocating or writing a second full-vocabulary LOGS file in RAM.
+    pos = 32767
+    with path.open('rb') as src:
+        initial = os.fstat(src.fileno())
+        size = initial.st_size
         n = seq = 0
-        with path.open('rb') as src, normalized.open('wb') as out:
-            while header := src.read(HEADER.size):
-                magic, t, v, index, p = HEADER.unpack(header)
-                if magic != 0x53474F4C or index != seq or v != VOCAB or not 1 <= t <= 5:
-                    raise ValueError('Invalid LOGS header')
-                seq += 1
-                if n and p < 32767:
-                    break
-                raw = src.read(t * v * 4)
-                if len(raw) != t * v * 4:
-                    raise ValueError('Truncated LOGS')
-                if not n and p == 0:
+        start = first_seq = stop = 0
+        while (offset := src.tell()) < size:
+            header = src.read(HEADER.size)
+            if len(header) != HEADER.size:
+                raise ValueError('Truncated LOGS header')
+            magic, t, v, index, p = HEADER.unpack(header)
+            if magic != 0x53474F4C or index != seq or v != VOCAB or not 1 <= t <= 5:
+                raise ValueError('Invalid LOGS header')
+            if n and p < pos:
+                break  # next request
+            end = offset + HEADER.size + t * v * 4
+            if end > size:
+                raise ValueError('Truncated LOGS window')
+            src.seek(end)
+            seq += 1
+            if not n:
+                if p == 0:  # position-zero server warm-up
                     continue
-                out.write(HEADER.pack(magic, t, v, n, p))
-                out.write(raw)
-                n += 1
+                if p != pos:
+                    raise ValueError('Missing first Needle window')
+                start, first_seq = offset, index
+            n += 1
+            stop = end
         totals = dict(accepted=stats['accepted'], offered=stats['offered'], rounds=n, width=width)
-        for row, token in zip(committed(normalized, 32767, len(ids), VOCAB, totals), ids, strict=True):
+        rows = committed_stream(src, pos, len(ids), VOCAB, totals, start=start, stop=stop,
+                                first_seq=first_seq)
+        for row, token in zip(rows, ids, strict=True):
             if not all(map(math.isfinite, row)) or row.index(max(row)) != token:
                 raise ValueError('Invalid greedy needle row')
             yield row
+        after = os.fstat(src.fileno())
+        if (initial.st_size, initial.st_mtime_ns, initial.st_ctime_ns) != (
+                after.st_size, after.st_mtime_ns, after.st_ctime_ns):
+            raise ValueError('LOGS changed during Needle validation')
 
 
 def compare(root, target, tokenizer):
@@ -121,6 +139,8 @@ def compare(root, target, tokenizer):
 
 
 if __name__ == '__main__':
+    from strata_tokenizer import Tokenizer
+
     tok = Tokenizer.from_gguf(Path.home() / 'models/heretic-iq3xxs/heretic-iq3xxs-trunk40.gguf')
     lines = ['GEN 64 temperature=0 ' + ','.join(map(str, ids)) for ids in requests(tok)] + ['QUIT']
     if len(sys.argv) == 1:

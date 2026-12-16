@@ -161,6 +161,30 @@ void test_packer_validation_and_edge_cases() {
         "Out-of-range expert ID must return kExpertIdOutOfRange");
 }
 
+void test_fp32_rounding_before_router_add() {
+  // SiLU(128) rounds to 128; after multiplication by 1/128 both
+  // activations are exactly 1. With the second router product rounded
+  // before the add, the two contributions cancel to +0. Contracting
+  // that product into the add instead gives -2^-12.
+  const float x[] = {1.0f};
+  const std::uint32_t ids[] = {1U, 0U};
+  const float weights[] = {1.0f, 1.0f - 0x1p-13f};
+  const float w_gate[] = {128.0f, 128.0f};
+  const float w_up[] = {0x1p-7f, 0x1p-7f};
+  const float w_down[] = {16386.0f, -16384.0f};
+  MoeTokenGroupPackPlan plan{};
+  check(MoeTokenGroupPacker::build_plan(ids, weights, 1, 2, 2, plan) == MoePackStatus::kOk,
+        "Contraction fixture routing must succeed");
+  check(std::fma(weights[1], w_down[0], w_down[1]) == -0x1p-12f,
+        "Contraction fixture must distinguish fused from rounded multiplication");
+  float ref = 1.0f, packed = 1.0f;
+  run_naive_per_token_moe_fp32(x, ids, weights, w_gate, w_up, w_down, 1, 2, 1, 1, &ref);
+  run_packed_weight_stationary_moe_fp32(plan, x, w_gate, w_up, w_down, 1, 1, &packed);
+  check(std::bit_cast<std::uint32_t>(ref) == 0U &&
+        std::bit_cast<std::uint32_t>(packed) == 0U,
+        "Both paths must round the product before router addition (positive zero)");
+}
+
 void test_bit_exact_fp32_parity_matrix() {
   constexpr std::uint32_t kDModel = 64U;
   constexpr std::uint32_t kDFf = 32U;
@@ -334,6 +358,7 @@ void run_40_layer_accounting_benchmark() {
 int main() {
   test_invariants_and_optin_env();
   test_packer_validation_and_edge_cases();
+  test_fp32_rounding_before_router_add();
   test_bit_exact_fp32_parity_matrix();
   run_40_layer_accounting_benchmark();
 

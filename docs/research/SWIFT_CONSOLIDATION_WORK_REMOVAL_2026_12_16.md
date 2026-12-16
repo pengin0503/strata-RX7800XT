@@ -208,6 +208,17 @@ historical findings, with CPU elapsed about 25–31→9 seconds in this
 cloud environment. R19's figures remain hypotheses where the paths
 aren't integrated. Unauthenticated ratios do not prune a candidate.
 
+## Hosted compiler portability
+
+Adding the research suites to the normal HOST build exposed a real
+FP32 parity difference under the hosted compiler's contraction policy.
+The R21 QSA and R22 MoE host models now explicitly round intermediate
+products before addition, matching their separate-operation FP32
+contract. This is confined to the two offline prototypes. Independent
+cancellation and reference cases distinguish fused from separately
+rounded results; no tolerances, test assertions, or project-wide
+precision flags were relaxed.
+
 ## First physical contrasts
 
 Use the established [Swift A/B guide](../SWIFT_Q4LITE_AB.md). Pin the

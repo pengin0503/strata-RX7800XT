@@ -378,8 +378,7 @@ public:
                 const uint32_t i1 = cfg_.rope_neox_half_split ? (p + half_d) : (2u * p + 1u);
                 const float x0 = src[i0];
                 const float x1 = src[i1];
-                dst[i0] = x0 * c - x1 * s;
-                dst[i1] = x0 * s + x1 * c;
+                rotate_rope_fp32(x0, x1, c, s, dst[i0], dst[i1]);
             }
         }
         for (uint32_t h = 0u; h < cfg_.num_kv_heads; ++h) {
@@ -391,8 +390,7 @@ public:
                 const uint32_t i1 = cfg_.rope_neox_half_split ? (p + half_d) : (2u * p + 1u);
                 const float x0 = src[i0];
                 const float x1 = src[i1];
-                dst[i0] = x0 * c - x1 * s;
-                dst[i1] = x0 * s + x1 * c;
+                rotate_rope_fp32(x0, x1, c, s, dst[i0], dst[i1]);
             }
             if (io.k_fp32_out != nullptr) {
                 float* k_fdst = io.k_fp32_out + static_cast<size_t>(h) * d;
@@ -459,6 +457,19 @@ private:
         }
     }
 
+    // Match the two FP32 roundings of the unfused reference, regardless of
+    // whether the compiler would use FMA in one loop context but not another.
+    [[nodiscard]] static float rounded_product(float a, float b) noexcept {
+        const volatile float product = a * b;
+        return product;
+    }
+
+    static void rotate_rope_fp32(float x0, float x1, float c, float s,
+                                float& out0, float& out1) noexcept {
+        out0 = rounded_product(x0, c) - rounded_product(x1, s);
+        out1 = rounded_product(x0, s) + rounded_product(x1, c);
+    }
+
     [[nodiscard]] static float wave32_sum_squares(const float* data,
                                                   uint32_t head_dim,
                                                   QsaFuseLdsBlock& lds) noexcept {
@@ -466,7 +477,7 @@ private:
             float acc = 0.0f;
             for (uint32_t i = lane; i < head_dim; i += kWave32Size) {
                 const float v = data[i];
-                acc += v * v;
+                acc += rounded_product(v, v);
             }
             lds.wave_reduce[lane] = acc;
         }
@@ -505,7 +516,7 @@ private:
     [[nodiscard]] static float compute_inv_rms(float sum_sq,
                                                uint32_t head_dim,
                                                float rms_eps) noexcept {
-        const float mean_sq = sum_sq / static_cast<float>(head_dim);
+        const volatile float mean_sq = sum_sq / static_cast<float>(head_dim);
         return 1.0f / std::sqrt(mean_sq + rms_eps);
     }
 
@@ -524,8 +535,7 @@ private:
             const float x1 = src[i1] * inv_rms * norm_w[i1];
             const float c = lds.rope_cos[p];
             const float s = lds.rope_sin[p];
-            dst[i0] = x0 * c - x1 * s;
-            dst[i1] = x0 * s + x1 * c;
+            rotate_rope_fp32(x0, x1, c, s, dst[i0], dst[i1]);
         }
     }
 

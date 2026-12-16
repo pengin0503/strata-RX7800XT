@@ -371,6 +371,16 @@ STRATA_R22_HD inline float r22_silu_fp32(float x) noexcept {
   return x / (1.0f + std::exp(-x));
 }
 
+// This host oracle models a separately rounded FP32 multiply and add.
+// Loop interchange can otherwise let compilers contract the packed
+// projection but not the reference, even with identical accumulation
+// order. Keep a local observable rounding boundary, independent of
+// the build's -ffp-contract setting (and without changing other kernels).
+inline float r22_accumulate_fp32(float sum, float weight, float value) noexcept {
+  const volatile float product = weight * value;
+  return sum + product;
+}
+
 /// Reference naive per-token SwiGLU MoE execution (FP32).
 /// Streams each selected expert's gate/up/down weights independently per token (T * K loads).
 inline void run_naive_per_token_moe_fp32(const float* hidden_in,             // [T, d_model]
@@ -412,8 +422,8 @@ inline void run_naive_per_token_moe_fp32(const float* hidden_in,             // 
         const float* wg_row = wg + static_cast<std::size_t>(j) * d_model;
         const float* wu_row = wu + static_cast<std::size_t>(j) * d_model;
         for (std::uint32_t i = 0U; i < d_model; ++i) {
-          g_acc += wg_row[i] * x[i];
-          u_acc += wu_row[i] * x[i];
+          g_acc = r22_accumulate_fp32(g_acc, wg_row[i], x[i]);
+          u_acc = r22_accumulate_fp32(u_acc, wu_row[i], x[i]);
         }
         act[j] = r22_silu_fp32(g_acc) * u_acc;
       }
@@ -422,9 +432,9 @@ inline void run_naive_per_token_moe_fp32(const float* hidden_in,             // 
         float d_acc = 0.0f;
         const float* wd_row = wd + static_cast<std::size_t>(d) * d_ff;
         for (std::uint32_t j = 0U; j < d_ff; ++j) {
-          d_acc += wd_row[j] * act[j];
+          d_acc = r22_accumulate_fp32(d_acc, wd_row[j], act[j]);
         }
-        out_t[d] += rw * d_acc;
+        out_t[d] = r22_accumulate_fp32(out_t[d], rw, d_acc);
       }
     }
   }
@@ -503,8 +513,8 @@ inline void run_packed_weight_stationary_moe_fp32(
         for (std::uint32_t ti = 0U; ti < m; ++ti) {
           const std::uint32_t t = grp.token_ids[ti];
           const float x_val = hidden_in[static_cast<std::size_t>(t) * d_model + i];
-          g_acc[ti] += w_g * x_val;
-          u_acc[ti] += w_u * x_val;
+          g_acc[ti] = r22_accumulate_fp32(g_acc[ti], w_g, x_val);
+          u_acc[ti] = r22_accumulate_fp32(u_acc[ti], w_u, x_val);
         }
       }
       for (std::uint32_t ti = 0U; ti < m; ++ti) {
@@ -522,7 +532,7 @@ inline void run_packed_weight_stationary_moe_fp32(
       for (std::uint32_t j = 0U; j < d_ff; ++j) {
         const float w_d = wd_row[j];  // Loaded once from GDDR6/MALL into VGPR/LDS
         for (std::uint32_t ti = 0U; ti < m; ++ti) {
-          d_acc[ti] += w_d * group_act[static_cast<std::size_t>(ti) * d_ff + j];
+          d_acc[ti] = r22_accumulate_fp32(d_acc[ti], w_d, group_act[static_cast<std::size_t>(ti) * d_ff + j]);
         }
       }
       for (std::uint32_t ti = 0U; ti < m; ++ti) {
@@ -549,7 +559,7 @@ inline void run_packed_weight_stationary_moe_fp32(
       const float* s_ptr =
           slot_buf.data() + (static_cast<std::size_t>(t) * K + k) * d_model;
       for (std::uint32_t d = 0U; d < d_model; ++d) {
-        out_t[d] += rw * s_ptr[d];
+        out_t[d] = r22_accumulate_fp32(out_t[d], rw, s_ptr[d]);
       }
     }
   }

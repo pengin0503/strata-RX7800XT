@@ -1,10 +1,12 @@
 #include "strata/kernels/r21_qsa_qknorm_rope_quant_fuse.hpp"
 
+#include <array>
 #include <bit>
 #include <cmath>
 #include <cstdint>
 #include <iostream>
 #include <random>
+#include <span>
 #include <vector>
 
 using namespace strata::kernels::r21;
@@ -101,6 +103,44 @@ bool test_accounting_10_qsa_layers() {
     return true;
 }
 
+// Independent unfused-FP32 oracle: each product is rounded before its
+// following addition/subtraction, even under -ffp-contract=fast.
+bool check_strict_rope(std::span<const float> src, std::span<const float> weight,
+                       std::span<const float> got, uint32_t heads,
+                       const QsaQkNormRopeQuantConfig& cfg, uint64_t pos) {
+    const uint32_t d = cfg.head_dim;
+    for (uint32_t h = 0; h < heads; ++h) {
+        const float* in = src.data() + size_t(h) * d;
+        const float* out = got.data() + size_t(h) * d;
+        std::array<float, 32> sum{};
+        for (uint32_t i = 0; i < d; ++i) {
+            const volatile float square = in[i] * in[i];
+            sum[i % 32] += square;
+        }
+        for (uint32_t width = 16; width != 0; width /= 2) {
+            for (uint32_t i = 0; i < width; ++i) sum[i] += sum[i + width];
+        }
+        const volatile float mean = sum[0] / float(d);
+        const float inv_rms = 1.0f / std::sqrt(mean + cfg.rms_eps);
+        for (uint32_t p = 0; p < d / 2; ++p) {
+            const uint32_t a = cfg.rope_neox_half_split ? p : 2 * p;
+            const uint32_t b = cfg.rope_neox_half_split ? p + d / 2 : 2 * p + 1;
+            const float x = (in[a] * inv_rms) * weight[a];
+            const float y = (in[b] * inv_rms) * weight[b];
+            const double angle = double(pos) * (1.0 / std::pow(cfg.rope_theta, 2.0 * p / d));
+            const float c = float(std::cos(angle)), s = float(std::sin(angle));
+            const volatile float xc = x * c, xs = x * s, yc = y * c, ys = y * s;
+            if (std::bit_cast<uint32_t>(out[a]) != std::bit_cast<uint32_t>(xc - ys) ||
+                std::bit_cast<uint32_t>(out[b]) != std::bit_cast<uint32_t>(xs + yc)) {
+                std::cerr << "[FAIL] strict unfused-FP32 oracle at dim=" << d << " pos=" << pos
+                          << " head=" << h << " pair=" << p << "\n";
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 bool test_parity_case(uint32_t head_dim,
                       uint32_t num_q_heads,
                       uint32_t num_kv_heads,
@@ -171,6 +211,9 @@ bool test_parity_case(uint32_t head_dim,
         return fail("Enabled config did not route to FusedSinglePass");
     }
     fuser.run_unfused_3pass_reference(position, io_ref);
+
+    if (!check_strict_rope(q_in, q_w, q_fused, num_q_heads, cfg, position) ||
+        !check_strict_rope(k_in, k_w, k_fp32_fused, num_kv_heads, cfg, position)) return false;
 
     // 1. Bit-exact FP32 Q parity
     for (size_t i = 0u; i < q_len; ++i) {

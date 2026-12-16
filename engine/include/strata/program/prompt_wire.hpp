@@ -2,6 +2,9 @@
 
 #include <algorithm>
 #include <charconv>
+#include <cerrno>
+#include <cstdlib>
+#include <limits>
 #include <cstdint>
 #include <cstring>
 #include <cstdio>
@@ -42,6 +45,90 @@ inline bool read_prompt_key(char*& p, std::string& tok, size_t& eq) {
     tok.assign(p, n);
     p += n;
     return true;
+}
+
+// Header fields precede a potentially multi-MiB prompt. Do not scan to the
+// end of the line for each field. Leave the cursor intact on malformed input.
+template<class Int>
+inline bool read_command_int(char*& p, Int& result) {
+    if (!p) return false;
+    errno = 0;
+    char* end = nullptr;
+    const auto value = std::strtoll(p, &end, 10);
+    if (end == p || errno == ERANGE || value < (std::numeric_limits<Int>::min)() ||
+        value > (std::numeric_limits<Int>::max)() || (*end && *end != ' ' && *end != '\t')) return false;
+    while (*end == ' ' || *end == '\t') ++end;
+    p = end;
+    result = static_cast<Int>(value);
+    return true;
+}
+
+inline int command_slot(std::string_view field, size_t count) {
+    const auto start = field.find_first_not_of(" \t");
+    if (start == std::string_view::npos) return -1;
+    field.remove_prefix(start);
+    int slot = -1;
+    const char* end = field.data() + field.size();
+    auto r = std::from_chars(field.data(), end, slot);
+    if (r.ec != std::errc{} || slot < 0 || static_cast<size_t>(slot) >= count) return -1;
+    while (r.ptr < end && (*r.ptr == ' ' || *r.ptr == '\t')) ++r.ptr;
+    return r.ptr == end ? slot : -1;
+}
+
+// VRAM [reserve_mib] [device]. Device -1 is reserved for an omitted
+// selector; neither a narrowed integer nor a byte shift may wrap to it.
+inline bool vram_fields(std::string_view line, long long& reserve, int& device) {
+    if (line.substr(0, 4) != "VRAM") return false;
+    line.remove_prefix(4);
+    if (!line.empty() && line.front() != ' ' && line.front() != '\t') return false;
+    auto skip = [&] { while (!line.empty() && (line.front() == ' ' || line.front() == '\t')) line.remove_prefix(1); };
+    auto take = [&](auto& value) {
+        if (line.front() < '0' || line.front() > '9') return false;
+        auto r = std::from_chars(line.data(), line.data() + line.size(), value);
+        if (r.ec != std::errc{}) return false;
+        line.remove_prefix(static_cast<size_t>(r.ptr - line.data()));
+        skip();
+        return true;
+    };
+    auto mib = reserve;
+    int dev = -1;
+    skip();
+    if ((!line.empty() && !take(mib)) || (!line.empty() && !take(dev)) || !line.empty() ||
+        mib < 0 || mib > (INT64_MAX >> 20)) return false;
+    reserve = mib;
+    device = dev;
+    return true;
+}
+
+// Native GENI SVE1. fread(sizeof(int32_t), 5) returns zero for a
+// 1..3 byte trailing header as well as for a clean EOF.
+enum class ImageHeader { ok, end, bad };
+inline ImageHeader read_image_header(std::FILE* f, int32_t (&hdr)[5], int64_t width, int64_t rows_left) {
+    const size_t got = std::fread(hdr, 1, sizeof(hdr), f);
+    if (std::ferror(f)) return ImageHeader::bad;
+    if (got == 0 && std::feof(f)) return ImageHeader::end;
+    if (got != sizeof(hdr) || hdr[0] != 0x31455653 || hdr[1] < 1 || hdr[1] > rows_left ||
+        hdr[2] < 1 || hdr[3] < 1 || int64_t(hdr[2]) * hdr[3] != hdr[1] ||
+        hdr[4] <= 0 || hdr[4] != width) return ImageHeader::bad;
+    return ImageHeader::ok;
+}
+
+// Invalid image keys fall back to hashing the embeddings, never to a
+// saturated or partially parsed key shared by unrelated pictures.
+inline bool parse_image_keys(std::string_view csv, std::vector<uint64_t>& out) {
+    out.clear();
+    while (!csv.empty()) {
+        uint64_t key = 0;
+        const auto r = std::from_chars(csv.data(), csv.data() + csv.size(), key, 16);
+        if (r.ec != std::errc{}) break;
+        out.push_back(key);
+        csv.remove_prefix(static_cast<size_t>(r.ptr - csv.data()));
+        if (csv.empty()) return true;
+        if (csv.front() != ',') break;
+        csv.remove_prefix(1);
+    }
+    out.clear();
+    return false;
 }
 
 // Parse the entire hold=N:ID field before replacing any prior budget.

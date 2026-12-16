@@ -57,13 +57,13 @@
                             }
                             if (cpu_maybe) {
                                 if (m.cpu_x_stream != nullptr && m.cpu_x_ready != nullptr && m.cpu_x_done != nullptr) {
-                                    cudaEventRecord(m.cpu_x_ready, m.cs);
-                                    cudaStreamWaitEvent(m.cpu_x_stream, m.cpu_x_ready, 0);
-                                    cudaMemcpyAsync(m.cpu_x, m.mixed, want * sizeof(float), cudaMemcpyDeviceToHost, m.cpu_x_stream);
-                                    cudaEventRecord(m.cpu_x_done, m.cpu_x_stream);
+                                    if (!pf_copy_ok(cudaEventRecord(m.cpu_x_ready, m.cs), err, "CPU input ready")) return false;
+                                    if (!pf_copy_ok(cudaStreamWaitEvent(m.cpu_x_stream, m.cpu_x_ready, 0), err, "CPU input wait")) return false;
+                                    if (!pf_copy_ok(cudaMemcpyAsync(m.cpu_x, m.mixed, want * sizeof(float), cudaMemcpyDeviceToHost, m.cpu_x_stream), err, "CPU input side copy")) return false;
+                                    if (!pf_copy_ok(cudaEventRecord(m.cpu_x_done, m.cpu_x_stream), err, "CPU input fence")) return false;
                                     cpu_x_async = true;
                                 } else {
-                                    cudaMemcpyAsync(m.cpu_x, m.mixed, want * sizeof(float), cudaMemcpyDeviceToHost, m.cs);
+                                    if (!pf_copy_ok(cudaMemcpyAsync(m.cpu_x, m.mixed, want * sizeof(float), cudaMemcpyDeviceToHost, m.cs), err, "CPU input copy")) return false;
                                 }
                             }
                         }
@@ -418,8 +418,8 @@
                                             if (!need[(size_t) tok]) { need[(size_t) tok] = 1; need_toks.push_back(tok); }
                                         }
                                 if (cpu_x_async) {
-                                    if (m.device >= 0) cudaSetDevice(m.device);
-                                    cudaEventSynchronize(m.cpu_x_done);
+                                    if (m.device >= 0 && cudaSetDevice(m.device) != cudaSuccess) return false;
+                                    if (cudaEventSynchronize(m.cpu_x_done) != cudaSuccess) return false;
                                 }
                                 const int n_need = (int) need_toks.size();
                                 if (n_need >= 64 && cpu_pool_->workers() > 1) {

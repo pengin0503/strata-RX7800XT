@@ -90,6 +90,13 @@ class EngineCommand(unittest.TestCase):
         with self.assertRaises(EngineDied):
             e.vram(100)
 
+    def test_failed_residency_fence_ends_the_engine(self):
+        e = self.engine(["ERR fatal GPU error: VRAM: residency update failed\n"])
+        with self.assertRaisesRegex(EngineDied, "residency update failed"):
+            e.vram(100)
+        self.assertTrue(e.ended)
+        self.assertFalse(e.alive())
+
     def test_config_key(self):
         cfg = {"args": ["--max-context", "8192"]}
         self.assertEqual(engine_args(cfg), ["--max-context", "8192"])           # off unless asked

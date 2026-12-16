@@ -477,6 +477,20 @@ void unit_tests() {
         check(k == 4 && d.last_source() == 3 && d.last_match() == 6 && out[0] == 103 && out[3] == 106,
               "shadow SAM recovers evicted long-context needle span");
         check(d.should_bypass_mtp(k, false), "high-confidence SAM match enables MTP bypass");
+        // Copies may reuse the synced automaton on read, but moving a copy
+        // forward or resetting it must leave the other proposal untouched.
+        SuffixDrafter snapshot = d;
+        snapshot.append(999);
+        snapshot.propose(4, out);
+        check(d.propose(4, out) == 4 && d.last_source() == 3 && out[0] == 103 && out[3] == 106,
+              "advancing a shadow SAM copy preserves the original needle");
+        d.reset();
+        d.append(seq.data(), seq.size());
+        d.propose(4, out);
+        snapshot = d;
+        snapshot.reset();
+        check(d.propose(4, out) == 4 && d.last_source() == 3 && out[0] == 103 && out[3] == 106,
+              "resetting a shadow SAM copy preserves the original needle");
         unsetenv("STRATA_SWIFT_SAM_HYBRID");
         check(!d.should_bypass_mtp(k, false), "unsetting STRATA_SWIFT_SAM_HYBRID disables bypass dynamically");
     }

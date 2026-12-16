@@ -5,19 +5,19 @@
                         const bool fp8_nat = !fp4_nat && fused_nat && !had_gu && !had_d &&
                                              fp8_mxf_tc::wanted(mmq_gt, mmq_dt);
                         if (fp4_nat) {
-                            if (static bool said_fp4 = false; !said_fp4) {
-                                said_fp4 = true;
+                            if (static std::atomic<bool> said_fp4{false};
+                                !said_fp4.load(std::memory_order_relaxed) && !said_fp4.exchange(true, std::memory_order_relaxed)) {
                                 std::fprintf(stderr, "strata: prompt NVFP4 experts on the Blackwell mxf4nvf4 tensor-core "
                                                      "kernels (STRATA_PREFILL_NVFP4=w4a4)\n");
                             }
                         } else if (fp8_nat) {
-                            if (static bool said_fp8 = false; !said_fp8) {
-                                said_fp8 = true;
+                            if (static std::atomic<bool> said_fp8{false};
+                                !said_fp8.load(std::memory_order_relaxed) && !said_fp8.exchange(true, std::memory_order_relaxed)) {
                                 std::fprintf(stderr, "strata: prompt experts on the Blackwell mxf8f6f4 tensor-core "
                                                      "kernels (STRATA_PF_MXFP8_MOE=0 disables)\n");
                             }
-                        } else if (static bool said = false; !said) {
-                            said = true;
+                        } else if (static std::atomic<bool> said{false};
+                                !said.load(std::memory_order_relaxed) && !said.exchange(true, std::memory_order_relaxed)) {
                             std::fprintf(stderr, "strata: prompt experts on the fused int8 kernels (STRATA_PF_FUSED=1, "
                                                  "#136)\n");
                         }
@@ -52,6 +52,15 @@
                         if (fused_nat && !fp4_nat && !fp8_nat && (p1a_now || h11p_wanted_now)) {
                             fused::p1a_input(had_gu ? nullptr : m.mixed_h, m.H_bytes);
                         }
+                        // These are thread-local input views, not layer-owned
+                        // buffers. Never leak them into the next run on error.
+                        struct ResetFusedViews {
+                            bool rotate, input;
+                            ~ResetFusedViews() {
+                                if (rotate) fused::set_down_rotation(false, nullptr);
+                                if (input) fused::p1a_input(nullptr, 0);
+                            }
+                        } reset_views{fused_nat && had_d, fused_nat && !fp4_nat && !fp8_nat && (p1a_now || h11p_wanted_now)};
                         bool p1a_layer = false;
                         fused::group(m.ids, T * K, (int) K, (int) m.g->n_expert, m.GU, m.slot_dev, m.src_dev, m.cs);
                         // launches over the experts in id order, each at most kMaxBatch experts (STRATA_PF_BATCH: below)
@@ -92,8 +101,7 @@
                             if (k > k0) {
                                 // one copy stream, in order: the batch's last blob covers the others
                                 pt.mark(kPfWaitCopy, cs);
-                                wait_issued(k - 1);
-                                wait_copied(k - 1, (k - 1) % (size_t) m.ring);
+                                if (!wait_issued(k - 1) || !wait_copied(k - 1, (k - 1) % (size_t) m.ring)) return false;
                             }
                             pt.mark(kPfGemmGU, cs);
                             if (fp4_nat) {
@@ -117,11 +125,11 @@
                             }
                             if (pf_batch_rel && k > k0) {
                                 const int rel = (int) ((k - 1) % (size_t) m.ring);
-                                cudaEventRecord(m.used[rel], m.cs);
+                                if (!pf_copy_ok(cudaEventRecord(m.used[rel], m.cs), err, "expert slot release")) return false;
                                 for (size_t kk = k0; kk < k; ++kk) m.used_of[kk % (size_t) m.ring] = rel;
                             } else {
                                 for (size_t kk = k0; kk < k; ++kk) {
-                                    cudaEventRecord(m.used[kk % (size_t) m.ring], m.cs);
+                                    if (!pf_copy_ok(cudaEventRecord(m.used[kk % (size_t) m.ring], m.cs), err, "expert slot release")) return false;
                                     m.used_of[kk % (size_t) m.ring] = (int) (kk % (size_t) m.ring);
                                 }
                             }
@@ -130,8 +138,4 @@
                                 give_back(consumed);
                             }
                         }
-                        if (fused_nat && had_d) fused::set_down_rotation(false, nullptr);
-                        if (fused_nat && !fp4_nat && !fp8_nat && (p1a_now || h11p_wanted_now)) {
-                            fused::p1a_input(nullptr, 0);
-                            if (p1a_now) p1a_report(lay.fmt, (size_t) l, p1a_layer);
-                        }
+                        if (p1a_now) p1a_report(lay.fmt, (size_t) l, p1a_layer);

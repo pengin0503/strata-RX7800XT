@@ -1,4 +1,5 @@
 #include "strata/tp/mpi_runtime.hpp"
+#include <algorithm>
 #include <array>
 #include <cstdio>
 #include <stdexcept>
@@ -35,6 +36,14 @@ int main(int argc, char** argv) try {
         for (int r = 0; r < runtime.size(); ++r)
             for (int j = 0; j <= r; ++j) if (gathered[at++] != std::byte(r)) throw std::runtime_error("in-place gather changed payload");
     }
+    // Reusing the displacement buffer must not reuse the former layout.
+    std::reverse(sizes.begin(), sizes.end());
+    local.assign(sizes[runtime.rank()], std::byte(33 + runtime.rank()));
+    runtime.gather(local, gathered, sizes);
+    at = 0;
+    for (int r = 0; r < runtime.size(); ++r)
+        for (int j = 0; j < sizes[r]; ++j)
+            if (gathered[at++] != std::byte(33 + r)) throw std::runtime_error("gather reused stale displacements");
     // Idle exceeds the active-operation timeout; waiting ranks must remain usable.
     if (runtime.rank() == 0) std::this_thread::sleep_for(std::chrono::milliseconds(2250));
     if (runtime.command(runtime.rank() == 0 ? "GEN 17 1,2,3" : "") != "GEN 17 1,2,3")
@@ -47,5 +56,10 @@ int main(int argc, char** argv) try {
     if (runtime.command(runtime.rank() == 0 ? "QUIT" : "") != "QUIT") throw std::runtime_error("QUIT lost");
     std::printf("MPI runtime rank=%d world=%d correct=1\n", runtime.rank(), runtime.size());
     runtime.finish();
+    runtime.finish();
+    bool inactive = false;
+    try { (void)runtime.minimum(1); }
+    catch (const std::logic_error&) { inactive = true; }
+    if (!inactive) throw std::runtime_error("finalized runtime accepted another collective");
     return 0;
 } catch (const std::exception& e) { std::fprintf(stderr, "%s\n", e.what()); return 1; }

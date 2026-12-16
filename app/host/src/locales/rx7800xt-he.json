@@ -109,6 +109,7 @@
   "optinToggleLabel": "החלף מצב {0}",
   "abSectionTitle": "מבחן A/B מצומד והחלת מנצחים",
   "abSectionSub": "השווה כל דגל אופציונלי לבסיס עם שערי התאמת סיביות מדויקת ו-0-SSD.",
+  "abModelPath": "נתיב מוחלט למודל MIX1 (‎.mix בלבד, לא Swift GGUF)",
   "abRunBtn": "הרץ A/B מצומד",
   "abDryRunBtn": "בדיקת הרצה יבשה",
   "abRunStarted": "מבחן A/B מצומד הופעל.",

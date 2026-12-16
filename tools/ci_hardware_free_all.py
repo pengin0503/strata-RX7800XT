@@ -58,7 +58,7 @@ MAX_SUBPROCESS_OUTPUT_BYTES: int = 4 * 1024 * 1024
 _RE_UNITTEST_SEP = re.compile(r"(?m)^={40,}\s*$")
 _RE_UNITTEST_FOOTER = re.compile(
     r"(?m)^Ran ([0-9]+) tests? in [^\n]+\n[ \t\r\n]*"
-    r"(?:OK|FAILED)(?: \(([^\n)]*)\))?[ \t\r]*$"
+    r"(OK|FAILED)(?: \(([^\n)]*)\))?[ \t\r]*$"
 )
 _RE_UNITTEST_STAT = re.compile(r"(failures|errors|skipped)=(\d+)")
 _RE_PATCH_PREFIX = re.compile(r"^(?:a/|b/|\./)+")
@@ -86,9 +86,11 @@ def _as_mapping(value: Any) -> Mapping[str, Any]:
 
 def _safe_float(value: Any, default: float = 0.0) -> tuple[float, bool]:
     """Convert value to a finite float; returns (val, is_valid_finite)."""
+    if type(value) not in (int, float):
+        return default, False
     try:
         num = float(value)
-    except (TypeError, ValueError):
+    except OverflowError:
         return default, False
     return (num, True) if math.isfinite(num) else (default, False)
 
@@ -317,13 +319,37 @@ def _finalize_gate(
     )
 
 
+def _finite(value: str) -> float:
+    n = float(value)
+    if not math.isfinite(n):
+        raise ValueError("non-finite JSON number")
+    return n
+
+
+def _unique_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError("duplicate JSON field")
+    return obj
+
+
+def _count(obj: Mapping[str, Any], key: str, errors: list[str]) -> int:
+    """Do not turn fractional, absent or boolean evidence into passing counters."""
+    value = obj.get(key)
+    if type(value) is not int or value < 0:
+        errors.append(f"Missing or invalid nonnegative integer: {key}")
+        return 0
+    return value
+
+
 def _parse_json_stdout(stdout: str) -> tuple[dict[str, Any] | None, str | None]:
     text = stdout.strip()
     if not text:
         return None, "Empty stdout (expected JSON payload)"
     try:
-        data = json.loads(text)
-    except json.JSONDecodeError as exc:
+        data = json.loads(text, parse_constant=_finite, parse_float=_finite,
+                          object_pairs_hook=_unique_fields)
+    except (ValueError, RecursionError) as exc:
         return None, f"Invalid JSON output: {exc}"
     if not isinstance(data, dict):
         return None, f"Expected JSON object, got {type(data).__name__}"
@@ -394,7 +420,7 @@ def _extract_unittest_failures(stderr: str, stdout: str, max_items: int = 20) ->
 
 def _parse_unittest_counts(stderr: str) -> dict[str, int]:
     counts: dict[str, int] = {"tests_ran": 0, "failures": 0, "errors": 0, "skipped": 0}
-    for ran, stats in _RE_UNITTEST_FOOTER.findall(stderr):
+    for ran, _, stats in _RE_UNITTEST_FOOTER.findall(stderr):
         counts = {"tests_ran": int(ran), "failures": 0, "errors": 0, "skipped": 0}
         # "expected failures" is a separate unittest field, not "failures".
         for field in stats.split(","):
@@ -420,19 +446,25 @@ def run_hip_prototypes_gate(
     if fail is not None or payload is None:
         return fail  # type: ignore[return-value]
 
-    files_checked = int(payload.get("files_checked", 0))
-    passed_files = int(payload.get("passed_files", 0))
-    failed_files = int(payload.get("failed_files", 0))
-    p0, p1, p2 = int(payload.get("p0_findings", 0)), int(payload.get("p1_findings", 0)), int(payload.get("p2_findings", 0))
-    status_str = str(payload.get("status", "FAIL"))
-    raw_tc = payload.get("tier_counts")
-    tier_counts = (
-        {k: int(raw_tc.get(k, 0)) for k in ("S", "A", "B", "UNSPECIFIED")}
-        if isinstance(raw_tc, Mapping)
-        else {}
-    )
-
     errors: list[str] = []
+    files_checked, passed_files, failed_files = (
+        _count(payload, k, errors) for k in ("files_checked", "passed_files", "failed_files")
+    )
+    p0, p1, p2 = (_count(payload, k, errors) for k in ("p0_findings", "p1_findings", "p2_findings"))
+    status_str = payload.get("status")
+    tier_counts = {}
+    if "tier_counts" in payload:
+        tiers = _as_mapping(payload["tier_counts"])
+        tier_counts = {k: _count(tiers, k, errors) for k in ("S", "A", "B", "UNSPECIFIED")}
+        if sum(tier_counts.values()) != files_checked:
+            errors.append("Prototype tier counts do not cover the files checked")
+    if not files_checked or passed_files + failed_files != files_checked:
+        errors.append("Missing or inconsistent prototype file counts")
+    if payload.get("check_syntax") is not True:
+        errors.append("Prototype syntax check was not enabled")
+    for key in ("include_hpp", "forbid_new_tier_b", *(["enforce_tiers"] if strict else [])):
+        if key in payload and payload[key] is not True:
+            errors.append(f"Prototype check disabled: {key}")
     if rc != 0:
         errors.append(f"verify_hip_prototypes.py exited with code {rc}")
     if status_str != "PASS":
@@ -443,8 +475,13 @@ def run_hip_prototypes_gate(
         errors.append(f"{p0} P0 gfx1101 hazard(s) detected")
     if strict and p1 > 0:
         errors.append(f"Strict mode violation: {p1} P1 finding(s) detected")
-    for dv in payload.get("directory_violations", []):
-        if isinstance(dv, Mapping):
+    violations = payload.get("directory_violations")
+    if not isinstance(violations, list):
+        errors.append("Missing prototype directory audit")
+    for dv in violations if isinstance(violations, list) else ():
+        if not isinstance(dv, Mapping):
+            errors.append("Invalid prototype directory violation")
+        else:
             errors.append(f"{dv.get('code', 'DIR_ERR')}: {dv.get('message', '')}")
 
     tier_suffix = (
@@ -491,16 +528,17 @@ def run_rdna3_roofline_gate(
     contexts = _as_mapping(payload.get("contexts"))
     static_audit = _as_mapping(payload.get("static_audit"))
     counts = _as_mapping(static_audit.get("counts"))
-    p0, p1, p2 = int(counts.get("P0", 0)), int(counts.get("P1", 0)), int(counts.get("P2", 0))
-    files_scanned = int(static_audit.get("files_scanned", 0))
-
     errors: list[str] = []
+    p0, p1, p2 = (_count(counts, key, errors) for key in ("P0", "P1", "P2"))
+    files_scanned = _count(static_audit, "files_scanned", errors)
+    if not files_scanned:
+        errors.append("Roofline audit scanned no files")
     if rc != 0:
         errors.append(f"audit_rdna3_roofline.py exited with code {rc}")
     if arch != "gfx1101":
         errors.append(f"Unexpected target arch {arch!r} (expected 'gfx1101')")
     for ctx_key in ("32K", "256K", "512K"):
-        if ctx_key not in contexts:
+        if not isinstance(contexts.get(ctx_key), Mapping):
             errors.append(f"Missing roofline context {ctx_key!r}")
     if p0 > 0:
         errors.append(f"{p0} P0 roofline/ISA hazard(s) detected")
@@ -536,15 +574,19 @@ def run_vram_ram_packer_gate(
     errors: list[str] = []
     if rc != 0:
         errors.append(f"vram_ram_packer_512k.py exited with code {rc}")
-    if not bool(payload.get("ok", False)):
+    if payload.get("ok") is not True:
         errors.append("Packer reported ok=False (no feasible 512K 0-SSD configuration)")
-    if not bool(hw.get("strict_zero_ssd", False)):
+    if hw.get("strict_zero_ssd") is not True:
         errors.append("target_hardware.strict_zero_ssd is not True")
 
+    evaluated = _count(summary, "evaluated_candidates", errors)
+    feasible = _count(summary, "feasible_candidates", errors)
+    if not 0 < feasible <= evaluated:
+        errors.append("Missing or inconsistent feasible candidate count")
     metrics: dict[str, Any] = {
-        "evaluated_candidates": int(summary.get("evaluated_candidates", 0)),
-        "feasible_candidates": int(summary.get("feasible_candidates", 0)),
-        "strict_zero_ssd": bool(hw.get("strict_zero_ssd", False)),
+        "evaluated_candidates": evaluated,
+        "feasible_candidates": feasible,
+        "strict_zero_ssd": hw.get("strict_zero_ssd") is True,
     }
 
     if rec is None:
@@ -554,17 +596,19 @@ def run_vram_ram_packer_gate(
         moe, cfg = _as_mapping(rec.get("moe_pin")), _as_mapping(rec.get("config"))
         total_vram_mib, vram_ok = _safe_float(vram.get("total_vram_mib", 0.0))
         free_ram_gib, ram_ok = _safe_float(ram.get("free_ram_gib", 0.0))
-        residency_pct, res_ok = _safe_float(moe.get("residency_pct", 0.0))
+        residency_pct, res_ok = _safe_float(moe.get("residency_pct"))
 
-        if not bool(rec.get("feasible", False)):
+        if rec.get("feasible") is not True:
             errors.append("Recommended configuration is not feasible")
-        if not bool(rec.get("zero_ssd_ok", False)):
+        if rec.get("zero_ssd_ok") is not True:
             errors.append("Recommended configuration failed zero_ssd_ok")
-        if not vram_ok or total_vram_mib > WDDM_VRAM_CAP_MIB + 1e-6:
-            errors.append(f"Recommended VRAM {total_vram_mib:.2f} MiB exceeds {WDDM_VRAM_CAP_MIB:.0f} MiB cap")
+        if not vram_ok or not 0 < total_vram_mib <= WDDM_VRAM_CAP_MIB + 1e-6:
+            errors.append(f"Recommended VRAM {total_vram_mib:.2f} MiB outside (0, {WDDM_VRAM_CAP_MIB:.0f}] MiB")
         if not ram_ok or free_ram_gib + 1e-6 < HEAVY_PROFILE_MIN_FREE_RAM_GIB:
             errors.append(f"Recommended free RAM {free_ram_gib:.2f} GiB < {HEAVY_PROFILE_MIN_FREE_RAM_GIB:.2f} GiB")
-        if strict and (not res_ok or residency_pct < 90.0):
+        if not res_ok or not 0 <= residency_pct <= 100:
+            errors.append("Invalid MoE VRAM residency percentage")
+        elif strict and residency_pct < 90.0:
             errors.append(f"Strict mode violation: MoE VRAM residency {residency_pct:.2f}% < 90%")
 
         metrics.update({
@@ -605,22 +649,24 @@ def run_frontier_200b_gate(
     errors: list[str] = []
     if rc != 0:
         errors.append(f"frontier_200b_benchmark_gate.py exited with code {rc}")
-    if not bool(payload.get("passed", False)):
+    if payload.get("passed") is not True:
         errors.append("Frontier 200B full gate reported passed=False")
-    if not bool(pareto.get("passed", False)):
+    if pareto.get("passed") is not True:
         errors.append("Pareto superiority check failed")
-    if not bool(pareto.get("candidate_on_pareto_frontier", False)):
+    if pareto.get("candidate_on_pareto_frontier") is not True:
         errors.append("Candidate is not on the 6-axis Pareto frontier")
-    if not bool(thinking.get("passed", False)):
+    if thinking.get("passed") is not True:
         errors.append("Thinking-token reduction regression gate failed")
 
     reduction_ratio, ratio_ok = _safe_float(thinking.get("thinking_reduction_ratio", 0.0))
-    if not ratio_ok or reduction_ratio < 0.50 - 1e-9:
-        errors.append(f"Thinking reduction ratio {reduction_ratio:.4f} < 0.50")
+    if not ratio_ok or not 0.50 - 1e-9 <= reduction_ratio <= 1:
+        errors.append(f"Thinking reduction ratio {reduction_ratio:.4f} outside [0.50, 1]")
 
     strictly_dom = pareto.get("strictly_dominates", [])
     strictly_dom_count = len(strictly_dom) if isinstance(strictly_dom, list) else 0
-    speedup, _ = _safe_float(thinking.get("effective_intelligence_speedup", 0.0))
+    speedup, speed_ok = _safe_float(thinking.get("effective_intelligence_speedup"))
+    if not speed_ok or speedup <= 0:
+        errors.append("Invalid effective intelligence speedup")
 
     return _finalize_gate(
         gate_id, name, rc, elapsed_ms, cmd,
@@ -630,7 +676,7 @@ def run_frontier_200b_gate(
         ),
         {
             "candidate_name": pareto.get("candidate_name"),
-            "candidate_on_pareto_frontier": bool(pareto.get("candidate_on_pareto_frontier", False)),
+            "candidate_on_pareto_frontier": pareto.get("candidate_on_pareto_frontier") is True,
             "strictly_dominates_count": strictly_dom_count,
             "thinking_reduction_ratio": reduction_ratio,
             "effective_intelligence_speedup": speedup,
@@ -650,15 +696,14 @@ def run_spec_curvek_sam_gate(
     if fail is not None or payload is None:
         return fail  # type: ignore[return-value]
 
+    errors: list[str] = []
     mtp_ref = str(payload.get("mtp_ref", ""))
     fr_spec_mib, fr_ok = _safe_float(payload.get("fr_spec_48k_mib", 0.0))
     mall_mib, mall_ok = _safe_float(payload.get("mall_budget_mib", 0.0))
-    lut_bytes = int(payload.get("warm_state_lut_bytes", 0))
+    lut_bytes = _count(payload, "warm_state_lut_bytes", errors)
     sam_budget_mib, sam_ok = _safe_float(payload.get("auto_sam_budget_mib", 0.0))
-    sam_init_bytes = int(payload.get("auto_sam_initial_bytes", 0))
+    sam_init_bytes = _count(payload, "auto_sam_initial_bytes", errors)
     phases = payload.get("phase_decisions", {})
-
-    errors: list[str] = []
     if rc != 0:
         errors.append(f"spec_curvek_sam.py exited with code {rc}")
     if mtp_ref != EXPECTED_MTP_REF:
@@ -667,7 +712,7 @@ def run_spec_curvek_sam_gate(
         errors.append(f"FR-Spec 48K ({fr_spec_mib:.2f} MiB) must fit strictly inside MALL ({mall_mib:.0f} MiB)")
     if lut_bytes != EXPECTED_WARM_STATE_LUT_BYTES:
         errors.append(f"warm_state_lut_bytes={lut_bytes} != expected {EXPECTED_WARM_STATE_LUT_BYTES}")
-    if not sam_ok or sam_budget_mib <= 0 or sam_init_bytes > int(sam_budget_mib * 1024 * 1024):
+    if not sam_ok or sam_budget_mib <= 0 or sam_init_bytes > sam_budget_mib * 1024 * 1024:
         errors.append(f"Auto-SAM initial bytes ({sam_init_bytes}) exceed budget ({sam_budget_mib:.0f} MiB)")
     if not isinstance(phases, Mapping) or not phases:
         errors.append("Missing or empty phase_decisions")
@@ -676,7 +721,7 @@ def run_spec_curvek_sam_gate(
             if not isinstance(dec, Mapping):
                 errors.append(f"Invalid decision for phase {phase_name!r}")
                 continue
-            k_opt, v_width = int(dec.get("k_opt", -1)), int(dec.get("verify_width", -1))
+            k_opt, v_width = _count(dec, "k_opt", errors), _count(dec, "verify_width", errors)
             tps, tps_ok = _safe_float(dec.get("tokens_per_s", 0.0))
             if not (0 <= k_opt <= 5):
                 errors.append(f"Phase {phase_name}: k_opt={k_opt} out of [0..5]")
@@ -827,7 +872,9 @@ def _finalize_unittest_result(
             {**base_metrics, **counts, "failed_tests": []}, [detail],
             fail_error_code="NO_TESTS_EXECUTED",
         )
-    ok = rc == 0
+    footers = _RE_UNITTEST_FOOTER.findall(stderr)
+    ok = (rc == 0 and bool(footers) and footers[-1][1] == "OK"
+          and not counts["failures"] and not counts["errors"])
     failed_items = [] if ok else _extract_unittest_failures(stderr, stdout)
     tail = _summarize_failure_tail(stderr, stdout)
     summary = "; ".join(failed_items[:3]) if failed_items else tail
@@ -837,7 +884,7 @@ def _finalize_unittest_result(
         ok_msg_fn(counts),
         metrics,
         [] if ok else (failed_items + [tail]),
-        fail_error_code="NONZERO_EXIT",
+        fail_error_code="NONZERO_EXIT" if rc else "FAILED_TEST_SUMMARY",
         fail_message=fail_prefix_fn(rc, counts, summary),
     )
 

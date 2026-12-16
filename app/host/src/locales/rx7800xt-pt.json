@@ -109,6 +109,7 @@
   "optinToggleLabel": "Alternar {0}",
   "abSectionTitle": "Benchmark A/B pareado e vencedores",
   "abSectionSub": "Compare cada sinalizador opcional com a base usando travas bit-exato e 0-SSD.",
+  "abModelPath": "Caminho absoluto do modelo MIX1 (.mix, não Swift GGUF)",
   "abRunBtn": "Executar A/B pareado",
   "abDryRunBtn": "Teste simulado",
   "abRunStarted": "Benchmark A/B pareado iniciado.",

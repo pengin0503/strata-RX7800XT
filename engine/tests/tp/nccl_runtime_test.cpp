@@ -1,6 +1,7 @@
 #include "strata/tp/nccl_session.hpp"
 #include <array>
 #include <cstdio>
+#include <limits>
 #include <stdexcept>
 #include <vector>
 
@@ -30,6 +31,24 @@ struct Graph {
 };
 void equal(const std::vector<float>& actual, const std::vector<float>& expected) {
     if (actual != expected) throw std::runtime_error("NCCL collective changed tensor elements");
+}
+
+template<class F> void invalid_argument(F&& f) {
+    try { f(); } catch (const std::invalid_argument&) { return; }
+    throw std::runtime_error("NCCL accepted arguments outside the transport contract");
+}
+
+void validation(strata::tp::NcclSession& session, cudaStream_t stream) {
+    Device input(1);
+    invalid_argument([&] { session.broadcast_bytes(nullptr, sizeof(float), stream); });
+    invalid_argument([&] { session.send(input.data, 1, session.size(), stream); });
+    invalid_argument([&] { session.receive(input.data, 0, 0, stream); });
+    invalid_argument([&] { session.gather(input.data, input.data, std::numeric_limits<size_t>::max(), stream); });
+    if (session.size() > 1)
+        invalid_argument([&] { session.exchange(input.data, input.data,
+            std::numeric_limits<size_t>::max(), 0, 1, stream); });
+    else
+        session.gather(input.data, input.data, 1, stream); // no device self-copy
 }
 
 void collectives(strata::tp::NcclSession& session, cudaStream_t stream) {
@@ -147,6 +166,7 @@ int main(int argc, char** argv) try {
         {
             strata::tp::NcclSession session(runtime, std::chrono::seconds(30));
             Stream stream;
+            validation(session, stream.value);
             collectives(session, stream.value);
             expert_exchange(session, stream.value);
             graph_replay(session, stream.value);

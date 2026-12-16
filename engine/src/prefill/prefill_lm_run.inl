@@ -4,6 +4,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
     err.clear();
     Impl& m = *impl_;
     const core::OnDevice on_device(m.device);
+    PrefillCopyGuard copy_guard{m.cs, m.copy};
     const core::ModelGeometry& g = *m.g;
     auto ss_of = [&](size_t i) -> core::SessionState* {
         const Seg& sg = segs[i];
@@ -279,11 +280,16 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
             auto r_buf = [&](int64_t c) { return (c & 1) ? lb.R2 : R_chunk; };
             auto issue_up = [&](int64_t c) {
                 const int64_t TT = subs[(size_t) c].T;
-                (void) cudaMemcpyAsync(r_buf(c), lb.R_host + (size_t) subs[(size_t) c].t0 * D, (size_t) TT * D * 4,
-                                      cudaMemcpyHostToDevice, m.copy);
-                (void) cudaEventRecord(lb.ev_in[c & 1], m.copy);
+                return pf_copy_ok(cudaMemcpyAsync(r_buf(c), lb.R_host + (size_t) subs[(size_t) c].t0 * D,
+                                                  (size_t) TT * D * 4, cudaMemcpyHostToDevice, m.copy),
+                                  err, "layer-major residual upload") &&
+                       pf_copy_ok(cudaEventRecord(lb.ev_in[c & 1], m.copy), err, "layer-major upload fence");
             };
-            if (!lb.r_dev && l > 0) issue_up(0);
+            auto release_residual = [&](int64_t c) {
+                return pf_copy_ok(cudaEventRecord(lb.ev_done[c & 1], cs), err, "layer-major residual fence") &&
+                       pf_copy_ok(cudaStreamWaitEvent(m.copy, lb.ev_done[c & 1], 0), err, "layer-major residual wait");
+            };
+            if (!lb.r_dev && l > 0 && !issue_up(0)) return false;
             const auto ordinal = lm_mixer_ordinals(g, l);
             const bool is_qsa = l < LE && core::is_qsa_layer(g, l);
             LmKvPrefix prefix;
@@ -303,10 +309,10 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                 m.R = lb.r_dev ? lb.R + t0 * D : r_buf(c);
                 if (!lb.r_dev) {
                     if (l > 0) {
-                        if (c + 1 < nc) issue_up(c + 1);
-                        (void) cudaStreamWaitEvent(cs, lb.ev_in[c & 1], 0);
+                        if (c + 1 < nc && !issue_up(c + 1)) return false;
+                        if (!pf_copy_ok(cudaStreamWaitEvent(cs, lb.ev_in[c & 1], 0), err, "layer-major in wait")) return false;
                     } else {
-                        (void) cudaStreamWaitEvent(cs, lb.ev_out[c & 1], 0);
+                        if (!pf_copy_ok(cudaStreamWaitEvent(cs, lb.ev_out[c & 1], 0), err, "layer-major out wait")) return false;
                     }
                 }
                 m.mixed = lb.mixed + t0 * N;
@@ -351,14 +357,13 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                     stats_.tokens += T;
                     ++stats_.chunks;
                     if (c == 0 && next_run_.valid() && !next_run_.get()) { err = next_err_; return false; }
-                    (void) cudaEventRecord(lb.ev_done[c & 1], cs);
-                    (void) cudaStreamWaitEvent(m.copy, lb.ev_done[c & 1], 0);
+                    if (!release_residual(c)) return false;
                     if (cudaMemcpyAsync(next_->impl_->lm.R_host + (size_t) t0 * D, m.R, (size_t) T * D * 4,
                                        cudaMemcpyDeviceToHost, m.copy) != cudaSuccess) {
                         err = "prefill (layer-major): the layer split's hand-off failed";
                         return false;
                     }
-                    (void) cudaEventRecord(lb.ev_out[c & 1], m.copy);
+                    if (!pf_copy_ok(cudaEventRecord(lb.ev_out[c & 1], m.copy), err, "layer-major download fence")) return false;
                     continue;
                 }
                 if (l == LE) {
@@ -376,6 +381,10 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                             if (on_chunk && !on_chunk(m.R, T, p0, err)) return false;
                         }
                     }
+                    // Unlike a normal layer the last stage has no download to
+                    // fence the slot. The lookahead at c+1 uploads c+2 into
+                    // this same buffer while gr_write/taps may still read it.
+                    if (!lb.r_dev && c + 2 < nc && !release_residual(c)) return false;
                     continue;
                 }
                 const core::LayerView v(*m.wt, l);
@@ -573,14 +582,13 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                     }
                 }
                 if (!lb.r_dev) {
-                    (void) cudaEventRecord(lb.ev_done[c & 1], cs);
-                    (void) cudaStreamWaitEvent(m.copy, lb.ev_done[c & 1], 0);
+                    if (!release_residual(c)) return false;
                     if (cudaMemcpyAsync(lb.R_host + (size_t) t0 * D, m.R, (size_t) T * D * 4, cudaMemcpyDeviceToHost,
                                        m.copy) != cudaSuccess) {
                         err = "prefill (layer-major): the residual rows' download failed";
                         return false;
                     }
-                    (void) cudaEventRecord(lb.ev_out[c & 1], m.copy);
+                    if (!pf_copy_ok(cudaEventRecord(lb.ev_out[c & 1], m.copy), err, "layer-major download fence")) return false;
                 }
             }
             ms_attn += ms_since(ta);
@@ -594,11 +602,8 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
         }
 #endif
         if (next_ != nullptr) {
-            if (cudaStreamSynchronize(cs) != cudaSuccess || cudaStreamSynchronize(m.copy) != cudaSuccess) {
-                err = std::string("prefill (layer-major): the layer split's hand-off: ") +
-                      cudaGetErrorString(cudaGetLastError());
-                return false;
-            }
+            if (!pf_copy_ok(cudaStreamSynchronize(cs), err, "layer-major split compute") ||
+                !pf_copy_ok(cudaStreamSynchronize(m.copy), err, "layer-major split hand-off")) return false;
             if (on_stage_chunk && last_seg0 >= 0 &&
                 !on_stage_chunk(segs[0].pos0 + subs[(size_t) last_seg0].c0 + subs[(size_t) last_seg0].T, err))
                 return false;
@@ -611,10 +616,6 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
         }
     }
     lm_mid_ = false;
-    for (size_t i = 0; i < segs.size(); ++i) {
-        ss_of(i)->ple_prev[0] = prevs[i][0];
-        ss_of(i)->ple_prev[1] = prevs[i][1];
-    }
     if (ple_next.valid()) ple_next.wait();
     if (cudaStreamSynchronize(cs) != cudaSuccess) {
         err = std::string("prefill: ") + cudaGetErrorString(cudaGetLastError());
@@ -660,6 +661,11 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
         std::fprintf(stderr, "strata prefill timing (layer-major): %lld tokens, GPU timeline %.0f ms:%s\n",
                      (long long) n, total, line.c_str());
     }
+    for (size_t i = 0; i < segs.size(); ++i) {
+        ss_of(i)->ple_prev[0] = prevs[i][0];
+        ss_of(i)->ple_prev[1] = prevs[i][1];
+    }
+    copy_guard.complete = true;
     return true;
 }
 

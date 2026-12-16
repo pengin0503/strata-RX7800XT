@@ -27,7 +27,7 @@
                                 if (j + 1 - fz_j0 < (size_t) fused::kMaxBatch && gg_nslots < MMQ_GROUP && j + 1 < order.size()) return true;
                                 if (gg_nslots > 0) {   // the copies land in order: the last one covers the others
                                     pt.mark(kPfWaitCopy, cs);
-                                    wait_copied(gg_ents[gg_nslots - 1], (size_t) gg_slots[gg_nslots - 1]);
+                                    if (!wait_copied(gg_ents[gg_nslots - 1], (size_t) gg_slots[gg_nslots - 1])) return false;
                                 }
                                 fz_b.e0 = (int) fz_j0;
                                 fz_b.e1 = (int) (j + 1);
@@ -41,7 +41,7 @@
                                 if (fz_need_fp16_in) fused::p1a_input(nullptr, 0);
                                 if (gg_nslots > 0) {   // the batch's staged blobs are read: one event releases their slots
                                     const int rel = gg_slots[gg_nslots - 1];
-                                    cudaEventRecord(m.used[rel], m.cs);
+                                    if (!pf_copy_ok(cudaEventRecord(m.used[rel], m.cs), err, "expert slot release")) return false;
                                     for (int i = 0; i < gg_nslots; ++i) m.used_of[gg_slots[i]] = rel;
                                 }
                                 gg_nslots = 0;
@@ -52,7 +52,7 @@
                                 g8.add(j, blob_dev);
                                 if (slot >= 0) { gg_ents[gg_nslots] = cur_entry; gg_slots[gg_nslots++] = slot; }
                                 if (!strata::prefill::i8grp::Group::last(j, order.size())) return true;
-                                flush(0);
+                                if (!flush(0)) return false;
                                 g8.reset();
                                 return true;
                             }
@@ -85,10 +85,10 @@
                                                                m.grp_d + (size_t) c * mmq_db, m.cs);
                                         }
                                     }
-                                    if (slot >= 0 && !gg_now) { cudaEventRecord(m.used[slot], m.cs); m.used_of[slot] = slot; }
+                                    if (slot >= 0 && !gg_now) { if (!pf_copy_ok(cudaEventRecord(m.used[slot], m.cs), err, "expert slot release")) return false; m.used_of[slot] = slot; }
                                     if (q + 1 < MMQ_GROUP && j + 1 < order.size()) return true;
                                     if (gg_now) {   // also when the last entry was direct (a no-op without gathers)
-                                        flush(0);
+                                        if (!flush(0)) return false;
                                         gg = mmq::GatherGroup{};
                                     }
                                 } else {
@@ -97,7 +97,7 @@
                                     gg.n = (int) q + 1;
                                     if (slot >= 0) { gg_ents[gg_nslots] = cur_entry; gg_slots[gg_nslots++] = slot; }
                                     if (!last_of_group) return true;
-                                    flush(MMQ_TAIL);
+                                    if (!flush(MMQ_TAIL)) return false;
                                     gg = mmq::GatherGroup{};
                                 } else if (lay.native) {
                                     const auto& f = lay.fmt[(size_t) l];
@@ -119,11 +119,11 @@
                                 } else {
                                     mmq::gather_strata_q2(blob_dev, m.grp_gu + q * mmq_gub, m.grp_d + q * mmq_db, m.cs);
                                     if (last_of_group) {
-                                        cudaMemsetAsync(m.grp_gu + (size_t) (q + 1) * mmq_gub, 0, MMQ_TAIL, m.cs);
-                                        cudaMemsetAsync(m.grp_d + (size_t) (q + 1) * mmq_db, 0, MMQ_TAIL, m.cs);
+                                        if (!pf_copy_ok(cudaMemsetAsync(m.grp_gu + (size_t) (q + 1) * mmq_gub, 0, MMQ_TAIL, m.cs), err, "expert MMQ tail")) return false;
+                                        if (!pf_copy_ok(cudaMemsetAsync(m.grp_d + (size_t) (q + 1) * mmq_db, 0, MMQ_TAIL, m.cs), err, "expert MMQ tail")) return false;
                                     }
                                 }
-                                if (slot >= 0 && !gg_now) { cudaEventRecord(m.used[slot], m.cs); m.used_of[slot] = slot; }
+                                if (slot >= 0 && !gg_now) { if (!pf_copy_ok(cudaEventRecord(m.used[slot], m.cs), err, "expert slot release")) return false; m.used_of[slot] = slot; }
                                 if (q + 1 < MMQ_GROUP && j + 1 < order.size()) return true;
                                 }
                                 // the group's products: gate/up, swiglu, the group's H to q8_1, down
@@ -270,7 +270,7 @@
                                     strata::kernels::native_expert_grouped(FL, (const unsigned long long*) rec, (const int32_t*) (rec + 8),
                                                                            (const int32_t*) (rec + 16), (const int32_t*) (rec + 24),
                                                                            m.src_dev + fo0, 1, fne, m.fr_xq, m.fr_scr, m.Dm, m.cs, 1);
-                                    if (slot >= 0) { cudaEventRecord(m.used[slot], m.cs); m.used_of[slot] = slot; }
+                                    if (slot >= 0) { if (!pf_copy_ok(cudaEventRecord(m.used[slot], m.cs), err, "expert slot release")) return false; m.used_of[slot] = slot; }
                                     return true;
                                 }
                             }
@@ -287,7 +287,7 @@
                             } else {
                                 blob_dequant_f16(blob_dev, m.dq_gu[q], m.dq_d[q], m.cs);
                             }
-                            if (slot >= 0) { cudaEventRecord(m.used[slot], m.cs); m.used_of[slot] = slot; }
+                            if (slot >= 0) { if (!pf_copy_ok(cudaEventRecord(m.used[slot], m.cs), err, "expert slot release")) return false; m.used_of[slot] = slot; }
                             const int64_t o0 = m.off[(size_t) e], ne = m.cnt[(size_t) e];
                             pt.mark(kPfGemmGU, cs);
                             m.gemm.f16(m.Xs + o0 * N, m.dq_gu[q], m.GU + o0 * kFF2, ne, kFF2, N);
@@ -351,7 +351,7 @@
                                 } else {
                                     if (!group_resident) {   // grouped: the flush waits once, on the group's last copy
                                         pt.mark(kPfWaitCopy, cs);
-                                        cudaStreamWaitEvent(m.cs, m.copied[stage_of[j]], 0);
+                                        if (!pf_copy_ok(cudaStreamWaitEvent(m.cs, m.copied[stage_of[j]], 0), err, "expert copy wait")) return false;
                                     }
                                     if (!compute(j, m.stage_dev[stage_of[j]], stage_of[j], -1)) return false;
                                     --pending;   // compute recorded the slot's release event before any reuse
@@ -372,27 +372,31 @@
                             // can be refilled before it is read.  The stager is held back by those entries meanwhile: when the entries not yet
                             // handed back plus a full group would come near the ring, the early launch is kept.
                             const bool i8_defer = run_i8_defer;
-                            auto release_to = [&](int32_t e_stop) {
+                            auto release_to = [&](int32_t e_stop) -> bool {
                                 while (k < kend && seq[k].e < e_stop) {
                                     const bool defer = i8_defer && i8_l && gg_nslots > 0 &&
                                                        (k + 1 - given_upto) + (size_t) strata::prefill::i8grp::kGroupMax + 2 < (size_t) m.ring;
-                                    if (gg_nslots > 0 && !defer) flush(0);   // the open group's slots get their event first
+                                    if (gg_nslots > 0 && !defer && !flush(0)) return false;   // the open group's slots get their event first
+                                    // An unrouted entry needs no GPU wait. The issuer must still
+                                    // have read used_of[sl] before we replace its old generation.
+                                    if (!wait_issued(k)) return false;
                                     const int sl = (int) (k % (size_t) m.ring);
-                                    cudaEventRecord(m.used[sl], m.cs);
+                                    if (!pf_copy_ok(cudaEventRecord(m.used[sl], m.cs), err, "expert slot release")) return false;
                                     m.used_of[sl] = sl;
                                     consumed = ++k;
                                     if (!defer) give_back(consumed);
                                 }
+                                return true;
                             };
                             for (size_t j = 0; j < order.size(); ++j) {
                                 const int32_t e = order[j];
-                                release_to(e);
+                                if (!release_to(e)) return false;
                                 if (k < kend && seq[k].e == e) {
                                     const int sl = (int) (k % (size_t) m.ring);
-                                    wait_issued(k);
+                                    if (!wait_issued(k)) return false;
                                     if (!group_gather) {
                                         pt.mark(kPfWaitCopy, cs);
-                                        wait_copied(k, (size_t) sl);
+                                        if (!wait_copied(k, (size_t) sl)) return false;
                                     }
                                     cur_entry = k;
                                     if (!compute(j, m.stage_dev[sl], sl, -1)) return false;
@@ -408,5 +412,5 @@
                                     if (group_gather && gg_nslots == 0) give_back(consumed);
                                 }
                             }
-                            release_to(m.g->n_expert);
+                            if (!release_to(m.g->n_expert)) return false;
                         }

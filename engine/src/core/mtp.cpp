@@ -194,8 +194,10 @@ MtpVocabSpan read_vocab(const std::string& path, int64_t full_vocab, std::vector
     strata::platform::advise_willneed(fileno(file.f), 0, bytes);
 #endif
     ids.resize(std::size_t(bytes / sizeof(int32_t)));
-    return std::fread(ids.data(), 1, std::size_t(bytes), file.f) == bytes
-        ? MtpVocabSpan::valid : MtpVocabSpan::unavailable;
+    mtp_dense_io::Reader reader(file.f, nullptr);
+    if (reader.read(reinterpret_cast<uint8_t*>(ids.data()), size_t(bytes))) return MtpVocabSpan::valid;
+    ids.clear();
+    return MtpVocabSpan::unavailable;
 }
 
 const char* mtp_ggml_type_name(int t) {
@@ -309,13 +311,13 @@ int mtp_adaptive_spec_cap(MtpAdaptiveSpec& st, int64_t p, int a, int max_steps) 
 }  // namespace
 
 MtpDrafter::~MtpDrafter() {
+    const OnDevice on_device(device_);
     if (cs_) cudaStreamSynchronize(cs_);
     if (side_) cudaStreamSynchronize(side_);
     tail_fence_.release([](cudaEvent_t ev) { (void) cudaEventDestroy(ev); });
     for (auto& e : prefill_exec_) if (e) cudaGraphExecDestroy(e);
     for (auto& e : prefill_dev_exec_) if (e) cudaGraphExecDestroy(e);
     if (pf_dev_) cudaFree(pf_dev_);
-    if (dense4_) cudaFree(dense4_);
     for (auto& e : round_exec_) if (e) cudaGraphExecDestroy(e);
     for (auto& e : step_exec_) if (e) cudaGraphExecDestroy(e);
 #if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
@@ -336,6 +338,7 @@ MtpDrafter::~MtpDrafter() {
     if (side_) cudaStreamDestroy(side_);
     if (sh_fork_) cudaEventDestroy(sh_fork_);
     if (sh_join_) cudaEventDestroy(sh_join_);
+    if (owns_weights_ && dense4_) cudaFree(dense4_);
     if (owns_weights_ && dense_) {
         for (size_t i = 0; i < kMtpDenseQ8Count; ++i) {  // only validated live projections could be registered
             const auto& t = dense_plan_.slots[i];
@@ -364,7 +367,7 @@ MtpDrafter::~MtpDrafter() {
 const void* MtpDrafter::tensor_native(const char* name, std::string_view kind) const {
     if (!dense_ || !name) return nullptr;
     const auto id = mtp_dense_id(name);
-    return mtp_dense_kind(id) == kind && dense_plan_[id].bytes ? dense_ + dense_plan_[id].off : nullptr;
+    return id != MtpDenseId::Count && mtp_dense_kind(id) == kind && dense_plan_[id].bytes ? dense_ + dense_plan_[id].off : nullptr;
 }
 
 const float* MtpDrafter::f32(MtpDenseId id) const {

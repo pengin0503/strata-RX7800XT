@@ -11,9 +11,11 @@ import sys
 from pathlib import Path
 
 if __package__:
+    from .swift_serve_receipt import check_pair, responses
     from .bench_swift_q4lite import committed_stream
     from .verify_kld_gate import compute_row_kl
 else:
+    from swift_serve_receipt import check_pair, responses
     from bench_swift_q4lite import committed_stream
     from verify_kld_gate import compute_row_kl
 
@@ -44,38 +46,24 @@ def requests(tokenizer):
 
 def read_arm(root, arm, tokenizer):
     cases = [['needle', '', NEEDLE]] + json.loads(CASES.read_text())
-    rows, ids = [], []
-    lengths = [len(line.split()[-1].split(',')) for line in (root / 'in').read_text().splitlines()
-               if line.startswith('GEN ')]
-    reuse = None
-    configured = False
-    for line in (root / (arm + '.out')).read_text().splitlines():
-        parts = line.split()
-        if line.startswith('INFO '):
-            info = dict(field.split('=', 1) for field in parts[1:] if '=' in field)
-            configured = (info['spec'], info['mtp_max'], info['expert_slots']) == (
-                '5', '3' if arm.startswith('m') else '1', '7400')
-        elif line.startswith('REUSED '):
-            reuse = int(parts[1])
-        elif line.startswith('T '):
-            ids.append(int(parts[1]))
-        elif line.startswith('ERR'):
-            raise ValueError(line)
-        elif line.startswith('DONE '):
-            name, _, expected = cases[len(rows)]
-            if (not configured or reuse != 0 or not ids or len(ids) != int(parts[1])
-                    or int(parts[2]) != lengths[len(rows)] or parts[5] not in ('length', 'stop')):
-                raise ValueError(line)
-            answer = tokenizer.decode(ids).removesuffix('<|im_end|>').strip()
-            rows.append(dict(case=name, answer=answer, correct=answer == expected and parts[5] == 'stop',
-                             tokens=len(ids), finish=parts[5], input_tokens=int(parts[2]),
-                             accepted=int(parts[6]), offered=int(parts[7]),
-                             sha256=hashlib.sha256(str(ids).encode()).hexdigest()))
-            if name == 'needle':
-                needle_ids = ids
-            ids, reuse = [], None
-    if len(rows) != len(cases) or ids or rows[0]['input_tokens'] != 32768:
-        raise ValueError('Incomplete responses')
+    rows = []
+    lines = (root / 'in').read_text().splitlines()
+    if len(lines) != len(cases) + 1 or lines[-1] != 'QUIT' or not all(
+            line.startswith('GEN 64 temperature=0 ') for line in lines[:-1]):
+        raise ValueError('Incomplete input suite')
+    lengths = [len(line.split()[-1].split(',')) for line in lines[:-1]]
+    if lengths[0] != 32768:
+        raise ValueError('Missing first Needle request')
+    replies = responses(root, arm, lengths, context=33792, limit=64, width=5,
+                        draft=3 if arm.startswith('m') else 1)
+    for (ids, stats), (name, _, expected) in zip(replies, cases, strict=True):
+        answer = tokenizer.decode(ids).removesuffix('<|im_end|>').strip()
+        rows.append(dict(case=name, answer=answer, correct=answer == expected and stats['finish'] == 'stop',
+                         tokens=len(ids), finish=stats['finish'], input_tokens=lengths[len(rows)],
+                         accepted=stats['accepted'], offered=stats['offered'],
+                         sha256=hashlib.sha256(str(ids).encode()).hexdigest()))
+        if name == 'needle':
+            needle_ids = ids
     return rows, needle_ids
 
 
@@ -125,8 +113,7 @@ def needle_rows(path, stats, ids, width):
 
 def compare(root, target, tokenizer):
     plain, paired = 'p' + target, 'm' + target
-    if 'fixed pair QKV mode=1 ' not in (root / (paired + '.err')).read_text():
-        raise ValueError('Missing paired QKV execution')
+    check_pair(root, paired, '1')
     a, x = read_arm(root, plain, tokenizer)
     b, y = read_arm(root, paired, tokenizer)
     if x != y:

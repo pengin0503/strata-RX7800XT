@@ -109,6 +109,7 @@
   "optinToggleLabel": "{0} 전환",
   "abSectionTitle": "페어드 A/B 벤치마크 및 우승 설정 적용",
   "abSectionSub": "각 선택형 플래그를 기준과 비교하며 비트 일치 및 0-SSD 게이트를 검증합니다.",
+  "abModelPath": "MIX1 모델 절대 경로 (.mix 전용, Swift GGUF 제외)",
   "abRunBtn": "페어드 A/B 실행",
   "abDryRunBtn": "드라이런 확인",
   "abRunStarted": "페어드 A/B 벤치마크를 시작했습니다.",

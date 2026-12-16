@@ -6,7 +6,6 @@ import argparse
 from collections import deque
 from contextlib import closing
 import json
-import math
 import os
 from pathlib import Path
 import re
@@ -18,9 +17,11 @@ import sys
 import time
 
 if __package__:
+    from .swift_serve_receipt import done_receipt
     from . import bench_swift_q4lite as bench
     from . import swift_vram_profile as vram_profile
 else:
+    from swift_serve_receipt import done_receipt
     import bench_swift_q4lite as bench
     import swift_vram_profile as vram_profile
 
@@ -30,25 +31,14 @@ DEVICE = re.compile(r"card[0-9]+")
 CASE_LIMITS = {"ja": (2, 2048, 256), "code": (2, 2048, 256), "prefill_8k": (8192, 8192, 256),
                "long": (32768, 1040376, 8192)}
 NONFINITE = re.compile(r"^strata (?:serve|verify):.*(?:non-finite logits|NaN/Inf)", re.I)
-DONE = re.compile(
-    r"DONE (\d+) (\d+) ([\d.]+) ([\d.]+) length (\d+) (\d+) (\d+) "
-    r"(\d+) (\d+) (\d+) (\d+) ([\d.]+) (\d+) (\d+)"
-    r" chunk=(\d+) experts_streamed=(\d+) prefill_expert_bytes=(\d+)"
-)
 
 
 def done_metrics(line, prompt, count):
-    f = DONE.fullmatch(line)
-    bench.require(f, "invalid native DONE or early finish")
-    out, seen, accepted, offered, reused = map(int, (f[1], f[2], f[5], f[6], f[7]))
-    prefill, decode = float(f[3]), float(f[4])
-    bench.require((out, seen, reused, int(f[13])) == (count, prompt, 0, prompt) and 0 <= accepted <= offered,
-                  "short output, different prompt or non-fresh prefix")
-    bench.require(all(math.isfinite(n) and n > 0 for n in (prefill, decode)), "bad native timings")
-    bench.require(int(f[11]) == int(f[17]) == 0 and float(f[12]) == 0,
-                  "expert file reads during soak")
-    return {"prefill_ms": prefill, "decode_ms": decode, "accepted": accepted, "offered": offered,
-            "expert_blobs_copied": int(f[16])}  # RAM -> GPU is not SSD spill
+    # --spec 3 plus suffix lookup is raised to width 5 by generate.cpp;
+    # a pure T=1 run separately checks that no proposals were offered.
+    stats = done_receipt(line, prompt, count, count, draft=5)
+    bench.require(stats.pop("finish") == "length", "early finish")
+    return stats
 
 
 class Engine:
@@ -62,8 +52,13 @@ class Engine:
     def __enter__(self):
         self.proc = subprocess.Popen(self.argv, env=self.env, stdin=subprocess.PIPE,
                                      stdout=subprocess.PIPE, stderr=subprocess.STDOUT, bufsize=0)
-        os.set_blocking(self.proc.stdin.fileno(), False)
-        os.set_blocking(self.proc.stdout.fileno(), False)
+        try:
+            os.set_blocking(self.proc.stdin.fileno(), False)
+            os.set_blocking(self.proc.stdout.fileno(), False)
+        except BaseException:
+            # __exit__ is not called when __enter__ raises.
+            self.__exit__()
+            raise
         return self
 
     def __exit__(self, *_):
@@ -93,10 +88,14 @@ class Engine:
                     poll = now + 5
                 nl = self.buf.find(b"\n")
                 if nl >= 0:
+                    bench.require(nl < 65536, "overlong native record")
                     line = self.buf[:nl].decode("utf-8", errors="replace").rstrip("\r")
                     del self.buf[:nl + 1]
                     bench.require(not line.startswith("ERR") and not NONFINITE.search(line),
                                   f"native diagnostic failure: {line[:300]}")
+                    if not eof and pos != len(payload):
+                        bench.require(not line.startswith(("T ", "DONE ", "PP ", "REUSED ")),
+                                      "native response before full prompt write")
                     if not line.startswith(("T ", "PP ")):
                         self.tail.append(line[:300])
                     yield line
@@ -126,10 +125,10 @@ class Engine:
         with closing(self.records()) as records:
             for line in records:
                 if line.startswith("READY "):
-                    bench.require(re.fullmatch(rf"READY {context}(?: [\w-]+)*", line),
+                    bench.require(re.fullmatch(rf"READY {context}(?: [\w-]+)*(?: idwirecap1=[1-9]\d*)?", line),
                                   "unexpected native READY capacity")
                     return
-                bench.require(not line.startswith(("T ", "DONE ", "PP ")), "native response before READY")
+                bench.require(not line.startswith(("T ", "DONE ", "PP ", "REUSED ")), "native response before READY")
                 if line.startswith(("strata generate: expert cache ", "strata generate: pre-filled ",
                                     "strata generate: resident RAM mode: ", "strata generate: GPU ",
                                     "strata generate: PLE on, ", "strata generate: native pack: ",
@@ -140,9 +139,13 @@ class Engine:
     def generate(self, payload, prompt, expected, on_tick=None):
         wire = f"GEN {len(expected)} temperature=0 ".encode("ascii") + payload + b"\n"
         i = 0
+        reused_seen = False
         with closing(self.records(wire, on_tick=on_tick)) as records:
             for line in records:
-                if line.startswith("T "):
+                if line.startswith("REUSED"):
+                    bench.require(not reused_seen and not i and line == "REUSED 0", "non-fresh request")
+                    reused_seen = True
+                elif line == "T" or line.startswith("T "):
                     m = re.fullmatch(r"T (\d+)", line)
                     bench.require(m and i < len(expected) and int(m[1]) == expected[i],
                                   f"token mismatch at committed index {i}")
@@ -155,7 +158,7 @@ class Engine:
 
     def finish(self):
         for line in self.records(b"QUIT\n", eof=True):
-            bench.require(not line.startswith(("T ", "DONE ", "PP ", "READY ")),
+            bench.require(not line.startswith(("T ", "DONE ", "PP ", "REUSED ", "READY ")),
                           "late native response after final DONE")
         bench.require(self.proc.wait(timeout=3) == 0, "native engine failed to shut down cleanly")
 

@@ -19,23 +19,45 @@ public:
         if (bytes) bytes_.append(static_cast<const char*>(data), bytes);
     }
     const std::string& bytes() const { return bytes_; }
+    template<class F> void transaction(F&& write_fields) {
+        const size_t checkpoint = bytes_.size();
+        try { std::forward<F>(write_fields)(); }
+        catch (...) {
+            bytes_.resize(checkpoint);
+            throw;
+        }
+    }
 };
 
 template<class T, std::enable_if_t<std::is_arithmetic_v<T> || std::is_enum_v<T>, int> = 0>
-void write(Packet& p, const T& value) { p.append(&value, sizeof value); }
+void write(Packet& p, const T& value) {
+    if constexpr (std::is_same_v<T, bool>) {
+        const uint8_t wire = value ? 1 : 0;
+        p.append(&wire, sizeof wire);
+    } else p.append(&value, sizeof value);
+}
 inline void write(Packet& p, const std::string& value) {
     if (value.size() > max_prompt_bytes) throw std::runtime_error("MPI string exceeds the command limit");
-    write(p, uint32_t(value.size())); p.append(value.data(), value.size());
+    p.transaction([&] { write(p, uint32_t(value.size())); p.append(value.data(), value.size()); });
 }
 template<class A, class B> void write(Packet& p, const std::pair<A, B>& value);
 template<class T> void write(Packet& p, const std::vector<T>& values) {
     if (values.size() > max_prompt_bytes) throw std::runtime_error("MPI vector exceeds the command limit");
-    write(p, uint32_t(values.size()));
-    if constexpr (std::is_arithmetic_v<T> && !std::is_same_v<T, bool>) p.append(values.data(), values.size() * sizeof(T));
-    else for (const auto& value : values) write(p, value);
+    p.transaction([&] {
+        write(p, uint32_t(values.size()));
+        if constexpr (std::is_same_v<T, bool>) {
+            for (bool value : values) write(p, value);
+        } else if constexpr (std::is_arithmetic_v<T>) {
+            if (values.size() > max_prompt_bytes / sizeof(T))
+                throw std::runtime_error("MPI vector data exceeds the command limit");
+            p.append(values.data(), values.size() * sizeof(T));
+        } else {
+            for (const auto& value : values) write(p, value);
+        }
+    });
 }
 template<class A, class B> void write(Packet& p, const std::pair<A, B>& value) {
-    write(p, value.first); write(p, value.second);
+    p.transaction([&] { write(p, value.first); write(p, value.second); });
 }
 
 class PacketReader {

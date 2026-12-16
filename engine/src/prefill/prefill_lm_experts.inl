@@ -247,30 +247,14 @@
             const bool pinned = m.src->pinned(l, e);
             const uint8_t* b = pinned ? m.src->blob_stable(l, e) : nullptr;
             if (pinned && !b) { err = "prefill (layer-major): expert source has no blob"; return false; }
-            if (m.stage_live[sl] && cudaStreamWaitEvent(m.copy, m.used[m.used_of[sl]], 0) != cudaSuccess) {
-                err = std::string("prefill (layer-major): staging slot wait failed: ") + cudaGetErrorString(cudaGetLastError());
-                return false;
-            }
-            if (pinned) {
-                if (cudaMemcpyAsync(m.stage_dev[sl], b, (size_t) lay.blob_bytes(l), cudaMemcpyHostToDevice, m.copy) != cudaSuccess) {
-                    err = std::string("prefill (layer-major): pinned expert H2D failed: ") + cudaGetErrorString(cudaGetLastError());
-                    return false;
-                }
-                ++stats_.experts_dma;
-            } else {
+            if (m.stage_live[sl] && !pf_copy_ok(cudaStreamWaitEvent(m.copy, m.used[m.used_of[sl]], 0),
+                                                err, "layer-major staging slot wait")) return false;
+            if (!pinned) {
                 if (job_of[u] < 0) { err = "prefill (layer-major): missing stager job for unpinned expert"; return false; }
                 m.stager->pass(job_of[u]);   // the prefetched jobs below it the routing skipped get no DMA
-                const uint8_t* hb = m.stager->wait(job_of[u]);
-                if (cudaMemcpyAsync(m.stage_dev[sl], hb, (size_t) lay.blob_bytes(l), cudaMemcpyHostToDevice, m.copy) != cudaSuccess) {
-                    err = std::string("prefill (layer-major): staged expert H2D failed: ") + cudaGetErrorString(cudaGetLastError());
-                    return false;
-                }
-                m.stager->issued_one(job_of[u], m.copy);
             }
-            if (cudaEventRecord(m.copied[sl], m.copy) != cudaSuccess) {
-                err = std::string("prefill (layer-major): expert copy event record failed: ") + cudaGetErrorString(cudaGetLastError());
-                return false;
-            }
+            if (!pf_submit_blob(m, sl, b, pinned ? -1 : job_of[u], (size_t) lay.blob_bytes(l), true, err)) return false;
+            if (pinned) ++stats_.experts_dma;
             m.stage_live[sl] = true;
             stage_of[u] = sl;
             stats_.ms_experts_host += ms_since(tq);
@@ -325,7 +309,7 @@
                 } else {
                     if (!group_lm) {
                         pt.mark(kPfWaitCopy, cs);
-                        cudaStreamWaitEvent(cs, m.copied[stage_of[u]], 0);
+                        if (!pf_copy_ok(cudaStreamWaitEvent(cs, m.copied[stage_of[u]], 0), err, "expert copy wait")) return false;
                     }
                     blob_dev = m.stage_dev[stage_of[u]];
                 }
@@ -347,7 +331,7 @@
                         blob_dequant_f16(blob_dev, m.dq_gu[dq], m.dq_d[dq], cs);
                     }
                     if (stage_of[u] >= 0) {   // the blob is read by the dequant: its ring slot is free
-                        cudaEventRecord(m.used[stage_of[u]], cs);
+                        if (!pf_copy_ok(cudaEventRecord(m.used[stage_of[u]], cs), err, "expert slot release")) return false;
                         m.used_of[stage_of[u]] = stage_of[u];
                         if (pending > 0) --pending;
                     }
@@ -387,7 +371,7 @@
                 fused::p1a_input(nullptr, 0);
                 if (fz_nrel > 0) {   // the group's staged blobs are read: one shared event frees all of their slots
                     const int rel = fz_rel[fz_nrel - 1];
-                    cudaEventRecord(m.used[rel], cs);
+                    if (!pf_copy_ok(cudaEventRecord(m.used[rel], cs), err, "expert slot release")) return false;
                     for (int i = 0; i < fz_nrel; ++i) m.used_of[fz_rel[i]] = rel;
                     pending = pending >= (size_t) fz_nrel ? pending - (size_t) fz_nrel : 0;
                     fz_nrel = 0;
@@ -413,7 +397,7 @@
                 const auto& f = lay.fmt[(size_t) l];
                 if (gg_wait >= 0) {
                     pt.mark(kPfWaitCopy, cs);
-                    cudaStreamWaitEvent(cs, m.copied[gg_wait], 0);
+                    if (!pf_copy_ok(cudaStreamWaitEvent(cs, m.copied[gg_wait], 0), err, "expert copy wait")) return false;
                 }
                 pt.mark(kPfDequant, cs);
                 if (!mmq::gather_native_group(gg, f.up_off, mmq_gub / 2, f.down_off, mmq_db, m.grp_gu, mmq_gub,
@@ -427,7 +411,7 @@
                 }
                 if (gg_nslots > 0) {
                     const int rel = gg_slots[gg_nslots - 1];
-                    cudaEventRecord(m.used[rel], cs);
+                    if (!pf_copy_ok(cudaEventRecord(m.used[rel], cs), err, "expert slot release")) return false;
                     for (int i = 0; i < gg_nslots; ++i) m.used_of[gg_slots[i]] = rel;
                     pending = pending >= (size_t) gg_nslots ? pending - (size_t) gg_nslots : 0;
                 }
@@ -444,13 +428,13 @@
                     mmq::gather_strata_q2(blob_dev, m.grp_gu + q * mmq_gub, m.grp_d + q * mmq_db, cs);
                 }
                 if (j == last_ent[u] && stage_of[u] >= 0) {   // the blob is read: its ring slot is free
-                    cudaEventRecord(m.used[stage_of[u]], cs);
+                    if (!pf_copy_ok(cudaEventRecord(m.used[stage_of[u]], cs), err, "expert slot release")) return false;
                     m.used_of[stage_of[u]] = stage_of[u];
                     if (pending > 0) --pending;
                 }
                 if (j + 1 < gp.j1) continue;
-                cudaMemsetAsync(m.grp_gu + (size_t) (gp.j1 - gp.j0) * mmq_gub, 0, MMQ_TAIL, cs);
-                cudaMemsetAsync(m.grp_d + (size_t) (gp.j1 - gp.j0) * mmq_db, 0, MMQ_TAIL, cs);
+                if (!pf_copy_ok(cudaMemsetAsync(m.grp_gu + (size_t) (gp.j1 - gp.j0) * mmq_gub, 0, MMQ_TAIL, cs), err, "expert MMQ tail")) return false;
+                if (!pf_copy_ok(cudaMemsetAsync(m.grp_d + (size_t) (gp.j1 - gp.j0) * mmq_db, 0, MMQ_TAIL, cs), err, "expert MMQ tail")) return false;
             }
             // ---- the group's products over all of its rows of the super-chunk, then the rows added per token
             const int ngx = (int) (gp.j1 - gp.j0);

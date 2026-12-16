@@ -3,6 +3,7 @@
 // prefill.cpp's streamed walk does (publish a layer's routing, give back unrouted entries, read a routed entry's slot
 // once its copy has landed), and the issuer walk itself, each idle() of which advances the simulation by one tick.
 #include "strata/prefill/routed_stream.hpp"
+#include "strata/prefill/peer_groups.hpp"
 
 #include <atomic>
 #include <cstdio>
@@ -10,6 +11,7 @@
 #include <deque>
 #include <mutex>
 #include <random>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -280,7 +282,101 @@ static void threaded_case(unsigned seed, int depth) {
     std::printf("  threaded seed %u depth %-3d        entries %5zu  dropped %5zu\n", seed, depth, s.seq.size(), r.dropped);
 }
 
+#include "expert_copy_fixture.inl"
+
+// The compact peer walk groups rows, but copy slots are indexed in the
+// original sequence, including experts with zero routes. Model immediate DMA
+// completion (the worst schedule for an unprotected live slot).
+static void peer_ring_test() {
+    using strata::prefill::peer_group_plan;
+    std::vector<Entry> seq;
+    std::vector<int32_t> counts(11, 1), order;
+    std::vector<char> kinds(11, 2);
+    kinds[0] = 1; // resident: no ring position
+    seq.push_back({1, 9, -1});
+    for (int e = 1; e <= 10; ++e) seq.push_back({2, e, -1});
+    seq.push_back({3, 0, -1});
+    std::vector<std::pair<size_t, size_t>> groups;
+    size_t old_overwrites = 0, schedules = 0;
+    for (int ring : {1, 2, 3, 4, 5, 8, 16, 48, 256}) {
+        for (int bits = 0; bits < 1024; ++bits) {
+            order.assign(1, 0);
+            for (int e = 1; e <= 10; ++e) if ((bits >> (e - 1)) & 1) order.push_back(e);
+            for (int cap : {1, 4, 16}) {
+                if (!peer_group_plan(groups, order, counts, kinds, cap, 16, seq, 1, 2, ring, true)) {
+                    expect(false, "valid peer schedule rejected"); return;
+                }
+                auto intact = [&](bool old) {
+                    std::vector<int> slot(ring, -1);
+                    int pos = 1, issued = 1;
+                    auto fill = [&] {
+                        while (issued < pos + ring && issued <= 11) {
+                            slot[issued % ring] = issued;
+                            ++issued;
+                        }
+                    };
+                    fill();
+                    size_t end = 0;
+                    for (const auto& [j0, j1] : groups) {
+                        if (j0 != end || j1 <= j0 || j1 - j0 > size_t(cap)) return false;
+                        end = j1;
+                        bool held = false;
+                        for (size_t j = j0; j < j1; ++j) {
+                            if (kinds[order[j]] != 2) continue;
+                            while (pos < order[j]) {
+                                ++pos;
+                                if (old || !held) fill();
+                            }
+                            if (pos >= issued || slot[pos % ring] != pos) return false;
+                            ++pos;
+                            held = true;
+                        }
+                        for (size_t j = j0; j < j1; ++j) {
+                            const int e = order[j];
+                            if (kinds[e] == 2 && slot[e % ring] != e) return false;
+                        }
+                        fill();
+                    }
+                    return end == order.size();
+                };
+                expect(intact(false), "no peer refill until grouped slots have been read");
+                if (!intact(true)) ++old_overwrites;
+                ++schedules;
+            }
+        }
+    }
+    expect(old_overwrites > 0, "the same model must detect the old premature refill");
+    std::printf("peer ring: %zu schedules, %zu premature refills in negative control\n", schedules, old_overwrites);
+    order = {1, 5};
+    expect(peer_group_plan(groups, order, counts, kinds, 16, 16, seq, 1, 2, 4, true) && groups.size() == 2,
+           "nonadjacent entries aliasing one slot split the group");
+    expect(peer_group_plan(groups, order, counts, kinds, 16, 16, seq, 1, 2, 4, false) && groups.size() == 1,
+           "per-expert gather need not split");
+    expect(!peer_group_plan(groups, order, counts, kinds, 16, 16, seq, 1, 3, 4, true), "wrong peer layer");
+    expect(!peer_group_plan(groups, order, counts, kinds, 16, 16, seq, 1, 2, 0, true), "missing peer ring");
+    counts[5] = 17;
+    expect(!peer_group_plan(groups, order, counts, kinds, 16, 16, seq, 1, 2, 4, true), "group row capacity");
+}
+
 int main() {
+    peer_ring_test();
+    expert_copy_fixture::check();
+    {
+        std::vector<Entry> entries(5, Entry{0, 0, -1});
+        rs::RouteGate gate;
+        gate.reset(1, 1);
+        std::atomic<size_t> published{0};
+        bool stop = false;
+        auto ops = rs::make_ops([] { return size_t(0); }, [&] { return stop; }, [](int) { return true; },
+                                [](const Entry&) { return true; },
+                                [&](size_t k, int) { if (k == 2) stop = true; }, [] {});
+        const auto walk = rs::issue_walk(entries, 4, 1, gate, published, ops);
+        expect(walk.stopped && walk.issued == 2 && published == 2, "failed enqueue is not published");
+        gate.publish(0, std::vector<int32_t>{0}.data());
+        const auto cancelled = rs::issue_walk(entries, 4, 1, gate, published, ops);
+        expect(cancelled.stopped && !cancelled.dropped && published == 2, "stop before dropping unrouted entries");
+    }
+
     // the switch and its depth
     expect(!rs::enabled_from(nullptr), "unset: off");
     expect(!rs::enabled_from(""), "empty: off");

@@ -65,24 +65,30 @@
             Stager* st;
             ~StagerDone() { if (st) st->finish(); }
         } chunk_stager_done{stream_all ? m.stager.get() : nullptr};
+        // Written only on the issuer side. Readers acquire a_stop (or join)
+        // before touching the message, including inline and routed walks.
+        std::string issue_error;
+        std::atomic<bool> a_stop{false};
+        auto stop_issue = [&] { a_stop.store(true, std::memory_order_release); };
+        auto issue_ok = [&] {
+            if (!a_stop.load(std::memory_order_acquire)) return true;
+            err = issue_error.empty() ? "prefill: expert issuer stopped" : issue_error;
+            return false;
+        };
+        auto issue_direct = [&](const StreamEntry& en, int sl) {
+            if (m.stage_live[sl] && !pf_copy_ok(cudaStreamWaitEvent(m.copy, m.used[m.used_of[sl]], 0),
+                                               issue_error, "expert slot wait")) return false;
+            return pf_submit_blob(m, sl, en.blob, en.job, (size_t) lay0.blob_bytes(en.l), true, issue_error);
+        };
         auto issue_until = [&](size_t limit) {
-            if (m.ring <= 0) return;
+            if (m.ring <= 0 || a_stop.load(std::memory_order_acquire)) return;
             limit = std::min(limit, seq.size());
             while (issued < limit) {
                 const StreamEntry& en = seq[issued];
                 const int sl = (int) (issued % (size_t) m.ring);
                 const auto th = Clock::now();
-                const size_t bytes = (size_t) lay0.blob_bytes(en.l);
-                if (m.stage_live[sl]) cudaStreamWaitEvent(m.copy, m.used[m.used_of[sl]], 0);
-                if (en.job < 0) {
-                    cudaMemcpyAsync(m.stage_dev[sl], en.blob, bytes, cudaMemcpyHostToDevice, m.copy);
-                    ++stats_.experts_dma;
-                } else {
-                    const uint8_t* hb = m.stager->wait(en.job);
-                    cudaMemcpyAsync(m.stage_dev[sl], hb, bytes, cudaMemcpyHostToDevice, m.copy);
-                    m.stager->issued_one(en.job, m.copy);
-                }
-                cudaEventRecord(m.copied[sl], m.copy);
+                if (!issue_direct(en, sl)) { stop_issue(); return; }
+                if (en.job < 0) ++stats_.experts_dma;
                 m.stage_live[sl] = true;
                 stats_.ms_experts_host += ms_since(th);
                 ++stats_.experts_streamed;
@@ -128,15 +134,9 @@
             }
         }
         std::atomic<size_t> a_issued{0}, a_consumed{0};
-        std::atomic<bool> a_stop{false};
         double iss_ms = 0;
         int64_t iss_streamed = 0, iss_dma = 0;
         std::thread issuer;
-        struct IssuerJoin {
-            std::atomic<bool>* stop;
-            std::thread* t;
-            ~IssuerJoin() { if (t->joinable()) { stop->store(true, std::memory_order_release); t->join(); } }
-        } issuer_join{&a_stop, &issuer};
         const bool threaded_issue = stream_all && issuer_on && m.ring > 0;
         // Opt-in, the threaded issuer only: under WDDM every cudaEventRecord and cross-stream wait is a
         // submission of its own (~80 / ~45 us each on a 6900 XT under Windows 11, ~3 / ~0 us on Linux), and the
@@ -159,6 +159,13 @@
         for (auto& r : rec_of) r.store(-1, std::memory_order_relaxed);
         std::atomic<size_t> a_rec{0};   // 1 + the last entry whose copied event is recorded
         int64_t iss_waits = 0, iss_dedup = 0;
+        // Destruction is in reverse declaration order. Join before rec_of,
+        // a_rec or any of the counters captured by reference can be destroyed.
+        struct IssuerJoin {
+            std::atomic<bool>* stop;
+            std::thread* t;
+            ~IssuerJoin() { if (t->joinable()) { stop->store(true, std::memory_order_release); t->join(); } }
+        } issuer_join{&a_stop, &issuer};
         if (threaded_issue) {
             issuer = std::thread([&] {
                 strata::platform::name_this_thread("strata-issue");
@@ -168,22 +175,18 @@
                     auto ops = routed_stream::make_ops(
                         [&] { return a_consumed.load(std::memory_order_acquire); },
                         [&] { return a_stop.load(std::memory_order_acquire); },
-                        [&](int sl) { return cudaEventQuery(m.copied[sl]) != cudaErrorNotReady; },
+                        [&](int sl) {
+                            const auto rc = cudaEventQuery(m.copied[sl]);
+                            if (rc == cudaErrorNotReady) return false;
+                            if (!pf_copy_ok(rc, issue_error, "routed DMA query")) { stop_issue(); return false; }
+                            return true;
+                        },
                         [](const StreamEntry& en) { return en.job < 0; },
                         [&](size_t idx, int sl) {   // the copy of the loop below, unchanged
                             const StreamEntry& en = seq[idx];
                             const auto th = Clock::now();
-                            const size_t bytes = (size_t) lay0.blob_bytes(en.l);
-                            if (m.stage_live[sl]) cudaStreamWaitEvent(m.copy, m.used[m.used_of[sl]], 0);
-                            if (en.job < 0) {
-                                cudaMemcpyAsync(m.stage_dev[sl], en.blob, bytes, cudaMemcpyHostToDevice, m.copy);
-                                ++iss_dma;
-                            } else {
-                                const uint8_t* hb = m.stager->wait(en.job);
-                                cudaMemcpyAsync(m.stage_dev[sl], hb, bytes, cudaMemcpyHostToDevice, m.copy);
-                                m.stager->issued_one(en.job, m.copy);
-                            }
-                            cudaEventRecord(m.copied[sl], m.copy);
+                            if (!issue_direct(en, sl)) { stop_issue(); return; }
+                            if (en.job < 0) ++iss_dma;
                             m.stage_live[sl] = true;
                             iss_ms += ms_since(th);
                             ++iss_streamed;
@@ -195,7 +198,8 @@
                 int64_t last_rec = -1;   // sparse_copied: the last entry whose copied event is recorded
                 int prev_rel = -1;       // dedupe: the release event the copy stream waited on for the previous entry
                 auto record = [&](size_t i) {
-                    cudaEventRecord(m.copied[i % (size_t) m.ring], m.copy);
+                    if (!pf_copy_ok(cudaEventRecord(m.copied[i % (size_t) m.ring], m.copy),
+                                    issue_error, "sparse copied fence")) { stop_issue(); return; }
                     rec_of[i % (size_t) m.ring].store((int64_t) i, std::memory_order_release);
                     a_rec.store(i + 1, std::memory_order_release);
                     last_rec = (int64_t) i;
@@ -203,6 +207,7 @@
                 // before the issuer waits: what it issued is covered, so no consumer waits on an entry with no event
                 auto cover = [&](size_t idx) { if (sparse_copied && idx > 0 && last_rec < (int64_t) idx - 1) record(idx - 1); };
                 for (size_t idx = 0; idx < seq.size(); ++idx) {
+                    if (a_stop.load(std::memory_order_acquire)) return;
                     while (idx >= a_consumed.load(std::memory_order_acquire) + (size_t) m.ring) {
                         cover(idx);
                         if (a_stop.load(std::memory_order_acquire)) return;
@@ -222,24 +227,26 @@
                         if (copy_wait_dedupe && strata::prefill::copy_wait_dedupe_ok(idx, m.ring, MMQ_GROUP, rel, prev_rel)) {
                             ++iss_dedup;
                         } else {
-                            cudaStreamWaitEvent(m.copy, m.used[rel], 0);
+                            if (!pf_copy_ok(cudaStreamWaitEvent(m.copy, m.used[rel], 0), issue_error,
+                                            "expert slot wait")) { stop_issue(); return; }
                             ++iss_waits;
                         }
                         prev_rel = rel;
                     } else {
                         prev_rel = -1;
                     }
-                    if (en.job < 0) {
-                        cudaMemcpyAsync(m.stage_dev[sl], en.blob, bytes, cudaMemcpyHostToDevice, m.copy);
-                        ++iss_dma;
-                    } else {
+                    if (en.job >= 0) {
                         cover(idx);   // the stager may make the issuer wait
-                        const uint8_t* hb = m.stager->wait(en.job);
-                        cudaMemcpyAsync(m.stage_dev[sl], hb, bytes, cudaMemcpyHostToDevice, m.copy);
-                        m.stager->issued_one(en.job, m.copy);
+                        if (a_stop.load(std::memory_order_acquire)) return;
                     }
-                    if (!sparse_copied) cudaEventRecord(m.copied[sl], m.copy);
-                    else if (strata::prefill::copy_event_due(idx, seq.size(), copy_event_every)) record(idx);
+                    if (!pf_submit_blob(m, sl, en.blob, en.job, bytes, !sparse_copied, issue_error)) {
+                        stop_issue(); return;
+                    }
+                    if (en.job < 0) ++iss_dma;
+                    if (sparse_copied && strata::prefill::copy_event_due(idx, seq.size(), copy_event_every)) {
+                        record(idx);
+                        if (a_stop.load(std::memory_order_acquire)) return;
+                    }
                     m.stage_live[sl] = true;
                     iss_ms += ms_since(th);
                     ++iss_streamed;
@@ -251,27 +258,28 @@
         }
         // the consumer's side: entry k's copy is on the copy stream (the thread issued it), then k is given back
         auto wait_issued = [&](size_t k) {
-            if (!threaded_issue) return;
+            if (!threaded_issue) return issue_ok();
             while (a_issued.load(std::memory_order_acquire) <= k && !a_stop.load(std::memory_order_acquire))
                 std::this_thread::yield();
+            return issue_ok();
         };
         // the compute stream waits for entry k's copy: on its slot's event (`slot`, as before this switch existed), or
         // (sparse_copied) on the first recorded entry at or after it.  That event's slot cannot be re-recorded before k
         // is given back (the issuer stays a ring ahead).
         auto wait_copied = [&](size_t k, size_t slot) {
             if (!sparse_copied) {
-                cudaStreamWaitEvent(m.cs, m.copied[slot], 0);
-                return;
+                return pf_copy_ok(cudaStreamWaitEvent(m.cs, m.copied[slot], 0), err, "expert copy wait");
             }
             while (a_rec.load(std::memory_order_acquire) <= k && !a_stop.load(std::memory_order_acquire))
                 std::this_thread::yield();
             const size_t hi = a_rec.load(std::memory_order_acquire);
-            if (hi <= k || m.ring <= 0) return;
+            if (!issue_ok()) return false;
+            if (hi <= k || m.ring <= 0) { err = "prefill: missing expert copy fence"; return false; }
             // (hi - 1 is always recorded, so the last entry is only the fallback that covers k all the same)
             const size_t r = strata::prefill::copy_event_entry(k, hi, [&](size_t e) {
                 return rec_of[e % (size_t) m.ring].load(std::memory_order_acquire) == (int64_t) e;
             });
-            cudaStreamWaitEvent(m.cs, m.copied[r % (size_t) m.ring], 0);
+            return pf_copy_ok(cudaStreamWaitEvent(m.cs, m.copied[r % (size_t) m.ring], 0), err, "sparse copy wait");
         };
         size_t given_upto = 0;   // STRATA_I8_DEFER: the last count handed back to the stager
         auto give_back = [&](size_t upto) {
@@ -287,12 +295,9 @@
             give_back(consumed);
         };
         if (ps_on && m.pp != nullptr && m.pp->RP > 0) {
-            int pd = 0;
-            const bool have_pd = (cudaGetDevice(&pd) == cudaSuccess);
-            if (cudaSetDevice(m.pp->dev) == cudaSuccess) {
-                p_issue_until((size_t) m.pp->RP);
-                if (have_pd) cudaSetDevice(pd);
-            }
+            PeerDevice peer_device;
+            if (!peer_device.enter(m.pp->dev, err) || !p_issue_until((size_t) m.pp->RP) ||
+                !peer_device.restore(err)) return false;
         }
         host_setup_ms += ms_since(tsetup);
         bool normed = false;   // F-2: the previous half's write already normed R for this half (grs, xn16)

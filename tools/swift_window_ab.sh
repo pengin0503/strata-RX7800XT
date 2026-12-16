@@ -2,15 +2,41 @@
 # From repository root, clean env, Linux display, MemorySwapMax=0.
 # Run all arms serially. First-row dumps are diagnostic, not benchmark timings.
 set -euo pipefail
+# Keep the frozen replay independent of the last experimental arm, including
+# presence-only flags and the much larger full-window logit dump.
+for key in "${!STRATA_@}"; do unset "$key"; done
+unset HIP_LAUNCH_BLOCKING AMD_SERIALIZE_COPY AMD_SERIALIZE_KERNEL
 source tools/swift_quality_t1.env
 case ${SUITE:-early} in early|all|transfer|effort) ;; *) echo 'Use SUITE=early, all, transfer or effort' >&2; exit 2 ;; esac
-if (( $(awk 'NR>1 {s+=$4} END {print s+0}' /proc/swaps) )); then
-    echo 'Swap already in use' >&2
-    exit 1
+if [[ ${SUITE:-early} == transfer || ${SUITE:-early} == effort ]]; then
+    if (($#)) || [[ -n ${PAIR_QKV:-} ]]; then
+        echo 'transfer/effort choose their own arms and pair mode' >&2
+        exit 2
+    fi
+else
+    if (($# == 0)); then set -- p m m2 p2 mwide narrow; fi
+    seen=" "
+    for a in "$@"; do
+        case "$a" in p|p2|m|m2|mwide|narrow) ;; *) echo "Unknown arm $a" >&2; exit 2 ;; esac
+        [[ $seen != *" $a "* ]] || { echo "Duplicate arm $a" >&2; exit 2; }
+        seen+="$a "
+        if [[ -n ${PAIR_QKV:-} && ($a != mwide || ! $PAIR_QKV =~ ^[01]$) ]]; then
+            echo 'PAIR_QKV=0 or 1 requires just the mwide arm' >&2
+            exit 2
+        fi
+    done
 fi
+check_swap() {
+    local used
+    used=$(awk 'NR>1 {if ($4 !~ /^[0-9]+$/) exit 1; s+=$4} END {if (!NR) exit 1; print s+0}' /proc/swaps) || return 1
+    [[ $used == 0 ]] || { echo 'Swap already in use' >&2; return 1; }
+}
+swap_counts() { grep -E '^pswp(in|out) [0-9]+$' /proc/vmstat; }
+before=$(swap_counts)
+[[ $before =~ ^pswpin\ [0-9]+$'\n'pswpout\ [0-9]+$ ]] || { echo 'Missing swap counters' >&2; exit 1; }
+check_swap
+echo "$before"
 s=$HOME/models/heretic-iq3xxs
-d=$(mktemp -d /dev/shm/swift-window.XXXXXXXX)
-echo "Results in $d"
 side=build-linux-gfx1101-q4lite/native-lora
 adapter=()
 case ${TARGET:-base} in
@@ -19,6 +45,8 @@ case ${TARGET:-base} in
     stem) adapter=(--native-dense-gguf "$side/stem-rft-v4.gguf") ;;
     *) echo 'Use TARGET=base, fix or stem' >&2; exit 2 ;;
 esac
+d=$(mktemp -d /dev/shm/swift-window.XXXXXXXX)
+echo "Results in $d"
 echo "${TARGET:-base}" > "$d/target"
 context=32768
 if [[ ${SUITE:-early} == transfer ]]; then
@@ -41,10 +69,6 @@ for key in keys:
 print('QUIT')
 PY
 fi
-swap_counts() { grep '^pswp' /proc/vmstat; }
-before=$(swap_counts)
-echo "$before"
-if (($# == 0)); then set -- p m m2 p2 mwide narrow; fi
 for a in "$@"; do
     echo "Starting $a"
     case "$a" in
@@ -73,13 +97,14 @@ for a in "$@"; do
     else
         export STRATA_DUMP_FIRST_LOGITS="$d/$a"
     fi
-    build-linux-gfx1101-q4lite/strata --pack "$s/pack-heretic-iq3xxs" --native "$s/heretic-iq3xxs-trunk40.gguf" \
+    timeout --kill-after=15s 2h build-linux-gfx1101-q4lite/strata --pack "$s/pack-heretic-iq3xxs" --native "$s/heretic-iq3xxs-trunk40.gguf" \
       --ple-gguf "$HOME/models/qwen4-mix-s/Qwen4-35B-A3B-PLE-Q8_0.gguf" --ple-io direct \
       --expert-profile "$s/expert-profile-swift-heretic.bin" --expert-cache 6500 --expert-cache-per-layer \
       --resident-experts --kv int8 "${args[@]}" --suffix-draft 0 --pcie-frac 1 --lookup-max-t 0 \
       --adapt-every 0 --adapt-swaps 0 --prefill 16384 --max-context "$context" --greedy \
       --prompt-cache 0 --conversation-cache-mib 0 --conversation-cache-slots 0 --conversation-spill-mib 0 --serve \
-      < "$d/in" > "$d/$a.out" 2> "$d/$a.err" || { tail "$d/$a.err"; exit 1; }
+      < "$d/in" > "$d/$a.out" 2> "$d/$a.err" || { rc=$?; tail "$d/$a.err" >&2; exit "$rc"; }
+    check_swap
     [[ $(swap_counts) == "$before" ]] || { echo "Swap counters changed" >&2; exit 1; }
     if [[ ${SUITE:-early} == transfer ]]; then
         continue

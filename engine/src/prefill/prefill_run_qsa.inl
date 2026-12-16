@@ -229,11 +229,8 @@
                     // to fp16 (exactly what an fp16 store reads back); the agreement with the fp32 selection is
                     // printed cumulatively after each chunk's last QSA layer. Debug: syncs per layer.
                     if (run_idx_fp16_check) {
-                        static float *pooled16 = nullptr, *dead16 = nullptr;
-                        static int32_t* ids16 = nullptr;
-                        static size_t pooled16_cap = 0, dead16_cap = 0, ids16_cap = 0;
-                        static double shared = 0, cells = 0;
-                        static long long queries = 0, same = 0, sel_queries = 0;
+                        auto& [pooled16, dead16, ids16, pooled16_cap, dead16_cap, ids16_cap,
+                               shared, cells, queries, same, sel_queries] = index_probe;
                         const int64_t rows = st.idx_pooled_rows;
                         const size_t need_pooled = (size_t) rows * (size_t) s.idx_dim * 4u;
                         const size_t need_dead = (size_t) s.idx_dim * 4u;
@@ -262,12 +259,11 @@
                                                             ids16 + t0 * m.cap, m.cs);
                         }
                         std::vector<int32_t> a((size_t) (T * m.cap)), b((size_t) (T * m.cap));
-                        if (cudaMemcpyAsync(a.data(), m.sel_ids, a.size() * 4, cudaMemcpyDeviceToHost, m.cs) != cudaSuccess ||
-                            cudaMemcpyAsync(b.data(), ids16, b.size() * 4, cudaMemcpyDeviceToHost, m.cs) != cudaSuccess ||
-                            cudaStreamSynchronize(m.cs) != cudaSuccess) {
-                            err = "STRATA_IDX_FP16_CHECK: D2H copy failed";
-                            return false;
-                        }
+                        if (!finish_probe(
+                                pf_copy_ok(cudaMemcpyAsync(a.data(), m.sel_ids, a.size() * 4, cudaMemcpyDeviceToHost, m.cs),
+                                           err, "FP16 indexer reference") &&
+                                pf_copy_ok(cudaMemcpyAsync(b.data(), ids16, b.size() * 4, cudaMemcpyDeviceToHost, m.cs),
+                                           err, "FP16 indexer result"), "FP16 indexer check")) return false;
                         for (int64_t t = 0; t < T; ++t) {
                             const int64_t raw_w = m.steps_host[(size_t) (t * strata::kernels::kStepCount + strata::kernels::kStepWidth)];
                             const int64_t w = std::max<int64_t>(0, std::min<int64_t>(m.cap, raw_w));
@@ -300,19 +296,20 @@
                                 err = "STRATA_QSA_DUMP: D2H copy failed";
                                 return false;
                             }
-                            if (std::FILE* f = std::fopen(dump, "ab")) {
-                                const int32_t hdr[4] = {(int32_t) qsa_index, (int32_t) p0, (int32_t) T, (int32_t) m.cap};
-                                std::fwrite(hdr, 4, 4, f);
-                                std::fwrite(h.data(), 4, h.size(), f);
-                                if (std::getenv("STRATA_QSA_DUMP_STEPS") != nullptr) {
-                                    std::vector<int32_t> sv((size_t) (T * strata::kernels::kStepCount));
-                                    if (cudaMemcpyAsync(sv.data(), m.steps_dev, sv.size() * 4, cudaMemcpyDeviceToHost, m.cs) == cudaSuccess &&
-                                        cudaStreamSynchronize(m.cs) == cudaSuccess) {
-                                        std::fwrite(sv.data(), 4, sv.size(), f);
-                                    }
-                                }
-                                std::fclose(f);
+                            std::vector<int32_t> sv;
+                            if (std::getenv("STRATA_QSA_DUMP_STEPS") != nullptr) {
+                                sv.resize((size_t) (T * strata::kernels::kStepCount));
+                                if (!pf_copy_ok(cudaMemcpyAsync(sv.data(), m.steps_dev, sv.size() * 4,
+                                                               cudaMemcpyDeviceToHost, m.cs), err, "QSA dump steps") ||
+                                    !pf_copy_ok(cudaStreamSynchronize(m.cs), err, "QSA dump steps")) return false;
                             }
+                            std::FILE* f = std::fopen(dump, "ab");
+                            if (!f) { err = "STRATA_QSA_DUMP: open failed"; return false; }
+                            const int32_t hdr[4] = {(int32_t) qsa_index, (int32_t) p0, (int32_t) T, (int32_t) m.cap};
+                            const bool wrote = std::fwrite(hdr, 4, 4, f) == 4 &&
+                                std::fwrite(h.data(), 4, h.size(), f) == h.size() &&
+                                (sv.empty() || std::fwrite(sv.data(), 4, sv.size(), f) == sv.size());
+                            if (std::fclose(f) != 0 || !wrote) { err = "STRATA_QSA_DUMP: write failed"; return false; }
                         }
                     }
                     const strata::kernels::QsaAttnPools pools = staged ? pools_of(m.stage, m.ident_table)

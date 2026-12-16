@@ -30,6 +30,26 @@ double cost(int t) { return 19.0 + 10.5 * (t - 1); }   // ms per round, measured
 int main() {
     std::printf("draft_policy_test\n");
     {
+        const double table[] = {12, 15, 18};
+        DraftPolicy p(3);
+        p.observe(false, 1, 0, 0, 17.0);
+        p.set_fixed_costs(nullptr, 0);
+        check(p.cost_ms(1) == 1.0, "fixed: no table resets live timings to the built-in shape");
+        p.seed_costs(table, 3, 1.0);
+        check(p.cost_ms(2) == 1.35, "fixed: tuning seeding cannot replace frozen costs");
+        DraftPolicy chained(3);
+        chained.set_fixed_costs(table, 3);
+        strata::spec::CostFile cf;
+        cf.real[0] = 3;
+        cf.real_cost[0][1] = 12;
+        cf.real_cost[0][2] = 15;
+        chained.start_calibration(false, cf.real, cf.cal, cf.real_cost);
+        for (int i = 0; i < DraftPolicy::kCalibN; ++i) chained.observe_chain(2, 1, 2, 8, 18.5);
+        std::string why;
+        check(chained.calibrate(cf, why) && cf.real[0] == 7 && chained.fixed() && chained.cost_ms(3) == 18.5,
+              "calibration: real chained windows supply their full width's timing");
+    }
+    {
         DraftPolicy p(6);
         for (int i = 0; i < 50; ++i) p.observe(false, 4, 2, 0, cost(4));   // MTP windows of 4: 3 tokens each
         const DraftPolicy::Pick k = p.choose(4, 0, 0);
@@ -385,6 +405,22 @@ int main() {
             wrong.tables[0].resize(strata::spec::CostLearner::kMaxT + 1, 5.0);
             check(!strata::spec::write_cost_file(path, wrong, why), "file: oversized table rejected before replace");
             wrong = c;
+            for (double v : {0.0001, 99999.9999, 100000.0, 1e100}) {
+                wrong = c;
+                wrong.tables[0][0] = v;
+                check(!strata::spec::write_cost_file(path, wrong, why), "file: unrepresentable millisecond value rejected before replace");
+            }
+            wrong = c;
+            wrong.reqs = 1000001;
+            check(!strata::spec::write_cost_file(path, wrong, why), "file: preserve table on out-of-range request count");
+            wrong = c;
+            wrong.real[0] = 1;
+            wrong.real_cost[0][1] = 0.00001;
+            check(!strata::spec::write_cost_file(path, wrong, why), "file: real cost may not round to zero");
+            wrong = c;
+            wrong.cal[0][1] = {1, 2.0, 1, {-1.0}};
+            check(!strata::spec::write_cost_file(path, wrong, why), "file: malformed calibration values are not published");
+            wrong = c;
             wrong.fresh = true;
             check(!strata::spec::write_cost_file(path, wrong, why), "file: fresh checkpoint may not contain a table");
             check(strata::spec::read_cost_file(path, c.key, r, why) && r.tables[0] == c.tables[0],
@@ -397,6 +433,16 @@ int main() {
         check(r.tables[0].empty(), "file: partial data never escapes a failed load");
         { std::ofstream f(path, std::ios::binary | std::ios::trunc); f << "strata-draft-costs 2\nkey x\nbucket 0 15.1,\nend\n"; }
         check(!strata::spec::read_cost_file(path, "x", r, why), "file: an empty final entry is not a valid cost");
+        for (auto field : {"reqs 5x", "reqs 4294967296", "real 0 -1", "real 0 65536", "real 0 3junk",
+                           "rc 0 1 1.0x", "cal 0 2 3 12.0 4 4", "cal 0 2 1 2.0 2 2",
+                           "cal 0 2 1 2.0 text", "cal 0 2 1 2.0 -1", "cal 0 1 2 5.0 1 nan",
+                           "bucket 0 43", "bucket 1.25", "pcie 1e-900", "share 0.1\nshare 0.9",
+                           "end\nbucket 1 0.4"}) {
+            { std::ofstream f(path, std::ios::binary | std::ios::trunc);
+              f << "strata-draft-costs 2\nkey x\nbucket 0 15.1,18\n" << field << "\nend\n"; }
+            check(!strata::spec::read_cost_file(path, "x", r, why) && r.tables[0].empty() && r.key.empty(),
+                  "file: bogus metadata cannot silently distort a learned table");
+        }
         { std::ofstream f(path, std::ios::binary | std::ios::trunc); f << "strata-draft-costs 2\nkey x\nbucket 0 15.1,abc\nend\n"; }
         check(!strata::spec::read_cost_file(path, "x", r, why), "file: a malformed table is not loaded");
         check(strata::spec::write_cost_file(path, c, why) && strata::spec::read_cost_file(path, c.key, r, why), "file: a bad file is replaced whole");

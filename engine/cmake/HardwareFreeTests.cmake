@@ -78,6 +78,7 @@ if(STRATA_BUILD_HARDWARE_FREE_TESTS)
     ple_stream_gather_test
     ple_job_order_test
     q4_ple_hash_test
+    safetensors_read_test
     ple_retired_pages_test
     ple_keepalive_test
     hipblaslt_workspace_test

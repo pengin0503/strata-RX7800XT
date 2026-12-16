@@ -91,18 +91,19 @@ jobs:
     runs-on: ubuntu-latest
     # Preserve the existing required check name. Fail rather than passing
     # or being skipped when a prerequisite fails or is unexpectedly skipped.
-    needs: [host-python, host-cmake, host-sanitizers]
+    needs: [host-python, host-cmake, host-sanitizers, swift-campaign-tests]
     if: ${{ always() }}
 
     steps:
       - name: Require all isolated checks
         env:
+          SWIFT_CAMPAIGN: ${{ needs.swift-campaign-tests.result }}
           HOST_PYTHON: ${{ needs.host-python.result }}
           HOST_CMAKE: ${{ needs.host-cmake.result }}
           HOST_SANITIZERS: ${{ needs.host-sanitizers.result }}
         run: |
           set -eu
-          for result in "$HOST_PYTHON" "$HOST_CMAKE" "$HOST_SANITIZERS"; do
+          for result in "$SWIFT_CAMPAIGN" "$HOST_PYTHON" "$HOST_CMAKE" "$HOST_SANITIZERS"; do
             if [ "$result" != success ]; then
               echo "Required hardware-free checks did not all succeed." >&2
               exit 1

@@ -52,6 +52,60 @@ bool finish_pending(Landing state, std::vector<std::pair<int32_t, int32_t>>& pen
     return true;
 }
 
+// A prompt scratch loan can have no resident experts in the affected
+// region. Its left-hand neighbour still needs the boundary scrub.
+template<class Part>
+bool has_loan(const Part& p) { return p.lent_chunk > 0 || !p.lent.empty(); }
+
+// Do not release source buffers or commit any residency change on partial
+// success. Even a failed submit may have already queued work on that card.
+template<class Parts, class Issue, class Wait, class Commit>
+bool drain_loans(Parts& parts, bool serial, Issue issue, Wait wait, Commit commit) {
+    bool ok = true;
+    size_t issued_end = 0;
+    for (auto& p : parts) {
+        ++issued_end;
+        if (!has_loan(p)) continue;
+        ok = issue(p);
+        if (serial && !wait(p)) ok = false;
+        if (!ok) break;
+    }
+    if (!serial) {
+        size_t i = 0;
+        for (auto& p : parts) {
+            if (i++ == issued_end) break;
+            if (has_loan(p) && !wait(p)) ok = false;
+        }
+    }
+    if (ok) for (auto& p : parts) if (has_loan(p)) commit(p);
+    return ok;
+}
+
+// Administrative VRAM grow, outside the decode loop. Stage decisions in
+// isolation, including alternative expert picks, and preserve the original
+// evictions for a retry. The driver holds resident.data(): never swap it.
+enum class RefillStep { placed, defer, failed };
+enum class RefillStatus { ready, retry, failed };
+template<class Issue, class Wait>
+RefillStatus refill_evicted(std::vector<int32_t>& resident,
+                            std::vector<std::pair<int32_t, int32_t>>& evicted,
+                            Issue issue, Wait wait) {
+    if (evicted.empty()) return RefillStatus::ready;
+    auto staged = resident;
+    std::vector<std::pair<int32_t, int32_t>> keep;
+    keep.reserve(evicted.size());
+    for (const auto& [i, slot] : evicted) {
+        const auto step = issue(staged, i, slot);
+        if (step == RefillStep::failed)
+            return wait() ? RefillStatus::retry : RefillStatus::failed;
+        if (step == RefillStep::defer) keep.emplace_back(i, slot);
+    }
+    if (!wait()) return RefillStatus::failed;
+    std::copy(staged.begin(), staged.end(), resident.begin());
+    evicted.swap(keep);
+    return RefillStatus::ready;
+}
+
 // Single shot has already reserved the entire generation's K/V and refilled
 // the prompt loan. Unlike serve, its cache cannot shrink at a later request.
 inline bool track_cli(int every, int limit, int64_t slots, const std::vector<int32_t>& resident) {

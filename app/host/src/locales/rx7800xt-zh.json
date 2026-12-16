@@ -109,6 +109,7 @@
   "optinToggleLabel": "切换 {0}",
   "abSectionTitle": "配对 A/B 基准测试与胜出项应用",
   "abSectionSub": "将每个可选标志与基线对比，并校验位级一致与 0-SSD 门限。",
+  "abModelPath": "MIX1 模型绝对路径（仅限 .mix，不支持 Swift GGUF）",
   "abRunBtn": "运行配对 A/B",
   "abDryRunBtn": "空跑检查",
   "abRunStarted": "已启动配对 A/B 基准测试。",

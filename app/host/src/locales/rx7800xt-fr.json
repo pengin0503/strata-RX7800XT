@@ -109,6 +109,7 @@
   "optinToggleLabel": "Basculer {0}",
   "abSectionTitle": "Benchmark A/B apparié et gagnants",
   "abSectionSub": "Compare chaque indicateur optionnel à la base avec contrôles bit-exact et 0-SSD.",
+  "abModelPath": "Chemin absolu du modèle MIX1 (.mix, pas Swift GGUF)",
   "abRunBtn": "Lancer A/B apparié",
   "abDryRunBtn": "Vérification à blanc",
   "abRunStarted": "Benchmark A/B apparié démarré.",

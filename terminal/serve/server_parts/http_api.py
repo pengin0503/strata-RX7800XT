@@ -574,6 +574,8 @@ def handle_post_lora_route(engine, payload) -> tuple[int, dict]:
             messages=messages,
             has_images=has_images,
         )
+    except IndexError as exc:
+        return _error_response(404, str(exc), "not_found_error")
     except ValueError as exc:
         return _error_response(400, str(exc))
     except (NotImplementedError, EngineDied, RuntimeError) as exc:
@@ -582,7 +584,7 @@ def handle_post_lora_route(engine, payload) -> tuple[int, dict]:
     return 200, routed
 
 
-def _maybe_auto_route_request(engine, req: dict) -> dict | None:
+def _maybe_auto_route_request(engine, req: dict, *, validate_only=False) -> dict | None:
     """Opt-in per-request LoRA routing when ``auto_route_loras: true`` (default OFF)."""
     if not isinstance(req, dict) or req.get("auto_route_loras") is not True:
         return None
@@ -594,14 +596,28 @@ def _maybe_auto_route_request(engine, req: dict) -> dict | None:
     )
     if not supports_lora:
         return None
+    if getattr(engine, "batch", 0):
+        # Adapter scales are process-global. Batch slots run concurrently
+        # without the service FIFO and cannot each own a different route.
+        raise ValueError("auto_route_loras requires a single-request engine")
 
     messages = req.get("messages")
-    if messages is None and isinstance(req.get("input"), list):
-        messages = req.get("input")
-    has_images = bool(req.get("has_images", False))
+    if messages is None:
+        data = req.get("input")
+        if isinstance(data, list):
+            messages = data
+        elif isinstance(data, str):
+            messages = [{"role": "user", "content": data}]
+    elif not isinstance(messages, list):
+        raise ValueError("'messages' must be a list")
+    has_images = req.get("has_images", False)
+    if not isinstance(has_images, bool):
+        raise ValueError("'has_images' must be a boolean")
     task_intent = req.get("task_intent")
     if task_intent is not None and not isinstance(task_intent, str):
-        task_intent = None
+        raise ValueError("'task_intent' must be a string")
+    if validate_only:
+        return None
     return engine_route_loras(
         engine,
         task_intent=task_intent,
@@ -706,11 +722,11 @@ class _CoalescingSseWfile:
         self._interval_s = float(interval_s)
         self._max_bytes = int(max_bytes)
         self._buf = bytearray()
-        self._last_flush = 0.0  # flush first SSE frame immediately (0ms TTFT overhead)
+        self._last_flush = -math.inf  # flush first SSE frame immediately (0ms TTFT overhead)
         self._lock = threading.Lock()
 
     def write(self, data: bytes | bytearray | memoryview) -> int:
-        view = memoryview(data)
+        view = memoryview(data).cast("B")
         n = len(view)
         if n == 0:
             return 0
@@ -730,9 +746,16 @@ class _CoalescingSseWfile:
         return n
 
     def _drain_locked(self, now: float | None = None) -> None:
-        if self._buf:
-            self._raw.write(self._buf)
-            self._buf.clear()
+        if not self._buf:
+            self._raw.flush()
+            return
+        # SocketWriter writes everything; file-like proxies may only accept
+        # a prefix. Never clear unread bytes, or replay already written bytes.
+        while self._buf:
+            n = self._raw.write(self._buf)
+            if not n or n < 0:
+                raise BlockingIOError("SSE writer made no progress")
+            del self._buf[:n]
         self._raw.flush()
         self._last_flush = time.monotonic() if now is None else now
 
@@ -900,7 +923,10 @@ def _wrap_lora_routes(handler_cls):
                 if self._blocked_by_guards(auth_first=False):
                     return
                 try:
-                    raw = self._peek_and_replay_body()
+                    # The native handler validates the original JSON and
+                    # routes only inside the admitted inference turn. Keep
+                    # replay solely for third-party handlers without that hook.
+                    raw = None if getattr(self, "_routes_inside_turn", False) else self._peek_and_replay_body()
                 except BadBody as exc:
                     code, body = _error_response(exc.status, str(exc))
                     _send_lora_json(self, code, body)
@@ -917,6 +943,8 @@ def _wrap_lora_routes(handler_cls):
                         def _do_auto_route():
                             try:
                                 return 200, _maybe_auto_route_request(engine, req) or {}
+                            except IndexError as exc:
+                                return _error_response(404, str(exc), "not_found_error")
                             except ValueError as exc:
                                 return _error_response(400, str(exc))
                             except (NotImplementedError, EngineDied, RuntimeError) as exc:

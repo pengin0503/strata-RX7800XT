@@ -78,62 +78,9 @@ def prepare_mix_serve_launch(
     exe: str,
     base_env: dict | None = None,
 ) -> tuple[list[str], dict[str, str]]:
-    """Build sanitized ``strata-mix --serve`` args (without leading binary/--serve) and env."""
-    from serve import mix_serve_adapter
-
-    model_path = str(cfg.get("model") or cfg.get("mix_model") or "")
-    ple_path = str(cfg.get("ple") or cfg.get("ple_path") or "")
-    raw_ctx = cfg.get("n_ctx") or cfg.get("ctx") or cfg.get("max_context") or 32768
-    n_ctx = 32768 if isinstance(raw_ctx, bool) else int(raw_ctx)
-    kv_format = str(cfg.get("kv_format") or cfg.get("kv") or "auto")
-    os_profile = str(
-        cfg.get("os_profile")
-        or ("win11-wddm" if sys.platform == "win32" else "linux-headless")
-    )
-    frspec_profile = str(cfg.get("frspec_profile") or "default")
-    sampling = cfg.get("sampling") if isinstance(cfg.get("sampling"), dict) else {}
-    raw_temp = sampling.get("temperature", cfg.get("temperature", 0.6))
-    if isinstance(raw_temp, bool) or raw_temp is None:
-        temperature = 0.6
-    else:
-        try:
-            temperature = float(raw_temp)
-            if not math.isfinite(temperature) or temperature < 0.0:
-                temperature = 0.6
-        except (TypeError, ValueError):
-            temperature = 0.6
-    default_chunk = (
-        4096
-        if mix_serve_adapter.normalize_os_profile(os_profile) in ("linux-headless", "linux-display")
-        else 2048
-    )
-    raw_chunk = cfg.get("prefill_chunk")
-    requested_chunk = default_chunk if (raw_chunk is None or isinstance(raw_chunk, bool) or raw_chunk == 0) else int(raw_chunk)
-    raw_hip_graph = cfg.get("use_hip_graph")
-    use_hip_graph = (sys.platform != "win32") if raw_hip_graph is None else bool(raw_hip_graph)
-
-    plan = mix_serve_adapter.build_mix_serve_plan(
-        binary_path=exe,
-        model_path=model_path,
-        ple_path=ple_path,
-        n_ctx=n_ctx,
-        kv_format=kv_format,
-        os_profile=os_profile,
-        frspec_profile=frspec_profile,
-        temperature=temperature,
-        enable_mtp_rejection_sampling=bool(cfg.get("mtp_rejection_sampling", True)),
-        requested_prefill_chunk=requested_chunk,
-        use_hip_graph=use_hip_graph,
-        base_env=base_env,
-    )
-    # StrataEngine prepends `[exe, "--serve", *args]`, so strip the leading binary and "--serve".
-    args = [a for a in plan.argv[1:] if a != "--serve"]
-    env = dict(plan.env)
-    for k in plan.unset_env:
-        env.pop(k, None)
-    env = apply_mix_track1_4_env(cfg, env)
-    env = ensure_rocm_ld_library_path(env, exe=exe)
-    return args, env
+    """Compatibility entry point; also keep the LoRA launch metadata in sync."""
+    from serve.server_parts.engines import prepare_mix_serve_launch as launch
+    return launch(cfg, exe, base_env)
 
 
 TRACK14_BOOL_FLAG_MAP: dict[str, str] = {
@@ -311,7 +258,11 @@ def matching_tokens(a, b, limit: int, block: int = 4096) -> int:
     one differing block needs scalar checks, even for mixed types.
     """
     n = min(limit, len(a), len(b))
-    if n <= 0 or a is b:
+    if block <= 0:
+        raise ValueError("block must be positive")
+    if n <= 0:
+        return 0
+    if a is b:
         return n
     if a[0] != b[0]:
         return 0
@@ -335,7 +286,7 @@ def validate_resume_prefix_extension(
     reported_reused: int,
 ) -> int:
     """Enforce strict prefix-extension check for ``RESUME n`` before trusting reused count."""
-    if isinstance(reported_reused, bool) or reported_reused <= 0 or not prev_tokens or not prompt_tokens:
+    if type(reported_reused) is not int or reported_reused <= 0 or not prev_tokens or not prompt_tokens:
         return 0
     if reported_reused > len(prev_tokens) or reported_reused > len(prompt_tokens):
         return 0

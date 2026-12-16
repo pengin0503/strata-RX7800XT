@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <span>
 #include <string>
+#include <vector>
 
 namespace strata::tp {
 // One runtime per process. GPU objects must be destroyed before finish().
@@ -31,6 +32,8 @@ private:
     bool finished_ = false;
     uint64_t sequence_ = 0;
     std::chrono::milliseconds timeout_;
+    std::vector<int> gather_offsets_;  // funneled, reused only after the preceding gather completes
+    void require_active() const;
     void check(int result, const char* operation);
     std::string message(const std::string& rank_zero_text, bool idle);
     void wait(MPI_Request&, const char* operation, bool idle = false, bool short_poll = false);

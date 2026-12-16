@@ -573,6 +573,24 @@ def _finite_pos(value) -> float | None:
     return _finite_nonneg(value) or None
 
 
+def _usage_count(value, fallback=0):
+    """Engine counters are nonnegative whole numbers, never flags."""
+    if type(value) is int and 0 <= value < (1 << 63):
+        return value
+    if isinstance(value, float) and value.is_integer() and 0 <= value < (1 << 63):
+        return int(value)
+    return fallback
+
+
+def usage_counts(done, prompt_tokens):
+    """Shared chat/Responses token totals and subset bounds at the wire."""
+    prompt = _usage_count(done.get("prompt_tokens"), _usage_count(prompt_tokens))
+    generated = _usage_count(done.get("completion_tokens"))
+    cached = min(prompt, _usage_count(done.get("reused")))
+    reasoning = min(generated, _usage_count(done.get("reasoning_tokens")))
+    return prompt, generated, cached, reasoning
+
+
 def _count(value) -> int:
     return int(_finite_nonneg(value) or 0)
 

@@ -60,8 +60,11 @@ inline std::optional<uint64_t> seed(const char* s) {
 inline std::optional<float> request_float(const char* s) {
     if (!s) return std::nullopt;
     char* end = nullptr;
+    errno = 0;
     const float v = std::strtof(s, &end);
-    if (end == s || *end || !std::isfinite(v)) return std::nullopt;
+    // A positive temperature underflowing to zero silently switches to greedy.
+    // Keep representable subnormals, for which strtof may also set ERANGE.
+    if (end == s || *end || !std::isfinite(v) || (v == 0.0f && errno == ERANGE)) return std::nullopt;
     return v;
 }
 

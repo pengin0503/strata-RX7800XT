@@ -23,11 +23,23 @@ struct ServeCommands {
     // A repeated STOP never becomes an independent command.
     bool push(std::string&& line) {
         if (line == "STOP") {
-            if (!lines.empty() && lines.back() == "STOP") return false;
-            if (lines.empty() || !generation(lines.back())) {
-                stop_req.store(true);
-                return false;
+            // A coalesced read can have a slot control between GEN and its
+            // STOP. Leave those controls in order and tag the queued GEN,
+            // rather than cancelling an unrelated, currently live request.
+            auto at = lines.end();
+            while (at != lines.begin()) {
+                const auto& prev = *(at - 1);
+                if (prev == "STOP") return false;
+                if (generation(prev)) {
+                    lines.insert(at, std::move(line));
+                    return true;
+                }
+                if (prev.rfind("BSTOP ", 0) != 0 && prev.rfind("BYIELD ", 0) != 0 &&
+                    prev.rfind("BCO ", 0) != 0) break;
+                --at;
             }
+            stop_req.store(true);
+            return false;
         }
         lines.push_back(std::move(line));
         return true;

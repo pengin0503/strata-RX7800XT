@@ -132,6 +132,22 @@ std::vector<Kv> base_qwen35moe(uint64_t block_count, Kv head_count_kv, bool incl
 int main() {
     TempDir d;
 
+    {
+        auto invalid = [&](const Kv& replacement) {
+            auto keys = base_qwen35moe(40, kv_u32("qwen35moe.attention.head_count_kv", 2), true, 0, false);
+            for (auto& k : keys) if (k.key == replacement.key) k = replacement;
+            const auto p = d.path / "shape.gguf";
+            write_gguf(p, keys);
+            const strata::GgufFile f(p.string());
+            return !strata::check_architecture_qwen35moe(f).empty();
+        };
+        check(invalid(kv_u32("qwen35moe.expert_used_count", 257)), "more selected experts than available");
+        check(invalid(kv_u32("qwen35moe.attention.head_count_kv", 3)), "uneven grouped-query attention");
+        check(invalid(kv_u32("qwen35moe.embedding_length", 0)), "zero embedding length");
+        check(invalid(kv_u32("qwen35moe.ssm.inner_size", 4095)), "inconsistent state and value widths");
+        check(invalid(kv_u32("qwen35moe.attention.value_length", 128)), "inconsistent K/V lengths");
+    }
+
     // 1. Scalar head_count_kv = 2 (control, with MTP)
     {
         const fs::path p = d.path / "scalar.gguf";

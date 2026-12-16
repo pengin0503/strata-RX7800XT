@@ -8,6 +8,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
     const bool forced_single = force_single_, forced_planned = force_planned_;
     Impl& m = *impl_;
     const core::OnDevice on_device(m.device);
+    PrefillCopyGuard copy_guard{m.cs, m.copy, m.cpu_x_stream};
     // the stall report asks this stream (the one the waits below block on) whether its work is done (#5718 follow-up)
     const core::WatchedStream watched("the prompt's GPU work", (void*) m.cs, m.device);
     const core::ModelGeometry& g = *m.g;
@@ -108,17 +109,19 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
     struct HelpScope {
         Impl& m;
         bool on;
+        const PrefillCopyGuard& guard;
         ~HelpScope() {
-            if (!on) return;
+            if (!on && guard.complete) return;
             if (m.pp != nullptr) {
+                if (m.pp->x_stream) (void) cudaStreamSynchronize(m.pp->x_stream);
                 const core::OnDevice d(m.pp->dev);
                 if (m.pp->s_cp != nullptr) (void) cudaStreamSynchronize(m.pp->s_cp);
                 if (m.pp->s_out != nullptr) (void) cudaStreamSynchronize(m.pp->s_out);
                 if (m.pp->s != nullptr) (void) cudaStreamSynchronize(m.pp->s);
             }
-            std::swap(m.pp, m.help_pp);
+            if (on) std::swap(m.pp, m.help_pp);
         }
-    } help_scope{m, helped};
+    } help_scope{m, helped, copy_guard};
     PfTimer pt;
     PeTimer pe;
     if (m.pp) pe.dev = m.pp->dev; else pe.on = false;
@@ -309,6 +312,27 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
     const int run_pf_batch_ov = env_cfg::pf_batch_override();
     const bool run_pf_batch_rel = env_cfg::pf_fused_batch_rel();
     const bool run_fr_env = fewrows_switch(std::getenv("STRATA_PF_FEWROWS"), gp100_fp16_default(env_cfg::prefill_mmq_raw()));
+    // The diagnostics belong to this invocation, not the process or the
+    // first device that happened to run a probe.
+    int upmix_checks_done = 0, cvec_checks_done = 0;
+    int64_t nan_reported = -1;
+    struct IndexProbe {
+        float *pooled = nullptr, *dead = nullptr;
+        int32_t* ids = nullptr;
+        size_t pooled_cap = 0, dead_cap = 0, ids_cap = 0;
+        double shared = 0, cells = 0;
+        long long queries = 0, same = 0, sel_queries = 0;
+        ~IndexProbe() {
+            if (pooled) (void) cudaFree(pooled);
+            if (dead) (void) cudaFree(dead);
+            if (ids) (void) cudaFree(ids);
+        }
+    } index_probe;
+    // Drain even a partially submitted batch before local vectors die.
+    auto finish_probe = [&](bool submitted, const char* name) {
+        const auto rc = cudaStreamSynchronize(m.cs);
+        return submitted && pf_copy_ok(rc, err, name);
+    };
     const int run_hc_upmix_checks = [] { const char* e = std::getenv("STRATA_HC_UPMIX_CHECK"); return e ? std::atoi(e) : 0; }();
     const int run_cvec_fuse_checks = [] { const char* e = std::getenv("STRATA_CVEC_FUSE_CHECK"); return e ? std::atoi(e) : 0; }();
     const bool run_sel_overlap = std::getenv("STRATA_SEL_OVERLAP") != nullptr;
@@ -610,17 +634,18 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
 #endif
                 if (!upmixed && upmix_ok && wu->data) {
                     const int want_checks = run_hc_upmix_checks;
-                    static int done_checks = 0;
+                    int& done_checks = upmix_checks_done;
                     if (want_checks > done_checks) {
                         ++done_checks;
                         if (!bf16_proj(m.gemm, wu, m.lo16, m.gated, T, su, err)) return false;
                         gr_mix_r(m.R, m.grs, (const float*) wn->data, m.gated, m.mixed, m.mixed_bf, T, m.cs, m.mixed_h);
                         std::vector<float> ref((size_t) T * N), got((size_t) T * N);
-                        (void) cudaMemcpyAsync(ref.data(), m.mixed, ref.size() * 4, cudaMemcpyDeviceToHost, m.cs);
+                        if (!pf_copy_ok(cudaMemcpyAsync(ref.data(), m.mixed, ref.size() * 4, cudaMemcpyDeviceToHost, m.cs),
+                                        err, "HC upmix reference")) return false;
                         upmixed = gr_upmix(m.lo16, (const uint16_t*) wu->data, m.R, m.grs, (const float*) wn->data,
                                            mixed_out, m.mixed_bf, m.mixed_h, T, m.cs);
-                        (void) cudaMemcpyAsync(got.data(), m.mixed, got.size() * 4, cudaMemcpyDeviceToHost, m.cs);
-                        (void) cudaStreamSynchronize(m.cs);
+                        if (!finish_probe(pf_copy_ok(cudaMemcpyAsync(got.data(), m.mixed, got.size() * 4, cudaMemcpyDeviceToHost, m.cs),
+                                                     err, "HC upmix result"), "HC upmix check")) return false;
                         double e2 = 0, r2 = 0, emax = 0;
                         for (size_t i = 0; i < ref.size(); ++i) {
                             const double dd = (double) got[i] - ref[i];
@@ -699,7 +724,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     pt.mark(kPfCombine, cs);
                     if (cpu_fut.valid()) {
                         if (run_cpu_share_env < 0.0 && m.cpu_ev[1] != nullptr) (void) cudaEventRecord(m.cpu_ev[1], m.cs);
-                        if (!cpu_fut.get()) { err = "prefill: a CPU expert has no blob"; return false; }
+                        if (!cpu_fut.get()) { err = "prefill: CPU expert activation transfer failed"; return false; }
                         if (run_cpu_share_env < 0.0 && n_stream > n_cpu) {
                             m.cpu_pend = true;
                             m.pend_cpu_ms = cpu_ms;
@@ -708,14 +733,14 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         }
                         stats_.cpu_share = run_cpu_share_env >= 0.0 ? run_cpu_share_env : m.cpu_share_now;
                         const int64_t r0c = cpu_at;
-                        (void) cudaMemcpyAsync(m.Dm + (size_t) r0c * N, m.cpu_rows, (size_t) rows_cpu * N * sizeof(float),
-                                              cudaMemcpyHostToDevice, m.cs);
+                        if (!pf_copy_ok(cudaMemcpyAsync(m.Dm + (size_t) r0c * N, m.cpu_rows, (size_t) rows_cpu * N * sizeof(float),
+                                                       cudaMemcpyHostToDevice, m.cs), err, "CPU expert output upload")) return false;
                         if (use_mmq && !fused_l && !fz_staged_l && lay.native && lay.fmt[(size_t) l].tail_off)
-                            (void) cudaMemcpyAsync(m.row_sd + r0c, m.cpu_ones, (size_t) rows_cpu * sizeof(float),
-                                                  cudaMemcpyHostToDevice, m.cs);
+                            if (!pf_copy_ok(cudaMemcpyAsync(m.row_sd + r0c, m.cpu_ones, (size_t) rows_cpu * sizeof(float),
+                                                           cudaMemcpyHostToDevice, m.cs), err, "CPU expert scales upload")) return false;
                         stats_.experts_cpu += n_cpu;
                     } else if (cpu_x_async) {
-                        (void) cudaStreamWaitEvent(m.cs, m.cpu_x_done, 0);
+                        if (!pf_copy_ok(cudaStreamWaitEvent(m.cs, m.cpu_x_done, 0), err, "CPU expert activation wait")) return false;
                     }
                     if (cpu_set >= 0 && n_stream > 0 && (!cpu_arm || n_cpu > 0) && !cpu_cold) {
                         if (m.cpu_wall[2 * cpu_set + 1] != nullptr) (void) cudaEventRecord(m.cpu_wall[2 * cpu_set + 1], m.cs);
@@ -725,7 +750,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         m.pend_wall_n = n_stream;
                     }
                     if (peer_now) {
-                        (void) cudaStreamWaitEvent(m.cs, m.pp->ev_done, 0);
+                        if (!pf_copy_ok(cudaStreamWaitEvent(m.cs, m.pp->ev_done, 0), err, "peer expert completion wait")) return false;
                         if (!m.pp->p2p && !m.pp->sums)
                             copy_f32_wide(m.Dm + (size_t) m.pp->back_at * N, m.pp->host_rows, m.pp->back_rows * N, m.cs);
                     }
@@ -767,7 +792,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         const int64_t bgu = fused_l || fz_staged_l || m.group_cap > 0 ? 0 : bad(m.GU, gpu_rows * kFF2), bdm = bad(m.Dm, T * K * N),
                                       bbo = bad(m.bo, T * N), bsh = bad(m.shared, T * N), bsg = bad(m.sg, T), bw = bad(m.w, T * K);
                         const int64_t bh = m.H && !fused_l && !fz_staged_l && m.group_cap == 0 ? bad(m.H, gpu_rows * kFF) : -1;
-                        static int64_t reported = -1;
+                        int64_t& reported = nan_reported;
                         if ((bgu || bdm || bbo || bsh || bsg || bw || bh > 0) && reported != stats_.chunks) {
                             reported = stats_.chunks;
                             std::fprintf(stderr, "strata dbg: layer %lld (mmq %d, types %d/%d, %zu experts): non-finite GU %lld "
@@ -795,7 +820,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 }
                 if (wnn && cv_fused) {
                     const int want_checks = run_cvec_fuse_checks;
-                    static int done_checks = 0;
+                    int& done_checks = cvec_checks_done;
                     if (want_checks > done_checks) {
                         ++done_checks;
                         float *Rc = nullptr, *rc = nullptr;
@@ -813,7 +838,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                                   strata::kernels::cvec().mode, (const float*) wnn->data, EPS, m.grs,
                                                   m.xn16, T, m.cs, m.xn16_lo, ldx, xf16);
                         } else {
-                            (void) cudaMemcpyAsync(Rc, m.R, (size_t) T * D * 4, cudaMemcpyDeviceToDevice, m.cs);
+                            if (!pf_copy_ok(cudaMemcpyAsync(Rc, m.R, (size_t) T * D * 4, cudaMemcpyDeviceToDevice, m.cs),
+                                            err, "CVEC reference")) {
+                                (void) cudaFree(Rc); (void) cudaFree(rc); (void) cudaFree(xc);
+                                return false;
+                            }
                             gr_write(Rc, m.bo, m.inj, HC, T, m.cs);
                             strata::kernels::cvec_apply(Rc, l, T, D, nullptr, 0, nullptr, 0, false, m.cs);
                             gr_norm_rs(Rc, (const float*) wnn->data, EPS, rc, xc, T, m.cs, nullptr, D, xf16);
@@ -822,14 +851,17 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                                   m.xn16, T, m.cs, m.xn16_lo, ldx, xf16);
                             std::vector<float> a((size_t) T * D), b((size_t) T * D), ra((size_t) T * HC), rb((size_t) T * HC);
                             std::vector<uint16_t> xa((size_t) T * D), xb((size_t) T * D);
-                            (void) cudaMemcpyAsync(a.data(), m.R, a.size() * 4, cudaMemcpyDeviceToHost, m.cs);
-                            (void) cudaMemcpyAsync(b.data(), Rc, b.size() * 4, cudaMemcpyDeviceToHost, m.cs);
-                            (void) cudaMemcpyAsync(ra.data(), m.grs, ra.size() * 4, cudaMemcpyDeviceToHost, m.cs);
-                            (void) cudaMemcpyAsync(rb.data(), rc, rb.size() * 4, cudaMemcpyDeviceToHost, m.cs);
-                            (void) cudaMemcpyAsync(xa.data(), m.xn16, xa.size() * 2, cudaMemcpyDeviceToHost, m.cs);
-                            (void) cudaMemcpyAsync(xb.data(), xc, xb.size() * 2, cudaMemcpyDeviceToHost, m.cs);
-                            (void) cudaStreamSynchronize(m.cs);
+                            auto read = [&](auto& out, const auto* src) {
+                                return pf_copy_ok(cudaMemcpyAsync(out.data(), src, out.size() * sizeof(out[0]),
+                                                                  cudaMemcpyDeviceToHost, m.cs), err, "CVEC check");
+                            };
+                            // Candidate rows can be padded. Only the active D words are comparable.
+                            const bool ok = finish_probe(read(a, m.R) && read(b, Rc) && read(ra, m.grs) && read(rb, rc) &&
+                                pf_copy_ok(cudaMemcpy2DAsync(xa.data(), D * 2, m.xn16, ldx * 2, D * 2, T,
+                                                            cudaMemcpyDeviceToHost, m.cs), err, "CVEC rows") &&
+                                read(xb, xc), "CVEC check");
                             (void) cudaFree(Rc); (void) cudaFree(rc); (void) cudaFree(xc);
+                            if (!ok) return false;
                             std::fprintf(stderr, "strata: STRATA_CVEC_FUSE_CHECK layer %lld T %lld: R %s, rs %s, xn16 %s\n",
                                          (long long) l, (long long) T,
                                          std::memcmp(a.data(), b.data(), a.size() * 4) ? "DIFFERS" : "identical",
@@ -889,9 +921,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         std::fprintf(stderr, "strata prefill: compact Upmix mode=%d matrices=%llu rows=%llu restored=%llu stock=%llu direct=%llu\n",
                      int(run_hc_upmix_q8), (unsigned long long) hc_compact_uses, (unsigned long long) hc_compact_rows,
                      (unsigned long long) hc_restores, (unsigned long long) hc_stock_upmix, (unsigned long long) hc_direct_upmix);
-    ss.ple_prev[0] = prev[0];
-    ss.ple_prev[1] = prev[1];
     dense_qsa.report();
     #include "prefill_run_post.inl"
+    ss.ple_prev[0] = prev[0];
+    ss.ple_prev[1] = prev[1];
+    copy_guard.complete = true;
     return true;
 }

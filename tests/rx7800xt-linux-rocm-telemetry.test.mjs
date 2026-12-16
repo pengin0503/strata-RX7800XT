@@ -12,6 +12,7 @@ import {
   readProcMeminfo,
   computePowerEfficiency,
   parseAmdSmiJson,
+  parseRocmSmiJson,
   createLinuxRocmTelemetryReader,
   readLinuxRocmTelemetry,
 } from '../app/host/server/rx7800xt/linux-rocm-telemetry.mjs';
@@ -490,4 +491,121 @@ test('CLI failure cooldown prevents repeated amd-smi/rocm-smi/nvidia-smi spawns 
   } finally {
     await rm(root, { recursive: true, force: true });
   }
+});
+
+test('only positive evidence for every connector grants the headless budget', async (t) => {
+  const { sysRoot } = await createMockEnv(t);
+  const cap = async () => (await detectDisplayProfile('card1', sysRoot)).vramCapMiB;
+  assert.equal(await cap(), 15360);
+  const dir = path.join(sysRoot, 'class', 'drm');
+  await writeMockFile(path.join(dir, 'card1-DP-1', 'status'), 'disconnected');
+  await mkdir(path.join(dir, 'card1-DP-2'));
+  assert.equal(await cap(), 15360);
+  for (const status of ['unknown', '', 'connected', 'disconnected']) {
+    await writeMockFile(path.join(dir, 'card1-DP-2', 'status'), status);
+    assert.equal(await cap(), status === 'disconnected' ? 15872 : 15360);
+  }
+});
+
+test('one swap page and fractional sensor overruns are not rounded to compliant', async (t) => {
+  const env = await createMockEnv(t);
+  await writeMockFile(env.procMeminfoPath, HEALTHY_MEMINFO.replace('SwapFree:        8388608', 'SwapFree:        8388604'));
+  await populateMockCard(env.sysRoot, 'card0', {
+    vendor: '0x1002', device: '0x747e', vramTotalBytes: 16 * GIB,
+    vramUsedBytes: 15360 * MIB + 4096, gpuBusyPercent: 0, connectors: { 'DP-1': 'connected' },
+    hwmon: { files: { temp1_input: 40000, temp2_input: 60000, temp3_input: 84001, power1_average: 212000001 } },
+  });
+  const { system, tprs, health } = await readLinuxRocmTelemetry(env);
+  assert.equal(system.swapUsedMiB, 4 / 1024);
+  assert.equal(tprs.zero_ssd_ok, false);
+  assert.equal(tprs.t_mem_over_limit, true);
+  assert.equal(tprs.power_over_limit, true);
+  assert.equal(tprs.vram_over_cap, true);
+  assert.equal(health.ok, false);
+});
+
+test('inconsistent, fractional or duplicate swap counters cannot certify zero spill', async (t) => {
+  const { procMeminfoPath } = await createMockEnv(t);
+  for (const input of [
+    HEALTHY_MEMINFO.replaceAll('8388608', '8388608.1'),
+    HEALTHY_MEMINFO.replaceAll('8388608', '9007199254740993'),
+    HEALTHY_MEMINFO + '\nSwapFree: 8388608 kB',
+  ]) {
+    await writeMockFile(procMeminfoPath, input);
+    const mem = await readProcMeminfo(procMeminfoPath);
+    assert.equal(mem.zeroSsdCompliant, false);
+    assert.equal(mem.swapUsedMiB, null);
+  }
+});
+
+test('do not import measurements from another discrete card on either SMI backend', () => {
+  const target = {pciSlot: '0001:03:00.0'};
+  for (const [parse, format] of [
+    [parseAmdSmiJson, (bus) => [{bus, device_id: '0x747e', mem_temp_c: 67}]],
+    [parseRocmSmiJson, (bus) => ({card0: {bdf: bus, 'Device ID': '0x747e', 'Temperature (Sensor memory) (C)': 67}})],
+  ]) {
+    assert.equal(parse(JSON.stringify(format('0000:03:00.0')), target), null);
+    const match = parse(JSON.stringify(format('00000001:03:00.0')), target);
+    assert.equal(match.tMemC, 67);
+    assert.equal(match.pciSlot, target.pciSlot);
+  }
+});
+
+test('partial responses fill only missing fields and preserve each source', async (t) => {
+  const env = await createMockEnv(t);
+  await writeMockFile(env.procMeminfoPath, HEALTHY_MEMINFO);
+  await populateMockCard(env.sysRoot, 'card1', {
+    vendor:'0x1002', device:'0x747e', uevent:'DRIVER=amdgpu\nPCI_SLOT_NAME=0000:03:00.0\n',
+    vramTotalBytes: 16 * GIB, vramUsedBytes: 12345 * MIB, gpuBusyPercent: 77,
+  });
+  const commands = [];
+  const reader = createLinuxRocmTelemetryReader({...env, execCommand: async cmd => {
+    commands.push(cmd);
+    return JSON.stringify(cmd === 'amd-smi' ? [{bdf:'0000:03:00.0', power_w:112}] : {
+      card0: {'PCI Bus':'0000:03:00.0', 'Temperature (Sensor memory) (C)':63, 'Power (W)': 50, 'GPU use (%)':90},
+    });
+  }});
+  const snapshot = await reader.readSnapshot();
+  assert.deepEqual(commands, ['amd-smi', 'rocm-smi']);
+  assert.equal(snapshot.source, 'sysfs+amd-smi+rocm-smi');
+  assert.equal(snapshot.gpu.powerW, 112);
+  assert.equal(snapshot.gpu.gpuBusyPercent, 77);
+  assert.equal(snapshot.gpu.tMemC, 63);
+});
+
+test('partial secondary metrics must not masquerade as an aggregate or disappear', async (t) => {
+  const env = await createMockEnv(t);
+  await writeMockFile(env.procMeminfoPath, HEALTHY_MEMINFO);
+  await populateMockCard(env.sysRoot, 'card1', { vendor:'0x10de', device:'0x2503', uevent:'PCI_SLOT_NAME=0000:02:00.0' });
+  let csv = '0,RTX 3060,00000000:02:00.0,41,11,201,12288,7,1500\n1,RTX 3060,00000000:09:00.0,41,11,N/A,12288,7,1500';
+  const reader = createLinuxRocmTelemetryReader({...env, execCommand: async cmd => cmd === 'nvidia-smi' ? csv : '{}'});
+  const first = await reader.readSnapshot();
+  assert.equal(first.multiGpu.secondaryVramUsedMiB, null);
+  assert.equal(first.multiGpu.secondaryVramTotalMiB, 24576);
+  csv = '';
+  const second = await reader.readSnapshot();
+  assert.equal(second.secondaryGpus.length, 1);
+  assert.equal(second.secondaryGpus[0].pciSlot, '0000:02:00.0');
+  assert.equal(second.multiGpu.secondaryVramTotalMiB, null);
+});
+
+test('AMD SMI accepts documented metric units and legacy scalars, not unrelated units', () => {
+  const read = (power, temperature, memory = 44) => parseAmdSmiJson(JSON.stringify([{
+    device_id:'0x747e', power:{socket_power:power}, temperature:{mem:temperature},
+    mem_usage:{used_vram:memory},
+  }]));
+  for (const [power, temp, vram] of [
+    [150, 81, 44],
+    [{value:150,unit:'W'}, {value:81,unit:'C'}, {value:44,unit:'MB'}],
+    [{value:150000,unit:'mW'}, {value:81,unit:'°C'}, {value:44 * MIB,unit:'B'}],
+    [{value:150e6,unit:'µW'}, {value:81000,unit:'mC'}, {value:44,unit:'MiB'}],
+    [{value:150e6,unit:'μW'}, {value:81000,unit:'m°C'}, {value:44,unit:'MiB'}],
+  ]) {
+    const r = read(power, temp, vram);
+    assert.deepEqual([r.powerW, r.tMemC, r.vramUsedMiB], [150, 81, 44]);
+  }
+  const bad = read({value:1,unit:'kW'}, {value:110,unit:'F'}, {value:1,unit:'TB'});
+  assert.deepEqual([bad.powerW, bad.tMemC, bad.vramUsedMiB], [null, null, null]);
+  const invalid = read({value:20,unit:[]}, {value:90,unit:1}, {value:13,unit:true});
+  assert.deepEqual([invalid.powerW, invalid.tMemC, invalid.vramUsedMiB], [null, null, null]);
 });

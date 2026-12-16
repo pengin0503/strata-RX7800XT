@@ -14,7 +14,7 @@ import tempfile
 import unittest
 
 SCRIPT_PATH = Path(__file__).resolve().parent.parent / "tools" / "ci_hardware_free_all.py"
-STAGE_REPO_ROOT = Path("/tmp/strata_r31_stage")
+
 
 EXPECTED_GATE_IDS = (
     "hip_prototypes",
@@ -23,6 +23,8 @@ EXPECTED_GATE_IDS = (
     "frontier_200b_gate",
     "spec_curvek_sam",
     "untouched_dirs",
+    "universal_packer_tests",
+    "day0_eval_harness_tests",
     "python_unittests",
     "node_esm_tests",
 )
@@ -135,6 +137,71 @@ class TestCiHardwareFreeAll(unittest.TestCase):
     def setUpClass(cls) -> None:
         cls.mod = _load_orchestrator_module()
 
+    def test_invalid_numeric_and_ambiguous_json_fail_closed(self):
+        for s in ('{"x": NaN}', '{"x": 1e400}', '{"x": -Infinity}',
+                  '{"status":"FAIL","status":"PASS"}', '{"v":{"x":1,"x":2}}',
+                  '{"v":' + '1' * 5000 + '}'):
+            with self.subTest(sample=s[:50]):
+                data, err = self.mod._parse_json_stdout(s)
+                self.assertIsNone(data)
+                self.assertTrue(err)
+
+    def test_hardware_gate_receipts_need_real_counts_and_typed_outcomes(self):
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _create_stub_passing_repo(root)
+            for gate, script, changes in (
+                (self.mod.run_hip_prototypes_gate, "verify_hip_prototypes",
+                 {"files_checked": [0, None, 3], "passed_files": [0], "failed_files": [-1],
+                  "check_syntax": [False], "p0_findings": [True, -1, .25, None],
+                  "directory_violations": [["error"], None], "tier_counts": [{"S": 2}]}),
+                (self.mod.run_rdna3_roofline_gate, "audit_rdna3_roofline",
+                 {"static_audit.files_scanned": [0, None], "static_audit.counts.P1": [-2],
+                  "static_audit.counts.P0": [.5], "contexts.32K": [None]}),
+                (self.mod.run_vram_ram_packer_gate, "vram_ram_packer_512k",
+                 {"ok": ["false", 1], "target_hardware.strict_zero_ssd": ["false"],
+                  "recommended.vram.total_vram_mib": [None, False, -20, 0],
+                  "recommended.moe_pin.residency_pct": [101, -1, None],
+                  "summary.feasible_candidates": [0, 12, 4.5], "recommended.feasible": ["false"],
+                  "recommended.zero_ssd_ok": ["false"]}),
+                (self.mod.run_frontier_200b_gate, "frontier_200b_benchmark_gate",
+                 {"passed": ["false"], "pareto.candidate_on_pareto_frontier": [1],
+                  "pareto.passed": ["false"], "thinking_reduction_gate.passed": ["false"],
+                  "thinking_reduction_gate.thinking_reduction_ratio": [1.5, True],
+                  "thinking_reduction_gate.effective_intelligence_speedup": [-1, False]}),
+                (self.mod.run_spec_curvek_sam_gate, "spec_curvek_sam",
+                 {"warm_state_lut_bytes": [448.1], "auto_sam_initial_bytes": [-4, None, .1],
+                  "phase_decisions.JA_ANSWER.k_opt": [3.25],
+                  "phase_decisions.JA_ANSWER.verify_width": [4.25],
+                  "phase_decisions.JA_ANSWER.tokens_per_s": [True]}),
+            ):
+                good = subprocess.check_output([sys.executable, str(root / "tools" / (script + ".py"))])
+                self.assertTrue(gate(root).ok)
+                for path, values in changes.items():
+                    for value in values:
+                        payload = obj = json.loads(good)
+                        *parents, name = path.split(".")
+                        for key in parents:
+                            obj = obj[key]
+                        if value is None:
+                            del obj[name]
+                        else:
+                            obj[name] = value
+                        with self.subTest(script=script, path=path, value=value), patch.object(
+                            self.mod, "_run_subprocess", return_value=(0, json.dumps(payload), "", 0., None)
+                        ):
+                            self.assertFalse(gate(root).ok)
+
+    def test_failed_footer_with_zero_exit_is_not_green(self):
+        for footer in ("FAILED (unexpected successes=1)", "FAILED (errors=1)", "OK (failures=1)"):
+            with self.subTest(footer=footer):
+                gate = self.mod._finalize_unittest_result(
+                    "python", "Python", 0, "", "Ran 3 tests in 1s\n\n" + footer, 10., ["test"], {},
+                    lambda _: "passed", lambda *_: "failed",
+                )
+                self.assertFalse(gate.ok)
+
     def test_unittest_footer_ignores_embedded_counts(self) -> None:
         log = (
             "inner: Ran 666 tests (skipped=19, errors=14)\n"
@@ -186,12 +253,13 @@ class TestCiHardwareFreeAll(unittest.TestCase):
     def test_hardware_free_workflow_parallel_branches_fail_closed(self) -> None:
         workflow = SCRIPT_PATH.parents[1] / ".github" / "workflows" / "hardware-free-tests.yml"
         yml = workflow.read_text(encoding="utf-8")
-        self.assertIn("    needs: [host-python, host-cmake, host-sanitizers]\n", yml)
+        self.assertIn("    needs: [host-python, host-cmake, host-sanitizers, swift-campaign-tests]\n", yml)
         self.assertIn("    if: ${{ always() }}\n", yml)
         self.assertIn("name: Shell, Python, C++ ASan/UBSan & Schema Checks", yml)
         branches = dict((k, body) for k, body in re.findall(
             r"(?ms)^  ([a-z-]+):\n(.*?)(?=^  [a-z-]+:\n|\Z)", yml))
         for job, contract in (
+            ("swift-campaign-tests", "tools.test_bench_swift_q4lite"),
             ("host-python", "unittest discover -s tests -p 'test_*.py' -v"),
             ("host-cmake", "ctest --test-dir"),
             ("host-sanitizers", "-fsanitize=address,undefined"),
@@ -204,7 +272,8 @@ class TestCiHardwareFreeAll(unittest.TestCase):
         self.assertIn(marker, gate)
         body = gate.split(marker, 1)[1].split("        run: |\n", 1)[1].split("\n      - ", 1)[0]
         shell = "\n".join(line[10:] for line in body.splitlines())
-        names = ("HOST_PYTHON", "HOST_CMAKE", "HOST_SANITIZERS")
+        self.assertIn("SWIFT_CAMPAIGN: ${{ needs.swift-campaign-tests.result }}", gate)
+        names = ("SWIFT_CAMPAIGN", "HOST_PYTHON", "HOST_CMAKE", "HOST_SANITIZERS")
         for name in names:
             for outcome in ("failure", "cancelled", "skipped", ""):
                 env = dict(os.environ, **dict.fromkeys(names, "success"))
@@ -315,9 +384,18 @@ class TestCiHardwareFreeAll(unittest.TestCase):
             self.assertIsInstance(gate["metrics"], dict)
             self.assertIsInstance(gate["errors"], list)
 
-    @unittest.skipUnless(STAGE_REPO_ROOT.is_dir(), "Requires /tmp/strata_r31_stage checkout")
+    def _stage(self):
+        # Exercise the complete ten-gate contract without depending on another
+        # developer's /tmp checkout or recursively running the enclosing suite.
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        _create_stub_passing_repo(root)
+        for filename in ("test_universal_rx7800xt_packer.py", "test_day0_universal_eval_harness.py"):
+            (root / "tools" / filename).write_text(
+                "import unittest\nclass Smoke(unittest.TestCase):\n    def test_ok(self): pass\n")
+        return root
+
     def test_end_to_end_quick_json_on_stage_repo(self) -> None:
-        proc = _run_cli("--repo-root", str(STAGE_REPO_ROOT), "--quick", "--json")
+        proc = _run_cli("--repo-root", str(self._stage()), "--quick", "--json")
         self.assertEqual(proc.returncode, 0, msg=f"stderr={proc.stderr}\nstdout={proc.stdout}")
         payload = json.loads(proc.stdout)
         self._assert_valid_schema(payload)
@@ -331,19 +409,18 @@ class TestCiHardwareFreeAll(unittest.TestCase):
         self.assertEqual(gate_ids, EXPECTED_GATE_IDS)
 
         by_id = {g["id"]: g for g in payload["gates"]}
-        for required_id in EXPECTED_GATE_IDS[:6]:
+        for required_id in EXPECTED_GATE_IDS[:8]:
             self.assertEqual(by_id[required_id]["status"], "PASS", msg=f"{required_id} failed")
             self.assertTrue(by_id[required_id]["ok"])
         self.assertEqual(by_id["python_unittests"]["status"], "SKIPPED")
         self.assertEqual(by_id["node_esm_tests"]["status"], "SKIPPED")
-        self.assertEqual(payload["summary"]["passed"], 6)
+        self.assertEqual(payload["summary"]["passed"], 8)
         self.assertEqual(payload["summary"]["failed"], 0)
         self.assertEqual(payload["summary"]["skipped"], 2)
         self.assertEqual(payload["summary"]["missing_gates"], 0)
 
-    @unittest.skipUnless(STAGE_REPO_ROOT.is_dir(), "Requires /tmp/strata_r31_stage checkout")
     def test_end_to_end_quick_strict_json_on_stage_repo(self) -> None:
-        proc = _run_cli("--repo-root", str(STAGE_REPO_ROOT), "--quick", "--strict", "--json")
+        proc = _run_cli("--repo-root", str(self._stage()), "--quick", "--strict", "--json")
         self.assertEqual(proc.returncode, 0, msg=f"stderr={proc.stderr}\nstdout={proc.stdout}")
         payload = json.loads(proc.stdout)
         self._assert_valid_schema(payload)

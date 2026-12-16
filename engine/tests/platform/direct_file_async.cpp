@@ -76,6 +76,30 @@ int main(int argc, char** argv) {
             check(std::all_of((char*)memory, (char*)memory+narrow, [](char x) { return x == 'x'; }),
                   "subpage read differed");
         }
+        // Mix a wake with a full batch and drain only three completions
+        // at a time. Repeated fills cross deque block boundaries on pread.
+        for (unsigned round = 0; round < 40; ++round) {
+            strata::platform::ReadReq jobs[17];
+            for (unsigned i = 0; i < 17; ++i)
+                jobs[i] = {i * 4096u, static_cast<char*>(memory) + i * 4096, 4096, 17 * round + i};
+            check(f.submit_batch(jobs, 17, error) == 17, "incomplete batch");
+            f.wake();
+            unsigned mask = 0, wakes = 0;
+            for (int pending = 18; pending > 0;) {
+                Completion result[3];
+                const int n = f.wait(result, 3, 5000);
+                check(n > 0 && n <= pending, "expected batch completion");
+                pending -= n;
+                for (int i = 0; i < n; ++i) {
+                    const auto& item = result[i];
+                    if (item.tag == DirectFile::WAKE_TAG) { ++wakes; continue; }
+                    const auto slot = item.tag - 17 * round;
+                    check(slot < 17 && item.ok && item.bytes == (slot == 16 ? 17u : 4096u), "bad batch result");
+                    mask |= 1u << slot;
+                }
+            }
+            check(mask == (1u << 17) - 1 && wakes == 1, "lost or duplicated completion");
+        }
         check(f.submit(0, memory, 4096, 99, error), error.c_str());
         f.close(); // Must drain outstanding buffer writes before returning.
         std::memset(memory, 0, 4096);

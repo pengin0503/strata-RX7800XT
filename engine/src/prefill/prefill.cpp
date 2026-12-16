@@ -7,6 +7,7 @@
 #include "strata/prefill/lm_hc_up_views.hpp"
 #include "strata/prefill/lm_qsa_steps.hpp"
 #include "strata/prefill/copy_events.hpp"
+#include "strata/prefill/peer_groups.hpp"
 #include "strata/prefill/paged_kv.hpp"
 #include "strata/prefill/qsa_score_slab.hpp"
 #include "strata/prefill/qsa_terminal_state.hpp"
@@ -316,6 +317,7 @@ int64_t ple_warm_chunk() { return strata::prefill::env_cfg::ple_warm_chunk(); }
 namespace strata::prefill {
 #include "prefill_policy.inl"
 #include "prefill_ring_alloc.inl"
+#include "prefill_copy.inl"
 #include "prefill_staging.inl"
 #include "prefill_plan.inl"
 #include "prefill_init.inl"

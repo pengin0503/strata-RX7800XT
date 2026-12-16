@@ -527,9 +527,13 @@ function speedRange(rows) {
   return out;
 }
 async function pullSpeedWindow() {
+  const since = speedWinSince;
   try {
     const r = await fetch("metrics?requests=all", {headers: headers()});
-    if (r.ok) for (const q of ((await r.json()).requests || [])) if (q.id != null) speedWin.set(q.id, q);
+    if (!r.ok) return;
+    const page = await r.json();
+    if (since !== speedWinSince || (page.totals?.since != null && page.totals.since !== since)) return;
+    for (const q of (page.requests || [])) if (q.id != null && !speedWin.has(q.id)) speedWin.set(q.id, q);
     speedWin = keepNewest(speedWin, SPEED_KEPT);
     fillSpeedRange();
   } catch { /* the window stays as it is; the next polls add to it */ }
@@ -548,15 +552,20 @@ function fillSpeedRange() {
 // another model starts the averages afresh. They cover what this page has watched, and their tooltip says how long that was.
 const HW_GAP_S = 2;
 let hwWin = [], hwKey = null, hwLast = null;
-function hwAverages(samples) {
-  let secs = 0, pw = 0, ps = 0;
-  const cols = samples.reduce((n, s) => Math.max(n, s.t.length), 0), tw = Array(cols).fill(0), ts = Array(cols).fill(0);
-  for (const s of samples) {
-    secs += s.w;
-    if (s.p != null) { pw += s.w; ps += s.w * s.p; }
+// The window is append-only until hwSample replaces it. Fold each new sample once;
+// replay from the beginning only on eviction or reset, preserving FP addition order.
+let hwTotals;
+const emptyHwTotals = win => ({win, n:0, secs:0, pw:0, ps:0, tw:[], ts:[]});
+function hwAverages(samples, sums = emptyHwTotals(samples)) {
+  const {tw, ts} = sums;
+  for (; sums.n < samples.length; sums.n++) {
+    const s = samples[sums.n];
+    sums.secs += s.w;
+    if (s.p != null) { sums.pw += s.w; sums.ps += s.w * s.p; }
+    while (tw.length < s.t.length) { tw.push(0); ts.push(0); }
     s.t.forEach((x, c) => { if (x != null) { tw[c] += s.w; ts[c] += s.w * x; } });
   }
-  return {seconds: secs, power: pw ? ps / pw : null, temps: tw.map((w, c) => (w ? ts[c] / w : null))};
+  return {seconds: sums.secs, power: sums.pw ? sums.ps / sums.pw : null, temps: tw.map((w, c) => (w ? ts[c] / w : null))};
 }
 function hwSample(win, last, now, hw, working) {
   const w = last == null ? 1 : Math.min(Math.max(now - last, 0), HW_GAP_S);
@@ -572,7 +581,8 @@ function sampleHw(hw, working, key) {
   if (hwKey !== key) { hwWin = []; hwKey = key; hwLast = null; }
   hwWin = hwSample(hwWin, hwLast, now, hw, working);
   hwLast = now;
-  const avg = hwAverages(hwWin), span = spanText(avg.seconds);
+  if (hwTotals?.win !== hwWin) hwTotals = emptyHwTotals(hwWin);
+  const avg = hwAverages(hwWin, hwTotals), span = spanText(avg.seconds);
   const pe = $("sr-power");
   if (pe) {
     pe.textContent = avg.power != null ? `avg ${fmt(avg.power)} W` : "";
@@ -1766,7 +1776,7 @@ async function generateReply(opts = {}) {
       throw new Error(msg);
     }
     const reader = r.body.getReader(), dec = new TextDecoder();
-    let buf = "";
+    let buf = "", eof = false;
     const handleSseLine = (rawLine) => {
       const line = rawLine.trim();
       if (!line.startsWith("data:")) return;                  // ": keep-alive" comments while a long prompt is read
@@ -1802,22 +1812,28 @@ async function generateReply(opts = {}) {
     try {
       for (;;) {
         const {value, done} = await reader.read();
+        eof = done;
         // Only the newly decoded bytes can end a line. A large tool result
         // may span many reads; never search its accumulated prefix again.
         const chunk = done ? dec.decode() : dec.decode(value, {stream: true});
         let pos = 0, nl;
-        while ((nl = chunk.indexOf("\n", pos)) >= 0) {
+        while (!streamDone && (nl = chunk.indexOf("\n", pos)) >= 0) {
           handleSseLine(buf + chunk.slice(pos, nl));
           buf = "";
           pos = nl + 1;
         }
+        if (streamDone) break; // do not wait for transport EOF or consume trailing events
         if (pos < chunk.length) buf += chunk.slice(pos);
         if (done) {
           if (buf) handleSseLine(buf);
           break;
         }
       }
-    } finally { try { reader.releaseLock(); } catch (_) {} }
+    } finally {
+      // releaseLock alone leaves the body flowing after a terminal event or a parse error.
+      if (!eof) { try { reader.cancel().catch(() => {}); } catch (_) {} }
+      try { reader.releaseLock(); } catch (_) {}
+    }
   } catch (e) {
     if (e.name === "AbortError") m.stopped = true;
     else { m.error = e.message || String(e); toast("error", tr("toast.requestFailed", "The request failed"), m.error, 6000); }

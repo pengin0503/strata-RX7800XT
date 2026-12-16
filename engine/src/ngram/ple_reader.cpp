@@ -1445,7 +1445,7 @@ PleReader::~PleReader() {
 
 bool PleReader::open(const std::string& path, uint64_t table_offset, uint64_t n_rows, uint32_t max_inflight,
                      uint64_t cache_rows, std::string& err, bool io_thread, uint32_t row_bytes,
-                     uint32_t packed_cp2_dim) {
+                     uint32_t packed_cp2_dim) try {
     close();
     if (max_inflight == 0 || max_inflight > 1024) { err = "PleReader: max_inflight must be 1..1024"; return false; }
     if (row_bytes == 0 || row_bytes > PAGE) { err = "PleReader: row_bytes must be 1..4096"; return false; }
@@ -1518,6 +1518,12 @@ bool PleReader::open(const std::string& path, uint64_t table_offset, uint64_t n_
         if (!packed_cp2_dim && row_bytes != f32_row_bytes) {
             err = "PleReader: row_bytes (" + std::to_string(row_bytes) +
                   ") does not match .ple2 FP32 output size (" + std::to_string(f32_row_bytes) + ")";
+            return false;
+        }
+        // A standalone converter may ask to infer the count with zero.
+        // An explicit vocabulary is an agreement, not a suggestion.
+        if (n_rows && hdr.n_vocab != n_rows) {
+            err = "PleReader: .ple2 n_vocab differs from requested row count";
             return false;
         }
         if (hdr.n_vocab == 0 ||
@@ -1596,6 +1602,7 @@ bool PleReader::open(const std::string& path, uint64_t table_offset, uint64_t n_
         return true;
     }
 
+    if (!n_rows) { err = "PleReader: an empty table has no rows"; return false; }
     if (n_rows > (std::numeric_limits<uint64_t>::max)() / static_cast<uint64_t>(row_bytes)) {
         err = "PleReader: table byte size overflows uint64_t";
         return false;
@@ -1677,6 +1684,11 @@ bool PleReader::open(const std::string& path, uint64_t table_offset, uint64_t n_
             impl_->subpage_align = narrow;
     }
 #endif
+    if (impl_->file.sector_alignment() != PAGE) {
+        err = "PleReader: direct I/O requires a 4096-byte sector or smaller";
+        close();
+        return false;
+    }
     const uint64_t fsz = impl_->file.size();
     if (table_offset > fsz || total_bytes > fsz - table_offset) {
         err = "PleReader: the table extends past the end of " + path;
@@ -1687,6 +1699,10 @@ bool PleReader::open(const std::string& path, uint64_t table_offset, uint64_t n_
     if (impl_->slab == nullptr) { err = "PleReader: cannot allocate read buffers"; close(); return false; }
     impl_->free_slots.clear();
     impl_->free_slots.reserve(max_inflight);
+    // Never allocate on a completion path: a failed resize after wait()
+    // would leave already reaped reads with no way to retire their slots.
+    impl_->stats.read_us.reserve(LATENCY_RING);
+    impl_->delayed.reserve(max_inflight);
     impl_->inflight.assign(max_inflight, Job{});
     for (uint32_t s = max_inflight; s-- > 0;) impl_->free_slots.push_back(s);
 #if defined(__linux__)
@@ -1733,6 +1749,14 @@ bool PleReader::open(const std::string& path, uint64_t table_offset, uint64_t n_
         }
     }
     return true;
+} catch (const std::bad_alloc&) {
+    close();
+    err = "PleReader: insufficient memory for table or read queues";
+    return false;
+} catch (const std::length_error&) {
+    close();
+    err = "PleReader: requested cache or queue size is unsupported";
+    return false;
 }
 
 void PleReader::close() {
@@ -1808,6 +1832,7 @@ void PleReader::close() {
     m.keep_us = 0;
     m.keep_activity.clear(); m.last_read_us = 0;
     m.keep_demand_only = false;
+    m.delay_us = 0;
 }
 
 bool PleReader::is_open() const {
@@ -2127,39 +2152,25 @@ PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_
     if (has_jobs) m.keep_activity.demand(now);
     const bool wake_io = has_jobs && m.worker_waiting_io;
     if (m.threaded) {
-        const bool precommit_wake = wake_io && (joined.flight || m.dense_slots);
-        // The POSIX fallback queues a wake packet and can allocate. Do it
-        // before publishing joins or dropping rollback, under the same
-        // lock. Worker wait releases the backend lock before taking m.mu.
-        if (precommit_wake) m.file.wake();
+        // Any backend can fail before posting its wake. Keep rollback
+        // available until then, even without joins or dense reads.
+        if (wake_io) m.file.wake();
         plan.published = true;
         publish_joins();
         lk.unlock();
-        if (has_jobs) {
-            if (wake_io) {
-                if (!precommit_wake) m.file.wake();  // unchanged non-join mode
-            } else m.cv_work.notify_one();
-        } else if (rearm) {
-            m.cv_work.notify_one();
-        }
+        if (has_jobs ? !wake_io : rearm) m.cv_work.notify_one();
     } else {
         plan.published = true;
-        if (joined.flight || m.dense_slots) {
-            try {
-                if (!m.pump() && m.error.empty()) m.error = "PleReader: submit failed";
-            } catch (...) {
-                // A backend that throws instead of returning an accepted
-                // count might already own DMA destination slots. Stop it
-                // before freeing the slab; never copy to this call's raw
-                // outputs or publish the attached destinations.
-                if (joined.flight) joined.flight->rollback(joined.stage);
-                joined.flight = nullptr;
-                m.file.close();
-                close();
-                throw;
-            }
-        } else if (!m.pump() && m.error.empty()) {
-            m.error = "PleReader: submit failed";
+        try {
+            if (!m.pump() && m.error.empty()) m.error = "PleReader: submit failed";
+        } catch (...) {
+            // A throwing backend may already own DMA slots. Stop it
+            // before releasing the slab, even on the plain page path.
+            if (joined.flight) joined.flight->rollback(joined.stage);
+            joined.flight = nullptr;
+            m.file.close();
+            close();
+            throw;
         }
         publish_joins();
     }

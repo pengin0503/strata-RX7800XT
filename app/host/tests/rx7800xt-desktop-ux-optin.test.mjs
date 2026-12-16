@@ -438,3 +438,106 @@ test('extractDroppedModelPaths and classify extract model paths without reading 
   ]);
   assert.deepEqual(classified.attachmentPaths, [pngPath, txtPath, pdfPath]);
 });
+
+const winner = (name, flag, delta, extra = {}) => ({
+  arm:{name, env_overrides:{[flag]:'1'}}, verdict:'PROMOTE', gate_failures:[],
+  bit_exact_ok:true, zero_ssd_ok:true, all_runs_ok:true, runs_completed:3,
+  decode_tok_s_delta_pct:delta, ...extra,
+});
+const measured = (...arms) => ({
+  mode:'execute', config:{runs:3}, summary:{all_gates_passed:true, arms:[
+    winner('baseline','STRATA_Q8_INPLACE',0,{arm:{name:'baseline',is_baseline:true}, verdict:'BASELINE'}), ...arms,
+  ]},
+});
+
+test('A/B selection respects the measured verdict and requires actual evidence, not a PASS label', () => {
+  const arm = winner('mmvq','STRATA_HIP_MMVQ_IL',2);
+  for (const changes of [
+    {verdict:'HOLD'}, {verdict:'unknown'}, {verdict:undefined}, {status:'CANCELLED'}, {all_runs_ok:false},
+    {runs_completed:2}, {decode_tok_s_delta_pct:true}, {decode_tok_s_delta_pct:[3]},
+    {bit_exact_ok:undefined,zero_ssd_ok:undefined,status:'PASS'},
+    {gate_failures:'malformed'}, {bit_exact:false}, {zero_ssd:false},
+    {pswpin_delta_total:1}, {pswpout_delta_total:1}, {arm:{...arm.arm,wave32_kernels_build:true}},
+  ]) {
+    const r = evaluateAbWinners(measured({...arm,...changes}));
+    assert.deepEqual(r.winners, {}, JSON.stringify(changes));
+  }
+  const failed = measured(arm);
+  failed.summary.all_gates_passed = false;
+  assert.deepEqual(evaluateAbWinners(failed).winners, {});
+  const noBase = measured(arm);
+  noBase.summary.arms.shift();
+  assert.deepEqual(evaluateAbWinners(noBase).winners, {});
+  assert.deepEqual(evaluateAbWinners({...measured(arm),mode:'preview'}).winners, {});
+});
+
+test('A/B selection never creates an unmeasured union of separately winning flags', () => {
+  const mmvq = winner('mmvq','STRATA_HIP_MMVQ_IL',3);
+  const pcie = winner('pcie','STRATA_PCIE_FAST_LINK',2);
+  const both = winner('both','STRATA_PCIE_FAST_LINK',0.2,{verdict:'HOLD'});
+  both.arm.env_overrides.STRATA_HIP_MMVQ_IL = '1';
+  for (const arms of [[mmvq,pcie,both],[pcie,both,mmvq]]) {
+    const result = evaluateAbWinners(measured(...arms));
+    assert.deepEqual(result.winners,{STRATA_HIP_MMVQ_IL:'1'});
+    assert.deepEqual(result.summary.promotedArms,['mmvq']);
+  }
+  const combined = evaluateAbWinners(measured(mmvq, pcie, {...both,verdict:'PROMOTE',decode_tok_s_delta_pct:4}));
+  assert.deepEqual(combined.winners,both.arm.env_overrides);
+  assert.deepEqual(combined.summary.promotedArms,['both']);
+});
+
+test('A/B runner never saves or reloads after failure, dry run, no gain, or untested preset conflict', async t => {
+  const dir = makeTempDir(t,'strata-gate-');
+  const storePath = join(dir,'flags.json');
+  const repoRoot = fileURLToPath(new URL('../../..', import.meta.url));
+  const report = measured(winner('mmvq','STRATA_HIP_MMVQ_IL',2));
+  let reloads = 0;
+  for (const [code, dryRun, data, initial] of [
+    [1,false,report,{}],
+    [0,true,{mode:'dry_run',arms:[]},{}],
+    [0,false,measured(),{}],
+    [0,false,report,{STRATA_PCIE_FAST_LINK:'1'}],
+  ]) {
+    saveOptinFlags(initial,storePath);
+    const spawnFn = (_cmd,args) => {
+      const child = new EventEmitter();
+      queueMicrotask(() => {
+        writeFileSync(args[args.indexOf('--out-json')+1],JSON.stringify(data));
+        child.emit('close',code);
+      });
+      return child;
+    };
+    const runner = createOptinAbRunner({repoRoot,storePath,spawnFn,onReload:()=>{reloads++;}});
+    const result = await runner.start({model:'/models/q.gguf',dryRun}).done;
+    if (code !== 0) {
+      assert.equal(result.status,'error');
+      assert.deepEqual(result.winners,{});
+    }
+    assert.equal((await runner.applyWinners({reload:true})).ok,false);
+    assert.deepEqual(loadOptinFlags(storePath),initial);
+    assert.equal(reloads,0);
+  }
+});
+
+test('a pending reload cannot race a second benchmark or a second apply', async t => {
+  const storePath = join(makeTempDir(t,'strata-gate-reload-'),'flags.json');
+  const repoRoot = fileURLToPath(new URL('../../..', import.meta.url));
+  let release;
+  const reload = new Promise(resolve => { release = resolve; });
+  const runner = createOptinAbRunner({repoRoot,storePath,onReload:()=>reload,spawnFn:(_cmd,args) => {
+    const child = new EventEmitter();
+    queueMicrotask(() => {
+      const report = measured(winner('mmvq','STRATA_HIP_MMVQ_IL',2));
+      writeFileSync(args[args.indexOf('--out-json')+1],JSON.stringify(report));
+      child.emit('close',0);
+    });
+    return child;
+  }});
+  await runner.start({model:'/models/a.mix'}).done;
+  const applying = runner.applyWinners({reload:true});
+  assert.equal(runner.start({model:'/models/b.mix'}).error,'applying_winners');
+  assert.equal((await runner.applyWinners({reload:true})).error,'applying_winners');
+  release({reloaded:true});
+  assert.equal((await applying).ok,true);
+  assert.equal((await runner.start({model:'/models/b.mix'}).done).status,'completed');
+});

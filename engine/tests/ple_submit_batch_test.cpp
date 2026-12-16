@@ -949,8 +949,8 @@ int main() {
     // Final notification and caller-mode submission are also potentially
     // allocating backend operations. Their exceptions cannot publish a
     // borrowed pointer for a request whose ticket will not be returned.
-    for (bool worker : {false, true}) {
-        setenv("STRATA_PLE_JOIN_INFLIGHT", "1", 1);
+    for (bool join : {true, false}) for (bool worker : {false, true}) {
+        setenv("STRATA_PLE_JOIN_INFLIGHT", join ? "1" : "0", 1);
         mode = Mode::Normal;
         calls = accepted = peak = max_batch = 0;
         std::string err;

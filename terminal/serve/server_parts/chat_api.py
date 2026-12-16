@@ -118,7 +118,7 @@ class LogprobEntries:
                 if t in self.stop_ids:
                     continue
                 f = line.split()
-                if len(f) < 2:
+                if len(f) < 2 or f[0] != "LP":
                     continue
                 try:                               # "nan" (no head logits for that window row), "-nan(ind)"
                     lp = float(f[1])               # (MSVC) or a cut line: no entry for that token
@@ -127,15 +127,25 @@ class LogprobEntries:
                     continue
                 if not math.isfinite(lp) or not all(math.isfinite(v) for _, v in alts):
                     continue
-                b = self.raw(t)
+                # Decode the chosen bytes only after every required ID has
+                # resolved: a discarded line must not leave a partial UTF-8
+                # character in the incremental decoder for the next token.
+                try:
+                    b = self.raw(t)
+                    top = []
+                    seen = {t} if self.allowed else None
+                    for i, v in alts:
+                        if seen is not None:
+                            if i not in self.allowed or i in seen:
+                                continue
+                            seen.add(i)
+                        alt = b if i == t else self.raw(i)
+                        top.append({"token": alt.decode("utf-8", "replace"),
+                                    "logprob": v, "bytes": list(alt)})
+                except (IndexError, KeyError, ValueError, OverflowError):
+                    continue
                 e = {"token": self.inc.decode(b), "logprob": lp, "bytes": list(b),
-                     "top_logprobs": []}
-                for i, v in alts:
-                    if self.allowed and i not in self.allowed:
-                        continue
-                    alt = self.raw(i)
-                    e["top_logprobs"].append({"token": alt.decode("utf-8", "replace"),
-                                              "logprob": v, "bytes": list(alt)})
+                     "top_logprobs": top}
                 if self.allowed:
                     e = self._renormalise(e, t, lp, b)
                 out.append(e)
@@ -162,9 +172,9 @@ class LogprobEntries:
             return e                               # no named id observed for this token: its own logprob, no top
         mx = max(x["logprob"] for x in cand)
         se = sum(math.exp(x["logprob"] - mx) for x in cand)
-        lse = mx + math.log(se)
+        log_sum = math.log(se)
         for x in cand:
-            x["logprob"] -= lse
+            x["logprob"] = (x["logprob"] - mx) - log_sum
         cand.sort(key=lambda x: -x["logprob"])     # most likely first, as the unfiltered top-k already is
         e["top_logprobs"] = cand
         if own is not None:                        # the chosen token is in the distribution: report its own value

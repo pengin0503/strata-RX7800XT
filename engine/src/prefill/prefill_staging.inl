@@ -77,6 +77,9 @@ struct Stager {
     // previous layer can never take a job of this one - the expert pool's issue #29 lesson)
     std::atomic<uint64_t> head{0};
     std::atomic<int> issued{0}, active{0};
+    // A worker must never overwrite a host ring slot whose previous DMA may
+    // still read it. Keep failed device/event state closed until re-init.
+    std::atomic<bool> failed{false};
     uint32_t gen = 0;
     bool quit = false;
     std::mutex mu;
@@ -112,7 +115,7 @@ struct Stager {
             if (cudaEventCreateWithFlags(&dma_done[(size_t) i], sleep_ev ? (cudaEventDisableTiming | cudaEventBlockingSync)
                                                                          : cudaEventDisableTiming) != cudaSuccess) return false;
         }
-        cudaGetDevice(&device);
+        if (cudaGetDevice(&device) != cudaSuccess) return false;
         static std::atomic<int> aux_stager_cache{-1};
         const bool keep = !pf_env::cached_bool(aux_stager_cache, "STRATA_AUX_STAGER", true);
         const int n_workers = std::max(1, deferred_nthreads);
@@ -142,7 +145,7 @@ struct Stager {
         }
     }
     void work() {
-        cudaSetDevice(device);
+        if (cudaSetDevice(device) != cudaSuccess) failed.store(true, std::memory_order_release);
         uint32_t seen = 0;
         for (;;) {
             {
@@ -178,7 +181,8 @@ struct Stager {
                     // and done - for a generation's first kRing jobs that is the previous generation's last DMA from
                     // the buffer, which nothing else waits for when a chunk ends without a sync (no MTP) or the DMA
                     // was a ring entry the routing skipped (an event never recorded returns at once)
-                    cudaEventSynchronize(dma_done[i % kRing]);
+                    if (cudaEventSynchronize(dma_done[i % kRing]) != cudaSuccess)
+                        failed.store(true, std::memory_order_release);
                 }
                 int32_t rl[kMaxBatch], re[kMaxBatch];
                 uint8_t* rd[kMaxBatch];
@@ -192,7 +196,7 @@ struct Stager {
                     nr = 0;
                 };
                 for (int i = j; i < j + k; ++i) {
-                    if (skipped[(size_t) i].load(std::memory_order_acquire)) continue;   // nothing will read it: no copy
+                    if (failed.load(std::memory_order_acquire) || skipped[(size_t) i].load(std::memory_order_acquire)) continue;   // nothing will read it: no copy
                     const Job& jb = jobs[(size_t) i];
                     if (jb.from == nullptr) {
                         if (jb.src && jb.bytes > 0) std::memcpy(buf[i % kRing], jb.src, jb.bytes);
@@ -263,15 +267,22 @@ struct Stager {
     /// Job j's bytes, in a pinned buffer (waits for the copy).
     const uint8_t* wait(int j) {
         while (!ready[(size_t) j].load(std::memory_order_acquire)) std::this_thread::yield();
-        return buf[j % kRing];
+        return failed.load(std::memory_order_acquire) ? nullptr : buf[j % kRing];
     }
     /// The launching thread queued job j's DMA on `copy`: its buffer is free once that is done.
-    void issued_one(int j, cudaStream_t copy) {
-        cudaEventRecord(dma_done[j % kRing], copy);
+    cudaError_t issued_one(int j, cudaStream_t copy) {
+        const cudaError_t rc = cudaEventRecord(dma_done[j % kRing], copy);
+        if (rc != cudaSuccess) {
+            // finish() wakes every worker, even on early return. Drain or
+            // quarantine the buffer *before* that happens.
+            if (cudaStreamSynchronize(copy) != cudaSuccess) failed.store(true, std::memory_order_release);
+            return rc;
+        }
         issued.store(j + 1, std::memory_order_release);
 #if defined(STRATA_ATOMIC_WAIT)
         issued.notify_all();
 #endif
+        return cudaSuccess;
     }
     /// No job is running after this (the end of a layer, or an early return in the middle of one).
     void finish() {
@@ -371,6 +382,7 @@ struct PeerPrefill {
     float *host_w = nullptr, *host_sum = nullptr;
     int32_t* host_pair = nullptr;
     std::vector<int32_t> bounds_host;
+    size_t bounds_capacity = 0;   // int32 words on device, including a borrowed helper
     core::PinnedRing up_ring;             // #1996: this device's pageable uploads (bounds, routed rows) go up from pinned slots
     // APR (prism.hadamard): per layer, this device's copy of the down projection's sign vector (nullptr: identity or
     // not folded).  The gate/up input arrives already rotated (the primary sends its rotated copy, m.Xr).
@@ -422,7 +434,7 @@ struct PinnedUpload {
     size_t n = 0;
     cudaEvent_t ev = nullptr;
     void init(size_t count) {
-        if (p || count == 0 || force_pageable()) return;
+        if (p || count == 0 || count > SIZE_MAX / sizeof(int32_t) || force_pageable()) return;
         if (cudaHostAlloc((void**) &p, count * sizeof(int32_t), cudaHostAllocDefault) != cudaSuccess) {
             cudaGetLastError();
             p = nullptr;
@@ -439,12 +451,16 @@ struct PinnedUpload {
     }
     bool upload(void* dst, const int32_t* src, size_t count, cudaStream_t s) {
         if (count == 0) return true;
-        if (!dst || !src) return false;
+        if (!dst || !src || count > SIZE_MAX / sizeof(int32_t)) return false;
         const size_t bytes = count * sizeof(int32_t);
         if (!p || count > n) return cudaMemcpyAsync(dst, src, bytes, cudaMemcpyHostToDevice, s) == cudaSuccess;
         if (cudaEventSynchronize(ev) != cudaSuccess) return false;   // the previous upload is out of the buffer
         std::memcpy(p, src, bytes);
-        return cudaMemcpyAsync(dst, p, bytes, cudaMemcpyHostToDevice, s) == cudaSuccess && cudaEventRecord(ev, s) == cudaSuccess;
+        if (cudaMemcpyAsync(dst, p, bytes, cudaMemcpyHostToDevice, s) != cudaSuccess) return false;
+        if (cudaEventRecord(ev, s) == cudaSuccess) return true;
+        // Without a fence the next upload would wait on the old generation.
+        if (cudaStreamSynchronize(s) != cudaSuccess) n = 0;   // quarantine until release
+        return false;
     }
     void release() {
         if (ev) cudaEventDestroy(ev);

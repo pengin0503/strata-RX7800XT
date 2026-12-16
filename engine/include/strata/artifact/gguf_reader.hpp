@@ -147,6 +147,12 @@ private:
 
 enum class MetaType : uint32_t { U8 = 0, I8, U16, I16, U32, I32, F32, BOOL, STRING, ARRAY, U64, I64, F64 };
 
+/// True when `t` is a GGUF integer scalar type (not string, array, float, or bool).
+inline bool meta_is_int_type(MetaType t) {
+    return t == MetaType::U8 || t == MetaType::I8 || t == MetaType::U16 || t == MetaType::I16 ||
+           t == MetaType::U32 || t == MetaType::I32 || t == MetaType::U64 || t == MetaType::I64;
+}
+
 struct MetaValue {
     MetaType type = MetaType::U32;
     uint64_t u = 0;                // integer payloads
@@ -210,6 +216,8 @@ inline MetaValue read_value(Cursor& c, MetaType t, int depth = 0) {
         break;
     case MetaType::ARRAY: {
         v.elem = (MetaType)c.read<uint32_t>();
+        if (uint32_t(v.elem) > uint32_t(MetaType::F64))
+            throw std::runtime_error("GGUF: unknown metadata array element type");
         v.count = c.read<uint64_t>();
         if (v.count > (1u << 24)) throw std::runtime_error("GGUF: implausible array length");
         // Keep full per-layer numeric arrays. Validate but don't allocate or decode the discarded
@@ -440,7 +448,8 @@ private:
         for (uint64_t i = 0; i < n_kv; ++i) {
             std::string key = c.str();
             MetaType t = (MetaType)c.read<uint32_t>();
-            h.meta.emplace(std::move(key), read_value(c, t));
+            const auto [it, added] = h.meta.emplace(std::move(key), read_value(c, t));
+            if (!added) throw std::runtime_error("GGUF: duplicate metadata key '" + it->first + "' in " + path_);
         }
         // Even an empty-name, one-dimensional record needs a name length,
         // rank, extent, type and offset. Reject impossible counts before
@@ -467,6 +476,7 @@ private:
         uint64_t align = 32;
         if (auto it = h.meta.find("general.alignment"); it != h.meta.end()) {
             const MetaValue* a = &it->second;
+            if (!meta_is_int_type(a->type)) throw std::runtime_error("GGUF: invalid general.alignment");
             if (a->u != 0) {
                 if ((a->u & (a->u - 1)) != 0 || a->u > (1ULL << 30))
                     throw std::runtime_error("GGUF: invalid general.alignment");
@@ -625,6 +635,7 @@ public:
     }
     /// Whether `t` (a tensor of shard `s`) has a known byte count that lies inside its file.
     bool in_bounds(const TensorInfo& t, size_t s) const {
+        if (s >= shards_.size()) return false;
         const GgufFile& g = *shards_[s];
         const uint64_t bytes = tensor_payload_bytes(t);
         const uint64_t payload = g.file_size() - g.data_start();
@@ -634,24 +645,37 @@ public:
 private:
     void validate_split() const {
         const size_t n = shards_.size();
-        const MetaValue* count0 = shards_[0]->get("split.count");
+        // A non-integer field has u == 0, indistinguishable from shard 0 unless
+        // the wire type is checked. Validate optional fields on singletons too.
+        const auto field = [](const GgufFile& file, const char* key) {
+            const auto* value = file.get(key);
+            if (value && !meta_is_int_type(value->type))
+                throw std::runtime_error("GGUF: " + file.path() + " has non-integer " + key);
+            return value;
+        };
+        const MetaValue* total = field(*shards_[0], "split.tensors.count");
         if (n == 1) {
+            const auto* count0 = field(*shards_[0], "split.count");
+            const auto* no = field(*shards_[0], "split.no");
             if (count0 && count0->u > 1)
-                throw std::runtime_error("GGUF: " + shards_[0]->path() + " is shard 1 of " + std::to_string(count0->u) +
+                throw std::runtime_error("GGUF: " + shards_[0]->path() + " is part of a split model of " + std::to_string(count0->u) + " shards" +
                                          ", but it was opened as a whole model");
+            if ((count0 && count0->u != 1) || (no && no->u != 0) ||
+                (total && total->u != shards_[0]->tensors().size()))
+                throw std::runtime_error("GGUF: inconsistent split metadata on " + shards_[0]->path());
             return;
         }
         if (!shards_[0]->get("general.architecture"))
             throw std::runtime_error("GGUF: " + shards_[0]->path() + " has no general.architecture; the first shard "
                                      "of a split model carries the metadata");
-        const MetaValue* total = shards_[0]->get("split.tensors.count");
         uint64_t tensors = 0;
         for (size_t i = 0; i < n; ++i) {
             const GgufFile& g = *shards_[i];
-            const MetaValue* count = g.get("split.count");
-            const MetaValue* no = g.get("split.no");
-            const MetaValue* tc = g.get("split.tensors.count");
-            if (!count || !no || count->u != n || no->u != i || (total && (!tc || tc->u != total->u)))
+            const MetaValue* count = field(g, "split.count");
+            const MetaValue* no = field(g, "split.no");
+            const MetaValue* tc = field(g, "split.tensors.count");
+            if (!count || !no || count->u != n || no->u != i ||
+                (total ? (!tc || tc->u != total->u) : tc != nullptr))
                 throw std::runtime_error("GGUF: " + g.path() + " does not declare itself shard " + std::to_string(i + 1) +
                                          " of " + std::to_string(n) + " of this model (split.count / split.no / "
                                          "split.tensors.count)");
@@ -667,12 +691,6 @@ private:
     // Built from the ordered shard owners above; the views cannot outlive the owned (not mapped) names.
     std::unordered_map<std::string_view, std::pair<size_t, const TensorInfo*>> index_;
 };
-
-/// True when `t` is a GGUF integer scalar type (not string, array, float, or bool).
-inline bool meta_is_int_type(MetaType t) {
-    return t == MetaType::U8 || t == MetaType::I8 || t == MetaType::U16 || t == MetaType::I16 ||
-           t == MetaType::U32 || t == MetaType::I32 || t == MetaType::U64 || t == MetaType::I64;
-}
 
 /// Reads a `qwen35moe` attention head-count key (`attention.head_count_kv`, `attention.head_count`) that may be stored
 /// either as a positive integer scalar OR as a per-layer integer array of length `block_count` (Ollama / llama.cpp
@@ -723,7 +741,7 @@ inline std::string read_qwen35moe_layer_int(const GgufFile& g, const char* key, 
 /// Accepts `qwen35moe.attention.head_count_kv` (and `attention.head_count`) as either a scalar or a per-layer array
 /// of length `block_count` (#6522), tolerates `qwen35moe.feed_forward_length == 0` for MoE-only checkpoints, and treats
 /// `qwen35moe.nextn_predict_layers` as optional (defaulting to 0 when absent).
-inline std::string check_architecture_qwen35moe(const GgufFile& g) {
+inline std::string read_geometry_qwen35moe(const GgufFile& g, core::ModelGeometry& out) {
     static const char* const scalar_keys[] = {
         "qwen35moe.block_count", "qwen35moe.embedding_length",
         "qwen35moe.attention.key_length", "qwen35moe.attention.value_length",
@@ -735,14 +753,15 @@ inline std::string check_architecture_qwen35moe(const GgufFile& g) {
     for (const char* k : scalar_keys) {
         const MetaValue* v = g.get(k);
         if (!v) return std::string("missing ") + k;
-        if (!v->is_num()) return std::string(k) + " is not a number";
+        if (!meta_is_int_type(v->type)) return std::string(k) + " is not an integer";
+        if (!v->u || v->u > INT64_MAX) return std::string(k) + " must be positive and fit int64";
     }
     const MetaValue* nl = g.get("qwen35moe.block_count");
     const int64_t block_count = (int64_t) nl->u;
     if (block_count <= 0) return "qwen35moe.block_count must be positive";
     int64_t n_mtp = 0;
     if (const MetaValue* mtp = g.get("qwen35moe.nextn_predict_layers")) {
-        if (!mtp->is_num()) return "qwen35moe.nextn_predict_layers is not a number";
+        if (!meta_is_int_type(mtp->type)) return "qwen35moe.nextn_predict_layers is not an integer";
         if (mtp->u >= nl->u) return "qwen35moe.nextn_predict_layers is not smaller than qwen35moe.block_count";
         n_mtp = (int64_t) mtp->u;
     }
@@ -755,8 +774,52 @@ inline std::string check_architecture_qwen35moe(const GgufFile& g) {
     if (!err.empty()) return err;
     err = read_qwen35moe_layer_int(g, "qwen35moe.attention.head_count_kv", block_count, n_mtp, interval, hkv);
     if (!err.empty()) return err;
-    // MoE-only checkpoints may carry feed_forward_length = 0 (scalar or zero array); tolerate it explicitly.
+    // Resolve once for both the inspector and runtime. Every scalar below
+    // is a checked positive integer; reject inconsistent shapes before products.
+    auto dim = [&](const char* key) { return int64_t(g.get(key)->u); };
+    core::ModelGeometry m{};
+    m.family = ModelFamily::Qwen35Moe;
+    m.n_layers = block_count - n_mtp;
+    m.n_mtp_layers = n_mtp;
+    m.qsa_interval = interval;
+    m.n_embd = dim("qwen35moe.embedding_length");
+    m.n_head = hc;
+    m.n_head_kv = hkv;
+    m.head_dim = dim("qwen35moe.attention.key_length");
+    m.n_expert = dim("qwen35moe.expert_count");
+    m.n_expert_used = dim("qwen35moe.expert_used_count");
+    m.n_ff = dim("qwen35moe.expert_feed_forward_length");
+    m.n_ff_shexp = dim("qwen35moe.expert_shared_feed_forward_length");
+    m.ssm_d_conv = dim("qwen35moe.ssm.conv_kernel");
+    m.ssm_state_size = dim("qwen35moe.ssm.state_size");
+    m.ssm_k_heads = dim("qwen35moe.ssm.group_count");
+    m.ssm_v_heads = dim("qwen35moe.ssm.time_step_rank");
+    m.ssm_value_dim = dim("qwen35moe.ssm.inner_size");
+    m.hc = m.hc_lr = m.idx_q_heads = m.idx_key_dim = 0;
+    if (m.n_layers % interval) return "qwen35moe: trunk layer count is not a multiple of full_attention_interval";
+    if (hc % hkv) return "qwen35moe: attention.head_count is not a multiple of attention.head_count_kv";
+    if (dim("qwen35moe.attention.value_length") != m.head_dim)
+        return "qwen35moe: attention.key_length != attention.value_length";
+    if (m.n_expert_used > m.n_expert) return "qwen35moe.expert_used_count exceeds expert_count";
+    if (m.ssm_v_heads % m.ssm_k_heads) return "qwen35moe.ssm.time_step_rank is not a multiple of ssm.group_count";
+    if (m.ssm_value_dim % m.ssm_state_size || m.ssm_value_dim / m.ssm_state_size != m.ssm_v_heads)
+        return "qwen35moe.ssm.inner_size != ssm.state_size * ssm.time_step_rank";
+    if (m.ssm_k_heads > (INT64_MAX - m.ssm_value_dim) / 2 / m.ssm_state_size)
+        return "qwen35moe: ssm_conv_channels overflows int64";
+    m.ssm_conv_channels = 2 * m.ssm_state_size * m.ssm_k_heads + m.ssm_value_dim;
+    if (const auto* tokens = g.get("tokenizer.ggml.tokens")) {
+        if (tokens->type != MetaType::ARRAY || tokens->elem != MetaType::STRING || !tokens->count)
+            return "tokenizer.ggml.tokens is not a list of tokens";
+        m.n_vocab = int64_t(tokens->count);
+    }
+    // MoE-only checkpoints may carry feed_forward_length = 0.
+    out = m;
     return {};
+}
+
+inline std::string check_architecture_qwen35moe(const GgufFile& g) {
+    core::ModelGeometry ignored;
+    return read_geometry_qwen35moe(g, ignored);
 }
 
 // ---- the model's geometry from its metadata, and the architecture guard (P1.S2).  The engine runs ONE
@@ -851,12 +914,13 @@ inline std::string read_geometry(const GgufFile& f, core::ModelGeometry& g) {
         return p + "expert_shared_feed_forward_length = " + std::to_string(ff_shexp) +
                " and expert_feed_forward_length = " + std::to_string(g.n_ff) +
                ": the shared expert is read with the routed experts' width";
+    g.n_ff_shexp = ff_shexp;
     if (const MetaValue* v = f.get(p + "attention.layer_norm_rms_epsilon")) {
         if (!v->is_num() || !std::isfinite(v->num()) || !(v->num() > 0)) return p + "attention.layer_norm_rms_epsilon must be a positive number";
         g.rms_eps = v->num();
     }
     if (const MetaValue* v = f.get("tokenizer.ggml.tokens")) {
-        if (v->type != MetaType::ARRAY || v->count == 0) return "tokenizer.ggml.tokens is not a list of tokens";
+        if (v->type != MetaType::ARRAY || v->elem != MetaType::STRING || v->count == 0) return "tokenizer.ggml.tokens is not a list of tokens";
         g.n_vocab = (int64_t) v->count;
     }
 
@@ -888,6 +952,7 @@ inline std::string read_geometry(const GgufFile& f, core::ModelGeometry& g) {
             v->items.size() != v->count)
             return p + "attention.compress_ratios must list one entry for each of the " + std::to_string(g.n_layers) +
                    " layers (or the " + std::to_string(listed) + " blocks with an in-file MTP tail)";
+        if (!meta_is_int_type(v->elem)) return p + "attention.compress_ratios must contain integers";
         // A list of zeros only is a converter's placeholder, not a layer split (#2396: orcarouter's
         // Qwen3.8-Flash-Next-Uncensored GGUFs carry 48 zeros; 0.1.43 never read the key): it is treated as absent
         // and the compiled pooling block is used.  A list with any non-zero entry is checked in full below.

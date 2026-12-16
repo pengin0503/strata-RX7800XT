@@ -4,6 +4,7 @@ Split from serve/server_parts/http_api.py; re-exported there for 100% symbol com
 """
 from __future__ import annotations
 
+from decimal import Decimal, InvalidOperation
 import json
 import math
 import os
@@ -308,13 +309,12 @@ def check_request_sampling(req) -> None:
     # #1819: llama.cpp's names; the OpenAI-style field wins when both are sent
     if req.get("repeat_penalty") is not None and req.get("repetition_penalty") is None:
         req["repetition_penalty"] = req["repeat_penalty"]
-    rl = req.get("repeat_last_n")
-    if req.get("penalty_last_n") is None and isinstance(rl, int) and not isinstance(rl, bool) and rl > 0:
-        req["penalty_last_n"] = rl      # 0 and -1 (off / the whole context) keep the engine's default window
     for key, integer in (("temperature", False), ("top_p", False), ("min_p", False), ("presence_penalty", False),
                          ("frequency_penalty", False), ("repetition_penalty", False), ("top_k", True),
                          ("penalty_last_n", True), ("seed", True)):
-        value = req.get(key)
+        alias = key == "penalty_last_n" and req.get(key) is None
+        source = "repeat_last_n" if alias else key
+        value = req.get(source)
         if value is None:
             continue
         if isinstance(value, str) and value.strip():      # some clients send numbers as strings: read and used
@@ -322,17 +322,22 @@ def check_request_sampling(req) -> None:
                 # Preserve exact decimal seed strings instead of rounding through a double.
                 if _INT_STR_RE.fullmatch(value):
                     num = int(value)
+                elif integer:
+                    # An integral decimal/exponent must also be exact, including
+                    # fractions that round to an integer when cast to double.
+                    decimal = Decimal(value)
+                    if not decimal.is_finite() or decimal.adjusted() > 308 or decimal != decimal.to_integral_value():
+                        raise ValueError
+                    num = int(decimal)
                 else:
                     num = float(value)
-                    if integer:
-                        if not num.is_integer():
-                            raise ValueError
-                        num = int(num)
-            except (ValueError, OverflowError):
-                raise ValueError(f"{key}: {'an integer' if integer else 'a number'}") from None
-            req[key] = value = num
+            except (ValueError, OverflowError, InvalidOperation):
+                raise ValueError(f"{source}: {'an integer' if integer else 'a number'}") from None
+            value = num
         if not _is_finite_number(value) or (integer and not isinstance(value, int)):
-            raise ValueError(f"{key}: {'an integer' if integer else 'a number'}")
+            raise ValueError(f"{source}: {'an integer' if integer else 'a number'}")
+        if not alias or value > 0:  # repeat_last_n 0/-1 preserve the default window
+            req[key] = value
 
 
 # the API's model name per model family (the GGUF architecture, "arch" in the config) when the config names none
@@ -549,11 +554,11 @@ def apply_rx7800xt_autotune_request_overrides(req: dict, sampling: dict) -> dict
     hint = req.get("rx7800xtAutoTune")
     if not isinstance(hint, dict):
         return out
-    if "temperature" not in out and req.get("temperature") is None:
+    if out.get("temperature") is None and req.get("temperature") is None:
         raw_temp = hint.get("temperature")
         if _is_finite_number(raw_temp):
             out["temperature"] = max(0.0, min(2.0, float(raw_temp)))
-    if "sampler_preset" not in out and req.get("sampler_preset") is None:
+    if out.get("sampler_preset") is None and req.get("sampler_preset") is None:
         preset = _parse_sampler_preset(hint)
         if preset is not None:
             out["sampler_preset"] = preset

@@ -106,6 +106,7 @@ bool Prefill::bind_stage_helper(int64_t T) {
     P.src = h.src_dev;
     P.ident = h.ids_identity;
     P.bounds = h.bounds_dev;
+    P.bounds_capacity = bounds_ints(h.g->n_expert);
     P.grp_gu = h.grp_gu;
     P.grp_d = h.grp_d;
     P.run_ctx = h.mmq_ctx.get();
@@ -306,7 +307,8 @@ bool Prefill::set_peer(core::PeerExperts* peer, int64_t cap_rows, std::string& e
     const uint64_t ident_rows = mmq::mmq_ids_table_rows((uint64_t) Rt, (uint64_t) m.T_max);
     if (ident_rows == 0) ok = false;
     pp->ident = (int32_t*) take((size_t) ident_rows * 4);
-    pp->bounds = (int32_t*) take((size_t) (2 * (NE + NE / MMQ_GROUP + 2)) * 4);
+    pp->bounds_capacity = (size_t) (2 * (NE + NE / MMQ_GROUP + 2));
+    pp->bounds = (int32_t*) take(pp->bounds_capacity * sizeof(int32_t));
     if (mp.gu_max > 0) pp->grp_gu = (uint8_t*) take(MMQ_GROUP * mp.gu_max + MMQ_TAIL);
     if (mp.d_max > 0) pp->grp_d = (uint8_t*) take(MMQ_GROUP * mp.d_max + MMQ_TAIL);
     if (ok) {

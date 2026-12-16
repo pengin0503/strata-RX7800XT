@@ -279,6 +279,27 @@ class MixServeLaunchPlan:
     loras: Tuple[LoraAdapterSpec, ...] = ()
 
 
+def _lora_number(raw: object, name: str) -> float:
+    if not isinstance(raw, bool):
+        try:
+            return float(raw)
+        except (ValueError, TypeError, OverflowError):
+            pass
+    raise ValueError(f"Invalid LoRA {name}: expected a number")
+
+
+def _adapter_enabled(value: object) -> bool:
+    if isinstance(value, str):
+        value = value.strip().lower()
+        if value in ("0", "false", "off", "no", ""):
+            return False
+        if value in ("1", "true", "on", "yes"):
+            return True
+    elif isinstance(value, int) and value in (0, 1):
+        return bool(value)
+    raise ValueError("Invalid LoRA enabled setting: expected a boolean")
+
+
 def normalize_lora_specs(raw: object, default_scale: float = 1.0) -> Tuple[LoraAdapterSpec, ...]:
     """Normalize single or stacked LoRA specs (str, dict, LoraAdapterSpec, or list) for strata-mix."""
     if raw is None:
@@ -298,9 +319,8 @@ def normalize_lora_specs(raw: object, default_scale: float = 1.0) -> Tuple[LoraA
         vram_mib: Optional[float] = None
         if isinstance(item, LoraAdapterSpec):
             path = item.path.strip()
-            scale = float(item.scale)
+            scale = _lora_number(item.scale, "scale")
             vram_mib = item.vram_mib
-            enabled = True
         elif isinstance(item, str):
             text = item.strip()
             if not text:
@@ -310,7 +330,7 @@ def normalize_lora_specs(raw: object, default_scale: float = 1.0) -> Tuple[LoraA
                 out.extend(normalize_lora_specs(text.split(";"), default_scale=default_scale))
                 continue
             path = text
-            scale = float(default_scale)
+            scale = _lora_number(default_scale, "scale")
             if "@" in text:
                 cand_path, cand_scale = text.rsplit("@", 1)
                 if cand_path.strip():
@@ -320,22 +340,22 @@ def normalize_lora_specs(raw: object, default_scale: float = 1.0) -> Tuple[LoraA
                         scale = parsed
                     except ValueError:
                         pass
-            enabled = True
         elif isinstance(item, Mapping):
-            enabled = bool(item.get("enabled", True))
+            if not _adapter_enabled(item.get("enabled", True)):
+                continue
             path = str(item.get("path") or "").strip()
-            scale = float(item.get("scale", default_scale))
+            scale = _lora_number(item.get("scale", default_scale), "scale")
             if item.get("vram_mib") is not None:
-                vram_mib = float(item["vram_mib"])
+                vram_mib = item["vram_mib"]
         else:
             raise ValueError(f"Unsupported LoRA entry type: {type(item).__name__}")
 
-        if not enabled or not path:
+        if not path:
             continue
-        if not math.isfinite(scale):
+        if not math.isfinite(scale) or abs(scale) > 3.4028234663852886e38:
             raise ValueError(f"LoRA scale must be finite for {path!r}: {scale!r}")
         if vram_mib is not None:
-            vram_mib = float(vram_mib)
+            vram_mib = _lora_number(vram_mib, "vram_mib")
             if not math.isfinite(vram_mib) or vram_mib < 0.0:
                 raise ValueError(f"LoRA vram_mib must be finite and non-negative for {path!r}: {vram_mib!r}")
         out.append(LoraAdapterSpec(path=path, scale=scale, vram_mib=vram_mib))
@@ -384,7 +404,7 @@ def estimate_lora_vram_mib(loras: object) -> float:
 
 def format_lora_env_specs(loras: Sequence[LoraAdapterSpec]) -> str:
     """Serialize LoRA specs to STRATA_MIX_LORAS format ('path@scale;...')."""
-    return ";".join(f"{sp.path}@{sp.scale:g}" for sp in loras if sp.path)
+    return ";".join(f"{sp.path}@{sp.scale:.9g}" for sp in loras if sp.path)
 
 
 def normalize_os_profile(os_profile: str) -> str:
@@ -532,10 +552,10 @@ def build_mix_serve_plan(
                 argv.extend(["--mtp", _mtp_file, "--spec", "auto"])
 
     for spec in resolved_loras:
-        if abs(spec.scale - 1.0) < 1e-6:
+        if spec.scale == 1.0:
             argv.extend(["--lora", spec.path])
         else:
-            argv.extend(["--lora-scaled", spec.path, f"{spec.scale:g}"])
+            argv.extend(["--lora-scaled", spec.path, f"{spec.scale:.9g}"])
 
     env: Dict[str, str] = {}
     if base_env:
@@ -617,6 +637,24 @@ def parse_mix_serve_line(line: str) -> Dict[str, object]:
     parts = stripped.split()
     tag = parts[0]
 
+    # Native MIX prints positional DONE counters; the test harness and older
+    # adapters use key=value. Keep the same string-valued fields for both.
+    if tag == "DONE" and len(parts) > 1 and "=" not in parts[1]:
+        names = ("generated", "prompt_tokens", "prompt_ms", "decode_ms", "reason",
+                 "drafts_accepted", "drafts_offered", "reused", "hits", "lookups")
+        try:
+            if len(parts) not in (6, 9) and len(parts) < 11:
+                raise ValueError
+            fields = dict(zip(names, parts[1:]))
+            for key, value in fields.items():
+                if key == "reason":
+                    continue
+                number = float(value) if key.endswith("_ms") else int(value)
+                if number < 0 or not math.isfinite(number):
+                    raise ValueError
+        except (ValueError, OverflowError):
+            return {"kind": "UNKNOWN", "raw": stripped}
+        return {"kind": tag, "fields": fields}
     if tag in ("INFO", "STAT", "DONE"):
         return {"kind": tag, "fields": _parse_kv_fields(parts[1:])}
     if tag == "OK" and len(parts) >= 2:
@@ -646,7 +684,13 @@ def parse_mix_serve_line(line: str) -> Dict[str, object]:
         if tag == "T" and len(parts) >= 2:
             return {"kind": "T", "token_id": int(parts[1])}
         if tag == "LORA" and len(parts) >= 2:
-            return {"kind": "LORA", "index": int(parts[1]), "fields": _parse_kv_fields(parts[2:])}
+            # Native LORA_LIST writes path=%s last; neither blanks nor
+            # '=' inside a filename introduce further metadata fields.
+            head, sep, path = stripped.partition(" path=")
+            fields = _parse_kv_fields(head.split()[2:])
+            if sep:
+                fields["path"] = path
+            return {"kind": "LORA", "index": int(parts[1]), "fields": fields}
     except ValueError:
         return {"kind": "UNKNOWN", "raw": stripped}
     return {"kind": "UNKNOWN", "raw": stripped}
@@ -686,7 +730,7 @@ class MockMixServeSession:
             if len(parts) != 1:
                 return ["ERR LORA_LIST takes no arguments"]
             lines = [
-                f"LORA {idx} scale={spec.scale:g} path={spec.path}"
+                f"LORA {idx} scale={spec.scale:.9g} path={spec.path}"
                 for idx, spec in enumerate(self.loras)
             ]
             lines.append(f"OK LORA_LIST count={len(self.loras)}")
@@ -713,13 +757,16 @@ class MockMixServeSession:
                 scale=scale,
                 vram_mib=old.vram_mib,
             )
-            return [f"OK LORA_SCALE idx={idx} scale={scale:g}"]
+            # Native mix_main_serve.inl clears resident after a successful
+            # scale change. Rejected commands above leave the prefix intact.
+            self.last_tokens = []
+            return [f"OK LORA_SCALE idx={idx} scale={scale:.9g}"]
 
         if not stripped.startswith("GEN "):
             raise ValueError(f"Unsupported command: {stripped!r}")
         if len(parts) < 3:
             raise ValueError("GEN requires <max_new> and comma-separated token IDs.")
-        max_new = int(parts[1])
+        max_new = max(0, int(parts[1]))
         token_str = parts[-1]
         prompt_tokens = [int(t) for t in token_str.split(",") if t]
         params = _parse_kv_fields(parts[2:-1])
@@ -727,7 +774,7 @@ class MockMixServeSession:
         temperature = float(params.get("temperature", "0.0"))
         can_resume = (
             len(self.last_tokens) > 0
-            and len(prompt_tokens) >= len(self.last_tokens)
+            and len(prompt_tokens) > len(self.last_tokens)
             and prompt_tokens[: len(self.last_tokens)] == self.last_tokens
         )
         reused = len(self.last_tokens) if can_resume else 0
@@ -736,7 +783,7 @@ class MockMixServeSession:
         out: List[str] = []
         if reused > 0:
             out.append(f"RESUME {reused}")
-        out.append(f"PP {to_prefill} {len(prompt_tokens)} 12.50 1800.0")
+        out.append(f"PP {to_prefill} {to_prefill} 12.50 1800.0")
 
         gen_count = min(max_new, 4)
         generated: List[int] = [1001 + i for i in range(gen_count)]

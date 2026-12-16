@@ -109,6 +109,7 @@
   "optinToggleLabel": "Alternar {0}",
   "abSectionTitle": "Prueba A/B pareada y ganadores",
   "abSectionSub": "Compara cada indicador opcional frente a la base con puertas bit-exacto y 0-SSD.",
+  "abModelPath": "Ruta absoluta del modelo MIX1 (.mix, no Swift GGUF)",
   "abRunBtn": "Ejecutar A/B pareado",
   "abDryRunBtn": "Prueba en seco",
   "abRunStarted": "Prueba A/B pareada iniciada.",

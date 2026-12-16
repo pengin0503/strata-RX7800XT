@@ -226,6 +226,65 @@ const mk = (hooks, seed) => {
 const chat = (id, extra = {}) => ({id, title: id, time: 1, messages: [user("hi " + id)], ...extra});
 
 Object.assign(cases, {
+  async store_concurrent_open_shares_connection_then_releases_it() {
+    const a = mk({});
+    let db, closes = 0, opens = 0;
+    const open = a.idb.open;
+    a.idb.open = () => {
+      opens++;
+      const req = open();
+      db = req.result;
+      db.close = () => closes++;
+      return req;
+    };
+    assert.deepEqual(await Promise.all([a.store.start(), a.store.start()]), [true, true]);
+    assert.equal(await a.store.start(), true);
+    assert.equal(opens, 1);
+    db.onversionchange();
+    assert.equal(closes, 1);
+    assert.equal(a.store.usable, false);
+    assert.deepEqual(a.problems, ["memory"]);
+  },
+  async store_blocked_late_success_closes_orphan_connection() {
+    let pending, closed = 0;
+    const store = createChatStore({indexedDB: {open: () => (pending = {})}});
+    const starting = store.start();
+    pending.onblocked();
+    assert.equal(await starting, false);
+    pending.result = {objectStoreNames:{contains: () => true}, close: () => closed++};
+    pending.onsuccess();
+    assert.equal(closed, 1);
+    assert.equal(store.usable, false);
+  },
+  async store_synchronous_read_error_does_not_migrate_into_failed_store() {
+    const a = mk({});
+    const open = a.idb.open;
+    a.idb.open = () => {
+      const req = open();
+      req.result.transaction = () => { throw new Error("DB closed"); };
+      return req;
+    };
+    await a.store.start();
+    assert.deepEqual(await a.store.all(), []);
+    assert.equal(a.store.usable, false);
+    a.store.put(chat("x"));
+    a.store.remove("x");
+    assert.deepEqual(a.problems, ["memory"]);
+  },
+  async store_synchronous_write_errors_do_not_abort_the_page() {
+    for (const op of ["put", "remove"]) {
+      const a = mk({});
+      const open = a.idb.open;
+      a.idb.open = () => {
+        const req = open();
+        req.result.transaction = () => ({objectStore() { throw {name:"QuotaExceededError"}; }});
+        return req;
+      };
+      await a.store.start();
+      a.store[op](op === "put" ? chat("x") : "x");
+      assert.deepEqual(a.problems, ["quota"]);
+    }
+  },
   async store_fresh_database_creates_the_store_and_reads() {
     const a = mk({}, {c0: chat("c0"), c1: chat("c1")});
     assert.equal(await a.store.start(), true);
@@ -278,6 +337,8 @@ Object.assign(cases, {
     const a = mk({abort: "DataError"}, {c0: chat("c0")});
     await a.store.start();
     assert.deepEqual(await a.store.all(), [], "no hang, no records");
+    assert.equal(a.store.usable, false);
+    assert.deepEqual(a.problems, ["memory"]);
   },
 });
 

@@ -1,4 +1,5 @@
 #include "strata/tp/nccl_session.hpp"
+#include <limits>
 #include <stdexcept>
 #include <thread>
 
@@ -39,10 +40,22 @@ void NcclSession::abort() noexcept {
     }
 }
 
+void NcclSession::require_comm() const {
+    if (!comm_) throw std::logic_error("NCCL communicator is not active");
+}
+
+bool NcclSession::expired(Clock::time_point start) const {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - start) >= timeout_;
+}
+
 void NcclSession::ready(ncclResult_t result, const char* operation) {
-    const auto deadline = std::chrono::steady_clock::now() + timeout_;
+    ready(result, operation, Clock::now());
+}
+
+void NcclSession::ready(ncclResult_t result, const char* operation, Clock::time_point start) {
     while (result == ncclInProgress) {
-        if (std::chrono::steady_clock::now() >= deadline) {
+        require_comm();
+        if (expired(start)) {
             abort();
             throw std::runtime_error(std::string(operation) + ": timeout");
         }
@@ -58,25 +71,38 @@ void NcclSession::ready(ncclResult_t result, const char* operation) {
 }
 
 void NcclSession::sum(float* data, size_t count, cudaStream_t stream) {
+    require_comm();
     if (!data || !count) throw std::runtime_error("TP sum requires a nonempty device buffer");
     if (size_ > 1) ready(ncclAllReduce(data, data, count, ncclFloat, ncclSum, comm_, stream), "NCCL sum");
 }
 
 void NcclSession::broadcast_bytes(void* data, size_t bytes, cudaStream_t stream) {
+    require_comm();
+    if (!data || !bytes) throw std::invalid_argument("TP broadcast requires a nonempty device buffer");
     if (size_ > 1) ready(ncclBroadcast(data, data, bytes, ncclUint8, 0, comm_, stream), "NCCL broadcast");
 }
 
 void NcclSession::send(const float* data, size_t count, int peer, cudaStream_t stream) {
+    require_comm();
+    if (!data || !count || peer < 0 || peer >= size_)
+        throw std::invalid_argument("TP send requires a nonempty device buffer and a valid peer");
     ready(ncclSend(data, count, ncclFloat, peer, comm_, stream), "NCCL send");
 }
 
 void NcclSession::receive(float* data, size_t count, int peer, cudaStream_t stream) {
+    require_comm();
+    if (!data || !count || peer < 0 || peer >= size_)
+        throw std::invalid_argument("TP receive requires a nonempty device buffer and a valid peer");
     ready(ncclRecv(data, count, ncclFloat, peer, comm_, stream), "NCCL receive");
 }
 
 void NcclSession::gather(const float* input, float* output, size_t count, cudaStream_t stream) {
+    require_comm();
     if (!input || !output || !count) throw std::runtime_error("TP gather requires nonempty device buffers");
+    if (count > std::numeric_limits<size_t>::max() / sizeof(float) / size_)
+        throw std::invalid_argument("TP gather extent is too large");
     if (size_ == 1) {
+        if (output == input) return;
         cuda_check(cudaMemcpyAsync(output, input, count * sizeof(float), cudaMemcpyDeviceToDevice, stream), "reference gather");
         return;
     }
@@ -84,9 +110,12 @@ void NcclSession::gather(const float* input, float* output, size_t count, cudaSt
 }
 
 void NcclSession::exchange(const float* input, float* output, size_t stride, size_t offset, size_t count, cudaStream_t stream) {
+    require_comm();
     if (!input || !count || count > stride || offset > stride - count || (size_ > 1 && !output))
         throw std::runtime_error("TP exchange has invalid peer blocks");
     if (size_ == 1) return;
+    if (stride > std::numeric_limits<size_t>::max() / sizeof(float) / size_)
+        throw std::invalid_argument("TP exchange extent is too large");
     ready(ncclGroupStart(), "NCCL exchange group");
     ncclResult_t submission = ncclSuccess;
     for (int step = 1; step < size_; ++step) {
@@ -101,19 +130,20 @@ void NcclSession::exchange(const float* input, float* output, size_t stride, siz
 }
 
 void NcclSession::synchronize(cudaStream_t stream) {
+    require_comm();
+    const auto start = Clock::now();
     cudaEvent_t event;
     cuda_check(cudaEventCreateWithFlags(&event, cudaEventDisableTiming), "TP event create");
     try {
         cuda_check(cudaEventRecord(event, stream), "TP event record");
-        const auto deadline = std::chrono::steady_clock::now() + timeout_;
         for (;;) {
             const auto query = cudaEventQuery(event);
             if (query == cudaSuccess) break;
             if (query != cudaErrorNotReady) cuda_check(query, "TP stream");
-            ncclResult_t state;
-            ready(ncclCommGetAsyncError(comm_, &state), "NCCL stream status");
-            ready(state, "NCCL stream");
-            if (std::chrono::steady_clock::now() >= deadline) throw std::runtime_error("TP stream: timeout");
+            if (expired(start)) throw std::runtime_error("TP stream: timeout");
+            ncclResult_t state = ncclSuccess;
+            ready(ncclCommGetAsyncError(comm_, &state), "NCCL stream status", start);
+            ready(state, "NCCL stream", start);
             std::this_thread::sleep_for(std::chrono::microseconds(50));
         }
     } catch (...) {

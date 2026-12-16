@@ -229,7 +229,7 @@ class MockMixServeLoraSessionTests(unittest.TestCase):
         err = parse_mix_serve_line(empty_session.handle_command("LORA_SCALE 0 1.0")[0])
         self.assertEqual(err["kind"], "ERR")
 
-    def test_multiturn_gen_and_resume_after_lora_scale(self) -> None:
+    def test_multiturn_gen_resets_resident_on_lora_scale(self) -> None:
         session = self._two_lora_session()
 
         # Turn 1: initial GEN
@@ -247,12 +247,15 @@ class MockMixServeLoraSessionTests(unittest.TestCase):
         self.assertEqual(scale_ev["command"], "LORA_SCALE")
         self.assertEqual(scale_ev["fields"], {"idx": "1", "scale": "1.25"})
 
-        # Turn 2: strict prefix extension still emits RESUME 7
+        # A successful update clears resident in mix_main_serve.inl, even on a strict extension.
         t2_cmd = "GEN 2 temperature=0.0 10,20,30,1001,1002,1003,1004,40,50"
         t2 = [parse_mix_serve_line(line) for line in session.handle_command(t2_cmd)]
         resume_events = [ev for ev in t2 if ev["kind"] == "RESUME"]
-        self.assertEqual(len(resume_events), 1)
-        self.assertEqual(resume_events[0]["reused_tokens"], 7)
+        self.assertEqual(resume_events, [])
+        self.assertEqual(next(ev["done"] for ev in t2 if ev["kind"] == "PP"), 9)
+        # Reuse resumes normally once the prefix belongs to the new weights.
+        third = session.handle_command("GEN 0 10,20,30,1001,1002,1003,1004,40,50,1001,1002,60")
+        self.assertIn("RESUME 11", third)
 
         # Verify LORA_LIST reflects updated scale after multi-turn GEN
         listed = [parse_mix_serve_line(line) for line in session.handle_command("LORA_LIST")]
@@ -371,14 +374,14 @@ class MockMixServeAlphaStackLoraTests(unittest.TestCase):
             if idx != stem_idx:
                 self.assertEqual(listed_off[idx]["fields"]["scale"], f"{spec.scale:g}")
 
-        # Turn 2: multimodal request continues on the same live session with prefix reuse
+        # Turn 2: multimodal request continues on the same live session after a scale change
         t2 = [
             parse_mix_serve_line(line)
             for line in session.handle_command("GEN 2 temperature=0.0 10,20,30,1001,1002,1003,1004,40,50")
         ]
         resume_t2 = [ev for ev in t2 if ev["kind"] == "RESUME"]
-        self.assertEqual(len(resume_t2), 1)
-        self.assertEqual(resume_t2[0]["reused_tokens"], 7)
+        self.assertEqual(resume_t2, [])
+        self.assertEqual(next(ev["done"] for ev in t2 if ev["kind"] == "PP"), 9)
 
         # Re-enable stem_rft_v4 back to 0.5 for subsequent text/code request without restarting
         on_ev = parse_mix_serve_line(session.handle_command(f"LORA_SCALE {stem_idx} 0.5")[0])
@@ -400,7 +403,7 @@ class MockMixServeAlphaStackLoraTests(unittest.TestCase):
             {"kind": "OK", "command": "LORA_LIST", "fields": {"count": "7"}},
         )
 
-        # Turn 3: text/code request continues with prefix reuse intact
+        # Turn 3: text/code request uses fresh KV after re-enabling the adapter
         t3 = [
             parse_mix_serve_line(line)
             for line in session.handle_command(
@@ -408,8 +411,8 @@ class MockMixServeAlphaStackLoraTests(unittest.TestCase):
             )
         ]
         resume_t3 = [ev for ev in t3 if ev["kind"] == "RESUME"]
-        self.assertEqual(len(resume_t3), 1)
-        self.assertEqual(resume_t3[0]["reused_tokens"], 11)
+        self.assertEqual(resume_t3, [])
+        self.assertEqual(next(ev["done"] for ev in t3 if ev["kind"] == "PP"), 12)
 
     def test_seven_lora_stack_out_of_range_index_errors(self) -> None:
         session = self._alpha_stack_session(7)

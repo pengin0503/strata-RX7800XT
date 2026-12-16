@@ -309,28 +309,50 @@
         const bool ps_on = stream_all && m.pp && m.pp->ps_frac > 0.0;
         if (m.pp && !ps_on) m.pp->ps_flag.clear();
         // multi-GPU: the peer's ring - issue its copies up to `limit` / give entries back (the peer device is current)
-        auto p_issue_until = [&](size_t limit) {
-            if (!m.pp || m.pp->RP <= 0) return;
+        // Every peer early return must restore the original device before
+        // the enclosing stream guards and future joins run.
+        struct PeerDevice {
+            int previous = -1;
+            bool enter(int dev, std::string& error) {
+                int current = -1;
+                if (!pf_copy_ok(cudaGetDevice(&current), error, "peer current device") ||
+                    !pf_copy_ok(cudaSetDevice(dev), error, "peer select device")) return false;
+                previous = current;
+                return true;
+            }
+            bool restore(std::string& error) {
+                if (!pf_copy_ok(cudaSetDevice(previous), error, "peer restore device")) return false;
+                previous = -1;
+                return true;
+            }
+            ~PeerDevice() { if (previous >= 0) (void) cudaSetDevice(previous); }
+        };
+        auto p_issue_until = [&](size_t limit) -> bool {
+            if (!m.pp || m.pp->RP <= 0) return true;
             PeerPrefill& P = *m.pp;
             limit = std::min(limit, P.pseq.size());
             while (P.p_issued < limit) {
                 const PeerPrefill::PsEntry& en = P.pseq[P.p_issued];
                 const size_t sl = P.p_issued % (size_t) P.RP;
-                if (P.plive[sl]) cudaStreamWaitEvent(P.s_cp, P.pused[sl], 0);
-                cudaMemcpyAsync(P.pstage[sl], en.blob, (size_t) strata::kernels::cpu::expert_layout().blob_bytes(en.l),
-                                cudaMemcpyHostToDevice, P.s_cp);
-                cudaEventRecord(P.pcopied[sl], P.s_cp);
+                if (P.plive[sl] && !pf_copy_ok(cudaStreamWaitEvent(P.s_cp, P.pused[sl], 0), err, "peer slot wait")) return false;
+                if (!pf_copy_ok(cudaMemcpyAsync(P.pstage[sl], en.blob, (size_t) lay0.blob_bytes(en.l),
+                                                cudaMemcpyHostToDevice, P.s_cp), err, "peer expert H2D") ||
+                    !pf_copy_ok(cudaEventRecord(P.pcopied[sl], P.s_cp), err, "peer expert copy fence")) return false;
                 P.plive[sl] = 1;
                 ++P.p_issued;
             }
+            return true;
         };
-        auto p_release_to = [&](int64_t l, int32_t e_stop, cudaStream_t ps) {
-            if (!m.pp || m.pp->RP <= 0) return;
+        auto p_release_to = [&](int64_t l, int32_t e_stop, cudaStream_t ps, bool held = false) -> bool {
+            if (!m.pp || m.pp->RP <= 0) return true;
             PeerPrefill& P = *m.pp;
             const size_t p_end = std::min(P.pseq_start[(size_t) l + 1], P.pseq.size());
             while (P.pk < p_end && P.pseq[P.pk].e < e_stop) {
-                cudaEventRecord(P.pused[P.pk % (size_t) P.RP], ps);
+                if (!pf_copy_ok(cudaEventRecord(P.pused[P.pk % (size_t) P.RP], ps), err, "peer skipped slot release")) return false;
                 ++P.pk;
-                p_issue_until(P.pk + (size_t) P.RP);
+                // A gap inside the open group must not advance the refill
+                // frontier past its earliest still-live slot.
+                if (!held && !p_issue_until(P.pk + (size_t) P.RP)) return false;
             }
+            return true;
         };

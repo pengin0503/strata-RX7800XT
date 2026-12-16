@@ -77,6 +77,22 @@ function harness(){
   assert.equal(f.sent[0].messages[1].reasoning_content,thought);
   passed++;
  }
+ // DONE and a terminal error both end the response; neither waits for connection close.
+ for (const terminal of ["[DONE]", JSON.stringify({error:{message:"model stopped"}})]) {
+  const h=harness();
+  let reads=0, cancels=0, releases=0;
+  const event=content=>"data: "+JSON.stringify({choices:[{delta:{content}}]})+"\n";
+  const data=event("kept")+"data: "+terminal+"\n"+event("after end");
+  h.ctxt.fetch=async()=>({ok:true,body:{getReader:()=>({
+    read:async()=>++reads===1 ? {value:new TextEncoder().encode(data)} : {done:true},
+    cancel:async()=>{cancels++;}, releaseLock:()=>{releases++;}
+  })}});
+  await h.reply();
+  assert.equal(h.ctxt.messages[1].text, "kept");
+  assert.equal(h.ctxt.messages[1].error, terminal==="[DONE]" ? undefined : "model stopped");
+  assert.deepEqual([reads,cancels,releases],[1,1,1]);
+  passed++;
+ }
  const h=harness();await h.reply();await h.reply();await h.reply();
  assert.equal(h.sent[2].messages[1].reasoning_content,"Synthetic reasoning");
  assert.equal(h.sent[2].messages[3].reasoning_content,"Synthetic reasoning");

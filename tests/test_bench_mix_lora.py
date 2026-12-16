@@ -1493,6 +1493,66 @@ class TestAutoTuneSuperLora(unittest.TestCase):
         with self.assertRaises(ValueError):
             bml.build_auto_tune_super_lora_plan(kv_format="fp8")
 
+    def test_incomplete_or_contradictory_results_cannot_win(self):
+        base = dict(name="base", decode_tok_s=100., vram_mib=13900., delta_kld=.05,
+                    top1_match_pct=99., vram_headroom_mib=1460.)
+        good = dict(base, name="candidate", decode_tok_s=110.)
+        rank = bml.select_super_lora_pareto_winner
+        for key, value in (("vram_mib", 0), ("decode_tok_s", 0), ("vram_headroom_mib", None),
+                           ("top1_match_pct", None), ("top1_match_pct", -1), ("top1_match_pct", 110)):
+            with self.subTest(key=key, value=value), self.assertRaises(ValueError):
+                rank(base, [{**good, key: value}])
+        for key, value in (("max_kld", True), ("min_top1_match_pct", -1), ("min_top1_match_pct", 101),
+                           ("min_top1_match_pct", math.nan), ("min_vram_headroom_mib", False)):
+            with self.subTest(key=key, value=value), self.assertRaises(ValueError):
+                rank(base, [good], **{key: value})
+        for rows in ([good, good], [base]):
+            with self.subTest(rows=rows), self.assertRaises(ValueError):
+                rank(base, rows)
+        bad = {**good, "top1_match_pct": 93.}
+        ranked = rank(base, [bad], min_top1_match_pct=95.)
+        self.assertIsNone(ranked["winner"])
+        self.assertIn("TOP1_BELOW_MIN", bml.render_auto_tune_report(ranked))
+
+    def test_mix_rank_requires_full_budget_and_time_rate_consistency(self):
+        def errors(**extra):
+            metrics = dict(tg_tok_s=126., tg_ms=500., tg_tokens=64, peak_vram_mib=13760.,
+                           pswpin_delta=0, pswpout_delta=0)
+            metrics.update(extra)
+            row = dict(name="candidate", dry_run=False, error=None, returncode=0, metrics=metrics,
+                       logits_comparison=dict(vocab_size=100, kld=.025, top1_match=True))
+            return bml._case_errors({"meta": {"n_gen": 64}, "cases": [row]}, rank=True)
+        self.assertEqual(errors(), [])
+        for kwargs in (dict(tg_tokens=32, tg_ms=246.), dict(tg_tokens=None), dict(tg_ms=0.),
+                       dict(tg_ms=None), dict(tg_tok_s=500.), dict(pswpin_delta=False)):
+            with self.subTest(metrics=kwargs):
+                self.assertTrue(errors(**kwargs))
+        # The native summary prints ms at 0.1 and tok/s at 0.01 resolution.
+        self.assertEqual(errors(tg_ms=499.9, tg_tok_s=126.04), [])
+
+    def test_conflicting_rerun_receipts_never_hide_swap_or_select_first_decode(self):
+        metrics = bml.parse_strata_mix_stdout(
+            "0-SSD : pswpin_delta=0, pswpout_delta=0\nDecode: 750 tok/s\n"
+            "0-SSD : pswpin_delta=8, pswpout_delta=9\nDecode: 100 tok/s\n")
+        self.assertNotEqual((metrics.pswpin_delta, metrics.pswpout_delta), (0, 0))
+        self.assertIsNone(metrics.tg_tok_s)
+
+    def test_cli_rejects_invalid_sweep_before_build_and_reports_do_not_alias_dumps(self):
+        import contextlib
+        import io
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as tmp, patch.object(bml.subprocess, "run") as launch:
+            target = str(Path(tmp) / "data")
+            for args in (["--json-out", target, "--md-out", target],
+                         ["--compare-logits", target, target, "--md-out", target],
+                         ["--auto-tune-super-lora", "--max-kld", "nan"],
+                         ["--auto-tune-super-lora", "--timeout", "0"],
+                         ["--auto-tune-super-lora", "--kld-warn-threshold", "inf"]):
+                with self.subTest(args=args), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                    bml.main(args)
+            launch.assert_not_called()
+            self.assertFalse(Path(target).exists())
+
     def test_select_super_lora_pareto_winner_and_render_report(self) -> None:
         baseline_unmerged = {
             "name": "all_in_one_super_lora",

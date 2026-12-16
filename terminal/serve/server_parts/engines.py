@@ -3,6 +3,7 @@ so every caller and test still reaches them as `serve.server.<name>`."""
 from __future__ import annotations
 
 from contextlib import nullcontext
+import inspect
 import json
 import math
 import os
@@ -24,7 +25,9 @@ from strata_control import reader_room
 from strata_control import gpu_roles
 
 from serve.server_parts.base import ENGINE_SILENCE_S
-from serve.server_parts.engines_mix import ByteTokenizer, is_mix_serve_config, matching_tokens  # noqa: F401
+from serve.server_parts.engines_mix import (  # noqa: F401
+    ByteTokenizer, is_mix_serve_config, matching_tokens, validate_resume_prefix_extension,
+)
 
 
 class Engine(Protocol):
@@ -1194,11 +1197,12 @@ def prepare_mix_serve_launch(
 ) -> tuple[list[str], dict[str, str]]:
     """Build sanitized ``strata-mix --serve`` args (without leading binary/--serve) and env."""
     from serve import mix_serve_adapter
-    from serve.server_parts.engines_mix import apply_mix_track1_4_env, ensure_rocm_ld_library_path
+    from serve.server_parts.engines_mix import apply_mix_track1_4_env, ensure_rocm_ld_library_path, _parse_track14_bool
 
     model_path = str(cfg.get("model") or cfg.get("mix_model") or "")
     ple_path = str(cfg.get("ple") or cfg.get("ple_path") or "")
-    n_ctx = int(cfg.get("n_ctx") or cfg.get("ctx") or cfg.get("max_context") or 32768)
+    raw_ctx = cfg.get("n_ctx") or cfg.get("ctx") or cfg.get("max_context") or 32768
+    n_ctx = 32768 if isinstance(raw_ctx, bool) else int(raw_ctx)
     kv_format = str(cfg.get("kv_format") or cfg.get("kv") or "auto")
     os_profile = str(
         cfg.get("os_profile")
@@ -1210,8 +1214,8 @@ def prepare_mix_serve_launch(
     if raw_temp is None:
         raw_temp = cfg.get("temperature")
     try:
-        temperature = 0.6 if raw_temp is None else float(raw_temp)
-    except (TypeError, ValueError):
+        temperature = 0.6 if raw_temp is None or isinstance(raw_temp, bool) else float(raw_temp)
+    except (TypeError, ValueError, OverflowError):
         temperature = 0.6
     if not math.isfinite(temperature) or temperature < 0.0:
         temperature = 0.6
@@ -1220,16 +1224,18 @@ def prepare_mix_serve_launch(
         if mix_serve_adapter.normalize_os_profile(os_profile) in ("linux-headless", "linux-display")
         else 2048
     )
-    requested_chunk = int(cfg.get("prefill_chunk") or default_chunk)
+    raw_chunk = cfg.get("prefill_chunk") or default_chunk
+    requested_chunk = default_chunk if isinstance(raw_chunk, bool) else int(raw_chunk)
     raw_hip_graph = cfg.get("use_hip_graph")
-    use_hip_graph = (sys.platform != "win32") if raw_hip_graph is None else bool(raw_hip_graph)
+    use_hip_graph = ((sys.platform != "win32") if raw_hip_graph is None
+                     else _parse_track14_bool(raw_hip_graph, "use_hip_graph"))
     raw_loras = cfg.get("loras")
     if raw_loras is None:
         raw_loras = cfg.get("lora")
     if raw_loras is None and cfg.get("lora_path"):
         raw_loras = {
             "path": str(cfg.get("lora_path")),
-            "scale": float(cfg.get("lora_scale", 1.0)),
+            "scale": cfg.get("lora_scale", 1.0),
         }
 
     plan = mix_serve_adapter.build_mix_serve_plan(
@@ -1241,38 +1247,23 @@ def prepare_mix_serve_launch(
         os_profile=os_profile,
         frspec_profile=frspec_profile,
         temperature=temperature,
-        enable_mtp_rejection_sampling=bool(cfg.get("mtp_rejection_sampling", True)),
+        enable_mtp_rejection_sampling=_parse_track14_bool(cfg.get("mtp_rejection_sampling", True), "mtp_rejection_sampling"),
         requested_prefill_chunk=requested_chunk,
         use_hip_graph=use_hip_graph,
         loras=raw_loras,
         base_env=base_env,
     )
     # StrataEngine prepends `[exe, "--serve", *args]`, so strip the leading binary and "--serve".
-    args = [a for a in plan.argv[1:] if a != "--serve"]
+    args = list(plan.argv[2:])
     env = dict(plan.env)
     for k in plan.unset_env:
         env.pop(k, None)
     if isinstance(cfg.get("adaptive_spec_len"), bool):
         env["STRATA_ADAPTIVE_SPEC_LEN"] = "1" if cfg["adaptive_spec_len"] else "0"
-    apply_mix_track1_4_env(cfg, env)
-    ensure_rocm_ld_library_path(env, exe=exe)
+    env = apply_mix_track1_4_env(cfg, env)
+    env = ensure_rocm_ld_library_path(env, exe=exe)
     _record_mix_launch_loras(args, build_mix_lora_metadata(plan.loras))
     return args, env
-
-
-def validate_resume_prefix_extension(
-    prev_tokens: list[int] | tuple[int, ...] | None,
-    prompt_tokens: list[int] | tuple[int, ...] | None,
-    reported_reused: int,
-) -> int:
-    """Enforce strict prefix-extension check for ``RESUME n`` before trusting reused count."""
-    if reported_reused <= 0 or not prev_tokens or not prompt_tokens:
-        return 0
-    if reported_reused > len(prev_tokens) or reported_reused > len(prompt_tokens):
-        return 0
-    if matching_tokens(prompt_tokens, prev_tokens, reported_reused) != reported_reused:
-        return 0
-    return int(reported_reused)
 
 
 _MIX_LAUNCH_LORAS_LOCK = threading.Lock()
@@ -1363,8 +1354,11 @@ def validate_lora_scale_request(
         raise ValueError(f"index must be >= 0, got {index}")
     if isinstance(scale, bool) or not isinstance(scale, (int, float)):
         raise ValueError(f"scale must be a finite number, got {scale!r}")
-    scale_f = float(scale)
-    if not math.isfinite(scale_f):
+    try:
+        scale_f = float(scale)
+    except OverflowError:
+        raise ValueError("scale must fit a finite engine float") from None
+    if not math.isfinite(scale_f) or abs(scale_f) > 3.4028234663852886e38:
         raise ValueError(f"scale must be finite, got {scale!r}")
     if lora_count is not None:
         if isinstance(lora_count, bool) or not isinstance(lora_count, int) or lora_count < 0:
@@ -1381,55 +1375,48 @@ def _check_lora_cmd_response(line: str, cmd_name: str) -> str:
     if text.startswith("ERR"):
         msg = text[3:].strip() or f"engine refused {cmd_name} command"
         low = msg.lower()
-        if "invalid lora idx" in low or "out of range" in low:
+        if "invalid lora idx" in low or "invalid_lora_index" in low or "invalid lora index" in low or "out of range" in low:
             raise IndexError(msg)
         raise ValueError(msg)
     return text
 
 
-def parse_lora_scale_response(line: str) -> tuple[int, float]:
-    """Parse one response line from ``strata-mix --serve`` for ``LORA_SCALE <idx> <scale>``."""
-    text = _check_lora_cmd_response(line, "LORA_SCALE")
+def _lora_ack_fields(line: str, command: str, names: tuple[str, ...]) -> tuple:
+    """Native mix_main_serve.inl uses name=value; older engines use positions."""
+    text = _check_lora_cmd_response(line, command)
     parts = text.split()
-    if len(parts) >= 4 and parts[0] == "OK" and parts[1] == "LORA_SCALE":
-        try:
-            idx = int(parts[2])
-            scale_f = float(parts[3])
-        except ValueError:
-            raise RuntimeError(f"malformed LORA_SCALE response: {text!r}") from None
-        if idx < 0 or not math.isfinite(scale_f):
-            raise RuntimeError(f"invalid LORA_SCALE response values: {text!r}")
-        return idx, scale_f
-    raise RuntimeError(f"unexpected LORA_SCALE response: {text!r}")
+    if parts[:2] != ["OK", command]:
+        raise RuntimeError(f"unexpected {command} response: {text!r}")
+    args = parts[2:]
+    try:
+        if args and "=" in args[0]:
+            fields = {}
+            for arg in args:
+                key, value = arg.split("=", 1)
+                if key in fields:
+                    raise ValueError
+                fields[key] = value
+            args = [fields[name] for name in names]
+        if len(args) != len(names):
+            raise ValueError
+        indices = tuple(int(v) for v in args[:-1])
+        scale = float(args[-1])
+        if min(indices) < 0 or not math.isfinite(scale):
+            raise ValueError
+        return (*indices, scale)
+    except (KeyError, ValueError):
+        raise RuntimeError(f"malformed {command} response: {text!r}") from None
+
+
+def parse_lora_scale_response(line: str) -> tuple[int, float]:
+    return _lora_ack_fields(line, "LORA_SCALE", ("idx", "scale"))
 
 
 def parse_lora_layer_mask_response(line: str) -> tuple[int, int, int, float]:
-    """Parse one response line from ``strata-mix --serve`` for ``LORA_LAYER_MASK <idx> <start> <end> <scale>``."""
-    text = _check_lora_cmd_response(line, "LORA_LAYER_MASK")
-    parts = text.split()
-    if len(parts) >= 6 and parts[0] == "OK" and parts[1] == "LORA_LAYER_MASK":
-        try:
-            kv = {}
-            for tok in parts[2:]:
-                if "=" in tok:
-                    k, v = tok.split("=", 1)
-                    kv[k] = v
-            if kv and {"idx", "start", "end", "scale"}.issubset(kv.keys()):
-                idx = int(kv["idx"])
-                start_l = int(kv["start"])
-                end_l = int(kv["end"])
-                scale_f = float(kv["scale"])
-            else:
-                idx = int(parts[2])
-                start_l = int(parts[3])
-                end_l = int(parts[4])
-                scale_f = float(parts[5])
-        except ValueError:
-            raise RuntimeError(f"malformed LORA_LAYER_MASK response: {text!r}") from None
-        if idx < 0 or start_l < 0 or end_l < start_l or not math.isfinite(scale_f):
-            raise RuntimeError(f"invalid LORA_LAYER_MASK response values: {text!r}")
-        return idx, start_l, end_l, scale_f
-    raise RuntimeError(f"unexpected LORA_LAYER_MASK response: {text!r}")
+    values = _lora_ack_fields(line, "LORA_LAYER_MASK", ("idx", "start", "end", "scale"))
+    if values[2] < values[1]:
+        raise RuntimeError(f"invalid LORA_LAYER_MASK range: {line!r}")
+    return values
 
 
 _TASK_INTENT_ALIASES: dict[str, str] = {
@@ -1527,28 +1514,9 @@ _CREATIVE_KEYWORDS = (
 
 
 def _extract_message_text_and_images(messages: object) -> tuple[str, bool]:
-    if not isinstance(messages, (list, tuple)):
-        return "", False
-    chunks: list[str] = []
-    found_images = False
-    for msg in messages:
-        if not isinstance(msg, dict):
-            continue
-        content = msg.get("content")
-        if isinstance(content, str):
-            chunks.append(content)
-        elif isinstance(content, list):
-            for block in content:
-                if not isinstance(block, dict):
-                    continue
-                btype = str(block.get("type") or "").lower()
-                if btype in ("image_url", "image", "input_image"):
-                    found_images = True
-                elif btype in ("text", "input_text"):
-                    txt = block.get("text")
-                    if isinstance(txt, str):
-                        chunks.append(txt)
-    return "\n".join(chunks).lower(), found_images
+    from serve.mix_serve_adapter import _extract_prompt_text_and_images
+    text, images = _extract_prompt_text_and_images(messages)
+    return text.lower() if not images else "", images
 
 
 def classify_lora_task_intent(
@@ -1558,8 +1526,8 @@ def classify_lora_task_intent(
     has_images: bool = False,
 ) -> tuple[str, bool]:
     """Resolve a canonical task intent and effective ``has_images`` flag."""
-    text, detected_images = _extract_message_text_and_images(messages)
-    effective_images = bool(has_images) or detected_images
+    # A caller-supplied image flag already settles the route's image guard.
+    text, effective_images = ("", True) if has_images else _extract_message_text_and_images(messages)
 
     if task_intent is not None and str(task_intent).strip():
         raw = str(task_intent).strip().lower()
@@ -1606,6 +1574,12 @@ def _sum_lora_vram_mib(items) -> float:
         sum(float(item.get("estimated_vram_mib", 0.0)) for item in items if isinstance(item, dict)),
         2,
     )
+
+
+def _route_snapshot(record: dict | None) -> dict | None:
+    if record is None:
+        return None
+    return {**record, "changed_indices": record["changed_indices"].copy(), "scales": record["scales"].copy()}
 
 
 class MixServeLoraSession:
@@ -1716,6 +1690,8 @@ class MixServeLoraSession:
                     continue
                 if line is None:
                     raise EngineDied("the engine ended")
+                if isinstance(line, bytes):
+                    line = line.decode("utf-8", "replace")
                 if str(line).strip():
                     return str(line)
 
@@ -1764,7 +1740,7 @@ class MixServeLoraSession:
             )
             ctl_ctx = self._exclusive_control() if callable(self._exclusive_control) else nullcontext()
             with ctl_ctx:
-                cmd = f"LORA_SCALE {idx} {scale_f:g}"
+                cmd = f"LORA_SCALE {idx} {scale_f:.9g}"
                 response_line = self._exchange_command(cmd, wait_s)
             resp_idx, resp_scale = parse_lora_scale_response(response_line)
             if resp_idx != idx:
@@ -1773,6 +1749,7 @@ class MixServeLoraSession:
                 )
             self._loras[idx]["scale"] = resp_scale
             self._cached_scales[idx] = resp_scale
+            self._total_scale_commands_sent += 1
             items = [dict(item) for item in self._loras]
             return {
                 "status": "ok",
@@ -1793,7 +1770,7 @@ class MixServeLoraSession:
     @property
     def last_route(self) -> dict | None:
         with self._lock:
-            return dict(self._last_route) if self._last_route is not None else None
+            return _route_snapshot(self._last_route)
 
     def get_lora_telemetry(self) -> dict:
         """Return runtime LoRA routing, cache-hit, layer-mask, and VRAM engineering telemetry."""
@@ -1809,7 +1786,7 @@ class MixServeLoraSession:
                 "total_cache_hits": self._total_cache_hits,
                 "layer_mask_commands_sent": self._layer_mask_commands_sent,
                 "route_counts": dict(self._route_counts),
-                "last_route": dict(self._last_route) if self._last_route is not None else None,
+                "last_route": _route_snapshot(self._last_route),
                 "layer_masks": {str(k): [dict(m) for m in v] for k, v in self._layer_masks.items()},
                 "loras": items,
             }
@@ -1858,7 +1835,7 @@ class MixServeLoraSession:
 
                 ctl_ctx = self._exclusive_control() if callable(self._exclusive_control) else nullcontext()
                 with ctl_ctx:
-                    cmd = f"LORA_SCALE {idx} {target_scale:g}"
+                    cmd = f"LORA_SCALE {idx} {target_scale:.9g}"
                     response_line = self._exchange_command(cmd, wait_s)
                 resp_idx, resp_scale = parse_lora_scale_response(response_line)
                 if resp_idx != idx:
@@ -1867,11 +1844,11 @@ class MixServeLoraSession:
                     )
                 self._loras[idx]["scale"] = resp_scale
                 self._cached_scales[idx] = resp_scale
+                self._total_scale_commands_sent += 1  # retain acknowledged work if a later update fails
                 commands_sent += 1
                 changed_indices.append(idx)
 
             self._total_route_calls += 1
-            self._total_scale_commands_sent += commands_sent
             self._total_cache_hits += cache_hits
             self._route_counts[canonical_intent] = self._route_counts.get(canonical_intent, 0) + 1
 
@@ -1887,7 +1864,7 @@ class MixServeLoraSession:
                 "scales": scales,
                 "timestamp": time.time(),
             }
-            self._last_route = dict(route_record)
+            self._last_route = _route_snapshot(route_record)
 
             return {
                 "status": "ok",
@@ -1908,8 +1885,8 @@ class MixServeLoraSession:
         """Send ``LORA_LAYER_MASK <index> <start_layer> <end_layer> <scale>`` to ``strata-mix --serve``."""
         if isinstance(start_layer, bool) or not isinstance(start_layer, int) or start_layer < 0:
             raise ValueError(f"start_layer must be an integer >= 0, got {start_layer!r}")
-        if isinstance(end_layer, bool) or not isinstance(end_layer, int) or end_layer < start_layer:
-            raise ValueError(f"end_layer must be an integer >= start_layer ({start_layer}), got {end_layer!r}")
+        if isinstance(end_layer, bool) or not isinstance(end_layer, int) or not start_layer <= end_layer <= 2**31 - 1:
+            raise ValueError(f"end_layer must be a signed 32-bit integer >= start_layer ({start_layer}), got {end_layer!r}")
 
         wait_s = self.timeout if timeout is None else float(timeout)
         with self._lock:
@@ -1920,7 +1897,7 @@ class MixServeLoraSession:
             )
             ctl_ctx = self._exclusive_control() if callable(self._exclusive_control) else nullcontext()
             with ctl_ctx:
-                cmd = f"LORA_LAYER_MASK {idx} {start_layer} {end_layer} {scale_f:g}"
+                cmd = f"LORA_LAYER_MASK {idx} {start_layer} {end_layer} {scale_f:.9g}"
                 response_line = self._exchange_command(cmd, wait_s)
             resp_idx, resp_start, resp_end, resp_scale = parse_lora_layer_mask_response(response_line)
             if resp_idx != idx:
@@ -1928,6 +1905,8 @@ class MixServeLoraSession:
                     f"LORA_LAYER_MASK response index mismatch: expected {idx}, got {resp_idx}"
                 )
 
+            if (resp_start, resp_end) != (start_layer, end_layer):
+                raise RuntimeError("LORA_LAYER_MASK response range mismatch")
             masks = [
                 m
                 for m in self._layer_masks.get(idx, [])
@@ -1967,6 +1946,9 @@ def is_mix_serve_engine(engine) -> bool:
     return False
 
 
+_MIX_SESSION_INIT_LOCK = threading.Lock()
+
+
 def get_mix_serve_lora_session(engine) -> MixServeLoraSession | None:
     """Return or lazily attach a ``MixServeLoraSession`` for a ``strata-mix --serve`` engine."""
     if engine is None:
@@ -1975,8 +1957,14 @@ def get_mix_serve_lora_session(engine) -> MixServeLoraSession | None:
         return engine
     if not is_mix_serve_engine(engine):
         return None
-    session = getattr(engine, "_mix_lora_session", None)
-    if not isinstance(session, MixServeLoraSession):
+    # A restarted StrataEngine retains Python attributes but starts with fresh
+    # adapter weights. Never retarget a live session's command or reply stream.
+    with _MIX_SESSION_INIT_LOCK:
+        session = getattr(engine, "_mix_lora_session", None)
+        proc = getattr(engine, "proc", None)
+        lines = getattr(engine, "lines", None)
+        if isinstance(session, MixServeLoraSession) and session.proc is proc and session.lines is lines:
+            return session
         spawn = getattr(engine, "spawn", None)
         args = spawn[1] if isinstance(spawn, (tuple, list)) and len(spawn) > 1 else []
         initial_loras = getattr(engine, "loras", None)
@@ -1984,8 +1972,8 @@ def get_mix_serve_lora_session(engine) -> MixServeLoraSession | None:
             initial_loras = extract_mix_loras_from_args(args)
         session = MixServeLoraSession(
             initial_loras,
-            proc=getattr(engine, "proc", None),
-            lines=getattr(engine, "lines", None),
+            proc=proc,
+            lines=lines,
             lock=getattr(engine, "_lock", None),
             exclusive_control=getattr(engine, "_exclusive_control", None),
         )
@@ -1993,9 +1981,6 @@ def get_mix_serve_lora_session(engine) -> MixServeLoraSession | None:
             engine._mix_lora_session = session
         except (AttributeError, TypeError):
             pass
-    else:
-        session.proc = getattr(engine, "proc", session.proc)
-        session.lines = getattr(engine, "lines", session.lines)
     return session
 
 
@@ -2024,6 +2009,18 @@ def engine_list_loras(engine) -> dict:
     return {"object": "list", "data": [], "count": 0, "estimated_vram_mib": 0.0}
 
 
+def _call_adapter(method, *args, **kwargs):
+    """Negotiate legacy signatures before dispatch. A TypeError inside a
+    mutating callback must not cause a second command or drop the messages."""
+    try:
+        params = inspect.signature(method).parameters
+    except (ValueError, TypeError):
+        return method(*args, **kwargs)
+    if not any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        kwargs = {k: v for k, v in kwargs.items() if k in params}
+    return method(*args, **kwargs)
+
+
 def engine_set_lora_scale(
     engine,
     index: int,
@@ -2036,12 +2033,9 @@ def engine_set_lora_scale(
     if engine is None:
         raise NotImplementedError("active engine does not support runtime LoRA scaling")
     if hasattr(engine, "set_lora_scale") and callable(engine.set_lora_scale):
-        if timeout is not None:
-            try:
-                return engine.set_lora_scale(idx, scale_f, timeout=timeout)
-            except TypeError:
-                pass
-        return engine.set_lora_scale(idx, scale_f)
+        if timeout is None:
+            return engine.set_lora_scale(idx, scale_f)
+        return _call_adapter(engine.set_lora_scale, idx, scale_f, timeout=timeout)
     session = get_mix_serve_lora_session(engine)
     if session is not None:
         return session.set_lora_scale(idx, scale_f, timeout=timeout)
@@ -2129,15 +2123,8 @@ def engine_route_loras(
     if engine is None:
         raise NotImplementedError("active engine does not support runtime LoRA routing")
     if hasattr(engine, "apply_task_route") and callable(engine.apply_task_route):
-        try:
-            return engine.apply_task_route(
-                task_intent,
-                has_images=has_images,
-                messages=messages,
-                timeout=timeout,
-            )
-        except TypeError:
-            return engine.apply_task_route(task_intent, has_images=has_images)
+        return _call_adapter(engine.apply_task_route, task_intent, has_images=has_images,
+                             messages=messages, timeout=timeout)
     session = get_mix_serve_lora_session(engine)
     if session is not None:
         return session.apply_task_route(
@@ -2162,7 +2149,7 @@ def engine_set_lora_layer_mask(
     if engine is None:
         raise NotImplementedError("active engine does not support runtime LoRA layer masking")
     if hasattr(engine, "apply_layer_mask") and callable(engine.apply_layer_mask):
-        return engine.apply_layer_mask(index, start_layer, end_layer, scale, timeout=timeout)
+        return _call_adapter(engine.apply_layer_mask, index, start_layer, end_layer, scale, timeout=timeout)
     session = get_mix_serve_lora_session(engine)
     if session is not None:
         return session.apply_layer_mask(index, start_layer, end_layer, scale, timeout=timeout)

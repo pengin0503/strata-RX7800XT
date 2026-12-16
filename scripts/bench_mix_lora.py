@@ -999,15 +999,16 @@ def parse_strata_mix_stdout(output: str) -> ParsedMetrics:
         if m_pp_short:
             pp_tok_s = float(m_pp_short.group(1))
 
+    # One child, one decode receipt. Do not splice one run's throughput
+    # into a later run's memory or swap observations.
     m_tg = _RE_DECODE_FULL.search(output)
-    if m_tg:
+    m_tg_short = _RE_DECODE_SHORT.search(output)
+    if m_tg and not m_tg_short and not _RE_DECODE_FULL.search(output, m_tg.end()):
         tg_tokens = int(m_tg.group(1))
         tg_ms = float(m_tg.group(2))
         tg_tok_s = float(m_tg.group(3))
-    else:
-        m_tg_short = _RE_DECODE_SHORT.search(output)
-        if m_tg_short:
-            tg_tok_s = float(m_tg_short.group(1))
+    elif m_tg_short and not m_tg and not _RE_DECODE_SHORT.search(output, m_tg_short.end()):
+        tg_tok_s = float(m_tg_short.group(1))
 
     m_spec = _RE_SPEC.search(output)
     if m_spec:
@@ -1032,7 +1033,7 @@ def parse_strata_mix_stdout(output: str) -> ParsedMetrics:
             lora_vram_mib = round(math.fsum(gguf_matches), 2)
 
     m_ssd = _RE_ZERO_SSD.search(output)
-    if m_ssd:
+    if m_ssd and not _RE_ZERO_SSD.search(output, m_ssd.end()):
         pswpin_delta = int(m_ssd.group(1))
         pswpout_delta = int(m_ssd.group(2))
 
@@ -1053,13 +1054,21 @@ def parse_strata_mix_stdout(output: str) -> ParsedMetrics:
 
 
 def _is_finite_number(val: object) -> bool:
-    return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val))
+    if type(val) not in (int, float):
+        return False
+    try:
+        return math.isfinite(float(val))
+    except OverflowError:
+        return False
 
 
 def _coerce_finite_float(val: object, label: str) -> float:
     if isinstance(val, bool):
         raise ValueError(f"{label} must be a finite number, not bool ({val!r})")
-    fval = float(val)  # type: ignore[arg-type]
+    try:
+        fval = float(val)  # type: ignore[arg-type]
+    except (TypeError, OverflowError) as exc:
+        raise ValueError(f"{label} must be a finite number") from exc
     if not math.isfinite(fval):
         raise ValueError(f"{label} must be finite, got {val!r}")
     return fval
@@ -1548,7 +1557,7 @@ def compute_kld_pareto_frontier(
     - ``scale_grid`` + ``evaluator``: evaluates each scale vector via ``evaluator(scales)``
       returning ``(kld, capability_score)``, a dict, or a ``ScaleSweepPoint``.
     """
-    if not math.isfinite(max_kld) or max_kld < 0.0:
+    if not _is_finite_number(max_kld) or max_kld < 0.0:
         raise ValueError(f"max_kld must be finite and >= 0.0, got {max_kld!r}")
 
     raw_points: List[ScaleSweepPoint] = []
@@ -2408,7 +2417,7 @@ def _normalize_autotune_measurement(
 ) -> Dict[str, object]:
     """Validate and normalize a measured auto-tune record."""
     name = str(raw.get("name") or default_name)
-    for req_key in ("decode_tok_s", "vram_mib", "delta_kld"):
+    for req_key in ("decode_tok_s", "vram_mib", "delta_kld", "top1_match_pct", "vram_headroom_mib"):
         if raw.get(req_key) is None:
             raise ValueError(
                 f"Measurement for {name!r} is missing required numeric field {req_key!r}."
@@ -2416,20 +2425,12 @@ def _normalize_autotune_measurement(
     decode_tok_s = _coerce_finite_float(raw["decode_tok_s"], f"{name!r}.decode_tok_s")
     vram_mib = _coerce_finite_float(raw["vram_mib"], f"{name!r}.vram_mib")
     delta_kld = _coerce_finite_float(raw["delta_kld"], f"{name!r}.delta_kld")
-    top1_match_pct = (
-        _coerce_finite_float(raw["top1_match_pct"], f"{name!r}.top1_match_pct")
-        if raw.get("top1_match_pct") is not None
-        else 100.0
-    )
-    vram_headroom_mib = (
-        _coerce_finite_float(raw["vram_headroom_mib"], f"{name!r}.vram_headroom_mib")
-        if raw.get("vram_headroom_mib") is not None
-        else None
-    )
-    if decode_tok_s < 0.0 or vram_mib < 0.0 or delta_kld < 0.0:
+    top1_match_pct = _coerce_finite_float(raw["top1_match_pct"], f"{name!r}.top1_match_pct")
+    vram_headroom_mib = _coerce_finite_float(raw["vram_headroom_mib"], f"{name!r}.vram_headroom_mib")
+    if decode_tok_s <= 0.0 or vram_mib <= 0.0 or delta_kld < 0.0 or not 0.0 <= top1_match_pct <= 100.0:
         raise ValueError(
-            f"{name!r} has negative measurement: decode_tok_s={decode_tok_s}, "
-            f"vram_mib={vram_mib}, delta_kld={delta_kld}"
+            f"{name!r} has invalid measurement: decode_tok_s={decode_tok_s}, "
+            f"vram_mib={vram_mib}, delta_kld={delta_kld}, top1_match_pct={top1_match_pct}"
         )
 
     out: Dict[str, object] = {
@@ -2464,12 +2465,15 @@ def select_super_lora_pareto_winner(
     - Minimize ``delta_kld``
     - Maximize ``top1_match_pct``
     """
-    if not math.isfinite(min_vram_headroom_mib) or min_vram_headroom_mib < 0.0:
+    if not _is_finite_number(min_vram_headroom_mib) or min_vram_headroom_mib < 0.0:
         raise ValueError(
             f"min_vram_headroom_mib must be finite and >= 0.0, got {min_vram_headroom_mib!r}"
         )
-    if not math.isfinite(max_kld) or max_kld <= 0.0:
+    if not _is_finite_number(max_kld) or max_kld <= 0.0:
         raise ValueError(f"max_kld must be finite and > 0.0, got {max_kld!r}")
+
+    if not _is_finite_number(min_top1_match_pct) or not 0 <= min_top1_match_pct <= 100:
+        raise ValueError("min_top1_match_pct must be a finite percentage")
 
     base = _normalize_autotune_measurement(
         baseline_unmerged, default_name=SUPER_LORA_PRESET_NAME
@@ -2497,6 +2501,10 @@ def select_super_lora_pareto_winner(
     else:
         raise ValueError("candidates must be a sequence or mapping of candidate result dicts.")
 
+    names = [base["name"], *(item["name"] for item in norm_candidates)]
+    if len(set(names)) != len(names):
+        raise ValueError("Duplicate baseline or candidate name")
+
     evaluated: List[Dict[str, object]] = []
     feasible_indices: List[int] = []
 
@@ -2507,7 +2515,7 @@ def select_super_lora_pareto_winner(
         top1 = float(cand["top1_match_pct"])  # type: ignore[arg-type]
         headroom = cand.get("vram_headroom_mib")
 
-        vram_safe = headroom is None or float(headroom) >= min_vram_headroom_mib - 1e-9  # type: ignore[arg-type]
+        vram_safe = float(headroom) >= min_vram_headroom_mib - 1e-9  # type: ignore[arg-type]
         kld_safe = kld <= max_kld + 1e-12
         top1_safe = top1 >= min_top1_match_pct - 1e-9
         feasible = vram_safe and kld_safe and top1_safe
@@ -2691,7 +2699,7 @@ def render_auto_tune_report(
             )
             lines.append(f"- **Pareto Frontier ({len(frontier)})**: {frontier_names or '(none)'}")
         else:
-            lines.append("- **Winner**: `(none feasible within VRAM safety margin and max ΔKLD)`")
+            lines.append("- **Winner**: `(none feasible within VRAM safety margin, max ΔKLD and Top-1 constraints)`")
         lines.append("")
         lines.extend(
             [
@@ -2699,6 +2707,10 @@ def render_auto_tune_report(
                 "|---|---:|---:|---:|---:|---:|---:|---:|:---:|",
             ]
         )
+        def _top1_text(item):
+            pct = item.get("top1_match_pct")
+            return f"{pct:.2f}%" if _is_finite_number(pct) else "-"
+
         if isinstance(base, Mapping):
             base_hr = base.get("vram_headroom_mib")
             base_hr_str = f"{float(base_hr):.1f}" if base_hr is not None else "-"
@@ -2707,7 +2719,7 @@ def render_auto_tune_report(
                 f"{float(base.get('decode_tok_s', 0.0)):.2f} | 1.0000x | "
                 f"{float(base.get('vram_mib', 0.0)):.1f} | +0.00 | {base_hr_str} | "
                 f"{float(base.get('delta_kld', 0.0)):.6f} | "
-                f"{float(base.get('top1_match_pct', 100.0)):.2f}% | BASELINE |"
+                f"{_top1_text(base)} | BASELINE |"
             )
 
         winner_name = str(winner.get("name")) if isinstance(winner, Mapping) else ""
@@ -2732,13 +2744,15 @@ def render_auto_tune_report(
                 status = "VRAM_UNSAFE"
             elif not cand.get("kld_safe"):
                 status = "KLD_EXCEEDED"
+            elif cand.get("top1_safe") is False:
+                status = "TOP1_BELOW_MIN"
             else:
                 status = "DOMINATED"
             lines.append(
                 f"| `{cname}` | {float(cand.get('decode_tok_s', 0.0)):.2f} | {sr_str} | "
                 f"{float(cand.get('vram_mib', 0.0)):.1f} | {vsaved_str} | {hr_str} | "
                 f"{float(cand.get('delta_kld', 0.0)):.6f} | "
-                f"{float(cand.get('top1_match_pct', 100.0)):.2f}% | {status} |"
+                f"{_top1_text(cand)} | {status} |"
             )
         lines.append("")
 
@@ -3258,13 +3272,26 @@ def _case_errors(report: Mapping[str, object], *, rank: bool) -> List[str]:
         if not reason and case["returncode"] != 0:
             reason = "engine did not complete"
         if rank and not reason:
-            if not logits or not logits["vocab_size"] or not _is_finite_number(logits["kld"]):
+            if (not logits or type(logits.get("vocab_size")) is not int or logits["vocab_size"] <= 0
+                    or not _is_finite_number(logits.get("kld")) or logits["kld"] < 0
+                    or type(logits.get("top1_match")) is not bool):
                 reason = "missing valid logits comparison"
-            elif any(not _is_finite_number(metrics[k]) or metrics[k] <= 0
-                     for k in ("tg_tok_s", "peak_vram_mib")):
-                reason = "missing positive decode speed or observed VRAM"
-            elif metrics["pswpin_delta"] != 0 or metrics["pswpout_delta"] != 0:
-                reason = "missing or nonzero swap counters"
+            elif any(not _is_finite_number(metrics.get(k)) or metrics[k] <= 0
+                     for k in ("tg_tok_s", "tg_ms", "peak_vram_mib")):
+                reason = "missing positive decode timing, speed or observed VRAM"
+            elif any(type(metrics.get(k)) is not int or metrics[k] != 0
+                     for k in ("pswpin_delta", "pswpout_delta")):
+                reason = "missing, ambiguous or nonzero swap counters"
+            elif (type(metrics.get("tg_tokens")) is not int or metrics["tg_tokens"] < 2
+                  or metrics["tg_tokens"] != report["meta"]["n_gen"]):
+                reason = "incomplete decode budget; unpaired throughput"
+            else:
+                # mix_main times N-1 steps, then rounds ms to .1 and tok/s to .01.
+                work = 1000 * (metrics["tg_tokens"] - 1)
+                ms, rate = metrics["tg_ms"], metrics["tg_tok_s"]
+                if ((ms - .05) * (rate - .005) > work + 1e-6 or
+                        (ms + .05) * (rate + .005) < work - 1e-6):
+                    reason = "decode speed inconsistent with measured steps and elapsed time"
         if reason:
             errors.append(f"{case['name']}: {reason}")
     return errors
@@ -3514,8 +3541,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = build_arg_parser()
     args = parser.parse_args(argv)
 
+    destinations = [Path(x).resolve() for x in (args.json_out, args.md_out) if x]
+    if len(destinations) != len(set(destinations)):
+        parser.error("--json-out and --md-out must be distinct")
     if args.compare_logits:
         base_path, cand_path = args.compare_logits
+        if any(Path(x).resolve() in destinations for x in args.compare_logits):
+            parser.error("Report output must not overwrite a logits input")
         comp = compare_logits_files(base_path, cand_path)
         payload = {
             "base_logits": base_path,
@@ -3542,6 +3574,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(md_text, end="")
         return 0
 
+    if args.timeout <= 0 or args.n_gen <= 0:
+        parser.error("--timeout and --n-gen must be positive")
+    if not math.isfinite(args.kld_warn_threshold) or args.kld_warn_threshold < 0:
+        parser.error("--kld-warn-threshold must be finite and nonnegative")
+    if not math.isfinite(args.max_kld) or args.max_kld < 0 or (args.auto_tune_super_lora and args.max_kld == 0):
+        parser.error("--max-kld must be finite and nonnegative (positive for auto-tune)")
     try:
         _prompt_args(args.prompt)  # fail before building candidate adapters
     except ValueError as exc:

@@ -234,6 +234,16 @@ export function evaluateAbWinners(report) {
     ? report.summary.arms
     : (Array.isArray(report?.arms) ? report.arms : []);
 
+  const paired = Array.isArray(report?.summary?.arms);
+  const baselines = armRows.filter((row, i) => row && isBaselineArm(row, extractArmName(row, i)));
+  const expectedRuns = report.config?.runs;
+  const complete = row => row.all_runs_ok === true && Number.isInteger(row.runs_completed)
+    && row.runs_completed > 0 && row.runs_completed === expectedRuns;
+  const baseline = baselines[0];
+  const validBaseline = baselines.length === 1 && baseline.verdict === 'BASELINE'
+    && baseline.bit_exact_ok === true && baseline.zero_ssd_ok === true && complete(baseline)
+    && Array.isArray(baseline.gate_failures) && !baseline.gate_failures.length;
+  const candidates = [];
   let evaluatedArms = 0;
 
   for (let i = 0; i < armRows.length; i++) {
@@ -248,7 +258,7 @@ export function evaluateAbWinners(report) {
     const rawGain = row.gain_pct !== undefined
       ? row.gain_pct
       : (row.decode_tok_s_delta_pct !== undefined ? row.decode_tok_s_delta_pct : row.delta_pct);
-    const gainPct = rawGain === null || rawGain === undefined || rawGain === '' ? null : Number(rawGain);
+    const gainPct = Number.isFinite(rawGain) ? rawGain : null;
     const status = typeof row.status === 'string' ? row.status.trim().toUpperCase() : null;
     const verdict = typeof row.verdict === 'string' ? row.verdict.trim().toUpperCase() : null;
     const gateFailures = Array.isArray(row.gate_failures) ? row.gate_failures : [];
@@ -257,63 +267,47 @@ export function evaluateAbWinners(report) {
     if (gateFailures.length > 0) {
       reasons.push(...gateFailures.map(String));
     }
-    if (verdict === 'REJECT' || verdict === 'ROLLBACK') {
-      reasons.push(`verdict:${verdict}`);
-    }
-    if (status === 'FAIL' || status === 'REJECT' || status === 'ERROR') {
-      reasons.push(`status:${status}`);
-    }
-
+    // The Python runner separately decides HOLD, ROLLBACK, REJECT, and
+    // PROMOTE. A small positive HOLD is not a winner. Legacy flat reports
+    // may omit verdict, but a PASS string is never proof of either gate.
+    if (report.mode !== 'execute') reasons.push('not_executed');
+    if (paired && (!validBaseline || report.summary.all_gates_passed !== true)) reasons.push('paired_gates_failed');
+    if ((paired || row.verdict !== undefined) && verdict !== 'PROMOTE') reasons.push(`verdict:${verdict}`);
+    if (row.status !== undefined && status !== 'PASS') reasons.push(`status:${status}`);
+    if ((paired || row.gate_failures !== undefined) && !Array.isArray(row.gate_failures)) reasons.push('invalid_gate_failures');
+    if (paired ? !complete(row) : row.all_runs_ok === false) reasons.push('incomplete_runs');
+    if (row.arm?.wave32_kernels_build === true) reasons.push('different_engine_build');
+    if (row.pswpin_delta_total || row.pswpout_delta_total) reasons.push('swap_activity');
     const explicitBitExact = typeof rawBitExact === 'boolean' ? rawBitExact : null;
     const explicitZeroSsd = typeof rawZeroSsd === 'boolean' ? rawZeroSsd : null;
-
-    if (explicitBitExact === false) reasons.push('bit_exact_failed');
-    if (explicitZeroSsd === false) reasons.push('zero_ssd_failed');
-
-    const positiveGain = gainPct !== null && Number.isFinite(gainPct) && gainPct > 0;
-    if (!positiveGain) reasons.push('non_positive_gain');
-
-    const strictGatesPassed = explicitBitExact === true && explicitZeroSsd === true;
-    const statusPassFallback = explicitBitExact === null && explicitZeroSsd === null && status === 'PASS';
-
-    if (!strictGatesPassed && !statusPassFallback) {
-      if (explicitBitExact === null) reasons.push('bit_exact_unverified');
-      if (explicitZeroSsd === null) reasons.push('zero_ssd_unverified');
+    if (explicitBitExact !== true || (paired && row.bit_exact_ok !== true)) {
+      reasons.push(explicitBitExact === null ? 'bit_exact_unverified' : 'bit_exact_failed');
     }
+    if (explicitZeroSsd !== true || (paired && row.zero_ssd_ok !== true)) {
+      reasons.push(explicitZeroSsd === null ? 'zero_ssd_unverified' : 'zero_ssd_failed');
+    }
+    if (!(gainPct > 0)) reasons.push('non_positive_gain');
 
     const envMap = extractArmEnv(row);
     const enabledFlags = Object.entries(envMap)
       .filter(([k, v]) => OPTIN_FLAG_KEY_SET.has(k) && (v === '1' || v === 1 || v === true))
       .map(([k]) => k);
 
-    if (reasons.length === 0 && positiveGain && (strictGatesPassed || statusPassFallback)) {
-      if (enabledFlags.length === 0) {
-        rejected.push({
-          name,
-          reasons: ['no_optin_flags_enabled'],
-          gainPct,
-          bitExact: explicitBitExact,
-          zeroSsd: explicitZeroSsd,
-          verdict,
-          status,
-        });
-      } else {
-        for (const flagKey of enabledFlags) {
-          winners[flagKey] = '1';
-        }
-        promotedArmNames.push(name);
-      }
-    } else {
-      rejected.push({
-        name,
-        reasons: Array.from(new Set(reasons)),
-        gainPct,
-        bitExact: explicitBitExact,
-        zeroSsd: explicitZeroSsd,
-        verdict,
-        status,
-      });
-    }
+    if (!enabledFlags.length) reasons.push('no_optin_flags_enabled');
+    if (Object.keys(envMap).some(key => !OPTIN_FLAG_KEY_SET.has(key))) reasons.push('uncontrolled_flags');
+    const candidate = {name, gainPct, bitExact: explicitBitExact, zeroSsd: explicitZeroSsd, verdict, status};
+    if (reasons.length) rejected.push({...candidate, reasons: [...new Set(reasons)]});
+    else candidates.push({candidate, enabledFlags});
+  }
+
+  // Two individually faster arms do not prove their combination. Choose one
+  // measured configuration, preferring fewer toggles on an exact tie.
+  candidates.sort((a,b) => b.candidate.gainPct - a.candidate.gainPct || a.enabledFlags.length - b.enabledFlags.length);
+  if (candidates.length) {
+    const [best, ...alternatives] = candidates;
+    for (const key of best.enabledFlags) winners[key] = '1';
+    promotedArmNames.push(best.candidate.name);
+    for (const {candidate} of alternatives) rejected.push({...candidate, reasons:['not_best_measured_arm']});
   }
 
   return {
@@ -326,7 +320,7 @@ export function evaluateAbWinners(report) {
       promotedArms: promotedArmNames,
       rejectedArms: rejected.map(r => r.name),
       winnerCount: Object.keys(winners).length,
-      allGatesPassed: report?.summary?.all_gates_passed ?? (rejected.length === 0 && evaluatedArms > 0),
+      allGatesPassed: paired ? validBaseline && report.summary.all_gates_passed === true : rejected.length === 0 && evaluatedArms > 0,
     },
   };
 }
@@ -373,6 +367,7 @@ export function createOptinAbRunner({
     summary: null,
     error: null,
   };
+  let applying = false;
   let activeChild = null;
   let activeDone = null;
 
@@ -395,6 +390,7 @@ export function createOptinAbRunner({
   }
 
   function start({ model, engine, runs = 3, dryRun = false } = {}) {
+    if (applying) return { ok: false, error: 'applying_winners', detail: 'Wait for the current reload to finish.' };
     if (state.status === 'running') {
       return { ok: false, error: 'already_running', detail: 'An A/B benchmark run is already in progress.', state: getState() };
     }
@@ -492,6 +488,7 @@ export function createOptinAbRunner({
       });
 
       child.on('close', code => {
+        if (settled) return;
         let parsedReport = null;
         try {
           if (existsSync(outJsonPath)) {
@@ -503,15 +500,17 @@ export function createOptinAbRunner({
 
         if (parsedReport && typeof parsedReport === 'object') {
           const evaluated = evaluateAbWinners(parsedReport);
+          const modeMatches = parsedReport.mode === (isDryRun ? 'dry_run' : 'execute');
+          const success = code === 0 && modeMatches;
           finish({
             ...state,
-            status: 'completed',
+            status: success ? 'completed' : 'error',
             finishedAt: new Date().toISOString(),
             report: parsedReport,
-            winners: evaluated.winners,
+            winners: success ? evaluated.winners : {},
             rejected: evaluated.rejected,
-            summary: evaluated.summary,
-            error: code === 0 ? null : (stderr.trim().slice(-500) || `Benchmark exited with code ${code}`),
+            summary: success ? evaluated.summary : {...evaluated.summary, promotedArms: [], winnerCount: 0, allGatesPassed: false},
+            error: !modeMatches ? 'Unexpected benchmark report mode.' : success ? null : (stderr.trim().slice(-500) || `Benchmark exited with code ${code}`),
           });
           return;
         }
@@ -530,6 +529,7 @@ export function createOptinAbRunner({
   }
 
   async function applyWinners({ reload = false } = {}) {
+    if (applying) return { ok: false, error: 'applying_winners', detail: 'Wait for the current reload to finish.' };
     if (state.status === 'running') {
       return { ok: false, error: 'benchmark_running', detail: 'Wait for the running A/B benchmark to finish before applying winners.' };
     }
@@ -537,8 +537,14 @@ export function createOptinAbRunner({
       return { ok: false, error: 'no_completed_run', detail: 'No completed A/B benchmark run available.' };
     }
 
+    if (state.dryRun || !Object.keys(state.winners).length) {
+      return { ok: false, error: 'no_winners', detail: 'There is no measured winning configuration to apply.' };
+    }
     const targetStorePath = resolveStore();
     const existing = loadOptinFlags(targetStorePath);
+    if (Object.keys(existing).some(k => existing[k] === '1' && state.winners[k] !== '1')) {
+      return { ok: false, error: 'untested_combination', detail: 'An existing flag is outside the winning configuration. Turn it off before applying.' };
+    }
     const merged = { ...existing, ...state.winners };
     const saved = saveOptinFlags(merged, targetStorePath);
     const normalized = normalizeOptinFlagsWithDefaults(saved);
@@ -548,6 +554,7 @@ export function createOptinAbRunner({
     if (reload === true) {
       if (typeof onReload === 'function') {
         try {
+          applying = true;
           const res = await onReload({ reason: 'optin_ab_apply_winners', flags: normalized });
           reloaded = res?.reloaded !== false;
           reloadNote = typeof res?.reloadNote === 'string'
@@ -556,7 +563,7 @@ export function createOptinAbRunner({
         } catch (err) {
           reloaded = false;
           reloadNote = `Engine reload failed: ${err instanceof Error ? err.message : String(err)}`;
-        }
+        } finally { applying = false; }
       } else {
         reloaded = false;
         reloadNote = 'No engine reload hook configured; restart or reload the active model to apply new flags.';

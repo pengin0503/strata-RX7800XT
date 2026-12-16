@@ -56,6 +56,8 @@ int main() {
     CHECK(seed(" -1 ") == UINT64_MAX && seed("0") == 0);
     CHECK(!seed("-9223372036854775809") && !seed("18446744073709551616"));
     CHECK(request_float("0.01") == 0.01f);
+    CHECK(!request_float("1e-100") && !request_float("-1e-80"));
+    CHECK(request_float("1e-40") && *request_float("1e-40") > 0.0f);
     CHECK(!request_float("") && !request_float("bad") && !request_float(".5x") && !request_float("1e100"));
     CHECK(number<double>(" -2.5e-1 ") == -0.25);
     CHECK(number<float>("0.5") == 0.5f);

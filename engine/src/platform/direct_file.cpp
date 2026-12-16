@@ -12,6 +12,7 @@
 #include <deque>
 #include <limits>
 #include <mutex>
+#include <exception>
 #include <thread>
 #include <vector>
 
@@ -95,8 +96,11 @@ struct Pending {
 /// each thread does one blocking pread, so the thread count is the queue depth).
 int io_threads(int dflt) {
     const char* v = std::getenv("STRATA_IO_THREADS");
-    const int n = (v && *v) ? std::atoi(v) : dflt;
-    return std::clamp(n, 1, 64);
+    if (!v || !*v) return dflt;
+    char* end = nullptr;
+    const long n = std::strtol(v, &end, 10);
+    if (end == v || *end != 0) return dflt;
+    return int(std::clamp(n, 1L, 64L));
 }
 
 // Branchless power-of-2 O_DIRECT alignment check (avoids integer division on every read req).
@@ -551,7 +555,12 @@ struct DirectFile::Impl {
     std::mutex mu;
     std::condition_variable cv_work, cv_done;
     std::deque<Pending> queue;
+    // Reserve one entry per accepted request *before* issuing reads.
+    // The ready prefix is in completion order. A worker cannot allocate
+    // while publishing, and wake() never competes for a reserved entry.
     std::deque<Completion> done;
+    size_t ready_count = 0;
+    size_t wake_count = 0;
     bool stop = false;
     std::vector<std::thread> pool;
 
@@ -588,7 +597,7 @@ struct DirectFile::Impl {
             // Use the lock needed for the next dequeue to publish this
             // completion too, instead of acquiring the same mutex twice.
             lk.lock();
-            done.push_back(Completion{p.tag, ok ? total : 0u, ok});
+            done[ready_count++] = Completion{p.tag, ok ? total : 0u, ok};
             cv_done.notify_one();
         }
     }
@@ -660,7 +669,15 @@ bool DirectFile::open(const std::string& path, std::string& err) {
 #endif
 
     const int n = io_threads(16);
-    for (int i = 0; i < n; ++i) impl_->pool.emplace_back([this] { strata::aux_cpus::pin_current_thread(); impl_->worker(); });
+    try {
+        impl_->pool.reserve(n);
+        for (int i = 0; i < n; ++i)
+            impl_->pool.emplace_back([this] { strata::aux_cpus::pin_current_thread(); impl_->worker(); });
+    } catch (const std::exception& e) {
+        close();   // join the workers already created, then release the file
+        err = std::string("DirectFile: cannot start I/O workers: ") + e.what();
+        return false;
+    }
     return true;
 }
 
@@ -675,6 +692,7 @@ void DirectFile::close() {
     impl_->sector_align = alignment();
     impl_->subpage_cap = impl_->subpage_align = 0;
     impl_->done.clear();
+    impl_->ready_count = impl_->wake_count = 0;
     impl_->queue.clear();
 }
 
@@ -753,8 +771,19 @@ int DirectFile::submit_batch(const ReadReq* reqs, int count, std::string& err) {
 
     {
         std::lock_guard<std::mutex> lk(impl_->mu);
-        for (int i = 0; i < count; ++i) {
-            impl_->queue.push_back(Pending{reqs[i].offset, reqs[i].buffer, reqs[i].length, reqs[i].tag});
+        const size_t previous = impl_->queue.size();
+        const size_t outstanding = impl_->done.size();
+        try {
+            for (int i = 0; i < count; ++i) {
+                impl_->done.emplace_back();
+                impl_->queue.push_back(Pending{reqs[i].offset, reqs[i].buffer, reqs[i].length, reqs[i].tag});
+            }
+        } catch (const std::exception&) {
+            // Nothing escaped to a worker while mu was held.
+            while (impl_->queue.size() > previous) impl_->queue.pop_back();
+            while (impl_->done.size() > outstanding) impl_->done.pop_back();
+            err = "DirectFile: queue allocation failed";
+            return 0;
         }
     }
     if (count == 1) impl_->cv_work.notify_one();
@@ -779,7 +808,8 @@ void DirectFile::wake() {
 #endif
     {
         std::lock_guard<std::mutex> lk(impl_->mu);
-        impl_->done.push_back(Completion{WAKE_TAG, 0, true});
+        if (impl_->fd < 0) return;
+        ++impl_->wake_count;
     }
     impl_->cv_done.notify_one();
 }
@@ -869,13 +899,18 @@ int DirectFile::wait(Completion* out, int max, int timeout_ms) {
 #endif
 
     std::unique_lock<std::mutex> lk(impl_->mu);
-    if (impl_->done.empty() && timeout_ms != 0) {
-        auto ready = [&] { return !impl_->done.empty() || impl_->stop; };
+    const auto ready = [&] { return impl_->ready_count || impl_->wake_count || impl_->stop; };
+    if (!ready() && timeout_ms != 0) {
         if (timeout_ms < 0) impl_->cv_done.wait(lk, ready);
         else impl_->cv_done.wait_for(lk, std::chrono::milliseconds(timeout_ms), ready);
     }
     int n = 0;
-    while (n < max && !impl_->done.empty()) {
+    if (impl_->wake_count) {
+        --impl_->wake_count;
+        out[n++] = Completion{WAKE_TAG, 0, true};
+    }
+    while (n < max && impl_->ready_count) {
+        --impl_->ready_count;
         out[n++] = impl_->done.front();
         impl_->done.pop_front();
     }

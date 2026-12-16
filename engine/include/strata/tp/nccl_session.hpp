@@ -26,6 +26,10 @@ private:
     ncclComm_t comm_ = nullptr;
     int rank_, size_;
     std::chrono::milliseconds timeout_;
+    using Clock = std::chrono::steady_clock;
+    void require_comm() const;
+    bool expired(Clock::time_point start) const;
     void ready(ncclResult_t, const char* operation);
+    void ready(ncclResult_t, const char* operation, Clock::time_point start);
 };
 } // namespace strata::tp

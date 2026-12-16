@@ -7,6 +7,12 @@ from array import array
 from pathlib import Path
 
 
+if __package__:
+    from .swift_serve_receipt import check_pair, responses
+else:
+    from swift_serve_receipt import check_pair, responses
+
+
 def divergence(ids, ref):
     for i, (got, want) in enumerate(zip(ids, ref), 1):
         if got != want:
@@ -22,52 +28,55 @@ def report(root, arm):
     target = (root / 'target').read_text().strip() if (root / 'target').exists() else 'base'
     if target not in ('base', 'fix', 'stem'):
         raise ValueError('Unknown target')
-    refs = {key: {r['case']: replay['verified_outputs_by_sha256'][r['sha']]
-                  for r in runs[key]} for key in (target + '_plain', target + '_mtp')}
-    prompts = [tuple(map(int, line.split()[-1].split(',')))
-               for line in (root / 'in').read_text().splitlines() if line.startswith('GEN ')]
-    if not prompts or len(set(prompts)) != len(prompts):
-        raise ValueError('Missing or duplicate prompts')
-    info = None
+    if arm not in ('p', 'p2', 'm', 'm2', 'mwide', 'narrow'):
+        raise ValueError('Unknown replay arm')
+    refs = {}
+    for key in (target + '_plain', target + '_mtp'):
+        refs[key] = {}
+        for row in runs[key]:
+            case = row['case']
+            ref = replay['verified_outputs_by_sha256'][row['sha']]
+            if (case in refs[key] or len(ref) != row['output_tokens']
+                    or hashlib.sha256(str(ref).encode()).hexdigest() != row['sha']):
+                raise ValueError(f'Invalid archived output: {case}')
+            refs[key][case] = ref
+    lines = (root / 'in').read_text().splitlines()
+    if not lines or lines[-1] != 'QUIT' or not all(
+            line.startswith('GEN 384 temperature=0 ') for line in lines[:-1]):
+        raise ValueError('Unexpected replay input')
+    prompts = [tuple(map(int, line.removeprefix('GEN 384 temperature=0 ').split(','))) for line in lines[:-1]]
+    if (not prompts or len(set(prompts)) != len(prompts) or
+            any(prompt not in cases for prompt in prompts)):
+        raise ValueError('Missing, unknown or duplicate prompts')
+    paired = (root / 'pair').exists()
+    if paired:
+        if arm != 'mwide':
+            raise ValueError('Unexpected paired arm')
+        check_pair(root, arm, (root / 'pair').read_text().strip())
     rows = []
-    ids = []
-    reused = None
-    for line in (root / f'{arm}.out').read_text().splitlines():
-        fields = line.split()
-        if line.startswith('INFO '):
-            info = dict(pair.split('=', 1) for pair in fields[1:] if '=' in pair)
-            width = '3' if arm in ('m', 'm2', 'narrow') else '5'
-            draft = '3' if arm.startswith('m') else '1'
-            if (info['spec'], info['mtp_max'], info['expert_slots']) != (width, draft, '7400'):
-                raise ValueError(f'Unexpected configuration: {line}')
-        elif line.startswith('REUSED '):
-            reused = int(fields[1])
-        elif line.startswith('T '):
-            ids.append(int(fields[1]))
-        elif line.startswith('ERR'):
-            raise ValueError(line)
-        elif line.startswith('DONE '):
-            prompt = prompts[len(rows)]
-            case = cases[prompt]
-            if (reused != 0 or not ids or len(ids) != int(fields[1])
-                    or len(prompt) != int(fields[2]) or fields[5] not in ('stop', 'length')):
-                raise ValueError(f'Invalid replay of {case}: {line}')
-            digest = None
-            if not (root / 'pair').exists():
-                raw = (root / f'{arm}.{len(rows)}').read_bytes()
-                logits = array('f', raw)
-                if len(logits) != 248320 or not all(map(math.isfinite, logits)):
-                    raise ValueError(f'Invalid Swift logits for {case}: {len(logits)}')
-                if logits.index(max(logits)) != ids[0]:
-                    raise ValueError(f'Greedy pick mismatch for {case}')
-                digest = hashlib.sha256(raw).hexdigest()
-            rows.append(dict(case=case, first=ids[0], logits_sha256=digest,
-                             tokens=len(ids), finish=fields[5], prompt_ms=float(fields[3]),
-                             decode_ms=float(fields[4]), accepted=int(fields[6]), offered=int(fields[7]),
-                             first_diff={k: divergence(ids, v[case]) for k, v in refs.items()}))
-            ids, reused = [], None
-    if not info or not rows or len(rows) != len(prompts) or ids:
-        raise ValueError('Incomplete replay')
+    replies = responses(root, arm, list(map(len, prompts)), context=32768, limit=384,
+                        width=3 if arm in ('m', 'm2', 'narrow') else 5,
+                        draft=3 if arm.startswith('m') else 1)
+    for (ids, stats), prompt in zip(replies, prompts, strict=True):
+        case = cases[prompt]
+        digest = None
+        if not paired:
+            path = root / f'{arm}.{len(rows)}'
+            if path.stat().st_size != 248320 * 4:
+                raise ValueError(f'Invalid Swift logit size for {case}')
+            raw = path.read_bytes()
+            logits = array('f', raw)
+            if sys.byteorder != 'little':
+                logits.byteswap()
+            if len(logits) != 248320 or not all(map(math.isfinite, logits)):
+                raise ValueError(f'Invalid Swift logits for {case}: {len(logits)}')
+            if logits.index(max(logits)) != ids[0]:
+                raise ValueError(f'Greedy pick mismatch for {case}')
+            digest = hashlib.sha256(raw).hexdigest()
+        rows.append(dict(case=case, first=ids[0], logits_sha256=digest,
+                         tokens=len(ids), finish=stats['finish'], prompt_ms=stats['prefill_ms'],
+                         decode_ms=stats['decode_ms'], accepted=stats['accepted'], offered=stats['offered'],
+                         first_diff={k: divergence(ids, v[case]) for k, v in refs.items()}))
     return rows
 
 

@@ -8,9 +8,10 @@
   const POLL_MS = 30000, ROW_PX = 8;
   let deps = {headers: () => ({})}, timer = null, heat = null, view = null;
 
+  let pending = null;
   function init(d) { deps = {...deps, ...d}; }
-  async function fetchHeat() {
-    const r = await fetch("api/expert-heat", {headers: deps.headers()});
+  async function fetchHeat(signal) {
+    const r = await fetch("api/expert-heat", {headers: deps.headers(), signal});
     if (r.status === 404) return null;
     if (!r.ok) throw new Error(`HTTP ${r.status}`);
     return r.json();
@@ -26,7 +27,7 @@
   }
   // the (layer, expert) under a point of a grid w x h drawn for layers x experts
   function cellAt(x, y, w, h, layers, experts) {
-    if (x < 0 || y < 0 || x >= w || y >= h) return null;
+    if (!(layers > 0 && experts > 0 && x >= 0 && y >= 0 && x < w && y < h)) return null;
     return {layer: Math.min(layers - 1, Math.floor(y / (h / layers))), expert: Math.min(experts - 1, Math.floor(x / (w / experts)))};
   }
   function savedLine(h, timeStr) {
@@ -71,10 +72,28 @@
     draw();
   }
   async function refresh() {
-    try { heat = await fetchHeat(); } catch (e) { heat = {error: String(e.message || e)}; }
+    if (!view || document.hidden || pending) return;
+    const request = pending = new AbortController();
+    let next;
+    try { next = await fetchHeat(request.signal); } catch (e) { next = {error: String(e.message || e)}; }
+    if (request !== pending) return;
+    pending = null;
+    heat = next;
     render();
   }
+  function pause() {
+    if (timer != null) clearInterval(timer);
+    timer = null;
+    pending?.abort();
+    pending = null;
+  }
+  function resume() {
+    if (!view || document.hidden || timer != null) return;
+    refresh();
+    timer = setInterval(refresh, POLL_MS);
+  }
   function start(el) {
+    stop();
     view = el;
     if (!view.dataset.wired) {
       view.dataset.wired = "1";
@@ -94,14 +113,12 @@
         });
       });
       if (typeof document !== "undefined") {
-        document.addEventListener("visibilitychange", () => { if (timer && !document.hidden) refresh(); });
+        document.addEventListener("visibilitychange", () => { if (view === el) document.hidden ? pause() : resume(); });
       }
     }
-    stop();
-    refresh();
-    timer = setInterval(() => { if (!document.hidden) refresh(); }, POLL_MS);
+    resume();
   }
-  function stop() { if (timer) clearInterval(timer); timer = null; }
+  function stop() { pause(); view = null; heat = null; }
 
   const api = {init, probe, start, stop, shade, cellAt, savedLine, tipFor, POLL_MS};
   root.StrataExperts = api;

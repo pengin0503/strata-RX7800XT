@@ -113,6 +113,18 @@ int main() {
             CHECK(q.pop(cmd) && cmd == "GEN 3 9" && !q.stop_req.load());
             CHECK(!q.pop(cmd));
         }
+        // An intervening batch control must not redirect STOP to a previous request.
+        for (auto ctrl : {"BSTOP 2", "BYIELD 1", "BCO 2 1,2,3"}) {
+            q.push("GEN 2 3,4");
+            q.push(ctrl);
+            q.push("STOP");
+            q.push("STOP");
+            CHECK(!q.stop_req.load());
+            CHECK(q.pop(cmd) && cmd == "GEN 2 3,4" && q.stop_req.load());
+            CHECK(q.pop(cmd) && cmd == ctrl && !q.pop(cmd));
+            q.push("GEN 1 9");
+            CHECK(q.pop(cmd) && !q.stop_req.load());
+        }
         q.push("BSTOP 3");
         q.push("BYIELD 2");
         q.push("QUIT");
@@ -129,6 +141,53 @@ int main() {
         CHECK(append_allowed_ids("1,2,0", allowed) && allowed == std::vector<int32_t>({15, 1, 2, 0}));
         for (auto bad : {"1,", "3x", ",", "5,,1", "-1", "2147483648"})
             CHECK(!append_allowed_ids(bad, allowed) && allowed.size() == 4);
+    }
+    {
+        std::string frame = "  2  100 temperature=.5 4,5,6";
+        char* cursor = frame.data();
+        int slot = -1;
+        long long limit = 0;
+        CHECK(read_command_int(cursor, slot) && slot == 2);
+        CHECK(read_command_int(cursor, limit) && limit == 100);
+        CHECK(std::string_view(cursor) == "temperature=.5 4,5,6");
+        for (auto s : {"", "x", "2+1", "1,2", "1x", "2147483648", "  9999999999999999999999"}) {
+            std::string bad(s);
+            cursor = bad.data();
+            CHECK(!read_command_int(cursor, slot) && slot == 2 && cursor == bad.data());
+        }
+        for (auto bad : {"", "-1", "3", "x", "2A", "2 1", "4294967296"})
+            CHECK(command_slot(bad, 3) == -1);
+        CHECK(command_slot(" 2 ", 3) == 2 && command_slot("0", 0) == -1);
+        CHECK(command_slot(" 0", 3) == 0);
+        long long mib = 100;
+        int dev = 1;
+        CHECK(vram_fields("VRAM  512  0", mib, dev) && mib == 512 && dev == 0);
+        CHECK(vram_fields("VRAM 128", mib, dev) && mib == 128 && dev == -1);
+        CHECK(vram_fields("VRAM", mib, dev) && mib == 128 && dev == -1);
+        for (auto bad : {"VRAM128", "VRAM -1", "VRAM 1 2 3", "VRAM 3 4294967295", "VRAM 8796093022208",
+                         "VRAM 9223372036854775808", "VRAM 0 -1", "VRAM 1e6", "VRAM 0 -0"})
+            CHECK(!vram_fields(bad, mib, dev) && mib == 128 && dev == -1);
+        std::vector<uint64_t> keys;
+        CHECK(parse_image_keys("ff,01,FEDCBA9876543210,ffffffffffffffff", keys));
+        CHECK(keys == std::vector<uint64_t>({255, 1, UINT64_C(0xfedcba9876543210), UINT64_MAX}));
+        for (auto bad : {"", "1,", "0z", "1,,2", "-1", "0x2", "1,10000000000000000"})
+            CHECK(!parse_image_keys(bad, keys) && keys.empty());
+    }
+    {
+        // Every partial SVE1 header byte count must be distinguishable from EOF.
+        int32_t in[5]{0x31455653, 6, 3, 2, 2048}, out[5]{};
+        for (size_t bytes = 0; bytes <= sizeof(in); ++bytes) {
+            std::FILE* f = std::tmpfile();
+            CHECK(f && std::fwrite(in, 1, bytes, f) == bytes);
+            std::rewind(f);
+            CHECK(read_image_header(f, out, 2048, 6) ==
+                  (bytes == 0 ? ImageHeader::end : bytes == sizeof(in) ? ImageHeader::ok : ImageHeader::bad));
+            std::rewind(f);
+            CHECK(read_image_header(f, out, 2048, 5) == (bytes ? ImageHeader::bad : ImageHeader::end));
+            std::rewind(f);
+            CHECK(read_image_header(f, out, 512, 6) == (bytes ? ImageHeader::bad : ImageHeader::end));
+            CHECK(std::fclose(f) == 0);
+        }
     }
     PromptWire wire;
     using Result = PromptWire::Result;

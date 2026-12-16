@@ -3,7 +3,12 @@ import json
 import sys
 from pathlib import Path
 
-from strata_tokenizer import Tokenizer
+
+if __package__:
+    from .swift_serve_receipt import check_pair, responses
+else:
+    from swift_serve_receipt import check_pair, responses
+
 
 SYSTEM = '<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n'
 
@@ -18,31 +23,21 @@ def schedule(tok):
 
 
 def evaluate(root, tok, cases):
-    ids, rows, reused = [], [], None
-    for line in (root / 'mwide.out').read_text().splitlines():
-        f = line.split()
-        if line.startswith('ERR'):
-            raise ValueError(line)
-        if line.startswith('REUSED '):
-            reused = int(f[1])
-        if line.startswith('T '):
-            ids.append(int(f[1]))
-        if line.startswith('DONE '):
-            name, expected, effort, prompt = cases[len(rows)]
-            if (reused != 0 or len(ids) != int(f[1]) or int(f[2]) != len(prompt)
-                    or not ids or f[5] not in ('length', 'stop')):
-                raise ValueError(line)
-            text = tok.decode(ids).removesuffix('<|im_end|>').strip()
-            rows.append(dict(case=name, system=effort, answer=text, correct=text == expected and f[5] == 'stop',
-                             input_tokens=len(prompt), tokens=len(ids), finish=f[5],
-                             prompt_ms=float(f[3]), decode_ms=float(f[4])))
-            ids, reused = [], None
-    if len(rows) != len(cases) or ids:
-        raise ValueError('Incomplete replay')
+    check_pair(root, 'mwide', '1')
+    replies = responses(root, 'mwide', [len(row[-1]) for row in cases],
+                        context=32768, limit=64, width=5, draft=3)
+    rows = []
+    for (ids, stats), (name, expected, effort, prompt) in zip(replies, cases, strict=True):
+        text = tok.decode(ids).removesuffix('<|im_end|>').strip()
+        rows.append(dict(case=name, system=effort, answer=text,
+                         correct=text == expected and stats['finish'] == 'stop',
+                         input_tokens=len(prompt), tokens=len(ids), finish=stats['finish'],
+                         prompt_ms=stats['prefill_ms'], decode_ms=stats['decode_ms']))
     return rows
 
 
 if __name__ == '__main__':
+    from strata_tokenizer import Tokenizer
     tokenizer = Tokenizer.from_gguf(Path.home() / 'models/heretic-iq3xxs/heretic-iq3xxs-trunk40.gguf')
     cases = list(schedule(tokenizer))
     lines = ['GEN 64 temperature=0 ' + ','.join(map(str, r[-1])) for r in cases] + ['QUIT']

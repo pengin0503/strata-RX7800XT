@@ -53,6 +53,63 @@ int main() {
             }
         }
     }
+    // No experts in a borrowed tail != no loan: its NaN scratch
+    // still needs a boundary scrub. Drain every submitted stage, even
+    // after a partial launch, without publishing any unconfirmed slots.
+    for (bool serial : {false, true}) {
+        for (int fail_issue : {-1, 0, 2, 3}) for (int fail_wait : {-1, 0, 2, 3}) {
+            struct Part { int id, lent_chunk; std::vector<int> lent; };
+            std::vector<Part> parts{{0, 256, {}}, {1, 0, {}}, {2, 512, {0}}, {3, 256, {1}}};
+            int submitted = 0, drained = 0, committed = 0, peak = 0, busy_count = 0;
+            bool ok = drain_loans(parts, serial, [&](Part& p) {
+                ++submitted;
+                peak = std::max(peak, ++busy_count);
+                return p.id != fail_issue;
+            }, [&](Part& p) {
+                ++drained;
+                --busy_count;
+                return p.id != fail_wait;
+            }, [&](Part& p) {
+                assert(!busy_count && submitted == drained);
+                ++committed;
+                p.lent_chunk = 0;
+                p.lent.clear();
+            });
+            assert(ok == (fail_issue < 0 && fail_wait < 0));
+            assert(submitted == drained && !busy_count && committed == (ok ? 3 : 0));
+            assert(!ok || (peak == (serial ? 1 : 3) && !has_loan(parts[0])));
+            assert(ok || (has_loan(parts[0]) && !parts[2].lent.empty()));
+        }
+    }
+    // Refill retries must keep all evictions (also those of other GPUs).
+    // The residency array address is captured by the decode driver.
+    for (int fail : {-1, 0, 1, 2}) for (bool fence : {false, true}) {
+        const std::vector<int32_t> old{3, -1, -1, -1, -1};
+        const std::vector<std::pair<int32_t, int32_t>> pending{{0, 7}, {1, 8}, {4, 9}, {2, 10}};
+        auto slots = old;
+        auto queue = pending;
+        auto* addr = slots.data();
+        int submits = 0, waits = 0;
+        auto status = refill_evicted(slots, queue, [&](auto& staged, int i, int slot) {
+            assert(slots == old && queue == pending);
+            if (i == 4) return RefillStep::defer;
+            if (submits++ == fail) return RefillStep::failed;
+            staged[i == 0 ? 3 : i] = slot;
+            return RefillStep::placed;
+        }, [&] {
+            ++waits;
+            assert(slots == old && queue == pending);
+            return fence;
+        });
+        assert(slots.data() == addr && waits == 1);
+        if (!fence || fail >= 0) {
+            assert(status == (fence ? RefillStatus::retry : RefillStatus::failed));
+            assert(slots == old && queue == pending);
+        } else {
+            assert(status == RefillStatus::ready && slots == std::vector<int32_t>({3, 8, 10, 7, -1}));
+            assert(queue.size() == 1 && queue.front() == pending[2]);
+        }
+    }
     std::vector<int32_t> res(40 * 256, 1);
     assert(!track_cli(4, 96, 10240, res));
     res[8000] = -1; // coverage is the live, post-prompt map, not the configured capacity

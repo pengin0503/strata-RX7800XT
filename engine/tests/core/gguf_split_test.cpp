@@ -119,6 +119,32 @@ int main(int argc, char** argv) {
     std::printf("gguf_split_test\n");
     {
         TempDir d;
+        using namespace fixture;
+        const auto path = d.path / "single.gguf";
+        auto error = [&](const std::vector<Kv>& keys) {
+            fixture::write(path, keys, {});
+            return error_of({path.string()});
+        };
+        check(error(split_keys(0, 1, 0)).empty(), "a consistent one-shard declaration is valid");
+        check(!error(split_keys(1, 1, 0)).empty(), "a standalone shard cannot declare a nonzero ordinal");
+        check(!error(split_keys(0, 1, 1)).empty(), "a standalone shard's tensor count is checked");
+        check(!error({str("split.count", "1")}).empty(), "a split count must be an integer");
+        check(!error({u32("general.alignment", 32), u32("general.alignment", 64)}).empty(),
+              "a duplicate metadata key cannot silently override alignment");
+        check(!error({str("general.alignment", "64")}).empty(), "alignment is not a string");
+        const auto no_type = write_model(d.path, [](int i, auto& kv, auto&, uint64_t&) {
+            if (i == 0) kv[1] = fixture::str("split.no", "0");
+        });
+        check(!error_of(no_type).empty(), "the first shard's ordinal must be an integer, not a string");
+        const auto partial = write_model(d.path, [](int i, auto& kv, auto&, uint64_t&) {
+            if (i == 0) kv.pop_back();
+        });
+        check(!error_of(partial).empty(), "shards must agree whether a tensor total is declared");
+        const auto no_total = write_model(d.path, [](int, auto& kv, auto&, uint64_t&) { kv.pop_back(); });
+        check(error_of(no_total).empty(), "tensor total remains optional when omitted consistently");
+    }
+    {
+        TempDir d;
         const auto paths = write_model(d.path, same);
         strata::GgufModel moved = [&, paths] {
             strata::GgufModel source(paths);

@@ -1728,9 +1728,10 @@ double configure_mtp_chain_rule(strata::spec::DraftPolicy& policy, strata::core:
 /// compared with the host's (the pool's plan); the mismatched entries, the first ones reported.
 int64_t res_check(const int32_t* d_res, const std::vector<int32_t>& host_res, std::vector<int32_t>& back,
                   int64_t n_expert, int64_t window) {
-    if (cudaMemcpy(back.data(), d_res, host_res.size() * sizeof(int32_t), cudaMemcpyDeviceToHost) != cudaSuccess) {
-        std::fprintf(stderr, "strata: res check: the read-back failed: %s\n", cudaGetErrorString(cudaGetLastError()));
-        return 0;
+    const auto copied = cudaMemcpy(back.data(), d_res, host_res.size() * sizeof(int32_t), cudaMemcpyDeviceToHost);
+    if (copied != cudaSuccess) {
+        std::fprintf(stderr, "strata: res check: the read-back failed: %s\n", cudaGetErrorString(copied));
+        return -1;  // no data, not a successful verification with zero mismatches
     }
     static int printed = 0;
     int64_t bad = 0;
@@ -15237,17 +15238,23 @@ int main(int argc, char** argv) {
                 drive.d.res_dirty_idx.clear();
             }
             if (!check) return true;
-            cudaStreamSynchronize(ver.stream());   // the patches landed (the verifier streams do not block the read)
+            // Verifier streams do not block the read. Never report an
+            // unfenced or stale table as a clean verification.
+            if (cudaStreamSynchronize(ver.stream()) != cudaSuccess) { e = "res check: verifier fence failed"; return false; }
             for (auto& st : stages) {
                 const strata::core::OnDevice on(st->dev);
-                cudaStreamSynchronize(st->ver.stream());
+                if (cudaStreamSynchronize(st->ver.stream()) != cudaSuccess) { e = "res check: stage fence failed"; return false; }
             }
             int64_t bad = 0;
             for (auto& st : stages) {   // the later stages' copies first: res_back ends with CUDA0's (the pool's check)
                 const strata::core::OnDevice on(st->dev);
-                bad += res_check(st->d_res, host_res, res_back, g.n_expert, res_windows);
+                const auto mismatches = res_check(st->d_res, host_res, res_back, g.n_expert, res_windows);
+                if (mismatches < 0) { e = "res check: stage read-back failed"; return false; }
+                bad += mismatches;
             }
-            bad += res_check(d_res, host_res, res_back, g.n_expert, res_windows);
+            const auto mismatches = res_check(d_res, host_res, res_back, g.n_expert, res_windows);
+            if (mismatches < 0) { e = "res check: read-back failed"; return false; }
+            bad += mismatches;
             ++res_windows;
             res_bad += bad;
             res_bad_windows += bad > 0;
@@ -16324,9 +16331,10 @@ int main(int argc, char** argv) {
         else if (use_mtp && mtp.max_t() > S_mtp) mtp.set_max_drafts(S_mtp - 1);
         const bool lookup_enabled = o.suffix_draft > 0 || o.lookup_chain > 0;
         const int auto_sam_min = lookup_enabled ? strata::spec::SuffixDrafter::auto_sam_min_from_env() : 0;
+        // Admission swaps the solo and slot indexes, so all must use the same backend.
+        const bool shelf_index = lookup_enabled && strata::spec::SuffixDrafter::shelf_index_from_env();
         strata::spec::SuffixDrafter sfx(std::max(1, o.suffix_draft), 64,
-                                        lookup_enabled ? (size_t) o.max_context + 4096 : 0, auto_sam_min,
-                                        lookup_enabled && strata::spec::SuffixDrafter::shelf_index_from_env());
+                                        lookup_enabled ? (size_t) o.max_context + 4096 : 0, auto_sam_min, shelf_index);
         if (lookup_enabled) sfx.configure_from_env();
         strata::spec::DraftPolicy policy(S);   // MTP or lookup window, learned over the whole process
         strata::spec::DraftPolicy policy_idle(S);   // --draft auto: the other drafter's learned costs; swapped in with it when a request uses the other drafter
@@ -16345,6 +16353,10 @@ int main(int argc, char** argv) {
         policy.set_sizes(lookup_size_mask(o));
         // a layer split's hand-off buffers hold kVerifyNarrowT rows: its windows stay at that
         if (n_stages > 1) policy.set_sizes(policy.sizes() & ((2u << strata::kernels::kVerifyNarrowT) - 1u));
+        // --draft auto keeps independent timing evidence but shares the
+        // verifier and its admissible graph sizes across both drafters.
+        policy_idle.set_robust(spec_cost);
+        policy_idle.set_sizes(policy.sizes());
         // --draft-costs: this machine's fixed window costs, or learn them in this run (draft_costs_key(), CostLearner)
         constexpr int64_t kDraftCostRounds = 1000;   // a learning stretch: about 3,000 generated tokens (DFlash2: 24 requests of 256 tokens = 1,215 rounds)
         constexpr int kDraftCostMinN = 20;           // a window size needs this many rounds to be measured (fewer: filled in)
@@ -16437,6 +16449,7 @@ int main(int argc, char** argv) {
                 if (ver.prepare(t, no_vram, err)) return t;
                 if (!no_vram) return -1;
                 policy.disable(t);
+                policy_idle.disable(t);
                 std::fprintf(stderr, "strata serve: no VRAM for the %d-token window graph: that size is dropped, "
                                      "sizes left %s (a larger --vram-reserve-mib keeps it)\n", t,
                              size_list(policy.sizes(), S).c_str());
@@ -16508,23 +16521,12 @@ int main(int argc, char** argv) {
         auto vram_command = [&](const std::string& cmd, std::string& e) -> bool {
             // Grammar (back-compat kept): `VRAM` = every card to start reserve; `VRAM <reserve_mib>` = every card;
             // `VRAM <reserve_mib> <dev>` = ONE card only (CUDA device id).
-            std::vector<std::string> tk;
-            { std::string t; for (char ch : (cmd.size() > 4 ? cmd.substr(4) : std::string()))
-                  if (ch == ' ' || ch == '\t') { if (!t.empty()) { tk.push_back(t); t.clear(); } } else t += ch;
-              if (!t.empty()) tk.push_back(t); }
-            const auto is_nonneg_int = [](const std::string& x) {
-                if (x.empty()) return false;
-                for (char ch : x) if (ch < '0' || ch > '9') return false;
-                return true;
-            };
             long long reserve = o.vram_reserve_mib;
             int dev_sel = -1;
-            if (tk.empty()) { /* bare: start reserve, every card */ }
-            else if (tk.size() == 1 && is_nonneg_int(tk[0])) { reserve = std::strtoll(tk[0].c_str(), nullptr, 10); }
-            else if (tk.size() == 2 && is_nonneg_int(tk[0]) && is_nonneg_int(tk[1])) {
-                reserve = std::strtoll(tk[0].c_str(), nullptr, 10);
-                dev_sel = (int) std::strtoll(tk[1].c_str(), nullptr, 10);
-            } else { e = "expected: VRAM [reserve_mib] [dev]"; return false; }
+            if (!strata::program::vram_fields(cmd, reserve, dev_sel)) {
+                e = "expected: VRAM [reserve_mib] [dev]";
+                return false;
+            }
             if (!xcache.segmented()) {
                 e = "VRAM needs an engine started with --vram-elastic (NVIDIA GPU, --serve)";
                 return false;
@@ -16535,7 +16537,7 @@ int main(int argc, char** argv) {
             }
             if (peer.valid()) { e = "VRAM: not with --peer-device"; return false; }
             for (const PfPart& p : pf_parts)
-                if (!p.lent.empty()) { e = "VRAM: a prompt's loan is still out"; return false; }
+                if (tier::has_loan(p)) { e = "VRAM: a prompt's loan is still out"; return false; }
             if (!ver.wait_commit(e)) return false;
             if (!adapt_quiesce()) { e = "VRAM: adaptive refill failed"; return false; }
             auto upload_vram = [&]() {
@@ -16554,7 +16556,7 @@ int main(int argc, char** argv) {
                 cards.push_back({&stages[i]->cache, stages[i]->dev, stages[i]->lb, stages[i]->le,
                                  i + 1 < pf_parts.size() ? &pf_parts[i + 1] : nullptr});
             const int64_t want_free = (int64_t) reserve << 20;
-            size_t free_b = 0, total_b = 0;
+            size_t free_b = 0;
             std::string note;
             std::vector<int> sel;
             if (dev_sel == -1) {
@@ -16569,7 +16571,12 @@ int main(int argc, char** argv) {
                 VCard& cd = cards[(size_t) ci];
                 const strata::core::OnDevice on(cd.dev);
                 size_t fb = 0, tb = 0;
-                cudaMemGetInfo(&fb, &tb);
+                if (cudaMemGetInfo(&fb, &tb) != cudaSuccess) {
+                    e = "VRAM: could not query free memory before resizing";
+                    // Earlier cards may already have resized.
+                    if (ci != sel.front()) { relend(); upload_vram(); }
+                    return false;
+                }
                 const int64_t mapped = cd.c->mapped_bytes();
                 if ((int64_t) fb < want_free) {
                     const int64_t floor_slots = std::min<int64_t>(cd.c->full_slots(),
@@ -16583,46 +16590,51 @@ int main(int argc, char** argv) {
                     const bool shrunk = cd.c->shrink(keep, e);
                     strata::core::evict_slots_past(host_res, cd.c->slots(), cd.lo, cd.hi, g.n_expert, vram_evicted);
                     if (!shrunk) { relend(); upload_vram(); return false; }
-                } else if (mapped < cd.c->full_bytes()) {
-                    std::string gerr;
-                    if (!cd.c->grow(mapped + ((int64_t) fb - want_free), gerr)) note = " (" + gerr + ")";
+                } else {
+                    if (mapped < cd.c->full_bytes()) {
+                        std::string gerr;
+                        if (!cd.c->grow(mapped + ((int64_t) fb - want_free), gerr)) note = " (" + gerr + ")";
+                    }
+                    // A previous grow may have mapped every slot but failed to
+                    // refill it. Retry even when the cache is already full.
                     const int64_t live = cd.c->slots();
-                    std::vector<std::pair<int32_t, int32_t>> keep_out;
-                    for (const auto& [i, slot] : vram_evicted) {
+                    auto issue = [&](auto& staged, int32_t i, int32_t slot) {
                         const int64_t layer = i / g.n_expert;
-                        if (layer < cd.lo || layer >= cd.hi) { keep_out.emplace_back(i, slot); continue; }
-                        if (slot >= live) { keep_out.emplace_back(i, slot); continue; }
+                        if (layer < cd.lo || layer >= cd.hi || slot >= live) return tier::RefillStep::defer;
                         int64_t pick = i;
-                        if (host_res[(size_t) i] >= 0) {
+                        if (staged[(size_t) i] >= 0) {
                             pick = -1;
                             float best = -1.0f;
                             for (int64_t ex = 0; ex < g.n_expert; ++ex) {
                                 const size_t j = (size_t) layer * (size_t) g.n_expert + (size_t) ex;
-                                if (host_res[j] >= 0) continue;
+                                if (staged[j] >= 0) continue;
                                 const float u = drive.d.usage.empty() ? 0.0f : drive.d.usage[j];
                                 if (u > best) { best = u; pick = (int64_t) j; }
                             }
                         }
-                        if (pick < 0) continue;
+                        if (pick < 0) return tier::RefillStep::placed;
                         const uint8_t* b = srcp->blob_stable(layer, pick % g.n_expert);
                         if (b == nullptr || !cd.c->fill_slot_queued(slot, b, e,
                                 (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(layer))) {
-                            e = "VRAM: refilling a cache failed: " + e;
-                            vram_evicted.swap(keep_out);
-                            relend();
-                            upload_vram();
-                            return false;
+                            e = "VRAM: refilling a cache failed: " + (b ? e : "source expert unavailable");
+                            return tier::RefillStep::failed;
                         }
                         srcp->note_async_read(b, nullptr);
-                        host_res[(size_t) pick] = slot;
+                        staged[(size_t) pick] = slot;
+                        return tier::RefillStep::placed;
+                    };
+                    const auto status = tier::refill_evicted(host_res, vram_evicted, issue,
+                                                            [&] { return cd.c->sync_queued(e); });
+                    if (status == tier::RefillStatus::failed) {
+                        e = "VRAM: " + e;
+                        a_err = true;
+                        return false;  // a failed fence cannot be recovered by publishing a table
                     }
-                    vram_evicted.swap(keep_out);
-                    if (!cd.c->sync_queued(e)) { e = "VRAM: " + e; relend(); upload_vram(); return false; }
+                    if (status == tier::RefillStatus::retry) { relend(); upload_vram(); return false; }
                 }
             }
             relend();
             if (!upload_vram()) return false;
-            cudaMemGetInfo(&free_b, &total_b);
             long long sum_slots = 0, sum_full = 0;
             int64_t sum_mapped = 0, sum_bytes = 0;
             std::string card_detail;
@@ -16630,7 +16642,11 @@ int main(int argc, char** argv) {
             for (const VCard& cd : cards) {
                 const strata::core::OnDevice on(cd.dev);
                 size_t f2 = 0, t2 = 0;
-                cudaMemGetInfo(&f2, &t2);
+                if (cudaMemGetInfo(&f2, &t2) != cudaSuccess) {
+                    e = "VRAM: cache resized but could not query remaining memory";
+                    return false;
+                }
+                if (cd.c == &xcache) free_b = f2;
                 sum_slots += cd.c->slots();
                 sum_full += cd.c->full_slots();
                 sum_mapped += cd.c->mapped_bytes();
@@ -17050,8 +17066,8 @@ int main(int argc, char** argv) {
                     const BSlot& q = bs[(size_t) act_ids[k]];
                     int want = spare / nact + (k < spare % nact ? 1 : 0);
                     want = std::min(want, (int) strata::core::Dflash2Drafter::kDrafts);
-                    want = std::min<int>(want, (int) std::max<int64_t>(0, strata::core::slot_cap(q.max_new, q.sampling.hold) - q.produced - 1));
-                    want = std::min<int>(want, (int) std::max<int64_t>(0, (int64_t) o.max_context - q.p - 2));
+                    want = (int) std::clamp<int64_t>(strata::core::slot_cap(q.max_new, q.sampling.hold) - q.produced - 1, 0, want);
+                    want = (int) std::clamp<int64_t>((int64_t) o.max_context - q.p - 2, 0, want);
                     want = std::min(want, df2_cap);
                     if (q.draft_ready && df2_conf > 0.0) {   // a draft row is worth its cost where the chain so far is likely: the product of the selector's probabilities
                         double chain = 1.0;
@@ -17583,7 +17599,8 @@ int main(int argc, char** argv) {
         if (plk) {
             slot_sfx.reserve(bs.size());
             for (size_t b = 0; b < bs.size(); ++b) {
-                slot_sfx.emplace_back(std::max(1, o.suffix_draft), 64, (size_t) o.max_context + 4096, auto_sam_min);
+                slot_sfx.emplace_back(std::max(1, o.suffix_draft), 64, (size_t) o.max_context + 4096,
+                                      auto_sam_min, shelf_index);
                 slot_sfx.back().configure_from_env();
             }
             std::fprintf(stderr, "strata generate: STRATA_PIPED_LOOKUP: a slot's window in the pipelined groups takes up to %d "
@@ -18361,23 +18378,21 @@ int main(int argc, char** argv) {
             // --batch: BSTOP <slot> ends that slot at its next batch window; BGEN <slot> <max_new> ... reads the
             // request's prompt and first token as a GEN 1, then continues it in that slot
             if (line.rfind("BSTOP ", 0) == 0) {
-                const int b = std::atoi(line.c_str() + 6);
-                if (b >= 0 && b < (int) bs.size()) bs[(size_t) b].stop = true;
+                const int b = strata::program::command_slot(line.c_str() + 6, bs.size());
+                if (b >= 0) bs[(size_t) b].stop = true;
                 continue;
             }
             if (line.rfind("BCO ", 0) == 0) {   // BCO <slot> <id,id,...>: kept for the next BGEN
                 CoReq cr;
-                char* e1 = nullptr;
-                cr.slot = (int) std::strtol(line.c_str() + 4, &e1, 10);
-                for (const char* q = e1; q != nullptr && *q != '\0';) {
-                    while (*q == ' ' || *q == ',') ++q;
-                    if (*q == '\0') break;
-                    char* e2 = nullptr;
-                    cr.ids.push_back((int64_t) std::strtoll(q, &e2, 10));
-                    if (e2 == q) { cr.ids.clear(); break; }
-                    q = e2;
-                }
-                if (cr.slot >= 0 && cr.slot < (int) bs.size() && cr.ids.size() >= 3) co_pending.push_back(std::move(cr));
+                char* cursor = line.data() + 4;
+                std::string why;
+                if (strata::program::read_command_int(cursor, cr.slot) && cr.slot >= 0 &&
+                    cr.slot < (int) bs.size() && o.max_context >= 8 &&
+                    strata::program::append_i64_range(cursor, std::strlen(cursor), cr.ids, why,
+                                                       (size_t) (o.max_context - 8)) &&
+                    cr.ids.size() >= 3 &&
+                    std::all_of(cr.ids.begin(), cr.ids.end(), [&](int64_t id) { return id < n_vocab; }))
+                    co_pending.push_back(std::move(cr));
                 continue;
             }
             if (line.rfind("BYIELD", 0) == 0) {   // for a prompt read that has ended meanwhile
@@ -18390,9 +18405,11 @@ int main(int argc, char** argv) {
                 std::string verr;
                 if (batch_on()) verr = "VRAM: not while batch slots are decoding";
                 else vram_command(line, verr);
+                // A failed fence/upload leaves an unusable residency table; distinguish
+                // engine death from a retryable refusal before publishing either reply.
+                if (a_err.load()) exit_gpu_fatal(verr.empty() ? "VRAM: adaptive refill failed" : verr);
                 if (!verr.empty()) std::printf("ERR %s\n", verr.c_str());
                 std::fflush(stdout);
-                if (a_err.load()) return 1;   // no further windows may read a partial residency update
                 continue;
             }
             // a command may touch the expert cache (a request lends slots, a K/V growth moves them, a session restore
@@ -18406,11 +18423,12 @@ int main(int argc, char** argv) {
             char* bgen_tail = nullptr;
             if (line.rfind("BGEN ", 0) == 0 || line.rfind("BGENI ", 0) == 0) {
                 const bool bimg = line.rfind("BGENI ", 0) == 0;
-                char* e1 = nullptr;
-                const long b = std::strtol(line.c_str() + (bimg ? 6 : 5), &e1, 10);
-                char* e2 = nullptr;
-                const long long mn = std::strtoll(e1, &e2, 10);
-                if (bs.empty() || b < 0 || b >= (long) bs.size() || bs[(size_t) b].active || mn < 1 || e2 == e1) {
+                char* e2 = line.data() + (bimg ? 6 : 5);
+                int b = -1;
+                long long mn = 0;
+                if (!strata::program::read_command_int(e2, b) || b < 0 || b >= (int) bs.size() ||
+                    bs[(size_t) b].active || !strata::program::read_command_int(e2, mn) || mn < 1) {
+                    co_pending.clear();  // these followers belonged to this BGEN only
                     std::printf("ERR BGEN: no such free slot (--batch %d) or a bad max_new\n", o.batch);
                     std::fflush(stdout);
                     continue;
@@ -18745,8 +18763,13 @@ int main(int argc, char** argv) {
                 std::printf("ERR expected: GEN <max_new> <id,id,...> or GENI <max_new> <file> <id,id,...>\n");
                 continue;
             }
-            char* endp = bgen_rewritten ? bgen_tail : nullptr;
-            const long long max_new = bgen_rewritten ? 1LL : std::strtoll(line.c_str() + (geni ? 5 : 4), &endp, 10);
+            char* endp = bgen_rewritten ? bgen_tail : line.data() + (geni ? 5 : 4);
+            long long max_new = 1;
+            if (!bgen_rewritten && !strata::program::read_command_int(endp, max_new)) {
+                prompt_wire.clear();
+                std::printf("ERR bad request: max_new\n");
+                continue;
+            }
             // optional sampling keys between max_new and the ids: temperature=F, top_p=F, top_k=N, min_p=F,
             // penalty_last_n=N, penalty_repeat=F, penalty_freq=F, penalty_present=F, seed=N (text requests
             // only).  Absent keys keep today's behavior: greedy, no penalties.
@@ -18849,18 +18872,7 @@ int main(int argc, char** argv) {
                     else if (key == "pipe") req_pipe = std::max(0.0, (double) real());
                     else if (key == "aux_cpus") req_aux_cpus = integer() != 0 ? 1 : 0;
                     else if (key == "slot_read") req_slot_read = integer() != 0;
-                    else if (key == "img_keys") {
-                        req_img_keys.clear();
-                        const char* q = tok.c_str() + eq + 1;
-                        while (*q != '\0') {
-                            char* qe = nullptr;
-                            const unsigned long long v = std::strtoull(q, &qe, 16);
-                            if (qe == q) { req_img_keys.clear(); break; }
-                            req_img_keys.push_back((uint64_t) v);
-                            q = *qe == ',' ? qe + 1 : qe;
-                            if (*qe != ',' && *qe != '\0') { req_img_keys.clear(); break; }
-                        }
-                    }
+                    else if (key == "img_keys") strata::program::parse_image_keys(value, req_img_keys);
                     // unknown keys are skipped: the ids start at the first token without '='
                 }
             }
@@ -18940,6 +18952,22 @@ int main(int argc, char** argv) {
                 }
             }
             const int64_t n = (int64_t) parsed_ids.size();
+            if (req_prefill_only && (geni || o.batch > 0 || n < 2)) {
+                std::printf("ERR prefill=1 needs a text prompt of at least 2 tokens and no --batch\n");
+                continue;
+            }
+            req_imgs.clear();
+            if (geni && !o.vision) { std::printf("ERR this engine was started without --vision\n"); continue; }
+            // #6493: validate prompt + max_new before writing mrope_host (overflow-safe).
+            if (n < 0 || max_new < 0 || o.max_context < 8 || n > o.max_context - 8 || max_new > o.max_context - 8 - n) {
+                std::printf("ERR prompt (%lld tokens) + max_new (%lld) exceeds the context (%lld)\n", (long long) n,
+                            (long long) max_new, (long long) o.max_context);
+                continue;
+            }
+            if (std::any_of(parsed_ids.begin(), parsed_ids.end(), [&](int64_t id) { return id < 0 || id >= n_vocab; })) {
+                std::printf("ERR a token id is outside the vocabulary\n");
+                continue;
+            }
             // --draft auto: this request's drafter.  Without the DFlash2 drafter loaded every request uses the MTP, as before.
             uint64_t bandit_key = 0;
             if (use_df2 && o.draft_auto) {
@@ -18964,18 +18992,6 @@ int main(int argc, char** argv) {
                 S_mtp = req_df2 ? S_mtp_wide : S_mtp_narrow;
                 S_look = req_df2 ? S : std::min(S, S_mtp_narrow);
                 if (use_mtp) mtp.set_max_drafts(S_mtp - 1);
-            }
-            if (req_prefill_only && (geni || o.batch > 0 || n < 2)) {
-                std::printf("ERR prefill=1 needs a text prompt of at least 2 tokens and no --batch\n");
-                continue;
-            }
-            req_imgs.clear();
-            if (geni && !o.vision) { std::printf("ERR this engine was started without --vision\n"); continue; }
-            // #6493: validate prompt + max_new before writing mrope_host (overflow-safe).
-            if (n < 0 || max_new < 0 || o.max_context < 8 || n > o.max_context - 8 || max_new > o.max_context - 8 - n) {
-                std::printf("ERR prompt (%lld tokens) + max_new (%lld) exceeds the context (%lld)\n", (long long) n,
-                            (long long) max_new, (long long) o.max_context);
-                continue;
             }
             // Snapshot main-source file bytes before any prompt work.
             // A DONE record can then distinguish prefill disk reads from
@@ -19003,17 +19019,23 @@ int main(int argc, char** argv) {
                     img_rows.clear();
                     std::FILE* f = std::fopen(emb_path.c_str(), "rb");
                     if (!f) ve = "cannot open " + emb_path;
+                    int64_t rows_left = std::count(parsed_ids.begin(), parsed_ids.end(), kImagePad);
                     while (f && ve.empty()) {
                         int32_t hdr[5];
-                        const size_t got = std::fread(hdr, sizeof(int32_t), 5, f);
-                        if (got == 0) break;
-                        if (got != 5 || hdr[0] != 0x31455653 || hdr[1] < 1 || hdr[2] < 1 || hdr[3] < 1 ||
-                            (int64_t) hdr[2] * hdr[3] != hdr[1] || hdr[4] != (int32_t) g.n_embd) {
+                        const auto header = strata::program::read_image_header(f, hdr, g.n_embd, rows_left);
+                        if (header == strata::program::ImageHeader::end) break;
+                        if (header == strata::program::ImageHeader::bad) {
                             ve = "bad embeddings file (expected strata-vision records of width " +
                                  std::to_string((long long) g.n_embd) + ")";
                             break;
                         }
-                        const size_t off = img_rows.size(), cnt = (size_t) hdr[1] * (size_t) hdr[4];
+                        rows_left -= hdr[1];
+                        const size_t off = img_rows.size();
+                        if ((size_t) hdr[1] > (img_rows.max_size() - off) / (size_t) hdr[4]) {
+                            ve = "image rows exceed embedding capacity";
+                            break;
+                        }
+                        const size_t cnt = (size_t) hdr[1] * (size_t) hdr[4];
                         img_rows.resize(off + cnt);
                         if (std::fread(img_rows.data() + off, sizeof(float), cnt, f) != cnt) { ve = "short embeddings file"; break; }
                         imgs.push_back({hdr[1], hdr[2], hdr[3], off});
@@ -19051,7 +19073,8 @@ int main(int argc, char** argv) {
                     for (int64_t c = n; ve.empty() && c < cells; ++c) put(c, p + (c - n), p + (c - n), p + (c - n));
                 }
                 tr("positions built", (long long) img_rows.size());
-                cudaDeviceSynchronize();
+                if (!tier_ok(cudaDeviceSynchronize(), "image positions fence"))
+                    exit_gpu_fatal("image position fence failed");
                 tr("device idle");
                 // CUDA0's table and, with a layer split, every later stage's (each device reads its own)
                 auto upload_mrope = [&]() -> bool {
@@ -19059,7 +19082,7 @@ int main(int argc, char** argv) {
                                          cudaMemcpyHostToDevice) == cudaSuccess;
                     for (auto& st : stages) {
                         const strata::core::OnDevice on(st->dev);
-                        cudaDeviceSynchronize();
+                        if (!tier_ok(cudaDeviceSynchronize(), "stage image positions fence")) return false;
                         ok = ok && cudaMemcpy(st->mrope, mrope_host.data(), mrope_host.size() * sizeof(int32_t),
                                               cudaMemcpyHostToDevice) == cudaSuccess;
                     }
@@ -19069,7 +19092,7 @@ int main(int argc, char** argv) {
                 if (!ve.empty()) {
                     // leave the table as the identity so the next text request is untouched
                     for (int64_t c = 0; c < cells; ++c) put(c, c, c, c);
-                    upload_mrope();
+                    if (!upload_mrope()) exit_gpu_fatal(ve + "; could not restore text positions");
                     mrope_identity = true;
                     std::printf("ERR %s\n", ve.c_str());
                     std::fflush(stdout);
@@ -19078,9 +19101,6 @@ int main(int argc, char** argv) {
                 mrope_identity = !geni;
             }
             sp.embd_rows = geni ? row_ptr.data() : nullptr;
-            bool bad = false;
-            for (int64_t t : parsed_ids) bad = bad || t < 0 || t >= n_vocab;
-            if (bad) { std::printf("ERR a token id is outside the vocabulary\n"); continue; }
             std::array<int64_t, 3> remote_before{};
             std::array<int64_t, 3> launches_before{};
             std::array<uint64_t, 3> compact_before{}, full_before{};
@@ -20453,7 +20473,6 @@ int main(int argc, char** argv) {
                     const int np = refill_parts && !refill_blocking() ? srcp->blob_parts(i / g.n_expert, i % g.n_expert, parts) : 0;
                     if (np > 0) {   // the GGUF read in place: the tensors' pieces go from the mapping to the slot, no assembled copy
                         if (!p.cache->fill_slot_queued_parts(slot, parts, np, e)) return false;
-                        host_res[(size_t) i] = slot;
                         continue;
                     }
                     const uint8_t* b = srcp->blob_stable(i / g.n_expert, i % g.n_expert);
@@ -20462,13 +20481,15 @@ int main(int argc, char** argv) {
                                                             : p.cache->fill_slot_queued(slot, b, e, nb)))
                         return false;
                     if (!refill_blocking()) srcp->note_async_read(b, nullptr);   // #1237
-                    host_res[(size_t) i] = slot;
                 }
                 return true;
             };
             auto refill_wait = [&](PfPart& p, std::string& e) -> bool {
                 const strata::core::OnDevice on(p.dev);
-                if (!p.cache->sync_queued(e)) return false;
+                return p.cache->sync_queued(e);
+            };
+            auto refill_commit = [&](PfPart& p) {
+                for (const auto& [i, slot] : p.lent) host_res[(size_t) i] = slot;
 #if defined(_WIN32)
                 // The copies have landed: the file pages touched by the loan need not stay in the working set.
                 for (const auto& [i, slot] : p.lent)
@@ -20476,37 +20497,23 @@ int main(int argc, char** argv) {
 #endif
                 p.lent.clear();
                 p.lent_chunk = 0;
-                return true;
             };
             auto refill_one = [&](PfPart& p, std::string& e) -> bool {
-                if (p.lent.empty()) {
-                    if (p.lent_chunk > 0 && p.cache != nullptr && p.first_now >= 0) {
-                        const strata::core::OnDevice on(p.dev);
-                        if (!p.cache->scrub_loan_boundary(p.first_now, e) || !p.cache->sync_queued(e)) return false;
-                        p.lent_chunk = 0;
-                    }
-                    return true;
-                }
-                return refill_issue(p, e) && refill_wait(p, e);
+                const bool queued = refill_issue(p, e);
+                if (!refill_wait(p, e) || !queued) return false;
+                refill_commit(p);
+                return true;
             };
-            // #340: with several stages every stage's copies go out first (each card on its own link), then each is
-            // waited for - the same copies into the same slots, so the same cache; one stage: refill_one exactly.
-            // STRATA_REFILL_SERIAL=1: stage after stage, as 0.1.30/0.1.31.
+            // With a layer split, each card queues its own copies before any wait.
             const bool refill_serial = env_is_set("STRATA_REFILL_SERIAL");
             auto refill = [&](std::string& e) -> bool {
                 const auto t_rf = Clock::now();
                 int64_t n_lent = 0, n_parts = 0;
                 for (PfPart& p : pf_parts)
                     if (!p.lent.empty()) { n_lent += (int64_t) p.lent.size(); ++n_parts; }
-                if (n_parts > 1 && !refill_serial) {
-                    for (PfPart& p : pf_parts)
-                        if (!p.lent.empty() && !refill_issue(p, e)) return false;
-                    for (PfPart& p : pf_parts)
-                        if (!p.lent.empty() && !refill_wait(p, e)) return false;
-                } else {
-                    for (PfPart& p : pf_parts)
-                        if (!p.lent.empty() && !refill_one(p, e)) return false;
-                }
+                if (!tier::drain_loans(pf_parts, refill_serial,
+                        [&](PfPart& p) { return refill_issue(p, e); },
+                        [&](PfPart& p) { return refill_wait(p, e); }, refill_commit)) return false;
                 if (n_parts > 0 && !tier_ok(res_upload(), "prompt refill upload")) { e = "residency upload failed"; return false; }
                 if (trace && n_parts > 0) {
                     std::fprintf(stderr, "strata trace: refilled %lld slots on %lld stage(s) in %.1f ms\n",
@@ -20579,7 +20586,7 @@ int main(int argc, char** argv) {
                     const int64_t min_first = opt_lend_guard
                         ? strata::core::kv_lend_min_first(g_lend_keep, kvg.on && kvg.from_cache && p.cache == &xcache, kvg.lo, kvg.top)
                         : g_lend_keep;
-                    if (!p.lent.empty()) {
+                    if (tier::has_loan(p)) {
                         // its current loan already covers this: the chunk, and (a fused layout) the tail the segment's last
                         // chunk needs when it is read in the loan's own chunks
                         if (p.first_now >= min_first &&
@@ -20588,6 +20595,9 @@ int main(int argc, char** argv) {
                         // ONLY this participant's loan goes back: `refill` would return the other participants'
                         // loans too, and their buffers are still laid out in their caches - marking those slots
                         // resident again would hand the next window a prompt buffer in place of an expert
+                        // Returning the old loan changes residency even if the
+                        // smaller replacement loan contains no resident slots.
+                        any = any || !p.lent.empty();
                         if (!refill_one(p, e)) return false;
                     }
                     const strata::core::OnDevice on(p.dev);
@@ -20794,7 +20804,8 @@ int main(int argc, char** argv) {
                         for (size_t k = 0; k < bslot_ss.size(); ++k) {
                             const strata::core::OnDevice on_k(k == 0 ? 0 : stages[k - 1]->dev);
                             strata::core::session_zero(*bslot_ss[k][(size_t) c->slot], g, nullptr, nullptr);
-                            cudaDeviceSynchronize();
+                            if (!tier_ok(cudaDeviceSynchronize(), "co-read slot reset"))
+                                exit_gpu_fatal("co-read: slot reset failed");
                         }
                         bs[(size_t) c->slot] = BSlot{};   // (it holds nothing until the read is done)
                     }
@@ -20884,8 +20895,8 @@ int main(int argc, char** argv) {
                         std::lock_guard<std::mutex> lk(in_mu);   // a BSTOP that came meanwhile ends its slot at its next window
                         for (auto it = in_lines.begin(); it != in_lines.end();) {
                             if (it->rfind("BSTOP ", 0) == 0) {
-                                const int b = std::atoi(it->c_str() + 6);
-                                if (b >= 0 && b < (int) bs.size()) bs[(size_t) b].stop = true;
+                                const int b = strata::program::command_slot(it->c_str() + 6, bs.size());
+                                if (b >= 0) bs[(size_t) b].stop = true;
                                 it = in_lines.erase(it);
                             } else {
                                 ++it;
@@ -20918,12 +20929,13 @@ int main(int argc, char** argv) {
                 // where the rest is read the same way after it (more than a chunk and more than a short read left),
                 // text only, and into a slot that is not decoding.
                 auto give_way = [&](int ys, int64_t q, std::string& err) -> bool {
-                    const bool can = ys < (int) bs.size() && !bs[(size_t) ys].active &&
+                    const bool can = ys >= 0 && ys < (int) bs.size() && !bs[(size_t) ys].active &&
                                      (admit_slot < 0 || ys == admit_slot) && req_imgs.empty() && o.prompt_cache > 0 &&
                                      b0 - q > std::max<int64_t>(C_read, o.short_read);
                     std::string ye;
                     const auto ty = Clock::now();
-                    std::vector<int32_t> pre(ids.begin(), ids.begin() + q);
+                    std::vector<int32_t> pre;
+                    if (can) pre.assign(ids.begin(), ids.begin() + q);
                     if (can) park_slot(ys);   // the conversation the slot holds, before this read overwrites it
                     if (can && copy_to_slot(ys, pre, ye)) {
                         BSlot& sl = bs[(size_t) ys];
@@ -21160,11 +21172,11 @@ int main(int argc, char** argv) {
                             // its next chunk
                             for (auto it = in_lines.begin(); it != in_lines.end();) {
                                 if (it->rfind("BSTOP ", 0) == 0) {
-                                    const int b = std::atoi(it->c_str() + 6);
-                                    if (b >= 0 && b < (int) bs.size()) bs[(size_t) b].stop = true;
+                                    const int b = strata::program::command_slot(it->c_str() + 6, bs.size());
+                                    if (b >= 0) bs[(size_t) b].stop = true;
                                     it = in_lines.erase(it);
                                 } else if (it->rfind("BYIELD ", 0) == 0 && want_yield.load() < 0) {
-                                    want_yield.store(std::atoi(it->c_str() + 7), std::memory_order_release);
+                                    want_yield.store(strata::program::command_slot(it->c_str() + 7, bs.size()), std::memory_order_release);
                                     it = in_lines.erase(it);
                                 } else {
                                     ++it;
@@ -21279,11 +21291,12 @@ int main(int argc, char** argv) {
                         std::lock_guard<std::mutex> lk(in_mu);
                         for (auto it = in_lines.begin(); it != in_lines.end();) {
                             if (it->rfind("BSTOP ", 0) == 0) {
-                                const int b = std::atoi(it->c_str() + 6);
-                                if (b >= 0 && b < (int) bs.size()) bs[(size_t) b].stop = true;
+                                const int b = strata::program::command_slot(it->c_str() + 6, bs.size());
+                                if (b >= 0) bs[(size_t) b].stop = true;
                                 it = in_lines.erase(it);
                             } else if (it->rfind("BYIELD ", 0) == 0) {
-                                ys = std::atoi(it->c_str() + 7);
+                                const int requested = strata::program::command_slot(it->c_str() + 7, bs.size());
+                                if (requested >= 0) ys = requested;
                                 it = in_lines.erase(it);
                             } else {
                                 ++it;
@@ -23093,7 +23106,7 @@ int main(int argc, char** argv) {
                     if (hold_on && (int64_t) outv[(size_t) i] == req_hold_id) hold_on = false;
                     if (req_phase.enabled && req_phase.observe_token(outv[(size_t) i])) phase_flipped = true;
                     // phase_adapt_on hoisted before serve decode loop
-                    if (phase_adapt_on && (int64_t) outv[(size_t) i] == (req_hold_id >= 0 ? req_hold_id : (int64_t) strata::core::kQwen4ThinkEndId)) {
+                    if (phase_adapt_on && (int64_t) outv[(size_t) i] == (req_hold_id >= 0 ? req_hold_id : (int64_t) req_think_end_id)) {
                         for (float& uv : drive.d.usage) uv *= 0.35f;
                     }
                     if (dump_on) dump_ids.push_back(outv[(size_t) i]);
@@ -24649,8 +24662,9 @@ int main(int argc, char** argv) {
                     drive.d.res_dirty_idx.clear();
                 }
                 if (!res_checking) return true;
-                cudaStreamSynchronize(cs);   // the patch landed
+                if (cudaStreamSynchronize(cs) != cudaSuccess) { e = "res check: verifier fence failed"; return false; }
                 const int64_t bad = res_check(d_res, host_res, res_back, g.n_expert, res_windows);
+                if (bad < 0) { e = "res check: read-back failed"; return false; }
                 ++res_windows;
                 res_bad += bad;
                 res_bad_windows += bad > 0;

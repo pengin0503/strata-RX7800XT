@@ -29,81 +29,22 @@ namespace strata::core {
 /// Fills `g` (and `top_k`, the experts per token) from the metadata shard `meta`.  False with `err` when the
 /// architecture guard refuses the file or a key has an impossible value.
 inline bool geometry_from_gguf(const strata::GgufFile& meta, ModelGeometry& g, int64_t& top_k, std::string& err) {
-    err = strata::check_architecture(meta);
-    if (!err.empty()) return false;
-    const strata::ModelFamily family = strata::model_family(meta);
-    const std::string p = std::string(strata::model_family_arch(family)) + ".";
-    // Match the defaults used by the guard. In particular a q4_lite file without optional FF/GDN
-    // metadata must not silently acquire Flash-Next dimensions on the second read.
-    g = family == strata::ModelFamily::Qwen4Exp ? kCompiledGeometry : ModelGeometry{};
-    g.family = family;
-    g.n_mtp_layers = 0; // a tail exists only when nextn_predict_layers declares it
-    // a key the file carries replaces the default; `required` keys were checked present by the guard
-    auto num = [&](const char* key, int64_t& dst) {
-        if (const strata::MetaValue* v = meta.get(p + key))
-            if (v->is_num()) dst = (int64_t) v->u;
-    };
-    int64_t block_count = g.n_layers, key_length = g.head_dim, value_length = -1;
-    num("block_count", block_count);
-    num("embedding_length", g.n_embd);
-    num("attention.head_count", g.n_head);
-    num("attention.head_count_kv", g.n_head_kv);
-    num("attention.key_length", key_length);
-    num("attention.value_length", value_length);
-    num("expert_count", g.n_expert);
-    top_k = 10;
-    num("expert_used_count", top_k);
-    g.n_expert_used = top_k;
-    num("expert_feed_forward_length", g.n_ff);
-    num("expert_shared_feed_forward_length", g.n_ff_shexp);
-    num("ssm.conv_kernel", g.ssm_d_conv);
-    num("ssm.state_size", g.ssm_state_size);
-    num("ssm.group_count", g.ssm_k_heads);
-    num("ssm.time_step_rank", g.ssm_v_heads);
-    num("ssm.inner_size", g.ssm_value_dim);
-    num("full_attention_interval", g.qsa_interval);
-    g.head_dim = key_length;
-    // An in-file MTP block is not a Qwen3.6-only thing: Qwen4-35B-A3B (`qwen4exp`, released 2026-12-03) carries
-    // its single MTP layer as blk.<block_count-1>, announced by the same key.  Flash-Next files do not carry the
-    // key, so n_mtp_layers stays 0 there.
-    num("nextn_predict_layers", g.n_mtp_layers);
-    if (family == strata::ModelFamily::Qwen35Moe) {
-        // #6522: Ollama/llama.cpp GGUFs may encode attention.head_count_kv (and head_count) as a per-layer array
-        // (e.g. [0,0,0,2] x 10); resolve via the shared helper so we never fall back to entry 0 or defaults.
-        std::string per_err = strata::read_qwen35moe_layer_int(meta, "qwen35moe.attention.head_count", block_count,
-                                                               g.n_mtp_layers, g.qsa_interval, g.n_head);
-        if (!per_err.empty()) { err = per_err; return false; }
-        per_err = strata::read_qwen35moe_layer_int(meta, "qwen35moe.attention.head_count_kv", block_count,
-                                                  g.n_mtp_layers, g.qsa_interval, g.n_head_kv);
-        if (!per_err.empty()) { err = per_err; return false; }
-        g.hc = g.hc_lr = 0;                 // a plain pre-norm residual
-        g.idx_q_heads = g.idx_key_dim = 0;  // dense attention, no sparse indexer
+    // Use the exact same resolved geometry for the guard and for loading.
+    // In particular, never reread per-layer head arrays or reset optional fields.
+    ModelGeometry resolved;
+    if (strata::model_family(meta) == strata::ModelFamily::Qwen35Moe) {
+        err = strata::read_geometry_qwen35moe(meta, resolved);
     } else {
-        num("hyper_connection.count", g.hc);
-        num("hyper_connection.low_rank", g.hc_lr);
-        num("attention.indexer.head_count", g.idx_q_heads);
-        num("attention.indexer.key_length", g.idx_key_dim);
+        err = strata::read_geometry(meta, resolved);
+        if (err.empty()) err = strata::geometry_unsupported(resolved);
+        if (err.empty() && resolved.ssm_v_heads % resolved.ssm_k_heads)
+            err = "ssm.time_step_rank is not a multiple of ssm.group_count";
+        if (err.empty() && resolved.n_layers % resolved.qsa_interval)
+            err = "the layer count is not a multiple of full_attention_interval";
     }
-    g.n_layers = block_count - g.n_mtp_layers;
-    g.ssm_conv_channels = 2 * g.ssm_state_size * g.ssm_k_heads + g.ssm_value_dim;
-    if (const strata::MetaValue* v = meta.get("tokenizer.ggml.tokens"))
-        if (v->type == strata::MetaType::ARRAY && v->count > 0) g.n_vocab = (int64_t) v->count;
-
-    char buf[256];
-    auto bad = [&](const char* what) {
-        std::snprintf(buf, sizeof buf, "%s: %s", meta.path().c_str(), what);
-        err = buf;
-        return false;
-    };
-    if (g.n_layers <= 0 || g.n_embd <= 0 || g.n_head <= 0 || g.n_head_kv <= 0 || g.head_dim <= 0 || g.n_expert <= 0 ||
-        top_k <= 0 || top_k > g.n_expert || g.n_ff <= 0 || g.ssm_state_size <= 0 || g.ssm_k_heads <= 0 ||
-        g.ssm_v_heads <= 0 || g.ssm_d_conv <= 0 || g.qsa_interval < 2)
-        return bad("a geometry key is zero or out of range");
-    if (value_length >= 0 && value_length != key_length) return bad("attention.key_length != attention.value_length");
-    if (g.ssm_value_dim != g.ssm_state_size * g.ssm_v_heads) return bad("ssm.inner_size != ssm.state_size * ssm.time_step_rank");
-    if (g.ssm_v_heads % g.ssm_k_heads) return bad("ssm.time_step_rank is not a multiple of ssm.group_count");
-    if (g.n_head % g.n_head_kv) return bad("attention.head_count is not a multiple of attention.head_count_kv");
-    if (g.n_layers % g.qsa_interval) return bad("the layer count is not a multiple of full_attention_interval");
+    if (!err.empty()) return false;
+    g = resolved;
+    top_k = resolved.n_expert_used;
     return true;
 }
 

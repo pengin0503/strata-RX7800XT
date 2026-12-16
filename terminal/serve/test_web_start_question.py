@@ -39,6 +39,8 @@ const location = {
 };
 const history = {replaceState(_s, _t, url) { page.url = new URL(url, page.url); }};
 const innerHeight = 800;
+const document = {hidden: false};
+let webStarted = false;
 const $ = (id) => (id === "input" ? input : {focus() {}, set value(v) {}, get value() { return ""; }});
 // a credentialed backend: the saved API key and the MCP tools are what a send would use
 async function fetch(path, opts) { calls.push({path: String(path), method: (opts && opts.method) || "GET", auth: !!(opts && opts.headers && opts.headers.Authorization)}); return {ok: true, json: async () => ({})}; }

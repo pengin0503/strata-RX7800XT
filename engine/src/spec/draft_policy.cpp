@@ -4,6 +4,10 @@
 
 #include <algorithm>
 #include <bit>
+#include <charconv>
+#include <iomanip>
+#include <locale>
+#include <string_view>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -371,103 +375,111 @@ bool read_cost_file(const std::string& path, const std::string& key, CostFile& r
     if (!std::getline(f, line) || line != kCostFileHead) { why = "not a table file of this format"; return false; }
     if (!std::getline(f, line) || line.rfind("key ", 0) != 0) { why = "the file has no key"; return false; }
     if (line.substr(4) != one_line(key)) { why = "learned on another machine or with other settings"; return false; }
-    bool ended = false, any = false;
+    bool ended = false, any = false, seen_state = false, seen_reqs = false;
+    std::array<bool, CostLearner::kCtxBuckets> seen_real{};
     while (std::getline(f, line)) {
         if (line == "end") { ended = true; break; }
-        if (line.rfind("share ", 0) == 0) {
-            char* e = nullptr;
-            const double s = std::strtod(line.c_str() + 6, &e);
-            if (e == line.c_str() + 6 || *e != '\0' || !(s >= 0.0) || !(s <= 1.0)) { why = "a malformed share"; return false; }
-            out.cpu_share = s;
+        std::string_view fields(line);
+        auto word = [&]() -> std::string_view {
+            const auto n = fields.find(' ');
+            const auto value = fields.substr(0, n);
+            fields.remove_prefix(n == fields.npos ? fields.size() : n + 1);
+            while (!fields.empty() && fields.front() == ' ') fields.remove_prefix(1);
+            return value;
+        };
+        auto number = [](std::string_view value, auto& x) {
+            if (value.empty()) return false;
+            const auto* end = value.data() + value.size();
+            const auto r = std::from_chars(value.data(), end, x);
+            return r.ec == std::errc{} && r.ptr == end && std::isfinite(x);
+        };
+        const auto tag = word();
+        if (tag == "share" || tag == "pcie") {
+            auto& v = tag == "share" ? out.cpu_share : out.pcie_frac;
+            if (v >= 0.0 || !number(fields, v) || v < 0.0 || v > 1.0) {
+                why = tag == "share" ? "a malformed share" : "a malformed PCIe share";
+                return false;
+            }
             continue;
         }
-        if (line.rfind("pcie ", 0) == 0) {
-            char* e = nullptr;
-            const double s = std::strtod(line.c_str() + 5, &e);
-            if (e == line.c_str() + 5 || *e != '\0' || !(s >= 0.0) || !(s <= 1.0)) { why = "a malformed PCIe share"; return false; }
-            out.pcie_frac = s;
+        if (tag == "state") {
+            if (seen_state || (fields != "0" && fields != "1")) { why = "a malformed state"; return false; }
+            seen_state = true;
+            out.state_effect = fields == "1";
             continue;
         }
-        if (line.rfind("state ", 0) == 0) {   // calibration lines (DraftPolicy::start_calibration); a file without them has no calibration done
-            if (line != "state 0" && line != "state 1") { why = "a malformed state"; return false; }
-            out.state_effect = line == "state 1";
+        if (tag == "fresh") {
+            if (out.fresh || fields != "1") { why = "a malformed fresh mark"; return false; }
+            out.fresh = true;
             continue;
         }
-        if (line == "fresh 1") { out.fresh = true; continue; }
-        if (line.rfind("reqs ", 0) == 0) {
-            int rq = -1;
-            if (std::sscanf(line.c_str(), "reqs %d", &rq) != 1 || rq < 0 || rq > 1000000) { why = "a malformed request count"; return false; }
-            out.reqs = rq;
+        if (tag == "reqs") {
+            if (seen_reqs || !number(fields, out.reqs) || out.reqs < 0 || out.reqs > 1000000) {
+                why = "a malformed request count";
+                return false;
+            }
+            seen_reqs = true;
             continue;
         }
-        if (line.rfind("real ", 0) == 0) {
-            int rb = -1;
-            unsigned m = 0;
-            if (std::sscanf(line.c_str(), "real %d %u", &rb, &m) != 2 || rb < 0 || rb >= CostLearner::kCtxBuckets) { why = "a malformed real mark"; return false; }
-            out.real[(size_t) rb] = m;
+        unsigned b = 0;
+        if (!number(word(), b) || b >= CostLearner::kCtxBuckets) { why = "a malformed bucket"; return false; }
+        if (tag == "real") {
+            if (seen_real[b] || !number(fields, out.real[b]) || (out.real[b] >> CostLearner::kMaxT)) {
+                why = "a malformed real mark";
+                return false;
+            }
+            seen_real[b] = true;
             continue;
         }
-        if (line.rfind("cal ", 0) == 0) {
-            int cb = -1, ct = -1, cn = -1, used = 0;
-            double cs = -1.0;
-            if (std::sscanf(line.c_str(), "cal %d %d %d %lf%n", &cb, &ct, &cn, &cs, &used) != 4 || cb < 0 || cb >= CostLearner::kCtxBuckets || ct < 1 || ct > CostLearner::kMaxT
-                || cn < 0 || cn > 100000 || !(cs >= 0.0) || !(cs < 1e9)) {
+        if (tag == "rc" || tag == "cal") {
+            unsigned t = 0;
+            if (!number(word(), t) || !t || t > CostLearner::kMaxT) { why = "a malformed window size"; return false; }
+            if (tag == "rc") {
+                double& cost = out.real_cost[b][t];
+                if (cost != 0.0 || !number(fields, cost) || cost <= 0.0 || cost >= 1e5) {
+                    why = "a malformed real cost";
+                    return false;
+                }
+                continue;
+            }
+            auto& ca = out.cal[b][t];
+            if (ca.n || !number(word(), ca.n) || ca.n <= 0 || ca.n > 100000 ||
+                !number(word(), ca.sum) || ca.sum <= 0.0 || ca.sum >= 1e9) {
                 why = "a malformed calibration line";
                 return false;
             }
-            CalAcc ca;
-            ca.n = cn;
-            ca.sum = cs;
-            {   // the rounds themselves (a line from before them: none, the mean decides as it did)
-                const char* p = line.c_str() + used;
-                int k = 0;
-                bool ok = true;
-                while (k < CalAcc::kVals) {
-                    char* e = nullptr;
-                    const double v = std::strtod(p, &e);
-                    if (e == p) break;
-                    if (!(v > 0.0) || !(v < 1e6)) { ok = false; break; }
-                    ca.vals[(size_t) k++] = v;
-                    p = e;
+            // Legacy lines carry only count + sum. If ANY samples are
+            // present, require all of them; never silently replace a
+            // damaged median with the mean.
+            while (!fields.empty()) {
+                double v = 0.0;
+                if (ca.nv >= CalAcc::kVals || !number(word(), v) || v <= 0.0 || v >= 1e6) {
+                    why = "a malformed calibration value";
+                    return false;
                 }
-                ca.nv = ok && k == cn && cn <= CalAcc::kVals ? k : 0;
+                ca.vals[(size_t) ca.nv++] = v;
             }
-            out.cal[(size_t) cb][(size_t) ct] = ca;
+            if (ca.nv != 0 && ca.nv != ca.n) { why = "a partial calibration sample"; return false; }
             continue;
         }
-        if (line.rfind("rc ", 0) == 0) {
-            int rb = -1, rt = -1;
-            double rv = -1.0;
-            if (std::sscanf(line.c_str(), "rc %d %d %lf", &rb, &rt, &rv) != 3 || rb < 0 || rb >= CostLearner::kCtxBuckets || rt < 1 || rt > CostLearner::kMaxT || !(rv > 0.0) || !(rv < 1e5)) {
-                why = "a malformed real cost";
-                return false;
-            }
-            out.real_cost[(size_t) rb][(size_t) rt] = rv;
-            continue;
-        }
-        int b = -1, used = 0;
-        if (std::sscanf(line.c_str(), "bucket %d %n", &b, &used) < 1 || used == 0 || b < 0 || b >= CostLearner::kCtxBuckets) {
-            why = "a malformed line";
-            return false;
-        }
-        std::vector<double> v;
+        if (tag != "bucket" || !out.tables[b].empty()) { why = "a malformed line"; return false; }
+        auto& v = out.tables[b];
         v.reserve(CostLearner::kMaxT);
-        const char* q = line.c_str() + used;
-        while (*q != '\0') {
-            char* e = nullptr;
-            const double x = std::strtod(q, &e);
-            if (e == q || !(x > 0.0) || !(x < 1e5)) { why = "a malformed table"; return false; }
+        for (;;) {
+            const auto comma = fields.find(',');
+            double x = 0;
+            if (!number(fields.substr(0, comma), x) || x <= 0.0 || x >= 1e5) { why = "a malformed table"; return false; }
             if (v.size() >= CostLearner::kMaxT) { why = "a table of the wrong length"; return false; }
             v.push_back(x);
-            q = e;
-            if (*q == ',' && q[1] != '\0') ++q;
-            else if (*q != '\0') { why = "a malformed table"; return false; }
+            if (comma == fields.npos) break;
+            fields.remove_prefix(comma + 1);
         }
-        if (v.empty()) { why = "a table of the wrong length"; return false; }
-        out.tables[(size_t) b] = std::move(v);
         any = true;
     }
-    if (!ended || (!any && !out.fresh) || (any && out.fresh)) { why = "the file is cut short"; return false; }
+    if (!ended || any == out.fresh || f.peek() != std::char_traits<char>::eof() || f.bad()) {
+        why = "incomplete or trailing table data";
+        return false;
+    }
     out.key = key;
     result = std::move(out);
     return true;
@@ -481,6 +493,36 @@ bool write_cost_file(const std::string& path, const CostFile& c, std::string& wh
         any = any || !table.empty();
     }
     if (any == c.fresh) { why = "inconsistent draft cost table state"; return false; }
+    // The reader validates the rounded decimals, not the source doubles.
+    // Reject an invalid replacement *before* opening the temporary file.
+    auto fits = [](double value, int digits, double limit) {
+        if (!is_valid_ms(value) || value >= limit) return false;
+        char buf[32];
+        const auto r = std::to_chars(buf, buf + sizeof(buf), value, std::chars_format::fixed, digits);
+        if (r.ec != std::errc{}) return false;
+        double written = 0.0;
+        return std::from_chars(buf, r.ptr, written).ec == std::errc{} && written > 0.0 && written < limit;
+    };
+    if (c.reqs < 0 || c.reqs > 1000000) { why = "a malformed request count"; return false; }
+    for (size_t k = 0; k < c.tables.size(); ++k) {
+        if (c.real[k] >> CostLearner::kMaxT) { why = "a malformed real mark"; return false; }
+        for (double cost : c.tables[k])
+            if (!fits(cost, 3, 1e5)) { why = "a malformed table"; return false; }
+        for (int t = 1; t <= CostLearner::kMaxT; ++t) {
+            if (c.real[k] >> (t - 1) & 1u) {
+                if (!fits(c.real_cost[k][t], 4, 1e5)) { why = "a malformed real cost"; return false; }
+                continue;
+            }
+            const auto& a = c.cal[k][t];
+            if (a.n < 0 || a.n > 100000 || (a.n && !fits(a.sum, 4, 1e9)) ||
+                (a.nv && (a.nv != a.n || a.nv > CalAcc::kVals))) {
+                why = "a malformed calibration line";
+                return false;
+            }
+            for (int i = 0; i < a.nv; ++i)
+                if (!fits(a.vals[i], 4, 1e6)) { why = "a malformed calibration value"; return false; }
+        }
+    }
     namespace fs = std::filesystem;
     std::error_code ec;
     const fs::path p = utf8_path(path);
@@ -491,49 +533,34 @@ bool write_cost_file(const std::string& path, const CostFile& c, std::string& wh
     {
         std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
         if (!f) { why = "could not write the file"; return false; }
-        f << kCostFileHead << "\nkey " << one_line(c.key) << "\n";
-        char b[32];
+        f.imbue(std::locale::classic());
+        f << kCostFileHead << "\nkey " << one_line(c.key) << "\n" << std::fixed << std::setprecision(3);
         for (int k = 0; k < CostLearner::kCtxBuckets; ++k) {
-            if (c.tables[(size_t) k].empty()) continue;
+            if (c.tables[k].empty()) continue;
             f << "bucket " << k << " ";
-            for (size_t i = 0; i < c.tables[(size_t) k].size(); ++i) {
-                const double tv = is_valid_ms(c.tables[(size_t) k][i]) ? c.tables[(size_t) k][i] : kShape[std::min<size_t>(i + 1, (size_t) CostLearner::kMaxT)];
-                std::snprintf(b, sizeof b, "%s%.3f", i ? "," : "", tv);
-                f << b;
-            }
+            for (size_t i = 0; i < c.tables[k].size(); ++i) f << (i ? "," : "") << c.tables[k][i];
             f << "\n";
         }
         if (c.state_effect) f << "state 1\n";
         if (c.reqs > 0) f << "reqs " << c.reqs << "\n";
         if (c.fresh) f << "fresh 1\n";
+        f << std::setprecision(4);
         for (int k = 0; k < CostLearner::kCtxBuckets; ++k) {
-            if (c.real[(size_t) k] != 0u) f << "real " << k << " " << c.real[(size_t) k] << "\n";
+            if (c.real[k] != 0u) f << "real " << k << " " << c.real[k] << "\n";
             for (int t = 1; t <= CostLearner::kMaxT; ++t)
-                if ((c.real[(size_t) k] >> (t - 1) & 1u) && is_valid_ms(c.real_cost[(size_t) k][(size_t) t])) {
-                    std::snprintf(b, sizeof b, "%.4f", c.real_cost[(size_t) k][(size_t) t]);
-                    f << "rc " << k << " " << t << " " << b << "\n";
-                }
+                if (c.real[k] >> (t - 1) & 1u)
+                    f << "rc " << k << " " << t << " " << c.real_cost[k][t] << "\n";
             for (int t = 1; t <= CostLearner::kMaxT; ++t) {
-                const CalAcc& a = c.cal[(size_t) k][(size_t) t];
-                if (a.n <= 0 || !std::isfinite(a.sum) || a.sum < 0.0 || (c.real[(size_t) k] >> (t - 1) & 1u)) continue;
-                std::snprintf(b, sizeof b, "%.4f", a.sum);
-                f << "cal " << k << " " << t << " " << a.n << " " << b;
-                if (a.nv == a.n && a.nv <= CalAcc::kVals)
-                    for (int i = 0; i < a.nv; ++i) {
-                        std::snprintf(b, sizeof b, "%.4f", (double) a.vals[(size_t) i]);
-                        f << " " << b;
-                    }
+                const auto& a = c.cal[k][t];
+                if (!a.n || (c.real[k] >> (t - 1) & 1u)) continue;
+                f << "cal " << k << " " << t << " " << a.n << " " << a.sum;
+                for (int i = 0; i < a.nv; ++i) f << " " << a.vals[i];
                 f << "\n";
             }
         }
-        if (std::isfinite(c.cpu_share) && c.cpu_share >= 0.0) {
-            std::snprintf(b, sizeof b, "share %.3f\n", std::min(c.cpu_share, 1.0));
-            f << b;
-        }
-        if (std::isfinite(c.pcie_frac) && c.pcie_frac >= 0.0) {
-            std::snprintf(b, sizeof b, "pcie %.3f\n", std::min(c.pcie_frac, 1.0));
-            f << b;
-        }
+        f << std::setprecision(3);
+        if (std::isfinite(c.cpu_share) && c.cpu_share >= 0.0) f << "share " << std::min(c.cpu_share, 1.0) << "\n";
+        if (std::isfinite(c.pcie_frac) && c.pcie_frac >= 0.0) f << "pcie " << std::min(c.pcie_frac, 1.0) << "\n";
         f << "end\n";
         f.close();   // include delayed errors from the final flush/close before rename
         if (!f) { why = "could not write the file"; fs::remove(tmp, ec); return false; }
@@ -574,9 +601,9 @@ void DraftPolicy::set_fixed_costs(const double* ms, int n, int bucket) {
     fixed_ = true;
     held_table_ = false;
     held_.clear();
-    if (ms == nullptr || n <= 0) return;
     bucket = std::clamp(bucket, 0, kCtxBuckets - 1);
-    fixed_n_[(size_t) bucket] = std::min(n, kMaxT);
+    n = ms ? std::clamp(n, 0, kMaxT) : 0;
+    fixed_n_[(size_t) bucket] = n;
     for (int t = 1; t <= kMaxT; ++t) {   // the table replaces what was measured; sizes past its end scale from it (cost_ms)
         const bool in = t <= n && is_valid_ms(ms[t - 1]);
         cost_[bucket][t] = in ? ms[t - 1] : 0.0;
@@ -637,7 +664,7 @@ double DraftPolicy::clamp_sample(int t, double ms) const {
 }
 
 void DraftPolicy::seed_costs(const double* ms, int n, double weight, int bucket) {
-    if (ms == nullptr || n <= 0 || !is_valid_ms(weight)) return;
+    if (fixed_ || ms == nullptr || n <= 0 || !is_valid_ms(weight)) return;
     bucket = std::clamp(bucket, 0, kCtxBuckets - 1);
     for (int t = 1; t <= std::min(n, kMaxT); ++t)
         if (is_valid_ms(ms[t - 1]) && cost_n_[bucket][t] == 0) {
@@ -815,7 +842,7 @@ int DraftPolicy::explore_next(int reach, int skip) const {
 }
 
 int DraftPolicy::explore_size(int lookup_k, int pad_cap) const {
-    return explore_next(std::max(lookup_k, pad_cap) + 1, 0);
+    return explore_next(std::min(max_t_ - 1, std::max(lookup_k, pad_cap)) + 1, 0);
 }
 
 int DraftPolicy::explore_lookup(int cap) const {
@@ -1168,7 +1195,7 @@ void DraftPolicy::observe_probs(const float* p, int n, int accepted) {
 }
 
 bool DraftPolicy::keep_draft(ChainState& st, int idx, float p, int cap) const {
-    if (idx < 0) return false;
+    if (idx < 0 || idx >= kMaxT - 1) return false;
     cap = std::clamp(cap, 1, max_t_);
     if (idx == 0) {
         st = ChainState{};
@@ -1240,11 +1267,13 @@ int DraftPolicy::chain(int t_mtp, double p_mtp, int k_avail, int match) const {
 
 void DraftPolicy::observe_chain(int t_mtp, int k, int accepted, int match, double round_ms) {
     t_mtp = std::clamp(t_mtp, 1, kMaxT);
-    k = std::max(0, k);
-    const int t = std::clamp(t_mtp + k, 1, kMaxT);
+    k = std::clamp(k, 0, kMaxT - t_mtp);
+    const int t = t_mtp + k;
     accepted = std::clamp(accepted, 0, t - 1);
     const bool valid_ms = is_valid_ms(round_ms);
     if (learning_ && valid_ms) learner_.add(bk_, t, round_ms, busy_age_);
+    // A chain is a real, timed verifier window, unlike a forced filler.
+    if (calib_on_ && valid_ms) calib_add(bk_, t, round_ms, busy_age_);
     if (valid_ms && !fixed_) {
         round_ms = clamp_sample(t, round_ms);
         const double alpha = robust_ ? std::max(kCostAlpha, 1.0 / (cost_n_[bk_][t] + 1.0)) : kCostAlpha;   // a running mean for the first samples

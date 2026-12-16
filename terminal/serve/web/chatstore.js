@@ -7,57 +7,75 @@
 // onProblem(kind) tells the page once: "memory" (no store), "quota" (full), "failed" (a write the browser refused).
 "use strict";
 (function (root) {
-  function createChatStore({indexedDB: idb = root.indexedDB, onProblem = () => {}} = {}) {
-    let db = null, told = false;
+  function createChatStore({indexedDB: idb, onProblem = () => {}} = {}) {
+    let db = null, opening = null, told = false;
     const problem = (kind) => { if (!told) { told = true; onProblem(kind); } };
-
+    function disconnect(connection) {
+      if (connection !== db) return;
+      db = null;
+      connection.close?.();
+      problem("memory");
+    }
     function open() {
       return new Promise((resolve) => {
-        let r;
-        try { r = idb.open("strata", 1); } catch (e) { resolve(null); return; }       // private mode: memory only
+        let r, blocked = false;
+        // Some browsers throw on reading the indexedDB property, before open().
+        try { r = (idb === undefined ? root.indexedDB : idb).open("strata", 1); }
+        catch (_) { resolve(null); return; }
         r.onupgradeneeded = () => {
           const d = r.result;
           if (!d.objectStoreNames.contains("chats")) d.createObjectStore("chats", {keyPath: "id"});
         };
-        // a database already at version 1 does not run onupgradeneeded, so the store may not be there
-        r.onsuccess = () => resolve(r.result.objectStoreNames.contains("chats") ? r.result : null);
+        r.onsuccess = () => {
+          const connection = r.result;
+          // A blocked open can succeed later. Release the orphan so it cannot block other tabs.
+          if (blocked || !connection.objectStoreNames.contains("chats")) {
+            connection.close?.();
+            resolve(null);
+            return;
+          }
+          connection.onversionchange = connection.onclose = () => disconnect(connection);
+          resolve(connection);
+        };
         r.onerror = () => resolve(null);
-        r.onblocked = () => resolve(null);          // another tab holds an older version of the database
+        r.onblocked = () => { blocked = true; resolve(null); };
       });
     }
-    // true when the store is there; false: memory only (and the page has been told)
     async function start() {
-      db = await open();
-      if (!db) problem("memory");
-      return !!db;
+      if (db) return true;
+      if (!opening) opening = open().then(connection => {
+        opening = null;
+        db = connection;
+        if (!db) problem("memory");
+        return !!db;
+      });
+      return opening;
     }
     function all() {
       return new Promise((resolve) => {
-        if (!db) { resolve([]); return; }
-        // the result is on the request, not on the store: reading it at oncomplete gives nothing
-        const req = db.transaction("chats", "readonly").objectStore("chats").getAll();
-        req.onsuccess = () => resolve(req.result || []);
-        req.onerror = () => resolve([]);
-        req.transaction.onabort = () => resolve([]);        // an aborted read fires abort, not error: do not hang
+        const connection = db;
+        if (!connection) { resolve([]); return; }
+        // Never mistake a failed read for an empty database and migrate into it.
+        const failed = () => { disconnect(connection); resolve([]); };
+        try {
+          const req = connection.transaction("chats", "readonly").objectStore("chats").getAll();
+          req.onsuccess = () => resolve(req.result || []);
+          req.onerror = req.transaction.onabort = failed;
+        } catch (_) { failed(); }
       });
     }
-    // a request that fails because the storage is full aborts the transaction, so it fires abort rather than error
-    function watch(t) {
-      const warn = () => problem(t.error && t.error.name === "QuotaExceededError" ? "quota" : "failed");
-      t.onerror = warn; t.onabort = warn;
-    }
-    function put(chat) {                                  // one record per chat: not the whole list for one message
+    function write(method, value) {
       if (!db) return;
-      const t = db.transaction("chats", "readwrite");
-      t.objectStore("chats").put(chat);
-      watch(t);
+      const warn = error => problem(error?.name === "QuotaExceededError" ? "quota" : "failed");
+      try {
+        const t = db.transaction("chats", "readwrite");
+        // The request error bubbles before transaction.error is populated.
+        t.onerror = t.onabort = event => warn(event?.target?.error || t.error);
+        t.objectStore("chats")[method](value);
+      } catch (error) { warn(error); }
     }
-    function remove(id) {
-      if (!db) return;
-      const t = db.transaction("chats", "readwrite");
-      t.objectStore("chats").delete(id);
-      watch(t);
-    }
+    function put(chat) { write("put", chat); }
+    function remove(id) { write("delete", id); }
     return {start, all, put, remove, get usable() { return !!db; }};
   }
   const api = {createChatStore};

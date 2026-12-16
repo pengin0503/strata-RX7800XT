@@ -1,8 +1,11 @@
 "use strict";
 const $ = id => document.getElementById(id);
 let selected = null, detail = null, pane = "input", records = [], state = null, operating = false, stamp = "", actionError = "";
-let apiKey = sessionStorage.getItem("strata.monitor.key") || "";
-document.documentElement.dataset.theme = localStorage.getItem("strata.theme") || "dark";
+let apiKey = "", refreshEpoch = 0, detailEpoch = 0, suspended = false;
+try { apiKey = sessionStorage.getItem("strata.monitor.key") || ""; } catch (_) {}
+let theme = "dark";
+try { theme = localStorage.getItem("strata.theme") || theme; } catch (_) {}
+document.documentElement.dataset.theme = theme;
 const seconds = n => typeof n === "number" ? `${n.toFixed(2)} s` : "—";
 const speed = n => typeof n === "number" ? n.toFixed(1) : "—";
 const active = r => !["completed", "error", "disconnected"].includes(r.state);
@@ -15,16 +18,17 @@ function averageDecodeSpeed(rows) {
     const t = r.timings;
     if (!t) continue;
     const n = t.predicted_n, d = t.predicted_ms;
-    if (typeof n === "number" && typeof d === "number" && n >= 2 && d > 0) { tokens += n; ms += d; }
+    if (Number.isFinite(n) && Number.isFinite(d) && n >= 2 && d > 0) { tokens += n; ms += d; }
   }
   return ms > 0 ? tokens / (ms / 1000) : null;
 }
 function text(id, value) { const el = $(id); if (el.textContent !== String(value)) el.textContent = value; }
 async function api(path, body) {
+  const requestKey = apiKey;
   const response = await fetch(path, {cache:"no-store", headers:{...(apiKey ? {Authorization:`Bearer ${apiKey}`} : {}), ...(body !== undefined ? {"Content-Type":"application/json"} : {})}, ...(body !== undefined ? {method:"POST", body:JSON.stringify(body)} : {})});
   const value = await response.json();
   if (!response.ok) {
-    if (response.status === 401) $("auth").hidden = false;
+    if (response.status === 401 && requestKey === apiKey) $("auth").hidden = false;
     throw new Error(value.error?.message || `HTTP ${response.status}`);
   }
   return value;
@@ -54,7 +58,14 @@ function list() {
     const meta = document.createElement("div"); meta.className = "small";
     meta.textContent = `${r.id} · ${seconds(r.wallclock_s)} · ${r.stream ? "stream" : "JSON response"}${r.http_status ? ` · HTTP ${r.http_status}` : ""}`;
     button.append(row, endpoint, meta);
-    button.onclick = async () => { selected = r.id; detail = null; list(); await showDetail(); };
+    button.onclick = async () => {
+      if (selected !== r.id) {
+        selected = r.id; detail = null;
+        $("selection").hidden = true; $("no-selection").hidden = false;
+        list();
+      }
+      await showDetail();
+    };
     $("requests").append(button);
     if (focusId === r.id) button.focus({preventScroll:true});
   }
@@ -69,9 +80,16 @@ function content() {
 }
 async function showDetail() {
   if (!selected) return;
-  const id = selected;
-  const value = await api(`/api/requests?id=${encodeURIComponent(id)}`);
-  if (selected !== id) return;
+  // The server sets finished_at under its status lock when the capture becomes immutable.
+  if (detail?.id === selected && detail.finished_at != null) return true;
+  const id = selected, epoch = ++detailEpoch;
+  let value;
+  try { value = await api(`/api/requests?id=${encodeURIComponent(id)}`); }
+  catch (error) {
+    if (selected === id && epoch === detailEpoch) notice(error.message);
+    return false;
+  }
+  if (selected !== id || epoch !== detailEpoch) return false;
   detail = value; $("selection").hidden = false; $("no-selection").hidden = true;
   text("detail-title", `${value.id} · ${value.path}`);
   text("detail-status", value.state); $("detail-status").className = `tag ${value.state}`;
@@ -82,10 +100,13 @@ async function showDetail() {
   text("detail-tokens", value.usage?.completion_tokens ?? value.usage?.output_tokens ?? "—");
   text("detail-speed", speed(value.timings?.predicted_per_second)); text("detail-format", value.response_format || "text");
   $("detail-error").hidden = !value.error; text("detail-error", value.error?.message || ""); content();
+  return true;
 }
 async function refresh() {
+  const epoch = ++refreshEpoch;
   try {
     const [status, history] = await Promise.all([api("/v1/status"), api("/api/requests")]);
+    if (epoch !== refreshEpoch) return;
     state = status; records = history.requests;
     status.loaded = history.loaded; status.auto_load = history.auto_load;
     if (selected && !records.some(r => r.id === selected)) {
@@ -100,12 +121,21 @@ async function refresh() {
     const last = records.find(r => !active(r));
     text("wall", last ? seconds(last.wallclock_s) : "—"); text("speed", speed(averageDecodeSpeed(records.filter(r => !active(r)))));
     $("load").disabled = operating || Boolean(inflight) || status.loaded; $("unload").disabled = operating || Boolean(inflight) || !status.loaded;
-    list(); if (selected) await showDetail();
+    list();
+    const detailOK = !selected || await showDetail();
+    if (epoch !== refreshEpoch) return;
     text("updated", `Live · updated ${new Date().toLocaleTimeString()}`);
-    if (!operating) notice(actionError);
-  } catch (error) { notice(error.message); text("updated", "Disconnected · retrying"); $("load").disabled = $("unload").disabled = true; }
+    if (!operating && detailOK) notice(actionError);
+  } catch (error) {
+    if (epoch !== refreshEpoch) return;
+    notice(error.message);
+    text("updated", "Disconnected · retrying");
+    $("load").disabled = $("unload").disabled = true;
+  }
 }
 async function control(load) {
+  if (operating) return;
+  ++refreshEpoch;
   actionError = "";
   operating = true; $("load").disabled = $("unload").disabled = true;
   text("loaded", load ? "Loading…" : "Unloading…");
@@ -115,26 +145,46 @@ async function control(load) {
 }
 $("load").onclick = () => control(true); $("unload").onclick = () => control(false);
 $("key").onclick = () => { $("auth").hidden = !$("auth").hidden; if (!$("auth").hidden) $("api-key").focus(); };
-$("auth").onsubmit = async event => { event.preventDefault(); apiKey = $("api-key").value.trim(); sessionStorage.setItem("strata.monitor.key", apiKey); $("auth").hidden = true; await refresh(); };
-$("theme").onclick = () => { const theme = document.documentElement.dataset.theme === "dark" ? "light" : "dark"; document.documentElement.dataset.theme = theme; localStorage.setItem("strata.theme", theme); };
+$("auth").onsubmit = async event => {
+  event.preventDefault();
+  apiKey = $("api-key").value.trim();
+  try { sessionStorage.setItem("strata.monitor.key", apiKey); } catch (_) {}
+  ++detailEpoch;
+  detail = null;
+  $("selection").hidden = true;
+  $("no-selection").hidden = false;
+  $("auth").hidden = true;
+  await refresh();
+};
+$("theme").onclick = () => {
+  theme = document.documentElement.dataset.theme === "dark" ? "light" : "dark";
+  document.documentElement.dataset.theme = theme;
+  try { localStorage.setItem("strata.theme", theme); } catch (_) {}
+};
 $("search").oninput = list; $("filter").onchange = list;
 document.querySelectorAll("[data-pane]").forEach(button => { button.onclick = () => { pane = button.dataset.pane; document.querySelectorAll("[data-pane]").forEach(b => b.setAttribute("aria-selected", String(b === button))); content(); }; });
 $("copy").onclick = async () => { try { await navigator.clipboard.writeText($("content").textContent); text("copy", "Copied"); setTimeout(() => text("copy", "Copy"), 1500); } catch (_) { notice("Clipboard unavailable; select the text to copy it."); } };
 let pollTimer = null, pollInFlight = false;
 async function poll() {
-  if (document.hidden || pollInFlight) { if (document.hidden) pollTimer = null; return; }
+  if (suspended || document.hidden || pollInFlight) { if (document.hidden) pollTimer = null; return; }
   clearTimeout(pollTimer); pollTimer = null;
   pollInFlight = true;
   try {
     await refresh();
   } finally {
     pollInFlight = false;
-    if (!document.hidden && !pollTimer) pollTimer = setTimeout(poll, 2000);
+    if (!suspended && !document.hidden && !pollTimer) pollTimer = setTimeout(poll, 2000);
   }
 }
 document.addEventListener("visibilitychange", () => {
   if (document.hidden) { clearTimeout(pollTimer); pollTimer = null; }
   else if (!pollTimer && !pollInFlight) poll();
 });
-window.addEventListener("pagehide", () => { clearTimeout(pollTimer); pollTimer = null; });
+window.addEventListener("pagehide", () => {
+  suspended = true; ++refreshEpoch; ++detailEpoch;
+  clearTimeout(pollTimer); pollTimer = null;
+});
+window.addEventListener("pageshow", () => {
+  if (suspended) { suspended = false; poll(); }
+});
 poll();

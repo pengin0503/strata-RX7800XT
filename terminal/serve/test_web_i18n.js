@@ -85,6 +85,19 @@ const plural = {one: "{n} message hidden", other: "{n} messages hidden"};
   assert.equal(await i18n.setLanguage("ko"), "en", "the file does not exist in this test");
   assert.equal(tr("chat.hidden", plural, {n: 3}), "3 messages hidden");
 
+  // A slower previous selection must not reset a newer language or its plural rules.
+  const normal = globalThis.fetch;
+  let finish;
+  globalThis.fetch = () => new Promise(resolve => { finish = resolve; });
+  const earlier = i18n.setLanguage("de");
+  globalThis.fetch = normal;
+  await i18n.setLanguage("ja");
+  finish(await normal("web/locales/de.json"));
+  await earlier;
+  assert.equal(i18n.lang, "ja");
+  assert.equal(document.documentElement.lang, "ja");
+  assert.equal(tr("chat.hidden", plural, {n: 2}), "2 件のメッセージを非表示");
+
   // the list: English first, every entry [code, own name]
   assert.equal(i18n.LANGUAGES[0][0], "en");
   for (const [code, name] of i18n.LANGUAGES) assert.ok(/^[a-z]{2,3}(-[A-Z]{2})?$/.test(code) && name, code);

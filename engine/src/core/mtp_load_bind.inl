@@ -152,7 +152,15 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
     strata::metal_engine::mtp_bind_state(st_);
     return true;
 #endif
-    cudaGetDevice(&device_);   // a layer split's last stage on another GPU: the drafter lives there
+    if (shared == this || cs_ || dense_ || experts_) {
+        err = "mtp: load requires a fresh drafter and a distinct weight owner";
+        return false;
+    }
+    if (cudaGetDevice(&device_) != cudaSuccess) {
+        (void) cudaGetLastError();
+        err = "mtp: cannot select the drafter device";
+        return false;
+    }
     g_ = &g;
     ss_ = &ss;
     if (ple_ss_ == nullptr) ple_ss_ = &ss;
@@ -170,6 +178,13 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
             err = "mtp: incompatible shared weights";
             return false;
         }
+        // --batch-mtp creates fresh slots, so borrow the owner's selected
+        // projection image and normalization policy as well as the Q8 originals.
+        q4_ = shared->q4_;
+        q4_head_ = shared->q4_head_;
+        hnorm_stream_ = shared->hnorm_stream_;
+        dense4_ = shared->dense4_;
+        q4_off_ = shared->q4_off_;
         dense_ = shared->dense_;
         experts_ = shared->experts_;
         native_experts_ = shared->native_experts_;
@@ -272,17 +287,8 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
     if (shared == nullptr) {
         std::ifstream idx(rt_dir + "/dense.txt");
         if (!idx) { err = "mtp: cannot open " + rt_dir + "/dense.txt (run tools/mtp_rt.py)"; return false; }
-        std::string line;
         std::vector<Tensor> tensors;
-        tensors.reserve(64);
-        while (std::getline(idx, line)) {
-            if (line.empty()) continue;
-            std::istringstream is(line);
-            Tensor t;
-            is >> t.name >> t.kind >> t.rows >> t.cols >> t.off >> t.bytes;
-            if (!is) { err = "mtp: malformed dense.txt line: " + line; return false; }
-            tensors.push_back(std::move(t));
-        }
+        if (!mtp_dense_io::read_dense_index(idx, tensors, err)) return false;
         // Size/validate and read the same opened file, even if its directory entry is replaced.
         FileCloser dense_file{std::fopen((rt_dir + "/dense.bin").c_str(), "rb")};
         uint64_t dense_bytes = 0;
@@ -291,7 +297,6 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
             return false;
         }
         const MtpDenseGeometry shape{g.n_embd, g.n_head, g.n_head_kv, g.head_dim, g.hc, g.hc_lr, g.n_ff, g.n_expert};
-        if (idx.bad() || !idx.eof()) { err = "mtp: reading dense.txt failed"; return false; }
         if (!mtp_dense_io::validate(tensors, dense_bytes, err) ||
             !resolve_mtp_dense(tensors, shape, dense_plan_, err)) return false;
         const uint64_t file_bytes = dense_bytes;
@@ -365,24 +370,9 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
         expert_layout_ = strata::kernels::NativeExpertLayout{};
         expert_blob_bytes_ = strata::kernels::cpu::BLOB;
         if (std::ifstream em(rt_dir + "/experts.txt"); em) {
-            std::string fmt;
-            int gu_type = -1, d_type = -1;
-            int64_t f_ne = 0, f_embd = 0, f_ff = 0;
-            uint64_t f_blob = 0;
-            std::string line;
-            while (std::getline(em, line)) {
-                if (line.empty() || line[0] == '#') continue;
-                std::istringstream is(line);
-                std::string k;
-                is >> k;
-                if (k == "format") is >> fmt;
-                else if (k == "gu_type") is >> gu_type;
-                else if (k == "d_type") is >> d_type;
-                else if (k == "n_expert") is >> f_ne;
-                else if (k == "n_embd") is >> f_embd;
-                else if (k == "n_ff") is >> f_ff;
-                else if (k == "blob_bytes") is >> f_blob;
-            }
+            mtp_dense_io::ExpertIndex index;
+            if (!mtp_dense_io::read_expert_index(em, index, err)) return false;
+            const auto& [fmt, gu_type, d_type, f_ne, f_embd, f_ff, f_blob] = index;
             if (fmt == "native") {
                 if ((f_ne > 0 && f_ne != g.n_expert) || (f_embd > 0 && f_embd != g.n_embd) || (f_ff > 0 && f_ff != g.n_ff)) {
                     err = "mtp: experts.txt geometry does not match the model";
@@ -401,9 +391,6 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
                 }
                 native_experts_ = true;
                 expert_blob_bytes_ = expert_layout_.bytes;
-            } else if (!fmt.empty() && fmt != "s2") {
-                err = "mtp: unknown experts.txt format: " + fmt;
-                return false;
             }
         }
         if (g.n_expert <= 0 || !expert_blob_bytes_ || uint64_t(g.n_expert) > SIZE_MAX / expert_blob_bytes_) {
@@ -601,7 +588,11 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
     Bump count;
     carve(count);
     if (cudaMalloc(&arena_, count.used) != cudaSuccess) { err = "mtp: buffers do not fit"; return false; }
-    cudaMemsetAsync(arena_, 0, count.used, cs_);
+    if (cudaMemsetAsync(arena_, 0, count.used, cs_) != cudaSuccess) {
+        (void) cudaGetLastError();
+        err = "mtp: cannot initialize drafter buffers";
+        return false;
+    }
     Bump real;
     real.base = (uint8_t*) arena_;
     carve(real);
@@ -804,7 +795,11 @@ bool MtpDrafter::setup_coupled(std::string& err, const MtpDrafter* shared) {
         err = "mtp: the draft distributions' buffer do not fit";
         return false;
     }
-    cudaMemsetAsync(cring_, 0xff, ring, cs_);   // -1: no token
+    if (cudaMemsetAsync(cring_, 0xff, ring, cs_) != cudaSuccess) {   // -1: no token
+        (void) cudaGetLastError();
+        err = "mtp: cannot initialize the coupled draft history";
+        return false;
+    }
     std::fill(h_chist_, h_chist_ + kCoupledHistCap, -1);
     vram_ += sizeof(strata::kernels::SamplerParams) + ring + scratch;
     // Only the immutable inverse may be borrowed. Ring, history, logits,
@@ -985,6 +980,11 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
 #endif
             const int64_t head_cap = packed ? strata::kernels::mtp_q4_packed::row_bytes
                                             : strata::core::mtp_draft_head_row_cap(row_bytes, g_->n_embd, q4_head_);
+            if (row_bytes <= 0 || head_cap <= 0 || n_dvocab_ > INT64_MAX / std::max(row_bytes, head_cap) ||
+                uint64_t(n_dvocab_) > (SIZE_MAX - vocab_bytes - 15u) / uint64_t(std::max(row_bytes, head_cap))) {
+                err = "mtp: invalid draft head row span";
+                return false;
+            }
             if (cudaMalloc((void**) &dvocab_, vocab_bytes) != cudaSuccess) {
                 (void) cudaGetLastError();
                 dvocab_ = nullptr;

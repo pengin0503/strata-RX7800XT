@@ -109,6 +109,7 @@
   "optinToggleLabel": "{0} umschalten",
   "abSectionTitle": "Gepaarer A/B-Benchmark & Gewinner",
   "abSectionSub": "Jedes optionale Flag gegen die Basis mit Bit-Exakt- und 0-SSD-Prüfung vergleichen.",
+  "abModelPath": "Absoluter MIX1-Modellpfad (.mix, kein Swift GGUF)",
   "abRunBtn": "Gepaartes A/B starten",
   "abDryRunBtn": "Trockenlauf-Prüfung",
   "abRunStarted": "Gepaarer A/B-Benchmark wurde gestartet.",

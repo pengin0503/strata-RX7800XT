@@ -249,7 +249,12 @@ class Tokenizer:
         if token_types:
             for i, ty in enumerate(token_types):
                 if ty in (3, 4):
-                    self.special_tokens[tokens[i]] = i
+                    if i >= len(tokens):
+                        raise ValueError("missing special token at id %d" % i)
+                    # Empty placeholders decode to no bytes but matching an
+                    # empty literal would inject IDs between all characters.
+                    if tokens[i]:
+                        self.special_tokens[tokens[i]] = i
         always = [t for t, i in self.special_tokens.items() if token_types and token_types[i] == 4]
         self.control_tokens = [t for t, i in self.special_tokens.items() if token_types and token_types[i] == 3]
         # Longest literal first, or `<|im_end|>` could match a shorter prefix of itself.  `regex.escape` so a
@@ -309,19 +314,29 @@ class Tokenizer:
         ids = dict(m["vocab"])
         types: dict[int, int] = {}
         for a in t.get("added_tokens", []):
-            ids[a["content"]] = a["id"]
-            types[a["id"]] = 3 if a.get("special") else 4
+            token, index = a["content"], a["id"]
+            if type(index) is not int:
+                raise ValueError("tokenizer.json added token ids must be integers")
+            if token in ids and ids[token] != index:
+                raise ValueError("tokenizer.json assigns conflicting ids to an added token")
+            ids[token] = index
+            types[index] = 3 if a.get("special") else 4
         if not ids:
             raise ValueError("tokenizer.json has an empty vocabulary")
+        if not all(type(i) is int for i in ids.values()):
+            raise ValueError("tokenizer.json token ids must be integers")
         if min(ids.values()) < 0:
             raise ValueError("tokenizer.json contains a negative token id")
         n = max(ids.values()) + 1
+        # Validate density before allocating the vocabulary table. Exactly n
+        # unique in-range ids imply no holes; no second holes list is needed.
+        if n != len(ids):
+            raise ValueError("tokenizer.json needs one distinct token per id with no holes")
         tokens: list[str | None] = [None] * n
         for tok, i in ids.items():
+            if tokens[i] is not None:
+                raise ValueError("duplicate tokenizer.json id %d" % i)
             tokens[i] = tok
-        holes = [i for i, x in enumerate(tokens) if x is None]
-        if holes:
-            raise ValueError("tokenizer.json leaves %d ids without a token (first %d)" % (len(holes), holes[0]))
         merges = [mg if isinstance(mg, str) else " ".join(mg) for mg in m["merges"]]
         sp = dict(special_ids or {})
         tok_cfg = p.parent / "tokenizer_config.json"
@@ -747,7 +762,7 @@ class PromptEncoder:
         return False, src, cut_k, best, src[4][cut_k], rest
 
     def encode(self, text: str, plain=(), store: bool = True) -> list[int]:
-        plain = tuple(sorted(plain))
+        plain = tuple(sorted(map(tuple, plain))) if plain else ()
         exact, src, cut_k, c, n, rest = self._source(text, plain, promote=store)
         if exact:
             self.last_reused = c
@@ -777,13 +792,17 @@ class PromptEncoder:
         # prompts one conversation: only the entry whose text is mostly reused is replaced
         old = src if src is not None and 2 * src[3][cut_k] > len(src[0]) else None
         with self.lock:
-            self.entries = [(text, plain, ids, ends, counts)] + [e for e in self.entries if e is not old][:self.keep - 1]
+            # Another request can finish the same cold encode while we are in
+            # BPE. Keep only one copy; duplicates would evict unrelated chats.
+            entry = (text, plain, ids, ends, counts)
+            self.entries = [entry] + [e for e in self.entries if e is not old and
+                                      not (e[0] == text and e[1] == plain)][:self.keep - 1]
         return list(ids)
 
     def count(self, text: str, plain=()) -> int:
         """Token count of `text` with the same prefix reuse as encode(..., store=False), without copying the
         prefix's ids or storing an entry."""
-        plain = tuple(sorted(plain))
+        plain = tuple(sorted(map(tuple, plain))) if plain else ()
         exact, _, _, c, n, rest = self._source(text, plain)
         if exact:
             self.last_reused = c
@@ -819,7 +838,7 @@ def _atomic_replace(src, dst, *, patience: float = 5.0) -> None:
 
 
 def _atomic_write_text(path: pathlib.Path, text: str, newline: str | None = None) -> None:
-    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
     try:
         tmp.write_text(text, encoding="utf-8", newline=newline)
         _atomic_replace(tmp, path)

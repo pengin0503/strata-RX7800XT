@@ -160,6 +160,15 @@ int main(int argc, char** argv) {
     TempDir d;
     const std::string p = "qwen4exp.";
     {
+        const auto ratios_text = fixture::strs(p + "attention.compress_ratios",
+                                               std::vector<std::string>(compiled.n_layers, "4"));
+        check(has(run(d.path, with(full_keys(), ratios_text.key, &ratios_text)).read_err, "compress_ratios"),
+              "non-integer compression ratios are not the converter's all-zero placeholder");
+        const auto ids = fixture::u32s("tokenizer.ggml.tokens", {1, 2});
+        check(has(run(d.path, with(full_keys(), ids.key, &ids)).read_err, "tokens"),
+              "a numeric array is not a token vocabulary");
+    }
+    {
         const Result r = run(d.path, full_keys());
         ModelGeometry want = strata::core::kCompiledGeometry;
         want.n_vocab = 1000;

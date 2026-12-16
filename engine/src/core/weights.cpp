@@ -7,7 +7,8 @@
 #include "strata/kernels/hc_fp16.hpp"
 #include "strata/platform/memory.hpp"
 
-#include <cinttypes>
+#include <charconv>
+#include <string_view>
 #include <cuda_runtime.h>
 
 #include <chrono>
@@ -42,12 +43,12 @@ uint64_t prefault_window_bytes() {
     uint64_t cap = kDefaultPrefaultWindow;
     const char* env = std::getenv("STRATA_WEIGHT_PREFAULT_MIB");
     if (env != nullptr && env[0] != '\0') {
-        char* endp = nullptr;
-        const unsigned long long mib = std::strtoull(env, &endp, 10);
-        if (endp != env) {
+        uint64_t mib = 0;
+        const auto end = env + std::strlen(env);
+        const auto parsed = std::from_chars(env, end, mib);
+        if (parsed.ec == std::errc{} && parsed.ptr == end && mib <= (UINT64_MAX >> 20)) {
             if (mib == 0) return 0;
-            const uint64_t max_mib = (std::numeric_limits<uint64_t>::max)() >> 20;
-            cap = (mib > max_mib ? max_mib : (uint64_t) mib) << 20;
+            cap = mib << 20;
         }
     }
     const uint64_t phys = strata::platform::total_physical_memory();
@@ -193,7 +194,7 @@ struct IndexRow {
     int file = 0;
     WeightKind kind = WeightKind::Verbatim;
     uint64_t src_off = 0, src_bytes = 0, dst_off = 0, dst_bytes = 0;
-    int64_t ne0 = 0, ne1 = 0;
+    int64_t ne0 = 0, ne1 = 0, ne2 = 0, elements = 0;
     int code_bits = 0, code_bias = 0, group_elems = 0, codebook = 0, has_offset = 0;
     uint64_t codes_bytes = 0, scales_bytes = 0, offset_bytes = 0;
     int scales_fp16 = 0;
@@ -220,7 +221,8 @@ WeightRef make_weight_ref(const IndexRow& r, void* data, bool resident) {
     wr.bytes = r.dst_bytes;
     wr.ne0 = r.ne0;
     wr.ne1 = r.ne1;
-    wr.elements = r.ne0 * (r.ne1 > 0 ? r.ne1 : 1);
+    wr.ne2 = r.ne2;
+    wr.elements = r.elements;
     wr.kind = r.kind;
     wr.source_bf16_raw16 = r.raw16 && r.kind == WeightKind::Bf16InF32;
     wr.code_bits = r.code_bits;
@@ -362,12 +364,56 @@ bool read_copy_run(PackCursor& file, uint64_t off, uint8_t* dst, size_t bytes,
     return file.read(off, dst, bytes, err, what);
 }
 
+// iq_pack writes v4 when any tensor has a third axis, inserting ne2
+// in *every* row. Keep skip discovery and loading on one column contract.
+struct IndexFields {
+    std::string_view rest;
+    std::string_view token() {
+        constexpr auto ws = " \t\r\n";
+        const auto start = rest.find_first_not_of(ws);
+        if (start == rest.npos) return {};
+        rest.remove_prefix(start);
+        const auto part = rest.substr(0, rest.find_first_of(ws));
+        rest.remove_prefix(part.size());
+        return part;
+    }
+    template<class T> bool number(T& value) {
+        const auto part = token();
+        if (part.empty()) return false;
+        const auto end = part.data() + part.size();
+        const auto parsed = std::from_chars(part.data(), end, value);
+        return parsed.ec == std::errc{} && parsed.ptr == end;
+    }
+};
+
+bool index_version(std::string_view line, int& version) {
+    constexpr std::string_view prefix = "# strata pack index v";
+    if (line.substr(0, prefix.size()) != prefix) return true;
+    IndexFields f{line.substr(prefix.size())};
+    return !version && f.number(version) && (version == 3 || version == 4);
+}
+
+bool index_row(std::string_view line, int version, IndexRow& r, int& kind) {
+    IndexFields f{line};
+    const auto name = f.token();
+    if (name.empty() || name.size() > 255) return false;
+    r.name.assign(name);
+    return f.number(r.file) && f.number(kind) && f.number(r.src_off) && f.number(r.src_bytes) &&
+           f.number(r.dst_off) && f.number(r.dst_bytes) && f.number(r.ne0) && f.number(r.ne1) &&
+           (version != 4 || f.number(r.ne2)) && f.number(r.code_bits) && f.number(r.code_bias) &&
+           f.number(r.group_elems) && f.number(r.codebook) && f.number(r.has_offset) &&
+           f.number(r.codes_bytes) && f.number(r.scales_bytes) && f.number(r.offset_bytes) &&
+           f.number(r.scales_fp16) && f.number(r.act_kind) && f.token().empty();
+}
+
 // The price walk needs only the first seven fields. Keep its permissive parser
 // separate from load's strict 19-field validation.
 bool pool_header(const char* line, int& align, uint64_t& pool, int* count = nullptr) {
-    unsigned long long p = 0;
+    uint64_t p = 0;
     int a = 0, tensors = 0;
-    if (std::sscanf(line, "# align %d pool %llu tensors %d", &a, &p, &tensors) != 3) return false;
+    IndexFields f{line};
+    if (f.token() != "#" || f.token() != "align" || !f.number(a) || f.token() != "pool" ||
+        !f.number(p) || f.token() != "tensors" || !f.number(tensors) || !f.token().empty()) return false;
     pool = p;
     align = a;
     if (count) *count = tensors;
@@ -411,6 +457,7 @@ bool WeightTable::pool_bytes(const std::string& pack_dir, uint64_t& out, std::st
             return false;
         }
     }
+    if (std::ferror(f.f)) { err = "cannot read " + path; return false; }
     if (pool == 0) { err = "no '# align ... pool ...' header in " + path; return false; }
     out = skip ? compact : pool;
     return true;
@@ -517,18 +564,20 @@ bool WeightTable::index_code_bits(const std::string& pack_dir, const std::string
     if (!f.f) { err = "cannot open " + path; return false; }
     char line[1024];
     code_bits = -1;
+    int version = 0;
     while (std::fgets(line, sizeof line, f.f)) {
-        if (line[0] == '#') continue;
-        char row[256] = {0};
-        unsigned long long dummy = 0;
-        long long ne = 0;
-        int i1 = 0, i2 = 0, bits = 0;
-        // the first ten fields of the row `load` parses: name file kind src_off src_bytes dst_off dst_bytes ne0 ne1 code_bits
-        if (std::sscanf(line, "%255s %d %d %llu %llu %llu %llu %lld %lld %d", row, &i1, &i2, &dummy, &dummy, &dummy,
-                        &dummy, &ne, &ne, &bits) != 10)
+        if (line[0] == '#') {
+            if (!index_version(line, version)) { err = "invalid pack index version"; return false; }
             continue;
-        if (name == row) { code_bits = bits; break; }
+        }
+        if (IndexFields{line}.token() != name) continue;
+        IndexRow r;
+        int kind = 0;
+        if (!index_row(line, version, r, kind)) { err = "cannot parse index row for " + name; return false; }
+        code_bits = r.code_bits;
+        break;
     }
+    if (std::ferror(f.f)) { err = "cannot read " + path; return false; }
     return true;
 }
 
@@ -623,43 +672,48 @@ bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t a
     if (!idx.f) { err = "cannot open " + path + " (run tools/pack_index.py)"; return false; }
 
     uint64_t pool = 0;
-    int align = 0;
+    int align = 0, declared = 0, version = 0;
     std::vector<IndexRow> rows;
     rows.reserve(512);
     char line[1024];
     while (std::fgets(line, sizeof line, idx.f)) {
+        if (!std::strchr(line, '\n') && !std::feof(idx.f)) {
+            err = "index.txt: incomplete or overlong line";
+            return false;
+        }
         if (line[0] == '#') {
-            unsigned long long p = 0;
-            int a = 0, t = 0;
-            if (std::sscanf(line, "# align %d pool %llu tensors %d", &a, &p, &t) == 3) { pool = p; align = a; }
+            const int previous = version;
+            if (!index_version(line, version) || (version != previous && !rows.empty())) {
+                err = "index.txt: invalid or misplaced version";
+                return false;
+            }
+            IndexFields header{line};
+            if (header.token() == "#" && header.token() == "align" &&
+                (pool || !pool_header(line, align, pool, &declared) || !pool || align <= 0 || declared <= 0)) {
+                err = "index.txt: invalid or repeated pool header";
+                return false;
+            }
             continue;
         }
         IndexRow r;
-        char name[256] = {0};
         int kind = 0;
-        // The format is written by tools/pack_index.py and is space-separated with no quoting; a name with a
-        // space in it would break the parse, which is why the parser REFUSES rather than taking what it got.
-        const int n = std::sscanf(line,
-                                  "%255s %d %d %" SCNu64 " %" SCNu64 " %" SCNu64 " %" SCNu64 " %" SCNd64 " %" SCNd64 " %d %d %d %d %d %" SCNu64 " %" SCNu64 " %" SCNu64 " %d %d",
-                                  name, &r.file, &kind, &r.src_off, &r.src_bytes, &r.dst_off, &r.dst_bytes,
-                                  &r.ne0, &r.ne1, &r.code_bits, &r.code_bias, &r.group_elems, &r.codebook,
-                                  &r.has_offset, &r.codes_bytes, &r.scales_bytes, &r.offset_bytes,
-                                  &r.scales_fp16, &r.act_kind);
-        if (n != 19) {
-            // A malformed index line is a WRONG BYTE OFFSET waiting to happen, and a wrong offset decodes to
-            // a plausible weight.  Refuse loudly instead of loading the rows that happened to parse.
-            err = "index.txt: could not parse a row (" + std::to_string(n) + " of 19 fields)";
+        if (!pool || !index_row(line, version, r, kind) || kind < 0 || kind > 5) {
+            err = "index.txt: missing header, malformed row or unknown weight kind";
             return false;
         }
-        if (r.ne0 < 0 || r.ne1 < 0) {
-            err = std::string("index.txt: negative shape dimension for ") + name;
+        if (r.ne0 < 0 || r.ne1 < 0 || r.ne2 < 0 || (r.ne2 && !r.ne1)) {
+            err = "index.txt: invalid shape dimension for " + r.name;
             return false;
         }
-        if (r.ne1 > 0 && r.ne0 > (std::numeric_limits<int64_t>::max)() / r.ne1) {
-            err = std::string("index.txt: shape element count overflow for ") + name;
-            return false;
+        r.elements = r.ne0;
+        for (int64_t axis : {r.ne1, r.ne2}) {
+            if (!axis) continue;
+            if (r.elements > INT64_MAX / axis) {
+                err = "index.txt: shape element count overflow for " + r.name;
+                return false;
+            }
+            r.elements *= axis;
         }
-        r.name = name;
         // plan v0.3 P6: a standalone native pack (tools/iq_pack.py) stores 16-bit floats as they are in the GGUF:
         // index kinds 4 (BF16) and 5 (F16) are copied and take the engine forms of kinds 1 and 3
         if (kind == 4 || kind == 5) {
@@ -673,6 +727,8 @@ bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t a
     idx.close();
 
     if (pool == 0 || rows.empty()) { err = "index.txt has no header or no rows"; return false; }
+    if (rows.size() != static_cast<size_t>(declared)) { err = "index.txt: tensor count mismatch"; return false; }
+    if (before_upload && !before_upload->prepare) { err = "missing weight preparation callback"; return false; }
     // Plan v0.3 P1: a skip set compacts the arena.  Kept rows are re-placed in index order at the index's
     // alignment; skipped rows keep their metadata and get no bytes.
     std::vector<bool> skipped(rows.size(), false);
@@ -769,20 +825,14 @@ bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t a
             if (r.raw16) c = Conv::Copy;
             else if (r.kind == WeightKind::Bf16InF32) c = Conv::Bf16High;
             else if (r.kind == WeightKind::F16InF32) c = Conv::ToF16;
-            uint64_t elems = 0, want_src = 0, want_dst = 0;
-            if (mul_overflow_u64((uint64_t) r.ne0, (uint64_t) (r.ne1 > 0 ? r.ne1 : 1), elems) ||
-                (c != Conv::Copy && (mul_overflow_u64(elems, 4, want_src) || mul_overflow_u64(elems, 2, want_dst)))) {
-                err = r.name + ": tensor element count overflow";
-                bad = true;
-            } else if (c != Conv::Copy && (r.src_bytes != want_src || r.dst_bytes != want_dst)) {
-                char buf[320];
-                std::snprintf(buf, sizeof buf,
-                              "%s: a promoted tensor of %llu elements is %llu B in and %llu B out, not %llu/%llu",
-                              r.name.c_str(), (unsigned long long) elems, (unsigned long long) r.src_bytes,
-                              (unsigned long long) r.dst_bytes, (unsigned long long) want_src,
-                              (unsigned long long) want_dst);
-                err = buf;
-                bad = true;
+            if (r.kind != WeightKind::Verbatim) {
+                uint64_t want_src = 0, want_dst = 0;
+                if (mul_overflow_u64(r.elements, r.raw16 ? 2 : 4, want_src) ||
+                    mul_overflow_u64(r.elements, r.kind == WeightKind::F32 ? 4 : 2, want_dst) ||
+                    r.src_bytes != want_src || r.dst_bytes != want_dst) {
+                    err = r.name + ": weight spans do not match shape and kind";
+                    bad = true;
+                }
             }
             segs[n_segs++] = Seg{0, r.src_bytes, 0, r.dst_bytes, c};
         }

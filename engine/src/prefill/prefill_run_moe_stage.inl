@@ -59,19 +59,12 @@
                             const bool pinned = m.src->pinned(l, e);   // pinned: never transient
                             const uint8_t* b = pinned ? m.src->blob_stable(l, e) : nullptr;
                             if (pinned && !b) { err = "prefill: expert source has no blob"; return false; }
-                            if (pinned) {
-                                // DMA straight from the page-locked arena: the copy stream only waits for the slot
-                                if (m.stage_live[sl]) cudaStreamWaitEvent(m.copy, m.used[m.used_of[sl]], 0);
-                                cudaMemcpyAsync(m.stage_dev[sl], b, (size_t) lay.blob_bytes(l), cudaMemcpyHostToDevice, m.copy);
-                                ++stats_.experts_dma;
-                            } else {
-                                // copied to a pinned buffer by the stager (waits only if it is behind), then DMA
-                                const uint8_t* hb = m.stager->wait(job_of[j]);
-                                if (m.stage_live[sl]) cudaStreamWaitEvent(m.copy, m.used[m.used_of[sl]], 0);
-                                cudaMemcpyAsync(m.stage_dev[sl], hb, (size_t) lay.blob_bytes(l), cudaMemcpyHostToDevice, m.copy);
-                                m.stager->issued_one(job_of[j], m.copy);
-                            }
-                            cudaEventRecord(m.copied[sl], m.copy);
+                            if (m.stage_live[sl] &&
+                                !pf_copy_ok(cudaStreamWaitEvent(m.copy, m.used[m.used_of[sl]], 0), err, "staged slot wait"))
+                                return false;
+                            if (!pf_submit_blob(m, sl, b, pinned ? -1 : job_of[j], (size_t) lay.blob_bytes(l), true, err))
+                                return false;
+                            if (pinned) ++stats_.experts_dma;
                             m.stage_live[sl] = true;
                             stage_of[j] = sl;
                             stats_.ms_experts_host += ms_since(th);
@@ -112,12 +105,12 @@
                         int ns = 0;
                         // `zero`: the MMQ tail zeroed after the gathered experts (the group's last flush); a direct
                         // group's tail is zeroed by prep_group
-                        auto flush = [&](size_t zero) {
-                            if (i8_l ? !g8.open() : gg.n <= gg.first) return;
+                        auto flush = [&](size_t zero) -> bool {
+                            if (i8_l ? !g8.open() : gg.n <= gg.first) return true;
                             const auto& f = lay.fmt[(size_t) l];
                             if (gg_nslots > 0) {   // the copies land in order: the last one covers the others
                                 pt.mark(kPfWaitCopy, cs);
-                                wait_copied(gg_ents[gg_nslots - 1], (size_t) gg_slots[gg_nslots - 1]);
+                                if (!wait_copied(gg_ents[gg_nslots - 1], (size_t) gg_slots[gg_nslots - 1])) return false;
                                 pt.mark(kPfDequant, cs);
                             }
                             if (i8_l) {
@@ -138,17 +131,18 @@
                                                                  [&](const void* h, size_t bytes) { return strata::kernels::native_expert_i8_put_record(m.i8_rec, h, bytes, m.cs); },
                                                                  m.i8_rec, m.ids_identity, m.src_dev, m.fr_xq, m.GU, kFF2, m.Dm, N, m.cs, &i8_nr, &i8_ne,
                                                                  i8_few, (size_t) rows_local * (size_t) kFF2 * sizeof(float))) {
-                                    std::fprintf(stderr, "prefill: int8 experts: the group's record could not be made (%lld rows, %d experts)\n", (long long) i8_nr, i8_ne);
-                                    std::exit(1);   // (flush cannot return an error: as the gather's own failure path, the engine stops)
+                                    err = "prefill: int8 experts: group record failed (" + std::to_string(i8_nr) +
+                                          " rows, " + std::to_string(i8_ne) + " experts)";
+                                    return false;
                                 }
                                 if (gg_nslots > 0) {   // the group's staged blobs are read: one event releases their slots
                                     const int rel = gg_slots[gg_nslots - 1];
-                                    cudaEventRecord(m.used[rel], m.cs);
+                                    if (!pf_copy_ok(cudaEventRecord(m.used[rel], m.cs), err, "expert slot release")) return false;
                                     for (int i = 0; i < gg_nslots; ++i) m.used_of[gg_slots[i]] = rel;
                                 }
                                 gg_nslots = 0;
                                 g8.launched();
-                                return;
+                                return true;
                             }
 #if STRATA_EXPERT_NIBBLE_BUILT
                             if (nib_l.on) {   // the GGUF blocks rebuilt from the 4-bit slots: the bytes the copy gives
@@ -171,9 +165,10 @@
                             }
                             if (gg_nslots > 0) {
                                 const int rel = gg_slots[gg_nslots - 1];
-                                cudaEventRecord(m.used[rel], m.cs);
+                                if (!pf_copy_ok(cudaEventRecord(m.used[rel], m.cs), err, "expert slot release")) return false;
                                 for (int i = 0; i < gg_nslots; ++i) m.used_of[gg_slots[i]] = rel;
                             }
                             gg_nslots = 0;
                             gg.first = gg.n;
+                            return true;
                         };

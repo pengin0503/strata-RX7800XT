@@ -16,6 +16,43 @@ struct Tensor {std::string name, kind; int64_t rows, cols; uint64_t off, bytes;}
 int main() {
     std::string err;
     {
+        ExpertIndex idx;
+        const auto parse = [&](const char* lines) {
+            std::istringstream in(lines);
+            return read_expert_index(in, idx, err);
+        };
+        CHECK(parse("format native\r\ngu_type 2\nd_type 14 # q6\nn_expert 256\nn_ff 512\nn_embd 2048\nblob_bytes 4096"));
+        CHECK(idx.format == "native" && idx.gu == 2 && idx.down == 14 && idx.experts == 256 &&
+              idx.width == 2048 && idx.ff == 512 && idx.blob == 4096);
+        CHECK(!parse("format native\ngu_type 2"));
+        CHECK(!parse("format native\ngu_type 2\nd_type 2\nn_ff 512.5"));
+        CHECK(!parse("format native\ngu_type 2\nd_type 2\nblob_bytes -1"));
+        CHECK(!parse("format native\ngu_type 2\nd_type 2\nn_embd 0"));
+        CHECK(!parse("format native\ngu_type 2\nd_type 2\ngu_type 3"));
+        CHECK(!parse("format"));
+        CHECK(!parse("gu_type 2\nd_type 2"));
+        CHECK(idx.down == 14 && idx.experts == 256); // publication is atomic
+        CHECK(parse("# historical pack\nformat s2\nother_field 42") && idx.format == "s2" && idx.gu == -1);
+        CHECK(parse("format native\ngu_type 0\nd_type 0\n")); // explicitly expressed F32
+        CHECK(parse("") && idx.format.empty()); // legacy S2
+        std::istringstream broken("format native");
+        broken.setstate(std::ios::badbit);
+        CHECK(!read_expert_index(broken, idx, err));
+    }
+    {
+        std::vector<Tensor> fields;
+        const auto parse = [&](const char* lines) {
+            std::istringstream in(lines);
+            return read_dense_index(in, fields, err);
+        };
+        CHECK(parse("# comment\n x q8_0 1 32 0 34 # bytes\r\n y bf16 2 2 34 8"));
+        CHECK(fields.size() == 2 && fields.back().bytes == 8 && fields.front().off == 0);
+        CHECK(!parse("x q8_0 1 32 0 34oops"));
+        CHECK(!parse("x q8_0 1 32 0 34 1"));
+        CHECK(!parse("x q8_0 1 32 -1 34"));
+        CHECK(fields.size() == 2 && fields.back().name == "y");
+    }
+    {
         using Snapshot = strata::core::MtpExpertSnapshot;
         Snapshot snap;
         std::array<uint8_t, 5> device{7, 19, 61, 123, 9}, saved{};

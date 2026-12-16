@@ -133,6 +133,7 @@ from serve.server_parts.core import (  # noqa: F401  (moved unchanged, file spli
     markup_names,
     prefill_leg_stats,
     prompt_tokens_seen,
+    usage_counts,
     request_stats,
     request_timings,
     slot_filename_problem,
@@ -226,6 +227,8 @@ from serve.server_parts.engines import (  # noqa: F401  (moved unchanged, file s
     vision_start_error,
 )
 from serve.server_parts.http_api import (  # noqa: F401  (moved unchanged, file split)
+    _is_finite_number as _finite_float,
+    _maybe_auto_route_request,
     apply_rx7800xt_autotune_request_overrides,
     BadBody,
     DESKTOP_RESERVE_MIB,
@@ -1580,6 +1583,7 @@ class StrataEngine:
                 raise EngineDied("the engine ended")
             line = line.strip()
             if line.startswith("ERR"):
+                self._raise_if_fatal_gpu(line)
                 raise ValueError(line[4:].strip() or "the engine refused the VRAM command")
             if line.startswith("VRAM "):
                 out = {}
@@ -1616,8 +1620,6 @@ class StrataEngine:
         if raw is not None:
             reuse, ignore = raw
             keys += f" temperature=0 cache_prompt={int(reuse)} ignore_eos={int(ignore)}"
-        def _finite_float(val):
-            return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val))
 
         t = sampling.get("temperature")
         if _finite_float(t) and float(t) > 0.0:
@@ -3060,7 +3062,11 @@ class StrataEngine:
         # flush), read here before the token is yielded, so whoever takes the token finds its line in
         # lp_lines.  Not asked for = the deque stays empty and nothing on this path changes.
         want_lp = top_logprobs(sampling or {}) is not None
-        self.lp_lines = LPLines(cancel)
+        self.lp_lines = lp_lines = LPLines(cancel)
+        if want_lp:
+            # A parser can withhold the entire answer until after queue
+            # handoff. Retain this pass even if the first read comes then.
+            cancel._strata_lp_lines = lp_lines
         carry = NO_LINE                  # a line read for a token's LP line, held until it is used
         # an image request takes the same sampling keys as text (#75: it used to decode greedily whatever was asked)
         head = f"GENI {int(max_new)}{self.sampling_keys(sampling or {}, hy4=getattr(self, 'hy4_engine', False), inkling=getattr(self, 'inkling_engine', False))} {embeddings}" if embeddings else \
@@ -3165,7 +3171,7 @@ class StrataEngine:
                         except queue.Empty:
                             carry = NO_LINE
                         if isinstance(carry, str) and carry.startswith("LP "):
-                            self.lp_lines.append((t, carry))
+                            lp_lines.append((t, carry))
                             carry = NO_LINE
                     yield t
                 elif line.startswith("PP "):
@@ -7118,6 +7124,20 @@ class Service:
                     elif not (self.loaded() and not self._vision_down()):
                         with self._inference_fifo(deadline, cancel):
                             self.ensure_loaded()
+                    # Route once after loading, under the same FIFO ownership
+                    # as generation. A request rejected during admission or
+                    # preparation must never change the next request's weights.
+                    if sampling and sampling.get("auto_route_loras") is True:
+                        if cancel.is_set():
+                            raise ClientGone()
+                        try:
+                            _maybe_auto_route_request(self.engine, sampling)
+                        except EngineDied:
+                            raise
+                        except (IndexError, RuntimeError) as exc:
+                            failure = EngineDied(f"LoRA routing failed: {exc}")
+                            failure.restarts = False
+                            raise failure from exc
                     with self.status_lock:
                         if par:
                             self.status["queued"] -= 1
@@ -8026,13 +8046,13 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
             whole = calls and streamed.keys() <= finished
             finish = "tool_calls" if whole and x["finish"] == "stop" else {"cancel": "stop"}.get(x["finish"], x["finish"])
             last = chunk({}, finish)
-            pt = x.get("prompt_tokens", len(ids))     # after MCP rounds: the last round's prompt
-            last["usage"] = {"prompt_tokens": pt, "completion_tokens": x["completion_tokens"],
-                             "total_tokens": pt + x["completion_tokens"],
+            pt, generated, cached, reasoning = usage_counts(x, len(ids))     # after MCP rounds: the last round's prompt
+            last["usage"] = {"prompt_tokens": pt, "completion_tokens": generated,
+                             "total_tokens": pt + generated,
                              # the part of the prompt the conversation cache already held (OpenAI's field)
-                             "prompt_tokens_details": {"cached_tokens": x.get("reused") or 0},
+                             "prompt_tokens_details": {"cached_tokens": cached},
                              # the tokens written while thinking (OpenAI's field): Inkling's hidden thinking counts too
-                             "completion_tokens_details": {"reasoning_tokens": x.get("reasoning_tokens") or 0}}
+                             "completion_tokens_details": {"reasoning_tokens": reasoning}}
             if x.get("timings"):
                 last["timings"] = x["timings"]          # llama.cpp's field: the speed its clients show
             if x.get("rejected_tool_calls"):
@@ -8177,12 +8197,13 @@ def anthropic_events(svc: Service, req: dict, ids, thinking, tools, max_new, can
                 _ANTHROPIC_STOP_REASON[x["finish"]]
             # the final counts (message_start could only say the whole prompt): what was read now stays for the next
             # request, a cache write; input_tokens keeps the last token, as 0 makes Claude Code count the prompt twice (#1013)
-            whole = max(len(ids), int(x.get("prompt_tokens") or 0))     # (pictures: their tokens count)
-            reused = max(0, min(x.get("reused") or 0, whole - 1))
+            prompt, generated, cached, _ = usage_counts(x, len(ids))
+            whole = max(len(ids), prompt)     # (pictures: their tokens count)
+            reused = max(0, min(cached, whole - 1))
             read_now = whole - reused
             delta_event = {"type": "message_delta", "delta": {"stop_reason": stop, "stop_sequence": x.get("stop_sequence")},
-                           "usage": {"input_tokens": 1, "cache_creation_input_tokens": read_now - 1,
-                                     "cache_read_input_tokens": reused, "output_tokens": x["completion_tokens"]}}
+                           "usage": {"input_tokens": min(1, read_now), "cache_creation_input_tokens": max(0, read_now - 1),
+                                     "cache_read_input_tokens": reused, "output_tokens": generated}}
             if x.get("rejected_tool_calls"):
                 delta_event["strata_rejected_tool_calls"] = x["rejected_tool_calls"]     # #3796
             if x.get("unread_tool_markup"):
@@ -8248,8 +8269,34 @@ def _json_dumps_safe(obj, *, ensure_ascii: bool = False, separators=None) -> str
         return json.dumps(_sanitize_json_value(obj), ensure_ascii=ensure_ascii, separators=separators, allow_nan=False)
 
 
+def _load_request_json(body):
+    """Reject non-JSON constants, naming the offending request field when known."""
+    invalid = None
+
+    def mark(constant):
+        nonlocal invalid
+        invalid = (constant,)  # JSON values can never be tuples
+        return invalid
+
+    result = json.loads(body or b"{}", parse_constant=mark)
+    if invalid is not None:
+        # Keep strict rejection even when a duplicate key hid a nonfinite
+        # value. Inspect only known top-level parameters, and only on error.
+        prefix = ""
+        if isinstance(result, dict):
+            for name in ("max_tokens", "max_completion_tokens", "max_output_tokens", "temperature",
+                         "top_p", "min_p", "top_k", "seed", "repetition_penalty", "frequency_penalty",
+                         "presence_penalty", "reasoning_budget_tokens", "penalty_last_n"):
+                if result.get(name) is invalid:
+                    prefix = name + ": "
+                    break
+        raise ValueError(f"{prefix}invalid JSON constant {invalid[0]!r}")
+    return result
+
+
 def make_handler(svc: Service):
     class Handler(BaseHTTPRequestHandler):
+        _routes_inside_turn = True
         timeout = PEER_STALL_S
         protocol_version = "HTTP/1.0"                       # SSE ends by closing the connection
 
@@ -9068,9 +9115,11 @@ def make_handler(svc: Service):
                             if path == "/v1/responses" else {"error": error}
                         self._json(429, body, retry_after=1)
                         return
-                req = json.loads(self._body() or b"{}", parse_constant=lambda c: (_ for _ in ()).throw(ValueError(f'invalid JSON constant {c!r}')))
+                req = _load_request_json(self._body())
                 if not isinstance(req, dict):
                     raise ValueError("send a JSON object")
+                if path in ("/v1/chat/completions", "/v1/messages", "/v1/responses") and req.get("auto_route_loras") is True:
+                    _maybe_auto_route_request(svc.engine, req, validate_only=True)
                 if path.startswith("/v1/responses/"):        # retrieve/delete/cancel/compact: nothing is stored
                     self._json(404, responses_error_body("this server keeps no responses (stateless); send the "
                                                          "whole conversation to POST /v1/responses", code="not_found"))
@@ -9355,7 +9404,7 @@ def make_handler(svc: Service):
                 self._json(404, {"error": {"message": "this server was started without a run config"}})
                 return
             try:
-                req = json.loads(body or b"{}", parse_constant=lambda c: (_ for _ in ()).throw(ValueError(f'invalid JSON constant {c!r}')))
+                req = _load_request_json(body)
                 with svc.config_lock:
                     cfg = runconfig.load(svc.config_path)
                     new, changed = runconfig.apply(cfg, req.get("set") if isinstance(req, dict) else None)
@@ -9420,7 +9469,7 @@ def make_handler(svc: Service):
             if not self._own_page("settings can be changed"):
                 return
             try:
-                req = json.loads(body or b"{}", parse_constant=lambda c: (_ for _ in ()).throw(ValueError(f'invalid JSON constant {c!r}')))
+                req = _load_request_json(body)
                 if not isinstance(req, dict) or "defaults" not in req:
                     self._json(400, {"error": {"type": "invalid_request_error",
                                               "message": 'the body must be {"defaults": {...}} to set them, '

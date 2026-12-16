@@ -134,6 +134,7 @@ WalkResult issue_walk(const std::vector<Entry>& seq, size_t ring, int depth, con
     int win[kMaxDepth];   // the slots of the last q copies, the n-th copy at n % q
     size_t n_out = 0;
     for (size_t k = 0; k < seq.size(); ++k) {
+        if (ops.stop()) { r.stopped = true; return r; }
         const Entry& en = seq[k];
         const bool may_drop = ops.droppable(en);
         bool drop = false;
@@ -148,6 +149,8 @@ WalkResult issue_walk(const std::vector<Entry>& seq, size_t ring, int depth, con
         } else {
             const int sl = (int) (k % ring);
             ops.issue(k, sl);
+            // A failed enqueue must not look like a published copy.
+            if (ops.stop()) { r.stopped = true; return r; }
             win[n_out % q] = sl;
             ++n_out;
             ++r.issued;

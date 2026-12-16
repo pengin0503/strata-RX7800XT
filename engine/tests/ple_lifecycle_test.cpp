@@ -66,6 +66,8 @@ int main(int argc, char** argv) {
         REQUIRE(std::fclose(f) == 0);
     }
     if (mode == "short") {
+        REQUIRE(!rd.open(path, 0, 0, 1, 0, err, false, page));
+        REQUIRE(!rd.is_open());
         REQUIRE(!rd.open(path, 0, 5, 1, 0, err, false, page));
         REQUIRE(err.find("past the end") != std::string::npos);
         REQUIRE(!rd.is_open());
@@ -83,7 +85,12 @@ int main(int argc, char** argv) {
         REQUIRE(err.find("null rows") != std::string::npos);
         REQUIRE(!rd.collect(earlier, err));
         REQUIRE(err.find("null rows") != std::string::npos);
-        rd.set_injected_delay_us(0);
+        // A reopened reader must not inherit a previous test's injected delay.
+        rd.close();
+        REQUIRE(rd.open(path, 0, 4, 1, 0, err, worker, page));
+        REQUIRE(rd.collect(rd.issue(rows, 1, dst.data()), err));
+        REQUIRE(rd.stats().late_injected == 0);
+        rd.close();
     }
     for (bool threaded : {false, true}) {
         REQUIRE(rd.open(path, 0, 4, 1, 0, err, threaded, page));
@@ -171,6 +178,8 @@ int main(int argc, char** argv) {
                 setenv("STRATA_PLE_RAM_NOPIN_HEADROOM_MIB", "0", 1);
             }
             if (cp2) {
+                REQUIRE(!rd.open(path, 0, 3, 1, 0, err, true, rb));
+                REQUIRE(!rd.is_open() && err.find("n_vocab") != std::string::npos);
                 REQUIRE(setenv("STRATA_PLE_RAM_NOPIN_HEADROOM_MIB", "9999999999999999999999999", 1) == 0);
                 REQUIRE(!rd.open(path, 0, 4, 1, 0, err, true, rb));
                 REQUIRE(!rd.is_open() && err.find("headroom") != std::string::npos);

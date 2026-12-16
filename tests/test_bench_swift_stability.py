@@ -57,6 +57,37 @@ class NativeSoak(unittest.TestCase):
                 self.assertEqual(engine.generate(b"1,2,3", 3, [4, 5])["decode_ms"], 5)
             engine.finish()
 
+    def test_engine_disposes_child_on_partial_start(self):
+        engine = soak.Engine([sys.executable, "-c", "import time;time.sleep(1)"], None, 2)
+        try:
+            with patch.object(soak.os, "set_blocking", side_effect=OSError("pipe")), self.assertRaises(OSError):
+                with engine:
+                    self.fail("bad child setup")
+            self.assertIsNotNone(engine.proc.poll())
+            self.assertTrue(engine.proc.stdin.closed and engine.proc.stdout.closed)
+        finally:
+            if engine.proc.poll() is None:
+                engine.__exit__()
+
+    def test_stale_replies_and_proposal_counts_fail_closed(self):
+        for text in ("REUSED 1\\n", "REUSED 0\\nREUSED 0\\n", "T\\n"):
+            source = ENGINE.replace("T 4", text + "T 4")
+            with self.subTest(text=text), self.assertRaises(ValueError):
+                with soak.Engine([sys.executable, "-u", "-c", source, DONE], None, 1) as engine:
+                    engine.ready(40960)
+                    engine.generate(b"1,2,3", 3, [4, 5])
+        self.assertEqual(soak.done_metrics(DONE.replace("1 2 0 6", "1 4 0 6"), 3, 2)["offered"], 4)
+        with self.assertRaises(ValueError):
+            soak.done_metrics(DONE.replace("1 2 0 6", "1 5 0 6"), 3, 2)
+
+    def test_native_output_must_follow_full_prompt_write(self):
+        source = ("import time,sys;print('READY 40960 stop\\nT 4\\nT 5\\n'+sys.argv[1],flush=True);"
+                  "time.sleep(1)")
+        with self.assertRaisesRegex(ValueError, "before full"):
+            with soak.Engine([sys.executable, "-u", "-c", source, DONE], None, 1) as engine:
+                engine.ready(40960)
+                engine.generate(b"1,2,3", 3, [4, 5])
+
     def test_shutdown_rejects_a_late_native_token(self):
         source = ENGINE.replace(" + sys.argv[1], flush=True)",
                                 " + sys.argv[1] + '\\nT 6', flush=True)")

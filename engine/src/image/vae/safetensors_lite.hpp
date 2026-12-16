@@ -6,6 +6,7 @@
 // EINTR-safe pread (shared single fd in parallel reads), zero-alloc integer parsing, and strictly 0 B SSD writes.
 #pragma once
 
+#include <algorithm>
 #include <cerrno>
 #include <cstdint>
 #include <cstdio>
@@ -13,12 +14,15 @@
 #include <map>
 #include <memory>
 #include <string>
+#include <system_error>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #if !defined(_WIN32)
 #include <fcntl.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #endif
 
@@ -54,6 +58,13 @@ struct RoFd {
     bool valid() const noexcept { return fd >= 0; }
 };
 
+inline bool covers(int fd, uint64_t begin, uint64_t count) noexcept {
+    struct stat st{};
+    if (::fstat(fd, &st) != 0 || st.st_size < 0) return false;
+    const auto size = static_cast<uint64_t>(st.st_size);
+    return begin <= size && count <= size - begin;
+}
+
 inline bool pread_exact(int fd, void* dst, size_t len, uint64_t off) noexcept {
     unsigned char* p = static_cast<unsigned char*>(dst);
     size_t done = 0;
@@ -84,6 +95,37 @@ inline void advise_hugepage(void* ptr, size_t len) noexcept {
 #endif
 }
 #endif
+
+// Joining belongs to the scope, including when a later worker cannot
+// start. Empty pieces are never submitted, and the workers only report a
+// byte flag, so error reporting needs no allocation in their threads.
+template<class Read>
+bool read_parts(size_t size, int threads, const Read& read) {
+    if (!size) return true;
+    const size_t parts = std::min(size, size_t(std::max(1, std::min(threads, 16))));
+    if (parts == 1) return read(0, size);
+    const size_t step = 1 + (size - 1) / parts;
+    std::vector<unsigned char> ok(parts, 1);
+    std::vector<std::thread> pool;
+    pool.reserve(parts);
+    struct Join {
+        std::vector<std::thread>& threads;
+        ~Join() { for (auto& t : threads) if (t.joinable()) t.join(); }
+    };
+    {
+        const Join join{pool};
+        try {
+            for (size_t p = 0, b = 0; b < size; ++p) {
+                const size_t len = std::min(step, size - b);
+                pool.emplace_back([&, p, b, len] { ok[p] = read(b, len); });
+                b += len;
+            }
+        } catch (const std::system_error&) {
+            return false;
+        }
+    }
+    return std::all_of(ok.begin(), ok.end(), [](unsigned char v) { return v != 0; });
+}
 
 struct Parser {
     const std::string& s;
@@ -180,6 +222,7 @@ inline std::string st_read_header(const std::string& path, StFile& out) {
     if (!st_detail::pread_exact(ro.fd, len8, 8, 0)) return "short file " + path;
     for (int k = 7; k >= 0; --k) n = (n << 8) | len8[k];
     if (n == 0 || n > (64u << 20)) return "implausible header length in " + path;
+    if (!st_detail::covers(ro.fd, 8, n)) return "short header in " + path;
     text.resize(static_cast<size_t>(n));
     if (!st_detail::pread_exact(ro.fd, &text[0], static_cast<size_t>(n), 8)) return "short header in " + path;
 #else
@@ -192,37 +235,52 @@ inline std::string st_read_header(const std::string& path, StFile& out) {
     if (std::fread(&text[0], 1, static_cast<size_t>(n), f) != n) { std::fclose(f); return "short header in " + path; }
     std::fclose(f);
 #endif
-    out = StFile{};
-    out.data_start = 8 + n;
+    StFile parsed;
+    parsed.data_start = 8 + n;
     st_detail::Parser p(text);
     if (!p.eat('{')) return "header is not a JSON object";
-    if (p.eat('}')) return "";
+    const bool empty = p.eat('}');
     std::string name;
     std::string key;
     std::vector<int64_t> offsets;
     offsets.reserve(2);
-    do {
-        if (!p.str(name) || !p.eat(':')) return "header: " + p.err;
+    if (!empty) do {
+        if (!p.str(name)) return "header: " + p.err;
+        if (!p.eat(':')) return "header: : expected after tensor name";
         if (name == "__metadata__") { if (!p.skip_value()) return "header: " + p.err; continue; }
         StTensor t;
+        bool dtype = false, shape = false, extent = false;
         if (!p.eat('{')) return "header: tensor entry is not an object";
         if (!p.eat('}')) {
             do {
-                if (!p.str(key) || !p.eat(':')) return "header: " + p.err;
-                if (key == "dtype") { if (!p.str(t.dtype)) return "header: " + p.err; }
-                else if (key == "shape") { if (!p.int_array(t.shape)) return "header: " + p.err; }
-                else if (key == "data_offsets") {
-                    if (!p.int_array(offsets) || offsets.size() != 2 || offsets[0] < 0 || offsets[1] < offsets[0])
+                if (!p.str(key)) return "header: " + p.err;
+                if (!p.eat(':')) return "header: : expected after tensor field";
+                if (key == "dtype") {
+                    if (dtype || !p.str(t.dtype) || t.dtype.empty()) return "header: invalid dtype";
+                    dtype = true;
+                } else if (key == "shape") {
+                    if (shape || !p.int_array(t.shape) ||
+                        std::any_of(t.shape.begin(), t.shape.end(), [](int64_t v) { return v < 0; }))
+                        return "header: invalid shape";
+                    shape = true;
+                } else if (key == "data_offsets") {
+                    if (extent || !p.int_array(offsets) || offsets.size() != 2 ||
+                        offsets[0] < 0 || offsets[1] < offsets[0])
                         return "header: bad data_offsets";
-                    t.begin = (uint64_t) offsets[0];
-                    t.end = (uint64_t) offsets[1];
+                    t.begin = static_cast<uint64_t>(offsets[0]);
+                    t.end = static_cast<uint64_t>(offsets[1]);
+                    extent = true;
                 } else if (!p.skip_value()) return "header: " + p.err;
             } while (p.eat(','));
             if (!p.eat('}')) return "header: } expected";
         }
-        out.tensors[name] = std::move(t);
+        if (!dtype || !shape || !extent) return "header: incomplete tensor entry";
+        if (!parsed.tensors.emplace(name, std::move(t)).second) return "header: duplicate tensor name";
     } while (p.eat(','));
-    if (!p.eat('}')) return "header: } expected at the end";
+    if (!empty && !p.eat('}')) return "header: } expected at the end";
+    p.ws();
+    if (p.i != text.size()) return "header: extra content after JSON object";
+    out = std::move(parsed);
     return "";
 }
 
@@ -230,14 +288,17 @@ inline std::string st_read_header(const std::string& path, StFile& out) {
 inline std::string st_read_all(const std::string& path, const StFile& file, std::vector<unsigned char>& bytes) {
     uint64_t end = 0;
     for (const auto& kv : file.tensors) end = kv.second.end > end ? kv.second.end : end;
-    bytes.resize(static_cast<size_t>(end));
-    if (bytes.empty()) return "";
+    if (end > bytes.max_size()) return "data section is too large";
 #if !defined(_WIN32)
     st_detail::RoFd ro(path);
     if (!ro.valid()) return "cannot open " + path;
+    if (!st_detail::covers(ro.fd, file.data_start, end)) return "short read in " + path;
+    bytes.resize(static_cast<size_t>(end));
     st_detail::advise_hugepage(bytes.data(), bytes.size());
     return st_detail::pread_exact(ro.fd, bytes.data(), bytes.size(), file.data_start) ? "" : "short read in " + path;
 #else
+    bytes.resize(static_cast<size_t>(end));
+    if (bytes.empty()) return "";
     FILE* f = std::fopen(path.c_str(), "rb");
     if (!f) return "cannot open " + path;
     int rc = _fseeki64(f, (long long) file.data_start, SEEK_SET);
@@ -253,66 +314,48 @@ inline std::string st_read_all_parallel(const std::string& path, const StFile& f
                                         size_t& size, int threads) {
     uint64_t end = 0;
     for (const auto& kv : file.tensors) end = kv.second.end > end ? kv.second.end : end;
-    size = (size_t) end;
-    buf.reset(new unsigned char[size ? size : 1]);
-    if (size == 0) return "";
-    const int parts = threads < 1 ? 1 : (threads > 16 ? 16 : threads);
-    const size_t step = (size + (size_t) parts - 1) / (size_t) parts;
-    std::vector<std::string> errs((size_t) parts);
+    if (end > std::numeric_limits<size_t>::max()) return "data section is too large";
 #if !defined(_WIN32)
     st_detail::RoFd ro(path);
     if (!ro.valid()) return "cannot open " + path;
-    st_detail::advise_hugepage(buf.get(), size);
-    if (parts == 1) {
-        return st_detail::pread_exact(ro.fd, buf.get(), size, file.data_start) ? "" : "short read in " + path;
-    }
-    std::vector<std::thread> pool;
-    pool.reserve((size_t) parts);
-    for (int p = 0; p < parts; ++p) {
-        pool.emplace_back([&, p]() {
-            const size_t b = (size_t) p * step, e = b + step < size ? b + step : size;
-            if (b >= e) return;
-            if (!st_detail::pread_exact(ro.fd, buf.get() + b, e - b, file.data_start + b)) {
-                errs[(size_t) p] = "short read in " + path;
-            }
-        });
-    }
-    for (auto& t : pool) t.join();
-#else
-    std::vector<std::thread> pool;
-    pool.reserve((size_t) parts);
-    for (int p = 0; p < parts; ++p) {
-        pool.emplace_back([&, p]() {
-            const size_t b = (size_t) p * step, e = b + step < size ? b + step : size;
-            if (b >= e) return;
-            FILE* f = std::fopen(path.c_str(), "rb");
-            if (!f) { errs[(size_t) p] = "cannot open " + path; return; }
-            int rc = _fseeki64(f, (long long) (file.data_start + b), SEEK_SET);
-            size_t got = rc == 0 ? std::fread(buf.get() + b, 1, e - b, f) : 0;
-            std::fclose(f);
-            if (got != e - b) errs[(size_t) p] = "short read in " + path;
-        });
-    }
-    for (auto& t : pool) t.join();
+    if (!st_detail::covers(ro.fd, file.data_start, end)) return "short read in " + path;
 #endif
-    for (const auto& e : errs)
-        if (!e.empty()) return e;
-    return "";
+    size = static_cast<size_t>(end);
+    buf.reset(new unsigned char[size ? size : 1]);
+#if !defined(_WIN32)
+    st_detail::advise_hugepage(buf.get(), size);
+    const auto read = [&](size_t begin, size_t count) noexcept {
+        return st_detail::pread_exact(ro.fd, buf.get() + begin, count, file.data_start + begin);
+    };
+#else
+    const auto read = [&](size_t begin, size_t count) noexcept {
+        FILE* f = std::fopen(path.c_str(), "rb");
+        if (!f) return false;
+        const int rc = _fseeki64(f, static_cast<long long>(file.data_start + begin), SEEK_SET);
+        const size_t got = rc == 0 ? std::fread(buf.get() + begin, 1, count, f) : 0;
+        std::fclose(f);
+        return got == count;
+    };
+#endif
+    return st_detail::read_parts(size, threads, read) ? "" : "could not complete parallel read in " + path;
 }
 
 // Read the raw bytes of one tensor.
 inline std::string st_read_tensor(const std::string& path, const StFile& file, const StTensor& t,
                                   std::vector<unsigned char>& bytes) {
-    bytes.resize(static_cast<size_t>(t.end - t.begin));
-    if (bytes.empty()) return "";
+    if (t.end < t.begin || t.end - t.begin > bytes.max_size()) return "invalid tensor extent";
 #if !defined(_WIN32)
     st_detail::RoFd ro(path);
     if (!ro.valid()) return "cannot open " + path;
+    if (!st_detail::covers(ro.fd, file.data_start, t.end)) return "short read in " + path;
+    bytes.resize(static_cast<size_t>(t.end - t.begin));
     st_detail::advise_hugepage(bytes.data(), bytes.size());
     return st_detail::pread_exact(ro.fd, bytes.data(), bytes.size(), file.data_start + t.begin)
                ? ""
                : "short read in " + path;
 #else
+    bytes.resize(static_cast<size_t>(t.end - t.begin));
+    if (bytes.empty()) return "";
     FILE* f = std::fopen(path.c_str(), "rb");
     if (!f) return "cannot open " + path;
     int rc = _fseeki64(f, (long long) (file.data_start + t.begin), SEEK_SET);

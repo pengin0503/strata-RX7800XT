@@ -1,5 +1,4 @@
 import { api, ApiError, onEvent, type StreamEvent } from './client';
-import { sessionContextUsed } from './chat-metrics';
 import { estimate, execution, contextTokens } from './experience';
 import { applyGoalFrame } from './goal';
 import { catalogLoaded, loadCatalog, setTranslationLanguage, validLanguage, type Language } from './i18n';

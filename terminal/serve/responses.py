@@ -33,6 +33,7 @@ import re
 import time
 import uuid
 
+from serve.server_parts.core import usage_counts
 from serve.frontend import Event, _late_system_to_user, _name_tool_results, _parts_of, cut_arguments, declared_parameters, effort_kwargs
 
 ENCRYPTED_PREFIX = "strata.r1:"                   # our own reasoning replay strings; others' are ignored
@@ -48,12 +49,6 @@ def _reject_json_constant(val: str):
 
 def _json_loads(raw: str):
     return json.loads(raw, parse_constant=_reject_json_constant)
-
-
-def _safe_int(val, default: int = 0) -> int:
-    if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val):
-        return int(val)
-    return default
 
 
 def _decode_encrypted_text(enc: str) -> str:
@@ -924,13 +919,10 @@ class Assembler:
                 out += self._release(text, "incomplete")   # cut short: the check takes only finish stop, so ended as plain text is
             else:
                 out += self._release(validate(text, done.get("finish")) if validate is not None else text)
-        n = _safe_int(done.get("completion_tokens"), 0)
-        prompt = _safe_int(done.get("prompt_tokens"), _safe_int(self.prompt_tokens, 0))
-        reused = _safe_int(done.get("reused"), 0)
-        reasoning_n = _safe_int(done.get("reasoning_tokens"), 0)
+        prompt, n, reused, reasoning_n = usage_counts(done, self.prompt_tokens)
         self.response["usage"] = {
-            "input_tokens": prompt, "input_tokens_details": {"cached_tokens": max(0, min(reused, prompt))},
-            "output_tokens": n, "output_tokens_details": {"reasoning_tokens": max(0, reasoning_n)},
+            "input_tokens": prompt, "input_tokens_details": {"cached_tokens": reused},
+            "output_tokens": n, "output_tokens_details": {"reasoning_tokens": reasoning_n},
             "total_tokens": prompt + n}
         # #3796 / (a): the markers /v1/chat/completions carries, at the top level of the response object
         if done.get("rejected_tool_calls"):

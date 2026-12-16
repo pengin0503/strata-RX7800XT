@@ -9,12 +9,82 @@
 #include <cstdint>
 #include <cstdio>
 #include <memory>
+#include <sstream>
 #include <string>
 #include <unordered_set>
 #include <vector>
 
 namespace strata::core::mtp_dense_io {
 inline constexpr size_t kWindowBytes = 16u << 20;
+
+// Parse the text sidecars before trusting any size or allocating device memory.
+// Keep optional geometry optional; a present, malformed field is not "absent".
+struct ExpertIndex {
+    std::string format;
+    int gu = -1, down = -1;
+    int64_t experts = 0, width = 0, ff = 0;
+    uint64_t blob = 0;
+};
+
+inline bool read_expert_index(std::istream& in, ExpertIndex& out, std::string& err) {
+    ExpertIndex next;
+    std::string line;
+    while (std::getline(in, line)) {
+        std::istringstream row(line);
+        std::string key, extra;
+        if (!(row >> key) || key[0] == '#') continue;
+        // Each known field is single-assignment. Unknown keys are extensions.
+        auto read = [&](auto& value, auto min) {
+            return value < min && (row >> std::ws).peek() != '-' &&
+                   (row >> value) && value >= min;
+        };
+        bool ok = false;
+        if (key == "format") ok = next.format.empty() && (row >> next.format) &&
+                                  (next.format == "native" || next.format == "s2");
+        else if (key == "gu_type") ok = read(next.gu, 0);
+        else if (key == "d_type") ok = read(next.down, 0);
+        else if (key == "n_expert") ok = read(next.experts, 1);
+        else if (key == "n_embd") ok = read(next.width, 1);
+        else if (key == "n_ff") ok = read(next.ff, 1);
+        else if (key == "blob_bytes") ok = read(next.blob, uint64_t{1});
+        else continue;
+        if (!ok || ((row >> extra) && extra[0] != '#')) {
+            err = "mtp: malformed or duplicate experts.txt field: " + key;
+            return false;
+        }
+    }
+    if (in.bad() || !in.eof()) { err = "mtp: reading experts.txt failed"; return false; }
+    if ((next.format == "native" && (next.gu < 0 || next.down < 0)) ||
+        (next.format.empty() && (next.gu >= 0 || next.down >= 0))) {
+        err = "mtp: incomplete native format/gu_type/d_type in experts.txt";
+        return false;
+    }
+    out = std::move(next);
+    return true;
+}
+
+template<class Tensor>
+bool read_dense_index(std::istream& in, std::vector<Tensor>& out, std::string& err) {
+    std::vector<Tensor> next;
+    next.reserve(64);
+    std::string line;
+    while (std::getline(in, line)) {
+        std::istringstream row(line);
+        Tensor t{};
+        std::string extra;
+        if (!(row >> t.name) || t.name[0] == '#') continue;
+        if (!(row >> t.kind >> t.rows >> t.cols) || (row >> std::ws).peek() == '-' ||
+            !(row >> t.off) || (row >> std::ws).peek() == '-' || !(row >> t.bytes) ||
+            ((row >> extra) && extra[0] != '#')) {
+            err = "mtp: malformed dense.txt line: " + line;
+            return false;
+        }
+        next.push_back(std::move(t));
+    }
+    if (in.bad() || !in.eof()) { err = "mtp: reading dense.txt failed"; return false; }
+    out = std::move(next);
+    return true;
+}
 
 template<class Tensor>
 bool validate(const std::vector<Tensor>& tensors, uint64_t file_bytes, std::string& err) {

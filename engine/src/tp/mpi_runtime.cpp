@@ -5,7 +5,6 @@
 #include <cstdlib>
 #include <stdexcept>
 #include <thread>
-#include <vector>
 
 namespace strata::tp {
 MpiRuntime::MpiRuntime(int& argc, char**& argv, std::chrono::milliseconds timeout) : timeout_(timeout) {
@@ -31,8 +30,12 @@ MpiRuntime::~MpiRuntime() {
 [[noreturn]] void MpiRuntime::fail(const std::string& message) {
     std::fprintf(stderr, "distributed rank %d: %s\n", rank_, message.c_str());
     std::fflush(stderr);
-    MPI_Abort(MPI_COMM_WORLD, 1);
+    if (!finished_) MPI_Abort(MPI_COMM_WORLD, 1);
     std::abort();
+}
+
+void MpiRuntime::require_active() const {
+    if (finished_) throw std::logic_error("MPI runtime already finalized");
 }
 
 void MpiRuntime::check(int result, const char* operation) {
@@ -44,19 +47,20 @@ void MpiRuntime::check(int result, const char* operation) {
 
 void MpiRuntime::wait(MPI_Request& request, const char* operation, bool idle, bool short_poll) {
     const auto start = std::chrono::steady_clock::now();
-    const auto deadline = start + timeout_;
     for (;;) {
         int completed = 0;
         check(MPI_Test(&request, &completed, MPI_STATUS_IGNORE), operation);
         if (completed) return;
         const auto now = std::chrono::steady_clock::now();
-        if (!idle && now >= deadline) fail(std::string(operation) + ": timeout");
+        if (!idle && std::chrono::duration_cast<std::chrono::milliseconds>(now - start) >= timeout_)
+            fail(std::string(operation) + ": timeout");
         if (short_poll && now - start < std::chrono::milliseconds(2)) std::this_thread::yield();
         else std::this_thread::sleep_for(idle ? std::chrono::microseconds(1000) : std::chrono::microseconds(50));
     }
 }
 
 void MpiRuntime::broadcast(std::span<std::byte> bytes) {
+    require_active();
     if (bytes.empty() || bytes.size() > max_prompt_bytes) fail("broadcast payload must contain 1 byte..8 MiB");
     MPI_Request request;
     check(MPI_Ibcast(bytes.data(), int(bytes.size()), MPI_BYTE, 0, MPI_COMM_WORLD, &request), "MPI bootstrap broadcast");
@@ -64,6 +68,7 @@ void MpiRuntime::broadcast(std::span<std::byte> bytes) {
 }
 
 void MpiRuntime::broadcast_control(std::span<uint32_t> words) {
+    require_active();
     if (words.empty() || words.size() > 16) fail("control message must contain 1..16 words");
     MPI_Request request;
     check(MPI_Ibcast(words.data(), int(words.size()), MPI_UINT32_T, 0, MPI_COMM_WORLD, &request), "MPI control");
@@ -75,6 +80,7 @@ std::string MpiRuntime::command(const std::string& rank_zero_text) {
 }
 
 std::string MpiRuntime::message(const std::string& rank_zero_text, bool idle) {
+    require_active();
     std::array<uint64_t, 2> header{++sequence_, rank_zero_text.size()};
     if (rank_ == 0 && (rank_zero_text.empty() || rank_zero_text.size() > max_prompt_bytes)) fail("command must contain 1 byte..8 MiB");
     MPI_Request request;
@@ -87,6 +93,7 @@ std::string MpiRuntime::message(const std::string& rank_zero_text, bool idle) {
 }
 
 void MpiRuntime::agree(const std::string& identity) {
+    require_active();
     if (identity.empty() || identity.size() > 4096) fail("workload identity must contain 1..4096 bytes");
     const auto root = message(rank_ == 0 ? identity : "", false);
     int different = root != identity, any = 0;
@@ -97,6 +104,7 @@ void MpiRuntime::agree(const std::string& identity) {
 }
 
 uint64_t MpiRuntime::minimum(uint64_t local) {
+    require_active();
     uint64_t result = 0;
     MPI_Request request;
     check(MPI_Iallreduce(&local, &result, 1, MPI_UINT64_T, MPI_MIN, MPI_COMM_WORLD, &request), "MPI minimum");
@@ -105,22 +113,24 @@ uint64_t MpiRuntime::minimum(uint64_t local) {
 }
 
 void MpiRuntime::gather(std::span<const std::byte> local, std::span<std::byte> result, std::span<const int> sizes) {
+    require_active();
     if (sizes.size() != size_t(size_)) fail("gather needs one byte count per rank");
-    std::vector<int> offsets(size_);
+    gather_offsets_.resize(size_);
     size_t total = 0;
     for (int rank = 0; rank < size_; ++rank) {
         if (sizes[rank] < 0 || size_t(sizes[rank]) > 128 * 1024 * 1024 - total) fail("gather exceeds 128 MiB");
-        offsets[rank] = int(total); total += sizes[rank];
+        gather_offsets_[rank] = int(total); total += sizes[rank];
     }
     if (local.size() != size_t(sizes[rank_]) || result.size() != total) fail("gather byte count mismatch");
-    const void* send = result.data() && local.data() == result.data() + offsets[rank_] ? MPI_IN_PLACE : local.data();
+    const void* send = result.data() && local.data() == result.data() + gather_offsets_[rank_] ? MPI_IN_PLACE : local.data();
     MPI_Request request;
-    check(MPI_Iallgatherv(send, int(local.size()), MPI_BYTE, result.data(), sizes.data(), offsets.data(), MPI_BYTE,
+    check(MPI_Iallgatherv(send, int(local.size()), MPI_BYTE, result.data(), sizes.data(), gather_offsets_.data(), MPI_BYTE,
                          MPI_COMM_WORLD, &request), "MPI gather");
     wait(request, "MPI gather");
 }
 
 void MpiRuntime::finish() {
+    if (finished_) return;
     MPI_Request request;
     check(MPI_Ibarrier(MPI_COMM_WORLD, &request), "MPI shutdown barrier");
     wait(request, "MPI shutdown barrier");

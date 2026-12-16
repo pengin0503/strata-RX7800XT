@@ -440,6 +440,10 @@ bool SuffixDrafter::should_bypass_mtp(int draft_len, bool is_dflash2) const noex
 
 void SuffixDrafter::sync_shadow_sam() {
     if (!sam_holder_) sam_holder_ = std::make_shared<SamHolder>();
+    // Snapshots share a read-only index only while their histories agree.
+    // Retain the bounded SAM's sliding window and match cursor on divergence.
+    if (sam_synced_ != hist_.size() && sam_holder_.use_count() > 1)
+        sam_holder_ = std::make_shared<SamHolder>(*sam_holder_);
     if (sam_synced_ > hist_.size()) {
         sam_holder_->sam.reset();
         sam_synced_ = 0;
@@ -515,7 +519,8 @@ void SuffixDrafter::reset() {
     last_source_ = 0;
     shelf_repeat_noted_ = false;
     sam_synced_ = 0;
-    if (sam_holder_) sam_holder_->sam.reset();
+    if (sam_holder_.use_count() > 1) sam_holder_.reset();
+    else if (sam_holder_) sam_holder_->sam.reset();
 }
 
 uint64_t SuffixDrafter::key_at(size_t end) const {

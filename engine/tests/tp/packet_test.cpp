@@ -34,6 +34,23 @@ int main() try {
     Packet boolean;write(boolean,uint8_t(2));
     refuse([&] { PacketReader q(boolean.bytes());q.boolean(); });
     refuse([&] { Packet large;write(large,std::vector<int>(max_prompt_bytes/sizeof(int),1)); });
+    // A rejected local write must leave an existing frame intact so the
+    // caller can take a smaller fallback without emitting a dangling prefix.
+    Packet packet;
+    write(packet, uint32_t(42));
+    const auto before = packet.bytes();
+    refuse([&] { write(packet, std::string(max_prompt_bytes - sizeof(uint32_t), 'x')); });
+    if (packet.bytes() != before) throw std::runtime_error("oversized string changed the existing packet");
+    refuse([&] { write(packet, std::vector<uint32_t>(max_prompt_bytes / sizeof(uint32_t), 3)); });
+    if (packet.bytes() != before) throw std::runtime_error("oversized vector changed the existing packet");
+    refuse([&] { write(packet, std::pair{uint8_t(7), std::string(max_prompt_bytes, 'x')}); });
+    if (packet.bytes() != before) throw std::runtime_error("failed pair wrote a prefix");
+    write(packet, std::vector<bool>{true, false, true});
+    PacketReader exact(packet.bytes());
+    if (exact.scalar<uint32_t>() != 42 || exact.count() != 3 ||
+        !exact.boolean() || exact.boolean() || !exact.boolean())
+        throw std::runtime_error("packet wrote an unexpected boolean vector");
+    exact.finish();
     std::puts("MPI packet scalars, million token IDs, strings, pairs and malformed frames passed");
     return 0;
 } catch (const std::exception& e) { std::fprintf(stderr,"%s\n",e.what());return 1; }

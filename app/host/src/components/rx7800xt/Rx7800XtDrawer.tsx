@@ -526,6 +526,10 @@ export function Rx7800XtDrawer({
   const [savedOptinFlags, setSavedOptinFlags] = useState<OptinFlagsMap>(() => ({ ...DEFAULT_OPTIN_FLAGS }));
   const [draftOptinFlags, setDraftOptinFlags] = useState<OptinFlagsMap>(() => ({ ...DEFAULT_OPTIN_FLAGS }));
   const [activeFlagsOpen, setActiveFlagsOpen] = useState(true);
+  const [abModel, setAbModel] = useState('');
+  const abModelPath = abModel.trim();
+  const abModelValid = /^\/.+\.mix$/i.test(abModelPath);
+  const abTicket = useRef(0);
   const [abStatus, setAbStatus] = useState<OptinAbStatusResponse | null>(null);
 
   useEffect(() => {
@@ -600,9 +604,20 @@ export function Rx7800XtDrawer({
   );
 
   const loadAbStatus = useCallback(
-    (signal?: AbortSignal) =>
-      loadInto((sig) => api.get<OptinAbStatusResponse>('/api/rx7800xt/optin-ab/status', sig), setAbStatus, signal),
-    [loadInto],
+    async (signal?: AbortSignal) => {
+      const ticket = ++abTicket.current;
+      const sig = signal ?? refreshAbortRef.current?.signal;
+      try {
+        const status = await api.get<OptinAbStatusResponse>('/api/rx7800xt/optin-ab/status', sig);
+        if (mountedRef.current && ticket === abTicket.current && !sig?.aborted) setAbStatus(status);
+      } catch {
+        // A failed refresh must neither stop polling a running job nor enable stale winners.
+        if (mountedRef.current && ticket === abTicket.current && !sig?.aborted) {
+          setAbStatus(prev => prev?.status === 'running' ? prev : null);
+        }
+      }
+    },
+    [],
   );
 
   useEffect(() => {
@@ -634,11 +649,13 @@ export function Rx7800XtDrawer({
   useEffect(() => {
     if (!open || tab !== 'tune' || !abRunning) return;
     const ac = new AbortController();
-    const id = window.setInterval(() => {
-      void loadAbStatus(ac.signal);
-    }, 3000);
+    const pollStatus = async () => {
+      await loadAbStatus(ac.signal);
+      if (!ac.signal.aborted) id = window.setTimeout(pollStatus, 3000);
+    };
+    let id = window.setTimeout(pollStatus, 3000);
     return () => {
-      window.clearInterval(id);
+      window.clearTimeout(id);
       ac.abort();
     };
   }, [open, tab, abRunning, loadAbStatus]);
@@ -1109,16 +1126,24 @@ export function Rx7800XtDrawer({
                     <PanelHead title={t('abSectionTitle')} sub={t('abSectionSub')} icon="bolt" />
                     <Pill tone={abStatusTone(abState)} dot>{t(AB_STATUS_KEYS[abState])}</Pill>
                   </div>
+                  <label className="input-field" style={MT12_STYLE}>
+                    <span>{t('abModelPath')}</span>
+                    <input className="st-input" type="text" value={abModel} disabled={busy || abRunning}
+                      placeholder="/models/model.mix" spellCheck={false} autoComplete="off"
+                      aria-invalid={Boolean(abModelPath && !abModelValid)}
+                      onChange={e => setAbModel(e.target.value)} />
+                  </label>
                   <div className="row" style={ACTION_ROW_STYLE}>
                     <Btn
                       variant="primary"
                       icon="play"
-                      disabled={busy || abRunning}
+                      disabled={busy || abRunning || !abModelValid}
                       aria-busy={busy || abRunning}
                       aria-label={t('abRunBtn')}
                       onClick={() =>
                         void runAction(async () => {
-                          await api.post('/api/rx7800xt/optin-ab/run', { runs: 3 });
+                          const started = await api.post<OptinAbStatusResponse>('/api/rx7800xt/optin-ab/run', { model: abModelPath, runs: 3 });
+                          if (mountedRef.current) setAbStatus(started);
                           await loadAbStatus();
                         }, t('abRunStarted'))
                       }
@@ -1131,7 +1156,8 @@ export function Rx7800XtDrawer({
                       aria-label={t('abDryRunBtn')}
                       onClick={() =>
                         void runAction(async () => {
-                          await api.post('/api/rx7800xt/optin-ab/run', { dryRun: true, runs: 1 });
+                          const started = await api.post<OptinAbStatusResponse>('/api/rx7800xt/optin-ab/run', { dryRun: true, runs: 1, model: abModelValid ? abModelPath : undefined });
+                          if (mountedRef.current) setAbStatus(started);
                           await loadAbStatus();
                         }, t('abDryRunStarted'))
                       }
@@ -1141,7 +1167,7 @@ export function Rx7800XtDrawer({
                     <Btn
                       variant="primary"
                       icon="check"
-                      disabled={busy || abRunning || abWinners.length === 0}
+                      disabled={busy || abState !== 'completed' || abStatus?.dryRun || abWinners.length === 0}
                       aria-busy={busy}
                       aria-label={t('abApplyWinnersBtn')}
                       onClick={() =>

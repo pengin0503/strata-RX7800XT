@@ -8,36 +8,45 @@
                             // (mixed_h and w are rewritten only after this layer's combine, which waits for the peer)
                             cudaStream_t xs = m.cs;
                             if (P.x_stream != nullptr) {
-                                cudaEventRecord(P.ev_x, m.cs);
-                                cudaStreamWaitEvent(P.x_stream, P.ev_x, 0);
+                                if (!pf_copy_ok(cudaEventRecord(P.ev_x, m.cs), err, "peer activation fence")) return false;
+                                if (!pf_copy_ok(cudaStreamWaitEvent(P.x_stream, P.ev_x, 0), err, "peer activation wait")) return false;
                                 xs = P.x_stream;
                             }
-                            if (!P.p2p && P.f16) cudaMemcpyAsync(P.host_x16, m.mixed_h, (size_t) T * N * 2, cudaMemcpyDeviceToHost, xs);
-                            else if (!P.p2p) cudaMemcpyAsync(P.host_x, m.mixed, (size_t) T * N * 4, cudaMemcpyDeviceToHost, xs);
+                            if (!P.p2p) {
+                                const auto rc = P.f16
+                                    ? cudaMemcpyAsync(P.host_x16, m.mixed_h, (size_t) T * N * 2, cudaMemcpyDeviceToHost, xs)
+                                    : cudaMemcpyAsync(P.host_x, m.mixed, (size_t) T * N * 4, cudaMemcpyDeviceToHost, xs);
+                                if (!pf_copy_ok(rc, err, "peer activation download")) return false;
+                            }
                             if (P.sums) {   // the routing weights, and each peer row's routed pair (t * K + k)
-                                cudaMemcpyAsync(P.host_w, m.w, (size_t) T * K * 4, cudaMemcpyDeviceToHost, xs);
+                                if (!pf_copy_ok(cudaMemcpyAsync(P.host_w, m.w, (size_t) T * K * 4, cudaMemcpyDeviceToHost, xs), err, "peer routing weight download")) return false;
                                 for (int64_t i = 0; i < T * K; ++i)
                                     if (const int32_t r = slot_h[(size_t) i]; r >= peer_at) P.host_pair[r - peer_at] = (int32_t) i;
                             }
-                            cudaEventRecord(P.ev_in, xs);
-                            int prevd = 0;
-                            cudaGetDevice(&prevd);
-                            cudaSetDevice(P.dev);
+                            if (!pf_copy_ok(cudaEventRecord(P.ev_in, xs), err, "peer input fence")) return false;
+                            PeerDevice peer_device;
+                            if (!peer_device.enter(P.dev, err)) return false;
+                            const int prevd = peer_device.previous;
                             const cudaStream_t ps = P.s;
-                            cudaStreamWaitEvent(ps, P.ev_in, 0);
-                            if (P.out_pending) { cudaStreamWaitEvent(ps, P.ev_done, 0); P.out_pending = false; }
+                            if (!pf_copy_ok(cudaStreamWaitEvent(ps, P.ev_in, 0), err, "peer input wait")) return false;
+                            if (P.out_pending) {
+                                if (!pf_copy_ok(cudaStreamWaitEvent(ps, P.ev_done, 0), err, "peer output retirement")) return false;
+                                P.out_pending = false;
+                            }
                             pe.mark(kPeMoeIn, ps);
                             if (peer_i8) {
                                 if (P.p2p) {
-                                    cudaMemcpyPeerAsync(P.fr_xq, P.dev, m.fr_xq, prevd, (size_t) T * (size_t) (N / 32) * 36, ps);
+                                    if (!pf_copy_ok(cudaMemcpyPeerAsync(P.fr_xq, P.dev, m.fr_xq, prevd, (size_t) T * (size_t) (N / 32) * 36, ps), err, "peer quantized activation transfer")) return false;
                                 } else {
                                     if (P.f16) f16_to_f32_wide(P.mixed, P.host_x16, T * N, ps);
                                     else copy_f32_wide(P.mixed, P.host_x, T * N, ps);
                                     if (i8_few) strata::kernels::quantize_q8_1_rows(P.mixed, T, N, P.fr_xq, ps);
                                     else strata::kernels::native_expert_i8_quantize(P.mixed, T, N, P.fr_xq, ps);
                                 }
-                            } else if (P.p2p) cudaMemcpyPeerAsync(P.mixed, P.dev, wmma_l ? (const void*) m.mixed_h : (const void*) m.mixed, prevd, (size_t) T * N * (wmma_l ? 2 : 4), ps);
-                            else if (P.f16) f16_to_f32_wide(P.mixed, P.host_x16, T * N, ps);
+                            } else if (P.p2p) {
+                                if (!pf_copy_ok(cudaMemcpyPeerAsync(P.mixed, P.dev, wmma_l ? (const void*) m.mixed_h : (const void*) m.mixed,
+                                                                  prevd, (size_t) T * N * (wmma_l ? 2 : 4), ps), err, "peer activation transfer")) return false;
+                            } else if (P.f16) f16_to_f32_wide(P.mixed, P.host_x16, T * N, ps);
                             else copy_f32_wide(P.mixed, P.host_x, T * N, ps);
                             P.back_at = peer_at;
                             P.back_rows = rows_peer;
@@ -47,7 +56,6 @@
                                                                   cudaMemcpyHostToDevice, ps)
                                                 : P.up_ring.h2d(P.src, src_h + peer_at, (size_t) rows_peer * 4, ps)) !=
                                     cudaSuccess) {
-                                    cudaSetDevice(prevd);
                                     err = "prefill: the peer's routing table upload failed";
                                     return false;
                                 }
@@ -59,40 +67,41 @@
                             if (P.sums) {
                                 copy_f32_wide(P.wk, P.host_w, T * K, ps);
                                 copy_i32(P.pair, P.host_pair, rows_peer, ps);
-                                cudaMemsetAsync(P.sum, 0, (size_t) T * N * 4, ps);
+                                if (!pf_copy_ok(cudaMemsetAsync(P.sum, 0, (size_t) T * N * 4, ps), err, "peer output reset")) return false;
                             }
                             if (P.compact) {
                                 // groups of up to MMQ_GROUP experts and at most G rows, each computed from its own rows
-                                P.groups.clear();
-                                {
-                                    size_t g0 = 0;
-                                    int64_t gr = 0;
-                                    for (size_t j = 0; j < n; ++j) {
-                                        const int64_t c = m.cnt[(size_t) order_peer[j]];
-                                        if (j > g0 && (j - g0 == (size_t) MMQ_GROUP || gr + c > P.G)) { P.groups.push_back({g0, j}); g0 = j; gr = 0; }
-                                        gr += c;
-                                    }
-                                    if (n > g0) P.groups.push_back({g0, n});
+                                const bool hold_streamed = peer_i8 || (tier_sort && lay.native);
+                                if (!peer_group_plan(P.groups, order_peer, m.cnt, on_peer, P.G, MMQ_GROUP,
+                                                     P.pseq, P.pk, l, (size_t) P.RP, hold_streamed)) {
+                                    err = "prefill: invalid peer group rows or stream sequence";
+                                    return false;
                                 }
                                 const size_t ng = P.groups.size();
-                                P.bounds_host.resize(n + 1 + ng * (MMQ_GROUP + 1));
+                                // The absolute prefix is for host grouping only. The I8 route
+                                // transmits only its launch record. For unusually many compact
+                                // groups use a streamed 17-word table instead of overrunning
+                                // a helper stage's borrowed bounds allocation.
+                                const size_t words = peer_i8 ? 0 : ng * (MMQ_GROUP + 1);
+                                const bool stream_bounds = words > P.bounds_capacity;
+                                P.bounds_host.resize(n + 1 + words);
                                 for (size_t j = 0; j < n; ++j) P.bounds_host[j] = m.off[(size_t) order_peer[j]] - (int32_t) peer_at;
                                 P.bounds_host[n] = (int32_t) rows_peer;
-                                for (size_t g2 = 0; g2 < ng; ++g2)
-                                    for (size_t i = 0; i <= MMQ_GROUP; ++i)
-                                        P.bounds_host[n + 1 + g2 * (MMQ_GROUP + 1) + i] =
-                                            P.bounds_host[std::min(P.groups[g2].second, P.groups[g2].first + i)] -
-                                            P.bounds_host[P.groups[g2].first];
+                                int32_t* const relative = P.bounds_host.data() + n + 1;
                                 if (!peer_i8) {
-                                    if (P.p2p || P.bounds_host.size() > PeerPrefill::kHostBounds) {
-                                        if (P.up_ring.h2d(P.bounds, P.bounds_host.data(), P.bounds_host.size() * 4, ps) != cudaSuccess) {   // #1996
-                                            cudaSetDevice(prevd);
-                                            err = "prefill: the peer's group bounds upload failed";
-                                            return false;
+                                    if (P.bounds_capacity < MMQ_GROUP + 1) { err = "prefill: peer group table too small"; return false; }
+                                    for (size_t g2 = 0; g2 < ng; ++g2)
+                                        for (size_t i = 0; i <= MMQ_GROUP; ++i)
+                                            relative[g2 * (MMQ_GROUP + 1) + i] =
+                                                P.bounds_host[std::min(P.groups[g2].second, P.groups[g2].first + i)] -
+                                                P.bounds_host[P.groups[g2].first];
+                                    if (!stream_bounds) {
+                                        if (P.p2p || words > PeerPrefill::kHostBounds) {
+                                            if (!pf_copy_ok(P.up_ring.h2d(P.bounds, relative, words * 4, ps), err, "peer group bounds")) return false;
+                                        } else {
+                                            std::memcpy(P.host_bounds, relative, words * 4);
+                                            copy_i32(P.bounds, P.host_bounds, (int64_t) words, ps);
                                         }
-                                    } else {
-                                        std::memcpy(P.host_bounds, P.bounds_host.data(), P.bounds_host.size() * 4);
-                                        copy_i32(P.bounds, P.host_bounds, (int64_t) P.bounds_host.size(), ps);
                                     }
                                 }
                                 if (P.sums && P.gather) {   // each group's tokens, their row lists in the experts' order
@@ -111,7 +120,6 @@
                                         if (at + need > P.adds_cap) {
                                             for (int32_t t : P.touched) P.tcur[(size_t) t] = 0;
                                             err = "prefill: the peer's group tables overflow";
-                                            cudaSetDevice(prevd);
                                             return false;
                                         }
                                         int32_t* a = P.host_adds + at;   // [tokens nt | starts nt + 1 | rows]
@@ -150,14 +158,13 @@
                                         const uint8_t* bd = nullptr;
                                         int psl = -1;
                                         if (on_peer[(size_t) e] == 2) {   // from the peer's ring
-                                            p_release_to(l, e, ps);
-                                            if (P.pk >= P.pseq_start[(size_t) l + 1] || P.pseq[P.pk].e != e) {
+                                            if (!p_release_to(l, e, ps, pgg_nslots > 0)) return false;
+                                            if (P.pk >= P.p_issued || P.pk >= P.pseq_start[(size_t) l + 1] || P.pseq[P.pk].e != e) {
                                                 err = "prefill: a peer-streamed expert is not next in the peer's ring";
-                                                cudaSetDevice(prevd);
                                                 return false;
                                             }
                                             psl = (int) (P.pk % (size_t) P.RP);
-                                            cudaStreamWaitEvent(ps, P.pcopied[(size_t) psl], 0);
+                                            if (!pf_copy_ok(cudaStreamWaitEvent(ps, P.pcopied[(size_t) psl], 0), err, "peer copied slot wait")) return false;
                                             bd = P.pstage[(size_t) psl];
                                             ++P.pk;
                                             ++P.ps_experts;
@@ -179,8 +186,8 @@
                                             mmq::gather_strata_q2(bd, P.grp_gu + q * mmq_gub, P.grp_d + q * mmq_db, ps);
                                         }
                                         if (psl >= 0 && !pgg_now && !peer_i8) {   // the slot is free once gathered
-                                            cudaEventRecord(P.pused[(size_t) psl], ps);
-                                            p_issue_until(P.pk + (size_t) P.RP);
+                                            if (!pf_copy_ok(cudaEventRecord(P.pused[(size_t) psl], ps), err, "peer slot release")) return false;
+                                            if (!p_issue_until(P.pk + (size_t) P.RP)) return false;
                                         }
                                     }
                                     if (pgg_now && pgg.n > 0) {
@@ -194,25 +201,28 @@
                                             }
                                         }
                                         for (int i = 0; i < pgg_nslots; ++i)
-                                            cudaEventRecord(P.pused[(size_t) pgg_slots[i]], ps);
-                                        if (pgg_nslots > 0) p_issue_until(P.pk + (size_t) P.RP);
+                                            if (!pf_copy_ok(cudaEventRecord(P.pused[(size_t) pgg_slots[i]], ps), err, "peer slot release")) return false;
+                                        if (pgg_nslots > 0 && !p_issue_until(P.pk + (size_t) P.RP)) return false;
                                     }
                                     const int64_t r0 = P.bounds_host[j0], nr = P.bounds_host[j1] - r0;
                                     if (nr <= 0) {
                                         if (peer_i8) {
                                             for (int i = 0; i < pgg_nslots; ++i)
-                                                cudaEventRecord(P.pused[(size_t) pgg_slots[i]], ps);
-                                            if (pgg_nslots > 0) p_issue_until(P.pk + (size_t) P.RP);
+                                                if (!pf_copy_ok(cudaEventRecord(P.pused[(size_t) pgg_slots[i]], ps), err, "peer slot release")) return false;
+                                            if (pgg_nslots > 0 && !p_issue_until(P.pk + (size_t) P.RP)) return false;
                                         }
                                         continue;
                                     }
-                                    const int32_t* rel = P.bounds + n + 1 + g2 * (MMQ_GROUP + 1);
+                                    const size_t offset = g2 * (MMQ_GROUP + 1);
+                                    if (stream_bounds && !pf_copy_ok(P.up_ring.h2d(P.bounds, relative + offset,
+                                            (MMQ_GROUP + 1) * 4, ps), err, "peer group window")) return false;
+                                    const int32_t* rel = peer_i8 ? nullptr : P.bounds + (stream_bounds ? 0 : offset);
                                     if (!pgg_now && !peer_i8) {
-                                        cudaMemsetAsync(P.grp_gu + (size_t) ngx * mmq_gub, 0, MMQ_TAIL, ps);
-                                        cudaMemsetAsync(P.grp_d + (size_t) ngx * mmq_db, 0, MMQ_TAIL, ps);
+                                        if (!pf_copy_ok(cudaMemsetAsync(P.grp_gu + (size_t) ngx * mmq_gub, 0, MMQ_TAIL, ps), err, "peer gate/up tail clear")) return false;
+                                        if (!pf_copy_ok(cudaMemsetAsync(P.grp_d + (size_t) ngx * mmq_db, 0, MMQ_TAIL, ps), err, "peer down tail clear")) return false;
                                     }
                                     const int b = (int) (g2 & 1);
-                                    if (P.dm_live[b]) cudaStreamWaitEvent(ps, P.ev_dm[b], 0);   // its last rows have left
+                                    if (P.dm_live[b] && !pf_copy_ok(cudaStreamWaitEvent(ps, P.ev_dm[b], 0), err, "peer row reuse")) return false;   // its last rows have left
                                     if (peer_i8) {
                                         uint8_t rec_h[strata::prefill::i8grp::kRecBytes] = {};
                                         for (int i = 0; i < ngx; ++i) {
@@ -226,7 +236,6 @@
                                         std::memcpy(rec_h + strata::prefill::i8grp::kRecN, &ngx, 4);
                                         if (!strata::kernels::native_expert_i8_put_record(P.i8_rec, rec_h, strata::prefill::i8grp::kRecBytes, ps)) {
                                             err = "prefill: the peer int8 expert record upload failed";
-                                            cudaSetDevice(prevd);
                                             return false;
                                         }
                                         if (i8_few) {
@@ -243,8 +252,8 @@
                                                 P.ident, P.src + r0, ngx, nr, P.fr_xq, (void*) P.GU_g, P.Dm_b[b], ps);
                                         }
                                         for (int i = 0; i < pgg_nslots; ++i)
-                                            cudaEventRecord(P.pused[(size_t) pgg_slots[i]], ps);
-                                        if (pgg_nslots > 0) p_issue_until(P.pk + (size_t) P.RP);
+                                            if (!pf_copy_ok(cudaEventRecord(P.pused[(size_t) pgg_slots[i]], ps), err, "peer slot release")) return false;
+                                        if (pgg_nslots > 0 && !p_issue_until(P.pk + (size_t) P.RP)) return false;
                                     } else if (wmma_l) {
                                         gather_rows16((const uint16_t*) P.mixed, P.src + r0, (uint16_t*) P.Xq_g, nr, N, ps);
                                         const bool ok1 = strata::kernels::gemm_iq_f16_grouped(
@@ -256,7 +265,6 @@
                                             (int) maxr, P.Dm_b[b], (int) N, ps);
                                         if (!ok1 || !ok2) {
                                             err = "prefill: the peer WMMA expert tiles could not launch";
-                                            cudaSetDevice(prevd);
                                             return false;
                                         }
                                     } else {
@@ -289,15 +297,16 @@
                                                              P.pair + P.bounds_host[j], P.bounds_host[j + 1] - P.bounds_host[j], ps);
                                         continue;
                                     }
-                                    cudaEventRecord(P.ev_grp[g2 % PeerPrefill::kGrpEv], ps);
-                                    cudaStreamWaitEvent(P.s_out, P.ev_grp[g2 % PeerPrefill::kGrpEv], 0);
-                                    if (P.p2p)
-                                        cudaMemcpyPeerAsync(m.Dm + (size_t) (peer_at + r0) * N, prevd, P.Dm_b[b], P.dev,
-                                                            (size_t) nr * N * 4, P.s_out);
-                                    else   // the primary reads them when it combines (below)
-                                        cudaMemcpyAsync(P.host_rows + (size_t) r0 * N, P.Dm_b[b], (size_t) nr * N * 4,
-                                                        cudaMemcpyDeviceToHost, P.s_out);
-                                    cudaEventRecord(P.ev_dm[b], P.s_out);
+                                    if (!pf_copy_ok(cudaEventRecord(P.ev_grp[g2 % PeerPrefill::kGrpEv], ps), err, "peer group fence")) return false;
+                                    if (!pf_copy_ok(cudaStreamWaitEvent(P.s_out, P.ev_grp[g2 % PeerPrefill::kGrpEv], 0), err, "peer group wait")) return false;
+                                    if (P.p2p) {
+                                        if (!pf_copy_ok(cudaMemcpyPeerAsync(m.Dm + (size_t) (peer_at + r0) * N, prevd, P.Dm_b[b], P.dev,
+                                                            (size_t) nr * N * 4, P.s_out), err, "peer output transfer")) return false;
+                                    } else {   // the primary reads them when it combines (below)
+                                        if (!pf_copy_ok(cudaMemcpyAsync(P.host_rows + (size_t) r0 * N, P.Dm_b[b], (size_t) nr * N * 4,
+                                                        cudaMemcpyDeviceToHost, P.s_out), err, "peer row download")) return false;
+                                    }
+                                    if (!pf_copy_ok(cudaEventRecord(P.ev_dm[b], P.s_out), err, "peer row retirement")) return false;
                                     P.dm_live[b] = true;
                                 }
                             } else {
@@ -309,9 +318,9 @@
                                     for (size_t i = 0; i <= MMQ_GROUP; ++i)
                                         P.bounds_host[n + 1 + g2 * (MMQ_GROUP + 1) + i] =
                                             P.bounds_host[std::min(n, g2 * MMQ_GROUP + i)] - P.bounds_host[g2 * MMQ_GROUP];
+                                if (P.bounds_host.size() > P.bounds_capacity) { err = "prefill: peer bounds capacity exceeded"; return false; }
                                 if (P.p2p || P.bounds_host.size() > PeerPrefill::kHostBounds) {
                                     if (P.up_ring.h2d(P.bounds, P.bounds_host.data(), P.bounds_host.size() * 4, ps) != cudaSuccess) {   // #1996
-                                        cudaSetDevice(prevd);
                                         err = "prefill: the peer's group bounds upload failed";
                                         return false;
                                     }
@@ -337,8 +346,8 @@
                                     const int64_t r0 = P.bounds_host[j0], nr = P.bounds_host[j + 1] - r0;
                                     int64_t maxr = 0;
                                     for (size_t i = j0; i <= j; ++i) maxr = std::max<int64_t>(maxr, m.cnt[(size_t) order_peer[i]]);
-                                    cudaMemsetAsync(P.grp_gu + (size_t) ngx * mmq_gub, 0, MMQ_TAIL, ps);
-                                    cudaMemsetAsync(P.grp_d + (size_t) ngx * mmq_db, 0, MMQ_TAIL, ps);
+                                    if (!pf_copy_ok(cudaMemsetAsync(P.grp_gu + (size_t) ngx * mmq_gub, 0, MMQ_TAIL, ps), err, "peer gate/up tail clear")) return false;
+                                    if (!pf_copy_ok(cudaMemsetAsync(P.grp_d + (size_t) ngx * mmq_db, 0, MMQ_TAIL, ps), err, "peer down tail clear")) return false;
                                     mmq::Product gu;
                                     gu.w = P.grp_gu; gu.type = mmq_gt; gu.w_rows = kFF2; gu.w_cols = N; gu.expert_bytes = mmq_gub;
                                     gu.n = ngx; gu.xq = P.Xq; gu.bounds = P.bounds + j0; gu.ids = P.ident;
@@ -356,10 +365,10 @@
                                     dn.ld_dst = N;
                                     P.run_ctx->run(dn, ps);
                                     if (P.out_pipe && nr > 0) {   // this group's rows go back while the next group computes
-                                        cudaEventRecord(P.ev_grp[g2 % PeerPrefill::kGrpEv], ps);
-                                        cudaStreamWaitEvent(P.s_out, P.ev_grp[g2 % PeerPrefill::kGrpEv], 0);
-                                        cudaMemcpyPeerAsync(m.Dm + (size_t) (peer_at + r0) * N, prevd, P.Dm + (size_t) r0 * N,
-                                                            P.dev, (size_t) nr * N * 4, P.s_out);
+                                        if (!pf_copy_ok(cudaEventRecord(P.ev_grp[g2 % PeerPrefill::kGrpEv], ps), err, "peer group fence")) return false;
+                                        if (!pf_copy_ok(cudaStreamWaitEvent(P.s_out, P.ev_grp[g2 % PeerPrefill::kGrpEv], 0), err, "peer group wait")) return false;
+                                        if (!pf_copy_ok(cudaMemcpyPeerAsync(m.Dm + (size_t) (peer_at + r0) * N, prevd, P.Dm + (size_t) r0 * N,
+                                                            P.dev, (size_t) nr * N * 4, P.s_out), err, "peer output transfer")) return false;
                                     }
                                 }
                             }
@@ -367,29 +376,28 @@
                             if (P.sums) {   // the sums go back: T x N
                                 if (P.f16) {
                                     sums_to_f16(P.sum, P.sum16, T * N, ps);
-                                    cudaMemcpyAsync(P.host_sum16, P.sum16, (size_t) T * N * 2, cudaMemcpyDeviceToHost, ps);
+                                    if (!pf_copy_ok(cudaMemcpyAsync(P.host_sum16, P.sum16, (size_t) T * N * 2, cudaMemcpyDeviceToHost, ps), err, "peer FP16 sum download")) return false;
                                 } else {
-                                    cudaMemcpyAsync(P.host_sum, P.sum, (size_t) T * N * 4, cudaMemcpyDeviceToHost, ps);
+                                    if (!pf_copy_ok(cudaMemcpyAsync(P.host_sum, P.sum, (size_t) T * N * 4, cudaMemcpyDeviceToHost, ps), err, "peer sum download")) return false;
                                 }
-                                cudaEventRecord(P.ev_done, ps);
+                                if (!pf_copy_ok(cudaEventRecord(P.ev_done, ps), err, "peer output fence")) return false;
                                 P.out_pending = true;
                             } else if (P.out_pipe) {
-                                cudaEventRecord(P.ev_done, P.s_out);
+                                if (!pf_copy_ok(cudaEventRecord(P.ev_done, P.s_out), err, "peer output fence")) return false;
                                 P.out_pending = true;
                             } else {
-                                cudaMemcpyPeerAsync(m.Dm + (size_t) peer_at * N, prevd, P.Dm, P.dev, (size_t) rows_peer * N * 4, ps);
-                                cudaEventRecord(P.ev_done, ps);
+                                if (!pf_copy_ok(cudaMemcpyPeerAsync(m.Dm + (size_t) peer_at * N, prevd, P.Dm, P.dev, (size_t) rows_peer * N * 4, ps), err, "peer output transfer")) return false;
+                                if (!pf_copy_ok(cudaEventRecord(P.ev_done, ps), err, "peer output fence")) return false;
                             }
                             pe.mark(kPeIdle, ps);
-                            cudaSetDevice(prevd);
+                            if (!peer_device.restore(err)) return false;
                             ++P.layers;
                             P.experts += (int64_t) n;
                             P.rows += rows_peer;
                         }
                         if (ps_on) {   // multi-GPU: this layer's peer-ring entries the routing did not pick give their slots back
-                            int pd = 0;
-                            cudaGetDevice(&pd);
-                            cudaSetDevice(m.pp->dev);
-                            p_release_to(l, (int32_t) m.g->n_expert, m.pp->s);
-                            cudaSetDevice(pd);
+                            PeerDevice peer_device;
+                            if (!peer_device.enter(m.pp->dev, err) ||
+                                !p_release_to(l, (int32_t) m.g->n_expert, m.pp->s) ||
+                                !peer_device.restore(err)) return false;
                         }

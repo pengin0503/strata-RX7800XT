@@ -778,15 +778,27 @@ def _prompt_csv(ids, *, prefix="", suffix="", native=False):
     retain int() conversion for bool, numerical-library scalars and text.
     """
     it = iter(ids)
+    numeric = native and isinstance(ids, memoryview) and ids.readonly and ids.format == "i" and len(ids) >= 512
     enveloped = bool(prefix or suffix)
     parts = [prefix] if enveloped else []
     while True:
         bounded = itertools.islice(it, 4096)
-        block = list(map(str, bounded)) if native else [str(t if type(t) is int else int(t)) for t in bounded]
+        if numeric:
+            block = list(bounded)
+            if len(block) >= 512:
+                # The view supplies exact Python ints. The C JSON encoder's
+                # compact integer array, minus brackets, is the same CSV.
+                # Never put generic values (bool, __int__, etc.) on this path.
+                line = _COMPACT_JSON_ENCODER.encode(block)[1:-1]
+            else:
+                line = ",".join(map(str, block))
+        else:
+            block = list(map(str, bounded)) if native else [str(t if type(t) is int else int(t)) for t in bounded]
+            line = ",".join(block)
         if block:
             if enveloped and len(parts) > 1:
                 parts.append(",")
-            parts.append(",".join(block))
+            parts.append(line)
         if len(block) < 4096:
             if enveloped:
                 parts.append(suffix)

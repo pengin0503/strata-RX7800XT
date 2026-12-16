@@ -125,8 +125,10 @@
                     // STRATA_SELECT_OLD=1: the warp kernel
                     const bool old_sel = run_select_old;
                     const int64_t identity_rows = tp_on ? 0 : dense_qsa_prefix;
-                    const bool page_trial = page_wave_mode >= 0 && T >= 256 && T <= 65535 &&
-                        !tp_on && !st.kv_rot && !st.kv_hybrid && st.kv_int8 && !st.kv_q4;
+                    const bool paged_trial = m.kv_paged && m.kv_strict_pages && s.page_size == 4 && s.idx_block == 4 &&
+                        s.idx_top_k == 2048 && m.cap == 2051 && !st.host.cold.active();
+                    const bool page_trial = qsa_prefill_wave_requested(page_wave_mode, T, run_prompt_attn_old) &&
+                        (!m.kv_paged || paged_trial) && !tp_on && !st.kv_rot && !st.kv_hybrid && st.kv_int8 && !st.kv_q4;
                     const bool implicit_dense = page_trial && page_wave_mode == 1 && identity_rows > 0;
                     if (!implicit_dense) dense_qsa.emit(m, s, m.steps_dev, identity_rows);
                     for (int64_t next = identity_rows; next < T;) {
@@ -323,7 +325,18 @@
                     const bool old_attn = run_prompt_attn_old;
                     const int64_t ld_a = run_pf_pad && T >= std::max<int64_t>(run_pf_switch_min_t, 64) ? ZV + ZV_PAD : 0;
                     if (m.kv_paged) {
-                        if (!run_qsa_paged_attn(m, st, s, T, p0, ld_a, old_attn, run_qsa_fuse_gate, true, cs, err, {m.steps_host.data(), m.steps_dev})) return false;
+                        PagedQsaWave page_use{page_wave_mode, implicit_dense ? identity_rows : 0, &dense_qsa};
+                        if (!run_qsa_paged_attn(m, st, s, T, p0, ld_a, old_attn, run_qsa_fuse_gate, true, cs, err,
+                            {m.steps_host.data(), m.steps_dev}, page_trial ? &page_use : nullptr)) return false;
+                        if (page_trial) {
+                            const char* probe = std::getenv("STRATA_PF_KV_AB_PROBE");
+                            if (probe && !std::strcmp(probe, "1"))
+                                std::fprintf(stderr, "strata prefill: QSA paged wave mode=%d layer=%lld pos=%lld rows=%lld "
+                                                     "dense=%lld omitted=%lld groups=%lld ran=%lld covered=%lld gated=%d\n",
+                                    page_wave_mode, (long long) l, (long long) p0, (long long) T,
+                                    (long long) identity_rows, (long long) page_use.deferred, (long long) page_use.groups,
+                                    (long long) page_use.ran, (long long) page_use.covered, int(run_qsa_fuse_gate));
+                        }
                         pt.mark(kPfQsa, cs);
                     } else {
                         const bool gate_asked = !st.kv_rot && !st.kv_hybrid && run_qsa_fuse_gate;

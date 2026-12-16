@@ -12,6 +12,19 @@ from serve import server
 
 
 class PromptWire(unittest.TestCase):
+    def test_wide_native_csv_formats_in_bounded_numeric_blocks(self):
+        from array import array
+
+        xs = [-2147483648, -19, 0, 2147483647] * 1024 + [17] * 4096 + [-5]
+        view = memoryview(array("i", xs)).toreadonly()
+        expected = "GEN 12 " + ",".join(map(str, xs)) + "\n"
+        encoder = server._COMPACT_JSON_ENCODER
+        with mock.patch.object(encoder, "encode", wraps=encoder.encode) as encode:
+            self.assertEqual(server._prompt_csv(view, native=True, prefix="GEN 12 ", suffix="\n"), expected)
+        self.assertEqual([len(c.args[0]) for c in encode.call_args_list], [4096, 4096])
+        self.assertEqual(server._prompt_csv([True, "02", 3.5]), "1,2,3")
+        self.assertEqual(server._prompt_csv(view[0:0], native=True, prefix="G", suffix="\n"), "G\n")
+
     def test_cancel_before_stale_miss_never_replays(self):
         e = self.engine()
         e._prompt_wire = server._PromptWire(e.proc)

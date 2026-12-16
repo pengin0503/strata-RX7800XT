@@ -103,6 +103,8 @@ void Prefill::lm_release() {
     m.lm.S = 0;
     m.lm.qsa_steps = nullptr;
     m.lm.qsa_steps_probe = false;
+    m.lm.hc_ffn_up = nullptr;
+    m.lm.hc_up_views_mode = -1;
 }
 
 int64_t Prefill::lm_prepare(int64_t n, std::string& why, int64_t cap) {
@@ -258,11 +260,29 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, int64_t cap) {
     }
     if (lb.dev != nullptr) lm_release();
     const uint64_t bytes = dev_bytes(s_use, r_dev);
+    constexpr uint64_t hc_view_elements = uint64_t(D) * LR;
+    int hc_views_mode = -1;
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+    const int requested_hc_views = strata::prefill::lm_hc_up_view_mode(std::getenv("STRATA_PF_LM_HC_UP_VIEWS"));
+    if (requested_hc_views >= 0 && !split && m.hc_fp16_up && m.wt->report().hc_compact_up_elements &&
+        m.ss->hc_fp16_view_elements == hc_view_elements) {
+        cudaDeviceProp prop{};
+        if (cached_device_properties(m.device, prop) && prop.warpSize == 32 &&
+            strata::kernels::gfx_arch_is(prop.gcnArchName, "gfx1101")) hc_views_mode = requested_hc_views;
+    }
+#endif
+    constexpr uint64_t hc_view_bytes = (hc_view_elements * sizeof(uint16_t) + 255) & ~uint64_t(255);
+    uint64_t hc_extra = strata::prefill::lm_hc_up_view_bytes(hc_views_mode, hc_views_mode >= 0, s_use, m.T,
+        hc_view_bytes, bytes, uint64_t(room));
     void* d = nullptr;
-    if (cudaMalloc(&d, bytes) != cudaSuccess) {
-        cudaGetLastError();
-        why = "the super-chunk's buffers (" + std::to_string(bytes >> 20) + " MiB) do not fit";
-        return 0;
+    if (cudaMalloc(&d, bytes + hc_extra) != cudaSuccess) {
+        (void) cudaGetLastError();
+        if (!hc_extra || cudaMalloc(&d, bytes) != cudaSuccess) {
+            (void) cudaGetLastError();
+            why = "the super-chunk's buffers (" + std::to_string(bytes >> 20) + " MiB) do not fit";
+            return 0;
+        }
+        hc_extra = 0;  // Optional scratch must not turn a fitting layer-major walk into a different path.
     }
     lb.dev = d;
     uint8_t* q = (uint8_t*) d;
@@ -280,6 +300,8 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, int64_t cap) {
     lb.xa = fz ? carve_b(fused::act_bytes(s_use, N)) : nullptr;
     lb.qsa_steps = qsa_steps_reuse ? reinterpret_cast<int32_t*>(carve_b(size_t(s_use) * step_bytes)) : nullptr;
     lb.qsa_steps_probe = qsa_steps_probe;
+    lb.hc_ffn_up = hc_extra ? reinterpret_cast<uint16_t*>(carve_b(hc_extra)) : nullptr;
+    lb.hc_up_views_mode = hc_views_mode;
     for (int b = 0; b < 2; ++b)
         for (cudaEvent_t* e : {&lb.ev_in[b], &lb.ev_done[b], &lb.ev_out[b]})
             if (*e == nullptr && cudaEventCreateWithFlags(e, cudaEventDisableTiming) != cudaSuccess) {

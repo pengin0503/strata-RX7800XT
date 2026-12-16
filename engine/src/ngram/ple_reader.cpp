@@ -1821,6 +1821,21 @@ const uint8_t* PleReader::ram_row_ptr(uint32_t row) const {
 }
 uint32_t PleReader::row_bytes() const { return impl_->row_bytes; }
 
+bool PleReader::prefetch_resident(const uint32_t* rows, size_t n) {
+    Impl& m = *impl_;
+    std::unique_lock<std::mutex> lk(m.mu, std::defer_lock);
+    if (m.shared) lk.lock();
+    if (!m.ram_table || !m.error.empty() || !rows || n == 0 || n > 256) return false;
+    m.stats.requests += n;
+    for (size_t i = 0; i < n; ++i) {
+        if (rows[i] < m.n_rows) {
+            ++m.stats.cache_hits;
+            prefetch_row_lines(m.ram_table + static_cast<uint64_t>(rows[i]) * m.row_bytes, m.row_bytes);
+        }
+    }
+    return true;
+}
+
 bool PleReader::decode_resident(const uint32_t* rows, size_t n, float* out, size_t dim, uint32_t rb,
                                 float scale, void (*decode)(const uint8_t*, float, float*)) {
     Impl& m = *impl_;

@@ -440,15 +440,43 @@ int identity_stage_parity(bool page_wave) {
             k::qsa_prompt_attn_page_wave(q_d,p,sel_d,steps_d,cap,s,ad,nq,nullptr,2)) return 1;
     }
     for (int gate = 0; gate < 2; ++gate) {
-        for (int mode = 0; mode < 2; ++mode) {
+        // Check each matched path at full width, then replay mode 1
+        // over subgroups down to one row with the original logical T.
+        for (int pass = 0; pass < (page_wave ? 3 : 2); ++pass) {
+            const int mode = pass > 0;
             auto* out = gate ? nullptr : mode ? bd : ad;
             auto* hf = gate ? mode ? bhd : ahd : nullptr;
             auto* gate_input = gate ? qf_d : nullptr;
             if (page_wave) {
-                if (!k::qsa_prompt_attn_page_wave(q_d,p,mode ? candidate_ids : sel_d,steps_d,cap,s,out,
-                        nq,nullptr,mode,gate_input,hf,gate ? dim : 0)) return 1;
+                for (int at = 0; at < nq;) {
+                    const int n = pass == 2 ? std::min(1 + at % 31, nq - at) : nq;
+                    const auto off = size_t(at) * dim;
+                    if (!k::qsa_prompt_attn_page_wave(q_d+off,p,(mode ? candidate_ids : sel_d)+size_t(at)*cap,
+                            steps_d+at*k::kStepCount,cap,s,out ? out+off : nullptr,n,nullptr,mode,
+                            gate_input ? gate_input+2*off : nullptr,hf ? hf+off : nullptr,gate ? dim : 0,nq)) return 1;
+                    at += n;
+                }
             } else if (!k::qsa_prompt_attn_identity_stage(q_d,p,sel_d,steps_d,cap,s,out,
                         nq,cells-nq,proof,nullptr,mode,gate_input,hf,gate ? dim : 0)) return 1;
+            if (pass == 1 && page_wave) {
+                ck(cudaDeviceSynchronize(), "full-width page wave");
+                if (gate) {
+                    ck(cudaMemcpy(ah.data(), ahd, ah.size()*2, cudaMemcpyDeviceToHost), "reference gate");
+                    ck(cudaMemcpy(bh.data(), bhd, bh.size()*2, cudaMemcpyDeviceToHost), "candidate gate");
+                    if (ah != bh) return 1;
+                    // A skipped subgroup must not inherit a passing value.
+                    for (auto& x : bh) x ^= 0xffffu;
+                    ck(cudaMemcpy(bhd, bh.data(), bh.size()*2, cudaMemcpyHostToDevice), "poison split gate");
+                } else {
+                    ck(cudaMemcpy(a.data(), ad, a.size()*4, cudaMemcpyDeviceToHost), "reference attention");
+                    ck(cudaMemcpy(b.data(), bd, b.size()*4, cudaMemcpyDeviceToHost), "candidate attention");
+                    if (std::memcmp(a.data(), b.data(), a.size()*4) != 0) return 1;
+                    // Byte-complement every float, including zeros or NaNs.
+                    auto* raw = reinterpret_cast<unsigned char*>(b.data());
+                    for (size_t i = 0; i < b.size()*sizeof(float); ++i) raw[i] ^= 0xffu;
+                    ck(cudaMemcpy(bd, b.data(), b.size()*4, cudaMemcpyHostToDevice), "poison split attention");
+                }
+            }
         }
         ck(cudaDeviceSynchronize(), "prompt attention mapping");
         if (gate) {

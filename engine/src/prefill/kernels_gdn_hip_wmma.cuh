@@ -1075,27 +1075,33 @@ bool gdn_fused_impl(float* history, const float* qkv, const float* conv_w, float
         bundle = gdn_bundle_route(std::getenv("STRATA_PF_GDN_CONV_BUNDLE"), (arch_bits & 8u) != 0,
                                   rdna3_wmma_swizzle_enabled(), gdn_chunked_split_on(), T, HK, HV);
     const char* inline_opt = job ? std::getenv("STRATA_PF_GDN_GRAM_GATE") : nullptr;
-    if (inline_opt && use_gfx11 && !use_bf16_mma && S == 128 && HK == 16 && HV == 32 &&
-        bundle != GdnOnceRoute::once) {
+    if (inline_opt && use_gfx11 && !use_bf16_mma && S == 128 && HK == 16 && HV == 32) {
         const bool swizzle = rdna3_wmma_swizzle_enabled(), split = gdn_chunked_split_on();
         const bool gfx = (arch_bits & 8u) != 0;
         planned = gdn_factor_modes(gfx, swizzle, split, T);
         preplanned = &planned;
         gram_gate = gdn_gram_gate_route(inline_opt, gfx, swizzle, split, T, HK, HV,
-                                        planned.gram, planned.decay, planned.factors, bundle);
+                                        planned.gram, planned.decay, planned.factors);
     }
     if (bundle == GdnOnceRoute::once) {
         const bool tail = T % CONV_TILE != 0;
-        if (norm == GdnOnceRoute::once) {
-            if (tail)
-                gdn_conv_bundle_kernel<true, true><<<conv_grid, 128, 0, s>>>(history, qkv, conv_w, h16, T, l2eps, *job);
-            else
-                gdn_conv_bundle_kernel<false, true><<<conv_grid, 128, 0, s>>>(history, qkv, conv_w, h16, T, l2eps, *job);
-        } else if (tail) {
-            gdn_conv_bundle_kernel<true><<<conv_grid, 128, 0, s>>>(history, qkv, conv_w, h16, T, l2eps, *job);
-        } else {
-            gdn_conv_bundle_kernel<false><<<conv_grid, 128, 0, s>>>(history, qkv, conv_w, h16, T, l2eps, *job);
-        }
+        // Gram owns gate+beta only when the actual factor-producing path
+        // was admitted. The convolution still owns history exactly once.
+        const auto conv = [&](auto writes_gates) {
+            constexpr bool WriteGates = decltype(writes_gates)::value;
+            if (norm == GdnOnceRoute::once) {
+                if (tail)
+                    gdn_conv_bundle_kernel<true, true, WriteGates><<<conv_grid, 128, 0, s>>>(history, qkv, conv_w, h16, T, l2eps, *job);
+                else
+                    gdn_conv_bundle_kernel<false, true, WriteGates><<<conv_grid, 128, 0, s>>>(history, qkv, conv_w, h16, T, l2eps, *job);
+            } else if (tail) {
+                gdn_conv_bundle_kernel<true, false, WriteGates><<<conv_grid, 128, 0, s>>>(history, qkv, conv_w, h16, T, l2eps, *job);
+            } else {
+                gdn_conv_bundle_kernel<false, false, WriteGates><<<conv_grid, 128, 0, s>>>(history, qkv, conv_w, h16, T, l2eps, *job);
+            }
+        };
+        if (gram_gate == GdnOnceRoute::once) conv(std::false_type{});
+        else conv(std::true_type{});
     } else
 #endif
     {

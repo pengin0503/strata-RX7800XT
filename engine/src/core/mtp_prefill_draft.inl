@@ -181,7 +181,13 @@ bool MtpDrafter::capture_round(int T, bool coupled, std::string& err) {
     const MappedCopy in[7] = {{tok_, m_tok_, T}, {step_, m_step_, (int64_t) T * 4}, {pos_, m_pos_, T * NH},
                               {row_, m_row_, 2}, {Rin_, window_R_, T * HCN}, {step_ + ra * 4, m_step_ + ra * 4, 4},
                               {pos_ + ra * NH, m_pos_ + ra * NH, NH}};
-    const float* residual = flow.stage(in, cs_);
+    const float* residual = window_R_;
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+    if (flow.direct && serial_meta_mode_ == MtpFrontTrial::Candidate)
+        mtp_serial_inputs(m_tok_, m_step_, T, max_t_, (int) NH, tok_, step_, pos_, cs_);
+    else
+#endif
+        residual = flow.stage(in, cs_);
     MtpFrontTrial qkv = MtpFrontTrial::None, shared_q81 = MtpFrontTrial::None;
     const bool observe_shared = !coupled && !force_on_ && shared_q81_requested_ != MtpFrontTrial::None;
     const bool observe_attention = !coupled && !force_on_ && mtp_live_attention_probe() != MtpFrontTrial::None;
@@ -231,7 +237,12 @@ bool MtpDrafter::capture_step(int j, bool coupled, std::string& err) {
     if (!eager && cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) { err = "mtp: begin capture"; return false; }
     const MappedCopy in[2] = {{step_ + row * 4, m_step_ + row * 4, 4},
                               {pos_ + row * g_->n_head, m_pos_ + row * g_->n_head, g_->n_head}};
-    copy_from_mapped_multi(in, 2, cs_);
+    // The direct serial round records these disjoint future slots once.
+    // Forced/pipelined and coupled graphs still stage their own records.
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+    if (!flow.direct || serial_meta_mode_ != MtpFrontTrial::Candidate)
+#endif
+        copy_from_mapped_multi(in, 2, cs_);
     coupled_rec_ = coupled;
     coupled_j_ = j;
     g_mp.base = j < kMpGraphs ? j : -1;
@@ -643,8 +654,10 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
     const Clock::time_point t0 = Clock::now();
     const int64_t NH = g_->n_head;
     std::copy_n(tokens, T, h_tok_);
-    if (joined_pair) {
+    const bool use_serial_metadata = direct_rows_ && !cp && !joined_pair && serial_meta_mode_ == MtpFrontTrial::Candidate;
+    if (joined_pair || use_serial_metadata) {
         h_step_[0] = (int32_t) p;
+        if (use_serial_metadata) h_step_[1] = max_steps;
     } else {
         for (int t = 0; t < T; ++t) stage_step_pos(h_step_, h_pos_, NH, t, p + t);
         if (MtpRowFlow{direct_rows_ && !cp, T}.needs_tail_record())
@@ -884,6 +897,15 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
     if (direct_rows_ && !cp && n > 0) {
         static const int marker = std::fprintf(stderr, "strata mtp: direct residual rows\n");
         (void) marker;
+    }
+    if (serial_meta_probe_ && direct_rows_ && !cp && !joined_pair && neural_steps > 0 && neural_steps < 8 &&
+        std::all_of(drafts, drafts + neural_steps, [&](int32_t id) { return id >= 0 && id < n_vocab_; })) {
+        const int mode = use_serial_metadata ? 1 : 0;
+        static std::atomic<bool> noted[2][8][7]{};
+        auto& seen = noted[mode][T - 1][neural_steps - 1];
+        if (!seen.load(std::memory_order_relaxed) && !seen.exchange(true, std::memory_order_relaxed))
+            std::fprintf(stderr, "strata mtp: serial metadata mode=%d rows=%d neural=%d copy_nodes=%d\n",
+                         mode, T, neural_steps, mode ? 1 : neural_steps);
     }
     if (!distill_cap && mtp_adaptive_spec_enabled()) adaptive_spec_.record(p, n);
     if (unused_probability_mode_ >= 0) {

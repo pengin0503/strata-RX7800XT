@@ -463,6 +463,15 @@ mtp_pair_inputs_kernel(MtpPairLayout layout, const int32_t* ids, const int32_t* 
     const int32_t p = __shfl(lane == 0 ? *base : 0, 0, 32);
     layout.stage_lane(lane, p, ids, tokens, step, pos);
 }
+
+__global__ void __launch_bounds__(32)
+mtp_serial_inputs_kernel(MtpSerialLayout layout, const int32_t* ids, const int32_t* base_steps,
+                         int32_t* tokens, int32_t* step, int32_t* pos) {
+    const int lane = threadIdx.x;
+    const int32_t base = __shfl(lane == 0 ? base_steps[0] : 0, 0, 32);
+    const int32_t steps = __shfl(lane == 0 ? base_steps[1] : 0, 0, 32);
+    layout.stage_lane(lane, base, steps, ids, tokens, step, pos);
+}
 #endif
 
 // Wave S2 (STRATA_QWEN4_DRAFT_HEAD2=1, opt-in, default OFF, Delta-KLD=0.0):
@@ -705,6 +714,13 @@ void mtp_pair_inputs(const int32_t* ids, const int32_t* base, int rows, int head
                      int32_t* tokens, int32_t* step, int32_t* pos, void* stream) {
     mtp_pair_inputs_kernel<<<1, 32, 0, (cudaStream_t) stream>>>(MtpPairLayout{rows, heads}, ids, base, tokens, step, pos);
     check("mtp_pair_inputs");
+}
+
+void mtp_serial_inputs(const int32_t* ids, const int32_t* base_steps, int rows, int max_t, int heads,
+                       int32_t* tokens, int32_t* step, int32_t* pos, void* stream) {
+    mtp_serial_inputs_kernel<<<1, 32, 0, (cudaStream_t) stream>>>(
+        MtpSerialLayout{rows, max_t, heads}, ids, base_steps, tokens, step, pos);
+    check("mtp_serial_inputs");
 }
 
 void draft_top_prob_publish(const float* logits, int n_vocab, const int32_t* id, const int32_t* dvocab,

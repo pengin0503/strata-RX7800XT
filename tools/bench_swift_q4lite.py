@@ -59,7 +59,7 @@ PRESENCE_ONLY_FLAGS = frozenset({
 # FUSED_SWIGLU_Q81 are default-on ablations. KQ_ALL tests getenv != nullptr.
 DRAFT_PREFILL_ARMS = {"pf-draft-rows", "pf-draft-hc-view"}
 MTP_R18_ARMS = {"mtp-kv-no-inject", "mtp-fuse-qkv"}
-R18_FIXED_PLACEMENT = MTP_R18_ARMS | {"qsa-identity-rows", "qsa-merge-owner", "pf-qsa-page-wave"}
+R18_FIXED_PLACEMENT = MTP_R18_ARMS | {"qsa-identity-rows", "qsa-merge-owner", "pf-qsa-page-wave", "pf-qsa-paged-wave"}
 MMVF_TILE2_CONTROLS = {"MMVF_WAVE": "0", "MMVF_ROWS": "0", "MMVF_CHECK": "0"}
 HC_EXACT_CONTROLS = {
     "GR_RDNA": "1", "RDNA_GR_STREAM": "0", "RDNA_GR_FINE_UP": "0", "RDNA_GR_UP_PAIR": "0",
@@ -79,10 +79,16 @@ MOE_R17_CONTROLS = {
 MOE_R17_KINDS = {"moe-combine-reuse": ("combine reuse", " dm16=0"),
                  "moe-direct-ids": ("direct IDs", ""), "moe-group-copy-pair": ("group copy pair", "")}
 GDN_R17_KINDS = {"gdn-rms-share": "RMS", "gdn-conv-norm-once": "conv norm", "gdn-v-half": "V half", "gdn-direct-out": "direct out", "gdn-causal-p": "causal P", "gdn-factors-once": "factors"}
-QSA_R17_ARMS = {"qsa-rope-share", "qsa-index-tail", "qsa-identity-rows", "pf-qsa-page-wave"}
+QSA_R17_ARMS = {"qsa-rope-share", "qsa-index-tail", "qsa-identity-rows", "pf-qsa-page-wave", "pf-qsa-paged-wave"}
 QSA_R17_CONTROLS = {
     "PREFILL_LAYER_MAJOR": "0", "PF_KV_AB_PROBE": "1", "SHELF_QSA_DENSE": "0",
     "PF_QSA_TERMINAL_STATE": "0", "PF_QSA_QUERY_SUFFIX": "0",
+}
+QSA_PAGE_WAVE_PF_CONTROLS = {
+    **QSA_R17_CONTROLS, "KV_ROT": "0", "QSA_FUSE_GATE": "1",
+    "HIP_WMMA": "1", "PA_FAST": "0", "PA_TRIM": "2", "PA_RPF": "1",
+    "RDNA3_BF16_FA": "0", "PROMPT_ATTN_OLD": "0", "SHELF_QSA_DENSE": "1",
+    "QSA_SEL_BATCH": "256", "PF_QSA_SCORE_COMPACT": "0", "KVA": "0", "SELECT_TWO_PASS": "0",
 }
 LM_PREFILL_CONTROLS = {"PREFILL_LAYER_MAJOR": "1", "LM_HIP": "1", "PREFILL_LM_R": "vram",
                        "PREFILL_LM_TOKENS": "32768", "PREFILL_MMQ": "0", "PF_FUSED": "0"}
@@ -90,6 +96,8 @@ H11P_FOLD_ARMS = {"h11p-fold-gu": 2, "h11p-fold-down": 3}
 GDN_COMPOSED_ARMS = {
     "gdn-gram-gate": ("Gram gate", ("Gram", "decay", "factors")),
     "gdn-conv-bundle-norm": ("conv bundle", ("conv norm",)),
+    "gdn-bundle-inline-gate": ("Gram gate", ("Gram", "decay", "factors", "conv bundle", "conv norm")),
+    "gdn-inline-gate-history": ("conv bundle", ("Gram", "decay", "factors", "Gram gate", "conv norm")),
 }
 H11P_SHORT_PREFIX = {
     "h11p-short-prefix": "narrow",
@@ -120,7 +128,8 @@ MTP_LIVE_CAP = 32768
 PACKED_IDS_ARM = "mtp-q4-packed-ids"
 T4_PROB_ARMS = {"mtp-unused-prob", PACKED_IDS_ARM}
 PLE_WINDOW_ARM = "ple-window-dedup"
-PINNED_MTP_ARMS = MTP_R26_ARMS | {MTP_LIVE_ARM, PLE_WINDOW_ARM}
+MTP_SERIAL_META_ARM = "mtp-serial-meta"
+PINNED_MTP_ARMS = MTP_R26_ARMS | {MTP_LIVE_ARM, PLE_WINDOW_ARM, MTP_SERIAL_META_ARM}
 PINNED_DECODE_ARMS = R26_DECODE_ARMS | PINNED_MTP_ARMS | {WIDE_MASK_ARM, PACKED_IDS_ARM}
 Q6_WIDE_CONTROLS = {
     "AB_DECODE_PROBE": "1", "RDNA_Q6K": "1", "RDNA_Q6K_V2": "0",
@@ -150,6 +159,10 @@ PFG_CONTROLS = {
     "PF_F16": "0", "PF_KV_AB_PROBE": "1",
 }
 ARMS = {
+    MTP_SERIAL_META_ARM: ("MTP_SERIAL_META", "0", "1", {
+        **MTP_R26_CONTROLS, "MTP_DIRECT_ROWS": "1", "MTP_MULTI_COPY": "1", "MTP_BATCH": "0",
+        "MTP_CATCHUP_ALL": "0", "MTP_COMPACT_BIND": "0", "MTP_SHARE_Q81": "0", "MTP_RETAIN_SERIAL_TAIL": "0",
+    }),
     PACKED_IDS_ARM: ("MTP_SKIP_UNUSED_PROB", "0", "1", {
         **MTP_R26_CONTROLS, "MTP_Q4_PACKED": "1", "MTP_Q4_PACKED_IDS": "1",
         "MTP_Q4_FUSED_ARGMAX": "1", "MTP_Q4_ORDERED": "0", "MTP_CATCHUP_ALL": "0",
@@ -350,11 +363,9 @@ ARMS = {
     "qsa-merge-owner": ("QSA_MERGE_OWNER", "0", "1", {
         "ATTN_MERGE_V2": "1", "QSA_PHOTON_HIP": "0",
     }),
-    "pf-qsa-page-wave": ("PF_QSA_PAGE_WAVE", "0", "1", {
-        **QSA_R17_CONTROLS, "PF_KV_PAGED": "0", "KV_ROT": "0", "QSA_FUSE_GATE": "1",
-        "HIP_WMMA": "1", "PA_FAST": "0", "PA_TRIM": "2", "PA_RPF": "1",
-        "RDNA3_BF16_FA": "0", "PROMPT_ATTN_OLD": "0", "SHELF_QSA_DENSE": "1",
-        "QSA_SEL_BATCH": "256", "PF_QSA_SCORE_COMPACT": "0", "KVA": "0", "SELECT_TWO_PASS": "0",
+    "pf-qsa-page-wave": ("PF_QSA_PAGE_WAVE", "0", "1", {**QSA_PAGE_WAVE_PF_CONTROLS, "PF_KV_PAGED": "0"}),
+    "pf-qsa-paged-wave": ("PF_QSA_PAGE_WAVE", "0", "1", {
+        **QSA_PAGE_WAVE_PF_CONTROLS, "PF_KV_PAGED": "1", "PF_KV_PAGE_CANDIDATES": "1", "KV_HOST_DMA": "1",
     }),
     "qsa-identity-rows": ("PF_QSA_IDENTITY_ROWS", "0", "1", {
         **QSA_R17_CONTROLS, "PF_KV_PAGED": "0", "KV_ROT": "0", "QSA_FUSE_GATE": "1",
@@ -386,6 +397,14 @@ ARMS = {
     "gdn-conv-bundle-norm": ("PF_GDN_CONV_BUNDLE", "0", "1", {
         **GDN_H16_CONTROLS, "PF_GDN_CONV_NORM_ONCE": "1", "PF_GDN_GRAM_GATE": "0",
         "PF_GDN_GRAM_ONCE": "0", "PF_GDN_DECAY_ONCE": "0", "PF_GDN_FACTORS_ONCE": "0",
+    }),
+    "gdn-bundle-inline-gate": ("PF_GDN_GRAM_GATE", "0", "1", {
+        **GDN_H16_CONTROLS, "PF_GDN_CONV_BUNDLE": "1", "PF_GDN_CONV_NORM_ONCE": "1",
+        "PF_GDN_GRAM_ONCE": "1", "PF_GDN_DECAY_ONCE": "1", "PF_GDN_FACTORS_ONCE": "1",
+    }),
+    "gdn-inline-gate-history": ("PF_GDN_CONV_BUNDLE", "0", "1", {
+        **GDN_H16_CONTROLS, "PF_GDN_GRAM_GATE": "1", "PF_GDN_CONV_NORM_ONCE": "1",
+        "PF_GDN_GRAM_ONCE": "1", "PF_GDN_DECAY_ONCE": "1", "PF_GDN_FACTORS_ONCE": "1",
     }),
     "gdn-conv-bundle": ("PF_GDN_CONV_BUNDLE", "0", "1", {
         **GDN_H16_CONTROLS, "PF_GDN_DECAY_ONCE": "0", "PF_GDN_GRAM_ONCE": "0",
@@ -458,7 +477,7 @@ QSA_SELECTORS = {
     "qsa-wave-rank": ("compact", "wave-rank"),
 }
 PARTIAL_DEVICE_HITS_ARMS = {"topk-mid", "topk-mass", "resident-router", "mall-cold"}
-PAGED_KV_ARMS = {"kv-paged-prefill", "kv-page-candidates"}
+PAGED_KV_ARMS = {"kv-paged-prefill", "kv-page-candidates", "pf-qsa-paged-wave"}
 STREAMED_KV_ARMS = {"lm-kv-reuse", "kv-hot", "kv-cold-q4", "qsa-identity-rows"} | PAGED_KV_ARMS
 PLAIN_ONLY_ARMS = {"qsa-merge-owner", "dense-t1-pair", "hc-up-pair", "mmvf-tile2-plain", "q6-head-reduce"} | HC_EXACT_ARMS | STRUCTURAL_PREFILL_ARMS | Q6_WIDE_ARMS.keys() | QSA_PAGE_WAVE_ARMS.keys() | {WIDE_MASK_ARM}
 ISOLATED_MTP_ARMS = {"mtp-q4-ordered", "mtp-direct-rows", "mtp-round-chain",
@@ -860,7 +879,26 @@ def mtp_live_attention_evidence(diagnostic, side, totals):
     return {"mode": mode, "cap": cap, "groups": groups, "heads": heads, "completed": completed}
 
 
+def mtp_serial_meta_evidence(diagnostic, side, totals):
+    prefix = "strata mtp: serial metadata "
+    lines = [line for line in diagnostic.splitlines() if line.startswith(prefix)]
+    require(lines and totals["width"] == 3 and totals["drafts"] == 2 * (totals["rounds"] - 1)
+            and totals["drafts"] > 0, "serial metadata needs completed fixed two-draft MTP rounds")
+    mode = int(side == "B")
+    rows = set()
+    for line in lines:
+        m = re.fullmatch(re.escape(prefix) + r"mode=([01]) rows=([123]) neural=2 copy_nodes=([12])", line)
+        require(m and int(m[1]) == mode and int(m[3]) == 2 - mode and int(m[2]) not in rows,
+                "unexpected, missing or mixed serial-metadata route")
+        rows.add(int(m[2]))
+    return dict(front_rows=sorted(rows), copy_nodes=2 - mode, gpu=native_gpu_evidence(diagnostic, required=True))
+
+
 def candidate_pair(arm, a, b):
+    if arm == MTP_SERIAL_META_ARM:
+        before, after = a["mtp_serial_meta"], b["mtp_serial_meta"]
+        require(all(before[k] == after[k] for k in ("gpu", "front_rows")),
+                "serial metadata compared different GPUs or accepted front widths")
     if arm == PLE_WINDOW_ARM:
         before, after = a["ple_window"], b["ple_window"]
         require(before["gpu"] == after["gpu"] and before["requests"] == after["requests"] + after["saved"],
@@ -1375,7 +1413,7 @@ def kv_evidence(text, arm, side, resident, context, prompt_tokens):
     result = {"resident": rounded, "context": context, "cold_bytes_per_layer": saved}
     if arm in PAGED_KV_ARMS:
         rows = [line for line in text.splitlines() if line.startswith("strata prefill: paged KV ")]
-        require(len(rows) == int(side == "B" or arm == "kv-page-candidates"),
+        require(len(rows) == int(side == "B" or arm != "kv-paged-prefill"),
                 "missing or unexpected paged KV prefill evidence")
         result["paged_prefill"] = None
         if rows:
@@ -1744,6 +1782,44 @@ def qsa_prefill_page_wave_evidence(text, side, prompt_tokens):
     return dict(chunks=chunks, layers=10, dense_rows=2048)
 
 
+def qsa_prefill_paged_wave_evidence(text, side, prompt_tokens, resident):
+    chunks = prefill_chunk_shape(text, prompt_tokens)
+    require(2051 < chunks[0] <= 65535, "expected a mixed dense/sparse paged QSA first chunk")
+    require("strata prefill: exact QSA page candidates (paged resolve)" in text.splitlines(),
+            "paged wave needs the strict ID-free dense resolver")
+    mode = int(side == "B")
+    prefix = "strata prefill: QSA paged wave "
+    slots = (resident + 3) // 4
+    disjoint = slots // 514
+    require(disjoint > 0, "no room for a full sparse paged-QSA union")
+    expected, schedule = set(), []
+    pos = 0
+    for count in chunks:
+        groups = 0
+        if 256 <= count <= 65535:
+            # Exact original resident-map work-group count, with matched
+            # causal expansion and without the MALL override. Partition
+            # logical rows, not cap-padded or dry-run rows.
+            end = pos + count
+            at = pos
+            if at < 2051:
+                at = min(end, 2051)
+                groups = 1
+            while at < end:
+                at += min(end - at, max(disjoint, min(32, slots * 4 - at)))
+                groups += 1
+            dense = 2048 if pos == 0 else 0
+            for layer in range(3, 40, 4):
+                expected.add(f"{prefix}mode={mode} layer={layer} pos={pos} rows={count} dense={dense} "
+                             f"omitted={mode*dense} groups={groups} ran={groups} covered={count} gated=1")
+        schedule.append(groups)
+        pos += count
+    actual = [line for line in text.splitlines() if line.startswith(prefix)]
+    require(len(actual) == len(expected) and set(actual) == expected,
+            "missing, partial or unmatched paged QSA page-wave group execution")
+    return dict(chunks=chunks, groups=schedule, layers=10, dense_rows=2048)
+
+
 def qsa_identity_rows_evidence(text, side, prompt_tokens):
     chunks = prefill_chunk_shape(text, prompt_tokens)
     expected = set()
@@ -2037,7 +2113,7 @@ def engine_command(a, profile, extra, *, spec=3, plain=False):
     cache = getattr(a, "uniform_slot_budget", None) or getattr(a, "expert_cache_slots", None) or "auto"
     resident = getattr(a, "kv_resident", 0)
     kv = ["--kv-resident", resident] if resident else []
-    prefill = 8192 if getattr(a, "arm", None) in {"gdn-conv-bundle", "gdn-conv-bundle-norm", *PFG_ARMS} else 16384
+    prefill = 8192 if getattr(a, "arm", None) in {"gdn-conv-bundle", "gdn-conv-bundle-norm", "gdn-bundle-inline-gate", "gdn-inline-gate-history", *PFG_ARMS} else 16384
     return list(map(str, (a.binary, "--pack", a.pack, "--native", a.native,
                           "--ple-gguf", a.ple, "--ple-io", "direct",
                           "--expert-profile", profile, "--expert-cache", cache,
@@ -2423,6 +2499,7 @@ def decode_bins(path, text, count, step, decode_ms, *, context_left=None, window
     width = totals["width"]
     emitted, rounds, accepted, drafts = 1, 1, 0, 0
     bins = []
+    work = {}
     # generate.cpp prints %.3f milliseconds. Sum integer microseconds:
     # 10.100 + 20.200 must tie 10.000 + 20.300 even in a zero-tolerance
     # comparison. Only rounds after the first have trace entries.
@@ -2450,16 +2527,32 @@ def decode_bins(path, text, count, step, decode_ms, *, context_left=None, window
             rounds += 1
             accepted += a
             drafts += t - 1
-            emitted = min(count, emitted + a + 1)  # final window can exceed --max-new
+            committed_now = min(a + 1, count - emitted)
+            emitted += committed_now
+            group = work.setdefault((t, sfx == "1"), dict(
+                rounds=0, committed=0, rejected_rows=0, clipped_rows=0, round_us=0))
+            group["rounds"] += 1
+            group["committed"] += committed_now
+            group["rejected_rows"] += t - a - 1
+            group["clipped_rows"] += a + 1 - committed_now
+            group["round_us"] += us
             in_bin += 1
             bin_us += us
             elapsed_us += us
             require(elapsed_us <= max_us, "trace exceeds reported decode time")
             if emitted >= boundary:
                 n = emitted - start + 1
+                by_window = [dict(width=w, suffix_tag=suffix, verified_rows=w * g["rounds"], **g)
+                             for (w, suffix), g in sorted(work.items())]
+                account = {k: sum(g[k] for g in by_window)
+                           for k in ("verified_rows", "rejected_rows", "clipped_rows")}
+                require(account["verified_rows"] == n + account["rejected_rows"] + account["clipped_rows"],
+                        "inconsistent verifier row accounting")
+                account["by_window"] = by_window
+                work.clear()
                 bins.append(dict(first_token=start, last_token=emitted, tokens=n,
                                  rounds=in_bin, round_us=bin_us, round_ms=bin_us / 1000,
-                                 tok_s=n * 1_000_000 / bin_us))
+                                 tok_s=n * 1_000_000 / bin_us, verify_work=account))
                 start, boundary, in_bin, bin_us = emitted + 1, min(boundary + step, count), 0, 0
     require(emitted == count and (rounds, accepted, drafts) ==
             (totals["rounds"], totals["accepted"], totals["drafts"]),
@@ -2807,6 +2900,8 @@ def run(a, *, hash_cache=None, prompt_cache=None, header_cache=None, dump_dir=No
                                                                   metrics["speculation"]["rounds"])
         if a.arm == "gdn-replay-prefix":
             metrics["gdn_replay_prefix"] = gdn_replay_prefix_evidence(diagnostic, side, metrics["speculation"])
+        if a.arm == MTP_SERIAL_META_ARM:
+            metrics["mtp_serial_meta"] = mtp_serial_meta_evidence(diagnostic, side, metrics["speculation"])
         if a.arm == MTP_LIVE_ARM:
             metrics["mtp_live_attention_route"] = mtp_live_attention_evidence(diagnostic, side, metrics["speculation"])
             metrics["mtp_live_attention_route"]["gpu"] = native_gpu_evidence(diagnostic, required=True)
@@ -2894,6 +2989,9 @@ def run(a, *, hash_cache=None, prompt_cache=None, header_cache=None, dump_dir=No
             elif a.arm == "pf-qsa-page-wave":
                 native_gpu_evidence(diagnostic, required=True)
                 schedule = qsa_prefill_page_wave_evidence(diagnostic, side, len(prompt))
+            elif a.arm == "pf-qsa-paged-wave":
+                native_gpu_evidence(diagnostic, required=True)
+                schedule = qsa_prefill_paged_wave_evidence(diagnostic, side, len(prompt), a.kv_resident)
             elif a.arm == "qsa-identity-rows":
                 schedule = qsa_identity_rows_evidence(diagnostic, side, len(prompt))
             elif a.arm == "qsa-index-tail":

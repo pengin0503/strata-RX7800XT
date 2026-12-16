@@ -4,6 +4,7 @@
 #include <vector>
 
 #include "strata/prefill/lm_walk_rule.hpp"
+#include "strata/prefill/lm_hc_up_views.hpp"
 
 using strata::prefill::lm_expert_count;
 using strata::prefill::lm_streamed_experts;
@@ -54,6 +55,81 @@ int main() {
     }
     // the old behaviour (the compiled count as the loop bound) is the bug: it lists 512 and goes past the model's table
     CHECK(lm_streamed_experts(0, 512, nullptr, none).size() == 512);
+
+
+    using namespace strata::prefill;
+    CHECK(lm_hc_up_view_mode(nullptr) == -1 && lm_hc_up_view_mode("") == -1);
+    CHECK(lm_hc_up_view_mode("01") == -1 && lm_hc_up_view_mode("10") == -1);
+    CHECK(lm_hc_up_view_mode("true") == -1 && lm_hc_up_view_mode(" 1") == -1);
+    CHECK(lm_hc_up_view_mode("0") == 0 && lm_hc_up_view_mode("1") == 1);
+    constexpr uint64_t rows = 512, bf16_bytes = 4u << 20, slab_bytes = 256u << 20;
+    CHECK(lm_hc_up_view_bytes(1, true, 2 * rows, rows, bf16_bytes, slab_bytes, slab_bytes + bf16_bytes) == bf16_bytes);
+    CHECK(lm_hc_up_view_bytes(1, true, 2 * rows, rows, bf16_bytes, slab_bytes, slab_bytes + bf16_bytes - 1) == 0);
+    CHECK(lm_hc_up_view_bytes(1, true, 2 * rows, rows, bf16_bytes, slab_bytes, 0) == 0);
+    CHECK(lm_hc_up_view_bytes(1, true, rows, rows, bf16_bytes, slab_bytes, UINT64_MAX) == 0);
+    CHECK(lm_hc_up_view_bytes(1, true, rows + 1, rows, bf16_bytes, slab_bytes, UINT64_MAX) == bf16_bytes);
+    CHECK(lm_hc_up_view_bytes(0, true, 2 * rows, rows, bf16_bytes, slab_bytes, UINT64_MAX) == 0);
+    CHECK(lm_hc_up_view_bytes(1, false, 2 * rows, rows, bf16_bytes, slab_bytes, UINT64_MAX) == 0);
+    CHECK(lm_hc_up_view_bytes(1, true, 2 * rows, 0, bf16_bytes, slab_bytes, UINT64_MAX) == 0);
+    CHECK(lm_hc_up_view_bytes(1, true, 2 * rows, rows, 0, slab_bytes, UINT64_MAX) == 0);
+    // Replay the real loop order without a device. Both halves must survive later sub-chunks;
+    // throwing away the cache each new layer/super-chunk is required because scratch is reused.
+    struct Ref { int token; const uint16_t* data; };
+    unsigned comparisons = 0;
+    for (const int chunks : {1, 2, 7, 16}) {
+        unsigned restores = 0, reused = 0;
+        uint16_t scratch[2] = {};
+        for (int super = 0; super < 3; ++super)
+            for (int layer = 0; layer < 40; ++layer) {
+                LmHcUpViews<Ref> views;
+                Ref compressed[2] = {{1 + super * 80 + layer * 2, nullptr}, {2 + super * 80 + layer * 2, nullptr}};
+                for (int chunk = 0; chunk < chunks; ++chunk)
+                    for (unsigned half = 0; half < 2; ++half) {
+                        const Ref* weight = &compressed[half];
+                        const auto got = views.use(half, weight, [&](const Ref& src, Ref& dst) {
+                            scratch[half] = static_cast<uint16_t>(src.token);
+                            dst = {src.token, &scratch[half]};
+                            return true;
+                        });
+                        CHECK(got == (chunk == 0 ? LmHcUpView::Restored : LmHcUpView::Reused));
+                        CHECK(weight->data && *weight->data == compressed[half].token);
+                        CHECK(weight->token == compressed[half].token);
+                        ++comparisons;
+                        restores += got == LmHcUpView::Restored;
+                        reused += got == LmHcUpView::Reused;
+                    }
+            }
+        CHECK(restores == 240 && reused == 240u * (chunks - 1));
+    }
+    CHECK(comparisons == 6240);
+    {
+        LmHcUpViews<Ref> views;
+        Ref x{23, nullptr}, y{29, nullptr};
+        const Ref* weight = &x;
+        uint16_t scratch = 0;
+        auto load = [&](const Ref& src, Ref& dst) {
+            scratch = static_cast<uint16_t>(src.token);
+            dst = {src.token, &scratch};
+            return true;
+        };
+        const Ref* missing = nullptr;
+        CHECK(views.use(2, weight, load) == LmHcUpView::Failed && weight == &x);
+        CHECK(views.use(0, missing, load) == LmHcUpView::Failed && !missing);
+        CHECK(views.use(0, weight, load) == LmHcUpView::Restored && *weight->data == 23);
+        weight = &y;
+        CHECK(views.use(0, weight, [&](const Ref& src, Ref& dst) {
+            load(src, dst);  // failed restore may already have overwritten the staging slot
+            return false;
+        }) == LmHcUpView::Failed && weight == &y);
+        weight = &x;
+        CHECK(views.use(0, weight, load) == LmHcUpView::Restored && *weight->data == 23);
+        weight = &y;
+        CHECK(views.use(0, weight, load) == LmHcUpView::Restored && *weight->data == 29);
+        views.invalidate(0);   // stock materialization into the same slot
+        scratch = 0;
+        weight = &y;
+        CHECK(views.use(0, weight, load) == LmHcUpView::Restored && *weight->data == 29);
+    }
 
     if (failed) { std::fprintf(stderr, "lm_walk_rule_test: %d failed\n", failed); return 1; }
     std::printf("lm_walk_rule_test: ok\n");

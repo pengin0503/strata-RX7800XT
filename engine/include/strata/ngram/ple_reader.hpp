@@ -119,6 +119,10 @@ public:
 
 private:
     friend class strata::kernels::PleTable;
+    // Borrow immutable encoded RAM storage for a PleTable prefetch
+    // ticket: account the request and warm its cache lines, but don't
+    // stage a second copy. The table lock guards the borrow through use.
+    bool prefetch_resident(const uint32_t* rows, size_t n);
     // Synchronous private path. A refusal leaves the output and counts
     // untouched so the normal issue/collect contract can take over.
     bool decode_resident(const uint32_t* rows, size_t n, float* out, size_t dim, uint32_t rb,

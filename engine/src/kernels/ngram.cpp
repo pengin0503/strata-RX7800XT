@@ -408,8 +408,28 @@ struct PleTable::Impl {
         }
     };
     std::unique_ptr<Window> window;
-    bool resident_decode = false;
+    bool resident_decode = false, pending_borrowed = false;
     uint64_t resident_rows = 0;
+
+    // An id=0 never comes from PleReader::issue. It denotes an immutable
+    // encoded-RAM borrow in this store only; real tickets keep their
+    // original retirement and error path. R21 uses its own raw layout.
+    bool borrow(const uint32_t* ids, size_t n) {
+        return resident_decode && !window && !check_on() && reader.prefetch_resident(ids, n);
+    }
+    bool collect(strata::ngram::PleReader::Ticket t, std::string& err) {
+        return !t.id || reader.collect(t, err);
+    }
+    void decode_borrowed(const uint32_t* ids, size_t n, float* out, const char* where, bool check) {
+        alignas(64) static constexpr uint8_t absent[PLE_ROW_BYTES_MAX] = {};
+        for (size_t h = 0; h < n; ++h) {
+            const auto* src = reader.ram_row_ptr(ids[h]);
+            float* dst = out + h * PLE_HEAD_DIM;
+            decode(src ? src : absent, dst);
+            if (check) check_row(where, ids[h], src ? src : absent, dst);
+        }
+        resident_rows += n;
+    }
 
     // PlePrefetchSlots calls this only for missing, distinct token keys.
     // Full token duplicates were already free; do not count them as R21.
@@ -422,6 +442,7 @@ struct PleTable::Impl {
                 if (count < n) return reader.issue(window->unique + first, count, dst);
             }
         }
+        if (borrow(ids, n)) return {};
         return reader.issue(ids, n, dst);
     }
 
@@ -440,12 +461,16 @@ struct PleTable::Impl {
         bool ready = false, prefix_ok = true;
         std::string ignored;
         for (size_t i = 0; i < prefetches.size(); ++i) {
-            const bool ok = prefetches.collect(reader, i, ignored);
+            const bool ok = prefetches.collect(*this, i, ignored);
             prefix_ok &= ok;
             if (ok && (prefix_ok || !window || i >= window->slots) && wanted &&
                 !std::memcmp(prefetches.key(i), wanted, sizeof rows)) {
                 // A subsequent prefetch may reuse this slot before collect().
-                if (window && i < window->slots) {
+                pending_borrowed = !prefetches.ticket(i).id;
+                if (pending_borrowed) {
+                    // No raw slot payload. Collect will use the already
+                    // snapshotted IDs while the same table remains open.
+                } else if (window && i < window->slots) {
                     for (int h = 0; h < PLE_N_HEADS; ++h)
                         std::memcpy(raw + h * rb, compact_row(i, h), rb);
                 } else std::memcpy(raw, prefetches.raw(i, rb), (size_t) PLE_N_HEADS * rb);
@@ -859,7 +884,7 @@ void PleTable::close() {
     impl_->drain_prefetches();
     impl_->reader.close();
     impl_->window.reset();
-    impl_->resident_decode = false;
+    impl_->resident_decode = impl_->pending_borrowed = false;
     impl_->resident_rows = 0;
     impl_->pending_ready = false;
     std::vector<uint8_t>().swap(impl_->decode_raw);
@@ -909,6 +934,12 @@ uint64_t PleTable::bytes_read() const {
 void PleTable::read_row(uint32_t row, float* out160) const {
     std::lock_guard<std::recursive_mutex> lk(impl_->mu);
     if (impl_->mode == PleIo::Direct && impl_->reader.is_open()) {
+        if (impl_->resident_decode && !Impl::check_on() &&
+            impl_->reader.decode_resident(&row, 1, out160, PLE_HEAD_DIM, impl_->rb, impl_->scale, impl_->dequant)) {
+            impl_->bytes_read += impl_->rb;
+            ++impl_->resident_rows;
+            return;
+        }
         uint8_t raw[PLE_ROW_BYTES_MAX];
         std::string err;
         const auto t = impl_->reader.issue(&row, 1, raw);
@@ -937,9 +968,13 @@ bool PleTable::issue(const uint32_t* rows16) {
     if (impl_->pending) return false;
     std::memcpy(impl_->rows, rows16, sizeof impl_->rows);
     if (impl_->mode == PleIo::Direct) {
+        impl_->pending_borrowed = false;
         impl_->pending_ready = impl_->prefetches.size() && impl_->drain_prefetches(rows16);
-        if (!impl_->pending_ready)
-            impl_->ticket = impl_->reader.issue(impl_->rows, PLE_N_HEADS, impl_->raw);
+        if (!impl_->pending_ready) {
+            impl_->pending_borrowed = impl_->borrow(impl_->rows, PLE_N_HEADS);
+            if (!impl_->pending_borrowed)
+                impl_->ticket = impl_->reader.issue(impl_->rows, PLE_N_HEADS, impl_->raw);
+        }
         impl_->pending = true;
         return true;
     }
@@ -954,6 +989,12 @@ bool PleTable::collect(float* out2560, std::string& err) {
     if (!impl_->pending) { err = "PleTable::collect without issue"; return false; }
     impl_->pending = false;
     if (impl_->mode == PleIo::Direct) {
+        if (impl_->pending_borrowed) {
+            impl_->pending_ready = impl_->pending_borrowed = false;
+            impl_->decode_borrowed(impl_->rows, PLE_N_HEADS, out2560, "collect", Impl::check_on());
+            impl_->bytes_read += (uint64_t) PLE_N_HEADS * impl_->rb;
+            return true;
+        }
         if (!impl_->pending_ready && !impl_->reader.collect(impl_->ticket, err)) return false;
         impl_->pending_ready = false;
         for (int h = 0; h < PLE_N_HEADS; ++h) {
@@ -1048,7 +1089,7 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
                     std::string ignored;
                     // An all-hit batch retains the original error policy. A
                     // partial batch can retry through the ordinary gather.
-                    if (!impl_->prefetches.collect(impl_->reader, i, !misses && collect_ok ? err : ignored) &&
+                    if (!impl_->prefetches.collect(*impl_, i, !misses && collect_ok ? err : ignored) &&
                         // A later compact slot may depend on an older
                         // ticket even if this token itself was not used.
                         (!misses || used[i] || (impl_->window && i < impl_->window->slots)))
@@ -1058,22 +1099,38 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
                 if (!collect_ok && !misses) return false;
                 if (collect_ok) {
                     uint8_t* missing_raw = nullptr;
+                    uint32_t missing_rows[Impl::kMaxPrefetch * PLE_N_HEADS];
+                    bool missing_borrowed = false;
                     if (misses) {
-                        uint32_t missing_rows[Impl::kMaxPrefetch * PLE_N_HEADS];
                         size_t packed = 0;
                         for (size_t t = 0; t < n_tokens; ++t) if (matched[t] == prefetched) {
                             std::memcpy(missing_rows + packed, rows + t * PLE_N_HEADS,
                                         sizeof(uint32_t) * PLE_N_HEADS);
                             packed += PLE_N_HEADS;
                         }
-                        missing_raw = impl_->decode_buffer(packed);
-                        const auto ticket = impl_->reader.issue(missing_rows, packed, missing_raw);
-                        if (!impl_->reader.collect(ticket, err)) return false;
+                        missing_borrowed = impl_->borrow(missing_rows, packed);
+                        if (!missing_borrowed) {
+                            missing_raw = impl_->decode_buffer(packed);
+                            const auto ticket = impl_->reader.issue(missing_rows, packed, missing_raw);
+                            if (!impl_->reader.collect(ticket, err)) return false;
+                        }
                     }
                     const bool do_check = Impl::check_on();
                     size_t new_slot = 0;
                     bool compact_used = false;
                     for (size_t t = 0; t < n_tokens; ++t) {
+                        if (missing_borrowed && matched[t] == prefetched) {
+                            impl_->decode_borrowed(missing_rows + new_slot++ * PLE_N_HEADS, PLE_N_HEADS,
+                                                    out + t * PLE_N_HEADS * PLE_HEAD_DIM,
+                                                    "gather_batch (miss)", do_check);
+                            continue;
+                        }
+                        if (impl_->resident_decode && matched[t] < prefetched && !impl_->prefetches.ticket(matched[t]).id) {
+                            impl_->decode_borrowed(impl_->prefetches.key(matched[t]), PLE_N_HEADS,
+                                                    out + t * PLE_N_HEADS * PLE_HEAD_DIM,
+                                                    "gather_batch (prefetched)", do_check);
+                            continue;
+                        }
                         if (impl_->window && matched[t] < impl_->window->slots) {
                             // Consume the inverse map directly after collect,
                             // instead of expanding the raw group a second time.

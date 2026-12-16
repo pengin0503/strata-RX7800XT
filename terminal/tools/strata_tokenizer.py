@@ -24,7 +24,7 @@ import bisect
 import heapq
 from collections import OrderedDict, deque
 from codecs import charmap_decode
-from itertools import zip_longest
+from itertools import islice, zip_longest
 import json
 import os
 import pathlib
@@ -610,6 +610,8 @@ class Tokenizer:
             b = cache[i] = bytes(raw)
         return b
 
+    _builtin_token_bytes = token_bytes
+
     def decode(self, ids: list[int], errors: str = "replace") -> str:
         # A bytes join materializes one buffer descriptor per token. Keep
         # short decodes cheap but bound overhead on long contexts. Decode
@@ -618,8 +620,21 @@ class Tokenizer:
             return b"".join(map(self.token_bytes, ids)).decode("utf-8", errors=errors)
         raw = bytearray()
         token_bytes = self.token_bytes
-        for i in ids:
-            raw.extend(token_bytes(i))
+        if getattr(token_bytes, "__func__", None) is Tokenizer._builtin_token_bytes:
+            # A warm block reads cached bytes in C; a miss takes the
+            # ordinary validated lookup, in token order. Work in bounded
+            # blocks so joining 1M tokens needs no 1M buffer descriptors.
+            remaining = iter(ids)
+            cached = self._bytes_cache.__getitem__
+            while block := list(islice(remaining, 4096)):
+                try:
+                    data = b"".join(map(cached, block))
+                except KeyError:
+                    data = b"".join(map(token_bytes, block))
+                raw.extend(data)
+        else:
+            for i in ids:
+                raw.extend(token_bytes(i))
         return raw.decode("utf-8", errors=errors)
 
 

@@ -107,15 +107,17 @@ __global__ void __launch_bounds__(128) gdn_conv_l2_h16_kernel(const float* __res
 // writer (one lane per channel). Other tiles source their halo from QKV.
 // V has no L2 work: let a subset produce the gates for the subsequent
 // prep and scan, whose stream ordering already waits for all CTAs.
-template<bool Tail, bool NormOnce = false>
+template<bool Tail, bool NormOnce = false, bool WriteGates = true>
 __global__ void __launch_bounds__(128) gdn_conv_bundle_kernel(
         float* __restrict__ hist, const float* __restrict__ qkv, const float* __restrict__ w,
         _Float16* __restrict__ h, int64_t T, float eps, GdnGateWork job) {
     static_assert(CONV_TILE == 64 && S == 128);
     const int c = blockIdx.x * S + threadIdx.x;
     const int64_t t0 = int64_t(blockIdx.y) * CONV_TILE;
-    const int64_t i = gdn_bundle_gate(blockIdx.y, blockIdx.x, threadIdx.x, T);
-    if (i >= 0) gdn_gate_at(job.ab, job.dt, job.ssm_a, job.gate, job.beta, i);
+    if constexpr (WriteGates) {
+        const int64_t i = gdn_bundle_gate(blockIdx.y, blockIdx.x, threadIdx.x, T);
+        if (i >= 0) gdn_gate_at(job.ab, job.dt, job.ssm_a, job.gate, job.beta, i);
+    }
     float v0, v1, v2;
     if (gdn_bundle_history_owner(blockIdx.y)) {
         v0 = hist[c * 3]; v1 = hist[c * 3 + 1]; v2 = hist[c * 3 + 2];

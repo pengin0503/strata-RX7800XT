@@ -124,3 +124,35 @@ and poisoned omitted IDs. The host replay checks the mapping, not
 the GPU arithmetic. Build inspection: 247 VGPR vs 244 for the matched
 gated kernel, 13,056 LDS bytes, no new spills. Physical parity,
 speed, cache effects and quality still require the RX 7800 XT.
+
+## R29: reuse the page-wave route with strict streamed KV
+
+The separate `pf-qsa-paged-wave` comparison uses `STRATA_PF_KV_PAGED=1`
+and `STRATA_PF_KV_PAGE_CANDIDATES=1` on both sides. Compare exact slot
+placement, resident window (e.g. 8,192 cells), full prompt/quality input,
+KV format and all other settings. Test a fresh long prompt exceeding the
+streamed window, including the first mixed dense/sparse chunk. The
+benchmark refuses incomplete coverage of any eligible chunk/layer, not
+just gross differences in decode speed. It does not establish 1M context
+by running a shorter prompt.
+
+Strict resolve already derives the dense union from the last query's
+step and never reads identity IDs. The candidate therefore does not
+materialize that prefix (arena size is unchanged).
+A declined group restores the prefix at most once, before any ordinary
+attention can read it. Sparse groups still consume the same chronological
+IDs, missing-page mask, CLOCK decisions, and resolve+copy schedule. The
+launch inherits the original logical WMMA policy and per-group cache
+policy, even when a sparse group is narrower than 256. The same 2,051-ID
+sparse width reads 1,026 logical IDs per wave, and for 8,192 fresh rows
+the first 2,048 dense identities save 8,392,704 bytes of logical writes
+and a launch per QSA layer. No host slot allocation, resident page count,
+or per-page KV copy format changes. In particular this does not claim
+fewer PCIe KV payload bytes for the same page schedule.
+
+No-op when unset, on layer-major, unproven page layouts, old attention
+or two-pass/debug consumers. Rotated, hybrid, Q4 or cold host routes do
+not compose with the new paged trial. The existing gfx1101 QSA parity
+fixture now also checks split subgroups down to one row against the same
+whole-window WMMA and poisons the unused IDs. Physical parity, end-to-end
+quality, late-bin speed and a full 1M run require RX 7800 XT evidence.

@@ -20,6 +20,7 @@ public:
     size_t size() const noexcept { return count_; }
     const uint32_t* key(size_t slot) const noexcept { return keys_.data() + slot * Heads; }
     const uint8_t* raw(size_t slot, size_t rb) const noexcept { return raw_.data() + slot * Heads * rb; }
+    const Ticket& ticket(size_t slot) const noexcept { return tickets_[root_[slot]]; }
     void clear() noexcept { count_ = 0; }
 
     // Append only missing exact token keys, without touching existing slots.

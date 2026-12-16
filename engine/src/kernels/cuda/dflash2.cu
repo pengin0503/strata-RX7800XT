@@ -1,5 +1,6 @@
 // src/kernels/cuda/dflash2.cu - the small kernels of the DFlash2 drafter. See include/strata/kernels/dflash2.hpp.
 #include "strata/kernels/dflash2.hpp"
+#include "strata/kernels/df2_topk_lane.hpp"
 #include "strata/kernels/dflash2_mask.hpp"
 
 #include "strata/kernels/dp4a.hpp"
@@ -435,20 +436,33 @@ __global__ void __launch_bounds__(256) q4_tile_kernel(const uint8_t* __restrict_
 constexpr int TK_CHUNK_MAX = 4096;
 __device__ __forceinline__ bool better(float va, int ia, float vb, int ib) { return va > vb || (va == vb && ia < ib); }
 
+template<bool LaneWinners>
 __global__ void __launch_bounds__(256) topk_part_kernel(const float* __restrict__ logits, int n, float* __restrict__ cval, int32_t* __restrict__ cidx) {
-    __shared__ __align__(16) float vals[TK_CHUNK_MAX];
+    __shared__ __align__(16) float stock_vals[LaneWinners ? 1 : TK_CHUNK_MAX];
+    extern __shared__ __align__(16) float lane_vals[];
+    float* const vals = LaneWinners ? lane_vals : stock_vals;
+    __shared__ int taken;
     __shared__ __align__(16) float wv[8];
     __shared__ __align__(16) int wi[8];
     const int row = blockIdx.x, blk = blockIdx.y, tid = threadIdx.x;
     const int cs = (n + kDf2TopBlocks - 1) / kDf2TopBlocks;
     const int c0 = blk * cs, c1 = min(c0 + cs, n);
-    for (int i = tid; i < cs; i += 256) vals[i] = (c0 + i < c1) ? logits[(size_t) row * n + c0 + i] : -INFINITY;
-    df2_lds_barrier();
+    Df2LaneWinner local{};
+    for (int i = tid; i < cs; i += 256) {
+        const float v = (c0 + i < c1) ? logits[(size_t) row * n + c0 + i] : -INFINITY;
+        vals[i] = v;
+        if constexpr (LaneWinners) local.offer(v, i);
+    }
+    // The candidate never reads or mutates another lane's source stripe.
+    // Its first cross-lane exchange is wv/wi below, not the source array.
+    if constexpr (!LaneWinners) df2_lds_barrier();
     for (int k = 0; k < kDf2TopK; ++k) {
-        float bv = -INFINITY;
-        int bi = 0x7fffffff;
-        for (int i = tid; i < cs; i += 256)
-            if (better(vals[i], i, bv, bi)) { bv = vals[i]; bi = i; }
+        float bv = local.score;
+        int bi = local.index;
+        if constexpr (!LaneWinners) {
+            for (int i = tid; i < cs; i += 256)
+                if (better(vals[i], i, bv, bi)) { bv = vals[i]; bi = i; }
+        }
         df2_topk_step<16>(bv, bi);
         df2_topk_step<8>(bv, bi);
         df2_topk_step<4>(bv, bi);
@@ -466,10 +480,20 @@ __global__ void __launch_bounds__(256) topk_part_kernel(const float* __restrict_
                 const size_t o = ((size_t) row * kDf2TopBlocks + blk) * kDf2TopK + k;
                 cval[o] = v;
                 cidx[o] = v == -INFINITY ? -1 : c0 + ix;
-                if (v != -INFINITY) vals[ix] = -INFINITY;
+                if constexpr (LaneWinners) taken = v == -INFINITY ? -1 : ix;
+                else if (v != -INFINITY) vals[ix] = -INFINITY;
             }
         }
         df2_lds_barrier();
+        if constexpr (LaneWinners) {
+            const int winner = taken;
+            if (k + 1 < kDf2TopK && winner >= 0 && (winner & 255) == tid) {
+                vals[winner] = -INFINITY;
+                local = df2_scan_lane(vals, cs, tid);
+            }
+            // Do not overwrite taken while another wave is still reading
+            // it. The next iteration's first barrier precedes the write.
+        }
     }
 }
 
@@ -479,7 +503,7 @@ __global__ void __launch_bounds__(256) topk_merge_kernel(const float* __restrict
     __shared__ __align__(16) float sv[NC];
     __shared__ __align__(16) int si[NC];
     __shared__ __align__(16) float wv[8];
-    __shared__ int wi[8], wp[8];
+    __shared__ __align__(16) int wi[8], wp[8];
     const int row = blockIdx.x, tid = threadIdx.x;
     for (int i = tid; i < NC; i += 256) { sv[i] = cval[(size_t) row * NC + i]; si[i] = cidx[(size_t) row * NC + i]; }
     df2_lds_barrier();
@@ -857,12 +881,22 @@ void df2_q8_tile(const void* blocks, void* qs, void* dpl, int n_in, int64_t coun
     check("q8_tile");
 }
 
-void df2_topk(const float* logits, int n, const int32_t* idx_map, int rows, uint32_t* scratch, float* val, int32_t* tok, void* stream) {
+void df2_topk(const float* logits, int n, const int32_t* idx_map, int rows, uint32_t* scratch, float* val,
+              int32_t* tok, void* stream, bool lane_winners) {
     if (rows <= 0 || n <= 0) return;
-    if ((n + kDf2TopBlocks - 1) / kDf2TopBlocks > TK_CHUNK_MAX) throw std::invalid_argument("df2_topk: too many logits per row");
+    const int span = 1 + (n - 1) / kDf2TopBlocks;
+    if (span > TK_CHUNK_MAX) throw std::invalid_argument("df2_topk: too many logits per row");
     float* cval = reinterpret_cast<float*>(scratch);
     int32_t* cidx = reinterpret_cast<int32_t*>(scratch + (size_t) rows * kDf2TopBlocks * kDf2TopK);
-    topk_part_kernel<<<dim3((unsigned) rows, kDf2TopBlocks), 256, 0, (cudaStream_t) stream>>>(logits, n, cval, cidx);
+    const dim3 grid((unsigned) rows, kDf2TopBlocks);
+#if defined(__HIP_PLATFORM_AMD__) && defined(__linux__)
+    if (lane_winners)
+        topk_part_kernel<true><<<grid, 256, (size_t) span * sizeof(float), (cudaStream_t) stream>>>(logits, n, cval, cidx);
+    else
+#else
+    (void) lane_winners;
+#endif
+        topk_part_kernel<false><<<grid, 256, 0, (cudaStream_t) stream>>>(logits, n, cval, cidx);
     check("topk_part");
     topk_merge_kernel<<<(unsigned) rows, 256, 0, (cudaStream_t) stream>>>(cval, cidx, idx_map, val, tok);
     check("topk_merge");

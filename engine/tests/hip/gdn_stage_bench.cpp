@@ -65,10 +65,13 @@ int main(int argc, char** argv) {
     cudaDeviceProp props{};
     ck(cudaGetDevice(&dev), "device"); ck(cudaGetDeviceProperties(&props, dev), "props");
 #if defined(__linux__)
-    const bool check_gram_gate = std::getenv("GDN_BENCH_GRAM_GATE_CHECK") != nullptr;
+    const char* bundle_gate = std::getenv("GDN_BENCH_BUNDLE_GATE_CHECK");
+    const bool check_bundle_gate = bundle_gate != nullptr;
+    const bool check_gram_gate = check_bundle_gate || std::getenv("GDN_BENCH_GRAM_GATE_CHECK") != nullptr;
     const bool check_factors = check_gram_gate || std::getenv("GDN_BENCH_FACTORS_CHECK") != nullptr;
-    const bool check_bundle_norm = std::getenv("GDN_BENCH_CONV_BUNDLE_NORM_CHECK") != nullptr;
-    const bool check_bundle = check_bundle_norm || std::getenv("GDN_BENCH_CONV_BUNDLE_CHECK") != nullptr;
+    const bool check_bundle_norm = (bundle_gate && std::strcmp(bundle_gate, "1") == 0) ||
+                                   std::getenv("GDN_BENCH_CONV_BUNDLE_NORM_CHECK") != nullptr;
+    const bool check_bundle = check_bundle_gate || check_bundle_norm || std::getenv("GDN_BENCH_CONV_BUNDLE_CHECK") != nullptr;
     const bool check_causal_p = std::getenv("GDN_BENCH_CAUSAL_P_CHECK") != nullptr;
     const bool check_direct_out = std::getenv("GDN_BENCH_DIRECT_OUT_CHECK") != nullptr;
     const bool check_vhalf = std::getenv("GDN_BENCH_V_HALF_CHECK") != nullptr;
@@ -136,7 +139,7 @@ int main(int argc, char** argv) {
     };
 #if defined(__linux__)
     if (std::getenv("GDN_BENCH_GRAM_CHECK") || check_decay || check_rms || check_conv || check_vhalf || check_direct_out || check_causal_p || check_bundle || check_factors) {
-        const char* trial = check_gram_gate ? "Gram gate" : check_factors ? "factors" : check_bundle_norm ? "conv bundle+norm" : check_bundle ? "conv bundle" : check_causal_p ? "causal P" : check_direct_out ? "direct out" : check_vhalf ? "V half" : check_conv ? "conv norm" : check_rms ? "RMS" : check_decay ? "decay" : "Gram";
+        const char* trial = check_bundle_gate ? "conv bundle+Gram gate" : check_gram_gate ? "Gram gate" : check_factors ? "factors" : check_bundle_norm ? "conv bundle+norm" : check_bundle ? "conv bundle" : check_causal_p ? "causal P" : check_direct_out ? "direct out" : check_vhalf ? "V half" : check_conv ? "conv norm" : check_rms ? "RMS" : check_decay ? "decay" : "Gram";
         using namespace strata::prefill;
         if (setenv("STRATA_GDN_CHUNKED", "1", 1) || setenv("STRATA_GDN_FUSE_GFX11", "1", 1) ||
             setenv("STRATA_GDN_FUSE", "1", 1) || setenv("STRATA_GDN_CHUNKED_MIN", "2048", 1) ||
@@ -157,14 +160,14 @@ int main(int argc, char** argv) {
                     ck(cudaMemset(dgate + T * HV, 0x59, 64 * HV * 4), "guard gates");
                     ck(cudaMemset(dbeta + T * HV, 0x59, 64 * HV * 4), "guard beta");
                     ck(cudaMemset(reinterpret_cast<uint16_t*>(dh) + T * C, 0x59, 64 * C * 2), "guard H16");
-                    if (setenv("STRATA_PF_GDN_CONV_BUNDLE", once ? "1" : "0", 1)) return false;
+                    if (setenv("STRATA_PF_GDN_CONV_BUNDLE", check_bundle_gate || once ? "1" : "0", 1)) return false;
                     ck(cudaMemset(dgate, once ? 0xaa : 0x55, size_t(T) * HV * 4), "poison gates");
                     ck(cudaMemset(dbeta, once ? 0xaa : 0x55, size_t(T) * HV * 4), "poison beta");
                 }
                 if (check_gram_gate) {
                     ck(cudaMemset(dgate, 0x37, size_t(T) * HV * sizeof(float)), "poison gate");
                     ck(cudaMemset(dbeta, 0x37, size_t(T) * HV * sizeof(float)), "poison beta");
-                    if (setenv("STRATA_PF_GDN_CONV_BUNDLE", "", 1)) return false;
+                    if (!check_bundle_gate && setenv("STRATA_PF_GDN_CONV_BUNDLE", "", 1)) return false;
                 }
                 if (setenv("STRATA_PF_GDN_GRAM_GATE", check_gram_gate ? (once ? "1" : "0") : "", 1) ||
                     setenv("STRATA_PF_GDN_FACTORS_ONCE", check_factors ? (check_gram_gate || once ? "1" : "0") : "", 1) ||
@@ -205,6 +208,9 @@ int main(int argc, char** argv) {
             const auto out = down(dy16, cells);
             const auto gates = check_bundle ? down(dgate, size_t(T) * HV) : std::vector<float>{};
             const auto beta = check_bundle ? down(dbeta, size_t(T) * HV) : std::vector<float>{};
+            if (check_bundle_gate &&
+                (!std::all_of(gates.begin(), gates.end(), [](float g) { return std::isfinite(g) && g < 0; }) ||
+                 !std::all_of(beta.begin(), beta.end(), [](float b) { return b > 0 && b < 1; }))) return 1;
             const auto h16 = (check_bundle || check_conv) ? down(reinterpret_cast<const uint16_t*>(dh), size_t(T) * C) : std::vector<uint16_t>{};
             const auto state = down(dstate, S * ROW), hist = down(dhist, C * 3);
             if (!run(true)) return 2;
@@ -248,7 +254,7 @@ int main(int argc, char** argv) {
                 }
             }
             if (tp != got_tp || out != got ||
-                (check_bundle && (std::memcmp(gates.data(), down(dgate, gates.size()).data(), gates.size() * sizeof(float)) ||
+                (check_bundle && !check_bundle_gate && (std::memcmp(gates.data(), down(dgate, gates.size()).data(), gates.size() * sizeof(float)) ||
                                   std::memcmp(beta.data(), down(dbeta, beta.size()).data(), beta.size() * sizeof(float)))) ||
                 ((check_bundle || check_conv) && h16 != down(reinterpret_cast<const uint16_t*>(dh), size_t(T) * C)) ||
                 std::memcmp(state.data(), down(dstate, S * ROW).data(), state.size() * sizeof(float)) ||

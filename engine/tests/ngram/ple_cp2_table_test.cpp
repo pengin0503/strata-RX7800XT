@@ -74,7 +74,36 @@ int main(int argc, char** argv) {
     CHECK(table.io_report().find("resident decode=512 rows") != std::string::npos);
     CHECK(table.io_report().find("0 SSD reads") != std::string::npos);
     CHECK(table.bytes_read() == 512 * rb);
+    // Scalar and MTP paths keep the same ticket lifecycle with no raw
+    // bounce. The table is immutable, but the caller's rows need not be.
+    uint32_t scalar[PLE_N_HEADS];
+    std::copy_n(rows.data(), PLE_N_HEADS, scalar);
+    CHECK(table.issue(scalar));
+    scalar[0] = UINT32_MAX;
+    CHECK(!table.issue(rows.data()));
+    CHECK(!table.collect(nullptr, err));
+    CHECK(table.collect(result.data(), err) && match(PLE_N_HEADS));
+    CHECK(!table.collect(result.data(), err));
+    CHECK(table.io_report().find("resident decode=528 rows") != std::string::npos);
+
+    table.prefetch_rows(rows.data());
+    table.prefetch_rows(rows.data());
+    table.prefetch_batch(rows.data(), 3);
+    table.prefetch_rows(rows.data() + 3 * PLE_N_HEADS);
+    CHECK(table.gather_batch(rows.data(), 3, result.data(), err));
+    CHECK(match(3 * PLE_N_HEADS));
+    CHECK(table.io_report().find("resident decode=576 rows") != std::string::npos);
+    CHECK(table.io_report().find("ple io: 592 rows") != std::string::npos);
+    // Drain to a scalar match, with untouched slots and absent IDs.
+    table.prefetch_batch(rows.data(), 2);
+    CHECK(table.issue(rows.data()));
+    CHECK(table.collect(result.data(), err) && match(PLE_N_HEADS));
+    CHECK(table.io_report().find("resident decode=592 rows") != std::string::npos);
+    CHECK(table.io_report().find("ple io: 624 rows") != std::string::npos);
+    table.prefetch_batch(rows.data(), 2);
+    CHECK(table.issue(rows.data()));
     table.close();
+    CHECK(!table.collect(result.data(), err));
     unsetenv("STRATA_PLE_CP2_PATH");
     // Real 136-byte Swift Direct row path: keep the fixture in RAM to run
     // without O_DIRECT. Repeated head IDs, distinct 16-ID token keys.
@@ -90,6 +119,26 @@ int main(int argc, char** argv) {
     CHECK(table.gather_batch(rows.data(), 4, baseline.data(), err));
     CHECK(table.io_report().find("ple io: 64 rows") != std::string::npos);
     CHECK(table.io_report().find("R21") == std::string::npos);
+    table.close();
+    CHECK(table.open(argv[1], err, io));
+    CHECK(table.issue(rows.data() + 3 * PLE_N_HEADS));
+    CHECK(table.collect(result.data(), err));
+    CHECK(std::memcmp(result.data(), baseline.data() + 3 * PLE_N_HEADS * dim, PLE_N_HEADS * dim * sizeof(float)) == 0);
+    table.prefetch_batch(rows.data(), 3);
+    // A partial hit must read only missing token keys. Resident misses
+    // can also borrow bytes; discarded slots still count as prefetch.
+    setenv("STRATA_PLE_PARTIAL_PREFETCH", "0", 1);
+    CHECK(table.gather_batch(rows.data(), 4, result.data(), err));
+    CHECK(std::memcmp(result.data(), baseline.data(), baseline.size() * sizeof(float)) == 0);
+    CHECK(table.io_report().find("resident decode=80 rows") != std::string::npos);
+    CHECK(table.io_report().find("ple io: 80 rows") != std::string::npos);
+    // Turning on the diagnostic after issue stays safe (verify directly
+    // against immutable encoded bytes rather than stale slot storage).
+    table.prefetch_batch(rows.data(), 4);
+    setenv("STRATA_PLE_CHECK", "1", 1);
+    CHECK(table.gather_batch(rows.data(), 4, result.data(), err));
+    CHECK(std::memcmp(result.data(), baseline.data(), baseline.size() * sizeof(float)) == 0);
+    unsetenv("STRATA_PLE_CHECK");
     table.close();
     setenv("STRATA_R21_PLE_WINDOW_DEDUP", "1", 1);
     CHECK(table.open(argv[1], err, io));

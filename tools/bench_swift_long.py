@@ -133,15 +133,21 @@ def trace_summary(runs, count, untraced):
         require(len(bins) == count // BIN and bins[0]["first_token"] == 2
                 and bins[-1]["last_token"] == count and sum(b["tokens"] for b in bins) == count - 1,
                 "incomplete 1K bins")
+    present = sum("verify_work" in b for r in runs for b in r["decode_bins"])
+    require(present in (0, len(runs) * (count // BIN)), "incomplete verifier work bins")
+    fields = ("first_token", "last_token", "tokens", "rounds", "round_ms")
+    if present:
+        fields += ("verify_work",)
     summary = []
     for i in range(count // BIN):
         row = {"target_end": (i + 1) * BIN,
                "tok_s": paired(runs, lambda r: r["decode_bins"][i]["tok_s"])}
         for field, name, scale in (("tokens", "tokens_per_round", 1), ("round_us", "ms_per_round", 1000)):
             row[name] = paired(runs, lambda r: r["decode_bins"][i][field] / (scale * r["decode_bins"][i]["rounds"]))
+        # Preserve exact counts in each individual run. Whole-round
+        # timing divided by discarded rows is not a measurement of row cost.
         for side in "AB":
-            row[side] = {k: [r["decode_bins"][i][k] for r in runs if r["side"] == side]
-                         for k in ("first_token", "last_token", "tokens", "rounds", "round_ms")}
+            row[side] = {k: [r["decode_bins"][i][k] for r in runs if r["side"] == side] for k in fields}
         summary.append(row)
     # Tracing and plain runs are separate batches, NOT adjacent pairs.
     # Compare like-for-like aggregate metrics; trace writes occur outside

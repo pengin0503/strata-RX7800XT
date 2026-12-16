@@ -845,6 +845,28 @@ class SwiftBench(SwiftFiles):
             with self.assertRaises(ValueError):
                 read("B", bad)
 
+    def test_qsa_paged_wave_controls_and_complete_group_coverage(self):
+        a, b = bench.arm_env("pf-qsa-paged-wave")
+        self.assertEqual(a | {"STRATA_PF_QSA_PAGE_WAVE": "1"}, b)
+        self.assertEqual(a["STRATA_PF_KV_PAGED"], "1")
+        self.assertEqual(a["STRATA_PF_KV_PAGE_CANDIDATES"], "1")
+        header = ("strata prefill: KV comparison chunks=8192,8192,1\n"
+                  "strata prefill: exact QSA page candidates (paged resolve)\n")
+        def rows(mode):
+            return [f"strata prefill: QSA paged wave mode={mode} layer={layer} pos={pos} rows=8192 "
+                    f"dense={dense} omitted={mode*dense} groups={groups} ran={groups} covered=8192 gated=1"
+                    for pos, dense, groups in ((0, 2048, 193), (8192, 0, 2731)) for layer in range(3, 40, 4)]
+        def read(side, lines):
+            return bench.qsa_prefill_paged_wave_evidence(header + "\n".join(lines), side, 16386, 8192)
+        self.assertEqual(read("A", rows(0)), read("B", rows(1)))
+        trial = rows(1)
+        for bad in (trial[1:], trial + trial[:1], rows(0),
+                    *([trial[0].replace(old, new), *trial[1:]] for old, new in
+                      [("groups=193", "groups=1"), ("ran=193", "ran=192"), ("gated=1", "gated=0"),
+                       ("omitted=2048", "omitted=0"), ("covered=8192", "covered=8191")])):
+            with self.assertRaises(ValueError):
+                read("B", bad)
+
     def test_qsa_identity_rows_rejects_remapped_or_incomplete_staged_geometry(self):
         text = "strata prefill: KV comparison chunks=8191,1\n"
         def log(mode):
@@ -891,6 +913,8 @@ class SwiftBench(SwiftFiles):
         for arm, target, prerequisites in (
             ("gdn-gram-gate", "Gram gate", ("Gram", "decay", "factors")),
             ("gdn-conv-bundle-norm", "conv bundle", ("conv norm",)),
+            ("gdn-bundle-inline-gate", "Gram gate", ("Gram", "decay", "factors", "conv bundle", "conv norm")),
+            ("gdn-inline-gate-history", "conv bundle", ("Gram", "decay", "factors", "Gram gate", "conv norm")),
         ):
             a, b = bench.arm_env(arm)
             changed = {k for k in b if a.get(k) != b[k]}

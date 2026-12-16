@@ -327,7 +327,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
 #if defined(STRATA_USE_HIP) && defined(__linux__)
     // DenseQsa excludes debug readers of sel_ids, two-pass diagnostics
     // and split stages. Never defer materialization for another consumer.
-    const char* page_wave_env = run_dense_qsa_elide && !m.kv_paged && !run_prompt_attn_old &&
+    const char* page_wave_env = run_dense_qsa_elide && (!m.kv_paged || m.kv_strict_pages) && !run_prompt_attn_old &&
         !kva_run && !kva.capture && attn_identity_mode < 0 && !std::getenv("STRATA_QSA_STAT") &&
         strata::kernels::cpu::expert_layout().native ? std::getenv("STRATA_PF_QSA_PAGE_WAVE") : nullptr;
     const int page_wave_mode = page_wave_env && (page_wave_env[0] == '0' || page_wave_env[0] == '1') &&

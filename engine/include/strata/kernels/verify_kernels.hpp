@@ -235,6 +235,10 @@ void mtp_publish_single(const int32_t* ids, int32_t* tok_dst, int32_t* out, int 
 /// buffers have rows+1 records; the continuation always consumes token 0.
 void mtp_pair_inputs(const int32_t* ids, const int32_t* base, int rows, int heads,
                      int32_t* tokens, int32_t* step, int32_t* pos, void* stream);
+/// Generate an ordinary direct-row round's front and continuation metadata.
+/// `base_steps` is two mapped int32s: round base and maximum neural steps.
+void mtp_serial_inputs(const int32_t* ids, const int32_t* base_steps, int rows, int max_t, int heads,
+                       int32_t* tokens, int32_t* step, int32_t* pos, void* stream);
 /// Single-row split probability + vocab mapping. Publish the same pick
 /// directly to the next embedding and the two mapped output scalars.
 void draft_top_prob_publish(const float* logits, int n_vocab, const int32_t* id, const int32_t* dvocab,

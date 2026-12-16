@@ -129,7 +129,9 @@ bool Dflash2Drafter::record_block(cudaStream_t cs, std::string& err, bool rope) 
             native_mmvq(head_type_, head_w_, xq_, logits_, N_, (int) n_dvocab_, ndraft_, cs);
     }
     stamp("native_mmvq");
-    df2_topk(logits_, (int) n_dvocab_, dvocab_, ndraft_, topscratch_, topval_, toptok_, cs);
+    const bool lane_winners = topk_lane_winners_ && complete;
+    df2_topk(logits_, (int) n_dvocab_, dvocab_, ndraft_, topscratch_, topval_, toptok_, cs, lane_winners);
+    topk_queued_ = topk_probe_ ? (!complete ? 3 : lane_winners ? 2 : 1) : 0;
     stamp("df2_topk");
     if (hs_fork) cudaStreamWaitEvent(cs, ev_hs_[1], 0);
     else CtxBatch::gemm1(cb->sel_hidden_proj, hsel_, ndraft_, cs, sel_q, sel_d);
@@ -177,6 +179,7 @@ bool Dflash2Drafter::capture(int n, const float* taps, std::string& err) {
         return false;
     }
     selector_graph_[n] = selector_queued_;
+    topk_graph_[n] = topk_queued_;
     return true;
 }
 
@@ -479,6 +482,7 @@ bool Dflash2Drafter::draft_launch(const float* taps, int n_new, int64_t pos0, in
     } else {
         if (cudaGraphLaunch(exec_[n_new], cs_) != cudaSuccess) { err = std::string("dflash2 draft: ") + cudaGetErrorString(cudaGetLastError()); return false; }
         selector_queued_ = selector_graph_[n_new];
+        topk_queued_ = topk_graph_[n_new];
     }
     if (timing_) cudaEventRecord(ev_b_, cs_);
     launch_t0_ = t0;
@@ -509,6 +513,13 @@ bool Dflash2Drafter::draft_finish(int32_t* drafts, float* probs, std::string& er
         if (!seen.load(std::memory_order_relaxed) && !seen.exchange(true, std::memory_order_relaxed))
             std::fprintf(stderr, "strata dflash2: selector reuse=%s width=%d drafts=%d\n",
                          selector_queued_ == 3 ? "unobserved" : selector_queued_ == 2 ? "1" : "0", N_, ndraft_);
+    }
+    if (topk_queued_ && ndraft_ >= 1 && ndraft_ <= kDrafts) {
+        static std::atomic<bool> noted[3][kDrafts]{};
+        auto& seen = noted[topk_queued_ - 1][ndraft_ - 1];
+        if (!seen.load(std::memory_order_relaxed) && !seen.exchange(true, std::memory_order_relaxed))
+            std::fprintf(stderr, "strata dflash2: topk lane winners=%s drafts=%d vocab=%lld\n",
+                         topk_queued_ == 3 ? "unobserved" : topk_queued_ == 2 ? "1" : "0", ndraft_, (long long) n_dvocab_);
     }
     if (timing_) {
         float ms = 0;

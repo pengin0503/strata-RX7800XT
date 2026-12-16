@@ -18,6 +18,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
     const auto t_start = Clock::now();
     const cudaStream_t cs = (cudaStream_t) m.cs;
     Impl::LmBufs& lb = m.lm;
+    uint64_t hc_up_restored = 0, hc_up_reused = 0;
     const int64_t L = g.n_layers;
     const int64_t LB = stage_lb_, LE = stage_le_;
     if (hand_in_ == nullptr) stopped_at_ = -1;
@@ -237,6 +238,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
         if (tap_on && tap_super_rows > tap_cap_) { err = "prefill: the DFlash2 tap staging is smaller than the super-chunk's tapped rows"; return false; }
 #endif
         const int64_t nc = (int64_t) subs.size();
+        const bool keep_hc_up_views = lb.hc_ffn_up && nc > 1;
         if (lb.qsa_steps_probe) step_chunks += uint64_t(nc);
         if (lb.qsa_steps) {
             if (Sn <= 0 || Sn > lb.S) { err = "prefill: shared QSA steps do not fit the super-chunk"; return false; }
@@ -283,6 +285,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
             for (int64_t i = 0; i < std::min(l, L); ++i) (core::is_qsa_layer(g, i) ? qsa_index : gdn_index) += 1;
             LmKvPrefix prefix;
             const int64_t qsa_index0 = qsa_index, gdn_index0 = gdn_index;
+            strata::prefill::LmHcUpViews<core::WeightRef> hc_up_views;
             for (int64_t c = 0; c < nc; ++c) {
                 if (should_stop && should_stop()) { err = "cancelled"; return false; }
                 core::progress_beat();
@@ -401,8 +404,26 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                     if (!wn || !wd || !wu || !wi) return false;
                     core::WeightRef wd_q8, wu_q8;
                     pt.mark(kPfHc, cs);
-                    if (!hc_acquire_views(wd, wu, wd_q8, wu_q8,
-                                           m.hc_fp16_up, m.ss->hc_fp16_view_elements, cs, err)) return false;
+                    const bool compact_up = lb.hc_up_views_mode >= 0 && !wu->data && wu->hc_up_exact_q8;
+                    uint16_t* const up_scratch = keep_hc_up_views && half ? lb.hc_ffn_up : m.hc_fp16_up;
+                    if (compact_up && keep_hc_up_views && wd->data && !wd->hc_q8 && !wd->q8_scale) {
+                        const auto use = hc_up_views.use(unsigned(half), wu, [&](const core::WeightRef& src, core::WeightRef& view) {
+                            const core::WeightRef* stored = &src;
+                            if (!hc_acquire_views(wd, stored, wd_q8, view, up_scratch,
+                                                  m.ss->hc_fp16_view_elements, cs, err)) return false;
+                            if (stored == &view) return true;
+                            err = "prefill: did not materialize the compact layer-major HC Up view";
+                            return false;
+                        });
+                        if (use == strata::prefill::LmHcUpView::Failed) return false;
+                        hc_up_restored += use == strata::prefill::LmHcUpView::Restored;
+                        hc_up_reused += use == strata::prefill::LmHcUpView::Reused;
+                    } else {
+                        if (keep_hc_up_views) hc_up_views.invalidate(unsigned(half));
+                        if (!hc_acquire_views(wd, wu, wd_q8, wu_q8,
+                                              up_scratch, m.ss->hc_fp16_view_elements, cs, err)) return false;
+                        hc_up_restored += compact_up;
+                    }
                     if (lm_gr_unfused) gr_norm(m.R, (const float*) wn->data, EPS, m.xn, m.xn16, T, cs, m.xn16_lo);
                     else if (!normed) gr_norm_rs(m.R, (const float*) wn->data, EPS, m.grs, m.xn16, T, cs, m.xn16_lo);
                     normed = false;
@@ -613,6 +634,12 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
             if (!check_paged_kv(*ss_of(i), err)) return false;
     }
     stats_.ms_total += ms_since(t_start);
+    if (lb.hc_up_views_mode >= 0 && hc_up_restored)
+        std::fprintf(stderr, "strata prefill: layer-major compact HC Up request=%d scratch=%llu restores=%llu reuses=%llu bf16_write_bytes=%llu\n",
+                     lb.hc_up_views_mode,
+                     static_cast<unsigned long long>(lb.hc_ffn_up ? m.ss->hc_fp16_view_elements * sizeof(uint16_t) : 0),
+                     static_cast<unsigned long long>(hc_up_restored), static_cast<unsigned long long>(hc_up_reused),
+                     static_cast<unsigned long long>(hc_up_restored * m.ss->hc_fp16_view_elements * sizeof(uint16_t)));
     if (lb.qsa_steps_probe)
         std::fprintf(stderr, "strata prefill: layer-major QSA steps reuse=%d layers=%lld supers=%lld chunks=%llu rows=%lld writes=%llu bytes=%llu cap=%lld vram=%d\n",
                      int(lb.qsa_steps != nullptr), (long long) g.n_qsa_layers(), (long long) lm_supers,

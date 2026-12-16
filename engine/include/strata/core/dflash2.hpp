@@ -235,6 +235,8 @@ private:
     // Match selector evidence to the graph actually submitted, not the last one captured.
     bool reuse_selector_ = false, probe_selector_ = false;
     uint8_t selector_graph_[kRows + 1] = {}, selector_queued_ = 0;
+    bool topk_lane_winners_ = false, topk_probe_ = false;
+    uint8_t topk_graph_[kRows + 1] = {}, topk_queued_ = 0;
     const float* graph_taps_ = nullptr;
     int ndraft_ = kDrafts;          ///< drafts a window can use (set_max_drafts)
     int64_t have_ctx_ = 0;

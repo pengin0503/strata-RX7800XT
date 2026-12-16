@@ -311,6 +311,39 @@ class BoundedTokenWork(unittest.TestCase):
         with self.assertRaises(UnicodeDecodeError):
             tok.decode(ids[:4096], errors="strict")
 
+    def test_long_warm_decode_uses_cached_bytes_and_preserves_overrides(self):
+        class CountGets(dict):
+            gets = 0
+
+            def get(self, key):
+                self.gets += 1
+                return super().get(key)
+
+        tok = byte_tokenizer([])
+        text = "日本😀 café " * 1000
+        ids = tok.encode(text)
+        self.assertEqual(tok.decode(ids), text)
+        cache = tok._bytes_cache = CountGets(tok._bytes_cache)
+        self.assertEqual(tok.decode(ids, errors="strict"), text)
+        self.assertEqual(cache.gets, 0)
+        # A caller-provided decode override still wins over warm cache.
+        from unittest.mock import patch
+        with patch.object(tok, "token_bytes", return_value=b"x") as cb:
+            self.assertEqual(tok.decode(ids), "x" * len(ids))
+            self.assertEqual(cb.call_count, len(ids))
+
+    def test_long_decode_batches_are_bounded_and_cross_an_empty_batch(self):
+        from itertools import islice
+        from unittest.mock import patch
+
+        tok = byte_tokenizer([""])
+        zeros = [256] * 8192
+        tail = list("ひら😀".encode())
+        ids = [ord("x")] * 4095 + tail[:1] + zeros + tail[1:]
+        with patch.object(ST, "islice", wraps=islice) as bounded:
+            self.assertEqual(tok.decode(iter(ids), errors="strict"), "x" * 4095 + "ひら😀")
+        self.assertEqual([c.args[-1] for c in bounded.call_args_list], [4096] * 5)
+
     def test_exact_entry_without_resume_marks_and_writable_result(self):
         tok = byte_tokenizer(["<extra>"])
         enc = ST.PromptEncoder(tok)

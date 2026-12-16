@@ -560,13 +560,20 @@ bool Dflash2Drafter::alloc(std::string& err) {
     if (!ctx_batch_->ptrs_ready && !ctx_batch_->resolve(*this, err)) return false;
 #if defined(STRATA_USE_HIP) && defined(__linux__)
     const char* reuse = std::getenv("STRATA_DF2_SELECTOR_REUSE");
+    const char* topk = std::getenv("STRATA_DF2_TOPK_LANE_WINNERS");
     const char* probe = std::getenv("STRATA_AB_DECODE_PROBE");
-    probe_selector_ = probe && std::strcmp(probe, "1") == 0 && reuse &&
-                      (reuse[0] == '0' || reuse[0] == '1') && !reuse[1];
-    if (reuse && std::strcmp(reuse, "1") == 0 && N_ == 2048) {
+    const bool observe = probe && std::strcmp(probe, "1") == 0;
+    probe_selector_ = observe && reuse && (reuse[0] == '0' || reuse[0] == '1') && !reuse[1];
+    const bool topk_trial = topk && (topk[0] == '0' || topk[0] == '1') && !topk[1];
+    const bool reuse_trial = reuse && std::strcmp(reuse, "1") == 0;
+    if ((reuse_trial || topk_trial) && N_ == 2048) {
         hipDeviceProp_t p{};
         if (hipGetDeviceProperties(&p, device_) != hipSuccess) (void)hipGetLastError();
-        else reuse_selector_ = p.warpSize == 32 && kernels::gfx_arch_is(p.gcnArchName, "gfx1101");
+        else if (p.warpSize == 32 && kernels::gfx_arch_is(p.gcnArchName, "gfx1101")) {
+            reuse_selector_ = reuse_trial;
+            topk_lane_winners_ = topk_trial && topk[0] == '1';
+            topk_probe_ = topk_trial && observe;
+        }
     }
 #endif
     auto dev = [&](auto** p, size_t n) {

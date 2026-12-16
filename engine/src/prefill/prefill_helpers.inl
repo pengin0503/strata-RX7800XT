@@ -559,11 +559,25 @@ inline void report_qsa_score_slab(const QsaScoreSlab& slab, int64_t tiles, int64
 // The source rows were appended into the pinned authoritative image and into
 // already-resident pages on cs. Resolve a bounded union, finish reading it,
 // then allow the next union to evict it. No full-prefix image or DMA.
+struct PagedQsaWave {
+    int mode = -1;
+    int64_t deferred = 0;
+    DenseQsa* producer = nullptr;
+    int64_t groups = 0, ran = 0, covered = 0;
+};
+
 template <typename ImplT>
 bool run_qsa_paged_attn(ImplT& m, const core::QsaState& st, const strata::kernels::QsaShapes& s,
                         int64_t T, int64_t p0, int64_t ld, bool old_attn, bool fuse_gate, bool allow_pattn,
-                        cudaStream_t cs, std::string& err, strata::prefill::PrefillQsaStepView view) {
+                        cudaStream_t cs, std::string& err, strata::prefill::PrefillQsaStepView view,
+                        PagedQsaWave* wave = nullptr) {
     using namespace strata::kernels;
+    // An omitted prefix is legal only with the exact block-prefix resolver:
+    // its dense union reads the last row's steps, not the scratch IDs.
+    if (wave && (!m.kv_strict_pages || s.page_size != 4 || s.idx_block != 4 || !wave->producer)) {
+        err = "prefill: paged QSA page-wave lost its strict resolver";
+        return false;
+    }
     if (!paged_kv_state(st, s) || m.attn_batch <= 0) {
         err = "prefill: the paged KV layout or slot capacity changed";
         return false;
@@ -612,11 +626,30 @@ bool run_qsa_paged_attn(ImplT& m, const core::QsaState& st, const strata::kernel
         auto* output16 = m.attn_h + at * ld16;
         auto* ids = m.sel_ids + at * m.cap;
         auto* steps = view.device + at * kStepCount;
-        const bool gated = !old_attn && !rotate && fuse_gate &&
-            qsa_prompt_attn_batch_gated(q, pools, ids, steps, m.cap, s, qf, output16, ld16, span.rows, cs, T);
+        const bool gate_asked = !old_attn && !rotate && fuse_gate;
+        bool mapped = false;
+        if (wave) {
+            ++wave->groups;
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+            mapped = !old_attn && qsa_prompt_attn_page_wave(q, pools, ids, steps, m.cap, s, gate_asked ? nullptr : out,
+                span.rows, cs, wave->mode, gate_asked ? qf : nullptr,
+                gate_asked ? output16 : nullptr, gate_asked ? ld16 : 0, T);
+#endif
+            if (mapped) {
+                ++wave->ran;
+                wave->covered += span.rows;
+            } else if (paged_wave_restore_dense(wave->deferred, at, span.rows, mapped)) {
+                // Keep the resolve+copy order. Only attention reads these
+                // dense IDs, so materialize the full prefix before fallback.
+                wave->producer->emit(m, s, view.device, wave->deferred);
+                wave->deferred = 0;
+            }
+        }
+        const bool gated = gate_asked && (mapped ||
+            qsa_prompt_attn_batch_gated(q, pools, ids, steps, m.cap, s, qf, output16, ld16, span.rows, cs, T));
         if (!gated) {
-            const bool tensor = !old_attn &&
-                qsa_prompt_attn_batch(q, pools, ids, steps, m.cap, s, out, span.rows, cs, T);
+            const bool tensor = mapped || (!old_attn &&
+                qsa_prompt_attn_batch(q, pools, ids, steps, m.cap, s, out, span.rows, cs, T));
             bool pattn = false;
 #if !defined(STRATA_GPU_METAL)
             pattn = !tensor && allow_pattn && pattn_mode() != 0 &&

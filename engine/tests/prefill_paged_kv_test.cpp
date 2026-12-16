@@ -246,6 +246,23 @@ int main() {
         CHECK(kv_epoch_needs_clear(INT32_MIN) && kv_epoch_successor(INT32_MIN) == 1);
         CHECK(kv_epoch_needs_clear(-1) && kv_epoch_successor(-1) == 1);
     }
+    // Simulate a short resolve group declining the experimental WMMA
+    // route at a dense span boundary. Rebuild exactly one deferred prefix,
+    // but never materialize dense IDs solely for a later sparse fallback.
+    using strata::prefill::qsa_prefill_wave_requested;
+    for (int mode : {-1, 0, 1, 2})
+        for (int rows : {0, 255, 256, 8192, 65535, 65536})
+            for (bool old : {false, true})
+                CHECK(qsa_prefill_wave_requested(mode, rows, old) ==
+                      ((mode == 0 || mode == 1) && rows >= 256 && rows <= 65535 && !old));
+    using strata::prefill::paged_wave_restore_dense;
+    CHECK(paged_wave_restore_dense(2048, 0, 2051, false));
+    CHECK(paged_wave_restore_dense(2048, 2047, 1, false));
+    CHECK(!paged_wave_restore_dense(2048, 2048, 3, false));
+    CHECK(!paged_wave_restore_dense(2048, 0, 2051, true));
+    CHECK(!paged_wave_restore_dense(0, 0, 2051, false));
+    CHECK(!paged_wave_restore_dense(2048, 0, 0, false));
+    CHECK(!paged_wave_restore_dense(2048, -1, 2051, false));
     page_candidate_checks();
     joint_plan_checks();
     CHECK(paged_kv_supported(1024, 2051, 4, 4));

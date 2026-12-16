@@ -701,6 +701,8 @@ struct Prefill::Impl {
         int64_t S = 0;                       // tokens of a super-chunk (0: not allocated)
         int32_t* qsa_steps = nullptr;       // immutable for a super-chunk's layer visits
         bool qsa_steps_probe = false;
+        uint16_t* hc_ffn_up = nullptr;      // second exact compact Up view; attention uses the chunk's existing view
+        int hc_up_views_mode = -1;          // explicit 0/1: measure stock restorations or request reuse
         bool r_dev = false;                  // its residual rows in VRAM (else R_host, copied per sub-chunk)
         void* dev = nullptr;                 // the one device allocation the pointers below are carved from
         float *mixed = nullptr, *acc = nullptr, *inj = nullptr, *R = nullptr, *w = nullptr;

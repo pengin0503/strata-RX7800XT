@@ -505,6 +505,15 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
     }
 #endif
 #if defined(STRATA_USE_HIP) && defined(__linux__) && !defined(STRATA_HIP_GFX906)
+    if (direct_rows_ && T >= 2 && T <= 8 && NH >= 1 && NH <= 64 &&
+        max_cells <= INT32_MAX - 16 && !force_on_) {
+        serial_meta_mode_ = mtp_front_trial(std::getenv("STRATA_MTP_SERIAL_META"));
+        const char* copies = std::getenv("STRATA_MTP_MULTI_COPY");
+        // copy_nodes is calibrated against one combined copy per legacy
+        // graph. No measurement receipt for the separate-copy diagnostic.
+        serial_meta_probe_ = serial_meta_mode_ != MtpFrontTrial::None && env_flag_1("STRATA_AB_DECODE_PROBE") &&
+                            !(copies && copies[0] == '0');
+    }
     if (N == 2048 && HC == 4 && !direct_rows_ &&
         mtp_front_trial(std::getenv("STRATA_MTP_RETAIN_SERIAL_TAIL")) == MtpFrontTrial::Candidate) {
         cudaDeviceProp prop{};

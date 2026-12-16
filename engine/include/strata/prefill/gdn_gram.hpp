@@ -25,9 +25,9 @@ inline GdnOnceRoute gdn_once_route(const char* opt, bool gfx1101_wave32, bool sw
 
 inline GdnOnceRoute gdn_gram_gate_route(const char* flag, bool gfx1101_wave32, bool swizzle, bool split,
                                         int64_t rows, int hk, int hv, GdnOnceRoute gram, GdnOnceRoute decay,
-                                        GdnOnceRoute factors, GdnOnceRoute bundle) {
+                                        GdnOnceRoute factors) {
     if (gram != GdnOnceRoute::once || decay != GdnOnceRoute::once ||
-        factors != GdnOnceRoute::once || bundle == GdnOnceRoute::once) return GdnOnceRoute::other;
+        factors != GdnOnceRoute::once) return GdnOnceRoute::other;
     return gdn_once_route(flag, gfx1101_wave32, swizzle, split, rows, hk, hv);
 }
 

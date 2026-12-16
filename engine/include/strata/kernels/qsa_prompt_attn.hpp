@@ -54,7 +54,8 @@ bool qsa_prompt_attn_identity_stage(const float* q, const QsaAttnPools& pools, c
 /// On false, materialize any omitted dense IDs before the normal fallback.
 bool qsa_prompt_attn_page_wave(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
                                int64_t cap, const QsaShapes& s, float* attn, int64_t rows, void* stream, int mode,
-                               const float* qf = nullptr, uint16_t* o16 = nullptr, int64_t ld16 = 0);
+                               const float* qf = nullptr, uint16_t* o16 = nullptr, int64_t ld16 = 0,
+                               int64_t policy_rows = 0);
 
 /// HIP only (false in every other build): the prompt attention runs on the RDNA4 matrix cores on the current device -
 /// the default on gfx12 (STRATA_HIP_WMMA=0 turns it off), STRATA_HIP_WMMA=1 on gfx11 as well.  The prompt path sizes its

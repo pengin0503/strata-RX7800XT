@@ -70,17 +70,16 @@ void check_prefill_gram() {
         for (int n : gates) CHECK(n == 1);
         for (int n : history) CHECK(n == 1);
     }
-    // No intermediate gates are allowed to disappear if any downstream
-    // scan still reads them, or if the selected bundle is their producer.
-    for (unsigned bits = 0; bits < 16; ++bits) {
+    // No intermediate gates disappear unless the downstream scan reads
+    // packed factors. A requested convolution bundle keeps only history.
+    for (unsigned bits = 0; bits < 8; ++bits) {
         auto mode = [bits](unsigned n) { return bits & (1u << n) ? GdnOnceRoute::once : GdnOnceRoute::control; };
         const auto admitted = gdn_gram_gate_route("1", true, false, false, 8191, 16, 32,
-                                                   mode(0), mode(1), mode(2), mode(3));
+                                                   mode(0), mode(1), mode(2));
         CHECK((admitted == GdnOnceRoute::once) == (bits == 7));
     }
     CHECK(gdn_gram_gate_route("1", false, false, false, 8191, 16, 32,
-                              GdnOnceRoute::once, GdnOnceRoute::once, GdnOnceRoute::once,
-                              GdnOnceRoute::other) == GdnOnceRoute::other);
+                              GdnOnceRoute::once, GdnOnceRoute::once, GdnOnceRoute::once) == GdnOnceRoute::other);
     // A factor can occupy only a wholly dead +0 word in the
     // strict upper P triangle. Cross-validate all factor addresses
     // and restore the logical positive zero image.

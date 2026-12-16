@@ -6,6 +6,7 @@
 #include "strata/kernels/head_screen_math.hpp"
 #include <hip/hip_runtime.h>
 #include <cstdio>
+#include <limits>
 #include <cstdlib>
 #include <cstring>
 #include <random>
@@ -109,6 +110,51 @@ static void screen(hipStream_t s, std::mt19937& rng, int top_k) {
     }
 }
 
+static void topk_lane_winners(hipStream_t s, std::mt19937& rng) {
+    constexpr int max_cols = 248320, max_drafts = 7, top = k::kDf2TopK;
+    constexpr size_t scratch_n = size_t(max_drafts) * k::kDf2TopBlocks * top * 2;
+    Buffer<float> logits(size_t(max_cols) * max_drafts), val_ref(max_drafts * top), val_got(max_drafts * top);
+    Buffer<int32_t> map(max_cols), id_ref(max_drafts * top), id_got(max_drafts * top);
+    Buffer<uint32_t> scratch_ref(scratch_n), scratch_got(scratch_n);
+    std::vector<int32_t> ids(max_cols);
+    for (int i = 0; i < max_cols; ++i) ids[i] = max_cols - i - 1;
+    HIP(hipMemcpy(map.ptr, ids.data(), ids.size() * sizeof(int32_t), hipMemcpyHostToDevice));
+    for (int n : {31, 32768, 95324, max_cols}) for (int rows : {1, 3, 7}) {
+        std::vector<float> x(size_t(n) * rows);
+        hipGraph_t graph;
+        hipGraphExec_t exec;
+        HIP(hipStreamBeginCapture(s, hipStreamCaptureModeGlobal));
+        k::df2_topk(logits.ptr, n, map.ptr, rows, scratch_ref.ptr, val_ref.ptr, id_ref.ptr, s, false);
+        k::df2_topk(logits.ptr, n, map.ptr, rows, scratch_got.ptr, val_got.ptr, id_got.ptr, s, true);
+        HIP(hipStreamEndCapture(s, &graph));
+        HIP(hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+        for (int trial = 0; trial < 4; ++trial) {
+            const float inf = std::numeric_limits<float>::infinity();
+            const float nan = std::numeric_limits<float>::quiet_NaN();
+            for (size_t i = 0; i < x.size(); ++i) {
+                if (trial == 0) x[i] = float(int(rng() % 8193) - 4096) / 1024.f;
+                else if (trial == 1) x[i] = (i & 1) ? -0.f : 0.f;
+                else if (trial == 2) x[i] = i % 9 ? nan : -inf;
+                else x[i] = i % 17 ? float(i % 51) : inf;
+            }
+            HIP(hipMemcpyAsync(logits.ptr, x.data(), x.size() * sizeof(float), hipMemcpyHostToDevice, s));
+            HIP(hipGraphLaunch(exec, s));
+            auto equal = [&](const void* a, const void* b, size_t bytes) {
+                std::vector<uint8_t> va(bytes), vb(bytes);
+                HIP(hipMemcpyAsync(va.data(), a, bytes, hipMemcpyDeviceToHost, s));
+                HIP(hipMemcpyAsync(vb.data(), b, bytes, hipMemcpyDeviceToHost, s));
+                HIP(hipStreamSynchronize(s));
+                CHECK(va == vb);
+            };
+            equal(val_ref.ptr, val_got.ptr, rows * top * sizeof(float));
+            equal(id_ref.ptr, id_got.ptr, rows * top * sizeof(int32_t));
+            equal(scratch_ref.ptr, scratch_got.ptr, rows * k::kDf2TopBlocks * top * 2 * sizeof(uint32_t));
+        }
+        HIP(hipGraphExecDestroy(exec));
+        HIP(hipGraphDestroy(graph));
+    }
+}
+
 int main(int argc, char** argv) {
     int count = 0;
     if (hipGetDeviceCount(&count) != hipSuccess || !count) return 77;
@@ -121,7 +167,8 @@ int main(int argc, char** argv) {
     HIP(hipStreamCreateWithFlags(&s, hipStreamNonBlocking));
     std::mt19937 rng(7);
     selector(s, rng);
+    topk_lane_winners(s, rng);
     screen(s, rng, std::atoi(argv[1]));
     HIP(hipStreamDestroy(s));
-    std::puts("PASS: DFlash2 selector planes, screened pick IDs and flags");
+    std::puts("PASS: DFlash2 selector planes, screened pick IDs and flags, exact DFlash2 Top-16");
 }

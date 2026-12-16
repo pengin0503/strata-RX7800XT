@@ -419,7 +419,7 @@ inline void usage() {
                  "  --mtp-max-t M        cap MTP windows at M tokens (0 = --spec)\n"
                  "  --lookup-max-t N     prompt-lookup windows up to N (<=16; 0 = off)\n"
                  "  --lookup-sizes A,B   lookup window sizes past MTP's\n"
-                 "  --spec N             MTP verify window size\n"
+                 "  --spec N             verify width including short prompt reads (cap drafts with --mtp-max-t)\n"
                  "  --spec-min-p P       min draft probability to extend verify window\n"
                  "  --lookup-chain K     append lookup drafts after MTP (0 default; >7 needs wide solo greedy HIP)\n"
                  "  --lookup-chain-min M shortest match for --lookup-chain (default 3)\n"

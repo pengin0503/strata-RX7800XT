@@ -15,13 +15,15 @@ OPENBLAS_NUM_THREADS=3 python3 tools/native_lora.py "$base" \
   "$l/Qwen4-35B-A3B-Japanese-Fix-LoRA.gguf" "$side" --scale 1
 ```
 
-In a fresh process, add these arguments to the [Swift T1 server command](RX7800XT_MEASURED_LEDGER.md#2026-12-16--swift-t1-reference-fidelity-and-task-latency). Replace the existing spec and mtp-max-t options. Keep the regular --native argument pointing at the original model.
+For the historical width-3 run, in a fresh process add these arguments to the [Swift T1 server command](RX7800XT_MEASURED_LEDGER.md#2026-12-16--swift-t1-reference-fidelity-and-task-latency). Replace the existing spec and mtp-max-t options. Keep the regular --native argument pointing at the original model.
 
 ```bash
 --native-dense-gguf "$side" --native-head-gguf "$side" \
 --mtp "$s/mtp-heretic" --mtp-draft-vocab "$s/draft_vocab_ja_code_95k.bin" \
 --spec 3 --mtp-max-t 3
 ```
+
+For matched short prompt reads, use `--spec 5 --mtp-max-t 3` with MTP and `--spec 5 --mtp-max-t 1` without it. Changing --spec also changes the serial prompt windows. The [base crossover](bench-results/swift-window-early-20261216.json) reproduced divergent outputs even without drafting. Validate each adapter separately.
 
 For a dense-only adapter such as qwen4_stem_rft_v4.gguf, omit --native-head-gguf. The converted file contains just the native projections and metadata needed here. It cannot replace the primary model. Keep cache reuse off across adapter changes. The MTP draft model stays fixed and uses the selected target head for its vocabulary subset. Do not apply another copy of the adapter through the head LoRA environment variable.
 

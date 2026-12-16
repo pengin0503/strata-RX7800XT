@@ -1,0 +1,284 @@
+{
+  "p": [
+    {
+      "case": "ja_03_business_email",
+      "first": 2,
+      "logits_sha256": "e8bdb874c7d595c7a0867729557a645be96e55d2c087535db577db905948b10f",
+      "tokens": 371,
+      "finish": "stop",
+      "prompt_ms": 250.5,
+      "decode_ms": 5411.8,
+      "accepted": 0,
+      "offered": 0,
+      "first_diff": {
+        "base_plain": null,
+        "base_mtp": 1
+      }
+    },
+    {
+      "case": "trace2",
+      "first": 58,
+      "logits_sha256": "19db9bfee14d9e2cc71081a862a9132e5c190cbe61ac1289ce28d1a0bf78529a",
+      "tokens": 19,
+      "finish": "stop",
+      "prompt_ms": 260.2,
+      "decode_ms": 301.2,
+      "accepted": 0,
+      "offered": 0,
+      "first_diff": {
+        "base_plain": null,
+        "base_mtp": 1
+      }
+    },
+    {
+      "case": "reason_01_mod_exp",
+      "first": 550,
+      "logits_sha256": "bcf1f7e66173f187e5110fc20e792e957d9acf765940ee3fa72dc9aa6b1905fc",
+      "tokens": 350,
+      "finish": "stop",
+      "prompt_ms": 224.6,
+      "decode_ms": 5293.1,
+      "accepted": 0,
+      "offered": 0,
+      "first_diff": {
+        "base_plain": null,
+        "base_mtp": 7
+      }
+    }
+  ],
+  "m": [
+    {
+      "case": "ja_03_business_email",
+      "first": 97155,
+      "logits_sha256": "cf848cb4d50c2fdc511b954416bad2613ad01eb3a3359526f4a73bacbf2c7fd4",
+      "tokens": 384,
+      "finish": "length",
+      "prompt_ms": 500.8,
+      "decode_ms": 3576.5,
+      "accepted": 193,
+      "offered": 380,
+      "first_diff": {
+        "base_plain": 1,
+        "base_mtp": null
+      }
+    },
+    {
+      "case": "trace2",
+      "first": 15,
+      "logits_sha256": "4f2f4a377ed0b67ae224254bf287c89c05034b5d20b535c5eee4dc89e1b32df5",
+      "tokens": 12,
+      "finish": "stop",
+      "prompt_ms": 349.8,
+      "decode_ms": 179.4,
+      "accepted": 4,
+      "offered": 14,
+      "first_diff": {
+        "base_plain": 1,
+        "base_mtp": null
+      }
+    },
+    {
+      "case": "reason_01_mod_exp",
+      "first": 550,
+      "logits_sha256": "941ad7dc854908d265704d33c78155bf0911297f976ca1960daac2331ca6145d",
+      "tokens": 384,
+      "finish": "length",
+      "prompt_ms": 301.0,
+      "decode_ms": 3757.8,
+      "accepted": 223,
+      "offered": 320,
+      "first_diff": {
+        "base_plain": 7,
+        "base_mtp": null
+      }
+    }
+  ],
+  "m2": [
+    {
+      "case": "ja_03_business_email",
+      "first": 97155,
+      "logits_sha256": "cf848cb4d50c2fdc511b954416bad2613ad01eb3a3359526f4a73bacbf2c7fd4",
+      "tokens": 384,
+      "finish": "length",
+      "prompt_ms": 556.8,
+      "decode_ms": 3590.2,
+      "accepted": 193,
+      "offered": 380,
+      "first_diff": {
+        "base_plain": 1,
+        "base_mtp": null
+      }
+    },
+    {
+      "case": "trace2",
+      "first": 15,
+      "logits_sha256": "4f2f4a377ed0b67ae224254bf287c89c05034b5d20b535c5eee4dc89e1b32df5",
+      "tokens": 12,
+      "finish": "stop",
+      "prompt_ms": 347.7,
+      "decode_ms": 181.4,
+      "accepted": 4,
+      "offered": 14,
+      "first_diff": {
+        "base_plain": 1,
+        "base_mtp": null
+      }
+    },
+    {
+      "case": "reason_01_mod_exp",
+      "first": 550,
+      "logits_sha256": "941ad7dc854908d265704d33c78155bf0911297f976ca1960daac2331ca6145d",
+      "tokens": 384,
+      "finish": "length",
+      "prompt_ms": 294.2,
+      "decode_ms": 3743.4,
+      "accepted": 223,
+      "offered": 320,
+      "first_diff": {
+        "base_plain": 7,
+        "base_mtp": null
+      }
+    }
+  ],
+  "p2": [
+    {
+      "case": "ja_03_business_email",
+      "first": 2,
+      "logits_sha256": "e8bdb874c7d595c7a0867729557a645be96e55d2c087535db577db905948b10f",
+      "tokens": 371,
+      "finish": "stop",
+      "prompt_ms": 254.2,
+      "decode_ms": 4723.8,
+      "accepted": 0,
+      "offered": 0,
+      "first_diff": {
+        "base_plain": null,
+        "base_mtp": 1
+      }
+    },
+    {
+      "case": "trace2",
+      "first": 58,
+      "logits_sha256": "19db9bfee14d9e2cc71081a862a9132e5c190cbe61ac1289ce28d1a0bf78529a",
+      "tokens": 19,
+      "finish": "stop",
+      "prompt_ms": 259.4,
+      "decode_ms": 300.4,
+      "accepted": 0,
+      "offered": 0,
+      "first_diff": {
+        "base_plain": null,
+        "base_mtp": 1
+      }
+    },
+    {
+      "case": "reason_01_mod_exp",
+      "first": 550,
+      "logits_sha256": "bcf1f7e66173f187e5110fc20e792e957d9acf765940ee3fa72dc9aa6b1905fc",
+      "tokens": 350,
+      "finish": "stop",
+      "prompt_ms": 223.8,
+      "decode_ms": 5314.6,
+      "accepted": 0,
+      "offered": 0,
+      "first_diff": {
+        "base_plain": null,
+        "base_mtp": 7
+      }
+    }
+  ],
+  "mwide": [
+    {
+      "case": "ja_03_business_email",
+      "first": 2,
+      "logits_sha256": "e8bdb874c7d595c7a0867729557a645be96e55d2c087535db577db905948b10f",
+      "tokens": 371,
+      "finish": "stop",
+      "prompt_ms": 257.0,
+      "decode_ms": 3551.2,
+      "accepted": 181,
+      "offered": 378,
+      "first_diff": {
+        "base_plain": null,
+        "base_mtp": 1
+      }
+    },
+    {
+      "case": "trace2",
+      "first": 58,
+      "logits_sha256": "19db9bfee14d9e2cc71081a862a9132e5c190cbe61ac1289ce28d1a0bf78529a",
+      "tokens": 19,
+      "finish": "stop",
+      "prompt_ms": 265.3,
+      "decode_ms": 204.9,
+      "accepted": 10,
+      "offered": 16,
+      "first_diff": {
+        "base_plain": null,
+        "base_mtp": 1
+      }
+    },
+    {
+      "case": "reason_01_mod_exp",
+      "first": 550,
+      "logits_sha256": "bcf1f7e66173f187e5110fc20e792e957d9acf765940ee3fa72dc9aa6b1905fc",
+      "tokens": 350,
+      "finish": "stop",
+      "prompt_ms": 230.0,
+      "decode_ms": 3149.3,
+      "accepted": 211,
+      "offered": 276,
+      "first_diff": {
+        "base_plain": null,
+        "base_mtp": 7
+      }
+    }
+  ],
+  "narrow": [
+    {
+      "case": "ja_03_business_email",
+      "first": 97155,
+      "logits_sha256": "cf848cb4d50c2fdc511b954416bad2613ad01eb3a3359526f4a73bacbf2c7fd4",
+      "tokens": 384,
+      "finish": "length",
+      "prompt_ms": 344.9,
+      "decode_ms": 4843.1,
+      "accepted": 0,
+      "offered": 0,
+      "first_diff": {
+        "base_plain": 1,
+        "base_mtp": null
+      }
+    },
+    {
+      "case": "trace2",
+      "first": 15,
+      "logits_sha256": "4f2f4a377ed0b67ae224254bf287c89c05034b5d20b535c5eee4dc89e1b32df5",
+      "tokens": 12,
+      "finish": "stop",
+      "prompt_ms": 342.9,
+      "decode_ms": 386.5,
+      "accepted": 0,
+      "offered": 0,
+      "first_diff": {
+        "base_plain": 1,
+        "base_mtp": null
+      }
+    },
+    {
+      "case": "reason_01_mod_exp",
+      "first": 550,
+      "logits_sha256": "941ad7dc854908d265704d33c78155bf0911297f976ca1960daac2331ca6145d",
+      "tokens": 384,
+      "finish": "length",
+      "prompt_ms": 292.7,
+      "decode_ms": 5844.6,
+      "accepted": 0,
+      "offered": 0,
+      "first_diff": {
+        "base_plain": 7,
+        "base_mtp": null
+      }
+    }
+  ]
+}

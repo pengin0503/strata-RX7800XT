@@ -954,3 +954,27 @@ Reconstructed all 15 inputs from the recorded chat template, task suite and trac
 All eight remaining prompts matched within each target. The two base token-one differences also occur with Japanese-Fix. All three targets change ID 220 to 16 at position 7 on reason_01_mod_exp. Start with these early differences before investigating longer continuations. The previously fixed 126th-token issue is separate evidence.
 
 Adapter SHA-256 at conversion was 74452e42d6ed649655cab8750480180f82790af71e6c5d3cdbd3389bd3b4e0f7 for Japanese-Fix and fce81f2a180d900388ce4c2dc0c7e93be0cbd21cd004c4e8a5dce999a7134dba for STEM. The zero-scale Japanese-Fix output hash was a23267cc33c8dcc84f744ffd324a393d9fc933acb5d9a2c90c4bcbbd241f5ac8. Active artifact hashes are in [the conversion guide](NATIVE_LORA.md).
+
+## 2026-12-16 — Swift short prompt width crossover [Linux-ROCm10.2-display]
+
+At 3dfea0d12, same executable SHA-256 as swift-recovery-20261216.json. Direct Q8_0 PLE, IQ3_XXS original, 95K matched MTP, display 15360 MiB, explicit cache 6500 resolved to 7400 slots (8345 MiB). Peak VRAM unmeasured. Reproduce from a clean shell with the same build and local models.
+
+```bash
+systemd-run --user --scope -p MemorySwapMax=0 bash tools/swift_window_ab.sh
+SUITE=all systemd-run --user --scope -p MemorySwapMax=0 bash tools/swift_window_ab.sh mwide
+```
+
+[Early crossover](bench-results/swift-window-early-20261216.json) used fresh servers with no prompt reuse, greedy GEN 384. Order p, m, m2, p2, mwide, narrow. One premature concurrent startup of mwide hit the VRAM guard and was discarded. Retried serially at unchanged cap. The second plain interval is excluded from timing comparisons. OS page cache was not flushed.
+
+| --spec | --mtp-max-t | Arm | First IDs for email, trace2 | Modular arithmetic ID 7 | Entire sequences match |
+|---|---|---|---|---|---|
+|5|1|p, p2|2, 58|220|archived plain|
+|3|3|m, m2|97155, 15|16|archived MTP|
+|5|3|mwide|2, 58|220|archived plain|
+|3|1|narrow|97155, 15|16|archived MTP|
+
+All three first-row logit hashes grouped by --spec. Greedy emissions match argmax. The serial short read loop uses S = o.spec, independently of S_mtp. The three prompts feed 55, 53 and 42 tokens through this loop before first selection. Changing width alone reproduces the divergence without drafting. Internal numeric source still open.
+
+[Full mwide replay](bench-results/swift-window-all-20261216.json) matched all 2371 IDs across 15 requests, implying the archived plain score 13/15 vs old MTP 10/15. Zero length stops vs two. A null first_diff means equality including length. 1290/2132 accepted, 5143.0 ms prompt and 21112.6 ms decode, 112.30 committed tok/s by summed DONE decode times. One diagnostic sweep with first-logit copies, reordered prompts, no speedup claim or independent quality gain.
+
+32K screen used p then mwide with the same server arguments except context 33792, STRATA_LOGITS_DUMP in tmpfs instead of first-row dumps, GEN 64 temperature=0 on /tmp/swift-inj4/needle.ids (SHA-256 3c3cc036c95da9c91237372c858859d0aaed84fbe5d16ee0caee3f6d4f6d7d61). Strip five position-zero warmups, renumber LOGS, use bench_swift_q4lite.committed starting at 32767 with 25 rows, 25 vs 10 rounds and 0/0 vs 15/18 accepted/offered. Equal FP32 logits throughout, KLD 0. Both stopped after TQ-81736、OX-49215、SZ-63084 and im_end. Needle 3/3. Prompt 11717.7 vs 11767.3 ms, decode 377.1 vs 234.0 ms. Swap enabled but unused, pswpin/out zero, no expert file fetch during requests or unintended spill observed. Model reads at load and direct PLE separate. Guard PASS. No default change pending sustained testing.

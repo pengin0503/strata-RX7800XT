@@ -17,8 +17,7 @@
 
 ## Next action queue — 2026-12-16 on rx7800xt-opt
 
-- First replay the original target on ja_03_business_email and trace2 with the saved input IDs and original GEN 384 budget. Check generated ID 1 (plain vs MTP 2 vs 97155 and 58 vs 15 respectively). Capture the last prompt row, target logits and selected ID before first emission. Repeat in reversed process order with cold caches and the same profile.
-- If logits differ, compare prefill boundaries, final hidden state and head dispatch with T1 switches removed one at a time. If logits match, inspect selection and emission. Keep verify width fixed within an arm. Run reason_01_mod_exp through six identical tokens and inspect token 7 across all three targets. Record actual IDs before detokenization.
+- [Width crossover](bench-results/swift-window-early-20261216.json) isolated the three early divergences to --spec. Keep --spec 5 for both arms and vary --mtp-max-t 1 vs 3. The [full base replay](bench-results/swift-window-all-20261216.json) matched all plain IDs and passed the 32K screen. Run sustained alternating Japanese/code comparisons without dumps and measure peak VRAM. Trace the first differing layer at short-read widths 3 and 5 before changing arithmetic.
 - Repeat with both LoRAs and matched MTP. Validate each target against its own plain reference and use new held-out tasks against the fixed original. Compare successful task time, token counts, truncation and TTFT. Require KLD ≤ 0.006, Needle 3/3, stability and zero unintended spill for adoption. Keep optimizations conditional on operation, dimensions, layout and device.
 
 ## 2026-12-16 — Quality and decode follow-up

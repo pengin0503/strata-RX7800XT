@@ -57,7 +57,13 @@ class TestRound31QualityWiringAndSlimming(unittest.TestCase):
         self.assertNotIn("std::atomic<bool> oracle_q8_0", port)
 
         mtp = (ROOT / "engine/src/core/mtp.cpp").read_text(encoding="utf-8")
-        self.assertIn("const cudaError_t se = cudaEventSynchronize(ev);", mtp)
+        # Tail ownership moved into MtpTailFence; the HOST verify_mapped_test
+        # exercises pending/failure/retry behavior. Check that its production
+        # adapter synchronizes the actual event and propagates failure.
+        wait = mtp.split("bool MtpDrafter::wait_tail(", 1)[1].split("\n}\n", 1)[0]
+        self.assertRegex(wait, re.compile(r"tail_fence_\.wait\(.*?cudaEventSynchronize\(ev\)"
+                                         r".*?if\s*\([^)]*==\s*cudaSuccess\)\s*return true;"
+                                         r".*?return false;", re.S))
 
         nd = (ROOT / "engine/src/core/native_dense.cpp").read_text(encoding="utf-8")
         release = nd.split("void NativeDense::release_native()", 1)[1].split("uint64_t NativeDense::bytes_in", 1)[0]

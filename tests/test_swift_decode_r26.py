@@ -90,7 +90,7 @@ class DecodeWiring(unittest.TestCase):
                     self.assertTrue(all("r26_decode_route" in r for r in report["runs"]))
                     for changed in (dict(inplace_receipt=None), dict(decode_wall_receipt=False),
                                     dict(expert_cache_slots=None), dict(decode_bin_tokens=8)):
-                        with self.assertRaisesRegex(ValueError, "R26 decode contrasts"):
+                        with self.assertRaisesRegex(ValueError, "pinned assets, fixed expert slots and untraced decode-wall receipt"):
                             bench.validate(type(cli)(**(vars(cli) | changed)))
 
     def test_missing_route_or_rerouted_drafts_cannot_credit_q81(self):

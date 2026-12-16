@@ -892,3 +892,27 @@ Base `f48361ed0`. Same host and assets as the [four-output projection experiment
 **Unfused reference only.** One 32768-token retrieval with the GDN pair active on all 60 layer-chunks recovered the three codes in order and reproduced the previous 64 IDs. Guard passed on unfused 8K KLD 0, Needle 3/3 and zero swap. Inference expert file reads were zero. No independent held-out or long-duration quality claim.
 
 **Layer 0 isolation.** Hold the 5400/8K no-borrow layout fixed. Relative to its unfused control, PF_HC_FUSE alone changed ordered IDs on 75 rows and BF16 weights on 1972 rows at layer 0. GDN_CHUNKED plus GDN_FUSE_GFX11 alone changed 148 and 3293 respectively. Both arms and the full fast stack changed greedy token 2. Forward KLD on rows 1/2 was 0.013637/0.500006, 0.007433/0.393047 and 0.004674/0.358295 respectively. These diagnostics use the same-layout control and not the original 7400-slot reference. The new paired projection was disabled for all isolation runs.
+
+## 2026-12-16 — Swift T1 reference fidelity and task latency
+
+[Paired rows, input IDs, hashes and policy cases](bench-results/swift-recovery-20261216.json) on 5602aaade. Same Swift Qwen4 Heretic GSQ-RCO IQ3_XXS target, direct Q8_0 PLE, no MTP or LoRA. Retain reference expert placement and omit the drifting fast-stack options including HC fusion and chunked GDN. The 4110.75 tok/s stack remains unqualified. No default change.
+
+Use Linux ROCm 10.2 display, clean subshell in a user systemd scope with MemorySwapMax=0. Source tools/swift_quality_t1.env for the candidate. For the control source only its lines preceding STRATA_PF_INJECT4 and set STRATA_PF_INJECT4=0. Use the same binary in both.
+
+```bash
+s=$HOME/models/heretic-iq3xxs
+build-linux-gfx1101-q4lite/strata --pack "$s/pack-heretic-iq3xxs" --native "$s/heretic-iq3xxs-trunk40.gguf" \
+  --ple-gguf "$HOME/models/qwen4-mix-s/Qwen4-35B-A3B-PLE-Q8_0.gguf" --ple-io direct \
+  --expert-profile "$s/expert-profile-swift-heretic.bin" --expert-cache 6500 --expert-cache-per-layer \
+  --resident-experts --kv int8 --spec 5 --suffix-draft 0 --mtp-max-t 1 --pcie-frac 1 --lookup-max-t 0 \
+  --adapt-every 0 --adapt-swaps 0 --prefill 16384 --max-context 32768 --greedy \
+  --prompt-cache 0 --conversation-cache-mib 0 --conversation-cache-slots 0 --conversation-spill-mib 0 --serve
+```
+
+For quality replace the last line with `--tokens-file INPUT --max-new 32`. Dump STRATA_LOGITS_DUMP to distinct tmpfs files in fresh processes. December 15 needle first 8193 IDs, Japanese and code each matched all 32 rows byte for byte, KLD 0. Diagnostic 8K 2187.99 → 2432.08 tok/s includes instrumentation. For retrieval omit dumps, use 32768 IDs, context 33792 and 64 new tokens. Candidate matched the earlier control's 64 IDs and all three codes, 2791.04 tok/s prefill in one run. Guard passed. Swapfile enabled but unused, zero pswpin/out, no unintended spill.
+
+One server per arm, control first. Send `GEN 256 temperature=0 <comma-separated IDs>` alternating Japanese and code four times each, zero reuse and draft offers. Exclude first pair. Median decode 78.429 → 88.358 and 79.963 → 90.399 tok/s respectively. All paired ID hashes match. No sustained or record claim.
+
+Then use GEN 384, special tokens enabled, template `<|im_start|>user\n{prompt}<|im_end|>\n<|im_start|>assistant\n<think></think>`. Time through DONE excluding load, count all T records including emitted stop tokens. All 15 paired hashes identical, all stopped naturally. Both passed 13/15 on strata_task_bench_v1 Japanese (6/6 heuristic score ≥80 without hard flags), reasoning (6/6 score_reason) and three Python stdout predictions (1/3 exact using held_out.prefix plus trace_cases source). No generated code execution. Both emitted 2371 tokens. Total 40.373 → 36.673 s, median first token 299.762 → 278.226 ms.
+
+Separate candidate server, ten additional Python predictions, same budget, alternating variant order by case. Strip trailing im_end and surrounding whitespace before exact matching. Plain → extra verification instruction before prefix gave 2 → 1 correct, 545 → 815 input tokens, 163 → 200 output tokens, 4.834 → 7.797 s total. Reject this prompt. No demonstrated task-quality improvement. Cases now used for diagnosis need fresh holdouts for adoption.

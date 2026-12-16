@@ -248,7 +248,6 @@ def call_endpoint(
                     usage = ev["usage"]
         else:
             ev = json.loads(resp.read().decode("utf-8", errors="replace"))
-            ttft_s = time.perf_counter() - t0
             ch = (ev.get("choices") or [{}])[0]
             finish_reason = ch.get("finish_reason") or "stop"
             msg = ch.get("message") or {}
@@ -257,12 +256,12 @@ def call_endpoint(
             usage = ev.get("usage") or {}
 
     wall_s = time.perf_counter() - t0
-    ttft_val = ttft_s if ttft_s is not None else wall_s
     think_txt, ans_txt, truncated = split_think_answer("".join(c_parts), "".join(r_parts))
     comp_tok = int(usage.get("completion_tokens") or 0)
     think_tok = int((usage.get("completion_tokens_details") or {}).get("reasoning_tokens") or 0)
     ans_tok = max(0, comp_tok - think_tok) if comp_tok else 0
-    decode_tok_s_approx = round(comp_tok / max(wall_s - ttft_val, 0.001), 2)
+    decode_tok_s_approx = (round((comp_tok - 1) / (wall_s - ttft_s), 2)
+                           if comp_tok > 1 and ttft_s is not None and wall_s > ttft_s else None)
     return {
         "think_text": think_txt,
         "answer_text": ans_txt,
@@ -270,7 +269,9 @@ def call_endpoint(
         "think_tokens": think_tok,
         "answer_tokens": ans_tok,
         "completion_tokens": comp_tok,
-        "ttft_s": round(ttft_val, 3),
+        "ttft_s": round(ttft_s, 3) if ttft_s is not None else None,
+        "reasoning_usage_reported": (usage.get("completion_tokens_details") or {}).get("reasoning_tokens") is not None,
+        "completion_usage_reported": usage.get("completion_tokens") is not None,
         "wall_s": round(wall_s, 3),
         "finish_reason": finish_reason,
         "answer_truncated": finish_reason == "length",
@@ -454,7 +455,7 @@ def compare_task_reports(base: Dict[str, Any], candidate: Dict[str, Any],
                 raise ValueError(f"{label}: invalid task, repeat, category or pass result")
             if (iid, repeat) in rows:
                 raise ValueError(f"{label}: duplicate task/repeat {iid!r}/{repeat}")
-            rows[iid, repeat] = item["pass"]
+            rows[iid, repeat] = item
         return c, rows
 
     a, before = read_arm(base, "baseline")
@@ -467,8 +468,34 @@ def compare_task_reports(base: Dict[str, Any], candidate: Dict[str, Any],
 
     domains = {domain: {"pairs": 0, "baseline_passed": 0, "candidate_passed": 0,
                        "improvements": [], "regressions": []} for domain in TASK_DOMAINS}
-    for (iid, repeat), old in sorted(before.items()):
-        new = after[iid, repeat]   # Both arms cover exactly the same required keys.
+    metrics = ("completion_tokens", "think_tokens", "answer_tokens", "ttft_s", "wall_s")
+
+    def measurements(item):
+        values = {key: item.get(key) for key in ("pass", "finish_reason", "answer_truncated")}
+        for key in metrics:
+            value = item.get(key)
+            if key.endswith("_tokens") and item.get("completion_usage_reported") is False:
+                value = None
+            if key in ("think_tokens", "answer_tokens") and item.get("reasoning_usage_reported") is False:
+                value = None
+            if key == "ttft_s" and not a["stream"]:
+                value = None  # A non-streaming response only measures completion.
+            if value is not None:
+                valid = (type(value) is int if key.endswith("_tokens")
+                         else type(value) in (int, float) and math.isfinite(value))
+                if not valid or value < 0:
+                    raise ValueError(f"invalid {key} for {item['id']}")
+            values[key] = value
+        return values
+
+    tasks = []
+    for (iid, repeat), row in sorted(before.items()):
+        left, right = measurements(row), measurements(after[iid, repeat])
+        old, new = left["pass"], right["pass"]
+        delta = {key: round(right[key] - left[key], 6)
+                 if left[key] is not None and right[key] is not None else None for key in metrics}
+        tasks.append({"id": iid, "category": suite[iid], "repeat": repeat,
+                      "baseline": left, "candidate": right, "delta": delta})
         entry = domains[suite[iid]]
         entry["pairs"] += 1
         entry["baseline_passed"] += old
@@ -482,6 +509,7 @@ def compare_task_reports(base: Dict[str, Any], candidate: Dict[str, Any],
         "candidate": {key: b.get(key) for key in ("arm", "model")},
         "conditions": {key: a[key] for key in rule_keys},
         "domains": domains,
+        "tasks": tasks,
     }
 
 
@@ -556,6 +584,8 @@ def main() -> int:
                 "think_tokens": r["think_tokens"],
                 "answer_tokens": r["answer_tokens"],
                 "completion_tokens": r["completion_tokens"],
+                "completion_usage_reported": r.get("completion_usage_reported", False),
+                "reasoning_usage_reported": r.get("reasoning_usage_reported", False),
                 "think_truncated": r["think_truncated"],
                 "finish_reason": r["finish_reason"],
                 "answer_truncated": r["answer_truncated"],

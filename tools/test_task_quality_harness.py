@@ -216,6 +216,49 @@ class TestOfflineTaskComparison(unittest.TestCase):
         self.assertEqual(result["domains"]["reason"]["improvements"], [{"id": "rs", "repeat": 2}])
         self.assertEqual(result["domains"]["ja"]["pairs"], 2)
 
+    def test_task_costs_follow_id_and_repeat_and_preserve_truncation(self):
+        base, cand = self.report("base"), self.report("fit")
+        base["items"][0].update(completion_tokens=12, ttft_s=0.04)
+        cand["items"][0].update(completion_tokens=7, ttft_s=0.03, wall_s=0.07, finish_reason="length")
+        cand["items"].reverse()
+        rc, out, err = self.compare(base, cand)
+        self.assertEqual(rc, 0, err)
+        rows = json.loads(out)["tasks"]
+        self.assertEqual(rows[0]["delta"]["completion_tokens"], -5)
+        self.assertEqual(rows[0]["delta"]["wall_s"], -0.03)
+        self.assertEqual(rows[0]["candidate"]["finish_reason"], "length")
+        self.assertIsNone(rows[1]["delta"]["completion_tokens"])
+        self.assertIsNone(rows[1]["delta"]["ttft_s"])
+
+    def test_missing_usage_is_not_zero_token_savings(self):
+        base, cand = self.report("base"), self.report("fit")
+        base["items"][0].update(completion_tokens=12)
+        cand["items"][0].update(completion_usage_reported=False, completion_tokens=0)
+        rc, out, err = self.compare(base, cand)
+        self.assertEqual(rc, 0, err)
+        self.assertIsNone(json.loads(out)["tasks"][0]["delta"]["completion_tokens"])
+
+    def test_unreported_reasoning_split_keeps_only_total(self):
+        base, cand = self.report("base"), self.report("fit")
+        for report in (base, cand):
+            report["items"][0].update(completion_tokens=12, think_tokens=0,
+                                      answer_tokens=12, reasoning_usage_reported=False)
+        rc, out, err = self.compare(base, cand)
+        self.assertEqual(rc, 0, err)
+        diff = json.loads(out)["tasks"][0]["delta"]
+        self.assertEqual(diff["completion_tokens"], 0)
+        self.assertIsNone(diff["think_tokens"])
+        self.assertIsNone(diff["answer_tokens"])
+
+    def test_non_streaming_has_no_observed_first_token(self):
+        base, cand = self.report("base"), self.report("fit")
+        for report in (base, cand):
+            report["conditions"]["stream"] = False
+            report["items"][0]["ttft_s"] = 0.1
+        rc, out, err = self.compare(base, cand)
+        self.assertEqual(rc, 0, err)
+        self.assertIsNone(json.loads(out)["tasks"][0]["baseline"]["ttft_s"])
+
     def test_missing_changed_or_incomplete_evidence_is_not_compared(self):
         for name in ("thinking", "stream", "seed", "budget", "missing", "duplicate", "type", "suite", "short_both"):
             with self.subTest(name=name):

@@ -9,6 +9,10 @@
 
 > **Cold-Start Entry Point**: Starting a fresh coding-agent session on Ubuntu (`~/Strata`) with zero prior chat history? Start with [`AGENTS.md`](../AGENTS.md), run `python3 tools/agy_context_pack.py --compact` (or `bash tools/AGY-LINUX-ONECLICK-BOOTSTRAP.sh`), and follow this runbook. For copy-paste Japanese prompts, see [`AGY_LINUX_COLDSTART_PLAYBOOK.md`](AGY_LINUX_COLDSTART_PLAYBOOK.md). For **ASUS TUF GAMING B650-PLUS WIFI** BIOS & permanent DP 1.4 swap steps, see [`ASUS_B650_TUF_IGPU_HEADLESS_BIOS_GUIDE.md`](ASUS_B650_TUF_IGPU_HEADLESS_BIOS_GUIDE.md). For Wave 5 `~/Strata` bring-up & Priority 1→5 auto-pipeline, see [`RX7800XT_WAVE5_AUTO_PIPELINE_GUIDE.md`](RX7800XT_WAVE5_AUTO_PIPELINE_GUIDE.md). For 5-pillar Zero-Config Auto-Tuner ("おまかせ / Auto" mode), see [`STRATA_ZERO_CONFIG_AUTOTUNER_SPEC.md`](STRATA_ZERO_CONFIG_AUTOTUNER_SPEC.md).
 
+## 2026-12-16 — Quality and decode follow-up
+
+Use [Swift T1](../tools/swift_quality_t1.env) as an opt-in exactness candidate. See [paired data](bench-results/swift-recovery-20261216.json) and the ledger. Repeat in reversed process order with sustained load and fresh 8K timing without dumps. Isolate HC and GDN changes against this control. Keep the 4110.75 path experimental. The extra Python verification prompt lost one correct answer and increased total latency. For another target or LoRA, freeze a new independent suite including executable coding tasks, retain PLE Q8 or higher, and compare the fixed old target under the same budget. Use `python3 tools/task_quality_harness.py --compare-reports BASE.json CAND.json` with the matching dataset. Check per-task pass, truncation, token counts, TTFT and request time alongside throughput. Revalidate each target against its own reference.
+
 ## 2026-12-16 — Swift fresh 8K comparison to run first
 
 Use the [measured configurations](RX7800XT_MEASURED_LEDGER.md#2026-12-16--swift-four-output-hc-inject-on-linux-display)

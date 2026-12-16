@@ -142,6 +142,26 @@ int main() {
             }
         }
     }
+    // The H11P WMMA B-matrix has independent output columns. The
+    // active source rows must be byte-identical; only padding changes.
+    for (int rows = 1; rows <= 128; ++rows) {
+        const int width = 512/8;
+        std::vector<int> src(width*rows), dst(128*width, -1);
+        for (size_t i = 0; i < src.size(); ++i) src[i] = int(i+1);
+        int read_rows = 0;
+        for (int r = 0; r < (rows + 15) / 16 * 16; ++r) {
+            const bool live = strata::prefill::h11p_b_live(r, rows);
+            read_rows += int(live);
+            for (int s = 0; s < width/8; ++s)
+                for (int h = 0; h < 2; ++h) {
+                    const int at = 8*s+4*h;
+                    strata::prefill::h11p_copy_b_live(dst.data()+r*width+at, live ? src.data()+r*width+4*h : nullptr, s, live);
+                }
+            for (int c = 0; c < width; ++c)
+                assert(dst[r*width+c] == (r < rows ? src[r*width+c] : 0));
+        }
+        assert(read_rows == rows); // a copy of the tail's last live row is not a new source row
+    }
     check_iq3<false>();
     check_iq3<true>();
     std::puts("32896 exact IQ3_XXS/S raw activation-stage weight units passed");

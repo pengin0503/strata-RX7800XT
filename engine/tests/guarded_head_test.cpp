@@ -19,6 +19,19 @@ static int check_q6_wide() {
     }
     CHECK(!q::wide_rows("2", 2048, q::vocab, 0) && !q::wide_rows("1", 2048, q::vocab, 4));
     CHECK(!q::wide_rows("0", 2048, q::vocab, 1) && !q::wide_rows("3", 2048, q::vocab, 1));
+    q::WideRoute outer{}, inner{};
+    {
+        q::ObserveWideRoute observe(&outer);
+        q::note_wide_route(q::WideRoute::raw_v1);
+        {
+            q::ObserveWideRoute nested(&inner);
+            q::note_wide_route(q::WideRoute::wide2);
+        }
+        CHECK(outer == q::WideRoute::raw_v1 && inner == q::WideRoute::wide2);
+        q::note_wide_route(q::WideRoute::wide1);
+    }
+    q::note_wide_route(q::WideRoute::wide2); // no observer
+    CHECK(outer == q::WideRoute::wide1);
     // Independent Q6_K v1 addressing. Check both byte orders of adjacent
     // signed scale pairs and every phase of the 210-byte block stride.
     alignas(8) uint8_t w[8 * 210 + 6];

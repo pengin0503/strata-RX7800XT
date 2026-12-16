@@ -1,6 +1,7 @@
 // src/kernels/cuda/qsa_decode_attn.cu - see include/strata/kernels/qsa_decode_attn.hpp.
 #include "strata/kernels/qsa_decode_attn.hpp"
 #include "strata/kernels/qsa_merge_owner.hpp"
+#include "strata/kernels/qsa_page_candidates.hpp"
 #include "strata/core/sm75_series.hpp"
 #include "strata/core/sm120_series.hpp"
 #include "strata/core/geometry.hpp"
@@ -575,7 +576,7 @@ void dispatch_kv_mode(int kv_mode, Fn&& fn) {
 }
 
 #if defined(__HIPCC__) && defined(__linux__) && !defined(STRATA_HIP_GFX906)
-bool qsa_merge_owner_gfx1101() {
+bool qsa_attn_gfx1101() {
     int dev = 0;
     if (hipGetDevice(&dev) != hipSuccess || dev < 0 || dev >= 64) { (void) hipGetLastError(); return false; }
     static std::atomic<int> per_device[64]{};
@@ -602,7 +603,7 @@ void launch_merge(int v2, const float* part_acc, const float* part_m, const floa
     const char* opt = v2 == 1 ? std::getenv("STRATA_QSA_MERGE_OWNER") : nullptr;
     const int observe = opt && (opt[0] == '0' || opt[0] == '1') && !opt[1] ? opt[0] - '0' : -1;
     const bool use = n_q == 1 && n_head == 16 && G == 8 && qsa_merge_owner_active(n_chunks) &&
-                     (v2 == 2 || observe >= 0) && qsa_merge_owner_gfx1101();
+                     (v2 == 2 || observe >= 0) && qsa_attn_gfx1101();
     if (use && observe >= 0) {
         static thread_local bool reported[2]{};
         if (!reported[observe]) {
@@ -726,6 +727,48 @@ void qsa_decode_attn_batch(const float* q, const QsaAttnPools& pools, const int3
     launch_merge_batch(steps, cap, s, scratch, attn, n_q, attn_merge_v2(), st);
     check_attn_cuda("qsa_decode_attn_batch");
 }
+
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+bool try_qsa_decode_attn_page_wave(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
+                                   int64_t cap, const QsaShapes& s, float* scratch, float* attn, int64_t n_q, void* stream,
+                                   QsaIdLayout layout, int* observed) {
+    if (observed) *observed = -1;
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && defined(STRATA_ATTN_PRE75_BUILT)
+    const char* opt = std::getenv("STRATA_VERIFY_QSA_PAGE_WAVE");
+    if (!opt || (opt[0] != '0' && opt[0] != '1') || opt[1] ||
+        (layout != QsaIdLayout::block_prefix4 && layout != QsaIdLayout::dense_identity4) ||
+        s.page_size != 4 || s.idx_block != 4 || s.n_head != 16 || s.n_head_kv != 2 || cap != 2051 ||
+        n_q <= 0 || n_q > 32 || !valid_attn_geom(s, cap, q, attn, scratch, ids, steps) ||
+        !pools.page_table || !pools.k_q || !pools.v_q || !pools.k_scale || !pools.v_scale ||
+        attn_kernel_mode(pools) != 1 || !qsa_attn_gfx1101() ||
+        pre75_attn() || rdna3_dpp_attn() || lane_cell_attn()) return false;
+    const int dense = layout == QsaIdLayout::dense_identity4;
+    const int mode = opt[0] - '0';
+    // Preserve the original cache policy; do not substitute for NT.
+    const bool nt = attn_nt_kv_stream(1, n_q, cap, s);
+    if (nt) return false;
+    if (mode == 0) {
+        if (observed) *observed = 0;
+        return false;
+    }
+    const AttnScratchLayout L = make_scratch_layout(cap, s, scratch, /*batched=*/true);
+    const dim3 grid((unsigned) L.n_chunks, (unsigned) s.n_head_kv, (unsigned) n_q);
+    const auto st = (cudaStream_t) stream;
+    const auto chunk = dense ? attn_chunk_kernel_page_wave<QsaIdLayout::dense_identity4>
+                             : attn_chunk_kernel_page_wave<QsaIdLayout::block_prefix4>;
+    chunk<<<grid, THREADS, 0, st>>>(q, pools, ids, steps, (int) s.n_head_kv, L.scale,
+                                   L.part_acc, L.part_m, L.part_l, L.n_chunks, (int) cap, L.stride);
+    launch_merge_batch(steps, cap, s, scratch, attn, n_q, attn_merge_v2(), st);
+    check_attn_cuda("try_qsa_decode_attn_page_wave");
+    if (observed) *observed = 1;
+    return true;
+#else
+    (void) q; (void) pools; (void) ids; (void) steps; (void) cap; (void) s;
+    (void) scratch; (void) attn; (void) n_q; (void) stream; (void) layout;
+    return false;
+#endif
+}
+#endif
 
 #if defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_HIP_GFX906)
 void launch_mtp_attn_live_chunks(const float*, const QsaAttnPools&, const int32_t*, const int32_t*, const QsaShapes&,

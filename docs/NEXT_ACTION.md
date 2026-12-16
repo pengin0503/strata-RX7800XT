@@ -92,6 +92,11 @@ separates host-verified work reduction from unmeasured gfx1101 candidates.
 For board time, run the isolated GDN, MoE or layer-major KV registered arms
 using pinned assets, not the R19 research backlog or an R22 simulation.
 
+The [Decode route wiring and reuse follow-up](research/SWIFT_DECODE_WIRING_AND_REUSE_2026_12_16.md)
+adds controlled Q6_K full-projection T1 and native Swift T3 MTP arms,
+with positive runtime receipts. Use those registered names, not inherited
+ambient flags, when comparing pinned assets on the board.
+
 ## Swift cache and kernel validation — 2026-12-15
 
 See the [per-layer cache screen](RX7800XT_MEASURED_LEDGER.md#2026-12-15--swift-per-layer-expert-cache-under-the-linux-display-cap) and [run data](bench-results/swift-cap-20261215.json). On native q4_lite Linux HIP with auto per-layer slots, compare unset vs `STRATA_VRAM_FIT_MODE=cap`. Leave it opt-in. Retain the existing allocation guard. The HIP-only prototype exceeded the card-wide limit and is rejected. Keep `STRATA_QSA_GATE_WAVE32` off by default.

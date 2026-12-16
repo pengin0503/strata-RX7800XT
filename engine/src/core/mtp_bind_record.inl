@@ -380,7 +380,8 @@ void MtpDrafter::project_attention_output(int tokens, cudaStream_t cs) {
     native_mmvq(type, weights, xq_, bo_, heads * dim, (int) g_->n_embd, tokens, cs);
 }
 
-bool MtpDrafter::record_rest(int step_row, MtpRowFlow flow, cudaStream_t cs, std::string& err, bool query_ready) {
+bool MtpDrafter::record_rest(int step_row, MtpRowFlow flow, cudaStream_t cs, std::string& err, bool query_ready,
+                             MtpFrontTrial* shared_q81, bool* published) {
     using namespace strata::kernels;
     if (g_ == nullptr || ss_ == nullptr || wt_ == nullptr || step_row < 0) {
         err = "mtp: record_rest arguments out of range";
@@ -521,12 +522,22 @@ bool MtpDrafter::record_rest(int step_row, MtpRowFlow flow, cudaStream_t cs, std
             // The native routed path already quantized this exact mixed_
             // vector. Its read-only input is live on this stream; an early
             // side-branch must never consume this step's not-yet-made input.
+            const char* mode = std::getenv("STRATA_MTP_SHARE_Q81");
             if (flow.reuse_q8(native_experts_, branch_on)) nsw.x_q8_1 = hit_xq_;
-            else if (mtp_reuse_routed_q81(std::getenv("STRATA_MTP_SHARE_Q81"), native_experts_, q8_mlp, branch_on)) {
+            else if (mtp_reuse_routed_q81(mode, native_experts_, q8_mlp, branch_on)) {
                 nsw.x_q8_1 = hit_xq_;
                 strata::dispatch::note("mtp: shared routed Q8_1 serial");
             }
             shared_rows();
+#if defined(STRATA_USE_HIP) && defined(__linux__) && !defined(STRATA_HIP_GFX906)
+            if (shared_q81) {
+                const bool known_projection = N == 2048 && nsw.gate_type == 8 && nsw.up_type == 8 &&
+                    nsw.down_type == 8 && nsw.gate_data && nsw.up_data && nsw.down_data && hit_xq_;
+                *shared_q81 = mtp_shared_q81_mode(mode, native_experts_, q8_mlp, branch_on, flow.direct, known_projection);
+            }
+#else
+            (void) shared_q81;
+#endif
         }
         g_mp.stamp(11, cs);
         const char* no_multi_gr_env = std::getenv("STRATA_NO_MULTI_GR");
@@ -645,10 +656,19 @@ bool MtpDrafter::record_rest(int step_row, MtpRowFlow flow, cudaStream_t cs, std
                 sample_tokens(head_logits_, T, (int) nv, nullptr, 0, sp, out_ids_, cs);
             }
 #if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
-            if (flow.pair_slot >= 0)
+            // Existing joined pairs already require a safe split-probability
+            // route. The standalone experiment admits only a valid local
+            // argmax and the same split subset reduction; no penalty or
+            // distribution consumer may replace it.
+            const bool serial_publish = flow.retain_tail && published && sub && dvocab_ &&
+                !top2_env() && !mtp_distill::capture_path() && argmax_rows_wanted() && multi_block_head_ops();
+            if (flow.pair_slot >= 0 && (!flow.retain_tail || serial_publish)) {
                 draft_top_prob_publish(head_logits_, (int) nv, out_ids_, dvocab_, top_scratch_, tok_,
                                        m_out_ + flow.pair_slot, m_prob_ + flow.pair_slot, cs);
-            else
+                if (published) *published = true;
+            } else
+#else
+            (void) published;
 #endif
                 draft_top_prob(head_logits_, T, (int) nv, out_ids_, sub ? dvocab_ : nullptr, probs_, top_scratch_, cs);
         }

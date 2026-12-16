@@ -70,6 +70,27 @@ void check_prefill_gram() {
         for (int n : gates) CHECK(n == 1);
         for (int n : history) CHECK(n == 1);
     }
+    // A factor can occupy only a wholly dead +0 word in the
+    // strict upper P triangle. Cross-validate all factor addresses
+    // and restore the logical positive zero image.
+    uint32_t tile[256], padded[256];
+    for (unsigned word = 0; word < 256; ++word)
+        tile[word] = 0x87654321u & gdn_causal_p_mask(word);
+    for (auto& word : padded) word = 0x87654321u;
+    int owners[256]{};
+    for (int plane = 0; plane < 3; ++plane)
+        for (int lane = 0; lane < 16; ++lane) {
+            const auto i = gdn_factor_slot(plane, lane);
+            CHECK(i >= 128 && i < 256 && gdn_causal_p_mask(i) == 0);
+            CHECK(++owners[i] == 1);
+            padded[i] = 0xf0 | (plane << 8) | (lane << 16);
+        }
+    for (unsigned words = 0; words < 256; ++words)
+        CHECK((padded[words] & gdn_causal_p_mask(words)) == tile[words]);
+    for (int plane = 0; plane < 3; ++plane)
+        for (int lane = 0; lane < 16; ++lane)
+            CHECK(padded[gdn_factor_slot(plane, lane)] ==
+                  (0xf0u | (unsigned(plane) << 8) | (unsigned(lane) << 16)));
     auto pick = [](const char* mode, bool gfx = true, bool swizzle = false, bool split = false,
                    int64_t rows = 2048, int hk = 16, int hv = 32) {
         return gdn_gram_route(mode, gfx, swizzle, split, rows, hk, hv);

@@ -30,7 +30,7 @@ __host__ __device__ constexpr int rows(int b) {
     }
 }
 
-__global__ void check_stages(const uint4* input, uint4* output) {
+__global__ void check_stages(const uint4* input, uint4* output, bool tail_zero) {
     __shared__ __align__(16) uint4 lds[kPitch];
     const int tid = threadIdx.x, b = blockIdx.x;
     for (int i = tid; i < kPitch; i += blockDim.x) lds[i] = make_uint4(kCanary, kCanary, kCanary, kCanary);
@@ -38,8 +38,14 @@ __global__ void check_stages(const uint4* input, uint4* output) {
     if ((tid / 32) * 16 < rows(b)) {
         const int r = min(tid / 2, rows(b) - 1);
         const int half = (tid & 1) * 4;
-        strata::prefill::h11p_copy_b_stage(
-            lds + (tid / 2) * kStride + half, input + source(r, b) * width(b) / 8 + half, stage(b));
+        const auto* row = input + source(r, b) * width(b) / 8 + half;
+        auto* dst = lds + (tid / 2) * kStride + half;
+        if (tail_zero) {
+            const bool live = strata::prefill::h11p_b_live(tid/2, rows(b));
+            strata::prefill::h11p_copy_b_live(dst, live ? row : nullptr, stage(b), live);
+        } else {
+            strata::prefill::h11p_copy_b_stage(dst, row, stage(b));
+        }
     }
     __syncthreads();
     for (int i = tid; i < kPitch; i += blockDim.x) output[b * kPitch + i] = lds[i];
@@ -97,6 +103,45 @@ bool fold_parity() {
     return true;
 }
 
+// Exercise the matrix core itself: keep each live B column identical,
+// change only the padded columns and demand bit parity in every live
+// FP32 accumulator cell. Distinct tile/row values expose misrouting.
+__global__ void check_wmma_tail(uint32_t* output) {
+#if defined(__gfx1101__)
+    using In = _Float16 __attribute__((ext_vector_type(16)));
+    using Out = float __attribute__((ext_vector_type(8)));
+    const int lane = threadIdx.x & 15, hi = threadIdx.x >> 4;
+    const int rows = blockIdx.x + 1;
+    In a, b, z;
+    for (int k = 0; k < 16; ++k) {
+        a[k] = _Float16(((k * 41 + lane * 5 + rows) % 73 - 36) * 0x1p-5f);
+        b[k] = _Float16(((k * 19 + min(lane, rows - 1) * 23) % 53 - 26) * 0x1p-4f);
+        z[k] = strata::prefill::h11p_b_live(lane, rows) ? b[k] : _Float16(0);
+    }
+    const Out old = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, Out{});
+    const Out got = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, z, Out{});
+    if (lane < rows) for (int j = 0; j < 8; ++j)
+        output[(rows - 1)*256 + 16*lane + 2*j + hi] = __float_as_uint(old[j]) ^ __float_as_uint(got[j]);
+#else
+    (void) output;
+#endif
+}
+
+bool wmma_tail_parity() {
+    constexpr size_t n = 16*256;
+    uint32_t* dev = nullptr;
+    ok(hipMalloc(&dev, n*4));
+    ok(hipMemset(dev, 0x55, n*4));
+    check_wmma_tail<<<16,32>>>(dev);
+    ok(hipGetLastError());
+    std::vector<uint32_t> out(n);
+    ok(hipMemcpy(out.data(), dev, n*4, hipMemcpyDeviceToHost));
+    ok(hipFree(dev));
+    for (int rows = 1; rows <= 16; ++rows) for (int i = 0; i < 256; ++i)
+        if (out[(rows - 1)*256 + i] != (i / 16 < rows ? 0u : 0x55555555u)) return false;
+    return true;
+}
+
 template<bool S>
 bool iq3_parity() {
     constexpr int blocks = 256, size = S ? 110 : 98;
@@ -134,7 +179,7 @@ int main() {
     if (hipGetDeviceCount(&ndev) != hipSuccess || ndev == 0 ||
         hipGetDeviceProperties(&prop, 0) != hipSuccess || prop.warpSize != 32 ||
         !strata::kernels::gfx_arch_is(prop.gcnArchName, "gfx1101")) return 77;
-    if (!fold_parity()) return 1;
+    if (!fold_parity() || !wmma_tail_parity()) return 1;
     if (!iq3_parity<false>() || !iq3_parity<true>()) return 1;
     std::puts("4096 exact gfx1101 IQ3_XXS/S raw units passed");
     std::vector<uint4> input(kRows * 2048 / 8), output(kCases * kPitch);
@@ -145,21 +190,24 @@ int main() {
     ok(hipMalloc(reinterpret_cast<void**>(&d_in), input.size() * sizeof(uint4)));
     ok(hipMalloc(reinterpret_cast<void**>(&d_out), output.size() * sizeof(uint4)));
     ok(hipMemcpy(d_in, input.data(), input.size() * sizeof(uint4), hipMemcpyHostToDevice));
-    check_stages<<<kCases, 256>>>(d_in, d_out);
-    ok(hipGetLastError());
-    ok(hipMemcpy(output.data(), d_out, output.size() * sizeof(uint4), hipMemcpyDeviceToHost));
-    ok(hipFree(d_out));
-    ok(hipFree(d_in));
     const uint4 canary{kCanary, kCanary, kCanary, kCanary};
-    for (int b = 0; b < kCases; ++b) for (int i = 0; i < kPitch; ++i) {
-        const int r = i / kStride, j = i % kStride;
-        const uint4 v = output[b * kPitch + i];
-        const uint4 want = j < 8 && r / 16 * 16 < rows(b)
-            ? input[source(std::min(r, rows(b) - 1), b) * width(b) / 8 + stage(b) * 8 + j] : canary;
-        if (v.x != want.x || v.y != want.y || v.z != want.z || v.w != want.w) {
-            std::fprintf(stderr, "h11p B staging mismatch: block %d, offset %d\n", b, i);
-            return 1;
+    for (bool tail_zero : {false, true}) {
+        check_stages<<<kCases, 256>>>(d_in, d_out, tail_zero);
+        ok(hipGetLastError());
+        ok(hipMemcpy(output.data(), d_out, output.size() * sizeof(uint4), hipMemcpyDeviceToHost));
+        for (int b = 0; b < kCases; ++b) for (int i = 0; i < kPitch; ++i) {
+            const int r = i / kStride, j = i % kStride;
+            const uint4 v = output[b * kPitch + i];
+            const uint4 want = j < 8 && r / 16 * 16 < rows(b)
+                ? tail_zero && r >= rows(b) ? uint4{} :
+                  input[source(std::min(r, rows(b) - 1), b) * width(b) / 8 + stage(b) * 8 + j] : canary;
+            if (v.x != want.x || v.y != want.y || v.z != want.z || v.w != want.w) {
+                std::fprintf(stderr, "h11p B staging mismatch: block %d, offset %d, tail-zero %d\n", b, i, tail_zero);
+                return 1;
+            }
         }
     }
-    std::printf("%d exact gfx1101 h11p staging tile fixtures passed\n", kCases);
+    ok(hipFree(d_out));
+    ok(hipFree(d_in));
+    std::printf("%d exact gfx1101 h11p staging tile fixtures passed\n", 2 * kCases);
 }

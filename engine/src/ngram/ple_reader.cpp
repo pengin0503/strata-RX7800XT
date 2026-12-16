@@ -298,11 +298,24 @@ bool stream_fd_into_ram(int fd, uint64_t offset, uint64_t total_bytes, uint8_t* 
     if (fd < 0 || dst == nullptr) return false;
     constexpr uint64_t kMaxOff = static_cast<uint64_t>((std::numeric_limits<off_t>::max)());
     if (offset > kMaxOff || total_bytes > kMaxOff - offset) return false;
-    (void) ::posix_fadvise(fd, static_cast<off_t>(offset), static_cast<off_t>(total_bytes), POSIX_FADV_WILLNEED);
-    const bool ok = pread_exact(fd, offset, total_bytes, dst);
-    // Drop duplicate kernel page-cache residency after copying into non-pinned RAM (protects 32 GiB DDR5 headroom).
-    (void) ::posix_fadvise(fd, static_cast<off_t>(offset), static_cast<off_t>(total_bytes), POSIX_FADV_DONTNEED);
-    return ok;
+    // Work in bounded windows. DONTNEED can release pages already
+    // copied into anonymous RAM, instead of holding both copies until EOF.
+    // End interior windows at a page boundary even when the table starts
+    // mid-page; DONTNEED on Linux ignores partial pages.
+    const long page_bytes = ::sysconf(_SC_PAGESIZE);
+    const uint64_t page = page_bytes > 0 ? static_cast<uint64_t>(page_bytes) : PAGE;
+    constexpr uint64_t kWindow = 32ull << 20;
+    const uint64_t window = std::max(page, kWindow - kWindow % page);
+    for (uint64_t done = 0; done < total_bytes;) {
+        const uint64_t at = offset + done;
+        const uint64_t step = std::min(total_bytes - done, window - at % page);
+        (void) ::posix_fadvise(fd, static_cast<off_t>(at), static_cast<off_t>(step), POSIX_FADV_WILLNEED);
+        const bool ok = pread_exact(fd, at, step, dst + done);
+        (void) ::posix_fadvise(fd, static_cast<off_t>(at), static_cast<off_t>(step), POSIX_FADV_DONTNEED);
+        if (!ok) return false;
+        done += step;
+    }
+    return true;
 }
 #else
 bool stream_file_into_ram(std::ifstream& ifs, uint64_t offset, uint64_t total_bytes, uint8_t* dst) {

@@ -16,6 +16,7 @@ using strata::core::WeightTable;
 static std::vector<int> hints;
 static int pack_mode = 0, registered = 0;
 static bool reject_second = false;
+static bool hc_kernel = false, fail_hc_kernel = false;
 
 namespace strata::platform {
 uint64_t total_physical_memory() { return 0; }
@@ -45,8 +46,16 @@ void native_q8_0_packed_register(const void* key, const void* packed, int, int) 
     ++registered;
 }
 void native_q8_0_packed_unregister(const void*) { --registered; }
-void fused_gr_quantize_q8_0(const uint16_t*, uint8_t*, int64_t, void*) { std::abort(); }
-void fused_gr_dequant_q8_0(const uint8_t*, uint16_t*, int64_t, void*) { std::abort(); }
+void fused_gr_quantize_q8_0(const uint16_t* src, uint8_t* dst, int64_t blocks, void* stream) {
+    if (!hc_kernel) std::abort();
+    // Model a submitted GPU operation that launched work before throwing.
+    if (cudaMemcpyAsync(dst, src, blocks * 34, cudaMemcpyHostToDevice, stream) != cudaSuccess) std::abort();
+    if (fail_hc_kernel) throw std::runtime_error("mock HC kernel launch failure");
+}
+void fused_gr_dequant_q8_0(const uint8_t*, uint16_t* dst, int64_t blocks, void*) {
+    if (!hc_kernel) std::abort();
+    std::fill_n(dst, blocks * 32, uint16_t{});
+}
 } // namespace strata::kernels
 
 #define CHECK(x) do { if (!(x)) { std::fprintf(stderr, "line %d: %s (%s)\n", __LINE__, #x, err.c_str()); return 1; } } while (0)
@@ -223,6 +232,37 @@ int main() {
         CHECK(!registered);
     }
     pack_mode = 0;
+#if !defined(_WIN32)
+    // One skipped HC projection from GGUF; the other uses the resident
+    // pack and a kernel on the default-stream fallback.
+    const std::string hc_down = "blk.0.hc_ffn_down.weight", hc_up = "blk.0.hc_ffn_up.weight";
+    fixture::write(path, arch, {ts.front(), {hc_down, {256,4}, 8, 0}});
+    std::ofstream(dir / "index.txt") << "# align 256 pool 4096 tensors 3\n" << q << shape
+        << hc_down << " 0 4 0 2048 0 2048 256 4 0 0 0 0 0 0 0 0 0 0\n"
+        << hc_up << " 0 4 0 2048 2048 2048 256 4 0 0 0 0 0 0 0 0 0 0\n";
+    const std::set<std::string> skip_hc{q, hc_down};
+    CHECK(table.load(dir.string(), arena.data(), arena.size(), err, &skip_hc));
+    CHECK(setenv("STRATA_HC_Q8", "1", 1) == 0);
+    hc_kernel = fail_hc_kernel = staging_mock::fail_stream = true;
+    const auto before = staging_mock::syncs;
+    CHECK(!dense.load(shards, table, err, false) && err == "native dense: mock HC kernel launch failure");
+    CHECK(staging_mock::queue.empty() && staging_mock::syncs > before);
+    CHECK(!table.find(q)->native_data && !table.find(hc_down)->hc_q8 && !table.find(hc_up)->hc_q8);
+    fail_hc_kernel = staging_mock::fail_stream = false;
+    CHECK(dense.load(shards, table, err, false));
+    const auto* ref = table.find(hc_down);
+    std::array<const uint16_t*, 4> views{};
+    for (int i = 0; i < 4; ++i) {
+        views[i] = NativeDense::hc_bf16_view(*ref, nullptr, i % 2, i / 2);
+        CHECK(views[i] != nullptr);
+        if (i) CHECK(views[i] == views[0] + i * 1024);
+    }
+    dense.release();
+    auto skipped = *ref;
+    CHECK(!NativeDense::hc_bf16_view(skipped, nullptr, 0, 0));
+    CHECK(unsetenv("STRATA_HC_Q8") == 0);
+    hc_kernel = false;
+#endif
 #if defined(__linux__)
     // The real compact loader, complete geometry and real pack-file offsets,
     // but sparse zero inputs and a mock device. The 80th tensor fails first;
@@ -298,6 +338,12 @@ int main() {
             const auto* w = compact_table.find(t.name);
             CHECK(w && !w->data && !w->resident && w->hc_up_exact_q8 == start + h::slot(t.name) * h::kMatrixBytes);
         }
+        // A rejected ordinary stage must not free the previously admitted
+        // exact slab while its WeightRefs still point into it.
+        CHECK(!compact_dense.load(shards, compact_table, err, false, 1, 2));
+        CHECK(err == "native dense: no supported GDN/QSA matrices in supplied shards");
+        CHECK(compact_dense.allocated_bytes() == h::kSlabBytes &&
+              compact_table.find("blk.0.hc_attn_up.weight")->hc_up_exact_q8 == start);
         CHECK(compact_dense.load(shards, compact_table, err, false));
         CHECK(compact_dense.weight_bytes() == h::kSlabBytes + 1088 && compact_dense.bytes_in(39, 40) == h::kMatrixBytes * 2);
         std::puts("compact HC: verified all 80 matrices, no canonical DMA, late mismatch rolled back");

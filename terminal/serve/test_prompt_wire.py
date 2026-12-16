@@ -261,6 +261,29 @@ for line in sys.stdin:
             self.assertEqual(server._prompt_csv(iter(ids)), expected)
         self.assertEqual(server._prompt_csv([True, 0, "001", -1, 2.9, 2147483647]), "1,0,1,-1,2,2147483647")
 
+    def test_complete_command_reuses_the_same_csv_and_retry_snapshot(self):
+        wire = server._PromptWire(None, branch=True)
+        root = [9] * 4096
+        ids = root + [1]
+        with mock.patch.object(server, "_prompt_csv", wraps=server._prompt_csv) as csv:
+            line, wire.previous, miss = wire.prepare(ids, command="GEN 7 top_k=2")
+        self.assertEqual(line, "GEN 7 top_k=2 @1:0:4097:" + ",".join(map(str, ids)) + "\n")
+        self.assertIsNone(miss)
+        self.assertEqual(csv.call_count, 1)
+        self.assertTrue(csv.call_args.kwargs["native"])
+        self.assertEqual(csv.call_args.kwargs["prefix"], "GEN 7 top_k=2 @1:0:4097:")
+        old = ids.copy()
+        line, wire.previous, miss = wire.prepare(root + [7, 8], command="GEN 7")
+        self.assertEqual(line, "GEN 7 ^2:1:4098:4096:7,8\n")
+        ids[:] = []
+        self.assertEqual(miss, "ERR idprefix2 miss 2")
+        self.assertEqual(list(memoryview(wire.previous).cast("i")), old[:-1] + [7, 8])
+        for values in ([], [True, "002", 3.9], root + [2**40]):
+            line, snapshot, err = wire.prepare(values, command="GEN 7")
+            self.assertEqual(line, "GEN 7 " + ",".join(str(int(t)) for t in values) + "\n")
+            self.assertIsNone(snapshot)
+            self.assertIsNone(err)
+
     @staticmethod
     def engine():
         e = server.StrataEngine.__new__(server.StrataEngine)

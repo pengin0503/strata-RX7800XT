@@ -7,6 +7,7 @@ namespace strata::prefill {
 enum class GdnOnceRoute : int { other = -1, control = 0, once = 1 };
 using GdnGramRoute = GdnOnceRoute;
 struct GdnScanRoute {
+    GdnOnceRoute factors = GdnOnceRoute::other;
     GdnOnceRoute bundle = GdnOnceRoute::other;
     GdnOnceRoute direct_out = GdnOnceRoute::other;
     GdnOnceRoute causal_p = GdnOnceRoute::other;
@@ -69,6 +70,17 @@ constexpr int gdn_gram_key(int block, int wave) { return 2 * block + wave; }
 __host__ __device__
 #endif
 constexpr int gdn_gram_value(int key, int pass) { return key + 16 * pass; }
+
+// Three groups of 16 FP32 values fit in *whole words* in P's
+// strict upper triangle, already a structural +0. No extra storage.
+// Divide those words into two 4x4 rectangles and two 4x2 rectangles.
+#if defined(__HIPCC__) || defined(__CUDACC__)
+__host__ __device__
+#endif
+constexpr unsigned gdn_factor_slot(unsigned plane, unsigned lane) {
+    if (plane < 2) return 128u + 32u * plane + 8u * (lane >> 2) + 4u + (lane & 3u);
+    return 128u + 8u * (lane >> 1) + ((lane < 8u) ? 2u : 38u) + (lane & 1u);
+}
 
 // The state multiplier is prefix[15], even for a partial last chunk.
 // Keep both exponentials in FP32. Suffix is not prefix[15] / prefix[t]:

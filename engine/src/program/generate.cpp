@@ -25388,6 +25388,7 @@ int main(int argc, char** argv) {
         report_wide_lookup_chain(wide_chain_use);
         if (fixed_t3) mtp.report_fixed_t3();
         mtp.report_unused_probability();
+        mtp.report_shared_q81();
         if (mtp_lookup_on)
             std::fprintf(stderr, "strata MTP lookup: %lld neural rounds bypassed (generate)\n", (long long) mtp_lookup.bypasses());
         hashes.close();

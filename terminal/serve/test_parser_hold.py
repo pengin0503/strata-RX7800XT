@@ -2,6 +2,7 @@
 import itertools
 import random
 import unittest
+from unittest import mock
 
 from serve.frontend import OutputParser
 
@@ -16,6 +17,29 @@ class ReferenceParser(OutputParser):
 
 
 class HoldTests(unittest.TestCase):
+    def test_ordinary_text_bypasses_tag_scanning_but_keeps_track_state(self):
+        for thinking in (False, True):
+            parser = OutputParser(thinking=thinking, tools=[{"name": "lookup"}], recover=True)
+            parser.lead = not thinking
+            before = parser._snap()
+            with mock.patch.object(parser, "_feed", side_effect=AssertionError("ordinary text re-entered the parser")):
+                out = parser.feed("日本語 `🙂")
+            self.assertEqual([(e.kind, e.text) for e in out],
+                             [("reasoning" if thinking else "content", "日本語 `🙂")])
+            self.assertEqual(parser.line, before[1] + "日本語 `🙂")
+            self.assertEqual(parser.buf, "")
+            self.assertFalse(parser.lead)
+
+    def test_unrelated_fresh_raw_suffix_is_not_copied_for_alias_rewrite(self):
+        class Unsliceable(str):
+            def __getitem__(self, item):
+                raise AssertionError("lookback copied despite no eligible opener")
+
+        parser = OutputParser(tools=[{"name": "lookup"}], recover=True)
+        parser.buf = Unsliceable("値" * 64000)
+        self.assertEqual(parser._prefixed(4), "")
+        self.assertIs(type(parser.buf), Unsliceable)
+
     def test_overlapping_and_empty_tags(self):
         parser = OutputParser()
         tags = ("", "a", "aaa", "abab", "baab", "<tool_call>", "</think>")

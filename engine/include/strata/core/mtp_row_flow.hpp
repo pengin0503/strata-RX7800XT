@@ -53,13 +53,20 @@ inline bool mtp_reuse_routed_q81(const char* flag, bool native, bool hc_ready, b
     return native && !hc_ready && !early_branch && flag && flag[0] == '1' && !flag[1];
 }
 
+inline MtpFrontTrial mtp_shared_q81_mode(const char* flag, bool native, bool hc_ready, bool early_branch,
+                                        bool direct, bool supported) {
+    return native && !hc_ready && !early_branch && !direct && supported
+        ? mtp_front_trial(flag) : MtpFrontTrial::None;
+}
+
 // A serial draft catches up exactly [0, a]. Its graph is keyed by that
 // width, so the input to the one-row attention/MLP tail is known at capture.
 // Forced chains and full-window catch-up can select an interior row instead.
 struct MtpRowFlow {
     bool direct;
     int rows;
-    int pair_slot = -1;  // only the two tails in the joined graph publish directly
+    int pair_slot = -1;  // output slot of a tail using the fused publisher
+    bool retain_tail = false;  // legacy front remains staged; do not copy the final residual
 
     bool pair_eligible(const char* flag, int steps, float min_p, bool rule, int64_t base, int64_t cap) const {
         return direct && steps == 2 && min_p <= 0.f && !rule && flag && std::strcmp(flag, "1") == 0 &&
@@ -96,7 +103,8 @@ struct MtpRowFlow {
 
     // Only the hidden RMS reads this pointer, before the same stream writes
     // its new residual. No final residual is needed after the last step.
-    const float* next(const float* r, const float* rin) const { return direct ? r : rin; }
+    bool keep_tail() const { return direct || retain_tail; }
+    const float* next(const float* r, const float* rin) const { return keep_tail() ? r : rin; }
     bool reuse_q8(bool native, bool branch) const { return direct && native && !branch; }
 };
 

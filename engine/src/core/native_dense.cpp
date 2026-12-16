@@ -318,53 +318,47 @@ bool NativeDense::keep_unquantized_ple_key(const std::string& pack_dir, std::set
 static void* g_hc_scratch[64][2][2] = {};     // [device][class][slot]
 static cudaEvent_t g_hc_ev[64][2] = {};        // [device][slot]: the prompt path's last reader of the slot
 static bool g_hc_ev_set[64][2] = {};
+static size_t g_hc_stride[64] = {};
+
 
 NativeDense::~NativeDense() {
     release();
 }
 
 void NativeDense::release() {
-    // what the destructor always did first: no HC scratch pointer and no packed-Q8 registry key may outlive the memory
-    for (int d = 0; d < 64; ++d) {
-        bool cleared_any = false;
-        for (auto& cl : g_hc_scratch[d]) {
-            for (void*& b : cl) {
-                if (b != nullptr && std::find(weights_.begin(), weights_.end(), b) != weights_.end()) {
-                    b = nullptr;
-                    cleared_any = true;
-                }
-            }
-        }
-        if (cleared_any) {
-            bool any_left = false;
-            for (const auto& cl : g_hc_scratch[d])
-                for (void* b : cl)
-                    if (b != nullptr) any_left = true;
-            if (!any_left) {
-                OnDevice on(d);
-                for (int i = 0; i < 2; ++i) {
-                    if (g_hc_ev[d][i] != nullptr) {
-                        (void) cudaEventDestroy(g_hc_ev[d][i]);
-                        g_hc_ev[d][i] = nullptr;
-                    }
-                    g_hc_ev_set[d][i] = false;
-                }
-            }
-        }
-    }
-    for (const void* p : packed_keys_) strata::kernels::native_q8_0_packed_unregister(p);
-    if (scratch_) cudaFree(scratch_);
+    release_native();
     if (exact_hc_up_slab_) (void) cudaFree(exact_hc_up_slab_);
     exact_hc_up_slab_ = nullptr;
     if (exact_hc_down_slab_) (void) cudaFree(exact_hc_down_slab_);
     exact_hc_down_slab_ = nullptr;
+    layer_bytes_.clear();
+    bytes_ = 0;
+    allocated_ = 0;
+}
+
+void NativeDense::release_native() {
+    if (hc_materialize_) {
+        const int d = hc_materialize_device_;
+        OnDevice on(d);
+        for (auto& slots : g_hc_scratch[d])
+            for (void*& slot : slots) slot = nullptr;
+        g_hc_stride[d] = 0;
+        for (int i = 0; i < 2; ++i) {
+            (void) cudaEventDestroy(g_hc_ev[d][i]);
+            g_hc_ev[d][i] = nullptr;
+            g_hc_ev_set[d][i] = false;
+        }
+        (void) cudaFree(hc_materialize_);
+        hc_materialize_ = nullptr;
+        hc_materialize_device_ = -1;
+    }
+    for (const void* p : packed_keys_) strata::kernels::native_q8_0_packed_unregister(p);
+    if (scratch_) cudaFree(scratch_);
     for (void* p : weights_) cudaFree(p);
     scratch_ = nullptr;
     weights_.clear();
     packed_keys_.clear();
-    layer_bytes_.clear();
-    bytes_ = 0;
-    allocated_ = 0;
+    tensor_count_ = 0;
 }
 
 uint64_t NativeDense::bytes_in(int64_t lo, int64_t hi) const {
@@ -391,7 +385,7 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
         ~RollbackGuard() {
             if (!committed) {
                 for (WeightRef* r : refs) r->hc_q8 = nullptr;
-                self->release();
+                self->release_native();
             }
         }
     } rollback{this, hc_refs_written, committed};
@@ -413,16 +407,22 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                 }
             }
             ~UploadStream() {
-                if (s != nullptr) {
-                    (void) cudaStreamSynchronize(s);
-                    (void) cudaStreamDestroy(s);
-                }
+                // ShardUploads guards all work, including default-stream
+                // fallback. Do not synchronize twice after success.
+                if (s != nullptr) (void) cudaStreamDestroy(s);
             }
         } up_stream;
         // Host packing and quantization are serial producers. Every
         // upload from this slot is drained before either can reuse it.
         std::vector<uint8_t> q8_buf;
         std::vector<uint16_t> bf16_host;
+        auto own_hc = [&](WeightRef& ref, DevicePtr p) {
+            // Record the ref before attaching, and own the allocation
+            // before handing it to an asynchronous producer.
+            hc_refs_written.push_back(&ref);
+            weights_.push_back(p.get());
+            ref.hc_q8 = p.release();
+        };
         std::set<const WeightRef*> seen;
         int max_in = 0;
         // A compact slab admitted during WeightTable's pre-upload step is
@@ -678,17 +678,15 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                     const auto* source = gguf.tensor_data(tensor);
                     if (f32_inject) q8_0_of_into((const float*) source, (uint64_t) ref.ne0 * (uint64_t) ref.ne1, q8_buf);
                     auto hc_st = cudaMalloc(&p, bytes);
+                    DevicePtr data(p);
                     if (hc_st == cudaSuccess) {
+                        own_hc(ref, std::move(data));
                         hc_st = uploads.copy(p, f32_inject ? q8_buf.data() : source, bytes);
                         if (hc_st == cudaSuccess && f32_inject) hc_st = uploads.sync();
                     }
                     if (hc_st != cudaSuccess) {
-                        if (p) cudaFree(p);
                         err = "native dense (STRATA_HC_Q8) upload " + tensor.name; return false;
                     }
-                    ref.hc_q8 = p;
-                    hc_refs_written.push_back(&ref);
-                    weights_.push_back(p);
                     hc_q8_bytes += bytes;
                     allocated += alloc_bytes(bytes);
                     strata::core::manifest::instance().tensors("dense_hc_q8_copy", f32_inject ? "F32->Q8_0" : "Q8_0", 1, bytes);
@@ -703,6 +701,8 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
             // (--keep-canonical, a layer split) is quantized on the GPU from the arena's bf16; a skipped row (the
             // single-GPU default: add_hc_skip) from the pack file on the host, and has no bf16 copy at all. The
             // inject rows stay bf16 (82 KB), the final mixer stays bf16 (it runs once a window).
+            WeightTable::Bf16Reader read_bf16(table);
+            ShardUploads uploads{up_stream.s};
             uint64_t made = 0;
             for (auto& [name, ref] : table.table_) {
                 if (ref.hc_q8 != nullptr || name.rfind("blk.", 0) != 0 || !in_range(name) ||
@@ -715,53 +715,66 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                 }
                 const uint64_t nb = (uint64_t) ref.elements / 32, bytes = nb * 34;
                 void* p = nullptr;
-                if (cudaMalloc(&p, bytes) != cudaSuccess) { err = "native dense (STRATA_HC_Q8) alloc " + name; return false; }
-                weights_.push_back(p);
+                const auto status = cudaMalloc(&p, bytes);
+                DevicePtr data(p);
+                if (status != cudaSuccess) { err = "native dense (STRATA_HC_Q8) alloc " + name; return false; }
+                own_hc(ref, std::move(data));
                 if (skipped) {
-                    if (!table.read_bf16_host(name, bf16_host, err)) return false;
+                    if (!read_bf16.read(name, bf16_host, err)) return false;
                     q8_0_of_bf16_into(bf16_host.data(), (uint64_t) bf16_host.size(), q8_buf);
-                    if (cudaMemcpyAsync(p, q8_buf.data(), bytes, cudaMemcpyHostToDevice, up_stream.s) != cudaSuccess ||
-                        cudaStreamSynchronize(up_stream.s) != cudaSuccess) {
+                    if (uploads.copy(p, q8_buf.data(), bytes) != cudaSuccess ||
+                        uploads.sync() != cudaSuccess) {
                         err = "native dense (STRATA_HC_Q8) upload " + name; return false;
                     }
                 } else {
+                    // The kernel may throw after enqueuing. Arm before
+                    // calling so rollback drains before freeing its output.
+                    uploads.dirty = true;
                     strata::kernels::fused_gr_quantize_q8_0((const uint16_t*) ref.data, (uint8_t*) p, (int64_t) nb, up_stream.s);
                 }
-                ref.hc_q8 = p;
-                hc_refs_written.push_back(&ref);
                 hc_q8_bytes += bytes;
                 allocated += alloc_bytes(bytes);
                 ++made;
             }
-            if (made && (cudaGetLastError() != cudaSuccess || cudaStreamSynchronize(up_stream.s) != cudaSuccess)) {
+            if (made && (cudaGetLastError() != cudaSuccess || uploads.sync() != cudaSuccess)) {
                 err = "native dense (STRATA_HC_Q8): quantizing the projections failed"; return false;
             }
         }
-        if (hc_q8) {   // the scratches of hc_bf16_view (rows without a bf16 copy), here and not on first use
+        // Allocate four independently aligned materialization views in
+        // one slab, pending until all registrations and other checks finish.
+        DevicePtr materialize;
+        struct Events {
+            cudaEvent_t events[2]{};
+            ~Events() { for (auto event : events) if (event) (void) cudaEventDestroy(event); }
+        } hc_events;
+        int materialize_device = -1;
+        size_t materialize_stride = 0;
+        if (hc_q8) {
             uint64_t elems = 0;
             for (const auto& [name, ref] : table.table_)
                 if (ref.hc_q8 != nullptr && ref.data == nullptr) elems = (std::max)(elems, (uint64_t) ref.elements);
             int dev = 0;
-            if (elems != 0 && elems <= (std::numeric_limits<size_t>::max)() / 2 &&
-                cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < 64 && g_hc_scratch[dev][0][0] == nullptr) {
-                for (int c = 0; c < 2; ++c)
-                    for (int i = 0; i < 2; ++i) {
-                        void* b = nullptr;
-                        if (cudaMalloc(&b, (size_t) elems * 2) != cudaSuccess) { err = "native dense (STRATA_HC_Q8): scratch alloc"; return false; }
-                        weights_.push_back(b);
-                        g_hc_scratch[dev][c][i] = b;
+            if (elems && cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < 64) {
+                if (elems > ((std::numeric_limits<size_t>::max)() / 4 - 255) / 2) {
+                    err = "native dense (STRATA_HC_Q8): scratch size overflow"; return false;
+                }
+                const size_t stride = ((size_t)elems * 2 + 255) & ~size_t{255};
+                if (g_hc_stride[dev]) {
+                    if (g_hc_stride[dev] < stride) {
+                        err = "native dense (STRATA_HC_Q8): existing scratch is too small"; return false;
                     }
-                for (int i = 0; i < 2; ++i)
-                    if (g_hc_ev[dev][i] == nullptr && cudaEventCreateWithFlags(&g_hc_ev[dev][i], cudaEventDisableTiming) != cudaSuccess) {
-                        for (int j = 0; j < i; ++j) {
-                            if (g_hc_ev[dev][j] != nullptr) {
-                                (void) cudaEventDestroy(g_hc_ev[dev][j]);
-                                g_hc_ev[dev][j] = nullptr;
-                            }
-                            g_hc_ev_set[dev][j] = false;
+                } else {
+                    void* slab = nullptr;
+                    const auto status = cudaMalloc(&slab, 4 * stride);
+                    materialize.reset(slab);
+                    if (status != cudaSuccess) { err = "native dense (STRATA_HC_Q8): scratch alloc"; return false; }
+                    for (auto& event : hc_events.events)
+                        if (cudaEventCreateWithFlags(&event, cudaEventDisableTiming) != cudaSuccess) {
+                            err = "native dense (STRATA_HC_Q8): scratch event"; return false;
                         }
-                        err = "native dense (STRATA_HC_Q8): scratch event"; return false;
-                    }
+                    materialize_device = dev;
+                    materialize_stride = stride;
+                }
             }
         }
         if (pending.empty()) { err = "native dense: no supported GDN/QSA matrices in supplied shards"; return false; }
@@ -781,10 +794,6 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
             packed_keys_.reserve(packed_count + inplace_count);
         }
         weights_.reserve(weights_.size() + pending.size() + packed_count);
-        scratch_ = scratch.release();
-        bytes_ = total + hc_q8_bytes;
-        layer_bytes_ = std::move(per_layer);
-        allocated_ = allocated;
         if (hc_q8_skipped != 0 && manifest_on)   // STRATA_MANIFEST: what the stage filter did not copy
             strata::core::manifest::instance().tensors("dense_hc_q8_out_of_stage_not_copied", "Q8_0", hc_q8_skipped, hc_q8_skipped_bytes);
         if (packed_count || inplace_count) {
@@ -804,6 +813,10 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
             }
         }
         // No further allocations or throwing callbacks.
+        scratch_ = scratch.release();
+        bytes_ = total + hc_q8_bytes;
+        layer_bytes_ = std::move(per_layer);
+        allocated_ = allocated;
         for (auto& item : pending) {
             item.ref->native_data = item.data.get();
             item.ref->native_type = item.type;
@@ -811,6 +824,21 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
             item.ref->native_q8_1 = scratch_;
             if (item.packed) weights_.push_back(item.packed.release());
             weights_.push_back(item.data.release());
+        }
+        tensor_count_ = pending.size() + hc_refs_written.size();
+        if (materialize) {
+            auto* base = static_cast<uint8_t*>(materialize.release());
+            const int dev = materialize_device;
+            for (int cls = 0; cls < 2; ++cls)
+                for (int slot = 0; slot < 2; ++slot)
+                    g_hc_scratch[dev][cls][slot] = base + (cls * 2 + slot) * materialize_stride;
+            for (int slot = 0; slot < 2; ++slot) {
+                g_hc_ev[dev][slot] = hc_events.events[slot];
+                hc_events.events[slot] = nullptr;
+            }
+            g_hc_stride[dev] = materialize_stride;
+            hc_materialize_ = base;
+            hc_materialize_device_ = dev;
         }
         if (packed_count)
             std::fprintf(stderr, "native dense: STRATA_Q8_PACKED=1 packed %zu Q8_0 matrices for decode (+%.1f MiB)\n",
@@ -900,6 +928,7 @@ bool NativeDense::load_exact_hc_q8(const std::vector<std::string>& shards, Weigh
         // uploaded any Up matrix, so use the validated raw16 span from the
         // same pack index as the ordinary loader and never transfer BF16.
         // A single slab bounds device allocations in both modes.
+        WeightTable::Bf16Reader read_bf16(table);
         std::vector<uint16_t> canonical(h::kElements);
         // No raw mirror: encode directly from the live, bounds-checked
         // mapping. Success overwrites every byte of this private slot.
@@ -915,7 +944,7 @@ bool NativeDense::load_exact_hc_q8(const std::vector<std::string>& shards, Weigh
         for (size_t i = 0; i < sources.size(); ++i) {
             const auto& source = sources[i];
             if (compact) {
-                if (!table.read_bf16_host(source.tensor->name, canonical, reason)) return false;
+                if (!read_bf16.read(source.tensor->name, canonical, reason)) return false;
             } else if (cudaMemcpy(canonical.data(), source.dst->data, canonical.size() * sizeof(uint16_t),
                                   cudaMemcpyDeviceToHost) != cudaSuccess) {
                 (void) cudaGetLastError();
@@ -984,7 +1013,7 @@ const uint16_t* NativeDense::hc_bf16_view(const WeightRef& w, void* stream, int 
     if (cudaGetDevice(&dev) != cudaSuccess) { (void) cudaGetLastError(); return nullptr; }
     if (dev < 0 || dev >= 64 || slot < 0 || slot > 1 || cls < 0 || cls > 1) return nullptr;
     void* buf = g_hc_scratch[dev][cls][slot];
-    if (buf == nullptr) return nullptr;
+    if (buf == nullptr || uint64_t(w.elements) > g_hc_stride[dev] / 2) return nullptr;
     // the prompt path: the scratch may still be read by a GEMM another stream enqueued (batch serving: several slots' prompts)
     if (cls == 0 && g_hc_ev_set[dev][slot]) cudaStreamWaitEvent((cudaStream_t) stream, g_hc_ev[dev][slot], 0);
     strata::kernels::fused_gr_dequant_q8_0((const uint8_t*) w.hc_q8, (uint16_t*) buf, w.elements / 32, stream);

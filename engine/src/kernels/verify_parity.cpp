@@ -243,7 +243,7 @@ int test_gate_q8(std::mt19937& rng, cudaStream_t s, bool required) {
 int test_mtp_pair(cudaStream_t s) {
     using namespace strata::kernels;
     if (!multi_block_head_ops()) return 0;
-    constexpr int n = 95324, heads = 16, rows = 3;
+    constexpr int n = 95324, heads = 16, rows = 3, residual_width = 4 * 2048;
     int bad = 0;
     auto* scratch = dev<uint8_t>(row_top_prob_scratch_bytes(2));
     auto* table = dev<int32_t>(n);
@@ -259,6 +259,11 @@ int test_mtp_pair(cudaStream_t s) {
     for (int i = 0; i < n; ++i) vocab[i] = 2*n-i;
     up(table, vocab);
     check(cudaMemsetAsync(scratch, 0, row_top_prob_scratch_bytes(2), s), "pair scratch");
+    auto* r = dev<float>(residual_width);
+    auto* rin = dev<float>(residual_width);
+    auto* row0 = dev<int32_t>(1);
+    auto* seen_r = dev<float>(residual_width);
+    check(cudaMemsetAsync(row0, 0, sizeof(int32_t), s), "serial selected row");
     struct Packet { int32_t cells, input[rows], out[4]; float prob[4]; };
     Packet *h, *d;
     check(cudaHostAlloc((void**)&h, sizeof(Packet), cudaHostAllocMapped), "pair packet");
@@ -272,6 +277,9 @@ int test_mtp_pair(cudaStream_t s) {
         draft_top_prob_publish(logits+j*n, n, ids+j, table, scratch, tok, d->out+1+j, d->prob+1+j, s);
         check(cudaMemcpyAsync(seen+j, tok, sizeof(int32_t), cudaMemcpyDeviceToDevice, s), "consume pair pick");
     }
+    // Model the next step's first residual reader. The shared stream
+    // orders it after publication, before it can replace R_[0].
+    check(cudaMemcpyAsync(seen_r, r, residual_width*sizeof(float), cudaMemcpyDeviceToDevice, s), "retained read");
     check(cudaStreamEndCapture(s, &graph), "pair capture end");
     check(cudaGraphInstantiate(&exec, graph, 0), "pair executable");
     for (int base : {0, 1, 31, 1024, 8191, 32767, 1048572}) {
@@ -283,6 +291,16 @@ int test_mtp_pair(cudaStream_t s) {
         if (base == 1024) std::fill_n(x.begin(), n, -INFINITY);
         up(logits, x); up(ids, local); up(ref_ids, local);
         draft_top_prob(logits, 2, n, ref_ids, table, ref_probs, scratch, s);
+        std::vector<float> residual(residual_width);
+        for (int i = 0; i < residual_width; ++i) residual[i] = float(i - base) * 0.125f;
+        up(r, residual);
+        mtp_select(r, residual_width, ref_ids, row0, rin, tok, d->out+1, 0, s, ref_probs, d->prob+1);
+        mtp_select(r, residual_width, ref_ids+1, row0, rin, tok, d->out+2, 0, s, ref_probs+1, d->prob+2);
+        check(cudaStreamSynchronize(s), "serial copy/control");
+        const auto serial_r = down(rin, residual_width);
+        const int32_t serial_ids[] = {h->out[1], h->out[2]};
+        const float serial_probs[] = {h->prob[1], h->prob[2]};
+        check(cudaMemsetAsync(rin, 0x59, residual_width*sizeof(float), s), "unused legacy tail");
         h->cells = base;
         for (int i = 0; i < rows; ++i) h->input[i] = base+i;
         std::fill_n(h->out, 4, -1); std::fill_n(h->prob, 4, -1.f);
@@ -296,6 +314,11 @@ int test_mtp_pair(cudaStream_t s) {
             !std::equal(ref.begin(), ref.end(), h->out+1) || h->out[0] != -1 || h->out[3] != -1 ||
             std::memcmp(h->prob+1, down(ref_probs, 2).data(), 2*sizeof(float)) ||
             h->prob[0] != -1.f || h->prob[3] != -1.f) ++bad;
+        if (serial_r != residual || down(seen_r, residual_width) != serial_r ||
+            !std::equal(serial_ids, serial_ids+2, h->out+1) || std::memcmp(serial_probs, h->prob+1, sizeof(serial_probs)))
+            ++bad;
+        const auto sentinel = down(reinterpret_cast<const uint8_t*>(rin), residual_width*sizeof(float));
+        if (!std::all_of(sentinel.begin(), sentinel.end(), [](uint8_t v) { return v == 0x59; })) ++bad;
         for (int i = 0; i <= rows; ++i) {
             const int c = base+i;
             const int32_t expected[] = {c, c+1, (c+1)/4, c+1};
@@ -314,6 +337,7 @@ int test_mtp_pair(cudaStream_t s) {
     if (down(seen, 2) != std::vector<int32_t>{0, 0} || h->out[1] != -1 || h->out[2] != -1 ||
         h->prob[1] != 0.f || h->prob[2] != 0.f) ++bad;
     (void) cudaGraphExecDestroy(exec); (void) cudaGraphDestroy(graph);
+    (void) cudaFree(r); (void) cudaFree(rin); (void) cudaFree(row0); (void) cudaFree(seen_r);
     (void) cudaFreeHost(h); (void) cudaFree(scratch); (void) cudaFree(table);
     (void) cudaFree(logits); (void) cudaFree(ids); (void) cudaFree(ref_ids); (void) cudaFree(ref_probs);
     (void) cudaFree(tok); (void) cudaFree(seen); (void) cudaFree(step); (void) cudaFree(pos);

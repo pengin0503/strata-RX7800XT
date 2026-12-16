@@ -494,6 +494,18 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
                                  force_on_, mtp_catchup_all());
     }
 #endif
+#if defined(STRATA_USE_HIP) && defined(__linux__) && !defined(STRATA_HIP_GFX906)
+    if (N == 2048 && HC == 4 && !direct_rows_ &&
+        mtp_front_trial(std::getenv("STRATA_MTP_RETAIN_SERIAL_TAIL")) == MtpFrontTrial::Candidate) {
+        cudaDeviceProp prop{};
+        if (cudaGetDeviceProperties(&prop, device_) != cudaSuccess) {
+            (void) cudaGetLastError();
+        } else {
+            retain_serial_tail_ = MtpRowFlow::eligible("1", prop.gcnArchName, prop.warpSize,
+                native_experts_, shared != nullptr, force_on_, mtp_catchup_all());
+        }
+    }
+#endif
     const uint64_t R2 = 2 * T;   // step/pos rows: T catch-up rows + up to T-2 chain steps
     bool ok = mapped(T * 4 + 64, (void**) &h_tok_, (void**) &m_tok_) &&
               mapped(R2 * 4 * 4 + 64, (void**) &h_step_, (void**) &m_step_) &&
@@ -842,7 +854,8 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
     if (!wo) { err = "mtp: output.weight is missing"; return false; }
     n_vocab_ = wo->ne1;
     if (head == nullptr || !head->loaded()) { err = "mtp: the draft layer needs the native head (--native)"; return false; }
-    const bool compact = env_flag_1("STRATA_MTP_COMPACT_BIND");
+    const char* compact_flag = std::getenv("STRATA_MTP_COMPACT_BIND");
+    const bool compact = compact_flag && compact_flag[0] == '1';
     auto reserve_logits = [&](int64_t subset) {
         const uint64_t bytes = mtp_logits_bytes(max_t_, n_vocab_, subset, compact);
         if (!bytes || (head_logits_ && bytes > head_logits_bytes_)) {
@@ -1004,9 +1017,31 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
     }
     if (compact && !reserve_logits(dhead_ ? n_dvocab_ : 0)) return false;
     if (coupled_draft_env() && cparams_ == nullptr && !setup_coupled(err, compact ? shared : nullptr)) return false;
-    if (compact)
+    const auto probe = mtp_front_trial(std::getenv("STRATA_AB_DECODE_PROBE"));
+    const auto compact_trial = mtp_front_trial(compact_flag);
+    if (probe == MtpFrontTrial::Candidate && !compact_bind_reported_ && compact_trial != MtpFrontTrial::None) {
+        const uint64_t expected = mtp_logits_bytes(max_t_, n_vocab_, dhead_ ? n_dvocab_ : 0, compact);
+        if (expected && expected == head_logits_bytes_) {
+            std::fprintf(stderr, "strata mtp: compact bind mode=%d rows=%lld logits=%llu borrowed_inverse=%d\n",
+                         int(compact), (long long) (dhead_ ? n_dvocab_ : n_vocab_),
+                         (unsigned long long) head_logits_bytes_, int(borrowed_inverse_));
+            compact_bind_reported_ = true;
+        }
+    } else if (compact && probe != MtpFrontTrial::Candidate) {
         std::fprintf(stderr, "strata mtp: compact bind rows=%lld logits=%llu borrowed_inverse=%d\n",
                      (long long) (dhead_ ? n_dvocab_ : n_vocab_), (unsigned long long) head_logits_bytes_,
                      int(borrowed_inverse_));
+    }
+#if defined(STRATA_USE_HIP) && defined(__linux__) && !defined(STRATA_HIP_GFX906)
+    if (const auto trial = mtp_front_trial(std::getenv("STRATA_MTP_SHARE_Q81"));
+        probe == MtpFrontTrial::Candidate && trial != MtpFrontTrial::None) {
+        cudaDeviceProp prop{};
+        if (cudaGetDeviceProperties(&prop, device_) != cudaSuccess) {
+            (void) cudaGetLastError();
+        } else if (prop.warpSize == 32 && strata::kernels::gfx_arch_is(prop.gcnArchName, "gfx1101")) {
+            shared_q81_requested_ = trial;
+        }
+    }
+#endif
     return true;
 }

@@ -64,6 +64,49 @@ class SwiftFiles(unittest.TestCase):
                     with self.subTest(fn=fn.__name__), self.assertRaises(ValueError):
                         fn(sched + "\n".join(bad), side, 8193)
 
+    def test_r26_wiring_requires_matched_positive_receipts(self):
+        for arm, flag, mode in (("q6-head-wide", "RDNA3_Q6K_HEAD_WIDE", 1),
+                                ("q6-head-wide-pair", "RDNA3_Q6K_HEAD_WIDE", 2),
+                                ("mtp-compact-bind", "MTP_COMPACT_BIND", 1),
+                                ("mtp-share-q81", "MTP_SHARE_Q81", 1)):
+            with self.subTest(arm=arm):
+                a, b = bench.arm_env(arm)
+                self.assertEqual(a.items() ^ b.items(),
+                                 {("STRATA_" + flag, "0"), ("STRATA_" + flag, str(mode))})
+                args = SimpleNamespace(arm=arm, binary="strata", pack="pack", native="swift",
+                                       ple="ple", tokens="ids", max_new=8, profile="profile",
+                                       mtp="mtp", vocab="vocab")
+                command = bench.command(args, "B")
+                self.assertEqual(command[command.index("--mtp-max-t")+1], "1" if arm.startswith("q6-") else "3")
+                self.assertEqual("--mtp" in command, arm.startswith("mtp-"))
+
+        for arm, mode in (("q6-head-wide", 1), ("q6-head-wide-pair", 2)):
+            valid = f"strata Q6 head wide: mode={mode} rows=248320 T=1"
+            self.assertEqual(bench.r26_decode_evidence(arm, "B", valid)["rows"], 248320)
+            for bogus in (valid.replace("mode=", "requested="), valid.replace("248320", "95324"),
+                          valid.replace("T=1", "T=2"), valid.replace(f"mode={mode}", "mode=0"),
+                          valid + "\nstrata Q6 head wide: mode=0 rows=248320 T=1",
+                          valid + "\nstrata Q6 head wide: mode=3 rows=248320 T=1"):
+                with self.assertRaises(ValueError):
+                    bench.r26_decode_evidence(arm, "B", bogus)
+
+        good = "strata mtp: compact bind mode=1 rows=95324 logits=1143888 borrowed_inverse=0"
+        self.assertEqual(bench.r26_decode_evidence("mtp-compact-bind", "B", good)["logits"], 1143888)
+        for bogus in (good.replace("1143888", "2979840"), good.replace("inverse=0", "inverse=1"),
+                      good.replace("95324", "248320"), good + "\n" + good,
+                      good + "\nstrata mtp: compact bind bad log"):
+            with self.assertRaises(ValueError):
+                bench.r26_decode_evidence("mtp-compact-bind", "B", bogus)
+        qsa = "strata verify: QSA page Wave32 mode=1 dense=0 rows=1 layers=10"
+        self.assertEqual(bench.r26_decode_evidence("qsa-page-wave", "B", qsa)["layers"], 10)
+        for bogus in (qsa.replace("layers=10", "layers=9"), qsa.replace("dense=0", "dense=1"),
+                      qsa + "\nstrata verify: QSA page Wave32 mode=unobserved rows=1 layers=0"):
+            with self.assertRaises(ValueError):
+                bench.r26_decode_evidence("qsa-page-wave", "B", bogus)
+
+        baseline = good.replace("mode=1", "mode=0").replace("1143888", "2979840")
+        self.assertEqual(bench.r26_decode_evidence("mtp-compact-bind", "A", baseline)["logits"], 2979840)
+
     def test_measured_candidate_arms_isolate_flags_and_prove_dispatch(self):
         cases = [
             ("fetch-rebase", "STRATA_FETCH_REBASE", "", "strata fetch rebase: gfx1101 staged expert tiles"),
@@ -560,6 +603,18 @@ class SwiftBench(SwiftFiles):
             if prerequisite:
                 with self.assertRaises(ValueError):
                     read("B", prerequisite[:-1] + all_good)
+
+    def test_gdn_factors_needs_both_gram_and_decay_evidence(self):
+        prefix = "strata prefill: KV comparison chunks=8191\n"
+        def marker(kind, mode):
+            return [f"strata prefill: gfx1101 GDN {kind} once mode={mode} layer={l} pos=0 "
+                    "rows=8191 HK=16 HV=32 H16=1 BF16=0" for l in range(40) if l % 4 != 3]
+        gram, decay, factors = marker("Gram", 1), marker("decay", 1), marker("factors", 1)
+        read = lambda lines: bench.gdn_r17_once_evidence(prefix + "\n".join(lines), "gdn-factors-once", "B", 8192)
+        self.assertEqual(read(gram + decay + factors)["layers"], 30)
+        for lines in (gram + factors, decay + factors, gram + decay[:-1] + factors, gram + decay + factors[:-1]):
+            with self.assertRaises(ValueError):
+                read(lines)
 
     def test_gdn_causal_p_requires_completed_gram_prerequisite(self):
         diag = "strata prefill: KV comparison chunks=8191\n"
@@ -2019,7 +2074,8 @@ print(f"strata PLE image: offset=0 tokens=4096 native=1 f16=0 low=0 expanded={3*
         for arm in bench.ARMS.keys() - {"mtp-direct-rows", "mtp-round-chain"}:
             self.stdout.seek(0)
             self.stdout.truncate()
-            if arm in bench.FIXED_T3_ARMS:  # covered with native in-place Session 3 assets above
+            if arm in bench.FIXED_T3_ARMS or arm in bench.R26_DECODE_ARMS:
+                # Covered by the dedicated pinned-asset subprocess fixtures.
                 continue
             opts = ["--dry-run", "--arm", arm]
             if arm == "profile":

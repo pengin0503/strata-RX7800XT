@@ -359,7 +359,7 @@ __device__ __forceinline__ float dot8_q4(const float (&k8)[8], float4 qa, float4
            k8[4] * qb.x + k8[5] * qb.y + k8[6] * qb.z + k8[7] * qb.w;
 }
 
-template <bool SWIZZLE>
+template <bool SWIZZLE, QsaIdLayout Layout = QsaIdLayout::arbitrary>
 __device__ __forceinline__ void stage_q_and_srow(const float* __restrict__ q, const QsaAttnPools& p,
                                                  const int32_t* __restrict__ ids, int kvh, int n_kv_heads,
                                                  int page_size, int c0, int n_here, int t,
@@ -381,13 +381,33 @@ __device__ __forceinline__ void stage_q_and_srow(const float* __restrict__ q, co
             sq[i / HD][sd] = __ldg(q_kvh + i);
         }
     }
+    if constexpr (Layout != QsaIdLayout::arbitrary) {
+#if defined(__HIP_PLATFORM_AMD__)
+        // Both physical waves spanning the 64-cell chunk execute the
+        // shuffle unconditionally, including lanes outside the live tail.
+        static_assert(CHUNK == 64);
+        if (t < CHUNK) {
+            int cell = -1;
+            if (t < n_here) {
+                if constexpr (Layout == QsaIdLayout::dense_identity4) cell = c0 + t;
+                else cell = __ldg(ids + c0 + t);
+            }
+            const int lane = t & 31;
+            const int owner = cell < 0 ? lane : qsa_page_lane_owner(lane, cell);
+            const int own_page = cell >= 0 && owner == lane ? __ldg(p.page_table + (cell >> 2)) : -1;
+            const long long page = __shfl(own_page, owner, 32);
+            srow[t] = page < 0 ? -1LL : (page * n_kv_heads + kvh) * 4 + (cell & 3);
+        }
+#endif
+    } else {
 #include "qsa_decode_attn_cell_rows.inl"
+    }
 }
 
 // The chunk kernel's body; `p` is the query's KV pools (the call's one set, or blockIdx.z's slot's set).
 // (the body is a device function so the batch window's rows kernel below can run it over each query's own pools without
 // the default kernel's signature, or the function-pointer types the pre-sm_75 / HIP selections build, changing)
-template <int KV_MODE, bool LANE_CELL, bool QUERY_SWIZZLE, bool REDUCE12, bool NT_KV = false>
+template <int KV_MODE, bool LANE_CELL, bool QUERY_SWIZZLE, bool REDUCE12, bool NT_KV = false, QsaIdLayout Layout = QsaIdLayout::arbitrary>
 __device__ __forceinline__ void attn_chunk_body(const float* __restrict__ q, QsaAttnPools p,
                                                 const int32_t* __restrict__ ids, const int32_t* __restrict__ step,
                                                 int n_kv_heads, int page_size, float scale,
@@ -426,7 +446,7 @@ __device__ __forceinline__ void attn_chunk_body(const float* __restrict__ q, Qsa
 #else
     constexpr bool kSqSwizzle = QUERY_SWIZZLE;
 #endif
-    stage_q_and_srow<kSqSwizzle>(q, p, ids, kvh, n_kv_heads, page_size, c0, n_here, t, sq, srow);
+    stage_q_and_srow<kSqSwizzle, Layout>(q, p, ids, kvh, n_kv_heads, page_size, c0, n_here, t, sq, srow);
 #include "qsa_decode_attn_chunk_math.inl"
 }
 
@@ -441,6 +461,17 @@ __global__ void STRATA_QSA_ATTN_LAUNCH_BOUNDS(THREADS, 2) attn_chunk_kernel(cons
                                                                                   scale, part_acc, part_m, part_l, n_chunks,
                                                                                   cap, scratch_stride);
 }
+
+#if defined(__HIPCC__) && defined(__linux__) && !defined(STRATA_HIP_GFX906)
+template <QsaIdLayout Layout>
+__global__ void STRATA_QSA_ATTN_LAUNCH_BOUNDS(THREADS, 2) attn_chunk_kernel_page_wave(
+        const float* __restrict__ q, QsaAttnPools p, const int32_t* __restrict__ ids,
+        const int32_t* __restrict__ step, int n_kv_heads, float scale, float* __restrict__ part_acc,
+        float* __restrict__ part_m, float* __restrict__ part_l, int n_chunks, int cap, long long scratch_stride) {
+    attn_chunk_body<1, false, false, false, false, Layout>(q, p, ids, step, n_kv_heads, 4, scale,
+                                    part_acc, part_m, part_l, n_chunks, cap, scratch_stride);
+}
+#endif
 
 // The same blocks for queries of different slots: query blockIdx.z reads its own slot's pools, everything else is
 // attn_chunk_kernel's batched form (qsa_decode_attn_slots).

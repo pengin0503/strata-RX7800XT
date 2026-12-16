@@ -32,4 +32,29 @@ void h11p_copy_b_stage(Word* out, const Word* in, int stage) {
     for (int v = 0; v < 4; ++v) out[v] = in[8 * stage + v];
 }
 
+#if defined(__HIPCC__)
+__host__ __device__
+#endif
+constexpr bool h11p_b_live(int row, int rows) { return row < rows; }
+
+// Fill only the inactive columns of B with neutral data. In WMMA
+// independent B columns produce independent output rows; the padding
+// entries never contribute to any output row that will be stored.
+template<class Word>
+#if defined(__HIPCC__)
+__host__ __device__ __forceinline__
+#else
+inline
+#endif
+void h11p_copy_b_live(Word* out, const Word* in, int stage, bool live) {
+    if (live) {
+        h11p_copy_b_stage(out, in, stage);
+    } else {
+#if defined(__HIPCC__)
+#pragma unroll
+#endif
+        for (int i = 0; i < 4; ++i) out[i] = Word{};
+    }
+}
+
 }  // namespace strata::prefill

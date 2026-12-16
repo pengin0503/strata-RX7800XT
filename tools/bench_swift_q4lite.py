@@ -77,7 +77,7 @@ MOE_R17_CONTROLS = {
 }
 MOE_R17_KINDS = {"moe-combine-reuse": ("combine reuse", " dm16=0"),
                  "moe-direct-ids": ("direct IDs", ""), "moe-group-copy-pair": ("group copy pair", "")}
-GDN_R17_KINDS = {"gdn-rms-share": "RMS", "gdn-conv-norm-once": "conv norm", "gdn-v-half": "V half", "gdn-direct-out": "direct out", "gdn-causal-p": "causal P"}
+GDN_R17_KINDS = {"gdn-rms-share": "RMS", "gdn-conv-norm-once": "conv norm", "gdn-v-half": "V half", "gdn-direct-out": "direct out", "gdn-causal-p": "causal P", "gdn-factors-once": "factors"}
 QSA_R17_ARMS = {"qsa-rope-share", "qsa-index-tail", "qsa-identity-rows"}
 QSA_R17_CONTROLS = {
     "PREFILL_LAYER_MAJOR": "0", "PF_KV_AB_PROBE": "1", "SHELF_QSA_DENSE": "0",
@@ -100,7 +100,40 @@ GDN_H16_CONTROLS = {
     "PREFILL_LAYER_MAJOR": "0", "KVA": "0", "PF_KV_AB_PROBE": "1",
     "PF_GDN_RMS_SHARE": "0", "PF_GDN_CONV_NORM_ONCE": "0", "PF_GDN_V_HALF": "0", "PF_GDN_DIRECT_OUT": "0", "PF_GDN_CAUSAL_P": "0",
 }
+Q6_WIDE_ARMS = {"q6-head-wide": 1, "q6-head-wide-pair": 2}
+MTP_R26_ARMS = {"mtp-compact-bind", "mtp-share-q81", "mtp-retain-tail"}
+QSA_PAGE_WAVE_ARMS = {"qsa-page-wave": 0, "qsa-page-wave-dense": 1}
+R26_DECODE_ARMS = Q6_WIDE_ARMS.keys() | MTP_R26_ARMS | QSA_PAGE_WAVE_ARMS.keys()
+Q6_WIDE_CONTROLS = {
+    "AB_DECODE_PROBE": "1", "RDNA_Q6K": "1", "RDNA_Q6K_V2": "0",
+    "RDNA3_Q6K_HEAD_W32": "0", "RDNA3_Q6K_HEAD_DPP": "0", "RDNA3_NT_MOE_LOAD": "1",
+    "Q6_PACKED": "0", "Q6_HEAD_REDUCE": "0", "QFUSE": "0", "QFUSE_HC": "0",
+    "NAN_GUARD": "1", "VHEAD_BITPLANE": "0", "VHEAD_BITPLANE_FAST": "0",
+    "MMVQ_IL": "0", "HIP_MMVQ_IL": "0", "HIP_MMVQ_IL_RDNA3": "0", "DENSE_I8_TC_MIN_T": "9",
+}
+MTP_R26_CONTROLS = {
+    "AB_DECODE_PROBE": "1", "MTP_DIRECT_ROWS": "0", "QFUSE_HC": "0",
+    "MTP_SHARED_BRANCH": "0", "MTP_ROUND_CHAIN": "0", "MTP_ID_ONLY": "0", "MTP_TAIL_RELAY": "0",
+    "SPEC_COUPLED": "0", "MTP_FULL_HEAD": "0", "MTP_Q4_PACKED": "0",
+    "SHARED_Q8_SWIGLU": "0", "MTP_HIP_GRAPH": "1",
+}
+QSA_PAGE_WAVE_CONTROLS = {
+    "AB_DECODE_PROBE": "1", "QSA_SPLIT_ATTN": "0", "ATTN_PRE75": "0", "ATTN_RDNA3_DPP": "0", "ATTN_LANECELL": "0",
+    "UNIVERSAL_KV_MALL_HINT": "0", "QSA_PHOTON_HIP": "0", "ATTN_MERGE_V2": "1",
+}
+H11P_TAIL_ARM = "h11p-b-tail-zero"
+STRUCTURAL_PREFILL_ARMS.add(H11P_TAIL_ARM)
 ARMS = {
+    **{arm: ("RDNA3_Q6K_HEAD_WIDE", "0", str(mode), Q6_WIDE_CONTROLS) for arm, mode in Q6_WIDE_ARMS.items()},
+    "mtp-compact-bind": ("MTP_COMPACT_BIND", "0", "1", {**MTP_R26_CONTROLS, "MTP_SHARE_Q81": "0", "MTP_RETAIN_SERIAL_TAIL": "0"}),
+    "mtp-share-q81": ("MTP_SHARE_Q81", "0", "1", {**MTP_R26_CONTROLS, "MTP_COMPACT_BIND": "0", "MTP_RETAIN_SERIAL_TAIL": "0"}),
+    "mtp-retain-tail": ("MTP_RETAIN_SERIAL_TAIL", "0", "1", {
+        **MTP_R26_CONTROLS, "MTP_SHARE_Q81": "0", "MTP_COMPACT_BIND": "0", "MTP_CATCHUP_ALL": "0",
+        "QWEN4_DRAFT_HEAD2": "0", "ARGMAX_ROWS": "1", "MULTI_BLOCK_ARGMAX": "1",
+    }),
+    **{arm: ("VERIFY_QSA_PAGE_WAVE", "0", "1", {**QSA_PAGE_WAVE_CONTROLS, "VERIFY_QSA_DENSE": str(dense)})
+       for arm, dense in QSA_PAGE_WAVE_ARMS.items()},
+    H11P_TAIL_ARM: ("PF_H11P_B_TAIL_ZERO", "0", "1", {**H11P_FOLD_CONTROLS, "PF_H11P_FOLD": "0"}),
     **{arm: ("PF_H11P_FOLD", "0", str(mode), H11P_FOLD_CONTROLS) for arm, mode in H11P_FOLD_ARMS.items()},
     **{arm: (None, None, None, {}) for arm in SPEC_ARMS},
     "commit-split": ("GDN_COMMIT_SPLIT", "0", "1", {"GDN_SPLIT": "0", "COMMIT_BATCH": "0"}),
@@ -282,6 +315,9 @@ ARMS = {
     "gdn-direct-out": ("PF_GDN_DIRECT_OUT", "0", "1", {
         **GDN_H16_CONTROLS, "PF_GDN_DECAY_ONCE": "0", "PF_GDN_GRAM_ONCE": "0",
     }),
+    "gdn-factors-once": ("PF_GDN_FACTORS_ONCE", "0", "1", {
+        **GDN_H16_CONTROLS, "PF_GDN_DECAY_ONCE": "1", "PF_GDN_GRAM_ONCE": "1",
+    }),
     "gdn-conv-bundle": ("PF_GDN_CONV_BUNDLE", "0", "1", {
         **GDN_H16_CONTROLS, "PF_GDN_DECAY_ONCE": "0", "PF_GDN_GRAM_ONCE": "0",
     }),
@@ -355,7 +391,7 @@ QSA_SELECTORS = {
 PARTIAL_DEVICE_HITS_ARMS = {"topk-mid", "topk-mass", "resident-router", "mall-cold"}
 PAGED_KV_ARMS = {"kv-paged-prefill", "kv-page-candidates"}
 STREAMED_KV_ARMS = {"lm-kv-reuse", "kv-hot", "kv-cold-q4", "qsa-identity-rows"} | PAGED_KV_ARMS
-PLAIN_ONLY_ARMS = {"qsa-merge-owner", "dense-t1-pair", "hc-up-pair", "mmvf-tile2-plain", "q6-head-reduce"} | HC_EXACT_ARMS | STRUCTURAL_PREFILL_ARMS
+PLAIN_ONLY_ARMS = {"qsa-merge-owner", "dense-t1-pair", "hc-up-pair", "mmvf-tile2-plain", "q6-head-reduce"} | HC_EXACT_ARMS | STRUCTURAL_PREFILL_ARMS | Q6_WIDE_ARMS.keys() | QSA_PAGE_WAVE_ARMS.keys()
 ISOLATED_MTP_ARMS = {"mtp-q4-ordered", "mtp-direct-rows", "mtp-round-chain",
                     "gdn-replay-prefix", "terminal-verify-commit", "hc-fold-multi",
                     "hc-input-multi", "mtp-unused-prob", *HC_R17_MULTI}
@@ -363,7 +399,7 @@ PREFILL_LAYOUT_ARMS = {"qsa-score-slab"} | PAGED_KV_ARMS
 COMPUTE_WRAPPER = Path(__file__).with_name("RUN-WITH-GFX1101-COMPUTE-PROFILE.sh")
 LIMIT = 0.006
 FIXED_T3_ARMS = {"mtp-id-only", "mtp-tail-relay"}
-ISOLATED_MTP_ARMS |= FIXED_T3_ARMS | MTP_R18_ARMS
+ISOLATED_MTP_ARMS |= FIXED_T3_ARMS | MTP_R18_ARMS | MTP_R26_ARMS
 
 _LT_LAUNCH_RE = re.compile(
     r"^prefill gemm: Swift Lt launch warmed=([01]) dtype=(b?f16) "
@@ -653,7 +689,69 @@ def fixed_t3_evidence(arm, side, diagnostic, totals, *, timed):
     return dict(neural=neural, probes=probes, relays=relays, accepted=accepted)
 
 
+def native_gpu_evidence(diagnostic, *, required=False):
+    # Stock diagnostics may include resource messages starting with GPU.
+    # A native device declaration starts with its numbered slot.
+    devices = re.findall(r"^strata generate: GPU ([-+0-9?].*)$", diagnostic, re.M)
+    require(devices or not required, "missing native GPU dispatch evidence")
+    if not devices:
+        return None
+    require(len(devices) == 1 and re.fullmatch(
+        r"0: (?:AMD )?Radeon RX 7800 XT \(gfx1101(?::[a-z0-9_]+[+-])*\)", devices[0], re.I),
+        "expected a single native HIP GPU 0: Radeon RX 7800 XT (gfx1101)")
+    return devices[0]
+
+
+def _one_receipt(text, prefix, fields):
+    lines = [line for line in text.splitlines() if line.startswith(prefix)]
+    require(len(lines) == 1, f"missing or duplicate {prefix.strip()} receipt")
+    match = re.fullmatch(re.escape(prefix) + fields, lines[0])
+    require(match, f"malformed {prefix.strip()} receipt")
+    return match.groups()
+
+
+def r26_decode_evidence(arm, side, diagnostic):
+    treatment = side == "B"
+    if arm in Q6_WIDE_ARMS:
+        prefix = "strata Q6 head wide:"
+        found = [line for line in diagnostic.splitlines() if line.startswith(prefix)]
+        mode = Q6_WIDE_ARMS[arm] if treatment else 0
+        require(found and all(line == f"{prefix} mode={mode} rows=248320 T=1" for line in found),
+                "missing or mixed raw Q6_K full-logit T1 route")
+        return {"mode": mode, "rows": 248320, "width": 1}
+    if arm in QSA_PAGE_WAVE_ARMS:
+        mode, dense, rows, layers = map(int, _one_receipt(
+            diagnostic, "strata verify: QSA page Wave32 ", r"mode=([01]) dense=([01]) rows=(\d+) layers=(\d+)"))
+        require((mode, dense, rows, layers) == (int(treatment), QSA_PAGE_WAVE_ARMS[arm], 1, 10),
+                "missing complete matched T1 page-Wave32 replay")
+        return {"mode": mode, "dense": dense, "rows": rows, "layers": layers}
+    if arm == "mtp-retain-tail":
+        marker = "strata mtp: retained serial residual with fused publication"
+        require([line for line in diagnostic.splitlines() if line.startswith("strata mtp: retained serial residual")]
+                == ([marker] if treatment else []), "missing retained-tail fused publication or baseline used it")
+        return {"fused_publication_observed": treatment}
+    if arm == "mtp-compact-bind":
+        mode, rows, size, borrowed = map(int, _one_receipt(
+            diagnostic, "strata mtp: compact bind ", r"mode=([01]) rows=(\d+) logits=(\d+) borrowed_inverse=([01])"))
+        require((mode, rows, size, borrowed) == (int(treatment), 95324, 1143888 if treatment else 2979840, 0),
+                "missing compact MTP bind or unexpected full head, layout or owner")
+        return {"mode": mode, "rows": rows, "logits": size, "borrowed_inverse": borrowed}
+    if arm == "mtp-share-q81":
+        mode, count, discarded = map(int, _one_receipt(
+            diagnostic, "strata mtp: shared routed Q8_1 ", r"mode=([01]) rows=1 completed=(\d+) ineligible=(\d+)"))
+        require(mode == int(treatment) and count > 0 and discarded == 0,
+                "missing eligible completed serial MTP Q8_1 route")
+        return {"mode": mode, "completed": count}
+    raise ValueError(f"not an R26 decode arm: {arm}")
+
+
 def candidate_pair(arm, a, b):
+    if arm in R26_DECODE_ARMS:
+        require(a["r26_decode_route"]["gpu"] == b["r26_decode_route"]["gpu"],
+                "R26 decode compared different GPU modes")
+    if arm == "mtp-share-q81":
+        require(a["r26_decode_route"]["completed"] == b["r26_decode_route"]["completed"],
+                "MTP Q8_1 compared different completed routes")
     if arm == "mtp-kv-no-inject":
         require(a["mtp_kv_injection"] == b["mtp_kv_injection"], "MTP fallback grouping differs across A/B")
     if arm in DRAFT_PREFILL_ARMS:
@@ -1016,6 +1114,8 @@ def validate_assets(a, prompts, arm=None, candidate=None, *, hash_cache=None, he
     require(not _MIX_S_META_RE.search(str(target.metadata.get("general.name", ""))),
             "unexpected mix-s metadata")
     target_types = {t.name: t.type_id for t in target.tensors}
+    if arm in Q6_WIDE_ARMS:
+        require(target_types.get("output.weight") == 14, "head-wide contrast requires a raw Q6_K output.weight")
     if arm in ("q6k", "q6k-v2", "kquant-all"):
         kinds = (12, 13) if arm == "kquant-all" else (14,)
         require(any(t.type_id in kinds and "_exps." not in t.name for t in target.tensors),
@@ -1441,11 +1541,11 @@ def moe_wave8_evidence(text, side, prompt_tokens):
 
 
 def gdn_r17_once_evidence(text, arm, side, prompt_tokens):
-    if arm == "gdn-rms-share":
-        # RMS sharing is conditional on the existing decay path. Prove
+    if arm in {"gdn-rms-share", "gdn-factors-once"}:
+        # RMS/factor sharing is conditional on the existing decay path. Prove
         # that prerequisite in both sides, rather than trusting the flag.
         gdn_decay_once_evidence(text, "B", prompt_tokens)
-    if arm == "gdn-causal-p":
+    if arm in {"gdn-causal-p", "gdn-factors-once"}:
         gdn_gram_once_evidence(text, "B", prompt_tokens)
     return gdn_gram_once_evidence(text, side, prompt_tokens, kind=GDN_R17_KINDS[arm])
 
@@ -1640,6 +1740,12 @@ def expert_placement(text, slots):
 
 def validate(a, *, hash_cache=None, prompt_cache=None, header_cache=None):
     slots = getattr(a, "expert_cache_slots", None)
+    if a.arm in R26_DECODE_ARMS:
+        require(slots is not None and getattr(a, "inplace_receipt", None) and not a.decode_bin_tokens
+                and getattr(a, "decode_wall_receipt", False),
+                "R26 decode contrasts need pinned assets, fixed expert slots and untraced decode-wall receipt")
+        require(a.arm not in MTP_R26_ARMS or a.mtp_expert_layout == "q4-k",
+                "R26 MTP contrasts require the native Q4_K/Q4_K Swift pack")
     if a.arm in PREFILL_LAYOUT_ARMS:
         require(slots is not None, "matched prefill arena comparison requires --expert-cache-slots")
     if a.arm in R18_FIXED_PLACEMENT:
@@ -1701,7 +1807,7 @@ def validate(a, *, hash_cache=None, prompt_cache=None, header_cache=None):
         min_rows = {"hc-up-compact-prefill": 1024, "lm-qsa-steps": 32767, "lm-kv-reuse": 32767, "qsa-score-stripe": 8191,
                     "qsa-query-suffix": 8191, "qsa-terminal-state": 8191, "gdn-gram-once": 8191,
                     "ple-key-reuse": 8191, "gdn-decay-once": 8191, "h11p-pair-prefix": 8191,
-                    "gdn-conv-bundle": 8191, "moe-route-wave8": 8191, **dict.fromkeys(H11P_FOLD_ARMS, 8191),
+                    "gdn-conv-bundle": 8191, "moe-route-wave8": 8191, H11P_TAIL_ARM: 8191, **dict.fromkeys(H11P_FOLD_ARMS, 8191),
                     **dict.fromkeys(GDN_R17_KINDS, 8191), **dict.fromkeys(MOE_R17_KINDS.keys() | QSA_R17_ARMS, 8191)}[a.arm]
         require(len(prompt) - 1 >= min_rows, f"{a.arm} needs at least {min_rows} fresh Prefill rows")
     require(a.arm != "gdn-register-l2" or len(prompt) - 1 >= 4096,
@@ -1711,6 +1817,12 @@ def validate(a, *, hash_cache=None, prompt_cache=None, header_cache=None):
     require(a.arm not in {"ple-q8-transfer", "ple-q8-image", "ple-q8-groups"} or len(prompt) - 1 >= 4096,
             "PLE transfer requires >=4096 prefill tokens")
     require(a.decode_bin_tokens == 0 or a.decode_bin_tokens >= 8, "--decode-bin-tokens must be 0 or >= 8")
+    if a.arm in MTP_R26_ARMS:
+        require(len(prompt) + a.max_new + 2 <= a.max_context, "R26 T3 needs final-window headroom")
+    if a.arm in QSA_PAGE_WAVE_ARMS:
+        dense = QSA_PAGE_WAVE_ARMS[a.arm]
+        require(not a.kv_resident and (len(prompt) + a.max_new <= 2051 if dense else len(prompt) >= 2052),
+                "page-Wave32 needs resident INT8 with matched dense/sparse context")
     if a.arm in FIXED_T3_ARMS:
         require(getattr(a, "session3_controls", False) and not a.decode_bin_tokens,
                 "fixed T3 requires Session 3 controls and untraced timing (no draft probabilities)")
@@ -1755,12 +1867,12 @@ def command(a, side):
     if plain:
         extra += ["--mtp-max-t", 1]
     if a.arm in {"mtp-direct-rows", "mtp-round-chain", "gdn-replay-prefix", "terminal-verify-commit", "hc-fold-multi",
-                 "hc-input-multi"} | HC_R17_MULTI | MTP_R18_ARMS:
+                 "hc-input-multi"} | HC_R17_MULTI | MTP_R18_ARMS | MTP_R26_ARMS:
         extra += ["--mtp-max-t", 3, "--lookup-max-t", 0]
     if a.arm == "mtp-unused-prob":
         extra += ["--mtp-max-t", 4, "--lookup-max-t", 0, "--adapt-every", 0, "--adapt-swaps", 0,
                   "--no-prefill-borrow", "--pipeline-windows", 0]
-    if a.arm in {"terminal-verify-commit", "hc-fold-multi", "hc-input-multi"} | HC_R17_MULTI | MTP_R18_ARMS:
+    if a.arm in {"terminal-verify-commit", "hc-fold-multi", "hc-input-multi"} | HC_R17_MULTI | MTP_R18_ARMS | MTP_R26_ARMS:
         extra += ["--adapt-every", 0, "--adapt-swaps", 0, "--no-prefill-borrow", "--pipeline-windows", 0]
     elif a.arm == "gdn-replay-prefix":
         extra += ["--spec-split", "--adapt-every", 0, "--adapt-swaps", 0, "--no-prefill-borrow"]
@@ -1770,6 +1882,8 @@ def command(a, side):
         extra += ["--lookup-max-t", 0, "--adapt-every", 0, "--adapt-swaps", 0, "--no-prefill-borrow"]
     if a.arm in FIXED_T3_ARMS:
         extra += ["--mtp-max-t", 3, "--lookup-max-t", 0]
+    if a.arm in QSA_PAGE_WAVE_ARMS or a.arm in Q6_WIDE_ARMS:
+        extra += ["--pipeline-windows", 0]
     if a.arm in {"q4-packed", "mtp-q4-ordered"} or (side == "B" and a.arm == "q4-head"):
         extra += ["--mtp-q4", "head"]
     if a.arm == "fetch-rebase" and not getattr(a, "session3_controls", False):
@@ -2443,6 +2557,9 @@ def run(a, *, hash_cache=None, prompt_cache=None, header_cache=None, dump_dir=No
                                                                   metrics["speculation"]["rounds"])
         if a.arm == "gdn-replay-prefix":
             metrics["gdn_replay_prefix"] = gdn_replay_prefix_evidence(diagnostic, side, metrics["speculation"])
+        if a.arm in R26_DECODE_ARMS:
+            metrics["r26_decode_route"] = r26_decode_evidence(a.arm, side, diagnostic)
+            metrics["r26_decode_route"]["gpu"] = native_gpu_evidence(diagnostic, required=True)
         if a.arm == "mtp-kv-no-inject":
             metrics["mtp_kv_injection"] = mtp_kv_injection_evidence(diagnostic, side, len(prompt))
         if a.arm == "mtp-unused-prob":
@@ -2500,6 +2617,9 @@ def run(a, *, hash_cache=None, prompt_cache=None, header_cache=None, dump_dir=No
                 schedule = h11p_pair_prefix_evidence(diagnostic, side, len(prompt))
             elif a.arm in H11P_FOLD_ARMS:
                 schedule = h11p_fold_evidence(diagnostic, side, len(prompt), H11P_FOLD_ARMS[a.arm])
+            elif a.arm == H11P_TAIL_ARM:
+                schedule = _h11p_batch_receipts(diagnostic, len(prompt), kind="B tail zero",
+                    mode=int(side == "B"), gu_types={18, 21}, down_types={18, 21}, minimum=32768)
             elif a.arm == "qsa-identity-rows":
                 schedule = qsa_identity_rows_evidence(diagnostic, side, len(prompt))
             elif a.arm == "qsa-index-tail":
@@ -2580,6 +2700,8 @@ def run(a, *, hash_cache=None, prompt_cache=None, header_cache=None, dump_dir=No
             zero_ssd_pass=(metrics["expert_prefill_file_bytes"] == 0 and before[:2] == after[:2]
                            and swap_used_before == swap_used_after == 0),
         )
+        if a.arm in R26_DECODE_ARMS:
+            require(result["zero_ssd_pass"], "R26 decode contrast used expert file I/O or swap")
         if check_run:
             check_run(ids, diagnostic, result)
         return ids, result
@@ -2591,7 +2713,7 @@ def run(a, *, hash_cache=None, prompt_cache=None, header_cache=None, dump_dir=No
     rows = []
     quality_runs = []
     audit_all = a.arm in {"gdn-replay-prefix", "terminal-verify-commit", "hc-fold-multi",
-                          "hc-input-multi", "mtp-unused-prob"} | HC_R17_MULTI | MTP_R18_ARMS
+                          "hc-input-multi", "mtp-unused-prob"} | HC_R17_MULTI | MTP_R18_ARMS | R26_DECODE_ARMS
     quality_digests = [hashlib.sha256(), hashlib.sha256()] if audit_all else [None, None]
     for side, digest in zip("AB", quality_digests, strict=True):
         dump = (dump_dir or a.out) / (side + ".logs.bin")

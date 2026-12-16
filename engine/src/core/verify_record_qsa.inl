@@ -650,6 +650,16 @@
                                                              (uint64_t) m * attn_scratch_floats_, dst, m, cs))
                         continue;
                     strata::dispatch::notef("qsa layer: decode attention batch kernels (split tensor-core attention off or declined) kv_rot=%ld", (long) st.kv_rot);
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+                    if (page_asked && lb_ == 0 && next_ == nullptr) {
+                        int actual = -1;
+                        const bool used = try_qsa_decode_attn_page_wave(q, pools, ids, steps, cap_, s, scratch, dst, m, cs,
+                                        sel_dense_ ? QsaIdLayout::dense_identity4 : QsaIdLayout::block_prefix4,
+                                        page_wave ? &actual : nullptr);
+                        if (page_wave) page_coverage.note(actual, m);
+                        if (used) continue;
+                    }
+#endif
                     qsa_decode_attn_batch(q, pools, ids, steps, cap_, s, scratch, dst, m, cs);
                 }
                 }

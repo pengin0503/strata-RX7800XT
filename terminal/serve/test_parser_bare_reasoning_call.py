@@ -41,6 +41,20 @@ class BareCallInReasoning(unittest.TestCase):
             for stream in (False, True):
                 yield run(t, thinking, piece=piece, stream_tools=stream, **kw)
 
+    def test_pending_exact_whitespace_is_not_appended_to_the_raw_tool_string(self):
+        class Body(str):
+            def __add__(self, other):
+                raise AssertionError("pending tool body recopied")
+
+        p = OutputParser(tools=TOOLS, recover=True)
+        p.feed(PLAIN + "\n")
+        self.assertTrue(p.pending)
+        p.pending[-1][0] = Body(p.pending[-1][0])
+        for _ in range(1024):
+            self.assertEqual(p.feed(" \t"), [])
+        evs = p.feed("still thinking") + p.finish("length")
+        self.assertEqual(text(evs, "reasoning"), PLAIN + "\n" + " \t" * 1024 + "still thinking")
+
     def test_a_bare_call_in_the_reasoning_is_a_call(self):
         for evs in self.each("Let me write it.\n" + PLAIN + "\n</think>\n\nDone."):
             self.assertEqual(calls(evs), [("exec", {"path": "a.py"})])

@@ -35,7 +35,7 @@ DEVICE_FILTERS = ("ROCR_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES", "CUDA_VISIBLE_D
 # Only contrasts that can run on both short and long prompts with common
 # inputs. Use bench_swift_q4lite.py alone for fixed-placement prefill arenas,
 # minimum-prompt dispatches, or branches that require a witnessed copy hit.
-STANDALONE_ARMS = bench.STREAMED_KV_ARMS | bench.PREFILL_LAYOUT_ARMS | bench.DRAFT_PREFILL_ARMS | bench.FIXED_T3_ARMS | bench.HC_EXACT_ARMS | bench.STRUCTURAL_PREFILL_ARMS | {
+STANDALONE_ARMS = bench.R26_DECODE_ARMS | bench.STREAMED_KV_ARMS | bench.PREFILL_LAYOUT_ARMS | bench.DRAFT_PREFILL_ARMS | bench.FIXED_T3_ARMS | bench.HC_EXACT_ARMS | bench.STRUCTURAL_PREFILL_ARMS | {
     "ple-copy", "ple-q8-transfer", "ple-q8-image", "ple-q8-groups", "lt-warm", "nibble-layer", "shelf-qsa-dense",
     "qsa-pair-reload", "ple-compact-plan", "ple-flight-join", "ple-dense-read",
     "mtp-lookup-handoff", "h11p-iq3-wide", "gdn-register-l2",
@@ -59,11 +59,7 @@ def id_digest(ids):
 
 def native_diagnostics(text, prompt_tokens, metrics):
     """Optional generate.cpp stderr. Never infer a GPU or timer from the preset."""
-    devices = re.findall(r"^strata generate: GPU ([-+0-9?].*)$", text, re.M)
-    if devices:
-        require(len(devices) == 1 and re.fullmatch(
-            r"0: (?:AMD )?Radeon RX 7800 XT \(gfx1101(?::[a-z0-9_]+[+-])*\)", devices[0], re.I),
-            "expected a single native HIP GPU 0: Radeon RX 7800 XT (gfx1101)")
+    device = bench.native_gpu_evidence(text)
     chunks = re.findall(r"^strata generate: prefill (.*)$", text, re.M)
     if chunks:
         row = re.fullmatch(r"([0-9]+) tokens in ([0-9]+) chunks, ([0-9]+\.[0-9]) ms "
@@ -77,7 +73,7 @@ def native_diagnostics(text, prompt_tokens, metrics):
                 and (ms - 0.05) * (speed - 0.05) <= tokens * 1000 <= (ms + 0.05) * (speed + 0.05),
                 "inconsistent inner prefill timing")
         metrics.update(inner_prefill_ms=ms, inner_prefill_tok_s=speed, prefill_chunks=count)
-    return devices[0] if devices else None
+    return device
 
 
 def check_times(metrics):

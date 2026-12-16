@@ -159,8 +159,13 @@ static int wide_parity() {
             check(setenv("STRATA_RDNA3_Q6K_HEAD_WIDE", mode, 1) == 0, "select full-logit reader");
             auto& dst = *mode == '0' ? control : candidate;
             ck(hipMemsetAsync(dst.p, 0xff, dst.n * sizeof(float), stream));
-            native_q6_k_mmvq(w.p, ax.p, dst.p, width, n, t, stream);
+            q6_head_reduce::WideRoute route{};
+            {
+                q6_head_reduce::ObserveWideRoute observe(&route);
+                native_q6_k_mmvq(w.p, ax.p, dst.p, width, n, t, stream);
+            }
             ck(hipStreamSynchronize(stream));
+            check(unsigned(route) == unsigned(*mode - '0' + 1), "actual wide/reference dispatch");
             if (*mode == '0') {
                 control.read(ref);
                 for (int i = 0; i < n * t; ++i) check(std::isfinite(ref[i]), "missing baseline logit");

@@ -2,6 +2,7 @@
 import copy
 from pathlib import Path
 import unittest
+from unittest import mock
 
 from serve.frontend import (ChatTemplate, _has_tag, _mark, _mark_deep, anthropic_to_messages, literal_tags,
                             mark_think_literals, openai_to_messages, require_messages, unmark_think_literals)
@@ -353,6 +354,29 @@ class EmptyConversation(unittest.TestCase):
 
 
 class LiteralTagFastPath(unittest.TestCase):
+    def test_replay_builds_tag_geometry_once_per_role(self):
+        import serve.frontend as f
+        tags = literal_tags([f"<|control_{i}|>" for i in range(50)])
+        messages = [{"role": "user", "content": [{"type": "text", "text": "あ" * 5 + "<|control_5|>"}],
+                     "sample": {"text": "code <x>"}}] * 20
+        messages += [{"role": "assistant", "content": "<think>yes</think>"}] * 20
+        with mock.patch.object(f, "_tag_first_chars", wraps=f._tag_first_chars) as chars:
+            marked, _, changed = mark_think_literals(messages, None, tags)
+        self.assertTrue(changed)
+        self.assertEqual(chars.call_count, 2)
+        self.assertEqual(marked[0]["content"][0]["text"], "あ" * 5 + tags["<|control_5|>"])
+        self.assertEqual(marked[-1]["content"], messages[-1]["content"])
+
+    def test_large_no_match_with_angle_brackets_does_not_run_each_replacement(self):
+        class Probe(str):
+            def replace(self, *args):
+                raise AssertionError("literal misses copied/scanned for each replacement")
+
+        text = Probe("日本語 <div> code <x > end." * 8192)
+        tags = literal_tags([f"<|control_{i}|>" for i in range(50)])
+        self.assertFalse(_has_tag(text, tags))
+        self.assertIs(_mark(text, tags), text)
+
     def test_dynamic_first_characters_are_not_assumed_to_be_angle_brackets(self):
         tags = literal_tags(["BEGIN", "END", "<|im_start|>"])
         plain = "日本語の長文 with <broken brackets and code <div>"

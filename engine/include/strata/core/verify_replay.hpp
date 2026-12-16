@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <map>
+#include "strata/kernels/q6_head_reduce.hpp"
 
 namespace strata::core {
 
@@ -69,6 +70,26 @@ private:
     std::atomic<Phase> phase_{staging};
 };
 
+// Count only covered attention rows in the recorded executable. A mixed
+// mode or a partial graph must never produce a replay receipt.
+inline constexpr uint8_t kQsaPageWaveProbeFallback = 5;
+
+struct QsaPageWaveCoverage {
+    int mode = -1;
+    int64_t rows = 0;
+    bool mixed = false;
+    void note(int actual, int n) {
+        if (actual < 0) return;
+        if (mode >= 0 && mode != actual) mixed = true;
+        mode = actual;
+        rows += n;
+    }
+    uint8_t complete(int64_t expected, bool dense) const {
+        return !mixed && mode >= 0 && expected > 0 && rows == expected
+            ? uint8_t(1 + mode + 2 * int(dense)) : uint8_t{0};
+    }
+};
+
 // A graph that writes picks directly leaves its logits lazy on *every* replay.
 // Capture of another shape and eviction do not change the previous result.
 template <typename Exec>
@@ -76,8 +97,11 @@ class VerifyReplayHeads {
 public:
     // HC coverage belongs to this executable, not to the capture thread:
     // eager capture of a different QSA selector may never be replayed.
-    void remember(Exec exec, bool bitplane, bool folded = false, uint8_t input = 0) {
-        if (bitplane || folded) flags_[exec] = {bitplane, folded, folded ? input : uint8_t{0}};
+    using WideRoute = strata::kernels::q6_head_reduce::WideRoute;
+    void remember(Exec exec, bool bitplane, bool folded = false, uint8_t input = 0, WideRoute wide = WideRoute::other,
+                  uint8_t page_wave = 0) {
+        if (bitplane || folded || wide != WideRoute::other || page_wave)
+            flags_[exec] = {bitplane, folded, folded ? input : uint8_t{0}, wide, page_wave};
         else forget(exec);
     }
     void forget(Exec exec) { if (!flags_.empty()) flags_.erase(exec); }
@@ -89,9 +113,11 @@ public:
     bool folded() const { return current_.folded; }
     bool input_once() const { return current_.input & 1u; }
     uint8_t input_routes() const { return current_.input; }
+    WideRoute wide_head() const { return current_.wide; }
+    uint8_t page_wave() const { return current_.page_wave; }
     void materialized() const { current_.lazy = false; }
 private:
-    struct Flags { bool lazy = false, folded = false; uint8_t input = 0; };
+    struct Flags { bool lazy = false, folded = false; uint8_t input = 0; WideRoute wide = WideRoute::other; uint8_t page_wave = 0; };
     std::map<Exec, Flags> flags_;
     mutable Flags current_{};
 };

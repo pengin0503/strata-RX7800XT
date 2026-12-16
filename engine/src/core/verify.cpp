@@ -780,6 +780,15 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
 #endif
     // Only a successfully completed replay counts. Captured but unused
     // variants, errors and the recursive megakernel retry above do not.
+    if (!pre) report_qsa_page_wave(T);
+    if (const auto wide = replay_heads_.wide_head();
+        !pre && wide != strata::kernels::q6_head_reduce::WideRoute::other && T >= 1 && T <= 3) {
+        const int mode = int(wide) - 1;
+        static std::atomic<bool> logged[3][4]{};
+        auto& noted = logged[T - 1][mode];
+        if (!noted.load(std::memory_order_relaxed) && !noted.exchange(true, std::memory_order_relaxed))
+            std::fprintf(stderr, "strata Q6 head wide: mode=%d rows=248320 T=%d\n", mode, T);
+    }
     if (!pre && T <= 3 && replay_heads_.folded()) {
         static std::atomic<bool> logged[3] = {false, false, false};
         auto& noted = logged[T - 1];
@@ -811,6 +820,19 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         }
     }
     return true;
+}
+
+void Verifier::report_qsa_page_wave(int T) const {
+    const auto route = replay_heads_.page_wave();
+    if (route < 1 || route > kQsaPageWaveProbeFallback || T < 1 || T > 3) return;
+    static std::atomic<bool> noted[kQsaPageWaveProbeFallback][3]{};
+    auto& seen = noted[route - 1][T - 1];
+    if (seen.load(std::memory_order_relaxed) || seen.exchange(true, std::memory_order_relaxed)) return;
+    if (route == kQsaPageWaveProbeFallback)
+        std::fprintf(stderr, "strata verify: QSA page Wave32 mode=unobserved rows=%d layers=0\n", T);
+    else
+        std::fprintf(stderr, "strata verify: QSA page Wave32 mode=%d dense=%d rows=%d layers=10\n",
+                     (route - 1) & 1, (route - 1) >> 1, T);
 }
 
 #include "verify_runtime.inl"

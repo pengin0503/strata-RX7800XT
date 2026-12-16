@@ -271,6 +271,38 @@ void replay() {
     check(!verify_ple_wait_needed(false, false), "host already served layer 0");
 
     VerifyReplayHeads<int> heads;
+    using strata::kernels::q6_head_reduce::WideRoute;
+    heads.remember(7, false, false, 0, WideRoute::raw_v1);
+    heads.remember(8, false, false, 0, WideRoute::wide2);
+    check(heads.wide_head() == WideRoute::other, "unused captures cannot be reported");
+    heads.begin(7);
+    check(heads.wide_head() == WideRoute::raw_v1 && !heads.pending(), "full logit control");
+    heads.begin(8);
+    check(heads.wide_head() == WideRoute::wide2 && !heads.pending(), "full logit candidate");
+    heads.forget(8);
+    heads.begin(8);
+    check(heads.wide_head() == WideRoute::other, "eviction discards Q6 route");
+    heads.remember(9, false, false, 0, WideRoute::probe_fallback);
+    heads.begin(9);
+    check(heads.wide_head() == WideRoute::probe_fallback && !heads.pending(),
+          "a replayed fallback cannot be mistaken for an unexercised capture");
+    QsaPageWaveCoverage page;
+    page.note(1, 1);
+    check(page.complete(2, false) == 0, "partial QSA graph");
+    page.note(1, 1);
+    check(page.complete(2, false) == 2 && page.complete(2, true) == 4, "sparse and dense replay flag");
+    page.note(0, 1);
+    check(page.complete(3, true) == 0, "mixed QSA modes");
+    heads.remember(21, false, false, 0, WideRoute::other, 2);
+    heads.remember(22, false, false, 0, WideRoute::other, 3);
+    check(heads.page_wave() == 0, "unlaunched QSA capture");
+    heads.begin(21);
+    check(heads.page_wave() == 2 && !heads.pending(), "replayed sparse B");
+    heads.begin(22);
+    check(heads.page_wave() == 3 && !heads.pending(), "replayed dense A");
+    heads.forget(22);
+    heads.begin(22);
+    check(heads.page_wave() == 0, "eviction discards QSA route");
     heads.remember(4, true);
     heads.remember(5, false);
     for (int pass = 0; pass < 3; ++pass) {

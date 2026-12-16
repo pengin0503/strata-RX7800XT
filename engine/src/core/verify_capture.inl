@@ -56,7 +56,20 @@ bool Verifier::capture(int T, std::string& err) {
     std::string rerr;
     bool bitplane = false, hc_folded = false;
     uint8_t hc_input = 0;
-    const bool ok = record_window(T, cs_, bitplane, rerr, &hc_folded, &hc_input);
+    auto wide = strata::kernels::q6_head_reduce::WideRoute::other;
+    const char* wide_flag = std::getenv("STRATA_RDNA3_Q6K_HEAD_WIDE");
+    const bool observe_wide = wide_flag && wide_flag[0] >= '0' && wide_flag[0] <= '2' && !wide_flag[1] &&
+        env_opt_bool("STRATA_AB_DECODE_PROBE") == 1;
+    uint8_t page_wave = 0;
+    const char* page_flag = std::getenv("STRATA_VERIFY_QSA_PAGE_WAVE");
+    const bool observe_page = page_flag && (page_flag[0] == '0' || page_flag[0] == '1') && !page_flag[1] &&
+        env_opt_bool("STRATA_AB_DECODE_PROBE") == 1;
+    const bool ok = record_window(T, cs_, bitplane, rerr, &hc_folded, &hc_input,
+                                  observe_wide ? &wide : nullptr, observe_page ? &page_wave : nullptr);
+    if (observe_wide && wide == strata::kernels::q6_head_reduce::WideRoute::other)
+        wide = strata::kernels::q6_head_reduce::WideRoute::probe_fallback;
+    if (observe_page && !page_wave)
+        page_wave = kQsaPageWaveProbeFallback;
     cudaGraph_t graph = nullptr;
     const cudaError_t ce = cudaStreamEndCapture(cs_, &graph);
     if (!ok) {
@@ -194,7 +207,7 @@ bool Verifier::capture(int T, std::string& err) {
     const bool made = instantiate_evicting(exec_t, graph, {}, "verify: instantiate: ", err, T, iflags);
     cudaGraphDestroy(graph);
     if (!made) return false;
-    replay_heads_.remember(exec_t, bitplane, hc_folded, hc_input);
+    replay_heads_.remember(exec_t, bitplane, hc_folded, hc_input, wide, page_wave);
     const cudaError_t ue = cudaGraphUpload(exec_t, cs_);
     const cudaError_t us = cudaStreamSynchronize(cs_);
     std::fprintf(stderr, "strata verify: captured the %d-token window (upload %s, sync %s) in %.1f ms\n", T,

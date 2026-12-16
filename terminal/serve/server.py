@@ -770,20 +770,27 @@ def configure_batch_telemetry_env(env: dict, cfg: dict, override: bool | None) -
         env.pop("STRATA_BATCH_TELEMETRY", None)
 
 
-def _prompt_csv(ids):
-    """Bound temporary decimal strings without splitting a protocol write.
+def _prompt_csv(ids, *, prefix="", suffix="", native=False):
+    """One complete write, with only bounded temporary decimal strings.
 
-    The tokenizer normally returns plain ints. Keep int() conversion for all
-    other values, including bool, numerical-library scalars and text IDs.
+    Only a frozen signed int32 view can use the native path. Other inputs
+    retain int() conversion for bool, numerical-library scalars and text.
     """
     it = iter(ids)
-    chunks = []
+    enveloped = bool(prefix or suffix)
+    parts = [prefix] if enveloped else []
     while True:
-        block = [str(t if type(t) is int else int(t)) for t in itertools.islice(it, 4096)]
+        bounded = itertools.islice(it, 4096)
+        block = list(map(str, bounded)) if native else [str(t if type(t) is int else int(t)) for t in bounded]
         if block:
-            chunks.append(",".join(block))
+            if enveloped and len(parts) > 1:
+                parts.append(",")
+            parts.append(",".join(block))
         if len(block) < 4096:
-            return ",".join(chunks)
+            if enveloped:
+                parts.append(suffix)
+                return "".join(parts)
+            return ",".join(parts)
 
 
 class _PromptWire:
@@ -845,30 +852,32 @@ class _PromptWire:
             break
         return lo // 4
 
-    def prepare(self, ids):
+    def prepare(self, ids, *, command=None):
         prior, self.previous = self.previous, b""
+        prefix, suffix = ("", "") if command is None else (command + " ", "\n")
         # Keep nonstandard conversions, shorts and prompts above the
         # negotiated bound on the legacy path. Freeze exact IDs for retry.
         if (type(ids) not in (list, tuple) or not 4096 <= len(ids) <= self.limit or
                 not all(type(t) is int for t in ids)):
-            return _prompt_csv(ids), None, None
+            return _prompt_csv(ids, prefix=prefix, suffix=suffix), None, None
         try:
             snapshot = array("i", ids).tobytes()
         except OverflowError:
-            return _prompt_csv(ids), None, None
+            return _prompt_csv(ids, prefix=prefix, suffix=suffix), None, None
         view = memoryview(snapshot).cast("i")
         base = self.serial if prior and snapshot.startswith(prior) else 0
         self.serial += 1
         if self.branch and prior and not base:
             keep = self._shared_ids(prior, snapshot)
             if keep:
-                csv = _prompt_csv(view[keep:])
-                frame = f"^{self.serial}:{self.serial - 1}:{len(view)}:{keep}:{csv}"
+                frame = _prompt_csv(view[keep:], native=True, suffix=suffix,
+                                    prefix=f"{prefix}^{self.serial}:{self.serial - 1}:{len(view)}:{keep}:")
                 return frame, snapshot, f"ERR idprefix2 miss {self.serial}"
         start = len(prior) // view.itemsize if base else 0
-        csv = _prompt_csv(view[start:])
+        frame = _prompt_csv(view[start:], native=True, suffix=suffix,
+                            prefix=f"{prefix}@{self.serial}:{base}:{len(view)}:")
         miss = f"ERR idsuffix1 miss {self.serial}" if base else None
-        return f"@{self.serial}:{base}:{len(view)}:{csv}", snapshot, miss
+        return frame, snapshot, miss
 
 
 class StrataEngine:
@@ -3042,15 +3051,15 @@ class StrataEngine:
         wire = getattr(self, "_prompt_wire", None)
         snapshot = miss = None
         if wire is not None and wire.proc is proc0 and not embeddings and not prefill_only:
-            payload, snapshot, miss = wire.prepare(ids)
+            payload, snapshot, miss = wire.prepare(ids, command=head)
         else:
             if wire is not None and wire.proc is proc0:
                 wire.previous = b""
-            payload = _prompt_csv(ids)   # a bad id stays the request's own ValueError
+            payload = _prompt_csv(ids, prefix=head + " ", suffix="\n")  # a bad id stays the request's own ValueError
 
-        def write_prompt(csv):
+        def write_prompt(line):
             try:
-                proc0.stdin.write(f"{head} {csv}\n")
+                proc0.stdin.write(line)
                 proc0.stdin.flush()
             except (OSError, ValueError, AttributeError, EngineDied):
                 if getattr(self, "closing", False):
@@ -3111,7 +3120,8 @@ class StrataEngine:
                         return
                     if self.proc is not proc0:
                         raise self._engine_died(proc0)
-                    write_prompt(_prompt_csv(memoryview(snapshot).cast("i")))
+                    write_prompt(_prompt_csv(memoryview(snapshot).cast("i"), native=True,
+                                             prefix=head + " ", suffix="\n"))
                     snapshot = miss = None
                     done = False
                     heard = beat = time.monotonic()

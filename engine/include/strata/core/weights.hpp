@@ -27,9 +27,12 @@
 // logits.  Python wrote the manifest and already parses it correctly.
 #pragma once
 
+#include <array>
 #include <cstddef>
+#include <cstdio>
 #include <cstdint>
 #include <map>
+#include <memory>
 #include <set>
 #include <string>
 #include <vector>
@@ -197,6 +200,22 @@ public:
     const LoadReport& report() const { return report_; }
 
 private:
+    // One set of read-only pack descriptors for a scoped HC pass, never
+    // carried across WeightTable reloads. Promoted BF16 reuses its tile.
+    class Bf16Reader {
+    public:
+        explicit Bf16Reader(const WeightTable& table) : table_(table) {}
+        ~Bf16Reader();
+        Bf16Reader(const Bf16Reader&) = delete;
+        Bf16Reader& operator=(const Bf16Reader&) = delete;
+        bool read(const std::string& name, std::vector<uint16_t>& out, std::string& err);
+
+    private:
+        const WeightTable& table_;
+        std::array<std::FILE*, 4> files_{};
+        std::unique_ptr<uint8_t[]> tile_;
+        size_t tile_capacity_ = 0;
+    };
     friend class NativeDense;
     std::map<std::string, WeightRef> table_;
     LoadReport report_;

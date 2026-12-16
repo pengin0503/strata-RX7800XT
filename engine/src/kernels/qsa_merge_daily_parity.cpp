@@ -381,6 +381,75 @@ int check_merge_owner() {
     return 0;
 }
 
+#if defined(__linux__)
+int check_page_wave() {
+    if (k::qsa_real_shapes().n_head != 16 || k::qsa_real_shapes().n_head_kv != 2) return 77;
+    if (setenv("STRATA_VERIFY_QSA_PAGE_WAVE", "1", 1) || setenv("STRATA_ATTN_MERGE_V2", "1", 1) ||
+        setenv("STRATA_ATTN_PRE75", "0", 1) || setenv("STRATA_ATTN_RDNA3_DPP", "0", 1) ||
+        setenv("STRATA_ATTN_LANECELL", "0", 1) || setenv("STRATA_QSA_PHOTON_HIP", "0", 1) ||
+        setenv("STRATA_UNIVERSAL_KV_MALL_HINT", "0", 1)) return 2;
+    std::mt19937 rng(0x507341u);
+    constexpr int cap = 2051, n_q = 3;
+    Harness h;
+    h.init(rng, n_q, cap);
+    const auto pools = h.pools.view(kFmtInt8, h.table);
+    const size_t dims = size_t(h.s.n_head) * h.s.head_dim * n_q;
+    const size_t scratch = k::qsa_decode_attn_scratch_floats(cap, h.s) * n_q;
+    std::vector<float> ref(dims), got(dims), query(dims);
+    for (float& v : query) v = std::uniform_real_distribution<float>(-0.4f, 0.4f)(rng);
+    ck(cudaMemcpy(h.q, query.data(), dims * 4, cudaMemcpyHostToDevice), "copy q");
+    cudaStream_t cs = nullptr;
+    ck(cudaStreamCreateWithFlags(&cs, cudaStreamNonBlocking), "page-wave stream");
+    int cases = 0, nonzero = 0;
+    for (auto layout : {k::QsaIdLayout::block_prefix4, k::QsaIdLayout::dense_identity4}) {
+        const bool dense = layout == k::QsaIdLayout::dense_identity4;
+        cudaGraph_t graph = nullptr;
+        cudaGraphExec_t exec = nullptr;
+        ck(cudaStreamBeginCapture(cs, cudaStreamCaptureModeThreadLocal), "page-wave capture");
+        if (!k::try_qsa_decode_attn_page_wave(h.q, pools, h.ids, h.steps, cap, h.s, h.scratch, h.attn_new, n_q, cs, layout))
+            return 1;
+        ck(cudaStreamEndCapture(cs, &graph), "page-wave graph");
+        ck(cudaGraphInstantiate(&exec, graph, 0), "page-wave instantiate");
+        for (const int len : {2048, 1, 31, 32, 33, 63, 64, 65, 129, 1025, 2051, 0}) {
+            std::vector<int32_t> sel(cap * n_q, -177), steps(k::kStepCount * n_q);
+            for (int row = 0; row < n_q; ++row) {
+                const int width = std::max(0, len - row);
+                steps[row * k::kStepCount + k::kStepWidth] = width;
+                steps[row * k::kStepCount + k::kStepNKv] = dense ? width : kCells;
+                for (int j = 0, page = 1 + row * 7; j < width; ++page) {
+                    // One truncated block before a wave boundary shifts
+                    // every later block start; keep holes and remaps.
+                    const int cells = dense ? 4 : page == 1 + row * 7 + 5 ? row + 1 : 4;
+                    for (int d = 0; d < cells && j < width; ++d, ++j)
+                        sel[row * cap + j] = dense ? j : (page * 2 + 1) * 4 + d;
+                }
+            }
+            ck(cudaMemcpy(h.ids, sel.data(), sel.size() * 4, cudaMemcpyHostToDevice), "IDs");
+            ck(cudaMemcpy(h.steps, steps.data(), steps.size() * 4, cudaMemcpyHostToDevice), "steps");
+            ck(cudaMemset(h.scratch, 0xff, scratch * 4), "stock poison");
+            k::qsa_decode_attn_batch(h.q, pools, h.ids, h.steps, cap, h.s, h.scratch, h.attn_old, n_q, nullptr);
+            ck(cudaDeviceSynchronize(), "stock complete");
+            if (dense) // Verify the captured kernel can read no ID contents.
+                ck(cudaMemset(h.ids, 0xff, sel.size() * 4), "poison unused identity IDs");
+            ck(cudaMemset(h.scratch, 0xff, scratch * 4), "candidate poison");
+            ck(cudaGraphLaunch(exec, cs), "page-wave replay");
+            ck(cudaStreamSynchronize(cs), "page-wave complete");
+            ck(cudaMemcpy(ref.data(), h.attn_old, dims * 4, cudaMemcpyDeviceToHost), "stock output");
+            ck(cudaMemcpy(got.data(), h.attn_new, dims * 4, cudaMemcpyDeviceToHost), "candidate output");
+            if (std::memcmp(ref.data(), got.data(), dims * 4) ||
+                !std::all_of(ref.begin(), ref.end(), [](float v) { return std::isfinite(v); })) return 1;
+            nonzero += std::any_of(ref.begin(), ref.end(), [](float v) { return v != 0.0f; });
+            ++cases;
+        }
+        ck(cudaGraphExecDestroy(exec), "page-wave destroy exec");
+        ck(cudaGraphDestroy(graph), "page-wave destroy graph");
+    }
+    ck(cudaStreamDestroy(cs), "page-wave destroy stream");
+    std::printf("QSA page Wave32: %d graph replays, %d nonzero cases\n", cases, nonzero);
+    return nonzero > 0 ? 0 : 1;
+}
+#endif
+
 int check_mtp_live_chunks() {
     std::mt19937 rng(0x4d5450);
     constexpr int cap = 32768;
@@ -462,12 +531,18 @@ int main(int argc, char** argv) {
     bool do_bench = false;
 #if defined(STRATA_USE_HIP)
     bool mtp_live = false, merge_owner = false;
+#if defined(__linux__)
+    bool page_wave = false;
+#endif
 #endif
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--bench") == 0) do_bench = true;
 #if defined(STRATA_USE_HIP)
         else if (std::strcmp(argv[i], "--mtp-live") == 0) mtp_live = true;
         else if (std::strcmp(argv[i], "--merge-owner") == 0) merge_owner = true;
+#if defined(__linux__)
+        else if (std::strcmp(argv[i], "--page-wave") == 0) page_wave = true;
+#endif
 #endif
         else if (std::strcmp(argv[i], "--device") == 0 && i + 1 < argc) device = std::atoi(argv[++i]);
         else {
@@ -484,6 +559,9 @@ int main(int argc, char** argv) {
     cudaDeviceProp prop{};
     ck(cudaGetDeviceProperties(&prop, device), "cudaGetDeviceProperties");
 #if defined(STRATA_USE_HIP)
+#if defined(__linux__)
+    if (page_wave) return prop.warpSize == 32 && std::strncmp(prop.gcnArchName, "gfx1101", 7) == 0 ? check_page_wave() : 77;
+#endif
     if (mtp_live || merge_owner) {
         if (std::strncmp(prop.gcnArchName, "gfx1101", 7) != 0 || prop.warpSize != 32) {
             std::puts("SKIP: requires gfx1101 Wave32");

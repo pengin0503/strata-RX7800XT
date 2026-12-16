@@ -36,6 +36,35 @@ int main(int argc, char** argv) {
     PleReader rd;
     REQUIRE(argc == 2);
     const std::string mode = argv[1];
+    if (mode == "worker") {
+        // A sparse resident table straddles the buffered read-ahead window
+        // and starts mid-page. Exercise both ends of the copied span.
+        constexpr unsigned rb = 136, start = 192, n = (34u << 20) / rb;
+        const uint32_t ids[]{0, ((32u << 20) - start) / rb, ((32u << 20) - start) / rb + 1, n - 1};
+        FILE* f = std::fopen(path, "wb");
+        REQUIRE(f);
+        for (const auto id : ids) {
+            std::array<uint8_t, rb> row{};
+            for (unsigned i = 0; i < rb; ++i) row[i] = uint8_t(17 + id + i);
+            REQUIRE(std::fseek(f, start + id * rb, SEEK_SET) == 0);
+            REQUIRE(std::fwrite(row.data(), 1, row.size(), f) == row.size());
+        }
+        REQUIRE(std::fclose(f) == 0);
+        REQUIRE(setenv("STRATA_PLE_RAM_NOPIN", "1", 1) == 0);
+        REQUIRE(setenv("STRATA_PLE_RAM_NOPIN_HEADROOM_MIB", "0", 1) == 0);
+        REQUIRE(rd.open(path, start, n, 1, 0, err, true, rb));
+        REQUIRE(rd.has_ram_table());
+        std::array<uint8_t, 4 * rb> out{};
+        REQUIRE(rd.collect(rd.issue(ids, 4, out.data()), err));
+        for (unsigned i = 0; i < out.size(); ++i)
+            REQUIRE(out[i] == uint8_t(17 + ids[i / rb] + i % rb));
+        REQUIRE(rd.snapshot().reads == 0);
+        rd.close();
+        unsetenv("STRATA_PLE_RAM_NOPIN");
+        f = std::fopen(path, "wb");
+        REQUIRE(f && std::fwrite(src.data(), 1, src.size(), f) == src.size());
+        REQUIRE(std::fclose(f) == 0);
+    }
     if (mode == "short") {
         REQUIRE(!rd.open(path, 0, 5, 1, 0, err, false, page));
         REQUIRE(err.find("past the end") != std::string::npos);

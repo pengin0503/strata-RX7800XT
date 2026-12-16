@@ -80,14 +80,18 @@ public:
     uint64_t weight_bytes() const { return bytes_; }
     /// What the device lost to `load`: each matrix rounded up to the granule `cudaMalloc` backs it with.
     uint64_t allocated_bytes() const { return allocated_; }
-    size_t tensor_count() const { return weights_.size() - packed_keys_.size(); }
+    size_t tensor_count() const { return tensor_count_; }
 
 private:
+    void release_native();  // rollback only this load, not an earlier exact-HC admission
     bool load_exact_hc_q8(const std::vector<std::string>& shards, WeightTable& table, std::string& reason,
                           bool compact, bool down);
     std::vector<void*> weights_;
     std::vector<const void*> packed_keys_;   // GGUF-layout pointers registered with STRATA_Q8_PACKED=1
     void* scratch_ = nullptr;
+    void* hc_materialize_ = nullptr;
+    int hc_materialize_device_ = -1;
+    size_t tensor_count_ = 0;
     void* exact_hc_up_slab_ = nullptr;
     void* exact_hc_down_slab_ = nullptr;
     uint64_t bytes_ = 0;

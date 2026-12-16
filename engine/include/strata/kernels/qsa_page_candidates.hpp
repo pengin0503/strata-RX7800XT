@@ -13,6 +13,14 @@ STRATA_QSA_PAGE_INLINE int qsa_dense_page_count(int width, int n_kv) {
     return width > 0 && width == n_kv ? (width - 1) / 4 + 1 : 0;
 }
 
+// A selected page contributes the contiguous prefix [0,k). Its first
+// local lane owns the page-table load; clamp at a Wave32 boundary after
+// a partial selected page moved subsequent starts off the four-lane grid.
+STRATA_QSA_PAGE_INLINE int qsa_page_lane_owner(int lane, int cell) {
+    const int offset = cell & 3;
+    return lane < offset ? 0 : lane - offset;
+}
+
 // Segment starts at output rank 4*i (not an arbitrary subrange); len is
 // 1..4. With page_size == idx_block == 4, the chronological block selector
 // emits whole pages, at most one truncated complete block at the weighted

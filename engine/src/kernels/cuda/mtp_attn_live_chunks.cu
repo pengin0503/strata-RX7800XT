@@ -10,6 +10,7 @@
 #include "strata/kernels/kv_q4.hpp"
 #include "strata/kernels/mtp_attn_live_chunks.hpp"
 #include "strata/kernels/octave_kv_gfx1101.hpp"
+#include "strata/kernels/qsa_page_candidates.hpp"
 #include <cuda_fp16.h>
 #include <cfloat>
 #include <type_traits>

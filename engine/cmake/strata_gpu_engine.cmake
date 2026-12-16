@@ -752,6 +752,9 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
       add_test(NAME hip_gdn_conv_norm_once_parity COMMAND hip_gdn_stage_bench 2048 2049 2063 2064 2065 8191 8192)
       set_tests_properties(hip_gdn_conv_norm_once_parity PROPERTIES ENVIRONMENT "GDN_BENCH_CONV_NORM_CHECK=1"
                            SKIP_RETURN_CODE 77 TIMEOUT 120)
+      add_test(NAME hip_gdn_factors_once_parity COMMAND hip_gdn_stage_bench 2048 2049 2063 8191 8192)
+      set_tests_properties(hip_gdn_factors_once_parity PROPERTIES ENVIRONMENT "GDN_BENCH_FACTORS_CHECK=1"
+                           SKIP_RETURN_CODE 77 TIMEOUT 120)
       add_test(NAME hip_gdn_conv_bundle_parity COMMAND hip_gdn_stage_bench 2048 2049 2063 2064 2065 8191 8192 32767)
       set_tests_properties(hip_gdn_conv_bundle_parity PROPERTIES ENVIRONMENT "GDN_BENCH_CONV_BUNDLE_CHECK=1"
                            SKIP_RETURN_CODE 77 TIMEOUT 180)
@@ -1406,6 +1409,10 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     target_link_libraries(qsa_mtp_live_chunks_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
     add_test(NAME hip_qsa_merge_owner_parity COMMAND qsa_mtp_live_chunks_parity --merge-owner)
     set_tests_properties(hip_qsa_merge_owner_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180)
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+      add_test(NAME hip_qsa_page_wave_parity COMMAND qsa_mtp_live_chunks_parity --page-wave)
+      set_tests_properties(hip_qsa_page_wave_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180)
+    endif()
     foreach(_tq4 0 1)
       add_test(NAME qsa_mtp_live_chunks_parity_${_tq4} COMMAND qsa_mtp_live_chunks_parity --mtp-live)
       set_tests_properties(qsa_mtp_live_chunks_parity_${_tq4} PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180

@@ -40,6 +40,24 @@ static void check_candidates(const std::vector<int32_t>& ids, uint64_t& reads, u
             return ids[at + i];
         }, [&](int page) { pages.push_back(page); });
     }
+    // Same strict producer, independent stock attention row mapping.
+    // The mapping is deliberately non-identity and has resident misses.
+    for (int at = 0; at < int(ids.size()); at += 32) {
+        const auto map = [](int b) { return b % 7 ? (b * 127) % 131072 : -1; };
+        const int live = std::min(int(ids.size()) - at, 32);
+        int visits = 0;
+        int32_t page[32]{};
+        for (int t = 0; t < live; ++t) {
+            const int c = ids[at + t];
+            if (qsa_page_lane_owner(t, c) == t) { page[t] = map(c >> 2); ++visits; }
+        }
+        CHECK(visits == int(std::count_if(ids.begin() + at, ids.begin() + at + live,
+                                        [](int c) { return (c & 3) == 0; })) + int(bool(ids[at] & 3)));
+        for (int t = 0; t < live; ++t) {
+            const int c = ids[at + t], other = page[qsa_page_lane_owner(t, c)];
+            CHECK(other == map(c >> 2));
+        }
+    }
     CHECK(pages == expected);
     CHECK(nread == (ids.size() / 4) * 2 + std::min(ids.size() % 4, size_t(2)));
     reads += nread;

@@ -898,7 +898,9 @@ bool rdna_q6k_mmvq(const void* w, const void* xq, float* y, int n_in, int n_out,
     const bool use_v2 = (env_bits & kEnvQ6kV2) != 0u;
     const bool use_nt = rdna3_use_nt_weights((size_t) n_out * (size_t) (n_in / QK) * BB_Q6K, env_bits);
     if (use_nt && !use_head_w32 && !use_v2 && n_out >= 65536 && (query_arch_flags() & 8u)) {
-        const int rows = q6_head_reduce::wide_rows(std::getenv("STRATA_RDNA3_Q6K_HEAD_WIDE"), n_in, n_out, ncols);
+        namespace qr = q6_head_reduce;
+        const char* mode = std::getenv("STRATA_RDNA3_Q6K_HEAD_WIDE");
+        const int rows = qr::wide_rows(mode, n_in, n_out, ncols);
         if (rows) {
             strata::dispatch::kernel(strata::dispatch::kHead, 55 + rows, 14, n_in, n_out, ncols);
             const unsigned groups = (unsigned(n_out / rows) + 7u) / 8u;
@@ -909,8 +911,13 @@ bool rdna_q6k_mmvq(const void* w, const void* xq, float* y, int n_in, int n_out,
             };
             if (rows == 1) launch.template operator()<1>();
             else launch.template operator()<2>();
+            qr::note_wide_route(rows == 1 ? qr::WideRoute::wide1 : qr::WideRoute::wide2);
             return true;
         }
+        // The reference must pass the same gfx/shape checks. A different
+        // route reached on B is never reported as proof of A.
+        if (mode && mode[0] == '0' && !mode[1] && qr::wide_rows("1", n_in, n_out, ncols))
+            qr::note_wide_route(qr::WideRoute::raw_v1);
     }
     if (use_head_w32 && use_nt && (env_bits & kEnvHeadDpp) != 0 &&
         rdna_q6_head_dpp_mmvq(w, xq, y, n_in, n_out, ncols, stream)) {

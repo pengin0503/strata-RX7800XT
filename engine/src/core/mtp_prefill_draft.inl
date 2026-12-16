@@ -112,7 +112,7 @@ bool MtpDrafter::capture_prefill_dev(int T, std::string& err) {
 void MtpDrafter::publish_draft(int j, MtpRowFlow flow) {
     using namespace strata::kernels;
     const float* confidence = draft_ids_only() ? nullptr : probs_;
-    if (flow.direct)
+    if (flow.keep_tail())
         mtp_publish_single(out_ids_, tok_, m_out_, j, cs_, confidence, m_prob_);
     else
         mtp_select(R_, g_->hc * g_->n_embd, out_ids_, row_ + 1, Rin_, tok_, m_out_, j, cs_, confidence, m_prob_);
@@ -158,7 +158,8 @@ bool MtpDrafter::capture_round(int T, bool coupled, std::string& err) {
     // Catch up all T cells, then run the tail for accepted row a only.
     // Direct and one-row rounds reuse an existing record; dynamic legacy
     // selection needs the selected cell's independent step/position.
-    const MtpRowFlow flow{direct_rows_ && !coupled, T};
+    const bool retain = retain_serial_tail_ && !coupled;
+    const MtpRowFlow flow{direct_rows_ && !coupled, T, retain ? 0 : -1, retain};
     const int ra = 2 * max_t_ - 1;
     const int64_t N = g_->n_embd, NH = g_->n_head;
     // The legacy path additionally needs the dynamic row, residual copy
@@ -167,8 +168,9 @@ bool MtpDrafter::capture_round(int T, bool coupled, std::string& err) {
                               {row_, m_row_, 2}, {Rin_, window_R_, T * HCN}, {step_ + ra * 4, m_step_ + ra * 4, 4},
                               {pos_ + ra * NH, m_pos_ + ra * NH, NH}};
     const float* residual = flow.stage(in, cs_);
-    MtpFrontTrial qkv = MtpFrontTrial::None;
-    bool query_ready = false;
+    MtpFrontTrial qkv = MtpFrontTrial::None, shared_q81 = MtpFrontTrial::None;
+    const bool observe_shared = !coupled && !force_on_ && shared_q81_requested_ != MtpFrontTrial::None;
+    bool query_ready = false, published = false;
     ok = record_front(T, 0, residual, cs_, err, false, !coupled && !force_on_ ? &qkv : nullptr, &query_ready);
     if (ok) {
         if (T > 1 && !flow.direct) {
@@ -178,15 +180,20 @@ bool MtpDrafter::capture_round(int T, bool coupled, std::string& err) {
         }
         coupled_rec_ = coupled;
         coupled_j_ = 0;
-        ok = record_rest(flow.step_row(max_t_), flow, cs_, err, query_ready);
+        ok = record_rest(flow.step_row(max_t_), flow, cs_, err, query_ready,
+                         observe_shared ? &shared_q81 : nullptr, retain ? &published : nullptr);
         coupled_rec_ = false;
     }
-    if (ok) publish_draft(0, flow);
+    if (ok && !published) publish_draft(0, flow);
     if (ok) g_mp.stamp(16, cs_);
     g_mp.base = -1;
     if (ok && force_on_ && !coupled) force_token(tok_, m_force_, 0, cs_);   // chain_launch: step 1's input
     if (!(eager ? ok : finish_capture(cs_, ok, exec, coupled ? "round (coupled)" : "round", err))) return false;
-    if (!coupled) qkv_trial_[0][T] = qkv;
+    if (!coupled) {
+        qkv_trial_[0][T] = qkv;
+        shared_q81_trial_[0][T] = shared_q81;
+        fused_serial_tail_[0][T] = published;
+    }
     return true;
 }
 
@@ -199,7 +206,8 @@ bool MtpDrafter::capture_step(int j, bool coupled, std::string& err) {
     cudaGraphExec_t& exec = coupled ? step_exec_c_[j] : step_exec_[j];
     if (!eager && exec) return true;
     using namespace strata::kernels;
-    const MtpRowFlow flow{direct_rows_ && !coupled, 1};
+    const bool retain = retain_serial_tail_ && !coupled;
+    const MtpRowFlow flow{direct_rows_ && !coupled, 1, retain ? j : -1, retain};
     const int row = max_t_ + j - 1;
     g_mp.init();
     if (!eager && cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) { err = "mtp: begin capture"; return false; }
@@ -209,18 +217,24 @@ bool MtpDrafter::capture_step(int j, bool coupled, std::string& err) {
     coupled_rec_ = coupled;
     coupled_j_ = j;
     g_mp.base = j < kMpGraphs ? j : -1;
-    MtpFrontTrial qkv = MtpFrontTrial::None;
-    bool query_ready = false;
+    MtpFrontTrial qkv = MtpFrontTrial::None, shared_q81 = MtpFrontTrial::None;
+    const bool observe_shared = !coupled && !force_on_ && shared_q81_requested_ != MtpFrontTrial::None;
+    bool query_ready = false, published = false;
     bool ok = record_front(1, row, flow.next(R_, Rin_), cs_, err, false,
                            !coupled && !force_on_ ? &qkv : nullptr, &query_ready) &&
-              record_rest(row, flow, cs_, err, query_ready);
+              record_rest(row, flow, cs_, err, query_ready,
+                          observe_shared ? &shared_q81 : nullptr, retain ? &published : nullptr);
     coupled_rec_ = false;
-    if (ok) publish_draft(j, flow);
+    if (ok && !published) publish_draft(j, flow);
     if (ok) g_mp.stamp(16, cs_);
     g_mp.base = -1;
     if (ok && force_on_ && !coupled) force_token(tok_, m_force_, j, cs_);   // chain_launch: step j+1's input
     if (!(eager ? ok : finish_capture(cs_, ok, exec, coupled ? "step (coupled)" : "step", err))) return false;
-    if (!coupled) qkv_trial_[1][j] = qkv;
+    if (!coupled) {
+        qkv_trial_[1][j] = qkv;
+        shared_q81_trial_[1][j] = shared_q81;
+        fused_serial_tail_[1][j] = published;
+    }
     return true;
 }
 
@@ -490,6 +504,14 @@ void MtpDrafter::report_unused_probability() const {
                      unused_probability_mode_, (long long) n_dvocab_, (long long) unused_probability_steps_);
 }
 
+void MtpDrafter::report_shared_q81() const {
+    if (shared_q81_requested_ == MtpFrontTrial::None) return;
+    const unsigned mode = unsigned(shared_q81_requested_);
+    std::fprintf(stderr, "strata mtp: shared routed Q8_1 mode=%u rows=1 completed=%llu ineligible=%llu\n",
+                 mode - 1, (unsigned long long) shared_q81_completed_[mode],
+                 (unsigned long long) (shared_q81_completed_[0] + shared_q81_completed_[3 - mode]));
+}
+
 void MtpDrafter::observe_fixed_t3(int accepted) {
     if (!relay_pending_) return;
     tail_relay_.verdict(accepted);
@@ -610,6 +632,7 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
     const uint32_t poll_mask = zero_sync ? 4095u : 1023u;
     int n = 0;
     MtpFrontTrial qkv_launched[8]{};
+    int neural_steps = 0;
     auto launch_round = [&]() -> bool {
         if (eager_mode) {
             ScopedMtpEager se;
@@ -701,6 +724,7 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
             fixed_steps_ += neural;
             relay_hits_ += max_steps - neural;
         }
+        neural_steps = neural;
         n = max_steps;
     } else if (max_steps > 0) {
         g_dt.init();
@@ -765,6 +789,7 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
             g_dt.tail_ms += std::chrono::duration<double, std::milli>(Clock::now() - t_pre_sync).count();
             if (g_dt.rounds % 300 == 0) g_dt.report();
         }
+        neural_steps = n;
         if (g_mp.on) {
             g_mp.collect(n);
             if (g_mp.n[0] % 300 == 0) g_mp.report();
@@ -804,6 +829,25 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
             if (drafts[j] < 0 || drafts[j] >= n_vocab_) { err = "mtp: missing controlled draft output"; return false; }
         }
         unused_probability_steps_ += n;
+    }
+    // A valid published ID follows every read of xq on its stream, even
+    // on the existing zero-sync tail. Merely recording/uploading a graph
+    // never increments this counter. Bypassed/relayed drafts aren't neural.
+    if (shared_q81_requested_ != MtpFrontTrial::None) {
+        for (int j = 0; j < neural_steps; ++j) {
+            const auto route = !cp && !joined_pair && drafts[j] >= 0 && drafts[j] < n_vocab_
+                ? shared_q81_trial_[j == 0 ? 0 : 1][j == 0 ? T : j] : MtpFrontTrial::None;
+            ++shared_q81_completed_[unsigned(route)];
+        }
+    }
+    if (retain_serial_tail_ && !cp && !joined_pair && !fused_serial_tail_reported_) {
+        for (int j = 0; j < neural_steps; ++j) {
+            if (fused_serial_tail_[j == 0 ? 0 : 1][j == 0 ? T : j] && drafts[j] >= 0 && drafts[j] < n_vocab_) {
+                std::fprintf(stderr, "strata mtp: retained serial residual with fused publication\n");
+                fused_serial_tail_reported_ = true;
+                break;
+            }
+        }
     }
     for (int j = 0; j < n; ++j) {
         const auto trial = qkv_launched[j];

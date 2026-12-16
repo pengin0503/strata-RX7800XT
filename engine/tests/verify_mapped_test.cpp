@@ -225,11 +225,31 @@ int main() {
     for (bool native : {false, true}) for (bool hc_ready : {false, true})
         for (bool early_branch : {false, true}) {
             using strata::core::mtp_reuse_routed_q81;
+            using strata::core::mtp_shared_q81_mode;
+            using strata::core::MtpFrontTrial;
+            const bool ok = native && !hc_ready && !early_branch;
+            CHECK(mtp_shared_q81_mode("0", native, hc_ready, early_branch, false, true) ==
+                  (ok ? MtpFrontTrial::Reference : MtpFrontTrial::None));
+            CHECK(mtp_shared_q81_mode("1", native, hc_ready, early_branch, false, true) ==
+                  (ok ? MtpFrontTrial::Candidate : MtpFrontTrial::None));
+            CHECK(mtp_shared_q81_mode("1", native, hc_ready, early_branch, true, true) == MtpFrontTrial::None);
+            CHECK(mtp_shared_q81_mode("1", native, hc_ready, early_branch, false, false) == MtpFrontTrial::None);
             CHECK(mtp_reuse_routed_q81("1", native, hc_ready, early_branch) == (native && !hc_ready && !early_branch));
             CHECK(!mtp_reuse_routed_q81(nullptr, native, hc_ready, early_branch));
             CHECK(!mtp_reuse_routed_q81("0", native, hc_ready, early_branch));
             CHECK(!mtp_reuse_routed_q81("11", native, hc_ready, early_branch));
         }
+    // The ordinary legacy round still uploads/selects its dynamic row;
+    // only later steps may read the final tail from R_[0]. Direct flow
+    // already had that behavior independent of the new flag.
+    for (bool direct : {false, true}) for (bool retained : {false, true}) {
+        strata::core::MtpRowFlow flow{direct, 3, -1, retained};
+        float r[2]{3.f, 4.f}, rin[2]{5.f, 6.f};
+        CHECK(flow.keep_tail() == (direct || retained));
+        CHECK(flow.next(r, rin) == (direct || retained ? r : rin));
+        CHECK(flow.front_row() == (direct ? 2 : 0));
+        CHECK(flow.needs_tail_record() == !direct);
+    }
     test_mtp_prefill_slice();
     test_mtp_front_trials();
     test_mtp_pair();

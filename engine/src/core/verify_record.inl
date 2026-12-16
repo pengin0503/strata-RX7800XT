@@ -148,7 +148,14 @@ inline int vr_env_qil() noexcept {
 #endif
 }  // namespace
 
-bool Verifier::record_window(int T, cudaStream_t cs, bool& bitplane, std::string& err, bool* hc_folded, uint8_t* hc_input) {
+bool Verifier::record_window(int T, cudaStream_t cs, bool& bitplane, std::string& err, bool* hc_folded, uint8_t* hc_input,
+                             strata::kernels::q6_head_reduce::WideRoute* q6_wide, uint8_t* page_wave) {
+    QsaPageWaveCoverage page_coverage;
+    if (page_wave) *page_wave = 0;
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+    const char* page_opt = std::getenv("STRATA_VERIFY_QSA_PAGE_WAVE");
+    const bool page_asked = page_opt && (page_opt[0] == '0' || page_opt[0] == '1') && !page_opt[1];
+#endif
     bitplane = false;
     using namespace strata::kernels;
     const ModelGeometry& g = *g_;

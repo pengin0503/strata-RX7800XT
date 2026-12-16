@@ -549,7 +549,16 @@
                         strata::kernels::native_mmvq_il(head_->type(), head_->weights(), xq_, xil_, hl, (int) N,
                                                         (int) n_vocab_, (int) HT, cs);
                     } else {
-                        native_mmvq(head_->type(), head_->weights(), xq_, hl, (int) N, (int) n_vocab_, HT, cs);
+                        // Only witness the complete native Swift target head. Neither a draft
+                        // subset nor quantized/partial logits from another dispatch can count.
+                        if (q6_wide && h0 == 0 && HT == T && head_->type() == 14 &&
+                            !head_->is_split() && !head_->on_host() && !batch_rec_ &&
+                            lb_ == 0 && !next_ && N == q6_head_reduce::width && n_vocab_ == q6_head_reduce::vocab && T <= 3) {
+                            q6_head_reduce::ObserveWideRoute observer(q6_wide);
+                            native_mmvq(head_->type(), head_->weights(), xq_, hl, (int) N, (int) n_vocab_, HT, cs);
+                        } else {
+                            native_mmvq(head_->type(), head_->weights(), xq_, hl, (int) N, (int) n_vocab_, HT, cs);
+                        }
                     }
                     // If an earlier chunk used bitplane argmax directly into m_out_ and this chunk fell back to logits,
                     // finalize argmax/nan-guard for this chunk so m_out_ + h0 is never left unpopulated.
@@ -573,6 +582,8 @@
     stamp(g.n_layers, 1, 0);
     if (tap_on_ && !batch_rec_ && tap_file_ != nullptr && !tap_split_ && tap_dev_ != nullptr && m_tap_ != nullptr)
         copy_from_mapped(m_tap_, tap_dev_, (int64_t) T * (int64_t) tap_layers_.size() * N, cs);
+    if (page_wave && lb_ == 0 && le_ == g.n_layers && nQall == 10 && g.n_layers == 40 && ss.alesha_loop == nullptr)
+        *page_wave = page_coverage.complete(nQall * T, sel_dense_);
     if (hc_folded) *hc_folded = request_fold && fold_receipt.complete(G);
     if (hc_input) {
         *hc_input = 0;

@@ -151,6 +151,7 @@ public:
     // been resolved and before any graph that produces a draft exists.
     int stage_unused_probability_mode(int requested);
     void report_unused_probability() const;
+    void report_shared_q81() const;
 
     /// One round: catch-up over T cells from `p` (rows = the window's final residuals, `tokens` = the window's
     /// argmaxes: row t pairs R_{p+t} with the token at p+t+1), then the draft chain from row `a` (the last
@@ -293,7 +294,8 @@ private:
     bool record_front(int T, int row0, const float* residual, cudaStream_t cs, std::string& err,
                       bool omit_injection = false, MtpFrontTrial* qkv_trial = nullptr, bool* query_ready = nullptr);
     /// Tail reads the selected R_, inj_ and Q8_1 row and always produces R_[0].
-    bool record_rest(int step_row, MtpRowFlow flow, cudaStream_t cs, std::string& err, bool query_ready = false);
+    bool record_rest(int step_row, MtpRowFlow flow, cudaStream_t cs, std::string& err, bool query_ready = false,
+                     MtpFrontTrial* shared_q81 = nullptr, bool* published = nullptr);
     void publish_draft(int j, MtpRowFlow flow);
     // STRATA_BATCH_MTP_FUSED=1: lazy staging, multi-slot front/rest recording, and LRU graph cache
     bool ensure_batch_mtp_buffers(std::string& err);
@@ -364,6 +366,9 @@ private:
     std::vector<float> lg_host_;
     // --pipeline-windows 2 (chain_launch)
     bool stage_source_R(int T, std::string& err);   ///< set_source_R's rows into the bound buffer
+    bool retain_serial_tail_ = false;  ///< latched before any round/step capture
+    bool fused_serial_tail_[2][9]{};
+    bool fused_serial_tail_reported_ = false;
     bool direct_rows_ = false;   ///< latched before graph capture; serial, uncoupled MTP only
     bool force_on_ = false, chain_live_ = false;
     const float* src_R_ = nullptr;
@@ -380,6 +385,9 @@ private:
     cudaGraphExec_t prefill_dev_exec_[9] = {};
     MtpFrontTrial prefill_trial_[2][9] = {};  ///< (mapped or device inputs, captured width)
     MtpFrontTrial qkv_trial_[2][9] = {};      ///< (ordinary round or later step, graph key)
+    MtpFrontTrial shared_q81_trial_[2][9] = {};  ///< route of each recorded uncoupled serial round/step
+    MtpFrontTrial shared_q81_requested_{};
+    uint64_t shared_q81_completed_[3]{};        ///< ineligible, reference, candidate (after valid IDs)
     bool qkv_reported_[2] = {};               ///< only count graphs whose output was really published
     PinnedRing pf_ring_;          ///< #1996: the records above go up from a pinned slot, not from the pageable vector they are built in
     int32_t* pf_dev_ = nullptr;   ///< E-4: a prompt's rows' token / step / position records, uploaded at once
@@ -462,6 +470,7 @@ private:
     uint16_t* x_bf16_ = nullptr;
     float* head_logits_ = nullptr;
     uint64_t head_logits_bytes_ = 0;
+    bool compact_bind_reported_ = false;
     float* dummy_inj_ = nullptr;
     int64_t cap_ = 0, attn_scratch_floats_ = 0;
 

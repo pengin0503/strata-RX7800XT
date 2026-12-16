@@ -38,6 +38,23 @@ constexpr int wide_rows(const char* flag, int n_in, int n_out, int t) {
     return n_out % count == 0 ? count : 0;
 }
 
+// The verifier can observe its own native projection without routing
+// around native_mmvq's packed, tensor-core or interleaved precedence.
+enum class WideRoute : uint8_t { other, raw_v1, wide1, wide2, probe_fallback };
+inline thread_local WideRoute* current_wide_observer = nullptr;
+class ObserveWideRoute {
+public:
+    explicit ObserveWideRoute(WideRoute* out) : prev_(current_wide_observer) { current_wide_observer = out; }
+    ~ObserveWideRoute() { current_wide_observer = prev_; }
+    ObserveWideRoute(const ObserveWideRoute&) = delete;
+    ObserveWideRoute& operator=(const ObserveWideRoute&) = delete;
+private:
+    WideRoute* prev_;
+};
+inline void note_wide_route(WideRoute route) {
+    if (current_wide_observer) *current_wide_observer = route;
+}
+
 // Start with {-infinity, vocab}. Within one wave logits arrive in token
 // order; across waves they do not. Preserve both the first maximal token and
 // the nonfinite bit even if it belongs to a losing or all-invalid group.

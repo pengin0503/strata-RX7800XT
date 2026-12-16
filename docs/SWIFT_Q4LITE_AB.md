@@ -8,6 +8,11 @@ made to historical benchmarks, model files, the server or launch defaults.
 
 ## Run
 
+For the pinned in-place Swift T1/T3 **Q6_K, MTP and QSA replay arms**, use the
+[new route-checked recipes](research/SWIFT_DECODE_WIRING_AND_REUSE_2026_12_16.md),
+not the older packed-expert/Q4_0 command below.
+
+
 Use the **Swift-Qwen4-35B-A3B-Uncensored-Heretic-GSQ-RCO-IQ3_XXS** split trunk GGUF,
 not a mix-s model, not an unsplit 41-layer source and not a raw PLE shard as the target.
 Pass the matching standalone `terminal/tools/iq_pack.py --experts-bin --compat-bf16` output, including

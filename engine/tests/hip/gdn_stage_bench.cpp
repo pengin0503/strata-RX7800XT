@@ -65,6 +65,7 @@ int main(int argc, char** argv) {
     cudaDeviceProp props{};
     ck(cudaGetDevice(&dev), "device"); ck(cudaGetDeviceProperties(&props, dev), "props");
 #if defined(__linux__)
+    const bool check_factors = std::getenv("GDN_BENCH_FACTORS_CHECK") != nullptr;
     const bool check_bundle = std::getenv("GDN_BENCH_CONV_BUNDLE_CHECK") != nullptr;
     const bool check_causal_p = std::getenv("GDN_BENCH_CAUSAL_P_CHECK") != nullptr;
     const bool check_direct_out = std::getenv("GDN_BENCH_DIRECT_OUT_CHECK") != nullptr;
@@ -73,7 +74,7 @@ int main(int argc, char** argv) {
     const bool check_rms = std::getenv("GDN_BENCH_RMS_CHECK") != nullptr;
     const bool check_decay = std::getenv("GDN_BENCH_DECAY_CHECK") != nullptr;
     if (check_bundle && *std::min_element(lens.begin(), lens.end()) < 2048) return 2;
-    if ((std::getenv("GDN_BENCH_REG_CHECK") || std::getenv("GDN_BENCH_GRAM_CHECK") || check_decay || check_rms || check_conv || check_vhalf || check_direct_out || check_causal_p || check_bundle) &&
+    if ((std::getenv("GDN_BENCH_REG_CHECK") || std::getenv("GDN_BENCH_GRAM_CHECK") || check_decay || check_rms || check_conv || check_vhalf || check_direct_out || check_causal_p || check_bundle || check_factors) &&
         (!strata::kernels::gfx_arch_is(props.gcnArchName, "gfx1101") || props.warpSize != 32)) return 77;
 #endif
     std::printf("device=%s CUs=%d\n", props.gcnArchName, props.multiProcessorCount);
@@ -124,8 +125,8 @@ int main(int argc, char** argv) {
         ck(cudaMemcpy(dstate, state0.data(), state0.size() * 4, cudaMemcpyHostToDevice), "reset");
     };
 #if defined(__linux__)
-    if (std::getenv("GDN_BENCH_GRAM_CHECK") || check_decay || check_rms || check_conv || check_vhalf || check_direct_out || check_causal_p || check_bundle) {
-        const char* trial = check_bundle ? "conv bundle" : check_causal_p ? "causal P" : check_direct_out ? "direct out" : check_vhalf ? "V half" : check_conv ? "conv norm" : check_rms ? "RMS" : check_decay ? "decay" : "Gram";
+    if (std::getenv("GDN_BENCH_GRAM_CHECK") || check_decay || check_rms || check_conv || check_vhalf || check_direct_out || check_causal_p || check_bundle || check_factors) {
+        const char* trial = check_factors ? "factors" : check_bundle ? "conv bundle" : check_causal_p ? "causal P" : check_direct_out ? "direct out" : check_vhalf ? "V half" : check_conv ? "conv norm" : check_rms ? "RMS" : check_decay ? "decay" : "Gram";
         using namespace strata::prefill;
         if (setenv("STRATA_GDN_CHUNKED", "1", 1) || setenv("STRATA_GDN_FUSE_GFX11", "1", 1) ||
             setenv("STRATA_GDN_FUSE", "1", 1) || setenv("STRATA_GDN_CHUNKED_MIN", "2048", 1) ||
@@ -139,8 +140,8 @@ int main(int argc, char** argv) {
             const GdnGateWork job{dab, ddt, dssm, dgate, dbeta};
             if (!check_bundle) gdn_gates(dab, ddt, dssm, dgate, dbeta, T, nullptr);
             auto run = [&](bool once) {
-                const bool use_gram = check_causal_p || (!check_bundle && !check_direct_out && !check_vhalf && !check_conv && !check_rms && !check_decay && once);
-                const bool use_decay = check_rms || (check_decay && once);
+                const bool use_gram = check_factors || check_causal_p || (!check_bundle && !check_direct_out && !check_vhalf && !check_conv && !check_rms && !check_decay && once);
+                const bool use_decay = check_factors || check_rms || (check_decay && once);
                 if (check_bundle) {
                     ck(cudaMemset(dgate + T * HV, 0x59, 64 * HV * 4), "guard gates");
                     ck(cudaMemset(dbeta + T * HV, 0x59, 64 * HV * 4), "guard beta");
@@ -149,7 +150,8 @@ int main(int argc, char** argv) {
                     ck(cudaMemset(dgate, once ? 0xaa : 0x55, size_t(T) * HV * 4), "poison gates");
                     ck(cudaMemset(dbeta, once ? 0xaa : 0x55, size_t(T) * HV * 4), "poison beta");
                 }
-                if (setenv("STRATA_PF_GDN_GRAM_ONCE", use_gram ? "1" : "0", 1) ||
+                if (setenv("STRATA_PF_GDN_FACTORS_ONCE", check_factors ? (once ? "1" : "0") : "", 1) ||
+                    setenv("STRATA_PF_GDN_GRAM_ONCE", use_gram ? "1" : "0", 1) ||
                     setenv("STRATA_PF_GDN_DECAY_ONCE", use_decay ? "1" : "0", 1) ||
                     setenv("STRATA_PF_GDN_RMS_SHARE", check_rms && once ? "1" : "0", 1) ||
                     setenv("STRATA_PF_GDN_CONV_NORM_ONCE", check_conv && once ? "1" : "0", 1) ||
@@ -165,6 +167,8 @@ int main(int argc, char** argv) {
                 return gdn_conv_recurrence_fused(dhist, dqkv, dcw, dh, dstate, dgate, dbeta, dz, dgamma,
                                                 1e-6f, 1e-6f, dy, dy16, T, nullptr, ld, &gram, &decay, &rms, &norm, &vhalf, &scan,
                                                 check_bundle ? &job : nullptr) &&
+                       scan.factors == (!check_factors ? GdnOnceRoute::other :
+                                        once ? GdnOnceRoute::once : GdnOnceRoute::control) &&
                        scan.bundle == (!check_bundle ? GdnOnceRoute::other :
                                        once ? GdnOnceRoute::once : GdnOnceRoute::control) &&
                        gram == (use_gram ? GdnOnceRoute::once : GdnOnceRoute::control) &&
@@ -194,13 +198,19 @@ int main(int argc, char** argv) {
             }
             const auto got = down(dy16, cells);
             auto got_tp = down(reinterpret_cast<const uint8_t*>(dy), tp_bytes);
-            if (check_causal_p) {
+            if (check_causal_p || check_factors) {
+                bool factors[256]{};
+                if (check_factors)
+                    for (int plane = 0; plane < 3; ++plane)
+                        for (int lane = 0; lane < 16; ++lane)
+                            factors[gdn_factor_slot(plane, lane)] = true;
                 for (size_t tile = 0; tile < tp_bytes; tile += 1024) for (int row = 0; row < 16; ++row) {
                     for (int c = row + 1; c < 16; ++c) {
                         // The new writer must leave only the implicit +0
                         // cells untouched, and the scan must ignore poison.
                         const size_t off = tile + (256 + row * 16 + c) * 2;
-                        if (got_tp[off] != 0xaa || got_tp[off + 1] != 0xaa) return 1;
+                        const size_t word = (off - tile) / 4;
+                        if (!factors[word] && (got_tp[off] != 0xaa || got_tp[off + 1] != 0xaa)) return 1;
                         got_tp[off] = got_tp[off + 1] = 0;
                     }
                 }

@@ -508,8 +508,16 @@ bool WeightTable::index_code_bits(const std::string& pack_dir, const std::string
 }
 
 bool WeightTable::read_bf16_host(const std::string& name, std::vector<uint16_t>& out, std::string& err) const {
-    const auto it = table_.find(name);
-    if (it == table_.end()) { err = name + ": no such tensor"; return false; }
+    return Bf16Reader(*this).read(name, out, err);
+}
+
+WeightTable::Bf16Reader::~Bf16Reader() {
+    for (std::FILE* f : files_) if (f) std::fclose(f);
+}
+
+bool WeightTable::Bf16Reader::read(const std::string& name, std::vector<uint16_t>& out, std::string& err) {
+    const auto it = table_.table_.find(name);
+    if (it == table_.table_.end()) { err = name + ": no such tensor"; return false; }
     const WeightRef& r = it->second;
     const char* fn = file_name(r.file_id);
     if (fn == nullptr || r.kind != WeightKind::Bf16InF32) { err = name + ": not a bf16 row of a pack file"; return false; }
@@ -523,17 +531,24 @@ bool WeightTable::read_bf16_host(const std::string& name, std::vector<uint16_t>&
     }
     const bool raw16 = r.src_bytes == bytes2;
     if (!raw16 && r.src_bytes != bytes4) { err = name + ": unexpected source size"; return false; }
-    FileGuard f;
-    f.reset(std::fopen((pack_dir_ + "/" + fn).c_str(), "rb"));
-    if (!f.f) { err = "cannot open " + pack_dir_ + "/" + fn; return false; }
-    advise_sequential(f.f);
-    out.resize((size_t) elems);
-    if (raw16) return read_at(f.f, r.src_off, out.data(), (size_t)bytes2, err, name.c_str());
-    std::unique_ptr<uint8_t[]> tile(new uint8_t[std::min<uint64_t>(bytes4, kHostTile)]);
-    return read_host_tiles(f.f, r.src_off, bytes4, tile.get(), err, name.c_str(), [&](uint64_t done, size_t n) {
+    auto& file = files_[r.file_id];  // file_name validated the id
+    if (!file) {
+        const auto path = table_.pack_dir_ + "/" + fn;
+        file = std::fopen(path.c_str(), "rb");
+        if (!file) { err = "cannot open " + path; return false; }
+        advise_sequential(file);
+    }
+    out.resize((size_t)elems);
+    if (raw16) return read_at(file, r.src_off, out.data(), (size_t)bytes2, err, name.c_str());
+    const size_t needed = std::min<uint64_t>(bytes4, kHostTile);
+    if (needed > tile_capacity_) {
+        tile_.reset(new uint8_t[needed]);
+        tile_capacity_ = needed;
+    }
+    return read_host_tiles(file, r.src_off, bytes4, tile_.get(), err, name.c_str(), [&](uint64_t done, size_t n) {
         for (size_t i = 0; i < n / 4; ++i) {
             uint32_t bits;
-            std::memcpy(&bits, tile.get() + 4 * i, 4);
+            std::memcpy(&bits, tile_.get() + 4 * i, 4);
             out[done / 4 + i] = uint16_t(bits >> 16);
         }
     });

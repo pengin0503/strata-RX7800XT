@@ -15,6 +15,7 @@ and the formats change often; the engine boundary is token ids in, text deltas o
 """
 from __future__ import annotations
 
+import io
 import json
 import math
 import logging
@@ -24,6 +25,7 @@ import threading
 import uuid
 from collections import OrderedDict
 from dataclasses import dataclass, field
+from functools import lru_cache
 from pathlib import Path
 
 import jinja2
@@ -415,60 +417,74 @@ def _tag_first_chars(tags: dict[str, str]) -> tuple[str, ...]:
     return tuple({tag[0] for tag in tags if tag})
 
 
-def _may_contain_tag(text: str, tags: dict[str, str], first_chars: tuple[str, ...], has_empty: bool) -> bool:
-    return has_empty or any(c in text for c in first_chars)
+@lru_cache(maxsize=16)
+def _literal_tag_search(keys: tuple[str, ...]):
+    # Only absence is used to skip replacements. Actual replacements stay
+    # in legacy order: two literals can overlap or a mark can match a
+    # later literal. The pattern is bounded and contains escaped literals.
+    return re.compile("|".join(map(re.escape, keys))).search
+
+
+class _LiteralMarker:
+    def __init__(self, tags: dict[str, str]):
+        self.tags = tags
+        self.first_chars = _tag_first_chars(tags)
+        self.has_empty = "" in tags
+        self.search = (_literal_tag_search(tuple(tags))
+                       if not self.has_empty and 12 <= len(tags) <= 256 and sum(map(len, tags)) <= 8192
+                       else None)
+
+    def may_contain(self, text: str) -> bool:
+        return self.has_empty or any(c in text for c in self.first_chars)
+
+    def mark(self, text: str) -> str:
+        if not self.may_contain(text):
+            return text
+        if self.search is not None and len(text) >= 512 and self.search(text) is None:
+            return text
+        for tag, mark in self.tags.items():
+            text = text.replace(tag, mark)
+        return text
+
+    def deep(self, value):
+        if isinstance(value, str):
+            return self.mark(value)
+        if isinstance(value, dict):
+            return {k: self.deep(x) for k, x in value.items()}
+        if isinstance(value, list):
+            return [self.deep(x) for x in value]
+        return value
+
+    def has(self, value) -> bool:
+        if isinstance(value, str):
+            if not self.may_contain(value):
+                return False
+            if self.search is not None and len(value) >= 512:
+                return self.search(value) is not None
+            return self.has_empty or any(tag in value for tag in self.tags)
+        if isinstance(value, dict):
+            return any(self.has(x) for x in value.values())
+        if isinstance(value, list):
+            return any(self.has(x) for x in value)
+        return False
 
 
 def _mark(text: str, tags: dict[str, str] = LITERAL_TAGS) -> str:
-    if not _may_contain_tag(text, tags, _tag_first_chars(tags), "" in tags):
-        return text
-    for tag, mark in tags.items():
-        text = text.replace(tag, mark)
-    return text
+    return _LiteralMarker(tags).mark(text)
 
 
 def _mark_deep(v, tags: dict[str, str] = LITERAL_TAGS):
-    first_chars = _tag_first_chars(tags)
-    has_empty = "" in tags
-
-    def mark(value):
-        if isinstance(value, str):
-            if not _may_contain_tag(value, tags, first_chars, has_empty):
-                return value
-            for tag, mark_value in tags.items():
-                value = value.replace(tag, mark_value)
-            return value
-        if isinstance(value, dict):
-            return {k: mark(x) for k, x in value.items()}
-        if isinstance(value, list):
-            return [mark(x) for x in value]
-        return value
-
-    return mark(v)
+    return _LiteralMarker(tags).deep(v)
 
 
 def _has_tag(v, tags: dict[str, str] = LITERAL_TAGS) -> bool:
-    first_chars = _tag_first_chars(tags)
-    has_empty = "" in tags
-
-    def has(value):
-        if isinstance(value, str):
-            if not _may_contain_tag(value, tags, first_chars, has_empty):
-                return False
-            return has_empty or any(tag in value for tag in tags)
-        if isinstance(value, dict):
-            return any(has(x) for x in value.values())
-        if isinstance(value, list):
-            return any(has(x) for x in value)
-        return False
-
-    return has(v)
+    return _LiteralMarker(tags).has(v)
 
 
 _TOOL_RESULT_OPEN, _TOOL_RESULT_CLOSE = "<tool_response>", "</tool_response>"
 
 
-def _keep_tool_result_wrap(content, tags: dict[str, str]):
+def _keep_tool_result_wrap(content, marker: _LiteralMarker):
     """A user message whose whole text is <tool_response>...</tool_response> (a client that formats a tool result the way
     the template does for a tool message) keeps that outer pair as the markers - the template tells such a turn from a
     real question by exactly that pair - and only the text inside is marked.  None: not such a message."""
@@ -477,9 +493,9 @@ def _keep_tool_result_wrap(content, tags: dict[str, str]):
     def wrap(text: str, first: bool, last: bool) -> str:
         i = text.index(o) + len(o) if first else 0
         j = text.rindex(c) if last else len(text)
-        head = _mark(text[:i - len(o)], tags) + o if first else ""
-        tail = c + _mark(text[j + len(c):], tags) if last else ""
-        return head + _mark(text[i:j], tags) + tail
+        head = marker.mark(text[:i - len(o)]) + o if first else ""
+        tail = c + marker.mark(text[j + len(c):]) if last else ""
+        return head + marker.mark(text[i:j]) + tail
 
     if isinstance(content, str):
         body = content.strip()
@@ -491,15 +507,12 @@ def _keep_tool_result_wrap(content, tags: dict[str, str]):
     texts = [x["text"] for x in content]
     if not all(isinstance(t, str) for t in texts):
         return None
-    body = "".join(texts).strip()
-    if not (len(body) >= len(o) + len(c) and body.startswith(o) and body.endswith(c)):
-        return None
     if not (texts[0].lstrip().startswith(o) and texts[-1].rstrip().endswith(c)):
         return None          # the pair is split across parts: mark it all, as before
     if len(content) == 1:
         return [{**content[0], "text": wrap(texts[0], True, True)}]
     return ([{**content[0], "text": wrap(texts[0], True, False)}] +
-            [_mark_deep(x, tags) for x in content[1:-1]] +
+            [marker.deep(x) for x in content[1:-1]] +
             [{**content[-1], "text": wrap(texts[-1], False, True)}])
 
 
@@ -509,28 +522,30 @@ def mark_think_literals(messages: list[dict], tools: list[dict] | None, tags: di
     whether there was one (None: no change, the same objects back - a prompt without them renders as it always did).
     An assistant message whose content opens with a whole <think>...</think> block (clients that send the reasoning
     inline) keeps that one block as the model's markers, as before."""
-    if not _has_tag(messages, tags) and not _has_tag(tools, tags):
+    marker = _LiteralMarker(tags)
+    if not marker.has(messages) and not marker.has(tools):
         return messages, tools, False
     out = []
-    own = {t: v for t, v in tags.items() if t not in TOOL_LITERAL_TAGS}     # what an assistant message keeps as written
+    own = None
     for m in messages:
         m = dict(m)
-        content = m.get("content")
-        mine = own if m.get("role") == "assistant" else tags
-        for k, v in m.items():
-            if k != "role":
-                m[k] = _mark_deep(v, mine)
-        if m.get("role") == "user":
-            kept = _keep_tool_result_wrap(content, tags)
-            if kept is not None:
-                m["content"] = kept
-        if m.get("role") == "assistant" and isinstance(content, str) and content.lstrip().startswith("<think>") \
+        content, role = m.get("content"), m.get("role")
+        mine = marker
+        if role == "assistant":
+            if own is None:
+                own = _LiteralMarker({t: v for t, v in tags.items() if t not in TOOL_LITERAL_TAGS})
+            mine = own
+        kept = _keep_tool_result_wrap(content, marker) if role == "user" else None
+        if role == "assistant" and isinstance(content, str) and content.lstrip().startswith("<think>") \
                 and "</think>" in content:
             i, j = content.index("<think>") + len("<think>"), content.index("</think>")
-            m["content"] = (content[:i] + _mark(content[i:j], own) + "</think>" +
-                            _mark(content[j + len("</think>"):], own))
+            kept = (content[:i] + mine.mark(content[i:j]) + "</think>" +
+                    mine.mark(content[j + len("</think>"):]))
+        for k, v in m.items():
+            if k != "role":
+                m[k] = kept if k == "content" and kept is not None else mine.deep(v)
         out.append(m)
-    return out, _mark_deep(tools, tags), True
+    return out, marker.deep(tools), True
 
 
 _THINK_MARK_RE = re.compile("|".join(THINK_MARKS))
@@ -1973,7 +1988,7 @@ class OutputParser:
         # #804/#1058: calls found inside the reasoning wait here as [raw text, ToolCall | None] until the turn shows
         # they were acts: only whitespace (or more calls) after them, then the end of the turn or `</think>`.  The
         # reasoning text before them is tracked (code fence, inline code, current line) to tell an act from a quote.
-        self.pending: list[list] = []
+        self.pending: list[list] = []  # [raw call, parsed call or None, optional whitespace buffer]
         self.rescued = 0             # calls delivered from the reasoning
         self.notes: list[str] = []   # #4427: what was repaired in the arguments of the calls (a damaged JSON array or object)
         self.after_think = False     # #4077: the reasoning ended at a bare `</think>` (a second one in the answer is a stray)
@@ -2283,13 +2298,15 @@ class OutputParser:
     def _release(self, deliver: bool) -> list[Event]:
         """Settle the calls waiting in self.pending: events for real calls, or all of it back as reasoning text."""
         out = []
-        for raw, call in self.pending:
+        for raw, call, space in self.pending:
             if call is not None and deliver:
                 out.append(Event("tool_call", call=call))
                 self.rescued += 1
             elif call is None or not deliver:
                 if call is not None:
                     self.refused += 1
+                if space is not None:
+                    raw = "".join((raw, space.getvalue()))
                 if raw:
                     out.append(Event("reasoning", self._track(raw)))
         self.pending = []
@@ -2625,8 +2642,8 @@ class OutputParser:
         so a long call is not scanned again with every token."""
         held = self._opener(fresh)
         start = max(0, len(self.buf) - fresh - _PREFIX_LOOKBACK)
-        buf = self.buf[start:]
-        if "<function=" in buf:
+        if self.buf.find("<function=", start) >= 0:
+            buf = self.buf[start:]
             def spaced(m):
                 name = m.group(2).strip()
                 return f"<function={name}>" if name in self.schemas else m.group(0)
@@ -2654,7 +2671,7 @@ class OutputParser:
         answer outside code).  Prose that names the misspelled tag, or any other follower, is left as it was.  Returns the tail of
         an opener still arriving (held back by feed)."""
         start = max(0, len(self.buf) - fresh - _PREFIX_LOOKBACK)
-        if "<tool" not in self.buf[start:]:
+        if self.buf.find("<tool", start) < 0:
             return ""
         buf = self.buf
         pos, out = start, []
@@ -2689,6 +2706,16 @@ class OutputParser:
         return found[0] if len(found) == 1 else None
 
     def feed(self, delta: str) -> list[Event]:
+        # A clean text token with no markup or line breaks cannot make a
+        # state transition. Keep potential indented bare-call tails in the
+        # full parser, and track every emitted fragment as usual.
+        state = self.state
+        if (delta and not self.buf and not self._held and not self.pending
+                and state in ("reasoning", "content") and "<" not in delta and "\n" not in delta
+                and (state == "reasoning" or not self.recover or not self.schemas or delta[-1] not in " \t")):
+            if state == "content":
+                self.lead = False
+            return [Event(state, self._track(delta))]
         if self._held:
             delta, self._held = self._held + delta, ""
         self.buf += delta
@@ -2726,7 +2753,7 @@ class OutputParser:
                         pass
                     raw = self.buf[:lead + end + drop]
                     if call is not None or self.pending:
-                        self.pending.append([raw, call])    # settled by what follows it (see __init__)
+                        self.pending.append([raw, call, None])    # settled by what follows it (see __init__)
                     else:
                         out.append(Event("reasoning", self._track(raw)))
                     self.buf = body[end + drop:]
@@ -2749,7 +2776,10 @@ class OutputParser:
                     # any other text means they were quoted
                     stripped = self.buf.lstrip()
                     if len(stripped) < len(self.buf):
-                        self.pending[-1][0] += self.buf[:len(self.buf) - len(stripped)]
+                        pending = self.pending[-1]
+                        if pending[2] is None:
+                            pending[2] = io.StringIO()
+                        pending[2].write(self.buf[:len(self.buf) - len(stripped)])
                         self.buf = stripped
                     if not self.buf:
                         return out
@@ -3128,7 +3158,7 @@ class OutputParser:
                 try:
                     call = parse_tool_call(body[:f], self.schemas.get(name), self.notes, recover=self.recover)
                     call.name = name
-                    self.pending.append([self.buf, call])
+                    self.pending.append([self.buf, call, None])
                     self.buf, self.state, self.rbare = "", "reasoning", False
                 except ValueError:
                     pass

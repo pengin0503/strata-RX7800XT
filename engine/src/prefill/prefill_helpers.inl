@@ -381,7 +381,7 @@ bool run_gdn_mixer(ImplT& m, const core::ModelGeometry& g, const core::LayerView
                                               (const float*) wnm->data, EPS, EPS, m.y, m.y_h, T, cs, ld_y, &gram, &decay, &rms, &conv_norm, &v_half, &scan, job);
     if (job && !fused_gdn) gates();
     if (fused_gdn && (gram != GdnOnceRoute::other || decay != GdnOnceRoute::other || conv_norm != GdnOnceRoute::other || v_half != GdnOnceRoute::other ||
-                      scan.bundle != GdnOnceRoute::other || scan.direct_out != GdnOnceRoute::other || scan.causal_p != GdnOnceRoute::other)) {
+                      scan.factors != GdnOnceRoute::other || scan.bundle != GdnOnceRoute::other || scan.direct_out != GdnOnceRoute::other || scan.causal_p != GdnOnceRoute::other)) {
         const char* probe = std::getenv("STRATA_PF_KV_AB_PROBE");
         if (probe && std::strcmp(probe, "1") == 0) {
             auto receipt = [&](const char* stage, GdnOnceRoute mode) {
@@ -392,6 +392,7 @@ bool run_gdn_mixer(ImplT& m, const core::ModelGeometry& g, const core::LayerView
             };
             receipt("conv bundle", scan.bundle);
             receipt("Gram", gram);
+            receipt("factors", scan.factors);
             receipt("decay", decay);
             receipt("RMS", rms);
             receipt("conv norm", conv_norm);

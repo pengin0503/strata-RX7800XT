@@ -220,9 +220,13 @@ public:
     /// layers' formats, the environment and the visible GPUs (generate.cpp asks once, before anything is allocated).
     static bool nibble_prompt_check(std::string& why);
 
+    /// Explicit per-call contract: the caller needs continuation state, not
+    /// final residual rows. Never inferred from the absence of callbacks.
+    enum class Output { FinalRows, ConditioningStateOnly };
+
     /// Positions [pos0, pos0 + n) holding `tokens`; `ss.ple_prev` must be the two tokens before pos0 (oldest
     /// first, -1 for none) and is advanced to the last two of these.
-    bool run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err);
+    bool run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err, Output output = Output::FinalRows);
     /// SYCL: run eligible neighboring chunks together within this request's checkpoint bounds.
     bool run_expert_window(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err,
                            int64_t next_checkpoint, int64_t checkpoint_interval, int64_t prompt_end,
@@ -373,7 +377,7 @@ private:
     bool ring_room_active_ = false;                  ///< the room is this prompt's (survives `reset` with it)
     // Stage-1 pipeline: intermediate stages return after handing their chunk to
     // the direct successor. The public run() drains the chain once at prompt end.
-    bool run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err);
+    bool run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err, Output output = Output::FinalRows);
     bool drain_pipeline(std::string& err);
 
     int64_t stage_lb_ = 0, stage_le_ = -1;

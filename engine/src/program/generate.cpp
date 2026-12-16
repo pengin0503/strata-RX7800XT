@@ -138,6 +138,7 @@
 #include "strata/program/batch_read.hpp"
 #include "strata/program/prompt_wire.hpp"
 #include "strata/program/decode_wall_receipt.hpp"
+#include "strata/program/terminal_verify_commit.hpp"
 #include "strata/program/serve_commands.hpp"
 #include <string_view>
 #include "strata/program/logits_selection.hpp"
@@ -24139,7 +24140,11 @@ int main(int argc, char** argv) {
             if (!kvg_ensure(n_prompt + o.max_new + 64, [] { return tier_ok(cudaDeviceSynchronize(), "K/V growth fence"); })) return 1;
         }
         const Clock::time_point tp0 = Clock::now();
-        if (!prefill.run(o.tokens.data(), n_batched, 0, err)) {
+        using PromptOutput = strata::prefill::Prefill::Output;
+        const bool conditioning_only = native_pack && !multi_gpu && !use_df2 && !borrow &&
+            o.permits_state_only_prefill(n_batched) && !std::getenv("STRATA_SPEC_T_CYCLE") && !std::getenv("STRATA_SPEC_COST");
+        if (!prefill.run(o.tokens.data(), n_batched, 0, err,
+                         conditioning_only ? PromptOutput::ConditioningStateOnly : PromptOutput::FinalRows)) {
             std::fprintf(stderr, "strata generate: %s\n", err.c_str());
             return 1;
         }
@@ -24964,6 +24969,25 @@ int main(int argc, char** argv) {
 #endif
         const auto gdn_log_start = ver.recorded_gdn_commits();
         const auto gdn_windows_start = ver.gdn_replay_windows(), gdn_rows_start = ver.gdn_replay_rows();
+        // This block belongs only to one-shot generate. No server checkpoint
+        // or reused session can depend on the last window's recurrent state.
+        int terminal_commit_mode = -1;
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+        if (const char* e = std::getenv("STRATA_TERMINAL_VERIFY_COMMIT"); e && (*e == '0' || *e == '1') && !e[1] &&
+            native_pack && use_mtp && !spec_uses_df2 && !multi_gpu && stages.empty() && !peer.valid() && o.batch == 0 &&
+            o.pipeline_windows < 2 && !ss.alesha_loop && o.dump_mixed.empty() && o.dump_residual.empty() &&
+            o.dump_final_r.empty() && o.spec_follow.empty() && o.spec_oracle.empty() &&
+            !env_eq1("STRATA_GDN_COMMIT_FACTORS") && !env_is_set("STRATA_COMMIT_TIMING") && !phase_id) {
+            cudaDeviceProp prop{};
+            const auto status = cudaGetDeviceProperties(&prop, ver.device());
+            if (status != cudaSuccess) (void) cudaGetLastError();
+            if (status == cudaSuccess && prop.warpSize == 32 && strata::kernels::gfx_arch_is(prop.gcnArchName, "gfx1101"))
+                terminal_commit_mode = *e - '0';
+        }
+#endif
+        strata::program::TerminalVerifyCommit terminal_commit;
+        int terminal_width = 0, terminal_kept = 0;
+        int64_t terminal_before = 0;
         const char* wall_env = native_pack ? std::getenv("STRATA_DECODE_WALL_RECEIPT") : nullptr;
         const bool record_decode_wall = wall_env && std::strcmp(wall_env, "1") == 0;
         const int64_t emitted_before = static_cast<int64_t>(produced.size());
@@ -25209,7 +25233,20 @@ int main(int argc, char** argv) {
                 adapt_thr = std::thread([&] { strata::platform::name_this_thread("strata-adapt"); strata::aux_cpus::pin_current_thread(); adapt_ok = adapt(cli_usage); });
             }
             strata::core::progress_at("spec loop: commit", (int64_t) T);
-            if (!ver.commit(a + 1, err)) {
+            if (terminal_commit_mode >= 0) {
+                terminal_commit = strata::program::terminal_verify_commit(
+                    ver.commit_deferred(), T, a + 1, max_new - (int64_t) produced.size(), outv.data(),
+                    [&](int32_t id) {
+                        return o.stop_eos && std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) id) != o.eos_ids.end();
+                    });
+                if (terminal_commit.emitted > 0) {
+                    terminal_width = T;
+                    terminal_kept = a + 1;
+                    terminal_before = (int64_t) produced.size();
+                }
+            }
+            const bool omit_commit = terminal_commit_mode == 1 && terminal_commit.emitted > 0;
+            if (!omit_commit && !ver.commit(a + 1, err)) {
                 if (adapt_thr.joinable()) adapt_thr.join();
                 std::fprintf(stderr, "strata generate: %s\n", err.c_str());
                 return 1;
@@ -25314,6 +25351,10 @@ int main(int argc, char** argv) {
         if (const auto windows = ver.gdn_replay_windows() - gdn_windows_start; windows > 0)
             std::fprintf(stderr, "strata GDN: replayed-prefix multi-row decode windows=%llu rows=%llu\n",
                          (unsigned long long) windows, (unsigned long long) (ver.gdn_replay_rows() - gdn_rows_start));
+        if (terminal_commit.emitted > 0)
+            std::fprintf(stderr, "strata generate: terminal verify commit mode=%d reason=%s rows=%d keep=%d before=%lld emitted=%d\n",
+                         terminal_commit_mode, terminal_commit.reason == strata::program::TerminalVerifyStop::Eos ? "eos" : "budget",
+                         terminal_width, terminal_kept, (long long) terminal_before, terminal_commit.emitted);
         report_wide_lookup_chain(wide_chain_use);
         if (fixed_t3) mtp.report_fixed_t3();
         if (mtp_lookup_on)

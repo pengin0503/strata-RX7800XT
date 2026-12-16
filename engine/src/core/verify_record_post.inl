@@ -573,4 +573,5 @@
     stamp(g.n_layers, 1, 0);
     if (tap_on_ && !batch_rec_ && tap_file_ != nullptr && !tap_split_ && tap_dev_ != nullptr && m_tap_ != nullptr)
         copy_from_mapped(m_tap_, tap_dev_, (int64_t) T * (int64_t) tap_layers_.size() * N, cs);
+    if (hc_folded) *hc_folded = request_fold && fold_receipt.complete();
     return true;

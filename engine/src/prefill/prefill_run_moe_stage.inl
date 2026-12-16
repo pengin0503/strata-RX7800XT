@@ -35,7 +35,7 @@
                                     if (job_of[j] >= 0) cur.push_back(order[j]);
                                 m.warm_prev[(size_t) l] = cur;
                                 m.warmer->submit(l, std::move(cur));
-                                if (l + 1 < m.g->n_layers) {
+                                if (l + 1 < m.g->n_layers && !terminal.state_only(l + 1)) {
                                     std::vector<int64_t> nxt;
                                     for (int64_t e : m.warm_prev[(size_t) (l + 1)]) {
                                         if (m.host_res && m.cache && m.host_res[(size_t) (l + 1) * m.g->n_expert + e] >= 0)

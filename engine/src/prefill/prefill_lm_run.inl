@@ -451,8 +451,8 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                             pt.mark(kPfQsa, cs);
                         }
                         run_qsa_kv_append(m, st, s, T, p0, staged, cs);
-                        if (!run_qsa_q_and_indexer_prep(m, st, s, wqn, wiqn, wikn, T, p0, cs,
-                                                       qsa_query_span(p0, T, 0, N, kIdxQW), pt, err, {step_host, step_dev})) return false;
+                        run_qsa_query_prep(m, st, wqn, wiqn, T, p0, cs, qsa_query_span(p0, T, 0, N, kIdxQW));
+                        if (!run_qsa_indexer_append(m, st, s, wikn, T, p0, cs, pt, err, {step_host, step_dev})) return false;
                         pt.mark(kPfQsaSel, cs);
                         for (int64_t next = 0; next < T;) {
                             const int64_t q0 = next;
@@ -650,7 +650,7 @@ bool Prefill::reserve_uploads(int64_t T) {
     return ok;
 }
 
-bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err) {
+bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err, Output output) {
 #if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)
     (void) strata::kernels::qsa_two_pass_on();   // HIP: a set STRATA_SELECT_TWO_PASS says once it is not used
 #endif
@@ -720,7 +720,7 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
                          (long long) off_in_row, why.c_str());
         }
     }
-    const bool body_ok = run_impl(tokens, n, pos0, err);
+    const bool body_ok = run_impl(tokens, n, pos0, err, output);
 
     std::string drain_err;
     const bool drain_ok = drain_pipeline(drain_err);

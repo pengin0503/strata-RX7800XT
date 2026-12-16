@@ -40,7 +40,10 @@ template<class T> struct Device {
 int main(int argc, char** argv) {
     const bool paired_down = argc == 2 && std::strcmp(argv[1], "--down-pair") == 0;
     const bool paired_up = argc == 2 && std::strcmp(argv[1], "--up-pair") == 0;
-    const bool exact = argc == 2 && std::strcmp(argv[1], "--exact-q8") == 0;
+    const bool fold = argc == 2 && std::strcmp(argv[1], "--fold-once") == 0;
+    // Also exercise exact mirror and compact Up when the same reader is
+    // admissible; variant 1 keeps the ordinary BF16 Up pointer.
+    const bool exact = fold || (argc == 2 && std::strcmp(argv[1], "--exact-q8") == 0);
     if (argc > 1 && !paired_down && !paired_up && !exact) return 1;
     if (setenv("STRATA_RDNA_GR_UP_PAIR", "0", 1) || setenv("STRATA_RDNA_GR_DOWN_PAIR", "0", 1) ||
         setenv("STRATA_QFUSE_HC_LOCAL", "1", 1)) return 1;
@@ -69,9 +72,11 @@ int main(int argc, char** argv) {
             !rdna_gr_up_exact_q8_supported() || rdna_gr_up_exact_q8_supported(true) ||
             setenv("STRATA_RDNA_GR_DOWN_PAIR", "0", 1)) return 1;
     }
-    const auto dispatches = [paired_up, exact](int rows) {
+    const auto dispatches = [paired_up, exact, fold](int rows) {
         const auto j = strata::dispatch::Stats::get().json();
-        const auto key = exact ?
+        const auto key = fold ?
+            j.find("\"cat\": 3, \"var\": 49, \"type\": 1, \"ncols\": 1, \"n_in\": 256, \"n_out\": 8192") :
+            exact ?
             j.find("\"cat\": 3, \"var\": 46, \"type\": 1, \"ncols\": 1, \"n_in\": 256, \"n_out\": 8192") :
             paired_up ?
             j.find("\"cat\": 3, \"var\": 45, \"type\": 1, \"ncols\": " + std::to_string(rows) +
@@ -154,9 +159,9 @@ int main(int argc, char** argv) {
             const auto slot = [=](int t) { return mode == 2 ? rows - 1 - t : t; };
             float* const mixed = mix.ptr + (mode == 3 ? 1 : 0);
             std::vector<unsigned char> oracle;
-            // 0: canonical, 1: mirror (includes fallback cases), 2: no
-            // canonical Up address whatsoever. Compact requires exact T1.
-            const int last = exact && rows == 1 && mode != 3 ? 2 : 1;
+            // 0: canonical. Fold adds a canonical comparison before the
+            // exact-Q8 mirror and compact (no canonical Up address) cases.
+            const int last = exact && rows == 1 && mode != 3 ? (fold ? 3 : 2) : 1;
             for (int variant = 0; variant <= last; ++variant) {
                 const bool f16 = paired_up ? paired_f16 : variant && !paired_down && !exact;
                 const bool active = exact && variant && rows == 1 && mode != 3;
@@ -167,7 +172,7 @@ int main(int argc, char** argv) {
                     setenv("STRATA_RDNA_GR_UP_PAIR", variant ? "1" : "0", 1) != 0) return 1;
                 const auto before = paired_down || paired_up || exact ? dispatches(rows) : 0;
                 R.upload(hr);
-                if (paired_down) ck(hipMemsetAsync(scratch.ptr, 0xa5, scratch.n * sizeof(float), stream));
+                if (paired_down || fold) ck(hipMemsetAsync(scratch.ptr, 0xa5, scratch.n * sizeof(float), stream));
                 ck(hipMemsetAsync(lo.ptr, 0xa5, lo.n * sizeof(float), stream));
                 ck(hipMemsetAsync(rs.ptr, 0xa5, rs.n * sizeof(float), stream));
                 ck(hipMemsetAsync(io.ptr, 0xa5, io.n * sizeof(float), stream));
@@ -180,10 +185,10 @@ int main(int argc, char** argv) {
                     a[t].bo_prev = bo.ptr + t * N; a[t].inj_prev = inj.ptr + t * HC;
                     a[t].w_norm = norm.ptr; a[t].w_down = down.ptr;
                     a[t].w_up = f16 ? packed.ptr : up.ptr; a[t].up_fp16 = f16;
-                    if (exact && variant) {
+                    if (exact && variant > int(fold)) {
                         a[t].up_exact_q8 = true;
                         a[t].q8_up = view.ptr;
-                        if (variant == 2) a[t].w_up = nullptr;
+                        if (variant == 2 + int(fold)) a[t].w_up = nullptr;
                     }
                     a[t].w_inject = use_inject ? inject.ptr : nullptr;
                     a[t].lo = lo.ptr + t * LR; a[t].rs = rs.ptr + t * HC; a[t].inject_out = io.ptr + t * HC;
@@ -196,7 +201,13 @@ int main(int argc, char** argv) {
                 hipGraph_t graph{};
                 hipGraphExec_t exec{};
                 if (capture) ck(hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal));
-                const bool wrote = fused_gr_read_multi(a, rows, scratch.ptr, stream);
+                bool folded = true;  // Must be cleared on fallback, even for wider windows.
+                const bool wrote = fused_gr_read_multi(a, rows, scratch.ptr, stream, nullptr, 0,
+                                                       fold && variant ? &folded : nullptr);
+                if (fold && variant && folded != active) {
+                    std::fprintf(stderr, "HC fold: dispatch mismatch T=%d mode=%d variant=%d\n", rows, mode, variant);
+                    return 1;
+                }
                 if (exact && dispatches(rows) - before != unsigned(active)) {
                     std::fprintf(stderr, "HC exact Q8: wrong dispatch T=%d mode=%d variant=%d\n", rows, mode, variant);
                     return 1;
@@ -241,7 +252,8 @@ int main(int argc, char** argv) {
             }
         }
     ck(hipStreamDestroy(stream));
-    std::puts(exact ? "HC Up exact Q8: compact prefill + T1 replay + canonical wider/stream fallback, graph and native Q8_1 PASS" :
+    std::puts(fold ? "HC fold once: BF16, mirror, compact, stream and wider fallback, graph and native Q8_1 PASS" :
+              exact ? "HC Up exact Q8: compact prefill + T1 replay + canonical wider/stream fallback, graph and native Q8_1 PASS" :
               paired_up ? "HC Up pair: BF16/FP16, no-counter, unaligned, graph and native Q8_1 bytes PASS" :
               paired_down ? "HC Down pair: raw partials, state, graph and Q8_1 bytes PASS"
                           : "HC Up FP16: canonical BF16 prefill, state, graph and Q8_1 bytes PASS");

@@ -1,6 +1,7 @@
 // Hardware-free regressions for native core, speculative decode and Q4 host sampling.
 #include "strata/core/expert_cache.hpp"
 #include "strata/core/serve_stop_bound.hpp"
+#include "strata/program/terminal_verify_commit.hpp"
 #include "strata/spec/window_rule.hpp"
 #include "strata/spec/mtp_fixed_t3.hpp"
 #include "strata/spec/mtp_lookup_handoff.hpp"
@@ -352,6 +353,40 @@ bool q4_sampling_checks() {
             }
     return true;
 }
+bool terminal_commit_checks() {
+    using strata::program::TerminalVerifyStop;
+    using strata::program::terminal_verify_commit;
+    int checked = 0;
+    for (int width = 1; width <= 8; ++width)
+        for (int kept = 1; kept <= width; ++kept)
+            for (int rem = 1; rem <= width + 1; ++rem)
+                for (int ep = -1; ep < width; ++ep)
+                    for (bool deferred : {false, true}) {
+                        int ids[8] = {};
+                        if (ep >= 0) ids[ep] = 42;
+                        const auto stop = [](int x) { return x == 42; };
+                        int saved = 0;
+                        bool eos = false;
+                        // This is the one-shot CLI emission loop, not the
+                        // proposed graph-liveness decision.
+                        while (saved < kept && saved < rem && !eos) eos = stop(ids[saved++]);
+                        const auto cut = terminal_verify_commit(deferred, width, kept, rem, ids, stop);
+                        const bool discard = deferred && width > 1 && (eos || saved == rem);
+                        CHECK((cut.reason != TerminalVerifyStop::None) == discard);
+                        if (discard) {
+                            CHECK(cut.emitted == saved);
+                            CHECK(cut.reason == (eos ? TerminalVerifyStop::Eos : TerminalVerifyStop::Budget));
+                        }
+                        ++checked;
+                    }
+    CHECK(checked > 2000);
+    auto stop = [](int) { return true; };
+    int valid[] = {1, 2};
+    CHECK(terminal_verify_commit(true, 2, 1, 0, valid, stop).reason == TerminalVerifyStop::None);
+    CHECK(terminal_verify_commit(true, 2, 3, 1, valid, stop).reason == TerminalVerifyStop::None);
+    CHECK(terminal_verify_commit(true, 2, 1, 1, static_cast<int*>(nullptr), stop).reason == TerminalVerifyStop::None);
+    return true;
+}
 bool score_checks() {
     std::string err;
     std::unique_ptr<FILE, int (*)(FILE*)> out(std::tmpfile(), &std::fclose);
@@ -392,7 +427,7 @@ int main() {
     if (!fs::create_directory(dir)) return 1;
     const auto path = (dir / "test.bin").string();
     const bool ok = profile_checks(path) && distill_checks(path) && score_checks() && fixed_t3_checks() && window_checks() && q4_sampling_checks() && mtp_lookup_handoff_checks() &&
-                    mtp_lookup_replay_checks() && wide_lookup_chain_checks();
+                    mtp_lookup_replay_checks() && wide_lookup_chain_checks() && terminal_commit_checks();
     fs::remove_all(dir);
     return ok ? 0 : 1;
 }

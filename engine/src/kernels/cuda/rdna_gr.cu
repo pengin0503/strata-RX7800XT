@@ -11,6 +11,7 @@
 #include "strata/kernels/fused_gr.hpp"
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/kernels/hc_down_pair.hpp"
+#include "strata/kernels/hc_fold_once.hpp"
 #include "strata/kernels/hc_up_pair.hpp"
 #include "strata/kernels/hc_up_exact_q8.hpp"
 #include "strata/kernels/q8_1_finite.hpp"
@@ -32,7 +33,7 @@ namespace strata::kernels {
 
 bool rdna_gr_enabled();
 void rdna_gr_read_multi(const FusedGrArgs* a, int n_tok, float* scratch, void* stream,
-                        unsigned long long* sb, int si, const uint8_t* exact_up);
+                        unsigned long long* sb, int si, const uint8_t* exact_up, bool* fold_once);
 void rdna_gr_init();
 
 #if defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_HIP_GFX906)
@@ -466,7 +467,31 @@ __device__ __forceinline__ float dot8_exact_q8(uint2 w, float scale, float4 x0, 
     return a;
 }
 
-template <int T, bool A8 = false, bool F16 = false, int Cols = UC, bool Exact = false>
+// T=1 only: match the stock UC16 reduction tree, but do it once in a
+// separate dispatch. Keep the stock path independent for parity testing.
+// Publish the four injection gates after the eight sums of squares in the
+// existing D-float scratch; lo and rs are already public outputs.
+template<int T>
+__global__ void STRATA_GR_LAUNCH_BOUNDS(TH, 2) rdna_gr_fold_once(RdnaGr m) {
+    static_assert(T == 1 && 2 * HC * PR + 3 * HC <= D);
+    __shared__ __align__(16) float rs[HC];
+    const int t = threadIdx.x;
+    const FusedGrArgs& a = m.a[0];
+    if (t < HC) {
+        const float s = m.ss[2 * t] + m.ss[2 * t + 1];
+        const float denom = fmaxf(s / (float) N + a.eps, kGrSubnormalFloor);
+        rs[t] = isfinite(denom) ? rsqrtf(denom) : 0.0f;
+        a.rs[t] = rs[t];
+        m.ss[2 * HC + t] = a.apply ? 2.0f * sigm(a.inj_prev[t] / (float) HC) : 0.0f;
+    }
+    STRATA_HIP_LDS_BARRIER();
+    const float x = hc_fold_once::reduce<PR>(m.part + t, rs) / (float) HC;
+    a.lo[t] = x / (1.0f + __expf(-x));
+    if (t < HC && a.w_inject)
+        a.inject_out[t] = hc_fold_once::reduce<PR>(m.part + LR + t, rs);
+}
+
+template <int T, bool A8 = false, bool F16 = false, int Cols = UC, bool Exact = false, bool Folded = false>
 __device__ __forceinline__ void up_body(const RdnaGr& m, const int bx, const uint8_t* exact_up = nullptr) {
     constexpr int Threads = Cols * HC * 4;
     static_assert(Cols == UC || (Cols == 32 && !A8 && T <= 3));
@@ -515,30 +540,41 @@ __device__ __forceinline__ void up_body(const RdnaGr& m, const int bx, const uin
 #pragma unroll
         for (int u = 0; u < UP_K; ++u) w[u] = ntload(w4 + q + 4 * u);
     }
-    if (t < T * HC) {
-        const int k = t / HC, cs = t - k * HC;
-        const float s = m.ss[k * 2 * HC + 2 * cs] + m.ss[k * 2 * HC + 2 * cs + 1];
-        const float denom = fmaxf(s / (float) N + m.a[k].eps, kGrSubnormalFloor);
-        rs[k][cs] = isfinite(denom) ? rsqrtf(denom) : 0.0f;
-        if (bx == 0) m.a[k].rs[cs] = rs[k][cs];
-        gw[k][cs] = m.a[k].apply ? 2.0f * sigm(m.a[k].inj_prev[cs] / (float) HC) : 0.0f;
-    }
-    STRATA_HIP_LDS_BARRIER();
-    for (int idx = t; idx < T * PR; idx += Threads) {
-        const int k = idx / PR, j = idx - k * PR;
-        // Only CTA zero publishes injection; the final mixer has no such
-        // partials at all. Do not load an unwritten scratch tail.
-        if (j >= LR && (bx != 0 || !m.a[0].w_inject)) continue;
-        const float* p = m.part + (size_t) k * 2 * HC * PR + j;
-        float s = 0.0f;
+    if constexpr (Folded) {
+        static_assert(T == 1 && !A8 && !F16 && Threads == LR);
+        // The preceding dispatch on this stream is the publication
+        // boundary. No grid spin, counters or cross-stream scratch.
+        if (t < HC) {
+            rs[0][t] = m.a[0].rs[t];
+            gw[0][t] = m.ss[2 * HC + t];
+        }
+        lo[0][t] = m.a[0].lo[t];
+    } else {
+        if (t < T * HC) {
+            const int k = t / HC, cs = t - k * HC;
+            const float s = m.ss[k * 2 * HC + 2 * cs] + m.ss[k * 2 * HC + 2 * cs + 1];
+            const float denom = fmaxf(s / (float) N + m.a[k].eps, kGrSubnormalFloor);
+            rs[k][cs] = isfinite(denom) ? rsqrtf(denom) : 0.0f;
+            if (bx == 0) m.a[k].rs[cs] = rs[k][cs];
+            gw[k][cs] = m.a[k].apply ? 2.0f * sigm(m.a[k].inj_prev[cs] / (float) HC) : 0.0f;
+        }
+        STRATA_HIP_LDS_BARRIER();
+        for (int idx = t; idx < T * PR; idx += Threads) {
+            const int k = idx / PR, j = idx - k * PR;
+            // Only CTA zero publishes injection; the final mixer has no such
+            // partials at all. Do not load an unwritten scratch tail.
+            if (j >= LR && (bx != 0 || !m.a[0].w_inject)) continue;
+            const float* p = m.part + (size_t) k * 2 * HC * PR + j;
+            float s = 0.0f;
 #pragma unroll
-        for (int cc = 0; cc < HC; ++cc) s = fmaf(rs[k][cc], p[(2 * cc) * PR] + p[(2 * cc + 1) * PR], s);
-        if (j < LR) {
-            const float x = s / (float) HC;
-            lo[k][j] = x / (1.0f + __expf(-x));
-            if (bx == 0) m.a[k].lo[j] = lo[k][j];
-        } else if (bx == 0 && m.a[0].w_inject != nullptr) {
-            m.a[k].inject_out[j - LR] = s;
+            for (int cc = 0; cc < HC; ++cc) s = fmaf(rs[k][cc], p[(2 * cc) * PR] + p[(2 * cc + 1) * PR], s);
+            if (j < LR) {
+                const float x = s / (float) HC;
+                lo[k][j] = x / (1.0f + __expf(-x));
+                if (bx == 0) m.a[k].lo[j] = lo[k][j];
+            } else if (bx == 0 && m.a[0].w_inject != nullptr) {
+                m.a[k].inject_out[j - LR] = s;
+            }
         }
     }
     STRATA_HIP_LDS_BARRIER();
@@ -606,6 +642,11 @@ __global__ void STRATA_GR_LAUNCH_BOUNDS(TH, 2) rdna_gr_up(RdnaGr m) {
 template <int T>
 __global__ void STRATA_GR_LAUNCH_BOUNDS(TH, 2) rdna_gr_up_exact_q8(RdnaGr m, const uint8_t* exact_up) {
     up_body<T, false, false, UC, true>(m, blockIdx.x, exact_up);
+}
+
+template<int T, bool Exact>
+__global__ void STRATA_GR_LAUNCH_BOUNDS(TH, 2) rdna_gr_up_folded(RdnaGr m, const uint8_t* exact_up) {
+    up_body<T, false, false, UC, Exact, true>(m, blockIdx.x, exact_up);
 }
 
 template <int T, bool F16>
@@ -881,7 +922,7 @@ hc_up_exact_q8::Reader gr_reader() {
 
 template <int T>
 void launch_gr(const RdnaGr& m, cudaStream_t st, unsigned long long* sb, int si, int dev,
-               const uint8_t* exact_up = nullptr) {
+               const uint8_t* exact_up = nullptr, bool* fold_once = nullptr) {
     const bool scaled = m.a[0].s_down != nullptr && m.a[0].s_up != nullptr;
     const auto reader = scaled ? hc_up_exact_q8::Reader{} : gr_reader<T>();
     const bool compact = !m.a[0].w_up;
@@ -951,6 +992,25 @@ void launch_gr(const RdnaGr& m, cudaStream_t st, unsigned long long* sb, int si,
         }
     }
     if (sb) gpu_stamp(sb, si + 1, st);
+    bool folded = false;
+    if constexpr (T == 1 && N == 2048 && LR == 256 && HC == 4) {
+        if (fold_once && hc_fold_once::permitted(reader, rdna_gr_is_gfx1101(dev), m.a[0].up_fp16,
+                                                m.a[0].s_down || m.a[0].s_up, N, HC, LR)) {
+            // Preserve a failed enqueue for the caller's check_fgr_launch;
+            // a later successful dispatch must not hide the failed producer.
+            if (hipPeekAtLastError() != hipSuccess) return;
+            rdna_gr_fold_once<T><<<1, TH, 0, st>>>(m);
+            if (hipPeekAtLastError() != hipSuccess) return;
+            if (use_exact)
+                rdna_gr_up_folded<T, true><<<UB, TH, 0, st>>>(m, exact_up);
+            else
+                rdna_gr_up_folded<T, false><<<UB, TH, 0, st>>>(m, nullptr);
+            if (hipPeekAtLastError() != hipSuccess) return;
+            folded = true;
+            *fold_once = true;
+            strata::dispatch::kernel(strata::dispatch::kHc, 49, 1, LR, D, T);
+        }
+    }
     bool paired_up = false;
     if constexpr (T <= 3 && N == 2048 && LR == 256 && HC == 4) {
         const bool requested = reader.up_pair;
@@ -978,14 +1038,14 @@ void launch_gr(const RdnaGr& m, cudaStream_t st, unsigned long long* sb, int si,
     };
     if constexpr (T == 1 && N == 2048 && LR == 256 && HC == 4) {
         if (use_exact) {
-            rdna_gr_up_exact_q8<T><<<UB, TH, 0, st>>>(m, exact_up);
+            if (!folded) rdna_gr_up_exact_q8<T><<<UB, TH, 0, st>>>(m, exact_up);
             strata::dispatch::kernel(strata::dispatch::kHc, 46, 1, LR, D, T);
             static std::atomic_flag noted = ATOMIC_FLAG_INIT;
             if (!noted.test_and_set(std::memory_order_relaxed))
                 std::fprintf(stderr, "strata HC Up exact Q8: gfx1101 2048x256 T=1\n");
         }
     }
-    if (!use_exact) {
+    if (!use_exact && !folded) {
         if (m.a[0].up_fp16) up(std::true_type{});
         else up(std::false_type{});
     }
@@ -1035,7 +1095,7 @@ void rdna_gr_init() {
 }
 
 void rdna_gr_read_multi(const FusedGrArgs* a, int n_tok, float* scratch, void* stream,
-                        unsigned long long* sb, int si, const uint8_t* exact_up) {
+                        unsigned long long* sb, int si, const uint8_t* exact_up, bool* fold_once) {
     RdnaGr m;
     for (int t = 0; t < n_tok; ++t) m.a[t] = a[t];
     m.part = scratch;
@@ -1051,7 +1111,7 @@ void rdna_gr_read_multi(const FusedGrArgs* a, int n_tok, float* scratch, void* s
     m.vec4_sum = a[0].q8_mixed && rdna_gr_is_gfx1101(dev) && mmvq_env_flag("STRATA_Q81_VEC4", true);
     cudaStream_t st = (cudaStream_t) stream;
     switch (n_tok) {
-        case 1: launch_gr<1>(m, st, sb, si, dev, exact_up); break;
+        case 1: launch_gr<1>(m, st, sb, si, dev, exact_up, fold_once); break;
         case 2: launch_gr<2>(m, st, sb, si, dev); break;
         case 3: launch_gr<3>(m, st, sb, si, dev); break;
         case 4: launch_gr<4>(m, st, sb, si, dev); break;
@@ -1067,7 +1127,7 @@ void rdna_gr_read_multi(const FusedGrArgs* a, int n_tok, float* scratch, void* s
 bool rdna_gr_enabled() { return false; }
 bool rdna_gr_up_fp16_supported() { return false; }
 bool rdna_gr_up_exact_q8_supported(bool) { return false; }
-void rdna_gr_read_multi(const FusedGrArgs*, int, float*, void*, unsigned long long*, int, const uint8_t*) {}
+void rdna_gr_read_multi(const FusedGrArgs*, int, float*, void*, unsigned long long*, int, const uint8_t*, bool*) {}
 void rdna_gr_init() {}
 
 #endif

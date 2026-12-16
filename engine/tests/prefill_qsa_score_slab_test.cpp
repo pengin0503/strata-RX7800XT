@@ -1,5 +1,6 @@
 #include "strata/kernels/qsa_score_stripe.hpp"
 #include "strata/prefill/qsa_score_slab.hpp"
+#include "strata/prefill/qsa_terminal_state.hpp"
 #include "strata/prefill/qsa_rope_layout.hpp"
 
 #include <algorithm>
@@ -115,6 +116,48 @@ void query_suffix() {
     std::printf("%d mixed QSA indexer-query schedules checked\n", schedules);
 }
 
+// The state-only plan is not a depth/length heuristic. A single reader of
+// the final residual, routes or queries defeats it, even on a long prompt.
+void terminal_state() {
+    QsaTerminalUse use{};
+    const auto plan = [&](const char* mode) { return qsa_terminal_plan(mode, 40, 4, use); };
+    for (const char* bad : {"", "01", "10", "true", "2", "-1"}) CHECK(plan(bad).mode < 0);
+    CHECK(plan(nullptr).mode < 0);
+    CHECK(qsa_terminal_plan("1", 39, 4, use).mode < 0);
+    CHECK(qsa_terminal_plan("1", 40, 0, use).mode < 0);
+    CHECK(qsa_terminal_plan("1", 0, 4, use).mode < 0);
+    for (auto flag : {&QsaTerminalUse::residual, &QsaTerminalUse::taps, &QsaTerminalUse::routes,
+                      &QsaTerminalUse::diagnostics, &QsaTerminalUse::split, &QsaTerminalUse::paged,
+                      &QsaTerminalUse::approximate, &QsaTerminalUse::cpu_share}) {
+        use.*flag = true;
+        CHECK(plan("1").mode < 0 && plan("0").mode < 0);
+        use.*flag = false;
+    }
+    const auto a = plan("0"), b = plan("1");
+    CHECK(a.mode == 0 && b.mode == 1);
+    for (int l = 0; l < 40; ++l) {
+        CHECK(!a.state_only(l));
+        CHECK(b.state_only(l) == (l == 39));
+    }
+    // Even without a single attention reader, the existing host-DMA
+    // writeback covers whole pages. A partial first page needs old cells.
+    for (int ps : {1, 4, 16, 128}) for (int start = 0; start <= 2 * ps; ++start) {
+        CHECK(a.needs_prefix(39, start, ps) && b.needs_prefix(35, start, ps));
+        CHECK(b.needs_prefix(39, start, ps) == (start % ps != 0));
+        for (int rows : {1, 2, 3, 4, 7, 128, 8191}) {
+            std::vector<int> host(start + rows + ps, -1), stage(host.size(), -2);
+            for (int i = 0; i < start; ++i) host[i] = i;
+            if (b.needs_prefix(39, start, ps))
+                std::copy_n(host.begin(), ((start + ps - 1) / ps) * ps, stage.begin());
+            for (int i = start; i < start + rows; ++i) stage[i] = i;
+            const int end = ((start + rows + ps - 1) / ps) * ps;
+            std::copy(stage.begin() + start / ps * ps, stage.begin() + end, host.begin() + start / ps * ps);
+            for (int i = 0; i < start + rows; ++i) CHECK(host[i] == i);
+        }
+    }
+    CHECK(b.needs_prefix(39, 123, 0));
+}
+
 void score_stripe() {
     CHECK(!Stripe::eligible(31, 2049, 2049));
     CHECK(!Stripe::eligible(257, 2049, 2049));
@@ -132,6 +175,7 @@ void score_stripe() {
 int main() {
     score_stripe();
     query_suffix();
+    terminal_state();
     CHECK(qsa_pair_reload_layout(0x10000, 0x10000, 4, 2, 512, 256, 512, 256));
     CHECK(qsa_pair_reload_layout(0x10000, 0x40000, 4, 16, 8192, 512, 4096, 256));
     CHECK(!qsa_pair_reload_layout(0x10000, 0x10004, 1, 1, 256, 256, 256, 256));

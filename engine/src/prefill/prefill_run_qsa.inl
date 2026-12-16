@@ -20,14 +20,17 @@
                     pt.mark(kPfQsa, cs);
                     if (!native_proj(m.gemm, wk, m.mixed_h, m.Kc, T, v.name("attn_k.weight"), err)) return false;
                     if (!native_proj(m.gemm, wv, m.mixed_h, m.Vc, T, v.name("attn_v.weight"), err)) return false;
-                    // KVA: the query projections have no consumer when only the KV/indexer state advances
-                    if (!kva_state_only && !native_proj(m.gemm, wq, m.mixed_h, m.Qf, T, v.name("attn_q.weight"), err)) return false;
+                    const bool state_only = kva_state_only || terminal.state_only(l);
+                    if (!state_only) {
+                        if (!native_proj(m.gemm, wq, m.mixed_h, m.Qf, T, v.name("attn_q.weight"), err)) return false;
+                        if (l == terminal.layer) terminal_q = T;
+                    }
                     pt.mark(kPfQsaIdxG, cs);   // STRATA_PREFILL_TIMING: "qsa proj" is the k, v and q projections
                     if (!bf16_proj(m.gemm, wik, m.mixed_bf, m.idx_raw, T, v.name("indexer.k_proj.weight"), err, 0, m.mixed_bf_lo)) return false;
                     // Keys always cover the full chunk. For a mixed chunk the
                     // indexer query has no user before the first scored batch.
                     auto query = qsa_query_span(p0, T, dense_qsa_all ? T : 0, N, kIdxQW);
-                    if (!kva_state_only && !dense_qsa_all) {
+                    if (!state_only && !dense_qsa_all) {
                         bool projected = false;
 #if defined(STRATA_USE_HIP) && defined(STRATA_WMMA_GFX11) && defined(__linux__)
                         if (query_dead && !tp_on && m.mixed_bf && m.q_idx && wiq->resident && wiq->data &&
@@ -60,7 +63,7 @@
                     // KV streaming: this layer's cells [0, p0) come in from the host copy to the staging pool, and the
                     // chunk's cells go to the host copy, the staging pool, and the VRAM slots of resident blocks
                     const bool staged = !m.kv_paged && st.kv_mode == 1;
-                    if (staged) {
+                    if (staged && terminal.needs_prefix(l, p0, s.page_size)) {
                         pt.mark(kPfKvStage, cs);
                         if (kv_pending == qsa_index) {
                             if (cudaStreamWaitEvent(cs, m.kv_ready, 0) != cudaSuccess) {
@@ -82,16 +85,16 @@
                     // about 0.24 GB/s, 50 us a prompt token); STRATA_KV_HOST_DMA=0 gives the kernel's stores back.
                     run_qsa_kv_append(m, st, s, T, p0, staged, cs);
                     if (staged) pf_step("reading the prompt (batched, step sync): the K/V append at layer", l);
-                    if (!run_qsa_q_and_indexer_prep(m, st, s, wqn, wiqn, wikn, T, p0, cs, query, pt, err, {m.steps_host.data(), m.steps_dev})) return false;
-                    // KVA: the KV pages and the indexer's keys/pool are complete for this chunk.  Nothing that
-                    // reads them (query side, selection, attention, output projection, the MoE half) has a
-                    // consumer left, so the layer ends here.
-                    if (kva_state_only) {
+                    if (l == terminal.layer) terminal_kv = T;
+                    if (!state_only) run_qsa_query_prep(m, st, wqn, wiqn, T, p0, cs, query);
+                    if (!run_qsa_indexer_append(m, st, s, wikn, T, p0, cs, pt, err, {m.steps_host.data(), m.steps_dev})) return false;
+                    if (l == terminal.layer) terminal_idx = T;
+                    // Both state-only paths end here. Unlike KVA, the terminal
+                    // path always uses the exact preceding block's residual.
+                    if (state_only) {
                         ++qsa_index;
                         if (!kv_prefetch_after(l + 1, qsa_index)) return false;
-                        // no expert is consumed here: release the stream entries so the issuer cannot stall
-                        consumed = std::max(consumed, seq_start[(size_t) l + 1]);
-                        give_back(consumed);
+                        release_skipped_layer(l);
                         break;
                     }
                     pt.mark(kPfQsaSel, cs);

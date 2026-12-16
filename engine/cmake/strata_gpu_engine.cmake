@@ -1147,6 +1147,9 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
         ENVIRONMENT "STRATA_GR_RDNA=1;STRATA_RDNA_GR_STREAM=$<BOOL:${hc_mode}>;STRATA_RDNA_GR_FINE_UP=$<EQUAL:${hc_mode},2>")
     endforeach()
     foreach(vec4 IN ITEMS 0 1)
+      add_test(NAME hc_fold_once_parity_vec4_${vec4} COMMAND hc_fp16_parity --fold-once)
+      set_tests_properties(hc_fold_once_parity_vec4_${vec4} PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 90
+        ENVIRONMENT "STRATA_GR_RDNA=1;STRATA_RDNA_GR_STREAM=0;STRATA_RDNA_GR_FINE_UP=0;STRATA_Q81_VEC4=${vec4}")
       add_test(NAME hc_up_exact_q8_parity_vec4_${vec4} COMMAND hc_fp16_parity --exact-q8)
       set_tests_properties(hc_up_exact_q8_parity_vec4_${vec4} PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 90
         ENVIRONMENT "STRATA_GR_RDNA=1;STRATA_RDNA_GR_STREAM=0;STRATA_RDNA_GR_FINE_UP=0;STRATA_Q81_VEC4=${vec4}")

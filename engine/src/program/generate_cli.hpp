@@ -253,6 +253,18 @@ struct Options {
     int cvec_mode = 1;                // 0 = project, 1 = add
     int cvec_single = -1;
     std::string script_ban_file;
+
+    // A native one-shot's first verifier input is the final prompt ID.
+    // All earlier rows are conditioning only, never logits or draft inputs.
+    bool permits_state_only_prefill(int64_t rows) const {
+        return !serve && !vision && batch == 0 && peer_device < 0 && !native_dense_gguf.empty() &&
+            !keep_canonical && kv == "int8" && rows > 0 && rows == (int64_t) tokens.size() - 1 &&
+            spec >= 2 && mtp_max_t == 1 && mtp.empty() && draft.empty() && suffix_draft == 0 &&
+            lookup_chain == 0 && lookup_max_t == 0 && spec_oracle.empty() && spec_follow.empty() &&
+            spec_corrupt == 0 && pipeline_windows <= 0 && !stage_timing &&
+            dump_layers.empty() && dump_halves.empty() && dump_routing.empty() && dump_mixed.empty() &&
+            dump_residual.empty() && dump_final_r.empty() && dump_logits.empty();
+    }
 };
 
 inline bool load_script_ban_file(const std::string& path, int64_t n_vocab, std::vector<float>& out,

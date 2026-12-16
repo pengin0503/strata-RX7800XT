@@ -39,7 +39,7 @@
 namespace strata::kernels {
 bool rdna_gr_enabled();
 void rdna_gr_read_multi(const FusedGrArgs* a, int n_tok, float* scratch, void* stream,
-                        unsigned long long* sb, int si, const uint8_t* exact_up);
+                        unsigned long long* sb, int si, const uint8_t* exact_up, bool* fold_once);
 void rdna_gr_init();
 }  // namespace strata::kernels
 
@@ -226,7 +226,7 @@ static int gr_variant_for(GrReadDevice device) {
 // One read of at most kFusedGrMaxT tokens: the kernels below are built for that many (the instantiations, the shared
 // memory, the by-value launch argument), whatever the window is.
 static bool fused_gr_read_multi_slice(const FusedGrArgs* a, int n_tok, float* xn_scratch, void* stream,
-                                      unsigned long long* stamp_buf, int stamp_i0, int window_rows) {
+                                      unsigned long long* stamp_buf, int stamp_i0, int window_rows, bool* fold_once = nullptr) {
     if (a == nullptr || n_tok < 1 || n_tok > kFusedGrMaxT || xn_scratch == nullptr) {
         std::fprintf(stderr, "fused_gr_read_multi: invalid arguments\n");
         std::exit(1);
@@ -275,7 +275,7 @@ static bool fused_gr_read_multi_slice(const FusedGrArgs* a, int n_tok, float* xn
         return q8;
     }
     if (rdna_gr_enabled()) {
-        rdna_gr_read_multi(m.a, n_tok, xn_scratch, stream, stamp_buf, stamp_i0, exact_up);
+        rdna_gr_read_multi(m.a, n_tok, xn_scratch, stream, stamp_buf, stamp_i0, exact_up, fold_once);
         check_fgr_launch("fused_gr_read_multi rdna");
         return q8;
     }
@@ -458,8 +458,11 @@ void fused_gr_v3_print_resources() {
 #endif
 }
 bool fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, void* stream, unsigned long long* stamp_buf,
-                         int stamp_i0) {
-    if (n_tok <= kFusedGrMaxT) return fused_gr_read_multi_slice(a, n_tok, xn_scratch, stream, stamp_buf, stamp_i0, n_tok);
+                         int stamp_i0, bool* fold_once) {
+    if (fold_once) *fold_once = false;
+    if (n_tok <= kFusedGrMaxT)
+        return fused_gr_read_multi_slice(a, n_tok, xn_scratch, stream, stamp_buf, stamp_i0, n_tok,
+                                         n_tok == 1 ? fold_once : nullptr);
     if (n_tok > kFusedGrWideT || a == nullptr || xn_scratch == nullptr) {
         std::fprintf(stderr, "fused_gr_read_multi: invalid arguments (%d tokens)\n", n_tok);
         std::exit(1);

@@ -59,6 +59,11 @@ isolates dead indexer-query rows in mixed Prefill and repeated GDN state–key
 products in split verification. Check the dispatched rows and exact outputs
 before crediting any change in TTFT or Decode throughput.
 
+The [live-compute follow-up](research/SWIFT_LIVE_COMPUTE_R14_2026_12_16.md)
+separates terminal-layer history-only Prefill, shared low-rank HC input,
+and one-shot final commit removal. Check each receipt and exact output
+before any default change.
+
 
 ## Swift cache and kernel validation — 2026-12-15
 

@@ -4,7 +4,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
-#include <set>
+#include <map>
 
 namespace strata::core {
 
@@ -74,17 +74,24 @@ private:
 template <typename Exec>
 class VerifyReplayHeads {
 public:
-    void remember(Exec exec, bool bitplane) {
-        if (bitplane) lazy_.insert(exec);
+    // HC coverage belongs to this executable, not to the capture thread:
+    // eager capture of a different QSA selector may never be replayed.
+    void remember(Exec exec, bool bitplane, bool folded = false) {
+        if (bitplane || folded) flags_[exec] = {bitplane, folded};
         else forget(exec);
     }
-    void forget(Exec exec) { if (!lazy_.empty()) lazy_.erase(exec); }
-    void begin(Exec exec) { pending_ = !lazy_.empty() && lazy_.count(exec) != 0; }
-    bool pending() const { return pending_; }
-    void materialized() const { pending_ = false; }
+    void forget(Exec exec) { if (!flags_.empty()) flags_.erase(exec); }
+    void begin(Exec exec) {
+        const auto it = flags_.find(exec);
+        current_ = it == flags_.end() ? Flags{} : it->second;
+    }
+    bool pending() const { return current_.lazy; }
+    bool folded() const { return current_.folded; }
+    void materialized() const { current_.lazy = false; }
 private:
-    std::set<Exec> lazy_;
-    mutable bool pending_ = false;
+    struct Flags { bool lazy = false, folded = false; };
+    std::map<Exec, Flags> flags_;
+    mutable Flags current_{};
 };
 
 inline uint32_t verify_nonfinite_mask(const volatile uint32_t* flags, int rows, int blocks) {

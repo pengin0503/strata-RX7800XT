@@ -361,6 +361,67 @@ class SwiftBench(SwiftFiles):
         self.assertEqual(env_a["STRATA_SHELF_QSA_DENSE"], "1")
         self.assertIn("qsa-query-suffix", bench.PLAIN_ONLY_ARMS)
 
+    def test_terminal_prefill_requires_full_kv_but_no_candidate_queries_or_experts(self):
+        prefix = "strata prefill: QSA terminal state "
+        def receipt(mode, pos, rows):
+            live = rows if mode == 0 else 0
+            return (prefix + f"mode={mode} layer=39 pos={pos} rows={rows} kv={rows} "
+                             f"indexer={rows} query={live} moe={live}")
+        base = "strata prefill: KV comparison chunks=16384,16383\n"
+        a = base + "\n".join((receipt(0, 0, 16384), receipt(0, 16384, 16383)))
+        b = base + "\n".join((receipt(1, 0, 16384), receipt(1, 16384, 16383)))
+        need = dict(chunks=[16384, 16383], layer=39)
+        check = bench.qsa_terminal_state_evidence
+        self.assertEqual(check(a, "A", 32768), need)
+        self.assertEqual(check(b, "B", 32768), need)
+        for bad in (b.replace("kv=16383", "kv=16382"), b.replace("indexer=16384", "indexer=16385"),
+                    b.replace("query=0", "query=1", 1), b.replace("moe=0", "moe=1", 1),
+                    b.replace("layer=39", "layer=38", 1), b.replace("pos=16384", "pos=16383"),
+                    b + "\n" + receipt(1, 0, 16384), b.splitlines()[0], "\n".join(b.splitlines()[:2])):
+            with self.assertRaises(ValueError):
+                check(bad, "B", 32768)
+        self.assertRaises(ValueError, check, b, "A", 32768)
+        self.assertIn("qsa-terminal-state", bench.PLAIN_ONLY_ARMS)
+
+    def test_terminal_verify_commit_is_only_the_actual_last_multitoken_window(self):
+        prefix = "strata generate: terminal verify commit "
+        a = prefix + "mode=0 reason=budget rows=3 keep=3 before=62 emitted=2"
+        b = a.replace("mode=0", "mode=1")
+        totals = dict(width=3, rounds=30, drafts=56)
+        check = bench.terminal_verify_commit_evidence
+        self.assertEqual(check(a, "A", 64, totals), check(b, "B", 64, totals))
+        for bad in ("", b + "\n" + b, b.replace("rows=3", "rows=1"),
+                    b.replace("keep=3", "keep=1"), b.replace("before=62", "before=61"),
+                    b.replace("emitted=2", "emitted=0"), b.replace("reason=budget", "reason=eos")):
+            with self.assertRaises(ValueError):
+                check(bad, "B", 64, totals)
+        self.assertRaises(ValueError, check, b, "A", 64, totals)
+        self.assertEqual(check(b.replace("budget", "eos"), "B", 64, totals, allow_eos=True)["reason"], "eos")
+        arm = "terminal-verify-commit"
+        ea, eb = bench.arm_env(arm)
+        self.assertEqual(eb, ea | {"STRATA_TERMINAL_VERIFY_COMMIT": "1"})
+        p = {"speculation": totals, "accepted_per_round": [1, 2, 27], "draft_sources": {}}
+        m = p | {"terminal_verify_commit": check(b, "B", 64, totals)}
+        bench.candidate_pair(arm, m, m)
+        with self.assertRaises(ValueError):
+            bench.candidate_pair(arm, m, m | {"terminal_verify_commit": m["terminal_verify_commit"] | {"keep": 2}})
+
+    def test_hc_fold_once_requires_a_complete_true_t1_window(self):
+        arm = "hc-fold-once"
+        tag = "strata HC fold once: gfx1101 2048x256 T=1 layers=40 halves=80"
+        dispatch = lambda side, diag: bench.measured_candidate_dispatch(arm, side, diag, 95324)
+        self.assertFalse(dispatch("A", ""))
+        self.assertTrue(dispatch("B", tag))
+        for side, diag in (("A", tag), ("B", ""), ("B", tag.replace("T=1", "T=3")),
+                           ("B", tag.replace("halves=80", "halves=79")), ("B", tag + "\n" + tag)):
+            with self.assertRaises(ValueError):
+                dispatch(side, diag)
+        a, b = bench.arm_env(arm)
+        self.assertEqual(b, a | {"STRATA_RDNA_GR_FOLD_ONCE": "1"})
+        self.assertEqual(a["STRATA_RDNA_GR_FOLD_ONCE"], "0")
+        self.assertEqual(a["STRATA_HC_EXACT_FP16"], "0")
+        self.assertIn(arm, bench.PLAIN_ONLY_ARMS)
+
     def test_gdn_replay_prefix_requires_recorded_windows_and_matched_commits(self):
         arm = "gdn-replay-prefix"
         commits = "strata GDN: recorded-factor multi-row decode commits=6"
@@ -1582,7 +1643,7 @@ print(f"strata PLE image: offset=0 tokens=4096 native=1 f16=0 low=0 expanded={3*
                 opts.extend(["--compute-card", "card2"])
             if arm == "nibble-layer":
                 opts.extend(["--nibble-layer", "4"])
-            if arm in ("mtp-q4-ordered", "gdn-replay-prefix"):
+            if arm in ("mtp-q4-ordered", "gdn-replay-prefix", "terminal-verify-commit"):
                 opts.extend(["--max-new", "8"])
             if arm in ("ple-copy", "ple-q8-transfer", "ple-q8-image", "ple-q8-groups", "ple-compact-plan",
                        "ple-dense-read", "mtp-lookup-handoff", "qsa-pair-reload", "h11p-iq3-wide", "gdn-register-l2", "pf-draft-rows", "pf-draft-hc-view"):
@@ -1596,7 +1657,7 @@ print(f"strata PLE image: offset=0 tokens=4096 native=1 f16=0 low=0 expanded={3*
                 self.paths["tokens"].write_text("2 " * 32768)
                 opts.extend(["--expert-cache-slots", "4000", "--max-context", "40960"])
             if arm in ("kv-paged-prefill", "kv-page-candidates", "hc-up-exact-q8", "hc-up-compact-q8",
-                       "gdn-replay-prefix"):
+                       "gdn-replay-prefix", "terminal-verify-commit", "hc-fold-once"):
                 opts.extend(["--expert-cache-slots", "4000"])
             if arm == "qsa-score-slab":
                 opts.extend(["--expert-cache-slots", "4000", "--max-context", "131072"])

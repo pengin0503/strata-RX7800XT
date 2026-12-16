@@ -1,7 +1,7 @@
 // engine/src/prefill/prefill_run.inl - Prefill::run_impl outer driver including modular chunk/mixer/MoE/epilogue blocks.
 // Supports both RX 7800 XT (gfx1101 / ROCm HIP via hip_compat/cuda_runtime.h) and NVIDIA CUDA (sm_60..sm_120):
 // zero per-chunk/per-half host heap allocations, native async stream transfers.
-bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err) {
+bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err, Output output) {
     err.clear();
     // force_chunk is for this run only: taken before any early return can leave it to the next one
     const int64_t forced = hand_in_ == nullptr ? std::exchange(force_chunk_, 0) : 0;
@@ -320,6 +320,36 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
     const bool run_dump_moe_all = run_dump_moe != nullptr && env_cfg::dump_moe_layer_all();
     const int run_dump_moe_idx = run_dump_moe != nullptr ? env_cfg::dump_moe_layer_index() : -1;
 
+    // The native one-shot conditions on prompt[:-1]. Its final prompt ID is
+    // evaluated separately, not from m.R. No layer follows the last QSA, so
+    // only its K/V and indexer state survive unless a caller consumes rows.
+    // Freeze the decision before any KV prefetch or expert job is planned.
+    const QsaTerminalPlan terminal = [&]() -> QsaTerminalPlan {
+        if (output != Output::ConditioningStateOnly) return {};
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+        const char* opt = std::getenv("STRATA_PF_QSA_TERMINAL_STATE");
+        if (!opt || N != 2048 || g.n_layers != 40 || g.qsa_interval != 4 || !g.has_indexer() ||
+            !strata::kernels::cpu::expert_layout().native || pos0 != 0 || !tokens || embd_rows) return {};
+        cudaDeviceProp prop{};
+        if (!cached_device_properties(m.device, prop) || !strata::kernels::gfx_arch_is(prop.gcnArchName, "gfx1101"))
+            return {};
+        return qsa_terminal_plan(opt, g.n_layers, g.qsa_interval, {
+            .residual = on_chunk || on_stage_chunk || env_cfg::prefill_dump_r_path() || env_cfg::prefill_dump_r_all_path(),
+            .taps = on_taps || !tap_layers_.empty(),
+            .routes = on_routes || run_dbg_feat_path || run_dbg_route_ovr_path || run_dump_moe,
+            .diagnostics = dbg_nan || run_dbg_cpu_gate || run_force_slow_layer || run_sel_overlap || run_idx_fp16_check ||
+                run_qsa_dump || run_hc_upmix_checks > 0 || run_cvec_fuse_checks > 0 || env_cfg::f16_range() ||
+                std::getenv("STRATA_COLD_TRACE") || strata::kernels::qsa_two_pass_on(),
+            .split = LB != 0 || LE != g.n_layers || next_ || hand_in_ || m.pp,
+            .paged = m.kv_paged,
+            .approximate = kva.on || kva.capture,
+            .cpu_share = run_cpu_share_env != 0.0,
+        });
+#else
+        return {};
+#endif
+    }();
+
     // Hoisted streamed-expert plan scratch (zero per-chunk heap reallocations across 16K-192K prefills).
     struct StreamEntry { int32_t l, e; const uint8_t* blob; int job; };
     std::vector<StreamEntry> seq;
@@ -335,6 +365,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         #include "prefill_run_chunk_setup.inl"
         if (kv_compare_chunks) kv_chunk_shape.push_back(T);
         #include "prefill_run_issuer.inl"
+        int64_t terminal_kv = 0, terminal_idx = 0, terminal_q = 0, terminal_moe = 0;
         auto pf_step = [&](const char* what, int64_t layer) {
             if (!step_sync) return;
             core::progress_at(what, layer, p0);
@@ -421,8 +452,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             for (int half = 0; half < 2; ++half) {
                 if (kva_moe_only && half == 1) {
                     normed = false;
-                    consumed = std::max(consumed, seq_start[(size_t) l + 1]);
-                    give_back(consumed);
+                    release_skipped_layer(l);
                     break;
                 }
                 // ---- the hyper-connection read of this half (zero-alloc static weight names)
@@ -531,7 +561,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 }
                 if (!upmixed && !bf16_proj(m.gemm, wu, m.lo16, m.gated, T, su, err, 0, m.lo16_lo, 0, m.cs)) return false;
                 pt.mark(kPfHcInj, cs);
-                if (!hcd && !bf16_proj(m.gemm, wi, m.xn16, m.inj, T, si, err, 0, m.xn16_lo, ldx != D ? ldx : 0, m.cs, xf16)) return false;
+                // A fused HC Down+inject still runs unmodified. Its separate
+                // inject projection is dead when no gr_write will consume it.
+                if (!hcd && !terminal.state_only(l) &&
+                    !bf16_proj(m.gemm, wi, m.xn16, m.inj, T, si, err, 0, m.xn16_lo, ldx != D ? ldx : 0, m.cs, xf16)) return false;
                 pt.mark(kPfHcMix, cs);
                 if (!upmixed) {
                     if (run_gr_unfused) {
@@ -558,8 +591,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                        kva_state_only, kva_gdn_norm, cs, pt, err)) return false;
                     ++gdn_index;
                     if (kva_state_only) {
-                        consumed = std::max(consumed, seq_start[(size_t) l + 1]);
-                        give_back(consumed);
+                        release_skipped_layer(l);
                         break;
                     }
                 } else if (half == 0) {
@@ -617,6 +649,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     else
                         moe_combine(m.Dm, m.slot_dev, m.w, m.shared, m.sg, m.bo, T, m.cs,
                                     use_mmq && !fused_l && !fz_staged_l && lay.native && lay.fmt[(size_t) l].tail_off ? m.row_sd : nullptr);
+                    if (l == terminal.layer) terminal_moe = T;
                     // debug: STRATA_DBG_NAN=1 reports the first layer of a chunk whose MoE produced non-finite values
                     if (dbg_nan) {
                         auto bad = [&](const float* d, int64_t n_el) {
@@ -722,6 +755,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             }
         }
         #include "prefill_run_handoff.inl"
+        if (terminal.mode >= 0)
+            std::fprintf(stderr, "strata prefill: QSA terminal state mode=%d layer=%lld pos=%lld rows=%lld "
+                                 "kv=%lld indexer=%lld query=%lld moe=%lld\n",
+                         terminal.mode, (long long) terminal.layer, (long long) p0, (long long) T,
+                         (long long) terminal_kv, (long long) terminal_idx, (long long) terminal_q, (long long) terminal_moe);
         if (on_chunk || on_stage_chunk) {
             const auto toc = Clock::now();
             if (cudaStreamSynchronize(m.cs) != cudaSuccess) {

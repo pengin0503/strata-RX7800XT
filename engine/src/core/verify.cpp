@@ -60,6 +60,7 @@
 #include "strata/kernels/elementwise.hpp"
 #include "strata/kernels/qsa_prompt_attn.hpp"
 #include "strata/kernels/fused_gr.hpp"
+#include "strata/kernels/hc_fold_once.hpp"
 #include "strata/kernels/route_prior.hpp"
 #include "strata/kernels/cvec.hpp"
 #include "strata/kernels/gr.hpp"
@@ -777,6 +778,15 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         strata::core::sota_verify_emit_telemetry_once("verify", &sota_plan);
     }
 #endif
+    // Only a successfully completed replay counts. Captured but unused
+    // variants, errors and the recursive megakernel retry above do not.
+    if (T == 1 && !pre && replay_heads_.folded()) {
+        static const bool logged = [] {
+            std::fprintf(stderr, "strata HC fold once: gfx1101 2048x256 T=1 layers=40 halves=80\n");
+            return true;
+        }();
+        (void) logged;
+    }
     return true;
 }
 

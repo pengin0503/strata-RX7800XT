@@ -25,7 +25,7 @@
             for (int64_t l = LB; l < LE; ++l) {
                 seq_start[(size_t) l] = seq.size();
                 if (ps_on) m.pp->pseq_start[(size_t) l] = m.pp->pseq.size();
-                if (kva_skips_layer(l)) continue;   // no transfer for a layer whose MoE half is skipped
+                if (terminal.state_only(l) || kva_skips_layer(l)) continue;   // no transfer for a layer whose MoE half is skipped
                 for (int32_t e = 0; e < m.g->n_expert; ++e) {
                     if (m.host_res && m.cache && m.host_res[(size_t) l * m.g->n_expert + e] >= 0) continue;
                     if (m.pp && m.pp->peer && m.pp->peer->has(l, e)) continue;   // multi-GPU: computed on (or read from) the peer
@@ -278,6 +278,13 @@
             given_upto = upto;
             if (threaded_issue) a_consumed.store(upto, std::memory_order_release);
             else issue_until(upto + (size_t) m.ring);
+        };
+        // A state-only layer reserved no expert slots. Staged chunks
+        // don't build seq_start at all, even for a skipped layer.
+        auto release_skipped_layer = [&](int64_t layer) {
+            if (!stream_all) return;
+            consumed = std::max(consumed, seq_start[(size_t) layer + 1]);
+            give_back(consumed);
         };
         if (ps_on && m.pp != nullptr && m.pp->RP > 0) {
             int pd = 0;

@@ -148,7 +148,7 @@ inline int vr_env_qil() noexcept {
 #endif
 }  // namespace
 
-bool Verifier::record_window(int T, cudaStream_t cs, bool& bitplane, std::string& err) {
+bool Verifier::record_window(int T, cudaStream_t cs, bool& bitplane, std::string& err, bool* hc_folded) {
     bitplane = false;
     using namespace strata::kernels;
     const ModelGeometry& g = *g_;
@@ -465,6 +465,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, bool& bitplane, std::string
     const bool fuse_nr_id = nat_qsa && nat_rope && native_norm_rope_usable((int) ID, (int) s.n_rot);
 
     // ---------------------------------------------------------------- pre(l, group): up to the ring
+    hc_fold_once::Receipt fold_receipt;
+    const bool request_fold = hc_folded && T == 1 && hc_fold_once::requested(
+        std::getenv("STRATA_RDNA_GR_FOLD_ONCE"), T, batch_rec_, lb_, le_, g.n_layers);
     auto pre = [&](int64_t l, int grp, int64_t step_idx, bool clear_pending = false) -> bool {
         const int tb = tb_[grp], te = te_[grp], n = te - tb;
         stamp(l, 0, grp);
@@ -633,8 +636,12 @@ bool Verifier::record_window(int T, cudaStream_t cs, bool& bitplane, std::string
                 }
             }
             if (strata::kernels::fused_gr_read_persist(fa, n, cs)) return false;   // STRATA_HC_PERSIST=1; q8_mixed is never set there
-            return fused_gr_read_multi(fa, n, xn_ + (size_t) tb * HC * N, cs, (prof_on_ && grp == 0) ? prof_ : nullptr,
-                                (int) (l * kProfPer + (half == 0 ? 27 : 30)));
+            bool folded = false;
+            const bool packed = fused_gr_read_multi(fa, n, xn_ + (size_t) tb * HC * N, cs,
+                (prof_on_ && grp == 0) ? prof_ : nullptr, (int) (l * kProfPer + (half == 0 ? 27 : 30)),
+                request_fold ? &folded : nullptr);
+            if (folded) fold_receipt.record(l, half);
+            return packed;
         };
         const bool q8_attn = gr_read_group(0, pending, inj2_, inj_);   // true: xq_ holds mixed's q8_1 (STRATA_QFUSE)
         {   // measurement only: STRATA_DUMMY_NODES=k adds k empty kernel nodes per layer (what one node costs in a window)

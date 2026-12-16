@@ -7,6 +7,7 @@
 #include "strata/prefill/copy_events.hpp"
 #include "strata/prefill/paged_kv.hpp"
 #include "strata/prefill/qsa_score_slab.hpp"
+#include "strata/prefill/qsa_terminal_state.hpp"
 #include "strata/prefill/timer_marks.hpp"
 #include "strata/prefill/mmq_ids_margin.hpp"
 #include "strata/core/run_manifest.hpp"

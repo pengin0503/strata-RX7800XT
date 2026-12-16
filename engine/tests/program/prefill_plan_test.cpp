@@ -4,6 +4,7 @@
 #include <vector>
 
 #include "strata/program/prefill_plan.hpp"
+#include "../../src/program/generate_cli.hpp"
 
 using namespace strata::program::prefill_plan;
 
@@ -31,6 +32,38 @@ int main() {
             CHECK(conditioning_rows(prompt, limit, true) == (partial ? -1 : all));
             CHECK(conditioning_rows(prompt, limit, false) == (partial ? limit : all));
         }
+    }
+    // Only the native one-shot may declare these exact prompt rows dead.
+    // A drafter, extra window or output request keeps the ordinary contract.
+    {
+        using strata::program::Options;
+        Options o;
+        o.tokens.resize(8192);
+        o.native_dense_gguf.emplace_back("swift.gguf");
+        o.spec = 5; o.mtp_max_t = 1; o.suffix_draft = 0; o.lookup_max_t = 0; o.kv = "int8";
+        CHECK(o.permits_state_only_prefill(8191));
+        CHECK(!o.permits_state_only_prefill(8190) && !o.permits_state_only_prefill(8192));
+        for (auto field : {&Options::serve, &Options::vision, &Options::keep_canonical, &Options::stage_timing}) {
+            o.*field = true;
+            CHECK(!o.permits_state_only_prefill(8191));
+            o.*field = false;
+        }
+        for (auto field : {&Options::mtp, &Options::draft, &Options::spec_oracle, &Options::spec_follow,
+                           &Options::dump_layers, &Options::dump_halves, &Options::dump_routing, &Options::dump_mixed,
+                           &Options::dump_residual, &Options::dump_final_r, &Options::dump_logits}) {
+            o.*field = "file";
+            CHECK(!o.permits_state_only_prefill(8191));
+            (o.*field).clear();
+        }
+        for (auto field : {&Options::mtp_max_t, &Options::suffix_draft, &Options::lookup_max_t, &Options::lookup_chain,
+                           &Options::batch, &Options::peer_device, &Options::spec_corrupt, &Options::pipeline_windows}) {
+            const int old = o.*field;
+            o.*field = 2;
+            CHECK(!o.permits_state_only_prefill(8191));
+            o.*field = old;
+        }
+        o.native_dense_gguf.clear();
+        CHECK(!o.permits_state_only_prefill(8191));
     }
     // #2824: 2x RTX 3060, 32 GB, IQ2_XS: the experts total 33.0 GiB, the GPU caches 13.84, the RAM copy 12.0 of the rest
     Host h;

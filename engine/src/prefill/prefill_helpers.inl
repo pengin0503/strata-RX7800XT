@@ -540,10 +540,8 @@ inline bool check_paged_kv(const core::SessionState& ss, std::string& err) {
 }
 
 template <typename ImplT>
-bool run_qsa_q_and_indexer_prep(ImplT& m, const core::QsaState& st, const strata::kernels::QsaShapes& s,
-                                const core::WeightRef* wqn, const core::WeightRef* wiqn, const core::WeightRef* wikn,
-                                int64_t T, int64_t p0, cudaStream_t cs, QsaQuerySpan query, PfTimer& pt,
-                                std::string& err, strata::prefill::PrefillQsaStepView view) {
+void run_qsa_query_prep(ImplT& m, const core::QsaState& st, const core::WeightRef* wqn, const core::WeightRef* wiqn,
+                        int64_t T, int64_t p0, cudaStream_t cs, QsaQuerySpan query) {
     if (qsa_fuse_nr()) {
         rms_rope_rows(m.Qf, kQFull, 2 * kHeadDim, m.q, kQW, (const float*) wqn->data, T, kNHead, kHeadDim, EPS, p0,
                       strata::kernels::rope_scaling(), cs);
@@ -563,6 +561,12 @@ bool run_qsa_q_and_indexer_prep(ImplT& m, const core::QsaState& st, const strata
             rope(q, query.rows, kIdxQHeads, kIdxK, kIdxQW, query.pos, strata::kernels::rope_scaling(), cs);
         }
     }
+}
+
+template <typename ImplT>
+bool run_qsa_indexer_append(ImplT& m, const core::QsaState& st, const strata::kernels::QsaShapes& s,
+                            const core::WeightRef* wikn, int64_t T, int64_t p0, cudaStream_t cs, PfTimer& pt,
+                            std::string& err, strata::prefill::PrefillQsaStepView view) {
     const strata::kernels::QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos};
     pt.mark(kPfQsaIdx, cs);
     try {

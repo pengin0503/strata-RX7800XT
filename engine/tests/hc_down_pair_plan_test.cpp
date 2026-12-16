@@ -2,7 +2,10 @@
 #include "strata/kernels/hc_down_pair.hpp"
 #include "strata/kernels/hc_up_pair.hpp"
 #include "strata/kernels/hc_up_exact_q8.hpp"
+#include "strata/kernels/hc_fold_once.hpp"
 #include <array>
+#include <cstring>
+#include <cmath>
 #include <random>
 #include <cstdint>
 #include <cstdio>
@@ -143,7 +146,64 @@ static void check_exact_up() {
 
 }
 
+static void check_fold_once() {
+    namespace fold = strata::kernels::hc_fold_once;
+    using strata::kernels::hc_up_exact_q8::Reader;
+    check(!fold::requested(nullptr, 1, false, 0, 40, 40), "fold default off");
+    for (const char* flag : {"", "0", "true", "10", "1x", " 1"})
+        check(!fold::requested(flag, 1, false, 0, 40, 40), "strict fold flag");
+    for (int rows = 0; rows <= 16; ++rows) {
+        check(fold::requested("1", rows, false, 0, 40, 40) == (rows == 1), "full T=1 window only");
+        check(!fold::requested("1", rows, true, 0, 40, 40), "no batch");
+    }
+    check(!fold::requested("1", 1, false, 1, 40, 40) && !fold::requested("1", 1, false, 0, 39, 40) &&
+          !fold::requested("1", 1, false, 0, 48, 48), "no stage subset or other shape");
+    for (unsigned flags = 0; flags < 128; ++flags) {
+        const Reader reader{bool(flags & 1), bool(flags & 2), bool(flags & 4), bool(flags & 8)};
+        check(fold::permitted(reader, !(flags & 16), flags & 32, flags & 64, 2048, 4, 256) == !flags,
+              "incompatible HC readers must not enter fold path");
+    }
+    check(!fold::permitted({}, true, false, false, 2560, 4, 320), "non-Swift shape");
+    fold::Receipt receipt;
+    for (int h : {1, 0}) for (int l = 39; l >= 0; --l) {
+        check(!receipt.complete(), "partial receipt, missing half or layer");
+        receipt.record(l, h);
+    }
+    check(receipt.complete(), "all 80 calls");
+    for (auto bad : std::array<std::array<int,2>,5>{{{0,1},{-1,1},{40,0},{1,-1},{1,2}}}) {
+        auto copy = receipt;
+        copy.record(bad[0], bad[1]);
+        check(!copy.complete(), "duplicate or out-of-range call");
+    }
+    // The fixture uses the production FP32 fold but an independent reader
+    // layout and FMA recurrence. Include cancellation: a reassociated or
+    // reordered tree must fail even where final rounded SiLUs coincide.
+    std::mt19937 rng(0x1101);
+    auto draw = [&] { return float(int(rng() % 2049) - 1024) / float(1u << (rng() % 24)); };
+    unsigned changed = 0;
+    for (int trial = 0; trial < 256; ++trial) {
+        std::array<float, 8*260> p{};
+        std::array<float, 4> rs{};
+        for (auto& x : p) x = draw();
+        for (auto& x : rs) x = std::fabs(draw());
+        for (int j = 0; j < 260; ++j) {
+            float ref = 0, reverse = 0;
+            for (int c = 0; c < 4; ++c) {
+                ref = std::fma(rs[c], p[520*c+j] + p[520*c+260+j], ref);
+                const int r = 3 - c;
+                reverse = std::fma(rs[r], p[520*r+j] + p[520*r+260+j], reverse);
+            }
+            const float got = fold::reduce<260>(p.data() + j, rs.data());
+            check(std::memcmp(&got, &ref, sizeof(ref)) == 0, "ordered low-rank / inject fold");
+            changed += ref != reverse;
+        }
+    }
+    check(changed > 0, "mutation control detects reversed stream order");
+    std::printf("HC fold: 66560 ordered FP32 folds, %u reversed-order differences\n", changed);
+}
+
 int main() {
+    check_fold_once();
     check_exact_up();
     check_up();
     check(h::can_pair(true, true, 1, 2048, 4, 256, 2), "exact gfx1101 Swift shape with opt-in");

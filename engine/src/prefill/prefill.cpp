@@ -1,5 +1,6 @@
 // src/prefill/prefill.cpp - see include/strata/prefill/prefill.hpp.
 #include "strata/kernels/fused_gr.hpp"
+#include "strata/kernels/mrope.hpp"
 #include "strata/prefill/prefill.hpp"
 #include "strata/core/tap_plan.hpp"
 #include "strata/prefill/lm_walk_rule.hpp"
@@ -130,6 +131,7 @@ bool ple_batch_enabled() {
 }  // namespace
 #include "strata/core/defaults_026.hpp"
 #include "strata/prefill/kernels.hpp"
+#include "strata/prefill/moe_metadata.hpp"
 #include "strata/prefill/kva.hpp"   // STRATA_KVA: the optional approximate-prefill plan (research, off by default)
 
 #include <cuda_runtime.h>

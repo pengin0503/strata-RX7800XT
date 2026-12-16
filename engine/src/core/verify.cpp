@@ -791,6 +791,18 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
             auto& seen = staged[T - 1];
             if (!seen.load(std::memory_order_relaxed) && !seen.exchange(true, std::memory_order_relaxed))
                 std::fprintf(stderr, "strata HC input once: gfx1101 2048x256 T=%d layers=40 halves=80\n", T);
+            const auto routes = replay_heads_.input_routes();
+            if (routes & strata::kernels::HcInputStage::kDownPair) {
+                static std::atomic<bool> noted_pair{false};
+                if (!noted_pair.load(std::memory_order_relaxed) && !noted_pair.exchange(true, std::memory_order_relaxed))
+                    std::fprintf(stderr, "strata HC input down pair: gfx1101 2048x256 T=1 layers=40 halves=80\n");
+            }
+            if (routes & strata::kernels::HcInputStage::kLocalQ8) {
+                static std::atomic<bool> noted_q8[3] = {false, false, false};
+                auto& marker = noted_q8[T - 1];
+                if (!marker.load(std::memory_order_relaxed) && !marker.exchange(true, std::memory_order_relaxed))
+                    std::fprintf(stderr, "strata HC input local Q8: gfx1101 2048x256 T=%d layers=40 halves=80\n", T);
+            }
         }
     }
     return true;

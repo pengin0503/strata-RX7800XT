@@ -61,15 +61,33 @@ HC_EXACT_CONTROLS = {
     "GR_RDNA": "1", "RDNA_GR_STREAM": "0", "RDNA_GR_FINE_UP": "0", "RDNA_GR_UP_PAIR": "0",
     "HC_Q8": "0", "HC_REQ8": "0", "HC_EXACT_FP16": "0", "HC_PERSIST": "0", "QFUSE_HC": "0",
 }
-HC_EXACT_ARMS = {"hc-up-exact-q8", "hc-up-compact-q8", "hc-fold-once", "hc-input-once"}
+HC_R17_T1 = {"hc-input-down-pair", "hc-input-local-q8"}
+HC_R17_MULTI = {"hc-input-local-q8-multi"}
+HC_EXACT_ARMS = HC_R17_T1 | {"hc-up-exact-q8", "hc-up-compact-q8", "hc-fold-once", "hc-input-once"}
 HC_INPUT_CONTROLS = {**HC_EXACT_CONTROLS, "HC_EXACT_Q8": "0", "HC_EXACT_Q8_COMPACT": "0",
-                     "RDNA_GR_DOWN_PAIR": "0", "RDNA_GR_DOWN_RW": "2"}
+                     "RDNA_GR_DOWN_PAIR": "0", "RDNA_GR_DOWN_RW": "2",
+                     "RDNA_GR_INPUT_DOWN_PAIR": "0", "RDNA_GR_INPUT_UP_Q8": "0"}
+HC_R17_CONTROLS = {**HC_INPUT_CONTROLS, "RDNA_GR_INPUT_ONCE": "1"}
+MOE_R17_CONTROLS = {
+    "PF_DM16": "0", "PREFILL_CPU_SHARE": "0", "PREFILL_LAYER_MAJOR": "0",
+    "KVA": "0", "PF_KV_AB_PROBE": "1",
+}
+MOE_R17_KINDS = {"moe-combine-reuse": ("combine reuse", " dm16=0"),
+                 "moe-direct-ids": ("direct IDs", "")}
+GDN_R17_KINDS = {"gdn-rms-share": "RMS", "gdn-conv-norm-once": "conv norm", "gdn-v-half": "V half"}
+QSA_R17_ARMS = {"qsa-rope-share", "qsa-index-tail"}
+QSA_R17_CONTROLS = {
+    "PREFILL_LAYER_MAJOR": "0", "PF_KV_AB_PROBE": "1", "SHELF_QSA_DENSE": "0",
+    "PF_QSA_TERMINAL_STATE": "0", "PF_QSA_QUERY_SUFFIX": "0",
+}
 STRUCTURAL_PREFILL_ARMS = {"hc-up-compact-prefill", "lm-qsa-steps", "qsa-score-stripe",
-                           "qsa-query-suffix", "qsa-terminal-state", "gdn-gram-once", "gdn-decay-once", "ple-key-reuse"}
+                           "qsa-query-suffix", "qsa-terminal-state", "gdn-gram-once", "gdn-decay-once", "ple-key-reuse",
+                           *GDN_R17_KINDS, *MOE_R17_KINDS, *QSA_R17_ARMS}
 GDN_H16_CONTROLS = {
     "GDN_CHUNKED": "1", "GDN_FUSE": "1", "GDN_FUSE_GFX11": "1", "GDN_CHUNKED_MIN": "2048",
     "GDN_MMA": "0", "GDN_CHUNKED_SPLIT": "0", "RDNA3_WMMA_SWIZZLE": "0",
     "PREFILL_LAYER_MAJOR": "0", "KVA": "0", "PF_KV_AB_PROBE": "1",
+    "PF_GDN_RMS_SHARE": "0", "PF_GDN_CONV_NORM_ONCE": "0", "PF_GDN_V_HALF": "0",
 }
 ARMS = {
     **{arm: (None, None, None, {}) for arm in SPEC_ARMS},
@@ -173,6 +191,17 @@ ARMS = {
     "hc-input-multi": ("RDNA_GR_INPUT_ONCE", "0", "1", {
         **HC_INPUT_CONTROLS, "RDNA_GR_FOLD_ONCE": "0", "RDNA_GR_FOLD_MULTI": "1",
     }),
+    "hc-input-down-pair": ("RDNA_GR_INPUT_DOWN_PAIR", "0", "1", {
+        **HC_R17_CONTROLS, "RDNA_GR_FOLD_ONCE": "1", "RDNA_GR_FOLD_MULTI": "0",
+    }),
+    "hc-input-local-q8": ("RDNA_GR_INPUT_UP_Q8", "0", "1", {
+        **HC_R17_CONTROLS, "RDNA_GR_FOLD_ONCE": "1", "RDNA_GR_FOLD_MULTI": "0",
+        "QFUSE": "1", "QFUSE_HC": "1",
+    }),
+    "hc-input-local-q8-multi": ("RDNA_GR_INPUT_UP_Q8", "0", "1", {
+        **HC_R17_CONTROLS, "RDNA_GR_FOLD_ONCE": "0", "RDNA_GR_FOLD_MULTI": "1",
+        "QFUSE": "1", "QFUSE_HC": "1",
+    }),
     "hc-up-compact-prefill": ("PF_HC_UPMIX_Q8", "0", "1", {
         **HC_EXACT_CONTROLS, "HC_EXACT_Q8": "0", "HC_EXACT_Q8_COMPACT": "1", "RDNA_GR_DOWN_PAIR": "0",
         "PREFILL_LAYER_MAJOR": "0", "PREFILL_BF16X2": "0", "HC_UPMIX": "1", "HC_UPMIX_CHECK": "0",
@@ -201,6 +230,28 @@ ARMS = {
     }),
     "gdn-decay-once": ("PF_GDN_DECAY_ONCE", "0", "1", {
         **GDN_H16_CONTROLS, "PF_GDN_GRAM_ONCE": "0",
+    }),
+    "qsa-rope-share": ("PF_QSA_ROPE_SHARE", "0", "1", {
+        **QSA_R17_CONTROLS, "QSA_FUSE_NR": "1", "PF_QSA_PAIR_RELOAD": "0",
+        "PF_QSA_INDEX_TAIL": "0", "ROPE_TABLE": "0",
+    }),
+    "qsa-index-tail": ("PF_QSA_INDEX_TAIL", "0", "1", {
+        **QSA_R17_CONTROLS, "PF_QSA_ROPE_SHARE": "0",
+    }),
+    "gdn-rms-share": ("PF_GDN_RMS_SHARE", "0", "1", {
+        **GDN_H16_CONTROLS, "PF_GDN_DECAY_ONCE": "1", "PF_GDN_GRAM_ONCE": "0",
+    }),
+    "gdn-conv-norm-once": ("PF_GDN_CONV_NORM_ONCE", "0", "1", {
+        **GDN_H16_CONTROLS, "PF_GDN_DECAY_ONCE": "0", "PF_GDN_GRAM_ONCE": "0",
+    }),
+    "gdn-v-half": ("PF_GDN_V_HALF", "0", "1", {
+        **GDN_H16_CONTROLS, "PF_GDN_DECAY_ONCE": "0", "PF_GDN_GRAM_ONCE": "0",
+    }),
+    "moe-combine-reuse": ("PF_MOE_COMBINE_REUSE", "0", "1", {
+        **MOE_R17_CONTROLS, "PF_MOE_DIRECT_IDS": "0",
+    }),
+    "moe-direct-ids": ("PF_MOE_DIRECT_IDS", "0", "1", {
+        **MOE_R17_CONTROLS, "PF_MOE_COMBINE_REUSE": "0", "PF_FUSED": "0", "GROUP_COPY": "0",
     }),
     "ple-key-reuse": ("PF_PLE_KEY_REUSE", "0", "1", {
         "PREFILL_LAYER_MAJOR": "0", "PF_KV_AB_PROBE": "1",
@@ -251,7 +302,7 @@ STREAMED_KV_ARMS = {"kv-hot", "kv-cold-q4"} | PAGED_KV_ARMS
 PLAIN_ONLY_ARMS = {"dense-t1-pair", "hc-up-pair", "mmvf-tile2-plain", "q6-head-reduce"} | HC_EXACT_ARMS | STRUCTURAL_PREFILL_ARMS
 ISOLATED_MTP_ARMS = {"mtp-q4-ordered", "mtp-direct-rows", "mtp-round-chain",
                     "gdn-replay-prefix", "terminal-verify-commit", "hc-fold-multi",
-                    "hc-input-multi", "mtp-unused-prob"}
+                    "hc-input-multi", "mtp-unused-prob", *HC_R17_MULTI}
 PREFILL_LAYOUT_ARMS = {"qsa-score-slab"} | PAGED_KV_ARMS
 COMPUTE_WRAPPER = Path(__file__).with_name("RUN-WITH-GFX1101-COMPUTE-PROFILE.sh")
 LIMIT = 0.006
@@ -333,8 +384,9 @@ def pcie_fetch_rate(text, *, timed=True):
 
 def measured_candidate_dispatch(arm, side, diagnostic, draft):
     """Validate the arm's launch or completion evidence, not GPU parity."""
-    if arm in {"hc-input-once", "hc-input-multi"}:
-        multi = arm == "hc-input-multi"
+    if arm in {"hc-input-once", "hc-input-multi"} | HC_R17_T1 | HC_R17_MULTI:
+        multi = arm == "hc-input-multi" or arm in HC_R17_MULTI
+        r17 = arm in HC_R17_T1 | HC_R17_MULTI
         widths = (2, 3) if multi else (1,)
         def witnessed(prefix):
             valid = {f"{prefix} gfx1101 2048x256 T={t} layers=40 halves=80": t for t in widths}
@@ -344,8 +396,12 @@ def measured_candidate_dispatch(arm, side, diagnostic, draft):
             return sorted(valid[line] for line in lines)
         folded = witnessed("strata HC fold multi:" if multi else "strata HC fold once:")
         shared = witnessed("strata HC input once:")
-        require(widths[-1] in folded and shared == (folded if side == "B" else []),
+        require(widths[-1] in folded and shared == (folded if side == "B" or r17 else []),
                 "HC input reuse did not match the executed fold widths")
+        if r17:
+            kind = "down pair" if arm == "hc-input-down-pair" else "local Q8"
+            require(witnessed(f"strata HC input {kind}:") == (shared if side == "B" else []),
+                    "HC R17 candidate did not cover every shared-input width")
         return folded
     if arm == "hc-fold-multi":
         prefix = "strata HC fold multi:"
@@ -489,7 +545,7 @@ def candidate_pair(arm, a, b):
     if arm == "gdn-replay-prefix":
         require(a["gdn_replay_prefix"]["commits"] == b["gdn_replay_prefix"]["commits"],
                 "GDN replay changed the number of recorded commits")
-    if arm in {"hc-input-once", "hc-input-multi"}:
+    if arm in {"hc-input-once", "hc-input-multi"} | HC_R17_T1 | HC_R17_MULTI:
         require(a["measured_candidate_dispatch"] == b["measured_candidate_dispatch"],
                 "HC input reuse comparison did not use the same fold widths")
     if arm == "terminal-verify-commit":
@@ -1210,7 +1266,7 @@ def gdn_gram_once_evidence(text, side, prompt_tokens, *, kind="Gram"):
         if n >= 2048:
             eligible[start] = n
         start += n
-    require(eligible, "no eligible GDN Gram prefill chunk")
+    require(eligible, f"no eligible GDN {kind} prefill chunk")
     prefix = f"strata prefill: gfx1101 GDN {kind} once "
     seen = set()
     layers = {layer for layer in range(40) if layer % 4 != 3}
@@ -1218,19 +1274,104 @@ def gdn_gram_once_evidence(text, side, prompt_tokens, *, kind="Gram"):
         if not line.startswith(prefix):
             continue
         m = re.fullmatch(prefix + r"mode=([01]) layer=(\d+) pos=(\d+) rows=(\d+) HK=16 HV=32 H16=1 BF16=0", line)
-        require(m, "GDN Gram receipt is not the controlled H16 FP16 route")
+        require(m, f"GDN {kind} receipt is not the controlled H16 FP16 route")
         mode, layer, pos, rows = map(int, m.groups())
         require(mode == (side == "B") and eligible.get(pos) == rows and layer in layers
-                and (pos, layer) not in seen, "GDN Gram receipt changed the scheduled layer/tile")
+                and (pos, layer) not in seen, f"GDN {kind} receipt changed the scheduled layer/tile")
         seen.add((pos, layer))
     require(seen == {(pos, layer) for pos in eligible for layer in layers},
-            "GDN Gram path fell back for at least one eligible layer or chunk")
+            f"GDN {kind} path fell back for at least one eligible layer or chunk")
     return dict(chunks=chunks, layers=len(layers))
 
 
 def gdn_decay_once_evidence(text, side, prompt_tokens):
     return gdn_gram_once_evidence(text, side, prompt_tokens, kind="decay")
 
+
+
+def gdn_r17_once_evidence(text, arm, side, prompt_tokens):
+    if arm == "gdn-rms-share":
+        # RMS sharing is conditional on the existing decay path. Prove
+        # that prerequisite in both sides, rather than trusting the flag.
+        gdn_decay_once_evidence(text, "B", prompt_tokens)
+    return gdn_gram_once_evidence(text, side, prompt_tokens, kind=GDN_R17_KINDS[arm])
+
+
+def qsa_r17_rope_evidence(text, side, prompt_tokens):
+    chunks = prefill_chunk_shape(text, prompt_tokens)
+    eligible = {}
+    pos = 0
+    for rows in chunks:
+        if 256 <= rows <= 65536:
+            eligible[pos] = rows
+        pos += rows
+    require(eligible, "no eligible dynamic QSA RoPE chunk")
+    seen = set()
+    prefix = "strata prefill: QSA RoPE share "
+    for line in text.splitlines():
+        if not line.startswith(prefix):
+            continue
+        m = re.fullmatch(prefix + r"mode=([01]) pos=(\d+) rows=(\d+) heads=(\d+) reused=(\d+) pairs=(\d+)", line)
+        require(m, "malformed QSA RoPE share receipt")
+        mode, pos, rows, heads, reuse, pairs = map(int, m.groups())
+        require(mode == (side == "B") and eligible.get(pos) == rows and pos not in seen
+                and heads == 220 * rows and reuse == mode * heads and pairs == mode * 32 * rows,
+                "QSA RoPE comparison did not cover the same live heads")
+        seen.add(pos)
+    require(seen == set(eligible), "QSA RoPE reuse missed a planned chunk")
+    return dict(chunks=chunks, layers=10)
+
+
+def qsa_r17_tail_evidence(text, side, prompt_tokens):
+    chunks = prefill_chunk_shape(text, prompt_tokens)
+    expected = {}
+    pos = 0
+    for rows in chunks:
+        end = pos + rows
+        if end // 4 > pos // 4:
+            owner = pos // 4 if pos % 4 else end // 4 - 1
+            latest = (end - 1 - (end - 1 - slot) % 4 for slot in range(3))
+            reused = sum(cell >= pos and cell // 4 == owner for cell in latest)
+            for layer in range(3, 40, 4):
+                expected[(pos, rows, layer)] = reused
+        pos = end
+    require(expected, "no QSA indexer block closed during Prefill")
+    prefix = "strata prefill: QSA indexer tail "
+    for line in text.splitlines():
+        if not line.startswith(prefix):
+            continue
+        m = re.fullmatch(prefix + r"mode=([01]) layer=(\d+) pos=(\d+) rows=(\d+) reuse=([0-3])", line)
+        require(m, "malformed fused QSA indexer tail receipt")
+        mode, layer, pos, rows, reuse = map(int, m.groups())
+        key = (pos, rows, layer)
+        require(mode == (side == "B") and key in expected and reuse == mode * expected[key],
+                "QSA indexer tail changed layer, completed-block schedule or reusable keys")
+        del expected[key]
+    require(not expected, "QSA indexer tail is missing layer/chunk coverage")
+    return dict(chunks=chunks, layers=10)
+
+
+def moe_r17_evidence(text, arm, side, prompt_tokens):
+    chunks = prefill_chunk_shape(text, prompt_tokens)
+    kind, suffix = MOE_R17_KINDS[arm]
+    prefix = f"strata prefill: MoE {kind} "
+    expected = set()
+    pos = 0
+    for rows in chunks:
+        for layer in range(40):
+            expected.add((pos, rows, layer))
+        pos += rows
+    for line in text.splitlines():
+        if not line.startswith(prefix):
+            continue
+        match = re.fullmatch(prefix + r"mode=([01]) layer=(\d+) pos=(\d+) rows=(\d+)" + suffix, line)
+        require(match, f"unexpected MoE {kind} route")
+        mode, layer, pos, rows = map(int, match.groups())
+        key = (pos, rows, layer)
+        require(mode == (side == "B") and key in expected, f"unexpected MoE {kind} coverage")
+        expected.remove(key)
+    require(not expected, f"missing MoE {kind} layers or chunks")
+    return dict(chunks=chunks, layers=40)
 
 
 def ple_key_reuse_evidence(text, side, prompt_tokens):
@@ -1325,7 +1466,7 @@ def validate(a, *, hash_cache=None, prompt_cache=None, header_cache=None):
         require(slots is not None, "exact HC Up trial requires matched --expert-cache-slots")
     if a.arm in STRUCTURAL_PREFILL_ARMS:
         require(slots is not None, "structural Prefill trial requires matched --expert-cache-slots")
-    if a.arm in {"gdn-replay-prefix", "terminal-verify-commit", "hc-fold-multi", "hc-input-multi", "mtp-unused-prob"}:
+    if a.arm in {"gdn-replay-prefix", "terminal-verify-commit", "hc-fold-multi", "hc-input-multi", "mtp-unused-prob"} | HC_R17_MULTI:
         require(slots is not None and not a.decode_bin_tokens,
                 f"{a.arm} requires matched --expert-cache-slots and untraced timing")
     if a.arm == "qsa-score-slab":
@@ -1369,7 +1510,8 @@ def validate(a, *, hash_cache=None, prompt_cache=None, header_cache=None):
     if a.arm in STRUCTURAL_PREFILL_ARMS:
         min_rows = {"hc-up-compact-prefill": 1024, "lm-qsa-steps": 32767, "qsa-score-stripe": 8191,
                     "qsa-query-suffix": 8191, "qsa-terminal-state": 8191, "gdn-gram-once": 8191,
-                    "ple-key-reuse": 8191, "gdn-decay-once": 8191}[a.arm]
+                    "ple-key-reuse": 8191, "gdn-decay-once": 8191,
+                    **dict.fromkeys(GDN_R17_KINDS, 8191), **dict.fromkeys(MOE_R17_KINDS.keys() | QSA_R17_ARMS, 8191)}[a.arm]
         require(len(prompt) - 1 >= min_rows, f"{a.arm} needs at least {min_rows} fresh Prefill rows")
     require(a.arm != "gdn-register-l2" or len(prompt) - 1 >= 4096,
             "GDN register L2 needs at least 4096 prefilled IDs")
@@ -1421,12 +1563,12 @@ def command(a, side):
     if plain:
         extra += ["--mtp-max-t", 1]
     if a.arm in {"mtp-direct-rows", "mtp-round-chain", "gdn-replay-prefix", "terminal-verify-commit", "hc-fold-multi",
-                 "hc-input-multi"}:
+                 "hc-input-multi"} | HC_R17_MULTI:
         extra += ["--mtp-max-t", 3, "--lookup-max-t", 0]
     if a.arm == "mtp-unused-prob":
         extra += ["--mtp-max-t", 4, "--lookup-max-t", 0, "--adapt-every", 0, "--adapt-swaps", 0,
                   "--no-prefill-borrow", "--pipeline-windows", 0]
-    if a.arm in {"terminal-verify-commit", "hc-fold-multi", "hc-input-multi"}:
+    if a.arm in {"terminal-verify-commit", "hc-fold-multi", "hc-input-multi"} | HC_R17_MULTI:
         extra += ["--adapt-every", 0, "--adapt-swaps", 0, "--no-prefill-borrow", "--pipeline-windows", 0]
     elif a.arm == "gdn-replay-prefix":
         extra += ["--spec-split", "--adapt-every", 0, "--adapt-swaps", 0, "--no-prefill-borrow"]
@@ -2110,6 +2252,14 @@ def run(a, *, hash_cache=None, prompt_cache=None, header_cache=None, dump_dir=No
                 schedule = gdn_gram_once_evidence(diagnostic, side, len(prompt))
             elif a.arm == "gdn-decay-once":
                 schedule = gdn_decay_once_evidence(diagnostic, side, len(prompt))
+            elif a.arm in GDN_R17_KINDS:
+                schedule = gdn_r17_once_evidence(diagnostic, a.arm, side, len(prompt))
+            elif a.arm == "qsa-rope-share":
+                schedule = qsa_r17_rope_evidence(diagnostic, side, len(prompt))
+            elif a.arm == "qsa-index-tail":
+                schedule = qsa_r17_tail_evidence(diagnostic, side, len(prompt))
+            elif a.arm in MOE_R17_KINDS:
+                schedule = moe_r17_evidence(diagnostic, a.arm, side, len(prompt))
             elif a.arm == "ple-key-reuse":
                 evidence = ple_key_reuse_evidence(diagnostic, side, len(prompt))
                 schedule = evidence["chunks"]
@@ -2210,7 +2360,7 @@ def run(a, *, hash_cache=None, prompt_cache=None, header_cache=None, dump_dir=No
                       "qsa-score-slab", "qsa-pair-reload", "gdn-commit-factors",
                       "h11p-iq3-wide", "gdn-register-l2"} | PLAIN_ONLY_ARMS | ISOLATED_MTP_ARMS
     report["quality_kl"] = [quality_kl(x, y, exact) for x, y in zip(*rows, strict=True)]
-    if a.arm in {"gdn-replay-prefix", "terminal-verify-commit", "hc-fold-multi", "hc-input-multi", "mtp-unused-prob"}:
+    if a.arm in {"gdn-replay-prefix", "terminal-verify-commit", "hc-fold-multi", "hc-input-multi", "mtp-unused-prob"} | HC_R17_MULTI:
         report["quality_all_windows_sha256"] = exact_window_dump_sha(
             (dump_dir or a.out) / "A.logs.bin", (dump_dir or a.out) / "B.logs.bin")
     if dump_dir is not None:

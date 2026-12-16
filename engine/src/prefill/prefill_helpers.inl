@@ -367,11 +367,12 @@ bool run_gdn_mixer(ImplT& m, const core::ModelGeometry& g, const core::LayerView
     gdn_gates(m.ab, (const float*) wdt->data, (const float*) wsa->data, m.gate, m.beta, T, cs);
     bool fused_gdn = false;
 #if defined(STRATA_USE_HIP)
-    GdnOnceRoute gram = GdnOnceRoute::other, decay = GdnOnceRoute::other;
+    GdnOnceRoute gram = GdnOnceRoute::other, decay = GdnOnceRoute::other, rms = GdnOnceRoute::other;
+    GdnOnceRoute conv_norm = GdnOnceRoute::other, v_half = GdnOnceRoute::other;
     if (!kva_state_only)
         fused_gdn = gdn_conv_recurrence_fused(conv, m.qkv, (const float*) wc->data, m.hbuf, state, m.gate, m.beta, m.z,
-                                              (const float*) wnm->data, EPS, EPS, m.y, m.y_h, T, cs, ld_y, &gram, &decay);
-    if (fused_gdn && (gram != GdnOnceRoute::other || decay != GdnOnceRoute::other)) {
+                                              (const float*) wnm->data, EPS, EPS, m.y, m.y_h, T, cs, ld_y, &gram, &decay, &rms, &conv_norm, &v_half);
+    if (fused_gdn && (gram != GdnOnceRoute::other || decay != GdnOnceRoute::other || conv_norm != GdnOnceRoute::other || v_half != GdnOnceRoute::other)) {
         const char* probe = std::getenv("STRATA_PF_KV_AB_PROBE");
         if (probe && std::strcmp(probe, "1") == 0) {
             auto receipt = [&](const char* stage, GdnOnceRoute mode) {
@@ -382,6 +383,9 @@ bool run_gdn_mixer(ImplT& m, const core::ModelGeometry& g, const core::LayerView
             };
             receipt("Gram", gram);
             receipt("decay", decay);
+            receipt("RMS", rms);
+            receipt("conv norm", conv_norm);
+            receipt("V half", v_half);
         }
     }
 #else
@@ -556,12 +560,23 @@ inline bool check_paged_kv(const core::SessionState& ss, std::string& err) {
     return true;
 }
 
+struct QsaRopeUse {
+    int64_t heads = 0, reused = 0;  // Head rows, each with 32 rotated pairs.
+    void note(QsaRopeRowsPath path, int64_t head_rows) {
+        if (path == QsaRopeRowsPath::None) return;
+        heads += head_rows;
+        if (path == QsaRopeRowsPath::SharedAngles) reused += head_rows;
+    }
+};
+
 template <typename ImplT>
 void run_qsa_query_prep(ImplT& m, const core::QsaState& st, const core::WeightRef* wqn, const core::WeightRef* wiqn,
-                        int64_t T, int64_t p0, cudaStream_t cs, QsaQuerySpan query) {
+                        int64_t T, int64_t p0, cudaStream_t cs, QsaQuerySpan query,
+                        QsaRopeChunk angles = {}, QsaRopeUse* rope_use = nullptr) {
     if (qsa_fuse_nr()) {
-        rms_rope_rows(m.Qf, kQFull, 2 * kHeadDim, m.q, kQW, (const float*) wqn->data, T, kNHead, kHeadDim, EPS, p0,
-                      strata::kernels::rope_scaling(), cs);
+        const auto path = rms_rope_rows(m.Qf, kQFull, 2 * kHeadDim, m.q, kQW, (const float*) wqn->data,
+            T, kNHead, kHeadDim, EPS, p0, strata::kernels::rope_scaling(), cs, angles);
+        if (rope_use) rope_use->note(path, T * kNHead);
     } else {
         split_q(m.Qf, m.q, T, cs);
         rms_rows(m.q, (const float*) wqn->data, T * kNHead, kHeadDim, kHeadDim, EPS, cs);
@@ -571,8 +586,9 @@ void run_qsa_query_prep(ImplT& m, const core::QsaState& st, const core::WeightRe
     if (query.rows > 0) {
         float* const q = m.q_idx + query.q0;
         if (qsa_fuse_nr()) {
-            rms_rope_rows(q, kIdxQW, kIdxK, q, kIdxQW, (const float*) wiqn->data, query.rows, kIdxQHeads, kIdxK, EPS,
-                          query.pos, strata::kernels::rope_scaling(), cs);
+            const auto path = rms_rope_rows(q, kIdxQW, kIdxK, q, kIdxQW, (const float*) wiqn->data,
+                query.rows, kIdxQHeads, kIdxK, EPS, query.pos, strata::kernels::rope_scaling(), cs, angles);
+            if (rope_use) rope_use->note(path, query.rows * kIdxQHeads);
         } else {
             rms_rows(q, (const float*) wiqn->data, query.rows * kIdxQHeads, kIdxK, kIdxK, EPS, cs);
             rope(q, query.rows, kIdxQHeads, kIdxK, kIdxQW, query.pos, strata::kernels::rope_scaling(), cs);
@@ -583,7 +599,7 @@ void run_qsa_query_prep(ImplT& m, const core::QsaState& st, const core::WeightRe
 template <typename ImplT>
 bool run_qsa_indexer_append(ImplT& m, const core::QsaState& st, const strata::kernels::QsaShapes& s,
                             const core::WeightRef* wikn, int64_t T, int64_t p0, cudaStream_t cs, PfTimer& pt,
-                            std::string& err, strata::prefill::PrefillQsaStepView view) {
+                            std::string& err, strata::prefill::PrefillQsaStepView view, int64_t layer = -1) {
     const strata::kernels::QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos};
     pt.mark(kPfQsaIdx, cs);
     try {
@@ -591,7 +607,7 @@ bool run_qsa_indexer_append(ImplT& m, const core::QsaState& st, const strata::ke
         if (!per_token) {
             strata::kernels::native_qsa_indexer_append_batch(m.idx_raw, T, p0, 0, (const float*) wikn->data,
                                                              EPS, ib, s, st.max_cells,
-                                                             strata::kernels::rope_scaling(), cs);
+                                                             strata::kernels::rope_scaling(), cs, layer);
         }
         for (int64_t t = 0; per_token && t < T; ++t) {
             const int32_t* step_t = view.device + t * strata::kernels::kStepCount;

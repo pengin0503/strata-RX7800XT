@@ -11,13 +11,18 @@
 #include "strata/core/geometry.hpp"
 #include "strata/kernels/mrope.hpp"
 #include "strata/kernels/qsa_batch_check.hpp"
+#include "strata/kernels/gfx_arch.hpp"
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
 #include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <limits>
+#include <iterator>
 #include <stdexcept>
 
 #include "strata/core/hip_wave32_primitives.cuh"
@@ -170,21 +175,26 @@ __global__ void __launch_bounds__(THREADS, 4) append_first(const float* __restri
     dead[d] = y;
 }
 
-template <bool TAB>
-__global__ void __launch_bounds__(THREADS, 4) append_blocks(const float* __restrict__ raw, int64_t n, int64_t p0, int pos_base,
-                              const float* __restrict__ gamma, float epsilon, const float* __restrict__ tail,
+template <bool TAB, bool FUSE_TAIL = false>
+__global__ void __launch_bounds__(THREADS, 4) append_blocks(const float* __restrict__ raw, int64_t p0, int pos_base,
+                              const float* __restrict__ gamma, float epsilon, float* __restrict__ tail,
                               const float* __restrict__ dead, float* __restrict__ pooled, int32_t* __restrict__ block_pos,
                               int64_t first_block, int64_t last_block, float theta_scale, float freq_scale,
                               float corr_low, float corr_high, float ext_factor, float mscale,
-                              const int32_t* __restrict__ mtab, RopeTab rt) {
+                              const int32_t* __restrict__ mtab, RopeTab rt, QsaTailWritePlan tail_plan) {
     const int64_t b = first_block + int64_t(blockIdx.x);
     const int d = threadIdx.x;
     __shared__ __align__(16) float values[D];
     __shared__ __align__(16) float partials[THREADS / 32];
     auto key = [&](int j) -> float {
         const int64_t cell = b * R + j;
-        return cell >= p0 ? __half2float(__float2half_rn(__ldg(raw + std::size_t(cell - p0) * D + d)))
-                          : __ldg(tail + std::size_t(j) * D + d);
+        const float v = cell >= p0 ? __half2float(__float2half_rn(__ldg(raw + std::size_t(cell - p0) * D + d)))
+                                   : __ldg(tail + std::size_t(j) * D + d);
+        if constexpr (FUSE_TAIL) {
+            if (j < R - 1 && b == tail_plan.owner && (tail_plan.reuse_mask & (1u << j)))
+                tail[std::size_t(j) * D + d] = v;
+        }
+        return v;
     };
     float sum = key(0);
 #pragma unroll
@@ -198,6 +208,16 @@ __global__ void __launch_bounds__(THREADS, 4) append_blocks(const float* __restr
     if (b == last_block) {
         pooled[std::size_t(b + 1) * D + d] = __ldg(dead + d);
         if (d == 0) *block_pos = rope_pos;
+    }
+    if constexpr (FUSE_TAIL) {
+        if (b == tail_plan.owner) {
+#pragma unroll
+            for (int j = 0; j < R - 1; ++j) {
+                const int src = tail_plan.src[j];
+                if (src >= 0 && !(tail_plan.reuse_mask & (1u << j)))
+                    tail[std::size_t(j) * D + d] = __half2float(__float2half_rn(__ldg(raw + std::size_t(src) * D + d)));
+            }
+        }
     }
 }
 
@@ -247,6 +267,34 @@ void validate_indexer_spans(const float* raw, const int32_t* pos_dev, int pos_st
         for (int j = i + 1; j < 7; ++j)
             if (overlaps(spans[i], spans[j])) throw std::invalid_argument("native QSA indexer buffers overlap");
 }
+#if defined(__HIPCC__) && defined(__linux__)
+bool tail_fusion_device() {
+    int dev = 0;
+    if (hipGetDevice(&dev) != hipSuccess || dev < 0 || dev >= 64) { (void) hipGetLastError(); return false; }
+    static std::atomic<int> capable[64]{};
+    int v = capable[dev].load(std::memory_order_relaxed);
+    if (v == 0) {
+        hipDeviceProp_t p{};
+        if (hipGetDeviceProperties(&p, dev) != hipSuccess) { (void) hipGetLastError(); return false; }
+        v = p.warpSize == 32 && gfx_arch_is(p.gcnArchName, "gfx1101") ? 1 : -1;
+        capable[dev].store(v, std::memory_order_relaxed);
+    }
+    return v == 1;
+}
+
+bool tail_fusion_spans(const float* raw, const float* gamma, const QsaIndexerBuffers& b, int64_t n, int64_t max_cells) {
+    const Span spans[] = {{raw, std::size_t(n) * D * 4}, {gamma, D * 4}, {b.tail, (R - 1) * D * 4}, {b.dead, D * 4},
+                          {b.pooled, std::size_t(max_cells / R + 1) * D * 4}, {b.block_pos, 4}};
+    for (const auto& span : spans) {
+        const auto p = reinterpret_cast<std::uintptr_t>(span.p);
+        if (!p || p % 4 || span.n > UINTPTR_MAX - p) return false;
+    }
+    for (std::size_t i = 0; i < std::size(spans); ++i)
+        for (std::size_t j = i + 1; j < std::size(spans); ++j)
+            if (overlaps(spans[i], spans[j])) return false;
+    return true;
+}
+#endif
 void check_cuda_launch() {
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
@@ -297,10 +345,10 @@ void native_qsa_indexer_append(const float* raw, const int32_t* relative_pos_dev
     native_qsa_indexer_append_steps(raw, relative_pos_device, 0, 1, pos_base, gamma, epsilon, b, s, max_cells, scaling, stream);
 }
 
-void native_qsa_indexer_append_batch(const float* raw, int64_t n, int64_t p0, int32_t pos_base, const float* gamma,
+bool native_qsa_indexer_append_batch(const float* raw, int64_t n, int64_t p0, int32_t pos_base, const float* gamma,
                                      float epsilon, const QsaIndexerBuffers& b, const QsaShapes& s, int64_t max_cells,
-                                     const RopeScaling& scaling, void* stream) {
-    if (n <= 0) return;
+                                     const RopeScaling& scaling, void* stream, int64_t layer) {
+    if (n <= 0) return false;
     {
         QsaBatchArgs ca;
         ca.has_stream = stream != nullptr;
@@ -318,11 +366,45 @@ void native_qsa_indexer_append_batch(const float* raw, int64_t n, int64_t p0, in
             ctx.k.attn_factor, ctx.mtab, ctx.rt);
     const int64_t first = p0 <= R - 1 ? 0 : (p0 - (R - 1) + R - 1) / R;
     const int64_t hi = p0 + n - 1 >= R - 1 ? (p0 + n - 1 - (R - 1)) / R : -1;
+#if defined(__HIPCC__) && defined(__linux__)
+    int mode = -1;
+    const char* opt = std::getenv("STRATA_PF_QSA_INDEX_TAIL");
+    if (hi >= first && opt && (opt[0] == '0' || opt[0] == '1') && !opt[1] &&
+        layer >= 0 && layer < 40 && layer % 4 == 3 &&
+        strata::core::kCompiledGeometry.n_embd == 2048 && strata::core::kCompiledGeometry.n_layers == 40 &&
+        tail_fusion_device() && tail_fusion_spans(raw, gamma, b, n, max_cells))
+        mode = opt[0] - '0';
+    const auto receipt = [&](int mode_used, unsigned reused) {
+        std::fprintf(stderr, "strata prefill: QSA indexer tail mode=%d layer=%lld pos=%lld rows=%lld reuse=%u\n",
+                     mode_used, (long long) layer, (long long) p0, (long long) n, reused);
+    };
+    if (mode == 1) {
+        const auto plan = qsa_tail_write_plan(p0, n);
+        if (plan.owner >= first && plan.owner <= hi) {
+            const unsigned grid = unsigned(hi - first + 1);
+            const auto launch = [&]<bool TAB>() {
+                append_blocks<TAB, true><<<grid, THREADS, 0, ctx.st>>>(raw, p0, pos_base, gamma, epsilon,
+                    b.tail, b.dead, b.pooled, b.block_pos, first, hi, ctx.theta_scale, ctx.k.freq_scale,
+                    ctx.k.corr_low, ctx.k.corr_high, ctx.k.ext_factor, ctx.k.attn_factor, ctx.mtab, ctx.rt, plan);
+            };
+            if (ctx.rt.cos) launch.template operator()<true>(); else launch.template operator()<false>();
+            check_cuda_launch();
+            receipt(1, unsigned(__builtin_popcount(plan.reuse_mask)));
+            return true;
+        }
+    }
+#else
+    (void) layer;
+#endif
     if (hi >= first)
-        STRATA_DISPATCH_TAB(ctx.rt.cos != nullptr, append_blocks, unsigned(hi - first + 1), THREADS, ctx.st, raw, n, p0, pos_base,
+        STRATA_DISPATCH_TAB(ctx.rt.cos != nullptr, append_blocks, unsigned(hi - first + 1), THREADS, ctx.st, raw, p0, pos_base,
             gamma, epsilon, b.tail, b.dead, b.pooled, b.block_pos, first, hi, ctx.theta_scale, ctx.k.freq_scale,
-            ctx.k.corr_low, ctx.k.corr_high, ctx.k.ext_factor, ctx.k.attn_factor, ctx.mtab, ctx.rt);
+            ctx.k.corr_low, ctx.k.corr_high, ctx.k.ext_factor, ctx.k.attn_factor, ctx.mtab, ctx.rt, QsaTailWritePlan{});
     append_tail<<<R - 1, D, 0, ctx.st>>>(raw, n, p0, b.tail);
     check_cuda_launch();
+#if defined(__HIPCC__) && defined(__linux__)
+    if (mode == 0) receipt(0, 0);
+#endif
+    return false;
 }
 } // namespace strata::kernels

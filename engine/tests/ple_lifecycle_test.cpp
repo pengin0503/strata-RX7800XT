@@ -80,6 +80,40 @@ int main(int argc, char** argv) {
         REQUIRE(std::all_of(dst.end() - page, dst.end(), [](uint8_t b) { return b == 0; }));
         rd.close();
     }
+    if (mode == "worker" || mode == "caller") {
+        // One set forces every row to collide. Model first-free fill and
+        // second-chance eviction independently; check every touch and wrap.
+        constexpr uint32_t rb = 136;
+        REQUIRE(rd.open(path, 0, 32, 1, 8, err, mode == "worker", rb));
+        std::array<uint32_t, 8> keys;
+        keys.fill(UINT32_MAX);
+        std::array<bool, 8> ref{};
+        size_t hand = 0, used = 0, hits = 0;
+        uint32_t rng = 37;
+        for (unsigned i = 0; i < 512; ++i) {
+            rng = rng * 1664525u + 1013904223u;
+            const uint32_t row = i < 16 ? i / 2 : (rng >> 16) % 13;
+            size_t w = std::find(keys.begin(), keys.end(), row) - keys.begin();
+            if (w != keys.size()) {
+                ++hits;
+            } else if (used < keys.size()) {
+                w = used++;
+            } else {
+                while (ref[hand]) {
+                    ref[hand] = false;
+                    hand = (hand + 1) % keys.size();
+                }
+                w = hand;
+                hand = (hand + 1) % keys.size();
+            }
+            keys[w] = row;
+            ref[w] = true;
+            REQUIRE(rd.collect(rd.issue(&row, 1, dst.data()), err));
+            REQUIRE(!std::memcmp(dst.data(), src.data() + row * rb, rb));
+            REQUIRE(rd.cache_size() == used && rd.stats().cache_hits == hits);
+        }
+        rd.close();
+    }
     if (mode == "worker") {
         // A RAM-backed open may elide the I/O worker, not the requested
         // multi-client ticket / statistics contract. Include Swift-width raw

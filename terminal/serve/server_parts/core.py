@@ -162,10 +162,26 @@ class StopMatcher:
                 return buf[:first[0]]
         keep = 0                                      # the longest end of buf that a stop string starts with
         for s in self.stops:
-            for k in range(min(len(s) - 1, len(buf)), keep, -1):
-                if buf.endswith(s[:k]):
-                    keep = k
-                    break
+            top = min(len(s) - 1, len(buf))
+            if top - keep < 16:
+                # Most served stop strings are short. Avoid a separate
+                # search in that case, or when a previous stop already
+                # accounts for almost the whole eligible tail.
+                for k in range(top, keep, -1):
+                    if buf.endswith(s[:k]):
+                        keep = k
+                        break
+            else:
+                # A proper prefix suffix can only start with the stop's
+                # first character. Skip impossible starts in the native
+                # string search, testing the remaining starts longest first.
+                end = len(buf) - keep
+                start = buf.find(s[0], len(buf) - top, end)
+                while start != -1:
+                    if s.startswith(buf[start:]):
+                        keep = len(buf) - start
+                        break
+                    start = buf.find(s[0], start + 1, end)
         self.held = buf[len(buf) - keep:] if keep else ""
         return buf[:len(buf) - keep]
 

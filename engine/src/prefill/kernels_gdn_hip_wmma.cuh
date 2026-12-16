@@ -351,10 +351,11 @@ __global__ void __launch_bounds__(64, 4) gdn_gram_once_kernel(const _Float16* __
 
 struct GwChunk {
     gw_f4 k0, k1, q0, q1, v0, v1;
+    gw_h8 vhalf;
     float g, b;
     unsigned tp;
 };
-template<bool H16 = false>
+template<bool H16 = false, bool HalfV = false>
 __device__ __forceinline__ void gw_load(GwChunk& in, const float* __restrict__ h, const _Float16* __restrict__ h16,
                                         const float* __restrict__ gate,
                                         const float* __restrict__ beta, const unsigned* __restrict__ tp, int64_t t0,
@@ -366,11 +367,12 @@ __device__ __forceinline__ void gw_load(GwChunk& in, const float* __restrict__ h
         const gw_h8 kh = *reinterpret_cast<const gw_h8*>(ht + HK * S + qh * S + r);
         const gw_h8 qh8 = *reinterpret_cast<const gw_h8*>(ht + qh * S + r);
         const gw_h8 vh8 = *reinterpret_cast<const gw_h8*>(ht + 2 * HK * S + vh * S + r);
+        if constexpr (HalfV) in.vhalf = vh8;
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
             in.k0[i] = (float) kh[i]; in.k1[i] = (float) kh[i + 4];
             in.q0[i] = (float) qh8[i]; in.q1[i] = (float) qh8[i + 4];
-            in.v0[i] = (float) vh8[i]; in.v1[i] = (float) vh8[i + 4];
+            if constexpr (!HalfV) { in.v0[i] = (float) vh8[i]; in.v1[i] = (float) vh8[i + 4]; }
         }
     } else {
         const float* ht = h + std::min<int64_t>(t0 + t, T - 1) * C;
@@ -403,7 +405,14 @@ __device__ __forceinline__ unsigned gw_touch(const float* __restrict__ h, const 
     return __float_as_uint(p[32 * (part & 3)]);
 }
 
-template<bool H16 = false, bool BF16 = false, bool DecayOnce = false>
+#if defined(__gfx1101__)
+template<unsigned V>
+__device__ __forceinline__ float gw_rms_share(float x) {
+    return __int_as_float(__builtin_amdgcn_mov_dpp8(__float_as_int(x), gdn_rms_broadcast(V)));
+}
+#endif
+
+template<bool H16 = false, bool BF16 = false, bool DecayOnce = false, bool ShareRms = false, bool HalfV = false>
 __global__ void __launch_bounds__(GW_NW * 32, 1) gdn_wmma_scan_kernel(float* __restrict__ state, const float* __restrict__ h,
                                                                    const _Float16* __restrict__ h16,
                                                                    const float* __restrict__ gate, const float* __restrict__ beta,
@@ -416,7 +425,10 @@ __global__ void __launch_bounds__(GW_NW * 32, 1) gdn_wmma_scan_kernel(float* __r
     using Vec8 = typename Traits::vec8_t;
     __shared__ __attribute__((aligned(16))) ElemT sk[GW_CK * GW_KP], sq[GW_CK * GW_KP], skt[S * GW_SKT_LD],
         stp[2 * GW_CK * GW_CK];
-    __shared__ __attribute__((aligned(16))) float sv[GW_CK * S], so[GW_CK * S], sn[GW_CK * GW_NW];
+    static_assert(!HalfV || (H16 && !BF16));
+    using VCell = std::conditional_t<HalfV, _Float16, float>;
+    __shared__ __attribute__((aligned(16))) VCell sv[GW_CK * S];
+    __shared__ __attribute__((aligned(16))) float so[GW_CK * S], sn[GW_CK * GW_NW];
     __shared__ __align__(16) float sg[DecayOnce ? 2 * GW_CK : GW_CK], sb[GW_CK];
     static_assert(sizeof(sk) + sizeof(sq) + sizeof(skt) + sizeof(stp) + sizeof(sv) + sizeof(so) + sizeof(sn) +
                       sizeof(sg) + sizeof(sb) <= 65536u,
@@ -435,7 +447,7 @@ __global__ void __launch_bounds__(GW_NW * 32, 1) gdn_wmma_scan_kernel(float* __r
     const float g_col = __ldg(gamma + col);
     const float out_scale = rsqrtf((float) S);
     GwChunk cur;
-    gw_load<H16>(cur, h, h16, gate, beta, tp, 0, T, vh, qh);
+    gw_load<H16, HalfV>(cur, h, h16, gate, beta, tp, 0, T, vh, qh);
     unsigned touched = 0;
     gw_f4 z0 = {}, z1 = {};
     auto store_rows = [&](int64_t c0) {
@@ -457,8 +469,14 @@ __global__ void __launch_bounds__(GW_NW * 32, 1) gdn_wmma_scan_kernel(float* __r
             }
             *reinterpret_cast<uint4*>(&sk[st * GW_KP + sr]) = __builtin_bit_cast(uint4, kh);
             *reinterpret_cast<uint4*>(&sq[st * GW_KP + sr]) = __builtin_bit_cast(uint4, qq);
-            *reinterpret_cast<gw_f4*>(&sv[st * S + sr]) = cur.v0;
-            *reinterpret_cast<gw_f4*>(&sv[st * S + sr + 4]) = cur.v1;
+            // The producer already rounded V to binary16. Move the
+            // existing widening past LDS; don't round the FP32 Y arithmetic.
+            if constexpr (HalfV) {
+                *reinterpret_cast<uint4*>(&sv[st * S + sr]) = __builtin_bit_cast(uint4, cur.vhalf);
+            } else {
+                *reinterpret_cast<gw_f4*>(&sv[st * S + sr]) = cur.v0;
+                *reinterpret_cast<gw_f4*>(&sv[st * S + sr + 4]) = cur.v1;
+            }
             reinterpret_cast<unsigned*>(stp)[threadIdx.x] = cur.tp;
             if (threadIdx.x < GW_CK) {
                 const bool ok = t0 + l < T;
@@ -475,7 +493,7 @@ __global__ void __launch_bounds__(GW_NW * 32, 1) gdn_wmma_scan_kernel(float* __r
                 sb[l] = ok ? cur.b : 0.0f;
             }
         }
-        if (t0 + GW_CK < T) gw_load<H16>(cur, h, h16, gate, beta, tp, t0 + GW_CK, T, vh, qh);
+        if (t0 + GW_CK < T) gw_load<H16, HalfV>(cur, h, h16, gate, beta, tp, t0 + GW_CK, T, vh, qh);
         const unsigned touch_now = H16 ? 0u : gw_touch(h, z, t0 + GW_AHEAD * GW_CK, T, vh, qh);
         gw_lds_barrier();
         if (t0 > 0) store_rows(t0 - GW_CK);
@@ -499,7 +517,16 @@ __global__ void __launch_bounds__(GW_NW * 32, 1) gdn_wmma_scan_kernel(float* __r
         for (int v = 0; v < 8; ++v) {
             const int t = 2 * v + hi;
             esg[v] = DecayOnce ? sg[t] : __expf(sg[t]);
-            y[v] = sb[t] * (sv[t * S + col] - esg[v] * x[v]);
+            if constexpr (HalfV) {
+                // Keep the same explicit half->float conversion as the
+                // reference, including half subnormals. Do not form a
+                // mixed half/float fused instruction here.
+                float vv = float(sv[t * S + col]);
+                __asm__ volatile("" : "+v"(vv));
+                y[v] = sb[t] * (vv - esg[v] * x[v]);
+            } else {
+                y[v] = sb[t] * (sv[t * S + col] - esg[v] * x[v]);
+            }
         }
         const gw_f8 d = Traits::mma(gw_ld<BF16>(st_ + c * GW_CK), gw_acc_to_b<BF16>(y, ps), gw_f8{});
         gw_f8 o;
@@ -511,7 +538,14 @@ __global__ void __launch_bounds__(GW_NW * 32, 1) gdn_wmma_scan_kernel(float* __r
             o[v] *= out_scale;
             float p = o[v] * o[v];
             p = warp_sum16(p);
-            if (c == 0) sn[(2 * v + hi) * GW_NW + w] = p;
+            if (c == 0) {
+                const int t = 2 * v + hi;
+#if defined(__gfx1101__)
+                sn[ShareRms ? gdn_rms_offset(w, t) : t * GW_NW + w] = p;
+#else
+                sn[t * GW_NW + w] = p;
+#endif
+            }
         }
         const float gl = sg[GW_CK - 1];
         gw_f8 dd;
@@ -525,12 +559,29 @@ __global__ void __launch_bounds__(GW_NW * 32, 1) gdn_wmma_scan_kernel(float* __r
 #pragma unroll
         for (int j = 0; j < S / 16; ++j) s[j] = Traits::mma(gw_ld<BF16>(skt + (16 * j + c) * GW_SKT_LD), db, s[j] * eg);
         gw_lds_barrier();
+#if defined(__gfx1101__)
+        if constexpr (ShareRms) {
+            // Compute all eight row scales in parallel. DPP8 only fans out
+            // the final rounded scale, never reorders partial sums.
+            const int t = gdn_rms_owner(l);
+            float ss = sn[t];
 #pragma unroll
-        for (int v = 0; v < 8; ++v) {
-            const int t = 2 * v + hi;
-            const gw_f4 n0 = *reinterpret_cast<const gw_f4*>(&sn[t * GW_NW]), n1 = *reinterpret_cast<const gw_f4*>(&sn[t * GW_NW + 4]);
-            const float ss = n0[0] + n0[1] + n0[2] + n0[3] + n1[0] + n1[1] + n1[2] + n1[3];
-            so[t * S + col] = o[v] * rsqrtf(ss * (1.0f / S) + eps) * g_col;
+            for (int j = 1; j < GW_NW; ++j) ss += sn[gdn_rms_offset(j, t)];
+            const float inv = rsqrtf(ss * (1.0f / S) + eps);
+            const gw_f8 norm = {gw_rms_share<0>(inv), gw_rms_share<1>(inv), gw_rms_share<2>(inv), gw_rms_share<3>(inv),
+                                gw_rms_share<4>(inv), gw_rms_share<5>(inv), gw_rms_share<6>(inv), gw_rms_share<7>(inv)};
+#pragma unroll
+            for (int v = 0; v < 8; ++v) so[(2 * v + hi) * S + col] = o[v] * norm[v] * g_col;
+        } else
+#endif
+        {
+#pragma unroll
+            for (int v = 0; v < 8; ++v) {
+                const int t = 2 * v + hi;
+                const gw_f4 n0 = *reinterpret_cast<const gw_f4*>(&sn[t * GW_NW]), n1 = *reinterpret_cast<const gw_f4*>(&sn[t * GW_NW + 4]);
+                const float ss = n0[0] + n0[1] + n0[2] + n0[3] + n1[0] + n1[1] + n1[2] + n1[3];
+                so[t * S + col] = o[v] * rsqrtf(ss * (1.0f / S) + eps) * g_col;
+            }
         }
     }
     __asm__ volatile("" ::"v"(touched));
@@ -724,7 +775,7 @@ template <bool H16, bool BF16>
 void gdn_launch_gfx11_wmma(float* state, const float* h, const _Float16* h16, const float* gate, const float* beta,
                            const float* z, const float* gamma, float eps, float* y, uint16_t* y16, int64_t T,
                            hipStream_t s, int64_t ld16, bool gfx1101_wave32 = false, GdnGramRoute* gram = nullptr,
-                           GdnOnceRoute* decay = nullptr) {
+                           GdnOnceRoute* decay = nullptr, GdnOnceRoute* rms = nullptr, GdnOnceRoute* v_half = nullptr) {
     using ElemT = typename GwTraits<BF16>::elem_t;
     const int64_t nch = (T + GW_CK - 1) / GW_CK;
     const bool swizzle = rdna3_wmma_swizzle_enabled();
@@ -779,11 +830,28 @@ void gdn_launch_gfx11_wmma(float* state, const float* h, const _Float16* h16, co
     }
     if (gram) *gram = route;
     if (decay) *decay = scan;
+    (void) rms; (void) v_half;
 #if defined(__linux__)
     if constexpr (H16 && !BF16 && HK == 16 && HV == 32 && S == 128) {
         if (scan == GdnOnceRoute::once) {
-            gdn_wmma_scan_kernel<true, false, true><<<HV, GW_NW * 32, 0, s>>>(state, h, h16, gate, beta, z, gamma,
-                                                                              reinterpret_cast<const unsigned*>(tp), eps, y16, T, ld16);
+            // Separate opt-in over the exact decay scan. Never substitute
+            // this variant when comparing the unmodified Gram or scan.
+            const auto share = gdn_once_route(std::getenv("STRATA_PF_GDN_RMS_SHARE"), gfx1101_wave32, swizzle, split, T, HK, HV);
+            if (rms) *rms = share;
+            const auto* tiles = reinterpret_cast<const unsigned*>(tp);
+            if (share == GdnOnceRoute::once)
+                gdn_wmma_scan_kernel<true, false, true, true><<<HV, GW_NW * 32, 0, s>>>(
+                    state, h, h16, gate, beta, z, gamma, tiles, eps, y16, T, ld16);
+            else
+                gdn_wmma_scan_kernel<true, false, true><<<HV, GW_NW * 32, 0, s>>>(
+                    state, h, h16, gate, beta, z, gamma, tiles, eps, y16, T, ld16);
+            return;
+        }
+        const auto half = gdn_once_route(std::getenv("STRATA_PF_GDN_V_HALF"), gfx1101_wave32, swizzle, split, T, HK, HV);
+        if (v_half) *v_half = half;
+        if (half == GdnOnceRoute::once) {
+            gdn_wmma_scan_kernel<true, false, false, false, true><<<HV, GW_NW * 32, 0, s>>>(
+                state, h, h16, gate, beta, z, gamma, reinterpret_cast<const unsigned*>(tp), eps, y16, T, ld16);
             return;
         }
     }
@@ -843,7 +911,7 @@ bool gdn_rec_wmma(float* state, const float* h, const float* gate, const float* 
 }
 bool gdn_fused_impl(float* history, const float* qkv, const float* conv_w, float* hbuf, float* state, const float* gate,
                     const float* beta, const float* z, const float* gamma, float eps, float l2eps, float* y, uint16_t* y16,
-                    int64_t T, void* stream, int64_t ld16, GdnGramRoute* gram, GdnOnceRoute* decay) {
+                    int64_t T, void* stream, int64_t ld16, GdnGramRoute* gram, GdnOnceRoute* decay, GdnOnceRoute* rms, GdnOnceRoute* conv_norm, GdnOnceRoute* v_half) {
     if (T < kGdnWmmaMin || !history || !qkv || !conv_w || !hbuf || !state || !gate || !beta || !z || !gamma || !y || !y16) return false;
     if (ld16 <= 0) ld16 = (int64_t) HV * S;
     if (ld16 < (int64_t) HV * S || ld16 % 8 != 0) return false;
@@ -874,14 +942,25 @@ bool gdn_fused_impl(float* history, const float* qkv, const float* conv_w, float
     const int64_t nch = (T + GW_CK - 1) / GW_CK;
     _Float16* tp = reinterpret_cast<_Float16*>(y);
     _Float16* h16 = reinterpret_cast<_Float16*>(hbuf);
-    gdn_conv_l2_h16_kernel<<<dim3(C / 128, (unsigned) ((T + CONV_TILE - 1) / CONV_TILE)), 128, 0, s>>>(history, qkv, conv_w, h16, T, l2eps);
+    const dim3 conv_grid(C / 128, (unsigned) ((T + CONV_TILE - 1) / CONV_TILE));
+    GdnOnceRoute norm = GdnOnceRoute::other;
+#if defined(__linux__)
+    if (use_gfx11 && !use_bf16_mma && S == 128 && HK == 16 && HV == 32)
+        norm = gdn_once_route(std::getenv("STRATA_PF_GDN_CONV_NORM_ONCE"), (arch_bits & 8u) != 0,
+                             rdna3_wmma_swizzle_enabled(), gdn_chunked_split_on(), T, HK, HV);
+#endif
+    if (norm == GdnOnceRoute::once)
+        gdn_conv_l2_h16_kernel<true><<<conv_grid, 128, 0, s>>>(history, qkv, conv_w, h16, T, l2eps);
+    else
+        gdn_conv_l2_h16_kernel<><<<conv_grid, 128, 0, s>>>(history, qkv, conv_w, h16, T, l2eps);
+    if (conv_norm) *conv_norm = norm;
     gdn_conv_hist_kernel<<<C / 128, 128, 0, s>>>(history, qkv, T);
     if (use_gfx11) {
         if (use_bf16_mma)
             gdn_launch_gfx11_wmma<true, true>(state, nullptr, h16, gate, beta, z, gamma, eps, y, y16, T, s, ld16);
         else
             gdn_launch_gfx11_wmma<true, false>(state, nullptr, h16, gate, beta, z, gamma, eps, y, y16, T, s, ld16,
-                                                (arch_bits & 8u) != 0, gram, decay);
+                                                (arch_bits & 8u) != 0, gram, decay, rms, v_half);
         check("gdn_conv_recurrence_fused");
         return true;
     }

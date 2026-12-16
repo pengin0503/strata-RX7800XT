@@ -4,8 +4,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <memory>
 #include <string>
-#include <vector>
 
 namespace strata::ngram {
 
@@ -23,8 +23,9 @@ bool stream_ple_gather(Reader& reader, const uint32_t* rows, size_t n, size_t rb
     }
     const size_t first = std::min(n, chunk);
     const size_t second = std::min(n - first, chunk);
-    std::vector<uint8_t> storage((first + second) * rb);
-    uint8_t* current = storage.data();
+    // Both buffers are fully written by the reader before decode.
+    std::unique_ptr<uint8_t[]> storage(new uint8_t[(first + second) * rb]);
+    uint8_t* current = storage.get();
     uint8_t* spare = current + first * rb;
     size_t at = 0, count = first;
     auto ticket = reader.issue(rows, count, current);

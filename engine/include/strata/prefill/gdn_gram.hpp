@@ -42,4 +42,28 @@ inline void gdn_scan_decay(float& prefix, float& suffix, float g, float last, Ex
     suffix = ex(last - g);
 }
 
+// Wave-major partials make the 16 row sums bank-distinct. Within
+// each subgroup of eight lanes v owns row 2*v + half-wave parity.
+#if defined(__HIPCC__) || defined(__CUDACC__)
+__host__ __device__
+#endif
+constexpr int gdn_rms_offset(int wave, int row) { return 16 * wave + row; }
+#if defined(__HIPCC__) || defined(__CUDACC__)
+__host__ __device__
+#endif
+constexpr int gdn_rms_owner(int lane) { return 2 * (lane & 7) + (lane >> 4); }
+#if defined(__HIPCC__) || defined(__CUDACC__)
+__host__ __device__
+#endif
+constexpr unsigned gdn_rms_broadcast(unsigned v) { return 0x249249u * v; }
+
+// Match the H16 convolution's four-wave FP32 sum, in order.
+template<class Inv>
+#if defined(__HIPCC__) || defined(__CUDACC__)
+__host__ __device__
+#endif
+inline float gdn_conv_norm_factor(const float* parts, float eps, Inv inverse_root) {
+    return inverse_root(parts[0] + parts[1] + parts[2] + parts[3] + eps);
+}
+
 }  // namespace strata::prefill

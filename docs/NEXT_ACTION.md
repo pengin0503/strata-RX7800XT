@@ -74,6 +74,11 @@ isolates GDN scan decay sharing, HC residual normalization reuse, and
 unused MTP confidence. Keep their A/B runs separate.
 
 
+The [R17 work-removal ledger](research/SWIFT_WORK_REMOVAL_R17_2026_12_16.md)
+keeps each GDN, MoE and HC reuse experiment isolated, and separates
+exact host-side maintenance savings from unmeasured GPU performance.
+
+
 ## Swift cache and kernel validation — 2026-12-15
 
 See the [per-layer cache screen](RX7800XT_MEASURED_LEDGER.md#2026-12-15--swift-per-layer-expert-cache-under-the-linux-display-cap) and [run data](bench-results/swift-cap-20261215.json). On native q4_lite Linux HIP with auto per-layer slots, compare unset vs `STRATA_VRAM_FIT_MODE=cap`. Leave it opt-in. Retain the existing allocation guard. The HIP-only prototype exceeded the card-wide limit and is rejected. Keep `STRATA_QSA_GATE_WAVE32` off by default.

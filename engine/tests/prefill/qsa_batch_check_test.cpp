@@ -1,5 +1,7 @@
 // qsa_batch_problem (include/strata/kernels/qsa_batch_check.hpp): each failed predicate of the batch indexer append names itself (#5822).  No GPU.
 #include <cstdio>
+#include <array>
+#include <cstdint>
 #include <limits>
 #include <string>
 
@@ -25,7 +27,33 @@ static QsaBatchArgs good() {
     return a;
 }
 
+static void tail_writeback() {
+    using strata::kernels::qsa_tail_write_plan;
+    // Independent reference: append the incoming positions serially; only
+    // slots 0..2 survive. A full pooled block must see the original tail.
+    for (int p0 : {0, 1, 2, 3, 4, 127, 8191, 1048301}) for (int n = 1; n <= 259; ++n) {
+        int completed = -1, first = -1;
+        std::array<int, 3> original{-1, -2, -3}, ref = original, got = original;
+        for (int pos = p0; pos < p0 + n; ++pos) {
+            if (pos % 4 < 3) ref[pos % 4] = pos;
+            else {
+                if (first < 0) first = pos / 4;
+                completed = pos / 4;
+            }
+        }
+        const auto plan = qsa_tail_write_plan(p0, n);
+        CHECK(plan.owner == (p0 % 4 || first == -1 ? first : completed));
+        if (plan.owner < 0) continue;
+        for (int slot = 0; slot < 3; ++slot) {
+            const auto src = plan.source(slot);
+            if (src >= 0) got[slot] = p0 + int(src);
+            CHECK(plan.reuses_key(slot) == (src >= 0 && (p0 + src) / 4 == plan.owner));
+        }
+        CHECK(got == ref);
+    }
+}
 int main() {
+    tail_writeback();
     CHECK(qsa_batch_problem(good()).empty());
     { QsaBatchArgs a = good(); a.has_stream = false; CHECK(has(qsa_batch_problem(a), "no stream")); }
     { QsaBatchArgs a = good(); a.idx_dim = 64; CHECK(has(qsa_batch_problem(a), "geometry idx_dim 64")); }

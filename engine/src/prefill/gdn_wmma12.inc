@@ -44,6 +44,7 @@ __device__ __forceinline__ gw_h8 gw_ld8(const _Float16* p) { return *reinterpret
 
 // The causal conv + SiLU + q/k L2 norm (gdn_conv_l2_kernel's arithmetic) with the result written as FP16: half the traffic of
 // the FP32 h in the conv and in both chunked kernels.  One block per (head of 128 channels, tile of 64 tokens).
+template<bool ConvNormOnce = false>
 __global__ void __launch_bounds__(128) gdn_conv_l2_h16_kernel(const float* __restrict__ hist, const float* __restrict__ qkv,
                                                               const float* __restrict__ w, _Float16* __restrict__ h, int64_t T,
                                                               float eps) {
@@ -56,6 +57,7 @@ __global__ void __launch_bounds__(128) gdn_conv_l2_h16_kernel(const float* __res
     const float w0 = w[c * 4], w1 = w[c * 4 + 1], w2 = w[c * 4 + 2], w3 = w[c * 4 + 3];
     const bool norm = blockIdx.x < 2 * HK;   // q and k heads; v channels are not normalised
     __shared__ float part[16][4];
+    __shared__ float inv[ConvNormOnce ? 16 : 1];
     for (int64_t tb = t0; tb < t1; tb += 16) {
         const int n = (int) (t1 - tb < 16 ? t1 - tb : 16);
         float val[16];
@@ -78,9 +80,21 @@ __global__ void __launch_bounds__(128) gdn_conv_l2_h16_kernel(const float* __res
                 if ((threadIdx.x & 31) == 0) part[j][threadIdx.x >> 5] = sq;
             }
             __syncthreads();
+            if constexpr (ConvNormOnce) {
+                // The existing second barrier publishes the scales instead
+                // of retiring reads of part. Across iterations the first
+                // barrier retires all reads of inv before it is overwritten.
+                const unsigned j = threadIdx.x;
+                if (j < 16)
+                    inv[j] = gdn_conv_norm_factor(part[j], eps, [](float q) { return rsqrtf(q); });
+                __syncthreads();
 #pragma unroll
-            for (int j = 0; j < 16; ++j) val[j] *= rsqrtf(part[j][0] + part[j][1] + part[j][2] + part[j][3] + eps);
-            __syncthreads();
+                for (int j = 0; j < 16; ++j) val[j] *= inv[j];
+            } else {
+#pragma unroll
+                for (int j = 0; j < 16; ++j) val[j] *= rsqrtf(part[j][0] + part[j][1] + part[j][2] + part[j][3] + eps);
+                __syncthreads();
+            }
         }
 #pragma unroll
         for (int j = 0; j < 16; ++j)

@@ -164,7 +164,8 @@ int main(int argc, char** argv) {
             // 0: canonical. Fold adds a canonical comparison before the
             // exact-Q8 mirror and compact (no canonical Up address) cases.
             const int last = exact && rows == 1 && mode != 3 ? (fold ? 3 : 2) : 1;
-            for (int variant = 0; variant <= last + int(fold); ++variant) {
+            // Try baseline staged, paired Down, local Up Q8 and both.
+            for (int variant = 0; variant <= last + (fold ? 4 : 0); ++variant) {
                 const bool stage_try = fold && variant > last;
                 const bool f16 = paired_up ? paired_f16 : variant && !paired_down && !exact;
                 const bool active = exact && variant && rows <= (fold ? 3 : 1) && mode != 3;
@@ -207,10 +208,23 @@ int main(int argc, char** argv) {
                 if (capture) ck(hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal));
                 bool folded = true;  // Must be cleared on fallback, even for wider windows.
                 HcInputStage input{stage_try ? stage.ptr + 4 : nullptr, size_t(rows) * D, true};
+                if (stage_try) {
+                    constexpr auto dp = HcInputStage::kDownPair, uq = HcInputStage::kLocalQ8;
+                    const unsigned k = unsigned(variant - last - 1);
+                    input.requested = ((k & 1u) ? dp : 0) | ((k & 2u) ? uq : 0);
+                }
                 const bool wrote = stage_try
                     ? fused_gr_read_multi_staged(a, rows, scratch.ptr, stream, nullptr, 0, &folded, input)
                     : fused_gr_read_multi(a, rows, scratch.ptr, stream, nullptr, 0,
                                           fold && variant ? &folded : nullptr);
+                const auto expected_mods = input.issued
+                    ? input.requested & ((rows == 1 ? HcInputStage::kDownPair : 0) |
+                                         (use_q8 ? HcInputStage::kLocalQ8 : 0)) : 0;
+                if (input.applied != expected_mods) {
+                    std::fprintf(stderr, "HC input mods: T=%d mode=%d inject=%d issued=%d got=%u expected=%u\n",
+                                 rows, mode, use_inject, input.issued, input.applied, expected_mods);
+                    return 1;
+                }
                 if (stage_try && input.issued != (active && use_inject)) {
                     std::fprintf(stderr, "HC input: dispatch mismatch T=%d mode=%d inject=%d\n", rows, mode, use_inject);
                     return 1;
@@ -286,7 +300,7 @@ int main(int argc, char** argv) {
             }
         }
     ck(hipStreamDestroy(stream));
-    std::puts(fold ? "HC fold: T1..3 BF16 and input staging, T1 mirror/compact, stream and wider fallback, graph and native Q8_1 PASS" :
+    std::puts(fold ? "HC fold: T1..3 BF16 and paired input staging, T1 mirror/compact, stream and wider fallback, graph and native Q8_1 PASS" :
               exact ? "HC Up exact Q8: compact prefill + T1 replay + canonical wider/stream fallback, graph and native Q8_1 PASS" :
               paired_up ? "HC Up pair: BF16/FP16, no-counter, unaligned, graph and native Q8_1 bytes PASS" :
               paired_down ? "HC Down pair: raw partials, state, graph and Q8_1 bytes PASS"

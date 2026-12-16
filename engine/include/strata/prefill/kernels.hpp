@@ -4,6 +4,7 @@
 // kernels (the decode path), batched; where a step is a recurrence in time (the GDN conv and state, the PLE conv)
 // the kernel walks the chunk's tokens in order inside one launch.
 #pragma once
+#include "strata/prefill/qsa_rope_layout.hpp"
 
 #include "strata/kernels/kv_stream.hpp"
 #include "strata/kernels/rope_scaling.hpp"
@@ -103,7 +104,8 @@ void gdn_recurrence_variant(int variant, float* state, const float* h, const flo
 bool gdn_conv_recurrence_fused(float* history, const float* qkv, const float* conv_w, float* hbuf, float* state, const float* gate,
                                const float* beta, const float* z, const float* gamma, float eps, float l2eps, float* y,
                                uint16_t* y16, int64_t T, void* stream, int64_t ld16 = 0, GdnGramRoute* gram = nullptr,
-                               GdnOnceRoute* decay = nullptr);
+                               GdnOnceRoute* decay = nullptr, GdnOnceRoute* rms = nullptr, GdnOnceRoute* conv_norm = nullptr,
+                               GdnOnceRoute* v_half = nullptr);
 /// KVA (CUDA/HIP only): the same recurrence kernels as gdn_recurrence, bit for bit, without the output
 /// normalization: state, h, gate, beta and the scratch `y` only.  The output projection and the gated residual
 /// write have no consumer when only the state advances, and their input (z, the gate projection) is not needed
@@ -137,6 +139,12 @@ void gather_rows16(const uint16_t* x16, const int32_t* src, uint16_t* dst16, int
 void moe_combine(const float* D, const int32_t* slot, const float* w, const float* shared, const float* sg, float* bo,
                  int64_t T, void* stream, const float* row_sd = nullptr);
 /// moe_combine with the expert rows as FP16 (2,560 halves a row, fused::dm_f16_used()); shared and bo 16-byte aligned.
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+bool moe_metadata_gfx1101();
+// Return 1 after enqueue, 0 for an eligible stock control, -1 for other routes.
+int moe_combine_reuse(const char* flag, const void* Dm, const int32_t* slot, const float* w,
+                      const float* shared, const float* sg, float* bo, int64_t T, void* stream, bool dm16);
+#endif
 void moe_combine16(const uint16_t* Dm16, const int32_t* slot, const float* w, const float* shared, const float* sg, float* bo, int64_t T,
                    void* stream);
 /// Layer-major prefill (STRATA_PREFILL_LAYER_MAJOR=1): acc[t, :] = shared[t, :] * sigmoid(sg[t]) - the shared expert's
@@ -185,10 +193,16 @@ void rope(float* x, int64_t T, int64_t heads, int64_t dim, int64_t ld, int64_t p
 /// rms_rows + rope (+ split_q) in one pass, the same bits as the separate kernels (STRATA_QSA_FUSE_NR, default on):
 /// out[t * out_ts + h * dim + d] = rope(rms(in[t * in_ts + h * in_hs + :]) * w), 64 <= dim <= 256, rotating the first
 /// 64 dims at position pos0 + t.  `in` and `out` may be the same buffer.
-enum class QsaRopeRowsPath { None, Staged, PairReload };
+enum class QsaRopeRowsPath { None, Staged, PairReload, SharedAngles };
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+/// Enqueue the default native dynamic angle arithmetic into a bounded
+/// FP32 image. Declines when another angle source is active.
+bool enqueue_qsa_rope_chunk(QsaRopePair* out, int64_t pos0, int64_t rows,
+                          const strata::kernels::RopeScaling& scaling, void* stream);
+#endif
 QsaRopeRowsPath rms_rope_rows(const float* in, int64_t in_ts, int64_t in_hs, float* out, int64_t out_ts, const float* w, int64_t T,
                    int64_t heads, int64_t dim, float eps, int64_t pos0, const strata::kernels::RopeScaling& scaling,
-                   void* stream);
+                   void* stream, QsaRopeChunk shared_angles = {});
 /// q_full [T, 24, 512] (q | gate per head) -> q [T, 24, 256]
 void split_q(const float* q_full, float* q, int64_t T, void* stream);
 /// attn[t, h, d] *= sigmoid(q_full[t, h, 256 + d]) -> out16 (fp16 bits: the o-projection is quantized)

@@ -303,11 +303,15 @@ void replay() {
     heads.remember(6, true);
     heads.begin(6);
     check(!heads.folded() && heads.pending(), "fallback recapture clears only fold flag");
-    heads.remember(8, true, true, true);
+    heads.remember(8, true, true, 7);
     check(!heads.input_once(), "not a receipt before execution");
     heads.begin(8);
     heads.materialized();
-    check(heads.folded() && heads.input_once() && !heads.pending(), "staged input survives materialization");
+    check(heads.folded() && heads.input_once() && heads.input_routes() == 7 &&
+          !heads.pending(), "stage and independent paired candidates survive materialization");
+    heads.remember(8, true, true, 3);
+    heads.begin(8);
+    check(heads.input_routes() == 3, "independent routes may not borrow another candidate receipt");
     heads.remember(8, false, true);
     heads.begin(8);
     check(heads.folded() && !heads.input_once(), "fold-only recapture cannot inherit an input receipt");

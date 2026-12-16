@@ -331,7 +331,7 @@ struct RowCache {
     uint32_t rb = ROW_BYTES;              // bytes per row
     std::vector<uint32_t> keys;           // sets * WAYS
     std::unique_ptr<uint8_t[]> data;      // sets * WAYS * rb, readable only after a key match
-    std::vector<uint8_t> next;            // per-set CLOCK hand (0..7)
+    std::vector<uint8_t> next;            // per-set fill count (0..7), then 8 + CLOCK hand (0..7)
     mutable std::vector<uint8_t> ref_bits;// 1 byte per set = 8 reference bits for 8 ways
     uint64_t used = 0;
 
@@ -409,14 +409,18 @@ struct RowCache {
             ref_bits[s] |= static_cast<uint8_t>(1u << w);
             return;
         }
-        const uint32_t empty_mask = match_mask_8(&keys[base], EMPTY);
-        uint32_t w = 0;
-        if (empty_mask != 0u) {
-            w = ctz32(empty_mask);
+        // No individual invalidations: until full, occupied ways are a
+        // prefix. The eighth distinct insert leaves 8 + hand 0, exactly
+        // where CLOCK used to start. Hits above never advance this byte.
+        const uint32_t cursor = next[s];
+        uint32_t w;
+        if (cursor < WAYS) {
+            w = cursor;
+            next[s] = static_cast<uint8_t>(cursor + 1);
             ++used;
         } else {
             uint8_t bits = ref_bits[s];
-            const uint32_t hand = next[s] & 7u;
+            const uint32_t hand = cursor - WAYS;
             const uint32_t inv = (~static_cast<uint32_t>(bits)) & 0xFFu;
             if (inv == 0u) {
                 bits = 0u;
@@ -430,7 +434,7 @@ struct RowCache {
                 w = (hand + steps) & 7u;
             }
             ref_bits[s] = bits;
-            next[s] = static_cast<uint8_t>((w + 1u) & 7u);
+            next[s] = static_cast<uint8_t>(WAYS + ((w + 1u) & 7u));
         }
         std::memcpy(&data[(base + w) * rb], bytes, rb);
         keys[base + w] = row;

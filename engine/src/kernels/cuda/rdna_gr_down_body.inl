@@ -27,10 +27,12 @@
         }
     }
     if constexpr (Staged) {
-        static_assert(T <= 3 && RW == 2 && !Pair && H == TH * 4);
+        static_assert(T <= 3 && RW == 2 && (!Pair || T == 1) && H == TH * 4);
+        if (!Pair || hc_down_pair::stage_lane(true, t)) {
 #pragma unroll
-        for (int k = 0; k < T; ++k)
-            reinterpret_cast<float4*>(xs[k])[t] = __ldg(reinterpret_cast<const float4*>(m.a[k].R + slice * H) + t);
+            for (int k = 0; k < T; ++k)
+                reinterpret_cast<float4*>(xs[k])[t] = __ldg(reinterpret_cast<const float4*>(m.a[k].R + slice * H) + t);
+        }
         STRATA_HIP_LDS_BARRIER();
     } else {
         stage_down_xs<T, Pair>(m, xs, sq, rg, slice);

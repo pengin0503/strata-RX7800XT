@@ -187,6 +187,53 @@ __global__ void __launch_bounds__(256, 4) moe_combine16_kernel(const uint16_t* _
     bo[i] = make_float4(s.x + sh.x * g, s.y + sh.y * g, s.z + sh.z * g, s.w + sh.w * g);
 }
 
+#if defined(__HIPCC__) && defined(__linux__)
+// One CTA owns the token and stages its common route table and gate once.
+// Down rows, widening, and rank-ordered FP32 FMAs are unchanged.
+template<bool D16>
+__global__ void __launch_bounds__(256, 4) moe_combine_reuse_kernel(
+    const void* __restrict__ dm, const int32_t* __restrict__ slot, const float* __restrict__ w,
+    const float4* __restrict__ shared, const float* __restrict__ sg, float4* __restrict__ bo) {
+    constexpr int lanes = 256, n4 = N / 4;
+    __shared__ __align__(16) int32_t rows[KU];
+    __shared__ __align__(16) float weights[KU], gain;
+    const int64_t t = blockIdx.x;
+    const int lane = threadIdx.x;
+    if (lane < KU) {
+        rows[lane] = slot[t * KU + lane];
+        weights[lane] = w[t * KU + lane];
+    }
+    if (lane == 0) gain = sigm(sg[t]);
+    STRATA_HIP_LDS_BARRIER();
+    const float g = gain;
+#pragma unroll 1
+    for (int d = lane; d < n4; d += lanes) {
+        float4 s = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+#pragma unroll
+        for (int k = 0; k < KU; ++k) {
+            const int64_t r = (int64_t) rows[k] * n4 + d;
+            const float wk = weights[k];
+            float4 v;
+            if constexpr (D16) {
+                const uint2 raw = static_cast<const uint2*>(dm)[r];
+                const float a = __half2float(__ushort_as_half((unsigned short) (raw.x & 0xffffu)));
+                const float b = __half2float(__ushort_as_half((unsigned short) (raw.x >> 16)));
+                const float c = __half2float(__ushort_as_half((unsigned short) (raw.y & 0xffffu)));
+                const float e = __half2float(__ushort_as_half((unsigned short) (raw.y >> 16)));
+                v = make_float4(a, b, c, e);
+            } else {
+                v = static_cast<const float4*>(dm)[r];
+            }
+            s.x = fmaf(wk, v.x, s.x); s.y = fmaf(wk, v.y, s.y);
+            s.z = fmaf(wk, v.z, s.z); s.w = fmaf(wk, v.w, s.w);
+        }
+        const int64_t i = t * n4 + d;
+        const float4 sh = shared[i];
+        bo[i] = make_float4(s.x + sh.x * g, s.y + sh.y * g, s.z + sh.z * g, s.w + sh.w * g);
+    }
+}
+#endif
+
 __global__ void __launch_bounds__(256, 4) moe_shared_init_kernel(const float* __restrict__ shared, const float* __restrict__ sg,
                                        float* __restrict__ acc, int64_t T) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
@@ -268,6 +315,18 @@ __global__ void __launch_bounds__(32, 8) rope_kernel(float* __restrict__ x, int6
     p[pair] = a * c - b * s;
     p[pair + 32] = a * s + b * c;
 }
+#if defined(__HIPCC__) && defined(__linux__)
+__global__ void __launch_bounds__(128) qsa_rope_chunk_kernel(QsaRopePair* out, int64_t rows, int64_t pos0,
+                                                            float theta_scale, strata::kernels::RopeKernelArgs k) {
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    const int64_t t = i / kQsaRopePairs;
+    if (t >= rows) return;
+    QsaRopePair r;
+    rope_pair_cs<false>({}, nullptr, int(pos0 + t), i % kQsaRopePairs, theta_scale,
+                        k.freq_scale, k.corr_low, k.corr_high, k.ext_factor, k.attn_factor, r.c, r.s);
+    out[i] = r;
+}
+#endif
 // STRATA_QSA_FUSE_NR (default on, =0 runs the chain below as before): rms_rows_kernel + rope_kernel (+ split_q_kernel for
 // the query) in ONE pass over a head's row.  The same arithmetic in the same order as the pair: the sum of squares goes
 // through the same block_sum, the scaled value is (s * x) * w as a float (the pair stored it and reloaded it), and a
@@ -277,13 +336,13 @@ __global__ void __launch_bounds__(32, 8) rope_kernel(float* __restrict__ x, int6
 // Idea: halo-box/strix-llama.cpp #213 ("fused RMS norm + multi-section RoPE", MIT, The ggml authors); the kernel is ours.
 // in[t * in_ts + h * in_hs + d] -> out[t * out_ts + h * dim + d]; in and out may be the same buffer (a block reads its whole
 // row before it writes).  dim <= 256 and >= 64; the first 64 dims are rotated (pair, pair + 32).
-template <bool TAB, bool PairReload = false>
+template <bool TAB, bool PairReload = false, bool SHARE = false>
 __global__ void __launch_bounds__(256) rms_rope_rows_kernel(const float* in, int64_t in_ts, int64_t in_hs, float* out,
                                                             int64_t out_ts, const float* __restrict__ w, int64_t heads,
                                                             int64_t dim, float eps, int64_t pos0, float theta_scale,
                                                             float freq_scale, float corr_low, float corr_high,
                                                             float ext_factor, float mscale, const int32_t* __restrict__ mtab,
-                                                            strata::kernels::RopeTab rt) {
+                                                            strata::kernels::RopeTab rt, const QsaRopePair* shared_angles = nullptr) {
     __shared__ __align__(16) float sh[32];
     __shared__ __align__(16) float sv[256];
     const int64_t row = blockIdx.x;             // t * heads + h
@@ -307,7 +366,12 @@ __global__ void __launch_bounds__(256) rms_rope_rows_kernel(const float* in, int
     if (tid < 32) {                             // rope_kernel: one thread a (pair, pair + 32)
         const int pair = tid;
         float c, s;
-        rope_pair_cs<TAB>(rt, mtab, (int) (pos0 + t), pair, theta_scale, freq_scale, corr_low, corr_high, ext_factor, mscale, c, s);
+        if constexpr (SHARE) {
+            const QsaRopePair r = shared_angles[t * kQsaRopePairs + pair];
+            c = r.c; s = r.s;
+        } else {
+            rope_pair_cs<TAB>(rt, mtab, (int) (pos0 + t), pair, theta_scale, freq_scale, corr_low, corr_high, ext_factor, mscale, c, s);
+        }
         float a, b;
         if constexpr (PairReload) {
             // This lane is the only writer for both columns. All initial RMS

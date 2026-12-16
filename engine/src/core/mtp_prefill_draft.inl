@@ -152,7 +152,8 @@ bool MtpDrafter::capture_round(int T, bool coupled, std::string& err) {
     // coupled: the request's chain and the penalty history's base, for this round's drafts
     if (coupled) coupled_draft_stage(m_cparams_, m_chist_, cparams_, cring_, kCoupledHistCap, cs_);
     // Catch up all T cells, then run the tail for accepted row a only.
-    // In direct mode T == a + 1, so the existing last step record suffices.
+    // Direct and one-row rounds reuse an existing record; dynamic legacy
+    // selection needs the selected cell's independent step/position.
     const MtpRowFlow flow{direct_rows_ && !coupled, T};
     const int ra = 2 * max_t_ - 1;
     const int64_t N = g_->n_embd, NH = g_->n_head;
@@ -262,7 +263,8 @@ bool MtpDrafter::reserve_prefill(int64_t n, std::string& err) {
 bool MtpDrafter::prefill(const float* R_rows, const int32_t* next_tokens, int64_t n, int64_t cell0, std::string& err,
                          bool sync) {
     if (n <= 0) return true;
-    if (g_ == nullptr || R_rows == nullptr || next_tokens == nullptr || max_t_ < 1) {
+    if (g_ == nullptr || R_rows == nullptr || next_tokens == nullptr || max_t_ < 1 ||
+        cell0 < 0 || cell0 > std::numeric_limits<int64_t>::max() - n) {
         err = "mtp prefill: invalid arguments";
         return false;
     }
@@ -270,38 +272,39 @@ bool MtpDrafter::prefill(const float* R_rows, const int32_t* next_tokens, int64_
     const Clock::time_point t0 = Clock::now();
     const int64_t HCN = g_->hc * g_->n_embd;
     // cells the window can never reach again need no K/V
-    const int64_t first_needed = this->first_needed();
+    const int64_t first = mtp_first_live_chunk(n, cell0, first_needed(), max_t_);
     // E-4: every group's token / step / position records uploaded at once; each group is then device copies and a
     // graph on the one stream, with a single sync at the end.  STRATA_MTP_PREFILL_SYNC=1 keeps the per-group loop,
     // =0 forces E-4 (HIP defaults to 1 to avoid deep un-synced hipGraphLaunch queue stalls under KV streaming).
     const bool per_group_sync = prefill_per_group_sync();
     const int64_t NHp = g_->n_head, per_row = 1 + 4 + NHp;
-    if (!per_group_sync && n > 0) {
-        if (!ensure_pf_dev_buf(pf_dev_, pf_cap_, n, per_row, err)) return false;
+    if (!per_group_sync) {
+        const int64_t live = n - first;
+        if (live > 0 && !ensure_pf_dev_buf(pf_dev_, pf_cap_, live, per_row, err)) return false;
         // Reusable thread-local staging vector avoids per-prefill heap allocation.
         thread_local std::vector<int32_t> rec;
-        rec.resize((size_t) (n * per_row));
-        int32_t* tk = rec.data();
-        int32_t* stp = tk + n;
-        int32_t* ps = stp + 4 * n;
-        for (int64_t i = 0; i < n; ++i) {
-            tk[i] = next_tokens[i];
-            stage_step_pos(stp, ps, NHp, i, cell0 + i);
+        if (live > 0) {
+            rec.resize((size_t) (live * per_row));
+            int32_t* tk = rec.data();
+            int32_t* stp = tk + live;
+            int32_t* ps = stp + 4 * live;
+            for (int64_t i = 0; i < live; ++i) {
+                tk[i] = next_tokens[first + i];
+                stage_step_pos(stp, ps, NHp, i, cell0 + first + i);
+            }
+            if (pf_ring_.h2d(pf_dev_, rec.data(), rec.size() * sizeof(int32_t), cs_) != cudaSuccess) {
+                err = "mtp prefill: the input records upload failed";
+                return false;
+            }
         }
-        if (pf_ring_.h2d(pf_dev_, rec.data(), rec.size() * sizeof(int32_t), cs_) != cudaSuccess) {
-            err = "mtp prefill: the input records upload failed";
-            return false;
-        }
-        const int32_t* d_tk = pf_dev_;
-        const int32_t* d_stp = d_tk + n;
-        const int32_t* d_ps = d_stp + 4 * n;
-        for (int64_t c = 0; c < n; c += max_t_) {
+        for (int64_t c = first; c < n;) {
             const int T = (int) std::min<int64_t>(max_t_, n - c);
-            if (cell0 + c + T <= first_needed) continue;
+            const int64_t local = c - first;
             if (!capture_prefill_dev(T, err)) return false;
-            if (cudaMemcpyAsync(tok_, d_tk + c, (size_t) T * 4, cudaMemcpyDeviceToDevice, cs_) != cudaSuccess ||
-                cudaMemcpyAsync(step_, d_stp + c * 4, (size_t) T * 16, cudaMemcpyDeviceToDevice, cs_) != cudaSuccess ||
-                cudaMemcpyAsync(pos_, d_ps + c * NHp, (size_t) (T * NHp) * 4, cudaMemcpyDeviceToDevice, cs_) != cudaSuccess ||
+            if (cudaMemcpyAsync(tok_, pf_dev_ + local, (size_t) T * 4, cudaMemcpyDeviceToDevice, cs_) != cudaSuccess ||
+                cudaMemcpyAsync(step_, pf_dev_ + live + local * 4, (size_t) T * 16, cudaMemcpyDeviceToDevice, cs_) != cudaSuccess ||
+                cudaMemcpyAsync(pos_, pf_dev_ + 5 * live + local * NHp, (size_t) (T * NHp) * 4,
+                                cudaMemcpyDeviceToDevice, cs_) != cudaSuccess ||
                 cudaMemcpyAsync(Rin_, R_rows + (size_t) c * HCN, (size_t) T * HCN * sizeof(float), cudaMemcpyDeviceToDevice,
                                 cs_) != cudaSuccess) {
                 err = std::string("mtp prefill: ") + cudaGetErrorString(cudaGetLastError());
@@ -314,6 +317,7 @@ bool MtpDrafter::prefill(const float* R_rows, const int32_t* next_tokens, int64_
                 err = std::string("mtp prefill: ") + cudaGetErrorString(cudaGetLastError());
                 return false;
             }
+            c += T;
         }
         if (!sync) {   // the caller orders on stream(); the records are staged (a pageable copy returns once taken)
             (void) cudaStreamQuery(cs_);
@@ -327,9 +331,8 @@ bool MtpDrafter::prefill(const float* R_rows, const int32_t* next_tokens, int64_
         ms_prefill += ms_since(t0);
         return true;
     }
-    for (int64_t c = 0; c < n; c += max_t_) {
+    for (int64_t c = first; c < n;) {
         const int T = (int) std::min<int64_t>(max_t_, n - c);
-        if (cell0 + c + T <= first_needed) continue;
         if (!capture_prefill(T, err)) return false;
         for (int t = 0; t < T; ++t) {
             h_tok_[t] = next_tokens[c + t];
@@ -351,6 +354,7 @@ bool MtpDrafter::prefill(const float* R_rows, const int32_t* next_tokens, int64_
             err = std::string("mtp prefill: ") + cudaGetErrorString(cudaGetLastError());
             return false;
         }
+        c += T;
     }
     ms_prefill += ms_since(t0);
     return true;
@@ -537,7 +541,8 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
         h_step_[0] = (int32_t) p;
     } else {
         for (int t = 0; t < T; ++t) stage_step_pos(h_step_, h_pos_, NH, t, p + t);
-        stage_step_pos(h_step_, h_pos_, NH, 2 * max_t_ - 1, coupled_draft_cell(p, a, 0));   // p + a: draft 0's cell
+        if (MtpRowFlow{direct_rows_ && !cp, T}.needs_tail_record())
+            stage_step_pos(h_step_, h_pos_, NH, 2 * max_t_ - 1, coupled_draft_cell(p, a, 0));
         for (int j = 1; j < max_steps; ++j)
             stage_step_pos(h_step_, h_pos_, NH, max_t_ + j - 1, coupled_draft_cell(p, a, j));
     }
@@ -900,7 +905,8 @@ bool MtpDrafter::chain_launch(int T, const int32_t* tokens, int64_t p, int a, co
         h_tok_[t] = tokens[t];
         stage_step_pos(h_step_, h_pos_, NH, t, p + t);
     }
-    stage_step_pos(h_step_, h_pos_, NH, 2 * max_t_ - 1, p + a);   // output 0's cell
+    if (MtpRowFlow{direct_rows_, T}.needs_tail_record())
+        stage_step_pos(h_step_, h_pos_, NH, 2 * max_t_ - 1, p + a);
     for (int j = 1; j < max_t_ - 1; ++j) stage_step_pos(h_step_, h_pos_, NH, max_t_ + j - 1, p + a + j);
     for (int j = 0; j < 16; ++j) h_force_[j] = j < n_force ? force[j] : -1;
     h_row_[0] = a;

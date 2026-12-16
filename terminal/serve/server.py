@@ -6930,7 +6930,11 @@ class Service:
                     print(f"[strata] thinking capped at {max_new - reserve} of max_tokens {max_new} to leave room for "
                           f"the answer (budget {budget})", flush=True)
                 budget = max(1, max_new - reserve)
-        parser = self.parser_cls(thinking=thinking, tools=with_history_tools(tools, sampling), stream_tools=True,
+        # This request's transcript and declared tool schemas do not change
+        # across generation passes; take a single snapshot for classification
+        # and for a parser rebuilt after a markup retry.
+        effective_tools = with_history_tools(tools, sampling)
+        parser = self.parser_cls(thinking=thinking, tools=effective_tools, stream_tools=True,
                                  recover=self.tool_call_recovery, declared_only=declared_only,
                                  deferred=deferred or self.undeclared_tool_calls == "call")   # #4622: opt-in, as for a deferred tool
         inkling_special_ids = None
@@ -6949,7 +6953,7 @@ class Service:
         stops = StopMatcher(stop_list) if stop_list else None
 
         # the names the parser takes as declared: the request's tools and those its history called (#4663)
-        declared = [t.get("name") for t in with_history_tools(tools, sampling) or []
+        declared = [t.get("name") for t in effective_tools or []
                     if isinstance(t, dict) and isinstance(t.get("name"), str)]
         # (a): armed for a request with tools, across OutputParser, JsonOutputParser, Hy4OutputParser and InklingOutputParser
         hold = ToolMarkupHold(bool(self.tool_markup_retry and declared and self.family is None
@@ -7411,7 +7415,7 @@ class Service:
                                     max_new -= len(extra)       # the note is prompt: the reply keeps inside the context
                                     seg.extend(extra)
                                     prompt = prompt + seg
-                                    parser = self.parser_cls(thinking=False, tools=with_history_tools(tools, sampling),
+                                    parser = self.parser_cls(thinking=False, tools=effective_tools,
                                                              stream_tools=True, recover=self.tool_call_recovery,
                                                              declared_only=declared_only,
                                                              deferred=deferred or self.undeclared_tool_calls == "call")

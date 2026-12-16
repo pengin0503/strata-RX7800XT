@@ -10,6 +10,7 @@
 #include <array>
 #include <cmath>
 #include <cstdio>
+#include <limits>
 #include <cstring>
 #include <cstdlib>
 #include <vector>
@@ -108,6 +109,63 @@ void check_prefill_decay() {
         }
     }
     CHECK(changed_tail > 0);
+}
+
+// Each 8-lane cluster solves eight rows. Its DPP8 broadcasts must
+// preserve the even/odd accumulator ownership and the original ordered
+// eight-wave sum, including partial tiles with padded rows.
+void check_prefill_rms() {
+    using namespace strata::prefill;
+    for (int seed = 0; seed < 64; ++seed) {
+        float sn[16][8], tiled[128], scale[32];
+        for (int w = 0; w < 8; ++w) for (int t = 0; t < 16; ++t) {
+            sn[t][w] = seed == 0 ? 0.0f : seed == 1 ? (w == 0 ? 16777216.f : 1.f)
+                         : float((seed * 107 + w * 155 + t * 47) % 585) / float(71 + t);
+            tiled[gdn_rms_offset(w, t)] = sn[t][w];
+        }
+        auto rs = [](float s) { return 1.f / std::sqrt(std::fma(s, 1.f / 128, 1e-6f)); };
+        for (int lane = 0; lane < 32; ++lane) {
+            const int t = gdn_rms_owner(lane);
+            CHECK(0 <= t && t < 16);
+            float s = tiled[t];
+            for (int w = 1; w < 8; ++w) s += tiled[gdn_rms_offset(w, t)];
+            scale[lane] = rs(s);
+        }
+        for (int lane = 0; lane < 32; ++lane) for (int v = 0; v < 8; ++v) {
+            const auto& q = sn[2 * v + (lane >> 4)];
+            const float ref = rs(q[0] + q[1] + q[2] + q[3] + q[4] + q[5] + q[6] + q[7]);
+            const unsigned peer = (gdn_rms_broadcast(v) >> (3 * (lane & 7))) & 7u;
+            const float got = scale[(lane & ~7) | peer];
+            CHECK(!std::memcmp(&ref, &got, sizeof(float)));
+        }
+    }
+}
+
+// The H16 convolution uses one ordered four-wave sum per row.
+void check_prefill_conv_norm() {
+    using namespace strata::prefill;
+    int reassociation_changes = 0;
+    for (int tail = 1; tail <= 16; ++tail) for (int seed = 0; seed < 64; ++seed) {
+        std::array<std::array<float, 4>, 16> part{};
+        for (int r = 0; r < tail; ++r) for (int w = 0; w < 4; ++w)
+            part[r][w] = seed == 0 ? (w == 0 ? 16777216.f : 1.f) :
+                         seed == 1 ? std::numeric_limits<float>::denorm_min() * (r + w) :
+                         seed == 2 ? -0.0f : float((seed * 107 + r * 41 + w * 509) % 85477) / float(821 + r);
+        float inv[16];
+        int rsq_count = 0;
+        auto rsq = [](float q) { return 1.f / std::sqrt(q); };
+        for (int lane = 0; lane < 16; ++lane)
+            inv[lane] = gdn_conv_norm_factor(part[lane].data(), 1e-6f, [&](float q) { ++rsq_count; return rsq(q); });
+        CHECK(rsq_count == 16);
+        for (int r = 0; r < 16; ++r) {
+            const auto& p = part[r];
+            const float expected = rsq(p[0] + p[1] + p[2] + p[3] + 1e-6f);
+            const float wrong = rsq((p[0] + p[1]) + (p[2] + p[3]) + 1e-6f);
+            CHECK(!std::memcmp(&expected, &inv[r], sizeof(float)));
+            reassociation_changes += std::memcmp(&expected, &wrong, sizeof(float)) != 0;
+        }
+    }
+    CHECK(reassociation_changes > 0);
 }
 
 void check_guard() {
@@ -341,6 +399,8 @@ int check(int hk, int hv) {
 int main() {
     check_prefill_gram();
     check_prefill_decay();
+    check_prefill_rms();
+    check_prefill_conv_norm();
     check_guard();
     std::printf("%d split-window replay column steps OK\n", check_verifier_replay());
     const int logged_cases = check_recorded_factors();

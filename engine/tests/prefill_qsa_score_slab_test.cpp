@@ -176,6 +176,22 @@ int main() {
     score_stripe();
     query_suffix();
     terminal_state();
+    // This slice is indexed by absolute position, even when the
+    // indexer skips a dense query prefix within the current chunk.
+    QsaRopePair pairs[65 * 32]{};
+    const QsaRopeChunk cached{pairs, 1048576 - 65, 65};
+    CHECK(cached.at(1048576 - 65, 65) == pairs);
+    CHECK(cached.at(1048576 - 1, 1) == pairs + 64 * 32);
+    CHECK(!cached.at(1048576 - 66, 1));
+    CHECK(!cached.at(1048576 - 1, 2));
+    CHECK(!cached.at(1048576, 1));
+    CHECK(!cached.at(1048576 - 1, 0));
+    CHECK(!cached.at(INT64_MIN, INT64_MAX));
+    CHECK(!cached.at(INT64_MAX, INT64_MAX));
+    CHECK(!QsaRopeChunk{}.at(0, 1));
+    CHECK(qsa_rope_chunk_fits(0, 8191) && qsa_rope_chunk_fits(1048576 - 65, 65));
+    CHECK(!qsa_rope_chunk_fits(INT32_MAX, 2) && !qsa_rope_chunk_fits(-1, 128));
+    CHECK(!qsa_rope_chunk_fits(0, 65537));
     CHECK(qsa_pair_reload_layout(0x10000, 0x10000, 4, 2, 512, 256, 512, 256));
     CHECK(qsa_pair_reload_layout(0x10000, 0x40000, 4, 16, 8192, 512, 4096, 256));
     CHECK(!qsa_pair_reload_layout(0x10000, 0x10004, 1, 1, 256, 256, 256, 256));

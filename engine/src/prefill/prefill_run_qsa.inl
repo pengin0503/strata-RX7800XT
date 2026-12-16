@@ -54,8 +54,15 @@
                                                      v.name("indexer.q_proj.weight"), err, 0, m.mixed_bf_lo)) return false;
                     }
                     pt.mark(kPfQsaPrep, cs);
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+                    if (qsa_index == 0 && rope_observe && rope_pairs && T <= rope_rows_cap &&
+                        enqueue_qsa_rope_chunk(rope_pairs.get(), p0, T, strata::kernels::rope_scaling(), m.cs))
+                        rope_chunk = {rope_pairs.get(), p0, T};
+#endif
                     if (run_qsa_fuse_nr) {
-                        rms_rope_rows(m.Kc, kKvW, kHeadDim, m.Kc, kKvW, (const float*) wkn->data, T, kNKv, kHeadDim, EPS, p0, strata::kernels::rope_scaling(), m.cs);
+                        const auto path = rms_rope_rows(m.Kc, kKvW, kHeadDim, m.Kc, kKvW, (const float*) wkn->data,
+                            T, kNKv, kHeadDim, EPS, p0, strata::kernels::rope_scaling(), m.cs, rope_chunk);
+                        if (rope_observe) rope_use.note(path, T * kNKv);
                     } else {
                         rms_rows(m.Kc, (const float*) wkn->data, T * kNKv, kHeadDim, kHeadDim, EPS, m.cs);
                         rope(m.Kc, T, kNKv, kHeadDim, kKvW, p0, strata::kernels::rope_scaling(), m.cs);
@@ -86,8 +93,9 @@
                     run_qsa_kv_append(m, st, s, T, p0, staged, cs);
                     if (staged) pf_step("reading the prompt (batched, step sync): the K/V append at layer", l);
                     if (l == terminal.layer) terminal_kv = T;
-                    if (!state_only) run_qsa_query_prep(m, st, wqn, wiqn, T, p0, cs, query);
-                    if (!run_qsa_indexer_append(m, st, s, wikn, T, p0, cs, pt, err, {m.steps_host.data(), m.steps_dev})) return false;
+                    if (!state_only) run_qsa_query_prep(m, st, wqn, wiqn, T, p0, cs, query,
+                                                         rope_chunk, rope_observe ? &rope_use : nullptr);
+                    if (!run_qsa_indexer_append(m, st, s, wikn, T, p0, cs, pt, err, {m.steps_host.data(), m.steps_dev}, l)) return false;
                     if (l == terminal.layer) terminal_idx = T;
                     // Both state-only paths end here. Unlike KVA, the terminal
                     // path always uses the exact preceding block's residual.

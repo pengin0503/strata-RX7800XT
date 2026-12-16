@@ -1,0 +1,104 @@
+// Matched full bytes, including poisoned guard words, on real gfx1101.
+#include "strata/prefill/kernels.hpp"
+#include "strata/kernels/gfx_arch.hpp"
+#include <hip/hip_runtime.h>
+#include <bit>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <limits>
+#include <random>
+#include <vector>
+
+namespace {
+void ck(hipError_t e) {
+    if (e != hipSuccess) { std::fprintf(stderr, "%s\n", hipGetErrorString(e)); std::exit(2); }
+}
+template<class T> struct Device {
+    T* p = nullptr;
+    explicit Device(size_t n) { ck(hipMalloc(&p, n * sizeof(T))); }
+    ~Device() { if (p) ck(hipFree(p)); }
+    void up(const std::vector<T>& v) { ck(hipMemcpy(p, v.data(), v.size() * sizeof(T), hipMemcpyHostToDevice)); }
+    std::vector<T> down(size_t n) const {
+        std::vector<T> v(n); ck(hipMemcpy(v.data(), p, n * sizeof(T), hipMemcpyDeviceToHost)); return v;
+    }
+};
+template<class T> bool exact(const std::vector<T>& a, const std::vector<T>& b) {
+    return a.size() == b.size() && !std::memcmp(a.data(), b.data(), a.size() * sizeof(T));
+}
+}
+
+int main() {
+    using namespace strata::prefill;
+    int n = 0, dev = 0;
+    const auto st = hipGetDeviceCount(&n);
+    if (st == hipErrorNoDevice || (st == hipSuccess && !n)) return 77;
+    ck(st);
+    hipDeviceProp_t props{};
+    ck(hipGetDevice(&dev)); ck(hipGetDeviceProperties(&props, dev));
+    if (props.warpSize != 32 || !strata::kernels::gfx_arch_is(props.gcnArchName, "gfx1101")) return 77;
+    hipStream_t stream{};
+    ck(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking));
+    std::mt19937 rng(10998271);
+    std::uniform_real_distribution<float> u(-4.0f, 4.0f);
+    constexpr int N = 2048, K = 8;
+    for (int T : {1, 7, 9, 33, 129}) {
+        std::vector<float> d(T * K * N), s(T * N), gate(T), weights(T * K), logits(T * 256);
+        std::vector<uint16_t> h(d.size());
+        std::vector<int32_t> slots(T * K);
+        constexpr size_t guard = 16;
+        const auto nan = std::numeric_limits<float>::quiet_NaN();
+        const auto inf = std::numeric_limits<float>::infinity();
+        for (auto& x : d) x = u(rng);
+        for (auto& x : h) x = uint16_t(rng() % 0x7400) | ((rng() & 1u) << 15);
+        for (auto& x : s) x = u(rng);
+        for (auto& x : weights) x = u(rng);
+        for (int t = 0; t < T; ++t) {
+            static constexpr float g[] = {-0.f, +0.f, 100.f, -100.f, 4.f};
+            gate[t] = t % 16 == 15 ? nan : t % 16 == 14 ? inf : t % 16 == 13 ? -inf : g[t % 5];
+            for (int i = 0; i < K; ++i) slots[t * K + i] = t * K + (i + t) % K;
+            for (int i = 0; i < 256; ++i) logits[t * 256 + i] = t % 3 ? u(rng) : -2.f;
+            if (t % 7 == 0) logits[t * 256 + 194] = nan;
+            if (t % 11 == 0) logits[t * 256 + 22] = inf;
+        }
+        Device<float> dd(d.size()), ds(s.size()), dg(gate.size()), dw(weights.size()+guard), dl(logits.size());
+        Device<uint16_t> dh(h.size());
+        Device<int32_t> di(slots.size()+guard);
+        Device<float> rb(s.size() + guard), ob(s.size() + guard);
+        dd.up(d); ds.up(s); dg.up(gate); dw.up(weights); dh.up(h); di.up(slots); dl.up(logits);
+        for (bool fp16 : {false, true}) {
+            // Distinct payloads before each output catch unwritten cells.
+            const std::vector<float> control(s.size() + guard, 17.0f);
+            std::vector<float> candidate = control;
+            for (size_t j = 0; j < s.size(); ++j) candidate[j] = 29.0f;
+            rb.up(control); ob.up(candidate);
+            if (fp16) moe_combine16(dh.p, di.p, dw.p, ds.p, dg.p, rb.p, T, stream);
+            else moe_combine(dd.p, di.p, dw.p, ds.p, dg.p, rb.p, T, stream, nullptr);
+            const void* input = fp16 ? static_cast<const void*>(dh.p) : dd.p;
+            if (moe_combine_reuse("0", input, di.p, dw.p, ds.p, dg.p, ob.p, T, stream, fp16) != 0 ||
+                moe_combine_reuse("1", input, di.p, dw.p, ds.p, dg.p, ob.p, T, stream, fp16) != 1) return 2;
+            ck(hipStreamSynchronize(stream));
+            const auto actual = ob.down(candidate.size());
+            if (!exact(rb.down(control.size()), actual)) { std::fprintf(stderr, "combine T=%d fp16=%d differs\n", T, int(fp16)); return 1; }
+            for (size_t i = s.size(); i < actual.size(); ++i) if (actual[i] != 17.0f) return 1;
+        }
+        int32_t *host = nullptr, *mapped = nullptr;
+        ck(hipHostMalloc(&host, (slots.size()+guard)*sizeof(int32_t), hipHostMallocMapped));
+        ck(hipHostGetDevicePointer(reinterpret_cast<void**>(&mapped), host, 0));
+        ck(hipMemsetAsync(di.p, 0x88, (slots.size()+guard)*4, stream));
+        route(dl.p, di.p, dw.p, T, 256, stream);
+        ck(hipStreamSynchronize(stream));
+        const auto ids = di.down(slots.size() + guard);
+        const auto w = dw.down(weights.size());
+        for (size_t j = 0; j < slots.size() + guard; ++j) host[j] = -77;
+        ck(hipMemsetAsync(dw.p, 0x39, (weights.size()+guard)*4, stream));
+        route(dl.p, mapped, dw.p, T, 256, stream);  // same dispatch + fence as prefill host grouping
+        ck(hipStreamSynchronize(stream));
+        if (std::memcmp(host, ids.data(), slots.size()*4) || !exact(w, dw.down(weights.size()))) return 1;
+        for (size_t i = slots.size(); i < slots.size()+guard; ++i) if (host[i] != -77) return 1;
+        ck(hipHostFree(host));
+    }
+    ck(hipStreamDestroy(stream));
+    std::puts("PASS MoE combine FP16/FP32 and mapped router IDs: 5 chunk shapes");
+}

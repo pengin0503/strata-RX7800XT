@@ -27,6 +27,15 @@ inline bool input_requested(const char* value, bool fold, int64_t words_per_row)
     return fold && value && value[0] == '1' && !value[1] && words_per_row == 8192;
 }
 
+// Select by full window so a one-row subgroup in T2/T3 cannot
+// accidentally join the T1 experiment.
+inline uint8_t input_mods(const char* down, const char* up, int width) {
+    uint8_t mods = 0;
+    if (width == 1 && down && down[0] == '1' && !down[1]) mods |= HcInputStage::kDownPair;
+    if (width >= 1 && width <= 3 && up && up[0] == '1' && !up[1]) mods |= HcInputStage::kLocalQ8;
+    return mods;
+}
+
 // Only borrow an entire row-aligned plane. The verifier owns the lifetime
 // of the Q|gate tile; also reject overlaps before any in-place residual write.
 inline bool input_valid(const HcInputStage& stage, int rows, int rw, const FusedGrArgs* a, const float* scratch) {

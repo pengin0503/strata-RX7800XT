@@ -30,6 +30,7 @@
 #include <algorithm>
 #include <atomic>
 #include <condition_variable>
+#include <memory>
 #include <mutex>
 #include <new>
 #include <thread>
@@ -467,7 +468,10 @@ bool PleTable::open(const std::string& gguf_path, std::string& err) {
 bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoOptions& io) {
     close();
     try {
-        impl_->file = new GgufFile(gguf_path);
+        // Direct reads need only the checked GGUF directory, never its payload
+        // pointer. A cold header still maps to parse; Mmap stays eager here.
+        impl_->file = new GgufFile(gguf_path, io.mode == PleIo::Direct
+            ? GgufFile::Mapping::OnPayload : GgufFile::Mapping::Eager);
     } catch (const std::exception& e) {
         err = e.what();
         return false;
@@ -575,7 +579,6 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
 #endif
         if (!err.empty()) { close(); return false; }
     }
-    impl_->data = impl_->file->tensor_data(*t);        // only a table that fits the file is mapped
     if (io.mode == PleIo::Direct) {
         // The parse above is the validated source of the offset; the mapping itself is not kept, so no page of
         // the table can enter this process's working set or the file cache through it.
@@ -585,7 +588,6 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
         impl_->table_offset = table_offset;
         delete impl_->file;
         impl_->file = nullptr;
-        impl_->data = nullptr;
         if (!impl_->reader.open(gguf_path, table_offset, n_rows, io.max_inflight, io.cache_rows, err, io.io_thread,
                                 impl_->rb, use_cp2 ? PLE_HEAD_DIM : 0)) {
             close();
@@ -599,6 +601,8 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
         }
         impl_->reader.set_keepalive(io.keepalive_ms, io.keepalive_window_s);
         impl_->n_rows = n_rows;
+    } else {
+        impl_->data = impl_->file->tensor_data(*t);
     }
     if (io.mode == PleIo::Mmap && io.lock && impl_->data != nullptr) {
 #if defined(_WIN32)
@@ -1018,15 +1022,17 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
         // CP2 may identify its source as Q8_0 but replaces the decoder and physical rows.
         const bool direct_q8 = packed_q8 && n_tokens > Impl::kMaxPrefetch && impl_->fmt->id == PleFormat::Q8_0 &&
                                impl_->rb == PLE_ROW_BYTES_Q8_0 && impl_->dequant == impl_->fmt->dequant && !Impl::check_on();
-        std::vector<uint8_t> prompt_raw;
+        std::unique_ptr<uint8_t[]> prompt_raw;
         uint8_t* raw;
         if (direct_q8) {
             raw = reinterpret_cast<uint8_t*>(out);
         } else if (n_tokens <= Impl::kMaxPrefetch) {
             raw = impl_->decode_buffer(n);
         } else {
-            prompt_raw.resize(n * impl_->rb);
-            raw = prompt_raw.data();
+            // A successful collect overwrites every byte, including zero
+            // rows for absent IDs. Never decode this scratch on failure.
+            prompt_raw.reset(new uint8_t[n * impl_->rb]);
+            raw = prompt_raw.get();
         }
         const bool with_hint = direct_q8 && next_rows && next_tokens <= ((1u << 20) / PLE_N_HEADS);
         std::vector<uint32_t> ids;

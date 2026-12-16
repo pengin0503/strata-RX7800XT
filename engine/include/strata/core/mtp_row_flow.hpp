@@ -6,6 +6,16 @@
 
 namespace strata::core {
 
+// The old prefill loop skipped only whole groups whose end was <= floor.
+// Keep that partition (including a partial group crossing the floor) so
+// the projection shapes and all K/V bytes actually consumed stay the same.
+// Callers validate cell0 >= 0 and n > 0 before forming any cell positions.
+inline constexpr int64_t mtp_first_live_chunk(int64_t n, int64_t cell0, int64_t floor, int chunk) {
+    if (floor <= cell0) return 0;
+    const int64_t dead = floor - cell0;
+    return dead >= n ? n : dead / chunk * chunk;
+}
+
 // A serial draft catches up exactly [0, a]. Its graph is keyed by that
 // width, so the input to the one-row attention/MLP tail is known at capture.
 // Forced chains and full-window catch-up can select an interior row instead.
@@ -33,13 +43,17 @@ struct MtpRowFlow {
     }
 
     int front_row() const { return direct ? rows - 1 : 0; }
-    int step_row(int max_t) const { return direct ? rows - 1 : 2 * max_t - 1; }
+    // A one-row round (even coupled or forced) can only accept row zero.
+    // Its front has already consumed the staged record before the tail
+    // reads it. The tail's optional width rewrite cannot affect the front.
+    bool needs_tail_record() const { return !direct && rows > 1; }
+    int step_row(int max_t) const { return needs_tail_record() ? 2 * max_t - 1 : rows - 1; }
 
     // The first three entries are always token/step/position. Entry four
     // selects a dynamic row, five stages the device residual, six and seven
-    // hold a second copy of the selected step and position for the old path.
+    // are only needed when a legacy round can select an interior row.
     const float* stage(const strata::kernels::MappedCopy (&inputs)[7], void* stream) const {
-        strata::kernels::copy_from_mapped_multi(inputs, direct ? 3 : 7, stream);
+        strata::kernels::copy_from_mapped_multi(inputs, direct ? 3 : needs_tail_record() ? 7 : 5, stream);
         return static_cast<const float*>(direct ? inputs[4].src : inputs[4].dst);
     }
 

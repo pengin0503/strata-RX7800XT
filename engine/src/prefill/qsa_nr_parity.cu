@@ -136,6 +136,67 @@ int query_suffix_parity() {
 // (not per-stream) residual. Use an offset prefix and a final partial batch:
 // a relative vs absolute cell mixup or an overrun must not pass as parity.
 #if defined(STRATA_USE_HIP) && defined(__linux__)
+int shared_angles_parity() {
+    using namespace strata::prefill;
+    using namespace strata::kernels;
+    cudaDeviceProp props{};
+    if (!ck(cudaGetDeviceProperties(&props, 0), "device properties")) return 2;
+    if (!gfx_arch_is(props.gcnArchName, "gfx1101")) return 77;
+    if (setenv("STRATA_ROPE_TABLE", "0", 1) || setenv("STRATA_PF_QSA_PAIR_RELOAD", "0", 1)) return 2;
+    constexpr int rows = 259, max_in = 16 * 2 * 256, max_out = 16 * 256;
+    auto* pairs = dalloc<QsaRopePair>(rows * kQsaRopePairs);
+    auto* input = dalloc<float>(rows * max_in);
+    auto* ref = dalloc<float>(rows * max_out);
+    auto* got = dalloc<float>(rows * max_out);
+    auto* gamma = dalloc<float>(256);
+    std::mt19937 rng(54);
+    std::vector<float> x(rows * max_in), w(256);
+    fill(x, rng, 0.75f); fill(w, rng, 0.75f);
+    x[0] = -0.0f; x[32] = 0.0f;
+    if (!ck(cudaMemcpy(input, x.data(), x.size() * 4, cudaMemcpyHostToDevice), "angles input") ||
+        !ck(cudaMemcpy(gamma, w.data(), w.size() * 4, cudaMemcpyHostToDevice), "angles gamma")) return 2;
+
+    for (auto type : {RopeScalingType::None, RopeScalingType::Linear, RopeScalingType::YaRN}) {
+        RopeScaling rs; rs.type = type;
+        if (type != RopeScalingType::None) rs.factor = 4.0f;
+        if (type == RopeScalingType::YaRN) rs.ext_factor = 1.0f;
+        for (int p0 : {0, 16383, 1048576 - rows}) {
+            if (!enqueue_qsa_rope_chunk(pairs, p0, rows, rs, nullptr)) return 1;
+            const QsaRopeChunk chunk{pairs, p0, rows};
+            struct Layout { int heads, dim, stride, skip; bool in_place; };
+            for (const auto f : {Layout{16, 256, 512, 0, false}, Layout{2, 256, 256, 0, true},
+                                 Layout{4, 128, 128, 67, true}}) {
+                const int i_ts = f.heads * f.stride, o_ts = f.heads * f.dim;
+                const auto run = [&](float* output, QsaRopeChunk c) {
+                    if (f.in_place && !ck(cudaMemcpy(output, input, size_t(rows) * i_ts * 4, cudaMemcpyDeviceToDevice), "angles copy"))
+                        return QsaRopeRowsPath::None;
+                    const float* in = f.in_place ? output : input;
+                    return rms_rope_rows(in + f.skip * i_ts, i_ts, f.stride, output + f.skip * o_ts, o_ts,
+                        gamma, rows - f.skip, f.heads, f.dim, 1.0e-6f, p0 + f.skip, rs, nullptr, c);
+                };
+                if (run(ref, {}) != QsaRopeRowsPath::Staged || run(got, chunk) != QsaRopeRowsPath::SharedAngles ||
+                    !ck(cudaDeviceSynchronize(), "angles sync")) return 1;
+                const auto a = download(ref, size_t(rows) * o_ts), b = download(got, size_t(rows) * o_ts);
+                if (std::memcmp(a.data(), b.data(), a.size() * 4) != 0) {
+                    size_t first;
+                    std::fprintf(stderr, "shared RoPE diff: p0=%d skip=%d heads=%d differing=%zu\n", p0, f.skip, f.heads, diffs(a, b, first));
+                    return 1;
+                }
+            }
+        }
+    }
+    // A non-covering image is never indexed.
+    const RopeScaling rs;
+    if (rms_rope_rows(input, 128, 128, got, 128, gamma, 1, 1, 128, 1e-6f, 259,
+                      rs, nullptr, {pairs, 0, rows}) != QsaRopeRowsPath::Staged) return 1;
+    if (enqueue_qsa_rope_chunk(pairs, -1, rows, rs, nullptr) ||
+        enqueue_qsa_rope_chunk(pairs, 0, 65537, rs, nullptr)) return 1;
+    for (auto* p : {input, ref, got, gamma}) (void) cudaFree(p);
+    (void) cudaFree(pairs);
+    std::puts("PASS: gfx1101 shared dynamic RoPE angles, 27 exact query/key/indexer layouts");
+    return 0;
+}
+
 int draft_rows_parity() {
     using namespace strata::prefill;
     cudaDeviceProp prop{};
@@ -255,6 +316,7 @@ int main(int argc, char** argv) {
 #if defined(STRATA_WMMA_GFX11)
     if (argc > 1 && std::string(argv[1]) == "--query-suffix") return query_suffix_parity();
 #endif
+    if (argc > 1 && std::string(argv[1]) == "--shared-angles") return shared_angles_parity();
     if (argc > 1 && std::string(argv[1]) == "--draft-rows") return draft_rows_parity();
 #endif
     const bool bench = argc > 1 && std::string(argv[1]) == "--bench";

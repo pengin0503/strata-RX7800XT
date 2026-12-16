@@ -155,7 +155,40 @@ static void test_mtp_pair() {
     }
 }
 
+// Compare the real plan against the prior end-of-chunk skip predicate.
+static void test_mtp_prefill_slice() {
+    using namespace strata::core;
+    unsigned checked = 0;
+    for (int chunk = 1; chunk <= 8; ++chunk) {
+        for (int64_t n : {1, 3, 7, 8, 9, 15, 16, 17, 31, 32, 33, 64, 65}) {
+            for (int64_t cell0 : {0, 16, 8191, 1048511}) {
+                for (int64_t floor = cell0 - 2; floor <= cell0 + n + 2; ++floor) {
+                    const int64_t first = mtp_first_live_chunk(n, cell0, floor, chunk);
+                    CHECK(first >= 0 && first <= n && (first == n || first % chunk == 0));
+                    std::vector<int64_t> ref, got;
+                    for (int64_t c = 0; c < n; c += chunk) {
+                        const int64_t width = std::min<int64_t>(chunk, n - c);
+                        if (cell0 + c + width > floor)
+                            for (int t = 0; t < width; ++t) ref.push_back(cell0 + c + t);
+                    }
+                    for (int64_t c = first; c < n; c += chunk) {
+                        const int64_t width = std::min<int64_t>(chunk, n - c);
+                        for (int t = 0; t < width; ++t) got.push_back(cell0 + c + t);
+                    }
+                    CHECK(ref == got);
+                    ++checked;
+                }
+            }
+        }
+    }
+    CHECK(mtp_first_live_chunk(17, INT64_MAX - 18, INT64_MAX, 4) == 17);
+    CHECK(mtp_first_live_chunk(INT64_MAX, 0, INT64_MAX - 1, 8) == INT64_MAX - 7);
+    CHECK(mtp_first_live_chunk(32768, 0, 28672, 4) == 28672); // Swift: 2,408,448 input bytes skipped.
+    std::cout << "MTP prefill partition: " << checked << " live/dead ranges matched\n";
+}
+
 int main() {
+    test_mtp_prefill_slice();
     test_mtp_pair();
     test_fetch_rebase();
     using namespace strata::core;
@@ -173,34 +206,46 @@ int main() {
                   == (flags == 1));
         for (int mt = 2; mt <= 8; ++mt)
         for (int T = 1; T <= mt; ++T)
-        for (bool direct : {false, true}) {
+        for (bool direct : {false, true})
+        for (int a = direct ? T - 1 : 0; a < T; ++a) {
             constexpr int heads = 16, stride = 4 * 2048;
             const Flow route{direct, T};
             const int ra = 2 * mt - 1;
             std::vector<int32_t> host(2 * mt * heads), dst(host.size(), -1), steps(8 * mt, -1), tokens(mt, -1);
             std::iota(host.begin(), host.end(), 19);
-            std::copy_n(host.begin() + (T - 1) * heads, heads, host.begin() + ra * heads);
+            std::copy_n(host.begin() + a * heads, heads, host.begin() + ra * heads);
+            const int expected_step[4] = {201+a, 202+a, (202+a)/4, 202+a};
+            std::vector<int32_t> records(8 * mt, -99);
+            for (int t = 0; t < T; ++t) {
+                const int rec[4] = {201+t, 202+t, (202+t)/4, 202+t};
+                std::copy_n(rec, 4, records.data() + 4*t);
+            }
+            std::copy_n(expected_step, 4, records.data() + 4*ra);
             std::vector<float> win(mt * stride, -1), rin(mt * stride, -2), r(stride, -3);
             std::iota(win.begin(), win.begin() + T * stride, 1.f);
-            int32_t row[2] = {-1, -1}, from[2] = {T - 1, 0};
+            int32_t row[2] = {-1, -1}, from[2] = {a, 0};
             const strata::kernels::MappedCopy in[7] = {
-                {tokens.data(), host.data(), T}, {steps.data(), host.data(), T * 4}, {dst.data(), host.data(), T * heads},
+                {tokens.data(), host.data(), T}, {steps.data(), records.data(), T * 4}, {dst.data(), host.data(), T * heads},
                 {row, from, 2}, {rin.data(), win.data(), T * stride},
-                {steps.data() + ra * 4, host.data() + (T - 1) * 4, 4},
+                {steps.data() + ra * 4, records.data() + ra * 4, 4},
                 {dst.data() + ra * heads, host.data() + ra * heads, heads}};
             launches = words = descriptors = 0;
             const float* input = route.stage(in, &stream_id);
-            CHECK(launches == 1 && descriptors == (direct ? 3 : 7));
-            CHECK(words == T * (heads + 5) + (direct ? 0 : T * stride + heads + 6));
+            const bool duplicate = !direct && T > 1;
+            CHECK(route.needs_tail_record() == duplicate);
+            CHECK(launches == 1 && descriptors == (direct ? 3 : duplicate ? 7 : 5));
+            CHECK(words == T * (heads + 5) + (direct ? 0 : T * stride + 2) + (duplicate ? heads + 4 : 0));
+            if (!duplicate) CHECK(steps[4*ra] == -1 && dst[ra*heads] == -1);
             CHECK(input == (direct ? win.data() : rin.data()) && std::equal(win.begin(), win.begin() + T * stride, input));
             CHECK(rin.back() == (direct || T < mt ? -2 : win.back()));
-            CHECK(row[0] == (direct ? -1 : T - 1) && row[1] == (direct ? -1 : 0));
+            CHECK(row[0] == (direct ? -1 : a) && row[1] == (direct ? -1 : 0));
             CHECK(route.front_row() == (direct ? T - 1 : 0));
             CHECK(std::equal(host.begin(), host.begin() + T, tokens.begin()));
-            CHECK(std::equal(host.begin(), host.begin() + T * 4, steps.begin()));
+            CHECK(std::equal(records.begin(), records.begin() + T * 4, steps.begin()));
             CHECK(std::equal(host.begin(), host.begin() + T * heads, dst.begin()));
-            CHECK(steps[route.step_row(mt) * 4] == host[(T - 1) * 4]);
-            CHECK(dst[route.step_row(mt) * heads] == host[(T - 1) * heads]);
+            CHECK(std::equal(expected_step, expected_step+4, steps.begin() + route.step_row(mt) * 4));
+            CHECK(std::equal(host.begin() + a * heads, host.begin() + (a + 1) * heads,
+                             dst.begin() + route.step_row(mt) * heads));
             std::copy_n(input + (T - 1) * stride, stride, r.data());
             for (int j = 1; j < mt - 1; ++j) {
                 if (!direct) std::copy(r.begin(), r.end(), rin.begin());

@@ -237,6 +237,13 @@ static void check_input_once() {
     check(!fold::input_requested(nullptr, true, 8192) && !fold::input_requested("1", false, 8192) &&
           !fold::input_requested("1", true, 8191) && fold::input_requested("1", true, 8192),
           "only with a full-sized idle verifier plane and the matching fold");
+    using Stage = HcInputStage;
+    check(fold::input_mods(nullptr, nullptr, 1) == 0 &&
+          fold::input_mods("1", "1", 1) == (Stage::kDownPair | Stage::kLocalQ8) &&
+          fold::input_mods("1", "1", 2) == Stage::kLocalQ8 &&
+          fold::input_mods("1", "1", 3) == Stage::kLocalQ8 &&
+          fold::input_mods("1", "1", 4) == 0 &&
+          fold::input_mods("1 ", "01", 1) == 0, "candidate switches admit only exact full-window shapes");
     constexpr int D = 8192;
     alignas(16) static float plane[3*D], scratch[3*D], residual[3*D], norm[D];
     alignas(16) static uint16_t matrix[D*256];
@@ -285,6 +292,12 @@ static void check_input_once() {
         changed += (expected * gate) != ((residual_ref * gate) * w);
     }
     check(changed, "input arithmetic mutation control");
+    int baseline = 0, paired = 0;
+    for (int slice = 0; slice < 8; ++slice) {
+        baseline += h::group_count(260, 2, h::wave_count(false));
+        paired += h::group_count(260, 2, h::wave_count(true));
+    }
+    check((baseline-paired)*1024*4*80 == 20*1024*1024, "20MiB fewer logical input reads for 80 Swift halves");
     std::printf("HC input: 262144 exact residual and weighted pairs; %d reassociated differences\n", changed);
 }
 

@@ -2,6 +2,8 @@
 // selectively ported from q8atnight/Strata PR #108
 // (acd487233c0bbe2217a6881c5bb43f8a283b0de5).
 #include <cuda_runtime.h>
+#include "strata/core/geometry.hpp"
+#include "strata/kernels/gfx_arch.hpp"
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/native_qsa_indexer.hpp"
 #include "strata/kernels/rope_scaling.hpp"
@@ -11,6 +13,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <random>
 #include <vector>
@@ -125,7 +128,7 @@ bool qsa_case(cudaStream_t stream, int64_t max_cells, int64_t pos0, int64_t T, s
 }
 
 bool qsa_chunks_case(cudaStream_t stream, std::mt19937& rng, int64_t max_cells,
-                     int64_t first, int64_t second) {
+                     int64_t first, int64_t second, bool fuse = false) {
     const int64_t total = first + second;
     std::vector<float> raw((size_t) total * IDX), gamma(IDX);
     std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
@@ -151,10 +154,12 @@ bool qsa_chunks_case(cudaStream_t stream, std::mt19937& rng, int64_t max_cells,
         strata::kernels::native_qsa_indexer_append(raw_d + (size_t) p * IDX, pos_d, 0, gamma_d, EPS, sb,
                                                    shapes, max_cells, ROPE, stream);
     }
-    strata::kernels::native_qsa_indexer_append_batch(raw_d, first, 0, 0, gamma_d, EPS, cb, shapes,
-                                                      max_cells, ROPE, stream);
-    strata::kernels::native_qsa_indexer_append_batch(raw_d + (size_t) first * IDX, second, first, 0,
-                                                      gamma_d, EPS, cb, shapes, max_cells, ROPE, stream);
+    const int layer = fuse ? 39 : -1;
+    const bool fused_first = strata::kernels::native_qsa_indexer_append_batch(raw_d, first, 0, 0, gamma_d, EPS, cb, shapes,
+                                                      max_cells, ROPE, stream, layer);
+    const bool fused_second = strata::kernels::native_qsa_indexer_append_batch(raw_d + (size_t) first * IDX, second, first, 0,
+                                                      gamma_d, EPS, cb, shapes, max_cells, ROPE, stream, layer);
+    if (fused_first != (fuse && first >= BLOCK) || fused_second != (fuse && total / BLOCK > first / BLOCK)) return false;
     CHECK(cudaStreamSynchronize(stream));
     const size_t tail_n = (BLOCK - 1) * IDX, pooled_n = (size_t) (max_cells / BLOCK + 1) * IDX;
     std::vector<float> st(tail_n), ct(tail_n), sd(IDX), cd(IDX), sp(pooled_n), cp(pooled_n);
@@ -268,12 +273,35 @@ bool embed_case(cudaStream_t stream, int type, int64_t T) {
 
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    const bool fuse = argc > 1 && std::strcmp(argv[1], "--index-tail") == 0;
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+    if (fuse) {
+        int ndev = 0;
+        cudaDeviceProp props{};
+        if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev == 0 ||
+            cudaGetDeviceProperties(&props, 0) != cudaSuccess ||
+            !strata::kernels::gfx_arch_is(props.gcnArchName, "gfx1101") ||
+            strata::core::kCompiledGeometry.n_embd != 2048 || strata::core::kCompiledGeometry.n_layers != 40) return 77;
+        if (setenv("STRATA_PF_QSA_INDEX_TAIL", "1", 1) != 0) return 2;
+    }
+#else
+    if (fuse) return 77;
+#endif
     std::mt19937 rng(0x50524631u);
     cudaStream_t stream = nullptr;
     const cudaError_t create = cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking);
     if (create != cudaSuccess) { std::fprintf(stderr, "cudaStreamCreateWithFlags: %s\n", cudaGetErrorString(create)); return 2; }
     bool ok = true;
+    if (fuse) {
+        for (int first : {1, 2, 3, 4, 5, 6, 7, 8})
+            for (int second : {1, 2, 3, 4, 5, 9, 17}) ok = qsa_chunks_case(stream, rng, 33, first, second, true) && ok;
+        ok = qsa_chunks_case(stream, rng, 8196, 8192, 4, true) && ok;
+        ok = qsa_chunks_case(stream, rng, 8210, 8193, 17, true) && ok;
+        (void) cudaStreamDestroy(stream);
+        std::printf("Native indexer tail parity: %s\n", ok ? "PASS" : "FAIL");
+        return ok ? 0 : 1;
+    }
     // Covers every slot residue, partial and multiple block chunks, and the fixed-capacity tail.
     const std::array<int64_t, 14> starts = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13};
     const std::array<int64_t, 5> lengths = {1, 2, 3, 7, 17};

@@ -234,6 +234,22 @@ class StreamCost(unittest.TestCase):
         self.assertEqual("".join(ev.text for kind, ev in events if kind == "event" and ev.kind == "content"), text)
         self.assertEqual(events[-1][0], "done")
 
+    def test_tool_history_is_read_once_and_declares_previously_called_tool(self):
+        tok = ByteTokenizer()
+        text = '<tool_call>\n{"name":"historical","arguments":{}}\n</tool_call>'
+        svc = self.service(MockEngine(tok, text, max_context=4096), tok)
+        tools = [{"name": "current", "parameters": {"type": "object", "properties": {}}}]
+        sampling = {"messages": [
+            {"role": "assistant", "tool_calls": [{"id": str(i), "function": {"name": "historical"}}]}
+            for i in range(1024)
+        ]}
+        with mock.patch.object(server, "with_history_tools", wraps=server.with_history_tools) as scan:
+            events = list(svc.run([3], False, tools, 256, sampling, threading.Event(), declared_only=True))
+        self.assertEqual([ev.call.name for kind, ev in events if kind == "event" and ev.kind == "tool_call"],
+                         ["historical"])
+        self.assertEqual(events[-1][1]["finish"], "stop")
+        self.assertEqual(scan.call_count, 1)
+
     def test_stop_sequences_overlap_and_split_across_chunks(self):
         for split in range(9):
             matcher = StopMatcher(["abcx", "bc", "終", "bc"])
@@ -361,6 +377,40 @@ class LongStopList(unittest.TestCase):
             matcher = StopMatcher(stops)
             out = "".join(matcher.push(ch) for ch in text)
             self.assertEqual((out, matcher.held, matcher.hit), expected, "one character at a time")
+
+    def test_long_stop_does_not_slice_prefixes_at_impossible_starts(self):
+        class CountedString(str):
+            cuts = 0
+
+            def __getitem__(self, key):
+                if isinstance(key, slice):
+                    self.cuts += 1
+                return super().__getitem__(key)
+
+        delimiter = CountedString("止" + "あ" * 1023 + "END")
+        matcher = StopMatcher([delimiter])
+        plain = "い" * 2048
+        self.assertEqual(matcher.push(plain), plain)
+        self.assertEqual(matcher.held, "")
+        self.assertEqual(delimiter.cuts, 0)
+        prefix = str(delimiter)[:-3]
+        self.assertEqual(matcher.push("head:" + prefix[:123]), "head:")
+        self.assertEqual(matcher.push(prefix[123:]), "")
+        self.assertEqual(matcher.held, prefix)
+        self.assertEqual(matcher.push("END tail"), "")
+        self.assertEqual(matcher.hit, delimiter)
+        self.assertEqual(matcher.flush(), "")
+
+    def test_long_stop_keeps_longest_live_suffix_without_early_tie_change(self):
+        long = "ab" * 40
+        for stops in ([long + "x", long + "xy"], [long + "xy", long + "x"]):
+            for split in range(len(long) + 1):
+                matcher = StopMatcher(stops)
+                self.assertEqual(matcher.push("head:" + long[:split]), "head:")
+                self.assertEqual(matcher.push(long[split:]), "")
+                self.assertEqual(matcher.held, long)
+                self.assertEqual(matcher.push("xy tail"), "")
+                self.assertEqual(matcher.hit, stops[0])
 
     def test_oversized_stop_lists_skip_regex_without_changing_matches(self):
         shared = ["終了", "abc", "ab"]

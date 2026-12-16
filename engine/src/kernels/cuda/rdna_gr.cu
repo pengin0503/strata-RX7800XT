@@ -265,6 +265,13 @@ __global__ void STRATA_GR_LAUNCH_BOUNDS(TH, 2) rdna_gr_down_staged(RdnaGr m) {
 #include "rdna_gr_down_body.inl"
 }
 
+template<int T>
+__global__ void STRATA_GR_LAUNCH_BOUNDS(hc_down_pair::kPairThreads, 2) rdna_gr_down_staged_pair(RdnaGr m) {
+    constexpr int RW = 2;
+    constexpr bool Pair = true, Staged = true;
+#include "rdna_gr_down_body.inl"
+}
+
 template <int T>
 __device__ __forceinline__ void inject_slice(const RdnaGr& m, int slice) {
     const int t = threadIdx.x, lane = t & 31, wv = t >> 5, c = slice >> 1, h = slice & 1, e0 = c * N + h * H;
@@ -524,7 +531,7 @@ __device__ __forceinline__ void up_body(const RdnaGr& m, const int bx, const uin
         for (int u = 0; u < UP_K; ++u) w[u] = ntload(w4 + q + 4 * u);
     }
     if constexpr (Folded) {
-        static_assert(T <= 3 && !A8 && !F16 && Threads == LR);
+        static_assert(T <= 3 && !A8 && !F16 && (Threads == LR || (Staged && Cols == 32)));
         // The preceding dispatch on this stream is the publication
         // boundary. No grid spin, counters or cross-stream scratch.
         if (t < T * HC) {
@@ -532,9 +539,11 @@ __device__ __forceinline__ void up_body(const RdnaGr& m, const int bx, const uin
             rs[k][cs] = m.a[k].rs[cs];
             if constexpr (!Staged) gw[k][cs] = m.ss[hc_fold_once::gate_index(T, k, cs)];
         }
+        if (Threads == LR || t < LR) {
 #pragma unroll
-        for (int k = 0; k < T; ++k)
-            lo[k][t] = m.a[k].lo[t];
+            for (int k = 0; k < T; ++k)
+                lo[k][t] = m.a[k].lo[t];
+        }
     } else {
         if (t < T * HC) {
             const int k = t / HC, cs = t - k * HC;
@@ -643,6 +652,11 @@ __global__ void STRATA_GR_LAUNCH_BOUNDS(TH, 2) rdna_gr_up_folded(RdnaGr m, const
 template<int T>
 __global__ void STRATA_GR_LAUNCH_BOUNDS(TH, 2) rdna_gr_up_staged(RdnaGr m) {
     up_body<T, false, false, UC, false, true, true>(m, blockIdx.x);
+}
+
+template<int T>
+__global__ void STRATA_GR_LAUNCH_BOUNDS(hc_up_pair::kThreads, 2) rdna_gr_up_staged_q8(RdnaGr m) {
+    up_body<T, false, false, hc_up_pair::kColumns, false, true, true>(m, blockIdx.x);
 }
 
 template <int T, bool F16>
@@ -975,18 +989,39 @@ void launch_gr(const RdnaGr& m, cudaStream_t st, unsigned long long* sb, int si,
                 prepared.a[k].R = input->data + k * D;
                 prepared.a[k].apply = false;
             }
-            rdna_gr_down_staged<T><<<dim3((PR + 2 * WV - 1) / (2 * WV), 2 * HC), TH, 0, st>>>(prepared);
+            bool down_pair = false;
+            if constexpr (T == 1) {
+                if (input->requested & HcInputStage::kDownPair) {
+                    const dim3 grid(hc_down_pair::group_count(PR, 2, hc_down_pair::wave_count(true)), 2 * HC);
+                    rdna_gr_down_staged_pair<T><<<grid, hc_down_pair::kPairThreads, 0, st>>>(prepared);
+                    down_pair = true;
+                }
+            }
+            if (!down_pair)
+                rdna_gr_down_staged<T><<<dim3((PR + 2 * WV - 1) / (2 * WV), 2 * HC), TH, 0, st>>>(prepared);
             if (hipPeekAtLastError() != hipSuccess) return;
             if (sb) gpu_stamp(sb, si + 1, st);
             rdna_gr_fold_once<T><<<T, TH, 0, st>>>(prepared);
             if (hipPeekAtLastError() != hipSuccess) return;
-            rdna_gr_up_staged<T><<<UB, TH, 0, st>>>(prepared);
+            const bool local_q8 = (input->requested & HcInputStage::kLocalQ8) && m.a[0].q8_mixed;
+            if (local_q8)
+                rdna_gr_up_staged_q8<T><<<N / hc_up_pair::kColumns, hc_up_pair::kThreads, 0, st>>>(prepared);
+            else
+                rdna_gr_up_staged<T><<<UB, TH, 0, st>>>(prepared);
             if (hipPeekAtLastError() != hipSuccess) return;
-            if (hc_up_pair::separate_pack(m.a[0].q8_mixed != nullptr, m.a[0].q8_cnt != nullptr, false)) {
+            if (hc_up_pair::separate_pack(m.a[0].q8_mixed != nullptr, m.a[0].q8_cnt != nullptr, local_q8)) {
                 rdna_gr_pack_rows<<<dim3(N / TH, T), TH, 0, st>>>(m);
                 if (hipPeekAtLastError() != hipSuccess) return;
             }
             *fold_once = input->issued = true;
+            if (down_pair) {
+                input->applied |= HcInputStage::kDownPair;
+                strata::dispatch::kernel(strata::dispatch::kHc, 51, 1, D, LR, T);
+            }
+            if (local_q8) {
+                input->applied |= HcInputStage::kLocalQ8;
+                strata::dispatch::kernel(strata::dispatch::kHc, 52, 1, LR, D, T);
+            }
             strata::dispatch::kernel(strata::dispatch::kHc, 49, 1, LR, D, T);
             strata::dispatch::kernel(strata::dispatch::kHc, 50, 1, D, LR, T);
             return;

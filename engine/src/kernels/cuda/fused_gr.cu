@@ -461,6 +461,7 @@ void fused_gr_v3_print_resources() {
 bool fused_gr_read_multi_staged(const FusedGrArgs* a, int n_tok, float* xn_scratch, void* stream,
                                 unsigned long long* stamp_buf, int stamp_i0, bool* fold_once, HcInputStage& input) {
     input.issued = false;
+    input.applied = 0;
     if (!fold_once || n_tok < 1 || n_tok > 3 || !a || a->up_exact_q8)
         return fused_gr_read_multi(a, n_tok, xn_scratch, stream, stamp_buf, stamp_i0, fold_once);
     *fold_once = false;

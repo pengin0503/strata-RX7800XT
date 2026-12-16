@@ -54,7 +54,8 @@ bool Verifier::capture(int T, std::string& err) {
     prio_tails_.clear();
 #endif
     std::string rerr;
-    bool bitplane = false, hc_folded = false, hc_input = false;
+    bool bitplane = false, hc_folded = false;
+    uint8_t hc_input = 0;
     const bool ok = record_window(T, cs_, bitplane, rerr, &hc_folded, &hc_input);
     cudaGraph_t graph = nullptr;
     const cudaError_t ce = cudaStreamEndCapture(cs_, &graph);

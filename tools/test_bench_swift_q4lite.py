@@ -473,6 +473,112 @@ class SwiftBench(SwiftFiles):
         self.assertEqual(eb, ea | {"STRATA_PF_GDN_DECAY_ONCE": "1"})
         self.assertEqual(ea["STRATA_PF_GDN_GRAM_ONCE"], "0")
 
+    def test_r17_gdn_receipts_require_exact_coverage_and_isolated_flags(self):
+        schedule = "strata prefill: KV comparison chunks=4096,4095\n"
+        def trace(kind, mode):
+            return [f"strata prefill: gfx1101 GDN {kind} once mode={mode} layer={layer} pos={pos} "
+                    f"rows={rows} HK=16 HV=32 H16=1 BF16=0"
+                    for pos, rows in ((0, 4096), (4096, 4095))
+                    for layer in range(40) if layer % 4 != 3]
+        for arm, flag, kind, decay in (
+                ("gdn-rms-share", "RMS_SHARE", "RMS", "1"),
+                ("gdn-conv-norm-once", "CONV_NORM_ONCE", "conv norm", "0"),
+                ("gdn-v-half", "V_HALF", "V half", "0")):
+            a, b = bench.arm_env(arm)
+            self.assertEqual(b, a | {"STRATA_PF_GDN_" + flag: "1"})
+            self.assertEqual(a["STRATA_PF_GDN_DECAY_ONCE"], decay)
+            self.assertEqual(a["STRATA_PF_GDN_GRAM_ONCE"], "0")
+            alternate = "CONV_NORM_ONCE" if flag == "RMS_SHARE" else "RMS_SHARE"
+            self.assertEqual(a["STRATA_PF_GDN_" + alternate], "0")
+            prerequisite = trace("decay", 1) if decay == "1" else []
+            read = lambda side, lines: bench.gdn_r17_once_evidence(
+                schedule + "\n".join(lines), arm, side, 8192)
+            self.assertEqual(read("A", prerequisite + trace(kind, 0)),
+                             read("B", prerequisite + trace(kind, 1)))
+            all_good = trace(kind, 1)
+            for bad in (all_good[:-1], all_good + all_good[0:1], trace(kind, 0),
+                        [all_good[0].replace("H16=1", "H16=0"), *all_good[1:]],
+                        [all_good[0].replace("pos=0", "pos=4096"), *all_good[1:]]):
+                with self.assertRaises(ValueError):
+                    read("B", prerequisite + bad)
+            if prerequisite:
+                with self.assertRaises(ValueError):
+                    read("B", prerequisite[:-1] + all_good)
+
+    def test_moe_receipts_cover_all_prefill_chunks_and_layers(self):
+        chunks = "strata prefill: KV comparison chunks=8190,1\n"
+        for arm, label, extra, flag in (
+                ("moe-combine-reuse", "combine reuse", " dm16=0", "COMBINE_REUSE"),
+                ("moe-direct-ids", "direct IDs", "", "DIRECT_IDS")):
+            def receipts(mode):
+                return [f"strata prefill: MoE {label} mode={mode} layer={layer} pos={pos} rows={rows}{extra}"
+                        for pos, rows in ((0, 8190), (8190, 1)) for layer in range(40)]
+            read = lambda side, log: bench.moe_r17_evidence(chunks + "\n".join(log), arm, side, 8192)
+            self.assertEqual(read("A", receipts(0)), read("B", receipts(1)))
+            b = receipts(1)
+            for invalid in (b[:-1], b + b[-1:], [b[0].replace("pos=0", "pos=90"), *b[1:]],
+                            [x.replace(label, "other") for x in b], receipts(0)):
+                with self.assertRaises(ValueError):
+                    read("B", invalid)
+            a, b = bench.arm_env(arm)
+            self.assertEqual(b, a | {"STRATA_PF_MOE_" + flag: "1"})
+            self.assertEqual(a["STRATA_PF_DM16"], "0")
+
+    def test_hc_r17_receipt_requires_full_r16_stage_and_matched_widths(self):
+        for arm, widths, stage, flag in (
+                ("hc-input-down-pair", (1,), "down pair", "DOWN_PAIR"),
+                ("hc-input-local-q8", (1,), "local Q8", "UP_Q8"),
+                ("hc-input-local-q8-multi", (2, 3), "local Q8", "UP_Q8")):
+            fold = "once" if widths == (1,) else "multi"
+            folded = [f"strata HC fold {fold}: gfx1101 2048x256 T={t} layers=40 halves=80" for t in widths]
+            r16 = [f"strata HC input once: gfx1101 2048x256 T={t} layers=40 halves=80" for t in widths]
+            r17 = [f"strata HC input {stage}: gfx1101 2048x256 T={t} layers=40 halves=80" for t in widths]
+            read = lambda side, log: bench.measured_candidate_dispatch(arm, side, "\n".join(log), 95324)
+            self.assertEqual(read("A", folded + r16), list(widths))
+            self.assertEqual(read("B", folded + r16 + r17), list(widths))
+            for side, invalid in (("A", folded + r16 + r17), ("B", folded + r16),
+                                  ("B", folded + r17), ("B", folded + r16 + r17[1:]),
+                                  ("B", folded + r16 + r17 + r17)):
+                with self.assertRaises(ValueError):
+                    read(side, invalid)
+            a, b = bench.arm_env(arm)
+            self.assertEqual(b, a | {"STRATA_RDNA_GR_INPUT_" + flag: "1"})
+            self.assertEqual(a["STRATA_RDNA_GR_INPUT_ONCE"], "1")
+            self.assertEqual(a["STRATA_QFUSE_HC"], "0" if flag == "DOWN_PAIR" else "1")
+
+    def test_qsa_rope_coverage_and_index_tail_partial_chunks(self):
+        text = "strata prefill: KV comparison chunks=8191,2,1\n"
+        a = ["strata prefill: QSA RoPE share mode=0 pos=0 rows=8191 heads=1802020 reused=0 pairs=0"]
+        b = ["strata prefill: QSA RoPE share mode=1 pos=0 rows=8191 heads=1802020 reused=1802020 pairs=262112"]
+        read = lambda side, log: bench.qsa_r17_rope_evidence(text + "\n".join(log), side, 8195)
+        self.assertEqual(read("A", a), read("B", b))
+        for invalid in ([], b + b, [b[0].replace("pairs=262112", "pairs=262113")],
+                        [b[0].replace("heads=1802020", "heads=1802019")],
+                        [b[0].replace("pos=0", "pos=8")], a):
+            with self.assertRaises(ValueError):
+                read("B", invalid)
+        def tail(mode):
+            return [f"strata prefill: QSA indexer tail mode={mode} layer={layer} pos={pos} rows={rows} reuse=0"
+                    for pos, rows in ((0, 8191), (8191, 2)) for layer in range(3, 40, 4)]
+        read = lambda side, log: bench.qsa_r17_tail_evidence(text + "\n".join(log), side, 8195)
+        a, b = tail(0), tail(1)
+        self.assertEqual(read("A", a), read("B", b))
+        for invalid in (b[:-1], b + b[:1], [b[0].replace("reuse=0", "reuse=4"), *b[1:]],
+                        [b[0].replace("layer=3", "layer=2"), *b[1:]], a):
+            with self.assertRaises(ValueError):
+                read("B", invalid)
+        with self.assertRaises(ValueError):
+            read("A", [a[0].replace("reuse=0", "reuse=1"), *a[1:]])
+        aligned = text.replace("8191,2,1", "8192")
+        full = [f"strata prefill: QSA indexer tail mode=1 layer={layer} pos=0 rows=8192 reuse=3"
+                for layer in range(3, 40, 4)]
+        bench.qsa_r17_tail_evidence(aligned + "\n".join(full), "B", 8193)
+        with self.assertRaises(ValueError):
+            bench.qsa_r17_tail_evidence(aligned + "\n".join(full).replace("reuse=3", "reuse=0"), "B", 8193)
+        for arm, variable in (("qsa-rope-share", "PF_QSA_ROPE_SHARE"), ("qsa-index-tail", "PF_QSA_INDEX_TAIL")):
+            a, b = bench.arm_env(arm)
+            self.assertEqual(b, a | {"STRATA_" + variable: "1"})
+
     def test_hc_input_once_needs_full_fold_and_each_candidate_width(self):
         for arm, widths, fold in (("hc-input-once", (1,), "once"), ("hc-input-multi", (2, 3), "multi")):
             tags = [f"strata HC fold {fold}: gfx1101 2048x256 T={t} layers=40 halves=80" for t in widths]
@@ -1744,7 +1850,7 @@ print(f"strata PLE image: offset=0 tokens=4096 native=1 f16=0 low=0 expanded={3*
             if arm == "nibble-layer":
                 opts.extend(["--nibble-layer", "4"])
             if arm in ("mtp-q4-ordered", "gdn-replay-prefix", "terminal-verify-commit", "hc-fold-multi",
-                       "mtp-unused-prob", "hc-input-multi"):
+                       "mtp-unused-prob", "hc-input-multi", *bench.HC_R17_MULTI):
                 opts.extend(["--max-new", "8"])
             if arm in ("ple-copy", "ple-q8-transfer", "ple-q8-image", "ple-q8-groups", "ple-compact-plan",
                        "ple-dense-read", "mtp-lookup-handoff", "qsa-pair-reload", "h11p-iq3-wide", "gdn-register-l2", "pf-draft-rows", "pf-draft-hc-view"):
@@ -1759,7 +1865,7 @@ print(f"strata PLE image: offset=0 tokens=4096 native=1 f16=0 low=0 expanded={3*
                 opts.extend(["--expert-cache-slots", "4000", "--max-context", "40960"])
             if arm in ("kv-paged-prefill", "kv-page-candidates", "hc-up-exact-q8", "hc-up-compact-q8",
                        "gdn-replay-prefix", "terminal-verify-commit", "hc-fold-once", "hc-fold-multi",
-                       "mtp-unused-prob", "hc-input-once", "hc-input-multi"):
+                       "mtp-unused-prob", "hc-input-once", "hc-input-multi", *bench.HC_R17_T1, *bench.HC_R17_MULTI):
                 opts.extend(["--expert-cache-slots", "4000"])
             if arm == "qsa-score-slab":
                 opts.extend(["--expert-cache-slots", "4000", "--max-context", "131072"])

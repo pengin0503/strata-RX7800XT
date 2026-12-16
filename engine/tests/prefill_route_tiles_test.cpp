@@ -1,4 +1,5 @@
 #include "strata/prefill/route_tiles.hpp"
+#include "strata/prefill/moe_metadata.hpp"
 #include "strata/prefill/lm_qsa_steps.hpp"
 #include "strata/kernels/ple_ngram_reuse.hpp"
 
@@ -185,7 +186,27 @@ static void ple_key_reuse() {
     verify(fuzz, {1, 2}, c, 32767);
 }
 
+static void metadata_guards() {
+    for (auto bad : {"", "10", "01", "false", "1 ", "-1"}) assert(moe_metadata_mode(bad) == -1);
+    assert(moe_metadata_mode(nullptr) == -1);
+    assert(moe_metadata_mode("0") == 0 && moe_metadata_mode("1") == 1);
+    for (unsigned bits = 0; bits < 16; ++bits) {
+        for (int64_t rows : {0, 1, 8191, 131072, INT32_MAX}) {
+            assert(moe_direct_ids_eligible(rows, 8192, 256, 8, bits & 1, bits & 2, bits & 4, bits & 8)
+                   == (rows > 0 && rows <= 8192 && bits == 3));
+            assert(moe_combine_reuse_eligible(rows, 2048, 8, bits & 1, bits & 2, bits & 4, bits & 8)
+                   == (rows > 0 && rows <= INT32_MAX / 8 && bits == 3));
+        }
+    }
+    assert(!moe_direct_ids_eligible(8191, 8190, 256, 8, true, true, false, false));
+    assert(!moe_direct_ids_eligible(8191, 8192, 512, 8, true, true, false, false));
+    assert(!moe_direct_ids_eligible(8191, 8192, 256, 10, true, true, false, false));
+    assert(!moe_combine_reuse_eligible(8191, 2560, 8, true, true, false, false));
+    assert(!moe_combine_reuse_eligible(8191, 2048, 10, true, true, false, false));
+}
+
 int main() {
+    metadata_guards();
     qsa_super_steps();
     ple_key_reuse();
     assert(!route_tiles(kRouteMinEntries - 1, 256).tiles);

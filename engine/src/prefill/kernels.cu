@@ -2,6 +2,7 @@
 // Supports AMD RX 7800 XT (gfx1101, Wave32, 60 CUs, 64 MiB Infinity Cache, ROCm 10.2 / HIP) and NVIDIA CUDA (sm_86 / sm_80+ / sm_70).
 #include "strata/prefill/kernels.hpp"
 #include "strata/prefill/paged_kv.hpp"
+#include "strata/prefill/moe_metadata.hpp"
 #include "strata/prefill/qsa_rope_layout.hpp"
 #include "strata/kernels/f16_bits.hpp"
 #include "strata/kernels/ple_q8_groups.hpp"
@@ -732,11 +733,14 @@ void gdn_recurrence(float* state, const float* h, const float* gate, const float
 bool gdn_conv_recurrence_fused(float* history, const float* qkv, const float* conv_w, float* hbuf, float* state, const float* gate,
                                const float* beta, const float* z, const float* gamma, float eps, float l2eps, float* y,
                                uint16_t* y16, int64_t T, void* stream, int64_t ld16, GdnGramRoute* gram,
-                               GdnOnceRoute* decay) {
+                               GdnOnceRoute* decay, GdnOnceRoute* rms, GdnOnceRoute* conv_norm, GdnOnceRoute* v_half) {
     if (gram) *gram = GdnGramRoute::other;
     if (decay) *decay = GdnOnceRoute::other;
+    if (rms) *rms = GdnOnceRoute::other;
+    if (conv_norm) *conv_norm = GdnOnceRoute::other;
+    if (v_half) *v_half = GdnOnceRoute::other;
 #if defined(__HIPCC__)
-    return gdn_fused_impl(history, qkv, conv_w, hbuf, state, gate, beta, z, gamma, eps, l2eps, y, y16, T, stream, ld16, gram, decay);
+    return gdn_fused_impl(history, qkv, conv_w, hbuf, state, gate, beta, z, gamma, eps, l2eps, y, y16, T, stream, ld16, gram, decay, rms, conv_norm, v_half);
 #else
     (void) history; (void) qkv; (void) conv_w; (void) hbuf; (void) state; (void) gate; (void) beta; (void) z; (void) gamma; (void) eps;
     (void) l2eps; (void) y; (void) y16; (void) T; (void) stream; (void) ld16;
@@ -1087,6 +1091,41 @@ void moe_combine(const float* Dm, const int32_t* slot, const float* w, const flo
     check("moe_combine");
 }
 
+#if defined(__HIPCC__) && defined(__linux__)
+bool moe_metadata_gfx1101() {
+    static strata::core::PerDeviceFlag<> able;
+    int dev = 0;
+    return hipGetDevice(&dev) == hipSuccess && able.get(dev, [](int d) {
+        hipDeviceProp_t p{};
+        return hipGetDeviceProperties(&p, d) == hipSuccess && p.warpSize == 32 &&
+               strata::kernels::gfx_arch_is(p.gcnArchName, "gfx1101");
+    });
+}
+
+int moe_combine_reuse(const char* flag, const void* Dm, const int32_t* slot, const float* w,
+                      const float* shared, const float* sg, float* bo, int64_t T, void* stream, bool dm16) {
+    const int mode = moe_metadata_mode(flag);
+#if defined(STRATA_W_NO_COMB)
+    if (!dm16) return -1;
+#endif
+    if (mode < 0 || !Dm || !slot || !w || !shared || !sg || !bo) return -1;
+    const auto ptr_bits = reinterpret_cast<uintptr_t>(Dm) | reinterpret_cast<uintptr_t>(shared) |
+                          reinterpret_cast<uintptr_t>(bo);
+    if (!moe_combine_reuse_eligible(T, N, KU, moe_metadata_gfx1101(), (ptr_bits & 15) == 0, false, false))
+        return -1;
+    if (mode == 0) return 0;
+    const GpuStream s = (GpuStream) stream;
+    const auto* sh = reinterpret_cast<const float4*>(shared);
+    auto* out = reinterpret_cast<float4*>(bo);
+    if (dm16)
+        moe_combine_reuse_kernel<true><<<(unsigned) T, 256, 0, s>>>(Dm, slot, w, sh, sg, out);
+    else
+        moe_combine_reuse_kernel<false><<<(unsigned) T, 256, 0, s>>>(Dm, slot, w, sh, sg, out);
+    check("moe_combine_reuse");
+    return 1;
+}
+#endif
+
 void moe_combine16(const uint16_t* Dm16, const int32_t* slot, const float* w, const float* shared, const float* sg, float* bo, int64_t T,
                    void* stream) {
     if (T <= 0) return;
@@ -1164,9 +1203,23 @@ static bool qsa_pair_reload_gfx1101() {
 }
 #endif
 
+#if defined(__HIPCC__) && defined(__linux__)
+bool enqueue_qsa_rope_chunk(QsaRopePair* out, int64_t pos0, int64_t rows,
+                          const strata::kernels::RopeScaling& scaling, void* stream) {
+    if (!out || reinterpret_cast<uintptr_t>(out) % alignof(QsaRopePair) ||
+        !qsa_rope_chunk_fits(pos0, rows) || strata::kernels::rope_scaling_invalid(scaling) ||
+        strata::kernels::mrope_table() || strata::kernels::rope_table_for(scaling).cos) return false;
+    const auto k = scaling.kernel_args(64);
+    const float theta_scale = powf((float) scaling.freq_base, -2.0f / 64.0f);
+    qsa_rope_chunk_kernel<<<blocks_for(rows * kQsaRopePairs, 128), 128, 0, (GpuStream) stream>>>(out, rows, pos0, theta_scale, k);
+    check("QSA RoPE chunk angles");
+    return true;
+}
+#endif
+
 QsaRopeRowsPath rms_rope_rows(const float* in, int64_t in_ts, int64_t in_hs, float* out, int64_t out_ts, const float* w, int64_t T,
                    int64_t heads, int64_t dim, float eps, int64_t pos0, const strata::kernels::RopeScaling& scaling,
-                   void* stream) {
+                   void* stream, QsaRopeChunk shared_angles) {
     if (T <= 0 || heads <= 0) return QsaRopeRowsPath::None;
     if (dim < 64 || dim > 256) {
         std::fprintf(stderr, "prefill rms_rope_rows: dim %lld is outside 64..256\n", (long long) dim);
@@ -1180,6 +1233,14 @@ QsaRopeRowsPath rms_rope_rows(const float* in, int64_t in_ts, int64_t in_hs, flo
     const strata::kernels::RopeKernelArgs k = scaling.kernel_args(64);
     const strata::kernels::RopeTab rt = strata::kernels::rope_table_for(scaling);
 #if defined(__HIPCC__) && defined(__linux__)
+    if (const auto* angles = shared_angles.at(pos0, T);
+        angles && rt.cos == nullptr && strata::kernels::mrope_table() == nullptr) {
+        rms_rope_rows_kernel<false, false, true><<<(unsigned) (T * heads), 256, 0, (GpuStream) stream>>>(
+            in, in_ts, in_hs, out, out_ts, w, heads, dim, eps, pos0, theta_scale, k.freq_scale, k.corr_low, k.corr_high,
+            k.ext_factor, k.attn_factor, nullptr, rt, angles);
+        check("rms_rope_rows shared angles");
+        return QsaRopeRowsPath::SharedAngles;
+    }
     if (rt.cos == nullptr && strata::kernels::mrope_table() == nullptr && qsa_pair_reload_gfx1101() &&
         qsa_pair_reload_layout(reinterpret_cast<uintptr_t>(in), reinterpret_cast<uintptr_t>(out),
                                T, heads, in_ts, in_hs, out_ts, dim)) {
@@ -1192,6 +1253,8 @@ QsaRopeRowsPath rms_rope_rows(const float* in, int64_t in_ts, int64_t in_hs, flo
             std::fprintf(stderr, "strata prefill: gfx1101 QSA RMS/RoPE pair reload\n");
         return QsaRopeRowsPath::PairReload;
     }
+#else
+    (void) shared_angles;
 #endif
     if (rt.cos != nullptr)
         rms_rope_rows_kernel<true><<<(unsigned) (T * heads), 256, 0, (GpuStream) stream>>>(

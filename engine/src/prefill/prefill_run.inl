@@ -365,6 +365,39 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
 #endif
     }();
 
+    int rope_share_mode = -1;
+    auto free_angles = [](QsaRopePair* p) { if (p) (void) cudaFree(p); };
+    std::unique_ptr<QsaRopePair, decltype(free_angles)> rope_pairs(nullptr, free_angles);
+    int64_t rope_rows_cap = 0;
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+    const char* share_rope = std::getenv("STRATA_PF_QSA_ROPE_SHARE");
+    const char* pair_reload = std::getenv("STRATA_PF_QSA_PAIR_RELOAD");
+    if (share_rope && (share_rope[0] == '0' || share_rope[0] == '1') && !share_rope[1] &&
+        (!pair_reload || std::strcmp(pair_reload, "1") != 0) &&
+        run_qsa_fuse_nr && !kva_run && n >= 256 && C >= 256 && !m.pp && LB == 0 && LE == g.n_layers &&
+        N == 2048 && g.n_layers == 40 && g.n_head == 16 && g.n_head_kv == 2 && s.n_rot == 64 &&
+        g.qsa_interval == 4 && g.idx_q_heads == 4 && g.has_indexer() && strata::kernels::cpu::expert_layout().native &&
+        !strata::kernels::mrope_table() && !strata::kernels::rope_table_for(strata::kernels::rope_scaling()).cos) {
+        cudaDeviceProp props{};
+        if (cached_device_properties(m.device, props) && strata::kernels::gfx_arch_is(props.gcnArchName, "gfx1101")) {
+            rope_share_mode = share_rope[0] - '0';
+            if (rope_share_mode == 1) {
+                const int64_t cap = std::min({C, n, kQsaRopeChunkMax});
+                QsaRopePair* ptr = nullptr;
+                const size_t bytes = size_t(cap) * kQsaRopePairs * sizeof(QsaRopePair);
+                if (cudaMalloc(&ptr, bytes) == cudaSuccess) {
+                    rope_pairs.reset(ptr);
+                    rope_rows_cap = cap;
+                } else {
+                    (void) cudaGetLastError();
+                    rope_share_mode = -1;  // resource pressure: retain ordinary native path
+                    std::fprintf(stderr, "strata prefill: QSA RoPE share declined (%zu scratch bytes)\n", bytes);
+                }
+            }
+        }
+    }
+#endif
+
     // Hoisted streamed-expert plan scratch (zero per-chunk heap reallocations across 16K-192K prefills).
     struct StreamEntry { int32_t l, e; const uint8_t* blob; int job; };
     std::vector<StreamEntry> seq;
@@ -373,6 +406,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
     int64_t last_warm_T = -1;
     const char* kv_compare = std::getenv("STRATA_PF_KV_AB_PROBE");
     const bool kv_compare_chunks = kv_compare && std::strcmp(kv_compare, "1") == 0;
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+    const char* run_moe_combine_reuse = std::getenv("STRATA_PF_MOE_COMBINE_REUSE");
+    const int run_moe_direct_ids = moe_metadata_mode(std::getenv("STRATA_PF_MOE_DIRECT_IDS"));
+#endif
     std::vector<int64_t> kv_chunk_shape;
     int64_t qsa_score_tiles = 0, qsa_score_peak_pitch = 0;
 
@@ -381,6 +418,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         if (kv_compare_chunks) kv_chunk_shape.push_back(T);
         #include "prefill_run_issuer.inl"
         int64_t terminal_kv = 0, terminal_idx = 0, terminal_q = 0, terminal_moe = 0;
+        QsaRopeChunk rope_chunk{};
+        QsaRopeUse rope_use{};
+        const bool rope_observe = rope_share_mode >= 0 && T >= 256 && qsa_rope_chunk_fits(p0, T);
         auto pf_step = [&](const char* what, int64_t layer) {
             if (!step_sync) return;
             core::progress_at(what, layer, p0);
@@ -655,15 +695,29 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         if (!m.pp->p2p && !m.pp->sums)
                             copy_f32_wide(m.Dm + (size_t) m.pp->back_at * N, m.pp->host_rows, m.pp->back_rows * N, m.cs);
                     }
+                    const bool down16 = dm16_used && rows_cpu == 0;
+                    const bool ordinary_combine = !(peer_now && m.pp->sums);
+                    const float* down_scale = ordinary_combine && !down16 && use_mmq && !fused_l && !fz_staged_l &&
+                                              lay.native && lay.fmt[(size_t) l].tail_off ? m.row_sd : nullptr;
+                    int combine_reuse = -1;
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+                    if (ordinary_combine && !down_scale)
+                        combine_reuse = moe_combine_reuse(run_moe_combine_reuse, m.Dm, m.slot_dev, m.w, m.shared,
+                                                          m.sg, m.bo, T, m.cs, down16);
+                    if (kv_compare_chunks && combine_reuse >= 0)
+                        std::fprintf(stderr, "strata prefill: MoE combine reuse mode=%d layer=%lld pos=%lld rows=%lld dm16=%d\n",
+                                     combine_reuse, (long long) l, (long long) p0, (long long) T, (int) down16);
+#endif
                     if (peer_now && m.pp->sums && m.pp->f16)
                         moe_combine_peer16(m.Dm, m.slot_dev, m.w, m.shared, m.sg, m.pp->host_sum16, m.pp->back_at, m.bo, T, m.cs);
                     else if (peer_now && m.pp->sums)
                         moe_combine_peer(m.Dm, m.slot_dev, m.w, m.shared, m.sg, m.pp->host_sum, m.pp->back_at, m.bo, T, m.cs);
-                    else if (dm16_used && rows_cpu == 0)
-                        moe_combine16(reinterpret_cast<const uint16_t*>(m.Dm), m.slot_dev, m.w, m.shared, m.sg, m.bo, T, m.cs);
-                    else
-                        moe_combine(m.Dm, m.slot_dev, m.w, m.shared, m.sg, m.bo, T, m.cs,
-                                    use_mmq && !fused_l && !fz_staged_l && lay.native && lay.fmt[(size_t) l].tail_off ? m.row_sd : nullptr);
+                    else if (combine_reuse != 1) {
+                        if (down16)
+                            moe_combine16(reinterpret_cast<const uint16_t*>(m.Dm), m.slot_dev, m.w, m.shared, m.sg, m.bo, T, m.cs);
+                        else
+                            moe_combine(m.Dm, m.slot_dev, m.w, m.shared, m.sg, m.bo, T, m.cs, down_scale);
+                    }
                     if (l == terminal.layer) terminal_moe = T;
                     // debug: STRATA_DBG_NAN=1 reports the first layer of a chunk whose MoE produced non-finite values
                     if (dbg_nan) {
@@ -770,6 +824,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             }
         }
         #include "prefill_run_handoff.inl"
+        if (rope_observe && rope_use.heads > 0)
+            std::fprintf(stderr, "strata prefill: QSA RoPE share mode=%d pos=%lld rows=%lld heads=%lld reused=%lld pairs=%lld\n",
+                rope_share_mode, (long long) p0, (long long) T, (long long) rope_use.heads, (long long) rope_use.reused,
+                (long long) (rope_chunk.rows * kQsaRopePairs));
         if (terminal.mode >= 0)
             std::fprintf(stderr, "strata prefill: QSA terminal state mode=%d layer=%lld pos=%lld rows=%lld "
                                  "kv=%lld indexer=%lld query=%lld moe=%lld\n",

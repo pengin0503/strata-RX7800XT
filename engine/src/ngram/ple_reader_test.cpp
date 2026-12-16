@@ -245,7 +245,7 @@ void format_round_trip(const std::string& dir, const k::PleFormatInfo& f, uint32
             const size_t nt = 700, nr = nt * 16;     // 11200 rows, three windows
             std::vector<uint32_t> br(nr);
             for (size_t i = 0; i < nr; ++i) br[i] = want[i % want.size()];
-            if (mode == k::PleIo::Mmap) br[5000] = rows + 7;   // out of range (mapped): zeros, as read_row gives
+            br[5000] = rows + 7;   // Direct must supply zero raw bytes even into fresh prompt storage
             std::vector<float> bo(nr * k::PLE_HEAD_DIM);
             std::string e2;
             const uint64_t pb0 = strata::core::progress().beats.load();
@@ -255,7 +255,13 @@ void format_round_trip(const std::string& dir, const k::PleFormatInfo& f, uint32
             size_t bad = 0;
             for (size_t i = 0; i < nr && !g_fail; ++i) {
                 if (br[i] >= rows) {
-                    for (int d = 0; d < k::PLE_HEAD_DIM; ++d) bad += bo[i * k::PLE_HEAD_DIM + d] != 0.0f;
+                    if (mode == k::PleIo::Direct) {
+                        std::memset(raw.data(), 0, f.row_bytes);
+                        f.dequant(raw.data(), f.needs_scale ? 0.75f : 1.0f, ref);
+                        bad += std::memcmp(bo.data() + i * k::PLE_HEAD_DIM, ref, sizeof ref) != 0;
+                    } else {
+                        for (int d = 0; d < k::PLE_HEAD_DIM; ++d) bad += bo[i * k::PLE_HEAD_DIM + d] != 0.0f;
+                    }
                     continue;
                 }
                 expected_row(br[i], f.row_bytes, raw.data());
@@ -279,7 +285,6 @@ void format_round_trip(const std::string& dir, const k::PleFormatInfo& f, uint32
                 CHECK(t.gather_batch(br.data(), 1, dest.data() + 1, e2, &packed) && !packed &&
                       !std::memcmp(dest.data() + 1, bo.data(), sizeof tok), "short prefetch layout");
                 t.prefetch_rows(br.data() + 16);
-                br[5000] = rows + 7;
             }
             const auto before = t.bytes_read();
             CHECK(t.gather_batch(br.data(), nt, dest.data() + 1, e2, &packed), "%s: transfer: %s", f.name, e2.c_str());
@@ -308,11 +313,16 @@ void format_round_trip(const std::string& dir, const k::PleFormatInfo& f, uint32
         k::PleIoOptions io;
         io.cache_rows = 0;
         CHECK(t.open(path, err, io), "Q8 short-read fixture: %s", err.c_str());
-        if (t.is_open()) {
+        k::PleTable plain;
+        CHECK(plain.open(path, err, io), "Q8 FP32 short-read fixture: %s", err.c_str());
+        if (t.is_open() && plain.is_open()) {
             std::filesystem::resize_file(path, std::filesystem::file_size(path) - 1);
             std::vector<uint32_t> ids(32 * k::PLE_N_HEADS, 0);
             ids.back() = rows - 1;
-            std::vector<float> dst(ids.size() * k::PLE_HEAD_DIM);
+            std::vector<float> dst(ids.size() * k::PLE_HEAD_DIM, -91.0f);
+            CHECK(!plain.gather_batch(ids.data(), 32, dst.data(), err) && !err.empty() && !plain.bytes_read() &&
+                  std::all_of(dst.begin(), dst.end(), [](float v) { return v == -91.0f; }),
+                  "a failed FP32 ticket reached decode");
             const auto before = t.bytes_read();
             for (int attempt = 0; attempt < 2; ++attempt) {
                 bool packed = true;
@@ -717,6 +727,32 @@ void ple_files_are_told_from_model_shards(const std::string& dir) {
         }
         std::filesystem::remove(path);
     }
+    // A mixed GGUF cannot assume tensor offset zero. Mark the final Q8
+    // row independently of the parser, then switch between both I/O modes.
+    const auto mixed = write_fixture_gguf(dir + "/ple_offset.gguf", "qwen35moe", {proj, table_q8});
+    CHECK(!mixed.empty(), "mixed PLE fixture");
+    if (mixed.empty()) return;
+    uint8_t raw[k::PLE_ROW_BYTES_Q8_0]{};
+    raw[1] = 0x3c; raw[2] = 17;  // first block: fp16 scale 1, signed code 17
+    {
+        std::fstream file(mixed, std::ios::binary | std::ios::in | std::ios::out);
+        file.seekp(-static_cast<std::streamoff>(sizeof raw), std::ios::end);
+        file.write(reinterpret_cast<const char*>(raw), sizeof raw);
+        CHECK(file.good(), "mixed PLE marker");
+    }
+    k::PleTable t;
+    k::PleIoOptions io;
+    io.cache_rows = 0;
+    std::string err;
+    for (auto mode : {k::PleIo::Mmap, k::PleIo::Direct, k::PleIo::Mmap}) {
+        io.mode = mode;
+        if (!t.open(mixed, err, io)) { CHECK(false, "mixed PLE: %s", err.c_str()); break; }
+        float got[k::PLE_HEAD_DIM]{};
+        t.read_row(rows - 1, got);
+        CHECK(got[0] == 17.0f && t.bytes_read() == sizeof raw, "mixed PLE offset or row bytes");
+    }
+    t.close();
+    std::filesystem::remove(mixed);
     std::printf("ple_gguf_table_only: %zu files checked\n", cases.size());
 }
 

@@ -7,8 +7,9 @@
                         int32_t* ids_h = grp_mapped ? m.grp_host : m.ids_host.data();
                         int32_t* slot_h = grp_mapped ? m.grp_host + m.grp_tk : m.slot_host.data();
                         int32_t* src_h = grp_mapped ? m.grp_host + 2 * m.grp_tk : m.src_host.data();
-                        if (grp_mapped) copy_i32(m.grp_dev, m.ids, T * K, m.cs);
-                        else if (m.up_ring.d2h_sync(m.ids_host.data(), m.ids, (size_t) T * K * 4, m.cs) != cudaSuccess) {
+                        if (grp_mapped) {
+                            if (direct_ids != 1) copy_i32(m.grp_dev, m.ids, T * K, m.cs);
+                        } else if (m.up_ring.d2h_sync(m.ids_host.data(), m.ids, (size_t) T * K * 4, m.cs) != cudaSuccess) {
                             err = "prefill: the routed ids' download failed";   // #1996
                             return false;
                         }
@@ -70,7 +71,16 @@
                         // work), not the host: the watchdog's report says so (only its text changes)
                         core::progress_at("reading the prompt (batched): waiting for the GPU (attention, router) at layer",
                                           l, p0);
-                        cudaStreamSynchronize(m.cs);
+                        const auto ids_sync = cudaStreamSynchronize(m.cs);
+                        if (direct_ids >= 0) {
+                            if (ids_sync != cudaSuccess) {
+                                err = "prefill: MoE direct IDs synchronization failed";
+                                return false;
+                            }
+                            if (kv_compare_chunks)
+                                std::fprintf(stderr, "strata prefill: MoE direct IDs mode=%d layer=%lld pos=%lld rows=%lld\n",
+                                             direct_ids, (long long) l, (long long) p0, (long long) T);
+                        }
                         core::progress_at("reading the prompt (batched): layer", l, p0);
                         if (on_routes) on_routes(l, ids_h, T * K);   // 149-prefetch: the RAM policy's prompt seed
                         if (cpu_maybe) {   // the rows buffer, once, at its largest (an expert takes at most MAXT tokens' rows)

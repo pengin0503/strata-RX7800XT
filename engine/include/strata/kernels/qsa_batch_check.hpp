@@ -20,6 +20,32 @@ struct QsaBatchArgs {
     const char* rope_problem = nullptr;                   // rope_scaling_invalid(scaling): null when fine
 };
 
+// The first closing block is the only CTA that can read a preceding
+// chunk's partial raw tail. Give it publication ownership if p0 is unaligned.
+// Otherwise the last CTA can publish and reuse any of its rounded keys.
+struct QsaTailWritePlan {
+    int32_t owner = -1;
+    int32_t src[3] = {-1, -1, -1};
+    unsigned reuse_mask = 0;
+    int32_t source(int slot) const { return src[slot]; }
+    bool reuses_key(int slot) const { return (reuse_mask & (1u << slot)) != 0; }
+};
+
+inline QsaTailWritePlan qsa_tail_write_plan(int64_t p0, int64_t n) {
+    QsaTailWritePlan out;
+    if (p0 < 0 || n <= 0 || p0 > INT32_MAX || n > INT32_MAX - p0) return out;
+    const int64_t end = p0 + n, first = p0 / 4, last = end / 4 - 1;
+    if (last < first) return out;
+    out.owner = int32_t(p0 % 4 ? first : last);
+    for (int slot = 0; slot < 3; ++slot) {
+        const int64_t cell = end - 1 - ((end - 1 - slot + 4) % 4);
+        if (cell < p0) continue;
+        out.src[slot] = int32_t(cell - p0);
+        if (cell / 4 == out.owner) out.reuse_mask |= 1u << slot;
+    }
+    return out;
+}
+
 /// "" when the arguments are valid, else the text of the first failed predicate (with the values)
 inline std::string qsa_batch_problem(const QsaBatchArgs& a) {
     auto ll = [](int64_t v) { return std::to_string((long long) v); };

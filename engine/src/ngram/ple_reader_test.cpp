@@ -723,8 +723,10 @@ void ple_files_are_told_from_model_shards(const std::string& dir) {
 // Exact transfer semantics: two groups can share seven IDs without being interchangeable.
 // Cover both slot reuse and a transition back to dense storage with the SAME output slab.
 void q8_group_transfer(const std::string& dir) {
-    if (k::NG_N_EMBD != 2048 || (std::getenv("STRATA_PLE_CHECK") && std::atoi(std::getenv("STRATA_PLE_CHECK"))) ||
-        (std::getenv("STRATA_PLE_STREAM_GATHER") && std::strcmp(std::getenv("STRATA_PLE_STREAM_GATHER"), "1") == 0)) return;
+    const char* checking = std::getenv("STRATA_PLE_CHECK");
+    const char* streaming = std::getenv("STRATA_PLE_STREAM_GATHER");
+    if (k::NG_N_EMBD != 2048 || (checking && std::atoi(checking) != 0) ||
+        (streaming && std::strcmp(streaming, "1") == 0)) return;
     const auto& fmt = k::ple_format_info(k::PleFormat::Q8_0);
     const auto path = write_format_table(dir, fmt, 16384);
     k::PleIoOptions io;

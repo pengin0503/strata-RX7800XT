@@ -9,6 +9,18 @@
 
 > **Cold-Start Entry Point**: Starting a fresh coding-agent session on Ubuntu (`~/Strata`) with zero prior chat history? Start with [`AGENTS.md`](../AGENTS.md), run `python3 tools/agy_context_pack.py --compact` (or `bash tools/AGY-LINUX-ONECLICK-BOOTSTRAP.sh`), and follow this runbook. For copy-paste Japanese prompts, see [`AGY_LINUX_COLDSTART_PLAYBOOK.md`](AGY_LINUX_COLDSTART_PLAYBOOK.md). For **ASUS TUF GAMING B650-PLUS WIFI** BIOS & permanent DP 1.4 swap steps, see [`ASUS_B650_TUF_IGPU_HEADLESS_BIOS_GUIDE.md`](ASUS_B650_TUF_IGPU_HEADLESS_BIOS_GUIDE.md). For Wave 5 `~/Strata` bring-up & Priority 1→5 auto-pipeline, see [`RX7800XT_WAVE5_AUTO_PIPELINE_GUIDE.md`](RX7800XT_WAVE5_AUTO_PIPELINE_GUIDE.md). For 5-pillar Zero-Config Auto-Tuner ("おまかせ / Auto" mode), see [`STRATA_ZERO_CONFIG_AUTOTUNER_SPEC.md`](STRATA_ZERO_CONFIG_AUTOTUNER_SPEC.md).
 
+## 2026-12-16 — Swift fresh 8K comparison to run first
+
+Use the [measured configurations](RX7800XT_MEASURED_LEDGER.md#2026-12-16--swift-four-output-hc-inject-on-linux-display)
+and [run data](bench-results/swift-inject4-20261216.json). Compare new speed work with
+the full Session 2 switches and the **4035.04 tok/s** no-borrow median, while keeping
+the fixed unfused reference for quality. The fast runs failed KLD on identical history.
+Keep both routes experimental. Check expert residency and the first changed layer before
+combining any speed flags. Repeat on real Japanese and code documents, then test with
+the matched MTP and sustained load. Preserve direct Q8_0 or higher PLE precision.
+The separate `STRATA_PF_INJECT4=1` kernel passed the unfused 8K screen and one
+32K retrieval pair. It is bypassed when HC Down already computes inject.
+
 ## 最適化の優先順位を決める基準
 
 > 8つのうち、①と⑥は同じデータ移動の予算で管理するのが効率的です。②の融合・非同期化と⑦の境界変更は、転送・起動・待ちのどれも減らないなら後回し。③は重みの複製ではなく、今回のように使う表現と寿命を分けるのが有効です。⑧は⑤で比較の信頼性が取れてから広げるのがよいです。

@@ -194,6 +194,33 @@ int main() {
 
     // ---- HC down + inject (nd 320 + ni 4, K 10240) and the hipBLASLt-order down (N 320): BF16, token stride 10240 + 64
     const int64_t HK = 10240, HLD = HK + 64;
+    // Exercise both token strides and a partial final wave independently of HC Down.
+    for (int64_t width : {8192, 10240}) for (int64_t stride : {width, width + 64}) {
+        for (int64_t T : {64, 513}) {
+            Mat X = make(T, width, stride, true, rng, 1.0f), W = make(4, width, width, true, rng, 0.05f);
+            ck(cudaMemset(dy, 0xff, (size_t) T * 4 * 4), "poison");
+            if (strata_pf_inject4_bf16(X.dev, width - 1, W.dev, dy, T, width, nullptr)) return 1;
+            if (strata_pf_inject4_bf16(X.dev, stride, W.dev, dy, T, width, nullptr)) {
+                any_ran = true;
+                fetch(T, 4);
+                for (int64_t t = 0; t < T; ++t) for (int j = 0; j < 4; ++j) {
+                    float sum[3] = {};
+                    for (int k = 0; k < width; ++k) {
+                        float& part = sum[k / 16 % 3];
+                        part = std::fma(X.val[t * stride + k], W.val[j * width + k], part);
+                    }
+                    const float exact = (sum[0] + sum[1]) + sum[2];
+                    if (std::memcmp(&exact, &y[t * 4 + j], sizeof(float))) {
+                        std::fprintf(stderr, "inject4 reduction mismatch at token %lld col %d\n", (long long)t, j);
+                        return 1;
+                    }
+                }
+                report("inject4", T, 4, width, check_out(y, T, 4, X, W, 0, 4, width, 0));
+            } else if (std::getenv("STRATA_PF_INJECT4_TEST")) return 1;
+            ck(cudaFree(X.dev), "free X");
+            ck(cudaFree(W.dev), "free W");
+        }
+    }
     for (int64_t T : {64, 100, 513, 1000, 4093, 8191}) {
         Mat X = make(T, HK, HLD, true, rng, 1.0f), Wd = make(320, HK, HK, true, rng, 0.05f), Wi = make(4, HK, HK, true, rng, 0.05f);
         float *dlo = nullptr, *dinj = nullptr;

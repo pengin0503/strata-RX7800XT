@@ -3,6 +3,10 @@
 
 #include <cstdint>
 
+// Four contiguous BF16 weight rows, strided BF16 tokens, packed FP32 output.
+bool strata_pf_inject4_bf16(const uint16_t* X, int64_t ldx, const uint16_t* W, float* Y,
+                            int64_t T, int64_t K, void* stream);
+
 /// Compute Y[t, n] = beta * Y[t, n] + sum_k W[n, k] * X[t, k] using RDNA3 WMMA instructions.
 /// X: T x K row-major (leading dim K), fp16 (uint16_t)
 /// W: N x K row-major (leading dim K), fp16 (uint16_t)

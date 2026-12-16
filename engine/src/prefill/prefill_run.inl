@@ -264,6 +264,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
     const bool dbg_nan = env_cfg::dbg_nan();
     const bool run_gr_unfused = gr_unfused();
     const bool run_pf_hc_fuse = pf_hc_fuse();
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+    const char* inject4_env = std::getenv("STRATA_PF_INJECT4");
+    const bool run_inject4 = env_cfg::is_true_token(inject4_env);
+    uint64_t inject4_rows = 0, inject4_used = 0;
+#endif
     const bool run_pf_hcdown = pf_hcdown();
     const bool run_hcd_exact = hcd_exact();
     const bool run_hc_pad = run_pf_hcdown || run_hcd_exact || run_pf_hc_fuse;
@@ -612,8 +617,21 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 pt.mark(kPfHcInj, cs);
                 // A fused HC Down+inject still runs unmodified. Its separate
                 // inject projection is dead when no gr_write will consume it.
-                if (!hcd && !terminal.state_only(l) &&
-                    !bf16_proj(m.gemm, wi, m.xn16, m.inj, T, si, err, 0, m.xn16_lo, ldx != D ? ldx : 0, m.cs, xf16)) return false;
+                if (!hcd && !terminal.state_only(l)) {
+                    bool injected = false;
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+                    if (inject4_env) inject4_rows += T;
+                    if (run_inject4 && HC == 4 && !m.f16_io && !xf16 && !m.xn16_lo &&
+                        wi->kind == core::WeightKind::Bf16InF32 && !wi->hc_fp16 && !wi->q8_scale &&
+                        wi->ne0 == D && wi->ne1 == HC) {
+                        injected = strata_pf_inject4_bf16(m.xn16, ldx, (const uint16_t*) wi->data,
+                                                          m.inj, T, D, m.cs);
+                        if (injected) inject4_used += T;
+                    }
+#endif
+                    if (!injected && !bf16_proj(m.gemm, wi, m.xn16, m.inj, T, si, err, 0, m.xn16_lo,
+                                               ldx != D ? ldx : 0, m.cs, xf16)) return false;
+                }
                 pt.mark(kPfHcMix, cs);
                 if (!upmixed) {
                     if (run_gr_unfused) {
@@ -840,6 +858,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             host_chunk_ms += ms_since(toc2);
         }
     }
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+    if (inject4_env)
+        std::fprintf(stderr, "strata prefill: inject4 rows=%llu used=%llu\n",
+                     (unsigned long long) inject4_rows, (unsigned long long) inject4_used);
+#endif
     if (report_hc_upmix_q8)
         std::fprintf(stderr, "strata prefill: compact Upmix mode=%d matrices=%llu rows=%llu restored=%llu stock=%llu direct=%llu\n",
                      int(run_hc_upmix_q8), (unsigned long long) hc_compact_uses, (unsigned long long) hc_compact_rows,

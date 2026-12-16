@@ -605,6 +605,46 @@ static inline bool strata_wmma_gemm_dispatch(const uint16_t* X, const uint16_t* 
     return hipGetLastError() == hipSuccess;
 }
 
+// gfx1101 rocBLAS BSS MT128x32x16 GSU3 distributes successive 16-element
+// chunks cyclically. Keep that FP32 FMA order and the PostGSU3 sum. Four
+// lanes own one output, with three active partials and no global workspace.
+template<int K>
+static __global__ void inject4_gsu3(const uint16_t* X, int ldx, const uint16_t* W, float* Y, int T) {
+    const int lane = threadIdx.x & 3;
+    const int out = blockIdx.x * 32 + threadIdx.x / 4;
+    const int t = out / 4;
+    if (t >= T) return;
+    const uint16_t* x = X + (size_t)t * ldx;
+    const uint16_t* w = W + (out & 3) * K;
+    float acc = 0.f;
+    if (lane < 3) {
+        for (int k = 16 * lane; k < K; k += 48) {
+            uint32_t a[8], b[8];
+            __builtin_memcpy(a, x + k, sizeof(a));
+            __builtin_memcpy(b, w + k, sizeof(b));
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                acc = fmaf(__uint_as_float(a[i] << 16), __uint_as_float(b[i] << 16), acc);
+                acc = fmaf(__uint_as_float(a[i] & 0xffff0000u), __uint_as_float(b[i] & 0xffff0000u), acc);
+            }
+        }
+    }
+    const float second = __shfl(acc, 1, 4);
+    const float third = __shfl(acc, 2, 4);
+    if (!lane) Y[out] = (acc + second) + third;
+}
+
+bool strata_pf_inject4_bf16(const uint16_t* X, int64_t ldx, const uint16_t* W, float* Y,
+                            int64_t T, int64_t K, void* stream) {
+    if (!X || !W || !Y || T < 64 || T > (1 << 20) || (K != 8192 && K != 10240) ||
+        ldx < K || ldx > (1LL << 30) || !strata_wmma_gfx11_device(true)) return false;
+    const unsigned grid = (unsigned)((T + 7) / 8);
+    const auto s = static_cast<hipStream_t>(stream);
+    if (K == 8192) inject4_gsu3<8192><<<grid, 128, 0, s>>>(X, (int)ldx, W, Y, (int)T);
+    else inject4_gsu3<10240><<<grid, 128, 0, s>>>(X, (int)ldx, W, Y, (int)T);
+    return hipGetLastError() == hipSuccess;
+}
+
 // Accept only the baseline's native BF16 64x64 four-wave variant. A
 // suffix may change hipBLASLt's selected algorithm, so never shorten a
 // matrix and then let a generic GEMM select a different implementation.
@@ -816,6 +856,9 @@ bool strata_pf_padded_gemm_available() {
 #else
     return false;
 #endif
+}
+bool strata_pf_inject4_bf16(const uint16_t*, int64_t, const uint16_t*, float*, int64_t, int64_t, void*) {
+    return false;
 }
 bool strata_pf_hcdown_bf16(const uint16_t*, int64_t, const uint16_t*, const uint16_t*, int64_t, int64_t, float*, float*,
                            int64_t, int64_t, void*) {

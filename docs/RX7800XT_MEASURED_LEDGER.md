@@ -847,3 +847,33 @@ Path('needle.ids').write_text(' '.join(map(str,ids)))
    - `draft_vocab_ja_code_48k.bin` (`156.03 -> 106.59 tok/s`, accept `2.42 -> 1.66`), `--expert-cache-per-layer` off (`148.91 -> 132.23 tok/s`), `STRATA_VERIFY_DEVICE_PLAN=1` (`146.03 -> 143.85 tok/s`), `--spec 4/5/6` with current 1-layer MTP (`139.42 / 127.95 / 114.87 tok/s` due to 4th+ token acceptance drop & PCIe miss growth): **REJECTED**.
 7. **Remaining Gap to First-Target Spec (`260 tok/s` Plain / `1,000 tok/s` Spec):**
    - Current verified peaks remain far below `260 / 1,000 tok/s`. Breaking past `200–1,000 tok/s` without degrading quality requires: (a) deeper/higher-acceptance Swift drafter (DFlash2 / self-distilled multi-step drafter for `spec 6..12`), (b) Dense MMVQ + BF16 GEMV (`3.73 ms/rnd`) and HC (`2.21 ms/rnd`) structural fusion, and (c) headless iGPU display (`15872 MiB`) to approach 100% expert VRAM residency.
+
+## 2026-12-16 — Swift four-output HC inject on Linux display
+
+[Per-run data](bench-results/swift-inject4-20261216.json). Base `169e69d54`, Release HIP gfx1101, ROCm 10.2, RX 7800 XT driving the display, 15360 MiB cap. The host has both required apt packages and an existing amdgpu-install package. The expected Windows mount was absent. Used Linux-local Swift IQ3_XXS trunk40, in-place pack, expert-profile-swift-heretic.bin and direct Q8_0 PLE. The host swapfile was enabled and unused. Each benchmark scope had MemorySwapMax=0. No OS settings changed.
+
+**Mechanism.** The stock 8K trace spent 380 of 3787 GPU ms in separate inject. A one-wave BF16 WMMA prototype reduced that phase to 50 ms but failed the matched-history screen (forward KLD 0.014086 and 0.406216, different greedy ID at row 2). Discarded. An isolated rocprofv3 trace showed MT128x32x16 GSU3 followed by PostGSU3. The replacement computes four columns, distributing 16-element groups round-robin over three FP32 accumulators per output and summing in order. No global reduction buffer. A temporary direct comparison against Gemm::bf16 matched all output bits at K=8192, T=256,512,1024,4096,8191,8192,16383,16384 with random inputs. Other library solutions may choose a different order. Keep opt-in.
+
+**Reproduce.** Build `strata` and `hip_pf_cover_test` from the q4_lite tree. Run `STRATA_PF_INJECT4_TEST=1 "$BUILD/hip_pf_cover_test"`. Generate the December 15 ledger's needle input. Use its first 8193 IDs for fresh 8K and all 32768 for retrieval. Use the same CLI and reference environment as that ledger with the Swift profile above. Omit MTP and draft arguments, replace cache and speculation options with `--expert-cache 6500 --spec 5 --suffix-draft 0 --mtp-max-t 1 --pcie-frac 1 --lookup-max-t 0 --adapt-every 0 --adapt-swaps 0`. Set STRATA_PREFILL_CPU_SHARE=0. Set STRATA_PF_INJECT4=0 or 1 and verify used rows. Use 64 greedy tokens, context 32768 or 33792 for retrieval, fresh processes in AB/BA/AB order. Only for separate 8-token quality runs set STRATA_LOGITS_DUMP on tmpfs. The quality control used the earlier binary with the switch off. All six timed runs used a single final binary.
+
+**Unfused result only.** 8K median 2188.31 → 2388.88 tok/s (+9.17%), TTFT 9493.4 → 9168.6 ms. Decode 59.63 → 59.62 tok/s. All 64 IDs matched across the six runs, 8/8 quality rows byte-identical, KLD 0. One 32K pair 2444.33 → 2753.87 tok/s, identical 64 IDs, Needle 3/3 on each. No expert-file reads during inference or swap traffic. 7400 expert slots and 7.61 GiB pinned complement. Partial 1 Hz system samples during A/B and retrieval saw up to 12998 MiB device VRAM and at least 12639 MiB available host memory. No sustained or held-out quality claim. The Session 2 HC fusion already computes inject and therefore bypasses this candidate entirely.
+
+**Fast-stack cross-check.** Use the same fresh 8K input and CLI as above with inject4 off, plus the following Session 2 settings. Measured on the current router and BOOTUP_DEFAULT power profile. The historical COMPUTE profile and historical binaries were not restored. Three fresh processes per setting in blocks, separate 8-row LOGS runs.
+
+```bash
+export STRATA_VRAM_FIT_MODE=cap STRATA_PREFILL_CPU_SHARE=0
+export STRATA_PF_HC_FUSE=1 STRATA_PF_MOE_FUSED_DEQUANT=1
+export STRATA_GDN_CHUNKED=1 STRATA_GDN_FUSE_GFX11=1 STRATA_WMMA_SPLITK_HINTS=1 STRATA_IQ3S_MT1=1
+export STRATA_PF_H11P_B_SHORT=1 STRATA_PF_SHARED_PFG=1 STRATA_PF_ROUTE_LOCAL=1
+export STRATA_PF_QSA_SCORE_COMPACT=1 STRATA_PF_QSA_PAIR_RELOAD=1 STRATA_PF_SKIP_ATTN_MIX_STORE=1
+```
+
+| Arm | CLI changes | 8K median tok/s | TTFT ms | 64-token decode tok/s | Pinned expert GiB |
+|---|---|---:|---:|---:|---:|
+| s2 | Same 16384 maximum chunk | 3786.41 | 8084.3 | 57.08 | 8.21 |
+| fit | `--prefill 8192` | 3790.46 | 6556.2 | 57.23 | 5.79 |
+| own | fit plus `--no-prefill-borrow --expert-cache 5400` | 4035.04 | 5517.6 | 52.84 | 4.49 |
+
+**Speed only, rejected for adoption.** s2 and fit both refilled 2241 slots (~114 ms), returned the same 64 IDs and matched each other on 8 raw LOGS rows. Against the unfused reference their first two KLDs were 0.009834 and 0.314461. The own arm removed the refill but changed effective slots from 7400 to 6160, and its output diverged from fit at token 28. Against the unfused reference, own KLD was 0.004310 then 0.382439. In each comparison against the reference, token 2 diverged so later rows were excluded. All timed runs reported zero expert file bytes during inference and zero swap deltas. Do not attribute the own result to the new inject4 kernel, which had zero rows under HC fusion. The input is repetitive inventory text truncated mid-record. This measures execution fidelity and speed, not downstream task quality.
+
+**Isolation runs.** At the own layout, with only VRAM_FIT_MODE=cap added to the reference environment, switching inject4 off/on gave identical raw eight-row dumps (SHA-256 ba3f23a477195420e964856853381519f2a20a5bee37e4f94f3d86faeea1a864). Both diverged from the original reference at token 4, max same-history KLD 12.43471. Adding PF_MOE_FUSED_DEQUANT and PF_H11P_B_SHORT to that inject4 run gave row-1 KLD 0.01929 and changed token 2. Replacing only HC fusion with inject4 on the full own stack also changed token 2 (KLD 0.49886). Isolate cache size, expert execution grouping, chunk capacity and borrowing separately before attributing drift to a specific mechanism.

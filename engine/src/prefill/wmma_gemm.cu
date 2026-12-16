@@ -608,14 +608,17 @@ static inline bool strata_wmma_gemm_dispatch(const uint16_t* X, const uint16_t* 
 // gfx1101 rocBLAS BSS MT128x32x16 GSU3 distributes successive 16-element
 // chunks cyclically. Keep that FP32 FMA order and the PostGSU3 sum. Four
 // lanes own one output, with three active partials and no global workspace.
-template<int K>
-static __global__ void inject4_gsu3(const uint16_t* X, int ldx, const uint16_t* W, float* Y, int T) {
+template<int K, int Cols>
+static __global__ void narrow_gsu3(const uint16_t* X, int ldx, const uint16_t* W, const uint16_t* B, float* Y, int T) {
     const int lane = threadIdx.x & 3;
     const int out = blockIdx.x * 32 + threadIdx.x / 4;
-    const int t = out / 4;
+    const int t = out / Cols;
     if (t >= T) return;
     const uint16_t* x = X + (size_t)t * ldx;
-    const uint16_t* w = W + (out & 3) * K;
+    static_assert(Cols == 4 || Cols == 64);
+    // One 128-thread block per 32 columns. The A/B choice is uniform.
+    const int col = out % Cols;
+    const uint16_t* w = col < 32 ? W + col * K : B + (col - 32) * K;
     float acc = 0.f;
     if (lane < 3) {
         for (int k = 16 * lane; k < K; k += 48) {
@@ -640,8 +643,16 @@ bool strata_pf_inject4_bf16(const uint16_t* X, int64_t ldx, const uint16_t* W, f
         ldx < K || ldx > (1LL << 30) || !strata_wmma_gfx11_device(true)) return false;
     const unsigned grid = (unsigned)((T + 7) / 8);
     const auto s = static_cast<hipStream_t>(stream);
-    if (K == 8192) inject4_gsu3<8192><<<grid, 128, 0, s>>>(X, (int)ldx, W, Y, (int)T);
-    else inject4_gsu3<10240><<<grid, 128, 0, s>>>(X, (int)ldx, W, Y, (int)T);
+    if (K == 8192) narrow_gsu3<8192, 4><<<grid, 128, 0, s>>>(X, (int)ldx, W, nullptr, Y, (int)T);
+    else narrow_gsu3<10240, 4><<<grid, 128, 0, s>>>(X, (int)ldx, W, nullptr, Y, (int)T);
+    return hipGetLastError() == hipSuccess;
+}
+
+bool strata_pf_gdn_ab_bf16(const uint16_t* X, const uint16_t* A, const uint16_t* B,
+                           float* Y, int64_t T, void* stream) {
+    if (!X || !A || !B || !Y || T < 64 || T > (1 << 20) || !strata_wmma_gfx11_device(true)) return false;
+    narrow_gsu3<2048, 64><<<(unsigned)(2 * T), 128, 0, static_cast<hipStream_t>(stream)>>>(
+        X, 2048, A, B, Y, (int)T);
     return hipGetLastError() == hipSuccess;
 }
 
@@ -856,6 +867,9 @@ bool strata_pf_padded_gemm_available() {
 #else
     return false;
 #endif
+}
+bool strata_pf_gdn_ab_bf16(const uint16_t*, const uint16_t*, const uint16_t*, float*, int64_t, void*) {
+    return false;
 }
 bool strata_pf_inject4_bf16(const uint16_t*, int64_t, const uint16_t*, float*, int64_t, int64_t, void*) {
     return false;

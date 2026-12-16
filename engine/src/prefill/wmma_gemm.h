@@ -3,6 +3,10 @@
 
 #include <cstdint>
 
+// Two 32 x 2048 BF16 matrices, [T, 64] FP32 result.
+bool strata_pf_gdn_ab_bf16(const uint16_t* X, const uint16_t* A, const uint16_t* B,
+                           float* Y, int64_t T, void* stream);
+
 // Four contiguous BF16 weight rows, strided BF16 tokens, packed FP32 output.
 bool strata_pf_inject4_bf16(const uint16_t* X, int64_t ldx, const uint16_t* W, float* Y,
                             int64_t T, int64_t K, void* stream);

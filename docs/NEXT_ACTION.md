@@ -13,10 +13,13 @@
 
 Use the [measured configurations](RX7800XT_MEASURED_LEDGER.md#2026-12-16--swift-four-output-hc-inject-on-linux-display)
 and [run data](bench-results/swift-inject4-20261216.json). Compare new speed work with
-the full Session 2 switches and the **4035.04 tok/s** no-borrow median, while keeping
+the full Session 2 switches, no borrowing and [paired GDN projections](RX7800XT_MEASURED_LEDGER.md#2026-12-16--paired-gdn-alpha-and-beta-on-gfx1101)
+(`STRATA_PF_GDN_AB=1`, **4110.75 tok/s** median), while keeping
 the fixed unfused reference for quality. The fast runs failed KLD on identical history.
-Keep both routes experimental. Check expert residency and the first changed layer before
-combining any speed flags. Repeat on real Japanese and code documents, then test with
+Keep both routes experimental. At fixed 5400/8K no-borrow, both HC fusion and the chunked GDN pair
+independently changed layer 0 routing. Compare HC Down/SiLU/Up and GDN state before
+the first router, separately. For cache-only changes, trace the first verify step
+with identical prefill routes and compare resident versus PCIe expert output. Repeat on real Japanese and code documents, then test with
 the matched MTP and sustained load. Preserve direct Q8_0 or higher PLE precision.
 The separate `STRATA_PF_INJECT4=1` kernel passed the unfused 8K screen and one
 32K retrieval pair. It is bypassed when HC Down already computes inject.

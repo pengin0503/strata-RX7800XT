@@ -194,6 +194,30 @@ int main() {
 
     // ---- HC down + inject (nd 320 + ni 4, K 10240) and the hipBLASLt-order down (N 320): BF16, token stride 10240 + 64
     const int64_t HK = 10240, HLD = HK + 64;
+    // Compare both halves of the interleaved GDN output with the GSU3 oracle.
+    for (int64_t T : {64, 513}) {
+        Mat X = make(T, 2048, 2048, true, rng, 1.f), W = make(64, 2048, 2048, true, rng, 0.05f);
+        ck(cudaMemset(dy, 0xff, T * 64 * sizeof(float)), "poison");
+        if (strata_pf_gdn_ab_bf16(X.dev, W.dev, W.dev + 32 * 2048, dy, T, nullptr)) {
+            any_ran = true;
+            fetch(T, 64);
+            for (int64_t t = 0; t < T; ++t) for (int j = 0; j < 64; ++j) {
+                float sum[3] = {};
+                for (int k = 0; k < 2048; ++k) {
+                    float& part = sum[k / 16 % 3];
+                    part = std::fma(X.val[t * 2048 + k], W.val[j * 2048 + k], part);
+                }
+                const float exact = (sum[0] + sum[1]) + sum[2];
+                if (std::memcmp(&exact, &y[t * 64 + j], sizeof(float))) {
+                    std::fprintf(stderr, "GDN AB mismatch at token %lld col %d\n", (long long)t, j);
+                    return 1;
+                }
+            }
+            report("gdn_ab", T, 64, 2048, check_out(y, T, 64, X, W, 0, 64, 2048, 0));
+        } else if (std::getenv("STRATA_PF_GDN_AB_TEST")) return 1;
+        ck(cudaFree(X.dev), "free X");
+        ck(cudaFree(W.dev), "free W");
+    }
     // Exercise both token strides and a partial final wave independently of HC Down.
     for (int64_t width : {8192, 10240}) for (int64_t stride : {width, width + 64}) {
         for (int64_t T : {64, 513}) {

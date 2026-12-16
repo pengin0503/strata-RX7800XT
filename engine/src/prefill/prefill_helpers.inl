@@ -376,8 +376,25 @@ bool run_gdn_mixer(ImplT& m, const core::ModelGeometry& g, const core::LayerView
     if (!native_proj(m.gemm, wqkv, m.mixed_h, m.qkv, T, v.name("attn_qkv.weight"), err)) return false;
     if ((!kva_state_only || kva_gdn_norm) &&
         !native_proj(m.gemm, wg, m.mixed_h, m.z, T, v.name("attn_gate.weight"), err)) return false;
-    if (!bf16_proj(m.gemm, wa, m.mixed_bf, m.ab, T, v.name("ssm_alpha.weight"), err, 2 * HV, m.mixed_bf_lo)) return false;
-    if (!bf16_proj(m.gemm, wb, m.mixed_bf, m.ab + HV, T, v.name("ssm_beta.weight"), err, 2 * HV, m.mixed_bf_lo)) return false;
+    bool paired_ab = false;
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+    if (N == 2048 && HV == 32 && !m.f16_io && !m.mixed_bf_lo &&
+        env_cfg::is_true_token(std::getenv("STRATA_PF_GDN_AB"))) {
+        auto eligible = [](const core::WeightRef* w) {
+            return w->kind == core::WeightKind::Bf16InF32 && !w->q8_scale && !w->hc_fp16 &&
+                   w->ne0 == N && w->ne1 == HV;
+        };
+        if (eligible(wa) && eligible(wb))
+            paired_ab = strata_pf_gdn_ab_bf16(m.mixed_bf, (const uint16_t*)wa->data,
+                                              (const uint16_t*)wb->data, m.ab, T, cs);
+        if (paired_ab && env_cfg::is_true_token(std::getenv("STRATA_PF_KV_AB_PROBE")))
+            std::fprintf(stderr, "strata prefill: GDN paired AB layer=%lld rows=%lld\n", (long long)layer, (long long)T);
+    }
+#endif
+    if (!paired_ab) {
+        if (!bf16_proj(m.gemm, wa, m.mixed_bf, m.ab, T, v.name("ssm_alpha.weight"), err, 2 * HV, m.mixed_bf_lo)) return false;
+        if (!bf16_proj(m.gemm, wb, m.mixed_bf, m.ab + HV, T, v.name("ssm_beta.weight"), err, 2 * HV, m.mixed_bf_lo)) return false;
+    }
     pt.mark(kPfGdnConv, cs);
     const GdnGateWork work{m.ab, (const float*) wdt->data, (const float*) wsa->data, m.gate, m.beta};
     const GdnGateWork* job = nullptr;

@@ -1,0 +1,83 @@
+{
+  "base": "f48361ed0",
+  "binary_sha256": "7c6fbffab200794d8f290e547403eaa653ea4ed4951c62f38df27f869a487c5d",
+  "inputs": {
+    "fresh": "4fcd1b382ef48118fa63b1cefe38d2bd0ede59ed192845ae5242cae2f4658adc",
+    "needle": "3c3cc036c95da9c91237372c858859d0aaed84fbe5d16ee0caee3f6d4f6d7d61"
+  },
+  "profile": "622edcceac56157c68da47d4c8a607828fcecfd5dd3b61e381f179d4386f3c65",
+  "stack": "swift-inject4-20261216.json own, a=STRATA_PF_GDN_AB=0 b=1",
+  "timed": [
+    {
+      "name": "0a0",
+      "rows": 8192,
+      "prefill_ms": 2033.1,
+      "prefill_tok_s": 4029.31,
+      "ttft_ms": 5521.3,
+      "decode_tok_s": 52.86,
+      "output_sha256": "c498029fd4e799816c8c39be78f8cbd24fc188532d22ce1fcde8791e7404e666"
+    },
+    {
+      "name": "0b0",
+      "rows": 8192,
+      "prefill_ms": 1991.5,
+      "prefill_tok_s": 4113.47,
+      "ttft_ms": 5502.3,
+      "decode_tok_s": 52.93,
+      "output_sha256": "c498029fd4e799816c8c39be78f8cbd24fc188532d22ce1fcde8791e7404e666"
+    },
+    {
+      "name": "0b1",
+      "rows": 8192,
+      "prefill_ms": 1994.7,
+      "prefill_tok_s": 4106.8,
+      "ttft_ms": 5511.6,
+      "decode_tok_s": 52.78,
+      "output_sha256": "c498029fd4e799816c8c39be78f8cbd24fc188532d22ce1fcde8791e7404e666"
+    },
+    {
+      "name": "0a1",
+      "rows": 8192,
+      "prefill_ms": 2029.5,
+      "prefill_tok_s": 4036.52,
+      "ttft_ms": 5539.0,
+      "decode_tok_s": 52.8,
+      "output_sha256": "c498029fd4e799816c8c39be78f8cbd24fc188532d22ce1fcde8791e7404e666"
+    },
+    {
+      "name": "0a2",
+      "rows": 8192,
+      "prefill_ms": 2033.9,
+      "prefill_tok_s": 4027.79,
+      "ttft_ms": 5500.2,
+      "decode_tok_s": 53.14,
+      "output_sha256": "c498029fd4e799816c8c39be78f8cbd24fc188532d22ce1fcde8791e7404e666"
+    },
+    {
+      "name": "0b2",
+      "rows": 8192,
+      "prefill_ms": 1992.8,
+      "prefill_tok_s": 4110.75,
+      "ttft_ms": 5515.9,
+      "decode_tok_s": 52.68,
+      "output_sha256": "c498029fd4e799816c8c39be78f8cbd24fc188532d22ce1fcde8791e7404e666"
+    }
+  ],
+  "reference_needle": {
+    "name": "0abneedle",
+    "rows": 32767,
+    "prefill_ms": 13006.7,
+    "prefill_tok_s": 2519.24,
+    "ttft_ms": 18647.5,
+    "decode_tok_s": 57.85,
+    "output_sha256": "dd47845c8bde9a2f328bba5cda52945a7a4ff4692e416fb28523001edbdfbbf3"
+  },
+  "reference_ab_raw_logits_sha256": "99c8f2a82ff517ec5b81867037519bd8356ab615ffbc746b05b3a17d6fb856dd",
+  "fast_ab_kld": 0,
+  "reference_ab_kld": 0,
+  "fast_vs_reference_first_two_kld": [
+    0.004309833248282613,
+    0.3824386418063742
+  ],
+  "swap_pages_delta": 0
+}

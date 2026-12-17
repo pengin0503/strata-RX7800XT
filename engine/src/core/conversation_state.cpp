@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cerrno>
 #include <cstring>
 #include <future>
 #include <limits>
@@ -53,6 +54,7 @@ bool sync_private_stream(std::string& error) {
 bool copy(void* dst, const void* src, size_t bytes, std::string& error, bool queued = false) {
     if (!bytes) return true;
     if (!dst || !src) return fail(error, "missing running-state buffer");
+    if (dst == src) return true;
     const auto status = conversation_detail::copy_nonblocking(dst, src, bytes, queued);
     if (status == cudaSuccess) return true;
     error = std::string("conversation snapshot running-state copy: ") + cudaGetErrorString(status);
@@ -142,7 +144,8 @@ void set_ple_prev_from_ids(SessionState& ss, const std::vector<int32_t>& ids) {
 }
 
 bool park_trace_on() {
-    return std::getenv("STRATA_PARK_TRACE") != nullptr;
+    const char* v = std::getenv("STRATA_PARK_TRACE");
+    return v != nullptr && v[0] != '\0' && v[0] != '0';
 }
 
 double elapsed_ms(std::chrono::steady_clock::time_point a, std::chrono::steady_clock::time_point b) {
@@ -227,20 +230,35 @@ void ckpt_test_point(int point) {
 struct VramSlot { void* p = nullptr; size_t n = 0; uint64_t tag = 0, used = 0; int dev = -1; };
 struct VramSlots { std::vector<VramSlot> s; uint64_t clock = 0, next_tag = 0; };
 VramSlots& vram_slots() { static VramSlots v; return v; }
+int parse_env_int_clamped(const char* name, int fallback, int lo, int hi) {
+    const char* v = std::getenv(name);
+    if (v == nullptr || v[0] == '\0') return fallback;
+    errno = 0;
+    char* end = nullptr;
+    const long parsed = std::strtol(v, &end, 10);
+    if (end == v || errno == ERANGE) return fallback;
+    while (*end == ' ' || *end == '\t' || *end == '\r' || *end == '\n') ++end;
+    if (*end != '\0') return fallback;
+    if (parsed < lo) return lo;
+    if (parsed > hi) return hi;
+    return static_cast<int>(parsed);
+}
 int vram_slots_n() {
-    const char* v = std::getenv("STRATA_CKPT_VRAM_SLOTS");
-    return v ? std::max(0, std::min(16, std::atoi(v))) : 0;
+    return parse_env_int_clamped("STRATA_CKPT_VRAM_SLOTS", 0, 0, 16);
 }
 // a slot for `n` bytes on `dev`: a free one, a new one if VRAM allows, else the least recently used (nullptr: none)
 VramSlot* vram_slot_for(size_t n, int dev) {
+    const int limit = vram_slots_n();
+    if (n == 0 || limit <= 0) return nullptr;
     VramSlots& v = vram_slots();
     VramSlot* best = nullptr;
     for (VramSlot& x : v.s)
         if (x.dev == dev && x.n == n && (best == nullptr || x.used < best->used)) best = &x;
-    if ((int) v.s.size() < vram_slots_n()) {
+    if ((int) v.s.size() < limit) {
         size_t fr = 0, tot = 0;
         constexpr size_t kHeadroom = (size_t) 3 << 29;
         if (cudaMemGetInfo(&fr, &tot) == cudaSuccess && fr > kHeadroom && fr - kHeadroom > n) {
+            if (v.s.capacity() < static_cast<size_t>(limit)) v.s.reserve(static_cast<size_t>(limit));
             VramSlot x;
             if (cudaMalloc(&x.p, n) == cudaSuccess) { x.n = n; x.dev = dev; v.s.push_back(x); return &v.s.back(); }
         }
@@ -345,8 +363,16 @@ bool checkpoint_save(ConversationCheckpoint& c, const SessionState& ss, const Mo
     const bool ready = c.gdn.size() == z.gdn;   // (a pooled checkpoint's pages are in; a fresh vector faults them all)
     const auto r0 = std::chrono::steady_clock::now();
     const long rf0 = atr ? conversation_trace::thread_minflt() : 0;
-    c.gdn.resize(z.gdn); c.ple.resize(ss.ple_hist ? z.ple : 0);
-    c.tails.resize(layers * z.tail); c.dead.resize(layers * z.dead); c.block_pos.resize(layers * z.block_pos);
+    c.dev_tag = 0;   // clear any stale VRAM slot tag from recycled checkpoint storage before save
+    const size_t ple_bytes = ss.ple_hist ? z.ple : 0;
+    const size_t tail_bytes = layers * z.tail;
+    const size_t dead_bytes = layers * z.dead;
+    const size_t bpos_bytes = layers * z.block_pos;
+    if (c.gdn.size() != z.gdn) c.gdn.resize(z.gdn);
+    if (c.ple.size() != ple_bytes) c.ple.resize(ple_bytes);
+    if (c.tails.size() != tail_bytes) c.tails.resize(tail_bytes);
+    if (c.dead.size() != dead_bytes) c.dead.resize(dead_bytes);
+    if (c.block_pos.size() != bpos_bytes) c.block_pos.resize(bpos_bytes);
     if (atr) std::fprintf(stderr, "strata parktrace: save vectors %s, resize %.2f ms, %ld faults, gdn %zu MB at %p (%s)\n", ready ? "ready" : "fresh",
         elapsed_ms(r0, std::chrono::steady_clock::now()),
         conversation_trace::thread_minflt() - rf0, c.gdn.size() >> 20, (const void*) c.gdn.data(), conversation_trace::where(c.gdn.data()));
@@ -445,6 +471,7 @@ bool checkpoint_save(ConversationCheckpoint& c, const SessionState& ss, const Mo
     }
     const auto s0 = std::chrono::steady_clock::now();
     const bool ok = [&] {
+        if (ple_bytes == 0 && tail_bytes == 0 && dead_bytes == 0 && bpos_bytes == 0) return true;
         // STRATA_CKPT_GATHER=1: the small vectors through one device gather and one copy (else one copy each)
         if (ckpt_gather_on()) {
             const int r = ckpt_gather_small(c, ss, z, layers, error);
@@ -492,7 +519,7 @@ bool conversation_checkpoint_restore(const ConversationCheckpoint& c, SessionSta
     if (!conversation_session_sizes(g, ss, z, error)) return false;
     if (!sync(error)) return false;   // the copies below no longer ride the legacy stream's implicit ordering
     bool from_slot = false;
-    if (c.dev_tag != 0) {
+    if (c.dev_tag != 0 && !c.gdn.empty()) {
         // STRATA_CKPT_VRAM_SLOTS (#6075): looked up and read under the lock a save holds while it takes or refills a slot
         CkptAsync& a = ckpt_async();
         std::lock_guard<std::mutex> lk(a.mu);
@@ -530,6 +557,7 @@ bool conversation_checkpoint_restore(const ConversationCheckpoint& c, SessionSta
             return false;
     }
     set_ple_prev_from_ids(ss, c.ids);
+    if (!qguard.armed) return true;
     qguard.armed = false;
     return sync_private_stream(error);
 }
@@ -546,7 +574,16 @@ bool conversation_checkpoint_copy(const SessionState& from, SessionState& to, co
     if (zf.gdn != zt.gdn || zf.tail != zt.tail || zf.dead != zt.dead || zf.block_pos != zt.block_pos ||
         owned_qsa(from) != owned_qsa(to) || (from.ple_hist != nullptr) != (to.ple_hist != nullptr))
         return fail(error, "direct copy between differently carved sessions");
-    auto acopy = [&](void* dst, const void* src, size_t bytes) { return copy(dst, src, bytes, error, queued); };
+    if (&from == &to) {
+        set_ple_prev_from_ids(to, ids);
+        return true;
+    }
+    PrivateStreamGuard cguard;
+    auto acopy = [&](void* dst, const void* src, size_t bytes) {
+        if (!bytes || dst == src) return true;
+        if (!queued) cguard.armed = true;
+        return copy(dst, src, bytes, error, true);
+    };
     if (!acopy(to.gdn_state, from.gdn_state, zf.gdn) ||
         !acopy(to.ple_hist, from.ple_hist, from.ple_hist ? zf.ple : 0)) return false;
     const size_t pooled_row = ids.empty() ? 0 : ids.size() / strata::kernels::qsa_real_shapes().idx_block;
@@ -558,7 +595,9 @@ bool conversation_checkpoint_copy(const SessionState& from, SessionState& to, co
         if (!ids.empty() && !acopy(b.idx_pooled + pooled_row * g.idx_key_dim, a.idx_dead, zf.dead)) return false;
     }
     set_ple_prev_from_ids(to, ids);
-    return true;
+    if (queued || !cguard.armed) return true;
+    cguard.armed = false;
+    return sync_private_stream(error);
 }
 
 #include "conversation_state_snapshot.inl"

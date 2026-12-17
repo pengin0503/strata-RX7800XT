@@ -79,10 +79,16 @@ struct ValidationResult {
 
   std::string summary() const {
     if (ok) return "OK";
-    std::string out;
+    std::size_t total = 0;
     for (std::size_t i = 0; i < errors.size(); ++i) {
-      if (i > 0) out += "; ";
-      out += errors[i].key + ": " + errors[i].message;
+      if (i > 0) total += 2;
+      total += errors[i].key.size() + 2 + errors[i].message.size();
+    }
+    std::string out;
+    out.reserve(total);
+    for (std::size_t i = 0; i < errors.size(); ++i) {
+      if (i > 0) out.append("; ");
+      out.append(errors[i].key).append(": ").append(errors[i].message);
     }
     return out;
   }
@@ -198,8 +204,7 @@ inline bool parse_yarn_target_ctx_str(std::string_view raw, uint32_t& out_ctx) n
   return false;
 }
 
-inline std::vector<std::string> split_delim_list(std::string_view raw, char delim) {
-  std::vector<std::string> items;
+inline void append_delim_list(std::string_view raw, char delim, std::vector<std::string>& items) {
   std::size_t start = 0;
   while (start <= raw.size()) {
     const std::size_t pos = raw.find(delim, start);
@@ -209,6 +214,11 @@ inline std::vector<std::string> split_delim_list(std::string_view raw, char deli
     if (pos == std::string_view::npos) break;
     start = pos + 1;
   }
+}
+
+inline std::vector<std::string> split_delim_list(std::string_view raw, char delim) {
+  std::vector<std::string> items;
+  append_delim_list(raw, delim, items);
   return items;
 }
 
@@ -279,18 +289,23 @@ inline ValidationResult validate_config(const Track14RuntimeConfig& cfg) {
   return res;
 }
 
-inline EnvParseResult parse_config_from_env(const EnvMap& env) {
+namespace detail {
+
+template <typename LookupFn>
+inline EnvParseResult parse_config_from_lookup(LookupFn&& lookup) {
   EnvParseResult out;
   auto& cfg = out.config;
   auto& val = out.validation;
 
   auto parse_flag = [&](const char* key, bool& dst) {
-    const auto it = env.find(key);
-    if (it == env.end()) return;
+    std::string_view raw;
+    if (!lookup(key, raw)) return;
     bool parsed = false;
-    if (!detail::parse_bool_strict(it->second, parsed)) {
-      val.add_error(ValidationErrorCode::InvalidBooleanFlag, key,
-                    "Invalid boolean value: '" + it->second + "'.");
+    if (!parse_bool_strict(raw, parsed)) {
+      std::string msg;
+      msg.reserve(25u + raw.size());
+      msg.append("Invalid boolean value: '").append(raw).append("'.");
+      val.add_error(ValidationErrorCode::InvalidBooleanFlag, key, std::move(msg));
       return;
     }
     dst = parsed;
@@ -306,37 +321,30 @@ inline EnvParseResult parse_config_from_env(const EnvMap& env) {
   parse_flag("STRATA_KV_FP8", cfg.kv_fp8_requested);
   parse_flag("STRATA_MIX_TREE_VERIFY", cfg.tree_verify_requested);
 
-  if (const auto it = env.find("STRATA_DRIVE_TEMP"); it != env.end()) cfg.drive_temp_path = it->second;
-  if (const auto it = env.find("STRATA_LORA_ADAPTERS"); it != env.end()) {
-    auto items = detail::split_comma_list(it->second);
-    cfg.lora_adapters.insert(cfg.lora_adapters.end(),
-                             std::make_move_iterator(items.begin()),
-                             std::make_move_iterator(items.end()));
-  }
-  if (const auto it = env.find("STRATA_MIX_LORAS"); it != env.end()) {
-    auto items = detail::split_semicolon_list(it->second);
-    cfg.lora_adapters.insert(cfg.lora_adapters.end(),
-                             std::make_move_iterator(items.begin()),
-                             std::make_move_iterator(items.end()));
-  }
-  if (const auto it = env.find("STRATA_MIX_SAMPLER_PRESET");
-      it != env.end() && !detail::trim_view(it->second).empty()) {
+  std::string_view raw_val;
+  if (lookup("STRATA_DRIVE_TEMP", raw_val)) cfg.drive_temp_path.assign(raw_val);
+  if (lookup("STRATA_LORA_ADAPTERS", raw_val)) append_delim_list(raw_val, ',', cfg.lora_adapters);
+  if (lookup("STRATA_MIX_LORAS", raw_val)) append_delim_list(raw_val, ';', cfg.lora_adapters);
+  if (lookup("STRATA_MIX_SAMPLER_PRESET", raw_val) && !trim_view(raw_val).empty()) {
     SamplerPreset preset = SamplerPreset::ExactGreedy;
-    if (!detail::parse_sampler_preset_str(it->second, preset)) {
-      val.add_error(ValidationErrorCode::InvalidSamplerPreset, "STRATA_MIX_SAMPLER_PRESET",
-                    "Invalid sampler preset '" + it->second +
-                        "'; expected exact_greedy, code_json, ja_chat, or think_reasoning.");
+    if (!parse_sampler_preset_str(raw_val, preset)) {
+      std::string msg;
+      msg.reserve(90u + raw_val.size());
+      msg.append("Invalid sampler preset '").append(raw_val)
+         .append("'; expected exact_greedy, code_json, ja_chat, or think_reasoning.");
+      val.add_error(ValidationErrorCode::InvalidSamplerPreset, "STRATA_MIX_SAMPLER_PRESET", std::move(msg));
     } else {
       cfg.sampler_preset = preset;
     }
   }
-  if (const auto it = env.find("STRATA_MIX_YARN_TARGET_CTX");
-      it != env.end() && !detail::trim_view(it->second).empty()) {
+  if (lookup("STRATA_MIX_YARN_TARGET_CTX", raw_val) && !trim_view(raw_val).empty()) {
     uint32_t target_ctx = 262144u;
-    if (!detail::parse_yarn_target_ctx_str(it->second, target_ctx)) {
-      val.add_error(ValidationErrorCode::InvalidYarnTargetCtx, "STRATA_MIX_YARN_TARGET_CTX",
-                    "Invalid YaRN target context '" + it->second +
-                        "'; expected 262144, 524288, or 1048576.");
+    if (!parse_yarn_target_ctx_str(raw_val, target_ctx)) {
+      std::string msg;
+      msg.reserve(68u + raw_val.size());
+      msg.append("Invalid YaRN target context '").append(raw_val)
+         .append("'; expected 262144, 524288, or 1048576.");
+      val.add_error(ValidationErrorCode::InvalidYarnTargetCtx, "STRATA_MIX_YARN_TARGET_CTX", std::move(msg));
     } else {
       cfg.yarn_target_ctx = target_ctx;
     }
@@ -347,6 +355,32 @@ inline EnvParseResult parse_config_from_env(const EnvMap& env) {
     if (!val.has_error(err.code)) val.add_error(err.code, err.key, err.message);
   }
   return out;
+}
+
+inline const char* getenv_dynamic(const char* key) noexcept {
+#if defined(_MSC_VER)
+#pragma warning(push)
+#pragma warning(disable : 4996)
+#endif
+  return std::getenv(key);
+#if defined(_MSC_VER)
+#pragma warning(pop)
+#endif
+}
+
+}  // namespace detail
+
+inline EnvParseResult parse_config_from_env(const EnvMap& env) {
+  if (env.empty()) return EnvParseResult{};
+  std::string key_buf;
+  key_buf.reserve(40);
+  return detail::parse_config_from_lookup([&](const char* key, std::string_view& out_val) -> bool {
+    key_buf.assign(key);
+    const auto it = env.find(key_buf);
+    if (it == env.end()) return false;
+    out_val = it->second;
+    return true;
+  });
 }
 
 inline EnvMap read_known_process_env() {
@@ -360,21 +394,19 @@ inline EnvMap read_known_process_env() {
   EnvMap env;
   env.reserve(sizeof(kKnownKeys) / sizeof(kKnownKeys[0]));
   for (const char* key : kKnownKeys) {
-#if defined(_MSC_VER)
-#pragma warning(push)
-#pragma warning(disable : 4996)
-#endif
-    const char* value = std::getenv(key);
-#if defined(_MSC_VER)
-#pragma warning(pop)
-#endif
+    const char* value = detail::getenv_dynamic(key);
     if (value != nullptr) env.emplace(key, std::string(value));
   }
   return env;
 }
 
 inline EnvParseResult parse_config_from_process_env() {
-  return parse_config_from_env(read_known_process_env());
+  return detail::parse_config_from_lookup([](const char* key, std::string_view& out_val) noexcept -> bool {
+    const char* value = detail::getenv_dynamic(key);
+    if (value == nullptr) return false;
+    out_val = value;
+    return true;
+  });
 }
 
 struct TurnBeginResult {
@@ -501,10 +533,15 @@ class Track14RuntimeFacade {
     return out;
   }
 
-  SpeculativeProposal propose_speculative_step(
-      int max_k = CompositeDrafterPolicy::kMaxDraftLen) const {
-    SpeculativeProposal prop;
-    if (!config_.enable_composite_drafter) return prop;
+  void propose_speculative_step_into(
+      int max_k,
+      SpeculativeProposal& prop) const {
+    prop.decision = CompositeDrafterPolicy::Decision{};
+    prop.suffix_match.match_len = 0;
+    prop.suffix_match.draft_tokens.clear();
+    prop.proposed_tokens.clear();
+    prop.tree_verify_allowed = CompositeDrafterPolicy::kAllowTreeVerify;
+    if (!config_.enable_composite_drafter) return;
 
     const int capped_k = std::clamp(max_k, CompositeDrafterPolicy::kMinDraftLen,
                                     CompositeDrafterPolicy::kMaxDraftLen);
@@ -520,19 +557,32 @@ class Track14RuntimeFacade {
       prop.proposed_tokens.assign(prop.suffix_match.draft_tokens.begin(),
                                   prop.suffix_match.draft_tokens.begin() + static_cast<std::ptrdiff_t>(take));
     }
+  }
+
+  SpeculativeProposal propose_speculative_step(
+      int max_k = CompositeDrafterPolicy::kMaxDraftLen) const {
+    SpeculativeProposal prop;
+    propose_speculative_step_into(max_k, prop);
     return prop;
   }
 
   template <typename Rng>
-  VerifyStepResult verify_and_observe_step(
+  void verify_and_observe_step_into(
       DrafterKind drafter_used,
       const std::vector<TokenId>& draft_tokens,
       const std::vector<std::vector<float>>& draft_probs,
       const std::vector<std::vector<float>>& target_probs,
-      Rng& rng) {
-    VerifyStepResult out;
+      Rng& rng,
+      VerifyStepResult& out) {
     out.drafter_used = drafter_used;
     out.proposed_k = static_cast<int>(draft_tokens.size());
+    out.speculative.tokens.clear();
+    out.speculative.num_accepted = 0;
+    out.speculative.all_accepted = false;
+    out.speculative.rejected_index = -1;
+    out.think_steps.clear();
+    out.think_close_triggered = false;
+    out.triggered_think_result = ThinkStepResult{};
 
     if (config_.enable_lossless_sampler) {
       out.speculative = LosslessSampler::speculative_verify_probs(
@@ -581,6 +631,17 @@ class Track14RuntimeFacade {
     }
     ++verify_steps_;
     emitted_tokens_ += static_cast<uint64_t>(out.speculative.tokens.size());
+  }
+
+  template <typename Rng>
+  VerifyStepResult verify_and_observe_step(
+      DrafterKind drafter_used,
+      const std::vector<TokenId>& draft_tokens,
+      const std::vector<std::vector<float>>& draft_probs,
+      const std::vector<std::vector<float>>& target_probs,
+      Rng& rng) {
+    VerifyStepResult out;
+    verify_and_observe_step_into(drafter_used, draft_tokens, draft_probs, target_probs, rng, out);
     return out;
   }
 

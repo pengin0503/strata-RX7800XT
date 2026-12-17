@@ -25,6 +25,7 @@ export const GUARD_LIMITS = Object.freeze({
 
 const SEARCH_TOOLS = new Set(['web_search']);
 const SEARCH_FAILED = /web search is limited|search could not reach|could not reach the internet|WEB_RATE_LIMITED|WEB_PROVIDER_ERROR|did not accept the key|too many searches/i;
+const NON_SPACE_RE = /\S/;
 const MAX_GOAL_SEEN = 10_000;
 const MAX_GOAL_BY_CALL = 5_000;
 
@@ -37,7 +38,7 @@ const NOTES = {
   'work-only': 'The assistant stopped without a final answer. Its tool results are in the work log. Say “continue” to pick up from there.',
   'repeated-work': 'The assistant kept getting the same tool result, so Strata stopped this run. The work is kept. Say “continue” with the next step.',
   'no-progress': 'The assistant went several steps without a new result, so Strata stopped this run. The work is kept. Say “continue” with the next step.',
-  'repeated-thinking': 'The assistant kept repeating the same reasoning, so Strata stopped this run. Say “continue” with the next step.',
+  'repeated-thinking': 'The assistant kept repeating the same reasoning, so Strata stopped this run. The work is kept. Say “continue” with the next step.',
   'recovery-limit': 'Strata stopped after two attempts to recover the reply. Any work already finished is kept. Say “continue” to go on.',
   'goal-failures': 'This goal kept running into the same errors, so I paused it. Look at the last steps, fix what is in the way, then resume the goal.',
 };
@@ -49,7 +50,50 @@ export function guardNote(reason) {
   return text ? { type: 'delta', own: true, text: `\n\n${text}`, key: text, noteReason: reason } : null;
 }
 
+/**
+ * Advance the incremental line-start matcher for /(?:^|\n)[ \t]{0,3}1[.)][ \t]+\S/g over `chunk`.
+ * States:
+ *   0..3 : saw `state` leading spaces/tabs on the current line
+ *   4    : saw [ \t]{0,3}1
+ *   5    : saw [ \t]{0,3}1[.)]
+ *   6    : saw [ \t]{0,3}1[.)][ \t]+
+ *  -1    : current line cannot match (or already matched); waiting for '\n'
+ */
+function scanRewriteMatches(chunk, state) {
+  let matches = 0;
+  for (let i = 0; i < chunk.length; i++) {
+    const code = chunk.charCodeAt(i);
+    if (code === 10) { // '\n'
+      state = 0;
+      continue;
+    }
+    if (state === -1) continue;
+    if (state <= 3) {
+      if (code === 32 || code === 9) { // ' ' or '\t'
+        state = state < 3 ? state + 1 : -1;
+      } else if (code === 49) { // '1'
+        state = 4;
+      } else {
+        state = -1;
+      }
+    } else if (state === 4) {
+      state = (code === 46 || code === 41) ? 5 : -1; // '.' or ')'
+    } else if (state === 5) {
+      state = (code === 32 || code === 9) ? 6 : -1;
+    } else { // state === 6
+      if (code === 32 || code === 9) continue;
+      if ((code > 32 && code < 127) || (code >= 127 && NON_SPACE_RE.test(chunk[i]))) {
+        matches += 1;
+      }
+      state = -1;
+    }
+  }
+  return { matches, state };
+}
+
 export class TurnGuard {
+  #lineState = 0;
+
   /**
    * @param {{plan?: boolean, limits?: Partial<typeof GUARD_LIMITS>}} [options]
    */
@@ -67,12 +111,13 @@ export class TurnGuard {
   /** A tool card frame (`agent-tool`). Counts a search once, when it has finished. Returns the reason to stop, or null. */
   card(tool) {
     if (this.reason || !tool || !SEARCH_TOOLS.has(tool.name)) return this.reason;
-    const done = tool.state === 'done' || tool.state === 'error' || tool.state === 'denied';
+    const state = tool.state;
+    const done = state === 'done' || state === 'error' || state === 'denied';
     const id = tool.id ?? tool.callId;
     if (!done || id === undefined || this.seen.has(id)) return this.reason;
     this.seen.add(id);
     this.searches += 1;
-    const failed = tool.state === 'error' || SEARCH_FAILED.test(String(tool.result ?? ''));
+    const failed = state === 'error' || SEARCH_FAILED.test(typeof tool.result === 'string' ? tool.result : String(tool.result ?? ''));
     if (failed) { this.failedInARow += 1; this.failedTotal += 1; } else this.failedInARow = 0;
     if (this.failedInARow >= this.limits.failedSearches) return this.#fire('searches-failed');
     if (this.searches >= (this.plan ? this.limits.searchesPlan : this.limits.searchesTurn)) return this.#fire(this.failedTotal >= this.searches / 2 ? 'searches-failed' : 'searches');
@@ -83,9 +128,16 @@ export class TurnGuard {
   text(delta) {
     if (this.reason || !this.plan || !delta) return this.reason;
     this.written += delta;
-    if (this.written.length > 200_000) this.written = this.written.slice(-100_000);
-    if (!delta.includes('\n') && !/\d[.)]\s/.test(delta)) return this.reason;
-    this.rewrites = (this.written.match(/(?:^|\n)[ \t]{0,3}1[.)][ \t]+\S/g) ?? []).length;
+    if (this.written.length > 200_000) {
+      this.written = this.written.slice(-100_000);
+      const rescanned = scanRewriteMatches(this.written, 0);
+      this.rewrites = rescanned.matches;
+      this.#lineState = rescanned.state;
+    } else {
+      const step = scanRewriteMatches(delta, this.#lineState);
+      this.rewrites += step.matches;
+      this.#lineState = step.state;
+    }
     if (this.rewrites >= this.limits.planRewrites) return this.#fire('rewrites');
     return this.reason;
   }
@@ -124,13 +176,14 @@ export class GoalGuard {
   /** A tool card frame (`agent-tool`), counted once when it has finished. Returns the reason to stop, or null. */
   card(tool) {
     if (this.reason || !tool) return this.reason;
-    const done = tool.state === 'done' || tool.state === 'error' || tool.state === 'denied';
+    const state = tool.state;
+    const done = state === 'done' || state === 'error' || state === 'denied';
     const id = tool.id ?? tool.callId;
     if (!done || id === undefined || this.seen.has(id)) return this.reason;
     if (this.seen.size >= MAX_GOAL_SEEN) this.seen.delete(this.seen.values().next().value);
     this.seen.add(id);
-    if (tool.state === 'denied') return this.reason;
-    if (tool.state !== 'error') { this.failedInARow = 0; return this.reason; }
+    if (state === 'denied') return this.reason;
+    if (state !== 'error') { this.failedInARow = 0; return this.reason; }
     this.failedInARow += 1; this.failedTotal += 1;
     let key;
     try { key = `${tool.name}\u0000${JSON.stringify(tool.args ?? null)}`; } catch { key = `${tool.name}\u0000?`; }

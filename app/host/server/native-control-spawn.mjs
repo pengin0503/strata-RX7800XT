@@ -11,6 +11,11 @@ import { engineRefusal } from './engine-version.mjs';
 import { loadOptinFlags } from './rx7800xt/optin-control.mjs';
 
 const MAX_MCP_BUFFER_BYTES = 16 * 1024 * 1024;
+const DIGITS_ONLY_RE = /^[0-9]+$/;
+const STARTUP_WAIT_EXPIRED_RE = /startup_wait_expired|runtime operation wait expired/i;
+const ACCESS_DENIED_RE = /PermissionError|access is denied|EACCES/i;
+const OFFICIAL_STRATA_REMOTE_RE = /^https:\/\/github\.com\/Niko1221\/Strata(?:\.git)?\s*$/;
+const CUDA_ENV_KEYS = ['CUDA_HOME', 'CUDA_PATH'];
 
 export function sleep(ms) {
   return new Promise(resolve => {
@@ -21,7 +26,8 @@ export function sleep(ms) {
 
 export function safeReadJson(path, fallback = {}) {
   try {
-    const parsed = JSON.parse(readFileSync(path, 'utf8').replace(/^\uFEFF/, ''));
+    const raw = readFileSync(path, 'utf8');
+    const parsed = JSON.parse(raw.charCodeAt(0) === 0xFEFF ? raw.slice(1) : raw);
     if (parsed === null && fallback !== null) return fallback;
     if (Array.isArray(fallback) && !Array.isArray(parsed)) return fallback;
     if (fallback && typeof fallback === 'object' && !Array.isArray(fallback) && (!parsed || typeof parsed !== 'object' || Array.isArray(parsed))) {
@@ -35,14 +41,21 @@ export function safeReadJson(path, fallback = {}) {
 
 const RX7800XT_DISPLAY_CAP_MIB = 15360;
 const CAP_KEYS = ['STRATA_VRAM_CAP_MIB', 'STRATA_HIP_SAFE_CAP_MIB', 'STRATA_SAFE_HIP_CAP_MIB'];
+const CAP_KEYS_SET = new Set(CAP_KEYS);
 
 /** Respect explicit caps, including the launcher's verified headless pair. Defaults alone cannot prove headless. */
 export function linuxRocmCapEnv(env, useDisplayDefault) {
-  const valid = CAP_KEYS.map(key => String(env[key] ?? '').trim())
-    .filter(value => /^[0-9]+$/.test(value))
-    .map(Number).filter(value => value > 0 && value <= 1048576);
-  if (!valid.length && !useDisplayDefault) return {};
-  const cap = String(valid.length ? Math.min(...valid) : RX7800XT_DISPLAY_CAP_MIB);
+  let minCap = Infinity;
+  for (let i = 0; i < CAP_KEYS.length; i++) {
+    const raw = env[CAP_KEYS[i]];
+    if (raw === undefined || raw === null) continue;
+    const value = String(raw).trim();
+    if (!DIGITS_ONLY_RE.test(value)) continue;
+    const num = Number(value);
+    if (num > 0 && num <= 1048576 && num < minCap) minCap = num;
+  }
+  if (minCap === Infinity && !useDisplayDefault) return {};
+  const cap = String(minCap !== Infinity ? minCap : RX7800XT_DISPLAY_CAP_MIB);
   return { STRATA_VRAM_CAP_MIB: cap, STRATA_HIP_SAFE_CAP_MIB: cap };
 }
 
@@ -83,6 +96,10 @@ export const LINUX_ROCM_RX7800XT_DEFAULTS = Object.freeze({
   STRATA_GDN_VGPR_VERIFY: '0',
 });
 
+const LINUX_ROCM_NON_CAP_DEFAULTS = Object.freeze(
+  Object.entries(LINUX_ROCM_RX7800XT_DEFAULTS).filter(([key]) => !CAP_KEYS_SET.has(key)),
+);
+
 /** Propagate ROCm/HIP and optional CUDA library/binary paths plus verified RX 7800 XT ROCm defaults on Linux launches without clobbering user env. */
 export function linuxRocmEnv(baseEnv, { backend = null } = {}) {
   if (process.platform !== 'linux' || !baseEnv || typeof baseEnv !== 'object') return baseEnv;
@@ -90,8 +107,9 @@ export function linuxRocmEnv(baseEnv, { backend = null } = {}) {
   delete next.GPU_MAX_HW_QUEUES;
   delete next.HSA_OVERRIDE_GFX_VERSION;
   if (baseEnv.STRATA_RX7800XT_AUTO_OPT !== '0') {
-    for (const [key, value] of Object.entries(LINUX_ROCM_RX7800XT_DEFAULTS)) {
-      if (!CAP_KEYS.includes(key) && next[key] === undefined) next[key] = value;
+    for (let i = 0; i < LINUX_ROCM_NON_CAP_DEFAULTS.length; i++) {
+      const [key, value] = LINUX_ROCM_NON_CAP_DEFAULTS[i];
+      if (next[key] === undefined) next[key] = value;
     }
     // Generic control processes may later launch CUDA or CPU. Only a known
     // HIP server gets the implicit cap here; Terminal also checks its backend.
@@ -109,18 +127,27 @@ export function linuxRocmEnv(baseEnv, { backend = null } = {}) {
     try { if (existsSync('/opt/rocm')) rocm = '/opt/rocm'; } catch { /* ignore */ }
   }
   const cudaCandidates = [];
-  for (const key of ['CUDA_HOME', 'CUDA_PATH']) {
-    const val = typeof next[key] === 'string' ? next[key].trim() : '';
+  for (let i = 0; i < CUDA_ENV_KEYS.length; i++) {
+    const val = typeof next[CUDA_ENV_KEYS[i]] === 'string' ? next[CUDA_ENV_KEYS[i]].trim() : '';
     if (val && !cudaCandidates.includes(val)) cudaCandidates.push(val);
   }
-  try { if (existsSync('/usr/local/cuda') && !cudaCandidates.includes('/usr/local/cuda')) cudaCandidates.push('/usr/local/cuda'); } catch { /* ignore */ }
+  if (!cudaCandidates.includes('/usr/local/cuda')) {
+    try { if (existsSync('/usr/local/cuda')) cudaCandidates.push('/usr/local/cuda'); } catch { /* ignore */ }
+  }
+  const pathSets = new Map();
   const ensureList = (key, dir) => {
+    let set = pathSets.get(key);
+    if (!set) {
+      const current = typeof next[key] === 'string' ? next[key] : '';
+      set = new Set(current ? current.split(delimiter).filter(Boolean) : []);
+      pathSets.set(key, set);
+    }
+    if (set.has(dir)) return;
     try {
       if (!existsSync(dir)) return;
     } catch { return; }
+    set.add(dir);
     const current = typeof next[key] === 'string' ? next[key] : '';
-    const parts = current ? current.split(delimiter).filter(Boolean) : [];
-    if (parts.includes(dir)) return;
     next[key] = current ? `${current}${delimiter}${dir}` : dir;
   };
   if (rocm) {
@@ -285,9 +312,11 @@ export async function freePort(requested, modelPort, instances) {
   const base = Number(requested ?? configured ?? 18500);
   if (!Number.isInteger(base) || base < 1024 || base > 65535) throw new Error('Choose a port from 1024 to 65535.');
   const allow8080 = Number(requested) === 8080 || configured === 8080;
+  const usedPorts = new Set();
+  for (const inst of instances.values()) usedPorts.add(inst.port);
   for (let port = base; port <= Math.min(65535, base + 20); port++) {
     if (!allow8080 && port === 8080) continue;
-    if ([...instances.values()].some(i => i.port === port)) {
+    if (usedPorts.has(port)) {
       if (requested) throw new Error('This private engine port is already in use. Choose another model server port in Settings → General, or stop the other program.');
       continue;
     }
@@ -323,11 +352,19 @@ export function createMcpClient({
   repo, python, modelPort, currentModelsFolder,
   jobs, isClosing, append, setSnapshotError, updateLog,
 }) {
-  let child = null, seq = 0, buffer = '', definitions = [], connecting = null, installStart = null, mcpIdleTimer = null;
+  let child = null, seq = 0, buffer = '', definitions = [], definitionNames = new Set(), connecting = null, installStart = null, mcpIdleTimer = null;
   const pending = new Map();
 
   function clearMcpIdle() {
     if (mcpIdleTimer) { clearTimeout(mcpIdleTimer); mcpIdleTimer = null; }
+  }
+
+  function hasRunningInstall() {
+    if (installStart) return true;
+    for (const j of jobs.values()) {
+      if (j.kind === 'install' && j.state === 'running') return true;
+    }
+    return false;
   }
 
   function touchMcpIdle() {
@@ -335,8 +372,7 @@ export function createMcpClient({
     if (!child || isClosing() || !(mcpIdleMs > 0)) return;
     mcpIdleTimer = setTimeout(() => {
       mcpIdleTimer = null;
-      const installRunning = !!installStart || [...jobs.values()].some(j => j.kind === 'install' && j.state === 'running');
-      if (pending.size === 0 && !connecting && !installRunning) disconnect();
+      if (pending.size === 0 && !connecting && !hasRunningInstall()) disconnect();
       else if (child && !isClosing()) touchMcpIdle();
     }, mcpIdleMs);
     mcpIdleTimer.unref?.();
@@ -375,6 +411,7 @@ export function createMcpClient({
     const proc = child;
     child = null;
     definitions = [];
+    definitionNames = new Set();
     buffer = '';
     for (const p of pending.values()) {
       clearTimeout(p.alarm);
@@ -429,10 +466,16 @@ export function createMcpClient({
         buffer = buffer.slice(-65536);
         append('control', 'MCP stdout buffer exceeded limit; truncated malformed output.');
       }
-      let end;
-      while ((end = buffer.indexOf('\n')) >= 0) {
-        const line = buffer.slice(0, end).trim();
-        buffer = buffer.slice(end + 1);
+      const lastNl = buffer.lastIndexOf('\n');
+      if (lastNl < 0) return;
+      const chunkText = buffer.slice(0, lastNl);
+      buffer = buffer.slice(lastNl + 1);
+      let start = 0, end;
+      while (start <= chunkText.length) {
+        end = chunkText.indexOf('\n', start);
+        const rawLine = end < 0 ? chunkText.slice(start) : chunkText.slice(start, end);
+        start = end < 0 ? chunkText.length + 1 : end + 1;
+        const line = rawLine.trim();
         if (!line) continue;
         let message;
         try { message = JSON.parse(line); } catch { continue; }
@@ -460,6 +503,7 @@ export function createMcpClient({
         clearMcpIdle();
         child = null;
         definitions = [];
+        definitionNames = new Set();
         for (const p of pending.values()) {
           clearTimeout(p.alarm);
           p.reject(new Error('Strata control stopped. Python 3.10 or newer is required.'));
@@ -475,6 +519,11 @@ export function createMcpClient({
       client.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) + '\n');
       const listed = await send('tools/list', {});
       definitions = Array.isArray(listed?.tools) ? listed.tools : [];
+      definitionNames = new Set();
+      for (let i = 0; i < definitions.length; i++) {
+        const dName = definitions[i]?.name;
+        if (typeof dName === 'string') definitionNames.add(dName);
+      }
       touchMcpIdle();
     } catch (error) {
       if (child === client) disconnect();
@@ -484,7 +533,7 @@ export function createMcpClient({
 
   async function mcpCall(name, args = {}) {
     await connect();
-    if (!definitions.some(d => d.name === name)) {
+    if (!definitionNames.has(name)) {
       throw new Error(`This Strata installation does not support ${name}. Update the installation first.`);
     }
     const result = await send('tools/call', { name, arguments: args }, 120000);
@@ -538,7 +587,8 @@ export async function startPackagedInstance({
   let startWait = startWaitFor(config, entry, args.model);
   if (!noSplit && drafts?.split === true) startWait = Math.min(startWaitCeiling(), Math.max(startWait, 600));
   if (startWait + 60 > Math.max(900, Number(cfg.engine_ready_s) || 0)) cfg.engine_ready_s = startWait + 60;
-  const used = new Set([...instances.values()].map(i => i.profile));
+  const used = new Set();
+  for (const inst of instances.values()) used.add(inst.profile);
   let slot = 1;
   while (used.has('app-' + slot)) slot++;
   instance.profile = 'app-' + slot;
@@ -575,7 +625,7 @@ export async function startPackagedInstance({
     return String(e?.message ?? e ?? '') + out;
   };
   const stillLoading = async e => {
-    if (!/startup_wait_expired|runtime operation wait expired/i.test(safeErrorText(e))) return false;
+    if (!STARTUP_WAIT_EXPIRED_RE.test(safeErrorText(e))) return false;
     if (!instance.profile || typeof control.status !== 'function' || job.state !== 'running') return false;
     try { const st = await control.status(instance.profile); return st?.state === 'starting' || st?.state === 'ready'; } catch { return false; }
   };
@@ -587,7 +637,7 @@ export async function startPackagedInstance({
     await started;
   } catch (firstError) {
     let error = firstError;
-    const isAccess = e => /PermissionError|access is denied|EACCES/i.test(safeErrorText(e));
+    const isAccess = e => ACCESS_DENIED_RE.test(safeErrorText(e));
     if (isAccess(error) && typeof control.repairAccess === 'function' && job.state === 'running') {
       await control.repairAccess();
       append(id, 'Strata repaired access to its own files; starting again.');
@@ -641,6 +691,7 @@ export function createUpdateRunner({
   operation, updateSummary,
 }) {
   const RESUME_MAX_AGE_MS = 2 * 60 * 60 * 1000;
+  const componentKindsSet = new Set(COMPONENT_KINDS);
   const appInstalledFor = new Set();
   let stoppedForUpdate = null;
 
@@ -681,11 +732,14 @@ export function createUpdateRunner({
   async function reloadFromResumeSnapshot(snap) {
     if (!snap?.instances?.length) return;
     const snapshot = getSnapshot();
+    const readyModels = new Set();
+    for (const m of snapshot.installed?.models ?? []) {
+      if (m?.ready && m.model) readyModels.add(m.model);
+    }
     for (let idx = 0; idx < snap.instances.length; idx++) {
       const entry = snap.instances[idx];
       if (!entry?.model || isClosing()) break;
-      const installed = snapshot.installed?.models?.find(m => m.model === entry.model && m.ready);
-      if (!installed || engineRefusal(snapshot.catalog, entry.model, snapshot.engineInfo)) continue;
+      if (!readyModels.has(entry.model) || engineRefusal(snapshot.catalog, entry.model, snapshot.engineInfo)) continue;
       try {
         const job = operation('load', { ...entry, multiple: idx > 0 });
         const deadline = Date.now() + 600000;
@@ -740,7 +794,7 @@ export function createUpdateRunner({
       const status = await executeCommand(spawnProcess, append, 'git', ['status', '--porcelain'], folder);
       if (status.trim()) throw new Error('This Strata checkout has local edits. Save or commit them before updating.');
       const remote = await executeCommand(spawnProcess, append, 'git', ['remote', 'get-url', 'origin'], folder);
-      if (!/^https:\/\/github\.com\/Niko1221\/Strata(?:\.git)?\s*$/.test(remote)) throw new Error('The native installation must use the official Strata repository to update here.');
+      if (!OFFICIAL_STRATA_REMOTE_RE.test(remote)) throw new Error('The native installation must use the official Strata repository to update here.');
       job.step = 'downloading'; job.summary = 'Downloading update…'; emit();
       await executeCommand(spawnProcess, append, 'git', ['fetch', 'origin'], folder);
       job.step = 'applying'; job.summary = 'Pausing model and applying update…'; emit();
@@ -783,7 +837,7 @@ export function createUpdateRunner({
       const status = await executeCommand(spawnProcess, append, 'git', ['status', '--porcelain'], folder);
       if (status.trim()) throw new Error('This Strata checkout has local edits. Save or commit them before updating.');
       const remote = await executeCommand(spawnProcess, append, 'git', ['remote', 'get-url', 'origin'], folder);
-      if (!/^https:\/\/github\.com\/Niko1221\/Strata(?:\.git)?\s*$/.test(remote)) throw new Error('The native installation must use the official Strata repository to update here.');
+      if (!OFFICIAL_STRATA_REMOTE_RE.test(remote)) throw new Error('The native installation must use the official Strata repository to update here.');
       await executeCommand(spawnProcess, append, 'git', ['pull', '--ff-only'], folder);
       argv = [join(folder, 'setup.py'), '--update'];
     } else {
@@ -794,7 +848,7 @@ export function createUpdateRunner({
   }
 
   async function componentProgram(job, args = {}) {
-    if (!COMPONENT_KINDS.includes(job.kind) || typeof control.update !== 'function') throw new Error(NO_INSTALL);
+    if (!componentKindsSet.has(job.kind) || typeof control.update !== 'function') throw new Error(NO_INSTALL);
     repairAllControlPaths();
     await dropFailedInstances();
     if (instances.size && !(job.kind === 'update-engine' && args.stopModel === true) && !(job.kind === 'update-strata' && args.seamless === true)) {
@@ -831,7 +885,10 @@ export function createUpdateRunner({
 
   function switchControl() {
     try {
-      if (instances.size || mcp.isBusy() || [...jobs.values()].some(j => j.state === 'running' && !COMPONENT_KINDS.includes(j.kind)) || typeof control.reload !== 'function') return false;
+      if (instances.size || mcp.isBusy() || typeof control.reload !== 'function') return false;
+      for (const j of jobs.values()) {
+        if (j.state === 'running' && !componentKindsSet.has(j.kind)) return false;
+      }
       const before = control.control.dir;
       if (!control.reload()) return false;
       mcp.disconnect(); resetSourceCache(); invalidateDiskSpace(); resetLastRead(); resetDflash2();

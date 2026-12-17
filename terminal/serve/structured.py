@@ -7,7 +7,9 @@ silently retried or returned as successful structured output.
 json_schema is checked against its schema when the package is installed - without it, only that the answer is one
 JSON object, and the server says so once.
 """
+from collections import OrderedDict
 import json
+import re
 import threading
 
 
@@ -15,17 +17,23 @@ class StructuredOutputError(RuntimeError):
     pass
 
 
+class _ObjectError:
+    absolute_path = ()
+    message = "the answer is not a JSON object"
+
+
+_OBJECT_ERROR = _ObjectError()
+
+
 class _ObjectOnly:
     """The validator for json_object, and for json_schema without jsonschema: one JSON object."""
 
     def iter_errors(self, value):
         if not isinstance(value, dict):
-            yield _ObjectError()
+            yield _OBJECT_ERROR
 
 
-class _ObjectError:
-    absolute_path = ()
-    message = "the answer is not a JSON object"
+_OBJECT_ONLY = _ObjectOnly()
 
 
 class _Repairing:
@@ -41,31 +49,41 @@ class _Repairing:
 
 
 _HEX = "0123456789abcdefABCDEF"
+_LATEX_ESCAPE_RE = re.compile(r'\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4})|\\')
+_JSON_SCAN_RE = re.compile(r'"(?:[^"\\]+|\\.)*(?:"|\\?$)|[{}]', re.DOTALL)
+_JSON_DECODER = json.JSONDecoder()
+
+_DIRECTIVE_PREFIX = (
+    "OUTPUT FORMAT REQUIREMENT: Return exactly one JSON object matching the JSON Schema below. "
+    "No Markdown, headings, code fences, commentary, or text outside the JSON. "
+    "Use every required field, correct types, and only allowed fields. "
+    "Put all requested writing inside the appropriate JSON string fields.\nJSON Schema:\n"
+)
+_WITH_TOOLS_SUFFIX = (
+    "\nThis applies only to your final answer. To use a tool, call it as usual; the JSON object is "
+    "what you write once you are done with the tools."
+)
+_JSON_OBJECT_DIRECTIVE = _DIRECTIVE_PREFIX + '{"type":"object"}'
+_JSON_OBJECT_DIRECTIVE_TOOLS = _JSON_OBJECT_DIRECTIVE + _WITH_TOOLS_SUFFIX
+
+# Bounded thread-safe LRU cache for compiled json_schema validators and serialized schema directives.
+_SCHEMA_CACHE_MAX = 128
+_SCHEMA_CACHE_LOCK = threading.Lock()
+_SCHEMA_CACHE: OrderedDict[tuple[str, object], tuple[object, str]] = OrderedDict()
+
+
+def _repair_escape_match(match: re.Match) -> str:
+    token = match.group(0)
+    return token if len(token) > 1 else "\\\\"
 
 
 def repair_latex_escapes(text: str) -> str:
     r"""Double every backslash that does not start a valid JSON escape, so \alpha and \gamma read as text.
     The valid escapes (\b \f \n \r \t \/ \" and a well-formed \uXXXX) stay as they are: a model cannot be told
     from LaTeX there, so a \beta next to a \alpha comes back with a backspace. Pairs of backslashes are skipped."""
-    out = []
-    i, n = 0, len(text)
-    while i < n:
-        ch = text[i]
-        if ch != "\\":
-            out.append(ch)
-            i += 1
-            continue
-        nxt = text[i + 1] if i + 1 < n else ""
-        if nxt in ("\\", '"', "/", "b", "f", "n", "r", "t"):
-            out.append(ch + nxt)
-            i += 2
-        elif nxt == "u" and len(text) >= i + 6 and all(c in _HEX for c in text[i + 2:i + 6]):
-            out.append(text[i:i + 6])
-            i += 6
-        else:
-            out.append("\\\\")
-            i += 1
-    return "".join(out)
+    if "\\" not in text:
+        return text
+    return _LATEX_ESCAPE_RE.sub(_repair_escape_match, text)
 
 
 _jsonschema = None                     # (validators, SchemaError, Registry, NoSuchResource), False when not installed
@@ -120,45 +138,37 @@ def _only_objects(node, root, refs=()):
     return isinstance(branches, list) and any(_only_objects(b, root, refs) for b in branches)
 
 
-def prepare_format(response_format, messages, with_tools=False):
-    if response_format is None:
-        return messages, None
-    if not isinstance(response_format, dict):
-        raise ValueError("response_format must be an object")
-    kind = response_format.get("type")
-    if kind == "text":
-        return messages, None
-    if kind == "json_object":
-        schema = {"type": "object"}
-        modules = None                 # the standard library is enough for "one JSON object"
-    elif kind == "json_schema":
-        spec = response_format.get("json_schema")
-        if not isinstance(spec, dict) or not isinstance(spec.get("schema"), dict):
-            raise ValueError("response_format.json_schema needs a schema object")
-        if not isinstance(spec.get("name"), str) or not spec["name"]:
-            raise ValueError("response_format.json_schema needs a name")
-        if "strict" in spec and not isinstance(spec["strict"], bool):
-            raise ValueError("response_format.json_schema.strict must be boolean")
-        schema = spec["schema"]
-        if not _only_objects(schema, schema):
-            raise ValueError("response_format schema must accept only JSON objects at its root "
-                             "(type object, or anyOf/oneOf of object schemas)")
-        modules = jsonschema_modules()
-    else:
-        raise ValueError("response_format.type must be text, json_object or json_schema")
+def _check_refs(node):
+    if isinstance(node, dict):
+        for key, value in node.items():
+            if key in ("$ref", "$dynamicRef") and isinstance(value, str) and not value.startswith("#"):
+                raise ValueError("response_format supports only local schema references (#...)")
+            _check_refs(value)
+    elif isinstance(node, list):
+        for value in node:
+            _check_refs(value)
 
-    def check_refs(node):
-        if isinstance(node, dict):
-            for key, value in node.items():
-                if key in ("$ref", "$dynamicRef") and isinstance(value, str) and not value.startswith("#"):
-                    raise ValueError("response_format supports only local schema references (#...)")
-                check_refs(value)
-        elif isinstance(node, list):
-            for value in node:
-                check_refs(value)
-    check_refs(schema)
+
+def _compile_schema(schema, modules):
+    try:
+        schema_json = json.dumps(schema, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+    except (TypeError, ValueError):
+        schema_json = None
+
+    cache_key = (schema_json, modules) if schema_json is not None else None
+    if cache_key is not None:
+        with _SCHEMA_CACHE_LOCK:
+            cached = _SCHEMA_CACHE.get(cache_key)
+            if cached is not None:
+                _SCHEMA_CACHE.move_to_end(cache_key)
+                return cached
+
+    if not _only_objects(schema, schema):
+        raise ValueError("response_format schema must accept only JSON objects at its root "
+                         "(type object, or anyOf/oneOf of object schemas)")
+    _check_refs(schema)
     if modules is None:
-        validator = _ObjectOnly()
+        validator = _OBJECT_ONLY
     else:
         validators, SchemaError, Registry, NoSuchResource = modules
 
@@ -171,15 +181,48 @@ def prepare_format(response_format, messages, with_tools=False):
             validator = cls(schema, registry=Registry(retrieve=no_remote))
         except SchemaError as exc:
             raise ValueError(f"invalid response_format schema: {exc.message}") from exc
-    directive = ("OUTPUT FORMAT REQUIREMENT: Return exactly one JSON object matching the JSON Schema below. "
-                 "No Markdown, headings, code fences, commentary, or text outside the JSON. "
-                 "Use every required field, correct types, and only allowed fields. "
-                 "Put all requested writing inside the appropriate JSON string fields.\nJSON Schema:\n" +
-                 json.dumps(schema, ensure_ascii=False, allow_nan=False, separators=(",", ":")))
-    if with_tools:
-        # /v1/responses (#782): the schema is for the final answer; a turn that calls a tool is not an answer
-        directive += ("\nThis applies only to your final answer. To use a tool, call it as usual; the JSON object is "
-                      "what you write once you are done with the tools.")
+
+    if schema_json is None:
+        schema_json = json.dumps(schema, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+    directive = _DIRECTIVE_PREFIX + schema_json
+    compiled = (validator, directive)
+    if cache_key is not None:
+        with _SCHEMA_CACHE_LOCK:
+            _SCHEMA_CACHE[cache_key] = compiled
+            _SCHEMA_CACHE.move_to_end(cache_key)
+            if len(_SCHEMA_CACHE) > _SCHEMA_CACHE_MAX:
+                _SCHEMA_CACHE.popitem(last=False)
+    return compiled
+
+
+def prepare_format(response_format, messages, with_tools=False):
+    if response_format is None:
+        return messages, None
+    if not isinstance(response_format, dict):
+        raise ValueError("response_format must be an object")
+    kind = response_format.get("type")
+    if kind == "text":
+        return messages, None
+    if kind == "json_object":
+        validator = _OBJECT_ONLY
+        directive = _JSON_OBJECT_DIRECTIVE_TOOLS if with_tools else _JSON_OBJECT_DIRECTIVE
+    elif kind == "json_schema":
+        spec = response_format.get("json_schema")
+        if not isinstance(spec, dict) or not isinstance(spec.get("schema"), dict):
+            raise ValueError("response_format.json_schema needs a schema object")
+        if not isinstance(spec.get("name"), str) or not spec["name"]:
+            raise ValueError("response_format.json_schema needs a name")
+        if "strict" in spec and not isinstance(spec["strict"], bool):
+            raise ValueError("response_format.json_schema.strict must be boolean")
+        schema = spec["schema"]
+        modules = jsonschema_modules()
+        validator, directive = _compile_schema(schema, modules)
+        if with_tools:
+            # /v1/responses (#782): the schema is for the final answer; a turn that calls a tool is not an answer
+            directive += _WITH_TOOLS_SUFFIX
+    else:
+        raise ValueError("response_format.type must be text, json_object or json_schema")
+
     if response_format.get("repair_latex_escapes") is True:
         validator = _Repairing(validator)
     messages = [dict(message) for message in messages]
@@ -210,64 +253,57 @@ def extract_json(text: str) -> str:
     start = s.find("{")
     if start == -1:
         return s
-    for i, ch in enumerate(s[:start]):
-        if ch != "[":
-            continue
-        if not s[i + 1:start].replace("[", "").strip():
-            return s[i:]
-        try:
-            value, end = json.JSONDecoder().raw_decode(s, i)
-        except (ValueError, RecursionError):
-            continue
-        if isinstance(value, list) and end > start:
-            return s[i:end]
+    if start > 0:
+        pos = s.find("[", 0, start)
+        while pos != -1:
+            if not s[pos + 1:start].replace("[", "").strip():
+                return s[pos:]
+            try:
+                value, end = _JSON_DECODER.raw_decode(s, pos)
+            except (ValueError, RecursionError):
+                pos = s.find("[", pos + 1, start)
+                continue
+            if isinstance(value, list) and end > start:
+                return s[pos:end]
+            pos = s.find("[", pos + 1, start)
     depth = 0
-    in_str = False
-    esc = False
-    for i in range(start, len(s)):
-        ch = s[i]
-        if in_str:
-            if esc:
-                esc = False
-            elif ch == "\\":
-                esc = True
-            elif ch == "\"":
-                in_str = False
-        else:
-            if ch == "\"":
-                in_str = True
-            elif ch == "{":
-                depth += 1
-            elif ch == "}":
-                depth -= 1
-                if depth == 0:
-                    return s[start:i + 1]
+    for m in _JSON_SCAN_RE.finditer(s, start):
+        tok = m.group(0)
+        if tok == "{":
+            depth += 1
+        elif tok == "}":
+            depth -= 1
+            if depth == 0:
+                return s[start:m.end()]
     return s[start:]
 
 
+def _no_duplicate_pairs(items):
+    obj = {}
+    for key, value in items:
+        if key in obj:
+            raise ValueError(f"duplicate JSON key: {key}")
+        obj[key] = value
+    return obj
+
+
+def _reject_json_constant(value):
+    raise ValueError(f"invalid JSON constant: {value}")
+
+
 def validated_json(text, validator, finish):
-    def pairs(items):
-        obj = {}
-        for key, value in items:
-            if key in obj:
-                raise ValueError(f"duplicate JSON key: {key}")
-            obj[key] = value
-        return obj
-
-    def constant(value):
-        raise ValueError(f"invalid JSON constant: {value}")
-
     if finish != "stop":
         raise StructuredOutputError(f"structured output was incomplete (finish_reason={finish}); increase the output budget")
+    extracted = extract_json(text)
     try:
-        value = json.loads(extract_json(text), object_pairs_hook=pairs, parse_constant=constant)
+        value = json.loads(extracted, object_pairs_hook=_no_duplicate_pairs, parse_constant=_reject_json_constant)
         canonical = json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
     except (ValueError, TypeError) as exc:
         value = None
         if getattr(validator, "repair_escapes", False):      # opt-in (#2893); only after the strict parse failed
             try:
-                value = json.loads(repair_latex_escapes(extract_json(text)), object_pairs_hook=pairs,
-                                   parse_constant=constant)
+                value = json.loads(repair_latex_escapes(extracted), object_pairs_hook=_no_duplicate_pairs,
+                                   parse_constant=_reject_json_constant)
                 canonical = json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
                 print("[strata] structured output: repaired backslashes that were not valid JSON escapes", flush=True)
             except (ValueError, TypeError):

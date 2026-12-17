@@ -21,9 +21,9 @@ _REQUIRED_MIB_RE = re.compile(
 
 
 def required_mib(error) -> int | None:
-    match = _REQUIRED_MIB_RE.search(str(error))
+    match = _REQUIRED_MIB_RE.match(str(error))
     # Each diagnostic term rounds bytes down; two MiB preserve admission headroom.
-    return sum(map(int, match.groups())) + 2 if match else None
+    return int(match.group(1)) + int(match.group(2)) + 2 if match else None
 
 
 def available_mib() -> int | None:
@@ -32,13 +32,14 @@ def available_mib() -> int | None:
         available = psutil.virtual_memory().available
         if isinstance(available, bool) or not isinstance(available, int) or available < 0:
             return None
-        return available // 2**20
+        return available >> 20
     except (ImportError, OSError, AttributeError, ValueError):
         return None
 
 
 def retryable(action, error) -> bool:
-    return (action == 'save' and error.kind == 'memory' and not error.published
+    return (action == 'save' and getattr(error, 'kind', None) == 'memory'
+            and not getattr(error, 'published', False)
             and required_mib(error) is not None)
 
 
@@ -49,7 +50,10 @@ def session_file(service, action, path, refused_type):
     try:
         return engine.session_file(action, path)
     except refused_type as error:
-        if not retryable(action, error) or process is None:
+        needed = (required_mib(error)
+                  if action == 'save' and getattr(error, 'kind', None) == 'memory'
+                  and not getattr(error, 'published', False) else None)
+        if needed is None or process is None:
             raise
         deadline = time.monotonic() + SETTLE_SECONDS
         last_error = error
@@ -62,28 +66,37 @@ def session_file(service, action, path, refused_type):
                 return False
 
         print('[strata] SAVE waiting for RAM after cache reclaim: '
-              f'need={required_mib(error)} MiB, limit={SETTLE_SECONDS:g}s; floor unchanged', flush=True)
+              f'need={needed} MiB, limit={SETTLE_SECONDS:g}s; floor unchanged', flush=True)
         for attempt in range(MAX_RETRIES):
             while True:
                 if not same_process() or time.monotonic() >= deadline:
                     raise last_error
                 available = available_mib()
-                needed = required_mib(last_error)
-                if available is None or needed is None:
+                if available is None:
                     raise last_error
                 if available >= needed:
                     break
-                time.sleep(max(0.0, min(POLL_SECONDS, deadline - time.monotonic())))
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.0:
+                    raise last_error
+                time.sleep(min(POLL_SECONDS, remaining))
             # No replacement, restart, or blind retry when telemetry is unknown.
             if not same_process():
                 raise last_error
             try:
                 return engine.session_file(action, path)
             except refused_type as failure:
-                if not retryable(action, failure):
+                next_needed = (required_mib(failure)
+                               if action == 'save' and getattr(failure, 'kind', None) == 'memory'
+                               and not getattr(failure, 'published', False) else None)
+                if next_needed is None:
                     raise
                 last_error = failure
-                if attempt + 1 == MAX_RETRIES or time.monotonic() >= deadline:
+                needed = next_needed
+                if attempt + 1 == MAX_RETRIES or not same_process():
                     raise
-                time.sleep(max(0.0, min(POLL_SECONDS, deadline - time.monotonic())))
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.0:
+                    raise
+                time.sleep(min(POLL_SECONDS, remaining))
         raise last_error

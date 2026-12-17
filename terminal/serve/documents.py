@@ -57,6 +57,14 @@ TEXT_TYPES = (
     "application/sql",
     "application/toml",
 )
+_TEXT_TYPES_SET = frozenset(TEXT_TYPES)
+_EMPTY_OR_OCTET = frozenset(("", "application/octet-stream"))
+_PIL_DIRECT_MODES = frozenset(("RGB", "L", "RGBA", "LA"))
+_OFFICE_MARKERS = (
+    ("word/document.xml", "docx"),
+    ("ppt/presentation.xml", "pptx"),
+    ("xl/workbook.xml", "xlsx"),
+)
 
 _W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
 _A = "{http://schemas.openxmlformats.org/drawingml/2006/main}"
@@ -65,7 +73,7 @@ _R = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}"
 _PR = "{http://schemas.openxmlformats.org/package/2006/relationships}"
 
 _W_BODY, _W_P, _W_TBL, _W_TR, _W_TC = f"{_W}body", f"{_W}p", f"{_W}tbl", f"{_W}tr", f"{_W}tc"
-_W_T, _W_TAB, _W_BR_CR = f"{_W}t", f"{_W}tab", (f"{_W}br", f"{_W}cr")
+_W_T, _W_TAB, _W_BR_CR = f"{_W}t", f"{_W}tab", frozenset((f"{_W}br", f"{_W}cr"))
 _A_P, _A_T = f"{_A}p", f"{_A}t"
 _S_ROW, _S_C, _S_V, _S_T, _S_SI = f"{_S}row", f"{_S}c", f"{_S}v", f"{_S}t", f"{_S}si"
 _R_ID, _PR_REL = f"{_R}id", f"{_PR}Relationship"
@@ -77,9 +85,14 @@ _RE_XML_ENTITY = re.compile(rb"<!entity\b", re.IGNORECASE)
 
 def clean_text(text: str) -> str:
     """Normalize line endings, strip NULs, trailing whitespace, and excessive blank lines."""
-    text = text.replace("\r\n", "\n").replace("\r", "\n").replace("\0", "")
+    if "\r" in text:
+        text = text.replace("\r\n", "\n").replace("\r", "\n")
+    if "\0" in text:
+        text = text.replace("\0", "")
     text = "\n".join(line.rstrip() for line in text.split("\n"))
-    return _RE_MULTI_NL.sub("\n\n", text).strip()
+    if "\n\n\n" in text:
+        text = _RE_MULTI_NL.sub("\n\n", text)
+    return text.strip()
 
 
 # ------------------------------------------------------------------------------------------------ PDF helpers
@@ -106,12 +119,14 @@ def parse_page_spec(want: Any, total: int, label: str) -> tuple[list[int], str |
         chosen.update(range(first - 1, last))
     pages = sorted(chosen)
     runs: list[str] = []
-    start: int | None = pages[0]
-    for a, b in zip(pages, [*pages[1:], None]):
-        if b != a + 1:
-            assert start is not None
-            runs.append(f"{start + 1}" if start == a else f"{start + 1}-{a + 1}")
-            start = b
+    it = iter(pages)
+    start = prev = next(it)
+    for p in it:
+        if p != prev + 1:
+            runs.append(f"{start + 1}" if start == prev else f"{start + 1}-{prev + 1}")
+            start = p
+        prev = p
+    runs.append(f"{start + 1}" if start == prev else f"{start + 1}-{prev + 1}")
     return pages, ",".join(runs)
 
 
@@ -140,7 +155,7 @@ def extract_page_image(page: Any, min_pixels: int) -> str | None:
         raw, media = img.data, "image/jpeg"
     else:
         out = io.BytesIO()
-        if pil.mode not in ("RGB", "L", "RGBA", "LA"):
+        if pil.mode not in _PIL_DIRECT_MODES:
             pil = pil.convert("RGB")
         pil.save(out, format="PNG")
         raw, media = out.getvalue(), "image/png"
@@ -283,19 +298,18 @@ def office_kind(data: bytes) -> str | None:
         return None
     try:
         with zipfile.ZipFile(io.BytesIO(data)) as z:
-            infos = z.infolist()
-            if len(infos) > MAX_OFFICE_ENTRIES:
+            if len(z.infolist()) > MAX_OFFICE_ENTRIES:
                 raise ValueError(f"an Office archive has too many entries (more than {MAX_OFFICE_ENTRIES})")
-            names = {i.filename for i in infos}
+            name_map = z.NameToInfo
+            for part, kind in _OFFICE_MARKERS:
+                if part in name_map:
+                    return kind
     except zipfile.BadZipFile:
         return None
     except ValueError as e:
         if "too many entries" in str(e):
             raise
         return None
-    for part, kind in (("word/document.xml", "docx"), ("ppt/presentation.xml", "pptx"), ("xl/workbook.xml", "xlsx")):
-        if part in names:
-            return kind
     return None
 
 
@@ -326,7 +340,8 @@ def _resolve_ooxml_target(base: str, target: str) -> str:
     """Resolve an OOXML relationship target against ``base`` safely within the archive."""
     if "\0" in target:
         return ""
-    target = target.replace("\\", "/")
+    if "\\" in target:
+        target = target.replace("\\", "/")
     raw = target.lstrip("/") if target.startswith("/") else base + target
     norm = posixpath.normpath(raw).lstrip("/")
     if norm in ("", ".", "..") or norm.startswith("../"):
@@ -342,8 +357,9 @@ def _targets(
         for r in _xml(z, rels, state).iter(rel_tag)
         if (r.get("TargetMode") or "").lower() != "external"
     }
+    suffix = "}" + list_tag
     container = next(
-        (n for n in _xml(z, main, state).iter() if n.tag.endswith("}" + list_tag)),
+        (n for n in _xml(z, main, state).iter() if n.tag.endswith(suffix)),
         ElementTree.Element("x"),
     )
     out: list[tuple[str, str]] = []
@@ -364,28 +380,32 @@ def _paragraphs(root: ElementTree.Element, p_tag: str, t_tag: str) -> str:
     return "\n".join(line for line in (_text_of_node(p, t_tag) for p in root.iter(p_tag)) if line.strip())
 
 
-def _docx(root: ElementTree.Element) -> str:
-    def para(p: ElementTree.Element) -> str:
-        out: list[str] = []
-        for node in p.iter():
-            tag = node.tag
-            if tag == _W_T:
-                out.append(node.text or "")
-            elif tag == _W_TAB:
-                out.append("\t")
-            elif tag in _W_BR_CR:
-                out.append("\n")
-        return "".join(out)
+def _docx_para(p: ElementTree.Element) -> str:
+    out: list[str] = []
+    w_t = _W_T
+    w_tab = _W_TAB
+    w_br_cr = _W_BR_CR
+    for node in p.iter():
+        tag = node.tag
+        if tag == w_t:
+            out.append(node.text or "")
+        elif tag == w_tab:
+            out.append("\t")
+        elif tag in w_br_cr:
+            out.append("\n")
+    return "".join(out)
 
+
+def _docx(root: ElementTree.Element) -> str:
     body = root.find(_W_BODY)
     lines: list[str] = []
     for block in (body if body is not None else ()):
         if block.tag == _W_P:
-            lines.append(para(block))
+            lines.append(_docx_para(block))
         elif block.tag == _W_TBL:
             for row in block.iter(_W_TR):
                 lines.append(" | ".join(
-                    " ".join(para(p) for p in cell.iter(_W_P)).strip()
+                    " ".join(_docx_para(p) for p in cell.iter(_W_P)).strip()
                     for cell in row.iter(_W_TC)
                 ))
     return clean_text("\n".join(lines))
@@ -394,21 +414,30 @@ def _docx(root: ElementTree.Element) -> str:
 def _sheet(root: ElementTree.Element, shared: list[str]) -> str:
     n_shared = len(shared)
     rows: list[str] = []
+    s_c = _S_C
+    s_v = _S_V
+    s_t = _S_T
     for row in root.iter(_S_ROW):
         cells: list[str] = []
-        for c in row.iter(_S_C):
-            kind, v = c.get("t"), c.find(_S_V)
-            v_text = (v.text or "") if v is not None else ""
-            if kind == "s" and v_text.isdigit():
-                idx = int(v_text)
-                cells.append(shared[idx] if idx < n_shared else v_text)
-            elif kind == "inlineStr":
-                cells.append(_text_of_node(c, _S_T))
-            elif kind == "b" and v is not None:
-                cells.append("TRUE" if v_text == "1" else "FALSE")
+        has_nonempty = False
+        for c in row.iter(s_c):
+            kind = c.get("t")
+            if kind == "inlineStr":
+                val = _text_of_node(c, s_t)
             else:
-                cells.append(v_text)
-        if any(cells):
+                v = c.find(s_v)
+                v_text = (v.text or "") if v is not None else ""
+                if kind == "s" and v_text.isdigit():
+                    idx = int(v_text)
+                    val = shared[idx] if idx < n_shared else v_text
+                elif kind == "b" and v is not None:
+                    val = "TRUE" if v_text == "1" else "FALSE"
+                else:
+                    val = v_text
+            if val:
+                has_nonempty = True
+            cells.append(val)
+        if has_nonempty:
             rows.append(" | ".join(cells))
     return "\n".join(rows)
 
@@ -417,10 +446,9 @@ def read_office(data: bytes, label: str, kind: str) -> tuple[str, str]:
     """Extract text and count summary from a ``docx``, ``pptx``, or ``xlsx`` archive."""
     try:
         with zipfile.ZipFile(io.BytesIO(data)) as z:
-            infos = z.infolist()
-            if len(infos) > MAX_OFFICE_ENTRIES:
+            if len(z.infolist()) > MAX_OFFICE_ENTRIES:
                 raise ValueError(f"{label}: too many entries in the {kind} archive (limit {MAX_OFFICE_ENTRIES})")
-            names = {i.filename for i in infos}
+            name_map = z.NameToInfo
             state = [0, 0]  # [cumulative unpacked bytes, XML parts read]
             if kind == "docx":
                 return _docx(_xml(z, "word/document.xml", state)), ""
@@ -440,7 +468,7 @@ def read_office(data: bytes, label: str, kind: str) -> tuple[str, str]:
             )
             shared = (
                 [_text_of_node(si, _S_T) for si in _xml(z, "xl/sharedStrings.xml", state).iter(_S_SI)]
-                if "xl/sharedStrings.xml" in names else []
+                if "xl/sharedStrings.xml" in name_map else []
             )
             body = "\n\n".join(
                 f"[sheet {title}]\n" + _sheet(_xml(z, path, state), shared)
@@ -470,9 +498,9 @@ def read_file(
     Office Open XML (.docx, .pptx, .xlsx) under zip-bomb caps, and UTF-8 text.
     """
     label = f"File: {name}" if name else "File"
-    clean_mime = (mime or "").split(";")[0].strip().lower()
+    clean_mime = (mime or "").partition(";")[0].strip().lower()
     is_pdf = data[:1024].lstrip().startswith(b"%PDF-")
-    if clean_mime == "application/pdf" or (is_pdf and clean_mime in ("", "application/octet-stream")):
+    if clean_mime == "application/pdf" or (is_pdf and clean_mime in _EMPTY_OR_OCTET):
         if not is_pdf:
             raise ValueError(f"{label}: the file is not a PDF (it does not start with %PDF-)")
         try:
@@ -505,7 +533,7 @@ def read_file(
         raise ValueError(f"{label}: pages are supported for PDF documents only")
     office = (
         office_kind(data)
-        if clean_mime in OFFICE_TYPES or clean_mime in ("", "application/octet-stream")
+        if clean_mime in OFFICE_TYPES or clean_mime in _EMPTY_OR_OCTET
         else None
     )
     if office:
@@ -515,7 +543,7 @@ def read_file(
     if clean_mime in OFFICE_TYPES:
         raise ValueError(f"{label}: the file is not a valid {OFFICE_TYPES[clean_mime]} archive")
     if clean_mime and not (
-        clean_mime.startswith("text/") or clean_mime in TEXT_TYPES or clean_mime == "application/octet-stream"
+        clean_mime.startswith("text/") or clean_mime in _TEXT_TYPES_SET or clean_mime == "application/octet-stream"
     ):
         raise ValueError(
             f"{label}: files of type {clean_mime} are not read (PDF, Word, PowerPoint, Excel and text files are)"

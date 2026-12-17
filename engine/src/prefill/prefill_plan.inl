@@ -33,22 +33,37 @@
 #define hipStreamDestroy cudaStreamDestroy
 #define hipStreamWaitEvent cudaStreamWaitEvent
 #define hipEventCreateWithFlags cudaEventCreateWithFlags
+#define hipErrorNotReady cudaErrorNotReady
+#define hipStreamQuery cudaStreamQuery
+#define hipEventQuery cudaEventQuery
 #define hipEventRecord cudaEventRecord
+#define hipEventSynchronize cudaEventSynchronize
 #define hipEventDestroy cudaEventDestroy
 #endif
 namespace {
+// Non-blocking Query fast paths before entering kernel-level Stream/Event Synchronize.
+inline hipError_t pf_sync_stream_fast(hipStream_t s) {
+    if (!s) return hipSuccess;
+    const hipError_t q = hipStreamQuery(s);
+    if (q == hipSuccess) return hipSuccess;
+    if (q != hipErrorNotReady) return q;
+    return hipStreamSynchronize(s);
+}
+inline hipError_t pf_sync_event_fast(hipEvent_t e) {
+    if (!e) return hipSuccess;
+    const hipError_t q = hipEventQuery(e);
+    if (q == hipSuccess) return hipSuccess;
+    if (q != hipErrorNotReady) return q;
+    return hipEventSynchronize(e);
+}
 // the staging pool of a streamed session: every page of one layer (same sequence in init and bytes_needed)
 // STRATA_KV_STAGE_OWN (A/B only): the staging pool gets its own allocation instead of borrowed expert slots
 bool stage_own() {
-    static std::atomic<int> cached{-1};
-    return pf_env::cached_set(cached, "STRATA_KV_STAGE_OWN");
+    return env_cfg::is_set("STRATA_KV_STAGE_OWN");
 }
 int64_t qsa_selection_rows() {
-    static const int64_t configured = [] {
-        const int b = pf_env::parse_int(std::getenv("STRATA_QSA_SEL_BATCH"), 256);
-        return b >= 16 && b <= 256 ? b : 256;
-    }();
-    return configured;
+    const int b = pf_env::parse_int(std::getenv("STRATA_QSA_SEL_BATCH"), 256);
+    return b >= 16 && b <= 256 ? b : 256;
 }
 
 bool compact_score_slab(int64_t blocks, const strata::kernels::QsaShapes& s) {
@@ -62,10 +77,8 @@ bool compact_score_slab(int64_t blocks, const strata::kernels::QsaShapes& s) {
     for (const char* flag : {"STRATA_SELECT_TWO_PASS", "STRATA_SELECT_SIMT", "STRATA_SELECT_WMMA",
                              "STRATA_IDX_FP16_CHECK", "STRATA_QSA_INDEXER_INT8"})
         if (std::getenv(flag)) return false;
-    int dev = 0;
     cudaDeviceProp prop{};
-    if (cudaGetDevice(&dev) != cudaSuccess) { (void) cudaGetLastError(); return false; }
-    return cached_device_properties(dev, prop) && strata::kernels::gfx_arch_is(prop.gcnArchName, "gfx1101");
+    return cached_current_device_properties(prop) && strata::kernels::gfx_arch_is(prop.gcnArchName, "gfx1101");
 #else
     (void) blocks; (void) s;
     return false;
@@ -89,10 +102,8 @@ bool paged_kv_on(const core::ModelGeometry& g, const core::SessionState& ss, con
     if (!e || std::strcmp(e, "1") != 0 || ss.qsa_alloc < 1 || ss.layer_lo != 0 || ss.layer_hi != g.n_layers || stage_own()) return false;
     // Four-byte page mapping is shared with decode, but this prefill scheduling
     // candidate has only been packaged for gfx1101.
-    int dev = 0;
     cudaDeviceProp prop{};
-    if (cudaGetDevice(&dev) != cudaSuccess) { (void) cudaGetLastError(); return false; }
-    if (!cached_device_properties(dev, prop) || !strata::kernels::gfx_arch_is(prop.gcnArchName, "gfx1101")) return false;
+    if (!cached_current_device_properties(prop) || !strata::kernels::gfx_arch_is(prop.gcnArchName, "gfx1101")) return false;
     for (int64_t i = ss.qsa_ord0; i < ss.qsa_ord0 + ss.qsa_alloc; ++i)
         if (!paged_kv_state(ss.qsa_states[i], s)) return false;
     return true;
@@ -184,10 +195,10 @@ void Prefill::reset() {
 void Prefill::release() {
     if (!impl_) return;
     impl_->hand_worker.reset();   // idle here (run drains the chain before it returns); joins its thread
-    if (impl_->cs) (void) hipStreamSynchronize(impl_->cs);
-    if (impl_->copy) (void) hipStreamSynchronize(impl_->copy);
-    if (impl_->kv_copy) (void) hipStreamSynchronize(impl_->kv_copy);
-    if (impl_->ple_copy) (void) hipStreamSynchronize(impl_->ple_copy);
+    if (impl_->cs) (void) pf_sync_stream_fast(impl_->cs);
+    if (impl_->copy) (void) pf_sync_stream_fast(impl_->copy);
+    if (impl_->kv_copy) (void) pf_sync_stream_fast(impl_->kv_copy);
+    if (impl_->ple_copy) (void) pf_sync_stream_fast(impl_->ple_copy);
     for (int i = 0; i < RING_MAX; ++i) {
         if (impl_->copied[i]) (void) hipEventDestroy(impl_->copied[i]);
         if (impl_->used[i]) (void) hipEventDestroy(impl_->used[i]);
@@ -223,7 +234,7 @@ void Prefill::release() {
     impl_->steps_up.release();
     impl_->tok_up.release();
     impl_->up_ring.release();
-    if (impl_->cpu_x_stream) { (void) hipStreamSynchronize(impl_->cpu_x_stream); (void) hipStreamDestroy(impl_->cpu_x_stream); }
+    if (impl_->cpu_x_stream) { (void) pf_sync_stream_fast(impl_->cpu_x_stream); (void) hipStreamDestroy(impl_->cpu_x_stream); }
     if (impl_->cpu_x_ready) (void) hipEventDestroy(impl_->cpu_x_ready);
     if (impl_->cpu_x_done) (void) hipEventDestroy(impl_->cpu_x_done);
     for (float* p : {impl_->cpu_x, impl_->cpu_rows, impl_->cpu_ones})
@@ -270,8 +281,7 @@ static_assert(strata::prefill::i8grp::kGroupMax == strata::prefill::mmq::kGather
 
 // STRATA_I8_COUNT=1 (diagnostic, off by default)
 bool i8_count_on() {
-    static std::atomic<int> cached{-1};
-    return pf_env::cached_bool(cached, "STRATA_I8_COUNT", false);
+    return env_cfg::flag_default_off("STRATA_I8_COUNT");
 }
 struct I8Count {
     int64_t layers = 0, layers_i8 = 0, ent = 0, ent_i8 = 0, groups_i8 = 0, min_avg = INT64_MAX, layers_few = 0, ent_few = 0;
@@ -300,8 +310,8 @@ bool pf_wmma() {
 #if defined(__HIPCC__) || defined(STRATA_USE_HIP) || defined(STRATA_GPU_METAL)
     return false;
 #else
-    static std::atomic<int> wmma_env_cache{-1};
-    if (!pf_env::cached_eq1(wmma_env_cache, "STRATA_PF_WMMA")) return false;
+    const char* wmma_env = std::getenv("STRATA_PF_WMMA");
+    if (wmma_env == nullptr || wmma_env[0] != '1') return false;
     static const bool dev_ok = [] {
         int n = 0;
         if (cudaGetDeviceCount(&n) != cudaSuccess || n <= 0) return false;
@@ -521,8 +531,7 @@ bool i8_wants_identity() {
 }
 
 bool pf_group_scratch() {
-    static std::atomic<int> gs_env_cache{-1};
-    if (!pf_env::cached_bool(gs_env_cache, "STRATA_PF_GROUP_SCRATCH", false)) return false;
+    if (!env_cfg::flag_default_off("STRATA_PF_GROUP_SCRATCH")) return false;
     static const bool ok = [] {
         const MmqPlan& mp = mmq_plan();
         const char* why = nullptr;
@@ -539,13 +548,7 @@ bool pf_group_scratch() {
 struct MoeRange { int32_t a, b, rel; };
 
 int64_t group_cap_rows(size_t T, int64_t n_expert) {
-    static std::atomic<int64_t> gc_cache{-1};
-    int64_t forced = gc_cache.load(std::memory_order_acquire);
-    if (forced < 0) {
-        const int64_t raw = pf_env::parse_i64(std::getenv("STRATA_PF_GROUP_CAP"), 0);
-        forced = raw > 0 ? raw : 0;
-        gc_cache.store(forced, std::memory_order_release);
-    }
+    const int64_t forced = pf_env::parse_i64(std::getenv("STRATA_PF_GROUP_CAP"), 0);
     if (forced > 0) return std::max<int64_t>(forced, (int64_t) T);
     const int64_t avg = (int64_t) T * K * MMQ_GROUP / std::max<int64_t>(n_expert, 1);
     return ((int64_t) T + 3 * avg + 63) / 64 * 64;
@@ -556,8 +559,7 @@ size_t bounds_ints(int64_t n_expert) {
 }
 
 bool pf_hc_region() {
-    static std::atomic<int> hc_env_cache{-1};
-    return pf_env::cached_bool(hc_env_cache, "STRATA_PF_HC_REGION", false) && !gr_unfused();
+    return env_cfg::flag_default_off("STRATA_PF_HC_REGION") && !gr_unfused();
 }
 
 uint64_t hc_set_bytes(size_t T, bool f16_io) {
@@ -686,7 +688,7 @@ inline std::string format_chunk_oom_err(int64_t chunk, size_t used, size_t faile
 template <typename T>
 inline bool grow_host_pinned_cap(T*& p, size_t& have, size_t need_n, size_t alloc_n, bool clear_last_err = true,
                                  unsigned flags = cudaHostAllocDefault) {
-    if (have >= need_n) return true;
+    if (need_n == 0 || have >= need_n) return true;
     if (p) cudaFreeHost(p);
     p = nullptr;
     have = 0;
@@ -737,29 +739,30 @@ void warm_gemm_libraries(int device) {
     if (prev != device && hipSetDevice(device) != hipSuccess) { (void) hipGetLastError(); return; }
     const auto t0 = std::chrono::steady_clock::now();
     constexpr int64_t T = 64, Nn = 64, K = 320;
-    uint16_t *x = nullptr, *w = nullptr;
-    float* y = nullptr;
+    constexpr size_t kAlign = 256;
+    constexpr size_t x_bytes = ((size_t) T * K * 2 + kAlign - 1) & ~(kAlign - 1);
+    constexpr size_t w_bytes = ((size_t) Nn * K * 2 + kAlign - 1) & ~(kAlign - 1);
+    constexpr size_t y_bytes = ((size_t) T * Nn * 4 + kAlign - 1) & ~(kAlign - 1);
+    uint8_t* slab = nullptr;
     hipStream_t st = nullptr;
     bool ok = hipStreamCreateWithFlags(&st, hipStreamNonBlocking) == hipSuccess &&
-              hipMalloc((void**) &x, (size_t) T * K * 2) == hipSuccess &&
-              hipMalloc((void**) &w, (size_t) Nn * K * 2) == hipSuccess &&
-              hipMalloc((void**) &y, (size_t) T * Nn * 4) == hipSuccess;
+              hipMalloc((void**) &slab, x_bytes + w_bytes + y_bytes) == hipSuccess;
     if (ok) {
+        auto* x = reinterpret_cast<uint16_t*>(slab);
+        auto* w = reinterpret_cast<uint16_t*>(slab + x_bytes);
+        auto* y = reinterpret_cast<float*>(slab + x_bytes + w_bytes);
         Gemm gm;
         std::string err;
         ok = gm.init((void*) st, T * K, err);
         if (ok) {
-            (void) hipMemsetAsync(x, 0, (size_t) T * K * 2, st);
-            (void) hipMemsetAsync(w, 0, (size_t) Nn * K * 2, st);
+            (void) hipMemsetAsync(slab, 0, x_bytes + w_bytes, st);
             gm.bf16(x, w, y, T, Nn, K);
             gm.f16(x, w, y, T, Nn, K);
-            (void) hipStreamSynchronize(st);
+            (void) pf_sync_stream_fast(st);
         }
     }
     (void) hipGetLastError();
-    if (x) (void) hipFree(x);
-    if (w) (void) hipFree(w);
-    if (y) (void) hipFree(y);
+    if (slab) (void) hipFree(slab);
     if (st) (void) hipStreamDestroy(st);
     if (prev != device) (void) hipSetDevice(prev);
     if (ok)

@@ -7,7 +7,7 @@
         const int clamped_ctx = std::clamp(ctx_len, 4, std::numeric_limits<int>::max() - 3);
         max_ctx = ((clamped_ctx + 3) / 4) * 4;
         const int alloc_n = enable_spec ? kMaxN : 1;
-        check_hip(hipStreamCreate(&stream), "hipStreamCreate");
+        check_hip(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking), "hipStreamCreate");
         check_hip(hipStreamCreateWithFlags(&stream2, hipStreamNonBlocking), "hipStreamCreate2");
         if (hipblasCreate(&pf_blas) != HIPBLAS_STATUS_SUCCESS) {
             std::fprintf(stderr, "ERROR: hipblasCreate failed\n");
@@ -85,7 +85,7 @@
                 uint8_t* base = d_gdn_state_buf + static_cast<size_t>(g_idx++) * g_stride;
                 gdn_states[l].S = reinterpret_cast<float*>(base);
                 gdn_states[l].hist = reinterpret_cast<float*>(base + g_sb);
-                strata::q4lite::gdn_state_reset(gdn_shape, gdn_states[l], stream);
+                // d_gdn_state_buf is already zero-filled by the single bulk hipMemsetAsync above.
             }
         }
         const size_t g_scb = strata::q4lite::gdn_scratch_bytes(gdn_shape, alloc_n);
@@ -144,30 +144,40 @@
                     }
                 }
             }
+            int total_qsa = 0;
+            for (int l = 0; l < kLayers; ++l) {
+                if (model.layers()[l].is_qsa) ++total_qsa;
+            }
+            if (total_qsa > 10) { std::fprintf(stderr, "ERROR: QSA layer count exceeds 10\n"); std::exit(1); }
+            const int n_vram_alloc = std::min(total_qsa, max_vram_layers);
+            const int n_ram_alloc = total_qsa - n_vram_alloc;
+            uint8_t* kv_vram_slab = nullptr;
+            if (n_vram_alloc > 0 && hot_layer_bytes > 0) {
+                check_hip(hipMalloc(&kv_vram_slab, static_cast<size_t>(n_vram_alloc) * hot_layer_bytes), "hybrid kv vram");
+                d_kv_vram_bufs.push_back(kv_vram_slab);
+            }
+            uint8_t* kv_ram_dev_slab = nullptr;
+            if (n_ram_alloc > 0 && cold_layer_bytes > 0) {
+                uint8_t* h_ptr = nullptr;
+                const size_t total_cold_bytes = static_cast<size_t>(n_ram_alloc) * cold_layer_bytes;
+                check_hip(hipHostMalloc(&h_ptr, total_cold_bytes, hipHostMallocMapped), "hybrid kv pinned ram");
+                std::memset(h_ptr, 0, total_cold_bytes);
+                void* d_ptr = nullptr;
+                check_hip(hipHostGetDevicePointer(&d_ptr, h_ptr, 0), "hybrid kv devptr");
+                kv_ram_dev_slab = static_cast<uint8_t*>(d_ptr);
+                h_kv_pinned_bufs.push_back(h_ptr);
+            }
             int a_idx = 0, n_vram = 0, n_ram = 0;
             for (int l = 0; l < kLayers; ++l) {
                 if (model.layers()[l].is_qsa) {
-                    if (a_idx >= 10) { std::fprintf(stderr, "ERROR: QSA layer count exceeds 10\n"); std::exit(1); }
                     uint8_t* ext_base = d_attn_state_buf + static_cast<size_t>(a_idx) * ext_sb;
-                    uint8_t* kv_base_dev = nullptr;
-                    const bool is_vram = (a_idx < max_vram_layers);
+                    const bool is_vram = (a_idx < n_vram_alloc);
                     const int layer_fmt = is_vram ? hot_fmt : cold_fmt;
                     const int n_pools = is_vram ? n_hot_pools : n_cold_pools;
                     const size_t* offs = is_vram ? hot_offs : cold_offs;
-                    if (is_vram) {
-                        check_hip(hipMalloc(&kv_base_dev, hot_layer_bytes), "hybrid kv vram");
-                        d_kv_vram_bufs.push_back(kv_base_dev);
-                        ++n_vram;
-                    } else {
-                        uint8_t* h_ptr = nullptr;
-                        check_hip(hipHostMalloc(&h_ptr, cold_layer_bytes, hipHostMallocMapped), "hybrid kv pinned ram");
-                        std::memset(h_ptr, 0, cold_layer_bytes);
-                        void* d_ptr = nullptr;
-                        check_hip(hipHostGetDevicePointer(&d_ptr, h_ptr, 0), "hybrid kv devptr");
-                        kv_base_dev = static_cast<uint8_t*>(d_ptr);
-                        h_kv_pinned_bufs.push_back(h_ptr);
-                        ++n_ram;
-                    }
+                    uint8_t* kv_base_dev = is_vram
+                        ? (kv_vram_slab + static_cast<size_t>(n_vram++) * hot_layer_bytes)
+                        : (kv_ram_dev_slab + static_cast<size_t>(n_ram++) * cold_layer_bytes);
                     uint8_t* pool_ptrs[4] = {nullptr, nullptr, nullptr, nullptr};
                     for (int p = 0; p < n_pools; ++p) pool_ptrs[p] = kv_base_dev + offs[p];
                     strata::q4lite::attn_set_kv_format(layer_fmt);
@@ -288,19 +298,23 @@
         alloc_f(&d_logits, N * kV, "d_logits");
         if (!d_argmax) check_hip(hipMalloc(&d_argmax, N * sizeof(int)), "d_argmax");
 
-        alloc_f(&d_ple_emb, N * kPleDim, "d_ple_emb");
-        alloc_f(&d_ple_key, N * kHD, "d_ple_key");
-        alloc_f(&d_ple_kn, N * kHD, "d_ple_kn");
-        alloc_f(&d_ple_qn, N * kHD, "d_ple_qn");
-        alloc_f(&d_ple_val, N * kD, "d_ple_val");
-        alloc_f(&d_ple_gv, N * kHD, "d_ple_gv");
-        alloc_f(&d_ple_gvn, N * kHD, "d_ple_gvn");
-        alloc_f(&d_ple_hist, static_cast<size_t>(kHD) * (kPleConvK - 1) * kNgram, "d_ple_hist");
-        alloc_f(&d_ple_tmp, static_cast<size_t>(kHD) * (kPleConvK - 1) * kNgram, "d_ple_tmp");
-        check_hip(hipMemsetAsync(d_ple_hist, 0, static_cast<size_t>(kHD) * (kPleConvK - 1) * kNgram * sizeof(float), stream), "ple_hist");
+        if (has_ple) {
+            alloc_f(&d_ple_emb, N * kPleDim, "d_ple_emb");
+            alloc_f(&d_ple_key, N * kHD, "d_ple_key");
+            alloc_f(&d_ple_kn, N * kHD, "d_ple_kn");
+            alloc_f(&d_ple_qn, N * kHD, "d_ple_qn");
+            alloc_f(&d_ple_val, N * kD, "d_ple_val");
+            alloc_f(&d_ple_gv, N * kHD, "d_ple_gv");
+            alloc_f(&d_ple_gvn, N * kHD, "d_ple_gvn");
+            alloc_f(&d_ple_hist, static_cast<size_t>(kHD) * (kPleConvK - 1) * kNgram, "d_ple_hist");
+            alloc_f(&d_ple_tmp, static_cast<size_t>(kHD) * (kPleConvK - 1) * kNgram, "d_ple_tmp");
+            check_hip(hipMemsetAsync(d_ple_hist, 0, static_cast<size_t>(kHD) * (kPleConvK - 1) * kNgram * sizeof(float), stream), "ple_hist");
+        }
 
         check_hip(hipHostMalloc(&h_embed_pinned, N * kD * sizeof(float)), "h_embed_pinned");
-        check_hip(hipHostMalloc(&h_ple_pinned, N * kPleDim * sizeof(float)), "h_ple_pinned");
+        if (has_ple) {
+            check_hip(hipHostMalloc(&h_ple_pinned, N * kPleDim * sizeof(float)), "h_ple_pinned");
+        }
         if (!h_argmax_pinned) check_hip(hipHostMalloc(&h_argmax_pinned, N * sizeof(int)), "h_argmax_pinned");
         check_hip(hipStreamSynchronize(stream), "init sync");
         universal_graph_buckets.invalidate(stream);
@@ -501,7 +515,11 @@
             uint16_t* dst = nullptr;
             const size_t nb = v.size() * sizeof(uint16_t);
             check_hip(hipMalloc(&dst, nb), tag);
-            check_hip(hipMemcpy(dst, v.data(), nb, hipMemcpyHostToDevice), tag);
+            if (stream) {
+                check_hip(hipMemcpyAsync(dst, v.data(), nb, hipMemcpyHostToDevice, stream), tag);
+            } else {
+                check_hip(hipMemcpy(dst, v.data(), nb, hipMemcpyHostToDevice), tag);
+            }
             lora_gpu_allocs.push_back(dst);
             added_bytes += nb;
             return dst;
@@ -511,7 +529,11 @@
             uint8_t* dst = nullptr;
             const size_t nb = v.size();
             check_hip(hipMalloc(&dst, nb), tag);
-            check_hip(hipMemcpy(dst, v.data(), nb, hipMemcpyHostToDevice), tag);
+            if (stream) {
+                check_hip(hipMemcpyAsync(dst, v.data(), nb, hipMemcpyHostToDevice, stream), tag);
+            } else {
+                check_hip(hipMemcpy(dst, v.data(), nb, hipMemcpyHostToDevice), tag);
+            }
             lora_gpu_raw_allocs.push_back(dst);
             added_bytes += nb;
             return dst;
@@ -553,17 +575,21 @@
             }
             const int adapter_tensors = g.loaded_pair_count * 2;
             if (layer_loras.empty()) layer_loras.resize(static_cast<size_t>(kLayers));
+            std::vector<uint16_t> lm_a_f16, lm_b_f16;
+            if (adapter_tensors > 0) {
+                lora_gpu_allocs.reserve(lora_gpu_allocs.size() + static_cast<size_t>(adapter_tensors));
+                lora_gpu_raw_allocs.reserve(lora_gpu_raw_allocs.size() + static_cast<size_t>(adapter_tensors));
+            }
             int lm_r = 0;
             if (g.lm_head.valid()) {
                 DenseLoraGpu entry;
                 if (g.lm_head.is_q8_0 && (g.lm_head.a_f16.empty() || g.lm_head.b_f16.empty())) {
-                    std::vector<uint16_t> a_f16, b_f16;
                     strata::mix::GgufLoraPairHost::dequant_q8_0_to_f16(
-                        g.lm_head.a_q8, static_cast<size_t>(g.lm_head.rank) * static_cast<size_t>(g.lm_head.k_in), a_f16);
+                        g.lm_head.a_q8, static_cast<size_t>(g.lm_head.rank) * static_cast<size_t>(g.lm_head.k_in), lm_a_f16);
                     strata::mix::GgufLoraPairHost::dequant_q8_0_to_f16(
-                        g.lm_head.b_q8, static_cast<size_t>(g.lm_head.n_out) * static_cast<size_t>(g.lm_head.rank), b_f16);
-                    entry.A = upload_u16(a_f16, "gguf lm_head A");
-                    entry.B = upload_u16(b_f16, "gguf lm_head B");
+                        g.lm_head.b_q8, static_cast<size_t>(g.lm_head.n_out) * static_cast<size_t>(g.lm_head.rank), lm_b_f16);
+                    entry.A = upload_u16(lm_a_f16, "gguf lm_head A");
+                    entry.B = upload_u16(lm_b_f16, "gguf lm_head B");
                 } else {
                     entry.A = upload_u16(g.lm_head.a_f16, "gguf lm_head A");
                     entry.B = upload_u16(g.lm_head.b_f16, "gguf lm_head B");

@@ -124,12 +124,14 @@ bool ple_batch_enabled() {
 #endif
     const char* env = std::getenv("STRATA_PLE_BATCH");
     int dev = 0, major = 0, minor = 0;
-    if (env == nullptr && !kHip) {
-        if (cudaGetDevice(&dev) == cudaSuccess) {
-            cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
-            cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
+    if constexpr (!kHip) {
+        if (env == nullptr) {
+            if (cudaGetDevice(&dev) == cudaSuccess) {
+                cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
+                cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
+            }
+            (void) cudaGetLastError();
         }
-        (void) cudaGetLastError();
     }
     const bool on = strata::ple_batch_resolve(env, kRt, kHip, major, minor);
     static std::atomic<bool> said{false};

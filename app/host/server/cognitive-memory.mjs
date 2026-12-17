@@ -21,6 +21,32 @@ const RRF_K = 60;
 const MAX_MEMORIES_PER_SCOPE = 500;
 const VALID_SCOPES = new Set(['workspace', 'global']);
 const VALID_KINDS = new Set(['convention', 'architecture', 'decision', 'bugfix', 'preference', 'fact']);
+const STANDING_KINDS = new Set(['convention', 'preference', 'architecture']);
+const PRIORITY_KIND = Object.freeze({ convention: 0, preference: 1, architecture: 2, decision: 3, bugfix: 4, fact: 5 });
+
+const BACKSLASH_RE = /\\/g;
+const TRAILING_SLASH_RE = /\/+$/;
+const TOKEN_RE = /[\p{L}\p{N}_]{2,}/gu;
+const STEM_SUFFIX_1_RE = /(?:ing|tion|sion|ment|ness|able|ible)$/u;
+const STEM_SUFFIX_2_RE = /(?:ies)$/u;
+const STEM_SUFFIX_3_RE = /(?:es|ed|s)$/u;
+const NON_FTS_CHAR_RE = /[^a-z0-9_]/gi;
+const LINE_SPLIT_RE = /\r?\n/;
+const HYPHEN_RE = /-/g;
+const WHITESPACE_RUN_RE = /\s+/g;
+const CONVENTION_PATTERNS = [
+  /(?:remember(?:\s+(?:our|this|the))?\s+(?:project\s+)?convention|project\s+convention|naming\s+convention|coding\s+rule)\s*[:\-–]?\s*([^\r\n]{8,280})/i,
+  /\b(?:from now on|in this (?:repo|project|workspace),?\s+always|all\s+[a-z0-9_-]+\s+(?:codes?|names?|files?|functions?)\s+must\s+(?:start|end|use)\b)([^\r\n]{4,240})/i,
+];
+const REMEMBER_PREFIX_RE = /^remember\s+(?:that\s+)?/i;
+const TRAILING_PUNCT_RE = /[.:;,\s]+$/;
+const BUGFIX_SIGNAL_RE = /(?:fixed|pass|resolved|added|updated|verified)/i;
+
+const FNV_SEED_1 = (0x811c9dc5 ^ 17) >>> 0;
+const FNV_SEED_2 = (0x811c9dc5 ^ 131) >>> 0;
+// Pre-hashed 'g:' prefix (charCodes 103, 58) for zero-allocation 4-gram hashing.
+const G_PREFIX_H1 = Math.imul((Math.imul(FNV_SEED_1 ^ 103, 0x01000193) >>> 0) ^ 58, 0x01000193) >>> 0;
+const G_PREFIX_H2 = Math.imul((Math.imul(FNV_SEED_2 ^ 103, 0x01000193) >>> 0) ^ 58, 0x01000193) >>> 0;
 
 /** Domain concept groups so semantic paraphrases map onto shared latent dimensions alongside n-grams. */
 const SYNONYM_CONCEPTS = [
@@ -43,31 +69,45 @@ SYNONYM_CONCEPTS.forEach((group, idx) => {
 
 export function normalizeWorkspaceKey(workspacePath) {
   if (!workspacePath || typeof workspacePath !== 'string' || workspacePath.includes('\0') || !workspacePath.trim()) return '';
-  const resolved = resolve(workspacePath.trim()).replace(/\\/g, '/').replace(/\/+$/, '');
+  const resolved = resolve(workspacePath.trim()).replace(BACKSLASH_RE, '/').replace(TRAILING_SLASH_RE, '');
   return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
 }
 
 function tokenize(text) {
   return String(text ?? '')
     .toLowerCase()
-    .match(/[\p{L}\p{N}_]{2,}/gu) ?? [];
+    .match(TOKEN_RE) ?? [];
 }
 
 function lightStem(word) {
   if (word.length <= 4) return word;
   return word
-    .replace(/(?:ing|tion|sion|ment|ness|able|ible)$/u, '')
-    .replace(/(?:ies)$/u, 'y')
-    .replace(/(?:es|ed|s)$/u, '');
+    .replace(STEM_SUFFIX_1_RE, '')
+    .replace(STEM_SUFFIX_2_RE, 'y')
+    .replace(STEM_SUFFIX_3_RE, '');
 }
 
-function hashFeature(feature, seed = 0) {
-  let h = (0x811c9dc5 ^ seed) >>> 0;
+function addHashedFeature(accum, feature, weight) {
+  let h1 = FNV_SEED_1;
+  let h2 = FNV_SEED_2;
   for (let i = 0; i < feature.length; i++) {
-    h ^= feature.charCodeAt(i);
-    h = Math.imul(h, 0x01000193) >>> 0;
+    const c = feature.charCodeAt(i);
+    h1 = Math.imul(h1 ^ c, 0x01000193) >>> 0;
+    h2 = Math.imul(h2 ^ c, 0x01000193) >>> 0;
   }
-  return h;
+  accum[h1 & 255] += (h2 & 1) === 0 ? weight : -weight;
+}
+
+function addChar4Gram(accum, word, offset, weight) {
+  let h1 = G_PREFIX_H1;
+  let h2 = G_PREFIX_H2;
+  const end = offset + 4;
+  for (let i = offset; i < end; i++) {
+    const c = word.charCodeAt(i);
+    h1 = Math.imul(h1 ^ c, 0x01000193) >>> 0;
+    h2 = Math.imul(h2 ^ c, 0x01000193) >>> 0;
+  }
+  accum[h1 & 255] += (h2 & 1) === 0 ? weight : -weight;
 }
 
 /**
@@ -78,27 +118,27 @@ function hashFeature(feature, seed = 0) {
 export function embedTextInt8(text) {
   const accum = new Float32Array(VECTOR_DIM);
   const words = tokenize(text);
-  const add = (feat, weight) => {
-    const h1 = hashFeature(feat, 17);
-    const h2 = hashFeature(feat, 131);
-    const idx = h1 % VECTOR_DIM;
-    const sign = (h2 & 1) === 0 ? 1 : -1;
-    accum[idx] += sign * weight;
-  };
+  const wordLen = words.length;
+  let stem = wordLen > 0 ? lightStem(words[0]) : '';
 
-  for (let i = 0; i < words.length; i++) {
+  for (let i = 0; i < wordLen; i++) {
     const w = words[i];
-    add(`w:${w}`, 2.0);
-    const stem = lightStem(w);
-    if (stem !== w) add(`s:${stem}`, 1.4);
+    addHashedFeature(accum, `w:${w}`, 2.0);
+    if (stem !== w) addHashedFeature(accum, `s:${stem}`, 1.4);
     const concept = CONCEPT_LOOKUP.get(w) ?? CONCEPT_LOOKUP.get(stem);
-    if (concept) add(concept, 1.8);
-    if (i + 1 < words.length) add(`bi:${stem}_${lightStem(words[i + 1])}`, 1.2);
+    if (concept) addHashedFeature(accum, concept, 1.8);
+    let nextStem = '';
+    if (i + 1 < wordLen) {
+      nextStem = lightStem(words[i + 1]);
+      addHashedFeature(accum, `bi:${stem}_${nextStem}`, 1.2);
+    }
     if (w.length >= 4) {
-      for (let j = 0; j <= Math.min(w.length - 4, 20); j++) {
-        add(`g:${w.slice(j, j + 4)}`, 0.55);
+      const maxJ = Math.min(w.length - 4, 20);
+      for (let j = 0; j <= maxJ; j++) {
+        addChar4Gram(accum, w, j, 0.55);
       }
     }
+    stem = nextStem;
   }
 
   let normSq = 0;
@@ -125,23 +165,53 @@ export function cosineInt8(a, b) {
   return dot / Math.sqrt(na * nb);
 }
 
+function extractFtsTerms(query) {
+  const tokens = tokenize(query);
+  if (!tokens.length) return [];
+  const seen = new Set();
+  const terms = [];
+  for (let i = 0; i < tokens.length && terms.length < 16; i++) {
+    const t = tokens[i].replace(NON_FTS_CHAR_RE, '');
+    if (t.length >= 2 && !seen.has(t)) {
+      seen.add(t);
+      terms.push(t);
+    }
+  }
+  return terms;
+}
+
 function toFtsQuery(query) {
-  const terms = [...new Set(tokenize(query).map(t => t.replace(/[^a-z0-9_]/gi, '')).filter(t => t.length >= 2))].slice(0, 16);
+  const terms = extractFtsTerms(query);
   if (!terms.length) return '';
   return terms.map(t => `"${t}"*`).join(' OR ');
 }
 
-function resolveCitationPath(raw, workspacePath) {
+function resolveCitationPath(raw, workspacePath, rootCache = null) {
   if (!raw || raw.includes('\0')) return null;
   if (isAbsolute(raw)) return resolve(raw);
   if (!workspacePath || String(workspacePath).includes('\0')) return null;
-  const root = resolve(workspacePath);
+  let root;
+  if (rootCache) {
+    if (rootCache.root === undefined) rootCache.root = resolve(workspacePath);
+    root = rootCache.root;
+  } else {
+    root = resolve(workspacePath);
+  }
   const full = resolve(root, raw);
   const rel = relative(root, full);
   if (!rel || rel.startsWith('..') || isAbsolute(rel)) return null;
   if (existsSync(full)) {
     try {
-      const realRoot = realpathSync(root);
+      let realRoot;
+      if (rootCache) {
+        if (rootCache.realRoot === undefined) {
+          try { rootCache.realRoot = realpathSync(root); } catch { rootCache.realRoot = null; }
+        }
+        if (rootCache.realRoot === null) return null;
+        realRoot = rootCache.realRoot;
+      } else {
+        realRoot = realpathSync(root);
+      }
       const realFull = realpathSync(full);
       const realRel = relative(realRoot, realFull);
       if (!realRel || realRel.startsWith('..') || isAbsolute(realRel)) return null;
@@ -151,10 +221,10 @@ function resolveCitationPath(raw, workspacePath) {
   return full;
 }
 
-function snapshotFileCitation(filePath, workspacePath) {
+function snapshotFileCitation(filePath, workspacePath, rootCache = null) {
   const raw = String(filePath ?? '').trim();
   if (!raw || raw.includes('\0')) return null;
-  const full = resolveCitationPath(raw, workspacePath);
+  const full = resolveCitationPath(raw, workspacePath, rootCache);
   if (!full || !existsSync(full)) return { path: raw, mtimeMs: null, size: null, hash: null };
   try {
     const st = statSync(full);
@@ -171,9 +241,11 @@ function snapshotFileCitation(filePath, workspacePath) {
 function verifyCitations(citedFiles, workspacePath) {
   if (!Array.isArray(citedFiles) || !citedFiles.length) return { stale: false, staleFiles: [] };
   const staleFiles = [];
-  for (const cite of citedFiles) {
+  const rootCache = { root: undefined, realRoot: undefined };
+  for (let i = 0; i < citedFiles.length; i++) {
+    const cite = citedFiles[i];
     if (!cite?.path || typeof cite.path !== 'string' || cite.path.includes('\0')) continue;
-    const full = resolveCitationPath(cite.path, workspacePath);
+    const full = resolveCitationPath(cite.path, workspacePath, rootCache);
     if (!full) continue;
     try {
       if (!existsSync(full)) {
@@ -210,7 +282,8 @@ export function createCognitiveMemoryStore({ dataDir } = {}) {
     try {
       const parsed = JSON.parse(readFileSync(dbPath, 'utf8'));
       if (Array.isArray(parsed)) {
-        for (const r of parsed) {
+        for (let i = 0; i < parsed.length; i++) {
+          const r = parsed[i];
           if (!r || typeof r !== 'object' || typeof r.id !== 'string') continue;
           const emb = typeof r.embedding_b64 === 'string'
             ? Buffer.from(r.embedding_b64, 'base64')
@@ -225,11 +298,12 @@ export function createCognitiveMemoryStore({ dataDir } = {}) {
   function saveJsonRows() {
     if (!memRows) return;
     mkdirSync(memoryDir, { recursive: true });
-    const serialized = [...memRows.values()].map(r => {
+    const serialized = [];
+    for (const r of memRows.values()) {
       const { embedding, ...rest } = r;
       const buf = Buffer.isBuffer(embedding) ? embedding : Buffer.alloc(VECTOR_DIM);
-      return { ...rest, embedding_b64: buf.toString('base64') };
-    });
+      serialized.push({ ...rest, embedding_b64: buf.toString('base64') });
+    }
     const tmp = `${dbPath}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`;
     writeFileSync(tmp, JSON.stringify(serialized), 'utf8');
     renameSync(tmp, dbPath);
@@ -298,6 +372,14 @@ export function createCognitiveMemoryStore({ dataDir } = {}) {
         WHERE scope = ? AND workspace_key = ?
         ORDER BY CASE WHEN source = 'auto' THEN 0 ELSE 1 END ASC, use_count ASC, updated_at ASC
       `),
+      stmtFts: db.prepare(`
+        SELECT id, bm25(memories_fts, 0.0, 3.0, 1.5, 2.0, 1.0) AS score
+        FROM memories_fts
+        WHERE memories_fts MATCH ?
+        ORDER BY score ASC
+        LIMIT 40
+      `),
+      stmtWorkspaceIds: db.prepare(`SELECT id FROM memories WHERE scope = 'workspace' AND workspace_key = ?`),
     };
     return stmts;
   }
@@ -331,12 +413,14 @@ export function createCognitiveMemoryStore({ dataDir } = {}) {
   function enforceCap(scope, wsKey) {
     if (!DatabaseSync) {
       const storeMap = loadJsonRows();
-      const rows = [...storeMap.values()]
-        .filter(r => r.scope === scope && r.workspace_key === wsKey)
-        .sort((a, b) => (a.source === 'auto' ? 0 : 1) - (b.source === 'auto' ? 0 : 1)
-          || (a.use_count ?? 0) - (b.use_count ?? 0)
-          || String(a.updated_at ?? '').localeCompare(String(b.updated_at ?? '')));
+      const rows = [];
+      for (const r of storeMap.values()) {
+        if (r.scope === scope && r.workspace_key === wsKey) rows.push(r);
+      }
       if (rows.length <= MAX_MEMORIES_PER_SCOPE) return;
+      rows.sort((a, b) => (a.source === 'auto' ? 0 : 1) - (b.source === 'auto' ? 0 : 1)
+        || (a.use_count ?? 0) - (b.use_count ?? 0)
+        || String(a.updated_at ?? '').localeCompare(String(b.updated_at ?? '')));
       const excess = rows.length - MAX_MEMORIES_PER_SCOPE;
       for (let i = 0; i < excess; i++) storeMap.delete(rows[i].id);
       saveJsonRows();
@@ -364,29 +448,50 @@ export function createCognitiveMemoryStore({ dataDir } = {}) {
   }) {
     const cleanContent = String(content ?? '').trim().slice(0, 4000);
     if (!cleanContent) throw new Error('Memory content cannot be empty.');
-    const cleanTitle = String(title ?? cleanContent.split(/\r?\n/)[0] ?? 'Note').trim().slice(0, 160) || 'Note';
+    const cleanTitle = String(title ?? cleanContent.split(LINE_SPLIT_RE)[0] ?? 'Note').trim().slice(0, 160) || 'Note';
     const normScope = VALID_SCOPES.has(scope) ? scope : (workspacePath ? 'workspace' : 'global');
     const wsKey = normScope === 'workspace' ? normalizeWorkspaceKey(workspacePath) : '';
     const finalScope = normScope === 'workspace' && !wsKey ? 'global' : normScope;
     const normKind = VALID_KINDS.has(kind) ? kind : 'fact';
-    const cleanTags = Array.isArray(tags) ? [...new Set(tags.map(t => String(t ?? '').trim().slice(0, 48)).filter(Boolean))].slice(0, 12) : [];
-    const citations = Array.isArray(citedFiles)
-      ? citedFiles.map(f => snapshotFileCitation(typeof f === 'string' ? f : f?.path, workspacePath)).filter(Boolean).slice(0, 12)
-      : [];
+    const cleanTags = [];
+    if (Array.isArray(tags) && tags.length) {
+      const seenTags = new Set();
+      for (let i = 0; i < tags.length && cleanTags.length < 12; i++) {
+        const t = String(tags[i] ?? '').trim().slice(0, 48);
+        if (t && !seenTags.has(t)) {
+          seenTags.add(t);
+          cleanTags.push(t);
+        }
+      }
+    }
+    const citations = [];
+    if (Array.isArray(citedFiles) && citedFiles.length) {
+      const rootCache = { root: undefined, realRoot: undefined };
+      for (let i = 0; i < citedFiles.length && citations.length < 12; i++) {
+        const f = citedFiles[i];
+        const snap = snapshotFileCitation(typeof f === 'string' ? f : f?.path, workspacePath, rootCache);
+        if (snap) citations.push(snap);
+      }
+    }
 
-    const combinedText = `${cleanTitle}\n${cleanContent}\n${cleanTags.join(' ')}`;
+    const tagsText = cleanTags.join(' ');
+    const tagsJson = JSON.stringify(cleanTags);
+    const citationsJson = JSON.stringify(citations);
+    const combinedText = `${cleanTitle}\n${cleanContent}\n${tagsText}`;
     const vec = embedTextInt8(combinedText);
     const vecBuf = Buffer.from(vec.buffer, vec.byteOffset, vec.byteLength);
     const now = new Date().toISOString();
+    const cleanTitleLower = cleanTitle.toLowerCase();
+    const cleanContentLower = cleanContent.toLowerCase();
 
     if (!DatabaseSync) {
       const storeMap = loadJsonRows();
-      const existing = [...storeMap.values()].filter(r => r.scope === finalScope && r.workspace_key === wsKey);
       let duplicate = null;
-      for (const row of existing) {
-        if (String(row.title ?? '').toLowerCase() === cleanTitle.toLowerCase()) { duplicate = row; break; }
+      for (const row of storeMap.values()) {
+        if (row.scope !== finalScope || row.workspace_key !== wsKey) continue;
+        if (String(row.title ?? '').toLowerCase() === cleanTitleLower) { duplicate = row; break; }
         const rowVec = safeRowVec(row.embedding);
-        if (String(row.content ?? '').trim().toLowerCase() === cleanContent.toLowerCase() || (rowVec && cosineInt8(vec, rowVec) >= 0.94)) {
+        if (String(row.content ?? '').trim().toLowerCase() === cleanContentLower || (rowVec && cosineInt8(vec, rowVec) >= 0.94)) {
           duplicate = row;
           break;
         }
@@ -398,8 +503,8 @@ export function createCognitiveMemoryStore({ dataDir } = {}) {
           kind: normKind,
           title: cleanTitle,
           content: cleanContent,
-          tags_json: JSON.stringify(cleanTags),
-          citations_json: JSON.stringify(citations),
+          tags_json: tagsJson,
+          citations_json: citationsJson,
           source: mergedSource,
           embedding: vecBuf,
           updated_at: now,
@@ -408,7 +513,7 @@ export function createCognitiveMemoryStore({ dataDir } = {}) {
         saveJsonRows();
         return { action: 'updated', memory: hydrateRow(updated, workspacePath) };
       }
-      const id = `mem_${randomUUID().replace(/-/g, '').slice(0, 12)}`;
+      const id = `mem_${randomUUID().replace(HYPHEN_RE, '').slice(0, 12)}`;
       const created = {
         id,
         scope: finalScope,
@@ -417,8 +522,8 @@ export function createCognitiveMemoryStore({ dataDir } = {}) {
         kind: normKind,
         title: cleanTitle,
         content: cleanContent,
-        tags_json: JSON.stringify(cleanTags),
-        citations_json: JSON.stringify(citations),
+        tags_json: tagsJson,
+        citations_json: citationsJson,
         source,
         embedding: vecBuf,
         use_count: 0,
@@ -433,12 +538,14 @@ export function createCognitiveMemoryStore({ dataDir } = {}) {
 
     const { stmtCandidates, stmtUpdate, stmtDeleteFts, stmtInsertFts, stmtById, stmtInsert } = ensureDb();
     // Deduplicate identical title or near-identical vector in the same scope+workspace
-    const existing = stmtCandidates.all(wsKey).filter(r => r.scope === finalScope && r.workspace_key === wsKey);
+    const existing = stmtCandidates.all(wsKey);
     let duplicate = null;
-    for (const row of existing) {
-      if (row.title.toLowerCase() === cleanTitle.toLowerCase()) { duplicate = row; break; }
+    for (let i = 0; i < existing.length; i++) {
+      const row = existing[i];
+      if (row.scope !== finalScope || row.workspace_key !== wsKey) continue;
+      if (row.title.toLowerCase() === cleanTitleLower) { duplicate = row; break; }
       const rowVec = safeRowVec(row.embedding);
-      if (row.content.trim().toLowerCase() === cleanContent.toLowerCase() || (rowVec && cosineInt8(vec, rowVec) >= 0.94)) {
+      if (row.content.trim().toLowerCase() === cleanContentLower || (rowVec && cosineInt8(vec, rowVec) >= 0.94)) {
         duplicate = row;
         break;
       }
@@ -446,13 +553,13 @@ export function createCognitiveMemoryStore({ dataDir } = {}) {
 
     if (duplicate) {
       const mergedSource = duplicate.source === 'user' || source === 'user' ? 'user' : source === 'tool' ? 'tool' : duplicate.source;
-      stmtUpdate.run(normKind, cleanTitle, cleanContent, JSON.stringify(cleanTags), JSON.stringify(citations), mergedSource, vecBuf, now, duplicate.id);
+      stmtUpdate.run(normKind, cleanTitle, cleanContent, tagsJson, citationsJson, mergedSource, vecBuf, now, duplicate.id);
       stmtDeleteFts.run(duplicate.id);
-      stmtInsertFts.run(duplicate.id, cleanTitle, cleanContent, cleanTags.join(' '), normKind);
+      stmtInsertFts.run(duplicate.id, cleanTitle, cleanContent, tagsText, normKind);
       return { action: 'updated', memory: hydrateRow(stmtById.get(duplicate.id), workspacePath) };
     }
 
-    const id = `mem_${randomUUID().replace(/-/g, '').slice(0, 12)}`;
+    const id = `mem_${randomUUID().replace(HYPHEN_RE, '').slice(0, 12)}`;
     stmtInsert.run(
       id,
       finalScope,
@@ -461,14 +568,14 @@ export function createCognitiveMemoryStore({ dataDir } = {}) {
       normKind,
       cleanTitle,
       cleanContent,
-      JSON.stringify(cleanTags),
-      JSON.stringify(citations),
+      tagsJson,
+      citationsJson,
       source,
       vecBuf,
       now,
       now,
     );
-    stmtInsertFts.run(id, cleanTitle, cleanContent, cleanTags.join(' '), normKind);
+    stmtInsertFts.run(id, cleanTitle, cleanContent, tagsText, normKind);
     enforceCap(finalScope, wsKey);
     return { action: 'created', memory: hydrateRow(stmtById.get(id), workspacePath) };
   }
@@ -478,24 +585,32 @@ export function createCognitiveMemoryStore({ dataDir } = {}) {
     const wsKey = normalizeWorkspaceKey(workspacePath);
     const rawLimit = typeof limit === 'boolean' ? NaN : Number(limit);
     const maxOut = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.max(1, Math.min(25, Math.floor(rawLimit))) : 6;
-    const candidates = DatabaseSync
-      ? ensureDb().stmtCandidates.all(wsKey).filter(r => !kind || r.kind === kind)
-      : [...loadJsonRows().values()]
-          .filter(r => (r.scope === 'global' || (r.scope === 'workspace' && r.workspace_key === wsKey)) && (!kind || r.kind === kind))
-          .sort((a, b) => String(b.updated_at ?? '').localeCompare(String(a.updated_at ?? '')));
+    let candidates;
+    if (DatabaseSync) {
+      const all = ensureDb().stmtCandidates.all(wsKey);
+      candidates = kind ? all.filter(r => r.kind === kind) : all;
+    } else {
+      candidates = [];
+      for (const r of loadJsonRows().values()) {
+        if ((r.scope === 'global' || (r.scope === 'workspace' && r.workspace_key === wsKey)) && (!kind || r.kind === kind)) {
+          candidates.push(r);
+        }
+      }
+      candidates.sort((a, b) => String(b.updated_at ?? '').localeCompare(String(a.updated_at ?? '')));
+    }
     if (!candidates.length) return [];
 
     const trimmedQuery = String(query ?? '').trim();
     if (!trimmedQuery) {
       // Standing recall (e.g., conventions/preferences first, then most recently updated)
-      const priorityKind = { convention: 0, preference: 1, architecture: 2, decision: 3, bugfix: 4, fact: 5 };
       const ranked = [...candidates]
-        .sort((a, b) => (priorityKind[a.kind] ?? 9) - (priorityKind[b.kind] ?? 9) || String(b.updated_at ?? '').localeCompare(String(a.updated_at ?? '')))
+        .sort((a, b) => (PRIORITY_KIND[a.kind] ?? 9) - (PRIORITY_KIND[b.kind] ?? 9) || String(b.updated_at ?? '').localeCompare(String(a.updated_at ?? '')))
         .slice(0, maxOut);
       return ranked.map(r => hydrateRow(r, workspacePath));
     }
 
-    const candidateById = new Map(candidates.map(c => [c.id, c]));
+    const candidateById = new Map();
+    for (let i = 0; i < candidates.length; i++) candidateById.set(candidates[i].id, candidates[i]);
     const rrf = new Map();
     const addRank = (id, rank, weight = 1.0) => {
       if (!candidateById.has(id)) return;
@@ -507,79 +622,87 @@ export function createCognitiveMemoryStore({ dataDir } = {}) {
       const ftsQuery = toFtsQuery(trimmedQuery);
       if (ftsQuery) {
         try {
-          const bm25Rows = db.prepare(`
-            SELECT id, bm25(memories_fts, 0.0, 3.0, 1.5, 2.0, 1.0) AS score
-            FROM memories_fts
-            WHERE memories_fts MATCH ?
-            ORDER BY score ASC
-            LIMIT 40
-          `).all(ftsQuery);
-          bm25Rows.forEach((r, idx) => addRank(r.id, idx + 1, 1.35));
+          const bm25Rows = ensureDb().stmtFts.all(ftsQuery);
+          for (let idx = 0; idx < bm25Rows.length; idx++) {
+            addRank(bm25Rows[idx].id, idx + 1, 1.35);
+          }
         } catch { /* fallback to vector + substring */ }
       }
     } else {
-      const terms = [...new Set(tokenize(trimmedQuery).map(t => t.replace(/[^a-z0-9_]/gi, '')).filter(t => t.length >= 2))].slice(0, 16);
+      const terms = extractFtsTerms(trimmedQuery);
       if (terms.length) {
-        const lexScored = candidates
-          .map(row => {
-            const titleL = String(row.title ?? '').toLowerCase();
-            const contentL = String(row.content ?? '').toLowerCase();
-            const tagsL = String(row.tags_json ?? '').toLowerCase();
-            const kindL = String(row.kind ?? '').toLowerCase();
-            let score = 0;
-            for (const term of terms) {
-              if (titleL.includes(term)) score += 3.0;
-              if (contentL.includes(term)) score += 1.5;
-              if (tagsL.includes(term)) score += 2.0;
-              if (kindL.includes(term)) score += 1.0;
-            }
-            return { id: row.id, score };
-          })
-          .filter(x => x.score > 0)
-          .sort((a, b) => b.score - a.score)
-          .slice(0, 40);
-        lexScored.forEach((r, idx) => addRank(r.id, idx + 1, 1.35));
+        const lexScored = [];
+        for (let i = 0; i < candidates.length; i++) {
+          const row = candidates[i];
+          const titleL = String(row.title ?? '').toLowerCase();
+          const contentL = String(row.content ?? '').toLowerCase();
+          const tagsL = String(row.tags_json ?? '').toLowerCase();
+          const kindL = String(row.kind ?? '').toLowerCase();
+          let score = 0;
+          for (let t = 0; t < terms.length; t++) {
+            const term = terms[t];
+            if (titleL.includes(term)) score += 3.0;
+            if (contentL.includes(term)) score += 1.5;
+            if (tagsL.includes(term)) score += 2.0;
+            if (kindL.includes(term)) score += 1.0;
+          }
+          if (score > 0) lexScored.push({ id: row.id, score });
+        }
+        lexScored.sort((a, b) => b.score - a.score);
+        const lexCap = Math.min(lexScored.length, 40);
+        for (let idx = 0; idx < lexCap; idx++) {
+          addRank(lexScored[idx].id, idx + 1, 1.35);
+        }
       }
     }
 
     // 2. Dense Int8 Semantic Vector ranking
     const qVec = embedTextInt8(trimmedQuery);
-    const vecScored = candidates
-      .map(row => {
-        const rowVec = safeRowVec(row.embedding);
-        const sim = rowVec ? cosineInt8(qVec, rowVec) : 0;
-        return { id: row.id, sim };
-      })
-      .filter(x => x.sim > 0.08)
-      .sort((a, b) => b.sim - a.sim)
-      .slice(0, 40);
-    vecScored.forEach((x, idx) => addRank(x.id, idx + 1, 1.0 + x.sim * 0.5));
+    const vecScored = [];
+    for (let i = 0; i < candidates.length; i++) {
+      const row = candidates[i];
+      const rowVec = safeRowVec(row.embedding);
+      if (!rowVec) continue;
+      const sim = cosineInt8(qVec, rowVec);
+      if (sim > 0.08) vecScored.push({ id: row.id, sim });
+    }
+    vecScored.sort((a, b) => b.sim - a.sim);
+    const vecCap = Math.min(vecScored.length, 40);
+    for (let idx = 0; idx < vecCap; idx++) {
+      const x = vecScored[idx];
+      addRank(x.id, idx + 1, 1.0 + x.sim * 0.5);
+    }
 
     // 3. Always surface standing project conventions/preferences with a mild baseline boost if relevant or workspace-scoped
     const qLower = trimmedQuery.toLowerCase();
-    candidates.forEach((row, idx) => {
-      if (String(row.title ?? '').toLowerCase().includes(qLower) || qLower.includes(String(row.title ?? '').toLowerCase())) {
+    for (let idx = 0; idx < candidates.length; idx++) {
+      const row = candidates[idx];
+      const titleLower = String(row.title ?? '').toLowerCase();
+      if (titleLower.includes(qLower) || qLower.includes(titleLower)) {
         addRank(row.id, 1, 0.9);
       } else if (row.kind === 'convention' || row.kind === 'preference') {
         addRank(row.id, 25 + idx, 0.25);
       }
-    });
+    }
 
     let touchedJson = false;
-    const selected = [...rrf.entries()]
-      .sort((a, b) => b[1] - a[1])
-      .slice(0, maxOut)
-      .map(([id, score]) => {
-        if (touch) {
-          if (DatabaseSync) {
-            try { ensureDb().stmtBumpUse.run(id); } catch { /* ignore */ }
-          } else {
-            const row = candidateById.get(id);
-            if (row) { row.use_count = (row.use_count ?? 0) + 1; touchedJson = true; }
-          }
+    const ranked = [...rrf.entries()].sort((a, b) => b[1] - a[1]);
+    const outCap = Math.min(ranked.length, maxOut);
+    const selected = [];
+    const bumpStmt = touch && DatabaseSync ? ensureDb().stmtBumpUse : null;
+    for (let i = 0; i < outCap; i++) {
+      const [id, score] = ranked[i];
+      const row = candidateById.get(id);
+      if (touch) {
+        if (bumpStmt) {
+          try { bumpStmt.run(id); } catch { /* ignore */ }
+        } else if (row) {
+          row.use_count = (row.use_count ?? 0) + 1;
+          touchedJson = true;
         }
-        return { ...hydrateRow(candidateById.get(id), workspacePath), score: Number(score.toFixed(4)) };
-      });
+      }
+      selected.push({ ...hydrateRow(row, workspacePath), score: Number(score.toFixed(4)) });
+    }
     if (touchedJson) { try { saveJsonRows(); } catch { /* ignore */ } }
     return selected;
   }
@@ -589,10 +712,15 @@ export function createCognitiveMemoryStore({ dataDir } = {}) {
     const rawLimit = typeof limit === 'boolean' ? NaN : Number(limit);
     const cap = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.max(1, Math.min(200, Math.floor(rawLimit))) : 50;
     if (!DatabaseSync) {
-      const all = [...loadJsonRows().values()].sort((a, b) => String(b.updated_at ?? '').localeCompare(String(a.updated_at ?? '')));
-      if (includeAllWorkspaces) return all.slice(0, cap).map(r => hydrateRow(r, workspacePath));
-      const wsKey = normalizeWorkspaceKey(workspacePath);
-      return all.filter(r => r.scope === 'global' || (r.scope === 'workspace' && r.workspace_key === wsKey)).slice(0, cap).map(r => hydrateRow(r, workspacePath));
+      const wsKey = includeAllWorkspaces ? '' : normalizeWorkspaceKey(workspacePath);
+      const filtered = [];
+      for (const r of loadJsonRows().values()) {
+        if (includeAllWorkspaces || r.scope === 'global' || (r.scope === 'workspace' && r.workspace_key === wsKey)) {
+          filtered.push(r);
+        }
+      }
+      filtered.sort((a, b) => String(b.updated_at ?? '').localeCompare(String(a.updated_at ?? '')));
+      return filtered.slice(0, cap).map(r => hydrateRow(r, workspacePath));
     }
     const { stmtAll, stmtCandidates } = ensureDb();
     if (includeAllWorkspaces) return stmtAll.all(cap).map(r => hydrateRow(r, workspacePath));
@@ -645,26 +773,33 @@ export function createCognitiveMemoryStore({ dataDir } = {}) {
   function recallForFirstTurn({ message = '', workspacePath = '', maxChars = 2200 } = {}) {
     const capChars = typeof maxChars === 'number' && Number.isFinite(maxChars) && maxChars > 0 ? Math.floor(maxChars) : 2200;
     const standing = recall({ query: '', workspacePath, limit: 4, touch: false })
-      .filter(m => m.kind === 'convention' || m.kind === 'preference' || m.kind === 'architecture');
+      .filter(m => STANDING_KINDS.has(m.kind));
     const queryHits = String(message ?? '').trim()
       ? recall({ query: message, workspacePath, limit: 5, touch: true })
       : [];
     const seen = new Set();
     const merged = [];
-    for (const m of [...standing, ...queryHits]) {
-      if (seen.has(m.id)) continue;
-      seen.add(m.id);
-      merged.push(m);
+    for (let i = 0; i < standing.length; i++) {
+      const m = standing[i];
+      if (!seen.has(m.id)) { seen.add(m.id); merged.push(m); }
+    }
+    for (let i = 0; i < queryHits.length; i++) {
+      const m = queryHits[i];
+      if (!seen.has(m.id)) { seen.add(m.id); merged.push(m); }
     }
     if (!merged.length) return { block: '', memories: [] };
 
-    const lines = ['[Saved workspace & user memory — historical context; verify against current files if marked modified]'];
+    const header = '[Saved workspace & user memory — historical context; verify against current files if marked modified]';
+    const lines = [header];
+    let totalLen = header.length;
     const used = [];
-    for (const m of merged) {
+    for (let i = 0; i < merged.length; i++) {
+      const m = merged[i];
       const staleTag = m.stale ? ` [Verify: ${m.staleFiles.join(', ')}]` : '';
-      const entry = `- (${m.kind}) ${m.title}: ${m.content.replace(/\s+/g, ' ').trim()}${staleTag}`;
-      if (lines.join('\n').length + entry.length + 1 > capChars) break;
+      const entry = `- (${m.kind}) ${m.title}: ${m.content.replace(WHITESPACE_RUN_RE, ' ').trim()}${staleTag}`;
+      if (totalLen + entry.length + 1 > capChars) break;
       lines.push(entry);
+      totalLen += entry.length + 1;
       used.push({ id: m.id, title: m.title, kind: m.kind, stale: m.stale });
     }
     if (!used.length) return { block: '', memories: [] };
@@ -680,17 +815,13 @@ export function createCognitiveMemoryStore({ dataDir } = {}) {
     const saved = [];
     const msg = String(userMessage ?? '').trim();
     if (msg && msg.length <= 2000 && !msg.startsWith('SCRIPT:')) {
-      const conventionPatterns = [
-        /(?:remember(?:\s+(?:our|this|the))?\s+(?:project\s+)?convention|project\s+convention|naming\s+convention|coding\s+rule)\s*[:\-–]?\s*([^\r\n]{8,280})/i,
-        /\b(?:from now on|in this (?:repo|project|workspace),?\s+always|all\s+[a-z0-9_-]+\s+(?:codes?|names?|files?|functions?)\s+must\s+(?:start|end|use)\b)([^\r\n]{4,240})/i,
-      ];
-      for (const re of conventionPatterns) {
-        const m = re.exec(msg);
+      for (let i = 0; i < CONVENTION_PATTERNS.length; i++) {
+        const m = CONVENTION_PATTERNS[i].exec(msg);
         if (m) {
-          const ruleText = m[0].replace(/^remember\s+(?:that\s+)?/i, '').trim().slice(0, 320);
+          const ruleText = m[0].replace(REMEMBER_PREFIX_RE, '').trim().slice(0, 320);
           const alreadyCalledMemory = Array.isArray(tools) && tools.some(t => String(t?.name ?? '').includes('memory_remember'));
           if (!alreadyCalledMemory && ruleText.length >= 12) {
-            const title = ruleText.slice(0, 72).replace(/[.:;,\s]+$/, '');
+            const title = ruleText.slice(0, 72).replace(TRAILING_PUNCT_RE, '');
             const res = remember({
               title,
               content: ruleText,
@@ -708,26 +839,34 @@ export function createCognitiveMemoryStore({ dataDir } = {}) {
 
     // Episodic RSI / bugfix consolidation: if the turn modified files AND ran shell verification cleanly after >= 4 tool steps
     if (Array.isArray(tools) && tools.length >= 4 && workspacePath) {
-      const editedFiles = [...new Set(
-        tools
-          .filter(t => (t?.name === 'edit' || t?.name === 'write') && t?.state === 'done' && t?.preview)
-          .map(t => String(t.preview).trim())
-          .filter(Boolean),
-      )];
-      const ranShellOk = tools.some(t => (t?.name === 'pwsh' || t?.name === 'bash') && t?.state === 'done');
-      const answerSummary = String(assistantAnswer ?? '').trim();
-      if (editedFiles.length > 0 && ranShellOk && answerSummary.length >= 24 && /(?:fixed|pass|resolved|added|updated|verified)/i.test(answerSummary)) {
-        const firstSentence = answerSummary.replace(/\s+/g, ' ').slice(0, 260);
-        const res = remember({
-          title: `Updated ${editedFiles.slice(0, 2).join(', ')}`,
-          content: firstSentence,
-          kind: 'bugfix',
-          scope: 'workspace',
-          workspacePath,
-          citedFiles: editedFiles.slice(0, 6),
-          source: 'auto',
-        });
-        saved.push(res.memory);
+      const editedSet = new Set();
+      let ranShellOk = false;
+      for (let i = 0; i < tools.length; i++) {
+        const t = tools[i];
+        if (!t || t.state !== 'done') continue;
+        if ((t.name === 'edit' || t.name === 'write') && t.preview) {
+          const p = String(t.preview).trim();
+          if (p) editedSet.add(p);
+        } else if (t.name === 'pwsh' || t.name === 'bash') {
+          ranShellOk = true;
+        }
+      }
+      if (editedSet.size > 0 && ranShellOk) {
+        const answerSummary = String(assistantAnswer ?? '').trim();
+        if (answerSummary.length >= 24 && BUGFIX_SIGNAL_RE.test(answerSummary)) {
+          const editedFiles = [...editedSet];
+          const firstSentence = answerSummary.replace(WHITESPACE_RUN_RE, ' ').slice(0, 260);
+          const res = remember({
+            title: `Updated ${editedFiles.slice(0, 2).join(', ')}`,
+            content: firstSentence,
+            kind: 'bugfix',
+            scope: 'workspace',
+            workspacePath,
+            citedFiles: editedFiles.slice(0, 6),
+            source: 'auto',
+          });
+          saved.push(res.memory);
+        }
       }
     }
     return saved;
@@ -739,20 +878,24 @@ export function createCognitiveMemoryStore({ dataDir } = {}) {
     if (!wsKey) return { removed: 0 };
     if (!DatabaseSync) {
       const storeMap = loadJsonRows();
-      const ids = [...storeMap.values()].filter(r => r.scope === 'workspace' && r.workspace_key === wsKey).map(r => r.id);
+      const ids = [];
+      for (const r of storeMap.values()) {
+        if (r.scope === 'workspace' && r.workspace_key === wsKey) ids.push(r.id);
+      }
       if (!ids.length) return { removed: 0 };
-      for (const id of ids) storeMap.delete(id);
+      for (let i = 0; i < ids.length; i++) storeMap.delete(ids[i]);
       saveJsonRows();
       return { removed: ids.length };
     }
-    const { stmtDelete, stmtDeleteFts } = ensureDb();
-    const rows = db.prepare(`SELECT id FROM memories WHERE scope = 'workspace' AND workspace_key = ?`).all(wsKey);
+    const { stmtDelete, stmtDeleteFts, stmtWorkspaceIds } = ensureDb();
+    const rows = stmtWorkspaceIds.all(wsKey);
     if (!rows.length) return { removed: 0 };
     db.exec('BEGIN');
     try {
-      for (const row of rows) {
-        stmtDelete.run(row.id);
-        stmtDeleteFts.run(row.id);
+      for (let i = 0; i < rows.length; i++) {
+        const id = rows[i].id;
+        stmtDelete.run(id);
+        stmtDeleteFts.run(id);
       }
       db.exec('COMMIT');
     } catch (err) {

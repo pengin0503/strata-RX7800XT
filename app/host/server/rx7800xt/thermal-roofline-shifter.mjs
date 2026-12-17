@@ -36,6 +36,20 @@ export const GEAR_ORDER = Object.freeze([
   GEARS.COOL_RECOVERY,
 ]);
 
+const GEAR_INDEX_BY_NAME = Object.freeze({
+  [GEARS.TURBO_PEAK]: 0,
+  [GEARS.OPTIMAL_EFFICIENCY]: 1,
+  [GEARS.THERMAL_GUARD]: 2,
+  [GEARS.COOL_RECOVERY]: 3,
+});
+
+const HOLD_REASONS = Object.freeze([
+  'turbo_nominal',
+  'hold_optimal_efficiency',
+  'hold_thermal_guard',
+  'hold_cool_recovery',
+]);
+
 const DEFAULT_THRESHOLDS = Object.freeze({
   // Downshift (proactive step toward cooler gear)
   enterOptimalTMemC: 74,
@@ -61,6 +75,8 @@ const DEFAULT_THRESHOLDS = Object.freeze({
   exitOptimalTJunctionC: 82,
   exitOptimalPowerRatio: 0.87, // ~184.4 W
 });
+
+const DEFAULT_THRESHOLD_KEYS = Object.freeze(Object.keys(DEFAULT_THRESHOLDS));
 
 function isFiniteNonNegative(value) {
   return typeof value === 'number' && Number.isFinite(value) && value >= 0;
@@ -98,18 +114,16 @@ export function computePowerEfficiency(params = {}) {
   const validTariff = isFiniteNonNegative(jpyPerKwh);
   const validTaskTokens = isFinitePositive(tokensPer20TurnTask);
 
-  const failClosed = {
-    valid: false,
-    tokPerWatt: 0,
-    gpuTokPerWatt: 0,
-    totalPowerW: validPower ? totalPowerRaw : 0,
-    jpyPer1MTokens: Infinity,
-    jpyPer20TurnTask: Infinity,
-    kwhPer1MTokens: Infinity,
-  };
-
   if (!validPower || !validRate || !validTariff || !validTaskTokens) {
-    return failClosed;
+    return {
+      valid: false,
+      tokPerWatt: 0,
+      gpuTokPerWatt: 0,
+      totalPowerW: validPower ? totalPowerRaw : 0,
+      jpyPer1MTokens: Infinity,
+      jpyPer20TurnTask: Infinity,
+      kwhPer1MTokens: Infinity,
+    };
   }
 
   const totalPowerW = totalPowerRaw;
@@ -128,7 +142,15 @@ export function computePowerEfficiency(params = {}) {
     !Number.isFinite(jpyPer1MTokens) ||
     !Number.isFinite(jpyPer20TurnTask)
   ) {
-    return failClosed;
+    return {
+      valid: false,
+      tokPerWatt: 0,
+      gpuTokPerWatt: 0,
+      totalPowerW,
+      jpyPer1MTokens: Infinity,
+      jpyPer20TurnTask: Infinity,
+      kwhPer1MTokens: Infinity,
+    };
   }
 
   return {
@@ -276,9 +298,11 @@ function buildGearProfile(gear, { baseSpecK, highCpuWorkers, guardedCpuWorkers }
  */
 export function createThermalRooflineShifter(rawOptions = {}) {
   const options = rawOptions && typeof rawOptions === 'object' ? rawOptions : {};
-  const initialGear = GEAR_ORDER.includes(options.initialGear)
-    ? options.initialGear
-    : GEARS.TURBO_PEAK;
+  const initialGearIndex =
+    typeof options.initialGear === 'string' &&
+    Object.prototype.hasOwnProperty.call(GEAR_INDEX_BY_NAME, options.initialGear)
+      ? GEAR_INDEX_BY_NAME[options.initialGear]
+      : 0;
 
   const baseSpecK =
     Number.isInteger(options.baseSpecK) && options.baseSpecK >= 2
@@ -328,7 +352,8 @@ export function createThermalRooflineShifter(rawOptions = {}) {
       ? options.thresholds
       : {};
   const thresholds = { ...DEFAULT_THRESHOLDS };
-  for (const [key] of Object.entries(DEFAULT_THRESHOLDS)) {
+  for (let i = 0; i < DEFAULT_THRESHOLD_KEYS.length; i += 1) {
+    const key = DEFAULT_THRESHOLD_KEYS[i];
     const candidate = rawThresholds[key];
     if (typeof candidate !== 'number' || !Number.isFinite(candidate) || candidate <= 0) continue;
     thresholds[key] = key.endsWith('PowerRatio')
@@ -337,17 +362,27 @@ export function createThermalRooflineShifter(rawOptions = {}) {
   }
 
   const profileOpts = { baseSpecK, highCpuWorkers, guardedCpuWorkers };
+  const gearProfiles = GEAR_ORDER.map((gear) => Object.freeze(buildGearProfile(gear, profileOpts)));
+  const gearTargetPptW = gearProfiles.map((p) => Number((pptLimitW * p.powerCapRatio).toFixed(1)));
+  const enterOptimalPowerW = pptLimitW * thresholds.enterOptimalPowerRatio;
+  const exitOptimalPowerW = pptLimitW * thresholds.exitOptimalPowerRatio;
 
-  let currentGearIndex = GEAR_ORDER.indexOf(initialGear);
+  let currentGearIndex = initialGearIndex;
   let cooldownCounter = 0;
   let lastValidTMemC = null;
   let tickCount = 0;
-  const history = [];
+  // O(1) circular ring buffer for bounded history (eliminates O(N) Array.splice shifts per tick)
+  const historyRing = new Array(maxHistory);
+  let historyHead = 0;
+  let historyCount = 0;
 
   function pushHistory(entry) {
-    history.push(entry);
-    if (history.length > maxHistory) {
-      history.splice(0, history.length - maxHistory);
+    if (historyCount < maxHistory) {
+      historyRing[(historyHead + historyCount) % maxHistory] = entry;
+      historyCount += 1;
+    } else {
+      historyRing[historyHead] = entry;
+      historyHead = (historyHead + 1) % maxHistory;
     }
   }
 
@@ -388,7 +423,7 @@ export function createThermalRooflineShifter(rawOptions = {}) {
     if (
       tMemC >= thresholds.enterOptimalTMemC ||
       tJunctionC >= thresholds.enterOptimalTJunctionC ||
-      gpuPowerW >= pptLimitW * thresholds.enterOptimalPowerRatio
+      gpuPowerW >= enterOptimalPowerW
     ) {
       return {
         targetIndex: 1, // OPTIMAL_EFFICIENCY
@@ -422,7 +457,7 @@ export function createThermalRooflineShifter(rawOptions = {}) {
       return (
         tMemC <= thresholds.exitOptimalTMemC &&
         tJunctionC <= thresholds.exitOptimalTJunctionC &&
-        gpuPowerW <= pptLimitW * thresholds.exitOptimalPowerRatio
+        gpuPowerW <= exitOptimalPowerW
       );
     }
     return false;
@@ -437,16 +472,19 @@ export function createThermalRooflineShifter(rawOptions = {}) {
     predictedTMemC,
   }) {
     const safeGearIndex = Math.max(0, Math.min(GEAR_ORDER.length - 1, Number.isFinite(gearIndex) ? Math.trunc(gearIndex) : GEAR_ORDER.length - 1));
-    const gear = GEAR_ORDER[safeGearIndex];
-    const profile = buildGearProfile(gear, profileOpts);
+    const profile = gearProfiles[safeGearIndex];
     return {
-      ...profile,
+      gear: profile.gear,
+      prefillTile: profile.prefillTile,
+      maxSpecK: profile.maxSpecK,
+      cpuWorkers: profile.cpuWorkers,
+      powerCapRatio: profile.powerCapRatio,
       thermalSafe,
       efficiency,
       reason,
       telemetryValid,
       predictedTMemC,
-      targetPptW: Number((pptLimitW * profile.powerCapRatio).toFixed(1)),
+      targetPptW: gearTargetPptW[safeGearIndex],
       cooldownHold: {
         heldTicks: cooldownCounter,
         requiredTicks: cooldownHoldTicks,
@@ -538,8 +576,7 @@ export function createThermalRooflineShifter(rawOptions = {}) {
     } else {
       // Holding current target gear
       cooldownCounter = 0;
-      transitionReason =
-        currentGearIndex === 0 ? 'turbo_nominal' : `hold_${GEAR_ORDER[currentGearIndex].toLowerCase()}`;
+      transitionReason = HOLD_REASONS[currentGearIndex];
     }
 
     const thermalSafe =
@@ -580,29 +617,39 @@ export function createThermalRooflineShifter(rawOptions = {}) {
   }
 
   function getState() {
-    const profile = buildGearProfile(GEAR_ORDER[currentGearIndex], profileOpts);
+    const profile = gearProfiles[currentGearIndex];
     return {
-      ...profile,
+      gear: profile.gear,
+      prefillTile: profile.prefillTile,
+      maxSpecK: profile.maxSpecK,
+      cpuWorkers: profile.cpuWorkers,
+      powerCapRatio: profile.powerCapRatio,
       tickCount,
       cooldownHold: {
         heldTicks: cooldownCounter,
         requiredTicks: cooldownHoldTicks,
       },
-      historyLength: history.length,
+      historyLength: historyCount,
       maxHistory,
     };
   }
 
   function getHistory() {
-    return history.slice();
+    const out = new Array(historyCount);
+    for (let i = 0; i < historyCount; i += 1) {
+      out[i] = historyRing[(historyHead + i) % maxHistory];
+    }
+    return out;
   }
 
   function reset() {
-    currentGearIndex = GEAR_ORDER.indexOf(initialGear);
+    currentGearIndex = initialGearIndex;
     cooldownCounter = 0;
     lastValidTMemC = null;
     tickCount = 0;
-    history.length = 0;
+    historyRing.fill(undefined);
+    historyHead = 0;
+    historyCount = 0;
   }
 
   return {

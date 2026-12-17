@@ -69,28 +69,40 @@ class LogprobEntries:
             # entries are commonly already queued in exact output order.
             # Seek the first boundary at offset zero without replaying or
             # copying the entire unsent suffix on each delta.
+            tlen = len(text)
             at = 0
             for end, e in enumerate(pending, 1):
                 token = e["token"]
                 if not text.startswith(token, at):
                     break
                 at += len(token)
-                if at == len(text):
-                    return [pending.popleft() for _ in range(end)]
+                if at == tlen:
+                    popleft = pending.popleft
+                    return [popleft() for _ in range(end)]
 
             starts = [0]
+            tokens = []
+            pos = 0
+            starts_append = starts.append
+            tokens_append = tokens.append
             for entry in pending:
-                starts.append(starts[-1] + len(entry["token"]))
-            joined = "".join(e["token"] for e in pending)
+                tok = entry["token"]
+                tokens_append(tok)
+                pos += len(tok)
+                starts_append(pos)
+            joined = "".join(tokens)
+            n_starts = len(starts)
             i = joined.find(text)
             while i >= 0:
                 a = bisect_left(starts, i)          # first boundary even when some tokens are empty
-                if a < len(starts) and starts[a] == i:
-                    b = bisect_left(starts, i + len(text), a + 1)
-                    if b < len(starts) and starts[b] == i + len(text):
+                if a < n_starts and starts[a] == i:
+                    target = i + tlen
+                    b = bisect_left(starts, target, a + 1)
+                    if b < n_starts and starts[b] == target:
                         out = list(islice(pending, a, b))
+                        popleft = pending.popleft
                         for _ in range(b):
-                            pending.popleft()
+                            popleft()
                         return out
                 i = joined.find(text, i + 1)
         out = list(pending)
@@ -98,8 +110,9 @@ class LogprobEntries:
         return out
 
     def raw(self, t):
-        if hasattr(self.tok, "token_bytes"):
-            return self.tok.token_bytes(t)
+        token_bytes = getattr(self.tok, "token_bytes", None)
+        if token_bytes is not None:
+            return token_bytes(t)
         return self.tok.decode([t]).encode("utf-8")
 
     def take(self, eng) -> list:
@@ -112,43 +125,69 @@ class LogprobEntries:
         if cur is not self.lines and getattr(cur, "owner", None) is self.owner:
             old, self.lines = self.lines, cur
         out = []
+        stop_ids = self.stop_ids
+        allowed = self.allowed
+        isfinite = math.isfinite
+        inc_decode = self.inc.decode
+        out_append = out.append
+        tok = self.tok
+        token_bytes = getattr(tok, "token_bytes", None)
         for lines in (old, self.lines):
+            if not lines:
+                continue
+            popleft = lines.popleft
             while lines:
-                t, line = lines.popleft()
-                if t in self.stop_ids:
+                t, line = popleft()
+                if t in stop_ids:
                     continue
                 f = line.split()
                 if len(f) < 2 or f[0] != "LP":
                     continue
                 try:                               # "nan" (no head logits for that window row), "-nan(ind)"
                     lp = float(f[1])               # (MSVC) or a cut line: no entry for that token
-                    alts = [(int(i), float(v)) for i, _, v in (x.partition(":") for x in f[2:])]
+                    if not isfinite(lp):
+                        continue
+                    alts = []
+                    bad = False
+                    for x in f[2:]:
+                        idx_s, _, val_s = x.partition(":")
+                        v = float(val_s)
+                        if not isfinite(v):
+                            bad = True
+                            break
+                        alts.append((int(idx_s), v))
+                    if bad:
+                        continue
                 except ValueError:
-                    continue
-                if not math.isfinite(lp) or not all(math.isfinite(v) for _, v in alts):
                     continue
                 # Decode the chosen bytes only after every required ID has
                 # resolved: a discarded line must not leave a partial UTF-8
                 # character in the incremental decoder for the next token.
                 try:
-                    b = self.raw(t)
+                    b = token_bytes(t) if token_bytes is not None else tok.decode([t]).encode("utf-8")
                     top = []
-                    seen = {t} if self.allowed else None
+                    top_append = top.append
+                    seen = {t} if allowed else None
                     for i, v in alts:
                         if seen is not None:
-                            if i not in self.allowed or i in seen:
+                            if i not in allowed or i in seen:
                                 continue
                             seen.add(i)
-                        alt = b if i == t else self.raw(i)
-                        top.append({"token": alt.decode("utf-8", "replace"),
+                        if i == t:
+                            alt = b
+                        elif token_bytes is not None:
+                            alt = token_bytes(i)
+                        else:
+                            alt = tok.decode([i]).encode("utf-8")
+                        top_append({"token": alt.decode("utf-8", "replace"),
                                     "logprob": v, "bytes": list(alt)})
                 except (IndexError, KeyError, ValueError, OverflowError):
                     continue
-                e = {"token": self.inc.decode(b), "logprob": lp, "bytes": list(b),
+                e = {"token": inc_decode(b), "logprob": lp, "bytes": list(b),
                      "top_logprobs": top}
-                if self.allowed:
+                if allowed:
                     e = self._renormalise(e, t, lp, b)
-                out.append(e)
+                out_append(e)
         return out
 
     def _renormalise(self, e, t, lp, b):
@@ -167,11 +206,12 @@ class LogprobEntries:
         own = None
         if t in self.allowed:                      # named, and not repeated on the line: it is a candidate
             own = {"token": b.decode("utf-8", "replace"), "logprob": lp, "bytes": list(b)}
-            cand = [own] + cand
+            cand.insert(0, own)
         if not cand:
             return e                               # no named id observed for this token: its own logprob, no top
         mx = max(x["logprob"] for x in cand)
-        se = sum(math.exp(x["logprob"] - mx) for x in cand)
+        exp = math.exp
+        se = sum(exp(x["logprob"] - mx) for x in cand)
         log_sum = math.log(se)
         for x in cand:
             x["logprob"] = (x["logprob"] - mx) - log_sum
@@ -193,40 +233,60 @@ def _is_json(text: str) -> bool:
 def openai_collect(chunks) -> dict:
     content, reasoning, by_index, last, mcp = [], [], {}, None, []
     lps = {}                                       # "content" / "reasoning_content" -> logprob entries
+    content_append = content.append
+    reasoning_append = reasoning.append
+    mcp_append = mcp.append
     for c in chunks:
         if c is None:                              # a heartbeat
             continue
-        if c.get("strata_mcp"):
-            mcp.append(c["strata_mcp"])
+        smcp = c.get("strata_mcp")
+        if smcp:
+            mcp_append(smcp)
         choice = c["choices"][0]
-        if choice.get("logprobs"):
-            for k, v in choice["logprobs"].items():
-                if k not in lps:
-                    lps[k] = []
-                lps[k].extend(v)
+        clp = choice.get("logprobs")
+        if clp:
+            for k, v in clp.items():
+                bucket = lps.get(k)
+                if bucket is None:
+                    lps[k] = list(v)
+                else:
+                    bucket.extend(v)
         d = choice["delta"]
-        if d.get("content"):
-            content.append(d["content"])
-        if d.get("reasoning_content"):
-            reasoning.append(d["reasoning_content"])
-        for tc in d.get("tool_calls") or ():       # streamed calls arrive in pieces: merge them by index
-            index = tc.get("index", len(by_index))
-            if index not in by_index:
-                by_index[index] = {"id": None, "type": "function", "function": {"name": [], "arguments": []}}
-            cur = by_index[index]
-            cur["id"] = tc.get("id") or cur["id"]
-            fn = tc.get("function") or {}
-            for key in ("name", "arguments"):
-                if fn.get(key):
-                    cur["function"][key].append(fn[key])
+        dc = d.get("content")
+        if dc:
+            content_append(dc)
+        dr = d.get("reasoning_content")
+        if dr:
+            reasoning_append(dr)
+        tcs = d.get("tool_calls")
+        if tcs:                                    # streamed calls arrive in pieces: merge them by index
+            for tc in tcs:
+                index = tc.get("index", len(by_index))
+                cur = by_index.get(index)
+                if cur is None:
+                    cur = {"id": None, "type": "function", "function": {"name": [], "arguments": []}}
+                    by_index[index] = cur
+                tc_id = tc.get("id")
+                if tc_id:
+                    cur["id"] = tc_id
+                fn = tc.get("function")
+                if fn:
+                    cur_fn = cur["function"]
+                    fn_name = fn.get("name")
+                    if fn_name:
+                        cur_fn["name"].append(fn_name)
+                    fn_args = fn.get("arguments")
+                    if fn_args:
+                        cur_fn["arguments"].append(fn_args)
         last = c
     calls = []
     complete = last["choices"][0]["finish_reason"] == "tool_calls"
     for i in sorted(by_index):
         call = by_index[i]
         fn = call["function"]
-        fn["arguments"] = "".join(fn["arguments"])
-        if complete or _is_json(fn["arguments"]):   # a call the output ended inside (#211)
+        args_str = "".join(fn["arguments"])
+        fn["arguments"] = args_str
+        if complete or _is_json(args_str):         # a call the output ended inside (#211)
             fn["name"] = "".join(fn["name"])
             calls.append(call)
     # null content only beside tool calls, as OpenAI sends it; a reply that ran out of tokens while thinking gets ""
@@ -265,14 +325,15 @@ def logprob_span(text: str, part: str, entries: list):
     start = text.find(part)
     if start < 0:
         return None
+    target_end = start + len(part)
     at, first = 0, None
     for i, e in enumerate(entries):
         if at == start and first is None:
             first = i
-        if at == start + len(part) and first is not None:
+        if at == target_end and first is not None:
             return entries[first:i]
         at += len(e["token"])
-    return entries[first:] if first is not None and at == start + len(part) else None
+    return entries[first:] if first is not None and at == target_end else None
 
 
 def _same_json(a: str, b: str) -> bool:
@@ -325,31 +386,52 @@ def _with_reasoning(lps: dict, entries: list) -> dict:
 
 def anthropic_collect(events) -> dict:
     msg, blocks = None, []
+    cur_block = None
+    cur_key = None
+    cur_buf = None
     for item in events:
         if item is None:                           # a heartbeat
             continue
         name, e = item
-        if name == "message_start":
-            msg = e["message"]
-        elif name == "content_block_start":
-            blocks.append(dict(e["content_block"]))
-        elif name == "content_block_delta":
-            d, b = e["delta"], blocks[-1]
-            if d["type"] == "text_delta":
+        if name == "content_block_delta":
+            d = e["delta"]
+            dtype = d["type"]
+            if dtype == "text_delta":
                 key, part = "text", d["text"]
-            elif d["type"] == "thinking_delta":
+            elif dtype == "thinking_delta":
                 key, part = "thinking", d["thinking"]
             else:                                  # input_json_delta pieces: parsed when complete
                 key, part = "_json", d["partial_json"]
-            if isinstance(b.get(key, ""), str):
-                b[key] = [b.get(key, "")]
-            b[key].append(part)
-        elif name == "content_block_stop" and blocks and "_json" in blocks[-1]:
-            b = blocks[-1]
-            try:
-                b["input"] = json.loads("".join(b.pop("_json")) or "{}")
-            except ValueError:                     # a call the output ended inside (#211): it has no input to give
-                blocks.pop()
+            if key == cur_key and cur_buf is not None:
+                cur_buf.append(part)
+            else:
+                b = cur_block if cur_block is not None else blocks[-1]
+                existing = b.get(key)
+                if type(existing) is list:
+                    existing.append(part)
+                    cur_buf = existing
+                else:
+                    buf = [existing, part] if existing else [part]
+                    b[key] = buf
+                    cur_buf = buf
+                cur_key = key
+        elif name == "content_block_start":
+            cur_block = dict(e["content_block"])
+            blocks.append(cur_block)
+            cur_key = None
+            cur_buf = None
+        elif name == "content_block_stop":
+            if blocks and "_json" in blocks[-1]:
+                b = blocks[-1]
+                try:
+                    b["input"] = json.loads("".join(b.pop("_json")) or "{}")
+                except ValueError:                 # a call the output ended inside (#211): it has no input to give
+                    blocks.pop()
+            cur_block = None
+            cur_key = None
+            cur_buf = None
+        elif name == "message_start":
+            msg = e["message"]
         elif name == "message_delta":
             msg["stop_reason"] = e["delta"]["stop_reason"]
             msg["stop_sequence"] = e["delta"].get("stop_sequence")
@@ -360,8 +442,9 @@ def anthropic_collect(events) -> dict:
                 msg["strata_unread_tool_markup"] = e["strata_unread_tool_markup"]
     for block in blocks:
         for key in ("text", "thinking", "_json"):
-            if isinstance(block.get(key), list):
-                block[key] = "".join(block[key])
+            val = block.get(key)
+            if type(val) is list:
+                block[key] = "".join(val)
     for i in range(len(blocks) - 1):    # a turn with no </think>: the text is the answer; it is not also a thinking block
         a, b = blocks[i], blocks[i + 1]
         if a.get("type") == "thinking" and b.get("type") == "text" and a.get("thinking", "").strip() == b.get("text", "").strip():

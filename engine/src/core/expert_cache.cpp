@@ -748,7 +748,7 @@ bool ExpertCache::open_storage(uint64_t want, int64_t n_slots, int64_t n_layers,
 #endif
     // Zeroed so a slot read before it is filled is a DETERMINISTIC wrong answer rather than whatever the
     // allocator handed back.  A stale block of a previous process's memory would still sum to finite floats.
-    if (cudaMemset(base_, 0, (size_t) want) != cudaSuccess) {
+    if (want > 0 && cudaMemset(base_, 0, (size_t) want) != cudaSuccess) {
         err = "ExpertCache: cudaMemset of the slot arena failed";
 #if defined(STRATA_USE_HIP) && defined(_WIN32)
         if (seg_req_ <= 0 && !vmm_ && wddm_anti_sawtooth_enabled()) WddmDxgiReclaimTracker::instance().on_free(want);
@@ -868,7 +868,7 @@ bool drain_universal_h2d_if_active(std::string& err);
 }  // namespace
 
 void ExpertCache::close() {
-    {
+    if (base_ != nullptr || vmm_ || !segs_.empty()) {
         std::string drain_err;
         // The first failed handoff already attempts a copy-stream drain.
         // Retry before unmapping an arena. If even that fence fails, close()
@@ -953,12 +953,11 @@ int32_t ExpertCache::admit(int64_t layer, int64_t expert) {
         static_cast<uint64_t>(expert) >= static_cast<uint64_t>(n_expert_)) return kNotResident;
     const size_t at = static_cast<size_t>(layer) * static_cast<size_t>(n_expert_) + static_cast<size_t>(expert);
     if (at >= residency_.size()) return kNotResident;
-    const bool lfu_guard = expert_cache_lfu_guard_enabled();
     const int32_t existing = residency_[at];
     if (existing != kNotResident) {
         if (live_slots_ > 0 && static_cast<uint64_t>(static_cast<int64_t>(existing)) < static_cast<uint64_t>(live_slots_)) {
-            if (lfu_guard) {
-                auto& reg = lfu_guard_registry();
+            auto& reg = lfu_guard_registry();
+            if (reg.any_active.load(std::memory_order_relaxed) && expert_cache_lfu_guard_enabled()) {
                 std::lock_guard<std::mutex> lk(reg.mu);
                 if (auto* st = reg.find_locked(this)) st->record_hit(at, existing);
             }
@@ -966,6 +965,7 @@ int32_t ExpertCache::admit(int64_t layer, int64_t expert) {
         }
         return kNotResident;
     }
+    const bool lfu_guard = expert_cache_lfu_guard_enabled();
 
     if (!lfu_guard) {
         // R4.2g: THE PER-LAYER PATH.  Same "no eviction" rule, but the ceiling is this layer's own range rather
@@ -1219,18 +1219,33 @@ bool ExpertCache::fill_slot_queued_parts(int32_t slot, const BlobPart* parts, in
         err = "ExpertCache::fill_slot_queued_parts: the pieces are larger than a slot";
         return false;
     }
+    if (total == 0) return true;
     const size_t tail_len = (max_end < (uint64_t) cap) ? std::min<size_t>(512, cap - (size_t) max_end) : 0;
     bool staged = false;
     if (!universal_h2d_pool().try_submit(dst, parts, n, (size_t) max_end, cap, staged, err)) return false;
     if (!staged) {
-        for (int i = 0; i < n; ++i) {
-            if (parts[i].n == 0) continue;
-            const cudaError_t e = cudaMemcpyAsync(dst + parts[i].at, parts[i].p, (size_t) parts[i].n, cudaMemcpyHostToDevice,
+        for (int i = 0; i < n; ) {
+            if (parts[i].n == 0) { ++i; continue; }
+            const uint8_t* src_p = parts[i].p;
+            uint64_t dst_at = parts[i].at;
+            uint64_t run_n = parts[i].n;
+            int j = i + 1;
+            while (j < n) {
+                if (parts[j].n == 0) { ++j; continue; }
+                if (parts[j].p == src_p + run_n && parts[j].at == dst_at + run_n) {
+                    run_n += parts[j].n;
+                    ++j;
+                } else {
+                    break;
+                }
+            }
+            const cudaError_t e = cudaMemcpyAsync(dst + dst_at, src_p, (size_t) run_n, cudaMemcpyHostToDevice,
                                                   (cudaStream_t) 0);
             if (e != cudaSuccess) {
                 err = std::string("ExpertCache::fill_slot_queued_parts: ") + cudaGetErrorString(e);
                 return false;
             }
+            i = j;
         }
         if (tail_len > 0) {
             const cudaError_t e = cudaMemsetAsync(dst + max_end, 0, tail_len, (cudaStream_t) 0);
@@ -1283,7 +1298,8 @@ bool ExpertCache::verify_slot(int32_t slot, const uint8_t* host_blob, std::strin
     // has happened is not a check.  It also synchronises the fills queued before it, which is what makes the
     // comparison meaningful.
     if (!drain_universal_h2d_if_active(err)) return false;
-    std::vector<uint8_t> got((size_t) nb);
+    thread_local std::vector<uint8_t> got;
+    if (got.size() < nb) got.resize(nb);
     const cudaError_t e = cudaMemcpy(got.data(), src, (size_t) nb, cudaMemcpyDeviceToHost);
     if (e != cudaSuccess) {
         err = std::string("ExpertCache::verify_slot: ") + cudaGetErrorString(e);

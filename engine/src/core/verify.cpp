@@ -128,6 +128,49 @@ namespace strata::core {
 #include "verify_init.inl"
 #include "verify_record.inl"
 #include "verify_capture.inl"
+namespace {
+
+inline bool verify_env_eq_one(const char* name) noexcept {
+    const char* v = std::getenv(name);
+    return v != nullptr && v[0] == '1' && v[1] == '\0';
+}
+
+inline bool verify_env_starts_with_one(const char* name) noexcept {
+    const char* v = std::getenv(name);
+    return v != nullptr && v[0] == '1';
+}
+
+inline bool verify_env_flag_nonzero(const char* name) noexcept {
+    const char* v = std::getenv(name);
+    if (v == nullptr || v[0] == '\0') return false;
+    errno = 0;
+    char* end = nullptr;
+    const long parsed = std::strtol(v, &end, 10);
+    return end != v && errno == 0 && parsed != 0;
+}
+
+inline int verify_env_int_clamped(const char* name, int fallback, int lo, int hi) noexcept {
+    const char* v = std::getenv(name);
+    if (v == nullptr || v[0] == '\0') return fallback;
+    errno = 0;
+    char* end = nullptr;
+    const long parsed = std::strtol(v, &end, 10);
+    if (end == v || errno != 0) return fallback;
+    if (parsed < lo) return lo;
+    if (parsed > hi) return hi;
+    return static_cast<int>(parsed);
+}
+
+// High-water-mark host scratch buffer for logit readback: eliminates per-step
+// heap allocations and avoids shrink/zero-fill churn as T varies across windows.
+inline float* verify_scratch_logits_buf(size_t need) {
+    thread_local std::vector<float> buf;
+    if (buf.size() < need) buf.resize(need);
+    return buf.data();
+}
+
+}  // namespace
+
 bool Verifier::packed_ple_window(int T) const {
     return swift_verify_ple_q8_ && !batch_rec_ && !split_ && T > 0 &&
            static_cast<size_t>(T) <= strata::kernels::PleTable::kVerifyQ8Tokens;
@@ -218,8 +261,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     }
     if (!capture(T, err) || !capture_commit(err)) return false;
     begin_head_replay(ar_off_ ? exec_nr_[sel_variant_now][T] : exec_[sel_variant_now][T]);
-    const char* async_launch_env = std::getenv("STRATA_VERIFY_ASYNC_LAUNCH");
-    const bool threaded_launch = async_launch_env != nullptr && async_launch_env[0] == '1';
+    const bool threaded_launch = verify_env_starts_with_one("STRATA_VERIFY_ASYNC_LAUNCH");
     // The instrumented launch itself can wait for service. A split's helper
     // must not be joined before serving it, so in that mode use serial stages
     // with each stage's own HostGraphLaunch. Ordinary splits still overlap.
@@ -241,7 +283,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     uint32_t ple_rows[kVerifyLongT * PLE_N_HEADS];
     if (do_ple) {
         ss.ple.table->prefetch_verify_window(tokens, (size_t) T, ss.ple_prev, ss.ple.consts, ple_rows,
-                                              PlePredecessors::Chained, env_on("STRATA_PLE_BATCH_PREFETCH"));
+                                              PlePredecessors::Chained, verify_env_flag_nonzero("STRATA_PLE_BATCH_PREFETCH"));
         if (strata::core::is_mtp_expert_prefetch_enabled()) {
             static std::atomic<bool> logged_mtp_pf{false};
             if (!logged_mtp_pf.exchange(true, std::memory_order_relaxed)) {
@@ -265,7 +307,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         verify_write_doorbell((volatile uint32_t*) h_flag_, 1);
         flag_raised = true;
     }
-    const bool probe_on = env_on("STRATA_LAUNCH_PROBE");
+    const bool probe_on = verify_env_flag_nonzero("STRATA_LAUNCH_PROBE");
     static std::atomic<int> probe_count{0};
     const int probe_idx = probe_on && !pre ? probe_count.fetch_add(1) : -1;
     const bool probe_this = probe_idx >= 0 && probe_idx < 12;
@@ -315,7 +357,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
                 }
             });
         }
-        HostGraphLaunchWorker* reuse_worker = threaded_launch && env_on("STRATA_VERIFY_REUSE_LAUNCH_THREAD")
+        HostGraphLaunchWorker* reuse_worker = threaded_launch && verify_env_flag_nonzero("STRATA_VERIFY_REUSE_LAUNCH_THREAD")
             ? &launch_worker_ : nullptr;
         launch_o.emplace(ar_off_ ? exec_nr_[sel_variant_now][T] : exec_[sel_variant_now][T], cs_, device_, threaded_launch,
                          [this] { if (!released_.load()) (void) release_gpu_waits(5000); }, reuse_worker);
@@ -329,7 +371,9 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         }
         trace_ev("LAUNCHED", -1, -1, (int64_t) le);
         if (le != cudaSuccess) { err = std::string("verify: launch: ") + cudaGetErrorString(le); return false; }
+#if defined(_WIN32)
         (void) launch_o->query();
+#endif
         VDBG("launched\n");
     }
     // The overlapped split: the next stage's window is staged and launched on a helper thread while this thread
@@ -530,10 +574,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     }
     if (!pre) {
         if (do_ple && ple_flag_mode != 0 && graph_launched) {
-            static const bool trace_early = [] {
-                const char* v = std::getenv("STRATA_AB_TRACE_EARLY_PLE");
-                return v && std::strcmp(v, "1") == 0;
-            }();
+            const bool trace_early = verify_env_eq_one("STRATA_AB_TRACE_EARLY_PLE");
             static std::atomic<bool> traced{false};
             if (trace_early && !traced.exchange(true, std::memory_order_relaxed))
                 std::fprintf(stderr, "strata verify: Swift early PLE graph mode=%d\n", ple_flag_mode);
@@ -551,7 +592,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         const OnDevice back(device_);
         const cudaError_t se = cudaStreamSynchronize(cs_);
         if (copy_used_) {
-            cudaStreamSynchronize(copy_);
+            if (cudaStreamQuery(copy_) == cudaErrorNotReady) (void) cudaStreamSynchronize(copy_);
             copy_used_ = false;
         }
         if (!ok) return false;
@@ -581,10 +622,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     // to remove, and only if its graph already writes the actual logits.
     const bool enqueue_tail = [&] {
         if (!sampled || !head_sampling_ || measure || spec_q_ != nullptr || spec_nq_ != 0) return false;
-        static const bool enabled = [] {
-            const char* s = std::getenv("STRATA_VERIFY_SAMPLE_TAIL");
-            return s != nullptr && std::strcmp(s, "1") == 0;
-        }();
+        const bool enabled = verify_env_eq_one("STRATA_VERIFY_SAMPLE_TAIL");
         return enabled && VerifySampleTailIn{
             lb_ == 0 && le_ == g.n_layers && next_ == nullptr && !pre && !batch_rec_ &&
                 head_ && head_->loaded() && !head_->is_split(),
@@ -618,7 +656,8 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     commit_pending_ = false;
     progress_at("verify window: waiting for the expert copies", (int64_t) T);
     if (copy_used_) {
-        cudaStreamSynchronize(copy_);   // no host function of this window may raise flag B in the next one
+        // cs_ already waited on all uploaded flagB layers; fast-path query avoids a blocking sync when copy_ is idle.
+        if (cudaStreamQuery(copy_) == cudaErrorNotReady) (void) cudaStreamSynchronize(copy_);
         copy_used_ = false;
     }
     if (h_bal_ != nullptr && !all_resident_ && !bal_paused_) pcie_balance_window(steps, G);
@@ -639,10 +678,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         return false;
     }
     if (tail_submit == SampleTailSubmit::Queued) {
-        static const bool trace = [] {
-            const char* s = std::getenv("STRATA_VERIFY_SAMPLE_TAIL_TRACE");
-            return s && std::strcmp(s, "1") == 0;
-        }();
+        const bool trace = verify_env_eq_one("STRATA_VERIFY_SAMPLE_TAIL_TRACE");
         static std::atomic<bool> reported{false};
         if (trace && !reported.exchange(true, std::memory_order_relaxed))
             std::fprintf(stderr, "strata verify: same-stream sampled tail joined in one fence\n");
@@ -667,10 +703,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
             // embedding gather. That buffer has no writers until the next
             // verify window, and the sampler's draft slice excludes the root.
             // Do not borrow a split/prelaunched/batch window's token staging.
-            static const bool reuse_ids = [] {
-                const char* s = std::getenv("STRATA_VERIFY_PROPOSAL_REUSE_IDS");
-                return s != nullptr && std::strcmp(s, "1") == 0;
-            }();
+            const bool reuse_ids = verify_env_eq_one("STRATA_VERIFY_PROPOSAL_REUSE_IDS");
             const int32_t* device_window =
                 reuse_ids && own_window_inputs && lb_ == 0 && le_ == g.n_layers && next_ == nullptr && !batch_rec_
                     ? tok_ : nullptr;
@@ -707,10 +740,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
             return false;
         }
         if (reused_drafts) {
-            static const bool trace = [] {
-                const char* s = std::getenv("STRATA_VERIFY_PROPOSAL_REUSE_IDS_TRACE");
-                return s != nullptr && std::strcmp(s, "1") == 0;
-            }();
+            const bool trace = verify_env_eq_one("STRATA_VERIFY_PROPOSAL_REUSE_IDS_TRACE");
             static std::atomic<bool> reported{false};
             if (trace && !reported.exchange(true, std::memory_order_relaxed))
                 std::fprintf(stderr, "strata verify: proposal reused staged draft IDs without reupload\n");
@@ -750,7 +780,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
 #if defined(__linux__) && defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
             // Ranged SLOG is a fresh, one-stage, native Swift greedy debug
             // replay, not a profiler and not a sampling-law test.
-            static const auto interval = sparse_quality_dump::Range::parse(range);
+            const auto interval = sparse_quality_dump::Range::parse(range);
             static const bool native_swift = [&] {
                 cudaDeviceProp props{};
                 if (cudaGetDeviceProperties(&props, device_) != cudaSuccess) {
@@ -783,15 +813,15 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
             static std::FILE* lf = std::fopen(logits_path, "wb");
             static int32_t lrec = 0;
             if (lf != nullptr && head_logits_ != nullptr && n_vocab_ > 0) {
-                thread_local std::vector<float> h;
-                h.resize((size_t) T * (size_t) n_vocab_);
+                const size_t n_elems = (size_t) T * (size_t) n_vocab_;
+                float* const h = verify_scratch_logits_buf(n_elems);
                 std::string copy_error;
-                if (read_logits_host(h.data(), 0, T, copy_error)) {
+                if (read_logits_host(h, 0, T, copy_error)) {
                     const int32_t hdr[4] = {0x53474F4C /*"LOGS"*/, T, (int32_t) n_vocab_, lrec++};
                     const int64_t hpos = pos0;
                     const bool w_ok = std::fwrite(hdr, sizeof hdr, 1, lf) == 1 &&
                                       std::fwrite(&hpos, sizeof hpos, 1, lf) == 1 &&
-                                      std::fwrite(h.data(), sizeof(float), h.size(), lf) == h.size() &&
+                                      std::fwrite(h, sizeof(float), n_elems, lf) == n_elems &&
                                       std::fflush(lf) == 0;
                     if (!w_ok) {
                         static bool w_said = false;
@@ -813,10 +843,9 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     if (const char* dbg_env = std::getenv("STRATA_DBG_NAN"); dbg_env != nullptr && dbg_env[0] != '\0' && dbg_env[0] != '0') {   // debug: the first non-finite head
         static bool reported = false;
         if (!reported && head_logits_ != nullptr && n_vocab_ > 0) {
-            thread_local std::vector<float> h;
-            h.resize((size_t) T * (size_t) n_vocab_);
+            float* const h = verify_scratch_logits_buf((size_t) T * (size_t) n_vocab_);
             std::string copy_error;
-            if (read_logits_host(h.data(), 0, T, copy_error))
+            if (read_logits_host(h, 0, T, copy_error))
             for (int t = 0; t < T && !reported; ++t) {
                 int64_t bad = 0;
                 for (int64_t v = 0; v < n_vocab_; ++v) bad += !std::isfinite(h[(size_t) t * n_vocab_ + v]);

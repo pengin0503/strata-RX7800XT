@@ -23,6 +23,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cerrno>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -77,10 +78,11 @@ inline bool env_is_one(const char* name) noexcept {
 
 inline size_t env_prefetch_ahead(size_t dflt = 16u) noexcept {
     const char* v = std::getenv("STRATA_ZEN5_TABLE_PREFETCH_AHEAD");
-    if (v == nullptr || v[0] == '\0') return dflt;
+    if (v == nullptr || v[0] == '\0' || v[0] < '0' || v[0] > '9') return dflt;
+    errno = 0;
     char* end = nullptr;
     const unsigned long long n = std::strtoull(v, &end, 10);
-    if (end == v || *end != '\0' || n == 0) return dflt;
+    if (errno != 0 || end == v || *end != '\0' || n == 0u) return dflt;
     return static_cast<size_t>(std::min<unsigned long long>(n, 64ull));
 }
 
@@ -265,6 +267,7 @@ inline const std::array<float, 256>& fp8_e4m3_lut() noexcept {
 // -----------------------------------------------------------------------------
 
 inline void dequant_row_scalar(const uint8_t* row, uint32_t dim, TableFormat fmt, float table_scale, float* out) noexcept {
+    if (row == nullptr || out == nullptr || dim == 0u) return;
     switch (fmt) {
         case TableFormat::IQ4_NL: {
             const uint32_t nb = dim / 32u;
@@ -579,6 +582,7 @@ inline void scale_row_avx512(float* __restrict out, uint32_t dim, float scale) n
 
 STRATA_ZEN5_AVX512_TARGET
 inline void dequant_row_avx512(const uint8_t* __restrict row, uint32_t dim, TableFormat fmt, float table_scale, float* __restrict out) noexcept {
+    if (row == nullptr || out == nullptr || dim == 0u) return;
     switch (fmt) {
         case TableFormat::IQ4_NL:        dequant_row_iq4nl_avx512(row, dim, out); break;
         case TableFormat::Q4_0:          dequant_row_q4_0_avx512(row, dim, out); break;
@@ -655,20 +659,20 @@ inline void gather_dequant_ram_table_avx512_fmt(
     size_t ahead) noexcept {
     const size_t row_f32_bytes = static_cast<size_t>(dim) * sizeof(float);
     const size_t ahead_l2 = ahead * 2u;
+    const size_t l1_end = (ahead > 0u && n_rows > ahead) ? (n_rows - ahead) : 0u;
+    const size_t l2_end = (ahead > 0u && n_rows > ahead_l2) ? (n_rows - ahead_l2) : 0u;
     const bool apply_post_scale = (Fmt != TableFormat::F8_E4M3 && Fmt != TableFormat::ENGRAM_I8_F32 && scale != 1.0f);
     for (size_t i = 0; i < n_rows; ++i) {
-        if (ahead > 0u) {
-            if (i + ahead < n_rows) {
-                const uint64_t next_rid = static_cast<uint64_t>(row_ids[i + ahead]);
-                if (next_rid < table_rows) {
-                    prefetch_row_t0(base + next_rid * static_cast<uint64_t>(rb), rb);
-                }
+        if (i < l1_end) {
+            const uint64_t next_rid = static_cast<uint64_t>(row_ids[i + ahead]);
+            if (next_rid < table_rows) {
+                prefetch_row_t0(base + next_rid * static_cast<uint64_t>(rb), rb);
             }
-            if (i + ahead_l2 < n_rows) {
-                const uint64_t far_rid = static_cast<uint64_t>(row_ids[i + ahead_l2]);
-                if (far_rid < table_rows) {
-                    prefetch_row_t1(base + far_rid * static_cast<uint64_t>(rb), rb);
-                }
+        }
+        if (i < l2_end) {
+            const uint64_t far_rid = static_cast<uint64_t>(row_ids[i + ahead_l2]);
+            if (far_rid < table_rows) {
+                prefetch_row_t1(base + far_rid * static_cast<uint64_t>(rb), rb);
             }
         }
         float* const dst = out_f32 + i * static_cast<size_t>(dim);
@@ -742,7 +746,7 @@ inline void gather_dequant_ram_table(
     const size_t row_f32_bytes = static_cast<size_t>(dim) * sizeof(float);
     if (n_rows > (std::numeric_limits<size_t>::max)() / row_f32_bytes) return;
 
-    if (base == nullptr || row_ids == nullptr) {
+    if (base == nullptr || row_ids == nullptr || table_rows == 0u || rb == 0u) {
         std::memset(out_f32, 0, n_rows * row_f32_bytes);
         return;
     }
@@ -774,19 +778,19 @@ inline void gather_dequant_ram_table(
     }
 #endif
     const size_t ahead_l2 = ahead * 2u;
+    const size_t l1_end = (ahead > 0u && n_rows > ahead) ? (n_rows - ahead) : 0u;
+    const size_t l2_end = (ahead > 0u && n_rows > ahead_l2) ? (n_rows - ahead_l2) : 0u;
     for (size_t i = 0; i < n_rows; ++i) {
-        if (ahead > 0u) {
-            if (i + ahead < n_rows) {
-                const uint64_t next_rid = static_cast<uint64_t>(row_ids[i + ahead]);
-                if (next_rid < table_rows) {
-                    prefetch_row_t0(base + next_rid * static_cast<uint64_t>(rb), rb);
-                }
+        if (i < l1_end) {
+            const uint64_t next_rid = static_cast<uint64_t>(row_ids[i + ahead]);
+            if (next_rid < table_rows) {
+                prefetch_row_t0(base + next_rid * static_cast<uint64_t>(rb), rb);
             }
-            if (i + ahead_l2 < n_rows) {
-                const uint64_t far_rid = static_cast<uint64_t>(row_ids[i + ahead_l2]);
-                if (far_rid < table_rows) {
-                    prefetch_row_t1(base + far_rid * static_cast<uint64_t>(rb), rb);
-                }
+        }
+        if (i < l2_end) {
+            const uint64_t far_rid = static_cast<uint64_t>(row_ids[i + ahead_l2]);
+            if (far_rid < table_rows) {
+                prefetch_row_t1(base + far_rid * static_cast<uint64_t>(rb), rb);
             }
         }
         float* const dst = out_f32 + i * static_cast<size_t>(dim);

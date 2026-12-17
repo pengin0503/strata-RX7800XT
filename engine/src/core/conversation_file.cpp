@@ -99,12 +99,15 @@ struct Out {
     template<class T> void vec(const std::vector<T>& v) { u64(v.size()); if (!v.empty()) raw(v.data(), v.size() * sizeof(T)); }
     void buffer(const ConversationBuffer& b) {
         u64(b.size());
+        if (b.empty()) return;
+        if (!f) { count(b.size()); return; }
         b.visit(0, b.size(), [&](const uint8_t* p, size_t c, size_t) { raw(p, c); return ok; });
     }
     // a K/V part pulled from its owner straight into the file block (sizing pass: counted, never read)
     void source(const SessionKvSource& s, size_t part) {
         const size_t size = s.sizes[part];
         u64(size);
+        if (size == 0) return;
         if (!f) { count(size); return; }
         for (size_t at = 0; at < size && ok;) {
             size_t room = 0;
@@ -129,20 +132,26 @@ struct Out {
 
 void put_kv_header(Out& o, int format, int64_t cells, int64_t heads, int64_t head_dim, int64_t page_size,
                    int64_t pooled_rows, int64_t idx_dim) {
-    for (int64_t v : {int64_t(format), cells, heads, head_dim, page_size, pooled_rows, idx_dim}) o.i64(v);
+    const int64_t hdr[7] = {int64_t(format), cells, heads, head_dim, page_size, pooled_rows, idx_dim};
+    o.raw(hdr, sizeof(hdr));
 }
 
 void put_checkpoint(Out& o, const ConversationCheckpoint& c) {
     o.vec(c.ids);
     o.u64(c.imgs.size());
-    for (const auto& k : c.imgs) { o.i64(k.start); o.u64(k.hash); }
+    for (const auto& k : c.imgs) {
+        const uint64_t pair[2] = {static_cast<uint64_t>(k.start), k.hash};
+        o.raw(pair, sizeof(pair));
+    }
     o.vec(c.gdn); o.vec(c.ple); o.vec(c.tails); o.vec(c.dead); o.vec(c.block_pos);
     o.u64(c.used);
 }
 
 void put_payload(Out& o, const SavedConversation& s, const std::vector<SessionKvSource>* sources = nullptr) {
-    for (int64_t g : s.geometry) o.i64(g);
-    o.i64(s.layer_lo); o.i64(s.layer_hi); o.u64(s.cvec ? 1 : 0);
+    static_assert(sizeof(s.geometry) == 18 * sizeof(int64_t));
+    o.raw(s.geometry.data(), sizeof(s.geometry));
+    const uint64_t meta[3] = {static_cast<uint64_t>(s.layer_lo), static_cast<uint64_t>(s.layer_hi), s.cvec ? 1ull : 0ull};
+    o.raw(meta, sizeof(meta));
     put_checkpoint(o, s.live);
     o.u64(s.checkpoints.size());
     for (const auto& c : s.checkpoints) put_checkpoint(o, c);
@@ -173,8 +182,9 @@ struct In {
     bool fail(const std::string& m) { if (error.empty()) error = "session file: " + m; return false; }
     bool raw(void* p, size_t c) {
         if (c > left) return fail("payload ends early");
-        if (c && !p) return fail("null read buffer");
-        if (c && !f->read(p, c)) { kind = f->kind(); return fail("read error: " + f->error()); }
+        if (c == 0) return true;
+        if (!p) return fail("null read buffer");
+        if (!f->read(p, c)) { kind = f->kind(); return fail("read error: " + f->error()); }
         hash.update(p, c);
         left -= c;
         return true;
@@ -193,15 +203,17 @@ struct In {
     template<class T> bool vec(std::vector<T>& v, uint64_t limit = UINT64_MAX) {
         uint64_t n = 0;
         if (!count(n, sizeof(T), limit)) return false;
+        if (n == 0) { v.clear(); return true; }
         v.resize((size_t) n);
-        return n == 0 || raw(v.data(), (size_t) n * sizeof(T));
+        return raw(v.data(), (size_t) n * sizeof(T));
     }
     bool buffer(ConversationBuffer& b, size_t part) {
         uint64_t n = 0;
         const uint64_t limit = kv_layer < limits.max_kv_bytes.size() ? limits.max_kv_bytes[kv_layer][part] : UINT64_MAX;
         if (!count(n, 1, limit)) return false;
         b = {};
-        b.resize((size_t) n);
+        if (n == 0) return true;
+        b.resize_for_overwrite((size_t) n);
         return b.visit(0, b.size(), [&](uint8_t* p, size_t c, size_t) { return raw(p, c); });
     }
 };
@@ -211,19 +223,28 @@ bool get_checkpoint(In& in, ConversationCheckpoint& c) {
     uint64_t n = 0;
     if (!in.count(n, 16, in.limits.max_tokens)) return false;
     c.imgs.resize((size_t) n);
-    for (auto& k : c.imgs) if (!in.i64(k.start) || !in.u64(k.hash)) return false;
+    for (auto& k : c.imgs) {
+        uint64_t pair[2] = {};
+        if (!in.raw(pair, sizeof(pair))) return false;
+        k.start = static_cast<int64_t>(pair[0]);
+        k.hash = pair[1];
+    }
     const auto& m = in.limits.max_state_bytes;   // byte arrays: element and byte counts are the same
     return in.vec(c.gdn, m[0]) && in.vec(c.ple, m[1]) && in.vec(c.tails, m[2]) && in.vec(c.dead, m[3]) &&
            in.vec(c.block_pos, m[4]) && in.u64(c.used);
 }
 
 bool get_payload(In& in, SavedConversation& s) {
-    for (auto& g : s.geometry) if (!in.i64(g)) return false;
+    static_assert(sizeof(s.geometry) == 18 * sizeof(int64_t));
+    if (!in.raw(s.geometry.data(), sizeof(s.geometry))) return false;
     // checked before any state array is read: a file of another geometry allocates nothing
     if (in.limits.geometry && *in.limits.geometry != s.geometry)
         return in.fail("saved with another model geometry than this runtime's");
-    uint64_t cvec = 0;
-    if (!in.i64(s.layer_lo) || !in.i64(s.layer_hi) || !in.u64(cvec)) return false;
+    uint64_t meta[3] = {};
+    if (!in.raw(meta, sizeof(meta))) return false;
+    s.layer_lo = static_cast<int64_t>(meta[0]);
+    s.layer_hi = static_cast<int64_t>(meta[1]);
+    const uint64_t cvec = meta[2];
     if (in.limits.layer_range &&
         (in.limits.layer_range->first != s.layer_lo || in.limits.layer_range->second != s.layer_hi))
         return in.fail("saved with another layer range than this runtime's");
@@ -239,9 +260,11 @@ bool get_payload(In& in, SavedConversation& s) {
     s.kv.resize((size_t) n);
     for (auto& k : s.kv) {
         in.kv_layer = (size_t) (&k - s.kv.data());
-        int64_t format = 0;
-        if (!in.i64(format) || !in.i64(k.cells) || !in.i64(k.heads) || !in.i64(k.head_dim) ||
-            !in.i64(k.page_size) || !in.i64(k.pooled_rows) || !in.i64(k.idx_dim)) return false;
+        int64_t hdr[7] = {};
+        if (!in.raw(hdr, sizeof(hdr))) return false;
+        const int64_t format = hdr[0];
+        k.cells = hdr[1]; k.heads = hdr[2]; k.head_dim = hdr[3];
+        k.page_size = hdr[4]; k.pooled_rows = hdr[5]; k.idx_dim = hdr[6];
         if (format < INT32_MIN || format > INT32_MAX) return in.fail("invalid K/V format");
         k.format = (int) format;
         if (!in.buffer(k.k, 0) || !in.buffer(k.v, 1) || !in.buffer(k.k_scale, 2) || !in.buffer(k.v_scale, 3) ||
@@ -315,10 +338,21 @@ uint64_t session_hash64(const void* data, size_t n, uint64_t seed) {
 
 void SessionIdentityBuilder::field(const std::string& tag, uint8_t type, const void* data, uint64_t n) {
     const uint64_t tn = tag.size();
-    hash_.update(&tn, 8);
-    hash_.update(tag.data(), tag.size());
-    hash_.update(&type, 1);
-    hash_.update(&n, 8);
+    if (tn <= 47) {
+        uint8_t hdr[64];
+        std::memcpy(hdr, &tn, 8);
+        if (tn) std::memcpy(hdr + 8, tag.data(), (size_t) tn);
+        hdr[8 + tn] = type;
+        std::memcpy(hdr + 9 + tn, &n, 8);
+        hash_.update(hdr, (size_t) (17 + tn));
+    } else {
+        uint8_t tail[9];
+        tail[0] = type;
+        std::memcpy(tail + 1, &n, 8);
+        hash_.update(&tn, 8);
+        hash_.update(tag.data(), tag.size());
+        hash_.update(tail, sizeof(tail));
+    }
     if (n) hash_.update(data, (size_t) n);
 }
 void SessionIdentityBuilder::str(const std::string& tag, const std::string& v) { field(tag, 's', v.data(), v.size()); }
@@ -464,6 +498,7 @@ bool session_model_fingerprint(const std::vector<SessionModelFile>& files, uint6
     std::vector<uint8_t> buf;
     // a file in several roles is read once; its sample enters the fingerprint under every role
     std::unordered_map<std::string, std::pair<bool, uint64_t>> seen;   // path -> (present, sample digest)
+    seen.reserve(files.size());
     h.u64("files", files.size());
     for (const auto& file : files) {
         auto it = seen.find(file.path);
@@ -602,8 +637,11 @@ bool write_impl(const std::string& path, const SavedConversation& image, const s
     if (ok) put_payload(out, image, sources);
     ok = ok && out.ok && out.n == payload;
     if (ok) {
+        uint8_t trailer[kTrailer];
         const uint64_t ph = hash.digest();
-        ok = f.write(&ph, 8) && f.write(kEnd, 8);
+        std::memcpy(trailer, &ph, 8);
+        std::memcpy(trailer + 8, kEnd, 8);
+        ok = f.write(trailer, kTrailer);
     }
     ok = f.finish(opt.durable) && ok;
     std::string why;

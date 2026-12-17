@@ -10,7 +10,7 @@
  */
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs';
-import { extname, isAbsolute, join, relative, resolve } from 'node:path';
+import { extname, isAbsolute, join, resolve } from 'node:path';
 
 let DatabaseSync = null;
 try {
@@ -18,6 +18,17 @@ try {
 } catch {
   DatabaseSync = null;
 }
+
+const BACKSLASH_RE = /\\/g;
+const TRAILING_SLASH_RE = /\/+$/;
+const TOKEN_RE = /[\p{L}\p{N}_]{2,}/gu;
+const MD_EXT_RE = /\.mdx?$/i;
+const LINE_SPLIT_RE = /\r?\n/;
+const NUL_RE = /\0/g;
+const QUOTE_NUL_RE = /["\0]/g;
+const LIKE_ESCAPE_RE = /[\\%_]/g;
+const WIN_DRIVE_RE = /^[A-Za-z]:[\\/]/;
+const PATH_SEP_RE = /[\\/]/;
 
 let cosineInt8;
 let embedTextInt8;
@@ -27,20 +38,22 @@ try {
 } catch {
   normalizeWorkspaceKey = (workspacePath) => {
     if (!workspacePath || typeof workspacePath !== 'string' || workspacePath.includes('\0') || !workspacePath.trim()) return '';
-    const resolved = resolve(workspacePath.trim()).replace(/\\/g, '/').replace(/\/+$/, '');
+    const resolved = resolve(workspacePath.trim()).replace(BACKSLASH_RE, '/').replace(TRAILING_SLASH_RE, '');
     return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
   };
   embedTextInt8 = (text) => {
     const accum = new Float32Array(256);
-    const words = String(text ?? '').toLowerCase().match(/[\p{L}\p{N}_]{2,}/gu) ?? [];
-    for (const w of words) {
-      let h1 = 0x811c9dc5 ^ 17;
-      let h2 = 0x811c9dc5 ^ 131;
+    const words = String(text ?? '').toLowerCase().match(TOKEN_RE) ?? [];
+    for (let wi = 0; wi < words.length; wi++) {
+      const w = words[wi];
+      let h1 = (0x811c9dc5 ^ 17) >>> 0;
+      let h2 = (0x811c9dc5 ^ 131) >>> 0;
       for (let i = 0; i < w.length; i++) {
-        h1 = Math.imul(h1 ^ w.charCodeAt(i), 0x01000193) >>> 0;
-        h2 = Math.imul(h2 ^ w.charCodeAt(i), 0x01000193) >>> 0;
+        const c = w.charCodeAt(i);
+        h1 = Math.imul(h1 ^ c, 0x01000193) >>> 0;
+        h2 = Math.imul(h2 ^ c, 0x01000193) >>> 0;
       }
-      accum[h1 % 256] += (h2 & 1) === 0 ? 2.0 : -2.0;
+      accum[h1 & 255] += (h2 & 1) === 0 ? 2.0 : -2.0;
     }
     let normSq = 0;
     for (let i = 0; i < 256; i++) normSq += accum[i] * accum[i];
@@ -64,6 +77,7 @@ const MAX_FILES = 2500;
 const MAX_FILE_BYTES = 512 * 1024;
 const CHUNK_LINES = 45;
 const CHUNK_OVERLAP = 6;
+const CHUNK_SNAP_OFFSET = Math.floor(CHUNK_LINES * 0.6);
 const SYNC_TTL_MS = 3_000;
 
 const SKIP_DIRS = new Set([
@@ -80,42 +94,54 @@ const INDEXABLE_EXTS = new Set([
   '.json', '.md', '.mdx', '.txt', '.css', '.html',
 ]);
 
-const SYMBOL_PATTERNS = [
+const CODE_SYMBOL_PATTERNS = [
   { kind: 'class', re: /^\s*(?:export\s+(?:default\s+)?)?(?:abstract\s+)?(?:class|struct|interface|enum|trait)\s+([A-Za-z_][A-Za-z0-9_]*)/ },
   { kind: 'function', re: /^\s*(?:export\s+(?:default\s+)?)?(?:async\s+)?(?:function\*?|def|fn|func)\s+([A-Za-z_][A-Za-z0-9_]*)/ },
   { kind: 'const', re: /^\s*export\s+(?:const|let|var|type)\s+([A-Za-z_][A-Za-z0-9_]*)/ },
   { kind: 'method', re: /^\s*(?:async\s+|static\s+|public\s+|private\s+|protected\s+)*([A-Za-z_][A-Za-z0-9_]*)\s*\([^;]*\)\s*\{/ },
+];
+const MD_SYMBOL_PATTERNS = [
   { kind: 'heading', re: /^#{1,3}\s+(.+?)\s*$/ },
 ];
 
 const RESERVED_METHOD_NAMES = new Set(['if', 'for', 'while', 'switch', 'catch', 'return', 'sizeof']);
 
 function normalizePathCheck(p) {
-  return String(p ?? '').replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+  return String(p ?? '').replace(BACKSLASH_RE, '/').replace(TRAILING_SLASH_RE, '').toLowerCase();
 }
 
-function isBlockedPath(absPath, blockedFolders = []) {
-  if (!Array.isArray(blockedFolders) || !blockedFolders.length) return false;
-  const norm = normalizePathCheck(absPath);
-  for (const entry of blockedFolders) {
+function compileBlockedFolders(blockedFolders = []) {
+  if (!Array.isArray(blockedFolders) || !blockedFolders.length) return [];
+  const compiled = [];
+  for (let i = 0; i < blockedFolders.length; i++) {
+    const entry = blockedFolders[i];
     const forms = Array.isArray(entry?.forms) ? entry.forms : typeof entry === 'string' ? [entry] : entry?.path ? [entry.path] : [];
-    for (const f of forms) {
-      const b = normalizePathCheck(f);
-      if (b && (norm === b || norm.startsWith(b + '/'))) return true;
+    for (let j = 0; j < forms.length; j++) {
+      const b = normalizePathCheck(forms[j]);
+      if (b) compiled.push(b);
     }
+  }
+  return compiled;
+}
+
+function isBlockedNormalized(absPath, compiledBlocked) {
+  if (!compiledBlocked.length) return false;
+  const norm = normalizePathCheck(absPath);
+  for (let i = 0; i < compiledBlocked.length; i++) {
+    const b = compiledBlocked[i];
+    if (norm === b || (norm.length > b.length && norm.charCodeAt(b.length) === 47 && norm.startsWith(b))) return true;
   }
   return false;
 }
 
 export function extractSymbolsAndScopes(relPath, lines) {
-  const isMarkdown = /\.mdx?$/i.test(relPath);
+  const patterns = MD_EXT_RE.test(relPath) ? MD_SYMBOL_PATTERNS : CODE_SYMBOL_PATTERNS;
   const symbols = [];
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
     if (!line || line.length > 240) continue;
-    for (const { kind, re } of SYMBOL_PATTERNS) {
-      if (kind === 'heading' && !isMarkdown) continue;
-      if (kind !== 'heading' && isMarkdown) continue;
+    for (let p = 0; p < patterns.length; p++) {
+      const { kind, re } = patterns[p];
       const m = re.exec(line);
       if (!m) continue;
       const name = m[1].trim().slice(0, 100);
@@ -129,28 +155,26 @@ export function extractSymbolsAndScopes(relPath, lines) {
 
 export function chunkSourceFile(relPath, content) {
   const src = String(content ?? '');
-  const lines = src.split(/\r?\n/);
+  const lines = src.split(LINE_SPLIT_RE);
   const symbols = extractSymbolsAndScopes(relPath, lines);
   const chunks = [];
   if (!lines.length || !src.trim()) return { symbols, chunks };
 
+  let symIdx = -1;
+  const symLen = symbols.length;
   for (let start = 0; start < lines.length;) {
     let end = Math.min(lines.length, start + CHUNK_LINES);
     if (end < lines.length) {
       // Snap chunk break to a blank line or symbol boundary near the end of the window
-      for (let probe = end; probe > start + Math.floor(CHUNK_LINES * 0.6); probe--) {
+      const minProbe = start + CHUNK_SNAP_OFFSET;
+      for (let probe = end; probe > minProbe; probe--) {
         if (!lines[probe - 1].trim()) { end = probe; break; }
       }
     }
     const startLine = start + 1;
     const endLine = end;
-    let activeScope = '';
-    for (let s = symbols.length - 1; s >= 0; s--) {
-      if (symbols[s].line <= endLine) {
-        activeScope = `${symbols[s].kind} ${symbols[s].name}`;
-        break;
-      }
-    }
+    while (symIdx + 1 < symLen && symbols[symIdx + 1].line <= endLine) symIdx++;
+    const activeScope = symIdx >= 0 ? `${symbols[symIdx].kind} ${symbols[symIdx].name}` : '';
     const body = lines.slice(start, end).join('\n').trim();
     if (body) {
       const header = `File: ${relPath}${activeScope ? ` | Scope: ${activeScope}` : ''} | Lines: L${startLine}-L${endLine}`;
@@ -170,22 +194,34 @@ export function chunkSourceFile(relPath, content) {
 }
 
 function toFtsQuery(query) {
-  const normalized = String(query ?? '').replace(/\0/g, '').normalize('NFKC').toLowerCase();
-  const terms = [...new Set((normalized.match(/[\p{L}\p{N}_]{2,}/gu) ?? [])
-    .map(t => t.replace(/["\0]/g, ''))
-    .filter(t => t.length >= 2))].slice(0, 16);
-  if (!terms.length) return '';
-  return terms.map(t => `"${t}"*`).join(' OR ');
+  const normalized = String(query ?? '').replace(NUL_RE, '').normalize('NFKC').toLowerCase();
+  const matches = normalized.match(TOKEN_RE);
+  if (!matches) return '';
+  const seen = new Set();
+  const parts = [];
+  for (let i = 0; i < matches.length && parts.length < 16; i++) {
+    const t = matches[i].replace(QUOTE_NUL_RE, '');
+    if (t.length >= 2 && !seen.has(t)) {
+      seen.add(t);
+      parts.push(`"${t}"*`);
+    }
+  }
+  return parts.join(' OR ');
 }
 
 function escapeLike(value) {
-  return String(value ?? '').replace(/[\\%_]/g, '\\$&');
+  return String(value ?? '').replace(LIKE_ESCAPE_RE, '\\$&');
 }
 
 function isSafeRelPath(rel) {
   if (typeof rel !== 'string' || rel.length === 0 || rel.includes('\0')) return false;
-  if (isAbsolute(rel) || rel.startsWith('\\') || /^[A-Za-z]:[\\/]/.test(rel)) return false;
-  return !rel.split(/[\\/]/).some(seg => seg === '..');
+  if (isAbsolute(rel) || rel.charCodeAt(0) === 92 || WIN_DRIVE_RE.test(rel)) return false;
+  if (!rel.includes('..')) return true;
+  const parts = rel.split(PATH_SEP_RE);
+  for (let i = 0; i < parts.length; i++) {
+    if (parts[i] === '..') return false;
+  }
+  return true;
 }
 
 export function createWorkspaceIndexManager(opts) {
@@ -226,6 +262,7 @@ export function createWorkspaceIndexManager(opts) {
     }
     const dbPath = dbPathForKey(wsKey);
     const db = new DatabaseSync(dbPath);
+    let stmts;
     try {
       db.exec(`
         PRAGMA journal_mode = WAL;
@@ -264,47 +301,75 @@ export function createWorkspaceIndexManager(opts) {
           body
         );
       `);
+      stmts = {
+        stmtCountChunks: db.prepare('SELECT COUNT(*) AS c FROM chunks'),
+        stmtCountFiles: db.prepare('SELECT COUNT(*) AS c FROM files'),
+        stmtExistingFiles: db.prepare('SELECT rel_path, mtime_ms, size, sha256 FROM files'),
+        stmtDelFile: db.prepare('DELETE FROM files WHERE rel_path = ?'),
+        stmtDelSyms: db.prepare('DELETE FROM symbols WHERE rel_path = ?'),
+        stmtGetChunkIds: db.prepare('SELECT id FROM chunks WHERE rel_path = ?'),
+        stmtDelChunkFts: db.prepare('DELETE FROM chunks_fts WHERE chunk_id = ?'),
+        stmtDelChunks: db.prepare('DELETE FROM chunks WHERE rel_path = ?'),
+        stmtUpsertFile: db.prepare('INSERT OR REPLACE INTO files (rel_path, mtime_ms, size, sha256) VALUES (?, ?, ?, ?)'),
+        stmtInsSym: db.prepare('INSERT INTO symbols (rel_path, name, name_lower, kind, line) VALUES (?, ?, ?, ?, ?)'),
+        stmtInsChunk: db.prepare('INSERT INTO chunks (rel_path, scope, start_line, end_line, header, body, embedding) VALUES (?, ?, ?, ?, ?, ?, ?)'),
+        stmtInsFts: db.prepare('INSERT INTO chunks_fts (chunk_id, rel_path, scope, body) VALUES (?, ?, ?, ?)'),
+        stmtAllChunks: db.prepare('SELECT id, rel_path, scope, start_line, end_line, embedding FROM chunks'),
+        stmtFilteredChunks: db.prepare("SELECT id, rel_path, scope, start_line, end_line, embedding FROM chunks WHERE lower(rel_path) LIKE ? ESCAPE '\\'"),
+        stmtSym: db.prepare("SELECT rel_path, name, kind, line FROM symbols WHERE name_lower = ? OR name_lower LIKE ? ESCAPE '\\' LIMIT 25"),
+        stmtFts: db.prepare(`
+          SELECT chunk_id, bm25(chunks_fts, 0.0, 2.5, 2.0, 1.0) AS score
+          FROM chunks_fts
+          WHERE chunks_fts MATCH ?
+          ORDER BY score ASC
+          LIMIT 60
+        `),
+      };
     } catch (err) {
       try { db.close(); } catch { /* ignore */ }
       throw err;
     }
-    const handle = { db, dbPath, lastSyncMs: 0 };
+    const handle = { db, dbPath, stmts, lastSyncMs: 0 };
     openDbs.set(wsKey, handle);
     return handle;
   }
 
-  function walkWorkspace(rootPath, blockedFolders = []) {
+  function walkWorkspace(rootPath, compiledBlocked) {
     const found = [];
-    const walk = (dir, depth) => {
+    const hasBlocked = compiledBlocked.length > 0;
+    const walk = (dir, relPrefix, depth) => {
       if (depth > 8 || found.length >= MAX_FILES) return;
-      if (isBlockedPath(dir, blockedFolders)) return;
+      if (hasBlocked && isBlockedNormalized(dir, compiledBlocked)) return;
       let entries;
       try { entries = readdirSync(dir, { withFileTypes: true }); } catch { return; }
-      for (const entry of entries) {
+      for (let i = 0; i < entries.length; i++) {
         if (found.length >= MAX_FILES) break;
+        const entry = entries[i];
         const name = entry.name;
-        if (name.startsWith('.') && name !== '.env.example') {
-          if (entry.isDirectory()) continue;
+        const isDir = entry.isDirectory();
+        if (name.charCodeAt(0) === 46 && name !== '.env.example') {
+          if (isDir) continue;
         }
         const full = join(dir, name);
-        if (isBlockedPath(full, blockedFolders)) continue;
-        if (entry.isDirectory()) {
+        if (hasBlocked && isBlockedNormalized(full, compiledBlocked)) continue;
+        if (isDir) {
           if (SKIP_DIRS.has(name)) continue;
-          walk(full, depth + 1);
+          const nextRel = relPrefix ? `${relPrefix}/${name}` : name;
+          walk(full, nextRel, depth + 1);
         } else if (entry.isFile()) {
           const ext = extname(name).toLowerCase();
           if (!INDEXABLE_EXTS.has(ext)) continue;
           try {
             const st = statSync(full);
             if (st.size === 0 || st.size > MAX_FILE_BYTES) continue;
-            const rel = relative(rootPath, full).replace(/\\/g, '/');
+            const rel = relPrefix ? `${relPrefix}/${name}` : name;
             if (!isSafeRelPath(rel)) continue;
             found.push({ full, rel, mtimeMs: Math.round(st.mtimeMs), size: st.size });
           } catch { /* skip unreadable */ }
         }
       }
     };
-    walk(rootPath, 0);
+    walk(rootPath, '', 0);
     return found;
   }
 
@@ -320,39 +385,33 @@ export function createWorkspaceIndexManager(opts) {
       return { indexedFiles: 0, updatedFiles: 0, totalChunks: 0 };
     }
     const handle = openWorkspaceDb(rootPath);
+    const { db, stmts } = handle;
     const now = Date.now();
     if (!force && now - handle.lastSyncMs < SYNC_TTL_MS) {
-      const countRow = handle.db.prepare('SELECT COUNT(*) AS c FROM chunks').get();
-      const fileRow = handle.db.prepare('SELECT COUNT(*) AS c FROM files').get();
+      const countRow = stmts.stmtCountChunks.get();
+      const fileRow = stmts.stmtCountFiles.get();
       return { indexedFiles: Number(fileRow?.c ?? 0), updatedFiles: 0, totalChunks: Number(countRow?.c ?? 0) };
     }
 
-    const { db } = handle;
-    const diskFiles = walkWorkspace(rootPath, blockedFolders);
-    const existingRows = db.prepare('SELECT rel_path, mtime_ms, size, sha256 FROM files').all();
-    const existingMap = new Map(existingRows.map(r => [r.rel_path, r]));
+    const compiledBlocked = compileBlockedFolders(blockedFolders);
+    const diskFiles = walkWorkspace(rootPath, compiledBlocked);
+    const existingRows = stmts.stmtExistingFiles.all();
+    const existingMap = new Map();
+    for (let i = 0; i < existingRows.length; i++) existingMap.set(existingRows[i].rel_path, existingRows[i]);
     const seenPaths = new Set();
 
-    const stmtDelFile = db.prepare('DELETE FROM files WHERE rel_path = ?');
-    const stmtDelSyms = db.prepare('DELETE FROM symbols WHERE rel_path = ?');
-    const stmtGetChunkIds = db.prepare('SELECT id FROM chunks WHERE rel_path = ?');
-    const stmtDelChunkFts = db.prepare('DELETE FROM chunks_fts WHERE chunk_id = ?');
-    const stmtDelChunks = db.prepare('DELETE FROM chunks WHERE rel_path = ?');
-    const stmtUpsertFile = db.prepare('INSERT OR REPLACE INTO files (rel_path, mtime_ms, size, sha256) VALUES (?, ?, ?, ?)');
-    const stmtInsSym = db.prepare('INSERT INTO symbols (rel_path, name, name_lower, kind, line) VALUES (?, ?, ?, ?, ?)');
-    const stmtInsChunk = db.prepare('INSERT INTO chunks (rel_path, scope, start_line, end_line, header, body, embedding) VALUES (?, ?, ?, ?, ?, ?, ?)');
-    const stmtInsFts = db.prepare('INSERT INTO chunks_fts (chunk_id, rel_path, scope, body) VALUES (?, ?, ?, ?)');
-
     const dropFileChunks = rel => {
-      for (const r of stmtGetChunkIds.all(rel)) stmtDelChunkFts.run(r.id);
-      stmtDelChunks.run(rel);
-      stmtDelSyms.run(rel);
+      const ids = stmts.stmtGetChunkIds.all(rel);
+      for (let i = 0; i < ids.length; i++) stmts.stmtDelChunkFts.run(ids[i].id);
+      stmts.stmtDelChunks.run(rel);
+      stmts.stmtDelSyms.run(rel);
     };
 
     let updatedFiles = 0;
     db.exec('BEGIN');
     try {
-      for (const file of diskFiles) {
+      for (let i = 0; i < diskFiles.length; i++) {
+        const file = diskFiles[i];
         seenPaths.add(file.rel);
         const prev = existingMap.get(file.rel);
         if (prev && prev.mtime_ms === file.mtimeMs && prev.size === file.size) continue;
@@ -362,30 +421,33 @@ export function createWorkspaceIndexManager(opts) {
         if (buf.includes(0)) continue; // skip binary files disguised with text extensions
         const sha = createHash('sha256').update(buf).digest('hex').slice(0, 24);
         if (prev && prev.sha256 === sha) {
-          stmtUpsertFile.run(file.rel, file.mtimeMs, file.size, sha);
+          stmts.stmtUpsertFile.run(file.rel, file.mtimeMs, file.size, sha);
           continue;
         }
 
         dropFileChunks(file.rel);
         const content = buf.toString('utf8');
         const { symbols, chunks } = chunkSourceFile(file.rel, content);
-        stmtUpsertFile.run(file.rel, file.mtimeMs, file.size, sha);
-        for (const sym of symbols) {
-          stmtInsSym.run(file.rel, sym.name, sym.name.toLowerCase(), sym.kind, sym.line);
+        stmts.stmtUpsertFile.run(file.rel, file.mtimeMs, file.size, sha);
+        for (let s = 0; s < symbols.length; s++) {
+          const sym = symbols[s];
+          stmts.stmtInsSym.run(file.rel, sym.name, sym.name.toLowerCase(), sym.kind, sym.line);
         }
-        for (const ch of chunks) {
+        for (let c = 0; c < chunks.length; c++) {
+          const ch = chunks[c];
           const vec = embedTextInt8(`${ch.header}\n${ch.body}`);
           const vecBuf = Buffer.from(vec.buffer, vec.byteOffset, vec.byteLength);
-          const info = stmtInsChunk.run(ch.relPath, ch.scope, ch.startLine, ch.endLine, ch.header, ch.body, vecBuf);
-          stmtInsFts.run(Number(info.lastInsertRowid), ch.relPath, ch.scope, ch.body);
+          const info = stmts.stmtInsChunk.run(ch.relPath, ch.scope, ch.startLine, ch.endLine, ch.header, ch.body, vecBuf);
+          stmts.stmtInsFts.run(Number(info.lastInsertRowid), ch.relPath, ch.scope, ch.body);
         }
         updatedFiles++;
       }
 
-      for (const prev of existingRows) {
+      for (let i = 0; i < existingRows.length; i++) {
+        const prev = existingRows[i];
         if (!seenPaths.has(prev.rel_path)) {
           dropFileChunks(prev.rel_path);
-          stmtDelFile.run(prev.rel_path);
+          stmts.stmtDelFile.run(prev.rel_path);
           updatedFiles++;
         }
       }
@@ -396,19 +458,21 @@ export function createWorkspaceIndexManager(opts) {
     }
 
     handle.lastSyncMs = Date.now();
-    const totalChunks = Number(db.prepare('SELECT COUNT(*) AS c FROM chunks').get()?.c ?? 0);
+    const totalChunks = Number(stmts.stmtCountChunks.get()?.c ?? 0);
     return { indexedFiles: diskFiles.length, updatedFiles, totalChunks };
   }
 
   function searchWorkspace(opts) {
     const { workspacePath, query, pathFilter = null, limit = 6, blockedFolders = [] } = opts && typeof opts === 'object' ? opts : {};
-    const trimmed = String(query ?? '').replace(/\0/g, '').trim();
+    const trimmed = String(query ?? '').replace(NUL_RE, '').trim();
     if (!trimmed) throw new Error('Enter a search query for workspace_search.');
     if (typeof workspacePath !== 'string' || !workspacePath.trim() || workspacePath.includes('\0')) {
       throw new Error('A valid workspace folder is required for workspace_search.');
     }
     const rootPath = resolve(workspacePath);
-    if (isBlockedPath(rootPath, blockedFolders)) {
+    const compiledBlocked = compileBlockedFolders(blockedFolders);
+    const hasBlocked = compiledBlocked.length > 0;
+    if (hasBlocked && isBlockedNormalized(rootPath, compiledBlocked)) {
       throw new Error('This folder is blocked in Settings → Tools.');
     }
     try {
@@ -417,26 +481,30 @@ export function createWorkspaceIndexManager(opts) {
       return { stats: { indexedFiles: 0, updatedFiles: 0, totalChunks: 0 }, results: [] };
     }
     const stats = syncWorkspace(rootPath, { blockedFolders });
-    const { db } = openWorkspaceDb(rootPath);
+    const { db, stmts } = openWorkspaceDb(rootPath);
     const rawMax = Number(limit);
     const maxOut = Number.isFinite(rawMax) && rawMax > 0 ? Math.max(1, Math.min(20, Math.floor(rawMax))) : 6;
-    const filterNorm = pathFilter ? String(pathFilter).replace(/\0/g, '').replace(/\\/g, '/').toLowerCase() : null;
+    const filterNorm = pathFilter ? String(pathFilter).replace(NUL_RE, '').replace(BACKSLASH_RE, '/').toLowerCase() : null;
 
     // Phase 1: lightweight metadata + Int8 embeddings only (no header/body strings loaded into V8)
     const allChunks = filterNorm
-      ? db.prepare("SELECT id, rel_path, scope, start_line, end_line, embedding FROM chunks WHERE lower(rel_path) LIKE ? ESCAPE '\\'").all(`%${escapeLike(filterNorm)}%`)
-      : db.prepare('SELECT id, rel_path, scope, start_line, end_line, embedding FROM chunks').all();
-    const validChunks = allChunks.filter(c => isSafeRelPath(c.rel_path) && !isBlockedPath(join(rootPath, c.rel_path), blockedFolders));
-    if (!validChunks.length) return { stats, results: [] };
-
+      ? stmts.stmtFilteredChunks.all(`%${escapeLike(filterNorm)}%`)
+      : stmts.stmtAllChunks.all();
+    const validChunks = [];
     const chunkById = new Map();
     const chunksByFile = new Map();
-    for (const c of validChunks) {
+    for (let i = 0; i < allChunks.length; i++) {
+      const c = allChunks[i];
+      if (!isSafeRelPath(c.rel_path)) continue;
+      if (hasBlocked && isBlockedNormalized(join(rootPath, c.rel_path), compiledBlocked)) continue;
+      validChunks.push(c);
       chunkById.set(c.id, c);
       let list = chunksByFile.get(c.rel_path);
       if (!list) { list = []; chunksByFile.set(c.rel_path, list); }
       list.push(c);
     }
+    if (!validChunks.length) return { stats, results: [] };
+
     const rrf = new Map();
     const addRank = (id, rank, weight = 1.0) => {
       if (!chunkById.has(id)) return;
@@ -444,21 +512,25 @@ export function createWorkspaceIndexManager(opts) {
     };
 
     // 1. Symbol-Graph Exact & Prefix Match Boost
-    const queryTokens = (trimmed.toLowerCase().match(/[\p{L}\p{N}_]{2,}/gu) ?? []).slice(0, 8);
+    const qLower = trimmed.toLowerCase();
+    const queryTokens = (qLower.match(TOKEN_RE) ?? []).slice(0, 8);
     if (queryTokens.length) {
-      const stmtSym = db.prepare("SELECT rel_path, name, kind, line FROM symbols WHERE name_lower = ? OR name_lower LIKE ? ESCAPE '\\' LIMIT 25");
-      for (const tok of queryTokens) {
-        const symHits = stmtSym.all(tok, `${escapeLike(tok)}%`);
-        symHits.forEach((sym, sIdx) => {
+      for (let t = 0; t < queryTokens.length; t++) {
+        const tok = queryTokens[t];
+        const symHits = stmts.stmtSym.all(tok, `${escapeLike(tok)}%`);
+        for (let sIdx = 0; sIdx < symHits.length; sIdx++) {
+          const sym = symHits[sIdx];
           const fileChunks = chunksByFile.get(sym.rel_path);
-          if (!fileChunks) return;
+          if (!fileChunks) continue;
           const exact = sym.name.toLowerCase() === tok;
-          for (const ch of fileChunks) {
+          const weight = exact ? 1.8 : 1.1;
+          for (let ci = 0; ci < fileChunks.length; ci++) {
+            const ch = fileChunks[ci];
             if (sym.line >= ch.start_line && sym.line <= ch.end_line) {
-              addRank(ch.id, sIdx + 1, exact ? 1.8 : 1.1);
+              addRank(ch.id, sIdx + 1, weight);
             }
           }
-        });
+        }
       }
     }
 
@@ -466,45 +538,52 @@ export function createWorkspaceIndexManager(opts) {
     const ftsQuery = toFtsQuery(trimmed);
     if (ftsQuery) {
       try {
-        const ftsRows = db.prepare(`
-          SELECT chunk_id, bm25(chunks_fts, 0.0, 2.5, 2.0, 1.0) AS score
-          FROM chunks_fts
-          WHERE chunks_fts MATCH ?
-          ORDER BY score ASC
-          LIMIT 60
-        `).all(ftsQuery);
-        ftsRows.forEach((r, idx) => addRank(Number(r.chunk_id), idx + 1, 1.4));
+        const ftsRows = stmts.stmtFts.all(ftsQuery);
+        for (let idx = 0; idx < ftsRows.length; idx++) {
+          addRank(Number(ftsRows[idx].chunk_id), idx + 1, 1.4);
+        }
       } catch { /* fallback to vector */ }
     }
 
     // 3. Dense 256-dim Int8 Semantic Vector Ranking
     const qVec = embedTextInt8(trimmed);
-    const vecRanked = validChunks
-      .map(ch => {
-        if (!ch.embedding || !ch.embedding.buffer) return { id: ch.id, sim: 0 };
-        const cVec = new Int8Array(ch.embedding.buffer, ch.embedding.byteOffset, Math.min(VECTOR_DIM, ch.embedding.byteLength));
-        const sim = cVec.length === VECTOR_DIM ? cosineInt8(qVec, cVec) : 0;
-        return { id: ch.id, sim: Number.isFinite(sim) ? sim : 0 };
-      })
-      .filter(x => x.sim > 0.08)
-      .sort((a, b) => b.sim - a.sim)
-      .slice(0, 60);
-    vecRanked.forEach((x, idx) => addRank(x.id, idx + 1, 1.0 + x.sim * 0.5));
+    const vecScored = [];
+    for (let i = 0; i < validChunks.length; i++) {
+      const ch = validChunks[i];
+      const emb = ch.embedding;
+      if (!emb || !emb.buffer || emb.byteLength < VECTOR_DIM) continue;
+      const cVec = new Int8Array(emb.buffer, emb.byteOffset, VECTOR_DIM);
+      const sim = cosineInt8(qVec, cVec);
+      if (Number.isFinite(sim) && sim > 0.08) vecScored.push({ id: ch.id, sim });
+    }
+    vecScored.sort((a, b) => b.sim - a.sim);
+    const vecCap = Math.min(vecScored.length, 60);
+    for (let idx = 0; idx < vecCap; idx++) {
+      const x = vecScored[idx];
+      addRank(x.id, idx + 1, 1.0 + x.sim * 0.5);
+    }
 
-    // 4. Filename match boost
-    const qLower = trimmed.toLowerCase();
+    // 4. Filename match boost (evaluated once per file rather than per chunk)
     const longTokens = queryTokens.filter(t => t.length >= 4);
-    for (const ch of validChunks) {
-      const relLower = ch.rel_path.toLowerCase();
-      if (relLower.includes(qLower) || longTokens.some(t => relLower.includes(t))) {
-        addRank(ch.id, 3, 0.75);
+    for (const [relPath, fileChunks] of chunksByFile) {
+      const relLower = relPath.toLowerCase();
+      let matched = relLower.includes(qLower);
+      if (!matched) {
+        for (let t = 0; t < longTokens.length; t++) {
+          if (relLower.includes(longTokens[t])) { matched = true; break; }
+        }
+      }
+      if (matched) {
+        for (let ci = 0; ci < fileChunks.length; ci++) addRank(fileChunks[ci].id, 3, 0.75);
       }
     }
 
     // Deduplicate excessive chunks from the same file (at most 2 per file unless filtered)
     const perFile = new Map();
     const winners = [];
-    for (const [id, score] of [...rrf.entries()].sort((a, b) => b[1] - a[1])) {
+    const ranked = [...rrf.entries()].sort((a, b) => b[1] - a[1]);
+    for (let i = 0; i < ranked.length; i++) {
+      const [id, score] = ranked[i];
       const ch = chunkById.get(id);
       const count = perFile.get(ch.rel_path) ?? 0;
       if (!filterNorm && count >= 2) continue;
@@ -518,10 +597,12 @@ export function createWorkspaceIndexManager(opts) {
     const placeholders = winners.map(() => '?').join(', ');
     const hydratedRows = db.prepare(`SELECT id, end_line, header, body FROM chunks WHERE id IN (${placeholders})`)
       .all(...winners.map(w => w.id));
-    const hydratedById = new Map(hydratedRows.map(r => [r.id, r]));
+    const hydratedById = new Map();
+    for (let i = 0; i < hydratedRows.length; i++) hydratedById.set(hydratedRows[i].id, hydratedRows[i]);
 
     const results = [];
-    for (const { id, score, ch } of winners) {
+    for (let i = 0; i < winners.length; i++) {
+      const { id, score, ch } = winners[i];
       const full = hydratedById.get(id);
       if (!full) continue;
       results.push({

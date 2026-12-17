@@ -3,9 +3,12 @@ so every caller and test still reaches them as `serve.server.<name>`."""
 from __future__ import annotations
 
 from contextlib import nullcontext
+import functools
 import inspect
 import json
+import locale
 import math
+import mmap
 import os
 import queue
 import re
@@ -124,7 +127,6 @@ def hook_text(output) -> str:
     try:
         return output.decode("utf-8")
     except UnicodeDecodeError:
-        import locale
         return output.decode(locale.getpreferredencoding(False) or "utf-8", "replace")
 
 
@@ -136,6 +138,8 @@ def hook_reason(output, limit: int = HOOK_REASON_MAX, stderr=None) -> str:
     wrote nothing."""
     for text in (stderr, output):
         for line in reversed(hook_text(text).splitlines()):
+            if not line or line.isspace():
+                continue
             s = " ".join("".join(" " if unicodedata.category(c)[0] == "C" else c for c in line).split())
             if s:
                 return s if len(s) <= limit else s[:limit - 3].rstrip() + "..."
@@ -167,15 +171,19 @@ class GpuBusy(RuntimeError):
 PAGE_CSP = "frame-src 'none'"
 
 
+_UNLOAD_WAIT_FALSY = frozenset(("", "0", "false", "no", "off"))
+_UNLOAD_WAIT_TRUTHY = frozenset(("1", "true", "yes", "on"))
+
+
 def unload_wait(value, default: float) -> float:
     """#1997: the `wait` of POST /unload?wait=...: absent / 0 / false: 0 (answer "busy" at once, as before); 1 / true /
     yes: `default` seconds; a number of seconds above 1: that long (at most an hour)."""
     if value is None:
         return 0.0
     v = str(value).strip().lower()
-    if v in ("", "0", "false", "no", "off"):
+    if v in _UNLOAD_WAIT_FALSY:
         return 0.0
-    if v in ("1", "true", "yes", "on"):
+    if v in _UNLOAD_WAIT_TRUTHY:
         return default
     try:
         val = float(v)
@@ -295,14 +303,18 @@ def engine_exit_words(rc: int | None) -> str:
     return f"exit code {rc}"
 
 
+_CRASH_SIGNALS = frozenset(int(getattr(signal, n))
+                           for n in ("SIGILL", "SIGSEGV", "SIGBUS", "SIGFPE", "SIGKILL")
+                           if hasattr(signal, n))
+
+
 def engine_crashed(rc: int | None) -> bool:
     """True when the engine process was ended by the system (an illegal instruction, a bad memory access, the
     out-of-memory killer, a missing DLL ...) rather than leaving by itself: nothing a second try fixes."""
     if rc is None:
         return False
     if rc < 0 and os.name != "nt":
-        return -rc in {int(getattr(signal, n)) for n in ("SIGILL", "SIGSEGV", "SIGBUS", "SIGFPE", "SIGKILL")
-                       if hasattr(signal, n)}
+        return -rc in _CRASH_SIGNALS
     return 0xC0000000 <= (rc & 0xFFFFFFFF) < 0xD0000000      # an NTSTATUS error code
 
 
@@ -313,13 +325,13 @@ def cpu_isa_words() -> tuple:
         text = Path("/proc/cpuinfo").read_text(errors="replace")
     except OSError:
         return "", []
-    model, flags = "", []
+    model, flags = "", set()
     for line in text.splitlines():
         low = line.lower()
         if not model and low.startswith("model name"):
             model = line.split(":", 1)[1].strip()
         elif not flags and low.startswith("flags"):
-            flags = line.split(":", 1)[1].split()
+            flags = set(line.split(":", 1)[1].split())
         if model and flags:
             break
     have = ", ".join(f"{f} {'yes' if f in flags else 'NO'}" for f in ("avx", "avx2", "fma", "f16c", "avx512f"))
@@ -395,12 +407,13 @@ def experts_loading_words(args: list, size: str) -> str:
 def conversation_slots(engine) -> int | None:
     """How many conversations the engine's cache holds: its --conversation-cache-slots argument, which is known
     before the engine has started (a lazy start has reported no INFO line yet), else the INFO line it reported."""
-    args = engine.spawn[1] if hasattr(engine, "spawn") else []
-    if "--conversation-cache-slots" in args[:-1]:
-        try:
-            return int(args[args.index("--conversation-cache-slots") + 1])
-        except ValueError:
-            pass
+    args = engine.spawn[1] if hasattr(engine, "spawn") else ()
+    try:
+        i = args.index("--conversation-cache-slots")
+        if i + 1 < len(args):
+            return int(args[i + 1])
+    except ValueError:
+        pass
     slots = (getattr(engine, "info", None) or {}).get("conversation_cache_slots")
     return slots if isinstance(slots, int) and not isinstance(slots, bool) else None
 
@@ -500,16 +513,20 @@ def helper_gpus(cfg: dict, env: dict | None) -> list[tuple[int, str]]:
         return []
     args = [str(a) for a in (cfg.get("args") or [])]
     found: list[tuple[int, str]] = []
-    for i, a in enumerate(args[:-1]):
-        value = args[i + 1]
+    seen_gpus: set[int] = set()
+    for i in range(len(args) - 1):
+        a, value = args[i], args[i + 1]
         ordinal, role = None, None
         m = _EXPERT_CACHE_DEV_RE.fullmatch(a)
         if m and (value == "auto" or (value.isdigit() and int(value) > 0)):
             ordinal, role = int(m.group(1)), "helper cache"
         elif a == "--peer-device" and value.isdigit() and int(value) > 0:
             ordinal, role = int(value), "peer tier"
-        if ordinal is not None and ordinal < len(order) and all(order[ordinal] != g for g, _ in found):
-            found.append((order[ordinal], role))
+        if ordinal is not None and ordinal < len(order):
+            gpu = order[ordinal]
+            if gpu not in seen_gpus:
+                seen_gpus.add(gpu)
+                found.append((gpu, role))
     return found
 
 
@@ -580,8 +597,16 @@ class _RequestOwned:
     def _store(self, obj):
         d = obj.__dict__
         if d.get("batch"):
-            return d.setdefault("_own_tl", threading.local()).__dict__
-        return d.setdefault("_own_plain", {})
+            tl = d.get("_own_tl")
+            if tl is None:
+                tl = threading.local()
+                d["_own_tl"] = tl
+            return tl.__dict__
+        plain = d.get("_own_plain")
+        if plain is None:
+            plain = {}
+            d["_own_plain"] = plain
+        return plain
 
     def __get__(self, obj, owner=None):
         if obj is None:
@@ -922,8 +947,12 @@ def learned_profile_args(cfg: dict, args: list[str]) -> list[str]:
     every = cfg.get("expert_profile_save_every")
     if isinstance(every, (int, float)) and not isinstance(every, bool) and math.isfinite(every) and every >= 0:
         args += ["--expert-profile-save-every", str(every)]
-    if "--expert-profile" in args[:-1]:
-        i = args.index("--expert-profile") + 1
+    try:
+        ep_idx = args.index("--expert-profile")
+    except ValueError:
+        ep_idx = -1
+    if 0 <= ep_idx < len(args) - 1:
+        i = ep_idx + 1
         here = cfg.get("cwd") or "."
         learned = profile_shape(save if os.path.isabs(save) else os.path.join(here, save))
         base = profile_shape(args[i] if os.path.isabs(args[i]) else os.path.join(here, args[i]))
@@ -948,7 +977,6 @@ _engine_texts: dict = {}
 
 def engine_has_text(exe: str, needle: bytes) -> bool | None:
     """Does the engine program contain `needle` (an option it knows)?  None when it cannot be read.  Read once per path, size and time."""
-    import mmap
     try:
         st = os.stat(exe)
     except (OSError, ValueError):
@@ -963,6 +991,8 @@ def engine_has_text(exe: str, needle: bytes) -> bool | None:
     except (OSError, ValueError):
         result = None
     with _engine_texts_lock:
+        if len(_engine_texts) >= 256:
+            _engine_texts.clear()
         _engine_texts[key] = result
     return result
 
@@ -1095,13 +1125,16 @@ def pick_hip_devices(devices: list[dict]) -> tuple[list[int] | None, str | None]
 
 def parallel_slots(cfg: dict) -> int:
     """How many batch slots the config asks for (0 = none): the args' own --batch/--slots/--parallel, else "parallel"."""
-    args = list(cfg.get("args") or [])
+    args = cfg.get("args") or ()
     for k in ("--batch", "--slots", "--parallel"):
-        if k in args:
-            try:
-                return int(args[args.index(k) + 1])
-            except (IndexError, ValueError):
-                return 0
+        try:
+            i = args.index(k)
+        except ValueError:
+            continue
+        try:
+            return int(args[i + 1])
+        except (IndexError, ValueError):
+            return 0
     n = cfg.get("parallel")
     return n if isinstance(n, int) and not isinstance(n, bool) and n > 1 else 0
 
@@ -1120,8 +1153,7 @@ def sh_stream_warning(env: dict, cfg: dict) -> str | None:
     engine runs as asked, and the line says what to take out."""
     if os.name != "nt" or str(env.get("STRATA_SH_STREAM", "")).strip() in ("", "0"):
         return None
-    args = [str(a) for a in cfg.get("args") or []]
-    if "--kv-resident" not in args:
+    if not any(str(a) == "--kv-resident" for a in (cfg.get("args") or ())):
         return None
     return ("[strata] WARNING: STRATA_SH_STREAM=1 with --kv-resident (KV streaming) failed on the first request on one Windows RX 6000 PC "
             "(\"verify: unspecified launch failure\", #3895). If the engine stops that way, take STRATA_SH_STREAM out of the config's env "
@@ -1180,7 +1212,10 @@ def engine_arch_note(cfg: dict, cards: dict[int, int] | None = None, built: dict
                                errors="replace", timeout=10)
             cards = {int(i): int(round(float(c) * 10)) for i, c in (ln.split(",") for ln in (r.stdout or "").strip().splitlines())}
         used = gpu_list(cfg) or sorted(cards)
-        miss = sorted({cards[i] for i in used if i in cards and cards[i] not in archs and not (built.get("ptx") and cards[i] > max(archs))})
+        archs_set = set(archs)
+        max_arch = archs[-1]
+        has_ptx = bool(built.get("ptx"))
+        miss = sorted({cards[i] for i in used if i in cards and cards[i] not in archs_set and not (has_ptx and cards[i] > max_arch)})
         if not miss:
             return None
         names = ", ".join(f"sm_{m}" for m in miss)
@@ -1368,6 +1403,9 @@ def validate_lora_scale_request(
     return index, scale_f
 
 
+_LORA_IDX_ERR_MARKS = ("invalid lora idx", "invalid_lora_index", "invalid lora index", "out of range")
+
+
 def _check_lora_cmd_response(line: str, cmd_name: str) -> str:
     text = (line or "").strip()
     if not text:
@@ -1375,7 +1413,7 @@ def _check_lora_cmd_response(line: str, cmd_name: str) -> str:
     if text.startswith("ERR"):
         msg = text[3:].strip() or f"engine refused {cmd_name} command"
         low = msg.lower()
-        if "invalid lora idx" in low or "invalid_lora_index" in low or "invalid lora index" in low or "out of range" in low:
+        if any(m in low for m in _LORA_IDX_ERR_MARKS):
             raise IndexError(msg)
         raise ValueError(msg)
     return text
@@ -1606,6 +1644,9 @@ class MixServeLoraSession:
         self._initial_scales: dict[int, float] = {
             item["index"]: float(item["scale"]) for item in self._loras
         }
+        self._resolved_roles: tuple[str | None, ...] = tuple(
+            item.get("role") or _identify_lora_role(item["path"]) for item in self._loras
+        )
         self._cached_scales: dict[int, float] = dict(self._initial_scales)
         self._route_counts: dict[str, int] = {}
         self._last_route: dict | None = None
@@ -1816,9 +1857,11 @@ class MixServeLoraSession:
             cache_hits = 0
             changed_indices: list[int] = []
 
-            for item in self._loras:
+            resolved_roles = self._resolved_roles
+            roles_valid = len(resolved_roles) == len(self._loras)
+            for pos, item in enumerate(self._loras):
                 idx = int(item["index"])
-                role = item.get("role") or _identify_lora_role(item["path"])
+                role = item.get("role") or (resolved_roles[pos] if roles_valid else _identify_lora_role(item["path"]))
                 if role is not None and role in profile:
                     target_scale = float(profile[role])
                 else:
@@ -2009,15 +2052,38 @@ def engine_list_loras(engine) -> dict:
     return {"object": "list", "data": [], "count": 0, "estimated_vram_mib": 0.0}
 
 
+@functools.lru_cache(maxsize=64)
+def _adapter_kwarg_spec(target, bound: bool) -> tuple[bool, frozenset[str]] | None:
+    try:
+        params = inspect.signature(target).parameters
+    except (ValueError, TypeError):
+        return None
+    items = list(params.items())
+    if bound and items:
+        items = items[1:]
+    has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for _, p in items)
+    return has_var_kw, frozenset(name for name, _ in items)
+
+
 def _call_adapter(method, *args, **kwargs):
     """Negotiate legacy signatures before dispatch. A TypeError inside a
     mutating callback must not cause a second command or drop the messages."""
+    func = getattr(method, "__func__", None)
+    bound = func is not None
+    target = func if bound else method
     try:
-        params = inspect.signature(method).parameters
-    except (ValueError, TypeError):
+        spec = _adapter_kwarg_spec(target, bound)
+    except TypeError:
+        try:
+            params = inspect.signature(method).parameters
+        except (ValueError, TypeError):
+            return method(*args, **kwargs)
+        spec = (any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()), frozenset(params))
+    if spec is None:
         return method(*args, **kwargs)
-    if not any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
-        kwargs = {k: v for k, v in kwargs.items() if k in params}
+    has_var_kw, param_names = spec
+    if not has_var_kw:
+        kwargs = {k: v for k, v in kwargs.items() if k in param_names}
     return method(*args, **kwargs)
 
 

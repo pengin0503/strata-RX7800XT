@@ -124,18 +124,29 @@ function isMonotonicPrefixExtension(oldTokens, newTokens) {
  * Computes an immutable canonical SHA-256 hash of a token sequence.
  * Used as the logical prefix identity (STRATA_PREFIX_STRICT=1), decoupled from physical KV tier.
  */
-export function computeCanonicalPrefixHash(prefixTokens) {
-  validatePrefixTokens(prefixTokens);
+const PREFIX_HASH_CHUNK_SIZE = 4096;
+const EMPTY_PROTECTED_SET = new Set();
+
+function computeCanonicalPrefixHashValidated(prefixTokens) {
+  const len = prefixTokens.length;
   const hash = createHash('sha256');
-  hash.update(`strata:prefix:v1:len=${prefixTokens.length}:`);
+  hash.update(`strata:prefix:v1:len=${len}:`);
   // Encode as fixed-width canonical uint32/uint64 text representation to eliminate boundary ambiguity.
   // Batch in 4096-token chunks for ~50x faster hashing on 512K contexts with byte-identical SHA-256 output.
-  const CHUNK_SIZE = 4096;
-  for (let i = 0; i < prefixTokens.length; i += CHUNK_SIZE) {
-    const end = Math.min(i + CHUNK_SIZE, prefixTokens.length);
-    hash.update(`${prefixTokens.slice(i, end).join(',')},`);
+  if (len <= PREFIX_HASH_CHUNK_SIZE) {
+    hash.update(`${prefixTokens.join(',')},`);
+  } else {
+    for (let i = 0; i < len; i += PREFIX_HASH_CHUNK_SIZE) {
+      const end = Math.min(i + PREFIX_HASH_CHUNK_SIZE, len);
+      hash.update(`${prefixTokens.slice(i, end).join(',')},`);
+    }
   }
   return hash.digest('hex');
+}
+
+export function computeCanonicalPrefixHash(prefixTokens) {
+  validatePrefixTokens(prefixTokens);
+  return computeCanonicalPrefixHashValidated(prefixTokens);
 }
 
 /**
@@ -201,10 +212,13 @@ function computeKvzipRetention(tokenCount, retentionRatio, importanceScores) {
     for (let i = 0; i < importanceScores.length; i += 1) {
       assertFiniteNumber(importanceScores[i], `importanceScores[${i}]`, { min: 0, allowZero: true });
     }
-    const keepCount = Math.max(1, Math.ceil(importanceScores.length * retentionRatio));
-    const indexed = importanceScores.map((score, idx) => ({ idx, score }));
-    indexed.sort((a, b) => (b.score - a.score) || (a.idx - b.idx));
-    const retainedIndices = indexed.slice(0, keepCount).map((entry) => entry.idx).sort((a, b) => a - b);
+    const n = importanceScores.length;
+    const keepCount = Math.max(1, Math.ceil(n * retentionRatio));
+    const indices = new Array(n);
+    for (let i = 0; i < n; i += 1) indices[i] = i;
+    indices.sort((a, b) => (importanceScores[b] - importanceScores[a]) || (a - b));
+    const retainedIndices = indices.slice(0, keepCount);
+    retainedIndices.sort((a, b) => a - b);
     return {
       queryAgnostic: true,
       retentionRatio,
@@ -319,6 +333,12 @@ export function createPrefixKvCascade(options = {}) {
   let logicalClock = 0;
   let totalKvRamBytes = 0;
   let hysteresisActive = false;
+  let vramNosiAllocatedBytes = 0;
+  const tierCounts = {
+    [KV_TIERS.TIER0_HOT_K8V4]: 0,
+    [KV_TIERS.TIER1_WARM_BLOCK_GTQ]: 0,
+    [KV_TIERS.TIER2_COLD_KVZIP_SNAP]: 0,
+  };
 
   const stats = {
     prefixHits: 0,
@@ -408,6 +428,8 @@ export function createPrefixKvCascade(options = {}) {
     if (!entry) return null;
     sessions.delete(sessionId);
     removePrefixIndex(entry.logicalPrefixHash, sessionId);
+    tierCounts[entry.physicalTier] -= 1;
+    vramNosiAllocatedBytes = Math.max(0, vramNosiAllocatedBytes - entry.vramNosiBytes);
     totalKvRamBytes -= entry.physicalKvBytes;
     if (totalKvRamBytes < 0) totalKvRamBytes = 0;
     return entry;
@@ -448,6 +470,9 @@ export function createPrefixKvCascade(options = {}) {
     });
 
     totalKvRamBytes = Math.max(0, totalKvRamBytes - previousBytes + newBytes);
+    tierCounts[KV_TIERS.TIER0_HOT_K8V4] -= 1;
+    tierCounts[KV_TIERS.TIER1_WARM_BLOCK_GTQ] += 1;
+    vramNosiAllocatedBytes = Math.max(0, vramNosiAllocatedBytes - entry.vramNosiBytes);
     entry.physicalTier = KV_TIERS.TIER1_WARM_BLOCK_GTQ;
     entry.codec = codecDef.id;
     entry.warmCodecKey = warmCodec;
@@ -509,6 +534,9 @@ export function createPrefixKvCascade(options = {}) {
     const eligibleForSnap = Boolean(hitRecord && hitRecord.hits >= config.snapTwoHitThreshold);
 
     totalKvRamBytes = Math.max(0, totalKvRamBytes - previousBytes + newBytes);
+    tierCounts[previousTier] -= 1;
+    tierCounts[KV_TIERS.TIER2_COLD_KVZIP_SNAP] += 1;
+    vramNosiAllocatedBytes = Math.max(0, vramNosiAllocatedBytes - entry.vramNosiBytes);
     entry.physicalTier = KV_TIERS.TIER2_COLD_KVZIP_SNAP;
     entry.codec = CODECS.KVZIP_SNAP.id;
     entry.physicalKvBytes = newBytes;
@@ -545,7 +573,8 @@ export function createPrefixKvCascade(options = {}) {
 
   function runCascadeInternal({
     incomingBytes = 0,
-    protectedSessionIds = new Set(),
+    protectedSessionIds = EMPTY_PROTECTED_SET,
+    protectedSessionId = null,
     forceTargetBytes = null,
   } = {}) {
     assertFiniteNumber(incomingBytes, 'incomingBytes', { min: 0, allowZero: true });
@@ -581,10 +610,14 @@ export function createPrefixKvCascade(options = {}) {
       ? Math.min(forceTargetBytes, config.hysteresisLowBytes)
       : config.hysteresisLowBytes;
 
-    const isProtected = (entry) => entry.active || protectedSessionIds.has(entry.sessionId);
+    const hasProtectedSet = protectedSessionIds.size > 0;
+    const isProtected = (entry) =>
+      entry.active ||
+      (protectedSessionId !== null && entry.sessionId === protectedSessionId) ||
+      (hasProtectedSet && protectedSessionIds.has(entry.sessionId));
 
     // Phase 1: Demote inactive Tier 0 sessions -> Tier 1 (Block-GTQ 3.5b / Octave K3V4) in deterministic LRU order
-    if (currentTotalRamBytes() + incomingBytes > targetBytes) {
+    if (tierCounts[KV_TIERS.TIER0_HOT_K8V4] > 0 && currentTotalRamBytes() + incomingBytes > targetBytes) {
       for (const entry of sessions.values()) {
         if (currentTotalRamBytes() + incomingBytes <= targetBytes) break;
         if (isProtected(entry)) continue;
@@ -596,7 +629,7 @@ export function createPrefixKvCascade(options = {}) {
     }
 
     // Phase 2: Demote inactive Tier 1 sessions -> Tier 2 (KVzip cold boundary + 2-hit .strata-snap) in LRU order
-    if (currentTotalRamBytes() + incomingBytes > targetBytes) {
+    if (tierCounts[KV_TIERS.TIER1_WARM_BLOCK_GTQ] > 0 && currentTotalRamBytes() + incomingBytes > targetBytes) {
       for (const entry of sessions.values()) {
         if (currentTotalRamBytes() + incomingBytes <= targetBytes) break;
         if (isProtected(entry)) continue;
@@ -609,14 +642,10 @@ export function createPrefixKvCascade(options = {}) {
 
     // Phase 3: Only if projected RAM still exceeds admissionCapBytes (24.50 GiB), evict oldest inactive sessions
     if (currentTotalRamBytes() + incomingBytes > config.admissionCapBytes) {
-      const candidates = [];
       for (const entry of sessions.values()) {
-        if (!isProtected(entry)) {
-          candidates.push(entry.sessionId);
-        }
-      }
-      for (const candidateId of candidates) {
         if (currentTotalRamBytes() + incomingBytes <= config.hysteresisLowBytes) break;
+        if (isProtected(entry)) continue;
+        const candidateId = entry.sessionId;
         removeSessionInternal(candidateId);
         evicted.push(candidateId);
         stats.lruEvictions += 1;
@@ -641,9 +670,9 @@ export function createPrefixKvCascade(options = {}) {
     };
   }
 
-  function evictOldestInactiveForLruCap(protectedSessionIds = new Set()) {
+  function evictOldestInactiveForLruCap(protectedSessionId = null) {
     for (const entry of sessions.values()) {
-      if (entry.active || protectedSessionIds.has(entry.sessionId)) continue;
+      if (entry.active || entry.sessionId === protectedSessionId) continue;
       removeSessionInternal(entry.sessionId);
       stats.lruEvictions += 1;
       return entry.sessionId;
@@ -704,7 +733,7 @@ export function createPrefixKvCascade(options = {}) {
       warmCodec,
     });
 
-    const logicalPrefixHash = computeCanonicalPrefixHash(prefixTokens);
+    const logicalPrefixHash = computeCanonicalPrefixHashValidated(prefixTokens);
     const existing = sessions.get(sessionId);
 
     if (existing) {
@@ -731,7 +760,7 @@ export function createPrefixKvCascade(options = {}) {
       const deltaBytes = Math.max(0, targetBytes - existing.physicalKvBytes);
       const cascadeReport = runCascadeInternal({
         incomingBytes: deltaBytes,
-        protectedSessionIds: new Set([sessionId]),
+        protectedSessionId: sessionId,
       });
 
       if (currentTotalRamBytes() + deltaBytes > config.admissionCapBytes ||
@@ -747,22 +776,29 @@ export function createPrefixKvCascade(options = {}) {
         };
       }
 
-      if (existing.logicalPrefixHash !== logicalPrefixHash) {
+      const hashChanged = existing.logicalPrefixHash !== logicalPrefixHash;
+      if (hashChanged) {
         removePrefixIndex(existing.logicalPrefixHash, sessionId);
         existing.logicalPrefixHash = logicalPrefixHash;
         addPrefixIndex(logicalPrefixHash, sessionId);
+        existing.prefixTokens = Object.freeze(prefixTokens.slice());
       }
 
       const promoted = active && existing.physicalTier !== KV_TIERS.TIER0_HOT_K8V4;
+      if (existing.physicalTier !== targetTier) {
+        tierCounts[existing.physicalTier] -= 1;
+        tierCounts[targetTier] += 1;
+      }
       totalKvRamBytes = Math.max(0, totalKvRamBytes - existing.physicalKvBytes + targetBytes);
-      existing.prefixTokens = Object.freeze([...prefixTokens]);
+      const nextVramNosiBytes = active ? Math.min(config.vramNosiCapBytes, targetBytes) : 0;
+      vramNosiAllocatedBytes = Math.max(0, vramNosiAllocatedBytes - existing.vramNosiBytes + nextVramNosiBytes);
       existing.tokenCount = effectiveTokenCount;
       existing.k8v4BaselineBytes = k8v4BaselineBytes;
       existing.physicalKvBytes = targetBytes;
       existing.physicalTier = targetTier;
       existing.codec = targetTier === KV_TIERS.TIER0_HOT_K8V4 ? CODECS.K8V4.id : existing.codec;
       existing.active = active;
-      existing.vramNosiBytes = active ? Math.min(config.vramNosiCapBytes, targetBytes) : 0;
+      existing.vramNosiBytes = nextVramNosiBytes;
       if (promoted) stats.tier0Promotions += 1;
 
       touchLru(sessionId);
@@ -782,7 +818,7 @@ export function createPrefixKvCascade(options = {}) {
     // New session admission
     const cascadeReport = runCascadeInternal({
       incomingBytes: k8v4BaselineBytes,
-      protectedSessionIds: new Set([sessionId]),
+      protectedSessionId: sessionId,
     });
 
     const projectedBytes = currentTotalRamBytes() + k8v4BaselineBytes;
@@ -801,7 +837,7 @@ export function createPrefixKvCascade(options = {}) {
     // Enforce bounded LRU session table cap
     let lruEvictedSessionId = null;
     if (sessions.size >= config.maxSessions) {
-      lruEvictedSessionId = evictOldestInactiveForLruCap(new Set([sessionId]));
+      lruEvictedSessionId = evictOldestInactiveForLruCap(sessionId);
       if (lruEvictedSessionId === null) {
         stats.admissionRejections += 1;
         return {
@@ -820,9 +856,10 @@ export function createPrefixKvCascade(options = {}) {
       stats.prefixHits += 1;
     }
 
+    const initialVramNosiBytes = active ? Math.min(config.vramNosiCapBytes, k8v4BaselineBytes) : 0;
     const entry = {
       sessionId,
-      prefixTokens: Object.freeze([...prefixTokens]),
+      prefixTokens: Object.freeze(prefixTokens.slice()),
       logicalPrefixHash,
       tokenCount: effectiveTokenCount,
       k8v4BaselineBytes,
@@ -830,7 +867,7 @@ export function createPrefixKvCascade(options = {}) {
       codec: CODECS.K8V4.id,
       warmCodecKey: warmCodec,
       physicalKvBytes: k8v4BaselineBytes,
-      vramNosiBytes: active ? Math.min(config.vramNosiCapBytes, k8v4BaselineBytes) : 0,
+      vramNosiBytes: initialVramNosiBytes,
       active,
       snapEligible: hitRecord.hits >= config.snapTwoHitThreshold,
       snapPromoted: false,
@@ -841,6 +878,8 @@ export function createPrefixKvCascade(options = {}) {
 
     sessions.set(sessionId, entry);
     addPrefixIndex(logicalPrefixHash, sessionId);
+    tierCounts[KV_TIERS.TIER0_HOT_K8V4] += 1;
+    vramNosiAllocatedBytes += initialVramNosiBytes;
     totalKvRamBytes += k8v4BaselineBytes;
 
     return {
@@ -869,6 +908,7 @@ export function createPrefixKvCascade(options = {}) {
     }
 
     if (!active) {
+      vramNosiAllocatedBytes = Math.max(0, vramNosiAllocatedBytes - entry.vramNosiBytes);
       entry.active = false;
       entry.vramNosiBytes = 0;
       return {
@@ -887,7 +927,7 @@ export function createPrefixKvCascade(options = {}) {
       const neededBytes = Math.max(0, entry.k8v4BaselineBytes - entry.physicalKvBytes);
       cascadeReport = runCascadeInternal({
         incomingBytes: neededBytes,
-        protectedSessionIds: new Set([sessionId]),
+        protectedSessionId: sessionId,
       });
 
       if (currentTotalRamBytes() + neededBytes > config.admissionCapBytes ||
@@ -902,6 +942,8 @@ export function createPrefixKvCascade(options = {}) {
         };
       }
 
+      tierCounts[entry.physicalTier] -= 1;
+      tierCounts[KV_TIERS.TIER0_HOT_K8V4] += 1;
       totalKvRamBytes = Math.max(0, totalKvRamBytes - entry.physicalKvBytes + entry.k8v4BaselineBytes);
       entry.physicalTier = KV_TIERS.TIER0_HOT_K8V4;
       entry.codec = CODECS.K8V4.id;
@@ -911,8 +953,10 @@ export function createPrefixKvCascade(options = {}) {
       promoted = true;
     }
 
+    const nextVramNosiBytes = Math.min(config.vramNosiCapBytes, entry.physicalKvBytes);
+    vramNosiAllocatedBytes = Math.max(0, vramNosiAllocatedBytes - entry.vramNosiBytes + nextVramNosiBytes);
     entry.active = true;
-    entry.vramNosiBytes = Math.min(config.vramNosiCapBytes, entry.physicalKvBytes);
+    entry.vramNosiBytes = nextVramNosiBytes;
     touchLru(sessionId);
 
     return {
@@ -1057,17 +1101,11 @@ export function createPrefixKvCascade(options = {}) {
     const freeRamBytes = Math.max(0, config.hostRamTotalBytes - totalRamBytes);
     const freeRamGiB = freeRamBytes / GIB;
 
-    const tierCounts = {
-      [KV_TIERS.TIER0_HOT_K8V4]: 0,
-      [KV_TIERS.TIER1_WARM_BLOCK_GTQ]: 0,
-      [KV_TIERS.TIER2_COLD_KVZIP_SNAP]: 0,
-    };
-    let vramNosiAllocatedBytes = 0;
-
-    for (const entry of sessions.values()) {
-      tierCounts[entry.physicalTier] += 1;
-      vramNosiAllocatedBytes += entry.vramNosiBytes;
-    }
+    const tierCountsSnapshot = Object.freeze({
+      [KV_TIERS.TIER0_HOT_K8V4]: tierCounts[KV_TIERS.TIER0_HOT_K8V4],
+      [KV_TIERS.TIER1_WARM_BLOCK_GTQ]: tierCounts[KV_TIERS.TIER1_WARM_BLOCK_GTQ],
+      [KV_TIERS.TIER2_COLD_KVZIP_SNAP]: tierCounts[KV_TIERS.TIER2_COLD_KVZIP_SNAP],
+    });
 
     const totalLookups = stats.prefixHits + stats.prefixMisses;
     const prefixHitRate = totalLookups > 0 ? stats.prefixHits / totalLookups : 1.0;
@@ -1105,7 +1143,7 @@ export function createPrefixKvCascade(options = {}) {
         stats.ssdBytesWritten === 0 &&
         stats.ssdReadsDuringDecode === 0,
       hysteresisState,
-      tierCounts: Object.freeze(tierCounts),
+      tierCounts: tierCountsSnapshot,
       sessionCount: sessions.size,
       maxSessions: config.maxSessions,
       prefixHistorySize: prefixHitHistory.size,

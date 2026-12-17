@@ -145,8 +145,12 @@ def _strip_ansi_and_cr(text: str) -> str:
 
 
 def _collapse_lines(text: str) -> str:
+    if "\n" not in text:
+        return text.rstrip(" \t")
     lines = [line.rstrip(" \t") for line in text.split("\n")]
     out: list[str] = []
+    append = out.append
+    extend = out.extend
     blank_run = 0
     i = 0
     n = len(lines)
@@ -155,7 +159,7 @@ def _collapse_lines(text: str) -> str:
         if line == "":
             blank_run += 1
             if blank_run <= 1:
-                out.append(line)
+                append(line)
             i += 1
             continue
         blank_run = 0
@@ -164,10 +168,10 @@ def _collapse_lines(text: str) -> str:
             j += 1
         run = j - i
         if run >= 4:
-            out.append(line)
-            out.append(f"[... repeated {run - 1} more times]")
+            append(line)
+            append(f"[... repeated {run - 1} more times]")
         else:
-            out.extend(lines[i:j])
+            extend(lines[i:j])
         i = j
     return "\n".join(out)
 
@@ -182,7 +186,10 @@ def _cell(value: Any) -> str:
 
 def _compact_json(text: str) -> str:
     stripped = text.strip()
-    if not stripped or stripped[0] not in "[{":
+    if len(stripped) < 2:
+        return text
+    c0 = stripped[0]
+    if not ((c0 == "[" and stripped[-1] == "]") or (c0 == "{" and stripped[-1] == "}")):
         return text
     try:
         obj = json.loads(stripped)
@@ -268,18 +275,22 @@ class _HtmlTextExtractor(HTMLParser):
 
     def extracted(self) -> str:
         raw = "".join(self._parts)
-        lines = [_WS_RUN_RE.sub(" ", line).strip() for line in raw.splitlines()]
+        ws_sub = _WS_RUN_RE.sub
+        lines = [ws_sub(" ", line).strip() for line in raw.splitlines()]
         compact: list[str] = []
+        append = compact.append
         for line in lines:
             if line or (compact and compact[-1] != ""):
-                compact.append(line)
+                append(line)
         return "\n".join(compact).strip()
 
 
 def _compress_html(text: str) -> str | None:
+    if "<" not in text:
+        return None
     low = text[:4096].lstrip().lower()
     is_html = low.startswith(("<!doctype html", "<html")) or (
-        _HTML_DIV_RE.search(text) is not None and _HTML_BODY_OR_SCRIPT_RE.search(text) is not None
+        "</" in text and _HTML_DIV_RE.search(text) is not None and _HTML_BODY_OR_SCRIPT_RE.search(text) is not None
     )
     if not is_html:
         return None
@@ -342,8 +353,9 @@ def _compress_search(lines: list[str]) -> str | None:
     counts: dict[str, int] = {}
     visible: dict[str, list[str]] = {}
     trailing: list[str] = []
+    match = _SEARCH_LINE_RE.match
     for line in lines:
-        m = _SEARCH_LINE_RE.match(line)
+        m = match(line)
         if m is None:
             max_misses -= 1
             if max_misses < 0:
@@ -375,31 +387,39 @@ def _compress_log(lines: list[str]) -> str | None:
     n = len(lines)
     if n < 60:
         return None
+    threshold = max(5, int(n * 0.2))
     log_hits = 0
     error_indices: list[int] = []
+    error_search = _ERROR_LINE_RE.search
+    log_search = _LOG_LINE_RE.search
     for i, ln in enumerate(lines):
-        if _ERROR_LINE_RE.search(ln):
+        if error_search(ln):
             log_hits += 1
             error_indices.append(i)
-        elif _LOG_LINE_RE.search(ln):
+        elif log_search(ln):
             log_hits += 1
-    if log_hits < max(5, int(n * 0.2)):
+        elif log_hits + (n - 1 - i) < threshold:
+            return None
+    if log_hits < threshold:
         return None
 
     keep = [False] * n
-    for i in range(min(25, n)):
-        keep[i] = True
-    for i in range(max(0, n - 35), n):
-        keep[i] = True
+    head_n = min(25, n)
+    keep[:head_n] = [True] * head_n
+    tail_lo = max(0, n - 35)
+    keep[tail_lo:n] = [True] * (n - tail_lo)
     for i in error_indices:
-        for k in range(max(0, i - 3), min(n, i + 4)):
-            keep[k] = True
+        lo = 0 if i < 3 else i - 3
+        hi = n if i + 4 > n else i + 4
+        keep[lo:hi] = [True] * (hi - lo)
 
     out: list[str] = []
+    append = out.append
+    extend = out.extend
     i = 0
     while i < n:
         if keep[i]:
-            out.append(lines[i])
+            append(lines[i])
             i += 1
             continue
         j = i
@@ -407,9 +427,9 @@ def _compress_log(lines: list[str]) -> str | None:
             j += 1
         span = j - i
         if span >= 5:
-            out.append(f"[... {span} lines omitted (context_compress BETA)]")
+            append(f"[... {span} lines omitted (context_compress BETA)]")
         else:
-            out.extend(lines[i:j])
+            extend(lines[i:j])
         i = j
     return "\n".join(out)
 
@@ -430,8 +450,9 @@ def _compress_plain(text: str) -> str | None:
     middle = text[head_cut:tail_cut]
     middle_lines = middle.splitlines()
     highlights: list[str] = []
+    error_search = _ERROR_LINE_RE.search
     for ln in middle_lines:
-        if _ERROR_LINE_RE.search(ln):
+        if error_search(ln):
             highlights.append(ln[:500] + "..." if len(ln) > 500 else ln)
             if len(highlights) == 15:
                 break
@@ -463,14 +484,19 @@ def compress_text(text: str, mode: str, tool_name: str | None = None) -> str:
     cur = _lossless(text)
     if mode == TOOL and len(cur) >= _MIN_LOSSY_CHARS:
         if not (len(cur) <= _ERROR_PROTECT_MAX_CHARS and _looks_like_error(cur)):
-            lines = cur.splitlines()
-            candidate = _compress_diff(cur, lines)
+            lines: list[str] | None = None
+            candidate: str | None = None
+            if "diff --git " in cur or ("--- a/" in cur and "+++ b/" in cur):
+                lines = cur.splitlines()
+                candidate = _compress_diff(cur, lines)
             if candidate is None:
                 candidate = _compress_html(cur)
             if candidate is None:
+                if lines is None:
+                    lines = cur.splitlines()
                 candidate = _compress_search(lines)
-            if candidate is None:
-                candidate = _compress_log(lines)
+                if candidate is None:
+                    candidate = _compress_log(lines)
             if candidate is None:
                 candidate = _compress_plain(cur)
             if candidate is not None:
@@ -567,6 +593,8 @@ def _estimate_text_tokens(text: str, count_tokens: Callable[[str], int] | None =
         counted = count_tokens(text)
         if _is_finite_number(counted):
             return max(0, int(counted))
+    if text.isascii():
+        return max(1, (len(text) + 2) // 3)
     return max(1, (len(text.encode("utf-8", errors="replace")) + 2) // 3)
 
 

@@ -182,46 +182,78 @@ class AutoSAMTracker:
     def __init__(self, window_size: int = 256, max_ngram: int = 8) -> None:
         self.window_size = max(16, window_size)
         self.max_ngram = max(3, max_ngram)
-        self._history: List[str] = []
+        self._ring: List[str] = [""] * self.window_size
+        self._seq: int = 0
+        self._positions: Dict[str, Deque[int]] = {}
         self._recent_matches: Deque[int] = deque(maxlen=16)
+        self._repeated_count: int = 0
 
     def reset(self) -> None:
-        self._history.clear()
+        self._seq = 0
+        self._positions.clear()
         self._recent_matches.clear()
+        self._repeated_count = 0
 
     def _tokenize(self, text: str) -> List[str]:
         if not text:
             return []
-        return [tok.lower() for tok in _TOKEN_SPLIT_RE.findall(text)]
+        return _TOKEN_SPLIT_RE.findall(text.lower())
 
     def observe(self, token_text: str) -> Tuple[int, float]:
         """Update suffix history with new text and return (longest_match_len, repetition_ratio)."""
-        new_tokens = self._tokenize(token_text)
+        if not token_text:
+            return (self._recent_matches[-1] if self._recent_matches else 0, self.repetition_ratio())
+        new_tokens = _TOKEN_SPLIT_RE.findall(token_text.lower())
         if not new_tokens:
             return (self._recent_matches[-1] if self._recent_matches else 0, self.repetition_ratio())
 
+        ring = self._ring
+        win = self.window_size
+        positions = self._positions
+        recent = self._recent_matches
+        recent_maxlen = recent.maxlen or 16
         for tok in new_tokens:
             match_len = self._longest_suffix_match_for(tok)
-            self._history.append(tok)
-            if len(self._history) > self.window_size:
-                del self._history[:-self.window_size]
-            self._recent_matches.append(match_len)
+            seq = self._seq
+            slot = seq % win
+            if seq >= win:
+                evict_tok = ring[slot]
+                evict_dq = positions[evict_tok]
+                evict_dq.popleft()
+                if not evict_dq:
+                    del positions[evict_tok]
+            ring[slot] = tok
+            dq = positions.get(tok)
+            if dq is None:
+                positions[tok] = deque((seq,))
+            else:
+                dq.append(seq)
+            self._seq = seq + 1
+            if len(recent) == recent_maxlen and recent[0] >= 2:
+                self._repeated_count -= 1
+            recent.append(match_len)
+            if match_len >= 2:
+                self._repeated_count += 1
 
-        return (self._recent_matches[-1], self.repetition_ratio())
+        return (recent[-1], self._repeated_count / len(recent))
 
     def _longest_suffix_match_for(self, next_tok: str) -> int:
-        hist = self._history
-        n = len(hist)
+        seq = self._seq
+        win = self.window_size
+        n = seq if seq < win else win
         if n < 2:
             return 0
+        pos_dq = self._positions.get(next_tok)
+        if not pos_dq:
+            return 0
+        ring = self._ring
+        base = seq - n
+        max_len = self.max_ngram if self.max_ngram < n else n
         best = 0
-        # Search for previous occurrences of next_tok and measure matching suffix length
-        max_len = min(self.max_ngram, n)
-        for idx in range(n - 1, -1, -1):
-            if hist[idx] != next_tok:
-                continue
+        for pos in reversed(pos_dq):
+            idx = pos - base
             length = 1
-            while length < max_len and idx - length >= 0 and hist[idx - length] == hist[n - length]:
+            while length < max_len and length <= idx and ring[(pos - length) % win] == ring[(seq - length) % win]:
                 length += 1
             if length > best:
                 best = length
@@ -232,8 +264,7 @@ class AutoSAMTracker:
     def repetition_ratio(self) -> float:
         if not self._recent_matches:
             return 0.0
-        repeated = sum(1 for m in self._recent_matches if m >= 2)
-        return repeated / len(self._recent_matches)
+        return self._repeated_count / len(self._recent_matches)
 
 
 class ToolCallGuard:
@@ -253,13 +284,13 @@ class ToolCallGuard:
 
     def observe(self, chunk: str, explicit_in_tool_call: Optional[bool] = None) -> bool:
         """Update tool-call nesting state from streamed chunk or explicit flag."""
-        if chunk:
-            combined = self._carry + chunk
+        if chunk and (self._carry or "<" in chunk):
+            combined = self._carry + chunk if self._carry else chunk
             # Count open and close tags in order
             for match in _TOOL_CALL_TAG_RE.finditer(combined):
-                is_close = bool(match.group(1))
-                if is_close:
-                    self._depth = max(0, self._depth - 1)
+                if match.group(1):
+                    if self._depth > 0:
+                        self._depth -= 1
                 else:
                     self._depth += 1
             # Keep only trailing partial tag fragment if '<' appears near the end
@@ -368,10 +399,31 @@ def compute_verify_cost_optimal_k(
     """Select K in [k_min, k_max] maximizing MLSys 2026 verification-cost-adjusted throughput."""
     if k_max < k_min:
         k_max = k_min
+    if not isinstance(alpha, (int, float)) or isinstance(alpha, bool) or not math.isfinite(alpha):
+        a = 0.0
+    else:
+        a = 0.0 if alpha < 0.0 else (0.9999 if alpha > 0.9999 else float(alpha))
+    one_minus_a = 1.0 - a
+    near_one = abs(one_minus_a) < 1e-6
+
+    base_decode_ms = config.base_decode_ms
+    batch_factor = 1.0 + 0.12 * (config.batch_size - 1 if config.batch_size > 1 else 0)
+    lin_coeff = config.verify_linear_slope * batch_factor
+    quad_coeff = config.verify_quad_slope * batch_factor
+    draft_unit = config.draft_token_ms * (config.sam_draft_cost_discount if sam_tree_boost else 1.0)
+
     best_k = k_min
     best_tps = -1.0
     for k in range(k_min, k_max + 1):
-        tps = raw_spec_tok_s(k, alpha, config, sam_tree_boost=sam_tree_boost)
+        if k <= 0:
+            emitted = 1.0
+            step_ms = base_decode_ms
+        else:
+            emitted = float(k + 1) if near_one else (1.0 - (a ** (k + 1))) / one_minus_a
+            quad_k = k - 2 if k > 2 else 0
+            verify_mult = 1.0 + lin_coeff * k + quad_coeff * (quad_k * quad_k)
+            step_ms = base_decode_ms * verify_mult + k * draft_unit
+        tps = (emitted / step_ms) * 1000.0 if (math.isfinite(step_ms) and step_ms > 0.0) else 0.0
         if tps > best_tps:
             best_tps = tps
             best_k = k
@@ -392,6 +444,7 @@ class EntropySpecCoScheduler:
         self._answer_tokens_seen: int = 0
         self._eat_fired: bool = False
         self._tool_guard_blocks: int = 0
+        self._decs_nrp_cached: bool = False
 
     def reset(self) -> None:
         """Reset per-request streaming state."""
@@ -403,13 +456,13 @@ class EntropySpecCoScheduler:
         self._answer_tokens_seen = 0
         self._eat_fired = False
         self._tool_guard_blocks = 0
+        self._decs_nrp_cached = False
 
     def _detect_decs_nrp(self, token_text: str) -> bool:
         if token_text:
             self._text_window.append(token_text)
-        if not self._text_window:
-            return False
-        return _DECS_NRP_COMBINED_RE.search(" ".join(self._text_window)) is not None
+            self._decs_nrp_cached = _DECS_NRP_COMBINED_RE.search(" ".join(self._text_window)) is not None
+        return self._decs_nrp_cached
 
     def _base_diag(self, enabled: bool, entropy_nats: float, eff_sam_len: int, eff_decs: bool,
                    tool_locked: bool, reason: str, **extra: Any) -> Dict[str, Any]:
@@ -611,7 +664,7 @@ class EntropySpecCoScheduler:
                 # Explicit clamp guarantee K in [1, 2]
                 k_clamped = max(self.config.explore_k_min, min(self.config.explore_k_max, k_opt))
                 unclamped_tps = raw_spec_tok_s(self.config.default_fixed_k, alpha, self.config, sam_tree_boost=False)
-                clamped_tps = raw_spec_tok_s(k_clamped, alpha, self.config, sam_tree_boost=False)
+                clamped_tps = raw_tps if k_clamped == k_opt else raw_spec_tok_s(k_clamped, alpha, self.config, sam_tree_boost=False)
                 diagnostics = self._base_diag(
                     True, entropy_nats, eff_sam_len, eff_decs, False, "high_entropy_explore_think_clamp_k",
                     alpha_est=round(alpha, 4), raw_tok_s=round(clamped_tps, 2),

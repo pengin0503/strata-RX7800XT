@@ -10,10 +10,12 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
-#include <limits>
-#include <mutex>
 #include <exception>
+#include <limits>
+#include <memory>
+#include <mutex>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 #if defined(__linux__) && defined(__x86_64__)
@@ -52,6 +54,7 @@ void* DirectFile::alloc_aligned(size_t bytes) {
     // Align large I/O slabs (>= 2 MiB) to 2 MiB and hint MADV_HUGEPAGE for Zen 5 dTLB & O_DIRECT DMA.
     constexpr size_t kHuge = 2ull << 20;
     const size_t req_align = bytes >= kHuge ? kHuge : static_cast<size_t>(alignment());
+    if (bytes > (std::numeric_limits<size_t>::max)() - req_align) return nullptr;
     void* p = nullptr;
     if (posix_memalign(&p, req_align, bytes) != 0) {
         if (req_align > alignment() && posix_memalign(&p, alignment(), bytes) == 0) return p;
@@ -62,6 +65,7 @@ void* DirectFile::alloc_aligned(size_t bytes) {
 #endif
     return p;
 #else
+    if (bytes > (std::numeric_limits<size_t>::max)() - static_cast<size_t>(alignment())) return nullptr;
     void* p = nullptr;
     return posix_memalign(&p, alignment(), bytes) == 0 ? p : nullptr;
 #endif
@@ -82,6 +86,20 @@ bool DirectFile::submit(uint64_t offset, void* buffer, uint32_t length, uint64_t
 }
 
 namespace {
+struct CoalescedSub {
+    uint64_t tag = 0;
+    uint32_t length = 0;
+};
+
+constexpr uint32_t kMaxCoalesceBytes = 4u << 20;  // 4 MiB cap per coalesced I/O (safe for NVMe MDTS & depth)
+
+inline bool can_coalesce_req(const ReadReq& prev, const ReadReq& next, uint32_t run_bytes) noexcept {
+    if (next.length > kMaxCoalesceBytes || run_bytes > kMaxCoalesceBytes - next.length) return false;
+    if (prev.offset + static_cast<uint64_t>(prev.length) != next.offset) return false;
+    const uintptr_t prev_end = reinterpret_cast<uintptr_t>(prev.buffer) + static_cast<uintptr_t>(prev.length);
+    return prev_end == reinterpret_cast<uintptr_t>(next.buffer);
+}
+
 /// A queued read: `submit` only queues it; the pool's threads issue it (perf-review C-4 / F-2).  One thread
 /// issuing every read was the limit of the n-gram table's prompt reads: ~12 us of kernel time per read, ~80K
 /// reads/s, while an NVMe drive serves several times that at depth.
@@ -90,6 +108,7 @@ struct Pending {
     void* buffer;
     uint32_t length;
     uint64_t tag;
+    std::vector<CoalescedSub> subs;  // non-empty only when >= 2 contiguous ReadReqs were coalesced
 };
 
 /// The number of issuing threads: STRATA_IO_THREADS, else 4 (Windows: overlapped submits) / 16 (POSIX fallback:
@@ -198,7 +217,7 @@ struct DirectFile::Impl {
         for (;;) {
             cv.wait(lk, [&] { return stop || !queue.empty(); });
             if (stop && queue.empty()) return;
-            const Pending p = queue.front();
+            Pending p = std::move(queue.front());
             queue.pop_front();
             lk.unlock();
             issue(p);
@@ -337,7 +356,7 @@ int DirectFile::submit_batch(const ReadReq* reqs, int count, std::string& err) {
     {
         std::lock_guard<std::mutex> lk(impl_->mu);
         for (int i = 0; i < count; ++i) {
-            impl_->queue.push_back(Pending{reqs[i].offset, reqs[i].buffer, reqs[i].length, reqs[i].tag});
+            impl_->queue.push_back(Pending{reqs[i].offset, reqs[i].buffer, reqs[i].length, reqs[i].tag, {}});
         }
     }
     if (count == 1) impl_->cv.notify_one();
@@ -396,7 +415,8 @@ void DirectFile::wake() {
 // zero external libaio dependency) over O_RDONLY | O_DIRECT with an eventfd + IOCB_CMD_POLL wakeup so there are
 // zero background I/O threads and zero mutex contention on the read hot path. If kernel AIO is unavailable
 // (e.g., restricted container/seccomp or older kernel without IOCB_CMD_POLL), fall back automatically to the
-// POSIX pread thread pool.
+// POSIX pread thread pool. Contiguous aligned batch reads are transparently coalesced while preserving 1:1
+// per-request Completion delivery.
 #if defined(__linux__)
 namespace {
 inline long sys_io_setup(unsigned nr_events, aio_context_t* ctx) noexcept {
@@ -416,6 +436,11 @@ inline bool aio_disabled_by_env() noexcept {
     const char* v = std::getenv("STRATA_AIO_DISABLE");
     return v != nullptr && v[0] != '\0' && std::strcmp(v, "0") != 0;
 }
+
+struct CoalescedAioOp {
+    struct iocb cb{};
+    std::vector<CoalescedSub> subs;
+};
 }  // namespace
 #endif
 
@@ -433,9 +458,22 @@ struct DirectFile::Impl {
     std::mutex wake_mu;         // only touched on wake() / WAKE_TAG reap / close(), never on read submit/reap
     bool wake_pending = false;
     std::atomic<bool> wake_armed{false};
-    std::mutex aio_reaped_mu;   // only touched on EAGAIN reap / wait drain / close
+    std::mutex aio_reaped_mu;   // only touched on EAGAIN reap / coalesced ops / wait drain / close
     std::atomic<bool> has_aio_reaped{false};
     std::deque<Completion> aio_reaped;
+    std::atomic<uint32_t> active_coalesced{0};
+    std::unordered_map<uint64_t, std::unique_ptr<CoalescedAioOp>> coalesced_ops;
+
+    std::unique_ptr<CoalescedAioOp> take_coalesced_op(uint64_t obj_key) noexcept {
+        if (active_coalesced.load(std::memory_order_acquire) == 0) return nullptr;
+        std::lock_guard<std::mutex> rlk(aio_reaped_mu);
+        const auto it = coalesced_ops.find(obj_key);
+        if (it == coalesced_ops.end()) return nullptr;
+        std::unique_ptr<CoalescedAioOp> op = std::move(it->second);
+        coalesced_ops.erase(it);
+        active_coalesced.fetch_sub(1, std::memory_order_release);
+        return op;
+    }
 
     int reap_aio_events_for_eagain() noexcept {
         constexpr int kReapBatch = 64;
@@ -446,8 +484,8 @@ struct DirectFile::Impl {
             got = sys_io_getevents(aio_ctx, 1L, kReapBatch, evs, &ts);
         } while (got < 0 && errno == EINTR);
         if (got <= 0) return 0;
-        Completion tmp[kReapBatch];
-        int pushed = 0;
+        std::vector<Completion> tmp;
+        tmp.reserve(static_cast<size_t>(got));
         for (long i = 0; i < got; ++i) {
             const uint64_t tag = static_cast<uint64_t>(evs[i].data);
             if (tag == DirectFile::WAKE_TAG) {
@@ -463,18 +501,31 @@ struct DirectFile::Impl {
                         (void) arm_wake_locked();
                     }
                 }
-                tmp[pushed++] = Completion{DirectFile::WAKE_TAG, 0, true};
+                tmp.push_back(Completion{DirectFile::WAKE_TAG, 0, true});
                 continue;
             }
             const int64_t res = static_cast<int64_t>(evs[i].res);
-            tmp[pushed++] = Completion{tag, res >= 0 ? static_cast<uint32_t>(res) : 0u, res >= 0};
+            if (auto cop = take_coalesced_op(static_cast<uint64_t>(evs[i].obj))) {
+                if (res < 0) {
+                    for (const CoalescedSub& s : cop->subs) tmp.push_back(Completion{s.tag, 0u, false});
+                } else {
+                    uint64_t rem = static_cast<uint64_t>(res);
+                    for (const CoalescedSub& s : cop->subs) {
+                        const uint32_t take = static_cast<uint32_t>(std::min<uint64_t>(rem, s.length));
+                        rem -= take;
+                        tmp.push_back(Completion{s.tag, take, true});
+                    }
+                }
+            } else {
+                tmp.push_back(Completion{tag, res >= 0 ? static_cast<uint32_t>(res) : 0u, res >= 0});
+            }
         }
-        if (pushed > 0) {
+        if (!tmp.empty()) {
             std::lock_guard<std::mutex> rlk(aio_reaped_mu);
-            for (int i = 0; i < pushed; ++i) aio_reaped.push_back(tmp[i]);
+            for (const Completion& c : tmp) aio_reaped.push_back(c);
             has_aio_reaped.store(true, std::memory_order_release);
         }
-        return pushed;
+        return static_cast<int>(tmp.size());
     }
 
     bool arm_wake_locked() noexcept {
@@ -547,6 +598,8 @@ struct DirectFile::Impl {
             std::lock_guard<std::mutex> rlk(aio_reaped_mu);
             aio_reaped.clear();
             has_aio_reaped.store(false, std::memory_order_release);
+            coalesced_ops.clear();
+            active_coalesced.store(0, std::memory_order_release);
         }
     }
 #endif
@@ -569,11 +622,12 @@ struct DirectFile::Impl {
         for (;;) {
             cv_work.wait(lk, [&] { return stop || !queue.empty(); });
             if (stop && queue.empty()) return;
-            const Pending p = queue.front();
+            Pending p = std::move(queue.front());
             queue.pop_front();
             lk.unlock();
             uint32_t total = 0;
             bool ok = true;
+            const uint32_t data_align = subpage_align ? subpage_align : sector_align;
             while (total < p.length) {
                 ssize_t got = -1;
                 do {
@@ -588,16 +642,29 @@ struct DirectFile::Impl {
                 total += static_cast<uint32_t>(got);
                 // Stop at EOF or an unaligned tail so we never issue an unaligned O_DIRECT pread.
                 if (p.offset + total >= size ||
-                    (sector_align > 0 && ((sector_align & (sector_align - 1u)) == 0u
-                                              ? (total & (sector_align - 1u)) != 0u
-                                              : (total % sector_align) != 0u))) {
+                    (data_align > 0 && ((data_align & (data_align - 1u)) == 0u
+                                            ? (total & (data_align - 1u)) != 0u
+                                            : (total % data_align) != 0u))) {
                     break;
                 }
             }
             // Use the lock needed for the next dequeue to publish this
             // completion too, instead of acquiring the same mutex twice.
             lk.lock();
-            done[ready_count++] = Completion{p.tag, ok ? total : 0u, ok};
+            if (p.subs.empty()) {
+                done[ready_count++] = Completion{p.tag, ok ? total : 0u, ok};
+            } else if (!ok) {
+                for (const CoalescedSub& s : p.subs) {
+                    done[ready_count++] = Completion{s.tag, 0u, false};
+                }
+            } else {
+                uint32_t rem = total;
+                for (const CoalescedSub& s : p.subs) {
+                    const uint32_t take = std::min(rem, s.length);
+                    rem -= take;
+                    done[ready_count++] = Completion{s.tag, take, true};
+                }
+            }
             cv_done.notify_one();
         }
     }
@@ -717,33 +784,93 @@ int DirectFile::submit_batch(const ReadReq* reqs, int count, std::string& err) {
         constexpr int kMaxChunk = 128;
         alignas(64) struct iocb cbs[kMaxChunk];
         struct iocb* ptrs[kMaxChunk];
+        int op_sub_counts[kMaxChunk];
+        uint64_t op_coalesced_keys[kMaxChunk];
         const uint32_t fildes = static_cast<uint32_t>(impl_->fd);
         int submitted = 0;
-        while (submitted < count) {
-            const int chunk = std::min(count - submitted, kMaxChunk);
-            std::memset(cbs, 0, static_cast<size_t>(chunk) * sizeof(struct iocb));
-            for (int i = 0; i < chunk; ++i) {
+        int idx = 0;
+        while (idx < count) {
+            int op_count = 0;
+            int stack_cb_count = 0;
+            while (idx < count && op_count < kMaxChunk) {
 #if defined(__x86_64__)
-                if (i + 4 < chunk) _mm_prefetch(reinterpret_cast<const char*>(&reqs[submitted + i + 4]), _MM_HINT_T0);
+                if (idx + 4 < count) _mm_prefetch(reinterpret_cast<const char*>(&reqs[idx + 4]), _MM_HINT_T0);
 #endif
-                const ReadReq& r = reqs[submitted + i];
-                struct iocb& cb = cbs[i];
-                cb.aio_data = r.tag;
-                cb.aio_lio_opcode = IOCB_CMD_PREAD;
-                cb.aio_fildes = fildes;
-                cb.aio_buf = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(r.buffer));
-                cb.aio_nbytes = r.length;
-                cb.aio_offset = static_cast<int64_t>(r.offset);
-                ptrs[i] = &cb;
+                const int run_start = idx;
+                uint32_t run_bytes = reqs[run_start].length;
+                int run_end = run_start + 1;
+                while (run_end < count && can_coalesce_req(reqs[run_end - 1], reqs[run_end], run_bytes)) {
+                    run_bytes += reqs[run_end].length;
+                    ++run_end;
+                }
+                const int run_len = run_end - run_start;
+                if (run_len == 1) {
+                    const ReadReq& r = reqs[run_start];
+                    struct iocb& cb = cbs[stack_cb_count++];
+                    std::memset(&cb, 0, sizeof(cb));
+                    cb.aio_data = r.tag;
+                    cb.aio_lio_opcode = IOCB_CMD_PREAD;
+                    cb.aio_fildes = fildes;
+                    cb.aio_buf = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(r.buffer));
+                    cb.aio_nbytes = r.length;
+                    cb.aio_offset = static_cast<int64_t>(r.offset);
+                    ptrs[op_count] = &cb;
+                    op_sub_counts[op_count] = 1;
+                    op_coalesced_keys[op_count] = 0;
+                } else {
+                    auto cop = std::make_unique<CoalescedAioOp>();
+                    cop->subs.reserve(static_cast<size_t>(run_len));
+                    for (int j = run_start; j < run_end; ++j) {
+                        cop->subs.push_back(CoalescedSub{reqs[j].tag, reqs[j].length});
+                    }
+                    const ReadReq& first = reqs[run_start];
+                    cop->cb.aio_data = first.tag;
+                    cop->cb.aio_lio_opcode = IOCB_CMD_PREAD;
+                    cop->cb.aio_fildes = fildes;
+                    cop->cb.aio_buf = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(first.buffer));
+                    cop->cb.aio_nbytes = run_bytes;
+                    cop->cb.aio_offset = static_cast<int64_t>(first.offset);
+                    struct iocb* cb_ptr = &cop->cb;
+                    const uint64_t key = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(cb_ptr));
+                    {
+                        std::lock_guard<std::mutex> rlk(impl_->aio_reaped_mu);
+                        impl_->coalesced_ops.emplace(key, std::move(cop));
+                        impl_->active_coalesced.fetch_add(1, std::memory_order_release);
+                    }
+                    ptrs[op_count] = cb_ptr;
+                    op_sub_counts[op_count] = run_len;
+                    op_coalesced_keys[op_count] = key;
+                }
+                ++op_count;
+                idx = run_end;
             }
+
             int off = 0;
             int eagain_retries = 0;
             constexpr int kMaxEagainRetries = 256;
-            while (off < chunk) {
-                const long n = sys_io_submit(impl_->aio_ctx, chunk - off, ptrs + off);
+            auto cleanup_unsubmitted = [&](int from) {
+                bool any = false;
+                for (int j = from; j < op_count; ++j) {
+                    if (op_coalesced_keys[j] != 0) {
+                        any = true;
+                        break;
+                    }
+                }
+                if (!any) return;
+                std::lock_guard<std::mutex> rlk(impl_->aio_reaped_mu);
+                for (int j = from; j < op_count; ++j) {
+                    if (op_coalesced_keys[j] != 0) {
+                        if (impl_->coalesced_ops.erase(op_coalesced_keys[j]) > 0) {
+                            impl_->active_coalesced.fetch_sub(1, std::memory_order_release);
+                        }
+                    }
+                }
+            };
+            while (off < op_count) {
+                const long n = sys_io_submit(impl_->aio_ctx, op_count - off, ptrs + off);
                 if (n > 0) {
+                    for (long k = 0; k < n; ++k) submitted += op_sub_counts[off + k];
                     off += static_cast<int>(n);
-                    submitted += static_cast<int>(n);
                     eagain_retries = 0;
                 } else if (n < 0 && errno == EINTR) {
                     continue;
@@ -756,10 +883,12 @@ int DirectFile::submit_batch(const ReadReq* reqs, int count, std::string& err) {
                         std::this_thread::yield();
                         continue;
                     }
+                    cleanup_unsubmitted(off);
                     err = std::string("DirectFile: io_submit failed (") + std::strerror(EAGAIN) + ")";
                     return submitted;
                 } else {
                     const int e = (n < 0) ? errno : EIO;
+                    cleanup_unsubmitted(off);
                     err = std::string("DirectFile: io_submit failed (") + std::strerror(e) + ")";
                     return submitted;
                 }
@@ -769,14 +898,35 @@ int DirectFile::submit_batch(const ReadReq* reqs, int count, std::string& err) {
     }
 #endif
 
+    size_t enqueued_ops = 0;
     {
         std::lock_guard<std::mutex> lk(impl_->mu);
         const size_t previous = impl_->queue.size();
         const size_t outstanding = impl_->done.size();
         try {
-            for (int i = 0; i < count; ++i) {
-                impl_->done.emplace_back();
-                impl_->queue.push_back(Pending{reqs[i].offset, reqs[i].buffer, reqs[i].length, reqs[i].tag});
+            for (int i = 0; i < count; ++i) impl_->done.emplace_back();
+            int i = 0;
+            while (i < count) {
+                const int run_start = i;
+                uint32_t run_bytes = reqs[run_start].length;
+                int run_end = run_start + 1;
+                while (run_end < count && can_coalesce_req(reqs[run_end - 1], reqs[run_end], run_bytes)) {
+                    run_bytes += reqs[run_end].length;
+                    ++run_end;
+                }
+                if (run_end - run_start == 1) {
+                    impl_->queue.push_back(Pending{reqs[run_start].offset, reqs[run_start].buffer,
+                                                   reqs[run_start].length, reqs[run_start].tag, {}});
+                } else {
+                    Pending p{reqs[run_start].offset, reqs[run_start].buffer, run_bytes, reqs[run_start].tag, {}};
+                    p.subs.reserve(static_cast<size_t>(run_end - run_start));
+                    for (int j = run_start; j < run_end; ++j) {
+                        p.subs.push_back(CoalescedSub{reqs[j].tag, reqs[j].length});
+                    }
+                    impl_->queue.push_back(std::move(p));
+                }
+                ++enqueued_ops;
+                i = run_end;
             }
         } catch (const std::exception&) {
             // Nothing escaped to a worker while mu was held.
@@ -786,7 +936,7 @@ int DirectFile::submit_batch(const ReadReq* reqs, int count, std::string& err) {
             return 0;
         }
     }
-    if (count == 1) impl_->cv_work.notify_one();
+    if (enqueued_ops == 1) impl_->cv_work.notify_one();
     else impl_->cv_work.notify_all();
     return count;
 }
@@ -873,6 +1023,11 @@ int DirectFile::wait(Completion* out, int max, int timeout_ms) {
         }
 
         int n = 0;
+        std::vector<Completion> overflow;
+        auto push_comp = [&](const Completion& c) {
+            if (n < max) out[n++] = c;
+            else overflow.push_back(c);
+        };
         for (long i = 0; i < got; ++i) {
             const uint64_t tag = static_cast<uint64_t>(evs[i].data);
             if (tag == WAKE_TAG) {
@@ -888,11 +1043,29 @@ int DirectFile::wait(Completion* out, int max, int timeout_ms) {
                         (void) impl_->arm_wake_locked();
                     }
                 }
-                out[n++] = Completion{WAKE_TAG, 0, true};
+                push_comp(Completion{WAKE_TAG, 0, true});
                 continue;
             }
             const int64_t res = static_cast<int64_t>(evs[i].res);
-            out[n++] = Completion{tag, res >= 0 ? static_cast<uint32_t>(res) : 0u, res >= 0};
+            if (auto cop = impl_->take_coalesced_op(static_cast<uint64_t>(evs[i].obj))) {
+                if (res < 0) {
+                    for (const CoalescedSub& s : cop->subs) push_comp(Completion{s.tag, 0u, false});
+                } else {
+                    uint64_t rem = static_cast<uint64_t>(res);
+                    for (const CoalescedSub& s : cop->subs) {
+                        const uint32_t take = static_cast<uint32_t>(std::min<uint64_t>(rem, s.length));
+                        rem -= take;
+                        push_comp(Completion{s.tag, take, true});
+                    }
+                }
+            } else {
+                push_comp(Completion{tag, res >= 0 ? static_cast<uint32_t>(res) : 0u, res >= 0});
+            }
+        }
+        if (!overflow.empty()) {
+            std::lock_guard<std::mutex> rlk(impl_->aio_reaped_mu);
+            for (const Completion& c : overflow) impl_->aio_reaped.push_back(c);
+            impl_->has_aio_reaped.store(true, std::memory_order_release);
         }
         return n;
     }

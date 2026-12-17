@@ -38,57 +38,30 @@ bool has_numa_node1() noexcept {
 }
 #endif
 
-// Lock-free atomic environment variable caches (parsed via std::strtol).
+// Dynamic environment variable readers (cold startup path; zero static caching, parsed via std::strtol).
 
 [[maybe_unused]] bool env_no_largepages() noexcept {
-    static std::atomic<int> cached{-1};
-    int v = cached.load(std::memory_order_relaxed);
-    if (v < 0) {
-        const char* e = std::getenv("STRATA_NO_LARGEPAGES");
-        v = (e != nullptr && e[0] != '\0' && e[0] != '0') ? 1 : 0;
-        cached.store(v, std::memory_order_relaxed);
-    }
-    return v != 0;
+    const char* e = std::getenv("STRATA_NO_LARGEPAGES");
+    return e != nullptr && e[0] != '\0' && e[0] != '0';
 }
 
 [[maybe_unused]] bool env_numa_arena() noexcept {
-    static std::atomic<int> cached{-1};
-    int v = cached.load(std::memory_order_relaxed);
-    if (v < 0) {
-        const char* e = std::getenv("STRATA_NUMA_ARENA");
-        v = (e != nullptr && e[0] == '1') ? 1 : 0;
-        cached.store(v, std::memory_order_relaxed);
-    }
-    return v != 0;
+    const char* e = std::getenv("STRATA_NUMA_ARENA");
+    return e != nullptr && e[0] == '1';
 }
 
-// 3-state cache: -1 = uninit, 0 = unset (nullptr), 1 = "0", 2 = non-zero ("1").
 [[maybe_unused]] const char* env_no_arena_thp() noexcept {
-    static std::atomic<int> cached{-1};
-    int v = cached.load(std::memory_order_relaxed);
-    if (v < 0) {
-        const char* e = std::getenv("STRATA_NO_ARENA_THP");
-        if (e == nullptr) v = 0;
-        else if (e[0] == '0') v = 1;
-        else v = 2;
-        cached.store(v, std::memory_order_relaxed);
-    }
-    return v == 0 ? nullptr : (v == 1 ? "0" : "1");
+    const char* e = std::getenv("STRATA_NO_ARENA_THP");
+    if (e == nullptr) return nullptr;
+    return e[0] == '0' ? "0" : "1";
 }
 
 [[maybe_unused]] bool env_arena_thp() noexcept {
-    static std::atomic<int> cached{-1};
-    int v = cached.load(std::memory_order_relaxed);
-    if (v < 0) {
-        const char* e = std::getenv("STRATA_ARENA_THP");
-        v = (e != nullptr && e[0] != '\0' && e[0] != '0') ? 1 : 0;
-        cached.store(v, std::memory_order_relaxed);
-    }
-    return v != 0;
+    const char* e = std::getenv("STRATA_ARENA_THP");
+    return e != nullptr && e[0] != '\0' && e[0] != '0';
 }
 
 // Encoded STRATA_ARENA_PIN_GIB state:
-//   INT_MIN = uninitialized
 //   -4 = unset or empty
 //   -3 = "none"
 //   -2 = "auto"
@@ -99,33 +72,17 @@ constexpr int kPinEnvNone  = -3;
 constexpr int kPinEnvAuto  = -2;
 
 [[maybe_unused]] int env_arena_pin_gib_state() noexcept {
-    static std::atomic<int> cached{INT_MIN};
-    int v = cached.load(std::memory_order_relaxed);
-    if (v == INT_MIN) {
-        const char* e = std::getenv("STRATA_ARENA_PIN_GIB");
-        if (e == nullptr || *e == '\0') {
-            v = kPinEnvUnset;
-        } else if (std::strcmp(e, "none") == 0) {
-            v = kPinEnvNone;
-        } else if (std::strcmp(e, "auto") == 0) {
-            v = kPinEnvAuto;
-        } else {
-            errno = 0;
-            char* end = nullptr;
-            const long parsed = std::strtol(e, &end, 10);
-            if (end == e) {
-                v = 0;
-            } else if (errno == ERANGE || parsed > (long) INT_MAX) {
-                v = INT_MAX;
-            } else if (parsed < 0) {
-                v = -1;
-            } else {
-                v = (int) parsed;
-            }
-        }
-        cached.store(v, std::memory_order_relaxed);
-    }
-    return v;
+    const char* e = std::getenv("STRATA_ARENA_PIN_GIB");
+    if (e == nullptr || *e == '\0') return kPinEnvUnset;
+    if (std::strcmp(e, "none") == 0) return kPinEnvNone;
+    if (std::strcmp(e, "auto") == 0) return kPinEnvAuto;
+    errno = 0;
+    char* end = nullptr;
+    const long parsed = std::strtol(e, &end, 10);
+    if (end == e) return 0;
+    if (errno == ERANGE || parsed > (long) INT_MAX) return INT_MAX;
+    if (parsed < 0) return -1;
+    return (int) parsed;
 }
 
 [[maybe_unused]] const char* env_arena_pin_gib() noexcept {
@@ -136,18 +93,10 @@ constexpr int kPinEnvAuto  = -2;
     return "1";
 }
 
-// 3-state cache: -1 = uninit, 0 = unset (nullptr), 1 = "0", 2 = other non-null ("1").
 [[maybe_unused]] const char* env_arena_lock() noexcept {
-    static std::atomic<int> cached{-1};
-    int v = cached.load(std::memory_order_relaxed);
-    if (v < 0) {
-        const char* e = std::getenv("STRATA_ARENA_LOCK");
-        if (e == nullptr) v = 0;
-        else if (std::strcmp(e, "0") == 0) v = 1;
-        else v = 2;
-        cached.store(v, std::memory_order_relaxed);
-    }
-    return v == 0 ? nullptr : (v == 1 ? "0" : "1");
+    const char* e = std::getenv("STRATA_ARENA_LOCK");
+    if (e == nullptr) return nullptr;
+    return std::strcmp(e, "0") == 0 ? "0" : "1";
 }
 
 [[maybe_unused]] bool env_arena_lock_disabled() noexcept {
@@ -331,6 +280,10 @@ void* reserve(uint64_t bytes, PageBacking& got, std::string& note, const std::st
               bool numa_placeable) {
     mapping_base = nullptr;
     mapping_bytes = 0;
+    if (bytes == 0) {
+        got = PageBacking::NormalPages;
+        return nullptr;
+    }
 
 #ifdef _WIN32
     if (!shared_file.empty()) {
@@ -756,6 +709,7 @@ void release(void* p, uint64_t bytes) {
     }
     VirtualFree(p, 0, MEM_RELEASE);
 #else
+    if (bytes == 0) return;
     munmap(p, bytes);
 #endif
 }

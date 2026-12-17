@@ -19,6 +19,31 @@ import { safeReadJson } from './native-control-spawn.mjs';
 import { busy } from './native-control-health.mjs';
 
 const PICTURE_WORDS = new Set(['on', 'off', 'yes', 'no', 'gpu', 'cpu', 'none']);
+const SAVED_KV_FAMILIES = new Set(['qwen', 'swift', 'coder', 'unsloth', 'gyro']);
+const VALID_KV_VALUES = new Set(['fp16', 'int8', 'q4_0', 'k8v4']);
+const ASKED_PICTURES_SET = new Set(['yes', 'gpu', 'cpu']);
+const MODELS_FOLDER_CHOICES = new Set(['move', 'keep', 'empty']);
+const MODELS_SUBDIRS = ['models', 'packs', 'mtp'];
+const GPU_ROLE_CLEAR_KEYS = ['gpu', 'gpu_order', 'gpu_none', 'gpu_roles', 'gpu_cards', 'hip_ordinal'];
+const GPU_LIST_CLEAR_KEYS = ['gpu_roles', 'gpu_cards', 'gpu_none', 'hip_ordinal'];
+const SAFE_ID_RE = /^[a-z0-9](?:[a-z0-9_-]|\.(?!\.)){0,79}$/i;
+const RETIRED_DEEPSEEK_ARCH_RE = /^deepseek/i;
+const RETIRED_DEEPSEEK_EXE_RE = /strata-dsv41/i;
+const STRATA_NAME_RE = /strata/i;
+const STRATA_CONFIG_FILE_RE = /^strata-[a-z0-9_.-]+\.json$/i;
+const CONTROL_SUBPATH_RE = /^(.+?[/\\]control)(?=[/\\]|$)(.*)$/i;
+const INVALID_PATH_CHARS_RE = /[\r\n\0]/;
+const CHECKING_STEP_RE = /^Checking/i;
+const CONTROL_CHAR_RE = /[\x00-\x1f]/;
+const STANDALONE_FLAG_RE = /^--[A-Za-z0-9][A-Za-z0-9-]*$/;
+const JOINED_FLAG_RE = /^--[A-Za-z0-9][A-Za-z0-9-]*(?:\s+|=)(\S.*)$/;
+
+function hasRunningJob(jobs) {
+  for (const j of jobs.values()) {
+    if (j.state === 'running') return true;
+  }
+  return false;
+}
 const INKLING_FAMILY = 'inkling-2-mini';
 const INKLING_DISK_PINS = {
   'SQ-20': [['Inkling-2-Mini-SQv2-20.strata', 19374768128], ['Inkling-2-Mini-SQ-20.strata', 19346685952]],
@@ -30,8 +55,8 @@ const INKLING_DISK_PINS = {
 const INKLING_VISION_PINS = [['Inkling-2-Mini-Vision-v2.strata', 636551168], ['Inkling-2-Mini-Vision.strata', 636526592]];
 const INKLING_DFLASH2_PINS = [551600700, 989975616];
 
-export const safeId = value => typeof value === 'string' && /^[a-z0-9](?:[a-z0-9_-]|\.(?!\.)){0,79}$/i.test(value);
-export const retiredDeepSeek = config => /^deepseek/i.test(String(config?.arch ?? '')) || /strata-dsv41/i.test(String(config?.exe ?? ''));
+export const safeId = value => typeof value === 'string' && SAFE_ID_RE.test(value);
+export const retiredDeepSeek = config => RETIRED_DEEPSEEK_ARCH_RE.test(String(config?.arch ?? '')) || RETIRED_DEEPSEEK_EXE_RE.test(String(config?.exe ?? ''));
 
 export function withoutVisionFlag(args) {
   const list = (Array.isArray(args) ? args : []).map(String), out = [];
@@ -45,26 +70,45 @@ export function withoutVisionFlag(args) {
 export function savedKv(config, model, catalog) {
   if (!config || typeof config !== 'object' || Array.isArray(config)) return undefined;
   const family = catalog?.families?.find(f => (f.sizes ?? []).some(s => s.id === model))?.family;
-  if (!['qwen', 'swift', 'coder', 'unsloth', 'gyro'].includes(family) || (config.arch && config.arch !== 'qwen4exp')) return undefined;
+  if (!SAVED_KV_FAMILIES.has(family) || (config.arch && config.arch !== 'qwen4exp')) return undefined;
   for (const args of [config.args, config[USER_KEY]]) if (args !== undefined && (!Array.isArray(args) || args.some(a => typeof a !== 'string'))) return undefined;
   const args = mergeUserArgs(config.args, captureUserArgs(config)), at = args.lastIndexOf('--kv'), value = at < 0 ? undefined : args[at + 1];
-  return ['fp16', 'int8', 'q4_0', 'k8v4'].includes(value) ? value : undefined;
-}
-
-function hasExactFile(dir, name, size) {
-  try {
-    const st = statSync(join(dir, name));
-    return st.isFile() && st.size === size && !existsSync(join(dir, name + '.part'));
-  } catch { return false; }
+  return VALID_KV_VALUES.has(value) ? value : undefined;
 }
 
 export function markLocalFilesOnDisk(catalog, folder) {
   if (!catalog?.families || !folder) return catalog;
+  const inkFamily = catalog.families.find(f => f.family === INKLING_FAMILY);
+  if (!inkFamily?.sizes?.some(s => !s.installed && s.files_on_disk === undefined && INKLING_DISK_PINS[s.model])) return catalog;
   const dirs = [join(folder, INKLING_FAMILY), join(folder, 'models', INKLING_FAMILY), join(folder, 'Models', INKLING_FAMILY)];
-  const inkDir = dirs.find(d => { try { return statSync(d).isDirectory(); } catch { return false; } });
-  if (!inkDir) return catalog;
-  const hasVision = INKLING_VISION_PINS.some(([n, sz]) => hasExactFile(inkDir, n, sz));
-  const hasDflash2 = INKLING_DFLASH2_PINS.some(sz => hasExactFile(inkDir, 'dflash2.safetensors', sz));
+  let inkDir = null;
+  let dirEntries = null;
+  for (let i = 0; i < dirs.length; i++) {
+    try {
+      dirEntries = new Set(readdirSync(dirs[i]));
+      inkDir = dirs[i];
+      break;
+    } catch {}
+  }
+  if (!inkDir || !dirEntries) return catalog;
+  const sizeCache = new Map();
+  const hasExact = (name, size) => {
+    if (!dirEntries.has(name) || dirEntries.has(name + '.part')) return false;
+    let fileSize = sizeCache.get(name);
+    if (fileSize === undefined) {
+      try {
+        const st = statSync(join(inkDir, name));
+        fileSize = st.isFile() ? st.size : -1;
+      } catch {
+        fileSize = -1;
+      }
+      sizeCache.set(name, fileSize);
+    }
+    return fileSize === size;
+  };
+  const hasVision = INKLING_VISION_PINS.some(([n, sz]) => hasExact(n, sz));
+  const hasDflash2 = INKLING_DFLASH2_PINS.some(sz => hasExact('dflash2.safetensors', sz));
+  const remGb = Math.round((((hasVision ? 0 : 636551168) + (hasDflash2 ? 0 : 551600700)) / 1e9) * 10) / 10;
   return {
     ...catalog,
     families: catalog.families.map(f => f.family !== INKLING_FAMILY ? f : {
@@ -72,10 +116,9 @@ export function markLocalFilesOnDisk(catalog, folder) {
       sizes: (f.sizes ?? []).map(s => {
         if (s.installed || s.files_on_disk !== undefined) return s;
         const pins = INKLING_DISK_PINS[s.model];
-        const hit = pins?.find(([n, sz]) => hasExactFile(inkDir, n, sz));
+        const hit = pins?.find(([n, sz]) => hasExact(n, sz));
         if (!hit) return s;
-        const remBytes = (hasVision ? 0 : 636551168) + (hasDflash2 ? 0 : 551600700);
-        return { ...s, files_on_disk: true, local_files_path: join(inkDir, hit[0]), remaining_download_gb: Math.round((remBytes / 1e9) * 10) / 10 };
+        return { ...s, files_on_disk: true, local_files_path: join(inkDir, hit[0]), remaining_download_gb: remGb };
       }),
     }),
   };
@@ -111,33 +154,55 @@ export function ownFilesDataFolder(candidate, args) {
   };
   if (!same(candidate, args.gguf_dir) && !inside(candidate, args.gguf_dir)) return candidate;
   const models = dirname(resolve(args.gguf_dir)), top = dirname(models);
-  return basename(models).toLowerCase() === 'models' && /strata/i.test(basename(top)) ? top : undefined;
+  return basename(models).toLowerCase() === 'models' && STRATA_NAME_RE.test(basename(top)) ? top : undefined;
 }
 
 export function repairControlPaths(dir, packaged, control, writeModelConfig) {
-  if (!packaged || !dir || !existsSync(dir)) return;
-  let names = [];
-  try { names = readdirSync(dir).filter(n => /^strata-[a-z0-9_.-]+\.json$/i.test(n)); } catch { return; }
+  if (!packaged || !dir) return;
   const here = control?.control?.dir;
   if (!here) return;
-  const inside = /^(.+?[/\\]control)(?=[/\\]|$)(.*)$/i;
-  const samePath = (a, b) => process.platform === 'win32' ? resolve(a).toLowerCase() === resolve(b).toLowerCase() : resolve(a) === resolve(b);
+  let allNames;
+  try { allNames = readdirSync(dir); } catch { return; }
+  const isWin = process.platform === 'win32';
+  const hereNorm = isWin ? resolve(here).toLowerCase() : resolve(here);
   const fix = value => {
     if (typeof value !== 'string') return value;
-    const m = value.match(inside);
-    if (!m || existsSync(value) || samePath(m[1], here)) return value;
+    const m = value.match(CONTROL_SUBPATH_RE);
+    if (!m) return value;
+    const matchedNorm = isWin ? resolve(m[1]).toLowerCase() : resolve(m[1]);
+    if (matchedNorm === hereNorm || existsSync(value)) return value;
     const candidate = join(here, m[2]);
     return existsSync(candidate) ? candidate : value;
   };
-  for (const name of names) {
+  for (let i = 0; i < allNames.length; i++) {
+    const name = allNames[i];
+    if (!STRATA_CONFIG_FILE_RE.test(name)) continue;
     const path = join(dir, name), config = safeReadJson(path, null);
     if (!config || typeof config !== 'object' || Array.isArray(config)) continue;
-    const next = {
-      ...config,
-      ...(config.cwd !== undefined ? { cwd: fix(config.cwd) } : {}),
-      ...(Array.isArray(config.args) ? { args: config.args.map(fix) } : {}),
-    };
-    if (JSON.stringify(next) !== JSON.stringify(config)) {
+    let changed = false;
+    let nextCwd = config.cwd;
+    if (config.cwd !== undefined) {
+      nextCwd = fix(config.cwd);
+      if (nextCwd !== config.cwd) changed = true;
+    }
+    let nextArgs = config.args;
+    if (Array.isArray(config.args)) {
+      let argsChanged = false;
+      const mapped = new Array(config.args.length);
+      for (let j = 0; j < config.args.length; j++) {
+        const orig = config.args[j];
+        const fixed = fix(orig);
+        mapped[j] = fixed;
+        if (fixed !== orig) argsChanged = true;
+      }
+      if (argsChanged) { nextArgs = mapped; changed = true; }
+    }
+    if (changed) {
+      const next = {
+        ...config,
+        ...(config.cwd !== undefined ? { cwd: nextCwd } : {}),
+        ...(Array.isArray(config.args) ? { args: nextArgs } : {}),
+      };
       try { writeModelConfig(path, next); } catch { /* read-only folder: the load reports it */ }
     }
   }
@@ -156,7 +221,7 @@ export function applyGpuSelection(cfg, args, config, snapshot, nativeEp) {
     if (Object.keys(named).some(k => !known.has(Number(k)))) throw new Error('Choose detected graphics cards.');
     const roles = Object.fromEntries(cards.map(g => [g.index, named[g.index] ?? 'off']));
     const m = mirrorRoles(roles, cards);
-    for (const k of ['gpu', 'gpu_order', 'gpu_none', 'gpu_roles', 'gpu_cards', 'hip_ordinal']) delete cfg[k];
+    for (let i = 0; i < GPU_ROLE_CLEAR_KEYS.length; i++) delete cfg[GPU_ROLE_CLEAR_KEYS[i]];
     Object.assign(cfg, m);
     const count = Array.isArray(m.gpu) ? m.gpu.length : m.gpu_none ? 0 : 1;
     if (nativeEp) {
@@ -171,8 +236,7 @@ export function applyGpuSelection(cfg, args, config, snapshot, nativeEp) {
       throw new Error('Choose distinct detected GPUs. CPU-only text inference is not supported by this native adapter.');
     }
     cfg.gpu = args.gpus.length === 1 ? args.gpus[0] : args.gpus;
-    for (const k of ['gpu_roles', 'gpu_cards', 'gpu_none']) delete cfg[k];
-    delete cfg.hip_ordinal;
+    for (let i = 0; i < GPU_LIST_CLEAR_KEYS.length; i++) delete cfg[GPU_LIST_CLEAR_KEYS[i]];
     if (nativeEp) {
       delete cfg.layer_split;
     } else {
@@ -251,10 +315,13 @@ export function createModelConfigManager({
   const defaultInstall = () => process.env.STRATA_INSTALL_DIR ? resolve(process.env.STRATA_INSTALL_DIR) : join(dirname(componentsDirectory()), 'install');
 
   function installRoot() {
-    const found = [getPreferences().installDir].find(d => d && existsSync(d));
-    if (found) return realpathSync(found);
-    mkdirSync(defaultInstall(), { recursive: true });
-    return realpathSync(defaultInstall());
+    const prefDir = getPreferences().installDir;
+    if (prefDir) {
+      try { return realpathSync(prefDir); } catch {}
+    }
+    const fallbackDir = defaultInstall();
+    mkdirSync(fallbackDir, { recursive: true });
+    return realpathSync(fallbackDir);
   }
 
   function controlSettingsFile() {
@@ -295,9 +362,9 @@ export function createModelConfigManager({
   function python() { return resolvePython({ repo: getPreferences().repo }); }
 
   function configure({ repository }) {
-    if (typeof repository !== 'string' || !repository.trim() || /[\r\n\0]/.test(repository)) throw new Error('Choose a valid Strata folder.');
+    if (typeof repository !== 'string' || !repository.trim() || INVALID_PATH_CHARS_RE.test(repository)) throw new Error('Choose a valid Strata folder.');
     if (packaged) {
-      if (instances.size || [...jobs.values()].some(j => j.state === 'running')) throw new Error('Unload models and finish operations before changing the installation.');
+      if (instances.size || hasRunningJob(jobs)) throw new Error('Unload models and finish operations before changing the installation.');
       const next = realpathSync(repository.trim());
       if (!statSync(next).isDirectory()) throw new Error('Choose the folder that holds your Strata model configurations.');
       const updated = { ...getPreferences(), installDir: next };
@@ -308,7 +375,7 @@ export function createModelConfigManager({
       resetLastRead();
       return refresh(true);
     }
-    if (instances.size || [...jobs.values()].some(j => j.state === 'running')) throw new Error('Unload models and finish operations before changing the installation.');
+    if (instances.size || hasRunningJob(jobs)) throw new Error('Unload models and finish operations before changing the installation.');
     const next = realpathSync(repository.trim());
     const old = getPreferences();
     const updated = { ...old, repo: next };
@@ -321,8 +388,8 @@ export function createModelConfigManager({
   }
 
   function setDownloadDirectory(input, { insideJob = false } = {}) {
-    if (!insideJob && [...jobs.values()].some(j => j.state === 'running')) throw new Error('Finish the current operation before changing the folder.');
-    if (typeof input !== 'string' || !input.trim() || /[\r\n\0]/.test(input)) throw new Error('Choose a model folder.');
+    if (!insideJob && hasRunningJob(jobs)) throw new Error('Finish the current operation before changing the folder.');
+    if (typeof input !== 'string' || !input.trim() || INVALID_PATH_CHARS_RE.test(input)) throw new Error('Choose a model folder.');
     let path;
     try { path = realpathSync(input.trim()); } catch { throw new Error('That folder does not exist. Check the path, or that the drive is connected.'); }
     if (!statSync(path).isDirectory()) throw new Error('Choose a folder, not a file.');
@@ -341,10 +408,11 @@ export function createModelConfigManager({
     if (!safeId(model)) throw new Error('Choose an installed model.');
     const entry = getSnapshot().installed?.models?.find(i => i.model === model);
     if (!entry) throw new Error('This model is not installed. Download and prepare it first.');
-    const rawCfg = entry.configPath ?? (typeof entry.config === 'string' && entry.config ? join(repo(), entry.config) : null);
+    const repoDir = repo();
+    const rawCfg = entry.configPath ?? (typeof entry.config === 'string' && entry.config ? join(repoDir, entry.config) : null);
     if (!rawCfg) throw new Error('The model configuration path is missing.');
     const path = realpathSync(rawCfg);
-    if (dirname(path) !== repo() || !/^strata-[a-z0-9_.-]+\.json$/i.test(basename(path))) {
+    if (dirname(path) !== repoDir || !STRATA_CONFIG_FILE_RE.test(basename(path))) {
       throw new Error('The model configuration is outside the Strata installation.');
     }
     return { entry, path };
@@ -408,15 +476,19 @@ export function createModelConfigManager({
   }
 
   function save(model, { values, mcp, base }) {
-    if ([...jobs.values()].some(j => j.state === 'running')) throw new Error('Finish the current operation before saving native settings.');
+    if (hasRunningJob(jobs)) throw new Error('Finish the current operation before saving native settings.');
     const { path, config } = record(model);
     if (busy(requests().filter(r => instances.get(r.instanceId)?.model === model))) throw new Error('Finish this model’s requests before saving its settings.');
     const patch = validateNativeSettings(values ?? {}), next = { ...config };
     let baseValues = null;
     try { if (base && typeof base === 'object' && !Array.isArray(base)) baseValues = validateNativeSettings(base); } catch { baseValues = null; }
-    const isChanged = key => !baseValues || !(key in baseValues) || JSON.stringify(patch[key]) !== JSON.stringify(baseValues[key]);
+    const isChanged = key => {
+      if (!baseValues || !(key in baseValues)) return true;
+      if (patch[key] === baseValues[key]) return false;
+      return JSON.stringify(patch[key]) !== JSON.stringify(baseValues[key]);
+    };
     for (const field of nativeFields()) {
-      if (field.supported === false && patch[field.id] != null && JSON.stringify(patch[field.id]) !== JSON.stringify(config[field.id])) {
+      if (field.supported === false && patch[field.id] != null && patch[field.id] !== config[field.id] && JSON.stringify(patch[field.id]) !== JSON.stringify(config[field.id])) {
         throw new Error(`${field.label} needs a newer native Strata installation. Update it in Settings → About.`);
       }
     }
@@ -454,8 +526,10 @@ export function createModelConfigManager({
     const snapshot = getSnapshot();
     if (packaged) return !!snapshot.engine?.previous;
     try {
+      const repoDir = repo();
       const data = snapshot.installed?.data_dir ?? snapshot.installed?.data_folder;
-      return [join(repo(), 'engine/.previous'), data && join(data, 'engine/.previous')].filter(Boolean).some(existsSync) && readFileSync(join(repo(), 'setup.py'), 'utf8').includes('--rollback-engine');
+      const hasPrev = existsSync(join(repoDir, 'engine/.previous')) || (!!data && existsSync(join(data, 'engine/.previous')));
+      return hasPrev && readFileSync(join(repoDir, 'setup.py'), 'utf8').includes('--rollback-engine');
     } catch { return false; }
   }
 
@@ -490,8 +564,14 @@ export function createModelConfigManager({
   }
 
   function repairAllControlPaths() {
+    if (!packaged) return;
     try {
+      const seen = new Set();
       for (const dir of [getPreferences().installDir, getPackagedInstall(), installRoot()]) {
+        if (!dir) continue;
+        const norm = process.platform === 'win32' ? resolve(dir).toLowerCase() : resolve(dir);
+        if (seen.has(norm)) continue;
+        seen.add(norm);
         repairControlPaths(dir, packaged, control, writeModelConfig);
       }
     } catch { /* read that follows reports a bad folder */ }
@@ -510,16 +590,24 @@ export function createPicturesManager({
   writeModelConfig, recordFile, checkedSettingsConfig, refresh, emit, append,
   PICTURES_WORDS, PLAIN_PICTURE_CODES,
 }) {
-  const askedPictures = value => ['yes', 'gpu', 'cpu'].includes(value);
+  const plainPictureCodesSet = new Set(PLAIN_PICTURE_CODES);
+  const askedPictures = value => ASKED_PICTURES_SET.has(value);
   const pictureFileGone = config => !config.vision?.mmproj || !existsSync(resolve(repo(), String(config.vision.mmproj)));
 
   function pictureCard(config) {
     const snapshot = getSnapshot();
     const make = snapshot.hardware?.engine_vendor;
     const named = Array.isArray(config.gpu) ? config.gpu : config.gpu === undefined || config.gpu === null ? null : [config.gpu];
-    const cards = (snapshot.hardware?.gpus ?? []).filter(g => g.usable !== false && (!make || !g.vendor || g.vendor === make) && (!named || named.includes(g.index)));
-    const best = [...cards].sort((a, b) => (Number(b.vram_gb) || 0) - (Number(a.vram_gb) || 0))[0];
-    return best ? { vram_gb: Number(best.vram_gb) || 0, make: best.vendor ?? make ?? null, arch: best.arch ?? null } : null;
+    const namedSet = named ? new Set(named) : null;
+    let best = null, bestVram = -Infinity;
+    for (const g of snapshot.hardware?.gpus ?? []) {
+      if (g.usable === false) continue;
+      if (make && g.vendor && g.vendor !== make) continue;
+      if (namedSet && !namedSet.has(g.index)) continue;
+      const vram = Number(g.vram_gb) || 0;
+      if (!best || vram > bestVram) { best = g; bestVram = vram; }
+    }
+    return best ? { vram_gb: bestVram, make: best.vendor ?? make ?? null, arch: best.arch ?? null } : null;
   }
 
   async function ensurePictures(job, args, configFile, config, { strict = false, missing = false } = {}) {
@@ -531,7 +619,7 @@ export function createPicturesManager({
       const rawTotal = Number(event.total), rawDone = Number(event.done);
       const total = Number.isFinite(rawTotal) && rawTotal > 0 ? rawTotal : 0;
       const done = Number.isFinite(rawDone) && rawDone >= 0 ? rawDone : 0;
-      if (/^Checking/i.test(String(event.step))) { job.summary = PICTURES_WORDS.check; }
+      if (CHECKING_STEP_RE.test(String(event.step))) { job.summary = PICTURES_WORDS.check; }
       else {
         job.summary = PICTURES_WORDS.download;
         if (total > 0) job.result = { install: { download: { file: 'picture reader', done_gb: done / 1e9, total_gb: total / 1e9, remaining_gb: Math.max(0, total - done) / 1e9, percent: Math.max(0, Math.min(99, Math.floor(100 * done / total))) } } };
@@ -543,7 +631,7 @@ export function createPicturesManager({
       if (job.state !== 'running') return keep;
       const code = error?.code, details = error?.output?.error?.details;
       append(args.model, `Picture files: ${error?.message ?? error}${details ? ` (${details})` : ''}`);
-      if (strict) throw Object.assign(new Error(PLAIN_PICTURE_CODES.includes(code) ? String(error.message) : 'The picture files could not be downloaded. Try again.'), { details: details ? [details] : undefined });
+      if (strict) throw Object.assign(new Error(plainPictureCodesSet.has(code) ? String(error.message) : 'The picture files could not be downloaded. Try again.'), { details: details ? [details] : undefined });
       job.summary = PICTURES_WORDS.loading; job.details = undefined; emit();
       return { config, args: { ...args, vision: 'no', visionUnavailable: true }, note: code === 'offline' ? PICTURES_WORDS.offline : code === 'disk' ? PICTURES_WORDS.disk : PICTURES_WORDS.failed };
     };
@@ -626,7 +714,7 @@ export function createModelsFolderManager({
   const moveFile = () => join(directory, 'models-move.cancel');
 
   function pickedModelsFolder(input) {
-    if (typeof input !== 'string' || !input.trim() || /[\r\n\0]/.test(input)) throw new Error('Choose a models folder.');
+    if (typeof input !== 'string' || !input.trim() || INVALID_PATH_CHARS_RE.test(input)) throw new Error('Choose a models folder.');
     const picked = resolve(input.trim()), target = dataFolderFromPick(picked);
     return { picked, folder: target.path, wholeDrive: !!target.note, shown: target.note ? join(target.path, 'Models') : target.path };
   }
@@ -636,21 +724,30 @@ export function createModelsFolderManager({
     const now = currentModelsFolder();
     if (!now) throw new Error('Strata is still reading your models folder. Try again in a moment.');
     const pick = pickedModelsFolder(input), plan = await control.planModelsMove(now, pick.folder);
-    return { ...plan, ...pick, current: now, running: instances.size, busy: [...jobs.values()].some(j => j.state === 'running') };
+    return { ...plan, ...pick, current: now, running: instances.size, busy: hasRunningJob(jobs) };
   }
 
   function setAsideConfigs(old) {
     const folder = repo(), kept = join(folder, 'old-models'), aside = [];
     if (typeof old !== 'string' || !old) return aside;
-    const under = value => typeof value === 'string' && ['models', 'packs', 'mtp'].some(item => {
-      const base = join(old, item).toLowerCase(), v = value.toLowerCase();
-      return v === base || v.startsWith(base + sep) || v.startsWith(base + '/');
+    const baseEntries = MODELS_SUBDIRS.map(item => {
+      const base = join(old, item).toLowerCase();
+      return [base, base + sep, base + '/'];
     });
+    const under = value => {
+      if (typeof value !== 'string') return false;
+      const v = value.toLowerCase();
+      for (let i = 0; i < baseEntries.length; i++) {
+        const [base, baseSep, baseSlash] = baseEntries[i];
+        if (v === base || v.startsWith(baseSep) || v.startsWith(baseSlash)) return true;
+      }
+      return false;
+    };
     const scan = value => Array.isArray(value) ? value.some(scan) : value && typeof value === 'object' ? Object.values(value).some(scan) : under(value);
     let names = [];
     try { names = readdirSync(folder); } catch { return aside; }
     for (const name of names) {
-      if (!/^strata-[a-z0-9_.-]+\.json$/i.test(name) || name.endsWith('.shared-settings.json')) continue;
+      if (!STRATA_CONFIG_FILE_RE.test(name) || name.endsWith('.shared-settings.json')) continue;
       if (!scan(safeReadJson(join(folder, name)))) continue;
       mkdirSync(kept, { recursive: true });
       renameSync(join(folder, name), join(kept, name));
@@ -692,8 +789,8 @@ export function createModelsFolderManager({
 
   async function startModelsFolder({ folder: input, choice, stopRunning = false }) {
     if (!packaged) throw new Error('Changing the models folder is part of the Strata app.');
-    if (!['move', 'keep', 'empty'].includes(choice)) throw new Error('Choose what to do with your models.');
-    if ([...jobs.values()].some(j => j.state === 'running')) throw new Error('Finish or stop the download to change the folder.');
+    if (!MODELS_FOLDER_CHOICES.has(choice)) throw new Error('Choose what to do with your models.');
+    if (hasRunningJob(jobs)) throw new Error('Finish or stop the download to change the folder.');
     const plan = await planModelsFolder(input);
     if (plan.issue) throw Object.assign(new Error(plan.issue.message), { details: plan.issue.details, code: plan.issue.code });
     if (!plan?.choices?.[choice]?.possible) throw Object.assign(new Error(plan?.choices?.[choice]?.reason || 'That choice is not possible here.'), { code: 'not_possible' });
@@ -715,14 +812,16 @@ export function createModelsFolderManager({
     if (!packaged) return null;
     const now = currentModelsFolder();
     if (!now) return null;
-    if ([...jobs.values()].some(j => j.kind === 'models-move' && j.state === 'running')) return null;
+    for (const j of jobs.values()) {
+      if (j.kind === 'models-move' && j.state === 'running') return null;
+    }
     try { return await control.interruptedModelsMove(now); } catch { return null; }
   }
 
   async function finishInterruptedMove({ stopRunning = false } = {}) {
     const st = await interruptedMove();
     if (!st) throw new Error('No move was interrupted.');
-    if ([...jobs.values()].some(j => j.state === 'running')) throw new Error('Finish or stop the download to change the folder.');
+    if (hasRunningJob(jobs)) throw new Error('Finish or stop the download to change the folder.');
     if (instances.size) {
       if (!stopRunning) throw Object.assign(new Error('A model is running. Stop it first, then change the folder.'), { code: 'running' });
       for (const id of [...instances.keys()]) await unload(id);
@@ -733,7 +832,7 @@ export function createModelsFolderManager({
   async function leaveInterruptedMove() {
     const st = await interruptedMove();
     if (!st) throw new Error('No move was interrupted.');
-    if ([...jobs.values()].some(j => j.state === 'running')) throw new Error('Finish or stop the download to change the folder.');
+    if (hasRunningJob(jobs)) throw new Error('Finish or stop the download to change the folder.');
     const result = await control.leaveModelsMove(st.from, { installDir: repo() });
     invalidateDiskSpace(); resetLastRead(); await refresh(true);
     return { done: true, folder: st.from, partial: st.to, removed: result.removed ?? 0, restored: result.restored ?? 0 };
@@ -741,7 +840,7 @@ export function createModelsFolderManager({
 
   async function localPreview(path) {
     if (!packaged) throw new Error('Checking local model files is part of the Strata app.');
-    if (typeof path !== 'string' || !path.trim() || [...path].some(c => c.charCodeAt(0) < 32)) throw new Error('Choose a folder.');
+    if (typeof path !== 'string' || !path.trim() || CONTROL_CHAR_RE.test(path)) throw new Error('Choose a folder.');
     return control.importPlan(path.trim());
   }
 
@@ -773,8 +872,8 @@ export function finalizeLaunchConfig({
   const checkedFiles = new Set();
   let root, previous;
   for (const arg of cfg.args ?? []) {
-    const joined = typeof arg === 'string' && arg.startsWith('--') && !/^--[A-Za-z0-9][A-Za-z0-9-]*$/.test(previous)
-      ? /^--[A-Za-z0-9][A-Za-z0-9-]*(?:\s+|=)(\S.*)$/.exec(arg) : null;
+    const joined = typeof arg === 'string' && arg.startsWith('--') && !STANDALONE_FLAG_RE.test(previous)
+      ? JOINED_FLAG_RE.exec(arg) : null;
     const file = joined ? joined[1].trim() : arg;
     previous = file;
     if (typeof file !== 'string' || !(file.endsWith('.gguf') || (nativeEp && file.endsWith('.strata')))) continue;

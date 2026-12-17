@@ -15,13 +15,66 @@ import { withTuneConfig } from './native-autotune.mjs';
 const START_WAIT_CEILING = 600;
 const DISK_SPACE_TTL_MS = 30000;
 const MAX_METRICS_REQUESTS = 200;
+const HOST_CPU_CORES = os.cpus()?.length || 1;
+const RUNTIME_CEILING_REF_RE = /runtime\.MAX_START_WAIT|start_wait_max/;
+const LITERAL_600_RE = /\b600\b/;
+const MAX_START_WAIT_RE = /^MAX_START_WAIT\s*=\s*(\d+)/m;
+const COMPONENT_ISSUE_RE = /^COMPONENT_(MISSING|INVALID)$/;
+const NVIDIA_RE = /nvidia/i;
+const BUSY_REQUEST_STATES = new Set(['queued', 'generating']);
+const TERMINAL_INSTANCE_STATES = new Set(['failed', 'stopped', 'stale']);
+const APP_OWNED_FIELDS_SET = new Set(APP_OWNED_FIELDS);
+const DISK_INVALIDATING_KINDS = new Set([
+  'install', 'remove', 'models-move', 'pictures', 'update-engine',
+  'update-strata', 'rollback', 'install-engine-file',
+]);
+const CANCELLABLE_PROCESS_KINDS = new Set(['tune', 'calibrate', 'autotune', 'recheck']);
 const SUPPORTED_OPERATIONS = new Set([
   'install', 'load', 'pictures', 'benchmark', 'tune', 'autotune', 'recheck',
   'calibrate', 'update-engine', 'update-strata', 'rollback', 'install-engine-file',
   'remove', 'restart-models',
 ]);
 
-export const busy = requests => Array.isArray(requests) && requests.some(r => r && ['queued', 'generating'].includes(r.state));
+function hasRunningJob(jobs) {
+  for (const j of jobs.values()) {
+    if (j.state === 'running') return true;
+  }
+  return false;
+}
+
+function hasReadyInstance(instances) {
+  for (const inst of instances.values()) {
+    if (inst.status === 'ready') return true;
+  }
+  return false;
+}
+
+function sameGpuPlacement(a, b) {
+  if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+function sleepAbortable(ms, signal) {
+  if (!signal) return sleep(ms);
+  if (signal.aborted) return Promise.resolve();
+  return new Promise(resolve => {
+    const onAbort = () => {
+      clearTimeout(t);
+      resolve();
+    };
+    const t = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    t.unref?.();
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+export const busy = requests => Array.isArray(requests) && requests.some(r => r && BUSY_REQUEST_STATES.has(r.state));
 
 /** Node 18-compatible combined timeout + optional parent AbortSignal without timer or listener leaks. */
 function createFetchSignal(timeoutMs, parentSignal = null) {
@@ -67,8 +120,15 @@ export function humanStartError(error) {
 }
 
 export function followsRuntimeCeiling(text, marker) {
-  const line = String(text).split(/\r?\n/).find(l => l.includes(marker)) ?? '';
-  return /runtime\.MAX_START_WAIT|start_wait_max/.test(line) && !/\b600\b/.test(line);
+  const str = String(text);
+  const idx = str.indexOf(marker);
+  if (idx < 0) return false;
+  const lineStart = str.lastIndexOf('\n', idx) + 1;
+  let lineEnd = str.indexOf('\n', idx);
+  if (lineEnd < 0) lineEnd = str.length;
+  if (lineEnd > lineStart && str.charCodeAt(lineEnd - 1) === 13) lineEnd--;
+  const line = str.slice(lineStart, lineEnd);
+  return RUNTIME_CEILING_REF_RE.test(line) && !LITERAL_600_RE.test(line);
 }
 
 export function createStartWaitHelper(control, getSnapshot) {
@@ -85,7 +145,7 @@ export function createStartWaitHelper(control, getSnapshot) {
     try {
       const [management, journal] = files.slice(0, 2).map(f => readFileSync(f, 'utf8'));
       if (followsRuntimeCeiling(management, '"start wait"') && followsRuntimeCeiling(journal, '"wait_s": (')) {
-        const declared = Number(readFileSync(files[2], 'utf8').match(/^MAX_START_WAIT\s*=\s*(\d+)/m)?.[1]);
+        const declared = Number(readFileSync(files[2], 'utf8').match(MAX_START_WAIT_RE)?.[1]);
         if (Number.isFinite(declared) && declared > value) value = declared;
       }
     } catch { value = START_WAIT_CEILING; }
@@ -98,7 +158,16 @@ export function createStartWaitHelper(control, getSnapshot) {
     const ready = Number(config?.engine_ready_s) || 0;
     const known = Number(entry?.diskGb);
     const fromDisk = Number.isFinite(known) && known > 0 ? known : 0;
-    const gb = fromDisk || Number((getSnapshot().catalog?.families ?? []).flatMap(f => f.sizes ?? []).find(s => s.id === model)?.download_gb) || 0;
+    let catalogGb = 0;
+    if (!fromDisk) {
+      for (const fam of getSnapshot().catalog?.families ?? []) {
+        for (const sz of fam?.sizes ?? []) {
+          if (sz?.id === model) { catalogGb = Number(sz.download_gb) || 0; break; }
+        }
+        if (catalogGb) break;
+      }
+    }
+    const gb = fromDisk || catalogGb;
     const sized = gb > 40 ? Math.max(300, 600 + (gb - 40) * 8) : 300;
     return Math.trunc(Math.max(300, Math.min(ceiling, Math.max(ready, sized))));
   }
@@ -138,10 +207,11 @@ export function createDiskSpaceCache(statfsImpl) {
 
 export function createSourceMetaCache(getSourceDir) {
   let cache = { path: '', time: -1, fields: null, responses: false };
+  let fallbackMeta = null;
   function computeFields(source) {
     return NATIVE_FIELDS.map(field => ({
       ...field,
-      supported: APP_OWNED_FIELDS.includes(field.id) || field.id.startsWith('vision_') || field.id.startsWith('mcp_') || field.id === 'vram_reserve_mib' || field.id === 'prompt_cache_spread' || source.includes(field.id),
+      supported: APP_OWNED_FIELDS_SET.has(field.id) || field.id.startsWith('vision_') || field.id.startsWith('mcp_') || field.id === 'vram_reserve_mib' || field.id === 'prompt_cache_spread' || source.includes(field.id),
     }));
   }
   function sourceMeta() {
@@ -153,7 +223,7 @@ export function createSourceMetaCache(getSourceDir) {
       cache = { path, time, fields: computeFields(text), responses: text.includes('/v1/responses') };
       return cache;
     } catch {
-      return { path: '', time: -1, fields: computeFields(''), responses: false };
+      return fallbackMeta ??= { path: '', time: -1, fields: computeFields(''), responses: false };
     }
   }
   function nativeFields() { return sourceMeta().fields.map(f => ({ ...f })); }
@@ -162,31 +232,40 @@ export function createSourceMetaCache(getSourceDir) {
 }
 
 export function restoreSavedJobs(savedJobs, jobs, rootDir, thisAppVersion) {
+  const currentVersion = thisAppVersion();
   const closedForAppUpdate = j => j.state === 'running' || (j.state === 'cancelled' && typeof j.appUpdateFrom === 'string');
+  let maxAppProgramMs = null;
   const appProgramNewerThan = started => {
     try {
       const t = Date.parse(started);
       if (!Number.isFinite(t)) return false;
-      const dir = dirname(rootDir);
-      const exe = join(dir, process.platform === 'win32' ? 'strata-desktop.exe' : 'strata-desktop');
-      const times = [];
-      for (const f of [exe, join(dir, 'uninstall.exe')]) {
-        if (existsSync(f)) { const st = statSync(f); times.push(st.mtimeMs, st.ctimeMs); }
+      if (maxAppProgramMs === null) {
+        let maxMs = -Infinity;
+        const dir = dirname(rootDir);
+        const exe = join(dir, process.platform === 'win32' ? 'strata-desktop.exe' : 'strata-desktop');
+        for (const f of [exe, join(dir, 'uninstall.exe')]) {
+          try {
+            const st = statSync(f);
+            if (st.mtimeMs > maxMs) maxMs = st.mtimeMs;
+            if (st.ctimeMs > maxMs) maxMs = st.ctimeMs;
+          } catch {}
+        }
+        maxAppProgramMs = maxMs;
       }
-      return times.some(x => x > t);
+      return maxAppProgramMs > t;
     } catch { return false; }
   };
   const settledByAppUpdate = j => closedForAppUpdate(j) && j.kind === 'update-strata' && (
-    (typeof j.appUpdateFrom === 'string' && !!thisAppVersion() && thisAppVersion() !== j.appUpdateFrom) ||
+    (typeof j.appUpdateFrom === 'string' && !!currentVersion && currentVersion !== j.appUpdateFrom) ||
     (typeof j.appUpdateFrom !== 'string' && appProgramNewerThan(j.startedAt))
   );
-  const neverFinishedAppUpdate = j => closedForAppUpdate(j) && j.kind === 'update-strata' && typeof j.appUpdateFrom === 'string' && !!thisAppVersion() && thisAppVersion() === j.appUpdateFrom;
+  const neverFinishedAppUpdate = j => closedForAppUpdate(j) && j.kind === 'update-strata' && typeof j.appUpdateFrom === 'string' && !!currentVersion && currentVersion === j.appUpdateFrom;
   for (const j of (Array.isArray(savedJobs) ? savedJobs : []).slice(-12)) {
     if (!j || typeof j !== 'object' || typeof j.id !== 'string' || !j.id) continue;
     jobs.set(j.id, {
       ...j,
       ...(settledByAppUpdate(j)
-        ? { state: 'done', error: null, summary: `Strata is updated to ${thisAppVersion()}.`, finishedAt: new Date().toISOString() }
+        ? { state: 'done', error: null, summary: `Strata is updated to ${currentVersion}.`, finishedAt: new Date().toISOString() }
         : neverFinishedAppUpdate(j)
           ? { state: 'error', error: `The update to ${j.appUpdateTo ?? 'the new version'} did not finish: the app closed for the installer, but the old version ${j.appUpdateFrom} started again. Try Update again, or download the installer from the Strata release page (https://github.com/Niko1221/Strata/releases/latest).`, summary: 'The app update did not finish', finishedAt: new Date().toISOString() }
           : j.state === 'running'
@@ -200,19 +279,33 @@ export function inspectInstalledEntry(entry, cfg, info, instances) {
   entry = entry && typeof entry === 'object' ? entry : {};
   cfg = cfg && typeof cfg === 'object' ? cfg : {};
   info = info && typeof info === 'object' ? info : {};
-  const at = cfg.args?.indexOf('--native') ?? -1;
-  const nativeFile = at >= 0 ? cfg.args[at + 1] : null;
-  const dataFolder = typeof nativeFile === 'string' && basename(dirname(dirname(nativeFile))) === 'models' ? dirname(dirname(dirname(nativeFile))) : info.data_folder;
-  const flagValue = flag => { const i = cfg.args?.indexOf(flag) ?? -1; return i >= 0 && typeof cfg.args[i + 1] === 'string' ? cfg.args[i + 1] : undefined; };
+  let nativeFile = null, packVal, mtpVal, hasResident = false, hasMmap = false;
+  if (Array.isArray(cfg.args)) {
+    const argsList = cfg.args;
+    for (let i = 0; i < argsList.length; i++) {
+      const a = argsList[i];
+      if (a === '--native' && nativeFile === null) nativeFile = argsList[i + 1];
+      else if (a === '--pack' && packVal === undefined && typeof argsList[i + 1] === 'string') packVal = argsList[i + 1];
+      else if (a === '--mtp' && mtpVal === undefined && typeof argsList[i + 1] === 'string') mtpVal = argsList[i + 1];
+      else if (a === '--resident-experts') hasResident = true;
+      else if (a === '--mmap-experts') hasMmap = true;
+    }
+  }
+  const nativeParent = typeof nativeFile === 'string' ? dirname(nativeFile) : null;
+  const nativeGrandParent = nativeParent ? dirname(nativeParent) : null;
+  const isInModelsDir = nativeGrandParent ? basename(nativeGrandParent) === 'models' : false;
+  const dataFolder = isInModelsDir ? dirname(nativeGrandParent) : info.data_folder;
   const holder = (path, childDir, name) => { if (!path || basename(dirname(path)).toLowerCase() !== childDir || (name && basename(path).toLowerCase() !== name)) return undefined; return dirname(dirname(path)); };
-  const runDataFolder = holder(flagValue('--pack'), 'packs') ?? holder(flagValue('--mtp'), 'mtp', 'rt');
-  const ownGgufDir = typeof nativeFile === 'string' && basename(dirname(dirname(nativeFile))) !== 'models' && existsSync(nativeFile) ? dirname(nativeFile) : undefined;
+  const runDataFolder = holder(packVal, 'packs') ?? holder(mtpVal, 'mtp', 'rt');
+  const ownGgufDir = typeof nativeFile === 'string' && !isInModelsDir && existsSync(nativeFile) ? nativeParent : undefined;
   const hy4Vis = !!hy4VisionShard(cfg) || !!inklingVisionShard(cfg);
   const visionReady = (!!cfg.vision || hy4Vis) && entry.picturesMissing !== true;
-  const visionEnabled = cfg.ui_vision_enabled ?? (() => {
-    const running = [...instances.values()].find(i => i.model === entry.model && i.status === 'ready');
-    return running ? !!running.vision : undefined;
-  })();
+  let visionEnabled = cfg.ui_vision_enabled;
+  if (visionEnabled === undefined) {
+    for (const inst of instances.values()) {
+      if (inst.model === entry.model && inst.status === 'ready') { visionEnabled = !!inst.vision; break; }
+    }
+  }
   return {
     ownGgufDir, runDataFolder, dataFolder,
     diskGb: entry.diskGb ?? entry.disk_gb ?? (entry.custom === true && Number.isFinite(entry.custom_bytes) ? entry.custom_bytes / 1024 ** 3 : undefined),
@@ -226,32 +319,41 @@ export function inspectInstalledEntry(entry, cfg, info, instances) {
     visionEnabled,
     visionDevice: cfg.ui_vision_device,
     resourceProfile: cfg.ui_resource_profile,
-    lowRamMode: cfg.args?.includes('--resident-experts') ? 'resident' : cfg.args?.includes('--mmap-experts') ? 'mmap' : 'auto',
+    lowRamMode: hasResident ? 'resident' : hasMmap ? 'mmap' : 'auto',
   };
 }
 
 export function mapPackagedStatusModels(list, installer) {
-  const disk = Object.fromEntries((installer.installed?.models ?? []).map(m => [m.model, {
-    diskGb: m.disk_gb, diskBytes: m.disk_bytes, sharedBytes: m.shared_bytes, removableGb: m.removable_gb,
-    partsMissing: m.parts_missing ?? 0, missingFiles: m.missing_files,
-  }]));
-  const onlyPictures = m => m.component_status === 'missing_or_invalid' && Array.isArray(m.missing) && m.missing.length > 0 && m.missing.every(p => p?.part === 'vision/mmproj') && Array.isArray(m.issue_codes) && m.issue_codes.length === m.missing.length && m.issue_codes.every(c => /^COMPONENT_(MISSING|INVALID)$/.test(c));
-  return (list.models ?? [])
-    .filter(m => m.component_status !== 'invalid' && m.source_config)
-    .map(m => ({
-      ...(disk[m.id] ?? {}),
+  const disk = new Map();
+  for (const m of installer.installed?.models ?? []) {
+    disk.set(m.model, {
+      diskGb: m.disk_gb, diskBytes: m.disk_bytes, sharedBytes: m.shared_bytes, removableGb: m.removable_gb,
+      partsMissing: m.parts_missing ?? 0, missingFiles: m.missing_files,
+    });
+  }
+  const onlyPictures = m => m.component_status === 'missing_or_invalid' && Array.isArray(m.missing) && m.missing.length > 0 && m.missing.every(p => p?.part === 'vision/mmproj') && Array.isArray(m.issue_codes) && m.issue_codes.length === m.missing.length && m.issue_codes.every(c => COMPONENT_ISSUE_RE.test(c));
+  const out = [];
+  for (const m of list.models ?? []) {
+    if (m.component_status === 'invalid' || !m.source_config) continue;
+    const diskEntry = disk.get(m.id);
+    const isPresent = m.component_status === 'present';
+    const picOnly = !isPresent && onlyPictures(m);
+    out.push({
+      ...(diskEntry ?? {}),
       model: m.id, config: basename(m.source_config), configPath: m.source_config, model_name: m.name,
       context: m.context_tokens ?? 0, backend: m.backend,
-      ready: (m.component_status === 'present' || onlyPictures(m)) && !(disk[m.id]?.partsMissing),
-      picturesMissing: m.component_status !== 'present' && onlyPictures(m),
-      missing: missingNames(m.missing, disk[m.id]?.missingFiles),
+      ready: (isPresent || picOnly) && !diskEntry?.partsMissing,
+      picturesMissing: picOnly,
+      missing: missingNames(m.missing, diskEntry?.missingFiles),
       images: 'off', port: undefined, last_used: null,
       ...(m.component_status === 'retired' ? { retired: { line: m.retired_line, refusal: m.refusal } } : {}),
-    }));
+    });
+  }
+  return out;
 }
 
 export function buildHardwareSummary(installer) {
-  const cores = os.cpus()?.length || 1;
+  const cores = HOST_CPU_CORES;
   return installer?.hardware
     ? { ...installer.hardware, cpu: { ...(installer.hardware.cpu ?? {}), cores: installer.hardware.cpu?.cores ?? cores }, gpus: installer.hardware.gpus ?? [] }
     : { cpu: { cores }, ram_gb: Number.isFinite(os.totalmem()) ? Math.round(os.totalmem() / 1024 ** 3) : 0, gpus: [] };
@@ -282,7 +384,7 @@ export function formatNativeState({
       updates: !!snapshot.available,
       rollback: previousEngine(),
       componentUpdates: packaged && typeof control.update === 'function',
-      calibration: packaged ? false : snapshot.hardware?.gpus?.some(g => /nvidia/i.test(g.name ?? '')) ?? false,
+      calibration: packaged ? false : snapshot.hardware?.gpus?.some(g => NVIDIA_RE.test(g.name ?? '')) ?? false,
       ...dflash2Capabilities,
     },
   };
@@ -291,7 +393,8 @@ export function formatNativeState({
 export function validateOperation(kind, args, { packaged, snapshot, componentKinds, engineRefusal }) {
   if (!SUPPORTED_OPERATIONS.has(kind)) throw new Error('Choose a supported native operation.');
   if (kind === 'restart-models' && !packaged) throw new Error('Choose a supported native operation.');
-  if (!snapshot.available && !(packaged && (componentKinds.includes(kind) || kind === 'restart-models'))) {
+  const isComponentKind = componentKinds instanceof Set ? componentKinds.has(kind) : componentKinds.includes(kind);
+  if (!snapshot.available && !(packaged && (isComponentKind || kind === 'restart-models'))) {
     throw new Error(snapshot.error ?? 'Connect the native Strata installation first.');
   }
   if (kind === 'install' || kind === 'load') {
@@ -309,24 +412,26 @@ export async function waitForHealthReady({ fetcher, control, instance, key, job,
     if (adopted && instance.profile && Date.now() - lastAsked > 10000) {
       lastAsked = Date.now();
       const st = await control.status(instance.profile).catch(() => null);
-      if (st && ['failed', 'stopped', 'stale'].includes(st.state)) {
+      if (st && TERMINAL_INSTANCE_STATES.has(st.state)) {
         instance.status = 'error';
         instance.error = humanStartError({ message: st.error || 'server_exited', output: st });
         emit();
         throw new Error(instance.error);
       }
     }
-    const req = createFetchSignal(2000, job.engineAbort?.signal ?? job.abort?.signal ?? null);
+    const parentSignal = job.engineAbort?.signal ?? job.abort?.signal ?? null;
+    const req = createFetchSignal(2000, parentSignal);
     try {
       const response = await fetcher(`http://127.0.0.1:${instance.port}/health`, {
         headers: { authorization: `Bearer ${key}` },
         signal: req.signal,
       });
-      if (job.state !== 'running') return 'cancelled';
-      if (response.ok) return 'ready';
+      if (job.state !== 'running') { response.body?.cancel?.().catch(() => {}); return 'cancelled'; }
+      if (response.ok) { response.body?.cancel?.().catch(() => {}); return 'ready'; }
+      response.body?.cancel?.().catch(() => {});
     } catch {}
     finally { req.cleanup(); }
-    await sleep(1200);
+    await sleepAbortable(1200, parentSignal);
   }
   return job.state !== 'running' ? 'cancelled' : 'timeout';
 }
@@ -337,7 +442,7 @@ export function createJobLifecycle({
   setClosing, stopPoll, clearMcpIdle, jobStore,
 }) {
   function begin(kind, run, metadata = {}) {
-    if ([...jobs.values()].some(j => j.state === 'running')) throw new Error('Finish or cancel the current engine operation first.');
+    if (hasRunningJob(jobs)) throw new Error('Finish or cancel the current engine operation first.');
     const job = { id: randomUUID(), kind, state: 'running', startedAt: new Date().toISOString(), summary: 'Starting…', result: null, error: null, ...metadata };
     for (const [id, old] of jobs) if (jobs.size >= 12 && old.state !== 'running') jobs.delete(id);
     jobs.set(job.id, job); emit();
@@ -347,7 +452,7 @@ export function createJobLifecycle({
       const msg = error?.message ?? String(error);
       if (job.state === 'running') Object.assign(job, { state: 'error', error: msg, summary: msg, ...(error?.details ? { details: error.details } : {}), finishedAt: new Date().toISOString() });
     }).finally(() => {
-      if (['install', 'remove', 'models-move', 'pictures', 'update-engine', 'update-strata', 'rollback', 'install-engine-file'].includes(job.kind)) invalidateDiskSpace();
+      if (DISK_INVALIDATING_KINDS.has(job.kind)) invalidateDiskSpace();
       if (job.kind.startsWith('update') || job.kind === 'rollback') disconnect();
       resetLastRead(); emit(); void refresh(true).catch(() => {});
     });
@@ -380,7 +485,7 @@ export function createJobLifecycle({
       return getState();
     } else if (job.abort) job.abort.abort();
     else if (job.process) {
-      if (!['tune', 'calibrate', 'autotune', 'recheck'].includes(job.kind)) throw new Error('File updates cannot be cancelled safely while files are being replaced.');
+      if (!CANCELLABLE_PROCESS_KINDS.has(job.kind)) throw new Error('File updates cannot be cancelled safely while files are being replaced.');
       job.state = 'cancelled';
       await stopProcessGracefully(job.process);
     }
@@ -393,7 +498,15 @@ export function createJobLifecycle({
   async function close() {
     setClosing(true); stopPoll(); clearMcpIdle();
     for (const job of jobs.values()) { job.abort?.abort(); job.engineAbort?.abort(); }
-    const installing = packaged && (mcp.getInstallStart() || [...jobs.values()].some(j => j.kind === 'install' && j.state === 'running'));
+    let installing = false;
+    if (packaged) {
+      if (mcp.getInstallStart()) installing = true;
+      else {
+        for (const j of jobs.values()) {
+          if (j.kind === 'install' && j.state === 'running') { installing = true; break; }
+        }
+      }
+    }
     if (installing) await mcp.stopInstallForQuit();
     const operations = [];
     for (const job of jobs.values()) {
@@ -431,7 +544,7 @@ export function createHealthController({
     if (instance.misses < 3 || instance.status !== 'ready' || !instance.profile || typeof control?.status !== 'function') return;
     let st = null;
     try { st = await control.status(instance.profile); } catch { return; }
-    if (instance.status === 'ready' && ['stopped', 'failed', 'stale'].includes(st?.state)) {
+    if (instance.status === 'ready' && TERMINAL_INSTANCE_STATES.has(st?.state)) {
       instance.status = 'error';
       instance.error = 'Engine stopped. Open diagnostics or reload.';
     }
@@ -468,12 +581,21 @@ export function createHealthController({
           if (full || !Array.isArray(older) || !Array.isArray(recent) || !recent.length) {
             merged = recent;
           } else {
-            const times = recent.map(x => Number(x?.time)).filter(Number.isFinite);
-            const cutoff = times.reduce((min, t) => (t < min ? t : min), Infinity);
-            merged = [...recent, ...older.filter(r => { const t = Number(r?.time); return Number.isFinite(t) && t < cutoff; })];
+            let cutoff = Infinity;
+            for (let i = 0; i < recent.length; i++) {
+              const t = Number(recent[i]?.time);
+              if (Number.isFinite(t) && t < cutoff) cutoff = t;
+            }
+            merged = recent.slice();
+            for (let i = 0; i < older.length; i++) {
+              const r = older[i];
+              const t = Number(r?.time);
+              if (Number.isFinite(t) && t < cutoff) merged.push(r);
+            }
           }
           if (Array.isArray(merged) && merged.length > MAX_METRICS_REQUESTS) {
-            merged = [...merged].sort((a, b) => (Number(b?.time) || 0) - (Number(a?.time) || 0)).slice(0, MAX_METRICS_REQUESTS);
+            const toSort = merged === recent ? merged.slice() : merged;
+            merged = toSort.sort((a, b) => (Number(b?.time) || 0) - (Number(a?.time) || 0)).slice(0, MAX_METRICS_REQUESTS);
           }
           instance.metrics = Array.isArray(merged) ? { ...fresh, requests: merged } : fresh;
           const ticks = instance.pollTicks ?? 0;
@@ -486,7 +608,12 @@ export function createHealthController({
                 headers: { authorization: `Bearer ${instance.key}` },
                 signal: mcpSig.signal,
               });
-              instance.lastMcp = tools.ok ? await safeJsonResponse(tools) : null;
+              if (tools.ok) {
+                instance.lastMcp = await safeJsonResponse(tools);
+              } else {
+                tools.body?.cancel?.().catch(() => {});
+                instance.lastMcp = null;
+              }
             } catch {
               instance.lastMcp = null;
             } finally { mcpSig.cleanup(); }
@@ -504,7 +631,7 @@ export function createHealthController({
           await reconcileLost(instance);
         }
       }));
-      if (![...instances.values()].some(i => i.status === 'ready') && timer) {
+      if (!hasReadyInstance(instances) && timer) {
         clearInterval(timer);
         timer = null;
       }
@@ -529,11 +656,22 @@ export function createHealthController({
   }
 
   function resolveInstance(id) {
-    const aliases = [...instances.values()].filter(i => i.aliases?.includes(id));
-    if (aliases.length > 1 && !instances.has(id) && ![...instances.values()].some(i => i.apiModelId === id)) {
-      throw new Error('This alias matches more than one instance. Choose its exact model ID.');
+    let i = instances.get(id);
+    if (!i) {
+      let byApiModelId, firstAlias, aliasCount = 0, singleInst;
+      for (const inst of instances.values()) {
+        if (singleInst === undefined) singleInst = inst;
+        if (byApiModelId === undefined && inst.apiModelId === id) byApiModelId = inst;
+        if (inst.aliases?.includes(id)) {
+          if (aliasCount === 0) firstAlias = inst;
+          aliasCount++;
+        }
+      }
+      if (aliasCount > 1 && !byApiModelId) {
+        throw new Error('This alias matches more than one instance. Choose its exact model ID.');
+      }
+      i = byApiModelId ?? firstAlias ?? (!id && instances.size === 1 ? singleInst : undefined);
     }
-    const i = instances.get(id) ?? [...instances.values()].find(x => x.apiModelId === id) ?? aliases[0] ?? (!id && instances.size === 1 ? [...instances.values()][0] : undefined);
     if (!i) throw new Error('Choose a loaded model ID.');
     if (i.status !== 'ready') throw new Error('This model is not ready.');
     return i;
@@ -592,9 +730,14 @@ export function createHealthController({
   async function unload(id, force = false) {
     const instance = instances.get(id);
     if (!instance) throw new Error('This model is no longer loaded.');
-    if (!force && [...jobs.values()].some(j => j.kind === 'benchmark' && j.state === 'running' && j.instanceId === id)) {
-      throw new Error('Stop the benchmark before unloading this model.');
+    if (!force) {
+      for (const j of jobs.values()) {
+        if (j.kind === 'benchmark' && j.state === 'running' && j.instanceId === id) {
+          throw new Error('Stop the benchmark before unloading this model.');
+        }
+      }
     }
+
     if (!force && busy(requests().filter(r => r.instanceId === id))) {
       throw new Error('Finish or cancel this model’s requests first.');
     }
@@ -610,7 +753,7 @@ export function createHealthController({
     onPower(instance, false);
     processes.delete(id);
     instances.delete(id);
-    if (![...instances.values()].some(i => i.status === 'ready') && timer) {
+    if (!hasReadyInstance(instances) && timer) {
       clearInterval(timer);
       timer = null;
     }
@@ -631,9 +774,18 @@ export function createHealthController({
   return {
     poll, ensurePoll, stopPoll, resolveInstance, benchmark, unload, dropFailedInstances,
     hasPollTimer: () => timer !== null,
-    hasLive: () => [...instances.values()].some(i => i.status === 'ready'),
-    hasActiveWork: () => [...instances.values()].some(i => i.status === 'loading' || (i.status === 'ready' && i.phase && i.phase !== 'idle' && i.phase !== 'unavailable')) || busy(requests().filter(r => instances.has(r.instanceId))),
-    readyInstances: () => [...instances.values()].filter(i => i.status === 'ready'),
+    hasLive: () => hasReadyInstance(instances),
+    hasActiveWork: () => {
+      for (const i of instances.values()) {
+        if (i.status === 'loading' || (i.status === 'ready' && i.phase && i.phase !== 'idle' && i.phase !== 'unavailable')) return true;
+      }
+      return busy(requests().filter(r => instances.has(r.instanceId)));
+    },
+    readyInstances: () => {
+      const ready = [];
+      for (const i of instances.values()) if (i.status === 'ready') ready.push(i);
+      return ready;
+    },
   };
 }
 
@@ -657,6 +809,8 @@ export async function readDraftingNote(fetcher, job, instance, key, splitFellBac
       const engine = (await safeJsonResponse(r))?.engine;
       note = String(engine?.drafting_note ?? '');
       fellBack = engine?.split_fallback === true;
+    } else {
+      r.body?.cancel?.().catch(() => {});
     }
   } catch {}
   finally { dSig.cleanup(); }
@@ -670,14 +824,21 @@ export async function prepareLoadSlot({
 }) {
   const fingerprint = createHash('sha256').update(JSON.stringify({ ...cfg, api_key: undefined, port: undefined })).digest('hex');
   const placement = Array.isArray(cfg.gpu) ? cfg.gpu : cfg.gpu === undefined ? [] : [cfg.gpu];
-  const matching = [...instances.values()].find(i => i.model === args.model && JSON.stringify(i.gpus) === JSON.stringify(placement));
+  let matching;
+  for (const inst of instances.values()) {
+    if (inst.model === args.model && sameGpuPlacement(inst.gpus, placement)) { matching = inst; break; }
+  }
   if (matching?.status === 'ready' && matching.fingerprint === fingerprint && (args.multiple || instances.size === 1)) {
     return { alreadyReady: { summary: `${matching.label} is already ready.`, instanceId: matching.id } };
   }
   const wasDefault = matching?.id === defaultId;
   const id = matching?.id ?? randomUUID();
   let apiModelId = matching?.apiModelId ?? args.model, suffix = 1;
-  while (!matching && [...instances.values()].some(i => i.apiModelId === apiModelId)) apiModelId = `${args.model}--${++suffix}`;
+  if (!matching) {
+    const usedApiIds = new Set();
+    for (const inst of instances.values()) usedApiIds.add(inst.apiModelId);
+    while (usedApiIds.has(apiModelId)) apiModelId = `${args.model}--${++suffix}`;
+  }
   cfg.aliases = [...new Set([...(Array.isArray(cfg.aliases) ? cfg.aliases : typeof cfg.aliases === 'string' ? cfg.aliases.split(',').map(s => s.trim()).filter(Boolean) : []), apiModelId])];
   const key = randomBytes(32).toString('hex');
   cfg.api_key = key;

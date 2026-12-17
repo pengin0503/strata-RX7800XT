@@ -3,9 +3,11 @@ so every caller and test still reaches them as `serve.server.<name>`."""
 from __future__ import annotations
 
 import collections
+import errno
 import math
 import os
 import re
+import shutil
 import sys
 from pathlib import Path
 
@@ -40,23 +42,29 @@ def rttime_limit_note() -> str:
 LEFTOVER_SETTLE_S = 120.0       # #4051: how long an engine ended at a start is waited for to give its memory back
 
 
+_ADDR_IN_USE_CODES = frozenset((errno.EADDRINUSE, 10048))
+_ADDR_ACCES_CODES = frozenset((10013, errno.EACCES))
+_ADDR_NOTAVAIL_CODES = frozenset((10049, errno.EADDRNOTAVAIL))
+_TEMP_OPEN_FLAGS = (os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+                    | getattr(os, "O_BINARY", 0) | getattr(os, "O_SHORT_LIVED", 0))
+
+
 def listen_problem(host: str, port: int, e: OSError) -> str:
     """#769: why the server cannot listen.  Only an address that is taken says "already in use"; anything else (a port
     Windows keeps reserved, an address this PC does not have, no permission) says what the OS said."""
-    import errno
     code = getattr(e, "winerror", None) or e.errno
-    if code in (errno.EADDRINUSE, 10048):
+    if code in _ADDR_IN_USE_CODES:
         return (f"port {port} is already in use - is Strata (or another server) already running? "
                 f"Close it, or start this one with a different --port")
     what = e.strerror or str(e)
-    if code in (10013, errno.EACCES):
+    if code in _ADDR_ACCES_CODES:
         if sys.platform == "win32":
             hint = ("Windows may keep this port for itself (see `netsh int ipv4 show excludedportrange protocol=tcp`) "
                     "or a firewall rule forbids it: start this one with a different --port")
         else:
             hint = ("This system does not allow it (on Linux and macOS, ports below 1024 need administrator rights): "
                     "start this one with a different --port")
-    elif code in (10049, errno.EADDRNOTAVAIL):
+    elif code in _ADDR_NOTAVAIL_CODES:
         hint = f"{host} is not an address of this PC: check \"host\" in the model's strata-<model>.json or --host"
     else:
         hint = "check --host and --port"
@@ -66,14 +74,14 @@ def listen_problem(host: str, port: int, e: OSError) -> str:
 def write_temporary(path: Path, parts: list) -> None:
     """#874: write `parts` (files) one after the other into `path`; on Windows with FILE_ATTRIBUTE_TEMPORARY
     (os.O_SHORT_LIVED), so the file normally never reaches the drive before it is deleted."""
-    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_BINARY", 0) | getattr(os, "O_SHORT_LIVED", 0)
-    fd = os.open(path, flags, 0o600)
+    fd = os.open(path, _TEMP_OPEN_FLAGS, 0o600)
     fd_owned = True
     try:
         with os.fdopen(fd, "wb") as f:
             fd_owned = False
             for part in parts:
-                f.write(Path(part).read_bytes())
+                with open(part, "rb") as src:
+                    shutil.copyfileobj(src, f)
     finally:
         if fd_owned:
             os.close(fd)
@@ -181,9 +189,18 @@ def reasoning_repeat_coverage(text):
     count the last LOOP_TAIL_CHARS chars are checked for a period of at most LOOP_TAIL_PERIOD, and a periodic tail
     reads as full coverage: it is all of the recent output, repeated.
     """
-    tail = text[-LOOP_TAIL_CHARS:].lower()
-    if len(tail) == LOOP_TAIL_CHARS and any(tail[p:] == tail[:-p] for p in range(1, LOOP_TAIL_PERIOD + 1)):
-        return 1.0
+    if len(text) >= LOOP_TAIL_CHARS:
+        tail = text[-LOOP_TAIL_CHARS:].lower()
+        if LOOP_TAIL_CHARS >= 2 * LOOP_TAIL_PERIOD:
+            head = tail[:LOOP_TAIL_PERIOD]
+            head_end = LOOP_TAIL_PERIOD + LOOP_TAIL_PERIOD
+            p = tail.find(head, 1, head_end)
+            while 1 <= p <= LOOP_TAIL_PERIOD:
+                if tail[p:] == tail[:-p]:
+                    return 1.0
+                p = tail.find(head, p + 1, head_end)
+        elif any(tail[p:] == tail[:-p] for p in range(1, LOOP_TAIL_PERIOD + 1)):
+            return 1.0
     # Don't lowercase and split a million-token history every 512 tokens.
     # A space or newline is both a word boundary and a context break for
     # Unicode lowercasing (e.g. final sigma). Read older disjoint blocks
@@ -212,17 +229,23 @@ def reasoning_repeat_coverage(text):
     start = len(words) - window
     recent = [tuple(words[i:i + width]) for i in range(start, len(words) - width + 1)]
     counts = collections.Counter(recent)
-    if start and any(n < 3 for n in counts.values()):
+    if start:
         # A novel first word cannot start a recent gram. Avoid its
         # twelve-word slice, tuple and hash in long diverse histories.
-        first = {g[0] for g, n in counts.items() if n < 3} if start >= window else None
-        for i in range(start):
-            if first is not None and words[i] not in first:
-                continue
-            gram = tuple(words[i:i + width])
-            n = counts.get(gram)
-            if n is not None and n < 3:
-                counts[gram] = n + 1
+        if start >= window:
+            first = {g[0] for g, n in counts.items() if n < 3}
+            need_scan = bool(first)
+        else:
+            first = None
+            need_scan = any(n < 3 for n in counts.values())
+        if need_scan:
+            for i in range(start):
+                if first is not None and words[i] not in first:
+                    continue
+                gram = tuple(words[i:i + width])
+                n = counts.get(gram)
+                if n is not None and n < 3:
+                    counts[gram] = n + 1
     covered = end = 0
     for i, gram in enumerate(recent):
         if counts[gram] >= 3:

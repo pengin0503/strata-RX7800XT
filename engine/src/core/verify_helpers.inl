@@ -5,13 +5,40 @@ constexpr float EPS = 1e-6f;
 using Clock = std::chrono::steady_clock;
 double ms_since(Clock::time_point t) { return std::chrono::duration<double, std::milli>(Clock::now() - t).count(); }
 const bool g_dbg = std::getenv("STRATA_VERIFY_DEBUG") != nullptr;
+inline int verify_helper_parse_int(const char* raw, int default_val) noexcept {
+    if (raw == nullptr || raw[0] == '\0') return default_val;
+    char* end = nullptr;
+    const long v = std::strtol(raw, &end, 10);
+    if (end == raw) return default_val;
+    if (v < -2147483647L - 1L) return -2147483647 - 1;
+    if (v > 2147483647L) return 2147483647;
+    return static_cast<int>(v);
+}
+inline int64_t verify_helper_parse_i64(const char* raw, int64_t default_val) noexcept {
+    if (raw == nullptr || raw[0] == '\0') return default_val;
+    char* end = nullptr;
+    const long long v = std::strtoll(raw, &end, 10);
+    return (end != raw) ? static_cast<int64_t>(v) : default_val;
+}
+inline float verify_helper_parse_float(const char* raw, float default_val) noexcept {
+    if (raw == nullptr || raw[0] == '\0') return default_val;
+    char* end = nullptr;
+    const float v = std::strtof(raw, &end);
+    return (end != raw) ? v : default_val;
+}
+inline cudaError_t verify_helper_sync_stream(cudaStream_t cs) noexcept {
+    const cudaError_t q = cudaStreamQuery(cs);
+    return (q == cudaErrorNotReady) ? cudaStreamSynchronize(cs) : q;
+}
 inline bool env_is_one(const char* name) { const char* v = std::getenv(name); return v != nullptr && v[0] == '1'; }
 inline bool env_default_on(const char* name) { const char* v = std::getenv(name); return v == nullptr || v[0] != '0'; }
-inline int env_opt_bool(const char* name) { const char* v = std::getenv(name); return v != nullptr ? (std::atoi(v) != 0 ? 1 : 0) : -1; }
+inline int env_opt_bool(const char* name) {
+    const char* v = std::getenv(name);
+    return v != nullptr ? (verify_helper_parse_int(v, 0) != 0 ? 1 : 0) : -1;
+}
 inline std::chrono::seconds verify_timeout_s() {
     constexpr int kDefSec = 30;   // #5718: ROCm/Linux memory-pressure reclaim can delay a layer past 20 s
-    const char* e = std::getenv("STRATA_VERIFY_TIMEOUT_S");
-    const int s = (e != nullptr && e[0] != '\0') ? std::atoi(e) : kDefSec;
+    const int s = verify_helper_parse_int(std::getenv("STRATA_VERIFY_TIMEOUT_S"), kDefSec);
     return std::chrono::seconds(s > 0 ? s : kDefSec);
 }
 inline bool verify_strict_fence() {
@@ -54,7 +81,7 @@ struct RouteResidentCfg {
     float margin = 0.0f;
     int lo = 6, hi = 9;
     RouteResidentCfg() {
-        if (const char* v = std::getenv("STRATA_ROUTE_RESIDENT")) margin = (float) std::atof(v);
+        if (const char* v = std::getenv("STRATA_ROUTE_RESIDENT")) margin = verify_helper_parse_float(v, 0.0f);
         if (const char* v = std::getenv("STRATA_ROUTE_RESIDENT_RANKS")) std::sscanf(v, "%d-%d", &lo, &hi);
 #if defined(STRATA_USE_HIP)
         // Share the existing per-device telemetry storage only, not the
@@ -155,13 +182,10 @@ inline bool select_long_on() {
 #if defined(STRATA_USE_HIP) && defined(__linux__) && !defined(STRATA_HIP_GFX906)
     // Reuse the length-keyed graph slot for the exact gfx1101 wide emit.
     // No change to scores or allocation of CUDA's multi-CTA scratch.
-    static const bool on = [] {
-        const int mode = strata::kernels::qsa_verify_masks_mode(std::getenv("STRATA_VERIFY_QSA_WIDE_MASKS"));
-        if (mode >= 0) return mode == 1 || env_opt_bool("STRATA_AB_DECODE_PROBE") == 1;
-        const char* v = std::getenv("STRATA_QSA_WIDE_MASKS");
-        return v && std::strcmp(v, "1") == 0;
-    }();
-    return on;
+    const int mode = strata::kernels::qsa_verify_masks_mode(std::getenv("STRATA_VERIFY_QSA_WIDE_MASKS"));
+    if (mode >= 0) return mode == 1 || env_opt_bool("STRATA_AB_DECODE_PROBE") == 1;
+    const char* v = std::getenv("STRATA_QSA_WIDE_MASKS");
+    return v != nullptr && std::strcmp(v, "1") == 0;
 #elif defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906) || defined(STRATA_GPU_METAL)
     return false;
 #else
@@ -185,11 +209,7 @@ inline int64_t select_long_at() {
 #elif defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906) || defined(STRATA_GPU_METAL)
     return (int64_t) 65536;
 #else
-    const int64_t at = [] {
-        const char* v = std::getenv("STRATA_SELECT_LONG_AT");
-        return v != nullptr && v[0] != 0 ? (int64_t) std::atoll(v) : (int64_t) 65536;
-    }();
-    return at;
+    return verify_helper_parse_i64(std::getenv("STRATA_SELECT_LONG_AT"), (int64_t) 65536);
 #endif
 }
 // QSA select variant for a single-slot window with contiguous positions: 2 when every visible cell is below the
@@ -197,7 +217,7 @@ inline int64_t select_long_at() {
 // else 0. `cap` is qsa_selection_width(kTopkMaxCells, shapes).
 inline bool verify_dense_qsa_candidate() {
 #if defined(STRATA_USE_HIP) && defined(__linux__) && !defined(STRATA_HIP_GFX906)
-    static const bool enabled = env_opt_bool("STRATA_VERIFY_QSA_DENSE") == 1;
+    const bool enabled = env_opt_bool("STRATA_VERIFY_QSA_DENSE") == 1;
     if (!enabled) return false;
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess) { (void) cudaGetLastError(); return false; }
@@ -212,7 +232,8 @@ inline bool verify_dense_qsa_candidate() {
 }
 inline int verify_select_variant(int64_t pos0, int T, int64_t cap, bool dense_on) {
     if (dense_on && strata::kernels::qsa_dense_contiguous_window(pos0, T, cap)) return 2;
-    return (select_long_on() && pos0 + T >= select_long_at()) ? 1 : 0;
+    // Short-circuit on position threshold first so short/medium contexts skip select_long_on() env lookups.
+    return (pos0 + T >= select_long_at() && select_long_on()) ? 1 : 0;
 }
 // STRATA_QFUSE_HC: hyper-connection read writes consumer q8_1 image (opt-in or via STRATA_DECODE_MEGA_FUSE on gfx1101; gfx12 default).
 inline bool g_qfuse_hc() {
@@ -229,8 +250,7 @@ inline bool g_qfuse_hc() {
 #if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906) || defined(STRATA_GPU_METAL)
     return false;
 #else
-    const bool on = [] { const char* v = std::getenv("STRATA_GRAPH_PRIO"); return v != nullptr && std::atoi(v) != 0; }();
-    return on;
+    return verify_helper_parse_int(std::getenv("STRATA_GRAPH_PRIO"), 0) != 0;
 #endif
 }
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
@@ -255,7 +275,8 @@ inline cudaError_t prio_node_deps(cudaGraphNode_t node, cudaGraphNode_t* deps, s
 #endif
 // STRATA_SIDE_MIXER=1 / =2: mixer branch streams (default 0 on HIP/Metal; 2 on CUDA sm_120 unless STRATA_SM120_PERF=0).
 inline int g_side_mixer() {
-    const int env = [] { const char* v = std::getenv("STRATA_SIDE_MIXER"); return v ? std::max(0, std::min(2, std::atoi(v))) : -1; }();
+    const char* v_sm = std::getenv("STRATA_SIDE_MIXER");
+    const int env = v_sm != nullptr ? std::max(0, std::min(2, verify_helper_parse_int(v_sm, 0))) : -1;
     if (env >= 0) return env;
 #if defined(STRATA_USE_HIP) || defined(STRATA_GPU_METAL)
     return 0;
@@ -398,7 +419,7 @@ inline bool lm_head_lora_apply_device(LmHeadLoraRuntime& rt, const float* d_mixe
         std::lock_guard<std::mutex> lk(rt.d_z_mu);
         if (T > rt.d_z_cap_t) {
             if (rt.d_z) {
-                (void) cudaStreamSynchronize(cs);
+                (void) verify_helper_sync_stream(cs);
                 (void) cudaFree(rt.d_z);
                 rt.d_z = nullptr;
                 rt.d_z_cap_t = 0;
@@ -418,20 +439,23 @@ inline bool lm_head_lora_apply_device(LmHeadLoraRuntime& rt, const float* d_mixe
         applied = true;
         return true;
     }
+    const size_t mixed_elems = (size_t) T * (size_t) n_embd;
+    const size_t logits_elems = (size_t) T * (size_t) n_vocab;
+    if (mixed_elems == 0 || logits_elems == 0) return true;
     thread_local std::vector<float> h_mixed;
     thread_local std::vector<float> h_logits;
-    h_mixed.resize((size_t) T * (size_t) n_embd);
-    h_logits.resize((size_t) T * (size_t) n_vocab);
-    if (cudaMemcpyAsync(h_mixed.data(), d_mixed, h_mixed.size() * sizeof(float), cudaMemcpyDeviceToHost, cs) != cudaSuccess ||
-        cudaMemcpyAsync(h_logits.data(), d_logits, h_logits.size() * sizeof(float), cudaMemcpyDeviceToHost, cs) != cudaSuccess ||
-        cudaStreamSynchronize(cs) != cudaSuccess) {
+    if (h_mixed.size() < mixed_elems) h_mixed.resize(mixed_elems);
+    if (h_logits.size() < logits_elems) h_logits.resize(logits_elems);
+    if (cudaMemcpyAsync(h_mixed.data(), d_mixed, mixed_elems * sizeof(float), cudaMemcpyDeviceToHost, cs) != cudaSuccess ||
+        cudaMemcpyAsync(h_logits.data(), d_logits, logits_elems * sizeof(float), cudaMemcpyDeviceToHost, cs) != cudaSuccess ||
+        verify_helper_sync_stream(cs) != cudaSuccess) {
         err = "verify: lm_head_lora D2H copy failed";
         return false;
     }
     strata::kernels::lm_head_lora::apply_lm_head_lora_cpu_batch(
         rt.lora, h_mixed.data(), h_logits.data(), (uint32_t) T, rt.cfg.scale);
-    if (cudaMemcpyAsync(d_logits, h_logits.data(), h_logits.size() * sizeof(float), cudaMemcpyHostToDevice, cs) != cudaSuccess ||
-        cudaStreamSynchronize(cs) != cudaSuccess) {
+    if (cudaMemcpyAsync(d_logits, h_logits.data(), logits_elems * sizeof(float), cudaMemcpyHostToDevice, cs) != cudaSuccess ||
+        verify_helper_sync_stream(cs) != cudaSuccess) {
         err = "verify: lm_head_lora H2D copy failed";
         return false;
     }
@@ -494,7 +518,7 @@ bool batch_side_mixer_on() { return env_on("STRATA_BATCH_SIDE_MIXER"); }
 // first use, like the switches above (main() sets platform defaults after the namespace-scope constants are initialised).
 bool env_nonzero(const char* name) {
     const char* v = std::getenv(name);
-    return v != nullptr && std::atoi(v) != 0;
+    return v != nullptr && verify_helper_parse_int(v, 0) != 0;
 }
 std::atomic<bool> g_mk_off{false};
 bool g_megakernel() {
@@ -541,7 +565,7 @@ bool sh_stream_on() {
 // 2 on HIP, 0 elsewhere (the CUDA path is unchanged).  STRATA_VERIFY_EARLY_PLE_FLAG=0 / 1 / 2 forces a mode.
 int early_ple_flag_mode() {
     if (const char* v = std::getenv("STRATA_VERIFY_EARLY_PLE_FLAG")) {
-        const int x = std::atoi(v);
+        const int x = verify_helper_parse_int(v, 0);
         return x < 0 ? 0 : std::min(2, x);
     }
 #if defined(STRATA_USE_HIP)
@@ -590,7 +614,7 @@ bool fuse_wait_on() {
     return strata::core::decode_mega_fuse_enabled() || strata::core::is_zero_copy_moe_mailbox_enabled() || device_is_gfx12();
 #else
     if (const char* v = std::getenv("STRATA_FUSE_WAIT")) {
-        const int env = std::atoi(v);
+        const int env = verify_helper_parse_int(v, 0);
         return env == 1 || env == 2;
     }
     return device_is_sm75();
@@ -602,7 +626,7 @@ bool fuse_rows_on() {
     return fuse_wait_on();
 #else
     const char* v = std::getenv("STRATA_FUSE_WAIT");
-    return v != nullptr && std::atoi(v) == 1;
+    return v != nullptr && verify_helper_parse_int(v, 0) == 1;
 #endif
 }
 
@@ -636,6 +660,7 @@ bool one_token_self_commit() {
 }
 
 bool mapped(size_t bytes, void** h, void** d) {
+    if (bytes == 0) { *h = nullptr; *d = nullptr; return true; }
 #if defined(STRATA_USE_HIP)
     if (g_coherent || strata::core::is_zero_copy_moe_mailbox_enabled()) {
         if (hipHostMalloc(h, bytes, hipHostMallocMapped | hipHostMallocCoherent |
@@ -734,10 +759,7 @@ std::string released_note(bool drained) {
 }
 // #267 test hook: STRATA_TEST_VERIFY_STALL=N withholds the last layer's flag in the N-th window (1-based), so the
 // GPU spins on a flag nobody raises - the bounded window wait and the release are then what ends it.  Unset: never.
-const int64_t g_test_stall = [] {
-    const char* e = std::getenv("STRATA_TEST_VERIFY_STALL");
-    return e != nullptr ? (int64_t) std::atoll(e) : (int64_t) 0;
-}();
+const int64_t g_test_stall = verify_helper_parse_i64(std::getenv("STRATA_TEST_VERIFY_STALL"), (int64_t) 0);
 // The overlapped split's hand-off wait on the GPU is bounded: STRATA_SPLIT_WAIT_MS (default 30000, 0 = no bound).
 // The host's own per-layer wait (20 s, #267) normally ends a stalled window first; this bound is the backstop for
 // a host that is gone (a killed process must not leave a kernel spinning on its card).
@@ -756,8 +778,5 @@ const unsigned long long g_split_wait_ns = [] {
 }();
 // test hook: STRATA_TEST_HANDOFF_DROP=N - the writing stage's N-th window (1-based) leaves its hand-off flag down, as
 // if the publish were lost; the reading stage's bounded wait (or the host's) must then end the window cleanly.
-const int64_t g_test_drop = [] {
-    const char* e = std::getenv("STRATA_TEST_HANDOFF_DROP");
-    return e != nullptr ? (int64_t) std::atoll(e) : (int64_t) 0;
-}();
+const int64_t g_test_drop = verify_helper_parse_i64(std::getenv("STRATA_TEST_HANDOFF_DROP"), (int64_t) 0);
 }  // namespace

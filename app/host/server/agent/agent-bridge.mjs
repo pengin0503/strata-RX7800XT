@@ -38,6 +38,20 @@ import { createGoalsAndPlans } from './agent-bridge-goals.mjs';
 import { createBridgeControls } from './agent-bridge-controls.mjs';
 import { createTurnOrchestrator } from './agent-bridge-turn-events.mjs';
 
+const TOOL_RESET_FIX_STATES = new Set(['running', 'done', 'error']);
+const TOOL_DONE_OR_ERROR_STATES = new Set(['done', 'error']);
+const READ_ONLY_TOOL_NAMES = new Set(['read', 'read_image', 'glob', 'grep', 'web_fetch', 'web_search']);
+const HY4_FLASH_RE = /^hy4-flash/i;
+const INKLING_MINI_RE = /^inkling-2-mini/i;
+const HY4_PROMOTE_LEVELS = new Set(['low', 'medium', 'minimal']);
+const COMPACT_AFTER_REASONS = new Set(['searches', 'searches-failed', 'rewrites']);
+
+function hasActiveChild(turn) {
+  if (!turn || turn.children.size === 0) return false;
+  for (const h of turn.children.values()) if (!h.done) return true;
+  return false;
+}
+
 export {
   agentProvider, MAX_RECOVERY_PROMPTS, WOKEN_KEPT, AgentUnavailable,
   plainAgentFailure, plainTurnFailure, agentUnreachable, createSessionWhenReady,
@@ -237,7 +251,13 @@ export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = 
     let terminal = null;
     let guard = null;
     const toPage = (page, frame) => { try { page(frame); } catch { subscribers.delete(page); } };
-    const raw = frame => { if (frame.type === 'done' || frame.type === 'error') terminal = frame; for (const page of [...subscribers]) toPage(page, frame); };
+    const raw = frame => {
+      if (frame.type === 'done' || frame.type === 'error') terminal = frame;
+      const n = subscribers.size;
+      if (n === 0) return;
+      if (n === 1) { toPage(subscribers.values().next().value, frame); return; }
+      for (const page of [...subscribers]) toPage(page, frame);
+    };
     const tracker = new DeliverableTracker(workspacePath, { ...trackerFolders(), claims: folderClaims, owner: chatId });
     let toolsRan = false;
     try { tracker.snapshot(); } catch { /* a folder that cannot be read has no deliverables */ }
@@ -250,8 +270,8 @@ export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = 
       if (frame.type === 'delta' && frame.text) groups.text();
       if (frame.type === 'agent-tool' && frame.tool) {
         fix.since = Date.now();
-        if (['running', 'done', 'error'].includes(frame.tool.state)) fix.count = 0;
-        if (['done', 'error'].includes(frame.tool.state) && !['read', 'read_image', 'glob', 'grep', 'web_fetch', 'web_search'].includes(frame.tool.name)) toolsRan = true;
+        if (TOOL_RESET_FIX_STATES.has(frame.tool.state)) fix.count = 0;
+        if (TOOL_DONE_OR_ERROR_STATES.has(frame.tool.state) && !READ_ONLY_TOOL_NAMES.has(frame.tool.name)) toolsRan = true;
         let made = null;
         if (frame.tool.state === 'done' && (frame.tool.name === 'write' || frame.tool.name === 'edit')) { try { made = tracker.check(frame.tool.args?.file_path ?? frame.tool.args?.path, { explicit: true }); } catch { made = null; } }
         raw(frame);
@@ -294,10 +314,10 @@ export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = 
 
     let appliedMode;
     try {
-      const isHy4Route = route.kind === 'local' && /^hy4-flash/i.test(String(route.modelId ?? '')) || (route.kind === 'local' && route.arch === 'hy4flash');
-      const isInklingRoute = route.kind === 'local' && (/^inkling-2-mini/i.test(String(route.modelId ?? '')) || route.arch === 'inkling2_loop');
+      const isHy4Route = route.kind === 'local' && (HY4_FLASH_RE.test(String(route.modelId ?? '')) || route.arch === 'hy4flash');
+      const isInklingRoute = route.kind === 'local' && (INKLING_MINI_RE.test(String(route.modelId ?? '')) || route.arch === 'inkling2_loop');
       const rawLevel = effortOf(thinking ?? (isHy4Route ? 'High' : isInklingRoute ? 'Low' : 'Medium'));
-      const level = (isHy4Route && (rawLevel === 'low' || rawLevel === 'medium' || rawLevel === 'minimal') ? 'high' : rawLevel);
+      const level = (isHy4Route && HY4_PROMOTE_LEVELS.has(rawLevel) ? 'high' : rawLevel);
       const budget = level === 'off' ? 0 : nearestBudget(thinkingBudget);
       const sampling = proxyBase && route.shaped ? expertSampling() : null;
       const provider = agentProvider(route, { budget, sampling, forwardAlways });
@@ -345,7 +365,7 @@ export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = 
 
     const projector = new TurnProjector({ policy: MODE_PRESETS[appliedMode].approval, window: route.contextWindow, catchUp: true });
     guard = goal ? new GoalGuard() : new TurnGuard({ plan: !!planTask });
-    projector.onStatus = update => { if (!turn?.parentOpen && turn?.children.size && [...turn.children.values()].some(h => !h.done) && update.phase === 'waiting') return; reporter.set(update); };
+    projector.onStatus = update => { if (update.phase === 'waiting' && !turn?.parentOpen && hasActiveChild(turn)) return; reporter.set(update); };
     const turn = {
       sessionId, projector, route, runtime, requestId, live: !!adopt, lastSeq: adopt ? adopt.seq - 1 : -1,
       ended: deferred(), follow: null, snapshot: deferred(), finished: false, prompted: false, stopBeforePrompt: false,
@@ -419,17 +439,25 @@ export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = 
     const safeLiveMs = Number.isFinite(liveMs) && liveMs > 0 ? liveMs : 90_000;
     turn.watchdog = setInterval(() => {
       if (turn.finished || turn.stopping) return;
+      const now = Date.now();
       const helperLimit = Number(helperLimitMs()) || 0;
-      if (helperLimit > 0) {
+      if (helperLimit > 0 && turn.children.size > 0) {
         for (const h of turn.children.values()) {
-          if (h.done || h.limitHit || h.cp.status !== 'working' || !h.cp.workStartedAt || Date.now() - h.cp.workStartedAt < helperLimit) continue;
+          if (h.done || h.limitHit || h.cp.status !== 'working' || !h.cp.workStartedAt || now - h.cp.workStartedAt < helperLimit) continue;
           h.limitHit = true; h.cp.limitReached = true;
           void Promise.resolve(turn.stopChild?.(h)).catch(e => log(`agent · helper limit: ${e?.message ?? e}`));
         }
       }
-      const waitingForUser = [...questions.values()].some(q => q.chatId === chatId);
-      if (waitingForUser) { turn.lastActivity = Date.now(); return; }
-      const toolRunning = [...projector.tools.values()].some(x => x.card?.state === 'running' || x.card?.state === 'proposed') || pending.size > 0 && pendingFor(chatId).length > 0;
+      if (questions.size > 0) {
+        for (const q of questions.values()) {
+          if (q.chatId === chatId) { turn.lastActivity = now; return; }
+        }
+      }
+      let toolRunning = false;
+      for (const x of projector.tools.values()) {
+        if (x.card?.state === 'running' || x.card?.state === 'proposed') { toolRunning = true; break; }
+      }
+      if (!toolRunning && pending.size > 0 && pendingFor(chatId).length > 0) toolRunning = true;
       const limit = toolRunning ? safeStallToolMs : safeStallMs;
       const endStalled = sinceMs => {
         turn.stalledFor = Math.max(0, Math.round(sinceMs / 1000));
@@ -440,9 +468,9 @@ export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = 
         const mins = Math.max(1, Math.round(turn.stalledFor / 60));
         void turn.finish(`The assistant stopped answering for ${mins > 1 ? mins + ' minutes' : 'a minute'}, so I ended this turn. Anything it already finished is kept. Send your message again to go on.`);
       };
-      if (!turn.live && turn.promptedAt && Date.now() - turn.promptedAt >= safeLiveMs) {
-        log(`agent · ${chatId}: this turn never became live ${Math.round((Date.now() - turn.promptedAt) / 1000)} s after the prompt was accepted (session ${sessionId}); ending it`);
-        endStalled(Date.now() - turn.promptedAt);
+      if (!turn.live && turn.promptedAt && now - turn.promptedAt >= safeLiveMs) {
+        log(`agent · ${chatId}: this turn never became live ${Math.round((now - turn.promptedAt) / 1000)} s after the prompt was accepted (session ${sessionId}); ending it`);
+        endStalled(now - turn.promptedAt);
         return;
       }
       if (turn.route?.kind === 'local') {
@@ -450,8 +478,8 @@ export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = 
         try { mark = engineProgress(turn.route.instanceId); } catch { /* no progress known */ }
         if (engineKeepsTurnAlive(turn, mark, { graceMs: engineGraceMs })) return;
       }
-      if (Date.now() - turn.lastActivity < limit) return;
-      endStalled(Date.now() - turn.lastActivity);
+      if (now - turn.lastActivity < limit) return;
+      endStalled(now - turn.lastActivity);
     }, Math.min(15_000, Math.max(200, Math.floor(safeStallMs / 4))));
     turn.watchdog.unref?.();
 
@@ -504,22 +532,31 @@ export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = 
         Object.assign(frames.at(-1), { message: key, key, details: projector.ended.error.message });
       }
       if (noteReason && frames.at(-1)?.type === 'done') frames.at(-1).noteReason = noteReason;
-      for (const f of frames.slice(0, -1)) emit(f);
+      for (let i = 0; i < frames.length - 1; i++) emit(frames[i]);
       if (turn.goalRun && isAttached()) {
         const left = queueView(chatId);
         if (left.length) { queues.delete(chatId); onQueue(chatId, []); emit({ type: 'queued-release', messages: left.map(({ id, text }) => ({ id, text })) }); }
       }
-      for (const f of frames.slice(-1)) emit(f);
+      if (frames.length > 0) emit(frames[frames.length - 1]);
       const wasAttached = isAttached();
       cleanupSubscribers();
       c.turn = null;
-      c.last = { wake: !!adopt, taken: wasAttached, replayed: false, evicted: false, requestId, sessionId, mode: appliedMode, model: route.name, contextMax: route.contextWindow, remoteModel: route.kind === 'api', content: hideDeltas ? '' : written.all.slice(0, 4_000_000), reasoning: written.reasoning, cards: [...projector.tools.values()].filter(t => t.card).map(t => t.card), agents: [...turn.children.values()].map(child => child.cp.agent()), followUps: turn.followUps, closingNotes: extra.filter(f => f.type === 'delta' && f.own).map(({ own, ...frame }) => frame), terminal };
+      const cards = [];
+      for (const t of projector.tools.values()) if (t.card) cards.push(t.card);
+      const agents = [];
+      for (const child of turn.children.values()) agents.push(child.cp.agent());
+      const closingNotes = [];
+      for (let i = 0; i < extra.length; i++) {
+        const f = extra[i];
+        if (f.type === 'delta' && f.own) { const { own, ...rest } = f; closingNotes.push(rest); }
+      }
+      c.last = { wake: !!adopt, taken: wasAttached, replayed: false, evicted: false, requestId, sessionId, mode: appliedMode, model: route.name, contextMax: route.contextWindow, remoteModel: route.kind === 'api', content: hideDeltas ? '' : written.all.slice(0, 4_000_000), reasoning: written.reasoning, cards, agents, followUps: turn.followUps, closingNotes, terminal };
       if (c.last.wake && !c.last.taken) c.woken = [...(c.woken ?? []).filter(w => !w.taken), c.last].slice(-WOKEN_KEPT);
       noteRetainedLast(chatId);
       turn.ended.resolve({ reason: projector.ended, failure: failure ?? null });
       if (!failure && !turn.stopping && !goal && !planTask && !researchTopic && getRt() === runtime) armWake(c, runtime, sessionId, turn.lastSeq);
       notifyIdle();
-      if (noteReason === 'searches' || noteReason === 'searches-failed' || noteReason === 'rewrites') void Promise.resolve(compactSession(runtime, sessionId)).catch(() => {});
+      if (COMPACT_AFTER_REASONS.has(noteReason)) void Promise.resolve(compactSession(runtime, sessionId)).catch(() => {});
     }
 
     emit({ type: 'start', model: route.name, contextMax: route.contextWindow, demo: false, remoteModel: route.kind === 'api', agent: true, mode: appliedMode, sessionId, requestId, skills: [], ...(planTask ? { planning: true } : {}) });
@@ -674,10 +711,10 @@ export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = 
           await Promise.allSettled(turn.steerAdmissions);
           if (turn.finished) return;
           await cancel();
-          if (!turn.finished && !turn.parentOpen && !turn.pendingSteers.size && turn.live && [...turn.children.values()].every(h => h.done)) {
+          if (!turn.finished && !turn.parentOpen && !turn.pendingSteers.size && turn.live && !hasActiveChild(turn)) {
             clearTimeout(turn.settleTimer);
             turn.settleTimer = after(300, () => {
-              if (!turn.finished && !turn.parentOpen && [...turn.children.values()].every(h => h.done)) void turn.finish(null);
+              if (!turn.finished && !turn.parentOpen && !hasActiveChild(turn)) void turn.finish(null);
             });
           }
         })().catch(e => log(`agent · stop: ${e?.message ?? e}`));
@@ -693,8 +730,25 @@ export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = 
     if (!t || t.finished) return null;
     return { chatId, sessionId: t.sessionId, requestId: t.requestId, mode: t.mode, stopping: !!t.stopping, wake: t.wake, pending: pendingFor(chatId) };
   }
-  function wokenTurns() { return [...chats.entries()].filter(([, c]) => !c.turn).flatMap(([chatId, c]) => (c.woken ?? []).filter(w => !w.taken).map(w => ({ chatId, requestId: w.requestId }))); }
-  function runningTurns() { return [...chats.keys()].map(turnOf).filter(Boolean); }
+  function wokenTurns() {
+    const out = [];
+    for (const [chatId, c] of chats) {
+      if (c.turn || !c.woken) continue;
+      for (let i = 0; i < c.woken.length; i++) {
+        const w = c.woken[i];
+        if (!w.taken) out.push({ chatId, requestId: w.requestId });
+      }
+    }
+    return out;
+  }
+  function runningTurns() {
+    const out = [];
+    for (const chatId of chats.keys()) {
+      const info = turnOf(chatId);
+      if (info) out.push(info);
+    }
+    return out;
+  }
 
   function attach({ chatId, requestId = null, onFrame, signal }) {
     const c = chats.get(chatId);
@@ -725,10 +779,15 @@ export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = 
   }
 
   function pendingFor(chatId) {
+    if (pending.size === 0) return [];
     const sessionId = sessionMap[chatId]?.sessionId;
     const helpers = chats.get(chatId)?.turn?.children;
-    return [...pending.values()].filter(p => p.sessionId === sessionId || helpers?.has(p.sessionId))
-      .map(p => (p.sessionId === sessionId ? p : { ...p, callId: `${p.sessionId}:${p.callId}` })).map(({ callId, tool, reason, at }) => ({ callId, tool, reason, at }));
+    const out = [];
+    for (const p of pending.values()) {
+      if (p.sessionId === sessionId) out.push({ callId: p.callId, tool: p.tool, reason: p.reason, at: p.at });
+      else if (helpers?.has(p.sessionId)) out.push({ callId: `${p.sessionId}:${p.callId}`, tool: p.tool, reason: p.reason, at: p.at });
+    }
+    return out;
   }
 
   function pendingAll() {

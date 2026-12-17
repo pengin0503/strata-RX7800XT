@@ -8,6 +8,7 @@ import ipaddress
 import json
 import math
 import os
+import re
 import socket
 import socketserver
 import sys
@@ -43,11 +44,21 @@ class BadBody(Exception):
         self.status = status
 
 
+_ANTHROPIC_ERROR_TYPES = {
+    401: "authentication_error",
+    403: "permission_error",
+    404: "not_found_error",
+    409: "conflict_error",
+    413: "request_too_large",
+    429: "rate_limit_error",
+    500: "api_error",
+}
+
+
 def anthropic_error_type(code: int, current) -> str:
     """error.type on /v1/messages, by the status rows of platform.claude.com/docs/en/api/errors.  502 and 503 have no
     row and keep their type: a 503 must not read as overloaded_error, which Claude Code treats as an overload."""
-    known = {401: "authentication_error", 403: "permission_error", 404: "not_found_error", 409: "conflict_error",
-             413: "request_too_large", 429: "rate_limit_error", 500: "api_error"}.get(code)
+    known = _ANTHROPIC_ERROR_TYPES.get(code)
     return known or ("invalid_request_error" if code < 500 else current or "api_error")
 
 
@@ -171,6 +182,9 @@ def desktop_vram_note(backend, vram_free_mib, args: list, desktop: bool) -> str:
             f"{(DESKTOP_RESERVE_MIB - reserve) / 1024:.1f} GB less, a few % of speed)")
 
 
+_ASCII_HOST_RE = re.compile(r"^[a-z0-9._-]+$")
+
+
 def host_name(value) -> str:
     """The name in a Host header (or an origin's host[:port]): "Example.com:8080" -> "example.com",
     "[::1]:8095" -> "::1"; "" when it is malformed."""
@@ -185,7 +199,11 @@ def host_name(value) -> str:
     elif ":" in v:                                       # a bare IPv6 address (a config entry)
         return v
     v = v.rstrip(".")
-    return v if v and all(c.isalnum() or c in "-._" for c in v) else ""
+    if not v:
+        return ""
+    if _ASCII_HOST_RE.match(v) is not None:
+        return v
+    return v if all(c.isalnum() or c in "-._" for c in v) else ""
 
 
 def _is_ip(name: str) -> bool:
@@ -232,8 +250,8 @@ def host_allowed(host, names, any_host=False) -> bool:
     if any_host or not (host or "").strip():
         return True
     name = host_name(host)
-    return bool(name) and (_is_ip(name) or name == "localhost" or name.endswith(".localhost")
-                           or _name_in(name, names))
+    return bool(name) and (name == "localhost" or name.endswith(".localhost")
+                           or _is_ip(name) or _name_in(name, names))
 
 
 def key_list(value) -> list[str]:
@@ -627,6 +645,12 @@ def _maybe_auto_route_request(engine, req: dict, *, validate_only=False) -> dict
 
 
 _COMPACT_JSON_ENCODER = json.JSONEncoder(ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+_SSE_JSON_ENCODER = json.JSONEncoder(ensure_ascii=False, separators=(",", ":"))
+_SSE_JSON_ENCODE = _SSE_JSON_ENCODER.encode
+
+
+def _reject_json_constant(c: str):
+    raise ValueError(f"invalid JSON constant {c!r}")
 
 
 def _send_lora_json(handler, code: int, obj: dict) -> None:
@@ -664,10 +688,7 @@ def _read_lora_json_body(handler) -> tuple[dict | None, tuple[int, dict] | None]
     if not raw:
         return None, _error_response(400, "empty JSON body")
     try:
-        parsed = json.loads(
-            raw.decode("utf-8"),
-            parse_constant=lambda c: (_ for _ in ()).throw(ValueError(f"invalid JSON constant {c!r}")),
-        )
+        parsed = json.loads(raw.decode("utf-8"), parse_constant=_reject_json_constant)
     except (UnicodeDecodeError, ValueError) as exc:
         return None, _error_response(400, f"invalid JSON: {exc}")
     return parsed, None
@@ -684,16 +705,57 @@ _SSE_TERMINAL_MARKERS = (
     b"event: response.incomplete",
     b"event: error",
 )
+_SSE_TERMINAL_EVENT_MARKERS = (
+    b"event: message_stop",
+    b"event: response.completed",
+    b"event: response.failed",
+    b"event: response.incomplete",
+    b"event: error",
+)
 _SSE_MARKER_OVERLAP = max(len(m) for m in _SSE_TERMINAL_MARKERS) - 1
+_SSE_EVENT_PREFIX_CACHE: dict[str, bytes] = {
+    name: f"event: {name}\ndata: ".encode("utf-8")
+    for name in (
+        "content_block_delta",
+        "content_block_start",
+        "content_block_stop",
+        "message_start",
+        "message_delta",
+        "message_stop",
+        "ping",
+        "error",
+        "response.created",
+        "response.in_progress",
+        "response.output_item.added",
+        "response.output_item.done",
+        "response.content_part.added",
+        "response.content_part.done",
+        "response.output_text.delta",
+        "response.output_text.done",
+        "response.reasoning_text.delta",
+        "response.reasoning_text.done",
+        "response.function_call_arguments.delta",
+        "response.function_call_arguments.done",
+        "response.custom_tool_call_input.delta",
+        "response.custom_tool_call_input.done",
+        "response.completed",
+        "response.incomplete",
+        "response.failed",
+    )
+}
+_SSE_EVENT_PREFIX_CACHE_MAX = 256
 
 
 def sse_flush_interval_s(env: dict | None = None) -> float:
     """Opt-in SSE micro-batch flush interval in seconds via ``STRATA_SSE_FLUSH_MS`` (default 0 = immediate flush)."""
     raw = (os.environ if env is None else env).get("STRATA_SSE_FLUSH_MS")
-    if raw is None or not str(raw).strip():
+    if raw is None:
+        return 0.0
+    stripped = raw.strip() if isinstance(raw, str) else str(raw).strip()
+    if not stripped:
         return 0.0
     try:
-        ms = float(str(raw).strip())
+        ms = float(stripped)
     except ValueError:
         return 0.0
     if not math.isfinite(ms) or ms <= 0.0:
@@ -703,14 +765,25 @@ def sse_flush_interval_s(env: dict | None = None) -> float:
 
 def format_sse_frame(payload, event: str | None = None) -> bytes:
     """Serialize an SSE event into a single compact UTF-8 bytes frame (no redundant JSON whitespace)."""
-    if isinstance(payload, (bytes, bytearray)):
+    pt = type(payload)
+    if pt is bytes:
+        data_bytes = payload
+    elif pt is str:
+        data_bytes = payload.encode("utf-8")
+    elif isinstance(payload, (bytes, bytearray)):
         data_bytes = bytes(payload)
     elif isinstance(payload, str):
         data_bytes = payload.encode("utf-8")
     else:
-        data_bytes = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        data_bytes = _SSE_JSON_ENCODE(payload).encode("utf-8")
     if event:
-        return b"event: " + str(event).encode("utf-8") + b"\ndata: " + data_bytes + _SSE_FRAME_END
+        ev_str = event if type(event) is str else str(event)
+        prefix = _SSE_EVENT_PREFIX_CACHE.get(ev_str)
+        if prefix is None:
+            prefix = b"event: " + ev_str.encode("utf-8") + b"\ndata: "
+            if len(_SSE_EVENT_PREFIX_CACHE) < _SSE_EVENT_PREFIX_CACHE_MAX:
+                _SSE_EVENT_PREFIX_CACHE[ev_str] = prefix
+        return prefix + data_bytes + _SSE_FRAME_END
     return _SSE_DATA_PREFIX + data_bytes + _SSE_FRAME_END
 
 
@@ -726,36 +799,53 @@ class _CoalescingSseWfile:
         self._lock = threading.Lock()
 
     def write(self, data: bytes | bytearray | memoryview) -> int:
-        view = memoryview(data).cast("B")
-        n = len(view)
+        if isinstance(data, (bytes, bytearray)):
+            chunk = data
+            n = len(chunk)
+        else:
+            chunk = memoryview(data).cast("B")
+            n = len(chunk)
         if n == 0:
             return 0
         with self._lock:
-            prev_len = len(self._buf)
-            self._buf.extend(view)
+            buf = self._buf
+            prev_len = len(buf)
+            buf.extend(chunk)
             now = time.monotonic()
-            if (
-                len(self._buf) >= self._max_bytes
+            should_flush = (
+                len(buf) >= self._max_bytes
                 or (now - self._last_flush) >= self._interval_s
-                or any(
-                    self._buf.find(m, max(0, prev_len - _SSE_MARKER_OVERLAP)) != -1
-                    for m in _SSE_TERMINAL_MARKERS
-                )
-            ):
+            )
+            if not should_flush:
+                scan_start = prev_len - _SSE_MARKER_OVERLAP
+                if scan_start < 0:
+                    scan_start = 0
+                if buf.find(b"[DONE]", scan_start) != -1 or buf.find(b": keep-alive", scan_start) != -1:
+                    should_flush = True
+                elif buf.find(b"event: ", scan_start) != -1:
+                    for marker in _SSE_TERMINAL_EVENT_MARKERS:
+                        if buf.find(marker, scan_start) != -1:
+                            should_flush = True
+                            break
+            if should_flush:
                 self._drain_locked(now)
         return n
 
     def _drain_locked(self, now: float | None = None) -> None:
-        if not self._buf:
+        buf = self._buf
+        if not buf:
             self._raw.flush()
             return
         # SocketWriter writes everything; file-like proxies may only accept
         # a prefix. Never clear unread bytes, or replay already written bytes.
-        while self._buf:
-            n = self._raw.write(self._buf)
+        while buf:
+            n = self._raw.write(buf)
             if not n or n < 0:
                 raise BlockingIOError("SSE writer made no progress")
-            del self._buf[:n]
+            if n >= len(buf):
+                buf.clear()
+            else:
+                del buf[:n]
         self._raw.flush()
         self._last_flush = time.monotonic() if now is None else now
 
@@ -865,20 +955,20 @@ def _wrap_lora_routes(handler_cls):
                 return parent_finish()
 
         def _blocked_by_guards(self, *, auth_first: bool, body: bool = True) -> bool:
-            def _check_auth() -> bool:
-                return hasattr(self, "_authorized") and callable(self._authorized) and not self._authorized()
-
-            def _check_foreign() -> bool:
-                return hasattr(self, "_foreign_page") and callable(self._foreign_page) and bool(
-                    self._foreign_page(body=body) if not body else self._foreign_page()
-                )
-
             if auth_first:
-                return _check_auth() or _check_foreign()
-            return _check_foreign() or _check_auth()
+                auth = getattr(self, "_authorized", None)
+                if callable(auth) and not auth():
+                    return True
+                foreign = getattr(self, "_foreign_page", None)
+                return callable(foreign) and bool(foreign(body=body) if not body else foreign())
+            foreign = getattr(self, "_foreign_page", None)
+            if callable(foreign) and bool(foreign(body=body) if not body else foreign()):
+                return True
+            auth = getattr(self, "_authorized", None)
+            return callable(auth) and not auth()
 
         def do_GET(self):
-            path = self.path.split("?", 1)[0].rstrip("/")
+            path = self.path.partition("?")[0].rstrip("/")
             if path in ("/v1/loras", "/v1/loras/telemetry"):
                 if self._blocked_by_guards(auth_first=False, body=False):
                     return
@@ -895,7 +985,7 @@ def _wrap_lora_routes(handler_cls):
             _send_lora_json(self, 404, {"error": {"message": "not found"}})
 
         def do_POST(self):
-            path = self.path.split("?", 1)[0].rstrip("/")
+            path = self.path.partition("?")[0].rstrip("/")
             if path in ("/v1/loras/scale", "/v1/loras/route"):
                 if self._blocked_by_guards(auth_first=True):
                     return

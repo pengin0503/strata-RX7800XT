@@ -26,6 +26,46 @@ bool ewma_fast_throttle_enabled() noexcept {
     return e != nullptr && e[0] == '1' && e[1] == '\0';
 }
 
+// Pre-sanitized, k-independent CostModel terms for Controller::choose() so each decode step
+// evaluates dense/cpu/sync once per k without re-sanitizing invariants up to 17 times.
+// Preserves exact IEEE-754 left-associative summation order of CostModel::step_ms().
+struct PreparedCost {
+    const CostModel& model;
+    double dense_ms;
+    double cpu_miss_scaled;
+    double extra;
+    double sync_ms;
+    double lookup_draft_ms;
+    double mtp_draft_ms;
+
+    explicit PreparedCost(const CostModel& m) noexcept
+        : model(m),
+          dense_ms(sanitize_nonneg(m.dense_ms)),
+          cpu_miss_scaled((1.0 - sanitize_unit(m.hit_rate, 0.0)) * sanitize_nonneg(m.cpu_all_miss_ms)),
+          extra(sanitize_nonneg(m.extra_use_cost)),
+          sync_ms(sanitize_nonneg(m.sync_ms)),
+          lookup_draft_ms(sanitize_nonneg(m.lookup_draft_ms)),
+          mtp_draft_ms(sanitize_nonneg(m.mtp_draft_ms)) {}
+
+    // Computes ((dense + cpu) + sync) for k_eff in [0, K_MAX].
+    inline double base_ms(int k_eff) const noexcept {
+        const int n = k_eff + 1;
+        const size_t idx = static_cast<size_t>(k_eff);
+        const double dense = dense_ms * sanitize_nonneg(model.dense_ratio[idx]);
+        const double raw_u = model.distinct_ratio[idx];
+        const double u = std::isfinite(raw_u) ? std::max(kMinStepMs, raw_u) : 1.0;
+        const double uses_per_expert = std::max(1.0, static_cast<double>(n) / u);
+        const double cpu = cpu_miss_scaled * u * (1.0 + extra * (uses_per_expert - 1.0));
+        return dense + cpu + sync_ms;
+    }
+
+    static inline double finish_ms(double base, int k_eff, double draft_per_tok) noexcept {
+        const double total = base + static_cast<double>(k_eff) * draft_per_tok;
+        if (!std::isfinite(total)) return (std::numeric_limits<double>::max)();
+        return std::max(total, kMinStepMs);
+    }
+};
+
 }  // namespace
 
 double CostModel::step_ms(int k, bool mtp) const {
@@ -72,25 +112,28 @@ double Controller::expected(const double* p, int k, bool same) {
 
 Choice Controller::choose(int lookup_available, int lookup_match, bool mtp_ready) const {
     Choice best;
-    const double base_ms = cost_.step_ms(0, false);
+    const PreparedCost pc(cost_);
+    const double base_ms = PreparedCost::finish_ms(pc.base_ms(0), 0, pc.lookup_draft_ms);
     const double baseline = (std::isfinite(base_ms) && base_ms > 0.0) ? (1.0 / base_ms) : 0.0;
     best.tokens_per_ms = baseline;
-    auto consider = [&](Source s, int k, double e) noexcept {
+    auto consider_dt = [&](Source s, int k, double e, double dt) noexcept {
         if (!std::isfinite(e) || e <= 0.0) return;
-        const double dt = cost_.step_ms(k, s == Source::Mtp);
         if (!std::isfinite(dt) || dt <= 0.0) return;
         const double rate = e / dt;
         if (std::isfinite(rate) && rate > best.tokens_per_ms) best = Choice{s, k, e, rate};
     };
 
     const int lk = std::clamp(lookup_available, 0, K_MAX);
+    double cached_base[K_MAX + 1];
     if (lk > 0) {
         const double q = sanitize_unit(lookup_q_[static_cast<size_t>(bucket(lookup_match))], 0.0);
         double e = 1.0, run = 1.0;
         for (int k = 1; k <= lk; ++k) {
             run *= q;
             e += run;
-            consider(Source::Lookup, k, e);
+            const double b = pc.base_ms(k);
+            cached_base[k] = b;
+            consider_dt(Source::Lookup, k, e, PreparedCost::finish_ms(b, k, pc.lookup_draft_ms));
         }
     }
     if (mtp_ready) {
@@ -99,7 +142,8 @@ Choice Controller::choose(int lookup_available, int lookup_match, bool mtp_ready
             const double pi = sanitize_unit(mtp_p_[static_cast<size_t>(k - 1)], 0.0);
             run *= pi;
             e += run;
-            consider(Source::Mtp, k, e);
+            const double b = (k <= lk) ? cached_base[k] : pc.base_ms(k);
+            consider_dt(Source::Mtp, k, e, PreparedCost::finish_ms(b, k, pc.mtp_draft_ms));
         }
     }
     if (best.source != Source::None && best.tokens_per_ms < baseline * (1.0 + min_gain_)) {
@@ -117,19 +161,18 @@ void Controller::observe(const Choice& c, int accepted, int lookup_match) {
     const bool fast_throttle = ewma_fast_throttle_enabled();
     const double alpha_reject = fast_throttle ? std::min(1.0, ema_ * 2.0) : ema_;
     // Positions 0..accepted-1 were accepted given their prefix; position `accepted` (if drafted) was rejected.
-    const int seen = std::min(k_eff, accepted + 1);
     if (c.source == Source::Mtp) {
-        for (int i = 0; i < seen; ++i) {
-            const double hit = i < accepted ? 1.0 : 0.0;
-            const double alpha = (hit == 0.0) ? alpha_reject : ema_;
+        for (int i = 0; i < accepted; ++i) {
             const double prev = sanitize_unit(mtp_p_[static_cast<size_t>(i)], 0.0);
-            mtp_p_[static_cast<size_t>(i)] = sanitize_unit(prev + alpha * (hit - prev), 0.0);
+            mtp_p_[static_cast<size_t>(i)] = sanitize_unit(prev + ema_ * (1.0 - prev), 0.0);
         }
         // When a prefix rejects early on a hard prompt, deeper positions were never reached; gently pull any
         // stale over-optimistic deeper priors down toward the rejected position's updated rate to prevent
         // negative-speedup thrashing back to wide windows.
         if (accepted < k_eff) {
-            const double anchor = sanitize_unit(mtp_p_[static_cast<size_t>(accepted)], 0.0);
+            const double prev_rej = sanitize_unit(mtp_p_[static_cast<size_t>(accepted)], 0.0);
+            const double anchor = sanitize_unit(prev_rej + alpha_reject * (0.0 - prev_rej), 0.0);
+            mtp_p_[static_cast<size_t>(accepted)] = anchor;
             const double tail_alpha = fast_throttle ? std::min(1.0, ema_ * 1.5) : ema_;
             for (int i = accepted + 1; i < K_MAX; ++i) {
                 const double prev = sanitize_unit(mtp_p_[static_cast<size_t>(i)], 0.0);
@@ -149,10 +192,11 @@ void Controller::observe(const Choice& c, int accepted, int lookup_match) {
     } else {
         const size_t b = static_cast<size_t>(bucket(lookup_match));
         double q = sanitize_unit(lookup_q_[b], 0.0);
-        for (int i = 0; i < seen; ++i) {
-            const double hit = i < accepted ? 1.0 : 0.0;
-            const double alpha = (hit == 0.0) ? alpha_reject : ema_;
-            q = sanitize_unit(q + alpha * (hit - q), 0.0);
+        for (int i = 0; i < accepted; ++i) {
+            q = sanitize_unit(q + ema_ * (1.0 - q), 0.0);
+        }
+        if (accepted < k_eff) {
+            q = sanitize_unit(q + alpha_reject * (0.0 - q), 0.0);
         }
         lookup_q_[b] = q;
     }

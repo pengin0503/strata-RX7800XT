@@ -247,8 +247,9 @@ def _tokenize_bilingual(text: str) -> list[str]:
     """Fast stdlib-only EN/JA tokenizer (ASCII words + JA bigrams/trigrams)."""
     if not text:
         return []
-    lowered = text.lower()
-    tokens: list[str] = _ASCII_WORD_RE.findall(lowered)
+    tokens: list[str] = _ASCII_WORD_RE.findall(text.lower())
+    if text.isascii():
+        return tokens
     for run in _JA_RUN_RE.findall(text):
         if len(run) <= 4:
             tokens.append(run)
@@ -336,10 +337,14 @@ class DECSRedundancyDetector:
             else:
                 chunk_fp = frozenset(_tokenize_bilingual(chunk_text))
                 is_sem_repeat = False
-                if len(chunk_fp) >= 4:
+                n_fp = len(chunk_fp)
+                if n_fp >= 4:
                     for prev_fp in st._post_nrp_fingerprints:
-                        union_len = len(chunk_fp | prev_fp)
-                        if union_len > 0 and (len(chunk_fp & prev_fp) / union_len) >= 0.55:
+                        if chunk_fp.isdisjoint(prev_fp):
+                            continue
+                        inter = len(chunk_fp & prev_fp)
+                        union_len = n_fp + len(prev_fp) - inter
+                        if union_len > 0 and (inter / union_len) >= 0.55:
                             is_sem_repeat = True
                             break
                     st._post_nrp_fingerprints.append(chunk_fp)
@@ -383,20 +388,26 @@ class DECSRedundancyDetector:
 
 def entropy_from_logprobs(logprobs: Sequence[float]) -> float:
     """Compute Shannon entropy (nats) from a list of top-k token log-probs."""
-    finite = [float(lp) for lp in (logprobs or ()) if _is_finite_number(lp)]
+    if not logprobs:
+        return 0.0
+    _exp = math.exp
+    _log = math.log
+    _isfinite = math.isfinite
+    finite = [float(lp) for lp in logprobs if _is_finite_number(lp)]
     if not finite:
         return 0.0
     max_lp = max(finite)
-    exps = [math.exp(max(-700.0, lp - max_lp)) for lp in finite]
+    exps = [_exp(lp - max_lp if (lp - max_lp) > -700.0 else -700.0) for lp in finite]
     total = sum(exps)
-    if not math.isfinite(total) or total <= 0.0:
+    if not _isfinite(total) or total <= 0.0:
         return 0.0
+    inv_total = 1.0 / total
     h = 0.0
     for e in exps:
-        p = e / total
+        p = e * inv_total
         if p > 1e-12:
-            h -= p * math.log(p)
-    return max(0.0, h) if math.isfinite(h) else 0.0
+            h -= p * _log(p)
+    return max(0.0, h) if _isfinite(h) else 0.0
 
 
 def entropy_from_confidence(confidence: float) -> float:
@@ -482,17 +493,24 @@ class EATConvergenceMonitor:
 
         # Short-window variance captures settled low-entropy plateau without
         # penalizing a sharp beneficial drop from high->low entropy.
-        if len(st._recent_entropies) >= 3:
-            w_mean = sum(st._recent_entropies) / len(st._recent_entropies)
-            w_var = sum((x - w_mean) ** 2 for x in st._recent_entropies) / len(st._recent_entropies)
-            st.plateau_var = min(st.ema_var, w_var)
+        recent = st._recent_entropies
+        has_window = len(recent) >= 3
+        if has_window:
+            e0, e1, e2 = recent[0], recent[1], recent[2]
+            w_mean = (e0 + e1 + e2) / 3.0
+            d0 = e0 - w_mean
+            d1 = e1 - w_mean
+            d2 = e2 - w_mean
+            w_var = (d0 * d0 + d1 * d1 + d2 * d2) / 3.0
+            st.plateau_var = st.ema_var if st.ema_var < w_var else w_var
+            max_recent = e0 if (e0 >= e1 and e0 >= e2) else (e1 if e1 >= e2 else e2)
         else:
             st.plateau_var = st.ema_var
+            max_recent = h
 
-        is_low_entropy = (st.ema_mean <= self.profile.eat_entropy_threshold) or (
-            h <= self.profile.eat_entropy_threshold
-            and len(st._recent_entropies) >= 3
-            and max(st._recent_entropies) <= self.profile.eat_entropy_threshold
+        thresh = self.profile.eat_entropy_threshold
+        is_low_entropy = (st.ema_mean <= thresh) or (
+            h <= thresh and has_window and max_recent <= thresh
         )
         is_low_var = st.plateau_var <= self.profile.eat_var_threshold
         if (
@@ -622,37 +640,56 @@ def _default_builtin_skills() -> list[ReasoningSkill]:
     ]
 
 
+_BUILTIN_SKILL_TOKEN_CACHE: dict[str, frozenset[str]] | None = None
+
+
+def _get_builtin_skill_tokens(builtins: list[ReasoningSkill]) -> dict[str, frozenset[str]]:
+    global _BUILTIN_SKILL_TOKEN_CACHE
+    if _BUILTIN_SKILL_TOKEN_CACHE is None:
+        _BUILTIN_SKILL_TOKEN_CACHE = {
+            s.skill_id: frozenset(_tokenize_bilingual(" ".join((s.title, *s.trigger_keywords))))
+            for s in builtins
+        }
+    return _BUILTIN_SKILL_TOKEN_CACHE
+
+
 class ReasoningSkillMemory:
     """In-memory TRS skill bank with fast inverted-index retrieval & distillation."""
 
     def __init__(self, *, load_builtins: bool = True) -> None:
         self._skills: dict[str, ReasoningSkill] = {}
-        self._skill_tokens: dict[str, set[str]] = {}
+        self._skill_tokens: dict[str, set[str] | frozenset[str]] = {}
         self._inverted_index: dict[str, set[str]] = {}
         self._doc_freq: Counter[str] = Counter()
         if load_builtins:
-            for skill in _default_builtin_skills():
-                self.add_skill(skill)
+            builtins = _default_builtin_skills()
+            tok_cache = _get_builtin_skill_tokens(builtins)
+            for skill in builtins:
+                self._add_skill_with_tokens(skill, tok_cache[skill.skill_id])
 
     def __len__(self) -> int:
         return len(self._skills)
 
-    def add_skill(self, skill: ReasoningSkill) -> None:
-        """Insert or update a reasoning skill and refresh inverted index."""
+    def _add_skill_with_tokens(self, skill: ReasoningSkill, toks: set[str] | frozenset[str]) -> None:
         if skill.skill_id in self._skills:
             self._remove_from_index(skill.skill_id)
-
         self._skills[skill.skill_id] = skill
-        raw_text = " ".join((skill.title, *skill.trigger_keywords))
-        toks = set(_tokenize_bilingual(raw_text))
         self._skill_tokens[skill.skill_id] = toks
+        inv = self._inverted_index
+        df = self._doc_freq
+        sid = skill.skill_id
         for tok in toks:
-            bucket = self._inverted_index.get(tok)
+            bucket = inv.get(tok)
             if bucket is None:
                 bucket = set()
-                self._inverted_index[tok] = bucket
-            bucket.add(skill.skill_id)
-            self._doc_freq[tok] += 1
+                inv[tok] = bucket
+            bucket.add(sid)
+            df[tok] += 1
+
+    def add_skill(self, skill: ReasoningSkill) -> None:
+        """Insert or update a reasoning skill and refresh inverted index."""
+        raw_text = " ".join((skill.title, *skill.trigger_keywords))
+        self._add_skill_with_tokens(skill, frozenset(_tokenize_bilingual(raw_text)))
 
     def _remove_from_index(self, skill_id: str) -> None:
         old_toks = self._skill_tokens.pop(skill_id, set())
@@ -692,17 +729,23 @@ class ReasoningSkillMemory:
             return []
 
         n_docs = max(1, len(self._skills))
-        token_idf = {t: math.log((n_docs + 1.0) / (self._doc_freq.get(t, 0) + 0.5)) + 1.0 for t in q_tokens}
+        log_num = n_docs + 1.0
+        _log = math.log
+        df_get = self._doc_freq.get
+        token_idf = {t: _log(log_num / (df_get(t, 0) + 0.5)) + 1.0 for t in q_tokens}
         idf_q = max(sum(token_idf.values()), 1e-6)
+        n_q = len(q_tokens)
         scored: list[RetrievedSkill] = []
         for sid in candidate_ids:
             skill = self._skills[sid]
             s_tokens = self._skill_tokens[sid]
-            overlap = q_tokens & s_tokens
-            if not overlap:
+            if len(s_tokens) <= n_q:
+                idf_hit = sum(token_idf[t] for t in s_tokens if t in token_idf)
+            else:
+                idf_hit = sum(v for t, v in token_idf.items() if t in s_tokens)
+            if idf_hit <= 0.0:
                 continue
 
-            idf_hit = sum(token_idf[t] for t in overlap)
             base_score = idf_hit / idf_q
 
             if regime is not None and skill.regimes:
@@ -868,6 +911,9 @@ class ThinkingBudgetControllerV2:
         self._eat = EATConvergenceMonitor(default_profile)
         self._current_plan: TurnPlan | None = None
         self._recent_text_buf: str = ""
+        self._has_struct_marker: bool = False
+        self._unclosed_tool_call: bool = False
+        self._unclosed_code_fence: bool = False
 
     @property
     def current_plan(self) -> TurnPlan | None:
@@ -899,7 +945,7 @@ class ThinkingBudgetControllerV2:
             return ThinkingRegime.LONG_DOC_QA, "Long-document QA regime"
         if _CODE_SINGLE_RE.search(prompt) or _DEBUG_HARD_RE.search(prompt):
             return ThinkingRegime.CODE_SINGLE, "Single-turn coding regime"
-        if _JA_CHAR_RE.search(prompt):
+        if not prompt.isascii() and _JA_CHAR_RE.search(prompt):
             return ThinkingRegime.JA_CHAT, "Japanese chat regime"
         return ThinkingRegime.CODE_SINGLE, "Default technical regime"
 
@@ -962,6 +1008,9 @@ class ThinkingBudgetControllerV2:
         self._decs.reset(profile)
         self._eat.reset(profile)
         self._recent_text_buf = ""
+        self._has_struct_marker = False
+        self._unclosed_tool_call = False
+        self._unclosed_code_fence = False
 
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         plan = TurnPlan(
@@ -999,17 +1048,23 @@ class ThinkingBudgetControllerV2:
         think_tokens_used = max(0, int(think_tokens_used))
 
         if chunk_text:
-            self._recent_text_buf = (self._recent_text_buf + chunk_text)[-4096:]
+            if not self._has_struct_marker:
+                if "<" in chunk_text or "`" in chunk_text:
+                    self._has_struct_marker = True
+            if self._has_struct_marker:
+                buf = (self._recent_text_buf + chunk_text)[-4096:]
+                self._recent_text_buf = buf
+                self._unclosed_tool_call = _has_unclosed_tool_call(buf)
+                self._unclosed_code_fence = _has_unclosed_code_fence(buf)
+                if not self._unclosed_tool_call and not self._unclosed_code_fence and "<" not in buf and "`" not in buf:
+                    self._has_struct_marker = False
+                    self._recent_text_buf = ""
 
         decs_exit, decs_reason = self._decs.update(chunk_text, think_tokens_used)
         eat_state = self._eat.update(entropy=entropy, logprobs=logprobs, confidence=confidence)
 
         # 1. Safety guard (vllm#44676 + unclosed code fence): never cut mid-structure
-        if (
-            inside_tool_call
-            or _has_unclosed_tool_call(self._recent_text_buf)
-            or _has_unclosed_code_fence(self._recent_text_buf)
-        ):
+        if inside_tool_call or self._unclosed_tool_call or self._unclosed_code_fence:
             return self._make_decision(
                 CloseAction.CONTINUE, "protected_unclosed_structure", plan, think_tokens_used, t0
             )

@@ -15,6 +15,8 @@ class ByteTokenizer:
     SPECIALS = ["<|im_start|>", "<|im_end|>", "<|endoftext|>", "<|vision_start|>", "<|image_pad|>", "<|vision_end|>"]
 
     ALWAYS = ()                                     # specials matched without parse_special (type 4, as <think>)
+    _SPEC_CACHE: dict[tuple[tuple[str, ...], tuple[str, ...], bool], tuple[list[tuple[int, str]], re.Pattern[str] | None]] = {}
+    _BYTES_CACHE: dict[tuple[str, ...], tuple[bytes, ...]] = {}
 
     @property
     def max_special_len(self):
@@ -22,24 +24,41 @@ class ByteTokenizer:
 
     @property
     def control_tokens(self):
-        return [s for s in self.SPECIALS if s not in self.ALWAYS]
+        always = set(self.ALWAYS)
+        return [s for s in self.SPECIALS if s not in always]
 
     def encode(self, text, parse_special=False, plain=()):
         return self.encode_marked(text, parse_special, plain)[0]
 
+    def _compiled_specials(self, parse_special: bool):
+        key = (tuple(self.SPECIALS), tuple(self.ALWAYS), bool(parse_special))
+        cached = self._SPEC_CACHE.get(key)
+        if cached is not None:
+            return cached
+        always = set(self.ALWAYS)
+        specials = [(k, s) for k, s in enumerate(self.SPECIALS) if s and (parse_special or s in always)]
+        if not specials:
+            entry = (specials, None)
+        else:
+            starts = re.compile("[" + re.escape("".join(dict.fromkeys(s[0] for _, s in specials))) + "]")
+            entry = (specials, starts)
+        if len(self._SPEC_CACHE) < 64:
+            self._SPEC_CACHE[key] = entry
+        return entry
+
     def encode_marked(self, text, parse_special=False, plain=()):
         """encode() and its resume points (after each special), as strata_tokenizer's for PromptEncoder."""
-        specials = [(k, s) for k, s in enumerate(self.SPECIALS) if s and (parse_special or s in self.ALWAYS)]
-        if not specials:
+        specials, starts = self._compiled_specials(parse_special)
+        if not specials or starts is None:
             return list(text.encode("utf-8")), []
-        starts = re.compile("[" + re.escape("".join(dict.fromkeys(s[0] for _, s in specials))) + "]")
         out, marks, i = [], [], 0
+        has_plain = bool(plain)
         while (m := starts.search(text, i)) is not None:
             pos = m.start()
             if pos > i:
                 out.extend(text[i:pos].encode("utf-8"))
             for k, s in specials:
-                if text.startswith(s, pos) and not any(a <= pos < b for a, b in plain):
+                if text.startswith(s, pos) and (not has_plain or not any(a <= pos < b for a, b in plain)):
                     out.append(256 + k)
                     i = pos + len(s)
                     marks.append((i, len(out)))
@@ -53,12 +72,20 @@ class ByteTokenizer:
         return out, marks
 
     def decode(self, ids, errors="replace"):
+        key = tuple(self.SPECIALS)
+        encoded = self._BYTES_CACHE.get(key)
+        if encoded is None:
+            encoded = tuple(s.encode("utf-8") for s in key)
+            if len(self._BYTES_CACHE) < 32:
+                self._BYTES_CACHE[key] = encoded
         raw = bytearray()
+        append = raw.append
+        extend = raw.extend
         for t in ids:
             if t < 256:
-                raw.append(t)
+                append(t)
             else:
-                raw.extend(self.SPECIALS[t - 256].encode())
+                extend(encoded[t - 256])
         return raw.decode("utf-8", errors=errors)
 
 
@@ -92,6 +119,7 @@ TRACK14_BOOL_FLAG_MAP: dict[str, str] = {
     "enable_json_grammar_mask": "STRATA_MIX_ENABLE_JSON_MASK",
     "enable_json_mask": "STRATA_MIX_ENABLE_JSON_MASK",
 }
+_TRACK14_BOOL_ENV_KEYS: frozenset[str] = frozenset(TRACK14_BOOL_FLAG_MAP.values())
 TRACK14_SAMPLER_PRESETS: tuple[str, ...] = (
     "exact_greedy",
     "code_json",
@@ -213,7 +241,7 @@ def apply_mix_track1_4_env(cfg: dict, env: dict[str, str]) -> dict[str, str]:
     if out.get("STRATA_DRIVE_TEMP") is not None and str(out.get("STRATA_DRIVE_TEMP")).strip():
         raise ValueError("Hard lock violation: STRATA_DRIVE_TEMP must be unset/empty (strict 0-SSD on mix-s).")
 
-    for env_key in set(TRACK14_BOOL_FLAG_MAP.values()):
+    for env_key in _TRACK14_BOOL_ENV_KEYS:
         if env_key in out:
             _parse_track14_bool(out[env_key], env_key)
 
@@ -255,7 +283,7 @@ def matching_tokens(a, b, limit: int, block: int = 4096) -> int:
     """Exact common ID prefix for checkpoints, pinning and RESUME.
 
     A bounded slice enters the native list/tuple equality loop. At most
-    one differing block needs scalar checks, even for mixed types.
+    one differing block needs binary-search + short scalar checks, even for mixed types.
     """
     n = min(limit, len(a), len(b))
     if block <= 0:
@@ -266,15 +294,39 @@ def matching_tokens(a, b, limit: int, block: int = 4096) -> int:
         return n
     if a[0] != b[0]:
         return 0
-    if n == len(a) == len(b) and a == b:
+    if n == 1:
+        return 1
+    same_type = type(a) is type(b)
+    if same_type and n == len(a) == len(b) and a == b:
+        return n
+    if n <= 32:
+        for i in range(1, n):
+            if a[i] != b[i]:
+                return i
         return n
     for start in range(0, n, block):
         end = min(start + block, n)
         left, right = a[start:end], b[start:end]
-        if type(left) is not type(right):
-            left, right = list(left), list(right)
+        if not same_type:
+            if type(left) is not list:
+                left = list(left)
+            if type(right) is not list:
+                right = list(right)
         if left != right:
-            for i in range(start, end):
+            lo, hi = start, end
+            while hi - lo > 32:
+                mid = (lo + hi) >> 1
+                l_half, r_half = a[lo:mid], b[lo:mid]
+                if not same_type:
+                    if type(l_half) is not list:
+                        l_half = list(l_half)
+                    if type(r_half) is not list:
+                        r_half = list(r_half)
+                if l_half == r_half:
+                    lo = mid
+                else:
+                    hi = mid
+            for i in range(lo, hi):
                 if a[i] != b[i]:
                     return i
     return n
@@ -290,9 +342,11 @@ def validate_resume_prefix_extension(
         return 0
     if reported_reused > len(prev_tokens) or reported_reused > len(prompt_tokens):
         return 0
+    if prompt_tokens[reported_reused - 1] != prev_tokens[reported_reused - 1]:
+        return 0
     if matching_tokens(prompt_tokens, prev_tokens, reported_reused) != reported_reused:
         return 0
-    return int(reported_reused)
+    return reported_reused
 
 
 def ensure_rocm_ld_library_path(env: dict[str, str], exe: str | None = None) -> dict[str, str]:
@@ -319,8 +373,10 @@ def ensure_rocm_ld_library_path(env: dict[str, str], exe: str | None = None) -> 
         return out
     existing = [p for p in out.get("LD_LIBRARY_PATH", "").split(":") if p]
     merged: list[str] = []
-    for p in [*candidates, *existing]:
-        if p and p not in merged:
+    seen: set[str] = set()
+    for p in (*candidates, *existing):
+        if p and p not in seen:
+            seen.add(p)
             merged.append(p)
     out["LD_LIBRARY_PATH"] = ":".join(merged)
     return out

@@ -280,6 +280,7 @@ void forget_registered_offsets(void*, const std::vector<uint64_t>&) {}
 #endif
 
 cudaError_t register_range(PinnedArena& arena, void* p, uint64_t n) {
+    if (!p || n == 0) return cudaSuccess;
     const cudaError_t e = pin_register(p, (size_t) n, cudaHostRegisterPortable | cudaHostRegisterMapped);
 #if defined(__linux__)
     if (e == cudaSuccess) {
@@ -553,20 +554,25 @@ PinnedArena::PinnedArena(uint64_t bytes, ByNeed, const std::vector<std::pair<uin
             if (it != selected.end() && it->first < b) b = it->first;
             if (a >= b) continue;
             if (cap > 0 && (sel_total > cap || (b - a) > cap - sel_total)) { capped = true; break; }
-            selected[a] = b;
             sel_total += b - a;
+            // Coalesce contiguous intervals in-place to cut std::map node count, lookup depth, and ioctl count.
+            const bool merge_prev = (it != selected.begin() && std::prev(it)->second == a);
+            const bool merge_next = (it != selected.end() && it->first == b);
+            if (merge_prev && merge_next) {
+                std::prev(it)->second = it->second;
+                selected.erase(it);
+            } else if (merge_prev) {
+                std::prev(it)->second = b;
+            } else if (merge_next) {
+                const uint64_t next_end = it->second;
+                auto next_it = selected.erase(it);
+                selected.emplace_hint(next_it, a, next_end);
+            } else {
+                selected.emplace_hint(it, a, b);
+            }
         }
-        // Coalesce contiguous intervals before hipHostRegister to minimize KFD/IOMMU mapping count and ioctl overhead.
-        // `selected` is already sorted by start offset, so `spans` is sorted and non-overlapping; populate
-        // `pin_ranges` directly without a second std::map tree.
-        std::vector<std::pair<uint64_t, uint64_t>> spans;
-        spans.reserve(selected.size());
-        for (const auto& kv : selected) {
-            if (!spans.empty() && spans.back().second == kv.first) spans.back().second = kv.second;
-            else spans.emplace_back(kv.first, kv.second);
-        }
-        pin_ranges.reserve(spans.size());
-        for (const auto& sp : spans) {
+        pin_ranges.reserve(selected.size());
+        for (const auto& sp : selected) {
             const uint64_t len = sp.second - sp.first;
             if (register_range(*this, (uint8_t*) base + sp.first, len) != cudaSuccess) {
                 (void) cudaGetLastError();
@@ -1047,17 +1053,11 @@ constexpr uint64_t kPinnedZen5CacheLine = 64ULL;
 constexpr uint64_t kPinnedMallCapBytes = 52ULL * 1024ULL * 1024ULL;
 
 inline bool pinned_universal_async_prefetch_enabled() noexcept {
-    static std::atomic<int> cached{-1};
-    int val = cached.load(std::memory_order_relaxed);
-    if (val < 0) {
-        const char* v = std::getenv("STRATA_UNIVERSAL_ASYNC_PREFETCH");
-        val = (v && *v &&
-               (std::strcmp(v, "1") == 0 || std::strcmp(v, "true") == 0 ||
-                std::strcmp(v, "TRUE") == 0 || std::strcmp(v, "on") == 0 ||
-                std::strcmp(v, "ON") == 0)) ? 1 : 0;
-        cached.store(val, std::memory_order_relaxed);
-    }
-    return val != 0;
+    const char* v = std::getenv("STRATA_UNIVERSAL_ASYNC_PREFETCH");
+    if (!v || !*v) return false;
+    return std::strcmp(v, "1") == 0 || std::strcmp(v, "true") == 0 ||
+           std::strcmp(v, "TRUE") == 0 || std::strcmp(v, "on") == 0 ||
+           std::strcmp(v, "ON") == 0;
 }
 
 inline uint64_t align_down_zen5_cl(uint64_t n) {
@@ -1100,26 +1100,32 @@ StreamStats stream_bandwidth(const uint8_t* src, uint64_t bytes, uint64_t chunk,
         uint8_t* const dst[2] = {dst_buf, dst_buf + slot_stride};
         // Warmup pass: each stream exclusively targets dst[idx], so per-stream FIFO order serializes dst[idx] reuse.
         int idx = 0;
+        bool warm_used[2] = {false, false};
         for (uint64_t off = 0; off < bytes && e == cudaSuccess; off += eff_chunk) {
             const uint64_t step = std::min<uint64_t>(eff_chunk, bytes - off);
             e = cudaMemcpyAsync(dst[idx], src + off, (size_t) step, cudaMemcpyHostToDevice, streams[idx]);
+            if (e == cudaSuccess) warm_used[idx] = true;
             idx ^= 1;
         }
         for (int i = 0; i < 2; ++i) {
+            if (!warm_used[i]) continue;
             const cudaError_t se = cudaStreamSynchronize(streams[i]);
             if (e == cudaSuccess && se != cudaSuccess) e = se;
         }
 
         const auto t0 = std::chrono::steady_clock::now();
+        bool timed_used[2] = {false, false};
         for (int it = 0; it < iters && e == cudaSuccess; ++it) {
             for (uint64_t off = 0; off < bytes && e == cudaSuccess; off += eff_chunk) {
                 const uint64_t step = std::min<uint64_t>(eff_chunk, bytes - off);
                 e = cudaMemcpyAsync(dst[idx], src + off, (size_t) step, cudaMemcpyHostToDevice, streams[idx]);
+                if (e == cudaSuccess) timed_used[idx] = true;
                 idx ^= 1;
             }
         }
-        // Always drain BOTH streams before freeing dst_buf, even if an earlier async submit failed.
+        // Always drain every stream that received work before freeing dst_buf, even if a later async submit failed.
         for (int i = 0; i < 2; ++i) {
+            if (!timed_used[i]) continue;
             const cudaError_t se = cudaStreamSynchronize(streams[i]);
             if (e == cudaSuccess && se != cudaSuccess) e = se;
         }
@@ -1148,21 +1154,29 @@ StreamStats stream_bandwidth(const uint8_t* src, uint64_t bytes, uint64_t chunk,
 
     // one untimed pass so the first transfer's page-fault and setup cost is not in the measurement
     cudaError_t e = cudaSuccess;
+    bool warm_launched = false;
     for (uint64_t off = 0; chunk <= bytes - off && e == cudaSuccess; off += chunk) {
         e = cudaMemcpyAsync(dst, src + off, (size_t) chunk, cudaMemcpyHostToDevice, s);
+        if (e == cudaSuccess) warm_launched = true;
     }
-    const cudaError_t se_warm = cudaStreamSynchronize(s);
-    if (e == cudaSuccess && se_warm != cudaSuccess) e = se_warm;
+    if (warm_launched) {
+        const cudaError_t se_warm = cudaStreamSynchronize(s);
+        if (e == cudaSuccess && se_warm != cudaSuccess) e = se_warm;
+    }
 
     const auto t0 = std::chrono::steady_clock::now();
+    bool timed_launched = false;
     for (int it = 0; it < iters && e == cudaSuccess; ++it) {
         for (uint64_t off = 0; chunk <= bytes - off && e == cudaSuccess; off += chunk) {
             e = cudaMemcpyAsync(dst, src + off, (size_t) chunk, cudaMemcpyHostToDevice, s);
+            if (e == cudaSuccess) timed_launched = true;
         }
     }
-    // Always drain stream before freeing dst, even if an earlier async submit failed.
-    const cudaError_t se = cudaStreamSynchronize(s);
-    if (e == cudaSuccess && se != cudaSuccess) e = se;
+    // Always drain stream before freeing dst when work was submitted, even if a later async submit failed.
+    if (timed_launched) {
+        const cudaError_t se = cudaStreamSynchronize(s);
+        if (e == cudaSuccess && se != cudaSuccess) e = se;
+    }
     st.seconds = (e == cudaSuccess)
         ? std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count()
         : -1.0;

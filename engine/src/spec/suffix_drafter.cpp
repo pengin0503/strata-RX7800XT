@@ -120,36 +120,77 @@ inline uint64_t quad_key(int32_t a, int32_t b, int32_t c, int32_t d) noexcept {
     return mix(ab * 0x9E3779B97F4A7C15ull + cd);
 }
 
+// Fast-path open-addressing lookup: compare the 3 actual token IDs first to avoid
+// recomputing two 64-bit mix() hashes on every repeated trigram hit, falling back
+// to full trigram_key() equality so 63-bit hash collisions still share one chain.
+inline uint32_t* find_head_trigram(uint32_t* tab, const int32_t* h, size_t mask,
+                                   uint64_t key, int32_t a, int32_t b, int32_t c) noexcept {
+    for (size_t i = (key >> 1) & mask, probes = 0; probes <= mask; i = (i + 1) & mask, ++probes) {
+        uint32_t& head = tab[i];
+        if (!head) return &head;
+        const size_t hp = head;
+        if ((h[hp] == c && h[hp - 1] == b && h[hp - 2] == a) ||
+            trigram_key(h[hp - 2], h[hp - 1], h[hp]) == key) {
+            return &head;
+        }
+    }
+    return nullptr;  // full table, new key
+}
+
 template <typename TokAt>
 int match_plain(const uint32_t* pos, int n_pos, const TokAt& tok_at, size_t cur,
                 int min_match, int max_match, int max_k, int32_t* out, int& last_match,
                 bool repeat_committed = false, bool* repeated = nullptr, const int32_t* history = nullptr) noexcept {
     last_match = 0;
-    if (pos == nullptr || out == nullptr || max_k <= 0) return 0;
+    if (pos == nullptr || out == nullptr || max_k <= 0 || min_match > max_match) return 0;
     const int ways = std::clamp(n_pos, 0, kCandidateCap);
+    const int eff_min = std::max(min_match, 1);
     size_t best_end = 0;
     int best_len = 0;
+    const int32_t cur_tok = history ? history[cur] : tok_at(cur);
     for (int w = 0; w < ways; ++w) {
         const size_t p = pos[w];
         if (p >= cur) continue;                             // the current suffix itself
-        // End positions descend; older candidates cannot beat this length.
-        if (p < static_cast<size_t>(best_len)) break;
-        if (tok_at(p) != tok_at(cur)) continue;
-        // The native 64-token cap occurs frequently when copying code.
-        // Compare complete, committed spans only. A partial match still
-        // needs its exact length, and pending draft IDs are not contiguous.
-        if (history && max_match == 64 && p >= 63 &&
-            std::memcmp(history + p - 63, history + cur - 63, 64 * sizeof(int32_t)) == 0) {
-            best_len = 64;
-            best_end = p;
-            break;
+        // End positions descend; older candidates cannot beat best_len or reach min_match.
+        const int need = std::max(best_len + 1, eff_min);
+        if (p + 1 < static_cast<size_t>(need)) break;
+        const size_t check_off = static_cast<size_t>(need - 1);
+        if (history) {
+            if (history[p] != cur_tok) continue;
+            if (history[p - check_off] != history[cur - check_off]) continue;
+            // Full-cap fast path (commonly 32 or 64 tokens when copying code/prose).
+            // Compare complete, committed spans only; pending draft IDs are not contiguous.
+            if (max_match >= 16 && p + 1 >= static_cast<size_t>(max_match) &&
+                std::memcmp(history + p - static_cast<size_t>(max_match - 1),
+                            history + cur - static_cast<size_t>(max_match - 1),
+                            static_cast<size_t>(max_match) * sizeof(int32_t)) == 0) {
+                best_len = max_match;
+                best_end = p;
+                break;
+            }
+            const int limit = static_cast<int>(std::min<size_t>(static_cast<size_t>(max_match), p + 1));
+            const int32_t* const hp = history + p;
+            const int32_t* const hc = history + cur;
+            int len = 1;
+            while (len + 2 <= limit) {
+                uint64_t vp = 0, vc = 0;
+                std::memcpy(&vp, hp - len - 1, sizeof(uint64_t));
+                std::memcpy(&vc, hc - len - 1, sizeof(uint64_t));
+                if (vp != vc) break;
+                len += 2;
+            }
+            while (len < limit && hp[-len] == hc[-len]) ++len;
+            if (len > best_len) { best_len = len; best_end = p; }   // most recent first, so ties keep the newer
+        } else {
+            if (tok_at(p) != cur_tok) continue;
+            if (tok_at(p - check_off) != tok_at(cur - check_off)) continue;
+            int len = 1;
+            while (len < max_match && static_cast<size_t>(len) <= p &&
+                   tok_at(p - static_cast<size_t>(len)) == tok_at(cur - static_cast<size_t>(len))) {
+                ++len;
+            }
+            if (len > best_len) { best_len = len; best_end = p; }   // most recent first, so ties keep the newer
         }
-        int len = 1;
-        while (len < max_match && static_cast<size_t>(len) <= p &&
-               tok_at(p - static_cast<size_t>(len)) == tok_at(cur - static_cast<size_t>(len))) {
-            ++len;
-        }
-        if (len > best_len) { best_len = len; best_end = p; }   // most recent first, so ties keep the newer
         if (best_len == max_match) break;
     }
     if (best_len < min_match) return 0;
@@ -182,11 +223,17 @@ int match_consensus(const uint32_t* pos, int n_pos, const TokAt& tok_at, size_t 
     size_t ends[kCandidateCap];
     int lens[kCandidateCap];
     int m = 0;
+    const int32_t cur_tok = tok_at(cur);
+    const size_t min_off = min_match > 1 ? static_cast<size_t>(min_match - 1) : 0;
     for (int w = 0; w < ways; ++w) {
         const size_t p = pos[w];
         if (p >= cur) continue;
         if (p + 1 < static_cast<size_t>(min_match)) break; // all remaining ends are older
-        int len = 0;
+        if (min_match > 0) {
+            if (tok_at(p) != cur_tok) continue;
+            if (min_off > 0 && tok_at(p - min_off) != tok_at(cur - min_off)) continue;
+        }
+        int len = min_match > 0 ? 1 : 0;
         while (len < max_match && static_cast<size_t>(len) <= p &&
                tok_at(p - static_cast<size_t>(len)) == tok_at(cur - static_cast<size_t>(len))) {
             ++len;
@@ -199,14 +246,16 @@ int match_consensus(const uint32_t* pos, int n_pos, const TokAt& tok_at, size_t 
         for (; k < max_k; ++k) {
             const size_t a = ends[0] + 1 + static_cast<size_t>(k);
             const size_t b = ends[1] + 1 + static_cast<size_t>(k);
-            if (a > cur || b > cur || tok_at(a) != tok_at(b)) break;
+            if (a > cur || b > cur) break;
+            const int32_t ta = tok_at(a);
+            if (ta != tok_at(b)) break;
             bool ok = true;
             for (int j = 2; j < m && ok; ++j) {
                 const size_t c2 = ends[j] + 1 + static_cast<size_t>(k);
-                ok = c2 <= cur && tok_at(c2) == tok_at(a);
+                ok = c2 <= cur && tok_at(c2) == ta;
             }
             if (!ok) break;
-            out[k] = tok_at(a);
+            out[k] = ta;
         }
         if (k > 0) { last_match = std::min(lens[0], lens[1]); return k; }
     }
@@ -263,12 +312,7 @@ int numeric_progression_draft_span(const int32_t* h, int n, int d0, int max_k, i
     auto sep_eq = [&](int a, int b) noexcept {
         const int la = sep_len(a);
         if (la != sep_len(b)) return false;
-        const int sa = segs[a].e;
-        const int sb = segs[b].e;
-        for (int j = 0; j < la; ++j) {
-            if (h[sa + j] != h[sb + j]) return false;
-        }
-        return true;
+        return la == 0 || std::memcmp(h + segs[a].e, h + segs[b].e, static_cast<size_t>(la) * sizeof(int32_t)) == 0;
     };
 
     int32_t stack_toks[kStackToksCap];
@@ -366,7 +410,7 @@ int numeric_progression_draft_span(const int32_t* h, int n, int d0, int max_k, i
         }
 
         if (n_toks <= 0) continue;
-        for (int i = 0; i < n_toks; ++i) out[i] = toks[i];
+        std::memcpy(out, toks, static_cast<size_t>(n_toks) * sizeof(int32_t));
         return n_toks;
     }
     return 0;
@@ -568,7 +612,7 @@ SuffixDrafter::CandidateView SuffixDrafter::candidates(int32_t a, int32_t b, int
         return {pos, n};
     }
     if (auto_sam_.empty()) {
-        const auto* head = find_head(trigram_key(b, c, d));
+        const auto* head = find_head_trigram(table_.data(), hist_.data(), mask_, trigram_key(b, c, d), b, c, d);
         return recent(head ? *head : 0, WAYS, pos);
     }
     const AutoPair& pair = auto_sam_[quad_key(a, b, c, d) & mask_];
@@ -660,28 +704,45 @@ void SuffixDrafter::append_ids(const T* tokens, size_t n) {
     if (n == 1) hist_.push_back(static_cast<int32_t>(*tokens));
     else hist_.insert(hist_.end(), tokens, tokens + n);
     if (!table_.empty()) {
-        if (previous_.size() < 2) previous_.resize(std::min<size_t>(2, hist_.size()), 0);
+        uint32_t* const tab = table_.data();
+        const int32_t* const h = hist_.data();
+        const size_t mask = mask_;
+        const size_t hist_sz = hist_.size();
+        // Common decode hot path: single accepted token appended past the 2-token preamble.
+        if (n == 1 && first >= 2 && first <= UINT32_MAX) {
+            const int32_t a = h[first - 2], b = h[first - 1], c = h[first];
+            auto* head = find_head_trigram(tab, h, mask, trigram_key(a, b, c), a, b, c);
+            previous_.push_back(head ? *head : 0u);
+            if (head) *head = static_cast<uint32_t>(first);
+            return;
+        }
+        const size_t prev_target = std::min<size_t>(hist_sz, static_cast<size_t>(UINT32_MAX) + 1);
+        if (previous_.size() < prev_target) previous_.resize(prev_target, 0u);
+        uint32_t* const prev_data = previous_.data();
         // Resolve keys in small ordered batches. The table can be much
         // larger than L2: warm home buckets while hashing later trigrams,
         // but never publish a link until its predecessors are committed.
-        const auto publish = [&](size_t end, uint64_t key) {
-            auto* head = find_head(key);
-            previous_.push_back(head ? *head : 0);
+        const auto publish = [&](size_t end, uint64_t key) noexcept {
+            auto* head = find_head_trigram(tab, h, mask, key, h[end - 2], h[end - 1], h[end]);
+            prev_data[end] = head ? *head : 0u;
             if (head) *head = static_cast<uint32_t>(end);
         };
         size_t end = std::max<size_t>(first, 2);
 #if defined(__GNUC__) || defined(__clang__)
         constexpr size_t kGroup = 32;
-        for (; end + kGroup <= hist_.size() && end <= UINT32_MAX - (kGroup - 1); end += kGroup) {
+        for (; end + kGroup <= hist_sz && end <= UINT32_MAX - (kGroup - 1); end += kGroup) {
             uint64_t keys[kGroup];
             for (size_t k = 0; k < kGroup; ++k) {
-                keys[k] = key_at(end + k);
-                __builtin_prefetch(table_.data() + ((keys[k] >> 1) & mask_), 1, 2);
+                const size_t e = end + k;
+                keys[k] = trigram_key(h[e - 2], h[e - 1], h[e]);
+                __builtin_prefetch(tab + ((keys[k] >> 1) & mask), 1, 2);
             }
             for (size_t k = 0; k < kGroup; ++k) publish(end + k, keys[k]);
         }
 #endif
-        for (; end < hist_.size() && end <= UINT32_MAX; ++end) publish(end, key_at(end));
+        for (; end < hist_sz && end <= UINT32_MAX; ++end) {
+            publish(end, trigram_key(h[end - 2], h[end - 1], h[end]));
+        }
         return;
     }
     if (!auto_sam_.empty()) {

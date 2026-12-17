@@ -16,7 +16,21 @@ export const DEFAULT_MAX_WRITABLE_BYTES = 256 * 1024; // 256 KiB per-client hard
 export const DEFAULT_MAX_CONSECUTIVE_DROPS = 32;
 export const DEFAULT_MAX_SSE_CLIENTS = 64;
 
+const SSE_NEWLINE_RE = /[\r\n]+/g;
+const SSE_LINE_SPLIT_RE = /\r\n|\r|\n/;
+const UNSERIALIZABLE_SSE_PAYLOAD = '{"error":"unserializable_sse_payload"}';
+
+function sanitizeSseHeaderValue(value) {
+  const s = typeof value === 'string' ? value : String(value);
+  if (!s.includes('\n') && !s.includes('\r')) return s;
+  return s.replace(SSE_NEWLINE_RE, ' ');
+}
+
 function parseBoundedNonNegativeInt(value, fallback) {
+  if (typeof value === 'number') {
+    if (value >= 0 && Number.isFinite(value)) return Math.floor(value);
+    return fallback;
+  }
   if (value === null || value === undefined || value === '') return fallback;
   const n = Number(value);
   if (!Number.isFinite(n) || n < 0) return fallback;
@@ -83,15 +97,15 @@ export function isResWritable(res) {
  *   - Splits multi-line string payloads into compliant `data: ...` lines.
  */
 export function formatSseFrame(event, data, options = {}) {
-  const { id, retry } = options && typeof options === 'object' ? options : {};
+  const safeOpts = options && typeof options === 'object' ? options : null;
+  const id = safeOpts?.id;
+  const retry = safeOpts?.retry;
   let frame = '';
   if (id !== undefined && id !== null) {
-    const safeId = String(id).replace(/[\r\n]+/g, ' ');
-    frame += `id: ${safeId}\n`;
+    frame += `id: ${sanitizeSseHeaderValue(id)}\n`;
   }
   if (event !== undefined && event !== null && event !== '') {
-    const safeEvent = String(event).replace(/[\r\n]+/g, ' ');
-    frame += `event: ${safeEvent}\n`;
+    frame += `event: ${sanitizeSseHeaderValue(event)}\n`;
   }
   if (Number.isInteger(retry) && retry >= 0) {
     frame += `retry: ${retry}\n`;
@@ -103,18 +117,14 @@ export function formatSseFrame(event, data, options = {}) {
     try {
       serialized = JSON.stringify(data ?? null) ?? 'null';
     } catch {
-      serialized = JSON.stringify({ error: 'unserializable_sse_payload' });
+      serialized = UNSERIALIZABLE_SSE_PAYLOAD;
     }
   }
   if (!serialized.includes('\n') && !serialized.includes('\r')) {
     return `${frame}data: ${serialized}\n\n`;
   }
-  const lines = serialized.split(/\r\n|\r|\n/);
-  for (let i = 0; i < lines.length; i++) {
-    frame += `data: ${lines[i]}\n`;
-  }
-  frame += '\n';
-  return frame;
+  const lines = serialized.split(SSE_LINE_SPLIT_RE);
+  return `${frame}data: ${lines.join('\ndata: ')}\n\n`;
 }
 
 /** Returns a read-only diagnostic snapshot of backpressure counters for `res`. */
@@ -175,12 +185,11 @@ function attachDrainListener(res, state, onDrain) {
 export function writeSseEvent(res, event, data, options = {}) {
   const safeOpts = options && typeof options === 'object' ? options : {};
   const {
-    id,
-    retry,
     onDrain = null,
     onDrop = null,
     onEvict = null,
     _preformattedFrame = null,
+    _preformattedByteLength = null,
   } = safeOpts;
   const maxWritableBytes = parseBoundedNonNegativeInt(
     safeOpts.maxWritableBytes,
@@ -261,7 +270,7 @@ export function writeSseEvent(res, event, data, options = {}) {
 
   const frame = typeof _preformattedFrame === 'string'
     ? _preformattedFrame
-    : formatSseFrame(event, data, { id, retry });
+    : formatSseFrame(event, data, safeOpts);
   let writeResult;
   try {
     writeResult = res.write(frame);
@@ -282,7 +291,10 @@ export function writeSseEvent(res, event, data, options = {}) {
   }
 
   state.writtenCount += 1;
-  state.bytesWritten += Buffer.byteLength(frame, 'utf8');
+  state.bytesWritten +=
+    typeof _preformattedByteLength === 'number'
+      ? _preformattedByteLength
+      : Buffer.byteLength(frame, 'utf8');
   state.consecutiveDrops = 0;
 
   if (writeResult === false) {
@@ -483,7 +495,14 @@ export function createSseStream(req, res, options = {}) {
     heartbeatTimer.unref?.();
   }
 
-  function send(event, data, sendOpts = {}) {
+  const defaultSendOpts = {
+    maxWritableBytes,
+    maxConsecutiveDrops,
+    onDrop,
+    onEvict,
+  };
+
+  function send(event, data, sendOpts) {
     if (isClosed) {
       const bp = getSseBackpressureState(res);
       return {
@@ -499,13 +518,11 @@ export function createSseStream(req, res, options = {}) {
       };
     }
 
-    const result = writeSseEvent(res, event, data, {
-      maxWritableBytes,
-      maxConsecutiveDrops,
-      onDrop,
-      onEvict,
-      ...sendOpts,
-    });
+    const effectiveOpts =
+      sendOpts && typeof sendOpts === 'object'
+        ? { ...defaultSendOpts, ...sendOpts }
+        : defaultSendOpts;
+    const result = writeSseEvent(res, event, data, effectiveOpts);
 
     if (result.closed) {
       close(result.reason);
@@ -540,7 +557,7 @@ export function createSseStream(req, res, options = {}) {
       }
       return false;
     }
-    const safeLine = String(text).replace(/[\r\n]+/g, ' ');
+    const safeLine = sanitizeSseHeaderValue(text);
     try {
       const ok = res.write(`: ${safeLine}\n\n`);
       if (ok === false) {
@@ -640,11 +657,26 @@ export function createSseHub(options = {}) {
     }
     const safeSendOpts = sendOpts && typeof sendOpts === 'object' ? sendOpts : {};
     const sharedFrame = formatSseFrame(event, data, safeSendOpts);
-    const mergedOpts = { ...safeSendOpts, _preformattedFrame: sharedFrame };
+    const sharedByteLength = Buffer.byteLength(sharedFrame, 'utf8');
+    const mergedOpts = {
+      ...safeSendOpts,
+      _preformattedFrame: sharedFrame,
+      _preformattedByteLength: sharedByteLength,
+    };
     let sent = 0;
     let dropped = 0;
     let closed = 0;
     let evicted = 0;
+    if (streams.size === 1) {
+      const stream = streams.values().next().value;
+      const result = stream.send(event, data, mergedOpts);
+      if (result.written) sent = 1;
+      if (result.dropped) dropped = 1;
+      if (result.closed) closed = 1;
+      if (result.evicted) evicted = 1;
+      if (stream.closed) streams.delete(stream);
+      return { sent, dropped, closed, evicted, activeClients: streams.size };
+    }
     for (const stream of [...streams]) {
       const result = stream.send(event, data, mergedOpts);
       if (result.written) sent += 1;

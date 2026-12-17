@@ -25,6 +25,7 @@ if sys.platform == "win32":
 
 import collections
 import base64
+import functools
 import hashlib
 from pathlib import Path
 import json
@@ -91,6 +92,13 @@ class McpSessionGone(McpError):
 _SESSION_WORD = re.compile(r"\bsession", re.I)
 _GONE_WORD = re.compile(r"unknown|invalid|expired|not found|no valid|missing|terminated|reinitiali[sz]e", re.I)
 _CLEAN_NAME_RE = re.compile(r"[^A-Za-z0-9_-]")
+_HEADER_CTRL_RE = re.compile(r"[\r\n\0]")
+_JSON_SEPARATORS = (",", ":")
+_IMAGE_TYPES = {
+    "image/png": ("png", b"\x89PNG\r\n\x1a\n"),
+    "image/jpeg": ("jpg", b"\xff\xd8\xff"),
+    "image/webp": ("webp", b"RIFF"),
+}
 
 
 class _HttpOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -123,7 +131,7 @@ def _session_gone_text(body: str) -> bool:
         parsed = json.loads(body)
     except ValueError:
         return False
-    for m in parsed if isinstance(parsed, list) else [parsed]:
+    for m in parsed if isinstance(parsed, list) else (parsed,):
         if isinstance(m, dict) and isinstance(m.get("error"), dict) and _session_gone_error(m["error"]):
             return True
     return False
@@ -137,11 +145,19 @@ def _check_cancel(cancel: threading.Event | None) -> None:
 def _wait(slot: _Slot, timeout: float, cancel: threading.Event | None, what: str):
     """Wait for a response, checking the chat's stop button and the deadline a few times a second."""
     timeout = _valid_timeout(timeout)
-    deadline = time.monotonic() + timeout
-    while not slot.done.wait(0.05):
-        _check_cancel(cancel)
-        if time.monotonic() > deadline:
+    if cancel is None:
+        if not slot.done.wait(timeout):
             raise McpTimeout(f"{what} timed out after {timeout:g} s")
+    else:
+        deadline = time.monotonic() + timeout
+        while True:
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                _check_cancel(cancel)
+                raise McpTimeout(f"{what} timed out after {timeout:g} s")
+            if slot.done.wait(0.05 if rem > 0.05 else rem):
+                break
+            _check_cancel(cancel)
     _check_cancel(cancel)  # a response and Stop may arrive together
     if slot.error:
         raise slot.error
@@ -245,7 +261,7 @@ class StdioTransport:
             except ValueError:                           # a server that prints to stdout; the spec forbids it
                 self.stderr.append(line)
                 continue
-            for m in msg if isinstance(msg, list) else [msg]:
+            for m in msg if isinstance(msg, list) else (msg,):
                 if isinstance(m, dict):
                     self._dispatch(m)
         self.ended = True
@@ -285,7 +301,7 @@ class StdioTransport:
         p = self.proc
         if p is None or p.stdin is None:
             raise McpError(f"the server stopped{self._tail()}")
-        data = json.dumps(msg, ensure_ascii=False).encode("utf-8") + b"\n"
+        data = json.dumps(msg, ensure_ascii=False, separators=_JSON_SEPARATORS).encode("utf-8") + b"\n"
         try:
             with self.write_lock:
                 _check_cancel(cancel)
@@ -387,9 +403,15 @@ class HttpTransport:
         self.headers = {}
         for k, v in (cfg.get("headers") or {}).items():
             ks, vs = str(k), str(v)
-            if any(c in ks or c in vs for c in ("\r", "\n", "\0")):
+            if _HEADER_CTRL_RE.search(ks) or _HEADER_CTRL_RE.search(vs):
                 raise McpError(f"invalid control character in MCP HTTP header {ks!r}")
             self.headers[ks] = vs
+        self._base_headers = {
+            "Content-Type": "application/json",
+            "Accept": "application/json, text/event-stream",
+            "User-Agent": "strata",
+            **self.headers,
+        }
         self.session = None
         self.protocol = None                             # sent as MCP-Protocol-Version once negotiated
         self.next_id = 0
@@ -403,8 +425,7 @@ class HttpTransport:
         return self.broken is None
 
     def _headers(self) -> dict:
-        h = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream",
-             "User-Agent": "strata", **self.headers}
+        h = dict(self._base_headers)
         if self.session:
             h["Mcp-Session-Id"] = self.session
         if self.protocol:
@@ -417,8 +438,12 @@ class HttpTransport:
 
     def _post(self, msg: dict, rid, timeout: float, slot: _Slot | None, cancel: threading.Event | None = None):
         try:
-            req = urllib.request.Request(self.url, data=json.dumps(msg, ensure_ascii=False).encode("utf-8"),
-                                         headers=self._headers(), method="POST")
+            req = urllib.request.Request(
+                self.url,
+                data=json.dumps(msg, ensure_ascii=False, separators=_JSON_SEPARATORS).encode("utf-8"),
+                headers=self._headers(),
+                method="POST",
+            )
             if slot is not None:
                 with self.lock:
                     _check_cancel(cancel)
@@ -426,7 +451,7 @@ class HttpTransport:
             with self._http_opener().open(req, timeout=timeout) as r:
                 if r.headers.get("Mcp-Session-Id"):
                     sid = str(r.headers["Mcp-Session-Id"])
-                    if not any(c in sid for c in ("\r", "\n", "\0")):
+                    if not _HEADER_CTRL_RE.search(sid):
                         self.session = sid
                 if slot is None:                         # a notification: 202, nothing to read
                     return
@@ -439,7 +464,7 @@ class HttpTransport:
                         raise McpError("the server's response exceeded the size limit")
                     found = None
                     parsed = json.loads(body) if body.strip() else None
-                    for m in parsed if isinstance(parsed, list) else [parsed]:
+                    for m in parsed if isinstance(parsed, list) else (parsed,):
                         if isinstance(m, dict) and m.get("id") == rid and "method" not in m:
                             found = m
                 if found is None:
@@ -507,7 +532,7 @@ class HttpTransport:
             m = json.loads("\n".join(data))
         except ValueError:
             return None
-        for x in m if isinstance(m, list) else [m]:
+        for x in m if isinstance(m, list) else (m,):
             if isinstance(x, dict) and x.get("id") == rid and "method" not in x:
                 return x
         return None
@@ -604,7 +629,7 @@ class McpServer:
                     if "code -32601" in str(e) and not tools:   # a server without tools (prompts/resources only)
                         break
                     raise
-                tools += [x for x in page.get("tools") or [] if isinstance(x, dict) and x.get("name")]
+                tools.extend(x for x in page.get("tools") or () if isinstance(x, dict) and x.get("name"))
                 cursor = page.get("nextCursor")
                 if not cursor:
                     break
@@ -695,13 +720,12 @@ def cache_images(result, directory):
         return []
     images = []
     directory = Path(directory)
-    types = {"image/png": ("png", b"\x89PNG\r\n\x1a\n"), "image/jpeg": ("jpg", b"\xff\xd8\xff"),
-             "image/webp": ("webp", b"RIFF")}
-    for block in result.get("content") or []:
+    dir_ready = False
+    for block in result.get("content") or ():
         if not isinstance(block, dict):
             continue
         mime = block.get("mimeType")
-        if block.get("type") != "image" or mime not in types or len(images) >= 4:
+        if block.get("type") != "image" or mime not in _IMAGE_TYPES or len(images) >= 4:
             continue
         encoded = block.get("data")
         if not isinstance(encoded, str) or len(encoded) > 24_000_000:
@@ -710,10 +734,12 @@ def cache_images(result, directory):
             data = base64.b64decode(encoded, validate=True)
         except (ValueError, TypeError):
             continue
-        ext, magic = types[mime]
+        ext, magic = _IMAGE_TYPES[mime]
         if not data.startswith(magic) or (ext == "webp" and data[8:12] != b"WEBP"):
             continue
-        directory.mkdir(parents=True, exist_ok=True)
+        if not dir_ready:
+            directory.mkdir(parents=True, exist_ok=True)
+            dir_ready = True
         name = hashlib.sha256(data).hexdigest() + "." + ext
         target = directory / name
         if not target.exists():
@@ -727,8 +753,13 @@ def cache_images(result, directory):
     return images
 
 
+@functools.lru_cache(maxsize=512)
+def _clean_str(text: str) -> str:
+    return _CLEAN_NAME_RE.sub("_", text) or "x"
+
+
 def _clean(name: str) -> str:
-    return _CLEAN_NAME_RE.sub("_", str(name)) or "x"
+    return _clean_str(name if isinstance(name, str) else str(name))
 
 
 class McpHub:
@@ -740,6 +771,8 @@ class McpHub:
         self.servers = {name: McpServer(name, cfg, self.settings) for name, cfg in servers.items()}
         self.threads: list[threading.Thread] = []
         self._routes: dict[str, tuple[McpServer, str]] = {}
+        self._routes_sig: tuple | None = None
+        self._template_tools_cache: tuple[dict, ...] | None = None
 
     def start(self, wait: bool = False):
         """Start every server on its own thread (npx may download a package first: that must not delay the chat)."""
@@ -756,42 +789,58 @@ class McpHub:
         for t in self.threads:
             t.join(None if end is None else max(0.0, end - time.monotonic()))
 
+    def _routes_signature(self) -> tuple:
+        return tuple((s.status, id(s.tools), len(s.tools)) for s in self.servers.values())
+
     def routes(self) -> dict[str, tuple[McpServer, str]]:
         """tool name the model sees -> (server, the tool's own name).  A server that stopped after it was ready keeps
         its tools here: a call starts it again."""
+        sig = self._routes_signature()
+        if sig == self._routes_sig:
+            return self._routes
         out = {}
         for s in self.servers.values():
             if s.status not in ("ready", "stopped"):
                 continue
+            prefix = _clean(s.name) + "__"
             for t in s.tools:
-                name = f"{_clean(s.name)}__{_clean(t['name'])}"[:64]
+                tname = t["name"]
+                name = (prefix + _clean(tname))[:64]
                 n = 2
                 while name in out:                       # two names that differ only in cleaned characters
                     name = f"{name[:60]}_{n}"
                     n += 1
-                out[name] = (s, t["name"])
+                out[name] = (s, tname)
         self._routes = out
+        self._routes_sig = sig
+        self._template_tools_cache = None
         return out
 
     def template_tools(self, exclude=()) -> list[dict]:
         """The tools in the chat template's form ({name, description, parameters}); `exclude`: names the request
         brought itself (those win)."""
-        out = []
-        by_server: dict[int, dict[str, dict]] = {}
-        for name, (s, tool) in self.routes().items():
-            if name in exclude:
-                continue
-            tmap = by_server.get(id(s))
-            if tmap is None:
-                tmap = {x["name"]: x for x in list(s.tools) if isinstance(x, dict) and x.get("name")}
-                by_server[id(s)] = tmap
-            t = tmap.get(tool)
-            if t is None:
-                continue
-            schema = t.get("inputSchema") if isinstance(t.get("inputSchema"), dict) else {}
-            out.append({"name": name, "description": str(t.get("description") or t.get("title") or ""),
-                        "parameters": schema or {"type": "object", "properties": {}}})
-        return out
+        routes = self.routes()
+        cached = self._template_tools_cache
+        if cached is None:
+            built = []
+            by_server: dict[int, dict[str, dict]] = {}
+            for name, (s, tool) in routes.items():
+                tmap = by_server.get(id(s))
+                if tmap is None:
+                    tmap = {x["name"]: x for x in list(s.tools) if isinstance(x, dict) and x.get("name")}
+                    by_server[id(s)] = tmap
+                t = tmap.get(tool)
+                if t is None:
+                    continue
+                schema = t.get("inputSchema") if isinstance(t.get("inputSchema"), dict) else {}
+                built.append({"name": name, "description": str(t.get("description") or t.get("title") or ""),
+                              "parameters": schema or {"type": "object", "properties": {}}})
+            cached = tuple(built)
+            self._template_tools_cache = cached
+        if not exclude:
+            return [dict(t) for t in cached]
+        exclude_set = exclude if isinstance(exclude, (set, frozenset)) else set(exclude)
+        return [dict(t) for t in cached if t["name"] not in exclude_set]
 
     def openai_tools(self) -> list[dict]:
         return [{"type": "function", "function": t} for t in self.template_tools()]
@@ -841,9 +890,17 @@ class McpHub:
     def status(self) -> dict:
         """GET /mcp: every server, its state and its tools (for the web app)."""
         routes = self.routes()
+        names_by_server: dict[int, dict[str, str]] = {}
+        for n, (srv, tool) in routes.items():
+            sid = id(srv)
+            mapping = names_by_server.get(sid)
+            if mapping is None:
+                mapping = {}
+                names_by_server[sid] = mapping
+            mapping[tool] = n
         servers = []
         for s in self.servers.values():
-            names = {tool: n for n, (srv, tool) in routes.items() if srv is s}
+            names = names_by_server.get(id(s)) or {}
             servers.append({"name": s.name, "transport": s.kind, "status": s.status, "error": s.error,
                             "info": s.info,
                             "tools": [{"name": names.get(t["name"], t["name"]), "tool": t["name"],

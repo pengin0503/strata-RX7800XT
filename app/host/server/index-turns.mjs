@@ -4,7 +4,7 @@
  */
 import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import { spawn } from 'node:child_process';
-import { join, relative, resolve } from 'node:path';
+import { join, resolve } from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { tuningDir } from './platform-paths.mjs';
 import { resolvePython } from './python-resolver.mjs';
@@ -22,6 +22,106 @@ import { combineAbortSignals, safeParseJsonObject, safeSseWrite } from './index-
 export const SYSTEM_PROMPT = `You are Strata, a local inference assistant running entirely on this computer.
 Answer plainly and briefly. Use only tools actually offered to you. Ask for file content when no file tool is available.
 Say when you do not know. Never claim to have done something you have not done.`;
+
+const BUNDLED_SKILLS = Object.freeze([
+  Object.freeze({
+    id: 'commit-messages',
+    body: `Write the commit message for the staged change.
+
+Subject line: conventional commits, imperative mood, at most 72 characters.
+Body: one paragraph explaining why the change was made, not what changed —
+the diff already says what changed. Wrap at 72 columns.
+
+If the diff contains more than one unrelated change, say so instead of
+inventing a single narrative for it.`,
+    name: 'Commit messages',
+    description: 'Writes conventional-commit messages from a diff, with a scope line and a why-paragraph.',
+    source: 'bundled',
+    enabled: true,
+    triggers: Object.freeze(['commit', 'git message', 'stage these changes']),
+    sizeKb: 3.2,
+  }),
+  Object.freeze({
+    id: 'code-review',
+    body: `Review the code that follows and report findings.
+
+Correctness first: wrong results, unhandled cases, races, resource leaks.
+Then security. Then clarity. Style last, and only where it hides a bug.
+
+For each finding give the line, what is wrong, and what would fix it. If the
+code is fine, say that plainly rather than inventing minor notes to seem
+useful. Never restate what the code does.`,
+    name: 'Code review',
+    description: 'Reviews a file or diff for correctness first, style second, and reports findings with line numbers.',
+    source: 'bundled',
+    enabled: true,
+    triggers: Object.freeze(['review this', 'find bugs', 'check my code']),
+    sizeKb: 5.6,
+  }),
+  Object.freeze({
+    id: 'release-notes',
+    body: `Turn the merged commits into release notes a user would understand.
+
+Group by Feature, Fix, and Breaking change. Write for someone who uses the
+product, not someone who wrote it: no commit hashes, no internal file names,
+no "refactored X".
+
+Omit anything with no user-visible effect. If nothing user-visible shipped,
+say so in one line rather than padding.`,
+    name: 'Release notes',
+    description: 'Turns merged commits into user-facing release notes grouped by feature, fix and breaking change.',
+    source: 'bundled',
+    enabled: false,
+    triggers: Object.freeze(['release notes', 'changelog', 'what shipped']),
+    sizeKb: 2.8,
+  }),
+  Object.freeze({
+    id: 'hardware-report',
+    body: `Explain what this machine can run, in plain language.
+
+Lead with the verdict: which model classes will run comfortably, which will be
+tight, which will not fit. Then the evidence — CPU, accelerator, memory — in
+that order of importance to the reader.
+
+Avoid jargon a non-technical person would not know: "unified memory", not
+"UMA"; "graphics memory", not "VRAM". Give sizes in GB and say what they mean
+for the choice being made.`,
+    name: 'Hardware report',
+    description: 'Explains what this machine can run, in plain language, from the detected CPU, GPU and memory.',
+    source: 'bundled',
+    enabled: true,
+    triggers: Object.freeze(['can this run', 'my hardware', 'how fast']),
+    sizeKb: 2.1,
+  }),
+]);
+
+const SKIP_DIRS = new Set(['node_modules', '.git', '.npm-cache', '.strata', '.shots', 'dist', '.vite', '__pycache__', '.cache']);
+const TERMINAL_TRIAL_PHASES = new Set(['completed', 'cancelled', 'failed', 'interrupted']);
+const HYPHEN_GLOBAL_RE = /-/g;
+const FIRST_CHAR_RE = /^./;
+const READABLE_EXT_RE = /\.(md|txt|json|ts|tsx|mjs|js|css)$/;
+const UA_CURL_RE = /curl/i;
+const UA_PYTHON_RE = /python|httpx|requests/i;
+const UA_NODE_RE = /node|undici|axios/i;
+const UA_STRATA_RE = /strata/i;
+const HTTP_ERR_RE = /HTTP [45]\d\d/;
+const GOAL_CMD_RE = /^\/goal(?:\s+([\s\S]*))?$/i;
+const PLAN_CMD_RE = /^\/plan(?:\s+([\s\S]*))?$/i;
+const RESEARCH_CMD_RE = /^\/research(?:\s+([\s\S]*))?$/i;
+const COMPACT_CMD_RE = /^\/compact\s*$/i;
+const JOB_ID_HEX_RE = /^[0-9a-f]{8,64}$/;
+
+function lastNonEmptyLine(text) {
+  let end = text.length;
+  while (end > 0) {
+    const ch = text.charCodeAt(end - 1);
+    if (ch === 10 || ch === 13 || ch === 32 || ch === 9) end--;
+    else break;
+  }
+  if (end === 0) return '';
+  const nl = text.lastIndexOf('\n', end - 1);
+  return nl >= 0 ? text.slice(nl + 1, end) : text.slice(0, end);
+}
 
 export function createTurnSubsystem(ctx) {
   const {
@@ -112,119 +212,64 @@ const AGENT_SKILLS = join(store.DATA_DIR, 'agent', 'skills-live');
 const skillFolders = new Map();
 
 function skills() {
-  const bundled = [
-    {
-      id: 'commit-messages',
-      body: `Write the commit message for the staged change.
-
-Subject line: conventional commits, imperative mood, at most 72 characters.
-Body: one paragraph explaining why the change was made, not what changed —
-the diff already says what changed. Wrap at 72 columns.
-
-If the diff contains more than one unrelated change, say so instead of
-inventing a single narrative for it.`,
-      name: 'Commit messages',
-      description: 'Writes conventional-commit messages from a diff, with a scope line and a why-paragraph.',
-      source: 'bundled',
-      enabled: true,
-      triggers: ['commit', 'git message', 'stage these changes'],
-      sizeKb: 3.2,
-    },
-    {
-      id: 'code-review',
-      body: `Review the code that follows and report findings.
-
-Correctness first: wrong results, unhandled cases, races, resource leaks.
-Then security. Then clarity. Style last, and only where it hides a bug.
-
-For each finding give the line, what is wrong, and what would fix it. If the
-code is fine, say that plainly rather than inventing minor notes to seem
-useful. Never restate what the code does.`,
-      name: 'Code review',
-      description: 'Reviews a file or diff for correctness first, style second, and reports findings with line numbers.',
-      source: 'bundled',
-      enabled: true,
-      triggers: ['review this', 'find bugs', 'check my code'],
-      sizeKb: 5.6,
-    },
-    {
-      id: 'release-notes',
-      body: `Turn the merged commits into release notes a user would understand.
-
-Group by Feature, Fix, and Breaking change. Write for someone who uses the
-product, not someone who wrote it: no commit hashes, no internal file names,
-no "refactored X".
-
-Omit anything with no user-visible effect. If nothing user-visible shipped,
-say so in one line rather than padding.`,
-      name: 'Release notes',
-      description: 'Turns merged commits into user-facing release notes grouped by feature, fix and breaking change.',
-      source: 'bundled',
-      enabled: false,
-      triggers: ['release notes', 'changelog', 'what shipped'],
-      sizeKb: 2.8,
-    },
-    {
-      id: 'hardware-report',
-      body: `Explain what this machine can run, in plain language.
-
-Lead with the verdict: which model classes will run comfortably, which will be
-tight, which will not fit. Then the evidence — CPU, accelerator, memory — in
-that order of importance to the reader.
-
-Avoid jargon a non-technical person would not know: "unified memory", not
-"UMA"; "graphics memory", not "VRAM". Give sizes in GB and say what they mean
-for the choice being made.`,
-      name: 'Hardware report',
-      description: 'Explains what this machine can run, in plain language, from the detected CPU, GPU and memory.',
-      source: 'bundled',
-      enabled: true,
-      triggers: ['can this run', 'my hardware', 'how fast'],
-      sizeKb: 2.1,
-    },
-  ];
-
   // Two places hold skills a person brought or wrote: the app's own folder (written in the Skills page) and the workspace's skills folder (added
   // with "Add skill"). Both are plain `<name>/SKILL.md` folders; the frontmatter (name, description) is optional.
-  const extra = [];
+  const storeData = store.get();
+  const removed = new Set(Array.isArray(storeData.removedSkills) ? storeData.removedSkills : []);
+  const skillEdits = storeData.skillEdits;
+  const out = [];
+  for (let i = 0; i < BUNDLED_SKILLS.length; i++) {
+    const s = BUNDLED_SKILLS[i];
+    if (removed.has(s.id)) continue;
+    const edit = skillEdits?.[s.id];
+    out.push(edit ? { ...s, ...edit } : { ...s });
+  }
   skillFolders.clear();
   for (const [dir, source, prefix] of [[CREATED_SKILLS, 'created', 'my-'], [join(WORKSPACE, 'skills'), 'workspace', 'ws-']]) {
-    let entries = [];
+    let entries;
     try { if (!existsSync(dir) || !statSync(dir).isDirectory()) continue; entries = readdirSync(dir); } catch { continue; }
-    for (const name of entries) {
+    for (let i = 0; i < entries.length; i++) {
+      const name = entries[i];
       const full = join(dir, name);
       try { if (!statSync(full).isDirectory()) continue; } catch { continue; }
       let text = '', sizeKb = 1;
       const md = join(full, 'SKILL.md');
       try { text = readFileSync(md, 'utf8'); sizeKb = Math.max(0.1, statSync(md).size / 1024); } catch { /* a folder with no SKILL.md is listed but has nothing to show */ }
       const parsed = parseSkillFile(text);
-      skillFolders.set(`${prefix}${name}`, full);
-      extra.push({
-        id: `${prefix}${name}`,
-        name: parsed.title ?? name.replace(/-/g, ' ').replace(/^./, c => c.toUpperCase()),
+      const id = `${prefix}${name}`;
+      const spaced = name.replace(HYPHEN_GLOBAL_RE, ' ');
+      skillFolders.set(id, full);
+      const item = {
+        id,
+        name: parsed.title ?? spaced.replace(FIRST_CHAR_RE, c => c.toUpperCase()),
         description: parsed.description ?? (source === 'created' ? 'A skill you wrote.' : `Workspace skill loaded from ${name}/SKILL.md`),
         source,
         enabled: true,
-        triggers: [name.replace(/-/g, ' ')],
+        triggers: [spaced],
         body: parsed.body,
         sizeKb: Number(sizeKb.toFixed(1)),
-      });
+      };
+      const edit = skillEdits?.[id];
+      out.push(edit ? { ...item, ...edit } : item);
     }
   }
-  const removed = new Set(Array.isArray(store.get().removedSkills) ? store.get().removedSkills : []);
-  return [...bundled.filter(s => !removed.has(s.id)), ...extra].map(s => ({ ...s, ...store.get().skillEdits?.[s.id] }));
+  return out;
 }
 
-state.skillState = skills().map((s) => ({
-  ...s,
-  // `enabled` is the standing answer; `onlyIn` narrows it to one workspace.
-  // A skill written for one project is noise in another, and a plain on/off
-  // switch cannot express "here but not there".
-  enabled: store.get().skillPreferences?.[s.id]?.enabled ?? s.enabled,
-  onlyIn: store.get().skillPreferences?.[s.id]?.onlyIn ?? null,
-  useCount: 0,
-  lastUsedAt: null,
-}));
+const initialSkillPrefs = store.get().skillPreferences;
+state.skillState = skills().map((s) => {
+  const pref = initialSkillPrefs?.[s.id];
+  return {
+    ...s,
+    // `enabled` is the standing answer; `onlyIn` narrows it to one workspace.
+    // A skill written for one project is noise in another, and a plain on/off
+    // switch cannot express "here but not there".
+    enabled: pref?.enabled ?? s.enabled,
+    onlyIn: pref?.onlyIn ?? null,
+    useCount: 0,
+    lastUsedAt: null,
+  };
+});
 
 /**
  * Write the skills the agent may use into its folder. Global skills and skills scoped to `activeAgentWorkspaceId`
@@ -234,7 +279,8 @@ state.skillState = skills().map((s) => ({
 function syncAgentSkills(workspaceId = state.activeAgentWorkspaceId) {
   if (workspaceId) state.activeAgentWorkspaceId = workspaceId;
   try {
-    const scoped = state.skillState.map(s => (s.onlyIn && s.onlyIn !== state.activeAgentWorkspaceId ? { ...s, enabled: false } : s));
+    const activeWs = state.activeAgentWorkspaceId;
+    const scoped = state.skillState.map(s => (s.onlyIn && s.onlyIn !== activeWs ? { ...s, enabled: false } : s));
     materializeSkills(AGENT_SKILLS, scoped, skillFolders);
   } catch (e) { console.warn('skills · could not write the agent skills folder:', e.message); }
 }
@@ -249,12 +295,15 @@ syncAgentSkills();
  * N conversations" possible rather than invented.
  */
 function noteSkillUse(selected) {
-  const hit = new Set(selected.map(s => s.id));
+  if (!Array.isArray(selected) || !selected.length) return;
+  const hit = new Set();
+  for (let i = 0; i < selected.length; i++) hit.add(selected[i].id);
+  const now = new Date().toISOString();
   state.skillState = state.skillState.map((s) => {
     if (!hit.has(s.id)) return s;
-    return { ...s, useCount: (s.useCount ?? 0) + 1, lastUsedAt: new Date().toISOString() };
+    return { ...s, useCount: (s.useCount ?? 0) + 1, lastUsedAt: now };
   });
-  if (hit.size) hub.send('skills', state.skillState);
+  hub.send('skills', state.skillState);
 }
 
 
@@ -266,7 +315,7 @@ function noteSkillUse(selected) {
  */
 function readableCandidates(root = WORKSPACE, depth = 3) {
   const out = [];
-  const walk = (dir, at) => {
+  const walk = (dir, relPrefix, at) => {
     if (at > depth || out.length > 60) return;
     let entries;
     try {
@@ -274,42 +323,49 @@ function readableCandidates(root = WORKSPACE, depth = 3) {
     } catch {
       return;
     }
-    for (const e of entries) {
+    for (let i = 0; i < entries.length; i++) {
       if (out.length > 60) return;
-      if (e.name.startsWith('.') || e.name === 'node_modules') continue;
-      const full = join(dir, e.name);
-      const rel = relative(root, full);
-      if (e.isDirectory()) walk(full, at + 1);
-      else if (/\.(md|txt|json|ts|tsx|mjs|js|css)$/.test(e.name)) out.push(rel);
+      const e = entries[i];
+      const name = e.name;
+      if (name.charCodeAt(0) === 46 || name === 'node_modules') continue;
+      const rel = relPrefix ? join(relPrefix, name) : name;
+      if (e.isDirectory()) walk(join(dir, name), rel, at + 1);
+      else if (READABLE_EXT_RE.test(name)) out.push(rel);
     }
   };
-  walk(root, 0);
+  walk(root, '', 0);
   return out;
 }
 
-
-const SKIP_DIRS = new Set(['node_modules', '.git', '.npm-cache', '.strata', '.shots', 'dist', '.vite', '__pycache__', '.cache']);
 
 function workspaceListing(root = WORKSPACE) {
   const entries = [];
   const walk = (dir, prefix = '', depth = 0) => {
     if (depth > 2) return;
-    let names = [];
+    let dirents;
     try {
-      names = readdirSync(dir);
+      dirents = readdirSync(dir, { withFileTypes: true });
     } catch {
       return;
     }
-    for (const name of names.slice(0, 60)) {
+    const limit = Math.min(dirents.length, 60);
+    for (let i = 0; i < limit; i++) {
+      const dirent = dirents[i];
+      const name = dirent.name;
       if (SKIP_DIRS.has(name) || name.startsWith('.DS')) continue;
       const full = join(dir, name);
+      const rel = prefix ? `${prefix}/${name}` : name;
+      if (dirent.isDirectory()) {
+        entries.push({ path: rel, kind: 'dir' });
+        walk(full, rel, depth + 1);
+        continue;
+      }
       let st;
       try {
         st = statSync(full);
       } catch {
         continue;
       }
-      const rel = prefix ? `${prefix}/${name}` : name;
       if (st.isDirectory()) {
         entries.push({ path: rel, kind: 'dir' });
         walk(full, rel, depth + 1);
@@ -331,10 +387,10 @@ function clientName(req) {
   const ua = req.headers['user-agent'] ?? '';
   const header = req.headers['x-strata-client'];
   if (typeof header === 'string' && header) return header;
-  if (/curl/i.test(ua)) return 'curl';
-  if (/python|httpx|requests/i.test(ua)) return 'Python client';
-  if (/node|undici|axios/i.test(ua)) return 'Node client';
-  if (/strata/i.test(ua)) return 'Strata chat';
+  if (UA_CURL_RE.test(ua)) return 'curl';
+  if (UA_PYTHON_RE.test(ua)) return 'Python client';
+  if (UA_NODE_RE.test(ua)) return 'Node client';
+  if (UA_STRATA_RE.test(ua)) return 'Strata chat';
   return 'Local client';
 }
 
@@ -349,18 +405,19 @@ async function runRemoteTurn({ selection, message, history, images = [], thinkin
     const { connection, model } = modelProviders.resolve(selection);
     if (connection.protocol === 'openai-chat' && model.reasoning == null) await visionProbe.check(connection, model.id);
     const appliedSkills = selectSkills(state.skillState, message, workspaceId);
+    const appliedSkillNames = appliedSkills.map(s => s.name);
     entry = serving.open({ client: 'Strata chat', endpoint: connection.protocol === 'anthropic' ? '/messages' : connection.protocol === 'openai-responses' ? '/responses' : '/chat/completions', model: `${connection.name} · ${model.name}`, cancel: () => controller.abort(new DOMException('Cancelled by the user', 'AbortError')) });
     serving.mark(entry.id, { state: 'generating' });
     const result = await modelProviders.stream({ selection, message: withSkills(state.skillState, message, workspaceId), history: historyWithSkills(state.skillState, history, workspaceId), images, thinking, signal: requestSignal, systemPrompt: ['You are Strata, a helpful assistant. Answer clearly. Do not claim to have read files or performed actions unless their results are included in the conversation.', userRules.promptBlock()].filter(Boolean).join('\n\n'), onFrame: frame => {
       if (frame.type === 'start') noteSkillUse(appliedSkills);
       if (frame.type === 'done') serving.mark(entry.id, { tokensIn: frame.tokensIn, tokensOut: frame.tokensOut, usageSource: frame.usageSource });
-      onFrame({ ...frame, requestId: entry.id, model: model.name, contextMax: model.contextMax, remoteModel: true, ...(frame.type === 'start' ? { skills: appliedSkills.map(s => s.name) } : {}) });
+      onFrame({ ...frame, requestId: entry.id, model: model.name, contextMax: model.contextMax, remoteModel: true, ...(frame.type === 'start' ? { skills: appliedSkillNames } : {}) });
     } });
     serving.mark(entry.id,{tps:result.tps??null});
     serving.finish(entry.id, { tokensOut: result.tokensOut, durationMs: Date.now() - started });
     return result;
   } catch (err) {
-    const refusedPicture = images.length && /HTTP [45]\d\d/.test(String(err.message)) ? ' If this model does not read pictures, turn off "Read pictures with this model" in Settings → Models (edit this connection), or choose a model that does.' : '';
+    const refusedPicture = images.length && HTTP_ERR_RE.test(String(err.message)) ? ' If this model does not read pictures, turn off "Read pictures with this model" in Settings → Models (edit this connection), or choose a model that does.' : '';
     const message = requestSignal.aborted ? 'Request cancelled. Partial output is preserved.' : err?.name === 'TimeoutError' ? 'The model API timed out. Try again.' : (err?.message ?? String(err)) + refusedPicture;
     if (entry) serving.finish(entry.id, { durationMs: Date.now() - started, error: message });
     onFrame({ type: 'error', message, requestId: entry?.id });
@@ -373,12 +430,17 @@ async function runRemoteTurn({ selection, message, history, images = [], thinkin
 /** One agent turn for a chat, streamed to the caller as the NDJSON frames the chat already renders. */
 async function runAgentTurn({ res, controller, chatId, body, message, workspaceId, images = [] }) {
   const seenTools = [];
+  const seenToolIdx = new Map();
   let assistantText = '';
   const write = frame => {
     if (frame?.type === 'agent-tool' && frame.tool) {
-      const idx = seenTools.findIndex(t => t.id === frame.tool.id);
-      if (idx >= 0) seenTools[idx] = frame.tool;
-      else seenTools.push(frame.tool);
+      const toolId = frame.tool.id;
+      const idx = seenToolIdx.get(toolId);
+      if (idx !== undefined) seenTools[idx] = frame.tool;
+      else {
+        seenToolIdx.set(toolId, seenTools.length);
+        seenTools.push(frame.tool);
+      }
     } else if (frame?.type === 'delta' && typeof frame.text === 'string') {
       assistantText += frame.text;
     }
@@ -415,23 +477,29 @@ async function runAgentTurn({ res, controller, chatId, body, message, workspaceI
   };
   try {
     // "/goal ..." is the Harness's goal command (set, show, pause, resume, clear); everything else is a message.
+    let trimmedMessage = message.trim();
     const attached = chatAttachments.take(chatId);
-    if (attached.length && !/^\//.test(message.trim())) message = withAttachments(message, attached);
+    if (attached.length && !trimmedMessage.startsWith('/')) {
+      message = withAttachments(message, attached);
+      trimmedMessage = message.trim();
+    }
     // Cache-safe cross-session recall: attach standing conventions & relevant memories to Turn 1's user message, never mutating the root system prompt.
-    if (process.env.STRATA_AGENT_MEMORY !== '0' && !/^\//.test(message.trim()) && !message.startsWith('SCRIPT:') && !getAgent().sessionOf(chatId)) {
+    if (process.env.STRATA_AGENT_MEMORY !== '0' && !trimmedMessage.startsWith('/') && !message.startsWith('SCRIPT:') && !getAgent().sessionOf(chatId)) {
       try {
         const recalled = cognitiveMemoryStore.recallForFirstTurn({ message: rawUserMessage, workspacePath: cwd });
         if (recalled.block) {
           message = `${message}\n\n${recalled.block}`;
+          trimmedMessage = message.trim();
           write({ type: 'memories-used', memories: recalled.memories });
         }
       } catch { /* recall never blocks a turn */ }
     }
-    const goalLine = /^\/goal(?:\s+([\s\S]*))?$/i.exec(message.trim());
-    const planLine = /^\/plan(?:\s+([\s\S]*))?$/i.exec(message.trim());
-    const researchLine = /^\/research(?:\s+([\s\S]*))?$/i.exec(message.trim());
+    const isSlash = trimmedMessage.startsWith('/');
+    const goalLine = isSlash ? GOAL_CMD_RE.exec(trimmedMessage) : null;
+    const planLine = isSlash ? PLAN_CMD_RE.exec(trimmedMessage) : null;
+    const researchLine = isSlash ? RESEARCH_CMD_RE.exec(trimmedMessage) : null;
     // "/compact" summarises the older messages of this chat now (it used to go to the model as text, which answered it as a question).
-    const compactLine = /^\/compact\s*$/i.test(message.trim());
+    const compactLine = isSlash && COMPACT_CMD_RE.test(trimmedMessage);
     const turnOptions = { chatId, message, workspacePath: cwd, choice, images, mode: typeof body.mode === 'string' ? body.mode : null, thinking: typeof body.thinking === 'string' ? body.thinking : null, thinkingBudget: Number.isFinite(body.thinkingBudget) ? body.thinkingBudget : 0, history: Array.isArray(body.history) ? body.history : [], onFrame: write, signal: controller.signal };
     const result = typeof body.planId === 'string' && body.message === '/plan start' ? await getAgent().planGoal({ ...turnOptions, planId: body.planId })
       : compactLine ? await getAgent().compactCommand(turnOptions)
@@ -453,8 +521,9 @@ async function runTurn({ message, history = [], onFrame, signal, client, workspa
     let instance;try{instance=native.resolveInstance(nativeModelId??native.state().defaultId);}catch(e){const message=plainNoModel(e.message);onFrame({type:'error',message});return {error:message};}const started=Date.now(),cancel=new AbortController(),nativeCombined=combineAbortSignals(signal?[signal,cancel.signal]:[cancel.signal]);
     const entry=serving.open({client:client??'Strata chat',endpoint:'/chat/completions',model:instance.apiModelId,instanceId:instance.id,gpuIds:(Array.isArray(instance.gpus)?instance.gpus:[]).map(String),cancel:()=>cancel.abort()});
     try{serving.mark(entry.id,{state:'generating'});const applied=selectSkills(state.skillState,message,workspaceId);
+      const appliedNames = applied.map(s => s.name);
       const options = strataChatOptions({ model: instance.model ?? instance.apiModelId, arch: instance.arch, thinking, thinkingBudget, rx7800xtAutoTune });
-      const result=await proxyCompletion({baseUrl:`http://127.0.0.1:${instance.port}/v1`,modelId:instance.apiModelId,authorization:instance.key,message:withSkills(state.skillState,message,workspaceId),history:historyWithSkills(state.skillState,history,workspaceId),images,extra:{strata_mcp:useTools===true,...options},systemPrompt:[SYSTEM_PROMPT,userRules.promptBlock()].filter(Boolean).join('\n\n'),signal:nativeCombined.signal,onFrame:frame=>onFrame({...frame,requestId:entry.id,model:instance.label,contextMax:instance.metrics?.engine?.max_context??instance.context,skills:applied.map(s=>s.name)})});serving.mark(entry.id,{...result,usageSource:result.usageSource});serving.finish(entry.id,{tokensOut:result.tokensOut,durationMs:Date.now()-started});return result;}catch(e){const msg=e?.message??String(e);serving.finish(entry.id,{durationMs:Date.now()-started,error:msg});onFrame({type:'error',message:msg,requestId:entry.id});return {error:msg};}finally{nativeCombined.cleanup();}
+      const result=await proxyCompletion({baseUrl:`http://127.0.0.1:${instance.port}/v1`,modelId:instance.apiModelId,authorization:instance.key,message:withSkills(state.skillState,message,workspaceId),history:historyWithSkills(state.skillState,history,workspaceId),images,extra:{strata_mcp:useTools===true,...options},systemPrompt:[SYSTEM_PROMPT,userRules.promptBlock()].filter(Boolean).join('\n\n'),signal:nativeCombined.signal,onFrame:frame=>onFrame({...frame,requestId:entry.id,model:instance.label,contextMax:instance.metrics?.engine?.max_context??instance.context,skills:appliedNames})});serving.mark(entry.id,{...result,usageSource:result.usageSource});serving.finish(entry.id,{tokensOut:result.tokensOut,durationMs:Date.now()-started});return result;}catch(e){const msg=e?.message??String(e);serving.finish(entry.id,{durationMs:Date.now()-started,error:msg});onFrame({type:'error',message:msg,requestId:entry.id});return {error:msg};}finally{nativeCombined.cleanup();}
   }
   runtimeState();
   let instance;
@@ -485,6 +554,7 @@ async function runTurn({ message, history = [], onFrame, signal, client, workspa
       // Scope is resolved again at dispatch: a disabled skill never stays active
       // merely because the request waited in the queue.
       const appliedSkills = selectSkills(state.skillState, message, workspaceId);
+      const appliedSkillNames = appliedSkills.map(s => s.name);
       const systemPrompt = [SYSTEM_PROMPT, userRules.promptBlock()].filter(Boolean).join('\n\n');   // (the skills go with the message: skill-selection.mjs)
       serving.mark(entry.id, { state: 'generating' });
       const contextMax = instance.memory.context;
@@ -522,7 +592,7 @@ async function runTurn({ message, history = [], onFrame, signal, client, workspa
             if (frame.type === 'done') {
               serving.mark(entry.id, { tokensIn: frame.tokensIn, tokensOut: frame.tokensOut, usageSource: frame.usageSource });
             }
-            onFrame({ ...frame, ...(frame.type==='done'?{ttftMs:firstTokenMs}:{}), requestId: entry.id, model: v.label, contextMax, ...(frame.type === 'start' ? { skills: frame.demo ? [] : appliedSkills.map(s => s.name) } : {}) });
+            onFrame({ ...frame, ...(frame.type==='done'?{ttftMs:firstTokenMs}:{}), requestId: entry.id, model: v.label, contextMax, ...(frame.type === 'start' ? { skills: frame.demo ? [] : appliedSkillNames } : {}) });
           },
           signal: requestSignal,
           engine: {
@@ -629,7 +699,7 @@ function watchTrial(id) {
       const activity = trialActivity(run);
       const key = JSON.stringify([run.phase, activity]);
       if (key !== trial.lastSent) { trial.lastSent = key; hub.send('timeskip', { id, phase: run.phase, activity }); }
-      if (['completed', 'cancelled', 'failed', 'interrupted'].includes(run.phase)) dropTrial(id, timer);
+      if (TERMINAL_TRIAL_PHASES.has(run.phase)) dropTrial(id, timer);
     } catch { /* avoid uncaught timer error */ }
   }, 2000);
   timer.unref?.();
@@ -702,7 +772,7 @@ function createTuning({ repoRoot, python, pythonArgs = [], env = process.env } =
       child.once('exit', clearKillTimer);
       child.on('error', (e) => { clearKillTimer(); done({ ok: false, error: e.message }); });
       child.on('close', (code) => { clearKillTimer();
-        const parsed = safeParseJsonObject(out.trim().split('\n').filter(Boolean).pop() ?? '');
+        const parsed = safeParseJsonObject(lastNonEmptyLine(out));
         if (!parsed) return done({ ok: false, code, error: err.trim() || out.trim() || `exit ${code}` });
         done({ ok: Boolean(parsed.ok), code, envelope: parsed });
       });
@@ -747,7 +817,7 @@ function createTuning({ repoRoot, python, pythonArgs = [], env = process.env } =
       return out;
     },
     job(id) {
-      if (!/^[0-9a-f]{8,64}$/.test(String(id ?? ''))) return null;
+      if (!JOB_ID_HEX_RE.test(String(id ?? ''))) return null;
       const file = join(stateDir(), id, 'job.json');
       if (!existsSync(file)) return null;
       try { return safeParseJsonObject(readFileSync(file, 'utf8')); } catch { return null; }

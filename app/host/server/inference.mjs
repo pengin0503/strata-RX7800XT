@@ -29,10 +29,42 @@ const CANDIDATES = [
 
 /** Model ids an OpenAI-style server lists that are not chat models (embeddings, rerankers, speech): never picked for a chat. */
 const NOT_CHAT = /embed|rerank|(^|[\/:_-])bge-|(^|[\/:_-])e5-|whisper|(^|[\/:_-])tts/i;
+const TRAILING_SLASHES_RE = /\/+$/;
+const WHITESPACE_SPLIT_RE = /(\s+)/;
+const HY4_FLASH_RE = /^hy4-flash/i;
+const INKLING2_MINI_RE = /^inkling-2-mini/i;
+const VALID_MESSAGE_ROLES = new Set(['system', 'user', 'assistant']);
+const PREVIEW_EXAMPLES_RE = /preview examples|website.*(?:markdown|pdf)|(?:markdown|pdf).*website/i;
+const DEMO_REPO_RE = /readme|repo|project|summar/;
+const DEMO_CACHE_RE = /kv cache|cache|context/;
+const README_EXACT_RE = /^readme\.md$/i;
+const README_ANY_RE = /readme/i;
+const MD_EXT_RE = /\.md$/i;
+const PROPOSE_READ_RE = /readme|read the|open |file|repo|workspace|docs?\b/;
+const PROPOSE_RUN_RE = /run|test|build|lint|install|command/;
+const PROPOSE_EDIT_RE = /edit|change|fix|refactor|write|update the/;
+
+function extractModelIds(list) {
+  if (!Array.isArray(list) || !list.length) return [];
+  const out = [];
+  for (let i = 0; i < list.length; i++) {
+    const id = list[i]?.id;
+    if (typeof id === 'string' && id) out.push(id);
+  }
+  return out;
+}
+
 /** The model a chat on an adopted server asks for (#5574): the first listed chat model, else the first listed model; null when it lists none. */
 export function chatModelId(ids) {
-  const list = (Array.isArray(ids) ? ids : []).filter((id) => typeof id === 'string' && id);
-  return list.find((id) => !NOT_CHAT.test(id)) ?? list[0] ?? null;
+  if (!Array.isArray(ids) || !ids.length) return null;
+  let firstValid = null;
+  for (let i = 0; i < ids.length; i++) {
+    const id = ids[i];
+    if (typeof id !== 'string' || !id) continue;
+    if (firstValid === null) firstValid = id;
+    if (!NOT_CHAT.test(id)) return id;
+  }
+  return firstValid;
 }
 
 let backend = null;
@@ -55,7 +87,8 @@ export function requiresRealEngine() {
 function strataUrl() {
   const raw = process.env.STRATA_SERVER_URL?.trim();
   if (!raw) return STRATA_DEFAULT_URL;
-  return raw.replace(/\/+$/, '').endsWith('/v1') ? raw.replace(/\/+$/, '') : `${raw.replace(/\/+$/, '')}/v1`;
+  const trimmed = raw.replace(TRAILING_SLASHES_RE, '');
+  return trimmed.endsWith('/v1') ? trimmed : `${trimmed}/v1`;
 }
 
 /**
@@ -96,12 +129,11 @@ async function probeStrata(baseUrl) {
     const status = await probeJson(`${baseUrl}/status`, 900);
     if (status?.service !== 'strata') return null;
     const models = await probeJson(`${baseUrl}/models`, 900).catch(() => null);
-    const modelList = Array.isArray(models?.data) ? models.data : [];
     return {
       kind: 'strata',
       name: 'Strata engine',
       baseUrl,
-      models: modelList.map((m) => m?.id).filter((id) => typeof id === 'string' && id),
+      models: extractModelIds(models?.data),
       modelId: status.model ?? null,
       context: status.context?.native ?? null,
       loaded: status.loaded === true,
@@ -142,8 +174,7 @@ export async function detectBackend(opts = {}) {
   for (const c of CANDIDATES) {
     try {
       const data = await probeJson(`${c.url}/models`, 700);
-      const rawList = Array.isArray(data?.data) ? data.data : [];
-      const models = rawList.map((m) => m?.id).filter((id) => typeof id === 'string' && id);
+      const models = extractModelIds(data?.data);
       if (!chatModelId(models)) continue;   // a server that lists no model has nothing to answer with: not adopted (#5574)
       backend = {
         kind: 'openai-compatible',
@@ -204,11 +235,12 @@ const CHUNK_MS = 26;
 
 function tokenize(text) {
   const out = [];
-  const words = text.split(/(\s+)/);
+  const words = text.split(WHITESPACE_SPLIT_RE);
   let buffer = '';
-  for (const w of words) {
+  for (let i = 0; i < words.length; i++) {
+    const w = words[i];
     buffer += w;
-    if (buffer.length >= 3 || /\n/.test(w)) {
+    if (buffer.length >= 3 || w.includes('\n')) {
       out.push(buffer);
       buffer = '';
     }
@@ -240,9 +272,9 @@ const sleep = (ms, signal) => new Promise((resolve) => {
 export function strataChatOptions({ model, arch, thinking = 'medium', thinkingBudget, rx7800xtAutoTune }) {
   const key = String(thinking).toLowerCase();
   let effort;
-  if (arch === 'hy4flash' || /^hy4-flash/i.test(model)) {
+  if (arch === 'hy4flash' || HY4_FLASH_RE.test(model)) {
     effort = key === 'off' ? 'none' : key === 'max' || key === 'xhigh' ? 'max' : 'high';
-  } else if (arch === 'inkling2_loop' || /^inkling-2-mini/i.test(model)) {
+  } else if (arch === 'inkling2_loop' || INKLING2_MINI_RE.test(model)) {
     effort = key === 'off' ? 'none' : key === 'xhigh' ? 'max' : key;
   } else {
     effort = key === 'off' ? 'none' : key === 'max' || key === 'xhigh' ? 'high' : key;
@@ -308,13 +340,25 @@ export async function proxyCompletion({ baseUrl, message, history = [], systemPr
   const safeHistory = Array.isArray(history) ? history : [];
   const safeImages = Array.isArray(images) ? images : [];
   const safeExtra = extra && typeof extra === 'object' ? extra : {};
-  const messages = [
-    ...(systemPrompt ? [{ role: 'system', content: systemPrompt }] : []),
-    ...safeHistory.filter((m) => m && ['system', 'user', 'assistant'].includes(m.role)).map((m) => ({ role: m.role, content: m.content })),
-    { role: 'user', content:safeImages.length?[{type:'text',text:message},...safeImages.map(i=>({type:'image_url',image_url:{url:i?.url}}))]:message },
-  ];
+  const messages = [];
+  if (systemPrompt) messages.push({ role: 'system', content: systemPrompt });
+  for (let i = 0; i < safeHistory.length; i++) {
+    const m = safeHistory[i];
+    if (m && VALID_MESSAGE_ROLES.has(m.role)) messages.push({ role: m.role, content: m.content });
+  }
+  if (safeImages.length) {
+    const parts = new Array(safeImages.length + 1);
+    parts[0] = { type: 'text', text: message };
+    for (let i = 0; i < safeImages.length; i++) {
+      parts[i + 1] = { type: 'image_url', image_url: { url: safeImages[i]?.url } };
+    }
+    messages.push({ role: 'user', content: parts });
+  } else {
+    messages.push({ role: 'user', content: message });
+  }
 
-  const sampling = samplingFromExpert(getStore()?.expert) ?? {};
+  const storeData = getStore();
+  const sampling = samplingFromExpert(storeData?.expert) ?? {};
   // A desktop override (including greedy 0) beats Expert. Preserve the
   // existing desktop fallback for an explicit but invalid hint only.
   // Top-level request fields still win via ...safeExtra below.
@@ -323,9 +367,17 @@ export async function proxyCompletion({ baseUrl, message, history = [], systemPr
     sampling.temperature = Number.isFinite(tune.temperature)
       ? Math.min(2, Math.max(0, tune.temperature)) : sampling.temperature ?? 0.6;
   }
+  const authHeader = authorization
+    ? `Bearer ${authorization}`
+    : supervised && storeData?.serving?.apiKey
+      ? `Bearer ${storeData.serving.apiKey}`
+      : null;
+  const headers = authHeader
+    ? { 'content-type': 'application/json', authorization: authHeader }
+    : { 'content-type': 'application/json' };
   const res = await fetch(`${baseUrl}/chat/completions`, {
     method: 'POST',
-    headers: { 'content-type': 'application/json', ...(authorization?{authorization:`Bearer ${authorization}`} :supervised && getStore().serving?.apiKey ? { authorization: `Bearer ${getStore().serving.apiKey}` } : {}) },
+    headers,
     signal,
     body: JSON.stringify({
       model: modelId,
@@ -405,8 +457,9 @@ export async function proxyCompletion({ baseUrl, message, history = [], systemPr
           emitFrame({ type: 'native-tool', event: parsed.strata_mcp });
           signal?.throwIfAborted();
         }
-        if(parsed.timings)timings=parsed.timings;
-        if(parsed.choices?.[0]?.finish_reason)finishReason=parsed.choices[0].finish_reason;
+        if (parsed.timings) timings = parsed.timings;
+        const choice0 = parsed.choices?.[0];
+        if (choice0?.finish_reason) finishReason = choice0.finish_reason;
 
         if (parsed.usage) {
           if (Number.isFinite(parsed.usage.prompt_tokens)) promptTokens = parsed.usage.prompt_tokens;
@@ -414,14 +467,16 @@ export async function proxyCompletion({ baseUrl, message, history = [], systemPr
           if (Number.isFinite(parsed.usage.prompt_tokens_details?.cached_tokens)) cachedTokens = parsed.usage.prompt_tokens_details.cached_tokens;
         }
 
-        const delta = parsed.choices?.[0]?.delta;
+        const delta = choice0?.delta;
         if (!delta) continue;
 
         // Qwen3-style thinking models stream reasoning separately.
         if (typeof delta.reasoning_content === 'string' && delta.reasoning_content) {
-          if (firstTokenAt === null) engine?.beginThinking();
-          if (firstTokenAt === null) firstTokenAt = Date.now();
-          chunks++; chars+=delta.reasoning_content.length;
+          if (firstTokenAt === null) {
+            engine?.beginThinking();
+            firstTokenAt = Date.now();
+          }
+          chunks++; chars += delta.reasoning_content.length;
           emitFrame({ type: 'reasoning', text: delta.reasoning_content });
           signal?.throwIfAborted();
           liveStats();
@@ -430,14 +485,14 @@ export async function proxyCompletion({ baseUrl, message, history = [], systemPr
         if (typeof delta.content === 'string' && delta.content) {
           if (!writing) { engine?.beginGenerating(); writing = true; }
           if (firstTokenAt === null) firstTokenAt = Date.now();
-          chunks++; chars+=delta.content.length;
+          chunks++; chars += delta.content.length;
           emitFrame({ type: 'delta', text: delta.content });
           signal?.throwIfAborted();
           liveStats();
           signal?.throwIfAborted();
         }
       }
-      if (start) buffer = buffer.slice(start);
+      if (start) buffer = start >= buffer.length ? '' : buffer.slice(start);
       if (buffer.length > MAX_SSE_BUFFER_CHARS) throw new Error('Engine SSE stream exceeded maximum line buffer size.');
       if (done) break;
     }
@@ -463,8 +518,9 @@ export async function proxyCompletion({ baseUrl, message, history = [], systemPr
   }
 
   signal?.throwIfAborted();
-  const durationMs = Math.max(0, Date.now() - started);
-  const decodeMs = firstTokenAt !== null ? Math.max(0, Date.now() - firstTokenAt) : durationMs;
+  const endedAt = Date.now();
+  const durationMs = Math.max(0, endedAt - started);
+  const decodeMs = firstTokenAt !== null ? Math.max(0, endedAt - firstTokenAt) : durationMs;
   const rawTps = Number.isFinite(timings?.predicted_per_second) && timings.predicted_per_second >= 0
     ? timings.predicted_per_second
     : out !== null && decodeMs > 0
@@ -480,7 +536,7 @@ export async function proxyCompletion({ baseUrl, message, history = [], systemPr
 
 /* --------------------------------------------------------------- demo path --- */
 
-const wantsPreviewExamples = message => /preview examples|website.*(?:markdown|pdf)|(?:markdown|pdf).*website/i.test(message);
+const wantsPreviewExamples = message => PREVIEW_EXAMPLES_RE.test(message);
 const previewExamples = [
   { id:'sample-website', kind:'website', title:'Fieldnotes — website', url:'/examples/fieldnotes.html', demo:true },
   { id:'sample-markdown', kind:'markdown', title:'project-brief.md', url:'/examples/project-brief.md', demo:true },
@@ -491,7 +547,7 @@ function demoAnswer(prompt, variantLabel) {
   const lead = `Running on ${variantLabel}. `;
   if (wantsPreviewExamples(prompt)) return 'Here are three example outputs for a small project called Fieldnotes. Open the website, Markdown brief or PDF below to review it beside our conversation. These are built-in preview examples.';
 
-  if (/readme|repo|project|summar/.test(p)) {
+  if (DEMO_REPO_RE.test(p)) {
     return `${lead}Here is the short version of what that file is telling you.
 
 **What it is** — a local inference app: one model, one engine, tuned to the machine it runs on.
@@ -509,7 +565,7 @@ function demoAnswer(prompt, variantLabel) {
 Ask me about any specific section and I will go deeper.`;
   }
 
-  if (/kv cache|cache|context/.test(p)) {
+  if (DEMO_CACHE_RE.test(p)) {
     return `${lead}Think of the KV cache as the model's short-term memory for the conversation.
 
 Every token you send gets turned into a key and a value vector, and those vectors are kept so the model does not have to re-read the whole prompt on every new token. That is why the first token is slow and the rest are fast.
@@ -545,19 +601,22 @@ This is a demo response. Real answers require a connected inference engine.`;
  */
 function pickReadable(candidates) {
   if (!candidates.length) return null;
-  return (
-    candidates.find((c) => /^readme\.md$/i.test(c)) ??
-    candidates.find((c) => /readme/i.test(c)) ??
-    candidates.find((c) => /\.md$/i.test(c)) ??
-    candidates[0]
-  );
+  let anyReadme = null;
+  let firstMd = null;
+  for (let i = 0; i < candidates.length; i++) {
+    const c = candidates[i];
+    if (README_EXACT_RE.test(c)) return c;
+    if (anyReadme === null && README_ANY_RE.test(c)) anyReadme = c;
+    if (firstMd === null && MD_EXT_RE.test(c)) firstMd = c;
+  }
+  return anyReadme ?? firstMd ?? candidates[0];
 }
 
 /** Which tools the demo engine would reach for, given the prompt. */
 function proposeTools(message, candidates = []) {
   const p = message.toLowerCase();
   const tools = [];
-  if (/readme|read the|open |file|repo|workspace|docs?\b/.test(p)) {
+  if (PROPOSE_READ_RE.test(p)) {
     const path = pickReadable(candidates);
     if (path) {
       tools.push({
@@ -570,7 +629,7 @@ function proposeTools(message, candidates = []) {
       });
     }
   }
-  if (/run|test|build|lint|install|command/.test(p)) {
+  if (PROPOSE_RUN_RE.test(p)) {
     tools.push({
       id: 'run_command',
       name: 'Run command',
@@ -580,7 +639,7 @@ function proposeTools(message, candidates = []) {
       scope: 'write',
     });
   }
-  if (/edit|change|fix|refactor|write|update the/.test(p)) {
+  if (PROPOSE_EDIT_RE.test(p)) {
     tools.push({
       id: 'write_file',
       name: 'Edit file',

@@ -99,7 +99,8 @@ uint64_t resident_sampled(const uint8_t* p, uint64_t n) {
 bool resident_sampled_n(const uint8_t* p, uint64_t n) { return resident_sampled(p, n) >= n; }
 /// The whole range with pread (a short read continues); false on an error or an end of file.
 bool pread_full(int fd, uint8_t* dst, uint64_t n, uint64_t off) {
-    if (fd < 0 || (dst == nullptr && n > 0)) return false;
+    if (n == 0) return fd >= 0;
+    if (fd < 0 || dst == nullptr) return false;
     if (off > (uint64_t) std::numeric_limits<off_t>::max() ||
         n > (uint64_t) std::numeric_limits<off_t>::max() - off) return false;
     uint64_t done = 0;
@@ -197,6 +198,30 @@ namespace {
 std::atomic<bool> g_io_pf_sort_conf{false};
 std::atomic<size_t> g_io_enqueue_max_q{512u};
 
+// Per-FileExpertSource O(1) dedup set for io_jobs_ (protected by each source's io_mu_,
+// created in set_io_prefetch() and erased in io_stop() for leak-free teardown).
+std::mutex g_io_dedup_mu;
+std::unordered_map<const FileExpertSource*, std::shared_ptr<std::unordered_set<int64_t>>> g_io_dedup_map;
+
+std::shared_ptr<std::unordered_set<int64_t>> io_dedup_get(const FileExpertSource* owner) {
+    std::lock_guard<std::mutex> lk(g_io_dedup_mu);
+    const auto it = g_io_dedup_map.find(owner);
+    return it != g_io_dedup_map.end() ? it->second : nullptr;
+}
+
+std::shared_ptr<std::unordered_set<int64_t>> io_dedup_reset(const FileExpertSource* owner) {
+    auto s = std::make_shared<std::unordered_set<int64_t>>();
+    s->reserve(128);
+    std::lock_guard<std::mutex> lk(g_io_dedup_mu);
+    g_io_dedup_map[owner] = s;
+    return s;
+}
+
+void io_dedup_erase(const FileExpertSource* owner) {
+    std::lock_guard<std::mutex> lk(g_io_dedup_mu);
+    g_io_dedup_map.erase(owner);
+}
+
 void refresh_io_pf_env_snapshots() noexcept {
     const char* v = std::getenv("STRATA_IO_PF_SORT_CONF");
     g_io_pf_sort_conf.store(v != nullptr && v[0] == '1' && v[1] == '\0', std::memory_order_relaxed);
@@ -236,38 +261,61 @@ void FileExpertSource::io_window_tick() {
 // stay within the budget; each job carries the layer clock by which it must have started (else the worker drops it).
 void FileExpertSource::warm_scored(int64_t layer, const int64_t* experts, const float* conf, int64_t n, int ahead) {
     if (!io_sched_ || !io_pf_ || !direct_.empty() || !io_ahead_ || !gate_open()) { warm(layer, experts, n); return; }
-    if (n <= 0 || layer < 0 || layer >= n_layers_) return;
+    if (experts == nullptr || n <= 0 || layer < 0 || layer >= n_layers_) return;
     const uint64_t bytes = layer_blob_bytes_[(size_t) layer];
+    if (bytes == 0) return;
+    // Pre-filter out-of-range and RAM-resident candidates and sort by confidence outside io_mu_
+    // so the mutex is never acquired when all candidates are already resident.
+    const bool sort_conf = g_io_pf_sort_conf.load(std::memory_order_relaxed);
+    int cand_idx[64];
+    int cand_n = 0;
+    const bool use_stack_filter = (n <= 64);
+    const int64_t layer_base = layer * n_expert_;
+    if (use_stack_filter) {
+        for (int64_t j = 0; j < n; ++j) {
+            const int64_t e = experts[j];
+            if (e < 0 || e >= n_expert_) continue;
+            const size_t index = (size_t) (layer_base + e);
+            if (complement_ready_ && resident_blob(index) != nullptr) continue;   // in the RAM copy
+            cand_idx[cand_n++] = (int) j;
+        }
+        if (cand_n == 0) return;
+        // PR #11 Wave 3 (opt-in, default OFF): STRATA_IO_PF_SORT_CONF=1 sorts candidates by
+        // descending router confidence so highest-value experts always win the NVMe I/O budget first.
+        if (sort_conf && conf != nullptr && cand_n > 1) {
+            std::sort(cand_idx, cand_idx + cand_n, [&](int a, int b) { return conf[a] > conf[b]; });
+        }
+    }
     const uint64_t deadline = io_epoch_.load(std::memory_order_relaxed) + (uint64_t) std::max(1, ahead);
+    auto dedup = io_dedup_get(this);
     bool any = false;
     {
         std::lock_guard<std::mutex> lk(io_mu_);
         const uint64_t budget = io_budget_now();
-        // PR #11 Wave 3 (opt-in, default OFF): STRATA_IO_PF_SORT_CONF=1 sorts candidates by
-        // descending router confidence so highest-value experts always win the NVMe I/O budget first.
-        const bool sort_conf = g_io_pf_sort_conf.load(std::memory_order_relaxed);
-        int ord[64];
-        const bool use_ord = sort_conf && conf != nullptr && n > 1 && n <= 64;
-        if (use_ord) {
-            for (int64_t k = 0; k < n; ++k) ord[k] = (int) k;
-            std::sort(ord, ord + n, [&](int a, int b) { return conf[a] > conf[b]; });
-        }
-        for (int64_t j_it = 0; j_it < n; ++j_it) {
-            const int64_t j = use_ord ? (int64_t) ord[j_it] : j_it;
+        const int64_t count = use_stack_filter ? (int64_t) cand_n : n;
+        for (int64_t j_it = 0; j_it < count; ++j_it) {
+            const int64_t j = use_stack_filter ? (int64_t) cand_idx[j_it] : j_it;
             const int64_t e = experts[j];
-            if (e < 0 || e >= n_expert_) continue;
-            const size_t index = (size_t) layer * (size_t) n_expert_ + (size_t) e;
-            if (complement_ready_ && resident_blob(index) != nullptr) continue;   // in the RAM copy
+            if (!use_stack_filter) {
+                if (e < 0 || e >= n_expert_) continue;
+                const size_t index = (size_t) (layer_base + e);
+                if (complement_ready_ && resident_blob(index) != nullptr) continue;   // in the RAM copy
+            }
             warm_count_.fetch_add(1, std::memory_order_relaxed);
             const double pressure = std::min(1.0, (double) io_q_bytes_ / (double) std::max<uint64_t>(1, budget));
             const double bar = (double) io_minconf_ + (1.0 - (double) io_minconf_) * pressure;
             const float c = conf != nullptr ? conf[j] : 1.0f;
             if ((double) c < bar) { io_pf_rej_conf_.fetch_add(1, std::memory_order_relaxed); continue; }
             if (io_win_bytes_ + bytes > budget) { io_pf_rej_budget_.fetch_add(1, std::memory_order_relaxed); continue; }
-            bool dup = false;
-            for (const IoJob& q : io_jobs_)
-                if (q.layer == (int32_t) layer && q.expert == (int32_t) e) { dup = true; break; }
-            if (dup) continue;
+            const int64_t job_key = layer_base + e;
+            if (dedup) {
+                if (!dedup->insert(job_key).second) continue;
+            } else {
+                bool dup = false;
+                for (const IoJob& q : io_jobs_)
+                    if (q.layer == (int32_t) layer && q.expert == (int32_t) e) { dup = true; break; }
+                if (dup) continue;
+            }
             io_jobs_.push_back({(int32_t) layer, (int32_t) e, c, deadline, bytes});
             io_q_bytes_ += bytes;
             io_win_bytes_ += bytes;
@@ -301,18 +349,15 @@ void FileExpertSource::set_io_prefetch(bool on, int threads) {
     }
     if (!warm_stamp_) warm_stamp_.reset(new std::atomic<uint32_t>[(size_t) (n_layers_ * n_expert_)]());
     io_threads_ = threads > 0 ? threads : 8;
-    if (const char* v = std::getenv("STRATA_IO_PF_AHEAD")) io_ahead_ = std::atoi(v) != 0;
-    {   // experts.bin: fill the page cache from the workers and let the kernels read the mapping (STRATA_IO_PF_STAGE=1: stage)
-        const char* v = std::getenv("STRATA_IO_PF_STAGE");
-        io_fill_ = role_ptr_.empty() && !(v != nullptr && std::atoi(v) != 0);
-    }
+    io_ahead_ = expert_source_env_bool("STRATA_IO_PF_AHEAD", true);
+    // experts.bin: fill the page cache from the workers and let the kernels read the mapping (STRATA_IO_PF_STAGE=1: stage)
+    io_fill_ = role_ptr_.empty() && !expert_source_env_bool("STRATA_IO_PF_STAGE", false);
     refresh_io_pf_env_snapshots();
     io_pf_ = true;
     io_stats_ = true;
     io_quit_ = false;
     {   // 149-prefetch: STRATA_IO_PF_SCHED=1 - deadlines, confidence admission and a per-window byte budget (off: as before)
-        const char* v = std::getenv("STRATA_IO_PF_SCHED");
-        io_sched_ = v != nullptr && std::atoi(v) != 0;
+        io_sched_ = expert_source_env_bool("STRATA_IO_PF_SCHED", false);
         auto parse_finite = [](const char* s, double fallback) -> double {
             if (s == nullptr || s[0] == '\0') return fallback;
             char* end = nullptr;
@@ -327,8 +372,8 @@ void FileExpertSource::set_io_prefetch(bool on, int threads) {
         }
         if (const char* m = std::getenv("STRATA_IO_PF_BUDGET_FRAC")) io_budget_frac_ = std::clamp(parse_finite(m, io_budget_frac_), 0.01, 4.0);
         if (const char* m = std::getenv("STRATA_IO_PF_TARGET")) io_target_ = std::clamp(parse_finite(m, io_target_), 0.0, 1.0);
-        gate_on_ = true;   // 0.2.0: the decode gate comes with io prefetch; STRATA_IO_PF_GATE=0 turns it off
-        if (const char* m = std::getenv("STRATA_IO_PF_GATE"); m != nullptr && m[0] != '\0') gate_on_ = std::atoi(m) != 0;
+        // 0.2.0: the decode gate comes with io prefetch; STRATA_IO_PF_GATE=0 turns it off
+        gate_on_ = expert_source_env_bool("STRATA_IO_PF_GATE", true);
         if (const char* m = std::getenv("STRATA_IO_PF_GATE_LO")) gate_lo_ = std::clamp(parse_finite(m, gate_lo_), 0.0, 1.0);
         if (const char* m = std::getenv("STRATA_IO_PF_GATE_HI")) gate_hi_ = std::clamp(parse_finite(m, gate_hi_), gate_lo_, 1.0);
         if (const char* m = std::getenv("STRATA_IO_PF_GATE_USEFUL")) gate_min_useful_ = std::clamp(parse_finite(m, gate_min_useful_), 0.0, 1.0);
@@ -338,6 +383,7 @@ void FileExpertSource::set_io_prefetch(bool on, int threads) {
         for (int64_t i = 0; i < n_layers_ * n_expert_; ++i) pf_mark_[(size_t) i].store(0, std::memory_order_relaxed);
     }
     io_jobs_.reserve(128);
+    (void) io_dedup_reset(this);
     io_workers_.reserve((size_t) io_threads_);
     for (int i = 0; i < io_threads_; ++i) io_workers_.emplace_back([this] { io_worker(); });
 #else
@@ -346,17 +392,20 @@ void FileExpertSource::set_io_prefetch(bool on, int threads) {
 }
 
 void FileExpertSource::io_stop() {
+    auto dedup = io_dedup_get(this);
     {
         std::lock_guard<std::mutex> lk(io_mu_);
         io_quit_ = true;
         io_q_.clear();
         io_jobs_.clear();
+        if (dedup) dedup->clear();
         io_q_bytes_ = 0;
     }
     io_cv_.notify_all();
     for (std::thread& t : io_workers_)
         if (t.joinable()) t.join();
     io_workers_.clear();
+    io_dedup_erase(this);
 #if defined(__linux__)
     for (int f : io_fds_) ::close(f);
 #endif
@@ -393,9 +442,11 @@ void FileExpertSource::io_worker() {
                 // 149-prefetch: drop the jobs whose layer the decode has reached (its demand read covers them); then the
                 // earliest deadline, the surest guess first among equals
                 const uint64_t now = io_epoch_.load(std::memory_order_relaxed);
+                auto dedup = io_dedup_get(this);
                 size_t best = SIZE_MAX;
                 for (size_t i = 0; i < io_jobs_.size();) {
                     if (io_jobs_[i].deadline <= now) {
+                        if (dedup) dedup->erase((int64_t) io_jobs_[i].layer * n_expert_ + (int64_t) io_jobs_[i].expert);
                         io_q_bytes_ -= std::min(io_q_bytes_, io_jobs_[i].bytes);
                         io_jobs_[i] = io_jobs_.back();
                         io_jobs_.pop_back();
@@ -410,6 +461,7 @@ void FileExpertSource::io_worker() {
                 if (best == SIZE_MAX) continue;   // all were late
                 layer = io_jobs_[best].layer;
                 expert = io_jobs_[best].expert;
+                if (dedup) dedup->erase((int64_t) layer * n_expert_ + (int64_t) expert);
                 io_q_bytes_ -= std::min(io_q_bytes_, io_jobs_[best].bytes);
                 io_jobs_[best] = io_jobs_.back();
                 io_jobs_.pop_back();
@@ -421,6 +473,8 @@ void FileExpertSource::io_worker() {
                 io_q_.pop_back();
             }
         }
+        if (layer < 0 || layer >= n_layers_ || expert < 0 || expert >= n_expert_ ||
+            layer_blob_bytes_[(size_t) layer] == 0) continue;
         io_pf_jobs_.fetch_add(1, std::memory_order_relaxed);
         const size_t index = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
         if (complement_ready_ && resident_blob(index) != nullptr) continue;
@@ -463,7 +517,7 @@ void FileExpertSource::io_worker() {
             bool any = false;
             uint64_t got = 0;
             for (int i = 0; i < ns; ++i) {
-                if (sp[i].fd < 0 || resident_sampled_n(sp[i].p, sp[i].n)) continue;
+                if (sp[i].n == 0 || sp[i].fd < 0 || resident_sampled_n(sp[i].p, sp[i].n)) continue;
                 if (!scratch.ensure((size_t) std::min<uint64_t>(sp[i].n, kFillChunk))) continue;
                 const auto t0 = std::chrono::steady_clock::now();
                 uint64_t done = 0;
@@ -803,7 +857,8 @@ void FileExpertSource::close() {
             if (stage_ev_live_.size() == stage_ev_.size()) {
                 for (size_t i = 0; i < stage_ev_.size(); ++i) {
                     if (stage_ev_live_[i] != 0 && stage_ev_[i] != nullptr) {
-                        (void) cudaEventSynchronize((cudaEvent_t) stage_ev_[i]);
+                        if (cudaEventQuery((cudaEvent_t) stage_ev_[i]) == cudaErrorNotReady)
+                            (void) cudaEventSynchronize((cudaEvent_t) stage_ev_[i]);
                         stage_ev_live_[i] = 0;
                     }
                 }
@@ -862,11 +917,15 @@ void FileExpertSource::close() {
 bool ExpertSource::copy_blob(int64_t layer, int64_t expert, uint8_t* dst) {
     const uint8_t* b = blob(layer, expert);
     if (b == nullptr || dst == nullptr) return false;
-    std::memcpy(dst, b, (size_t) strata::kernels::cpu::expert_layout().blob_bytes(layer));
+    const size_t bytes = (size_t) strata::kernels::cpu::expert_layout().blob_bytes(layer);
+    if (bytes == 0) return true;
+    std::memcpy(dst, b, bytes);
     return true;
 }
 
 bool ExpertSource::copy_blobs(const int32_t* layers, const int32_t* experts, uint8_t* const* dst, size_t n) {
+    if (n == 0) return true;
+    if (layers == nullptr || experts == nullptr || dst == nullptr) return false;
     for (size_t i = 0; i < n; ++i)
         if (!copy_blob(layers[i], experts[i], dst[i])) return false;
     return true;

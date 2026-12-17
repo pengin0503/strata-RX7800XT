@@ -87,6 +87,12 @@ export const OPTIN_FLAG_SPECS = Object.freeze([
 
 export const OPTIN_FLAG_KEYS = Object.freeze(OPTIN_FLAG_SPECS.map(spec => spec.key));
 const OPTIN_FLAG_KEY_SET = new Set(OPTIN_FLAG_KEYS);
+const DEFAULT_OPTIN_FLAGS = Object.freeze(
+  Object.fromEntries(OPTIN_FLAG_SPECS.map(spec => [spec.key, spec.defaultValue])),
+);
+const TRUTHY_OPTIN_ENV_VALUES = new Set(['1', 1, true]);
+const RE_UTF8_BOM = /^\uFEFF/;
+const EMPTY_ARM_ENV = Object.freeze({});
 
 export const OPTIN_PRESETS = Object.freeze({
   safe_default: Object.freeze({
@@ -140,7 +146,9 @@ export function validateOptinFlags(flags) {
     throw new Error('Opt-in flags must be a plain object.');
   }
   const validated = {};
-  for (const [key, value] of Object.entries(flags)) {
+  for (const key in flags) {
+    if (!Object.hasOwn(flags, key)) continue;
+    const value = flags[key];
     if (!OPTIN_FLAG_KEY_SET.has(key)) {
       throw new Error(`Unknown RX 7800 XT opt-in flag: ${key}`);
     }
@@ -156,14 +164,17 @@ export function loadOptinFlags(storePath = resolveOptinStorePath()) {
   if (typeof storePath !== 'string' || !storePath.trim()) return {};
   try {
     if (!existsSync(storePath)) return {};
-    const rawText = readFileSync(storePath, 'utf8').replace(/^\uFEFF/, '');
+    const rawFile = readFileSync(storePath, 'utf8');
+    const rawText = rawFile.charCodeAt(0) === 0xFEFF ? rawFile.replace(RE_UTF8_BOM, '') : rawFile;
     const parsed = JSON.parse(rawText);
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
     const source = parsed.flags && typeof parsed.flags === 'object' && !Array.isArray(parsed.flags)
       ? parsed.flags
       : parsed;
     const out = {};
-    for (const [key, value] of Object.entries(source)) {
+    for (const key in source) {
+      if (!Object.hasOwn(source, key)) continue;
+      const value = source[key];
       if (OPTIN_FLAG_KEY_SET.has(key) && (value === '0' || value === '1')) {
         out[key] = value;
       }
@@ -198,27 +209,28 @@ export function saveOptinFlags(flags, storePath = resolveOptinStorePath()) {
 }
 
 export function normalizeOptinFlagsWithDefaults(savedFlags = {}) {
+  if (!savedFlags || typeof savedFlags !== 'object') {
+    return { ...DEFAULT_OPTIN_FLAGS };
+  }
   const normalized = {};
-  for (const spec of OPTIN_FLAG_SPECS) {
-    const v = savedFlags?.[spec.key];
+  for (let i = 0; i < OPTIN_FLAG_SPECS.length; i++) {
+    const spec = OPTIN_FLAG_SPECS[i];
+    const v = savedFlags[spec.key];
     normalized[spec.key] = (v === '0' || v === '1') ? v : spec.defaultValue;
   }
   return normalized;
 }
 
 function extractArmEnv(armRow) {
-  const candidates = [
-    armRow?.arm?.env_overrides,
-    armRow?.env_overrides,
-    armRow?.env,
-    armRow?.flags,
-  ];
-  for (const candidate of candidates) {
-    if (candidate && typeof candidate === 'object' && !Array.isArray(candidate)) {
-      return candidate;
-    }
-  }
-  return {};
+  const c0 = armRow?.arm?.env_overrides;
+  if (c0 && typeof c0 === 'object' && !Array.isArray(c0)) return c0;
+  const c1 = armRow?.env_overrides;
+  if (c1 && typeof c1 === 'object' && !Array.isArray(c1)) return c1;
+  const c2 = armRow?.env;
+  if (c2 && typeof c2 === 'object' && !Array.isArray(c2)) return c2;
+  const c3 = armRow?.flags;
+  if (c3 && typeof c3 === 'object' && !Array.isArray(c3)) return c3;
+  return EMPTY_ARM_ENV;
 }
 
 function extractArmName(armRow, index) {
@@ -232,6 +244,10 @@ function isBaselineArm(armRow, name) {
   return name.toLowerCase() === 'baseline';
 }
 
+function compareCandidateArms(a, b) {
+  return b.candidate.gainPct - a.candidate.gainPct || a.enabledFlags.length - b.enabledFlags.length;
+}
+
 /**
  * Inspect a JSON report from `tools/bench_rx7800xt_upstream_optin_ab.py` and promote
  * ONLY arms that strictly pass bit-exact parity, 0-SSD invariance, and positive gain.
@@ -240,6 +256,7 @@ export function evaluateAbWinners(report) {
   const winners = {};
   const rejected = [];
   const promotedArmNames = [];
+  const rejectedArmNames = [];
 
   if (!report || typeof report !== 'object') {
     return {
@@ -249,8 +266,8 @@ export function evaluateAbWinners(report) {
         mode: 'invalid',
         totalArms: 0,
         evaluatedArms: 0,
-        promotedArms: [],
-        rejectedArms: [],
+        promotedArms: promotedArmNames,
+        rejectedArms: rejectedArmNames,
         winnerCount: 0,
         allGatesPassed: false,
       },
@@ -266,8 +283,8 @@ export function evaluateAbWinners(report) {
         mode: 'dry_run',
         totalArms: dryArms.length,
         evaluatedArms: 0,
-        promotedArms: [],
-        rejectedArms: [],
+        promotedArms: promotedArmNames,
+        rejectedArms: rejectedArmNames,
         winnerCount: 0,
         allGatesPassed: null,
       },
@@ -279,23 +296,35 @@ export function evaluateAbWinners(report) {
     : (Array.isArray(report?.arms) ? report.arms : []);
 
   const paired = Array.isArray(report?.summary?.arms);
-  const baselines = armRows.filter((row, i) => row && isBaselineArm(row, extractArmName(row, i)));
   const expectedRuns = report.config?.runs;
   const complete = row => row.all_runs_ok === true && Number.isInteger(row.runs_completed)
     && row.runs_completed > 0 && row.runs_completed === expectedRuns;
-  const baseline = baselines[0];
-  const validBaseline = baselines.length === 1 && baseline.verdict === 'BASELINE'
-    && baseline.bit_exact_ok === true && baseline.zero_ssd_ok === true && complete(baseline)
-    && Array.isArray(baseline.gate_failures) && !baseline.gate_failures.length;
-  const candidates = [];
-  let evaluatedArms = 0;
 
+  // Single pre-pass separates baseline rows from non-baseline rows without calling extractArmName/isBaselineArm twice
+  let baselineCount = 0;
+  let baseline = null;
+  const nonBaselineRows = [];
   for (let i = 0; i < armRows.length; i++) {
     const row = armRows[i];
     if (!row || typeof row !== 'object') continue;
     const name = extractArmName(row, i);
-    if (isBaselineArm(row, name)) continue;
-    evaluatedArms += 1;
+    if (isBaselineArm(row, name)) {
+      if (baselineCount === 0) baseline = row;
+      baselineCount += 1;
+    } else {
+      nonBaselineRows.push({ row, name });
+    }
+  }
+
+  const validBaseline = baselineCount === 1 && baseline.verdict === 'BASELINE'
+    && baseline.bit_exact_ok === true && baseline.zero_ssd_ok === true && complete(baseline)
+    && Array.isArray(baseline.gate_failures) && !baseline.gate_failures.length;
+  const pairedGatesOk = !paired || (validBaseline && report.summary.all_gates_passed === true);
+  const candidates = [];
+  const evaluatedArms = nonBaselineRows.length;
+
+  for (let i = 0; i < nonBaselineRows.length; i++) {
+    const { row, name } = nonBaselineRows[i];
 
     const rawBitExact = row.bit_exact !== undefined ? row.bit_exact : row.bit_exact_ok;
     const rawZeroSsd = row.zero_ssd !== undefined ? row.zero_ssd : row.zero_ssd_ok;
@@ -305,53 +334,80 @@ export function evaluateAbWinners(report) {
     const gainPct = Number.isFinite(rawGain) ? rawGain : null;
     const status = typeof row.status === 'string' ? row.status.trim().toUpperCase() : null;
     const verdict = typeof row.verdict === 'string' ? row.verdict.trim().toUpperCase() : null;
-    const gateFailures = Array.isArray(row.gate_failures) ? row.gate_failures : [];
+    const gateFailures = Array.isArray(row.gate_failures) ? row.gate_failures : null;
 
     const reasons = [];
-    if (gateFailures.length > 0) {
-      reasons.push(...gateFailures.map(String));
+    const reasonSet = new Set();
+    const addReason = (reason) => {
+      if (!reasonSet.has(reason)) {
+        reasonSet.add(reason);
+        reasons.push(reason);
+      }
+    };
+
+    if (gateFailures !== null && gateFailures.length > 0) {
+      for (let j = 0; j < gateFailures.length; j++) {
+        addReason(String(gateFailures[j]));
+      }
     }
     // The Python runner separately decides HOLD, ROLLBACK, REJECT, and
     // PROMOTE. A small positive HOLD is not a winner. Legacy flat reports
     // may omit verdict, but a PASS string is never proof of either gate.
-    if (report.mode !== 'execute') reasons.push('not_executed');
-    if (paired && (!validBaseline || report.summary.all_gates_passed !== true)) reasons.push('paired_gates_failed');
-    if ((paired || row.verdict !== undefined) && verdict !== 'PROMOTE') reasons.push(`verdict:${verdict}`);
-    if (row.status !== undefined && status !== 'PASS') reasons.push(`status:${status}`);
-    if ((paired || row.gate_failures !== undefined) && !Array.isArray(row.gate_failures)) reasons.push('invalid_gate_failures');
-    if (paired ? !complete(row) : row.all_runs_ok === false) reasons.push('incomplete_runs');
-    if (row.arm?.wave32_kernels_build === true) reasons.push('different_engine_build');
-    if (row.pswpin_delta_total || row.pswpout_delta_total) reasons.push('swap_activity');
+    if (report.mode !== 'execute') addReason('not_executed');
+    if (!pairedGatesOk) addReason('paired_gates_failed');
+    if ((paired || row.verdict !== undefined) && verdict !== 'PROMOTE') addReason(`verdict:${verdict}`);
+    if (row.status !== undefined && status !== 'PASS') addReason(`status:${status}`);
+    if ((paired || row.gate_failures !== undefined) && gateFailures === null) addReason('invalid_gate_failures');
+    if (paired ? !complete(row) : row.all_runs_ok === false) addReason('incomplete_runs');
+    if (row.arm?.wave32_kernels_build === true) addReason('different_engine_build');
+    if (row.pswpin_delta_total || row.pswpout_delta_total) addReason('swap_activity');
     const explicitBitExact = typeof rawBitExact === 'boolean' ? rawBitExact : null;
     const explicitZeroSsd = typeof rawZeroSsd === 'boolean' ? rawZeroSsd : null;
     if (explicitBitExact !== true || (paired && row.bit_exact_ok !== true)) {
-      reasons.push(explicitBitExact === null ? 'bit_exact_unverified' : 'bit_exact_failed');
+      addReason(explicitBitExact === null ? 'bit_exact_unverified' : 'bit_exact_failed');
     }
     if (explicitZeroSsd !== true || (paired && row.zero_ssd_ok !== true)) {
-      reasons.push(explicitZeroSsd === null ? 'zero_ssd_unverified' : 'zero_ssd_failed');
+      addReason(explicitZeroSsd === null ? 'zero_ssd_unverified' : 'zero_ssd_failed');
     }
-    if (!(gainPct > 0)) reasons.push('non_positive_gain');
+    if (!(gainPct > 0)) addReason('non_positive_gain');
 
     const envMap = extractArmEnv(row);
-    const enabledFlags = Object.entries(envMap)
-      .filter(([k, v]) => OPTIN_FLAG_KEY_SET.has(k) && (v === '1' || v === 1 || v === true))
-      .map(([k]) => k);
+    const enabledFlags = [];
+    let hasUncontrolledFlags = false;
+    for (const key in envMap) {
+      if (!Object.hasOwn(envMap, key)) continue;
+      if (!OPTIN_FLAG_KEY_SET.has(key)) {
+        hasUncontrolledFlags = true;
+      } else if (TRUTHY_OPTIN_ENV_VALUES.has(envMap[key])) {
+        enabledFlags.push(key);
+      }
+    }
 
-    if (!enabledFlags.length) reasons.push('no_optin_flags_enabled');
-    if (Object.keys(envMap).some(key => !OPTIN_FLAG_KEY_SET.has(key))) reasons.push('uncontrolled_flags');
-    const candidate = {name, gainPct, bitExact: explicitBitExact, zeroSsd: explicitZeroSsd, verdict, status};
-    if (reasons.length) rejected.push({...candidate, reasons: [...new Set(reasons)]});
-    else candidates.push({candidate, enabledFlags});
+    if (enabledFlags.length === 0) addReason('no_optin_flags_enabled');
+    if (hasUncontrolledFlags) addReason('uncontrolled_flags');
+    const candidate = { name, gainPct, bitExact: explicitBitExact, zeroSsd: explicitZeroSsd, verdict, status };
+    if (reasons.length > 0) {
+      rejected.push({ ...candidate, reasons });
+      rejectedArmNames.push(name);
+    } else {
+      candidates.push({ candidate, enabledFlags });
+    }
   }
 
   // Two individually faster arms do not prove their combination. Choose one
   // measured configuration, preferring fewer toggles on an exact tie.
-  candidates.sort((a,b) => b.candidate.gainPct - a.candidate.gainPct || a.enabledFlags.length - b.enabledFlags.length);
-  if (candidates.length) {
-    const [best, ...alternatives] = candidates;
-    for (const key of best.enabledFlags) winners[key] = '1';
+  if (candidates.length > 1) candidates.sort(compareCandidateArms);
+  if (candidates.length > 0) {
+    const best = candidates[0];
+    for (let i = 0; i < best.enabledFlags.length; i++) {
+      winners[best.enabledFlags[i]] = '1';
+    }
     promotedArmNames.push(best.candidate.name);
-    for (const {candidate} of alternatives) rejected.push({...candidate, reasons:['not_best_measured_arm']});
+    for (let i = 1; i < candidates.length; i++) {
+      const alt = candidates[i].candidate;
+      rejected.push({ ...alt, reasons: ['not_best_measured_arm'] });
+      rejectedArmNames.push(alt.name);
+    }
   }
 
   return {
@@ -362,7 +418,7 @@ export function evaluateAbWinners(report) {
       totalArms: armRows.length,
       evaluatedArms,
       promotedArms: promotedArmNames,
-      rejectedArms: rejected.map(r => r.name),
+      rejectedArms: rejectedArmNames,
       winnerCount: Object.keys(winners).length,
       allGatesPassed: paired ? validBaseline && report.summary.all_gates_passed === true : rejected.length === 0 && evaluatedArms > 0,
     },
@@ -385,12 +441,50 @@ function validateSafeCliArg(value, fieldName) {
   return trimmed;
 }
 
-function appendBounded(current, chunk) {
-  const text = Buffer.isBuffer(chunk) ? chunk.toString('utf8') : String(chunk ?? '');
-  if (!text) return current;
-  const combined = current + text;
-  if (combined.length <= MAX_CAPTURED_OUTPUT_BYTES) return combined;
-  return combined.slice(-MAX_CAPTURED_OUTPUT_BYTES);
+/**
+ * O(1) amortized bounded output accumulator (avoids O(N * 64KiB) string copy per chunk).
+ */
+function createBoundedOutputBuffer(maxChars = MAX_CAPTURED_OUTPUT_BYTES) {
+  const chunks = [];
+  let head = 0;
+  let totalChars = 0;
+
+  return {
+    append(chunk) {
+      const text = Buffer.isBuffer(chunk) ? chunk.toString('utf8') : String(chunk ?? '');
+      if (!text) return;
+      if (text.length >= maxChars) {
+        chunks.length = 0;
+        head = 0;
+        chunks.push(text.slice(-maxChars));
+        totalChars = maxChars;
+        return;
+      }
+      chunks.push(text);
+      totalChars += text.length;
+      while (totalChars > maxChars && head < chunks.length) {
+        const overflow = totalChars - maxChars;
+        const first = chunks[head];
+        if (first.length <= overflow) {
+          totalChars -= first.length;
+          chunks[head] = undefined;
+          head += 1;
+        } else {
+          chunks[head] = first.slice(overflow);
+          totalChars -= overflow;
+          break;
+        }
+      }
+      if (head > 64 && head * 2 >= chunks.length) {
+        chunks.splice(0, head);
+        head = 0;
+      }
+    },
+    toString() {
+      if (totalChars === 0 || head >= chunks.length) return '';
+      return head === 0 ? chunks.join('') : chunks.slice(head).join('');
+    },
+  };
 }
 
 export function createOptinAbRunner({
@@ -487,8 +581,8 @@ export function createOptinAbRunner({
     };
 
     activeDone = new Promise(resolveDone => {
-      let stdout = '';
-      let stderr = '';
+      const stdoutBuf = createBoundedOutputBuffer(MAX_CAPTURED_OUTPUT_BYTES);
+      const stderrBuf = createBoundedOutputBuffer(MAX_CAPTURED_OUTPUT_BYTES);
       let settled = false;
 
       const finish = (nextState) => {
@@ -519,8 +613,8 @@ export function createOptinAbRunner({
       }
 
       activeChild = child;
-      child.stdout?.on('data', chunk => { stdout = appendBounded(stdout, chunk); });
-      child.stderr?.on('data', chunk => { stderr = appendBounded(stderr, chunk); });
+      child.stdout?.on('data', chunk => { stdoutBuf.append(chunk); });
+      child.stderr?.on('data', chunk => { stderrBuf.append(chunk); });
 
       child.on('error', err => {
         finish({
@@ -542,6 +636,7 @@ export function createOptinAbRunner({
           parsedReport = null;
         }
 
+        const stderrText = stderrBuf.toString().trim();
         if (parsedReport && typeof parsedReport === 'object') {
           const evaluated = evaluateAbWinners(parsedReport);
           const modeMatches = parsedReport.mode === (isDryRun ? 'dry_run' : 'execute');
@@ -553,13 +648,13 @@ export function createOptinAbRunner({
             report: parsedReport,
             winners: success ? evaluated.winners : {},
             rejected: evaluated.rejected,
-            summary: success ? evaluated.summary : {...evaluated.summary, promotedArms: [], winnerCount: 0, allGatesPassed: false},
-            error: !modeMatches ? 'Unexpected benchmark report mode.' : success ? null : (stderr.trim().slice(-500) || `Benchmark exited with code ${code}`),
+            summary: success ? evaluated.summary : { ...evaluated.summary, promotedArms: [], winnerCount: 0, allGatesPassed: false },
+            error: !modeMatches ? 'Unexpected benchmark report mode.' : success ? null : (stderrText.slice(-500) || `Benchmark exited with code ${code}`),
           });
           return;
         }
 
-        const errMsg = stderr.trim().slice(-500) || stdout.trim().slice(-500) || `Benchmark process failed (exit ${code ?? 'unknown'}).`;
+        const errMsg = stderrText.slice(-500) || stdoutBuf.toString().trim().slice(-500) || `Benchmark process failed (exit ${code ?? 'unknown'}).`;
         finish({
           ...state,
           status: 'error',
@@ -581,13 +676,16 @@ export function createOptinAbRunner({
       return { ok: false, error: 'no_completed_run', detail: 'No completed A/B benchmark run available.' };
     }
 
-    if (state.dryRun || !Object.keys(state.winners).length) {
+    const winnerKeys = Object.keys(state.winners);
+    if (state.dryRun || winnerKeys.length === 0) {
       return { ok: false, error: 'no_winners', detail: 'There is no measured winning configuration to apply.' };
     }
     const targetStorePath = resolveStore();
     const existing = loadOptinFlags(targetStorePath);
-    if (Object.keys(existing).some(k => existing[k] === '1' && state.winners[k] !== '1')) {
-      return { ok: false, error: 'untested_combination', detail: 'An existing flag is outside the winning configuration. Turn it off before applying.' };
+    for (const k in existing) {
+      if (Object.hasOwn(existing, k) && existing[k] === '1' && state.winners[k] !== '1') {
+        return { ok: false, error: 'untested_combination', detail: 'An existing flag is outside the winning configuration. Turn it off before applying.' };
+      }
     }
     const merged = { ...existing, ...state.winners };
     const saved = saveOptinFlags(merged, targetStorePath);
@@ -617,7 +715,7 @@ export function createOptinAbRunner({
     return {
       ok: true,
       winners: { ...state.winners },
-      appliedCount: Object.keys(state.winners).length,
+      appliedCount: winnerKeys.length,
       flags: normalized,
       savedFlags: saved,
       storePath: targetStorePath,

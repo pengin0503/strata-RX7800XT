@@ -7,7 +7,7 @@
             stopped_at_ = c0;
             break;
         }
-        if (env_cfg::trace()) {
+        if (run_trace) {
             static const Clock::time_point t0 = Clock::now();   // process-wide (C++11 thread-safe init across stages)
             const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
             std::fprintf(stderr, "strata trace: prompt chunk %lld of %lld stage [%lld,%lld) %.1f ms\n", (long long) c0,
@@ -61,8 +61,7 @@
             }
             const bool last = T == n - c0;
             int64_t next_n = 0;
-            if (!last && !stop_at_chunk && remote_cap_ > 0 &&
-                mixed_prefill_ahead_enabled(std::getenv("STRATA_MIXED_PF_AHEAD"))) {
+            if (!last && !stop_at_chunk && remote_cap_ > 0 && run_mixed_pf_ahead) {
                 const int64_t floor = m.fused_bufs ? stream_all_min() : 0;
                 const int64_t tail = m.fused_bufs ? tail_room() : 0;
                 next_n = mixed_prefill_next_rows(c0, T, n, cap, floor, tail, chunk_len_at);
@@ -75,9 +74,9 @@
                 if (err.empty()) err = "prefill: Swift mixed-stage producer returned no rows";
                 return false;
             }
-            if (!pf_copy_ok(cudaMemcpyAsync(m.R, rows, size_t(T) * kMixedPrefillRowBytes,
+            if (T > 0 && (!pf_copy_ok(cudaMemcpyAsync(m.R, rows, size_t(T) * kMixedPrefillRowBytes,
                                             cudaMemcpyHostToDevice, m.cs), err, "mixed prefill H2D") ||
-                !pf_copy_ok(cudaStreamSynchronize(m.cs), err, "mixed prefill H2D fence")) return false;
+                !pf_copy_ok(cudaStreamSynchronize(m.cs), err, "mixed prefill H2D fence"))) return false;
             if (kv_compare_chunks)
                 std::fprintf(stderr, "strata prefill: Swift mixed hand-off input pos=%lld rows=%lld bytes=%zu\n",
                              (long long) p0, (long long) T, size_t(T) * kMixedPrefillRowBytes);
@@ -98,7 +97,7 @@
                     ok = cudaMemcpyAsync(m.R + (size_t) r0 * D, hand_in_ + (size_t) r0 * D, (size_t) nr * D * 4,
                                          cudaMemcpyHostToDevice, m.cs) == cudaSuccess;
             }
-            if (ok && !whole)
+            if (ok && !whole && T > 0)
                 ok = cudaMemcpyAsync(m.R, hand_in_ + (size_t) c0 * D, (size_t) T * D * 4, cudaMemcpyHostToDevice,
                                      m.cs) == cudaSuccess;
             if (!ok) {
@@ -114,7 +113,7 @@
                       cudaGetErrorString(cudaGetLastError());
                 return false;
             }
-        } else if (hand_in_ != nullptr && hand_in_ != m.R) {
+        } else if (hand_in_ != nullptr && hand_in_ != m.R && T > 0) {
             if (cudaMemcpyAsync(m.R, hand_in_ + (size_t) c0 * D, (size_t) T * D * 4, cudaMemcpyHostToDevice, m.cs) !=
                 cudaSuccess) {
                 err = "prefill: the layer split's hand-off upload failed";
@@ -180,7 +179,7 @@
             if (!ple_on || ple_uploaded) return true;
             const bool can_side_now = m.ple_copy != nullptr && m.ple_raw_free != nullptr &&
                                       m.ple_pageable[ple_buf].empty() &&
-                                      (ple_copy_generic || (ple_compact_on() && m.ple_raw_dev != nullptr));
+                                      (ple_copy_generic || (run_ple_compact && m.ple_raw_dev != nullptr));
             if (!wait_gather) {
                 if (!can_side_now || !ple_next.valid() ||
                     ple_next.wait_for(std::chrono::seconds(0)) != std::future_status::ready)
@@ -212,13 +211,15 @@
                                           m.ple_pageable[ple_buf].empty();
             const bool ple_side = ple_side_compact || ple_side_generic;
             const cudaStream_t ple_up = ple_side ? m.ple_copy : m.cs;
+            if (ple_side) ple_drain.active = true;
             if ((ple_side && cudaStreamWaitEvent(m.ple_copy, m.ple_raw_free, 0) != cudaSuccess) ||
-                (m.ple_compact[ple_buf]
-                     ? cudaMemcpyAsync(m.ple_raw_dev, m.ple_emb_host[ple_buf], ple_upload_bytes, cudaMemcpyHostToDevice, ple_up)
-                     : m.ple_pageable[ple_buf].empty()
-                     ? cudaMemcpyAsync(m.ple_emb, m.ple_emb_host[ple_buf], ple_upload_bytes, cudaMemcpyHostToDevice, ple_up)
-                     : m.up_ring.h2d(m.ple_emb, m.ple_emb_host[ple_buf], ple_upload_bytes, m.cs)) !=
-                    cudaSuccess ||
+                (ple_upload_bytes > 0 &&
+                 (m.ple_compact[ple_buf]
+                      ? cudaMemcpyAsync(m.ple_raw_dev, m.ple_emb_host[ple_buf], ple_upload_bytes, cudaMemcpyHostToDevice, ple_up)
+                      : m.ple_pageable[ple_buf].empty()
+                      ? cudaMemcpyAsync(m.ple_emb, m.ple_emb_host[ple_buf], ple_upload_bytes, cudaMemcpyHostToDevice, ple_up)
+                      : m.up_ring.h2d(m.ple_emb, m.ple_emb_host[ple_buf], ple_upload_bytes, m.cs)) !=
+                     cudaSuccess) ||
                 cudaEventRecord(m.ple_copied[ple_buf], ple_up) != cudaSuccess) {
                 err = std::string("prefill: the PLE rows' upload failed: ") + cudaGetErrorString(cudaGetLastError());
                 return false;
@@ -248,8 +249,14 @@
             }
             if (c0 + T < n) {
                 // the other buffer's upload (a chunk ago) is done before the SSD thread refills it
-                if (cudaEventSynchronize(m.ple_copied[ple_buf ^ 1]) != cudaSuccess) {
-                    err = std::string("prefill: the PLE rows' upload failed: ") + cudaGetErrorString(cudaGetLastError());
+                const cudaError_t pq = cudaEventQuery(m.ple_copied[ple_buf ^ 1]);
+                if (pq == cudaErrorNotReady) {
+                    if (cudaEventSynchronize(m.ple_copied[ple_buf ^ 1]) != cudaSuccess) {
+                        err = std::string("prefill: the PLE rows' upload failed: ") + cudaGetErrorString(cudaGetLastError());
+                        return false;
+                    }
+                } else if (pq != cudaSuccess) {
+                    err = std::string("prefill: the PLE rows' upload failed: ") + cudaGetErrorString(pq);
                     return false;
                 }
                 const int64_t c1 = c0 + T;
@@ -272,28 +279,31 @@
                 prev[1] = (int32_t) tokens[c0];
             }
         }
-        // ---- the QSA step records of every position in the chunk
-        fill_prefill_qsa_steps(m.steps_host.data(), p0, T, s, strata::kernels::qsa_step_fill);
-        const int64_t dense_qsa_prefix = run_dense_qsa_elide
-                ? qsa_dense_batches(m.score_slab, m.steps_host.data(), T, m.cap) : 0;
+        // ---- the QSA step records of every position in the chunk (skipped when this stage has no QSA layers)
+        int64_t dense_qsa_prefix = 0;
 #if defined(STRATA_USE_HIP) && defined(STRATA_WMMA_GFX11) && defined(__linux__)
         // Explicit 0/1 probes use the same WMMA variant in both arms.
         // Unset, fully dense, non-Swift, split and diagnostic runs retain
         // the existing path. The Shelf gate already checked the device.
-        const char* const suffix_opt = run_dense_qsa_elide ? std::getenv("STRATA_PF_QSA_QUERY_SUFFIX") : nullptr;
-        const int suffix_mode = suffix_opt && !std::strcmp(suffix_opt, "1") ? 1 :
-                                suffix_opt && !std::strcmp(suffix_opt, "0") ? 0 : -1;
-        const int64_t query_dead = suffix_mode >= 0 && !kva_run && !kva.capture && !m.f16_io && !m.mixed_bf_lo &&
-                N == 2048 && kIdxQHeads == 4 && kIdxK == 128 && m.cap == 2051 && !std::getenv("STRATA_COLD_TRACE")
-            ? qsa_query_dead_rows(T, dense_qsa_prefix) : 0;
+        const int suffix_mode = run_qsa_suffix_mode;
+        int64_t query_dead = 0;
 #endif
-        if (!m.steps_up.upload(m.steps_dev, m.steps_host.data(), (size_t) T * strata::kernels::kStepCount, m.cs)) {
-            err = "prefill: the QSA step records' upload failed";
-            return false;
+        if (stage_has_qsa && T > 0) {
+            fill_prefill_qsa_steps(m.steps_host.data(), p0, T, s, strata::kernels::qsa_step_fill);
+            dense_qsa_prefix = run_dense_qsa_elide
+                    ? qsa_dense_batches(m.score_slab, m.steps_host.data(), T, m.cap) : 0;
+#if defined(STRATA_USE_HIP) && defined(STRATA_WMMA_GFX11) && defined(__linux__)
+            query_dead = suffix_mode >= 0 && !kva_run && !kva.capture && !m.f16_io && !m.mixed_bf_lo &&
+                    N == 2048 && kIdxQHeads == 4 && kIdxK == 128 && m.cap == 2051 && !run_cold_trace
+                ? qsa_query_dead_rows(T, dense_qsa_prefix) : 0;
+#endif
+            if (!m.steps_up.upload(m.steps_dev, m.steps_host.data(), (size_t) T * strata::kernels::kStepCount, m.cs)) {
+                err = "prefill: the QSA step records' upload failed";
+                return false;
+            }
         }
 
-        int64_t qsa_index = 0, gdn_index = 0;
-        for (int64_t l = 0; l < LB; ++l) (core::is_qsa_layer(g, l) ? qsa_index : gdn_index) += 1;
+        int64_t qsa_index = stage_qsa_index0, gdn_index = stage_gdn_index0;
         int64_t kv_pending = -1;
         auto kv_prefetch_after = [&](int64_t layer, int64_t ordinal) -> bool {
             if (!kv_prefetch || p0 <= 0) return true;
@@ -309,6 +319,7 @@
                     err = "prefill: releasing KV staging pool";
                     return false;
                 }
+                kv_drain.active = true;
                 strata::kernels::kv_stage_from_host(pools_of(m.stage, m.ident_table), state.host,
                     core::qsa_kv_format(state), (p0 + s.page_size - 1) / s.page_size, s, m.kv_copy);
                 if (cudaPeekAtLastError() != cudaSuccess ||
@@ -368,8 +379,9 @@
                 const PeerPrefill::PsEntry& en = P.pseq[P.p_issued];
                 const size_t sl = P.p_issued % (size_t) P.RP;
                 if (P.plive[sl] && !pf_copy_ok(cudaStreamWaitEvent(P.s_cp, P.pused[sl], 0), err, "peer slot wait")) return false;
-                if (!pf_copy_ok(cudaMemcpyAsync(P.pstage[sl], en.blob, (size_t) lay0.blob_bytes(en.l),
-                                                cudaMemcpyHostToDevice, P.s_cp), err, "peer expert H2D") ||
+                const size_t blob_bytes = (size_t) lay0.blob_bytes(en.l);
+                if ((blob_bytes > 0 && !pf_copy_ok(cudaMemcpyAsync(P.pstage[sl], en.blob, blob_bytes,
+                                                cudaMemcpyHostToDevice, P.s_cp), err, "peer expert H2D")) ||
                     !pf_copy_ok(cudaEventRecord(P.pcopied[sl], P.s_cp), err, "peer expert copy fence")) return false;
                 P.plive[sl] = 1;
                 ++P.p_issued;

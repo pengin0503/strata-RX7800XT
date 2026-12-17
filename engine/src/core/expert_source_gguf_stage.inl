@@ -149,29 +149,33 @@ bool FileExpertSource::copy_from_files(int64_t layer, int64_t expert, uint8_t* d
     if (io_pf_ || io_stats_) {   // count what the page cache holds; with io prefetch, read what it does not with pread
         Span sp[3];
         const int ns = spans(layer, expert, sp);
-        for (int i = 0; i < ns; ++i) {
-            const uint64_t res = resident_in(sp[i].p, sp[i].n);
-            io_cached_.fetch_add(res, std::memory_order_relaxed);
-            io_uncached_.fetch_add(sp[i].n - res, std::memory_order_relaxed);
+        if (ns > 0) {
             const bool dec = in_decode();
-            if (gate_on_ && dec) {
-                gate_c_.fetch_add(res, std::memory_order_relaxed);
-                gate_u_.fetch_add(sp[i].n - res, std::memory_order_relaxed);
-            }
-            if (io_pf_ && res < sp[i].n && sp[i].fd >= 0 && !(dec && !gate_open())) {
-                const auto t0 = std::chrono::steady_clock::now();
-                const bool ok = pread_full(sp[i].fd, dst + sp[i].at, sp[i].n, sp[i].off);
-                io_pread_us_.fetch_add((uint64_t) std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count(),
-                                       std::memory_order_relaxed);
-                io_pread_n_.fetch_add(1, std::memory_order_relaxed);
-                if (ok) {
-                    io_pread_bytes_.fetch_add(sp[i].n, std::memory_order_relaxed);
-                    continue;
+            const bool allow_pread = io_pf_ && !(dec && !gate_open());
+            for (int i = 0; i < ns; ++i) {
+                if (sp[i].n == 0) continue;
+                const uint64_t res = resident_in(sp[i].p, sp[i].n);
+                io_cached_.fetch_add(res, std::memory_order_relaxed);
+                io_uncached_.fetch_add(sp[i].n - res, std::memory_order_relaxed);
+                if (gate_on_ && dec) {
+                    gate_c_.fetch_add(res, std::memory_order_relaxed);
+                    gate_u_.fetch_add(sp[i].n - res, std::memory_order_relaxed);
                 }
+                if (allow_pread && res < sp[i].n && sp[i].fd >= 0) {
+                    const auto t0 = std::chrono::steady_clock::now();
+                    const bool ok = pread_full(sp[i].fd, dst + sp[i].at, sp[i].n, sp[i].off);
+                    io_pread_us_.fetch_add((uint64_t) std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count(),
+                                           std::memory_order_relaxed);
+                    io_pread_n_.fetch_add(1, std::memory_order_relaxed);
+                    if (ok) {
+                        io_pread_bytes_.fetch_add(sp[i].n, std::memory_order_relaxed);
+                        continue;
+                    }
+                }
+                std::memcpy(dst + sp[i].at, sp[i].p, (size_t) sp[i].n);
             }
-            std::memcpy(dst + sp[i].at, sp[i].p, (size_t) sp[i].n);
+            return true;
         }
-        if (ns > 0) return true;
     }
 #endif
     if (!role_ptr_.empty()) {
@@ -188,14 +192,15 @@ bool FileExpertSource::copy_from_files(int64_t layer, int64_t expert, uint8_t* d
             }
 #endif
             const uint64_t per = role_bytes_[i];
-            std::memcpy(dst + at, role_ptr_[i] + (size_t) ((uint64_t) expert * per), (size_t) per);
+            if (per > 0) std::memcpy(dst + at, role_ptr_[i] + (size_t) ((uint64_t) expert * per), (size_t) per);
             at += per;
         }
         return true;
     }
     const uint8_t* b = mapped_blob(layer, expert);
     if (b == nullptr) return false;
-    std::memcpy(dst, b, (size_t) layer_blob_bytes_[(size_t) layer]);
+    const size_t nbytes = (size_t) layer_blob_bytes_[(size_t) layer];
+    if (nbytes > 0) std::memcpy(dst, b, nbytes);
     return true;
 }
 
@@ -209,7 +214,10 @@ void FileExpertSource::open_verify_handles() {
     if (v == nullptr || v[0] == '\0' || v[0] == '0') return;
     verify_on_.store(true, std::memory_order_relaxed);
     const char* d = std::getenv("STRATA_BLOB_VERIFY_DELAY_SEC");
-    if (d != nullptr && *d != '\0') verify_delay_ms_ = (int64_t) atoi(d) * 1000;
+    long delay_sec = 0;
+    if (d != nullptr && *d != '\0' && parse_env_long(d, delay_sec) && delay_sec > 0) {
+        verify_delay_ms_ = (int64_t) delay_sec * 1000;
+    }
     verify_t0_ = std::chrono::steady_clock::now();
     std::fprintf(stderr,
                  "strata nan879-verify: ON (STRATA_BLOB_VERIFY=1): %zu shard file(s), per-thread synchronous handles; every read_direct blob is re-read and compared%s\n",
@@ -432,19 +440,28 @@ bool FileExpertSource::claim_stage(int64_t key, size_t& v, bool& fill, bool ahea
         if (!ahead && stage_pf_[v]) {   // a layer asked for what was read ahead
             stage_pf_[v] = 0;
             io_pf_used_.fetch_add(1, std::memory_order_relaxed);
-            io_pf_used_bytes_.fetch_add(layer_blob_bytes_[(size_t) (key / n_expert_)], std::memory_order_relaxed);
+            const int64_t layer_idx = n_expert_ > 0 ? (key / n_expert_) : -1;
+            if (layer_idx >= 0 && (size_t) layer_idx < layer_blob_bytes_.size()) {
+                io_pf_used_bytes_.fetch_add(layer_blob_bytes_[(size_t) layer_idx], std::memory_order_relaxed);
+            }
         }
         return true;
     }
-    v = stage_buf_.size();
+    const size_t n_stage = stage_buf_.size();
+    v = n_stage;
     uint64_t oldest = std::numeric_limits<uint64_t>::max();
-    for (size_t i = 0; i < stage_buf_.size(); ++i)
-        if (!stage_busy_[i] && (stage_epoch_[i] + kStageAge <= epoch_ || stage_used_[i] + kStageSeq <= seq) &&
-            stage_used_[i] < oldest) {
-            oldest = stage_used_[i];
+    const auto* const busy = stage_busy_.data();
+    const uint64_t* const ep = stage_epoch_.data();
+    const uint64_t* const used = stage_used_.data();
+    for (size_t i = 0; i < n_stage; ++i) {
+        if (busy[i] || used[i] >= oldest) continue;
+        if ((epoch_ >= ep[i] && epoch_ - ep[i] >= kStageAge) ||
+            (seq >= used[i] && seq - used[i] >= kStageSeq)) {
+            oldest = used[i];
             v = i;
         }
-    if (v == stage_buf_.size()) {
+    }
+    if (v == n_stage) {
         if (stage_blob_ == 0) return false;   // no buffer size is known: a zero-byte buffer would be a blob-sized overrun
         // Pinned, where the driver allows: a stage buffer is the source of the cache fill's cudaMemcpyAsync,
         // and a pageable source is staged through the driver's bounce buffer - an extra copy at a fraction of
@@ -453,7 +470,11 @@ bool FileExpertSource::claim_stage(int64_t key, size_t& v, bool& fill, bool ahea
         // the host has kStagePinFloor of RAM to spare beside this buffer (the pool grows to ~257 buffers, 0.4-0.6 GiB):
         // a low-RAM box keeps pageable ones instead of paying for the pinning (recommend, never force).
         const char* pin_env = std::getenv("STRATA_STAGE_PIN");
-        const int pin_mode = (pin_env == nullptr) ? -1 : (std::atoi(pin_env) != 0 ? 1 : 0);
+        int pin_mode = -1;
+        if (pin_env != nullptr && pin_env[0] != '\0') {
+            long parsed_pin = 0L;
+            pin_mode = (parse_env_long(pin_env, parsed_pin) && parsed_pin != 0L) ? 1 : 0;
+        }
         bool want_pin = pin_mode != 0;
         if (pin_mode < 0) {
             uint64_t avail = 0;
@@ -576,12 +597,27 @@ namespace {
 // MemAvailable (free + reclaimable cache).  0 when unknown.
 uint64_t gate_cache_room() {
 #if defined(__linux__)
-    auto read_u64 = [](const std::string& path, uint64_t& v) {
-        std::ifstream f(path);
-        std::string s;
-        if (!(f >> s) || s == "max") return false;
-        v = std::strtoull(s.c_str(), nullptr, 10);
-        return v > 0;
+    auto read_small_file = [](const char* path, char* buf, size_t cap) -> size_t {
+        const int fd = ::open(path, O_RDONLY | O_CLOEXEC);
+        if (fd < 0) return 0;
+        size_t got = 0;
+        while (got + 1 < cap) {
+            const ssize_t r = ::read(fd, buf + got, (cap - 1) - got);
+            if (r > 0) { got += (size_t) r; continue; }
+            if (r < 0 && errno == EINTR) continue;
+            break;
+        }
+        ::close(fd);
+        buf[got] = '\0';
+        return got;
+    };
+    auto read_u64 = [&](const char* path, uint64_t& v) {
+        char buf[64];
+        if (read_small_file(path, buf, sizeof buf) == 0) return false;
+        if (std::strncmp(buf, "max", 3) == 0) return false;
+        char* end = nullptr;
+        v = std::strtoull(buf, &end, 10);
+        return end != buf && v > 0;
     };
     static const std::string rel = [] {
         std::string out;
@@ -594,22 +630,43 @@ uint64_t gate_cache_room() {
     uint64_t best = 0;
     if (!rel.empty()) {
         const std::string base = "/sys/fs/cgroup";
-        for (std::string at = rel;; ) {
-            const std::string dir = base + (at == "/" ? std::string() : at);
+        std::string pbuf;
+        pbuf.reserve(base.size() + rel.size() + 24);
+        char stat_buf[8192];
+        for (size_t at_len = rel.size();; ) {
+            pbuf.assign(base);
+            if (!(at_len == 1 && rel[0] == '/')) pbuf.append(rel.data(), at_len);
+            const size_t dir_len = pbuf.size();
             uint64_t mx = 0, cur = 0, file = 0;
-            if (read_u64(dir + "/memory.max", mx) && read_u64(dir + "/memory.current", cur)) {
-                std::ifstream st(dir + "/memory.stat");
-                std::string k;
-                uint64_t v = 0;
-                while (st >> k >> v)
-                    if (k == "file") { file = v; break; }
+            pbuf.append("/memory.max");
+            const bool has_mx = read_u64(pbuf.c_str(), mx);
+            pbuf.resize(dir_len);
+            pbuf.append("/memory.current");
+            const bool has_cur = has_mx && read_u64(pbuf.c_str(), cur);
+            if (has_cur) {
+                pbuf.resize(dir_len);
+                pbuf.append("/memory.stat");
+                const size_t nstat = read_small_file(pbuf.c_str(), stat_buf, sizeof stat_buf);
+                const char* cur_p = stat_buf;
+                const char* const end_p = stat_buf + nstat;
+                while (cur_p < end_p) {
+                    const char* nl = static_cast<const char*>(std::memchr(cur_p, '\n', (size_t) (end_p - cur_p)));
+                    const char* line_end = nl ? nl : end_p;
+                    if ((size_t) (line_end - cur_p) > 5 && std::memcmp(cur_p, "file ", 5) == 0) {
+                        char* end = nullptr;
+                        const uint64_t parsed = std::strtoull(cur_p + 5, &end, 10);
+                        if (end != cur_p + 5) file = parsed;
+                        break;
+                    }
+                    cur_p = nl ? nl + 1 : end_p;
+                }
                 const uint64_t used = cur > file ? cur - file : 0;
                 const uint64_t room = mx > used ? mx - used : 0;
                 if (best == 0 || room < best) best = room;
             }
-            if (at.empty() || at == "/") break;
-            const size_t cut = at.find_last_of('/');
-            at = cut == 0 || cut == std::string::npos ? std::string("/") : at.substr(0, cut);
+            if (at_len == 0 || (at_len == 1 && rel[0] == '/')) break;
+            const size_t cut = rel.find_last_of('/', at_len - 1);
+            at_len = (cut == 0 || cut == std::string::npos) ? 1 : cut;
         }
     }
     if (best > 0) return best;
@@ -741,7 +798,7 @@ const uint8_t* FileExpertSource::staged_blob(int64_t layer, int64_t expert) {
     size_t v = 0;
     bool fill = false;
     uint8_t* dst = nullptr;
-    const auto t0 = std::chrono::steady_clock::now();
+    const auto t0 = io_pf_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     auto crit = [&] {
         if (!io_pf_) return;
         io_crit_us_.fetch_add((uint64_t) std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count(),

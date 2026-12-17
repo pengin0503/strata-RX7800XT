@@ -372,6 +372,37 @@ def _capture_append(record, field, text):
 _TOOL_MEDIA_NAME_RE = re.compile(r"[0-9a-f]{64}\.(png|jpg|webp)")
 _EXE_SEP_RE = re.compile(r"[\\/:]")
 _HEX64_RE = re.compile(r"[0-9a-f]{64}")
+_IDWIRECAP1_RE = re.compile(r"idwirecap1=([0-9]{1,7})")
+_UINT7_RE = re.compile(r"[0-9]{1,7}")
+_LOWER_HEX_RE = re.compile(r"[0-9a-f]+\Z")
+_SYS_RANDOM = random.SystemRandom()
+_RATE_SAMPLE_STEP_S = RATE_WINDOW_S / 30
+_REASONING_STATES = frozenset(("reasoning", "rcall"))
+_ANSWERED_EVENT_KINDS = frozenset(("content", "tool_start", "tool_call"))
+_FINAL_REPLY_FRAGMENT_KINDS = frozenset(("content", "reasoning", "tool_args"))
+_SYSTEM_ROLES = frozenset(("system", "developer"))
+_PREFIX_SPEC_KEYS = frozenset(("messages", "message", "chars", "tokens"))
+_PREFIX_SPEC_SHAPES = frozenset((
+    frozenset(("messages",)),
+    frozenset(("tokens",)),
+    frozenset(("message", "chars")),
+))
+_REQUEST_NUMERIC_FIELDS = (
+    "max_tokens", "max_completion_tokens", "max_output_tokens", "temperature",
+    "top_p", "min_p", "top_k", "seed", "repetition_penalty", "frequency_penalty",
+    "presence_penalty", "reasoning_budget_tokens", "penalty_last_n",
+)
+_OPENAI_FINISH_MAP = {"cancel": "stop"}
+_TERMINAL_FINISH_EVENTS = {
+    "stop": "finished",
+    "length": "finished",
+    "cancel": "cancelled",
+    "disconnect": "disconnected",
+    "timeout": "timeout",
+    "error": "error",
+}
+_ANTHROPIC_ERROR_PATHS = frozenset(("/v1/messages", "/v1/messages/count_tokens"))
+_HY4_RAW_SUPPORTED_KEYS = frozenset(("prompt", "n_predict", "temperature", "seed", "ignore_eos", "cache_prompt", "stream"))
 
 
 def popen(what: str, args: list, role: str = "engine", **kw):
@@ -834,7 +865,7 @@ class _PromptWire:
     def negotiated_limit(cls, capabilities, context):
         tags = [s for s in capabilities if s.startswith("idwirecap1=")]
         if len(tags) == 1:
-            m = re.fullmatch(r"idwirecap1=([0-9]{1,7})", tags[0])
+            m = _IDWIRECAP1_RE.fullmatch(tags[0])
             if m:
                 limit = int(m[1])
                 if cls.LEGACY_LIMIT < limit <= min(cls.MAX_LIMIT, context):
@@ -1269,12 +1300,30 @@ class StrataEngine:
 
     def _pump(self):
         proc, lines = self.proc, self.lines             # this process's: a restart replaces both (#344)
+        lines_put = lines.put
         slot_q = self.slot_q
+        n_slots = len(slot_q)
         slot_busy = self.slot_busy                      # this process's (a restart makes new ones)
         log = getattr(self, "log", None)                # retain this process's log across a restart
         line = None
         try:
             for line in proc.stdout:
+                # Fast-path per-token frames before control/error prefix checks (FATAL_PREFIXES only start with "ERR ").
+                if line.startswith("T "):
+                    lines_put(line)
+                    continue
+                if n_slots and line.startswith("BT "):
+                    try:
+                        b = int(line.split(None, 2)[1])
+                        if 0 <= b < n_slots:
+                            if not slot_busy[b]:
+                                self.stale_frames = getattr(self, "stale_frames", 0) + 1
+                                btrace("stale frame dropped", line.strip()[:60])
+                                continue
+                            slot_q[b].put(line)
+                            continue
+                    except (IndexError, ValueError):
+                        pass
                 # stderr already reaches the log; native ERR diagnostics use the protocol pipe.
                 if line.startswith("ERR ") and log not in (None, subprocess.DEVNULL):
                     try:
@@ -1308,10 +1357,10 @@ class StrataEngine:
                     if sample is not None and self.proc is proc:
                         self.terminal_stage_sample = {**sample, "observed_monotonic": time.monotonic()}
                     continue
-                if line.startswith(("BT ", "BDONE ")) and slot_q:   # --batch: a batch slot's own lines
+                if n_slots and line.startswith("BDONE "):   # --batch: a batch slot's completion line
                     try:
-                        b = int(line.split()[1])
-                        if 0 <= b < len(slot_q):
+                        b = int(line.split(None, 2)[1])
+                        if 0 <= b < n_slots:
                             if not slot_busy[b]:
                                 # #4451: a frame for a slot that no request has claimed belongs to a request that is over (its
                                 # slot was given back too early, or never claimed): the next request on the slot must not read it
@@ -1322,7 +1371,7 @@ class StrataEngine:
                             continue
                     except (IndexError, ValueError):
                         pass
-                lines.put(line)
+                lines_put(line)
         except (OSError, ValueError):
             pass
         finally:
@@ -1625,25 +1674,27 @@ class StrataEngine:
 
     @staticmethod
     def sampling_keys(sampling: dict, *, hy4: bool = False, inkling: bool = False) -> str:
-        keys = ""
+        parts: list[str] = []
+        append = parts.append
         raw = sampling.get("_hy4_flash_raw")
         if raw is not None:
             reuse, ignore = raw
-            keys += f" temperature=0 cache_prompt={int(reuse)} ignore_eos={int(ignore)}"
+            append(f" temperature=0 cache_prompt={int(reuse)} ignore_eos={int(ignore)}")
 
         t = sampling.get("temperature")
-        if _finite_float(t) and float(t) > 0.0:
-            keys += f" temperature={float(t)!r}"
+        t_pos = _finite_float(t) and float(t) > 0.0
+        if t_pos:
+            append(f" temperature={float(t)!r}")
         tp = sampling.get("top_p")
         if _finite_float(tp) and 0.0 < float(tp) < 1.0:
-            keys += f" top_p={float(tp)!r}"
+            append(f" top_p={float(tp)!r}")
         tk = sampling.get("top_k")
         if isinstance(tk, int) and not isinstance(tk, bool) and tk >= 0:
             # the engine's sampled path keeps at most 64 candidates: 0 ("off") and wider lists get all 64
-            keys += f" top_k={tk if 1 <= tk <= 64 else 64}"
+            append(f" top_k={tk if 1 <= tk <= 64 else 64}")
         mp = sampling.get("min_p")
         if _finite_float(mp) and 0.0 < float(mp) <= 1.0:
-            keys += f" min_p={float(mp)!r}"
+            append(f" min_p={float(mp)!r}")
         rp = sampling.get("repetition_penalty")
         rp_on = _finite_float(rp) and float(rp) != 1.0
         pf = sampling.get("frequency_penalty")
@@ -1651,89 +1702,94 @@ class StrataEngine:
         pp = sampling.get("presence_penalty")
         pp_on = _finite_float(pp) and float(pp) != 0.0
         if rp_on:
-            keys += f" penalty_repeat={float(rp)!r}"
+            append(f" penalty_repeat={float(rp)!r}")
         if pf_on:
-            keys += f" penalty_freq={float(pf)!r}"
+            append(f" penalty_freq={float(pf)!r}")
         if pp_on:
-            keys += f" penalty_present={float(pp)!r}"
+            append(f" penalty_present={float(pp)!r}")
         if rp_on or pf_on or pp_on:
             # a penalty without a window counts over nothing: the engine's default is the last 64 tokens
             pln = sampling.get("penalty_last_n")
             if isinstance(pln, int) and not isinstance(pln, bool) and pln > 0:
-                keys += f" penalty_last_n={pln}"
+                append(f" penalty_last_n={pln}")
             else:
-                keys += " penalty_last_n=64"
+                append(" penalty_last_n=64")
         seed = sampling.get("seed")
         if isinstance(seed, int) and not isinstance(seed, bool) and seed > 0:
-            keys += f" seed={seed}"
-        elif seed is None and _finite_float(t) and float(t) > 0.0:
-            keys += f" seed={random.SystemRandom().randrange(1, 2**31)}"
+            append(f" seed={seed}")
+        elif seed is None and t_pos:
+            append(f" seed={_SYS_RANDOM.randrange(1, 2**31)}")
         if hy4 or inkling:
             # Hy4-Flash & Inkling-2-Mini: strip Flash-Next-only keys; pass image=<path> keys cleanly
-            for p in sampling.get("strata_hy4_images") or []:
-                keys += " image=" + hy4_kind.encode_path(p)
-            for p in sampling.get("strata_inkling_images") or []:
-                keys += " image=" + inkling_kind.encode_path(p)
+            for p in sampling.get("strata_hy4_images") or ():
+                append(" image=" + hy4_kind.encode_path(p))
+            for p in sampling.get("strata_inkling_images") or ():
+                append(" image=" + inkling_kind.encode_path(p))
             if inkling:
                 prefix = sampling.get("strata_prefix")
                 if isinstance(prefix, dict):
                     pn = prefix.get("tokens")
                     if isinstance(pn, int) and not isinstance(pn, bool) and pn > 0:
-                        keys += f" pin={pn}"
+                        append(f" pin={pn}")
                 if sampling.get(KEEP_CKPT_KEY) is True:     # (the server sets it, only for an engine that says ckpt_key=1)
-                    keys += " ckpt=0"
-            return keys
+                    append(" ckpt=0")
+            return "".join(parts)
         # setup's calibration (tools/calibrate.py): engine settings for this request only, measured without a restart
         tune = sampling.get("strata_tune")
         if isinstance(tune, dict):
             for k in ("pcie_frac", "spec_min_p"):
                 v = tune.get(k)
                 if _finite_float(v) and 0.0 <= float(v) <= 1.0:
-                    keys += f" {k}={float(v)!r}"
+                    append(f" {k}={float(v)!r}")
             # a layer split's prompt chunks (--prefill-pipe): 0 off, 1 evened out, > 1 the rig's b/a in tokens
             v = tune.get("prefill_pipe")
             if _finite_float(v) and 0.0 <= float(v) <= 262144.0:
-                keys += f" pipe={float(v)!r}"
+                append(f" pipe={float(v)!r}")
             # --aux-cpus for this request: 1 puts the engine's threads that are neither pool workers nor the host on the
             # spare CPUs, 0 leaves them where they were created (true/false or 1/0; the engine started without a spare CPU
             # ignores a 1).  Anything else is not sent.
             ac = tune.get("aux_cpus")
             if isinstance(ac, bool) or (isinstance(ac, (int, float)) and ac in (0, 1)):
-                keys += f" aux_cpus={int(ac)}"
+                append(f" aux_cpus={int(ac)}")
         # the thinking budget's hold (HOLD_KEY): set by the server for an engine that says "hold", never by a client
         hold = sampling.get(HOLD_KEY)
         if (isinstance(hold, tuple) and len(hold) == 2 and all(isinstance(x, int) and not isinstance(x, bool) for x in hold)
                 and hold[0] > 0 and hold[1] >= 0):
-            keys += f" hold={hold[0]}:{hold[1]}"
+            append(f" hold={hold[0]}:{hold[1]}")
         # "strata_checkpoint": false - a one-shot call (a classification, a probe) whose turn no later request
         # extends: no conversation checkpoint for it (#830).  It still reuses a cached prefix.  Absent = as before.
         if sampling.get("strata_checkpoint") is False:
-            keys += " ckpt=0"
+            append(" ckpt=0")
         # Hy4-Flash (serve/hy4_kind.py): its pictures are files the engine reads and encodes itself, one `image=<path>` key each, in prompt order (spaces and % in a path as %20 and %25)
-        for p in sampling.get("strata_hy4_images") or []:
-            keys += " image=" + hy4_kind.encode_path(p)
+        for p in sampling.get("strata_hy4_images") or ():
+            append(" image=" + hy4_kind.encode_path(p))
         # #2228: the pictures' keys (hex, in prompt order): the engine matches a picture by them, not by its embeddings
         ik = sampling.get("strata_img_keys")
-        if isinstance(ik, list) and ik and all(isinstance(k, str) and k and all(c in "0123456789abcdef" for c in k)
-                                               for k in ik):
-            keys += " img_keys=" + ",".join(ik)
+        if isinstance(ik, list) and ik and all(isinstance(k, str) and _LOWER_HEX_RE.match(k) for k in ik):
+            append(" img_keys=" + ",".join(ik))
         # "strata_prefix" (resolved by Service.resolve_prefix to {"tokens": N}): the first N prompt tokens are a shared
         # prefix - the engine pins the checkpoint there.  Absent or unresolved = as before.
         prefix = sampling.get("strata_prefix")
         if isinstance(prefix, dict):
             pn = prefix.get("tokens")
             if isinstance(pn, int) and not isinstance(pn, bool) and pn > 0:
-                keys += f" pin={pn}"
+                append(f" pin={pn}")
         # logprobs: the engine writes an `LP` line after each `T` line (an engine without them ignores
         # the key, so an older engine answers exactly as it did).  Absent = no LP lines at all.
         k = top_logprobs(sampling)
         if k is not None:
-            keys += f" logprobs={k}"
+            append(f" logprobs={k}")
             ids = allowed_ids(sampling)
             if ids:
                 # only these ids are printed; the engine's comma-separated list, renormalised below
-                keys += " allowed=" + ",".join(str(i) for i in ids)
-        return keys + StrataEngine.projection_key(sampling) + bias_api.engine_key(sampling.get("logit_bias"))
+                append(" allowed=" + ",".join(map(str, ids)))
+        proj = StrataEngine.projection_key(sampling)
+        if proj:
+            append(proj)
+        bias_k = bias_api.engine_key(sampling.get("logit_bias"))
+        if bias_k:
+            append(bias_k)
+        return "".join(parts)
 
     @staticmethod
     def projection_key(sampling: dict) -> str:
@@ -1808,9 +1864,12 @@ class StrataEngine:
         slot's `BT` lines carry none), so a request asking for logprobs there is a `max_tokens` 1 one: read the
         line here, for the request itself (its own lines: the engine's is shared by the slots' readers)."""
         stopped = False
-        beat = time.monotonic()
+        monotonic = time.monotonic
+        cancel_is_set = cancel.is_set
+        beat = monotonic()
         held = NO_LINE                               # a line read while looking for a token's LP line
         lines_q = self.lines if lines_q is None else lines_q   # #4451: the request's own engine's lines (a restart makes new ones)
+        lines_get = lines_q.get
 
         def send_stop():
             if lines_q is self.lines:               # (a STOP to the engine that replaced this one would stop another request)
@@ -1822,18 +1881,18 @@ class StrataEngine:
                 try:
                     # A client can leave before the first PP/token.  Poll its Event as often as _take_control does;
                     # the ten-second HTTP heartbeat is independent of how promptly STOP reaches the engine.
-                    line = lines_q.get(timeout=0.5)
+                    line = lines_get(timeout=0.5)
                 except queue.Empty:
-                    if cancel.is_set() and not stopped:
+                    if cancel_is_set() and not stopped:
                         send_stop()
                         stopped = True
                     if on_quiet is not None:
                         on_quiet()
-                    if time.monotonic() - beat >= 10.0:
-                        beat = time.monotonic()
+                    if monotonic() - beat >= 10.0:
+                        beat = monotonic()
                         yield None
                     continue
-            beat = time.monotonic()
+            beat = monotonic()
             if line is None:
                 raise self._engine_died()
             if not line.startswith(("PP ", "INFO")):
@@ -1844,7 +1903,7 @@ class StrataEngine:
                     # the engine writes the token and its LP line in one flush: the next line is that one, or a
                     # line this reader must still see (held for the next turn, as generate() does)
                     try:
-                        held = lines_q.get(timeout=0.5)
+                        held = lines_get(timeout=0.5)
                     except queue.Empty:
                         held = NO_LINE
                     if isinstance(held, str) and held.startswith("LP "):
@@ -1853,7 +1912,7 @@ class StrataEngine:
                             own.append((t, held))
                         held = NO_LINE
                 on_token(t)
-                if not stopped and (cancel.is_set() or (stop_when is not None and stop_when())):
+                if not stopped and (cancel_is_set() or (stop_when is not None and stop_when())):
                     send_stop()
                     stopped = True
                 yield False                              # a token is pending (not a heartbeat)
@@ -1863,7 +1922,7 @@ class StrataEngine:
                     self.progress = (int(f[1]), int(f[2]))
                     self.progress_ms = float(f[3]) if len(f) >= 4 else 0.0
                     self.prefill_tok_s_mean = float(f[4]) if len(f) >= 5 else None
-                if not stopped and cancel.is_set():
+                if not stopped and cancel_is_set():
                     # #879: a Stop during the prompt read went out only after the first token (or after 10 s of
                     # silence, which a stream of PP lines never allows): the engine read the whole prompt first
                     send_stop()
@@ -1884,6 +1943,9 @@ class StrataEngine:
             elif line.startswith("DONE"):
                 self._parse_done(line)
                 self._last_done = line
+                if self._ctl_mode == "solo":
+                    self._ctl_result = ("done", None)
+                    return
             elif line.startswith("BADM "):
                 f = line.split()
                 self._ctl_result = ("badm", len(f) >= 3 and f[2] == "1")
@@ -1898,9 +1960,6 @@ class StrataEngine:
                 self._ctl_erred = True                   # #1059: the engine refused it and is idle: no DONE follows
                 self._raise_if_fatal_gpu(line)
                 raise ValueError(line[4:].strip())
-            if line.startswith("DONE") and self._ctl_mode == "solo":
-                self._ctl_result = ("done", None)
-                return
 
     def _raise_if_closed_under(self, finish: str | None, cancel: threading.Event) -> None:
         """#6055: a request the engine ended with "cancel" although the request itself was not cancelled, while close()
@@ -2735,14 +2794,18 @@ class StrataEngine:
                             generated=len(out))
                 gen0 = len(out) - 1 if adm_tok else len(out)   # the admission's own token: the slot feeds it first
                 going_solo = False
+                sq_slot_get = sq[slot].get
+                out_append = out.append
+                cancel_is_set = cancel.is_set
+                max_new_int = int(max_new)
                 while True:
                     try:
-                        line = sq[slot].get(timeout=10.0)
+                        line = sq_slot_get(timeout=10.0)
                     except queue.Empty:
                         if self.gen != born:                # #4451: the engine it was admitted on is gone (and so is its slot)
                             phase = "none"
                             raise EngineDied("the engine restarted while this request was running; it was not completed")
-                        if cancel.is_set() and not stop_sent:
+                        if cancel_is_set() and not stop_sent:
                             self._send_for(born, f"BSTOP {slot}")
                             stop_sent = True
                         yield None
@@ -2751,18 +2814,18 @@ class StrataEngine:
                         phase = "none"
                         raise self._engine_died()
                     if line.startswith("BT "):
-                        t = int(line.split()[2])
-                        out.append(t)
+                        t = int(line.split(None, 3)[2])
+                        out_append(t)
                         live["generated"] = len(out)
                         if live["first_token"] is None:
                             live.update(state="decoding", first_token=first_at or time.time())
-                        if cancel.is_set():
+                        if cancel_is_set():
                             if not stop_sent:
                                 self._send_for(born, f"BSTOP {slot}")
                                 stop_sent = True
                             continue
                         yield t
-                        if not going_solo and not stop_sent and self._may_go_solo(int(max_new) - len(out), solo_again,
+                        if not going_solo and not stop_sent and self._may_go_solo(max_new_int - len(out), solo_again,
                                                                                   embeddings):
                             self._send_for(born, f"BSTOP {slot}")   # alone now: on with the drafts (below)
                             going_solo = True
@@ -3113,7 +3176,10 @@ class StrataEngine:
         picture_s, self.picture_allow_s = float(getattr(self, "picture_allow_s", 0.0) or 0.0), 0.0    # #7043: the CPU picture reader's time, this request only
         if allow > 0 and picture_s > allow:
             allow = picture_s                          # (a larger engine_silence_s of the person's stays: it is already above)
-        heard, read_to = time.monotonic(), 0
+        monotonic = time.monotonic
+        lines_get = lines_q.get
+        cancel_is_set = cancel.is_set
+        heard, read_to = monotonic(), 0
         beat = heard
         stall_s = ENGINE_STALL_S or 0.0
         stall_state: dict = {}
@@ -3121,18 +3187,18 @@ class StrataEngine:
             while True:
                 wait = 10.0
                 if allow > 0:
-                    wait = min(wait, allow - (time.monotonic() - heard))
+                    wait = min(wait, allow - (monotonic() - heard))
                     if wait <= 0:
                         done = True                       # no STOP and no drain: nothing is listening
-                        raise self._silent(f"the engine said nothing for {time.monotonic() - heard:.0f} s during "
+                        raise self._silent(f"the engine said nothing for {monotonic() - heard:.0f} s during "
                                            "the request")
                 try:
                     if carry is not NO_LINE:              # the line read after a token for its LP line
                         line, carry = carry, NO_LINE
                     else:
-                        line = lines_q.get(timeout=min(wait, 0.5))
+                        line = lines_get(timeout=min(wait, 0.5))
                 except queue.Empty:
-                    if cancel.is_set():
+                    if cancel_is_set():
                         return
                     if stall_s > 0:
                         try:
@@ -3140,10 +3206,11 @@ class StrataEngine:
                         except EngineSilent:
                             done = True                   # as above: nothing is listening
                             raise
-                    if allow > 0 and time.monotonic() - heard >= allow:
+                    now_m = monotonic()
+                    if allow > 0 and now_m - heard >= allow:
                         continue                          # enforce the expired deadline before another heartbeat
-                    if time.monotonic() - beat >= 10.0:
-                        beat = time.monotonic()
+                    if now_m - beat >= 10.0:
+                        beat = now_m
                         yield None                        # polling cancellation does not add HTTP heartbeats
                     continue
                 if line is None:
@@ -3153,7 +3220,7 @@ class StrataEngine:
                 # replay, once, to the same pipe. Never replay after output.
                 if miss is not None and line.rstrip("\r\n") == miss:
                     done = True
-                    if cancel.is_set():
+                    if cancel_is_set():
                         return
                     if self.proc is not proc0:
                         raise self._engine_died(proc0)
@@ -3161,23 +3228,23 @@ class StrataEngine:
                                              prefix=head + " ", suffix="\n"))
                     snapshot = miss = None
                     done = False
-                    heard = beat = time.monotonic()
+                    heard = beat = monotonic()
                     continue
                 miss = None
-                heard = time.monotonic()                  # any line is output: T, PP, RESUME, INFO ...
+                heard = monotonic()                       # any line is output: T, PP, RESUME, INFO ...
                 beat = heard
                 if stall_state:
                     stall_state.clear()
                 if line.startswith("T "):
                     allow = silence
-                    if cancel.is_set():
+                    if cancel_is_set():
                         return
                     t = int(line[2:])
                     if want_lp:
                         # the engine writes the token and its `LP` line in one flush, so the line is
                         # here now; an engine without logprobs leaves the next line a normal one
                         try:
-                            carry = lines_q.get(timeout=0.5)
+                            carry = lines_get(timeout=0.5)
                         except queue.Empty:
                             carry = NO_LINE
                         if isinstance(carry, str) and carry.startswith("LP "):
@@ -4800,7 +4867,7 @@ def _apply_rx7800xt_linux_opt_env(env: dict, cfg: dict) -> None:
     caps = []
     for key in _HIP_CAP_KEYS:
         raw = str(env.get(key, "")).strip().lstrip("0")
-        if re.fullmatch(r"[0-9]{1,7}", raw):
+        if _UINT7_RE.fullmatch(raw):
             value = int(raw)
             if 0 < value <= 1048576:
                 caps.append(value)
@@ -6546,9 +6613,14 @@ class Service:
         # between pictures and raise ClientGone
         # Cached tool images are references in browser history, never arbitrary file paths or huge base64 strings.
         for message in messages:
-            for part in message.get("content", []) if isinstance(message.get("content"), list) else []:
-                source = part.get("source", "") if isinstance(part, dict) else ""
-                if isinstance(part, dict) and part.get("type") == "image" and isinstance(source, str) and source.startswith("strata-tool-media:"):
+            content = message.get("content")
+            if not isinstance(content, list):
+                continue
+            for part in content:
+                if not isinstance(part, dict) or part.get("type") != "image":
+                    continue
+                source = part.get("source")
+                if isinstance(source, str) and source.startswith("strata-tool-media:"):
                     name = source[len("strata-tool-media:"):]
                     if not _TOOL_MEDIA_NAME_RE.fullmatch(name):
                         raise ValueError("invalid tool image reference")
@@ -6733,7 +6805,7 @@ class Service:
             # Pin only leading instructions; never include conversation-specific user text.
             count = 0
             for message in messages:
-                if message.get("role") not in ("system", "developer"):
+                if message.get("role") not in _SYSTEM_ROLES:
                     break
                 count += 1
             if 0 < count < len(messages):
@@ -6772,9 +6844,8 @@ class Service:
         {"tokens": N} (what the engine's `pin=N` takes: always a prefix of the prompt's ids, the tokenizer's merge across
         the boundary included), or {} when the prefix cannot be marked (said in the log: the request is never refused for
         it).  A malformed field is a 400."""
-        keys = ("messages", "message", "chars", "tokens")
-        if (not isinstance(spec, dict) or not spec or any(k not in keys for k in spec) or
-                set(spec) not in ({"messages"}, {"tokens"}, {"message", "chars"})):
+        if (not isinstance(spec, dict) or not spec or not _PREFIX_SPEC_KEYS.issuperset(spec) or
+                frozenset(spec) not in _PREFIX_SPEC_SHAPES):
             raise ValueError('strata_prefix: {"messages": K} (the first K messages), {"message": I, "chars": N} (the first '
                              'N characters of message I) or {"tokens": N}')
         for k, v in spec.items():
@@ -6850,35 +6921,40 @@ class Service:
                 pass
         return None
 
-    def _note(self, n, evs, st=None, rate=None):
+    def _note(self, n, evs, st=None, rate=None, now=None):
+        if now is None:
+            now = time.time()
         with self.status_lock:
             s = self.status if st is None else st
             s["generated"] = n
-            now = time.time()
             if s.get("first_token") is None:
                 s["first_token"] = now
             # Preserve a two-second baseline at any decode speed, plus the
             # newest token. The 32 entries used to cover only 207 ms at 150 t/s.
             samples = self.rate if rate is None else rate
-            if len(samples) >= 2 and now - samples[-2][0] < RATE_WINDOW_S / 30:
+            if len(samples) >= 2 and now - samples[-2][0] < _RATE_SAMPLE_STEP_S:
                 samples[-1] = (now, n)
             else:
                 samples.append((now, n))
             for ev in evs:
-                if ev.kind == "reasoning":
+                ek = ev.kind
+                if ek == "reasoning":
                     s["phase"] = "thinking"
-                elif ev.kind == "content":
+                elif ek == "content":
                     s["phase"] = "answering"
-                elif ev.kind == "tool_start":
-                    s["phase"], s["tool"] = f"writing a tool call: {ev.call.name}", ev.call.name
-                elif ev.kind == "tool_call":
+                elif ek == "tool_start":
+                    name = ev.call.name
+                    s["phase"], s["tool"] = f"writing a tool call: {name}", name
+                elif ek == "tool_call":
                     s["phase"] = "tool call complete"
-                if ev.text:
-                    s["tail"] = ev.text[-600:] if len(ev.text) >= 600 else ((s.get("tail") or "") + ev.text)[-600:]
+                txt = ev.text
+                if txt:
+                    s["tail"] = txt[-600:] if len(txt) >= 600 else ((s.get("tail") or "") + txt)[-600:]
 
-    def _progress(self, last_print, every=1.0, st=None):
+    def _progress(self, last_print, every=1.0, st=None, now=None):
         """A progress line in the server window every `every` seconds while a request runs."""
-        now = time.time()
+        if now is None:
+            now = time.time()
         if now - last_print < every:
             return last_print
         with self.status_lock:
@@ -7033,7 +7109,7 @@ class Service:
         answered, close_retried = False, False          # #1053: content or a call came out; the thinking was closed
         nf_retried = False                              # #879: the request was sent again after non-finite logits
         timings, before = None, None                    # this request's timings; the engine's `last` before it
-        recovery_count, reasoning_text, repeat_coverage = 0, "", 0.0
+        recovery_count, reasoning_chunks, repeat_coverage = 0, [], 0.0
         looped, next_loop_check = False, LOOP_CHECK_EVERY       # #728: reasoning that repeats whole passages
         # A plain request, including stop-only loop detection, does not need
         # a second, request-long copy of the generated token IDs.
@@ -7216,16 +7292,33 @@ class Service:
                             # whole, once complete) can keep the stream silent for minutes while tokens are
                             # generated; a client's idle timeout then ends the request.  Send the same keep-alive
                             # the engine's heartbeat sends when nothing has gone out for KEEPALIVE_S.
-                            last_out = time.perf_counter()
+                            perf_counter = time.perf_counter
+                            time_time = time.time
+                            stop_ids = self.stop_ids
+                            repeat_stop = self.repeat_stop_tokens
+                            loop_recovery_mode = self.reasoning_loop_recovery
+                            track_loop = bool(loop_recovery_mode) and not recovery_count
+                            has_reasoning_now = hasattr(parser, "reasoning_now")
+                            detok_push = detok.push
+                            detok_pending = detok.pending
+                            parser_feed = parser.feed_token if inkling_special_ids is not None else parser.feed
+                            filter_evs = cut if stops is not None else (hold.push if declared else None)
+                            stream_clock_token = stream_clock.token
+                            note_fn = self._note
+                            progress_fn = self._progress
+                            raw_append = raw_ids.append if raw_ids is not None else None
+                            seg_append = seg.append if seg is not None else None
+                            rchunks_append = reasoning_chunks.append
+                            last_out = perf_counter()
                             for t in gen:
                                 if t is None:               # heartbeat while the engine is quiet
-                                    last_print = self._progress(last_print, st=st)
-                                    last_out = time.perf_counter()
+                                    last_print = progress_fn(last_print, st=st)
+                                    last_out = perf_counter()
                                     yield "ping", None
                                     continue
                                 n += 1
                                 if first_engine_token_s is None:
-                                    first_engine_token_s = round(time.perf_counter() - waiting, 3)
+                                    first_engine_token_s = round(perf_counter() - waiting, 3)
                                     with self.status_lock:
                                         row = self.terminal_requests.get(request_id)
                                         if row is not None:
@@ -7233,72 +7326,79 @@ class Service:
                                             self._terminal_event_locked(request_id, "first_token")
                                 if trace is not None and trace["first_token_s"] is None:
                                     with self.status_lock:
-                                        trace["first_token_s"] = round(time.perf_counter() - trace["_clock"], 3)
-                                if t in self.stop_ids:
+                                        trace["first_token_s"] = round(perf_counter() - trace["_clock"], 3)
+                                if t in stop_ids:
                                     if force and parser.state == "reasoning" and parser.buf == THINK_END:
                                         opens = True    # #537: the held </think> was the end: the call opens there
                                         break
                                     finish = "stop"
-                                    if raw_ids is not None:
-                                        raw_ids.append(t)
+                                    if raw_append is not None:
+                                        raw_append(t)
                                     break
-                                if raw_ids is not None:
-                                    raw_ids.append(t)
-                                if seg is not None:
-                                    seg.append(t)
-                                thinking_n += (parser.state in ("reasoning", "rcall") or getattr(parser, "reasoning_now", False))
+                                if raw_append is not None:
+                                    raw_append(t)
+                                if seg_append is not None:
+                                    seg_append(t)
+                                in_reasoning_state = parser.state in _REASONING_STATES or (has_reasoning_now and bool(parser.reasoning_now))
+                                if in_reasoning_state:
+                                    thinking_n += 1
                                 run_len = run_len + 1 if t == run_tok else 1
                                 run_tok = t
-                                if self.repeat_stop_tokens and run_len >= self.repeat_stop_tokens:
+                                if repeat_stop and run_len >= repeat_stop:
                                     repeated = True     # #606: a degenerate output, not an answer: end it here
                                     break
-                                piece = detok.push(t)
+                                piece = detok_push(t)
                                 if force:
                                     tail = (tail + piece)[-2:]
-                                if inkling_special_ids is not None:
-                                    evs = cut(parser.feed_token(piece, is_special=(t in inkling_special_ids)))
-                                else:
-                                    evs = cut(parser.feed(piece))
-                                stream_clock.token(evs, piece, parser)
-                                self._note(n, evs, st, rate)
-                                last_print = self._progress(last_print, st=st)
-                                for ev in evs:
-                                    if self.reasoning_loop_recovery and not recovery_count and ev.kind == "reasoning":
-                                        reasoning_text += ev.text or ""
-                                    if ev.kind in ("content", "tool_start", "tool_call"):
-                                        answered = True
-                                    yield "event", ev
+                                raw_evs = parser_feed(piece, is_special=(t in inkling_special_ids)) if inkling_special_ids is not None else parser_feed(piece)
+                                evs = filter_evs(raw_evs) if filter_evs is not None else raw_evs
+                                stream_clock_token(evs, piece, parser)
+                                now_t = time_time()
+                                note_fn(n, evs, st, rate, now_t)
+                                last_print = progress_fn(last_print, st=st, now=now_t)
                                 if evs:
-                                    last_out = time.perf_counter()
-                                elif time.perf_counter() - last_out >= KEEPALIVE_S:
-                                    last_out = time.perf_counter()
+                                    for ev in evs:
+                                        ek = ev.kind
+                                        if track_loop and ek == "reasoning" and ev.text:
+                                            rchunks_append(ev.text)
+                                        if not answered and ek in _ANSWERED_EVENT_KINDS:
+                                            answered = True
+                                        yield "event", ev
+                                    last_out = perf_counter()
+                                elif perf_counter() - last_out >= KEEPALIVE_S:
+                                    last_out = perf_counter()
                                     yield "ping", None
                                 if stops is not None and stops.hit is not None:
                                     finish = "stop"         # gen.close() below STOPs the engine, as for a stop token
                                     break
-                                if (self.reasoning_loop_recovery and not recovery_count and parser.state == "reasoning"
+                                if (track_loop and parser.state == "reasoning"
                                         and n >= next_loop_check and not parser.buf and not parser.pending
-                                        and not detok.pending()):
+                                        and not detok_pending()):
                                     next_loop_check = n + LOOP_CHECK_EVERY
-                                    repeat_coverage = reasoning_repeat_coverage(reasoning_text)
+                                    if len(reasoning_chunks) > 1:
+                                        reasoning_joined = "".join(reasoning_chunks)
+                                        reasoning_chunks[:] = [reasoning_joined]
+                                    else:
+                                        reasoning_joined = reasoning_chunks[0] if reasoning_chunks else ""
+                                    repeat_coverage = reasoning_repeat_coverage(reasoning_joined)
                                     if repeat_coverage >= LOOP_COVERAGE:
-                                        if self.reasoning_loop_recovery == "stop":
+                                        if loop_recovery_mode == "stop":
                                             looped = True        # #728: end the reply here, as for a repeated token
                                             break
                                         if not emb and raw_ids is not None:   # "recover": not for a request with pictures
                                             recover_prompt = focused_recovery_prompt(self.tok, ids, raw_ids)
                                             if recover_prompt is not None:
                                                 break
-                                if budget and (parser.state == "reasoning" or getattr(parser, "reasoning_now", False)):
+                                if budget and (parser.state == "reasoning" or (has_reasoning_now and bool(parser.reasoning_now))):
                                     thought += 1
                                     # at a clean point: no tag held back, no character split across tokens
-                                    if thought >= budget and parser.clean and not detok.pending():
+                                    if thought >= budget and parser.clean and not detok_pending():
                                         wrap = True
                                         break
                                 if force:
                                     if any(ev.kind in ("tool_start", "tool_call") for ev in evs):
                                         force = None    # the model is writing a call of its own
-                                    elif parser.state == "content" and parser.clean and not detok.pending():
+                                    elif parser.state == "content" and parser.clean and not detok_pending():
                                         opens = True
                                         break
                         except EngineNonFinite:
@@ -7355,7 +7455,7 @@ class Service:
                             break
                         if recover_prompt is not None and not cancel.is_set() and n < max_new:
                             recovery_count += 1
-                            reasoning_text = ""   # at most one recovery; no more coverage checks
+                            reasoning_chunks.clear()   # at most one recovery; no more coverage checks
                             # Only the two settings that keep the same words coming are raised (temperature to at
                             # least 1.0, presence penalty to at least 1.5): a client's top_p and top_k are never
                             # touched, and its own request dict is copied, not changed.
@@ -7677,8 +7777,7 @@ class Service:
                 if queued_counted:
                     self.status["queued"] -= 1
                 self.terminal_requests.pop(request_id, None)
-                event = {"stop": "finished", "length": "finished", "cancel": "cancelled",
-                         "disconnect": "disconnected", "timeout": "timeout", "error": "error"}.get(finish, "error")
+                event = _TERMINAL_FINISH_EVENTS.get(finish, "error")
                 self._terminal_event_locked(request_id, event, finish)
             if emb:
                 Path(emb).unlink(missing_ok=True)
@@ -7811,6 +7910,8 @@ def run_with_mcp(svc: Service, hub, messages, tools, kw, ids, thinking, max_new,
     turn as always (the client answers it).  MCP calls written in the same answer are then not run (their results
     could not reach the model before the client's)."""
     max_rounds = int(hub.settings["max_rounds"])
+    if not isinstance(mcp_names, (set, frozenset)):
+        mcp_names = frozenset(mcp_names)
     total, rounds, done = 0, 0, None
     finalizing = False
     messages = list(messages)
@@ -7893,7 +7994,7 @@ def run_with_mcp(svc: Service, hub, messages, tools, kw, ids, thinking, max_new,
             finalizing = True
             tools = None
             system_end = next((index for index, message in enumerate(messages)
-                               if message.get("role") not in ("system", "developer")), len(messages))
+                               if message.get("role") not in _SYSTEM_ROLES), len(messages))
             messages.insert(system_end, {"role": "system", "content":
                 f"The tool-use limit of {max_rounds} rounds has been reached. No tools are available for this final "
                 "reply. Answer the user's original request in their language using the results already obtained. "
@@ -7938,8 +8039,9 @@ def _final_reply_runs(items):
     token and computes timings, stop matches and budgets before this point.
     """
     pending, parts = None, []
+    parts_append = parts.append
     for kind, x in items:
-        fragment = kind == "event" and x.kind in ("content", "reasoning", "tool_args")
+        fragment = kind == "event" and x.kind in _FINAL_REPLY_FRAGMENT_KINDS
         if pending is not None and (not fragment or x.kind != pending.kind or x.call is not pending.call):
             yield "event", Event(pending.kind, "".join(parts), pending.call)
             pending = None
@@ -7948,7 +8050,7 @@ def _final_reply_runs(items):
             yield kind, x
             continue
         pending = x
-        parts.append(x.text or "")
+        parts_append(x.text or "")
         if len(parts) >= 1024:  # bound retained per-token strings even for long reasoning
             yield "event", Event(x.kind, "".join(parts), x.call)
             pending = None
@@ -7990,13 +8092,17 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
     streamed = {}                                  # tool call id -> index, for calls sent piece by piece
     finished = set()                               # ... and the ones whose final tool_call came (#211)
     answered_done = False                          # the run's own end (its "done" event) arrived
-    born = getattr(svc.engine, "gen", None)        # the engine process this request is on (read again with every event: a start inside the run is its own)
+    last_eng = svc.engine
+    born = getattr(last_eng, "gen", None)          # the engine process this request is on (read again with every event: a start inside the run is its own)
     if run is None:
         run = svc.run(ids, thinking, tools, max_new, req, cancel, force=force, declared_only=True)
     if final_only and lp is None:
         run = _final_reply_runs(run)
     for kind, x in run:
-        born = getattr(svc.engine, "gen", born)
+        eng = svc.engine
+        if eng is not last_eng:
+            last_eng = eng
+            born = getattr(eng, "gen", born)
         if kind == "ping":
             # a PP line: the prompt is being read and there is nothing to say yet.  It used to be only the SSE comment;
             # now it carries the progress when the client asked, and stays the comment when there is nothing to report.
@@ -8055,7 +8161,7 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
                     yield _first_chunk()
                 yield chunk({"tool_calls": [{"index": calls, "id": ev.call.id, "type": "function",
                                              "function": {"name": ev.call.name,
-                                                          "arguments": json.dumps(ev.call.arguments, ensure_ascii=False)}}]})
+                                                          "arguments": _TOOL_ARGS_JSON_ENCODE(ev.call.arguments)}}]})
                 calls += 1
         else:
             answered_done = True
@@ -8064,7 +8170,7 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
                 opened = True
                 yield _first_chunk()
             whole = calls and streamed.keys() <= finished
-            finish = "tool_calls" if whole and x["finish"] == "stop" else {"cancel": "stop"}.get(x["finish"], x["finish"])
+            finish = "tool_calls" if whole and x["finish"] == "stop" else _OPENAI_FINISH_MAP.get(x["finish"], x["finish"])
             last = chunk({}, finish)
             pt, generated, cached, reasoning = usage_counts(x, len(ids))     # after MCP rounds: the last round's prompt
             last["usage"] = {"prompt_tokens": pt, "completion_tokens": generated,
@@ -8170,17 +8276,18 @@ def anthropic_events(svc: Service, req: dict, ids, thinking, tools, max_new, can
             continue
         if kind == "event":
             ev: Event = x
-            if ev.kind == "tool_args":
+            ek = ev.kind
+            if ek == "tool_args":
                 yield "content_block_delta", {"type": "content_block_delta", "index": index,
                                               "delta": {"type": "input_json_delta", "partial_json": ev.text}}
                 continue
-            if ev.kind == "tool_call" and ev.call.id in streamed:
+            if ek == "tool_call" and ev.call.id in streamed:
                 finished.add(ev.call.id)
                 continue
-            want = _ANTHROPIC_EVENT_KIND[ev.kind]
+            want = _ANTHROPIC_EVENT_KIND[ek]
             if want != "tool_use" and not ev.text:
                 continue
-            if ev.kind == "tool_start":
+            if ek == "tool_start":
                 streamed.add(ev.call.id)
                 used_tool = True
             if open_kind != want or want == "tool_use":
@@ -8202,12 +8309,12 @@ def anthropic_events(svc: Service, req: dict, ids, thinking, tools, max_new, can
             elif want == "text":
                 yield "content_block_delta", {"type": "content_block_delta", "index": index,
                                               "delta": {"type": "text_delta", "text": ev.text}}
-            elif ev.kind == "tool_start":
+            elif ek == "tool_start":
                 pass                                # its input follows as tool_args pieces
             else:
                 used_tool = True
                 yield "content_block_delta", {"type": "content_block_delta", "index": index, "delta": {
-                    "type": "input_json_delta", "partial_json": json.dumps(ev.call.arguments, ensure_ascii=False)}}
+                    "type": "input_json_delta", "partial_json": _TOOL_ARGS_JSON_ENCODE(ev.call.arguments)}}
         elif kind == "done":
             answered_done = True
             if open_kind is not None:
@@ -8269,20 +8376,65 @@ def _sanitize_json_value(obj):
 
 _COMPACT_JSON_ENCODER = json.JSONEncoder(ensure_ascii=False, separators=(",", ":"), allow_nan=False)
 _DEFAULT_JSON_ENCODER = json.JSONEncoder(ensure_ascii=False, allow_nan=False)
+_COMPACT_JSON_ENCODE = _COMPACT_JSON_ENCODER.encode
+_DEFAULT_JSON_ENCODE = _DEFAULT_JSON_ENCODER.encode
+_TOOL_ARGS_JSON_ENCODE = json.JSONEncoder(ensure_ascii=False).encode
+_ERROR_JSON_ENCODE = json.JSONEncoder().encode
+_COMPACT_ASCII_JSON_ENCODE = json.JSONEncoder(separators=(",", ":")).encode
+
+_SSE_DATA_PREFIX = b"data: "
+_SSE_FRAME_SUFFIX = b"\n\n"
+_SSE_KEEPALIVE_FRAME = b": keep-alive\n\n"
+_SSE_DONE_FRAME = b"data: [DONE]\n\n"
+_SSE_EVENT_PREFIX_CACHE: dict[str, bytes] = {
+    name: f"event: {name}\ndata: ".encode("utf-8")
+    for name in (
+        "content_block_delta",
+        "content_block_start",
+        "content_block_stop",
+        "message_start",
+        "message_delta",
+        "message_stop",
+        "response.output_text.delta",
+        "response.reasoning_text.delta",
+        "response.function_call_arguments.delta",
+        "response.in_progress",
+        "response.completed",
+        "response.failed",
+        "error",
+    )
+}
+
+
+def _encode_compact_json_safe(obj) -> str:
+    try:
+        return _COMPACT_JSON_ENCODE(obj)
+    except ValueError:
+        return _COMPACT_JSON_ENCODE(_sanitize_json_value(obj))
+
+
+def _format_sse_data_frame(payload) -> bytes:
+    return _SSE_DATA_PREFIX + _encode_compact_json_safe(payload).encode("utf-8") + _SSE_FRAME_SUFFIX
+
+
+def _format_sse_event_frame(event_name: str, payload) -> bytes:
+    prefix = _SSE_EVENT_PREFIX_CACHE.get(event_name)
+    if prefix is None:
+        prefix = f"event: {event_name}\ndata: ".encode("utf-8")
+        if len(_SSE_EVENT_PREFIX_CACHE) < 128:
+            _SSE_EVENT_PREFIX_CACHE[event_name] = prefix
+    return prefix + _encode_compact_json_safe(payload).encode("utf-8") + _SSE_FRAME_SUFFIX
 
 
 def _json_dumps_safe(obj, *, ensure_ascii: bool = False, separators=None) -> str:
     if not ensure_ascii:
         if separators == (",", ":"):
-            try:
-                return _COMPACT_JSON_ENCODER.encode(obj)
-            except ValueError:
-                return _COMPACT_JSON_ENCODER.encode(_sanitize_json_value(obj))
+            return _encode_compact_json_safe(obj)
         if separators is None:
             try:
-                return _DEFAULT_JSON_ENCODER.encode(obj)
+                return _DEFAULT_JSON_ENCODE(obj)
             except ValueError:
-                return _DEFAULT_JSON_ENCODER.encode(_sanitize_json_value(obj))
+                return _DEFAULT_JSON_ENCODE(_sanitize_json_value(obj))
     try:
         return json.dumps(obj, ensure_ascii=ensure_ascii, separators=separators, allow_nan=False)
     except ValueError:
@@ -8304,9 +8456,7 @@ def _load_request_json(body):
         # value. Inspect only known top-level parameters, and only on error.
         prefix = ""
         if isinstance(result, dict):
-            for name in ("max_tokens", "max_completion_tokens", "max_output_tokens", "temperature",
-                         "top_p", "min_p", "top_k", "seed", "repetition_penalty", "frequency_penalty",
-                         "presence_penalty", "reasoning_budget_tokens", "penalty_last_n"):
+            for name in _REQUEST_NUMERIC_FIELDS:
                 if result.get(name) is invalid:
                     prefix = name + ": "
                     break
@@ -8577,7 +8727,7 @@ def make_handler(svc: Service):
         def _json(self, code, obj, headers=None, retry_after=None):
             path = self.path.split("?")[0].rstrip("/")
             if code >= 400 and isinstance(obj.get("error"), dict) and \
-                    V1_V1_ALIASES.get(path, path) in ("/v1/messages", "/v1/messages/count_tokens"):
+                    V1_V1_ALIASES.get(path, path) in _ANTHROPIC_ERROR_PATHS:
                 # Anthropic's error shape: @ai-sdk/anthropic drops the message of a body without the top-level type
                 request_id = "req_" + (self.record["id"] if self.record is not None else uuid.uuid4().hex[:12])
                 error = {**obj["error"], "type": anthropic_error_type(code, obj["error"].get("type"))}
@@ -9535,10 +9685,10 @@ def make_handler(svc: Service):
                     pass
 
         def _sse_data(self, payload):
-            self.wfile.write(f"data: {_json_dumps_safe(payload, ensure_ascii=False, separators=(',', ':'))}\n\n".encode())
+            self.wfile.write(_format_sse_data_frame(payload))
 
         def _sse_event(self, event_name: str, payload):
-            self.wfile.write(f"event: {event_name}\ndata: {_json_dumps_safe(payload, ensure_ascii=False, separators=(',', ':'))}\n\n".encode())
+            self.wfile.write(_format_sse_event_frame(event_name, payload))
 
         def _capture(self, items, api):
             """Retain bounded input/output for the monitor without changing the API response (the items as they
@@ -9591,7 +9741,7 @@ def make_handler(svc: Service):
                 self._json(404, {"error": {"message": "raw completion requires hy4-flash"}})
                 return
             text, count = req.get("prompt"), req.get("n_predict")
-            supported = {"prompt", "n_predict", "temperature", "seed", "ignore_eos", "cache_prompt", "stream"}
+            supported = _HY4_RAW_SUPPORTED_KEYS
             temp = req.get("temperature", 0)
             if set(req) - supported or req.get("stream", False) is not False or isinstance(temp, bool) or temp != 0:
                 raise ValueError("hy4-flash /completion supports non-streaming greedy text generation")
@@ -9705,21 +9855,23 @@ def make_handler(svc: Service):
             # headers are out, would end the stream with an empty 200.
             stream_options = req.get("stream_options")
             split_usage = isinstance(stream_options, dict) and bool(stream_options.get("include_usage"))
+            wfile_write = self.wfile.write
+            wfile_flush = self.wfile.flush
             try:
                 for c in chunks:
                     if c is None:
-                        self.wfile.write(b": keep-alive\n\n")      # an SSE comment: clients ignore it
+                        wfile_write(_SSE_KEEPALIVE_FRAME)      # an SSE comment: clients ignore it
                     elif split_usage and c.get("usage") is not None:
                         head = {k: v for k, v in c.items() if k != "usage"}
                         tail = {"id": c["id"], "object": c["object"], "created": c["created"], "model": c["model"],
                                 "choices": [], "usage": c["usage"]}
-                        for part in (head, tail):
-                            self._sse_data(part)
+                        wfile_write(_format_sse_data_frame(head))
+                        wfile_write(_format_sse_data_frame(tail))
                     else:
-                        self._sse_data(c)
-                    self.wfile.flush()
-                self.wfile.write(b"data: [DONE]\n\n")
-                self.wfile.flush()
+                        wfile_write(_format_sse_data_frame(c))
+                    wfile_flush()
+                wfile_write(_SSE_DONE_FRAME)
+                wfile_flush()
             except OSError:
                 self._note(outcome="disconnected")
                 svc.note_client_disconnect(cancel)           # client went away: stop the engine
@@ -9755,7 +9907,7 @@ def make_handler(svc: Service):
             error = {"type": kind, **({"code": code} if code else {}), "message": message}
             self._note(error=error)
             try:
-                self.wfile.write(b"data: " + json.dumps({"error": error}).encode() + b"\n\ndata: [DONE]\n\n")
+                self.wfile.write(_SSE_DATA_PREFIX + _ERROR_JSON_ENCODE({"error": error}).encode("utf-8") + b"\n\ndata: [DONE]\n\n")
                 self.wfile.flush()
             except OSError:
                 self._note(outcome="disconnected")
@@ -9863,20 +10015,25 @@ def make_handler(svc: Service):
             def send(e):
                 self._sse_event(e["type"], e)
 
+            wfile_write = self.wfile.write
+            wfile_flush = self.wfile.flush
+            monotonic = time.monotonic
             try:
                 for e in items:
                     if e is None:
                         # Codex's idle timeout (5 minutes by default) counts events, not SSE comments: while a long
                         # prompt is read, a response.in_progress every 15 s tells it the server is still working
-                        if time.monotonic() - last >= 15:
-                            send(asm.in_progress())
-                            last = time.monotonic()
+                        now_m = monotonic()
+                        if now_m - last >= 15:
+                            e_prog = asm.in_progress()
+                            wfile_write(_format_sse_event_frame(e_prog["type"], e_prog))
+                            last = now_m
                         else:
-                            self.wfile.write(b": keep-alive\n\n")
+                            wfile_write(_SSE_KEEPALIVE_FRAME)
                     else:
-                        send(e)
-                        last = time.monotonic()
-                    self.wfile.flush()
+                        wfile_write(_format_sse_event_frame(e["type"], e))
+                        last = monotonic()
+                    wfile_flush()
             except OSError:
                 self._note(outcome="disconnected")
                 svc.note_client_disconnect(cancel)           # client went away: stop the engine
@@ -10032,14 +10189,16 @@ def make_handler(svc: Service):
             if not req.get("stream"):
                 return self._json(200, anthropic_collect(events))
             self._sse()
+            wfile_write = self.wfile.write
+            wfile_flush = self.wfile.flush
             try:
                 for item in events:
                     if item is None:
-                        self.wfile.write(b": keep-alive\n\n")
+                        wfile_write(_SSE_KEEPALIVE_FRAME)
                     else:
                         name, e = item
-                        self._sse_event(name, e)
-                    self.wfile.flush()
+                        wfile_write(_format_sse_event_frame(name, e))
+                    wfile_flush()
             except OSError:
                 self._note(outcome="disconnected")
                 svc.note_client_disconnect(cancel)
@@ -10064,7 +10223,7 @@ def make_handler(svc: Service):
             err = {"type": "error", "error": {"type": kind, **({"code": code} if code else {}), "message": message}}
             self._note(error=err["error"])
             try:
-                self.wfile.write(b"event: error\ndata: " + json.dumps(err, separators=(",", ":")).encode() + b"\n\n")
+                self.wfile.write(_SSE_EVENT_PREFIX_CACHE["error"] + _COMPACT_ASCII_JSON_ENCODE(err).encode("utf-8") + _SSE_FRAME_SUFFIX)
                 self.wfile.flush()
             except OSError:
                 self._note(outcome="disconnected")

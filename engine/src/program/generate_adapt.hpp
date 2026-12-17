@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <utility>
 #include <vector>
 
@@ -118,26 +119,65 @@ inline bool track_cli(int every, int limit, int64_t slots, const std::vector<int
 struct Swap { float gain; int32_t layer, in, out; };
 struct Ranking {
     std::vector<Swap> swaps;
-    void clear() { swaps.clear(); }
-    void begin_layer() { cand.clear(); vict.clear(); }
-    void candidate(float usage, int32_t expert) { cand.emplace_back(usage, expert); }
-    void victim(float usage, int32_t expert) { vict.emplace_back(usage, expert); }
+    void reserve(size_t max_experts, size_t max_swaps = 0) {
+        if (max_experts > cand.capacity()) cand.reserve(max_experts);
+        if (max_experts > vict.capacity()) vict.reserve(max_experts);
+        if (max_swaps > swaps.capacity()) swaps.reserve(max_swaps);
+    }
+    void clear() noexcept { swaps.clear(); }
+    void begin_layer() noexcept {
+        cand.clear();
+        vict.clear();
+        max_cand_ = -std::numeric_limits<float>::infinity();
+        min_vict_ = std::numeric_limits<float>::infinity();
+    }
+    void candidate(float usage, int32_t expert) {
+        if (usage > max_cand_) max_cand_ = usage;
+        cand.emplace_back(usage, expert);
+    }
+    void victim(float usage, int32_t expert) {
+        if (usage < min_vict_) min_vict_ = usage;
+        vict.emplace_back(usage, expert);
+    }
     void end_layer(int32_t layer, float min_gain) {
-        if (cand.empty() || vict.empty()) return;
-        std::sort(cand.begin(), cand.end(), [](auto& a, auto& b) { return a.first > b.first; });
+        if (cand.empty() || vict.empty() || max_cand_ < min_vict_ + min_gain) return;
         const size_t n = std::min(cand.size(), vict.size());
+        if (n < cand.size()) {
+            std::partial_sort(cand.begin(), cand.begin() + (ptrdiff_t) n, cand.end(),
+                              [](const auto& a, const auto& b) { return a.first > b.first; });
+        } else {
+            std::sort(cand.begin(), cand.end(),
+                      [](const auto& a, const auto& b) { return a.first > b.first; });
+        }
         std::partial_sort(vict.begin(), vict.begin() + (ptrdiff_t) n, vict.end(),
-                          [](auto& a, auto& b) { return a.first < b.first; });
+                          [](const auto& a, const auto& b) { return a.first < b.first; });
         for (size_t i = 0; i < n; ++i) {
             if (cand[i].first < vict[i].first + min_gain) break;
             swaps.push_back({cand[i].first - vict[i].first, layer, cand[i].second, vict[i].second});
         }
     }
     void sort() {
-        std::sort(swaps.begin(), swaps.end(), [](const Swap& a, const Swap& b) { return a.gain > b.gain; });
+        if (swaps.size() > 1) {
+            std::sort(swaps.begin(), swaps.end(), [](const Swap& a, const Swap& b) { return a.gain > b.gain; });
+        }
+    }
+    void sort_top(size_t cap) {
+        if (cap == 0) {
+            swaps.clear();
+            return;
+        }
+        if (swaps.size() <= cap) {
+            sort();
+            return;
+        }
+        std::partial_sort(swaps.begin(), swaps.begin() + (ptrdiff_t) cap, swaps.end(),
+                          [](const Swap& a, const Swap& b) { return a.gain > b.gain; });
+        swaps.resize(cap);
     }
 private:
     std::vector<std::pair<float, int32_t>> cand, vict;
+    float max_cand_ = -std::numeric_limits<float>::infinity();
+    float min_vict_ = std::numeric_limits<float>::infinity();
 };
 
 } // namespace strata::program::adapt

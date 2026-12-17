@@ -26,6 +26,20 @@ inline int token_graph_parse_nonneg_int(const char* raw, int default_val) noexce
     return static_cast<int>(v);
 }
 
+inline int token_graph_flush_us_env() noexcept {
+    return token_graph_parse_nonneg_int(std::getenv("STRATA_TG_FLUSH_US"), 2000);
+}
+
+inline bool token_graph_strict_fence_env() noexcept {
+    const char* e = std::getenv("STRATA_VERIFY_STRICT_FENCE");
+    return e != nullptr && e[0] != '\0' && e[0] != '0';
+}
+
+inline cudaError_t token_graph_sync_stream(cudaStream_t cs) noexcept {
+    const cudaError_t q = cudaStreamQuery(cs);
+    return (q == cudaErrorNotReady) ? cudaStreamSynchronize(cs) : q;
+}
+
 inline void token_graph_set_err_cuda(std::string& err, const char* prefix, cudaError_t e) {
     err.assign(prefix);
     err.append(cudaGetErrorString(e));
@@ -143,6 +157,8 @@ struct TokenGraphMetaEntry {
     uint64_t state_sig = 0u;
     const void* parts_dev = nullptr;
     uint64_t hits_sig = 0u;
+    int flush_us = 2000;
+    bool strict_fence = false;
 };
 
 struct TokenGraphStatsSnapshot {
@@ -206,6 +222,8 @@ struct TokenGraphMetaStore {
     void record(const TokenGraph* tg, uint64_t sig, const void* parts_dev, const TokenHits* hits) {
         const uint64_t hsig = token_graph_hits_signature(hits);
         const cudaGraphExec_t ex = tg ? tg->exec : nullptr;
+        const int flush_us = token_graph_flush_us_env();
+        const bool strict_fence = token_graph_strict_fence_env();
         Guard g(*this);
         for (auto& e : entries) {
             if (e.tg == tg) {
@@ -213,10 +231,12 @@ struct TokenGraphMetaStore {
                 e.state_sig = sig;
                 e.parts_dev = parts_dev;
                 e.hits_sig = hsig;
+                e.flush_us = flush_us;
+                e.strict_fence = strict_fence;
                 return;
             }
         }
-        entries.push_back(TokenGraphMetaEntry{tg, ex, sig, parts_dev, hsig});
+        entries.push_back(TokenGraphMetaEntry{tg, ex, sig, parts_dev, hsig, flush_us, strict_fence});
     }
 
     bool matches_capture(const TokenGraph* tg, uint64_t sig, const void* parts_dev, const TokenHits* hits) noexcept {
@@ -232,15 +252,45 @@ struct TokenGraphMetaStore {
         return false;
     }
 
+    struct RuntimeEnvCache {
+        const TokenGraph* tg = nullptr;
+        int flush_us = 2000;
+        bool strict_fence = false;
+    };
+
+    static RuntimeEnvCache& tls_runtime_env() noexcept {
+        thread_local RuntimeEnvCache cache{};
+        return cache;
+    }
+
     bool matches_runtime(const TokenGraph* tg, uint64_t sig) noexcept {
         const cudaGraphExec_t ex = tg ? tg->exec : nullptr;
-        Guard g(*this);
-        for (const auto& e : entries) {
-            if (e.tg == tg) {
-                return (e.exec == ex && e.state_sig == sig);
+        auto& cache = tls_runtime_env();
+        {
+            Guard g(*this);
+            for (const auto& e : entries) {
+                if (e.tg == tg) {
+                    if (e.exec == ex && e.state_sig == sig) {
+                        cache.tg = tg;
+                        cache.flush_us = e.flush_us;
+                        cache.strict_fence = e.strict_fence;
+                        return true;
+                    }
+                    return false;
+                }
             }
         }
-        return true;  // Legacy caller that populated TokenGraph externally
+        // Legacy caller that populated TokenGraph externally
+        cache.tg = tg;
+        cache.flush_us = token_graph_flush_us_env();
+        cache.strict_fence = token_graph_strict_fence_env();
+        return true;
+    }
+
+    void last_runtime_env(int& out_flush_us, bool& out_strict_fence) const noexcept {
+        const auto& cache = tls_runtime_env();
+        out_flush_us = cache.flush_us;
+        out_strict_fence = cache.strict_fence;
     }
 
     void erase(const TokenGraph* tg) noexcept {
@@ -327,7 +377,7 @@ bool session_replay_stages_per_layer(const ModelGeometry& g, int64_t pos, int32_
         if (cudaGraphLaunch(gr.posts[l], cs) != cudaSuccess) { err = "stages: post"; return false; }
         if (cudaEventRecord(ev[(size_t) (l * 4 + 3)], cs) != cudaSuccess) { err = "stages: event record"; return false; }
     }
-    if (cudaStreamSynchronize(cs) != cudaSuccess) { err = "stages: final sync"; return false; }
+    if (token_graph_sync_stream(cs) != cudaSuccess) { err = "stages: final sync"; return false; }
 
     mixer_per_layer.assign((size_t) n, 0.0);
     ms_ffn = 0; ms_post = 0;
@@ -379,7 +429,7 @@ bool session_replay_stage_sweep(const ModelGeometry& g, int64_t pos, int32_t pos
         }
     }
     if (cudaEventRecord(events.ev[1], cs) != cudaSuccess) { err = "session_replay_stage_sweep: event record"; return false; }
-    if (cudaStreamSynchronize(cs) != cudaSuccess) {
+    if (token_graph_sync_stream(cs) != cudaSuccess) {
         err = "session_replay_stage_sweep: sync";
         return false;
     }
@@ -418,7 +468,7 @@ bool session_replay_stage_prefixes(const ModelGeometry& g, int64_t pos, int32_t 
         cudaStream_t s;
         bool synced = false;
         ~DevFree() {
-            if (!synced) (void) cudaStreamSynchronize(s);
+            if (!synced) (void) token_graph_sync_stream(s);
             if (p != nullptr) (void) cudaFree(p);
         }
     } dev_free{saved, cs, false};
@@ -461,7 +511,7 @@ bool session_replay_stage_prefixes(const ModelGeometry& g, int64_t pos, int32_t 
             return false;
         }
     }
-    if (cudaStreamSynchronize(cs) != cudaSuccess) { err = "prefixes: final sync"; return false; }
+    if (token_graph_sync_stream(cs) != cudaSuccess) { err = "prefixes: final sync"; return false; }
     dev_free.synced = true;
 
     float t1 = 0, t2 = 0, t3 = 0, t4 = 0, t5 = 0;
@@ -526,7 +576,7 @@ bool session_capture_token(const WeightTable& tables, const ModelGeometry& g, Se
         return false;
     }
     cudaStream_t cs = nullptr;
-    if (cudaStreamCreate(&cs) != cudaSuccess) { err.assign("session_capture_token: stream create failed"); return false; }
+    if (cudaStreamCreateWithFlags(&cs, cudaStreamNonBlocking) != cudaSuccess) { err.assign("session_capture_token: stream create failed"); return false; }
     struct CaptureStreamGuard {
         cudaStream_t s = nullptr;
         ~CaptureStreamGuard() {
@@ -551,7 +601,14 @@ bool session_capture_token(const WeightTable& tables, const ModelGeometry& g, Se
         err.clear();
         ok = block_layer_pre(tables, g, l, 0, 0, s.gdn, qst, s.qsa_bufs, s.moe, s.k, s.block, (void*) cs, err, s.db,
                              s.ple.ready() ? &s.ple : nullptr);
-        if (!ok) { err = "session_capture_token: pre layer " + std::to_string(l) + ": " + err; break; }
+        if (!ok) {
+            std::string sub = std::move(err);
+            err.assign("session_capture_token: pre layer ");
+            token_graph_append_i64(err, l);
+            err.append(": ");
+            err.append(sub);
+            break;
+        }
         if (hits != nullptr) {
             // After the ring (and the shared expert): the GPU's experts run while the CPU computes the misses.
             strata::kernels::moe_hit_select(s.moe.ids, hits->d_res + l * hits->n_expert, (int) s.k,
@@ -567,7 +624,14 @@ bool session_capture_token(const WeightTable& tables, const ModelGeometry& g, Se
         if (hits != nullptr)
             strata::kernels::moe_hit_add(parts_dev, hits->hit_out, hits->d_dst, hits->d_count, s.k, g.n_embd, (void*) cs);
         ok = block_layer_post(tables, g, l, s.k, s.moe, s.block, parts_dev, (void*) cs, err);
-        if (!ok) { err = "session_capture_token: post layer " + std::to_string(l) + ": " + err; break; }
+        if (!ok) {
+            std::string sub = std::move(err);
+            err.assign("session_capture_token: post layer ");
+            token_graph_append_i64(err, l);
+            err.append(": ");
+            err.append(sub);
+            break;
+        }
         if (qsa) ++qsa_index;
     }
     cudaGraph_t graph = nullptr;
@@ -618,6 +682,12 @@ bool session_run_token(const ModelGeometry& g, int64_t pos, int32_t pos_base, Se
         err.assign("session_run_token: state/KV pointer signature changed; invalidated graph for recapture or eager fallback");
         return false;
     }
+    int flush_us = 2000;
+    bool strict_fence = false;
+    meta.last_runtime_env(flush_us, strict_fence);
+#if !defined(__x86_64__) && !defined(_M_X64)
+    (void) strict_fence;
+#endif
     cudaStream_t cs = (cudaStream_t) stream;
     ++tg.calls;
     stage_token(g, pos, pos_base, s);
@@ -625,17 +695,12 @@ bool session_run_token(const ModelGeometry& g, int64_t pos, int32_t pos_base, Se
     const cudaError_t le = cudaGraphLaunch(tg.exec, cs);
     if (le != cudaSuccess) { token_graph_set_err_cuda(err, "session_run_token: launch: ", le); return false; }
     meta.note_replay();
+#if !defined(__linux__) || (!defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP))
     (void) cudaStreamQuery(cs);                     // one flush, so WDDM submits the graph now
+#endif
     // 24 Sep: 0 flushes run as fast as 5 us ones; this only notices faults.
-    const int flush_us = token_graph_parse_nonneg_int(std::getenv("STRATA_TG_FLUSH_US"), 2000);
     volatile uint32_t* const seq = s.db->h_seq;
     volatile uint32_t* const flag = s.db->h_flag;
-#if defined(__x86_64__) || defined(_M_X64)
-    const bool strict_fence = [] {
-        const char* e = std::getenv("STRATA_VERIFY_STRICT_FENCE");
-        return e != nullptr && e[0] != '\0' && e[0] != '0';
-    }();
-#endif
     using Clock = std::chrono::steady_clock;
     for (int64_t l = 0; l < g.n_layers; ++l) {
         const uint32_t want = (uint32_t) (l + 1);
@@ -688,7 +753,7 @@ bool session_run_token(const ModelGeometry& g, int64_t pos, int32_t pos_base, Se
         tg.ms_pool += std::chrono::duration<double, std::milli>(t2 - t1).count();
     }
     progress_at("token: waiting for the GPU to finish the token");
-    const cudaError_t se = cudaStreamSynchronize(cs);
+    const cudaError_t se = token_graph_sync_stream(cs);
     if (se != cudaSuccess) { token_graph_set_err_cuda(err, "session_run_token: ", se); return false; }
     progress_at("decode");
     progress_beat();

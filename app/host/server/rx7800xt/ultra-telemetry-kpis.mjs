@@ -111,16 +111,21 @@ const MISS_REASON_ACTIONS = Object.freeze({
   }),
 });
 
-function roundTo(value, decimals) {
+const RE_CONTROL_CHARS = /[\u0000-\u001f\u007f]+/g;
+const RE_WHITESPACE_OR_HYPHEN = /[\s-]+/g;
+
+function roundWithFactor(value, factor) {
   if (!Number.isFinite(value)) return 0;
-  const factor = 10 ** decimals;
   const rounded = Math.round((value + Number.EPSILON) * factor) / factor;
   return Object.is(rounded, -0) ? 0 : rounded;
 }
 
-export const round2 = (v) => roundTo(v, 2);
-const round4 = (v) => roundTo(v, 4);
-const round5 = (v) => roundTo(v, 5);
+export const round2 = (v) => roundWithFactor(v, 100);
+const round4 = (v) => roundWithFactor(v, 10000);
+const round5 = (v) => roundWithFactor(v, 100000);
+
+const TARGET_HIT_RATE_PCT = round4(KPI_TARGETS.CACHE_HIT_TARGET_RATE * 100);
+const TARGET_THINKING_REDUCTION_PCT = round2(KPI_TARGETS.THINKING_REDUCTION_TARGET_RATE * 100);
 
 export function clamp(value, min, max) {
   if (!Number.isFinite(value)) return min;
@@ -196,7 +201,7 @@ export function sanitizeString(value, maxLength = INPUT_LIMITS.MAX_STRING_LENGTH
   }
   const raw = String(value);
   // Strip ASCII control characters (0x00-0x1F, 0x7F)
-  const cleaned = raw.replace(/[\u0000-\u001f\u007f]+/g, ' ').trim();
+  const cleaned = raw.replace(RE_CONTROL_CHARS, ' ').trim();
   const limit = Number.isFinite(maxLength) && maxLength > 0
     ? Math.min(Math.floor(maxLength), INPUT_LIMITS.MAX_STRING_LENGTH)
     : INPUT_LIMITS.MAX_STRING_LENGTH;
@@ -208,7 +213,7 @@ export function sanitizeString(value, maxLength = INPUT_LIMITS.MAX_STRING_LENGTH
 }
 
 function normalizeMissReason(reason, stats = null) {
-  const cleaned = sanitizeString(reason, 64, stats).toLowerCase().replace(/[\s-]+/g, '_');
+  const cleaned = sanitizeString(reason, 64, stats).toLowerCase().replace(RE_WHITESPACE_OR_HYPHEN, '_');
   if (!cleaned) return 'unknown';
   if (VALID_MISS_REASON_SET.has(cleaned)) return cleaned;
   // Friendly aliases
@@ -234,12 +239,14 @@ function sanitizeMissReasons(input, stats = null) {
 
   if (Array.isArray(input)) {
     const limit = INPUT_LIMITS.MAX_MISS_REASONS_PER_SAMPLE;
-    if (input.length > limit && stats) {
+    const len = input.length;
+    if (len > limit && stats) {
       stats.truncatedArraysCount += 1;
-      stats.droppedInvalidCount += input.length - limit;
+      stats.droppedInvalidCount += len - limit;
     }
-    const slice = input.slice(0, limit);
-    for (const entry of slice) {
+    const end = len < limit ? len : limit;
+    for (let i = 0; i < end; i += 1) {
+      const entry = input[i];
       if (typeof entry === 'string') {
         const key = normalizeMissReason(entry, stats);
         counts[key] = (counts[key] || 0) + 1;
@@ -261,15 +268,17 @@ function sanitizeMissReasons(input, stats = null) {
   }
 
   if (typeof input === 'object') {
-    const entries = Object.entries(input);
+    const keys = Object.keys(input);
     const limit = INPUT_LIMITS.MAX_MISS_REASONS_PER_SAMPLE;
-    if (entries.length > limit && stats) {
+    if (keys.length > limit && stats) {
       stats.truncatedArraysCount += 1;
-      stats.droppedInvalidCount += entries.length - limit;
+      stats.droppedInvalidCount += keys.length - limit;
     }
-    for (const [rawKey, rawVal] of entries.slice(0, limit)) {
+    const end = keys.length < limit ? keys.length : limit;
+    for (let i = 0; i < end; i += 1) {
+      const rawKey = keys[i];
       const key = normalizeMissReason(rawKey, stats);
-      const count = sanitizeFiniteNumber(rawVal, {
+      const count = sanitizeFiniteNumber(input[rawKey], {
         min: 0,
         max: INPUT_LIMITS.MAX_SAFE_COUNT,
         stats,
@@ -286,13 +295,22 @@ function sanitizeMissReasons(input, stats = null) {
 function pickTopMissReason(missReasonCounts) {
   let topReason = null;
   let topCount = 0;
-  for (const [reason, count] of Object.entries(missReasonCounts)) {
+  for (const reason in missReasonCounts) {
+    if (!Object.prototype.hasOwnProperty.call(missReasonCounts, reason)) continue;
+    const count = missReasonCounts[reason];
     if (count > topCount || (count === topCount && topReason !== null && reason < topReason)) {
       topReason = reason;
       topCount = count;
     }
   }
   return topReason;
+}
+
+function hasOwnKeys(obj) {
+  for (const key in obj) {
+    if (Object.prototype.hasOwnProperty.call(obj, key)) return true;
+  }
+  return false;
 }
 
 export function worstLevel(levels) {
@@ -480,7 +498,7 @@ export function evaluateCacheHitKpi(raw = {}, stats = null) {
       level: 'UNKNOWN',
       achieved: false,
       achievementPct: 0,
-      targetHitRatePct: round4(KPI_TARGETS.CACHE_HIT_TARGET_RATE * 100),
+      targetHitRatePct: TARGET_HIT_RATE_PCT,
       hitRate: null,
       hitRatePct: null,
       lcpMatchedTokens: rawLcpMatched === null ? null : Math.round(rawLcpMatched),
@@ -504,7 +522,7 @@ export function evaluateCacheHitKpi(raw = {}, stats = null) {
   const targetRate = KPI_TARGETS.CACHE_HIT_TARGET_RATE;
   const achievementPct = round4(clamp((hitRate / targetRate) * 100, 0, 100));
 
-  if (missedTokens > 0 && Object.keys(missReasonCounts).length === 0) {
+  if (missedTokens > 0 && !hasOwnKeys(missReasonCounts)) {
     missReasonCounts.unknown = 1;
   }
   const topMissReason = pickTopMissReason(missReasonCounts);
@@ -561,7 +579,7 @@ export function evaluateCacheHitKpi(raw = {}, stats = null) {
     level,
     achieved: level === 'GREEN',
     achievementPct,
-    targetHitRatePct: round4(targetRate * 100),
+    targetHitRatePct: TARGET_HIT_RATE_PCT,
     hitRate: round5(hitRate),
     hitRatePct,
     lcpMatchedTokens: Math.round(lcpMatchedTokens),
@@ -613,7 +631,7 @@ export function evaluateThinkingReductionKpi(raw = {}, stats = null) {
       level: qualityAlerts > 0 ? 'RED' : 'UNKNOWN',
       achieved: false,
       achievementPct: 0,
-      targetReductionPct: round2(KPI_TARGETS.THINKING_REDUCTION_TARGET_RATE * 100),
+      targetReductionPct: TARGET_THINKING_REDUCTION_PCT,
       baselineThinkingTokens: baselineThinkingTokens === null ? null : Math.round(baselineThinkingTokens),
       actualThinkingTokens: actualThinkingTokens === null ? null : Math.round(actualThinkingTokens),
       nrpSavedTokens: explicitNrpSaved === null ? null : Math.round(explicitNrpSaved),
@@ -723,7 +741,7 @@ export function evaluateThinkingReductionKpi(raw = {}, stats = null) {
     level,
     achieved: level === 'GREEN',
     achievementPct,
-    targetReductionPct: round2(targetRate * 100),
+    targetReductionPct: TARGET_THINKING_REDUCTION_PCT,
     baselineThinkingTokens: Math.round(baselineThinkingTokens),
     actualThinkingTokens: Math.round(resolvedActual),
     nrpSavedTokens: Math.round(derivedSaved),
@@ -764,11 +782,12 @@ export function evaluateVramPackingKpi(raw = {}, stats = null) {
   // Optional heterogeneous secondary GPU (e.g. RTX 3060 12 GiB CUDA) VRAM accounting
   let secondaryVramSummary = null;
   if (Array.isArray(input.secondaryGpus) && input.secondaryGpus.length > 0) {
-    const capped = input.secondaryGpus.slice(0, 16);
+    const secLen = input.secondaryGpus.length < 16 ? input.secondaryGpus.length : 16;
     let secUsed = 0;
     let secTotal = 0;
     let secCount = 0;
-    for (const g of capped) {
+    for (let i = 0; i < secLen; i += 1) {
+      const g = input.secondaryGpus[i];
       if (!g || typeof g !== 'object') continue;
       const u = sanitizeFiniteNumber(g.vramUsedMiB ?? g.vramUsedMib, { min: 0, max: INPUT_LIMITS.MAX_SAFE_MIB, stats });
       const t = sanitizeFiniteNumber(g.vramTotalMiB ?? g.vramTotalMib, { min: 0, max: INPUT_LIMITS.MAX_SAFE_MIB, stats });
@@ -842,6 +861,8 @@ export function evaluateVramPackingKpi(raw = {}, stats = null) {
   const packingPct = round2(packingRatio * 100);
   const capExceeded = vramUsedMib > effectiveCapMib;
   const headroomMib = round2(effectiveCapMib - vramUsedMib);
+  const roundedUsedMib = round2(vramUsedMib);
+  const roundedUsedGib = round2(vramUsedMib / 1024);
   const expertResidencyPct =
     expertResidencyRate === null ? null : round2(expertResidencyRate * 100);
 
@@ -870,11 +891,11 @@ export function evaluateVramPackingKpi(raw = {}, stats = null) {
       severity: 'RED',
       titleJa: `VRAM 上限 14.50 GiB（14,848 MiB）超過`,
       titleEn: `VRAM Cap 14.50 GiB (14,848 MiB) Exceeded`,
-      messageJa: `VRAM使用量が ${round2(vramUsedMib)} MiB（${round2(vramUsedMib / 1024)} GiB / ${packingPct}%）となり、WDDM保護上限 ${effectiveCapMib} MiB を超過しています。`,
-      messageEn: `VRAM usage reached ${round2(vramUsedMib)} MiB (${round2(vramUsedMib / 1024)} GiB / ${packingPct}%), exceeding the ${effectiveCapMib} MiB WDDM safety cap.`,
+      messageJa: `VRAM使用量が ${roundedUsedMib} MiB（${roundedUsedGib} GiB / ${packingPct}%）となり、WDDM保護上限 ${effectiveCapMib} MiB を超過しています。`,
+      messageEn: `VRAM usage reached ${roundedUsedMib} MiB (${roundedUsedGib} GiB / ${packingPct}%), exceeding the ${effectiveCapMib} MiB WDDM safety cap.`,
       actionJa: 'Block-GTQ 3.5b または GSQ-RCO IQ3_XXS へ切替えるか、エキスパート層オフロードを増やして 14,848 MiB 以内へ戻してください。',
       actionEn: 'Switch to Block-GTQ 3.5b or GSQ-RCO IQ3_XXS, or offload additional expert layers to stay within 14,848 MiB.',
-      metrics: { vramUsedMib: round2(vramUsedMib), vramCapMib: effectiveCapMib, packingPct, expertResidencyPct },
+      metrics: { vramUsedMib: roundedUsedMib, vramCapMib: effectiveCapMib, packingPct, expertResidencyPct },
     });
   } else if (
     expertResidencyRate !== null &&
@@ -891,7 +912,7 @@ export function evaluateVramPackingKpi(raw = {}, stats = null) {
       messageEn: `Expert residency dropped to ${expertResidencyPct}% (target >= 85%, VRAM packing ${packingPct}%), causing PCIe offload bottlenecks.`,
       actionJa: 'ホットエキスパートのVRAMピン留めを強化し、不要な画像/一時バッファのVRAM予約を解放してください。',
       actionEn: 'Pin hot experts in VRAM and release unnecessary vision or scratchpad VRAM reservations.',
-      metrics: { vramUsedMib: round2(vramUsedMib), vramCapMib: effectiveCapMib, packingPct, expertResidencyPct },
+      metrics: { vramUsedMib: roundedUsedMib, vramCapMib: effectiveCapMib, packingPct, expertResidencyPct },
     });
   } else if (
     packingRatio < KPI_TARGETS.VRAM_PACKING_GREEN_MIN_RATE ||
@@ -904,11 +925,11 @@ export function evaluateVramPackingKpi(raw = {}, stats = null) {
       severity: 'YELLOW',
       titleJa: `VRAMパッキング効率に改善余地（充填率 ${packingPct}%）`,
       titleEn: `VRAM Packing Efficiency Suboptimal (${packingPct}% Packed)`,
-      messageJa: `VRAM使用量 ${round2(vramUsedMib)} / ${effectiveCapMib} MiB（充填率 ${packingPct}%${expertResidencyPct !== null ? `、エキスパート常駐率 ${expertResidencyPct}%` : ''}）です。`,
-      messageEn: `VRAM usage is ${round2(vramUsedMib)} / ${effectiveCapMib} MiB (${packingPct}% packed${expertResidencyPct !== null ? `, expert residency ${expertResidencyPct}%` : ''}).`,
+      messageJa: `VRAM使用量 ${roundedUsedMib} / ${effectiveCapMib} MiB（充填率 ${packingPct}%${expertResidencyPct !== null ? `、エキスパート常駐率 ${expertResidencyPct}%` : ''}）です。`,
+      messageEn: `VRAM usage is ${roundedUsedMib} / ${effectiveCapMib} MiB (${packingPct}% packed${expertResidencyPct !== null ? `, expert residency ${expertResidencyPct}%` : ''}).`,
       actionJa: '14,848 MiB 上限の余白を活用して追加のホットエキスパートまたはKV層をVRAMへ配置してください。',
       actionEn: 'Use remaining headroom under 14,848 MiB to place additional hot experts or KV layers into VRAM.',
-      metrics: { vramUsedMib: round2(vramUsedMib), vramCapMib: effectiveCapMib, packingPct, expertResidencyPct },
+      metrics: { vramUsedMib: roundedUsedMib, vramCapMib: effectiveCapMib, packingPct, expertResidencyPct },
     });
   }
 
@@ -919,8 +940,8 @@ export function evaluateVramPackingKpi(raw = {}, stats = null) {
     achievementPct,
     vramCapMib: effectiveCapMib,
     vramCapGib: round2(effectiveCapMib / 1024),
-    vramUsedMib: round2(vramUsedMib),
-    vramUsedGib: round2(vramUsedMib / 1024),
+    vramUsedMib: roundedUsedMib,
+    vramUsedGib: roundedUsedGib,
     headroomMib,
     packingPct,
     capExceeded,
@@ -980,6 +1001,7 @@ export function evaluateHostRamKpi(raw = {}, stats = null) {
     freeRamGib = totalRamGib;
   }
 
+  const roundedTotalGib = round2(totalRamGib);
   const resolvedUsedGib = round2(Math.max(0, totalRamGib - freeRamGib));
   const roundedFreeGib = round2(freeRamGib);
   const achievementPct = round2(
@@ -997,11 +1019,11 @@ export function evaluateHostRamKpi(raw = {}, stats = null) {
       severity: 'RED',
       titleJa: `他作業用フリーRAM危険水準（残 ${roundedFreeGib} GiB）`,
       titleEn: `Host Free RAM Critical (${roundedFreeGib} GiB Free)`,
-      messageJa: `${round2(totalRamGib)} GiB 中のフリーRAMが ${roundedFreeGib} GiB（危険ライン < 5.00 GiB）です。他アプリやOSの応答低下・スワップ発生の恐れがあります。`,
-      messageEn: `Free host RAM is ${roundedFreeGib} GiB out of ${round2(totalRamGib)} GiB (critical < 5.00 GiB), risking multitasking stutter or SSD swapping.`,
+      messageJa: `${roundedTotalGib} GiB 中のフリーRAMが ${roundedFreeGib} GiB（危険ライン < 5.00 GiB）です。他アプリやOSの応答低下・スワップ発生の恐れがあります。`,
+      messageEn: `Free host RAM is ${roundedFreeGib} GiB out of ${roundedTotalGib} GiB (critical < 5.00 GiB), risking multitasking stutter or SSD swapping.`,
       actionJa: '5段階エビクションを実行し、待機中のサブモデル・マルチチャット・重量タブを解放してフリーRAM 6.50 GiB 以上を回復してください。',
       actionEn: 'Run 5-step RAM eviction to unload idle sub-models, secondary chats, or heavy tabs until free RAM exceeds 6.50 GiB.',
-      metrics: { freeRamGib: roundedFreeGib, usedRamGib: resolvedUsedGib, totalRamGib: round2(totalRamGib) },
+      metrics: { freeRamGib: roundedFreeGib, usedRamGib: resolvedUsedGib, totalRamGib: roundedTotalGib },
     });
   } else if (freeRamGib < KPI_TARGETS.HOST_RAM_FREE_GREEN_MIN_GIB) {
     level = 'YELLOW';
@@ -1011,11 +1033,11 @@ export function evaluateHostRamKpi(raw = {}, stats = null) {
       severity: 'YELLOW',
       titleJa: `他作業用フリーRAMやや逼迫（残 ${roundedFreeGib} GiB）`,
       titleEn: `Host Free RAM Tight (${roundedFreeGib} GiB Free)`,
-      messageJa: `${round2(totalRamGib)} GiB 中のフリーRAMが ${roundedFreeGib} GiB（目標 >= 6.50 GiB、注意帯 5.00–6.50 GiB）です。`,
-      messageEn: `Free host RAM is ${roundedFreeGib} GiB out of ${round2(totalRamGib)} GiB (target >= 6.50 GiB, warning band 5.00–6.50 GiB).`,
+      messageJa: `${roundedTotalGib} GiB 中のフリーRAMが ${roundedFreeGib} GiB（目標 >= 6.50 GiB、注意帯 5.00–6.50 GiB）です。`,
+      messageEn: `Free host RAM is ${roundedFreeGib} GiB out of ${roundedTotalGib} GiB (target >= 6.50 GiB, warning band 5.00–6.50 GiB).`,
       actionJa: '新規の並行チャットや大規模コンテキスト拡張を控え、不要キャッシュを整理してください。',
       actionEn: 'Hold off on opening parallel chats or expanding context windows and trim idle caches.',
-      metrics: { freeRamGib: roundedFreeGib, usedRamGib: resolvedUsedGib, totalRamGib: round2(totalRamGib) },
+      metrics: { freeRamGib: roundedFreeGib, usedRamGib: resolvedUsedGib, totalRamGib: roundedTotalGib },
     });
   }
 
@@ -1024,7 +1046,7 @@ export function evaluateHostRamKpi(raw = {}, stats = null) {
     level,
     achieved: level === 'GREEN',
     achievementPct,
-    totalRamGib: round2(totalRamGib),
+    totalRamGib: roundedTotalGib,
     usedRamGib: resolvedUsedGib,
     freeRamGib: roundedFreeGib,
     greenMinFreeGib: KPI_TARGETS.HOST_RAM_FREE_GREEN_MIN_GIB,

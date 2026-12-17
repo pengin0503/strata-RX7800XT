@@ -46,35 +46,62 @@ EDITABLE = [
 ]
 SPEC = {k: kind for k, kind, _ in EDITABLE}
 
+_NUMBER_KINDS = frozenset(("sampling", "arg", "int>=0", "num>=0"))
+_SAMPLING_SUBKEYS = {k: k.split(".", 1)[1] for k, kind, _ in EDITABLE if isinstance(kind, tuple) and kind[0] == "sampling"}
+_ENUM_SETS = {k: frozenset(kind[1]) for k, kind, _ in EDITABLE if isinstance(kind, tuple) and kind[0] == "enum"}
+_VIEW_META = tuple(
+    (
+        key,
+        help_,
+        "number" if (k := (kind[0] if isinstance(kind, tuple) else kind)) in _NUMBER_KINDS else k,
+        kind[1] if k == "enum" else None,
+    )
+    for key, kind, help_ in EDITABLE
+)
+_VIEW_NOTE = "Saved to the run config; used from the next start of the model."
+_SAVE_ENCODER = json.JSONEncoder(indent=1, allow_nan=False)
+
+
+def _clone_json(v):
+    if isinstance(v, dict):
+        return {k: _clone_json(val) for k, val in v.items()}
+    if isinstance(v, list):
+        return [_clone_json(x) for x in v]
+    return v
+
 
 def _arg(cfg: dict, flag: str):
-    a = cfg.get("args") if isinstance(cfg.get("args"), list) else []
-    if flag in a[:-1]:
-        v = str(a[a.index(flag) + 1])
-        return int(v) if v.isdigit() else v
-    return None
+    a = cfg.get("args")
+    if not isinstance(a, list) or len(a) < 2:
+        return None
+    try:
+        i = a.index(flag, 0, len(a) - 1)
+    except ValueError:
+        return None
+    v = str(a[i + 1])
+    return int(v) if v.isdigit() else v
 
 
 def value_of(cfg: dict, key: str):
     kind = SPEC[key]
-    if isinstance(kind, tuple) and kind[0] == "sampling":
-        s = cfg.get("sampling")
-        return s.get(key.split(".", 1)[1]) if isinstance(s, dict) else None
-    if isinstance(kind, tuple) and kind[0] == "arg":
-        return _arg(cfg, kind[1])
+    if isinstance(kind, tuple):
+        if kind[0] == "sampling":
+            s = cfg.get("sampling")
+            return s.get(_SAMPLING_SUBKEYS[key]) if isinstance(s, dict) else None
+        if kind[0] == "arg":
+            return _arg(cfg, kind[1])
     return cfg.get(key)
 
 
 def view(cfg: dict, path: str | Path) -> dict:
     """GET /config: the editable keys with their values (None: not set, the default applies)."""
     out = []
-    for key, kind, help_ in EDITABLE:
-        k = kind[0] if isinstance(kind, tuple) else kind
-        out.append({"key": key, "value": value_of(cfg, key), "help": help_,
-                    "kind": "number" if k in ("sampling", "arg", "int>=0", "num>=0") else k,
-                    **({"choices": kind[1]} if k == "enum" else {})})
-    return {"file": Path(path).name, "keys": out,
-            "note": "Saved to the run config; used from the next start of the model."}
+    for key, help_, display_kind, choices in _VIEW_META:
+        entry = {"key": key, "value": value_of(cfg, key), "help": help_, "kind": display_kind}
+        if choices is not None:
+            entry["choices"] = choices
+        out.append(entry)
+    return {"file": Path(path).name, "keys": out, "note": _VIEW_NOTE}
 
 
 def _number(key, v, whole=False, lo=0.0, hi=None, lo_open=False):
@@ -100,7 +127,7 @@ def check(key: str, v, cfg: dict):
             raise ValueError("lazy_load: lazy loading is text-only, and this model reads images (\"vision\")")
         return v
     if k == "enum":
-        if v not in kind[1]:
+        if v not in _ENUM_SETS[key]:
             raise ValueError(f"{key}: expected one of {', '.join(kind[1])}, not {v!r}")
         return v
     if k == "names":
@@ -131,15 +158,16 @@ def apply(cfg: dict, changes: dict) -> tuple[dict, list[str]]:
     if not isinstance(changes, dict) or not changes:
         raise ValueError('send {"set": {"<key>": <value or null>, ...}}')
     checked = {k: check(k, v, cfg) for k, v in changes.items()}
-    new = json.loads(json.dumps(cfg))                  # a deep copy: the caller's dict is left alone
+    new = _clone_json(cfg)                             # a deep copy: the caller's dict is left alone
     changed = []
     for key, v in checked.items():
         if value_of(new, key) == v:
             continue
         kind = SPEC[key]
         if isinstance(kind, tuple) and kind[0] == "sampling":
-            s = dict(new.get("sampling") or {}) if isinstance(new.get("sampling"), dict) else {}
-            sub = key.split(".", 1)[1]
+            cur_s = new.get("sampling")
+            s = dict(cur_s) if isinstance(cur_s, dict) else {}
+            sub = _SAMPLING_SUBKEYS[key]
             if v is None:
                 s.pop(sub, None)
             else:
@@ -151,12 +179,17 @@ def apply(cfg: dict, changes: dict) -> tuple[dict, list[str]]:
         elif isinstance(kind, tuple) and kind[0] == "arg":
             a = list(new.get("args") or [])
             flag = kind[1]
-            if flag in a[:-1]:
-                i = a.index(flag)
+            idx = -1
+            if len(a) >= 2:
+                try:
+                    idx = a.index(flag, 0, len(a) - 1)
+                except ValueError:
+                    idx = -1
+            if idx >= 0:
                 if v is None:
-                    del a[i:i + 2]
+                    del a[idx:idx + 2]
                 else:
-                    a[i + 1] = str(v)
+                    a[idx + 1] = str(v)
             elif v is not None:
                 a += [flag, str(v)]
             new["args"] = a
@@ -192,7 +225,7 @@ def save(path: str | Path, cfg: dict) -> Path:
         except OSError:
             pass
     tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(json.dumps(cfg, indent=1, allow_nan=False), encoding="utf-8")
+    tmp.write_text(_SAVE_ENCODER.encode(cfg), encoding="utf-8")
     if mode is not None:
         try:
             os.chmod(tmp, mode)
@@ -203,7 +236,8 @@ def save(path: str | Path, cfg: dict) -> Path:
 
 
 def load(path: str | Path) -> dict:
-    cfg = json.loads(Path(path).read_text(encoding="utf-8-sig"))
+    p = Path(path)
+    cfg = json.loads(p.read_text(encoding="utf-8-sig"))
     if not isinstance(cfg, dict):
-        raise ValueError(f"{Path(path).name} is not a JSON object")
+        raise ValueError(f"{p.name} is not a JSON object")
     return cfg

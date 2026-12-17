@@ -14,8 +14,12 @@ struct ColdTrace {
     std::chrono::steady_clock::time_point t0;
     bool begin() {
         if (n.load(std::memory_order_relaxed) >= 80) return false;
-        const char* e = std::getenv("STRATA_COLD_TRACE");
-        if (e == nullptr || e[0] != '1') return false;
+        if (const env_cfg::RunEnvSnapshot* snap = env_cfg::active_run_env()) {
+            if (!snap->cold_trace) return false;
+        } else {
+            const char* e = std::getenv("STRATA_COLD_TRACE");
+            if (e == nullptr || e[0] != '1') return false;
+        }
         cudaDeviceSynchronize();
         std::lock_guard<std::mutex> lk(mu);
         if (n.load(std::memory_order_relaxed) >= 80) return false;
@@ -86,14 +90,15 @@ bool native_shared_gate_up(Gemm& gm, const core::WeightRef* gate, const core::We
 #if defined(STRATA_USE_HIP) && defined(STRATA_WMMA_GFX11)
     constexpr int q8 = (int) strata::quant::Type::Q8_0;
     constexpr uint64_t payload = 512 * 2048 / 32 * strata::quant::kBlockQ8_0;
-    const char* probe = std::getenv("STRATA_PF_KV_AB_PROBE");
-    const bool observe = probe && std::strcmp(probe, "1") == 0;
     if (gate->native_type == q8 && up->native_type == q8 && gate->native_bytes == payload &&
-        up->native_bytes == payload && gate->ne0 == up->ne0 && gate->ne1 == up->ne1 &&
-        gm.native_shared_pfg(x, gate->native_data, up->native_data, h, t, gate->ne1, gate->ne0,
-                             observe ? &control_ld : nullptr)) {
-        if (observe && control_ld > 0) receipt(1, control_ld);
-        return true;
+        up->native_bytes == payload && gate->ne0 == up->ne0 && gate->ne1 == up->ne1) {
+        const char* probe = std::getenv("STRATA_PF_KV_AB_PROBE");
+        const bool observe = probe && std::strcmp(probe, "1") == 0;
+        if (gm.native_shared_pfg(x, gate->native_data, up->native_data, h, t, gate->ne1, gate->ne0,
+                                 observe ? &control_ld : nullptr)) {
+            if (observe && control_ld > 0) receipt(1, control_ld);
+            return true;
+        }
     }
 #endif
     if (!native_proj(gm, gate, x, gtmp, t, ProjectionName(v, "ffn_gate_shexp.weight"), err, 0, 0,
@@ -123,7 +128,7 @@ bool bf16_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* X, float* Y, 
         scratch_lock = std::unique_lock<std::mutex>(slot.mu);
         if (w->elements > slot.cap) {
             if (slot.ptr) {
-                if (stream) cudaStreamSynchronize((cudaStream_t) stream);
+                if (stream) (void) pf_sync_stream_fast((hipStream_t) stream);
                 else cudaDeviceSynchronize();
                 cudaFree(slot.ptr);
                 slot.ptr = nullptr;
@@ -182,6 +187,7 @@ public:
         if constexpr (kDedupeRepeats) {
             if (strata::prefill::timer_mark_repeats(ph.data(), used, phase)) return;
         }
+        if (ev.empty()) { ev.reserve(64); ph.reserve(64); }
         if (used == ev.size()) {
             cudaEvent_t e = nullptr;
             if (cudaEventCreate(&e) != cudaSuccess) return;
@@ -210,6 +216,7 @@ public:
         for (double x : ms) total += x;
         total_out = total;
         std::string line;
+        line.reserve(256);
         char b[96];
         for (int i = 0; i < kCount; ++i) {
             if (ms[i] <= 0.0) continue;
@@ -244,7 +251,7 @@ inline bool dump_final_residuals_64(const float* R_dev, int64_t T, int64_t p0, i
                                     std::string& err) {
     const char* dump = env_cfg::prefill_dump_r_path();
     if (!dump || !*dump || T <= 0 || p0 < 0) return true;
-    if (!pf_copy_ok(cudaStreamSynchronize(cs), err, "sampled residual dump fence")) return false;
+    if (!pf_copy_ok(pf_sync_stream_fast((hipStream_t) cs), err, "sampled residual dump fence")) return false;
     return write_prefill_dump(dump, c0 == 0 ? "wb" : "ab", "STRATA_PREFILL_DUMP_R", err, [&](std::FILE* f) {
         std::vector<float> row((size_t) D);
         for (int64_t t = (64 - p0 % 64) % 64; t < T; t += 64) {
@@ -287,6 +294,7 @@ bool try_batched_embed_gather(ImplT& m, const core::ModelGeometry& g, const int6
                               int64_t p0, const float* const* embd_rows, bool allow_batched, cudaStream_t cs,
                               bool& batched_out, bool& residual_out, int swift_mode, std::string& err) {
     residual_out = false;
+    if (T <= 0) { batched_out = false; return true; }
     bool batched = allow_batched && m.tok_dev != nullptr;
     const core::NativeEmbed* nemb = core::native_embed();
 #if defined(STRATA_USE_HIP) && defined(__linux__)
@@ -621,7 +629,7 @@ void run_qsa_kv_append(ImplT& m, const core::QsaState& st, const strata::kernels
                       st.kv_int8 ? nullptr : st.v_pool, st.k_q, st.v_q, st.k_scale, st.v_scale, cs,
                       host_w, staged ? &m.stage : nullptr);
     }
-    if (host_by_dma)
+    if (host_by_dma && T > 0)
         strata::kernels::kv_unstage_to_host(pools_of(m.stage, m.ident_table), st.host,
                                             core::qsa_kv_format(st), p0 / s.page_size,
                                             (p0 + T + s.page_size - 1) / s.page_size, s, cs);
@@ -890,9 +898,10 @@ struct KvaTap {
                   " (a capture needs one cold, in-order read)";
             return false;
         }
+        if (T == 0) return true;
         host.resize((size_t) T * D);
         if (cudaMemcpyAsync(host.data(), R, (size_t) T * D * 4, cudaMemcpyDeviceToHost, cs) != cudaSuccess ||
-            cudaStreamSynchronize(cs) != cudaSuccess) {
+            pf_sync_stream_fast((hipStream_t) cs) != hipSuccess) {
             err = "kva capture: the residual copy failed";
             return false;
         }
@@ -934,6 +943,7 @@ struct KvaTap {
             p = std::fopen(path(layer).c_str(), "rb");
             if (p == nullptr) { err = "kva oracle: cannot read " + path(layer); return false; }
         }
+        if (T == 0) return true;
         const int64_t n = T * D;
         const int64_t esz = fp32 ? 4 : 2;
         const long long off = (long long) ((int64_t) p0 * D * esz);
@@ -965,7 +975,7 @@ struct KvaTap {
             }
         }
         if (cudaMemcpyAsync(R, host.data(), (size_t) n * 4, cudaMemcpyHostToDevice, cs) != cudaSuccess ||
-            cudaStreamSynchronize(cs) != cudaSuccess) {
+            pf_sync_stream_fast((hipStream_t) cs) != hipSuccess) {
             err = "kva oracle: the upload failed";
             return false;
         }

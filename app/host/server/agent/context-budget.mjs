@@ -9,12 +9,20 @@
 
 /** The Harness's own price of a text: characters over this, plus a fixed cost per block and per message. */
 export const CHARS_PER_TOKEN = 4;
+const INV_CHARS_PER_TOKEN = 1 / CHARS_PER_TOKEN;
 const BLOCK_OVERHEAD = 4;
 const MESSAGE_OVERHEAD = 4;
 /** The most a real token can be worth in the Harness's units (one character per token is the worst a tokenizer does). */
 export const MAX_DENSITY = 6;
 /** Room kept free in a window for the engine's own framing and the chat template (the engine keeps 64 tokens of slack itself). */
 export const WINDOW_SLACK = 1024;
+
+const CONTEXT_OVERFLOW_RE = /request exceeds the context window|leaves no room to answer|context[_ ]length|context window|too many tokens|maximum context/i;
+
+function strLen(value) {
+  if (typeof value === 'string') return value.length;
+  return value == null ? 0 : String(value).length;
+}
 
 function safeJsonLength(value) {
   try {
@@ -25,20 +33,48 @@ function safeJsonLength(value) {
   }
 }
 
+function nonNegNumber(value) {
+  const num = Number(value);
+  return Number.isFinite(num) && num > 0 ? num : 0;
+}
+
+function finiteOr(value, fallback = 0) {
+  return Number.isFinite(value) ? value : fallback;
+}
+
+function isTextBlock(block) {
+  return (block?.type === 'text' || block?.type === 'reasoning') && typeof block.text === 'string';
+}
+
+function matchesOverflowField(value) {
+  if (!value) return false;
+  return CONTEXT_OVERFLOW_RE.test(typeof value === 'string' ? value : String(value));
+}
+
 /** The Harness's price (4 characters a token) of one message, the same arithmetic as its token meter. */
 export function estimateMessage(message) {
-  const content = Array.isArray(message?.content) ? message.content : [];
+  const content = Array.isArray(message?.content) ? message.content : null;
   if (message?.role === 'system') {
-    if (!content.length) return 0;
+    if (!content || !content.length) return 0;
     let chars = 0;
-    for (const block of content) chars += block?.type === 'text' ? String(block.text ?? '').length : safeJsonLength(block);
-    return Math.ceil(chars / CHARS_PER_TOKEN) + MESSAGE_OVERHEAD;
+    for (let i = 0; i < content.length; i++) {
+      const block = content[i];
+      chars += block?.type === 'text' ? strLen(block.text) : safeJsonLength(block);
+    }
+    return Math.ceil(chars * INV_CHARS_PER_TOKEN) + MESSAGE_OVERHEAD;
   }
   let tokens = MESSAGE_OVERHEAD;
-  for (const block of content) {
-    if (block?.type === 'text' || block?.type === 'reasoning') tokens += Math.ceil(String(block.text ?? '').length / CHARS_PER_TOKEN) + BLOCK_OVERHEAD;
-    else if (block?.type === 'tool-call') tokens += Math.ceil(String(block.name ?? '').length / CHARS_PER_TOKEN) + Math.ceil(String(block.arguments ?? '').length / CHARS_PER_TOKEN) + BLOCK_OVERHEAD;
-    else tokens += BLOCK_OVERHEAD + Math.ceil(safeJsonLength(block) / CHARS_PER_TOKEN);
+  if (!content) return tokens;
+  for (let i = 0; i < content.length; i++) {
+    const block = content[i];
+    const type = block?.type;
+    if (type === 'text' || type === 'reasoning') {
+      tokens += Math.ceil(strLen(block.text) * INV_CHARS_PER_TOKEN) + BLOCK_OVERHEAD;
+    } else if (type === 'tool-call') {
+      tokens += Math.ceil(strLen(block.name) * INV_CHARS_PER_TOKEN) + Math.ceil(strLen(block.arguments) * INV_CHARS_PER_TOKEN) + BLOCK_OVERHEAD;
+    } else {
+      tokens += BLOCK_OVERHEAD + Math.ceil(safeJsonLength(block) * INV_CHARS_PER_TOKEN);
+    }
   }
   return tokens;
 }
@@ -47,7 +83,7 @@ export function estimateMessage(message) {
 export function estimateTools(header) {
   const tools = header?.tools;
   if (!Array.isArray(tools) || !tools.length) return 0;
-  return Math.ceil(safeJsonLength(tools) / CHARS_PER_TOKEN) + BLOCK_OVERHEAD;
+  return Math.ceil(safeJsonLength(tools) * INV_CHARS_PER_TOKEN) + BLOCK_OVERHEAD;
 }
 
 /**
@@ -78,11 +114,7 @@ export function pressureNow({ sample = null, now = 0 } = {}) {
 /** The usage a finished model request reported, as the prompt side only: input plus the cache's reads and writes (output is not in the prompt). */
 export function promptTokensOf(usage) {
   if (!usage || typeof usage !== 'object') return 0;
-  const n = value => {
-    const num = Number(value);
-    return Number.isFinite(num) ? Math.max(0, num) : 0;
-  };
-  return n(usage.inputTokens) + n(usage.cacheReadTokens) + n(usage.cacheWriteTokens);
+  return nonNegNumber(usage.inputTokens) + nonNegNumber(usage.cacheReadTokens) + nonNegNumber(usage.cacheWriteTokens);
 }
 
 /** The usage of a settled assistant event (a `usage` on the message, or the last usage chunk of its stream). */
@@ -90,8 +122,12 @@ export function usageOfEvent(event) {
   const data = event?.data;
   if (!data || typeof data !== 'object') return null;
   if (data.usage && typeof data.usage === 'object') return data.usage;
-  const stream = Array.isArray(data.stream) ? data.stream : [];
-  for (let i = stream.length - 1; i >= 0; i--) if (stream[i]?.type === 'chunk' && stream[i].chunk?.type === 'usage') return stream[i].chunk.usage ?? null;
+  const stream = Array.isArray(data.stream) ? data.stream : null;
+  if (!stream) return null;
+  for (let i = stream.length - 1; i >= 0; i--) {
+    const item = stream[i];
+    if (item?.type === 'chunk' && item.chunk?.type === 'usage') return item.chunk.usage ?? null;
+  }
   return null;
 }
 
@@ -100,13 +136,80 @@ export function usageOfEvent(event) {
  * real tokens the messages may take in a window so that all of it, the summary and a safety margin fit.
  */
 export function summaryBudget({ window = 0, summaryTokens = 0, toolsTokens = 0, systemTokens = 0, instructionTokens = 900, slack = WINDOW_SLACK } = {}) {
-  const f = (v, fallback = 0) => (Number.isFinite(v) ? v : fallback);
-  return Math.floor(f(window) - f(summaryTokens) - f(toolsTokens) - f(systemTokens) - f(instructionTokens, 900) - f(slack, WINDOW_SLACK));
+  return Math.floor(
+    finiteOr(window) - finiteOr(summaryTokens) - finiteOr(toolsTokens) - finiteOr(systemTokens)
+    - finiteOr(instructionTokens, 900) - finiteOr(slack, WINDOW_SLACK),
+  );
 }
 
-/** Text blocks of a message: the ones worth shortening when a single message is bigger than the budget. */
-function textBlocks(message) {
-  return (Array.isArray(message?.content) ? message.content : []).filter(b => (b?.type === 'text' || b?.type === 'reasoning') && typeof b.text === 'string');
+function clipMessageWithEstimate(message, maxTokens, safeDensity, estimatedTokens) {
+  if (!Number.isFinite(maxTokens) || estimatedTokens * safeDensity <= maxTokens) return message;
+  const rawContent = Array.isArray(message?.content) ? message.content : null;
+  if (!rawContent || !rawContent.length) return message;
+
+  let totalChars = 0;
+  let hasText = false;
+  let otherTokens = 0;
+  if (message?.role === 'system') {
+    let otherCount = 0;
+    let otherChars = 0;
+    for (let i = 0; i < rawContent.length; i++) {
+      const block = rawContent[i];
+      if (isTextBlock(block)) {
+        hasText = true;
+        totalChars += block.text.length;
+      } else {
+        otherCount++;
+        otherChars += block?.type === 'text' ? strLen(block.text) : safeJsonLength(block);
+      }
+    }
+    otherTokens = otherCount > 0 ? Math.ceil(otherChars * INV_CHARS_PER_TOKEN) + MESSAGE_OVERHEAD : 0;
+  } else {
+    otherTokens = MESSAGE_OVERHEAD;
+    for (let i = 0; i < rawContent.length; i++) {
+      const block = rawContent[i];
+      if (isTextBlock(block)) {
+        hasText = true;
+        totalChars += block.text.length;
+      } else {
+        const type = block?.type;
+        if (type === 'text' || type === 'reasoning') {
+          otherTokens += Math.ceil(strLen(block.text) * INV_CHARS_PER_TOKEN) + BLOCK_OVERHEAD;
+        } else if (type === 'tool-call') {
+          otherTokens += Math.ceil(strLen(block.name) * INV_CHARS_PER_TOKEN) + Math.ceil(strLen(block.arguments) * INV_CHARS_PER_TOKEN) + BLOCK_OVERHEAD;
+        } else {
+          otherTokens += BLOCK_OVERHEAD + Math.ceil(safeJsonLength(block) * INV_CHARS_PER_TOKEN);
+        }
+      }
+    }
+  }
+  if (!hasText || totalChars <= 0) return message;
+
+  const others = otherTokens * safeDensity;
+  const room = Math.max(256, maxTokens - others);
+  const share = Math.min(1, (room / totalChars / safeDensity) * CHARS_PER_TOKEN);   // characters kept per character
+  const content = new Array(rawContent.length);
+  for (let i = 0; i < rawContent.length; i++) {
+    const block = rawContent[i];
+    if (!isTextBlock(block)) {
+      content[i] = block;
+      continue;
+    }
+    const text = block.text;
+    const keep = Math.max(200, Math.floor(text.length * share - 120));
+    if (text.length <= keep) {
+      content[i] = block;
+      continue;
+    }
+    const head = Math.ceil(keep * 0.6);
+    const tail = keep - head;
+    const left = text.length - head - tail;
+    content[i] = {
+      ...block,
+      text: `${text.slice(0, head)}\n\n[… ${left.toLocaleString('en-US')} characters from the middle are left out of this summary request …]\n\n${text.slice(text.length - tail)}`,
+    };
+  }
+  return { ...message, content };
 }
 
 /**
@@ -116,34 +219,8 @@ function textBlocks(message) {
  */
 export function clipMessage(message, maxTokens, density = 1) {
   const safeDensity = Number.isFinite(density) && density > 0 ? density : 1;
-  if (!Number.isFinite(maxTokens) || estimateMessage(message) * safeDensity <= maxTokens) return message;
-  const blocks = textBlocks(message);
-  if (!blocks.length) return message;
-  const totalChars = blocks.reduce((n, b) => n + b.text.length, 0);
-  if (totalChars <= 0) return message;
-  const others = estimateMessage({ ...message, content: (message.content ?? []).filter(b => !blocks.includes(b)) }) * safeDensity;
-  const room = Math.max(256, maxTokens - others);
-  const share = (room / totalChars / safeDensity) * CHARS_PER_TOKEN;   // characters kept per character
-  const content = (message.content ?? []).map((block) => {
-    if (!blocks.includes(block)) return block;
-    const keep = Math.max(200, Math.floor(block.text.length * Math.min(1, share) - 120));
-    if (block.text.length <= keep) return block;
-    const head = Math.ceil(keep * 0.6), tail = keep - head;
-    const left = block.text.length - head - tail;
-    return { ...block, text: `${block.text.slice(0, head)}\n\n[… ${left.toLocaleString('en-US')} characters from the middle are left out of this summary request …]\n\n${block.text.slice(block.text.length - tail)}` };
-  });
-  return { ...message, content };
-}
-
-/** Whether cutting the list in front of index `i` would separate a tool call from its result. */
-function balancedBefore(messages, i) {
-  let open = 0;
-  for (let k = 0; k < i; k++) {
-    const m = messages[k];
-    if (m?.role === 'assistant') open += (Array.isArray(m.content) ? m.content : []).filter(b => b?.type === 'tool-call').length;
-    else if (m?.role === 'tool') open -= 1;
-  }
-  return open <= 0;
+  if (!Number.isFinite(maxTokens)) return message;
+  return clipMessageWithEstimate(message, maxTokens, safeDensity, estimateMessage(message));
 }
 
 /**
@@ -152,25 +229,59 @@ function balancedBefore(messages, i) {
  */
 export function splitMessages(messages, budget, density = 1) {
   if (!Array.isArray(messages)) return [];
+  const n = messages.length;
+  if (n === 0) return [];
   const room = Number.isFinite(budget) ? Math.max(512, budget) : 512;
   const safeDensity = Number.isFinite(density) && density > 0 ? density : 1;
-  const sized = messages.map(m => clipMessage(m, Math.floor(room * 0.8), safeDensity));
-  const cost = sized.map(m => estimateMessage(m) * safeDensity);
+  const clipLimit = Math.floor(room * 0.8);
+
+  const sized = new Array(n);
+  const cost = new Float64Array(n);
+  const prefixCost = new Float64Array(n + 1);
+  const openBefore = new Int32Array(n + 1);
+
+  let open = 0;
+  for (let i = 0; i < n; i++) {
+    const original = messages[i];
+    const est = estimateMessage(original);
+    const clipped = est * safeDensity > clipLimit
+      ? clipMessageWithEstimate(original, clipLimit, safeDensity, est)
+      : original;
+    sized[i] = clipped;
+    const msgCost = (clipped === original ? est : estimateMessage(clipped)) * safeDensity;
+    cost[i] = msgCost;
+    prefixCost[i + 1] = prefixCost[i] + msgCost;
+
+    openBefore[i] = open;
+    if (clipped?.role === 'assistant') {
+      const content = clipped.content;
+      if (Array.isArray(content)) {
+        for (let j = 0; j < content.length; j++) {
+          if (content[j]?.type === 'tool-call') open += 1;
+        }
+      }
+    } else if (clipped?.role === 'tool') {
+      open -= 1;
+    }
+  }
+  openBefore[n] = open;
+
   const runs = [];
-  let start = 0, used = 0;
-  for (let i = 0; i < sized.length; i++) {
+  let start = 0;
+  let used = 0;
+  for (let i = 0; i < n; i++) {
     if (i > start && used + cost[i] > room) {
       // Cut as late as possible, but never between a tool call and its result when a clean place exists inside the run.
       let cut = i;
-      while (cut > start + 1 && !balancedBefore(sized, cut)) cut--;
-      if (!balancedBefore(sized, cut)) cut = i;
+      while (cut > start + 1 && openBefore[cut] > 0) cut--;
+      if (openBefore[cut] > 0) cut = i;
       runs.push(sized.slice(start, cut));
       start = cut;
-      used = cost.slice(start, i).reduce((n, x) => n + x, 0);
+      used = prefixCost[i] - prefixCost[start];
     }
     used += cost[i];
   }
-  if (start < sized.length) runs.push(sized.slice(start));
+  if (start < n) runs.push(sized.slice(start));
   return runs;
 }
 
@@ -178,8 +289,10 @@ export function splitMessages(messages, budget, density = 1) {
 export function isContextOverflow(error) {
   if (!error) return false;
   if (error.code === 'CONTEXT_WINDOW_EXCEEDED') return true;
-  const text = [error.message, error.cause?.message, error.failure?.message, error.failure?.code].filter(Boolean).join(' ');
-  return /request exceeds the context window|leaves no room to answer|context[_ ]length|context window|too many tokens|maximum context/i.test(text);
+  return matchesOverflowField(error.message)
+    || matchesOverflowField(error.cause?.message)
+    || matchesOverflowField(error.failure?.message)
+    || matchesOverflowField(error.failure?.code);
 }
 
 /** The Harness asks for "concise English engineering prose", so a Chinese or Russian chat came back summarised in English (#4750). One sentence is added to the

@@ -56,6 +56,11 @@ export const STATE_ORDER = Object.freeze([
   GOVERNOR_STATES.CRITICAL,
 ]);
 
+// O(1) state severity lookup (replaces repeated STATE_ORDER.indexOf / includes)
+const STATE_INDEX = new Map(STATE_ORDER.map((s, idx) => [s, idx]));
+const GUARDED_INDEX = STATE_INDEX.get(GOVERNOR_STATES.GUARDED);
+const DEGRADED_INDEX = STATE_INDEX.get(GOVERNOR_STATES.DEGRADED);
+
 export const HYSTERESIS_BANDS_GIB = Object.freeze({
   // Escalation margins relative to reservedFreeRamGiB (freeRamGiB - reservedFreeRamGiB)
   GUARDED_ENTER_MARGIN: 1.50,
@@ -86,6 +91,16 @@ const HEAVY_FOREGROUND_CATEGORIES = new Set([
   'browser',
   'game',
 ]);
+const VOICE_OCR_WORKER_KINDS = new Set(['voice', 'ocr', 'vision']);
+const HEAVY_DEV_PROFILE_MODES = new Set(['heavy_dev', 'heavy-dev', 'dev']);
+const DEFAULT_PROFILE_MODES = new Set(['default', 'standard']);
+
+// Hoisted module-level regexes (zero per-call regex compilation)
+const RE_MEM_TOTAL_KB = /^MemTotal:\s+(\d+)\s+kB$/m;
+const RE_MEM_AVAILABLE_KB = /^MemAvailable:\s+(\d+)\s+kB$/m;
+const RE_SLOT_ID_INVALID = /[^a-zA-Z0-9._-]+/g;
+const RE_SLOT_ID_TRIM_UNDERSCORE = /^_+|_+$/g;
+const RE_TRAILING_SLASHES = /\/+$/;
 
 const WORKLOAD_PATTERNS = Object.freeze([
   {
@@ -116,7 +131,9 @@ const WORKLOAD_PATTERNS = Object.freeze([
 
 const round2 = (n) => {
   const v = Number(n ?? 0);
-  return Number.isFinite(v) ? Number(v.toFixed(2)) : 0;
+  if (!Number.isFinite(v)) return 0;
+  if (Number.isInteger(v)) return v === 0 ? 0 : v;
+  return Number(v.toFixed(2));
 };
 
 function finiteNum(value, fallback = 0) {
@@ -142,17 +159,21 @@ function parsePositiveInt(value, fallback) {
 function sanitizeSlotId(id, index) {
   const cleaned = String(id ?? `slot-${index}`)
     .trim()
-    .replace(/[^a-zA-Z0-9._-]+/g, '_')
-    .replace(/^_+|_+$/g, '');
+    .replace(RE_SLOT_ID_INVALID, '_')
+    .replace(RE_SLOT_ID_TRIM_UNDERSCORE, '');
   return cleaned || `slot-${index}`;
 }
 
-function deterministicLruSort(items) {
-  return [...items].sort(
-    (a, b) =>
-      (finiteNum(a?.lastUsedAt, 0) - finiteNum(b?.lastUsedAt, 0)) ||
-      String(a?.id ?? '').localeCompare(String(b?.id ?? '')),
+function compareLruThenId(a, b) {
+  return (
+    (finiteNum(a?.lastUsedAt, 0) - finiteNum(b?.lastUsedAt, 0)) ||
+    String(a?.id ?? '').localeCompare(String(b?.id ?? ''))
   );
+}
+
+function deterministicLruSortInPlace(items) {
+  if (items.length > 1) items.sort(compareLruThenId);
+  return items;
 }
 
 /**
@@ -160,8 +181,8 @@ function deterministicLruSort(items) {
  */
 export function parseLinuxMeminfoGiB(content) {
   if (typeof content !== 'string' || content.length === 0) return null;
-  const totalMatch = /^MemTotal:\s+(\d+)\s+kB$/m.exec(content);
-  const availMatch = /^MemAvailable:\s+(\d+)\s+kB$/m.exec(content);
+  const totalMatch = RE_MEM_TOTAL_KB.exec(content);
+  const availMatch = RE_MEM_AVAILABLE_KB.exec(content);
   if (!totalMatch || !availMatch) return null;
   const totalKb = Number(totalMatch[1]);
   const availKb = Number(availMatch[1]);
@@ -204,12 +225,16 @@ export function sampleHostMemoryGiB(options = {}) {
  */
 export function classifyForegroundTask(task) {
   if (!task || typeof task !== 'object') return 'other';
-  const explicit = String(task.category ?? '').trim().toLowerCase();
-  if (HEAVY_FOREGROUND_CATEGORIES.has(explicit) || explicit === 'voice_ocr') {
-    return explicit;
+  if (task.category !== undefined && task.category !== null) {
+    const explicit = String(task.category).trim().toLowerCase();
+    if (HEAVY_FOREGROUND_CATEGORIES.has(explicit) || explicit === 'voice_ocr') {
+      return explicit;
+    }
   }
   const probe = `${task.name ?? ''} ${task.process ?? ''} ${task.command ?? ''}`.trim();
-  for (const rule of WORKLOAD_PATTERNS) {
+  if (!probe) return 'other';
+  for (let i = 0; i < WORKLOAD_PATTERNS.length; i++) {
+    const rule = WORKLOAD_PATTERNS[i];
     if (rule.pattern.test(probe)) return rule.category;
   }
   return 'other';
@@ -224,8 +249,12 @@ export function analyzeForegroundWorkloads(foregroundTasks = [], previousForegro
   const activeTasks = [];
   const categories = new Set();
   let totalRamGiB = 0;
+  let hasHeavyDev = false;
+  let hasHeavyForeground = false;
+  let highCpuBuild = false;
 
-  for (const raw of list) {
+  for (let i = 0; i < list.length; i++) {
+    const raw = list[i];
     if (!raw || typeof raw !== 'object') continue;
     if (raw.active === false) continue;
     const category = classifyForegroundTask(raw);
@@ -233,6 +262,15 @@ export function analyzeForegroundWorkloads(foregroundTasks = [], previousForegro
     const cpuLoadPct = parseFiniteNonNegative(raw.cpuLoadPct) ?? 0;
     totalRamGiB = round2(totalRamGiB + ramGiB);
     categories.add(category);
+    if (!hasHeavyDev && HEAVY_DEV_CATEGORIES.has(category)) hasHeavyDev = true;
+    if (!hasHeavyForeground && HEAVY_FOREGROUND_CATEGORIES.has(category)) hasHeavyForeground = true;
+    if (
+      !highCpuBuild &&
+      (category === 'gradle_neoforge' || category === 'rimworld_csharp') &&
+      (cpuLoadPct >= 40 || ramGiB >= 1.50)
+    ) {
+      highCpuBuild = true;
+    }
     activeTasks.push({
       id: raw.id ?? raw.name ?? raw.process ?? null,
       name: String(raw.name ?? raw.process ?? category),
@@ -244,14 +282,7 @@ export function analyzeForegroundWorkloads(foregroundTasks = [], previousForegro
 
   const prevRam = parseFiniteNonNegative(previousForegroundRamGiB) ?? 0;
   const deltaRamGiB = round2(totalRamGiB - prevRam);
-  const hasHeavyDev = [...categories].some((c) => HEAVY_DEV_CATEGORIES.has(c));
-  const hasHeavyForeground = [...categories].some((c) => HEAVY_FOREGROUND_CATEGORIES.has(c));
   const spikeDetected = deltaRamGiB >= HYSTERESIS_BANDS_GIB.FOREGROUND_SPIKE_DELTA_GIB;
-  const highCpuBuild = activeTasks.some(
-    (t) =>
-      (t.category === 'gradle_neoforge' || t.category === 'rimworld_csharp') &&
-      (t.cpuLoadPct >= 40 || t.ramGiB >= 1.50),
-  );
 
   return {
     activeCount: activeTasks.length,
@@ -276,13 +307,17 @@ export function resolveReservedFreeRamGiB(options = {}) {
     defaultReserveGiB = DEFAULT_RESERVED_FREE_RAM_GIB,
     heavyDevReserveGiB = HEAVY_DEV_RESERVED_FREE_RAM_GIB,
   } = options && typeof options === 'object' ? options : {};
-  const def = Math.max(DEFAULT_RESERVED_FREE_RAM_GIB, parseFiniteNonNegative(defaultReserveGiB) ?? DEFAULT_RESERVED_FREE_RAM_GIB);
-  const heavy = Math.max(def, parseFiniteNonNegative(heavyDevReserveGiB) ?? HEAVY_DEV_RESERVED_FREE_RAM_GIB);
+  const def = defaultReserveGiB === DEFAULT_RESERVED_FREE_RAM_GIB
+    ? DEFAULT_RESERVED_FREE_RAM_GIB
+    : Math.max(DEFAULT_RESERVED_FREE_RAM_GIB, parseFiniteNonNegative(defaultReserveGiB) ?? DEFAULT_RESERVED_FREE_RAM_GIB);
+  const heavy = heavyDevReserveGiB === HEAVY_DEV_RESERVED_FREE_RAM_GIB && def <= HEAVY_DEV_RESERVED_FREE_RAM_GIB
+    ? HEAVY_DEV_RESERVED_FREE_RAM_GIB
+    : Math.max(def, parseFiniteNonNegative(heavyDevReserveGiB) ?? HEAVY_DEV_RESERVED_FREE_RAM_GIB);
   const mode = String(profile ?? 'auto').toLowerCase();
-  if (mode === 'heavy_dev' || mode === 'heavy-dev' || mode === 'dev') {
+  if (HEAVY_DEV_PROFILE_MODES.has(mode)) {
     return { mode: 'heavy_dev', reservedFreeRamGiB: round2(heavy) };
   }
-  if (mode === 'default' || mode === 'standard') {
+  if (DEFAULT_PROFILE_MODES.has(mode)) {
     return { mode: 'default', reservedFreeRamGiB: round2(def) };
   }
   if (foregroundAnalysis?.hasHeavyDev) {
@@ -434,8 +469,10 @@ export function evaluateHysteresisState(options = {}) {
     recoveryHoldMs = DEFAULT_RECOVERY_HOLD_MS,
     bands: rawBands = HYSTERESIS_BANDS_GIB,
   } = options && typeof options === 'object' ? options : {};
-  const bands = rawBands && typeof rawBands === 'object' ? { ...HYSTERESIS_BANDS_GIB, ...rawBands } : HYSTERESIS_BANDS_GIB;
-  const state = STATE_ORDER.includes(currentState) ? currentState : GOVERNOR_STATES.NORMAL;
+  const bands = rawBands === HYSTERESIS_BANDS_GIB
+    ? HYSTERESIS_BANDS_GIB
+    : (rawBands && typeof rawBands === 'object' ? { ...HYSTERESIS_BANDS_GIB, ...rawBands } : HYSTERESIS_BANDS_GIB);
+  const state = STATE_INDEX.has(currentState) ? currentState : GOVERNOR_STATES.NORMAL;
 
   const safeNowMs = Number(nowMs);
   if (!Number.isFinite(safeNowMs)) {
@@ -482,8 +519,8 @@ export function evaluateHysteresisState(options = {}) {
     escalationReason = fgSpikeOrHeavy ? 'foreground_memory_or_build_spike' : 'ram_headroom_low';
   }
 
-  const currentIdx = STATE_ORDER.indexOf(state);
-  const escalationIdx = STATE_ORDER.indexOf(targetEscalation);
+  const currentIdx = STATE_INDEX.get(state);
+  const escalationIdx = STATE_INDEX.get(targetEscalation);
 
   // Escalate immediately if target severity is higher than current state
   if (escalationIdx > currentIdx) {
@@ -580,8 +617,8 @@ export function planDegradationLadder(options = {}) {
     kvFormat = KV_FORMAT_K8V4,
     cpuWorkers = DEFAULT_CPU_WORKERS,
     snapDir = 'snapshots',
-    alreadyReleasedWorkerIds = new Set(),
-    alreadyOffloadedSlotIds = new Set(),
+    alreadyReleasedWorkerIds = null,
+    alreadyOffloadedSlotIds = null,
     kvSwitchProposed = false,
   } = options && typeof options === 'object' ? options : {};
   const actions = [];
@@ -595,15 +632,20 @@ export function planDegradationLadder(options = {}) {
   let nextCpuWorkers = parsePositiveInt(cpuWorkers, DEFAULT_CPU_WORKERS);
   let kvProposal = null;
 
-  const releasedSet = alreadyReleasedWorkerIds instanceof Set
+  const releasedSet = (alreadyReleasedWorkerIds instanceof Set || alreadyReleasedWorkerIds instanceof Map)
     ? alreadyReleasedWorkerIds
-    : new Set(Array.isArray(alreadyReleasedWorkerIds) ? alreadyReleasedWorkerIds : []);
-  const offloadedSet = alreadyOffloadedSlotIds instanceof Set
+    : (Array.isArray(alreadyReleasedWorkerIds) && alreadyReleasedWorkerIds.length > 0
+        ? new Set(alreadyReleasedWorkerIds)
+        : null);
+  const offloadedSet = (alreadyOffloadedSlotIds instanceof Set || alreadyOffloadedSlotIds instanceof Map)
     ? alreadyOffloadedSlotIds
-    : new Set(Array.isArray(alreadyOffloadedSlotIds) ? alreadyOffloadedSlotIds : []);
+    : (Array.isArray(alreadyOffloadedSlotIds) && alreadyOffloadedSlotIds.length > 0
+        ? new Set(alreadyOffloadedSlotIds)
+        : null);
 
-  const isGuardedOrHigher = STATE_ORDER.indexOf(state) >= STATE_ORDER.indexOf(GOVERNOR_STATES.GUARDED);
-  const isDegradedOrHigher = STATE_ORDER.indexOf(state) >= STATE_ORDER.indexOf(GOVERNOR_STATES.DEGRADED);
+  const stateIdx = STATE_INDEX.get(state) ?? -1;
+  const isGuardedOrHigher = stateIdx >= GUARDED_INDEX;
+  const isDegradedOrHigher = stateIdx >= DEGRADED_INDEX;
   const isCritical = state === GOVERNOR_STATES.CRITICAL;
 
   const deficitRamGiB = () => round2(Math.max(0, safeReservedFreeRamGiB - projectedFreeRamGiB));
@@ -612,18 +654,21 @@ export function planDegradationLadder(options = {}) {
 
   // Step 1: Release idle Voice / OCR workers
   if (isGuardedOrHigher && (stillPressured() || foregroundAnalysis?.spikeDetected || state !== GOVERNOR_STATES.NORMAL)) {
-    const idleWorkers = deterministicLruSort(
-      (Array.isArray(voiceOcrWorkers) ? voiceOcrWorkers : []).filter((w) => {
-        if (!w || typeof w !== 'object') return false;
-        const kind = String(w.kind ?? '').toLowerCase();
-        if (kind !== 'voice' && kind !== 'ocr' && kind !== 'vision') return false;
-        if (w.idle !== true) return false;
-        return !releasedSet.has(w.id ?? w);
-      }),
-    );
+    const workerList = Array.isArray(voiceOcrWorkers) ? voiceOcrWorkers : [];
+    const idleWorkers = [];
+    for (let i = 0; i < workerList.length; i++) {
+      const w = workerList[i];
+      if (!w || typeof w !== 'object' || w.idle !== true) continue;
+      const kind = String(w.kind ?? '').toLowerCase();
+      if (!VOICE_OCR_WORKER_KINDS.has(kind)) continue;
+      if (releasedSet !== null && releasedSet.has(w.id ?? w)) continue;
+      idleWorkers.push(w);
+    }
+    deterministicLruSortInPlace(idleWorkers);
 
-    for (const worker of idleWorkers) {
+    for (let i = 0; i < idleWorkers.length; i++) {
       if (!stillPressured() && !foregroundAnalysis?.spikeDetected && !isDegradedOrHigher) break;
+      const worker = idleWorkers[i];
       const ram = parseFiniteNonNegative(worker.ramGiB) ?? 0;
       const vram = parseFiniteNonNegative(worker.vramGiB) ?? 0;
       freedRamGiB = round2(freedRamGiB + ram);
@@ -646,44 +691,49 @@ export function planDegradationLadder(options = {}) {
 
   // Step 2: Offload inactive conversation slots to `.strata-snap`
   if (isDegradedOrHigher || stillPressured()) {
-    const inactiveSlots = deterministicLruSort(
-      (Array.isArray(conversationSlots) ? conversationSlots : []).filter((slot) => {
-        if (!slot || typeof slot !== 'object') return false;
-        if (slot.active === true) return false;
-        if (slot.offloaded === true) return false;
-        return !offloadedSet.has(slot.id ?? slot);
-      }),
-    );
-
-    inactiveSlots.forEach((slot, index) => {
-      if (!stillPressured() && !isCritical) return;
-      const ram = parseFiniteNonNegative(slot.ramGiB) ?? 0;
-      const vram = parseFiniteNonNegative(slot.vramGiB) ?? 0;
-      const safeId = sanitizeSlotId(slot.id, index);
-      const snapPath = `${String(snapDir || 'snapshots').replace(/\/+$/, '')}/${safeId}${STRATA_SNAP_EXT}`;
-      freedRamGiB = round2(freedRamGiB + ram);
-      freedVramGiB = round2(freedVramGiB + vram);
-      projectedFreeRamGiB = round2(projectedFreeRamGiB + ram);
-      projectedVramGiB = round2(Math.max(0, projectedVramGiB - vram));
-      actions.push({
-        step: 2,
-        action: 'evict_inactive_slot_to_strata_snap',
-        targetId: slot.id ?? safeId,
-        snapPath,
-        freedRamGiB: ram,
-        freedVramGiB: vram,
-        zeroSsdRead: true,
-        reason: 'Offload inactive conversation slot to .strata-snap without touching active inference',
-      });
-    });
+    const slotList = Array.isArray(conversationSlots) ? conversationSlots : [];
+    const inactiveSlots = [];
+    for (let i = 0; i < slotList.length; i++) {
+      const slot = slotList[i];
+      if (!slot || typeof slot !== 'object') continue;
+      if (slot.active === true || slot.offloaded === true) continue;
+      if (offloadedSet !== null && offloadedSet.has(slot.id ?? slot)) continue;
+      inactiveSlots.push(slot);
+    }
+    if (inactiveSlots.length > 0) {
+      deterministicLruSortInPlace(inactiveSlots);
+      const normalizedSnapDir = String(snapDir || 'snapshots').replace(RE_TRAILING_SLASHES, '');
+      for (let index = 0; index < inactiveSlots.length; index++) {
+        if (!stillPressured() && !isCritical) break;
+        const slot = inactiveSlots[index];
+        const ram = parseFiniteNonNegative(slot.ramGiB) ?? 0;
+        const vram = parseFiniteNonNegative(slot.vramGiB) ?? 0;
+        const safeId = sanitizeSlotId(slot.id, index);
+        const snapPath = `${normalizedSnapDir}/${safeId}${STRATA_SNAP_EXT}`;
+        freedRamGiB = round2(freedRamGiB + ram);
+        freedVramGiB = round2(freedVramGiB + vram);
+        projectedFreeRamGiB = round2(projectedFreeRamGiB + ram);
+        projectedVramGiB = round2(Math.max(0, projectedVramGiB - vram));
+        actions.push({
+          step: 2,
+          action: 'evict_inactive_slot_to_strata_snap',
+          targetId: slot.id ?? safeId,
+          snapPath,
+          freedRamGiB: ram,
+          freedVramGiB: vram,
+          zeroSsdRead: true,
+          reason: 'Offload inactive conversation slot to .strata-snap without touching active inference',
+        });
+      }
+    }
   }
 
   // Step 3: Propose 512K KV format switch `k8v4` -> `Block-GTQ 3.5b`
-  const is512kK8v4 =
-    safeCtxTokens >= KV_512K_CTX_TOKENS &&
-    String(kvFormat ?? '').toLowerCase() === KV_FORMAT_K8V4;
-  if ((isDegradedOrHigher && stillPressured()) || isCritical) {
-    if (is512kK8v4 && !kvSwitchProposed) {
+  if (!kvSwitchProposed && ((isDegradedOrHigher && stillPressured()) || isCritical)) {
+    const is512kK8v4 =
+      safeCtxTokens >= KV_512K_CTX_TOKENS &&
+      String(kvFormat ?? '').toLowerCase() === KV_FORMAT_K8V4;
+    if (is512kK8v4) {
       kvProposal = {
         step: 3,
         action: 'propose_kv_format_switch',
@@ -702,8 +752,8 @@ export function planDegradationLadder(options = {}) {
 
   // Step 4: Temporarily throttle CPU worker threads `6 -> 4`
   const shouldThrottleCpu =
-    (isCritical || (isDegradedOrHigher && (stillPressured() || foregroundAnalysis?.highCpuBuild))) &&
-    nextCpuWorkers > THROTTLED_CPU_WORKERS;
+    nextCpuWorkers > THROTTLED_CPU_WORKERS &&
+    (isCritical || (isDegradedOrHigher && (stillPressured() || foregroundAnalysis?.highCpuBuild)));
 
   if (shouldThrottleCpu) {
     actions.push({
@@ -759,6 +809,9 @@ export function createMultitaskGovernor(options = {}) {
     return Number.isFinite(n) ? Math.max(0, n) : DEFAULT_RECOVERY_HOLD_MS;
   })();
   const safeMaxHistory = parsePositiveInt(maxHistoryEntries, DEFAULT_MAX_HISTORY_ENTRIES);
+  const resolvedBands = bands === HYSTERESIS_BANDS_GIB
+    ? HYSTERESIS_BANDS_GIB
+    : (bands && typeof bands === 'object' ? Object.freeze({ ...HYSTERESIS_BANDS_GIB, ...bands }) : HYSTERESIS_BANDS_GIB);
 
   let state = GOVERNOR_STATES.NORMAL;
   let recoveryCandidateSinceMs = null;
@@ -768,7 +821,39 @@ export function createMultitaskGovernor(options = {}) {
   let kvSwitchProposed = false;
   const releasedWorkerIds = new Set();
   const offloadedSlots = new Map(); // id -> snapPath
-  const history = [];
+
+  // O(1) circular ring buffer for transition history (eliminates O(N*H) Array.splice shifts)
+  const historyRing = new Array(safeMaxHistory);
+  let historyHead = 0;
+  let historyCount = 0;
+
+  function recordHistoryEntry(entry) {
+    const writeIdx = (historyHead + historyCount) % safeMaxHistory;
+    historyRing[writeIdx] = entry;
+    if (historyCount < safeMaxHistory) {
+      historyCount += 1;
+    } else {
+      historyHead = (historyHead + 1) % safeMaxHistory;
+    }
+  }
+
+  function materializeHistory() {
+    const out = new Array(historyCount);
+    for (let i = 0; i < historyCount; i++) {
+      out[i] = historyRing[(historyHead + i) % safeMaxHistory];
+    }
+    return out;
+  }
+
+  function snapshotOffloadedSlots() {
+    if (offloadedSlots.size === 0) return [];
+    const out = new Array(offloadedSlots.size);
+    let idx = 0;
+    for (const [id, snapPath] of offloadedSlots) {
+      out[idx++] = { id, snapPath };
+    }
+    return out;
+  }
 
   function reset() {
     state = GOVERNOR_STATES.NORMAL;
@@ -779,7 +864,9 @@ export function createMultitaskGovernor(options = {}) {
     kvSwitchProposed = false;
     releasedWorkerIds.clear();
     offloadedSlots.clear();
-    history.length = 0;
+    historyRing.fill(undefined);
+    historyHead = 0;
+    historyCount = 0;
   }
 
   function evaluate(rawInput = {}) {
@@ -802,19 +889,19 @@ export function createMultitaskGovernor(options = {}) {
       heavyDevReserveGiB,
     });
 
-    let sampledMem = {};
-    if (input.ramUsedGiB === undefined && input.freeRamGiB === undefined) {
+    let rawTelemetry;
+    if (input.ramUsedGiB !== undefined || input.freeRamGiB !== undefined) {
+      rawTelemetry = input;
+    } else {
+      let sampledMem = null;
       try {
         const s = sampleMemoryFn();
         if (s && typeof s === 'object') sampledMem = s;
       } catch {
-        sampledMem = {};
+        sampledMem = null;
       }
+      rawTelemetry = sampledMem ? { ...sampledMem, ...input } : input;
     }
-    const rawTelemetry =
-      input.ramUsedGiB !== undefined || input.freeRamGiB !== undefined
-        ? input
-        : { ...sampledMem, ...input };
 
     const telemetry = normalizeTelemetry(rawTelemetry, safeTotalRamGiB);
     const invariants = checkInvariants(telemetry, reserveInfo.reservedFreeRamGiB);
@@ -828,32 +915,24 @@ export function createMultitaskGovernor(options = {}) {
       nowMs,
       recoveryCandidateSinceMs,
       recoveryHoldMs: safeRecoveryHoldMs,
-      bands,
+      bands: resolvedBands,
     });
 
     state = transition.nextState;
     recoveryCandidateSinceMs = transition.recoveryCandidateSinceMs;
 
-    const prevIdx = STATE_ORDER.indexOf(prevState);
-    const nextIdx = STATE_ORDER.indexOf(state);
+    const prevIdx = STATE_INDEX.get(prevState);
+    const nextIdx = STATE_INDEX.get(state);
     const activeKvFormat = input.kvFormat ?? currentKvFormat;
     const ctxTokens = input.ctxTokens ?? KV_512K_CTX_TOKENS;
 
     const actions = [];
-    let degradation = {
-      inferenceProcessPreserved: true,
-      actions: [],
-      freedRamGiB: 0,
-      freedVramGiB: 0,
-      projectedFreeRamGiB: telemetry.valid ? telemetry.freeRamGiB : 0,
-      projectedVramGiB: telemetry.valid ? telemetry.vramUsedGiB : VRAM_CAP_GIB,
-      nextCpuWorkers: currentCpuWorkers,
-      kvProposal: null,
-    };
+    let projectedFreeRamGiB = telemetry.valid ? telemetry.freeRamGiB : 0;
+    let projectedVramGiB = telemetry.valid ? telemetry.vramUsedGiB : VRAM_CAP_GIB;
 
     // Apply degradation when in guarded/degraded/critical (and not actively stepping down)
-    if (nextIdx >= STATE_ORDER.indexOf(GOVERNOR_STATES.GUARDED) && nextIdx >= prevIdx) {
-      degradation = planDegradationLadder({
+    if (nextIdx >= GUARDED_INDEX && nextIdx >= prevIdx) {
+      const degradation = planDegradationLadder({
         state,
         telemetry,
         reservedFreeRamGiB: reserveInfo.reservedFreeRamGiB,
@@ -865,11 +944,14 @@ export function createMultitaskGovernor(options = {}) {
         cpuWorkers: currentCpuWorkers,
         snapDir,
         alreadyReleasedWorkerIds: releasedWorkerIds,
-        alreadyOffloadedSlotIds: new Set(offloadedSlots.keys()),
+        alreadyOffloadedSlotIds: offloadedSlots,
         kvSwitchProposed,
       });
+      projectedFreeRamGiB = degradation.projectedFreeRamGiB;
+      projectedVramGiB = degradation.projectedVramGiB;
 
-      for (const act of degradation.actions) {
+      for (let i = 0; i < degradation.actions.length; i++) {
+        const act = degradation.actions[i];
         actions.push(act);
         if (act.action === 'release_idle_voice_ocr' && act.targetId !== null) {
           if (!releasedWorkerIds.has(act.targetId) && releasedWorkerIds.size >= safeMaxTracked) {
@@ -922,7 +1004,7 @@ export function createMultitaskGovernor(options = {}) {
 
       if (state === GOVERNOR_STATES.NORMAL) {
         if (offloadedSlots.size > 0) {
-          const restored = [...offloadedSlots.entries()].map(([id, snapPath]) => ({ id, snapPath }));
+          const restored = snapshotOffloadedSlots();
           actions.push({
             step: 2,
             action: 'restore_strata_snap_slots',
@@ -961,22 +1043,20 @@ export function createMultitaskGovernor(options = {}) {
       cpuWorkers: currentCpuWorkers,
       kvFormat: input.kvFormat ?? currentKvFormat,
       kvSwitchProposed,
-      releasedWorkerIds: [...releasedWorkerIds],
-      offloadedSlots: [...offloadedSlots.entries()].map(([id, snapPath]) => ({ id, snapPath })),
+      releasedWorkerIds: releasedWorkerIds.size > 0 ? [...releasedWorkerIds] : [],
+      offloadedSlots: snapshotOffloadedSlots(),
       actions,
-      projectedFreeRamGiB: degradation.projectedFreeRamGiB,
-      projectedVramGiB: degradation.projectedVramGiB,
+      projectedFreeRamGiB,
+      projectedVramGiB,
     };
 
-    if (history.length >= safeMaxHistory) {
-      history.splice(0, history.length - safeMaxHistory + 1);
-    }
-    history.push({
+    const actionNames = actions.length > 0 ? actions.map((a) => a.action) : [];
+    recordHistoryEntry({
       nowMs,
       from: prevState,
       to: state,
       reason: transition.reason,
-      actionNames: actions.map((a) => a.action),
+      actionNames,
     });
 
     return result;
@@ -988,10 +1068,10 @@ export function createMultitaskGovernor(options = {}) {
       cpuWorkers: currentCpuWorkers,
       kvFormat: currentKvFormat,
       kvSwitchProposed,
-      releasedWorkerIds: [...releasedWorkerIds],
-      offloadedSlots: [...offloadedSlots.entries()].map(([id, snapPath]) => ({ id, snapPath })),
+      releasedWorkerIds: releasedWorkerIds.size > 0 ? [...releasedWorkerIds] : [],
+      offloadedSlots: snapshotOffloadedSlots(),
       previousForegroundRamGiB,
-      historyLength: history.length,
+      historyLength: historyCount,
     };
   }
 
@@ -1002,9 +1082,11 @@ export function createMultitaskGovernor(options = {}) {
     get cpuWorkers() {
       return currentCpuWorkers;
     },
+    get history() {
+      return materializeHistory();
+    },
     evaluate,
     getSnapshot,
     reset,
-    history,
   };
 }

@@ -83,6 +83,21 @@ import { createAgentAndOpenAiRoutes } from './index-routes-agent.mjs';
 import { createRx7800xtRouter } from './rx7800xt/router.mjs';
 import { mountLocalRlhfMiddleware } from './local-rlhf-wiring.mjs';
 
+const READ_ONLY_METHODS = new Set(['GET', 'OPTIONS']);
+const ACTIVE_REQUEST_STATES = new Set(['queued', 'generating']);
+const MODEL_OPERATION_PATH_RE = /^\/api\/(models|local-models|runtime|image-models|engine|native)(\/|$)/;
+const MODEL_OPERATION_EXEMPT_PATHS = new Set(['/api/runtime/plan', '/api/engine/validate', '/api/local-models/inspect']);
+const NDJSON_STREAM_HEADERS = Object.freeze({
+  'content-type': 'application/x-ndjson; charset=utf-8',
+  'cache-control': 'no-cache, no-transform',
+  connection: 'keep-alive',
+});
+const HY4_FLASH_RE = /^hy4-flash/i;
+const INKLING2_MINI_RE = /^inkling-2-mini/i;
+const HY4_EFFORT_MAP = Object.freeze({ off: 'none', minimal: 'high', low: 'high', medium: 'high', high: 'high', max: 'max', xhigh: 'max' });
+const INKLING_EFFORT_MAP = Object.freeze({ off: 'none', xhigh: 'max', minimal: 'minimal' });
+const DEFAULT_EFFORT_MAP = Object.freeze({ off: 'none', max: 'high', xhigh: 'high' });
+
 const HERE = fileURLToPath(new URL('.', import.meta.url));
 const ROOT = resolve(HERE, '..');
 const argv = process.argv.slice(2);
@@ -182,7 +197,7 @@ if (control) {
     return answer && !answer.usable && state.bundledWrongMake ? { ...answer, notice: state.bundledWrongMake, wrongMake: true } : answer;
   };
 }
-const native=createNativeControl({control,beforeUpdate:()=>agent.prepareForUpdate(),afterUpdate:()=>agent.resumeAfterUpdate(),ready:bundledEngine,appUpdater,hardwareProbe:()=>(hardware.cachedHardware()?.gpus??[]).map((g,n)=>({index:g.index??n,vram_gb:g.vramGb})),directory:store.DATA_DIR,modelsDirectory:()=>store.MODELS_DIR,nativeDataDirectory:store.nativeDataDirectory,beforeLoad:async()=>{if(models.REAL&&models.library().loaded){if(serving.state().requests.some(r=>runtimeModels.state().instances.some(i=>i.id===r.instanceId)&&["queued","generating"].includes(r.state)))throw new Error("Finish requests before switching engines.");await models.unload();runtimeState();}},requests:()=>serving.state().requests,changed:value=>hub.send('native',value)});
+const native=createNativeControl({control,beforeUpdate:()=>agent.prepareForUpdate(),afterUpdate:()=>agent.resumeAfterUpdate(),ready:bundledEngine,appUpdater,hardwareProbe:()=>(hardware.cachedHardware()?.gpus??[]).map((g,n)=>({index:g.index??n,vram_gb:g.vramGb})),directory:store.DATA_DIR,modelsDirectory:()=>store.MODELS_DIR,nativeDataDirectory:store.nativeDataDirectory,beforeLoad:async()=>{if(models.REAL&&models.library().loaded){const activeInstanceIds=new Set(runtimeModels.state().instances.map(i=>i.id));if(serving.state().requests.some(r=>ACTIVE_REQUEST_STATES.has(r.state)&&activeInstanceIds.has(r.instanceId)))throw new Error("Finish requests before switching engines.");await models.unload();runtimeState();}},requests:()=>serving.state().requests,changed:value=>hub.send('native',value)});
 /* The agent: chats become DeepSeek Harness sessions when that component is installed. It is a separate
    pinned component (STRATA_HARNESS_DIR), not part of this host, so its absence is a visible capability
    state and the chat falls back to the direct path with a notice, never silently to another model. */
@@ -193,7 +208,8 @@ agentTools.ensureFile();
 const visionProbe = createVisionProbe();
 /** The model APIs as the chat picker sees them: each model says whether it reads pictures (what the person ticked, else what the server answered). Unanswered models are asked in the background. */
 function withPictureAnswers(list) {
-  const secrets = new Map(modelProviders.withSecrets().map(c => [c.id, c]));
+  const secrets = new Map();
+  for (const c of modelProviders.withSecrets()) secrets.set(c.id, c);
   const connections = (list.connections ?? []).map(c => ({ ...c, models: c.models.map(m => {
     const asked = visionProbe.known(c, m.id);
     if ((m.vision == null || m.reasoning == null) && asked === undefined && c.protocol === 'openai-chat' && secrets.has(c.id)) void visionProbe.check(secrets.get(c.id), m.id).catch(() => {});
@@ -527,7 +543,8 @@ const server = http.createServer(async (req, res) => {
 
   // #7130: who may use this listener from a browser (request-guard.mjs): this PC's own names as Host, the host's own page as Origin, the page's
   // token on every change, and CORS for /v1 only. A preflight is answered only when its page is allowed to send the request that follows.
-  for (const [name, value] of Object.entries(guard.cors(req, path))) res.setHeader(name, value);
+  const corsHeaders = guard.cors(req, path);
+  for (const name in corsHeaders) res.setHeader(name, corsHeaders[name]);
   const refused = guard.refusal(req, path, method);
   if (refused) return error(res, refused.status, refused.message, { code: refused.code });
   if (method === 'OPTIONS') {
@@ -538,7 +555,7 @@ const server = http.createServer(async (req, res) => {
 
   try {
     if (path.startsWith('/api/')) {
-      const modelOperation = !['GET', 'OPTIONS'].includes(method) && /^\/api\/(models|local-models|runtime|image-models|engine|native)(\/|$)/.test(path) && !['/api/runtime/plan', '/api/engine/validate', '/api/local-models/inspect'].includes(path);
+      const modelOperation = !READ_ONLY_METHODS.has(method) && MODEL_OPERATION_PATH_RE.test(path) && !MODEL_OPERATION_EXEMPT_PATHS.has(path);
       if (modelOperation) state.modelOperations++;
       try { return await api(req, res, path, method, url); }
       finally { if (modelOperation) state.modelOperations--; }
@@ -633,11 +650,7 @@ async function api(req, res, path, method, url) {
        does not fire in another. */
     const workspaceId = typeof body.workspaceId === 'string' ? body.workspaceId : null;
 
-    res.writeHead(200, {
-      'content-type': 'application/x-ndjson; charset=utf-8',
-      'cache-control': 'no-cache, no-transform',
-      connection: 'keep-alive',
-    });
+    res.writeHead(200, NDJSON_STREAM_HEADERS);
     keepStreamAlive(res);   // #4878: a quiet turn stays open; the timer ends with the response
     const controller = new AbortController();
     res.on('close', () => { if (!res.writableEnded) controller.abort(); });
@@ -676,8 +689,20 @@ async function api(req, res, path, method, url) {
       let priorArtifactHtml = null;
       try {
         const storedSession = await savedChat(chatId);
-        const arts = (storedSession?.messages ?? []).flatMap(m => m?.artifacts ?? []).filter(a => a?.kind === 'website' && typeof a.content === 'string' && a.content.trim());
-        if (arts.length) priorArtifactHtml = arts.at(-1).content;
+        const msgs = storedSession?.messages;
+        if (Array.isArray(msgs)) {
+          outer: for (let i = msgs.length - 1; i >= 0; i--) {
+            const arts = msgs[i]?.artifacts;
+            if (!Array.isArray(arts)) continue;
+            for (let j = arts.length - 1; j >= 0; j--) {
+              const a = arts[j];
+              if (a?.kind === 'website' && typeof a.content === 'string' && a.content.trim()) {
+                priorArtifactHtml = a.content;
+                break outer;
+              }
+            }
+          }
+        }
       } catch { priorArtifactHtml = null; }
       const wantsVisual = visualBrowser.available().found && shouldUseVisualBrowser({
         message,
@@ -716,14 +741,15 @@ async function api(req, res, path, method, url) {
         } else if (native.hasLive() || body.nativeModelId) {
           try {
             const instance = native.resolveInstance(body.nativeModelId ?? native.state().defaultId);
-            const hy4Local = instance.arch === 'hy4flash' || /^hy4-flash/i.test(String(instance.model ?? instance.apiModelId ?? ''));
-            const inklingLocal = instance.arch === 'inkling2_loop' || /^inkling-2-mini/i.test(String(instance.model ?? instance.apiModelId ?? ''));
+            const modelTag = String(instance.model ?? instance.apiModelId ?? '');
+            const hy4Local = instance.arch === 'hy4flash' || HY4_FLASH_RE.test(modelTag);
+            const inklingLocal = instance.arch === 'inkling2_loop' || INKLING2_MINI_RE.test(modelTag);
             const thinkKey = String(body.thinking ?? 'high').toLowerCase();
             const effortWord = hy4Local
-              ? (thinkKey === 'xhigh' ? 'max' : ({ off: 'none', minimal: 'high', low: 'high', medium: 'high', high: 'high', max: 'max' }[thinkKey] ?? 'high'))
+              ? (HY4_EFFORT_MAP[thinkKey] ?? 'high')
               : inklingLocal
-                ? ({ off: 'none', xhigh: 'max', minimal: 'minimal' }[thinkKey] ?? thinkKey)
-                : ({ off: 'none', max: 'high' }[thinkKey] ?? (thinkKey === 'xhigh' ? 'high' : thinkKey));
+                ? (INKLING_EFFORT_MAP[thinkKey] ?? thinkKey)
+                : (DEFAULT_EFFORT_MAP[thinkKey] ?? thinkKey);
             const tBudget = Number.isInteger(body.thinkingBudget) && body.thinkingBudget > 0 ? Math.min(body.thinkingBudget, 262144) : 0;
             endpoint = {
               baseUrl: `http://127.0.0.1:${instance.port}/v1`,
@@ -767,7 +793,7 @@ async function api(req, res, path, method, url) {
               signal: turnSignal,
               onFrame: frame => {
                 if (!res.writableEnded && !res.destroyed) {
-                  safeSseWrite(res, `${JSON.stringify({ ...frame, ...(servingEntry ? { requestId: servingEntry.id } : {}) })}\n`);
+                  safeSseWrite(res, `${JSON.stringify(servingEntry ? { ...frame, requestId: servingEntry.id } : frame)}\n`);
                 }
               },
             });

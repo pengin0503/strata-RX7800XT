@@ -38,6 +38,7 @@ inline size_t align_up_zen5_cl(size_t bytes) {
 // note_async_read event completes. Publish the borrowed read there before
 // returning (including for a multi-part request). Ordinary memory is copied.
 inline bool is_pinned_host_ptr(const void* ptr) noexcept {
+    if (!ptr) return false;
 #if defined(STRATA_USE_HIP)
     hipPointerAttribute_t attr{};
     const auto e = hipPointerGetAttributes(&attr, ptr);
@@ -93,18 +94,18 @@ struct UniversalDoubleBufH2D {
         const OnDevice on(owner);
         int current = -1;
         if (cudaGetDevice(&current) != cudaSuccess || current != owner) return;
-        if (active && cudaStreamSynchronize(copy_stream) != cudaSuccess) return;
+        if (active.load(std::memory_order_acquire) && cudaStreamSynchronize(copy_stream) != cudaSuccess) return;
         reset();
     }
 
     void completed_batch() {
         pending[0] = pending[1] = must_drain = legacy_published = false;
-        active = false;
+        active.store(false, std::memory_order_release);
     }
 
     // On a failed fence, neither overwrite nor free staging memory until a successful retry.
     bool drain(std::string& err) {
-        if (!active) return true;
+        if (!active.load(std::memory_order_acquire)) return true;
         const auto e = cudaStreamSynchronize(copy_stream);
         if (e != cudaSuccess) {
             must_drain = true;
@@ -213,13 +214,25 @@ struct UniversalDoubleBufH2D {
 
         size_t largest = 0;
         bool direct = true;
+        const void* prev_pinned_ptr = nullptr;
         for (int i = 0; i < count; ++i) {
             if (!parts[i].n) continue;
             largest = std::max(largest, (size_t) parts[i].n);
-            direct = direct && is_pinned_host_ptr(parts[i].p);
+            if (direct && parts[i].p != prev_pinned_ptr) {
+                direct = is_pinned_host_ptr(parts[i].p);
+                if (direct) prev_pinned_ptr = parts[i].p;
+            }
+        }
+        // Zero-byte / no-op guard: skip stream/event creation and handoff launches when nothing is copied or cleared.
+        if (largest == 0 && end >= cap) {
+            if (must_drain && !drain(err)) return false;
+            staged = true;
+            return true;
         }
         direct = direct && largest > 0;
-        const bool pack = !direct && count > 1 && universal_h2d_pack_enabled();
+        const bool pack_flag = count > 1 && universal_h2d_pack_enabled();
+        const bool pack = !direct && pack_flag;
+        const bool direct_pack = direct && pack_flag;
         size_t preferred = 0;
         if (pack && largest > reserved) {
             // When an allocation is already necessary, size for a contiguous
@@ -240,7 +253,7 @@ struct UniversalDoubleBufH2D {
             }
         }
         if (!ensure_capacity(direct ? 0 : largest, device, err, growth, preferred)) return false;
-        if (!active || legacy_published) {
+        if (!active.load(std::memory_order_acquire) || legacy_published) {
             // Respect earlier legacy-stream writes (e.g. loan boundary scrub) before the batch.
             e = cudaEventRecord(handoff_ev, (cudaStream_t) 0);
             if (e == cudaSuccess) e = cudaStreamWaitEvent(copy_stream, handoff_ev, 0);
@@ -250,7 +263,7 @@ struct UniversalDoubleBufH2D {
         bool borrowed = false;
         const auto reject = [&](const char* where, cudaError_t code) {
             fail(where, code, err);  // synchronously drain any partial submission
-            if (borrowed && active) {
+            if (borrowed && active.load(std::memory_order_acquire)) {
                 // The caller cannot record note_async_read after a rejected
                 // submission. Poison the ring so further submissions and buffer
                 // recycling are blocked, and return false cleanly.
@@ -261,12 +274,23 @@ struct UniversalDoubleBufH2D {
         };
         for (int i = 0; i < count; ++i) {
             const auto& part = parts[i];
+            if (!part.n) continue;
             if (direct) {
-                if (!part.n) continue;
-                e = cudaMemcpyAsync(dst + part.at, part.p, (size_t) part.n, cudaMemcpyHostToDevice, copy_stream);
+                if (dst + part.at == part.p) continue;  // skip redundant self-copy
+                size_t run_len = (size_t) part.n;
+                if (direct_pack) {
+                    while (i + 1 < count) {
+                        const auto& next = parts[i + 1];
+                        if (!next.n) { ++i; continue; }
+                        if (next.at != part.at + run_len || next.p != part.p + run_len) break;
+                        run_len += (size_t) next.n;
+                        ++i;
+                    }
+                }
+                e = cudaMemcpyAsync(dst + part.at, part.p, run_len, cudaMemcpyHostToDevice, copy_stream);
                 if (e != cudaSuccess) return reject("pinned copy", e);
                 borrowed = true;
-                active = true;
+                active.store(true, std::memory_order_release);
                 continue;
             }
             for (size_t off = 0; off < part.n;) {
@@ -295,7 +319,7 @@ struct UniversalDoubleBufH2D {
                 }
                 e = cudaMemcpyAsync(dst + part.at + off, slot, queued, cudaMemcpyHostToDevice, copy_stream);
                 if (e != cudaSuccess) return fail("copy", e, err);
-                active = true; // even a failed event recording now requires a drain
+                active.store(true, std::memory_order_release); // even a failed event recording now requires a drain
                 e = cudaEventRecord(buf_ready[b], copy_stream);
                 if (e != cudaSuccess) return fail("slot record", e, err);
                 pending[b] = true;
@@ -306,9 +330,9 @@ struct UniversalDoubleBufH2D {
         if (end < cap) {
             e = cudaMemsetAsync(dst + end, 0, std::min<size_t>(512, cap - end), copy_stream);
             if (e != cudaSuccess) return reject("tail clear", e);
-            active = true;
+            active.store(true, std::memory_order_release);
         }
-        if (direct) {
+        if (direct && (borrowed || end < cap)) {
             e = cudaEventRecord(handoff_ev, copy_stream);
             if (e == cudaSuccess) e = cudaStreamWaitEvent((cudaStream_t) 0, handoff_ev, 0);
             if (e != cudaSuccess) return reject("pinned handoff", e);
@@ -324,13 +348,13 @@ struct UniversalDoubleBufH2D {
             err = "UniversalDoubleBufH2D: ring is poisoned after an unfenced pinned DMA failure";
             return false;
         }
-        if (!active) return true;
+        if (!active.load(std::memory_order_acquire)) return true;
         std::lock_guard<std::mutex> lock(mu);
         if (poisoned_.load(std::memory_order_acquire)) {
             err = "UniversalDoubleBufH2D: ring is poisoned after an unfenced pinned DMA failure";
             return false;
         }
-        if (!active) return true;
+        if (!active.load(std::memory_order_acquire)) return true;
         int device = -1;
         auto e = cudaGetDevice(&device);
         if (e != cudaSuccess) {

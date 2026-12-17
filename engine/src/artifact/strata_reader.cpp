@@ -1,27 +1,236 @@
 // src/artifact/strata_reader.cpp - Native .strata v1.0 container reader (docs/FORMAT-SPEC.md §2)
 // Reads both header layouts (4 KiB and 16 KiB aligned): strata_layout.hpp.
 // Zen 5 / Linux NVMe read-only hardening: O_RDONLY | O_CLOEXEC, POSIX_FADV_SEQUENTIAL, MADV_HUGEPAGE,
-// EINTR-safe pread, and strictly 0 B SSD writes.
+// EINTR-safe pread/preadv, single-pass O(1) manifest scalar index, and strictly 0 B SSD writes.
 #include "strata/artifact/strata_reader.hpp"
 #include "strata/artifact/strata_layout.hpp"
 
 #include <zstd.h>
 
+#include <algorithm>
+#include <atomic>
 #include <cerrno>
+#include <charconv>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <mutex>
+#include <shared_mutex>
+#include <string_view>
+#include <unordered_map>
+#include <vector>
 
 #if !defined(_WIN32)
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/uio.h>
 #include <unistd.h>
 #endif
 
 namespace strata::artifact {
 namespace {
+
+struct ManifestTopEntry {
+    bool is_string = false;
+    bool is_uint = false;
+    bool in_manifest_json = false;  // true => slice of manifest_json_ directly (zero-copy); false => slice of val_pool
+    size_t str_offset = 0;
+    size_t str_len = 0;
+    uint64_t uint_val = 0;
+};
+
+struct ManifestIndex {
+    std::string key_pool;
+    std::string val_pool;
+    std::unordered_map<std::string_view, ManifestTopEntry> entries;
+    bool is_vision_arch = false;
+};
+
+struct ReaderIndexRegistry {
+    std::shared_mutex mu;
+    std::unordered_map<const StrataFileReader*, std::unique_ptr<ManifestIndex>> map;
+    std::atomic<bool> alive{true};
+    ~ReaderIndexRegistry() { alive.store(false, std::memory_order_release); }
+};
+
+ReaderIndexRegistry& index_registry() {
+    static ReaderIndexRegistry reg;
+    return reg;
+}
+
+// Single-pass O(N) top-level JSON scalar indexer with exact semantic parity to strata_manifest_top_value().
+// Eliminates repeated O(N) manifest scans and per-lookup string heap churn across all models and quantizations.
+std::unique_ptr<ManifestIndex> build_manifest_index(const std::string& json) {
+    auto idx = std::make_unique<ManifestIndex>();
+    const size_t n = json.size();
+    if (n == 0) return idx;
+
+    struct RawEntry {
+        size_t key_off = 0;
+        size_t key_len = 0;
+        ManifestTopEntry val{};
+    };
+    std::vector<RawEntry> raw;
+    raw.reserve(32);
+    idx->key_pool.reserve(std::min<size_t>(n / 4u + 64u, 4096u));
+
+    auto skip_string_no_copy = [&](size_t& p) -> bool {
+        ++p;
+        while (p < n && json[p] != '"') {
+            if (json[p] == '\\' && p + 1 < n) p += 2;
+            else ++p;
+        }
+        if (p == n) return false;
+        ++p;
+        return true;
+    };
+
+    auto parse_string_into = [&](size_t& p, std::string& dst, bool& had_escape, size_t& raw_start, size_t& raw_len) -> bool {
+        ++p;
+        raw_start = p;
+        had_escape = false;
+        const size_t scan_start = p;
+        while (p < n && json[p] != '"') {
+            if (json[p] == '\\' && p + 1 < n) {
+                if (!had_escape) {
+                    had_escape = true;
+                    dst.append(json.data() + scan_start, p - scan_start);
+                }
+                dst.push_back(json[p + 1]);
+                p += 2;
+            } else {
+                if (had_escape) dst.push_back(json[p]);
+                ++p;
+            }
+        }
+        if (p == n) return false;
+        raw_len = p - raw_start;
+        ++p;
+        return true;
+    };
+
+    auto skip_ws = [&](size_t& p) {
+        while (p < n && (json[p] == ' ' || json[p] == '\t' || json[p] == '\r' || json[p] == '\n')) ++p;
+    };
+
+    size_t i = 0;
+    int depth = 0;
+    while (i < n) {
+        const char c = json[i];
+        if (c == '{' || c == '[') {
+            ++depth;
+            ++i;
+        } else if (c == '}' || c == ']') {
+            --depth;
+            ++i;
+        } else if (c == '"') {
+            if (depth != 1) {
+                if (!skip_string_no_copy(i)) break;
+                continue;
+            }
+            const size_t k_off = idx->key_pool.size();
+            bool k_esc = false;
+            size_t k_raw_start = 0, k_raw_len = 0;
+            if (!parse_string_into(i, idx->key_pool, k_esc, k_raw_start, k_raw_len)) {
+                idx->key_pool.resize(k_off);
+                break;
+            }
+            if (!k_esc) idx->key_pool.append(json.data() + k_raw_start, k_raw_len);
+            const size_t k_len = idx->key_pool.size() - k_off;
+
+            size_t j = i;
+            skip_ws(j);
+            if (j >= n || json[j] != ':') {
+                // String value at depth 1, not a key; discard from key_pool.
+                idx->key_pool.resize(k_off);
+                continue;
+            }
+            ++j;
+            skip_ws(j);
+            if (j >= n) {
+                idx->key_pool.resize(k_off);
+                break;
+            }
+
+            ManifestTopEntry ent{};
+            if (json[j] == '"') {
+                const size_t v_off = idx->val_pool.size();
+                bool v_esc = false;
+                size_t v_raw_start = 0, v_raw_len = 0;
+                if (!parse_string_into(j, idx->val_pool, v_esc, v_raw_start, v_raw_len)) {
+                    idx->val_pool.resize(v_off);
+                    idx->key_pool.resize(k_off);
+                    break;
+                }
+                ent.is_string = true;
+                if (!v_esc) {
+                    ent.in_manifest_json = true;
+                    ent.str_offset = v_raw_start;
+                    ent.str_len = v_raw_len;
+                } else {
+                    ent.in_manifest_json = false;
+                    ent.str_offset = v_off;
+                    ent.str_len = idx->val_pool.size() - v_off;
+                }
+                i = j;
+            } else if (json[j] >= '0' && json[j] <= '9') {
+                size_t e = j;
+                while (e < n && json[e] >= '0' && json[e] <= '9') ++e;
+                size_t next = e;
+                skip_ws(next);
+                if (next < n && (json[next] == ',' || json[next] == '}')) {
+                    if (e - j <= 20) {
+                        uint64_t val = 0;
+                        const auto [ptr, ec] = std::from_chars(json.data() + j, json.data() + e, val);
+                        if (ec == std::errc() && ptr == json.data() + e) {
+                            ent.is_uint = true;
+                            ent.uint_val = val;
+                        }
+                    }
+                }
+                i = e;
+            } else {
+                // Object, array, boolean, null, or negative number: record presence so first-occurrence wins,
+                // then let the main loop advance through nested structures from j.
+                i = j;
+            }
+            raw.push_back(RawEntry{k_off, k_len, ent});
+        } else {
+            ++i;
+        }
+    }
+
+    idx->entries.reserve(raw.size());
+    for (const RawEntry& r : raw) {
+        const std::string_view k(idx->key_pool.data() + r.key_off, r.key_len);
+        idx->entries.try_emplace(k, r.val);
+    }
+
+    if (const auto it = idx->entries.find("arch"); it != idx->entries.end() && it->second.is_string) {
+        const ManifestTopEntry& e = it->second;
+        const std::string_view sv = e.in_manifest_json
+                                        ? std::string_view(json.data() + e.str_offset, e.str_len)
+                                        : std::string_view(idx->val_pool.data() + e.str_offset, e.str_len);
+        idx->is_vision_arch = (sv == "inkling2_vision");
+    }
+
+    return idx;
+}
+
+uint64_t indexed_manifest_expert_count(const ManifestIndex& idx) noexcept {
+    const auto it_nl = idx.entries.find("num_physical_layers");
+    const auto it_ne = idx.entries.find("num_experts_per_layer");
+    if (it_nl == idx.entries.end() || !it_nl->second.is_uint ||
+        it_ne == idx.entries.end() || !it_ne->second.is_uint) {
+        return 0;
+    }
+    const uint64_t nl = it_nl->second.uint_val;
+    const uint64_t ne = it_ne->second.uint_val;
+    if (nl == 0 || ne == 0 || nl > (1u << 20) || ne > (1u << 20)) return UINT64_MAX;
+    return nl * ne;
+}
 
 #if defined(_WIN32)
 bool seek_abs(std::FILE* fp, uint64_t off) noexcept {
@@ -29,7 +238,16 @@ bool seek_abs(std::FILE* fp, uint64_t off) noexcept {
     return _fseeki64(fp, static_cast<__int64>(off), SEEK_SET) == 0;
 }
 #else
+inline uintptr_t host_page_size() noexcept {
+    static const uintptr_t pg = [] {
+        const long ps = ::sysconf(_SC_PAGE_SIZE);
+        return ps > 0 ? static_cast<uintptr_t>(ps) : uintptr_t{4096u};
+    }();
+    return pg;
+}
+
 bool pread_exact(int fd, void* dst, size_t bytes, uint64_t abs_offset) noexcept {
+    if (bytes == 0) return true;
     const uint64_t max_off = static_cast<uint64_t>((std::numeric_limits<off_t>::max)());
     if (abs_offset > max_off || static_cast<uint64_t>(bytes) > max_off - abs_offset) return false;
     uint8_t* ptr = static_cast<uint8_t*>(dst);
@@ -46,13 +264,56 @@ bool pread_exact(int fd, void* dst, size_t bytes, uint64_t abs_offset) noexcept 
     return true;
 }
 
+// Coalesced vectored pread (single syscall for contiguous multi-buffer reads like Section 3 + vram_load_order).
+bool preadv_exact(int fd, struct iovec* iov, int iovcnt, uint64_t abs_offset) noexcept {
+    size_t total = 0;
+    for (int i = 0; i < iovcnt; ++i) {
+        if (iov[i].iov_len > (std::numeric_limits<size_t>::max)() - total) return false;
+        total += iov[i].iov_len;
+    }
+    if (total == 0) return true;
+    const uint64_t max_off = static_cast<uint64_t>((std::numeric_limits<off_t>::max)());
+    if (abs_offset > max_off || static_cast<uint64_t>(total) > max_off - abs_offset) return false;
+
+    int cur = 0;
+    size_t done = 0;
+    while (cur < iovcnt) {
+        if (iov[cur].iov_len == 0) {
+            ++cur;
+            continue;
+        }
+        const ssize_t n = ::preadv(fd, iov + cur, iovcnt - cur, static_cast<off_t>(abs_offset + done));
+        if (n > 0) {
+            size_t adv = static_cast<size_t>(n);
+            done += adv;
+            while (cur < iovcnt && adv > 0) {
+                if (adv < iov[cur].iov_len) {
+                    iov[cur].iov_base = static_cast<uint8_t*>(iov[cur].iov_base) + adv;
+                    iov[cur].iov_len -= adv;
+                    adv = 0;
+                } else {
+                    adv -= iov[cur].iov_len;
+                    ++cur;
+                }
+            }
+            continue;
+        }
+        if (n < 0 && errno == EINTR) continue;
+        return false;
+    }
+    return true;
+}
+
 void advise_hugepage_buffer(void* ptr, size_t bytes) noexcept {
 #if defined(__linux__) && defined(MADV_HUGEPAGE)
     constexpr size_t kHugeThresh = 2ULL << 20;
     const uintptr_t base = reinterpret_cast<uintptr_t>(ptr);
     if (ptr == nullptr || bytes < kHugeThresh || bytes > (std::numeric_limits<uintptr_t>::max)() - base) return;
-    const uintptr_t p0 = (base + 4095u) & ~uintptr_t{4095u};
-    const uintptr_t p1 = (base + bytes) & ~uintptr_t{4095u};
+    const uintptr_t pg = host_page_size();
+    const uintptr_t mask = pg - 1u;
+    if (base > (std::numeric_limits<uintptr_t>::max)() - mask) return;
+    const uintptr_t p0 = (base + mask) & ~mask;
+    const uintptr_t p1 = (base + bytes) & ~mask;
     if (p1 > p0) {
         (void) ::madvise(reinterpret_cast<void*>(p0), static_cast<size_t>(p1 - p0), MADV_HUGEPAGE);
     }
@@ -66,6 +327,11 @@ void advise_hugepage_buffer(void* ptr, size_t bytes) noexcept {
 }  // namespace
 
 void StrataFileReader::close() {
+    auto& reg = index_registry();
+    if (reg.alive.load(std::memory_order_acquire)) {
+        std::unique_lock<std::shared_mutex> lk(reg.mu);
+        reg.map.erase(this);
+    }
     if (fp_) {
         std::fclose(fp_);
         fp_ = nullptr;
@@ -78,23 +344,56 @@ void StrataFileReader::close() {
 }
 
 bool StrataFileReader::manifest_top_string(const char* key, std::string& out) const {
+    if (key == nullptr || manifest_json_.empty()) return false;
+    auto& reg = index_registry();
+    if (reg.alive.load(std::memory_order_acquire)) {
+        std::shared_lock<std::shared_mutex> lk(reg.mu);
+        if (const auto rit = reg.map.find(this); rit != reg.map.end() && rit->second) {
+            const ManifestIndex& idx = *rit->second;
+            const auto it = idx.entries.find(std::string_view(key));
+            if (it == idx.entries.end() || !it->second.is_string) return false;
+            const ManifestTopEntry& e = it->second;
+            if (e.in_manifest_json) out.assign(manifest_json_.data() + e.str_offset, e.str_len);
+            else out.assign(idx.val_pool.data() + e.str_offset, e.str_len);
+            return true;
+        }
+    }
     return strata_manifest_top_value(manifest_json_, key, true, out);
 }
 
 bool StrataFileReader::manifest_top_uint(const char* key, uint64_t& out) const {
+    if (key == nullptr || manifest_json_.empty()) return false;
+    auto& reg = index_registry();
+    if (reg.alive.load(std::memory_order_acquire)) {
+        std::shared_lock<std::shared_mutex> lk(reg.mu);
+        if (const auto rit = reg.map.find(this); rit != reg.map.end() && rit->second) {
+            const ManifestIndex& idx = *rit->second;
+            const auto it = idx.entries.find(std::string_view(key));
+            if (it == idx.entries.end() || !it->second.is_uint) return false;
+            out = it->second.uint_val;
+            return true;
+        }
+    }
     std::string t;
     if (!strata_manifest_top_value(manifest_json_, key, false, t)) return false;
     if (t.empty() || t[0] == '-') return false;
-    errno = 0;
-    char* end = nullptr;
-    const unsigned long long v = std::strtoull(t.c_str(), &end, 10);
-    if (errno == ERANGE || end == t.c_str() || *end != '\0') return false;
-    out = static_cast<uint64_t>(v);
+    uint64_t v = 0;
+    const auto [ptr, ec] = std::from_chars(t.data(), t.data() + t.size(), v);
+    if (ec != std::errc() || ptr != t.data() + t.size()) return false;
+    out = v;
     return true;
 }
 
 bool StrataFileReader::is_vision_shard() const {
     if (hdr_.profile == StrataProfile::VisionShard) return true;
+    if (manifest_json_.empty()) return false;
+    auto& reg = index_registry();
+    if (reg.alive.load(std::memory_order_acquire)) {
+        std::shared_lock<std::shared_mutex> lk(reg.mu);
+        if (const auto rit = reg.map.find(this); rit != reg.map.end() && rit->second) {
+            return rit->second->is_vision_arch;
+        }
+    }
     std::string arch;
     return manifest_top_string("arch", arch) && arch == "inkling2_vision";
 }
@@ -130,6 +429,8 @@ bool StrataFileReader::open(const std::string& path, std::string& err) {
         ::close(fd);
         return fail("Failed to wrap .strata file descriptor: " + path);
     }
+    // All reads go through pread/preadv directly on fd; disable unused stdio heap buffering.
+    (void) std::setvbuf(fp_, nullptr, _IONBF, 0);
 #else
     fp_ = std::fopen(path.c_str(), "rb");
     if (!fp_) return fail("Failed to open .strata file: " + path);
@@ -144,6 +445,7 @@ bool StrataFileReader::open(const std::string& path, std::string& err) {
     }
 
     // Release compressed Section 0 before sizing the expert directory.
+    std::unique_ptr<ManifestIndex> manifest_idx;
     if (hdr_.sections[0].byte_length) {
         std::vector<uint8_t> s0;
         if (!read_section(0, s0, err)) {
@@ -164,9 +466,11 @@ bool StrataFileReader::open(const std::string& path, std::string& err) {
             if (ZSTD_isError(dsize)) return fail(std::string("ZSTD decompress failed: ") + ZSTD_getErrorName(dsize));
             manifest_json_.resize(dsize);
         } else {
-            // Streaming decompress fallback (RAII dctx; loop until frame complete so buffered output flushes).
+            // Streaming decompress fallback (RAII dctx; pre-reserve output to minimize realloc churn).
             std::unique_ptr<ZSTD_DCtx, decltype(&ZSTD_freeDCtx)> dctx(ZSTD_createDCtx(), &ZSTD_freeDCtx);
             if (!dctx) return fail("ZSTD_createDCtx failed");
+            const size_t est = s0.size() <= (kMaxManifestBytes / 4u) ? (s0.size() * 4u) : static_cast<size_t>(kMaxManifestBytes);
+            manifest_json_.reserve(std::max<size_t>(est, 4096u));
             ZSTD_inBuffer in_b{s0.data(), s0.size(), 0};
             const size_t chunk_sz = ZSTD_DStreamOutSize() ? ZSTD_DStreamOutSize() : (64u << 10);
             std::vector<char> chunk(chunk_sz);
@@ -189,17 +493,20 @@ bool StrataFileReader::open(const std::string& path, std::string& err) {
                 }
             }
         }
+        manifest_idx = build_manifest_index(manifest_json_);
     }
 
     // Section 3 stores the directory, optional v1.1 priority table and alignment padding.
-    // Read the two arrays into their final storage, never a second full section-sized staging vector.
+    // Read the two arrays directly into their final storage (coalesced via preadv on Linux).
     const auto& sec = hdr_.sections[3];
     if (sec.byte_length) {
         if (sec.file_offset > file_size_ || sec.byte_length > file_size_ - sec.file_offset ||
             sec.byte_length > (std::numeric_limits<size_t>::max)())
             return fail("Section 3 extends past the file or addressable memory");
         const bool has_vram_order = (sec.flags & 1u) != 0;
-        const uint64_t manifest_n = hdr_.layout == StrataLayout::Page16K ? strata_manifest_expert_count(manifest_json_) : 0;
+        const uint64_t manifest_n = hdr_.layout == StrataLayout::Page16K
+                                        ? (manifest_idx ? indexed_manifest_expert_count(*manifest_idx) : 0)
+                                        : 0;
         size_t n = 0;
         if (!strata_section3_entry_count(hdr_, sec.byte_length, has_vram_order, manifest_n, n, err)) {
             close();
@@ -207,19 +514,44 @@ bool StrataFileReader::open(const std::string& path, std::string& err) {
         }
         const size_t dir_bytes = n * sizeof(StrataExpertEntry);
         experts_.resize(n);
-        if (!read_at(sec.file_offset, experts_.data(), dir_bytes, err)) {
-            close();
-            return false;
-        }
         if (has_vram_order) {
             vram_load_order_.resize(n);
-            if (!read_at(sec.file_offset + dir_bytes, vram_load_order_.data(), n * sizeof(uint16_t), err)) {
+            if (n > 0) {
+#if !defined(_WIN32)
+                struct iovec iov[2];
+                iov[0].iov_base = experts_.data();
+                iov[0].iov_len = dir_bytes;
+                iov[1].iov_base = vram_load_order_.data();
+                iov[1].iov_len = n * sizeof(uint16_t);
+                const int raw_fd = ::fileno(fp_);
+                if (raw_fd < 0 || !preadv_exact(raw_fd, iov, 2, sec.file_offset)) {
+                    return fail("Short read at offset " + std::to_string(sec.file_offset));
+                }
+#else
+                if (!read_at(sec.file_offset, experts_.data(), dir_bytes, err) ||
+                    !read_at(sec.file_offset + dir_bytes, vram_load_order_.data(), n * sizeof(uint16_t), err)) {
+                    close();
+                    return false;
+                }
+#endif
+            }
+        } else {
+            if (dir_bytes > 0 && !read_at(sec.file_offset, experts_.data(), dir_bytes, err)) {
                 close();
                 return false;
             }
-        } else if (hdr_.layout == StrataLayout::Page16K && !manifest_n) {
-            const StrataExpertEntry zero{};
-            while (!experts_.empty() && std::memcmp(&experts_.back(), &zero, sizeof(zero)) == 0) experts_.pop_back();
+            if (hdr_.layout == StrataLayout::Page16K && !manifest_n) {
+                const StrataExpertEntry zero{};
+                while (!experts_.empty() && std::memcmp(&experts_.back(), &zero, sizeof(zero)) == 0) experts_.pop_back();
+            }
+        }
+    }
+
+    if (manifest_idx) {
+        auto& reg = index_registry();
+        if (reg.alive.load(std::memory_order_acquire)) {
+            std::unique_lock<std::shared_mutex> lk(reg.mu);
+            reg.map[this] = std::move(manifest_idx);
         }
     }
 
@@ -287,7 +619,8 @@ bool StrataFileReader::read_section(uint32_t section_id, std::vector<uint8_t>& o
         out.clear();
         return true;
     }
-    // Advise THP before resize() faults pages via zero-initialization.
+    // Clear before reserve() so buffer reuse never copies stale bytes on reallocation; advise THP before fault.
+    out.clear();
     out.reserve(needed);
 #if !defined(_WIN32)
     advise_hugepage_buffer(out.data(), needed);
@@ -321,7 +654,8 @@ bool StrataFileReader::read_expert_body(size_t dir_index, std::vector<uint8_t>& 
         out.clear();
         return true;
     }
-    // Advise THP before resize() faults pages via zero-initialization.
+    // Clear before reserve() so buffer reuse never copies stale bytes on reallocation; advise THP before fault.
+    out.clear();
     out.reserve(needed);
 #if !defined(_WIN32)
     advise_hugepage_buffer(out.data(), needed);

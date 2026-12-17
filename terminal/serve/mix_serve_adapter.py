@@ -377,9 +377,7 @@ _LORA_VRAM_HEURISTICS: Tuple[Tuple[Tuple[str, ...], float], ...] = (
 )
 
 
-def estimate_lora_vram_mib(loras: object) -> float:
-    """Estimate total resident VRAM (MiB) for active LoRA adapters."""
-    specs = normalize_lora_specs(loras)
+def _estimate_lora_vram_from_specs(specs: Sequence[LoraAdapterSpec]) -> float:
     if not specs:
         return 0.0
 
@@ -400,6 +398,11 @@ def estimate_lora_vram_mib(loras: object) -> float:
             )
         total_mib += mib
     return round(total_mib, 2)
+
+
+def estimate_lora_vram_mib(loras: object) -> float:
+    """Estimate total resident VRAM (MiB) for active LoRA adapters."""
+    return _estimate_lora_vram_from_specs(normalize_lora_specs(loras))
 
 
 def format_lora_env_specs(loras: Sequence[LoraAdapterSpec]) -> str:
@@ -510,7 +513,7 @@ def build_mix_serve_plan(
         raise ValueError(f"Unsupported FR-Spec profile: {frspec_profile!r}")
 
     resolved_loras = normalize_lora_specs(loras)
-    lora_vram_mib = estimate_lora_vram_mib(resolved_loras)
+    lora_vram_mib = _estimate_lora_vram_from_specs(resolved_loras)
 
     budget = compute_mix_vram_budget(
         n_ctx=n_ctx,
@@ -620,36 +623,100 @@ def build_mix_serve_plan(
     )
 
 
+_DONE_POSITIONAL_FIELDS: Tuple[str, ...] = (
+    "generated",
+    "prompt_tokens",
+    "prompt_ms",
+    "decode_ms",
+    "reason",
+    "drafts_accepted",
+    "drafts_offered",
+    "reused",
+    "hits",
+    "lookups",
+)
+_DONE_FLOAT_FIELDS: frozenset[str] = frozenset(("prompt_ms", "decode_ms"))
+_DONE_VALID_ARITIES: frozenset[int] = frozenset((6, 9))
+
+
 def _parse_kv_fields(tokens: Sequence[str]) -> Dict[str, str]:
     kv: Dict[str, str] = {}
     for item in tokens:
-        if "=" in item:
-            k, v = item.split("=", 1)
+        k, sep, v = item.partition("=")
+        if sep:
             kv[k] = v
     return kv
 
 
+def _is_strict_prefix(prefix: Sequence[int], seq: Sequence[int], block: int = 4096) -> bool:
+    """Check whether ``prefix`` is a non-empty strict prefix of ``seq`` without full-list slicing."""
+    plen = len(prefix)
+    if plen <= 0 or len(seq) <= plen:
+        return False
+    if prefix[0] != seq[0] or prefix[plen - 1] != seq[plen - 1]:
+        return False
+    if plen <= block:
+        return seq[:plen] == prefix
+    for start in range(0, plen, block):
+        end = start + block
+        if end > plen:
+            end = plen
+        if seq[start:end] != prefix[start:end]:
+            return False
+    return True
+
+
 def parse_mix_serve_line(line: str) -> Dict[str, object]:
     """Parse one stdout line from ``strata-mix --serve`` (q4_serve wire protocol)."""
+    # Hot path: token lines ("T <id>\n") dominate decode stdout (>99% of lines).
+    # Avoid strip(), split() list allocation, and 7 preceding tag checks.
+    if len(line) > 2 and line[0] == "T" and line[1] == " ":
+        try:
+            return {"kind": "T", "token_id": int(line[2:])}
+        except ValueError:
+            pass
+
     stripped = line.strip()
     if not stripped:
         return {"kind": "EMPTY"}
     parts = stripped.split()
     tag = parts[0]
 
+    if tag == "T":
+        if len(parts) >= 2:
+            try:
+                return {"kind": "T", "token_id": int(parts[1])}
+            except ValueError:
+                return {"kind": "UNKNOWN", "raw": stripped}
+        return {"kind": "UNKNOWN", "raw": stripped}
+
+    if tag == "PP" and len(parts) >= 5:
+        try:
+            ms, tok_s = float(parts[3]), float(parts[4])
+            if not (math.isfinite(ms) and math.isfinite(tok_s)):
+                return {"kind": "UNKNOWN", "raw": stripped}
+            return {
+                "kind": "PP",
+                "done": int(parts[1]),
+                "total": int(parts[2]),
+                "ms": ms,
+                "tok_s": tok_s,
+            }
+        except ValueError:
+            return {"kind": "UNKNOWN", "raw": stripped}
+
     # Native MIX prints positional DONE counters; the test harness and older
     # adapters use key=value. Keep the same string-valued fields for both.
     if tag == "DONE" and len(parts) > 1 and "=" not in parts[1]:
-        names = ("generated", "prompt_tokens", "prompt_ms", "decode_ms", "reason",
-                 "drafts_accepted", "drafts_offered", "reused", "hits", "lookups")
+        n_parts = len(parts)
         try:
-            if len(parts) not in (6, 9) and len(parts) < 11:
+            if n_parts not in _DONE_VALID_ARITIES and n_parts < 11:
                 raise ValueError
-            fields = dict(zip(names, parts[1:]))
+            fields = dict(zip(_DONE_POSITIONAL_FIELDS, parts[1:]))
             for key, value in fields.items():
                 if key == "reason":
                     continue
-                number = float(value) if key.endswith("_ms") else int(value)
+                number = float(value) if key in _DONE_FLOAT_FIELDS else int(value)
                 if number < 0 or not math.isfinite(number):
                     raise ValueError
         except (ValueError, OverflowError):
@@ -657,6 +724,11 @@ def parse_mix_serve_line(line: str) -> Dict[str, object]:
         return {"kind": tag, "fields": fields}
     if tag in ("INFO", "STAT", "DONE"):
         return {"kind": tag, "fields": _parse_kv_fields(parts[1:])}
+    if tag == "RESUME" and len(parts) >= 2:
+        try:
+            return {"kind": "RESUME", "reused_tokens": int(parts[1])}
+        except ValueError:
+            return {"kind": "UNKNOWN", "raw": stripped}
     if tag == "OK" and len(parts) >= 2:
         return {"kind": "OK", "command": parts[1], "fields": _parse_kv_fields(parts[2:])}
     if tag == "ERR":
@@ -668,21 +740,6 @@ def parse_mix_serve_line(line: str) -> Dict[str, object]:
                 "max_ctx": int(parts[1]),
                 "supports_stop": "stop" in parts[2:],
             }
-        if tag == "RESUME" and len(parts) >= 2:
-            return {"kind": "RESUME", "reused_tokens": int(parts[1])}
-        if tag == "PP" and len(parts) >= 5:
-            ms, tok_s = float(parts[3]), float(parts[4])
-            if not (math.isfinite(ms) and math.isfinite(tok_s)):
-                return {"kind": "UNKNOWN", "raw": stripped}
-            return {
-                "kind": "PP",
-                "done": int(parts[1]),
-                "total": int(parts[2]),
-                "ms": ms,
-                "tok_s": tok_s,
-            }
-        if tag == "T" and len(parts) >= 2:
-            return {"kind": "T", "token_id": int(parts[1])}
         if tag == "LORA" and len(parts) >= 2:
             # Native LORA_LIST writes path=%s last; neither blanks nor
             # '=' inside a filename introduce further metadata fields.
@@ -768,15 +825,14 @@ class MockMixServeSession:
             raise ValueError("GEN requires <max_new> and comma-separated token IDs.")
         max_new = max(0, int(parts[1]))
         token_str = parts[-1]
-        prompt_tokens = [int(t) for t in token_str.split(",") if t]
+        if token_str and token_str[0] != "," and token_str[-1] != "," and ",," not in token_str:
+            prompt_tokens = list(map(int, token_str.split(",")))
+        else:
+            prompt_tokens = [int(t) for t in token_str.split(",") if t]
         params = _parse_kv_fields(parts[2:-1])
 
         temperature = float(params.get("temperature", "0.0"))
-        can_resume = (
-            len(self.last_tokens) > 0
-            and len(prompt_tokens) > len(self.last_tokens)
-            and prompt_tokens[: len(self.last_tokens)] == self.last_tokens
-        )
+        can_resume = _is_strict_prefix(self.last_tokens, prompt_tokens)
         reused = len(self.last_tokens) if can_resume else 0
         to_prefill = len(prompt_tokens) - reused
 
@@ -793,7 +849,8 @@ class MockMixServeSession:
         mtp_mode = "rejection" if temperature > 0.0 else "greedy"
         out.append(f"STAT gen={gen_count} reused={reused} mtp_mode={mtp_mode}")
         out.append("DONE reason=eos")
-        self.last_tokens = list(prompt_tokens) + generated
+        prompt_tokens.extend(generated)
+        self.last_tokens = prompt_tokens
         return out
 
 
@@ -981,8 +1038,10 @@ def classify_prompt_task_intent(
     has_images: bool = False,
 ) -> str:
     """Fast deterministic task-intent classifier for dynamic LoRA routing."""
+    if has_images:
+        return "vision"
     text, msg_has_images = _extract_prompt_text_and_images(messages)
-    if has_images or msg_has_images:
+    if msg_has_images:
         return "vision"
 
     if not text.strip():
@@ -1058,9 +1117,7 @@ _DOUBLE_UNCENSORING_RECOMMENDATION: str = (
 )
 
 
-def detect_double_uncensoring_conflict(loras: object) -> Dict[str, object]:
-    """Detect >= 2 distinct uncensoring LoRAs active with scale > 0.5."""
-    specs = normalize_lora_specs(loras)
+def _detect_double_uncensoring_from_specs(specs: Sequence[LoraAdapterSpec]) -> Dict[str, object]:
     matched: List[str] = []
     seen_paths: set[str] = set()
 
@@ -1098,6 +1155,11 @@ def detect_double_uncensoring_conflict(loras: object) -> Dict[str, object]:
     }
 
 
+def detect_double_uncensoring_conflict(loras: object) -> Dict[str, object]:
+    """Detect >= 2 distinct uncensoring LoRAs active with scale > 0.5."""
+    return _detect_double_uncensoring_from_specs(normalize_lora_specs(loras))
+
+
 def compute_lora_synergy_metrics(
     loras: object,
     os_profile: str = "win11-wddm",
@@ -1107,7 +1169,7 @@ def compute_lora_synergy_metrics(
     canonical_os = normalize_os_profile(os_profile)
     safe_cap = get_safe_cap_mib(canonical_os)
 
-    lora_vram_mib = estimate_lora_vram_mib(specs)
+    lora_vram_mib = _estimate_lora_vram_from_specs(specs)
     q8_0_vram_mib = round(lora_vram_mib * Q8_0_BYTES_RATIO, 2) if lora_vram_mib > 0.0 else 0.0
     q8_0_savings_mib = round(lora_vram_mib - q8_0_vram_mib, 2)
     q8_0_savings_pct = round((q8_0_savings_mib / lora_vram_mib) * 100.0, 2) if lora_vram_mib > 0.0 else 0.0
@@ -1120,7 +1182,7 @@ def compute_lora_synergy_metrics(
     vram_headroom_mib = round(float(safe_cap) - base_resident, 2)
     fits_vram = vram_headroom_mib >= PEAK_VRAM_SAFETY_MARGIN_MIB
 
-    uncensored_conflict = detect_double_uncensoring_conflict(specs)
+    uncensored_conflict = _detect_double_uncensoring_from_specs(specs)
     active_roles = [_identify_lora_role(sp.path) for sp in active_specs]
     ja_fix_count = sum(1 for r in active_roles if r == "japanese_fix")
     has_heretic = any("heretic" in os.path.basename(sp.path).lower() for sp in active_specs)

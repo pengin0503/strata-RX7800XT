@@ -3,9 +3,44 @@
 //
 // MixRuntime chunked prefill pipeline (included inside struct MixRuntime).
 
+    // Model/quant-agnostic reusable prefill arena cache (bounded to protect 16 GiB decode/KV VRAM).
+    struct PrefillWorkspaceCache {
+        uint8_t* gpu_arena = nullptr;
+        size_t gpu_cap = 0;
+        unsigned int* last_rctr_ptr = nullptr;
+        size_t rctr_zeroed_elems = 0;
+        uint8_t* host_arena = nullptr;
+        size_t host_cap = 0;
+        std::vector<uint32_t> ple_rows_buf[2];
+
+        void release_gpu() noexcept {
+            if (gpu_arena) {
+                (void)hipFree(gpu_arena);
+                gpu_arena = nullptr;
+            }
+            gpu_cap = 0;
+            last_rctr_ptr = nullptr;
+            rctr_zeroed_elems = 0;
+        }
+
+        void release_host() noexcept {
+            if (host_arena) {
+                (void)hipHostFree(host_arena);
+                host_arena = nullptr;
+            }
+            host_cap = 0;
+        }
+
+        ~PrefillWorkspaceCache() {
+            release_gpu();
+            release_host();
+        }
+    };
+    PrefillWorkspaceCache pf_ws_cache_;
+
     // Batched Prefill (Wave 4E): chunked C<=2048 tokens using mix.mad1 -> FP16 dequant + RDNA3 WMMA GEMM.
     // Coalesces temporary workspace into a single 256B-aligned GPU arena and a single 64B-aligned pinned
-    // host arena, freeing both on exit so decode VRAM is untouched.
+    // host arena, reusing bounded capacities across turns and releasing oversized arenas on exit so decode VRAM is untouched.
     // Supports Avalon dynamic ubatch (STRATA_MIX_DYNAMIC_UBATCH=1 or max_chunk == -1) clamped to OS safe cap.
     void prefill_chunks(
         const int32_t* ids,
@@ -21,6 +56,20 @@
             compact && compact[0] == '1' && compact[1] == '\0',
             use_pf_fuse, use_pf_combine, use_pf_gpu_router, has_layer_lora};
         const bool use_dyn_ubatch = (max_chunk < 0) || env_flag_enabled("STRATA_MIX_DYNAMIC_UBATCH");
+        const bool reuse_pf_ws = env_flag_default_on("STRATA_MIX_PF_REUSE_WORKSPACE");
+        size_t gpu_retain_cap_b = strata::mix::PrefillWorkspaceReusePolicy::kDefaultGpuRetainCapBytes;
+        if (const char* retain_env = std::getenv("STRATA_MIX_PF_GPU_RETAIN_MIB")) {
+            char* endp = nullptr;
+            const unsigned long long mib = std::strtoull(retain_env, &endp, 10);
+            if (endp != retain_env) {
+                gpu_retain_cap_b = static_cast<size_t>(mib) * 1024ULL * 1024ULL;
+            }
+        }
+        const bool use_wmma_64x32 = env_flag_enabled("STRATA_MIX_WMMA_64X32");
+        const bool use_pf_hc_fuse = env_flag_default_on("STRATA_MIX_PF_HC_FUSE");
+        const bool use_pf_wmma_v2 = env_flag_default_on("STRATA_MIX_PF_WMMA_V2");
+        const bool use_pf_wmma_router = env_flag_default_on("STRATA_MIX_PF_WMMA_ROUTER");
+        const bool use_pf_fp32_sgemm_router = env_flag_default_on("STRATA_MIX_PF_FP32_ROUTER");
 
         int eff_chunk = (max_chunk > 0) ? max_chunk : 2048;
         if (use_dyn_ubatch) {
@@ -30,7 +79,9 @@
                 const size_t cap_mib = env_safe_cap_mib(15360);
                 // Keep 512 MiB safety margin below OS safe cap (zero GTT spill / 0-SSD invariant)
                 const size_t safe_ceiling_b = (cap_mib > 512 ? (cap_mib - 512) : cap_mib) * 1024ULL * 1024ULL;
-                const size_t headroom_b = (safe_ceiling_b > used_b) ? (safe_ceiling_b - used_b) : 0;
+                const size_t raw_headroom_b = (safe_ceiling_b > used_b) ? (safe_ceiling_b - used_b) : 0;
+                // Reusable GPU arena is already included in used_b and will be reused or freed before growing.
+                const size_t headroom_b = raw_headroom_b + pf_ws_cache_.gpu_cap;
                 const size_t fixed_b = 32ULL * 1024ULL * 1024ULL + 16ULL * 1024ULL * 1024ULL; // p_w_bf16 + hipBLAS/alloc pad
                 int best_c = 128;
                 const int candidates[] = {2048, 1536, 1024, 768, 512, 384, 256, 128};
@@ -77,8 +128,8 @@
         const size_t pf_x_bf16_elems = std::max(C * kHD, C * kTopK * kD);
         const size_t pf_lora_cap = std::max<size_t>(512ULL, static_cast<size_t>(max_lora_rank));
 
-        auto align64 = [](size_t x) -> size_t { return (x + 63u) & ~size_t(63u); };
-        auto align256 = [](size_t x) -> size_t { return (x + 255u) & ~size_t(255u); };
+        auto align64 = [](size_t x) -> size_t { return strata::mix::align_up_64(x); };
+        auto align256 = [](size_t x) -> size_t { return strata::mix::align_up_256(x); };
 
         uint16_t *p_w_bf16 = nullptr, *p_x_bf16 = nullptr;
         float *p_emb = nullptr, *p_h = nullptr, *p_hn = nullptr, *p_t = nullptr, *p_u = nullptr, *p_raw = nullptr;
@@ -166,9 +217,29 @@
             return off;
         };
         const size_t pf_gpu_bytes = layout_pf_gpu(nullptr);
-        check_hip(hipMalloc(&pf_gpu_arena, pf_gpu_bytes), "pf gpu_arena");
+        bool reused_gpu_arena = false;
+        if (reuse_pf_ws &&
+            strata::mix::PrefillWorkspaceReusePolicy::can_reuse_capacity(pf_ws_cache_.gpu_cap, pf_gpu_bytes)) {
+            pf_gpu_arena = pf_ws_cache_.gpu_arena;
+            reused_gpu_arena = true;
+        } else {
+            // Release any smaller retained GPU arena before allocating a larger one so peak 16 GiB VRAM never doubles.
+            pf_ws_cache_.release_gpu();
+            check_hip(hipMalloc(&pf_gpu_arena, pf_gpu_bytes), "pf gpu_arena");
+        }
         layout_pf_gpu(pf_gpu_arena);
-        check_hip(hipMemsetAsync(p_rctr, 0, C * sizeof(unsigned int), stream), "pf rctr 0");
+        const size_t rctr_needed = strata::mix::PrefillWorkspaceReusePolicy::rctr_elems_needed(
+            total_n, Cmax, use_pf_wmma_router, use_pf_fp32_sgemm_router);
+        const bool same_rctr_ptr = reused_gpu_arena && (pf_ws_cache_.last_rctr_ptr == p_rctr);
+        if (strata::mix::PrefillWorkspaceReusePolicy::needs_rctr_zero(
+                rctr_needed, same_rctr_ptr, pf_ws_cache_.rctr_zeroed_elems)) {
+            check_hip(hipMemsetAsync(p_rctr, 0, rctr_needed * sizeof(unsigned int), stream), "pf rctr 0");
+            pf_ws_cache_.last_rctr_ptr = p_rctr;
+            pf_ws_cache_.rctr_zeroed_elems = rctr_needed;
+        } else if (!reused_gpu_arena) {
+            pf_ws_cache_.last_rctr_ptr = p_rctr;
+            pf_ws_cache_.rctr_zeroed_elems = 0;
+        }
 
         strata::q4lite::GdnScratch pf_gdn_sc{};
         strata::q4lite::AttnScratch pf_attn_sc{};
@@ -205,23 +276,26 @@
             return off;
         };
         const size_t pf_host_bytes = layout_pf_host(nullptr);
-        check_hip(hipHostMalloc(&pf_host_arena, pf_host_bytes), "pf host_arena");
+        bool reused_host_arena = false;
+        if (reuse_pf_ws &&
+            strata::mix::PrefillWorkspaceReusePolicy::can_reuse_capacity(pf_ws_cache_.host_cap, pf_host_bytes)) {
+            pf_host_arena = pf_ws_cache_.host_arena;
+            reused_host_arena = true;
+        } else {
+            pf_ws_cache_.release_host();
+            check_hip(hipHostMalloc(&pf_host_arena, pf_host_bytes), "pf host_arena");
+        }
         layout_pf_host(pf_host_arena);
 
-        std::vector<uint32_t> h_ple_rows_buf[2];
+        auto& h_ple_rows_buf = pf_ws_cache_.ple_rows_buf;
         if (has_ple) {
-            h_ple_rows_buf[0].resize(C * 16);
-            if (use_pf_async_ple) h_ple_rows_buf[1].resize(C * 16);
+            const size_t ple_rows_need = C * 16;
+            if (h_ple_rows_buf[0].size() < ple_rows_need) h_ple_rows_buf[0].resize(ple_rows_need);
+            if (use_pf_async_ple && h_ple_rows_buf[1].size() < ple_rows_need) h_ple_rows_buf[1].resize(ple_rows_need);
         }
         int exp_cnt[kNExp];
         int exp_off[kNExp + 1];
         int exp_cur[kNExp];
-
-        const bool use_wmma_64x32 = env_flag_enabled("STRATA_MIX_WMMA_64X32");
-        const bool use_pf_hc_fuse = env_flag_default_on("STRATA_MIX_PF_HC_FUSE");
-        const bool use_pf_wmma_v2 = env_flag_default_on("STRATA_MIX_PF_WMMA_V2");
-        const bool use_pf_wmma_router = env_flag_default_on("STRATA_MIX_PF_WMMA_ROUTER");
-        const bool use_pf_fp32_sgemm_router = env_flag_default_on("STRATA_MIX_PF_FP32_ROUTER");
         const DecodeStepEnvSnapshot pf_env = DecodeStepEnvSnapshot::capture();
         const int moe_tile = use_pf_wmma_v2 ? 64 : 32;
         constexpr uint32_t kMadA = strata::artifact::kMix1MadADefault;
@@ -590,14 +664,16 @@
                         exp_off[e + 1] = exp_off[e] + exp_cnt[e];
                         exp_cur[e] = exp_off[e];
                     }
-                    for (int s = 0; s < M_slots; ++s) {
-                        const int e = h_ridx_p[s];
-                        if (e < 0 || e >= kNExp) continue;
-                        const int dst = exp_cur[e]++;
-                        h_gather_p[dst] = s / pf_top_k;
-                        if (use_pf_combine) h_tok_slots_p[s] = dst;
-                        else h_scatter_w_p[dst] = h_rw_p[s];
-                        if (pf_ws.layer_lora) h_slot_eid_p[dst] = e;
+                    for (int tok = 0, s = 0; tok < n; ++tok) {
+                        for (int k = 0; k < pf_top_k; ++k, ++s) {
+                            const int e = h_ridx_p[s];
+                            if (e < 0 || e >= kNExp) continue;
+                            const int dst = exp_cur[e]++;
+                            h_gather_p[dst] = tok;
+                            if (use_pf_combine) h_tok_slots_p[s] = dst;
+                            else h_scatter_w_p[dst] = h_rw_p[s];
+                            if (pf_ws.layer_lora) h_slot_eid_p[dst] = e;
+                        }
                     }
                     for (int e = 0; e < kNExp; ++e) {
                         const int cnt = exp_cnt[e];
@@ -708,6 +784,27 @@
         if (ev_route_d2h) (void)hipEventDestroy(ev_route_d2h);
         if (ev_h2d[0]) (void)hipEventDestroy(ev_h2d[0]);
         if (ev_h2d[1]) (void)hipEventDestroy(ev_h2d[1]);
-        if (pf_host_arena) (void)hipHostFree(pf_host_arena);
-        if (pf_gpu_arena) (void)hipFree(pf_gpu_arena);
+        const size_t final_host_cap = reused_host_arena ? pf_ws_cache_.host_cap : pf_host_bytes;
+        if (strata::mix::PrefillWorkspaceReusePolicy::should_retain_after_prefill(
+                final_host_cap, strata::mix::PrefillWorkspaceReusePolicy::kDefaultHostRetainCapBytes, reuse_pf_ws)) {
+            pf_ws_cache_.host_arena = pf_host_arena;
+            pf_ws_cache_.host_cap = final_host_cap;
+        } else {
+            pf_ws_cache_.host_arena = nullptr;
+            pf_ws_cache_.host_cap = 0;
+            if (pf_host_arena) (void)hipHostFree(pf_host_arena);
+        }
+
+        const size_t final_gpu_cap = reused_gpu_arena ? pf_ws_cache_.gpu_cap : pf_gpu_bytes;
+        if (strata::mix::PrefillWorkspaceReusePolicy::should_retain_after_prefill(
+                final_gpu_cap, gpu_retain_cap_b, reuse_pf_ws)) {
+            pf_ws_cache_.gpu_arena = pf_gpu_arena;
+            pf_ws_cache_.gpu_cap = final_gpu_cap;
+        } else {
+            pf_ws_cache_.gpu_arena = nullptr;
+            pf_ws_cache_.gpu_cap = 0;
+            pf_ws_cache_.last_rctr_ptr = nullptr;
+            pf_ws_cache_.rctr_zeroed_elems = 0;
+            if (pf_gpu_arena) (void)hipFree(pf_gpu_arena);
+        }
     }

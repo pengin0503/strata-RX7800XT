@@ -44,6 +44,45 @@ import {
 export { markLocalFilesOnDisk };
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+const LOG_RING_CAP = 400;
+const READ_TRIES = 4;
+const RETRY_MS = 3000;
+const DOWNLOADING_STEP_RE = /^downloading/i;
+const STRATA_CONFIG_FILE_RE = /^strata-[a-z0-9_.-]+\.json$/i;
+const SINGLE_GPU_INDEX_RE = /^\d{1,2}$/;
+const COMPONENT_KINDS = Object.freeze(['update-engine', 'update-strata', 'rollback', 'install-engine-file']);
+const INSTALL_ALLOWED_KEYS = Object.freeze(['family', 'model', 'context', 'vision', 'kv', 'gpu', 'gpus', 'backend', 'low_ram', 'port', 'gguf_dir', 'drafter', 'mtp']);
+const VISION_READER_BINS = Object.freeze(['strata-vision', 'strata-vision.exe']);
+const NO_INSTALL = 'Installing, updating, tuning with calibration or rolling back model files and engines happens from the Terminal (strata install), never while the app runs.';
+const PICTURES_WORDS = Object.freeze({
+  download: 'Downloading the picture files (0.9 GB, once)…',
+  check: 'Checking the picture files…',
+  loading: 'Loading the model…',
+  offline: 'No internet connection: the model is loaded without picture reading. Load it again when you are online.',
+  disk: 'There is not enough free disk space for the picture files, so the model is loaded without picture reading.',
+  failed: 'The picture files could not be downloaded, so the model is loaded without picture reading. Try again later.',
+  gone: 'The picture files are missing, so the model is loaded without picture reading.',
+});
+const PLAIN_PICTURE_CODES = Object.freeze(['offline', 'disk', 'failed', 'checksum', 'unsupported', 'no_reader']);
+
+function findCatalogSizeById(catalog, id) {
+  if (!id || !catalog?.families) return undefined;
+  for (const fam of catalog.families) {
+    for (const sz of fam?.sizes ?? []) {
+      if (sz?.id === id) return sz;
+    }
+  }
+  return undefined;
+}
+
+function argFlagValue(args, flag) {
+  if (!Array.isArray(args)) return '';
+  for (let i = 0; i < args.length; i++) {
+    if (String(args[i]) === flag) return args[i + 1] !== undefined ? String(args[i + 1]) : '';
+  }
+  return '';
+}
+
 export const MTP_OFFLINE_NOTE = "There is no internet connection, so the draft layer can't be downloaded now. The model starts without it.";
 export const DRAFTER_DOWNLOAD_SUMMARY = 'Downloading a small helper that makes answers faster. This happens once.';
 export function drafterDownloadStart(job, drafts) {
@@ -55,7 +94,7 @@ export function drafterProgress(job, emit) {
   return event => {
     if (event?.event === 'progress' && job?.state === 'running') {
       const stepText = String(event.step ?? '');
-      job.summary = /^downloading/i.test(stepText) ? DRAFTER_DOWNLOAD_SUMMARY : (event.step ?? job.summary);
+      job.summary = DOWNLOADING_STEP_RE.test(stepText) ? DRAFTER_DOWNLOAD_SUMMARY : (event.step ?? job.summary);
       const total = Number(event.total);
       const done = Number(event.done);
       job.details = Number.isFinite(total) && total > 1 && Number.isFinite(done) && done >= 0 && done < total
@@ -75,20 +114,33 @@ export function createNativeControl({ directory, requests = () => [], changed = 
   let preferences = readJson(settingsPath, { repo: defaultRepo });
   let autoLoadTriggered = false, updateResumeTriggered = false;
   let refreshing = null, lastRead = 0, everRead = false, failedReads = 0;
-  const READ_TRIES = 4, RETRY_MS = 3000;
   let snapshot = { available: false, repo: preferences.repo, summary: 'Connect a local Strata installation.', catalog: null, installed: null, hardware: null, error: null };
-  const instances = new Map(), processes = new Map(), jobs = new Map(), logs = [];
+  const instances = new Map(), processes = new Map(), jobs = new Map();
+  const logRing = new Array(LOG_RING_CAP);
+  let logHead = 0, logCount = 0;
+  const hasRunningJob = () => { for (const j of jobs.values()) { if (j.state === 'running') return true; } return false; };
   const thisAppVersion = () => process.env.STRATA_APP_VERSION || null;
   restoreSavedJobs(readJson(join(directory, 'native-jobs.json'), []), jobs, ROOT, thisAppVersion);
 
   const packaged = !!control;
   let packagedInstall = null, defaultId = null, closing = false;
-  const COMPONENT_KINDS = ['update-engine', 'update-strata', 'rollback', 'install-engine-file'];
   const updateLog = line => { try { console.log(`update · ${line}`); } catch { /* no console */ } };
-  const NO_INSTALL = 'Installing, updating, tuning with calibration or rolling back model files and engines happens from the Terminal (strata install), never while the app runs.';
   const jobStore = createJobStore(join(directory, 'native-jobs.json'));
   const emit = () => { const value = state(); jobStore.save(value.jobs); changed(value); };
-  const append = (instanceId, line) => { logs.push({ at: new Date().toISOString(), instanceId, line: String(line).slice(0, 2000) }); if (logs.length > 400) logs.shift(); };
+  const append = (instanceId, line) => {
+    const entry = { at: new Date().toISOString(), instanceId, line: String(line).slice(0, 2000) };
+    if (logCount < LOG_RING_CAP) {
+      logRing[(logHead + logCount++) % LOG_RING_CAP] = entry;
+    } else {
+      logRing[logHead] = entry;
+      logHead = (logHead + 1) % LOG_RING_CAP;
+    }
+  };
+  const readLogs = () => {
+    const out = new Array(logCount);
+    for (let i = 0; i < logCount; i++) out[i] = logRing[(logHead + i) % LOG_RING_CAP];
+    return out;
+  };
   const currentModelsFolder = () => preferences.downloadDirectory ?? (modelsDirectory ? modelsDirectory() : snapshot.installed?.data_folder) ?? null;
 
   const { diskSpace, invalidateDiskSpace } = createDiskSpaceCache(statfsImpl);
@@ -155,14 +207,16 @@ export function createNativeControl({ directory, requests = () => [], changed = 
       dflash2Capabilities: {dflash2:dflash2Served===true,dflash2Support,dflash2Selq4,dflash2Split},
     });
   }
-  const modelArena = id => ({ arenaGb: (snapshot.catalog?.families ?? []).flatMap(f => f.sizes ?? []).find(s => s.id === id)?.experts_gb, engineVersion: snapshot.engine?.version ?? snapshot.installed?.engine?.version ?? null });
+  const modelArena = id => ({ arenaGb: findCatalogSizeById(snapshot.catalog, id)?.experts_gb, engineVersion: snapshot.engine?.version ?? snapshot.installed?.engine?.version ?? null });
 
   function installedInfo(info, catalog) {
     if (!info) return info;
+    let cachedRepo;
+    const getRepo = () => (cachedRepo ??= repo());
     return {
       ...info,
       models: (info.models ?? []).map(entry => {
-        const cfg = /^strata-[a-z0-9_.-]+\.json$/i.test(entry.config ?? '') ? readJson(entry.configPath ?? join(repo(), entry.config)) : {};
+        const cfg = STRATA_CONFIG_FILE_RE.test(entry.config ?? '') ? readJson(entry.configPath ?? join(getRepo(), entry.config)) : {};
         return {
           ...entry, ...(packaged ? { kv: savedKv(cfg, entry.model, catalog) } : {}),
           ...inspectInstalledEntry(entry, cfg, info, instances),
@@ -207,7 +261,7 @@ export function createNativeControl({ directory, requests = () => [], changed = 
     if (closing) return state();
     const maybeResumeAfterUpdate = () => {
       if (updateResumeTriggered || !existsSync(resumePath)) return false;
-      if (!snapshot.available || instances.size || externalRunning().length || [...jobs.values()].some(j => j.state === 'running')) return false;
+      if (!snapshot.available || instances.size || externalRunning().length || hasRunningJob()) return false;
       updateResumeTriggered = true;
       const snap = consumeUpdateResume();
       if (!snap) return false;
@@ -219,7 +273,7 @@ export function createNativeControl({ directory, requests = () => [], changed = 
       if (maybeResumeAfterUpdate()) return true;
       if (autoLoadTriggered || preferences.autoLoadLastModel !== true) return false;
       const last = preferences.lastLoaded;
-      if (!last?.model || !snapshot.available || instances.size || externalRunning().length || [...jobs.values()].some(j => j.state === 'running')) return false;
+      if (!last?.model || !snapshot.available || instances.size || externalRunning().length || hasRunningJob()) return false;
       const installed = snapshot.installed?.models?.find(m => m.model === last.model && m.ready);
       if (!installed || engineRefusal(snapshot.catalog, last.model, snapshot.engineInfo)) return false;
       autoLoadTriggered = true;
@@ -234,7 +288,16 @@ export function createNativeControl({ directory, requests = () => [], changed = 
           ? await (async () => { const s = await tool('strata_status', { hardware: true }); const c = await tool('strata_models').catch(error => ({ families: [], contexts: [], recommendation: { family: null, model: null }, context_note: '', error: error.message })); return [c, s]; })()
           : await Promise.all([tool('strata_models'), tool('strata_status', { hardware: true })]);
         let visionReader = false;
-        if (packaged) { try { const e = await control.engine(); const root = e?.engine?.root ?? (e?.engine?.exe ? dirname(e.engine.exe) : ''); visionReader = !!root && ['strata-vision', 'strata-vision.exe'].some(n => existsSync(join(root, n))); } catch{visionReader=snapshot.visionReader===true;} }
+        if (packaged) {
+          try {
+            let root = status.installed?.engine?.folder ?? '';
+            if (!root) {
+              const e = await control.engine();
+              root = e?.engine?.root ?? (e?.engine?.exe ? dirname(e.engine.exe) : '');
+            }
+            visionReader = !!root && VISION_READER_BINS.some(n => existsSync(join(root, n)));
+          } catch { visionReader = snapshot.visionReader === true; }
+        }
         const markImages = c => markPictures(c, visionReader);
         const enrichedCatalog = markLocalFilesOnDisk(markEngine(packaged ? markImages(catalog) : catalog, status.engine), currentModelsFolder());
         snapshot = {
@@ -247,7 +310,7 @@ export function createNativeControl({ directory, requests = () => [], changed = 
           ...(packaged ? { packaged: true, installDir: status.installDir, engine: status.engine, installerError: status.installerError } : {}),
         };
         lastRead = Date.now(); everRead = true; failedReads = 0;
-        if (status.install?.running && ![...jobs.values()].some(j => j.state === 'running')) begin('install', j => watchInstall(j, status.install));
+        if (status.install?.running && !hasRunningJob()) begin('install', j => watchInstall(j, status.install));
         maybeAutoLoadLastModel();
       } catch (error) {
         failedReads++;
@@ -274,9 +337,15 @@ export function createNativeControl({ directory, requests = () => [], changed = 
     const choice=args.drafting??(dflash2Served===true?'auto':undefined);if(packaged&&typeof choice==='string'&&typeof control.draftingPlan==='function'){try{const size=snapshot.catalog?.families?.find(f=>f.family===args.family)?.sizes?.find(s=>s.model===args.model),here=snapshot.installed?.models?.find(m=>m.model===size?.id);const d=await control.draftingPlan({mode:choice,family:args.family??null,model:args.model??null,dataDir:here?.runDataFolder??snapshot.installed?.data_folder??null,...(unloadsRunning(args)?{unloading:true}:{})});if(d.needed||d.mtp_needed)return {...result,drafting:{needed:true,drafter:d.needed?'dflash2':'mtp',gb:d.needed?d.gb:d.mtp_gb,line:d.line,...(d.needed&&d.tuned===true?{tuned:true}:{})}};}catch{}}
     return result;
   }
-  function installArgs(args,confirm){const allowed=['family','model','context','vision','kv','gpu','gpus','backend','low_ram','port','gguf_dir','drafter','mtp'];const custom=customLabel(args.custom_label);args={...args,custom_label:custom};if(custom)allowed.push('custom_label');if(args.drafter===undefined&&args.drafting!==undefined||args.drafter===undefined&&dflash2Served===true){const d=resolveDrafter(args.drafting,args.family,dflash2Served,dflash2Split);if(d==='dflash2')args={...args,drafter:'dflash2'};else if(d==='off'&&args.mtp===undefined)args={...args,mtp:'off'};}const size=snapshot.catalog?.families?.find(f=>f.family===args.family)?.sizes?.find(s=>s.model===args.model);const existing=custom?undefined:snapshot.installed?.models?.find(m=>m.model===size?.id);if(args.gguf_dir===undefined&&existing?.ownGgufDir)args={...args,gguf_dir:existing.ownGgufDir};if(args.gguf_dir===undefined&&!existing?.ready&&size?.local_files_path&&existsSync(size.local_files_path))args={...args,gguf_dir:size.local_files_path};const own=args.data_dir===undefined?existing?.runDataFolder:undefined;const data=own??nativeDataDirectory(ownFilesDataFolder(args.data_dir??(args.gguf_dir?undefined:existing?.dataFolder)??preferences.downloadDirectory??modelsDirectory?.(),args));if(data&&packaged&&!args.data_dir&&!own)rememberDataFolder(controlSettingsFile(),data);return {...(data?{data_dir:data}:{}),...Object.fromEntries(allowed.filter(k=>args[k]!==undefined).map(k=>[k,args[k]])),...(/^\d{1,2}$/.test(String(args.gpus??''))?{gpu:Number(args.gpus),gpus:undefined}:{}),...(packaged&&args.vision===undefined&&!isHy4Family(args.family)&&!isInklingFamily(args.family)?{vision:'no'}:{}),confirm};}
+  function installArgs(args,confirm){const custom=customLabel(args.custom_label);args={...args,custom_label:custom};if(args.drafter===undefined&&args.drafting!==undefined||args.drafter===undefined&&dflash2Served===true){const d=resolveDrafter(args.drafting,args.family,dflash2Served,dflash2Split);if(d==='dflash2')args={...args,drafter:'dflash2'};else if(d==='off'&&args.mtp===undefined)args={...args,mtp:'off'};}const size=snapshot.catalog?.families?.find(f=>f.family===args.family)?.sizes?.find(s=>s.model===args.model);const existing=custom?undefined:snapshot.installed?.models?.find(m=>m.model===size?.id);if(args.gguf_dir===undefined&&existing?.ownGgufDir)args={...args,gguf_dir:existing.ownGgufDir};if(args.gguf_dir===undefined&&!existing?.ready&&size?.local_files_path&&existsSync(size.local_files_path))args={...args,gguf_dir:size.local_files_path};const own=args.data_dir===undefined?existing?.runDataFolder:undefined;const data=own??nativeDataDirectory(ownFilesDataFolder(args.data_dir??(args.gguf_dir?undefined:existing?.dataFolder)??preferences.downloadDirectory??modelsDirectory?.(),args));if(data&&packaged&&!args.data_dir&&!own)rememberDataFolder(controlSettingsFile(),data);const picked={};for(let i=0;i<INSTALL_ALLOWED_KEYS.length;i++){const k=INSTALL_ALLOWED_KEYS[i];if(args[k]!==undefined)picked[k]=args[k];}if(custom&&args.custom_label!==undefined)picked.custom_label=args.custom_label;return {...(data?{data_dir:data}:{}),...picked,...(SINGLE_GPU_INDEX_RE.test(String(args.gpus??''))?{gpu:Number(args.gpus),gpus:undefined}:{}),...(packaged&&args.vision===undefined&&!isHy4Family(args.family)&&!isInklingFamily(args.family)?{vision:'no'}:{}),confirm};}
 
-  function externalRunning() { return Array.isArray(snapshot.external) ? snapshot.external.filter(s => ![...instances.values()].some(i => i.port === s.port)) : []; }
+  function externalRunning() {
+    if (!Array.isArray(snapshot.external) || !snapshot.external.length) return [];
+    if (!instances.size) return snapshot.external.slice();
+    const activePorts = new Set();
+    for (const inst of instances.values()) activePorts.add(inst.port);
+    return snapshot.external.filter(s => !activePorts.has(s.port));
+  }
 
   async function install(job,args){
     if(ready)await ready.catch(()=>{});
@@ -374,10 +443,10 @@ export function createNativeControl({ directory, requests = () => [], changed = 
     const fam=snapshot.catalog?.families?.find(f=>f.sizes?.some(s=>s.id===args.model)),size=fam?.sizes?.find(s=>s.id===args.model);
     if(!fam||!size)return;
     job.summary='Downloading the MTP drafter…';emit();
-    const native=(()=>{const a=(config.args??[]).map(String),i=a.indexOf('--native');return i>=0?(a[i+1]??''):'';})();
+    const native = argFlagValue(config.args, '--native');
     try{
       await install(job,{family:fam.family,model:size.model,drafter:'mtp',vision:args.vision??(config.vision?'yes':'no'),...(native?{gguf_dir:dirname(native)}:{})});
-      const layer=(()=>{const a=(config.args??[]).map(String),i=a.indexOf('--mtp');return i>=0?(a[i+1]??''):'';})();
+      const layer = argFlagValue(config.args, '--mtp');
       if(layer&&!existsSync(join(layer,'experts.bin'))&&!existsSync(join(dirname(layer),'mtp-q2_0.gguf'))){if(job.state==='running'){job.drafterNote=MTP_OFFLINE_NOTE;emit();}return false;}
       return true;
     }catch{if(job.state==='running'){job.drafterNote='The MTP drafter could not be downloaded.';emit();}return false;}
@@ -398,12 +467,6 @@ export function createNativeControl({ directory, requests = () => [], changed = 
   }
   async function noteDrafting(job,instance,key){ return readDraftingNote(fetcher, job, instance, key, SPLIT_FELL_BACK); }
 
-  const PICTURES_WORDS={download:'Downloading the picture files (0.9 GB, once)…',check:'Checking the picture files…',loading:'Loading the model…',
-    offline:'No internet connection: the model is loaded without picture reading. Load it again when you are online.',
-    disk:'There is not enough free disk space for the picture files, so the model is loaded without picture reading.',
-    failed:'The picture files could not be downloaded, so the model is loaded without picture reading. Try again later.',
-    gone:'The picture files are missing, so the model is loaded without picture reading.'};
-  const PLAIN_PICTURE_CODES=['offline','disk','failed','checksum','unsupported','no_reader'];
   const { ensurePictures, picturesOnly } = createPicturesManager({
     packaged, control, repo, getSnapshot: () => snapshot, getPreferences: () => preferences,
     modelsDirectory, nativeDataDirectory, writeModelConfig, recordFile, checkedSettingsConfig,
@@ -437,8 +500,15 @@ export function createNativeControl({ directory, requests = () => [], changed = 
     if (slot.cancelled) return;
     const { id, apiModelId, fingerprint, wasDefault, key, work, configPath, py } = slot;
     const instance={id,apiModelId,fingerprint,loadArgs:normalizeLoadArgs(args,cfg.port),context:entry.context??0,aliases:cfg.aliases??[],arch:isHy4(cfg)?'hy4flash':isInkling(cfg)?'inkling2_loop':(cfg.arch??null),vision:isHy4(cfg)?!!hy4VisionShard(cfg):isInkling(cfg)?!!inklingVisionShard(cfg):!!cfg.vision,resourceProfile:cfg.ui_resource_profile??null,model:args.model,...(entry.custom===true?{custom:true}:{}),label:((entry.custom===true&&(entry.display_name||entry.model_name))||friendlyModelName(snapshot.catalog,args.model))??entry.model_name??args.model,port:cfg.port,gpus:Array.isArray(cfg.gpu)?cfg.gpu:cfg.gpu===undefined?[]:[cfg.gpu],status:'loading',phase:'loading',parallel:cfg.parallel??1,mcpServers:cfg.mcp_servers??cfg.mcpServers??{},mcpTimeoutS:cfg.mcp_timeout_s??null,key,configPath,loadedAt:new Date().toISOString(),metrics:null,error:null,...(picturesNote?{picturesNote}:{})};
-    const sharedWith = instance.gpus.length ? [...instances.values()].find(i => i.id !== id && i.status !== 'error' && i.model !== args.model && i.gpus.some(g => instance.gpus.includes(g))) : null;
-    const sharedGpu = sharedWith ? instance.gpus.find(g => sharedWith.gpus.includes(g)) : null;
+    let sharedWith = null, sharedGpu = null;
+    if (instance.gpus.length) {
+      const myGpus = new Set(instance.gpus);
+      for (const inst of instances.values()) {
+        if (inst.id === id || inst.status === 'error' || inst.model === args.model) continue;
+        const hit = inst.gpus.find(g => myGpus.has(g));
+        if (hit !== undefined) { sharedWith = inst; sharedGpu = hit; break; }
+      }
+    }
     const sharedGpuLabel = Number.isFinite(Number(sharedGpu)) ? Number(sharedGpu) + 1 : sharedGpu;
     const sharedSentence = sharedWith ? `GPU ${sharedGpuLabel} is already used by ${sharedWith.label}, so this model did not fit there. Load it on another GPU, or unload ${sharedWith.label} first.` : null;
     let proc = null, retried = null, startWait = null, adopted = false;
@@ -463,7 +533,8 @@ export function createNativeControl({ directory, requests = () => [], changed = 
       instance.status='ready';instance.phase='idle';await noteDrafting(job,instance,key);
       const rolePatch = args.gpuRoles !== undefined ? { gpu: cfg.gpu, gpu_order: cfg.gpu_order, gpu_none: cfg.gpu_none, gpu_roles: cfg.gpu_roles, gpu_cards: cfg.gpu_cards, hip_ordinal: undefined, gpus_asked: true } : null;
       if(resources||rolePatch||args.vision!==undefined||args.contextChosen===true||JSON.stringify(cfg[USER_KEY]??null)!==JSON.stringify(config[USER_KEY]??null)){
-        writeModelConfig(record(args.model).path,{...savedNow(record(args.model).path,config),...(resources?{...resources,ui_resource_profile:args.resourceProfile}:{}),...(rolePatch??{}),...visionPreferences,...(args.contextChosen===true?{ui_context_chosen:true}:{}),...(cfg[USER_KEY]?{[USER_KEY]:cfg[USER_KEY]}:{})});
+        const modelPath = recordFile(args.model).path;
+        writeModelConfig(modelPath,{...savedNow(modelPath,config),...(resources?{...resources,ui_resource_profile:args.resourceProfile}:{}),...(rolePatch??{}),...visionPreferences,...(args.contextChosen===true?{ui_context_chosen:true}:{}),...(cfg[USER_KEY]?{[USER_KEY]:cfg[USER_KEY]}:{})});
       }
       emit(); ensurePoll(); noteLastLoaded(args); instance.parallelNote = parallelNote;
       return { summary: retried ? `${instance.label} is ready, after a second try: ${retried.words}` : `${instance.label} is ready.${parallelNote ? ' ' + parallelNote : ''}${picturesNote ? ' ' + picturesNote : ''}`, instanceId: id };
@@ -553,7 +624,7 @@ export function createNativeControl({ directory, requests = () => [], changed = 
   });
   const { planModelsFolder, startModelsFolder, interruptedMove, finishInterruptedMove, leaveInterruptedMove, localPreview } = folderMgr;
 
-  const publicState = () => { const value = state(); value.jobs = value.jobs.map(({ process, engineAbort, rawResult, ...job }) => job); return value; };
+  const publicState = () => state();
   return {
     state: publicState, hasPendingResume: () => existsSync(resumePath), writeUpdateResume,
     ramReserve, saveRamReserve, modelPort, saveModelPort, promptCacheSpread, savePromptCacheSpread,
@@ -562,7 +633,7 @@ export function createNativeControl({ directory, requests = () => [], changed = 
     refresh, localPreview, configure, setDownloadDirectory, planModelsFolder, startModelsFolder, interruptedMove, finishInterruptedMove, leaveInterruptedMove,
     plan, settings, save, settingsFile, openSettingsFile, operation, dismissRestart, cancel, unload, resolveInstance, poll,
     hasPollTimer: () => health.hasPollTimer(), hasMcpClient: () => mcp.hasMcpClient(),
-    logs: () => logs.slice(), benchmarkReport: () => readJson(join(directory, 'native-benchmark.json'), null),
+    logs: readLogs, benchmarkReport: () => readJson(join(directory, 'native-benchmark.json'), null),
     setDefault(id) { defaultId = resolveInstance(id).id; emit(); return publicState(); },
     hasLive: () => health.hasLive(), hasActiveWork: () => health.hasActiveWork(), readyInstances: () => health.readyInstances(),
     defaultInstanceId: () => defaultId, close,

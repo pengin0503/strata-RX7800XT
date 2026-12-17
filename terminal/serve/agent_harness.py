@@ -54,6 +54,19 @@ _DEBUG_HARD_RE = re.compile(r"(?:traceback|segfault|deadlock|race condition|asse
 _CODE_SINGLE_RE = re.compile(r"(?:```|def\s+\w+\(|class\s+\w+|function\s+\w+|\b(?:implement|refactor|unit\s*test|python|rust|typescript)\b|実装|リファクタ|コードを書)", re.IGNORECASE)
 _LONG_DOC_QA_RE = re.compile(r"(?:\b(?:summarize|summary|document|paper|report|spec|transcript)\b|要約|ドキュメント|長文|論文|仕様書)", re.IGNORECASE)
 _READONLY_TOOLS = frozenset({"read_file", "grep", "ls", "list_dir", "find"})
+_BOOL_STRINGS = frozenset({"true", "false", "1", "0"})
+_BOOL_TRUE_STRINGS = frozenset({"true", "1"})
+_CLOSE_BRACKETS = frozenset({"}", "]"})
+_COMBINATOR_KEYS = frozenset({"oneOf", "anyOf"})
+_PARAM_CLOSE_TAG = "</parameter>"
+_PARAM_CLOSE_LEN = len(_PARAM_CLOSE_TAG)
+_PARAM_OPEN_PREFIX = "<parameter="
+_CANONICAL_JSON_ENCODE = json.JSONEncoder(
+    sort_keys=True,
+    separators=(",", ":"),
+    ensure_ascii=False,
+    allow_nan=False,
+).encode
 
 
 class GuardAction(str, Enum):
@@ -127,73 +140,114 @@ def _sanitize_json_value(obj: Any) -> Any:
 
 
 def canonical_json(obj: Any) -> str:
-    return json.dumps(
-        _sanitize_json_value(obj),
-        sort_keys=True,
-        separators=(",", ":"),
-        ensure_ascii=False,
-        allow_nan=False,
-    )
+    try:
+        return _CANONICAL_JSON_ENCODE(obj)
+    except ValueError:
+        return _CANONICAL_JSON_ENCODE(_sanitize_json_value(obj))
+
+
+def _clone_json_value(val: Any) -> Any:
+    if val is None or isinstance(val, (str, int, float, bool)):
+        return val
+    if isinstance(val, dict):
+        return {k: _clone_json_value(v) for k, v in val.items()}
+    if isinstance(val, list):
+        return [_clone_json_value(v) for v in val]
+    return copy.deepcopy(val)
 
 
 def _strip_combinators(node: Any) -> Any:
     if not isinstance(node, dict):
-        return node
-    if isinstance(node.get("properties"), dict):
-        node.pop("oneOf", None)
-        node.pop("anyOf", None)
-        for k, v in list(node["properties"].items()):
-            node["properties"][k] = _strip_combinators(v)
-    if isinstance(node.get("items"), dict):
-        node["items"] = _strip_combinators(node["items"])
-    return node
+        return _clone_json_value(node)
+    has_props = isinstance(node.get("properties"), dict)
+    out: dict[str, Any] = {}
+    for k, v in node.items():
+        if has_props and k in _COMBINATOR_KEYS:
+            continue
+        if k == "properties" and has_props:
+            out[k] = {pk: _strip_combinators(pv) for pk, pv in v.items()}
+        elif k == "items" and isinstance(v, dict):
+            out[k] = _strip_combinators(v)
+        else:
+            out[k] = _clone_json_value(v)
+    return out
 
 
 def sanitize_tool_schema(schema: dict[str, Any]) -> dict[str, Any]:
     """Guard llama.cpp#33897: strip root oneOf/anyOf alongside properties."""
     if not isinstance(schema, dict):
         return {}
-    cleaned = copy.deepcopy(schema)
-    if cleaned.get("type") == "function" and isinstance(cleaned.get("function"), dict) and isinstance(cleaned["function"].get("parameters"), dict):
-        cleaned["function"]["parameters"] = _strip_combinators(cleaned["function"]["parameters"])
+    if schema.get("type") == "function" and isinstance(schema.get("function"), dict) and isinstance(schema["function"].get("parameters"), dict):
+        cleaned = _clone_json_value(schema)
+        cleaned["function"]["parameters"] = _strip_combinators(schema["function"]["parameters"])
         return cleaned
-    return _strip_combinators(cleaned)
+    return _strip_combinators(schema)
 
 
 def coerce_arguments(args: dict[str, Any], schema: dict[str, Any] | None = None) -> dict[str, Any]:
-    props = {}
+    props: Any = None
     if isinstance(schema, dict):
-        if isinstance(schema.get("properties"), dict):
-            props = schema["properties"]
-        elif isinstance(schema.get("function"), dict) and isinstance(schema["function"].get("parameters"), dict):
-            props = schema["function"]["parameters"].get("properties") or {}
+        sp = schema.get("properties")
+        if isinstance(sp, dict):
+            props = sp
+        else:
+            fn = schema.get("function")
+            if isinstance(fn, dict):
+                params = fn.get("parameters")
+                if isinstance(params, dict):
+                    props = params.get("properties")
+    if not isinstance(props, dict) or not props:
+        return dict(args)
     out: dict[str, Any] = {}
     for k, v in args.items():
-        ps = props.get(k) if isinstance(props, dict) else None
-        t = ps.get("type") if isinstance(ps, dict) else None
-        types = [t] if isinstance(t, str) else (t if isinstance(t, list) else [])
         if isinstance(v, str):
-            s = v.strip()
-            if "integer" in types and _INT_LITERAL_RE.match(s):
-                try:
-                    out[k] = int(s)
-                    continue
-                except ValueError:
-                    pass
-            if "number" in types and _FLOAT_LITERAL_RE.match(s):
-                fval = float(s)
-                if math.isfinite(fval):
-                    try:
-                        out[k] = int(s) if _INT_LITERAL_RE.match(s) else fval
-                        continue
-                    except ValueError:
-                        out[k] = fval
-                        continue
-            if "boolean" in types:
-                sl = s.lower()
-                if sl in ("true", "false", "1", "0"):
-                    out[k] = sl in ("true", "1")
-                    continue
+            ps = props.get(k)
+            if isinstance(ps, dict):
+                t = ps.get("type")
+                if isinstance(t, str):
+                    s = v.strip()
+                    if t == "integer" and _INT_LITERAL_RE.match(s):
+                        try:
+                            out[k] = int(s)
+                            continue
+                        except ValueError:
+                            pass
+                    elif t == "number" and _FLOAT_LITERAL_RE.match(s):
+                        fval = float(s)
+                        if math.isfinite(fval):
+                            try:
+                                out[k] = int(s) if _INT_LITERAL_RE.match(s) else fval
+                                continue
+                            except ValueError:
+                                out[k] = fval
+                                continue
+                    elif t == "boolean":
+                        sl = s.lower()
+                        if sl in _BOOL_STRINGS:
+                            out[k] = sl in _BOOL_TRUE_STRINGS
+                            continue
+                elif isinstance(t, list) and t:
+                    s = v.strip()
+                    if "integer" in t and _INT_LITERAL_RE.match(s):
+                        try:
+                            out[k] = int(s)
+                            continue
+                        except ValueError:
+                            pass
+                    if "number" in t and _FLOAT_LITERAL_RE.match(s):
+                        fval = float(s)
+                        if math.isfinite(fval):
+                            try:
+                                out[k] = int(s) if _INT_LITERAL_RE.match(s) else fval
+                                continue
+                            except ValueError:
+                                out[k] = fval
+                                continue
+                    if "boolean" in t:
+                        sl = s.lower()
+                        if sl in _BOOL_STRINGS:
+                            out[k] = sl in _BOOL_TRUE_STRINGS
+                            continue
         out[k] = v
     return out
 
@@ -227,15 +281,17 @@ def _stdlib_repair_json(raw: str) -> Any:
             stack.append("}")
         elif ch == "[":
             stack.append("]")
-        elif ch in ("}", "]") and stack and stack[-1] == ch:
+        elif ch in _CLOSE_BRACKETS and stack and stack[-1] == ch:
             stack.pop()
     if in_str:
         text += '\\"' if esc else '"'
-    text = _TRAILING_COMMA_RE.sub(r"\1", text + "".join(reversed(stack)))
+    if stack:
+        text += "".join(reversed(stack))
+    text = _TRAILING_COMMA_RE.sub(r"\1", text)
     return json.loads(text)
 
 
-def repair_json_arguments(raw: str | dict[str, Any], schema: dict[str, Any] | None = None) -> tuple[dict[str, Any], str]:
+def _parse_json_arguments(raw: str | dict[str, Any]) -> dict[str, Any]:
     if isinstance(raw, dict):
         parsed: Any = dict(raw)
     elif isinstance(raw, str):
@@ -261,6 +317,11 @@ def repair_json_arguments(raw: str | dict[str, Any], schema: dict[str, Any] | No
         raise ValueError("Unsupported arguments type")
     if not isinstance(parsed, dict):
         raise ValueError("Tool arguments must be a JSON object")
+    return parsed
+
+
+def repair_json_arguments(raw: str | dict[str, Any], schema: dict[str, Any] | None = None) -> tuple[dict[str, Any], str]:
+    parsed = _parse_json_arguments(raw)
     coerced = coerce_arguments(parsed, schema)
     return coerced, canonical_json(coerced)
 
@@ -280,18 +341,19 @@ def _strip_layout_newlines(val: str) -> str:
 def parse_qwen4_xml_parameters(body: str) -> dict[str, str]:
     params: dict[str, str] = {}
     pos = 0
-    while pos < len(body):
+    n = len(body)
+    while pos < n:
         m = _XML_PARAM_TAG_RE.search(body, pos)
         if not m:
             break
         name = m.group(1)
         vs = m.end()
-        ce = body.find("</parameter>", vs)
+        ce = body.find(_PARAM_CLOSE_TAG, vs)
         if ce == -1:
             params[name] = _strip_layout_newlines(body[vs:])
             break
         params[name] = _strip_layout_newlines(body[vs:ce])
-        pos = ce + len("</parameter>")
+        pos = ce + _PARAM_CLOSE_LEN
     return params
 
 
@@ -300,15 +362,15 @@ def repair_swallowed_arguments(args: dict[str, Any]) -> tuple[dict[str, Any], bo
     fixed: dict[str, Any] = {}
     reparsed = False
     for k, v in args.items():
-        if isinstance(v, str) and _LEAKED_PARAM_MARKER_RE.search(v):
-            ci = v.find("</parameter>")
+        if isinstance(v, str) and "<" in v and _LEAKED_PARAM_MARKER_RE.search(v):
+            ci = v.find(_PARAM_CLOSE_TAG)
             if ci == -1:
                 return {}, False, f"llama.cpp#33752 guard: unrecoverable leaked tag in '{k}'"
             first_v = _strip_layout_newlines(v[:ci])
-            rem = v[ci + len("</parameter>") :]
+            rem = v[ci + _PARAM_CLOSE_LEN :]
             fixed[k] = first_v
             if rem.strip():
-                if not rem.lstrip().startswith("<parameter="):
+                if not rem.lstrip().startswith(_PARAM_OPEN_PREFIX):
                     return {}, False, f"llama.cpp#33752 guard: malformed remainder in '{k}'"
                 extra = parse_qwen4_xml_parameters(rem)
                 if not extra:
@@ -332,18 +394,20 @@ def guard_tool_calls(
         return ToolCallGuardResult(tool_calls=[], rejected=True, rejection_reason="finish_reason == 'length': truncated tool calls rejected unexecuted", cleaned_content=content)
 
     schemas = schemas_by_name or {}
-    calls = copy.deepcopy(tool_calls or [])
+    calls: list[Any] = list(tool_calls) if tool_calls else []
     recovered = False
     reparsed_any = False
     cleaned = content
 
     # llama.cpp#30078: recover <tool_call> leaked into plain content when finish_reason == "stop"
     if not calls and finish_reason == "stop" and content and "<tool_call>" in content:
-        code_spans = [(m.start(), m.end()) for m in _FENCED_CODE_RE.finditer(content)]
+        code_spans = [(m.start(), m.end()) for m in _FENCED_CODE_RE.finditer(content)] if "```" in content else []
         remove_spans: list[tuple[int, int]] = []
         for idx, m in enumerate(_TOOL_CALL_BLOCK_RE.finditer(content)):
-            if any(not (m.end() <= s or m.start() >= e) for s, e in code_spans):
-                continue
+            if code_spans:
+                ms, me = m.start(), m.end()
+                if any(not (me <= s or ms >= e) for s, e in code_spans):
+                    continue
             inner = m.group(1).strip()
             xm = _XML_FUNC_RE.search(inner)
             if xm:
@@ -351,7 +415,7 @@ def guard_tool_calls(
                 raw_args: Any = parse_qwen4_xml_parameters(xm.group(2))
             else:
                 try:
-                    pl, _ = repair_json_arguments(inner)
+                    pl = _parse_json_arguments(inner)
                     fn_name = str(pl.get("name", "")).strip()
                     raw_args = pl.get("arguments", {})
                 except ValueError:
@@ -370,13 +434,16 @@ def guard_tool_calls(
             cleaned = "".join(pieces).strip()
 
     normalized_calls: list[dict[str, Any]] = []
-    for tc in calls:
-        if not isinstance(tc, dict):
+    for raw_tc in calls:
+        if not isinstance(raw_tc, dict):
             return ToolCallGuardResult(tool_calls=[], rejected=True, rejection_reason="Malformed tool call entry", cleaned_content=cleaned)
-        fn = tc.get("function")
-        if fn is None:
-            fn = {}
-        if not isinstance(fn, dict):
+        tc = dict(raw_tc)
+        raw_fn = tc.get("function")
+        if raw_fn is None:
+            fn: dict[str, Any] = {}
+        elif isinstance(raw_fn, dict):
+            fn = dict(raw_fn)
+        else:
             return ToolCallGuardResult(tool_calls=[], rejected=True, rejection_reason="Malformed tool call function payload", cleaned_content=cleaned)
         name = str(fn.get("name", "")).strip()
         schema = schemas.get(name)
@@ -384,7 +451,7 @@ def guard_tool_calls(
         if raw_args_val is None:
             raw_args_val = {}
         try:
-            args_dict, _ = repair_json_arguments(raw_args_val, schema=None)
+            args_dict = _parse_json_arguments(raw_args_val)
         except ValueError as exc:
             return ToolCallGuardResult(tool_calls=[], rejected=True, rejection_reason=str(exc), cleaned_content=cleaned)
         fixed_args, was_reparsed, err = repair_swallowed_arguments(args_dict)
@@ -429,6 +496,7 @@ class StuckDetector:
         self.max_hashes_per_file = max(1, int(max_hashes_per_file)) if _is_finite_number(max_hashes_per_file) else DEFAULT_MAX_HASHES_PER_FILE
         self._call_counts: dict[str, int] = {}
         self._file_hashes: dict[str, deque[str]] = {}
+        self._file_hash_pos: dict[str, tuple[dict[str, int], int]] = {}
         self._locked_effort: str | None = None
 
     def record_tool_call(self, tool_name: str, arguments: dict[str, Any]) -> StuckCheckResult:
@@ -452,21 +520,29 @@ class StuckDetector:
         if path in self._file_hashes:
             hist = self._file_hashes.pop(path)
             self._file_hashes[path] = hist
+            pos_map, seq = self._file_hash_pos[path]
         else:
             while len(self._file_hashes) >= self.max_tracked_files:
-                self._file_hashes.pop(next(iter(self._file_hashes)))
+                evicted_path = next(iter(self._file_hashes))
+                self._file_hashes.pop(evicted_path)
+                self._file_hash_pos.pop(evicted_path, None)
             hist = deque(maxlen=self.max_hashes_per_file)
             self._file_hashes[path] = hist
-        prev_idx = -1
-        for i in range(len(hist) - 1, -1, -1):
-            if hist[i] == digest:
-                prev_idx = i
-                break
-        if prev_idx != -1:
-            cycle_len = len(hist) - prev_idx
-            hist.append(digest)
-            return StuckCheckResult(GuardAction.HALT, f"Circular edit detected on '{path}' (H_t == H_{{t-{cycle_len}}})", digest=digest, cycle_length=cycle_len)
+            pos_map = {}
+            seq = 0
+
+        prev_seq = pos_map.get(digest)
+        if len(hist) == self.max_hashes_per_file:
+            oldest = hist[0]
+            if pos_map.get(oldest) == seq - self.max_hashes_per_file:
+                del pos_map[oldest]
         hist.append(digest)
+        pos_map[digest] = seq
+        self._file_hash_pos[path] = (pos_map, seq + 1)
+
+        if prev_seq is not None:
+            cycle_len = seq - prev_seq
+            return StuckCheckResult(GuardAction.HALT, f"Circular edit detected on '{path}' (H_t == H_{{t-{cycle_len}}})", digest=digest, cycle_length=cycle_len)
         return StuckCheckResult(GuardAction.ALLOW, "ok", digest=digest)
 
     def check_reasoning_effort(self, effort: str | None) -> StuckCheckResult:
@@ -499,21 +575,43 @@ def compact_tool_output(
         return text
 
     lines = text.splitlines()
-    keep_idx: set[int] = set(range(min(15, len(lines)))) | set(range(max(0, len(lines) - 25), len(lines)))
-    for i, line in enumerate(lines):
-        if _ERROR_LINE_RE.search(line) or _FILE_LINE_ANCHOR_RE.search(line):
-            for j in range(max(0, i - 1), min(len(lines), i + 2)):
-                keep_idx.add(j)
+    n_lines = len(lines)
+    keep = bytearray(n_lines)
+    head_end = min(15, n_lines)
+    tail_start = max(0, n_lines - 25)
+    for i in range(head_end):
+        keep[i] = 1
+    for i in range(tail_start, n_lines):
+        keep[i] = 1
+
+    # Interior head [0..13] and interior tail [tail_start+1..n_lines-1] already have
+    # themselves and both neighbors marked; only scan lines whose [i-1..i+1] can add new marks.
+    scan_start = max(0, head_end - 1)
+    scan_end = min(n_lines, tail_start + 1)
+    if scan_start < scan_end:
+        err_search = _ERROR_LINE_RE.search
+        anchor_search = _FILE_LINE_ANCHOR_RE.search
+        for i in range(scan_start, scan_end):
+            line = lines[i]
+            if err_search(line) or anchor_search(line):
+                if i > 0:
+                    keep[i - 1] = 1
+                keep[i] = 1
+                if i + 1 < n_lines:
+                    keep[i + 1] = 1
 
     out_lines: list[str] = []
     prev = -1
-    for i in sorted(keep_idx):
-        if prev != -1 and i > prev + 1:
-            out_lines.append(f"... [{i - prev - 1} lines compacted deterministically] ...")
-        out_lines.append(lines[i])
-        prev = i
+    kept_count = 0
+    for i, flag in enumerate(keep):
+        if flag:
+            if prev != -1 and i > prev + 1:
+                out_lines.append(f"... [{i - prev - 1} lines compacted deterministically] ...")
+            out_lines.append(lines[i])
+            prev = i
+            kept_count += 1
 
-    footer = f"\n[strata-compact: orig_chars={len(text)}, kept_lines={len(keep_idx)}/{len(lines)}"
+    footer = f"\n[strata-compact: orig_chars={len(text)}, kept_lines={kept_count}/{n_lines}"
     if spool_path:
         footer += f", full_log={spool_path}"
     footer += "]"
@@ -600,7 +698,7 @@ class ThinkingBudgetController:
             regime, soft, reason = ThinkingRegime.LONG_DOC_QA, 2048, "Long-document QA regime"
         elif _CODE_SINGLE_RE.search(prompt_text) or _DEBUG_HARD_RE.search(prompt_text):
             regime, soft, reason = ThinkingRegime.CODE_SINGLE, 8192, "Single-turn coding regime"
-        elif _JA_CHAR_RE.search(prompt_text):
+        elif not prompt_text.isascii() and _JA_CHAR_RE.search(prompt_text):
             regime, soft, reason = ThinkingRegime.JA_CHAT, 1024, "Japanese chat regime"
         else:
             regime, soft, reason = ThinkingRegime.CODE_SINGLE, 4096, "Default technical regime"

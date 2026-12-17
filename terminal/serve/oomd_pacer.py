@@ -74,11 +74,20 @@ def manager_cgroup(cgroup_text: str | None = None) -> str | None:
 def kill_limit_percent(show_text: str) -> float | None:
     """The kill limit in percent from `systemctl show user@UID.service -p ManagedOOMMemoryPressure -p ManagedOOMMemoryPressureLimit`,
     or None when the manager is not set to kill. A limit that is 0 (unset) is oomd's default, 60 %."""
-    values = dict(line.split("=", 1) for line in show_text.splitlines() if "=" in line)
-    if values.get("ManagedOOMMemoryPressure", "").strip() != "kill":
+    pressure_mode = ""
+    limit_str = "0"
+    for line in show_text.splitlines():
+        key, sep, val = line.partition("=")
+        if not sep:
+            continue
+        if key == "ManagedOOMMemoryPressure":
+            pressure_mode = val.strip()
+        elif key == "ManagedOOMMemoryPressureLimit":
+            limit_str = val.strip()
+    if pressure_mode != "kill":
         return None
     try:
-        raw = float(values.get("ManagedOOMMemoryPressureLimit", "0").strip() or 0)
+        raw = float(limit_str or 0)
     except ValueError:
         return None
     if not math.isfinite(raw):
@@ -147,10 +156,16 @@ def size_words(nbytes: int) -> str:
     nbytes = max(0, nbytes)
     return f"{nbytes / 1e9:.0f} GB" if nbytes >= 1e9 else f"{nbytes / 1e6:.0f} MB"
 _DONTNEED = getattr(os, "POSIX_FADV_DONTNEED", None)
+_HAS_POSIX_FADVISE = hasattr(os, "posix_fadvise")
+_DROP_OPEN_FLAGS = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
 
 
 _GGUF_MAGIC = b"GGUF"
 _GGUF_SCALAR = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8}   # GGUF v2/v3 metadata scalar sizes
+_GGUF_HDR_STRUCT = struct.Struct("<IQQ")
+_GGUF_U64_STRUCT = struct.Struct("<Q")
+_GGUF_U32_STRUCT = struct.Struct("<I")
+_GGUF_ARR_STRUCT = struct.Struct("<IQ")
 _PLE_TENSOR = b"per_layer_token_embd.weight"
 _GGUF_SPLIT_RE = re.compile(r"^(.*)-(\d{5})-of-(\d{5})\.gguf$")
 
@@ -219,7 +234,7 @@ def _gguf_has_tensor(path: Path, target: bytes = _PLE_TENSOR) -> bool:
             header = fh.read(24)
             if len(header) != 24 or header[:4] != _GGUF_MAGIC:
                 return False
-            version, n_tensors, n_kv = struct.unpack("<IQQ", header[4:])
+            version, n_tensors, n_kv = _GGUF_HDR_STRUCT.unpack(header[4:])
             if version not in (2, 3) or n_tensors == 0:
                 return False
             if n_kv * 12 > size - 24 or n_tensors * 24 > size - 24:
@@ -247,7 +262,7 @@ def _gguf_has_tensor(path: Path, target: bytes = _PLE_TENSOR) -> bool:
                     pos += n
 
             def skip_str() -> None:
-                (n,) = struct.unpack("<Q", read_exact(8))
+                (n,) = _GGUF_U64_STRUCT.unpack(read_exact(8))
                 skip_bytes(n)
 
             def skip_value(vtype: int, depth: int = 0) -> None:
@@ -256,7 +271,7 @@ def _gguf_has_tensor(path: Path, target: bytes = _PLE_TENSOR) -> bool:
                 elif vtype == 8:
                     skip_str()
                 elif vtype == 9 and depth < 4:
-                    et, count = struct.unpack("<IQ", read_exact(12))
+                    et, count = _GGUF_ARR_STRUCT.unpack(read_exact(12))
                     if et in _GGUF_SCALAR:
                         skip_bytes(count * _GGUF_SCALAR[et])
                     elif et == 8:
@@ -276,16 +291,16 @@ def _gguf_has_tensor(path: Path, target: bytes = _PLE_TENSOR) -> bool:
 
             for _ in range(n_kv):
                 skip_str()
-                (vt,) = struct.unpack("<I", read_exact(4))
+                (vt,) = _GGUF_U32_STRUCT.unpack(read_exact(4))
                 skip_value(vt)
             for _ in range(n_tensors):
-                (nlen,) = struct.unpack("<Q", read_exact(8))
+                (nlen,) = _GGUF_U64_STRUCT.unpack(read_exact(8))
                 if nlen == len(target):
                     if read_exact(nlen) == target:
                         return True
                 else:
                     skip_bytes(nlen)
-                (ndims,) = struct.unpack("<I", read_exact(4))
+                (ndims,) = _GGUF_U32_STRUCT.unpack(read_exact(4))
                 if ndims == 0 or ndims > 16:
                     return False
                 skip_bytes(ndims * 8 + 12)                   # shape (ndims * u64) + type (u32) + offset (u64)
@@ -365,11 +380,10 @@ def _same_file(a: Path, b: Path) -> bool:
 
 
 def _drop_cache(path: Path) -> bool:
-    if _DONTNEED is None or not hasattr(os, "posix_fadvise"):
+    if _DONTNEED is None or not _HAS_POSIX_FADVISE:
         return False
-    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
     try:
-        fd = os.open(path, flags)
+        fd = os.open(path, _DROP_OPEN_FLAGS)
     except OSError:
         return False
     try:
@@ -383,10 +397,11 @@ def _drop_cache(path: Path) -> bool:
 
 def _stat_value(cgroup_dir: Path, key: str) -> int | None:
     try:
-        for line in (cgroup_dir / "memory.stat").read_text(encoding="utf-8", errors="replace").splitlines():
-            name, _, value = line.partition(" ")
-            if name == key:
-                return int(value)
+        with open(cgroup_dir / "memory.stat", "r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                name, _, value = line.partition(" ")
+                if name == key:
+                    return int(value)
     except (OSError, ValueError):
         pass
     return None
@@ -401,9 +416,10 @@ def in_container(environ=None) -> bool:
 
 def _meminfo_bytes(prefix: str) -> int | None:
     try:
-        for line in Path("/proc/meminfo").read_text(encoding="utf-8", errors="replace").splitlines():
-            if line.startswith(prefix):
-                return int(line.split()[1]) * 1024
+        with open("/proc/meminfo", "r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                if line.startswith(prefix):
+                    return int(line.split()[1]) * 1024
     except (OSError, ValueError, IndexError):
         pass
     return None
@@ -438,30 +454,53 @@ def make_room(args, say=None, environ=None, *, found=None, drop=_drop_cache, cac
             cache = cache_of or _meminfo_cached
             fraction = ROOM_FREE_FRACTION_BOXED
         else:
-            cg = manager_cgroup()
-            if cg is None and found is None:
-                return why("no user manager cgroup")
-            cgroup_dir = CGROUP_ROOT / (cg or "").lstrip("/")
-            cache = (cache_of or (lambda: _stat_value(cgroup_dir, "file")))
+            if cache_of is not None:
+                cache = cache_of
+            else:
+                if guard is not None and isinstance(guard[0], Path):
+                    cgroup_dir = guard[0].parent
+                else:
+                    cg = manager_cgroup()
+                    if cg is None and found is None:
+                        return why("no user manager cgroup")
+                    cgroup_dir = CGROUP_ROOT / (cg or "").lstrip("/")
+                cache = lambda: _stat_value(cgroup_dir, "file")
             fraction = ROOM_FREE_FRACTION
         before = cache()
         if before is None or before < ROOM_MIN_CACHE:
             return why(f"file cache of the manager {before} < {ROOM_MIN_CACHE}")
         files = _arg_files(args)
         total = 0
-        for p in files:
-            try:
-                total += (sizes or (lambda q: q.stat().st_size))(p)
-            except OSError:
-                continue                                   # a broken link or a file that went away: not counted
+        cached_ids: dict[Path, tuple[int, int]] | None = None
+        if sizes is not None:
+            for p in files:
+                try:
+                    total += sizes(p)
+                except OSError:
+                    continue                               # a broken link or a file that went away: not counted
+        else:
+            cached_ids = {}
+            for p in files:
+                try:
+                    st = os.stat(p)
+                except OSError:
+                    continue                               # a broken link or a file that went away: not counted
+                total += st.st_size
+                cached_ids[p] = (st.st_dev, st.st_ino)
         free = (free_of or _mem_free)()
         if not files or total <= 0 or free is None or free >= fraction * total:
             return why(f"enough room: free {free}, files {len(files)}, bytes {total}")
         kept = ple_table_file(args)
         kept_id = _file_id(kept) if kept is not None else None
         for p in files:
-            if kept is not None and (p == kept or _file_id(p) == kept_id):
-                continue                                   # the engine reads the table through the cache at its start: dropping it costs a cold read of its whole size (GB10, 26.8 GiB: +48 s)
+            if kept is not None:
+                if p == kept:
+                    continue                               # the engine reads the table through the cache at its start: dropping it costs a cold read of its whole size (GB10, 26.8 GiB: +48 s)
+                pid_key = cached_ids.get(p) if cached_ids is not None else _file_id(p)
+                if pid_key is None:
+                    pid_key = _file_id(p)
+                if pid_key == kept_id:
+                    continue
             drop(p)
         after = cache()
         freed = max(0, before - (after if after is not None else before))
@@ -485,8 +524,9 @@ def make_room(args, say=None, environ=None, *, found=None, drop=_drop_cache, cac
 def process_state(pid: int) -> str | None:
     """The state letter of a process from /proc/<pid>/stat ('R', 'S', 'D', 'T' ...), or None when it cannot be read."""
     try:
-        text = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
-        return text[text.rindex(")") + 2:].split()[0]
+        with open(f"/proc/{pid}/stat", "rb") as fh:
+            data = fh.read()
+        return data[data.rindex(b")") + 2:].split(None, 1)[0].decode("ascii", errors="replace")
     except (OSError, ValueError, IndexError):
         return None
 
@@ -503,6 +543,7 @@ class Pacer:
         self.kill, self.now, self.sleep, self.budget = kill, now, sleep, safe_budget
         self.state = state                       # () -> the process's state letter ("T" = stopped), or None; None: a stop is taken for granted
         self.stop_at, self.resume_at = safe_limit * STOP_FRACTION, safe_limit * RESUME_FRACTION
+        self.trim_at = safe_limit * TRIM_FRACTION
         self.limit = safe_limit
         self.pauses = 0
         self.unstoppable = 0
@@ -512,7 +553,7 @@ class Pacer:
     def _maybe_trim(self, value) -> None:
         """While memory is tight, give back the model file's cache as the load goes (see trim_files): the engine reads the file once, so the pages behind
         it are of no use, and keeping them makes every new page a reclaim stall (measured: pressure 90 % with 10 GB free)."""
-        if self.trim is None or not _is_finite_number(value) or value < self.limit * TRIM_FRACTION or self.now() - self.last_trim < TRIM_EVERY_S:
+        if self.trim is None or not _is_finite_number(value) or value < self.trim_at or self.now() - self.last_trim < TRIM_EVERY_S:
             return
         self.last_trim = self.now()
         try:
@@ -627,14 +668,23 @@ def start(proc, loading: threading.Event, say=None, args=None) -> threading.Thre
         pressure, limit = found
         say = say or (lambda text: print(text, flush=True))
 
+        pressure_path = str(pressure)
+
         def read() -> float | None:
             try:
-                return avg10(pressure.read_text(encoding="utf-8", errors="replace"))
+                with open(pressure_path, "r", encoding="utf-8", errors="replace") as fh:
+                    return avg10(fh.readline())
             except OSError:
                 return None
+
         targets = trim_files(args or []) if os.environ.get("STRATA_OOMD_TRIM") != "0" else []
+
+        def _trim_all() -> None:
+            for target in targets:
+                _drop_cache(target)
+
         pacer = Pacer(proc.pid, read, limit, say, alive=lambda: proc.poll() is None, state=lambda: process_state(proc.pid),
-                      trim=(lambda: [_drop_cache(p) for p in targets]) if targets else None)
+                      trim=_trim_all if targets else None)
         thread = threading.Thread(target=pacer.run, args=(loading,), name="strata-oomd-pacer", daemon=True)
         thread.start()
         return thread

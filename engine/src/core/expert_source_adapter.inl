@@ -1,89 +1,20 @@
 // ================================ THE ADAPTER ================================
 
 namespace {
-inline long adapter_parse_env_long(const char* v, long def_val) noexcept {
-    if (v == nullptr) return def_val;
-    char* end = nullptr;
-    const long parsed = std::strtol(v, &end, 10);
-    return end == v ? 0L : parsed;
-}
 inline bool adapter_env_nonzero(const char* name) noexcept {
     const char* v = std::getenv(name);
-    return v != nullptr && adapter_parse_env_long(v, 0L) != 0L;
+    long parsed = 0;
+    return v != nullptr && parse_env_long(v, parsed) && parsed != 0L;
 }
 inline bool adapter_env_default_on(const char* name) noexcept {
     const char* v = std::getenv(name);
-    return v == nullptr || adapter_parse_env_long(v, 1L) != 0L;
+    if (v == nullptr) return true;
+    long parsed = 0;
+    return parse_env_long(v, parsed) && parsed != 0L;
 }
 inline bool adapter_env_not_zero_char(const char* name) noexcept {
     const char* v = std::getenv(name);
     return v == nullptr || v[0] != '0';
-}
-
-struct AdapterEnvCache {
-    static constexpr uint32_t kPtrace            = 1u << 0;
-    static constexpr uint32_t kDecBatch          = 1u << 1;
-    static constexpr uint32_t kHostZeroHits      = 1u << 2;
-    static constexpr uint32_t kPartialFastpath   = 1u << 3;
-    static constexpr uint32_t kNextLayerMissPf   = 1u << 4;
-    static constexpr uint32_t kAdaptAntithrash   = 1u << 5;
-    static constexpr uint32_t kDevicePlanEnv     = 1u << 6;
-    static constexpr uint32_t kActDump           = 1u << 7;
-    static constexpr uint32_t kPcieMin1          = 1u << 8;
-    static constexpr uint32_t kAdaptFetchLowMiss = 1u << 9;
-
-    std::atomic<int> ready{0};
-    std::atomic<uint32_t> flags{0};
-    std::atomic<int> adapt_min_win{2};
-    std::atomic<int> cold_env{-1};
-    std::atomic<const char*> route_dump{nullptr};
-
-    void ensure_loaded() noexcept {
-        if (ready.load(std::memory_order_acquire) != 0) return;
-        uint32_t f = 0;
-        if (std::getenv("STRATA_POOL_TRACE") != nullptr) f |= kPtrace;
-        if (adapter_env_default_on("STRATA_DEC_BATCH")) f |= kDecBatch;
-        if (adapter_env_nonzero("STRATA_HOST_ZERO_HITS")) f |= kHostZeroHits;
-        if (adapter_env_not_zero_char("STRATA_PARTIAL_RES_FASTPATH")) f |= kPartialFastpath;
-        if (adapter_env_not_zero_char("STRATA_NEXT_LAYER_MISS_PF")) f |= kNextLayerMissPf;
-        if (adapter_env_not_zero_char("STRATA_ADAPT_ANTITHRASH")) f |= kAdaptAntithrash;
-        if (adapter_env_nonzero("STRATA_VERIFY_DEVICE_PLAN") || adapter_env_nonzero("STRATA_VERIFY_DEVICE_HITS"))
-            f |= kDevicePlanEnv;
-        {
-            const char* dump_env = std::getenv("STRATA_ACT_DUMP");
-            if (dump_env != nullptr && dump_env[0] != '\0') f |= kActDump;
-        }
-        if (adapter_env_nonzero("STRATA_PCIE_MIN1")) f |= kPcieMin1;
-        if (adapter_env_nonzero("STRATA_ADAPT_FETCH_LOW_MISS")) f |= kAdaptFetchLowMiss;
-
-        int min_win = 2;
-        {
-            const char* v = std::getenv("STRATA_ADAPT_MIN_WINDOWS");
-            const long x = v ? adapter_parse_env_long(v, 2L) : 2L;
-            min_win = x < 1L ? 1 : (x > 1000000L ? 1000000 : (int) x);
-        }
-        int cold = -1;
-        {
-            const char* v = std::getenv("STRATA_COLD_OVERLAP");
-            if (v != nullptr && v[0] != '\0') {
-                const long parsed = adapter_parse_env_long(v, 0L);
-                cold = (int) std::clamp<long>(parsed, 0L, 4L);
-            }
-        }
-        const char* rd = std::getenv("STRATA_ROUTE_DUMP");
-
-        flags.store(f, std::memory_order_relaxed);
-        adapt_min_win.store(min_win, std::memory_order_relaxed);
-        cold_env.store(cold, std::memory_order_relaxed);
-        route_dump.store(rd, std::memory_order_relaxed);
-        ready.store(1, std::memory_order_release);
-    }
-};
-
-inline AdapterEnvCache& adapter_env_cache() noexcept {
-    static AdapterEnvCache cache;
-    cache.ensure_loaded();
-    return cache;
 }
 inline const FileExpertSource* as_file_expert_source(const ExpertSource* src) noexcept {
     static thread_local const ExpertSource* last_src = nullptr;
@@ -174,6 +105,7 @@ void expert_pool_dispatch(void* user, const float* x_f, const int32_t* ids, cons
     //
     // `njobs` indexes the JOB ARRAY and `i` indexes the OUTPUT - they are the same only when nothing is a hit.
     const bool graph_hits = d.host_res != nullptr;
+    const int32_t* const layer_res = graph_hits ? (d.host_res + (size_t) d.layers * (size_t) d.n_expert) : nullptr;
     const bool use_hits = graph_hits || (d.hits_ready() && d.decided);
     int64_t njobs = 0;
 
@@ -184,7 +116,7 @@ void expert_pool_dispatch(void* user, const float* x_f, const int32_t* ids, cons
         }
         for (int64_t i = 0; i < k; ++i)
             kind[i] = use_hits && ids[i] >= 0 && ids[i] < d.n_expert && (graph_hits
-                ? d.host_res[(size_t) d.layers * (size_t) d.n_expert + (size_t) ids[i]] >= 0
+                ? layer_res[(size_t) ids[i]] >= 0
                 : d.is_hit[(size_t) i] != 0) ? 0 : -1;
         static thread_local std::string remote_error;
         for (int r = 0; r < d.remote_count; ++r)
@@ -197,7 +129,7 @@ void expert_pool_dispatch(void* user, const float* x_f, const int32_t* ids, cons
         const int64_t e = ids[i];
         if (e < 0 || e >= d.n_expert) { fail_expert_oor(d, i, k, e); return; }
         // A hit's row was zeroed by `Launch` and belongs to the GPU; the pool must not touch it or fault its blob.
-        if (use_hits && (graph_hits ? d.host_res[(size_t) d.layers * (size_t) d.n_expert + (size_t) e] >= 0
+        if (use_hits && (graph_hits ? layer_res[(size_t) e] >= 0
                                     : d.is_hit[(size_t) i] != 0)) {
             if (graph_hits) ++d.cache_hits;
             // The GPU owns this row and `hit_out` is zeroed, so the CPU's contribution is zero - but
@@ -207,11 +139,13 @@ void expert_pool_dispatch(void* user, const float* x_f, const int32_t* ids, cons
         }
         if (graph_hits) ++d.cache_refused;   // token graph: a miss (nothing is admitted during a token)
 
-        bool remote_owns = false;
-        for (int r = 0; r < d.remote_count; ++r) remote_owns |= d.remote[r]->owns(i);
-        if (remote_owns) {
-            std::memset(out + (size_t) i * (size_t) n_embd, 0, (size_t) n_embd * sizeof(float));
-            continue;
+        if (d.remote_count > 0) {
+            bool remote_owns = false;
+            for (int r = 0; r < d.remote_count; ++r) remote_owns |= d.remote[r]->owns(i);
+            if (remote_owns) {
+                std::memset(out + (size_t) i * (size_t) n_embd, 0, (size_t) n_embd * sizeof(float));
+                continue;
+            }
         }
 
         const uint8_t* b = d.src->blob(d.layers, e);
@@ -256,7 +190,7 @@ void expert_pool_dispatch(void* user, const float* x_f, const int32_t* ids, cons
 }
 
 namespace {
-// the verify window's per-entry tables in `expert_pool_dispatch_multi` (`kind`, `distinct`, `first_of`)
+// the verify window's per-entry tables in `expert_pool_dispatch_multi` (`kind`, `distinct`)
 // are fixed arrays of this many entries: a window's rows (kWindowMaxT) of the model's 10 routed experts must fit, and a
 // larger k is refused at run time rather than written past them.  128 for the 8-row window (as it was), 256 for 16.
 constexpr int64_t kMaxWindowEntries = strata::kernels::kWindowMaxT <= 8 ? 128 : 256;
@@ -314,22 +248,40 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     if (d.jobs_multi.size() < (size_t) (n_tok * k)) d.jobs_multi.resize((size_t) (strata::kernels::kWindowMaxT * k));
     if (!d.env.initialized) {
         d.env.initialized = true;
-        const AdapterEnvCache& ec = adapter_env_cache();
-        const uint32_t f = ec.flags.load(std::memory_order_relaxed);
-        d.env.ptrace = (f & AdapterEnvCache::kPtrace) != 0u;
-        d.env.dec_batch = (f & AdapterEnvCache::kDecBatch) != 0u;
-        d.env.host_zero_hits = (f & AdapterEnvCache::kHostZeroHits) != 0u;
-        d.env.partial_fastpath = (f & AdapterEnvCache::kPartialFastpath) != 0u;
-        d.env.next_layer_miss_pf = (f & AdapterEnvCache::kNextLayerMissPf) != 0u;
-        d.env.adapt_antithrash = (f & AdapterEnvCache::kAdaptAntithrash) != 0u;
-        d.env.adapt_min_win = ec.adapt_min_win.load(std::memory_order_relaxed);
-        d.env.device_plan_env = (f & AdapterEnvCache::kDevicePlanEnv) != 0u;
-        d.env.act_dump = (f & AdapterEnvCache::kActDump) != 0u;
-        d.env.cold_env = ec.cold_env.load(std::memory_order_relaxed);
+        d.env.ptrace = std::getenv("STRATA_POOL_TRACE") != nullptr;
+        d.env.dec_batch = adapter_env_default_on("STRATA_DEC_BATCH");
+        d.env.host_zero_hits = adapter_env_nonzero("STRATA_HOST_ZERO_HITS");
+        d.env.partial_fastpath = adapter_env_not_zero_char("STRATA_PARTIAL_RES_FASTPATH");
+        d.env.next_layer_miss_pf = adapter_env_not_zero_char("STRATA_NEXT_LAYER_MISS_PF");
+        d.env.adapt_antithrash = adapter_env_not_zero_char("STRATA_ADAPT_ANTITHRASH");
+        {
+            const char* v = std::getenv("STRATA_ADAPT_MIN_WINDOWS");
+            long x = 2L;
+            if (v != nullptr) {
+                if (!parse_env_long(v, x)) x = 0L;
+            }
+            d.env.adapt_min_win = x < 1L ? 1 : (x > 1000000L ? 1000000 : (int) x);
+        }
+        d.env.device_plan_env =
+            adapter_env_nonzero("STRATA_VERIFY_DEVICE_PLAN") || adapter_env_nonzero("STRATA_VERIFY_DEVICE_HITS");
+        {
+            const char* dump_env = std::getenv("STRATA_ACT_DUMP");
+            d.env.act_dump = dump_env != nullptr && dump_env[0] != '\0';
+        }
+        {
+            int cold = -1;
+            const char* v = std::getenv("STRATA_COLD_OVERLAP");
+            if (v != nullptr && v[0] != '\0') {
+                long parsed = 0L;
+                (void) parse_env_long(v, parsed);
+                cold = (int) std::clamp<long>(parsed, 0L, 4L);
+            }
+            d.env.cold_env = cold;
+        }
         d.env.tail_rank = tail_skip_rank();
-        d.env.pcie_min1 = (f & AdapterEnvCache::kPcieMin1) != 0u;
-        d.env.adapt_fetch_low_miss = (f & AdapterEnvCache::kAdaptFetchLowMiss) != 0u;
-        const char* rd = ec.route_dump.load(std::memory_order_relaxed);
+        d.env.pcie_min1 = adapter_env_nonzero("STRATA_PCIE_MIN1");
+        d.env.adapt_fetch_low_miss = adapter_env_nonzero("STRATA_ADAPT_FETCH_LOW_MISS");
+        const char* rd = std::getenv("STRATA_ROUTE_DUMP");
         if (rd != nullptr && rd[0] != '\0') d.env.route_dump_env = rd;
         else if (!d.env.route_dump_env.empty()) d.env.route_dump_env.clear();
     } else if (d.layers <= d.env.last_layer) {
@@ -363,18 +315,25 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         int64_t top_e[4] = {-1, -1, -1, -1};
         float top_u[4] = {-1.0f, -1.0f, -1.0f, -1.0f};
         int found = 0;
+        int min_i = 0;
+        float min_u = -1.0f;
         for (int64_t e = 0; e < d.n_expert; ++e) {
             if (nl_res[e] >= 0) continue;
             const float u = nl_use != nullptr ? nl_use[(size_t) e] : 0.0f;
             if (found < 4) {
                 top_e[found] = e;
                 top_u[found] = u;
+                if (found == 0 || u < min_u) { min_i = found; min_u = u; }
                 ++found;
                 if (nl_use == nullptr && found == 4) break;
-            } else if (nl_use != nullptr) {
-                int min_i = 0;
-                for (int j = 1; j < 4; ++j) if (top_u[j] < top_u[min_i]) min_i = j;
-                if (u > top_u[min_i]) { top_e[min_i] = e; top_u[min_i] = u; }
+            } else if (nl_use != nullptr && u > min_u) {
+                top_e[min_i] = e;
+                top_u[min_i] = u;
+                min_i = 0;
+                min_u = top_u[0];
+                for (int j = 1; j < 4; ++j) {
+                    if (top_u[j] < min_u) { min_i = j; min_u = top_u[j]; }
+                }
             }
         }
         for (int j = 0; j < found; ++j) {
@@ -433,11 +392,13 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         for (int64_t i = 0; i < n; ++i)
             if (ids[i] >= 0 && ids[i] < d.n_expert && !SwiftMidTopK::skip(swift_weights, (int) i))
                 d.usage[(size_t) d.layers * (size_t) d.n_expert + (size_t) ids[i]] += 1.0f;
+    const size_t layer_off = (size_t) d.layers * (size_t) d.n_expert;
+    const int32_t* const layer_res = d.host_res != nullptr ? (d.host_res + layer_off) : nullptr;
     // ---- plan v0.3 P6: the GPU's share, decided and published FIRST so the GPU starts while the CPU works.
     // Distinct experts in routing order; resident ones and the last pcie_num/256 of the missed ones go to the GPU.
     alignas(64) int32_t kind[kMaxWindowEntries];       // per entry: -1 CPU, 0 VRAM, 1 PCIe
     if (d.plan != nullptr && n <= kMaxWindowEntries && n <= d.plan->cap) {
-        alignas(64) int64_t distinct[kMaxWindowEntries], first_of[kMaxWindowEntries];
+        alignas(64) int64_t distinct[kMaxWindowEntries];
         int nd = 0, nmiss = 0;
         // a helper GPU (RemoteExperts) holding the expert computes it in its own VRAM once begin() claims the row: like
         // the peer tier's, such an expert is no miss of this plan and never part of the PCIe share, which would read it
@@ -466,6 +427,10 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         int16_t next_same[kMaxWindowEntries], tail_same[kMaxWindowEntries];
         int32_t touched_experts[kMaxWindowEntries];
         int n_touched = 0;
+        int16_t oor_neg1_first = -1;
+        int32_t oor_vals[kMaxWindowEntries];
+        int16_t oor_firsts[kMaxWindowEntries];
+        int n_oor = 0;
         for (int64_t i = 0; i < n; ++i) {
             next_same[i] = -1;
             const int32_t e = ids[i];
@@ -478,26 +443,37 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 if (prev < 0) {
                     first_by_expert[(size_t) e] = (int16_t) i;
                     touched_experts[n_touched++] = e;
-                    first_of[i] = i;
                     tail_same[i] = (int16_t) i;
                     distinct[nd++] = i;
-                    if (d.host_res[(size_t) d.layers * (size_t) d.n_expert + (size_t) e] < 0 &&
+                    if (layer_res[(size_t) e] < 0 &&
                         !(d.peer != nullptr && d.peer->has(d.layers, e)) && !helper_holds(e)) ++nmiss;
                 } else {
-                    first_of[i] = prev;
                     next_same[tail_same[prev]] = (int16_t) i;
                     tail_same[prev] = (int16_t) i;
                 }
-            } else {
-                first_of[i] = i;
-                for (int64_t j = 0; j < i; ++j)
-                    if (ids[j] == e) { first_of[i] = first_of[j]; break; }
-                if (first_of[i] == i) {
+            } else if (e == -1) {
+                if (oor_neg1_first < 0) {
+                    oor_neg1_first = (int16_t) i;
                     tail_same[i] = (int16_t) i;
                     distinct[nd++] = i;
                 } else {
-                    next_same[tail_same[first_of[i]]] = (int16_t) i;
-                    tail_same[first_of[i]] = (int16_t) i;
+                    next_same[tail_same[oor_neg1_first]] = (int16_t) i;
+                    tail_same[oor_neg1_first] = (int16_t) i;
+                }
+            } else {
+                int16_t prev = -1;
+                for (int o = 0; o < n_oor; ++o) {
+                    if (oor_vals[o] == e) { prev = oor_firsts[o]; break; }
+                }
+                if (prev < 0) {
+                    oor_vals[n_oor] = e;
+                    oor_firsts[n_oor] = (int16_t) i;
+                    ++n_oor;
+                    tail_same[i] = (int16_t) i;
+                    distinct[nd++] = i;
+                } else {
+                    next_same[tail_same[prev]] = (int16_t) i;
+                    tail_same[prev] = (int16_t) i;
                 }
             }
         }
@@ -567,23 +543,29 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         bool pick[kMaxWindowEntries];
         if (fetch_on) {
             int mq[kMaxWindowEntries], nm = 0;
+            float mu[kMaxWindowEntries];
             for (int q = 0; q < nd; ++q) {
                 pick[q] = false;
                 const int32_t e = ids[distinct[q]];   // a tail-skipped miss is not fetched
                 // (an unpinned blob cannot be fetched: under STRATA_PIN_BY_NEED a PCIe layer is pinned in part)
-                if (!skip_d[q] && e >= 0 && e < d.n_expert && d.host_res[(size_t) d.layers * (size_t) d.n_expert + (size_t) e] < 0 &&
-                    d.src->pinned(d.layers, e))
-                    mq[nm++] = q;
+                if (!skip_d[q] && e >= 0 && e < d.n_expert && layer_res[(size_t) e] < 0 &&
+                    d.src->pinned(d.layers, e)) {
+                    mq[nm] = q;
+                    mu[nm] = use[(size_t) e];
+                    ++nm;
+                }
             }
             for (int si = 1; si < nm; ++si) {
                 const int key = mq[si];
-                const float key_u = use[ids[distinct[key]]];
+                const float key_u = mu[si];
                 int sj = si - 1;
-                while (sj >= 0 && key_u > use[ids[distinct[mq[sj]]]]) {
+                while (sj >= 0 && key_u > mu[sj]) {
                     mq[sj + 1] = mq[sj];
+                    mu[sj + 1] = mu[sj];
                     --sj;
                 }
                 mq[sj + 1] = key;
+                mu[sj + 1] = key_u;
             }
             for (int j = 0; j < m && j < nm; ++j) pick[mq[j]] = true;
         }
@@ -704,25 +686,37 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 if (d.fetch_mark.size() != (size_t) d.n_expert) d.fetch_mark.assign((size_t) d.n_expert, 0);
                 for (int64_t i = 0; i < n; ++i)
                     if (ids[i] >= 0 && ids[i] < d.n_expert) d.fetch_mark[(size_t) ids[i]] = 1;
+                float cu[64];
+                for (int si = 0; si < nc; ++si) cu[si] = use[(size_t) ids[pcie_i0[cq[si]]]];
                 for (int si = 1; si < nc; ++si) {
                     const int key = cq[si];
-                    const float key_u = use[ids[pcie_i0[key]]];
+                    const float key_u = cu[si];
                     int sj = si - 1;
-                    while (sj >= 0 && key_u > use[ids[pcie_i0[cq[sj]]]]) {
+                    while (sj >= 0 && key_u > cu[sj]) {
                         cq[sj + 1] = cq[sj];
+                        cu[sj + 1] = cu[sj];
                         --sj;
                     }
                     cq[sj + 1] = key;
+                    cu[sj + 1] = key_u;
                 }
                 int32_t vic[64];
+                float vic_u[64];
                 int nv = 0;
+                const int32_t* const lres_mut = d.res_mut + lb;
+                const uint8_t* const fmark = d.fetch_mark.data();
+                const uint8_t* const lpin = d.fetch_pin != nullptr ? (d.fetch_pin + lb) : nullptr;
                 for (int32_t e = 0; e < (int32_t) d.n_expert; ++e) {
-                    if (d.res_mut[lb + (size_t) e] < 0 || d.fetch_mark[(size_t) e] != 0 ||
-                        (d.fetch_pin != nullptr && d.fetch_pin[lb + (size_t) e] != 0)) continue;
-                    if (nv < nc) vic[nv++] = e;
-                    else if (use[e] < use[vic[nv - 1]]) vic[nv - 1] = e;
+                    if (lres_mut[(size_t) e] < 0 || fmark[(size_t) e] != 0 ||
+                        (lpin != nullptr && lpin[(size_t) e] != 0)) continue;
+                    const float eu = use[(size_t) e];
+                    if (nv < nc) { vic[nv] = e; vic_u[nv] = eu; ++nv; }
+                    else if (eu < vic_u[nv - 1]) { vic[nv - 1] = e; vic_u[nv - 1] = eu; }
                     else continue;
-                    for (int j = nv - 1; j > 0 && use[vic[j]] < use[vic[j - 1]]; --j) std::swap(vic[j], vic[j - 1]);
+                    for (int j = nv - 1; j > 0 && vic_u[j] < vic_u[j - 1]; --j) {
+                        std::swap(vic[j], vic[j - 1]);
+                        std::swap(vic_u[j], vic_u[j - 1]);
+                    }
                 }
                 const int max_admit = std::min(nc, nv);
                 if (max_admit > 0) d.res_dirty_idx.reserve(d.res_dirty_idx.size() + (size_t) (2 * max_admit));
@@ -814,16 +808,19 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     if (any_cpu) {
         const bool dump = d.env.act_dump;
         const bool ep = dump && d.remote_count > 0 && d.remote[0]->optimized_decode();
+        const strata::kernels::cpu::NativeFmt* const lfmt =
+            native ? &lay.fmt[(size_t) d.layers] : nullptr;
+        const bool is_q2_native = lfmt != nullptr && strata::kernels::cpu::q2_native_kernels(lfmt->gu_type);
         for (int64_t t = 0; t < n_tok; ++t) {
             if (n_tok > 1 && !expert_activation_needed(kind + t * k, k, dump, ep)) continue;
-            if (native && strata::kernels::cpu::q2_native_kernels(lay.fmt[(size_t) d.layers].gu_type))   // a native Q2_0 pack: the Q2_0 kernels' activations
+            if (is_q2_native)   // a native Q2_0 pack: the Q2_0 kernels' activations
                 act_quant_any(x_f + (size_t) t * H, H, d.act_multi[(size_t) t]);
             else if (native) {
 #if defined(__GNUC__) || defined(__clang__)
                 const uint8_t* xf_b = reinterpret_cast<const uint8_t*>(x_f + (size_t) t * H);
                 for (size_t pf = 0; pf < 256u; pf += 64u) __builtin_prefetch(xf_b + pf, 0, 1);
 #endif
-                native_quant_act(lay.fmt[(size_t) d.layers], x_f + (size_t) t * H, nact_base + (size_t) t * kNativeActBytes);
+                native_quant_act(*lfmt, x_f + (size_t) t * H, nact_base + (size_t) t * kNativeActBytes);
             }
             else
                 act_quant_q8_1(x_f + (size_t) t * H, H, d.act_multi[(size_t) t]);
@@ -891,22 +888,21 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         return q >= 0 ? mstate[(size_t) q] == want : (want == 0);
     };
     bool prefetch_active = (npend > 0 && d.cold_mode != 2);
+    int32_t job_experts[kMaxWindowEntries];
+    int n_job_experts = 0;
     struct DispatchMultiGuard {
         ExpertDispatch& d;
-        const int32_t* ids;
-        int64_t n;
+        const int32_t* job_e;
+        const int& n_job_e;
         bool& prefetch_active;
         ~DispatchMultiGuard() {
             if (prefetch_active && d.src != nullptr) {
                 d.src->prefetch_end();
                 prefetch_active = false;
             }
-            for (int64_t i = 0; i < n; ++i) {
-                const int64_t e = ids[i];
-                if (e >= 0 && e < d.n_expert) d.job_of[(size_t) e] = -1;
-            }
+            for (int i = 0; i < n_job_e; ++i) d.job_of[(size_t) job_e[i]] = -1;
         }
-    } dispatch_guard{d, ids, n_tok * k, prefetch_active};
+    } dispatch_guard{d, job_experts, n_job_experts, prefetch_active};
     int njobs = 0, njobs_all = 0;
     bool first_pass = true;
     uint8_t want = 0;
@@ -952,6 +948,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                     return;
                 }
                 jo = (int16_t) njobs++;
+                job_experts[n_job_experts++] = (int32_t) e;
 #if defined(__GNUC__) || defined(__clang__)
                 __builtin_prefetch(b, 0, 3);
                 __builtin_prefetch(b + 64, 0, 3);
@@ -1013,8 +1010,8 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         if (first_pass) d.cold_ready += njobs;
         // the computed ones' job slots are free again (an expert is in one batch only)
         for (int jx = 0; jx < njobs; ++jx) d.jobs_multi[(size_t) jx].nt = 0;
-        for (int64_t i = 0; i < n_tok * k; ++i)
-            if (ids[i] >= 0 && ids[i] < d.n_expert) d.job_of[(size_t) ids[i]] = -1;
+        for (int jx = 0; jx < n_job_experts; ++jx) d.job_of[(size_t) job_experts[jx]] = -1;
+        n_job_experts = 0;
         if (!first_pass) for (int64_t m = 0; m < n_miss_list; ++m) if (mstate[m] == 2) mstate[m] = 3;
         njobs_all += njobs;
         njobs = 0;
@@ -1105,6 +1102,7 @@ void expert_hit_run(void* user, void* stream, HitPhase phase, const int32_t* ids
         // admitted and filled if there is room (which makes it a hit on THIS call, because the fill and the
         // kernel are on one stream in that order), and otherwise it stays a miss for the CPU.
         d.n_hits = 0;
+        const int64_t layer_blob = (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(d.layers);
         for (int64_t i = 0; i < k; ++i) {
             const int64_t e = ids[i];
             d.is_hit[(size_t) i] = 0;
@@ -1121,7 +1119,7 @@ void expert_hit_run(void* user, void* stream, HitPhase phase, const int32_t* ids
                 const uint8_t* b = d.src->blob(d.layers, e);
                 static thread_local std::string ferr;
                 ferr.clear();
-                if (b == nullptr || !d.cache->fill_slot(cand, b, cs, ferr, (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(d.layers))) {
+                if (b == nullptr || layer_blob <= 0 || !d.cache->fill_slot(cand, b, cs, ferr, layer_blob)) {
                     d.failed = true;
                     d.fail = "the expert cache could not fill a slot";
                     d.fail_layer = d.layers;
@@ -1146,7 +1144,8 @@ void expert_hit_run(void* user, void* stream, HitPhase phase, const int32_t* ids
         // `hit_out` is ZEROED rather than overwritten: the kernel writes only the rows this layer's hits own,
         // so a row that was a hit last layer and a miss this one would still hold last layer's expert and
         // `add_inplace` would sum it in.  Finite, plausible, wrong.
-        if (cudaMemsetAsync(d.hit_out, 0, (size_t) d.parts_elems * sizeof(float), cs) != cudaSuccess ||
+        if ((d.parts_elems > 0 &&
+             cudaMemsetAsync(d.hit_out, 0, (size_t) d.parts_elems * sizeof(float), cs) != cudaSuccess) ||
             cudaMemcpyAsync(d.d_slot, d.h_slot.data(), list_bytes, cudaMemcpyHostToDevice, cs) != cudaSuccess ||
             cudaMemcpyAsync(d.d_dst, d.h_dst.data(), list_bytes, cudaMemcpyHostToDevice, cs) != cudaSuccess) {
             d.hit_fail = "the hit list could not be staged";

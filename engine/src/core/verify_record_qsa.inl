@@ -82,7 +82,8 @@
                         } else {
                             if (qb) {
                                 copy_rows_strided(qc, qg, rows, HD, 2 * HD, ns);
-                            } else if (cudaMemcpy2DAsync(qc, HD * sizeof(float), qg, 2 * HD * sizeof(float),
+                            } else if (rows > 0 && HD > 0 &&
+                                       cudaMemcpy2DAsync(qc, HD * sizeof(float), qg, 2 * HD * sizeof(float),
                                                          HD * sizeof(float), rows, cudaMemcpyDeviceToDevice, ns) != cudaSuccess) {
                                 err = "verify: the q/gate split failed";
                                 return false;
@@ -132,6 +133,7 @@
                         bf16_gemv_fp32_mmvf(mixed_ + t * N, (const uint16_t*) wik->data, idx_raw + t * ID, (int) N, (int) ID, ns);
                 };
                 auto idx_snap = [&](cudaStream_t ns) {
+                    if (TS <= 0) return;
                     if (batch_rec_) {
                         if (!keep_rows)
                             copy_tail_snapshots(brow_, tb, te, nQall, qi, TS, tail_snap_b_,
@@ -274,6 +276,7 @@
                             strata::kernels::QsaScoreRows sr;
                             sr.n = n_rows;
                             for (int t = tb; t < te; ++t) {
+                                if (t + 1 < te) vr_prefetch_r(slots_[(size_t) brow_[t + 1]]);
                                 const QsaState& sx = slot_ss(t).qsa_states[qi];
                                 sr.pooled[t - tb] = sx.idx_pooled;
                                 sr.dead[t - tb] = sx.idx_dead;
@@ -501,7 +504,10 @@
                     const int n_rows = te - tb;
                     strata::kernels::QsaAttnPoolsRows pr;
                     pr.n = n_rows;
-                    for (int t = tb; t < te; ++t) pr.p[t - tb] = qsa_attn_pools(slot_ss(t).qsa_states[qi]);
+                    for (int t = tb; t < te; ++t) {
+                        if (t + 1 < te) vr_prefetch_r(slots_[(size_t) brow_[t + 1]]);
+                        pr.p[t - tb] = qsa_attn_pools(slot_ss(t).qsa_states[qi]);
+                    }
                     if (!sidem) idx_select(cs);
                     else if (cudaStreamWaitEvent(cs, mjoin_, 0) != cudaSuccess) {
                         err = "verify: the indexer's branch could not join";

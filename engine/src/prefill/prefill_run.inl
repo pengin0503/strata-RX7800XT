@@ -81,14 +81,20 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             return false;
         }
     }
-    // An early return must drain DMA before the caller refills the borrowed expert slots.
+    // An early return must drain active DMA before the caller refills borrowed slots; skip sync when idle or unused.
     struct KvDrain {
-        cudaStream_t stream;
-        ~KvDrain() { if (stream) (void) cudaStreamSynchronize(stream); }
-    } kv_drain{kv_prefetch ? m.kv_copy : nullptr};
-    // T4-4: dynamically create async PLE upload stream/event if enabled after init() via std::getenv.
-    const bool ple_copy_generic = ple_copy_stream_generic_on();
-    if ((ple_copy_generic || (ple_copy_stream_on() && m.ple_raw_dev != nullptr)) &&
+        cudaStream_t stream = nullptr;
+        bool active = false;
+        ~KvDrain() {
+            if (active && stream && cudaStreamQuery(stream) == cudaErrorNotReady)
+                (void) cudaStreamSynchronize(stream);
+        }
+    };
+    KvDrain kv_drain{kv_prefetch ? m.kv_copy : nullptr, false};
+    const bool ple_on = tokens != nullptr && ss.ple.ready() && LB <= 1 && 1 < LE;
+    // T4-4: dynamically create async PLE upload stream/event only when PLE is active and enabled via std::getenv.
+    const bool ple_copy_generic = ple_on && ple_copy_stream_generic_on();
+    if (ple_on && (ple_copy_generic || (ple_copy_stream_on() && m.ple_raw_dev != nullptr)) &&
         (!m.ple_copy || !m.ple_raw_free)) {
         if ((!m.ple_copy && cudaStreamCreateWithFlags(&m.ple_copy, cudaStreamNonBlocking) != cudaSuccess) ||
             (!m.ple_raw_free && cudaEventCreateWithFlags(&m.ple_raw_free, cudaEventDisableTiming) != cudaSuccess)) {
@@ -97,7 +103,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             (void) cudaGetLastError();
         }
     }
-    KvDrain ple_drain{m.ple_copy};
+    KvDrain ple_drain{ple_on ? m.ple_copy : nullptr, false};
     int64_t kv_prefetches = 0;
     const uint64_t gdn_floats = (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size +
                                 (uint64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1);
@@ -161,8 +167,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         });
     };
     if (mmq_identity_mode != 1) use_mmq_identity();
-    const bool ple_on = tokens != nullptr && ss.ple.ready() && LB <= 1 && 1 < LE;
-    const bool ple_batch_env = ple_batch_enabled();
+    const bool ple_batch_env = ple_on && ple_batch_enabled();
+    const bool run_ple_compact = ple_on && ple_compact_on();
     const bool ple_recompute = ple_on && ple_batch_env && ple_prefill_recompute_enabled(m.device);
     const bool ple_batch = ple_on && ple_batch_env && strata::kernels::ple_native_postops_enabled() &&
                            (ss.ple.w.key_bf16 != nullptr || ss.ple.w.key_native_data != nullptr) &&
@@ -222,13 +228,13 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         ple_keys_at[buf] = c0;
     };
     auto ple_gather = [&m, &ss, &ple_keys, &ple_keys_at, &chunk_len_at, n, ple_chunk_hints, &ple_packed,
-                       &ple_slot_groups, ple_group_transfer, pack = ple_q8_transfer && ple_direct_q8]
+                       &ple_slot_groups, ple_group_transfer, run_ple_compact, pack = ple_q8_transfer && ple_direct_q8]
                       (int64_t c0, int64_t T, int buf, std::string& e) -> bool {
         const bool accept_hint = ple_chunk_hints && ple_keys_at[buf] == c0;
         ple_packed[buf] = false;
         ple_slot_groups[buf] = 0;
         ple_keys(c0, T, buf);
-        if (ple_compact_on() && m.ple_pageable[buf].empty() && m.ple_raw_dev != nullptr &&
+        if (run_ple_compact && m.ple_pageable[buf].empty() && m.ple_raw_dev != nullptr &&
             ss.ple.table->gather_raw_iq4nl(m.ple_rows[buf].data(), (size_t) T, (uint8_t*) m.ple_emb_host[buf])) {
             m.ple_compact[buf] = true;
             return true;
@@ -246,7 +252,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                            request_q8 ? &ple_packed[buf] : nullptr, next_rows, (size_t)next_T,
                                            accept_hint, request_q8 && ple_group_transfer ? &ple_slot_groups[buf] : nullptr);
     };
-    std::string ple_next_err;
+    std::string& ple_next_err = m.run_scratch.ple_next_err;
+    ple_next_err.clear();
     std::future<bool> ple_next;
     int ple_buf = 0;
     if (ple_on && ple_preissue_on() && n > 0) {
@@ -259,7 +266,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
 
     if (hand_in_ == nullptr) stopped_at_ = -1;
 #if defined(STRATA_HAVE_DFLASH2)
-    std::vector<int> tap_slot;
+    auto& tap_slot = m.run_scratch.tap_slot;
+    tap_slot.clear();
     tap_local_ = core::tap_plan::stage_layers(
         tap_layers_, tap_block_input_ ? core::tap_plan::Style::BlockInput : core::tap_plan::Style::Output,
         stage_lb_, stage_le_, g.n_layers);
@@ -280,22 +288,27 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         {"hc_attn_norm.weight", "hc_attn_down.weight", "hc_attn_up.weight", "hc_attn_inject.weight"},
         {"hc_ffn_norm.weight",  "hc_ffn_down.weight",  "hc_ffn_up.weight",  "hc_ffn_inject.weight"},
     };
-    // Hoisted MoE host scratch vectors (allocated once per run_impl; zero per-chunk or per-layer heap allocations).
+    // Persistent MoE host scratch vectors (reused across runs, chunks, and layers; zero steady-state heap churn).
     const size_t ne_res = (size_t) std::max<int64_t>(g.n_expert, 1);
-    std::vector<char> on_cpu; on_cpu.reserve(ne_res);
-    std::vector<const uint8_t*> cpu_blob; cpu_blob.reserve(ne_res);
-    std::vector<std::pair<int32_t, int32_t>> cand; cand.reserve(ne_res);
-    std::vector<char> on_peer; on_peer.reserve(ne_res);
-    std::vector<int32_t> order_peer_res; order_peer_res.reserve(ne_res);
-    std::vector<int32_t> fill; fill.reserve(ne_res);
-    std::vector<int32_t> order; order.reserve(ne_res);
-    std::vector<int32_t> order_peer; order_peer.reserve(ne_res);
-    std::vector<char> layer_pin; layer_pin.reserve(ne_res);
-    std::vector<int> stage_of; stage_of.reserve(ne_res);
-    std::vector<int> job_of; job_of.reserve(ne_res);
+    auto& on_cpu = m.run_scratch.on_cpu; on_cpu.clear(); on_cpu.reserve(ne_res);
+    auto& cpu_blob = m.run_scratch.cpu_blob; cpu_blob.clear(); cpu_blob.reserve(ne_res);
+    auto& cand = m.run_scratch.cand; cand.clear(); cand.reserve(ne_res);
+    auto& on_peer = m.run_scratch.on_peer; on_peer.clear(); on_peer.reserve(ne_res);
+    auto& order_peer_res = m.run_scratch.order_peer_res; order_peer_res.clear(); order_peer_res.reserve(ne_res);
+    auto& fill = m.run_scratch.fill; fill.clear(); fill.reserve(ne_res);
+    auto& order = m.run_scratch.order; order.clear(); order.reserve(ne_res);
+    auto& order_peer = m.run_scratch.order_peer; order_peer.clear(); order_peer.reserve(ne_res);
+    auto& layer_pin = m.run_scratch.layer_pin; layer_pin.clear(); layer_pin.reserve(ne_res);
+    auto& stage_of = m.run_scratch.stage_of; stage_of.clear(); stage_of.reserve(ne_res);
+    auto& job_of = m.run_scratch.job_of; job_of.clear(); job_of.reserve(ne_res);
 
     // Hoist per-run_impl dynamic env switches once (zero per-layer/per-half/per-GEMM getenv() overhead, zero stale static const caches).
     const env_cfg::ScopedRunEnv run_env_scope;
+    const bool run_trace = env_cfg::trace();
+    [[maybe_unused]] const bool run_cold_trace = std::getenv("STRATA_COLD_TRACE") != nullptr;
+#if defined(STRATA_MIXED_SPLIT)
+    const bool run_mixed_pf_ahead = remote_consumer && mixed_prefill_ahead_enabled(std::getenv("STRATA_MIXED_PF_AHEAD"));
+#endif
     const bool step_sync = env_cfg::pf_step_sync();
     const bool stop_in_chunk = env_cfg::stop_layers();
     const bool kva_gdn_norm = env_cfg::kva_gdn_norm();
@@ -368,8 +381,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         const auto rc = cudaStreamSynchronize(m.cs);
         return submitted && pf_copy_ok(rc, err, name);
     };
-    const int run_hc_upmix_checks = [] { const char* e = std::getenv("STRATA_HC_UPMIX_CHECK"); return e ? std::atoi(e) : 0; }();
-    const int run_cvec_fuse_checks = [] { const char* e = std::getenv("STRATA_CVEC_FUSE_CHECK"); return e ? std::atoi(e) : 0; }();
+    const int run_hc_upmix_checks = pf_env::parse_int(std::getenv("STRATA_HC_UPMIX_CHECK"), 0);
+    const int run_cvec_fuse_checks = pf_env::parse_int(std::getenv("STRATA_CVEC_FUSE_CHECK"), 0);
     const bool run_sel_overlap = std::getenv("STRATA_SEL_OVERLAP") != nullptr;
     const bool run_idx_fp16_check = std::getenv("STRATA_IDX_FP16_CHECK") != nullptr;
     const char* const run_qsa_dump = std::getenv("STRATA_QSA_DUMP");
@@ -396,6 +409,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
     // normal-WMMA baseline; absent/invalid flags keep the ordinary path.
     const char* stage_opt = std::getenv("STRATA_PA_STAGE_ROWS");
     const char* suffix = std::getenv("STRATA_PF_QSA_QUERY_SUFFIX");
+    [[maybe_unused]] const int run_qsa_suffix_mode = (run_dense_qsa_elide && suffix)
+        ? (!std::strcmp(suffix, "1") ? 1 : !std::strcmp(suffix, "0") ? 0 : -1)
+        : -1;
     const int stage_rows_mode = stage_opt && stage_opt[0] >= '0' && stage_opt[0] <= '2' && !stage_opt[1] &&
         !m.kv_paged && !m.pp && LB == 0 && LE == g.n_layers && !kva_run && !kva.capture &&
         page_wave_mode < 0 && attn_identity_mode < 0 && (!suffix || std::strcmp(suffix, "1")) &&
@@ -432,7 +448,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             .routes = on_routes || run_dbg_feat_path || run_dbg_route_ovr_path || run_dump_moe,
             .diagnostics = dbg_nan || run_dbg_cpu_gate || run_force_slow_layer || run_sel_overlap || run_idx_fp16_check ||
                 run_qsa_dump || run_hc_upmix_checks > 0 || run_cvec_fuse_checks > 0 || env_cfg::f16_range() ||
-                std::getenv("STRATA_COLD_TRACE") || strata::kernels::qsa_two_pass_on(),
+                run_cold_trace || strata::kernels::qsa_two_pass_on(),
             .split = LB != 0 || LE != g.n_layers || next_ || hand_in_ || m.pp,
             .paged = m.kv_paged,
             .approximate = kva.on || kva.capture,
@@ -486,11 +502,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
     }
 #endif
 
-    // Hoisted streamed-expert plan scratch (zero per-chunk heap reallocations across 16K-192K prefills).
-    struct StreamEntry { int32_t l, e; const uint8_t* blob; int job; };
-    std::vector<StreamEntry> seq;
-    std::vector<size_t> seq_start;
-    std::vector<Stager::Job> stager_jobs;
+    // Persistent streamed-expert plan scratch (reused across runs and chunks; zero steady-state heap reallocations).
+    using StreamEntry = Impl::StreamEntry;
+    auto& seq = m.run_scratch.seq;
+    auto& seq_start = m.run_scratch.seq_start;
+    auto& stager_jobs = m.run_scratch.stager_jobs;
     int64_t last_warm_T = -1;
     const int swift_embed = swift_embedding_run_mode(g,
         !remote_prefill() && !next_ && !hand_in_ && !m.pp && LB == 0 && LE == g.n_layers);
@@ -540,7 +556,14 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
     const int run_moe_inverse = moe_metadata_mode(std::getenv("STRATA_PF_MOE_SLOT_INVERSE"));
     const char* const run_moe_copy_pair = std::getenv("STRATA_PF_MOE_GROUP_COPY_PAIR");
 #endif
-    std::vector<int64_t> kv_chunk_shape;
+    auto& kv_chunk_shape = m.run_scratch.kv_chunk_shape;
+    kv_chunk_shape.clear();
+    int64_t stage_qsa_index0 = 0, stage_gdn_index0 = 0;
+    for (int64_t l = 0; l < LB; ++l) (core::is_qsa_layer(g, l) ? stage_qsa_index0 : stage_gdn_index0) += 1;
+    bool stage_has_qsa = false;
+    for (int64_t l = LB; l < LE; ++l) {
+        if (core::is_qsa_layer(g, l)) { stage_has_qsa = true; break; }
+    }
     int64_t qsa_score_tiles = 0, qsa_score_peak_pitch = 0;
     PrefillDebugTail debug_tail;
 
@@ -829,11 +852,13 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         }
                         stats_.cpu_share = run_cpu_share_env >= 0.0 ? run_cpu_share_env : m.cpu_share_now;
                         const int64_t r0c = cpu_at;
-                        if (!pf_copy_ok(cudaMemcpyAsync(m.Dm + (size_t) r0c * N, m.cpu_rows, (size_t) rows_cpu * N * sizeof(float),
-                                                       cudaMemcpyHostToDevice, m.cs), err, "CPU expert output upload")) return false;
-                        if (use_mmq && !fused_l && !fz_staged_l && lay.native && lay.fmt[(size_t) l].tail_off)
-                            if (!pf_copy_ok(cudaMemcpyAsync(m.row_sd + r0c, m.cpu_ones, (size_t) rows_cpu * sizeof(float),
-                                                           cudaMemcpyHostToDevice, m.cs), err, "CPU expert scales upload")) return false;
+                        if (rows_cpu > 0) {
+                            if (!pf_copy_ok(cudaMemcpyAsync(m.Dm + (size_t) r0c * N, m.cpu_rows, (size_t) rows_cpu * N * sizeof(float),
+                                                           cudaMemcpyHostToDevice, m.cs), err, "CPU expert output upload")) return false;
+                            if (use_mmq && !fused_l && !fz_staged_l && lay.native && lay.fmt[(size_t) l].tail_off)
+                                if (!pf_copy_ok(cudaMemcpyAsync(m.row_sd + r0c, m.cpu_ones, (size_t) rows_cpu * sizeof(float),
+                                                               cudaMemcpyHostToDevice, m.cs), err, "CPU expert scales upload")) return false;
+                        }
                         stats_.experts_cpu += n_cpu;
                     } else if (cpu_x_async) {
                         if (!pf_copy_ok(cudaStreamWaitEvent(m.cs, m.cpu_x_done, 0), err, "CPU expert activation wait")) return false;
@@ -998,8 +1023,14 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                          (long long) terminal_kv, (long long) terminal_idx, (long long) terminal_q, (long long) terminal_moe);
         if (on_chunk || on_stage_chunk) {
             const auto toc = Clock::now();
-            if (cudaStreamSynchronize(m.cs) != cudaSuccess) {
-                err = std::string("prefill: ") + cudaGetErrorString(cudaGetLastError());
+            const cudaError_t sq = cudaStreamQuery(m.cs);
+            if (sq == cudaErrorNotReady) {
+                if (cudaStreamSynchronize(m.cs) != cudaSuccess) {
+                    err = std::string("prefill: ") + cudaGetErrorString(cudaGetLastError());
+                    return false;
+                }
+            } else if (sq != cudaSuccess) {
+                err = std::string("prefill: ") + cudaGetErrorString(sq);
                 return false;
             }
             const auto toc2 = Clock::now();

@@ -1,9 +1,12 @@
 // src/core/layout.cpp - the shape checks.  See the header for why this exists.
 #include "strata/core/layout.hpp"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <limits>
+#include <string_view>
+#include <vector>
 
 namespace strata::core {
 namespace {
@@ -46,6 +49,49 @@ struct Want1 {
     Family family;
 };
 
+struct LayerEntry {
+    std::string_view suffix;
+    const WeightRef* ref = nullptr;
+};
+
+// Reusable per-layer sorted slice of WeightTable::all(). One lower_bound per
+// layer replaces ~23 global std::map traversals and avoids per-lookup string
+// allocations while remaining 100% model-agnostic and quant-agnostic.
+struct LayerIndex {
+    std::string prefix;
+    std::vector<LayerEntry> entries;
+
+    LayerIndex() {
+        prefix.reserve(32);
+        entries.reserve(64);
+    }
+
+    void populate(const WeightTable& t, int64_t layer) {
+        char buf[32];
+        const int n = std::snprintf(buf, sizeof buf, "blk.%lld.", (long long) layer);
+        if (n > 0 && (size_t) n < sizeof buf) {
+            prefix.assign(buf, (size_t) n);
+        } else {
+            prefix = "blk." + std::to_string(layer) + ".";
+        }
+        entries.clear();
+        const auto& all = t.all();
+        const size_t pfx_len = prefix.size();
+        for (auto it = all.lower_bound(prefix); it != all.end(); ++it) {
+            const std::string& key = it->first;
+            if (key.size() < pfx_len || std::memcmp(key.data(), prefix.data(), pfx_len) != 0) break;
+            entries.push_back(LayerEntry{std::string_view(key).substr(pfx_len), &it->second});
+        }
+    }
+
+    const WeightRef* find(const char* suffix) const {
+        const std::string_view sv = suffix ? std::string_view(suffix) : std::string_view{};
+        const auto it = std::lower_bound(entries.begin(), entries.end(), sv,
+                                         [](const LayerEntry& e, std::string_view key) { return e.suffix < key; });
+        return (it != entries.end() && it->suffix == sv) ? it->ref : nullptr;
+    }
+};
+
 bool fail(std::string& err, const LayerView& v, const char* suffix, const char* what, int64_t got,
           int64_t want) {
     char buf[512];
@@ -55,17 +101,18 @@ bool fail(std::string& err, const LayerView& v, const char* suffix, const char* 
     return false;
 }
 
-const WeightRef* require_tensor(const LayerView& v, const char* suffix, std::string& err) {
-    const WeightRef* r = v.get(suffix);
+const WeightRef* require_tensor(const LayerView& v, const LayerIndex& idx, const char* suffix, std::string& err) {
+    const WeightRef* r = idx.find(suffix);
     if (r == nullptr) {
         err = "layer " + std::to_string(v.layer()) + ": missing " + v.name(suffix);
     }
     return r;
 }
 
-bool check_one(const WeightTable& t, const ModelGeometry& g, int64_t layer, std::string& err) {
+bool check_one(const WeightTable& t, const ModelGeometry& g, int64_t layer, LayerIndex& idx, std::string& err) {
     const LayerView v(t, layer);
     const bool qsa = is_qsa_layer(g, layer);
+    idx.populate(t, layer);
 
     int64_t attn_in = 0, q_out = 0, kv_out = 0, idx_q_out = 0;
     if (qsa && (!checked_mul_i64(g.n_head, g.head_dim, attn_in) ||
@@ -106,11 +153,12 @@ bool check_one(const WeightTable& t, const ModelGeometry& g, int64_t layer, std:
     };
     for (const Want2& w : want2) {
         if (!family_matches(w.family, qsa)) continue;
-        if (w.ne0 <= 0 || w.ne1 <= 0) {
+        int64_t want_elems = 0;
+        if (w.ne0 <= 0 || w.ne1 <= 0 || !checked_mul_i64(w.ne0, w.ne1, want_elems)) {
             err = "layer " + std::to_string(layer) + ": invalid required shape for " + v.name(w.suffix);
             return false;
         }
-        const WeightRef* r = require_tensor(v, w.suffix, err);
+        const WeightRef* r = require_tensor(v, idx, w.suffix, err);
         if (r == nullptr) return false;
         if (r->ne0 != w.ne0) return fail(err, v, w.suffix, "ne0", r->ne0, w.ne0);
         if (r->ne1 != w.ne1) return fail(err, v, w.suffix, "ne1", r->ne1, w.ne1);
@@ -131,7 +179,7 @@ bool check_one(const WeightTable& t, const ModelGeometry& g, int64_t layer, std:
     };
     for (const Want1& w : want1) {
         if (!family_matches(w.family, qsa)) continue;
-        const WeightRef* r = require_tensor(v, w.suffix, err);
+        const WeightRef* r = require_tensor(v, idx, w.suffix, err);
         if (r == nullptr) return false;
         if (w.elements <= 0) {
             err = "layer " + std::to_string(layer) + ": invalid required elements for " + v.name(w.suffix);
@@ -184,13 +232,20 @@ const WeightRef* LayerView::get(const char* suffix) const {
         std::string key;
         int64_t layer = 0;
         size_t prefix = 0;
+        Lookup() { key.reserve(128); }
     };
     static thread_local Lookup lookup;
     const size_t len = suffix ? std::strlen(suffix) : 0;
     // Bound retained storage for arbitrary caller-provided names.
     if (len > 96) return table_->find(name(suffix));
     if (lookup.prefix == 0 || lookup.layer != layer_) {
-        lookup.key.assign(name(nullptr));
+        char buf[32];
+        const int n = std::snprintf(buf, sizeof buf, "blk.%lld.", (long long) layer_);
+        if (n > 0 && (size_t) n < sizeof buf) {
+            lookup.key.assign(buf, (size_t) n);
+        } else {
+            lookup.key = "blk." + std::to_string(layer_) + ".";
+        }
         lookup.prefix = lookup.key.size();
         lookup.layer = layer_;
     }
@@ -206,7 +261,8 @@ bool check_layer(const WeightTable& table, const ModelGeometry& g, int64_t layer
                   : "layer " + std::to_string(layer) + " is outside 0.." + std::to_string(g.n_layers - 1);
         return false;
     }
-    return check_one(table, g, layer, err);
+    LayerIndex idx;
+    return check_one(table, g, layer, idx, err);
 }
 
 bool check_all(const WeightTable& table, const ModelGeometry& g, std::string& err) {
@@ -214,9 +270,10 @@ bool check_all(const WeightTable& table, const ModelGeometry& g, std::string& er
         err = "geometry has non-positive layer count";
         return false;
     }
+    LayerIndex idx;
     int64_t n_qsa = 0, n_gdn = 0;
     for (int64_t l = 0; l < g.n_layers; ++l) {
-        if (!check_one(table, g, l, err)) return false;
+        if (!check_one(table, g, l, idx, err)) return false;
         if (is_qsa_layer(g, l)) {
             ++n_qsa;
         } else {

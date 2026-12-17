@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from array import array
 import codecs
+import difflib
 import io
 import math
 from collections.abc import Mapping, Sequence
@@ -34,6 +35,9 @@ def end_token_ids(tokenizer) -> set[int]:
     return ids
 
 
+_UTF8_INC_DECODER = codecs.getincrementaldecoder("utf-8")
+
+
 class Detokenizer:
     """Incremental decode: each token's bytes go through an incremental UTF-8 decoder, which emits the complete
     characters and holds a multi-byte character split across tokens until it is complete (invalid bytes become
@@ -43,7 +47,16 @@ class Detokenizer:
 
     def __init__(self, tok):
         self.tok, self.ids, self.sent = tok, [], 0
-        self.inc = codecs.getincrementaldecoder("utf-8")(errors="replace") if hasattr(tok, "token_bytes") else None
+        token_bytes = getattr(tok, "token_bytes", None)
+        if token_bytes is not None:
+            inc = _UTF8_INC_DECODER(errors="replace")
+            self.inc = inc
+            self._inc_decode = inc.decode
+            self._token_bytes = token_bytes
+        else:
+            self.inc = None
+            self._inc_decode = None
+            self._token_bytes = None
 
     def pending(self) -> bool:
         """A character is split across the tokens so far: its first bytes are held."""
@@ -52,8 +65,8 @@ class Detokenizer:
         return self.tok.decode(self.ids).endswith("\ufffd")
 
     def push(self, t: int) -> str:
-        if self.inc is not None:
-            return self.inc.decode(self.tok.token_bytes(t))
+        if self._inc_decode is not None:
+            return self._inc_decode(self._token_bytes(t))
         self.ids.append(t)
         text = self.tok.decode(self.ids)
         if text.endswith("\ufffd"):
@@ -159,6 +172,7 @@ class StopMatcher:
         self.stops, self.held, self.hit = tuple(dict.fromkeys(stops)), "", None
         self._initials = frozenset(s[0] for s in self.stops if s)
         self._has_empty = "" in self.stops
+        self._prefix_stops = tuple((s, len(s) - 1, s[0]) for s in self.stops if len(s) > 1)
         # Anthropic accepts arbitrary lists; bound how much request text we
         # compile/cache as a pattern, with the original search as fallback.
         compile_search = (4 < len(self.stops) <= 64 and all(self.stops)
@@ -171,6 +185,8 @@ class StopMatcher:
         if self.hit is not None:
             return ""
         if not self.held:
+            if not text and not self._has_empty:
+                return ""
             # Short deltas without any stop initial can neither match nor
             # start a held prefix. Keep long chunks in the native searches.
             if len(text) == 1:
@@ -178,7 +194,7 @@ class StopMatcher:
                     return text
             elif len(text) <= 32 and not self._has_empty and self._initials.isdisjoint(text):
                 return text
-        buf = self.held + text
+        buf = self.held + text if self.held else text
         if self._search is not None:
             m = self._search.search(buf)
             if m is not None:
@@ -193,30 +209,40 @@ class StopMatcher:
             if first is not None:
                 self.held, self.hit = "", first[1]
                 return buf[:first[0]]
+        if not self._prefix_stops:
+            self.held = ""
+            return buf
         keep = 0                                      # the longest end of buf that a stop string starts with
-        for s in self.stops:
-            top = min(len(s) - 1, len(buf))
+        buf_len = len(buf)
+        for s, max_prefix, s0 in self._prefix_stops:
+            if max_prefix <= keep:
+                continue
+            top = max_prefix if max_prefix < buf_len else buf_len
             if top - keep < 16:
                 # Most served stop strings are short. Avoid a separate
                 # search in that case, or when a previous stop already
                 # accounts for almost the whole eligible tail.
                 for k in range(top, keep, -1):
-                    if buf.endswith(s[:k]):
+                    if buf[buf_len - k] == s0 and buf.endswith(s[:k]):
                         keep = k
                         break
             else:
                 # A proper prefix suffix can only start with the stop's
                 # first character. Skip impossible starts in the native
                 # string search, testing the remaining starts longest first.
-                end = len(buf) - keep
-                start = buf.find(s[0], len(buf) - top, end)
+                end = buf_len - keep
+                start = buf.find(s0, buf_len - top, end)
                 while start != -1:
                     if s.startswith(buf[start:]):
-                        keep = len(buf) - start
+                        keep = buf_len - start
                         break
-                    start = buf.find(s[0], start + 1, end)
-        self.held = buf[len(buf) - keep:] if keep else ""
-        return buf[:len(buf) - keep]
+                    start = buf.find(s0, start + 1, end)
+        if keep:
+            cut = buf_len - keep
+            self.held = buf[cut:]
+            return buf[:cut]
+        self.held = ""
+        return buf
 
     def flush(self) -> str:
         held, self.held = self.held, ""
@@ -308,8 +334,11 @@ class _LongStopMatcher(StopMatcher):
 
 
 # Windows names that open a device whatever their extension or folder (Microsoft, "Naming Files, Paths, and Namespaces")
-_WIN_DEVICES = {"con", "prn", "aux", "nul", "conin$", "conout$", *(f"com{i}" for i in "123456789\u00b9\u00b2\u00b3"),
-                *(f"lpt{i}" for i in "123456789\u00b9\u00b2\u00b3")}
+_WIN_DEVICES = frozenset({"con", "prn", "aux", "nul", "conin$", "conout$", *(f"com{i}" for i in "123456789\u00b9\u00b2\u00b3"),
+                          *(f"lpt{i}" for i in "123456789\u00b9\u00b2\u00b3")})
+_SLOT_CTRL_RE = re.compile(r"[\x00-\x1f\x7f]")
+_SLOT_BAD_CHARS_RE = re.compile(r'[/\\:*?"<>|]')
+_SAVE_DIR_CTRL_RE = re.compile(r"[\x00-\x1f]")
 
 
 def slot_filename_problem(name) -> str | None:
@@ -320,9 +349,9 @@ def slot_filename_problem(name) -> str | None:
         return "must be a non-empty string"
     if len(name.encode("utf-8", "surrogatepass")) > 200:
         return "is too long (at most 200 bytes)"
-    if any(ord(c) < 32 or ord(c) == 127 for c in name):
+    if _SLOT_CTRL_RE.search(name) is not None:
         return "must not contain control characters"
-    if any(c in name for c in '/\\:*?"<>|'):
+    if _SLOT_BAD_CHARS_RE.search(name) is not None:
         return "must be a plain file name (no / \\ : * ? \" < > |)"
     if name.startswith("."):
         return "must not start with a dot"
@@ -342,7 +371,7 @@ def slot_save_dir(value, base: str | None = None) -> str:
     directory), created private to this user when missing.  ValueError for anything else."""
     if not isinstance(value, str) or not value.strip():
         raise ValueError("slot_save_path must be a directory path (a string)")
-    if any(ord(c) < 32 for c in value):
+    if _SAVE_DIR_CTRL_RE.search(value) is not None:
         raise ValueError("slot_save_path must not contain control characters")
     path = os.path.abspath(os.path.join(base, value) if base and not os.path.isabs(value) else value)
     os.makedirs(path, mode=0o700, exist_ok=True)
@@ -355,17 +384,22 @@ def closest_declared(name: str, declared: list[str]) -> str | None:
     """#5904 / #5933: the declared tool name an undeclared one comes closest to (`read_file` -> `read`), for the hint in
     strata_rejected_tool_calls; None when none is clearly close.  The one declared name the written one contains or is
     contained in (ignoring case and `_` / `-` / `.`), else the best difflib match at a ratio of 0.75 or more."""
-    import difflib
     if not name or not declared:
         return None
-    n = _CLOSEST_NORM_RE.sub("", name.lower())
-    inside = [d for d in declared if (nd := _CLOSEST_NORM_RE.sub("", d.lower())) and (nd in n or n in nd)]
+    low_name = name.lower()
+    n = _CLOSEST_NORM_RE.sub("", low_name)
+    inside = []
+    low_map: dict[str, str] = {}
+    for d in declared:
+        dl = d.lower()
+        low_map.setdefault(dl, d)
+        nd = _CLOSEST_NORM_RE.sub("", dl)
+        if nd and (nd in n or n in nd):
+            inside.append(d)
     if len(inside) == 1:
         return inside[0]
-    best = difflib.get_close_matches(name.lower(), [d.lower() for d in declared], n=1, cutoff=0.75)
-    if best:
-        return next(d for d in declared if d.lower() == best[0])
-    return None
+    best = difflib.get_close_matches(low_name, list(low_map), n=1, cutoff=0.75)
+    return low_map[best[0]] if best else None
 
 
 TOOL_RETRY_MIN_ROOM = 64     # (a): the retry runs only with this many output tokens left after its note
@@ -431,28 +465,36 @@ def dead_markup_tail(text: str) -> tuple[int, str] | None:
 def markup_names(text: str) -> list[str]:
     """The names written in `<function=NAME>` or JSON `<tool_call>` openers of a piece of text."""
     out = [m.group(1).strip() for m in _FUNC_NAME_RE.finditer(text)]
+    seen = set(out)
     for m in _JSON_CALL_NAME_RE.finditer(text):
         name = m.group(1).strip()
-        if name and name not in out:
+        if name and name not in seen:
+            seen.add(name)
             out.append(name)
     return out
 
 
+_TOOL_RETRY_EXAMPLES = {
+    "json": f'{CALL_START}\n{{"name": "TOOL_NAME", "arguments": {{"PARAMETER_NAME": "value"}}}}\n{CALL_END}\n',
+    "inkling": 'TOOL_NAME<|content_invoke_tool_json|>{"name": "TOOL_NAME", "args": {"PARAMETER_NAME": "value"}}<|end_message|>\n',
+    "hy4": '<tool_calls:opensource><tool_call:opensource>TOOL_NAME<arg_key:opensource>PARAMETER_NAME</arg_key:opensource><arg_value:opensource>value</arg_value:opensource></tool_call:opensource></tool_calls:opensource>\n',
+}
+_TOOL_RETRY_XML_EXAMPLE = f"{CALL_START}\n{FUNC_START}TOOL_NAME>\n<parameter=PARAMETER_NAME>\nvalue\n</parameter>\n{FUNC_END}\n{CALL_END}\n"
+
+
 def tool_retry_note(reason: str, names: list[str], declared: list[str], near: str | None, *, form: str = "xml") -> str:
     """(a): the user-turn note the one retry reads: why the call was not run, the declared tools, the hint."""
-    what = {"rejected": "it names " + ", ".join(f"`{x}`" for x in names) + ", which is not one of the tools you can call",
-            "cut_off": "it was cut off before its end",
-            "unreadable": "it is not in a form that can be read"}.get(reason, "it could not be run")
+    if reason == "rejected":
+        what = "it names " + ", ".join(f"`{x}`" for x in names) + ", which is not one of the tools you can call"
+    elif reason == "cut_off":
+        what = "it was cut off before its end"
+    elif reason == "unreadable":
+        what = "it is not in a form that can be read"
+    else:
+        what = "it could not be run"
     listed = ", ".join(declared[:40]) + (f" and {len(declared) - 40} more" if len(declared) > 40 else "")
     hint = f" Did you mean `{near}`?" if near else ""
-    if form == "json":
-        example = f'{CALL_START}\n{{"name": "TOOL_NAME", "arguments": {{"PARAMETER_NAME": "value"}}}}\n{CALL_END}\n'
-    elif form == "inkling":
-        example = 'TOOL_NAME<|content_invoke_tool_json|>{"name": "TOOL_NAME", "args": {"PARAMETER_NAME": "value"}}<|end_message|>\n'
-    elif form == "hy4":
-        example = '<tool_calls:opensource><tool_call:opensource>TOOL_NAME<arg_key:opensource>PARAMETER_NAME</arg_key:opensource><arg_value:opensource>value</arg_value:opensource></tool_call:opensource></tool_calls:opensource>\n'
-    else:
-        example = f"{CALL_START}\n{FUNC_START}TOOL_NAME>\n<parameter=PARAMETER_NAME>\nvalue\n</parameter>\n{FUNC_END}\n{CALL_END}\n"
+    example = _TOOL_RETRY_EXAMPLES.get(form, _TOOL_RETRY_XML_EXAMPLE)
     return (f"[Strata server] Your last reply ended with a tool call that was not run: {what}.{hint} The tools you can "
             f"call are: {listed}. Write the call again in this form, with a tool from that list:\n"
             f"{example}"
@@ -497,10 +539,14 @@ class ToolMarkupHold:
     def push(self, evs: list) -> list:
         out = []
         for ev in evs:
-            if ev.kind != "content":
-                if ev.kind in ("tool_start", "tool_call"):
+            kind = ev.kind
+            if kind != "content":
+                if kind == "tool_start":
                     self.calls = True
-                    (self.started if ev.kind == "tool_start" else self.finished).add(ev.call.id)
+                    self.started.add(ev.call.id)
+                elif kind == "tool_call":
+                    self.calls = True
+                    self.finished.add(ev.call.id)
                 if self.held:
                     out += self.release()
                 out.append(ev)
@@ -560,6 +606,16 @@ def prompt_tokens_seen(prompt_tokens: int, last: dict) -> int:
 
 
 def _finite_nonneg(value) -> float | None:
+    t = type(value)
+    if t is int:
+        if value < 0:
+            return None
+        try:
+            return float(value)
+        except OverflowError:
+            return None
+    if t is float:
+        return value if math.isfinite(value) and value >= 0.0 else None
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
     try:
@@ -596,15 +652,18 @@ def _count(value) -> int:
 
 
 _REQUIRED_WORK = ("decode_ms", "generated")
+_REQUIRED_WORK_SET = frozenset(_REQUIRED_WORK)
 _OPTIONAL_WORK = ("drafts_offered", "drafts_accepted", "hits", "lookups", "offloaded",
                   "ram_blobs", "file_blobs", "file_mb", "experts_streamed")
+_WORK_KEYS = _REQUIRED_WORK + _OPTIONAL_WORK
+_REQUEST_STATS_KEYS = _WORK_KEYS + ("prompt_ms", "think_tokens", "answer_tokens", "think_ms", "answer_ms")
 
 
 def _accumulate(out: dict, leg: dict, keys: tuple[str, ...]) -> None:
     """Sum engine work without silently presenting a partial duration or token count as a complete one."""
     for key in keys:
         value = leg.get(key)
-        if value is None and key not in _REQUIRED_WORK:
+        if value is None and key not in _REQUIRED_WORK_SET:
             continue                                # older engines can omit optional counters entirely
         previous = out.get(key, 0)
         if _finite_nonneg(previous) is None or _finite_nonneg(value) is None:
@@ -616,7 +675,7 @@ def _accumulate(out: dict, leg: dict, keys: tuple[str, ...]) -> None:
 
 def carry_leg(carry: dict, leg: dict) -> None:
     """#1869: retain each completed native leg before another admission or solo DONE replaces it."""
-    _accumulate(carry, leg, _REQUIRED_WORK + _OPTIONAL_WORK)
+    _accumulate(carry, leg, _WORK_KEYS)
     carry.setdefault("prompt_ms", _finite_nonneg(leg.get("prompt_ms")) or 0.0)
     for key in ("prompt_read", "chunk", "reused"):
         if leg.get(key) is not None:
@@ -626,7 +685,7 @@ def carry_leg(carry: dict, leg: dict) -> None:
 def add_carry(carry: dict, last: dict) -> dict:
     """BDONE already includes its admission. Add each leg once; keep the original prompt and final finish reason."""
     work = dict(carry)
-    _accumulate(work, last, _REQUIRED_WORK + _OPTIONAL_WORK)
+    _accumulate(work, last, _WORK_KEYS)
     work["prompt_ms"] = max(_finite_nonneg(last.get("prompt_ms")) or 0.0, work.get("prompt_ms") or 0.0)
     return {**last, **work}
 
@@ -724,10 +783,12 @@ def thinking_budget_v2_enabled(
 ) -> bool:
     """Return True only when explicitly opted in via `req["thinking_budget_v2"]` or `STRATA_THINKING_BUDGET_V2=1`.
     Defaults to OFF (False) with zero imports or allocations."""
-    if isinstance(req, Mapping) and "thinking_budget_v2" in req and req["thinking_budget_v2"] is not None:
-        req_flag = _parse_budget_v2_flag(req["thinking_budget_v2"])
-        if req_flag is not None:
-            return req_flag
+    if isinstance(req, Mapping):
+        raw_v2 = req.get("thinking_budget_v2")
+        if raw_v2 is not None:
+            req_flag = _parse_budget_v2_flag(raw_v2)
+            if req_flag is not None:
+                return req_flag
     source_env = os.environ if env is None else env
     env_flag = _parse_budget_v2_flag(source_env.get(THINKING_BUDGET_V2_ENV))
     return bool(env_flag)
@@ -737,11 +798,14 @@ def _extract_preserve_thinking(req: Mapping | None) -> bool:
     """Read `preserve_thinking` without mutating `req`; defaults to True to uphold the Qwen4/Strata invariant."""
     if not isinstance(req, Mapping):
         return True
-    if isinstance(req.get("preserve_thinking"), bool):
-        return req["preserve_thinking"]
+    pt = req.get("preserve_thinking")
+    if isinstance(pt, bool):
+        return pt
     kwargs = req.get("chat_template_kwargs")
-    if isinstance(kwargs, Mapping) and isinstance(kwargs.get("preserve_thinking"), bool):
-        return kwargs["preserve_thinking"]
+    if isinstance(kwargs, Mapping):
+        kpt = kwargs.get("preserve_thinking")
+        if isinstance(kpt, bool):
+            return kpt
     return True
 
 
@@ -750,10 +814,14 @@ def _extract_reasoning_effort(req: Mapping | None) -> str | None:
     if not isinstance(req, Mapping):
         return None
     effort = req.get("reasoning_effort")
-    if not effort and isinstance(req.get("reasoning"), Mapping):
-        effort = req["reasoning"].get("effort")
-    if not effort and isinstance(req.get("chat_template_kwargs"), Mapping):
-        effort = req["chat_template_kwargs"].get("reasoning_effort")
+    if not effort:
+        reasoning = req.get("reasoning")
+        if isinstance(reasoning, Mapping):
+            effort = reasoning.get("effort")
+    if not effort:
+        kwargs = req.get("chat_template_kwargs")
+        if isinstance(kwargs, Mapping):
+            effort = kwargs.get("reasoning_effort")
     if isinstance(effort, str):
         norm = effort.strip().lower()
         return norm or None
@@ -1026,40 +1094,53 @@ class ThinkSplit:
         inside_tool_call: bool = False,
     ) -> dict:
         """Split one streamed chunk into thinking vs answer text and optionally step `budget_v2`."""
-        think_chunks: list[str] = []
-        answer_chunks: list[str] = []
         rest = text or ""
-        while rest:
-            if self.in_think:
-                idx = rest.find(self.close_tag)
-                if idx < 0:
-                    think_chunks.append(rest)
-                    rest = ""
+        if not rest:
+            think_delta = ""
+            answer_delta = ""
+        elif self.in_think and self.close_tag not in rest:
+            think_delta = rest
+            answer_delta = ""
+        elif not self.in_think and self.open_tag not in rest:
+            think_delta = ""
+            answer_delta = rest
+        else:
+            think_chunks: list[str] = []
+            answer_chunks: list[str] = []
+            open_tag, close_tag = self.open_tag, self.close_tag
+            open_len, close_len = len(open_tag), len(close_tag)
+            while rest:
+                if self.in_think:
+                    idx = rest.find(close_tag)
+                    if idx < 0:
+                        think_chunks.append(rest)
+                        rest = ""
+                    else:
+                        if idx > 0:
+                            think_chunks.append(rest[:idx])
+                        self.in_think = False
+                        rest = rest[idx + close_len:]
                 else:
-                    if idx > 0:
-                        think_chunks.append(rest[:idx])
-                    self.in_think = False
-                    rest = rest[idx + len(self.close_tag):]
-            else:
-                idx = rest.find(self.open_tag)
-                if idx < 0:
-                    answer_chunks.append(rest)
-                    rest = ""
-                else:
-                    if idx > 0:
-                        answer_chunks.append(rest[:idx])
-                    self.in_think = True
-                    rest = rest[idx + len(self.open_tag):]
-
-        think_delta = "".join(think_chunks)
-        answer_delta = "".join(answer_chunks)
+                    idx = rest.find(open_tag)
+                    if idx < 0:
+                        answer_chunks.append(rest)
+                        rest = ""
+                    else:
+                        if idx > 0:
+                            answer_chunks.append(rest[:idx])
+                        self.in_think = True
+                        rest = rest[idx + open_len:]
+            think_delta = "".join(think_chunks)
+            answer_delta = "".join(answer_chunks)
         if think_delta:
             self.think_parts.append(think_delta)
         if answer_delta:
             self.answer_parts.append(answer_delta)
 
         if tokens is not None:
-            if isinstance(tokens, bool):
+            if type(tokens) is int:
+                tok_n = tokens if tokens > 0 else 0
+            elif isinstance(tokens, bool):
                 tok_n = 0
             else:
                 try:
@@ -1345,9 +1426,8 @@ def request_stats(segments: list[dict]) -> dict:
         else:
             result.pop(key, None)
     work = {}
-    keys = _REQUIRED_WORK + _OPTIONAL_WORK + ("prompt_ms", "think_tokens", "answer_tokens", "think_ms", "answer_ms")
     for segment in segments:
-        _accumulate(work, segment, keys)
+        _accumulate(work, segment, _REQUEST_STATS_KEYS)
         if "ttfa_ms" not in work and _finite_nonneg(segment.get("ttfa_ms")) is not None:
             work["ttfa_ms"] = segment["ttfa_ms"]
     result.update(work)

@@ -49,7 +49,7 @@ bool exceeds_host_pin_safety_cap(uint64_t requested_bytes, std::string& reason) 
         return true;
     }
     const char* enforce = std::getenv("STRATA_HOST_PIN_CAP_ENFORCE");
-    if (enforce != nullptr && enforce[0] == '1') {
+    if (enforce != nullptr && enforce[0] == '1' && enforce[1] == '\0') {
         const uint64_t safe_cap = compute_safe_pin_cap_bytes(phys);
         if (safe_cap > 0 && requested_bytes > safe_cap) {
             reason = "requested host pin (" + std::to_string(static_cast<unsigned long long>(requested_bytes >> 20)) +
@@ -118,8 +118,9 @@ inline uintptr_t page_size_bytes() noexcept {
     return pg;
 }
 
-// Page-aligns [p, p + bytes) for Linux KFD/ROCm pinned memory alignment. Returns false on integer overflow.
+// Page-aligns [p, p + bytes) for Linux KFD/ROCm pinned memory alignment. Returns false on null/zero/overflow.
 inline bool align_region_for_kfd(void* p, uint64_t bytes, void*& aligned_p, size_t& aligned_len) noexcept {
+    if (p == nullptr || bytes == 0) return false;
     const uintptr_t pg = page_size_bytes();
     const uintptr_t start = reinterpret_cast<uintptr_t>(p);
     const uintptr_t a_start = start & ~(pg - 1u);
@@ -129,7 +130,7 @@ inline bool align_region_for_kfd(void* p, uint64_t bytes, void*& aligned_p, size
     const uint64_t raw_len = bytes + delta;
     if (raw_len > (std::numeric_limits<uint64_t>::max)() - (pg64 - 1u)) return false;
     const uint64_t a_len = (raw_len + (pg64 - 1u)) & ~(pg64 - 1u);
-    if (a_len > (std::numeric_limits<size_t>::max)()) return false;
+    if (a_len == 0 || a_len > (std::numeric_limits<size_t>::max)()) return false;
     aligned_p = reinterpret_cast<void*>(a_start);
     aligned_len = static_cast<size_t>(a_len);
     return true;
@@ -187,6 +188,7 @@ LockResult lock_resident(void* p, uint64_t bytes) {
 LockResult lock_resident_ranges(const std::vector<std::pair<void*, uint64_t>>& regions) {
     LockResult r;
     uint64_t total = 0;
+    size_t active_regions = 0;
     for (const auto& g : regions) {
         if (g.first == nullptr || g.second == 0) continue;
         if (g.second > (std::numeric_limits<uint64_t>::max)() - total) {
@@ -194,6 +196,7 @@ LockResult lock_resident_ranges(const std::vector<std::pair<void*, uint64_t>>& r
             return r;
         }
         total += g.second;
+        ++active_regions;
     }
     if (total == 0) { r.note = "nothing to lock"; return r; }
     if (exceeds_host_pin_safety_cap(total, r.note)) return r;
@@ -204,7 +207,7 @@ LockResult lock_resident_ranges(const std::vector<std::pair<void*, uint64_t>>& r
     }
     r.ok = true;
     r.note = "locked " + std::to_string(static_cast<unsigned long long>(total >> 20)) + " MiB in " +
-             std::to_string(regions.size()) + " regions via working-set minimum + VirtualLock";
+             std::to_string(active_regions) + " regions via working-set minimum + VirtualLock";
     return r;
 }
 
@@ -282,6 +285,7 @@ LockResult lock_resident(void* p, uint64_t bytes) {
 LockResult lock_resident_ranges(const std::vector<std::pair<void*, uint64_t>>& regions) {
     LockResult r;
     uint64_t total = 0;
+    size_t active_regions = 0;
     for (const auto& g : regions) {
         if (g.first == nullptr || g.second == 0) continue;
         if (g.second > (std::numeric_limits<uint64_t>::max)() - total) {
@@ -289,6 +293,7 @@ LockResult lock_resident_ranges(const std::vector<std::pair<void*, uint64_t>>& r
             return r;
         }
         total += g.second;
+        ++active_regions;
     }
     if (total == 0) { r.note = "nothing to lock"; return r; }
     if (exceeds_host_pin_safety_cap(total, r.note)) return r;
@@ -301,7 +306,7 @@ LockResult lock_resident_ranges(const std::vector<std::pair<void*, uint64_t>>& r
         r.locked_bytes += g.second;
     }
     r.ok = r.locked_bytes > 0;
-    r.note = r.ok ? "mlock of " + std::to_string(regions.size()) + " KFD/ROCm page-aligned regions" : "nothing to lock";
+    r.note = r.ok ? "mlock of " + std::to_string(active_regions) + " KFD/ROCm page-aligned regions" : "nothing to lock";
     return r;
 }
 
@@ -320,21 +325,45 @@ bool gpu_shared_memory_budget(const void*, uint64_t& budget, uint64_t& usage, st
 }
 
 uint64_t total_physical_memory() {
-    const long pages = sysconf(_SC_PHYS_PAGES), page = sysconf(_SC_PAGE_SIZE);
-    return pages > 0 && page > 0 ? static_cast<uint64_t>(pages) * static_cast<uint64_t>(page) : 0;
+    static const uint64_t cached = [] {
+        const long pages = sysconf(_SC_PHYS_PAGES), page = sysconf(_SC_PAGE_SIZE);
+        return pages > 0 && page > 0 ? static_cast<uint64_t>(pages) * static_cast<uint64_t>(page) : 0ull;
+    }();
+    return cached;
 }
 
 namespace {
+#if defined(__linux__)
+// 2 MiB THP-aligned step cuts madvise/posix_fadvise syscalls by 16x on Linux 6.x while staying bounded.
+constexpr uint64_t kAdviseStep = 2ull << 20;
+#else
 constexpr uint64_t kAdviseStep = 128ull << 10;
+#endif
+
+// Clamp readahead hints to the safe physical RAM cap (leaving >= 4 GiB OS headroom) so MADV_WILLNEED /
+// POSIX_FADV_WILLNEED never pressure the kernel into SSD swap thrashing.
+uint64_t clamp_advise_bytes_for_swap_safety(uint64_t bytes) noexcept {
+    const uint64_t phys = total_physical_memory();
+    if (phys == 0) return bytes;
+    const uint64_t safe_cap = compute_safe_pin_cap_bytes(phys);
+    return (safe_cap > 0 && bytes > safe_cap) ? safe_cap : bytes;
 }
+}  // namespace
 
 bool read_ahead_enabled() {
     const char* v = std::getenv("STRATA_READ_AHEAD");
-    return v == nullptr || std::atoi(v) != 0;
+    if (v == nullptr || v[0] == '\0') return true;
+    errno = 0;
+    char* end = nullptr;
+    const long parsed = std::strtol(v, &end, 10);
+    if (end != v && *end == '\0' && errno != ERANGE) return parsed != 0;
+    return true;
 }
 
 void advise_willneed(const void* p, uint64_t bytes) {
     if (p == nullptr || bytes == 0 || !read_ahead_enabled()) return;
+    bytes = clamp_advise_bytes_for_swap_safety(bytes);
+    if (bytes == 0) return;
     const uintptr_t start = reinterpret_cast<uintptr_t>(p);
     if (bytes > (std::numeric_limits<uintptr_t>::max)() - start) return;
     const uintptr_t pg = page_size_bytes(), end = start + static_cast<uintptr_t>(bytes);
@@ -362,6 +391,7 @@ void advise_willneed(const void* p, uint64_t bytes) {
 
 void advise_willneed(int fd, uint64_t offset, uint64_t bytes) {
     if (fd < 0 || bytes == 0 || !read_ahead_enabled()) return;
+    bytes = clamp_advise_bytes_for_swap_safety(bytes);
     const uint64_t max_off = static_cast<uint64_t>((std::numeric_limits<off_t>::max)());
     if (offset >= max_off) return;
     const uint64_t clamped_bytes = std::min<uint64_t>(bytes, max_off - offset);

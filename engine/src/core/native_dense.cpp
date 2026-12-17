@@ -23,6 +23,7 @@
 #include <set>
 #include <cmath>
 #include <cstring>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -106,13 +107,16 @@ bool hc_q8_inject_env() {
     const char* v = std::getenv("STRATA_HC_Q8_INJECT");
     return v != nullptr && v[0] == '1';
 }
-bool hc_q8_name(const std::string& name) {
+bool hc_q8_name_sv(std::string_view name) noexcept {
     if (name == "output_hc_down.weight" || name == "output_hc_up.weight") return true;   // S25: the final mixer too
-    if (name.rfind("blk.", 0) != 0) return false;
-    static const char* suffixes[] = {".hc_attn_down.weight", ".hc_attn_up.weight", ".hc_attn_inject.weight",
-                                     ".hc_ffn_down.weight", ".hc_ffn_up.weight", ".hc_ffn_inject.weight"};
-    for (const char* suffix : suffixes) if (name.ends_with(suffix)) return true;
+    if (!name.starts_with("blk.")) return false;
+    static constexpr std::string_view suffixes[] = {".hc_attn_down.weight", ".hc_attn_up.weight", ".hc_attn_inject.weight",
+                                                    ".hc_ffn_down.weight", ".hc_ffn_up.weight", ".hc_ffn_inject.weight"};
+    for (const std::string_view suffix : suffixes) if (name.ends_with(suffix)) return true;
     return false;
+}
+bool hc_q8_name(const std::string& name) noexcept {
+    return hc_q8_name_sv(name);
 }
 void quantize_q8_0_block(const float* v, uint8_t* o) noexcept {
     float amax = 0.0f;
@@ -241,12 +245,19 @@ struct ShardUploads {
     cudaStream_t stream;
     bool dirty = false;
     cudaError_t copy(void* dst, const void* src, size_t bytes) {
+        if (bytes == 0) return cudaSuccess;
         const auto status = cudaMemcpyAsync(dst, src, bytes, cudaMemcpyHostToDevice, stream);
         if (status == cudaSuccess) dirty = true;
         return status;
     }
     cudaError_t sync() {
         if (!dirty) return cudaSuccess;
+        const cudaError_t q = cudaStreamQuery(stream);
+        if (q == cudaSuccess) {
+            dirty = false;
+            return cudaSuccess;
+        }
+        if (q != cudaErrorNotReady) return q;
         const auto status = cudaStreamSynchronize(stream);
         if (status == cudaSuccess) dirty = false;
         return status;
@@ -509,7 +520,18 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
         uint64_t split_count = 0, split_tensors = 0;
         std::set<uint64_t> split_numbers;
         bool have_architecture = false;
+        struct Projection {
+            const TensorInfo* tensor;
+            WeightRef* ref;
+            const uint8_t* source; // borrowed only until this shard drains
+            bool supported;
+        };
+        std::vector<uint64_t> offsets;
+        std::vector<Projection> projections;
+        projections.reserve(256);
         for (const auto& path : shards) {
+            offsets.clear();
+            projections.clear();
             strata::GgufFile gguf(path, strata::GgufFile::Mapping::OnPayload);
             ShardUploads uploads{up_stream.s};
             const auto* count = gguf.get("split.count");
@@ -537,7 +559,6 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
             // Ordered directories already give the next higher offset in O(1).
             // Fall back for arbitrary order, including ties: diagnose duplicates
             // before issuing any hints, just as in the original sorted walk.
-            std::vector<uint64_t> offsets;
             if (std::adjacent_find(directory.begin(), directory.end(), [](const auto& a, const auto& b) {
                     return a.offset >= b.offset;
                 }) != directory.end()) {
@@ -556,14 +577,8 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
             const uint64_t payload = gguf.file_size() - gguf.data_start();
             // Borrow only for this open shard, never across a reload. Keep order
             // and defer canonical-table errors until all payload spans validate.
-            struct Projection {
-                const TensorInfo* tensor;
-                WeightRef* ref;
-                const uint8_t* source; // borrowed only until this shard drains
-                bool supported;
-            };
-            std::vector<Projection> projections;
-            projections.reserve(std::min<size_t>(directory.size(), 256));
+            if (projections.capacity() < std::min<size_t>(directory.size(), 256))
+                projections.reserve(std::min<size_t>(directory.size(), 256));
             for (size_t i = 0; i < directory.size(); ++i) {
                 const auto& tensor = directory[i];
                 int block_elements = 0, block_bytes = 0;
@@ -706,13 +721,6 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                 }
                 pending.push_back(Pending{&ref, (int) tensor.type, bytes, std::move(data), std::move(packed), do_inplace});
             }
-            if (manifest_on) {
-                const char* v = std::getenv("STRATA_HC_Q8");
-                strata::core::manifest::instance().path("dense", "hc_q8", hc_q8,
-                    hc_q8 ? "STRATA_HC_Q8=1"
-                          : (v != nullptr && v[0] != '\0' && std::strcmp(v, "auto") != 0 ? "STRATA_HC_Q8 turned it off"
-                                                                                         : "off by default on this backend"));
-            }
             if (hc_q8)
                 for (const auto& tensor : gguf.tensors()) {
                     const bool f32_inject = hc_q8_inject && tensor.type == 0 && tensor.name.ends_with("_inject.weight");
@@ -749,10 +757,18 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                     allocated += alloc_bytes(bytes);
                     strata::core::manifest::instance().tensors("dense_hc_q8_copy", f32_inject ? "F32->Q8_0" : "Q8_0", 1, bytes);
                 }
+            projections.clear();
             if (uploads.sync() != cudaSuccess) {
                 err = "native dense: shard async upload sync failed";
                 return false;
             }
+        }
+        if (manifest_on) {
+            const char* v = std::getenv("STRATA_HC_Q8");
+            strata::core::manifest::instance().path("dense", "hc_q8", hc_q8,
+                hc_q8 ? "STRATA_HC_Q8=1"
+                      : (v != nullptr && v[0] != '\0' && std::strcmp(v, "auto") != 0 ? "STRATA_HC_Q8 turned it off"
+                                                                                     : "off by default on this backend"));
         }
         if (hc_q8) {
             // a bf16 pack stores no Q8_0 copy: quantize the layers' down / up projections. A row the arena kept
@@ -1058,8 +1074,8 @@ bool NativeDense::add_hc_skip(const std::string& pack_dir, std::set<std::string>
     char line[1024], name[256];
     while (std::fgets(line, sizeof line, f)) {
         if (line[0] == '#' || std::sscanf(line, "%255s", name) != 1) continue;
-        const std::string n = name;
-        if (n.rfind("blk.", 0) == 0 && hc_q8_name(n) && (n.ends_with("_down.weight") || n.ends_with("_up.weight"))) skip.insert(n);
+        const std::string_view n(name);
+        if (n.starts_with("blk.") && hc_q8_name_sv(n) && (n.ends_with("_down.weight") || n.ends_with("_up.weight"))) skip.emplace(n);
     }
     std::fclose(f);
     return true;

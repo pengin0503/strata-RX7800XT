@@ -37,6 +37,7 @@
 #include <cstdio>
 #include <cstring>
 #include <limits>
+#include <memory>
 #include <optional>
 #include <system_error>
 #include <thread>
@@ -55,7 +56,7 @@ constexpr const char* kExtension = ".xsc";
 constexpr uint64_t kMaxHeader = uint64_t{1} << 30;
 constexpr uint64_t kMaxLayers = 4096;
 constexpr uint64_t kFnvOffset = 14695981039346656037ull, kFnvPrime = 1099511628211ull;
-constexpr size_t kStreamBufBytes = 256u * 1024u;
+constexpr size_t kStreamBufBytes = 1024u * 1024u;
 
 const char* env_drive_temp() noexcept {
 #if defined(_MSC_VER)
@@ -154,7 +155,7 @@ public:
         tmp_path_ = final_path.parent_path() /
                     ("." + final_path.filename().string() + "." + std::to_string(pid) + "." +
                      std::to_string(id) + ".tmp");
-        fd_ = ::open(tmp_path_.c_str(), O_CREAT | O_EXCL | O_RDWR, 0600);
+        fd_ = ::open(tmp_path_.c_str(), O_CREAT | O_EXCL | O_RDWR | O_CLOEXEC, 0600);
         if (fd_ < 0) {
             err = "cannot open temp file " + tmp_path_.string() + ": " + std::strerror(errno);
             tmp_path_.clear();
@@ -189,8 +190,11 @@ public:
             return false;
         }
 #endif
-        buf_.clear();
-        buf_.reserve(kStreamBufBytes);
+        if (!buf_ || buf_cap_ < kStreamBufBytes) {
+            buf_.reset(new uint8_t[kStreamBufBytes]);
+            buf_cap_ = kStreamBufBytes;
+        }
+        buf_used_ = 0;
         bytes_written_ = 0;
         return true;
     }
@@ -198,19 +202,33 @@ public:
     bool write(const void* data, size_t n, std::string& err) {
         if (n == 0) return true;
         const auto* p = static_cast<const uint8_t*>(data);
-        if (buf_.size() + n <= kStreamBufBytes) {
-            buf_.insert(buf_.end(), p, p + n);
+        if (buf_used_ + n <= buf_cap_) {
+            std::memcpy(buf_.get() + buf_used_, p, n);
+            buf_used_ += n;
             bytes_written_ += n;
             return true;
         }
-        if (!flush_buf(err)) return false;
-        if (n >= kStreamBufBytes) {
+        if (buf_used_ > 0) {
+            const size_t fill = buf_cap_ - buf_used_;
+            if (fill > 0 && n < buf_cap_) {
+                std::memcpy(buf_.get() + buf_used_, p, fill);
+                buf_used_ += fill;
+                p += fill;
+                n -= fill;
+                bytes_written_ += fill;
+            }
+            if (!flush_buf(err)) return false;
+        }
+        if (n >= buf_cap_) {
             if (!write_all(p, n, err)) return false;
             bytes_written_ += n;
             return true;
         }
-        buf_.insert(buf_.end(), p, p + n);
-        bytes_written_ += n;
+        if (n > 0) {
+            std::memcpy(buf_.get(), p, n);
+            buf_used_ = n;
+            bytes_written_ += n;
+        }
         return true;
     }
 
@@ -306,7 +324,7 @@ public:
     }
 
     void abort() noexcept {
-        buf_.clear();
+        buf_used_ = 0;
 #if !defined(_WIN32)
         if (fd_ >= 0) {
             (void) ::close(fd_);
@@ -327,13 +345,14 @@ public:
 
 private:
     bool flush_buf(std::string& err) {
-        if (buf_.empty()) return true;
-        const bool ok = write_all(buf_.data(), buf_.size(), err);
-        buf_.clear();
+        if (buf_used_ == 0) return true;
+        const bool ok = write_all(buf_.get(), buf_used_, err);
+        buf_used_ = 0;
         return ok;
     }
 
     bool write_all(const uint8_t* p, size_t n, std::string& err) {
+        if (n == 0) return true;
 #if !defined(_WIN32)
         if (fd_ < 0) {
             err = "writer is not open";
@@ -342,9 +361,10 @@ private:
         size_t off = 0;
         while (off < n) {
             const ssize_t w = ::write(fd_, p + off, n - off);
-            if (w < 0) {
-                if (errno == EINTR) continue;
-                err = "write failed for " + tmp_path_.string() + ": " + std::strerror(errno);
+            if (w <= 0) {
+                if (w < 0 && errno == EINTR) continue;
+                err = "write failed for " + tmp_path_.string() + ": " +
+                      (w == 0 ? "short write" : std::strerror(errno));
                 return false;
             }
             off += static_cast<size_t>(w);
@@ -370,7 +390,9 @@ private:
 #endif
     fs::path tmp_path_;
     fs::path final_path_;
-    std::vector<uint8_t> buf_;
+    std::unique_ptr<uint8_t[]> buf_;
+    size_t buf_cap_ = 0;
+    size_t buf_used_ = 0;
     uint64_t bytes_written_ = 0;
 };
 
@@ -385,11 +407,14 @@ public:
     bool open(const fs::path& path, std::string& err, bool header_only = false) {
         close();
 #if !defined(_WIN32)
-        fd_ = ::open(path.c_str(), O_RDONLY);
+        fd_ = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
         if (fd_ < 0) {
             err = "cannot open " + path.string() + ": " + std::strerror(errno);
             return false;
         }
+#if defined(POSIX_FADV_SEQUENTIAL)
+        if (!header_only) (void) ::posix_fadvise(fd_, 0, 0, POSIX_FADV_SEQUENTIAL);
+#endif
 #else
 #if defined(_MSC_VER)
 #pragma warning(push)
@@ -404,11 +429,22 @@ public:
             return false;
         }
 #endif
-        buf_.resize(header_only ? 16384u : kStreamBufBytes);
+        const size_t want = header_only ? 16384u : kStreamBufBytes;
+        if (!buf_ || buf_cap_ < want) {
+            buf_.reset(new uint8_t[want]);
+            buf_cap_ = want;
+        }
+        chunk_bytes_ = want;
         pos_ = 0;
         len_ = 0;
         eof_ = false;
         return true;
+    }
+
+    void advise_dontneed() const noexcept {
+#if !defined(_WIN32) && defined(POSIX_FADV_DONTNEED)
+        if (fd_ >= 0) (void) ::posix_fadvise(fd_, 0, 0, POSIX_FADV_DONTNEED);
+#endif
     }
 
     void close() noexcept {
@@ -429,16 +465,17 @@ public:
     }
 
     bool read_exact(void* dst, size_t n, std::string& err) {
+        if (n == 0) return true;
         auto* out = static_cast<uint8_t*>(dst);
         size_t need = n;
-        if (pos_ < len_ && need > 0) {
+        if (pos_ < len_) {
             const size_t take = (std::min)(need, len_ - pos_);
-            std::memcpy(out, buf_.data() + pos_, take);
+            std::memcpy(out, buf_.get() + pos_, take);
             pos_ += take;
             out += take;
             need -= take;
         }
-        if (need >= buf_.size() && need > 0) {
+        if (need >= chunk_bytes_) {
             return read_direct(out, need, err);
         }
         while (need > 0) {
@@ -448,7 +485,7 @@ public:
                 return false;
             }
             const size_t take = (std::min)(need, len_ - pos_);
-            std::memcpy(out, buf_.data() + pos_, take);
+            std::memcpy(out, buf_.get() + pos_, take);
             pos_ += take;
             out += take;
             need -= take;
@@ -517,7 +554,7 @@ private:
             return false;
         }
         for (;;) {
-            const ssize_t r = ::read(fd_, buf_.data(), buf_.size());
+            const ssize_t r = ::read(fd_, buf_.get(), chunk_bytes_);
             if (r < 0) {
                 if (errno == EINTR) continue;
                 err = "read failed: " + std::string(std::strerror(errno));
@@ -532,7 +569,7 @@ private:
             err = "reader is not open";
             return false;
         }
-        len_ = std::fread(buf_.data(), 1, buf_.size(), fp_);
+        len_ = std::fread(buf_.get(), 1, chunk_bytes_, fp_);
         if (len_ == 0) {
             if (std::ferror(fp_)) {
                 err = "read failed";
@@ -549,7 +586,9 @@ private:
 #else
     std::FILE* fp_ = nullptr;
 #endif
-    std::vector<uint8_t> buf_;
+    std::unique_ptr<uint8_t[]> buf_;
+    size_t buf_cap_ = 0;
+    size_t chunk_bytes_ = 0;
     size_t pos_ = 0;
     size_t len_ = 0;
     bool eof_ = false;
@@ -559,6 +598,7 @@ private:
 class Hash {
 public:
     void update(const void* data, size_t n) {
+        if (n == 0) return;
         const auto* p = static_cast<const uint8_t*>(data);
         total_ += n;
         if (pending_) {
@@ -675,7 +715,8 @@ int compress_chunk(Blosc2Context& c, const uint8_t* src, size_t len, int typesiz
         cp.nthreads = blosc2_threads(background);
         c.ctx = blosc2_create_cctx(cp);
     }
-    packed.resize(len + BLOSC2_MAX_OVERHEAD);
+    const size_t need = len + BLOSC2_MAX_OVERHEAD;
+    if (packed.size() < need) packed.resize(need);
     return c.ctx == nullptr ? -1
                             : blosc2_compress_ctx(c.ctx, src, static_cast<int32_t>(len), packed.data(),
                                                   static_cast<int32_t>(packed.size()));
@@ -777,8 +818,8 @@ private:
     size_t n_, at_ = 0;
 };
 
-bool decode(const std::vector<uint8_t>& raw, uint32_t version, Header& h) {
-    Reader r(raw.data(), raw.size());
+bool decode(const uint8_t* raw, size_t raw_len, uint32_t version, Header& h) {
+    Reader r(raw, raw_len);
     uint32_t fp = 0;
     uint8_t cvec = 0;
     uint64_t n = 0;
@@ -855,26 +896,33 @@ struct Writer {
     }
     template<class T> void value(const T& v) { write(&v, sizeof v); }
     bool compressing(size_t n, int typesize) const { return compress && typesize > 0 && n > 0; }
+    void write_part_header(uint64_t n, uint8_t codec) {
+        uint8_t hdr[sizeof(uint64_t) + sizeof(uint8_t)];
+        std::memcpy(hdr, &n, sizeof(n));
+        hdr[sizeof(n)] = codec;
+        write(hdr, sizeof(hdr));
+    }
     void part(const void* p, size_t n, int typesize = 0) {
-        value(static_cast<uint64_t>(n));
-        if (!compressing(n, typesize)) {
-            value(kCodecNone);
+        const uint8_t codec = compressing(n, typesize) ? kCodecBlosc2 : kCodecNone;
+        write_part_header(static_cast<uint64_t>(n), codec);
+        if (n == 0) return;
+        if (codec == kCodecNone) {
             write(p, n);
             return;
         }
-        value(kCodecBlosc2);
         for (size_t at = 0; at < n && ok; at += kChunk)
             chunk(static_cast<const uint8_t*>(p) + at, (std::min)(kChunk, n - at), typesize);
     }
     void part(const ConversationBuffer& b, int typesize = 0) {
-        value(static_cast<uint64_t>(b.size()));
-        if (!compressing(b.size(), typesize)) {
-            value(kCodecNone);
-            b.visit(0, b.size(), [&](const uint8_t* p, size_t n, size_t) { write(p, n); return ok; });
+        const size_t n = b.size();
+        const uint8_t codec = compressing(n, typesize) ? kCodecBlosc2 : kCodecNone;
+        write_part_header(static_cast<uint64_t>(n), codec);
+        if (n == 0) return;
+        if (codec == kCodecNone) {
+            b.visit(0, n, [&](const uint8_t* p, size_t k, size_t) { write(p, k); return ok; });
             return;
         }
-        value(kCodecBlosc2);
-        for (size_t at = 0; at < b.size() && ok; at += kChunk) {
+        for (size_t at = 0; at < n && ok; at += kChunk) {
             const size_t len = (std::min)(kChunk, b.size() - at);
             const uint8_t* src = nullptr;
             b.visit(at, len, [&](const uint8_t* p, size_t k, size_t) { if (k == len) src = p; return true; });
@@ -927,7 +975,11 @@ struct FileReader {
     }
     template<class T> bool value(T& v) { return read(&v, sizeof v); }
     bool size(uint64_t& n, uint8_t& codec) {
-        if (!value(n) || !value(codec) || n > left) return false;
+        uint8_t hdr[kPartHeader];
+        if (!read(hdr, sizeof(hdr))) return false;
+        std::memcpy(&n, hdr, sizeof(n));
+        codec = hdr[sizeof(n)];
+        if (n > left) return false;
         if (codec == kCodecBlosc2 && !conversation_disk_can_compress()) {
             why = "compressed, and this build has no c-blosc2";
             return false;
@@ -940,6 +992,7 @@ struct FileReader {
         uint64_t n = 0;
         uint8_t codec = 0;
         if (!size(n, codec)) return false;
+        if (n == 0) { v.clear(); return true; }
         v.resize(static_cast<size_t>(n));
         if (codec == kCodecNone) return read(v.data(), v.size());
         for (size_t at = 0; at < v.size(); at += kChunk)
@@ -950,7 +1003,8 @@ struct FileReader {
         uint64_t n = 0;
         uint8_t codec = 0;
         if (!size(n, codec)) return false;
-        b.resize(static_cast<size_t>(n));
+        if (n == 0) { b = {}; return true; }
+        b.resize_for_overwrite(static_cast<size_t>(n));
         if (codec == kCodecNone) return b.visit(0, b.size(), [&](uint8_t* p, size_t k, size_t) { return read(p, k); });
         for (size_t at = 0; at < b.size(); at += kChunk) {
             const size_t len = (std::min)(kChunk, b.size() - at);
@@ -1009,21 +1063,27 @@ std::vector<Found> scan(const fs::path& dir, bool both = false) {
     return out;
 }
 
-bool read_header(BufferedStreamReader& r, Header& h) {
-    char magic[4];
+bool read_header(BufferedStreamReader& r, Header& h, std::vector<uint8_t>& scratch) {
+    uint8_t preamble[kFrameHeaderOff];
     uint32_t version = 0;
     uint64_t length = 0, stored = 0;
     std::string io_err;
-    if (!r.read_exact(magic, 4, io_err) || std::memcmp(magic, kMagic, 4) != 0 ||
-        !r.read_exact(&version, sizeof version, io_err) || (version != kVersion && version != kVersionLoop) ||
-        !r.read_exact(&length, sizeof length, io_err) || length == 0 || length > kMaxHeader) return false;
-    std::vector<uint8_t> raw(static_cast<size_t>(length) + sizeof stored);
-    if (!r.read_exact(raw.data(), raw.size(), io_err)) return false;
-    std::memcpy(&stored, raw.data() + length, sizeof stored);
-    raw.resize(static_cast<size_t>(length));
+    if (!r.read_exact(preamble, sizeof(preamble), io_err) || std::memcmp(preamble, kMagic, 4) != 0) return false;
+    std::memcpy(&version, preamble + 4, sizeof(version));
+    std::memcpy(&length, preamble + 8, sizeof(length));
+    if ((version != kVersion && version != kVersionLoop) || length == 0 || length > kMaxHeader) return false;
+    const size_t total = static_cast<size_t>(length) + sizeof(stored);
+    scratch.resize(total);
+    if (!r.read_exact(scratch.data(), total, io_err)) return false;
+    std::memcpy(&stored, scratch.data() + length, sizeof(stored));
     Hash hash;
-    hash.update(raw.data(), raw.size());
-    return hash.digest() == stored && decode(raw, version, h);
+    hash.update(scratch.data(), static_cast<size_t>(length));
+    return hash.digest() == stored && decode(scratch.data(), static_cast<size_t>(length), version, h);
+}
+
+bool read_header(BufferedStreamReader& r, Header& h) {
+    std::vector<uint8_t> scratch;
+    return read_header(r, h, scratch);
 }
 
 ConversationCheckpoint prefix_of(const Header& h, const Header::Checkpoint& c) {
@@ -1073,6 +1133,7 @@ bool conversation_compress(const void* src, size_t n, int typesize, std::vector<
     out.clear();
 #ifdef STRATA_HAVE_BLOSC2
     if (typesize != 1 && typesize != 2 && typesize != 4) return false;
+    if (n == 0) return true;
     blosc2_once();
     std::optional<WideAffinity> wide;
     if (!background) wide.emplace();
@@ -1101,6 +1162,7 @@ bool conversation_compress(const void* src, size_t n, int typesize, std::vector<
 
 bool conversation_decompress(const uint8_t* src, size_t stored, void* dst, size_t n) {
 #ifdef STRATA_HAVE_BLOSC2
+    if (n == 0) return stored == 0;
     blosc2_once();
     const WideAffinity wide;
     thread_local Blosc2Context dctx;
@@ -1262,12 +1324,13 @@ bool ConversationDisk::open(ConversationDiskOptions options, std::string& error)
         const auto found_files = scan(options_.dir);
         entries_.reserve(found_files.size());
         BufferedStreamReader reader;
+        std::vector<uint8_t> header_scratch;
         std::string io_err;
         for (const Found& found : found_files) {
             io_err.clear();
             if (!reader.open(found.path, io_err, /*header_only=*/true)) continue;
             Header h;
-            const bool ok = read_header(reader, h);
+            const bool ok = read_header(reader, h, header_scratch);
             reader.close();
             if (!ok || h.fingerprint != options_.fingerprint) continue;
             Entry e;
@@ -1500,15 +1563,23 @@ bool ConversationDisk::load_path_unlocked(const fs::path& path, SavedConversatio
     ok = ok && r.value(layers) && layers <= kMaxLayers;
     if (ok) out.kv.resize(static_cast<size_t>(layers));
     for (auto& kv : out.kv) {
-        ok = ok && r.value(kv.format) && r.value(kv.cells) && r.value(kv.heads) && r.value(kv.head_dim) &&
-             r.value(kv.page_size) && r.value(kv.pooled_rows) && r.value(kv.idx_dim) &&
-             r.part(kv.k) && r.part(kv.v) && r.part(kv.k_scale) && r.part(kv.v_scale) && r.part(kv.pooled);
+        static_assert(sizeof(kv.format) + 6 * sizeof(int64_t) == kLayerHeader);
+        uint8_t lhdr[kLayerHeader];
+        ok = ok && r.read(lhdr, sizeof(lhdr));
+        if (!ok) break;
+        std::memcpy(&kv.format, lhdr, sizeof(kv.format));
+        int64_t dims[6] = {};
+        std::memcpy(dims, lhdr + sizeof(kv.format), sizeof(dims));
+        kv.cells = dims[0]; kv.heads = dims[1]; kv.head_dim = dims[2];
+        kv.page_size = dims[3]; kv.pooled_rows = dims[4]; kv.idx_dim = dims[5];
+        ok = r.part(kv.k) && r.part(kv.v) && r.part(kv.k_scale) && r.part(kv.v_scale) && r.part(kv.pooled);
         if (!ok) break;
     }
     if (!ok) return reject(r.why != nullptr ? r.why : "short or damaged body");
     if (r.left != 0 || !reader.at_eof()) return reject("unexpected length");
     if (r.hash.digest() != h.body_hash) return reject("checksum differs");
     last_io_direct_.store(reader.used_direct(), std::memory_order_release);
+    reader.advise_dontneed();
     reader.close();
     image = std::move(out);
     return true;
@@ -1830,7 +1901,10 @@ bool ConversationDisk::save_impl(const SavedConversation& image, bool background
     Hash name;
     name.update(options_.fingerprint.data(), options_.fingerprint.size());
     name.update(h.ids.data(), h.ids.size() * sizeof(int32_t));
-    for (const auto& k : h.imgs) { name.update(&k.start, 8); name.update(&k.hash, 8); }
+    for (const auto& k : h.imgs) {
+        const uint64_t pair[2] = {static_cast<uint64_t>(k.start), k.hash};
+        name.update(pair, sizeof(pair));
+    }
     const uint8_t cvec = static_cast<uint8_t>(h.cvec);
     name.update(&cvec, 1);
     const fs::path path = options_.dir / (hex(name.digest()) + kExtension);
@@ -1858,8 +1932,12 @@ bool ConversationDisk::save_impl(const SavedConversation& image, bool background
     for (size_t i : kept) write_state(image.checkpoints[i]);
     w.value(static_cast<uint64_t>(image.kv.size()));
     for (const auto& kv : image.kv) {
-        w.value(kv.format); w.value(kv.cells); w.value(kv.heads); w.value(kv.head_dim);
-        w.value(kv.page_size); w.value(kv.pooled_rows); w.value(kv.idx_dim);
+        static_assert(sizeof(kv.format) + 6 * sizeof(int64_t) == kLayerHeader);
+        uint8_t lhdr[kLayerHeader];
+        std::memcpy(lhdr, &kv.format, sizeof(kv.format));
+        const int64_t dims[6] = {kv.cells, kv.heads, kv.head_dim, kv.page_size, kv.pooled_rows, kv.idx_dim};
+        std::memcpy(lhdr + sizeof(kv.format), dims, sizeof(dims));
+        w.write(lhdr, sizeof(lhdr));
         const int kv_type = (kv.format & 15) == strata::kernels::kKvF16 ? 2 : 0;
         w.part(kv.k, kv_type); w.part(kv.v, kv_type); w.part(kv.k_scale); w.part(kv.v_scale);
         w.part(kv.pooled, sizeof(float));

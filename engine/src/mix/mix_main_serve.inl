@@ -85,9 +85,13 @@
             int zero_streak = 0;
             bool initialized = false;
 
-            static bool env_enabled() {
+            static bool env_enabled() noexcept {
                 const char* v = std::getenv("STRATA_ADAPTIVE_SPEC_LEN");
-                return v && v[0] != '\0' && std::atoi(v) != 0;
+                if (!v || v[0] == '\0') return false;
+                errno = 0;
+                char* end = nullptr;
+                const long parsed = std::strtol(v, &end, 10);
+                return end != v && *end == '\0' && errno != ERANGE && parsed != 0;
             }
 
             static float grow_thresh(int k) {
@@ -141,7 +145,23 @@
         };
         AdaptiveSpecLenController adaptive_spec;
 
+        strata::mix::ServeBufferPool serve_bufs(4096, 4096);
+        auto emit_token_fast = [&](int32_t tok) {
+            const std::string_view sv = serve_bufs.format_token_line(tok);
+            (void)std::fwrite(sv.data(), 1, sv.size(), proto_out);
+            std::fflush(proto_out);
+        };
+        auto flush_batched_tokens = [&]() {
+            const auto& lb = serve_bufs.line_buf();
+            if (!lb.empty()) {
+                (void)std::fwrite(lb.data(), 1, lb.size(), proto_out);
+                std::fflush(proto_out);
+                serve_bufs.clear_line();
+            }
+        };
+
         std::vector<int32_t> resident;
+        resident.reserve(4096);
         while (true) {
             std::string line;
             {
@@ -245,32 +265,56 @@
                     st->gen_active = false;
                 }
             } gen_active_guard{input_state};
-            std::istringstream iss(line);
-            std::string cmd;
+
+            // Zero-copy string_view parsing of GEN <max_new> [k=v ...] <csv_ids>.
+            const std::string_view line_sv(line);
+            size_t scan_pos = 3;  // skip "GEN"
+            auto next_ws_token = [&]() -> std::string_view {
+                while (scan_pos < line_sv.size() &&
+                       (line_sv[scan_pos] == ' ' || line_sv[scan_pos] == '\t')) {
+                    ++scan_pos;
+                }
+                const size_t start = scan_pos;
+                while (scan_pos < line_sv.size() &&
+                       line_sv[scan_pos] != ' ' && line_sv[scan_pos] != '\t') {
+                    ++scan_pos;
+                }
+                return line_sv.substr(start, scan_pos - start);
+            };
             int req_max_new = 256;
-            iss >> cmd >> req_max_new;
+            const std::string_view max_new_sv = next_ws_token();
+            if (!max_new_sv.empty()) {
+                int parsed_max = 256;
+                const auto [p, ec] = std::from_chars(max_new_sv.data(), max_new_sv.data() + max_new_sv.size(), parsed_max, 10);
+                if (ec == std::errc{} && p == max_new_sv.data() + max_new_sv.size()) {
+                    req_max_new = parsed_max;
+                }
+            }
             if (req_max_new < 0) req_max_new = 0;
-            std::string tok_str, last_field;
-            while (iss >> tok_str) {
-                if (tok_str.find('=') != std::string::npos) {
-                    if (tok_str.rfind("image=", 0) == 0) {
+
+            std::string_view last_field;
+            bool image_rejected = false;
+            for (std::string_view tok_sv = next_ws_token(); !tok_sv.empty(); tok_sv = next_ws_token()) {
+                if (tok_sv.find('=') != std::string_view::npos) {
+                    if (tok_sv.rfind("image=", 0) == 0) {
                         proto("ERR image: picture reader not enabled on strata-mix");
-                        last_field.clear();
+                        last_field = {};
+                        image_rejected = true;
                         break;
                     }
                     continue;
                 }
-                last_field = tok_str;
+                last_field = tok_sv;
             }
             if (last_field.empty()) {
-                if (line.find("image=") == std::string::npos) proto("ERR missing prompt token ids");
+                if (!image_rejected) proto("ERR missing prompt token ids");
                 continue;
             }
-            auto req_ids = parse_csv_ids(last_field);
-            if (req_ids.empty()) {
+            if (!serve_bufs.parse_csv_token_ids(last_field, MixRuntime::kV)) {
                 proto("ERR empty prompt token ids");
                 continue;
             }
+            const auto& req_ids = serve_bufs.token_ids();
             if (static_cast<int>(req_ids.size()) >= rt.max_ctx) {
                 proto("ERR prompt length %zu exceeds max_ctx %d", req_ids.size(), rt.max_ctx);
                 continue;
@@ -278,11 +322,9 @@
 
             size_t reused = 0;
             if (!resident.empty() && req_ids.size() > resident.size()) {
-                bool match = true;
-                for (size_t i = 0; i < resident.size(); ++i) {
-                    if (req_ids[i] != resident[i]) { match = false; break; }
-                }
-                if (match) reused = resident.size();
+                const size_t lcp = strata::mix::StrictResumePlanner::longest_common_prefix(
+                    resident.data(), resident.size(), req_ids.data(), req_ids.size());
+                if (lcp == resident.size()) reused = resident.size();
             }
             const bool adaptive_spec_on = enable_spec && AdaptiveSpecLenController::env_enabled();
             const int max_spec_k = std::clamp(spec_auto ? 4 : std::max(spec_k, 1), 1, 4);
@@ -295,6 +337,7 @@
                 proto("RESUME %zu", reused);
             }
 
+            const auto turn_env = MixRuntime::DecodeStepEnvSnapshot::capture();
             const double tp0 = now_s();
             const size_t new_n = req_ids.size() - reused;
             int next_tok = -1;
@@ -321,7 +364,7 @@
                               }
                           })
                         : std::function<void(const float*, int, int)>{});
-                next_tok = rt.step(req_ids.back(), /*want_next=*/true, false);
+                next_tok = rt.step(req_ids.back(), /*want_next=*/true, false, &turn_env);
                 if (enable_spec) {
                     const int32_t mtp_tok = next_tok;
                     const int last_pos = static_cast<int>(req_ids.size()) - 1;
@@ -336,7 +379,7 @@
                 for (size_t i = reused; i < req_ids.size(); ++i) {
                     if (input_state->stop_flag.load(std::memory_order_acquire)) break;
                     const bool is_last = (i + 1 == req_ids.size());
-                    next_tok = rt.step(req_ids[i], is_last, false);
+                    next_tok = rt.step(req_ids[i], is_last, false, &turn_env);
                     if (enable_spec) {
                         const int32_t mtp_tok = is_last ? next_tok : req_ids[i + 1];
                         const int d0 = mtp.step(rt.d_h, &mtp_tok, 1, static_cast<int>(i), /*commit_kv=*/true, /*want_next=*/is_last);
@@ -363,7 +406,11 @@
                 resident.clear();
             } else {
                 resident.reserve(req_ids.size() + static_cast<size_t>(req_max_new));
-                resident = req_ids;
+                if (reused == 0) {
+                    resident.assign(req_ids.begin(), req_ids.end());
+                } else {
+                    resident.insert(resident.end(), req_ids.begin() + static_cast<std::ptrdiff_t>(reused), req_ids.end());
+                }
             }
             const double td0 = now_s();
             int made = 0;
@@ -382,11 +429,11 @@
                     if (rt.pos + 1 >= rt.max_ctx) { reason = "length"; break; }
                     const int tok = next_tok;
                     if (is_stop_tok(tok)) { reason = "stop"; break; }
-                    proto("T %d", tok);
+                    emit_token_fast(tok);
                     ++made;
                     if (step_i + 1 < req_max_new && !input_state->stop_flag.load(std::memory_order_acquire)) {
                         resident.push_back(tok);
-                        next_tok = rt.step(tok, /*want_next=*/true, false);
+                        next_tok = rt.step(tok, /*want_next=*/true, false, &turn_env);
                     }
                 }
             } else {
@@ -394,7 +441,7 @@
                 if (is_stop_tok(next_tok)) {
                     reason = "stop";
                 } else {
-                    proto("T %d", next_tok);
+                    emit_token_fast(next_tok);
                     ++made;
                     float ema_acc = 0.70f;
                     bool done_gen = (made >= req_max_new);
@@ -405,8 +452,9 @@
                         int32_t am[5] = {};
                         int keep = 1;
                         const int pos_before = rt.pos;
-                        rt.verify_step(win, N, am, keep);
-                        for (int j = 0; j < keep; ++j) resident.push_back(win[j]);
+                        rt.verify_step(win, N, am, keep, &turn_env);
+                        resident.insert(resident.end(), win, win + keep);
+                        serve_bufs.clear_line();
                         for (int j = 0; j < keep; ++j) {
                             const int32_t tok = am[j];
                             if (is_stop_tok(tok)) {
@@ -414,7 +462,7 @@
                                 done_gen = true;
                                 break;
                             }
-                            proto("T %d", tok);
+                            serve_bufs.append_token_line(tok);
                             ++made;
                             if (made >= req_max_new) {
                                 reason = "length";
@@ -422,6 +470,7 @@
                                 break;
                             }
                         }
+                        flush_batched_tokens();
                         if (done_gen || input_state->stop_flag.load(std::memory_order_acquire)) {
                             if (input_state->stop_flag.load(std::memory_order_acquire)) reason = "cancel";
                             if (pos_before + keep <= rt.max_ctx) {

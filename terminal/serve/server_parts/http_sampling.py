@@ -19,7 +19,17 @@ _EFFORT_HY4 = _EFFORT_STD | {"max"}
 
 
 def _is_finite_number(value) -> bool:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
+    vt = type(value)
+    if vt is float:
+        return math.isfinite(value)
+    if vt is int:
+        if value.bit_length() <= 1023:
+            return True
+        try:
+            return math.isfinite(value)
+        except OverflowError:  # JSON integers can exceed the floating point range of the engine.
+            return False
+    if vt is bool or isinstance(value, bool) or not isinstance(value, (int, float)):
         return False
     try:
         return math.isfinite(value)
@@ -28,6 +38,11 @@ def _is_finite_number(value) -> bool:
 
 
 def _is_finite_int(value) -> bool:
+    vt = type(value)
+    if vt is int:
+        return _is_finite_number(value)
+    if vt is float:
+        return math.isfinite(value) and value.is_integer()
     return _is_finite_number(value) and value == int(value)
 
 
@@ -297,6 +312,19 @@ def sampling_defaults_from_config(cfg: dict) -> dict:
 SPLIT_KEYS = ("split_fallback", "split_engine_note")
 
 
+_REQUEST_SAMPLING_FIELDS = (
+    ("temperature", False),
+    ("top_p", False),
+    ("min_p", False),
+    ("presence_penalty", False),
+    ("frequency_penalty", False),
+    ("repetition_penalty", False),
+    ("top_k", True),
+    ("penalty_last_n", True),
+    ("seed", True),
+)
+
+
 def check_request_sampling(req) -> None:
     """A request's invalid sampling field ("temperature": "bad", "top_k": 40.0, "seed": true) is a 400
     that names the field, as the same value is through POST /settings or the run config.  Unchecked, the value
@@ -306,15 +334,14 @@ def check_request_sampling(req) -> None:
     greedy, top_k 0 or above 64 is clamped, a seed <= 0 is unset), and an absent or null field is not checked."""
     if not isinstance(req, dict):
         return
+    req_get = req.get
     # #1819: llama.cpp's names; the OpenAI-style field wins when both are sent
-    if req.get("repeat_penalty") is not None and req.get("repetition_penalty") is None:
+    if req_get("repeat_penalty") is not None and req_get("repetition_penalty") is None:
         req["repetition_penalty"] = req["repeat_penalty"]
-    for key, integer in (("temperature", False), ("top_p", False), ("min_p", False), ("presence_penalty", False),
-                         ("frequency_penalty", False), ("repetition_penalty", False), ("top_k", True),
-                         ("penalty_last_n", True), ("seed", True)):
-        alias = key == "penalty_last_n" and req.get(key) is None
+    for key, integer in _REQUEST_SAMPLING_FIELDS:
+        alias = key == "penalty_last_n" and req_get(key) is None
         source = "repeat_last_n" if alias else key
-        value = req.get(source)
+        value = req_get(source)
         if value is None:
             continue
         if isinstance(value, str) and value.strip():      # some clients send numbers as strings: read and used
@@ -440,6 +467,10 @@ def default_model_name(cfg: dict) -> str:
     return FAMILY_MODEL_NAMES.get(arch or "qwen4exp", "qwen3.8-flash-next")
 
 
+_HISTORY_OUTPUT_TYPES = frozenset(("function_call_output", "custom_tool_call_output"))
+_HISTORY_CALL_TYPES = frozenset(("function_call", "custom_tool_call"))
+
+
 def _history_call_names(req) -> list:
     """The tool names a request's own conversation called, in order, on any of the three routes: Chat Completions (an assistant
     message's tool_calls), Anthropic (an assistant message's tool_use blocks) and Responses (function_call / custom_tool_call
@@ -447,34 +478,49 @@ def _history_call_names(req) -> list:
     exist: `AI_NoSuchToolError: Model tried to call unavailable tool 'edit'`) is not a tool the client has and is left out."""
     calls = []          # (name, call id)
     results = {}        # Keep references; extract result text only for names still in doubt.
-    for message in req.get("messages") or []:
-        if not isinstance(message, dict):
-            continue
-        role, content = message.get("role"), message.get("content")
-        if role == "tool":
-            results[message.get("tool_call_id")] = content
-        elif role == "assistant":
-            # Preserve Chat call order ahead of content blocks even for a mixed transcript.
-            for call in message.get("tool_calls") or []:
-                if isinstance(call, dict) and isinstance(call.get("function"), dict):
-                    calls.append((call["function"].get("name"), call.get("id")))
-        if isinstance(content, list):
-            for block in content:
-                if not isinstance(block, dict):
-                    continue
-                if block.get("type") == "tool_result":
-                    results[block.get("tool_use_id")] = block.get("content")
-                elif role == "assistant" and block.get("type") == "tool_use":
-                    calls.append((block.get("name"), block.get("id")))
+    calls_append = calls.append
+    messages = req.get("messages")
+    if messages:
+        for message in messages:
+            if not isinstance(message, dict):
+                continue
+            role, content = message.get("role"), message.get("content")
+            if role == "tool":
+                results[message.get("tool_call_id")] = content
+            elif role == "assistant":
+                # Preserve Chat call order ahead of content blocks even for a mixed transcript.
+                tcs = message.get("tool_calls")
+                if tcs:
+                    for call in tcs:
+                        if isinstance(call, dict):
+                            fn = call.get("function")
+                            if isinstance(fn, dict):
+                                calls_append((fn.get("name"), call.get("id")))
+            if isinstance(content, list):
+                for block in content:
+                    if not isinstance(block, dict):
+                        continue
+                    btype = block.get("type")
+                    if btype == "tool_result":
+                        results[block.get("tool_use_id")] = block.get("content")
+                    elif role == "assistant" and btype == "tool_use":
+                        calls_append((block.get("name"), block.get("id")))
     items = req.get("input")
-    for item in items if isinstance(items, list) else []:
-        if isinstance(item, dict) and item.get("type") in ("function_call_output", "custom_tool_call_output"):
-            results[item.get("call_id")] = item.get("output")
-        if isinstance(item, dict) and item.get("type") in ("function_call", "custom_tool_call"):
-            name = item.get("name")
-            if isinstance(name, str) and name and isinstance(item.get("namespace"), str) and item["namespace"]:
-                name = f"{item['namespace']}.{name}"
-            calls.append((name, item.get("call_id")))
+    if isinstance(items, list):
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            itype = item.get("type")
+            if itype in _HISTORY_OUTPUT_TYPES:
+                results[item.get("call_id")] = item.get("output")
+            elif itype in _HISTORY_CALL_TYPES:
+                name = item.get("name")
+                ns = item.get("namespace")
+                if isinstance(name, str) and name and isinstance(ns, str) and ns:
+                    name = f"{ns}.{name}"
+                calls_append((name, item.get("call_id")))
+    if not calls:
+        return []
     # Dict insertion order is first mention, even if that first call was refused.
     # A single accepted call is enough; do not re-scan prior names or later tool outputs.
     kept = {}
@@ -512,9 +558,12 @@ def with_history_tools(tools, req) -> list:
     if not tools or not isinstance(req, dict):
         return tools
     try:
+        history_names = _history_call_names(req)
+        if not history_names:
+            return tools
         have = {t.get("name") for t in tools if isinstance(t, dict)}
         extra = []
-        for name in _history_call_names(req):
+        for name in history_names:
             if isinstance(name, str) and name and name not in have:
                 have.add(name)
                 extra.append({"name": name, "parameters": {"type": "object", "properties": {}}})
@@ -525,7 +574,9 @@ def with_history_tools(tools, req) -> list:
 
 
 _TRACK14_SAMPLER_PRESETS = ("exact_greedy", "code_json", "ja_chat", "think_reasoning")
+_TRACK14_SAMPLER_PRESET_SET = frozenset(_TRACK14_SAMPLER_PRESETS)
 _TRACK14_YARN_TARGET_CTXS = (262144, 524288, 1048576)
+_TRACK14_YARN_TARGET_CTX_SET = frozenset(_TRACK14_YARN_TARGET_CTXS)
 _TRACK14_BOOL_KEYS = (
     "enable_lossless_sampler",
     "enable_composite_drafter",
@@ -534,6 +585,12 @@ _TRACK14_BOOL_KEYS = (
     "enable_yarn_leansparse",
     "enable_json_grammar_mask",
 )
+_TRACK14_HARD_LOCKS = (
+    ("hc_q8", "Hard lock violation: STRATA_HC_Q8=1 is rejected (must remain 0)."),
+    ("kv_fp8", "Hard lock violation: STRATA_KV_FP8=1 is rejected (must remain 0)."),
+    ("tree_verify", "Hard lock violation: Tree-Verify is rejected for 30-layer GDN (61.4 MiB state)."),
+    ("enable_tree_verify", "Hard lock violation: Tree-Verify is rejected for 30-layer GDN (61.4 MiB state)."),
+)
 
 
 def _parse_sampler_preset(container: dict) -> str | None:
@@ -541,7 +598,7 @@ def _parse_sampler_preset(container: dict) -> str | None:
     if raw_preset is None or not str(raw_preset).strip():
         return None
     preset = str(raw_preset).strip().lower()
-    if preset not in _TRACK14_SAMPLER_PRESETS:
+    if preset not in _TRACK14_SAMPLER_PRESET_SET:
         raise ValueError(f"Invalid sampler preset {raw_preset!r}; expected one of {_TRACK14_SAMPLER_PRESETS}.")
     return preset
 
@@ -573,30 +630,29 @@ def extract_mix_track1_4_request_options(req: dict) -> dict:
     """
     if not isinstance(req, dict):
         return {}
+    if "rx7800xtAutoTune" not in req and "mixTrack14" not in req and "track1_4" not in req:
+        return {}
 
     sources: list[dict] = []
     for key in ("rx7800xtAutoTune", "mixTrack14", "track1_4"):
-        if key in req and req[key] is not None:
-            if not isinstance(req[key], dict):
-                if key in ("mixTrack14", "track1_4"):
+        val = req.get(key)
+        if val is not None:
+            if not isinstance(val, dict):
+                if key != "rx7800xtAutoTune":
                     raise ValueError(f"{key} must be an object when provided.")
                 continue
-            sources.append(req[key])
+            sources.append(val)
 
     if not sources:
         return {}
 
-    merged: dict = {}
-    for src_dict in sources:
-        merged.update(src_dict)
+    merged = sources[0] if len(sources) == 1 else {}
+    if len(sources) > 1:
+        for src_dict in sources:
+            merged.update(src_dict)
 
     # Hard-lock rejections
-    for lock_key, msg in (
-        ("hc_q8", "Hard lock violation: STRATA_HC_Q8=1 is rejected (must remain 0)."),
-        ("kv_fp8", "Hard lock violation: STRATA_KV_FP8=1 is rejected (must remain 0)."),
-        ("tree_verify", "Hard lock violation: Tree-Verify is rejected for 30-layer GDN (61.4 MiB state)."),
-        ("enable_tree_verify", "Hard lock violation: Tree-Verify is rejected for 30-layer GDN (61.4 MiB state)."),
-    ):
+    for lock_key, msg in _TRACK14_HARD_LOCKS:
         if lock_key in merged and merged[lock_key] is not None:
             raw_lock = merged[lock_key]
             if not isinstance(raw_lock, bool):
@@ -635,7 +691,7 @@ def extract_mix_track1_4_request_options(req: dict) -> dict:
             raise ValueError(
                 f"Invalid YaRN target context {raw_ctx!r}; expected 262144, 524288, or 1048576."
             ) from exc
-        if ctx_val not in _TRACK14_YARN_TARGET_CTXS:
+        if ctx_val not in _TRACK14_YARN_TARGET_CTX_SET:
             raise ValueError(
                 f"Invalid YaRN target context {raw_ctx!r}; expected 262144, 524288, or 1048576."
             )
@@ -649,10 +705,16 @@ def extract_mix_track1_4_request_options(req: dict) -> dict:
             adapters = [str(a).strip() for a in raw_adapters if a is not None and str(a).strip()]
         else:
             raise ValueError("lora_adapters must be a comma-separated string or list of names.")
-        has_lpf = any("lpfchan" in a.lower() for a in adapters)
-        has_os = any("os-software" in a.lower() for a in adapters)
-        if has_lpf and has_os:
-            raise ValueError("Hard lock violation: LoRA stacking of LPFchan + OS-Software is forbidden.")
+        has_lpf = False
+        has_os = False
+        for a in adapters:
+            al = a.lower()
+            if "lpfchan" in al:
+                has_lpf = True
+            if "os-software" in al:
+                has_os = True
+            if has_lpf and has_os:
+                raise ValueError("Hard lock violation: LoRA stacking of LPFchan + OS-Software is forbidden.")
         if adapters:
             out["lora_adapters"] = adapters
 

@@ -29,9 +29,10 @@ XESTRATA_LOOP_GUARD / STRATA_LOOP_GUARD or request/config ``loop_guard``.
 """
 from __future__ import annotations
 
-import math
 from collections import deque
+import functools
 from itertools import islice
+import math
 import os
 import re
 from typing import Any, Callable, Mapping, NamedTuple
@@ -57,6 +58,11 @@ PENALTY_EXTRA = 128     # it applies to the next 2 x period + this many tokens, 
 PENALTY_N_MAX = 4096    # (the engine counts at most this many: kPenaltyWindowCap in src/program/generate.cpp)
 
 PENALTY, CLOSE_THINKING, STOP = "penalty", "close_thinking", "stop"
+_ACTION_DESC = {
+    PENALTY: "repeats dropped, a short repetition penalty",
+    CLOSE_THINKING: "thinking closed",
+    STOP: "answer ended",
+}
 
 _BOOL_TRUE = frozenset({"1", "true", "on", "yes"})
 _BOOL_FALSE = frozenset({"0", "false", "off", "no", "none"})
@@ -129,12 +135,39 @@ class Action(NamedTuple):
     at: int             # the tokens written when it was seen (before the drop)
 
     def describe(self) -> str:
-        what = {PENALTY: "repeats dropped, a short repetition penalty", CLOSE_THINKING: "thinking closed",
-                STOP: "answer ended"}[self.kind]
-        if self.where == "tool call":
-            what = "a short repetition penalty, the call kept whole"
+        what = "a short repetition penalty, the call kept whole" if self.where == "tool call" else _ACTION_DESC[self.kind]
         return (f"a {self.period}-token block {self.copies:.0f} times in the {self.where} at token {self.at:,}: "
                 f"{what}")
+
+
+@functools.lru_cache(maxsize=32)
+def _build_need_tables(
+    p_min: int,
+    p_max: int,
+    min_span: int,
+    reps_short: int,
+    reps_long: int,
+    short_below: int,
+    reps_short_think: int,
+    reps_long_think: int,
+    min_span_think: int,
+) -> tuple[tuple[int, ...], tuple[int, ...], int, int]:
+    need = [0] * (p_max + 1)
+    need_think = [0] * (p_max + 1)
+    min_need = 1 << 60
+    min_need_think = 1 << 60
+    for p in range(p_min, p_max + 1):
+        reps = reps_short if p < short_below else reps_long
+        nv = max((reps - 1) * p, min_span - p)
+        need[p] = nv
+        if nv < min_need:
+            min_need = nv
+        reps = reps_short_think if p < short_below else reps_long_think
+        ntv = max((reps - 1) * p, min_span_think - p)
+        need_think[p] = ntv
+        if ntv < min_need_think:
+            min_need_think = ntv
+    return tuple(need), tuple(need_think), min_need, min_need_think
 
 
 class LoopDetector:
@@ -150,13 +183,10 @@ class LoopDetector:
                  min_span_think: int = MIN_SPAN_THINK):
         self.p_min = max(1, int(p_min))
         self.p_max = max(self.p_min, int(p_max))
-        self.need = [0] * (self.p_max + 1)      # the run a period needs in the answer ...
-        self.need_think = [0] * (self.p_max + 1)  # ... and in the thinking (more copies)
-        for p in range(self.p_min, self.p_max + 1):
-            reps = reps_short if p < short_below else reps_long
-            self.need[p] = max((reps - 1) * p, min_span - p)
-            reps = reps_short_think if p < short_below else reps_long_think
-            self.need_think[p] = max((reps - 1) * p, min_span_think - p)
+        self.need, self.need_think, self._min_need, self._min_need_think = _build_need_tables(
+            self.p_min, self.p_max, int(min_span), int(reps_short), int(reps_long), int(short_below),
+            int(reps_short_think), int(reps_long_think), int(min_span_think),
+        )
         self.reset()
 
     def reset(self, tokens=()) -> None:
@@ -174,8 +204,9 @@ class LoopDetector:
             self.n = min(n, 3 * span)
         self.hold, self.runs = 0, {}
         seen: dict[int, deque[int]] = {}
+        seen_get = seen.get
         for pos, token in enumerate(self.recent, self.n - len(self.recent)):
-            q = seen.get(token)
+            q = seen_get(token)
             if q is None:
                 seen[token] = deque((pos,))
             else:
@@ -188,21 +219,57 @@ class LoopDetector:
         seen = self.seen
         q = seen.get(t)
         runs: dict[int, int] = {}
-        hold, best = 0, 0
+        hold = 0
+        best = 0
         if q is None:
             seen[t] = deque((i,))
         else:
-            old, need, p_min = self.runs, self.need_think if thinking else self.need, self.p_min
-            for j in q:                         # (oldest first: the periods from the longest down)
-                p = i - j
-                if p < p_min:
-                    break
-                r = old.get(p, 0) + 1
-                runs[p] = r
-                if r > hold:
-                    hold = r
-                if r >= need[p]:
-                    best = p                    # the shortest that is a loop: its fundamental period
+            p_min = self.p_min
+            if i - q[0] >= p_min:
+                old = self.runs
+                need = self.need_think if thinking else self.need
+                min_need = self._min_need_think if thinking else self._min_need
+                if not old:
+                    hold = 1
+                    if min_need > 1:
+                        if i - q[-1] >= p_min:
+                            runs = {i - j: 1 for j in q}
+                        else:
+                            for j in q:
+                                p = i - j
+                                if p < p_min:
+                                    break
+                                runs[p] = 1
+                    else:
+                        for j in q:
+                            p = i - j
+                            if p < p_min:
+                                break
+                            runs[p] = 1
+                            if 1 >= need[p]:
+                                best = p
+                else:
+                    old_get = old.get
+                    if i - q[-1] >= p_min:
+                        for j in q:
+                            p = i - j
+                            r = old_get(p, 0) + 1
+                            runs[p] = r
+                            if r > hold:
+                                hold = r
+                            if r >= min_need and r >= need[p]:
+                                best = p
+                    else:
+                        for j in q:
+                            p = i - j
+                            if p < p_min:
+                                break
+                            r = old_get(p, 0) + 1
+                            runs[p] = r
+                            if r > hold:
+                                hold = r
+                            if r >= min_need and r >= need[p]:
+                                best = p
             q.append(i)
         # Evict AFTER matching: a token exactly p_max back is still valid.
         recent = self.recent
@@ -224,10 +291,10 @@ def penalty_window(period: int) -> int:
 
 # the thinking's edges in the text: Qwen's and GLM's <think> ... </think>, ERNIE 5.5's <ernie:think> ... </ernie:think>,
 # Inkling's <|content_thinking|> ... <|end_message|>|<|content_text|>, and Harmony's analysis channel
-_THINK_OPEN = re.compile(r"<think>|<ernie:think>|<\|content_thinking\|>|<\|channel\|>analysis")
-_THINK_CLOSE = re.compile(
-    r"</think>|</ernie:think>|<\|end_message\|>|<\|content_text\|>|<\|channel\|>(?:final|commentary)"
-)
+_THINK_OPEN_SRC = r"<think>|<ernie:think>|<\|content_thinking\|>|<\|channel\|>analysis"
+_THINK_CLOSE_SRC = r"</think>|</ernie:think>|<\|end_message\|>|<\|content_text\|>|<\|channel\|>(?:final|commentary)"
+_THINK_OPEN = re.compile(_THINK_OPEN_SRC)
+_THINK_CLOSE = re.compile(_THINK_CLOSE_SRC)
 _TAIL = 48              # the text kept to find a marker split across tokens
 
 
@@ -275,14 +342,18 @@ class LoopGuard:
         if not text:
             return
         buf = self.tail + text
+        pos = 0
         if "<" in buf:
+            in_think = self.in_think
             while True:
-                m = (_THINK_CLOSE if self.in_think else _THINK_OPEN).search(buf)
+                m = (_THINK_CLOSE if in_think else _THINK_OPEN).search(buf, pos)
                 if m is None:
                     break
-                self.in_think = not self.in_think
-                buf = buf[m.end():]
-        self.tail = buf[-_TAIL:]
+                in_think = not in_think
+                pos = m.end()
+            self.in_think = in_think
+        cut = len(buf) - _TAIL
+        self.tail = buf[pos if pos > cut else (cut if cut > 0 else 0):]
 
     def follow(self, t: int) -> None:
         """A token the guard does not judge (one the server wrote itself: a wrap-up, a closing tag): its text only."""
@@ -313,9 +384,11 @@ class LoopGuard:
     def rewind(self, kept: list[int]) -> None:
         """Start again from what is kept (the tokens the client got): the detector and the text's state."""
         self._text_reset()
-        if self.piece is not None:
-            for t in kept:
-                self.follow(t)
+        piece = self.piece
+        if piece is not None and kept:
+            joined = "".join(chunk for t in kept if (chunk := piece(t)))
+            if joined:
+                self._scan(joined)
         self.det.reset(kept)
 
     def resume(self, kept: list[int], act: Action) -> None:
@@ -356,10 +429,17 @@ class LoopGuard:
 # loop whose repeated tokens touch a tool call is never cut and never closes the thinking; a loop inside one call's
 # own text (a line written again and again) only gets the short repetition penalty, once a call.  Outside tool calls
 # nothing changes.
-_TOOL_OPEN = re.compile(
-    r"<tool_call>|<ernie:tool_call>|<\|content_invoke_tool_(?:json|text)\|>|to=functions\."
-)
-_TOOL_CLOSE = re.compile(r"</tool_call>|</ernie:tool_call>|<\|end_message\|>|<\|call\|>")
+_TOOL_OPEN_SRC = r"<tool_call>|<ernie:tool_call>|<\|content_invoke_tool_(?:json|text)\|>|to=functions\."
+_TOOL_CLOSE_SRC = r"</tool_call>|</ernie:tool_call>|<\|end_message\|>|<\|call\|>"
+_TOOL_OPEN = re.compile(_TOOL_OPEN_SRC)
+_TOOL_CLOSE = re.compile(_TOOL_CLOSE_SRC)
+# Pre-compiled combined state regexes: `think` precedes `tool` so ties at equal start() resolve to `think`.
+_TOOL_SAFE_PATTERNS = {
+    (False, False): re.compile(f"(?P<think>{_THINK_OPEN_SRC})|(?P<tool>{_TOOL_OPEN_SRC})"),
+    (False, True): re.compile(f"(?P<think>{_THINK_OPEN_SRC})|(?P<tool>{_TOOL_CLOSE_SRC})"),
+    (True, False): re.compile(f"(?P<think>{_THINK_CLOSE_SRC})|(?P<tool>{_TOOL_OPEN_SRC})"),
+    (True, True): re.compile(f"(?P<think>{_THINK_CLOSE_SRC})|(?P<tool>{_TOOL_CLOSE_SRC})"),
+}
 
 
 class ToolSafeGuard(LoopGuard):
@@ -376,26 +456,26 @@ class ToolSafeGuard(LoopGuard):
         if not text:
             return
         buf = self.tail + text
+        pos = 0
         if "<" in buf or "to=" in buf:
+            in_think = self.in_think
+            in_tool = self.in_tool
+            patterns = _TOOL_SAFE_PATTERNS
             while True:                         # the thinking's edges and the calls', in the order they come
-                think = (_THINK_CLOSE if self.in_think else _THINK_OPEN).search(buf)
-                tool = (_TOOL_CLOSE if self.in_tool else _TOOL_OPEN).search(buf)
-                if think is None:
-                    m = tool
-                elif tool is None:
-                    m = think
-                else:
-                    m = think if think.start() <= tool.start() else tool
+                m = patterns[(in_think, in_tool)].search(buf, pos)
                 if m is None:
                     break
-                if m is tool:
-                    self.in_tool = not self.in_tool
-                    if self.in_tool:
+                if m.lastgroup == "tool":
+                    in_tool = not in_tool
+                    if in_tool:
                         self.tool_penalised, self.call_n = False, 0
                 else:
-                    self.in_think = not self.in_think
-                buf = buf[m.end():]
-        self.tail = buf[-_TAIL:]
+                    in_think = not in_think
+                pos = m.end()
+            self.in_think = in_think
+            self.in_tool = in_tool
+        cut = len(buf) - _TAIL
+        self.tail = buf[pos if pos > cut else (cut if cut > 0 else 0):]
 
     def push(self, t: int, written: int | None = None) -> Action | None:
         if self.piece is None:
@@ -439,6 +519,10 @@ class HeldStream:
     def __iter__(self):
         held = self.held
         guard = self.guard
+        det = guard.det
+        push = guard.push
+        append = held.append
+        popleft = held.popleft
         stop_ids = self.stop_ids
         for t in self.gen:
             if t is None:
@@ -449,8 +533,8 @@ class HeldStream:
                 yield from self._flush()
                 yield t
                 continue
-            held.append(t)
-            act = guard.push(t, self.written + len(held))
+            append(t)
+            act = push(t, self.written + len(held))
             if act is not None:
                 self.act = act
                 self.draining = True
@@ -461,9 +545,12 @@ class HeldStream:
                 yield from keep
                 self.finished = True
                 return
-            while len(held) > guard.hold:
+            hold_limit = det.hold
+            if hold_limit > HOLD_MAX:
+                hold_limit = HOLD_MAX
+            while len(held) > hold_limit:
                 self.written += 1
-                yield held.popleft()
+                yield popleft()
         self.draining = True
         yield from self._flush()
         self.finished = True

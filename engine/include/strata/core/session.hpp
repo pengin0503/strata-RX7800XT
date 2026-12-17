@@ -33,6 +33,20 @@ struct AleshaV3DeviceArena;
 
 namespace strata::core {
 
+/// Precomputed model-agnostic & quant-agnostic per-session dispatch strides and sizes.
+/// Populated once in `session_init` so hot per-token/per-layer loops avoid redundant integer
+/// divisions, stride recomputations, and layout arithmetic. Trivially copyable.
+struct SessionDispatchCache {
+    uint64_t gdn_state_stride = 0;   ///< floats per GDN layer state (`gdn_state_floats(g)`)
+    uint64_t gdn_conv_offset = 0;    ///< floats from GDN recurrence state to conv_state
+    size_t qsa_token_copy_bytes = 0; ///< bytes copied per QSA layer in `stage_token`
+    size_t n_head = 0;               ///< `g.n_head` for `stage_token` fill
+    int64_t qsa_interval = 0;        ///< `std::max<int64_t>(g.qsa_interval, 1)`
+    size_t parts_bytes = 0;          ///< `(size_t) k * g.n_embd * sizeof(float)`
+    size_t residual_elems = 0;       ///< `(size_t) g.hc * g.n_embd`
+    bool valid = false;
+};
+
 /// Everything a sequence needs that is NOT a weight: the per-layer state, the block scratch, and the pinned
 /// handoff between the GPU and the CPU expert pool.
 struct SessionState {
@@ -100,6 +114,8 @@ struct SessionState {
     /// `session_capture`/`session_loop`/`session_token` need no new parameter to reach it.  A `PleRun` whose
     /// `ready()` is false is skipped, which is what every caller had before LEDGER L123.
     PleRun ple;
+    /// Precomputed per-session dispatch strides/sizes populated by `session_init`.
+    SessionDispatchCache dispatch;
 };
 
 /// Bytes for a whole session at `max_cells` of context.  Every layer's state is sized at once, because P2.T10
@@ -387,9 +403,13 @@ struct SessionLoopScratch {
     cudaEvent_t probe = nullptr;
     strata::kernels::cpu::ThreadAffinity pinned_core{};  ///< affinity to restore, or invalid if the host was not pinned
     bool pinned = false;
+    size_t parts_capacity = 0;      ///< allocated pinned bytes in `y_miss` (>= `parts_bytes`)
+    std::vector<float> alesha_host_r; ///< reusable host residual scratch (zero per-token heap churn)
 
     /// Allocates the buffers and pins the host thread.  Call ONCE, at session setup.
     bool init(size_t parts_bytes_in, std::string& err);
+    /// Reuses existing pinned staging if `parts_capacity >= parts_bytes_in`; otherwise (re)initializes.
+    bool ensure(size_t parts_bytes_in, std::string& err);
     /// Frees everything and restores the affinity.  Safe to call twice, or on a default-constructed object.
     void free();
 };

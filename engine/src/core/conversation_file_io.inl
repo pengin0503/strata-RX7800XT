@@ -175,6 +175,7 @@ public:
     bool direct() const { return false; }
     void advise_dontneed() const {}
     bool write_all(const uint8_t* p, size_t n) {
+        if (n == 0) return true;
         while (n) {
             DWORD w = 0;
             const DWORD want = (DWORD) std::min<size_t>(n, size_t(1) << 30);
@@ -185,6 +186,7 @@ public:
     }
     // bytes read, 0 at the end of the file, -1 on error
     long long read_some(uint8_t* p, size_t n) {
+        if (n == 0) return 0;
         DWORD r = 0;
         if (!ReadFile(h_, p, (DWORD) std::min<size_t>(n, size_t(1) << 30), &r, nullptr)) {
             { const DWORD c_ = GetLastError(); kind_ = win_kind(c_); error_ = last_error(c_); }
@@ -193,6 +195,7 @@ public:
         return (long long) r;
     }
     bool read_at(uint64_t offset, uint8_t* p, size_t n) {
+        if (n == 0) return true;
         LARGE_INTEGER at{};
         at.QuadPart = (LONGLONG) offset;
         if (!SetFilePointerEx(h_, at, nullptr, FILE_BEGIN)) { { const DWORD c_ = GetLastError(); kind_ = win_kind(c_); error_ = last_error(c_); } return false; }
@@ -422,6 +425,7 @@ public:
 #endif
     }
     bool write_all(const uint8_t* p, size_t n) {
+        if (n == 0) return true;
         while (n) {
             const ssize_t w = ::write(fd_, p, n);
             if (w < 0 && errno == EINTR) continue;
@@ -439,6 +443,7 @@ public:
     }
     // bytes read, 0 at the end of the file, -1 on error
     long long read_some(uint8_t* p, size_t n) {
+        if (n == 0) return 0;
         for (;;) {
             const ssize_t r = ::read(fd_, p, n);
             if (r < 0 && errno == EINTR) continue;
@@ -455,7 +460,8 @@ public:
         }
     }
     bool read_at(uint64_t offset, uint8_t* p, size_t n) {
-        if (n && p == nullptr) { kind_ = SessionError::io; error_ = "null read buffer"; return false; }
+        if (n == 0) return true;
+        if (p == nullptr) { kind_ = SessionError::io; error_ = "null read buffer"; return false; }
         while (n) {
             if (offset > (uint64_t) std::numeric_limits<off_t>::max()) {
                 kind_ = SessionError::io;
@@ -651,8 +657,9 @@ public:
     SessionError kind() const { return buf_ ? (fault_ ? fault_kind_ : f_.kind()) : SessionError::memory; }
     // room in the block for in-place production (avoids a staging copy)
     uint8_t* span(size_t& room) { room = cap_ - used_; return buf_.get() + used_; }
-    bool commit(size_t n) { if (n > cap_ - used_) return false; used_ += n; total_ += n; return used_ < cap_ || drain(); }
+    bool commit(size_t n) { if (n == 0) return true; if (n > cap_ - used_) return false; used_ += n; total_ += n; return used_ < cap_ || drain(); }
     bool write(const void* p, size_t n) {
+        if (n == 0) return true;
         const uint8_t* s = static_cast<const uint8_t*>(p);
         while (n) {
             size_t room = 0;
@@ -668,11 +675,14 @@ public:
     bool finish(bool durable) {
         if (!f_.is_open()) return false;
         if (fault_) { f_.close(); return false; }
-        const size_t padded = f_.direct() ? (used_ + kAlign - 1) / kAlign * kAlign : used_;
-        std::memset(buf_.get() + used_, 0, padded - used_);
-        bool ok = f_.write_all(buf_.get(), padded);
-        if (ok && used_ && progress) (*progress)(total_, expected);   // the last, partial block
-        ok = ok && (padded == used_ || f_.truncate(total_));
+        bool ok = true;
+        if (used_ > 0) {
+            const size_t padded = f_.direct() ? (used_ + kAlign - 1) / kAlign * kAlign : used_;
+            if (padded > used_) std::memset(buf_.get() + used_, 0, padded - used_);
+            ok = f_.write_all(buf_.get(), padded);
+            if (ok && progress) (*progress)(total_, expected);   // the last, partial block
+            ok = ok && (padded == used_ || f_.truncate(total_));
+        }
         if (ok && durable && phase) phase("flush", total_);
         if (ok && durable && flush_fault) { fail_with(flush_fault); ok = false; }
         ok = ok && (!durable || f_.sync());
@@ -715,6 +725,7 @@ public:
     }
     SessionError kind() const { return buf_ ? f_.kind() : SessionError::memory; }
     bool read(void* p, size_t n) {
+        if (n == 0) return true;
         uint8_t* d = static_cast<uint8_t*>(p);
         while (n) {
             if (at_ == have_ && !fill()) return false;

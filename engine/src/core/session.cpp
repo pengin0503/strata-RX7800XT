@@ -38,9 +38,119 @@ uint64_t align_up(uint64_t n, uint64_t a) {
     return (n + a - 1) / a * a;
 }
 
+inline bool session_ascii_iequals_n(const char* a, size_t n, const char* b) noexcept {
+    if (a == nullptr || b == nullptr) return false;
+    for (size_t i = 0; i < n; ++i) {
+        if (b[i] == '\0') return false;
+        unsigned char ca = static_cast<unsigned char>(a[i]);
+        unsigned char cb = static_cast<unsigned char>(b[i]);
+        if (ca >= 'A' && ca <= 'Z') ca = static_cast<unsigned char>(ca + ('a' - 'A'));
+        if (cb >= 'A' && cb <= 'Z') cb = static_cast<unsigned char>(cb + ('a' - 'A'));
+        if (ca != cb) return false;
+    }
+    return b[n] == '\0';
+}
+
+// Dynamic std::getenv boolean parser (never static-const cached, never raw atoi(getenv)).
+inline bool session_env_flag_enabled(const char* name) noexcept {
+    const char* raw = std::getenv(name);
+    if (raw == nullptr) return false;
+    while (*raw == ' ' || *raw == '\t' || *raw == '\r' || *raw == '\n') ++raw;
+    size_t len = std::strlen(raw);
+    while (len > 0u && (raw[len - 1u] == ' ' || raw[len - 1u] == '\t' ||
+                        raw[len - 1u] == '\r' || raw[len - 1u] == '\n')) {
+        --len;
+    }
+    if (len == 0u) return false;
+    return session_ascii_iequals_n(raw, len, "1") ||
+           session_ascii_iequals_n(raw, len, "true") ||
+           session_ascii_iequals_n(raw, len, "on") ||
+           session_ascii_iequals_n(raw, len, "yes");
+}
+
+// Stack-buffered integer append and in-place error builders: zero temporary std::string / std::to_string churn.
+inline void session_append_i64(std::string& out, int64_t v) {
+    char buf[32];
+    char* ptr = buf + sizeof(buf);
+    uint64_t u = (v < 0) ? (0ULL - static_cast<uint64_t>(v)) : static_cast<uint64_t>(v);
+    do {
+        *--ptr = static_cast<char>('0' + (u % 10u));
+        u /= 10u;
+    } while (u != 0u);
+    if (v < 0) *--ptr = '-';
+    out.append(ptr, static_cast<size_t>((buf + sizeof(buf)) - ptr));
+}
+
+inline void session_set_err_cuda(std::string& err, const char* prefix, cudaError_t e) {
+    err.assign(prefix);
+    err.append(cudaGetErrorString(e));
+}
+
+inline void session_set_err_layer(std::string& err, const char* tag, const char* mid, int64_t layer,
+                                  const char* suffix) {
+    err.assign(tag);
+    err.append(mid);
+    session_append_i64(err, layer);
+    if (suffix != nullptr && suffix[0] != '\0') err.append(suffix);
+}
+
+inline void session_set_err_layer_cuda(std::string& err, const char* tag, const char* mid, int64_t layer,
+                                       const char* after_layer, cudaError_t e) {
+    err.assign(tag);
+    err.append(mid);
+    session_append_i64(err, layer);
+    if (after_layer != nullptr && after_layer[0] != '\0') err.append(after_layer);
+    err.append(cudaGetErrorString(e));
+}
+
+inline void session_prepend_layer_err(std::string& err, int64_t layer) {
+    char buf[48];
+    char* end = buf + sizeof(buf);
+    char* ptr = end;
+    *--ptr = ' ';
+    *--ptr = ':';
+    uint64_t u = (layer < 0) ? (0ULL - static_cast<uint64_t>(layer)) : static_cast<uint64_t>(layer);
+    do {
+        *--ptr = static_cast<char>('0' + (u % 10u));
+        u /= 10u;
+    } while (u != 0u);
+    if (layer < 0) *--ptr = '-';
+    static constexpr char kPrefix[] = "layer ";
+    constexpr size_t kPrefixLen = sizeof(kPrefix) - 1u;
+    ptr -= kPrefixLen;
+    std::memcpy(ptr, kPrefix, kPrefixLen);
+    err.insert(0u, ptr, static_cast<size_t>(end - ptr));
+}
+
+// Reusable event-handle storage: borrows a thread_local pre-reserved vector (with re-entrancy fallback)
+// so repeated replay/profiling calls avoid per-call std::vector heap allocations.
 struct EventGuard {
-    std::vector<cudaEvent_t> ev;
-    explicit EventGuard(size_t n) : ev(n, nullptr) {}
+    struct TlsPool {
+        std::vector<cudaEvent_t> buf;
+        bool in_use = false;
+    };
+    static TlsPool& tls_pool() noexcept {
+        thread_local TlsPool pool;
+        return pool;
+    }
+    static std::vector<cudaEvent_t>& select_buf(std::vector<cudaEvent_t>& fallback, bool& borrowed) noexcept {
+        TlsPool& pool = tls_pool();
+        if (!pool.in_use) {
+            pool.in_use = true;
+            borrowed = true;
+            return pool.buf;
+        }
+        borrowed = false;
+        return fallback;
+    }
+
+    std::vector<cudaEvent_t> local_ev;
+    bool using_tls = false;
+    std::vector<cudaEvent_t>& ev;
+
+    explicit EventGuard(size_t n) : ev(select_buf(local_ev, using_tls)) {
+        ev.assign(n, nullptr);
+    }
     bool create_all() {
         for (auto& e : ev) {
             if (cudaEventCreate(&e) != cudaSuccess) return false;
@@ -48,9 +158,14 @@ struct EventGuard {
         return true;
     }
     ~EventGuard() {
-        for (auto e : ev) {
-            if (e != nullptr) cudaEventDestroy(e);
+        for (auto& e : ev) {
+            if (e != nullptr) {
+                cudaEventDestroy(e);
+                e = nullptr;
+            }
         }
+        ev.clear();
+        if (using_tls) tls_pool().in_use = false;
     }
 };
 
@@ -68,10 +183,13 @@ void clamp_layer_range(const ModelGeometry& g, int64_t& layer_lo, int64_t& layer
     if (layer_lo > layer_hi) layer_lo = layer_hi;
 }
 
-uint64_t gdn_state_floats(const ModelGeometry& g) {
+inline uint64_t gdn_conv_offset_floats(const ModelGeometry& g) noexcept {
+    return (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
+}
+
+inline uint64_t gdn_state_floats(const ModelGeometry& g) noexcept {
     const uint64_t conv_hist = g.ssm_d_conv > 1 ? (uint64_t) (g.ssm_d_conv - 1) : 0;
-    return (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size +
-           (uint64_t) g.ssm_conv_channels * conv_hist;
+    return gdn_conv_offset_floats(g) + (uint64_t) g.ssm_conv_channels * conv_hist;
 }
 
 bool poll_doorbell(const Doorbell* db, cudaEvent_t probe, uint32_t want, int64_t layer,
@@ -88,7 +206,7 @@ bool poll_doorbell(const Doorbell* db, cudaEvent_t probe, uint32_t want, int64_t
         }
         if (q == cudaSuccess) break;
         if (q != cudaErrorNotReady) {
-            err = std::string(tag) + "query at layer " + std::to_string(layer) + ": " + cudaGetErrorString(q);
+            session_set_err_layer_cuda(err, tag, "query at layer ", layer, ": ", q);
             return false;
         }
         if (rang) break;
@@ -97,7 +215,7 @@ bool poll_doorbell(const Doorbell* db, cudaEvent_t probe, uint32_t want, int64_t
     strata_load_fence();
     if (mid_graph_out != nullptr) *mid_graph_out = mid_graph;
     if (!rang) {
-        err = std::string(tag) + "layer " + std::to_string(layer) + " ended without ringing";
+        session_set_err_layer(err, tag, "layer ", layer, " ended without ringing");
         return false;
     }
     return true;
@@ -106,17 +224,18 @@ bool poll_doorbell(const Doorbell* db, cudaEvent_t probe, uint32_t want, int64_t
 bool finish_layer_post(SessionState& s, SessionGraphs& gr, int64_t l, int64_t k, int64_t n_embd,
                        size_t parts_bytes, float* y_miss, PoolFn pool, HitFn hits, void* user,
                        cudaStream_t cs, const char* tag, std::string& err) {
-    if (hits != nullptr) hits(user, cs, HitPhase::Launch, s.db->h_ids, k);
-    if (pool != nullptr) pool(user, s.db->h_x_f, s.db->h_ids, s.db->h_weights, n_embd, k, y_miss);
+    const Doorbell* const db = s.db;
+    if (hits != nullptr) hits(user, cs, HitPhase::Launch, db->h_ids, k);
+    if (pool != nullptr) pool(user, db->h_x_f, db->h_ids, db->h_weights, n_embd, k, y_miss);
     const cudaError_t me = cudaMemcpyAsync(gr.parts_dev, y_miss, parts_bytes, cudaMemcpyHostToDevice, cs);
     if (me != cudaSuccess) {
-        err = std::string(tag) + "copy parts[" + std::to_string(l) + "]: " + cudaGetErrorString(me);
+        session_set_err_layer_cuda(err, tag, "copy parts[", l, "]: ", me);
         return false;
     }
     if (hits != nullptr) hits(user, cs, HitPhase::Combine, nullptr, 0);
     const cudaError_t pe = cudaGraphLaunch(gr.posts[l], cs);
     if (pe != cudaSuccess) {
-        err = std::string(tag) + "launch post[" + std::to_string(l) + "]: " + cudaGetErrorString(pe);
+        session_set_err_layer_cuda(err, tag, "launch post[", l, "]: ", pe);
         return false;
     }
     return true;
@@ -210,6 +329,15 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
     // `session_zero`; it survives every token, which is the whole point of a conv history.
     s.ple_hist = (float*) take(ple_hist_bytes());
     s.R = s.block.R;
+    s.dispatch.gdn_state_stride = gdn_state_floats(g);
+    s.dispatch.gdn_conv_offset = gdn_conv_offset_floats(g);
+    s.dispatch.qsa_token_copy_bytes =
+        static_cast<size_t>(strata::kernels::QsaTokenLayout(g.n_head).words) * sizeof(int32_t);
+    s.dispatch.n_head = static_cast<size_t>(g.n_head);
+    s.dispatch.qsa_interval = I;
+    s.dispatch.parts_bytes = static_cast<size_t>(k) * static_cast<size_t>(g.n_embd) * sizeof(float);
+    s.dispatch.residual_elems = static_cast<size_t>(g.hc) * static_cast<size_t>(g.n_embd);
+    s.dispatch.valid = true;
 #if !defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__)
     strata::core::sota_session_emit_startup_banner_if_active("session");
 #endif
@@ -224,6 +352,7 @@ void session_release(SessionState& s) {
             q.owns_rope = false;
         }
     }
+    s.dispatch.valid = false;
 }
 
 #if defined(STRATA_GPU_METAL)
@@ -247,18 +376,25 @@ void session_zero(SessionState& s, const ModelGeometry& g, const float* R_init, 
     cudaStream_t cs = (cudaStream_t) stream;
     // the residual: `hc` copies of the one vector a caller hands in.  A real sequence's first token is the
     // embedding broadcast to every stream, which is the reference's own initial condition.
+    const size_t embd_elems = static_cast<size_t>(g.n_embd);
+    const size_t embd_bytes = embd_elems * sizeof(float);
     if (R_init != nullptr) {
         for (int64_t c = 0; c < g.hc; ++c)
-            cudaMemcpyAsync(s.block.R + (size_t) c * g.n_embd, R_init, (size_t) g.n_embd * 4,
+            cudaMemcpyAsync(s.block.R + static_cast<size_t>(c) * embd_elems, R_init, embd_bytes,
                             cudaMemcpyDeviceToDevice, cs);
     } else {
-        cudaMemsetAsync(s.block.R, 0, (size_t) g.hc * g.n_embd * 4, cs);
+        const size_t res_elems = s.dispatch.valid ? s.dispatch.residual_elems
+                                                  : static_cast<size_t>(g.hc) * embd_elems;
+        cudaMemsetAsync(s.block.R, 0, res_elems * sizeof(float), cs);
     }
     // every owned GDN layer's recurrence and conv history
-    if (s.gdn_alloc > 0)
-        cudaMemsetAsync(s.gdn_state, 0, (size_t) s.gdn_alloc * gdn_state_floats(g) * 4, cs);
+    if (s.gdn_alloc > 0) {
+        const uint64_t stride = s.dispatch.valid ? s.dispatch.gdn_state_stride : gdn_state_floats(g);
+        cudaMemsetAsync(s.gdn_state, 0, static_cast<size_t>(s.gdn_alloc) * stride * sizeof(float), cs);
+    }
     // and every owned QSA layer's cache and indexer
-    for (int64_t j = 0; j < s.qsa_alloc; ++j) qsa_state_zero(s.qsa_states[s.qsa_ord0 + j], g, stream);
+    QsaState* const qsa_base = s.qsa_states != nullptr ? (s.qsa_states + s.qsa_ord0) : nullptr;
+    for (int64_t j = 0; j < s.qsa_alloc; ++j) qsa_state_zero(qsa_base[j], g, stream);
     // **AND THE PLE'S CONV HISTORY AND TOKEN WINDOW.**  A sequence that started with a warm history would
     // convolve over rows belonging to a different sequence - the conv reads NG_HIST previous NORMALIZED rows,
     // so a stale one is a real contribution and not a zero.  The token window resets to `NG_HIST`-many nulls
@@ -274,26 +410,31 @@ void session_zero(SessionState& s, const ModelGeometry& g, const float* R_init, 
 /// the direct and captured paths so the two cannot disagree about which slice a layer owns.
 void gdn_point_at(const ModelGeometry& g, int64_t layer, SessionState& s) {
     if (is_qsa_layer(g, layer)) return;
-    const int64_t I = std::max<int64_t>(g.qsa_interval, 1);
+    const int64_t I = s.dispatch.valid ? s.dispatch.qsa_interval : std::max<int64_t>(g.qsa_interval, 1);
+    const uint64_t stride = s.dispatch.valid ? s.dispatch.gdn_state_stride : gdn_state_floats(g);
+    const uint64_t conv_off = s.dispatch.valid ? s.dispatch.gdn_conv_offset : gdn_conv_offset_floats(g);
     const int64_t gdn_index = layer - layer / I;
-    s.gdn.state = s.gdn_state + (size_t) (gdn_index - s.gdn_ord0) * gdn_state_floats(g);
-    s.gdn.conv_state = s.gdn.state + (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
+    s.gdn.state = s.gdn_state + static_cast<size_t>(gdn_index - s.gdn_ord0) * stride;
+    s.gdn.conv_state = s.gdn.state + conv_off;
 }
 
 /// The per-token staging every QSA layer's captured H2D reads FROM.  Must run before each replay: the graphs
 /// captured the SOURCE POINTER, not the value, and that is exactly why the buffers are pinned and fixed.
 void stage_token(const ModelGeometry& g, int64_t pos, int32_t pos_base, SessionState& s) {
-    if (s.qsa_alloc <= 0) return;
+    if (s.qsa_alloc <= 0 || s.qsa_states == nullptr) return;
     const strata::kernels::QsaShapes sh = qsa_shapes(g);
-    const int32_t p = (int32_t) (pos_base + pos);
-    const size_t n_head = (size_t) g.n_head;
-    QsaState& q0 = s.qsa_states[s.qsa_ord0];
+    const int32_t p = static_cast<int32_t>(pos_base + pos);
+    const size_t n_head = s.dispatch.valid ? s.dispatch.n_head : static_cast<size_t>(g.n_head);
+    const size_t copy_bytes =
+        s.dispatch.valid ? s.dispatch.qsa_token_copy_bytes
+                         : static_cast<size_t>(strata::kernels::QsaTokenLayout(g.n_head).words) * sizeof(int32_t);
+    QsaState* const qsa_base = s.qsa_states + s.qsa_ord0;
+    QsaState& q0 = qsa_base[0];
     qsa_step_fill(q0.host_step, pos, sh);
     std::fill_n(q0.host_pos, n_head, p);
-    const strata::kernels::QsaTokenLayout token(g.n_head);
+    const int32_t* const src = q0.host_pos;
     for (int64_t j = 1; j < s.qsa_alloc; ++j) {
-        QsaState& q = s.qsa_states[s.qsa_ord0 + j];
-        std::memcpy(q.host_pos, q0.host_pos, token.words * sizeof(int32_t));
+        std::memcpy(qsa_base[j].host_pos, src, copy_bytes);
     }
 }
 
@@ -347,10 +488,10 @@ bool session_capture(const WeightTable& tables, const ModelGeometry& g, SessionS
                            int stage_prefix = 0) -> bool {
             cudaStream_t cs = cap_stream.s;
             if (cudaStreamBeginCapture(cs, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
-                err = "session_capture: begin failed at layer " + std::to_string(l);
+                session_set_err_layer(err, "session_capture: ", "begin failed at layer ", l, nullptr);
                 return false;
             }
-            err.clear();
+            if (!err.empty()) err.clear();
             // R0.9: `half` is 0 for every mode except the split capture, where it selects a prefix of the
             // stages so the mixer and the FFN-front-plus-router can be timed separately.
             const bool ok = post
@@ -362,19 +503,30 @@ bool session_capture(const WeightTable& tables, const ModelGeometry& g, SessionS
             const cudaError_t ce = cudaStreamEndCapture(cs, &graph);
             if (!ok) {
                 if (graph != nullptr) cudaGraphDestroy(graph);
-                err = "session_capture: " + std::string(what) + " layer " + std::to_string(l) + ": " + err;
+                std::string detail = std::move(err);
+                err.assign("session_capture: ");
+                err.append(what);
+                err.append(" layer ");
+                session_append_i64(err, l);
+                err.append(": ");
+                err.append(detail);
                 return false;
             }
             if (ce != cudaSuccess) {
                 if (graph != nullptr) cudaGraphDestroy(graph);
-                err = "session_capture: " + std::string(what) + " layer " + std::to_string(l) + ": " +
-                      cudaGetErrorString(ce) + " (a synchronous call in the layer?)";
+                err.assign("session_capture: ");
+                err.append(what);
+                err.append(" layer ");
+                session_append_i64(err, l);
+                err.append(": ");
+                err.append(cudaGetErrorString(ce));
+                err.append(" (a synchronous call in the layer?)");
                 return false;
             }
             const cudaError_t ie = cudaGraphInstantiate(out, graph, 0);
             cudaGraphDestroy(graph);
             if (ie != cudaSuccess) {
-                err = "session_capture: instantiate failed at layer " + std::to_string(l);
+                session_set_err_layer(err, "session_capture: ", "instantiate failed at layer ", l, nullptr);
                 return false;
             }
             return true;
@@ -402,13 +554,15 @@ bool session_capture(const WeightTable& tables, const ModelGeometry& g, SessionS
 
 bool session_replay(const ModelGeometry& g, int64_t pos, int32_t pos_base, SessionState& s, SessionGraphs& gr,
                     void* stream, std::string& err) {
-    if (!gr.captured || gr.n != g.n_layers) { err = "session_replay: not captured"; return false; }
+    if (!gr.captured || gr.n != g.n_layers) { err.assign("session_replay: not captured"); return false; }
     cudaStream_t cs = (cudaStream_t) stream;
     stage_token(g, pos, pos_base, s);
-    for (int64_t l = 0; l < g.n_layers; ++l) {
-        const cudaError_t e = cudaGraphLaunch(gr.execs[l], cs);
+    const int64_t n_layers = g.n_layers;
+    const cudaGraphExec_t* const execs = gr.execs;
+    for (int64_t l = 0; l < n_layers; ++l) {
+        const cudaError_t e = cudaGraphLaunch(execs[l], cs);
         if (e != cudaSuccess) {
-            err = "session_replay: layer " + std::to_string(l) + ": " + cudaGetErrorString(e);
+            session_set_err_layer_cuda(err, "session_replay: ", "layer ", l, ": ", e);
             return false;
         }
     }
@@ -418,22 +572,25 @@ bool session_replay(const ModelGeometry& g, int64_t pos, int32_t pos_base, Sessi
 bool session_replay_full(const ModelGeometry& g, int64_t pos, int32_t pos_base, SessionState& s,
                          SessionGraphs& gr, void* stream, std::string& err) {
     if (!gr.captured || gr.n != g.n_layers || gr.posts == nullptr) {
-        err = "session_replay_full: not captured with post graphs";
+        err.assign("session_replay_full: not captured with post graphs");
         return false;
     }
     cudaStream_t cs = (cudaStream_t) stream;
     stage_token(g, pos, pos_base, s);
-    for (int64_t l = 0; l < g.n_layers; ++l) {
+    const int64_t n_layers = g.n_layers;
+    const cudaGraphExec_t* const execs = gr.execs;
+    const cudaGraphExec_t* const posts = gr.posts;
+    for (int64_t l = 0; l < n_layers; ++l) {
         // `pre[l]` then `post[l]`, in the order `session_loop` uses.  The two are ordered on one stream, and
         // `post[l]` reads what `pre[l]` wrote, so they cannot be reordered or run concurrently.
-        cudaError_t e = cudaGraphLaunch(gr.execs[l], cs);
+        cudaError_t e = cudaGraphLaunch(execs[l], cs);
         if (e != cudaSuccess) {
-            err = "session_replay_full: pre[" + std::to_string(l) + "]: " + cudaGetErrorString(e);
+            session_set_err_layer_cuda(err, "session_replay_full: ", "pre[", l, "]: ", e);
             return false;
         }
-        e = cudaGraphLaunch(gr.posts[l], cs);
+        e = cudaGraphLaunch(posts[l], cs);
         if (e != cudaSuccess) {
-            err = "session_replay_full: post[" + std::to_string(l) + "]: " + cudaGetErrorString(e);
+            session_set_err_layer_cuda(err, "session_replay_full: ", "post[", l, "]: ", e);
             return false;
         }
     }
@@ -454,18 +611,20 @@ void session_graphs_free(SessionGraphs& gr) {
 
 bool SessionLoopScratch::init(size_t parts_bytes_in, std::string& err) {
     if (y_miss != nullptr || probe != nullptr) {
-        err = "SessionLoopScratch::init: already initialised";
+        err.assign("SessionLoopScratch::init: already initialised");
         return false;
     }
     parts_bytes = parts_bytes_in;
     // MAPPED as well as pinned: the token graph's handoff kernel reads it through its device pointer.
     if (strata::core::host_alloc_guarded((void**) &y_miss, parts_bytes, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
-        err = "SessionLoopScratch: cudaHostAlloc for the pool's staging failed";
+        parts_bytes = 0;
+        err.assign("SessionLoopScratch: cudaHostAlloc for the pool's staging failed");
         return false;
     }
+    parts_capacity = parts_bytes;
     std::memset(y_miss, 0, parts_bytes);
     if (cudaEventCreateWithFlags(&probe, cudaEventDisableTiming) != cudaSuccess) {
-        err = "SessionLoopScratch: cudaEventCreateWithFlags failed";
+        err.assign("SessionLoopScratch: cudaEventCreateWithFlags failed");
         free();
         return false;
     }
@@ -493,6 +652,16 @@ bool SessionLoopScratch::init(size_t parts_bytes_in, std::string& err) {
     return true;
 }
 
+bool SessionLoopScratch::ensure(size_t parts_bytes_in, std::string& err) {
+    if (y_miss != nullptr && probe != nullptr && parts_capacity >= parts_bytes_in) {
+        parts_bytes = parts_bytes_in;
+        if (parts_bytes > 0u) std::memset(y_miss, 0, parts_bytes);
+        return true;
+    }
+    free();
+    return init(parts_bytes_in, err);
+}
+
 void SessionLoopScratch::free() {
     // Restores the caller's affinity on every path, including teardown: a library that silently leaves its
     // caller's thread nailed to one core is worse than one that never pinned at all.
@@ -504,18 +673,22 @@ void SessionLoopScratch::free() {
     if (probe != nullptr) { cudaEventDestroy(probe); probe = nullptr; }
     if (y_miss != nullptr) { cudaFreeHost(y_miss); y_miss = nullptr; }
     parts_bytes = 0;
+    parts_capacity = 0;
+    alesha_host_r.clear();
 }
 
 bool session_loop(const ModelGeometry& g, int64_t pos, int32_t pos_base, SessionState& s, SessionGraphs& gr,
                   PoolFn pool, HitFn hits, void* user, bool overlap, void* stream, std::string& err,
                   float* dump_layers, SessionLoopScratch* scratch) {
-    if (!gr.captured || gr.n != g.n_layers) { err = "session_loop: not captured"; return false; }
-    if (gr.parts_dev == nullptr) { err = "session_loop: the graphs were captured without a parts buffer"; return false; }
-    if (s.db == nullptr) { err = "session_loop: no doorbell; the loop has nothing to poll"; return false; }
+    const int64_t n_layers = g.n_layers;
+    if (!gr.captured || gr.n != n_layers) { err.assign("session_loop: not captured"); return false; }
+    if (gr.parts_dev == nullptr) { err.assign("session_loop: the graphs were captured without a parts buffer"); return false; }
+    if (s.db == nullptr) { err.assign("session_loop: no doorbell; the loop has nothing to poll"); return false; }
 
     cudaStream_t cs = (cudaStream_t) stream;
     const int64_t k = s.k;
-    const size_t parts_bytes = (size_t) k * g.n_embd * 4;
+    const int64_t n_embd = g.n_embd;
+    const size_t parts_bytes = static_cast<size_t>(k) * static_cast<size_t>(n_embd) * sizeof(float);
     ++gr.calls_total;
 
     // Stage per-token QSA positions into pinned host buffers read by captured H2D nodes.
@@ -530,30 +703,32 @@ bool session_loop(const ModelGeometry& g, int64_t pos, int32_t pos_base, Session
     struct LocalFree { SessionLoopScratch* p; ~LocalFree() { if (p != nullptr) p->free(); } }
         local_free{scratch == &local ? &local : nullptr};
     if (scratch->parts_bytes != parts_bytes) {
-        err = "session_loop: the scratch was sized for a different k or n_embd";
+        err.assign("session_loop: the scratch was sized for a different k or n_embd");
         return false;
     }
 
-    float* y_miss = scratch->y_miss;
-    cudaEvent_t probe = scratch->probe;
+    float* const y_miss = scratch->y_miss;
+    const cudaEvent_t probe = scratch->probe;
+    const Doorbell* const db = s.db;
+    const cudaGraphExec_t* const execs = gr.execs;
 
     if (const cudaError_t ze = cudaMemcpyAsync(gr.parts_dev, y_miss, parts_bytes, cudaMemcpyHostToDevice, cs);
         ze != cudaSuccess) {
-        err = "session_loop: initial parts copy: " + std::string(cudaGetErrorString(ze));
+        session_set_err_cuda(err, "session_loop: initial parts copy: ", ze);
         return false;
     }
-    doorbell_reset(*s.db);
+    doorbell_reset(*db);
     uint32_t expected = 0;
 
     auto launch_pre = [&](int64_t l, const char* tag, std::string& lerr) -> bool {
-        const cudaError_t le = cudaGraphLaunch(gr.execs[l], cs);
+        const cudaError_t le = cudaGraphLaunch(execs[l], cs);
         if (le != cudaSuccess) {
-            lerr = std::string(tag) + "launch pre[" + std::to_string(l) + "]: " + cudaGetErrorString(le);
+            session_set_err_layer_cuda(lerr, tag, "launch pre[", l, "]: ", le);
             return false;
         }
         const cudaError_t re = cudaEventRecord(probe, cs);
         if (re != cudaSuccess) {
-            lerr = std::string(tag) + "event record[" + std::to_string(l) + "]: " + cudaGetErrorString(re);
+            session_set_err_layer_cuda(lerr, tag, "event record[", l, "]: ", re);
             return false;
         }
         return true;
@@ -561,18 +736,18 @@ bool session_loop(const ModelGeometry& g, int64_t pos, int32_t pos_base, Session
 
     // Optional alesha-v3 recurrent-depth loop path (default OFF; stock path below unchanged when inactive).
     if (s.alesha_loop != nullptr && s.alesha_loop->is_active()) {
-        if (g.n_layers != strata::loop::alesha_v3::kNumLayers ||
+        if (n_layers != strata::loop::alesha_v3::kNumLayers ||
             g.hc != strata::loop::alesha_v3::kNumStreams ||
-            g.n_embd != strata::loop::alesha_v3::kHiddenDim) {
-            err = "session_loop: alesha-v3 requires Qwen4-35B-A3B geometry (n_layers=40, hc=4, n_embd=2048)";
+            n_embd != strata::loop::alesha_v3::kHiddenDim) {
+            err.assign("session_loop: alesha-v3 requires Qwen4-35B-A3B geometry (n_layers=40, hc=4, n_embd=2048)");
             return false;
         }
         constexpr const char* kAleshaTag = "session_loop: alesha-v3 ";
         const size_t r_bytes = static_cast<size_t>(strata::loop::alesha_v3::kStateDim) * sizeof(float);
         auto run_gpu_layer = [&](int l, std::string& lerr) -> bool {
             return launch_pre(l, kAleshaTag, lerr) &&
-                   poll_doorbell(s.db, probe, ++expected, l, kAleshaTag, lerr, nullptr) &&
-                   finish_layer_post(s, gr, l, k, g.n_embd, parts_bytes, y_miss, pool, hits, user, cs, kAleshaTag, lerr);
+                   poll_doorbell(db, probe, ++expected, l, kAleshaTag, lerr, nullptr) &&
+                   finish_layer_post(s, gr, l, k, n_embd, parts_bytes, y_miss, pool, hits, user, cs, kAleshaTag, lerr);
         };
         if (s.alesha_gpu != nullptr && s.alesha_gpu->base != nullptr) {
             const int T = s.alesha_loop->passes();
@@ -580,7 +755,7 @@ bool session_loop(const ModelGeometry& g, int64_t pos, int32_t pos_base, Session
             for (int l = 0; l < strata::loop::alesha_v3::kCoreStartLayer; ++l)
                 if (!run_gpu_layer(l, err)) return false;
             if (cudaMemcpyAsync(s.alesha_gpu->a_prelude, s.R, r_bytes, cudaMemcpyDeviceToDevice, cs) != cudaSuccess) {
-                err = "session_loop: alesha-v3 prelude D2D failed";
+                err.assign("session_loop: alesha-v3 prelude D2D failed");
                 return false;
             }
             for (int pass = 0; pass < T; ++pass) {
@@ -597,31 +772,34 @@ bool session_loop(const ModelGeometry& g, int64_t pos, int32_t pos_base, Session
                     }
                 }
                 if (cudaMemcpyAsync(s.alesha_gpu->s_prev, s.R, r_bytes, cudaMemcpyDeviceToDevice, cs) != cudaSuccess) {
-                    err = "session_loop: alesha-v3 s_prev D2D failed";
+                    err.assign("session_loop: alesha-v3 s_prev D2D failed");
                     return false;
                 }
             }
             for (int l = strata::loop::alesha_v3::kCoreEndLayer; l < strata::loop::alesha_v3::kNumLayers; ++l)
                 if (!run_gpu_layer(l, err)) return false;
-            if (cudaStreamSynchronize(cs) != cudaSuccess) { err = "session_loop: alesha-v3 GPU final sync"; return false; }
+            if (cudaStreamSynchronize(cs) != cudaSuccess) { err.assign("session_loop: alesha-v3 GPU final sync"); return false; }
             return true;
         }
-        thread_local std::vector<float> h_R;
-        h_R.resize(strata::loop::alesha_v3::kStateDim);
+        // Reuse pre-reserved scratch vector on SessionLoopScratch (zero per-token heap churn).
+        std::vector<float>& h_R = scratch->alesha_host_r;
+        if (h_R.size() != static_cast<size_t>(strata::loop::alesha_v3::kStateDim)) {
+            h_R.resize(static_cast<size_t>(strata::loop::alesha_v3::kStateDim));
+        }
         if (cudaMemcpyAsync(h_R.data(), s.R, r_bytes, cudaMemcpyDeviceToHost, cs) != cudaSuccess ||
             cudaStreamSynchronize(cs) != cudaSuccess) {
-            err = "session_loop: alesha-v3 initial R D2H failed";
+            err.assign("session_loop: alesha-v3 initial R D2H failed");
             return false;
         }
         auto run_single_layer = [&](int l, int /*pass_idx*/, int /*state_slot*/, float* R_host, std::string& lerr) -> bool {
             if (cudaMemcpyAsync(s.R, R_host, r_bytes, cudaMemcpyHostToDevice, cs) != cudaSuccess) {
-                lerr = "session_loop: alesha-v3 R H2D failed at layer " + std::to_string(l);
+                session_set_err_layer(lerr, kAleshaTag, "R H2D failed at layer ", l, nullptr);
                 return false;
             }
             if (!run_gpu_layer(l, lerr)) return false;
             if (cudaMemcpyAsync(R_host, s.R, r_bytes, cudaMemcpyDeviceToHost, cs) != cudaSuccess ||
                 cudaStreamSynchronize(cs) != cudaSuccess) {
-                lerr = "session_loop: alesha-v3 R D2H failed after layer " + std::to_string(l);
+                session_set_err_layer(lerr, kAleshaTag, "R D2H failed after layer ", l, nullptr);
                 return false;
             }
             return true;
@@ -629,54 +807,71 @@ bool session_loop(const ModelGeometry& g, int64_t pos, int32_t pos_base, Session
         if (!s.alesha_loop->execute_40_layers(h_R.data(), run_single_layer, err)) return false;
         if (cudaMemcpyAsync(s.R, h_R.data(), r_bytes, cudaMemcpyHostToDevice, cs) != cudaSuccess ||
             cudaStreamSynchronize(cs) != cudaSuccess) {
-            err = "session_loop: alesha-v3 final R H2D failed";
+            err.assign("session_loop: alesha-v3 final R H2D failed");
             return false;
         }
         return true;
     }
 
+    const size_t dump_elems = s.dispatch.valid ? s.dispatch.residual_elems
+                                               : static_cast<size_t>(g.hc) * static_cast<size_t>(n_embd);
+    const size_t dump_bytes = dump_elems * sizeof(float);
     if (dump_layers != nullptr) {
-        const size_t n = (size_t) g.hc * (size_t) g.n_embd;
-        const cudaError_t de = cudaMemcpyAsync(dump_layers, s.R, n * sizeof(float), cudaMemcpyDeviceToHost, cs);
+        const cudaError_t de = cudaMemcpyAsync(dump_layers, s.R, dump_bytes, cudaMemcpyDeviceToHost, cs);
         if (de != cudaSuccess) {
-            err = "session_loop: dump the input residual: " + std::string(cudaGetErrorString(de));
+            session_set_err_cuda(err, "session_loop: dump the input residual: ", de);
             return false;
         }
     }
     constexpr const char* kLoopTag = "session_loop: ";
     if (!launch_pre(0, kLoopTag, err)) return false;
 
-    auto t_launch = std::chrono::steady_clock::now();
-    for (int64_t l = 0; l < g.n_layers; ++l) {
-        bool mid_graph = false;
-        if (!poll_doorbell(s.db, probe, ++expected, l, kLoopTag, err, &mid_graph)) return false;
-        if (mid_graph) ++gr.rings_mid_graph;
-        const auto t_ring = std::chrono::steady_clock::now();
-        gr.ms_to_ring += std::chrono::duration<double, std::milli>(t_ring - t_launch).count();
+    // Dynamic per-token env check (never static-const cached, never polled per layer).
+    const bool skip_timing = session_env_flag_enabled("STRATA_SESSION_SKIP_TIMING");
+    using Clock = std::chrono::steady_clock;
+    Clock::time_point t_launch{};
+    int64_t ring_ns = 0;
+    int64_t host_ns = 0;
+    if (!skip_timing) t_launch = Clock::now();
 
-        if (!finish_layer_post(s, gr, l, k, g.n_embd, parts_bytes, y_miss, pool, hits, user, cs, kLoopTag, err))
+    for (int64_t l = 0; l < n_layers; ++l) {
+        bool mid_graph = false;
+        if (!poll_doorbell(db, probe, ++expected, l, kLoopTag, err, &mid_graph)) return false;
+        if (mid_graph) ++gr.rings_mid_graph;
+        Clock::time_point t_ring{};
+        if (!skip_timing) {
+            t_ring = Clock::now();
+            ring_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(t_ring - t_launch).count();
+        }
+
+        if (!finish_layer_post(s, gr, l, k, n_embd, parts_bytes, y_miss, pool, hits, user, cs, kLoopTag, err))
             return false;
 
         if (dump_layers != nullptr) {
-            const size_t n = (size_t) g.hc * (size_t) g.n_embd;
-            const cudaError_t de = cudaMemcpyAsync(dump_layers + (size_t) (l + 1) * n, s.R, n * sizeof(float),
-                                                   cudaMemcpyDeviceToHost, cs);
+            const cudaError_t de = cudaMemcpyAsync(dump_layers + static_cast<size_t>(l + 1) * dump_elems, s.R,
+                                                   dump_bytes, cudaMemcpyDeviceToHost, cs);
             if (de != cudaSuccess) {
-                err = "session_loop: dump layer " + std::to_string(l) + ": " + cudaGetErrorString(de);
+                session_set_err_layer_cuda(err, kLoopTag, "dump layer ", l, ": ", de);
                 return false;
             }
         }
         if (!overlap && cudaStreamSynchronize(cs) != cudaSuccess) {
-            err = "session_loop: sync at layer " + std::to_string(l);
+            session_set_err_layer(err, kLoopTag, "sync at layer ", l, nullptr);
             return false;
         }
-        if (l + 1 < g.n_layers && !launch_pre(l + 1, kLoopTag, err)) return false;
-        const auto t_end = std::chrono::steady_clock::now();
-        gr.ms_host += std::chrono::duration<double, std::milli>(t_end - t_ring).count();
-        t_launch = t_end;
+        if (l + 1 < n_layers && !launch_pre(l + 1, kLoopTag, err)) return false;
+        if (!skip_timing) {
+            const Clock::time_point t_end = Clock::now();
+            host_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(t_end - t_ring).count();
+            t_launch = t_end;
+        }
+    }
+    if (!skip_timing) {
+        gr.ms_to_ring += static_cast<double>(ring_ns) * 1e-6;
+        gr.ms_host += static_cast<double>(host_ns) * 1e-6;
     }
     if ((!overlap || dump_layers != nullptr) && cudaStreamSynchronize(cs) != cudaSuccess) {
-        err = "session_loop: final sync";
+        err.assign("session_loop: final sync");
         return false;
     }
     return true;
@@ -686,15 +881,34 @@ bool session_token(const WeightTable& tables, const ModelGeometry& g, int64_t po
                    SessionState& s, const float* parts, void* stream, bool sync_every_layer,
                    std::string& err) {
     cudaStream_t cs = (cudaStream_t) stream;
+    const int64_t n_layers = g.n_layers;
+    const int64_t qsa_interval = s.dispatch.valid ? s.dispatch.qsa_interval : std::max<int64_t>(g.qsa_interval, 1);
+    const int64_t qsa_target = qsa_interval - 1;
+    const uint64_t gdn_stride = s.dispatch.valid ? s.dispatch.gdn_state_stride : gdn_state_floats(g);
+    const uint64_t gdn_conv_off = s.dispatch.valid ? s.dispatch.gdn_conv_offset : gdn_conv_offset_floats(g);
+    const PleRun* const ple_ptr = s.ple.ready() ? &s.ple : nullptr;
+    QsaState* const qsa_states = s.qsa_states;
+    QsaState* const qsa_primary_state = qsa_states != nullptr ? &qsa_states[s.qsa_primary()] : nullptr;
     int64_t qsa_index = 0;
-    for (int64_t l = 0; l < g.n_layers; ++l) {
-        gdn_point_at(g, l, s);
-        const bool qsa = is_qsa_layer(g, l);
-        QsaState& qst = qsa ? s.qsa_states[qsa_index++] : s.qsa_states[s.qsa_primary()];
-        err.clear();
+    int64_t gdn_index = 0;
+    int64_t qsa_rem = 0;
+    if (!err.empty()) err.clear();
+
+    for (int64_t l = 0; l < n_layers; ++l) {
+        const bool qsa = (qsa_rem == qsa_target);
+        if (qsa) {
+            qsa_rem = 0;
+        } else {
+            ++qsa_rem;
+            s.gdn.state = s.gdn_state + static_cast<size_t>(gdn_index - s.gdn_ord0) * gdn_stride;
+            s.gdn.conv_state = s.gdn.state + gdn_conv_off;
+            ++gdn_index;
+        }
+        QsaState& qst = qsa ? qsa_states[qsa_index++] : *qsa_primary_state;
+        if (!err.empty()) err.clear();
         if (!block_layer(tables, g, l, pos, pos_base, s.gdn, qst, s.qsa_bufs, s.moe, s.k,
-                         s.block, parts, stream, err, nullptr, s.ple.ready() ? &s.ple : nullptr)) {
-            err = "layer " + std::to_string(l) + ": " + err;
+                         s.block, parts, stream, err, nullptr, ple_ptr)) {
+            session_prepend_layer_err(err, l);
             return false;
         }
 
@@ -705,7 +919,7 @@ bool session_token(const WeightTable& tables, const ModelGeometry& g, int64_t po
             // IT, instead of a wrong number 40 layers later or at the end of the token.
             const cudaError_t e = cudaStreamSynchronize(cs);
             if (e != cudaSuccess) {
-                err = "layer " + std::to_string(l) + ": " + cudaGetErrorString(e);
+                session_set_err_layer_cuda(err, "", "layer ", l, ": ", e);
                 return false;
             }
         }

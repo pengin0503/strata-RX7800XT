@@ -87,12 +87,7 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
 #if defined(STRATA_USE_HIP) || defined(__HIPCC__)
     {
         // PR #8471: opt-in STRATA_PF_STREAM_PAD=0..8 (default 0, Delta-KLD=0) avoids HIP copy-stream queue aliasing.
-        static std::atomic<int> pad_cache{-1};
-        int pad = pad_cache.load(std::memory_order_acquire);
-        if (pad < 0) {
-            pad = std::clamp(pf_env::parse_int(std::getenv("STRATA_PF_STREAM_PAD"), 0), 0, 8);
-            pad_cache.store(pad, std::memory_order_release);
-        }
+        const int pad = std::clamp(pf_env::parse_int(std::getenv("STRATA_PF_STREAM_PAD"), 0), 0, 8);
         static std::vector<hipStream_t> pads;
         while ((int) pads.size() < pad) {
             hipStream_t d = nullptr;
@@ -164,9 +159,8 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
     {
         const size_t need = 3 * T * K + bounds_ints(m.g->n_expert) +
                             (ws::mode() != 0 ? 2 * (size_t) m.g->n_expert + 4 * ws::max_chunks((int64_t) T * K, m.g->n_expert) + 3 : 0);
-        static std::atomic<int> gc_cache{-1};
         if (!moe_mapped_room(m.grp_n, m.grp_tk, T * K, need - 3 * T * K) &&
-            !pf_env::cached_eq1(gc_cache, "STRATA_GROUP_COPY")) {
+            !env_cfg::flag_default_off("STRATA_GROUP_COPY")) {
             if (m.grp_host) (void) hipHostFree(m.grp_host);
             m.grp_host = m.grp_dev = nullptr;
             m.grp_n = m.grp_tk = 0;
@@ -223,17 +217,34 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
     m.kv_causal_group_reported = false;
     if (!m.kv_paged && ss.qsa_states[ss.qsa_primary()].kv_mode == 1) {   // KV streaming: async identity page table upload on m.cs
         const int64_t pages = ss.qsa_states[ss.qsa_primary()].n_pages;
-        std::vector<int32_t> ident((size_t) pages);
-        for (int64_t i = 0; i < pages; ++i) ident[(size_t) i] = (int32_t) i;
-        if (hipMalloc((void**) &m.ident_table, ident.size() * 4) != hipSuccess ||
-            hipMemcpyAsync(m.ident_table, ident.data(), ident.size() * 4, hipMemcpyHostToDevice, m.cs) != hipSuccess ||
-            hipStreamSynchronize(m.cs) != hipSuccess) {
-            if (m.ident_table) { (void) hipFree(m.ident_table); m.ident_table = nullptr; }
-            (void) hipGetLastError();
-            ok = false;
-        } else {
-            m.owned.push_back(m.ident_table);
-            m.ident_pages = pages;
+        if (pages > 0) {
+            const size_t bytes = (size_t) pages * sizeof(int32_t);
+            if (hipMalloc((void**) &m.ident_table, bytes) != hipSuccess) {
+                m.ident_table = nullptr;
+                (void) hipGetLastError();
+                ok = false;
+            } else {
+                void* stage = m.up_ring.acquire(bytes);
+                hipError_t up_err = hipSuccess;
+                if (stage != nullptr) {
+                    auto* dst = static_cast<int32_t*>(stage);
+                    for (int64_t i = 0; i < pages; ++i) dst[(size_t) i] = (int32_t) i;
+                    up_err = m.up_ring.submit(m.ident_table, stage, bytes, m.cs);
+                } else {
+                    std::vector<int32_t> ident((size_t) pages);
+                    for (int64_t i = 0; i < pages; ++i) ident[(size_t) i] = (int32_t) i;
+                    up_err = m.up_ring.direct(m.ident_table, ident.data(), bytes, m.cs);
+                }
+                if (up_err != hipSuccess) {
+                    (void) hipFree(m.ident_table);
+                    m.ident_table = nullptr;
+                    (void) hipGetLastError();
+                    ok = false;
+                } else {
+                    m.owned.push_back(m.ident_table);
+                    m.ident_pages = pages;
+                }
+            }
         }
     }
     if (!ok) { err = "prefill: host buffers or events for a chunk of " + std::to_string(chunk) + " tokens"; return false; }
@@ -342,8 +353,7 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
         set_act_f16(m.f16_io);
         const bool f16_range = env_cfg::f16_range();
         if (f16_range) { set_f16_range(true); gemm_set_f16_range(true); }
-        static std::atomic<int> xn_cache{-1};
-        const bool xn_env = pf_env::cached_not0(xn_cache, "STRATA_XN_F16", true);
+        const bool xn_env = env_cfg::flag_default_on("STRATA_XN_F16");
         m.xn_f16 = xn_env && !m.f16_io && m.gemm.bf16_converts_x();
     }
     pf_mark("init: GEMM scratch + workspace (Alloc takes so far)", tr_last, o.tr_asked);
@@ -545,8 +555,8 @@ bool Prefill::relayout(int64_t chunk, void* borrow, uint64_t borrow_bytes, std::
         err = "prefill: relayout needs borrowed buffers and a chunk of at most " + std::to_string(m.T_max);
         return false;
     }
-    if (hipStreamSynchronize(m.cs) != hipSuccess || hipStreamSynchronize(m.copy) != hipSuccess ||
-        (m.kv_copy && hipStreamSynchronize(m.kv_copy) != hipSuccess)) {
+    if (pf_sync_stream_fast(m.cs) != hipSuccess || pf_sync_stream_fast(m.copy) != hipSuccess ||
+        (m.kv_copy && pf_sync_stream_fast(m.kv_copy) != hipSuccess)) {
         err = "prefill: relayout: the stream failed";
         return false;
     }
@@ -585,9 +595,9 @@ void Prefill::set_ring_room_active(bool on) {
 
 bool Prefill::idle(std::string& err) {
     Impl& m = *impl_;
-    if ((m.cs && hipStreamSynchronize(m.cs) != hipSuccess) ||
-        (m.copy && hipStreamSynchronize(m.copy) != hipSuccess) ||
-        (m.kv_copy && hipStreamSynchronize(m.kv_copy) != hipSuccess)) {
+    if ((m.cs && pf_sync_stream_fast(m.cs) != hipSuccess) ||
+        (m.copy && pf_sync_stream_fast(m.copy) != hipSuccess) ||
+        (m.kv_copy && pf_sync_stream_fast(m.kv_copy) != hipSuccess)) {
         (void) hipGetLastError();
         err = "prefill: the prompt path's streams failed";
         return false;
@@ -605,10 +615,8 @@ bool Prefill::draft_kv(core::MtpDrafter& mtp, const float* R_rows, const int32_t
 #endif
     const core::OnDevice on_device(m.device);
     auto decline = [&](const char* reason) { if (why != nullptr) *why = reason; return false; };
-    static std::atomic<int> mtp_batch_cache{-1};
-    static std::atomic<int> mtp_ring_cache{-1};
-    const bool off = !pf_env::cached_not0(mtp_batch_cache, "STRATA_MTP_BATCH", true);
-    const bool ring_ok = pf_env::cached_not0(mtp_ring_cache, "STRATA_MTP_BATCH_RING", true);
+    const bool off = !env_cfg::flag_default_on("STRATA_MTP_BATCH");
+    const bool ring_ok = env_cfg::flag_default_on("STRATA_MTP_BATCH_RING");
     core::QsaState& st = mtp.kv_state_rw();
     if (off) return decline("STRATA_MTP_BATCH=0");
     if (n <= 0 || m.g == nullptr || m.region == nullptr) return decline("no prompt scratch region on this path");
@@ -639,8 +647,7 @@ bool Prefill::draft_kv(core::MtpDrafter& mtp, const float* R_rows, const int32_t
         return decline("the token embedding is not gatherable on this path");
     const int64_t r0 = std::max<int64_t>(0, mtp.first_needed() - cell0);
     if (r0 >= n) return true;
-    static std::atomic<int> mtp_f16_cache{-1};
-    const bool f16_only = pf_env::cached_not0(mtp_f16_cache, "STRATA_MTP_BATCH_F16", true);
+    const bool f16_only = env_cfg::flag_default_on("STRATA_MTP_BATCH_F16");
     const bool q8 = !f16_only && mmq::built() && mmq::fits(kQ8_0, Nn) && mmq::fits(kQ8_0, KV);
     const uint64_t per_row = 4 * (2 * Nn + 4 * HCN + LR + HC + Nn + 2 * KV + 1) + 2 * (Nn + 2 * HCN + LR + Nn) + 64 +
                              (q8 ? (uint64_t) mmq::q8_bytes(g.hc, Nn) + 8 * g.hc : 0);
@@ -672,9 +679,8 @@ bool Prefill::draft_kv(core::MtpDrafter& mtp, const float* R_rows, const int32_t
     int32_t* ident = q8 ? (int32_t*) carve((size_t) ids_rows * 4) : nullptr;
     int32_t* bnd = q8 ? (int32_t*) carve(16) : nullptr;
     if ((uint64_t) (q - m.region) > m.region_bytes) return decline("the batch buffers do not fit the scratch region");
-    static std::atomic<int> draft_timing_cache{-1};
-    const bool timing = pf_env::cached_set(draft_timing_cache, "STRATA_DRAFT_TIMING");
-    if (timing) (void) hipStreamSynchronize(m.cs);
+    const bool timing = env_cfg::is_set("STRATA_DRAFT_TIMING");
+    if (timing) (void) pf_sync_stream_fast(m.cs);
     const auto ti0 = Clock::now();
     if (!mtp.idle(err)) return false;
     const double ms_idle = ms_since(ti0);
@@ -793,7 +799,7 @@ bool Prefill::draft_kv(core::MtpDrafter& mtp, const float* R_rows, const int32_t
                       st.kv_int8 ? nullptr : st.v_pool, st.k_q, st.v_q, st.k_scale, st.v_scale, m.cs, &st.host);
         }
     }
-    if (hipStreamSynchronize(m.cs) != hipSuccess) {
+    if (pf_sync_stream_fast(m.cs) != hipSuccess) {
         err = std::string("prefill: the draft layer's K/V: ") + hipGetErrorString(hipGetLastError());
         return false;
     }

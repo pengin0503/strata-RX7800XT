@@ -136,6 +136,13 @@ class _Nvml:
 SYSFS = "/sys"
 _PCIE_SPEED_TO_GEN = {2.5: 1, 5.0: 2, 8.0: 3, 16.0: 4, 32.0: 5, 64.0: 6}
 _NORM_CARD_RE = re.compile(r"[^a-z0-9]")
+_BDF_RE = re.compile(r"^[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]$")
+_VENDOR_KEYS = {"amd": ("advanced micro devices", "amd", "radeon"), "nvidia": ("nvidia",), "intel": ("intel",)}
+_AMD_BACKENDS = frozenset(("amd", "hip", "rocm"))
+_SUM_GPU_KEYS = ("mem_used", "mem_total", "power", "power_limit", "pcie_rx_mb", "pcie_tx_mb")
+_HIST_KEYS = ("gpu_util", "gpu_mem_used", "gpu_temp", "gpu_power", "gpu_pcie_rx_mb", "cpu", "ram_used",
+              "disk_read_mb", "tok_s", "prefill_tok_s_mean")
+_isfinite = math.isfinite
 
 
 def amd_device_dir(index, sysfs=None):
@@ -195,6 +202,9 @@ class _Amd:
         self.hwmon = None
         self._cached_hops_dev = None
         self._cached_hops = None
+        self._cached_hop_paths = None
+        self._cached_paths_key = None
+        self._cached_paths = None
         if self.dev:
             try:
                 hw = sorted(os.listdir(os.path.join(self.dev, "hwmon")))
@@ -208,7 +218,7 @@ class _Amd:
     @staticmethod
     def _int(path):
         try:
-            with open(path, encoding="utf-8", errors="replace") as f:
+            with open(path, "rb") as f:
                 return int(f.read().strip())
         except (OSError, ValueError, TypeError):
             return None
@@ -231,8 +241,7 @@ class _Amd:
     @staticmethod
     def _bdf(s):
         """True for a sysfs pci device name ("0000:03:00.0"); nothing is imported for it."""
-        return (len(s) == 12 and s[4] == ":" and s[7] == ":" and s[10] == "." and s[11] in "01234567"
-                and all(c in "0123456789abcdef" for c in s[0:4] + s[5:7] + s[8:10]))
+        return len(s) == 12 and _BDF_RE.match(s) is not None
 
     @staticmethod
     def _read(d, name):
@@ -254,7 +263,35 @@ class _Amd:
                 out.append("/".join(prefix))
         self._cached_hops_dev = self.dev
         self._cached_hops = out
+        self._cached_hop_paths = tuple(
+            (os.path.join(d, "max_link_speed"), os.path.join(d, "max_link_width")) for d in out
+        )
         return out
+
+    def _sysfs_paths(self):
+        key = (self.dev, self.hwmon)
+        if self._cached_paths is not None and self._cached_paths_key == key:
+            return self._cached_paths
+        own = self.dev or ""
+        hw = self.hwmon
+        paths = (
+            os.path.join(own, "gpu_busy_percent"),
+            os.path.join(own, "mem_info_vram_used"),
+            os.path.join(own, "mem_info_vram_total"),
+            os.path.join(own, "current_link_speed"),
+            os.path.join(own, "current_link_width"),
+            os.path.join(own, "max_link_width") if own else None,
+            (
+                os.path.join(hw, "temp1_input"),
+                os.path.join(hw, "temp2_input"),
+                os.path.join(hw, "power1_average"),
+                os.path.join(hw, "power1_input"),
+                os.path.join(hw, "power1_cap"),
+            ) if hw else None,
+        )
+        self._cached_paths_key = key
+        self._cached_paths = paths
+        return paths
 
     def link(self):
         """The PCIe link the card actually gets: the **narrowest/slowest hop** between the root port and the card,
@@ -270,45 +307,55 @@ class _Amd:
         exactly where it matters.  When the walk is incomplete the reading falls back to the card's own negotiated
         link and pcie_path says so."""
         hops = self._hops()
+        hop_paths = self._cached_hop_paths
         gens, widths, read = [], [], 0
-        for d in hops:
-            g = self._gen(_Amd._read(d, "max_link_speed"))
-            w = self._int(os.path.join(d, "max_link_width"))
+        for speed_p, width_p in hop_paths:
+            try:
+                with open(speed_p, encoding="utf-8", errors="replace") as f:
+                    g = self._gen(f.read().strip())
+            except (OSError, TypeError):
+                g = None
+            w = self._int(width_p)
             read += 1 if (g is not None or w is not None) else 0
             if g:
                 gens.append(g)
             if w:
                 widths.append(w)
-        own = self.dev or ""
-        own_gen = self._gen(_Amd._read(own, "current_link_speed"))
+        _, _, _, cur_speed_p, cur_width_p, max_width_p, _ = self._sysfs_paths()
+        try:
+            with open(cur_speed_p, encoding="utf-8", errors="replace") as f:
+                own_gen = self._gen(f.read().strip())
+        except (OSError, TypeError):
+            own_gen = None
         whole = bool(hops) and read == len(hops)
         gen = min(gens) if (whole and gens) else own_gen
-        width = min(widths) if (whole and widths) else self._int(os.path.join(own, "current_link_width"))
+        width = min(widths) if (whole and widths) else self._int(cur_width_p)
         # `pcie_width_max` is the card's own cap (its own hop, kept last by `_hops()`), where `pcie_width` above is
         # the narrowest hop of the whole path: a card that runs at x8 behind a x8 bridge, or in a slot the board
         # trained down, reads as the gap instead of looking like an x8 card by choice.  Same split as `pcie_own_gen`.
-        cap = self._int(os.path.join(own, "max_link_width")) if own else None
-        if cap is None and hops:
-            cap = self._int(os.path.join(hops[-1], "max_link_width"))
+        cap = self._int(max_width_p) if max_width_p else None
+        if cap is None and hop_paths:
+            cap = self._int(hop_paths[-1][1])
         return {"pcie_gen": gen, "pcie_gen_max": gen, "pcie_own_gen": own_gen, "pcie_width": width,
                 "pcie_width_max": cap, "pcie_path": "%d/%d" % (read, len(hops))}
 
 
     def read(self):
-        own = self.dev or ""      # (#4884) a box with no amdgpu sysfs device (Windows): None readings, never a TypeError
-        out = {"util": self._int(os.path.join(own, "gpu_busy_percent")),
-               "mem_used": self._int(os.path.join(own, "mem_info_vram_used")),
-               "mem_total": self._int(os.path.join(own, "mem_info_vram_total"))}
-        if self.hwmon:
-            t = self._int(os.path.join(self.hwmon, "temp1_input"))
+        busy_p, used_p, total_p, _, _, _, hw_paths = self._sysfs_paths()
+        out = {"util": self._int(busy_p),
+               "mem_used": self._int(used_p),
+               "mem_total": self._int(total_p)}
+        if hw_paths is not None:
+            t1_p, t2_p, pavg_p, pin_p, pcap_p = hw_paths
+            t = self._int(t1_p)
             if t is None:
-                t = self._int(os.path.join(self.hwmon, "temp2_input"))
+                t = self._int(t2_p)
             out["temp"] = t / 1000.0 if t is not None else None
-            p = self._int(os.path.join(self.hwmon, "power1_average"))
+            p = self._int(pavg_p)
             if p is None:
-                p = self._int(os.path.join(self.hwmon, "power1_input"))
+                p = self._int(pin_p)
             out["power"] = p / 1e6 if p is not None else None
-            cap = self._int(os.path.join(self.hwmon, "power1_cap"))
+            cap = self._int(pcap_p)
             out["power_limit"] = cap / 1e6 if cap is not None else None
         out.update(self.link())
         return out
@@ -484,7 +531,7 @@ def windows_display_adapters(vendor=None) -> list:
     except OSError:
         return []
     if vendor:
-        keys = {"amd": ("advanced micro devices", "amd", "radeon"), "nvidia": ("nvidia",), "intel": ("intel",)}[vendor]
+        keys = _VENDOR_KEYS[vendor]
         out = [a for a in out if any(s in (a["provider"] + " " + a["name"]).lower() for s in keys)]
     return out
 
@@ -730,27 +777,37 @@ class _CpuRamFallback:
             return None
         return max(0.0, min(100.0, 100.0 * (1 - (cur[0] - prev[0]) / (cur[1] - prev[1]))))
 
-    @staticmethod
-    def ram():
+    class _MS(ctypes.Structure):
+        _fields_ = [("dwLength", ctypes.c_ulong), ("dwMemoryLoad", ctypes.c_ulong),
+                    ("ullTotalPhys", ctypes.c_ulonglong), ("ullAvailPhys", ctypes.c_ulonglong),
+                    ("ullTotalPageFile", ctypes.c_ulonglong), ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong), ("ullAvailVirtual", ctypes.c_ulonglong),
+                    ("ullAvailExtendedVirtual", ctypes.c_ulonglong)]
+
+    @classmethod
+    def ram(cls):
         if os.name == "nt":
-            class MS(ctypes.Structure):
-                _fields_ = [("dwLength", ctypes.c_ulong), ("dwMemoryLoad", ctypes.c_ulong),
-                            ("ullTotalPhys", ctypes.c_ulonglong), ("ullAvailPhys", ctypes.c_ulonglong),
-                            ("ullTotalPageFile", ctypes.c_ulonglong), ("ullAvailPageFile", ctypes.c_ulonglong),
-                            ("ullTotalVirtual", ctypes.c_ulonglong), ("ullAvailVirtual", ctypes.c_ulonglong),
-                            ("ullAvailExtendedVirtual", ctypes.c_ulonglong)]
-            m = MS()
-            m.dwLength = ctypes.sizeof(MS)
+            m = cls._MS()
+            m.dwLength = ctypes.sizeof(cls._MS)
             if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(m)):
                 return m.ullTotalPhys - m.ullAvailPhys, m.ullTotalPhys
             return None, None
         try:
+            total = avail = None
             with open("/proc/meminfo", encoding="utf-8", errors="replace") as fh:
-                info = dict(line.split(":", 1) for line in fh if ":" in line)
-            total = int(info["MemTotal"].split()[0]) * 1024
-            avail = int(info["MemAvailable"].split()[0]) * 1024
+                for line in fh:
+                    if line.startswith("MemTotal:"):
+                        total = int(line.split(None, 2)[1]) * 1024
+                        if avail is not None:
+                            break
+                    elif line.startswith("MemAvailable:"):
+                        avail = int(line.split(None, 2)[1]) * 1024
+                        if total is not None:
+                            break
+            if total is None or avail is None:
+                return None, None
             return total - avail, total
-        except (OSError, KeyError, ValueError, IndexError):
+        except (OSError, ValueError, IndexError):
             return None, None
 
 
@@ -766,9 +823,11 @@ def pcie_bottleneck(reads) -> dict | None:
     width is unknown never wins.  None when no card reports both.  One card: that card."""
     best = None
     for index, r in reads:
-        gen = r.get("pcie_gen_max") if r.get("pcie_gen_max") is not None else r.get("pcie_gen")
+        gen = r.get("pcie_gen_max")
+        if gen is None:
+            gen = r.get("pcie_gen")
         width = r.get("pcie_width")
-        if gen not in PCIE_LANE_GBS or isinstance(width, bool) or not isinstance(width, (int, float)) or not math.isfinite(width) or width <= 0:
+        if gen not in PCIE_LANE_GBS or isinstance(width, bool) or not isinstance(width, (int, float)) or not _isfinite(width) or width <= 0:
             continue
         rate = PCIE_LANE_GBS[gen] * width
         if best is None or rate < best[0]:
@@ -799,10 +858,10 @@ class Telemetry:
         readers = []
         for entry in idx:
             if isinstance(entry, tuple) and len(entry) == 2 and isinstance(entry[0], str):
-                entry_amd = entry[0].lower() in ("amd", "hip", "rocm")
+                entry_amd = entry[0].lower() in _AMD_BACKENDS
                 readers.append((entry[1], monitor_reader(entry[1], entry_amd)))
             elif isinstance(entry, dict) and "index" in entry:
-                entry_amd = str(entry.get("backend") or entry.get("vendor") or "").lower() in ("amd", "hip", "rocm")
+                entry_amd = str(entry.get("backend") or entry.get("vendor") or "").lower() in _AMD_BACKENDS
                 readers.append((entry["index"], monitor_reader(entry["index"], entry_amd)))
             else:
                 readers.append((entry, monitor_reader(entry, amd)))
@@ -878,9 +937,13 @@ class Telemetry:
             g = dict(reads[0][1])
             if len(reads) > 1:
                 def vals(k):
-                    return [r[k] for _, r in reads
-                            if isinstance(r.get(k), (int, float)) and not isinstance(r.get(k), bool) and math.isfinite(float(r[k]))]
-                for k in ("mem_used", "mem_total", "power", "power_limit", "pcie_rx_mb", "pcie_tx_mb"):
+                    out = []
+                    for _, r in reads:
+                        val = r.get(k)
+                        if isinstance(val, (int, float)) and not isinstance(val, bool) and _isfinite(val):
+                            out.append(val)
+                    return out
+                for k in _SUM_GPU_KEYS:
                     v = vals(k)
                     g[k] = sum(v) if v else None
                 u = vals("util")
@@ -904,7 +967,8 @@ class Telemetry:
                               "pcie_rx_mb": r.get("pcie_rx_mb"), "pcie_tx_mb": r.get("pcie_tx_mb"),
                               "pcie_own_gen": r.get("pcie_own_gen"), "pcie_path": r.get("pcie_path")}
                              for (i, r), (_, reader), gname in zip(reads, self.gpus, names)]
-            s.update({f"gpu_{k}": v for k, v in g.items()})
+            for k, v in g.items():
+                s["gpu_" + k] = v
             s["gpu_pcie_bottleneck"] = pcie_bottleneck(reads)
         if self.ps:
             try:
@@ -966,10 +1030,9 @@ class Telemetry:
                 continue
             with self.lock:
                 self.now = s
-                for k in ("gpu_util", "gpu_mem_used", "gpu_temp", "gpu_power", "gpu_pcie_rx_mb", "cpu", "ram_used",
-                          "disk_read_mb", "tok_s", "prefill_tok_s_mean"):
+                for k in _HIST_KEYS:
                     v = s.get(k)
-                    self.hist[k].append((round(v, 2) if math.isfinite(v) else None) if isinstance(v, float) else v)
+                    self.hist[k].append((round(v, 2) if _isfinite(v) else None) if isinstance(v, float) else v)
             self._wait_next()
 
     def snapshot(self):

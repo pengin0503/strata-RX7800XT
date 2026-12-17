@@ -96,7 +96,10 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
         if (!cur.empty()) supers_own.push_back(std::move(cur));
     }
     const std::vector<std::vector<LmSub>>& supers = *supers_p;
+    size_t flat_total = 0;
+    for (const auto& sp : supers) flat_total += sp.size();
     std::vector<std::pair<int, int>> flat;
+    flat.reserve(flat_total);
     for (size_t si = 0; si < supers.size(); ++si)
         for (size_t c = 0; c < supers[si].size(); ++c) flat.push_back({(int) si, (int) c});
     std::vector<int64_t> flat_base(supers.size(), 0);
@@ -123,7 +126,8 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                                             &slot.packed, nullptr, 0, false,
                                             PleLmTransfer::request_groups(ple_q8_mode, pinned, T) ? &slot.groups : nullptr);
     };
-    std::string ple_next_err;
+    std::string& ple_next_err = m.run_scratch.ple_next_err;
+    ple_next_err.clear();
     std::future<bool> ple_next;
     int ple_buf = 0;
     auto ple_land = [&](int64_t gi, int64_t T) -> bool {
@@ -135,15 +139,16 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
             err = "prefill: invalid layer-major PLE transfer layout";
             return false;
         }
-        if ((m.ple_pageable[ple_buf].empty()
-                 ? cudaMemcpyAsync(m.ple_emb, m.ple_emb_host[ple_buf], bytes, cudaMemcpyHostToDevice, cs)
-                 : m.up_ring.h2d(m.ple_emb, m.ple_emb_host[ple_buf], bytes, cs)) != cudaSuccess ||
+        if ((bytes > 0 &&
+             (m.ple_pageable[ple_buf].empty()
+                  ? cudaMemcpyAsync(m.ple_emb, m.ple_emb_host[ple_buf], bytes, cudaMemcpyHostToDevice, cs)
+                  : m.up_ring.h2d(m.ple_emb, m.ple_emb_host[ple_buf], bytes, cs)) != cudaSuccess) ||
             cudaEventRecord(m.ple_copied[ple_buf], cs) != cudaSuccess) {
             err = std::string("prefill: the PLE rows' upload failed: ") + cudaGetErrorString(cudaGetLastError());
             return false;
         }
         if (gi + 1 < (int64_t) flat.size()) {
-            if (cudaEventSynchronize(m.ple_copied[ple_buf ^ 1]) != cudaSuccess) {
+            if (pf_sync_event_fast(m.ple_copied[ple_buf ^ 1]) != hipSuccess) {
                 err = std::string("prefill: the PLE rows' upload failed: ") + cudaGetErrorString(cudaGetLastError());
                 return false;
             }
@@ -208,8 +213,8 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
 #endif
     }
 #endif
-    const bool lm_qsa_probe = (lm_page_wave >= 0 || lm_query_suffix >= 0 || lb.qsa_rope_mode >= 0) &&
-        moe_metadata_mode(std::getenv("STRATA_PF_KV_AB_PROBE")) == 1;
+    const bool kv_ab_probe = moe_metadata_mode(std::getenv("STRATA_PF_KV_AB_PROBE")) == 1;
+    const bool lm_qsa_probe = (lm_page_wave >= 0 || lm_query_suffix >= 0 || lb.qsa_rope_mode >= 0) && kv_ab_probe;
     uint64_t lm_rope_chunks = 0, lm_rope_rows = 0;
     QsaRopeUse lm_rope_use;
     const bool lm_group_gather = env_cfg::prefill_group_gather();
@@ -250,15 +255,14 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
         if (kFF == 512 && !m.fused_bufs && !m.group_cap && lb.xa == nullptr &&
             m.Hh && m.GU && m.Dm && lb.mixed_h && fused::h11p_wanted())
             lm_h11p_mode = h11p_request;
-        lm_swift_probe = moe_metadata_mode(std::getenv("STRATA_PF_KV_AB_PROBE")) == 1;
+        lm_swift_probe = kv_ab_probe;
     }
     const bool lm_wave8 = lm_byte_mode == 1 && moe_metadata_mode(std::getenv("STRATA_PF_MOE_ROUTE_WAVE8")) == 1;
 #endif
     // The compact admission above also checks device and pipeline topology.
     const int lm_weight_mode = lm_csr_mode == 1
         ? moe_metadata_mode(std::getenv("STRATA_PF_LM_DEVICE_WEIGHTS")) : -1;
-    const bool lm_csr_probe = lm_csr_mode >= 0 &&
-        moe_metadata_mode(std::getenv("STRATA_PF_KV_AB_PROBE")) == 1;
+    const bool lm_csr_probe = lm_csr_mode >= 0 && kv_ab_probe;
     const bool lm_mmq_tier_sort = detail::mmq_tier_sort_requested();
     struct LmStagerDrain {
         Stager* st = nullptr;
@@ -270,14 +274,14 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
     auto lm_prefetch = [&](int64_t l) -> bool {
         std::fill(pf_job.begin(), pf_job.end(), -1);
         if (m.src == nullptr || !pf_on) return true;
-        // Discover and build in one pass. With every expert resident or
-        // pinned this does not allocate any job or expert-ID vector.
-        std::vector<Stager::Job> js;
+        // Discover and build in one pass reusing persistent scratch (Stager::start swaps buffers to retain capacity).
+        auto& js = m.run_scratch.stager_jobs;
+        js.clear();
         const size_t blob_bytes = lay.blob_bytes(l);
         strata::prefill::visit_lm_streamed_experts(l, NEr, m.cache ? m.host_res : nullptr,
             [&](int64_t ll, int32_t e) { return m.src->pinned(ll, e); },
             [&](int32_t e) {
-                if (js.empty()) js.reserve(size_t(NEr));
+                if (js.capacity() < size_t(NEr)) js.reserve(size_t(NEr));
                 pf_job[size_t(e)] = int(js.size());
                 const uint8_t* b = m.src->transient(l, e) ? nullptr : m.src->blob_stable(l, e);
                 if (b) js.push_back({b, blob_bytes});
@@ -297,17 +301,20 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
     struct LmEntry { int32_t e, r0, nr; };
     struct LmGrp { size_t j0, j1; int32_t r0, nr, maxr; int64_t b_at, u_at, uo_at, nu; };
     const size_t ner_cap = (size_t) std::max<int32_t>(NEr, 1) + 1;
-    std::vector<int32_t> lm_cnt, lm_off, lm_uniq, lm_fill, lm_slot, lm_fillp, lm_route_words;
-    lm_cnt.reserve(ner_cap); lm_off.reserve(ner_cap); lm_fill.reserve(ner_cap); lm_uniq.reserve(ner_cap);
-    std::vector<char> lm_layer_pin; lm_layer_pin.reserve(ner_cap);
-    std::vector<int> lm_job_of, lm_stage_of; lm_job_of.reserve(ner_cap); lm_stage_of.reserve(ner_cap);
+    std::vector<int32_t> lm_cnt, lm_off, lm_uniq, lm_slot, lm_fillp, lm_route_words;
+    lm_cnt.reserve(ner_cap); lm_off.reserve(ner_cap); lm_uniq.reserve(ner_cap); lm_fillp.reserve(ner_cap);
+    auto& lm_fill = m.run_scratch.fill; lm_fill.clear(); if (lm_fill.capacity() < ner_cap) lm_fill.reserve(ner_cap);
+    auto& lm_layer_pin = m.run_scratch.layer_pin; lm_layer_pin.clear(); if (lm_layer_pin.capacity() < ner_cap) lm_layer_pin.reserve(ner_cap);
+    auto& lm_job_of = m.run_scratch.job_of; lm_job_of.clear(); if (lm_job_of.capacity() < ner_cap) lm_job_of.reserve(ner_cap);
+    auto& lm_stage_of = m.run_scratch.stage_of; lm_stage_of.clear(); if (lm_stage_of.capacity() < ner_cap) lm_stage_of.reserve(ner_cap);
     std::vector<float> lm_row_w;
     std::vector<LmEntry> lm_ents; lm_ents.reserve(ner_cap);
-    std::vector<LmGrp> lm_grps;
-    std::vector<size_t> lm_last_ent, lm_ent_u;
+    std::vector<LmGrp> lm_grps; lm_grps.reserve(ner_cap);
+    std::vector<size_t> lm_last_ent, lm_ent_u; lm_last_ent.reserve(ner_cap); lm_ent_u.reserve(ner_cap);
     #include "prefill_lm_experts.inl"
 #if defined(STRATA_HAVE_DFLASH2)
-    std::vector<int> tap_slot;
+    auto& tap_slot = m.run_scratch.tap_slot;
+    tap_slot.clear();
     const bool tap_on = !tap_layers_.empty() && on_taps && segs.size() == 1 && LB == 0 && LE == L && tap_cap_ > 0;
     if (tap_on) {
         if (tap_dev_ == nullptr &&
@@ -332,8 +339,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
         {"hc_ffn_norm.weight",  "hc_ffn_down.weight",  "hc_ffn_up.weight",  "hc_ffn_inject.weight"},
     };
     constexpr int step_words = strata::kernels::kStepCount;
-    const bool residual_slots_probe = lb.residual_slots_mode >= 0 &&
-        moe_metadata_mode(std::getenv("STRATA_PF_KV_AB_PROBE")) == 1;
+    const bool residual_slots_probe = lb.residual_slots_mode >= 0 && kv_ab_probe;
     std::vector<strata::prefill::LmQsaStepSpan> step_spans;
     std::vector<int32_t> step_image;
     uint64_t step_writes = 0, step_upload_bytes = 0, step_chunks = 0;
@@ -413,10 +419,11 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
             auto r_buf = [&](int64_t c) { return (c & 1) ? lb.R2 : R_chunk; };
             auto issue_up = [&](int64_t c) {
                 const int64_t TT = subs[(size_t) c].T;
-                return pf_copy_ok(cudaMemcpyAsync(r_buf(c), lb.R_host + (size_t) subs[(size_t) c].t0 * D,
-                                                  (size_t) TT * D * 4, cudaMemcpyHostToDevice, m.copy),
-                                  err, "layer-major residual upload") &&
-                       pf_copy_ok(cudaEventRecord(lb.ev_in[c & 1], m.copy), err, "layer-major upload fence");
+                if (TT > 0 && !pf_copy_ok(cudaMemcpyAsync(r_buf(c), lb.R_host + (size_t) subs[(size_t) c].t0 * D,
+                                                          (size_t) TT * D * 4, cudaMemcpyHostToDevice, m.copy),
+                                          err, "layer-major residual upload"))
+                    return false;
+                return pf_copy_ok(cudaEventRecord(lb.ev_in[c & 1], m.copy), err, "layer-major upload fence");
             };
             auto release_residual = [&](int64_t c) {
                 return pf_copy_ok(cudaEventRecord(lb.ev_done[c & 1], cs), err, "layer-major residual fence") &&
@@ -498,8 +505,8 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                     ++stats_.chunks;
                     if (c == 0 && next_run_.valid() && !next_run_.get()) { err = next_err_; return false; }
                     if (!release_residual(c)) return false;
-                    if (cudaMemcpyAsync(next_->impl_->lm.R_host + (size_t) t0 * D, m.R, (size_t) T * D * 4,
-                                       cudaMemcpyDeviceToHost, m.copy) != cudaSuccess) {
+                    if (T > 0 && cudaMemcpyAsync(next_->impl_->lm.R_host + (size_t) t0 * D, m.R, (size_t) T * D * 4,
+                                                 cudaMemcpyDeviceToHost, m.copy) != cudaSuccess) {
                         err = "prefill (layer-major): the layer split's hand-off failed";
                         return false;
                     }
@@ -511,7 +518,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                     ++stats_.chunks;
                     if (!dump_final_residuals_64(m.R, T, p0, c0, cs, err)) return false;
                     if (on_chunk || on_stage_chunk) {
-                        if (cudaStreamSynchronize(cs) != cudaSuccess) {
+                        if (pf_sync_stream_fast((hipStream_t) cs) != hipSuccess) {
                             err = std::string("prefill: ") + cudaGetErrorString(cudaGetLastError());
                             return false;
                         }
@@ -536,10 +543,10 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                 }
                 const int32_t* step_host = lb.qsa_steps ? step_image.data() + size_t(t0) * step_words : m.steps_host.data();
                 const int32_t* step_dev = lb.qsa_steps ? lb.qsa_steps + size_t(t0) * step_words : m.steps_dev;
-                if (!lb.qsa_steps && is_qsa) {
+                if (!lb.qsa_steps && is_qsa && T > 0) {
                     fill_prefill_qsa_steps(m.steps_host.data(), p0, T, s, strata::kernels::qsa_step_fill);
                     const size_t bytes = size_t(T) * step_words * sizeof(int32_t);
-                    if (m.up_ring.h2d(m.steps_dev, m.steps_host.data(), bytes, cs) != cudaSuccess) {
+                    if (bytes > 0 && m.up_ring.h2d(m.steps_dev, m.steps_host.data(), bytes, cs) != cudaSuccess) {
                         err = "prefill: the QSA step records' upload failed";
                         return false;
                     }
@@ -803,8 +810,8 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                 }
                 if (move_residual) {
                     if (!release_residual(c)) return false;
-                    if (cudaMemcpyAsync(lb.R_host + (size_t) t0 * D, m.R, (size_t) T * D * 4, cudaMemcpyDeviceToHost,
-                                       m.copy) != cudaSuccess) {
+                    if (T > 0 && cudaMemcpyAsync(lb.R_host + (size_t) t0 * D, m.R, (size_t) T * D * 4, cudaMemcpyDeviceToHost,
+                                                 m.copy) != cudaSuccess) {
                         err = "prefill (layer-major): the residual rows' download failed";
                         return false;
                     }
@@ -817,13 +824,13 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
         }
 #if defined(STRATA_HAVE_DFLASH2)
         if (tap_on && tap_super_rows > 0) {
-            if (cudaStreamSynchronize(cs) != cudaSuccess) { err = std::string("prefill: ") + cudaGetErrorString(cudaGetLastError()); return false; }
+            if (pf_sync_stream_fast((hipStream_t) cs) != hipSuccess) { err = std::string("prefill: ") + cudaGetErrorString(cudaGetLastError()); return false; }
             if (!on_taps(tap_dev_, tap_super_rows, super_pos + tap_s0, err)) return false;
         }
 #endif
         if (next_ != nullptr) {
-            if (!pf_copy_ok(cudaStreamSynchronize(cs), err, "layer-major split compute") ||
-                !pf_copy_ok(cudaStreamSynchronize(m.copy), err, "layer-major split hand-off")) return false;
+            if (!pf_copy_ok(pf_sync_stream_fast((hipStream_t) cs), err, "layer-major split compute") ||
+                !pf_copy_ok(pf_sync_stream_fast(m.copy), err, "layer-major split hand-off")) return false;
             if (on_stage_chunk && last_seg0 >= 0 &&
                 !on_stage_chunk(segs[0].pos0 + subs[(size_t) last_seg0].c0 + subs[(size_t) last_seg0].T, err))
                 return false;
@@ -837,11 +844,11 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
     }
     lm_mid_ = false;
     if (ple_next.valid()) ple_next.wait();
-    if (cudaStreamSynchronize(cs) != cudaSuccess) {
+    if (pf_sync_stream_fast((hipStream_t) cs) != hipSuccess) {
         err = std::string("prefill: ") + cudaGetErrorString(cudaGetLastError());
         return false;
     }
-    if (const cudaError_t cst = cudaStreamSynchronize(m.copy); cst != cudaSuccess) {
+    if (const cudaError_t cst = pf_sync_stream_fast(m.copy); cst != cudaSuccess) {
         err = std::string("prefill: expert copy stream: ") + cudaGetErrorString(cst);
         return false;
     }
@@ -853,8 +860,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                      ple_q8_mode, static_cast<unsigned long long>(ple_chunks), static_cast<unsigned long long>(ple_rows),
                      static_cast<unsigned long long>(ple_packed_rows), static_cast<unsigned long long>(ple_indexed_rows),
                      static_cast<unsigned long long>(ple_upload_bytes));
-    if (mmq_identity_mode >= 0 && m.ids_identity &&
-        moe_metadata_mode(std::getenv("STRATA_PF_KV_AB_PROBE")) == 1)
+    if (mmq_identity_mode >= 0 && m.ids_identity && kv_ab_probe)
         std::fprintf(stderr, "strata prefill: Swift MMQ identity mode=%d path=lm launches=%d entries=%zu\n",
                      mmq_identity_mode, int(mmq_identity.written),
                      mmq_identity.written ? mmq_ids_rows(size_t(m.T)) : size_t(0));
@@ -1026,7 +1032,7 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
         return false;
     }
     if (mmq::direct_mode() == 1) {
-        const bool log = [] { const char* v = std::getenv("STRATA_MMQ_DIRECT_LOG"); return v && std::atoi(v) != 0; }();
+        const bool log = env_cfg::flag_default_off("STRATA_MMQ_DIRECT_LOG");
         for (const Prefill* p = this; log && p != nullptr; p = p->next_)
             std::fprintf(stderr, "strata prefill: layers %lld..%lld: %lld of %lld resident experts read in place, %lld "
                                  "streamed (STRATA_MMQ_DIRECT, totals)\n", (long long) p->stage_lb_,

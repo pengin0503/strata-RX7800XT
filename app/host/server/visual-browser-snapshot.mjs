@@ -7,9 +7,23 @@
  * (WCAG contrast, horizontal overflow, text clipping, tap targets, typography hierarchy, and console errors).
  */
 
+const REF_PREFIX_RE = /^@/;
+const REF_INVALID_CHARS_RE = /[^a-zA-Z0-9_-]/g;
+const HTML_ESCAPE_RE = /[&<>"']/g;
+const HTML_ESCAPE_MAP = Object.freeze({
+  '&': '&amp;',
+  '<': '&lt;',
+  '>': '&gt;',
+  '"': '&quot;',
+  "'": '&#39;',
+});
+const WWW_PREFIX_RE = /^www\./;
+
 /** Browser-evaluated script that tags interactive & landmark elements with `data-strata-ref="e1"..` and returns snapshot data. */
 export const SNAPSHOT_EXPRESSION = `(() => {
-  const clean = (s, max = 140) => String(s ?? '').replace(/\\s+/g, ' ').trim().slice(0, max);
+  const WS_RE = /\\s+/g;
+  const HEADING_TAG_RE = /^h[1-6]$/;
+  const clean = (s, max = 140) => String(s ?? '').replace(WS_RE, ' ').trim().slice(0, max);
   const vw = window.innerWidth || document.documentElement.clientWidth || 1280;
   const vh = window.innerHeight || document.documentElement.clientHeight || 800;
 
@@ -39,36 +53,46 @@ export const SNAPSHOT_EXPRESSION = `(() => {
   const landmarkSelector = 'h1, h2, h3, nav, header, main, section, article, form, footer, canvas, svg, img[alt]';
 
   const visibleRect = (el) => {
+    const r = el.getBoundingClientRect();
+    if (r.width < 4 || r.height < 4 || r.bottom <= -vh * 2 || r.top >= vh * 6) return null;
     const style = window.getComputedStyle(el);
     if (style.display === 'none' || style.visibility === 'hidden' || parseFloat(style.opacity || '1') < 0.03) return null;
-    const r = el.getBoundingClientRect();
-    return r.width >= 4 && r.height >= 4 && r.bottom > -vh * 2 && r.top < vh * 6 ? r : null;
+    return r;
   };
 
-  const roleOf = (el) => {
+  const roleOf = (el, tag) => {
     const explicit = el.getAttribute('role');
     if (explicit) return explicit;
-    const tag = el.tagName.toLowerCase();
     if (tag === 'a') return 'link';
     if (tag === 'button') return 'button';
     if (tag === 'input') return el.getAttribute('type') || 'textbox';
     if (tag === 'textarea') return 'textbox';
     if (tag === 'select') return 'combobox';
-    if (/^h[1-6]$/.test(tag)) return 'heading';
+    if (HEADING_TAG_RE.test(tag)) return 'heading';
     return tag;
   };
 
-  const labelOf = (el) => {
+  const labelOf = (el, tag) => {
     const aria = el.getAttribute('aria-label');
     if (aria) return clean(aria);
     const labelledBy = el.getAttribute('aria-labelledby');
     if (labelledBy) {
-      const refText = clean(labelledBy.split(/\\s+/).map(id => document.getElementById(id)?.innerText || '').join(' '));
+      let joined = '';
+      for (const id of labelledBy.split(WS_RE)) {
+        const t = id ? (document.getElementById(id)?.innerText || '') : '';
+        if (t) joined = joined ? joined + ' ' + t : t;
+      }
+      const refText = clean(joined);
       if (refText) return refText;
     }
     if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) {
       if (el.labels?.length) {
-        const l = clean(Array.from(el.labels).map(x => x.innerText).join(' '));
+        let joined = '';
+        for (let i = 0; i < el.labels.length; i++) {
+          const t = el.labels[i]?.innerText || '';
+          if (t) joined = joined ? joined + ' ' + t : t;
+        }
+        const l = clean(joined);
         if (l) return l;
       }
       if (el.placeholder) return clean(el.placeholder);
@@ -77,7 +101,7 @@ export const SNAPSHOT_EXPRESSION = `(() => {
     if (el instanceof HTMLImageElement && el.alt) return clean(el.alt);
     const title = el.getAttribute('title');
     const txt = clean(el.innerText || el.textContent || '');
-    return txt || clean(title) || el.tagName.toLowerCase();
+    return txt || clean(title) || tag;
   };
 
   const seen = new Set();
@@ -91,11 +115,12 @@ export const SNAPSHOT_EXPRESSION = `(() => {
     seen.add(el);
     const ref = 'e' + (++seq);
     el.setAttribute('data-strata-ref', ref);
+    const tag = el.tagName.toLowerCase();
     const item = {
       ref,
-      tag: el.tagName.toLowerCase(),
-      role: roleOf(el),
-      name: labelOf(el),
+      tag,
+      role: roleOf(el, tag),
+      name: labelOf(el, tag),
       interactive,
       inViewport: r.bottom > 0 && r.top < vh && r.right > 0 && r.left < vw,
       rect: {
@@ -115,7 +140,10 @@ export const SNAPSHOT_EXPRESSION = `(() => {
     elements.push(item);
   };
 
-  for (const el of document.querySelectorAll(interactiveSelector)) pushCandidate(el, true);
+  for (const el of document.querySelectorAll(interactiveSelector)) {
+    if (elements.length >= 75) break;
+    pushCandidate(el, true);
+  }
   for (const el of document.querySelectorAll(landmarkSelector)) {
     if (elements.length >= 75) break;
     pushCandidate(el, false);
@@ -140,7 +168,7 @@ export const SNAPSHOT_EXPRESSION = `(() => {
 
 /** Look up the fresh viewport rect + label for a previously assigned `@eN` element (even after scrolling). */
 export function resolveRefExpression(ref) {
-  const cleanRef = String(ref ?? '').replace(/^@/, '').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 32);
+  const cleanRef = String(ref ?? '').replace(REF_PREFIX_RE, '').replace(REF_INVALID_CHARS_RE, '').slice(0, 32);
   if (!cleanRef) return '(() => null)()';
   return `(() => {
     const el = document.querySelector('[data-strata-ref="${cleanRef}"]');
@@ -161,14 +189,23 @@ export function resolveRefExpression(ref) {
 
 /** Browser-evaluated visual design & layout QA audit expression (`browser_inspect_design`). */
 export const DESIGN_AUDIT_EXPRESSION = `(() => {
+  const WS_RE = /\\s+/g;
+  const RGBA_RE = /rgba?\\((\\d+),\\s*(\\d+),\\s*(\\d+)(?:,\\s*([\\d.]+))?\\)/i;
+  const WHITE = [255, 255, 255, 1];
+  const LUM_LUT = new Float64Array(256);
+  for (let i = 0; i < 256; i++) {
+    const s = i / 255;
+    LUM_LUT[i] = s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
+  }
+
   const vw = window.innerWidth || 1280;
   const vh = window.innerHeight || 800;
   const docW = Math.round(document.documentElement?.scrollWidth || vw);
   const docH = Math.round(document.documentElement?.scrollHeight || vh);
-  const clean = (s, max = 90) => String(s ?? '').replace(/\\s+/g, ' ').trim().slice(0, max);
+  const clean = (s, max = 90) => String(s ?? '').replace(WS_RE, ' ').trim().slice(0, max);
 
   const parseRgba = (str) => {
-    const m = String(str || '').match(/rgba?\\((\\d+),\\s*(\\d+),\\s*(\\d+)(?:,\\s*([\\d.]+))?\\)/i);
+    const m = RGBA_RE.exec(String(str || ''));
     if (!m) return null;
     const r = Number(m[1]), g = Number(m[2]), b = Number(m[3]);
     const a = m[4] !== undefined ? Number(m[4]) : 1;
@@ -185,25 +222,25 @@ export const DESIGN_AUDIT_EXPRESSION = `(() => {
       1,
     ];
   };
-  const lum = ([r, g, b]) => {
-    const f = c => { const s = c / 255; return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4; };
-    return 0.2126 * f(r) + 0.7152 * f(g) + 0.0722 * f(b);
-  };
+  const lum = ([r, g, b]) => 0.2126 * LUM_LUT[r] + 0.7152 * LUM_LUT[g] + 0.0722 * LUM_LUT[b];
   const ratio = (c1, c2) => {
     const l1 = lum(c1), l2 = lum(c2);
     return Math.round(((Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05)) * 100) / 100;
   };
+  const bgCache = new Map();
   const effectiveBg = (el) => {
-    const layers = [];
-    let cur = el;
-    while (cur && cur instanceof Element) {
-      const c = parseRgba(window.getComputedStyle(cur).backgroundColor);
-      if (c && c[3] > 0.01) layers.push(c);
-      if (c && c[3] >= 0.99) break;
-      cur = cur.parentElement;
+    if (!el || !(el instanceof Element)) return WHITE;
+    const cached = bgCache.get(el);
+    if (cached) return cached;
+    const c = parseRgba(window.getComputedStyle(el).backgroundColor);
+    let bg;
+    if (c && c[3] >= 0.99) {
+      bg = blend(c, WHITE);
+    } else {
+      const parentBg = effectiveBg(el.parentElement);
+      bg = (c && c[3] > 0.01) ? blend(c, parentBg) : parentBg;
     }
-    let bg = [255, 255, 255, 1];
-    for (let i = layers.length - 1; i >= 0; i--) bg = blend(layers[i], bg);
+    bgCache.set(el, bg);
     return bg;
   };
 
@@ -238,7 +275,11 @@ export const DESIGN_AUDIT_EXPRESSION = `(() => {
   let lowContrastCount = 0;
   for (const el of document.querySelectorAll('h1, h2, h3, h4, p, a, button, label, span, li, td, th')) {
     if (contrastChecked >= 120 || lowContrastCount >= 5) break;
-    const directText = Array.from(el.childNodes).filter(n => n.nodeType === 3).map(n => n.textContent).join('').trim();
+    let rawDirect = '';
+    for (let n = el.firstChild; n; n = n.nextSibling) {
+      if (n.nodeType === 3 && n.textContent) rawDirect += n.textContent;
+    }
+    const directText = rawDirect.trim();
     if (!directText) continue;
     const r = el.getBoundingClientRect();
     if (r.width < 6 || r.height < 6 || r.bottom <= 0 || r.top >= vh * 3) continue;
@@ -345,21 +386,22 @@ export function formatSnapshotForModel(snap, consoleErrors = []) {
   }
   if (Array.isArray(snap.elements) && snap.elements.length) {
     lines.push('', 'Interactive & key elements (use ref like "e1" in click/hover/type/scroll):');
-    for (const el of snap.elements) {
+    for (let i = 0; i < snap.elements.length; i++) {
+      const el = snap.elements[i];
       if (!el || typeof el !== 'object') continue;
       const rect = el.rect && typeof el.rect === 'object' ? el.rect : null;
-      const attrs = [
-        el.role,
-        el.name ? `"${el.name}"` : '',
-        el.value !== undefined ? `value="${el.value}"` : '',
-        el.placeholder && !el.value ? `placeholder="${el.placeholder}"` : '',
-        el.href ? `-> ${el.href}` : '',
-        el.disabled ? '[disabled]' : '',
-        el.checked === true ? '[checked]' : el.checked === false ? '[unchecked]' : '',
-        rect ? `(${rect.x ?? 0},${rect.y ?? 0} ${rect.width ?? 0}x${rect.height ?? 0})` : '',
-        !el.inViewport ? '[offscreen]' : '',
-      ].filter(Boolean).join(' ');
-      lines.push(`  @${el.ref ?? '?'} ${attrs}`);
+      const parts = [];
+      if (el.role) parts.push(el.role);
+      if (el.name) parts.push(`"${el.name}"`);
+      if (el.value !== undefined) parts.push(`value="${el.value}"`);
+      if (el.placeholder && !el.value) parts.push(`placeholder="${el.placeholder}"`);
+      if (el.href) parts.push(`-> ${el.href}`);
+      if (el.disabled) parts.push('[disabled]');
+      if (el.checked === true) parts.push('[checked]');
+      else if (el.checked === false) parts.push('[unchecked]');
+      if (rect) parts.push(`(${rect.x ?? 0},${rect.y ?? 0} ${rect.width ?? 0}x${rect.height ?? 0})`);
+      if (!el.inViewport) parts.push('[offscreen]');
+      lines.push(`  @${el.ref ?? '?'} ${parts.join(' ')}`);
     }
   }
   if (typeof snap.excerpt === 'string' && snap.excerpt) {
@@ -373,7 +415,13 @@ export function formatDesignAuditForModel(audit, consoleErrors = []) {
   if (!audit || typeof audit !== 'object') return 'Could not audit page design.';
   const vp = audit.viewport && typeof audit.viewport === 'object' ? audit.viewport : { width: 0, height: 0, docWidth: 0, docHeight: 0 };
   const palette = audit.palette && typeof audit.palette === 'object' ? audit.palette : {};
-  const issues = Array.isArray(audit.issues) ? audit.issues.filter(i => i && typeof i === 'object') : [];
+  const rawIssues = Array.isArray(audit.issues) ? audit.issues : [];
+  const issueLines = [];
+  for (let i = 0; i < rawIssues.length; i++) {
+    const issue = rawIssues[i];
+    if (!issue || typeof issue !== 'object') continue;
+    issueLines.push(`  - [${String(issue.severity ?? 'info').toUpperCase()}] ${issue.ref ? `@${issue.ref} ` : ''}${issue.summary ?? ''}`);
+  }
   const errs = Array.isArray(consoleErrors) ? consoleErrors : [];
   const lines = [
     `Design & Layout Audit (${vp.width ?? 0}x${vp.height ?? 0}, document ${vp.docWidth ?? 0}x${vp.docHeight ?? 0}px)`,
@@ -381,33 +429,27 @@ export function formatDesignAuditForModel(audit, consoleErrors = []) {
   ];
   if (errs.length) {
     lines.push(`Runtime/Console errors (${errs.length}):`);
-    for (const err of errs.slice(-5)) lines.push(`  - ${err}`);
+    const start = Math.max(0, errs.length - 5);
+    for (let i = start; i < errs.length; i++) lines.push(`  - ${errs[i]}`);
   }
-  if (!issues.length && !errs.length) {
+  if (!issueLines.length && !errs.length) {
     lines.push('Automated checks: 0 contrast, overflow, clipping, or broken-image issues detected.');
-  } else if (issues.length) {
-    lines.push(`Detected ${issues.length} layout/design issue(s):`);
-    for (const issue of issues) {
-      lines.push(`  - [${String(issue.severity ?? 'info').toUpperCase()}] ${issue.ref ? `@${issue.ref} ` : ''}${issue.summary ?? ''}`);
-    }
+  } else if (issueLines.length) {
+    lines.push(`Detected ${issueLines.length} layout/design issue(s):`, ...issueLines);
   }
   return lines.join('\n');
 }
 
 function escHtml(s) {
-  return String(s ?? '')
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&#39;');
+  const str = String(s ?? '');
+  return str ? str.replace(HTML_ESCAPE_RE, ch => HTML_ESCAPE_MAP[ch]) : '';
 }
 
 function parseSafeHttpUrl(raw) {
   try {
     const u = new URL(String(raw ?? ''));
     if (u.protocol === 'http:' || u.protocol === 'https:') {
-      return { href: u.href, host: u.hostname.replace(/^www\./, '') };
+      return { href: u.href, host: u.hostname.replace(WWW_PREFIX_RE, '') };
     }
   } catch { /* invalid url */ }
   return null;
@@ -415,29 +457,35 @@ function parseSafeHttpUrl(raw) {
 
 /** Render a clean, responsive HTML page for `browser_search` results so the user sees the search & clicks live in the sidebar. */
 export function renderSearchResultsHtml(query, sources = []) {
-  const list = Array.isArray(sources) ? sources.filter(s => s && typeof s === 'object') : [];
-  const cards = list.length
-    ? list.map((s, idx) => {
-        const parsedUrl = parseSafeHttpUrl(s.url);
-        const host = parsedUrl ? parsedUrl.host : String(s.url ?? '');
-        const label = escHtml(s.title || s.url || 'Result');
-        const heading = parsedUrl
-          ? `<a href="${escHtml(parsedUrl.href)}">${label}</a>`
-          : `<span>${label}</span>`;
-        return `<article class="result">
-          <div class="meta"><span class="rank">${idx + 1}</span><span class="host">${escHtml(host)}</span></div>
+  const rawSources = Array.isArray(sources) ? sources : [];
+  const cardParts = [];
+  for (let i = 0; i < rawSources.length; i++) {
+    const s = rawSources[i];
+    if (!s || typeof s !== 'object') continue;
+    const rank = cardParts.length + 1;
+    const parsedUrl = parseSafeHttpUrl(s.url);
+    const host = parsedUrl ? parsedUrl.host : String(s.url ?? '');
+    const label = escHtml(s.title || s.url || 'Result');
+    const heading = parsedUrl
+      ? `<a href="${escHtml(parsedUrl.href)}">${label}</a>`
+      : `<span>${label}</span>`;
+    cardParts.push(`<article class="result">
+          <div class="meta"><span class="rank">${rank}</span><span class="host">${escHtml(host)}</span></div>
           <h2>${heading}</h2>
           ${s.snippet ? `<p>${escHtml(s.snippet)}</p>` : ''}
-        </article>`;
-      }).join('\n')
-    : `<div class="empty">No search results matched "${escHtml(query)}". Try refining your search terms.</div>`;
+        </article>`);
+  }
+  const escapedQuery = escHtml(query);
+  const cards = cardParts.length
+    ? cardParts.join('\n')
+    : `<div class="empty">No search results matched "${escapedQuery}". Try refining your search terms.</div>`;
 
   return `<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>${escHtml(query)} — Web Search</title>
+<title>${escapedQuery} — Web Search</title>
 <style>
   :root { color-scheme: light; }
   * { box-sizing: border-box; }
@@ -476,8 +524,8 @@ export function renderSearchResultsHtml(query, sources = []) {
 </head>
 <body>
   <header>
-    <div class="pill">${escHtml(query)}</div>
-    <span class="count">${list.length} results</span>
+    <div class="pill">${escapedQuery}</div>
+    <span class="count">${cardParts.length} results</span>
   </header>
   <main>${cards}</main>
 </body>

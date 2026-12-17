@@ -295,11 +295,12 @@
     }
 
     // Wave 18/19 (Muse #8 SPEC_PROB): run 40-layer forward + lm_head for N window tokens and D2H copy logits.
-    void verify_logits_step(const int32_t* win_ids, int N, float* h_logits_out) {
+    void verify_logits_step(const int32_t* win_ids, int N, float* h_logits_out,
+                            const DecodeStepEnvSnapshot* pre_env = nullptr) {
         if (!win_ids || !h_logits_out) return;
         N = std::clamp(N, 1, kMaxN);
         prepare_verify_inputs(win_ids, N);
-        const DecodeStepEnvSnapshot step_env = DecodeStepEnvSnapshot::capture();
+        const DecodeStepEnvSnapshot step_env = pre_env ? *pre_env : DecodeStepEnvSnapshot::capture();
         if (use_graph) {
             run_or_capture_bucketed_graph(/*mode_tag=*/2, N, pos + N, step_env,
                                           verify_body_warmed[N], verify_body_graph_exec[N], verify_body_graph_sig[N],
@@ -315,13 +316,14 @@
     }
 
     // Wave 18/19 (Muse #8 SPEC_PROB): commit host-selected keep count across PLE + GDN + QSA layers.
-    void commit_accepted(const int32_t* win_ids, int N, int keep) {
+    void commit_accepted(const int32_t* win_ids, int N, int keep,
+                         const DecodeStepEnvSnapshot* pre_env = nullptr) {
         if (!win_ids) return;
         N = std::clamp(N, 1, kMaxN);
         keep = std::clamp(keep, 1, N);
         *h_keep_pinned = keep;
         check_hip(hipMemcpyAsync(d_keep, h_keep_pinned, sizeof(int32_t), hipMemcpyHostToDevice, stream), "commit keep H2D");
-        const DecodeStepEnvSnapshot step_env = DecodeStepEnvSnapshot::capture();
+        const DecodeStepEnvSnapshot step_env = pre_env ? *pre_env : DecodeStepEnvSnapshot::capture();
         if (use_graph) {
             run_or_capture_bucketed_graph(/*mode_tag=*/3, N, pos + N, step_env,
                                           commit_warmed[N], commit_graph_exec[N], commit_graph_sig[N],
@@ -336,7 +338,8 @@
         pos += keep;
     }
 
-    void verify_step(const int32_t* win_ids, int N, int32_t* out_am, int& out_keep) {
+    void verify_step(const int32_t* win_ids, int N, int32_t* out_am, int& out_keep,
+                     const DecodeStepEnvSnapshot* pre_env = nullptr) {
         if (!win_ids || !out_am) {
             out_keep = 0;
             return;
@@ -345,9 +348,7 @@
         prepare_verify_inputs(win_ids, N);
         std::memcpy(h_win_ids_pinned, win_ids, static_cast<size_t>(N) * sizeof(int32_t));
         check_hip(hipMemcpyAsync(d_win_ids, h_win_ids_pinned, static_cast<size_t>(N) * sizeof(int32_t), hipMemcpyHostToDevice, stream), "verify win_ids H2D");
-        const DecodeStepEnvSnapshot step_env = DecodeStepEnvSnapshot::capture();
-        const auto spec_prob_cfg = strata::mix::SpecProbConfig::from_env();
-        (void) spec_prob_cfg;
+        const DecodeStepEnvSnapshot step_env = pre_env ? *pre_env : DecodeStepEnvSnapshot::capture();
         if (use_graph) {
             run_or_capture_bucketed_graph(/*mode_tag=*/1, N, pos + N, step_env,
                                           verify_warmed[N], verify_graph_exec[N], verify_graph_sig[N],
@@ -549,7 +550,8 @@
         }
     }
 
-    int step(int32_t token_id, bool want_next, bool debug = false) {
+    int step(int32_t token_id, bool want_next, bool debug = false,
+             const DecodeStepEnvSnapshot* pre_env = nullptr) {
         prepare_single_token_inputs(token_id);
 
         // Only query STRATA_MIX_EAGER_STEP_SYNC when !want_next to avoid per-decode-token getenv overhead.
@@ -562,7 +564,7 @@
             }
         }
 
-        const DecodeStepEnvSnapshot step_env = DecodeStepEnvSnapshot::capture();
+        const DecodeStepEnvSnapshot step_env = pre_env ? *pre_env : DecodeStepEnvSnapshot::capture();
 
         if (use_graph && want_next && !debug) {
             strata::q4lite::attn_decode_set_pos(attn_shape, attn_dec_dev, pos, stream);
@@ -589,10 +591,11 @@
         return *h_argmax_pinned;
     }
 
-    void step_logits(int32_t token_id, float* h_logits_out) {
+    void step_logits(int32_t token_id, float* h_logits_out,
+                     const DecodeStepEnvSnapshot* pre_env = nullptr) {
         if (!h_logits_out) return;
         prepare_single_token_inputs(token_id);
-        const DecodeStepEnvSnapshot step_env = DecodeStepEnvSnapshot::capture();
+        const DecodeStepEnvSnapshot step_env = pre_env ? *pre_env : DecodeStepEnvSnapshot::capture();
         if (use_graph) {
             strata::q4lite::attn_decode_set_pos(attn_shape, attn_dec_dev, pos, stream);
             run_or_capture_bucketed_graph(/*mode_tag=*/0, /*batch_n=*/1, pos + 1, step_env,
@@ -612,11 +615,12 @@
 
     int step_greedy_burst(int32_t first_token_id, int max_steps, int32_t eos_id, int32_t* out_tokens) {
         if (max_steps <= 0 || !out_tokens) return 0;
+        const DecodeStepEnvSnapshot step_env = DecodeStepEnvSnapshot::capture();
         if (!gpu_autonomous_decode_enabled() || has_ple || !use_graph) {
             int produced = 0;
             int32_t cur = first_token_id;
             for (int s = 0; s < max_steps; ++s) {
-                const int32_t next_tok = step(cur, /*want_next=*/true, /*debug=*/false);
+                const int32_t next_tok = step(cur, /*want_next=*/true, /*debug=*/false, &step_env);
                 out_tokens[produced++] = next_tok;
                 cur = next_tok;
                 if (eos_id >= 0 && next_tok == eos_id) break;
@@ -624,8 +628,7 @@
             return produced;
         }
 
-        // Capture DecodeStepEnvSnapshot once per burst and advance device decode pos in-place via attn_decode_inc_pos.
-        const DecodeStepEnvSnapshot step_env = DecodeStepEnvSnapshot::capture();
+        // Advance device decode pos in-place via attn_decode_inc_pos with env captured once per burst.
         int produced = 0;
         int32_t cur = first_token_id;
         for (int s = 0; s < max_steps; ++s) {

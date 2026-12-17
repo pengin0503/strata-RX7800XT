@@ -27,26 +27,43 @@ import threading
 import time
 from dataclasses import dataclass
 
+_MERGE_IGNORED_KEYS = frozenset(("seed", "step", "group", "plan"))
+_MERGE_JSON_ENCODE = json.JSONEncoder(sort_keys=True, ensure_ascii=False).encode
+_UNMERGEABLE_SEED = object()
+
 
 class Cancel:
     """A call's cancel: set by itself, by its group's failure or by the request's stop (any of `parents`)."""
 
     def __init__(self, *parents):
-        self.parents = [p for p in parents if p is not None]
+        self.parents = tuple(p for p in parents if p is not None)
         self.own = threading.Event()
 
     def is_set(self) -> bool:
-        return self.own.is_set() or any(p.is_set() for p in self.parents)
+        if self.own.is_set():
+            return True
+        for p in self.parents:
+            if p.is_set():
+                return True
+        return False
 
     def set(self) -> None:
         self.own.set()
 
     def wait(self, timeout: float | None = None) -> bool:
+        if not self.parents:
+            return self.own.wait(timeout)
         end = None if timeout is None else time.monotonic() + timeout
         while not self.is_set():
-            if end is not None and time.monotonic() >= end:
-                return False
-            time.sleep(0.05)
+            if end is not None:
+                rem = end - time.monotonic()
+                if rem <= 0.0:
+                    return False
+                wait_s = 0.05 if rem > 0.05 else rem
+            else:
+                wait_s = 0.05
+            if self.own.wait(wait_s):
+                return True
         return True
 
 
@@ -66,20 +83,23 @@ class Task:
 
 def _args(c) -> dict:
     a = c.arguments
+    if isinstance(a, dict):
+        return a
     if isinstance(a, str):
         try:
             a = json.loads(a or "{}")
         except ValueError:
             return {}
-    return a if isinstance(a, dict) else {}
+        return a if isinstance(a, dict) else {}
+    return {}
 
 
 def _merge_key(name: str, args: dict, lane: str, model: str):
     """What two generate_image calls must share to be one job of n images (their seeds and steps aside)."""
     if name != "generate_image" or lane == "now":
         return None
-    rest = {k: v for k, v in args.items() if k not in ("seed", "step", "group", "plan")}
-    return lane, model, json.dumps(rest, sort_keys=True, ensure_ascii=False)
+    rest = {k: v for k, v in args.items() if k not in _MERGE_IGNORED_KEYS}
+    return lane, model, _MERGE_JSON_ENCODE(rest)
 
 
 def plan(calls: list, hub) -> list[Task]:
@@ -92,28 +112,43 @@ def plan(calls: list, hub) -> list[Task]:
         lane, model, lend = hub.lane(c.name, args)
         group = str(args.get("group") or "")
         key = _merge_key(c.name, args, lane, model)
-        t = merged.get((key, group)) if key is not None else None
-        if t is not None:
-            seeds = [_args(x).get("seed") for _, x in t.calls] + [args.get("seed")]
-            given = [s for s in seeds if s is not None]
-            first = given[0] if given else None
-            if not given or (len(given) == len(seeds) and isinstance(first, int)
-                             and all(s == first + k for k, s in enumerate(seeds))):
-                t.calls.append((i, c))
-                continue
+        seed = args.get("seed")
+        entry = merged.get((key, group)) if key is not None else None
+        if entry is not None:
+            t, first_seed = entry
+            if first_seed is None:
+                if seed is None:
+                    t.calls.append((i, c))
+                    continue
+            elif first_seed is not _UNMERGEABLE_SEED:
+                if seed is not None and seed == first_seed + len(t.calls):
+                    t.calls.append((i, c))
+                    continue
         t = Task([(i, c)], c.name, args, lane, model, group, lend)
         tasks.append(t)
         if key is not None:
-            merged[(key, group)] = t
+            if seed is None:
+                first_seed = None
+            elif isinstance(seed, int):
+                first_seed = seed
+            else:
+                first_seed = _UNMERGEABLE_SEED
+            merged[(key, group)] = (t, first_seed)
     # the text model's GPU lent: only with two GPU jobs or more, a model's jobs together on one of the two GPUs, the
     # models shared out between them by their jobs' count
     gpu = [t for t in tasks if t.lane != "now"]
     if len(gpu) > 1 and any(t.lend for t in gpu):
+        model_lend: dict[str, bool] = {}
+        for t in gpu:
+            if t.model not in model_lend:
+                model_lend[t.model] = t.lend
+            elif not t.lend:
+                model_lend[t.model] = False
         load: dict[str, int] = {}
         where: dict[str, str] = {}
         for t in gpu:
             if t.model not in where:
-                lent = all(x.lend for x in gpu if x.model == t.model) and load.get(LENT, 0) < load.get(t.lane, 0)
+                lent = model_lend[t.model] and load.get(LENT, 0) < load.get(t.lane, 0)
                 where[t.model] = LENT if lent else t.lane
             t.lane = where[t.model]
             load[t.lane] = load.get(t.lane, 0) + 1
@@ -127,10 +162,15 @@ def lanes(tasks: list[Task]) -> dict[str, list[Task]]:
         if t.lane != "now":
             out.setdefault(t.lane, []).append(t)
     for lane, ts in out.items():
-        first: dict[str, int] = {}
-        for k, t in enumerate(ts):
-            first.setdefault(t.model, k)
-        out[lane] = sorted(ts, key=lambda t: first[t.model])   # sorted() keeps the order within a model
+        if len(ts) > 1:
+            by_model: dict[str, list[Task]] = {}
+            for t in ts:
+                by_model.setdefault(t.model, []).append(t)
+            if len(by_model) > 1:
+                grouped: list[Task] = []
+                for bucket in by_model.values():
+                    grouped.extend(bucket)
+                out[lane] = grouped
     return out
 
 
@@ -170,15 +210,17 @@ class Runner:
             if t.group and t.group in self.failed:
                 failed_name = self.failed[t.group]
         if failed_name is not None:
+            why = f"{failed_name} in its group failed"
             for i, c in t.calls:
-                self._done(i, _skipped(c.name, f"{failed_name} in its group failed"))
+                self._done(i, _skipped(c.name, why))
             return
         if self.cancel.is_set():
             for i, c in t.calls:
                 self._done(i, _skipped(c.name, "the request was stopped"))
             return
-        for i, _ in t.calls:
-            self._emit("start", i)
+        with self.lock:
+            for i, _ in t.calls:
+                self.events.append(("start", i))
         cancel = Cancel(self.cancel, group)
         args = dict(t.args)
         if len(t.calls) > 1:
@@ -207,7 +249,7 @@ class Runner:
     def _done(self, i: int, r: dict) -> None:
         with self.lock:
             self.results[i] = r
-        self._emit("done", i, r)
+            self.events.append(("done", i, r))
 
     def _lane(self, ts: list[Task]) -> None:
         for t in ts:

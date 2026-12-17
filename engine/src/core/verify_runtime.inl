@@ -78,11 +78,7 @@ void Verifier::raise_flag(uint32_t* flag, uint32_t value) { strata::core::flag_r
 void Verifier::raise_flag_b_ordered(uint32_t want, bool new_upload) {
     FlagSet& fs = flag_sets_[(want - 1) % (sizeof flag_sets_ / sizeof flag_sets_[0])];
 #if defined(__linux__) && defined(STRATA_USE_HIP)
-    // Process lifetime setting: never mix tracked and untracked submissions.
-    static const bool fast = [] {
-        const char* v = std::getenv("STRATA_FLAG_B_COMPLETION");
-        return v && v[0] == '1' && v[1] == '\0';
-    }();
+    const bool fast = verify_env_eq_one("STRATA_FLAG_B_COMPLETION");
     auto* completion = fast ? &flag_completion_ : nullptr;
 #else
     auto* completion = static_cast<strata::core::FlagCompletion*>(nullptr);
@@ -217,9 +213,9 @@ bool Verifier::window_logprobs(const int32_t* targets, int T, int64_t pos0, int3
         err = "window_logprobs: no head logits for this window";
         return false;
     }
-    std::vector<float> h((size_t) T * (size_t) n_vocab_);
+    float* const h = verify_scratch_logits_buf((size_t) T * (size_t) n_vocab_);
     for (int t = 0; t < T; ++t)
-        if (!strata::metal_engine::window_copy_logits(metal_, t, h.data() + (size_t) t * (size_t) n_vocab_)) {
+        if (!strata::metal_engine::window_copy_logits(metal_, t, h + (size_t) t * (size_t) n_vocab_)) {
             err = "window_logprobs: the head logits copy failed";
             return false;
         }
@@ -228,14 +224,13 @@ bool Verifier::window_logprobs(const int32_t* targets, int T, int64_t pos0, int3
         err = "window_logprobs: no head logits for this window";
         return false;
     }
-    thread_local std::vector<float> h;
-    h.resize((size_t) T * (size_t) n_vocab_);
-    if (!read_logits_host(h.data(), 0, T, err)) return false;
+    float* const h = verify_scratch_logits_buf((size_t) T * (size_t) n_vocab_);
+    if (!read_logits_host(h, 0, T, err)) return false;
 #endif
     // STRATA_FORCE_FAULT=<m>:<bias> (test only, off by default, no output): adds <bias> to the logit of every token id divisible by <m>
     // before the rows are scored, so the token-forcing checker (tools/force_check.py) can be shown to reject a faulty build
     {
-        static const std::pair<int64_t, float> fault = [] {
+        const std::pair<int64_t, float> fault = [] {
             const char* v = std::getenv("STRATA_FORCE_FAULT");
             long long m = 0;
             float b = 0.0f;
@@ -247,9 +242,8 @@ bool Verifier::window_logprobs(const int32_t* targets, int T, int64_t pos0, int3
                 for (int64_t v = 0; v < n_vocab_; v += fault.first) h[(size_t) t * (size_t) n_vocab_ + (size_t) v] += fault.second;
     }
     // Read once per window. K=1 can reuse the argmax without a vocabulary sort.
-    const char* setting = std::getenv("STRATA_LOGPOS_TOPK");
-    const int topk = setting ? std::clamp(std::atoi(setting), 0, 256) : 0;
-    return detail::write_logprob_rows(h.data(), n_vocab_, targets, T, pos0, extra_id, topk, out, err);
+    const int topk = verify_env_int_clamped("STRATA_LOGPOS_TOPK", 0, 0, 256);
+    return detail::write_logprob_rows(h, n_vocab_, targets, T, pos0, extra_id, topk, out, err);
 }
 
 namespace { bool g_commit_async = false; }
@@ -288,26 +282,34 @@ bool Verifier::commit(int n_keep, std::string& err) {
         // STRATA_COMMIT_TIMING=1 (measurement only): the commit graph's GPU time, from an event pair around it (read at the
         // next commit, when the pair has long completed); printed every 300 commits
         static struct CommitTiming {
-            bool on = false, pending = false;
+            bool pending = false, failed = false;
             cudaEvent_t b = nullptr, e = nullptr;
             double ms = 0;
             int64_t n = 0;
-            CommitTiming() { const char* v = std::getenv("STRATA_COMMIT_TIMING"); on = v != nullptr && v[0] == '1'; }
         } ct;
-        if (ct.on && ct.b == nullptr &&
-            (cudaEventCreate(&ct.b) != cudaSuccess || cudaEventCreate(&ct.e) != cudaSuccess)) { ct.on = false; (void) cudaGetLastError(); }
-        if (ct.on && ct.pending) {
+        const bool timing_on = !ct.failed && verify_env_starts_with_one("STRATA_COMMIT_TIMING");
+        if (timing_on && ct.b == nullptr &&
+            (cudaEventCreate(&ct.b) != cudaSuccess || cudaEventCreate(&ct.e) != cudaSuccess)) {
+            if (ct.b != nullptr) { (void) cudaEventDestroy(ct.b); ct.b = nullptr; }
+            if (ct.e != nullptr) { (void) cudaEventDestroy(ct.e); ct.e = nullptr; }
+            ct.failed = true;
+            (void) cudaGetLastError();
+        }
+        const bool timing_active = timing_on && !ct.failed && ct.b != nullptr && ct.e != nullptr;
+        if (timing_active && ct.pending) {
             float ms = 0;
-            if (cudaEventSynchronize(ct.e) == cudaSuccess && cudaEventElapsedTime(&ms, ct.b, ct.e) == cudaSuccess) { ct.ms += ms; ++ct.n; }
+            cudaError_t eq = cudaEventQuery(ct.e);
+            if (eq == cudaErrorNotReady) eq = cudaEventSynchronize(ct.e);
+            if (eq == cudaSuccess && cudaEventElapsedTime(&ms, ct.b, ct.e) == cudaSuccess) { ct.ms += ms; ++ct.n; }
             ct.pending = false;
             if (ct.n > 0 && ct.n % 300 == 0)
                 std::fprintf(stderr, "strata verify: commit graph %.3f ms GPU on average over %lld commits\n", ct.ms / (double) ct.n,
                              (long long) ct.n);
         }
         if (commit_exec_ == nullptr) { err = "verify: commit graph not captured"; return false; }
-        if (ct.on) cudaEventRecord(ct.b, cs_);
+        if (timing_active) cudaEventRecord(ct.b, cs_);
         const cudaError_t le = cudaGraphLaunch(commit_exec_, cs_);
-        if (ct.on) { cudaEventRecord(ct.e, cs_); ct.pending = true; }
+        if (timing_active) { cudaEventRecord(ct.e, cs_); ct.pending = true; }
         if (le != cudaSuccess) { err = std::string("verify: commit launch: ") + cudaGetErrorString(le); return false; }
         if (gdn_commit_log_used_ && last_t_ > 1) {
             ++recorded_gdn_commits_;
@@ -371,7 +373,8 @@ bool Verifier::wait_commit(std::string& err) {
     if (commit_pending_) {
         const OnDevice on_device(device_);
         commit_pending_ = false;
-        const cudaError_t se = cudaEventSynchronize(commit_done_);
+        cudaError_t se = cudaEventQuery(commit_done_);
+        if (se == cudaErrorNotReady) se = cudaEventSynchronize(commit_done_);
         if (se != cudaSuccess) { err = std::string("verify: commit: ") + cudaGetErrorString(se); return false; }
     }
     return next_ == nullptr || next_->wait_commit(err);

@@ -56,6 +56,10 @@ bool device_summary(int ordinal, std::string& name, std::string& detail);
 void set_primary_device(int ordinal);
 int primary_device();
 
+// Switches the calling thread's active GPU to `ordinal` only when it differs from the thread's current device,
+// avoiding redundant `cudaSetDevice`/`hipSetDevice` driver lock acquisitions on repeated calls.
+void ensure_device(int ordinal);
+
 // Throws when there is no CUDA device.  The engine targets sm_120 specifically and must say so rather than
 // run slowly on something else: `CMakeLists.txt` already refuses to COMPILE for another architecture, and
 // this is the matching check at run time (a binary can be carried to a different machine).
@@ -72,6 +76,112 @@ public:
 
 private:
     int code_;
+};
+
+// Lightweight RAII non-timing synchronization event (`cudaEventDisableTiming` / `hipEventDisableTiming`).
+// Disabling timing avoids ROCm/HIP hardware GPU timestamp writes on every event record across all models/quants.
+class SyncEvent {
+public:
+    explicit SyncEvent(int ordinal = -1, bool blocking_sync = false);
+    ~SyncEvent();
+    SyncEvent(const SyncEvent&) = delete;
+    SyncEvent& operator=(const SyncEvent&) = delete;
+    SyncEvent(SyncEvent&& other) noexcept;
+    SyncEvent& operator=(SyncEvent&& other) noexcept;
+
+    void record(void* stream = nullptr) const;
+    void wait_on(void* stream) const;
+    void synchronize() const;
+    bool is_ready() const;
+
+    void* native_handle() const noexcept { return handle_; }
+    int ordinal() const noexcept { return ordinal_; }
+    bool valid() const noexcept { return handle_ != nullptr; }
+    explicit operator bool() const noexcept { return valid(); }
+
+private:
+    void* handle_ = nullptr;
+    int ordinal_ = 0;
+};
+
+class SyncEventPool;
+
+// Move-only RAII lease for a pooled `cudaEventDisableTiming` sync event.
+// Returns the event to `SyncEventPool` on destruction instead of destroying/recreating HSA signals per call.
+class PooledSyncEvent {
+public:
+    PooledSyncEvent() noexcept = default;
+    PooledSyncEvent(SyncEventPool* pool, void* handle, int ordinal) noexcept
+        : pool_(pool), handle_(handle), ordinal_(ordinal) {}
+    ~PooledSyncEvent();
+    PooledSyncEvent(const PooledSyncEvent&) = delete;
+    PooledSyncEvent& operator=(const PooledSyncEvent&) = delete;
+    PooledSyncEvent(PooledSyncEvent&& other) noexcept;
+    PooledSyncEvent& operator=(PooledSyncEvent&& other) noexcept;
+
+    void record(void* stream = nullptr) const;
+    void wait_on(void* stream) const;
+    void synchronize() const;
+    bool is_ready() const;
+
+    void* native_handle() const noexcept { return handle_; }
+    int ordinal() const noexcept { return ordinal_; }
+    bool valid() const noexcept { return handle_ != nullptr; }
+    explicit operator bool() const noexcept { return valid(); }
+
+private:
+    SyncEventPool* pool_ = nullptr;
+    void* handle_ = nullptr;
+    int ordinal_ = 0;
+};
+
+// Per-device bounded pool of reusable `cudaEventDisableTiming` sync events.
+// Eliminates per-call event create/destroy churn and ROCm/HIP driver timestamp overhead.
+class SyncEventPool {
+public:
+    static constexpr int kMaxDevices = 16;
+    static constexpr size_t kMaxEventsPerDevice = 64;
+
+    static SyncEventPool& instance();
+
+    PooledSyncEvent acquire(int ordinal = -1);
+    void release(void* handle, int ordinal) noexcept;
+    void drain() noexcept;
+
+private:
+    SyncEventPool() = default;
+    ~SyncEventPool() = default;
+    SyncEventPool(const SyncEventPool&) = delete;
+    SyncEventPool& operator=(const SyncEventPool&) = delete;
+};
+
+SyncEventPool& sync_event_pool();
+
+// Lightweight RAII non-blocking stream (`cudaStreamNonBlocking` / `hipStreamNonBlocking`).
+// Prevents implicit synchronization with the legacy default stream (stream 0) on ROCm/HIP and CUDA.
+class NonBlockingStream {
+public:
+    explicit NonBlockingStream(int ordinal = -1);
+    ~NonBlockingStream();
+    NonBlockingStream(const NonBlockingStream&) = delete;
+    NonBlockingStream& operator=(const NonBlockingStream&) = delete;
+    NonBlockingStream(NonBlockingStream&& other) noexcept;
+    NonBlockingStream& operator=(NonBlockingStream&& other) noexcept;
+
+    void synchronize() const;
+    void wait_event(void* event) const;
+    void wait_event(const SyncEvent& event) const;
+    void wait_event(const PooledSyncEvent& event) const;
+    bool is_ready() const;
+
+    void* native_handle() const noexcept { return handle_; }
+    int ordinal() const noexcept { return ordinal_; }
+    bool valid() const noexcept { return handle_ != nullptr; }
+    explicit operator bool() const noexcept { return valid(); }
+
+private:
+    void* handle_ = nullptr;
+    int ordinal_ = 0;
 };
 
 // One cudaMalloc, bump-allocated below.  `poison` fills new allocations with a NaN-ish pattern in a debug

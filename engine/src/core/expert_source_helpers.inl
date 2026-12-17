@@ -110,7 +110,8 @@ std::array<std::pair<uint64_t, uint64_t>, 3> numa_slice_ranges(uint64_t slot_off
                                                                int slice, uint64_t page) {
     assert(slice == 0 || slice == 1);
     std::array<std::pair<uint64_t, uint64_t>, 3> out{};
-    const bool pow2 = page != 0 && (page & (page - 1)) == 0;
+    if (page == 0) page = 4096;
+    const bool pow2 = (page & (page - 1)) == 0;
     const uint64_t mask = page - 1;
     uint64_t start = slot_off;
     for (int r = 0; r < 3; ++r) {
@@ -258,23 +259,40 @@ int64_t append_stage_lend_regions(int64_t n_layers, int64_t n_expert, const std:
         err = "append_stage_lend_regions: the plan does not match the geometry";
         return -1;
     }
+    if (regions.empty()) return 0;
     size_t max_region = 0;
     for (const auto& region : regions) max_region = std::max(max_region, region.size());
+    const bool use_gen_table = max_region > 64 && regions.size() < (size_t) std::numeric_limits<uint32_t>::max();
+    std::vector<uint32_t> seen_gen;
     std::vector<std::pair<int32_t, int32_t>> sorted;
-    sorted.reserve(max_region);
-    for (const auto& region : regions) {   // validate the whole request before touching the plan
-        for (const auto& pair : region)
+    if (use_gen_table) seen_gen.assign(blobs, 0u);
+    else sorted.reserve(max_region);
+    for (size_t ri = 0; ri < regions.size(); ++ri) {   // validate the whole request before touching the plan
+        const auto& region = regions[ri];
+        const uint32_t gen = (uint32_t) (ri + 1u);
+        for (const auto& pair : region) {
             if (pair.first < 0 || pair.first >= n_layers || pair.second < 0 || pair.second >= n_expert) {
                 err = "append_stage_lend_regions: a lend-region expert is outside the model";
                 return -1;
             }
-        sorted.assign(region.begin(), region.end());
-        std::sort(sorted.begin(), sorted.end());
-        for (size_t i = 1; i < sorted.size(); ++i)
-            if (sorted[i] == sorted[i - 1]) {
-                err = "append_stage_lend_regions: a stage's lend region repeats an expert";
-                return -1;
+            if (use_gen_table) {
+                const size_t index = (size_t) pair.first * (size_t) n_expert + (size_t) pair.second;
+                if (seen_gen[index] == gen) {
+                    err = "append_stage_lend_regions: a stage's lend region repeats an expert";
+                    return -1;
+                }
+                seen_gen[index] = gen;
             }
+        }
+        if (!use_gen_table && region.size() > 1) {
+            sorted.assign(region.begin(), region.end());
+            std::sort(sorted.begin(), sorted.end());
+            for (size_t i = 1; i < sorted.size(); ++i)
+                if (sorted[i] == sorted[i - 1]) {
+                    err = "append_stage_lend_regions: a stage's lend region repeats an expert";
+                    return -1;
+                }
+        }
     }
     int64_t kept = 0;
     for (const auto& region : regions) {
@@ -293,20 +311,24 @@ int64_t append_stage_lend_regions(int64_t n_layers, int64_t n_expert, const std:
 }
 
 int split_lend_reserve_percent(const char* env, std::string* why) {
-    auto say = [&](const std::string& s) { if (why != nullptr) *why = s; };
     if (env != nullptr && env[0] != '\0') {
-        const std::string v(env);
-        if (v == "full") { say("STRATA_SPLIT_LEND_RESERVE=full"); return 100; }
-        if (v != "auto") {
+        if (std::strcmp(env, "full") == 0) {
+            if (why != nullptr) *why = "STRATA_SPLIT_LEND_RESERVE=full";
+            return 100;
+        }
+        if (std::strcmp(env, "auto") != 0) {
             char* end = nullptr;
             const long n = std::strtol(env, &end, 10);
             if (end != env && *end == '\0' && n >= 0 && n <= 100) {
-                say(std::string("STRATA_SPLIT_LEND_RESERVE=") + v);
+                if (why != nullptr) {
+                    why->assign("STRATA_SPLIT_LEND_RESERVE=");
+                    why->append(env);
+                }
                 return (int) n;
             }
         }
     }
-    say("the whole reservation (#6583), the default");
+    if (why != nullptr) *why = "the whole reservation (#6583), the default";
     return 100;
 }
 
@@ -373,10 +395,22 @@ bool parse_cgroup_memory_stat_text(const std::string& text, uint64_t current,
 
 bool read_cgroup_memory_stat(const std::filesystem::path& path, uint64_t current,
                              detail::CgroupMemoryStat& stat, std::string* raw_out = nullptr) {
-    std::ifstream input(path / "memory.stat");
-    if (!input) return false;
-    std::string text((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
-    if (input.bad()) return false;
+    const std::string p = (path / "memory.stat").string();
+    std::FILE* f = std::fopen(p.c_str(), "rb");
+    if (f == nullptr) return false;
+    std::string text;
+    text.reserve(2048);
+    char buf[4096];
+    for (;;) {
+        const size_t n = std::fread(buf, 1, sizeof buf, f);
+        if (n > 0) text.append(buf, n);
+        if (n < sizeof buf) {
+            const bool err = std::ferror(f) != 0;
+            std::fclose(f);
+            if (err) return false;
+            break;
+        }
+    }
     if (!parse_cgroup_memory_stat_text(text, current, stat)) return false;
     if (raw_out != nullptr) *raw_out = std::move(text);
     return true;
@@ -471,6 +505,7 @@ bool host_available_memory(HostMemory& m, const std::string& meminfo, const std:
     std::ifstream groups(self_cgroup);
     if (!groups) { m.why = "/proc/self/cgroup cannot be read"; return false; }
     const std::filesystem::path root(cgroup_root);
+    const std::string root_str = root.string();
     bool v2 = false;
     std::string v1_path;   // the memory controller's group (cgroup v1), when there is no v2 line
     while (std::getline(groups, line)) {
@@ -497,13 +532,13 @@ bool host_available_memory(HostMemory& m, const std::string& meminfo, const std:
         // and --resident-budget-gib was ignored: "cannot determine available memory".)
         if (!std::filesystem::exists(root / "cgroup.controllers")) continue;
         auto path = (root / line.substr(4)).lexically_normal();
-        if (path.string().rfind(root.string(), 0) != 0) { m.why = "the process's cgroup path leaves the cgroup mount"; return false; }
+        if (path.string().rfind(root_str, 0) != 0) { m.why = "the process's cgroup path leaves the cgroup mount"; return false; }
         // #5196: a process whose "0::" path is not in this mount (a container without a cgroup namespace of its own: its
         // /proc/self/cgroup names the host's path, while /sys/fs/cgroup is its own group) - the mount's root is that group.
         // On a real v2 host the root has no memory.max and imposes nothing, so MemAvailable alone applies then.
         if (!std::filesystem::is_directory(path)) path = root;
         v2 = true;
-        while (path.string().rfind(root.string(), 0) == 0) {
+        while (path.string().rfind(root_str, 0) == 0) {
             // A group without a memory.max has no memory controller (it is not in its parent's subtree_control) and no limit
             // of its own; its parents are read.  (Before: "cannot determine available memory" on such a host, with free RAM.)
             if (!std::filesystem::exists(path / "memory.max")) {
@@ -543,18 +578,26 @@ bool host_available_memory(HostMemory& m, const std::string& meminfo, const std:
         // unlimited group says a number near 2^63 (rounded to its page size); a group whose files are not
         // visible (no mount in this namespace) is skipped - MemAvailable alone, as with no cgroup at all.
         const std::filesystem::path mroot = root / "memory";
+        const std::string mroot_str = mroot.string();
         auto path = (mroot / v1_path.substr(v1_path.rfind('/', 0) == 0 ? 1 : 0)).lexically_normal();
-        while (path.string().rfind(mroot.string(), 0) == 0) {
+        while (path.string().rfind(mroot_str, 0) == 0) {
             std::ifstream limit_file(path / "memory.limit_in_bytes"), usage_file(path / "memory.usage_in_bytes");
             uint64_t cap = 0, usage = 0;
             if (limit_file >> cap && usage_file >> usage && cap < (1ull << 62)) {
                 // usage_in_bytes charges the whole page cache, which the kernel evicts before it fails an allocation at the limit
                 // (a container that read its model through the file cache sat at its limit: "only 0.1 GiB of RAM is free"): the
                 // clean file pages of the group's memory.stat count as room, as on the v2 path above (no memory.stat: none)
-                std::ifstream stat_file(path / "memory.stat");
-                std::ostringstream stat_text;
-                if (stat_file) stat_text << stat_file.rdbuf();
-                bytes = std::min(bytes, strata::core::arena_cgroup_room_v1(cap, usage, stat_text.str(), inactive_only).room);
+                std::string stat_text;
+                if (std::FILE* sf = std::fopen((path / "memory.stat").string().c_str(), "rb")) {
+                    char sbuf[4096];
+                    for (;;) {
+                        const size_t sn = std::fread(sbuf, 1, sizeof sbuf, sf);
+                        if (sn > 0) stat_text.append(sbuf, sn);
+                        if (sn < sizeof sbuf) break;
+                    }
+                    std::fclose(sf);
+                }
+                bytes = std::min(bytes, strata::core::arena_cgroup_room_v1(cap, usage, stat_text, inactive_only).room);
                 m.cgroup_limit = std::min(m.cgroup_limit, cap);
             }
             if (path == mroot) break;
@@ -763,7 +806,12 @@ struct NumaComplementPlacement {
         std::thread a(touch, 0), b(touch, 1);
         a.join();
         b.join();
-        size_t c[2] = {0, 0};   // the pages no slice holds, as the default loop touches them
+        size_t c[2];            // the pages no slice holds, as the default loop touches them
+        for (int k = 0; k < 2; ++k) {
+            auto it = std::partition_point(ranges[k].begin(), ranges[k].end(),
+                                           [&](const auto& r) { return r.second <= lo; });
+            c[k] = (size_t) (it - ranges[k].begin());
+        }
         for (uint64_t at = lo; at < hi; at += 4096) {
             bool covered = false;
             for (int k = 0; k < 2; ++k) {
@@ -908,21 +956,26 @@ bool file_tier_probe(const std::vector<std::string>& paths, double& direct_bps, 
     if (fd_d < 0 || map == MAP_FAILED) { cleanup(); return false; }
     const uint8_t* base = static_cast<const uint8_t*>(map);
     uint64_t seed = (uint64_t) std::chrono::steady_clock::now().time_since_epoch().count() * 6364136223846793005ull + 1442695040888963407ull;
-    std::vector<uint64_t> used;
+    std::unordered_set<uint64_t> used;
     used.reserve((size_t) (kPerPass * kRounds * 2));
-    std::vector<unsigned char> vec(kRegion / 4096);
+    const uint64_t probe_pg = os_page_size();
+    std::vector<unsigned char> vec((size_t) ((kRegion + probe_pg - 1) / probe_pg));
+    const int max_res = (int) vec.size() / 4;
     auto pick = [&](std::vector<uint64_t>& out) {   // kPerPass distinct 1 MiB pieces the page cache does not hold
         out.clear();
         out.reserve(kPerPass);
         for (int tries = 0; (int) out.size() < kPerPass && tries < kPerPass * 40; ++tries) {
             seed = seed * 6364136223846793005ull + 1442695040888963407ull;
             const uint64_t off = ((seed >> 20) % (size / kRegion)) * kRegion;
-            if (std::find(used.begin(), used.end(), off) != used.end()) continue;
+            if (used.find(off) != used.end()) continue;
             if (mincore((void*) (base + off), (size_t) kRegion, vec.data()) != 0) continue;
             int res = 0;
-            for (unsigned char c : vec) res += c & 1;
-            if (res * 4 > (int) vec.size()) continue;
-            used.push_back(off);
+            for (unsigned char c : vec) {
+                res += c & 1;
+                if (res > max_res) break;
+            }
+            if (res > max_res) continue;
+            used.insert(off);
             out.push_back(off);
         }
         return (int) out.size() >= kPerPass / 2;

@@ -138,21 +138,52 @@ const MEMORY_VERBS = {
   workspace_search: ['Searching the codebase', 'Searched the codebase', "Couldn't search the codebase"],
 };
 const BROWSER_PREFIX = 'mcp__browser__', VISUAL_BROWSER_PREFIX = 'mcp__strata-visual-browser__', MEMORY_PREFIX = 'mcp__strata-memory__', INSTRUCTIONS_PREFIX = 'mcp__strata-instructions__', COMMANDS_PREFIX = 'mcp__strata-commands__';
+const INSTRUCTIONS_VERBS = ['Reading your instructions', 'Read your instructions', "Couldn't read your instructions"];
+const COMMANDS_VERBS = ['Running your tool', 'Ran your tool', 'Your tool failed'];
+const OWN_TOOL_PREFIX_RE = /^mcp__strata-(?:instructions|commands)__/;
+const UNDERSCORE_RE = /_/g;
+const BROWSER_CODE_TOOLS = new Set(['mcp__browser__browser_evaluate', 'mcp__browser__browser_run_code']);
+const ERR_NETWORK_RE = /non-public ip|enotfound|getaddrinfo|web fetch failed|econnrefused|econnreset|etimedout|fetch failed/i;
+const ERR_INVALID_ARGS_RE = /invalid arguments|missing required property|not a declared property/i;
+const ERR_SKILL_UNAVAILABLE_RE = /unknown or no longer available/i;
+const ERR_FILE_MODIFIED_RE = /cannot modify|must (?:first )?be read|has not been read|changed since/i;
+const ERR_PERMISSION_RE = /sandbox|access denied|permission denied|eacces|eperm/i;
+const ERR_TIMEOUT_RE = /timed out|timeout/i;
+const ERR_IMAGE_INPUT_RE = /does not declare image input|image input/i;
+const ERR_FILE_READ_RE = /extension|not a supported image|cannot read/i;
+const LEADING_ERROR_RE = /^Error:\s*/;
+const PWSH_CLM_STDERR_RE = /\r?\n?\[stderr\]\r?\n(?:Cannot create type\. Only core types are supported in this language mode\.[\s\S]*?CannotCreateTypeConstrainedLanguage\s*)+$/;
+const EMPTY_SHELL_TEXT = 'The command finished without any error. It printed nothing, so there is nothing more to show.';
+const LEADING_NEWLINE_RE = /^\s*\n/;
+const TRAILING_PARENS_RE = /\(([^()]*)\)\s*$/;
+const CONTEXT_FAILURE_RE = /context window|too long for|exceeds the context/i;
+const CONN_FAILURE_RE = /ECONNREFUSED|fetch failed|connect/i;
+const AUTH_FAILURE_RE = /401|403|credential|api key/i;
+const ANSWERING_STATUS = Object.freeze({ phase: 'answering', code: 'answering', text: 'Writing the answer…' });
+const MODEL_WORKING_STATUS = Object.freeze({ phase: 'waiting', code: 'model-working', text: 'Working out the next step…' });
+const VERB_ENTRY_CACHE = new Map();
+const MAX_VERB_CACHE = 512;
+const safeTok = v => { const n = Number(v); return Number.isFinite(n) && n > 0 ? n : 0; };
+
 /** The person's own tool's name as they wrote it (spaces for underscores). */
-const ownToolName = name => name.replace(/^mcp__strata-(?:instructions|commands)__/, '').replace(/_/g, ' ');
+const ownToolName = name => name.replace(OWN_TOOL_PREFIX_RE, '').replace(UNDERSCORE_RE, ' ');
 /** The three sentences (running, worked, failed) for a tool, and whether this is one the app knows by name. */
 function verbsFor(name) {
   const s = String(name ?? '');
-  if (Object.hasOwn(VERBS, s)) return { verbs: VERBS[s], known: true };
-  if (s.startsWith(BROWSER_PREFIX)) return { verbs: BROWSER_VERBS[s.slice(BROWSER_PREFIX.length)] ?? BROWSER_GENERIC, known: true };
-  if (s.startsWith(VISUAL_BROWSER_PREFIX)) {
+  const cached = VERB_ENTRY_CACHE.get(s);
+  if (cached) return cached;
+  let res;
+  if (Object.hasOwn(VERBS, s)) res = { verbs: VERBS[s], known: true };
+  else if (s.startsWith(BROWSER_PREFIX)) res = { verbs: BROWSER_VERBS[s.slice(BROWSER_PREFIX.length)] ?? BROWSER_GENERIC, known: true };
+  else if (s.startsWith(VISUAL_BROWSER_PREFIX)) {
     const short = s.slice(VISUAL_BROWSER_PREFIX.length);
-    return { verbs: BROWSER_VERBS[short] ?? BROWSER_VERBS[`browser_${short}`] ?? BROWSER_GENERIC, known: true };
-  }
-  if (s.startsWith(MEMORY_PREFIX)) return { verbs: MEMORY_VERBS[s.slice(MEMORY_PREFIX.length)] ?? GENERIC_VERBS, known: true };
-  if (s.startsWith(INSTRUCTIONS_PREFIX)) return { verbs: ['Reading your instructions', 'Read your instructions', "Couldn't read your instructions"], known: true };
-  if (s.startsWith(COMMANDS_PREFIX)) return { verbs: ['Running your tool', 'Ran your tool', 'Your tool failed'], known: true };
-  return { verbs: GENERIC_VERBS, known: false };
+    res = { verbs: BROWSER_VERBS[short] ?? BROWSER_VERBS[`browser_${short}`] ?? BROWSER_GENERIC, known: true };
+  } else if (s.startsWith(MEMORY_PREFIX)) res = { verbs: MEMORY_VERBS[s.slice(MEMORY_PREFIX.length)] ?? GENERIC_VERBS, known: true };
+  else if (s.startsWith(INSTRUCTIONS_PREFIX)) res = { verbs: INSTRUCTIONS_VERBS, known: true };
+  else if (s.startsWith(COMMANDS_PREFIX)) res = { verbs: COMMANDS_VERBS, known: true };
+  else res = { verbs: GENERIC_VERBS, known: false };
+  if (VERB_ENTRY_CACHE.size < MAX_VERB_CACHE) VERB_ENTRY_CACHE.set(s, res);
+  return res;
 }
 
 /** The sentence for a card in this state (the first for a running or waiting card). */
@@ -168,11 +199,12 @@ export function presentTool({ callId, name, args, reason = null } = {}) {
   const words = Object.hasOwn(WORDS, safeName) ? WORDS[safeName](safeArgs) : null;
   const preview = scope === 'shell' && !words ? safeArgs.command ?? ''
     : scope === 'write' ? safeArgs.file_path ?? safeArgs.path ?? safeArgs.filePath ?? ''
-      : words ? words[1] ?? '' : safeName.startsWith(INSTRUCTIONS_PREFIX) || safeName.startsWith(COMMANDS_PREFIX) ? ownToolName(safeName) : /^mcp__browser__browser_(evaluate|run_code)$/.test(safeName) ? '' : safeArgs.file_path ?? safeArgs.path ?? safeArgs.pattern ?? safeArgs.url ?? safeArgs.element ?? safeArgs.query ?? safeArgs.text ?? safeArgs.action ?? (Object.keys(safeArgs).length ? JSON.stringify(safeArgs) : '');
+      : words ? words[1] ?? '' : safeName.startsWith(INSTRUCTIONS_PREFIX) || safeName.startsWith(COMMANDS_PREFIX) ? ownToolName(safeName) : BROWSER_CODE_TOOLS.has(safeName) ? '' : safeArgs.file_path ?? safeArgs.path ?? safeArgs.pattern ?? safeArgs.url ?? safeArgs.element ?? safeArgs.query ?? safeArgs.text ?? safeArgs.action ?? (Object.keys(safeArgs).length ? JSON.stringify(safeArgs) : '');
   const effect = reason ?? (words ? words[0] : scope === 'shell' ? (safeArgs.description ?? 'Runs a command in the workspace.')
     : scope === 'write' ? 'Changes a file in the workspace.'
       : scope === 'read' ? 'Reads from the workspace.' : 'Uses a connected tool.');
-  return { id: callId, name: safeName, args: safeArgs, preview: clip(preview, 600), effect: clip(effect, 400), scope, verb: toolVerb(safeName, 'running'), target: clip(verbsFor(safeName).known ? preview : safeName, 300), ask: askFor(safeName, safeArgs, typeof safeArgs.description === 'string' ? safeArgs.description : null) };
+  const info = verbsFor(safeName);
+  return { id: callId, name: safeName, args: safeArgs, preview: clip(preview, 600), effect: clip(effect, 400), scope, verb: info.verbs[0], target: clip(info.known ? preview : safeName, 300), ask: askFor(safeName, safeArgs, typeof safeArgs.description === 'string' ? safeArgs.description : null) };
 }
 
 /** The tool and its arguments as one string, keys in a fixed order: two cards with the same signature are the same call (#7184). */
@@ -184,8 +216,20 @@ export function callSignature(card) {
     if (seen.has(value)) throw new TypeError('Circular structure');
     seen.add(value);
     try {
-      return Array.isArray(value) ? value.map(sorted)
-        : Object.fromEntries(Object.keys(value).sort().map(k => [k, sorted(value[k])]));
+      if (Array.isArray(value)) {
+        const len = value.length;
+        const arr = new Array(len);
+        for (let i = 0; i < len; i++) arr[i] = sorted(value[i]);
+        return arr;
+      }
+      const keys = Object.keys(value);
+      if (keys.length > 1) keys.sort();
+      const obj = {};
+      for (let i = 0; i < keys.length; i++) {
+        const k = keys[i];
+        obj[k] = sorted(value[k]);
+      }
+      return obj;
     } finally { seen.delete(value); }
   };
   try { return `${card.name}\u0000${JSON.stringify(sorted(card.args ?? {}))}`; } catch { return `${card.name}\u0000?${card.id}`; }
@@ -194,14 +238,14 @@ export function callSignature(card) {
 /** A tool's failure in plain words, or null when there is nothing better than the original text. */
 export function plainToolError(text) {
   const t = String(text ?? '');
-  if (/non-public ip|enotfound|getaddrinfo|web fetch failed|econnrefused|econnreset|etimedout|fetch failed/i.test(t)) return 'That web page could not be opened. Check the address and your internet connection.';
-  if (/invalid arguments|missing required property|not a declared property/i.test(t)) return 'The assistant asked this tool in the wrong way. It will usually try again.';
-  if (/unknown or no longer available/i.test(t)) return 'That skill is not available.';
-  if (/cannot modify|must (?:first )?be read|has not been read|changed since/i.test(t)) return 'The file could not be changed. It may need to be read again first, or it changed in the meantime.';
-  if (/sandbox|access denied|permission denied|eacces|eperm/i.test(t)) return 'The computer did not allow this.';
-  if (/timed out|timeout/i.test(t)) return 'This took too long and was stopped.';
-  if (/does not declare image input|image input/i.test(t)) return 'Picture reading is off for this model. Open Models and turn on Read pictures for it (load it again if it is a local model), or choose a model that reads pictures.';
-  if (/extension|not a supported image|cannot read/i.test(t)) return 'This file could not be read.';
+  if (ERR_NETWORK_RE.test(t)) return 'That web page could not be opened. Check the address and your internet connection.';
+  if (ERR_INVALID_ARGS_RE.test(t)) return 'The assistant asked this tool in the wrong way. It will usually try again.';
+  if (ERR_SKILL_UNAVAILABLE_RE.test(t)) return 'That skill is not available.';
+  if (ERR_FILE_MODIFIED_RE.test(t)) return 'The file could not be changed. It may need to be read again first, or it changed in the meantime.';
+  if (ERR_PERMISSION_RE.test(t)) return 'The computer did not allow this.';
+  if (ERR_TIMEOUT_RE.test(t)) return 'This took too long and was stopped.';
+  if (ERR_IMAGE_INPUT_RE.test(t)) return 'Picture reading is off for this model. Open Models and turn on Read pictures for it (load it again if it is a local model), or choose a model that reads pictures.';
+  if (ERR_FILE_READ_RE.test(t)) return 'This file could not be read.';
   return null;
 }
 
@@ -209,7 +253,7 @@ export function plainToolError(text) {
 export function withPlain(raw) {
   const text = String(raw ?? '');
   const plain = plainToolError(text);
-  return plain ? `${plain}\n\nDetails: ${text.replace(/^Error:\s*/, '')}` : text;
+  return plain ? `${plain}\n\nDetails: ${text.replace(LEADING_ERROR_RE, '')}` : text;
 }
 
 /** What a launch that printed nothing proves, and no more. */
@@ -228,22 +272,36 @@ export function outcomeText(tool, text, args = {}) {
   if (tool === 'pwsh' || tool === 'bash') {
     // In the read-only modes PowerShell runs in Constrained Language Mode and complains about the Harness's own output-encoding line:
     // noise appended after a command that worked. It says nothing about the command, so it is not shown.
-    text = text.replace(/\r?\n?\[stderr\]\r?\n(?:Cannot create type\. Only core types are supported in this language mode\.[\s\S]*?CannotCreateTypeConstrainedLanguage\s*)+$/, '');
-    if (!text.trim()) text = '(no output)';
+    text = text.replace(PWSH_CLM_STDERR_RE, '');
+    const trimmed = text.trim();
+    // Starting a program or opening a folder prints nothing when it worked, and also when it did not (a browser given a file:// address, a
+    // program that closed at once). T9 / #3576: the card used to say "was opened", and the model repeated it ("I previewed it in a browser to
+    // confirm it renders"). It says what is known: the command returned without an error.
+    if (!trimmed || trimmed === '(no output)') {
+      return LAUNCH.test(String(args?.command ?? '')) ? LAUNCHED_TEXT : EMPTY_SHELL_TEXT;
+    }
   }
-  // Starting a program or opening a folder prints nothing when it worked, and also when it did not (a browser given a file:// address, a
-  // program that closed at once). T9 / #3576: the card used to say "was opened", and the model repeated it ("I previewed it in a browser to
-  // confirm it renders"). It says what is known: the command returned without an error.
-  if ((tool === 'pwsh' || tool === 'bash') && /^\(no output\)$/.test(text.trim()) && LAUNCH.test(String(args?.command ?? ''))) return LAUNCHED_TEXT;
-  if ((tool === 'pwsh' || tool === 'bash') && /^\(no output\)$/.test(text.trim())) return 'The command finished without any error. It printed nothing, so there is nothing more to show.';
   return text;
 }
 
 /** Text of a tool-result message, bounded. */
 export function resultText(message) {
-  const parts = Array.isArray(message?.content) ? message.content : [];
-  const text = parts.map(p => (p?.type === 'text' ? p.text : p?.type ? `[${p.type}]` : '')).join('\n').trim();
-  return clip(text || '(no output)', 4000);
+  const parts = Array.isArray(message?.content) ? message.content : null;
+  if (!parts || parts.length === 0) return '(no output)';
+  if (parts.length === 1) {
+    const p = parts[0];
+    const text = (p?.type === 'text' ? String(p.text ?? '') : p?.type ? `[${p.type}]` : '').trim();
+    return clip(text || '(no output)', 4000);
+  }
+  let text = '';
+  for (let i = 0; i < parts.length; i++) {
+    const p = parts[i];
+    if (i > 0) text += '\n';
+    if (p?.type === 'text') text += p.text ?? '';
+    else if (p?.type) text += `[${p.type}]`;
+  }
+  const trimmed = text.trim();
+  return clip(trimmed || '(no output)', 4000);
 }
 
 /**
@@ -283,6 +341,7 @@ export class TurnProjector {
     this.composing = new Map();      // callId -> ToolDraft: a tool call the model is still writing (still here at a cut reply = it was lost)
     this.lastOutput = 0;             // tokens the LAST model request produced
     this.running = [];               // callIds of tools that are running, oldest first
+    this.errorTools = new Set();     // callIds currently in non-superseded error state
     this._archivedTokens = 0;
     this._archivedMs = 0;
   }
@@ -293,6 +352,7 @@ export class TurnProjector {
       if (this.tools.size <= max) break;
       if (entry.card?.state === 'running' || entry.card?.state === 'proposed') continue;
       this.tools.delete(id);
+      this.errorTools.delete(id);
       this.byPolicy.delete(id);
       this.denied.delete(id);
       this.blockedSaid?.delete(id);
@@ -318,7 +378,7 @@ export class TurnProjector {
     const id = this.running.at(-1);
     const card = id ? this.tools.get(id)?.card : null;
     if (card) this.#status(toolUpdate('tool', 'tool', card.name, card.args, {}, { args: { tool: card.name, verb: card.verb, target: card.target } }));
-    else this.#status({ phase: 'waiting', code: 'model-working', text: 'Working out the next step…' });
+    else this.#status(MODEL_WORKING_STATUS);
   }
 
   /**
@@ -327,13 +387,20 @@ export class TurnProjector {
    * the same goal reached by another tool or other arguments cannot be told from a new step without guessing, so that row stays.
    */
   #supersede(callId) {
+    if (this.errorTools.size === 0) return [];
     const done = this.tools.get(callId);
     if (!done || done.card.state !== 'done') return [];
-    const key = callSignature(done.card);
+    const doneName = done.card.name;
+    const doneAt = done.calledAt ?? 0;
+    let key = null;
     const frames = [];
-    for (const [id, entry] of this.tools) {
-      if (id === callId || entry.card.state !== 'error' || entry.card.superseded || callSignature(entry.card) !== key) continue;
-      if ((entry.calledAt ?? 0) > (done.calledAt ?? 0)) continue;
+    for (const id of this.errorTools) {
+      if (id === callId) continue;
+      const entry = this.tools.get(id);
+      if (!entry || entry.card.state !== 'error' || entry.card.superseded) { this.errorTools.delete(id); continue; }
+      if (entry.card.name !== doneName || (entry.calledAt ?? 0) > doneAt) continue;
+      if (key === null) key = (done.sig ??= callSignature(done.card));
+      if ((entry.sig ??= callSignature(entry.card)) !== key) continue;
       const frame = this.#card(id, { superseded: true });
       if (frame) frames.push(frame);
     }
@@ -345,18 +412,22 @@ export class TurnProjector {
     if (!entry) return null;
     entry.card = { ...entry.card, ...patch };
     entry.card.verb = toolVerb(entry.card.name, entry.card.state);
+    if (entry.card.state === 'error' && !entry.card.superseded) this.errorTools.add(callId);
+    else this.errorTools.delete(callId);
     return { type: 'agent-tool', tool: entry.card };
   }
 
   /* The speed shown while a reply streams, and after it: everything the model generated (reasoning and tool calls included) over the time its
      requests spent producing it, not over the whole turn (tool runs and the wait for the prompt are not decoding). One stream per model
      request; tokens are one per streamed chunk, or characters / 4 when a server batches. */
-  #produced(attemptId, text, out) {
-    const now = Date.now();
-    const s = this.streams.get(attemptId) ?? { first: now, last: now, chunks: 0, chars: 0 };
+  #produced(attemptId, text, out, now = Date.now()) {
+    let s = this.streams.get(attemptId);
+    if (!s) {
+      s = { first: now, last: now, chunks: 0, chars: 0 };
+      this.streams.set(attemptId, s);
+      this.#capStreams();
+    }
     s.last = now; s.chunks += 1; s.chars += text.length;
-    this.streams.set(attemptId, s);
-    this.#capStreams();
     if (now - this.lastStats < 400) return;
     const { tokens, seconds } = this.decode();
     if (!Number.isFinite(seconds) || seconds < 0.5) return;
@@ -381,46 +452,53 @@ export class TurnProjector {
       if (f?.type === 'chunk' && f.chunk) {
         const c = f.chunk;
         if (c.type === 'text-delta' && c.text) {
-          this.firstTokenAt ??= Date.now();
-          this.#produced(f.attemptId, c.text, out);
+          const now = Date.now();
+          this.firstTokenAt ??= now;
+          this.#produced(f.attemptId, c.text, out, now);
           this.emittedAny = true;
-          this.#status({ phase: 'answering', code: 'answering', text: 'Writing the answer…' });
-          this.emittedText.set(f.attemptId, (this.emittedText.get(f.attemptId) ?? 0) + c.text.length);
-          if (this.emittedText.size > 200) this.emittedText.delete(this.emittedText.keys().next().value);
+          this.#status(ANSWERING_STATUS);
+          const prevEmitted = this.emittedText.get(f.attemptId);
+          this.emittedText.set(f.attemptId, (prevEmitted ?? 0) + c.text.length);
+          if (prevEmitted === undefined && this.emittedText.size > 200) this.emittedText.delete(this.emittedText.keys().next().value);
           out.push({ type: 'delta', text: c.text });
         } else if (c.type === 'reasoning-delta' && c.text) {
-          this.firstTokenAt ??= Date.now();
-          this.#produced(f.attemptId, c.text, out);
+          const now = Date.now();
+          this.firstTokenAt ??= now;
+          this.#produced(f.attemptId, c.text, out, now);
           // The count is for the model's current thinking (each model request starts again from zero), not the whole turn.
           const newAttempt = this.reasoningAttempt !== undefined && this.reasoningAttempt !== null && this.reasoningAttempt !== f.attemptId;
           if (this.reasoningAttempt !== f.attemptId) { this.reasoning = new TokenCount(); this.reasoningAttempt = f.attemptId; }
           this.reasoning.add(c.text);
-          const piece = newAttempt && !/^\s*\n/.test(c.text) ? `\n\n${c.text}` : c.text;
-          this.#status({ phase: 'thinking', code: 'thinking', text: `Thinking… ${fmtTokens(this.reasoning.tokens)} tokens`, key: 'Thinking… {0} tokens', values: [fmtTokens(this.reasoning.tokens)], tokens: this.reasoning.tokens, args: { tokens: this.reasoning.tokens } });
+          const piece = newAttempt && !LEADING_NEWLINE_RE.test(c.text) ? `\n\n${c.text}` : c.text;
+          const fmt = fmtTokens(this.reasoning.tokens);
+          this.#status({ phase: 'thinking', code: 'thinking', text: `Thinking… ${fmt} tokens`, key: 'Thinking… {0} tokens', values: [fmt], tokens: this.reasoning.tokens, args: { tokens: this.reasoning.tokens } });
           out.push({ type: 'reasoning', text: piece });
         } else if (c.type === 'tool-call-delta' && c.id) {
           // The model is writing a tool call. For a big file this is the long silent part: nothing else arrives until it is finished.
-          const call = this.composing.get(c.id) ?? new ToolDraft(c.id, c.name ?? '');
+          let call = this.composing.get(c.id);
+          if (!call) {
+            call = new ToolDraft(c.id, c.name ?? '');
+            this.composing.set(c.id, call);
+            if (this.composing.size > 200) this.composing.delete(this.composing.keys().next().value);
+          }
           if (c.name) call.name = c.name;
           const piece = String(c.argumentsDelta ?? '');
+          const now = Date.now();
           // Writing a tool call (a whole file, say) is decoding too: its tokens are in the engine's output count, so its time belongs in the speed.
-          this.#produced(f.attemptId, piece, out);
+          this.#produced(f.attemptId, piece, out, now);
           call.add(piece);
-          this.composing.set(c.id, call);
-          if (this.composing.size > 200) this.composing.delete(this.composing.keys().next().value);
           if (call.name && !NO_CARD.has(call.name)) {
             const target = call.target;
             const args = target ? { file_path: target, url: target } : {};
-            this.#status(toolUpdate('preparing', 'preparing-tool', call.name, args, { bytes: call.bytes }, { args: { tool: call.name, verb: toolVerb(call.name, 'running'), target: target ?? '', bytes: call.bytes } }));
+            const verb = toolVerb(call.name, 'running');
+            this.#status(toolUpdate('preparing', 'preparing-tool', call.name, args, { bytes: call.bytes }, { args: { tool: call.name, verb, target: target ?? '', bytes: call.bytes } }));
             // The live data path of a file being written (AGENT-LOST): the name, a growing size and the tail of the text, at most five times a second.
-            const now = Date.now();
-            if (now - call.at >= 200) { call.at = now; out.push(call.frame({ scope: toolScope(call.name), verb: toolVerb(call.name, 'running') })); }
+            if (now - call.at >= 200) { call.at = now; out.push(call.frame({ scope: toolScope(call.name), verb })); }
           }
         } else if (c.type === 'usage' && c.usage) {
           this.usageSeen = true;
           // The Harness counts input, cache reads and cache writes apart (a prompt the server's conversation cache already held is `cacheReadTokens`,
           // not `inputTokens`): the prompt of a request is all three. Counting only `inputTokens` made a long agent chat look nearly empty (0%).
-          const safeTok = v => { const n = Number(v); return Number.isFinite(n) && n > 0 ? n : 0; };
           const prompt = safeTok(c.usage.inputTokens) + safeTok(c.usage.cacheReadTokens) + safeTok(c.usage.cacheWriteTokens);
           const outTok = safeTok(c.usage.outputTokens);
           this.tokensIn += prompt;
@@ -438,9 +516,16 @@ export class TurnProjector {
     switch (e.type) {
       case 'assistant/message': {
         // Reconcile a text the live frames did not fully carry (a socket gap), never duplicating it.
-        const live = [...this.emittedText.values()].pop() ?? 0;
-        const content = Array.isArray(d.message?.content) ? d.message.content : [];
-        const text = content.filter(p => p?.type === 'text' && typeof p.text === 'string').map(p => p.text).join('');
+        let live = 0;
+        for (const v of this.emittedText.values()) live = v;
+        const content = Array.isArray(d.message?.content) ? d.message.content : null;
+        let text = '';
+        if (content) {
+          for (let i = 0; i < content.length; i++) {
+            const part = content[i];
+            if (part?.type === 'text' && typeof part.text === 'string') text += part.text;
+          }
+        }
         if (text.length > live && (live > 0 || this.catchUp)) { if (!live) this.emittedAny = true; out.push({ type: 'delta', text: text.slice(live) }); }
         this.emittedText.clear();
         break;
@@ -491,27 +576,30 @@ export class TurnProjector {
         const callId = d.message?.toolCallId;
         const entry = this.tools.get(callId);
         if (!entry) break;
-        this.running = this.running.filter(id => id !== callId);
+        const runIdx = this.running.indexOf(callId);
+        if (runIdx >= 0) this.running.splice(runIdx, 1);
         this.#afterTool();
         const isError = d.message?.isError === true;
         const denied = this.denied.has(callId);
+        const rawResult = resultText(d.message);
+        const endAt = Number(e.time), startAt = Number(entry.calledAt ?? e.time);
         const frame = this.#card(callId, {
           state: denied ? 'denied' : isError ? 'error' : 'done',
           // A card the person (or the mode) refused keeps its plain sentence; the model's own error text ("the user rejected ...") is not for them.
-          result: this.byPolicy.has(callId) ? NOT_IN_MODE : denied ? (entry.card.result ?? 'Denied. Nothing ran.') : isError ? withPlain(resultText(d.message)) : outcomeText(entry.card.name, resultText(d.message), entry.card.args),
-          durationMs: (() => { const endAt = Number(e.time), startAt = Number(entry.calledAt ?? e.time); return Number.isFinite(endAt) && Number.isFinite(startAt) ? Math.max(0, endAt - startAt) : 0; })(),
+          result: this.byPolicy.has(callId) ? NOT_IN_MODE : denied ? (entry.card.result ?? 'Denied. Nothing ran.') : isError ? withPlain(rawResult) : outcomeText(entry.card.name, rawResult, entry.card.args),
+          durationMs: Number.isFinite(endAt) && Number.isFinite(startAt) ? Math.max(0, endAt - startAt) : 0,
         });
         if (frame) out.push(frame);
         // #7184: the same call failed earlier in this turn and has now worked: the failed row is no longer true
-        if (!denied && !isError) out.push(...this.#supersede(callId));
+        if (!denied && !isError && this.errorTools.size > 0) out.push(...this.#supersede(callId));
         // #5968: the person chose No at the Windows administrator prompt: one plain line in the reply, in their language
-        if (!denied && entry.card.name === ADMIN_TOOL_NAME && resultText(d.message).startsWith(ADMIN_REFUSED)) {
+        if (!denied && entry.card.name === ADMIN_TOOL_NAME && rawResult.startsWith(ADMIN_REFUSED)) {
           out.push({ type: 'delta', own: true, text: `\n\n${ADMIN_REFUSED_LINE}`, key: ADMIN_REFUSED_LINE, values: [], noteReason: 'admin-refused' });
         }
         // #5737: the gate refused a call that named a blocked folder: one plain line in the reply that says which folder
-        const blockedAt = resultText(d.message).indexOf(BLOCKED_REASON);
+        const blockedAt = rawResult.indexOf(BLOCKED_REASON);
         if (blockedAt >= 0 && !this.blockedSaid?.has(callId)) {
-          const shown = /\(([^()]*)\)\s*$/.exec(resultText(d.message).slice(blockedAt + BLOCKED_REASON.length))?.[1] ?? '';
+          const shown = TRAILING_PARENS_RE.exec(rawResult.slice(blockedAt + BLOCKED_REASON.length))?.[1] ?? '';
           (this.blockedSaid ??= new Set()).add(callId);
           out.push({ type: 'delta', own: true, text: `\n\n${fill(BLOCKED_LINE, [shown])}`, key: BLOCKED_LINE, values: [shown], noteReason: 'blocked-folder' });
         }
@@ -566,7 +654,11 @@ export class TurnProjector {
 
   /** Frames that take the writing cards of calls that will never be whole off the page (the reply was cut, or the turn ended). */
   #dropDrafts() {
-    const frames = [...this.composing.values()].filter(d => d.bytes > 0 && !NO_CARD.has(d.name)).map(d => d.frame({ done: true, lost: true }));
+    if (this.composing.size === 0) return [];
+    const frames = [];
+    for (const d of this.composing.values()) {
+      if (d.bytes > 0 && !NO_CARD.has(d.name)) frames.push(d.frame({ done: true, lost: true }));
+    }
     this.composing.clear();
     return frames;
   }
@@ -633,14 +725,14 @@ export function baselineItems(baseline) {
 
 /** Whether a failure is the model server saying the conversation does not fit its window (its code, or the engine's own words). */
 export function isContextFailure(failure) {
-  return isContextOverflow(failure) || /context window|too long for|exceeds the context/i.test(String(failure?.message ?? ''));
+  return isContextOverflow(failure) || CONTEXT_FAILURE_RE.test(String(failure?.message ?? ''));
 }
 
 /** A model-route failure in words a user can act on. */
 export function friendlyFailure(failure) {
   const message = String(failure?.message ?? 'The model request failed.');
   if (isContextFailure(failure)) return FIT_TEXT.full;
-  if (/ECONNREFUSED|fetch failed|connect/i.test(message)) return `The model is not reachable. ${clip(message, 200)}`;
-  if (/401|403|credential|api key/i.test(message)) return 'The model rejected the credentials. Check the connection in Settings.';
+  if (CONN_FAILURE_RE.test(message)) return `The model is not reachable. ${clip(message, 200)}`;
+  if (AUTH_FAILURE_RE.test(message)) return 'The model rejected the credentials. Check the connection in Settings.';
   return clip(message, 400);
 }

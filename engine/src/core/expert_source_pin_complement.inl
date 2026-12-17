@@ -1,9 +1,6 @@
 namespace {
 #if defined(_WIN32)
 inline uint64_t pin_complement_wddm_reserve_bytes() noexcept {
-    static std::atomic<uint64_t> cached{std::numeric_limits<uint64_t>::max()};
-    uint64_t val = cached.load(std::memory_order_relaxed);
-    if (val != std::numeric_limits<uint64_t>::max()) return val;
     const char* r = std::getenv("STRATA_WDDM_SHARED_RESERVE_MIB");
     uint64_t mib = 2048ull;
     if (r != nullptr && *r != '\0') {
@@ -11,75 +8,40 @@ inline uint64_t pin_complement_wddm_reserve_bytes() noexcept {
         const unsigned long long parsed = std::strtoull(r, &end, 10);
         if (end != r) mib = (uint64_t) parsed;
     }
-    val = mib << 20;
-    cached.store(val, std::memory_order_relaxed);
-    return val;
+    return mib << 20;
 }
 #endif
 
 inline uint64_t pin_complement_reserve_bytes(uint64_t headroom_bytes) noexcept {
-    static std::atomic<int> state{-1};   // -1: uninit, 0: unset/default, 1: override ready
-    static std::atomic<uint64_t> cached_bytes{0};
-    int st = state.load(std::memory_order_acquire);
-    if (st < 0) {
-        const char* v = std::getenv("STRATA_PIN_RESERVE_GIB");
-        int next_st = 0;
-        if (v != nullptr && v[0] != '\0') {
-            char* end = nullptr;
-            const double gib = std::strtod(v, &end);
-            if (end != v && std::isfinite(gib) && gib > 0.0) {
-                constexpr double kMaxGib = 17179869183.0;
-                const uint64_t b = gib >= kMaxGib ? (std::numeric_limits<uint64_t>::max)()
-                                                  : (uint64_t) (gib * 1073741824.0);
-                cached_bytes.store(b, std::memory_order_relaxed);
-                next_st = 1;
-            }
+    const char* v = std::getenv("STRATA_PIN_RESERVE_GIB");
+    if (v != nullptr && v[0] != '\0') {
+        char* end = nullptr;
+        const double gib = std::strtod(v, &end);
+        if (end != v && std::isfinite(gib) && gib > 0.0) {
+            constexpr double kMaxGib = 17179869183.0;
+            return gib >= kMaxGib ? (std::numeric_limits<uint64_t>::max)()
+                                  : (uint64_t) (gib * 1073741824.0);
         }
-        state.store(next_st, std::memory_order_release);
-        st = next_st;
     }
-    return st == 1 ? cached_bytes.load(std::memory_order_relaxed)
-                   : std::max<uint64_t>(headroom_bytes, 2ull << 30);
+    return std::max<uint64_t>(headroom_bytes, 2ull << 30);
 }
 
 #if defined(__linux__)
 inline int pin_complement_guard_from_env() noexcept {
-    static std::atomic<int> cached{std::numeric_limits<int>::min()};
-    int val = cached.load(std::memory_order_relaxed);
-    if (val != std::numeric_limits<int>::min()) return val;
     const char* v = std::getenv("STRATA_PIN_GUARD");
-    if (v == nullptr) {
-        val = 1;
-    } else {
-        char* end = nullptr;
-        const long parsed = std::strtol(v, &end, 10);
-        val = (end == v) ? 0 : (int) parsed;
-    }
-    cached.store(val, std::memory_order_relaxed);
-    return val;
+    if (v == nullptr) return 1;
+    long parsed = 0L;
+    return parse_env_long(v, parsed) ? (int) parsed : 0;
 }
 #endif
 
 inline bool pin_complement_partial_on_from_env() noexcept {
-    static std::atomic<int> cached{-1};
-    int val = cached.load(std::memory_order_relaxed);
-    if (val >= 0) return val != 0;
     const char* v = std::getenv("STRATA_PARTIAL_PIN");
-    if (v == nullptr) {
-        val = 0;
-    } else {
-        char* end = nullptr;
-        const long parsed = std::strtol(v, &end, 10);
-        val = (end != v && parsed != 0) ? 1 : 0;
-    }
-    cached.store(val, std::memory_order_relaxed);
-    return val != 0;
+    long parsed = 0L;
+    return v != nullptr && parse_env_long(v, parsed) && parsed != 0L;
 }
 
 inline uint64_t pin_complement_partial_cap_bytes() noexcept {
-    static std::atomic<uint64_t> cached{0};
-    uint64_t val = cached.load(std::memory_order_relaxed);
-    if (val != 0) return val;
     const char* v = std::getenv("STRATA_PARTIAL_PIN_GIB");
     double gib = 24.0;
     if (v != nullptr && v[0] != '\0') {
@@ -88,19 +50,13 @@ inline uint64_t pin_complement_partial_cap_bytes() noexcept {
         if (end != v && std::isfinite(parsed) && parsed > 0.0) gib = parsed;
     }
     constexpr double kMaxGib = 17179869183.0;
-    val = gib >= kMaxGib ? (std::numeric_limits<uint64_t>::max)() : (uint64_t) (gib * 1073741824.0);
-    if (val == 0) val = 1;
-    cached.store(val, std::memory_order_relaxed);
-    return val;
+    const uint64_t val =
+        gib >= kMaxGib ? (std::numeric_limits<uint64_t>::max)() : (uint64_t) (gib * 1073741824.0);
+    return val == 0 ? 1 : val;
 }
 
 inline bool pin_complement_verify_from_env() noexcept {
-    static std::atomic<int> cached{-1};
-    int val = cached.load(std::memory_order_relaxed);
-    if (val >= 0) return val != 0;
-    val = (std::getenv("STRATA_VERIFY_COMPLEMENT") != nullptr) ? 1 : 0;
-    cached.store(val, std::memory_order_relaxed);
-    return val != 0;
+    return std::getenv("STRATA_VERIFY_COMPLEMENT") != nullptr;
 }
 }  // namespace
 
@@ -134,12 +90,13 @@ bool FileExpertSource::pin_cache_complement(
     primary_gpu_pairs.reserve((size_t) cache.resident());
     if (need_lend_slots) pair_slot.reserve((size_t) cache.resident());
     for (int64_t layer = 0; layer < n_layers_; ++layer) {
+        const uint64_t lb = layer_blob_bytes_[(size_t) layer];
         for (int64_t expert = 0; expert < n_expert_; ++expert) {
             const int32_t slot = cache.slot_of(layer, expert);
             if (slot == kNotResident) continue;
             primary_gpu_pairs.emplace_back((int32_t) layer, (int32_t) expert);
             if (need_lend_slots) pair_slot.push_back(slot);
-            if (need_slot_bytes && slot >= 0 && slot < n_slots) slot_bytes[(size_t) slot] = layer_blob_bytes_[(size_t) layer];
+            if (need_slot_bytes && slot >= 0 && slot < n_slots) slot_bytes[(size_t) slot] = lb;
         }
     }
     std::vector<uint64_t> offsets;
@@ -673,10 +630,15 @@ bool FileExpertSource::pin_cache_complement(
                 const uint64_t pin_cap = pin_complement_partial_cap_bytes();
                 auto trim_to_expert_boundary = [&](uint64_t limit) -> uint64_t {
                     if (limit >= bytes) return limit;
-                    for (size_t i = 0; i < offsets.size(); ++i) {
-                        if (offsets[i] == kNoComplement) continue;
-                        const uint64_t b = layer_blob_bytes_[i / (size_t) n_expert_];
-                        if (offsets[i] < limit && offsets[i] + b > limit) return offsets[i];
+                    const uint64_t* const off_data = offsets.data();
+                    for (int64_t l = 0; l < n_layers_; ++l) {
+                        const uint64_t b = layer_blob_bytes_[(size_t) l];
+                        if (b == 0) continue;
+                        const uint64_t* const row = off_data + (size_t) l * (size_t) n_expert_;
+                        for (int64_t e = 0; e < n_expert_; ++e) {
+                            const uint64_t off = row[(size_t) e];
+                            if (off != kNoComplement && off < limit && off + b > limit) return off;
+                        }
                     }
                     return limit;
                 };
@@ -833,39 +795,41 @@ bool FileExpertSource::pin_cache_complement(
                 batch_n = 0;
                 return true;
             };
-            if (direct_.empty()) {   // mapped reads: ask for the layer's blobs before copying them
-                ahead.clear();
-                for (int64_t expert = 0; expert < n_expert_; ++expert)
-                    if (offsets[(size_t) layer * (size_t) n_expert_ + (size_t) expert] != kNoComplement)
-                        ahead.emplace_back((int32_t) layer, (int32_t) expert);
-                (void) advise_pairs(ahead.data(), (int64_t) ahead.size());
-            }
-            for (int64_t expert = 0; expert < n_expert_; ++expert) {
-                const size_t index = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
-                const uint64_t offset = offsets[index];
-                if (offset == kNoComplement) continue;
-                if (offset > bytes || blob_bytes > bytes - offset) {
-                    fail("FileExpertSource: invalid blob bounds while building the cache complement");
-                    return;
+            if (blob_bytes > 0) {
+                const uint64_t* const layer_offs = offsets.data() + (size_t) layer * (size_t) n_expert_;
+                if (direct_.empty()) {   // mapped reads: ask for the layer's blobs before copying them
+                    ahead.clear();
+                    for (int64_t expert = 0; expert < n_expert_; ++expert)
+                        if (layer_offs[(size_t) expert] != kNoComplement)
+                            ahead.emplace_back((int32_t) layer, (int32_t) expert);
+                    if (!ahead.empty()) (void) advise_pairs(ahead.data(), (int64_t) ahead.size());
                 }
-                uint8_t* dst = (uint8_t*) host + (size_t) offset;
-                if (!direct_.empty()) {
-                    batch[batch_n++] = {0, layer, expert, dst};
-                    if (batch_n == 32 && !flush()) {
-                        fail("FileExpertSource: an expert could not be read while building the cache complement");
+                for (int64_t expert = 0; expert < n_expert_; ++expert) {
+                    const uint64_t offset = layer_offs[(size_t) expert];
+                    if (offset == kNoComplement) continue;
+                    if (offset > bytes || blob_bytes > bytes - offset) {
+                        fail("FileExpertSource: invalid blob bounds while building the cache complement");
                         return;
                     }
-                    continue;
+                    uint8_t* dst = (uint8_t*) host + (size_t) offset;
+                    if (!direct_.empty()) {
+                        batch[batch_n++] = {0, layer, expert, dst};
+                        if (batch_n == 32 && !flush()) {
+                            fail("FileExpertSource: an expert could not be read while building the cache complement");
+                            return;
+                        }
+                        continue;
+                    }
+                    if (!copy_from_files(layer, expert, dst)) {
+                        fail("FileExpertSource: invalid blob bounds while building the cache complement");
+                        return;
+                    }
+                    layer_copied += blob_bytes;
                 }
-                if (!copy_from_files(layer, expert, dst)) {
-                    fail("FileExpertSource: invalid blob bounds while building the cache complement");
+                if (!flush()) {
+                    fail("FileExpertSource: an expert could not be read while building the cache complement");
                     return;
                 }
-                layer_copied += blob_bytes;
-            }
-            if (!flush()) {
-                fail("FileExpertSource: an expert could not be read while building the cache complement");
-                return;
             }
             if (layer_copied > 0) copied.fetch_add(layer_copied, std::memory_order_relaxed);
 #if !defined(_WIN32)
@@ -874,7 +838,7 @@ bool FileExpertSource::pin_cache_complement(
             const uint64_t layer_bytes = blob_bytes * (uint64_t) n_expert_;
             const uint64_t layer_end = layer_offset + layer_bytes;
             const uint64_t page = (uint64_t) page_size;
-            if (!unmapped_ && base_ != nullptr && layer_end <= mapped_bytes_) {
+            if (layer_bytes > 0 && !unmapped_ && base_ != nullptr && layer_end <= mapped_bytes_) {
                 const uint64_t advice_start = layer_offset - layer_offset % page;
                 const uint64_t end_remainder = layer_end % page;
                 const uint64_t extra = end_remainder == 0 ? 0 : page - end_remainder;
@@ -886,7 +850,7 @@ bool FileExpertSource::pin_cache_complement(
                 }
             }
 #if !defined(__APPLE__)   // macOS has no posix_fadvise; the madvise above already released the mapping
-            if (fd_ >= 0 && posix_fadvise(fd_, (off_t) layer_offset, (off_t) layer_bytes, POSIX_FADV_DONTNEED) != 0) {
+            if (layer_bytes > 0 && fd_ >= 0 && posix_fadvise(fd_, (off_t) layer_offset, (off_t) layer_bytes, POSIX_FADV_DONTNEED) != 0) {
                 fail("FileExpertSource: posix_fadvise could not release expert layer " + std::to_string(layer));
                 return;
             }
@@ -908,7 +872,7 @@ bool FileExpertSource::pin_cache_complement(
                              std::chrono::duration<double>(std::chrono::steady_clock::now() - copy_t0).count());
         }
     };
-    {
+    if (bytes > 0 || role_ptr_.empty()) {
         const int threads = (int) std::max<int64_t>(1, std::min<int64_t>(6, n_layers_));
         std::thread pool[5];
         int spawned = 0;

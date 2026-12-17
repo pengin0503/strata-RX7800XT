@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <charconv>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -8,8 +9,17 @@
 #include <limits>
 #include <mutex>
 #include <stdexcept>
+#include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
+
+#if defined(__AVX512F__) || defined(__AVX2__)
+#include <immintrin.h>
+#endif
+#if defined(_MSC_VER)
+#include <intrin.h>
+#endif
 
 namespace strata::mix {
 
@@ -20,6 +30,20 @@ inline constexpr std::size_t kDefaultCheckpointRingTurns = 10;
 inline constexpr std::size_t kDefaultCheckpointRingRamBytes = 614ULL * kMiB;
 inline constexpr std::uint32_t kDefaultMaxLayers = 40;
 inline constexpr std::size_t kDefaultSlabAlignment = 256;
+
+namespace serve_detail {
+
+inline unsigned ctz32(unsigned mask) noexcept {
+#if defined(_MSC_VER)
+  unsigned long idx = 0;
+  _BitScanForward(&idx, mask);
+  return static_cast<unsigned>(idx);
+#else
+  return static_cast<unsigned>(__builtin_ctz(mask));
+#endif
+}
+
+}  // namespace serve_detail
 
 struct GdnTurnCheckpoint {
   std::uint64_t turn_id = 0;
@@ -184,6 +208,23 @@ class StrictResumePlanner {
     if (cached_tokens == nullptr || request_tokens == nullptr) return 0;
     const std::size_t limit = std::min(cached_len, request_len);
     std::size_t i = 0;
+#if defined(__AVX512F__)
+    for (; i + 16 <= limit; i += 16) {
+      const __m512i a = _mm512_loadu_si512(reinterpret_cast<const void*>(cached_tokens + i));
+      const __m512i b = _mm512_loadu_si512(reinterpret_cast<const void*>(request_tokens + i));
+      const unsigned diff = static_cast<unsigned>(_mm512_cmpneq_epi32_mask(a, b));
+      if (diff != 0u) return i + serve_detail::ctz32(diff);
+    }
+#elif defined(__AVX2__)
+    for (; i + 8 <= limit; i += 8) {
+      const __m256i a = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(cached_tokens + i));
+      const __m256i b = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(request_tokens + i));
+      const unsigned eq_mask = static_cast<unsigned>(_mm256_movemask_epi8(_mm256_cmpeq_epi32(a, b)));
+      if (eq_mask != 0xFFFFFFFFu) {
+        return i + (serve_detail::ctz32(~eq_mask) >> 2);
+      }
+    }
+#endif
     while (i < limit && cached_tokens[i] == request_tokens[i]) ++i;
     return i;
   }
@@ -241,6 +282,125 @@ class StrictResumePlanner {
   }
 };
 
+/// Pre-reserved reusable token/protocol/JSON/SSE scratch buffers for zero-reallocation serving loops.
+class ServeBufferPool {
+ public:
+  explicit ServeBufferPool(std::size_t initial_token_cap = 4096,
+                           std::size_t initial_line_cap = 4096) {
+    token_ids_.reserve(initial_token_cap);
+    line_buf_.reserve(initial_line_cap);
+  }
+
+  /// Parses comma-separated base-10 non-negative token IDs (< max_vocab_id) into reusable `token_ids_`.
+  bool parse_csv_token_ids(std::string_view csv, std::int32_t max_vocab_id = 248320) {
+    token_ids_.clear();
+    if (csv.empty() || max_vocab_id <= 0) return false;
+    std::size_t pos = 0;
+    const std::size_t n = csv.size();
+    while (pos < n) {
+      const std::size_t comma = csv.find(',', pos);
+      const std::size_t end = (comma == std::string_view::npos) ? n : comma;
+      if (end > pos) {
+        std::int32_t val = 0;
+        const char* first = csv.data() + pos;
+        const char* last = csv.data() + end;
+        const auto [ptr, ec] = std::from_chars(first, last, val, 10);
+        if (ec != std::errc{} || ptr != last || val < 0 || val >= max_vocab_id) {
+          token_ids_.clear();
+          return false;
+        }
+        token_ids_.push_back(val);
+      }
+      if (comma == std::string_view::npos) break;
+      pos = comma + 1;
+    }
+    return !token_ids_.empty();
+  }
+
+  /// Formats a single `"T <token_id>\n"` protocol line into reusable `line_buf_`.
+  std::string_view format_token_line(std::int32_t token_id) {
+    line_buf_.clear();
+    append_token_line(token_id);
+    return line_buf_;
+  }
+
+  /// Appends `"T <token_id>\n"` to `line_buf_` (for batching accepted speculative tokens).
+  void append_token_line(std::int32_t token_id) {
+    line_buf_.append("T ", 2);
+    append_i32(line_buf_, token_id);
+    line_buf_.push_back('\n');
+  }
+
+  /// Formats an SSE JSON data frame into reusable `line_buf_` with zero intermediate allocations.
+  std::string_view format_sse_token_json(std::int32_t token_id,
+                                         std::string_view text_piece,
+                                         bool finished = false,
+                                         std::string_view finish_reason = {}) {
+    line_buf_.clear();
+    line_buf_.append("data: {\"token_id\":");
+    append_i32(line_buf_, token_id);
+    line_buf_.append(",\"text\":\"");
+    append_json_escaped(line_buf_, text_piece);
+    line_buf_.append("\",\"finished\":");
+    line_buf_.append(finished ? "true" : "false");
+    if (finished && !finish_reason.empty()) {
+      line_buf_.append(",\"finish_reason\":\"");
+      append_json_escaped(line_buf_, finish_reason);
+      line_buf_.push_back('"');
+    }
+    line_buf_.append("}\n\n");
+    return line_buf_;
+  }
+
+  static void append_i32(std::string& dst, std::int32_t val) {
+    char tmp[16];
+    const auto [ptr, ec] = std::to_chars(tmp, tmp + sizeof(tmp), val, 10);
+    if (ec == std::errc{}) {
+      dst.append(tmp, static_cast<std::size_t>(ptr - tmp));
+    }
+  }
+
+  static void append_json_escaped(std::string& dst, std::string_view s) {
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::size_t span_start = 0;
+    for (std::size_t i = 0; i < s.size(); ++i) {
+      const unsigned char c = static_cast<unsigned char>(s[i]);
+      if (c >= 0x20u && c != '"' && c != '\\') continue;
+      if (i > span_start) {
+        dst.append(s.data() + span_start, i - span_start);
+      }
+      switch (c) {
+        case '"':  dst.append("\\\"", 2); break;
+        case '\\': dst.append("\\\\", 2); break;
+        case '\b': dst.append("\\b", 2);  break;
+        case '\f': dst.append("\\f", 2);  break;
+        case '\n': dst.append("\\n", 2);  break;
+        case '\r': dst.append("\\r", 2);  break;
+        case '\t': dst.append("\\t", 2);  break;
+        default: {
+          char ubuf[6] = {'\\', 'u', '0', '0', kHex[(c >> 4) & 0xFu], kHex[c & 0xFu]};
+          dst.append(ubuf, 6);
+          break;
+        }
+      }
+      span_start = i + 1;
+    }
+    if (span_start < s.size()) {
+      dst.append(s.data() + span_start, s.size() - span_start);
+    }
+  }
+
+  void clear_line() noexcept { line_buf_.clear(); }
+  std::vector<std::int32_t>& token_ids() noexcept { return token_ids_; }
+  const std::vector<std::int32_t>& token_ids() const noexcept { return token_ids_; }
+  std::string& line_buf() noexcept { return line_buf_; }
+  const std::string& line_buf() const noexcept { return line_buf_; }
+
+ private:
+  std::vector<std::int32_t> token_ids_;
+  std::string line_buf_;
+};
+
 /// Thread-safe persistent `--serve` session tying together cached tokens and checkpoints.
 class MixServeSession {
  public:
@@ -272,6 +432,12 @@ class MixServeSession {
     cached_tokens_.push_back(token);
   }
 
+  void append_cached_tokens(const TokenId* tokens, std::size_t count) {
+    if (tokens == nullptr || count == 0) return;
+    std::lock_guard<std::mutex> lock(mu_);
+    cached_tokens_.insert(cached_tokens_.end(), tokens, tokens + count);
+  }
+
   bool commit_turn(std::uint64_t turn_id,
                    std::vector<TokenId> new_cached_tokens,
                    std::vector<std::uint8_t> gdn_state_bytes) {
@@ -279,6 +445,26 @@ class MixServeSession {
     const std::size_t token_pos = new_cached_tokens.size();
     cached_tokens_ = std::move(new_cached_tokens);
     return checkpoints_.save_turn(turn_id, token_pos, std::move(gdn_state_bytes));
+  }
+
+  /// Reuses `cached_tokens_` capacity and checkpoint ring buffer without per-turn vector allocs.
+  bool commit_turn_from_span(std::uint64_t turn_id,
+                             const TokenId* new_tokens,
+                             std::size_t new_token_len,
+                             const std::uint8_t* gdn_state_data,
+                             std::size_t gdn_state_size) {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (new_token_len > 0 && new_tokens != nullptr) {
+      if (new_tokens != cached_tokens_.data()) {
+        cached_tokens_.assign(new_tokens, new_tokens + new_token_len);
+      } else if (new_token_len < cached_tokens_.size()) {
+        cached_tokens_.resize(new_token_len);
+      }
+    } else {
+      cached_tokens_.clear();
+    }
+    return checkpoints_.save_turn_from_span(
+        turn_id, cached_tokens_.size(), gdn_state_data, gdn_state_size);
   }
 
   void reset() noexcept {

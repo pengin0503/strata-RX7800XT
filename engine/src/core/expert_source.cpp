@@ -51,6 +51,7 @@
 #include <memory>
 #include <mutex>
 #include <thread>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -112,6 +113,25 @@ static bool arena_pid_alive(uint64_t pid) {
 namespace strata::core {
 
 #include "expert_source_helpers.inl"
+
+// Shared dynamic environment parsers (zero static-const getenv, zero raw atoi).
+inline bool expert_source_env_bool(const char* name, bool default_val) noexcept {
+    if (name == nullptr) return default_val;
+    const char* v = std::getenv(name);
+    if (v == nullptr || v[0] == '\0') return default_val;
+    long parsed = 0;
+    return parse_env_long(v, parsed) ? (parsed != 0) : false;
+}
+
+inline size_t expert_source_env_size(const char* name, size_t default_val, size_t min_val) noexcept {
+    if (name == nullptr) return default_val;
+    const char* v = std::getenv(name);
+    if (v == nullptr || v[0] == '\0') return default_val;
+    long parsed = 0;
+    if (!parse_env_long(v, parsed) || parsed < (long) min_val) return min_val;
+    return (size_t) parsed;
+}
+
 #include "expert_source_file_io.inl"
 #include "expert_source_gguf_stage.inl"
 #include "expert_source_prefetch_direct.inl"

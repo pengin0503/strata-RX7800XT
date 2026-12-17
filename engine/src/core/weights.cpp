@@ -21,6 +21,7 @@
 #include <iterator>
 #include <memory>
 #include <new>
+#include <unordered_set>
 #include <utility>
 
 #if !defined(_WIN32)
@@ -34,6 +35,7 @@ namespace {
 // Two pinned DMA slots and one shared pageable CPU conversion input (never passed to DMA).
 // Overlaps NVMe/page-cache fread + Zen 5 conversion with async PCIe H2D DMA to RX 7800 XT VRAM.
 constexpr uint64_t CHUNK = 4ull << 20;
+constexpr uint64_t kCoalesceMinSlot = 1ull << 20;  // 1 MiB coalescing floor (bounded by pool) for small adjacent uploads
 constexpr uint64_t kDefaultPrefaultWindow = 64ull << 20;  // 64 MiB bounded lookahead to prevent page-cache/SSD thrash
 
 /// Compute bounded zero-SSD-wear read-ahead window for POSIX prefaulting.
@@ -149,6 +151,12 @@ bool mul_overflow_u64(uint64_t a, uint64_t b, uint64_t& out) {
 
 bool align_up_u64(uint64_t v, uint64_t align, uint64_t& out) {
     if (align <= 1) { out = v; return false; }
+    if ((align & (align - 1)) == 0) {
+        const uint64_t mask = align - 1;
+        if (v > (std::numeric_limits<uint64_t>::max)() - mask) return true;
+        out = (v + mask) & ~mask;
+        return false;
+    }
     const uint64_t rem = v % align;
     if (rem == 0) { out = v; return false; }
     return add_overflow_u64(v, align - rem, out);
@@ -202,6 +210,7 @@ struct IndexRow {
     bool raw16 = false;   ///< plan v0.3 P6: already 16-bit in the file (kinds 4/5)
     Seg segs[3];
     int n_segs = 0;
+    WeightRef* ref = nullptr;
 };
 
 constexpr const char* gpu_api_name(const char* cuda_name, const char* hip_name) noexcept {
@@ -420,11 +429,15 @@ bool pool_header(const char* line, int& align, uint64_t& pool, int* count = null
     return true;
 }
 
-bool pool_row(const char* line, char (&name)[256], uint64_t& bytes) {
-    unsigned long long dst_bytes = 0, dummy = 0;
+bool pool_row(const char* line, std::string_view& name, uint64_t& bytes) {
+    IndexFields f{line};
+    const auto tok = f.token();
+    if (tok.empty() || tok.size() > 255) return false;
     int i1 = 0, i2 = 0;
-    if (std::sscanf(line, "%255s %d %d %llu %llu %llu %llu", name, &i1, &i2, &dummy, &dummy, &dummy, &dst_bytes) != 7)
+    uint64_t d1 = 0, d2 = 0, d3 = 0, dst_bytes = 0;
+    if (!f.number(i1) || !f.number(i2) || !f.number(d1) || !f.number(d2) || !f.number(d3) || !f.number(dst_bytes))
         return false;
+    name = tok;
     bytes = dst_bytes;
     return true;
 }
@@ -441,15 +454,22 @@ bool WeightTable::pool_bytes(const std::string& pack_dir, uint64_t& out, std::st
     out = 0;
     uint64_t pool = 0, compact = 0;
     int align = 0;
+    const bool has_skip = skip != nullptr && !skip->empty();
+    std::string name_buf;
+    if (has_skip) name_buf.reserve(128);
     while (std::fgets(line, sizeof line, f.f)) {
         if (line[0] == '#') {
             pool_header(line, align, pool);
             continue;
         }
         if (skip == nullptr) continue;
-        char name[256] = {0};
+        std::string_view name_sv;
         uint64_t dst_bytes = 0;
-        if (!pool_row(line, name, dst_bytes) || skip->count(name)) continue;
+        if (!pool_row(line, name_sv, dst_bytes)) continue;
+        if (has_skip) {
+            name_buf.assign(name_sv);
+            if (skip->count(name_buf)) continue;
+        }
         const uint64_t a = align > 0 ? (uint64_t) align : 256;
         uint64_t aligned = 0;
         if (align_up_u64(dst_bytes, a, aligned) || add_overflow_u64(compact, aligned, compact)) {
@@ -478,9 +498,10 @@ bool SplitPoolIndex::prepare(const std::string& pack_dir, const std::set<std::st
     next.no_base_skip_ = skip.empty();
     next.first_ = (int64_t) rows.size();
     std::vector<std::vector<std::string>> layers(rows.size());
-    std::set<std::string> seen;
+    std::unordered_set<std::string> seen;
     int align = 0, count = 0;
-    char line[1024], name[256];
+    char line[1024];
+    const bool has_skip = !skip.empty();
     while (std::fgets(line, sizeof line, f.f)) {
         const size_t len = std::strlen(line);
         if (len == 0 || (len == sizeof line - 1 && line[len - 1] != '\n') ||
@@ -495,24 +516,29 @@ bool SplitPoolIndex::prepare(const std::string& pack_dir, const std::set<std::st
                     p == (std::numeric_limits<uint64_t>::max)()) return false;
                 next.pool_ = p;
                 align = a;
+                seen.reserve(static_cast<size_t>(count));
             }
             continue;
         }
+        std::string_view name_sv;
         uint64_t bytes = 0, aligned = 0;
-        errno = 0;
-        if (!next.pool_ || !pool_row(line, name, bytes) || errno == ERANGE) return false;
-        const auto [it, unique] = seen.emplace(name);
+        if (!next.pool_ || !pool_row(line, name_sv, bytes)) return false;
+        const auto [it, unique] = seen.emplace(name_sv);
         if (!unique) return false;
-        if (skip.count(*it)) continue;
+        if (has_skip && skip.count(*it)) continue;
         // Align each row independently, just as pool_bytes does. If even the whole
         // compact sum fits, every subset and every prefix sum fits as well.
         if (align_up_u64(bytes, (uint64_t) align, aligned) ||
             add_overflow_u64(next.compact_, aligned, next.compact_)) return false;
-        if (std::strncmp(name, "blk.", 4) || std::strstr(name, "ple")) continue;
-        char* end = nullptr;
-        const int64_t l = std::strtoll(name + 4, &end, 10);
-        if (end == name + 4 || *end != '.' || l < 0 || l >= (int64_t) rows.size()) return false;
-        layers[(size_t) l].emplace_back(name);
+        if (name_sv.size() < 6 || name_sv.compare(0, 4, "blk.") != 0 ||
+            name_sv.find("ple") != std::string_view::npos) continue;
+        int64_t l = -1;
+        const char* const num_begin = name_sv.data() + 4;
+        const char* const num_end = name_sv.data() + name_sv.size();
+        const auto parsed = std::from_chars(num_begin, num_end, l);
+        if (parsed.ec != std::errc{} || parsed.ptr == num_begin || parsed.ptr == num_end ||
+            *parsed.ptr != '.' || l < 0 || l >= (int64_t) rows.size()) return false;
+        layers[(size_t) l].emplace_back(name_sv);
         next.prefix_[(size_t) l + 1] += aligned;
         next.first_ = std::min(next.first_, l);
         next.last_ = std::max(next.last_, l);
@@ -688,10 +714,12 @@ bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t a
                 return false;
             }
             IndexFields header{line};
-            if (header.token() == "#" && header.token() == "align" &&
-                (pool || !pool_header(line, align, pool, &declared) || !pool || align <= 0 || declared <= 0)) {
-                err = "index.txt: invalid or repeated pool header";
-                return false;
+            if (header.token() == "#" && header.token() == "align") {
+                if (pool || !pool_header(line, align, pool, &declared) || !pool || align <= 0 || declared <= 0) {
+                    err = "index.txt: invalid or repeated pool header";
+                    return false;
+                }
+                rows.reserve(static_cast<size_t>(declared));
             }
             continue;
         }
@@ -731,12 +759,13 @@ bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t a
     if (before_upload && !before_upload->prepare) { err = "missing weight preparation callback"; return false; }
     // Plan v0.3 P1: a skip set compacts the arena.  Kept rows are re-placed in index order at the index's
     // alignment; skipped rows keep their metadata and get no bytes.
-    std::vector<bool> skipped(rows.size(), false);
+    std::vector<uint8_t> skipped(rows.size(), 0);
     if (skip != nullptr) {
         const uint64_t a = align > 0 ? (uint64_t) align : 256;
+        const bool has_skip = !skip->empty();
         uint64_t at = 0;
         for (size_t i = 0; i < rows.size(); ++i) {
-            if (skip->count(rows[i].name)) { skipped[i] = true; continue; }
+            if (has_skip && skip->count(rows[i].name)) { skipped[i] = 1; continue; }
             rows[i].dst_off = at;
             uint64_t aligned = 0;
             if (align_up_u64(rows[i].dst_bytes, a, aligned) || add_overflow_u64(at, aligned, at)) {
@@ -759,11 +788,13 @@ bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t a
     next.pack_dir_ = pack_dir;
     uint8_t* dst_base = static_cast<uint8_t*>(arena_base);
     uint64_t slot_bytes = 0, scratch_bytes = 0, previous_end = 0;
+    size_t resident_nonzero = 0;
     bool ordered = true;
     for (size_t row_i = 0; row_i < rows.size(); ++row_i) {
         IndexRow& r = rows[row_i];
         auto entry = next.table_.emplace(r.name, make_weight_ref(r, nullptr, false));
         if (!entry.second) { err = "index.txt: duplicate tensor " + r.name; return false; }
+        r.ref = &entry.first->second;
         if (skipped[row_i]) continue;
         if (!file_name(r.file)) { err = r.name + ": unknown pack file id " + std::to_string(r.file); return false; }
         uint64_t end_off = 0;
@@ -778,6 +809,7 @@ bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t a
         }
 
         if (r.dst_bytes) {
+            ++resident_nonzero;
             if (r.dst_off < previous_end) ordered = false;
             previous_end = end_off;
         }
@@ -886,6 +918,7 @@ bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t a
     // changing read order or allocating another index for ordinary packs.
     if (!ordered) {
         std::vector<std::pair<uint64_t, uint64_t>> ranges;
+        ranges.reserve(resident_nonzero);
         for (size_t i = 0; i < rows.size(); ++i)
             if (!skipped[i] && rows[i].dst_bytes)
                 ranges.emplace_back(rows[i].dst_off, rows[i].dst_off + rows[i].dst_bytes);
@@ -902,8 +935,15 @@ bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t a
     // Each in-flight transfer owns its output until its event completes. The
     // CPU finishes each conversion before enqueueing, so its input can be
     // reused immediately. Verbatim reads land directly in the upload slot.
-    const uint64_t stride = (slot_bytes + 255) & ~uint64_t{255};
-    const uint64_t stage_bytes = 2 * stride;
+    if (slot_bytes > 0 && resident_nonzero > 1) {
+        const uint64_t target = std::min(pool, kCoalesceMinSlot);
+        if (slot_bytes < target) slot_bytes = target;
+    }
+    uint64_t stride = 0, stage_bytes = 0;
+    if (align_up_u64(slot_bytes, 256, stride) || mul_overflow_u64(stride, 2, stage_bytes)) {
+        err = "staging buffer size overflow";
+        return false;
+    }
     std::unique_ptr<uint8_t[]> cpu_scratch;
     if (scratch_bytes) {
         // A complete read initializes every byte consumed by conversion.
@@ -975,6 +1015,12 @@ bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t a
     for (size_t row_i = 0; row_i < rows.size(); ++row_i) {
         const IndexRow& r = rows[row_i];
         if (skipped[row_i]) continue;
+        if (r.src_bytes == 0 && r.dst_bytes == 0) {
+            if ((r.kind == WeightKind::Bf16InF32 || r.kind == WeightKind::F16InF32) && !r.raw16) {
+                ++next.report_.re_rounded;
+            }
+            continue;
+        }
         if (cur != &files[r.file]) {
             // Finish reads from the previous descriptor, but keep short
             // contiguous output in this slot. Don't defer a ready DMA when
@@ -1021,6 +1067,7 @@ bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t a
 
         for (int si = 0; si < r.n_segs; ++si) {
             const Seg& s = r.segs[si];
+            if (s.src_bytes == 0 && s.dst_bytes == 0) continue;
             const bool widening = (s.conv == Conv::WidenF16);
             uint64_t done = 0;
             while (done < s.src_bytes) {
@@ -1132,7 +1179,7 @@ bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t a
                 // exposing it to asynchronous DMA. Oversized / partial or
                 // promoted-F32 matrices are not part of this path.
                 if (hc_read_now) {
-                    auto& ref = next.table_.at(r.name);
+                    auto& ref = *r.ref;
                     if (ref.resident && ref.elements > 0 && uint64_t(ref.elements) == n / 2 && (n & 1u) == 0 &&
                         kernels::hc_fp16::convert_matrix(sout, size_t(ref.elements))) {
                         ref.hc_fp16 = true;
@@ -1177,10 +1224,19 @@ const WeightRef* WeightTable::find(const std::string& name) const {
 }
 
 void WeightTable::hc_q8_names(int64_t n_layers, std::set<std::string>& out) {
-    for (int64_t l = 0; l < n_layers; ++l)
-        for (const char* h : {"hc_attn_", "hc_ffn_"})
-            for (const char* m : {"down", "up"})
-                out.insert("blk." + std::to_string(l) + "." + h + m + ".weight");
+    char buf[64];
+    for (int64_t l = 0; l < n_layers; ++l) {
+        for (const char* h : {"hc_attn_", "hc_ffn_"}) {
+            for (const char* m : {"down", "up"}) {
+                const int n = std::snprintf(buf, sizeof buf, "blk.%lld.%s%s.weight", (long long) l, h, m);
+                if (n > 0 && static_cast<size_t>(n) < sizeof buf) {
+                    out.emplace(buf, static_cast<size_t>(n));
+                } else {
+                    out.insert("blk." + std::to_string(l) + "." + h + m + ".weight");
+                }
+            }
+        }
+    }
 }
 
 bool WeightTable::load_hc_q8(const std::string& pack_dir, uint64_t& bytes, std::string& err) {
@@ -1189,9 +1245,13 @@ bool WeightTable::load_hc_q8(const std::string& pack_dir, uint64_t& bytes, std::
     std::vector<Pending> todo;
     uint64_t largest = 0;
     for (auto& [name, w] : table_) {
-        const bool hc = name.find(".hc_attn_down.") != std::string::npos || name.find(".hc_attn_up.") != std::string::npos ||
-                        name.find(".hc_ffn_down.") != std::string::npos || name.find(".hc_ffn_up.") != std::string::npos;
-        if (!hc || w.resident) continue;
+        if (w.resident) continue;
+        const std::string_view sv(name);
+        const bool hc = sv.find(".hc_attn_down.") != std::string_view::npos ||
+                        sv.find(".hc_attn_up.") != std::string_view::npos ||
+                        sv.find(".hc_ffn_down.") != std::string_view::npos ||
+                        sv.find(".hc_ffn_up.") != std::string_view::npos;
+        if (!hc) continue;
         // the pack holds BF16 either promoted to f32 (4 B/elem) or as it is in the GGUF (a native pack, 2 B/elem)
         uint64_t b2 = 0, b4 = 0;
         if (w.elements < 0 || w.kind != WeightKind::Bf16InF32 || w.ne0 % 32 != 0 ||
@@ -1204,6 +1264,11 @@ bool WeightTable::load_hc_q8(const std::string& pack_dir, uint64_t& bytes, std::
         largest = std::max(largest, w.src_bytes);
     }
     if (todo.empty()) return true;
+    // Order pack reads by (file_id, src_off) so disk I/O stays sequential and avoids file reopens.
+    std::sort(todo.begin(), todo.end(), [](const Pending& a, const Pending& b) {
+        if (a.w->file_id != b.w->file_id) return a.w->file_id < b.w->file_id;
+        return a.w->src_off < b.w->src_off;
+    });
     uint64_t total = 0;
     for (const auto& pc : todo) {
         const auto* w = pc.w;
@@ -1217,6 +1282,15 @@ bool WeightTable::load_hc_q8(const std::string& pack_dir, uint64_t& bytes, std::
             return false;
         }
     }
+    if (total == 0) {
+        for (const auto& pc : todo) {
+            pc.w->data = nullptr;
+            pc.w->q8_scale = nullptr;
+            pc.w->resident = true;
+            pc.w->bytes = 0;
+        }
+        return true;
+    }
     DevGuard dev_guard;
     if (cudaMalloc((void**) &dev_guard.p, (size_t) total) != cudaSuccess || dev_guard.p == nullptr) {
         (void) cudaGetLastError();
@@ -1227,16 +1301,27 @@ bool WeightTable::load_hc_q8(const std::string& pack_dir, uint64_t& bytes, std::
     // Coalesce all quantized codes + scales into one host buffer and issue a single async H2D DMA.
     // Quantization writes all codes and scales. Only the alignment
     // gaps need explicit initialization before the combined upload.
-    std::unique_ptr<uint8_t[]> host_all(new uint8_t[(size_t)total]);
+    std::unique_ptr<uint8_t[]> host_all(new (std::nothrow) uint8_t[(size_t) total]);
+    if (!host_all) {
+        err = "STRATA_HC_REQ8: host staging allocation failed";
+        return false;
+    }
     // A whole 32-value block is 64 or 128 bytes; every tile boundary
     // is also a block boundary. Promoted floats are consumed in place.
     static_assert(kHostTile % 128 == 0);
-    std::unique_ptr<float[]> tile(new float[std::min<uint64_t>(largest, kHostTile) / sizeof(float)]);
-    FileGuard cur;
+    const size_t tile_floats = static_cast<size_t>(std::min<uint64_t>(largest, kHostTile) / sizeof(float));
+    std::unique_ptr<float[]> tile(tile_floats ? new (std::nothrow) float[tile_floats] : nullptr);
+    if (tile_floats && !tile) {
+        err = "STRATA_HC_REQ8: host tile allocation failed";
+        return false;
+    }
+    PackCursor cur;
     int cur_file = -1;
     uint64_t at = 0;
     for (auto& pc : todo) {
         WeightRef* w = pc.w;
+        const size_t n_elems = (size_t) w->elements;
+        if (n_elems == 0) continue;
         if (w->file_id != cur_file) {
             const char* fn = file_name(w->file_id);
             if (fn == nullptr) {
@@ -1246,10 +1331,10 @@ bool WeightTable::load_hc_q8(const std::string& pack_dir, uint64_t& bytes, std::
             const std::string path = pack_dir + "/" + fn;
             cur.reset(std::fopen(path.c_str(), "rb"));
             if (!cur.f) { err = "STRATA_HC_REQ8: cannot open " + path; return false; }
+            cur.next = 0;
             cur_file = w->file_id;
             advise_sequential(cur.f);
         }
-        const size_t n_elems = (size_t) w->elements;
         const bool raw16 = w->src_bytes == (uint64_t) w->elements * 2;
         const size_t nb = n_elems / 32;
         pc.codes = dev + at;
@@ -1261,8 +1346,8 @@ bool WeightTable::load_hc_q8(const std::string& pack_dir, uint64_t& bytes, std::
         float* h_sc = reinterpret_cast<float*>(host_all.get() + at);
         (void) align_up_u64(nb * 4, 256, sc_al);
         at += sc_al;
-        std::memset(h_q + n_elems, 0, q_al - n_elems);
-        std::memset(h_sc + nb, 0, sc_al - nb * 4);
+        if (q_al > n_elems) std::memset(h_q + n_elems, 0, static_cast<size_t>(q_al - n_elems));
+        if (sc_al > nb * 4) std::memset(h_sc + nb, 0, static_cast<size_t>(sc_al - nb * 4));
         const size_t block_bytes = raw16 ? 64 : 128;
         auto quantize = [&](uint64_t done, size_t n) {
             for (size_t i = 0; i < n; i += block_bytes) {
@@ -1301,8 +1386,11 @@ bool WeightTable::load_hc_q8(const std::string& pack_dir, uint64_t& bytes, std::
                 }
             }
         };
-        if (!read_host_tiles(cur.f, w->src_off, w->src_bytes, tile.get(), err, "STRATA_HC_REQ8", quantize))
+        const bool positioned = (cur.next == w->src_off);
+        cur.next = UINT64_MAX;
+        if (!read_host_tiles(cur.f, w->src_off, w->src_bytes, tile.get(), err, "STRATA_HC_REQ8", quantize, positioned))
             return false;
+        cur.next = w->src_off + w->src_bytes;
     }
     cur.close();
     StreamGuard upload_stream;

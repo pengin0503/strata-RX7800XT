@@ -116,8 +116,8 @@ struct Stager {
                                                                          : cudaEventDisableTiming) != cudaSuccess) return false;
         }
         if (cudaGetDevice(&device) != cudaSuccess) return false;
-        static std::atomic<int> aux_stager_cache{-1};
-        const bool keep = !pf_env::cached_bool(aux_stager_cache, "STRATA_AUX_STAGER", true);
+        // Dynamically read once per Stager lifetime (zero static env caching).
+        const bool keep = pf_env::parse_int(std::getenv("STRATA_AUX_STAGER"), 1) == 0;
         const int n_workers = std::max(1, deferred_nthreads);
         threads.reserve((size_t) n_workers);
         for (int t = 0; t < n_workers; ++t)
@@ -180,9 +180,15 @@ struct Stager {
                     }
                     // and done - for a generation's first kRing jobs that is the previous generation's last DMA from
                     // the buffer, which nothing else waits for when a chunk ends without a sync (no MTP) or the DMA
-                    // was a ring entry the routing skipped (an event never recorded returns at once)
-                    if (cudaEventSynchronize(dma_done[i % kRing]) != cudaSuccess)
+                    // was a ring entry the routing skipped (an event never recorded returns at once).
+                    // Non-blocking query fast path avoids blocking sync overhead on already-completed/unrecorded slots.
+                    const cudaError_t dq = cudaEventQuery(dma_done[i % kRing]);
+                    if (dq == cudaErrorNotReady) {
+                        if (cudaEventSynchronize(dma_done[i % kRing]) != cudaSuccess)
+                            failed.store(true, std::memory_order_release);
+                    } else if (dq != cudaSuccess) {
                         failed.store(true, std::memory_order_release);
+                    }
                 }
                 int32_t rl[kMaxBatch], re[kMaxBatch];
                 uint8_t* rd[kMaxBatch];
@@ -235,7 +241,8 @@ struct Stager {
             std::abort();
         }
         std::lock_guard<std::mutex> lk(mu);
-        jobs = std::move(js);
+        // Swap buffers so persistent caller scratch vectors (e.g. stager_jobs) retain capacity across chunks/turns.
+        jobs.swap(js);
         if (ready_cap < jobs.size()) {
             ready_cap = jobs.size() * 2;
             ready.reset(new std::atomic<int>[ready_cap]);
@@ -430,44 +437,77 @@ struct PeerPrefill {
 // step records that way.  The event holds the next upload back until the last one has left the buffer.  No pinned RAM:
 // the copy is made from the caller's memory, as before.
 struct PinnedUpload {
+    static constexpr int kSlots = 2;
     int32_t* p = nullptr;
     size_t n = 0;
-    cudaEvent_t ev = nullptr;
+    int n_slots = 0;
+    int slot = 0;
+    cudaEvent_t ev[kSlots] = {};
+    bool armed[kSlots] = {};
     void init(size_t count) {
         if (p || count == 0 || count > SIZE_MAX / sizeof(int32_t) || force_pageable()) return;
-        if (cudaHostAlloc((void**) &p, count * sizeof(int32_t), cudaHostAllocDefault) != cudaSuccess) {
-            cudaGetLastError();
+        int want_slots = (count <= SIZE_MAX / (sizeof(int32_t) * (size_t) kSlots)) ? kSlots : 1;
+        if (want_slots == kSlots &&
+            cudaHostAlloc((void**) &p, count * sizeof(int32_t) * (size_t) kSlots, cudaHostAllocDefault) != cudaSuccess) {
+            (void) cudaGetLastError();
+            p = nullptr;
+            want_slots = 1;
+        }
+        if (!p && cudaHostAlloc((void**) &p, count * sizeof(int32_t), cudaHostAllocDefault) != cudaSuccess) {
+            (void) cudaGetLastError();
             p = nullptr;
             return;
         }
-        n = count;
-        if (cudaEventCreateWithFlags(&ev, cudaEventDisableTiming) != cudaSuccess) {
-            cudaGetLastError();
-            cudaFreeHost(p);
-            p = nullptr;
-            n = 0;
-            ev = nullptr;
+        for (int i = 0; i < want_slots; ++i) {
+            if (cudaEventCreateWithFlags(&ev[i], cudaEventDisableTiming) != cudaSuccess) {
+                (void) cudaGetLastError();
+                release();
+                return;
+            }
+            armed[i] = false;
         }
+        n = count;
+        n_slots = want_slots;
+        slot = 0;
     }
     bool upload(void* dst, const int32_t* src, size_t count, cudaStream_t s) {
         if (count == 0) return true;
         if (!dst || !src || count > SIZE_MAX / sizeof(int32_t)) return false;
         const size_t bytes = count * sizeof(int32_t);
-        if (!p || count > n) return cudaMemcpyAsync(dst, src, bytes, cudaMemcpyHostToDevice, s) == cudaSuccess;
-        if (cudaEventSynchronize(ev) != cudaSuccess) return false;   // the previous upload is out of the buffer
-        std::memcpy(p, src, bytes);
-        if (cudaMemcpyAsync(dst, p, bytes, cudaMemcpyHostToDevice, s) != cudaSuccess) return false;
-        if (cudaEventRecord(ev, s) == cudaSuccess) return true;
+        if (!p || count > n || n_slots <= 0) return cudaMemcpyAsync(dst, src, bytes, cudaMemcpyHostToDevice, s) == cudaSuccess;
+        const int cur = slot;
+        if (armed[cur]) {
+            const cudaError_t q = cudaEventQuery(ev[cur]);
+            if (q == cudaErrorNotReady) {
+                if (cudaEventSynchronize(ev[cur]) != cudaSuccess) return false;   // the previous upload is out of the buffer
+            } else if (q != cudaSuccess) {
+                return false;
+            }
+        }
+        int32_t* const dst_host = p + (size_t) cur * n;
+        std::memcpy(dst_host, src, bytes);
+        if (cudaMemcpyAsync(dst, dst_host, bytes, cudaMemcpyHostToDevice, s) != cudaSuccess) return false;
+        if (cudaEventRecord(ev[cur], s) == cudaSuccess) {
+            armed[cur] = true;
+            slot = (cur + 1) % n_slots;
+            return true;
+        }
         // Without a fence the next upload would wait on the old generation.
         if (cudaStreamSynchronize(s) != cudaSuccess) n = 0;   // quarantine until release
+        armed[cur] = false;
         return false;
     }
     void release() {
-        if (ev) cudaEventDestroy(ev);
+        for (int i = 0; i < kSlots; ++i) {
+            if (ev[i]) cudaEventDestroy(ev[i]);
+            ev[i] = nullptr;
+            armed[i] = false;
+        }
         if (p) cudaFreeHost(p);
         p = nullptr;
-        ev = nullptr;
         n = 0;
+        n_slots = 0;
+        slot = 0;
     }
 };
 
@@ -745,5 +785,26 @@ struct Prefill::Impl {
         float* R2 = nullptr;
         cudaEvent_t ev_in[2] = {}, ev_done[2] = {}, ev_out[2] = {};
     } lm;
+    // Persistent per-run / per-chunk host scratch reused across turns and chunks (zero steady-state heap churn).
+    struct StreamEntry { int32_t l, e; const uint8_t* blob; int job; };
+    struct RunScratch {
+        std::string ple_next_err;
+        std::vector<int> tap_slot;
+        std::vector<char> on_cpu;
+        std::vector<const uint8_t*> cpu_blob;
+        std::vector<std::pair<int32_t, int32_t>> cand;
+        std::vector<char> on_peer;
+        std::vector<int32_t> order_peer_res;
+        std::vector<int32_t> fill;
+        std::vector<int32_t> order;
+        std::vector<int32_t> order_peer;
+        std::vector<char> layer_pin;
+        std::vector<int> stage_of;
+        std::vector<int> job_of;
+        std::vector<StreamEntry> seq;
+        std::vector<size_t> seq_start;
+        std::vector<Stager::Job> stager_jobs;
+        std::vector<int64_t> kv_chunk_shape;
+    } run_scratch;
 };
 

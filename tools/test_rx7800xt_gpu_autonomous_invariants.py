@@ -77,7 +77,7 @@ class TestGpuAutonomousDecodeInvariants(unittest.TestCase):
     def test_step_logits_uses_bucketed_graph_with_eager_fallback(self) -> None:
         src = MIX_DECODE_INL.read_text(encoding="utf-8")
         m = re.search(
-            r"void\s+step_logits\s*\(\s*int32_t\s+token_id\s*,\s*float\*\s+h_logits_out\s*\)\s*\{(.*?)\n    \}",
+            r"void\s+step_logits\s*\(\s*int32_t\s+token_id\s*,\s*float\*\s+h_logits_out(?:\s*,\s*[^)]*)?\)\s*\{(.*?)\n    \}",
             src,
             re.DOTALL,
         )

@@ -19,6 +19,7 @@ import contextlib
 import json
 import math
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -45,6 +46,9 @@ LEVELS = (OK, WARN, DANGER)
 
 ENV_ENABLE_DISK_WATCH = "STRATA_DISK_WATCH"
 _TRUTHY_ENV_VALUES = frozenset({"1", "true", "yes", "on"})
+_MOUNT_ESCAPE_RE = re.compile(r"\\(040|011|012|134)")
+_MOUNT_ESCAPE_MAP: dict[str, str] = {"040": " ", "011": "\t", "012": "\n", "134": "\\"}
+_INTERNAL_SNAP_KEYS: frozenset[str] = frozenset({"free", "total", "warn", "danger", "his"})
 
 # Patched in unit tests; no test reads or writes a real data volume.
 disk_usage = shutil.disk_usage
@@ -95,6 +99,46 @@ def severity(line: str) -> str:
     return "WARNING"
 
 
+def _unescape_mount(mount: str) -> str:
+    if "\\" not in mount:
+        return mount
+    return _MOUNT_ESCAPE_RE.sub(lambda m: _MOUNT_ESCAPE_MAP[m.group(1)], mount)
+
+
+def _read_proc_mounts() -> list[tuple[str, str, int, str]] | None:
+    """Parse /proc/mounts once into (mount, prefix, mount_len, kind) entries."""
+    try:
+        with open("/proc/mounts", "r", encoding="utf-8", errors="replace") as fh:
+            entries: list[tuple[str, str, int, str]] = []
+            for line in fh:
+                fields = line.split(None, 3)
+                if len(fields) < 3:
+                    continue
+                source, raw_mount, fstype = fields[0], fields[1], fields[2]
+                mount = _unescape_mount(raw_mount)
+                prefix = "/" if mount == "/" else mount.rstrip("/") + "/"
+                kind = "memory" if fstype in ("tmpfs", "ramfs") else "loop" if source.startswith("/dev/loop") else "disk"
+                entries.append((mount, prefix, len(mount), kind))
+            return entries
+    except OSError:
+        return None
+
+
+def _mount_kind_from_entries(path: Path, entries: list[tuple[str, str, int, str]]) -> str:
+    try:
+        target = str(path.resolve())
+    except OSError:
+        target = str(path)
+    best, kind = -1, "unknown"
+    for mount, prefix, mlen, entry_kind in entries:
+        if mlen <= best:
+            continue
+        if target == mount or target.startswith(prefix):
+            best = mlen
+            kind = entry_kind
+    return kind
+
+
 def _mount_kind(path: Path) -> str:
     """Return 'disk', 'loop', 'memory' (tmpfs), or 'unknown' (read-only)."""
     if sys.platform == "win32":
@@ -115,31 +159,13 @@ def _mount_kind(path: Path) -> str:
             return "disk" if drive_type == 3 else "unknown"  # 3 == DRIVE_FIXED
         except Exception:  # noqa: BLE001
             return "unknown"
-    try:
-        text = Path("/proc/mounts").read_text(encoding="utf-8", errors="replace")
-    except OSError:
+    entries = _read_proc_mounts()
+    if entries is None:
         return "unknown"
-    try:
-        target = str(path.resolve())
-    except OSError:
-        target = str(path)
-    best, kind = -1, "unknown"
-    for line in text.splitlines():
-        fields = line.split()
-        if len(fields) < 3:
-            continue
-        source, mount, fstype = fields[:3]
-        mount = (
-            mount.replace("\\040", " ")
-            .replace("\\011", "\t")
-            .replace("\\012", "\n")
-            .replace("\\134", "\\")
-        )
-        if not (target == mount or target.startswith(mount.rstrip("/") + "/")) or len(mount) <= best:
-            continue
-        best = len(mount)
-        kind = "memory" if fstype in ("tmpfs", "ramfs") else "loop" if source.startswith("/dev/loop") else "disk"
-    return kind
+    return _mount_kind_from_entries(path, entries)
+
+
+_DEFAULT_MOUNT_KIND = _mount_kind
 
 
 def _dir(raw) -> Path | None:
@@ -219,27 +245,41 @@ def _device(path: Path):
 def collect(watch_paths: list[tuple[str, Path]]) -> list[dict]:
     """Sample one read-only usage reading per filesystem device."""
     groups: dict[object, dict] = {}
+    use_cached_mounts = sys.platform != "win32" and _mount_kind is _DEFAULT_MOUNT_KIND
+    mounts_loaded = False
+    mount_entries: list[tuple[str, str, int, str]] | None = None
     for label, raw in watch_paths:
         p = _dir(raw)
         if p is None:
             continue
         try:
             dev = _device(p)
-            usage = disk_usage(p)
         except OSError:
             continue
         row = groups.get(dev)
-        if row is None:
-            groups[dev] = {
-                "volume": label,
-                "path": p,
-                "total": int(usage.total),
-                "free": int(usage.free),
-                "kind": _mount_kind(p),
-                "labels": [],
-            }
-        elif label not in row["labels"]:
-            row["labels"].append(label)
+        if row is not None:
+            if label not in row["labels"]:
+                row["labels"].append(label)
+            continue
+        try:
+            usage = disk_usage(p)
+        except OSError:
+            continue
+        if use_cached_mounts:
+            if not mounts_loaded:
+                mount_entries = _read_proc_mounts()
+                mounts_loaded = True
+            kind = "unknown" if mount_entries is None else _mount_kind_from_entries(p, mount_entries)
+        else:
+            kind = _mount_kind(p)
+        groups[dev] = {
+            "volume": label,
+            "path": p,
+            "total": int(usage.total),
+            "free": int(usage.free),
+            "kind": kind,
+            "labels": [],
+        }
     return list(groups.values())
 
 
@@ -445,13 +485,14 @@ class Watcher:
                 snap["event_at"] = int(self.clock.time())
                 emits.append(text)
             self.level, self.free = level, free
-            view_obj = {k: v for k, v in snap.items() if k not in ("free", "total", "warn", "danger", "his")}
+            view_obj = {k: v for k, v in snap.items() if k not in _INTERNAL_SNAP_KEYS}
             view_obj["event_at"] = snap.get("event_at", self.view_data.get("event_at", 0))
             self.view_data = view_obj
-            view_copy = dict(self.view_data)
+            view_copy = None if self.save is _noop_save else dict(self.view_data)
         for text in emits:
             self._emit(text)
-        self._persist(view_copy)
+        if view_copy is not None:
+            self._persist(view_copy)
         return True
 
 

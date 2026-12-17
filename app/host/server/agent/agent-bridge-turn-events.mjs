@@ -13,6 +13,12 @@ import { MAX_TOOL_FIXES, FIXING_STATUS, correctionText } from './tool-fix.mjs';
 import { parsePlan, stepObjective, stepLine, stepSummary, planView, researchWritePrompt, RESEARCH_NUDGE } from './plan.mjs';
 import { MAX_RECOVERY_PROMPTS, after, goalEnding, plainGoalError } from './agent-bridge-util.mjs';
 
+const SUBAGENT_TOOL_NAMES = new Set(['subagent', 'subagent_fork', 'send_message']);
+const STARTED_SUBAGENT_RE = /started subagent ([0-9a-f-]{36})/i;
+const WHITESPACE_RUN_RE = /\s+/g;
+const BLANK_LINE_SPLIT_RE = /\n\s*\n/;
+const BG_SUBAGENT_MARKER = 'Background subagent';
+
 export function createTurnOrchestrator(tctx) {
   const {
     chatId, sessionId, workspacePath, runtime, turn, projector, reporter, progress,
@@ -24,6 +30,12 @@ export function createTurnOrchestrator(tctx) {
     getFinalAnswer, setFinalAnswer, getRecoveryPrompts, incRecoveryPrompts,
     requestId,
   } = tctx;
+
+  function hasActiveChild() {
+    if (turn.children.size === 0) return false;
+    for (const child of turn.children.values()) if (!child.done) return true;
+    return false;
+  }
 
   function handle(item) {
     if (!item || typeof item !== 'object' || turn.finished) return;
@@ -41,19 +53,32 @@ export function createTurnOrchestrator(tctx) {
     } else if (!turn.live) return;
     turn.lastActivity = Date.now();
     turn.heard = turn.lastActivity;
-    for (const f of projector.consume(item)) emit(f);
+    const frames = projector.consume(item);
+    for (let i = 0; i < frames.length; i++) emit(frames[i]);
     if (item.type === 'event') {
       const event = item.event;
       if (event.type === 'assistant/message') {
-        const blocks = Array.isArray(event.data?.message?.content) ? event.data.message.content : [];
-        setFinalAnswer(!getHideDeltas() && !blocks.some(block => block?.type === 'tool-call')
-          && blocks.some(block => block?.type === 'text' && typeof block.text === 'string' && block.text.trim()));
+        let isFinal = false;
+        if (!getHideDeltas()) {
+          const blocks = Array.isArray(event.data?.message?.content) ? event.data.message.content : null;
+          if (blocks) {
+            let hasToolCall = false;
+            let hasText = false;
+            for (let i = 0; i < blocks.length; i++) {
+              const block = blocks[i];
+              if (block?.type === 'tool-call') { hasToolCall = true; break; }
+              if (!hasText && block?.type === 'text' && typeof block.text === 'string' && block.text.trim()) hasText = true;
+            }
+            isFinal = !hasToolCall && hasText;
+          }
+        }
+        setFinalAnswer(isFinal);
       } else if (event.type === 'turn/start') setFinalAnswer(false);
       turn.plan?.evidence?.observe(event);
       watchParent(event);
       const stalled = progress.observe(event);
-      if (stalled && ![...turn.children.values()].some(child => !child.done)) trip(stalled);
-    } else if (item.type === 'assistant-stream' && ![...turn.children.values()].some(child => !child.done)) {
+      if (stalled && !hasActiveChild()) trip(stalled);
+    } else if (item.type === 'assistant-stream' && !hasActiveChild()) {
       trip(progress.observeStream(item.frame));
     }
   }
@@ -66,8 +91,11 @@ export function createTurnOrchestrator(tctx) {
     if (!force && now - child.lastRow < 400) { child.rowPending = true; return; }
     child.lastRow = now; child.rowPending = false;
     emit(rowFrame(child));
-    const working = [...turn.children.values()].filter(h => !h.done).length;
-    if (working && !turn.parentOpen) reporter.set({ phase: 'helpers', code: 'helpers', text: `Helpers are working (${working})…`, key: 'Helpers are working ({0})…', values: [working], args: { n: working } });
+    if (!turn.parentOpen && turn.children.size > 0) {
+      let working = 0;
+      for (const h of turn.children.values()) if (!h.done) working++;
+      if (working) reporter.set({ phase: 'helpers', code: 'helpers', text: `Helpers are working (${working})…`, key: 'Helpers are working ({0})…', values: [working], args: { n: working } });
+    }
   };
 
   function finishChild(child, reason) {
@@ -216,7 +244,7 @@ export function createTurnOrchestrator(tctx) {
         if (!turn.parentOpen) { turn.parentOpen = true; clearTimeout(turn.settleTimer); }
         break;
       case 'tool/call':
-        if (d.name === 'subagent' || d.name === 'subagent_fork' || d.name === 'send_message') {
+        if (SUBAGENT_TOOL_NAMES.has(d.name)) {
           turn.subagentCalls.set(d.callId, parseArgs(d.arguments));
           if (turn.subagentCalls.size > 200) turn.subagentCalls.delete(turn.subagentCalls.keys().next().value);
         }
@@ -229,16 +257,25 @@ export function createTurnOrchestrator(tctx) {
         openChild(d);
         break;
       case 'tool/result': {
-        const call = turn.subagentCalls.get(d.message?.toolCallId);
-        if (d.message?.toolCallId) turn.subagentCalls.delete(d.message.toolCallId);
-        const text = (Array.isArray(d.message?.content) ? d.message.content : []).map(p => p?.text ?? '').join(' ');
-        if (call?.agent_id && !d.message?.isError) {
+        const callId = d.message?.toolCallId;
+        const call = callId ? turn.subagentCalls.get(callId) : undefined;
+        if (!call) break;
+        turn.subagentCalls.delete(callId);
+        if (call.agent_id && !d.message?.isError) {
           const target = knownChildren.get(call.agent_id);
           if (target?.mode === 'continuable') openChild(target);
         }
-        const started = /started subagent ([0-9a-f-]{36})/i.exec(text);
+        const parts = Array.isArray(d.message?.content) ? d.message.content : null;
+        let text = '';
+        if (parts) {
+          for (let i = 0; i < parts.length; i++) {
+            if (i > 0) text += ' ';
+            text += parts[i]?.text ?? '';
+          }
+        }
+        const started = STARTED_SUBAGENT_RE.exec(text);
         const child = started ? turn.children.get(started[1]) : null;
-        if (call && child) { child.cp.task = String(call.prompt ?? call.description ?? '').replace(/\s+/g, ' ').trim().slice(0, 140); emitRow(child, true); }
+        if (child) { child.cp.task = String(call.prompt ?? call.description ?? '').replace(WHITESPACE_RUN_RE, ' ').trim().slice(0, 140); emitRow(child, true); }
         break;
       }
       case 'user/message': {
@@ -269,10 +306,14 @@ export function createTurnOrchestrator(tctx) {
       // falls through
       case 'agent/inbox/spliced': {
         if (e.type === 'agent/inbox/spliced') fix.since = Date.now();
+        if (turn.children.size === 0) break;
+        let hasUnnoticed = false;
+        for (const child of turn.children.values()) { if (!child.noticed) { hasUnnoticed = true; break; } }
+        if (!hasUnnoticed) break;
         let hit = '';
         try { hit = JSON.stringify(d) ?? ''; } catch { hit = ''; }
-        if (!/Background subagent/.test(hit)) break;
-        for (const child of turn.children.values()) if (hit.includes(child.id)) child.noticed = true;
+        if (!hit.includes(BG_SUBAGENT_MARKER)) break;
+        for (const child of turn.children.values()) if (!child.noticed && hit.includes(child.id)) child.noticed = true;
         break;
       }
       default:
@@ -351,10 +392,14 @@ export function createTurnOrchestrator(tctx) {
       for (const frame of settlePlan(null)) emit(frame);
       return false;
     }
-    const cards = [...projector.tools.values()].filter(x => x.calledAt >= (written.stepAt ?? 0) - 50 && x.card?.state === 'done').map(x => x.card);
+    const cards = [];
+    const minCalledAt = (written.stepAt ?? 0) - 50;
+    for (const x of projector.tools.values()) {
+      if (x.calledAt >= minCalledAt && x.card?.state === 'done') cards.push(x.card);
+    }
     const summary = evidence?.receipt
       ? 'Verified ' + evidence.receipt.path + (evidence.receipt.line === undefined ? ' with Read.' : ' at line ' + evidence.receipt.line + '.')
-      : stepSummary(cards, String(written.step ?? '').split(/\n\s*\n/).filter(Boolean).at(-1) ?? String(written.step ?? ''));
+      : stepSummary(cards, String(written.step ?? '').split(BLANK_LINE_SPLIT_RE).filter(Boolean).at(-1) ?? String(written.step ?? ''));
     plans.update(chatId, p => {
       const step = p.steps[at];
       step.state = 'done';
@@ -399,17 +444,25 @@ export function createTurnOrchestrator(tctx) {
       try {
         if (turn.finished || turn.parentOpen || turn.advancing || (getUpdatePaused() && !turn.stopping)) return;
         if (turn.steerAdmissions.size || turn.pendingSteers.size) { armSettle(); return; }
-        const open = [...turn.children.values()];
-        if (open.some(c => !c.done)) return;
+        if (hasActiveChild()) return;
         if (!turn.stopping) {
-          if (open.some(c => !c.noticed && Date.now() - c.endedAt < 8000)) { armSettle(); return; }
+          if (turn.children.size > 0) {
+            const now = Date.now();
+            for (const c of turn.children.values()) {
+              if (!c.noticed && now - c.endedAt < 8000) { armSettle(); return; }
+            }
+          }
           const current = await goalGet();
-          if (turn.finished || turn.parentOpen || [...turn.children.values()].some(c => !c.done)) return;
+          if (turn.finished || turn.parentOpen || hasActiveChild()) return;
           if (turn.pendingSteers.size) { armSettle(); return; }
           if (current && current.phase === 'active' && current.activation === 'armed') { turn.settleTimer = after(700, armSettle); return; }
           if (fix.waiting) { turn.settleTimer = after(300, armSettle); return; }
           if (!turn.goalRun && !turn.stopping && projector.ended?.kind === 'completed') {
-            const others = [...chats.values()].map(x => x.turn).filter(t => t && t !== turn && !t.finished && t.fix).map(t => ({ texts: t.fix.texts, since: t.fix.since }));
+            const others = [];
+            for (const x of chats.values()) {
+              const t = x.turn;
+              if (t && t !== turn && !t.finished && t.fix) others.push({ texts: t.fix.texts, since: t.fix.since });
+            }
             const got = toolMarkers.take({ texts: fix.texts, since: fix.since }, others);
             if (got?.ambiguous) log(`agent · ${chatId}: a tool-call marker fits more than one running chat; acted on by none (${got.ambiguous.key})`);
             else if (got?.marker) {
@@ -452,7 +505,8 @@ export function createTurnOrchestrator(tctx) {
           if (turn.research && !turn.stopping) {
             const r = turn.research;
             if (r.waitingStart) { turn.settleTimer = after(300, armSettle); return; }
-            const opened = [...projector.tools.values()].filter(x => x.card?.name === 'web_fetch' && x.card.state === 'done').length;
+            let opened = 0;
+            for (const x of projector.tools.values()) if (x.card?.name === 'web_fetch' && x.card.state === 'done') opened++;
             const prompt = r.phase === 'write' ? null : (opened < 2 && !r.nudged) ? RESEARCH_NUDGE : researchWritePrompt(researchTopic);
             if (prompt) {
               if (prompt !== RESEARCH_NUDGE) { r.phase = 'write'; setHideDeltas(false); written.all = ''; reporter.set({ phase: 'waiting', code: 'research-writing', text: 'Writing the answer…', key: 'Writing the answer…', values: [], args: {} }); } else r.nudged = true;

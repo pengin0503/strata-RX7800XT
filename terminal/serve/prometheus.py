@@ -5,6 +5,7 @@ same dict the JSON /metrics returns) plus three latency histograms observed when
 What vLLM has no name for is the JSON's own facts under `strata:`, named after the JSON's keys (live.tok_s ->
 strata:live_tok_s, totals.decode_ms -> strata:totals_decode_seconds_total, hardware.gpu_util -> strata:gpu_util), so
 the two formats say the same thing and a panel can be moved from the Monitor tab to Grafana by its key."""
+import bisect
 import math
 import threading
 
@@ -12,6 +13,27 @@ import threading
 BUCKETS = (0.001, 0.005, 0.01, 0.02, 0.04, 0.06, 0.08, 0.1, 0.25, 0.5, 0.75, 1.0, 2.5, 5.0, 7.5, 10.0, 20.0, 40.0,
            80.0, 160.0, 640.0, 2560.0)
 CONTENT_TYPE = "text/plain; version=0.0.4; charset=utf-8"
+
+_NUM_BUCKETS = len(BUCKETS)
+_BUCKET_LE_SUFFIXES = tuple(f',le="{b}"' for b in BUCKETS)
+_BUSY_STATES = frozenset(("reading", "generating"))
+_LIVE_STATE_LABELS = tuple((s, f',state="{s}"') for s in ("unloaded", "idle", "reading", "generating"))
+_SLOT_STATE_LABELS = tuple((s, f',state="{s}"') for s in ("idle", "reading", "generating"))
+_HIST_SPECS = (
+    ("vllm:time_to_first_token_seconds", "ttft", "Time to the first token."),
+    ("vllm:inter_token_latency_seconds", "itl", "Time between two tokens."),
+    ("vllm:e2e_request_latency_seconds", "e2e", "A request from start to end."),
+)
+_GPU_METRICS = (
+    ("gpu_util", "util", "GPU busy, percent (hardware.gpu_util)."),
+    ("gpu_mem_used_bytes", "mem_used", "GPU memory in use (hardware.gpu_mem_used)."),
+    ("gpu_mem_total_bytes", "mem_total", "GPU memory (hardware.gpu_mem_total)."),
+    ("gpu_temp_celsius", "temp", "GPU temperature (hardware.gpu_temp)."),
+    ("gpu_power_watts", "power", "GPU power draw (hardware.gpu_power)."),
+)
+_MODEL_ESCAPE_TABLE = str.maketrans({"\\": "\\\\", '"': '\\"', "\n": "\\n", "\r": ""})
+_isfinite = math.isfinite
+_bisect_left = bisect.bisect_left
 
 
 def wants_prometheus(accept: str, query: str) -> bool:
@@ -22,17 +44,18 @@ def wants_prometheus(accept: str, query: str) -> bool:
 
 class Histogram:
     def __init__(self):
-        self.counts = [0] * len(BUCKETS)
+        self.counts = [0] * _NUM_BUCKETS
         self.sum = 0.0
         self.n = 0
 
     def observe(self, v: float, times: int = 1):
         if (v is None or isinstance(v, bool) or not isinstance(v, (int, float))
-                or not math.isfinite(v) or v < 0 or times <= 0):
+                or not _isfinite(v) or v < 0 or times <= 0):
             return
-        for i, b in enumerate(BUCKETS):
-            if v <= b:
-                self.counts[i] += times
+        idx = _bisect_left(BUCKETS, v)
+        counts = self.counts
+        for i in range(idx, _NUM_BUCKETS):
+            counts[i] += times
         self.sum += v * times
         self.n += times
 
@@ -59,22 +82,23 @@ class Latencies:
 
 
 def _num(v, default=0):
-    return v if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) else default
+    return v if isinstance(v, (int, float)) and not isinstance(v, bool) and _isfinite(v) else default
 
 
 def render(m: dict, lat: dict) -> str:
     """The text for one scrape.  `m` is Service.metrics(), `lat` Latencies.snapshot()."""
-    model = (str((m.get("engine") or {}).get("model") or "strata")
-             .replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n").replace("\r", ""))
+    eng = m.get("engine") or {}
+    model = str(eng.get("model") or "strata").translate(_MODEL_ESCAPE_TABLE)
     lab = f'model_name="{model}"'
     live, totals = m.get("live") or {}, m.get("totals") or {}
     out = []
+    append = out.append
 
     def metric(name, kind, help_, value):
-        out.append(f"# HELP {name} {help_}\n# TYPE {name} {kind}\n{name}{{{lab}}} {value}")
+        append(f"# HELP {name} {help_}\n# TYPE {name} {kind}\n{name}{{{lab}}} {value}")
 
-    busy = live.get("state") in ("reading", "generating")
-    ctx = _num((m.get("engine") or {}).get("max_context"), 0)
+    busy = live.get("state") in _BUSY_STATES
+    ctx = _num(eng.get("max_context"), 0)
     used = _num(live.get("prompt_tokens")) + _num(live.get("generated")) if busy else 0
     # "parallel": live.running / live.waiting count the requests together (waiting: for a slot or the control lines)
     metric("vllm:num_requests_running", "gauge", "Requests reading their prompt or generating.",
@@ -83,12 +107,12 @@ def render(m: dict, lat: dict) -> str:
            _num(live.get("queued")) + _num(live.get("waiting")))
     metric("vllm:kv_cache_usage_perc", "gauge", "The running request's share of the context (1 = full).",
            round(min(1.0, max(0.0, used / ctx)), 4) if ctx > 0 else 0)
-    metric("vllm:prompt_tokens_total", "counter", "Prompt tokens of the finished requests.",
-           _num(totals.get("prompt_tokens")))
+    prompt_tokens = _num(totals.get("prompt_tokens"))
+    metric("vllm:prompt_tokens_total", "counter", "Prompt tokens of the finished requests.", prompt_tokens)
     metric("vllm:generation_tokens_total", "counter", "Generated tokens.", _num(totals.get("output_tokens")))
     metric("vllm:request_success_total", "counter", "Finished requests.", _num(totals.get("requests")))
     metric("vllm:prefix_cache_queries_total", "counter", "Prompt tokens looked up in the prompt cache.",
-           _num(totals.get("prompt_tokens")))
+           prompt_tokens)
     metric("vllm:prefix_cache_hits_total", "counter", "Prompt tokens the prompt cache already held.",
            _num(totals.get("reused")))
     metric("vllm:spec_decode_num_draft_tokens_total", "counter", "MTP draft tokens offered.",
@@ -96,15 +120,14 @@ def render(m: dict, lat: dict) -> str:
     metric("vllm:spec_decode_num_accepted_tokens_total", "counter", "MTP draft tokens accepted.",
            _num(totals.get("drafts_accepted")))
     metric("vllm:num_preemptions_total", "counter", "Preempted requests (Strata does not preempt).", 0)
-    for name, key, help_ in (("vllm:time_to_first_token_seconds", "ttft", "Time to the first token."),
-                             ("vllm:inter_token_latency_seconds", "itl", "Time between two tokens."),
-                             ("vllm:e2e_request_latency_seconds", "e2e", "A request from start to end.")):
+    for name, key, help_ in _HIST_SPECS:
         counts, total, n = lat[key]
-        out.append(f"# HELP {name} {help_}\n# TYPE {name} histogram")
-        for b, c in zip(BUCKETS, counts):
-            out.append(f'{name}_bucket{{{lab},le="{b}"}} {c}')
-        out.append(f'{name}_bucket{{{lab},le="+Inf"}} {n}')
-        out.append(f"{name}_sum{{{lab}}} {round(total, 6)}\n{name}_count{{{lab}}} {n}")
+        append(f"# HELP {name} {help_}\n# TYPE {name} histogram")
+        bucket_prefix = f"{name}_bucket{{{lab}"
+        for le_suffix, c in zip(_BUCKET_LE_SUFFIXES, counts):
+            append(f"{bucket_prefix}{le_suffix}}} {c}")
+        append(f'{bucket_prefix},le="+Inf"}} {n}')
+        append(f"{name}_sum{{{lab}}} {round(total, 6)}\n{name}_count{{{lab}}} {n}")
     strata(m, out, lab)
     return "\n".join(out) + "\n"
 
@@ -116,28 +139,36 @@ def strata(m: dict, out: list, lab: str):
     reqs = m.get("requests") or []
 
     typed = set()
+    append = out.append
 
     def metric(name, kind, help_, value, labels=""):
-        if not isinstance(value, (int, float)) or isinstance(value, bool) or not math.isfinite(value):
+        if not isinstance(value, (int, float)) or isinstance(value, bool) or not _isfinite(value):
             return                                       # unknown here (no GPU telemetry, an older engine): no sample
         if name not in typed:                            # one HELP / TYPE per family, before its first sample
             typed.add(name)
-            out.append(f"# HELP strata:{name} {help_}\n# TYPE strata:{name} {kind}")
-        out.append(f"strata:{name}{{{lab}{labels}}} {value}")
+            append(f"# HELP strata:{name} {help_}\n# TYPE strata:{name} {kind}")
+        append(f"strata:{name}{{{lab}{labels}}} {value}")
 
-    for state in ("unloaded", "idle", "reading", "generating"):
-        metric("live_state", "gauge", "1 for what the engine is doing (live.state).", int(live.get("state") == state),
-               f',state="{state}"')
+    cur_state = live.get("state")
+    for state, state_label in _LIVE_STATE_LABELS:
+        metric("live_state", "gauge", "1 for what the engine is doing (live.state).", int(cur_state == state),
+               state_label)
     metric("live_tok_s", "gauge", "Decode rate over the last seconds (live.tok_s).", live.get("tok_s") or 0)
     metric("live_prefill_tok_s_mean", "gauge", "Prompt reading rate of the running request (live.prefill_tok_s_mean).",
            live.get("prefill_tok_s_mean") or 0)
     metric("live_prompt_read", "gauge", "Prompt tokens read so far by the running request (live.prompt_read).",
            live.get("prompt_read") or 0)
-    for state in ("idle", "reading", "generating"):
-        slots = live.get("slots")
-        if isinstance(slots, list) and slots:
+    slots = live.get("slots")
+    if isinstance(slots, list) and slots:
+        slot_counts = {"idle": 0, "reading": 0, "generating": 0}
+        for x in slots:
+            if isinstance(x, dict):
+                st = x.get("state")
+                if st in slot_counts:
+                    slot_counts[st] += 1
+        for state, state_label in _SLOT_STATE_LABELS:
             metric("live_slots", "gauge", "The batch slots in each state (live.slots).",
-                   sum(1 for x in slots if isinstance(x, dict) and x.get("state") == state), f',state="{state}"')
+                   slot_counts[state], state_label)
     metric("engine_max_context", "gauge", "The engine's context (engine.max_context).", eng.get("max_context"))
     metric("totals_prompt_seconds_total", "counter", "Time spent reading prompts (totals.prompt_ms).",
            round((totals.get("prompt_ms") or 0) / 1000, 3))
@@ -151,13 +182,10 @@ def strata(m: dict, out: list, lab: str):
     gpus = hw.get("gpus") or ([{"index": 0, "util": hw.get("gpu_util"), "mem_used": hw.get("gpu_mem_used"),
                                 "mem_total": hw.get("gpu_mem_total"), "temp": hw.get("gpu_temp"),
                                 "power": hw.get("gpu_power")}] if hw.get("gpu_util") is not None else [])
-    for name, key, help_ in (("gpu_util", "util", "GPU busy, percent (hardware.gpu_util)."),
-                             ("gpu_mem_used_bytes", "mem_used", "GPU memory in use (hardware.gpu_mem_used)."),
-                             ("gpu_mem_total_bytes", "mem_total", "GPU memory (hardware.gpu_mem_total)."),
-                             ("gpu_temp_celsius", "temp", "GPU temperature (hardware.gpu_temp)."),
-                             ("gpu_power_watts", "power", "GPU power draw (hardware.gpu_power).")):
-        for g in gpus:                                   # a family's samples together, one per card
-            metric(name, "gauge", help_, g.get(key), f',gpu="{g.get("index")}"')
+    gpu_labels = tuple(f',gpu="{g.get("index")}"' for g in gpus)
+    for name, key, help_ in _GPU_METRICS:
+        for g, g_lab in zip(gpus, gpu_labels):           # a family's samples together, one per card
+            metric(name, "gauge", help_, g.get(key), g_lab)
     metric("cpu", "gauge", "CPU busy, percent (hardware.cpu).", hw.get("cpu"))
     metric("ram_used_bytes", "gauge", "RAM in use (hardware.ram_used).", hw.get("ram_used"))
     metric("ram_total_bytes", "gauge", "RAM (hardware.ram_total).", hw.get("ram_total"))

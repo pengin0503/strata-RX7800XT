@@ -118,7 +118,7 @@ bool read_proc_file(const fs::path& path, std::string& out) {
     FdGuard fg{open_readonly_eintr(path.c_str())};
     if (fg.fd < 0) return false;
     out.clear();
-    out.reserve(4096);
+    if (out.capacity() < 4096) out.reserve(4096);
     char buf[4096];
     for (;;) {
         const ssize_t n = ::read(fg.fd, buf, sizeof buf);
@@ -139,7 +139,7 @@ bool read_proc_file(const fs::path& path, std::string& out) {
     std::ifstream in(path, std::ios::binary);
     if (!in) return false;
     out.clear();
-    out.reserve(4096);
+    if (out.capacity() < 4096) out.reserve(4096);
     char buf[4096];
     while (in.read(buf, sizeof buf) || in.gcount() > 0) {
         const size_t n = static_cast<size_t>(in.gcount());
@@ -157,6 +157,7 @@ bool read_proc_file(const fs::path& path, std::string& out) {
 std::optional<uint64_t> meminfo_kb_bytes(std::istream& meminfo, std::string_view wanted) {
     std::optional<uint64_t> result;
     std::string line;
+    line.reserve(128);
     while (std::getline(meminfo, line)) {
         if (!parse_kb_line(line, wanted, result)) return {};
     }
@@ -166,8 +167,7 @@ std::optional<uint64_t> meminfo_kb_bytes(std::istream& meminfo, std::string_view
 
 // Single-pass extraction of MemAvailable and MemTotal from /proc/meminfo (zero per-line heap allocs).
 bool read_meminfo_avail_total(const std::string& path, std::optional<uint64_t>& available,
-                              std::optional<uint64_t>& total) {
-    std::string text;
+                              std::optional<uint64_t>& total, std::string& text) {
     if (!read_proc_file(path, text)) {
         available.reset();
         total.reset();
@@ -238,8 +238,7 @@ Value read_value(const fs::path& path) {
 // The reclaimable file cache of one group, from its memory.stat, in the two forms the guard uses
 // (cache_credit_from_stat in the header has the rules).  A memory.stat that is missing gives no credit - not an
 // unknown sample.
-CacheCredit reclaimable_cache(const fs::path& dir, uint64_t current, bool v1) {
-    std::string text;
+CacheCredit reclaimable_cache(const fs::path& dir, uint64_t current, bool v1, std::string& text) {
     if (!read_proc_file(dir / "memory.stat", text)) return {};
     return cache_credit_from_stat(text, current, v1);
 }
@@ -257,9 +256,10 @@ struct CgroupScan {
 
 // `dirs` runs from the top visible group down to the process's own.  False when a file that is there cannot be used.
 bool scan_levels(const std::vector<fs::path>& dirs, const char* const* limit_names, size_t n_limits,
-                 const char* current_name, bool v1, CgroupScan& out) {
+                 const char* current_name, bool v1, CgroupScan& out, std::string& scratch) {
     constexpr size_t kMaxLimitNames = 2;
     if (n_limits > kMaxLimitNames) return false;
+    if (!dirs.empty() && n_limits > 0) out.limits.reserve(out.limits.size() + dirs.size() * n_limits);
     for (size_t i = 0; i < dirs.size(); ++i) {
         const Value current = read_value(dirs[i] / current_name);
         std::array<Value, kMaxLimitNames> limits{};
@@ -276,7 +276,7 @@ bool scan_levels(const std::vector<fs::path>& dirs, const char* const* limit_nam
             continue;                          // no memory controller at this level (e.g. the host's root group)
         }
         out.any_files = true;
-        const CacheCredit credit = reclaimable_cache(dirs[i], current.n, v1);
+        const CacheCredit credit = reclaimable_cache(dirs[i], current.n, v1, scratch);
         if (i == 0) { out.root_current = current.n; out.root_credit = credit.inactive; }
         for (size_t k = 0; k < n_limits; ++k) {
             const Value& v = limits[k];
@@ -293,22 +293,27 @@ bool scan_levels(const std::vector<fs::path>& dirs, const char* const* limit_nam
 // the mount, so the deepest one that exists (at worst the mount itself) is the nearest group we can read.
 bool group_dirs(const fs::path& root, std::string_view group, std::vector<fs::path>& dirs) {
     dirs.clear();
-    std::vector<std::string_view> names;
-    while (!group.empty()) {
-        const size_t slash = group.find('/');
-        const std::string_view part = slash == std::string_view::npos ? group : group.substr(0, slash);
-        if (slash == std::string_view::npos) group = {};
-        else group.remove_prefix(slash + 1);
+    size_t depth = 0;
+    for (std::string_view rem = group; !rem.empty();) {
+        const size_t slash = rem.find('/');
+        const std::string_view part = slash == std::string_view::npos ? rem : rem.substr(0, slash);
+        if (slash == std::string_view::npos) rem = {};
+        else rem.remove_prefix(slash + 1);
         if (part.empty()) continue;
         if (part == "." || part == "..") return false;   // never walk out of the mount, nor trust a path that tries
-        names.push_back(part);
+        ++depth;
     }
     std::error_code ec;
     if (!fs::is_directory(root, ec)) return true;   // nothing mounted: no cgroup terms
-    dirs.reserve(names.size() + 1);
+    dirs.reserve(depth + 1);
     dirs.push_back(root);
     fs::path at = root;
-    for (const std::string_view part : names) {
+    for (std::string_view rem = group; !rem.empty();) {
+        const size_t slash = rem.find('/');
+        const std::string_view part = slash == std::string_view::npos ? rem : rem.substr(0, slash);
+        if (slash == std::string_view::npos) rem = {};
+        else rem.remove_prefix(slash + 1);
+        if (part.empty()) continue;
         at /= part;
         if (!fs::is_directory(at, ec)) break;
         dirs.push_back(at);
@@ -316,7 +321,7 @@ bool group_dirs(const fs::path& root, std::string_view group, std::vector<fs::pa
     return true;
 }
 
-bool scan_cgroups(const MemoryProbePaths& paths, CgroupScan& out) {
+bool scan_cgroups(const MemoryProbePaths& paths, CgroupScan& out, std::string& scratch) {
     std::optional<std::string_view> v2_group, v1_group;
     std::string groups_text;
     if (!read_proc_file(paths.self_cgroup, groups_text)) {
@@ -345,15 +350,16 @@ bool scan_cgroups(const MemoryProbePaths& paths, CgroupScan& out) {
         }
     }
     std::vector<fs::path> dirs;
+    dirs.reserve(8);
     if (v2_group) {
         if (!group_dirs(paths.cgroup_root, *v2_group, dirs)) return false;
         static const char* const names[] = {"memory.max", "memory.high"};
-        if (!scan_levels(dirs, names, 2, "memory.current", false, out)) return false;
+        if (!scan_levels(dirs, names, 2, "memory.current", false, out, scratch)) return false;
     }
     if (!out.any_files && v1_group) {   // cgroup v1: the memory controller's own tree
         if (!group_dirs(fs::path(paths.cgroup_root) / "memory", *v1_group, dirs)) return false;
         static const char* const names[] = {"memory.limit_in_bytes"};
-        if (!scan_levels(dirs, names, 1, "memory.usage_in_bytes", true, out)) return false;
+        if (!scan_levels(dirs, names, 1, "memory.usage_in_bytes", true, out, scratch)) return false;
     }
     return true;
 }
@@ -488,8 +494,8 @@ uint64_t zfs_arc_reclaimable_from_text(const std::string& arcstats) {
     return *size - *c_min;
 }
 
-uint64_t zfs_arc_reclaimable_bytes(const std::string& path) {
-    std::string text;
+namespace {
+uint64_t zfs_arc_reclaimable_bytes_with_scratch(const std::string& path, std::string& text) {
     if (!read_proc_file(path, text)) return 0;
     const uint64_t b = zfs_arc_reclaimable_from_text(text);
     static std::atomic<bool> said{false};
@@ -497,6 +503,12 @@ uint64_t zfs_arc_reclaimable_bytes(const std::string& path) {
         std::fprintf(stderr, "[strata] memory: %.1f GiB of the ZFS ARC is counted as available RAM (ZFS gives it back when "
                              "programs need it; #5519)\n", static_cast<double>(b) / static_cast<double>(uint64_t(1) << 30));
     return b;
+}
+} // namespace
+
+uint64_t zfs_arc_reclaimable_bytes(const std::string& path) {
+    std::string text;
+    return zfs_arc_reclaimable_bytes_with_scratch(path, text);
 }
 
 std::optional<uint64_t> conversation_mem_available(std::istream& meminfo) {
@@ -507,12 +519,14 @@ void set_memory_limit_bytes(uint64_t bytes) { g_memory_limit_bytes.store(bytes, 
 uint64_t memory_limit_bytes() { return g_memory_limit_bytes.load(std::memory_order_relaxed); }
 
 std::optional<HostMemoryReading> sample_host_memory(const MemoryProbePaths& paths, uint64_t explicit_limit) {
+    std::string scratch;
+    scratch.reserve(4096);
     std::optional<uint64_t> available, total;
-    if (!read_meminfo_avail_total(paths.meminfo, available, total)) return {};
-    if (const uint64_t arc = zfs_arc_reclaimable_bytes(paths.zfs_arcstats); arc > 0)   // #5519: the ZFS ARC gives its share back
+    if (!read_meminfo_avail_total(paths.meminfo, available, total, scratch)) return {};
+    if (const uint64_t arc = zfs_arc_reclaimable_bytes_with_scratch(paths.zfs_arcstats, scratch); arc > 0)   // #5519: the ZFS ARC gives its share back
         available = sat_add(*available, arc);
     CgroupScan cg;
-    if (!scan_cgroups(paths, cg)) {
+    if (!scan_cgroups(paths, cg, scratch)) {
         // Without an operator cap the cgroup files are only an extra: the guard falls back to MemAvailable alone (what
         // 0.1.41 used), once-warned.  With a cap the usage cannot be told, so the sample stays unknown.
         if (explicit_limit != 0) return {};
@@ -524,9 +538,8 @@ std::optional<HostMemoryReading> sample_host_memory(const MemoryProbePaths& path
     }
     std::optional<uint64_t> own_mapped;
     if (!cg.limits.empty()) {   // only a limit can use it
-        std::string text;
-        if (read_proc_file(paths.self_status, text)) {
-            own_mapped = own_evictable_mapped_bytes(text, locked_own_file_bytes());
+        if (read_proc_file(paths.self_status, scratch)) {
+            own_mapped = own_evictable_mapped_bytes(scratch, locked_own_file_bytes());
         }
     }
     return combine(available, total, cg, explicit_limit, mem_credit_inactive_only(std::getenv("STRATA_MEM_CREDIT_INACTIVE")), own_mapped);

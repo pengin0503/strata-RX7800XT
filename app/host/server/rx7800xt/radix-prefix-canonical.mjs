@@ -51,12 +51,25 @@ const DEFAULT_VOLATILE_BLOCK_PATTERNS = Object.freeze([
 const DIAGNOSTIC_LINE_RE =
   /(?:error|exception|traceback|assertionerror|failed|fail\b|fatal|panic|segfault|exit\s+code\s+[1-9]|\b[a-zA-Z0-9_./-]+\.(?:mjs|js|ts|tsx|py|cpp|hpp|c|h|rs|java|cs):\d+)/i;
 
+const CRLF_OR_CR_RE = /\r\n?/g;
+const EXCESS_NEWLINES_RE = /\n{3,}/g;
+const DETERMINISTIC_TOKEN_RE =
+  /[\u3040-\u30ff\u3400-\u9fff]|[A-Za-z0-9_]+|[^\sA-Za-z0-9_\u3040-\u30ff\u3400-\u9fff]+|\s+/g;
+
+function lexCompare(a, b) {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
 export function sha256Hex(input) {
   return createHash('sha256').update(typeof input === 'string' ? input : String(input ?? ''), 'utf8').digest('hex');
 }
 
+const EMPTY_TOOLS_HASH = sha256Hex('[]');
+
 export function normalizeLineEndings(text) {
-  return String(text ?? '').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+  const s = typeof text === 'string' ? text : String(text ?? '');
+  if (!s.includes('\r')) return s;
+  return s.replace(CRLF_OR_CR_RE, '\n');
 }
 
 export function resolveEnvFingerprintString(envFingerprint) {
@@ -72,49 +85,59 @@ export function resolveEnvFingerprintString(envFingerprint) {
  * Recursively sorts object keys lexicographically and serializes to canonical JSON.
  * Handles arrays deterministically; optionally sorts JSON-Schema `required` string arrays.
  */
-export function canonicalizeValue(value, options = {}) {
-  const { sortSchemaRequired = true, parentKey = '', _seen = null } =
-    options && typeof options === 'object' ? options : {};
+function canonicalizeValueInternal(value, sortSchemaRequired, parentKey, seen) {
   if (value === null || value === undefined) return value;
-  if (typeof value === 'number') {
+  const type = typeof value;
+  if (type === 'number') {
     return Number.isFinite(value) ? value : null;
   }
-  if (typeof value === 'bigint') return value.toString();
-  if (typeof value !== 'object') return value;
+  if (type === 'bigint') return value.toString();
+  if (type !== 'object') return value;
   if (value instanceof Date) {
     return Number.isFinite(value.getTime()) ? value.toISOString() : null;
   }
 
-  const seen = _seen ?? new WeakSet();
-  if (seen.has(value)) return '[Circular]';
-  seen.add(value);
+  const activeSeen = seen ?? new WeakSet();
+  if (activeSeen.has(value)) return '[Circular]';
+  activeSeen.add(value);
 
   try {
     if (Array.isArray(value)) {
-      const mapped = value.map((item) =>
-        canonicalizeValue(item, { sortSchemaRequired, _seen: seen }),
-      );
-      if (
-        sortSchemaRequired &&
-        parentKey === 'required' &&
-        mapped.every((item) => typeof item === 'string')
-      ) {
-        return [...mapped].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+      const len = value.length;
+      const mapped = new Array(len);
+      let allStrings = sortSchemaRequired && parentKey === 'required';
+      for (let i = 0; i < len; i++) {
+        const item = canonicalizeValueInternal(value[i], sortSchemaRequired, '', activeSeen);
+        mapped[i] = item;
+        if (allStrings && typeof item !== 'string') {
+          allStrings = false;
+        }
+      }
+      if (allStrings && len > 1) {
+        mapped.sort(lexCompare);
       }
       return mapped;
     }
 
     const sorted = {};
-    const keys = Object.keys(value).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
-    for (const key of keys) {
+    const keys = Object.keys(value);
+    if (keys.length > 1) keys.sort(lexCompare);
+    for (let i = 0; i < keys.length; i++) {
+      const key = keys[i];
       const v = value[key];
       if (v === undefined || typeof v === 'function' || typeof v === 'symbol') continue;
-      sorted[key] = canonicalizeValue(v, { sortSchemaRequired, parentKey: key, _seen: seen });
+      sorted[key] = canonicalizeValueInternal(v, sortSchemaRequired, key, activeSeen);
     }
     return sorted;
   } finally {
-    seen.delete(value);
+    activeSeen.delete(value);
   }
+}
+
+export function canonicalizeValue(value, options = {}) {
+  const { sortSchemaRequired = true, parentKey = '', _seen = null } =
+    options && typeof options === 'object' ? options : {};
+  return canonicalizeValueInternal(value, sortSchemaRequired, parentKey, _seen);
 }
 
 export function canonicalJsonStringify(value, options = {}) {
@@ -137,30 +160,39 @@ export function canonicalizeTools(tools = []) {
     return {
       tools: [],
       canonicalJson: '[]',
-      hash: sha256Hex('[]'),
+      hash: EMPTY_TOOLS_HASH,
     };
   }
 
-  const normalized = tools.map((tool) => {
-    const canonicalObj = canonicalizeValue(tool, { sortSchemaRequired: true });
+  const len = tools.length;
+  const normalized = new Array(len);
+  for (let i = 0; i < len; i++) {
+    const canonicalObj = canonicalizeValueInternal(tools[i], true, '', null);
     const serialized = JSON.stringify(canonicalObj);
-    return {
+    normalized[i] = {
       name: extractToolName(canonicalObj),
       canonicalObj,
-      serialized,
+      serialized: serialized === undefined ? 'null' : serialized,
     };
-  });
+  }
 
-  normalized.sort((a, b) => {
-    if (a.name < b.name) return -1;
-    if (a.name > b.name) return 1;
-    if (a.serialized < b.serialized) return -1;
-    if (a.serialized > b.serialized) return 1;
-    return 0;
-  });
+  if (len > 1) {
+    normalized.sort((a, b) => {
+      if (a.name < b.name) return -1;
+      if (a.name > b.name) return 1;
+      if (a.serialized < b.serialized) return -1;
+      if (a.serialized > b.serialized) return 1;
+      return 0;
+    });
+  }
 
-  const sortedTools = normalized.map((item) => item.canonicalObj);
-  const canonicalJson = JSON.stringify(sortedTools);
+  const sortedTools = new Array(len);
+  const serializedParts = new Array(len);
+  for (let i = 0; i < len; i++) {
+    sortedTools[i] = normalized[i].canonicalObj;
+    serializedParts[i] = normalized[i].serialized;
+  }
+  const canonicalJson = `[${serializedParts.join(',')}]`;
   return {
     tools: sortedTools,
     canonicalJson,
@@ -188,12 +220,15 @@ export function extractAndDeferVolatileMetadata(text, options = {}) {
     re.lastIndex = 0;
   };
 
+  const hasAngleBracket = stable.includes('<');
   for (let i = 0; i < DEFAULT_VOLATILE_BLOCK_PATTERNS.length; i++) {
+    if (i < 4 && !hasAngleBracket) continue;
     applyPattern(DEFAULT_VOLATILE_BLOCK_PATTERNS[i]);
   }
 
   if (Array.isArray(extraPatterns) && extraPatterns.length > 0) {
-    for (const pattern of extraPatterns) {
+    for (let i = 0; i < extraPatterns.length; i++) {
+      const pattern = extraPatterns[i];
       if (!(pattern instanceof RegExp)) continue;
       const re = pattern.flags.includes('g')
         ? pattern
@@ -203,7 +238,10 @@ export function extractAndDeferVolatileMetadata(text, options = {}) {
   }
 
   // Collapse excess blank lines left behind by stripped volatile blocks deterministically.
-  stable = stable.replace(/\n{3,}/g, '\n\n').trim();
+  if (stable.includes('\n\n\n')) {
+    stable = stable.replace(EXCESS_NEWLINES_RE, '\n\n');
+  }
+  stable = stable.trim();
 
   const deferredSuffix =
     extracted.length > 0
@@ -242,8 +280,7 @@ export function canonicalizeSystemPrompt(systemPrompt, options = {}) {
 export function deterministicTokenize(text) {
   const normalized = normalizeLineEndings(text);
   if (!normalized) return [];
-  const rawUnits =
-    normalized.match(/[\u3040-\u30ff\u3400-\u9fff]|[A-Za-z0-9_]+|[^\sA-Za-z0-9_\u3040-\u30ff\u3400-\u9fff]+|\s+/g) ?? [];
+  const rawUnits = normalized.match(DETERMINISTIC_TOKEN_RE) ?? [];
   const tokens = new Array(rawUnits.length);
   for (let i = 0; i < rawUnits.length; i++) {
     const str = rawUnits[i];
@@ -266,27 +303,34 @@ export function toRadixUnits(tokens, chunkSize = DEFAULT_CHUNK_SIZE) {
     return { units: [], tailTokens: [] };
   }
   const size = parsePositiveInt(chunkSize, DEFAULT_CHUNK_SIZE);
+  const len = tokens.length;
   if (size === 1) {
-    return {
-      units: tokens.map((tok) => ({ key: tok, tokenCount: 1 })),
-      tailTokens: [],
-    };
+    const units = new Array(len);
+    for (let i = 0; i < len; i++) {
+      units[i] = { key: tokens[i], tokenCount: 1 };
+    }
+    return { units, tailTokens: [] };
   }
 
-  const alignedLen = Math.floor(tokens.length / size) * size;
-  const units = [];
-  for (let i = 0; i < alignedLen; i += size) {
-    const slice = tokens.slice(i, i + size);
+  const numChunks = Math.floor(len / size);
+  const alignedLen = numChunks * size;
+  const units = new Array(numChunks);
+  const chunkBuf = new Array(size);
+  const keyPrefix = `c${size}:`;
+  for (let i = 0, u = 0; i < alignedLen; i += size, u++) {
+    for (let k = 0; k < size; k++) {
+      chunkBuf[k] = tokens[i + k];
+    }
     const hash = createHash('sha256')
-      .update(slice.join(','), 'utf8')
+      .update(chunkBuf.join(','), 'utf8')
       .digest('hex')
       .slice(0, 16);
-    units.push({
-      key: `c${size}:${hash}`,
+    units[u] = {
+      key: `${keyPrefix}${hash}`,
       tokenCount: size,
-    });
+    };
   }
-  const tailTokens = alignedLen < tokens.length ? tokens.slice(alignedLen) : [];
+  const tailTokens = alignedLen < len ? tokens.slice(alignedLen) : [];
   return { units, tailTokens };
 }
 
@@ -320,32 +364,30 @@ export function compactToolOutputDeterministic(rawOutput, options = {}) {
   }
 
   const lines = normalized.split('\n');
-  const pickedIndices = new Set();
-
   const headCount = Math.min(safeHeadLines, lines.length);
-  for (let i = 0; i < headCount; i++) pickedIndices.add(i);
-
-  let diagCount = 0;
   const tailStart = Math.max(headCount, lines.length - safeTailLines);
-  for (let i = headCount; i < tailStart; i++) {
-    if (diagCount >= safeMaxDiag) break;
-    if (DIAGNOSTIC_LINE_RE.test(lines[i])) {
-      pickedIndices.add(i);
-      diagCount++;
-    }
-  }
-  for (let i = tailStart; i < lines.length; i++) pickedIndices.add(i);
-
-  const sortedIndices = Array.from(pickedIndices).sort((a, b) => a - b);
   const outParts = [];
   let prevIdx = -1;
-  for (const idx of sortedIndices) {
+
+  const emitLine = (idx) => {
     if (prevIdx !== -1 && idx > prevIdx + 1) {
       outParts.push(`... [${idx - prevIdx - 1} lines omitted] ...`);
     }
     outParts.push(lines[idx]);
     prevIdx = idx;
+  };
+
+  for (let i = 0; i < headCount; i++) emitLine(i);
+
+  let diagCount = 0;
+  for (let i = headCount; i < tailStart; i++) {
+    if (diagCount >= safeMaxDiag) break;
+    if (DIAGNOSTIC_LINE_RE.test(lines[i])) {
+      emitLine(i);
+      diagCount++;
+    }
   }
+  for (let i = tailStart; i < lines.length; i++) emitLine(i);
 
   const footer = spoolPath
     ? `\n[compacted: ${lines.length} lines, sha256=${sha256Hex(normalized).slice(0, 12)}, spool=${spoolPath}]`

@@ -99,10 +99,12 @@ bool ple_prefetch_overlap_on() {
 
 size_t ple_prefetch_lookahead() {
     size_t val = 8;
-    if (const char* v = std::getenv("STRATA_PLE_PREFETCH_LOOKAHEAD"); v != nullptr && v[0] != '\0') {
+    if (const char* v = std::getenv("STRATA_PLE_PREFETCH_LOOKAHEAD");
+        v != nullptr && v[0] >= '0' && v[0] <= '9') {
+        errno = 0;
         char* end = nullptr;
         const long long parsed = std::strtoll(v, &end, 10);
-        if (end != v && *end == '\0') {
+        if (errno == 0 && end != v && *end == '\0') {
             if (parsed < 1) val = 1;
             else if (parsed > 32) val = 32;
             else val = static_cast<size_t>(parsed);
@@ -390,6 +392,7 @@ struct RowCache {
     std::vector<uint8_t> next;            // per-set fill count (0..7), then 8 + CLOCK hand (0..7)
     mutable std::vector<uint8_t> ref_bits;// 1 byte per set = 8 reference bits for 8 ways
     uint64_t used = 0;
+    uint8_t simd_tier = 0;                // 0=scalar, 1=avx2, 2=avx512vl (cached once in init)
 
     void clear() {
         sets = 0;
@@ -422,6 +425,12 @@ struct RowCache {
         next.assign(static_cast<size_t>(sets), 0);
         ref_bits.assign(static_cast<size_t>(sets), 0);
         used = 0;
+#if STRATA_PLE_X86 && (defined(__GNUC__) || defined(__clang__))
+        const PleSimdCaps& caps = ple_simd_caps();
+        simd_tier = caps.avx512vl ? 2u : (caps.avx2 ? 1u : 0u);
+#else
+        simd_tier = 0u;
+#endif
     }
     static uint64_t mix(uint32_t r) noexcept {
         uint64_t x = r * 0x9E3779B97F4A7C15ull;
@@ -431,11 +440,10 @@ struct RowCache {
         const uint64_t h = mix(row);
         return static_cast<size_t>(set_mask != 0 ? (h & set_mask) : (h % sets));
     }
-    static uint32_t match_mask_8(const uint32_t* base_keys, uint32_t needle) noexcept {
+    uint32_t match_mask_8(const uint32_t* base_keys, uint32_t needle) const noexcept {
 #if STRATA_PLE_X86 && (defined(__GNUC__) || defined(__clang__))
-        const PleSimdCaps& caps = ple_simd_caps();
-        if (caps.avx512vl) return rowcache_match_mask_avx512(base_keys, needle);
-        if (caps.avx2)     return rowcache_match_mask_avx2(base_keys, needle);
+        if (simd_tier == 2u) return rowcache_match_mask_avx512(base_keys, needle);
+        if (simd_tier == 1u) return rowcache_match_mask_avx2(base_keys, needle);
 #endif
         uint32_t mask = 0;
         for (uint32_t w = 0; w < WAYS; ++w) {
@@ -1115,6 +1123,7 @@ struct PleReader::Impl {
     template<class Consume>
     void visit_resident(std::unique_lock<std::mutex>& lk, const uint32_t* rows, size_t n,
                         const uint8_t* src, uint32_t stride, size_t ahead, Consume consume) {
+        if (n == 0) return;
         const uint64_t limit = n_rows;
         const bool was_locked = lk.owns_lock();
         if (was_locked) lk.unlock();
@@ -1127,13 +1136,16 @@ struct PleReader::Impl {
                 hits += valid;
             }
         } else {
-            for (size_t i = 0; i < std::min(n, ahead); ++i)
+            const size_t pre_init = std::min(n, ahead);
+            for (size_t i = 0; i < pre_init; ++i)
                 if (rows[i] < limit) prefetch_row_lines(address(i), stride);
             const size_t ahead2 = ahead * 2;
+            const size_t l1_end = (n > ahead) ? (n - ahead) : 0;
+            const size_t l2_end = (n > ahead2) ? (n - ahead2) : 0;
             for (size_t i = 0; i < n; ++i) {
-                if (i + ahead < n && rows[i + ahead] < limit)
+                if (i < l1_end && rows[i + ahead] < limit)
                     prefetch_row_lines(address(i + ahead), stride);
-                if (i + ahead2 < n && rows[i + ahead2] < limit)
+                if (i < l2_end && rows[i + ahead2] < limit)
                     prefetch_row_lines_l2(address(i + ahead2), stride);
                 const bool valid = rows[i] < limit;
                 consume(i, valid ? address(i) : nullptr);
@@ -1156,24 +1168,26 @@ struct PleReader::Impl {
     void visit_direct_misses(const uint32_t* rows, size_t n, uint8_t* dst, bool can_join,
                              PleFlightJoin::Stage& joined, uint32_t& joined_count, MissSink emit) {
         const uint32_t rb = row_bytes;
+        const uint64_t limit = n_rows;
         size_t i = 0;
         stats.requests += n;
         constexpr size_t kCachePrefetchAhead = 4;
         const bool prefetch_cache = cache.sets != 0 && n > 1;
+        const size_t pre_end = (prefetch_cache && n > kCachePrefetchAhead) ? (n - kCachePrefetchAhead) : 0;
         if (prefetch_cache) {
             const size_t pre = std::min(n, kCachePrefetchAhead);
             for (size_t p = 0; p < pre; ++p) {
-                if (rows[p] < n_rows) cache.prefetch_set(rows[p]);
+                if (rows[p] < limit) cache.prefetch_set(rows[p]);
             }
         }
         try {
             for (; i < n; ++i, dst += rb) {
-                if (prefetch_cache && i + kCachePrefetchAhead < n) {
+                if (i < pre_end) {
                     const uint32_t next_row = rows[i + kCachePrefetchAhead];
-                    if (next_row < n_rows) cache.prefetch_set(next_row);
+                    if (next_row < limit) cache.prefetch_set(next_row);
                 }
                 const uint32_t row = rows[i];
-                if (row >= n_rows) { std::memset(dst, 0, rb); continue; }
+                if (row >= limit) { std::memset(dst, 0, rb); continue; }
                 if (const uint8_t* hit = cache.find(row)) {
                     std::memcpy(dst, hit, rb);
                     ++stats.cache_hits;
@@ -1664,8 +1678,7 @@ bool PleReader::open(const std::string& path, uint64_t table_offset, uint64_t n_
     // STRATA_PLE_RAM_NOPIN=1 (opt-in, default OFF): stream the full PLE table once into non-pinned RAM
     // (VirtualAlloc without VirtualLock on Windows to avoid ERROR_WORKING_SET_QUOTA 1453 on 32 GB hosts),
     // then close the file handle so inference performs zero SSD I/O and zero keepalive reads.
-    const char* nopin_env = std::getenv("STRATA_PLE_RAM_NOPIN");
-    const bool nopin_requested = nopin_env != nullptr && nopin_env[0] == '1';
+    const bool nopin_requested = env_flag_eq1("STRATA_PLE_RAM_NOPIN");
     std::string nopin_refusal;
     if (nopin_requested && total_bytes <= static_cast<uint64_t>((std::numeric_limits<size_t>::max)())) {
         uint64_t file_sz = 0u;
@@ -1903,13 +1916,20 @@ bool PleReader::prefetch_resident(const uint32_t* rows, size_t n) {
     std::unique_lock<std::mutex> lk(m.mu, std::defer_lock);
     if (m.shared) lk.lock();
     if (!m.ram_table || !m.error.empty() || !rows || n == 0 || n > 256) return false;
+    const uint8_t* const base = m.ram_table;
+    const uint64_t limit = m.n_rows;
+    const uint32_t rb = m.row_bytes;
+    const bool was_locked = lk.owns_lock();
+    if (was_locked) lk.unlock();
     size_t hits = 0;
     for (size_t i = 0; i < n; ++i) {
-        if (const uint8_t* row = ram_row_ptr(rows[i])) {
-            prefetch_row_lines(row, m.row_bytes);
+        const uint32_t row = rows[i];
+        if (row < limit) {
+            prefetch_row_lines(base + static_cast<uint64_t>(row) * rb, rb);
             ++hits;
         }
     }
+    if (was_locked) lk.lock();
     m.stats.requests += n;
     m.stats.cache_hits += hits;
     return true;
@@ -1968,6 +1988,7 @@ PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_
     if (n > UINT32_MAX) return reject("PleReader: more than UINT32_MAX rows in one issue");
     if (m.lookahead_ready && (!accept_hint || n < 4096 || n > COMPACT_MAX_ROWS)) m.clear_lookahead();
     if (m.cp2_table != nullptr) {
+        if (n == 0) return Ticket{id};
         const uint32_t rb = m.row_bytes, dim = m.cp2_dim;
         m.visit_resident(lk, rows, n, m.cp2_table, m.cp2_row_bytes, 8, [&](size_t i, const uint8_t* src) {
             uint8_t* dst = out_raw + i * rb;
@@ -1977,6 +1998,7 @@ PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_
         return Ticket{id};
     }
     if (m.ram_table != nullptr) {
+        if (n == 0) return Ticket{id};
         const uint32_t rb = m.row_bytes;
         m.visit_ram(lk, rows, n, [&](size_t i, const uint8_t* src) {
             if (src) std::memcpy(out_raw + i * rb, src, rb);

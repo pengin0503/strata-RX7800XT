@@ -70,10 +70,12 @@ export class RadixNode {
     this.parent = parent;
     const safeUnits = Array.isArray(units) ? units : [];
     this.units = safeUnits; // Array<{ key: number|string, tokenCount: number }>
-    this.tokenCount = safeUnits.reduce(
-      (acc, u) => acc + (Number.isFinite(u?.tokenCount) && u.tokenCount > 0 ? u.tokenCount : 0),
-      0
-    );
+    let tokenSum = 0;
+    for (let i = 0; i < safeUnits.length; i++) {
+      const tc = safeUnits[i]?.tokenCount;
+      if (Number.isFinite(tc) && tc > 0) tokenSum += tc;
+    }
+    this.tokenCount = tokenSum;
     this.children = new Map(); // first unit key -> RadixNode
     this.partialTails = []; // Array<Array<number|string>> for sub-chunk tails (< chunkSize)
     this.partialTailTokens = 0; // max cached tail token accounting on this node
@@ -119,11 +121,61 @@ function defaultIsMediaToken(token) {
   return token === null || token === undefined || token === -1;
 }
 
+const FALSEY_ENV_VALUES = new Set(['0', 'false', 'off', 'no']);
+
 function resolveTextReuseDefault() {
   const raw = typeof process !== 'undefined' && process?.env ? process.env.STRATA_SERVER_TEXT_REUSE : undefined;
   if (raw === undefined || raw === null || raw === '') return true;
   const norm = String(raw).trim().toLowerCase();
-  return !(norm === '0' || norm === 'false' || norm === 'off' || norm === 'no');
+  return !FALSEY_ENV_VALUES.has(norm);
+}
+
+function isEarlierEvictVictim(a, b) {
+  return a.lastAccessTick < b.lastAccessTick || (a.lastAccessTick === b.lastAccessTick && a.id < b.id);
+}
+
+function heapPushVictim(heap, node) {
+  let idx = heap.length;
+  heap.push(node);
+  while (idx > 0) {
+    const parentIdx = (idx - 1) >> 1;
+    const parent = heap[parentIdx];
+    if (!isEarlierEvictVictim(node, parent)) break;
+    heap[idx] = parent;
+    idx = parentIdx;
+  }
+  heap[idx] = node;
+}
+
+function heapPopVictim(heap) {
+  const len = heap.length;
+  if (len === 0) return null;
+  const top = heap[0];
+  const last = heap.pop();
+  if (len > 1) {
+    let idx = 0;
+    const half = (len - 1) >> 1;
+    while (idx < half) {
+      let childIdx = (idx << 1) + 1;
+      const rightIdx = childIdx + 1;
+      if (rightIdx < len - 1 && isEarlierEvictVictim(heap[rightIdx], heap[childIdx])) {
+        childIdx = rightIdx;
+      }
+      if (!isEarlierEvictVictim(heap[childIdx], last)) break;
+      heap[idx] = heap[childIdx];
+      idx = childIdx;
+    }
+    heap[idx] = last;
+  }
+  return top;
+}
+
+function sumUnitTokens(units) {
+  let sum = 0;
+  for (let i = 0; i < units.length; i++) {
+    sum += units[i].tokenCount;
+  }
+  return sum;
 }
 
 /**
@@ -282,7 +334,10 @@ export function spliceReTokenizedPrefix(cachedTokens, incomingTokens, options = 
 
   if (q <= p) return noSplice('no_aligned_boundary');
 
-  const splicedTokens = cached.slice(0, q).concat(incoming.slice(j));
+  const tailLen = incoming.length - j;
+  const splicedTokens = new Array(q + tailLen);
+  for (let i = 0; i < q; i++) splicedTokens[i] = cached[i];
+  for (let i = 0; i < tailLen; i++) splicedTokens[q + i] = incoming[j + i];
   return {
     spliced: true,
     reason: 'spliced',
@@ -336,9 +391,9 @@ export class RadixTree {
     return this._tick;
   }
 
-  _touchNode(node, tick, incrementHit = true) {
+  _touchNode(node, tick, incrementHit = true, now = Date.now()) {
     node.lastAccessTick = tick;
-    node.lastAccessAt = Date.now();
+    node.lastAccessAt = now;
     if (incrementHit && !node.isRoot) {
       node.hitCount += 1;
     }
@@ -418,7 +473,7 @@ export class RadixTree {
     const { units, tailTokens, rawTokens } = this._decompose(tokensOrUnits);
     const totalTokens = rawTokens
       ? rawTokens.length
-      : units.reduce((acc, u) => acc + u.tokenCount, 0) + tailTokens.length;
+      : sumUnitTokens(units) + tailTokens.length;
 
     if (totalTokens === 0) {
       return {
@@ -435,6 +490,7 @@ export class RadixTree {
     }
 
     const tick = touch ? this._advanceTick() : this._tick;
+    const touchNow = touch ? Date.now() : 0;
     let current = this.root;
     const pathNodes = [this.root];
     let unitIdx = 0;
@@ -456,7 +512,7 @@ export class RadixTree {
         edgeIdx++;
       }
 
-      if (touch) this._touchNode(child, tick, true);
+      if (touch) this._touchNode(child, tick, true, touchNow);
       pathNodes.push(child);
       current = child;
       unitIdx += edgeIdx;
@@ -504,7 +560,7 @@ export class RadixTree {
     const { units, tailTokens, rawTokens } = this._decompose(tokensOrUnits);
     const totalInputTokens = rawTokens
       ? rawTokens.length
-      : units.reduce((acc, u) => acc + u.tokenCount, 0) + tailTokens.length;
+      : sumUnitTokens(units) + tailTokens.length;
 
     if (totalInputTokens === 0) {
       return {
@@ -517,6 +573,7 @@ export class RadixTree {
     }
 
     const tick = this._advanceTick();
+    const insertNow = Date.now();
     let current = this.root;
     let unitIdx = 0;
     let alreadyCachedTokens = 0;
@@ -556,7 +613,7 @@ export class RadixTree {
       }
 
       if (edgeIdx === child.units.length) {
-        this._touchNode(child, tick, false);
+        this._touchNode(child, tick, false, insertNow);
         current = child;
         unitIdx += edgeIdx;
         continue;
@@ -579,7 +636,7 @@ export class RadixTree {
 
       child.parent = splitNode;
       child.units = suffixUnits;
-      child.tokenCount = suffixUnits.reduce((acc, u) => acc + u.tokenCount, 0);
+      child.tokenCount = Math.max(0, child.tokenCount - splitNode.tokenCount);
 
       current.children.set(prefixUnits[0].key, splitNode);
       splitNode.children.set(suffixUnits[0].key, child);
@@ -737,10 +794,34 @@ export class RadixTree {
     let freedTokens = 0;
     let freedNodes = 0;
     const victims = [];
+    if (target <= 0) {
+      return {
+        evictedTokens: 0,
+        evictedNodes: 0,
+        remainingTokens: this.totalCachedTokens,
+        exhausted: false,
+        victims,
+      };
+    }
+
+    // Collect all currently evictable leaves once into a min-heap keyed by (lastAccessTick, id),
+    // then incrementally push newly exposed evictable parents -> O(N + K log N) instead of O(K * N).
+    const heap = [];
+    const stack = [this.root];
+    while (stack.length > 0) {
+      const node = stack.pop();
+      if (node !== excludeNode && node.isEvictableLeaf) {
+        heapPushVictim(heap, node);
+        continue;
+      }
+      for (const child of node.children.values()) {
+        stack.push(child);
+      }
+    }
 
     while (freedTokens < target) {
-      const evicted = this.evictOneLeaf(excludeNode);
-      if (!evicted) {
+      const victim = heapPopVictim(heap);
+      if (victim === null) {
         return {
           evictedTokens: freedTokens,
           evictedNodes: freedNodes,
@@ -749,9 +830,24 @@ export class RadixTree {
           victims,
         };
       }
-      freedTokens += evicted.freedTokens;
+      const parent = victim.parent;
+      if (parent && victim.units.length > 0) {
+        parent.children.delete(victim.units[0].key);
+      }
+      victim.parent = null;
+
+      const freed = victim.tokenCount + victim.partialTailTokens;
+      this.totalCachedTokens = Math.max(0, this.totalCachedTokens - freed);
+      this.nodeCount -= 1;
+      this.evictedTokens += freed;
+      this.evictedNodes += 1;
+      freedTokens += freed;
       freedNodes += 1;
-      victims.push(evicted.node.id);
+      victims.push(victim.id);
+
+      if (parent && parent !== excludeNode && parent.isEvictableLeaf) {
+        heapPushVictim(heap, parent);
+      }
     }
 
     return {
@@ -887,6 +983,8 @@ export class StrataSnapPromotionFilter {
     entry.lastAccessTick = this._tick;
     entry.lastAccessAt = Date.now();
     entry.tokenCount = Math.max(entry.tokenCount, tokens);
+    this._entries.delete(key);
+    this._entries.set(key, entry);
 
     let justPromoted = false;
     let diskWriteBytes = 0;
@@ -944,12 +1042,7 @@ export class StrataSnapPromotionFilter {
 
   _evictIndexOverflowIfNeeded() {
     while (this._entries.size >= this.maxIndexEntries) {
-      let oldest = null;
-      for (const entry of this._entries.values()) {
-        if (!oldest || entry.lastAccessTick < oldest.lastAccessTick) {
-          oldest = entry;
-        }
-      }
+      const oldest = this._entries.values().next().value;
       if (!oldest) break;
       if (oldest.promoted && oldest.snapBytes > 0) {
         this._diskUsedBytes = Math.max(0, this._diskUsedBytes - oldest.snapBytes);
@@ -962,22 +1055,20 @@ export class StrataSnapPromotionFilter {
   enforceDiskQuota(incomingBytes = 0, excludeKey = null) {
     const safeIncoming = parseNonNegativeInt(incomingBytes, 0);
     const evicted = [];
-    while (this._diskUsedBytes + safeIncoming > this.maxDiskBytes) {
-      let oldestPromoted = null;
-      for (const entry of this._entries.values()) {
-        if (entry.key === excludeKey || !entry.promoted) continue;
-        if (!oldestPromoted || entry.lastAccessTick < oldestPromoted.lastAccessTick) {
-          oldestPromoted = entry;
-        }
-      }
-      if (!oldestPromoted) break;
-      this._diskUsedBytes = Math.max(0, this._diskUsedBytes - oldestPromoted.snapBytes);
-      oldestPromoted.promoted = false;
-      const freedPath = oldestPromoted.snapPath;
-      oldestPromoted.snapBytes = 0;
-      oldestPromoted.snapPath = null;
+    if (this._diskUsedBytes + safeIncoming <= this.maxDiskBytes) {
+      return evicted;
+    }
+    // `_entries` is maintained in ascending `lastAccessTick` (LRU) order, so a single pass suffices.
+    for (const entry of this._entries.values()) {
+      if (this._diskUsedBytes + safeIncoming <= this.maxDiskBytes) break;
+      if (entry.key === excludeKey || !entry.promoted) continue;
+      this._diskUsedBytes = Math.max(0, this._diskUsedBytes - entry.snapBytes);
+      entry.promoted = false;
+      const freedPath = entry.snapPath;
+      entry.snapBytes = 0;
+      entry.snapPath = null;
       this._evictedSnapCount += 1;
-      evicted.push({ key: oldestPromoted.key, snapPath: freedPath });
+      evicted.push({ key: entry.key, snapPath: freedPath });
     }
     return evicted;
   }
@@ -1019,16 +1110,24 @@ export class StrataSnapPromotionFilter {
   importIndex(data) {
     this._entries.clear();
     this._diskUsedBytes = 0;
-    const entries = Array.isArray(data?.entries) ? data.entries.slice(0, this.maxIndexEntries) : [];
-    for (const e of entries) {
+    const rawEntries = Array.isArray(data?.entries) ? data.entries.slice(0, this.maxIndexEntries) : [];
+    const normalizedEntries = [];
+    for (let i = 0; i < rawEntries.length; i++) {
+      const e = rawEntries[i];
       if (!e || typeof e.key !== 'string') continue;
-      const copy = {
+      normalizedEntries.push({
         ...e,
         hits: parseNonNegativeInt(e.hits, 0),
         tokenCount: parseNonNegativeInt(e.tokenCount, 0),
         snapBytes: parseNonNegativeInt(e.snapBytes, 0),
         lastAccessTick: parseNonNegativeInt(e.lastAccessTick, 0),
-      };
+      });
+    }
+    if (normalizedEntries.length > 1) {
+      normalizedEntries.sort((a, b) => a.lastAccessTick - b.lastAccessTick);
+    }
+    for (let i = 0; i < normalizedEntries.length; i++) {
+      const copy = normalizedEntries[i];
       this._entries.set(copy.key, copy);
       if (copy.promoted && copy.snapBytes > 0) {
         this._diskUsedBytes += copy.snapBytes;
@@ -1118,6 +1217,11 @@ export function normalizePromptRequest(request = {}, options = {}) {
   const deferredItems = [...sysResult.extractedItems];
   const normalizedMessages = [];
   const rawMessages = Array.isArray(safeRequest.messages) ? safeRequest.messages : [];
+  const prefixParts = [
+    `[SYSTEM]\n${sysResult.stableSystemPrompt}`,
+    `[TOOLS]\n${toolsResult.canonicalJson}`,
+    `[POLICY]\nreasoning_effort=${guardResult.lockedReasoningEffort};preserve_thinking=true`,
+  ];
 
   for (let i = 0; i < rawMessages.length; i++) {
     const msg = rawMessages[i];
@@ -1131,13 +1235,15 @@ export function normalizePromptRequest(request = {}, options = {}) {
         msg.toolCallId ??
         `${sessionId}:tool:${msg.name ?? 'unknown'}:${i}:${sha256Hex(rawContent).slice(0, 12)}`;
       const compacted = activeCompactor.compact(toolKey, rawContent, toolCompactionOptions);
+      const toolName = msg.name ?? undefined;
       normalizedMessages.push({
         role: 'tool',
-        name: msg.name ?? undefined,
+        name: toolName,
         tool_call_id: String(toolKey),
         content: compacted.text,
         sha256: compacted.sha256,
       });
+      prefixParts.push(`[TOOL${toolName ? `:${toolName}` : ''}]\n${compacted.text}`);
       continue;
     }
 
@@ -1153,13 +1259,26 @@ export function normalizePromptRequest(request = {}, options = {}) {
       content: stripped.stableText,
     };
     if (msg.name !== undefined) cleanMsg.name = msg.name;
+    let toolCallsPart = '';
     if (msg.tool_calls !== undefined) {
-      cleanMsg.tool_calls = canonicalizeValue(msg.tool_calls);
+      const canonicalToolCalls = canonicalizeValue(msg.tool_calls);
+      cleanMsg.tool_calls = canonicalToolCalls;
+      if (canonicalToolCalls) {
+        toolCallsPart = `\n<tool_calls>${JSON.stringify(canonicalToolCalls)}</tool_calls>`;
+      }
     }
+    let thinkPart = '';
     if (msg.reasoning_content !== undefined) {
-      cleanMsg.reasoning_content = normalizeLineEndings(msg.reasoning_content);
+      const normReasoning = normalizeLineEndings(msg.reasoning_content);
+      cleanMsg.reasoning_content = normReasoning;
+      if (normReasoning) {
+        thinkPart = `<think>${normReasoning}</think>\n`;
+      }
     }
     normalizedMessages.push(cleanMsg);
+    prefixParts.push(
+      `[${role.toUpperCase()}${cleanMsg.name ? `:${cleanMsg.name}` : ''}]\n${thinkPart}${cleanMsg.content}${toolCallsPart}`,
+    );
   }
 
   const trailingVolatileSuffix =
@@ -1175,16 +1294,7 @@ export function normalizePromptRequest(request = {}, options = {}) {
     messages: normalizedMessages,
   };
 
-  const canonicalPrefixText = [
-    `[SYSTEM]\n${sysResult.stableSystemPrompt}`,
-    `[TOOLS]\n${toolsResult.canonicalJson}`,
-    `[POLICY]\nreasoning_effort=${guardResult.lockedReasoningEffort};preserve_thinking=true`,
-    ...normalizedMessages.map((m) => {
-      const thinkPart = m.reasoning_content ? `<think>${m.reasoning_content}</think>\n` : '';
-      const toolCallsPart = m.tool_calls ? `\n<tool_calls>${canonicalJsonStringify(m.tool_calls)}</tool_calls>` : '';
-      return `[${m.role.toUpperCase()}${m.name ? `:${m.name}` : ''}]\n${thinkPart}${m.content}${toolCallsPart}`;
-    }),
-  ].join('\n\n');
+  const canonicalPrefixText = prefixParts.join('\n\n');
 
   const prefixHash = sha256Hex(canonicalPrefixText);
 

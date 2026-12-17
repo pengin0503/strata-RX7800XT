@@ -125,9 +125,17 @@ FORBIDDEN_ENV_DEFAULTS: dict[str, str] = {
 FORBIDDEN_UNSET_ENV: tuple[str, ...] = ("STRATA_DRIVE_TEMP",)
 
 _WIN = os.name == "nt"
+if _WIN:
+    import msvcrt as _msvcrt
+    _fcntl = None
+else:
+    import fcntl as _fcntl
+    _msvcrt = None
 _NON_WORD_RE = re.compile(r"\W")
 _SAFE_KEY_RE = re.compile(r"[^A-Za-z0-9_.-]")
 _DRM_UNIT_MULT: dict[str, int] = {"B": 1, "KiB": 1024, "MiB": 1048576, "GiB": 1073741824}
+_DRM_UNIT_MULT_BYTES: dict[bytes, int] = {b"B": 1, b"KiB": 1024, b"MiB": 1048576, b"GiB": 1073741824}
+_DRM_DRIVERS: frozenset[bytes] = frozenset((b"xe", b"amdgpu"))
 
 
 def _finite_float(val, default: float | None = None) -> float | None:
@@ -185,12 +193,17 @@ def assert_no_forbidden_flags(env: Mapping[str, str]) -> None:
 # ------------------------------------------------------------------ advisory file locks (POSIX & Windows)
 def _lock_acquire(f, blocking: bool = False) -> None:
     if os.name == "nt":
-        import msvcrt
+        msvcrt = _msvcrt
+        if msvcrt is None:
+            import msvcrt
 
+        locking = getattr(msvcrt, "locking")
+        lk_nblck = getattr(msvcrt, "LK_NBLCK")
+        fd = f.fileno()
         while True:
             f.seek(0)
             try:
-                getattr(msvcrt, "locking")(f.fileno(), getattr(msvcrt, "LK_NBLCK"), 1)
+                locking(fd, lk_nblck, 1)
                 return
             except OSError as exc:
                 is_contention = (
@@ -201,19 +214,25 @@ def _lock_acquire(f, blocking: bool = False) -> None:
                     raise
                 time.sleep(0.01)
     else:
-        import fcntl
+        fcntl = _fcntl
+        if fcntl is None:
+            import fcntl
 
         fcntl.flock(f.fileno(), fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))
 
 
 def _lock_release(f) -> None:
     if os.name == "nt":
-        import msvcrt
+        msvcrt = _msvcrt
+        if msvcrt is None:
+            import msvcrt
 
         f.seek(0)
         getattr(msvcrt, "locking")(f.fileno(), getattr(msvcrt, "LK_UNLCK"), 1)
     else:
-        import fcntl
+        fcntl = _fcntl
+        if fcntl is None:
+            import fcntl
 
         fcntl.flock(f.fileno(), fcntl.LOCK_UN)
 
@@ -357,8 +376,9 @@ def process_start(pid: int) -> float | None:
         return None
     if sys.platform.startswith("linux"):
         try:
-            proc_stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
-            return float(proc_stat.rsplit(")", 1)[1].split()[19])  # field 22: clock ticks since boot
+            with open(f"/proc/{pid}/stat", "rb") as fh:
+                proc_stat = fh.read()
+            return float(proc_stat.rsplit(b")", 1)[1].split()[19])  # field 22: clock ticks since boot
         except (OSError, IndexError, ValueError):
             return None
     try:
@@ -377,56 +397,75 @@ def drm_process_memory_mib(pid: int, pci: str, proc: Path = Path("/proc")) -> in
     """The process's DRM VRAM on one PCI device, with each DRM client counted once."""
     if not pci:
         return None
+    fdinfo_dir = proc / str(pid) / "fdinfo"
     try:
-        files = list((proc / str(pid) / "fdinfo").iterdir())
+        scanner = os.scandir(fdinfo_dir)
     except OSError:
         return None
-    pci_lower = pci.lower()
-    clients: dict[str, int] = {}
-    for f in files:
-        try:
-            lines = f.read_text(encoding="utf-8", errors="replace").splitlines()
-        except OSError:
-            continue
-        driver = device = client = ""
-        xe = amd = 0
-        found_xe = found_amd = False
-        for line in lines:
-            key, sep, value = line.partition(":")
-            if not sep:
+    pci_lower = pci.lower().encode("ascii", errors="replace")
+    clients: dict[bytes, int] = {}
+    with scanner:
+        for entry in scanner:
+            try:
+                with open(entry.path, "rb") as fh:
+                    raw = fh.read()
+            except OSError:
                 continue
-            fields = value.split()
-            if key == "drm-driver" and fields:
-                driver = fields[0]
-            elif key == "drm-pdev" and fields:
-                device = fields[0]
-            elif key == "drm-client-id" and fields:
-                client = fields[0]
-            elif key.startswith("drm-total-vram") or key == "drm-memory-vram":
-                if not fields or len(fields) > 2 or (len(fields) == 2 and fields[1] not in _DRM_UNIT_MULT):
+            # Fast-skip >95% of non-DRM file descriptors without line splitting.
+            if b"drm-pdev:" not in raw:
+                continue
+            driver = device = client = b""
+            xe = amd = 0
+            found_xe = found_amd = False
+            for line in raw.splitlines():
+                if not line.startswith(b"drm-"):
                     continue
-                try:
-                    mult = _DRM_UNIT_MULT[fields[1]] if len(fields) == 2 else 1
-                    value_bytes = int(fields[0]) * mult
-                except ValueError:
+                key, sep, value = line.partition(b":")
+                if not sep:
                     continue
-                if value_bytes < 0:
+                fields = value.split()
+                if not fields:
                     continue
-                if key.startswith("drm-total-vram"):
-                    xe += value_bytes
-                    found_xe = True
-                else:
-                    amd += value_bytes
-                    found_amd = True
-        if (
-            device.lower() != pci_lower
-            or (driver == "xe" and not found_xe)
-            or (driver == "amdgpu" and not found_amd)
-            or driver not in ("xe", "amdgpu")
-        ):
-            continue
-        name = client or f.name
-        clients[name] = max(clients.get(name, 0), xe if driver == "xe" else amd)
+                if key == b"drm-driver":
+                    driver = fields[0]
+                elif key == b"drm-pdev":
+                    device = fields[0]
+                elif key == b"drm-client-id":
+                    client = fields[0]
+                elif key.startswith(b"drm-total-vram") or key == b"drm-memory-vram":
+                    nfields = len(fields)
+                    if nfields > 2:
+                        continue
+                    if nfields == 2:
+                        mult = _DRM_UNIT_MULT_BYTES.get(fields[1])
+                        if mult is None:
+                            continue
+                    else:
+                        mult = 1
+                    try:
+                        value_bytes = int(fields[0]) * mult
+                    except ValueError:
+                        continue
+                    if value_bytes < 0:
+                        continue
+                    if key.startswith(b"drm-total-vram"):
+                        xe += value_bytes
+                        found_xe = True
+                    else:
+                        amd += value_bytes
+                        found_amd = True
+            if (
+                device.lower() != pci_lower
+                or driver not in _DRM_DRIVERS
+                or (driver == b"xe" and not found_xe)
+                or (driver == b"amdgpu" and not found_amd)
+            ):
+                continue
+            name = client or os.fsencode(entry.name)
+            val = xe if driver == b"xe" else amd
+            prev = clients.get(name, 0)
+            if val > prev:
+                clients[name] = val
     return sum(clients.values()) >> 20 if clients else None
 
 
@@ -530,7 +569,7 @@ class Ledger:
         return stat.S_ISREG(st.st_mode) and (not hasattr(os, "getuid") or st.st_uid == os.getuid())
 
     @contextlib.contextmanager
-    def _locked(self):
+    def _locked(self, *, write_on_clean: bool = True):
         fd = os.open(self.lock_path, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
         try:
             if not self._owned(fd):
@@ -542,12 +581,18 @@ class Ledger:
         try:
             _lock_acquire(f, blocking=True)
             state = self._read()
+            dirty = False
             # Telemetry may lead the first engine; engine_total replaces telemetry and stays authoritative.
             if self.total_mib > 0 and (self.engine_total or state.get("total_source") != "engine"):
-                state["total_mib"] = self.total_mib
-                state["total_source"] = "engine" if self.engine_total else "telemetry"
+                new_source = "engine" if self.engine_total else "telemetry"
+                if state.get("total_mib") != self.total_mib or state.get("total_source") != new_source:
+                    state["total_mib"] = self.total_mib
+                    state["total_source"] = new_source
+                    dirty = True
+            self._tx_dirty = dirty
             yield state
-            self._write(state)
+            if write_on_clean or self._tx_dirty:
+                self._write(state)
         finally:
             with contextlib.suppress(OSError):
                 _lock_release(f)
@@ -578,7 +623,7 @@ class Ledger:
             raise
         try:
             with f:
-                f.write(json.dumps(state, allow_nan=False))
+                f.write(json.dumps(state, allow_nan=False, separators=(",", ":")))
                 f.flush()
                 os.fsync(f.fileno())
             _atomic_replace(tmp, self.path)
@@ -588,7 +633,7 @@ class Ledger:
             raise
 
     @staticmethod
-    def _alive(e: dict) -> bool:
+    def _alive(e: dict, start_cache: dict[int, float | None] | None = None) -> bool:
         if not isinstance(e, dict):
             return False
         try:
@@ -596,12 +641,22 @@ class Ledger:
             recorded = float(e.get("start", -1.0))
         except (TypeError, ValueError):
             return False
-        start = process_start(pid)
-        return start is not None and math.isfinite(start) and math.isfinite(recorded) and abs(start - recorded) < 1e-3
+        if not math.isfinite(recorded):
+            return False
+        if start_cache is not None:
+            if pid in start_cache:
+                start = start_cache[pid]
+            else:
+                start = process_start(pid)
+                start_cache[pid] = start
+        else:
+            start = process_start(pid)
+        return start is not None and math.isfinite(start) and abs(start - recorded) < 1e-3
 
     def _drop(self, state: dict, gone: list, now: float) -> None:
         if gone:
             state["last_removed"] = now
+            self._tx_dirty = True
         for e in gone:
             if int(e.get("base", 0)) > 0 and state.get("base_mib") is not None:
                 if e.get("whole"):
@@ -611,12 +666,18 @@ class Ledger:
                     state["base_ready"] = now + self.settle_s
 
     def _purge(self, state: dict, now: float) -> None:
+        entries = state["entries"]
+        if not entries:
+            return
         kept: list[dict] = []
         gone: list[dict] = []
-        for e in state["entries"]:
-            (kept if self._alive(e) else gone).append(e)
-        self._drop(state, gone, now)
-        state["entries"] = kept
+        start_cache: dict[int, float | None] = {}
+        alive_fn = self._alive
+        for e in entries:
+            (kept if alive_fn(e, start_cache) else gone).append(e)
+        if gone:
+            self._drop(state, gone, now)
+            state["entries"] = kept
 
     def _effective_free(self, device_free_mib: int | None) -> int | None:
         clean = _finite_float(device_free_mib)
@@ -631,42 +692,58 @@ class Ledger:
         entries = state["entries"]
         eff_free = self._effective_free(device_free_mib)
         ready = now >= float(state.get("base_ready", 0.0))
-        if (
-            eff_free is not None
-            and ready
-            and (
-                state.get("base_mib") is None
-                or (
-                    now - float(state.get("last_removed", 0.0)) >= self.settle_s
-                    and all(
-                        e.get("exact") and e["state"] == ALLOCATED and now - float(e.get("time", 0.0)) >= self.settle_s
-                        for e in entries
-                    )
-                )
-            )
-        ):
+        prev_base = state.get("base_mib")
+        reset_base = False
+        if eff_free is not None and ready:
+            if prev_base is None:
+                reset_base = True
+            elif now - float(state.get("last_removed", 0.0)) >= self.settle_s:
+                settle_s = self.settle_s
+                reset_base = True
+                for e in entries:
+                    if not (e.get("exact") and e["state"] == ALLOCATED and now - float(e.get("time", 0.0)) >= settle_s):
+                        reset_base = False
+                        break
+        reserved = 0
+        held = 0
+        if reset_base:
+            if prev_base != eff_free:
+                self._tx_dirty = True
             state["base_mib"] = eff_free
             for e in entries:
-                e["base"] = int(e["mib"]) if e.get("exact") and e["state"] == ALLOCATED else 0
-        reserved = sum(int(e["mib"]) for e in entries if e["state"] == RESERVED)
-        held = sum(int(e["mib"]) - int(e.get("base", 0)) for e in entries)
+                mib_val = int(e["mib"])
+                e_state = e["state"]
+                new_base = mib_val if e.get("exact") and e_state == ALLOCATED else 0
+                if e.get("base") != new_base:
+                    e["base"] = new_base
+                    self._tx_dirty = True
+                if e_state == RESERVED:
+                    reserved += mib_val
+                held += mib_val - new_base
+        else:
+            for e in entries:
+                mib_val = int(e["mib"])
+                if e["state"] == RESERVED:
+                    reserved += mib_val
+                held += mib_val - int(e.get("base", 0))
         base = state.get("base_mib")
         margin = self.margin_mib if self.margin_mib is not None else device_margin_mib(state.get("total_mib") or 0)
-        terms = []
+        best: int | None = None
         if eff_free is not None:
-            terms.append(eff_free - reserved - margin)
+            best = eff_free - reserved - margin
         if base is not None:
             base_val = int(base)
-            if self.cap_mib is not None:
-                base_val = min(base_val, self.cap_mib)
-            terms.append(base_val - held - margin)
-        return max(0, min(terms)) if terms else None
+            if self.cap_mib is not None and base_val > self.cap_mib:
+                base_val = self.cap_mib
+            cand = base_val - held - margin
+            best = cand if best is None or cand < best else best
+        return max(0, best) if best is not None else None
 
     # ---------------------------------------------------------------- the calls
     def room(self, device_free_mib: int | None) -> int | None:
         """Return MiB a new entry can take now, or None while no device report or base is known."""
         now = time.time()
-        with self._locked() as state:
+        with self._locked(write_on_clean=False) as state:
             self._purge(state, now)
             return self._room(state, device_free_mib, now)
 
@@ -767,9 +844,12 @@ class Ledger:
 
     def find(self, purpose: str, pid: int) -> str | None:
         """Return process ``pid``'s entry id for ``purpose``, or None."""
-        for e in self.entries():
-            if e.get("purpose") == purpose and int(e["pid"]) == pid:
-                return str(e["id"])
+        now = time.time()
+        with self._locked(write_on_clean=False) as state:
+            self._purge(state, now)
+            for e in state["entries"]:
+                if e.get("purpose") == purpose and int(e["pid"]) == pid:
+                    return str(e["id"])
         return None
 
     def _set(self, eid: str, **changes) -> bool:

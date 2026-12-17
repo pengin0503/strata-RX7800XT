@@ -24,6 +24,20 @@ namespace generic {
 
 namespace {
 
+template <size_t Bytes>
+inline void prefetch_l1(const void* ptr) noexcept {
+#if defined(__GNUC__) || defined(__clang__)
+    const char* p = static_cast<const char*>(ptr);
+    __builtin_prefetch(p, 0, 3);
+    if constexpr (Bytes > 64)  __builtin_prefetch(p + 64,  0, 3);
+    if constexpr (Bytes > 128) __builtin_prefetch(p + 128, 0, 3);
+    if constexpr (Bytes > 192) __builtin_prefetch(p + 192, 0, 3);
+    if constexpr (Bytes > 256) __builtin_prefetch(p + 256, 0, 3);
+#else
+    (void) ptr;
+#endif
+}
+
 inline void unpack_k45_scales_mins_scalar(const uint8_t* STRATA_RESTRICT sc, uint32_t utmp[4]) noexcept {
     static constexpr uint32_t kmask1 = 0x3f3f3f3f;
     static constexpr uint32_t kmask2 = 0x0f0f0f0f;
@@ -38,9 +52,9 @@ inline void unpack_k45_scales_mins_scalar(const uint8_t* STRATA_RESTRICT sc, uin
 
 inline void accum_q8_a_8(const int8_t* STRATA_RESTRICT q8, const int8_t* STRATA_RESTRICT a,
                          int32_t scale, int32_t aux32[8]) noexcept {
-    alignas(16) int16_t aux16[8];
-    for (int l = 0; l < 8; ++l) aux16[l] = static_cast<int16_t>(q8[l] * a[l]);
-    for (int l = 0; l < 8; ++l) aux32[l] += scale * aux16[l];
+    for (int l = 0; l < 8; ++l) {
+        aux32[l] += scale * static_cast<int32_t>(static_cast<int16_t>(q8[l] * a[l]));
+    }
 }
 
 inline void accum_q8_a_n(const int8_t* STRATA_RESTRICT& q8, const int8_t*& a, int32_t scale, int32_t aux32[8], int chunks8) noexcept {
@@ -95,6 +109,7 @@ void dot_q2_0_q8_0_generic(int n, float* STRATA_RESTRICT s, const void* STRATA_R
     STRATA_DOT_GUARD(n, s, vx, vy);
     const int qk = QK2_0;
     const int nb = n / qk;
+    if (nb <= 0) [[unlikely]] { *s = 0.0f; return; }
 
     assert(n % qk == 0);
 
@@ -104,6 +119,10 @@ void dot_q2_0_q8_0_generic(int n, float* STRATA_RESTRICT s, const void* STRATA_R
     float sumf = 0.0f;
 
     for (int i = 0; i < nb; i++) {
+        if (i + 4 < nb) {
+            prefetch_l1<sizeof(block_q2_0)>(&x[i + 4]);
+            prefetch_l1<2 * sizeof(block_q8_0)>(&y[(i + 4) * 2]);
+        }
         const float d0 = fp16_to_fp32(x[i].d);
 
         float sumi = 0.0f;
@@ -139,6 +158,7 @@ void dot_q4_0_q8_0_generic(int n, float* STRATA_RESTRICT s, const void* STRATA_R
     STRATA_DOT_GUARD(n, s, vx, vy);
     const int qk = QK8_0;
     const int nb = n / qk;
+    if (nb <= 0) [[unlikely]] { *s = 0.0f; return; }
 
     assert(n % qk == 0);
 
@@ -149,15 +169,22 @@ void dot_q4_0_q8_0_generic(int n, float* STRATA_RESTRICT s, const void* STRATA_R
     float sumf = 0;
 
     for (; ib < nb; ++ib) {
+        if (ib + 4 < nb) {
+            prefetch_l1<sizeof(block_q4_0)>(&x[ib + 4]);
+            prefetch_l1<sizeof(block_q8_0)>(&y[ib + 4]);
+        }
+        const uint8_t* STRATA_RESTRICT qx = x[ib].qs;
+        const int8_t*  STRATA_RESTRICT qy = y[ib].qs;
         int sumi0 = 0;
         int sumi1 = 0;
 
         for (int j = 0; j < qk/2; ++j) {
-            const int v0 = (x[ib].qs[j] & 0x0F) - 8;
-            const int v1 = (x[ib].qs[j] >>   4) - 8;
+            const uint8_t b = qx[j];
+            const int v0 = (b & 0x0F) - 8;
+            const int v1 = (b >>   4) - 8;
 
-            sumi0 += (v0 * y[ib].qs[j]);
-            sumi1 += (v1 * y[ib].qs[j + qk/2]);
+            sumi0 += (v0 * qy[j]);
+            sumi1 += (v1 * qy[j + qk/2]);
         }
 
         int sumi = sumi0 + sumi1;
@@ -171,6 +198,7 @@ void dot_q4_1_q8_1_generic(int n, float* STRATA_RESTRICT s, const void* STRATA_R
     STRATA_DOT_GUARD(n, s, vx, vy);
     const int qk = QK8_1;
     const int nb = n / qk;
+    if (nb <= 0) [[unlikely]] { *s = 0.0f; return; }
 
     assert(n % qk == 0);
 
@@ -181,15 +209,22 @@ void dot_q4_1_q8_1_generic(int n, float* STRATA_RESTRICT s, const void* STRATA_R
     float sumf = 0;
 
     for (; ib < nb; ++ib) {
+        if (ib + 4 < nb) {
+            prefetch_l1<sizeof(block_q4_1)>(&x[ib + 4]);
+            prefetch_l1<sizeof(block_q8_1)>(&y[ib + 4]);
+        }
+        const uint8_t* STRATA_RESTRICT qx = x[ib].qs;
+        const int8_t*  STRATA_RESTRICT qy = y[ib].qs;
         int sumi0 = 0;
         int sumi1 = 0;
 
         for (int j = 0; j < qk/2; ++j) {
-            const int v0 = (x[ib].qs[j] & 0x0F);
-            const int v1 = (x[ib].qs[j] >>   4);
+            const uint8_t b = qx[j];
+            const int v0 = (b & 0x0F);
+            const int v1 = (b >>   4);
 
-            sumi0 += (v0 * y[ib].qs[j]);
-            sumi1 += (v1 * y[ib].qs[j + qk/2]);
+            sumi0 += (v0 * qy[j]);
+            sumi1 += (v1 * qy[j + qk/2]);
         }
 
         int sumi = sumi0 + sumi1;
@@ -203,6 +238,7 @@ void dot_q5_0_q8_0_generic(int n, float* STRATA_RESTRICT s, const void* STRATA_R
     STRATA_DOT_GUARD(n, s, vx, vy);
     const int qk = QK8_0;
     const int nb = n / qk;
+    if (nb <= 0) [[unlikely]] { *s = 0.0f; return; }
 
     int ib = 0;
     float sumf = 0;
@@ -214,8 +250,14 @@ void dot_q5_0_q8_0_generic(int n, float* STRATA_RESTRICT s, const void* STRATA_R
     const block_q8_0* STRATA_RESTRICT y = (const block_q8_0*) vy;
 
     for (; ib < nb; ++ib) {
+        if (ib + 4 < nb) {
+            prefetch_l1<sizeof(block_q5_0)>(&x[ib + 4]);
+            prefetch_l1<sizeof(block_q8_0)>(&y[ib + 4]);
+        }
         uint32_t qh;
         std::memcpy(&qh, x[ib].qh, sizeof(qh));
+        const uint8_t* STRATA_RESTRICT qx = x[ib].qs;
+        const int8_t*  STRATA_RESTRICT qy = y[ib].qs;
 
         int sumi0 = 0;
         int sumi1 = 0;
@@ -223,12 +265,13 @@ void dot_q5_0_q8_0_generic(int n, float* STRATA_RESTRICT s, const void* STRATA_R
         for (int j = 0; j < qk/2; ++j) {
             const uint8_t xh_0 = ((qh & (1u << (j + 0 ))) >> (j + 0 )) << 4;
             const uint8_t xh_1 = ((qh & (1u << (j + 16))) >> (j + 12));
+            const uint8_t b = qx[j];
 
-            const int32_t x0 = (int8_t)(((x[ib].qs[j] & 0x0F) | xh_0) - 16);
-            const int32_t x1 = (int8_t)(((x[ib].qs[j] >>   4) | xh_1) - 16);
+            const int32_t x0 = (int8_t)(((b & 0x0F) | xh_0) - 16);
+            const int32_t x1 = (int8_t)(((b >>   4) | xh_1) - 16);
 
-            sumi0 += (x0 * y[ib].qs[j]);
-            sumi1 += (x1 * y[ib].qs[j + qk/2]);
+            sumi0 += (x0 * qy[j]);
+            sumi1 += (x1 * qy[j + qk/2]);
         }
 
         int sumi = sumi0 + sumi1;
@@ -242,6 +285,7 @@ void dot_q5_1_q8_1_generic(int n, float* STRATA_RESTRICT s, const void* STRATA_R
     STRATA_DOT_GUARD(n, s, vx, vy);
     const int qk = QK8_1;
     const int nb = n / qk;
+    if (nb <= 0) [[unlikely]] { *s = 0.0f; return; }
 
     int ib = 0;
     float sumf = 0;
@@ -253,8 +297,14 @@ void dot_q5_1_q8_1_generic(int n, float* STRATA_RESTRICT s, const void* STRATA_R
     const block_q8_1* STRATA_RESTRICT y = (const block_q8_1*) vy;
 
     for (; ib < nb; ++ib) {
+        if (ib + 4 < nb) {
+            prefetch_l1<sizeof(block_q5_1)>(&x[ib + 4]);
+            prefetch_l1<sizeof(block_q8_1)>(&y[ib + 4]);
+        }
         uint32_t qh;
         std::memcpy(&qh, x[ib].qh, sizeof(qh));
+        const uint8_t* STRATA_RESTRICT qx = x[ib].qs;
+        const int8_t*  STRATA_RESTRICT qy = y[ib].qs;
 
         int sumi0 = 0;
         int sumi1 = 0;
@@ -262,12 +312,13 @@ void dot_q5_1_q8_1_generic(int n, float* STRATA_RESTRICT s, const void* STRATA_R
         for (int j = 0; j < qk/2; ++j) {
             const uint8_t xh_0 = ((qh >> (j +  0)) << 4) & 0x10;
             const uint8_t xh_1 = ((qh >> (j + 12))     ) & 0x10;
+            const uint8_t b = qx[j];
 
-            const int32_t x0 = (x[ib].qs[j] & 0xF) | xh_0;
-            const int32_t x1 = (x[ib].qs[j] >>  4) | xh_1;
+            const int32_t x0 = (b & 0xF) | xh_0;
+            const int32_t x1 = (b >>  4) | xh_1;
 
-            sumi0 += (x0 * y[ib].qs[j]);
-            sumi1 += (x1 * y[ib].qs[j + qk/2]);
+            sumi0 += (x0 * qy[j]);
+            sumi1 += (x1 * qy[j + qk/2]);
         }
 
         int sumi = sumi0 + sumi1;
@@ -281,6 +332,7 @@ void dot_q8_0_q8_0_generic(int n, float* STRATA_RESTRICT s, const void* STRATA_R
     STRATA_DOT_GUARD(n, s, vx, vy);
     const int qk = QK8_0;
     const int nb = n / qk;
+    if (nb <= 0) [[unlikely]] { *s = 0.0f; return; }
 
     assert(n % qk == 0);
 
@@ -291,10 +343,16 @@ void dot_q8_0_q8_0_generic(int n, float* STRATA_RESTRICT s, const void* STRATA_R
     float sumf = 0;
 
     for (; ib < nb; ++ib) {
+        if (ib + 4 < nb) {
+            prefetch_l1<sizeof(block_q8_0)>(&x[ib + 4]);
+            prefetch_l1<sizeof(block_q8_0)>(&y[ib + 4]);
+        }
+        const int8_t* STRATA_RESTRICT qx = x[ib].qs;
+        const int8_t* STRATA_RESTRICT qy = y[ib].qs;
         int sumi = 0;
 
         for (int j = 0; j < qk; j++) {
-            sumi += x[ib].qs[j]*y[ib].qs[j];
+            sumi += qx[j]*qy[j];
         }
 
         sumf += sumi*(fp16_to_fp32(x[ib].d)*fp16_to_fp32(y[ib].d));
@@ -312,9 +370,14 @@ void dot_iq4_nl_q8_0_generic(int n, float* STRATA_RESTRICT s, const void* STRATA
     const block_q8_0* STRATA_RESTRICT y = (const block_q8_0*) vy;
 
     const int nb = n / QK4_NL;
+    if (nb <= 0) [[unlikely]] { *s = 0.0f; return; }
 
     float sumf = 0;
     for (int ib = 0; ib < nb; ++ib) {
+        if (ib + 4 < nb) {
+            prefetch_l1<sizeof(block_iq4_nl)>(&x[ib + 4]);
+            prefetch_l1<sizeof(block_q8_0)>(&y[ib + 4]);
+        }
         const float d = fp16_to_fp32(y[ib].d)*fp16_to_fp32(x[ib].d);
         sumf += d * dot_iq4_nl_32(x[ib].qs, y[ib].qs);
     }
@@ -330,18 +393,26 @@ void dot_mxfp4_q8_0_generic(int n, float* STRATA_RESTRICT s, const void* STRATA_
     const block_q8_0* STRATA_RESTRICT y = (const block_q8_0*) vy;
 
     const int nb = n / QK_MXFP4;
+    if (nb <= 0) [[unlikely]] { *s = 0.0f; return; }
 
     int ib = 0;
     float sumf = 0;
 
     for (; ib < nb; ++ib) {
+        if (ib + 4 < nb) {
+            prefetch_l1<sizeof(block_mxfp4)>(&x[ib + 4]);
+            prefetch_l1<sizeof(block_q8_0)>(&y[ib + 4]);
+        }
         const float d = fp16_to_fp32(y[ib].d)*e8m0_to_fp32_half(x[ib].e);
+        const uint8_t* STRATA_RESTRICT qx = x[ib].qs;
+        const int8_t*  STRATA_RESTRICT qy = y[ib].qs;
 
         int sumi1 = 0;
         int sumi2 = 0;
         for (int j = 0; j < QK_MXFP4/2; ++j) {
-            sumi1 += y[ib].qs[j +          0] * kvalues_mxfp4[x[ib].qs[j] & 0xf];
-            sumi2 += y[ib].qs[j + QK_MXFP4/2] * kvalues_mxfp4[x[ib].qs[j] >>  4];
+            const uint8_t b = qx[j];
+            sumi1 += qy[j +          0] * kvalues_mxfp4[b & 0xf];
+            sumi2 += qy[j + QK_MXFP4/2] * kvalues_mxfp4[b >>  4];
         }
         sumf += d * (sumi1 + sumi2);
     }
@@ -356,21 +427,29 @@ void dot_nvfp4_q8_0_generic(int n, float* STRATA_RESTRICT s, const void* STRATA_
     const block_q8_0* STRATA_RESTRICT y = (const block_q8_0*) vy;
 
     const int nb = n / QK_NVFP4;
+    if (nb <= 0) [[unlikely]] { *s = 0.0f; return; }
 
     float sumf = 0;
 
     for (int ib = 0; ib < nb; ++ib) {
+        if (ib + 4 < nb) {
+            prefetch_l1<sizeof(block_nvfp4)>(&x[ib + 4]);
+            prefetch_l1<2 * sizeof(block_q8_0)>(&y[(ib + 4) * 2]);
+        }
         for (int s_idx = 0; s_idx < 4; ++s_idx) {
             const float d = ue4m3_to_fp32(x[ib].d[s_idx]);
             const int q8_block = s_idx / 2;
             const int q8_off   = (s_idx % 2) * QK_NVFP4_SUB;
-            const float dy = fp16_to_fp32(y[2*ib + q8_block].d);
+            const block_q8_0& yb = y[2*ib + q8_block];
+            const float dy = fp16_to_fp32(yb.d);
+            const uint8_t* STRATA_RESTRICT qx = x[ib].qs + s_idx * (QK_NVFP4_SUB / 2);
+            const int8_t*  STRATA_RESTRICT qy = yb.qs + q8_off;
 
             int sumi_lo = 0, sumi_hi = 0;
             for (int j = 0; j < QK_NVFP4_SUB/2; ++j) {
-                const uint8_t qv = x[ib].qs[s_idx*(QK_NVFP4_SUB/2) + j];
-                sumi_lo += y[2*ib + q8_block].qs[q8_off + j +               0] * kvalues_mxfp4[qv & 0xf];
-                sumi_hi += y[2*ib + q8_block].qs[q8_off + j + QK_NVFP4_SUB/2] * kvalues_mxfp4[qv >>  4];
+                const uint8_t qv = qx[j];
+                sumi_lo += qy[j +               0] * kvalues_mxfp4[qv & 0xf];
+                sumi_hi += qy[j + QK_NVFP4_SUB/2] * kvalues_mxfp4[qv >>  4];
             }
 
             sumf += dy * d * (sumi_lo + sumi_hi);
@@ -387,10 +466,15 @@ void dot_q2_K_q8_K_generic(int n, float* STRATA_RESTRICT s, const void* STRATA_R
     const block_q8_K* STRATA_RESTRICT y = (const block_q8_K*) vy;
 
     const int nb = n / QK_K;
+    if (nb <= 0) [[unlikely]] { *s = 0.0f; return; }
 
     float sumf = 0;
 
     for (int i = 0; i < nb; ++i) {
+        if (i + 2 < nb) {
+            prefetch_l1<sizeof(block_q2_K)>(&x[i + 2]);
+            prefetch_l1<sizeof(block_q8_K)>(&y[i + 2]);
+        }
 
         const uint8_t * q2 = x[i].qs;
         const  int8_t * q8 = y[i].qs;
@@ -439,6 +523,7 @@ void dot_q3_K_q8_K_generic(int n, float* STRATA_RESTRICT s, const void* STRATA_R
     const block_q8_K* STRATA_RESTRICT y = (const block_q8_K*) vy;
 
     const int nb = n / QK_K;
+    if (nb <= 0) [[unlikely]] { *s = 0.0f; return; }
 
     alignas(32) int8_t  aux8[QK_K];
     alignas(32) float   sums [8];
@@ -450,6 +535,10 @@ void dot_q3_K_q8_K_generic(int n, float* STRATA_RESTRICT s, const void* STRATA_R
 
     float sumf = 0;
     for (int i = 0; i < nb; ++i) {
+        if (i + 2 < nb) {
+            prefetch_l1<sizeof(block_q3_K)>(&x[i + 2]);
+            prefetch_l1<sizeof(block_q8_K)>(&y[i + 2]);
+        }
         const uint8_t * STRATA_RESTRICT q3 = x[i].qs;
         const uint8_t * STRATA_RESTRICT hm = x[i].hmask;
         const  int8_t * STRATA_RESTRICT q8 = y[i].qs;
@@ -490,6 +579,7 @@ void dot_q4_K_q8_K_generic(int n, float* STRATA_RESTRICT s, const void* STRATA_R
     const block_q8_K* STRATA_RESTRICT y = (const block_q8_K*) vy;
 
     const int nb = n / QK_K;
+    if (nb <= 0) [[unlikely]] { *s = 0.0f; return; }
 
     uint32_t utmp[4];
     const uint8_t * scales = (const uint8_t*)&utmp[0];
@@ -502,6 +592,10 @@ void dot_q4_K_q8_K_generic(int n, float* STRATA_RESTRICT s, const void* STRATA_R
 
     float sumf = 0;
     for (int i = 0; i < nb; ++i) {
+        if (i + 2 < nb) {
+            prefetch_l1<sizeof(block_q4_K)>(&x[i + 2]);
+            prefetch_l1<sizeof(block_q8_K)>(&y[i + 2]);
+        }
         const uint8_t * STRATA_RESTRICT q4 = x[i].qs;
         const  int8_t * STRATA_RESTRICT q8 = y[i].qs;
         std::memset(aux32, 0, 8*sizeof(int32_t));
@@ -537,6 +631,7 @@ void dot_q5_K_q8_K_generic(int n, float* STRATA_RESTRICT s, const void* STRATA_R
     const block_q8_K* STRATA_RESTRICT y = (const block_q8_K*) vy;
 
     const int nb = n / QK_K;
+    if (nb <= 0) [[unlikely]] { *s = 0.0f; return; }
 
     uint32_t utmp[4];
     const uint8_t * scales = (const uint8_t*)&utmp[0];
@@ -549,6 +644,10 @@ void dot_q5_K_q8_K_generic(int n, float* STRATA_RESTRICT s, const void* STRATA_R
 
     float sumf = 0;
     for (int i = 0; i < nb; ++i) {
+        if (i + 2 < nb) {
+            prefetch_l1<sizeof(block_q5_K)>(&x[i + 2]);
+            prefetch_l1<sizeof(block_q8_K)>(&y[i + 2]);
+        }
         const uint8_t * STRATA_RESTRICT q4 = x[i].qs;
         const uint8_t * STRATA_RESTRICT hm = x[i].qh;
         const  int8_t * STRATA_RESTRICT q8 = y[i].qs;
@@ -587,6 +686,7 @@ void dot_q6_K_q8_K_generic(int n, float* STRATA_RESTRICT s, const void* STRATA_R
     const block_q8_K* STRATA_RESTRICT y = (const block_q8_K*) vy;
 
     const int nb = n / QK_K;
+    if (nb <= 0) [[unlikely]] { *s = 0.0f; return; }
 
     alignas(32) int8_t  aux8[QK_K];
     alignas(32) float   sums [8];
@@ -595,6 +695,10 @@ void dot_q6_K_q8_K_generic(int n, float* STRATA_RESTRICT s, const void* STRATA_R
 
     float sumf = 0;
     for (int i = 0; i < nb; ++i) {
+        if (i + 2 < nb) {
+            prefetch_l1<sizeof(block_q6_K)>(&x[i + 2]);
+            prefetch_l1<sizeof(block_q8_K)>(&y[i + 2]);
+        }
         const uint8_t * STRATA_RESTRICT q4 = x[i].ql;
         const uint8_t * STRATA_RESTRICT qh = x[i].qh;
         const  int8_t * STRATA_RESTRICT q8 = y[i].qs;
@@ -630,9 +734,14 @@ void dot_iq1_s_q8_K_generic(int n, float* STRATA_RESTRICT s, const void* STRATA_
     const block_q8_K* STRATA_RESTRICT y = (const block_q8_K*) vy;
 
     const int nb = n / QK_K;
+    if (nb <= 0) [[unlikely]] { *s = 0.0f; return; }
 
     float sumf = 0;
     for (int i = 0; i < nb; i++) {
+        if (i + 2 < nb) {
+            prefetch_l1<sizeof(block_iq1_s)>(&x[i + 2]);
+            prefetch_l1<sizeof(block_q8_K)>(&y[i + 2]);
+        }
 
         const int8_t   * q8 = y[i].qs;
         const uint8_t  * qs = x[i].qs;
@@ -669,11 +778,16 @@ void dot_iq1_m_q8_K_generic(int n, float* STRATA_RESTRICT s, const void* STRATA_
     const block_q8_K* STRATA_RESTRICT y = (const block_q8_K*) vy;
 
     const int nb = n / QK_K;
+    if (nb <= 0) [[unlikely]] { *s = 0.0f; return; }
 
     int sum1[2], sum2[2], delta[4];
 
     float sumf = 0;
     for (int i = 0; i < nb; i++) {
+        if (i + 2 < nb) {
+            prefetch_l1<sizeof(block_iq1_m)>(&x[i + 2]);
+            prefetch_l1<sizeof(block_q8_K)>(&y[i + 2]);
+        }
 
         const int8_t   * q8 = y[i].qs;
         const uint8_t  * qs = x[i].qs;
@@ -725,12 +839,17 @@ void dot_iq2_xxs_q8_K_generic(int n, float* STRATA_RESTRICT s, const void* STRAT
     const block_q8_K* STRATA_RESTRICT y = (const block_q8_K*) vy;
 
     const int nb = n / QK_K;
+    if (nb <= 0) [[unlikely]] { *s = 0.0f; return; }
 
     uint32_t aux32[2];
     const uint8_t * aux8 = (const uint8_t *)aux32;
 
     float sumf = 0.f;
     for (int i = 0; i < nb; ++i) {
+        if (i + 2 < nb) {
+            prefetch_l1<sizeof(block_iq2_xxs)>(&x[i + 2]);
+            prefetch_l1<sizeof(block_q8_K)>(&y[i + 2]);
+        }
         const float d = fp16_to_fp32(x[i].d) * y[i].d;
         const uint16_t * STRATA_RESTRICT q2 = x[i].qs;
         const int8_t   * STRATA_RESTRICT q8 = y[i].qs;
@@ -761,9 +880,14 @@ void dot_iq2_xs_q8_K_generic(int n, float* STRATA_RESTRICT s, const void* STRATA
     const block_q8_K* STRATA_RESTRICT y = (const block_q8_K*) vy;
 
     const int nb = n / QK_K;
+    if (nb <= 0) [[unlikely]] { *s = 0.0f; return; }
 
     float sumf = 0.f;
     for (int i = 0; i < nb; ++i) {
+        if (i + 2 < nb) {
+            prefetch_l1<sizeof(block_iq2_xs)>(&x[i + 2]);
+            prefetch_l1<sizeof(block_q8_K)>(&y[i + 2]);
+        }
         const float d = fp16_to_fp32(x[i].d) * y[i].d;
         const uint16_t * STRATA_RESTRICT q2 = x[i].qs;
         const uint8_t  * STRATA_RESTRICT sc = x[i].scales;
@@ -799,9 +923,14 @@ void dot_iq2_s_q8_K_generic(int n, float* STRATA_RESTRICT s, const void* STRATA_
     const block_q8_K* STRATA_RESTRICT y = (const block_q8_K*) vy;
 
     const int nb = n / QK_K;
+    if (nb <= 0) [[unlikely]] { *s = 0.0f; return; }
 
     float sumf = 0;
     for (int i = 0; i < nb; i++) {
+        if (i + 2 < nb) {
+            prefetch_l1<sizeof(block_iq2_s)>(&x[i + 2]);
+            prefetch_l1<sizeof(block_q8_K)>(&y[i + 2]);
+        }
 
         const float d = fp16_to_fp32(x[i].d) * y[i].d;
         const int8_t  * q8 = y[i].qs;
@@ -842,11 +971,16 @@ void dot_iq3_xxs_q8_K_generic(int n, float* STRATA_RESTRICT s, const void* STRAT
     const block_q8_K* STRATA_RESTRICT y = (const block_q8_K*) vy;
 
     const int nb = n / QK_K;
+    if (nb <= 0) [[unlikely]] { *s = 0.0f; return; }
 
     uint32_t aux32;
 
     float sumf = 0.f;
     for (int i = 0; i < nb; ++i) {
+        if (i + 2 < nb) {
+            prefetch_l1<sizeof(block_iq3_xxs)>(&x[i + 2]);
+            prefetch_l1<sizeof(block_q8_K)>(&y[i + 2]);
+        }
         const float d = fp16_to_fp32(x[i].d) * y[i].d;
         const uint8_t * STRATA_RESTRICT q3 = x[i].qs;
         const uint8_t * STRATA_RESTRICT gas = x[i].qs + QK_K/4;
@@ -879,9 +1013,14 @@ void dot_iq3_s_q8_K_generic(int n, float* STRATA_RESTRICT s, const void* STRATA_
     const block_q8_K* STRATA_RESTRICT y = (const block_q8_K*) vy;
 
     const int nb = n / QK_K;
+    if (nb <= 0) [[unlikely]] { *s = 0.0f; return; }
 
     float sumf = 0.f;
     for (int i = 0; i < nb; ++i) {
+        if (i + 2 < nb) {
+            prefetch_l1<sizeof(block_iq3_s)>(&x[i + 2]);
+            prefetch_l1<sizeof(block_q8_K)>(&y[i + 2]);
+        }
         const float d = fp16_to_fp32(x[i].d) * y[i].d;
         const uint8_t * STRATA_RESTRICT qs = x[i].qs;
         const uint8_t * STRATA_RESTRICT qh = x[i].qh;
@@ -909,9 +1048,14 @@ void dot_iq4_xs_q8_K_generic(int n, float* STRATA_RESTRICT s, const void* STRATA
     const block_q8_K* STRATA_RESTRICT y = (const block_q8_K*) vy;
 
     const int nb = n / QK_K;
+    if (nb <= 0) [[unlikely]] { *s = 0.0f; return; }
 
     float sumf = 0;
     for (int ibl = 0; ibl < nb; ++ibl) {
+        if (ibl + 2 < nb) {
+            prefetch_l1<sizeof(block_iq4_xs)>(&x[ibl + 2]);
+            prefetch_l1<sizeof(block_q8_K)>(&y[ibl + 2]);
+        }
         const float d4d8 = fp16_to_fp32(x[ibl].d) * y[ibl].d;
         uint16_t h = x[ibl].scales_h;
         const uint8_t * qs = x[ibl].qs;

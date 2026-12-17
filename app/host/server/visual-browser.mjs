@@ -37,12 +37,31 @@ export const MAX_SESSIONS = 2;
 export const SCREENCAST_IDLE_MS = 10_000;
 export const TEMP_DIR_MAX_AGE_MS = 2 * 3600_000;
 const IDLE_TTL_MS = 5 * 60 * 1000;
+const EMPTY_BUF = Buffer.alloc(0);
+const MAX_WS_MESSAGE_BYTES = 64 * 1024 * 1024;
+const LINE_SPLIT_RE = /\r?\n/;
+const DEVTOOLS_PORT_RE = /^\d{2,5}$/;
+const DEVTOOLS_PATH_RE = /^\/devtools\/browser\/[\w-]+$/;
+const SCHEME_PREFIX_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:/;
+const BACKSLASH_RE = /\\/g;
+const IPV4_MAPPED_HEX_RE = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/;
+const IPV4_MAPPED_DEC_RE = /^::ffff:\d+\.\d+\.\d+\.\d+$/;
+const METADATA_IPV4_RE = /^169\.254\./;
+const LOOPBACK_IPV4_RE = /^127\./;
+const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '0.0.0.0', '::1', '::']);
+const DEVTOOLS_LISTENING_RE = /DevTools listening on (ws:\/\/127\.0\.0\.1:\d+\/[^\r\n]+)/i;
+const WS_SCHEME_RE = /^ws:/i;
+const HTTP_SCHEME_RE = /^https?:\/\//i;
+const HTML_EXT_RE = /\.html?$/i;
+const LEADING_AT_RE = /^@/;
+const ESCAPE_ATTR_RE = /["\\]/g;
+const SCROLL_KEY_RE = /^(PageDown|PageUp|ArrowDown|ArrowUp|Home|End| )$/i;
 
 /** The browser's DevTools address from the `DevToolsActivePort` file in its profile folder (line 1 the port, line 2 the path), or null while it is not there. */
 export function readDevToolsPortFile(profileDir) {
   try {
-    const [port, path] = readFileSync(join(profileDir, 'DevToolsActivePort'), 'utf8').split(/\r?\n/);
-    return /^\d{2,5}$/.test(port ?? '') && /^\/devtools\/browser\/[\w-]+$/.test(path ?? '') ? `ws://127.0.0.1:${port}${path}` : null;
+    const [port, path] = readFileSync(join(profileDir, 'DevToolsActivePort'), 'utf8').split(LINE_SPLIT_RE);
+    return DEVTOOLS_PORT_RE.test(port ?? '') && DEVTOOLS_PATH_RE.test(path ?? '') ? `ws://127.0.0.1:${port}${path}` : null;
   } catch { return null; }
 }
 
@@ -146,9 +165,8 @@ function connectWebSocket(wsUrl, timeoutMs = 10_000) {
     req.on('upgrade', (_res, socket) => {
       const listeners = [];
       const closeListeners = [];
-      const MAX_WS_MESSAGE_BYTES = 64 * 1024 * 1024;
       let closed = false;
-      let buf = Buffer.alloc(0);
+      let buf = EMPTY_BUF;
       let frag = [];
       let fragBytes = 0;
       const emitClose = () => {
@@ -161,7 +179,7 @@ function connectWebSocket(wsUrl, timeoutMs = 10_000) {
       socket.on('error', () => { try { socket.destroy(); } catch {} });
       socket.on('data', chunk => {
         if (buf.length + chunk.length > MAX_WS_MESSAGE_BYTES + 16) { socket.destroy(); return; }
-        buf = Buffer.concat([buf, chunk]);
+        buf = buf.length === 0 ? chunk : Buffer.concat([buf, chunk]);
         while (buf.length >= 2) {
           const b0 = buf[0], b1 = buf[1];
           const fin = (b0 & 0x80) !== 0;
@@ -180,20 +198,29 @@ function connectWebSocket(wsUrl, timeoutMs = 10_000) {
             len = Number(bigLen);
             offset = 10;
           }
-          if (len > 64 * 1024 * 1024) { socket.destroy(); return; }
+          if (len > MAX_WS_MESSAGE_BYTES) { socket.destroy(); return; }
           const maskLen = masked ? 4 : 0;
-          if (buf.length < offset + maskLen + len) return;
-          const payload = Buffer.from(buf.subarray(offset + maskLen, offset + maskLen + len));
+          const payloadStart = offset + maskLen;
+          const frameEnd = payloadStart + len;
+          if (buf.length < frameEnd) return;
+          if (opcode === 0x8) { buf = frameEnd === buf.length ? EMPTY_BUF : buf.subarray(frameEnd); socket.end(); return; }
+          if (opcode === 0xa) { buf = frameEnd === buf.length ? EMPTY_BUF : buf.subarray(frameEnd); continue; }
+          if (!masked && fin && frag.length === 0 && opcode !== 0x9) {
+            const full = buf.toString('utf8', payloadStart, frameEnd);
+            buf = frameEnd === buf.length ? EMPTY_BUF : buf.subarray(frameEnd);
+            for (const fn of [...listeners]) { try { fn(full); } catch {} }
+            continue;
+          }
+          const payload = Buffer.from(buf.subarray(payloadStart, frameEnd));
           if (masked) {
             const mask = buf.subarray(offset, offset + 4);
             for (let i = 0; i < payload.length; i++) payload[i] ^= mask[i & 3];
           }
-          buf = buf.subarray(offset + maskLen + len);
-          if (opcode === 0x8) { socket.end(); return; }
+          buf = frameEnd === buf.length ? EMPTY_BUF : buf.subarray(frameEnd);
           if (opcode === 0x9) {
             if (!socket.destroyed && socket.writable && payload.length <= 125) {
               const mask = randomBytes(4);
-              const pong = Buffer.alloc(6 + payload.length);
+              const pong = Buffer.allocUnsafe(6 + payload.length);
               pong[0] = 0x8a;
               pong[1] = 0x80 | payload.length;
               mask.copy(pong, 2);
@@ -202,12 +229,11 @@ function connectWebSocket(wsUrl, timeoutMs = 10_000) {
             }
             continue;
           }
-          if (opcode === 0xa) continue;
           fragBytes += payload.length;
           if (fragBytes > MAX_WS_MESSAGE_BYTES) { frag = []; fragBytes = 0; socket.destroy(); return; }
           frag.push(payload);
           if (fin) {
-            const full = Buffer.concat(frag).toString('utf8');
+            const full = (frag.length === 1 ? frag[0] : Buffer.concat(frag)).toString('utf8');
             frag = [];
             fragBytes = 0;
             for (const fn of [...listeners]) { try { fn(full); } catch {} }
@@ -219,23 +245,22 @@ function connectWebSocket(wsUrl, timeoutMs = 10_000) {
         if (closed || socket.destroyed || !socket.writable) throw new Error('Browser connection closed.');
         const data = Buffer.from(text, 'utf8');
         const mask = randomBytes(4);
-        let head;
-        if (data.length < 126) {
-          head = Buffer.from([0x81, 0x80 | data.length]);
-        } else if (data.length < 65536) {
-          head = Buffer.alloc(4);
-          head[0] = 0x81;
-          head[1] = 0x80 | 126;
-          head.writeUInt16BE(data.length, 2);
+        const headLen = data.length < 126 ? 2 : data.length < 65536 ? 4 : 10;
+        const frame = Buffer.allocUnsafe(headLen + 4 + data.length);
+        frame[0] = 0x81;
+        if (headLen === 2) {
+          frame[1] = 0x80 | data.length;
+        } else if (headLen === 4) {
+          frame[1] = 0x80 | 126;
+          frame.writeUInt16BE(data.length, 2);
         } else {
-          head = Buffer.alloc(10);
-          head[0] = 0x81;
-          head[1] = 0x80 | 127;
-          head.writeBigUInt64BE(BigInt(data.length), 2);
+          frame[1] = 0x80 | 127;
+          frame.writeBigUInt64BE(BigInt(data.length), 2);
         }
-        const maskedData = Buffer.alloc(data.length);
-        for (let i = 0; i < data.length; i++) maskedData[i] = data[i] ^ mask[i & 3];
-        socket.write(Buffer.concat([head, mask, maskedData]));
+        mask.copy(frame, headLen);
+        const outOffset = headLen + 4;
+        for (let i = 0; i < data.length; i++) frame[outOffset + i] = data[i] ^ mask[i & 3];
+        socket.write(frame);
       };
       finish(resolvePromise, {
         send,
@@ -254,27 +279,26 @@ export function validateBrowserTarget(rawUrl, { hostPort, forbiddenPorts = [], w
   if (!input) throw new Error('Provide a URL or HTML file path to open.');
   if (input.includes('\0')) throw new Error('Invalid browser URL.');
 
-  if (workspacePath && !/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(input) && !input.startsWith('//')) {
+  const hasScheme = SCHEME_PREFIX_RE.test(input);
+  if (workspacePath && !hasScheme && !input.startsWith('//')) {
     let root;
     try { root = realpathSync(workspacePath); } catch { root = null; }
     if (root) {
       const prefix = root.endsWith(sep) ? root : root + sep;
       const full = resolve(root, input);
-      if (existsSync(full)) {
-        let real = null;
-        try { real = realpathSync(full); } catch { real = null; }
-        if (real) {
-          const inside = real === root || real.startsWith(prefix);
-          if (!inside) throw new Error('Browser access outside the current workspace folder is blocked.');
-          return { url: pathToFileURL(real).href, displayUrl: input, localFile: real };
-        }
+      let real = null;
+      try { real = realpathSync(full); } catch { real = null; }
+      if (real) {
+        const inside = real === root || real.startsWith(prefix);
+        if (!inside) throw new Error('Browser access outside the current workspace folder is blocked.');
+        return { url: pathToFileURL(real).href, displayUrl: input, localFile: real };
       }
     }
   }
 
   let parsed;
   try {
-    parsed = new URL(/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(input) ? input : `https://${input}`);
+    parsed = new URL(hasScheme ? input : `https://${input}`);
   } catch {
     throw new Error(`Invalid browser URL: ${input}`);
   }
@@ -289,7 +313,7 @@ export function validateBrowserTarget(rawUrl, { hostPort, forbiddenPorts = [], w
     if (targetPath !== root && !targetPath.startsWith(prefix)) {
       throw new Error('Browser file:// access outside the chat workspace folder is blocked.');
     }
-    return { url: parsed.href, displayUrl: targetPath.slice(root.length + 1).replace(/\\/g, '/') || parsed.pathname, localFile: targetPath };
+    return { url: parsed.href, displayUrl: targetPath.slice(root.length + 1).replace(BACKSLASH_RE, '/') || parsed.pathname, localFile: targetPath };
   }
 
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
@@ -299,27 +323,23 @@ export function validateBrowserTarget(rawUrl, { hostPort, forbiddenPorts = [], w
   const host = parsed.hostname.toLowerCase();
   const bareHost = host.startsWith('[') && host.endsWith(']') ? host.slice(1, -1) : host;
   let mappedIpv4 = null;
-  const v4HexMatch = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(bareHost);
+  const v4HexMatch = IPV4_MAPPED_HEX_RE.exec(bareHost);
   if (v4HexMatch) {
     const hi = Number.parseInt(v4HexMatch[1], 16);
     const lo = Number.parseInt(v4HexMatch[2], 16);
     mappedIpv4 = `${(hi >> 8) & 255}.${hi & 255}.${(lo >> 8) & 255}.${lo & 255}`;
-  } else if (/^::ffff:\d+\.\d+\.\d+\.\d+$/.test(bareHost)) {
+  } else if (IPV4_MAPPED_DEC_RE.test(bareHost)) {
     mappedIpv4 = bareHost.slice(7);
   }
   const effectiveHost = mappedIpv4 ?? bareHost;
-  if (BLOCKED_HOSTS.has(host) || BLOCKED_HOSTS.has(effectiveHost) || /^169\.254\./.test(effectiveHost)) {
+  if (BLOCKED_HOSTS.has(host) || BLOCKED_HOSTS.has(effectiveHost) || METADATA_IPV4_RE.test(effectiveHost)) {
     throw new Error('Access to cloud metadata addresses is blocked.');
   }
 
   const isLoopback =
-    effectiveHost === '127.0.0.1' ||
-    effectiveHost === 'localhost' ||
+    LOOPBACK_HOSTS.has(effectiveHost) ||
     effectiveHost.endsWith('.localhost') ||
-    effectiveHost === '0.0.0.0' ||
-    effectiveHost === '::1' ||
-    effectiveHost === '::' ||
-    /^127\./.test(effectiveHost);
+    LOOPBACK_IPV4_RE.test(effectiveHost);
   if (isLoopback) {
     const port = Number(parsed.port || (parsed.protocol === 'https:' ? 443 : 80));
     if (forbiddenPorts.includes(port)) {
@@ -413,22 +433,25 @@ class CdpConnection {
   }
 }
 
+const KEY_SPECS = Object.freeze({
+  Enter: Object.freeze({ key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, text: '\r' }),
+  Tab: Object.freeze({ key: 'Tab', code: 'Tab', windowsVirtualKeyCode: 9 }),
+  Escape: Object.freeze({ key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 }),
+  Backspace: Object.freeze({ key: 'Backspace', code: 'Backspace', windowsVirtualKeyCode: 8 }),
+  Delete: Object.freeze({ key: 'Delete', code: 'Delete', windowsVirtualKeyCode: 46 }),
+  ArrowDown: Object.freeze({ key: 'ArrowDown', code: 'ArrowDown', windowsVirtualKeyCode: 40 }),
+  ArrowUp: Object.freeze({ key: 'ArrowUp', code: 'ArrowUp', windowsVirtualKeyCode: 38 }),
+  ArrowLeft: Object.freeze({ key: 'ArrowLeft', code: 'ArrowLeft', windowsVirtualKeyCode: 37 }),
+  ArrowRight: Object.freeze({ key: 'ArrowRight', code: 'ArrowRight', windowsVirtualKeyCode: 39 }),
+  PageDown: Object.freeze({ key: 'PageDown', code: 'PageDown', windowsVirtualKeyCode: 34 }),
+  PageUp: Object.freeze({ key: 'PageUp', code: 'PageUp', windowsVirtualKeyCode: 33 }),
+  Space: Object.freeze({ key: ' ', code: 'Space', windowsVirtualKeyCode: 32, text: ' ' }),
+});
+
 function keySpec(key) {
-  const map = {
-    Enter: { key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, text: '\r' },
-    Tab: { key: 'Tab', code: 'Tab', windowsVirtualKeyCode: 9 },
-    Escape: { key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 },
-    Backspace: { key: 'Backspace', code: 'Backspace', windowsVirtualKeyCode: 8 },
-    Delete: { key: 'Delete', code: 'Delete', windowsVirtualKeyCode: 46 },
-    ArrowDown: { key: 'ArrowDown', code: 'ArrowDown', windowsVirtualKeyCode: 40 },
-    ArrowUp: { key: 'ArrowUp', code: 'ArrowUp', windowsVirtualKeyCode: 38 },
-    ArrowLeft: { key: 'ArrowLeft', code: 'ArrowLeft', windowsVirtualKeyCode: 37 },
-    ArrowRight: { key: 'ArrowRight', code: 'ArrowRight', windowsVirtualKeyCode: 39 },
-    PageDown: { key: 'PageDown', code: 'PageDown', windowsVirtualKeyCode: 34 },
-    PageUp: { key: 'PageUp', code: 'PageUp', windowsVirtualKeyCode: 33 },
-    Space: { key: ' ', code: 'Space', windowsVirtualKeyCode: 32, text: ' ' },
-  };
-  return map[key] ?? { key: String(key), code: String(key), windowsVirtualKeyCode: String(key).toUpperCase().charCodeAt(0) || 0 };
+  if (Object.hasOwn(KEY_SPECS, key)) return KEY_SPECS[key];
+  const s = String(key);
+  return { key: s, code: s, windowsVirtualKeyCode: s.toUpperCase().charCodeAt(0) || 0 };
 }
 
 export function createVisualBrowserManager({
@@ -565,7 +588,7 @@ export function createVisualBrowserManager({
         const onData = chunk => {
           stderr += chunk.toString('utf8');
           if (stderr.length > 32_768) stderr = stderr.slice(-16_384);
-          const m = stderr.match(/DevTools listening on (ws:\/\/127\.0\.0\.1:\d+\/[^\r\n]+)/i);
+          const m = DEVTOOLS_LISTENING_RE.exec(stderr);
           if (m) finish(resolvePromise, m[1].trim());
         };
         const onError = err => finish(rejectPromise, err);
@@ -582,7 +605,7 @@ export function createVisualBrowserManager({
         proc.on('exit', onExit);
       });
 
-      const cdpOrigin = new URL(browserWsUrl).origin.replace(/^ws:/i, 'http:');
+      const cdpOrigin = new URL(browserWsUrl).origin.replace(WS_SCHEME_RE, 'http:');
       let pageWsUrl = null;
       for (let attempt = 0; attempt < 20; attempt++) {
         try {
@@ -667,7 +690,10 @@ export function createVisualBrowserManager({
     if (!sess) {
       const sessionCap = Number.isFinite(maxSessions) && maxSessions >= 1 ? Math.floor(maxSessions) : MAX_SESSIONS;
       while (sessions.size >= sessionCap) {
-        const oldest = [...sessions.values()].sort((a, b) => a.updatedAt - b.updatedAt)[0];
+        let oldest = null;
+        for (const s of sessions.values()) {
+          if (!oldest || s.updatedAt < oldest.updatedAt) oldest = s;
+        }
         if (!oldest) break;
         await closeSession(oldest.sessionId);
       }
@@ -799,7 +825,7 @@ export function createVisualBrowserManager({
   async function resolveTarget(sess, { ref, x, y }) {
     if (ref) {
       const info = await evaluate(sess, resolveRefExpression(ref));
-      if (!info) throw new Error(`Element @${String(ref).replace(/^@/, '')} is no longer on the page. Call browser_snapshot to refresh refs.`);
+      if (!info) throw new Error(`Element @${String(ref).replace(LEADING_AT_RE, '')} is no longer on the page. Call browser_snapshot to refresh refs.`);
       return info;
     }
     if (typeof x === 'number' && Number.isFinite(x) && typeof y === 'number' && Number.isFinite(y)) {
@@ -863,12 +889,18 @@ export function createVisualBrowserManager({
     emit(sess, true);
     if (animationDelayMs > 0) await sleep(Math.min(animationDelayMs, 140));
 
-    const visibleEls = Array.isArray(snap?.elements)
-      ? snap.elements.filter(e => e.inViewport && e.rect?.width > 8 && e.rect?.height > 8)
-      : [];
+    let secondary = null;
+    if (Array.isArray(snap?.elements)) {
+      let seenVisible = 0;
+      for (let i = 0; i < snap.elements.length; i++) {
+        const e = snap.elements[i];
+        if (e?.inViewport && e.rect?.width > 8 && e.rect?.height > 8) {
+          if (++seenVisible === 2) { secondary = e; break; }
+        }
+      }
+    }
     const waypoints = [];
     waypoints.push({ x: Math.round(vw * 0.42), y: Math.round(vh * 0.25), label });
-    const secondary = visibleEls.length >= 2 ? visibleEls[1] : null;
     if (secondary?.rect) {
       waypoints.push({
         x: Math.round(secondary.rect.x + Math.min(secondary.rect.width, 160) / 2),
@@ -996,20 +1028,18 @@ export function createVisualBrowserManager({
         return { snapshot: snap, text: formatSnapshotForModel(snap, sess.consoleErrors) };
       }
       const raw = String(url ?? '').trim();
-      if (workspacePath && raw && !raw.includes('\0') && !/^https?:\/\//i.test(raw)) {
+      if (workspacePath && raw && !raw.includes('\0') && !HTTP_SCHEME_RE.test(raw)) {
         let root = null;
         try { root = realpathSync(workspacePath); } catch { root = null; }
         if (root) {
           const prefix = root.endsWith(sep) ? root : root + sep;
           const candidate = resolve(root, raw);
-          if (existsSync(candidate)) {
-            let real = null;
-            try { real = realpathSync(candidate); } catch { real = null; }
-            if (real && (real === root || real.startsWith(prefix)) && /\.html?$/i.test(extname(real)) && statSync(real).isFile()) {
-              const fileHtml = readFileSync(real, 'utf8');
-              const snap = await openStageHtml(sess, { html: fileHtml, title: title || raw, filePath: raw, stepLabel: `Opened ${raw}` });
-              return { snapshot: snap, text: formatSnapshotForModel(snap, sess.consoleErrors) };
-            }
+          let real = null;
+          try { real = realpathSync(candidate); } catch { real = null; }
+          if (real && (real === root || real.startsWith(prefix)) && HTML_EXT_RE.test(extname(real)) && statSync(real).isFile()) {
+            const fileHtml = readFileSync(real, 'utf8');
+            const snap = await openStageHtml(sess, { html: fileHtml, title: title || raw, filePath: raw, stepLabel: `Opened ${raw}` });
+            return { snapshot: snap, text: formatSnapshotForModel(snap, sess.consoleErrors) };
           }
         }
       }
@@ -1100,7 +1130,7 @@ export function createVisualBrowserManager({
       await sess.cdp.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: cx, y: cy, button: 'left', clickCount: 1 });
       if (clear && target.ref) {
         await evaluate(sess, `(() => {
-          const el = document.querySelector(${JSON.stringify(`[data-strata-ref="${String(target.ref).replace(/["\\]/g, '\\$&')}"]`)});
+          const el = document.querySelector(${JSON.stringify(`[data-strata-ref="${String(target.ref).replace(ESCAPE_ATTR_RE, '\\$&')}"]`)});
           if (el && ('value' in el)) { el.focus(); el.value = ''; el.dispatchEvent(new Event('input', { bubbles: true })); }
         })()`);
       }
@@ -1120,7 +1150,7 @@ export function createVisualBrowserManager({
     async press(sessionId, { key }) {
       const sess = await ensureSession(sessionId);
       const spec = keySpec(key);
-      if (/^(PageDown|PageUp|ArrowDown|ArrowUp|Home|End| )$/i.test(spec.key)) {
+      if (SCROLL_KEY_RE.test(spec.key)) {
         sess.highlight = null;
       }
       addStep(sess, 'press', `Pressing ${spec.key}`);
@@ -1175,18 +1205,25 @@ export function createVisualBrowserManager({
       emit(sess, false);
       await evaluate(sess, SNAPSHOT_EXPRESSION);
       const audit = await evaluate(sess, DESIGN_AUDIT_EXPRESSION);
-      const sweepTargets = [
-        ...(audit?.issues ?? []).slice(0, 3).map(i => ({
-          label: i.kind === 'low-contrast' ? 'Contrast issue' : i.kind === 'horizontal-overflow' ? 'Overflow detected' : 'Checking issue',
+      const sweepTargets = [];
+      const auditIssues = audit?.issues ?? [];
+      for (let i = 0; i < auditIssues.length && sweepTargets.length < 3; i++) {
+        const item = auditIssues[i];
+        sweepTargets.push({
+          label: item.kind === 'low-contrast' ? 'Contrast issue' : item.kind === 'horizontal-overflow' ? 'Overflow detected' : 'Checking issue',
           tone: 'warn',
-          rect: i.rect,
-        })),
-        ...(audit?.regions ?? []).slice(0, 3).map(r => ({
-          label: `Checking ${r.label.toLowerCase()}`,
+          rect: item.rect,
+        });
+      }
+      const auditRegions = audit?.regions ?? [];
+      for (let i = 0; i < auditRegions.length && sweepTargets.length < 4 && i < 3; i++) {
+        const reg = auditRegions[i];
+        sweepTargets.push({
+          label: `Checking ${reg.label.toLowerCase()}`,
           tone: 'inspect',
-          rect: r.rect,
-        })),
-      ].slice(0, 4);
+          rect: reg.rect,
+        });
+      }
 
       for (const item of sweepTargets) {
         if (!item.rect) continue;

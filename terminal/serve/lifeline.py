@@ -79,6 +79,8 @@ _anchor_lock = threading.Lock()
 
 def _the_anchor() -> _Anchor:
     global _anchor
+    if _anchor is not None:
+        return _anchor
     with _anchor_lock:
         if _anchor is None:
             _anchor = _Anchor()
@@ -109,11 +111,11 @@ def start_of(p):
     # spared the child it was meant to end.
     try:
         with open("/proc/%d/stat" % p, "rb") as f:   # closed explicitly: start_of runs up to 42 times per child
-            raw = f.read().decode("utf-8", "replace")
-        fields = raw[raw.rindex(")") + 2:].split()
-        if fields[0] == "Z":                       # exited; only its parent has not collected it
+            raw = f.read()
+        fields = raw[raw.rindex(b")") + 2:].split()
+        if fields[0] == b"Z":                      # exited; only its parent has not collected it
             return None
-        return "l:" + fields[19]
+        return "l:" + fields[19].decode("ascii", "replace")
     except Exception:
         pass
     if os.path.exists("/proc/self/stat"):          # Linux, and that PID has no /proc entry any more
@@ -163,9 +165,10 @@ def _start_token(pid: int) -> str:
     """
     if sys.platform.startswith("linux"):
         try:
-            fields = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
-            rest = fields[fields.rindex(")") + 2:].split()
-            return "" if rest[0] == "Z" else "l:" + rest[19]      # starttime, clock ticks since boot
+            with open(f"/proc/{pid}/stat", "rb") as f:
+                raw = f.read()
+            rest = raw[raw.rindex(b")") + 2:].split()
+            return "" if rest[0] == b"Z" else "l:" + rest[19].decode("ascii", "replace")      # starttime, clock ticks since boot
         except (OSError, ValueError, IndexError):
             # procfs IS there and the entry is not readable: the process is gone (or is not ours), and there is
             # nothing to fall back to. Without procfs at all, fall through to `ps` - otherwise this side would
@@ -250,8 +253,12 @@ def reap(grace: float = 5.0) -> int:
     if isinstance(grace, bool) or not isinstance(grace, (int, float)) or not math.isfinite(grace) or grace < 0:
         grace = 0.0
     with _children_lock:
+        if not _children:
+            return 0
         alive = [c for c in _children if c.poll() is None]
         _children.intersection_update(alive)
+    if not alive:
+        return 0
     for child in alive:
         try:
             child.terminate()
@@ -338,8 +345,8 @@ def popen(args, role: str = "engine", **kw) -> subprocess.Popen:
     if isinstance(child, _REAL_POPEN):
         with _children_lock:
             dead = [c for c in _children if c.poll() is not None]
-            for c in dead:
-                _children.discard(c)
+            if dead:
+                _children.difference_update(dead)
             _children.add(child)
     pid = getattr(child, "pid", None)
     if isinstance(pid, int):
@@ -354,6 +361,8 @@ def popen(args, role: str = "engine", **kw) -> subprocess.Popen:
 # ------------------------------------------------------------------------------------------- stop signals
 
 _console_handler = None            # the ctypes callback must stay referenced for the life of the process
+_STOP_SIGNALS = (("SIGTERM", "sigterm"), ("SIGHUP", "sighup"), ("SIGBREAK", "sigbreak"))
+_WIN_CONSOLE_EVENTS = {2: "console-close", 5: "logoff", 6: "shutdown"}
 
 
 def install_stop_handlers(request_stop, finished: threading.Event | None = None) -> None:
@@ -370,7 +379,7 @@ def install_stop_handlers(request_stop, finished: threading.Event | None = None)
         def handler(signum, frame):
             request_stop(reason)
         return handler
-    for name, reason in (("SIGTERM", "sigterm"), ("SIGHUP", "sighup"), ("SIGBREAK", "sigbreak")):
+    for name, reason in _STOP_SIGNALS:
         sig = getattr(signal, name, None)
         if sig is None:
             continue
@@ -384,11 +393,10 @@ def install_stop_handlers(request_stop, finished: threading.Event | None = None)
     if WINDOWS:
         import ctypes
         from ctypes import wintypes
-        events = {2: "console-close", 5: "logoff", 6: "shutdown"}
         prototype = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.DWORD)
 
         def on_console_event(event: int) -> bool:
-            reason = events.get(event)
+            reason = _WIN_CONSOLE_EVENTS.get(event)
             if reason is None:
                 return False                                    # Ctrl+C and Ctrl+Break: Python's own handling
             request_stop(reason)

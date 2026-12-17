@@ -1,8 +1,9 @@
-// src/program/generate_env_config.hpp - Centralized cached/inline std::getenv helpers for generate.cpp.
+// src/program/generate_env_config.hpp - Centralized dynamic std::getenv and safe numeric parsing helpers for generate.cpp.
 #pragma once
 
 #include "generate_numeric.hpp"
 
+#include <cerrno>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -29,6 +30,51 @@ inline bool is_eq1(const char* key) {
 }
 
 }  // namespace detail
+
+// ---- Safe numeric prefix parsers (replacing raw atoi/atol/atoll/atof without UB) ----
+
+inline int parse_int(const char* s, int def = 0) noexcept {
+    if (s == nullptr || s[0] == '\0') return def;
+    char* end = nullptr;
+    errno = 0;
+    const long v = std::strtol(s, &end, 10);
+    if (end == s) return def;
+    if (v > (std::numeric_limits<int>::max)()) return (std::numeric_limits<int>::max)();
+    if (v < (std::numeric_limits<int>::min)()) return (std::numeric_limits<int>::min)();
+    if (errno == ERANGE) return v < 0 ? (std::numeric_limits<int>::min)() : (std::numeric_limits<int>::max)();
+    return static_cast<int>(v);
+}
+
+inline int64_t parse_i64(const char* s, int64_t def = 0) noexcept {
+    if (s == nullptr || s[0] == '\0') return def;
+    char* end = nullptr;
+    errno = 0;
+    const long long v = std::strtoll(s, &end, 10);
+    if (end == s) return def;
+    return static_cast<int64_t>(v);
+}
+
+inline double parse_double(const char* s, double def = 0.0) noexcept {
+    if (s == nullptr || s[0] == '\0') return def;
+    char* end = nullptr;
+    errno = 0;
+    const double v = std::strtod(s, &end);
+    if (end == s || !std::isfinite(v)) return def;
+    return v;
+}
+
+// ---- Dynamic STRATA_* environment helpers (evaluated freshly per call; zero static caching) ----
+
+inline bool env_is_set(const char* k) noexcept { return std::getenv(k) != nullptr; }
+inline bool env_eq1(const char* k) noexcept { const char* v = std::getenv(k); return v != nullptr && v[0] == '1'; }
+inline bool env_set_ne0(const char* k) noexcept { const char* v = std::getenv(k); return v != nullptr && v[0] != '0'; }
+inline bool env_set_nonempty_ne0(const char* k) noexcept { const char* v = std::getenv(k); return v != nullptr && v[0] != '\0' && v[0] != '0'; }
+inline bool env_default_on(const char* k) noexcept { const char* v = std::getenv(k); return v == nullptr || v[0] != '0'; }
+inline bool env_flag_nonzero(const char* k) noexcept { const char* v = std::getenv(k); return v != nullptr && parse_int(v, 0) != 0; }
+inline bool env_flag_default_on(const char* k) noexcept { const char* v = std::getenv(k); return v == nullptr || parse_int(v, 0) != 0; }
+inline int env_int(const char* k, int def) noexcept { const char* v = std::getenv(k); return v != nullptr ? parse_int(v, 0) : def; }
+inline int64_t env_i64(const char* k, int64_t def) noexcept { const char* v = std::getenv(k); return v != nullptr ? parse_i64(v, 0) : def; }
+inline double env_double(const char* k, double def) noexcept { const char* v = std::getenv(k); return v != nullptr ? parse_double(v, 0.0) : def; }
 
 // ---- Dynamic STRATA_* environment settings (evaluated freshly per call) ----
 
@@ -84,7 +130,7 @@ STRATA_ENV_EQ1(arena_mmap_on, "STRATA_ARENA_MMAP")
 
 inline int primary_device() {
     const char* s = std::getenv("STRATA_PRIMARY_DEVICE");
-    const int n = s != nullptr ? std::atoi(s) : 0;
+    const int n = parse_int(s, 0);
     return n > 0 ? n : 0;
 }
 
@@ -92,7 +138,7 @@ STRATA_ENV_RAW(resident_pin_raw, "STRATA_RESIDENT_PIN")
 STRATA_ENV_RAW(io_stats_raw, "STRATA_IO_STATS")
 inline bool io_stats_on() {
     const char* s = io_stats_raw();
-    return s != nullptr && std::atoi(s) != 0;
+    return s != nullptr && parse_int(s, 0) != 0;
 }
 
 STRATA_ENV_SET(park_trace_on, "STRATA_PARK_TRACE")
@@ -114,6 +160,51 @@ STRATA_ENV_RAW(adapt_fetch_margin_raw, "STRATA_ADAPT_FETCH_MARGIN")
 STRATA_ENV_SET(adapt_fetch_verify_on, "STRATA_ADAPT_FETCH_VERIFY")
 STRATA_ENV_SET(cold_overlap_on, "STRATA_COLD_OVERLAP")
 STRATA_ENV_SET(head_host_off, "STRATA_HEAD_HOST_OFF")
+
+/// Per-turn / per-request snapshot of dynamic STRATA_* flags consulted inside
+/// tight decode, adaptation, refill, and slot loops. Always refreshed via
+/// `capture()` (never `static const`), eliminating per-token `std::getenv`
+/// overhead while preserving dynamic environment visibility across requests.
+struct DecodeEnvSnapshot {
+    bool adapt_nowait = false;
+    int adapt_lag = 1;
+    bool adapt_evict_sync = true;
+    bool trace_adapt = false;
+    bool refill_blocking = false;
+    bool logpos_on = false;
+    bool mixed_split_timing = false;
+    bool hip_adapt_kernel_copy = false;
+    bool pipe_byield_nodrain = false;
+    bool admit_merge_first = false;
+    bool park_async = false;
+    bool slot_ckpt_move = false;
+    bool slot_copy_batchsync = false;
+    bool pin_blobs = false;
+
+    static DecodeEnvSnapshot capture() noexcept {
+        DecodeEnvSnapshot s;
+        s.adapt_nowait = env_eq1("STRATA_ADAPT_NOWAIT");
+        const int lag = env_int("STRATA_ADAPT_LAG", 1);
+        s.adapt_lag = lag > 1 ? lag : 1;
+        s.adapt_evict_sync = env_flag_default_on("STRATA_ADAPT_EVICT_SYNC");
+        s.trace_adapt = env_is_set("STRATA_TRACE_ADAPT");
+        s.refill_blocking = env_is_set("STRATA_REFILL_BLOCKING");
+        s.logpos_on = strata::program::env_cfg::logpos_on();
+        s.mixed_split_timing = env_is_set("STRATA_SPLIT_TIMING");
+        s.hip_adapt_kernel_copy = env_eq1("STRATA_HIP_ADAPT_KERNEL_COPY");
+        s.pipe_byield_nodrain = env_set_ne0("STRATA_PIPE_BYIELD_NODRAIN");
+        s.admit_merge_first = env_set_ne0("STRATA_ADMIT_MERGE_FIRST");
+        s.park_async = env_eq1("STRATA_PARK_ASYNC");
+        s.slot_ckpt_move = env_set_ne0("STRATA_SLOT_CKPT_MOVE");
+        s.slot_copy_batchsync = env_set_ne0("STRATA_SLOT_COPY_BATCHSYNC");
+#if (defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)) && !defined(_WIN32)
+        s.pin_blobs = env_eq1("STRATA_ARENA_MMAP");
+#else
+        s.pin_blobs = false;
+#endif
+        return s;
+    }
+};
 
 #undef STRATA_ENV_RAW
 #undef STRATA_ENV_SET

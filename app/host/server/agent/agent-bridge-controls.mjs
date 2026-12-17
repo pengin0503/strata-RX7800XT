@@ -12,6 +12,14 @@ import { buildAnswer } from './user-questions.mjs';
 import { BASE_TOKENS, COUNT_ABOVE_CHARS, FIT_TEXT, countTokens, decideFit, fill } from './context-fit.mjs';
 import { AgentUnavailable, after, beforeAbort, safeParseJsonObject, withEarlierConversation } from './agent-bridge-util.mjs';
 
+const LIVE_HELPER_EVENTS = new Set(['turn/start', 'step/start', 'tool/call']);
+const HELPER_ID_RE = /^[\w.:@-]{1,160}$/;
+const HELPER_GONE_RE = /continuable|one-shot|not.*(found|live|open)|unavailable|closed|ended/i;
+const COMPACT_NOT_FOUND_RE = /not.found|no such/i;
+const COMPACTED_PREFIX_RE = /^Compacted/i;
+const COMPACT_BUSY_RE = /active compaction|not idle/i;
+const COMPACT_NOOP_RE = /useful summary|not smaller/i;
+
 export function createBridgeControls(ctx) {
   const {
     allowWork, getRt, getStarting, sessionMap, chats, chat, plans, queues, queueView,
@@ -55,11 +63,16 @@ export function createBridgeControls(ctx) {
       }
     }
     const syncLast = () => {
+      if (!c.last) return;
       const snap = cp.agent();
-      if (c.last) {
-        const list = Array.isArray(c.last.agents) ? c.last.agents : [];
-        const at = list.findIndex(a => a.id === helperId);
-        c.last.agents = at >= 0 ? list.map((a, i) => i === at ? snap : a) : [...list, snap];
+      const list = Array.isArray(c.last.agents) ? c.last.agents : [];
+      const at = list.findIndex(a => a.id === helperId);
+      if (at >= 0) {
+        const next = list.slice();
+        next[at] = snap;
+        c.last.agents = next;
+      } else {
+        c.last.agents = [...list, snap];
       }
     };
     syncLast();
@@ -70,7 +83,7 @@ export function createBridgeControls(ctx) {
         for (const r of Array.isArray(item.records) ? item.records : []) if (r?.type === 'event' && r.event) handleItem({ type: 'event', event: r.event }, true);
         return;
       }
-      if (!replay && (item.type === 'assistant-stream' || (item.type === 'event' && ['turn/start', 'step/start', 'tool/call'].includes(item.event?.type)))) {
+      if (!replay && (item.type === 'assistant-stream' || (item.type === 'event' && LIVE_HELPER_EVENTS.has(item.event?.type)))) {
         entry.sawLiveEvent = true;
       }
       cp.consume(item);
@@ -95,7 +108,7 @@ export function createBridgeControls(ctx) {
     allowWork();
     const clean = String(text ?? '').trim().slice(0, 8000);
     if (!clean) throw new AgentUnavailable('Type a few words for the helper.', 'helper-empty');
-    if (!/^[\w.:@-]{1,160}$/.test(String(helperId ?? ''))) throw new AgentUnavailable('That helper is not known.', 'helper-unknown');
+    if (!HELPER_ID_RE.test(String(helperId ?? ''))) throw new AgentUnavailable('That helper is not known.', 'helper-unknown');
     const parent = sessionMap[chatId]?.sessionId;
     const rt = getRt();
     if (!parent || !rt?.hp.running) throw new AgentUnavailable('The assistant is not running in this chat, so it cannot pass a message on. Send a message in the chat first.', 'helper-idle');
@@ -119,7 +132,7 @@ export function createBridgeControls(ctx) {
       return { ok: true, messageId: receipt?.messageId ?? null, delivery: delivery === 'steer' ? 'steer' : 'queue' };
     } catch (e) {
       log(`agent · message for a helper refused: ${String(e?.message ?? e).slice(0, 200)}`);
-      throw new AgentUnavailable(/continuable|one-shot|not.*(found|live|open)|unavailable|closed|ended/i.test(String(e?.message ?? '')) ? 'This helper cannot take a message any more. Ask the assistant in the chat to start a new one.' : 'The message could not be delivered right now. Try again in a moment.', 'helper-refused');
+      throw new AgentUnavailable(HELPER_GONE_RE.test(String(e?.message ?? '')) ? 'This helper cannot take a message any more. Ask the assistant in the chat to start a new one.' : 'The message could not be delivered right now. Try again in a moment.', 'helper-refused');
     }
   }
 
@@ -199,10 +212,14 @@ export function createBridgeControls(ctx) {
     if (c?.turn) {
       c.turn.mode = want;
       c.turn.projector.policy = MODE_PRESETS[want].approval;
-      if (want !== 'manual') {
+      if (want !== 'manual' && pending.size > 0) {
         const helpers = c.turn.children;
-        for (const [key, entry] of [...pending.entries()]) {
-          if (entry.sessionId !== sessionId && !helpers?.has(entry.sessionId)) continue;
+        const matched = [];
+        for (const [key, entry] of pending) {
+          if (entry.sessionId === sessionId || helpers?.has(entry.sessionId)) matched.push([key, entry]);
+        }
+        for (let i = 0; i < matched.length; i++) {
+          const [key, entry] = matched[i];
           pending.delete(key);
           if (pending.size === 0 && questions.size === 0) scheduleIdleReap();
           try { await rt.gw.answerEvent({ clientId: entry.clientId ?? rt.clientId, eventId: entry.eventId, outcome: want === 'bypass' ? 'allowed-once' : 'rejected' }); settled++; } catch { /* already answered */ }
@@ -216,8 +233,8 @@ export function createBridgeControls(ctx) {
     allowWork();
     const sessionId = sessionMap[chatId]?.sessionId;
     const callStr = String(callId ?? '');
-    const [maybeChild] = callStr.split(':');
-    const ownHelper = callStr.includes(':') && chats.get(chatId)?.turn?.children?.has(maybeChild);
+    const sep = callStr.indexOf(':');
+    const ownHelper = sep >= 0 && chats.get(chatId)?.turn?.children?.has(callStr.slice(0, sep));
     const key = ownHelper ? callStr : `${sessionId}:${callStr}`;
     let entry = sessionId ? pending.get(key) : null;
     for (let i = 0; !entry && sessionId && i < 40 && getRt()?.hp?.running; i++) {
@@ -280,18 +297,20 @@ export function createBridgeControls(ctx) {
     const before = await contextOf(runtime, sessionId);
     let result;
     try { result = (await runtime.gw.rpc('commands/execute', { agentId: sessionId, line: '/compact', submittedAttachments: [] }))?.result; }
-    catch (e) { return { ok: false, reason: /not.found|no such/i.test(String(e.message)) ? 'nothing' : 'failed', before, text: String(e.message ?? e) }; }
+    catch (e) { return { ok: false, reason: COMPACT_NOT_FOUND_RE.test(String(e.message)) ? 'nothing' : 'failed', before, text: String(e.message ?? e) }; }
     const text = String(result?.text ?? '');
     log('agent · compact: ' + (result?.kind ?? 'none') + ' ' + text.slice(0, 140));
-    if (result?.kind === 'success' && /^Compacted/i.test(text)) return { ok: true, before, after: await contextOf(runtime, sessionId) };
+    if (result?.kind === 'success' && COMPACTED_PREFIX_RE.test(text)) return { ok: true, before, after: await contextOf(runtime, sessionId) };
     if (result?.kind === 'success') return { ok: false, reason: 'nothing', before, text };
-    if (/active compaction|not idle/i.test(text)) return { ok: false, reason: 'busy', before, text };
+    if (COMPACT_BUSY_RE.test(text)) return { ok: false, reason: 'busy', before, text };
     const little = before && before.window > 0 && before.tokens - BASE_TOKENS < before.window * 0.25;
-    return { ok: false, reason: little && /useful summary|not smaller/i.test(text) ? 'nothing' : 'failed', before, text };
+    return { ok: false, reason: little && COMPACT_NOOP_RE.test(text) ? 'nothing' : 'failed', before, text };
   }
 
   function summarizedNote(before, after, window) {
-    const w = [after?.window, before?.window, window].find(n => Number.isFinite(n) && n > 0) ?? 0;
+    const w = Number.isFinite(after?.window) && after.window > 0 ? after.window
+      : Number.isFinite(before?.window) && before.window > 0 ? before.window
+      : Number.isFinite(window) && window > 0 ? window : 0;
     const pct = v => {
       const t = typeof v?.tokens === 'boolean' ? NaN : Number(v?.tokens);
       return w > 0 && Number.isFinite(t) ? Math.max(0, Math.min(100, Math.round(100 * t / w))) : 0;

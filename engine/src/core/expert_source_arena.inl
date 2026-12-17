@@ -18,6 +18,7 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
     const bool from_gguf = !std::ifstream(path, std::ios::binary) && lay.native && !lay.gguf_off.empty() && !gguf_.empty();
     // SIZE CHECK BEFORE THE ALLOCATION, not after.  A wrong pack should name the two numbers rather than spend
     // 34 GB and a minute of loading first.
+    uint64_t existing_file_bytes = 0;
     if (from_gguf) {
         // every (file, offset) of native_experts.txt must be the tensor it claims, of the pack's type and
         // dimensions and inside its file - before the allocation, so a pack of another model or a truncated
@@ -39,6 +40,7 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
             err = buf;
             return false;
         }
+        existing_file_bytes = got;
     }
 
     // STRATA_ARENA_MMAP=1 (a small-RAM machine whose GPUs hold most experts): the arena is the pack's experts.bin
@@ -53,12 +55,7 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
     const bool arena_mmap = [] { const char* v = std::getenv("STRATA_ARENA_MMAP"); return v != nullptr && std::strcmp(v, "1") == 0; }();
     if (arena_mmap && want <= std::numeric_limits<uint64_t>::max() - (uint64_t) blob) {
         const uint64_t file_bytes = want + (uint64_t) blob;
-        uint64_t have = 0;
-        {
-            std::ifstream f(path, std::ios::binary | std::ios::ate);
-            const std::streampos fpos = f ? f.tellg() : std::streampos(-1);
-            if (fpos > 0) have = (uint64_t) fpos;
-        }
+        const uint64_t have = existing_file_bytes;
         if (have == file_bytes && file_bytes <= (uint64_t) std::numeric_limits<size_t>::max()) {
             const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
 #if defined(__linux__) && defined(POSIX_FADV_SEQUENTIAL)
@@ -391,10 +388,11 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
     // start either (a 64 GB PC); otherwise the buffered readers, which a warm restart serves from the cache
     std::vector<std::string> files;
     if (from_gguf) {
+        std::unordered_set<std::string> seen_files;
         for (int64_t l = 0; l < n_layers; ++l)
             for (int r = 0; r < 3; ++r) {
-                const std::string f = expert_gguf_file(gguf_, lay, l, r);
-                if (std::find(files.begin(), files.end(), f) == files.end()) files.push_back(f);
+                std::string f = expert_gguf_file(gguf_, lay, l, r);
+                if (seen_files.insert(f).second) files.push_back(std::move(f));
             }
     } else {
         files.push_back(path);
@@ -552,15 +550,38 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
         } else {
             layer_pcie_.assign((size_t) n_layers, 0);
             n_expert_ = n_expert;   // pinned() reads it; the common tail below sets the same value
-            for (int64_t l = 0; l < n_layers; ++l)
-                for (int64_t e = 0; e < n_expert && !layer_pcie_[(size_t) l]; ++e)
-                    layer_pcie_[(size_t) l] = pinned(l, e) ? 1 : 0;
+            if (!pin_start_.empty()) {
+                for (int64_t l = 0; l < n_layers; ++l) {
+                    const uint64_t bb = lay.blob_bytes(l);
+                    const uint64_t step = padded_ ? pad_.stride[(size_t) l] : bb;
+                    if (step == 0) continue;
+                    const uint64_t layer_lo = arena_off(l, 0);
+                    const uint64_t layer_hi = layer_lo + step * (uint64_t) n_expert;
+                    const auto it = std::upper_bound(pin_end_.begin(), pin_end_.end(), layer_lo);
+                    if (it == pin_end_.end()) break;
+                    const size_t idx = (size_t) (it - pin_end_.begin());
+                    if (pin_start_[idx] >= layer_hi) continue;
+                    const int64_t e_start = pin_start_[idx] > layer_lo
+                                                ? (int64_t) ((pin_start_[idx] - layer_lo) / step)
+                                                : 0;
+                    for (int64_t e = e_start; e < n_expert && !layer_pcie_[(size_t) l]; ++e) {
+                        const uint64_t off = layer_lo + (uint64_t) e * step;
+                        if (pin_range_of(off, bb) >= 0) {
+                            layer_pcie_[(size_t) l] = 1;
+                            break;
+                        }
+                    }
+                }
+            }
         }
     } else if (a->registered_bytes > 0) {
-        std::vector<uint64_t> starts = a->slice_bytes > 0 ? a->slice_starts : std::vector<uint64_t>{0};
-        for (uint64_t off : starts) {
+        const uint64_t zero_off = 0;
+        const uint64_t* starts_ptr = a->slice_bytes > 0 ? a->slice_starts.data() : &zero_off;
+        const size_t starts_n = a->slice_bytes > 0 ? a->slice_starts.size() : 1u;
+        dev_slice_.reserve(starts_n);
+        for (size_t si = 0; si < starts_n; ++si) {
             void* d = nullptr;
-            if (cudaHostGetDevicePointer(&d, (void*) (base_ + off), 0) != cudaSuccess) {
+            if (cudaHostGetDevicePointer(&d, (void*) (base_ + starts_ptr[si]), 0) != cudaSuccess) {
                 (void) cudaGetLastError();
                 dev_slice_.clear();
                 break;
@@ -603,8 +624,11 @@ void ArenaExpertSource::prefetch(int64_t layer, int64_t expert) {
     if (map_ == nullptr || layer < 0 || expert < 0 || expert >= n_expert_) return;
     const auto& lay = strata::kernels::cpu::expert_layout();
     if (layer >= lay.n_layers) return;
-    const uint64_t off = lay.blob_offset(layer, expert) & ~(uint64_t) 4095;
-    const uint64_t end = lay.blob_offset(layer, expert) + lay.blob_bytes(layer);
+    const uint64_t bb = lay.blob_bytes(layer);
+    if (bb == 0) return;
+    const uint64_t boff = lay.blob_offset(layer, expert);
+    const uint64_t off = boff & ~(uint64_t) 4095;
+    const uint64_t end = boff + bb;
     if (end > off && end <= map_bytes_)
         (void) madvise((uint8_t*) map_ + off, (size_t) (end - off), MADV_WILLNEED);
 #endif
@@ -624,8 +648,11 @@ uint64_t ArenaExpertSource::release(int64_t layer, int64_t expert) {
     if (map_ == nullptr || layer < 0 || expert < 0 || expert >= n_expert_) return 0;
     const auto& lay = strata::kernels::cpu::expert_layout();
     if (layer >= lay.n_layers) return 0;
-    const uint64_t off = (lay.blob_offset(layer, expert) + 4095) & ~(uint64_t) 4095;
-    const uint64_t end = (lay.blob_offset(layer, expert) + lay.blob_bytes(layer)) & ~(uint64_t) 4095;
+    const uint64_t bb = lay.blob_bytes(layer);
+    if (bb == 0) return 0;
+    const uint64_t boff = lay.blob_offset(layer, expert);
+    const uint64_t off = (boff + 4095) & ~(uint64_t) 4095;
+    const uint64_t end = (boff + bb) & ~(uint64_t) 4095;
     if (end <= off || end > map_bytes_) return 0;
     if (madvise((uint8_t*) map_ + off, (size_t) (end - off), MADV_DONTNEED) != 0) return 0;
     return end - off;
@@ -633,6 +660,7 @@ uint64_t ArenaExpertSource::release(int64_t layer, int64_t expert) {
 }
 
 int64_t ArenaExpertSource::pin_range_of(uint64_t off, uint64_t len) const {
+    if (pin_start_.empty()) return -1;
     // last range starting at or before the blob; it must also end after it (a blob is inside ONE range: merged
     // neighbours are contiguous, and a blob split by a trimmed page is reported unpinned - the safe answer)
     const auto it = std::upper_bound(pin_start_.begin(), pin_start_.end(), off);
@@ -668,12 +696,16 @@ const uint8_t* ArenaExpertSource::device_alias(int64_t layer, int64_t expert) co
         const int64_t i = pin_range_of(off, rl.blob_bytes(layer));
         return i < 0 ? nullptr : pin_dev_[(size_t) i] + (off - pin_start_[(size_t) i]);
     }
-    if (dev_slice_.empty() || !pinned(layer, expert)) return nullptr;
+    if (dev_slice_.empty() || base_ == nullptr || layer < 0 || expert < 0 || expert >= n_expert_) return nullptr;
     const auto& lay = strata::kernels::cpu::expert_layout();
-    if (slice_bytes_ == 0) return dev_slice_[0] + lay.blob_offset(layer, expert);
+    if (layer >= lay.n_layers) return nullptr;
+    const uint64_t bb = lay.blob_bytes(layer);
+    const uint64_t boff = lay.blob_offset(layer, expert);
+    if (bb > pinned_bytes_ || boff > pinned_bytes_ - bb) return nullptr;
+    if (slice_bytes_ == 0) return dev_slice_[0] + boff;
     // one registration slice per layer
     if ((size_t) layer >= dev_slice_.size()) return nullptr;
-    return dev_slice_[(size_t) layer] + (uint64_t) expert * lay.blob_bytes(layer);
+    return dev_slice_[(size_t) layer] + (uint64_t) expert * bb;
 }
 
 const uint8_t* ArenaExpertSource::blob(int64_t layer, int64_t expert) {

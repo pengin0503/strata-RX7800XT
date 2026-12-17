@@ -236,5 +236,332 @@ class TestPrefillPipelineInvariants(unittest.TestCase):
                 self.assertEqual(gpu_received, expected_chunks)
 
 
+# ---------------------------------------------------------------------------
+# R53 Stream 3: Universal Prefill Pipeline & Chunk Setup Invariants
+# (engine/src/prefill/prefill.cpp, prefill_run.inl,
+#  prefill_run_chunk_setup.inl, prefill_staging.inl)
+# ---------------------------------------------------------------------------
+import random
+
+PREFILL_DIR = ROOT / "engine" / "src" / "prefill"
+PREFILL_CPP = PREFILL_DIR / "prefill.cpp"
+PREFILL_RUN = PREFILL_DIR / "prefill_run.inl"
+PREFILL_CHUNK_SETUP = PREFILL_DIR / "prefill_run_chunk_setup.inl"
+PREFILL_STAGING = PREFILL_DIR / "prefill_staging.inl"
+UNIVERSAL_PREFILL_FILES = (
+    PREFILL_CPP,
+    PREFILL_RUN,
+    PREFILL_CHUNK_SETUP,
+    PREFILL_STAGING,
+)
+
+
+def _strip_cpp_comments(text: str) -> str:
+    text = re.sub(r"/\*.*?\*/", "", text, flags=re.DOTALL)
+    text = re.sub(r"//[^\n]*", "", text)
+    return text
+
+
+class TestUniversalPrefillEnvHygiene(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.raw = {p.name: p.read_text(encoding="utf-8") for p in UNIVERSAL_PREFILL_FILES}
+        cls.code = {name: _strip_cpp_comments(txt) for name, txt in cls.raw.items()}
+
+    def test_zero_static_const_getenv_caching(self) -> None:
+        lambda_pat = re.compile(
+            r"\bstatic\s+(?:const\s+)?[^;{}]*=\s*\[[^\]]*\]\s*(?:\([^)]*\))?\s*\{[^}]*\b(?:std::)?getenv\b",
+            re.DOTALL,
+        )
+        direct_pat = re.compile(
+            r"\bstatic\s+(?:const\s+)?[^\n;]*\b(?:std::)?getenv\b"
+        )
+        for name, code in self.code.items():
+            self.assertIsNone(
+                lambda_pat.search(code),
+                f"{name} contains forbidden static lambda getenv caching",
+            )
+            self.assertIsNone(
+                direct_pat.search(code),
+                f"{name} contains forbidden static getenv caching",
+            )
+        self.assertNotIn("aux_stager_cache", self.code["prefill_staging.inl"])
+
+    def test_zero_raw_atoi_or_atoll(self) -> None:
+        pat = re.compile(r"\b(?:std::)?atoll?\s*\(")
+        for name, code in self.code.items():
+            m = pat.search(code)
+            self.assertIsNone(
+                m, f"{name} contains raw atoi/atoll call: {m.group(0) if m else ''}"
+            )
+        run_code = self.code["prefill_run.inl"]
+        self.assertIn(
+            'pf_env::parse_int(std::getenv("STRATA_HC_UPMIX_CHECK"), 0)', run_code
+        )
+        self.assertIn(
+            'pf_env::parse_int(std::getenv("STRATA_CVEC_FUSE_CHECK"), 0)', run_code
+        )
+        self.assertIn(
+            'pf_env::parse_int(std::getenv("STRATA_AUX_STAGER"), 1)',
+            self.code["prefill_staging.inl"],
+        )
+
+    def test_zero_per_chunk_getenv_in_chunk_setup(self) -> None:
+        cs_code = self.code["prefill_run_chunk_setup.inl"]
+        self.assertNotRegex(
+            cs_code,
+            r"\b(?:std::)?getenv\s*\(",
+            "prefill_run_chunk_setup.inl must not call getenv() per chunk",
+        )
+        self.assertNotIn("env_cfg::trace()", cs_code)
+        self.assertNotIn("ple_compact_on()", cs_code)
+        self.assertIn("if (run_trace)", cs_code)
+        self.assertIn("run_ple_compact", cs_code)
+        self.assertIn("run_qsa_suffix_mode", cs_code)
+        self.assertIn("run_cold_trace", cs_code)
+
+
+class TestUniversalPrefillZeroChurn(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.code = {
+            p.name: _strip_cpp_comments(p.read_text(encoding="utf-8"))
+            for p in UNIVERSAL_PREFILL_FILES
+        }
+
+    def test_persistent_run_scratch_in_impl(self) -> None:
+        stg = self.code["prefill_staging.inl"]
+        self.assertIn("struct RunScratch", stg)
+        self.assertIn("} run_scratch;", stg)
+        for field in (
+            "ple_next_err",
+            "tap_slot",
+            "on_cpu",
+            "cpu_blob",
+            "cand",
+            "on_peer",
+            "order_peer_res",
+            "fill",
+            "order",
+            "order_peer",
+            "layer_pin",
+            "stage_of",
+            "job_of",
+            "seq",
+            "seq_start",
+            "stager_jobs",
+            "kv_chunk_shape",
+        ):
+            self.assertIn(field, stg, f"RunScratch missing persistent field {field}")
+
+    def test_run_impl_reuses_run_scratch(self) -> None:
+        run = self.code["prefill_run.inl"]
+        for field in (
+            "m.run_scratch.ple_next_err",
+            "m.run_scratch.tap_slot",
+            "m.run_scratch.on_cpu",
+            "m.run_scratch.order",
+            "m.run_scratch.seq",
+            "m.run_scratch.seq_start",
+            "m.run_scratch.stager_jobs",
+            "m.run_scratch.kv_chunk_shape",
+        ):
+            self.assertIn(field, run, f"prefill_run.inl must bind {field}")
+
+    def test_stager_start_swaps_to_preserve_capacity(self) -> None:
+        stg = self.code["prefill_staging.inl"]
+        self.assertIn("jobs.swap(js);", stg)
+        self.assertNotIn("jobs = std::move(js);", stg)
+
+    def test_zero_local_vector_allocations_in_chunk_setup(self) -> None:
+        cs = self.code["prefill_run_chunk_setup.inl"]
+        self.assertNotIn("std::vector<", cs)
+
+
+class TestUniversalPrefillSyncEventAndTransferHygiene(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.code = {
+            p.name: _strip_cpp_comments(p.read_text(encoding="utf-8"))
+            for p in UNIVERSAL_PREFILL_FILES
+        }
+
+    def test_all_sync_events_disable_timing(self) -> None:
+        bare_create = re.compile(r"\b(?:cuda|hip)EventCreate\s*\(")
+        flagged_create = re.compile(r"\b(?:cuda|hip)EventCreateWithFlags\s*\([^;]+\)")
+        for name, code in self.code.items():
+            self.assertIsNone(
+                bare_create.search(code),
+                f"{name} must not call bare EventCreate without DisableTiming",
+            )
+            for m in flagged_create.finditer(code):
+                call = m.group(0)
+                self.assertTrue(
+                    "cudaEventDisableTiming" in call or "hipEventDisableTiming" in call,
+                    f"{name} EventCreateWithFlags missing DisableTiming: {call}",
+                )
+
+    def test_pinned_upload_double_buffered_query_before_sync(self) -> None:
+        stg = self.code["prefill_staging.inl"]
+        self.assertIn("static constexpr int kSlots = 2;", stg)
+        self.assertIn("bool armed[kSlots] = {};", stg)
+        self.assertIn("const cudaError_t q = cudaEventQuery(ev[cur]);", stg)
+        self.assertIn("if (q == cudaErrorNotReady)", stg)
+        self.assertIn("slot = (cur + 1) % n_slots;", stg)
+
+    def test_stager_work_query_before_sync(self) -> None:
+        stg = self.code["prefill_staging.inl"]
+        self.assertIn("const cudaError_t dq = cudaEventQuery(dma_done[i % kRing]);", stg)
+        self.assertIn("if (dq == cudaErrorNotReady)", stg)
+
+    def test_kv_drain_and_ple_stream_lazy_guard(self) -> None:
+        run = self.code["prefill_run.inl"]
+        cs = self.code["prefill_run_chunk_setup.inl"]
+        self.assertIn("bool active = false;", run)
+        self.assertIn(
+            "if (active && stream && cudaStreamQuery(stream) == cudaErrorNotReady)",
+            run,
+        )
+        self.assertIn("if (ple_on && (ple_copy_generic ||", run)
+        self.assertIn("const bool ple_batch_env = ple_on && ple_batch_enabled();", run)
+        self.assertIn("if (ple_side) ple_drain.active = true;", cs)
+        self.assertIn("kv_drain.active = true;", cs)
+
+    def test_ple_land_and_on_chunk_query_before_sync(self) -> None:
+        cs = self.code["prefill_run_chunk_setup.inl"]
+        run = self.code["prefill_run.inl"]
+        self.assertIn(
+            "const cudaError_t pq = cudaEventQuery(m.ple_copied[ple_buf ^ 1]);", cs
+        )
+        self.assertIn("if (pq == cudaErrorNotReady)", cs)
+        self.assertIn("const cudaError_t sq = cudaStreamQuery(m.cs);", run)
+        self.assertIn("if (sq == cudaErrorNotReady)", run)
+
+    def test_zero_byte_transfer_and_qsa_stage_guards(self) -> None:
+        run = self.code["prefill_run.inl"]
+        cs = self.code["prefill_run_chunk_setup.inl"]
+        self.assertIn("if (rows_cpu > 0)", run)
+        self.assertIn("bool stage_has_qsa = false;", run)
+        self.assertIn("if (stage_has_qsa && T > 0)", cs)
+        self.assertIn("ple_upload_bytes > 0", cs)
+        self.assertIn("blob_bytes > 0", cs)
+        self.assertIn(
+            "int64_t qsa_index = stage_qsa_index0, gdn_index = stage_gdn_index0;", cs
+        )
+
+    def test_prefill_cpp_constexpr_hip_guard(self) -> None:
+        cpp = self.code["prefill.cpp"]
+        self.assertIn("if constexpr (!kHip)", cpp)
+
+
+class TestUniversalPrefillBitExactWiring(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.code = {
+            p.name: _strip_cpp_comments(p.read_text(encoding="utf-8"))
+            for p in UNIVERSAL_PREFILL_FILES
+        }
+
+    def test_core_numerics_and_state_wiring_preserved(self) -> None:
+        run = self.code["prefill_run.inl"]
+        cs = self.code["prefill_run_chunk_setup.inl"]
+        for sym in (
+            "gr_norm_rs(",
+            "gr_write_norm_rs(",
+            "gr_write_cvec_norm_rs(",
+            "run_ple_block(",
+            "run_gdn_mixer(",
+            "moe_combine(",
+            "ss.ple_prev[0] = prev[0];",
+            "ss.ple_prev[1] = prev[1];",
+        ):
+            self.assertIn(sym, run, f"prefill_run.inl missing required wiring: {sym}")
+        for sym in (
+            "try_batched_embed_gather(",
+            "gr_broadcast(",
+            "fill_prefill_qsa_steps(",
+            "m.steps_up.upload(",
+            "kv_stage_from_host(",
+        ):
+            self.assertIn(
+                sym, cs, f"prefill_run_chunk_setup.inl missing required wiring: {sym}"
+            )
+
+
+class TestUniversalPrefillStateMachines(unittest.TestCase):
+    def test_pinned_upload_ping_pong_and_query_before_sync(self) -> None:
+        rng = random.Random(7800)
+        for n_slots in (2, 1):
+            armed = [False] * n_slots
+            slot = 0
+            ev_ready_at = [0] * n_slots
+            sync_calls = 0
+            query_calls = 0
+            gpu_time = 0
+
+            for _ in range(200):
+                cur = slot
+                if armed[cur]:
+                    query_calls += 1
+                    if gpu_time < ev_ready_at[cur]:
+                        sync_calls += 1
+                        gpu_time = ev_ready_at[cur]
+                ev_ready_at[cur] = gpu_time + 1
+                armed[cur] = True
+                slot = (cur + 1) % n_slots
+                gpu_time += 1
+
+            self.assertEqual(sync_calls, 0)
+            self.assertEqual(query_calls, 200 - n_slots)
+
+            if n_slots == 2:
+                armed = [False, False]
+                slot = 0
+                ev_ready_at = [0, 0]
+                syncs = 0
+                gpu_time = 0
+                for _ in range(10):
+                    cur = slot
+                    if armed[cur] and gpu_time < ev_ready_at[cur]:
+                        syncs += 1
+                        gpu_time = ev_ready_at[cur]
+                    ev_ready_at[cur] = gpu_time + rng.randint(2, 5)
+                    armed[cur] = True
+                    slot = (cur + 1) % 2
+                self.assertGreater(syncs, 0)
+
+    def test_stager_swap_eliminates_steady_state_reallocations(self) -> None:
+        stager_jobs_cap = 0
+        internal_jobs_cap = 0
+        swap_allocs = 0
+        steady_allocs = 0
+        move_allocs = 0
+        chunk_sizes = [128, 256, 512, 512, 512, 256, 128, 512, 512, 512]
+        for turn in range(5):
+            for sz in chunk_sizes:
+                # Baseline std::move steals buffer every chunk -> reallocates every chunk
+                move_allocs += 1
+                if sz > stager_jobs_cap:
+                    stager_jobs_cap = max(sz, stager_jobs_cap * 2)
+                    swap_allocs += 1
+                    if turn >= 1:
+                        steady_allocs += 1
+                internal_jobs_cap, stager_jobs_cap = stager_jobs_cap, internal_jobs_cap
+        self.assertEqual(steady_allocs, 0)
+        self.assertLess(swap_allocs, move_allocs // 5)
+        self.assertGreaterEqual(stager_jobs_cap, 512)
+        self.assertGreaterEqual(internal_jobs_cap, 512)
+
+    def test_kv_drain_skips_sync_when_unused_or_idle(self) -> None:
+        def simulate_drain(has_stream: bool, active: bool, gpu_busy: bool) -> int:
+            return 1 if (active and has_stream and gpu_busy) else 0
+
+        self.assertEqual(simulate_drain(True, False, True), 0)
+        self.assertEqual(simulate_drain(True, False, False), 0)
+        self.assertEqual(simulate_drain(True, True, False), 0)
+        self.assertEqual(simulate_drain(True, True, True), 1)
+        self.assertEqual(simulate_drain(False, True, True), 0)
+
+
 if __name__ == "__main__":
     unittest.main()

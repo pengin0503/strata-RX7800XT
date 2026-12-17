@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <charconv>
 #include <climits>
 #include <cmath>
 #include <cstdint>
@@ -8,6 +9,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <functional>
 #include <limits>
 #include <string>
 #include <string_view>
@@ -56,6 +58,31 @@ inline bool checked_mul_sz(size_t a, size_t b, size_t& out) noexcept {
     return true;
 }
 
+inline bool parse_finite_float(std::string_view raw, float& out_val) noexcept {
+    if (raw.empty() || raw.size() >= 64) return false;
+    char buf[64];
+    std::memcpy(buf, raw.data(), raw.size());
+    buf[raw.size()] = '\0';
+    char* endp = nullptr;
+    const float v = std::strtof(buf, &endp);
+    if (!endp || endp == buf || *endp != '\0' || !std::isfinite(v)) return false;
+    out_val = v;
+    return true;
+}
+
+struct TransparentStringHash {
+    using is_transparent = void;
+    size_t operator()(std::string_view sv) const noexcept {
+        return std::hash<std::string_view>{}(sv);
+    }
+    size_t operator()(const std::string& s) const noexcept {
+        return std::hash<std::string_view>{}(s);
+    }
+    size_t operator()(const char* s) const noexcept {
+        return std::hash<std::string_view>{}(s ? std::string_view(s) : std::string_view{});
+    }
+};
+
 }  // namespace lora_detail
 
 struct GgufLoraSpec {
@@ -77,10 +104,8 @@ inline std::vector<GgufLoraSpec> parse_lora_env_specs(const char* env_val) {
             GgufLoraSpec spec;
             const size_t at = item.rfind('@');
             if (at != std::string_view::npos && at > 0 && at + 1 < item.size()) {
-                const std::string scale_str(item.substr(at + 1));
-                char* endp = nullptr;
-                const float parsed = std::strtof(scale_str.c_str(), &endp);
-                if (endp && *endp == '\0' && std::isfinite(parsed)) {
+                float parsed = 1.0f;
+                if (lora_detail::parse_finite_float(item.substr(at + 1), parsed)) {
                     spec.path.assign(item.substr(0, at));
                     spec.scale = parsed;
                 } else {
@@ -114,10 +139,8 @@ inline void parse_mix_lora_layer_scales(const std::string& spec,
                 const std::string_view lhs = lora_detail::trim_sv(item.substr(0, colon));
                 const std::string_view rhs = lora_detail::trim_sv(item.substr(colon + 1));
                 if (!lhs.empty() && !rhs.empty()) {
-                    const std::string rhs_s(rhs);
-                    char* endp = nullptr;
-                    const float scale = std::strtof(rhs_s.c_str(), &endp);
-                    if (endp && endp != rhs_s.c_str() && *endp == '\0' && std::isfinite(scale)) {
+                    float scale = 1.0f;
+                    if (lora_detail::parse_finite_float(rhs, scale)) {
                         const size_t dash = lhs.find('-');
                         int lo = 0, hi = 0;
                         bool ok = false;
@@ -278,7 +301,11 @@ struct GgufLoraHost {
                                ? (kMaxLayerScaleIndex - 1)
                                : std::min(kMaxLayerScaleIndex - 1, static_cast<int>(layers.size()) - 1);
         const int hi = std::min(end_layer, max_hi);
-        for (int il = lo; il <= hi; ++il) set_layer_scale(il, s);
+        if (lo > hi) return;
+        const size_t need = std::max(static_cast<size_t>(hi) + 1u, layers.size());
+        if (need > layer_scales.size()) layer_scales.resize(need, 1.0f);
+        std::fill(layer_scales.begin() + static_cast<std::ptrdiff_t>(lo),
+                  layer_scales.begin() + static_cast<std::ptrdiff_t>(hi) + 1, s);
     }
 
     void apply_layer_scale_spec(const std::string& spec) {
@@ -311,9 +338,12 @@ private:
         uint64_t offset = 0;
     };
 
+    using AlphaOverrideMap =
+        std::unordered_map<std::string, float, lora_detail::TransparentStringHash, std::equal_to<>>;
+
     struct ParsedHeader {
         float alpha_default = 0.0f;
-        std::unordered_map<std::string, float> alpha_overrides;
+        AlphaOverrideMap alpha_overrides;
         uint64_t alignment = 32;
         uint64_t data_base = 0;
         uint64_t file_size = 0;
@@ -326,8 +356,8 @@ private:
         bool is_3d = false;
         int layer_idx = -1;
         TargetKind kind = TargetKind::None;
-        std::string base;
-        std::string suffix;
+        std::string_view base;
+        std::string_view suffix;
         const char* canonical_target = "";
     };
 
@@ -384,7 +414,7 @@ private:
         }
         const int r = static_cast<int>(c.is_a ? ti.dims[1] : ti.dims[0]);
         if (slot.rank > 0 && slot.rank != r) {
-            err = "LoRA rank mismatch for " + c.base + ": " + std::to_string(slot.rank) + " vs " + std::to_string(r);
+            err = "LoRA rank mismatch for " + std::string(c.base) + ": " + std::to_string(slot.rank) + " vs " + std::to_string(r);
             return false;
         }
         slot.rank = r;
@@ -393,7 +423,7 @@ private:
         if (c.is_3d) {
             const int exp = static_cast<int>(ti.dims[2]);
             if (slot.n_exp > 0 && slot.n_exp != exp) {
-                err = "LoRA expert count mismatch for " + c.base + ": " +
+                err = "LoRA expert count mismatch for " + std::string(c.base) + ": " +
                       std::to_string(slot.n_exp) + " vs " + std::to_string(exp);
                 return false;
             }
@@ -402,45 +432,86 @@ private:
         return true;
     }
 
-    static std::string strip_weight_suffix(const std::string& s) {
-        return (s.size() > 7 && s.compare(s.size() - 7, 7, ".weight") == 0)
+    static std::string_view strip_weight_suffix(std::string_view s) noexcept {
+        return (s.size() > 7 && s.substr(s.size() - 7) == ".weight")
                    ? s.substr(0, s.size() - 7) : s;
     }
 
-    static bool lookup_alpha_override(const std::unordered_map<std::string, float>& overrides,
-                                      const std::string& base,
+    static bool lookup_alpha_override(const AlphaOverrideMap& overrides,
+                                      std::string_view base,
                                       int layer_idx,
-                                      const std::string& suffix,
+                                      std::string_view suffix,
                                       const char* canonical_target,
                                       float& out_alpha) {
         if (overrides.empty()) return false;
-        auto try_key = [&](const std::string& key) -> bool {
-            auto it = overrides.find(key);
+        char stack_buf[256];
+        auto try_parts = [&](std::string_view p0, std::string_view p1,
+                             std::string_view p2 = {}, std::string_view p3 = {}) -> bool {
+            const size_t total = p0.size() + p1.size() + p2.size() + p3.size();
+            if (total <= sizeof(stack_buf)) {
+                char* cur = stack_buf;
+                if (!p0.empty()) { std::memcpy(cur, p0.data(), p0.size()); cur += p0.size(); }
+                if (!p1.empty()) { std::memcpy(cur, p1.data(), p1.size()); cur += p1.size(); }
+                if (!p2.empty()) { std::memcpy(cur, p2.data(), p2.size()); cur += p2.size(); }
+                if (!p3.empty()) { std::memcpy(cur, p3.data(), p3.size()); cur += p3.size(); }
+                auto it = overrides.find(std::string_view(stack_buf, total));
+                if (it != overrides.end()) { out_alpha = it->second; return true; }
+                return false;
+            }
+            std::string heap_key;
+            heap_key.reserve(total);
+            heap_key.append(p0).append(p1).append(p2).append(p3);
+            auto it = overrides.find(std::string_view(heap_key));
             if (it != overrides.end()) { out_alpha = it->second; return true; }
             return false;
         };
-        const std::string base_nw = strip_weight_suffix(base);
-        if (try_key(base + ".alpha")) return true;
-        if (base_nw != base && try_key(base_nw + ".alpha")) return true;
-        if (try_key("adapter.lora.alpha." + base)) return true;
-        if (base_nw != base && try_key("adapter.lora.alpha." + base_nw)) return true;
-        if (layer_idx >= 0 && canonical_target && *canonical_target &&
-            try_key("blk." + std::to_string(layer_idx) + "." + canonical_target + ".alpha")) {
-            return true;
+
+        const std::string_view base_nw = strip_weight_suffix(base);
+        if (try_parts(base, ".alpha")) return true;
+        if (base_nw.size() != base.size() && try_parts(base_nw, ".alpha")) return true;
+        if (try_parts("adapter.lora.alpha.", base)) return true;
+        if (base_nw.size() != base.size() && try_parts("adapter.lora.alpha.", base_nw)) return true;
+        if (layer_idx >= 0 && canonical_target && *canonical_target) {
+            char idx_buf[16];
+            auto [ptr, ec] = std::to_chars(idx_buf, idx_buf + sizeof(idx_buf), layer_idx);
+            if (ec == std::errc{}) {
+                const std::string_view idx_sv(idx_buf, static_cast<size_t>(ptr - idx_buf));
+                char blk_buf[256];
+                const std::string_view canon_sv(canonical_target);
+                const size_t blen = 4u + idx_sv.size() + 1u + canon_sv.size() + 6u;
+                if (blen <= sizeof(blk_buf)) {
+                    char* cur = blk_buf;
+                    std::memcpy(cur, "blk.", 4u); cur += 4u;
+                    std::memcpy(cur, idx_sv.data(), idx_sv.size()); cur += idx_sv.size();
+                    *cur++ = '.';
+                    std::memcpy(cur, canon_sv.data(), canon_sv.size()); cur += canon_sv.size();
+                    std::memcpy(cur, ".alpha", 6u);
+                    auto it = overrides.find(std::string_view(blk_buf, blen));
+                    if (it != overrides.end()) { out_alpha = it->second; return true; }
+                } else {
+                    std::string heap_key;
+                    heap_key.reserve(blen);
+                    heap_key.append("blk.").append(idx_sv).append(".").append(canon_sv).append(".alpha");
+                    auto it = overrides.find(std::string_view(heap_key));
+                    if (it != overrides.end()) { out_alpha = it->second; return true; }
+                }
+            }
         }
         if (!suffix.empty()) {
-            const std::string suffix_nw = strip_weight_suffix(suffix);
-            if (try_key("adapter.lora.alpha." + suffix)) return true;
-            if (suffix_nw != suffix && try_key("adapter.lora.alpha." + suffix_nw)) return true;
+            const std::string_view suffix_nw = strip_weight_suffix(suffix);
+            if (try_parts("adapter.lora.alpha.", suffix)) return true;
+            if (suffix_nw.size() != suffix.size() && try_parts("adapter.lora.alpha.", suffix_nw)) return true;
         }
         return canonical_target && *canonical_target &&
-               try_key(std::string("adapter.lora.alpha.") + canonical_target);
+               try_parts("adapter.lora.alpha.", std::string_view(canonical_target));
     }
 
-    static ClassifiedTensor classify_tensor_name(const std::string& name, int max_layers) {
+    static ClassifiedTensor classify_tensor_name(std::string_view name, int max_layers) noexcept {
         ClassifiedTensor c;
-        c.is_a = (name.size() > 7 && name.compare(name.size() - 7, 7, ".lora_a") == 0);
-        c.is_b = (name.size() > 7 && name.compare(name.size() - 7, 7, ".lora_b") == 0);
+        if (name.size() <= 7) return c;
+        const std::string_view tail = name.substr(name.size() - 7);
+        c.is_a = (tail == ".lora_a");
+        c.is_b = (!c.is_a && tail == ".lora_b");
         if (!c.is_a && !c.is_b) return c;
 
         c.base = name.substr(0, name.size() - 7);
@@ -449,18 +520,18 @@ private:
             c.canonical_target = "lm_head";
             return c;
         }
-        if (c.base.rfind("blk.", 0) != 0) return c;
+        if (c.base.size() <= 4 || c.base.substr(0, 4) != "blk.") return c;
         const size_t dot2 = c.base.find('.', 4);
-        if (dot2 == std::string::npos || dot2 == 4) return c;
+        if (dot2 == std::string_view::npos || dot2 == 4) return c;
         int il = -1;
-        if (!lora_detail::parse_nonneg_int(std::string_view(c.base).substr(4, dot2 - 4), il) ||
+        if (!lora_detail::parse_nonneg_int(c.base.substr(4, dot2 - 4), il) ||
             il < 0 || il >= max_layers) {
             return c;
         }
         c.layer_idx = il;
         c.suffix = c.base.substr(dot2 + 1);
 
-        struct Rule { const char* suffix; TargetKind kind; const char* canon; bool is_3d; };
+        struct Rule { std::string_view suffix; TargetKind kind; const char* canon; bool is_3d; };
         static constexpr Rule kRules[] = {
             {"attn_q.weight",        TargetKind::AttnQ,       "attn_q",        false},
             {"attn_k.weight",        TargetKind::AttnK,       "attn_k",        false},
@@ -530,16 +601,16 @@ private:
             }
             f.seekg(static_cast<std::streamoff>(n), std::ios::cur);
         };
-        auto read_str = [&]() -> std::string {
+        auto read_str_into = [&](std::string& s) {
             const uint64_t n = read_u64();
             const uint64_t pos = cur_off();
             if (!f.good() || n > kMaxStrBytes || n > hdr.file_size - pos) {
                 f.setstate(std::ios::failbit);
-                return {};
+                s.clear();
+                return;
             }
-            std::string s(static_cast<size_t>(n), '\0');
+            s.resize(static_cast<size_t>(n));
             if (n > 0) f.read(s.data(), static_cast<std::streamsize>(n));
-            return s;
         };
         auto read_scalar_as_float = [&](uint32_t vt, float& val) -> bool {
             if (vt == 6) { val = read_f32(); return true; }
@@ -592,8 +663,10 @@ private:
         hdr.alpha_default = 0.0f;
         hdr.alpha_overrides.clear();
 
+        std::string k;
+        k.reserve(128);
         for (uint64_t i = 0; i < n_kv; ++i) {
-            const std::string k = read_str();
+            read_str_into(k);
             const uint32_t vt = read_u32();
             if (k == "general.alignment" && vt == 4) {
                 const uint32_t a = read_u32();
@@ -627,7 +700,7 @@ private:
         hdr.infos.resize(static_cast<size_t>(n_tensors));
         for (uint64_t i = 0; i < n_tensors; ++i) {
             auto& ti = hdr.infos[static_cast<size_t>(i)];
-            ti.name = read_str();
+            read_str_into(ti.name);
             ti.ndim = read_u32();
             if (!f.good() || ti.ndim > 16) { err = "invalid GGUF tensor ndim in " + path; return false; }
             for (uint32_t d = 0; d < 4; ++d) ti.dims[d] = 1;
@@ -729,7 +802,7 @@ public:
             add_sat(out.estimated_q8_vram_bytes, q8_bytes_for_elems(b_elems));
         };
 
-        std::vector<bool> layer_has_split(static_cast<size_t>(clamped_layers), false);
+        std::vector<uint8_t> layer_has_split(static_cast<size_t>(clamped_layers), 0u);
         for (const auto& [il, fused] : pending_qkv_gate) {
             if (!fused.valid()) { err = "incomplete attn_qkv_gate pair at layer " + std::to_string(il); return false; }
             if (fused.n_out != kQwen4GdnQkvGateRows) {
@@ -737,7 +810,7 @@ public:
                       std::to_string(fused.n_out) + ", expected " + std::to_string(kQwen4GdnQkvGateRows);
                 return false;
             }
-            layer_has_split[static_cast<size_t>(il)] = true;
+            layer_has_split[static_cast<size_t>(il)] = 1u;
             ++out.split_qkv_gate_pairs;
             ++out.gdn_qkv;
             ++out.gdn_z;
@@ -1030,15 +1103,53 @@ public:
 
     static double compute_cosine_overlap(const GgufLoraHost& a, const GgufLoraHost& b) {
         double dot = 0.0, norm_a_sq = 0.0, norm_b_sq = 0.0;
+        FrobeniusWorkspace ws;
         auto accum_pair = [&](int il, const GgufLoraPairHost& pa, const GgufLoraPairHost& pb) {
             const double sa = static_cast<double>(a.effective_pair_scale(il, pa));
             const double sb = static_cast<double>(b.effective_pair_scale(il, pb));
-            if (sa == 0.0 || sb == 0.0) return;
+            if (sa == 0.0 || sb == 0.0 || !pa.valid() || !pb.valid()) return;
             if (pa.k_in != pb.k_in || pa.n_out != pb.n_out || pa.n_exp != pb.n_exp) return;
-            const double na = pair_frobenius_dot(pa, pa, sa, sa);
-            const double nb = pair_frobenius_dot(pb, pb, sb, sb);
+
+            const size_t n_exp_eff = static_cast<size_t>((pa.n_exp > 0) ? pa.n_exp : 1);
+            const size_t k_in = static_cast<size_t>(pa.k_in);
+            const size_t n_out = static_cast<size_t>(pa.n_out);
+            const size_t ra = static_cast<size_t>(pa.rank);
+            const size_t rb = static_cast<size_t>(pb.rank);
+
+            size_t need_a_a = 0, need_b_a = 0, need_a_b = 0, need_b_b = 0;
+            size_t ra_sq = 0, rb_sq = 0, r_prod = 0;
+            if (!lora_detail::checked_mul_sz(n_exp_eff, ra, need_a_a) ||
+                !lora_detail::checked_mul_sz(need_a_a, k_in, need_a_a) ||
+                !lora_detail::checked_mul_sz(n_exp_eff, n_out, need_b_a) ||
+                !lora_detail::checked_mul_sz(need_b_a, ra, need_b_a) ||
+                !lora_detail::checked_mul_sz(n_exp_eff, rb, need_a_b) ||
+                !lora_detail::checked_mul_sz(need_a_b, k_in, need_a_b) ||
+                !lora_detail::checked_mul_sz(n_exp_eff, n_out, need_b_b) ||
+                !lora_detail::checked_mul_sz(need_b_b, rb, need_b_b) ||
+                !lora_detail::checked_mul_sz(ra, ra, ra_sq) ||
+                !lora_detail::checked_mul_sz(rb, rb, rb_sq) ||
+                !lora_detail::checked_mul_sz(ra, rb, r_prod)) {
+                return;
+            }
+
+            const uint16_t *pa_a = nullptr, *pa_b = nullptr, *pb_a = nullptr, *pb_b = nullptr;
+            if (!resolve_pair_f16(pa, need_a_a, need_b_a, ws.tmp_pa_a, ws.tmp_pa_b, pa_a, pa_b)) return;
+            if (&pa == &pb) {
+                pb_a = pa_a;
+                pb_b = pa_b;
+            } else if (!resolve_pair_f16(pb, need_a_b, need_b_b, ws.tmp_pb_a, ws.tmp_pb_b, pb_a, pb_b)) {
+                return;
+            }
+
+            const double na = frobenius_dot_resolved(pa_a, pa_b, pa_a, pa_b, n_exp_eff, k_in, n_out, ra, ra, ra_sq, sa, sa, ws);
+            const double nb = (&pa == &pb && sa == sb)
+                                  ? na
+                                  : frobenius_dot_resolved(pb_a, pb_b, pb_a, pb_b, n_exp_eff, k_in, n_out, rb, rb, rb_sq, sb, sb, ws);
             if (na <= 0.0 || nb <= 0.0) return;
-            dot += pair_frobenius_dot(pa, pb, sa, sb);
+            const double pab = (&pa == &pb && sa == sb)
+                                   ? na
+                                   : frobenius_dot_resolved(pa_a, pa_b, pb_a, pb_b, n_exp_eff, k_in, n_out, ra, rb, r_prod, sa, sb, ws);
+            dot += pab;
             norm_a_sq += na;
             norm_b_sq += nb;
         };
@@ -1057,65 +1168,47 @@ public:
     }
 
 private:
-    static double pair_frobenius_dot(const GgufLoraPairHost& pa,
-                                     const GgufLoraPairHost& pb,
-                                     double sa,
-                                     double sb) {
-        using strata::kernels::lm_head_lora::f32_from_f16_bits;
-        if (sa == 0.0 || sb == 0.0 || !pa.valid() || !pb.valid()) return 0.0;
-        if (pa.k_in != pb.k_in || pa.n_out != pb.n_out || pa.n_exp != pb.n_exp) return 0.0;
+    struct FrobeniusWorkspace {
+        std::vector<uint16_t> tmp_pa_a;
+        std::vector<uint16_t> tmp_pa_b;
+        std::vector<uint16_t> tmp_pb_a;
+        std::vector<uint16_t> tmp_pb_b;
+        std::vector<double> gram_a;
+        std::vector<double> gram_b;
+    };
 
-        const size_t n_exp_eff = static_cast<size_t>((pa.n_exp > 0) ? pa.n_exp : 1);
-        const size_t k_in = static_cast<size_t>(pa.k_in);
-        const size_t n_out = static_cast<size_t>(pa.n_out);
-        const size_t ra = static_cast<size_t>(pa.rank);
-        const size_t rb = static_cast<size_t>(pb.rank);
-
-        size_t need_a_a = 0, need_b_a = 0, need_a_b = 0, need_b_b = 0, r_prod = 0;
-        if (!lora_detail::checked_mul_sz(n_exp_eff, ra, need_a_a) ||
-            !lora_detail::checked_mul_sz(need_a_a, k_in, need_a_a) ||
-            !lora_detail::checked_mul_sz(n_exp_eff, n_out, need_b_a) ||
-            !lora_detail::checked_mul_sz(need_b_a, ra, need_b_a) ||
-            !lora_detail::checked_mul_sz(n_exp_eff, rb, need_a_b) ||
-            !lora_detail::checked_mul_sz(need_a_b, k_in, need_a_b) ||
-            !lora_detail::checked_mul_sz(n_exp_eff, n_out, need_b_b) ||
-            !lora_detail::checked_mul_sz(need_b_b, rb, need_b_b) ||
-            !lora_detail::checked_mul_sz(ra, rb, r_prod)) {
-            return 0.0;
-        }
-
-        auto resolve_f16 = [](const GgufLoraPairHost& p, size_t need_a, size_t need_b,
-                              std::vector<uint16_t>& tmp_a, std::vector<uint16_t>& tmp_b,
-                              const uint16_t*& out_a, const uint16_t*& out_b) -> bool {
-            if (p.is_q8_0) {
-                if ((need_a % size_t{32}) != 0U || (need_b % size_t{32}) != 0U) return false;
-                size_t need_a_bytes = 0, need_b_bytes = 0;
-                if (!lora_detail::checked_mul_sz(need_a / size_t{32}, size_t{34}, need_a_bytes) ||
-                    !lora_detail::checked_mul_sz(need_b / size_t{32}, size_t{34}, need_b_bytes) ||
-                    p.a_q8.size() < need_a_bytes || p.b_q8.size() < need_b_bytes) return false;
-                GgufLoraPairHost::dequant_q8_0_to_f16(p.a_q8, need_a, tmp_a);
-                GgufLoraPairHost::dequant_q8_0_to_f16(p.b_q8, need_b, tmp_b);
-                out_a = tmp_a.data();
-                out_b = tmp_b.data();
-                return true;
-            }
-            if (p.a_f16.size() < need_a || p.b_f16.size() < need_b) return false;
-            out_a = p.a_f16.data();
-            out_b = p.b_f16.data();
+    static bool resolve_pair_f16(const GgufLoraPairHost& p, size_t need_a, size_t need_b,
+                                 std::vector<uint16_t>& tmp_a, std::vector<uint16_t>& tmp_b,
+                                 const uint16_t*& out_a, const uint16_t*& out_b) {
+        if (p.is_q8_0) {
+            if ((need_a % size_t{32}) != 0U || (need_b % size_t{32}) != 0U) return false;
+            size_t need_a_bytes = 0, need_b_bytes = 0;
+            if (!lora_detail::checked_mul_sz(need_a / size_t{32}, size_t{34}, need_a_bytes) ||
+                !lora_detail::checked_mul_sz(need_b / size_t{32}, size_t{34}, need_b_bytes) ||
+                p.a_q8.size() < need_a_bytes || p.b_q8.size() < need_b_bytes) return false;
+            GgufLoraPairHost::dequant_q8_0_to_f16(p.a_q8, need_a, tmp_a);
+            GgufLoraPairHost::dequant_q8_0_to_f16(p.b_q8, need_b, tmp_b);
+            out_a = tmp_a.data();
+            out_b = tmp_b.data();
             return true;
-        };
-
-        std::vector<uint16_t> tmp_pa_a, tmp_pa_b, tmp_pb_a, tmp_pb_b;
-        const uint16_t *pa_a = nullptr, *pa_b = nullptr, *pb_a = nullptr, *pb_b = nullptr;
-        if (!resolve_f16(pa, need_a_a, need_b_a, tmp_pa_a, tmp_pa_b, pa_a, pa_b)) return 0.0;
-        if (&pa == &pb) {
-            pb_a = pa_a; pb_b = pa_b;
-        } else if (!resolve_f16(pb, need_a_b, need_b_b, tmp_pb_a, tmp_pb_b, pb_a, pb_b)) {
-            return 0.0;
         }
+        if (p.a_f16.size() < need_a || p.b_f16.size() < need_b) return false;
+        out_a = p.a_f16.data();
+        out_b = p.b_f16.data();
+        return true;
+    }
 
-        std::vector<double> gram_a(r_prod, 0.0);
-        std::vector<double> gram_b(r_prod, 0.0);
+    static double frobenius_dot_resolved(const uint16_t* pa_a, const uint16_t* pa_b,
+                                         const uint16_t* pb_a, const uint16_t* pb_b,
+                                         size_t n_exp_eff, size_t k_in, size_t n_out,
+                                         size_t ra, size_t rb, size_t r_prod,
+                                         double sa, double sb,
+                                         FrobeniusWorkspace& ws) {
+        using strata::kernels::lm_head_lora::f32_from_f16_bits;
+        ws.gram_a.resize(r_prod);
+        ws.gram_b.resize(r_prod);
+        double* gram_a = ws.gram_a.data();
+        double* gram_b = ws.gram_b.data();
         double total_tr = 0.0;
 
         for (size_t e = 0; e < n_exp_eff; ++e) {
@@ -1135,14 +1228,15 @@ private:
                 }
             }
 
-            std::fill(gram_b.begin(), gram_b.end(), 0.0);
+            std::fill_n(gram_b, r_prod, 0.0);
             for (size_t o = 0; o < n_out; ++o) {
                 const uint16_t* row_ba = pa_b + b_base_a + o * ra;
                 const uint16_t* row_bb = pb_b + b_base_b + o * rb;
                 for (size_t i = 0; i < ra; ++i) {
                     const double va = static_cast<double>(f32_from_f16_bits(row_ba[i]));
+                    double* gb_row = gram_b + i * rb;
                     for (size_t j = 0; j < rb; ++j) {
-                        gram_b[i * rb + j] += va * static_cast<double>(f32_from_f16_bits(row_bb[j]));
+                        gb_row[j] += va * static_cast<double>(f32_from_f16_bits(row_bb[j]));
                     }
                 }
             }

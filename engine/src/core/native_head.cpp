@@ -17,6 +17,7 @@
 #include <cuda_runtime.h>
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <climits>
 #include <cstdio>
 #include <cstdlib>
@@ -52,6 +53,9 @@ struct UploadStream {
         if (s != nullptr) (void) cudaStreamDestroy(s);
     }
     cudaError_t sync() const {
+        const cudaError_t q = cudaStreamQuery(s);
+        if (q == cudaSuccess) return cudaSuccess;
+        if (q != cudaErrorNotReady) return q;
         return cudaStreamSynchronize(s);
     }
 };
@@ -65,9 +69,13 @@ bool env_nonzero(const char* name) noexcept {
     return s != nullptr && s[0] != '\0' && s[0] != '0';
 }
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(__HIPCC__) && !defined(STRATA_GPU_METAL)
-bool env_atoi_nonzero(const char* name) noexcept {
+bool env_int_nonzero(const char* name) noexcept {
     const char* s = std::getenv(name);
-    return s != nullptr && std::atoi(s) != 0;
+    if (s == nullptr || s[0] == '\0') return false;
+    errno = 0;
+    char* end = nullptr;
+    const long v = std::strtol(s, &end, 10);
+    return end != s && errno == 0 && v != 0;
 }
 #endif
 bool env_head_host()     { return env_nonzero("STRATA_HEAD_HOST"); }
@@ -225,9 +233,9 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
         if (cudaGetDevice(&dev0) != cudaSuccess) { (void) cudaGetLastError(); dev0 = -1; }
         const bool ask_host = env_head_host();
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(__HIPCC__) && !defined(STRATA_GPU_METAL)
-        if (env_atoi_nonzero("STRATA_PEER_HEAD_SPLIT") && peer_device >= 0 && peer_device != dev0 && dev0 >= 0 && !ask_host &&
+        if (env_int_nonzero("STRATA_PEER_HEAD_SPLIT") && peer_device >= 0 && peer_device != dev0 && dev0 >= 0 && !ask_host &&
             !strata::kernels::native_q6_k_packed_enabled() && !(tensor->type == 8 && env_q8_sm60()) &&
-            n_out >= 2 && !env_atoi_nonzero("STRATA_PEER_NO_P2P")) {
+            n_out >= 2 && !env_int_nonzero("STRATA_PEER_NO_P2P")) {
             int p01 = 0, p10 = 0;
             cudaDeviceCanAccessPeer(&p01, dev0, peer_device);
             cudaDeviceCanAccessPeer(&p10, peer_device, dev0);
@@ -274,14 +282,15 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
                               cudaMalloc((void**) &peer_nf_, (size_t) max_st * strata::kernels::kNonfiniteBlocks * sizeof(uint32_t)) == cudaSuccess;
                         peer_stream_ = ps;
                         ev_done_ = edone;
-                        if (ok1) ok1 = cudaMemset(peer_arg_scratch_, 0, strata::kernels::argmax_rows_scratch_bytes(max_st)) == cudaSuccess;
+                        const size_t peer_arg_bytes = strata::kernels::argmax_rows_scratch_bytes(max_st);
+                        if (ok1 && peer_arg_bytes > 0) ok1 = cudaMemset(peer_arg_scratch_, 0, peer_arg_bytes) == cudaSuccess;
                     }
                     if (ok0 && ok1) {
                         strata::platform::advise_willneed(raw, bytes);
-                        ok0 = cudaMemcpy(weights_, raw, bytes0, cudaMemcpyHostToDevice) == cudaSuccess;
+                        ok0 = (bytes0 == 0) || cudaMemcpy(weights_, raw, bytes0, cudaMemcpyHostToDevice) == cudaSuccess;
                         if (ok0) {
                             ScopedDev on1(peer_device);
-                            ok1 = cudaMemcpy(peer_weights_, raw + bytes0, bytes1, cudaMemcpyHostToDevice) == cudaSuccess;
+                            ok1 = (bytes1 == 0) || cudaMemcpy(peer_weights_, raw + bytes0, bytes1, cudaMemcpyHostToDevice) == cudaSuccess;
                         }
                     }
                     if (ok0 && ok1) {
@@ -349,7 +358,7 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
                 scratch_il = nullptr;
             }
         }
-        if (status == cudaSuccess && host == nullptr) {
+        if (status == cudaSuccess && host == nullptr && bytes > 0) {
             strata::platform::advise_willneed(raw, bytes);
             UploadStream up;
             status = cudaMemcpyAsync(weights, raw, bytes, cudaMemcpyHostToDevice, up.s);
@@ -480,8 +489,8 @@ bool NativeHead::to_host(std::string& err) {
     }
     UploadStream up;
     if (cudaHostGetDevicePointer(&dp, hp, 0) != cudaSuccess ||
-        cudaMemcpyAsync(hp, weights_, bytes_, cudaMemcpyDeviceToHost, up.s) != cudaSuccess ||
-        up.sync() != cudaSuccess) {
+        (bytes_ > 0 && (cudaMemcpyAsync(hp, weights_, bytes_, cudaMemcpyDeviceToHost, up.s) != cudaSuccess ||
+                        up.sync() != cudaSuccess))) {
         (void) cudaGetLastError();
         cudaFreeHost(hp);
         err = "native head: the head could not be moved to host memory";
@@ -507,13 +516,15 @@ bool NativeHead::run(const float* mixed, float* logits, void* stream, std::strin
             {
                 ScopedDev on1(peer_device_);
                 ck_cuda(cudaStreamWaitEvent(ps, (cudaEvent_t) ev_in_, 0), "native head wait ev_in");
-                ck_cuda(cudaMemcpyPeerAsync(peer_xq_, peer_device_, scratch_, device_,
-                                            (size_t) strata::kernels::native_q8_1_bytes(n_in_, 1), ps),
-                        "native head push q8");
+                const size_t q8_b = (size_t) strata::kernels::native_q8_1_bytes(n_in_, 1);
+                if (q8_b > 0)
+                    ck_cuda(cudaMemcpyPeerAsync(peer_xq_, peer_device_, scratch_, device_, q8_b, ps),
+                            "native head push q8");
                 strata::kernels::native_mmvq(type_, peer_weights_, peer_xq_, peer_logits_, n_in_, split_rows1_, 1, ps);
-                ck_cuda(cudaMemcpyPeerAsync(logits + split_rows0_, device_, peer_logits_, peer_device_,
-                                            (size_t) split_rows1_ * sizeof(float), ps),
-                        "native head pull logits");
+                if (split_rows1_ > 0)
+                    ck_cuda(cudaMemcpyPeerAsync(logits + split_rows0_, device_, peer_logits_, peer_device_,
+                                                (size_t) split_rows1_ * sizeof(float), ps),
+                            "native head pull logits");
                 ck_cuda(cudaEventRecord((cudaEvent_t) ev_done_, ps), "native head ev_done");
             }
             strata::kernels::native_mmvq(type_, weights_, scratch_, logits, n_in_, split_rows0_, 1, cs0);
@@ -595,6 +606,10 @@ bool NativeHead::gather_rows(const int32_t* vocab_host, int64_t n_rows, int dst_
         return false;
     }
     const size_t rb = row_bytes();
+    if (rb == 0) {
+        err = "native head gather_rows: zero row stride";
+        return false;
+    }
     size_t n0 = 0;
     for (int64_t i = 0; i < n_rows; ++i) {
         const int32_t id = vocab_host[i];
@@ -605,23 +620,25 @@ bool NativeHead::gather_rows(const int32_t* vocab_host, int64_t n_rows, int dst_
         if (id < split_rows0_) ++n0;
     }
     const size_t n1 = (size_t) n_rows - n0;
+    const bool both_halves = (n0 > 0 && n1 > 0);
     std::vector<int32_t> id0, id1;
     std::vector<int64_t> pos0, pos1;
     id0.reserve(n0);
-    pos0.reserve(n0);
     id1.reserve(n1);
-    pos1.reserve(n1);
+    if (both_halves) {
+        pos0.reserve(n0);
+        pos1.reserve(n1);
+    }
     for (int64_t i = 0; i < n_rows; ++i) {
         const int32_t id = vocab_host[i];
         if (id < split_rows0_) {
             id0.push_back(id);
-            pos0.push_back(i);
+            if (both_halves) pos0.push_back(i);
         } else {
             id1.push_back(id - split_rows0_);
-            pos1.push_back(i);
+            if (both_halves) pos1.push_back(i);
         }
     }
-    const bool both_halves = (n0 > 0 && n1 > 0);
     std::vector<uint8_t> h_dst((size_t) n_rows * rb);
     std::vector<uint8_t> h_tmp;
     if (both_halves) h_tmp.resize(std::max(n0, n1) * rb);
@@ -686,7 +703,8 @@ void NativeHead::run_verify_split(const void* xq, void* xil, float* head_logits_
     {
         ScopedDev on1(peer_device_);
         ck_cuda(cudaStreamWaitEvent(ps, (cudaEvent_t) ev_in_, 0), "split head peer wait");
-        ck_cuda(cudaMemcpyAsync(peer_xq_, xq, q8_bytes, cudaMemcpyDefault, ps), "split head peer xq");
+        if (q8_bytes > 0)
+            ck_cuda(cudaMemcpyAsync(peer_xq_, xq, q8_bytes, cudaMemcpyDefault, ps), "split head peer xq");
         float* const pl = peer_logits_ + (size_t) h0 * (size_t) split_rows1_;
         const bool il1 = use_il && strata::kernels::native_mmvq_il_supported(type_, HT, split_rows1_);
         if (il1) {
@@ -736,6 +754,7 @@ bool NativeHead::materialize_logits(float* logits, int T, void* stream0, std::st
     const VerifySplitLogitsLayout layout{(size_t) split_rows0_, (size_t) split_rows1_};
     if (!layout.valid(T)) { err = "native head: invalid split logit layout"; return false; }
     return layout.merge(T, [&](bool peer, size_t dst, size_t src, size_t n) {
+        if (n == 0 || (!peer && dst == src)) return true;
         const cudaError_t e = cudaMemcpyAsync(logits + dst, (peer ? peer_logits_ : logits) + src,
             n * sizeof(float), peer ? cudaMemcpyDefault : cudaMemcpyDeviceToDevice, cs0);
         if (e == cudaSuccess) return true;
@@ -786,6 +805,7 @@ bool NativeEmbed::load(const std::vector<std::string>& shards, int64_t n_embd, i
         const auto* raw = gguf.tensor_data(*t);
         strata::platform::advise_willneed(raw, bytes_);   // copied out of the mapping below
         auto upload_vram = [&](void*& out_dev) -> bool {
+            if (bytes_ == 0) return false;
             if (cudaMalloc(&out_dev, bytes_) != cudaSuccess) return false;
             UploadStream up;
             if (cudaMemcpyAsync(out_dev, raw, bytes_, cudaMemcpyHostToDevice, up.s) == cudaSuccess &&

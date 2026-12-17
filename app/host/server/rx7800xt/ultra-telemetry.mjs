@@ -18,7 +18,6 @@ import {
   mergeSanitizeStats,
   sanitizeFiniteNumber,
   sanitizeString,
-  worstLevel,
   evaluateContextKpi,
   evaluateCacheHitKpi,
   evaluateThinkingReductionKpi,
@@ -68,24 +67,45 @@ function buildUnifiedPayload({ timestampMs, kpis, sanitization, windowMeta = nul
     kpis.hostRamHeadroom,
   ];
 
-  const activeKpis = kpiList.filter((k) => k.level !== 'UNKNOWN');
-  const overallLevel = worstLevel(kpiList.map((k) => k.level));
-  const achievedCount = kpiList.filter((k) => k.achieved).length;
-  const scorePct =
-    activeKpis.length > 0
-      ? round2(activeKpis.reduce((sum, k) => sum + finiteOrZero(k.achievementPct), 0) / activeKpis.length)
-      : 0;
+  let evaluatedCount = 0;
+  let achievedCount = 0;
+  let achievementSum = 0;
+  let overallLevel = 'UNKNOWN';
+  let worstRank = 0;
+  const alerts = [];
 
+  for (let i = 0; i < 5; i += 1) {
+    const k = kpiList[i];
+    const rank = LEVEL_RANK[k.level] ?? 0;
+    if (rank > worstRank) {
+      worstRank = rank;
+      overallLevel = k.level;
+    }
+    if (k.level !== 'UNKNOWN') {
+      evaluatedCount += 1;
+      achievementSum += finiteOrZero(k.achievementPct);
+    }
+    if (k.achieved) achievedCount += 1;
+    if (k.alert) alerts.push(k.alert);
+  }
+
+  const scorePct = evaluatedCount > 0 ? round2(achievementSum / evaluatedCount) : 0;
   const alertCap = parseBoundedIntOption(maxAlerts, INPUT_LIMITS.MAX_ALERTS, 1, INPUT_LIMITS.MAX_ALERTS);
 
-  const alerts = kpiList
-    .map((k) => k.alert)
-    .filter(Boolean)
-    .sort((a, b) => (LEVEL_RANK[b.severity] ?? 0) - (LEVEL_RANK[a.severity] ?? 0))
-    .slice(0, alertCap);
+  if (alerts.length > 1) {
+    alerts.sort((a, b) => (LEVEL_RANK[b.severity] ?? 0) - (LEVEL_RANK[a.severity] ?? 0));
+  }
+  if (alerts.length > alertCap) {
+    alerts.length = alertCap;
+  }
 
-  const criticalCount = alerts.filter((a) => a.severity === 'RED').length;
-  const warningCount = alerts.filter((a) => a.severity === 'YELLOW').length;
+  let criticalCount = 0;
+  let warningCount = 0;
+  for (let i = 0; i < alerts.length; i += 1) {
+    const sev = alerts[i].severity;
+    if (sev === 'RED') criticalCount += 1;
+    else if (sev === 'YELLOW') warningCount += 1;
+  }
 
   const safeTimestampMs =
     Number.isFinite(timestampMs) && timestampMs >= 0 && timestampMs <= MAX_DATE_MS
@@ -100,9 +120,9 @@ function buildUnifiedPayload({ timestampMs, kpis, sanitization, windowMeta = nul
       level: overallLevel,
       scorePct,
       achievedCount,
-      evaluatedCount: activeKpis.length,
+      evaluatedCount,
       totalKpis: 5,
-      allGreen: activeKpis.length === 5 && overallLevel === 'GREEN',
+      allGreen: evaluatedCount === 5 && overallLevel === 'GREEN',
       statusLabel: STATUS_LABELS[overallLevel] ?? STATUS_LABELS.UNKNOWN,
     },
     kpis,
@@ -215,20 +235,23 @@ export function createUltraTelemetryAggregator(options = {}) {
     return Date.now();
   };
 
-  /** @type {Array<{ timestampMs: number, evaluated: ReturnType<typeof evaluateUltraTelemetry> }>} */
-  const entries = [];
+  /** @type {Array<{ timestampMs: number, evaluated: ReturnType<typeof evaluateUltraTelemetry> } | undefined>} */
+  // O(1) circular ring buffer (eliminates O(N) Array.splice shifts on full-window pushes and expiry pruning)
+  const ring = new Array(safeWindowSize);
+  let head = 0;
+  let count = 0;
   let totalIngested = 0;
   let totalDroppedByGuard = 0;
   const cumulativeSanitization = createSanitizeStats();
 
   function pruneExpired(referenceNowMs) {
-    if (safeMaxWindowMs === null || entries.length === 0) return;
+    if (safeMaxWindowMs === null || count === 0) return;
     const cutoff = referenceNowMs - safeMaxWindowMs;
-    let firstValid = 0;
-    while (firstValid < entries.length && entries[firstValid].timestampMs < cutoff) {
-      firstValid += 1;
+    while (count > 0 && ring[head].timestampMs < cutoff) {
+      ring[head] = undefined;
+      head = (head + 1) % safeWindowSize;
+      count -= 1;
     }
-    if (firstValid > 0) entries.splice(0, firstValid);
   }
 
   function push(sample) {
@@ -239,12 +262,16 @@ export function createUltraTelemetryAggregator(options = {}) {
     });
     mergeSanitizeStats(cumulativeSanitization, evaluated.sanitization);
 
-    entries.push({ timestampMs: evaluated.timestampMs, evaluated });
+    const record = { timestampMs: evaluated.timestampMs, evaluated };
+    if (count < safeWindowSize) {
+      ring[(head + count) % safeWindowSize] = record;
+      count += 1;
+    } else {
+      ring[head] = record;
+      head = (head + 1) % safeWindowSize;
+    }
     totalIngested += 1;
 
-    if (entries.length > safeWindowSize) {
-      entries.splice(0, entries.length - safeWindowSize);
-    }
     pruneExpired(Math.max(fallbackNow, evaluated.timestampMs));
     return evaluated;
   }
@@ -253,23 +280,25 @@ export function createUltraTelemetryAggregator(options = {}) {
     if (!Array.isArray(samples)) {
       cumulativeSanitization.droppedInvalidCount += 1;
       totalDroppedByGuard += 1;
-      return { ingested: 0, dropped: 1, latest: entries.length > 0 ? entries[entries.length - 1].evaluated : null };
+      const latestEntry = count > 0 ? ring[(head + count - 1) % safeWindowSize].evaluated : null;
+      return { ingested: 0, dropped: 1, latest: latestEntry };
     }
-    let slice = samples;
+    const totalLen = samples.length;
+    let startIdx = 0;
     let dropped = 0;
-    if (samples.length > safeMaxBatchSize) {
+    if (totalLen > safeMaxBatchSize) {
       // Keep the most recent `safeMaxBatchSize` samples to bound work safely
-      dropped = samples.length - safeMaxBatchSize;
-      slice = samples.slice(samples.length - safeMaxBatchSize);
+      dropped = totalLen - safeMaxBatchSize;
+      startIdx = dropped;
       cumulativeSanitization.truncatedArraysCount += 1;
       cumulativeSanitization.droppedInvalidCount += dropped;
       totalDroppedByGuard += dropped;
     }
     let latest = null;
-    for (const item of slice) {
-      latest = push(item);
+    for (let i = startIdx; i < totalLen; i += 1) {
+      latest = push(samples[i]);
     }
-    return { ingested: slice.length, dropped, latest };
+    return { ingested: totalLen - startIdx, dropped, latest };
   }
 
   function getSnapshot() {
@@ -278,7 +307,7 @@ export function createUltraTelemetryAggregator(options = {}) {
 
     const sanitizationCopy = { ...cumulativeSanitization };
 
-    if (entries.length === 0) {
+    if (count === 0) {
       return buildUnifiedPayload({
         timestampMs: nowMs,
         kpis: {
@@ -334,7 +363,8 @@ export function createUltraTelemetryAggregator(options = {}) {
     let ramSamples = 0;
     let latestTotalRamGib = KPI_TARGETS.HOST_RAM_TOTAL_GIB;
 
-    for (const { evaluated } of entries) {
+    for (let i = 0; i < count; i += 1) {
+      const { evaluated } = ring[(head + i) % safeWindowSize];
       const { context, cacheHit, thinkingReduction, vramPacking, hostRamHeadroom } = evaluated.kpis;
 
       // 1. Context
@@ -364,10 +394,11 @@ export function createUltraTelemetryAggregator(options = {}) {
         sumLcpMatched += cacheHit.lcpMatchedTokens;
         sumTotalPrompt += cacheHit.totalPromptTokens;
       }
-      if (cacheHit.missReasonCounts && typeof cacheHit.missReasonCounts === 'object') {
-        for (const [reason, count] of Object.entries(cacheHit.missReasonCounts)) {
-          if (UNSAFE_KEYS.has(reason)) continue;
-          const n = finiteOrZero(count);
+      const mrc = cacheHit.missReasonCounts;
+      if (mrc && typeof mrc === 'object') {
+        for (const reason in mrc) {
+          if (!Object.prototype.hasOwnProperty.call(mrc, reason) || UNSAFE_KEYS.has(reason)) continue;
+          const n = finiteOrZero(mrc[reason]);
           if (n > 0) aggMissReasons[reason] = (aggMissReasons[reason] || 0) + n;
         }
       }
@@ -427,7 +458,7 @@ export function createUltraTelemetryAggregator(options = {}) {
     const aggCacheHit = evaluateCacheHitKpi({
       lcpMatchedTokens: sumTotalPrompt > 0 ? sumLcpMatched : undefined,
       totalPromptTokens: sumTotalPrompt > 0 ? sumTotalPrompt : undefined,
-      missReasons: { ...aggMissReasons },
+      missReasons: aggMissReasons,
     });
 
     const aggThinking = evaluateThinkingReductionKpi({
@@ -466,8 +497,8 @@ export function createUltraTelemetryAggregator(options = {}) {
       aggHostRam.maxFreeRamGib = round2(maxFreeRamGib);
     }
 
-    const firstTs = entries[0].timestampMs;
-    const lastTs = entries[entries.length - 1].timestampMs;
+    const firstTs = ring[head].timestampMs;
+    const lastTs = ring[(head + count - 1) % safeWindowSize].timestampMs;
 
     return buildUnifiedPayload({
       timestampMs: lastTs,
@@ -481,7 +512,7 @@ export function createUltraTelemetryAggregator(options = {}) {
       sanitization: sanitizationCopy,
       maxAlerts: safeMaxAlerts,
       windowMeta: {
-        sampleCount: entries.length,
+        sampleCount: count,
         windowSize: safeWindowSize,
         maxWindowMs: safeMaxWindowMs,
         totalIngested,
@@ -492,7 +523,9 @@ export function createUltraTelemetryAggregator(options = {}) {
   }
 
   function reset() {
-    entries.length = 0;
+    ring.fill(undefined);
+    head = 0;
+    count = 0;
     totalIngested = 0;
     totalDroppedByGuard = 0;
     cumulativeSanitization.sanitizedFieldsCount = 0;
@@ -506,7 +539,7 @@ export function createUltraTelemetryAggregator(options = {}) {
     pushBatch,
     getSnapshot,
     toDrawerPayload: () => getSnapshot().drawer,
-    getSampleCount: () => entries.length,
+    getSampleCount: () => count,
     getWindowSize: () => safeWindowSize,
     reset,
   };

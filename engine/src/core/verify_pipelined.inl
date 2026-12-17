@@ -58,7 +58,9 @@ bool Verifier::capture_all(std::string& err) {
         prof_pin_ = nullptr;   // the pipelined windows go unprofiled
         cudaGetLastError();
     }
-    pl_ple_rows_.assign((size_t) strata::kernels::kVerifyMaxT * strata::kernels::PLE_N_HEADS, 0u);
+    const size_t ple_need = (size_t) strata::kernels::kVerifyMaxT * strata::kernels::PLE_N_HEADS;
+    if (pl_ple_rows_.size() != ple_need) pl_ple_rows_.resize(ple_need);
+    std::fill(pl_ple_rows_.begin(), pl_ple_rows_.end(), 0u);
     return true;
 }
 
@@ -72,7 +74,7 @@ void Verifier::pl_stage(int T, const int32_t* tokens, int64_t pos0, const int32_
     fl_ple_ = ss.ple.ready() && ple_stage();
     if (fl_ple_) {
         ss.ple.table->prefetch_verify_window(tokens, (size_t) T, ple_prev, ss.ple.consts, pl_ple_rows_.data(),
-                                              PlePredecessors::Chained, env_on("STRATA_PLE_BATCH_PREFETCH"));
+                                              PlePredecessors::Chained, verify_env_flag_nonzero("STRATA_PLE_BATCH_PREFETCH"));
     }
     pl_prev_[0] = ple_prev[0];
     pl_prev_[1] = ple_prev[1];
@@ -319,8 +321,9 @@ bool Verifier::pl_commit_async(int n_keep, std::string& err) {
     }
     const Clock::time_point t0 = Clock::now();
     if (commit_live_) {   // its graph reads the words below when it starts: the previous one has (a window ago)
-        cudaError_t q;
-        while ((q = cudaEventQuery(ev_commit_)) == cudaErrorNotReady) strata_cpu_pause();
+        cudaError_t q = cudaEventQuery(ev_commit_);
+        if (q == cudaErrorNotReady) q = cudaEventSynchronize(ev_commit_);
+        commit_live_ = false;
         if (q != cudaSuccess) { err = std::string("verify: commit: ") + cudaGetErrorString(q); return false; }
     }
     prepare_verify_commit_words(h_commit_, max_t_, n_keep, last_t_, last_pos0_, false, ple_history_log_);

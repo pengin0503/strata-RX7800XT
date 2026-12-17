@@ -27,6 +27,7 @@
 #include "strata/core/batch_graph_key.hpp"
 #include "strata/core/batch_rows.hpp"
 #include "strata/core/verify_replay.hpp"
+#include "strata/core/verify_logit_replay.hpp"
 #if defined(STRATA_MIXED_SPLIT)
 #include "strata/core/mixed_verify_front.hpp"
 #endif
@@ -638,7 +639,7 @@ private:
     void report_qsa_page_wave(int T) const;
     void report_qsa_wide_masks(int T) const;
     void begin_head_replay(cudaGraphExec_t exec) {
-        split_logits_materialized_ = false;
+        logit_replay_.reset();
         replay_heads_.begin(exec);
     }
     uint32_t* skip_ = nullptr;            ///< E-6: per group, the ring whose plan the device built (0: the host's)
@@ -699,8 +700,11 @@ private:
     SessionState* ss_ = nullptr;
     VerifyHits hits_;
     const NativeHead* head_ = nullptr;
-    mutable bool split_logits_materialized_ = false;
-    void ensure_full_logits(int T, bool sync) const;
+    mutable VerifyLogitReplay logit_replay_;
+    bool sparse_logit_readback_ = false;
+    bool ensure_logits(int first, int count, std::string& err, bool* partial = nullptr) const;
+    bool ensure_full_logits(std::string& err) const { return ensure_logits(0, last_t_, err); }
+    bool read_logits_host(float* dst, int first, int count, std::string& err) const;
     int max_t_ = 0;
     float* ple_key_ = nullptr;   ///< STRATA_PLE_BATCH: the window rows' PLE key / value projections
     float* ple_val_ = nullptr;

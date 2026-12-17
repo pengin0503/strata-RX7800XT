@@ -715,7 +715,8 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
     for (int j = 0; j < max_steps; ++j) ((volatile int32_t*) h_out_)[j] = -1;
     h_row_[0] = a;
     h_row_[1] = 0;
-    if (h_force_ != nullptr) for (int j = 0; j < 16; ++j) h_force_[j] = -1;   // the forcing kernels: no-ops here
+    // Only launched uncoupled steps have a force-token reader.
+    if (h_force_ != nullptr && !cp) std::fill_n(h_force_, max_steps, -1);
     std::atomic_thread_fence(std::memory_order_seq_cst);
     if (!stage_source_R(T, err)) return false;
 
@@ -1130,7 +1131,9 @@ bool MtpDrafter::chain_launch(int T, const int32_t* tokens, int64_t p, int a, co
     if (MtpRowFlow{direct_rows_, T}.needs_tail_record())
         stage_step_pos(h_step_, h_pos_, NH, 2 * max_t_ - 1, p + a);
     for (int j = 1; j < max_t_ - 1; ++j) stage_step_pos(h_step_, h_pos_, NH, max_t_ + j - 1, p + a + j);
-    for (int j = 0; j < 16; ++j) h_force_[j] = j < n_force ? force[j] : -1;
+    // chain_extend can launch any prepared step, but none can read beyond
+    // max_t - 2. Leave the padding of the mapped allocation untouched.
+    for (int j = 0; j < max_t_ - 1; ++j) h_force_[j] = j < n_force ? force[j] : -1;
     h_row_[0] = a;
     h_row_[1] = 0;
     std::atomic_thread_fence(std::memory_order_seq_cst);
@@ -1219,7 +1222,9 @@ int MtpDrafter::chain_poll(std::string& err) {
     if (q == cudaErrorNotReady) return 0;
     chain_live_ = false;
     if (q != cudaSuccess) { err = std::string("mtp chain: ") + cudaGetErrorString(q); return -1; }
-    for (int j = 0; j < chain_n_; ++j) {
+    // Early-event readers have already latched these immutably published
+    // outputs. In an extension those slots belong to the preceding chain.
+    for (int j = steps_seen_; j < chain_n_; ++j) {
         chain_tok_[j] = ((volatile int32_t*) h_out_)[j];
         chain_prob_[j] = ((volatile float*) h_prob_)[j];
     }

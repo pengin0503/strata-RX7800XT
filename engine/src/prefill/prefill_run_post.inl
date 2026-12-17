@@ -35,6 +35,10 @@
                      (long long) kv_prefetches);
     }
     if (m.kv_paged && !check_paged_kv(ss, err)) return false;
+    if (mmq_identity_mode >= 0 && kv_compare_chunks && m.ids_identity)
+        std::fprintf(stderr, "strata prefill: Swift MMQ identity mode=%d path=chunk launches=%d entries=%zu\n",
+                     mmq_identity_mode, int(mmq_identity.written),
+                     mmq_identity.written ? mmq_ids_rows(size_t(m.T)) : size_t(0));
     report_qsa_score_slab(m.score_slab, qsa_score_tiles, qsa_score_peak_pitch);
     if (kv_compare_chunks && !kv_chunk_shape.empty()) {
         std::string seq;

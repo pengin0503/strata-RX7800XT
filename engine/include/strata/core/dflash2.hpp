@@ -24,7 +24,6 @@
 
 #include <chrono>
 #include <cstdint>
-#include <deque>
 #include <functional>
 #include <memory>
 #include <string>
@@ -278,7 +277,7 @@ private:
     int batch_context_kv(const int32_t* pos, int rows, const uint8_t* q, const float* scales, bool grid);
     bool context_tail_probe_ = false;
     Lineage cur_;                                         ///< the lineage the ring belongs to
-    std::deque<Lineage> stash_;                           ///< parked lineages, newest last
+    Df2HostStash stash_;                                  ///< parked lineages, newest last
     bool log_on_ = false;           ///< set by init_ring_log() once the pinned staging exists
     uint64_t stash_budget_ = 256ull << 20;
     int8_t* h_logq_ = nullptr;      ///< pinned: the last update's codes [8][N_] ...

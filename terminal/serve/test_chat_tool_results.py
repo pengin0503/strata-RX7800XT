@@ -4,7 +4,9 @@ import http.client
 import json
 from pathlib import Path
 import unittest
+from unittest import mock
 
+from serve import frontend, responses
 from serve.frontend import ChatTemplate, openai_to_messages
 from serve.server import ByteTokenizer, MockEngine, Service, serve
 
@@ -56,6 +58,47 @@ class ChatToolResults(unittest.TestCase):
             result.pop("tool_call_id")
         self.assertEqual(normalized(ordered), normalized(legacy))
         self.assertEqual(rendered(ordered), rendered(legacy))
+
+    def test_plain_chat_skips_part_validation_and_tool_history_scan(self):
+        raw = [{"role": "system", "content": "rules"},
+               {"role": "user", "content": "こんにちは"},
+               {"role": "developer", "content": "remember this"},
+               {"role": "assistant", "content": None}]
+        with (mock.patch.object(frontend, "_check_parts", wraps=frontend._check_parts) as check,
+              mock.patch.object(frontend, "_order_chat_tool_results",
+                                wraps=frontend._order_chat_tool_results) as order):
+            got = normalized(raw)
+        self.assertEqual(got, [raw[0], raw[1], {"role": "user", "content": "remember this"},
+                               {"role": "assistant", "content": ""}])
+        check.assert_not_called()
+        order.assert_not_called()
+        with self.assertRaisesRegex(ValueError, r"messages\[1\].content"):
+            normalized([raw[0], {"role": "user", "content": 7}])
+
+    def test_ordered_results_need_no_sort_for_chat_or_responses(self):
+        for reorder in (frontend._order_chat_tool_results, responses._order_tool_results):
+            messages = [{"role": "assistant", "tool_calls": [{"_call_id": "a"}, {"_call_id": "b"}]},
+                        {"role": "tool", "_call_id": "a", "content": "A"},
+                        {"role": "tool", "_call_id": "b", "content": "B"}]
+            module = frontend if reorder is frontend._order_chat_tool_results else responses
+            with mock.patch.object(module, "sorted", wraps=sorted, create=True) as sorter:
+                reorder(messages)
+            self.assertEqual(messages[1:], [{"role": "tool", "content": "A"},
+                                             {"role": "tool", "content": "B"}])
+            sorter.assert_not_called()
+
+    def test_repeated_tool_registry_reorders_without_sorting_or_revalidating(self):
+        with mock.patch.object(frontend, "_TOOL_ORDERS", frontend.OrderedDict()):
+            tools = [{"type": "function", "function": {"name": name, "parameters": {}}}
+                     for name in ("g", "a", "f", "z", "c")]
+            self.assertIs(frontend._tool_list(tools, "function"), tools)
+            reversed_tools = list(reversed(tools))
+            with mock.patch.object(frontend, "sorted", wraps=sorted, create=True) as sorter:
+                reordered = frontend._tool_list(reversed_tools, "function")
+            self.assertEqual(reordered, tools)
+            sorter.assert_not_called()
+            self.assertEqual(frontend._tool_list([tools[1], tools[0], tools[1]], "function"),
+                             [tools[1], tools[0], tools[1]])
 
     def test_ambiguous_or_incomplete_ids_preserve_received_order(self):
         for case in ("missing_call", "missing_result", "duplicate_call", "duplicate_result", "unknown",

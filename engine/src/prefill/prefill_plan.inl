@@ -684,12 +684,13 @@ inline std::string format_chunk_oom_err(int64_t chunk, size_t used, size_t faile
 }
 
 template <typename T>
-inline bool grow_host_pinned_cap(T*& p, size_t& have, size_t need_n, size_t alloc_n, bool clear_last_err = true) {
+inline bool grow_host_pinned_cap(T*& p, size_t& have, size_t need_n, size_t alloc_n, bool clear_last_err = true,
+                                 unsigned flags = cudaHostAllocDefault) {
     if (have >= need_n) return true;
     if (p) cudaFreeHost(p);
     p = nullptr;
     have = 0;
-    if (cudaHostAlloc((void**) &p, alloc_n * sizeof(T), cudaHostAllocDefault) != hipSuccess) {
+    if (cudaHostAlloc((void**) &p, alloc_n * sizeof(T), flags) != hipSuccess) {
         if (clear_last_err) (void) hipGetLastError();
         p = nullptr;
         return false;

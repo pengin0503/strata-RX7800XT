@@ -35,7 +35,15 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
     std::vector<std::array<int32_t, 2>> prevs(segs.size());
     for (size_t i = 0; i < segs.size(); ++i) prevs[i] = {ss_of(i)->ple_prev[0], ss_of(i)->ple_prev[1]};
     PfTimer pt;
-    if (m.ids_identity) mmq::iota(m.ids_identity, (int64_t) mmq_ids_rows((size_t) m.T), m.cs);
+    const int mmq_identity_mode = swift_mmq_identity_mode(g,
+        !multi && !given_super && !remote_prefill() && !next_ && !hand_in_ && !m.pp && !helper_ && LB == 0 && LE == L);
+    mmq::IdentityDemand mmq_identity;
+    auto use_mmq_identity = [&] {
+        mmq_identity.need(m.ids_identity != nullptr, [&] {
+            mmq::iota(m.ids_identity, (int64_t) mmq_ids_rows((size_t) m.T), m.cs);
+        });
+    };
+    if (mmq_identity_mode != 1) use_mmq_identity();
     const bool ple_on = m.ss->ple.ready();
     const bool ple_batch_env = ple_batch_enabled();
     const bool ple_recompute = ple_on && ple_batch_env && ple_prefill_recompute_enabled(m.device);
@@ -194,16 +202,31 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
 #endif
     int lm_byte_mode = -1, lm_gate_mode = -1, lm_h11p_mode = -1, lm_mix_store_mode = -1;
     bool lm_swift_probe = false;
+    int lm_router_map_mode = -1;
+    int32_t* lm_router_map_dev = nullptr;
 #if defined(STRATA_USE_HIP) && defined(__linux__)
+    const int map_request = swift_lm_router_mode(std::getenv("STRATA_PF_SWIFT_LM_ROUTER_MAP"));
     const int byte_request = moe_metadata_mode(std::getenv("STRATA_PF_SWIFT_ID8"));
     const int gate_request = moe_metadata_mode(std::getenv("STRATA_PF_SWIFT_LM_GATE"));
     const int h11p_request = moe_metadata_mode(std::getenv("STRATA_PF_SWIFT_LM_H11P"));
     const int lm_mix_store_request = moe_metadata_mode(std::getenv("STRATA_PF_SWIFT_MIXED_IMAGES"));
-    if ((byte_request >= 0 || gate_request >= 0 || h11p_request >= 0 || lm_mix_store_request >= 0) &&
+    if ((byte_request >= 0 || gate_request >= 0 || h11p_request >= 0 || lm_mix_store_request >= 0 ||
+         map_request >= 0) &&
         !m.pp && LB == 0 && LE == L && N == 2048 && K == 8 && NEr == 256 &&
         strata::kernels::cpu::is_swift_iq3_xxs(lay, g) && moe_metadata_gfx1101()) {
         lm_byte_mode = byte_request;
         lm_gate_mode = gate_request;
+        if (!multi && !given_super && !next_ && !hand_in_ && !remote_prefill() &&
+            !env_cfg::dbg_feat_path() && !env_cfg::dbg_route_override_path()) {
+            lm_router_map_mode = map_request;
+            if (map_request > 0 && lb.idsw_host) {
+                void* alias = nullptr;
+                if (cudaHostGetDevicePointer(&alias, lb.idsw_host, 0) == cudaSuccess)
+                    lm_router_map_dev = static_cast<int32_t*>(alias);
+                else
+                    (void) cudaGetLastError();
+            }
+        }
         if (!tap_block_input_ || tap_layers_.empty()) lm_mix_store_mode = lm_mix_store_request;
         if (kFF == 512 && !m.fused_bufs && !m.group_cap && lb.xa == nullptr &&
             m.Hh && m.GU && m.Dm && lb.mixed_h && fused::h11p_wanted())
@@ -218,31 +241,35 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
     const bool lm_csr_probe = lm_csr_mode >= 0 &&
         moe_metadata_mode(std::getenv("STRATA_PF_KV_AB_PROBE")) == 1;
     const bool lm_mmq_tier_sort = detail::mmq_tier_sort_requested();
+    struct LmStagerDrain {
+        Stager* st = nullptr;
+        void finish() {
+            if (Stager* live = std::exchange(st, nullptr)) live->finish();
+        }
+        ~LmStagerDrain() { finish(); }
+    } lm_stager;
     auto lm_prefetch = [&](int64_t l) -> bool {
         std::fill(pf_job.begin(), pf_job.end(), -1);
         if (m.src == nullptr || !pf_on) return true;
+        // Discover and build in one pass. With every expert resident or
+        // pinned this does not allocate any job or expert-ID vector.
         std::vector<Stager::Job> js;
-        js.reserve((size_t) NEr);
-        for (const int32_t e : strata::prefill::lm_streamed_experts(l, NEr, m.cache ? m.host_res : nullptr, [&](int64_t ll, int32_t ee) { return m.src->pinned(ll, ee); })) {
-            pf_job[(size_t) e] = (int) js.size();
-            if (m.src->transient(l, e)) {
-                js.push_back({nullptr, (size_t) lay.blob_bytes(l), m.src, (int32_t) l, e});
-                continue;
-            }
-            const uint8_t* b = m.src->blob_stable(l, e);
-            if (!b) {
-                js.push_back({nullptr, (size_t) lay.blob_bytes(l), m.src, (int32_t) l, e});
-                continue;
-            }
-            js.push_back({b, (size_t) lay.blob_bytes(l)});
+        const size_t blob_bytes = lay.blob_bytes(l);
+        strata::prefill::visit_lm_streamed_experts(l, NEr, m.cache ? m.host_res : nullptr,
+            [&](int64_t ll, int32_t e) { return m.src->pinned(ll, e); },
+            [&](int32_t e) {
+                if (js.empty()) js.reserve(size_t(NEr));
+                pf_job[size_t(e)] = int(js.size());
+                const uint8_t* b = m.src->transient(l, e) ? nullptr : m.src->blob_stable(l, e);
+                if (b) js.push_back({b, blob_bytes});
+                else js.push_back({nullptr, blob_bytes, m.src, int32_t(l), e});
+            });
+        if (!js.empty()) {
+            m.stager->start(std::move(js));
+            lm_stager.st = m.stager.get();
         }
-        m.stager->start(std::move(js));
         return true;
     };
-    struct StagerStop {
-        Stager* st;
-        ~StagerStop() { if (st) st->finish(); }
-    } stager_stop{m.stager.get()};
     int64_t lm_streamed = 0, lm_resident = 0, lm_groups = 0, lm_supers = 0, lm_groups_f16 = 0, lm_groups_fz = 0;
     uint64_t lm_bytes = 0;
     const int64_t G = m.group_cap > 0 ? std::min(m.T * K, m.group_cap) : m.T * K;
@@ -304,6 +331,11 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
 #endif
         // Every sub-chunk and the host reader must agree on one byte stride.
         const bool lm_byte_ids = lm_byte_mode == 1 && Sn > 0 && Sn <= INT32_MAX / 8 && Sn <= lb.S;
+        const auto lm_router_handoff = swift_lm_router_handoff(lm_router_map_mode, Sn, lb.S, lb.idsw_host_n,
+                                                              lm_router_map_dev != nullptr, lm_weight_mode == 1);
+        auto* const router_ids = lm_router_handoff.mapped_ids ? lm_router_map_dev : lb.ids;
+        auto* const router_weights = lm_router_handoff.mapped_weights
+            ? reinterpret_cast<float*>(lm_router_map_dev + lm_router_handoff.weights_word_offset()) : lb.w;
         const int64_t nc = (int64_t) subs.size();
         const bool residual_slots_eligible = lb.residual_slots_mode >= 0 && R_chunk && lb.R2 &&
             strata::prefill::swift_lm_keep_residual_slots(nc, lb.r_dev, LB != 0 || LE != L || next_, !multi && !given_super);
@@ -650,11 +682,11 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                         if (!bf16_proj(m.gemm, wr, m.mixed_bf, m.logits, T, v.name("ffn_gate_inp.weight"), err, 0, m.mixed_bf_lo)) return false;
 #if defined(STRATA_USE_HIP) && defined(__linux__)
                         if (lm_byte_ids)
-                            moe_route_swift_bytes(m.logits, reinterpret_cast<uint8_t*>(lb.ids) + t0 * K,
-                                                  lb.w + t0 * K, T, lm_wave8, cs);
+                            moe_route_swift_bytes(m.logits, reinterpret_cast<uint8_t*>(router_ids) + t0 * K,
+                                                  router_weights + t0 * K, T, lm_wave8, cs);
                         else
 #endif
-                            route(m.logits, lb.ids + t0 * K, lb.w + t0 * K, T, m.g->n_expert, cs);
+                            route(m.logits, router_ids + t0 * K, router_weights + t0 * K, T, m.g->n_expert, cs);
                         if (!native_shared_gate_up(m.gemm, wsg, wsu, m.mixed_h, m.sgate, m.sup, m.sh_h,
                                                    T, v, cs, err, l, p0)) return false;
                         if (!native_proj(m.gemm, wsd, m.sh_h, m.shared, T, v.name("ffn_down_shexp.weight"), err)) return false;
@@ -701,7 +733,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
             }
             ms_attn += ms_since(ta);
             if (l == LE) break;
-            if (!lm_experts(l, Sn, lm_byte_ids)) return false;
+            if (!lm_experts(l, Sn, lm_byte_ids, lm_router_handoff)) return false;
         }
 #if defined(STRATA_HAVE_DFLASH2)
         if (tap_on && tap_super_rows > 0) {
@@ -741,6 +773,11 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                      ple_q8_mode, static_cast<unsigned long long>(ple_chunks), static_cast<unsigned long long>(ple_rows),
                      static_cast<unsigned long long>(ple_packed_rows), static_cast<unsigned long long>(ple_indexed_rows),
                      static_cast<unsigned long long>(ple_upload_bytes));
+    if (mmq_identity_mode >= 0 && m.ids_identity &&
+        moe_metadata_mode(std::getenv("STRATA_PF_KV_AB_PROBE")) == 1)
+        std::fprintf(stderr, "strata prefill: Swift MMQ identity mode=%d path=lm launches=%d entries=%zu\n",
+                     mmq_identity_mode, int(mmq_identity.written),
+                     mmq_identity.written ? mmq_ids_rows(size_t(m.T)) : size_t(0));
     dense_qsa.report();
     report_qsa_score_slab(m.score_slab, qsa_score_tiles, qsa_score_peak_pitch);
     if (m.kv_paged) {

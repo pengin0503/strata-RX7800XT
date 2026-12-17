@@ -23,6 +23,32 @@ int g_fails = 0;
 int main() {
     using namespace strata::spec;
 
+    {   // Fresh replay of each retained half must restore the exact cursor
+        // and the same prior occurrence through many sliding wraps.
+        SamDrafter sliding(1024, 1024), fresh(4096, 65536);
+        uint32_t x = 19;
+        for (int i=0; i<8192; ++i) {
+            if (fresh.size() == 1024) {
+                const auto& h = fresh.history();
+                std::vector<int32_t> last(h.end()-512, h.end());
+                fresh.reset();
+                fresh.append(last.data(),last.size());
+            }
+            x = x * 1664525u + 1013904223u;
+            const int32_t t = i%23 < 19 ? i%23 : int32_t(x >> 20);
+            sliding.extend(t);
+            fresh.extend(t);
+            CHECK(sliding.history() == fresh.history());
+            CHECK(sliding.match_len() == fresh.match_len());
+            CHECK(sliding.draft(16) == fresh.draft(16));
+            int m1=0,m2=0;
+            int32_t a[16]{}, b[16]{}, extra[]={i%23, (i+1)%23};
+            const int n1=sliding.propose_after(extra,2,16,a,&m1);
+            const int n2=fresh.propose_after(extra,2,16,b,&m2);
+            CHECK(n1==n2 && m1==m2 && std::equal(a,a+n1,b));
+        }
+    }
+
     unsetenv("STRATA_SWIFT_SAM_HYBRID");
     unsetenv("STRATA_SWIFT_SAM_HYBRID_SKIP_MIN");
 

@@ -1,8 +1,10 @@
 """CPU-only checks; run python3 tools/test_bench_swift_q4lite.py."""
+import array
 import contextlib
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
 import struct
 import tempfile
@@ -1696,6 +1698,86 @@ log(f"strata dflash2: causal prefix mode={mode} physical=8 active={cap} drafts={
         repin()
         return ("--native", str(native), "--inplace-receipt", str(receipt), "--receipt-root", str(native.parent),
                 "--mtp-expert-layout", "q4-k"), repin
+
+    def test_suite_preflights_reuse_verified_layout_without_reusing_case_controls(self):
+        opts, repin = self.setup_inplace()
+        base = self.args + list(opts) + ["--dry-run"]
+        a = bench.parse_args(base + ["--arm", "commit-split"])
+        b = bench.parse_args(base + ["--arm", "q6k"])
+        monitored = {a.pack / "native_experts.txt", a.pack / "index.txt",
+                     a.mtp / "experts.txt", a.inplace_receipt}
+        reads = {p: 0 for p in monitored}
+        direct = Path.read_text
+
+        def read_text(path, *args, **kwargs):
+            if path in reads:
+                reads[path] += 1
+            return direct(path, *args, **kwargs)
+
+        header, digest, prompts = {}, {}, {}
+        def run(args):
+            return bench.run(args, header_cache=header, hash_cache=digest, prompt_cache=prompts)
+
+        with patch.object(Path, "read_text", read_text):
+            a_report, _ = run(a)
+            b_report, _ = run(b)
+        self.assertEqual(set(reads.values()), {1}, reads)
+        self.assertEqual(a_report["inputs"], b_report["inputs"])
+        self.assertNotEqual(a_report["env"], b_report["env"])
+
+        # Even a fresh, correctly regenerated digest does not make an old
+        # in-process plan valid. Preserve mtime to exercise inode/ctime pinning.
+        index = a.pack / "native_experts.txt"
+        orig = index.stat()
+        index.write_text(index.read_text().replace("0 18 18 ", "0 21 18 ", 1))
+        os.utime(index, ns=(orig.st_atime_ns, orig.st_mtime_ns))
+        repin()
+        with self.assertRaisesRegex(ValueError, "changed during suite"):
+            run(b)
+        with self.assertRaisesRegex(ValueError, "index/type mismatch"):
+            bench.run(b)
+
+    def test_equal_normal_logits_do_not_iterate_python_floats(self):
+        class NoIteration(array.array):
+            def __iter__(self):
+                raise AssertionError("normal equal FP32 row used the slow scalar path")
+        row = NoIteration("f", [-1.25, -0.0, 0.0, 0.125, 4.0])
+        other = NoIteration("f")
+        other.frombytes(row.tobytes())
+        self.assertEqual(bench.quality_kl(row, other, True), 0.0)
+
+    def test_retained_stdout_validates_echo_once_without_scanning_it_as_counters(self):
+        prompt = list(range(248_320)) * 4
+        _, echo = bench.prompt_identity(prompt, keep_echo=True)
+        text = "before the echo\nprompt :" + "".join(echo) + "\nafter the echo\n"
+        with patch.object(bench, "parse_counters", return_value=("ids", "metrics")) as counters, \
+             patch.object(bench, "prompt_echo_matches", side_effect=AssertionError("canonical echo parsed again")):
+            self.assertEqual(bench.parse(text, prompt, 12, echo=echo), ("ids", "metrics"))
+            counters.assert_called_once_with("before the echo\n\nafter the echo\n", len(prompt), 12)
+        compact = "left\nprompt :   1\t2 3  \r\nright\n"
+        with patch.object(bench, "parse_counters", return_value=None) as counters:
+            bench.parse(compact, [1, 2, 3], 12, echo=bench.prompt_identity([1, 2, 3], keep_echo=True)[1])
+            counters.assert_called_once_with("left\n\nright\n", 3, 12)
+        for bad in (text + "prompt : 1 2\n", text.replace("248319", "248318", 1),
+                    text.replace("prompt :", "different prompt :", 1)):
+            with self.assertRaisesRegex(ValueError, "prompt"):
+                bench.parse(bad, prompt, 12, echo=echo)
+
+    def test_quality_word_gate_keeps_signed_zero_and_all_nonfinite_classes(self):
+        def floats(*words):
+            row = array.array("f")
+            row.frombytes(struct.pack(f"={len(words)}I", *words))
+            return row
+
+        finite = [0, 0x80000000, 0x7f7fffff, 0xff7fffff, 1, 0x807fffff]
+        self.assertEqual(bench.quality_kl(floats(*finite), floats(*finite), True), 0.0)
+        for word in (0x7f800000, 0xff800000, 0x7f800001, 0xffbfffff, 0x7fc00000, 0xffffffff):
+            with self.subTest(word=f"{word:08x}"), self.assertRaisesRegex(ValueError, "non-finite"):
+                bad = floats(*finite, word)
+                bench.quality_kl(bad, bad, True)
+        with self.assertRaisesRegex(ValueError, "exact-path comparison"):
+            bench.quality_kl(floats(0), floats(0x80000000), True)
+        self.assertEqual(bench.quality_kl(floats(0), floats(0x80000000), False), 0.0)
 
     def test_direct_mtp_dry_run_keeps_native_layout_and_isolates_neural_draft(self):
         args, _ = self.setup_inplace(95324)

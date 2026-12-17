@@ -125,30 +125,86 @@ void Verifier::publish_plan(void* ctx) {
     *(volatile uint32_t*) v->h_flagA_ = v->cur_layer_ + 1;
 }
 
-// One lazy-materialization path for sampling, copy_logits, logprobs, and LoRA.
-// A prefix-only consumer must not mark the remaining rows as already materialized.
-void Verifier::ensure_full_logits(int T, bool sync) const {
-    if (!head_ || T <= 0) return;
-    T = last_t_;
-    if (!replay_heads_.pending()) {
-        if (split_logits_materialized_ || !head_->is_split() || T > head_->max_split_t()) return;
-        const OnDevice on_device(device_);
-        head_->materialize_logits(head_logits_, T, cs_);
-        if (sync) (void) cudaStreamSynchronize(cs_);
-        split_logits_materialized_ = true;
-        return;
+// A partial request keeps the original chunk width, launch order within each
+// chunk and every vocabulary row. This can leave other chunks unmaterialized.
+bool Verifier::ensure_logits(int first, int count, std::string& err, bool* partial) const {
+    if (partial) *partial = false;
+    if (logit_replay_.poisoned()) {
+        err = "verify: this replay's logits are invalid after an earlier GPU failure";
+        return false;
+    }
+    if (first < 0 || first >= last_t_ || count < 1 || count > last_t_ - first ||
+        !head_logits_ || n_vocab_ <= 0) {
+        err = "verify: invalid logit row range";
+        return false;
+    }
+    if (!head_) return true;   // canonical graph already writes the logits
+    const bool lazy = replay_heads_.pending();
+    const bool split = head_->is_split() && last_t_ <= head_->max_split_t();
+    if (!lazy && (!split || logit_replay_.split_ready())) return true;
+    const OnDevice on_device(device_);
+    auto fail = [&] {
+        logit_replay_.poison();
+        (void) cudaStreamSynchronize(cs_);   // drain any accepted prefix of the requests
+        return false;
+    };
+    if (!lazy) {
+        if (!logit_replay_.ensure_split([&] { return head_->materialize_logits(head_logits_, last_t_, cs_, err); }))
+            return fail();
+        return true;
+    }
+    const bool sparse = sparse_logit_readback_ && !last_batch_ && !always_publish_ &&
+        lb_ == 0 && le_ == g_->n_layers && next_ == nullptr && last_t_ > strata::kernels::kFusedGrMaxT &&
+        hand_in_ == nullptr && hand_out_ == nullptr && !lm_head_lora_runtime().ready;
+    const int64_t N = g_->n_embd;
+    const auto result = logit_replay_.ensure_chunks(last_t_, first, count, strata::kernels::kFusedGrMaxT, sparse,
+        [&](int base, int rows) {
+            try {
+                strata::kernels::native_quantize_q8_1(head_mixed_ + (size_t) base * N, xq_, (int) N, rows, cs_);
+                strata::kernels::native_mmvq(head_->type(), head_->weights(), xq_,
+                    head_logits_ + (size_t) base * (size_t) n_vocab_, (int) N, (int) n_vocab_, rows, cs_);
+            } catch (const std::exception& e) {
+                err = std::string("verify lazy native head: ") + e.what();
+                return false;
+            }
+            return true;
+        });
+    if (!result.ok) {
+        if (err.empty()) err = "verify: failed to materialize lazy logits";
+        return fail();
+    }
+    if (result.complete) replay_heads_.materialized();
+    if (partial) *partial = sparse && !result.complete && result.submitted > 0;
+    return true;
+}
+
+bool Verifier::read_logits_host(float* dst, int first, int count, std::string& err) const {
+    if (!dst || !head_logits_ || n_vocab_ <= 0 || first < 0 || first >= last_t_ ||
+        count <= 0 || count > last_t_ - first || logit_replay_.poisoned()) {
+        err = "verify: no valid logit rows for readback";
+        return false;
     }
     const OnDevice on_device(device_);
-    const int64_t N = g_->n_embd;
-    for (int h0 = 0; h0 < T; h0 += strata::kernels::kFusedGrMaxT) {
-        const int HT = std::min(T - h0, strata::kernels::kFusedGrMaxT);
-        strata::kernels::native_quantize_q8_1(head_mixed_ + (size_t) h0 * N, xq_, (int) N, HT, cs_);
-        strata::kernels::native_mmvq(head_->type(), head_->weights(), xq_,
-                                     head_logits_ + (size_t) h0 * (size_t) n_vocab_,
-                                     (int) N, (int) n_vocab_, HT, cs_);
+    bool partial = false;
+    if (!ensure_logits(first, count, err, &partial)) return false;
+    const cudaError_t copy = cudaMemcpyAsync(dst, head_logits_ + (size_t) first * (size_t) n_vocab_,
+                                            (size_t) count * (size_t) n_vocab_ * sizeof(float),
+                                            cudaMemcpyDeviceToHost, cs_);
+    // Even a rejected readback may have earlier asynchronous copies into
+    // caller-host storage. Always drain that stream before returning.
+    const cudaError_t fence = cudaStreamSynchronize(cs_);
+    if (copy != cudaSuccess || fence != cudaSuccess) {
+        logit_replay_.poison();
+        err = std::string("verify logit copy: ") + cudaGetErrorString(copy == cudaSuccess ? fence : copy);
+        return false;
     }
-    if (sync) (void) cudaStreamSynchronize(cs_);
-    replay_heads_.materialized();
+    if (partial) {
+        static std::atomic<bool> noted{false};
+        if (!noted.load(std::memory_order_relaxed) && !noted.exchange(true, std::memory_order_relaxed))
+            std::fprintf(stderr, "strata verify: Swift logit readback route=whole-chunks T=%d first=%d count=%d\n",
+                        last_t_, first, count);
+    }
+    return true;
 }
 
 bool Verifier::window_logprobs(const int32_t* targets, int T, int64_t pos0, int32_t extra_id, std::FILE* out,
@@ -172,15 +228,9 @@ bool Verifier::window_logprobs(const int32_t* targets, int T, int64_t pos0, int3
         err = "window_logprobs: no head logits for this window";
         return false;
     }
-    ensure_full_logits(T, false);
-    // Copy on cs_ so it stays ordered behind any lazy projection without stalling other streams
     thread_local std::vector<float> h;
     h.resize((size_t) T * (size_t) n_vocab_);
-    if (cudaMemcpyAsync(h.data(), head_logits_, h.size() * sizeof(float), cudaMemcpyDeviceToHost, cs_) != cudaSuccess ||
-        cudaStreamSynchronize(cs_) != cudaSuccess) {
-        err = "window_logprobs: the head logits copy failed";
-        return false;
-    }
+    if (!read_logits_host(h.data(), 0, T, err)) return false;
 #endif
     // STRATA_FORCE_FAULT=<m>:<bias> (test only, off by default, no output): adds <bias> to the logit of every token id divisible by <m>
     // before the rows are scored, so the token-forcing checker (tools/force_check.py) can be shown to reject a faulty build

@@ -1,5 +1,6 @@
 // Matched full bytes, including poisoned guard words, on real gfx1101.
 #include "strata/prefill/kernels.hpp"
+#include "strata/prefill/swift_lm_router_handoff.hpp"
 #include "../../src/prefill/mmq_resident_sort.hpp"
 #include "strata/kernels/gfx_arch.hpp"
 #include <hip/hip_runtime.h>
@@ -185,6 +186,45 @@ int main() {
             for (size_t j = weights.size(); j < actual.size(); ++j) if (actual[j] != 13.f) return 1;
         }
         ck(hipHostFree(host));
+        // Actual stock route versus the direct layer-major layout:
+        // both int32/byte IDs, optional device weights, two sub-chunks
+        // and poisoned unused bytes behind both output planes.
+        const size_t R = slots.size(), H = 2 * R + guard;
+        ck(hipHostMalloc(&host, H * sizeof(int32_t), hipHostMallocMapped | hipHostMallocPortable));
+        ck(hipHostGetDevicePointer(reinterpret_cast<void**>(&mapped), host, 0));
+        for (int mode : {1, 2}) for (bool device_weights : {false, true}) for (int fmt : {0, 1, 2}) {
+            const auto plan = swift_lm_router_handoff(mode, T, T, H, true, device_weights);
+            if (!plan.mapped_ids || plan.mapped_weights != (mode == 2 && !device_weights)) return 2;
+            auto* const host_w = reinterpret_cast<float*>(host + plan.weights_word_offset());
+            auto* const out_w = plan.mapped_weights
+                ? reinterpret_cast<float*>(mapped + plan.weights_word_offset()) : dw.p;
+            ck(hipMemsetAsync(dw.p, 0xa7, (R + guard) * 4, stream));
+            std::memset(host, 0xa7, H * sizeof(int32_t));
+            const bool byte_ids = fmt != 0;
+            const int split = T / 2;
+            auto launch = [&](int t0, int len) {
+                if (len == 0) return;
+                if (byte_ids) moe_route_swift_bytes(dl.p + t0 * 256, reinterpret_cast<uint8_t*>(mapped) + t0 * K,
+                                                   out_w + t0 * K, len, fmt == 2, stream);
+                else route(dl.p + t0 * 256, mapped + t0 * K, out_w + t0 * K, len, 256, stream);
+            };
+            launch(0, split);
+            launch(split, T - split);
+            if (!device_weights && !plan.mapped_weights)
+                ck(hipMemcpyAsync(host_w, dw.p, R * sizeof(float), hipMemcpyDeviceToHost, stream));
+            ck(hipStreamSynchronize(stream));
+            const auto* out = reinterpret_cast<const uint8_t*>(host);
+            if (byte_ids) {
+                if (!std::equal(ids.begin(), ids.begin() + R, out)) return 1;
+                for (size_t j = R; j < R * 4; ++j) if (out[j] != 0xa7) return 1;
+            } else if (std::memcmp(host, ids.data(), R * 4)) return 1;
+            if (device_weights) {
+                if (!exact(w, dw.down(R))) return 1;
+                for (size_t j = R * 4; j < 2 * R * 4; ++j) if (out[j] != 0xa7) return 1;
+            } else if (std::memcmp(host_w, w.data(), R * sizeof(float))) return 1;
+            for (size_t j = 2 * R * 4; j < H * 4; ++j) if (out[j] != 0xa7) return 1;
+        }
+        ck(hipHostFree(host));
     }
     for (int N : {1, 7, 256, 257, 32001, 65528, 65537}) {
         constexpr int pad = 11;
@@ -228,5 +268,5 @@ int main() {
         ck(hipHostFree(host));
     }
     ck(hipStreamDestroy(stream));
-    std::puts("PASS MoE combine FP16/FP32, LM device weights and mapped router IDs: 5 chunk shapes");
+    std::puts("PASS MoE combine FP16/FP32, LM device weights and mapped router IDs/weights: 5 chunk shapes");
 }

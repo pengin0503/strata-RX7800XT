@@ -451,7 +451,14 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
 #endif
     swift_no_qsa_tail_ = false;
     swift_compact_positions_ = false;
+    sparse_logit_readback_ = false;
 #if defined(__linux__) && defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+    if (env_opt_bool("STRATA_SWIFT_SPARSE_LOGIT_READBACK") == 1 && head_ && head_->loaded() &&
+        head_->type() == 14 && head_->n_in() == 2048 && head_->n_out() == 248320 && !head_->is_split() &&
+        !head_->on_host() && strata::kernels::cpu::is_swift_iq3_xxs(strata::kernels::cpu::expert_layout(), g)) {
+        sparse_logit_readback_ = is_gfx1101();
+        (void) cudaGetLastError();
+    }
     if (env_opt_bool("STRATA_SWIFT_QSA_SELF_NO_SNAPSHOT") == 1 &&
         strata::kernels::cpu::is_swift_iq3_xxs(strata::kernels::cpu::expert_layout(), g)) {
         swift_no_qsa_tail_ = is_gfx1101();
@@ -528,7 +535,8 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
             tap_req_.erase(std::unique(tap_req_.begin(), tap_req_.end()), tap_req_.end());
             if (lb_ == 0 && !tap_req_.empty()) tap_split_path = tap_path;
             if (lb_ == 0 && tap_req_.empty())
-                std::fprintf(stderr, "strata: STRATA_TAP_FILE ignored: STRATA_TAP_LAYERS names no layer in 0..%d\n", g.n_layers - 2);
+                std::fprintf(stderr, "strata: STRATA_TAP_FILE ignored: STRATA_TAP_LAYERS names no layer in 0..%lld\n",
+                             (long long) g.n_layers - 2);
         } else if (tap_path != nullptr && lb_ == 0) {
             std::fprintf(stderr, "strata: STRATA_TAP_FILE ignored: the drafter owns this layer split's taps\n");
         }

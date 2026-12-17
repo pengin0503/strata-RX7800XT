@@ -152,7 +152,15 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
     PeTimer pe;
     if (m.pp) pe.dev = m.pp->dev; else pe.on = false;
     const cudaStream_t cs = (cudaStream_t) m.cs;
-    if (m.ids_identity != nullptr) mmq::iota(m.ids_identity, (int64_t) mmq_ids_rows((size_t) m.T), m.cs);
+    const int mmq_identity_mode = swift_mmq_identity_mode(g,
+        !remote_prefill() && !next_ && !hand_in_ && !m.pp && !helper_ && LB == 0 && LE == g.n_layers);
+    mmq::IdentityDemand mmq_identity;
+    auto use_mmq_identity = [&] {
+        mmq_identity.need(m.ids_identity != nullptr, [&] {
+            mmq::iota(m.ids_identity, (int64_t) mmq_ids_rows((size_t) m.T), m.cs);
+        });
+    };
+    if (mmq_identity_mode != 1) use_mmq_identity();
     const bool ple_on = tokens != nullptr && ss.ple.ready() && LB <= 1 && 1 < LE;
     const bool ple_batch_env = ple_batch_enabled();
     const bool ple_recompute = ple_on && ple_batch_env && ple_prefill_recompute_enabled(m.device);

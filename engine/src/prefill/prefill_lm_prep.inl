@@ -268,7 +268,19 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, int64_t cap) {
     Impl::LmBufs& lb = m.lm;
     // pinned host: the routing's copy, the tables, and (host mode) the residual rows
     const size_t idsw = (size_t) (2 * s_use * K), tab = (size_t) lm_table_ints(s_use * K, G);
-    if (!grow_host_pinned(lb.idsw_host, lb.idsw_host_n, idsw) || !grow_host_pinned(lb.tab_host, lb.tab_host_n, tab)) {
+    bool routed_host_ready = false;
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+    if (!split && swift_lm_router_mode(std::getenv("STRATA_PF_SWIFT_LM_ROUTER_MAP")) > 0 &&
+        N == 2048 && K == 8 && !m.pp && moe_metadata_gfx1101() &&
+        strata::kernels::cpu::is_swift_iq3_xxs(strata::kernels::cpu::expert_layout(), g)) {
+        // Same host capacity as the existing readback. If a mapped
+        // allocation or alias is unavailable, retain the DMA route.
+        routed_host_ready = grow_host_pinned_cap(lb.idsw_host, lb.idsw_host_n, idsw, idsw, true,
+                                                  cudaHostAllocMapped | cudaHostAllocPortable);
+    }
+#endif
+    if ((!routed_host_ready && !grow_host_pinned(lb.idsw_host, lb.idsw_host_n, idsw)) ||
+        !grow_host_pinned(lb.tab_host, lb.tab_host_n, tab)) {
         why = "no pinned RAM for the routing tables"; return 0;
     }
     // Each of the original slots already has m.T residual rows. If the

@@ -286,13 +286,13 @@ bool Verifier::pl_finish(int32_t* out, std::string& err) {
     const bool sampled = !sampling_.greedy && sampling_.temperature > 0.0f;
     bool lora_applied = false;
     if (lm_head_lora_runtime().ready) {
-        ensure_full_logits(T, false);
+        if (!ensure_full_logits(err)) return false;
         if (!lm_head_lora_apply_device(lm_head_lora_runtime(), head_mixed_, head_logits_, T,
                                        g.n_embd, n_vocab_, cs_, lora_applied, err))
             return false;
     }
     if (head_sampling_ && (sampled || hist_d_ != nullptr || sampling_.logit_bias != nullptr || lora_applied)) {
-        ensure_full_logits(T, false);   // run()'s host-side sampling, Philox(seed, pos0 + t)
+        if (!ensure_full_logits(err)) return false;   // same order as run()
         SamplerParams sp = sampling_;
         sp.counter = (uint64_t) last_pos0_;
         sample_tokens(head_logits_, T, (int) n_vocab_, hist_d_, hist_len_, sp, m_out_, cs_);

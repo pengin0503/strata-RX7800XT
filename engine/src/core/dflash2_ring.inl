@@ -8,11 +8,7 @@
 // same bytes, so the rebuilt K/V rows are bitwise those of the original update.
 
 uint64_t Dflash2Drafter::ring_log_bytes() const { return cur_.bytes(); }
-uint64_t Dflash2Drafter::ring_stash_bytes() const {
-    uint64_t b = 0;
-    for (const Lineage& l : stash_) b += l.bytes();
-    return b;
-}
+uint64_t Dflash2Drafter::ring_stash_bytes() const { return stash_.bytes(); }
 
 // The log is OFF until this has allocated its pinned staging: a drafter that never ran alloc() (a --parallel slot's clone) keeps the old behaviour instead of
 // copying into a null staging buffer. Callable again by a clone's allocation, on the drafter's device.
@@ -58,15 +54,8 @@ void Dflash2Drafter::invalidate_ring() {
 
 void Dflash2Drafter::stash_push(Lineage&& l) {
     if (!log_on_ || stash_budget_ == 0 || l.hist.size() < 128 || l.chunks.empty()) return;
-    stash_.push_back(std::move(l));
+    ring_stats.stash_evictions += (int64_t) stash_.push(std::move(l), stash_budget_);
     ++ring_stats.stash_stores;
-    uint64_t total = 0;
-    for (const auto& parked : stash_) total += parked.charge();
-    while (!stash_.empty() && total > stash_budget_) {
-        total -= std::min(total, stash_.front().charge());
-        stash_.pop_front();
-        ++ring_stats.stash_evictions;
-    }
 }
 
 void Dflash2Drafter::log_stage(int64_t pos0, int n) {
@@ -98,14 +87,14 @@ bool Dflash2Drafter::rebuild(int64_t lo, int64_t hi, int64_t* rebuilt, int64_t* 
     if (!ctx_batch_) ctx_batch_ = new CtxBatch();
     std::vector<int32_t>& pos = ctx_batch_->rb_pos_scratch;
     pos.clear();
-    if (hi > lo) {
-        const size_t est = (size_t) std::min<int64_t>(hi - lo, kRing);
-        if (pos.capacity() < est) pos.reserve(est);
-    }
+    const size_t est = hi > lo ? (size_t)std::min<int64_t>(hi-lo,kRing) : 0;
     int64_t n_missing = 0;
     for (int64_t p = lo; p < hi; ++p) {
         if (slot_pos_[(size_t) (p % kRing)] == (((int64_t) epoch_ << 32) | p)) continue;   // the ring already holds this row
-        if (cur_.logged(p)) pos.push_back((int32_t) p);
+        if (cur_.logged(p)) {
+            if (pos.empty() && pos.capacity() < est) pos.reserve(est);
+            pos.push_back((int32_t) p);
+        }
         else {
             if (++n_missing <= 8 && ring_stats_verbose) std::fprintf(stderr, "strata dflash2 ring: position %lld was never logged (hist %zu)\n", (long long) p, cur_.hist.size());
         }
@@ -207,8 +196,7 @@ bool Dflash2Drafter::begin_request(const int32_t* ids, int64_t n, int64_t resume
     if (!covered) {   // a parked lineage may be the one this request resumes
         for (size_t i = stash_.size(); i-- > 0;) {
             if (!stash_[i].covers(ids, resume)) continue;
-            Lineage got = std::move(stash_[i]);
-            stash_.erase(stash_.begin() + (std::ptrdiff_t) i);
+            Lineage got = stash_.take(i);
             stash_push(std::move(cur_));
             cur_ = std::move(got);
             invalidate_ring();

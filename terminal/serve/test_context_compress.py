@@ -119,6 +119,83 @@ class ContextCompressUnitTests(unittest.TestCase):
         short = "hello world " * 45
         self.assertEqual(context_compress.compress_text(short, "lossless"), short)
 
+    def test_search_does_not_materialize_omitted_payloads(self):
+        raw = "\n".join(
+            [f"p{p}.txt:{i}:row {p}/{i}" for p in range(45) for i in range(30)]
+            + [f"trailing {i}" for i in range(8)]
+        )
+        original = context_compress._SEARCH_LINE_RE
+        payloads = []
+
+        class Match:
+            def __init__(self, match):
+                self.match = match
+
+            def group(self, *indices):
+                if 3 in indices:
+                    payloads.append(self.match.group(3))
+                return self.match.group(*indices)
+
+        def match(line):
+            got = original.match(line)
+            return Match(got) if got else None
+
+        with mock.patch.object(context_compress, "_SEARCH_LINE_RE") as matcher:
+            matcher.match.side_effect = match
+            out = context_compress._compress_search(raw.splitlines())
+        expected = []
+        for p in range(40):
+            expected.extend([f"## p{p}.txt", *(f"{i}:row {p}/{i}" for i in range(15)),
+                             f"[... 15 more matches in p{p}.txt]"])
+        expected.extend(["[... 5 more files omitted (context_compress BETA)]",
+                         *(f"trailing {i}" for i in range(5))])
+        self.assertEqual(out, "\n".join(expected))
+        self.assertEqual(len(payloads), 40 * 15)
+
+    def test_lossy_stages_split_line_data_once(self):
+        class Counted(str):
+            splits = 0
+
+            def splitlines(self):
+                self.splits += 1
+                return super().splitlines()
+
+        for text in (_make_build_log(350), _make_git_diff(350)):
+            counted = Counted(text)
+            with mock.patch.object(context_compress, "_lossless", return_value=counted):
+                context_compress.compress_text(text + "different cache key", "tool", "r40-test")
+            self.assertEqual(counted.splits, 1)
+
+    def test_positional_pairs_skip_unusable_assistant_calls(self):
+        class Shape(dict):
+            reads = 0
+
+            def get(self, key, default=None):
+                if key == "function":
+                    self.reads += 1
+                return super().get(key, default)
+
+        calls = [Shape(function={"name": f"f{i}"}) for i in range(20)]
+        assistants = [{"role": "assistant", "tool_calls": calls[:10]},
+                      {"role": "assistant", "tool_calls": calls[10:]}]
+        one = {"role": "tool", "content": "output"}
+        self.assertEqual(context_compress._resolve_tool_names(assistants + [one]), [None] * 3)
+        # Declaration IDs are still read globally, but none of these have
+        # IDs and this run cannot pair positionally. Do not read schemas.
+        self.assertEqual(sum(call.reads for call in calls), 0)
+        expected = [None, None] + [f"f{i}" for i in range(20)]
+        self.assertEqual(context_compress._resolve_tool_names(assistants + [one] * 20), expected)
+
+    def test_named_short_tool_results_skip_history_resolution(self):
+        messages = [{"role": "assistant", "tool_calls": [{"function": {"name": "read"}}]}] * 100
+        messages += [{"role": "tool", "name": "read", "content": "short"}]
+        with mock.patch.object(context_compress, "_resolve_tool_names",
+                               wraps=context_compress._resolve_tool_names) as resolve:
+            out, stats = context_compress.compress_messages(messages, {"mode": "tool"})
+        self.assertEqual(out, messages)
+        self.assertEqual(stats, {"applied": True, "compressed": 0, "chars_before": 0, "chars_after": 0})
+        resolve.assert_not_called()
+
     def test_tool_mode_transforms_and_error_protection(self):
         # Build log preserves head, tail, and middle error + context
         log = _make_build_log(160, error_line=80)

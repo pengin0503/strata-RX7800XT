@@ -160,18 +160,27 @@ class LoopDetector:
         self.reset()
 
     def reset(self, tokens=()) -> None:
-        """Start again over `tokens` (what is kept after a loop's repeats were dropped): only their last 3 x P_MAX
-        count - a run reaches at most 2 x P_MAX before it is a loop.  The runs start from zero: what is kept may end
-        in copies that were already sent, and a new loop needs copies of its own."""
-        self.n, self.hold = 0, 0
-        self.seen: dict[int, deque[int]] = {}
-        self.recent: deque[int] = deque()  # chronological ids, including singletons that never occur again
-        self.runs: dict[int, int] = {}
-        limit = 3 * self.p_max
-        tokens = tokens[-limit:] if isinstance(tokens, (list, tuple)) else deque(tokens, maxlen=limit)
-        for t in tokens:
-            self.push(t)                        # (a prefix of what was checked token by token: no loop in it)
-        self.runs, self.hold = {}, 0
+        """Keep only the positions a future token can match, with all period runs reset."""
+        span = self.p_max
+        if isinstance(tokens, (list, tuple)):
+            self.n = min(len(tokens), 3 * span)
+            self.recent = deque(tokens[-span:])
+        else:
+            # Consume the whole iterable as before, without keeping the expired prefix.
+            self.recent = deque(maxlen=span)
+            n = 0
+            for n, token in enumerate(tokens, 1):
+                self.recent.append(token)
+            self.n = min(n, 3 * span)
+        self.hold, self.runs = 0, {}
+        seen: dict[int, deque[int]] = {}
+        for pos, token in enumerate(self.recent, self.n - len(self.recent)):
+            q = seen.get(token)
+            if q is None:
+                seen[token] = deque((pos,))
+            else:
+                q.append(pos)
+        self.seen = seen
 
     def push(self, t: int, thinking: bool = False) -> Loop | None:
         i = self.n

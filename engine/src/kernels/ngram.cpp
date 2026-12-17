@@ -411,7 +411,7 @@ struct PleTable::Impl {
     // address; the inverse map points only to already-issued row storage.
     struct Window {
         static constexpr size_t capacity = PLE_N_HEADS * kMaxPrefetch;
-        strata::ngram::r21::PleWindowDedupTable<kMaxPrefetch, PLE_N_HEADS, 512> plan;
+        strata::ngram::r21::PleWindowRowOwners<capacity> owners;
         size_t slots = 0, pending_saved = 0;
         uint64_t saved = 0, decoded_once = 0;
         // A scalar issue can coexist with a new prefetch before collect.
@@ -420,8 +420,12 @@ struct PleTable::Impl {
         uint8_t scalar_map[PLE_N_HEADS], scalar_hits = 0;
         uint32_t unique[capacity], physical[capacity];
 
-        size_t append(const uint32_t* ids, size_t first, size_t n, uint32_t width) {
-            namespace r = strata::ngram::r21;
+        void reset() {
+            slots = pending_saved = 0;
+            owners.reset();
+        }
+
+        size_t append(const uint32_t* ids, size_t first, size_t n) {
             // A repeat of a full head group repeats its first row. Skip
             // isolated collisions if this filter misses them; only full-ID
             // equality in the planner below may actually eliminate a row.
@@ -433,37 +437,30 @@ struct PleTable::Impl {
                         break;
                     }
             if (!likely) return n;
-            r::PleRowKey keys[capacity];
-            // One immutable table per window. IDs are global row offsets
-            // including the head base, not local token hashes.
-            for (size_t i = 0; i < first + n; ++i) keys[i] = {0, ids[i]};
-            r::PleWindowDedupConfig cfg;
-            cfg.enabled = true;
-            cfg.row_bytes = width;
-            if (!plan.build({keys, first + n}, uint32_t((first + n) / PLE_N_HEADS), cfg)) return n;
-
-            // Unique indices are assigned in first-occurrence order. Rebase
-            // the prefix onto its existing raw destinations, then compact
-            // only the new suffix into the newly reserved range.
-            const auto map = plan.inverse_map();
-            uint32_t anchor[capacity];
-            size_t seen = 0, count = 0;
-            for (size_t i = slots * PLE_N_HEADS; i < first; ++i) physical[i] = uint32_t(i);
-            for (size_t i = 0; i < first; ++i)
-                if (map[i] == seen) anchor[seen++] = physical[i];
+            // If admission was skipped earlier, index those immutable
+            // prefix rows now. Their original physical tickets stay put.
+            for (size_t i = owners.size(); i < first; ++i) owners.insert(ids, i);
+            const size_t mapped = slots * PLE_N_HEADS;
+            size_t count = 0;
             for (size_t i = first; i < first + n; ++i) {
-                if (map[i] == seen) {
-                    anchor[seen++] = uint32_t(first + count);
+                const size_t owner = owners.insert(ids, i);
+                if (owner == i) {
+                    physical[i] = uint32_t(first + count);
                     unique[first + count++] = ids[i];
+                } else {
+                    physical[i] = owner < mapped || owner >= first ? physical[owner] : uint32_t(owner);
                 }
-                physical[i] = anchor[map[i]];
             }
-            // A fully reused suffix is dependency-only: the original
-            // tickets still own the bytes. Keep its map for later appends.
-            if (count == n) return n;
+            // A newly committed map covers the whole prefix, including
+            // any gaps that were previously issued without compaction.
+            if (count < n)
+                for (size_t i = mapped; i < first; ++i) physical[i] = uint32_t(i);
+            return count;
+        }
+
+        void commit(size_t first, size_t n, size_t count) noexcept {
             slots = (first + n) / PLE_N_HEADS;
             pending_saved += n - count;
-            return count;
         }
     };
     std::unique_ptr<Window> window;
@@ -495,11 +492,23 @@ struct PleTable::Impl {
     strata::ngram::PleReader::Ticket issue(const uint32_t* ids, size_t n, uint8_t* dst) {
         if (window) {
             const size_t first = prefetches.size() * PLE_N_HEADS;
-            if (!first) window->slots = window->pending_saved = 0;
+            if (!first) window->reset();
             if (first + n > PLE_N_HEADS && !check_on()) {
-                const size_t count = window->append(prefetches.key(0), first, n, rb);
-                if (!count) return {}; // dependency errors propagate through the collected prefix
-                if (count < n) return reader.issue(window->unique + first, count, dst);
+                const size_t count = window->append(prefetches.key(0), first, n);
+                try {
+                    if (count == n) return reader.issue(ids, n, dst);
+                    // Zero demand is dependency-only. Errors propagate
+                    // through the earlier collected original tickets.
+                    const auto ticket = count ? reader.issue(window->unique + first, count, dst) :
+                                                strata::ngram::PleReader::Ticket{};
+                    window->commit(first, n, count);
+                    return ticket;
+                } catch (...) {
+                    // The caller may retry with DIFFERENT IDs at first.
+                    // Earlier output maps and tickets are still committed.
+                    window->owners.reset();
+                    throw;
+                }
             }
         }
         if (borrow(ids, n)) return {};
@@ -1460,8 +1469,9 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
         size_t demand = n;
         if (impl_->window && !do_check && n_tokens > 1 && n_tokens <= Impl::kMaxPrefetch) {
             auto& window = *impl_->window;
-            window.slots = window.pending_saved = 0;
-            demand = window.append(rows, 0, n, impl_->rb);
+            window.reset();
+            demand = window.append(rows, 0, n);
+            if (demand < n) window.commit(0, n, demand);
         }
         std::unique_ptr<uint8_t[]> prompt_raw;
         uint8_t* raw;

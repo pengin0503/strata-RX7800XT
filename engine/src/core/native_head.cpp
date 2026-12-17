@@ -1,4 +1,5 @@
 #include "strata/core/native_head.hpp"
+#include "strata/core/verify_logit_replay.hpp"
 #include "strata/prefill/swift_embedding.hpp"
 #include "strata/core/spill_gate.hpp"
 #include "strata/core/run_manifest.hpp"
@@ -726,19 +727,21 @@ void NativeHead::run_verify_split(const void* xq, void* xil, float* head_logits_
         strata::kernels::or_u32_rows(m_nf_row, nf1_, HT * strata::kernels::kNonfiniteBlocks, cs0);
 }
 
-void NativeHead::materialize_logits(float* head_logits_dev0, int T, void* stream0) const {
-    if (!is_split() || head_logits_dev0 == nullptr || T <= 0 || T > max_split_t_) return;
+bool NativeHead::materialize_logits(float* logits, int T, void* stream0, std::string& err) const {
+    if (!is_split() || !peer_logits_ || !logits || T < 1 || T > max_split_t_) {
+        err = "native head: invalid split logit materialization";
+        return false;
+    }
     auto cs0 = static_cast<cudaStream_t>(stream0);
-    for (int t = T - 1; t >= 1; --t) {
-        cudaMemcpyAsync(head_logits_dev0 + (size_t) t * (size_t) n_out_,
-                        head_logits_dev0 + (size_t) t * (size_t) split_rows0_,
-                        (size_t) split_rows0_ * sizeof(float), cudaMemcpyDeviceToDevice, cs0);
-    }
-    for (int t = 0; t < T; ++t) {
-        cudaMemcpyAsync(head_logits_dev0 + (size_t) t * (size_t) n_out_ + (size_t) split_rows0_,
-                        peer_logits_ + (size_t) t * (size_t) split_rows1_,
-                        (size_t) split_rows1_ * sizeof(float), cudaMemcpyDefault, cs0);
-    }
+    const VerifySplitLogitsLayout layout{(size_t) split_rows0_, (size_t) split_rows1_};
+    if (!layout.valid(T)) { err = "native head: invalid split logit layout"; return false; }
+    return layout.merge(T, [&](bool peer, size_t dst, size_t src, size_t n) {
+        const cudaError_t e = cudaMemcpyAsync(logits + dst, (peer ? peer_logits_ : logits) + src,
+            n * sizeof(float), peer ? cudaMemcpyDefault : cudaMemcpyDeviceToDevice, cs0);
+        if (e == cudaSuccess) return true;
+        err = std::string("native head split materialization: ") + cudaGetErrorString(e);
+        return false;
+    });
 }
 
 // ================================ plan v0.3 P6: THE NATIVE EMBEDDING ================================

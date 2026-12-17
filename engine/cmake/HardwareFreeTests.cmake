@@ -121,6 +121,8 @@ if(STRATA_BUILD_HARDWARE_FREE_TESTS)
     split_pool_index_test
     mtp_q4_packed_test
     mtp_dense_io_test
+    swift_lm_router_handoff_test
+    verify_logit_replay_test
     gdn_rolling_test
   )
 
@@ -169,7 +171,7 @@ if(STRATA_BUILD_HARDWARE_FREE_TESTS)
     if(NOT EXISTS "${_strata_hf_src}")
       set(_strata_hf_src "${_strata_hf_repo_root}/engine/tests/${_strata_hf_test}.cpp")
     endif()
-    if(NOT EXISTS "${_strata_hf_src}" AND _strata_hf_test MATCHES "^(verify_replay_host|kv_grow_rules)_test$")
+    if(NOT EXISTS "${_strata_hf_src}" AND _strata_hf_test MATCHES "^(verify_replay_host|verify_logit_replay|kv_grow_rules)_test$")
       set(_strata_hf_src "${_strata_hf_repo_root}/engine/tests/core/${_strata_hf_test}.cpp")
     endif()
     if(NOT EXISTS "${_strata_hf_src}" AND _strata_hf_test STREQUAL "device_hits_plan_test")

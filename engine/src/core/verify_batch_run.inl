@@ -329,10 +329,11 @@ bool Verifier::sample_rows(int S, std::string& err, const SlotPenaltyTail* tails
         err = "verify batch: invalid sample window size";
         return false;
     }
+    if (S == 0) return true;
     const bool lora_ready = lm_head_lora_runtime().ready;
     bool lora_applied = false;
     if (lora_ready) {
-        ensure_full_logits(S, false);
+        if (!ensure_full_logits(err)) return false;
         if (!lm_head_lora_apply_device(lm_head_lora_runtime(), head_mixed_, head_logits_, S,
                                        g_->n_embd, n_vocab_, cs_, lora_applied, err))
             return false;
@@ -387,11 +388,14 @@ bool Verifier::sample_rows(int S, std::string& err, const SlotPenaltyTail* tails
     constexpr bool coalesce = false;
 #endif
     bool materialized = lora_ready;
+    bool materialization_ok = true;
     const bool any = strata::kernels::dispatch_slot_samples(
         last_rows_, last_pos_b_, offsets, slot_sp_.data(), S, lora_applied, coalesce,
         [&](int t, int count, int hlen, const strata::kernels::SamplerParams& sp) {
+            if (!materialization_ok) return false;
             if (!materialized) {
-                ensure_full_logits(S, false);
+                materialization_ok = ensure_full_logits(err);
+                if (!materialization_ok) return false;
                 materialized = true;
             }
             const int32_t* hist = hlen ? slot_hist_d_ + offsets[t] : nullptr;
@@ -405,6 +409,7 @@ bool Verifier::sample_rows(int S, std::string& err, const SlotPenaltyTail* tails
             strata::kernels::sample_tokens(logits, 1, (int) n_vocab_, hist, hlen, sp, m_out_ + t, cs_);
             return true;
         });
+    if (!materialization_ok) return false;
     if (any && cudaStreamSynchronize(cs_) != cudaSuccess) { err = "verify batch: the row sampling failed"; return false; }
     return true;
 }
@@ -627,11 +632,8 @@ void Verifier::note_nonfinite(int T, const int64_t* pos_b) {
 
 bool Verifier::copy_logits(int t, float* host) const {
     if (next_ != nullptr) return next_->copy_logits(t, host);   // a layer split: the head is on the last stage
-    if (head_logits_ == nullptr || host == nullptr || t < 0 || t >= last_t_ || n_vocab_ <= 0) return false;
-    ensure_full_logits(last_t_, false);
-    return cudaMemcpyAsync(host, head_logits_ + (size_t) t * (size_t) n_vocab_, (size_t) n_vocab_ * sizeof(float),
-                           cudaMemcpyDeviceToHost, cs_) == cudaSuccess &&
-           cudaStreamSynchronize(cs_) == cudaSuccess;
+    std::string err;
+    return read_logits_host(host, t, 1, err);
 }
 
 

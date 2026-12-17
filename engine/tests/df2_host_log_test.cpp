@@ -306,7 +306,52 @@ static void deferred_replay() {
     }
 }
 
+static void stash_ledger() {
+    Df2HostStash actual;
+    std::vector<Df2HostLog> old;
+    std::minstd_rand r(903);
+    int8_t q[2560]{};
+    float d[80]{};
+    for (int i=0; i<4096; ++i) {
+        const unsigned mode = r()%19;
+        if (mode == 0) { actual.clear(); old.clear(); }
+        else if (mode < 5 && !old.empty()) {
+            const size_t at = r()%old.size();
+            auto log = actual.take(at);
+            CHECK(log.hist == old[at].hist && log.charge() == old[at].charge() && log.bytes() == old[at].bytes());
+            old.erase(old.begin()+at);
+        } else {
+            Df2HostLog log;
+            log.hist.assign(128 + r()%399, i);
+            if (r()%2) log.hist.reserve(1024 + r()%2048);
+            CHECK(log.store(r()%3 * 256,1,i%3 ? 2048 : 2560,q,d));
+            auto original = log;
+            original.hist.reserve(log.hist.capacity());
+            old.push_back(std::move(original));
+            const uint64_t budget = (uint64_t)(r()%6) * 1048576;
+            uint64_t total = 0;
+            size_t evicted = 0;
+            for (const auto& l : old) total += l.charge();
+            while (total > budget) {
+                total -= old.front().charge();
+                old.erase(old.begin());
+                ++evicted;
+            }
+            CHECK(actual.push(std::move(log),budget) == evicted);
+        }
+        CHECK(actual.size() == old.size());
+        uint64_t bytes = 0;
+        for (size_t j=0; j<old.size(); ++j) {
+            CHECK(actual[j].covers(old[j].hist.data(),old[j].hist.size()));
+            CHECK(actual[j].charge() == old[j].charge());
+            bytes += old[j].bytes();
+        }
+        CHECK(actual.bytes() == bytes);
+    }
+}
+
 int main() {
+    stash_ledger();
     deferred_replay();
     swift_sparse_cow();
     context_grid();

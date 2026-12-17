@@ -81,7 +81,7 @@ public:
     bool gather_rows(const int32_t* vocab_host, int64_t n_rows, int dst_dev, uint8_t* dst, std::string& err) const;
     void run_verify_split(const void* xq, void* xil, float* head_logits_dev0, int h0, int HT, bool use_il,
                           void* arg_scratch0, int32_t* m_out_row, uint32_t* m_nf_row, void* stream0) const;
-    void materialize_logits(float* head_logits_dev0, int T, void* stream0) const;
+    bool materialize_logits(float* head_logits_dev0, int T, void* stream0, std::string& err) const;
 
 private:
     void* weights_ = nullptr;

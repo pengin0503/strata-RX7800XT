@@ -74,6 +74,37 @@ class Detection(unittest.TestCase):
         self.assertEqual(det.hold, 0)
         self.assertLessEqual(len(det.seen), 32)
 
+    def test_reset_loads_only_live_positions_without_replaying_detection(self):
+        class Counted(LG.LoopDetector):
+            pushes = 0
+
+            def push(self, *args, **kwargs):
+                self.pushes += 1
+                return super().push(*args, **kwargs)
+
+        rng = random.Random(230)
+        for width in (1, 8, 32, 67):
+            for length in (0, width - 1, width, width + 1, 3 * width, 9 * width):
+                history = [rng.randrange(4) for _ in range(length)]
+                baseline = LG.LoopDetector(p_min=1, p_max=width, min_span=12)
+                for token in history[-3 * width:]:
+                    baseline.push(token)
+                baseline.hold, baseline.runs = 0, {}
+                for source in (history, tuple(history), iter(history)):
+                    fast = Counted(p_min=1, p_max=width, min_span=12)
+                    fast.pushes = 0
+                    fast.reset(source)
+                    self.assertEqual(fast.pushes, 0)
+                    control = LG.LoopDetector(p_min=1, p_max=width, min_span=12)
+                    control.n, control.recent = baseline.n, baseline.recent.copy()
+                    control.seen = {k: q.copy() for k, q in baseline.seen.items()}
+                    self.assertEqual((fast.n, fast.recent, fast.seen, fast.hold, fast.runs),
+                                     (control.n, control.recent, control.seen, 0, {}))
+                    for index in range(200):
+                        token = rng.randrange(4)
+                        self.assertEqual(fast.push(token, index % 2), control.push(token, index % 2))
+                        self.assertEqual(fast.hold, control.hold)
+
     def test_real_loops_fire(self):
         w = Words()
         for name, head, block, n in (("number sequence", "The values are: ", "1017, 245, 26, 100, 47, 187, ", 40),

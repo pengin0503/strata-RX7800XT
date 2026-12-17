@@ -635,7 +635,7 @@ _TOOL_ORDERS_LOCK = threading.Lock()
 _TOOL_ORDERS_MAX = 64
 
 
-def _stable_tool_order(tools: list[dict], name_of) -> list[dict]:
+def _stable_tool_order(tools: list[dict], names: tuple[str, ...]) -> list[dict]:
     """The same set of tools comes back in the order it was first seen.  Clients send their tools in the order their
     MCP servers finished registering, which can differ from one request (or one client restart) to the next, and the
     template renders the tool list before the system prompt: one swap moves the shared prefix back thousands of
@@ -644,7 +644,6 @@ def _stable_tool_order(tools: list[dict], name_of) -> list[dict]:
     another order are put back in that first order.  Duplicate names, or a single tool: left as sent."""
     if len(tools) < 2:
         return tools
-    names = tuple(name_of(t) for t in tools)
     key = frozenset(names)
     if len(key) != len(names):
         return tools
@@ -658,8 +657,8 @@ def _stable_tool_order(tools: list[dict], name_of) -> list[dict]:
         _TOOL_ORDERS.move_to_end(key)
     if names == order:
         return tools
-    pos = {n: k for k, n in enumerate(order)}
-    return sorted(tools, key=lambda t: pos[name_of(t)])
+    by_name = dict(zip(names, tools))
+    return [by_name[name] for name in order]
 
 
 def _tool_list(value, wrapper: str | None) -> list[dict]:
@@ -679,6 +678,7 @@ def _tool_list(value, wrapper: str | None) -> list[dict]:
     except ValueError:
         raise ValueError(f"tools must be a list of tool objects, each {shape}") from None
     key = "parameters" if wrapper else "input_schema"
+    names: list[str] = []
     for i, t in enumerate(tools):
         fn = t.get(wrapper, t) if wrapper and t.get("type") == wrapper else t
         if not isinstance(fn, dict) or not isinstance(fn.get("name"), str) or not fn["name"]:
@@ -689,7 +689,8 @@ def _tool_list(value, wrapper: str | None) -> list[dict]:
             # AttributeError in the request thread - after the 200 and whatever the model had said before the call
             raise ValueError(f'tools[{i}] ({fn["name"]}): "{key}" must be an object (the JSON schema of its '
                              f"parameters), not {type(schema).__name__}")
-    return _stable_tool_order(tools, lambda t: (t.get(wrapper, t) if wrapper and t.get("type") == wrapper else t)["name"])
+        names.append(fn["name"])
+    return _stable_tool_order(tools, tuple(names))
 
 
 def declared_parameters(tools, name):
@@ -785,13 +786,17 @@ def _order_chat_tool_results(messages: list[dict]) -> None:
         j = i + 1
         while j < len(messages) and messages[j]["role"] == "tool":
             j += 1
-        prev = messages[i - 1] if i else {}
-        calls = [c.get("_call_id") for c in prev.get("tool_calls") or []] if prev.get("role") == "assistant" else []
-        results = [m.get("_call_id") for m in messages[i:j]]
-        if len(calls) == len(results) and all(isinstance(cid, str) and cid for cid in calls + results):
-            if len(set(calls)) == len(calls) and len(set(results)) == len(results) and set(calls) == set(results):
-                rank = {cid: n for n, cid in enumerate(calls)}
-                messages[i:j] = sorted(messages[i:j], key=lambda m: rank[m["_call_id"]])
+        if j - i > 1 and i and messages[i - 1]["role"] == "assistant":
+            previous_calls = messages[i - 1].get("tool_calls") or ()
+            if len(previous_calls) == j - i:
+                calls = [c.get("_call_id") for c in previous_calls]
+                results = [messages[k].get("_call_id") for k in range(i, j)]
+                if (all(isinstance(cid, str) and cid for cid in calls + results)
+                        and calls != results):
+                    by_id = {cid: messages[k] for k, cid in enumerate(results, i)}
+                    call_ids = set(calls)
+                    if len(call_ids) == len(calls) and len(by_id) == len(calls) and call_ids == by_id.keys():
+                        messages[i:j] = [by_id[cid] for cid in calls]
         i = j
     for message in messages:
         message.pop("_call_id", None)
@@ -802,20 +807,30 @@ def _order_chat_tool_results(messages: list[dict]) -> None:
 def openai_to_messages(req: dict, *, qwen4_effort: bool = False) -> tuple[list[dict], list[dict] | None, dict]:
     """OpenAI Chat Completions -> (template messages, template tools, template kwargs)."""
     messages = []
+    has_tool_links = False
     for i, m in enumerate(_object_list(req.get("messages"), "messages")):
         role = m.get("role")
         if role == "developer":
             role = "system"
         # an image is read in a user, tool or assistant message; the system prompt takes text only, as _text_of reads
-        images = role in ("user", "tool", "assistant")
-        content = _check_parts(m.get("content"), f"messages[{i}].content",
-                               TEXT_PARTS + IMAGE_PARTS if images else TEXT_PARTS)
-        out = {"role": role, "content": _parts_of(content) if images else _text_of(content)}
+        content = m.get("content")
+        if content is None:
+            content = ""
+        elif not isinstance(content, str):
+            images = role in ("user", "tool", "assistant")
+            content = _check_parts(content, f"messages[{i}].content",
+                                   TEXT_PARTS + IMAGE_PARTS if images else TEXT_PARTS)
+            content = _parts_of(content) if images else _text_of(content)
+        # Late system messages still use system content rules above, but
+        # enter the template as user turns without a second pass.
+        out = {"role": "user" if i and role == "system" else role, "content": content}
         if role == "tool":
             out["_call_id"] = m.get("tool_call_id")
+            has_tool_links = True
         if m.get("reasoning_content"):
             out["reasoning_content"] = m["reasoning_content"]
         if m.get("tool_calls"):
+            has_tool_links = True
             calls = []
             for c in _object_list(m["tool_calls"], "tool_calls"):
                 fn = c.get("function", c)
@@ -826,7 +841,8 @@ def openai_to_messages(req: dict, *, qwen4_effort: bool = False) -> tuple[list[d
                               "_call_id": c.get("id")})
             out["tool_calls"] = calls
         messages.append(out)
-    _order_chat_tool_results(messages)
+    if has_tool_links:
+        _order_chat_tool_results(messages)
     tools = [t.get("function", t) if t.get("type") == "function" else t
              for t in _tool_list(req.get("tools"), "function")] or None
     kwargs = {}
@@ -849,7 +865,7 @@ def openai_to_messages(req: dict, *, qwen4_effort: bool = False) -> tuple[list[d
             kwargs.update(effort_kwargs(v, qwen4_effort=qwen4_effort))
     if (req.get("chat_template_kwargs") or {}).get("enable_thinking") is False:
         kwargs = dict(_OFF_KWARGS)
-    return _env_to_user(_late_system_to_user(messages)), tools, kwargs
+    return _env_to_user(messages), tools, kwargs
 
 
 BILLING_HEADER = "x-anthropic-billing-header:"

@@ -36,6 +36,52 @@ struct PleRowKeyHash {
     }
 };
 
+// The live Swift route has one table and already owns immutable global
+// row IDs. Index their first logical owners, without copying the IDs or
+// rehashing the prefix at each speculative append. With the same hash and
+// probe limit, even collision fallbacks select the same owner as a rebuild.
+template <std::size_t MaxRows, typename HashFn = PleRowKeyHash>
+class PleWindowRowOwners {
+    static_assert(MaxRows > 0 && MaxRows <= 65536 && (MaxRows & (MaxRows - 1)) == 0);
+    static constexpr std::uint32_t kEpoch = 1u << 16;
+    static constexpr std::size_t kMask = 2 * MaxRows - 1;
+
+public:
+    explicit PleWindowRowOwners(HashFn hasher = {}) noexcept : hasher_(hasher) {}
+    void reset() noexcept {
+        size_ = 0;
+        epoch_ += kEpoch;
+        if (!epoch_) {
+            slots_.fill(0);
+            epoch_ = kEpoch;
+        }
+    }
+    std::size_t size() const noexcept { return size_; }
+
+    // Caller visits immutable rows [0, MaxRows) in order. Returning i
+    // means a new owner (including an unindexed collision fallback).
+    std::size_t insert(const std::uint32_t* rows, std::size_t i) noexcept {
+        ++size_;
+        const auto b = static_cast<std::size_t>(hasher_({0, rows[i]}));
+        for (std::size_t p = 0; p < kMaxProbes; ++p) {
+            auto& slot = slots_[(b + p) & kMask];
+            if ((slot & ~(kEpoch - 1)) != epoch_) {
+                slot = epoch_ | static_cast<std::uint32_t>(i);
+                break;
+            }
+            const auto owner = slot & (kEpoch - 1);
+            if (rows[owner] == rows[i]) return owner;
+        }
+        return i;
+    }
+
+private:
+    std::array<std::uint32_t, 2 * MaxRows> slots_{};
+    std::uint32_t epoch_ = kEpoch;
+    std::size_t size_ = 0;
+    [[no_unique_address]] HashFn hasher_;
+};
+
 // Explicit runtime configuration struct.
 // Strict invariant: default-OFF until physical RX 7800 XT A/B gate passes.
 // Contains ZERO environment variable reads and ZERO unchecked DPP flags.

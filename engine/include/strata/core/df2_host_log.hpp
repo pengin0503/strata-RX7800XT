@@ -5,7 +5,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <deque>
 #include <memory>
+#include <utility>
 #include <vector>
 
 namespace strata::core {
@@ -152,6 +154,42 @@ struct Df2HostLog {
         if (ch.use_count() > 1) ch = ch->without(r, chunk_rows);
         else std::fill(ch->ok.begin() + r, ch->ok.end(), uint8_t{0});
     }
+};
+
+// Parked entries are immutable until taken. Charge once per insertion
+// (legacy admission budget); the reported physical width remains separate.
+class Df2HostStash {
+    struct Entry { Df2HostLog log; uint64_t charge; };
+    std::deque<Entry> entries_;
+    uint64_t charged_ = 0;
+public:
+    size_t size() const noexcept { return entries_.size(); }
+    const Df2HostLog& operator[](size_t i) const { return entries_[i].log; }
+    size_t push(Df2HostLog&& log, uint64_t budget) {
+        const uint64_t charge = log.charge();
+        entries_.push_back({std::move(log), charge});
+        charged_ += charge;
+        size_t evicted = 0;
+        while (charged_ > budget) {
+            charged_ -= entries_.front().charge;
+            entries_.pop_front();
+            ++evicted;
+        }
+        return evicted;
+    }
+    Df2HostLog take(size_t i) {
+        auto it = entries_.begin() + static_cast<std::ptrdiff_t>(i);
+        Df2HostLog got = std::move(it->log);
+        charged_ -= it->charge;
+        entries_.erase(it);
+        return got;
+    }
+    uint64_t bytes() const {
+        uint64_t total = 0;
+        for (const Entry& e : entries_) total += e.log.bytes();
+        return total;
+    }
+    void clear() { entries_.clear(); charged_ = 0; }
 };
 
 // With no log, only tiles intersecting the retained ring matter. Keep the

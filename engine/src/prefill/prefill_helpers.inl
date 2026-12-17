@@ -255,6 +255,18 @@ inline void dump_final_residuals_64(const float* R_dev, int64_t T, int64_t p0, i
     }
 }
 
+inline int swift_mmq_identity_mode(const core::ModelGeometry& g, bool full_stage) {
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+    const int mode = moe_metadata_mode(std::getenv("STRATA_PF_SWIFT_MMQ_IDS_LAZY"));
+    if (mode >= 0 && full_stage && N == 2048 && K == 8 &&
+        moe_metadata_gfx1101() && strata::kernels::cpu::is_swift_iq3_xxs(strata::kernels::cpu::expert_layout(), g))
+        return mode;
+#else
+    (void) g; (void) full_stage;
+#endif
+    return -1;
+}
+
 inline int swift_embedding_run_mode(const core::ModelGeometry& g, bool full_stage) {
 #if defined(STRATA_USE_HIP) && defined(__linux__)
     const int mode = swift_embed_mode(std::getenv("STRATA_PF_SWIFT_EMBED"));

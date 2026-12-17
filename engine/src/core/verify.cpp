@@ -625,14 +625,14 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     }
     bool lora_applied = false;
     if (lm_head_lora_runtime().ready) {
-        ensure_full_logits(T, false);
+        if (!ensure_full_logits(err)) return false;
         if (!lm_head_lora_apply_device(lm_head_lora_runtime(), head_mixed_, head_logits_, T,
                                        g.n_embd, n_vocab_, cs_, lora_applied, err))
             return false;
     }
     if (tail_submit == SampleTailSubmit::Deferred && head_sampling_ &&
         (sampled || hist_d_ != nullptr || sampling_.logit_bias != nullptr || lora_applied)) {
-        ensure_full_logits(T, false);
+        if (!ensure_full_logits(err)) return false;
         SamplerParams sp = sampling_;
         sp.counter = (uint64_t) pos0;
         // STRATA_SPEC_PROB: the drafter's q lists for this window, judged by rejection sampling (spec_prob.hpp)
@@ -723,12 +723,10 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         static std::FILE* lf = std::fopen(logits_path, "wb");
         static int32_t lrec = 0;
         if (lf != nullptr && head_logits_ != nullptr && n_vocab_ > 0) {
-            ensure_full_logits(T, false);
             thread_local std::vector<float> h;
             h.resize((size_t) T * (size_t) n_vocab_);
-            cudaError_t le = cudaMemcpyAsync(h.data(), head_logits_, h.size() * sizeof(float), cudaMemcpyDeviceToHost, cs_);
-            if (le == cudaSuccess) le = cudaStreamSynchronize(cs_);
-            if (le == cudaSuccess) {
+            std::string copy_error;
+            if (read_logits_host(h.data(), 0, T, copy_error)) {
                 const int32_t hdr[4] = {0x53474F4C /*"LOGS"*/, T, (int32_t) n_vocab_, lrec++};
                 const int64_t hpos = pos0;
                 const bool w_ok = std::fwrite(hdr, sizeof hdr, 1, lf) == 1 &&
@@ -746,8 +744,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
                 static bool said = false;
                 if (!said) {
                     said = true;
-                    std::fprintf(stderr, "strata verify: STRATA_LOGITS_DUMP copy failed: %s\n", cudaGetErrorString(le));
-                    (void) cudaGetLastError();
+                    std::fprintf(stderr, "strata verify: STRATA_LOGITS_DUMP copy failed: %s\n", copy_error.c_str());
                 }
             }
         }
@@ -755,11 +752,10 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     if (const char* dbg_env = std::getenv("STRATA_DBG_NAN"); dbg_env != nullptr && dbg_env[0] != '\0' && dbg_env[0] != '0') {   // debug: the first non-finite head
         static bool reported = false;
         if (!reported && head_logits_ != nullptr && n_vocab_ > 0) {
-            ensure_full_logits(T, false);
             thread_local std::vector<float> h;
             h.resize((size_t) T * (size_t) n_vocab_);
-            if (cudaMemcpyAsync(h.data(), head_logits_, h.size() * sizeof(float), cudaMemcpyDeviceToHost, cs_) == cudaSuccess &&
-                cudaStreamSynchronize(cs_) == cudaSuccess)
+            std::string copy_error;
+            if (read_logits_host(h.data(), 0, T, copy_error))
             for (int t = 0; t < T && !reported; ++t) {
                 int64_t bad = 0;
                 for (int64_t v = 0; v < n_vocab_; ++v) bad += !std::isfinite(h[(size_t) t * n_vocab_ + v]);

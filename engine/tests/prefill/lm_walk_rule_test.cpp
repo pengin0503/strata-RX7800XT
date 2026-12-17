@@ -53,6 +53,26 @@ int main() {
         for (int32_t e : v) has3 |= e == 3;
         CHECK(!has3);
     }
+    // One pass emits resident/pinned misses in the exact old order:
+    // fully resident, pinned-only, or deterministic interleaving of tiers.
+    for (int l : {0, 1, 31, 47}) for (int layout : {0, 1, 2, 3}) {
+        std::vector<int32_t> slots(48 * 256, -1), expect, got;
+        int expected_pin_calls = 0, pin_calls = 0;
+        for (int e = 0; e < 256; ++e) {
+            const bool resident = layout == 1 || (layout == 3 && (e + l) % 3 == 0);
+            if (resident) slots[l * 256 + e] = e;
+            else {
+                ++expected_pin_calls;
+                if (!(layout == 2 || (layout == 3 && (e + l) % 3 == 1))) expect.push_back(e);
+            }
+        }
+        strata::prefill::visit_lm_streamed_experts(l, 256, slots.data(), [&](int layer, int e) {
+            CHECK(layer == l);
+            ++pin_calls;
+            return layout == 2 || (layout == 3 && (e + l) % 3 == 1);
+        }, [&](int e) { got.push_back(e); });
+        CHECK(pin_calls == expected_pin_calls && got == expect);
+    }
     // the old behaviour (the compiled count as the loop bound) is the bug: it lists 512 and goes past the model's table
     CHECK(lm_streamed_experts(0, 512, nullptr, none).size() == 512);
 

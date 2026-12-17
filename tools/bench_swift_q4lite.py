@@ -1192,10 +1192,18 @@ def no_packed_override(pack):
             "Hadamard expert overrides are not part of this single-shard receipt")
 
 
-def validate_inplace(a, target, rows, stamps, hash_cache):
+def native_expert_rows(path, stamp, cache):
+    return cached_projection("native expert index", path, stamp, cache,
+                             lambda: tuple(tuple(line.split()) for line in path.read_text().splitlines()
+                                           if line and not line.startswith("#")))
+
+
+def validate_inplace(a, target, rows, stamps, hash_cache, header_cache=None):
     no_packed_override(a.pack)
     root = a.receipt_root.resolve()
-    manifest = json.loads(a.inplace_receipt.read_text())["inputs_sha256"]
+    receipt = a.inplace_receipt
+    manifest = cached_projection("in-place receipt", receipt, stamps[receipt], header_cache,
+                                 lambda: json.loads(receipt.read_text())["inputs_sha256"])
     require(isinstance(manifest, dict), "expected inputs_sha256 object in receipt")
     expected_hashes = {}
     for path in inplace_assets(a):
@@ -1226,13 +1234,21 @@ def validate_inplace(a, target, rows, stamps, hash_cache):
         actual = input_hash(path, stamps[path], hash_cache)
         require(actual == expected, f"receipt digest mismatch: {path}")
         digests[path] = actual
+    index = a.pack / "native_experts.txt"
+    native_stamp = stamps[a.native]
+    cached_projection(("in-place geometry", a.native, native_stamp), index, stamps[index], header_cache,
+                      lambda: validate_expert_geometry(a.native, native_stamp[0], target, rows))
+    return digests
+
+
+def validate_expert_geometry(native, native_size, target, rows):
     tensors = {t.name: t for t in target.tensors}
     require(len(tensors) == len(target.tensors), "duplicate GGUF tensor name")
     used = []
     packed_off = 0
     expert_count = None
     for layer, row in enumerate(rows):
-        require(len(row) == 8 or (len(row) == 9 and row[-1] == a.native.name),
+        require(len(row) == 8 or (len(row) == 9 and row[-1] == native.name),
                 "in-place receipt accepts only a single native GGUF shard")
         require(int(row[3]) == packed_off, f"noncontiguous expert index at layer {layer}")
         sizes, shapes = [], []
@@ -1248,7 +1264,7 @@ def validate_inplace(a, target, rows, stamps, hash_cache):
             off = target.data_start + t.offset
             require(off == int(row[off_col]), f"index/offset mismatch: {name}")
             require(n is not None and n > 0 and n % experts == 0 and t.offset >= 0
-                    and off + n <= stamps[a.native][0], f"invalid expert payload span: {name}")
+                    and off + n <= native_size, f"invalid expert payload span: {name}")
             require(t.type_id == int(row[type_col]), f"index/type mismatch: {name}")
             used.append((off, off + n))
             sizes.append(n)
@@ -1260,7 +1276,6 @@ def validate_inplace(a, target, rows, stamps, hash_cache):
     used.sort()
     require(all(right <= next_left for (_, right), (next_left, _) in zip(used, used[1:])),
             "overlapping expert payload spans")
-    return digests
 
 
 def input_files(a, prompts, candidate=None):
@@ -1437,7 +1452,8 @@ def validate_assets(a, prompts, arm=None, candidate=None, *, hash_cache=None, he
     target = gguf_header(a.native, stamps[a.native], header_cache)
     require(not _MIX_S_META_RE.search(str(target.metadata.get("general.name", ""))),
             "unexpected mix-s metadata")
-    target_types = {t.name: t.type_id for t in target.tensors}
+    target_types = cached_projection("target tensor types", a.native, stamps[a.native], header_cache,
+                                     lambda: {t.name: t.type_id for t in target.tensors})
     if arm in Q6_WIDE_ARMS:
         require(target_types.get("output.weight") == 14, "head-wide contrast requires a raw Q6_K output.weight")
     if arm in ("q6k", "q6k-v2", "kquant-all"):
@@ -1448,7 +1464,7 @@ def validate_assets(a, prompts, arm=None, candidate=None, *, hash_cache=None, he
     # iq_pack.py binds expert and dense outputs separately. Match both to the
     # single post-split trunk, not a source that still includes the MTP layer.
     index = pack / "native_experts.txt"
-    rows = [line.split() for line in index.read_text().splitlines() if line and not line.startswith("#")]
+    rows = native_expert_rows(index, stamps[index], header_cache)
     require(len(rows) == 40 and all(row[0] == str(i) for i, row in enumerate(rows))
             and any("18" in row[1:3] for row in rows), "expected 40-layer IQ3_XXS (GGML 18)")
     for i, row in enumerate(rows):
@@ -1456,15 +1472,21 @@ def validate_assets(a, prompts, arm=None, candidate=None, *, hash_cache=None, he
             name = f"blk.{i}.ffn_{role}_exps.weight"
             require(target_types.get(name) == int(row[col]), f"index/type mismatch: {name}")
     if not df2:
-        type_pairs = [line.split() for line in (mtp / "experts.txt").read_text().splitlines() if line.strip()]
-        types = dict(type_pairs)
-        require(len(types) == len(type_pairs), "duplicate MTP expert layout field")
+        mtp_index = mtp / "experts.txt"
+        def read_types():
+            type_pairs = [line.split() for line in mtp_index.read_text().splitlines() if line.strip()]
+            types = dict(type_pairs)
+            require(len(types) == len(type_pairs), "duplicate MTP expert layout field")
+            return types
+        types = cached_projection("MTP expert types", mtp_index, stamps[mtp_index], header_cache, read_types)
         q4k = getattr(a, "mtp_expert_layout", "q4-0") == "q4-k"
         kind = "12" if q4k else "2"
         require(types["gu_type"] == types["d_type"] == kind and (not q4k or types.get("format") == "native"),
                 "expected native Q4_K/Q4_K MTP" if q4k else "expected Q4_0/Q4_0 MTP")
-    dims = [int(s.split()[8]) for s in (pack / "index.txt").read_text().splitlines()
-            if s.startswith("output.weight ")]
+    dense_index = pack / "index.txt"
+    dims = cached_projection("packed output dimensions", dense_index, stamps[dense_index], header_cache,
+                             lambda: [int(s.split()[8]) for s in dense_index.read_text().splitlines()
+                                      if s.startswith("output.weight ")])
     require(len(dims) == 1 and dims[0] > 0 and dims ==
             [t.shape[1] for t in target.tensors if t.name == "output.weight"],
             "missing or mismatched output.weight vocab dimension")
@@ -1475,7 +1497,7 @@ def validate_assets(a, prompts, arm=None, candidate=None, *, hash_cache=None, he
     # (e.g. merged LoRA) must not be compared against a stale expert cache.
     # Hash each large file once before launching, never inside the timed loop.
     if inplace:
-        digests = validate_inplace(a, target, rows, stamps, hash_cache)
+        digests = validate_inplace(a, target, rows, stamps, hash_cache, header_cache)
     else:
         source = [{"name": a.native.name, "size": a.native.stat().st_size}]
         metadata = json.loads((pack / "experts.bin.src.json").read_text())
@@ -2547,12 +2569,14 @@ def prompt_digest(prompt):
     return prompt_identity(prompt)[0]
 
 
-def canonical_echo_matches(line, start, echo):
+def canonical_echo_matches(line, start, echo, end=None):
+    if end is None:
+        end = len(line)
     for chunk in echo:
-        if not line.startswith(chunk, start):
+        if not line.startswith(chunk, start, end):
             return False
         start += len(chunk)
-    return start == len(line) or (len(line) - start <= 2 and line[start:] in ("\n", "\r\n"))
+    return start == end or (end - start <= 2 and line[start:end] in ("\n", "\r\n"))
 
 
 def prompt_echo_matches(line, start, prompt):
@@ -2607,9 +2631,16 @@ def compact_prompt_log(source, dest, prompt, receipt, *, verify=True, echo=()):
     return text
 
 
-def parse(text, prompt, count):
-    require(list(map(int, counter(text, r"prompt +: (.+)").split())) == prompt, "prompt changed")
-    return parse_counters(text, len(prompt), count)
+def parse(text, prompt, count, *, echo=()):
+    matches = re.finditer(r"^prompt +: (.+)", text, re.M)
+    row = next(matches, None)
+    require(row is not None and next(matches, None) is None,
+            "prompt changed (missing or duplicate engine echo)")
+    require((echo and canonical_echo_matches(text, row.start(1) - 1, echo, row.end(1)))
+            or list(map(int, row[1].split())) == prompt, "prompt changed")
+    # The on-disk log is unchanged. Counter regexes no longer rescan its
+    # potentially million-ID line after the complete echo has been verified.
+    return parse_counters(text[:row.start()] + text[row.end():], len(prompt), count)
 
 
 def parse_counters(text, prompt_tokens, count):
@@ -2995,8 +3026,17 @@ def committed_stream(stream, pos, count, vocab, totals, *, digest=None,
 
 def quality_kl(x, y, exact):
     # Compare bytes, not floats: an exact path must even preserve signed zeros.
-    if memoryview(x).cast("B") == memoryview(y).cast("B"):
-        require(all(map(math.isfinite, x)), "non-finite committed logits")
+    # Use the byte comparison instead of memoryview's elementwise comparison.
+    raw = memoryview(x).cast("B").tobytes()
+    if raw == memoryview(y).cast("B").tobytes():
+        normal = False
+        if isinstance(x, array.array) and x.typecode == "f" and x.itemsize == 4:
+            # Native FP32 sign/exponent byte: exponent 255 is impossible
+            # unless the byte is 0x7f or 0xff. Rare large finite words can
+            # also have these bytes, so resolve them with the scalar gate.
+            exponent_high = raw[(3 if sys.byteorder == "little" else 0)::4]
+            normal = b"\x7f" not in exponent_high and b"\xff" not in exponent_high
+        require(normal or all(map(math.isfinite, x)), "non-finite committed logits")
         return 0.0
     require(not exact, "exact-path comparison changed committed logits")
     return compute_row_kl(x, y)
@@ -3053,8 +3093,7 @@ def run(a, *, hash_cache=None, prompt_cache=None, header_cache=None, dump_dir=No
     if a.arm in H11P_SHORT_PREFIX:
         # The index has just been checked against the GGUF and its digest.
         index = Path(a.pack) / "native_experts.txt"
-        pairs = [tuple(map(int, row.split()[1:3])) for row in index.read_text().splitlines()
-                 if row and not row.startswith("#")]
+        pairs = [tuple(map(int, row[1:3])) for row in native_expert_rows(index, stamps[index], header_cache)]
         h11p_pairs = [(gu, down) for gu, down in pairs if gu in (18, 21) and down in (18, 21)]
         require(h11p_pairs and input_stamp(index) == stamps[index], "no stable H11P short-prefix layer pairs")
     if pinned_inputs is not None:
@@ -3065,7 +3104,7 @@ def run(a, *, hash_cache=None, prompt_cache=None, header_cache=None, dump_dir=No
     require(vram["cap_mib"] in VALID_CAP_MIBS, f"invalid detected VRAM cap: {vram['cap_mib']}")
     headless = vram["cap_mib"] == HEADLESS_CAP_MIB
     prompt_hash, prompt_echo = cached_prompt_identity(a.tokens, stamps[a.tokens], prompt,
-                                                       compact_stdout and not a.dry_run, prompt_identity_cache)
+                                                       not a.dry_run, prompt_identity_cache)
     report = {
         "arm": a.arm, "repeats": a.repeats, "vram": vram,
         "profile": "Linux-ROCm10.2-headless" if headless else "Linux-ROCm10.2-display",
@@ -3238,7 +3277,7 @@ def run(a, *, hash_cache=None, prompt_cache=None, header_cache=None, dump_dir=No
             metrics.update(captured_stdout_bytes=captured_bytes, retained_stdout_bytes=log.stat().st_size)
         else:
             output = log.read_text()
-            ids, metrics = parse(output, prompt, count)
+            ids, metrics = parse(output, prompt, count, echo=prompt_echo)
         dispatch = measured_candidate_dispatch(a.arm, side, diagnostic, draft)
         if dispatch is not None:
             metrics["measured_candidate_dispatch"] = dispatch

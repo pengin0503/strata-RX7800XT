@@ -1,6 +1,10 @@
 // engine/src/prefill/prefill_lm_experts.inl - Layer-major MoE expert grouping, staging, and execution lambda for Prefill::lm_run.
-    auto lm_experts = [&](int64_t l, int64_t Sn, bool byte_ids) -> bool {
+    auto lm_experts = [&](int64_t l, int64_t Sn, bool byte_ids, const SwiftLmRouterHandoff& handoff) -> bool {
         const auto th0 = Clock::now();
+        struct StagerDone {
+            LmStagerDrain& jobs;
+            ~StagerDone() { jobs.finish(); }
+        } stager_done{lm_stager};
         if (G <= 0) { err = "prefill (layer-major): invalid group row cap"; return false; }
         const int64_t rows = Sn * K;
         // Router and every gather use cs. lb.w is a dedicated super-chunk
@@ -11,9 +15,9 @@
         const bool device_weights = weight_eligible && lm_weight_mode == 1;
         int32_t* idsw = lb.idsw_host;
         const size_t id_bytes = (size_t) rows * (byte_ids ? 1 : sizeof(int32_t));
-        if (!pf_copy_ok(cudaMemcpyAsync(idsw, lb.ids, id_bytes, cudaMemcpyDeviceToHost, cs),
+        if (!handoff.mapped_ids && !pf_copy_ok(cudaMemcpyAsync(idsw, lb.ids, id_bytes, cudaMemcpyDeviceToHost, cs),
                         err, "layer-major router IDs download")) return false;
-        if (!device_weights && !pf_copy_ok(cudaMemcpyAsync(idsw + rows, lb.w, (size_t) rows * 4,
+        if (!device_weights && !handoff.mapped_weights && !pf_copy_ok(cudaMemcpyAsync(idsw + rows, lb.w, (size_t) rows * 4,
                                                           cudaMemcpyDeviceToHost, cs),
                                           err, "layer-major router weights download")) return false;
         core::progress_at("reading the prompt (layer-major): waiting for the GPU (attention, router) at layer", l, pos0);
@@ -22,6 +26,11 @@
         pt.fold();
         ms_wait_a += ms_since(th0);
         const auto th1 = Clock::now();
+        if (lm_swift_probe && lm_router_map_mode >= 0)
+            std::fprintf(stderr, "strata prefill: Swift LM router map requested=%d actual=%d layer=%lld rows=%lld id_bytes=%zu weight_bytes=%zu\n",
+                         lm_router_map_mode, handoff.mapped_weights ? 2 : handoff.mapped_ids ? 1 : 0,
+                         (long long) l, (long long) Sn, handoff.mapped_ids ? size_t(0) : id_bytes,
+                         (device_weights || handoff.mapped_weights) ? size_t(0) : size_t(rows) * sizeof(float));
         if (lm_swift_probe && lm_byte_mode >= 0 && byte_ids == (lm_byte_mode == 1))
             std::fprintf(stderr, "strata prefill: Swift ID8 mode=%d path=lm layer=%lld rows=%lld bytes=%zu\n",
                          lm_byte_mode, (long long) l, (long long) Sn, id_bytes);
@@ -102,12 +111,11 @@
                 }
                 js.push_back({b, (size_t) lay.blob_bytes(l)});
             }
-            m.stager->start(std::move(js));
+            if (!js.empty()) {
+                m.stager->start(std::move(js));
+                lm_stager.st = m.stager.get();
+            }
         }
-        struct StagerDone {
-            Stager* st;
-            ~StagerDone() { if (st) st->finish(); }
-        } stager_done{m.stager.get()};
         // the tables: rows sorted by expert (token order within one), then per group its bounds and per-token CSR
         int32_t* th = lb.tab_host;
         int32_t* row_tok = th;
@@ -475,6 +483,7 @@
             const int ngx = (int) (gp.j1 - gp.j0);
             pt.mark(kPfGemmGU, cs);
             mmq::quantize(lb.mixed, d_row_tok + gp.r0, m.Xq, mmq_gt, N, N, gp.nr, cs);
+            use_mmq_identity();
             mmq::Product gu;
             gu.w = m.grp_gu; gu.type = mmq_gt; gu.w_rows = kFF2; gu.w_cols = N; gu.expert_bytes = mmq_gub;
             gu.n = ngx; gu.xq = m.Xq; gu.bounds = d_bounds + gp.b_at; gu.ids = m.ids_identity;

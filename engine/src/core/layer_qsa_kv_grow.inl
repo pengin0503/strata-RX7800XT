@@ -15,7 +15,8 @@ int64_t pool_chunks(const ElasticPool& p, size_t a, int64_t slots, uint64_t G) {
 }
 int64_t pool_slots(const ElasticPool& p, int64_t cells) {
     if (p.page_size <= 0 || p.n_slots <= 0) return 0;
-    return std::min<int64_t>(p.n_slots, std::max<int64_t>((cells + p.page_size - 1) / p.page_size, 1));
+    // Clamping uses the positive-domain ceil formula without forming cells+page_size.
+    return cells <= 0 ? 1 : std::min<int64_t>(p.n_slots, (cells - 1) / p.page_size + 1);
 }
 // Called on a fresh, empty VMM reservation, before its first grow.
 [[maybe_unused]] void pool_start_frontier(ElasticPool& p) {
@@ -80,52 +81,66 @@ bool pool_grow(ElasticPool& p, int64_t cells, const std::function<strata::core::
     const uint64_t G = strata::core::vmm_granularity();
     if (G == 0) return false;
     const int64_t slots = pool_slots(p, cells);
-    thread_local std::vector<int64_t> fresh;
-    fresh.clear();
+    struct Runs {
+        struct Run { int64_t lo, hi; };
+        std::vector<Run> span;
+        int64_t chunks = 0;
+        void reset() { span.clear(); chunks = 0; }
+        void add(int64_t lo, int64_t hi) {
+            if (lo >= hi) return;
+            if (!span.empty() && span.back().hi == lo) span.back().hi = hi;
+            else span.push_back({lo, hi});
+            chunks += hi - lo;
+        }
+    };
+    thread_local Runs fresh;
+    fresh.reset();
     // Strata 0.2.30, 5173db096: on HIP, writing the K scales before the
     // adjacent V scales were mapped could fault despite successful map/access.
     // Defer all writes for this pool. Keep our stream and coalesced fills.
     auto zero_fresh = [&]() {
-        size_t i = 0;
-        while (i < fresh.size()) {
-            const size_t first = i;
-            const int64_t run_start = fresh[i++];
-            while (i < fresh.size() && fresh[i] == fresh[i - 1] + 1) ++i;
-            const size_t span_bytes = (size_t) ((uint64_t) (i - first) * G);
-            if (cudaMemsetAsync(p.range.base() + (uint64_t) run_start * G, 0, span_bytes, stream) != cudaSuccess) {
-                p.frontier.clear();
-                std::fprintf(stderr, "strata: the elastic K/V could not clear a chunk: %s\n",
-                             cudaGetErrorString(cudaGetLastError()));
+        for (size_t i = 0; i < fresh.span.size(); ++i) {
+            const auto [lo, hi] = fresh.span[i];
+            if (cudaMemsetAsync(p.range.base() + (uint64_t) lo * G, 0, (size_t) ((uint64_t) (hi - lo) * G),
+                                stream) == cudaSuccess) continue;
+            p.frontier.clear();
+            std::fprintf(stderr, "strata: the elastic K/V could not clear a chunk: %s\n",
+                         cudaGetErrorString(cudaGetLastError()));
 #if defined(STRATA_USE_HIP)
-                // A retry skips mapped chunks. Do not leave a failed enqueue
-                // or a later, not-yet-issued fill looking initialized.
-                (void) cudaStreamSynchronize(stream);
-                for (size_t j = first; j < fresh.size(); ++j)
-                    strata::core::vmm_chunk_free(p.range.unmap(fresh[j]));
+            // Do not make a failed enqueue, or an unsent fill, look initialized.
+            (void) cudaStreamSynchronize(stream);
+            for (size_t j = i; j < fresh.span.size(); ++j)
+                for (int64_t c = fresh.span[j].lo; c < fresh.span[j].hi; ++c)
+                    strata::core::vmm_chunk_free(p.range.unmap(c));
 #endif
-                return false;
-            }
+            return false;
         }
         return true;
     };
     for (size_t a = 0; a < p.off.size(); ++a) {
         const int64_t c0 = (int64_t) (p.off[a] / G), c1 = c0 + pool_chunks(p, a, slots, G);
-        const size_t had = fresh.size();
+        const int64_t had = fresh.chunks;
         const bool tracked = !p.frontier.empty();
         const int64_t start = tracked ? p.frontier[a] : c0;
-        if (c1 > start) fresh.reserve(had + (size_t) (c1 - start));
-        for (int64_t c = start; c < c1; ++c)
-            if (tracked || !p.range.mapped(c)) fresh.push_back(c);
-        if (fresh.size() == had) continue;
+        if (tracked) fresh.add(start, c1);
+        else for (int64_t c = start; c < c1; ++c)
+            if (!p.range.mapped(c)) fresh.add(c, c + 1);
+        if (fresh.chunks == had) continue;
         if (!p.range.map_range(start, c1, take)) {
             p.frontier.clear();
-            std::fprintf(stderr, "strata: the elastic K/V could not map %zu chunks (the driver has no VRAM left)\n",
-                         fresh.size() - had);
+            std::fprintf(stderr, "strata: the elastic K/V could not map %lld chunks (the driver has no VRAM left)\n",
+                         (long long) (fresh.chunks - had));
 #if defined(STRATA_USE_HIP)
-            // map_range may commit a prefix on OOM or roll back an entire
-            // failed access run. Clear only what survived before retry/free.
-            fresh.erase(std::remove_if(fresh.begin() + had, fresh.end(),
-                        [&](int64_t c) { return !p.range.mapped(c); }), fresh.end());
+            // map_range can commit just a prefix on OOM. Rebuild the runs
+            // from the attempted fresh spans; never clear previously live data.
+            thread_local Runs committed;
+            committed.reset();
+            for (const auto [lo, hi] : fresh.span) {
+                committed.add(lo, std::min(start, hi));
+                for (int64_t c = std::max(lo, start); c < hi; ++c)
+                    if (p.range.mapped(c)) committed.add(c, c + 1);
+            }
+            std::swap(fresh, committed);
             if (zero_fresh()) (void) cudaStreamSynchronize(stream);
 #endif
             return false;
@@ -133,7 +148,7 @@ bool pool_grow(ElasticPool& p, int64_t cells, const std::function<strata::core::
         if (tracked) p.frontier[a] = c1;
 #if !defined(STRATA_USE_HIP)
         if (!zero_fresh()) return false;  // keep CUDA's per-array order
-        fresh.clear();
+        fresh.reset();
 #endif
     }
 #if defined(STRATA_USE_HIP)
@@ -141,4 +156,13 @@ bool pool_grow(ElasticPool& p, int64_t cells, const std::function<strata::core::
 #else
     return true;
 #endif
+}
+
+// Only coalesce literally adjacent ranges. Padding, overlap, and pointer
+// arithmetic wrap are never accepted, even if both slices belong to an arena.
+[[maybe_unused]] constexpr bool kv_clear_range(uintptr_t a, size_t n, uintptr_t b, size_t m, size_t& total) {
+    if (!a || !n || !m || n > UINTPTR_MAX - a || a + n != b ||
+        m > UINTPTR_MAX - b || m > SIZE_MAX - n) return false;
+    total = n + m;
+    return true;
 }

@@ -5,6 +5,7 @@ on:
     paths:
       - .github/workflows/terminal-minimal-server.yml
       - terminal/requirements.txt
+      - terminal/requirements-dev.txt
       - terminal/strata.py
       - terminal/strata_cli/**
       - terminal/strata_control/**
@@ -16,6 +17,7 @@ on:
     paths:
       - .github/workflows/terminal-minimal-server.yml
       - terminal/requirements.txt
+      - terminal/requirements-dev.txt
       - terminal/strata.py
       - terminal/strata_cli/**
       - terminal/strata_control/**
@@ -62,4 +64,11 @@ jobs:
       - name: Run full server suite without terminal packages
         shell: bash
         run: |
-          "$RUNNER_TEMP/strata-runtime-venv/bin/python" -m unittest discover -s terminal/serve -p 'test_*.py'
+          # The smoke above still runs with only runtime dependencies. Install
+          # the pinned runner now: two serve modules use pytest fixtures, and
+          # unittest discovery can neither import nor exercise those cases.
+          runtime="$RUNNER_TEMP/strata-runtime-venv/bin/python"
+          pytest_pin="$(grep '^pytest==' terminal/requirements-dev.txt)"
+          test -n "$pytest_pin"
+          "$runtime" -m pip install "$pytest_pin"
+          PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 "$runtime" -m pytest -q terminal/serve

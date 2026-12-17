@@ -535,6 +535,77 @@ void prefetched_keys_are_reused(const std::string& dir) {
     if (g_fail == 0) std::printf("ple prefetched-key reuse (reordered, duplicated, subset), Direct vs Mmap bytes: OK\n");
 }
 
+#if defined(__linux__)
+// Real Q8 reader, not just the planner. Exercise new slots excluded by
+// the admission heuristic, a mixed physical map, and dependency-only
+// slots reused by later calls without issuing empty I/O.
+void incremental_q8_owners(const std::string& dir) {
+    if (!k::swift_ple_geometry(strata::core::kCompiledGeometry)) return;
+    const auto path = write_format_table(dir, k::ple_format_info(k::PleFormat::Q8_0), 4096);
+    if (path.empty()) { CHECK(false, "cannot write Q8_0 table"); return; }
+    struct Cleanup {
+        const std::string& path;
+        ~Cleanup() { std::error_code ignored; std::filesystem::remove(path, ignored); }
+    } cleanup{path};
+    struct ScopedEnv {
+        const char* name;
+        const bool had;
+        const std::string saved;
+        ScopedEnv(const char* n, const char* value)
+            : name(n), had(std::getenv(n)), saved(had ? std::getenv(n) : "") {
+            if (value) ::setenv(name, value, 1);
+            else ::unsetenv(name);
+        }
+        ~ScopedEnv() {
+            if (had) ::setenv(name, saved.c_str(), 1);
+            else ::unsetenv(name);
+        }
+    } dedup("STRATA_R21_PLE_WINDOW_DEDUP", "1"), ram("STRATA_PLE_RAM_NOPIN", nullptr),
+      cp2("STRATA_PLE_CP2_PATH", nullptr), check("STRATA_PLE_CHECK", nullptr);
+    constexpr size_t heads = k::PLE_N_HEADS, count = 7;
+    constexpr size_t width = heads * k::PLE_HEAD_DIM;
+    static_assert(heads == 16);
+    // A 16, B 16 (heuristic bypass), C 0 (A+B), D 8 new,
+    // E 16 (bypass), F 0 (E+D), G 16 (bypass).
+    const std::array<std::array<uint32_t, 2>, count> bases{{
+        {0, 8}, {100, 108}, {0, 108}, {0, 300}, {400, 408}, {400, 300}, {900, 908}
+    }};
+    std::array<uint32_t, heads * count> ids, want;
+    std::vector<float> actual(count * width), ref(count * width);
+    k::PleTable mapped;
+    k::PleIoOptions io;
+    io.mode = k::PleIo::Mmap;
+    std::string err;
+    CHECK(mapped.open(path, err, io), "incremental owner mmap: %s", err.c_str());
+    if (!mapped.is_open()) return;
+    io.mode = k::PleIo::Direct;
+    io.max_inflight = 2;
+    io.cache_rows = 0;
+    for (bool worker : {false, true}) {
+        k::PleTable table;
+        io.io_thread = worker;
+        CHECK(table.open(path, err, io), "incremental owner direct: %s", err.c_str());
+        if (!table.is_open()) return;
+        for (unsigned epoch = 0; epoch < 3; ++epoch) {
+            for (size_t t = 0; t < count; ++t) for (size_t h = 0; h < heads; ++h)
+                ids[t * heads + h] = epoch * 1000 + bases[t][h / 8] + uint32_t(h % 8);
+            const size_t order[count]{5, 0, 3, 2, 4, 1, 6};
+            for (size_t t = 0; t < count; ++t)
+                std::copy_n(ids.data() + order[t] * heads, heads, want.data() + t * heads);
+            for (size_t t = 0; t < count; ++t) table.prefetch_rows(ids.data() + t * heads);
+            CHECK(table.gather_batch(want.data(), count, actual.data(), err), "incremental owner gather: %s", err.c_str());
+            CHECK(mapped.gather_batch(want.data(), count, ref.data(), err), "incremental owner oracle: %s", err.c_str());
+            CHECK(!std::memcmp(actual.data(), ref.data(), actual.size() * sizeof(float)),
+                  "incremental owner gather differs (worker %d epoch %u)", int(worker), epoch);
+            unsigned long long rows = 0;
+            const auto report = table.io_report();
+            CHECK(std::sscanf(report.c_str(), "ple io: %llu rows", &rows) == 1 && rows == (epoch + 1) * 72,
+                  "incremental owner row count: %s", report.c_str());
+        }
+    }
+}
+#endif
+
 /// #3602: the table the way the engine uses it - one PleTable shared by the prompt path (big gather_batch calls on a
 /// thread of their own, as prefill's std::async does), the decode window (prefetch_rows for each token, then
 /// gather_batch of the window) and the single-token gather, all at once, with a row cache that evicts all the time
@@ -1211,6 +1282,9 @@ int main(int argc, char** argv) {
         // ng::ROW_BYTES (90, IQ4_NL, production default) and 110 (#296, OrcaRouter's Q5_0 PLE rows) through the
         // same generic row_bytes path -- see the comment on selftest().
         all_formats_round_trip(dir);               // every format of k::ple_formats(), both readers, vs its dequantizer
+#if defined(__linux__)
+        incremental_q8_owners(dir);
+#endif
         if (g_fail != 0) return 1;
         const int r90 = selftest(dir, ng::ROW_BYTES);
         const int r110 = selftest(dir, 110);

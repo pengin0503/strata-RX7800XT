@@ -131,6 +131,12 @@ void kv_stream_resolve_groups(const KvResolveGroups& g, const int32_t* ids, cons
 /// The static ring table `block -> block % n_slots`.
 void kv_ring_table(int32_t* page_table, int64_t n_blocks, int64_t n_slots, void* stream);
 
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+/// Enqueue an exact identity table on the explicit stream. The caller owns
+/// the completion check and may roll back initialization on false.
+bool kv_identity_table(int32_t* page_table, int64_t n_blocks, void* stream);
+#endif
+
 /// Copy blocks [b0, b1) of the host copy into the pool pages `page_table` names (host-side table `phys(b)`
 /// computed as `b % n_slots`: the ring restore). Not capturable.
 void kv_ring_restore(const QsaAttnPools& slots, const KvHostPools& host, int fmt, int64_t b0, int64_t b1,

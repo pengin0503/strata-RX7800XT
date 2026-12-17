@@ -361,10 +361,18 @@ def _order_tool_results(messages):
         j = i
         while j < len(messages) and messages[j]["role"] == "tool":
             j += 1
-        prev = messages[i - 1] if i else {}
-        order = [c.get("_call_id") for c in prev.get("tool_calls") or []]
-        rank = {cid: k for k, cid in enumerate(order) if cid}
-        messages[i:j] = sorted(messages[i:j], key=lambda m: rank.get(m.get("_call_id"), len(order)))
+        if i and j - i > 1:
+            calls = messages[i - 1].get("tool_calls") or ()
+            rank = {c["_call_id"]: k for k, c in enumerate(calls) if c.get("_call_id")}
+            if rank:
+                unknown = len(calls)
+                previous = -1
+                for k in range(i, j):
+                    current = rank.get(messages[k].get("_call_id"), unknown)
+                    if current < previous:
+                        messages[i:j] = sorted(messages[i:j], key=lambda m: rank.get(m.get("_call_id"), unknown))
+                        break
+                    previous = current
         i = j
     for m in messages:
         m.pop("_call_id", None)

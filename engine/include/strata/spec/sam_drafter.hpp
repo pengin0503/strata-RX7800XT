@@ -177,12 +177,8 @@ public:
     }
 
     void reset() {
-        states_.clear();
         tokens_.clear();
-        states_.push_back(State{});
-        last_state_ = 0;
-        match_state_ = 0;
-        match_len_ = 0;
+        reset_index();
     }
 
     void append(const int32_t* toks, size_t n) {
@@ -195,47 +191,9 @@ public:
     /// match_state_ strictly references prior history (states_[match_state_].last_pos < pos).
     void extend(int32_t tok) {
         if (tokens_.size() >= max_tokens_) rebuild_sliding_half();
-        step_match(tok, match_state_, match_len_);
-
         const int pos = static_cast<int>(tokens_.size());
         tokens_.push_back(tok);
-        const int cur = static_cast<int>(states_.size());
-        states_.emplace_back(-1, states_[last_state_].len + 1, pos, -1);
-
-        int p = last_state_;
-        int q = -1;
-        while (p != -1) {
-            const int existing = states_[p].emplace_edge(tok, cur);
-            if (existing >= 0) {
-                q = existing;
-                break;
-            }
-            p = states_[p].link;
-        }
-        if (p == -1) {
-            states_[cur].link = 0;
-        } else if (states_[p].len + 1 == states_[q].len) {
-            states_[cur].link = q;
-        } else {
-            const int clone = static_cast<int>(states_.size());
-            State cloned = states_[q];
-            cloned.len = states_[p].len + 1;
-            states_.push_back(std::move(cloned));
-            while (p != -1 && states_[p].redirect_edge(tok, q, clone)) {
-                p = states_[p].link;
-            }
-            states_[q].link = clone;
-            states_[cur].link = clone;
-        }
-        int up = states_[cur].link;
-        for (int hop = 0; hop < 4 && up > 0; ++hop) {
-            if (states_[up].last_pos != pos) {
-                states_[up].prev_pos = states_[up].last_pos;
-                states_[up].last_pos = pos;
-            }
-            up = states_[up].link;
-        }
-        last_state_ = cur;
+        extend_index(tok, pos);
     }
 
     /// Zero-allocation draft into caller buffer `out[0..k-1]`. Returns number of tokens written.
@@ -293,6 +251,53 @@ public:
     const std::vector<int32_t>& history() const noexcept { return tokens_; }
 
 private:
+    void reset_index() {
+        states_.clear();
+        states_.push_back(State{});
+        last_state_ = match_state_ = match_len_ = 0;
+    }
+
+    void extend_index(int32_t tok, int pos) {
+        step_match(tok, match_state_, match_len_);
+        const int cur = static_cast<int>(states_.size());
+        states_.emplace_back(-1, states_[last_state_].len + 1, pos, -1);
+
+        int p = last_state_;
+        int q = -1;
+        while (p != -1) {
+            const int existing = states_[p].emplace_edge(tok, cur);
+            if (existing >= 0) {
+                q = existing;
+                break;
+            }
+            p = states_[p].link;
+        }
+        if (p == -1) {
+            states_[cur].link = 0;
+        } else if (states_[p].len + 1 == states_[q].len) {
+            states_[cur].link = q;
+        } else {
+            const int clone = static_cast<int>(states_.size());
+            State cloned = states_[q];
+            cloned.len = states_[p].len + 1;
+            states_.push_back(std::move(cloned));
+            while (p != -1 && states_[p].redirect_edge(tok, q, clone)) {
+                p = states_[p].link;
+            }
+            states_[q].link = clone;
+            states_[cur].link = clone;
+        }
+        int up = states_[cur].link;
+        for (int hop = 0; hop < 4 && up > 0; ++hop) {
+            if (states_[up].last_pos != pos) {
+                states_[up].prev_pos = states_[up].last_pos;
+                states_[up].last_pos = pos;
+            }
+            up = states_[up].link;
+        }
+        last_state_ = cur;
+    }
+
     void step_match(int32_t tok, int& s, int& l) const noexcept {
         while (s >= 0) {
             const int nxt = states_[s].find_edge(tok);
@@ -319,9 +324,12 @@ private:
 
     void rebuild_sliding_half() {
         const size_t keep = std::min(tokens_.size(), max_tokens_ / 2);
-        std::vector<int32_t> tail(tokens_.end() - static_cast<std::ptrdiff_t>(keep), tokens_.end());
-        reset();
-        for (int32_t t : tail) extend(t);
+        // Keep the storage and rebuild only the automaton. No transient
+        // half-window vector and no second write of the retained tokens.
+        std::memmove(tokens_.data(), tokens_.data() + (tokens_.size() - keep), keep * sizeof(int32_t));
+        tokens_.resize(keep);
+        reset_index();
+        for (size_t i = 0; i < keep; ++i) extend_index(tokens_[i], static_cast<int>(i));
     }
 
     size_t max_tokens_ = 65536;

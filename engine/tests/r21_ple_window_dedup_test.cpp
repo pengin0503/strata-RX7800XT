@@ -320,6 +320,57 @@ void test_generation_reuse_and_bounds() {
     assert(!table.build(mismatched, 2U, cfg));
 }
 
+// Match the former full-window planner's first physical owner, including
+// the unindexed fallback after eight collisions. Keep one index through
+// deferred admissions and reset it between windows and failed submissions.
+template<class Hash>
+void verify_incremental_owners(Hash hash) {
+    constexpr std::size_t cap = 256;
+    PleWindowRowOwners<cap, Hash> owners(hash);
+    PleWindowDedupTable<16U, 16U, 512U, Hash> previous(hash);
+    PleWindowDedupConfig cfg;
+    cfg.enabled = true;
+    std::array<std::uint32_t, cap> ids;
+    std::array<PleRowKey, cap> keys;
+    std::array<std::size_t, cap> first, actual;
+    std::uint32_t state = 13;
+    std::size_t checks = 0;
+    for (unsigned trial = 0; trial < 1024; ++trial) {
+        owners.reset();
+        for (std::size_t i = 0; i < cap; ++i) {
+            state = (state * 1664525u) + 1013904223u;
+            const auto range = (trial % 3 == 0) ? 16u : (trial % 3 == 1 ? 129u : UINT32_MAX);
+            ids[i] = i % 37 == 0 ? UINT32_MAX : (state >> 7) % range;
+            keys[i] = {0, ids[i]};
+        }
+        for (std::size_t n = 32; n <= cap; n += 16) {
+            if ((n / 16 + trial) % 5 == 0 && n < cap) continue;  // skip some prefix admissions
+            if (trial % 7 == 0 && n == 112) owners.reset(); // failed submit: replay immutable prefix
+            for (std::size_t i = owners.size(); i < n; ++i) actual[i] = owners.insert(ids.data(), i);
+            assert(previous.build({keys.data(), n}, static_cast<uint32_t>(n / 16), cfg));
+            const auto inverse = previous.inverse_map();
+            std::size_t seen = 0;
+            for (std::size_t i = 0; i < n; ++i) {
+                if (inverse[i] == seen) first[seen++] = i;
+                assert(actual[i] == first[inverse[i]]);
+                ++checks;
+            }
+        }
+    }
+    // Force the packed 16-bit epoch to wrap with live stale entries.
+    for (unsigned epoch = 0; epoch < 65538; ++epoch) {
+        owners.reset();
+        ids[0] = epoch;
+        ids[1] = epoch - 1;
+        ids[2] = epoch;
+        assert(owners.size() == 0);
+        assert(owners.insert(ids.data(), 0) == 0);
+        assert(owners.insert(ids.data(), 1) == 1);
+        assert(owners.insert(ids.data(), 2) == 0);
+    }
+    std::cout << "Incremental row owners: " << checks << " differential aliases checked\n";
+}
+
 } // namespace
 
 int main() {
@@ -329,6 +380,8 @@ int main() {
     test_repetitive_code_windows();
     test_adversarial_hash_collisions_and_probe_fallback();
     test_generation_reuse_and_bounds();
+    verify_incremental_owners(PleRowKeyHash{});
+    verify_incremental_owners(ConstantCollisionHash{});
     std::cout << "ALL TESTS PASSED (Delta-KLD = 0.0 bit-exact verified)\n";
     return 0;
 }

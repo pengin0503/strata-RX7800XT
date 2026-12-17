@@ -97,6 +97,24 @@ int main() {
     }
 
     if (failed) { std::fprintf(stderr, "%d check(s) failed\n", failed); return 1; }
+    for (const bool eager : {false, true})
+        for (const bool allocated : {false, true})
+            for (int consumers : {0, 1, 2, 40, 256}) {
+                // Borrowed storage is dirty at the start of each invocation.
+                int launches = 0;
+                std::vector<int> scratch(256, -1);
+                IdentityDemand once;
+                auto use = [&] { once.need(allocated, [&] {
+                    ++launches;
+                    for (size_t i = 0; i < scratch.size(); ++i) scratch[i] = int(i);
+                }); };
+                if (eager) use();
+                for (int j = 0; j < consumers; ++j) {
+                    use();
+                    CHECK(!allocated || scratch[size_t(j)] == j);
+                }
+                CHECK(launches == (allocated && (eager || consumers > 0) ? 1 : 0));
+            }
     std::puts("mmq_ids_margin_test: ok");
     return 0;
 }

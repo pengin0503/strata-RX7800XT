@@ -147,6 +147,15 @@ int main() {
     p.off = {0, 4 * G, 8 * G, 10 * G};
     p.per_slot = {8, 8, 4, 4};  // INT8 K, V, K-scale, V-scale
     auto take = [] { return VmmChunk{0}; };
+    {
+        ElasticPool bounds;
+        bounds.page_size = 4;
+        bounds.n_slots = 262144;
+        assert(pool_slots(bounds, INT64_MAX) == bounds.n_slots);
+        assert(pool_slots(bounds, INT64_MIN) == 1);
+        assert(pool_slots(bounds, 1048575) == bounds.n_slots);
+        assert(pool_slots(bounds, 5) == 2 && pool_slots(bounds, 4) == 1);
+    }
     assert(p.range.reserve(sizeof memory));
     assert(pool_grow(p, 4, take, memory));
     std::printf("initial: maps=%d first_fill_after_maps=%d fills=%d\n", maps, first_fill_after_maps, fills);
@@ -198,6 +207,16 @@ int main() {
     cudaStreamSynchronize(memory);
     for (int i = 0; i < 12; ++i) expect(i, i + 1, writable[i] ? 0 : 0xab);
     assert(pool_slots_mapped(p) == 4);
+    {
+        size_t size = 999;
+        assert(kv_clear_range(4, 8, 12, 16, size) && size == 24);
+        assert(!kv_clear_range(4, 8, 13, 16, size)); // gap
+        assert(!kv_clear_range(4, 8, 11, 16, size)); // overlap
+        assert(!kv_clear_range(0, 8, 8, 16, size));  // null
+        assert(!kv_clear_range(4, 0, 4, 16, size));
+        assert(!kv_clear_range(UINTPTR_MAX - 4, 4, UINTPTR_MAX, 1, size));
+        assert(!kv_clear_range(UINTPTR_MAX - 3, 8, 4, 8, size));
+    }
     for (unsigned seed = 0; seed < 320; ++seed) {
         const auto baseline = run_frontier(false, seed);
         const auto frontier = run_frontier(true, seed);

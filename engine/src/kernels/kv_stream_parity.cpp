@@ -558,7 +558,33 @@ bool run(int fmt) {
 }
 }  // namespace
 
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+bool identity_table() {
+    cudaStream_t cs = nullptr;
+    ck(cudaStreamCreateWithFlags(&cs, cudaStreamNonBlocking), "identity stream");
+    bool ok = !k::kv_identity_table(nullptr, 1, cs);
+    for (int n : {1, 3, 255, 256, 257, 30593, 30720, 30721, 8193, 262144, 262145}) {
+        auto* d = dalloc<int32_t>(n + 2);
+        std::vector<int32_t> got(n + 2, -7);
+        ck(cudaMemcpyAsync(d, got.data(), got.size() * sizeof(int32_t), cudaMemcpyHostToDevice, cs), "identity seed");
+        ok &= !k::kv_identity_table(d + 1, 0, cs);
+        ok &= !k::kv_identity_table(d + 1, int64_t(INT32_MAX) + 1, cs);
+        ok &= k::kv_identity_table(d + 1, n, cs);
+        ck(cudaMemcpyAsync(got.data(), d, got.size() * sizeof(int32_t), cudaMemcpyDeviceToHost, cs), "identity read");
+        ck(cudaStreamSynchronize(cs), "identity wait");
+        ok &= got.front() == -7 && got.back() == -7;
+        for (int i = 0; i < n; ++i) ok &= got[i + 1] == i;
+        ck(cudaFree(d), "identity free");
+    }
+    ck(cudaStreamDestroy(cs), "identity destroy");
+    return ok;
+}
+#endif
+
 int main() {
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+    if (!identity_table()) ++g_fail;
+#endif
     std::printf("kv_stream_parity: streamed vs resident KV, bitwise\n");
     const bool a = run(k::kKvInt8), b = run(k::kKvF16), c = run(k::kKvQ4), d = run(k::kKvHybrid);
     if (!a || !b || !c || !d) ++g_fail;

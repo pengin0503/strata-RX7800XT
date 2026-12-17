@@ -59,6 +59,7 @@ thread_local bool throw_at_wake = false, throw_at_submit = false;
 bool verify_slot_leases = false;
 unsigned observed_wide = 0, observed_32k = 0;
 std::atomic<uint64_t> clock_us{1};
+thread_local uint64_t clock_samples = 0;
 uint8_t pattern(uint64_t address) { return static_cast<uint8_t>((address / 4096 + address) % 251); }
 
 // Defined independently of the row oracle checked below. Fill the same
@@ -164,7 +165,7 @@ int DirectFile::wait(Completion* out, int max, int) {
 void DirectFile::wake() { if (throw_at_wake) { throw_at_wake = false; throw std::bad_alloc(); } }
 void* DirectFile::alloc_aligned(size_t sz) { return std::aligned_alloc(4096, sz); }
 void DirectFile::free_aligned(void* p) { std::free(p); }
-double now_us() { return static_cast<double>(clock_us.load()); }
+double now_us() { ++clock_samples; return static_cast<double>(clock_us.load()); }
 }  // namespace strata::platform
 
 #define CHECK(expr) do { if (!(expr)) { std::fprintf(stderr, "%d: %s (%s)\n", __LINE__, #expr, err.c_str()); return 1; } } while (0)
@@ -176,6 +177,21 @@ int main() {
     unsetenv("STRATA_PLE_PAIR_PAGES");
     unsetenv("STRATA_PLE_INDEXED_JOB_ORDER");
     unsetenv("STRATA_STRICT_ZERO_SSD");
+    {
+        std::string err;
+        strata::ngram::PleReader reader;
+        CHECK(reader.open("synthetic", kOffset, 1024, 1, 8, err, false, kRow));
+        reader.set_keepalive(1, 30); // caller mode can never arm SSD keepalive
+        const uint32_t id = 7;
+        std::array<uint8_t, kRow> out{};
+        CHECK(reader.collect(reader.issue(&id, 1, out.data()), err));
+        clock_samples = 0;
+        const auto warm = reader.issue(&id, 1, out.data());
+        CHECK(clock_samples == 0);
+        CHECK(reader.collect(warm, err));
+        CHECK(reader.stats().reads == 1 && reader.stats().cache_hits == 1);
+        for (size_t i = 0; i < out.size(); ++i) CHECK(out[i] == pattern(kOffset + id * kRow + i));
+    }
     std::vector<uint32_t> rows(kCount);
     for (unsigned i = 0; i < kCount; ++i) rows[i] = (kCount - i) * 113;  // disjoint pages, some straddling
     for (bool wide : {false, true}) {

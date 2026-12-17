@@ -122,6 +122,7 @@
                                 int64_t i8_nr = 0;
                                 int i8_ne = 0;
                                 pt.mark(kPfGemmGU, cs);
+                                use_mmq_identity();
                                 if (!strata::prefill::i8grp::run(i8_L, g8, order.data(), m.off.data(), m.cnt.data(),
                                                                  // TUNE-0216: the record is written by a one-block kernel that takes it as its argument (native_expert_i8_put_record),
                                                                  // not copied up: a host-to-device copy on the compute stream queued behind the streamed experts' copies in the

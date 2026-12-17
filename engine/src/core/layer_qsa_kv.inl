@@ -122,17 +122,23 @@ int64_t g_kv_elastic_init = 16384;
 std::vector<std::unique_ptr<ElasticPool>> g_pools;
 
 #if defined(STRATA_USE_HIP) && defined(__linux__)
-bool swift_kv_frontier_enabled(const ModelGeometry& g) {
-    const char* opt = std::getenv("STRATA_SWIFT_KV_FRONTIER");
+bool swift_kv_init_enabled(const char* opt, const ModelGeometry& g) {
     if (!opt || std::strcmp(opt, "1") != 0 ||
         !strata::kernels::cpu::is_swift_iq3_xxs(strata::kernels::cpu::expert_layout(), g)) return false;
     int dev = -1;
-    hipDeviceProp_t p{};
-    if (hipGetDevice(&dev) != hipSuccess || hipGetDeviceProperties(&p, dev) != hipSuccess) {
+    if (hipGetDevice(&dev) != hipSuccess || dev < 0) {
         (void) hipGetLastError();
         return false;
     }
-    return p.warpSize == 32 && strata::kernels::gfx_arch_is(p.gcnArchName, "gfx1101");
+    static PerDeviceFlag<> capable;
+    return capable.get(dev, [](int d) {
+        hipDeviceProp_t prop{};
+        if (hipGetDeviceProperties(&prop, d) != hipSuccess) {
+            (void) hipGetLastError();
+            return false;
+        }
+        return prop.warpSize == 32 && strata::kernels::gfx_arch_is(prop.gcnArchName, "gfx1101");
+    });
 }
 #endif
 }  // namespace
@@ -335,7 +341,7 @@ static uint64_t qsa_state_init_impl(const ModelGeometry& g, int64_t max_cells, v
             return 0;
         }
 #if defined(STRATA_USE_HIP) && defined(__linux__)
-        if (full_qsa && swift_kv_frontier_enabled(g)) pool_start_frontier(*pool);
+        if (full_qsa && swift_kv_init_enabled(std::getenv("STRATA_SWIFT_KV_FRONTIER"), g)) pool_start_frontier(*pool);
 #endif
         if (!pool_grow(*pool, g_kv_elastic_init, [] { return (strata::core::VmmChunk) 0; }, init_stream.s)) {
             std::fprintf(stderr, "strata: the elastic K/V could not reserve or map its pools\n");
@@ -476,7 +482,12 @@ static uint64_t qsa_state_init_impl(const ModelGeometry& g, int64_t max_cells, v
     // if the pin budget declines) so init_stream transfers run as true async SDMA copies.
     const size_t rope_elems = build_rope ? (size_t) max_cells * (size_t) (s.n_rot / 2) : 0u;
     const size_t rope_bytes = rope_elems * sizeof(float);
-    const size_t tab_bytes = p.mode == 0 ? (size_t) pages * sizeof(int32_t) : 0u;
+    bool device_identity = false;
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+    device_identity = full_qsa && p.mode == 0 && init_stream.s && pages > 0 && pages <= INT32_MAX &&
+        swift_kv_init_enabled(std::getenv("STRATA_SWIFT_KV_DEVICE_INIT"), g);
+#endif
+    const size_t tab_bytes = p.mode == 0 && !device_identity ? (size_t) pages * sizeof(int32_t) : 0u;
     const size_t stage_bytes = align_up16(rope_bytes) + align_up16(rope_bytes) + tab_bytes;
     void* pinned_stage = nullptr;
     if (stage_bytes > 0u) {
@@ -493,6 +504,7 @@ static uint64_t qsa_state_init_impl(const ModelGeometry& g, int64_t max_cells, v
     };
     std::vector<float> hc, hs;
     std::vector<int32_t> tab;
+    const auto rscale = build_rope ? strata::kernels::rope_scaling() : strata::kernels::RopeScaling{};
     if (build_rope) {
         float* hc_ptr = nullptr;
         float* hs_ptr = nullptr;
@@ -506,7 +518,6 @@ static uint64_t qsa_state_init_impl(const ModelGeometry& g, int64_t max_cells, v
             hc_ptr = hc.data();
             hs_ptr = hs.data();
         }
-        const auto rscale = strata::kernels::rope_scaling();
         strata::kernels::build_rope_table((int) s.n_rot, rscale, (int) max_cells, hc_ptr, hs_ptr);
         if (cudaMemcpyAsync(st.cos_tab, hc_ptr, rope_bytes, cudaMemcpyHostToDevice, init_stream.s) != cudaSuccess ||
             cudaMemcpyAsync(st.sin_tab, hs_ptr, rope_bytes, cudaMemcpyHostToDevice, init_stream.s) != cudaSuccess) {
@@ -515,12 +526,19 @@ static uint64_t qsa_state_init_impl(const ModelGeometry& g, int64_t max_cells, v
             rollback_init();
             return 0;
         }
-        st.owns_rope = true;
-        if (s.n_rot == 64)   // the native and prompt-path rope kernels read it (mrope.hpp, STRATA_ROPE_TABLE=1)
-            strata::kernels::rope_table_set(st.cos_tab, st.sin_tab, (int) max_cells, rscale);
     }
     // the page table starts as the IDENTITY, which is the simplest legal mapping and what a caller that does
     // not page at all wants; a streamed state starts with nothing resident, a ring at `block % n_slots`.
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+    if (device_identity) {
+        if (!strata::kernels::kv_identity_table(st.page_table, pages, init_stream.s)) {
+            (void) init_stream.sync();
+            release_stage();
+            rollback_init();
+            return 0;
+        }
+    } else
+#endif
     if (p.mode == 0) {
         int32_t* tab_ptr = nullptr;
         if (pinned_stage != nullptr) {
@@ -547,6 +565,17 @@ static uint64_t qsa_state_init_impl(const ModelGeometry& g, int64_t max_cells, v
     if (!synced) {
         rollback_init();
         return 0;
+    }
+    if (build_rope) {
+        // Do not publish device addresses from an init that fails to complete.
+        st.owns_rope = true;
+        if (s.n_rot == 64)
+            strata::kernels::rope_table_set(st.cos_tab, st.sin_tab, (int) max_cells, rscale);
+    }
+    if (device_identity) {
+        const char* probe = std::getenv("STRATA_SWIFT_KV_DEVICE_INIT_PROBE");
+        if (probe && std::strcmp(probe, "1") == 0)
+            std::fprintf(stderr, "strata: Swift identity page table pages=%lld host_upload=0\n", (long long) pages);
     }
     if (elastic_pushed && !g_pools.back()->frontier.empty()) {
         const char* probe = std::getenv("STRATA_SWIFT_KV_FRONTIER_PROBE");
@@ -577,6 +606,12 @@ void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream) {
                                    ? pool_slots_mapped(*g_pools[(size_t) st.kv_elastic])
                                    : st.n_slots;
     const size_t rows = (size_t) live_slots * s.n_head_kv * s.page_size;
+    bool coalesce = false;
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+    coalesce = st.kv_mode == 0 && st.idx_pooled_rows > 0 &&
+        swift_kv_init_enabled(std::getenv("STRATA_SWIFT_QSA_ZERO_COALESCE"), g);
+#endif
+    size_t cleared_kv = 0, cleared_index = 0;
     if (st.kv_hybrid) {
         cudaMemsetAsync(st.k_q, 0, rows * s.head_dim, cs);
         cudaMemsetAsync(st.k_scale, 0, rows * (s.head_dim / strata::kernels::KV_Q8_GROUP) * 2, cs);
@@ -590,17 +625,43 @@ void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream) {
         cudaMemsetAsync(st.k_scale, 0, rows * (s.head_dim / strata::kernels::KV_Q8_GROUP) * 2, cs);
         cudaMemsetAsync(st.v_scale, 0, rows * (s.head_dim / strata::kernels::KV_Q8_GROUP) * 2, cs);
     } else {
-        cudaMemsetAsync(st.k_pool, 0, rows * s.head_dim * 2, cs);
-        cudaMemsetAsync(st.v_pool, 0, rows * s.head_dim * 2, cs);
+        const size_t bytes = rows * s.head_dim * sizeof(uint16_t);
+        size_t span = 0;
+        if (coalesce && st.kv_elastic < 0 &&
+            kv_clear_range((uintptr_t) st.k_pool, bytes, (uintptr_t) st.v_pool, bytes, span)) {
+            if (cudaMemsetAsync(st.k_pool, 0, span, cs) == cudaSuccess) cleared_kv = span;
+            else (void) cudaGetLastError();
+        }
+        if (!cleared_kv) {
+            cudaMemsetAsync(st.k_pool, 0, bytes, cs);
+            cudaMemsetAsync(st.v_pool, 0, bytes, cs);
+        }
     }
     // A streamed state starts over with nothing resident. Its host copy is not cleared (GBs over PCIe per new
     // conversation): no reader names a cell before this sequence has written it, and a block copied in whole
     // carries the unwritten cells past the end, which nothing reads.
     if (st.kv_mode == 1) strata::kernels::kv_stream_reset(st.map, stream);
     if (st.idx_pooled_rows > 0) {
-        cudaMemsetAsync(st.idx_tail, 0, (size_t) (s.idx_block - 1) * s.idx_dim * 4, cs);
-        cudaMemsetAsync(st.idx_dead, 0, (size_t) s.idx_dim * 4, cs);
-        cudaMemsetAsync(st.idx_pooled, 0, (size_t) st.idx_pooled_rows * s.idx_dim * 4, cs);
+        const size_t tail = (size_t) (s.idx_block - 1) * s.idx_dim * sizeof(float);
+        const size_t dead = (size_t) s.idx_dim * sizeof(float);
+        const size_t pooled = (size_t) st.idx_pooled_rows * s.idx_dim * sizeof(float);
+        size_t prefix = 0, span = 0;
+        if (coalesce && st.idx_pooled == st.idx_pooled_allocation && st.idx_pooled_allocation_bytes == pooled &&
+            kv_clear_range((uintptr_t) st.idx_tail, tail, (uintptr_t) st.idx_dead, dead, prefix) &&
+            kv_clear_range((uintptr_t) st.idx_tail, prefix, (uintptr_t) st.idx_pooled, pooled, span)) {
+            if (cudaMemsetAsync(st.idx_tail, 0, span, cs) == cudaSuccess) cleared_index = span;
+            else (void) cudaGetLastError();
+        }
+        if (!cleared_index) {
+            cudaMemsetAsync(st.idx_tail, 0, tail, cs);
+            cudaMemsetAsync(st.idx_dead, 0, dead, cs);
+            cudaMemsetAsync(st.idx_pooled, 0, pooled, cs);
+        }
+    }
+    if (cleared_kv || cleared_index) {
+        const char* probe = std::getenv("STRATA_SWIFT_QSA_ZERO_PROBE");
+        if (probe && std::strcmp(probe, "1") == 0)
+            std::fprintf(stderr, "strata: Swift QSA zero coalesced enqueue kv=%zu index=%zu\n", cleared_kv, cleared_index);
     }
 }
 

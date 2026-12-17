@@ -22,14 +22,18 @@ inline int32_t lm_expert_count(int64_t model_n_expert, int64_t compiled_n_expert
 
 /// the experts of `layer` the prefetch streams, in id order: every id of the model's range that has no resident slot (`host_res`: n_layers x `n_expert` slots, -1
 /// none, nullptr no table) and that the source does not hold pinned.  `pinned(layer, e)` is the source's answer.
+template <class Pinned, class Visit>
+void visit_lm_streamed_experts(int64_t layer, int32_t n_expert, const int32_t* host_res, Pinned&& pinned, Visit&& visit) {
+    if (layer < 0 || n_expert <= 0) return;
+    const auto* resident = host_res != nullptr ? host_res + size_t(layer) * size_t(n_expert) : nullptr;
+    for (int32_t e = 0; e < n_expert; ++e)
+        if ((!resident || resident[e] < 0) && !pinned(layer, e)) visit(e);
+}
+
 template <class Pinned>
 std::vector<int32_t> lm_streamed_experts(int64_t layer, int32_t n_expert, const int32_t* host_res, Pinned&& pinned) {
     std::vector<int32_t> out;
-    for (int32_t e = 0; e < n_expert; ++e) {
-        if (host_res != nullptr && host_res[(size_t) layer * (size_t) n_expert + (size_t) e] >= 0) continue;
-        if (pinned(layer, e)) continue;
-        out.push_back(e);
-    }
+    visit_lm_streamed_experts(layer, n_expert, host_res, pinned, [&](int32_t e) { out.push_back(e); });
     return out;
 }
 

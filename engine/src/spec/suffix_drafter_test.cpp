@@ -94,7 +94,34 @@ void bench_reset() {
     }
 }
 
+// High-density windows with >49 number segments. Every separator period
+// and partial final number must keep its phase after trimming old segments.
+void numeric_dense_tail() {
+    constexpr int d0 = 100;
+    auto add_number = [&](std::vector<int32_t>& h, int n) {
+        for (char c : std::to_string(n)) h.push_back(d0 + c - '0');
+    };
+    for (int p=1; p<=8; ++p) {
+        std::vector<int32_t> h, ref;
+        for (int i=0; i<104; ++i) {
+            const int col = i % p, row = i / p;
+            const int value = 200 + 3 * col + row * (col + 1);
+            auto& out = i < 99 ? h : ref;
+            add_number(out, value);
+            out.push_back(900 + col);
+        }
+        for (int partial=0; partial<=2; ++partial) {
+            auto prefix = h;
+            prefix.insert(prefix.end(),ref.begin(),ref.begin()+partial);
+            int32_t out[8]{};
+            const int n = strata::spec::numeric_progression_draft(prefix, d0, 8, out);
+            check(n == 8 && std::equal(out,out+n,ref.begin()+partial), "dense numeric suffix preserves separator phase and pending digits");
+        }
+    }
+}
+
 void unit_tests() {
+    numeric_dense_tail();
     {   // True hash collision, not just a shared home. The first and last
         // terms of trigram_key cancel for the second trigram below.
         static_assert(1134903170ull * 0x9E3779B97F4A7C15ull == (0xb87296d5ull << 1));

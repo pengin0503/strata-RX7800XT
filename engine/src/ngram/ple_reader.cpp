@@ -621,10 +621,8 @@ struct PleReader::Impl {
     uint8_t* slab = nullptr;              // max_inflight slots of 2 pages
     // STRATA_PLE_RAM_NOPIN=1 (opt-in, default OFF): full table resident in non-pinned RAM (0 B SSD I/O during inference).
     uint8_t* ram_table = nullptr;
-    size_t ram_table_bytes = 0;
     // STRATA_PLE_CP2_PATH=<file.ple2> (opt-in, default OFF): 2-bit CP2 table resident in non-pinned RAM (0 B SSD I/O).
     uint8_t* cp2_table = nullptr;
-    size_t cp2_table_bytes = 0;
     uint32_t cp2_dim = 0;
     uint32_t cp2_row_bytes = 0;
     std::vector<uint32_t> free_slots;
@@ -1424,6 +1422,7 @@ struct PleReader::Impl {
         for (;;) {
             // Idle: wait for work. While rows are being asked for, the wait ends in time for a keep-alive read.
             while (!(stop || has_work() || busy())) {
+                if (keep_us <= 0) { cv_work.wait(lk); continue; }
                 const double now = now_us();
                 const double due = keepalive_due(now);
                 if (due < 0) cv_work.wait(lk);
@@ -1475,8 +1474,7 @@ bool PleReader::open(const std::string& path, uint64_t table_offset, uint64_t n_
     impl_->shared = io_thread;
     if (impl_->tickets.capacity() < 64) impl_->tickets.reserve(64);
     if (impl_->queue.capacity() < 64) impl_->queue.reserve(64);
-    impl_->queue_head = 0;
-    impl_->worker_waiting_io = false;
+    // close() has already cleared the cursor and keepalive/worker state.
 
     // STRATA_PLE_CP2_PATH=<file.ple2> (opt-in, default OFF): stream the 2-bit CP2 PLE table once into
     // non-pinned RAM (0 B SSD I/O during inference, zero VirtualLock) and decode on-the-fly in `issue`.
@@ -1599,21 +1597,15 @@ bool PleReader::open(const std::string& path, uint64_t table_offset, uint64_t n_
             // Reuse the existing raw-RAM gather. Never stage FP32 inside PleTable's
             // smaller quantized row buffers or dequantize a second time as Q8_0.
             impl_->ram_table = buf;
-            impl_->ram_table_bytes = static_cast<size_t>(payload_bytes);
             impl_->row_bytes = hdr.row_bytes;
         } else {
             impl_->cp2_table = buf;
-            impl_->cp2_table_bytes = static_cast<size_t>(payload_bytes);
             impl_->cp2_dim = hdr.dim;
             impl_->cp2_row_bytes = hdr.row_bytes;
             impl_->row_bytes = f32_row_bytes;
         }
         impl_->n_rows = hdr.n_vocab;
         impl_->error.clear();
-        impl_->keep_us = 0;
-        impl_->keep_activity.clear(); impl_->last_read_us = 0;
-        impl_->stop = false;
-        impl_->threaded = false;
         reset_stats();
         std::fprintf(stderr, "PleReader: STRATA_PLE_CP2_PATH loaded %.2f GiB (%llu rows, dim=%u) into non-pinned RAM (no row I/O after load)\n",
                      static_cast<double>(payload_bytes) / (1024.0 * 1024.0 * 1024.0),
@@ -1658,12 +1650,7 @@ bool PleReader::open(const std::string& path, uint64_t table_offset, uint64_t n_
 #endif
                 if (ram_loaded) {
                     impl_->ram_table = buf;
-                    impl_->ram_table_bytes = static_cast<size_t>(total_bytes);
                     impl_->error.clear();
-                    impl_->keep_us = 0;
-                    impl_->keep_activity.clear(); impl_->last_read_us = 0;
-                    impl_->stop = false;
-                    impl_->threaded = false;
                     reset_stats();
                     std::fprintf(stderr, "PleReader: STRATA_PLE_RAM_NOPIN=1 loaded %.2f GiB into non-pinned RAM (SSD I/O = 0 B)\n",
                                  static_cast<double>(total_bytes) / (1024.0 * 1024.0 * 1024.0));
@@ -1747,12 +1734,9 @@ bool PleReader::open(const std::string& path, uint64_t table_offset, uint64_t n_
     }
 #endif
     impl_->error.clear();
-    impl_->keep_us = 0;
-    impl_->keep_activity.clear(); impl_->last_read_us = 0;
     impl_->rng = 0x9E3779B97F4A7C15ull ^ (uint64_t) now_us();
     if (impl_->rng == 0) impl_->rng = 1;
     reset_stats();
-    impl_->stop = false;
     impl_->threaded = io_thread;
     if (io_thread) {
         try {
@@ -1819,10 +1803,8 @@ void PleReader::close() {
     m.slab = nullptr;
     free_nopin_ram(m.ram_table);
     m.ram_table = nullptr;
-    m.ram_table_bytes = 0;
     free_nopin_ram(m.cp2_table);
     m.cp2_table = nullptr;
-    m.cp2_table_bytes = 0;
     m.cp2_dim = 0;
     m.cp2_row_bytes = 0;
     std::vector<Job>().swap(m.queue);
@@ -1870,13 +1852,15 @@ bool PleReader::prefetch_resident(const uint32_t* rows, size_t n) {
     std::unique_lock<std::mutex> lk(m.mu, std::defer_lock);
     if (m.shared) lk.lock();
     if (!m.ram_table || !m.error.empty() || !rows || n == 0 || n > 256) return false;
-    m.stats.requests += n;
+    size_t hits = 0;
     for (size_t i = 0; i < n; ++i) {
-        if (rows[i] < m.n_rows) {
-            ++m.stats.cache_hits;
-            prefetch_row_lines(m.ram_table + static_cast<uint64_t>(rows[i]) * m.row_bytes, m.row_bytes);
+        if (const uint8_t* row = ram_row_ptr(rows[i])) {
+            prefetch_row_lines(row, m.row_bytes);
+            ++hits;
         }
     }
+    m.stats.requests += n;
+    m.stats.cache_hits += hits;
     return true;
 }
 
@@ -1907,8 +1891,11 @@ PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_
     if (m.shared) lk.lock();
     const uint32_t id = m.next_ticket++;
     if (m.next_ticket == 0) m.next_ticket = 1;
-    const double now = now_us();
-    const bool rearm = m.keep_activity.issue(now, m.keep_us, m.keep_window_us, m.keep_demand_only);
+    // Only a DirectFile worker can use keepalive. For that worker keep
+    // tracking activity even while disabled: a later set_keepalive can
+    // arm it against an already-active issue window.
+    const double now = m.threaded ? now_us() : 0.0;
+    const bool rearm = m.threaded && m.keep_activity.issue(now, m.keep_us, m.keep_window_us, m.keep_demand_only);
     m.tickets.push_back(TicketSlot{id, 0});
     // After a failed read the reader stays failed (`collect` reports `error` until the next `open`) and its worker has
     // parked (worker_loop). A ticket queued now would never be read and `collect` would wait for it for ever, so it
@@ -2101,7 +2088,7 @@ PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_
         joined.flight = nullptr;  // nothing for the guard to access after unlocking
     };
     const bool has_jobs = n_jobs > 0;
-    if (has_jobs) m.keep_activity.demand(now);
+    if (has_jobs && m.threaded) m.keep_activity.demand(now);
     const bool wake_io = has_jobs && m.worker_waiting_io;
     if (m.threaded) {
         // Any backend can fail before posting its wake. Keep rollback

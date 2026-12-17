@@ -63,36 +63,31 @@ struct ColFit {
 bool fit_column(const long long* v, int t, ColFit& f) noexcept {
     if (v == nullptr || t < 3 || t > 8) return false;
     long long lvl[4][8];
-    int len[4];
-    for (int i = 0; i < t; ++i) lvl[0][i] = v[i];
-    len[0] = t;
-    for (int k = 1; k < 4; ++k) {
-        len[k] = std::max(0, len[k - 1] - 1);
-        for (int i = 0; i < len[k]; ++i) {
-            const long long a = lvl[k - 1][i + 1];
-            const long long b = lvl[k - 1][i];
-            if ((b < 0 && a > std::numeric_limits<long long>::max() + b) ||
-                (b > 0 && a < std::numeric_limits<long long>::min() + b)) {
-                return false;
-            }
-            lvl[k][i] = a - b;
-        }
-    }
+    std::copy_n(v, t, lvl[0]);
     for (int deg = 0; deg < 4; ++deg) {
-        const int need = deg == 0 ? 3 : deg + 2;   // samples needed so that the deg-th difference is confirmed twice
-        if (t < need || len[deg] < 2) continue;
+        const int n = t - deg;
+        const int need = deg == 0 ? 3 : deg + 2;
+        if (t < need || n < 2) break;
         bool constant = true;
-        for (int i = 1; i < len[deg]; ++i) {
-            if (lvl[deg][i] != lvl[deg][0]) {
-                constant = false;
-                break;
-            }
+        for (int i = 1; i < n; ++i) {
+            if (lvl[deg][i] != lvl[deg][0]) { constant = false; break; }
         }
-        if (!constant) continue;
-        f.ok = true;
-        f.deg = deg;
-        for (int k = 0; k <= deg; ++k) f.tab[k] = lvl[k][len[k] - 1];
-        return true;
+        if (constant) {
+            // All higher differences would be zero, including for extreme
+            // signed values, so the old higher-level overflow checks agree.
+            f.ok = true;
+            f.deg = deg;
+            for (int k = 0; k <= deg; ++k) f.tab[k] = lvl[k][t - k - 1];
+            return true;
+        }
+        if (deg == 3) break;
+        for (int i = 0; i + 1 < n; ++i) {
+            const long long a = lvl[deg][i + 1];
+            const long long b = lvl[deg][i];
+            if ((b < 0 && a > std::numeric_limits<long long>::max() + b) ||
+                (b > 0 && a < std::numeric_limits<long long>::min() + b)) return false;
+            lvl[deg + 1][i] = a - b;
+        }
     }
     return false;
 }
@@ -161,7 +156,12 @@ int match_plain(const uint32_t* pos, int n_pos, const TokAt& tok_at, size_t cur,
     last_match = best_len;
     int k = 0;
     // The continuation may run into the current suffix (periodic text); reading history up to `cur` is valid.
-    for (size_t q = best_end + 1; q <= cur && k < max_k; ++q) out[k++] = tok_at(q);
+    if (history) {
+        k = static_cast<int>(std::min(static_cast<size_t>(max_k), cur - best_end));
+        std::memmove(out, history + best_end + 1, static_cast<size_t>(k) * sizeof(int32_t));
+    } else {
+        for (size_t q = best_end + 1; q <= cur && k < max_k; ++q) out[k++] = tok_at(q);
+    }
     // Shelf-style cyclic continuation. Only repeat a fully observed period
     // following a strong matching suffix, never pending neural tokens.
     if (repeat_committed && k < max_k && best_len >= kPeriodicMinMatch && k >= 2 &&
@@ -224,31 +224,26 @@ int numeric_progression_draft_span(const int32_t* h, int n, int d0, int max_k, i
     auto isd = [d0](int32_t t) noexcept { return t >= d0 && t <= d0 + 9; };
     const int W = std::min(n, kNumWindow);
 
-    // Low-latency fast-path: a progression needs >= 4 number segments (hence >= 4 digit tokens);
-    // skip segment-buffer construction on non-numeric prose/code.
-    int digit_cnt = 0;
-    for (int i = n - W; i < n; ++i) {
-        if (isd(h[i]) && ++digit_cnt >= 4) break;
-    }
-    if (digit_cnt < 4) return 0;
-
-    // Only number spans are needed. The gap up to the next number
-    // (or the end) describes its separator. As before, omit a possible
-    // partial number at the left boundary of the sliding window.
-    Seg segs[kNumWindow / 2];
+    // Only the last six samples per column and the last three periods
+    // of separators are observable. Keep 48 complete numbers plus a
+    // possible partial last number. Renumbering rotates all column
+    // indices together and leaves each separator/sample pairing intact.
+    constexpr int kSamples = 6, kColumns = 8, kKeep = kSamples * kColumns + 1;
+    Seg segs[kKeep];
     int m = 0;
-    for (int i = n - W; i < n;) {
-        while (i < n && !isd(h[i])) ++i;
-        const int start = i;
-        while (i < n && isd(h[i])) ++i;
-        if (start != n - W && start < n) segs[m++] = {start, i};
+    const int lo = n - W;
+    for (int end = n; end > lo && m < kKeep;) {
+        while (end > lo && !isd(h[end - 1])) --end;
+        int start = end;
+        while (start > lo && isd(h[start - 1])) --start;
+        if (start == lo) break;  // same treatment of a left-edge partial number
+        segs[m++] = {start, end};
+        end = start;
     }
     if (m < 4) return 0;
+    std::reverse(segs, segs + m);
     const bool ends_num = segs[m - 1].e == n;
     const int kn = ends_num ? m - 1 : m;
-    // A fit reads at most six samples from each of at most eight
-    // columns. Preserve absolute column indices for incomplete rows.
-    constexpr int kSamples = 6, kColumns = 8;
     long long val[kColumns * kSamples];
     const int first = std::max(0, kn - kColumns * kSamples);
     for (int i = first; i < kn; ++i) {
@@ -718,6 +713,11 @@ int SuffixDrafter::propose_after(const int32_t* extra, int n_extra, int max_k, i
         if (safe_extra == 0) {
             nn = numeric_progression_draft_span(hist_.data() + (n0 - w), static_cast<int>(w),
                                                 digit0_, std::min(max_k, 16), nb);
+        } else if (static_cast<size_t>(safe_extra) >= w) {
+            // This tail is already contiguous: no stack staging when
+            // all live numeric samples come from the pending span.
+            nn = numeric_progression_draft_span(extra + (static_cast<size_t>(safe_extra) - w),
+                                                static_cast<int>(w), digit0_, std::min(max_k, 16), nb);
         } else {
             int32_t tail[kNumWindow];
             const size_t start = total - w;

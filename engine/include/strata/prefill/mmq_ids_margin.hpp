@@ -18,6 +18,20 @@
 
 namespace strata::prefill::mmq {
 
+// One live prefill invocation only. The storage can borrow expert
+// slots, so the fact it was initialized never survives re-entry.
+struct IdentityDemand {
+    bool written = false;
+
+    template<class Launch>
+    void need(bool available, Launch&& init) {
+        if (available && !written) {
+            init();
+            written = true;
+        }
+    }
+};
+
 /// The widest MMQ column tile: ggml-cuda's mul_mat_q_switch_J tries J = 8 .. 128 in steps of 8.
 constexpr int kMmqTileColsMax = 128;
 constexpr int kMmqTileColsStep = 8;

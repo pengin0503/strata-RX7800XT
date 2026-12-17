@@ -292,8 +292,7 @@ def _compress_html(text: str) -> str | None:
     return "[HTML text extracted (context_compress BETA)]\n" + extracted
 
 
-def _compress_diff(text: str) -> str | None:
-    lines = text.splitlines()
+def _compress_diff(text: str, lines: list[str]) -> str | None:
     if len(lines) <= 200:
         return None
     if not ("diff --git " in text or ("--- a/" in text and "+++ b/" in text)):
@@ -334,45 +333,45 @@ def _compress_diff(text: str) -> str | None:
     return "\n".join(out)
 
 
-def _compress_search(text: str) -> str | None:
-    lines = text.splitlines()
-    if len(lines) < 40:
+def _compress_search(lines: list[str]) -> str | None:
+    n = len(lines)
+    if n < 40:
         return None
-    parsed = [_SEARCH_LINE_RE.match(line) for line in lines]
-    matches = sum(1 for m in parsed if m is not None)
-    if matches < int(len(lines) * 0.6):
-        return None
-
-    groups: dict[str, list[str]] = {}
-    order: list[str] = []
+    needed = int(n * 0.6)
+    max_misses = n - needed
+    counts: dict[str, int] = {}
+    visible: dict[str, list[str]] = {}
     trailing: list[str] = []
-    for line, m in zip(lines, parsed):
+    for line in lines:
+        m = _SEARCH_LINE_RE.match(line)
         if m is None:
-            if line.strip():
+            max_misses -= 1
+            if max_misses < 0:
+                return None
+            if len(trailing) < 5 and line.strip():
                 trailing.append(line)
             continue
-        path, lineno, content = m.group(1), m.group(2), m.group(3)
-        if path not in groups:
-            groups[path] = []
-            order.append(path)
-        groups[path].append(f"{lineno}:{content}")
+        path = m.group(1)
+        count = counts.get(path, 0)
+        counts[path] = count + 1
+        if count == 0 and len(visible) < 40:
+            visible[path] = []
+        if count < 15 and path in visible:
+            visible[path].append(f"{m.group(2)}:{m.group(3)}")
 
     out: list[str] = []
-    for path in order[:40]:
-        hits = groups[path]
+    for path, hits in visible.items():
         out.append(f"## {path}")
-        out.extend(hits[:15])
-        if len(hits) > 15:
-            out.append(f"[... {len(hits) - 15} more matches in {path}]")
-    if len(order) > 40:
-        out.append(f"[... {len(order) - 40} more files omitted (context_compress BETA)]")
-    if trailing:
-        out.extend(trailing[:5])
+        out.extend(hits)
+        if counts[path] > 15:
+            out.append(f"[... {counts[path] - 15} more matches in {path}]")
+    if len(counts) > 40:
+        out.append(f"[... {len(counts) - 40} more files omitted (context_compress BETA)]")
+    out.extend(trailing)
     return "\n".join(out)
 
 
-def _compress_log(text: str) -> str | None:
-    lines = text.splitlines()
+def _compress_log(lines: list[str]) -> str | None:
     n = len(lines)
     if n < 60:
         return None
@@ -464,11 +463,18 @@ def compress_text(text: str, mode: str, tool_name: str | None = None) -> str:
     cur = _lossless(text)
     if mode == TOOL and len(cur) >= _MIN_LOSSY_CHARS:
         if not (len(cur) <= _ERROR_PROTECT_MAX_CHARS and _looks_like_error(cur)):
-            for fn in (_compress_diff, _compress_html, _compress_search, _compress_log, _compress_plain):
-                candidate = fn(cur)
-                if candidate is not None:
-                    cur = candidate
-                    break
+            lines = cur.splitlines()
+            candidate = _compress_diff(cur, lines)
+            if candidate is None:
+                candidate = _compress_html(cur)
+            if candidate is None:
+                candidate = _compress_search(lines)
+            if candidate is None:
+                candidate = _compress_log(lines)
+            if candidate is None:
+                candidate = _compress_plain(cur)
+            if candidate is not None:
+                cur = candidate
 
     saved = len(text) - len(cur)
     if saved <= 0 or (saved < _MIN_SAVINGS_CHARS and len(cur) > int(len(text) * 0.95)):
@@ -501,10 +507,11 @@ def _resolve_tool_names(messages: list[dict[str, Any]]) -> list[str | None]:
             if not isinstance(call, dict):
                 continue
             cid = call.get("_call_id")
-            fn = call.get("function")
-            tname = fn.get("name") if isinstance(fn, dict) else None
-            if isinstance(cid, str) and cid and isinstance(tname, str) and tname:
-                by_id[cid] = tname
+            if isinstance(cid, str) and cid:
+                fn = call.get("function")
+                tname = fn.get("name") if isinstance(fn, dict) else None
+                if isinstance(tname, str) and tname:
+                    by_id[cid] = tname
 
     resolved: list[str | None] = [None] * len(messages)
     i = 0
@@ -518,19 +525,24 @@ def _resolve_tool_names(messages: list[dict[str, Any]]) -> list[str | None]:
             j += 1
         # _order_chat_tool_results / _order_tool_results drop _call_id after aligning each tool run
         # positionally with the preceding assistant turn's tool_calls.
-        run_calls: list[str | None] = []
+        groups = []
+        remaining = j - i
         k = i - 1
         while k >= 0 and isinstance(messages[k], dict) and messages[k].get("role") == "assistant":
             calls = messages[k].get("tool_calls")
-            if isinstance(calls, list):
-                prefix: list[str | None] = []
+            if isinstance(calls, list) and calls:
+                remaining -= len(calls)
+                if remaining < 0:
+                    break
+                groups.append(calls)
+            k -= 1
+        run_calls: list[str | None] = []
+        if remaining == 0:
+            for calls in reversed(groups):
                 for call in calls:
                     fn = call.get("function") if isinstance(call, dict) else None
                     tname = fn.get("name") if isinstance(fn, dict) else None
-                    prefix.append(tname if isinstance(tname, str) and tname else None)
-                run_calls[:0] = prefix
-            k -= 1
-        positional_ok = len(run_calls) == (j - i)
+                    run_calls.append(tname if isinstance(tname, str) and tname else None)
         for offset, idx in enumerate(range(i, j)):
             msg = messages[idx]
             cid = msg.get("_call_id")
@@ -538,7 +550,7 @@ def _resolve_tool_names(messages: list[dict[str, Any]]) -> list[str | None]:
                 resolved[idx] = by_id[cid]
             elif isinstance(msg.get("name"), str) and msg["name"]:
                 resolved[idx] = msg["name"]
-            elif positional_ok:
+            elif run_calls:
                 resolved[idx] = run_calls[offset]
         i = j
     return resolved
@@ -651,7 +663,7 @@ def compress_messages(
                 "chars_after": 0,
                 "watermark_index": start_idx,
             }
-        tool_names = _resolve_tool_names(messages)
+        tool_names = None
         out: list[dict[str, Any]] = []
         compressed = 0
         chars_before = 0
@@ -660,10 +672,14 @@ def compress_messages(
             if idx < start_idx or not isinstance(msg, dict) or msg.get("role") != "tool":
                 out.append(msg)
                 continue
-            tname = tool_names[idx]
             content = msg.get("content")
             if isinstance(content, str):
-                new_text = compress_text(content, eff_mode, tname)
+                if len(content) < _MIN_COMPRESS_CHARS:
+                    out.append(msg)
+                    continue
+                if tool_names is None:
+                    tool_names = _resolve_tool_names(messages)
+                new_text = compress_text(content, eff_mode, tool_names[idx])
                 if new_text != content:
                     compressed += 1
                     chars_before += len(content)
@@ -675,9 +691,11 @@ def compress_messages(
                 new_parts: list[Any] = []
                 changed = False
                 for part in content:
-                    if isinstance(part, dict) and part.get("type") == "text" and isinstance(part.get("text"), str):
-                        orig = part["text"]
-                        new_text = compress_text(orig, eff_mode, tname)
+                    orig = part.get("text") if isinstance(part, dict) and part.get("type") == "text" else None
+                    if isinstance(orig, str) and len(orig) >= _MIN_COMPRESS_CHARS:
+                        if tool_names is None:
+                            tool_names = _resolve_tool_names(messages)
+                        new_text = compress_text(orig, eff_mode, tool_names[idx])
                         if new_text != orig:
                             changed = True
                             compressed += 1

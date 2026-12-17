@@ -536,6 +536,14 @@ __global__ void STRATA_KVS_LB(256, 4) ring_kernel(int32_t* table, long long n_bl
         table[i] = (int32_t) (i % n_slots);
 }
 
+#if defined(__HIPCC__) && defined(__linux__)
+__global__ void STRATA_KVS_LB(256, 4) identity_table_kernel(int32_t* table, int64_t count) {
+    int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const int64_t stride = (int64_t) gridDim.x * blockDim.x;
+    for (; i < count; i += stride) table[i] = (int32_t) i;
+}
+#endif
+
 void validate_map_ptrs(const KvStreamMap& m, const char* what) {
     if (!m.page_table || !m.slot_block || !m.slot_stamp || !m.slot_ref || !m.ctl || !m.miss_block || !m.miss_slot ||
         m.n_blocks <= 0 || m.n_slots <= 0) {
@@ -685,6 +693,15 @@ void kv_ring_table(int32_t* page_table, int64_t n_blocks, int64_t n_slots, void*
 #endif
     check("ring table");
 }
+
+#if defined(__HIPCC__) && defined(__linux__)
+bool kv_identity_table(int32_t* page_table, int64_t n_blocks, void* stream) {
+    if (!page_table || n_blocks <= 0 || n_blocks > INT32_MAX || !stream) return false;
+    const auto blocks = (unsigned) std::min<int64_t>((n_blocks + 255) / 256, kRx7800XtCopyBlocks);
+    identity_table_kernel<<<blocks, 256, 0, (cudaStream_t) stream>>>(page_table, n_blocks);
+    return cudaGetLastError() == cudaSuccess;
+}
+#endif
 
 void kv_ring_restore(const QsaAttnPools& slots, const KvHostPools& host, int fmt, int64_t b0, int64_t b1,
                      int64_t n_slots, const QsaShapes& s, void* stream) {

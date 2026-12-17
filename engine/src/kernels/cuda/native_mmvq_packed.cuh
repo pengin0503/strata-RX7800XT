@@ -895,7 +895,7 @@ constexpr int swift_pack_rows_per_block = 4;
 __global__ __launch_bounds__(128) void swift_q6_pack_rows_kernel(uint32_t* words) {
     constexpr int nw = swift_q6_pack::row_bytes / 4;
     static_assert(swift_q6_pack::vocab % swift_pack_rows_per_block == 0);
-    __shared__ uint32_t raw[swift_pack_rows_per_block][nw];
+    __shared__ __align__(16) uint32_t raw[swift_pack_rows_per_block][nw];
     const int group = int(threadIdx.x) >> 5, lane = int(threadIdx.x) & 31;
     auto* dst = words + (blockIdx.x * swift_pack_rows_per_block + group) * nw;
     // Each row is disjoint. The one barrier freezes all original blocks

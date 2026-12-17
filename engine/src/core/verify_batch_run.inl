@@ -37,31 +37,24 @@ bool Verifier::stage_batch(const int* rows, int S, int hbase, const int32_t* tok
         return false;
     const Clock::time_point t0 = Clock::now();
     const QsaShapes s = shapes_of(g);
-    int32_t* const pk = h_pos_ + (size_t) max_t_ * g.n_head;
-    int32_t* const pi = pk + (size_t) max_t_ * g.n_head_kv;
     for (int t = 0; t < S; ++t) {
         h_tok_[t] = tokens[t];
         qsa_step_fill(h_step_ + t * kStepCount, pos[t], s);
-        const int32_t pos_t = (int32_t) pos[t];
-        std::fill_n(h_pos_ + (size_t) t * (size_t) g.n_head, (size_t) g.n_head, pos_t);
-        std::fill_n(pk + (size_t) t * (size_t) g.n_head_kv, (size_t) g.n_head_kv, pos_t);
-        std::fill_n(pi + (size_t) t * (size_t) g.idx_q_heads, (size_t) g.idx_q_heads, pos_t);
+        stage_verify_rope_positions(h_pos_, max_t_, t, g.n_head, g.n_head_kv, g.idx_q_heads, (int32_t) pos[t]);
     }
     if (ss_->ple.ready() && ple_stage()) {
         const bool batch_prefetch = env_on("STRATA_PLE_BATCH_PREFETCH");
         uint32_t local_ple_rows[kVerifyMaxT * PLE_N_HEADS];
         uint32_t* ple_rows = deferred_ple_rows ? deferred_ple_rows : local_ple_rows;
+        int32_t prev[2 * kVerifyMaxT];
         for (int t = 0; t < S; ++t) {
             const SessionState& sx = *slots_[(size_t) rows[t]];
-            int32_t prev[2] = {sx.ple_prev[0], sx.ple_prev[1]};
-            if (t > 0 && rows[t] == rows[t - 1]) {
-                prev[0] = t > 1 && rows[t - 2] == rows[t] ? tokens[t - 2] : sx.ple_prev[1];
-                prev[1] = tokens[t - 1];
-            }
-            ngram_rows(&tokens[t], prev, 1, ss_->ple.consts, ple_rows + t * PLE_N_HEADS);
-            if (!batch_prefetch) ss_->ple.table->prefetch_rows(ple_rows + t * PLE_N_HEADS);
+            const bool follows = t > 0 && rows[t] == rows[t - 1];
+            prev[2*t] = !follows ? sx.ple_prev[0] : t > 1 && rows[t - 2] == rows[t] ? tokens[t - 2] : sx.ple_prev[1];
+            prev[2*t+1] = follows ? tokens[t - 1] : sx.ple_prev[1];
         }
-        if (batch_prefetch) ss_->ple.table->prefetch_batch(ple_rows, (size_t) S);
+        ss_->ple.table->prefetch_verify_window(tokens, (size_t) S, prev, ss_->ple.consts, ple_rows,
+                                               PlePredecessors::PerToken, batch_prefetch);
         if (!deferred_ple_rows && !ss_->ple.table->gather_batch(ple_rows, (size_t) S, h_ple_, err)) return false;
     }
     // Only batch_launch queues an immediate commit graph. Deferred windows

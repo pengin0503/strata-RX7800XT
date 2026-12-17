@@ -1,6 +1,8 @@
 // src/kernels/cuda/elementwise.cu - P2.S5 + PR #19 W2-04: Wave32-tuned glue kernels.
 #include "strata/kernels/elementwise.hpp"
 #include "strata/kernels/mapped_copy_grid.hpp"
+#include "strata/kernels/swift_verify_positions.hpp"
+#include "strata/kernels/qsa.hpp"
 #include "strata/kernels/dp4a.hpp"
 
 #include "strata/kernels/bf16_bits.hpp"
@@ -460,6 +462,22 @@ copy_i32_from_mapped_kernel(int32_t* __restrict__ dst, const volatile int32_t* s
         dst[i] = src[i];
 }
 
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+__global__ void STRATA_EW_LAUNCH_BOUNDS(32, 4)
+copy_swift_verify_packet_kernel(SwiftVerifyPositions layout,
+                               int32_t* tok, const volatile int32_t* mapped_tok,
+                               int32_t* step, const volatile int32_t* mapped_step, int32_t* pos) {
+    static_assert(kStepCount == 4 && kStepPos == 0);
+    const int row = blockIdx.x, lane = threadIdx.x;
+    const int off = row * kStepCount + lane;
+    const int32_t word = lane < kStepCount ? mapped_step[off] : 0;
+    if (lane < kStepCount) step[off] = word;
+    if (lane == 0 && tok) tok[row] = mapped_tok[row];
+    const int32_t cell = __shfl_sync(kWarpFullMask, word, 0);
+    layout.write(pos, row, lane, cell);
+}
+#endif
+
 struct MappedCopies { MappedCopy c[8]; };
 
 __device__ __forceinline__ void copy_mapped_range(MappedCopy c, int64_t i0, int64_t st) {
@@ -656,6 +674,19 @@ void copy_i32_from_mapped(int32_t* dst, const int32_t* src, int64_t n, void* str
         dst, (const volatile int32_t*) src, n);
     check_launch("copy_i32_from_mapped");
 }
+
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+void copy_swift_verify_packet(int rows, int pitch, int32_t* tok, const int32_t* mapped_tok,
+                              int32_t* step, const int32_t* mapped_step, int32_t* pos, void* stream) {
+    if (rows <= 0 || rows > pitch || pitch > 32 || (tok && !mapped_tok) || !step || !mapped_step || !pos) {
+        std::fprintf(stderr, "copy_swift_verify_packet: bad staging arguments\n");
+        std::exit(1);
+    }
+    copy_swift_verify_packet_kernel<<<(unsigned) rows, 32, 0, (cudaStream_t) stream>>>(
+        {pitch}, tok, mapped_tok, step, mapped_step, pos);
+    check_launch("copy_swift_verify_packet");
+}
+#endif
 
 void copy_from_mapped_multi(const MappedCopy* copies, int n, void* stream) {
     if (n <= 0 || copies == nullptr) return;

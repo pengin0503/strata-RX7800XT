@@ -1,6 +1,9 @@
 #pragma once
 
 #include "strata/kernels/elementwise.hpp"
+#include "strata/kernels/swift_verify_positions.hpp"
+
+#include <algorithm>
 
 #include <cstddef>
 #include <cstdint>
@@ -74,6 +77,16 @@ inline void copy_tail_snapshots(const int* rows, int first, int end, int64_t lay
         if (n == 8) flush();
     }
     flush();
+}
+
+// The fallback retains all three host planes. A compact verifier does
+// not allocate them; it expands the step's position directly on-device.
+inline void stage_verify_rope_positions(int32_t* dst, int64_t pitch, int64_t row,
+                                        int64_t nh, int64_t nkv, int64_t iq, int32_t cell) {
+    if (!dst) return;
+    std::fill_n(dst + row * nh, nh, cell);
+    std::fill_n(dst + pitch * nh + row * nkv, nkv, cell);
+    std::fill_n(dst + pitch * (nh + nkv) + row * iq, iq, cell);
 }
 
 // Launch once on the original input stream. On branched graphs the token

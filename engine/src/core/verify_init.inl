@@ -450,10 +450,17 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     };
 #endif
     swift_no_qsa_tail_ = false;
+    swift_compact_positions_ = false;
 #if defined(__linux__) && defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
     if (env_opt_bool("STRATA_SWIFT_QSA_SELF_NO_SNAPSHOT") == 1 &&
         strata::kernels::cpu::is_swift_iq3_xxs(strata::kernels::cpu::expert_layout(), g)) {
         swift_no_qsa_tail_ = is_gfx1101();
+        (void) cudaGetLastError();
+    }
+    if (env_opt_bool("STRATA_SWIFT_VERIFY_POS_COMPACT") == 1 && lb_ == 0 && le_ == g.n_layers &&
+        !hand_in_ && !hand_out_ && T <= 32 && strata::kernels::SwiftVerifyPositions::matches(NH, NKV, IQ) &&
+        strata::kernels::cpu::is_swift_iq3_xxs(strata::kernels::cpu::expert_layout(), g)) {
+        swift_compact_positions_ = is_gfx1101();
         (void) cudaGetLastError();
     }
 #endif
@@ -472,7 +479,8 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         auto carve_mapped = [&](MappedBump& mb) {
             mb.take(T * 4, h_tok_, m_tok_);
             mb.take(T * strata::kernels::kStepCount * 4, h_step_, m_step_);
-            mb.take(T * (NH + NKV + IQ) * 4, h_pos_, m_pos_);
+            if (!swift_compact_positions_) mb.take(T * (NH + NKV + IQ) * 4, h_pos_, m_pos_);
+            else h_pos_ = m_pos_ = nullptr;
             mb.take(verify_commit_word_count(T, ple_history_log_) * 4 + 16, h_commit_, m_commit_);
             mb.take(T * N * 4, h_ple_, m_ple_);
             mb.take(T * 4 + 16, h_out_, m_out_);

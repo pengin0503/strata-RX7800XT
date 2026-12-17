@@ -71,15 +71,8 @@ void Verifier::pl_stage(int T, const int32_t* tokens, int64_t pos0, const int32_
     SessionState& ss = *ss_;
     fl_ple_ = ss.ple.ready() && ple_stage();
     if (fl_ple_) {
-        const bool batch_prefetch = env_on("STRATA_PLE_BATCH_PREFETCH");
-        int32_t prev[2] = {ple_prev[0], ple_prev[1]};
-        for (int t = 0; t < T; ++t) {
-            ngram_rows(&tokens[t], prev, 1, ss.ple.consts, pl_ple_rows_.data() + t * PLE_N_HEADS);
-            prev[0] = prev[1];
-            prev[1] = tokens[t];
-            if (!batch_prefetch) ss.ple.table->prefetch_rows(pl_ple_rows_.data() + t * PLE_N_HEADS);
-        }
-        if (batch_prefetch) ss.ple.table->prefetch_batch(pl_ple_rows_.data(), (size_t) T);
+        ss.ple.table->prefetch_verify_window(tokens, (size_t) T, ple_prev, ss.ple.consts, pl_ple_rows_.data(),
+                                              PlePredecessors::Chained, env_on("STRATA_PLE_BATCH_PREFETCH"));
     }
     pl_prev_[0] = ple_prev[0];
     pl_prev_[1] = ple_prev[1];

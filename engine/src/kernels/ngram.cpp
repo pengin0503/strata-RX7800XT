@@ -38,6 +38,7 @@
 #include <new>
 #include <thread>
 #include <vector>
+#include <utility>
 #include <stdexcept>
 
 #if defined(__AVX512F__) || defined(__AVX2__) || defined(__AVX__) || defined(__F16C__) || defined(__BMI2__)
@@ -1037,6 +1038,32 @@ void PleTable::prefetch_batch(const uint32_t* rows, size_t n_tokens) {
     }
     // Keep the original mmap, oversized window and full-store behavior.
     for (size_t t = 0; t < n_tokens; ++t) prefetch_rows(rows + t * PLE_N_HEADS);
+}
+
+void PleTable::prefetch_verify_window(const int32_t* tokens, size_t n, const int32_t* prev,
+                                      const PleConsts& c, uint32_t* rows, PlePredecessors mode, bool batch) {
+    if (!tokens || !prev || !rows || !n || n > std::numeric_limits<size_t>::max() / PLE_N_HEADS) return;
+    const PleRowHash hash(c);
+    const auto visit = [&](auto predecessors) {
+        for (size_t t = 0; t < n; ++t) {
+            const auto [older, recent] = predecessors(t);
+            auto* dst = rows + t * PLE_N_HEADS;
+            hash.rows(tokens[t], older, recent, dst);
+            if (!batch) prefetch_rows(dst);
+        }
+    };
+    if (mode == PlePredecessors::Chained) {
+        int32_t older = prev[0], recent = prev[1];
+        visit([&](size_t t) {
+            const std::pair<int32_t, int32_t> pair{older, recent};
+            older = recent;
+            recent = tokens[t];
+            return pair;
+        });
+    } else {
+        visit([&](size_t t) { return std::pair<int32_t, int32_t>{prev[2*t], prev[2*t+1]}; });
+    }
+    if (batch) prefetch_batch(rows, n);
 }
 
 void PleTable::close() {

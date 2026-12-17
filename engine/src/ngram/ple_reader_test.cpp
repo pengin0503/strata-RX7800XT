@@ -14,8 +14,10 @@
 #include "strata/platform/direct_file.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
+#include <climits>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -876,8 +878,37 @@ void contiguous_keys_match_ordered_oracle() {
     std::printf("contiguous PLE key parity: %zu tokens, 9 configurations, 4 boundary sizes\n", n);
 }
 
+// Native verifier windows must use the same ordered hash keys, including
+// independent slot groups and the sentinel boundary cases.
+void verifier_ple_window_keys() {
+    const k::PleConsts c = k::ple_artifact_consts();
+    k::PleTable table; // unopened: no I/O, exercise the production staging call
+    std::mt19937 rng(0xa861c2u);
+    const std::array<int32_t, 7> sample{0, 1, k::PLE_EOS_TOKEN_ID, -1, INT32_MIN, INT32_MAX, 248319};
+    for (size_t n = 1; n <= 32; ++n) for (int trial = 0; trial < 160; ++trial) {
+        std::vector<int32_t> tok(n), prev(n * 2);
+        for (auto& v : tok) v = sample[rng() % sample.size()];
+        for (auto& v : prev) v = sample[rng() % sample.size()];
+        for (const bool chained : {false, true}) for (const bool batch : {false, true}) {
+            std::vector<uint32_t> want(n * k::PLE_N_HEADS), got(want.size() + 2, 0xbeefu);
+            int32_t rolling[]{prev[0], prev[1]};
+            for (size_t i = 0; i < n; ++i) {
+                k::ngram_rows(tok.data() + i, chained ? rolling : prev.data() + 2 * i, 1, c,
+                              want.data() + i * k::PLE_N_HEADS);
+                rolling[0] = rolling[1];
+                rolling[1] = tok[i];
+            }
+            table.prefetch_verify_window(tok.data(), n, prev.data(), c, got.data() + 1,
+                                         chained ? k::PlePredecessors::Chained : k::PlePredecessors::PerToken, batch);
+            CHECK(got.front() == 0xbeefu && got.back() == 0xbeefu &&
+                  std::equal(want.begin(), want.end(), got.begin()+1), "verify PLE hash or bounds changed");
+        }
+    }
+}
+
 void all_formats_round_trip(const std::string& dir) {
     contiguous_keys_match_ordered_oracle();
+    verifier_ple_window_keys();
     ple_files_are_told_from_model_shards(dir);     // #6026: which --ple-gguf files stay out of the dense shard list
     bf16_widening_is_exact();                      // BF16's own claim: a shift, exact for every pattern
     bad_sizes_are_refused(dir);

@@ -177,6 +177,7 @@ void bf16_dequant_row(const uint8_t* row, float* out160);
 /// reads (311 -> 1,575 us per token, bench/results/2026-09-23-p2-ssd-direct). Direct mode drops its own mapping
 /// after the header parse; nothing else in the process may hold one.
 enum class PleIo { Direct, Mmap };
+enum class PlePredecessors { Chained, PerToken };
 
 struct PleIoOptions {
     PleIo mode = PleIo::Direct;
@@ -218,6 +219,11 @@ public:
     /// Coalesce the missing keys of a bounded token window into one Direct reader ticket.
     /// Existing exact prefetches remain valid; larger/full windows use the per-token fallback.
     void prefetch_batch(const uint32_t* rows, size_t n_tokens);
+    /// Hash one verifier window, preparing its modulus table once. Chained
+    /// uses a two-token seed; PerToken uses two predecessors per token.
+    /// Prefetch in the original per-token order or as one coalesced window.
+    void prefetch_verify_window(const int32_t* tokens, size_t n_tokens, const int32_t* prev,
+                                const PleConsts& c, uint32_t* rows, PlePredecessors mode, bool batch);
     void wait_prefetches();
     /// Plan v0.3 P5: the rows of `n_tokens` tokens (16 each, `rows` token-major) into `out` (NG_N_EMBD floats per token),
     /// as ONE reader request - page dedupe and sort across the whole batch, the reader's full queue depth.  Not

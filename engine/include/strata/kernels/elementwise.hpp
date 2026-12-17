@@ -150,6 +150,13 @@ bool doorbell_wait_payload(const uint32_t* h_seq, const float* h_x, int64_t n, c
 /// Plan v0.3 P3: copy `n` int32 from mapped pinned host memory into device memory with a kernel (the QSA
 /// per-token step and positions), instead of a host-to-device memcpy node in the middle of a layer.
 void copy_i32_from_mapped(int32_t* dst, const int32_t* src, int64_t n, void* stream);
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+/// Reconstruct Swift's RoPE position planes from the mapped four-word
+/// QSA step, fusing that transfer and the optional token IDs in one launch.
+void copy_swift_verify_packet(int rows, int pitch, int32_t* tok, const int32_t* mapped_tok,
+                              int32_t* step, const int32_t* mapped_step, int32_t* pos, void* stream);
+#endif
+
 // One 256-thread block per 1024 words, up to 32 blocks per copy. Scalar
 // tails use the same grid-stride loop as the rectangular launch. The last
 // exclusive end can reach 256, so byte-sized offsets are insufficient.

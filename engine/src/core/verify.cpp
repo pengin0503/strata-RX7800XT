@@ -222,15 +222,8 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     if (do_ple && T > kVerifyLongT) { err = "verify: PLE window exceeds kVerifyLongT"; return false; }
     uint32_t ple_rows[kVerifyLongT * PLE_N_HEADS];
     if (do_ple) {
-        const bool batch_prefetch = env_on("STRATA_PLE_BATCH_PREFETCH");
-        int32_t prev[2] = {ss.ple_prev[0], ss.ple_prev[1]};
-        for (int t = 0; t < T; ++t) {
-            ngram_rows(&tokens[t], prev, 1, ss.ple.consts, ple_rows + t * PLE_N_HEADS);
-            prev[0] = prev[1];
-            prev[1] = tokens[t];
-            if (!batch_prefetch) ss.ple.table->prefetch_rows(ple_rows + t * PLE_N_HEADS);
-        }
-        if (batch_prefetch) ss.ple.table->prefetch_batch(ple_rows, (size_t) T);
+        ss.ple.table->prefetch_verify_window(tokens, (size_t) T, ss.ple_prev, ss.ple.consts, ple_rows,
+                                              PlePredecessors::Chained, env_on("STRATA_PLE_BATCH_PREFETCH"));
         if (strata::core::is_mtp_expert_prefetch_enabled()) {
             static std::atomic<bool> logged_mtp_pf{false};
             if (!logged_mtp_pf.exchange(true, std::memory_order_relaxed)) {
@@ -810,6 +803,11 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     // Only a successfully completed replay counts. Captured but unused
     // variants, errors and the recursive megakernel retry above do not.
     if (!pre) {
+        if (swift_compact_positions_) {
+            static std::atomic<bool> noted{false};
+            if (!noted.load(std::memory_order_relaxed) && !noted.exchange(true, std::memory_order_relaxed))
+                std::fprintf(stderr, "strata verify: Swift compact input packet replayed (rows=%d)\n", T);
+        }
         if (replay_heads_.omitted_qsa_tail()) {
             static std::atomic<bool> noted{false};
             if (!noted.load(std::memory_order_relaxed) && !noted.exchange(true, std::memory_order_relaxed))

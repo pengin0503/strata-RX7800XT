@@ -52,6 +52,26 @@ void copy_from_mapped_multi(const MappedCopy* copies, int n, void* stream) {
 }
 }
 
+static void test_swift_verify_positions() {
+    using P = strata::kernels::SwiftVerifyPositions;
+    static_assert(P::q == 16 && P::kv == 2 && P::index == 4 && P::width == 22);
+    for (int cap = 2; cap <= 32; ++cap) {
+        for (int rows = 1; rows <= cap; ++rows) {
+            const P layout{cap};
+            std::vector<int32_t> got(cap * 22 + 2, -99), expected = got;
+            for (int t = 0; t < rows; ++t) {
+                const int32_t pos = t % 2 == 0 ? 1048576 - t : 777 + t;
+                std::fill_n(expected.data() + 1 + t * 16, 16, pos);
+                std::fill_n(expected.data() + 1 + cap * 16 + t * 2, 2, pos);
+                std::fill_n(expected.data() + 1 + cap * 18 + t * 4, 4, pos);
+                for (int lane = 31; lane >= 0; --lane) layout.write(got.data() + 1, t, lane, pos);
+            }
+            CHECK(got == expected);
+        }
+    }
+    CHECK(!P::matches(16, 2, 8) && !P::matches(16, 0, 4) && P::matches(16, 2, 4));
+}
+
 // Deliberately run block zero first. Publishing the rebased pointers into
 // the source list would let later blocks read the stale/partial destination.
 static void test_fetch_rebase() {
@@ -340,6 +360,7 @@ static void mtp_slot_cache_test() {
 }
 
 int main() {
+    test_swift_verify_positions();
     mtp_slot_cache_test();
     for (bool native : {false, true}) for (bool hc_ready : {false, true})
         for (bool early_branch : {false, true}) {

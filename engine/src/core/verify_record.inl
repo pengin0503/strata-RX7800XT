@@ -381,7 +381,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, bool& bitplane, std::string
     // ---- the window's inputs, from mapped staging.  With branches the steps and positions (first read by the first
     // layer's mixer) cross PCIe on side 1 beside the embedding and the first hyper-connection read.
     const bool multi_inputs = verify_multi_copy("STRATA_VERIFY_INPUT_MULTI");
-    if (!multi_inputs || br) copy_i32_from_mapped(tok_, m_tok_, T, cs);
+    if (br || (!swift_compact_positions_ && !multi_inputs)) copy_i32_from_mapped(tok_, m_tok_, T, cs);
     bool inputs_pending = false;
     cudaStream_t in_s = cs;
     if (br) {
@@ -389,6 +389,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, bool& bitplane, std::string
         in_s = df_side_[1];
         inputs_pending = true;
     }
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+    if (swift_compact_positions_) {
+        copy_swift_verify_packet(T, MT, br ? nullptr : tok_, m_tok_, step_, m_step_, pos_, in_s);
+    } else
+#endif
     if (multi_inputs) {
         copy_window_inputs(T, MT, NH, NKV, IQ, kStepCount, br ? nullptr : tok_, m_tok_,
                            step_, m_step_, pos_, m_pos_, in_s);

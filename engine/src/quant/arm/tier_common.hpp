@@ -10,6 +10,7 @@
 #include <arm_neon.h>
 
 #include <cassert>
+#include <cmath>
 #include <cstdlib>
 
 #if !defined(__ARM_NEON) || !defined(__ARM_FEATURE_DOTPROD)

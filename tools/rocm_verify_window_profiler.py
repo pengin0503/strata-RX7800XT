@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import functools
 import json
 import math
 import os
@@ -330,6 +331,7 @@ def format_rocprofv3_shell_cmd(
     return cmd_str
 
 
+@functools.lru_cache(maxsize=4096)
 def classify_kernel(kernel_name: str) -> str:
     """Classify a ROCm kernel name into one of the 6 Strata Qwen 4 buckets."""
     cleaned = kernel_name.strip()
@@ -393,8 +395,9 @@ def parse_scratch_csv(path: str | Path) -> ScratchReport:
     max_bytes = 0
 
     with csv_path.open("r", encoding="utf-8-sig", newline="") as fh:
-        reader = csv.DictReader(fh)
-        if not reader.fieldnames:
+        reader = csv.reader(fh)
+        fieldnames = next(reader, None)
+        if not fieldnames:
             return ScratchReport(
                 path=str(csv_path),
                 events=0,
@@ -404,20 +407,24 @@ def parse_scratch_csv(path: str | Path) -> ScratchReport:
                 spill_pass=True,
             )
 
-        norm_to_orig = {_normalize_col(h): h for h in reader.fieldnames if h}
+        norm_to_orig = {_normalize_col(h): h for h in fieldnames if h}
+        name_to_idx = {h: i for i, h in enumerate(fieldnames) if h}
         size_col = _find_column(norm_to_orig, _SCRATCH_SIZE_COL_CANDIDATES)
         op_col = _find_column(norm_to_orig, _SCRATCH_OP_COL_CANDIDATES)
+        size_idx = name_to_idx[size_col] if size_col is not None else -1
+        op_idx = name_to_idx[op_col] if op_col is not None else -1
 
         for row in reader:
-            if _is_blank_row(row):
+            if not row or not any(cell.strip() for cell in row):
                 continue
             events += 1
+            n_row = len(row)
 
-            op_text = (row.get(op_col, "") if op_col else "").strip().upper()
+            op_text = row[op_idx].strip().upper() if 0 <= op_idx < n_row else ""
             is_free_only = "FREE" in op_text and "ALLOC" not in op_text
 
-            if size_col is not None:
-                alloc_bytes = int(round(_parse_number(row.get(size_col))))
+            if size_idx >= 0:
+                alloc_bytes = int(round(_parse_number(row[size_idx] if size_idx < n_row else None)))
                 if alloc_bytes > 0 and not is_free_only:
                     nonzero_events += 1
                     total_bytes += alloc_bytes
@@ -456,30 +463,36 @@ def parse_kernel_stats_csv(
     kernel_rows = 0
 
     with csv_path.open("r", encoding="utf-8-sig", newline="") as fh:
-        reader = csv.DictReader(fh)
-        if not reader.fieldnames:
+        reader = csv.reader(fh)
+        fieldnames = next(reader, None)
+        if not fieldnames:
             raise ValueError(f"CSV file has no header row: {csv_path}")
 
-        norm_to_orig = {_normalize_col(h): h for h in reader.fieldnames if h}
+        norm_to_orig = {_normalize_col(h): h for h in fieldnames if h}
+        name_to_idx = {h: i for i, h in enumerate(fieldnames) if h}
         name_col = _find_column(norm_to_orig, _NAME_COL_CANDIDATES)
         if name_col is None:
             raise ValueError(
                 "Could not locate a kernel name column (e.g. Name, KernelName) "
-                f"in CSV headers: {list(reader.fieldnames)}"
+                f"in CSV headers: {list(fieldnames)}"
             )
         dur_col, dur_mult_to_ns = _find_duration_column(norm_to_orig)
         calls_col = _find_column(norm_to_orig, _CALLS_COL_CANDIDATES)
+        name_idx = name_to_idx[name_col]
+        dur_idx = name_to_idx[dur_col]
+        calls_idx = name_to_idx[calls_col] if calls_col is not None else -1
 
         for row in reader:
-            if _is_blank_row(row):
+            n_row = len(row)
+            if n_row <= name_idx:
                 continue
-            kname = (row.get(name_col) or "").strip()
+            kname = row[name_idx].strip()
             if not kname:
                 continue
-            dur_ns = int(round(_parse_number(row.get(dur_col)) * dur_mult_to_ns))
+            dur_ns = max(0, int(round(_parse_number(row[dur_idx] if dur_idx < n_row else None) * dur_mult_to_ns)))
             calls = (
-                int(round(_parse_number(row.get(calls_col))))
-                if calls_col is not None
+                max(0, int(round(_parse_number(row[calls_idx] if calls_idx < n_row else None))))
+                if calls_idx >= 0
                 else 1
             )
             bucket = classify_kernel(kname)

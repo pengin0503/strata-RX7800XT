@@ -15,6 +15,7 @@ static inline int q8k_ctz32_avx2(unsigned int m) {
 }
 
 void quantize_q8_K_avx2(const float* STRATA_RESTRICT x, void* STRATA_RESTRICT vy, int64_t k) {
+    if (k <= 0 || (k % QK_K) != 0 || x == nullptr || vy == nullptr) return;
     block_q8_K* STRATA_RESTRICT y = (block_q8_K*) vy;
     const int64_t nb = k / QK_K;
     const __m256 absm = _mm256_castsi256_ps(_mm256_set1_epi32(0x7fffffff));
@@ -40,18 +41,27 @@ void quantize_q8_K_avx2(const float* STRATA_RESTRICT x, void* STRATA_RESTRICT vy
         __m256 m1 = _mm256_setzero_ps();
         __m256 m2 = _mm256_setzero_ps();
         __m256 m3 = _mm256_setzero_ps();
+        const __m256 vinf = _mm256_set1_ps(std::numeric_limits<float>::infinity());
+        __m256 fin = _mm256_castsi256_ps(_mm256_set1_epi32(-1));
         for (int j = 0; j < QK_K; j += 32) {
-            m0 = _mm256_max_ps(_mm256_and_ps(_mm256_loadu_ps(x + j +  0), absm), m0);
-            m1 = _mm256_max_ps(_mm256_and_ps(_mm256_loadu_ps(x + j +  8), absm), m1);
-            m2 = _mm256_max_ps(_mm256_and_ps(_mm256_loadu_ps(x + j + 16), absm), m2);
-            m3 = _mm256_max_ps(_mm256_and_ps(_mm256_loadu_ps(x + j + 24), absm), m3);
+            const __m256 a0 = _mm256_and_ps(_mm256_loadu_ps(x + j +  0), absm);
+            const __m256 a1 = _mm256_and_ps(_mm256_loadu_ps(x + j +  8), absm);
+            const __m256 a2 = _mm256_and_ps(_mm256_loadu_ps(x + j + 16), absm);
+            const __m256 a3 = _mm256_and_ps(_mm256_loadu_ps(x + j + 24), absm);
+            fin = _mm256_and_ps(fin, _mm256_and_ps(
+                _mm256_and_ps(_mm256_cmp_ps(a0, vinf, _CMP_LT_OQ), _mm256_cmp_ps(a1, vinf, _CMP_LT_OQ)),
+                _mm256_and_ps(_mm256_cmp_ps(a2, vinf, _CMP_LT_OQ), _mm256_cmp_ps(a3, vinf, _CMP_LT_OQ))));
+            m0 = _mm256_max_ps(a0, m0);
+            m1 = _mm256_max_ps(a1, m1);
+            m2 = _mm256_max_ps(a2, m2);
+            m3 = _mm256_max_ps(a3, m3);
         }
         const __m256 m = _mm256_max_ps(_mm256_max_ps(m0, m1), _mm256_max_ps(m2, m3));
         __m128 h = _mm_max_ps(_mm256_castps256_ps128(m), _mm256_extractf128_ps(m, 1));
         h = _mm_max_ps(h, _mm_movehl_ps(h, h));
         h = _mm_max_ss(h, _mm_movehdup_ps(h));
         const float amax = _mm_cvtss_f32(h);
-        if (!(amax > 0.0f)) {
+        if (_mm256_movemask_ps(fin) != 0xFF || !(amax > 0.0f) || !std::isfinite(amax)) {
             y[i].d = 0;
             for (int j = 0; j < QK_K; j += 32) {
                 _mm256_storeu_si256((__m256i*) (y[i].qs + j), zero);
@@ -84,6 +94,14 @@ void quantize_q8_K_avx2(const float* STRATA_RESTRICT x, void* STRATA_RESTRICT vy
         }
 
         const float iscale = -127.f / mx;
+        if (!std::isfinite(iscale) || iscale == 0.0f) {
+            y[i].d = 0;
+            for (int j = 0; j < QK_K; j += 32) {
+                _mm256_storeu_si256((__m256i*) (y[i].qs + j), zero);
+            }
+            std::memset(y[i].bsums, 0, sizeof(y[i].bsums));
+            continue;
+        }
         const __m256 vis = _mm256_set1_ps(iscale);
         for (int j = 0; j < QK_K; j += 32) {
             __m256i v[4];

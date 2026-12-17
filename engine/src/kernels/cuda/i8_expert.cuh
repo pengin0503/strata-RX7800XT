@@ -686,5 +686,9 @@ void i8_launch(int tm, const I8Args& a, cudaStream_t s) {
 
 int i8_env_int(const char* name, int dflt) {
     const char* v = std::getenv(name);
-    return v != nullptr && v[0] != '\0' ? std::atoi(v) : dflt;
+    if (v == nullptr || v[0] == '\0') return dflt;
+    char* end = nullptr;
+    const long parsed = std::strtol(v, &end, 10);
+    if (end == v) return dflt;
+    return parsed > INT32_MAX ? INT32_MAX : (parsed < INT32_MIN ? INT32_MIN : static_cast<int>(parsed));
 }

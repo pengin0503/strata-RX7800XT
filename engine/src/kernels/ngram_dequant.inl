@@ -354,15 +354,18 @@ void q5_1_dequant_row_simd(const uint8_t* row, float* out160) {
 }
 
 void dequant_q5_1(const uint8_t* row, float scale, float* out160) {
-    static const bool simd_on = [] {
-        const char* v = std::getenv("STRATA_PLE_Q5_1_SIMD");
-        if (v != nullptr && v[0] != '\0') return std::atoi(v) != 0;
+    bool simd_on = false;
+    if (const char* v = std::getenv("STRATA_PLE_Q5_1_SIMD"); v != nullptr && v[0] != '\0') {
+        char* end = nullptr;
+        const long parsed = std::strtol(v, &end, 10);
+        simd_on = (end != v && parsed != 0);
+    } else {
 #if defined(__AVX512F__) || defined(__AVX2__)
-        return true;
+        simd_on = true;
 #else
-        return false;
+        simd_on = false;
 #endif
-    }();
+    }
     if (simd_on && scale == 1.0f) {
         q5_1_dequant_row_simd(row, out160);
         return;

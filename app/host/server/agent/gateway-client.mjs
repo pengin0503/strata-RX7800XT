@@ -23,7 +23,7 @@ export class GatewayError extends Error {
 
 export class GatewayClient {
   #base; #token; #cookie = null; #rpcId = 0; #ws = null; #wsReady = null; #streams = new Map(); #nextStream = 0;
-  #closed = false; #reconnectTimer = null; #onState;
+  #closed = false; #reconnectTimer = null; #reconnecting = false; #onState;
 
   /**
    * @param {{baseUrl: string, token: string, onState?: (state: 'open'|'closed') => void}} options
@@ -145,7 +145,18 @@ export class GatewayClient {
       try { ws = new WebSocket(url, { headers: { cookie: this.#cookie } }); }
       catch (e) { this.#wsReady = null; reject(new GatewayError(`the agent socket could not open: ${e?.message ?? e}`, { code: 'gateway/socket' })); return; }
       this.#ws = ws;
-      ws.onopen = () => { this.#wsReady = null; this.#onState('open'); resolve(); };
+      ws.onopen = () => {
+        if (this.#closed) {
+          this.#wsReady = null;
+          if (this.#ws === ws) this.#ws = null;
+          try { ws.close(); } catch { /* already closing */ }
+          reject(new GatewayError('closed', { code: 'gateway/closed' }));
+          return;
+        }
+        this.#wsReady = null;
+        this.#onState('open');
+        resolve();
+      };
       ws.onmessage = e => this.#onMessage(String(e.data));
       ws.onerror = () => { /* the close handler reports it */ };
       ws.onclose = () => {
@@ -155,7 +166,7 @@ export class GatewayClient {
         if (this.#ws === ws) this.#ws = null;
         this.#onState('closed');
         if (wasReady) reject(new GatewayError('the agent socket closed before it opened', { code: 'gateway/socket' }));
-        if (this.#closed) return;
+        if (this.#closed || this.#reconnecting) return;
         // Streams are re-opened by a new socket; a dropped socket must not strand a follower.
         clearTimeout(this.#reconnectTimer);
         this.#reconnectTimer = null;
@@ -163,9 +174,22 @@ export class GatewayClient {
           this.#reconnectTimer = setTimeout(() => {
             this.#reconnectTimer = null;
             if (this.#closed || !this.#streams.size) return;
-            this.#ensureSocket().then(() => { for (const s of this.#streams.values()) this.#sendOpen(s); }).catch(() => {
+            this.#reconnecting = true;
+            this.#ensureSocket().then(() => {
+              this.#reconnecting = false;
+              for (const s of this.#streams.values()) this.#sendOpen(s);
+            }).catch(() => {
+              this.#reconnecting = false;
+              clearTimeout(this.#reconnectTimer);
+              this.#reconnectTimer = null;
               if (this.#closed) return;
-              for (const s of [...this.#streams.values()]) s.onError?.(new GatewayError('the agent socket could not be re-opened', { code: 'gateway/socket' }));
+              const stranded = [...this.#streams.values()];
+              this.#streams.clear();
+              for (const s of stranded) {
+                if (s.closed) continue;
+                s.closed = true;
+                s.onError?.(new GatewayError('the agent socket could not be re-opened', { code: 'gateway/socket' }));
+              }
             });
           }, 500);
           this.#reconnectTimer.unref?.();

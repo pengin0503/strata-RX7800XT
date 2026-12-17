@@ -19,6 +19,7 @@ Pure Python 3.11+ standard library only.
 from __future__ import annotations
 
 import argparse
+import ast
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
@@ -88,10 +89,14 @@ GATE_WATCHED_PATHS: dict[str, tuple[str, ...]] = {
     "python_unittests": (
         "tests/",
         "tools/",
+        "engine/",
+        "configs/",
+        "terminal/",
+        ".github/workflows/",
     ),
     "node_esm_tests": (
         "tests/",
-        "desktop/",
+        "app/",
         "package.json",
         "package-lock.json",
     ),
@@ -104,6 +109,17 @@ _RE_UNITTEST_FOOTER = re.compile(
 )
 _RE_UNITTEST_STAT = re.compile(r"(failures|errors|skipped)=(\d+)")
 _RE_PATCH_PREFIX = re.compile(r"^(?:a/|b/|\./)+")
+_RE_REL_DOT_PREFIX = re.compile(r"^(?:\./)+")
+_RE_NODE_TAP_STAT = re.compile(r"(?m)^# (tests|pass|fail|cancelled|skipped)\s+(\d+)\s*$")
+_RE_HEAVY_CPP_COMPILE = re.compile(r"-std=c\+\+|-fsanitize=(?:address|undefined)|(?:\bg\+\+|\bclang\+\+)\b")
+_RE_ASAN_COMPILE = re.compile(r"-fsanitize=(?:address|undefined)")
+_RE_SUBPROCESS_TEST = re.compile(r"\bsubprocess\b")
+_FIXTURE_HOOK_NAMES: frozenset[str] = frozenset({"setUpClass", "tearDownClass", "setUpModule", "tearDownModule"})
+_GATE_RUN_PRIORITY: dict[str, int] = {
+    "python_unittests": 0,
+    "node_esm_tests": 1,
+    "hip_prototypes": 2,
+}
 
 
 @dataclass
@@ -211,12 +227,21 @@ def _terminate_process_group(proc: subprocess.Popen[bytes]) -> None:
                 pass
 
 
+def _sanitized_child_env(extra_env: Mapping[str, str] | None = None) -> dict[str, str]:
+    """Build a hermetic child env without shell init hooks (BASH_ENV/ENV) that can alter cwd."""
+    env = {k: v for k, v in os.environ.items() if k not in ("BASH_ENV", "ENV")}
+    if extra_env:
+        env.update(extra_env)
+    return env
+
+
 def _run_subprocess(
     cmd: Sequence[str],
     *,
     cwd: Path,
     timeout_sec: int,
     max_output_bytes: int = MAX_SUBPROCESS_OUTPUT_BYTES,
+    extra_env: Mapping[str, str] | None = None,
 ) -> tuple[int | None, str, str, float, str | None]:
     """Execute a subprocess with process-group cleanup and bounded UTF-8 capture."""
     t0 = time.perf_counter()
@@ -224,6 +249,7 @@ def _run_subprocess(
         proc = subprocess.Popen(
             list(cmd),
             cwd=str(cwd),
+            env=_sanitized_child_env(extra_env),
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             start_new_session=(os.name != "nt"),
@@ -787,19 +813,36 @@ def run_spec_curvek_sam_gate(
     )
 
 
+def _unquote_git_path(raw: str) -> str:
+    s = raw.strip()
+    if len(s) >= 2 and s[0] == '"' and s[-1] == '"':
+        s = s[1:-1]
+    return s
+
+
+def _normalize_rel_posix_path(raw: str) -> str:
+    """Normalize a relative POSIX path without stripping '..' or leading dotfile dots."""
+    s = _unquote_git_path(raw).replace("\\", "/")
+    s = _RE_REL_DOT_PREFIX.sub("", s)
+    return s.lstrip("/")
+
+
 def _extract_patch_touched_paths(patch_text: str) -> list[str]:
     """Extract normalized POSIX paths referenced by a unified diff patch."""
     touched: set[str] = set()
     for line in patch_text.splitlines():
         if line.startswith(("--- ", "+++ ")):
-            raw = line[4:].split("\t", 1)[0].strip()
+            raw = _unquote_git_path(line[4:].split("\t", 1)[0])
             if raw != "/dev/null":
                 touched.add(_RE_PATCH_PREFIX.sub("", raw))
         elif line.startswith("diff --git "):
-            for tok in line.split()[2:4]:
-                touched.add(_RE_PATCH_PREFIX.sub("", tok))
+            rest = line[len("diff --git "):]
+            # Handle both unquoted `a/foo b/foo` and C-quoted `"a/foo bar" "b/foo bar"` tokens
+            quoted = re.findall(r'"[^"]+"|\S+', rest)
+            for tok in quoted[:2]:
+                touched.add(_RE_PATCH_PREFIX.sub("", _unquote_git_path(tok)))
         elif line.startswith(("rename from ", "rename to ", "copy from ", "copy to ")):
-            touched.add(_RE_PATCH_PREFIX.sub("", line.split(" ", 2)[2].strip()))
+            touched.add(_RE_PATCH_PREFIX.sub("", _unquote_git_path(line.split(" ", 2)[2])))
     return sorted(touched)
 
 
@@ -824,7 +867,7 @@ def run_untouched_dirs_gate(
             for ln in stdout.splitlines():
                 if ln.strip():
                     errors.append(f"Git working tree touches forbidden path: {ln.strip()}")
-        elif strict:
+        else:
             errors.append(f"git status check failed: {stderr.strip() or err_code}")
 
         ref_rc, _, _, _, ref_err = _run_subprocess(
@@ -858,7 +901,7 @@ def run_untouched_dirs_gate(
                 errors.append(f"Unable to read patch {patch_file.name}: {exc}")
                 continue
             for rel_target in _extract_patch_touched_paths(patch_text):
-                norm = rel_target.lstrip("./")
+                norm = _normalize_rel_posix_path(rel_target)
                 if ".." in PurePosixPath(norm).parts:
                     errors.append(f"{patch_file.name}: path traversal in '{norm}'")
                 for forbidden in FORBIDDEN_UNTOUCHED_DIRS:
@@ -990,6 +1033,117 @@ def run_day0_eval_harness_tests_gate(
     )
 
 
+def _estimate_test_file_weight(test_file: Path) -> tuple[int, bool, str]:
+    """Estimate relative runtime weight of a unittest file for LPT scheduling."""
+    try:
+        text = test_file.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return 1, False, ""
+    has_subproc = bool(_RE_SUBPROCESS_TEST.search(text))
+    if has_subproc and _RE_HEAVY_CPP_COMPILE.search(text):
+        asan_bonus = 500_000 if _RE_ASAN_COMPILE.search(text) else 0
+        return 100_000 + asan_bonus + len(text), True, text
+    if has_subproc:
+        return 5_000 + len(text), False, text
+    return max(1, len(text)), False, text
+
+
+def _is_direct_unittest_testcase(cls: ast.ClassDef) -> bool:
+    """Return True if `cls` directly subclasses `unittest.TestCase` or `TestCase` only."""
+    if len(cls.bases) != 1:
+        return False
+    base = cls.bases[0]
+    if isinstance(base, ast.Name):
+        return base.id == "TestCase"
+    if isinstance(base, ast.Attribute):
+        return base.attr == "TestCase"
+    return False
+
+
+def _split_heavy_unittest_methods(test_file: Path, source_text: str) -> list[str] | None:
+    """Split a heavy C++-compiling unittest module into 2..6 method targets when fixture-free."""
+    if not test_file.stem.isidentifier():
+        return None
+    try:
+        tree = ast.parse(source_text, filename=str(test_file))
+    except SyntaxError:
+        return None
+
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in _FIXTURE_HOOK_NAMES:
+            return None
+
+    class_defs = [node for node in tree.body if isinstance(node, ast.ClassDef)]
+    methods: list[str] = []
+    for cls in class_defs:
+        cls_methods = [
+            item.name
+            for item in cls.body
+            if isinstance(item, ast.FunctionDef) and item.name.startswith("test_")
+        ]
+        if not cls_methods:
+            continue
+        if not _is_direct_unittest_testcase(cls):
+            return None
+        for item in cls.body:
+            if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)) and item.name in _FIXTURE_HOOK_NAMES:
+                return None
+        for meth in cls_methods:
+            methods.append(f"{test_file.stem}.{cls.name}.{meth}")
+    return methods if 2 <= len(methods) <= 6 else None
+
+
+def _plan_python_unittest_batches(
+    test_files: Sequence[Path], workers: int
+) -> list[tuple[str, str, list[str]]]:
+    """Plan LPT-ordered unittest batches: heavy compile methods first, then balanced fast shards."""
+    heavy_items: list[tuple[int, str, str, list[str]]] = []
+    fast_ident_files: list[tuple[int, Path]] = []
+    fallback_discover: list[tuple[int, Path]] = []
+
+    for tf in test_files:
+        weight, is_heavy, text = _estimate_test_file_weight(tf)
+        if not tf.stem.isidentifier():
+            fallback_discover.append((weight, tf))
+            continue
+        if is_heavy:
+            is_asan = bool(_RE_ASAN_COMPILE.search(text))
+            split_methods = _split_heavy_unittest_methods(tf, text) if (workers > 1 and is_asan) else None
+            if split_methods:
+                per_method_w = weight
+                for target in split_methods:
+                    heavy_items.append((per_method_w, target, "targets", [target]))
+            else:
+                heavy_items.append((weight, tf.name, "targets", [tf.stem]))
+        else:
+            fast_ident_files.append((weight, tf))
+
+    heavy_items.sort(key=lambda item: (-item[0], item[1]))
+    plan: list[tuple[str, str, list[str]]] = [
+        (label, mode, targets) for _, label, mode, targets in heavy_items
+    ]
+
+    for _, tf in sorted(fallback_discover, key=lambda item: (-item[0], item[1].name)):
+        plan.append((tf.name, "discover", [tf.name]))
+
+    if fast_ident_files:
+        fast_ident_files.sort(key=lambda item: (-item[0], item[1].name))
+        shard_count = min(len(fast_ident_files), max(workers * 2, min(8, len(fast_ident_files))))
+        shards: list[tuple[int, list[str]]] = [(0, []) for _ in range(shard_count)]
+        for w, tf in fast_ident_files:
+            min_idx = min(range(shard_count), key=lambda idx: shards[idx][0])
+            cur_w, mods = shards[min_idx]
+            mods.append(tf.stem)
+            shards[min_idx] = (cur_w + w, mods)
+        non_empty = [s for s in shards if s[1]]
+        non_empty.sort(key=lambda item: (-item[0], item[1][0]))
+        for idx, (_, mods) in enumerate(non_empty, start=1):
+            label = mods[0] + ".py" if len(mods) == 1 else f"shard_{idx}({len(mods)} files)"
+            plan.append((label, "targets", mods))
+
+    return plan
+
+
 def run_python_unittests_gate(
     repo_root: Path,
     *,
@@ -1024,16 +1178,31 @@ def run_python_unittests_gate(
             lambda r, c, s: f"Python unittests failed (rc={r}, failures={c['failures']}, errors={c['errors']}): {s}",
         )
 
-    workers = min(effective_jobs, len(test_files))
+    plan = _plan_python_unittest_batches(test_files, effective_jobs)
+    workers = min(effective_jobs, len(plan))
     t0 = time.perf_counter()
 
-    def _run_one(test_file: Path) -> tuple[Path, int | None, str, str, float, str | None]:
-        file_cmd = [sys.executable, "-m", "unittest", "discover", "-s", str(tests_dir), "-p", test_file.name]
-        rc, out, err, ms, ecode = _run_subprocess(file_cmd, cwd=repo_root, timeout_sec=timeout_sec)
-        return test_file, rc, out, err, ms, ecode
+    py_path_entries = [str(tests_dir), str(repo_root)]
+    if existing_py_path := os.environ.get("PYTHONPATH"):
+        py_path_entries.append(existing_py_path)
+    target_env = {"PYTHONPATH": os.pathsep.join(py_path_entries)}
+
+    def _run_batch(
+        item: tuple[str, str, list[str]],
+    ) -> tuple[str, int | None, str, str, float, str | None]:
+        label, mode, targets = item
+        if mode == "discover":
+            batch_cmd = [sys.executable, "-m", "unittest", "discover", "-s", str(tests_dir), "-p", targets[0]]
+            rc, out, err, ms, ecode = _run_subprocess(batch_cmd, cwd=repo_root, timeout_sec=timeout_sec)
+        else:
+            batch_cmd = [sys.executable, "-m", "unittest", *targets]
+            rc, out, err, ms, ecode = _run_subprocess(
+                batch_cmd, cwd=repo_root, timeout_sec=timeout_sec, extra_env=target_env
+            )
+        return label, rc, out, err, ms, ecode
 
     with ThreadPoolExecutor(max_workers=workers) as executor:
-        file_results = list(executor.map(_run_one, test_files))
+        batch_results = list(executor.map(_run_batch, plan))
 
     elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
     total_counts = {"tests_ran": 0, "failures": 0, "errors": 0, "skipped": 0}
@@ -1042,48 +1211,48 @@ def run_python_unittests_gate(
     first_nonzero_rc: int | None = None
     first_err_code: str | None = None
 
-    for test_file, rc, out, err, _ms, ecode in file_results:
+    for label, rc, out, err, _ms, ecode in batch_results:
         if ecode is not None:
             if first_err_code is None:
                 first_err_code = ecode
             if first_nonzero_rc is None:
                 first_nonzero_rc = rc
             detail = (err or out or ecode).strip()
-            failed_items.append(f"{test_file.name}: {ecode}")
-            error_tails.append(f"{test_file.name}: {detail}")
+            failed_items.append(f"{label}: {ecode}")
+            error_tails.append(f"{label}: {detail}")
             continue
         counts = _parse_unittest_counts(err)
         for key in total_counts:
             total_counts[key] += counts.get(key, 0)
         footers = _RE_UNITTEST_FOOTER.findall(err)
-        # Per-module discovery may encounter pytest-only files. Recent
-        # unittest patch releases return 5 for just that empty module;
-        # the aggregate empty/all-skipped check below still fails closed.
+        # Per-module/shard discovery may encounter pytest-only files. Recent
+        # unittest patch releases return 5 for an empty run; the aggregate
+        # empty/all-skipped check below still fails closed.
         if (rc == 5 and counts["tests_ran"] == 0 and not out.strip()
                 and re.fullmatch(r"\s*-+\s*Ran 0 tests? in [\d.]+s\s*NO TESTS RAN\s*", err)):
             continue
-        file_ok = (
+        batch_ok = (
             rc == 0
             and bool(footers)
             and footers[-1][1] == "OK"
             and counts["failures"] == 0
             and counts["errors"] == 0
         )
-        if not file_ok:
+        if not batch_ok:
             if first_nonzero_rc is None:
                 first_nonzero_rc = rc if rc not in (None, 0) else 1
             items = _extract_unittest_failures(err, out)
             tail = _summarize_failure_tail(err, out)
-            failed_items.extend(items if items else [f"{test_file.name}: {tail}"])
-            error_tails.append(f"{test_file.name}: {tail}")
+            failed_items.extend(items if items else [f"{label}: {tail}"])
+            error_tails.append(f"{label}: {tail}")
 
     if first_err_code is not None and total_counts["tests_ran"] == 0 and all(
-        ecode is not None for _, _, _, _, _, ecode in file_results
+        ecode is not None for _, _, _, _, _, ecode in batch_results
     ):
         return _exec_fail(
             gate_id, name, first_err_code, first_nonzero_rc, elapsed_ms, cmd,
             "; ".join(error_tails),
-            {"test_files": len(test_files), "parallel_workers": workers},
+            {"test_files": len(test_files), "parallel_workers": workers, "batches": len(plan)},
         )
 
     if first_err_code is None and first_nonzero_rc is None and total_counts["tests_ran"] <= total_counts["skipped"]:
@@ -1095,7 +1264,13 @@ def run_python_unittests_gate(
             elapsed_ms,
             cmd,
             "",
-            {"test_files": len(test_files), "parallel_workers": workers, **total_counts, "failed_tests": []},
+            {
+                "test_files": len(test_files),
+                "parallel_workers": workers,
+                "batches": len(plan),
+                **total_counts,
+                "failed_tests": [],
+            },
             [detail],
             fail_error_code="NO_TESTS_EXECUTED",
         )
@@ -1111,6 +1286,7 @@ def run_python_unittests_gate(
     metrics: dict[str, Any] = {
         "test_files": len(test_files),
         "parallel_workers": workers,
+        "batches": len(plan),
         **total_counts,
         "failed_tests": failed_items,
     }
@@ -1120,7 +1296,7 @@ def run_python_unittests_gate(
         agg_rc,
         elapsed_ms,
         cmd,
-        f"Ran {total_counts['tests_ran']} Python unittest(s) across {len(test_files)} file(s) ({workers} workers): PASS",
+        f"Ran {total_counts['tests_ran']} Python unittest(s) across {len(test_files)} file(s) ({workers} workers, {len(plan)} batches): PASS",
         metrics,
         [] if ok else (failed_items + error_tails[:3]),
         fail_error_code=first_err_code or ("NONZERO_EXIT" if agg_rc else "FAILED_TEST_SUMMARY"),
@@ -1130,15 +1306,37 @@ def run_python_unittests_gate(
         ),
     )
 
+def _parse_node_tap_counts(stdout: str) -> dict[str, int] | None:
+    """Parse Node `--test` TAP summary counters (`# tests`, `# pass`, `# fail`, `# skipped`)."""
+    matches = _RE_NODE_TAP_STAT.findall(stdout)
+    if not matches:
+        return None
+    counts: dict[str, int] = {"tests": 0, "pass": 0, "fail": 0, "cancelled": 0, "skipped": 0}
+    for key, val in matches:
+        counts[key] = int(val)
+    return counts
+
 
 def run_node_esm_tests_gate(
-    repo_root: Path, *, quick: bool = False, strict: bool = False, timeout_sec: int = DEFAULT_TEST_TIMEOUT_SEC
+    repo_root: Path,
+    *,
+    quick: bool = False,
+    strict: bool = False,
+    jobs: int | None = None,
+    timeout_sec: int = DEFAULT_TEST_TIMEOUT_SEC,
 ) -> GateResult:
     gate_id, name = "node_esm_tests", "Node ESM Test Suite"
     if quick:
         return _skipped_gate(gate_id, name, "Skipped (--quick)", metrics={"skipped_reason": "quick"})
     tests_dir = repo_root / "tests"
-    mjs_files = sorted(tests_dir.glob("*.test.mjs")) if tests_dir.is_dir() else []
+    mjs_files = (
+        sorted(
+            tests_dir.glob("*.test.mjs"),
+            key=lambda p: (-(p.stat().st_size if p.is_file() else 0), p.name),
+        )
+        if tests_dir.is_dir()
+        else []
+    )
     if not mjs_files:
         return _missing_test_suite_result(
             gate_id, name, f"No Node *.test.mjs files found under {tests_dir}", strict, {"test_files": 0}
@@ -1151,15 +1349,50 @@ def run_node_esm_tests_gate(
             error_code="RUNTIME_NOT_FOUND", returncode=127, message=msg,
             metrics={"test_files": len(mjs_files)}, errors=[msg],
         )
-    cmd = [node_bin, "--test", *(str(p) for p in mjs_files)]
+    effective_jobs = min(8, os.cpu_count() or 4) if jobs is None else max(1, jobs)
+    node_concurrency = 1 if effective_jobs <= 1 else min(len(mjs_files), max(4, min(8, effective_jobs)))
+    cmd = [node_bin, "--test", f"--test-concurrency={node_concurrency}", *(str(p) for p in mjs_files)]
     rc, stdout, stderr, elapsed_ms, err_code = _run_subprocess(cmd, cwd=repo_root, timeout_sec=timeout_sec)
+    if err_code is None and rc != 0 and "--test-concurrency" in stderr:
+        # Older Node versions without --test-concurrency support: retry cleanly without the flag.
+        node_concurrency = 1
+        cmd = [node_bin, "--test", *(str(p) for p in mjs_files)]
+        rc, stdout, stderr, elapsed_ms, err_code = _run_subprocess(cmd, cwd=repo_root, timeout_sec=timeout_sec)
     if err_code is not None:
-        return _exec_fail(gate_id, name, err_code, rc, elapsed_ms, cmd, stderr, {"test_files": len(mjs_files)})
+        return _exec_fail(
+            gate_id, name, err_code, rc, elapsed_ms, cmd, stderr,
+            {"test_files": len(mjs_files), "node_concurrency": node_concurrency},
+        )
+    tap_counts = _parse_node_tap_counts(stdout)
+    metrics: dict[str, Any] = {"test_files": len(mjs_files), "node_concurrency": node_concurrency}
+    if tap_counts is not None:
+        metrics.update({
+            "tests_ran": tap_counts["tests"],
+            "passed": tap_counts["pass"],
+            "failures": tap_counts["fail"] + tap_counts["cancelled"],
+            "skipped": tap_counts["skipped"],
+        })
+    if rc == 0 and tap_counts is not None:
+        if tap_counts["tests"] <= tap_counts["skipped"]:
+            msg = "No Node ESM tests executed (0 tests ran or all tests were skipped)"
+            return _finalize_gate(
+                gate_id, name, 0, elapsed_ms, cmd, "", metrics, [msg], fail_error_code="NO_TESTS_EXECUTED"
+            )
+        if tap_counts["fail"] > 0 or tap_counts["cancelled"] > 0:
+            msg = f"Node TAP summary reported fail={tap_counts['fail']}, cancelled={tap_counts['cancelled']}"
+            return _finalize_gate(
+                gate_id, name, 0, elapsed_ms, cmd, "", metrics, [msg], fail_error_code="FAILED_TEST_SUMMARY"
+            )
     tail = _summarize_failure_tail(stderr, stdout)
+    pass_detail = (
+        f"Ran {tap_counts['tests']} Node ESM test(s) across {len(mjs_files)} file(s) (concurrency={node_concurrency}): PASS"
+        if tap_counts is not None
+        else f"Ran {len(mjs_files)} Node ESM test file(s) (concurrency={node_concurrency}): PASS"
+    )
     return _finalize_gate(
         gate_id, name, rc, elapsed_ms, cmd,
-        f"Ran {len(mjs_files)} Node ESM test file(s): PASS",
-        {"test_files": len(mjs_files)},
+        pass_detail,
+        metrics,
         [] if rc == 0 else [tail],
         fail_error_code="NONZERO_EXIT",
         fail_message=f"Node ESM tests failed (rc={rc}): {tail}",
@@ -1177,7 +1410,7 @@ def _detect_changed_paths(repo_root: Path, *, timeout_sec: int = 30) -> set[str]
     if diff_err is not None or diff_rc != 0:
         return None
     for line in diff_out.splitlines():
-        norm = line.strip().replace("\\", "/").lstrip("./")
+        norm = _normalize_rel_posix_path(line)
         if norm:
             changed.add(norm)
     for extra_cmd in (
@@ -1187,7 +1420,7 @@ def _detect_changed_paths(repo_root: Path, *, timeout_sec: int = 30) -> set[str]
         rc, out, _, _, err = _run_subprocess(extra_cmd, cwd=repo_root, timeout_sec=timeout_sec)
         if err is None and rc == 0:
             for line in out.splitlines():
-                norm = line.strip().replace("\\", "/").lstrip("./")
+                norm = _normalize_rel_posix_path(line)
                 if norm:
                     changed.add(norm)
     return changed
@@ -1242,7 +1475,7 @@ def run_all_gates(
         ("universal_packer_tests", "Universal RX 7800 XT Packer Unittests", lambda: run_universal_packer_tests_gate(resolved_root, strict=strict, timeout_sec=gate_timeout_sec)),
         ("day0_eval_harness_tests", "Day-0 Universal Eval Harness Unittests", lambda: run_day0_eval_harness_tests_gate(resolved_root, strict=strict, timeout_sec=gate_timeout_sec)),
         ("python_unittests", "Python Unittest Suite", lambda: run_python_unittests_gate(resolved_root, quick=quick, strict=strict, jobs=effective_jobs, timeout_sec=test_timeout_sec)),
-        ("node_esm_tests", "Node ESM Test Suite", lambda: run_node_esm_tests_gate(resolved_root, quick=quick, strict=strict, timeout_sec=test_timeout_sec)),
+        ("node_esm_tests", "Node ESM Test Suite", lambda: run_node_esm_tests_gate(resolved_root, quick=quick, strict=strict, jobs=effective_jobs, timeout_sec=test_timeout_sec)),
     ]
 
     results_by_idx: list[GateResult | None] = [None] * len(gate_specs)
@@ -1265,9 +1498,13 @@ def run_all_gates(
         for idx, fn in runnable:
             results_by_idx[idx] = fn()
     else:
-        with ThreadPoolExecutor(max_workers=min(effective_jobs, len(runnable))) as executor:
-            executed = list(executor.map(lambda item: item[1](), runnable))
-        for (idx, _), res in zip(runnable, executed):
+        ordered_runnable = sorted(
+            runnable,
+            key=lambda item: (_GATE_RUN_PRIORITY.get(gate_specs[item[0]][0], 10), item[0]),
+        )
+        with ThreadPoolExecutor(max_workers=min(effective_jobs, len(ordered_runnable))) as executor:
+            executed = list(executor.map(lambda item: item[1](), ordered_runnable))
+        for (idx, _), res in zip(ordered_runnable, executed):
             results_by_idx[idx] = res
 
     gates: list[GateResult] = [g for g in results_by_idx if g is not None]

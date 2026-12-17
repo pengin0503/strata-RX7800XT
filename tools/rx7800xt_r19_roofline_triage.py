@@ -15,6 +15,8 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -244,14 +246,20 @@ def compute_t1_roofline(
     target_tok_s: float = 260.0,
 ) -> dict[str, Any]:
     """Compute exact T=1 logical projection budget and Roofline ceiling on RX 7800 XT."""
-    if not (0.0 <= head_prune_ratio <= 0.99):
-        raise ValueError("head_prune_ratio must be in [0.0, 0.99]")
-    if not (0.0 <= gdn_reduction_ratio <= 0.90):
-        raise ValueError("gdn_reduction_ratio must be in [0.0, 0.90]")
-    if not (0.0 <= moe_reduction_ratio <= 0.90):
-        raise ValueError("moe_reduction_ratio must be in [0.0, 0.90]")
-    if mall_effective_hit_bytes < 0 or mall_effective_hit_bytes > RX7800XT_MALL_BYTES:
+    for _name, _val, _hi in (
+        ("head_prune_ratio", head_prune_ratio, 0.99),
+        ("gdn_reduction_ratio", gdn_reduction_ratio, 0.90),
+        ("moe_reduction_ratio", moe_reduction_ratio, 0.90),
+    ):
+        if isinstance(_val, bool) or not math.isfinite(_val) or not (0.0 <= _val <= _hi):
+            raise ValueError(f"{_name} must be finite and in [0.0, {_hi:.2f}]")
+    if (isinstance(mall_effective_hit_bytes, bool)
+            or not isinstance(mall_effective_hit_bytes, int)
+            or mall_effective_hit_bytes < 0
+            or mall_effective_hit_bytes > RX7800XT_MALL_BYTES):
         raise ValueError("mall_effective_hit_bytes out of RX 7800 XT 64 MiB MALL range")
+    if isinstance(target_tok_s, bool) or not math.isfinite(target_tok_s) or target_tok_s <= 0.0:
+        raise ValueError("target_tok_s must be finite and > 0")
 
     inv = dict(PROJECTION_INVENTORY_R8)
     if hc_compact_q8:
@@ -298,8 +306,10 @@ def speculative_window_bytes(
         B(T) = C + 32 * R * (1 - (31/32)^T) * moe_overlap_factor
     where moe_overlap_factor < 1.0 models positive inter-token routing locality.
     """
-    if width_t < 1:
-        raise ValueError("width_t must be >= 1")
+    if isinstance(width_t, bool) or not isinstance(width_t, int) or width_t < 1:
+        raise ValueError("width_t must be an int >= 1")
+    if isinstance(moe_overlap_factor, bool) or not math.isfinite(moe_overlap_factor) or moe_overlap_factor < 0.0:
+        raise ValueError("moe_overlap_factor must be finite and >= 0.0")
     r = PROJECTION_INVENTORY_R8["routed_moe_40l_top8"]
     t1 = compute_t1_roofline(
         hc_compact_q8=hc_compact_q8,
@@ -320,10 +330,10 @@ def expected_commits(width_t: int, alpha: float) -> float:
     Under geometric per-draft acceptance probability alpha in [0, 1]:
         E[commits] = 1 + alpha + alpha^2 + ... + alpha^(T-1)
     """
-    if width_t < 1:
-        raise ValueError("width_t must be >= 1")
-    if not (0.0 <= alpha <= 1.0):
-        raise ValueError("alpha must be in [0.0, 1.0]")
+    if isinstance(width_t, bool) or not isinstance(width_t, int) or width_t < 1:
+        raise ValueError("width_t must be an int >= 1")
+    if isinstance(alpha, bool) or not math.isfinite(alpha) or not (0.0 <= alpha <= 1.0):
+        raise ValueError("alpha must be finite and in [0.0, 1.0]")
     if abs(1.0 - alpha) < 1e-12:
         return float(width_t)
     return (1.0 - (alpha**width_t)) / (1.0 - alpha)
@@ -343,6 +353,12 @@ def optimal_spec_width(
     so the recommendation reflects real end-to-end GDDR traffic rather than
     target-only weights.
     """
+    if not candidate_widths:
+        raise ValueError("candidate_widths must be non-empty")
+    if (isinstance(draft_overhead_bytes_per_step, bool)
+            or not math.isfinite(draft_overhead_bytes_per_step)
+            or draft_overhead_bytes_per_step < 0.0):
+        raise ValueError("draft_overhead_bytes_per_step must be finite and >= 0.0")
     rows = []
     best_row = None
     for t in candidate_widths:
@@ -477,10 +493,24 @@ def main(argv: list[str] | None = None) -> int:
 
     report = build_report(include_codesign=not args.exact_only, max_arms=args.max_arms)
     if args.out is not None:
-        args.out.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+        args.out.parent.mkdir(parents=True, exist_ok=True)
+        payload_text = json.dumps(report, indent=2, allow_nan=False) + "\n"
+        fd, tmp_path = tempfile.mkstemp(prefix=".r19_", suffix=".tmp", dir=str(args.out.parent))
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(payload_text)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp_path, args.out)
+        except BaseException:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+            raise
 
     if args.mode == "plan":
-        print(json.dumps(report, indent=2))
+        print(json.dumps(report, indent=2, allow_nan=False))
         return 0
 
     print("=== RX 7800 XT (gfx1101) R19 Roofline Scenarios (T=1, 624 GB/s raw) ===")

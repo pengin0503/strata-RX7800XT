@@ -478,7 +478,7 @@ class TestXeStrataScriptGuard(unittest.TestCase):
         compile_cmd = [
             cls.gpp,
             "-std=c++17",
-            "-O2",
+            "-O0",
             "-Wall",
             "-Wextra",
             "-Werror",

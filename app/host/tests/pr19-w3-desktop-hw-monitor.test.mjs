@@ -184,8 +184,13 @@ test('run-config-check emits non-blocking Windows 11 RX 7800 XT warnings for GPU
   const nonRx = checkRunConfig(JSON.stringify({ elastic_mib: 20000 }));
   assert.deepEqual(nonRx, { ok: true, issues: [] });
 
-  assert.equal(checkRx7800XtWin11Env({ STRATA_HIP_GRAPH: '0' }).length, 0);
-  assert.equal(checkRx7800XtWin11Env({ GPU_MAX_HW_QUEUES: '2', STRATA_HIP_GRAPH: 'true' }).length, 2);
+  assert.equal(checkRx7800XtWin11Env({ STRATA_HIP_GRAPH: '0' }, { platform: 'win32' }).length, 0);
+  assert.equal(checkRx7800XtWin11Env({ GPU_MAX_HW_QUEUES: '2', STRATA_HIP_GRAPH: 'true' }, { platform: 'win32' }).length, 2);
+  // On Linux ROCm, STRATA_HIP_GRAPH=true is allowed; only GPU_MAX_HW_QUEUES is flagged.
+  assert.deepEqual(
+    checkRx7800XtWin11Env({ GPU_MAX_HW_QUEUES: '2', STRATA_HIP_GRAPH: 'true' }, { platform: 'linux' }).map(w => w.code),
+    ['win11-hip-hw-queues'],
+  );
 });
 
 test('GPU headroom and config warnings follow the same display, headless and WDDM profile', () => {

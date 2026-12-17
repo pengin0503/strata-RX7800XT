@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import os
 import struct
@@ -86,6 +88,43 @@ def write_synthetic_lhl(
     """Write a valid 28-byte .lhl v1 header (no payload needed for header inspection)."""
     header = struct.pack("<4sIIIIfI", b"LHLR", version, rank, n_embd, n_vocab, alpha, dtype_code)
     path.write_bytes(header)
+
+
+
+_REAL_SUBPROCESS_RUN = subprocess.run
+
+
+def _run_cli(cmd, *, capture_output=False, text=False, check=False, **kwargs):
+    if (
+        isinstance(cmd, (list, tuple))
+        and len(cmd) >= 2
+        and cmd[0] == sys.executable
+        and str(cmd[1]) == str(SCRIPT_PATH)
+        and not kwargs.get("env")
+    ):
+        argv = [str(x) for x in cmd[2:]]
+        out_buf = io.StringIO()
+        err_buf = io.StringIO()
+        rc = 0
+        with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+            try:
+                ret = tool.main(argv)
+                rc = int(ret) if ret is not None else 0
+            except SystemExit as exc:
+                if exc.code is None:
+                    rc = 0
+                elif isinstance(exc.code, int):
+                    rc = exc.code
+                else:
+                    err_buf.write(str(exc.code) + "\n")
+                    rc = 1
+        out_val = out_buf.getvalue() if text else out_buf.getvalue().encode("utf-8")
+        err_val = err_buf.getvalue() if text else err_buf.getvalue().encode("utf-8")
+        res = subprocess.CompletedProcess(cmd, rc, out_val, err_val)
+        if check and rc != 0:
+            raise subprocess.CalledProcessError(rc, cmd, output=out_val, stderr=err_val)
+        return res
+    return _REAL_SUBPROCESS_RUN(cmd, capture_output=capture_output, text=text, check=check, **kwargs)
 
 
 class MixLoraToolTests(unittest.TestCase):
@@ -337,7 +376,7 @@ class MixLoraToolTests(unittest.TestCase):
         write_synthetic_lhl(lhl_path, rank=29, n_embd=2048, n_vocab=248320, alpha=29.0, dtype_code=1)
 
         # CLI inspect --json
-        proc_ins = subprocess.run(
+        proc_ins = _run_cli(
             [sys.executable, str(SCRIPT_PATH), "inspect", str(gguf_path), "--json"],
             capture_output=True,
             text=True,
@@ -350,7 +389,7 @@ class MixLoraToolTests(unittest.TestCase):
         self.assertEqual(ins_data["fused_attn_qkv_gate"]["split_pairs_count"], 2)
 
         # CLI inspect text
-        proc_ins_txt = subprocess.run(
+        proc_ins_txt = _run_cli(
             [sys.executable, str(SCRIPT_PATH), "inspect", str(lhl_path)],
             capture_output=True,
             text=True,
@@ -361,7 +400,7 @@ class MixLoraToolTests(unittest.TestCase):
         self.assertIn("13.85 MiB", proc_ins_txt.stdout)
 
         # CLI plan --json
-        proc_plan = subprocess.run(
+        proc_plan = _run_cli(
             [
                 sys.executable,
                 str(SCRIPT_PATH),
@@ -390,7 +429,7 @@ class MixLoraToolTests(unittest.TestCase):
         self.assertEqual(plan_data["env_strata_mix_loras"], f"{gguf_path}@0.75;{lhl_path}@1")
 
         # CLI plan text
-        proc_plan_txt = subprocess.run(
+        proc_plan_txt = _run_cli(
             [sys.executable, str(SCRIPT_PATH), "plan", str(gguf_path), str(lhl_path)],
             capture_output=True,
             text=True,
@@ -404,7 +443,7 @@ class MixLoraToolTests(unittest.TestCase):
     def test_cli_error_on_invalid_file(self) -> None:
         bad_path = self.tmp_dir / "bad.bin"
         bad_path.write_bytes(b"NOPE12345678")
-        proc = subprocess.run(
+        proc = _REAL_SUBPROCESS_RUN(
             [sys.executable, str(SCRIPT_PATH), "inspect", str(bad_path)],
             capture_output=True,
             text=True,
@@ -559,7 +598,7 @@ class MixLoraToolTests(unittest.TestCase):
         self.assertTrue(full_all["os_budgets"]["linux-headless"]["fits_with_margin"])
 
     def test_cli_presets_json_and_text(self) -> None:
-        proc_json = subprocess.run(
+        proc_json = _run_cli(
             [sys.executable, str(SCRIPT_PATH), "presets", "--ctx", "65536", "--kv", "auto", "--json"],
             capture_output=True,
             text=True,
@@ -572,7 +611,7 @@ class MixLoraToolTests(unittest.TestCase):
         self.assertEqual(len(data["catalog"]), 13)
         self.assertGreaterEqual(len(data["recommended_stacks"]), 3)
 
-        proc_txt = subprocess.run(
+        proc_txt = _run_cli(
             [sys.executable, str(SCRIPT_PATH), "presets"],
             capture_output=True,
             text=True,
@@ -697,7 +736,7 @@ class MixLoraToolTests(unittest.TestCase):
 
     def test_cli_optimize_and_scorecard_json_and_markdown(self) -> None:
         # CLI optimize --json
-        proc_opt = subprocess.run(
+        proc_opt = _run_cli(
             [
                 sys.executable,
                 str(SCRIPT_PATH),
@@ -719,7 +758,7 @@ class MixLoraToolTests(unittest.TestCase):
         self.assertTrue(opt_data["recommendations"]["method_orthogonal"]["recommended"])
 
         # CLI optimize text
-        proc_opt_txt = subprocess.run(
+        proc_opt_txt = _run_cli(
             [sys.executable, str(SCRIPT_PATH), "optimize", "--preset", "ja_omp_stem", "--os", "linux-display"],
             capture_output=True,
             text=True,
@@ -731,7 +770,7 @@ class MixLoraToolTests(unittest.TestCase):
         self.assertIn("--method orthogonal", proc_opt_txt.stdout)
 
         # CLI scorecard --json
-        proc_sc_json = subprocess.run(
+        proc_sc_json = _run_cli(
             [
                 sys.executable,
                 str(SCRIPT_PATH),
@@ -761,7 +800,7 @@ class MixLoraToolTests(unittest.TestCase):
         self.assertGreater(gm["kernel_launch_reduction_pct"], 80.0)
 
         # CLI scorecard --markdown (grounded metrics, no synthetic 1000x+ claims)
-        proc_sc_md = subprocess.run(
+        proc_sc_md = _run_cli(
             [sys.executable, str(SCRIPT_PATH), "scorecard", "--preset", "ja_lite_omp_antislop", "--markdown"],
             capture_output=True,
             text=True,
@@ -866,7 +905,7 @@ class MixLoraToolTests(unittest.TestCase):
         self.assertTrue(ns.as_json)
 
         # 2) CLI dry-run --quantize-q8 --json resolves heretic_v3 lora/ subpath and emits Q8_0 STRATA_MIX_LORAS
-        proc_json = subprocess.run(
+        proc_json = _run_cli(
             [
                 sys.executable,
                 str(SCRIPT_PATH),
@@ -905,7 +944,7 @@ class MixLoraToolTests(unittest.TestCase):
         self.assertNotIn("-q8_0.gguf", dl_data["env_strata_mix_loras_fp16"])
 
         # 3) CLI dry-run text output for explicit adapter IDs
-        proc_txt = subprocess.run(
+        proc_txt = _run_cli(
             [
                 sys.executable,
                 str(SCRIPT_PATH),
@@ -1013,7 +1052,7 @@ class MixLoraToolTests(unittest.TestCase):
         self.assertAlmostEqual(tool.LORA_ALPHA_CATALOG["swiftfly_2_0"]["recommended_scale"], 0.7, places=5)
 
     def test_build_super_lora_dry_run_json_and_text(self) -> None:
-        proc_json = subprocess.run(
+        proc_json = _run_cli(
             [
                 sys.executable,
                 str(SCRIPT_PATH),
@@ -1065,7 +1104,7 @@ class MixLoraToolTests(unittest.TestCase):
         self.assertIn("lora/Qwen4-35B-A3B-Uncensored-Heretic-v3-LoRA.gguf", by_id["heretic_v3"]["download_url"])
 
         # Text output smoke check
-        proc_txt = subprocess.run(
+        proc_txt = _run_cli(
             [
                 sys.executable,
                 str(SCRIPT_PATH),
@@ -1116,7 +1155,7 @@ class MixLoraToolTests(unittest.TestCase):
         self.assertAlmostEqual(ns.sparse_layer_boost, 1.25, places=5)
         self.assertTrue(ns.no_q8_equalize)
 
-        proc = subprocess.run(
+        proc = _run_cli(
             [
                 sys.executable,
                 str(SCRIPT_PATH),
@@ -1188,7 +1227,7 @@ class MixLoraToolTests(unittest.TestCase):
         _write_payload_gguf(a_path, 1)
         _write_payload_gguf(b_path, 5)
 
-        proc = subprocess.run(
+        proc = _run_cli(
             [
                 sys.executable,
                 str(SCRIPT_PATH),
@@ -1271,7 +1310,7 @@ class MixLoraToolTests(unittest.TestCase):
         import mix_lora_merge as merge_mod  # noqa: E402
 
         # 1) CLI --dry-run --json with explicit --q8-refine-iters 2 --prune-threshold 1e-4
-        proc_dry = subprocess.run(
+        proc_dry = _run_cli(
             [
                 sys.executable,
                 str(SCRIPT_PATH),
@@ -1350,7 +1389,7 @@ class MixLoraToolTests(unittest.TestCase):
         _write_synth(a_path, 2)
         _write_synth(b_path, 7)
 
-        proc_live = subprocess.run(
+        proc_live = _run_cli(
             [
                 sys.executable,
                 str(SCRIPT_PATH),
@@ -1439,7 +1478,7 @@ class MixLoraToolTests(unittest.TestCase):
         self.assertEqual(build_res["out_dtype"], "q8_0")
 
         # 1) CLI verify-super-lora WITHOUT --sources (--json)
-        proc_no_src = subprocess.run(
+        proc_no_src = _run_cli(
             [
                 sys.executable,
                 str(SCRIPT_PATH),
@@ -1480,7 +1519,7 @@ class MixLoraToolTests(unittest.TestCase):
         self.assertEqual(cert_no_src["checks"]["source_retention"]["status"], "SKIPPED")
 
         # 2) CLI verify-super-lora WITH repeatable --sources (--json)
-        proc_with_src = subprocess.run(
+        proc_with_src = _run_cli(
             [
                 sys.executable,
                 str(SCRIPT_PATH),
@@ -1516,7 +1555,7 @@ class MixLoraToolTests(unittest.TestCase):
             self.assertLessEqual(item["global_cosine_retention"], 1.0)
 
         # 3) CLI text output check
-        proc_txt = subprocess.run(
+        proc_txt = _run_cli(
             [
                 sys.executable,
                 str(SCRIPT_PATH),
@@ -1537,7 +1576,7 @@ class MixLoraToolTests(unittest.TestCase):
         self.assertIn("2D=1, 3D-MoE=1", proc_txt.stdout)
 
         # 4) Norm spike failure gate returns exit code 1 and status == "FAIL"
-        proc_spike = subprocess.run(
+        proc_spike = _run_cli(
             [
                 sys.executable,
                 str(SCRIPT_PATH),

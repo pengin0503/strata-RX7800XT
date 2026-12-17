@@ -278,7 +278,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, bool& bitplane, std::string
             return a.layer != b.layer ? a.layer < b.layer : a.rank < b.rank;
         });
         l2pf.resize((size_t) g.n_layers);
-        const uint64_t cap_bytes = (l2pf_mib > 0 && l2pf_mib < (1L << 40)) ? ((uint64_t) l2pf_mib << 20) : 0ULL;
+        const uint64_t cap_bytes = (l2pf_mib > 0 && (uint64_t) l2pf_mib < (1ULL << 40)) ? ((uint64_t) l2pf_mib << 20) : 0ULL;
         uint64_t max_layer = 0;
         for (size_t idx = 0; idx < entries.size();) {
             const int32_t li = entries[idx].layer;
@@ -287,7 +287,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, bool& bitplane, std::string
             while (idx < entries.size() && entries[idx].layer == li) {
                 if (cap_bytes == 0ULL || kept < cap_bytes) {
                     uint64_t b = entries[idx].bytes;
-                    if (cap_bytes > 0ULL && kept + b > cap_bytes) b = cap_bytes - kept;
+                    if (cap_bytes > 0ULL && b > cap_bytes - kept) b = cap_bytes - kept;
                     dst.add(entries[idx].ptr, b);
                     kept += b;
                 }

@@ -110,8 +110,13 @@ def source_inventory(root):
         if path in prod:
             for flag in ENV.findall(text):
                 all_refs[flag].add(path)
+            last_pos = 0
+            line_no = 1
             for m in READ.finditer(text):
-                direct[m[1]].add(f"{path}:{text.count(chr(10), 0, m.start()) + 1}")
+                pos = m.start()
+                line_no += text.count("\n", last_pos, pos)
+                last_pos = pos
+                direct[m[1]].add(f"{path}:{line_no}")
         if PROTOTYPE.fullmatch(Path(path).name):
             prototypes[path] = ("engine_include_seen" if path in prod else
                                 "test_include_seen_only" if path in fixtures else "no_include_seen")
@@ -150,9 +155,14 @@ def build_report(root=ROOT):
             "route_or_measurement_certified": False,
         })
     try:
-        proc = subprocess.run(["git", "-C", str(root), "rev-parse", "HEAD"], text=True, capture_output=True)
+        proc = subprocess.run(
+            ["git", "-C", str(root), "rev-parse", "HEAD"],
+            text=True,
+            capture_output=True,
+            timeout=10,
+        )
         revision = proc.stdout.strip() if proc.returncode == 0 else None
-    except FileNotFoundError:
+    except (OSError, subprocess.TimeoutExpired):
         revision = None
     return {
         "schema": "strata.swift_route_inventory.v1",

@@ -58,6 +58,7 @@ async function withWiredServer(middlewareOpts, fn) {
   try {
     await fn({ localRlhf, request, baseUrl });
   } finally {
+    server.closeAllConnections?.();
     await new Promise((resolve) => server.close(resolve));
   }
 }

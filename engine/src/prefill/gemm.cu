@@ -811,12 +811,13 @@ bool Gemm::native_mmq(const uint16_t* X, int type, const void* W, float* Y, int6
     // because its gather buffers carry a zeroed tail; a dense tensor is passed as-is, so a K that
     // is not a full chunk multiple (e.g. the 640-value shared-expert down: 20 blocks of 32) stays on
     // the dequantize + cuBLAS path.
-    if (K > kMaxK || K % 256 != 0) return false;
+    if (T <= 0 || N <= 0 || K <= 0 || K > kMaxK || K % 256 != 0) return false;
     int64_t R = scratch_elems_ / (2 * K);   // FP32 activations for a chunk fit in the FP16 dequant scratch
     if (R > kRows) R = kRows;
     if (R > T) R = T;
     if (R < 1) return false;
     if (ldy <= 0) ldy = N;
+    if (ldy < N) return false;
 
     const auto up = [](size_t v) { return (v + 255) & ~(size_t) 255; };
     // The row table is read past its end by llama.cpp's MMQ (mul_mat_q: a whole J-column tile from the start of each tile, J up to 128; the stream-k fixup:

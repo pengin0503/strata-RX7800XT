@@ -718,16 +718,14 @@ __global__ void __launch_bounds__(SCORE_WARPS * 32, (V <= 8 ? 4 : 2)) block_scor
 // STRATA_SM75_PERF=1 (the P100 gain measured here is +1..3% at 30-60K tokens, under the 3% bar for a new default);
 // STRATA_SCORES_THREAD=1 turns it on, =0 off, on any CUDA card
 static bool sm70_default_on(int major, int minor) {
-    static const bool perf_on = [] {
-        const char* e = std::getenv("STRATA_SM70_PERF");
-        const char* d = std::getenv("STRATA_DEFAULTS");
-        return (e == nullptr || e[0] != '0') && !(d != nullptr && std::strcmp(d, "026") == 0);
-    }();
+    const char* e = std::getenv("STRATA_SM70_PERF");
+    const char* d = std::getenv("STRATA_DEFAULTS");
+    const bool perf_on = (e == nullptr || e[0] != '0') && !(d != nullptr && std::strcmp(d, "026") == 0);
     return strata::cc_of(major, minor) == 70 && perf_on;
 }
 
 bool scores_thread_on() {
-    static const int env = env_tristate("STRATA_SCORES_THREAD");
+    const int env = env_tristate("STRATA_SCORES_THREAD");
     if (env >= 0) return env != 0;
     static int ok[64] = {};   // 0 unknown, 1 yes, 2 no
     int dev = 0;

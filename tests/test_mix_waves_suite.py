@@ -155,7 +155,7 @@ class TestMixWavesSuite(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             exe = pathlib.Path(tmp) / "test_mix_waves_suite"
             cmd = [
-                "g++", "-std=c++20", "-O2", "-Wall", "-Wextra", "-Werror",
+                "g++", "-std=c++20", "-O0", "-Wall", "-Wextra", "-Werror",
                 "-fsanitize=address,undefined",
                 f"-I{REPO / 'engine/include'}",
                 f"-I{REPO / 'engine/src/mix'}",

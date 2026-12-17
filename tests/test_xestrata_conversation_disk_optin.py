@@ -1,5 +1,7 @@
 """Pytest harness compiling & running a C++17 ASan/UBSan test binary for ConversationDisk opt-in port."""
 
+from concurrent.futures import ThreadPoolExecutor
+import functools
 import os
 import shutil
 import subprocess
@@ -565,6 +567,7 @@ int main() {
 '''
 
 
+@functools.lru_cache(maxsize=1)
 def _compiler_supports_sanitizers() -> bool:
     gpp = shutil.which("g++")
     if not gpp:
@@ -598,82 +601,159 @@ def _compiler_supports_sanitizers() -> bool:
 
 
 class TestXeStrataConversationDiskOptIn(unittest.TestCase):
-    def _compile_and_run(self, extra_flags: list[str], label: str) -> None:
-        gpp = shutil.which("g++")
-        if not gpp:
+    gpp: str | None = None
+    san_ok: bool = False
+    results: dict[str, tuple[subprocess.CompletedProcess[str], subprocess.CompletedProcess[str] | None]] = {}
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.gpp = shutil.which("g++")
+        cls.results = {}
+        if not cls.gpp:
+            return
+        repo_root = Path(__file__).resolve().parent.parent
+        disk_hpp = repo_root / "engine" / "include" / "strata" / "core" / "conversation_disk.hpp"
+        disk_cpp = repo_root / "engine" / "src" / "core" / "conversation_disk.cpp"
+        if not disk_hpp.is_file() or not disk_cpp.is_file():
+            return
+        cls.san_ok = _compiler_supports_sanitizers()
+        variants: list[tuple[str, list[str]]] = [("release_O2_Werror", ["-O2"])]
+        if cls.san_ok:
+            variants.append(("asan_ubsan", ["-O0", "-fsanitize=address,undefined", "-fno-omit-frame-pointer"]))
+
+        with tempfile.TemporaryDirectory(prefix="strata_conv_disk_suite_") as tmpdir:
+            test_cpp = os.path.join(tmpdir, "test_conversation_disk_optin.cpp")
+            with open(test_cpp, "w", encoding="utf-8") as f:
+                f.write(CPP_TEST_SOURCE)
+            ext = ".exe" if os.name == "nt" else ""
+
+            def _compile_obj(extra_flags: list[str], src_path: str, obj_path: str) -> subprocess.CompletedProcess[str]:
+                return subprocess.run(
+                    [
+                        cls.gpp,
+                        "-std=c++17",
+                        "-Wall",
+                        "-Wextra",
+                        "-Werror",
+                        "-pthread",
+                        *extra_flags,
+                        f"-I{repo_root / 'engine' / 'include'}",
+                        f"-I{repo_root / 'engine' / 'src' / 'core'}",
+                        "-c",
+                        src_path,
+                        "-o",
+                        obj_path,
+                    ],
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    check=False,
+                )
+
+            # Compile all object files across release & ASan/UBSan concurrently
+            obj_jobs: dict[tuple[str, str], tuple[str, list[str], str]] = {}
+            for label, extra_flags in variants:
+                obj_jobs[(label, "disk")] = (str(disk_cpp), extra_flags, os.path.join(tmpdir, f"disk_{label}.o"))
+                obj_jobs[(label, "test")] = (test_cpp, extra_flags, os.path.join(tmpdir, f"test_{label}.o"))
+
+            max_workers = min(len(obj_jobs), max(2, os.cpu_count() or 2))
+            with ThreadPoolExecutor(max_workers=max_workers) as pool:
+                futs = {
+                    key: pool.submit(_compile_obj, flags, src, obj)
+                    for key, (src, flags, obj) in obj_jobs.items()
+                }
+                obj_procs = {key: fut.result() for key, fut in futs.items()}
+
+            def _link_and_run(label: str, extra_flags: list[str]) -> tuple[subprocess.CompletedProcess[str], subprocess.CompletedProcess[str] | None]:
+                p_disk = obj_procs[(label, "disk")]
+                p_test = obj_procs[(label, "test")]
+                if p_disk.returncode != 0 or p_disk.stderr.strip():
+                    return p_disk, None
+                if p_test.returncode != 0 or p_test.stderr.strip():
+                    return p_test, None
+                binary = os.path.join(tmpdir, f"test_conversation_disk_{label}{ext}")
+                link_proc = subprocess.run(
+                    [
+                        cls.gpp,
+                        "-pthread",
+                        *extra_flags,
+                        obj_jobs[(label, "disk")][2],
+                        obj_jobs[(label, "test")][2],
+                        "-o",
+                        binary,
+                    ],
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    check=False,
+                )
+                if link_proc.returncode != 0 or link_proc.stderr.strip():
+                    return link_proc, None
+                run_tmp = os.path.join(tmpdir, f"run_{label}")
+                os.makedirs(run_tmp, exist_ok=True)
+                run_env = os.environ.copy()
+                run_env["TMPDIR"] = run_tmp
+                run_env["TEMP"] = run_tmp
+                run_env["TMP"] = run_tmp
+                run_proc = subprocess.run(
+                    [binary],
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    env=run_env,
+                    check=False,
+                )
+                return link_proc, run_proc
+
+            with ThreadPoolExecutor(max_workers=len(variants)) as pool:
+                run_futs = {
+                    label: pool.submit(_link_and_run, label, flags)
+                    for label, flags in variants
+                }
+                for label, fut in run_futs.items():
+                    cls.results[label] = fut.result()
+
+    def _assert_variant(self, label: str) -> None:
+        if not self.gpp:
             self.skipTest("g++ not available on this host")
         repo_root = Path(__file__).resolve().parent.parent
         disk_hpp = repo_root / "engine" / "include" / "strata" / "core" / "conversation_disk.hpp"
         disk_cpp = repo_root / "engine" / "src" / "core" / "conversation_disk.cpp"
         self.assertTrue(disk_hpp.is_file(), f"Missing header: {disk_hpp}")
         self.assertTrue(disk_cpp.is_file(), f"Missing source: {disk_cpp}")
-
-        with tempfile.TemporaryDirectory() as tmpdir:
-            test_cpp = os.path.join(tmpdir, "test_conversation_disk_optin.cpp")
-            with open(test_cpp, "w", encoding="utf-8") as f:
-                f.write(CPP_TEST_SOURCE)
-            ext = ".exe" if os.name == "nt" else ""
-            binary = os.path.join(tmpdir, f"test_conversation_disk_{label}{ext}")
-            compile_cmd = [
-                gpp,
-                "-std=c++17",
-                "-Wall",
-                "-Wextra",
-                "-Werror",
-                "-pthread",
-                *extra_flags,
-                f"-I{repo_root / 'engine' / 'include'}",
-                f"-I{repo_root / 'engine' / 'src' / 'core'}",
-                str(disk_cpp),
-                test_cpp,
-                "-o",
-                binary,
-            ]
-            compile_proc = subprocess.run(
-                compile_cmd,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                check=False,
-            )
-            self.assertEqual(
-                compile_proc.returncode,
-                0,
-                f"[{label}] g++ compilation failed:\nSTDOUT:\n{compile_proc.stdout}\nSTDERR:\n{compile_proc.stderr}",
-            )
-            self.assertEqual(
-                compile_proc.stderr.strip(),
-                "",
-                f"[{label}] Expected zero compiler warnings, got:\n{compile_proc.stderr}",
-            )
-
-            run_proc = subprocess.run(
-                [binary],
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                check=False,
-            )
-            self.assertEqual(
-                run_proc.returncode,
-                0,
-                f"[{label}] C++ test binary failed:\nSTDOUT:\n{run_proc.stdout}\nSTDERR:\n{run_proc.stderr}",
-            )
-            self.assertIn("ALL XESTRATA CONVERSATION_DISK OPT-IN TESTS PASSED", run_proc.stdout)
-            print(f"[{label}] {run_proc.stdout.strip()}")
+        compile_proc, run_proc = self.results[label]
+        self.assertEqual(
+            compile_proc.returncode,
+            0,
+            f"[{label}] g++ compilation failed:\nSTDOUT:\n{compile_proc.stdout}\nSTDERR:\n{compile_proc.stderr}",
+        )
+        self.assertEqual(
+            compile_proc.stderr.strip(),
+            "",
+            f"[{label}] Expected zero compiler warnings, got:\n{compile_proc.stderr}",
+        )
+        self.assertIsNotNone(run_proc)
+        assert run_proc is not None
+        self.assertEqual(
+            run_proc.returncode,
+            0,
+            f"[{label}] C++ test binary failed:\nSTDOUT:\n{run_proc.stdout}\nSTDERR:\n{run_proc.stderr}",
+        )
+        self.assertIn("ALL XESTRATA CONVERSATION_DISK OPT-IN TESTS PASSED", run_proc.stdout)
+        print(f"[{label}] {run_proc.stdout.strip()}")
 
     def test_release_strict_werror(self) -> None:
-        self._compile_and_run(["-O2"], "release_O2_Werror")
+        self._assert_variant("release_O2_Werror")
 
     def test_asan_ubsan(self) -> None:
-        if not _compiler_supports_sanitizers():
+        if not self.gpp:
+            self.skipTest("g++ not available on this host")
+        if not self.san_ok:
             self.skipTest("ASan/UBSan not supported by host g++")
-        self._compile_and_run(
-            ["-O1", "-g", "-fsanitize=address,undefined", "-fno-omit-frame-pointer"],
-            "asan_ubsan",
-        )
+        self._assert_variant("asan_ubsan")
 
 
 if __name__ == "__main__":

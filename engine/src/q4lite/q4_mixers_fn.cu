@@ -642,6 +642,7 @@ public:
     }
 
     bool rollback_async(int pos0, int n_keep, cudaStream_t s, std::string& err) override {
+        if (n_keep < 0) { err = "rollback_async: negative n_keep"; return false; }
         bool gdn_keep_written = false;
         for (int il = 0; il < nl_ * T_; ++il) {   // slot 0 only (MTP)
             G& g = gdn_[il];

@@ -14,13 +14,18 @@
 # filled .dynamic and it crashes at start, #4337) and runs the bundled `rg` once. A single "0 file(s) differ" and "ok" is what a release needs.
 set -euo pipefail
 
-IN="$(realpath "${1:?in.AppImage}")"; OUT="${2:-}"
+IN="$(realpath "${1:?in.AppImage}")"
+shift
+OUT=""
+if [ $# -gt 0 ] && [[ "$1" != --* ]]; then
+  OUT="$1"
+  shift
+fi
 RES="$(cd "$(dirname "${BASH_SOURCE[0]}")/../src-tauri/resources" && pwd)"
 CHECK=0
-shift 2 || true
 while [ $# -gt 0 ]; do
   case "$1" in
-    --resources) RES="$(cd "$2" && pwd)"; shift 2 ;;
+    --resources) RES="$(cd "${2:?--resources needs a path}" && pwd)"; shift 2 ;;
     --check) CHECK=1; shift ;;
     *) echo "unknown option $1" >&2; exit 2 ;;
   esac

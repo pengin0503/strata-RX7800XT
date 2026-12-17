@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import os
 import pathlib
 import shutil
@@ -720,12 +721,19 @@ class TestXeStrataCopyDraftPack(unittest.TestCase):
     def setUpClass(cls) -> None:
         cls.gpp = shutil.which("g++")
         if cls.gpp:
-            cls.release_build = _compile_and_run(cls.gpp, ["-O2"])
-            if _compiler_supports_sanitizers(cls.gpp):
-                cls.sanitizer_build = _compile_and_run(
-                    cls.gpp,
-                    ["-O1", "-g", "-fsanitize=address,undefined", "-fno-omit-frame-pointer"],
-                )
+            san_ok = _compiler_supports_sanitizers(cls.gpp)
+            if san_ok:
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    f_rel = pool.submit(_compile_and_run, cls.gpp, ["-O2"])
+                    f_san = pool.submit(
+                        _compile_and_run,
+                        cls.gpp,
+                        ["-O0", "-fsanitize=address,undefined", "-fno-omit-frame-pointer"],
+                    )
+                    cls.release_build = f_rel.result()
+                    cls.sanitizer_build = f_san.result()
+            else:
+                cls.release_build = _compile_and_run(cls.gpp, ["-O2"])
 
     def _require_release(self) -> Dict[str, object]:
         if not self.gpp or self.release_build is None:

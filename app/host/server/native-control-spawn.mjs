@@ -208,7 +208,7 @@ export function linuxRocmEnv(baseEnv, { backend = null } = {}) {
 
 export function terminateProcess(proc, signal = 'SIGTERM') {
   if (!proc) return;
-  if (process.platform !== 'win32' && Number.isInteger(proc.pid) && proc.pid > 0) {
+  if (process.platform !== 'win32' && Number.isInteger(proc.pid) && proc.pid > 1) {
     try { process.kill(-proc.pid, signal); return; } catch { /* group gone or not detached */ }
   }
   try { proc.kill?.(signal); } catch { /* already exited */ }

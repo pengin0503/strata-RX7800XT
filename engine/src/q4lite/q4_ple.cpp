@@ -34,6 +34,12 @@ uint64_t nth_prime_after(uint64_t start, int count) {
 }  // namespace
 
 void PleHash::init(int ngram_size, int heads_per_ngram, int64_t vocab_base, int unigram_vocab, int seed, int ple_layer_index, int eos_id) {
+    if (ngram_size < 2 || ngram_size > 8 || heads_per_ngram <= 0) {
+        ngram = 0; heads_per = 0; n_heads = 0; eos = eos_id;
+        mult.clear(); vocab.clear(); offset.clear(); total_rows = 0;
+        return;
+    }
+    if (vocab_base < 1) vocab_base = 1;
     ngram = ngram_size;
     heads_per = heads_per_ngram;
     n_heads = (ngram_size - 1) * heads_per_ngram;
@@ -63,7 +69,8 @@ void PleHash::init(int ngram_size, int heads_per_ngram, int64_t vocab_base, int 
 }
 
 void PleHash::rows(const int32_t* tok, int n, const int32_t* ctx, uint32_t* out) const {
-    if (n <= 0 || ngram < 2 || ngram > 8) return;
+    if (n <= 0 || !tok || !ctx || !out || ngram < 2 || ngram > 8 || heads_per <= 0 || n_heads != (ngram - 1) * heads_per) return;
+    if (mult.size() < static_cast<size_t>(ngram) || vocab.size() < static_cast<size_t>(n_heads) || offset.size() < static_cast<size_t>(n_heads)) return;
     // Q4-lite and MIX use this geometry on the token, spec and prompt
     // paths. Preserve the snapshot path for overlapping inputs and output.
     const auto src = reinterpret_cast<uintptr_t>(tok), dst = reinterpret_cast<uintptr_t>(out);

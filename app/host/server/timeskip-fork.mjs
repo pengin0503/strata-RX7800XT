@@ -13,7 +13,7 @@
  */
 
 import { randomUUID } from 'node:crypto';
-import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { diffRun, runImagePath, isNoisePath } from './timeskip.mjs';
 import { isViewStep } from './agent/plan.mjs';
@@ -455,9 +455,39 @@ export function createForkTimeskip({ agent, dir, notify = () => {}, now = Date.n
       const r = runs.get(String(id));
       if (!r) throw new Error('No such Time-skip run.');
       const back = join(dir, r.id, 'rollback');
+      const isRealWorkspaceTarget = (workspace, dst) => {
+        const wsRoot = resolve(workspace);
+        const absDst = resolve(dst);
+        const relDst = relative(wsRoot, absDst);
+        if (!relDst || relDst.startsWith('..') || isAbsolute(relDst)) return false;
+        try {
+          if (lstatSync(absDst).isSymbolicLink()) return false;
+        } catch { /* does not exist yet */ }
+        let realWs = wsRoot;
+        try { realWs = realpathSync(wsRoot); } catch { return false; }
+        const wsPrefix = realWs.endsWith(sep) ? realWs : realWs + sep;
+        let probe = dirname(absDst);
+        while (!existsSync(probe)) {
+          const parent = dirname(probe);
+          if (parent === probe) break;
+          probe = parent;
+        }
+        try {
+          const realProbe = realpathSync(probe);
+          return realProbe === realWs || realProbe.startsWith(wsPrefix);
+        } catch { return false; }
+      };
       if (restore) {
         if (!existsSync(back)) throw new Error('There is nothing to put back.');
-        cpSync(back, r.workspace, { recursive: true, force: true });
+        const indexFile = join(back, '.index.json');
+        cpSync(back, r.workspace, {
+          recursive: true,
+          force: true,
+          filter: s => {
+            if (s === indexFile) return false;
+            try { return !lstatSync(s).isSymbolicLink(); } catch { return false; }
+          },
+        });
         const wsRoot = resolve(r.workspace);
         for (const rel of readIndex(back).created) {
           if (typeof rel !== 'string' || !rel || rel.includes('\0')) continue;
@@ -486,6 +516,7 @@ export function createForkTimeskip({ agent, dir, notify = () => {}, now = Date.n
       for (const rel of walkGen(from)) {
         if (isNoisePath(rel)) continue;
         const src = join(from, rel), dst = join(r.workspace, rel);
+        if (!isRealWorkspaceTarget(r.workspace, dst)) continue;
         let stDst = null;
         try { stDst = statSync(dst); } catch { stDst = null; }
         if (stDst) {

@@ -205,7 +205,9 @@ const char* isa_floor_build() {
 int iq256_gather_setting() {
     const char* v = std::getenv("STRATA_IQ256_GATHER");
     if (v == nullptr || v[0] == '\0') return -1;
-    return std::atoi(v) != 0 ? 1 : 0;
+    char* end = nullptr;
+    const long parsed = std::strtol(v, &end, 10);
+    return (end != v && parsed != 0) ? 1 : 0;
 }
 
 #if defined(__x86_64__) || defined(__i386__) || defined(_M_X64) || defined(_M_IX86)
@@ -260,7 +262,10 @@ bool cpu_avxvnni_ok() {
         return ((r[0] >> 4) & 1u) != 0;        // AVX-VNNI; VEX-encoded, so the OS state is AVX's (cpu_avx2_ok)
     }();
     if (!hw_ok) return false;
-    if (const char* v = std::getenv("STRATA_NO_AVXVNNI"); v != nullptr && std::atoi(v) != 0) return false;
+    if (const char* v = std::getenv("STRATA_NO_AVXVNNI"); v != nullptr && v[0] != '\0') {
+        char* end = nullptr;
+        if (std::strtol(v, &end, 10) != 0 && end != v) return false;
+    }
     return isa_floor_build()[0] == '\0' && cpu_isa_cap() >= 3 && cpu_avx2_ok();
 }
 

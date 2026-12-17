@@ -8,12 +8,14 @@ import argparse
 import array
 from collections import Counter
 from contextlib import closing
+import functools
 import hashlib
 import json
 import math
 import os
 from pathlib import Path
 import re
+import stat
 import statistics
 import struct
 import subprocess
@@ -1136,9 +1138,39 @@ def ranking(path, *, learned=False):
     return pairs
 
 
+_STAMP_FULL_READ_LIMIT = 65536
+_STAMP_SAMPLE_BYTES = 4096
+
+
+def _stamp_content_digest(path, info):
+    if not stat.S_ISREG(info.st_mode):
+        return ""
+    size = info.st_size
+    if size == 0:
+        return ""
+    h = hashlib.blake2b(digest_size=16)
+    with open(path, "rb") as fh:
+        if size <= _STAMP_FULL_READ_LIMIT:
+            h.update(fh.read())
+        else:
+            h.update(fh.read(_STAMP_SAMPLE_BYTES))
+            fh.seek(size // 2)
+            h.update(fh.read(_STAMP_SAMPLE_BYTES))
+            fh.seek(max(0, size - _STAMP_SAMPLE_BYTES))
+            h.update(fh.read(_STAMP_SAMPLE_BYTES))
+    return h.hexdigest()
+
+
 def input_stamp(path):
     info = path.stat()
-    return info.st_size, info.st_mtime_ns, info.st_dev, info.st_ino, info.st_ctime_ns
+    return (
+        info.st_size,
+        info.st_mtime_ns,
+        info.st_dev,
+        info.st_ino,
+        info.st_ctime_ns,
+        _stamp_content_digest(path, info),
+    )
 
 
 def input_hash(path, stamp, cache):
@@ -2545,8 +2577,13 @@ def needle_gate_report(passed, total):
     }
 
 
+@functools.lru_cache(maxsize=256)
+def _compile_counter_re(pattern):
+    return re.compile("^" + pattern, re.M)
+
+
 def counter(text, pattern):
-    matches = re.findall("^" + pattern, text, re.M)
+    matches = _compile_counter_re(pattern).findall(text)
     require(len(matches) == 1, "missing, duplicate or invalid engine counter: " + pattern)
     return matches[0]
 
@@ -2628,13 +2665,16 @@ def prompt_echo_matches(line, start, prompt):
     return n == len(prompt)
 
 
+_PROMPT_PREFIX_RE = re.compile(r"prompt +:")
+
+
 def compact_prompt_log(source, dest, prompt, receipt, *, verify=True, echo=()):
     lines = []
     first_echo = None
     valid = False
     count = 0
     for line in source:
-        match = re.match(r"prompt +:", line)
+        match = _PROMPT_PREFIX_RE.match(line) if line.startswith("prompt") else None
         if not match:
             lines.append(line)
             continue

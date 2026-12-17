@@ -716,7 +716,10 @@ struct PleTable::Impl {
     mutable int check_reports = 0;
     static bool check_on() {
         const char* v = std::getenv("STRATA_PLE_CHECK");
-        return v != nullptr && std::atoi(v) != 0;
+        if (v == nullptr || v[0] == '\0') return false;
+        char* end = nullptr;
+        const long parsed = std::strtol(v, &end, 10);
+        return end != v && parsed != 0;
     }
     bool verify_q8_eligible() const {
         return swift_ple_geometry(core::kCompiledGeometry) && mode == PleIo::Direct && reader.is_open() &&

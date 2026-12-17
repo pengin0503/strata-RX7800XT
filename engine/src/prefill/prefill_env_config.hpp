@@ -46,19 +46,25 @@ inline bool is_true_token(const char* v) {
     return std::strcmp(v, "1") == 0 || eq_ci(v, "true") || eq_ci(v, "on") || eq_ci(v, "yes");
 }
 
+inline long parse_nonzero_or(const char* v, long fallback) {
+    char* end = nullptr;
+    const long parsed = std::strtol(v, &end, 10);
+    return (end != v) ? parsed : fallback;
+}
+
 inline bool flag_default_on(const char* name) {
     const char* v = std::getenv(name);
     if (v == nullptr || v[0] == '\0') return true;
     if (is_false_token(v)) return false;
     if (is_true_token(v)) return true;
-    return std::atoi(v) != 0;
+    return parse_nonzero_or(v, 0) != 0;
 }
 
 inline bool value_default_off(const char* v) {
     if (v == nullptr || v[0] == '\0') return false;
     if (is_false_token(v)) return false;
     if (is_true_token(v)) return true;
-    return std::atoi(v) != 0;
+    return parse_nonzero_or(v, 0) != 0;
 }
 
 inline bool flag_default_off(const char* name) {
@@ -105,7 +111,7 @@ inline bool prefill_mmq_disabled() {
     if (e == nullptr || e[0] == '\0') return false;
     if (is_false_token(e)) return true;
     if (is_true_token(e)) return false;
-    return std::atoi(e) == 0;
+    return parse_nonzero_or(e, 0) == 0;
 }
 
 // STRATA_KV_HOST_DMA (HIP: default OFF, =1/true enables; CUDA: default ON via core::kv_host_dma_on)
@@ -171,7 +177,7 @@ inline bool ple_preissue_on() {
 inline int64_t ple_warm_chunk() {
     const char* v = raw("STRATA_PLE_WARM_CHUNK");
     if (v == nullptr || v[0] == '\0' || is_false_token(v)) return 0;
-    const int64_t n = static_cast<int64_t>(std::atoll(v));
+    const int64_t n = static_cast<int64_t>(std::strtoll(v, nullptr, 10));
     return n > 0 ? n : 0;
 }
 
@@ -208,7 +214,7 @@ inline bool prefill_copy_wait_dedupe(bool routed_stream_requested) {
 inline int pf_batch_override() {
     const char* v = raw("STRATA_PF_BATCH");
     if (v == nullptr || v[0] == '\0' || is_false_token(v)) return 0;
-    const int n = std::atoi(v);
+    const int n = static_cast<int>(std::strtol(v, nullptr, 10));
     return n > 0 ? n : 0;
 }
 
@@ -297,7 +303,7 @@ const char* lm_chunk_probe(Read read = raw) {
     for (const char* flag : {"STRATA_F16_RANGE", "STRATA_DBG_NAN", "STRATA_STATE_HASH_GDN", "STRATA_PF_STEP_SYNC"})
         if (value_default_off(read(flag))) return flag;
     for (const char* flag : {"STRATA_HC_UPMIX_CHECK", "STRATA_CVEC_FUSE_CHECK"})
-        if (const char* v = read(flag); v && std::atoi(v) > 0) return flag;
+        if (const char* v = read(flag); v && parse_nonzero_or(v, 0) > 0) return flag;
     return nullptr;
 }
 
@@ -328,17 +334,17 @@ inline bool dump_moe_layer_all() {
 
 inline int dump_moe_layer_index() {
     const char* e = dump_moe_layer_raw();
-    return e != nullptr ? std::atoi(e) : 0;
+    return e != nullptr ? static_cast<int>(std::strtol(e, nullptr, 10)) : 0;
 }
 
 inline long long qsa_dump_last() {
     const char* e = raw("STRATA_QSA_DUMP_LAST");
-    return e != nullptr ? std::atoll(e) : 4096LL;
+    return e != nullptr ? std::strtoll(e, nullptr, 10) : 4096LL;
 }
 
 inline int qsa_dump_layer() {
     const char* e = raw("STRATA_QSA_DUMP_LAYER");
-    return e != nullptr ? std::atoi(e) : -1;
+    return e != nullptr ? static_cast<int>(std::strtol(e, nullptr, 10)) : -1;
 }
 
 // ---- Per-run thread-local env snapshot for hot GEMM / prefill dispatch ----

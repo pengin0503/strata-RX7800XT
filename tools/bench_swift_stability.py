@@ -6,6 +6,7 @@ import argparse
 from collections import deque
 from contextlib import closing
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -28,6 +29,26 @@ else:
 DAY = 24 * 3600
 SAMPLE_ROWS = 4
 DEVICE = re.compile(r"card[0-9]+")
+_TOKEN_LINE_RE = re.compile(r"T (\d+)")
+_WRITE_BYTES_RE = re.compile(r"^write_bytes: (\d+)$", re.M)
+_VMRSS_RE = re.compile(r"^VmRSS:\s+(\d+) kB$", re.M)
+_DRAFTER_RE = re.compile(r"^strata mtp:|^strata generate: DFlash2 drafter on", re.M)
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    tmp = path.parent / f".{path.name}.tmp"
+    try:
+        with tmp.open("w", encoding="utf-8") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        tmp.replace(path)
+    except BaseException:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 CASE_LIMITS = {"ja": (2, 2048, 256), "code": (2, 2048, 256), "prefill_8k": (8192, 8192, 256),
                "long": (32768, 1040376, 8192)}
 NONFINITE = re.compile(r"^strata (?:serve|verify):.*(?:non-finite logits|NaN/Inf)", re.I)
@@ -146,7 +167,7 @@ class Engine:
                     bench.require(not reused_seen and not i and line == "REUSED 0", "non-fresh request")
                     reused_seen = True
                 elif line == "T" or line.startswith("T "):
-                    m = re.fullmatch(r"T (\d+)", line)
+                    m = _TOKEN_LINE_RE.fullmatch(line)
                     bench.require(m and i < len(expected) and int(m[1]) == expected[i],
                                   f"token mismatch at committed index {i}")
                     i += 1
@@ -174,7 +195,8 @@ def steady(rows, rss_growth, vram_growth, allowed_drop):
     for name in early[0]["cases"]:
         for key in ("prefill_ms", "decode_ms"):
             a, b = (statistics.median(row["cases"][name][key] for row in group) for group in (early, late))
-            if a / b < 1 - allowed_drop:
+            if (not math.isfinite(a) or not math.isfinite(b) or a <= 0 or b <= 0
+                    or (a / b) < (1.0 - allowed_drop)):
                 reasons.append(f"{name}.{key}")
     return reasons
 
@@ -192,13 +214,13 @@ def physical_device(card):
 
 
 def write_bytes(pid):
-    m = re.search(r"^write_bytes: (\d+)$", Path(f"/proc/{pid}/io").read_text(), re.M)
+    m = _WRITE_BYTES_RE.search(Path(f"/proc/{pid}/io").read_text(encoding="utf-8"))
     bench.require(m, "missing native write_bytes counter")
     return int(m[1])
 
 
 def sample(pid, sensors, baseline_swap, baseline_writes):
-    rss = re.search(r"^VmRSS:\s+(\d+) kB$", Path(f"/proc/{pid}/status").read_text(), re.M)
+    rss = _VMRSS_RE.search(Path(f"/proc/{pid}/status").read_text(encoding="utf-8"))
     bench.require(rss and bench.swap()[:2] == baseline_swap and bench.swap_used_kib() == 0,
                   "missing RSS or system swap used during soak")
     bench.require(write_bytes(pid) == baseline_writes, "native process wrote to storage during soak")
@@ -256,11 +278,11 @@ def run(a):
     baseline_swap = bench.swap()[:2]
     bench.require(bench.swap_used_kib() == 0, "system swap already in use")
     a.out.mkdir(mode=0o700, parents=False, exist_ok=False)
-    (a.out / "plan.json").write_text(json.dumps(plan, indent=2) + "\n")
+    _atomic_write_text(a.out / "plan.json", json.dumps(plan, indent=2, allow_nan=False) + "\n")
     k, early, late = 0, [], deque(maxlen=SAMPLE_ROWS)
     regressions = set()
     peak_rss = peak_vram = peak_temp = peak_power = 0
-    with (a.out / "cycles.jsonl").open("w", buffering=1) as journal:
+    with (a.out / "cycles.jsonl").open("w", encoding="utf-8", buffering=1) as journal:
         with Engine(cmd, {**bench.clean_env(), **env}, a.timeout) as e:
             try:
                 e.ready(a.max_context)
@@ -272,7 +294,7 @@ def run(a):
                 ple = bench.counter(startup, r"strata generate: PLE on, table [1-9]\d* rows of (.+)$")
                 bench.require(pack == str(a.pack) and ple == str(a.ple), "wrong runtime Swift expert pack or PLE table")
                 if a.mode == "plain":
-                    bench.require(not re.search(r"^strata mtp:|^strata generate: DFlash2 drafter on", startup, re.M),
+                    bench.require(not _DRAFTER_RE.search(startup),
                                   "plain engine unexpectedly loaded a drafter")
                 else:
                     bench.require("draft head over 95324 tokens " in startup, "missing Swift draft vocabulary evidence")
@@ -321,16 +343,14 @@ def run(a):
                 bench.require(bench.swap()[:2] == baseline_swap and bench.swap_used_kib() == 0,
                               "system swap changed during shutdown")
             except Exception:
-                (a.out / "diagnostics-tail.txt").write_text("\n".join(e.tail) + "\n")
+                (a.out / "diagnostics-tail.txt").write_text("\n".join(e.tail) + "\n", encoding="utf-8")
                 raise
     reasons = sorted(regressions)
     result = {**plan, "status": "sampled stability passed" if reasons == [] else "stability regression",
               "observed_seconds": elapsed, "completed_cycles": k, "failures": reasons,
               "peaks": {"rss_kib": peak_rss, "vram_b": peak_vram, "temp_milli_c": peak_temp,
                         "board_power_uw": peak_power}}
-    tmp = a.out / ".report.tmp"
-    tmp.write_text(json.dumps(result, indent=2, allow_nan=False) + "\n")
-    tmp.replace(a.out / "report.json")
+    _atomic_write_text(a.out / "report.json", json.dumps(result, indent=2, allow_nan=False) + "\n")
     return result
 
 

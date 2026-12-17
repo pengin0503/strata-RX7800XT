@@ -234,6 +234,10 @@ struct Stager {
                     if (failed.load(std::memory_order_acquire) || skipped[(size_t) i].load(std::memory_order_acquire)) continue;   // nothing will read it: no copy
                     const Job& jb = jobs[(size_t) i];
                     if (jb.from == nullptr) {
+                        if (jb.bytes > deferred_blob_bytes) {
+                            failed.store(true, std::memory_order_release);
+                            continue;
+                        }
                         if (jb.src && jb.bytes > 0) std::memcpy(buf[i % kRing], jb.src, jb.bytes);
                         continue;
                     }

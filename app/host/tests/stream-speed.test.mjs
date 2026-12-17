@@ -36,5 +36,5 @@ test('live speed counts reasoning tokens over decode time, not the answer over t
     assert.ok(last.tokensOut >= 50, 'reasoning tokens are counted');
     assert.equal(result.tokensOut, 100);
     assert.ok(result.tps > 22 && result.tps < 80, `final tok/s ${result.tps}`);
-  } finally { server.close(); }
+  } finally { server.closeAllConnections?.(); server.close(); }
 });

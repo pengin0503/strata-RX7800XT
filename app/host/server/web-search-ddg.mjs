@@ -19,7 +19,7 @@
  *
  * Nothing in this file touches the Harness, so it can be tested alone. `strata-search.mjs` is the plugin that registers it.
  */
-import { BING_URL, bingLooksBlocked, parseBingResults } from './web-search-bing.mjs';
+import { BING_URL, bingLooksBlocked, isPublicHttpUrl, parseBingResults } from './web-search-bing.mjs';
 
 export const DDG_PROVIDER_ID = 'strata-duckduckgo';
 
@@ -35,11 +35,16 @@ const COOLDOWN_MS = 60_000;
 const COOLDOWN_MAX_MS = 10 * 60_000;
 const RETRY_PAUSE_MS = 1500;
 
-const ENTITIES = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: ' ', '#39': "'", '#x27': "'", '#x2F': '/' };
+const MAX_HTML_CHARS = 2 * 1024 * 1024;
+const MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
+
+const ENTITIES = Object.assign(Object.create(null), { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: ' ', '#39': "'", '#x27': "'", '#x2F': '/' });
 const decode = text => String(text ?? '').replace(/&(#x?[0-9a-f]+|[a-z]+);/gi, (whole, key) => {
   if (key[0] === '#') {
     const code = key[1].toLowerCase() === 'x' ? parseInt(key.slice(2), 16) : parseInt(key.slice(1), 10);
-    return Number.isFinite(code) && code > 0 && code < 0x110000 ? String.fromCodePoint(code) : whole;
+    return Number.isFinite(code) && code > 0 && code < 0x110000 && (code < 0xd800 || code > 0xdfff)
+      ? String.fromCodePoint(code)
+      : whole;
   }
   return ENTITIES[key.toLowerCase()] ?? whole;
 });
@@ -54,16 +59,16 @@ export function realUrl(href) {
     const target = url.searchParams.get('uddg');
     if (target) {
       const dest = new URL(target);
-      return /^https?:$/.test(dest.protocol) ? dest.href : null;
+      return isPublicHttpUrl(dest) ? dest.href : null;
     }
-    if (url.hostname.endsWith('duckduckgo.com')) return null;      // an internal link, an ad or a "more results" link
-    return /^https?:$/.test(url.protocol) ? url.href : null;
+    if (/(^|\.)duckduckgo\.com$/i.test(url.hostname)) return null; // an internal link, an ad or a "more results" link
+    return isPublicHttpUrl(url) ? url.href : null;
   } catch { return null; }
 }
 
 /** The result list of the HTML page. Tolerant: a result needs a link and a title; the snippet is optional. */
 export function parseHtmlResults(html) {
-  const src = String(html ?? '');
+  const src = String(html ?? '').slice(0, MAX_HTML_CHARS);
   const out = [];
   const links = [...src.matchAll(/<a\b[^>]*class="[^"]*\bresult__a\b[^"]*"[^>]*>/gi)];
   for (let i = 0; i < links.length; i++) {
@@ -89,7 +94,7 @@ export function parseHtmlResults(html) {
 
 /** The result list of the lite page (a table), used when the HTML page gives nothing. */
 export function parseLiteResults(html) {
-  const src = String(html ?? '');
+  const src = String(html ?? '').slice(0, MAX_HTML_CHARS);
   const out = [];
   const links = [...src.matchAll(/<a\b[^>]*class=['"][^'"]*\bresult-link\b[^'"]*['"][^>]*>/gi)];
   for (let i = 0; i < links.length; i++) {
@@ -218,7 +223,39 @@ export function createDuckDuckGoSearch({ fetch: fetchImpl = globalThis.fetch, no
     timer.unref?.();
     try {
       const res = await fetchImpl(url, { redirect: 'follow', ...init, signal: controller.signal });
-      return { res, status: res.status, html: await res.text() };
+      const contentLen = Number(res?.headers?.get?.('content-length'));
+      if (Number.isFinite(contentLen) && contentLen > MAX_RESPONSE_BYTES) {
+        try { await res.body?.cancel?.(); } catch { /* ignore */ }
+        throw new Error('The search response exceeded the maximum allowed size.');
+      }
+      let html;
+      if (res?.body && typeof res.body.getReader === 'function') {
+        const reader = res.body.getReader();
+        const chunks = [];
+        let total = 0;
+        try {
+          for (;;) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            const buf = Buffer.isBuffer(value) ? value : Buffer.from(value);
+            total += buf.length;
+            if (total > MAX_RESPONSE_BYTES) {
+              try { await reader.cancel(); } catch { /* ignore */ }
+              throw new Error('The search response exceeded the maximum allowed size.');
+            }
+            chunks.push(buf);
+          }
+        } finally {
+          try { reader.releaseLock(); } catch { /* ignore */ }
+        }
+        html = Buffer.concat(chunks, total).toString('utf8');
+      } else {
+        html = await res.text();
+        if (Buffer.byteLength(String(html ?? ''), 'utf8') > MAX_RESPONSE_BYTES) {
+          throw new Error('The search response exceeded the maximum allowed size.');
+        }
+      }
+      return { res, status: res.status, html };
     } finally {
       clearTimeout(timer);
       signal?.removeEventListener('abort', onAbort);

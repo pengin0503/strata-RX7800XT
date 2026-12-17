@@ -326,14 +326,19 @@ bool FileExpertSource::ram_stage(int64_t layer, int64_t in, int64_t out) {
             j->buf = std::move(aux->free_bufs.back());
             aux->free_bufs.pop_back();
         }
+        if (!ram_thread_.joinable()) {
+            ram_quit_ = false;
+            try {
+                ram_thread_ = std::thread([this] { ram_worker(); });
+            } catch (const std::exception&) {
+                if (!j->buf.empty()) aux->free_bufs.push_back(std::move(j->buf));
+                return false;
+            }
+        }
         aux->active_keys.insert(key_in);
         aux->active_keys.insert(key_out);
         ram_jobs_.push_back(std::move(j));
         g_ram_active_jobs.fetch_add(1, std::memory_order_release);
-        if (!ram_thread_.joinable()) {
-            ram_quit_ = false;
-            ram_thread_ = std::thread([this] { ram_worker(); });
-        }
     }
     ram_cv_.notify_one();
     return true;

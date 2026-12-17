@@ -1,3 +1,4 @@
+import os
 from pathlib import Path
 import tempfile
 import unittest
@@ -79,6 +80,7 @@ class SwiftSpecWork(unittest.TestCase):
             self.assertIs(bench.cached_prompt_identity(path, stamp, ids, True, cache), first)
             self.assertEqual(bench.cached_prompt_identity(path, stamp, ids, False, cache), (digest, ()))
             path.write_text("8,9,7")  # Same byte length is not the same prompt.
+            os.utime(path, ns=(stamp[1] + 1_000_000_000, stamp[1] + 1_000_000_000))
             with self.assertRaisesRegex(ValueError, "input changed"):
                 bench.cached_prompt_identity(path, stamp, [8, 9, 7], True, cache)
             with self.assertRaisesRegex(ValueError, "input changed"):

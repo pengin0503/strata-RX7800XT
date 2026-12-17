@@ -5,6 +5,8 @@
  */
 import { createWriteStream, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, statfsSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
+import { randomUUID } from 'node:crypto';
+import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { dirname, isAbsolute, join, resolve, sep } from 'node:path';
 import { systemFonts } from './fonts.mjs';
@@ -25,7 +27,7 @@ import { forbidden as acquisitionForbidden } from './acquisition.mjs';
 import { executeVisualBrowserTool } from './visual-browser-tools.mjs';
 import { chooseFolder, chooserUnavailable, typedFolder } from './folder-dialog.mjs';
 import { fileResponseHeaders } from './chat-files.mjs';
-import { InvalidJsonError, error, json, readRaw, sameSecret } from './util.mjs';
+import { InvalidJsonError, PayloadTooLargeError, error, json, readRaw, sameSecret } from './util.mjs';
 import { isPathInsideRoot, readJsonObject, safeDecodeURIComponent, safeParseJsonObject } from './index-static.mjs';
 
 const READ_ONLY_METHODS = new Set(['GET', 'OPTIONS']);
@@ -401,12 +403,24 @@ export function createCoreApiRoutes(ctx) {
       if (!ENGINE_ARCHIVE_EXT_RE.test(name)) return error(res, 400, 'This is not a Strata engine package. Choose the .tar.gz or .zip file from the release page.');
       const folder = join(store.DATA_DIR, 'incoming-engine');
       mkdirSync(folder, { recursive: true, mode: 0o700 });
-      const target = join(folder, name);
+      const target = join(folder, `${Date.now()}-${randomUUID().slice(0, 8)}-${name}`);
+      const MAX_ENGINE_UPLOAD_BYTES = 4 * 1024 * 1024 * 1024;
+      let received = 0;
+      const limiter = new Transform({
+        transform(chunk, _enc, cb) {
+          received += chunk.length;
+          if (received > MAX_ENGINE_UPLOAD_BYTES) cb(new PayloadTooLargeError('Engine package exceeds maximum allowed size.'));
+          else cb(null, chunk);
+        },
+      });
       try {
-        await pipeline(req, createWriteStream(target, { mode: 0o600 }));
+        await pipeline(req, limiter, createWriteStream(target, { mode: 0o600 }));
         return json(res, 202, native.operation('install-engine-file', { path: target }));
       } catch (err) {
         try { rmSync(target, { force: true }); } catch { /* best effort */ }
+        if (err instanceof PayloadTooLargeError || err?.code === 'payload-too-large') {
+          return error(res, 413, err.message);
+        }
         throw err;
       }
     }],
@@ -419,8 +433,10 @@ export function createCoreApiRoutes(ctx) {
       const body = await readJsonObject(req);
       const s = store.get();
       const step = Math.max(1, Math.min(4, migrateSetup({ step: body.step, flowVersion: body.flowVersion }).step));
+      const safeChoices = body.choices && typeof body.choices === 'object' && !Array.isArray(body.choices) ? body.choices : {};
+      const prevHistory = Array.isArray(s.setup.history) ? s.setup.history : [];
       store.update({
-        setup: { ...s.setup, flowVersion: 2, complete: false, step, dismissed: !!body.dismissed, choices: { ...s.setup.choices, ...body.choices }, history: [...(s.setup.history ?? []), { step, at: new Date().toISOString() }] },
+        setup: { ...s.setup, flowVersion: 2, complete: false, step, dismissed: !!body.dismissed, choices: { ...s.setup.choices, ...safeChoices }, history: [...prevHistory, { step, at: new Date().toISOString() }].slice(-50) },
       });
       const next = setupState();
       hub.send('setup', next);
@@ -670,7 +686,7 @@ export function createCoreApiRoutes(ctx) {
             return json(res, 200, removed);
           }
         } catch (e) {
-          const failure = (e instanceof SyntaxError || e instanceof InvalidJsonError) ? { status: 400, message: e.message || 'The request must be JSON.', code: 'bad-json' } : storeFailure(e);
+          const failure = (e instanceof PayloadTooLargeError || e?.code === 'payload-too-large') ? { status: 413, message: e.message || 'Request body too large.', code: 'payload-too-large' } : (e instanceof SyntaxError || e instanceof InvalidJsonError) ? { status: 400, message: e.message || 'The request must be JSON.', code: 'bad-json' } : storeFailure(e);
           return error(res, failure.status, failure.message, { code: failure.code });
         }
         return error(res, 405, 'Method not allowed.');

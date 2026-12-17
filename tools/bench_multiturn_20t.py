@@ -52,8 +52,23 @@ def _atomic_write_text(path: Path, text: str) -> None:
         raise
 
 
+RE_THINK = re.compile(r"<think>.*?</think>\s*", flags=re.DOTALL)
+
+
+def _safe_nonneg_int(val: Any, default: int = 0) -> int:
+    if val is None or isinstance(val, bool):
+        return default
+    try:
+        f = float(val)
+        if not math.isfinite(f) or f < 0.0:
+            return default
+        return int(f)
+    except (TypeError, ValueError, OverflowError):
+        return default
+
+
 def strip_think(text: str) -> str:
-    return re.sub(r"<think>.*?</think>\s*", "", text, flags=re.DOTALL).strip()
+    return RE_THINK.sub("", text).strip()
 
 
 def run_turn(base_url: str, messages: List[Dict[str, str]], max_tokens: int, seed: int, stderr_fh) -> Dict[str, Any]:
@@ -124,16 +139,20 @@ def run_turn(base_url: str, messages: List[Dict[str, str]], max_tokens: int, see
         elif RE_PARK.search(err_chunk):
             rewind_mode = "full_park"
 
-    pt = int(usage.get("prompt_tokens") or 0)
-    cached = int((usage.get("prompt_tokens_details") or {}).get("cached_tokens") or timings.get("cache_n") or 0)
-    comp = int(usage.get("completion_tokens") or timings.get("predicted_n") or 0)
-    think_n = int((usage.get("completion_tokens_details") or {}).get("reasoning_tokens") or 0)
+    pt = _safe_nonneg_int(usage.get("prompt_tokens"), 0)
+    cached_raw = (usage.get("prompt_tokens_details") or {}).get("cached_tokens")
+    cached = _safe_nonneg_int(cached_raw if cached_raw is not None else timings.get("cache_n"), 0)
+    comp_raw = usage.get("completion_tokens")
+    comp = _safe_nonneg_int(comp_raw if comp_raw is not None else timings.get("predicted_n"), 0)
+    think_n = _safe_nonneg_int((usage.get("completion_tokens_details") or {}).get("reasoning_tokens"), 0)
+    prompt_n_raw = timings.get("prompt_n")
+    prompt_n = _safe_nonneg_int(prompt_n_raw, max(0, pt - cached)) if prompt_n_raw is not None else max(0, pt - cached)
 
     return {
         "prompt_tokens": pt,
         "cached_tokens": cached,
         "reuse_pct": round(100.0 * cached / pt, 2) if pt > 0 else 0.0,
-        "prompt_n": int(timings.get("prompt_n") or max(0, pt - cached)),
+        "prompt_n": prompt_n,
         "prompt_ms": timings.get("prompt_ms"),
         "ttft_ms": round(ttft_ms, 1) if ttft_ms is not None else None,
         "predicted_n": comp,
@@ -162,6 +181,8 @@ def main() -> int:
     ap.add_argument("--out-dir", type=Path, default=Path("bench-results/multiturn_20t"))
     args = ap.parse_args()
 
+    if not math.isfinite(args.yen_per_kwh) or args.yen_per_kwh < 0.0:
+        raise ValueError(f"--yen-per-kwh must be finite and >= 0, got {args.yen_per_kwh!r}")
     if args.use_hwinfo and hw is None:
         raise RuntimeError("--use-hwinfo requested but win11_hwinfo_telemetry could not be imported")
 
@@ -256,8 +277,8 @@ def main() -> int:
             tokens_in_cached=total_cached_in,
             cfg=hw.CostConfig(yen_per_kwh=args.yen_per_kwh),
         )
-    _atomic_write_text(args.out_dir / f"{args.arm}_summary.json", json.dumps(summary, ensure_ascii=False, indent=2))
-    print(json.dumps(summary, ensure_ascii=False, indent=2))
+    _atomic_write_text(args.out_dir / f"{args.arm}_summary.json", json.dumps(summary, ensure_ascii=False, indent=2, allow_nan=False))
+    print(json.dumps(summary, ensure_ascii=False, indent=2, allow_nan=False))
     return 0
 
 

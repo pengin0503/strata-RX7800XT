@@ -386,6 +386,7 @@ function workspaceListing(root = WORKSPACE) {
       const dirent = dirents[i];
       const name = dirent.name;
       if (SKIP_DIRS.has(name) || name.startsWith('.DS')) continue;
+      if (dirent.isSymbolicLink()) continue;
       const full = join(dir, name);
       const rel = prefix ? `${prefix}/${name}` : name;
       if (dirent.isDirectory()) {

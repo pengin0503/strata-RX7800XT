@@ -49,7 +49,9 @@ function normalizePath(rawPath) {
     .replace(/\\/g, '/')
     .replace(/\/+/g, '/')
     .replace(/^\/+/, '')
-    .replace(/^(?:\.\/)+/, '');
+    .replace(/^(?:\.\/)+/, '')
+    .replace(/\/\.(?=\/|$)/g, '')
+    .replace(/\/+$/, '');
 }
 
 function getCategoryRank(category) {
@@ -87,6 +89,8 @@ export function planPortableBackup(entries, options = {}) {
       normalized === '' ||
       normalized === '.' ||
       rawPath.includes('\0') ||
+      rawPath.startsWith('/') ||
+      rawPath.startsWith('\\') ||
       DRIVE_PREFIX_RE.test(normalized) ||
       PATH_TRAVERSAL_RE.test(normalized) ||
       typeof entry.sizeBytes !== 'number' ||

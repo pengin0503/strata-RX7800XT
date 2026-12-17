@@ -79,7 +79,8 @@ class TestQwen435BSwiftGgufR27R28(unittest.TestCase):
         self.assertIn("const float ksc_other = __int_as_float(__builtin_amdgcn_permlanex16(", qsa_wmma)
         # R35 defers half conversion until after softmax. A missing row and a
         # non-finite scale must still contribute zero, in both BF16 and FP16.
-        fetch, chunk = qsa_wmma.split("auto chunk = [&](const Chunk& cd,", 1)
+        fetch, rest = qsa_wmma.split("auto chunk = [&](const Chunk& cd,", 1)
+        chunk = rest.split("\n    };\n", 1)[0]
         self.assertLess(fetch.index("d.vsc_bits = 0u;"), fetch.index("if (row >= 0)"))
         self.assertIn("d.vsc_bits = kv_load_u16<NT_KV>(v_scale_base + row_scale_off);", fetch)
         self.assertIn("const float vs_raw = __half2float(__ushort_as_half(cd.vsc_bits)); "

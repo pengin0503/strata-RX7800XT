@@ -387,28 +387,34 @@ struct HostCopySpan {
 // teardown never deadlocks on parked threads; 0% CPU while idle).
 class HostCopyPool {
 public:
-    explicit HostCopyPool(int total_threads) : n_workers_(std::max(0, total_threads - 1)) {
-        workers_.reserve((size_t) n_workers_);
-        for (int i = 0; i < n_workers_; ++i) {
-            workers_.emplace_back([this] {
-                conversation_detail::background_thread_placement();
-                uint64_t seen = 0;
-                for (;;) {
-                    const std::vector<HostCopySpan>* tasks = nullptr;
-                    {
-                        std::unique_lock<std::mutex> lk(mu_);
-                        cv_start_.wait(lk, [&] { return gen_ != seen; });
-                        seen = gen_;
-                        tasks = cur_tasks_;
+    explicit HostCopyPool(int total_threads) {
+        const int target = std::max(0, total_threads - 1);
+        workers_.reserve((size_t) target);
+        for (int i = 0; i < target; ++i) {
+            try {
+                workers_.emplace_back([this] {
+                    conversation_detail::background_thread_placement();
+                    uint64_t seen = 0;
+                    for (;;) {
+                        const std::vector<HostCopySpan>* tasks = nullptr;
+                        {
+                            std::unique_lock<std::mutex> lk(mu_);
+                            cv_start_.wait(lk, [&] { return gen_ != seen; });
+                            seen = gen_;
+                            tasks = cur_tasks_;
+                        }
+                        if (tasks != nullptr) drain(*tasks);
+                        if (remaining_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                            std::lock_guard<std::mutex> lk(mu_);
+                            cv_done_.notify_one();
+                        }
                     }
-                    if (tasks != nullptr) drain(*tasks);
-                    if (remaining_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-                        std::lock_guard<std::mutex> lk(mu_);
-                        cv_done_.notify_one();
-                    }
-                }
-            });
+                });
+            } catch (const std::exception&) {
+                break;
+            }
         }
+        n_workers_ = static_cast<int>(workers_.size());
     }
 
     void run(const std::vector<HostCopySpan>& tasks) {

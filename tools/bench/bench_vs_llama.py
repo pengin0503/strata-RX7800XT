@@ -17,10 +17,13 @@ Interleaving: engines cannot be loaded together (12 GB card, 64 GB RAM), so one 
 (start, warm-up, cells, stop), and rounds alternate the config order.  Medians are taken over rounds.
 The caller holds the machine's GPU lock.  Processes are stopped by PID only.
 """
-import argparse, json, os, re, statistics, subprocess, sys, threading, time, urllib.error, urllib.request
+import argparse, json, math, os, re, shutil, statistics, subprocess, sys, threading, time, urllib.error, urllib.request
 from pathlib import Path
 
-import psutil
+try:
+    import psutil
+except ImportError:
+    psutil = None
 
 CELLS = [("4k", 4000, 2), ("32k", 32000, 1)]       # (name, prompt tokens, reps per round)
 TEMPS = [0.0, 0.7]
@@ -40,20 +43,21 @@ def http(url, body=None, timeout=3600):
         return json.loads(r.read().decode("utf-8"))
 
 
-def _rocm_vram_used_mib():
-    """Read AMD ROCm VRAM usage in MiB via Linux sysfs (fast, no subprocess) or rocm-smi."""
-    vis = os.environ.get("HIP_VISIBLE_DEVICES") or os.environ.get("ROCR_VISIBLE_DEVICES")
-    idx = 0
-    if vis:
-        try:
-            idx = int(vis.split(",")[0].strip())
-        except ValueError:
-            idx = 0
+_CARD_NUM_RE = re.compile(r"card([0-9]+)")
+_ROCM_SYSFS_CACHE = {}
+_HAS_NVIDIA_SMI = None
+_HAS_ROCM_SMI = None
+
+
+def _resolve_rocm_sysfs_vram_path(idx):
+    if idx in _ROCM_SYSFS_CACHE:
+        return _ROCM_SYSFS_CACHE[idx]
     drm = Path("/sys/class/drm")
+    target = None
     if drm.is_dir():
         amd_vram_files = []
         for p in drm.glob("card*/device/mem_info_vram_used"):
-            m = re.fullmatch(r"card([0-9]+)", p.parent.parent.name)
+            m = _CARD_NUM_RE.fullmatch(p.parent.parent.name)
             if not m:
                 continue
             try:
@@ -65,10 +69,30 @@ def _rocm_vram_used_mib():
         amd_vram_files.sort(key=lambda item: item[0])
         if amd_vram_files:
             target = amd_vram_files[idx][1] if 0 <= idx < len(amd_vram_files) else amd_vram_files[0][1]
-            try:
-                return int(target.read_text(encoding="utf-8").strip()) // (1024 * 1024)
-            except (OSError, ValueError):
-                pass
+    _ROCM_SYSFS_CACHE[idx] = target
+    return target
+
+
+def _rocm_vram_used_mib():
+    """Read AMD ROCm VRAM usage in MiB via Linux sysfs (fast, no subprocess) or rocm-smi."""
+    global _HAS_ROCM_SMI
+    vis = os.environ.get("HIP_VISIBLE_DEVICES") or os.environ.get("ROCR_VISIBLE_DEVICES")
+    idx = 0
+    if vis:
+        try:
+            idx = int(vis.split(",")[0].strip())
+        except ValueError:
+            idx = 0
+    target = _resolve_rocm_sysfs_vram_path(idx)
+    if target is not None:
+        try:
+            return int(target.read_text(encoding="utf-8").strip()) // (1024 * 1024)
+        except (OSError, ValueError):
+            _ROCM_SYSFS_CACHE.pop(idx, None)
+    if _HAS_ROCM_SMI is None:
+        _HAS_ROCM_SMI = shutil.which("rocm-smi") is not None
+    if not _HAS_ROCM_SMI:
+        return -1
     try:
         r = subprocess.run(
             ["rocm-smi", "--showmeminfo", "vram", "--json"],
@@ -84,7 +108,7 @@ def _rocm_vram_used_mib():
                 cards = []
                 for key, card in data.items():
                     if isinstance(card, dict) and "VRAM Total Used Memory (B)" in card:
-                        m = re.fullmatch(r"card([0-9]+)", str(key).strip().lower())
+                        m = _CARD_NUM_RE.fullmatch(str(key).strip().lower())
                         cards.append((int(m.group(1)) if m else 10**9, card))
                 cards.sort(key=lambda item: item[0])
                 if cards:
@@ -96,6 +120,11 @@ def _rocm_vram_used_mib():
 
 
 def _cuda_vram_used_mib():
+    global _HAS_NVIDIA_SMI
+    if _HAS_NVIDIA_SMI is None:
+        _HAS_NVIDIA_SMI = shutil.which("nvidia-smi") is not None
+    if not _HAS_NVIDIA_SMI:
+        return -1
     try:
         r = subprocess.run(
             ["nvidia-smi", "--query-gpu=memory.used", "--format=csv,noheader,nounits"],
@@ -139,18 +168,31 @@ def vram_used_mib():
 class Sampler(threading.Thread):
     def __init__(self, pid):
         super().__init__(daemon=True)
-        self.pid, self.stop, self.vram, self.rss, self.sysused = pid, False, 0, 0, 0
+        self._stop_evt = threading.Event()
+        self.pid, self.vram, self.rss, self.sysused = pid, 0, 0, 0
+
+    @property
+    def stop(self):
+        return self._stop_evt.is_set()
+
+    @stop.setter
+    def stop(self, value):
+        if value:
+            self._stop_evt.set()
+        else:
+            self._stop_evt.clear()
 
     def run(self):
-        while not self.stop:
+        while not self._stop_evt.is_set():
             self.vram = max(self.vram, vram_used_mib())
-            try:
-                p = psutil.Process(self.pid)
-                self.rss = max(self.rss, sum(c.memory_info().rss for c in [p] + p.children(recursive=True)))
-            except psutil.Error:
-                pass
-            self.sysused = max(self.sysused, psutil.virtual_memory().used)
-            time.sleep(1.0)
+            if psutil is not None:
+                try:
+                    p = psutil.Process(self.pid)
+                    self.rss = max(self.rss, sum(c.memory_info().rss for c in [p] + p.children(recursive=True)))
+                except psutil.Error:
+                    pass
+                self.sysused = max(self.sysused, psutil.virtual_memory().used)
+            self._stop_evt.wait(1.0)
 
 
 class Engine:
@@ -365,13 +407,21 @@ def cmd_summary(a):
     rows = {}
     for f in sorted((out / "raw").glob("*.jsonl")):
         with open(f, encoding="utf-8") as fh:
-            for line in fh:
+            for lineno, line in enumerate(fh, 1):
                 line = line.strip()
                 if not line:
                     continue
-                r = json.loads(line)
+                try:
+                    r = json.loads(line)
+                except json.JSONDecodeError as exc:
+                    print(f"WARN: skipping malformed JSONL at {f}:{lineno}: {exc}", file=sys.stderr)
+                    continue
+                if not isinstance(r, dict):
+                    continue
                 rows.setdefault((r["config"], r["cell"], r["temp"]), []).append(r)
-    med = lambda xs: statistics.median(xs) if xs else float("nan")
+    def med(xs):
+        clean = [x for x in xs if isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x)]
+        return statistics.median(clean) if clean else float("nan")
     print("| config | ctx | temp | n | prompt tok/s | decode tok/s | TTFT s | draft acc | VRAM peak MiB (delta) | RSS GiB |")
     print("|---|---|---|---|---|---|---|---|---|---|")
     for (c, cell, t), rs in sorted(rows.items()):

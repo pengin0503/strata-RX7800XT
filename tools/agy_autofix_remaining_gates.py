@@ -97,6 +97,7 @@ def main(argv: list[str] | None = None) -> int:
         subprocess.run(
             [sys.executable, str(REPO_ROOT / "tools" / "sync_lgplv3_licenses.py")],
             check=True,
+            timeout=60,
         )
 
     report = run_all_checks(REPO_ROOT)

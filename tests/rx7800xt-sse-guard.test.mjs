@@ -229,12 +229,13 @@ describe('Round 26 Track 5: SSE backpressure & writable-guard hardening', () => 
     assert.ok(res2.chunks.join('').includes('event: snapshot'));
   });
 
-  it('router /telemetry/events cleans up interval cleanly if client closes during initial sample', async () => {
+  it('router /telemetry/events cleans up interval cleanly if client closes during initial sample', async (t) => {
     let calls = 0;
     let markStarted;
     let releaseSample;
     const sampleStarted = new Promise((resolve) => { markStarted = resolve; });
     const sampleGate = new Promise((resolve) => { releaseSample = resolve; });
+    const setIntervalSpy = t.mock.method(globalThis, 'setInterval');
     const router = createRx7800xtRouter({
       adlxDxgiProvider: async () => {
         calls += 1;
@@ -244,7 +245,7 @@ describe('Round 26 Track 5: SSE backpressure & writable-guard hardening', () => 
       },
     });
 
-    const req = new MockReq('/api/rx7800xt/telemetry/events?intervalMs=50', 'GET');
+    const req = new MockReq('/api/rx7800xt/telemetry/events?intervalMs=250', 'GET');
     const res = new MockSseResponse();
     const pending = router(req, res);
 
@@ -254,7 +255,8 @@ describe('Round 26 Track 5: SSE backpressure & writable-guard hardening', () => 
     releaseSample();
     await pending;
 
-    await new Promise((r) => setTimeout(r, 120));
+    // Must not schedule a polling interval once the client has already closed
+    assert.equal(setIntervalSpy.mock.callCount(), 0);
     assert.equal(calls, 1);
     assert.equal(res.chunks.length, 0);
   });

@@ -532,7 +532,10 @@ void launch(const MkGdnArgs& a, cudaStream_t s) {
 unsigned* mk_counters_alloc() {
     unsigned* p = nullptr;
     if (cudaMalloc((void**) &p, 64) != cudaSuccess) return nullptr;
-    cudaMemset(p, 0, 64);
+    if (cudaMemset(p, 0, 64) != cudaSuccess) {
+        (void) cudaFree(p);
+        return nullptr;
+    }
     return p;
 }
 

@@ -1,4 +1,5 @@
 void quantize_q8_K_avx1(const float* x, void* vy, int64_t k) {
+    if (k <= 0 || (k % QK_K) != 0 || x == nullptr || vy == nullptr) return;
     block_q8_K* y = (block_q8_K*) vy;
     const int64_t nb = k / QK_K;
     const __m128 absm = _mm_castsi128_ps(_mm_set1_epi32(0x7fffffff));
@@ -7,11 +8,17 @@ void quantize_q8_K_avx1(const float* x, void* vy, int64_t k) {
     const __m128i c127 = _mm_set1_epi32(127);
     for (int64_t i = 0; i < nb; ++i, x += QK_K) {
         __m128 m = _mm_setzero_ps();
-        for (int j = 0; j < QK_K; j += 4) m = _mm_max_ps(_mm_and_ps(_mm_loadu_ps(x + j), absm), m);
+        const __m128 vinf = _mm_set1_ps(std::numeric_limits<float>::infinity());
+        __m128 fin = _mm_castsi128_ps(_mm_set1_epi32(-1));
+        for (int j = 0; j < QK_K; j += 4) {
+            const __m128 av = _mm_and_ps(_mm_loadu_ps(x + j), absm);
+            fin = _mm_and_ps(fin, _mm_cmplt_ps(av, vinf));
+            m = _mm_max_ps(av, m);
+        }
         __m128 h = _mm_max_ps(m, _mm_movehl_ps(m, m));
         h = _mm_max_ss(h, _mm_movehdup_ps(h));
         const float amax = _mm_cvtss_f32(h);
-        if (!(amax > 0.0f)) {
+        if (_mm_movemask_ps(fin) != 0xF || !(amax > 0.0f) || !std::isfinite(amax)) {
             y[i].d = 0;
             std::memset(y[i].qs, 0, QK_K);
             std::memset(y[i].bsums, 0, sizeof(y[i].bsums));
@@ -35,6 +42,12 @@ void quantize_q8_K_avx1(const float* x, void* vy, int64_t k) {
             continue;
         }
         const float iscale = -127.f / mx;
+        if (!std::isfinite(iscale) || iscale == 0.0f) {
+            y[i].d = 0;
+            std::memset(y[i].qs, 0, QK_K);
+            std::memset(y[i].bsums, 0, sizeof(y[i].bsums));
+            continue;
+        }
         const __m128 vis = _mm_set1_ps(iscale);
         for (int j = 0; j < QK_K; j += 16) {
             __m128i v[4];

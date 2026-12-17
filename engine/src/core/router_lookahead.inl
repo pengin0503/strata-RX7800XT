@@ -28,10 +28,16 @@ void RouterLookahead::set_foresight(ForesightSwap* fs) {
 
 bool RouterLookahead::start(std::vector<std::vector<uint16_t>> routers, int64_t n_embd, int64_t n_expert, int k,
                             ExpertSource* src, std::string& err, bool allow_cold_source) {
+    if (thread_.joinable()) { err = "RouterLookahead: already started"; return false; }
     if (src == nullptr || (!allow_cold_source && !src->warms())) { err = "RouterLookahead: the expert source does not warm"; return false; }
-    if (n_embd <= 0 || n_expert <= 0 || n_embd % 8 != 0) { err = "RouterLookahead: n_embd is not a multiple of 8"; return false; }
+    if (n_embd <= 0 || n_expert <= 0 || n_embd % 8 != 0 ||
+        (uint64_t) n_embd > (uint64_t) SIZE_MAX / (uint64_t) n_expert) {
+        err = "RouterLookahead: n_embd is not a multiple of 8";
+        return false;
+    }
+    const size_t router_elems = (size_t) ((uint64_t) n_embd * (uint64_t) n_expert);
     for (const auto& r : routers)
-        if (r.size() != (size_t) (n_embd * n_expert)) { err = "RouterLookahead: a router of another shape"; return false; }
+        if (r.size() != router_elems) { err = "RouterLookahead: a router of another shape"; return false; }
     routers_ = std::move(routers);
     n_embd_ = n_embd;
     n_expert_ = n_expert;
@@ -50,7 +56,7 @@ bool RouterLookahead::start(std::vector<std::vector<uint16_t>> routers, int64_t 
 }
 
 void RouterLookahead::submit(int64_t layer, const float* x, int64_t n_tok, const int32_t* host_res) {
-    if (layer + 1 >= (int64_t) routers_.size() || n_tok <= 0 || x == nullptr) return;
+    if (layer < -1 || layer + 1 >= (int64_t) routers_.size() || n_tok <= 0 || x == nullptr) return;
     {
         std::lock_guard<std::mutex> lk(mu_);
         // Zero-drop latest-submission overwrite: even when busy_ is true, overwrite the pending staging slot

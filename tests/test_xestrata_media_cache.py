@@ -1,3 +1,5 @@
+from concurrent.futures import ThreadPoolExecutor
+import functools
 import os
 import shutil
 import subprocess
@@ -10,6 +12,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 ENGINE_INCLUDE = REPO_ROOT / "engine" / "include"
 
 
+@functools.lru_cache(maxsize=4)
 def _compiler_supports_sanitizers(gpp: str | None) -> bool:
     if not gpp:
         return False
@@ -525,99 +528,96 @@ int main() {
 
 
 class TestXeStrataMediaCache(unittest.TestCase):
-    def _compile_and_run_cpp(self, src_code: str, name: str, use_sanitizers: bool = True) -> str:
-        gpp = shutil.which("g++")
-        if not gpp:
+    gpp: str | None = None
+    results: dict[str, tuple[subprocess.CompletedProcess[str], subprocess.CompletedProcess[str] | None, str]] = {}
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.gpp = shutil.which("g++")
+        cls.results = {}
+        if not cls.gpp:
+            return
+        use_san = _compiler_supports_sanitizers(cls.gpp)
+        existing_test = REPO_ROOT / "engine" / "src" / "program" / "message_boundary_test.cpp"
+        jobs: list[tuple[str, str]] = [
+            ("test_xestrata_media_cache_bin", MEDIA_CACHE_CPP),
+            ("test_xestrata_message_boundary_bin", MESSAGE_BOUNDARY_CPP),
+            ("test_xestrata_vision_loan_cmd_bin", VISION_LOAN_CMD_CPP),
+        ]
+        if existing_test.is_file():
+            jobs.insert(0, ("existing_message_boundary_test", existing_test.read_text(encoding="utf-8")))
+
+        def _compile_and_run(name: str, src_code: str) -> tuple[subprocess.CompletedProcess[str], subprocess.CompletedProcess[str] | None, str]:
+            with tempfile.TemporaryDirectory() as tmpdir:
+                ext = ".exe" if os.name == "nt" else ""
+                src_path = Path(tmpdir) / f"{name}.cpp"
+                bin_path = Path(tmpdir) / f"{name}{ext}"
+                src_path.write_text(src_code, encoding="utf-8")
+                cmd = [
+                    cls.gpp,
+                    "-std=c++17",
+                    "-O0" if use_san else "-O2",
+                    "-Wall",
+                    "-Wextra",
+                    "-Werror",
+                    f"-I{ENGINE_INCLUDE}",
+                ]
+                if use_san:
+                    cmd.extend(["-fsanitize=address,undefined", "-fno-omit-frame-pointer"])
+                cmd.extend([str(src_path), "-o", str(bin_path)])
+                comp = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
+                run = None
+                if comp.returncode == 0 and not comp.stderr.strip():
+                    run = subprocess.run([str(bin_path)], capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
+                return comp, run, " ".join(cmd)
+
+        max_workers = min(len(jobs), max(2, os.cpu_count() or 2))
+        with ThreadPoolExecutor(max_workers=max_workers) as pool:
+            futs = {name: pool.submit(_compile_and_run, name, src) for name, src in jobs}
+            for name, fut in futs.items():
+                cls.results[name] = fut.result()
+
+    def _assert_cpp_result(self, name: str) -> str:
+        if not self.gpp:
             self.skipTest("g++ not available on this host")
-        if use_sanitizers and not _compiler_supports_sanitizers(gpp):
-            self.skipTest("ASan/UBSan not supported by host g++")
-
-        with tempfile.TemporaryDirectory() as tmpdir:
-            ext = ".exe" if os.name == "nt" else ""
-            src_path = Path(tmpdir) / f"{name}.cpp"
-            bin_path = Path(tmpdir) / f"{name}{ext}"
-            src_path.write_text(src_code, encoding="utf-8")
-
-            cmd = [
-                gpp,
-                "-std=c++17",
-                "-O2",
-                "-Wall",
-                "-Wextra",
-                "-Werror",
-                f"-I{ENGINE_INCLUDE}",
-            ]
-            if use_sanitizers:
-                cmd.extend(["-fsanitize=address,undefined", "-fno-omit-frame-pointer"])
-            cmd.extend([str(src_path), "-o", str(bin_path)])
-
-            comp = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
-            self.assertEqual(
-                comp.returncode,
-                0,
-                f"g++ compilation failed for {name}:\n"
-                f"CMD: {' '.join(cmd)}\nSTDOUT:\n{comp.stdout}\nSTDERR:\n{comp.stderr}",
-            )
-            self.assertEqual(
-                comp.stderr.strip(),
-                "",
-                f"Expected zero compiler warnings, got:\n{comp.stderr}",
-            )
-
-            run = subprocess.run([str(bin_path)], capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
-            self.assertEqual(
-                run.returncode,
-                0,
-                f"C++ test binary {name} failed (rc={run.returncode}):\n"
-                f"STDOUT:\n{run.stdout}\nSTDERR:\n{run.stderr}",
-            )
-            return run.stdout
+        comp, run, cmd_str = self.results[name]
+        self.assertEqual(
+            comp.returncode,
+            0,
+            f"g++ compilation failed for {name}:\n"
+            f"CMD: {cmd_str}\nSTDOUT:\n{comp.stdout}\nSTDERR:\n{comp.stderr}",
+        )
+        self.assertEqual(
+            comp.stderr.strip(),
+            "",
+            f"Expected zero compiler warnings, got:\n{comp.stderr}",
+        )
+        self.assertIsNotNone(run)
+        assert run is not None
+        self.assertEqual(
+            run.returncode,
+            0,
+            f"C++ test binary {name} failed (rc={run.returncode}):\n"
+            f"STDOUT:\n{run.stdout}\nSTDERR:\n{run.stderr}",
+        )
+        return run.stdout
 
     def test_existing_message_boundary_backward_compat(self) -> None:
         existing_test = REPO_ROOT / "engine" / "src" / "program" / "message_boundary_test.cpp"
         self.assertTrue(existing_test.is_file(), f"Missing existing test: {existing_test}")
-        gpp = shutil.which("g++")
-        if not gpp:
-            self.skipTest("g++ not available on this host")
-        use_san = _compiler_supports_sanitizers(gpp)
-        stdout = self._compile_and_run_cpp(
-            existing_test.read_text(encoding="utf-8"),
-            "existing_message_boundary_test",
-            use_sanitizers=use_san,
-        )
+        stdout = self._assert_cpp_result("existing_message_boundary_test")
         self.assertIn("message_boundary_test OK", stdout)
 
     def test_media_cache_hit_miss_eviction_and_hash_asan_ubsan(self) -> None:
-        gpp = shutil.which("g++")
-        if not gpp:
-            self.skipTest("g++ not available on this host")
-        stdout = self._compile_and_run_cpp(
-            MEDIA_CACHE_CPP,
-            "test_xestrata_media_cache_bin",
-            use_sanitizers=_compiler_supports_sanitizers(gpp),
-        )
+        stdout = self._assert_cpp_result("test_xestrata_media_cache_bin")
         self.assertIn("MEDIA_CACHE_TEST_OK", stdout)
 
     def test_message_boundary_image_prefix_reuse_asan_ubsan(self) -> None:
-        gpp = shutil.which("g++")
-        if not gpp:
-            self.skipTest("g++ not available on this host")
-        stdout = self._compile_and_run_cpp(
-            MESSAGE_BOUNDARY_CPP,
-            "test_xestrata_message_boundary_bin",
-            use_sanitizers=_compiler_supports_sanitizers(gpp),
-        )
+        stdout = self._assert_cpp_result("test_xestrata_message_boundary_bin")
         self.assertIn("MESSAGE_BOUNDARY_TEST_OK", stdout)
 
     def test_vision_loan_cmd_opt_in_and_raii_asan_ubsan(self) -> None:
-        gpp = shutil.which("g++")
-        if not gpp:
-            self.skipTest("g++ not available on this host")
-        stdout = self._compile_and_run_cpp(
-            VISION_LOAN_CMD_CPP,
-            "test_xestrata_vision_loan_cmd_bin",
-            use_sanitizers=_compiler_supports_sanitizers(gpp),
-        )
+        stdout = self._assert_cpp_result("test_xestrata_vision_loan_cmd_bin")
         self.assertIn("VISION_LOAN_CMD_TEST_OK", stdout)
 
 

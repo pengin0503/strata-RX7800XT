@@ -153,16 +153,21 @@ bool cvec_replicate(std::string& err) { return !g_cvec.loaded() || upload_here(e
 void cvec_set_enabled(bool on) {
     if (!g_cvec.loaded() || on == g_on_host) return;
     int prev = 0;
-    cudaGetDevice(&prev);
+    const bool have_prev = (cudaGetDevice(&prev) == cudaSuccess);
+    if (!have_prev) (void) cudaGetLastError();
     const int v = on ? 1 : 0;
+    bool all_ok = true;
     for (int d = 0; d < kDevices; ++d) {
         if (g_dev[d].on == nullptr) continue;
-        cudaSetDevice(d);
-        cudaDeviceSynchronize();   // nothing in flight may still read the flag
-        cudaMemcpy(g_dev[d].on, &v, sizeof(int), cudaMemcpyHostToDevice);
+        if (cudaSetDevice(d) != cudaSuccess ||
+            cudaDeviceSynchronize() != cudaSuccess ||   // nothing in flight may still read the flag
+            cudaMemcpy(g_dev[d].on, &v, sizeof(int), cudaMemcpyHostToDevice) != cudaSuccess) {
+            (void) cudaGetLastError();
+            all_ok = false;
+        }
     }
-    cudaSetDevice(prev);
-    g_on_host = on;
+    if (have_prev && cudaSetDevice(prev) != cudaSuccess) (void) cudaGetLastError();
+    if (all_ok) g_on_host = on;
 }
 
 bool cvec_enabled() { return g_cvec.loaded() && g_on_host; }

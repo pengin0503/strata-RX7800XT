@@ -305,11 +305,12 @@ class TestCiHardwareFreeAll(unittest.TestCase):
             last = tools / "z utility.sh"
             first.write_text("echo ok\n", encoding="utf-8")
             last.write_text("if broken\n", encoding="utf-8")
-            proc = subprocess.run(["bash", "-e", "-c", run_line], cwd=tmp, capture_output=True)
+            clean_env = {k: v for k, v in os.environ.items() if k != "BASH_ENV"}
+            proc = subprocess.run(["bash", "-e", "-c", run_line], cwd=tmp, env=clean_env, capture_output=True)
             self.assertNotEqual(proc.returncode, 0)
             self.assertIn(b"z utility.sh", proc.stderr)
             last.write_text("echo also-ok\n", encoding="utf-8")
-            self.assertEqual(subprocess.run(["bash", "-e", "-c", run_line], cwd=tmp).returncode, 0)
+            self.assertEqual(subprocess.run(["bash", "-e", "-c", run_line], cwd=tmp, env=clean_env).returncode, 0)
 
     def test_ci_check_jobs_reject_not_run_steps(self) -> None:
         workflow = SCRIPT_PATH.parents[1] / ".github" / "workflows" / "check.yml"

@@ -137,7 +137,10 @@ inline bool norm_vec4_enabled() {
     const int state = strata::common::detail::env_flag_tristate("STRATA_GR_NORM_VEC4");
     if (state >= 0) return state == 1;
     const char* v = std::getenv("STRATA_GR_NORM_VEC4");
-    return (v != nullptr && v[0] != '\0') ? (std::atoi(v) != 0) : false;
+    if (v == nullptr || v[0] == '\0') return false;
+    char* end = nullptr;
+    const long parsed = std::strtol(v, &end, 10);
+    return end != v && parsed != 0;
 }
 
 inline bool norm_aligned16(const void* p) {

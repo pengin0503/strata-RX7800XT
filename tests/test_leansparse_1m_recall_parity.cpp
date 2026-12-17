@@ -25,25 +25,28 @@ int g_failures = 0;
 double topk_recall(const std::vector<float>& ref_scores,
                    const std::vector<float>& approx_scores, std::size_t k) {
   const std::size_t n = ref_scores.size();
+  if (n == 0 || k == 0 || approx_scores.size() != n) return 0.0;
+  const std::size_t effective_k = std::min(k, n);
+  const auto k_diff = static_cast<std::ptrdiff_t>(effective_k);
   std::vector<std::size_t> ref_idx(n), app_idx(n);
   std::iota(ref_idx.begin(), ref_idx.end(), 0);
   std::iota(app_idx.begin(), app_idx.end(), 0);
 
-  std::partial_sort(ref_idx.begin(), ref_idx.begin() + k, ref_idx.end(),
+  std::partial_sort(ref_idx.begin(), ref_idx.begin() + k_diff, ref_idx.end(),
                     [&](std::size_t a, std::size_t b) {
                       return ref_scores[a] > ref_scores[b];
                     });
-  std::partial_sort(app_idx.begin(), app_idx.begin() + k, app_idx.end(),
+  std::partial_sort(app_idx.begin(), app_idx.begin() + k_diff, app_idx.end(),
                     [&](std::size_t a, std::size_t b) {
                       return approx_scores[a] > approx_scores[b];
                     });
 
-  std::unordered_set<std::size_t> ref_set(ref_idx.begin(), ref_idx.begin() + k);
+  std::unordered_set<std::size_t> ref_set(ref_idx.begin(), ref_idx.begin() + k_diff);
   std::size_t hits = 0;
-  for (std::size_t i = 0; i < k; ++i) {
+  for (std::size_t i = 0; i < effective_k; ++i) {
     if (ref_set.count(app_idx[i]) > 0) ++hits;
   }
-  return static_cast<double>(hits) / static_cast<double>(k);
+  return static_cast<double>(hits) / static_cast<double>(effective_k);
 }
 
 void test_1m_vram_compression_accounting() {

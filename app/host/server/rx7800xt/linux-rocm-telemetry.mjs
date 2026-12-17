@@ -912,22 +912,39 @@ function parseCliJsonResilient(text) {
   try {
     return JSON.parse(trimmed);
   } catch {
-    const firstObj = trimmed.indexOf('{');
-    const firstArr = trimmed.indexOf('[');
-    let start = -1;
-    let end = -1;
-    if (firstArr >= 0 && (firstObj < 0 || firstArr < firstObj)) {
-      start = firstArr;
-      end = trimmed.lastIndexOf(']');
-    } else if (firstObj >= 0) {
-      start = firstObj;
-      end = trimmed.lastIndexOf('}');
+    // Collect candidate JSON starts (preferring line-start `{` or `[` so leading
+    // bracketed CLI warnings like `[WARNING] ...` never hijack the JSON payload).
+    const candidates = [];
+    const seen = new Set();
+    const addCandidate = (idx) => {
+      if (idx < 0 || seen.has(idx) || candidates.length >= 16) return;
+      const ch = trimmed[idx];
+      if (ch !== '{' && ch !== '[') return;
+      seen.add(idx);
+      candidates.push([idx, ch === '{' ? '}' : ']']);
+    };
+    let lineStart = 0;
+    while (lineStart < trimmed.length && candidates.length < 16) {
+      let i = lineStart;
+      while (i < trimmed.length && (trimmed[i] === ' ' || trimmed[i] === '\t' || trimmed[i] === '\r')) i += 1;
+      if (i < trimmed.length && (trimmed[i] === '{' || trimmed[i] === '[')) addCandidate(i);
+      const nl = trimmed.indexOf('\n', lineStart);
+      if (nl === -1) break;
+      lineStart = nl + 1;
     }
-    if (start >= 0 && end > start) {
-      try {
-        return JSON.parse(trimmed.slice(start, end + 1));
-      } catch {
-        return null;
+    addCandidate(trimmed.indexOf('{'));
+    addCandidate(trimmed.indexOf('['));
+
+    for (const [start, closeChar] of candidates) {
+      let end = trimmed.lastIndexOf(closeChar);
+      for (let attempt = 0; attempt < 8 && end > start; attempt += 1) {
+        try {
+          const parsed = JSON.parse(trimmed.slice(start, end + 1));
+          if (parsed !== null && typeof parsed === 'object') return parsed;
+        } catch {
+          // Try an earlier closing delimiter in case trailing logs contain `]` or `}`
+        }
+        end = trimmed.lastIndexOf(closeChar, end - 1);
       }
     }
     return null;
@@ -1390,7 +1407,7 @@ const ROCM_CLI_ENV_TTL_MS = 60_000;
 function rocmCliEnv(baseEnv = process.env) {
   const isDefaultEnv = baseEnv === process.env;
   if (isDefaultEnv) {
-    const key = `${baseEnv.ROCM_PATH ?? ''} ${baseEnv.PATH ?? ''} ${baseEnv.LD_LIBRARY_PATH ?? ''} ${baseEnv.CUDA_HOME ?? ''} ${baseEnv.CUDA_PATH ?? ''}`;
+    const key = `${baseEnv.ROCM_PATH ?? ''}\u0000${baseEnv.PATH ?? ''}\u0000${baseEnv.LD_LIBRARY_PATH ?? ''}\u0000${baseEnv.CUDA_HOME ?? ''}\u0000${baseEnv.CUDA_PATH ?? ''}`;
     const nowMs = Date.now();
     if (cachedRocmCliEnv !== null && cachedRocmCliKey === key && nowMs - cachedRocmCliAt < ROCM_CLI_ENV_TTL_MS) {
       return cachedRocmCliEnv;

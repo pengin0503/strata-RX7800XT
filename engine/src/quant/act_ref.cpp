@@ -8,6 +8,7 @@
 #include "strata/quant/act.hpp"
 
 #include <cassert>
+#include <limits>
 
 #if defined(__AVX512F__) || defined(__F16C__) || \
     (defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86)))
@@ -76,14 +77,18 @@ inline __m512i avx512_roundf_epi32(__m512 v) noexcept {
         _mm512_and_si512(_mm512_castps_si512(v), sign_mask));
     return _mm512_cvttps_epi32(_mm512_castsi512_ps(v_bits));
 }
+inline bool avx512_all_finite(__m512 v) noexcept {
+    const __m512 vinf = _mm512_set1_ps(std::numeric_limits<float>::infinity());
+    return _mm512_cmp_ps_mask(_mm512_abs_ps(v), vinf, _CMP_LT_OQ) == 0xFFFFu;
+}
 #endif
 
 void q8_0_ref(const float* STRATA_RESTRICT x, block_q8_0* STRATA_RESTRICT y, int64_t k) {
     assert(k % QK8_0 == 0);
-    if (k <= 0 || x == nullptr || y == nullptr) return;
-    const int nb = (int) (k / QK8_0);
+    if (k <= 0 || (k % QK8_0) != 0 || x == nullptr || y == nullptr) return;
+    const int64_t nb = k / QK8_0;
 
-    for (int i = 0; i < nb; i++) {
+    for (int64_t i = 0; i < nb; i++) {
         if (i + 2 < nb) act_prefetch_l1(x + (size_t) (i + 2) * QK8_0);
         if (i + 8 < nb) act_prefetch_l2(x + (size_t) (i + 8) * QK8_0);
 #if defined(__AVX512F__)
@@ -91,6 +96,11 @@ void q8_0_ref(const float* STRATA_RESTRICT x, block_q8_0* STRATA_RESTRICT y, int
         const float* xb = x + (size_t) i * QK8_0;
         const __m512 v0 = _mm512_loadu_ps(xb);
         const __m512 v1 = _mm512_loadu_ps(xb + 16);
+        if (!avx512_all_finite(v0) || !avx512_all_finite(v1)) {
+            y[i].d = act_fp32_to_fp16(0.0f);
+            std::memset(y[i].qs, 0, QK8_0);
+            continue;
+        }
         const float amax = _mm512_reduce_max_ps(_mm512_max_ps(_mm512_abs_ps(v0), _mm512_abs_ps(v1)));
         const float d = std::isfinite(amax) ? (amax / ((1 << 7) - 1)) : 0.0f;
         const float id = (d > 0.0f && std::isfinite(1.0f / d)) ? 1.0f / d : 0.0f;
@@ -102,10 +112,18 @@ void q8_0_ref(const float* STRATA_RESTRICT x, block_q8_0* STRATA_RESTRICT y, int
         _mm_storeu_si128(reinterpret_cast<__m128i*>(y[i].qs + 16), _mm512_cvtepi32_epi8(q1));
 #else
         float amax = 0.0f; // absolute max
+        bool has_nonfinite = false;
 
         for (int j = 0; j < QK8_0; j++) {
             const float v = x[i*QK8_0 + j];
+            if (!std::isfinite(v)) { has_nonfinite = true; break; }
             amax = MAX(amax, fabsf(v));
+        }
+
+        if (has_nonfinite) {
+            y[i].d = act_fp32_to_fp16(0.0f);
+            std::memset(y[i].qs, 0, QK8_0);
+            continue;
         }
 
         const float d = std::isfinite(amax) ? (amax / ((1 << 7) - 1)) : 0.0f;
@@ -125,10 +143,10 @@ void q8_0_ref(const float* STRATA_RESTRICT x, block_q8_0* STRATA_RESTRICT y, int
 void q8_1_ref(const float* STRATA_RESTRICT x, block_q8_1* STRATA_RESTRICT y, int64_t k) {
     assert(QK8_1 == 32);
     assert(k % QK8_1 == 0);
-    if (k <= 0 || x == nullptr || y == nullptr) return;
-    const int nb = (int) (k / QK8_1);
+    if (k <= 0 || (k % QK8_1) != 0 || x == nullptr || y == nullptr) return;
+    const int64_t nb = k / QK8_1;
 
-    for (int i = 0; i < nb; i++) {
+    for (int64_t i = 0; i < nb; i++) {
         if (i + 2 < nb) act_prefetch_l1(x + (size_t) (i + 2) * QK8_1);
         if (i + 8 < nb) act_prefetch_l2(x + (size_t) (i + 8) * QK8_1);
 #if defined(__AVX512F__)
@@ -136,6 +154,12 @@ void q8_1_ref(const float* STRATA_RESTRICT x, block_q8_1* STRATA_RESTRICT y, int
         const float* xb = x + (size_t) i * QK8_1;
         const __m512 v0 = _mm512_loadu_ps(xb);
         const __m512 v1 = _mm512_loadu_ps(xb + 16);
+        if (!avx512_all_finite(v0) || !avx512_all_finite(v1)) {
+            y[i].d = act_fp32_to_fp16(0.0f);
+            y[i].s = act_fp32_to_fp16(0.0f);
+            std::memset(y[i].qs, 0, QK8_1);
+            continue;
+        }
         const float amax = _mm512_reduce_max_ps(_mm512_max_ps(_mm512_abs_ps(v0), _mm512_abs_ps(v1)));
         const float d = std::isfinite(amax) ? (amax / ((1 << 7) - 1)) : 0.0f;
         const float id = (d > 0.0f && std::isfinite(1.0f / d)) ? 1.0f / d : 0.0f;
@@ -149,10 +173,19 @@ void q8_1_ref(const float* STRATA_RESTRICT x, block_q8_1* STRATA_RESTRICT y, int
         y[i].s = act_fp32_to_fp16(sum * d);
 #else
         float amax = 0.0f; // absolute max
+        bool has_nonfinite = false;
 
         for (int j = 0; j < QK8_1; j++) {
             const float v = x[i*QK8_1 + j];
+            if (!std::isfinite(v)) { has_nonfinite = true; break; }
             amax = MAX(amax, fabsf(v));
+        }
+
+        if (has_nonfinite) {
+            y[i].d = act_fp32_to_fp16(0.0f);
+            y[i].s = act_fp32_to_fp16(0.0f);
+            std::memset(y[i].qs, 0, QK8_1);
+            continue;
         }
 
         const float d = std::isfinite(amax) ? (amax / ((1 << 7) - 1)) : 0.0f;
@@ -180,7 +213,7 @@ void q8_1_ref(const float* STRATA_RESTRICT x, block_q8_1* STRATA_RESTRICT y, int
 
 void q8_K_ref(const float* STRATA_RESTRICT x, block_q8_K* STRATA_RESTRICT y, int64_t k) {
     assert(k % QK_K == 0);
-    if (k <= 0 || x == nullptr || y == nullptr) return;
+    if (k <= 0 || (k % QK_K) != 0 || x == nullptr || y == nullptr) return;
     const int64_t nb = k / QK_K;
 
     for (int64_t i = 0; i < nb; i++) {
@@ -190,12 +223,18 @@ void q8_K_ref(const float* STRATA_RESTRICT x, block_q8_K* STRATA_RESTRICT y, int
         static_assert(QK_K == 256, "QK_K must be 256");
         __m512 vmax0 = _mm512_setzero_ps();
         __m512 vmax1 = _mm512_setzero_ps();
+        const __m512 vinf = _mm512_set1_ps(std::numeric_limits<float>::infinity());
+        __mmask16 fin = 0xFFFFu;
         for (int j = 0; j < QK_K; j += 32) {
-            vmax0 = _mm512_max_ps(_mm512_abs_ps(_mm512_loadu_ps(x + j)), vmax0);
-            vmax1 = _mm512_max_ps(_mm512_abs_ps(_mm512_loadu_ps(x + j + 16)), vmax1);
+            const __m512 a0 = _mm512_abs_ps(_mm512_loadu_ps(x + j));
+            const __m512 a1 = _mm512_abs_ps(_mm512_loadu_ps(x + j + 16));
+            fin &= _mm512_cmp_ps_mask(a0, vinf, _CMP_LT_OQ);
+            fin &= _mm512_cmp_ps_mask(a1, vinf, _CMP_LT_OQ);
+            vmax0 = _mm512_max_ps(a0, vmax0);
+            vmax1 = _mm512_max_ps(a1, vmax1);
         }
         const float amax = _mm512_reduce_max_ps(_mm512_max_ps(vmax0, vmax1));
-        if (!(amax > 0.0f)) {
+        if (fin != 0xFFFFu || !(amax > 0.0f) || !std::isfinite(amax)) {
             y[i].d = 0;
             std::memset(y[i].qs, 0, QK_K);
             std::memset(y[i].bsums, 0, sizeof(y[i].bsums));
@@ -223,6 +262,13 @@ void q8_K_ref(const float* STRATA_RESTRICT x, block_q8_K* STRATA_RESTRICT y, int
         //const float iscale = -128.f/max;
         // We need this change for IQ2_XXS, else the AVX implementation becomes very awkward
         const float iscale = -127.f / max;
+        if (!std::isfinite(iscale) || iscale == 0.0f) {
+            y[i].d = 0;
+            std::memset(y[i].qs, 0, QK_K);
+            std::memset(y[i].bsums, 0, sizeof(y[i].bsums));
+            x += QK_K;
+            continue;
+        }
         const __m512 viscale = _mm512_set1_ps(iscale);
         const __m512i v127 = _mm512_set1_epi32(127);
         for (int g = 0; g < QK_K / 16; ++g) {
@@ -238,13 +284,15 @@ void q8_K_ref(const float* STRATA_RESTRICT x, block_q8_K* STRATA_RESTRICT y, int
 #else
         float max = 0;
         float amax = 0;
+        bool has_nonfinite = false;
         for (int j = 0; j < QK_K; ++j) {
+            if (!std::isfinite(x[j])) { has_nonfinite = true; break; }
             float ax = fabsf(x[j]);
             if (ax > amax) {
                 amax = ax; max = x[j];
             }
         }
-        if (!(amax > 0.0f)) {
+        if (has_nonfinite || !(amax > 0.0f) || !std::isfinite(amax)) {
             y[i].d = 0;
             std::memset(y[i].qs, 0, QK_K);
             std::memset(y[i].bsums, 0, sizeof(y[i].bsums));
@@ -254,6 +302,13 @@ void q8_K_ref(const float* STRATA_RESTRICT x, block_q8_K* STRATA_RESTRICT y, int
         //const float iscale = -128.f/max;
         // We need this change for IQ2_XXS, else the AVX implementation becomes very awkward
         const float iscale = -127.f/max;
+        if (!std::isfinite(iscale) || iscale == 0.0f) {
+            y[i].d = 0;
+            std::memset(y[i].qs, 0, QK_K);
+            std::memset(y[i].bsums, 0, sizeof(y[i].bsums));
+            x += QK_K;
+            continue;
+        }
         for (int j = 0; j < QK_K; ++j) {
             int v = nearest_int(iscale*x[j]);
             y[i].qs[j] = MIN(127, v);
@@ -275,11 +330,11 @@ void q4_0_ref(const float* STRATA_RESTRICT x, block_q4_0* STRATA_RESTRICT y, int
     static const int qk = QK4_0;
 
     assert(k % qk == 0);
-    if (k <= 0 || x == nullptr || y == nullptr) return;
+    if (k <= 0 || (k % qk) != 0 || x == nullptr || y == nullptr) return;
 
-    const int nb = (int) (k / qk);
+    const int64_t nb = k / qk;
 
-    for (int i = 0; i < nb; i++) {
+    for (int64_t i = 0; i < nb; i++) {
         if (i + 2 < nb) act_prefetch_l1(x + (size_t) (i + 2) * qk);
         if (i + 8 < nb) act_prefetch_l2(x + (size_t) (i + 8) * qk);
 #if defined(__AVX512F__)
@@ -287,6 +342,11 @@ void q4_0_ref(const float* STRATA_RESTRICT x, block_q4_0* STRATA_RESTRICT y, int
         const float* xb = x + (size_t) i * qk;
         const __m512 v0 = _mm512_loadu_ps(xb);
         const __m512 v1 = _mm512_loadu_ps(xb + 16);
+        if (!avx512_all_finite(v0) || !avx512_all_finite(v1)) {
+            y[i].d = act_fp32_to_fp16(0.0f);
+            std::memset(y[i].qs, 0, qk / 2);
+            continue;
+        }
         const __m512 a0 = _mm512_abs_ps(v0);
         const __m512 a1 = _mm512_abs_ps(v1);
         const float amax = _mm512_reduce_max_ps(_mm512_max_ps(a0, a1));
@@ -314,13 +374,21 @@ void q4_0_ref(const float* STRATA_RESTRICT x, block_q4_0* STRATA_RESTRICT y, int
 #else
         float amax = 0.0f; // absolute max
         float max  = 0.0f;
+        bool has_nonfinite = false;
 
         for (int j = 0; j < qk; j++) {
             const float v = x[i*qk + j];
+            if (!std::isfinite(v)) { has_nonfinite = true; break; }
             if (amax < fabsf(v)) {
                 amax = fabsf(v);
                 max  = v;
             }
+        }
+
+        if (has_nonfinite) {
+            y[i].d = act_fp32_to_fp16(0.0f);
+            std::memset(y[i].qs, 0, qk / 2);
+            continue;
         }
 
         const float d  = std::isfinite(max) ? (max / -8) : 0.0f;

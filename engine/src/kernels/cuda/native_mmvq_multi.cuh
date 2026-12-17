@@ -354,7 +354,10 @@ int b6_rows_mode() {
     if (g_b6_rows >= 0) return g_b6_rows;
     const char* v = std::getenv("STRATA_B6_MMVQ_ROWS");
     if (!v || v[0] == '\0' || mmvq_env_disabled(v)) return 0;
-    return std::atoi(v);
+    char* end = nullptr;
+    const long parsed = std::strtol(v, &end, 10);
+    if (end == v || parsed < 0) return 0;
+    return parsed > 65536 ? 65536 : static_cast<int>(parsed);
 }
 
 // S26 STRATA_TSUM=1 (TS): warp 0's NCOLS x ROWS sums as one transposed butterfly (s26_tsum.cuh), bitwise the same

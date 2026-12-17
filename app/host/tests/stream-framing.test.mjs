@@ -68,6 +68,7 @@ test('a multi-byte character split across reads survives intact', async () => {
     assert.equal(text, wanted, 'the streamed text must be byte-identical to what was sent');
     assert.ok(!text.includes('\uFFFD'), 'no replacement character may appear');
   } finally {
+    fixture.closeAllConnections?.();
     await new Promise((r) => fixture.close(r));
     await rm(home, { recursive: true, force: true });
   }
@@ -96,6 +97,7 @@ test('an SSE line split across reads is reassembled, not dropped', async () => {
     const text = frames.filter((f) => f.type === 'delta').map((f) => f.text).join('');
     assert.equal(text, 'alphabeta', 'both deltas must survive the split');
   } finally {
+    fixture.closeAllConnections?.();
     await new Promise((r) => fixture.close(r));
     await rm(home, { recursive: true, force: true });
   }
@@ -119,6 +121,7 @@ test('a stream that ends without a trailing newline still yields its last delta'
     const text = frames.filter((f) => f.type === 'delta').map((f) => f.text).join('');
     assert.equal(text, 'tail');
   } finally {
+    fixture.closeAllConnections?.();
     await new Promise((r) => fixture.close(r));
     await rm(home, { recursive: true, force: true });
   }
@@ -143,6 +146,7 @@ test('a malformed frame is skipped without losing the frames around it', async (
     const text = frames.filter((f) => f.type === 'delta').map((f) => f.text).join('');
     assert.equal(text, 'beforeafter', 'the good frames on both sides must survive');
   } finally {
+    fixture.closeAllConnections?.();
     await new Promise((r) => fixture.close(r));
     await rm(home, { recursive: true, force: true });
   }
@@ -166,6 +170,7 @@ test('an error frame is surfaced rather than silently ending the turn', async ()
       'an error frame must reach the caller with the provider\'s own words',
     );
   } finally {
+    fixture.closeAllConnections?.();
     await new Promise((r) => fixture.close(r));
     await rm(home, { recursive: true, force: true });
   }

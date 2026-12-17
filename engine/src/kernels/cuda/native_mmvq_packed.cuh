@@ -861,7 +861,21 @@ bool native_q6_k_pack(const void* weights, int n_in, int n_out, const char* what
     // STRATA_Q6P_SELFTEST=1: bitwise check against the GGUF-layout kernels (1..4 columns) and paired timings
     if (const char* v = std::getenv("STRATA_Q6P_SELFTEST"); v && (v[0] == '1' || v[0] == '2')) {
         cudaStream_t s = nullptr;
-        cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking);
+        void *dx = nullptr, *ya = nullptr, *yb = nullptr;
+        cudaEvent_t e0 = nullptr, e1 = nullptr;
+        auto cleanup_selftest = [&]() {
+            if (e0) (void) cudaEventDestroy(e0);
+            if (e1) (void) cudaEventDestroy(e1);
+            if (dx) (void) cudaFree(dx);
+            if (ya) (void) cudaFree(ya);
+            if (yb) (void) cudaFree(yb);
+            if (s) (void) cudaStreamDestroy(s);
+        };
+        if (cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking) != cudaSuccess) {
+            (void) cudaGetLastError();
+            native_q6_k_unpack(weights);
+            return false;
+        }
         const int nq = n_in / Q8K;
         std::vector<Q81Block> hx(std::size_t(4) * nq);
         uint32_t r = 12345u;
@@ -870,11 +884,17 @@ bool native_q6_k_pack(const void* weights, int n_in, int n_out, const char* what
             r = r * 1664525u + 1013904223u;
             blk.ds = __floats2half2_rn(0.001f + float(r >> 8) * 1e-9f, 0.0f);
         }
-        void *dx = nullptr, *ya = nullptr, *yb = nullptr;
-        cudaMalloc(&dx, hx.size() * sizeof(Q81Block));
-        cudaMalloc(&ya, std::size_t(4) * n_out * 4);
-        cudaMalloc(&yb, std::size_t(4) * n_out * 4);
-        cudaMemcpy(dx, hx.data(), hx.size() * sizeof(Q81Block), cudaMemcpyHostToDevice);
+        if (cudaMalloc(&dx, hx.size() * sizeof(Q81Block)) != cudaSuccess ||
+            cudaMalloc(&ya, std::size_t(4) * n_out * 4) != cudaSuccess ||
+            cudaMalloc(&yb, std::size_t(4) * n_out * 4) != cudaSuccess ||
+            cudaMemcpy(dx, hx.data(), hx.size() * sizeof(Q81Block), cudaMemcpyHostToDevice) != cudaSuccess ||
+            cudaEventCreate(&e0) != cudaSuccess ||
+            cudaEventCreate(&e1) != cudaSuccess) {
+            (void) cudaGetLastError();
+            cleanup_selftest();
+            native_q6_k_unpack(weights);
+            return false;
+        }
         std::vector<float> a(std::size_t(4) * n_out), c(std::size_t(4) * n_out);
         bool same = true;
         for (int nc = 1; nc <= 4; ++nc) {
@@ -883,12 +903,14 @@ bool native_q6_k_pack(const void* weights, int n_in, int n_out, const char* what
             g_q6_bypass = false;
             native_q6_k_mmvq(weights, dx, (float*) yb, n_in, n_out, nc, s);
             mmvq_stream_sync(s);
-            cudaMemcpy(a.data(), ya, std::size_t(nc) * n_out * 4, cudaMemcpyDeviceToHost);
-            cudaMemcpy(c.data(), yb, std::size_t(nc) * n_out * 4, cudaMemcpyDeviceToHost);
+            if (cudaMemcpy(a.data(), ya, std::size_t(nc) * n_out * 4, cudaMemcpyDeviceToHost) != cudaSuccess ||
+                cudaMemcpy(c.data(), yb, std::size_t(nc) * n_out * 4, cudaMemcpyDeviceToHost) != cudaSuccess) {
+                (void) cudaGetLastError();
+                same = false;
+                break;
+            }
             same = same && std::memcmp(a.data(), c.data(), std::size_t(nc) * n_out * 4) == 0;
         }
-        cudaEvent_t e0, e1;
-        cudaEventCreate(&e0); cudaEventCreate(&e1);
         for (int nc : {1, 2, 4}) {
             std::vector<float> tb, tc;
             for (int k = 0; k < 11; ++k) {
@@ -930,9 +952,7 @@ bool native_q6_k_pack(const void* weights, int n_in, int n_out, const char* what
             }
             g_q6p_grid_override = 0;
         }
-        cudaEventDestroy(e0); cudaEventDestroy(e1);
-        cudaFree(dx); cudaFree(ya); cudaFree(yb);
-        cudaStreamDestroy(s);
+        cleanup_selftest();
         if (!same) { native_q6_k_unpack(weights); return false; }
     }
     return true;

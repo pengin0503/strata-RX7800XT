@@ -23,6 +23,16 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+
+namespace {
+bool env_flag_nonzero(const char* name) {
+    const char* raw = std::getenv(name);
+    if (!raw || !raw[0]) return false;
+    char* end = nullptr;
+    const long v = std::strtol(raw, &end, 10);
+    return end != raw && v != 0;
+}
+}  // namespace
 #include <fstream>
 #include <random>
 #include <sstream>
@@ -279,9 +289,8 @@ void format_round_trip(const std::string& dir, const k::PleFormatInfo& f, uint32
             CHECK(bad == 0, "%s: %s: gather_batch differs in %zu rows", f.name, name, bad);
             // The transfer opt-in must report the actual layout, not the requested one.
             // The preceding ticket, out-of-range row and final straddling rows all use the same reader.
-            const char* checking = std::getenv("STRATA_PLE_CHECK");
             const bool direct_q8 = mode == k::PleIo::Direct && f.id == k::PleFormat::Q8_0 &&
-                                   !(checking && std::atoi(checking));
+                                   !env_flag_nonzero("STRATA_PLE_CHECK");
             std::vector<float> dest(bo.size() + 2, -987.5f);
             bool packed = !direct_q8;
             if (direct_q8) {
@@ -1008,9 +1017,8 @@ void ple_files_are_told_from_model_shards(const std::string& dir) {
 // Exact transfer semantics: two groups can share seven IDs without being interchangeable.
 // Cover both slot reuse and a transition back to dense storage with the SAME output slab.
 void q8_group_transfer(const std::string& dir) {
-    const char* checking = std::getenv("STRATA_PLE_CHECK");
     if (!k::swift_ple_geometry(strata::core::kCompiledGeometry) ||
-        (checking && std::atoi(checking) != 0)) return;
+        env_flag_nonzero("STRATA_PLE_CHECK")) return;
     const auto& fmt = k::ple_format_info(k::PleFormat::Q8_0);
     const auto path = write_format_table(dir, fmt, 16384);
     k::PleIoOptions io;

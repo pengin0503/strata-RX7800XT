@@ -139,11 +139,11 @@ __global__ void kernel(const int8_t* __restrict__ qs, const half* __restrict__ d
 // One workgroup per SM would leave too few rows in flight on a 48-SM die; four per SM is what Pascal measured best,
 // and six per SM measured best on Volta's 80 SMs (STRATA_Q8_SM60_BPS overrides it).
 inline int blocks_per_sm() {
-    static const int env = [] {
-        const char* e = std::getenv("STRATA_Q8_SM60_BPS");
-        return e ? std::atoi(e) : 0;
-    }();
-    if (env > 0) return env;
+    if (const char* e = std::getenv("STRATA_Q8_SM60_BPS"); e != nullptr && e[0] != '\0') {
+        char* end = nullptr;
+        const long parsed = std::strtol(e, &end, 10);
+        if (end != e && parsed > 0) return parsed > 64 ? 64 : (int) parsed;
+    }
 #if !defined(__HIPCC__)
     static int cache[64] = {};
     int dev = 0;

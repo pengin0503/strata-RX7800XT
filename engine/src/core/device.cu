@@ -559,8 +559,12 @@ void SyncEventPool::release(void* handle, int ordinal) noexcept {
         auto& bucket = detail::event_bucket(ordinal);
         std::lock_guard<std::mutex> lock(bucket.mu);
         if (bucket.free_events.size() < kMaxEventsPerDevice) {
-            bucket.free_events.push_back(handle);
-            return;
+            try {
+                bucket.free_events.push_back(handle);
+                return;
+            } catch (...) {
+                // Fall through to destroy handle instead of terminating inside noexcept.
+            }
         }
     }
     (void) cudaEventDestroy((cudaEvent_t) handle);

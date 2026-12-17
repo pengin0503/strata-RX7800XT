@@ -15,7 +15,8 @@
  */
 import { spawnSync } from 'node:child_process';
 import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { join, relative, resolve, sep } from 'node:path';
+import { dirname, join, relative, resolve, sep } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { createHash } from 'node:crypto';
 import { flattenPnpm } from './flatten-pnpm.mjs';
 import { isOtherOsBinaryFolder, missingHarnessImports } from './harness-prune.mjs';
@@ -26,7 +27,7 @@ import { patchStagedHarnessMcpSession } from './harness-mcp-session.mjs';
 const args = process.argv.slice(2);
 const opt = (name, fallback) => { const i = args.indexOf(`--${name}`); return i >= 0 ? args[i + 1] : fallback; };
 const src = resolve(opt('src', process.env.STRATA_HARNESS_SRC ?? ''));
-const out = resolve(opt('out', join(import.meta.dirname, '..', 'src-tauri', 'resources', 'harness')));
+const out = resolve(opt('out', join(dirname(fileURLToPath(import.meta.url)), '..', 'src-tauri', 'resources', 'harness')));
 if (!opt('src', process.env.STRATA_HARNESS_SRC) || !existsSync(join(src, 'apps', 'cli', 'lib', 'bin.js'))) {
   console.error('Give --src <a built Harness checkout> (apps/cli/lib/bin.js must exist).');
   process.exit(2);
@@ -110,7 +111,8 @@ if (browserDir) {
     for (const [name, dir] of parts) {
       const to = join(out, 'node_modules', ...name.split('/'));
       mkdirSync(join(to, '..'), { recursive: true });
-      cpSync(realpathSync(dir), to, { recursive: true, dereference: true, filter: f => !relative(dir, f).split(sep).includes('node_modules') });
+      const realDir = realpathSync(dir);
+      cpSync(realDir, to, { recursive: true, dereference: true, filter: f => !relative(realDir, f).split(sep).includes('node_modules') });
     }
     console.log(`browser tool server added: ${parts.map(([n]) => n).join(', ')}`);
   } else console.log('browser tool server NOT added: Playwright libraries missing from the package store');

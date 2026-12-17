@@ -154,8 +154,19 @@ async function handle(line) {
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  let pending = 0, closed = false;
-  const finish = () => { if (closed && pending === 0) process.exit(0); };
+  process.stdout.on('error', err => {
+    if (err?.code === 'EPIPE') process.exit(0);
+  });
+  let pending = 0, closed = false, exiting = false;
+  const finish = () => {
+    if (!closed || pending > 0 || exiting) return;
+    exiting = true;
+    if (process.stdout.writable && !process.stdout.writableEnded) {
+      process.stdout.write('', () => process.exit(0));
+    } else {
+      process.exit(0);
+    }
+  };
   createInterface({ input: process.stdin })
     .on('line', line => { pending++; void handle(line).finally(() => { pending--; finish(); }); })
     .on('close', () => { closed = true; finish(); });

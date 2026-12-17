@@ -69,7 +69,17 @@ struct ElasticPool {
 
 int64_t pool_chunks(const ElasticPool& p, size_t a, int64_t slots, uint64_t G) {
     if (G == 0 || slots <= 0 || a >= p.per_slot.size()) return 0;
-    return (int64_t) (((uint64_t) slots * p.per_slot[a] + G - 1) / G);
+    const uint64_t per = p.per_slot[a];
+    if (per == 0) return 0;
+    const uint64_t u_slots = (uint64_t) slots;
+    if (u_slots > UINT64_MAX / per) {
+        return INT64_MAX;
+    }
+    const uint64_t bytes = u_slots * per;
+    const uint64_t chunks = bytes / G + (bytes % G != 0 ? 1ULL : 0ULL);
+    return chunks > (uint64_t) INT64_MAX
+        ? INT64_MAX
+        : (int64_t) chunks;
 }
 int64_t pool_slots(const ElasticPool& p, int64_t cells) {
     if (p.page_size <= 0 || p.n_slots <= 0) return 0;
@@ -80,6 +90,7 @@ int64_t pool_slots(const ElasticPool& p, int64_t cells) {
 [[maybe_unused]] void pool_start_frontier(ElasticPool& p) {
     const uint64_t G = strata::core::vmm_granularity();
     if (G == 0) return;
+    p.frontier.clear();
     p.frontier.reserve(p.off.size());
     for (const uint64_t offset : p.off) p.frontier.push_back((int64_t) (offset / G));
 }
@@ -92,8 +103,9 @@ int64_t pool_slots_mapped(const ElasticPool& p) {
         if (p.per_slot[a] == 0) return 0;
         const int64_t c0 = (int64_t) (p.off[a] / G);
         const int64_t end = a + 1 < p.off.size() ? (int64_t) (p.off[a + 1] / G) : p.range.chunks();
-        int64_t c = p.frontier.empty() ? 0 : p.frontier[a] - c0;
-        if (p.frontier.empty())
+        const bool tracked = p.frontier.size() == p.off.size();
+        int64_t c = tracked ? p.frontier[a] - c0 : 0;
+        if (!tracked)
             while (c0 + c < end && p.range.mapped(c0 + c)) ++c;
         slots = std::min<int64_t>(slots, (int64_t) ((uint64_t) c * G / p.per_slot[a]));
     }
@@ -113,7 +125,7 @@ int64_t pool_target_slots(const ElasticPool& p, int64_t cells) {
     return pool_slots(p, target_cells);
 }
 int64_t pool_mapped_chunks(const ElasticPool& p, uint64_t G) {
-    if (p.frontier.empty() || G == 0) return p.range.mapped_count();
+    if (p.frontier.size() != p.off.size() || G == 0) return p.range.mapped_count();
     int64_t n = 0;
     for (size_t a = 0; a < p.off.size(); ++a) n += p.frontier[a] - (int64_t) (p.off[a] / G);
     return n;
@@ -124,7 +136,7 @@ int64_t pool_need(const ElasticPool& p, int64_t cells, uint64_t G) {
     int64_t n = 0;
     for (size_t a = 0; a < p.off.size(); ++a) {
         const int64_t c0 = (int64_t) (p.off[a] / G), c1 = c0 + pool_chunks(p, a, slots, G);
-        if (!p.frontier.empty()) n += std::max<int64_t>(0, c1 - p.frontier[a]);
+        if (p.frontier.size() == p.off.size()) n += std::max<int64_t>(0, c1 - p.frontier[a]);
         else for (int64_t c = c0; c < c1; ++c) n += !p.range.mapped(c);
     }
     return n;
@@ -136,14 +148,14 @@ int64_t pool_shrink(ElasticPool& p, int64_t cells, uint64_t G,
     int64_t n = 0;
     for (size_t a = 0; a < p.off.size(); ++a) {
         const int64_t c1 = (int64_t) (p.off[a] / G) + pool_chunks(p, a, slots, G);
-        const bool tracked = !p.frontier.empty();
+        const bool tracked = p.frontier.size() == p.off.size();
         const int64_t end = tracked ? p.frontier[a] :
             (a + 1 < p.off.size() ? (int64_t) (p.off[a + 1] / G) : p.range.chunks());
         for (int64_t c = c1; c < end; ++c) {
             if (const auto h = p.range.unmap(c)) { give(h); ++n; }
             else if (tracked) p.frontier.clear();  // failed unmap can leave a stranded mapped chunk
         }
-        if (!p.frontier.empty()) p.frontier[a] = std::min(c1, end);
+        if (p.frontier.size() == p.off.size()) p.frontier[a] = std::min(c1, end);
     }
     return n;
 }
@@ -194,7 +206,7 @@ bool pool_grow(ElasticPool& p, int64_t cells, const std::function<strata::core::
     for (size_t a = 0; a < p.off.size(); ++a) {
         const int64_t c0 = (int64_t) (p.off[a] / G), c1 = c0 + pool_chunks(p, a, slots, G);
         const int64_t had = fresh.chunks;
-        const bool tracked = !p.frontier.empty();
+        const bool tracked = p.frontier.size() == p.off.size();
         int64_t map_start = tracked ? p.frontier[a] : c1;
         if (tracked) {
             if (c1 <= map_start) continue;

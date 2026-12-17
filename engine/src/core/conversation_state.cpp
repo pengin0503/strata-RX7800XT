@@ -430,39 +430,45 @@ bool checkpoint_save(ConversationCheckpoint& c, const SessionState& ss, const Mo
             ckpt_test_point(3);
             // the DMA in 4 MiB pieces, one in flight: a D2H copy queues behind the one before it on the copy engine, and
             // the decode's own small reads would otherwise wait for the whole 100+ MB at the link's ~1.6 GB/s
-            a.dst = dst;
-            a.pending = std::async(std::launch::async, [dst, host, stage, n, st, dev] {
-                conversation_detail::background_thread_placement();
-                (void) cudaSetDevice(dev);
-                ckpt_test_point(2);
-                cudaEvent_t done[2] = {nullptr, nullptr};
-                cudaError_t e = cudaEventCreateWithFlags(&done[0], cudaEventDisableTiming | cudaEventBlockingSync);
-                if (e == cudaSuccess) e = cudaEventCreateWithFlags(&done[1], cudaEventDisableTiming | cudaEventBlockingSync);
-                constexpr size_t PIECE = (size_t) 4 << 20;
-                // Double-buffer 4 MiB D2H DMA pieces so PCIe transfer overlaps with host DDR5 memcpy.
-                size_t pend_o[2] = {0, 0}, pend_k[2] = {0, 0};
-                int slot_idx = 0;
-                auto land = [&](int s) {
-                    if (pend_k[s] == 0 || e != cudaSuccess) return;
-                    e = cudaEventSynchronize(done[s]);
-                    if (e == cudaSuccess) std::memcpy(dst + pend_o[s], (const uint8_t*) host + pend_o[s], pend_k[s]);
-                    pend_k[s] = 0;
-                };
-                for (size_t o = 0; e == cudaSuccess && o < n; o += PIECE) {
-                    const size_t k = std::min(PIECE, n - o);
+            try {
+                a.dst = dst;
+                a.pending = std::async(std::launch::async, [dst, host, stage, n, st, dev] {
+                    conversation_detail::background_thread_placement();
+                    cudaEvent_t done[2] = {nullptr, nullptr};
+                    cudaError_t e = cudaSetDevice(dev);
+                    ckpt_test_point(2);
+                    if (e == cudaSuccess) e = cudaEventCreateWithFlags(&done[0], cudaEventDisableTiming | cudaEventBlockingSync);
+                    if (e == cudaSuccess) e = cudaEventCreateWithFlags(&done[1], cudaEventDisableTiming | cudaEventBlockingSync);
+                    constexpr size_t PIECE = (size_t) 4 << 20;
+                    // Double-buffer 4 MiB D2H DMA pieces so PCIe transfer overlaps with host DDR5 memcpy.
+                    size_t pend_o[2] = {0, 0}, pend_k[2] = {0, 0};
+                    int slot_idx = 0;
+                    auto land = [&](int s) {
+                        if (pend_k[s] == 0 || e != cudaSuccess) return;
+                        e = cudaEventSynchronize(done[s]);
+                        if (e == cudaSuccess) std::memcpy(dst + pend_o[s], (const uint8_t*) host + pend_o[s], pend_k[s]);
+                        pend_k[s] = 0;
+                    };
+                    for (size_t o = 0; e == cudaSuccess && o < n; o += PIECE) {
+                        const size_t k = std::min(PIECE, n - o);
+                        land(slot_idx);
+                        if (e == cudaSuccess) e = cudaMemcpyAsync((uint8_t*) host + o, stage + o, k, cudaMemcpyDeviceToHost, st);
+                        if (e == cudaSuccess) e = cudaEventRecord(done[slot_idx], st);
+                        if (e == cudaSuccess) { pend_o[slot_idx] = o; pend_k[slot_idx] = k; }
+                        slot_idx ^= 1;
+                    }
                     land(slot_idx);
-                    if (e == cudaSuccess) e = cudaMemcpyAsync((uint8_t*) host + o, stage + o, k, cudaMemcpyDeviceToHost, st);
-                    if (e == cudaSuccess) e = cudaEventRecord(done[slot_idx], st);
-                    if (e == cudaSuccess) { pend_o[slot_idx] = o; pend_k[slot_idx] = k; }
-                    slot_idx ^= 1;
-                }
-                land(slot_idx);
-                land(slot_idx ^ 1);
-                if (e != cudaSuccess) (void) cudaStreamSynchronize(st);
-                for (cudaEvent_t d : done) if (d) (void) cudaEventDestroy(d);
-                return e;
-            });
-            staged = true;
+                    land(slot_idx ^ 1);
+                    if (e != cudaSuccess) (void) cudaStreamSynchronize(st);
+                    for (cudaEvent_t d : done) if (d) (void) cudaEventDestroy(d);
+                    return e;
+                });
+                staged = true;
+            } catch (const std::exception&) {
+                a.dst = nullptr;
+                if (slot != nullptr) { slot->tag = 0; c.dev_tag = 0; }
+                staged = false;
+            }
         }
     }
     if (!staged) {

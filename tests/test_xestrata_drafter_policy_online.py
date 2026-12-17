@@ -499,7 +499,7 @@ class TestXeStrataDrafterPolicyOnline(unittest.TestCase):
             cls.o2_build = _compile_and_run(cls.gpp, ["-O2"], "o2")
             if _compiler_supports_sanitizers(cls.gpp):
                 cls.sanitizer_build = _compile_and_run(
-                    cls.gpp, ["-O1", "-g", "-fsanitize=address,undefined"], "asan_ubsan"
+                    cls.gpp, ["-O0", "-fsanitize=address,undefined"], "asan_ubsan"
                 )
 
     def _require_o2(self) -> Dict[str, object]:

@@ -17,7 +17,15 @@ void Dflash2Drafter::init_ring_log() {
     for (int64_t& t : slot_pos_) t = -1;
     const char* off = std::getenv("STRATA_DF2_RING_LOG");
     if (off && off[0] == '0') { log_on_ = false; return; }
-    if (const char* e = std::getenv("STRATA_DF2_LOG_MIB"); e && e[0]) stash_budget_ = (uint64_t) std::max(0, std::atoi(e)) << 20;
+    if (const char* e = std::getenv("STRATA_DF2_LOG_MIB"); e && e[0]) {
+        char* end = nullptr;
+        errno = 0;
+        const long long mib = std::strtoll(e, &end, 10);
+        if (end != e && *end == '\0' && errno != ERANGE) {
+            constexpr uint64_t kMaxMib = (std::numeric_limits<uint64_t>::max)() >> 20;
+            stash_budget_ = mib <= 0 ? 0ULL : (std::min<uint64_t>((uint64_t) mib, kMaxMib) << 20);
+        }
+    }
     if (N_ <= 0 || (N_ % 32) != 0) { log_on_ = false; return; }
     if (h_logq_ == nullptr && cudaHostAlloc((void**) &h_logq_, (size_t) kRows * (size_t) N_, cudaHostAllocDefault) != cudaSuccess) h_logq_ = nullptr;
     if (h_logd_ == nullptr && cudaHostAlloc((void**) &h_logd_, (size_t) kRows * (size_t) (N_ / 32) * sizeof(float), cudaHostAllocDefault) != cudaSuccess) h_logd_ = nullptr;

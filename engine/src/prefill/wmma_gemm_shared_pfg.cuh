@@ -7,6 +7,7 @@ __global__ void __launch_bounds__(256, 1) kernel_shared_pair(
         const _Float16* __restrict__ X, const _Float16* __restrict__ gate, const _Float16* __restrict__ up,
         uint16_t* __restrict__ H, int M, int ldw) {
 #if defined(__gfx1101__)
+    if (M <= 0) return;
     using namespace strata::prefill::shared_pfg;
     __shared__ __align__(16) _Float16 sA[2][BM][LDK];
     __shared__ __align__(16) _Float16 sB[2][2 * kN][LDK];

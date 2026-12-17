@@ -405,20 +405,29 @@ void fused_gr_persist_init() {
     for (auto& x : wd) x = bf(0.02f * nd(rng));
     for (auto& x : wu) x = bf(0.05f * nd(rng));
     for (auto& x : wi) x = bf(0.02f * nd(rng));
-    float *dR, *dbo, *dinj, *dwn, *dxn, *dlo, *drs, *dio, *dmix;
-    uint16_t *dwd, *dwu, *dwi;
-    cudaMalloc((void**) &dR, R.size() * 4); cudaMalloc((void**) &dbo, bo.size() * 4);
-    cudaMalloc((void**) &dinj, inj.size() * 4); cudaMalloc((void**) &dwn, wn.size() * 4);
-    cudaMalloc((void**) &dxn, (size_t) TM * D * 4); cudaMalloc((void**) &dlo, (size_t) TM * LR * 4);
-    cudaMalloc((void**) &drs, (size_t) TM * HC * 4); cudaMalloc((void**) &dio, (size_t) TM * HC * 4);
-    cudaMalloc((void**) &dmix, (size_t) TM * N * 4);
-    cudaMalloc((void**) &dwd, wd.size() * 2); cudaMalloc((void**) &dwu, wu.size() * 2); cudaMalloc((void**) &dwi, wi.size() * 2);
-    cudaMemcpy(dbo, bo.data(), bo.size() * 4, cudaMemcpyHostToDevice);
-    cudaMemcpy(dinj, inj.data(), inj.size() * 4, cudaMemcpyHostToDevice);
-    cudaMemcpy(dwn, wn.data(), wn.size() * 4, cudaMemcpyHostToDevice);
-    cudaMemcpy(dwd, wd.data(), wd.size() * 2, cudaMemcpyHostToDevice);
-    cudaMemcpy(dwu, wu.data(), wu.size() * 2, cudaMemcpyHostToDevice);
-    cudaMemcpy(dwi, wi.data(), wi.size() * 2, cudaMemcpyHostToDevice);
+    float *dR = nullptr, *dbo = nullptr, *dinj = nullptr, *dwn = nullptr, *dxn = nullptr,
+          *dlo = nullptr, *drs = nullptr, *dio = nullptr, *dmix = nullptr;
+    uint16_t *dwd = nullptr, *dwu = nullptr, *dwi = nullptr;
+    bool alloc_ok =
+        cudaMalloc((void**) &dR, R.size() * 4) == cudaSuccess &&
+        cudaMalloc((void**) &dbo, bo.size() * 4) == cudaSuccess &&
+        cudaMalloc((void**) &dinj, inj.size() * 4) == cudaSuccess &&
+        cudaMalloc((void**) &dwn, wn.size() * 4) == cudaSuccess &&
+        cudaMalloc((void**) &dxn, (size_t) TM * D * 4) == cudaSuccess &&
+        cudaMalloc((void**) &dlo, (size_t) TM * LR * 4) == cudaSuccess &&
+        cudaMalloc((void**) &drs, (size_t) TM * HC * 4) == cudaSuccess &&
+        cudaMalloc((void**) &dio, (size_t) TM * HC * 4) == cudaSuccess &&
+        cudaMalloc((void**) &dmix, (size_t) TM * N * 4) == cudaSuccess &&
+        cudaMalloc((void**) &dwd, wd.size() * 2) == cudaSuccess &&
+        cudaMalloc((void**) &dwu, wu.size() * 2) == cudaSuccess &&
+        cudaMalloc((void**) &dwi, wi.size() * 2) == cudaSuccess &&
+        cudaMemcpy(dbo, bo.data(), bo.size() * 4, cudaMemcpyHostToDevice) == cudaSuccess &&
+        cudaMemcpy(dinj, inj.data(), inj.size() * 4, cudaMemcpyHostToDevice) == cudaSuccess &&
+        cudaMemcpy(dwn, wn.data(), wn.size() * 4, cudaMemcpyHostToDevice) == cudaSuccess &&
+        cudaMemcpy(dwd, wd.data(), wd.size() * 2, cudaMemcpyHostToDevice) == cudaSuccess &&
+        cudaMemcpy(dwu, wu.data(), wu.size() * 2, cudaMemcpyHostToDevice) == cudaSuccess &&
+        cudaMemcpy(dwi, wi.data(), wi.size() * 2, cudaMemcpyHostToDevice) == cudaSuccess;
+    if (!alloc_ok) { (void) cudaGetLastError(); ok = false; }
     const bool use_dp = hcp::dp_on();
     double worst = 0.0;
     int bad_t = 0, timeouts = 0;
@@ -435,26 +444,35 @@ void fused_gr_persist_init() {
         }
         std::vector<float> out[2];
         for (int which = 0; which < 2; ++which) {
-            cudaMemcpy(dR, R.data(), R.size() * 4, cudaMemcpyHostToDevice);
-            cudaMemset(dmix, 0xff, (size_t) TM * N * 4);
-            cudaMemset(dio, 0xff, (size_t) TM * HC * 4);
+            if (cudaMemcpy(dR, R.data(), R.size() * 4, cudaMemcpyHostToDevice) != cudaSuccess ||
+                cudaMemset(dmix, 0xff, (size_t) TM * N * 4) != cudaSuccess ||
+                cudaMemset(dio, 0xff, (size_t) TM * HC * 4) != cudaSuccess) {
+                (void) cudaGetLastError();
+                return 2;
+            }
             if (hcp::sync_stream(nullptr) != cudaSuccess) { cudaGetLastError(); return 2; }
             if (which == 0) fused_gr_read_multi(a, T, dxn, nullptr);
             else hcp::launch(a, T, st, nullptr, hcp::kTicksCheck, use_dp);
             if (hcp::sync_stream(nullptr) != cudaSuccess) { cudaGetLastError(); return 2; }
             if (which == 1) {
                 unsigned abort_word = 0;
-                cudaMemcpy(&abort_word, st.bar + 48, sizeof abort_word, cudaMemcpyDeviceToHost);
+                if (cudaMemcpy(&abort_word, st.bar + 48, sizeof abort_word, cudaMemcpyDeviceToHost) != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    return 2;
+                }
                 if (abort_word != 0u) {
-                    cudaMemset(st.bar, 0, 64 * sizeof(unsigned));
+                    (void) cudaMemset(st.bar, 0, 64 * sizeof(unsigned));
                     (void) hcp::sync_stream(nullptr);
                     return 1;
                 }
             }
             out[which].resize((size_t) T * (N + HC + D));
-            cudaMemcpy(out[which].data(), dmix, (size_t) T * N * 4, cudaMemcpyDeviceToHost);
-            cudaMemcpy(out[which].data() + (size_t) T * N, dio, (size_t) T * HC * 4, cudaMemcpyDeviceToHost);
-            cudaMemcpy(out[which].data() + (size_t) T * (N + HC), dR, (size_t) T * D * 4, cudaMemcpyDeviceToHost);
+            if (cudaMemcpy(out[which].data(), dmix, (size_t) T * N * 4, cudaMemcpyDeviceToHost) != cudaSuccess ||
+                cudaMemcpy(out[which].data() + (size_t) T * N, dio, (size_t) T * HC * 4, cudaMemcpyDeviceToHost) != cudaSuccess ||
+                cudaMemcpy(out[which].data() + (size_t) T * (N + HC), dR, (size_t) T * D * 4, cudaMemcpyDeviceToHost) != cudaSuccess) {
+                (void) cudaGetLastError();
+                return 2;
+            }
         }
         double mref = 0.0, md = 0.0;
         bool finite = true;
@@ -476,7 +494,7 @@ void fused_gr_persist_init() {
     }
     cudaFree(dR); cudaFree(dbo); cudaFree(dinj); cudaFree(dwn); cudaFree(dxn); cudaFree(dlo); cudaFree(drs);
     cudaFree(dio); cudaFree(dmix); cudaFree(dwd); cudaFree(dwu); cudaFree(dwi);
-    cudaMemset(st.bar, 0, 64 * sizeof(unsigned));
+    if (cudaMemset(st.bar, 0, 64 * sizeof(unsigned)) != cudaSuccess) ok = false;
     (void) hcp::sync_stream(nullptr);
     cudaGetLastError();
     if (!ok) {

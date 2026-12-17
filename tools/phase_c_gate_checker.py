@@ -58,7 +58,7 @@ def evaluate_phase_c_run(
         return False, failures, warnings
 
     def _parse_int(val: Any) -> int | None:
-        if isinstance(val, bool) or val is None:
+        if isinstance(val, (bool, float)) or val is None:
             return None
         try:
             return int(val)
@@ -87,7 +87,14 @@ def evaluate_phase_c_run(
             f"0-SSD violation: pswpin_delta={pswpin}, pswpout_delta={pswpout}, pgmajfault_delta={pgmajfault}."
         )
 
-    env = record.get("env", {}) or {}
+    raw_env = record.get("env")
+    if raw_env is None:
+        env: Mapping[str, Any] = {}
+    elif isinstance(raw_env, Mapping):
+        env = raw_env
+    else:
+        failures.append(f"Invalid env mapping: expected object, got {type(raw_env).__name__}.")
+        env = {}
     if env.get("STRATA_DRIVE_TEMP"):
         failures.append("0-SSD violation: STRATA_DRIVE_TEMP must be unset.")
 

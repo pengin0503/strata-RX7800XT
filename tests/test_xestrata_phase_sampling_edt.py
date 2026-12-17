@@ -10,6 +10,8 @@ under both:
 """
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
+
 import os
 import re
 import shutil
@@ -553,62 +555,90 @@ class TestXeStrataPhaseSamplingEdt(unittest.TestCase):
             run = subprocess.run([str(exe)], capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
             return run.returncode == 0
 
-    def _compile_and_run(self, extra_flags: list[str], env_overrides: dict[str, str] | None = None) -> None:
-        gpp = shutil.which("g++")
-        if not gpp:
+    gpp: str | None = None
+    san_ok: bool = False
+    results: dict[str, tuple[subprocess.CompletedProcess[str], subprocess.CompletedProcess[str] | None, str]] = {}
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.gpp = shutil.which("g++")
+        cls.results = {}
+        if not cls.gpp:
+            return
+        cls.san_ok = cls._compiler_supports_sanitizers()
+        variants: list[tuple[str, list[str], dict[str, str] | None]] = [
+            ("release_O2", ["-O2"], None),
+        ]
+        if cls.san_ok:
+            variants.append((
+                "asan_ubsan",
+                ["-O0", "-fsanitize=address,undefined"],
+                {
+                    "ASAN_OPTIONS": "detect_leaks=0:halt_on_error=1",
+                    "UBSAN_OPTIONS": "print_stacktrace=1:halt_on_error=1",
+                },
+            ))
+
+        def _build_and_run(label: str, extra_flags: list[str], env_overrides: dict[str, str] | None):
+            with tempfile.TemporaryDirectory(prefix=f"strata_phase_edt_{label}_") as td:
+                ext = ".exe" if os.name == "nt" else ""
+                src = Path(td) / "test_phase_edt.cpp"
+                exe = Path(td) / f"test_phase_edt{ext}"
+                src.write_text(CPP_TEST_DRIVER, encoding="utf-8")
+                cmd = [
+                    cls.gpp,
+                    "-std=c++17",
+                    "-Wall",
+                    "-Wextra",
+                    "-Werror",
+                    *extra_flags,
+                    f"-I{INCLUDE_DIR}",
+                    str(src),
+                    "-o",
+                    str(exe),
+                ]
+                comp = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
+                run = None
+                if comp.returncode == 0 and not comp.stderr.strip():
+                    run_env = os.environ.copy()
+                    if env_overrides:
+                        run_env.update(env_overrides)
+                    run = subprocess.run([str(exe)], capture_output=True, text=True, encoding="utf-8", errors="replace", env=run_env, check=False)
+                return comp, run, " ".join(extra_flags)
+
+        with ThreadPoolExecutor(max_workers=len(variants)) as pool:
+            futs = {label: pool.submit(_build_and_run, label, flags, env_ov) for label, flags, env_ov in variants}
+            for label, fut in futs.items():
+                cls.results[label] = fut.result()
+
+    def _assert_variant(self, label: str) -> None:
+        if not self.gpp:
             self.skipTest("g++ not available on this host")
-        with tempfile.TemporaryDirectory(prefix="strata_phase_edt_") as td:
-            ext = ".exe" if os.name == "nt" else ""
-            src = Path(td) / "test_phase_edt.cpp"
-            exe = Path(td) / f"test_phase_edt{ext}"
-            src.write_text(CPP_TEST_DRIVER, encoding="utf-8")
-
-            cmd = [
-                gpp,
-                "-std=c++17",
-                "-Wall",
-                "-Wextra",
-                "-Werror",
-                *extra_flags,
-                f"-I{INCLUDE_DIR}",
-                str(src),
-                "-o",
-                str(exe),
-            ]
-            comp = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
-            self.assertEqual(
-                comp.returncode,
-                0,
-                f"Compilation failed ({' '.join(extra_flags)}):\nSTDOUT:\n{comp.stdout}\nSTDERR:\n{comp.stderr}",
-            )
-            self.assertEqual(comp.stderr.strip(), "", f"Unexpected compiler warnings:\n{comp.stderr}")
-
-            run_env = os.environ.copy()
-            if env_overrides:
-                run_env.update(env_overrides)
-            run = subprocess.run([str(exe)], capture_output=True, text=True, encoding="utf-8", errors="replace", env=run_env, check=False)
-            self.assertEqual(
-                run.returncode,
-                0,
-                f"Test binary failed ({' '.join(extra_flags)}):\nSTDOUT:\n{run.stdout}\nSTDERR:\n{run.stderr}",
-            )
-            self.assertIn("ALL PHASE SAMPLING & EDT TESTS PASSED", run.stdout)
+        comp, run, flags_str = self.results[label]
+        self.assertEqual(
+            comp.returncode,
+            0,
+            f"Compilation failed ({flags_str}):\nSTDOUT:\n{comp.stdout}\nSTDERR:\n{comp.stderr}",
+        )
+        self.assertEqual(comp.stderr.strip(), "", f"Unexpected compiler warnings:\n{comp.stderr}")
+        self.assertIsNotNone(run)
+        assert run is not None
+        self.assertEqual(
+            run.returncode,
+            0,
+            f"Test binary failed ({flags_str}):\nSTDOUT:\n{run.stdout}\nSTDERR:\n{run.stderr}",
+        )
+        self.assertIn("ALL PHASE SAMPLING & EDT TESTS PASSED", run.stdout)
 
     def test_cpp17_o2_wall_wextra_werror(self) -> None:
-        self._compile_and_run(["-O2"])
+        self._assert_variant("release_O2")
 
     def test_cpp17_asan_ubsan(self) -> None:
-        if not shutil.which("g++"):
+        if not self.gpp:
             self.skipTest("g++ not available on this host")
-        if not self._compiler_supports_sanitizers():
+        if not self.san_ok:
             self.skipTest("ASan/UBSan not supported by host g++")
-        self._compile_and_run(
-            ["-O1", "-g", "-fsanitize=address,undefined"],
-            env_overrides={
-                "ASAN_OPTIONS": "detect_leaks=0:halt_on_error=1",
-                "UBSAN_OPTIONS": "print_stacktrace=1:halt_on_error=1",
-            },
-        )
+        self._assert_variant("asan_ubsan")
 
 
 if __name__ == "__main__":

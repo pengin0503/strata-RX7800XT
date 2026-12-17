@@ -19,6 +19,7 @@ from dataclasses import asdict, dataclass
 import json
 from pathlib import Path
 import re
+import sys
 from typing import Sequence
 
 TIER0_FILENAMES: tuple[str, ...] = (
@@ -153,20 +154,25 @@ def collect_target_files(paths: Sequence[Path], *, tier0_only: bool = False) -> 
 def audit_paths(paths: Sequence[Path], *, tier0_only: bool = False) -> dict[str, object]:
     files = collect_target_files(paths, tier0_only=tier0_only)
     all_findings: list[SharedAlignFinding] = []
+    read_errors: list[str] = []
+    scanned_ok = 0
     for f in files:
         try:
             text = f.read_text(encoding="utf-8", errors="replace")
-        except OSError:
+        except OSError as exc:
+            read_errors.append(f"{f}: {exc}")
             continue
+        scanned_ok += 1
         all_findings.extend(audit_source_text(text, filename=str(f)))
     counts = {"P0": 0, "P1": 0, "P2": 0}
     for item in all_findings:
         counts[item.severity] += 1
     return {
-        "files_scanned": len(files),
+        "files_scanned": scanned_ok,
         "tier0_only": tier0_only,
         "counts": counts,
         "findings": [asdict(f) for f in all_findings],
+        "read_errors": read_errors,
     }
 
 
@@ -178,6 +184,20 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--fail-on", choices=("P0", "P1", "P2", "none"), default="P0")
     args = parser.parse_args(argv)
 
+    missing_paths = [str(p) for p in args.paths if not p.exists()]
+    if missing_paths:
+        err_payload = {
+            "files_scanned": 0,
+            "tier0_only": args.tier0,
+            "counts": {"P0": 0, "P1": 0, "P2": 0},
+            "findings": [],
+            "error": f"Target path(s) not found: {', '.join(missing_paths)}",
+        }
+        if args.as_json:
+            print(json.dumps(err_payload, indent=2, ensure_ascii=False))
+        else:
+            print(f"Error: {err_payload['error']}", file=sys.stderr)
+        return 1
     report = audit_paths(args.paths, tier0_only=args.tier0)
     if args.as_json:
         print(json.dumps(report, indent=2, ensure_ascii=False))
@@ -186,6 +206,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         for item in report["findings"]:
             print(f"[{item['severity']}] {item['file']}:{item['line']} {item['symbol']} -> {item['suggestion']}")
 
+    if report.get("read_errors"):
+        return 1
     if args.fail_on == "none":
         return 0
     cutoff = SEVERITY_ORDER[args.fail_on]

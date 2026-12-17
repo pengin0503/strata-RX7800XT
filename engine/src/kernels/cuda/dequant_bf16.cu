@@ -348,16 +348,20 @@ bool wide_type(int type) {
     return type == 2 || type == 6 || type == 7 || type == 12 || type == 13 || type == 14 || type == 20 || type == 23;
 }
 std::atomic<int> g_dequant_wide{-1};   // dequant_set_wide (the parity test); -1 = STRATA_DEQUANT_WIDE, else the card's default
+inline bool parse_env_nonzero(const char* v, bool dflt) {
+    if (v == nullptr || v[0] == '\0') return dflt;
+    char* end = nullptr;
+    const long parsed = std::strtol(v, &end, 10);
+    return end != v ? (parsed != 0) : dflt;
+}
 #if defined(__HIPCC__)
 bool hip_dequant_wide_env() {
-    const char* v = std::getenv("STRATA_HIP_DEQUANT_WIDE");
-    if (v != nullptr && v[0] != '\0') return std::atoi(v) != 0;
-    return true;  // RDNA3 (gfx1101) Wave32: default ON for coalesced 16-byte uint4 stores
+    return parse_env_nonzero(std::getenv("STRATA_HIP_DEQUANT_WIDE"), true);  // RDNA3 (gfx1101) Wave32: default ON
 }
 #endif
 bool dequant_wide_on() {
     const char* v_env = std::getenv("STRATA_DEQUANT_WIDE");
-    const int env = (v_env != nullptr && v_env[0] != '\0') ? (std::atoi(v_env) != 0 ? 1 : 0) : -1;
+    const int env = (v_env != nullptr && v_env[0] != '\0') ? (parse_env_nonzero(v_env, false) ? 1 : 0) : -1;
     const int mode = g_dequant_wide.load(std::memory_order_acquire);
     if (mode >= 0) return mode != 0;
     if (env >= 0) return env != 0;

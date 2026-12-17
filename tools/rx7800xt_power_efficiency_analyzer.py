@@ -521,11 +521,17 @@ def analyze_samples(
         raise ValueError(f"jpy_per_kwh must be finite and >= 0, got {cfg.jpy_per_kwh}")
     if not (math.isfinite(cfg.ppt_limit_w) and math.isfinite(cfg.voltage_cap_mv)):
         raise ValueError("ppt_limit_w and voltage_cap_mv must be finite")
+    if not math.isfinite(cfg.default_cpu_pkg_w) or cfg.default_cpu_pkg_w < 0.0:
+        raise ValueError(f"default_cpu_pkg_w must be finite and >= 0, got {cfg.default_cpu_pkg_w}")
+    if not math.isfinite(cfg.sys_base_w) or cfg.sys_base_w < 0.0:
+        raise ValueError(f"sys_base_w must be finite and >= 0, got {cfg.sys_base_w}")
     for name, val in (("duration_s", duration_s), ("tok_per_s", tok_per_s)):
         if val is not None and not math.isfinite(val):
             raise ValueError(f"{name} must be finite, got {val}")
     if isinstance(tokens, bool):
         raise ValueError(f"tokens must be an integer, got {tokens!r}")
+    if any(not math.isfinite(s.timestamp_s) for s in samples):
+        raise ValueError("All sample timestamps must be finite.")
 
     ordered = sorted(samples, key=lambda s: s.timestamp_s)
     span_raw = ordered[-1].timestamp_s - ordered[0].timestamp_s
@@ -548,20 +554,25 @@ def analyze_samples(
     else:
         eff_tokens = eff_tok_per_s = None
 
+    def gpu_w_safe(s: TelemetrySample) -> float:
+        gw = s.gpu_effective_w
+        return gw if (math.isfinite(gw) and gw >= 0.0) else 0.0
+
     def sys_ac_w(s: TelemetrySample) -> float:
         cpu_w = s.cpu_pkg_w if (s.cpu_pkg_w is not None and math.isfinite(s.cpu_pkg_w) and s.cpu_pkg_w > 0) else cfg.default_cpu_pkg_w
-        return (s.gpu_effective_w + cpu_w + cfg.sys_base_w) / cfg.psu_efficiency
+        return (gpu_w_safe(s) + cpu_w + cfg.sys_base_w) / cfg.psu_efficiency
 
     if sample_span_s > 0 and len(ordered) >= 2:
-        e_gpu_raw = integrate_trapezoid_j(ordered, lambda s: s.gpu_effective_w)
+        e_gpu_raw = integrate_trapezoid_j(ordered, gpu_w_safe)
         e_sys_raw = integrate_trapezoid_j(ordered, sys_ac_w)
         avg_gpu_w, avg_sys_ac_w = e_gpu_raw / sample_span_s, e_sys_raw / sample_span_s
         scale = (eff_duration_s / sample_span_s) if eff_duration_s > 0 else 1.0
         e_gpu_j, e_sys_j = e_gpu_raw * scale, e_sys_raw * scale
     else:
-        gpu_vals = [s.gpu_effective_w for s in ordered if s.gpu_effective_w > 0]
+        gpu_vals = [gw for s in ordered if (gw := gpu_w_safe(s)) > 0.0]
         avg_gpu_w = statistics.mean(gpu_vals) if gpu_vals else 0.0
-        avg_sys_ac_w = statistics.mean([sys_ac_w(s) for s in ordered]) if ordered else 0.0
+        sys_vals = [v for s in ordered if math.isfinite(v := sys_ac_w(s))]
+        avg_sys_ac_w = statistics.mean(sys_vals) if sys_vals else 0.0
         e_gpu_j, e_sys_j = avg_gpu_w * eff_duration_s, avg_sys_ac_w * eff_duration_s
 
     gpu_tpw, gpu_jpt, gpu_kwh1m, gpu_jpy1m = _eff_metrics(avg_gpu_w, eff_tok_per_s, cfg.jpy_per_kwh)

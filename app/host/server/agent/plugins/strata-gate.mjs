@@ -263,8 +263,13 @@ export function maskQuotes(text, quoted) {
     const c = text[i];
     if (c !== '"' && c !== "'") { out += c; continue; }
     let end = text.indexOf(c, i + 1);
-    // PowerShell writes a quote inside a quoted text by doubling it ('it''s'): the text goes on past the pair.
-    while (end >= 0 && text[end + 1] === c) end = text.indexOf(c, end + 2);
+    if (c === "'") {
+      // PowerShell writes a single quote inside single quotes by doubling it ('it''s'): the text goes on past the pair.
+      while (end >= 0 && text[end + 1] === c) end = text.indexOf(c, end + 2);
+    } else if (end >= 0 && (text[end - 1] === '\\' || text[end + 1] === '"')) {
+      // Backslash-escaped or doubled double-quotes parse differently across bash/sh and PowerShell: fail closed.
+      return null;
+    }
     if (end < 0) return null;
     if (c === '"' && /[$`]/.test(text.slice(i + 1, end))) return null;
     // A quoted text is a whole word. One glued to other characters (--out"put"=f, "a"b) or one that starts with a dash could hide an option from the

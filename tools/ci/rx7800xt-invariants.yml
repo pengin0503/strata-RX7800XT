@@ -80,7 +80,7 @@ jobs:
           import json
           import re
           import sys
-          from pathlib import Path
+          from pathlib import Path, PurePosixPath
 
           ja_path = Path("app/host/src/locales/rx7800xt-ja.json")
           en_path = Path("app/host/src/locales/rx7800xt-en.json")
@@ -138,7 +138,7 @@ jobs:
           import re
           import subprocess
           import sys
-          from pathlib import Path
+          from pathlib import Path, PurePosixPath
 
           FORBIDDEN_PREFIXES = ("engine/src/split/", "engine/src/inkling2/")
           patches = sorted(Path("tools/patches").glob("*.patch"))
@@ -162,6 +162,7 @@ jobs:
                   ["git", "apply", "--numstat", str(patch)],
                   capture_output=True,
                   text=True,
+                  timeout=30,
                   check=False,
               )
               if proc.returncode != 0:
@@ -190,7 +191,10 @@ jobs:
                   continue
 
               for target in sorted(set(touched)):
-                  norm = target.lstrip("./")
+                  unquoted = target[1:-1] if len(target) >= 2 and target[0] == '"' and target[-1] == '"' else target
+                  norm = re.sub(r"^(?:\./)+", "", unquoted.replace("\\", "/")).lstrip("/")
+                  if ".." in PurePosixPath(norm).parts:
+                      errors.append(f"{patch}: path traversal in '{norm}'")
                   for forbidden in FORBIDDEN_PREFIXES:
                       if norm == forbidden.rstrip("/") or norm.startswith(forbidden):
                           errors.append(

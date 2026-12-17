@@ -315,6 +315,49 @@ function resolveWorkspaceRoot(workspacePath) {
   }
 }
 
+/**
+ * Resolve a relative/target file path for safe writes inside `workspacePath`.
+ * Rejects NUL bytes, path traversal, symlinks (including dangling symlinks) pointing outside the workspace, and non-regular files.
+ */
+export function resolveSafeWorkspaceWritePath(workspacePath, filePath) {
+  if (!workspacePath || !filePath) return null;
+  const fp = String(filePath);
+  if (fp.includes('\0')) return null;
+  const ws = resolveWorkspaceRoot(workspacePath);
+  if (!ws) return null;
+  const { root, prefix } = ws;
+  const full = resolve(root, fp);
+  const parent = resolve(full, '..');
+  if (full === root || !full.startsWith(prefix) || !existsSync(parent)) return null;
+  let realParent;
+  try {
+    realParent = realpathSync(parent);
+  } catch {
+    return null;
+  }
+  const parentInside = realParent === root || realParent.startsWith(prefix);
+  if (!parentInside) return null;
+  let lst = null;
+  try {
+    lst = lstatSync(full);
+  } catch (err) {
+    if (err?.code !== 'ENOENT') return null;
+  }
+  if (lst) {
+    if (lst.isSymbolicLink()) {
+      try {
+        const realFull = realpathSync(full);
+        if (!realFull.startsWith(prefix)) return null;
+      } catch {
+        return null;
+      }
+    } else if (!lst.isFile()) {
+      return null;
+    }
+  }
+  return full;
+}
+
 /** Validate that a target URL cannot SSRF internal Strata ports, cloud metadata, or files outside the chat workspace. */
 export function validateBrowserTarget(rawUrl, { hostPort, forbiddenPorts = [], workspacePath = null } = {}) {
   const input = String(rawUrl ?? '').trim();
@@ -1306,33 +1349,10 @@ export function createVisualBrowserManager({
       let savedRelative = null;
       if (filePath && workspacePath && mode !== 'plan') {
         const fp = String(filePath);
-        if (!fp.includes('\0')) {
-          const ws = resolveWorkspaceRoot(workspacePath);
-          if (ws) {
-            const { root, prefix } = ws;
-            const full = resolve(root, fp);
-            const parent = resolve(full, '..');
-            if (full !== root && full.startsWith(prefix) && existsSync(parent)) {
-              const realParent = realpathSync(parent);
-              const parentInside = realParent === root || realParent.startsWith(prefix);
-              let safeTarget = parentInside;
-              if (safeTarget) {
-                try {
-                  const lst = lstatSync(full);
-                  if (lst.isSymbolicLink()) {
-                    const realFull = realpathSync(full);
-                    safeTarget = realFull.startsWith(prefix);
-                  } else if (!lst.isFile()) {
-                    safeTarget = false;
-                  }
-                } catch { /* new file */ }
-              }
-              if (safeTarget) {
-                writeFileSync(full, content, 'utf8');
-                savedRelative = fp;
-              }
-            }
-          }
+        const safeFull = resolveSafeWorkspaceWritePath(workspacePath, fp);
+        if (safeFull) {
+          writeFileSync(safeFull, content, 'utf8');
+          savedRelative = fp;
         }
       }
       const snap = await openStageHtml(sess, {

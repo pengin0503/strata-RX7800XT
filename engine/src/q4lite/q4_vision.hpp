@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <climits>
 #include <cstdint>
 #include <cstdio>
 #include <memory>
@@ -70,7 +71,7 @@ public:
         const auto t0 = std::chrono::steady_clock::now();
         ling32::VisionCfg c = cfg_;
         if (o_.max_pixels > 0) c.max_pixels = std::min<int64_t>(c.max_pixels, o_.max_pixels);
-        if (c.out_dim != D) { err = "the picture reader's output width " + std::to_string(c.out_dim) + " is not the model's " + std::to_string(D); return false; }
+        if (D <= 0 || c.out_dim != D) { err = "the picture reader's output width " + std::to_string(c.out_dim) + " is not the model's " + std::to_string(D); return false; }
         std::vector<ling32::PreparedImage> ims(files.size());
         std::vector<std::vector<float>> pre(files.size());   // rows of .sve test records
         std::vector<int> tok;
@@ -116,10 +117,11 @@ public:
         size_t at = 0, k = 0;
         for (size_t i = 0; i < mp.ids.size();) {
             if (mp.ids[i] != c.image_token) { ++i; continue; }
+            if (k >= files.size() || tok[k] < 0 || static_cast<size_t>(tok[k]) > mp.ids.size() - i) { err = "image placeholder run length mismatch"; return false; }
             std::vector<float> e;
             if (!pre[k].empty()) e = pre[k];
             else if (!encode_one(ims[k], e, err, mp)) return false;
-            if (e.size() != static_cast<size_t>(tok[k]) * D) { err = "the picture reader returned " + std::to_string(e.size() / D) + " rows, expected " + std::to_string(tok[k]); return false; }
+            if (e.size() != static_cast<size_t>(tok[k]) * static_cast<size_t>(D)) { err = "the picture reader returned " + std::to_string(e.size() / static_cast<size_t>(D)) + " rows, expected " + std::to_string(tok[k]); return false; }
             std::copy(e.begin(), e.end(), mp.emb.begin() + static_cast<std::ptrdiff_t>(at * static_cast<size_t>(D)));
             for (int j = 0; j < tok[k]; ++j) mp.row[i + static_cast<size_t>(j)] = mp.emb.data() + (at + static_cast<size_t>(j)) * static_cast<size_t>(D);
             at += static_cast<size_t>(tok[k]);
@@ -148,10 +150,16 @@ private:
         std::FILE* f = std::fopen(path.c_str(), "rb");
         if (!f) { err = "cannot read " + path; return false; }
         int32_t h[5];
-        bool ok = std::fread(h, sizeof(int32_t), 5, f) == 5 && h[0] == 0x31455653 && h[1] > 0 && h[2] > 0 && h[3] > 0 && static_cast<int64_t>(h[2]) * h[3] == h[1] && h[4] > 0;
+        bool ok = std::fread(h, sizeof(int32_t), 5, f) == 5 && h[0] == 0x31455653 && h[1] > 0 && h[2] > 0 && h[3] > 0 && h[2] <= INT_MAX / 2 && h[3] <= INT_MAX / 2 && static_cast<int64_t>(h[2]) * h[3] == h[1] && h[4] > 0;
         if (ok) {
-            rows.resize(static_cast<size_t>(h[1]) * static_cast<size_t>(h[4]));
-            ok = std::fread(rows.data(), sizeof(float), rows.size(), f) == rows.size();
+            const uint64_t n_floats = static_cast<uint64_t>(h[1]) * static_cast<uint64_t>(h[4]);
+            ok = (std::fseek(f, 0, SEEK_END) == 0);
+            const long fsz = ok ? std::ftell(f) : -1L;
+            ok = ok && fsz >= static_cast<long>(sizeof(h)) && n_floats <= (static_cast<uint64_t>(fsz) - sizeof(h)) / sizeof(float) && std::fseek(f, static_cast<long>(sizeof(h)), SEEK_SET) == 0;
+            if (ok) {
+                rows.resize(static_cast<size_t>(n_floats));
+                ok = std::fread(rows.data(), sizeof(float), rows.size(), f) == rows.size();
+            }
         }
         std::fclose(f);
         if (!ok) { err = path + " is not a picture record"; return false; }

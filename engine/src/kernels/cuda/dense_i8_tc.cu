@@ -607,23 +607,21 @@ bool dense_i8_tc_type_ok(int ggml_type) noexcept {
            ggml_type == kTypeIQ4_XS;
 }
 
+static int dense_i8_tc_env_tristate(const char* name) {
+    const char* v = std::getenv(name);
+    if (v == nullptr || v[0] == '\0') return -1;
+    char* end = nullptr;
+    const long parsed = std::strtol(v, &end, 10);
+    return (end != v && parsed != 0) ? 1 : 0;
+}
+
 bool dense_i8_tc_decode_enabled() {
-    static const int env = [] {
-        const char* v = std::getenv("STRATA_DENSE_I8_TC");
-        if (v == nullptr || v[0] == '\0') return -1;
-        return std::atoi(v) != 0 ? 1 : 0;
-    }();
-    if (env == 0) return false;
+    if (dense_i8_tc_env_tristate("STRATA_DENSE_I8_TC") == 0) return false;
     return dense_i8_tc_supported();
 }
 
 bool dense_i8_tc_prefill_enabled() {
-    static const int env = [] {
-        const char* v = std::getenv("STRATA_PREFILL_DENSE_I8_TC");
-        if (v == nullptr || v[0] == '\0') return -1;
-        return std::atoi(v) != 0 ? 1 : 0;
-    }();
-    if (env == 0) return false;
+    if (dense_i8_tc_env_tristate("STRATA_PREFILL_DENSE_I8_TC") == 0) return false;
     return dense_i8_tc_supported();
 }
 

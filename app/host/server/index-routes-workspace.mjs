@@ -1,7 +1,7 @@
 /**
  * Workspace, Time-skip, Tuning, Tasks, and Skills API routes for the Strata host.
  */
-import { cpSync, createWriteStream, existsSync, mkdirSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { cpSync, createWriteStream, existsSync, lstatSync, mkdirSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { pipeline } from 'node:stream/promises';
 import { randomBytes } from 'node:crypto';
 import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path';
@@ -356,7 +356,7 @@ export function createWorkspaceApiRoutes(ctx) {
           return error(res, 400, `A skill called "${base}" is already in this workspace. Rename the folder, or remove the existing one first.`);
         }
         mkdirSync(skillsRoot, { recursive: true });
-        cpSync(chosen, dest, { recursive: true });
+        cpSync(chosen, dest, { recursive: true, filter: s => { try { return !lstatSync(s).isSymbolicLink(); } catch { return false; } } });
         return json(res, 200, { added: base });
       } catch (e) {
         // Dismissing the dialog is { cancelled: true } above; anything thrown here is a real problem.
@@ -394,7 +394,7 @@ export function createWorkspaceApiRoutes(ctx) {
       const sid = url.searchParams.get('sessionId') ?? '';
       if (!sid) return error(res, 400, 'sessionId is required');
       try { const body = await readRaw(req); return json(res, 200, { files: uploads.accept(sid, { body, contentType: req.headers['content-type'], name: url.searchParams.get('name') }) }); }
-      catch (e) { return error(res, e.code === 'too-big' ? 413 : 400, e.message); }
+      catch (e) { return error(res, (e?.code === 'too-big' || e?.code === 'payload-too-large') ? 413 : 400, e.message); }
     }],
     ['GET /api/files/preview', (_req, res, url) => {
       const sid = url.searchParams.get('sessionId') ?? '';
@@ -585,7 +585,7 @@ export function createWorkspaceApiRoutes(ctx) {
       if (uploadGet) {
         const img = uploads.image(uploadGet[1]);
         if (!img) return error(res, 404, 'That picture is no longer available.');
-        res.writeHead(200, { 'content-type': img.type, 'content-length': img.bytes.length, 'cache-control': 'no-store', 'x-content-type-options': 'nosniff' });
+        res.writeHead(200, fileResponseHeaders(img.type, img.bytes.length));
         res.end(img.bytes);
         return undefined;
       }

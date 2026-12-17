@@ -594,7 +594,13 @@ int pa_v1_prefetch_env() {
     int v = cached.load(std::memory_order_acquire);
     if (v == -2) {
         const char* e = std::getenv("STRATA_PA_V1_PREFETCH");
-        v = e ? (std::atoi(e) != 0 ? 1 : 0) : -1;
+        if (e != nullptr && e[0] != '\0') {
+            char* end = nullptr;
+            const long parsed = std::strtol(e, &end, 10);
+            v = (end != e && parsed != 0) ? 1 : 0;
+        } else {
+            v = -1;
+        }
         cached.store(v, std::memory_order_release);
     }
     return v;

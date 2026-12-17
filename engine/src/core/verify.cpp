@@ -827,6 +827,8 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
                     std::fprintf(stderr, "strata verify: STRATA_LOGITS_DUMP_RANGE capture failed\n");
             }
         } else {
+            static std::mutex mutex;
+            const std::lock_guard<std::mutex> lock(mutex);
             static std::FILE* lf = std::fopen(logits_path, "wb");
             static int32_t lrec = 0;
             if (lf != nullptr && head_logits_ != nullptr && T > 0 && n_vocab_ > 0 &&

@@ -3,6 +3,7 @@
 import argparse
 import csv
 import hashlib
+import io
 import os
 import json
 import sys
@@ -27,34 +28,46 @@ def summarize(stream, agent, start, end):
     # that sum identifies its kernel, even after same-name overlaps.
     # Keep one name per kernel instead of a Counter per timestamp.
     events = {}
+    events_get = events.get
     kernel_ids, stats = {}, []
-
-    def boundary(timestamp, change, kernel_id):
-        count, total = events.get(timestamp, (0, 0))
-        events[timestamp] = count + change, total + change * kernel_id
+    header_len = len(header)
 
     for row in reader:
         if not row:
             continue
-        if len(row) != len(header):
+        if len(row) != header_len:
             raise ValueError('dispatch CSV row has the wrong column count')
         if row[agent_col] != agent:
             continue
         name = row[name_col]
-        start_raw, end_raw = row[start_col].strip(), row[end_col].strip()
+        start_raw = row[start_col].strip()
+        end_raw = row[end_col].strip()
         if not name.strip() or not start_raw.isdecimal() or not end_raw.isdecimal():
             raise ValueError('invalid kernel name or timestamp')
         a, b = int(start_raw), int(end_raw)
         if a >= b:
             raise ValueError('invalid kernel interval')
-        a, b = max(a, start), min(b, end)
+        if a < start:
+            a = start
+        if b > end:
+            b = end
         if a >= b:
             continue
-        index = kernel_ids.setdefault(name, len(stats))
-        if index == len(stats):
+        index = kernel_ids.get(name)
+        if index is None:
+            index = len(stats)
+            kernel_ids[name] = index
             stats.append({'calls': 0, 'summed_ns': 0, 'exclusive_ns': 0})
-        boundary(a, 1, index)
-        boundary(b, -1, index)
+        prev_a = events_get(a)
+        if prev_a is None:
+            events[a] = (1, index)
+        else:
+            events[a] = (prev_a[0] + 1, prev_a[1] + index)
+        prev_b = events_get(b)
+        if prev_b is None:
+            events[b] = (-1, -index)
+        else:
+            events[b] = (prev_b[0] - 1, prev_b[1] - index)
         entry = stats[index]
         entry['calls'] += 1
         entry['summed_ns'] += b - a
@@ -81,19 +94,34 @@ def summarize(stream, agent, start, end):
                 note='Uncovered time is not proven idle or host stall; copies, other agents and untraced work are excluded. Exclusive time is not a dependency critical path.')
 
 
+class _HashingRawStream(io.RawIOBase):
+    def __init__(self, raw, digest):
+        self._raw = raw
+        self._digest = digest
+
+    def readable(self):
+        return True
+
+    def readinto(self, b):
+        n = self._raw.readinto(b)
+        if n:
+            self._digest.update(memoryview(b)[:n])
+        return n
+
+
 def summarize_file(path, agent, start, end):
     """Hash the exact CSV bytes consumed, without loading the whole file."""
     digest = hashlib.sha256()
-    with Path(path).open('rb') as stream:
-        before = os.fstat(stream.fileno())
-
-        def lines():
-            for index, raw in enumerate(stream):
-                digest.update(raw)
-                yield raw.decode('utf-8-sig' if index == 0 else 'utf-8')
-
-        result = summarize(lines(), agent, start, end)
-        after = os.fstat(stream.fileno())
+    with Path(path).open('rb', buffering=0) as raw_stream:
+        before = os.fstat(raw_stream.fileno())
+        buffered = io.BufferedReader(_HashingRawStream(raw_stream, digest), buffer_size=262144)
+        text_stream = io.TextIOWrapper(buffered, encoding='utf-8-sig', newline='')
+        try:
+            result = summarize(text_stream, agent, start, end)
+        finally:
+            text_stream.detach()
+            buffered.detach()
+        after = os.fstat(raw_stream.fileno())
         if (before.st_size, before.st_mtime_ns, before.st_ctime_ns) != (after.st_size, after.st_mtime_ns, after.st_ctime_ns):
             raise ValueError('trace changed while parsing')
     result['trace_sha256'] = digest.hexdigest()

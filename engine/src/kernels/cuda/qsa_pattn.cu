@@ -37,7 +37,12 @@ namespace strata::kernels {
 // STRATA_PATTN_SM60=1 turns it on (a tester switch, read once).  In a build without the sm_6x kernels it says so and stays off.
 int pattn_mode() {
     const char* v = std::getenv("STRATA_PATTN_SM60");
-    const int x = (v != nullptr && *v != '\0') ? std::atoi(v) : 0;
+    int x = 0;
+    if (v != nullptr && *v != '\0') {
+        char* end = nullptr;
+        const long parsed = std::strtol(v, &end, 10);
+        if (end != v) x = static_cast<int>(parsed);
+    }
     if (x == 0) return 0;
     static std::atomic<bool> logged{false};
 #if STRATA_PATTN_BUILT

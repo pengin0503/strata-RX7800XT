@@ -253,7 +253,7 @@ native_h11p_kernel(const Batch b, const NativeGeom geo, const Tables tb, const _
                   "native_h11p_kernel LDS exceeds gfx1101 64 KiB/CU budget");
     const int ne = b.e1 - b.e0;
     if (ne <= 0 || ne > kMaxBatch) return;
-    if (!act || !tb.ts || !tb.tiles || !tb.off || (GU ? (!src || !out) : !dm)) return;
+    if (!act || !tb.ts || !tb.tiles || !tb.off || (PAIR_PREFIX && !tb.cnt) || (GU ? (!src || !out) : !dm)) return;
     const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
     const int wm = wave & 3, wn = wave >> 2, l16 = lane & 15, hi = lane >> 4;
     if constexpr (grid_bytes(WT) > 0) {
@@ -471,7 +471,7 @@ native_h11p_kernel(const Batch b, const NativeGeom geo, const Tables tb, const _
                         return __int_as_float(__builtin_amdgcn_permlanex16(
                             __float_as_int(x), __float_as_int(x), 0x76543210u, 0xfedcba98u, false, false));
                     });
-                    if constexpr (GU) v[i] = p.even / (1.0f + __expf(-p.even)) * p.odd;
+                    if constexpr (GU) v[i] = ((p.even < -88.0f) ? 0.0f : (p.even / (1.0f + __expf(-p.even)))) * p.odd;
                     else { v[2*i] = p.even; v[2*i+1] = p.odd; }
                 }
                 if (r < nrows) {
@@ -503,7 +503,7 @@ native_h11p_kernel(const Batch b, const NativeGeom geo, const Tables tb, const _
                                 __float_as_int(acc[mt][nt][i]), __float_as_int(acc[mt][nt][i]), 0x76543210u, 0xfedcba98u, false, false));
                             float gt = acc[mt][nt][i];
                             if constexpr (WT == T_NVFP4) { gt *= t_gate; up *= t_up; }
-                            hv[i] = gt / (1.0f + __expf(-gt)) * up;
+                            hv[i] = ((gt < -88.0f) ? 0.0f : (gt / (1.0f + __expf(-gt)))) * up;
                         }
                         const int r = 64 * wn + 16 * nt + l16;
                         if (hi == 0 && r < nrows) {

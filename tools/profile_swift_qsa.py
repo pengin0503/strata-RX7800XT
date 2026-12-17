@@ -82,11 +82,56 @@ class Timeline:
             for i, k in enumerate(CATEGORIES) if self.calls[k]})
 
 
+_KERNEL_FN_RE = re.compile(r"(?:^|::|\s)(\w+)(?:<([^()]*)>)?\s*(?:\(|$)")
+_U64_LIMIT = 1 << 64
+
+
 def number(value):
     require(value.isascii() and value.isdecimal() and len(value) <= 20, "invalid integer in trace")
     n = int(value)
-    require(n < 2**64, "out of range value in trace")
+    require(n < _U64_LIMIT, "out of range value in trace")
     return n
+
+
+def _open_indexed_trace(path, pid, fields):
+    """Open a rocprofv3 CSV trace once, validating header and returning (col_idx, row_iter)."""
+    f = path.open(encoding="utf-8-sig", newline="")
+    try:
+        reader = csv.reader(f, strict=True)
+        header = next(reader, [])
+        required = set(fields.split()) | {"Start_Timestamp", "End_Timestamp", "Correlation_Id"}
+        require(len(header) == len(set(header)) and required <= set(header), f"invalid schema: {path}")
+        col_idx = {name: i for i, name in enumerate(header)}
+        i_start = col_idx["Start_Timestamp"]
+        i_end = col_idx["End_Timestamp"]
+        i_corr = col_idx["Correlation_Id"]
+        i_pid = col_idx.get("Process_Id", -1)
+        ncols = len(header)
+        pid_str = str(pid)
+    except BaseException:
+        f.close()
+        raise
+
+    def _gen():
+        try:
+            count = 0
+            for row in reader:
+                require(len(row) == ncols, f"malformed CSV row in {path}")
+                if i_pid >= 0:
+                    raw_pid = row[i_pid]
+                    if raw_pid != pid_str:
+                        require(number(raw_pid) == pid, "mismatched trace PID")
+                start = number(row[i_start])
+                end = number(row[i_end])
+                number(row[i_corr])  # graph nodes may share it: not a unique join key
+                require(start <= end, "invalid trace interval")
+                count += 1
+                yield start, end, row
+            require(count, f"empty trace domain: {path}")
+        finally:
+            f.close()
+
+    return col_idx, _gen()
 
 
 def events(path, pid, fields):
@@ -115,13 +160,15 @@ def events(path, pid, fields):
 def anchors(path, pid, tag, rows, bins):
     markers, threads = {}, set()
     prefix = f"strata.swift.{tag}."
-    for start, end, v in events(path, pid, "Domain Function Process_Id Thread_Id"):
-        name = v["Function"]
+    idx, row_iter = _open_indexed_trace(path, pid, "Domain Function Process_Id Thread_Id")
+    i_fn, i_dom, i_tid = idx["Function"], idx["Domain"], idx["Thread_Id"]
+    for start, end, row in row_iter:
+        name = row[i_fn]
         if not name.startswith("strata.swift."):
             continue
-        require(v["Domain"] in ("MARKER_CORE_API", "MARKER_CORE_RANGE_API")
+        require(row[i_dom] in ("MARKER_CORE_API", "MARKER_CORE_RANGE_API")
                 and start < end and name.startswith(prefix) and name not in markers, "ambiguous Swift marker")
-        threads.add(number(v["Thread_Id"]))
+        threads.add(number(row[i_tid]))
         markers[name] = (start, end)
     require(len(threads) == 1 and 0 not in threads, "expected one engine marker thread")
     phases, windows = [], []
@@ -148,7 +195,7 @@ def anchors(path, pid, tag, rows, bins):
 @lru_cache(maxsize=2048)
 def classify(name, side, arm="qsa-prefix"):
     # Match the kernel identifier, never argument types such as QsaAttnPools.
-    match = re.search(r"(?:^|::|\s)(\w+)(?:<([^()]*)>)?\s*(?:\(|$)", name.replace("(anonymous namespace)::", ""))
+    match = _KERNEL_FN_RE.search(name.replace("(anonymous namespace)::", ""))
     fn = match[1] if match else ""
     special = {"block_topk_compact_kernel": "compact", "block_topk_shelf_wave_kernel": "shelf-wave",
                "block_topk_wave_rank_kernel": "wave-rank"}
@@ -172,8 +219,7 @@ def classify(name, side, arm="qsa-prefix"):
     return "other"
 
 
-def verify_event(v, kind, seen):
-    wx, wy, wz, x, y, z = (number(v[k]) for k in AXES)
+def _verify_event_axes(wx, wy, wz, x, y, z, kind, seen):
     require(wx > 0 and wy == wz == 1 and x > 0 and x % wx == 0 and y > 0 and z > 0, "bad launch grid")
     gx = x // wx  # Grid_Size_X is work-items, not workgroups
     if kind == "topk":
@@ -198,6 +244,11 @@ def verify_event(v, kind, seen):
     return "qsa_attn"
 
 
+def verify_event(v, kind, seen):
+    wx, wy, wz, x, y, z = (number(v[k]) for k in AXES)
+    return _verify_event_axes(wx, wy, wz, x, y, z, kind, seen)
+
+
 def analyze(folder, pid, tag, side, rows, bins, arm="qsa-prefix"):
     paths = {}
     for domain in ("marker_api", "kernel", "memory_copy"):
@@ -214,46 +265,71 @@ def analyze(folder, pid, tag, side, rows, bins, arm="qsa-prefix"):
     resources = {}
     # A sparse, per-queue bitmap avoids millions of Python tuple objects.
     dispatches = defaultdict(int)
-    for domain, columns in (("kernel", "Kind Kernel_Name Agent_Id Dispatch_Id Queue_Id Scratch_Size VGPR_Count " + " ".join(AXES)),
-                            ("memory_copy", "Kind Direction Source_Agent_Id Destination_Agent_Id")):
-        for start, end, v in events(paths[domain], pid, columns):
-            kernel = domain == "kernel"
-            require(v["Kind"] == ("KERNEL_DISPATCH" if kernel else "MEMORY_COPY"), "wrong trace kind")
-            if end <= starts[0] or start >= phases[-1][1]:
-                continue  # prefill, TTFT and teardown excluded
-            b = bisect_right(starts, start) - 1
-            require(b >= 0 and start < end <= phases[b][1], "activity straddles or escapes phase")
-            if kernel:
-                if not gpu:
-                    gpu = v["Agent_Id"]
-                require(gpu and gpu == v["Agent_Id"] and v["Kernel_Name"], "missing or mixed GPU dispatches")
-                kind = classify(v["Kernel_Name"], side, arm)
-                category = "other"
-                if kind != "other":
-                    page, bit = divmod(number(v["Dispatch_Id"]), 1024)
-                    key = (number(v["Queue_Id"]), page)
-                    require(not dispatches[key] & (1 << bit), "repeated tracked dispatch")
-                    dispatches[key] |= 1 << bit
-                    i = bisect_right(verify_starts, start) - 1
-                    if i >= 0 and start < windows[i][1]:
-                        require(end <= windows[i][1], "kernel crosses verification end")
-                        category = verify_event(v, kind, checks[i])
-                        if kind in ("score", "topk"):
-                            # Static metadata as reported, not bytes transferred or an occupancy estimate.
-                            usage = {k: number(v[k]) for k in ("Scratch_Size", "VGPR_Count")}
-                            require(resources.setdefault(category, usage) == usage, "inconsistent kernel resources")
-                    else:
-                        require(kind not in ("topk", "score") and (i + 1 == len(windows) or end <= windows[i + 1][0]),
-                                "kernel outside or crossing verification")
-                        # Draft attention and KV have the same names. Do not charge them to verify.
+    first_start, last_end = starts[0], phases[-1][1]
+    k_cols = "Kind Kernel_Name Agent_Id Dispatch_Id Queue_Id Scratch_Size VGPR_Count " + " ".join(AXES)
+    k_idx, k_iter = _open_indexed_trace(paths["kernel"], pid, k_cols)
+    i_kind = k_idx["Kind"]
+    i_kname = k_idx["Kernel_Name"]
+    i_agent = k_idx["Agent_Id"]
+    i_did = k_idx["Dispatch_Id"]
+    i_qid = k_idx["Queue_Id"]
+    i_scratch = k_idx["Scratch_Size"]
+    i_vgpr = k_idx["VGPR_Count"]
+    i_wx, i_wy, i_wz, i_gx, i_gy, i_gz = (k_idx[k] for k in AXES)
+    for start, end, row in k_iter:
+        require(row[i_kind] == "KERNEL_DISPATCH", "wrong trace kind")
+        if end <= first_start or start >= last_end:
+            continue  # prefill, TTFT and teardown excluded
+        b = bisect_right(starts, start) - 1
+        require(b >= 0 and start < end <= phases[b][1], "activity straddles or escapes phase")
+        agent = row[i_agent]
+        if not gpu:
+            gpu = agent
+        kname = row[i_kname]
+        require(gpu and gpu == agent and kname, "missing or mixed GPU dispatches")
+        kind = classify(kname, side, arm)
+        category = "other"
+        if kind != "other":
+            page, bit = divmod(number(row[i_did]), 1024)
+            key = (number(row[i_qid]), page)
+            require(not dispatches[key] & (1 << bit), "repeated tracked dispatch")
+            dispatches[key] |= 1 << bit
+            i = bisect_right(verify_starts, start) - 1
+            if i >= 0 and start < windows[i][1]:
+                require(end <= windows[i][1], "kernel crosses verification end")
+                category = _verify_event_axes(
+                    number(row[i_wx]), number(row[i_wy]), number(row[i_wz]),
+                    number(row[i_gx]), number(row[i_gy]), number(row[i_gz]),
+                    kind, checks[i],
+                )
+                if kind in ("score", "topk"):
+                    # Static metadata as reported, not bytes transferred or an occupancy estimate.
+                    usage = {"Scratch_Size": number(row[i_scratch]), "VGPR_Count": number(row[i_vgpr])}
+                    require(resources.setdefault(category, usage) == usage, "inconsistent kernel resources")
             else:
-                direction = v["Direction"]
-                require(direction in DIRECTIONS, "unknown copy direction")
-                category = DIRECTIONS[direction]
-                src, dst = v["Source_Agent_Id"], v["Destination_Agent_Id"]
-                require(src and dst and (src == gpu) == (category in ("copy_d2h", "copy_d2d"))
-                        and (dst == gpu) == (category in ("copy_h2d", "copy_d2d")), "copy agent mismatch")
-            times[b].add(category, start, end)
+                require(kind not in ("topk", "score") and (i + 1 == len(windows) or end <= windows[i + 1][0]),
+                        "kernel outside or crossing verification")
+                # Draft attention and KV have the same names. Do not charge them to verify.
+        times[b].add(category, start, end)
+
+    m_idx, m_iter = _open_indexed_trace(paths["memory_copy"], pid, "Kind Direction Source_Agent_Id Destination_Agent_Id")
+    i_mkind = m_idx["Kind"]
+    i_dir = m_idx["Direction"]
+    i_src = m_idx["Source_Agent_Id"]
+    i_dst = m_idx["Destination_Agent_Id"]
+    for start, end, row in m_iter:
+        require(row[i_mkind] == "MEMORY_COPY", "wrong trace kind")
+        if end <= first_start or start >= last_end:
+            continue  # prefill, TTFT and teardown excluded
+        b = bisect_right(starts, start) - 1
+        require(b >= 0 and start < end <= phases[b][1], "activity straddles or escapes phase")
+        direction = row[i_dir]
+        require(direction in DIRECTIONS, "unknown copy direction")
+        category = DIRECTIONS[direction]
+        src, dst = row[i_src], row[i_dst]
+        require(src and dst and (src == gpu) == (category in ("copy_d2h", "copy_d2d"))
+                and (dst == gpu) == (category in ("copy_h2d", "copy_d2d")), "copy agent mismatch")
+        times[b].add(category, start, end)
     for i, (_, t, _, _) in enumerate(rows):
         c = checks[i]
         require(c["score"] == c["calls"] and c["topk"] == c["kv"] == c["chunk"] == c["merge"] == 10 * t,
@@ -268,6 +344,7 @@ def analyze(folder, pid, tag, side, rows, bins, arm="qsa-prefix"):
             drafts, accepted = sum(d for d, _ in source), sum(a for _, a in source)
             info[key] = dict(rounds=len(source), drafts=drafts, accepted=accepted,
                              acceptance=accepted / drafts if drafts else None)
+        require(span["rounds"] > 0, "invalid zero-round phase")
         result.append(dict(**info, gpu=gpu, dispatch_resources=resources, phase_ns=right - left, verified_rows=sum(t for _, t, _, _ in block),
                            tokens_per_round=span["tokens"] / span["rounds"], **timeline.report()))
     return result
@@ -318,13 +395,14 @@ def run(a):
     log, err = a.out / "engine.log", a.out / "engine.stderr"
     before = bench.swap()
     require(bench.swap_used_kib() == 0, "swap already in use")
-    with log.open("w") as stdout, err.open("w") as stderr:
+    with log.open("w", encoding="utf-8") as stdout, err.open("w", encoding="utf-8") as stderr:
         started = time.perf_counter()
         proc = subprocess.run(argv, stdout=stdout, stderr=stderr, env={**bench.clean_env(), **env}, timeout=3600)
         elapsed = time.perf_counter() - started
     require(proc.returncode == 0, f"rocprofv3 failed: see {err}")
     require(all(bench.input_stamp(f) == stamp for f, stamp in stamps.items()), "changed profile input")
-    diagnostic, output = err.read_text(errors="replace"), log.read_text()
+    diagnostic = err.read_text(encoding="utf-8", errors="replace")
+    output = log.read_text(encoding="utf-8", errors="replace")
     require("not enough VRAM left for a " not in diagnostic, "insufficient VRAM for requested verify window")
     bench.check_qsa_dispatch(diagnostic, a.arm, a.side, a.max_context)
     if a.inplace_receipt:
@@ -367,19 +445,34 @@ def run(a):
     result.update(status="synchronized diagnostic only", pid=pid, gpu=gpu,
                   output_sha256_le_i32=digest, trace_control=control, phases=phases)
     temp = a.out / ".phases.tmp"
-    temp.write_text(json.dumps(result, allow_nan=False, indent=2) + "\n")
-    temp.replace(a.out / "phases.json")
+    try:
+        with temp.open("w", encoding="utf-8") as fh:
+            fh.write(json.dumps(result, allow_nan=False, indent=2) + "\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        temp.replace(a.out / "phases.json")
+    except BaseException:
+        try:
+            temp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
     return result
 
 
 def summary(phase):
     # Per verified row distinguishes extra work from fewer tokens retained
     # per speculative round. Missing observations are never zeroes.
+    tokens = phase["tokens"]
+    verified_rows = phase["verified_rows"]
+    require(isinstance(tokens, (int, float)) and not isinstance(tokens, bool) and tokens > 0, "invalid phase tokens")
+    require(isinstance(verified_rows, (int, float)) and not isinstance(verified_rows, bool) and verified_rows > 0,
+            "invalid phase verified_rows")
     row = {key: phase[key] for key in ("first_token", "last_token", "tokens_per_round")}
     row.update(mtp_acceptance=phase["mtp"]["acceptance"], suffix_acceptance=phase["suffix"]["acceptance"])
-    row["observed_us_per_token"] = {k: round(v["union_ns"] / (1000 * phase["tokens"]), 3)
+    row["observed_us_per_token"] = {k: round(v["union_ns"] / (1000 * tokens), 3)
                                      for k, v in phase["categories"].items()}
-    row["verify_us_per_row"] = {k: round(v["union_ns"] / (1000 * phase["verified_rows"]), 3)
+    row["verify_us_per_row"] = {k: round(v["union_ns"] / (1000 * verified_rows), 3)
                                  for k, v in phase["categories"].items() if k in CATEGORIES[:4]}
     return row
 

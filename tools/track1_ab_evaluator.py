@@ -34,7 +34,7 @@ def _safe_finite_float(value: Any) -> float | None:
         return None
     try:
         f = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     return f if math.isfinite(f) else None
 
@@ -203,7 +203,7 @@ def evaluate_record(
         elif n_pass is None or n_total is None:
             needle_ok = False
             block_reasons.append("incomplete_256k_q4_0_needle")
-        elif n_total < REQUIRED_NEEDLE_TOTAL or n_pass < REQUIRED_NEEDLE_PASS:
+        elif n_total < REQUIRED_NEEDLE_TOTAL or n_pass < REQUIRED_NEEDLE_PASS or n_pass != n_total:
             needle_ok = False
             reject_reasons.append(f"needle_256k_q4_0_failed={n_pass}/{n_total}")
 
@@ -296,7 +296,11 @@ def evaluate_record(
             "avg_w": round(avg_w, 1) if avg_w is not None else None,
             "tok_j": tok_j,
             "jpy_1m": jpy_1m,
-            "jpy_kwh": jpy_per_kwh if (_safe_finite_float(jpy_per_kwh) is not None and jpy_per_kwh > 0.0) else ELECTRICITY_JPY_PER_KWH,
+            "jpy_kwh": (
+                _eff_jpy
+                if ((_eff_jpy := _safe_finite_float(jpy_per_kwh)) is not None and _eff_jpy > 0.0)
+                else ELECTRICITY_JPY_PER_KWH
+            ),
             "needle": needle_summary,
         },
     }

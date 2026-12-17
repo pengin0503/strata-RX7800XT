@@ -222,14 +222,20 @@ __global__ void __launch_bounds__(256, 4) ple_hist_keep_inplace_w32_kernel(const
     }
 }
 __global__ void __launch_bounds__(32, 1) refresh_ids_kernel(const int* __restrict__ win, const int* __restrict__ am, const int* __restrict__ keep, int n, int* __restrict__ out) {
-    const int i = threadIdx.x;
-    if (i >= n) return;
-    const int k = *keep;
-    out[i] = i < k - 1 ? win[i + 1] : (i == k - 1 ? am[k - 1] : 0);
+    if (n <= 0) return;
+    int k = *keep;
+    if (k < 1) k = 1;
+    if (k > n) k = n;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) {
+        out[i] = i < k - 1 ? win[i + 1] : (i == k - 1 ? am[k - 1] : 0);
+    }
 }
 template <typename T>
 __global__ void __launch_bounds__(256, 4) select_row_t_kernel(const float* __restrict__ R, const int* __restrict__ keep, int n, int elems, float* __restrict__ out) {
-    const int row = keep ? *keep - 1 : n - 1;
+    if (n <= 0 || elems <= 0) return;
+    int row = keep ? *keep - 1 : n - 1;
+    if (row < 0) row = 0;
+    if (row >= n) row = n - 1;
     const T* src = reinterpret_cast<const T*>(R) + static_cast<size_t>(row) * elems;
     T* dst = reinterpret_cast<T*>(out);
     for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < elems; i += gridDim.x * blockDim.x) dst[i] = src[i];
@@ -342,7 +348,10 @@ __global__ void __launch_bounds__(512, 2) top1_prob_w32_kernel(const float* __re
 template <typename T>
 __global__ void __launch_bounds__(256, 4) tail_prep_t_kernel(const int* __restrict__ win, const int* __restrict__ am, const int* __restrict__ keep, const float* __restrict__ R, int N, int T, int elems,
                                    const int* __restrict__ p0, int* __restrict__ ids_out, float* __restrict__ R_out, int* __restrict__ aux) {
-    const int k = *keep;
+    if (N <= 0 || T <= 0 || elems <= 0) return;
+    int k = *keep;
+    if (k < 1) k = 1;
+    if (k > N) k = N;
     const int s = k > T ? k - T : 0;
     const int i = blockIdx.y;
     const int r = s + i < N - 1 ? s + i : N - 1;
@@ -358,6 +367,7 @@ __global__ void __launch_bounds__(256, 4) tail_prep_t_kernel(const int* __restri
 }  // namespace
 
 void tail_prep(const int* win, const int* am, const int* keep, const float* R, int N, int T, int HD, const int* p0, int* ids_out, float* R_out, int* aux, cudaStream_t s) {
+    if (N <= 0 || T <= 0 || HD <= 0) return;
     if (spec_wave32_enabled() && (HD & 3) == 0 && is_aligned16(R) && is_aligned16(R_out)) {
         const int hd4 = HD >> 2;
         tail_prep_t_kernel<float4><<<dim3((hd4 + 255) / 256, T), 256, 0, s>>>(win, am, keep, R, N, T, hd4, p0, ids_out, R_out, aux);
@@ -376,6 +386,7 @@ void ple_conv_only(float* h, const float* gv, const float* gvn, const float* w, 
 }
 void ple_hist_commit(const float* gvn, float* hist, float* scratch, const int* keep, int ch, int K, int dil, cudaStream_t s) {
     const int H = (K - 1) * dil;
+    if (ch <= 0 || H <= 0) return;
     const bool legacy_copy = env_is_one("STRATA_Q4_PLE_HIST_LEGACY_COPY");
     if (!legacy_copy && H > 0 && H <= 16) {
         if (spec_wave32_enabled() && (ch & 3) == 0 && is_aligned16(gvn)) {
@@ -427,7 +438,7 @@ __global__ void __launch_bounds__(1024) logits_filter_rows_kernel(const float* _
         const int i = base_i + tid;
         if (i < V) {
             const float x = row_lg[i];
-            has_nan |= (x != x);
+            has_nan |= !isfinite(x);
             mx = fmaxf(mx, x);
         }
     }
@@ -496,7 +507,7 @@ __global__ void __launch_bounds__(512, 2) logits_filter_rows_w32_kernel(const fl
     int has_nan = 0;
     for (int i4 = tid; i4 < V4; i4 += 512) {
         const float4 v = row_lg4[i4];
-        has_nan |= (v.x != v.x) | (v.y != v.y) | (v.z != v.z) | (v.w != v.w);
+        has_nan |= (!isfinite(v.x)) | (!isfinite(v.y)) | (!isfinite(v.z)) | (!isfinite(v.w));
         mx = fmaxf(mx, fmaxf(fmaxf(v.x, v.y), fmaxf(v.z, v.w)));
     }
     if (w32_ballot(has_nan) != 0u && lane == 0) atomicOr(&sh_nan, 1);

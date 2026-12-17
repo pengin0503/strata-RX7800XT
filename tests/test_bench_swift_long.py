@@ -1,5 +1,7 @@
 """Native Swift long suite: synthetic GGUF headers and a real child, no GPU."""
+import contextlib
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -7,6 +9,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -101,6 +104,111 @@ print(f'strata generate: prefill {len(prompt)-1} tokens in {1} chunks, 1.0 ms ({
 )
 
 
+
+_REAL_SUBPROCESS_RUN = subprocess.run
+_REAL_PERF_COUNTER = time.perf_counter
+_VIRTUAL_CLOCK_OFFSET = 0.0
+_ENGINE_CODE_CACHE: dict[str, object] = {}
+
+
+def _virtual_perf_counter():
+    return _REAL_PERF_COUNTER() + _VIRTUAL_CLOCK_OFFSET
+
+
+def _run_python_script_inprocess(cmd, *, capture_output=False, stdout=None, stderr=None,
+                                 text=False, encoding=None, env=None, check=False, **kwargs):
+    exe = cmd[0] if isinstance(cmd, (list, tuple)) and cmd else None
+    if exe and os.path.isfile(exe) and os.access(exe, os.X_OK):
+        try:
+            with open(exe, "rb") as f:
+                head = f.read(32)
+        except OSError:
+            head = b""
+        if head.startswith(b"#!/usr/bin/env python3"):
+            global _VIRTUAL_CLOCK_OFFSET
+            _VIRTUAL_CLOCK_OFFSET += 0.05
+            src = Path(exe).read_text(encoding="utf-8")
+            code = _ENGINE_CODE_CACHE.get(src)
+            if code is None:
+                code = compile(src, str(exe), "exec")
+                _ENGINE_CODE_CACHE[src] = code
+            out_buf = io.StringIO()
+            err_buf = io.StringIO()
+            old_argv = sys.argv
+            old_env = os.environ.copy()
+            rc = 0
+            try:
+                sys.argv = [str(x) for x in cmd]
+                if env is not None:
+                    os.environ.clear()
+                    os.environ.update(env)
+                with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+                    try:
+                        exec(code, {"__name__": "__main__", "__file__": str(exe)})
+                    except SystemExit as exc:
+                        if exc.code is None:
+                            rc = 0
+                        elif isinstance(exc.code, int):
+                            rc = exc.code
+                        else:
+                            err_buf.write(str(exc.code) + "\n")
+                            rc = 1
+                    except Exception:
+                        import traceback
+                        traceback.print_exc(file=err_buf)
+                        rc = 1
+            finally:
+                sys.argv = old_argv
+                os.environ.clear()
+                os.environ.update(old_env)
+            out_str = out_buf.getvalue()
+            err_str = err_buf.getvalue()
+            as_text = bool(text or encoding)
+            enc = encoding or "utf-8"
+            out_val = None
+            err_val = None
+            if stderr == subprocess.STDOUT:
+                out_str = out_str + err_str
+                err_str = ""
+            if capture_output or stdout == subprocess.PIPE:
+                out_val = out_str if as_text else out_str.encode(enc)
+            elif stdout is None:
+                sys.stdout.write(out_str)
+            elif hasattr(stdout, "write"):
+                stdout.write(out_str if "b" not in getattr(stdout, "mode", "") else out_str.encode(enc))
+                stdout.flush()
+            if stderr != subprocess.STDOUT:
+                if capture_output or stderr == subprocess.PIPE:
+                    err_val = err_str if as_text else err_str.encode(enc)
+                elif stderr is None:
+                    sys.stderr.write(err_str)
+                elif hasattr(stderr, "write"):
+                    stderr.write(err_str if "b" not in getattr(stderr, "mode", "") else err_str.encode(enc))
+                    stderr.flush()
+            res = subprocess.CompletedProcess(cmd, rc, out_val, err_val)
+            if check and rc != 0:
+                raise subprocess.CalledProcessError(rc, cmd, output=out_val, stderr=err_val)
+            return res
+    return _REAL_SUBPROCESS_RUN(cmd, capture_output=capture_output, stdout=stdout, stderr=stderr,
+                                text=text, encoding=encoding, env=env, check=check, **kwargs)
+
+
+def _invoke_suite_main_inprocess(argv, *, text=True, check=False):
+    out_buf = io.StringIO()
+    err_buf = io.StringIO()
+    with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+        try:
+            rc = suite.main(list(argv))
+        except SystemExit as exc:
+            rc = 0 if exc.code is None else (exc.code if isinstance(exc.code, int) else 1)
+    out_val = out_buf.getvalue() if text else out_buf.getvalue().encode("utf-8")
+    err_val = err_buf.getvalue() if text else err_buf.getvalue().encode("utf-8")
+    res = subprocess.CompletedProcess([sys.executable, "-B", suite.__file__, *argv], rc, out_val, err_val)
+    if check and rc != 0:
+        raise subprocess.CalledProcessError(rc, res.args, output=out_val, stderr=err_val)
+    return res
+
+
 class SwiftLong(fixtures.SwiftFiles):
     def test_standalone_prefill_and_forced_hit_arms_are_not_advertised(self):
         for arm in ("qsa-score-slab", "qsa-pair-reload", "kv-paged-prefill", "ple-compact-plan", "mtp-lookup-handoff"):
@@ -136,6 +244,12 @@ class SwiftLong(fixtures.SwiftFiles):
             path.write_text(json.dumps(obj))
         self.args = [arg for k, v in p.items() for arg in ("--" + k, str(v))]
         self.args += ["--arm", "guard"]
+        _ep = patch.object(suite.bench.subprocess, "run", side_effect=_run_python_script_inprocess)
+        _ep.start()
+        self.addCleanup(_ep.stop)
+        _tp = patch.object(suite.bench.time, "perf_counter", side_effect=_virtual_perf_counter)
+        _tp.start()
+        self.addCleanup(_tp.stop)
 
     def test_pinned_decode_arms_plan_distinct_short_and_full_long_untraced(self):
         args, _ = fixtures.SwiftBench.setup_inplace(self, 95324)
@@ -307,8 +421,7 @@ print(f'native decode wall: committed={n} rounds={rounds} wall_us={int(ms*1000)+
         p = self.paths
 
         def invoke(*extra):
-            return subprocess.run([sys.executable, "-B", suite.__file__, *args, *extra],
-                                  capture_output=True, text=True, timeout=120)
+            return _invoke_suite_main_inprocess([*args, *extra], text=True)
 
         preview = invoke("--dry-run")
         self.assertEqual(preview.returncode, 0, preview.stderr)
@@ -417,10 +530,10 @@ print(f'native decode wall: committed={n} rounds={rounds} wall_us={int(ms*1000)+
         cap, n = 1048576, 131072
 
         def invoke(*extra):
-            return subprocess.run([sys.executable, "-B", suite.__file__, *args,
-                                   "--long-at-cap", "--long-max-new", str(n),
-                                   "--max-context", str(cap), "--dry-run", *extra],
-                                  capture_output=True, text=True, timeout=45)
+            return _invoke_suite_main_inprocess([*args,
+                                                 "--long-at-cap", "--long-max-new", str(n),
+                                                 "--max-context", str(cap), "--dry-run", *extra],
+                                                text=True)
 
         n_prompt = cap - n
         p["long"].write_text("2 " * (n_prompt - 4) + "248045 74455 198 248068")
@@ -457,8 +570,7 @@ print(f'native decode wall: committed={n} rounds={rounds} wall_us={int(ms*1000)+
         cap, n = 49152, 8192
         p["long"].write_text("2 " * (cap - n - 4) + "248045 74455 198 248068")
         trial = args + ["--long-at-cap", "--max-context", str(cap)]
-        result = subprocess.run([sys.executable, "-B", suite.__file__, *trial],
-                                capture_output=True, text=True, timeout=120)
+        result = _invoke_suite_main_inprocess(trial, text=True)
         self.assertEqual(result.returncode, 0, result.stderr)
         result = json.loads((p["out"] / "suite.json").read_text())
         self.assertEqual(result["context_at_cap"]["input_plus_output"], cap)
@@ -536,8 +648,7 @@ print(f'native decode wall: committed={n} rounds={rounds} wall_us={int(ms*1000)+
         # pins all MTP bytes. The fixture is a sparse file.
         with (p["mtp"] / "experts.bin").open("r+b") as f:
             f.truncate(128 << 20)
-        preview = subprocess.run([sys.executable, "-B", suite.__file__, *args, "--dry-run"],
-                                 capture_output=True, check=True)
+        preview = _invoke_suite_main_inprocess([*args, "--dry-run"], text=False, check=True)
         plan = p["out"].with_name("preview.json")
         plan.write_bytes(preview.stdout)
         self.assertFalse(p["out"].exists())

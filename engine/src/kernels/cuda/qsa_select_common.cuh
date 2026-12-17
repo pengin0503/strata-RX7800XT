@@ -7,11 +7,17 @@ namespace {
 
 inline bool env_default_on(const char* name) {
     const char* v = std::getenv(name);
-    return v == nullptr || std::atoi(v) != 0;
+    if (v == nullptr) return true;
+    char* end = nullptr;
+    const long parsed = std::strtol(v, &end, 10);
+    return end != v && parsed != 0;
 }
 inline int env_tristate(const char* name) {
     const char* v = std::getenv(name);
-    return v != nullptr ? (std::atoi(v) != 0 ? 1 : 0) : -1;
+    if (v == nullptr) return -1;
+    char* end = nullptr;
+    const long parsed = std::strtol(v, &end, 10);
+    return (end != v && parsed != 0) ? 1 : 0;
 }
 inline bool env_is_1(const char* name) {
     const char* v = std::getenv(name);

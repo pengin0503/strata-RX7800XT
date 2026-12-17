@@ -113,9 +113,13 @@ def evaluate_record(
 def load_batch(path: Path) -> list[dict[str, Any]]:
     text = path.read_text(encoding="utf-8")
     if path.suffix.lower() == ".jsonl":
-        return [json.loads(line) for line in text.splitlines() if line.strip()]
-    data = json.loads(text)
-    return data if isinstance(data, list) else [data]
+        records = [json.loads(line) for line in text.splitlines() if line.strip()]
+    else:
+        data = json.loads(text)
+        records = data if isinstance(data, list) else [data]
+    if any(not isinstance(rec, dict) for rec in records):
+        raise ValueError(f"Expected JSON object records in {path}")
+    return records
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -143,7 +147,10 @@ def main(argv: list[str] | None = None) -> int:
     def _opt_float(val: Any) -> Any:
         if val is None or isinstance(val, bool):
             return val
-        return float(val)
+        try:
+            return float(val)
+        except (TypeError, ValueError):
+            return val
 
     if args.input:
         for rec in load_batch(args.input):
@@ -186,15 +193,29 @@ def main(argv: list[str] | None = None) -> int:
     else:
         overall = "PASS"
 
+    def _json_safe(obj: Any) -> Any:
+        if isinstance(obj, float) and not math.isfinite(obj):
+            return str(obj)
+        if isinstance(obj, dict):
+            return {k: _json_safe(v) for k, v in obj.items()}
+        if isinstance(obj, list):
+            return [_json_safe(v) for v in obj]
+        return obj
+
     if args.format == "json":
-        payload = {"verdict": overall, "records": [asdict(r) for r in results]}
-        sys.stdout.write(json.dumps(payload, indent=2, ensure_ascii=False) + "\n")
+        payload = {"verdict": overall, "records": [_json_safe(asdict(r)) for r in results]}
+        sys.stdout.write(json.dumps(payload, indent=2, ensure_ascii=False, allow_nan=False) + "\n")
     else:
         lines = [f"# Strata Quality Parity Guard — Verdict: {overall}", ""]
         lines.append("| OS Tag | Context | KLD | Needle | Swap Delta | Verdict | Reasons |")
         lines.append("| --- | --- | ---: | --- | ---: | --- | --- |")
         for r in results:
-            kld_s = f"{r.kld:.6f}" if r.kld is not None else "N/A"
+            if isinstance(r.kld, (int, float)) and not isinstance(r.kld, bool) and math.isfinite(r.kld):
+                kld_s = f"{r.kld:.6f}"
+            elif r.kld is not None:
+                kld_s = str(r.kld)
+            else:
+                kld_s = "N/A"
             lines.append(
                 f"| `{r.os_tag}` | {r.context_len} | {kld_s} | {r.needle_passed}/{r.needle_total} | "
                 f"{(r.swap_in_delta, r.swap_out_delta)} | **{r.verdict}** | {'; '.join(r.reasons)} |"

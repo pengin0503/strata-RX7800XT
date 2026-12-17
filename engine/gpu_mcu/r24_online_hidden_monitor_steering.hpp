@@ -475,7 +475,7 @@ STRATA_R24_HD inline ProbeState advance_probe_state(
         break;
       case ProbeState::kCooldown:
         if (st.cooldown_remaining > 1u) {
-          st.cooldown_remaining -= 1u;
+          st.cooldown_remaining = static_cast<uint16_t>(st.cooldown_remaining - 1u);
           next = ProbeState::kCooldown;
         } else {
           st.cooldown_remaining = 0u;

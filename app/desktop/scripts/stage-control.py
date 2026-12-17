@@ -91,7 +91,7 @@ def add_installer(folder: Path) -> dict:
 #: only. The first version called `dirname`; that left the folder empty and "Control stopped" on such a computer.
 LAUNCHER = """#!/bin/sh
 # Strata: this name only starts the real interpreter beside it (the bundle keeps one copy, not one per name). Built-ins only: no dirname.
-case "$0" in */*) dir=${0%%/*} ;; *) dir=. ;; esac
+case "$0" in */*) dir=${0%/*}; dir=${dir:-/} ;; *) dir=. ;; esac
 here=$(cd "$dir" && pwd)
 exec "$here/%s" "$@"
 """
@@ -184,7 +184,7 @@ def main() -> int:
         if a.out.exists():
             for child in a.out.iterdir():
                 if child.name != ".gitignore":
-                    shutil.rmtree(child, ignore_errors=True) if child.is_dir() else child.unlink()
+                    shutil.rmtree(child, ignore_errors=True) if (child.is_dir() and not child.is_symlink()) else child.unlink()
         a.out.mkdir(parents=True, exist_ok=True)
         inner = extract(archive, a.out)
         record = write_bundle_record(inner, archive)

@@ -73,6 +73,7 @@ async function withDesktopRlhfServer(middlewareOpts, fn) {
     await fn({ localRlhf, request, baseUrl });
   } finally {
     await localRlhf.shutdown();
+    server.closeAllConnections?.();
     await new Promise((resolve) => server.close(resolve));
   }
 }

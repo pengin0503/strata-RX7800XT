@@ -725,6 +725,7 @@ __global__ void __launch_bounds__(256, 2) gr_upmix_v2_kernel(
         const float* __restrict__ R, const float* __restrict__ rs, const float* __restrict__ w,
         float* __restrict__ mixed, uint16_t* __restrict__ mixed16, uint16_t* __restrict__ mixed_h, int64_t T) {
 #if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
+    if (T <= 0) return;
     static_assert(UM2_D == 32 && LR % UM2_BK == 0, "gr_upmix_v2_kernel geometry");
     __shared__ __align__(16) uint16_t sA[UM2_T][UM2_LD];
     __shared__ __align__(16) uint16_t sB[HC * UM2_D][UM2_LD];

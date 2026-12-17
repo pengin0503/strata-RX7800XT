@@ -159,9 +159,9 @@ struct UniversalDoubleBufH2D {
         if (!drain(err)) return false;
         if (raw) {
             const auto e = cudaFreeHost(raw);
+            raw = aligned = nullptr;
             reserved = buf_cap = 0;
             if (e != cudaSuccess) return fail("pinned free", e, err);
-            raw = aligned = nullptr;
         }
         // A single allocation including alignment slack. Even if the base is misaligned at
         // the limit, reduce stride by one line rather than exceeding the global 52 MiB budget.

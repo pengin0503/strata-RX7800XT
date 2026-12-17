@@ -93,6 +93,28 @@ def _merge_intervals_ns(intervals: Sequence[Tuple[int, int]]) -> int:
     return total
 
 
+def _merge_intervals_span_ns(intervals: List[Tuple[int, int]]) -> Tuple[int, int]:
+    """Return (span_ns, active_ns) in a single sort + pass over valid (start < end) intervals."""
+    if not intervals:
+        return 0, 0
+    intervals.sort()
+    cur_s, cur_e = intervals[0]
+    span_start = cur_s
+    span_end = cur_e
+    total = 0
+    for s, e in intervals[1:]:
+        if e > span_end:
+            span_end = e
+        if s <= cur_e:
+            if e > cur_e:
+                cur_e = e
+        else:
+            total += cur_e - cur_s
+            cur_s, cur_e = s, e
+    total += cur_e - cur_s
+    return max(0, span_end - span_start), total
+
+
 def _is_hip_launch(name: str) -> bool:
     low = name.lower()
     return any(tok in low for tok in HIP_LAUNCH_APIS) or (
@@ -185,14 +207,21 @@ def _open_sqlite_readonly(db_path: Path) -> sqlite3.Connection:
         return sqlite3.connect(str(db_path), timeout=5.0)
 
 
+_PMC_SQL_LIST = "('GL2C_HIT','GL2C_MISS','FETCH_SIZE','WRITE_SIZE')"
+_SQL_TRIM_WS = "' ' || char(9, 10, 11, 12, 13)"
+
+
 def _extract_trace_views(conn: sqlite3.Connection) -> Dict[str, Any]:
     """ROCm 10.2 public views already join strings/symbols using the capture GUID.
 
     Do not merge multiple process/device clocks, infer HIP launches from
     kernel counts (graphs!), or fabricate counters for a trace-only capture.
     """
-    kernels = []
-    events = set()
+    agg: Dict[str, List[int]] = {}
+    total_kernel_ns = 0
+    intervals: List[Tuple[int, int]] = []
+    kernel_count = 0
+    event_ids = set()
     scopes = set()
     bad_time = False
     with contextlib.closing(
@@ -200,63 +229,97 @@ def _extract_trace_views(conn: sqlite3.Connection) -> Dict[str, Any]:
     ) as kcur:
         for guid, pid, agent, event, name, start, end in kcur:
             scopes.add((guid, pid, agent))
-            events.add((guid, event))
+            event_ids.add(event)
             if (type(start) is not int or type(end) is not int
                     or start < 0 or end <= start):
                 bad_time = True
                 continue
-            kernels.append({"name": str(name or "unknown_kernel"), "start_ns": start,
-                            "end_ns": end, "duration_ns": end - start})
-    one_scope = len(scopes) == 1 and None not in next(iter(scopes))
-    timed = one_scope and not bad_time and bool(kernels)
+            dur_ns = end - start
+            kname = str(name or "unknown_kernel")
+            entry = agg.get(kname)
+            if entry is None:
+                agg[kname] = [dur_ns, 1]
+            else:
+                entry[0] += dur_ns
+                entry[1] += 1
+            total_kernel_ns += dur_ns
+            intervals.append((start, end))
+            kernel_count += 1
+    scope0 = next(iter(scopes)) if len(scopes) == 1 else None
+    one_scope = scope0 is not None and None not in scope0
+    timed = one_scope and not bad_time and kernel_count > 0
 
     hip_calls = launches = sync_ns = 0
     hip_scopes = set()
     bad_sync = False
     with contextlib.closing(
-        conn.execute("SELECT guid,pid,category,name,duration FROM regions")
+        conn.execute(
+            "SELECT guid, pid, name, COUNT(*), "
+            "SUM(CASE WHEN typeof(duration) = 'integer' AND duration >= 0 THEN duration ELSE 0 END), "
+            "SUM(CASE WHEN typeof(duration) != 'integer' OR duration < 0 THEN 1 ELSE 0 END) "
+            "FROM regions "
+            "WHERE upper(category) LIKE 'HIP_RUNTIME_API%' "
+            "OR upper(category) LIKE 'HIP_COMPILER_API%' "
+            "GROUP BY guid, pid, name"
+        )
     ) as rcur:
-        for guid, pid, category, name, duration in rcur:
-            if not str(category).upper().startswith(("HIP_RUNTIME_API", "HIP_COMPILER_API")):
-                continue
+        for guid, pid, name, cnt, dur_sum, bad_cnt in rcur:
             hip_scopes.add((guid, pid))
-            hip_calls += 1
+            hip_calls += cnt
             name = str(name).removesuffix("_spt")
             if name in DEVICE_SUBMISSIONS:
-                launches += 1
+                launches += cnt
             # A stream wait only enqueues a dependency. Synchronous API time
             # is a host-side sum; it can overlap execution or another thread.
             if name in _SYNC_VIEW_NAMES:
-                if type(duration) is not int or duration < 0:
+                if bad_cnt:
                     bad_sync = True
                 else:
-                    sync_ns += duration
+                    sync_ns += dur_sum
     paired = timed and launches > 0 and hip_scopes == {scope[:2] for scope in scopes}
 
     pmc = dict.fromkeys(("GL2C_HIT", "GL2C_MISS", "FETCH_SIZE", "WRITE_SIZE"), 0.0)
     seen = {key: set() for key in pmc}
     invalid = set()
     if timed and _table_exists(conn, "pmc_events"):
+        scope_guid = scope0[0]
+        _isfinite = math.isfinite
         with contextlib.closing(
-            conn.execute("SELECT guid,event_id,counter_name,counter_value FROM pmc_events")
+            conn.execute(
+                f"SELECT upper(trim(counter_name, {_SQL_TRIM_WS})) AS k, guid, event_id, counter_value "
+                f"FROM pmc_events WHERE k IN {_PMC_SQL_LIST}"
+            )
         ) as pcur:
-            for guid, event, name, raw in pcur:
-                key = str(name).strip().upper()
-                if key not in pmc:
-                    continue
-                identity = (guid, event)
-                value = _safe_float(raw, math.nan)
-                if (event is None or identity not in events or identity in seen[key]
-                        or not math.isfinite(value) or value < 0):
+            for key, guid, event, raw in pcur:
+                s_key = seen[key]
+                if guid != scope_guid or event is None or event not in event_ids or event in s_key:
                     invalid.add(key)
                     continue
-                seen[key].add(identity)
+                t_raw = type(raw)
+                if t_raw is float:
+                    if not _isfinite(raw) or raw < 0.0:
+                        invalid.add(key)
+                        continue
+                    value = raw
+                elif t_raw is int:
+                    if raw < 0:
+                        invalid.add(key)
+                        continue
+                    value = float(raw)
+                else:
+                    value = _safe_float(raw, math.nan)
+                    if not _isfinite(value) or value < 0.0:
+                        invalid.add(key)
+                        continue
+                s_key.add(event)
                 pmc[key] += value
-    covered = {k for k in pmc if timed and len(events) == len(kernels) and seen[k] == events
+    covered = {k for k in pmc if timed and len(event_ids) == kernel_count and len(seen[k]) == kernel_count
                and k not in invalid and math.isfinite(pmc[k])}
     return {
-        "kernels": kernels, "pmc_totals": pmc, "hip_launches": launches, "hip_sync_ns": sync_ns,
-        "trace": {"hip_calls": hip_calls, "kernels": len(kernels), "timed": timed,
+        "agg": agg, "total_kernel_ns": total_kernel_ns, "intervals": intervals,
+        "kernel_count": kernel_count,
+        "pmc_totals": pmc, "hip_launches": launches, "hip_sync_ns": sync_ns,
+        "trace": {"hip_calls": hip_calls, "kernels": kernel_count, "timed": timed,
                   "paired": paired, "sync_timed": paired and not bad_sync,
                   "l2": {"GL2C_HIT", "GL2C_MISS"} <= covered,
                   "bw": {"FETCH_SIZE", "WRITE_SIZE"} <= covered,
@@ -275,7 +338,10 @@ def _extract_from_sqlite(
         str_map = _load_string_map(conn)
 
         # 1. Kernel dispatches
-        kernels: List[Dict[str, Any]] = []
+        agg: Dict[str, List[int]] = {}
+        total_kernel_ns = 0
+        intervals: List[Tuple[int, int]] = []
+        kernel_count = 0
         kernel_tbl = None
         for cand in ("rocpd_kernel_dispatch", "kernel_dispatch", "rocpd_op", "kernels"):
             if _table_exists(conn, cand):
@@ -338,21 +404,26 @@ def _extract_from_sqlite(
                         start_ns = _safe_int(row[i_start], 0) if i_start is not None else 0
                         end_ns = _safe_int(row[i_end], 0) if i_end is not None else 0
                         if i_dur is not None and row[i_dur] is not None:
-                            dur_ns = _safe_int(row[i_dur], 0)
+                            dur_ns = max(0, _safe_int(row[i_dur], 0))
                         else:
                             dur_ns = max(0, end_ns - start_ns)
-                        kernels.append(
-                            {
-                                "name": kname,
-                                "start_ns": start_ns,
-                                "end_ns": end_ns if end_ns > 0 else start_ns + dur_ns,
-                                "duration_ns": dur_ns,
-                            }
-                        )
+                        eff_end = end_ns if end_ns > start_ns else start_ns + dur_ns
+                        entry = agg.get(kname)
+                        if entry is None:
+                            agg[kname] = [dur_ns, 1]
+                        else:
+                            entry[0] += dur_ns
+                            entry[1] += 1
+                        total_kernel_ns += dur_ns
+                        if eff_end > start_ns:
+                            intervals.append((start_ns, eff_end))
+                        kernel_count += 1
                         for k, pi in pmc_idx:
                             val = row[pi]
                             if val is not None:
-                                pmc_totals[k] += _safe_float(val, 0.0)
+                                vf = _safe_float(val, 0.0)
+                                if vf > 0.0:
+                                    pmc_totals[k] += vf
 
         # 2. Separate PMC event table (standard rocpd_pmc_event / pmc_events)
         pmc_tbl = None
@@ -387,9 +458,10 @@ def _extract_from_sqlite(
                             break
 
                 sel = [cname_col or cname_id_col, val_col]
-                with contextlib.closing(
-                    conn.execute(f"SELECT {_quote_ident(sel[0])}, {_quote_ident(sel[1])} FROM {_quote_ident(pmc_tbl)}")
-                ) as pcur:
+                pmc_sql = f"SELECT {_quote_ident(sel[0])}, {_quote_ident(sel[1])} FROM {_quote_ident(pmc_tbl)}"
+                if cname_col:
+                    pmc_sql += f" WHERE upper(trim({_quote_ident(cname_col)}, {_SQL_TRIM_WS})) IN {_PMC_SQL_LIST}"
+                with contextlib.closing(conn.execute(pmc_sql)) as pcur:
                     for r in pcur:
                         if cname_col:
                             cname = str(r[0])
@@ -403,7 +475,9 @@ def _extract_from_sqlite(
                             cname = pmc_info_map.get(cid) or str_map.get(cid, "")
                         cname_up = cname.strip().upper()
                         if cname_up in pmc_totals:
-                            pmc_totals[cname_up] += _safe_float(r[1], 0.0)
+                            vf = _safe_float(r[1], 0.0)
+                            if vf > 0.0:
+                                pmc_totals[cname_up] += vf
 
         # 3. HIP API table
         hip_launches = 0
@@ -454,7 +528,7 @@ def _extract_from_sqlite(
                             hip_launches += 1
                         if _is_hip_sync(aname):
                             if i_dur is not None and row[i_dur] is not None:
-                                dur_ns = _safe_int(row[i_dur], 0)
+                                dur_ns = max(0, _safe_int(row[i_dur], 0))
                             else:
                                 s_ns = _safe_int(row[i_start], 0) if i_start is not None else 0
                                 e_ns = _safe_int(row[i_end], 0) if i_end is not None else 0
@@ -480,9 +554,12 @@ def _extract_from_sqlite(
                                 break
 
         return {
-            "kernels": kernels,
+            "agg": agg,
+            "total_kernel_ns": total_kernel_ns,
+            "intervals": intervals,
+            "kernel_count": kernel_count,
             "pmc_totals": pmc_totals,
-            "hip_launches": hip_launches if hip_launches > 0 else len(kernels),
+            "hip_launches": hip_launches if hip_launches > 0 else kernel_count,
             "hip_sync_ns": hip_sync_ns,
             "db_tokens": db_tokens,
         }
@@ -502,12 +579,36 @@ def _csv_hip_sync_ns(
     start_cols: Sequence[str],
     end_cols: Sequence[str],
 ) -> int:
-    dur_ns = _safe_int(_csv_first(row, dur_cols), 0)
-    if dur_ns == 0:
-        s = _safe_int(_csv_first(row, start_cols), 0)
-        e = _safe_int(_csv_first(row, end_cols), 0)
-        dur_ns = max(0, e - s)
-    return dur_ns
+    dur_raw = _csv_first(row, dur_cols)
+    if dur_raw is not None:
+        return max(0, _safe_int(dur_raw, 0))
+    s = _safe_int(_csv_first(row, start_cols), 0)
+    e = _safe_int(_csv_first(row, end_cols), 0)
+    return max(0, e - s)
+
+
+def _row_first(row: Sequence[str], indices: Sequence[int]) -> Optional[str]:
+    n = len(row)
+    for i in indices:
+        if i < n:
+            v = row[i]
+            if v:
+                return v
+    return None
+
+
+def _row_hip_sync_ns(
+    row: Sequence[str],
+    dur_idxs: Sequence[int],
+    start_idxs: Sequence[int],
+    end_idxs: Sequence[int],
+) -> int:
+    dur_raw = _row_first(row, dur_idxs)
+    if dur_raw is not None:
+        return max(0, _safe_int(dur_raw, 0))
+    s = _safe_int(_row_first(row, start_idxs), 0)
+    e = _safe_int(_row_first(row, end_idxs), 0)
+    return max(0, e - s)
 
 
 def _extract_from_csv(
@@ -515,7 +616,10 @@ def _extract_from_csv(
     hip_csv_path: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """Extract kernel dispatches, PMC counters, and optional HIP API records from CSV."""
-    kernels: List[Dict[str, Any]] = []
+    agg: Dict[str, List[int]] = {}
+    total_kernel_ns = 0
+    intervals: List[Tuple[int, int]] = []
+    kernel_count = 0
     pmc_totals: Dict[str, float] = {
         "GL2C_HIT": 0.0,
         "GL2C_MISS": 0.0,
@@ -525,79 +629,99 @@ def _extract_from_csv(
     hip_launches = 0
     hip_sync_ns = 0
 
-    def _resolve_cols(fieldnames: Optional[Sequence[str]], *groups: Sequence[str]) -> List[Tuple[str, ...]]:
-        col_map = {h.strip().lower(): h for h in (fieldnames or ()) if h is not None}
+    def _resolve_idx(col_map: Dict[str, int], *groups: Sequence[str]) -> List[Tuple[int, ...]]:
         return [tuple(col_map[c] for c in g if c in col_map) for g in groups]
 
     with csv_path.open("r", encoding="utf-8", errors="replace", newline="") as fh:
-        reader = csv.DictReader(fh)
-        (
-            ev_cols, api_cols, kname_col_strict, kname_cols,
-            start_cols, end_cols, dur_cols, hip_dur_cols, hip_start_cols, hip_end_cols,
-        ) = _resolve_cols(
-            reader.fieldnames,
-            ("event_type", "type"),
-            ("api_name", "hip_api"),
-            ("kernel_name",),
-            ("kernel_name", "kernelname", "name"),
-            ("start_ns", "start_timestamp", "start"),
-            ("end_ns", "end_timestamp", "end"),
-            ("duration_ns", "durationns", "duration"),
-            ("duration_ns", "duration", "dur_ns"),
-            ("start_ns", "start_timestamp"),
-            ("end_ns", "end_timestamp"),
-        )
-        col_map = {h.strip().lower(): h for h in (reader.fieldnames or ()) if h is not None}
-        pmc_cols = [(k, col_map[k.lower()]) for k in pmc_totals if k.lower() in col_map]
-
-        for row in reader:
-            event_type = (_csv_first(row, ev_cols) or "").lower()
-            api_name = _csv_first(row, api_cols) or ""
-            if event_type == "hip_api" or (api_name and not _csv_first(row, kname_col_strict)):
-                if _is_hip_launch(api_name):
-                    hip_launches += 1
-                if _is_hip_sync(api_name):
-                    hip_sync_ns += _csv_hip_sync_ns(row, hip_dur_cols, hip_start_cols, hip_end_cols)
-                continue
-
-            kname = _csv_first(row, kname_cols) or "unknown_kernel"
-            start_ns = _safe_int(_csv_first(row, start_cols), 0)
-            end_ns = _safe_int(_csv_first(row, end_cols), 0)
-            dur_raw = _csv_first(row, dur_cols)
-            dur_ns = _safe_int(dur_raw, 0) if dur_raw is not None else max(0, end_ns - start_ns)
-
-            kernels.append(
-                {
-                    "name": kname,
-                    "start_ns": start_ns,
-                    "end_ns": end_ns if end_ns > 0 else start_ns + dur_ns,
-                    "duration_ns": dur_ns,
-                }
-            )
-            for k, col in pmc_cols:
-                pmc_totals[k] += _safe_float(row.get(col), 0.0)
-
-    if hip_csv_path and hip_csv_path.is_file():
-        with hip_csv_path.open("r", encoding="utf-8", errors="replace", newline="") as fh:
-            reader = csv.DictReader(fh)
-            api_cols, hip_dur_cols, hip_start_cols, hip_end_cols = _resolve_cols(
-                reader.fieldnames,
-                ("api_name", "name", "function"),
+        reader = csv.reader(fh)
+        header = next(reader, None)
+        if header is not None:
+            col_map = {h.strip().lower(): i for i, h in enumerate(header) if h is not None}
+            (
+                ev_idxs, api_idxs, kname_idx_strict, kname_idxs,
+                start_idxs, end_idxs, dur_idxs, hip_dur_idxs, hip_start_idxs, hip_end_idxs,
+            ) = _resolve_idx(
+                col_map,
+                ("event_type", "type"),
+                ("api_name", "hip_api"),
+                ("kernel_name",),
+                ("kernel_name", "kernelname", "name"),
+                ("start_ns", "start_timestamp", "start"),
+                ("end_ns", "end_timestamp", "end"),
+                ("duration_ns", "durationns", "duration"),
                 ("duration_ns", "duration", "dur_ns"),
                 ("start_ns", "start_timestamp"),
                 ("end_ns", "end_timestamp"),
             )
+            pmc_idxs = [(k, col_map[k.lower()]) for k in pmc_totals if k.lower() in col_map]
+
             for row in reader:
-                aname = _csv_first(row, api_cols) or ""
-                if _is_hip_launch(aname):
-                    hip_launches += 1
-                if _is_hip_sync(aname):
-                    hip_sync_ns += _csv_hip_sync_ns(row, hip_dur_cols, hip_start_cols, hip_end_cols)
+                if not row:
+                    continue
+                event_type = (_row_first(row, ev_idxs) or "").lower()
+                api_name = _row_first(row, api_idxs) or ""
+                if event_type == "hip_api" or (api_name and not _row_first(row, kname_idx_strict)):
+                    if _is_hip_launch(api_name):
+                        hip_launches += 1
+                    if _is_hip_sync(api_name):
+                        hip_sync_ns += _row_hip_sync_ns(row, hip_dur_idxs, hip_start_idxs, hip_end_idxs)
+                    continue
+
+                kname = _row_first(row, kname_idxs) or "unknown_kernel"
+                start_ns = _safe_int(_row_first(row, start_idxs), 0)
+                end_ns = _safe_int(_row_first(row, end_idxs), 0)
+                dur_raw = _row_first(row, dur_idxs)
+                dur_ns = max(0, _safe_int(dur_raw, 0)) if dur_raw is not None else max(0, end_ns - start_ns)
+                eff_end = end_ns if end_ns > start_ns else start_ns + dur_ns
+
+                entry = agg.get(kname)
+                if entry is None:
+                    agg[kname] = [dur_ns, 1]
+                else:
+                    entry[0] += dur_ns
+                    entry[1] += 1
+                total_kernel_ns += dur_ns
+                if eff_end > start_ns:
+                    intervals.append((start_ns, eff_end))
+                kernel_count += 1
+                n = len(row)
+                for k, ci in pmc_idxs:
+                    if ci < n:
+                        raw_v = row[ci]
+                        if raw_v:
+                            vf = _safe_float(raw_v, 0.0)
+                            if vf > 0.0:
+                                pmc_totals[k] += vf
+
+    if hip_csv_path and hip_csv_path.is_file():
+        with hip_csv_path.open("r", encoding="utf-8", errors="replace", newline="") as fh:
+            reader = csv.reader(fh)
+            header = next(reader, None)
+            if header is not None:
+                col_map = {h.strip().lower(): i for i, h in enumerate(header) if h is not None}
+                api_idxs, hip_dur_idxs, hip_start_idxs, hip_end_idxs = _resolve_idx(
+                    col_map,
+                    ("api_name", "name", "function"),
+                    ("duration_ns", "duration", "dur_ns"),
+                    ("start_ns", "start_timestamp"),
+                    ("end_ns", "end_timestamp"),
+                )
+                for row in reader:
+                    if not row:
+                        continue
+                    aname = _row_first(row, api_idxs) or ""
+                    if _is_hip_launch(aname):
+                        hip_launches += 1
+                    if _is_hip_sync(aname):
+                        hip_sync_ns += _row_hip_sync_ns(row, hip_dur_idxs, hip_start_idxs, hip_end_idxs)
 
     return {
-        "kernels": kernels,
+        "agg": agg,
+        "total_kernel_ns": total_kernel_ns,
+        "intervals": intervals,
+        "kernel_count": kernel_count,
         "pmc_totals": pmc_totals,
-        "hip_launches": hip_launches if hip_launches > 0 else len(kernels),
+        "hip_launches": hip_launches if hip_launches > 0 else kernel_count,
         "hip_sync_ns": hip_sync_ns,
         "db_tokens": None,
     }
@@ -658,7 +782,6 @@ def summarize_rocpd(
     else:
         extracted = _extract_from_sqlite(path)
 
-    kernels: List[Dict[str, Any]] = extracted["kernels"]
     pmc: Dict[str, float] = extracted["pmc_totals"]
     hip_launches: int = extracted["hip_launches"]
     hip_sync_ns: int = extracted["hip_sync_ns"]
@@ -671,35 +794,43 @@ def summarize_rocpd(
         if effective_tokens <= 0:
             raise ValueError("tokens must be a positive integer")
 
-    # Aggregate kernels by name
-    agg: Dict[str, Dict[str, Any]] = {}
-    total_kernel_ns = 0
-    intervals: List[Tuple[int, int]] = []
-    for k in kernels:
-        dur_ns = max(0, int(k["duration_ns"]))
-        total_kernel_ns += dur_ns
-        entry = agg.setdefault(k["name"], {"dur_ns": 0, "calls": 0})
-        entry["dur_ns"] += dur_ns
-        entry["calls"] += 1
-        s, e = int(k["start_ns"]), int(k["end_ns"])
-        if e > s:
-            intervals.append((s, e))
+    # Use pre-aggregated streaming structures when available
+    if "agg" in extracted:
+        agg: Dict[str, List[int]] = extracted["agg"]
+        total_kernel_ns: int = extracted["total_kernel_ns"]
+        intervals: List[Tuple[int, int]] = extracted["intervals"]
+    else:
+        agg = {}
+        total_kernel_ns = 0
+        intervals = []
+        for k in extracted.get("kernels", ()):
+            dur_ns = max(0, int(k["duration_ns"]))
+            total_kernel_ns += dur_ns
+            entry = agg.get(k["name"])
+            if entry is None:
+                agg[k["name"]] = [dur_ns, 1]
+            else:
+                entry[0] += dur_ns
+                entry[1] += 1
+            s, e = int(k["start_ns"]), int(k["end_ns"])
+            if e > s:
+                intervals.append((s, e))
 
     sorted_kernels = sorted(
-        agg.items(), key=lambda kv: kv[1]["dur_ns"], reverse=True
+        agg.items(), key=lambda kv: kv[1][0], reverse=True
     )
     top3 = []
     for kname, stats in sorted_kernels[:3]:
         share = (
-            round(100.0 * stats["dur_ns"] / total_kernel_ns, 2)
+            round(100.0 * stats[0] / total_kernel_ns, 2)
             if total_kernel_ns > 0
             else 0.0
         )
         top3.append(
             {
                 "name": _truncate_name(kname, 80),
-                "dur_ms": round(stats["dur_ns"] / 1e6, 4),
-                "calls": stats["calls"],
+                "dur_ms": round(stats[0] / 1e6, 4),
+                "calls": stats[1],
                 "share_pct": share,
             }
         )
@@ -732,16 +863,14 @@ def summarize_rocpd(
 
     # Host dispatch gap across active GPU span
     if intervals:
-        span_start = min(s for s, _ in intervals)
-        span_end = max(e for _, e in intervals)
-        span_ns = max(0, span_end - span_start)
-        active_ns = _merge_intervals_ns(intervals)
+        span_ns, active_ns = _merge_intervals_span_ns(intervals)
         host_dispatch_gap_pct = (
             round(100.0 * max(0, span_ns - active_ns) / span_ns, 2)
             if span_ns > 0
             else 0.0
         )
     else:
+        span_ns = active_ns = 0
         host_dispatch_gap_pct = 0.0
 
     total_hip_launches_per_tok = round(hip_launches / float(effective_tokens), 2)

@@ -372,23 +372,27 @@ export function createAgentAndOpenAiRoutes(ctx) {
       const controller = new AbortController();
       const onClose = () => { if (!res.writableEnded) controller.abort(); };
       res.on('close', onClose);
+      if (res.destroyed || res.closed) onClose();
       let started = false;
+      let stopBeat = null;
       const write = frame => {
         if (res.writableEnded || res.destroyed) return;
-        if (!started) { started = true; res.writeHead(200, NDJSON_STREAM_HEADERS); keepStreamAlive(res); }
+        if (!started) { started = true; res.writeHead(200, NDJSON_STREAM_HEADERS); stopBeat = keepStreamAlive(res); }
         safeSseWrite(res, `${JSON.stringify(frame)}\n`);
       };
       const attached = agent.attach({ chatId: b.sessionId, requestId: typeof b.requestId === 'string' ? b.requestId : null, onFrame: write, signal: controller.signal });
       if (!attached) { res.off('close', onClose); return error(res, 404, 'There is no turn to take over.', { code: 'no-turn' }); }
+      const endedSafe = Promise.resolve(attached.ended).catch(() => {});
       let onAbort = null;
       try {
         await Promise.race([
-          attached.ended,
+          endedSafe,
           controller.signal.aborted
             ? Promise.resolve()
             : new Promise(r => { onAbort = r; controller.signal.addEventListener('abort', r, { once: true }); }),
         ]);
       } finally {
+        stopBeat?.();
         if (onAbort) controller.signal.removeEventListener('abort', onAbort);
         res.off('close', onClose);
       }
@@ -442,7 +446,7 @@ export function createAgentAndOpenAiRoutes(ctx) {
     // The assistant's model requests, with the person's Response settings added (llm-shape.mjs). This computer only.
     if (path.startsWith('/api/internal/agent-llm/')) {
       const llmRoute = INTERNAL_AGENT_LLM_RE.exec(path);
-      if (llmRoute) { llmProxy(req, res, llmRoute[1], llmRoute[2] + (url.search ?? '')); return undefined; }
+      if (llmRoute) { await llmProxy(req, res, llmRoute[1], llmRoute[2] + (url.search ?? '')); return undefined; }
     }
 
     if ((method === 'PATCH' || method === 'DELETE') && path.startsWith('/api/agent/tools/custom/')) {

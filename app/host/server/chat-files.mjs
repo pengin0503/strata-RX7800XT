@@ -9,7 +9,7 @@
  */
 
 import { spawn } from 'node:child_process';
-import { mkdirSync, readFileSync, renameSync, statSync, writeFileSync, realpathSync } from 'node:fs';
+import { mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync, realpathSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { externalEnvironment } from './external-env.mjs';
@@ -78,13 +78,17 @@ export function createChatFolders({ file }) {
       }
     }
   } catch { /* first run */ }
+  let saveSeq = 0;
   const save = () => {
+    let tmp = null;
     try {
       mkdirSync(dirname(file), { recursive: true });
-      const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
+      tmp = `${file}.${process.pid}.${Date.now()}.${++saveSeq}.tmp`;
       writeFileSync(tmp, JSON.stringify(table, null, 2));
       renameSync(tmp, file);
-    } catch { /* kept in memory */ }
+    } catch {
+      if (tmp) { try { rmSync(tmp, { force: true }); } catch { /* ignore */ } }
+    }
   };
   const alive = p => { try { return statSync(p).isDirectory(); } catch { return false; } };
   const validId = id => typeof id === 'string' && id.length > 0 && !UNSAFE_KEYS.has(id);
@@ -185,12 +189,12 @@ export function openFile(root, rawPath, how = 'app', { platform = process.platfo
 
 // ---- previews, raw bytes and "attach as context" -----------------------------------------------------------------------------------
 
-const MIME = { png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp', svg: 'image/svg+xml', bmp: 'image/bmp', ico: 'image/x-icon', pdf: 'application/pdf' };
+const MIME = Object.assign(Object.create(null), { png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp', svg: 'image/svg+xml', bmp: 'image/bmp', ico: 'image/x-icon', pdf: 'application/pdf' });
 export const mimeOf = (file) => {
   const name = basename(String(file ?? ''));
   const dot = name.lastIndexOf('.');
   const ext = dot > 0 ? name.slice(dot + 1).toLowerCase() : '';
-  return MIME[ext] ?? 'application/octet-stream';
+  return Object.hasOwn(MIME, ext) ? MIME[ext] : 'application/octet-stream';
 };
 const MAX_PREVIEW_TEXT = 1_000_000;
 
@@ -259,12 +263,26 @@ export function rawFile(root, rawPath) {
 }
 
 /** Files the person attached from a deliverable; the next message to the chat names them (@path), so the assistant reads them again. */
+const MAX_ATTACHMENT_CHATS = 512;
 export function createAttachments() {
   const table = new Map();
   return {
     list: chatId => [...(table.get(chatId) ?? [])],
-    add(chatId, file) { const l = table.get(chatId) ?? []; if (!l.includes(file)) l.push(file); table.set(chatId, l.slice(-10)); return [...table.get(chatId)]; },
-    remove(chatId, file) { const l = (table.get(chatId) ?? []).filter(f => f !== file); table.set(chatId, l); return l; },
+    add(chatId, file) {
+      const l = table.get(chatId) ?? [];
+      if (!l.includes(file)) l.push(file);
+      table.delete(chatId);
+      if (table.size >= MAX_ATTACHMENT_CHATS) table.delete(table.keys().next().value);
+      const next = l.slice(-10);
+      table.set(chatId, next);
+      return [...next];
+    },
+    remove(chatId, file) {
+      const l = (table.get(chatId) ?? []).filter(f => f !== file);
+      if (l.length === 0) table.delete(chatId);
+      else table.set(chatId, l);
+      return l;
+    },
     /** Take them for the next message (and forget them). */
     take(chatId) { const l = table.get(chatId) ?? []; table.delete(chatId); return l; },
   };

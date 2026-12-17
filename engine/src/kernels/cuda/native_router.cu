@@ -239,10 +239,15 @@ __global__ void route_decode_k(const float* __restrict__ logits, int32_t* __rest
 }
 
 inline void decoupled_env_params(int n_expert, int k, bool& active, int& k1, int& k2) {
-    const char* v1 = std::getenv("STRATA_MOE_DECOUPLED_K1");
-    const char* v2 = std::getenv("STRATA_MOE_DECOUPLED_K2");
-    const int env_k1 = v1 ? std::atoi(v1) : 0;
-    const int env_k2 = v2 ? std::atoi(v2) : 0;
+    auto parse_env_i32 = [](const char* s) -> int {
+        if (s == nullptr || s[0] == '\0') return 0;
+        char* end = nullptr;
+        const long parsed = std::strtol(s, &end, 10);
+        if (end == s) return 0;
+        return parsed > INT32_MAX ? INT32_MAX : (parsed < INT32_MIN ? INT32_MIN : static_cast<int>(parsed));
+    };
+    const int env_k1 = parse_env_i32(std::getenv("STRATA_MOE_DECOUPLED_K1"));
+    const int env_k2 = parse_env_i32(std::getenv("STRATA_MOE_DECOUPLED_K2"));
     active = (env_k1 > 0 || env_k2 > 0);
     if (!active) return;
     k1 = (env_k1 > 0 && env_k1 <= k) ? env_k1 : k;

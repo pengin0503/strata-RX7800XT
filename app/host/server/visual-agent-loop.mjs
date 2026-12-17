@@ -167,6 +167,9 @@ async function streamOpenAiStep({
         break;
       }
       buffer += decoder.decode(value, { stream: true });
+      if (buffer.length > 4 * 1024 * 1024) {
+        throw new Error('Model stream line exceeded maximum buffer size');
+      }
       let nl;
       while ((nl = buffer.indexOf('\n')) >= 0) {
         processLine(buffer.slice(0, nl));
@@ -176,7 +179,17 @@ async function streamOpenAiStep({
   } finally {
     signal?.removeEventListener('abort', onAbort);
     if (!streamDone) {
-      try { await reader.cancel(); } catch { /* ignore */ }
+      let cancelTimer = null;
+      try {
+        await Promise.race([
+          Promise.resolve(reader.cancel()).catch(() => {}),
+          new Promise(resolve => {
+            cancelTimer = setTimeout(resolve, 1000);
+          }),
+        ]);
+      } catch { /* ignore */ } finally {
+        if (cancelTimer) clearTimeout(cancelTimer);
+      }
     }
     try { reader.releaseLock(); } catch { /* ignore */ }
   }

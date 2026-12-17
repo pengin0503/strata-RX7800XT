@@ -12,6 +12,8 @@ import math
 import os
 from pathlib import Path
 import re
+
+_LONG_AT_CAP_WARN_RE = re.compile(r"^strata generate: (rope scaling|WARNING: --max-context .* is past)", re.M)
 import statistics
 import struct
 import subprocess
@@ -418,7 +420,7 @@ def run(a):
             ple = bench.counter(diagnostic, r"strata generate: PLE on, table [1-9]\d* rows of (.+)$")
             require(pack == str(a.pack) and ple == str(a.ple), "wrong runtime native pack or PLE table")
             if a.long_at_cap:
-                require(not re.search(r"^strata generate: (rope scaling|WARNING: --max-context .* is past)", diagnostic, re.M),
+                require(not _LONG_AT_CAP_WARN_RE.search(diagnostic),
                         "engine reported RoPE extension or a context beyond the trained length")
             require(metrics["zero_ssd_pass"], "missing or failed swap / spill evidence")
             check_times(metrics)

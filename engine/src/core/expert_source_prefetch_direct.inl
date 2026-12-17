@@ -32,6 +32,7 @@ public:
         std::shared_ptr<Batch> b;
         {
             std::unique_lock<std::mutex> lk(mu_);
+            if (quit_) return nullptr;
             if (!free_batches_.empty()) {
                 b = std::move(free_batches_.back());
                 free_batches_.pop_back();
@@ -39,12 +40,17 @@ public:
                 lk.unlock();
                 b = std::make_shared<Batch>();
                 lk.lock();
+                if (quit_) return nullptr;
+            }
+            ensure_workers_locked(count);
+            if (workers_.empty()) {
+                if (free_batches_.size() < 16) free_batches_.push_back(std::move(b));
+                return nullptr;
             }
             b->fn = std::move(fn);
             b->to_claim = count;
             b->remaining.store(count, std::memory_order_relaxed);
             b->finished.store(false, std::memory_order_relaxed);
-            ensure_workers_locked(count);
             queue_.push_back(b);
         }
         if (count == 1) cv_.notify_one();
@@ -125,7 +131,11 @@ private:
     void ensure_workers_locked(size_t need) {
         const size_t target = std::min<size_t>(need, 64);
         while (workers_.size() < target) {
-            workers_.emplace_back([this] { worker_loop(); });
+            try {
+                workers_.emplace_back([this] { worker_loop(); });
+            } catch (const std::exception&) {
+                break;
+            }
         }
     }
 

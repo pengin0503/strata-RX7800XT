@@ -11,6 +11,7 @@ const API_BASE = process.env.STRATA_MEMORY_API || '';
 const TOKEN = process.env.STRATA_MEMORY_TOKEN || '';
 const LOOPBACK_HOST = /^(?:localhost|127(?:\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}|\[::1\]|::1)$/i;
 const MAX_MCP_BODY_BYTES = 16 * 1024 * 1024;
+const MAX_HEADER_BYTES = 8 * 1024;
 
 export const STRATA_MEMORY_TOOLS = [
   {
@@ -144,6 +145,7 @@ if (isEntrypoint) {
   let buffer = Buffer.alloc(0);
   let inFlight = 0;
   let stdinClosed = false;
+  let exiting = false;
 
   process.stdout.on('error', err => {
     if (err?.code === 'EPIPE') process.exit(0);
@@ -159,9 +161,14 @@ if (isEntrypoint) {
   }
 
   function maybeExit() {
-    if (!stdinClosed || inFlight !== 0) return;
+    if (!stdinClosed || inFlight !== 0 || exiting) return;
+    exiting = true;
     process.exitCode = 0;
-    process.stdout.write('', () => process.exit(0));
+    if (process.stdout.writable && !process.stdout.writableEnded) {
+      process.stdout.write('', () => process.exit(0));
+    } else {
+      process.exit(0);
+    }
   }
 
   async function handleMessage(raw) {
@@ -240,55 +247,96 @@ if (isEntrypoint) {
     }
   }
 
+  function findHeaderEnd(buf) {
+    const crlf = buf.indexOf('\r\n\r\n');
+    const lf = buf.indexOf('\n\n');
+    if (crlf !== -1 && (lf === -1 || crlf < lf)) return { index: crlf, sepLen: 4 };
+    if (lf !== -1) return { index: lf, sepLen: 2 };
+    return null;
+  }
+
   function drainBuffer() {
     while (buffer.length > 0) {
-      if (useContentLength) {
-        let start = 0;
-        while (start < buffer.length && (buffer[start] === 0x0d || buffer[start] === 0x0a)) start += 1;
-        if (start > 0) buffer = buffer.subarray(start);
-        if (buffer.length === 0) return;
-      }
+      let start = 0;
+      while (start < buffer.length && (buffer[start] === 0x0d || buffer[start] === 0x0a)) start += 1;
+      if (start > 0) buffer = buffer.subarray(start);
+      if (buffer.length === 0) return;
       const head = buffer.subarray(0, Math.min(buffer.length, 64)).toString('ascii');
-      if (useContentLength || /^(?:Content-Length|Content-Type):/i.test(head)) {
-        const sep = buffer.indexOf('\r\n\r\n');
-        if (sep === -1) return;
-        const headers = buffer.subarray(0, sep).toString('ascii');
-        const match = /(?:^|\r\n)Content-Length:\s*(\d+)(?:\r\n|$)/i.exec(headers);
+      if (useContentLength || /^(?:Content-Length|Content-Type)\s*:/i.test(head)) {
+        const headerEnd = findHeaderEnd(buffer);
+        if (!headerEnd) {
+          if (buffer.length > MAX_HEADER_BYTES) {
+            buffer = Buffer.alloc(0);
+            write({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Header too large' } });
+          }
+          return;
+        }
+        if (headerEnd.index > MAX_HEADER_BYTES) {
+          buffer = buffer.subarray(headerEnd.index + headerEnd.sepLen);
+          write({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Header too large' } });
+          continue;
+        }
+        const headers = buffer.subarray(0, headerEnd.index).toString('ascii');
+        const match = /^Content-Length\s*:\s*(\d+)\s*$/im.exec(headers);
+        const bodyStart = headerEnd.index + headerEnd.sepLen;
         if (!match) {
-          buffer = buffer.subarray(sep + 4);
+          buffer = buffer.subarray(bodyStart);
           write({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Invalid Content-Length header' } });
           continue;
         }
         const bodyLen = Number(match[1]);
         if (!Number.isSafeInteger(bodyLen) || bodyLen < 0 || bodyLen > MAX_MCP_BODY_BYTES) {
-          buffer = buffer.subarray(sep + 4);
+          buffer = buffer.subarray(bodyStart);
           write({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Content-Length out of range' } });
           continue;
         }
-        const totalLen = sep + 4 + bodyLen;
+        const totalLen = bodyStart + bodyLen;
         if (buffer.length < totalLen) return;
         useContentLength = true;
-        const body = buffer.subarray(sep + 4, totalLen).toString('utf8');
+        const body = buffer.subarray(bodyStart, totalLen).toString('utf8');
         buffer = buffer.subarray(totalLen);
         void handleMessage(body);
         continue;
       }
       const nl = buffer.indexOf(0x0a);
-      if (nl === -1) return;
-      const line = buffer.subarray(0, nl).toString('utf8').trim();
+      if (nl === -1) {
+        if (buffer.length > MAX_MCP_BODY_BYTES) {
+          buffer = Buffer.alloc(0);
+          write({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Message too large' } });
+        }
+        return;
+      }
+      const lineBuf = buffer.subarray(0, nl);
       buffer = buffer.subarray(nl + 1);
+      if (lineBuf.length > MAX_MCP_BODY_BYTES) {
+        write({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Message too large' } });
+        continue;
+      }
+      const line = lineBuf.toString('utf8').trim();
       if (line) void handleMessage(line);
     }
   }
 
   process.stdin.on('data', chunk => {
-    buffer = Buffer.concat([buffer, Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)]);
+    const part = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    if (buffer.length + part.length > MAX_MCP_BODY_BYTES + MAX_HEADER_BYTES) {
+      buffer = Buffer.alloc(0);
+      write({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Message too large' } });
+      return;
+    }
+    buffer = buffer.length === 0 ? part : Buffer.concat([buffer, part]);
     drainBuffer();
   });
   process.stdin.on('end', () => {
-    const trailing = buffer.toString('utf8').trim();
+    if (buffer.length > 0 && buffer.length <= MAX_MCP_BODY_BYTES) {
+      const trailing = buffer.toString('utf8').trim();
+      if (trailing && !/^(?:Content-Length|Content-Type)\s*:/i.test(trailing)) void handleMessage(trailing);
+    }
     buffer = Buffer.alloc(0);
-    if (trailing && !/^Content-Length:/i.test(trailing)) void handleMessage(trailing);
+    stdinClosed = true;
+    maybeExit();
+  });
+  process.stdin.on('close', () => {
     stdinClosed = true;
     maybeExit();
   });

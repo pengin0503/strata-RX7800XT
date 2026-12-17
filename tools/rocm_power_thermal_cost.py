@@ -16,6 +16,7 @@ import json
 import math
 import re
 import shutil
+from concurrent.futures import ThreadPoolExecutor
 import subprocess
 import sys
 from dataclasses import asdict, dataclass, field
@@ -571,27 +572,18 @@ def get_dry_run_samples() -> tuple[dict[str, Any], dict[str, Any]]:
 
 
 def collect_live_data(timeout: float = 10.0) -> tuple[list[GpuMetric], SensorsSummary]:
-    smi_proc = subprocess.run(
-        ["amd-smi", "metric", "--json"],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=timeout,
-        check=True,
-    )
-    sensors_proc = subprocess.run(
-        ["sensors", "-j"],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=timeout,
-        check=True,
-    )
-    gpus = parse_amd_smi_json(smi_proc.stdout)
-    nv_bin = shutil.which("nvidia-smi")
-    if nv_bin:
+    def _run_required(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+            check=True,
+        )
+
+    def _run_nv(nv_bin: str) -> str:
         try:
             nv_proc = subprocess.run(
                 [
@@ -606,10 +598,22 @@ def collect_live_data(timeout: float = 10.0) -> tuple[list[GpuMetric], SensorsSu
                 timeout=timeout,
                 check=False,
             )
-            if nv_proc.returncode == 0 and nv_proc.stdout.strip():
-                gpus.extend(parse_nvidia_smi_csv(nv_proc.stdout))
+            return nv_proc.stdout if nv_proc.returncode == 0 else ""
         except (OSError, subprocess.SubprocessError):
-            pass
+            return ""
+
+    nv_bin = shutil.which("nvidia-smi")
+    with ThreadPoolExecutor(max_workers=3 if nv_bin else 2) as pool:
+        smi_fut = pool.submit(_run_required, ["amd-smi", "metric", "--json"])
+        sensors_fut = pool.submit(_run_required, ["sensors", "-j"])
+        nv_fut = pool.submit(_run_nv, nv_bin) if nv_bin else None
+        smi_proc = smi_fut.result()
+        sensors_proc = sensors_fut.result()
+        nv_stdout = nv_fut.result() if nv_fut is not None else ""
+
+    gpus = parse_amd_smi_json(smi_proc.stdout)
+    if nv_stdout.strip():
+        gpus.extend(parse_nvidia_smi_csv(nv_stdout))
     return gpus, parse_sensors_json(sensors_proc.stdout)
 
 

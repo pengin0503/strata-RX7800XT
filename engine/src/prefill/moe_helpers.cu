@@ -270,10 +270,10 @@ void gather_native(const void* gate, const void* up, size_t gu_half_bytes, const
             (const uint4*) gate, na, (const uint4*) up, na, (uint4*) gu_dst, (const uint4*) down, nc, (uint4*) d_dst,
             (const uint4*) tail, (uint4*) tail_dst, nz);
     } else {
-        if (tail) cudaMemcpyAsync(tail_dst, tail, 16, cudaMemcpyDeviceToDevice, s);
+        if (tail) ck(cudaMemcpyAsync(tail_dst, tail, 16, cudaMemcpyDeviceToDevice, s), "gather_native tail");
         if (zero_bytes) {
-            cudaMemsetAsync((uint8_t*) gu_dst + 2 * gu_half_bytes, 0, zero_bytes, s);
-            cudaMemsetAsync((uint8_t*) d_dst + d_bytes, 0, zero_bytes, s);
+            ck(cudaMemsetAsync((uint8_t*) gu_dst + 2 * gu_half_bytes, 0, zero_bytes, s), "gather_native zero gu");
+            ck(cudaMemsetAsync((uint8_t*) d_dst + d_bytes, 0, zero_bytes, s), "gather_native zero d");
         }
         const int64_t na = (int64_t) gu_half_bytes, nc = (int64_t) d_bytes;
         const int64_t work = 2 * na + nc;

@@ -1391,14 +1391,16 @@ void launch_gr(const RdnaGr& m, cudaStream_t st, unsigned long long* sb, int si,
                     return;
                 }
             }
-            const int nb = m.a[0].up_fp16 ? fused_gr_safe_blocks<T, true, false, false>(dev)
-                                          : fused_gr_safe_blocks<T, false, false, false>(dev);
-            if (nb > 0) {
-                if (m.a[0].up_fp16) rdna_gr_bf16_fused<T, true><<<(unsigned)nb, TH, 0, st>>>(m);
-                else rdna_gr_bf16_fused<T, false><<<(unsigned)nb, TH, 0, st>>>(m);
-                if (m.a[0].q8_mixed != nullptr && m.a[0].q8_cnt == nullptr)
-                    rdna_gr_pack_rows<<<dim3(N / TH, T), TH, 0, st>>>(m);
-                return;
+            if (!use_exact && !compact) {
+                const int nb = m.a[0].up_fp16 ? fused_gr_safe_blocks<T, true, false, false>(dev)
+                                              : fused_gr_safe_blocks<T, false, false, false>(dev);
+                if (nb > 0) {
+                    if (m.a[0].up_fp16) rdna_gr_bf16_fused<T, true><<<(unsigned)nb, TH, 0, st>>>(m);
+                    else rdna_gr_bf16_fused<T, false><<<(unsigned)nb, TH, 0, st>>>(m);
+                    if (m.a[0].q8_mixed != nullptr && m.a[0].q8_cnt == nullptr)
+                        rdna_gr_pack_rows<<<dim3(N / TH, T), TH, 0, st>>>(m);
+                    return;
+                }
             }
             }
         }

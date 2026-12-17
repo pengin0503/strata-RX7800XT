@@ -7,7 +7,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -23,15 +23,25 @@ const base = { servers: {}, hasInstructionTools: false, hasCommandTools: false, 
 const adminRow = profile => JSON.stringify(entriesOf(profile)).includes('mcp-strata-admin');
 
 test('the setting is off by default, offered on Windows only, and reaches the agent only when on there', () => {
-  const make = (platform, state = {}) => { let saved = state; return createAgentTools({ read: () => saved, write: v => { saved = v; }, dataDir: mkdtempSync(join(tmpdir(), 'strata-admin-set-')), platform }); };
-  assert.deepEqual(make('win32').view().runAsAdmin, { enabled: false, available: true });
-  assert.equal(make('win32').profileView().runAsAdminEnabled, false, 'off unless the person turned it on');
-  const win = make('win32');
-  assert.deepEqual(win.update({ runAsAdmin: { enabled: true } }).runAsAdmin, { enabled: true, available: true });
-  assert.equal(win.profileView().runAsAdminEnabled, true);
-  assert.deepEqual(make('linux', { runAsAdmin: true }).view().runAsAdmin, { enabled: true, available: false });
-  assert.equal(make('linux', { runAsAdmin: true }).profileView().runAsAdminEnabled, false, 'never outside Windows');
-  assert.equal(make('win32', { runAsAdmin: 'yes' }).profileView().runAsAdminEnabled, false, 'only a real true turns it on');
+  const dirs = [];
+  const make = (platform, state = {}) => {
+    let saved = state;
+    const dataDir = mkdtempSync(join(tmpdir(), 'strata-admin-set-'));
+    dirs.push(dataDir);
+    return createAgentTools({ read: () => saved, write: v => { saved = v; }, dataDir, platform });
+  };
+  try {
+    assert.deepEqual(make('win32').view().runAsAdmin, { enabled: false, available: true });
+    assert.equal(make('win32').profileView().runAsAdminEnabled, false, 'off unless the person turned it on');
+    const win = make('win32');
+    assert.deepEqual(win.update({ runAsAdmin: { enabled: true } }).runAsAdmin, { enabled: true, available: true });
+    assert.equal(win.profileView().runAsAdminEnabled, true);
+    assert.deepEqual(make('linux', { runAsAdmin: true }).view().runAsAdmin, { enabled: true, available: false });
+    assert.equal(make('linux', { runAsAdmin: true }).profileView().runAsAdminEnabled, false, 'never outside Windows');
+    assert.equal(make('win32', { runAsAdmin: 'yes' }).profileView().runAsAdminEnabled, false, 'only a real true turns it on');
+  } finally {
+    for (const d of dirs) rmSync(d, { recursive: true, force: true });
+  }
 });
 
 test('the profile adds the tool server only when the setting is on', () => {

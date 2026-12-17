@@ -224,7 +224,10 @@ TqIsa tq_isa() {
 }
 
 bool tq_kernels_enabled() {
-    if (const char* e = std::getenv("STRATA_NO_TQ_KERNELS"); e != nullptr && std::atoi(e) != 0) return false;
+    if (const char* e = std::getenv("STRATA_NO_TQ_KERNELS"); e != nullptr && e[0] != '\0') {
+        char* end = nullptr;
+        if (std::strtol(e, &end, 10) != 0 && end != e) return false;
+    }
     // Every CPU runs them: the scalar kernel (baseline x86-64) where there is no AVX2.  A ggml built from upstream
     // has no vec_dot for the trellis types to fall back to, so a CPU without AVX2 must not be sent there.
     return true;

@@ -824,10 +824,14 @@ struct NumaComplementPlacement {
                 for (uint64_t at = std::max(it->first, lo); at < std::min(it->second, hi); at += 4096)
                     ((volatile uint8_t*) arena)[at] = 0;
         };
-        // CBA: a failed spawn terminates; fall back to an unpinned touch if it ever happens
-        std::thread a(touch, 0), b(touch, 1);
-        a.join();
-        b.join();
+        std::thread a, b;
+        bool spawned_a = false, spawned_b = false;
+        try { a = std::thread(touch, 0); spawned_a = true; } catch (const std::exception&) {}
+        try { b = std::thread(touch, 1); spawned_b = true; } catch (const std::exception&) {}
+        if (!spawned_a) touch(0);
+        if (!spawned_b) touch(1);
+        if (a.joinable()) a.join();
+        if (b.joinable()) b.join();
         size_t c[2];            // the pages no slice holds, as the default loop touches them
         for (int k = 0; k < 2; ++k) {
             auto it = std::partition_point(ranges[k].begin(), ranges[k].end(),

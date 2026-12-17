@@ -195,6 +195,7 @@ test('llm-shape.mjs guards boolean maxTokens, invalid IPv4, JSON.parse("null"), 
     const res = await fetch(`http://127.0.0.1:${port}/proxy@evil.example/v1/chat/completions`, { method: 'POST', body: '{}' });
     assert.equal(res.status, 400);
   } finally {
+    server.closeAllConnections?.();
     await new Promise(r => server.close(r));
   }
 });

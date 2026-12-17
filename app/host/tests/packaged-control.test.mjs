@@ -189,6 +189,18 @@ function packagedFixture({ engineUsable = true, updater = null, repair = false, 
   return { native, calls, saved, tunedConfigs, spawned, others, rpc, setStatus: v => { statusAnswer = v; }, setMetricsDown: v => { metricsDown = v; }, setHealthDown: v => { healthDown = v; }, failStart: (v, times = Infinity) => { startFailure = v; startFailureLeft = times; }, catalog, hardware, install, root, cleanup: () => { if (earlierInstallEnv === undefined) delete process.env.STRATA_INSTALL_DIR; else process.env.STRATA_INSTALL_DIR = earlierInstallEnv; rmSync(root, { recursive: true, force: true }); } };
 }
 const finish = async (native, id) => { for (let i = 0; i < 400; i++) { const job = native.state().jobs.find(j => j.id === id); if (job.state !== 'running') return job; await new Promise(r => setTimeout(r, 10)); } throw new Error('job did not finish'); };
+const withFastTimers = async (fn, scale = 0.04) => {
+  const origSetTimeout = globalThis.setTimeout;
+  globalThis.setTimeout = (cb, ms, ...args) => {
+    const delay = typeof ms === 'number' && ms >= 100 ? Math.max(15, Math.round(ms * scale)) : ms;
+    return origSetTimeout(cb, delay, ...args);
+  };
+  try {
+    return await fn();
+  } finally {
+    globalThis.setTimeout = origSetTimeout;
+  }
+};
 
 test('packaged: models come from Control, no python, git or engine process is started by the host', async () => {
   const f = packagedFixture();
@@ -270,7 +282,7 @@ test('packaged: no engine for this PC is the notice, and nothing is started', as
   } finally { await f.native.close(); f.cleanup(); }
 });
 
-test('packaged: the user can download and prepare a model: the plan and the install job go to the bundled installer, the engine is not touched', async () => {
+test('packaged: the user can download and prepare a model: the plan and the install job go to the bundled installer, the engine is not touched', () => withFastTimers(async () => {
   const f = packagedFixture();
   try {
     await f.native.refresh(true);
@@ -288,7 +300,7 @@ test('packaged: the user can download and prepare a model: the plan and the inst
     assert.equal(f.others().length, 0, 'the host starts no pip, git, python of its own or engine');
     assert.equal(f.calls.filter(c => ['saveProfile', 'start'].includes(c[0])).length, 0, 'installing does not start an engine');
   } finally { await f.native.close(); f.cleanup(); }
-});
+}));
 
 test('packaged: the installer works in a folder the app can write, never in the read-only bundle', async () => {
   const f = packagedFixture();
@@ -464,11 +476,11 @@ test('packaged: a ready instance whose engine stopped answering is marked stoppe
     assert.equal(job.state, 'done', job.error);
     f.setMetricsDown(true);
     f.setStatus({ ok: true, state: 'ready' });                       // busy, not gone
-    await new Promise(r => setTimeout(r, 5200));
+    for (let i = 0; i < 3; i++) await f.native.poll();
     assert.equal(f.native.state().instances[0].status, 'ready');
     assert.equal(f.native.state().instances[0].phase, 'unavailable');
     f.setStatus({ ok: true, state: 'stopped' });                     // the owner left with its engine
-    await new Promise(r => setTimeout(r, 2600));
+    await f.native.poll();
     const instance = f.native.state().instances[0];
     assert.equal(instance.status, 'error');
     assert.match(instance.error, /Engine stopped/);
@@ -530,7 +542,7 @@ test('packaged: a local GGUF folder is checked by Control, then installed from w
   } finally { await f.native.close(); f.cleanup(); }
 });
 
-test('packaged: the install job also fetches the engine through Control (merge of the model progress and the engine step); a failed engine keeps the model and says so', async () => {
+test('packaged: the install job also fetches the engine through Control (merge of the model progress and the engine step); a failed engine keeps the model and says so', () => withFastTimers(async () => {
   const report = { engine: { status: 'install', offered: { version: '0.1.46' }, download_bytes: 5e8 } };
   const f = packagedFixture({ engineUsable: false, updater: { report, async update(options) {
     options.onEvent({ event: 'progress', phase: 'download', percent: 50, done: 2.5e8, total: 5e8 });
@@ -554,9 +566,9 @@ test('packaged: the install job also fetches the engine through Control (merge o
     assert.equal(job.result.install.engine.state, 'failed');
     assert.doesNotMatch(job.summary, /http|ConnectionReset|bytes/);
   } finally { await g.native.close(); g.cleanup(); }
-});
+}));
 
-test('#6875: picking a model (a download, or adopting files the person already has) never fetches a newer engine over the one the person chose in Settings', async () => {
+test('#6875: picking a model (a download, or adopting files the person already has) never fetches a newer engine over the one the person chose in Settings', () => withFastTimers(async () => {
   const chosen = { engine: { status: 'available', installed: { version: '0.1.63' }, offered: { version: '0.1.66' }, download_bytes: 5e8, pinned: '0.1.63-windows-x86_64-cuda-cuda13' } };
   const f = packagedFixture({ engineUsable: true, updater: { report: chosen, async update() { throw new Error('the engine updater must not run for a chosen engine'); } } });
   try {
@@ -578,9 +590,9 @@ test('#6875: picking a model (a download, or adopting files the person already h
     assert.equal(job.state, 'done', job.error);
     assert.deepEqual(g.calls.filter(c => c[0] === 'update'), [['update', true, false]]);
   } finally { await g.native.close(); g.cleanup(); }
-});
+}));
 
-test('packaged: a model install that fails does not cancel the engine download it started (DL99: a retry would fail the same way again)', async () => {
+test('packaged: a model install that fails does not cancel the engine download it started (DL99: a retry would fail the same way again)', () => withFastTimers(async () => {
   const report = { engine: { status: 'install', offered: { version: '0.1.46' }, download_bytes: 5e8 } };
   const seen = { finished: false, aborted: null };
   const f = packagedFixture({ engineUsable: false,
@@ -600,9 +612,9 @@ test('packaged: a model install that fails does not cancel the engine download i
     assert.equal(seen.aborted, false, 'the engine download was not cancelled');
     assert.equal(job.result.install.engine.state, 'done');
   } finally { await f.native.close(); f.cleanup(); }
-});
+}));
 
-test('packaged: with no engine on the PC yet, the engine is installed before setup starts (setup takes the picture reader from it; Qwen3.6 came up text-only)', async () => {
+test('packaged: with no engine on the PC yet, the engine is installed before setup starts (setup takes the picture reader from it; Qwen3.6 came up text-only)', () => withFastTimers(async () => {
   const report = { engine: { status: 'install', offered: { version: '0.1.60' }, download_bytes: 7e8 } };
   const seen = { installsWhenEngineDone: null };
   let f;
@@ -629,9 +641,9 @@ test('packaged: with no engine on the PC yet, the engine is installed before set
     assert.equal(job.state, 'done', job.error);
     assert.equal(g.calls.filter(c => c[0] === 'update').length, 0, 'a current engine is not fetched');
   } finally { await g.native.close(); g.cleanup(); }
-});
+}));
 
-test('packaged: Stop still cancels the engine download of an install', async () => {
+test('packaged: Stop still cancels the engine download of an install', () => withFastTimers(async () => {
   const report = { engine: { status: 'install', offered: { version: '0.1.46' }, download_bytes: 5e8 } };
   const seen = { aborted: null };
   const f = packagedFixture({ engineUsable: false,
@@ -652,7 +664,7 @@ test('packaged: Stop still cancels the engine download of an install', async () 
     assert.equal(seen.aborted, true);
     await new Promise(r => setTimeout(r, 2000));             // the install loop's 1.5 s wait ends and it returns before the folder goes
   } finally { await f.native.close(); f.cleanup(); }
-});
+}));
 
 test('packaged: the app default of several requests at once and the memory retry share ONE second try, never two', async () => {
   const f = packagedFixture(); f.hardware.gpus[0].vram_gb = 48;
@@ -746,7 +758,7 @@ test('the app never adopts an older command-line install: Control is always told
     await f.native.refresh(true);
     const asked = f.calls.filter(c => c[0] === 'installedModels').map(c => c[1]);
     assert.ok(asked.length > 0 && asked.every(dir => dir === f.install || (dir && dir.toLowerCase() === f.install.toLowerCase())), `Control was asked about ${JSON.stringify(asked)}`);
-  } finally { f.cleanup(); }
+  } finally { await f.native.close(); f.cleanup(); }
   const env = controlEnvironment({ dir: '/c' }, { env: { APPDATA: '/old/appdata' }, components: join(tmpdir(), 'Strata', 'components') });
   assert.equal(env.STRATA_SETTINGS_FILE, join(tmpdir(), 'Strata', 'app-settings.json'));
 });
@@ -833,7 +845,7 @@ function watchedInstaller({ startMs = 250, cancelIgnored = 0 } = {}) {
 }
 const startSeen = async f => { for (let i = 0; i < 300; i++) { if (f.rpc.some(c => c.name === 'strata_install' && c.arguments.confirm)) return; await new Promise(r => setTimeout(r, 10)); } throw new Error('the install start was not sent'); };
 
-test('quit while the install is still starting: the cancel waits for the start, then stops the job it launched (it ran on after the app had gone)', async () => {
+test('quit while the install is still starting: the cancel waits for the start, then stops the job it launched (it ran on after the app had gone)', () => withFastTimers(async () => {
   const w = watchedInstaller();
   const f = packagedFixture({ rpcHook: w.rpcHook });
   try {
@@ -847,7 +859,7 @@ test('quit while the install is still starting: the cancel waits for the start, 
     assert.ok(w.state.cancels.at(-1) === true || w.state.cancels.includes(true), 'a cancel reached the job after it was launched');
     assert.notEqual(f.native.state().jobs.find(j => j.id === id)?.state, 'running');
   } finally { f.cleanup(); }
-});
+}));
 
 test('quit while the engine or a drafter is being downloaded for the job: the download is told to stop (the job\'s engineAbort), and what Control still runs is ended', async () => {
   let seenSignal = null;
@@ -885,7 +897,7 @@ test('quit: a cancel that did not take is repeated until the installer says no i
   } finally { f.cleanup(); }
 });
 
-test('packaged: installing Hy4-Flash skips the Qwen strata-engine update step so fresh installs and 0.2.17->0.2.18 upgrades never race update_lock', async () => {
+test('packaged: installing Hy4-Flash skips the Qwen strata-engine update step so fresh installs and 0.2.17->0.2.18 upgrades never race update_lock', () => withFastTimers(async () => {
   for (const engineUsable of [false, true]) {
     const f = packagedFixture({
       engineUsable,
@@ -901,4 +913,4 @@ test('packaged: installing Hy4-Flash skips the Qwen strata-engine update step so
       assert.equal(f.calls.some(c => c[0] === 'updateCheck' || c[0] === 'update'), false, `engineUsable=${engineUsable}: updateCheck/update must not be called`);
     } finally { await f.native.close(); f.cleanup(); }
   }
-});
+}));

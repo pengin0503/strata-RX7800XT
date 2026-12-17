@@ -123,33 +123,50 @@ def check_needle_recall(responses: Dict[str, str]) -> Tuple[int, int]:
     return passed, len(NEEDLE_SPECS)
 
 
+def _require(cond: bool, msg: str) -> None:
+    if not cond:
+        raise AssertionError(msg)
+
+
 def run_self_test(json_only: bool = False) -> None:
-    assert SAFE_HIP_CAP_MIB == 14848
+    _require(SAFE_HIP_CAP_MIB == 14848, "SAFE_HIP_CAP_MIB mismatch")
     ref = [{"a": -0.1, "b": -2.5}, {"x": -0.05, "y": -3.1}]
     exact = evaluate_kld_gate(ref, ref, quant="IQ3_S")
-    assert exact["mean_kld"] == 0.0 and exact["top1_parity"] == 1.0 and exact["tier"] == "GOLD" and exact["pass_warn"]
+    _require(
+        exact["mean_kld"] == 0.0 and exact["top1_parity"] == 1.0 and exact["tier"] == "GOLD" and bool(exact["pass_warn"]),
+        f"exact KLD self-test failed: {exact}",
+    )
 
     near = [{"a": -0.12, "b": -2.4}, {"x": -0.06, "y": -3.0}]
     res_near = evaluate_kld_gate(ref, near, quant="IQ3_S")
-    assert res_near["pass_warn"] and res_near["pass_hard"] and res_near["top1_parity"] == 1.0
+    _require(
+        bool(res_near["pass_warn"]) and bool(res_near["pass_hard"]) and res_near["top1_parity"] == 1.0,
+        f"near KLD self-test failed: {res_near}",
+    )
 
     bad = [{"a": -1.2, "b": -0.4}, {"x": -1.5, "y": -0.3}]
     res_bad = evaluate_kld_gate(ref, bad, quant="IQ3_S")
-    assert res_bad["tier"] == "REJECT" and not res_bad["pass_hard"]
+    _require(res_bad["tier"] == "REJECT" and not res_bad["pass_hard"], f"bad KLD self-test failed: {res_bad}")
 
     res_iq2 = evaluate_kld_gate(ref, ref, quant="UD-IQ2_XXS")
-    assert res_iq2["tier"] == "REJECT_IQ2_BLOCKED" and res_iq2["iq2_blocked"] and not res_iq2["pass_hard"]
+    _require(
+        res_iq2["tier"] == "REJECT_IQ2_BLOCKED" and bool(res_iq2["iq2_blocked"]) and not res_iq2["pass_hard"],
+        f"IQ2 block self-test failed: {res_iq2}",
+    )
 
-    assert audit_ja_leakage("RX 7800 XTの定格環境でStrata Balancedを安定運用します。") == []
+    _require(
+        audit_ja_leakage("RX 7800 XTの定格環境でStrata Balancedを安定運用します。") == [],
+        "clean JA text triggered false-positive leakage",
+    )
     leaks = audit_ja_leakage("これは测试であり、没有問題、한국어混入。")
-    assert {"hangul", "zh_bigram"} <= {h["type"] for h in leaks}
+    _require({"hangul", "zh_bigram"} <= {h["type"] for h in leaks}, f"expected hangul+zh_bigram leaks, got {leaks}")
 
     ok, total = check_needle_recall({
         "64K@10%": "検証コードは Q4-ALPHA-7913 です。",
         "96K@50%": "Q4-MID-4826",
         "128K@90%": "答え: Q4-OMEGA-9051",
     })
-    assert ok == 3 and total == 3
+    _require(ok == 3 and total == 3, f"needle recall self-test failed: {ok}/{total}")
 
     if json_only:
         print(json.dumps({

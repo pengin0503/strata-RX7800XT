@@ -191,10 +191,20 @@ export function createLocalRlhfStore(dataDir) {
     }
   }
 
+  let settingsSaveSeq = 0;
   function saveSettings(settings) {
     const normalized = normalizeLocalRlhfSettings(settings);
     const payload = `${JSON.stringify(normalized, null, 2)}\n`;
-    writeWithDirRetry(() => fs.writeFileSync(settingsPath, payload, 'utf8'));
+    writeWithDirRetry(() => {
+      const tmpPath = `${settingsPath}.${process.pid}.${Date.now()}.${++settingsSaveSeq}.tmp`;
+      try {
+        fs.writeFileSync(tmpPath, payload, 'utf8');
+        fs.renameSync(tmpPath, settingsPath);
+      } catch (err) {
+        try { fs.rmSync(tmpPath, { force: true }); } catch { /* ignore */ }
+        throw err;
+      }
+    });
     const st = safeStat(settingsPath);
     if (st) {
       cachedSettings = normalized;
@@ -591,9 +601,24 @@ export function createLocalRlhfHandler(opts = {}) {
       }
 
       if (typeof opts.verifierBin === 'string' && opts.verifierBin.length > 0 && !opts.verifierBin.includes('\0')) {
-        const args = Array.isArray(body.args)
-          ? body.args.map((a) => String(a))
-          : [];
+        if (body.args !== undefined && !Array.isArray(body.args)) {
+          sendJson(res, 400, { ok: false, reason: 'invalid_verifier_args' });
+          return true;
+        }
+        const rawArgs = Array.isArray(body.args) ? body.args : [];
+        if (rawArgs.length > 64) {
+          sendJson(res, 400, { ok: false, reason: 'invalid_verifier_args' });
+          return true;
+        }
+        const args = [];
+        for (const a of rawArgs) {
+          const s = String(a);
+          if (s.includes('\0') || s.length > 4096) {
+            sendJson(res, 400, { ok: false, reason: 'invalid_verifier_args' });
+            return true;
+          }
+          args.push(s);
+        }
         const result = await runCommandVerifier(
           opts.verifierBin,
           args,
@@ -650,12 +675,28 @@ export function createLocalRlhfHandler(opts = {}) {
         return true;
       }
 
-      const adapterId =
-        typeof body.adapterId === 'string' &&
-        body.adapterId.trim().length > 0 &&
-        !body.adapterId.includes('\0')
-          ? body.adapterId.trim()
-          : `local-rlhf-${Date.now()}-${randomBytes(4).toString('hex')}`;
+      let adapterId;
+      if (body.adapterId !== undefined && body.adapterId !== null && body.adapterId !== '') {
+        if (typeof body.adapterId !== 'string') {
+          sendJson(res, 400, { ok: false, reason: 'invalid_adapter_id' });
+          return true;
+        }
+        const trimmedId = body.adapterId.trim();
+        if (
+          trimmedId.length === 0 ||
+          trimmedId.length > 200 ||
+          trimmedId.includes('\0') ||
+          trimmedId.includes('/') ||
+          trimmedId.includes('\\') ||
+          trimmedId.includes('..')
+        ) {
+          sendJson(res, 400, { ok: false, reason: 'invalid_adapter_id' });
+          return true;
+        }
+        adapterId = trimmedId;
+      } else {
+        adapterId = `local-rlhf-${Date.now()}-${randomBytes(4).toString('hex')}`;
+      }
       store.updateSettings({ activeAdapter: adapterId });
       sendJson(res, 200, {
         ok: true,

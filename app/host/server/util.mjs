@@ -50,7 +50,19 @@ export function requestUrl(req) {
       if (!base.host || base.username || base.password || base.search || base.hash || base.pathname !== '/') return null;
       authority = host;
     }
-    return new URL(req.url ?? '/', `http://${authority}`);
+    const rawUrl = req.url ?? '/';
+    if (
+      typeof rawUrl !== 'string'
+      || !rawUrl.startsWith('/')
+      || rawUrl.startsWith('//')
+      || rawUrl.includes('\0')
+      || /%00/i.test(rawUrl)
+      || rawUrl.includes('\\')
+    ) return null;
+    const base = new URL(`http://${authority}`);
+    const parsed = new URL(rawUrl, base);
+    if (parsed.host !== base.host) return null;
+    return parsed;
   } catch {
     return null;
   }

@@ -3,6 +3,7 @@
 #include "strata/core/phase_sampling.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <vector>
 
@@ -44,10 +45,15 @@ struct SpecSampling {
 // must not enter the caller's committed sequence before verification.
 inline void apply_pen_window(float* lg, int V, const SpecSampling& q, const int* seq_data, int seq_n, const int* extra_data, int extra_n, std::vector<int>& scratch) {
     if (!lg || V <= 0 || q.pen_last_n == 0 || !q.has_penalty()) return;
-    const int total_n = seq_n + extra_n;
-    int lo = q.pen_last_n < 0 ? 0 : std::max(0, total_n - q.pen_last_n);
-    if (q.pen_from >= 0) lo = std::max(lo, std::min(q.pen_from, total_n));
-    const int total_window = total_n - lo;
+    if (seq_n < 0 || extra_n < 0 || (seq_n > 0 && !seq_data) || (extra_n > 0 && !extra_data)) return;
+    const bool use_repeat = std::isfinite(q.pen_repeat) && q.pen_repeat > 0.0f && q.pen_repeat != 1.0f;
+    const float pen_freq = std::isfinite(q.pen_freq) ? q.pen_freq : 0.0f;
+    const float pen_present = std::isfinite(q.pen_present) ? q.pen_present : 0.0f;
+    if (!use_repeat && pen_freq == 0.0f && pen_present == 0.0f) return;
+    const int64_t total_n = static_cast<int64_t>(seq_n) + static_cast<int64_t>(extra_n);
+    int64_t lo = q.pen_last_n < 0 ? 0 : std::max<int64_t>(0, total_n - static_cast<int64_t>(q.pen_last_n));
+    if (q.pen_from >= 0) lo = std::max<int64_t>(lo, std::min<int64_t>(q.pen_from, total_n));
+    const int64_t total_window = total_n - lo;
     if (total_window <= 0) return;
 
     // Fast path for common small-to-medium penalty windows (<= 256 tokens):
@@ -75,26 +81,26 @@ inline void apply_pen_window(float* lg, int V, const SpecSampling& q, const int*
             ++counts[slot];
         };
 
-        for (int i = lo; i < seq_n; ++i) insert_tok(seq_data[i]);
-        const int extra_lo = std::max(lo, seq_n) - seq_n;
-        for (int i = extra_lo; i < extra_n; ++i) insert_tok(extra_data[i]);
+        for (int64_t i = lo; i < seq_n; ++i) insert_tok(seq_data[i]);
+        const int64_t extra_lo = std::max<int64_t>(lo, seq_n) - seq_n;
+        for (int64_t i = extra_lo; i < extra_n; ++i) insert_tok(extra_data[i]);
 
         for (int u = 0; u < n_used; ++u) {
             const uint16_t slot = used_slots[u];
             float& x = lg[keys[slot]];
-            if (q.pen_repeat != 1.0f) x = x > 0 ? x / q.pen_repeat : x * q.pen_repeat;
-            x -= q.pen_freq * static_cast<float>(counts[slot]) + q.pen_present;
+            if (use_repeat) x = x > 0 ? x / q.pen_repeat : x * q.pen_repeat;
+            x -= pen_freq * static_cast<float>(counts[slot]) + pen_present;
         }
         return;
     }
 
     scratch.clear();
-    for (int i = lo; i < seq_n; ++i) {
+    for (int64_t i = lo; i < seq_n; ++i) {
         const int tok = seq_data[i];
         if (tok >= 0 && tok < V) scratch.push_back(tok);
     }
-    const int extra_lo = std::max(lo, seq_n) - seq_n;
-    for (int i = extra_lo; i < extra_n; ++i) {
+    const int64_t extra_lo = std::max<int64_t>(lo, seq_n) - seq_n;
+    for (int64_t i = extra_lo; i < extra_n; ++i) {
         const int tok = extra_data[i];
         if (tok >= 0 && tok < V) scratch.push_back(tok);
     }
@@ -103,8 +109,8 @@ inline void apply_pen_window(float* lg, int V, const SpecSampling& q, const int*
         size_t b = a;
         while (b < scratch.size() && scratch[b] == scratch[a]) ++b;
         float& x = lg[scratch[a]];
-        if (q.pen_repeat != 1.0f) x = x > 0 ? x / q.pen_repeat : x * q.pen_repeat;
-        x -= q.pen_freq * static_cast<float>(b - a) + q.pen_present;
+        if (use_repeat) x = x > 0 ? x / q.pen_repeat : x * q.pen_repeat;
+        x -= pen_freq * static_cast<float>(b - a) + pen_present;
         a = b;
     }
 }

@@ -294,6 +294,9 @@ const RED_COMMAND_RULES = Object.freeze([
   { id: 'command_substitution', re: /(?:\$\(|`|[<>]\()/ },
   { id: 'raw_dd_write', re: /\bdd\b[^\n;&|]*\bof=/i },
   { id: 'lolbin_download', re: /\b(?:certutil(?:\.exe)?\s+[^\n;&|]*-urlcache|bitsadmin(?:\.exe)?\s+[^\n;&|]*\/transfer)\b/i },
+  { id: 'node_eval_or_preload', re: /\bnode\b[^\n;&|]*\s(?:-e|--eval|-p|--print|-r|--require|--import)(?:=|\s|$)/i },
+  { id: 'git_diff_output_write', re: /\bgit\s+diff\b[^\n;&|]*\s--output(?:=|\s|$)/i },
+  { id: 'rg_preprocessor_exec', re: /\brg\b[^\n;&|]*\s--(?:pre|pre-glob|hostname-bin)(?:=|\s|$)/i },
 ]);
 
 const AMBER_COMMAND_RULES = Object.freeze([

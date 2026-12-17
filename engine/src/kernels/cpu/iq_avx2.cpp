@@ -169,8 +169,10 @@ inline float hsum8(__m256 v) {
 int prefetch_distance() {
     const char* v = std::getenv("STRATA_IQ_PREFETCH");
     if (!v || !*v) return 2048;
-    const int d = std::atoi(v);
-    return d < 0 ? 0 : (d > 65536 ? 65536 : d);
+    char* end = nullptr;
+    const long d = std::strtol(v, &end, 10);
+    if (end == v) return 2048;
+    return d < 0 ? 0 : (d > 65536 ? 65536 : static_cast<int>(d));
 }
 
 // Dual-level Zen 5 L1D (48 KiB) + L2 (1 MiB) software prefetch.

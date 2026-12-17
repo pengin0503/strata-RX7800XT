@@ -71,10 +71,10 @@ inline bool env_set_ne0(const char* k) noexcept { const char* v = std::getenv(k)
 inline bool env_set_nonempty_ne0(const char* k) noexcept { const char* v = std::getenv(k); return v != nullptr && v[0] != '\0' && v[0] != '0'; }
 inline bool env_default_on(const char* k) noexcept { const char* v = std::getenv(k); return v == nullptr || v[0] != '0'; }
 inline bool env_flag_nonzero(const char* k) noexcept { const char* v = std::getenv(k); return v != nullptr && parse_int(v, 0) != 0; }
-inline bool env_flag_default_on(const char* k) noexcept { const char* v = std::getenv(k); return v == nullptr || parse_int(v, 0) != 0; }
-inline int env_int(const char* k, int def) noexcept { const char* v = std::getenv(k); return v != nullptr ? parse_int(v, 0) : def; }
-inline int64_t env_i64(const char* k, int64_t def) noexcept { const char* v = std::getenv(k); return v != nullptr ? parse_i64(v, 0) : def; }
-inline double env_double(const char* k, double def) noexcept { const char* v = std::getenv(k); return v != nullptr ? parse_double(v, 0.0) : def; }
+inline bool env_flag_default_on(const char* k) noexcept { const char* v = std::getenv(k); return v == nullptr || parse_int(v, 1) != 0; }
+inline int env_int(const char* k, int def) noexcept { const char* v = std::getenv(k); return v != nullptr ? parse_int(v, def) : def; }
+inline int64_t env_i64(const char* k, int64_t def) noexcept { const char* v = std::getenv(k); return v != nullptr ? parse_i64(v, def) : def; }
+inline double env_double(const char* k, double def) noexcept { const char* v = std::getenv(k); return v != nullptr ? parse_double(v, def) : def; }
 
 // ---- Dynamic STRATA_* environment settings (evaluated freshly per call) ----
 

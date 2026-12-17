@@ -548,7 +548,10 @@ def _percentile(sorted_vals: Sequence[float], q: float) -> float:
         return 0.0
     if n == 1:
         return float(sorted_vals[0])
-    pos = q * (n - 1)
+    if not math.isfinite(q):
+        raise ValueError(f"percentile quantile must be finite, got {q!r}")
+    q_clamped = 0.0 if q < 0.0 else (1.0 if q > 1.0 else q)
+    pos = q_clamped * (n - 1)
     lo = int(math.floor(pos))
     hi = int(math.ceil(pos))
     if lo == hi:
@@ -579,11 +582,23 @@ def _bootstrap_intervals(series, *, resamples, seed, ci_level, stat_fn=statistic
         return tuple((float(samples[0]),) * 2 if n else (0.0, 0.0)
                      for samples in series)
     rng = random.Random(seed)
+    randrange = rng.randrange
     draws = [[] for _ in series]
-    for _ in range(max(1, resamples)):
-        indices = [rng.randrange(n) for _ in range(n)]
-        for samples, stats in zip(series, draws, strict=True):
-            stats.append(float(stat_fn([samples[i] for i in indices])))
+    use_fast_mean = stat_fn is statistics.mean
+    fsum = math.fsum
+    inv_n = 1.0 / n
+    pairs = tuple(zip(series, draws, strict=True))
+    n_resamples = max(1, resamples)
+    if use_fast_mean:
+        for _ in range(n_resamples):
+            indices = [randrange(n) for _ in range(n)]
+            for samples, stats in pairs:
+                stats.append(fsum(samples[i] for i in indices) * inv_n)
+    else:
+        for _ in range(n_resamples):
+            indices = [randrange(n) for _ in range(n)]
+            for samples, stats in pairs:
+                stats.append(float(stat_fn([samples[i] for i in indices])))
     alpha = max(0.0, min(1.0, 1.0 - ci_level)) / 2.0
     for stats in draws:
         stats.sort()
@@ -592,7 +607,11 @@ def _bootstrap_intervals(series, *, resamples, seed, ci_level, stat_fn=statistic
 
 def _estimate_linear_drift_slope(trials: Sequence[TrialMetrics]) -> float:
     """Estimate linear throughput drift (tok/s per trial) from Arm A trials alone."""
-    a_points = [(float(t.trial_index), float(t.decode_tok_s)) for t in trials if t.arm == "A"]
+    a_points = [
+        (float(t.trial_index), float(t.decode_tok_s))
+        for t in trials
+        if t.arm == "A" and math.isfinite(t.decode_tok_s)
+    ]
     if len(a_points) < 2:
         return 0.0
     mean_x = sum(x for x, _ in a_points) / len(a_points)

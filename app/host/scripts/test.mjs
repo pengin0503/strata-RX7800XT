@@ -2,8 +2,9 @@
 /** Enumerate test files explicitly so npm test works without shell glob expansion. */
 import {readdirSync} from 'node:fs';
 import {spawn} from 'node:child_process';
-import {resolve} from 'node:path';
-const root=resolve(import.meta.dirname,'..');
+import {dirname,resolve} from 'node:path';
+import {fileURLToPath} from 'node:url';
+const root=resolve(dirname(fileURLToPath(import.meta.url)),'..');
 /* Relative to the host folder, where node runs (cwd below): the command line must not grow with the length of the checkout's own path. 337 absolute paths in a worktree
    with a long name were 34,272 characters against Windows' 32,767 and the spawn failed with ENAMETOOLONG; relative, the line is about 12,000 wherever the checkout is. */
 const files=readdirSync(resolve(root,'tests')).filter(name=>name.endsWith('.test.mjs')).sort().map(name=>`tests/${name}`);
@@ -20,6 +21,11 @@ const env={...process.env,HOME:home,USERPROFILE:home,STRATA_HOME:home,STRATA_SET
 if(process.platform==='win32'&&env.PSModulePath){const ps7=p=>{const l=p.toLowerCase().replace(/\//g,'\\');return l.includes('\\powershell\\')&&!l.includes('\\windowspowershell\\');};env.PSModulePath=env.PSModulePath.split(';').filter(p=>p&&!ps7(p)).join(';');}
 /* A test that never finishes fails after STRATA_TEST_TIMEOUT_MS (default 10 minutes) instead of holding the whole run for ever; extra arguments (a reporter, --test-name-pattern) go to node --test. */
 const timeout=Number(process.env.STRATA_TEST_TIMEOUT_MS)||600000;
-const child=spawn(process.execPath,['--test',`--test-timeout=${timeout}`,...process.argv.slice(2),...files],{cwd:root,stdio:'inherit',env});
-child.on('error',error=>{console.error(error.message);process.exitCode=1;});
-child.on('exit',(code,signal)=>{process.exitCode=code??(signal?1:0);});
+const [nodeMajor,nodeMinor]=process.versions.node.split('.').map(Number);
+const supportsTestTimeout=nodeMajor>20||(nodeMajor===20&&nodeMinor>=11);
+const testArgs=['--test',...(supportsTestTimeout?[`--test-timeout=${timeout}`]:[]),...process.argv.slice(2),...files];
+const child=spawn(process.execPath,testArgs,{cwd:root,stdio:'inherit',env});
+const fallbackTimer=!supportsTestTimeout&&timeout>0?setTimeout(()=>{child.kill('SIGTERM');process.exitCode=1;},timeout):null;
+fallbackTimer?.unref();
+child.on('error',error=>{if(fallbackTimer)clearTimeout(fallbackTimer);console.error(error.message);process.exitCode=1;});
+child.on('exit',(code,signal)=>{if(fallbackTimer)clearTimeout(fallbackTimer);process.exitCode=code??(signal?1:0);});

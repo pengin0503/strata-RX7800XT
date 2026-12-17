@@ -3,10 +3,14 @@ namespace {
 inline uint64_t pin_complement_wddm_reserve_bytes() noexcept {
     const char* r = std::getenv("STRATA_WDDM_SHARED_RESERVE_MIB");
     uint64_t mib = 2048ull;
-    if (r != nullptr && *r != '\0') {
+    if (r != nullptr && *r != '\0' && *r != '-') {
         char* end = nullptr;
+        errno = 0;
         const unsigned long long parsed = std::strtoull(r, &end, 10);
-        if (end != r) mib = (uint64_t) parsed;
+        if (end != r && *end == '\0' && errno != ERANGE) {
+            constexpr uint64_t kMaxMib = (std::numeric_limits<uint64_t>::max)() >> 20;
+            mib = (uint64_t) parsed > kMaxMib ? kMaxMib : (uint64_t) parsed;
+        }
     }
     return mib << 20;
 }

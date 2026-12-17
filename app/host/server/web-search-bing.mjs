@@ -36,7 +36,7 @@ function isPrivateIpv4(host) {
   return false;
 }
 
-function isPublicHttpUrl(url) {
+export function isPublicHttpUrl(url) {
   if (!/^https?:$/.test(url.protocol)) return false;
   if (url.username || url.password) return false;
   const host = url.hostname.toLowerCase().replace(/^\[|\]$/g, '');

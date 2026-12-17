@@ -296,9 +296,16 @@ public:
             return false;
         }
         if (patch_data != nullptr && patch_len > 0) {
-            if (patch_offset > static_cast<size_t>(std::numeric_limits<long>::max()) ||
-                std::fseek(fp_, static_cast<long>(patch_offset), SEEK_SET) != 0 ||
-                std::fwrite(patch_data, 1, patch_len, fp_) != patch_len) {
+#if defined(_WIN32)
+            const bool seek_ok =
+                patch_offset <= static_cast<size_t>((std::numeric_limits<__int64>::max)()) &&
+                _fseeki64(fp_, static_cast<__int64>(patch_offset), SEEK_SET) == 0;
+#else
+            const bool seek_ok =
+                patch_offset <= static_cast<size_t>((std::numeric_limits<long>::max)()) &&
+                std::fseek(fp_, static_cast<long>(patch_offset), SEEK_SET) == 0;
+#endif
+            if (!seek_ok || std::fwrite(patch_data, 1, patch_len, fp_) != patch_len) {
                 err = "cannot seal header of " + tmp_path_.string();
                 abort();
                 return false;
@@ -1804,6 +1811,10 @@ bool ConversationDisk::enqueue(SavedConversation&& image, const char* why, std::
             cv_.wait(lk, [&] { return queue_.empty() && !in_flight_.has_value(); });
             if (!conversation_queue_takes(queued_bytes_, est_bytes, options_.queue_budget)) sync_fallback = true;
         }
+        if (stop_ || !enabled_.load(std::memory_order_acquire)) {
+            error = "conversation disk is closed";
+            return false;
+        }
         if (!sync_fallback) {
             const uint64_t job_id = next_job_id_++;
             PendingJob job;
@@ -1814,7 +1825,18 @@ bool ConversationDisk::enqueue(SavedConversation&& image, const char* why, std::
             queue_.push_back(std::move(job));
             ++stats_.queued;
             stats_.queued_bytes = queued_bytes_;
-            if (!writer_.joinable() && !stop_) writer_ = std::thread([this] { writer_loop(); });
+            if (!writer_.joinable()) {
+                try {
+                    writer_ = std::thread([this] { writer_loop(); });
+                } catch (const std::exception&) {
+                    image = std::move(queue_.back().image);
+                    queue_.pop_back();
+                    queued_bytes_ = queued_bytes_ >= est_bytes ? queued_bytes_ - est_bytes : 0;
+                    if (stats_.queued > 0) --stats_.queued;
+                    stats_.queued_bytes = queued_bytes_;
+                    sync_fallback = true;
+                }
+            }
         }
     }
     if (sync_fallback) return run_sync();

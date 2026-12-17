@@ -1,3 +1,4 @@
+from concurrent.futures import ThreadPoolExecutor
 import os
 import shutil
 import subprocess
@@ -414,85 +415,111 @@ def _compiler_supports_sanitizers() -> bool:
 
 
 class TestXeStrataExactSpecSampling(unittest.TestCase):
-    def _compile_and_run(self, extra_flags: list[str], label: str) -> None:
-        gpp = shutil.which("g++")
-        if not gpp:
+    gpp: str | None = None
+    san_ok: bool = False
+    results: dict[str, tuple[subprocess.CompletedProcess[str], subprocess.CompletedProcess[str] | None]] = {}
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.gpp = shutil.which("g++")
+        cls.results = {}
+        if not cls.gpp:
+            return
+        repo_root = Path(__file__).resolve().parent.parent
+        hdr = repo_root / "engine" / "include" / "strata" / "spec" / "traversal_verify.hpp"
+        if not hdr.is_file():
+            return
+        cls.san_ok = _compiler_supports_sanitizers()
+        variants: list[tuple[str, list[str]]] = [("release_O2_Werror", [])]
+        if cls.san_ok:
+            variants.append(("asan_ubsan", ["-fsanitize=address,undefined", "-fno-omit-frame-pointer"]))
+
+        def _build_and_run(label: str, extra_flags: list[str]):
+            with tempfile.TemporaryDirectory() as tmpdir:
+                test_cpp = os.path.join(tmpdir, "test_spec_exact_sampling.cpp")
+                with open(test_cpp, "w", encoding="utf-8") as f:
+                    f.write(CPP_TEST_DRIVER)
+                ext = ".exe" if os.name == "nt" else ""
+                binary = os.path.join(tmpdir, f"test_spec_exact_{label}{ext}")
+                opt_flag = "-O0" if any(f.startswith("-fsanitize=") for f in extra_flags) else "-O2"
+                compile_cmd = [
+                    cls.gpp,
+                    "-std=c++17",
+                    opt_flag,
+                    "-Wall",
+                    "-Wextra",
+                    "-Werror",
+                    *extra_flags,
+                    f"-I{repo_root / 'engine' / 'include'}",
+                    test_cpp,
+                    "-o",
+                    binary,
+                ]
+                compile_proc = subprocess.run(
+                    compile_cmd,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    check=False,
+                )
+                run_proc = None
+                if compile_proc.returncode == 0 and not compile_proc.stderr.strip():
+                    run_proc = subprocess.run(
+                        [binary],
+                        capture_output=True,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        check=False,
+                    )
+                return compile_proc, run_proc
+
+        with ThreadPoolExecutor(max_workers=len(variants)) as pool:
+            futs = {label: pool.submit(_build_and_run, label, flags) for label, flags in variants}
+            for label, fut in futs.items():
+                cls.results[label] = fut.result()
+
+    def _assert_variant(self, label: str) -> None:
+        if not self.gpp:
             self.skipTest("g++ not available on this host")
-        test_dir = Path(__file__).resolve().parent
-        repo_root = test_dir.parent
-        header_path = repo_root / "engine" / "include" / "strata" / "spec" / "traversal_verify.hpp"
-        self.assertTrue(header_path.is_file(), f"Missing target header: {header_path}")
-
-        with tempfile.TemporaryDirectory() as tmpdir:
-            cpp_src = Path(tmpdir) / "driver.cpp"
-            cpp_src.write_text(CPP_TEST_DRIVER, encoding="utf-8")
-            ext = ".exe" if os.name == "nt" else ""
-            binary = os.path.join(tmpdir, f"test_xestrata_exact_spec_{label}{ext}")
-
-            compile_cmd = [
-                gpp,
-                "-std=c++17",
-                "-O2",
-                "-Wall",
-                "-Wextra",
-                "-Werror",
-                *extra_flags,
-                f"-I{repo_root / 'engine' / 'include'}",
-                str(cpp_src),
-                "-o",
-                binary,
-            ]
-            compile_proc = subprocess.run(
-                compile_cmd,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                check=False,
-            )
-            self.assertEqual(
-                compile_proc.returncode,
-                0,
-                f"[{label}] g++ compilation failed:\nSTDOUT:\n{compile_proc.stdout}\nSTDERR:\n{compile_proc.stderr}",
-            )
-            self.assertEqual(
-                compile_proc.stderr.strip(),
-                "",
-                f"[{label}] Expected zero compiler warnings, got:\n{compile_proc.stderr}",
-            )
-
-            run_proc = subprocess.run(
-                [binary],
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                check=False,
-            )
-            self.assertEqual(
-                run_proc.returncode,
-                0,
-                f"[{label}] C++ test binary failed:\nSTDOUT:\n{run_proc.stdout}\nSTDERR:\n{run_proc.stderr}",
-            )
-            self.assertEqual(
-                run_proc.stderr.strip(),
-                "",
-                f"[{label}] Expected zero stderr/sanitizer errors, got:\n{run_proc.stderr}",
-            )
-            self.assertIn("ALL XESTRATA EXACT SPEC SAMPLING TESTS PASSED", run_proc.stdout)
+        repo_root = Path(__file__).resolve().parent.parent
+        hdr = repo_root / "engine" / "include" / "strata" / "spec" / "traversal_verify.hpp"
+        self.assertTrue(hdr.is_file(), f"Missing header: {hdr}")
+        compile_proc, run_proc = self.results[label]
+        self.assertEqual(
+            compile_proc.returncode,
+            0,
+            f"[{label}] g++ compilation failed:\nSTDOUT:\n{compile_proc.stdout}\nSTDERR:\n{compile_proc.stderr}",
+        )
+        self.assertEqual(
+            compile_proc.stderr.strip(),
+            "",
+            f"[{label}] Expected zero compiler warnings, got:\n{compile_proc.stderr}",
+        )
+        self.assertIsNotNone(run_proc)
+        assert run_proc is not None
+        self.assertEqual(
+            run_proc.returncode,
+            0,
+            f"[{label}] C++ test binary failed:\nSTDOUT:\n{run_proc.stdout}\nSTDERR:\n{run_proc.stderr}",
+        )
+        self.assertEqual(
+            run_proc.stderr.strip(),
+            "",
+            f"[{label}] Expected zero stderr/sanitizer errors, got:\n{run_proc.stderr}",
+        )
+        self.assertIn("ALL XESTRATA EXACT SPEC SAMPLING TESTS PASSED", run_proc.stdout)
 
     def test_release_strict_zero_warnings(self) -> None:
-        self._compile_and_run([], "release_O2_Werror")
+        self._assert_variant("release_O2_Werror")
 
     def test_asan_ubsan_zero_errors(self) -> None:
-        if not shutil.which("g++"):
+        if not self.gpp:
             self.skipTest("g++ not available on this host")
-        if not _compiler_supports_sanitizers():
+        if not self.san_ok:
             self.skipTest("ASan/UBSan not supported by host g++")
-        self._compile_and_run(
-            ["-fsanitize=address,undefined", "-fno-omit-frame-pointer"],
-            "asan_ubsan",
-        )
+        self._assert_variant("asan_ubsan")
 
 
 if __name__ == "__main__":

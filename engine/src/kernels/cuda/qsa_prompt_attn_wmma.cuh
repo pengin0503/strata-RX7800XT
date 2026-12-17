@@ -582,6 +582,7 @@ __global__ void __launch_bounds__(THREADS, 3) prompt_attn_wmma_pair_kernel(
     __shared__ __align__(16) SmemPair S;
     static_assert(sizeof(S) <= 65536u, "prompt_attn_wmma_pair_kernel LDS exceeds 64 KiB/CU");
     const int qi0 = 2 * (int) blockIdx.x;
+    if (qi0 >= n_q) return;
     const int qi1 = qi0 + 1;
     const bool has1 = (qi1 < n_q);
     const int kvh = (int) blockIdx.y;
@@ -889,7 +890,7 @@ __global__ void __launch_bounds__(THREADS, 3) prompt_attn_wmma_pair_kernel(
                     // Fast 4-cell page-block step (idx_block == 4): cuts 32 steps -> 8 steps!
                     // Lean-4-proven soundness guard (qsa_pair_4cell_merge_sound): when !eq0 (resp. !eq1),
                     // require v0 >= vmin + 4 (resp. v1 >= vmin + 4) so no element in (vmin, vmin+3] is skipped.
-                    if (k <= WCH - 4 && (vmin & 3) == 0) {
+                    if (k <= WCH - 4 && (vmin & 3) == 0 && vmin <= INT_MAX - 4) {
                         const bool eq0 = (v0 == vmin);
                         const bool eq1 = (v1 == vmin);
                         const bool sep0 = eq0 || (v0 >= vmin + 4);
@@ -1024,26 +1025,20 @@ bool rdna3_bf16_fa_on() {
     return v != 0;
 }
 
+int64_t pa_parse_env_i64(const char* name, int64_t fallback) {
+    const char* s = std::getenv(name);
+    if (s == nullptr || s[0] == '\0') return fallback;
+    char* end = nullptr;
+    const long long parsed = std::strtoll(s, &end, 10);
+    return (end != s) ? (int64_t) parsed : fallback;
+}
+
 int64_t hip_wmma_min_q_env() {
-    static std::atomic<int64_t> cached{std::numeric_limits<int64_t>::min()};
-    int64_t v = cached.load(std::memory_order_acquire);
-    if (v == std::numeric_limits<int64_t>::min()) {
-        const char* eq = std::getenv("STRATA_HIP_WMMA_MIN_Q");
-        v = eq ? (int64_t) std::atoll(eq) : (int64_t) 64;
-        cached.store(v, std::memory_order_release);
-    }
-    return v;
+    return pa_parse_env_i64("STRATA_HIP_WMMA_MIN_Q", 64);
 }
 
 int64_t hip_wmma_min_cap_env() {
-    static std::atomic<int64_t> cached{std::numeric_limits<int64_t>::min()};
-    int64_t v = cached.load(std::memory_order_acquire);
-    if (v == std::numeric_limits<int64_t>::min()) {
-        const char* ec = std::getenv("STRATA_HIP_WMMA_MIN_CAP");
-        v = ec ? (int64_t) std::atoll(ec) : (int64_t) 0;
-        cached.store(v, std::memory_order_release);
-    }
-    return v;
+    return pa_parse_env_i64("STRATA_HIP_WMMA_MIN_CAP", 0);
 }
 
 bool hip_wmma_auto_pick(int arch, int64_t n_q, int64_t cap) {
@@ -1068,57 +1063,25 @@ bool hip_wmma_usable(int64_t n_q, int64_t cap) {
 // STRATA_PA_TRIM (0 off, 1 padding rows out of LDS, 2 also 72-byte V rows; default PA_TRIM_DEFAULT) and STRATA_PA_RPF (0/1; default on).
 constexpr int PA_TRIM_DEFAULT = 2;
 int pa_trim_env() {
-    static std::atomic<int> cached{std::numeric_limits<int>::min()};
-    int v = cached.load(std::memory_order_acquire);
-    if (v == std::numeric_limits<int>::min()) {
-        const char* e = std::getenv("STRATA_PA_TRIM");
-        v = (e != nullptr && e[0] != '\0') ? std::atoi(e) : PA_TRIM_DEFAULT;
-        cached.store(v, std::memory_order_release);
-    }
-    return v;
+    return (int) pa_parse_env_i64("STRATA_PA_TRIM", PA_TRIM_DEFAULT);
 }
 
 bool pa_rpf_env() {
-    static std::atomic<int> cached{-1};
-    int v = cached.load(std::memory_order_acquire);
-    if (v < 0) {
-        const char* e = std::getenv("STRATA_PA_RPF");
-        v = !(e != nullptr && e[0] == '0') ? 1 : 0;
-        cached.store(v, std::memory_order_release);
-    }
-    return v != 0;
+    const char* e = std::getenv("STRATA_PA_RPF");
+    return !(e != nullptr && e[0] == '0');
 }
 
 bool pa_stat_env() {
-    static std::atomic<int> cached{-1};
-    int v = cached.load(std::memory_order_acquire);
-    if (v < 0) {
-        v = std::getenv("STRATA_QSA_STAT") != nullptr ? 1 : 0;
-        cached.store(v, std::memory_order_release);
-    }
-    return v != 0;
+    return std::getenv("STRATA_QSA_STAT") != nullptr;
 }
 
 bool pa_fast_env() {
-    static std::atomic<int> cached{-1};
-    int v = cached.load(std::memory_order_acquire);
-    if (v < 0) {
-        const char* e = std::getenv("STRATA_PA_FAST");
-        v = (e != nullptr && e[0] == '1') ? 1 : 0;
-        cached.store(v, std::memory_order_release);
-    }
-    return v != 0;
+    const char* e = std::getenv("STRATA_PA_FAST");
+    return e != nullptr && e[0] == '1';
 }
 
 int64_t pa_switch_min_t_env() {
-    static std::atomic<int64_t> cached{std::numeric_limits<int64_t>::min()};
-    int64_t v = cached.load(std::memory_order_acquire);
-    if (v == std::numeric_limits<int64_t>::min()) {
-        const char* e = std::getenv("STRATA_PF_SWITCH_MIN_T");
-        v = e ? (int64_t) std::atoll(e) : (int64_t) 0;
-        cached.store(v, std::memory_order_release);
-    }
-    return v;
+    return pa_parse_env_i64("STRATA_PF_SWITCH_MIN_T", 0);
 }
 
 template <bool SPLIT, bool GATE, bool NT_KV>
@@ -1190,27 +1153,36 @@ bool launch_wmma(const float* q, const QsaAttnPools& pools, const int32_t* ids, 
         const bool stat_on = pa_stat_env();
         static std::atomic<int> stat_calls{0};
         const int call_no = stat_on && n_q >= 2048 ? stat_calls.fetch_add(1, std::memory_order_relaxed) + 1 : 0;
-        if (call_no >= 1 && call_no <= 4) {
-            cudaStreamSynchronize(st);
-            std::vector<int32_t> h((size_t) (n_q * cap)), hs((size_t) (n_q * kStepCount));
-            cudaMemcpy(h.data(), ids, h.size() * 4, cudaMemcpyDeviceToHost);
-            cudaMemcpy(hs.data(), steps, hs.size() * 4, cudaMemcpyDeviceToHost);
-            for (int R : {4, 8, 16, 32}) {
-                double mean_n = 0, mean_u = 0; int64_t groups = 0;
-                for (int64_t g0 = n_q / 2; g0 + R <= n_q; g0 += 4 * R) {
-                    std::vector<int32_t> all;
-                    int64_t sum_n = 0;
-                    for (int r = 0; r < R; ++r) {
-                        const int n = hs[(size_t) (g0 + r) * kStepCount + kStepWidth];
-                        sum_n += n;
-                        all.insert(all.end(), h.begin() + (size_t) (g0 + r) * cap, h.begin() + (size_t) (g0 + r) * cap + n);
-                    }
-                    std::sort(all.begin(), all.end());
-                    const int64_t u = std::unique(all.begin(), all.end()) - all.begin();
-                    mean_n += (double) sum_n / R; mean_u += (double) u; ++groups;
-                }
-                if (groups) std::fprintf(stderr, "strata qsa stat: call %d n_q %lld cap %lld rows/group %d: mean selection %.0f, mean union %.0f (x%.2f; K/V reads per row %.2fx lower)\n",
+        if (call_no >= 1 && call_no <= 4 && cap > 0) {
+            if (cudaStreamSynchronize(st) == cudaSuccess) {
+                std::vector<int32_t> h((size_t) n_q * (size_t) cap), hs((size_t) n_q * kStepCount);
+                if (cudaMemcpy(h.data(), ids, h.size() * 4, cudaMemcpyDeviceToHost) == cudaSuccess &&
+                    cudaMemcpy(hs.data(), steps, hs.size() * 4, cudaMemcpyDeviceToHost) == cudaSuccess) {
+                    for (int R : {4, 8, 16, 32}) {
+                        double mean_n = 0, mean_u = 0; int64_t groups = 0;
+                        for (int64_t g0 = n_q / 2; g0 + R <= n_q; g0 += 4 * R) {
+                            std::vector<int32_t> all;
+                            int64_t sum_n = 0;
+                            for (int r = 0; r < R; ++r) {
+                                int n = hs[(size_t) (g0 + r) * kStepCount + kStepWidth];
+                                if (n < 0) n = 0;
+                                if ((int64_t) n > cap) n = (int) cap;
+                                sum_n += n;
+                                all.insert(all.end(), h.begin() + (size_t) (g0 + r) * cap, h.begin() + (size_t) (g0 + r) * cap + n);
+                            }
+                            std::sort(all.begin(), all.end());
+                            const int64_t u = std::unique(all.begin(), all.end()) - all.begin();
+                            mean_n += (double) sum_n / R; mean_u += (double) u; ++groups;
+                        }
+                        if (groups && mean_n > 0.0 && mean_u > 0.0)
+                            std::fprintf(stderr, "strata qsa stat: call %d n_q %lld cap %lld rows/group %d: mean selection %.0f, mean union %.0f (x%.2f; K/V reads per row %.2fx lower)\n",
                                          call_no, (long long) n_q, (long long) cap, R, mean_n / groups, mean_u / groups, mean_u / mean_n, R * mean_n / mean_u);
+                    }
+                } else {
+                    (void) cudaGetLastError();
+                }
+            } else {
+                (void) cudaGetLastError();
             }
         }
     }

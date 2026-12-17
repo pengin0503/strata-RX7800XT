@@ -10,7 +10,7 @@
  */
 import { randomBytes } from 'node:crypto';
 import { createReadStream, existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
-import { basename, extname, join, resolve, sep } from 'node:path';
+import { dirname, basename, extname, join, resolve, sep } from 'node:path';
 import { InvalidJsonError, error, readBody } from './util.mjs';
 
 export const STATIC_MIME = {
@@ -124,12 +124,20 @@ export function isPathInsideRoot(candidatePath, rootDir) {
   const resolvedTarget = resolve(candidatePath);
   const rootPrefix = resolvedRoot.endsWith(sep) ? resolvedRoot : resolvedRoot + sep;
   if (resolvedTarget !== resolvedRoot && !resolvedTarget.startsWith(rootPrefix)) return false;
-  if (existsSync(resolvedTarget) && existsSync(resolvedRoot)) {
+  if (existsSync(resolvedRoot)) {
     try {
       const realRoot = realpathSync(resolvedRoot);
-      const realTarget = realpathSync(resolvedTarget);
       const realPrefix = realRoot.endsWith(sep) ? realRoot : realRoot + sep;
-      if (realTarget !== realRoot && !realTarget.startsWith(realPrefix)) return false;
+      let probe = resolvedTarget;
+      while (!existsSync(probe)) {
+        const parent = dirname(probe);
+        if (parent === probe) break;
+        probe = parent;
+      }
+      if (existsSync(probe)) {
+        const realProbe = realpathSync(probe);
+        if (realProbe !== realRoot && !realProbe.startsWith(realPrefix)) return false;
+      }
     } catch {
       return false;
     }
@@ -231,7 +239,7 @@ export function createStaticHandler({ distDir, guard }) {
       try { stats = statSync(file); } catch { return error(res, 404, 'Not found'); }
     }
 
-    if (basename(file) === 'index.html') {
+    if (basename(file).toLowerCase() === 'index.html') {
       // #7130: the page carries this launch's token (only for the host's own page) and may not be framed by another site.
       let html;
       try {
@@ -257,7 +265,7 @@ export function createStaticHandler({ distDir, guard }) {
       return;
     }
 
-    const type = STATIC_MIME[extname(file)] ?? 'application/octet-stream';
+    const type = STATIC_MIME[extname(file).toLowerCase()] ?? 'application/octet-stream';
     const size = stats.size;
     const headers = {
       'content-type': type,

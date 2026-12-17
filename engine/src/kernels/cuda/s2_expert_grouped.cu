@@ -100,7 +100,10 @@ bool old_kernels() {
 long long pair_min_hits() {
     if (g_select_old.load(std::memory_order_relaxed) >= 0) return 0;
     const char* e = std::getenv("STRATA_GROUPED_PAIR_MIN_HITS");
-    return e != nullptr ? std::atoll(e) : 0LL;
+    if (e == nullptr || e[0] == '\0') return 0LL;
+    char* end = nullptr;
+    const long long parsed = std::strtoll(e, &end, 10);
+    return end != e ? parsed : 0LL;
 }
 
 bool new_grouped(const void* x_q8_0, const void* scratch) {

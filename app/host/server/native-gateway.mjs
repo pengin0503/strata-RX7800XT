@@ -52,10 +52,12 @@ export async function nativeGateway({req,res,path,body,control,serving,fetcher=f
      catch { return refuse(unknownModelMessage(error, asked, control)); }
    }
  }
+ if(typeof path!=='string'||!path.startsWith('/')||path.startsWith('//')||path.includes('\0'))return refuse('Invalid inference endpoint path.',400);
  const abort=new AbortController(),started=Date.now();let sawDone=false;
  /* #4690: a client that hangs up after `data: [DONE]` (the OpenAI SDK does) has the whole answer: that is not a cancel. */
  const onClose=()=>{if(!res.writableEnded)abort.abort();};
  res.on('close',onClose);
+ if(res.destroyed||res.closed)onClose();
  const entry=serving.open({client:req.headers['user-agent']?.slice(0,100)??'API client',endpoint:String(path??'').slice(3),model:instance.apiModelId,instanceId:instance.id,gpuIds:(instance.gpus??[]).map(String),cancel:()=>abort.abort()});
  let tokensIn=null,tokensOut=null,tps=null,promptTps=null;
  const observe=value=>{if(!value||typeof value!=='object')return;/* Anthropic's stream carries the prompt count in message_start (message.usage) and only the output count in message_delta (usage): both are read (#4678). */for(const usage of [value.message?.usage,value.usage??value.response?.usage])if(usage){tokensIn=usage.prompt_tokens??usage.input_tokens??tokensIn;tokensOut=usage.completion_tokens??usage.output_tokens??tokensOut;}if(value.timings){tps=value.timings.predicted_per_second??tps;promptTps=value.timings.prompt_per_second??promptTps;}};

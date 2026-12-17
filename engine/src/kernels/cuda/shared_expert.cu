@@ -235,7 +235,10 @@ inline bool se_env_flag_enabled(const char* name, bool default_val) {
     const int state = strata::common::detail::env_flag_tristate(name);
     if (state >= 0) return state == 1;
     const char* v = std::getenv(name);
-    return (v != nullptr && v[0] != '\0') ? (std::atoi(v) != 0) : default_val;
+    if (v == nullptr || v[0] == '\0') return default_val;
+    char* end = nullptr;
+    const long parsed = std::strtol(v, &end, 10);
+    return end != v ? (parsed != 0) : default_val;
 }
 
 // Fuses native BF16 scalar gate dot(x_f32, gate_inp_bf16) + sigmoid + row scale of `out` into a single launch

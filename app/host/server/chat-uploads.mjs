@@ -34,7 +34,7 @@ function atomicWriteSync(filePath, content) {
 }
 
 /** The files of a multipart/form-data body: [{ name, type, bytes }]. */
-export function parseMultipart(body, contentType) {
+export function parseMultipart(body, contentType, maxFiles = 10) {
   const m = /boundary=(?:"([^"]+)"|([^;]+))/i.exec(String(contentType ?? ''));
   const rawBoundary = (m?.[1] ?? m?.[2] ?? '').trim();
   if (!rawBoundary) throw new Error('This upload is not readable. Try again.');
@@ -53,7 +53,10 @@ export function parseMultipart(body, contentType) {
       let data = part.subarray(head + 4);
       if (data.subarray(-2).toString() === '\r\n') data = data.subarray(0, -2);
       const file = /filename="([^"]*)"/i.exec(headers);
-      if (file) files.push({ name: file[1] || 'file', type: (/content-type:\s*([^\r\n;]+)/i.exec(headers)?.[1] ?? 'application/octet-stream').trim().toLowerCase(), bytes: Buffer.from(data) });
+      if (file) {
+        if (files.length >= maxFiles) throw new Error('Drop up to ten files at a time.');
+        files.push({ name: file[1] || 'file', type: (/content-type:\s*([^\r\n;]+)/i.exec(headers)?.[1] ?? 'application/octet-stream').trim().toLowerCase(), bytes: Buffer.from(data) });
+      }
     }
     at = next;
   }

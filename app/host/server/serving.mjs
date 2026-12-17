@@ -119,7 +119,11 @@ const LOOPBACK_NAMES = new Set(['localhost', '127.0.0.1', '[::1]']);
 
 export function foreignOrigin(origin) {
   if (origin === undefined) return false;
-  try { return !LOOPBACK_NAMES.has(new URL(String(origin)).hostname); } catch { return true; }   // "null", "", garbage
+  try {
+    const u = new URL(String(origin).trim());
+    if (!/^https?:$/.test(u.protocol)) return true;
+    return !LOOPBACK_NAMES.has(u.hostname);
+  } catch { return true; }   // "null", "", garbage
 }
 export function mcpToolsRefusal(req, via, model) {
   if (via !== 'app') return 'listener';

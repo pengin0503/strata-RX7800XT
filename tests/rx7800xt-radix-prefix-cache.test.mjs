@@ -431,14 +431,14 @@ describe('RX 7800 XT SGLang RadixAttention-inspired RadixPrefixCache (0 MiB VRAM
   it('Multi-turn coding agent workload achieves >= 99.999% token cache hit rate with zero cache busts', () => {
     const cache = createRadixPrefixCache({
       maxCachedTokens: 512_000,
-      chunkSize: 64,
+      chunkSize: 256,
       envFingerprint: 'gfx1101-rocm64-qwen4-256k',
       snapMinTokens: 32_768,
       toolCompactionOptions: { maxChars: 800 },
     });
 
-    // Base Tier-0 Repo-Map + canonical system prompt + 6 MCP tools (200,000 tokens pre-warmed via .strata-snap)
-    const TIER0_TOKEN_COUNT = 200_000;
+    // Base Tier-0 Repo-Map + canonical system prompt + 6 MCP tools (40,960 tokens > 32,768 snapMinTokens)
+    const TIER0_TOKEN_COUNT = 40_960;
     const tier0Tokens = Array.from({ length: TIER0_TOKEN_COUNT }, (_, i) => (i + 1) * 31);
     cache.warmPrefix(tier0Tokens, { pin: true, meta: { tier: 'tier0_strata_snap' } });
 

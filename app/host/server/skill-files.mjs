@@ -6,7 +6,7 @@
  * list (bundled, written, added, edited, switched on or off) into one folder the Harness is told to scan (`materializeSkills`), every time
  * anything changes. The Harness watches that folder, so a skill saved in the app is there for the next message without a restart.
  */
-import { copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, resolve, sep } from 'node:path';
 
 /** The note a skill's agent folder keeps of the files it copied from the skill's own folder, so a file taken out there is taken out here too (#6245). */
@@ -65,11 +65,33 @@ export function copySkillExtras(from, to, limits = SKILL_EXTRAS_LIMITS) {
     }
   };
   walk(from, '', 0);
+  const isSafeTarget = (target) => {
+    if (!target.startsWith(toRoot + sep)) return false;
+    try {
+      const st = lstatSync(target);
+      if (st.isSymbolicLink()) return false;
+    } catch { /* target does not exist yet */ }
+    if (!existsSync(toRoot)) return true;
+    let realToRoot;
+    try { realToRoot = realpathSync(toRoot); } catch { return false; }
+    const realToPrefix = realToRoot.endsWith(sep) ? realToRoot : realToRoot + sep;
+    let probe = dirname(target);
+    while (!existsSync(probe)) {
+      const parent = dirname(probe);
+      if (parent === probe) break;
+      probe = parent;
+    }
+    try {
+      const realProbe = realpathSync(probe);
+      if (realProbe !== realToRoot && !realProbe.startsWith(realToPrefix)) return false;
+    } catch { return false; }
+    return true;
+  };
   for (const relative of found) {
     const parts = relative.split('/');
     const source = join(from, ...parts);
     const target = resolve(toRoot, ...parts);
-    if (!target.startsWith(toRoot + sep)) continue;
+    if (!isSafeTarget(target)) continue;
     let current = false;
     try {
       const targetLstat = lstatSync(target);
@@ -85,7 +107,7 @@ export function copySkillExtras(from, to, limits = SKILL_EXTRAS_LIMITS) {
   for (const relative of Array.isArray(before) ? before : []) {
     if (typeof relative !== 'string' || !relative || now.has(relative) || relative.includes('\0') || relative.includes('\\')) continue;
     const target = resolve(toRoot, ...relative.split('/'));
-    if (target.startsWith(toRoot + sep)) rmSync(target, { force: true });
+    if (isSafeTarget(target)) rmSync(target, { force: true });
   }
   const note = JSON.stringify(found);
   let same = false; try { same = readFileSync(join(to, COPIED), 'utf8') === note; } catch { /* not there yet */ }
@@ -149,7 +171,7 @@ export function writeCreatedSkill(root, { name, description, body }) {
  * @param {Map<string, string>|Record<string, string>} [folders]
  */
 export function materializeSkills(root, skills, folders = {}) {
-  const folderOf = id => (folders instanceof Map ? folders.get(id) : folders?.[id]);
+  const folderOf = id => (folders instanceof Map ? folders.get(id) : (folders && Object.hasOwn(folders, id) ? folders[id] : undefined));
   mkdirSync(root, { recursive: true });
   const manifest = readOwned(root);
   const keep = new Set();

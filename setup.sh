@@ -71,11 +71,11 @@ if [ ! -x .venv/bin/python ]; then
     if [ ! -x .python/python/bin/python3 ]; then
       PBS="https://github.com/astral-sh/python-build-standalone/releases/download/20261009/cpython-3.12.15%2B20261009-aarch64-apple-darwin-install_only.tar.gz"
       echo "Python 3.10+ is needed; downloading a standalone Python 3.12 into .python (25 MB) ..."
-      mkdir -p .python && curl -fL --retry 3 -o .python/python.tar.gz "$PBS" || { echo "could not download Python"; exit 1; }
+      mkdir -p .python && curl -fL --retry 3 -o .python/python.tar.gz "$PBS" || { echo "could not download Python" >&2; exit 1; }
       if [ "$(shasum -a 256 .python/python.tar.gz | cut -d" " -f1)" != "83dcb04777c798bd95f3687acf9ae84b09860272ee6bdfb05be8bcf9447f75b8" ]; then
-        rm -f .python/python.tar.gz; echo "the Python download does not match its pinned SHA-256"; exit 1
+        rm -f .python/python.tar.gz; echo "the Python download does not match its pinned SHA-256" >&2; exit 1
       fi
-      tar xzf .python/python.tar.gz -C .python && rm -f .python/python.tar.gz
+      tar xzf .python/python.tar.gz -C .python && rm -f .python/python.tar.gz || { rm -f .python/python.tar.gz; echo "could not extract Python" >&2; exit 1; }
     fi
     PY=.python/python/bin/python3
   fi
@@ -97,7 +97,7 @@ if [ ! -x .venv/bin/python ]; then
   fi
   if [ -n "$UV" ]; then
     # Force an uv-managed interpreter: pip wheels may dlopen libraries outside the Nix store.
-    "$UV" venv --managed-python --seed --python "$PY" .venv || { echo "Could not create the uv environment in .venv."; exit 1; }
+    "$UV" venv --managed-python --seed --python "$PY" .venv || { echo "Could not create the uv environment in .venv." >&2; exit 1; }
   else
     # a private environment inside this folder (system Python stays untouched; newer distros refuse global pip)
     "$PY" -m venv .venv || { echo "could not create .venv: sudo apt install python3-venv" >&2; exit 1; }

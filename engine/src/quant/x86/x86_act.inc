@@ -4,6 +4,7 @@
 void quantize_q8_0(const float* STRATA_RESTRICT x, void* STRATA_RESTRICT vy, int64_t k) {
     assert(QK8_0 == 32);
     assert(k % QK8_0 == 0);
+    if (k <= 0 || (k % QK8_0) != 0 || x == nullptr || vy == nullptr) return;
     const int64_t nb = k / QK8_0;
 
     block_q8_0* STRATA_RESTRICT y = (block_q8_0*) vy;
@@ -23,8 +24,20 @@ void quantize_q8_0(const float* STRATA_RESTRICT x, void* STRATA_RESTRICT vy, int
         x += 32;
 
         // Compute max(abs(e)) for the block using balanced 2-deep tree
-        const __m256 m01 = _mm256_max_ps( _mm256_andnot_ps( signBit, v0 ), _mm256_andnot_ps( signBit, v1 ) );
-        const __m256 m23 = _mm256_max_ps( _mm256_andnot_ps( signBit, v2 ), _mm256_andnot_ps( signBit, v3 ) );
+        const __m256 a0 = _mm256_andnot_ps( signBit, v0 );
+        const __m256 a1 = _mm256_andnot_ps( signBit, v1 );
+        const __m256 a2 = _mm256_andnot_ps( signBit, v2 );
+        const __m256 a3 = _mm256_andnot_ps( signBit, v3 );
+        const __m256 vinf = _mm256_set1_ps( std::numeric_limits<float>::infinity() );
+        const __m256 f01 = _mm256_and_ps( _mm256_cmp_ps( a0, vinf, _CMP_LT_OQ ), _mm256_cmp_ps( a1, vinf, _CMP_LT_OQ ) );
+        const __m256 f23 = _mm256_and_ps( _mm256_cmp_ps( a2, vinf, _CMP_LT_OQ ), _mm256_cmp_ps( a3, vinf, _CMP_LT_OQ ) );
+        if ( _mm256_movemask_ps( _mm256_and_ps( f01, f23 ) ) != 0xFF ) {
+            y[i].d = f2h(0.0f);
+            std::memset(y[i].qs, 0, QK8_0);
+            continue;
+        }
+        const __m256 m01 = _mm256_max_ps( a0, a1 );
+        const __m256 m23 = _mm256_max_ps( a2, a3 );
         const __m256 maxAbs = _mm256_max_ps( m01, m23 );
 
         __m128 max4 = _mm_max_ps( _mm256_extractf128_ps( maxAbs, 1 ), _mm256_castps256_ps128( maxAbs ) );
@@ -33,9 +46,9 @@ void quantize_q8_0(const float* STRATA_RESTRICT x, void* STRATA_RESTRICT vy, int
         const float maxScalar = _mm_cvtss_f32( max4 );
 
         // Quantize these floats
-        const float d = maxScalar / 127.f;
+        const float d = std::isfinite(maxScalar) ? (maxScalar / 127.f) : 0.0f;
         y[i].d = f2h(d);
-        const float id = ( maxScalar != 0.0f ) ? 127.f / maxScalar : 0.0f;
+        const float id = ( d > 0.0f && std::isfinite(127.f / maxScalar) ) ? 127.f / maxScalar : 0.0f;
         const __m256 mul = _mm256_set1_ps( id );
 
         // Apply the multiplier
@@ -103,6 +116,7 @@ void quantize_q8_0(const float* STRATA_RESTRICT x, void* STRATA_RESTRICT vy, int
 
 void quantize_q8_1(const float* STRATA_RESTRICT x, void* STRATA_RESTRICT vy, int64_t k) {
     assert(k % QK8_1 == 0);
+    if (k <= 0 || (k % QK8_1) != 0 || x == nullptr || vy == nullptr) return;
     const int64_t nb = k / QK8_1;
 
     block_q8_1* STRATA_RESTRICT y = (block_q8_1*) vy;
@@ -121,8 +135,21 @@ void quantize_q8_1(const float* STRATA_RESTRICT x, void* STRATA_RESTRICT vy, int
         x += 32;
 
         // Compute max(abs(e)) for the block using balanced 2-deep tree
-        const __m256 m01 = _mm256_max_ps( _mm256_andnot_ps( signBit, v0 ), _mm256_andnot_ps( signBit, v1 ) );
-        const __m256 m23 = _mm256_max_ps( _mm256_andnot_ps( signBit, v2 ), _mm256_andnot_ps( signBit, v3 ) );
+        const __m256 a0 = _mm256_andnot_ps( signBit, v0 );
+        const __m256 a1 = _mm256_andnot_ps( signBit, v1 );
+        const __m256 a2 = _mm256_andnot_ps( signBit, v2 );
+        const __m256 a3 = _mm256_andnot_ps( signBit, v3 );
+        const __m256 vinf = _mm256_set1_ps( std::numeric_limits<float>::infinity() );
+        const __m256 f01 = _mm256_and_ps( _mm256_cmp_ps( a0, vinf, _CMP_LT_OQ ), _mm256_cmp_ps( a1, vinf, _CMP_LT_OQ ) );
+        const __m256 f23 = _mm256_and_ps( _mm256_cmp_ps( a2, vinf, _CMP_LT_OQ ), _mm256_cmp_ps( a3, vinf, _CMP_LT_OQ ) );
+        if ( _mm256_movemask_ps( _mm256_and_ps( f01, f23 ) ) != 0xFF ) {
+            y[i].d = f2h(0.0f);
+            y[i].s = f2h(0.0f);
+            std::memset(y[i].qs, 0, QK8_1);
+            continue;
+        }
+        const __m256 m01 = _mm256_max_ps( a0, a1 );
+        const __m256 m23 = _mm256_max_ps( a2, a3 );
         const __m256 maxAbs = _mm256_max_ps( m01, m23 );
 
         __m128 max4 = _mm_max_ps( _mm256_extractf128_ps( maxAbs, 1 ), _mm256_castps256_ps128( maxAbs ) );
@@ -131,9 +158,9 @@ void quantize_q8_1(const float* STRATA_RESTRICT x, void* STRATA_RESTRICT vy, int
         const float max_scalar = _mm_cvtss_f32( max4 );
 
         // Quantize these floats
-        const float d = max_scalar / 127.f;
+        const float d = std::isfinite(max_scalar) ? (max_scalar / 127.f) : 0.0f;
         y[i].d = f2h(d);
-        const float id = ( max_scalar != 0.0f ) ? 127.f / max_scalar : 0.0f;
+        const float id = ( d > 0.0f && std::isfinite(127.f / max_scalar) ) ? 127.f / max_scalar : 0.0f;
         const __m256 mul = _mm256_set1_ps( id );
 
         // Apply the multiplier

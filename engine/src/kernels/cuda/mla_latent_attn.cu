@@ -168,7 +168,12 @@ Chosen choose(const MlaLatentArgs& a) {
         if (force == 0 && want_tc && mma_allowed(a) && kTcCompiled && d.cc >= 75 && d.smem_optin >= static_cast<int>(tc_smem_bytes(false, 2, false))) {
             c.variant = (a.precision == MlaPrecision::kTcFast) ? kVarTcFast : kVarTcSplit;
             const char* mt_env = std::getenv("STRATA_MLA_SPLIT_MT");
-            const int split_mt2 = mt_env ? std::atoi(mt_env) : 2;
+            int split_mt2 = 2;
+            if (mt_env != nullptr && mt_env[0] != '\0') {
+                char* end = nullptr;
+                const long parsed = std::strtol(mt_env, &end, 10);
+                if (end != mt_env) split_mt2 = static_cast<int>(parsed);
+            }
             c.rm = (c.variant == kVarTcSplit && split_mt2 == 2 && d.smem_optin >= static_cast<int>(tc_smem_bytes(false, 2, true)) && a.n_head % 32 == 0 && a.n_tok >= 16 && !a.bit_exact_per_query) ? 32 : (c.variant == kVarTcFast && a.n_head % 32 == 0 && (static_cast<long>(a.n_tok) * (a.n_head / 32) >= 16 || (a.type == MlaCacheType::kQ8_0 && a.n_head >= 128 && d.sm >= 96)) && !a.bit_exact_per_query) ? 32 : 16;
         }
     }

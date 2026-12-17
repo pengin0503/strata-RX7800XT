@@ -63,7 +63,10 @@ __device__ __forceinline__ void moe_sync_lds() {
 
 inline bool decoupled_skip_zero_enabled() {
     const char* v = std::getenv("STRATA_MOE_DECOUPLED_K1");
-    return v != nullptr && std::atoi(v) > 0;
+    if (v == nullptr || v[0] == '\0') return false;
+    char* end = nullptr;
+    const long parsed = std::strtol(v, &end, 10);
+    return end != v && parsed > 0;
 }
 
 inline bool is_vec4_combine_eligible(const float* parts, const float* shared, const float* output,

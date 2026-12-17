@@ -1,3 +1,5 @@
+from concurrent.futures import ThreadPoolExecutor
+import shutil
 import os
 import re
 import subprocess
@@ -284,61 +286,84 @@ class TestMrcsCoupledSpecGfx1101(unittest.TestCase):
                 findings.append(label)
         self.assertEqual(findings, [], f"Static audit P0/P1/P2 findings: {findings}")
 
-        # If the repo-level verify_hip_prototypes.py exists in this environment, run it too.
+        # Scope repo-level verify_hip_prototypes.py to HEADER_PATH so this test does not
+        # redundantly syntax-check every unrelated HIP header already covered by test_verify_hip_prototypes.py.
         if REPO_GATE_SCRIPT.is_file():
-            proc = subprocess.run(
-                ["python3", str(REPO_GATE_SCRIPT), "--check-syntax", "--json"],
-                capture_output=True,
-                text=True,
-                check=False,
-            )
+            with tempfile.TemporaryDirectory(prefix="mrcs_gate_") as gate_dir:
+                shutil.copy2(HEADER_PATH, Path(gate_dir) / HEADER_PATH.name)
+                proc = subprocess.run(
+                    ["python3", str(REPO_GATE_SCRIPT), "--dir", gate_dir, "--check-syntax", "--json"],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
             self.assertEqual(
                 proc.returncode,
                 0,
                 f"verify_hip_prototypes.py failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}",
             )
 
-    def _compile_and_run_harness(self, extra_flags=None):
-        extra_flags = extra_flags or []
-        with tempfile.TemporaryDirectory(prefix="mrcs_test_") as tmpdir:
-            src_path = Path(tmpdir) / "test_mrcs_harness.cpp"
-            bin_path = Path(tmpdir) / "test_mrcs_harness"
-            src_path.write_text(HOST_HARNESS_CPP, encoding="utf-8")
+    harness_results: dict[str, tuple[subprocess.CompletedProcess[str], subprocess.CompletedProcess[str] | None, str]] = {}
 
-            cmd = [
-                "g++",
-                "-std=c++20",
-                "-Wall",
-                "-Wextra",
-                "-Werror",
-                f"-I{HEADER_PATH.parent}",
-                *extra_flags,
-                str(src_path),
-                "-o",
-                str(bin_path),
-            ]
-            comp = subprocess.run(cmd, capture_output=True, text=True, check=False)
-            self.assertEqual(
-                comp.returncode,
-                0,
-                f"g++ compilation failed ({' '.join(cmd)}):\nSTDOUT:\n{comp.stdout}\nSTDERR:\n{comp.stderr}",
-            )
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.harness_results = {}
+        variants: list[tuple[str, list[str]]] = [
+            ("default_off", []),
+            ("flag_enabled", ["-DSTRATA_RX7800XT_MRCS_COUPLED_SPEC=1"]),
+        ]
 
-            run = subprocess.run([str(bin_path)], capture_output=True, text=True, check=False)
-            self.assertEqual(
-                run.returncode,
-                0,
-                f"Harness execution failed (rc={run.returncode}):\nSTDOUT:\n{run.stdout}\nSTDERR:\n{run.stderr}",
-            )
-            return run.stdout
+        def _build_and_run(label: str, extra_flags: list[str]):
+            with tempfile.TemporaryDirectory(prefix=f"mrcs_test_{label}_") as tmpdir:
+                src_path = Path(tmpdir) / "test_mrcs_harness.cpp"
+                bin_path = Path(tmpdir) / "test_mrcs_harness"
+                src_path.write_text(HOST_HARNESS_CPP, encoding="utf-8")
+                cmd = [
+                    "g++",
+                    "-std=c++20",
+                    "-Wall",
+                    "-Wextra",
+                    "-Werror",
+                    f"-I{HEADER_PATH.parent}",
+                    *extra_flags,
+                    str(src_path),
+                    "-o",
+                    str(bin_path),
+                ]
+                comp = subprocess.run(cmd, capture_output=True, text=True, check=False)
+                run = None
+                if comp.returncode == 0:
+                    run = subprocess.run([str(bin_path)], capture_output=True, text=True, check=False)
+                return comp, run, " ".join(cmd)
+
+        with ThreadPoolExecutor(max_workers=len(variants)) as pool:
+            futs = {label: pool.submit(_build_and_run, label, flags) for label, flags in variants}
+            for label, fut in futs.items():
+                cls.harness_results[label] = fut.result()
+
+    def _assert_harness(self, label: str) -> str:
+        comp, run, cmd_str = self.harness_results[label]
+        self.assertEqual(
+            comp.returncode,
+            0,
+            f"g++ compilation failed ({cmd_str}):\nSTDOUT:\n{comp.stdout}\nSTDERR:\n{comp.stderr}",
+        )
+        self.assertIsNotNone(run)
+        assert run is not None
+        self.assertEqual(
+            run.returncode,
+            0,
+            f"Harness execution failed (rc={run.returncode}):\nSTDOUT:\n{run.stdout}\nSTDERR:\n{run.stderr}",
+        )
+        return run.stdout
 
     def test_03_cpp20_host_harness_default_off(self):
-        out = self._compile_and_run_harness()
+        out = self._assert_harness("default_off")
         self.assertIn("ALL_CPP_TESTS_PASSED", out)
         self.assertIn("BASE_ACCEPTED=0 COUPLED_ACCEPTED=4 COLD_MOE_EVICTED=0", out)
 
     def test_04_cpp20_host_harness_flag_enabled(self):
-        out = self._compile_and_run_harness(["-DSTRATA_RX7800XT_MRCS_COUPLED_SPEC=1"])
+        out = self._assert_harness("flag_enabled")
         self.assertIn("ALL_CPP_TESTS_PASSED", out)
         self.assertIn("BASE_ACCEPTED=0 COUPLED_ACCEPTED=4 COLD_MOE_EVICTED=0", out)
 

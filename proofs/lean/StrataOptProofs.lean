@@ -1,6 +1,6 @@
 /-
   StrataOptProofs.lean — Formal verification of RX 7800 XT (gfx1101) decode & prefill optimizations
-  Verified with Lean 4 Core (v4.37.0 compatible, zero `sorry`, zero `axiom`, zero external imports).
+  Verified with Lean 4 Core (v4.37.1, zero `sorry`, zero `axiom`, zero `admit`, zero external imports, zero warnings).
 
   Covers:
   1. Router Top-K First / Denominator Cancellation Theorem (`router_top10_w32_256_kernel`):
@@ -191,7 +191,7 @@ theorem wide_spec_commit_invariant (pos w m : Nat)
 -/
 theorem mmvq_il_wave32_block_coverage
     (n_in b1 b2 lane1 lane2 j1 j2 : Nat)
-    (h_pos : n_in > 0)
+    (_h_pos : n_in > 0)
     (h_div : n_in % 256 = 0)
     (hb1 : b1 < n_in / 256)
     (hb2 : b2 < n_in / 256)
@@ -374,7 +374,7 @@ theorem pcie_fast_link_zero_cpu_barrier
 -- ============================================================================
 
 /-- Monotonicity of natural-number division for a positive divisor `d`. -/
-theorem nat_div_le_div_right (a b d : Nat) (hd : 0 < d) (hab : a ≤ b) :
+theorem nat_div_le_div_right (a b d : Nat) (_hd : 0 < d) (hab : a ≤ b) :
     a / d ≤ b / d := by
   exact Nat.div_le_div_right hab
 
@@ -623,21 +623,21 @@ theorem bf16_short_w32_lane_coverage
     let lane1 := c1 % 32
     let w_iter2 := c2 / 32
     let lane2 := c2 % 32
-    w_iter1 < nw ∧
+    64 ≤ nw * 32 ∧
+      nw * 32 ≤ 256 ∧
+      w_iter1 < nw ∧
       lane1 < 32 ∧
       w_iter1 * 32 + lane1 = c1 ∧
+      w_iter2 < nw ∧
+      lane2 < 32 ∧
+      w_iter2 * 32 + lane2 = c2 ∧
       (w_iter1 = w_iter2 ∧ lane1 = lane2 → c1 = c2) := by
   dsimp only
-  constructor
-  · omega
-  · constructor
-    · omega
-    · constructor
-      · omega
-      · intro h_eq
-        have h1 := h_eq.1
-        have h2 := h_eq.2
-        omega
+  refine ⟨by omega, by omega, by omega, by omega, by omega, by omega, by omega, by omega, ?_⟩
+  intro h_eq
+  have h1 := h_eq.1
+  have h2 := h_eq.2
+  omega
 
 /-- Cross-warp LDS bytes required when each Wave32 warp reduces 1 full row independently. -/
 def bf16ShortW32CrossWarpLdsBytes : Nat := 0
@@ -663,23 +663,17 @@ theorem bf16_short_w32_zero_lds_row_partition
       block1 < grid_blocks ∧
       warp1 < rows_per_block ∧
       block1 * rows_per_block + warp1 = r1 ∧
+      block2 < grid_blocks ∧
+      warp2 < rows_per_block ∧
+      block2 * rows_per_block + warp2 = r2 ∧
       (block1 = block2 ∧ warp1 = warp2 → r1 = r2) ∧
       bf16ShortW32CrossWarpLdsBytes = 0 := by
   dsimp only [bf16ShortW32CrossWarpLdsBytes]
-  constructor
-  · omega
-  · constructor
-    · omega
-    · constructor
-      · omega
-      · constructor
-        · omega
-        · constructor
-          · intro h_eq
-            have h1 := h_eq.1
-            have h2 := h_eq.2
-            omega
-          · rfl
+  refine ⟨by omega, by omega, by omega, by omega, by omega, by omega, by omega, ?_, rfl⟩
+  intro h_eq
+  have h1 := h_eq.1
+  have h2 := h_eq.2
+  omega
 
 -- ============================================================================
 -- 13. RDNA3 (`gfx1101`) 2-Rows/Block Interleaved MMVQ Bounds (PR #34732)
@@ -785,6 +779,7 @@ theorem head_screen_2bit_sound
       (r / 128) * 128 + ((r % 128) / 16) * 16 + (r % 16) = r ∧
       bytes_2bit_row < bytes_q6k_row ∧
       bytes_q6k_row - bytes_2bit_row = 1104 ∧
+      i / 256 < (2 * n_blocks + 255) / 256 ∧
       i % 256 < 256 ∧
       (i / 256) * 256 + (i % 256) = i := by
   dsimp only
@@ -839,22 +834,19 @@ theorem router_plan_fusion_bounds
     (he_hi : n_expert ≤ 256)
     (ht : t < n_tokens) (hj : j < k) :
     let n_entries := n_tokens * k
-    n_entries ≤ 80 ∧
+    1 ≤ n_entries ∧
+      n_entries ≤ 80 ∧
       t * k + j < n_entries ∧
       n_entries ≤ 256 ∧
       n_expert ≤ 256 := by
   dsimp only
-  constructor
-  · exact Nat.mul_le_mul ht_hi hk_hi
-  · constructor
-    · have h1 : t * k + j < t * k + k := Nat.add_lt_add_left hj (t * k)
-      have h2 : t * k + k = (t + 1) * k := by rw [Nat.succ_mul]
-      have h3 : (t + 1) * k ≤ n_tokens * k := Nat.mul_le_mul_right k ht
-      omega
-    · constructor
-      · have hle : n_tokens * k ≤ 80 := Nat.mul_le_mul ht_hi hk_hi
-        omega
-      · exact he_hi
+  refine ⟨Nat.mul_pos ht_lo hk_lo, Nat.mul_le_mul ht_hi hk_hi, ?_, ?_, he_hi⟩
+  · have h1 : t * k + j < t * k + k := Nat.add_lt_add_left hj (t * k)
+    have h2 : t * k + k = (t + 1) * k := by rw [Nat.succ_mul]
+    have h3 : (t + 1) * k ≤ n_tokens * k := Nat.mul_le_mul_right k ht
+    omega
+  · have hle : n_tokens * k ≤ 80 := Nat.mul_le_mul ht_hi hk_hi
+    omega
 
 /--
   19. Persistent Co-Resident BF16 HC Fused Kernel (`rdna_gr_bf16_fused`) Deadlock-Freedom:
@@ -870,12 +862,14 @@ theorem rdna_gr_bf16_fused_coresident_safe
     (h_cus : 7 ≤ cus) (h_per : 1 ≤ per) :
     let safe_cap := Nat.min safe_blocks ((cus - 6) * per)
     let nb := (Nat.min 96 safe_cap / 8) * 8
-    nb % 8 = 0 ∧
+    1 ≤ (cus - 6) * per ∧
+      nb % 8 = 0 ∧
       nb ≤ 96 ∧
       nb ≤ safe_blocks ∧
       nb ≤ (cus - 6) * per ∧
       (cus - 6) * per ≤ cus * per := by
   dsimp only
+  have h_pos_cap : 1 ≤ (cus - 6) * per := Nat.mul_pos (by omega) h_per
   have h_le_cap : (Nat.min 96 (Nat.min safe_blocks ((cus - 6) * per)) / 8) * 8 ≤
       Nat.min 96 (Nat.min safe_blocks ((cus - 6) * per)) := by
     have hdm := Nat.div_add_mod (Nat.min 96 (Nat.min safe_blocks ((cus - 6) * per))) 8
@@ -886,15 +880,7 @@ theorem rdna_gr_bf16_fused_coresident_safe
   have h_min3 : Nat.min safe_blocks ((cus - 6) * per) ≤ safe_blocks := Nat.min_le_left _ _
   have h_min4 : Nat.min safe_blocks ((cus - 6) * per) ≤ (cus - 6) * per := Nat.min_le_right _ _
   have h_sub : (cus - 6) * per ≤ cus * per := Nat.mul_le_mul_right per (by omega)
-  constructor
-  · omega
-  · constructor
-    · omega
-    · constructor
-      · omega
-      · constructor
-        · omega
-        · exact h_sub
+  exact ⟨h_pos_cap, by omega, by omega, by omega, by omega, h_sub⟩
 
 /--
   20. Multi-WGP Parallel `router_top10_resident_plan` Last-Arriving Block Uniqueness:
@@ -978,6 +964,43 @@ theorem i8_to_h_fp16_bit_trick_exact (b : Int) (h_lo : -128 ≤ b) (h_hi : b ≤
     0 ≤ u ∧ u < 256 ∧ u < 1024 ∧ (1024 + u) - 1152 = b := by
   dsimp only
   omega
+
+/--
+  23b. Bit-Level `UInt16` Companion for RDNA3 `i8_to_h` (`qsa_prompt_attn_wmma.cuh:61-71`):
+  For every raw two's-complement byte `b_byte : UInt8`, forming
+  `fp16_bits = 0x6400 ||| ((b_byte ^^^ 0x80).toUInt16)` has:
+  - zero bit overlap between the exponent word `0x6400` and mantissa `u16` (`0x6400 &&& u16 = 0`),
+  - exact sign bit `0`, exact IEEE-754 FP16 biased exponent `25` (`(fp16_bits >>> 10) &&& 0x1F = 25`),
+  - exact 10-bit mantissa `(fp16_bits &&& 0x03FF) = u16` with `u16.toNat < 256 < 1024`,
+  - exact additive bit equivalence `fp16_bits = 0x6400 + u16`.
+-/
+theorem i8_to_h_fp16_bitvec_exact (b_byte : UInt8) :
+    let u16 : UInt16 := (b_byte ^^^ 0x80).toUInt16
+    let fp16_bits : UInt16 := (0x6400 : UInt16) ||| u16
+    ((0x6400 : UInt16) &&& u16 = 0) ∧
+      (fp16_bits = (0x6400 : UInt16) + u16) ∧
+      (fp16_bits >>> 15 = 0) ∧
+      (((fp16_bits >>> 10) &&& 0x1F) = 25) ∧
+      ((fp16_bits &&& 0x03FF) = u16) ∧
+      u16.toNat < 256 := by
+  have h_all : ∀ x : BitVec 8,
+      let u16 : BitVec 16 := BitVec.zeroExtend 16 (x ^^^ 0x80#8)
+      let fp16_bits : BitVec 16 := 0x6400#16 ||| u16
+      ((0x6400#16 &&& u16) = 0#16) ∧
+        (fp16_bits = 0x6400#16 + u16) ∧
+        (fp16_bits >>> 15 = 0#16) ∧
+        (((fp16_bits >>> 10) &&& 0x1F#16) = 25#16) ∧
+        ((fp16_bits &&& 0x03FF#16) = u16) ∧
+        u16.toNat < 256 := by
+    decide
+  rcases h_all b_byte.toBitVec with ⟨h_and, h_add, h_sign, h_exp, h_mant, h_lt⟩
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_⟩
+  · exact UInt16.toBitVec_inj.mp h_and
+  · exact UInt16.toBitVec_inj.mp h_add
+  · exact UInt16.toBitVec_inj.mp h_sign
+  · exact UInt16.toBitVec_inj.mp h_exp
+  · exact UInt16.toBitVec_inj.mp h_mant
+  · exact h_lt
 
 /--
   24. QSA Pair Kernel 4-Cell Sorted-Union Fast Path Soundness & LDS Window Bounds
@@ -1071,8 +1094,8 @@ theorem bf16_bk64_lds_budgets :
 /--
   27. `gr_upmix_v2_kernel` LDS Dual-Residency & Tile Partition (`kernels_moe_qsa.cuh`):
   With `UM2_T = 64`, `UM2_D = 32`, `BK = 64`, `LDK = 72`, and 8 waves (`wm < 4`, `wn < 2`):
-  - `sA[64][72]` (`9,216 B`) + `sB[32][72]` (`4,608 B`) = `13,824 B` (Wait: double-buffered or
-    2-stage `27,648 B` for FP16/BF16, `2 * 27648 = 55,296 ≤ 65,536` → 2 WG/CU = 8 waves/SIMD).
+  - `sA[64][72]` (`9,216 B`) + `sB[4 * 32][72]` (`18,432 B`) = `27,648 B` per workgroup
+    (`2 * 27,648 = 55,296 ≤ 65,536` → 2 WG/CU = 8 waves/SIMD; verified in `27b`).
   - Output `(m_rel = 16*wm + 2*e + hi, n_rel = 16*wn + l16)` covers `[0, 64) × [0, 32)` bijectively.
 -/
 theorem gr_upmix_v2_tile_and_lds_bound
@@ -1098,8 +1121,477 @@ theorem qsa_pair_min_q_guard_exact (n_q qi : Nat) (h_long : 256 ≤ n_q) (h_qi :
     let nb := (n_q + 1) / 2
     let b := qi / 2
     let s := qi % 2
-    b < nb ∧ (s = 0 ∨ s = 1) ∧ 2 * b + s = qi ∧ (2 * nb = n_q ∨ 2 * nb = n_q + 1) := by
+    128 ≤ nb ∧ b < nb ∧ (s = 0 ∨ s = 1) ∧ 2 * b + s = qi ∧ (2 * nb = n_q ∨ 2 * nb = n_q + 1) := by
   dsimp only
   omega
+
+/-- QSA pair dispatch guard mirroring `qsa_prompt_attn_wmma.cuh:1195-1196`. -/
+def qsaUsePairDispatch
+    (pair_enabled fast not_bf16_fa : Bool)
+    (logical_rows min_t G n_q : Nat) : Bool :=
+  pair_enabled && fast && decide (min_t ≤ logical_rows) &&
+    not_bf16_fa && (G == 8) && decide (256 ≤ n_q)
+
+/--
+  28c. QSA Pair Dispatch Split (`n_q < 256` vs `n_q ≥ 256`, `qsa_prompt_attn_wmma.cuh:1195-1196`):
+  - Whenever `n_q < 256`, `qsaUsePairDispatch` is unconditionally `false` (short prompts
+    always execute the single-query path).
+  - Whenever `256 ≤ n_q` and all eligibility predicates hold (`pair_enabled`, `fast`,
+    `min_t ≤ logical_rows`, `not_bf16_fa`, `G = 8`), `qsaUsePairDispatch` is `true`
+    and the paired grid has `128 ≤ (n_q + 1) / 2`.
+-/
+theorem qsa_pair_dispatch_split_exact
+    (pair_enabled fast not_bf16_fa : Bool)
+    (logical_rows min_t G n_q : Nat) :
+    (n_q < 256 →
+      qsaUsePairDispatch pair_enabled fast not_bf16_fa logical_rows min_t G n_q = false) ∧
+    (256 ≤ n_q →
+      pair_enabled = true → fast = true → min_t ≤ logical_rows →
+      not_bf16_fa = true → G = 8 →
+      qsaUsePairDispatch pair_enabled fast not_bf16_fa logical_rows min_t G n_q = true ∧
+        128 ≤ (n_q + 1) / 2) := by
+  constructor
+  · intro h_short
+    have h_dec : decide (256 ≤ n_q) = false := by
+      simp [decide_eq_false_iff_not]
+      omega
+    simp [qsaUsePairDispatch, h_dec]
+  · intro h_long h_pe h_fast h_rows h_nbf h_g
+    have h_dec_rows : decide (min_t ≤ logical_rows) = true := by
+      simp [h_rows]
+    have h_dec_nq : decide (256 ≤ n_q) = true := by
+      simp [h_long]
+    constructor
+    · simp [qsaUsePairDispatch, h_pe, h_fast, h_dec_rows, h_nbf, h_g, h_dec_nq]
+    · omega
+
+/--
+  24b. QSA Pair Single-Cell Window Safety & Overflow-Free Separation (`qsa_prompt_attn_wmma.cuh`):
+  - On the single-cell path (`c - p ≤ 31` with refill condition `p - b ≤ 28`), `c - b < 64`.
+  - Checking `vmin ≤ INT_MAX - 4 ∧ v0 ≥ vmin + 4` avoids signed 32-bit overflow while matching
+    the exact `Nat` separation condition.
+-/
+theorem qsa_pair_lds_window_single_cell_safe
+    (p b c : Nat)
+    (h_pb_lo : b ≤ p)
+    (h_pb_hi : p - b ≤ 28)
+    (h_cp_lo : p ≤ c)
+    (h_cp_hi : c - p ≤ 31) :
+    c - b < 64 := by
+  omega
+
+theorem qsa_pair_sep_no_i32_overflow
+    (v0 vmin : Nat)
+    (h_bound : vmin ≤ 2147483647 - 4)
+    (h_ge : v0 ≥ vmin + 4) :
+    vmin + 4 ≤ 2147483647 ∧ v0 - vmin ≥ 4 := by
+  omega
+
+/--
+  26b. General `pfg::kernel_bf16_bk64` N-Tile Bijection for `TN ∈ {1, 2, 4}` (`BN = 64, 128, 256`):
+  With `WN = 16 * TN`, `wn < 4`, `j < TN`, `l16 < 16`, the coordinate
+  `n_rel = WN * wn + 16 * j + l16` maps bijectively onto `[0, 4 * WN)`.
+-/
+theorem bf16_bk64_tile_partition_general
+    (TN wn j l16 : Nat)
+    (hTN : TN = 1 ∨ TN = 2 ∨ TN = 4)
+    (hwn : wn < 4) (hj : j < TN) (hl16 : l16 < 16) :
+    let WN := 16 * TN
+    let n_rel := WN * wn + 16 * j + l16
+    n_rel < 4 * WN ∧
+      n_rel / WN = wn ∧
+      (n_rel % WN) / 16 = j ∧
+      n_rel % 16 = l16 := by
+  rcases hTN with rfl | rfl | rfl <;> dsimp only <;> omega
+
+/--
+  27b. `gr_upmix_v2_kernel` Exact Single-Stage LDS Dual-Residency (`kernels_moe_qsa.cuh:729-731`):
+  `sA[64][72]` (`9,216 B`) + `sB[4 * 32][72]` (`18,432 B`) = `27,648 B` per workgroup,
+  so 2 workgroups per CU consume `55,296 B ≤ 65,536 B`.
+-/
+theorem gr_upmix_v2_lds_dual_residency :
+    let sA_bytes := 64 * 72 * 2
+    let sB_bytes := (4 * 32) * 72 * 2
+    let wg_bytes := sA_bytes + sB_bytes
+    sA_bytes = 9216 ∧ sB_bytes = 18432 ∧ wg_bytes = 27648 ∧ 2 * wg_bytes ≤ 65536 := by
+  decide
+
+/--
+  28b. QSA Pair 65534-Query Chunking Safety (`qsa_prompt_attn_wmma.cuh:1199-1201`):
+  Chunking `n_q > 0` by `65534` guarantees every chunk has `1 ≤ chunk_len ≤ 65534`,
+  `nb = (chunk_len + 1) / 2 ≤ 32767`, and `qi0 = 2 * b < chunk_len` for all `b < nb`.
+-/
+theorem qsa_pair_chunk_dispatch_safe
+    (n_q q0 b : Nat)
+    (hq0 : q0 < n_q)
+    (hb : b < (Nat.min 65534 (n_q - q0) + 1) / 2) :
+    let chunk_len := Nat.min 65534 (n_q - q0)
+    1 ≤ chunk_len ∧ chunk_len ≤ 65534 ∧
+      (chunk_len + 1) / 2 ≤ 32767 ∧
+      2 * b < chunk_len := by
+  have _ := hq0
+  dsimp only [Nat.min_def] at hb ⊢
+  split at hb <;> split <;> omega
+
+/--
+  29. Track 1 — `verify_record.inl` Subtraction-Based Cap Guard Equivalence:
+  When `kept ≤ cap`, checking `b > cap - kept` is exact and overflow-free (equivalent to
+  `kept + b > cap` in `Nat` without any `uint64_t` addition wrap-around).
+-/
+theorem verify_record_cap_overflow_free (kept b cap : Nat) (h_kept : kept ≤ cap) :
+    (b > cap - kept ↔ kept + b > cap) := by
+  omega
+
+/--
+  30. Track 1 — MiB-to-Bytes `<< 20` Shift Overflow-Freedom (`vmm.cpp`, `generate.cpp`,
+  `expert_source_pin_complement.inl`):
+  Clamping `mib ≤ (2^64 - 1) / 2^20` guarantees `mib * 2^20 < 2^64`.
+-/
+theorem mib_shift_u64_no_overflow (mib : Nat) (h_max : mib ≤ (2^64 - 1) / 2^20) :
+    mib * 2^20 < 2^64 := by
+  omega
+
+/--
+  31. Track 2 — Grouped GEMM Signed `int32` Grid & `hcdown_validate_grid` Safety (`wmma_gemm.cu`):
+  Enforcing `grid64 ≤ 0x7FFFFFFF` guarantees `blockIdx.x` fits in non-negative signed `int32`,
+  and `nd + ni ≤ 2^30` guarantees `nd + ni < 2^31` (zero signed 32-bit wrap-around).
+-/
+theorem grouped_grid_i32_and_hcdown_safe
+    (grid64 nd ni : Nat)
+    (hg : grid64 ≤ 2147483647)
+    (hsum : nd + ni ≤ 1073741824) :
+    grid64 < 2147483648 ∧ nd + ni < 2147483648 := by
+  omega
+
+/--
+  32. Track 3 — `q4_file.cpp` Manifest Section Bounds Overflow-Freedom:
+  Checking `t_off ≤ sec_size ∧ t_bytes ≤ sec_size - t_off` guarantees `t_off + t_bytes ≤ sec_size`
+  with zero `uint64_t` addition wrap-around.
+-/
+theorem q4_file_manifest_bounds_no_wrap
+    (t_off t_bytes sec_size : Nat)
+    (h1 : t_off ≤ sec_size)
+    (h2 : t_bytes ≤ sec_size - t_off) :
+    t_off + t_bytes ≤ sec_size := by
+  omega
+
+/--
+  33. Track 3 — `q4_spec.cu` `refresh_ids_kernel` Clamp & Stride-32 Bijection:
+  Clamping `k` into `[1, n]` for `n ≥ 1` ensures `1 ≤ k_clamped ≤ n`, and every index
+  `idx < n` is visited uniquely by lane `tid = idx % 32 < 32` at iteration `iter = idx / 32`.
+-/
+theorem q4_spec_refresh_ids_clamp_and_stride
+    (n k idx : Nat) (hn : 1 ≤ n) (hidx : idx < n) :
+    let k_clamped := Nat.min n (Nat.max 1 k)
+    let tid := idx % 32
+    let iter := idx / 32
+    1 ≤ k_clamped ∧ k_clamped ≤ n ∧ tid < 32 ∧ tid + 32 * iter = idx := by
+  dsimp only [Nat.min_def, Nat.max_def]
+  split <;> split <;> omega
+
+/--
+  34. Track 3 — `q4_vision.hpp` `.sve` Dimension Doubling Overflow Guard:
+  Requiring `h ≤ 2147483647 / 2` guarantees `2 * h ≤ 2147483647` (no signed `int32` overflow).
+-/
+theorem q4_vision_sve_dim_guard (h : Nat) (hh : h ≤ 2147483647 / 2) :
+    2 * h ≤ 2147483647 := by
+  omega
+
+/--
+  35. Track 5 — POSIX `kill(-pid, sig)` Broadcast Safety (`native-control-spawn.mjs`,
+  `wddm-vram-supervisor.mjs`):
+  Requiring `pid > 1` guarantees `-pid < -1`, strictly excluding `0` (own process group)
+  and `-1` (all user processes).
+-/
+theorem posix_kill_pid_guard_safe (pid : Int) (h_pid : pid > 1) :
+    -pid < -1 ∧ -pid ≠ 0 ∧ -pid ≠ -1 := by
+  omega
+
+/--
+  36. Track 7 — 256K Needle Gate Strict All-Pass Invariant (`track1_ab_evaluator.py`,
+  `benchmark_record_ledger.py`):
+  Requiring `n_total ≥ 3 ∧ n_pass = n_total` guarantees `n_pass ≥ 3 ∧ n_pass ≤ n_total`
+  and strictly rejects both partial failures (`n_pass < n_total`) and impossible counts
+  (`n_pass > n_total`).
+-/
+theorem needle_256k_gate_strict_all_pass (n_total n_pass : Nat)
+    (h_gate : n_total ≥ 3 ∧ n_pass = n_total) :
+    n_pass ≥ 3 ∧ n_pass ≤ n_total ∧ ¬(n_pass < n_total) ∧ ¬(n_pass > n_total) := by
+  omega
+
+/--
+  37. Track 8 — LPT Unittest Batch Sharding Preserves 100% Test Coverage (`ci_hardware_free_all.py`):
+  Splitting any list of test-file counts into two shards (or any fold partition) preserves
+  the exact total number of tests executed (zero dropped test files).
+-/
+def sumList : List Nat → Nat
+  | [] => 0
+  | x :: xs => x + sumList xs
+
+theorem lpt_shard_append_preserves_total (a b : List Nat) :
+    sumList (a ++ b) = sumList a + sumList b := by
+  induction a with
+  | nil => simp [sumList]
+  | cons x xs ih =>
+    simp [sumList, ih, Nat.add_assoc]
+
+theorem lpt_shard_flatten_preserves_total (shards : List (List Nat)) :
+    sumList shards.flatten = sumList (shards.map sumList) := by
+  induction shards with
+  | nil => simp [sumList]
+  | cons s ss ih =>
+    simp [List.flatten, List.map, sumList, lpt_shard_append_preserves_total, ih]
+
+-- ============================================================================
+-- Round 2 Track 5 Formal Safety Theorems (38–45)
+-- ============================================================================
+
+/--
+  38. 512K Context Byte-Offset `uint64_t` Overflow-Freedom:
+  For 512K context (`max_seq = 524288`), up to `64` KV heads, `256` head dim, and
+  `4` bytes/element (FP32/FP16/BF16/INT8), every flattened tensor byte offset
+  `((tok * n_head + head) * head_dim + dim) * elem_bytes` is strictly below `2^64`
+  (bounded by `34,359,738,368 = 32 GiB`, which overflows signed `int32_t` at `2 GiB`
+  but remains overflow-free in `uint64_t`/`size_t`).
+-/
+theorem ctx_512k_byte_offset_u64_no_overflow
+    (tok n_head head head_dim dim elem_bytes : Nat)
+    (h_tok : tok < 524288)
+    (h_nh : n_head ≤ 64)
+    (h_head : head < n_head)
+    (h_hd : head_dim ≤ 256)
+    (h_dim : dim < head_dim)
+    (h_eb : elem_bytes ≤ 4) :
+    let elem_idx := (tok * n_head + head) * head_dim + dim
+    let byte_off := elem_idx * elem_bytes
+    elem_idx < 524288 * 64 * 256 ∧
+      byte_off < 524288 * 64 * 256 * 4 ∧
+      byte_off < 2^64 := by
+  have h1 : tok * n_head + head < 524288 * n_head := by
+    have h_step : (tok + 1) * n_head ≤ 524288 * n_head := Nat.mul_le_mul_right n_head h_tok
+    rw [Nat.succ_mul] at h_step
+    omega
+  have h2 : 524288 * n_head ≤ 524288 * 64 := Nat.mul_le_mul_left 524288 h_nh
+  have h3 : tok * n_head + head < 524288 * 64 := Nat.lt_of_lt_of_le h1 h2
+  have h4 : (tok * n_head + head) * head_dim + dim < (524288 * 64) * head_dim := by
+    have h_step : ((tok * n_head + head) + 1) * head_dim ≤ (524288 * 64) * head_dim :=
+      Nat.mul_le_mul_right head_dim h3
+    rw [Nat.succ_mul] at h_step
+    omega
+  have h5 : (524288 * 64) * head_dim ≤ 524288 * 64 * 256 :=
+    Nat.mul_le_mul_left (524288 * 64) h_hd
+  have h_elem : (tok * n_head + head) * head_dim + dim < 524288 * 64 * 256 :=
+    Nat.lt_of_lt_of_le h4 h5
+  have h_byte1 : ((tok * n_head + head) * head_dim + dim) * elem_bytes ≤
+      ((tok * n_head + head) * head_dim + dim) * 4 :=
+    Nat.mul_le_mul_left _ h_eb
+  have h_byte2 : ((tok * n_head + head) * head_dim + dim) * 4 < (524288 * 64 * 256) * 4 :=
+    Nat.mul_lt_mul_of_pos_right h_elem (by decide)
+  have h_byte : ((tok * n_head + head) * head_dim + dim) * elem_bytes < 524288 * 64 * 256 * 4 :=
+    Nat.lt_of_le_of_lt h_byte1 h_byte2
+  dsimp only
+  refine ⟨h_elem, h_byte, ?_⟩
+  omega
+
+/--
+  39. KV-Cache Page/Block Index Bijection & Rollback Bounds:
+  For any positive `page_size > 0`, token positions `pos1, pos2 < max_pages * page_size`,
+  and rollback position `new_pos ≤ pos1`:
+  - `(pos1 / page_size, pos1 % page_size)` is in-bounds and reconstructs `pos1`,
+  - the mapping is injective across `(pos1, pos2)`,
+  - rolling back to `new_pos` never increases the page index or active page count,
+    and active pages stay bounded by `max_pages`.
+-/
+theorem kv_page_index_bijection_and_rollback_safe
+    (page_size max_pages pos1 pos2 new_pos : Nat)
+    (hps : 0 < page_size)
+    (h1 : pos1 < max_pages * page_size)
+    (h2 : pos2 < max_pages * page_size)
+    (h_rb : new_pos ≤ pos1) :
+    let p1 := pos1 / page_size
+    let s1 := pos1 % page_size
+    let p2 := pos2 / page_size
+    let s2 := pos2 % page_size
+    p1 < max_pages ∧
+      s1 < page_size ∧
+      p1 * page_size + s1 = pos1 ∧
+      p2 < max_pages ∧
+      s2 < page_size ∧
+      (p1 = p2 ∧ s1 = s2 → pos1 = pos2) ∧
+      new_pos / page_size ≤ p1 ∧
+      (new_pos + page_size - 1) / page_size ≤ (pos1 + page_size - 1) / page_size ∧
+      (pos1 + page_size - 1) / page_size ≤ max_pages := by
+  have hp1 : pos1 / page_size < max_pages := by
+    rw [Nat.div_lt_iff_lt_mul hps]
+    exact h1
+  have hp2 : pos2 / page_size < max_pages := by
+    rw [Nat.div_lt_iff_lt_mul hps]
+    exact h2
+  have hs1 : pos1 % page_size < page_size := Nat.mod_lt pos1 hps
+  have hs2 : pos2 % page_size < page_size := Nat.mod_lt pos2 hps
+  have hrec1 : (pos1 / page_size) * page_size + pos1 % page_size = pos1 := by
+    have h := Nat.div_add_mod pos1 page_size
+    rw [Nat.mul_comm] at h
+    exact h
+  have hrec2 : (pos2 / page_size) * page_size + pos2 % page_size = pos2 := by
+    have h := Nat.div_add_mod pos2 page_size
+    rw [Nat.mul_comm] at h
+    exact h
+  have h_rb_page : new_pos / page_size ≤ pos1 / page_size :=
+    Nat.div_le_div_right h_rb
+  have h_rb_cnt : (new_pos + page_size - 1) / page_size ≤ (pos1 + page_size - 1) / page_size :=
+    Nat.div_le_div_right (by omega)
+  have h_cnt_le : (pos1 + page_size - 1) / page_size ≤ max_pages := by
+    have h_lt : pos1 + page_size - 1 < (max_pages + 1) * page_size := by
+      rw [Nat.succ_mul]
+      omega
+    have h_div_lt : (pos1 + page_size - 1) / page_size < max_pages + 1 := by
+      rw [Nat.div_lt_iff_lt_mul hps]
+      exact h_lt
+    omega
+  dsimp only
+  refine ⟨hp1, hs1, hrec1, hp2, hs2, ?_, h_rb_page, h_rb_cnt, h_cnt_le⟩
+  intro heq
+  rw [← hrec1, ← hrec2, heq.1, heq.2]
+
+/--
+  40. Speculative Decoding Multi-Step Accept/Reject Token Conservation:
+  Given `emitted < max_tokens`, draft length `draft_k ≥ 1`, and accepted prefix
+  `accepted ≤ draft_k`, committing `step_out = min(accepted + 1, max_tokens - emitted)`
+  tokens guarantees:
+  - strict forward progress `1 ≤ step_out ≤ draft_k + 1`,
+  - budget safety `emitted < emitted + step_out ≤ max_tokens`,
+  - exact remaining-token conservation,
+  - and when `accepted + 1 ≤ max_tokens - emitted`, `step_out = accepted + 1`.
+-/
+theorem spec_multistep_token_conservation
+    (emitted max_tokens draft_k accepted : Nat)
+    (h_rem : emitted < max_tokens)
+    (h_dk : 1 ≤ draft_k)
+    (h_acc : accepted ≤ draft_k) :
+    let step_out := Nat.min (accepted + 1) (max_tokens - emitted)
+    let next_emitted := emitted + step_out
+    1 ≤ step_out ∧
+      step_out ≤ draft_k + 1 ∧
+      2 ≤ draft_k + 1 ∧
+      emitted < next_emitted ∧
+      next_emitted ≤ max_tokens ∧
+      next_emitted + (max_tokens - next_emitted) = max_tokens ∧
+      (accepted + 1 ≤ max_tokens - emitted → step_out = accepted + 1) := by
+  dsimp only [Nat.min_def]
+  split <;> omega
+
+/--
+  41. Wave32 Butterfly XOR Reduction Closure, Involution & Distinct-Partner Invariant:
+  For any Wave32 lane `lane < 32` (`BitVec 32`) and butterfly stride
+  `step ∈ {1, 2, 4, 8, 16}` (`__shfl_xor_sync` / RDNA3 `ds_swizzle` / `v_permlane`):
+  - `(lane ^^^ step).toNat < 32` (never leaves the 32-lane wave),
+  - `(lane ^^^ step) ^^^ step = lane` (exact involution / symmetric partner pairing),
+  - `lane ^^^ step ≠ lane` (no lane ever self-exchanges).
+-/
+theorem wave32_butterfly_xor_in_bounds_and_involution
+    (lane step : BitVec 32)
+    (h_lane : lane.toNat < 32)
+    (h_step : step = 1#32 ∨ step = 2#32 ∨ step = 4#32 ∨ step = 8#32 ∨ step = 16#32) :
+    (lane ^^^ step).toNat < 32 ∧
+      (lane ^^^ step) ^^^ step = lane ∧
+      lane ^^^ step ≠ lane := by
+  have h_eq : BitVec.zeroExtend 32 (BitVec.ofNat 5 lane.toNat) = lane := by
+    apply BitVec.eq_of_toNat_eq
+    simp
+    omega
+  rw [← h_eq]
+  generalize BitVec.ofNat 5 lane.toNat = l
+  rcases h_step with rfl | rfl | rfl | rfl | rfl
+  · revert l; decide
+  · revert l; decide
+  · revert l; decide
+  · revert l; decide
+  · revert l; decide
+
+/--
+  42. 0-SSD VRAM + RAM Residency Budget Conservation:
+  Under the 0-SSD residency invariant (`ssd_spill = 0`, `vram_used + vram_reserve ≤ vram_cap`,
+  `ram_used ≤ ram_cap`), migrating `delta ≤ vram_used` bytes from VRAM to RAM when
+  `delta ≤ ram_cap - ram_used` preserves:
+  - VRAM headroom (`(vram_used - delta) + vram_reserve ≤ vram_cap`),
+  - RAM cap (`ram_used + delta ≤ ram_cap`),
+  - exact total resident byte conservation (`(vram_used - delta) + (ram_used + delta) = vram_used + ram_used`),
+  - and combined dual-tier budget (`vram_used + ram_used ≤ (vram_cap - vram_reserve) + ram_cap`).
+-/
+theorem zero_ssd_vram_ram_residency_conservation
+    (vram_used vram_reserve vram_cap ram_used ram_cap delta : Nat)
+    (h_vram : vram_used + vram_reserve ≤ vram_cap)
+    (h_ram : ram_used ≤ ram_cap)
+    (h_delta_v : delta ≤ vram_used)
+    (h_delta_r : delta ≤ ram_cap - ram_used) :
+    let vram_next := vram_used - delta
+    let ram_next := ram_used + delta
+    vram_next + vram_reserve ≤ vram_cap ∧
+      ram_next ≤ ram_cap ∧
+      vram_next + ram_next = vram_used + ram_used ∧
+      vram_used + ram_used ≤ (vram_cap - vram_reserve) + ram_cap := by
+  dsimp only
+  omega
+
+/--
+  43. Radix Prefix Cache Capacity & Minimal LRU Eviction Invariant:
+  Given capacity `cap > 0`, resident nodes `used ≤ cap`, and incoming prefix insert
+  `ins ≤ cap`, evicting `evict = if used + ins ≤ cap then 0 else (used + ins) - cap`
+  guarantees:
+  - `evict ≤ used` (never underflows resident count),
+  - `(used - evict) + ins ≤ cap` (capacity invariant preserved),
+  - `used + ins ≤ cap → evict = 0` (zero unnecessary evictions),
+  - `cap < used + ins → (used - evict) + ins = cap` (exact minimal eviction).
+-/
+theorem radix_prefix_cache_eviction_invariant
+    (cap used ins : Nat)
+    (h_cap : 0 < cap)
+    (h_used : used ≤ cap)
+    (h_ins : ins ≤ cap) :
+    let evict := if used + ins ≤ cap then 0 else (used + ins) - cap
+    let free_before := cap - used
+    1 ≤ cap ∧
+      used + free_before = cap ∧
+      evict ≤ used ∧
+      (used - evict) + ins ≤ cap ∧
+      (used + ins ≤ cap → evict = 0) ∧
+      (cap < used + ins → (used - evict) + ins = cap) := by
+  dsimp only
+  split <;> omega
+
+/--
+  44. C++ `int64_t` / `size_t` Checked Multiplication Guard Equivalence:
+  For any positive factor `a > 0` and integer upper bound `max_val` (e.g., `INT32_MAX`,
+  `INT64_MAX`, `SIZE_MAX`), the overflow-free division guard `b ≤ max_val / a` is
+  both sound and complete: `b ≤ max_val / a ↔ a * b ≤ max_val`.
+-/
+theorem checked_mul_overflow_guard_exact (a b max_val : Nat) (ha : 0 < a) :
+    (b ≤ max_val / a ↔ a * b ≤ max_val) := by
+  constructor
+  · intro h
+    have h1 : a * b ≤ a * (max_val / a) := Nat.mul_le_mul_left a h
+    have h2 : a * (max_val / a) ≤ max_val := Nat.mul_div_le max_val a
+    exact Nat.le_trans h1 h2
+  · intro h
+    rw [Nat.mul_comm] at h
+    exact (Nat.le_div_iff_mul_le ha).2 h
+
+/--
+  45. Checked 3-Factor Tensor Byte-Size Multiplication Guard (`a * b * c ≤ max_val`):
+  For positive dimensions `a > 0`, `b > 0`, checking `b ≤ max_val / a` and
+  `c ≤ max_val / (a * b)` guarantees both the intermediate product `a * b ≤ max_val`
+  and the final 3-factor product `a * b * c ≤ max_val` with zero wrap-around.
+-/
+theorem checked_mul3_overflow_guard_exact
+    (a b c max_val : Nat)
+    (ha : 0 < a) (hb : 0 < b)
+    (h_ab : b ≤ max_val / a)
+    (h_abc : c ≤ max_val / (a * b)) :
+    a * b ≤ max_val ∧ a * b * c ≤ max_val := by
+  have h1 : a * b ≤ max_val := (checked_mul_overflow_guard_exact a b max_val ha).1 h_ab
+  have hab_pos : 0 < a * b := Nat.mul_pos ha hb
+  have h2 : (a * b) * c ≤ max_val := (checked_mul_overflow_guard_exact (a * b) c max_val hab_pos).1 h_abc
+  exact ⟨h1, h2⟩
 
 end StrataOptProofs

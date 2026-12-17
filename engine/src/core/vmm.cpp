@@ -1,6 +1,7 @@
 #include "strata/core/vmm.hpp"
 
 #include <atomic>
+#include <cerrno>
 #include <limits>
 
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
@@ -31,10 +32,11 @@ std::atomic<uint64_t> g_vmm_live_bytes{0};
 
 uint64_t parse_mib_env_bytes(const char* name) {
     const char* cap_env = std::getenv(name);
-    if (cap_env == nullptr || cap_env[0] == '\0') return 0;
+    if (cap_env == nullptr || cap_env[0] == '\0' || cap_env[0] == '-') return 0;
     char* endp = nullptr;
+    errno = 0;
     const unsigned long long mib = std::strtoull(cap_env, &endp, 10);
-    if (endp != cap_env && *endp == '\0' && mib > 0 && mib <= ((std::numeric_limits<uint64_t>::max)() >> 20)) {
+    if (errno == 0 && endp != cap_env && *endp == '\0' && mib > 0 && mib <= ((std::numeric_limits<uint64_t>::max)() >> 20)) {
         return (uint64_t) mib << 20;
     }
     return 0;
@@ -330,7 +332,7 @@ bool VmmRange::unmap_contiguous_va(int64_t lo, int64_t hi) {
 }
 
 void VmmRange::unmap_and_free_run(int64_t lo, int64_t hi) {
-    if (hi <= lo || base_ == 0) return;
+    if (hi <= lo || base_ == 0 || lo < 0 || hi > chunks()) return;
     const Api& a = api();
     const uint64_t gran = gran_ != 0 ? gran_ : a.gran;
     if (!a.ok || gran == 0) return;
@@ -391,10 +393,11 @@ bool vmm_env_disabled() {
 
 uint64_t parse_mib_env_bytes(const char* name) {
     const char* cap_env = std::getenv(name);
-    if (cap_env == nullptr || cap_env[0] == '\0') return 0;
+    if (cap_env == nullptr || cap_env[0] == '\0' || cap_env[0] == '-') return 0;
     char* endp = nullptr;
+    errno = 0;
     const unsigned long long mib = std::strtoull(cap_env, &endp, 10);
-    if (endp != cap_env && *endp == '\0' && mib > 0 && mib <= ((std::numeric_limits<uint64_t>::max)() >> 20)) {
+    if (errno == 0 && endp != cap_env && *endp == '\0' && mib > 0 && mib <= ((std::numeric_limits<uint64_t>::max)() >> 20)) {
         return (uint64_t) mib << 20;
     }
     return 0;
@@ -720,7 +723,7 @@ bool VmmRange::unmap_contiguous_va(int64_t lo, int64_t hi) {
 }
 
 void VmmRange::unmap_and_free_run(int64_t lo, int64_t hi) {
-    if (hi <= lo || base_ == 0) return;
+    if (hi <= lo || base_ == 0 || lo < 0 || hi > chunks()) return;
     const Api& a = api();
     const uint64_t gran = gran_ != 0 ? gran_ : a.gran;
     if (!a.ok || gran == 0) return;

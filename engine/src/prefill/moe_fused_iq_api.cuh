@@ -692,6 +692,7 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
                 default: STRATA_NH_GU(T_IQ4_XS); break;
             }
 #undef STRATA_NH_GU
+            ck(cudaGetLastError(), "experts_native (h11p gu)");
 #define STRATA_NH_D(T) launch_h11p(std::integral_constant<int, T>{}, std::false_type{})
             if (g.d_type == T_Q2_0) STRATA_NH_D(T_Q2_0);
             else if (g.d_type == T_Q5_0) STRATA_NH_D(T_Q5_0);

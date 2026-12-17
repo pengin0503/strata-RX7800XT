@@ -7,6 +7,7 @@
 #pragma once
 
 #include <algorithm>
+#include <cctype>
 #include <cerrno>
 #include <cstdint>
 #include <cstdio>
@@ -66,6 +67,8 @@ inline bool covers(int fd, uint64_t begin, uint64_t count) noexcept {
 }
 
 inline bool pread_exact(int fd, void* dst, size_t len, uint64_t off) noexcept {
+    constexpr uint64_t kMaxOff = static_cast<uint64_t>(std::numeric_limits<off_t>::max());
+    if (off > kMaxOff || len > kMaxOff - off) return false;
     unsigned char* p = static_cast<unsigned char*>(dst);
     size_t done = 0;
     while (done < len) {
@@ -144,6 +147,10 @@ struct Parser {
                 if (i + 1 >= s.size()) return fail("bad escape");
                 char e = s[i + 1];
                 if (e == 'u') {                          // names are ASCII; keep \uXXXX as-is (never matched)
+                    if (i + 6 > s.size()) return fail("truncated unicode escape");
+                    for (size_t k = 2; k < 6; ++k) {
+                        if (!std::isxdigit(static_cast<unsigned char>(s[i + k]))) return fail("bad unicode escape");
+                    }
                     out.append(s, i, 6);
                     i += 6;
                     continue;
@@ -182,7 +189,9 @@ struct Parser {
         i = j;
         return true;
     }
-    bool skip_value() {               // any JSON value (for __metadata__ and unknown fields)
+    bool skip_value(int depth = 0) {  // any JSON value (for __metadata__ and unknown fields)
+        constexpr int kMaxSkipDepth = 64;
+        if (depth > kMaxSkipDepth) return fail("json nesting too deep");
         ws();
         if (i >= s.size()) return fail("value expected");
         char c = s[i];
@@ -193,11 +202,13 @@ struct Parser {
             if (eat(close)) return true;
             do {
                 if (c == '{') { std::string k; if (!str(k) || !eat(':')) return fail("object"); }
-                if (!skip_value()) return false;
+                if (!skip_value(depth + 1)) return false;
             } while (eat(','));
             return eat(close) || fail("unterminated container");
         }
+        const size_t start = i;
         while (i < s.size() && s[i] != ',' && s[i] != '}' && s[i] != ']') ++i;   // number, true, false, null
+        if (i == start) return fail("value expected");
         return true;
     }
     bool int_array(std::vector<int64_t>& out) {
@@ -312,6 +323,8 @@ inline std::string st_read_all(const std::string& path, const StFile& file, std:
 // On POSIX/Linux, all worker threads share one strictly read-only O_RDONLY|O_CLOEXEC fd via EINTR-safe pread.
 inline std::string st_read_all_parallel(const std::string& path, const StFile& file, std::unique_ptr<unsigned char[]>& buf,
                                         size_t& size, int threads) {
+    buf.reset();
+    size = 0;
     uint64_t end = 0;
     for (const auto& kv : file.tensors) end = kv.second.end > end ? kv.second.end : end;
     if (end > std::numeric_limits<size_t>::max()) return "data section is too large";
@@ -321,7 +334,8 @@ inline std::string st_read_all_parallel(const std::string& path, const StFile& f
     if (!st_detail::covers(ro.fd, file.data_start, end)) return "short read in " + path;
 #endif
     size = static_cast<size_t>(end);
-    buf.reset(new unsigned char[size ? size : 1]);
+    buf.reset(new (std::nothrow) unsigned char[size ? size : 1]);
+    if (!buf) { size = 0; return "out of memory reading " + path; }
 #if !defined(_WIN32)
     st_detail::advise_hugepage(buf.get(), size);
     const auto read = [&](size_t begin, size_t count) noexcept {
@@ -337,7 +351,12 @@ inline std::string st_read_all_parallel(const std::string& path, const StFile& f
         return got == count;
     };
 #endif
-    return st_detail::read_parts(size, threads, read) ? "" : "could not complete parallel read in " + path;
+    if (!st_detail::read_parts(size, threads, read)) {
+        buf.reset();
+        size = 0;
+        return "could not complete parallel read in " + path;
+    }
+    return "";
 }
 
 // Read the raw bytes of one tensor.

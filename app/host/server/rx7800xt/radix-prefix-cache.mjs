@@ -1159,6 +1159,7 @@ export class StrataSnapPromotionFilter {
       if (!e || typeof e.key !== 'string') continue;
       normalizedEntries.push({
         ...e,
+        promoted: Boolean(e.promoted),
         hits: parseNonNegativeInt(e.hits, 0),
         tokenCount: parseNonNegativeInt(e.tokenCount, 0),
         snapBytes: parseNonNegativeInt(e.snapBytes, 0),
@@ -1170,6 +1171,16 @@ export class StrataSnapPromotionFilter {
     }
     for (let i = 0; i < normalizedEntries.length; i++) {
       const copy = normalizedEntries[i];
+      const existing = this._entries.get(copy.key);
+      if (existing) {
+        if (existing.promoted) {
+          this._promotedCount = Math.max(0, this._promotedCount - 1);
+          if (existing.snapBytes > 0) {
+            this._diskUsedBytes = Math.max(0, this._diskUsedBytes - existing.snapBytes);
+          }
+        }
+        this._entries.delete(copy.key);
+      }
       this._entries.set(copy.key, copy);
       if (copy.promoted) {
         this._promotedCount += 1;

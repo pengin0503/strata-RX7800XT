@@ -72,8 +72,10 @@ inline bool universal_wmma_prefill_enabled() noexcept {
 inline int universal_wmma_splitk_max() noexcept {
     const char* v = std::getenv("STRATA_GFX1101_UNIVERSAL_WMMA_SPLITK_MAX");
     if (v == nullptr || v[0] == '\0') return 4;
-    const int n = std::atoi(v);
-    return n < 1 ? 1 : (n > 8 ? 8 : n);
+    char* end = nullptr;
+    const long n = std::strtol(v, &end, 10);
+    if (end == v) return 4;
+    return n < 1 ? 1 : (n > 8 ? 8 : static_cast<int>(n));
 }
 
 /// Respects STRATA_PF_VRAM_CAP_MIB (default 2048 MiB ceiling when Split-K needs partials).
@@ -83,8 +85,9 @@ inline std::size_t universal_wmma_splitk_budget_bytes() noexcept {
         // Conservative 64 MiB Split-K partial ceiling when STRATA_PF_VRAM_CAP_MIB is unset.
         return 64ull << 20;
     }
-    const long long mib = std::atoll(v);
-    if (mib <= 0) return 64ull << 20;
+    char* end = nullptr;
+    const long long mib = std::strtoll(v, &end, 10);
+    if (end == v || mib <= 0) return 64ull << 20;
     // Allow at most 1/16 of STRATA_PF_VRAM_CAP_MIB (e.g. 128 MiB at 2048 MiB) for Split-K partials.
     const std::size_t clamped_mib = static_cast<std::size_t>(mib > (1LL << 30) ? (1LL << 30) : mib);
     const std::size_t budget = clamped_mib * 65536ull;
@@ -103,6 +106,8 @@ inline bool device_is_gfx11_or_gfx12(int dev) noexcept {
         if (hipGetDeviceProperties(&prop, dev) == hipSuccess) {
             // Only gfx11 WMMA (16-half Wave32 fragment) is instantiated in this kernel.
             ok = (std::strncmp(prop.gcnArchName, "gfx11", 5) == 0);
+        } else {
+            (void) hipGetLastError();
         }
         c = ok ? 2 : 1;
         cache[dev].store(c, std::memory_order_release);

@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 from array import array
+import contextlib
+import io
 import json
 import math
 import struct
@@ -96,6 +98,43 @@ def _write_safetensors(path: Path, tensors: Dict[str, Tuple[str, Sequence[int], 
         fp.write(header_bytes)
         for chunk in chunks:
             fp.write(chunk)
+
+
+
+_REAL_SUBPROCESS_RUN = subprocess.run
+
+
+def _run_cli(cmd, *, capture_output=False, text=False, check=False, **kwargs):
+    if (
+        isinstance(cmd, (list, tuple))
+        and len(cmd) >= 2
+        and cmd[0] == sys.executable
+        and str(cmd[1]) == str(SCRIPT_PATH)
+        and not kwargs.get("env")
+    ):
+        argv = [str(x) for x in cmd[2:]]
+        out_buf = io.StringIO()
+        err_buf = io.StringIO()
+        rc = 0
+        with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+            try:
+                ret = merger.main(argv)
+                rc = int(ret) if ret is not None else 0
+            except SystemExit as exc:
+                if exc.code is None:
+                    rc = 0
+                elif isinstance(exc.code, int):
+                    rc = exc.code
+                else:
+                    err_buf.write(str(exc.code) + "\n")
+                    rc = 1
+        out_val = out_buf.getvalue() if text else out_buf.getvalue().encode("utf-8")
+        err_val = err_buf.getvalue() if text else err_buf.getvalue().encode("utf-8")
+        res = subprocess.CompletedProcess(cmd, rc, out_val, err_val)
+        if check and rc != 0:
+            raise subprocess.CalledProcessError(rc, cmd, output=out_val, stderr=err_val)
+        return res
+    return _REAL_SUBPROCESS_RUN(cmd, capture_output=capture_output, text=text, check=check, **kwargs)
 
 
 class MixLoraMergeTests(unittest.TestCase):
@@ -459,7 +498,7 @@ class MixLoraMergeTests(unittest.TestCase):
         gguf_b = self.tmp_dir / "b.gguf"
         gguf_merged = self.tmp_dir / "ab_merged.gguf"
 
-        proc_st = subprocess.run(
+        proc_st = _run_cli(
             [
                 sys.executable,
                 str(SCRIPT_PATH),
@@ -491,7 +530,7 @@ class MixLoraMergeTests(unittest.TestCase):
             ],
         )
 
-        proc_merge = subprocess.run(
+        proc_merge = _run_cli(
             [
                 sys.executable,
                 str(SCRIPT_PATH),
@@ -512,7 +551,7 @@ class MixLoraMergeTests(unittest.TestCase):
         self.assertAlmostEqual(merge_json["adapter_lora_alpha"], 4.0, places=5)
 
         # Error check: merge with only 1 input must return non-zero exit code
-        proc_err = subprocess.run(
+        proc_err = _REAL_SUBPROCESS_RUN(
             [sys.executable, str(SCRIPT_PATH), "merge", str(gguf_a), "-o", str(gguf_merged)],
             capture_output=True,
             text=True,
@@ -1182,7 +1221,7 @@ class MixLoraMergeTests(unittest.TestCase):
 
         # 1. merge --method ties --ties-density 0.6 --svd-rank 2 --out-dtype q8_0
         out_ties = self.tmp_dir / "cli_ties.gguf"
-        proc_ties = subprocess.run(
+        proc_ties = _run_cli(
             [
                 sys.executable, str(SCRIPT_PATH), "merge",
                 str(p1), str(p2),
@@ -1204,7 +1243,7 @@ class MixLoraMergeTests(unittest.TestCase):
 
         # 2. merge --method dare --dare-drop-rate 0.2 --seed 7 --svd-energy 0.99
         out_dare = self.tmp_dir / "cli_dare.gguf"
-        proc_dare = subprocess.run(
+        proc_dare = _run_cli(
             [
                 sys.executable, str(SCRIPT_PATH), "merge",
                 str(p1), str(p2),
@@ -1224,7 +1263,7 @@ class MixLoraMergeTests(unittest.TestCase):
 
         # 3. merge --method orthogonal
         out_orth = self.tmp_dir / "cli_orth.gguf"
-        proc_orth = subprocess.run(
+        proc_orth = _run_cli(
             [
                 sys.executable, str(SCRIPT_PATH), "merge",
                 str(p1), str(p2),
@@ -1238,7 +1277,7 @@ class MixLoraMergeTests(unittest.TestCase):
         self.assertEqual(json.loads(proc_orth.stdout)["method"], "orthogonal")
 
         # 4. synergy-matrix (JSON & text)
-        proc_syn_json = subprocess.run(
+        proc_syn_json = _run_cli(
             [sys.executable, str(SCRIPT_PATH), "synergy-matrix", str(p1), str(p2), "--json"],
             capture_output=True, text=True, check=False,
         )
@@ -1249,7 +1288,7 @@ class MixLoraMergeTests(unittest.TestCase):
         self.assertEqual(len(syn_data["interference_matrix"]), 2)
         self.assertEqual(len(syn_data["recommended_scales"]), 2)
 
-        proc_syn_txt = subprocess.run(
+        proc_syn_txt = _run_cli(
             [sys.executable, str(SCRIPT_PATH), "synergy-matrix", str(p1), str(p2)],
             capture_output=True, text=True, check=False,
         )
@@ -1259,7 +1298,7 @@ class MixLoraMergeTests(unittest.TestCase):
         self.assertIn("Recommended Orthogonalized Scales", proc_syn_txt.stdout)
 
         # 5. Invalid CLI argument validation
-        proc_bad = subprocess.run(
+        proc_bad = _run_cli(
             [
                 sys.executable, str(SCRIPT_PATH), "merge",
                 str(p1), str(p2), "-o", str(out_ties),
@@ -2043,7 +2082,7 @@ class MixLoraMergeTests(unittest.TestCase):
         )
 
         out_path = self.tmp_dir / "cli_super.gguf"
-        proc = subprocess.run(
+        proc = _run_cli(
             [
                 sys.executable, str(SCRIPT_PATH), "merge",
                 str(p1), str(p2),
@@ -2285,7 +2324,7 @@ class MixLoraMergeTests(unittest.TestCase):
         )
 
         out_path = self.tmp_dir / "cli_als_pruned.gguf"
-        proc = subprocess.run(
+        proc = _run_cli(
             [
                 sys.executable, str(SCRIPT_PATH), "merge",
                 str(p1), str(p2),

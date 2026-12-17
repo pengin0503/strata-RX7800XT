@@ -43,6 +43,7 @@ async function withServer(handlerOpts, fn) {
   try {
     await fn({ request, baseUrl });
   } finally {
+    server.closeAllConnections?.();
     await new Promise((resolve) => server.close(resolve));
   }
 }

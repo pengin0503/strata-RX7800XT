@@ -27,6 +27,9 @@ from typing import Any
 
 SINGLE_KLD_LIMIT = 0.005
 CUMULATIVE_KLD_LIMIT = 0.006
+_NUM_RE = r"(\d+(?:\.\d+)?)"
+_PREFILL_METRIC_RE = re.compile(rf"^Prefill\s*:\s*(\d+) toks in {_NUM_RE} ms \({_NUM_RE} ms/tok, {_NUM_RE} tok/s\)$", re.M)
+_DECODE_METRIC_RE = re.compile(rf"^Decode\s*:\s*(\d+) toks \((\d+) steps\) in {_NUM_RE} ms \({_NUM_RE} ms/tok, {_NUM_RE} tok/s\)$", re.M)
 
 
 @dataclasses.dataclass
@@ -63,9 +66,8 @@ def parse_mix_metrics(log: str) -> dict[str, Any]:
     _, marker, tail = log.rpartition("--- METRICS ---")
     if not marker:
         return {}
-    num = r"(\d+(?:\.\d+)?)"
-    pf = re.search(rf"^Prefill\s*:\s*(\d+) toks in {num} ms \({num} ms/tok, {num} tok/s\)$", tail, re.M)
-    dec = re.search(rf"^Decode\s*:\s*(\d+) toks \((\d+) steps\) in {num} ms \({num} ms/tok, {num} tok/s\)$", tail, re.M)
+    pf = _PREFILL_METRIC_RE.search(tail)
+    dec = _DECODE_METRIC_RE.search(tail)
     result: dict[str, Any] = {}
     if pf and int(pf[1]) > 0:
         result.update(prefill_tokens=int(pf[1]), prefill_ms=_safe_float(pf[2]), prefill_tok_s=_safe_float(pf[4]))

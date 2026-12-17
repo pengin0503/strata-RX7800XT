@@ -3,6 +3,8 @@
 for the RX 7800 XT 3-Tier Elastic Context Auto-Growth Planner ported from XeStrata."""
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
+
 import os
 import shutil
 import subprocess
@@ -427,85 +429,108 @@ def _compiler_supports_sanitizers() -> bool:
 
 
 class TestXeStrataElasticContextRx7800Xt(unittest.TestCase):
-    def _compile_and_run(self, extra_flags: list[str], label: str) -> None:
-        gpp = shutil.which("g++")
-        if not gpp:
+    gpp: str | None = None
+    san_ok: bool = False
+    results: dict[str, tuple[subprocess.CompletedProcess[str], subprocess.CompletedProcess[str] | None]] = {}
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.gpp = shutil.which("g++")
+        cls.results = {}
+        if not cls.gpp:
+            return
+        repo_root = Path(__file__).resolve().parent.parent
+        context_fit_hpp = repo_root / "engine" / "include" / "strata" / "core" / "context_fit_rx7800xt.hpp"
+        kv_elastic_hpp = repo_root / "engine" / "include" / "strata" / "core" / "kv_elastic_rx7800xt.hpp"
+        if not context_fit_hpp.is_file() or not kv_elastic_hpp.is_file():
+            return
+        cls.san_ok = _compiler_supports_sanitizers()
+        variants: list[tuple[str, list[str]]] = [("release_O2_Werror", ["-O2"])]
+        if cls.san_ok:
+            variants.append(("asan_ubsan", ["-O0", "-fsanitize=address,undefined", "-fno-omit-frame-pointer"]))
+
+        def _build_and_run(label: str, extra_flags: list[str]):
+            with tempfile.TemporaryDirectory(prefix=f"strata_elastic_{label}_") as tmpdir:
+                ext = ".exe" if os.name == "nt" else ""
+                test_cpp = os.path.join(tmpdir, "test_elastic_context_rx7800xt.cpp")
+                with open(test_cpp, "w", encoding="utf-8") as f:
+                    f.write(CPP_TEST_SOURCE)
+                binary = os.path.join(tmpdir, f"test_elastic_context_rx7800xt_{label}{ext}")
+                compile_cmd = [
+                    cls.gpp,
+                    "-std=c++17",
+                    "-Wall",
+                    "-Wextra",
+                    "-Werror",
+                    *extra_flags,
+                    f"-I{repo_root / 'engine' / 'include'}",
+                    test_cpp,
+                    "-o",
+                    binary,
+                ]
+                compile_proc = subprocess.run(
+                    compile_cmd,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    check=False,
+                )
+                run_proc = None
+                if compile_proc.returncode == 0 and not compile_proc.stderr.strip():
+                    run_proc = subprocess.run(
+                        [binary],
+                        capture_output=True,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        check=False,
+                    )
+                return compile_proc, run_proc
+
+        with ThreadPoolExecutor(max_workers=len(variants)) as pool:
+            futs = {label: pool.submit(_build_and_run, label, flags) for label, flags in variants}
+            for label, fut in futs.items():
+                cls.results[label] = fut.result()
+
+    def _assert_variant(self, label: str) -> None:
+        if not self.gpp:
             self.skipTest("g++ not available on this host")
         repo_root = Path(__file__).resolve().parent.parent
-        context_fit_hpp = (
-            repo_root / "engine" / "include" / "strata" / "core" / "context_fit_rx7800xt.hpp"
-        )
-        kv_elastic_hpp = (
-            repo_root / "engine" / "include" / "strata" / "core" / "kv_elastic_rx7800xt.hpp"
-        )
+        context_fit_hpp = repo_root / "engine" / "include" / "strata" / "core" / "context_fit_rx7800xt.hpp"
+        kv_elastic_hpp = repo_root / "engine" / "include" / "strata" / "core" / "kv_elastic_rx7800xt.hpp"
         self.assertTrue(context_fit_hpp.is_file(), f"Missing header: {context_fit_hpp}")
         self.assertTrue(kv_elastic_hpp.is_file(), f"Missing header: {kv_elastic_hpp}")
-
-        with tempfile.TemporaryDirectory(prefix=f"strata_elastic_{label}_") as tmpdir:
-            ext = ".exe" if os.name == "nt" else ""
-            test_cpp = os.path.join(tmpdir, "test_elastic_context_rx7800xt.cpp")
-            with open(test_cpp, "w", encoding="utf-8") as f:
-                f.write(CPP_TEST_SOURCE)
-            binary = os.path.join(tmpdir, f"test_elastic_context_rx7800xt_{label}{ext}")
-            compile_cmd = [
-                gpp,
-                "-std=c++17",
-                "-Wall",
-                "-Wextra",
-                "-Werror",
-                *extra_flags,
-                f"-I{repo_root / 'engine' / 'include'}",
-                test_cpp,
-                "-o",
-                binary,
-            ]
-            compile_proc = subprocess.run(
-                compile_cmd,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                check=False,
-            )
-            self.assertEqual(
-                compile_proc.returncode,
-                0,
-                f"[{label}] g++ compilation failed:\nSTDOUT:\n{compile_proc.stdout}\nSTDERR:\n{compile_proc.stderr}",
-            )
-            self.assertEqual(
-                compile_proc.stderr.strip(),
-                "",
-                f"[{label}] Expected zero compiler warnings, got:\n{compile_proc.stderr}",
-            )
-
-            run_proc = subprocess.run(
-                [binary],
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                check=False,
-            )
-            self.assertEqual(
-                run_proc.returncode,
-                0,
-                f"[{label}] C++ test binary failed:\nSTDOUT:\n{run_proc.stdout}\nSTDERR:\n{run_proc.stderr}",
-            )
-            self.assertIn("ALL RX7800XT ELASTIC CONTEXT TESTS PASSED", run_proc.stdout)
-            print(f"[{label}] {run_proc.stdout.strip()}")
+        compile_proc, run_proc = self.results[label]
+        self.assertEqual(
+            compile_proc.returncode,
+            0,
+            f"[{label}] g++ compilation failed:\nSTDOUT:\n{compile_proc.stdout}\nSTDERR:\n{compile_proc.stderr}",
+        )
+        self.assertEqual(
+            compile_proc.stderr.strip(),
+            "",
+            f"[{label}] Expected zero compiler warnings, got:\n{compile_proc.stderr}",
+        )
+        self.assertIsNotNone(run_proc)
+        assert run_proc is not None
+        self.assertEqual(
+            run_proc.returncode,
+            0,
+            f"[{label}] C++ test binary failed:\nSTDOUT:\n{run_proc.stdout}\nSTDERR:\n{run_proc.stderr}",
+        )
+        self.assertIn("ALL RX7800XT ELASTIC CONTEXT TESTS PASSED", run_proc.stdout)
+        print(f"[{label}] {run_proc.stdout.strip()}")
 
     def test_release_strict_werror(self) -> None:
-        self._compile_and_run(["-O2"], "release_O2_Werror")
+        self._assert_variant("release_O2_Werror")
 
     def test_asan_ubsan(self) -> None:
-        if not shutil.which("g++"):
+        if not self.gpp:
             self.skipTest("g++ not available on this host")
-        if not _compiler_supports_sanitizers():
+        if not self.san_ok:
             self.skipTest("ASan/UBSan not supported by host g++")
-        self._compile_and_run(
-            ["-O1", "-g", "-fsanitize=address,undefined", "-fno-omit-frame-pointer"],
-            "asan_ubsan",
-        )
+        self._assert_variant("asan_ubsan")
 
     def test_headers_hygiene_and_zero_ssd_invariants(self) -> None:
         repo_root = Path(__file__).resolve().parent.parent

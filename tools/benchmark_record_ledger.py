@@ -367,17 +367,18 @@ def read_ledger(ledger_path: str | Path) -> List[Dict[str, Any]]:
     if not path.exists():
         return []
     entries: List[Dict[str, Any]] = []
-    for lineno, line in enumerate(path.read_text(encoding="utf-8", errors="replace").splitlines(), start=1):
-        stripped = line.strip()
-        if not stripped:
-            continue
-        try:
-            item = json.loads(stripped)
-        except json.JSONDecodeError as exc:
-            raise ValueError(f"Malformed JSONL at {path}:{lineno}: {exc}") from exc
-        if not isinstance(item, dict):
-            raise ValueError(f"Expected JSON object at {path}:{lineno}.")
-        entries.append(item)
+    with path.open("r", encoding="utf-8", errors="replace") as fh:
+        for lineno, line in enumerate(fh, start=1):
+            stripped = line.strip()
+            if not stripped:
+                continue
+            try:
+                item = json.loads(stripped)
+            except json.JSONDecodeError as exc:
+                raise ValueError(f"Malformed JSONL at {path}:{lineno}: {exc}") from exc
+            if not isinstance(item, dict):
+                raise ValueError(f"Expected JSON object at {path}:{lineno}.")
+            entries.append(item)
     return entries
 
 
@@ -414,7 +415,14 @@ def ingest_record(
         "record": record,
     }
     path.parent.mkdir(parents=True, exist_ok=True)
+    needs_leading_nl = False
+    if path.exists() and path.stat().st_size > 0:
+        with path.open("rb") as rfh:
+            rfh.seek(-1, os.SEEK_END)
+            needs_leading_nl = rfh.read(1) != b"\n"
     with path.open("a", encoding="utf-8") as fh:
+        if needs_leading_nl:
+            fh.write("\n")
         fh.write(_canonical_json(entry) + "\n")
         fh.flush()
         os.fsync(fh.fileno())
@@ -566,7 +574,7 @@ def _audit_track1_record(
         elif n_pass is None or n_tot is None:
             gate_flags["needle_ok"] = False
             reject_reasons.append(f"invalid_track1_needle:{raw_pass}/{raw_tot}")
-        elif n_tot < 3 or n_pass < 3:
+        elif n_tot < 3 or n_pass < 3 or n_pass != n_tot:
             gate_flags["needle_ok"] = False
             reject_reasons.append(f"track1_needle={n_pass}/{n_tot}")
 

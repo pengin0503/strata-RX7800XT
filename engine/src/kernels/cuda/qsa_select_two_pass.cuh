@@ -658,7 +658,12 @@ bool qsa_two_pass_check_on() {
 }
 int64_t qsa_two_pass_min_blocks() {
     const char* e = std::getenv("STRATA_SELECT_TWO_PASS_MIN");
-    const long long x = e ? std::atoll(e) : (long long) two_pass::kMinBlocksDefault;
+    long long x = (long long) two_pass::kMinBlocksDefault;
+    if (e != nullptr && e[0] != '\0') {
+        char* end = nullptr;
+        const long long parsed = std::strtoll(e, &end, 10);
+        if (end != e) x = parsed;
+    }
     return (int64_t) (x < 0 ? 0 : x);
 }
 uint64_t qsa_two_pass_scratch_bytes(int64_t nq_cap, int64_t max_blocks) { return two_pass::layout(nq_cap, max_blocks).total; }

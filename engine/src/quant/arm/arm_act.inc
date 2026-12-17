@@ -9,7 +9,8 @@
 void quantize_q8_0(const float* STRATA_RESTRICT x, void* STRATA_RESTRICT vy, int64_t k) {
     assert(QK8_0 == 32);
     assert(k % QK8_0 == 0);
-    const int nb = (int) (k / QK8_0);
+    if (k <= 0 || (k % QK8_0) != 0 || x == nullptr || vy == nullptr) return;
+    const int64_t nb = k / QK8_0;
 
     block_q8_0* STRATA_RESTRICT y = (block_q8_0*) vy;
 
@@ -27,8 +28,8 @@ void quantize_q8_0(const float* STRATA_RESTRICT x, void* STRATA_RESTRICT vy, int
         amaxv[0] = vmaxq_f32(amaxv[0], amaxv[4]);
 
         const float amax = vmaxvq_f32(amaxv[0]);
-        const float d = amax / ((1 << 7) - 1);
-        const float id = d ? 1.0f / d : 0.0f;
+        const float d = std::isfinite(amax) ? (amax / ((1 << 7) - 1)) : 0.0f;
+        const float id = (d > 0.0f && std::isfinite(1.0f / d)) ? 1.0f / d : 0.0f;
         y[i].d = f2h(d);
 
         int16x8_t n[4];
@@ -48,7 +49,8 @@ void quantize_q8_0(const float* STRATA_RESTRICT x, void* STRATA_RESTRICT vy, int
 
 void quantize_q8_1(const float* STRATA_RESTRICT x, void* STRATA_RESTRICT vy, int64_t k) {
     assert(k % QK8_1 == 0);
-    const int nb = (int) (k / QK8_1);
+    if (k <= 0 || (k % QK8_1) != 0 || x == nullptr || vy == nullptr) return;
+    const int64_t nb = k / QK8_1;
 
     block_q8_1* STRATA_RESTRICT y = (block_q8_1*) vy;
 #if defined(__ARM_NEON)
@@ -65,8 +67,8 @@ void quantize_q8_1(const float* STRATA_RESTRICT x, void* STRATA_RESTRICT vy, int
         amaxv[0] = vmaxq_f32(amaxv[0], amaxv[4]);
 
         const float amax = vmaxvq_f32(amaxv[0]);
-        const float d = amax / ((1 << 7) - 1);
-        const float id = d ? 1.0f / d : 0.0f;
+        const float d = std::isfinite(amax) ? (amax / ((1 << 7) - 1)) : 0.0f;
+        const float id = (d > 0.0f && std::isfinite(1.0f / d)) ? 1.0f / d : 0.0f;
         y[i].d = f2h(d);
 
         int32x4_t accv = vdupq_n_s32(0);
@@ -89,6 +91,7 @@ void quantize_q8_1(const float* STRATA_RESTRICT x, void* STRATA_RESTRICT vy, int
 
 void quantize_q8_K(const float* STRATA_RESTRICT x, void* STRATA_RESTRICT vy, int64_t k) {
     assert(k % QK_K == 0);
+    if (k <= 0 || (k % QK_K) != 0 || x == nullptr || vy == nullptr) return;
     const int64_t nb = k / QK_K;
     block_q8_K* STRATA_RESTRICT y = (block_q8_K*) vy;
 
@@ -116,7 +119,7 @@ void quantize_q8_K(const float* STRATA_RESTRICT x, void* STRATA_RESTRICT vy, int
             m3 = vmaxnmq_f32(m3, vabsq_f32(vld1q_f32(x + j + 12)));
         }
         const float amax = vmaxnmvq_f32(vmaxnmq_f32(vmaxnmq_f32(m0, m1), vmaxnmq_f32(m2, m3)));
-        if (!(amax > 0.0f)) {
+        if (!(amax > 0.0f) || !std::isfinite(amax)) {
             y[i].d = 0.0f;
             std::memset(y[i].qs, 0, QK_K);
             std::memset(y[i].bsums, 0, sizeof(y[i].bsums));
@@ -144,6 +147,12 @@ void quantize_q8_K(const float* STRATA_RESTRICT x, void* STRATA_RESTRICT vy, int
         }
 
         const float iscale = -127.f / mx;
+        if (!std::isfinite(iscale) || iscale == 0.0f) {
+            y[i].d = 0.0f;
+            std::memset(y[i].qs, 0, QK_K);
+            std::memset(y[i].bsums, 0, sizeof(y[i].bsums));
+            continue;
+        }
         const float32x4_t vis = vdupq_n_f32(iscale);
 
         // Quantize 16 floats per iteration (1 bsums sub-block)

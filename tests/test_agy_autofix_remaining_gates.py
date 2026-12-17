@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import pathlib
 import sys
+import unittest
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT / "tools"))
@@ -49,3 +50,18 @@ def test_agy_rules_frontmatter_globs_are_strings_not_yaml_sequences() -> None:
                 val = line.split(":", 1)[1].strip()
                 assert not val.startswith("["), f"{rule_file.name}:{idx} globs must be a string, not a YAML sequence"
                 assert val != "", f"{rule_file.name}:{idx} globs must be an inline string, not a multiline YAML sequence"
+
+
+class TestAgyAutofixRemainingGates(unittest.TestCase):
+    def test_real_hw_autofix_skill_covers_all_remaining_gates(self) -> None:
+        test_real_hw_autofix_skill_covers_all_remaining_gates()
+
+    def test_runner_reports_all_four_gates_cleanly(self) -> None:
+        test_runner_reports_all_four_gates_cleanly()
+
+    def test_agy_rules_frontmatter_globs_are_strings_not_yaml_sequences(self) -> None:
+        test_agy_rules_frontmatter_globs_are_strings_not_yaml_sequences()
+
+
+if __name__ == "__main__":
+    unittest.main()

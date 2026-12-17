@@ -19,6 +19,9 @@ import doc_pages  # noqa: E402
 ROOT = doc_pages.ROOT
 RESULTS = os.path.join(ROOT, "docs", "bench-results")
 OUT = os.path.join(RESULTS, "README.md")
+_HEADING_RE = re.compile(r"^#{1,3}\s+(.*\S)")
+_STRIP_MD_RE = re.compile(r"[`*]")
+_DATE_PREFIX_RE = re.compile(r"^(\d{4}-\d{2})-(\d{2})")
 
 
 def title_of(folder):
@@ -28,9 +31,9 @@ def title_of(folder):
         try:
             with open(os.path.join(folder, name), encoding="utf-8", errors="replace") as f:
                 for line in f:
-                    m = re.match(r"^#{1,3}\s+(.*\S)", line)
+                    m = _HEADING_RE.match(line)
                     if m:
-                        t = re.sub(r"[`*]", "", m.group(1)).replace("|", "/")
+                        t = _STRIP_MD_RE.sub("", m.group(1)).replace("|", "/")
                         return t if len(t) <= 150 else t[:147].rstrip() + "..."
         except OSError:
             pass
@@ -45,7 +48,8 @@ def build():
     entries = sorted(e for e in os.listdir(RESULTS) if e != "README.md")
     folders = [e for e in entries if os.path.isdir(os.path.join(RESULTS, e))]
     loose = [e for e in entries if not os.path.isdir(os.path.join(RESULTS, e))]
-    total = sum(count_files(os.path.join(RESULTS, f)) for f in folders) + len(loose)
+    folder_counts = {f: count_files(os.path.join(RESULTS, f)) for f in folders}
+    total = sum(folder_counts.values()) + len(loose)
     lines = ["# Benchmark results", "",
              "Raw results and short reports from measurement runs, one folder per run, named by date. They stay here as they were written: each states",
              "the Strata version, hardware and method of its own day, and none is a statement about a later release. Current numbers are in the",
@@ -54,12 +58,12 @@ def build():
              "%d folders and %d loose files, %d files in all." % (len(folders), len(loose), total), ""]
     month = None
     for f in folders:
-        m = re.match(r"^(\d{4}-\d{2})-(\d{2})", f)
+        m = _DATE_PREFIX_RE.match(f)
         key = m.group(1) if m else "undated"
         if key != month:
             month = key
             lines += ["", "## " + key, "", "| Folder | What | Files |", "| --- | --- | ---: |"]
-        lines.append("| [%s](%s/) | %s | %d |" % (f, f, title_of(os.path.join(RESULTS, f)), count_files(os.path.join(RESULTS, f))))
+        lines.append("| [%s](%s/) | %s | %d |" % (f, f, title_of(os.path.join(RESULTS, f)), folder_counts[f]))
     if loose:
         lines += ["", "## Loose files", "", "| File |", "| --- |"] + ["| [%s](%s) |" % (n, n) for n in loose]
     return "\n".join(lines) + "\n"

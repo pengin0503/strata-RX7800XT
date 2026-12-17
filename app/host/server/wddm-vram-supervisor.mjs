@@ -340,7 +340,10 @@ export function createWddmVramSupervisor({
     }
   }
 
+  const SAFE_SLOT_RE = /^[A-Za-z0-9._-]{1,64}$/;
+
   function killPid(pid) {
+    if (!Number.isInteger(pid) || pid <= 1) return false;
     if (platform === 'win32') {
       try {
         spawnSyncFn('taskkill', ['/PID', String(pid), '/T', '/F'], {
@@ -400,7 +403,8 @@ export function createWddmVramSupervisor({
   }
 
   async function attachPid(slot, pid) {
-    if (!Number.isInteger(pid) || pid <= 0) return false;
+    if (typeof slot !== 'string' || !SAFE_SLOT_RE.test(slot)) return false;
+    if (!Number.isInteger(pid) || pid <= 1) return false;
     attachedSlots.set(slot, pid);
     const bridge = ensureJobBridge();
     if (bridge?.stdin?.writable) {
@@ -415,6 +419,7 @@ export function createWddmVramSupervisor({
   }
 
   async function terminateSlot(slot) {
+    if (typeof slot !== 'string' || !SAFE_SLOT_RE.test(slot)) return false;
     const pid = attachedSlots.get(slot);
     attachedSlots.delete(slot);
     if (jobBridge?.stdin?.writable) {
@@ -422,7 +427,7 @@ export function createWddmVramSupervisor({
         jobBridge.stdin.write(`TERMINATE ${slot}\n`);
       } catch {}
     }
-    if (Number.isInteger(pid) && pid > 0) {
+    if (Number.isInteger(pid) && pid > 1) {
       killPid(pid);
       return true;
     }
@@ -446,7 +451,7 @@ export function createWddmVramSupervisor({
     if (plamoPidFile) {
       try {
         const pid = Number(readFileSync(plamoPidFile, 'utf8').trim());
-        if (Number.isInteger(pid) && pid > 0 && killPid(pid)) {
+        if (Number.isInteger(pid) && pid > 1 && killPid(pid)) {
           stopped = true;
         }
         unlinkSync(plamoPidFile);

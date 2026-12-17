@@ -11,7 +11,10 @@
 #include <immintrin.h>
 
 #include <cassert>
+#include <cmath>
 #include <cstdlib>
+#include <cstring>
+#include <limits>
 
 #define UNUSED(x) (void) (x)
 

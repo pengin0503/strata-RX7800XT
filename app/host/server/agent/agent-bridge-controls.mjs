@@ -100,6 +100,9 @@ export function createBridgeControls(ctx) {
           onError: finishIdle,
         })
       : runtime.gw.follow?.(helperId, item => handleItem(item), finishIdle);
+    if (entry.done) {
+      try { stream?.close?.(); } catch { /* already closed */ }
+    }
     entry.close = () => { entry.done = true; stream?.close?.(); scheduleIdleReap(); };
     return entry;
   }

@@ -141,7 +141,10 @@ void qsa_block_scores(const float* pooled, const float* dead, const float* q_idx
     if (active_blocks >= 16385 && active_blocks <= max_blocks && nq >= 64) {
         const int thread_env = [] {
             const char* value = std::getenv("STRATA_SCORES_THREAD");
-            return value == nullptr ? -1 : (std::atoi(value) == 1 ? 1 : 0);
+            if (value == nullptr || value[0] == '\0') return -1;
+            char* end = nullptr;
+            const long parsed = std::strtol(value, &end, 10);
+            return (end != value && parsed == 1) ? 1 : 0;
         }();
         const int arch = (thread_env != 0) ? scores_thread_arch() : 0;
         if (arch == 2 || (thread_env == 1 && arch == 1)) {
@@ -271,7 +274,10 @@ bool qsa_block_scores_tc(const float* pooled, const float* dead, const float* q_
     if (simt_v != 0 || wmma_on) {
         const int64_t alt_min_env = [] {
             const char* v = std::getenv("STRATA_SELECT_ALT_MIN_TOKENS");
-            return v != nullptr && v[0] != 0 ? (int64_t) std::atoll(v) : (int64_t) -1;
+            if (v == nullptr || v[0] == '\0') return (int64_t) -1;
+            char* end = nullptr;
+            const long long parsed = std::strtoll(v, &end, 10);
+            return end != v ? (int64_t) parsed : (int64_t) -1;
         }();
         const int64_t reach_all = active_blocks > 0 && active_blocks < max_blocks ? active_blocks : max_blocks;
         const int64_t min_tok = alt_min_env >= 0 ? alt_min_env : (simt_env < 0 && simt_v == 2 ? 28672 : 0);
@@ -338,7 +344,13 @@ bool qsa_block_scores_tc(const float* pooled, const float* dead, const float* q_
             const int64_t reach = active_blocks > 0 && active_blocks < max_blocks ? active_blocks : max_blocks;
             if (simt == 2) {
                 // STRATA_SIMT2_TILE=2: 64 x 64 tiles (measured slower: 400K 3.00 vs 2.82 ms)
-                const int tile = [] { const char* v = std::getenv("STRATA_SIMT2_TILE"); return v ? std::atoi(v) : 1; }();
+                const int tile = [] {
+                    const char* v = std::getenv("STRATA_SIMT2_TILE");
+                    if (v == nullptr || v[0] == '\0') return 1;
+                    char* end = nullptr;
+                    const long parsed = std::strtol(v, &end, 10);
+                    return end != v ? static_cast<int>(parsed) : 1;
+                }();
                 if (tile != 2) {
                     const dim3 grid((unsigned) ((reach + 127) / 128), (unsigned) ((nq + 31) / 32));
                     if (grid.y > 65535) return false;
@@ -552,7 +564,12 @@ static void qsa_block_topk_impl(const float* scores, const int32_t* steps, int64
     bool too_small = false;
     if (!old && counted) {
         const char* v = std::getenv("STRATA_TOPK_REG_MIN_BLOCKS");
-        const int64_t kRegMinBlocks = (v != nullptr) ? (int64_t) std::atoll(v) : (int64_t) 7168;
+        int64_t kRegMinBlocks = 7168;
+        if (v != nullptr && v[0] != '\0') {
+            char* end = nullptr;
+            const long long parsed = std::strtoll(v, &end, 10);
+            if (end != v) kRegMinBlocks = (int64_t) parsed;
+        }
         too_small = reach < kRegMinBlocks;
     }
     // campaign3: `reach > fit` no longer forces the ref radix - the wide kernel below takes it (same ids).
@@ -666,7 +683,10 @@ void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64
 static bool scores_dx_device(int& sms) {
     const int env = [] {
         const char* v = std::getenv("STRATA_SCORES_DX");
-        return v == nullptr || *v == '\0' ? -1 : std::atoi(v);
+        if (v == nullptr || *v == '\0') return -1;
+        char* end = nullptr;
+        const long parsed = std::strtol(v, &end, 10);
+        return end != v ? static_cast<int>(parsed) : -1;
     }();
 #if defined(__HIPCC__) || defined(__HIP_PLATFORM_AMD__)
     if (env <= 0) return false;
@@ -777,7 +797,10 @@ static bool qsa_block_scores_dx(const float* pooled, const float* dead, const fl
 static int topk_multi_mode() {
     const int env = [] {
         const char* v = std::getenv("STRATA_TOPK_MULTI");
-        return v == nullptr || *v == '\0' ? -1 : std::atoi(v);
+        if (v == nullptr || *v == '\0') return -1;
+        char* end = nullptr;
+        const long parsed = std::strtol(v, &end, 10);
+        return end != v ? static_cast<int>(parsed) : -1;
     }();
 #if defined(__HIPCC__) || defined(__HIP_PLATFORM_AMD__)
     if (env <= 0) return 0;
@@ -805,7 +828,14 @@ static bool qsa_block_topk_multi(const float* scores, const int32_t* steps, int6
                                  int32_t* ids, void* stream, int32_t* scratch) {
     // CTAs per query from the capacity (the grid is fixed in a captured graph; each CTA's share follows n_bid): one per
     // 2,048 blocks, at most MT_NMAX. STRATA_TOPK_MULTI_N: a fixed count (tests)
-    const int n_env = [] { const char* v = std::getenv("STRATA_TOPK_MULTI_N"); return v ? std::atoi(v) : 0; }();
+    if (nq <= 0 || nq > 65535) return false;
+    const int n_env = [] {
+        const char* v = std::getenv("STRATA_TOPK_MULTI_N");
+        if (v == nullptr || v[0] == '\0') return 0;
+        char* end = nullptr;
+        const long parsed = std::strtol(v, &end, 10);
+        return end != v ? static_cast<int>(parsed) : 0;
+    }();
     int64_t n = n_env > 0 ? n_env : (max_blocks + 2047) / 2048;
     n = n < 1 ? 1 : n > MT_NMAX ? MT_NMAX : n;
     const dim3 grid((unsigned) n, (unsigned) nq);

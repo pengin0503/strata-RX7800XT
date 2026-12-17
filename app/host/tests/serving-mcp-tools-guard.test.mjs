@@ -72,7 +72,7 @@ test('the opt-in list takes only well-formed choices and stays bounded', () => {
 });
 
 const listen = server => new Promise(r => server.listen(0, '127.0.0.1', () => r(server.address().port)));
-const close = server => new Promise(r => server.close(r));
+const close = server => new Promise(r => { server.closeAllConnections?.(); server.close(r); });
 
 test('the gateway: strata_mcp reaches the engine only when the client asks and the guards allow it', { timeout: 15000 }, async () => {
   const received = [];

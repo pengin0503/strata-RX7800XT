@@ -400,7 +400,11 @@ int DirectFile::wait(Completion* out, int max, int timeout_ms) {
                 out[n++] = impl_->immediate.front();
                 impl_->immediate.pop_front();
             }
-            if (entries[i].lpCompletionKey == kWakeKey && n < max) out[n++] = Completion{WAKE_TAG, 0, true};
+            if (entries[i].lpCompletionKey == kWakeKey) {
+                const Completion wake_c{WAKE_TAG, 0, true};
+                if (n < max) out[n++] = wake_c;
+                else impl_->immediate.push_back(wake_c);
+            }
             continue;
         }
         Req* r = reinterpret_cast<Req*>(entries[i].lpOverlapped);

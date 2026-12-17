@@ -745,7 +745,7 @@ bool strata_pf_shared_pfg_f16(const uint16_t* x, const uint16_t* wg, const uint1
     if (t <= 0 || !shape(t, kFeatures, kInput, INT64_MAX, ldw == weight_stride(true)) ||
         (ldw != weight_stride(false) && ldw != weight_stride(true)) || !strata_pf_shared_pfg_available()) return false;
     const int64_t grid64 = ((t + kM - 1) / kM) * (kFeatures / kN);
-    if (grid64 <= 0 || grid64 > 0xFFFFFFFFLL) return false;
+    if (grid64 <= 0 || grid64 > 0x7FFFFFFFLL) return false;
     const auto grid = (unsigned) grid64;
     const auto s = static_cast<hipStream_t>(stream);
     if (rdna3_wmma_swizzle_mode() >= 2)
@@ -764,10 +764,11 @@ static inline bool hcdown_validate_grid(const uint16_t* X, int64_t ldx, const ui
     if (!X || !Wd || !Wi || !lo || !inj || T < 64 || nd < 1 || ni < 0 || K < 64 || K % 64 != 0 || ldx < K || ldx % 8 != 0)
         return false;
     if ((((uintptr_t) X | (uintptr_t) Wd | (uintptr_t) Wi) & 15u) != 0) return false;
-    if (T > (1LL << 30) || K > (1LL << 30) || ldx > (1LL << 30) || nd > (1LL << 30) || ni > (1LL << 30)) return false;
+    if (T > (1LL << 30) || K > (1LL << 30) || ldx > (1LL << 30) || nd > (1LL << 30) || ni > (1LL << 30) ||
+        (nd + ni) > (1LL << 30)) return false;
     if (!strata_wmma_gfx11_device()) return false;
     const int64_t grid64 = ((T + pfg::BM - 1) / pfg::BM) * ((nd + ni + 127) / 128);
-    if (grid64 <= 0 || grid64 > 0xFFFFFFFFLL) return false;
+    if (grid64 <= 0 || grid64 > 0x7FFFFFFFLL) return false;
     grid_out = (unsigned) grid64;
     return true;
 }
@@ -803,7 +804,7 @@ bool strata_pf_hcdown_exact_bf16(const uint16_t* X, int64_t ldx, const uint16_t*
         return false;
     if (!strata_wmma_gfx11_device()) return false;
     const int64_t grid64 = 2 * ((T + pfg::HX_BM - 1) / pfg::HX_BM);
-    if (grid64 <= 0 || grid64 > 0xFFFFFFFFLL) return false;
+    if (grid64 <= 0 || grid64 > 0x7FFFFFFFLL) return false;
     const unsigned grid = (unsigned) grid64;
     if (N == pfg::HX_N && K == pfg::HX_K) {
         pfg::kernel_hcd_exact<320, 160, 10240><<<grid, pfg::HX_NT, 0, static_cast<hipStream_t>(stream)>>>(X, (int) ldx, W, Y, (int) T);
@@ -845,7 +846,7 @@ bool strata_pf_gemm_f16_ld(const uint16_t* X, int64_t ldx, const uint16_t* W, in
     const bool setprio = rdna3_wmma_swizzle_mode() >= 2;
     if (N >= 1024 && bk64 && K % 64 == 0) {
         const int64_t grid64 = mt * ((N + 255) / 256);
-        if (grid64 <= 0 || grid64 > 0xFFFFFFFFLL) return false;
+        if (grid64 <= 0 || grid64 > 0x7FFFFFFFLL) return false;
         const unsigned grid = (unsigned) grid64;
         if (setprio) {
             pfg::kernel_bk64<true><<<grid, 256, 0, s>>>((const _Float16*) X, (const _Float16*) W, Y, (int) T, (int) N, (int) K,
@@ -856,7 +857,7 @@ bool strata_pf_gemm_f16_ld(const uint16_t* X, int64_t ldx, const uint16_t* W, in
         }
     } else if (N >= 1024) {
         const int64_t grid64 = mt * ((N + 255) / 256);
-        if (grid64 <= 0 || grid64 > 0xFFFFFFFFLL) return false;
+        if (grid64 <= 0 || grid64 > 0x7FFFFFFFLL) return false;
         const unsigned grid = (unsigned) grid64;
         if (setprio) {
             pfg::kernel<256, 64, true><<<grid, 256, 0, s>>>((const _Float16*) X, (const _Float16*) W, Y, (int) T, (int) N, (int) K,
@@ -867,7 +868,7 @@ bool strata_pf_gemm_f16_ld(const uint16_t* X, int64_t ldx, const uint16_t* W, in
         }
     } else {
         const int64_t grid64 = mt * ((N + 127) / 128);
-        if (grid64 <= 0 || grid64 > 0xFFFFFFFFLL) return false;
+        if (grid64 <= 0 || grid64 > 0x7FFFFFFFLL) return false;
         const unsigned grid = (unsigned) grid64;
         if (setprio) {
             pfg::kernel<128, 32, true><<<grid, 256, 0, s>>>((const _Float16*) X, (const _Float16*) W, Y, (int) T, (int) N, (int) K,
@@ -882,6 +883,9 @@ bool strata_pf_gemm_f16_ld(const uint16_t* X, int64_t ldx, const uint16_t* W, in
 
 bool strata_pf_gdn_ab_wmma_launch(const uint16_t* X, const uint16_t* A, const uint16_t* B,
                                   float* Y, int64_t T, void* stream) {
+    if (!X || !A || !B || !Y || T <= 0 || T > (1 << 20)) return false;
+    if (((reinterpret_cast<uintptr_t>(X) | reinterpret_cast<uintptr_t>(A) | reinterpret_cast<uintptr_t>(B)) & 15u) != 0u) return false;
+    if (!strata_wmma_gfx11_device()) return false;
     const unsigned grid = (unsigned) ((T + pfg::BM - 1) / pfg::BM);
     pfg::kernel_gdn_ab_wmma<<<grid, 256, 0, static_cast<hipStream_t>(stream)>>>(X, A, B, Y, (int) T);
     return hipGetLastError() == hipSuccess;
@@ -905,17 +909,17 @@ bool strata_pf_gemm_bf16_ld(const uint16_t* X, int64_t ldx, const uint16_t* W, i
     const int64_t mt = (T + pfg::BM - 1) / pfg::BM;
     if (N >= 1024) {
         const int64_t grid64 = mt * ((N + 255) / 256);
-        if (grid64 <= 0 || grid64 > 0xFFFFFFFFLL) return false;
+        if (grid64 <= 0 || grid64 > 0x7FFFFFFFLL) return false;
         pfg::kernel_bf16_bk64<256, 64, 1><<<(unsigned) grid64, 256, 0, s>>>(
             X, W, Y, (int) T, (int) N, (int) K, (int) ldy, acc, (int) ldx, (int) ldw);
     } else if (N >= 128) {
         const int64_t grid64 = mt * ((N + 127) / 128);
-        if (grid64 <= 0 || grid64 > 0xFFFFFFFFLL) return false;
+        if (grid64 <= 0 || grid64 > 0x7FFFFFFFLL) return false;
         pfg::kernel_bf16_bk64<128, 32, 1><<<(unsigned) grid64, 256, 0, s>>>(
             X, W, Y, (int) T, (int) N, (int) K, (int) ldy, acc, (int) ldx, (int) ldw);
     } else {
         const int64_t grid64 = mt * ((N + 63) / 64);
-        if (grid64 <= 0 || grid64 > 0xFFFFFFFFLL) return false;
+        if (grid64 <= 0 || grid64 > 0x7FFFFFFFLL) return false;
         pfg::kernel_bf16_bk64<64, 16, 2><<<(unsigned) grid64, 256, 0, s>>>(
             X, W, Y, (int) T, (int) N, (int) K, (int) ldy, acc, (int) ldx, (int) ldw);
     }

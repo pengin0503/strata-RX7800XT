@@ -145,9 +145,19 @@ inline int ring_slots(size_t T) {
     // is not what is competing for VRAM.
     // 0.1.39's ring (1024 fused / 384 pinned, 96 when a large share goes through host copies), and the #583 byte
     // budget the auto scan chose for chunks past the size 0.1.39's rule would have picked (set_ring_budget)
+    const auto parse_ring_int = [](const char* s, int fallback) -> int {
+        if (!s || !s[0]) return fallback;
+        errno = 0;
+        char* end = nullptr;
+        long val = std::strtol(s, &end, 10);
+        if (end == s || errno == ERANGE) return fallback;
+        if (val < INT_MIN) return INT_MIN;
+        if (val > INT_MAX) return INT_MAX;
+        return static_cast<int>(val);
+    };
     const int pinned_ring = g_pinned_share >= 0.9 ? (fused_ring() ? 1024 : 384) : 96;
     const bool budget = ring_bytes_on() && g_ring_budget > 0 && (int64_t) T > g_ring_small_max;
-    const int r = has_v ? std::atoi(v) : g_ring_override > 0 ? g_ring_override : budget ? g_ring_budget : pinned_ring;
+    const int r = has_v ? parse_ring_int(v, 0) : g_ring_override > 0 ? g_ring_override : budget ? g_ring_budget : pinned_ring;
     if (has_v && r == STAGE) return STAGE; // Explicit opt-in to routed-only staging, including large chunks.
     int big = r < 16 ? 16 : r > ring_cap() ? ring_cap() : r;
     if (!has_v) {
@@ -166,10 +176,20 @@ constexpr int DQ = 2;              // dequantized-expert ring (FP16 gate/up + do
 // projection writes as much: slower); 0 (the default: opt-in, it changes the prompt path's numbers) = off.
 // `f16_io`: the stage's FP16 prompt path (Prefill::init decides it once per stage, on the stage's own device): FP16
 // activations carry 11 mantissa bits, so the BF16 low part does not apply there.
+inline int ring_parse_env_int(const char* name, int fallback) {
+    const char* e = std::getenv(name);
+    if (!e || !e[0]) return fallback;
+    errno = 0;
+    char* end = nullptr;
+    long val = std::strtol(e, &end, 10);
+    if (end == e || errno == ERANGE) return fallback;
+    if (val < INT_MIN) return INT_MIN;
+    if (val > INT_MAX) return INT_MAX;
+    return static_cast<int>(val);
+}
 inline int bf16x2_mode(bool f16_io) {
     if (f16_io) return 0;
-    const char* e = std::getenv("STRATA_PREFILL_BF16X2");
-    return e != nullptr ? std::atoi(e) : 0;
+    return ring_parse_env_int("STRATA_PREFILL_BF16X2", 0);
 }
 inline bool bf16x2(bool f16_io) { return bf16x2_mode(f16_io) != 0; }
 // STRATA_HANDOFF_PIPE=P (opt-in, 2..16; unset/0/1 = the one copy): a layer split hands a chunk's rows on in P row pieces.
@@ -181,8 +201,7 @@ inline bool bf16x2(bool f16_io) { return bf16x2_mode(f16_io) != 0; }
 // the events and the existing two pinned buffers per stage only.
 static constexpr int kHandPiecesMax = 16;
 static int handoff_pipe_pieces() {
-    const char* e = std::getenv("STRATA_HANDOFF_PIPE");
-    const int p = e ? std::atoi(e) : 0;
+    const int p = ring_parse_env_int("STRATA_HANDOFF_PIPE", 0);
     return p >= 2 ? std::min(p, kHandPiecesMax) : 0;
 }
 // rows [r0, r0 + nr) of piece i of a T-row chunk in P pieces (the same split on both sides of a hand-off)
@@ -197,8 +216,7 @@ static void handoff_piece(int64_t T, int P, int i, int64_t& r0, int64_t& nr) {
 // The futures are the same (run_impl's result, or what it threw), so the chain's waits do not change.
 // (STRATA_HANDOFF_PIPE_WORKER=0: a thread per chunk again, for an A/B of the two halves.)
 static bool handoff_pipe_worker() {
-    const char* e = std::getenv("STRATA_HANDOFF_PIPE_WORKER");
-    const bool v = !e || std::atoi(e) != 0;
+    const bool v = ring_parse_env_int("STRATA_HANDOFF_PIPE_WORKER", 1) != 0;
     return handoff_pipe_pieces() > 0 && v;
 }
 struct HandWorker {

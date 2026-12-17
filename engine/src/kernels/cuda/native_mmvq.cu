@@ -11,6 +11,7 @@
 
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/q6_head_reduce.hpp"
+#include "strata/kernels/swift_q6_pack.hpp"
 #include "strata/core/hip_wave32_primitives.cuh"
 #include "strata/common/rdna3_wave32_primitives.hpp"
 #include "mmvq_env.hpp"
@@ -637,7 +638,7 @@ void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* 
                  int n_in, int n_out, int ncols, void* stream) {
     if (n_out >= 1024 && ncols >= dense_i8_tc_min_t() && ncols <= 16 &&
         dense_i8_tc_type_ok(ggml_type) && dense_i8_tc_decode_enabled() &&
-        !native_q8_0_is_inplace(weights)) {
+        !native_q8_0_is_inplace(weights) && !has_swift_q6_rows(weights, ggml_type)) {
         if (dense_i8_tc_mmvq(ggml_type, weights, x_q8_1, y, n_in, n_out, ncols, stream)) {
             strata::dispatch::kernel(strata::dispatch::kDense, 30, ggml_type, n_in, n_out, ncols);
             return;

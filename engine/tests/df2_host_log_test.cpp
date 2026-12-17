@@ -276,7 +276,38 @@ static void swift_sparse_cow() {
     CHECK(kept->bytes()==256u*(2048+256+1));
 }
 
+// Compare the coalesced upload plan with the original ring-indexed
+// gather. Absolute positions (including wrap) and physical 8-column tile
+// boundaries must still select the same tap row and log destination.
+static void deferred_replay() {
+    constexpr int host_ring = 2048;
+    for (int base : {0, 1, 7, 8, 1980, 1984, 2014, 2047, 1048575}) {
+        for (int count = 1; count <= 2047; ++count) {
+            int uploaded = 0, calls = 0, blocks = 0;
+            for (int off = 0; off < count; off += 64) {
+                const int m = std::min(64, count - off);
+                const auto s = df2_deferred_replay_span(base + off, m, host_ring);
+                CHECK(s.first > 0 && s.second >= 0 && s.first + s.second == m);
+                CHECK(s.slot >= 0 && s.slot + s.first <= host_ring);
+                for (int lane = 0; lane < m; ++lane) {
+                    const int original = (base + off + lane) % host_ring;
+                    const int staged = lane < s.first ? s.slot + lane : lane - s.first;
+                    CHECK(staged == original);
+                    CHECK((off + lane) % 8 == lane % 8);
+                    CHECK(std::min(8, count - (off + (lane/8)*8)) ==
+                          std::min(8, m - (lane/8)*8));
+                }
+                uploaded += m;
+                calls += 1 + (s.second > 0);
+                ++blocks;
+            }
+            CHECK(uploaded == count && blocks == (count+63)/64 && calls <= blocks+1);
+        }
+    }
+}
+
 int main() {
+    deferred_replay();
     swift_sparse_cow();
     context_grid();
     handoff_plans();

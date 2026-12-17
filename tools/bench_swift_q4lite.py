@@ -93,6 +93,7 @@ QSA_PAGE_WAVE_PF_CONTROLS = {
 QSA_STAGE_ROWS_ARMS = {"pf-qsa-stage-rows": 1, "pf-qsa-stage-q": 2}
 QSA_STAGE_ROWS_CONTROLS = {**QSA_PAGE_WAVE_PF_CONTROLS, "PF_KV_PAGED": "0", "KV_HOT_RECENT": "0"}
 R18_FIXED_PLACEMENT |= QSA_STAGE_ROWS_ARMS.keys() | {"qsa-index-wave"}
+SWIFT_LM_ARMS = {"pf-swift-lm-id8": "PF_SWIFT_ID8", "pf-swift-lm-gate": "PF_SWIFT_LM_GATE"}
 LM_PREFILL_CONTROLS = {"PREFILL_LAYER_MAJOR": "1", "LM_HIP": "1", "PREFILL_LM_R": "vram",
                        "PREFILL_LM_TOKENS": "32768", "PREFILL_MMQ": "0", "PF_FUSED": "0"}
 H11P_FOLD_ARMS = {"h11p-fold-gu": 2, "h11p-fold-down": 3}
@@ -130,14 +131,18 @@ MTP_LIVE_ARM = "mtp-attn-live-chunks"
 MTP_LIVE_CAP = 32768
 PACKED_IDS_ARM = "mtp-q4-packed-ids"
 DF2_PREFIX_ARM = "df2-causal-prefix"
-DF2_PORT_FLAGS = {"df2-mask-reuse": "DF2_MASK_REUSE", "df2-warm-cap": "DF2_WARM_CAP"}
+DF2_GRID_ARM = "df2-context-grid"
+DF2_PORT_FLAGS = {"df2-mask-reuse": "DF2_MASK_REUSE", "df2-warm-cap": "DF2_WARM_CAP", DF2_GRID_ARM: "DF2_CONTEXT_GRID"}
+DF2_GRID_CONTROLS = {"DF2_CTX_BATCH": "1", "DF2_CONTEXT_TAIL": "0", "DF2_RING_LOG": "0",
+                     "PREFILL_LAYER_MAJOR": "0", "PREFILL_CPU_SHARE": "0", "KVA": "0"}
 DF2_ARMS = {DF2_PREFIX_ARM, *DF2_PORT_FLAGS}
 DF2_CONTROLS = {"AB_DECODE_PROBE": "1", "HIP_GRAPH": "1", "DF2_ATTN_MODE": "causal",
                 "DF2_FORK": "0", "DF2_SELECTOR_REUSE": "0"}
 T4_PROB_ARMS = {"mtp-unused-prob", PACKED_IDS_ARM}
 PLE_WINDOW_ARM = "ple-window-dedup"
 MTP_SERIAL_META_ARM = "mtp-serial-meta"
-PINNED_MTP_ARMS = MTP_R26_ARMS | {MTP_LIVE_ARM, PLE_WINDOW_ARM, MTP_SERIAL_META_ARM}
+MTP_PREFILL_PACKET_ARMS = {"mtp-prefill-packet-mapped": 1, "mtp-prefill-packet-e4": 0}
+PINNED_MTP_ARMS = MTP_R26_ARMS | {MTP_LIVE_ARM, PLE_WINDOW_ARM, MTP_SERIAL_META_ARM} | MTP_PREFILL_PACKET_ARMS.keys()
 PINNED_DECODE_ARMS = R26_DECODE_ARMS | PINNED_MTP_ARMS | {WIDE_MASK_ARM, PACKED_IDS_ARM} | DF2_ARMS
 Q6_WIDE_CONTROLS = {
     "AB_DECODE_PROBE": "1", "RDNA_Q6K": "1", "RDNA_Q6K_V2": "0",
@@ -167,9 +172,17 @@ PFG_CONTROLS = {
     "PF_F16": "0", "PF_KV_AB_PROBE": "1",
 }
 ARMS = {
+    **{arm: (flag, "0", "1", {
+        **LM_PREFILL_CONTROLS, "PF_KV_AB_PROBE": "1", "PREFILL_CPU_SHARE": "0", "KVA": "0",
+        "PF_KV_PAGED": "0", "PF_LM_QSA_STEPS": "0", "PF_MOE_ROUTE_WAVE8": "0", "PREFILL_LM_TOKENS": "8192",
+    }) for arm, flag in SWIFT_LM_ARMS.items()},
     DF2_PREFIX_ARM: ("DF2_CAUSAL_PREFIX", "0", "1", DF2_CONTROLS),
-    **{arm: (flag, "0", "1", {**DF2_CONTROLS, "DF2_CAUSAL_PREFIX": "0"})
-       for arm, flag in DF2_PORT_FLAGS.items()},
+    **{arm: (flag, "0", "1", {**DF2_CONTROLS, "DF2_CAUSAL_PREFIX": "0",
+         **(DF2_GRID_CONTROLS if arm == DF2_GRID_ARM else {})}) for arm, flag in DF2_PORT_FLAGS.items()},
+    **{arm: ("MTP_PREFILL_PACKET", "0", "1", {
+        **MTP_R26_CONTROLS, "MTP_BATCH": "0", "MTP_CATCHUP_ALL": "0", "MTP_KV_ONLY_NO_INJECT": "0",
+        "MTP_PREFILL_SYNC": str(mapped), "PREFILL_LAYER_MAJOR": "0", "PREFILL_CPU_SHARE": "0", "KVA": "0",
+    }) for arm, mapped in MTP_PREFILL_PACKET_ARMS.items()},
     MTP_SERIAL_META_ARM: ("MTP_SERIAL_META", "0", "1", {
         **MTP_R26_CONTROLS, "MTP_DIRECT_ROWS": "1", "MTP_MULTI_COPY": "1", "MTP_BATCH": "0",
         "MTP_CATCHUP_ALL": "0", "MTP_COMPACT_BIND": "0", "MTP_SHARE_Q81": "0", "MTP_RETAIN_SERIAL_TAIL": "0",
@@ -934,6 +947,15 @@ def candidate_pair(arm, a, b):
     if arm in DF2_ARMS:
         require(all(a[k] == b[k] for k in ("speculation", "accepted_per_round", "df2_prefix_route")),
                 "DFlash2 pair changed draft ID/probability digest, acceptance, placement or completed route")
+    if arm in SWIFT_LM_ARMS:
+        require(a["swift_lm"] == b["swift_lm"], "Swift LM compared different grids or devices")
+    if arm == DF2_GRID_ARM:
+        require(a["df2_context_grid"]["rows"] == b["df2_context_grid"]["rows"],
+                "DFlash2 context grid compared different row counts")
+    if arm in MTP_PREFILL_PACKET_ARMS:
+        before, after = a["mtp_prefill_packet"], b["mtp_prefill_packet"]
+        require(all(before[k] == after[k] for k in ("gpu", "mapped", "rows")),
+                "MTP compact packet compared different prefill layouts")
     if arm == MTP_SERIAL_META_ARM:
         before, after = a["mtp_serial_meta"], b["mtp_serial_meta"]
         require(all(before[k] == after[k] for k in ("gpu", "front_rows")),
@@ -1280,7 +1302,7 @@ def matched_env(a, cap):
     return envs
 
 
-def require_df2_q4_layout(path, size):
+def require_df2_q4_layout(path, size, *, grid=False):
     # A pinned hash identifies the pack but not its tensor formats. The
     # runtime's summary can say Q4 if just one projection used Q4. Verify
     # the small DF2P v1 index; never read or unpack the tensor payload here.
@@ -1317,6 +1339,12 @@ def require_df2_q4_layout(path, size):
     require(ended and config.get("layers") in set(map(str, range(1, 9)))
             and all(config.get(k) == v for k, v in (("hidden", "2048"), ("heads", "16"),
                                                    ("kv_heads", "2"), ("head_dim", "128"), ("rank", "256"))), bad)
+    if grid:
+        taps = config.get("taps", "").split(",")
+        require(config["layers"] == "5" and config.get("inter") == "6144" and config.get("vocab") == "248320"
+                and len(taps) == 5 and len(set(taps)) == 5
+                and all(re.fullmatch(r"[0-9]{1,2}", t) and 0 <= int(t) < 40 for t in taps),
+                "context grid needs the 5-layer Swift DFlash2 drafter and five target taps")
     matrices = {"fc.weight", "candidate_selector.hidden_projection.weight"}
     for i in range(int(config["layers"])):
         matrices.update(f"layers.{i}.{name}.weight" for name in (
@@ -1476,7 +1504,7 @@ def validate_assets(a, prompts, arm=None, candidate=None, *, hash_cache=None, he
             if path not in digests:
                 digests[path] = input_hash(path, stamps[path], hash_cache)
     if df2:
-        require_df2_q4_layout(df2_pack, stamps[df2_pack][0])
+        require_df2_q4_layout(df2_pack, stamps[df2_pack][0], grid=arm == DF2_GRID_ARM)
     require(all(input_stamp(path) == stamp for path, stamp in stamps.items()), "input changed during preflight")
     return stamps, vocab, draft, digests
 
@@ -1719,6 +1747,23 @@ def compact_prefill_upmix(text, side, prompt_tokens):
     want = (0, matrices, matrices, 0) if side == "A" else (1, 0, 0, matrices)
     require((mode, restored, stock, direct) == want, "unexpected stock or direct compact Upmix coverage")
     return dict(chunks=chunks, matrices=matrices, rows=rows)
+
+
+def swift_lm_evidence(diagnostic, arm, side, prompt_tokens):
+    rows, mode = prompt_tokens - 1, int(side == "B")
+    require(rows == 8192, "expected one Swift LM 8192-row chunk")
+    cap = int(counter(diagnostic,
+        rf"strata prefill: layer-major \(layers 0\.\.40\): {rows} tokens in 1 super-chunk\(s\) of up to (\d+) "
+        r"\(R in VRAM, \d+ MiB VRAM free before\), "))
+    require(rows <= cap <= 32768, "wrong Swift LM arena")
+    ids = arm == "pf-swift-lm-id8"
+    prefix = "strata prefill: Swift ID8 " if ids else "strata prefill: Swift LM gate "
+    nbytes = rows * 8 * (1 if mode else 4)
+    expected = {prefix + (f"mode={mode} path=lm layer={layer} rows={rows} bytes={nbytes}" if ids else
+                          f"mode={mode} layer={layer} pos=0 rows={rows}") for layer in range(40)}
+    got = [line for line in diagnostic.splitlines() if line.startswith(prefix)]
+    require(len(got) == 40 and set(got) == expected, "missing/mixed Swift LM route, layer or metadata bytes")
+    return dict(rows=rows, layers=len(got), super_capacity=cap, gpu=native_gpu_evidence(diagnostic, required=True))
 
 
 def lm_qsa_steps(text, side, prompt_tokens):
@@ -2271,6 +2316,19 @@ def validate(a, *, hash_cache=None, prompt_cache=None, header_cache=None):
         require(getattr(a, "session3_controls", False) and not a.decode_bin_tokens,
                 "fixed T3 requires Session 3 controls and untraced timing (no draft probabilities)")
         require(len(prompt) + a.max_new + 2 <= a.max_context, "fixed T3 needs final-window headroom")
+    if a.arm in MTP_PREFILL_PACKET_ARMS.keys() | SWIFT_LM_ARMS.keys() | {DF2_GRID_ARM}:
+        require(not a.kv_resident and not getattr(a, "campaign_proof", False),
+                "case-specific prefill contrast needs nonpaged resident INT8 KV and no campaign projection")
+    if a.arm in SWIFT_LM_ARMS:
+        require(len(prompt) == 8193 and slots is not None and getattr(a, "inplace_receipt", None)
+                and not a.decode_bin_tokens and getattr(a, "decode_wall_receipt", False)
+                and not getattr(a, "session3_controls", False),
+                "Swift LM needs in-place GGUF, fixed cache slots and one untraced 8192-row prefill")
+    if a.arm in MTP_PREFILL_PACKET_ARMS:
+        require(not getattr(a, "session3_controls", False) and 65 <= len(prompt) <= 8193,
+                "MTP compact packet needs one fresh contiguous prompt (65..8193 IDs)")
+    if a.arm == DF2_GRID_ARM:
+        require(1025 <= len(prompt) <= 8193, "DFlash2 context grid needs a fresh 1025..8193 ID prompt")
     if a.arm in DF2_ARMS:
         require(a.max_new >= 8 and len(prompt) + a.max_new + a.df2_cap - 1 <= a.max_context,
                 "DFlash2 cap trial needs at least 8 outputs and full last-window context headroom")
@@ -2292,7 +2350,9 @@ def engine_command(a, profile, extra, *, spec=3, plain=False):
     cache = getattr(a, "uniform_slot_budget", None) or getattr(a, "expert_cache_slots", None) or "auto"
     resident = getattr(a, "kv_resident", 0)
     kv = ["--kv-resident", resident] if resident else []
-    prefill = 8192 if getattr(a, "arm", None) in {"gdn-conv-bundle", "gdn-conv-bundle-norm", "gdn-bundle-inline-gate", "gdn-inline-gate-history", *PFG_ARMS, *QSA_STAGE_ROWS_ARMS} else 16384
+    short_arena = {"gdn-conv-bundle", "gdn-conv-bundle-norm", "gdn-bundle-inline-gate", "gdn-inline-gate-history",
+                   *PFG_ARMS, *QSA_STAGE_ROWS_ARMS, *SWIFT_LM_ARMS, *MTP_PREFILL_PACKET_ARMS, DF2_GRID_ARM}
+    prefill = 8192 if getattr(a, "arm", None) in short_arena else 16384
     return list(map(str, (a.binary, "--pack", a.pack, "--native", a.native,
                           "--ple-gguf", a.ple, "--ple-io", "direct",
                           "--expert-profile", profile, "--expert-cache", cache,
@@ -2351,6 +2411,8 @@ def command(a, side):
         extra += ["--pcie-frac", 0]
     if a.arm in {"ple-compact-plan", "ple-flight-join", "ple-dense-read", PLE_WINDOW_ARM}:
         extra += ["--stats"]
+    if a.arm in SWIFT_LM_ARMS:
+        extra += ["--adapt-every", 0, "--adapt-swaps", 0, "--no-prefill-borrow", "--pipeline-windows", 0]
     if a.arm in PREFILL_LAYOUT_ARMS:
         extra += ["--no-prefill-borrow"]
     cmd = engine_command(a, profile, extra, spec=spec, plain=plain) + ["--tokens-file", str(a.tokens), "--max-new", str(a.max_new)]
@@ -2657,6 +2719,33 @@ def df2_port_receipt(arm, diagnostic, side, cap):
         require(got == (mode, cap if mode else 8, cap - 1), "DFlash2 warmup used a different cap")
         return dict(mode=mode, warmed=got[1], drafts=got[2])
     raise ValueError(f"unknown DFlash2 port arm: {arm}")
+
+
+def mtp_prefill_packet_evidence(diagnostic, side, mapped, prompt_tokens):
+    mode, sync, rows, words = map(int, _one_receipt(diagnostic, "strata mtp: prefill packet ",
+        r"mode=([01]) mapped=([01]) rows=(\d+) words=(\d+)"))
+    # The runner fixes max_t=3 and the Swift head count is 16. Every
+    # conditioning row must reach the drafter (no floor/batch bypass).
+    expected = rows + 2 * ((rows + 2) // 3) if mode else rows * (1 + 4 + 16)
+    require(mode == int(side == "B") and sync == mapped and rows == prompt_tokens - 1
+            and rows >= 64 and words == expected, "wrong MTP compact packet route or incomplete rows")
+    return dict(mapped=mapped, rows=rows, words=words, gpu=native_gpu_evidence(diagnostic, required=True))
+
+
+def df2_context_grid_evidence(diagnostic, side, prompt_tokens):
+    mode, rows, fc, kv, fused, omitted = map(int, _one_receipt(diagnostic,
+        "strata dflash2: context grid ",
+        r"mode=([01]) rows=(\d+) fc=(\d+) kv=(\d+) fused_pos=(\d+) omitted_iota=(\d+)"))
+    # Fresh generate(), one chunk: prefill ends at the penultimate token;
+    # taps start at max(0, prompt_tokens-2047). The 2064-row ring keeps
+    # every one of those rows. The <=8-row tail uses the old GEMM only.
+    expected = min(prompt_tokens - 1, 2046)
+    batches = (expected + 63) // 64
+    grids = batches - int(0 < expected % 64 <= 8)
+    require(rows == expected and rows >= 1024 and mode == int(side == "B") and omitted == 0
+            and (fc, kv, fused) == (grids * mode, 5 * grids * mode, batches * mode),
+            "DFlash2 context grid missing completed FC/KV tiles or wrong conditioning rows")
+    return dict(rows=rows, fc_grids=fc, kv_grids=kv, fused_pos=fused, small_tail_fallback=bool(batches != grids))
 
 
 def df2_prefix_evidence(output, diagnostic, side, cap, vocab, count):
@@ -3181,7 +3270,9 @@ def run(a, *, hash_cache=None, prompt_cache=None, header_cache=None, dump_dir=No
             require(not getattr(a, "stop_eos", False), "DFlash2 cap trial requires the full generation budget")
             prefix_side = "A" if a.arm in DF2_PORT_FLAGS else side
             metrics.update(df2_prefix_evidence(output, diagnostic, prefix_side, a.df2_cap, draft, count))
-            if a.arm in DF2_PORT_FLAGS:
+            if a.arm == DF2_GRID_ARM:
+                metrics["df2_context_grid"] = df2_context_grid_evidence(diagnostic, side, len(prompt))
+            elif a.arm in DF2_PORT_FLAGS:
                 metrics["df2_port_route"] = df2_port_receipt(a.arm, diagnostic, side, a.df2_cap)
         elif a.arm in SPEC_ARMS:
             metrics["speculation"] = read_speculation(output, spec_settings(a.arm, side)[0], count=count)
@@ -3212,6 +3303,11 @@ def run(a, *, hash_cache=None, prompt_cache=None, header_cache=None, dump_dir=No
                                                                   metrics["speculation"]["rounds"])
         if a.arm == "gdn-replay-prefix":
             metrics["gdn_replay_prefix"] = gdn_replay_prefix_evidence(diagnostic, side, metrics["speculation"])
+        if a.arm in SWIFT_LM_ARMS:
+            metrics["swift_lm"] = swift_lm_evidence(diagnostic, a.arm, side, len(prompt))
+        if a.arm in MTP_PREFILL_PACKET_ARMS:
+            metrics["mtp_prefill_packet"] = mtp_prefill_packet_evidence(
+                diagnostic, side, MTP_PREFILL_PACKET_ARMS[a.arm], len(prompt))
         if a.arm == MTP_SERIAL_META_ARM:
             metrics["mtp_serial_meta"] = mtp_serial_meta_evidence(diagnostic, side, metrics["speculation"])
         if a.arm == MTP_LIVE_ARM:
@@ -3390,7 +3486,7 @@ def run(a, *, hash_cache=None, prompt_cache=None, header_cache=None, dump_dir=No
             zero_ssd_pass=(metrics["expert_prefill_file_bytes"] == 0 and before[:2] == after[:2]
                            and swap_used_before == swap_used_after == 0),
         )
-        if a.arm in PINNED_DECODE_ARMS or a.arm in PFG_ARMS or a.arm in GDN_COMPOSED_ARMS or a.arm == H11P_SCALE_ARM or a.arm in H11P_SHORT_PREFIX:
+        if a.arm in PINNED_DECODE_ARMS or a.arm in SWIFT_LM_ARMS or a.arm in PFG_ARMS or a.arm in GDN_COMPOSED_ARMS or a.arm == H11P_SCALE_ARM or a.arm in H11P_SHORT_PREFIX:
             require(result["zero_ssd_pass"], f"{a.arm}: contrast used expert file I/O or swap")
         if campaign:
             campaign_sample(ids, diagnostic, result, a, report["mtp_expert_layout"])
@@ -3406,7 +3502,7 @@ def run(a, *, hash_cache=None, prompt_cache=None, header_cache=None, dump_dir=No
     n = min(8, a.max_new)
     dumps, dump_stamps, quality_runs = [], [], []
     audit_all = a.arm in {"gdn-replay-prefix", "terminal-verify-commit", "hc-fold-multi",
-                          "hc-input-multi", "mtp-unused-prob"} | HC_R17_MULTI | MTP_R18_ARMS | PINNED_DECODE_ARMS
+                          "hc-input-multi", "mtp-unused-prob"} | HC_R17_MULTI | MTP_R18_ARMS | PINNED_DECODE_ARMS | SWIFT_LM_ARMS.keys()
     for side in "AB":
         dump = (dump_dir or a.out) / (side + ".logs.bin")
         ids, q_metrics = launch("quality-" + side, side, n, dump)
@@ -3427,7 +3523,7 @@ def run(a, *, hash_cache=None, prompt_cache=None, header_cache=None, dump_dir=No
                       "lt-warm", "ple-q8-transfer", "ple-q8-image", "ple-q8-groups", "shelf-qsa-dense", "shelf-qsa-wave", "qsa-compact",
                       "ple-compact-plan", "ple-flight-join", "ple-dense-read", "kv-paged-prefill", "kv-page-candidates",
                       "qsa-score-slab", "qsa-pair-reload", "gdn-commit-factors",
-                      "h11p-iq3-wide", "gdn-register-l2"} | PLAIN_ONLY_ARMS | ISOLATED_MTP_ARMS
+                      "h11p-iq3-wide", "gdn-register-l2"} | PLAIN_ONLY_ARMS | ISOLATED_MTP_ARMS | SWIFT_LM_ARMS.keys()
     report["quality_kl"], quality_digest = quality_pair_logits(
         dumps, dump_stamps, len(prompt) - 1, n, vocab,
         [r["speculation"] for r in quality_runs], exact=exact, audit_all=audit_all)

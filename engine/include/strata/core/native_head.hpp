@@ -45,7 +45,7 @@ public:
     /// on the host, or a repacked layout that stays in VRAM.
     bool to_host(std::string& err);
     /// Complete deferred in-place Q6_K packing after drafter bind (idempotent, 0 extra VRAM).
-    void finalize_q6_pack();
+    bool finalize_q6_pack(std::string& err, bool dflash2_raw_head = false);
     bool on_host() const { return host_ != nullptr; }
     bool run(const float* mixed, float* logits, void* stream, std::string& err) const;
     /// Multi-token (n_tok = 1..4 native chunk, or arbitrary n_tok > 0 chunked) exact target lm_head projection.
@@ -95,6 +95,7 @@ private:
     int type_ = -1;
     int device_ = -1;
     bool pending_q6_inplace_ = false;
+    bool pending_swift_q6_rows_ = false;
     int peer_device_ = -1;
     int split_rows0_ = 0, split_rows1_ = 0, max_split_t_ = 0;
     void* peer_weights_ = nullptr;

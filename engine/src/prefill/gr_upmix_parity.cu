@@ -125,17 +125,20 @@ struct Outputs {
 
 #if defined(STRATA_USE_HIP) && defined(__linux__)
 // Different poison on each side catches even a common missing output. One
-// extra row catches an overstore at the ragged end; mixed may be disabled.
+// extra row catches an overstore at the ragged end. The candidate's FP32
+// image may be disabled, but the actual control still writes all live rows.
 template<class U>
-bool same_images(U* a, U* b, size_t n, bool written, const char* name) {
+bool same_images(U* a, U* b, size_t n, bool compare, const char* name) {
     const size_t bytes = (n + N) * sizeof(U);
     std::vector<uint8_t> x(bytes), y(bytes);
     if (!ck(cudaMemcpy(x.data(), a, bytes, cudaMemcpyDeviceToHost), name) ||
         !ck(cudaMemcpy(y.data(), b, bytes, cudaMemcpyDeviceToHost), name)) return false;
-    const size_t live = written ? n * sizeof(U) : 0;
-    if (std::memcmp(x.data(), y.data(), live) != 0) return false;
+    const size_t live = n * sizeof(U);
+    if (compare && std::memcmp(x.data(), y.data(), live) != 0) return false;
     for (size_t i = live; i < bytes; ++i)
         if (x[i] != 0xff || y[i] != 0xa5) return false;
+    if (!compare && !std::all_of(y.begin(), y.begin() + live, [](uint8_t v) { return v == 0xa5; }))
+        return false;
     return true;
 }
 
@@ -185,7 +188,7 @@ int check_compact(cudaStream_t st, int64_t limit, bool f16) {
         };
         if (!poison(ref, 0xff) || !poison(got, 0xa5) ||
             !strata::prefill::gr_upmix(in.d_lo16, in.d_wu, in.d_R, in.d_rs, in.d_w,
-                                      omit ? nullptr : ref.mixed, ref.bf, ref.h, t, st) ||
+                                      ref.mixed, ref.bf, ref.h, t, st) ||
             !run(plane, t, omit) || !ck(cudaStreamSynchronize(st), "upmix") ||
             !same_images(ref.mixed, got.mixed, n, !omit, "mixed") ||
             !same_images(ref.bf, got.bf, n, true, "mixed16") ||
@@ -193,8 +196,22 @@ int check_compact(cudaStream_t st, int64_t limit, bool f16) {
             std::printf("FAIL exact Q8 T=%lld F16=%d omit=%d\n", (long long)t, f16, omit);
             return 1;
         }
+        if (omit) {
+            // The original BF16-W S23 caller now also omits FP32 on Swift
+            // streamed/staged MoE. Check that independently of Q8 restore.
+            if (!poison(got, 0xa5) ||
+                !strata::prefill::gr_upmix(in.d_lo16, in.d_wu, in.d_R, in.d_rs, in.d_w,
+                                          nullptr, got.bf, got.h, t, st) ||
+                !ck(cudaStreamSynchronize(st), "narrow upmix") ||
+                !same_images(ref.mixed, got.mixed, n, false, "mixed") ||
+                !same_images(ref.bf, got.bf, n, true, "mixed16") ||
+                !same_images(ref.h, got.h, n, true, "mixed_h")) {
+                std::printf("FAIL mixed-image S23 T=%lld F16=%d\n", (long long)t, f16);
+                return 1;
+            }
+        }
     }
-    std::printf("S23 vs planar: bitwise, T<=%lld F16=%d\n", (long long)limit, f16);
+    std::printf("S23 vs planar: bitwise, including narrow images, T<=%lld F16=%d\n", (long long)limit, f16);
     return 0;
 }
 #endif

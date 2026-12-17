@@ -1,6 +1,7 @@
 #include "strata/prefill/route_tiles.hpp"
 #include "strata/prefill/h11p_pair_prefix.hpp"
 #include "strata/prefill/moe_metadata.hpp"
+#include "strata/prefill/lm_residual_slots.hpp"
 #include "../src/prefill/mmq_resident_sort.hpp"
 #include "strata/prefill/lm_qsa_steps.hpp"
 #include "strata/kernels/ple_ngram_reuse.hpp"
@@ -523,7 +524,58 @@ static void lm_device_weights() {
     }
 }
 
+static void swift_mixed_images() {
+    // At 8K/8 routed experts and width 512, a half-sized byte budget
+    // must reject the route before the original FP32 producer is removed.
+    const size_t bytes = 8192u * 8u * 512u * sizeof(uint16_t);
+    for (unsigned flags = 0; flags < 32; ++flags) {
+        assert(streamed_h11p_reads_fp16(8192 * 8, 512, bytes,
+              flags & 1, flags & 2, flags & 4, flags & 8, flags & 16) == (flags == 19));
+        assert(swift_lm_mix_elide(flags & 1, flags & 2, flags & 4,
+              flags & 8, flags & 16) == (flags == 1));
+    }
+    assert(!streamed_h11p_reads_fp16(8192 * 8, 512, bytes - 1, true, true, false, false, true));
+    assert(!streamed_h11p_reads_fp16(0, 512, bytes, true, true, false, false, true));
+    assert(!streamed_h11p_reads_fp16(8192 * 8, 0, bytes, true, true, false, false, true));
+    assert(!streamed_h11p_reads_fp16(INT64_MAX, 512, SIZE_MAX, true, true, false, false, true));
+}
+
+static void swift_lm_residual_lifetimes() {
+    for (bool split : {false, true})
+    for (bool all_vram : {false, true})
+    for (bool single : {false, true})
+    for (int chunks = 0; chunks <= 6; ++chunks) {
+        const bool keep = swift_lm_keep_residual_slots(chunks, all_vram, split, single);
+        assert(keep == (!all_vram && !split && single && chunks > 0 && chunks <= 2));
+    }
+    // Two consecutive super-chunks, with a short final sub-chunk, both
+    // advance a persistent residual and report the same rows at layer 40.
+    for (int rows_last : {1, 5, 32}) {
+        int stock_slots[2][32]{}, retained_slots[2][32]{};
+        for (int super = 0; super < 2; ++super) {
+            int host[2][32]{};
+            const int chunks = super == 0 ? 2 : 1;
+            assert(swift_lm_keep_residual_slots(chunks, false, false, true));
+            for (int layer = 0; layer <= 40; ++layer) {
+                for (int c = 0; c < chunks; ++c) {
+                    for (int r = 0; r < (c == chunks - 1 ? rows_last : 32); ++r) {
+                        if (!layer) {
+                            stock_slots[c][r] = retained_slots[c][r] = (super+1)*100 + c*32 + r;
+                        } else stock_slots[c][r] = host[c][r];
+                        stock_slots[c][r] += (layer+1)*(r+1);
+                        retained_slots[c][r] += (layer+1)*(r+1);
+                        assert(stock_slots[c][r] == retained_slots[c][r]);
+                        if (layer < 40) host[c][r] = stock_slots[c][r];
+                    }
+                }
+            }
+        }
+    }
+}
+
 int main() {
+    swift_lm_residual_lifetimes();
+    swift_mixed_images();
     for (int mask = 0; mask < 64; ++mask)
         assert(swift_moe_byte_ids(1, mask&1, mask&2, mask&4, mask&8, mask&16, mask&32)
                == (mask == 7 || mask == 11 || mask == 15));

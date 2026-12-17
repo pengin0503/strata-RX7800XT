@@ -463,9 +463,40 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
     const char* run_moe_combine_reuse = std::getenv("STRATA_PF_MOE_COMBINE_REUSE");
     const int run_moe_direct_ids = moe_metadata_mode(std::getenv("STRATA_PF_MOE_DIRECT_IDS"));
     const int byte_request = moe_metadata_mode(std::getenv("STRATA_PF_SWIFT_ID8"));
-    const bool byte_swift = byte_request >= 0 && N == 2048 && K == 8 &&
-        strata::kernels::cpu::is_swift_iq3_xxs(strata::kernels::cpu::expert_layout(), g);
-    const bool byte_gfx = byte_swift && moe_metadata_gfx1101();
+    const int swift_mix_mode = moe_metadata_mode(std::getenv("STRATA_PF_SWIFT_MIXED_IMAGES"));
+    const auto& swift_expert_layout = strata::kernels::cpu::expert_layout();
+    const bool swift_gfx = (byte_request >= 0 || swift_mix_mode >= 0) && N == 2048 && K == 8 &&
+        strata::kernels::cpu::is_swift_iq3_xxs(swift_expert_layout, g) && moe_metadata_gfx1101();
+    const bool byte_gfx = byte_request >= 0 && swift_gfx;
+    const bool swift_mix_eligible = swift_mix_mode >= 0 && swift_gfx && kFF == 512 &&
+        !m.pp && LB == 0 && LE == g.n_layers && !kva_run && !kva.capture && !dbg_nan &&
+        !run_dbg_feat_path && !run_dbg_route_ovr_path && !run_dump_moe && !run_hc_upmix_checks &&
+        !strata::prefill::peer_keeps_mmq(core::peer_portable(), kPfOwnOnlyBuild);
+    auto swift_fp16 = [&](int64_t layer, int64_t tokens, bool streamed, bool cpu_possible) {
+        if (!swift_mix_eligible) return false;
+        const auto& f = swift_expert_layout.fmt[(size_t) layer];
+        const auto& plan = mmq_plan();
+        const bool use_mmq = plan.any && plan.layer[(size_t) layer];
+        const bool fused_only = plan.any && plan.fo[(size_t) layer];
+        bool fp16_experts = !f.tail_off && fused::native_supported(f.gu_type, f.d_type);
+        if (streamed) {
+            fp16_experts = fp16_experts && (use_mmq || fused_only) &&
+                !(run_pf_batch_ov > fused::kMaxBatch && fused::native_wide()) &&
+                !fp8_mxf_tc::wanted(f.gu_type, f.d_type);
+        } else {
+            const bool wmma_layer = use_mmq && pf_wmma() && (f.d_type == 42 || f.d_type == 20) &&
+                                    strata::kernels::iq_row_bytes(f.gu_type, N) > 0;
+            fp16_experts = fp16_experts && !cpu_possible && !wmma_layer && !m.group_cap && ws::mode() == 0 &&
+                strata::prefill::staged_entry_layer(use_mmq, fused_only, staged_fo_on()) &&
+                !(m.cache && plan.direct[(size_t) layer]) && staged_group_gather() && staged_group_entry_on() &&
+                MMQ_GROUP <= mmq::kGatherGroupMax && MMQ_GROUP <= fused::kMaxBatch;
+#if STRATA_EXPERT_NIBBLE_BUILT
+            fp16_experts = fp16_experts && !core::nibble::layer(layer).on;
+#endif
+        }
+        return streamed_h11p_reads_fp16(tokens * K, kFF, m.H_bytes, fp16_experts,
+                   fused::h11p_takes_pair(f.gu_type, f.d_type), false, f.had_gu || f.had_d, m.mixed_h != nullptr);
+    };
     const bool byte_observer = run_dbg_feat_path || run_dbg_route_ovr_path || run_dump_moe || on_routes;
     const bool byte_peer = m.pp || LB != 0 || LE != g.n_layers;
     const bool run_moe_wave8 = byte_gfx && moe_metadata_mode(std::getenv("STRATA_PF_MOE_ROUTE_WAVE8")) == 1;
@@ -566,6 +597,15 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 if (!kva_oracle.read(l, m.R, T, p0, D, cs)) { err = kva_oracle.err; return false; }
                 normed = false;
             }
+            bool swift_ffn_without_f32 = false;
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+            const bool swift_mix_layer = !terminal.state_only(l) && swift_fp16(l, T, stream_all, pool_hold.held);
+            swift_ffn_without_f32 = swift_mix_layer && swift_mix_mode == 1;
+            if (swift_mix_layer && kv_compare_chunks)
+                std::fprintf(stderr, "strata prefill: Swift mixed images mode=%d path=%s layer=%lld pos=%lld rows=%lld bytes=%llu\n",
+                             swift_mix_mode, stream_all ? "stream" : "stage", (long long) l, (long long) p0, (long long) T,
+                             (unsigned long long) T * N * sizeof(float));
+#endif
             for (int half = 0; half < 2; ++half) {
                 if (kva_moe_only && half == 1) {
                     normed = false;
@@ -635,10 +675,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 if (!hcd && !hdown && !bf16_proj(m.gemm, wd, m.xn16, m.lo, T, sd, err, 0, m.xn16_lo, ldx != D ? ldx : 0, m.cs, xf16)) return false;
                 if (!hcd_silu) gr_silu(m.lo, m.lo16, T, m.cs, m.lo16_lo);
                 pt.mark(kPfHcUp, cs);
-                // The GDN/QSA half reads only mixed_h/mixed_bf; the FP32 copy is consumed by the FFN
-                // half, a block-input tap, or the upmix check. Passing nullptr skips that store.
-                const bool need_mixed = !run_skip_attn_mix_store || half != 0 || (tap_block_input_ && tap_rows > 0 && tap_slot[(size_t) l] >= 0) ||
-                                        run_hc_upmix_checks > 0;
+                // Keep the FP16 and BF16 images (including the BF16 low plane)
+                // and every observed FP32 image. Only the dead store is removed.
+                const bool need_mixed = half == 1 ? !swift_ffn_without_f32 :
+                    !run_skip_attn_mix_store || (tap_block_input_ && tap_rows > 0 && tap_slot[(size_t) l] >= 0) ||
+                    run_hc_upmix_checks > 0;
                 float* const mixed_out = need_mixed ? m.mixed : nullptr;
                 bool upmixed = false;
 #if defined(STRATA_USE_HIP) && defined(__linux__)

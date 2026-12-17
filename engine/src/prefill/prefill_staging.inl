@@ -719,7 +719,9 @@ struct Prefill::Impl {
         bool qsa_steps_probe = false;
         uint16_t* hc_ffn_up = nullptr;      // second exact compact Up view; attention uses the chunk's existing view
         int hc_up_views_mode = -1;          // explicit 0/1: measure stock restorations or request reuse
-        bool r_dev = false;                  // its residual rows in VRAM (else R_host, copied per sub-chunk)
+        bool r_dev = false;                  // its complete residual arena in VRAM
+        int residual_slots_mode = -1;        // compare reusing the existing ping-pong for <=2 sub-chunks
+        bool no_residual_host = false;       // matched layout fits permanently in the two existing device slots
         void* dev = nullptr;                 // the one device allocation the pointers below are carved from
         float *mixed = nullptr, *acc = nullptr, *inj = nullptr, *R = nullptr, *w = nullptr;
         uint16_t* mixed_h = nullptr;         // the FFN half's FP16 rows (the FP16 path's inputs, port 2026-10-24)

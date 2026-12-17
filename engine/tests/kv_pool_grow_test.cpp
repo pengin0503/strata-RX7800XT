@@ -4,6 +4,8 @@
 #include <algorithm>
 #include <cassert>
 #include <cstdio>
+#include <cstdlib>
+#include <random>
 #include <cstring>
 #include <functional>
 #include <utility>
@@ -14,7 +16,8 @@ namespace {
 constexpr int G = 16;
 uint8_t memory[G * 12];
 bool writable[12];
-int fail_map = -1, fail_access = -1, fail_zero = -1;
+int fail_map = -1, fail_access = -1, fail_zero = -1, fail_unmap = -1;
+std::vector<int> trace;
 int maps, fills, first_fill_after_maps;
 using cudaStream_t = void*;
 constexpr int cudaSuccess = 0;
@@ -26,6 +29,7 @@ int cudaMemsetAsync(uint8_t* p, int v, size_t bytes, cudaStream_t s) {
     assert(p >= memory && p + bytes <= memory + sizeof memory && bytes && bytes % G == 0);
     for (size_t i = 0; i < bytes; i += G) assert(writable[(p + i - memory) / G]);
     if (!fills) first_fill_after_maps = maps;
+    trace.insert(trace.end(), {30, int((p - memory) / G), int(bytes / G)});
     if (++fills == fail_zero) return 1;
     pending.emplace_back(p, bytes);
     return cudaSuccess;
@@ -56,7 +60,11 @@ bool VmmRange::reserve(uint64_t bytes) {
     return true;
 }
 void VmmRange::release() { assert(pending.empty()); }
+int64_t VmmRange::mapped_count() const {
+    return int64_t(std::count_if(h_.begin(), h_.end(), [](VmmChunk h) { return h != 0; }));
+}
 bool VmmRange::map_one(int64_t i, VmmChunk h) {
+    trace.insert(trace.end(), {10, int(i)});
     if (i == fail_map) return false;
     assert(h && !mapped(i));
     h_[i] = h;
@@ -64,6 +72,7 @@ bool VmmRange::map_one(int64_t i, VmmChunk h) {
     return true;
 }
 bool VmmRange::commit_run(int64_t lo, int64_t hi) {
+    trace.insert(trace.end(), {20, int(lo), int(hi)});
     const bool ok = lo != fail_access;
     for (int64_t i = lo; i < hi; ++i) {
         if (ok) writable[i] = true;
@@ -72,6 +81,9 @@ bool VmmRange::commit_run(int64_t lo, int64_t hi) {
     return ok;
 }
 VmmChunk VmmRange::unmap(int64_t i) {
+    if (!mapped(i)) return 0;
+    trace.insert(trace.end(), {40, int(i)});
+    if (i == fail_unmap) return 0;
     writable[i] = false;
     return std::exchange(h_[i], 0);
 }
@@ -80,6 +92,52 @@ namespace {
 #include "../src/core/layer_qsa_kv_grow.inl"
 }
 }  // namespace strata::core
+
+// Compare real pool implementations, including which old bytes survive.
+// Keep cases small enough to compare the full map/access/zero/unmap trace.
+static std::vector<int> run_frontier(bool enabled, unsigned seed) {
+    using namespace strata::core;
+    auto take = [] { return VmmChunk{0}; };
+    ElasticPool p;
+    p.n_slots = 8;
+    p.page_size = 1;
+    p.off = {0, 4 * G, 8 * G, 10 * G};
+    p.per_slot = {8, 8, 4, 4};
+    assert(p.range.reserve(sizeof memory));
+    if (enabled) pool_start_frontier(p);
+    assert(pool_grow(p, 3, take, memory));
+    assert(p.frontier.empty() != enabled);
+    cudaStreamSynchronize(memory);
+    trace.clear();
+    std::mt19937 rng(seed);
+    for (int t = 0; t < 60; ++t) {
+        // One injected driver failure per transition. On a failed access,
+        // the mock models a successful rollback unmap, as in the base test.
+        const unsigned fault = rng() % 10;
+        fail_map = fault == 1 ? int(rng() % 12) : -1;
+        fail_access = fault == 2 ? int(rng() % 12) : -1;
+        fail_zero = fault == 3 ? fills + 1 : -1;
+        fail_unmap = fault == 4 ? int(rng() % 12) : -1;
+        const int cells = int(rng() % 9);
+        trace.push_back(int(pool_slots_mapped(p)));
+        trace.push_back(int(pool_need(p, cells, G)));
+        assert(pool_mapped_chunks(p, G) == p.range.mapped_count());
+        if (rng() % 2) {
+            trace.push_back(int(pool_grow(p, cells, take, memory)));
+            cudaStreamSynchronize(memory);
+        } else {
+            trace.push_back(int(pool_shrink(p, cells, G, [](VmmChunk h) { assert(h == 42); })));
+        }
+        for (int i = 0; i < 12; ++i) {
+            trace.push_back(int(p.range.mapped(i)));
+            for (int j = 0; j < G; ++j) trace.push_back(memory[i * G + j]);
+            // A later grow must not clear a page that survived from this session.
+            if (p.range.mapped(i)) std::memset(memory + i * G, 0xc3 + t, G);
+        }
+    }
+    fail_map = fail_access = fail_zero = fail_unmap = -1;
+    return trace;
+}
 
 int main() {
     using namespace strata::core;
@@ -140,5 +198,10 @@ int main() {
     cudaStreamSynchronize(memory);
     for (int i = 0; i < 12; ++i) expect(i, i + 1, writable[i] ? 0 : 0xab);
     assert(pool_slots_mapped(p) == 4);
-    std::puts("kv_pool_grow_test: PASS");
+    for (unsigned seed = 0; seed < 320; ++seed) {
+        const auto baseline = run_frontier(false, seed);
+        const auto frontier = run_frontier(true, seed);
+        assert(baseline == frontier);
+    }
+    std::puts("kv_pool_grow_test: PASS (19,200 differential transitions)");
 }

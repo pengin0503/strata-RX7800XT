@@ -29,11 +29,21 @@ Start with the same commit, ROCm, clocks, RX 7800 XT, exact Swift shards/PLE/dra
 | Arm | Flip only | Fixed controls and required route evidence |
 | --- | --- | --- |
 | QSA index | `--arm qsa-index-wave` in `tools/bench_swift_q4lite.py` | Fresh single ≥8191-row chunk, fixed slots, no decode-trace; ten completed layers and native GPU receipt required. |
-| MoE ID width | `STRATA_PF_SWIFT_ID8=0/1` | Compare fused, mapped (`STRATA_PF_MOE_DIRECT_IDS=1`), and LM separately. `STRATA_PF_KV_AB_PROBE=1`: `Swift ID8 mode=` on matching layer/row/path. |
-| LM gate | `STRATA_PF_SWIFT_LM_GATE=0/1` | Keep LM and resident/cache settings fixed. `STRATA_PF_KV_AB_PROBE=1`: `Swift LM gate mode=`. |
+| MoE ID width | `--arm pf-swift-lm-id8` (LM only), `STRATA_PF_SWIFT_ID8=0/1` manually for fused or mapped | Compare fused, mapped (`STRATA_PF_MOE_DIRECT_IDS=1`), and LM separately. The LM arm witnesses all 40 layers and the exact readback lengths. Manual runs need `STRATA_PF_KV_AB_PROBE=1` and `Swift ID8 mode=` on matching layer/row/path. |
+| LM gate | `--arm pf-swift-lm-gate` | Same one-superchunk LM shape and 40 completed layers at 8K, fixed placement. |
 | LM grouped H11P | `STRATA_PF_SWIFT_LM_H11P=0/1` | `STRATA_LM_HIP=1 STRATA_PREFILL_LAYER_MAJOR=1 STRATA_PF_MOE_FUSED_DEQUANT=1`. `Swift LM H11P mode=` for the same eligible FP16 expert layers. Check quality separately for rounding. |
 | Swift head | `STRATA_SWIFT_SCREEN_ROUTE=0/1/2/3`, one pair at a time | `STRATA_HEAD_SCREEN_2BIT=1 STRATA_HEAD_SCREEN_WAVE_RESCORE=1 STRATA_AB_DECODE_PROBE=1` and existing admission. Require matching `swift_route=`; trace shows same shortlist width. Mode 3 also needs `STRATA_HEAD_SCREEN_X_CACHE=1` and T=3..6, and retains the old rescore. |
-| DFlash2 context | `STRATA_DF2_CONTEXT_GRID=0/1` | Fixed DFlash2 drafter and continuation state, `STRATA_AB_DECODE_PROBE=1`; require `context grid mode=` and match logical rows. Include restore and fresh prefill separately. |
-| MTP packet | `STRATA_MTP_PREFILL_PACKET=0/1` | Same MTP, max T and sync policy; `STRATA_AB_DECODE_PROBE=1`; require `prefill packet mode=` and match live rows. Compare mapped and E-4 independently. |
+| DFlash2 context | `--arm df2-context-grid` (fresh only) | Fixed native Q4_0 5-layer DFlash2 with `--df2-pack`, `--df2-cap 4\|6`, and 1025–8193 prompt IDs. Verify completed FC/KV grids and fused-position tiles, not just the requested mode. The arm disables the host ring log on **both** sides to isolate fresh context. It does not qualify restore or continuation. |
+| MTP packet | `--arm mtp-prefill-packet-mapped` or `--arm mtp-prefill-packet-e4` | Each compares only the compact metadata in one sync policy. Native Q4_K MTP, 95,324 draft IDs, fixed T=3 and 65–8193 prompt IDs. Require the complete row/word packet and identical speculative work. |
+
+The five runner arms above take `--inplace-receipt`, `--receipt-root`,
+`--expert-cache-slots` and `--decode-wall-receipt`; use untraced timing with
+identical commands. The LM arms need exactly 8193 input IDs for 8192
+conditioning rows, resident INT8 KV, and the full R arena in VRAM. Their
+reports require exact logits for every logged quality row as well as timed
+output IDs. A small DFlash2 tail of 1–8 rows deliberately keeps the old
+FC/KV path and is disclosed by the receipt. Off-by-one conditioning,
+different routes between arms, partial layer coverage or fallback are
+not measurements of the candidate.
 
 Reject a fallback before reading the speed. Then rerun with receipts off (same schedule), use balanced warmed repeats on short Japanese/code, fresh 8K, and native 32K + 8K continuation. Compare exact stream/continuation IDs where claimed, Needle and quality for rounding/approximation, TTFT, prefill, total wall, late 1K-bin decode, VRAM and zero swap. Compose only individually demonstrated wins; qualify the combined settings separately for long context and 24-hour stability. No R34 GPU throughput number or default promotion follows from the cloud evidence.

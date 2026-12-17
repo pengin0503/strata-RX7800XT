@@ -220,6 +220,7 @@ class Tokenizer:
         self.pre = pre
         self._swift_digits: dict[str, int] | None = None
         self._swift_group_split = None
+        self._swift_digit_table: bytes | None = None
         # Qwen4-35B-A3B's "qwen4" pre-tokenizer is qwen35's split rule with ignore_merges on, as llama.cpp reads it
         # (src/llama-vocab.cpp: pre_type = QWEN35; ignore_merges = true).
         self.ignore_merges = pre in O200K_PRES or pre == "qwen4"
@@ -317,16 +318,20 @@ class Tokenizer:
         # The Qwen split rule emits one match per Unicode numeric character.
         # ASCII digits are identity-mapped bytes; the ten pieces cannot merge.
         self._swift_digits = ids
-        # A numeric match in QWEN35 starts independently of surrounding text.
-        # Group its matches in the regex, then explicitly emit one ID per
-        # digit. Limit this to ASCII so no Unicode numeric/mark boundary needs
-        # reinterpretation and preserve other grammar arms unchanged.
-        self._swift_group_split = regex.compile(QWEN35_PATTERN.replace(r"|\p{N}", r"|[0-9]+", 1)).findall
+        # The current Swift digit IDs fit in a byte. Check the actual pack,
+        # not the numerical order or contiguity of those IDs.
+        self._swift_digit_table = (bytes.maketrans(b"0123456789", bytes(ids.values()))
+                                   if all(0 <= i <= 255 for i in ids.values()) else None)
+        # Combine only consecutive ASCII digit matches. The original \p{N}
+        # alternative still handles all other Unicode numbers one at a time;
+        # neither a word/mark nor a punctuation alternative can absorb a digit.
+        self._swift_group_split = regex.compile(
+            QWEN35_PATTERN.replace(r"|\p{N}", r"|[0-9]+|\p{N}", 1)).findall
         return True
 
     def _swift_grouped(self, text: str) -> bool:
         return (self._swift_group_split is not None and len(text) >= _SWIFT_GROUPED_MIN
-                and text.isascii() and _SWIFT_ASCII_NUMBER_RUN.search(text) is not None)
+                and _SWIFT_ASCII_NUMBER_RUN.search(text) is not None)
 
     @staticmethod
     def _alt(literals: list[str]):
@@ -537,7 +542,9 @@ class Tokenizer:
         digits = self._swift_digits
         if (digits is not None and len(text) >= _SWIFT_DECIMAL_MIN
                 and text.isascii() and text.isdecimal()):
-            out.extend(map(digits.__getitem__, text))
+            table = self._swift_digit_table
+            out.extend(text.encode("ascii").translate(table) if table is not None
+                       else map(digits.__getitem__, text))
             return out
         # A piece's ids depend on the piece alone, so repeated pieces (most of a resent conversation) are looked up
         # instead of merged again.  The ids are the ones _bpe gives: this only skips the work.
@@ -549,9 +556,11 @@ class Tokenizer:
         out_extend = out.extend
         miss = self._piece_ids_miss
         grouped = self._swift_grouped(text) if digits is not None else False
+        table = self._swift_digit_table
         for piece in (self._swift_group_split if grouped else self._split)(text):
-            if grouped and len(piece) > 1 and piece.isdecimal():
-                out_extend(map(digits.__getitem__, piece))
+            if grouped and len(piece) > 1 and piece.isascii() and piece.isdecimal():
+                out_extend(piece.encode("ascii").translate(table) if table is not None and len(piece) >= 8
+                           else map(digits.__getitem__, piece))
                 continue
             got = cache_get(piece)
             if got is None:
@@ -575,7 +584,7 @@ class Tokenizer:
         total = 0
         grouped = self._swift_grouped(text) if self._swift_digits is not None else False
         for piece in (self._swift_group_split if grouped else self._split)(text):
-            if grouped and len(piece) > 1 and piece.isdecimal():
+            if grouped and len(piece) > 1 and piece.isascii() and piece.isdecimal():
                 total += len(piece)
                 continue
             got = cache_get(piece)
@@ -601,7 +610,9 @@ class Tokenizer:
         if (digits is not None and len(text) >= _SWIFT_DECIMAL_MIN
                 and (pat is self._always_re or pat is self._special_re)
                 and text.isascii() and text.isdecimal()):
-            return list(map(digits.__getitem__, text))
+            table = self._swift_digit_table
+            return list(text.encode("ascii").translate(table) if table is not None
+                        else map(digits.__getitem__, text))
         out: list[int] = []
         pos = 0
         # Matches arrive in text order. For reusable span sequences, consume each

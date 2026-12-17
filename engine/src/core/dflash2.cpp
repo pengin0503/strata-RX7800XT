@@ -10,6 +10,7 @@
 #include "strata/kernels/dflash2.hpp"
 #include "strata/kernels/df2_causal_prefix.hpp"
 #include "strata/kernels/gfx_arch.hpp"
+#include "strata/kernels/cpu/swift_layout.hpp"
 #include "strata/kernels/elementwise.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/verify_kernels.hpp"
@@ -145,6 +146,7 @@ struct Dflash2Drafter::CtxBatch {
     float* rt = nullptr;
     uint8_t* xqc = nullptr;
     float* xdc = nullptr;
+    float* deferred_landing = nullptr; // allocated only after a batched replay is selected
     float* fcy = nullptr;
     float* kc = nullptr;
     float* vc = nullptr;
@@ -271,7 +273,7 @@ struct Dflash2Drafter::CtxBatch {
 
     void free_batch_gpu() {
         auto fr = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
-        fr(pos); fr(rt); fr(xqc); fr(xdc); fr(fcy); fr(kc); fr(vc);
+        fr(pos); fr(rt); fr(xqc); fr(xdc); fr(fcy); fr(kc); fr(vc); fr(deferred_landing);
         for (int i = 0; i < 2; ++i) {
             if (h_logq[i]) { cudaFreeHost(h_logq[i]); h_logq[i] = nullptr; }
             if (h_logd[i]) { cudaFreeHost(h_logd[i]); h_logd[i] = nullptr; }
@@ -611,11 +613,14 @@ bool Dflash2Drafter::alloc(std::string& err) {
     const char* topk = std::getenv("STRATA_DF2_TOPK_LANE_WINNERS");
     const char* prefix = std::getenv("STRATA_DF2_CAUSAL_PREFIX");
     const char* grid = std::getenv("STRATA_DF2_CONTEXT_GRID");
-    const bool grid_trial = grid && (grid[0] == '0' || grid[0] == '1') && !grid[1] &&
+    const char* replay = std::getenv("STRATA_DF2_CATCHUP_64");
+    const bool swift_batch =
         std::string_view(kGeometryName) == "q4_lite" && N_ == 2048 && NKV_ == 2 && NH_ == 16 &&
         L_ == 5 && HD_ == 128 && I_ == 6144 && taps_.size() == 5 && vocab_ == 248320 &&
         !std::getenv("STRATA_DF2_SKIP") && !std::getenv("STRATA_DF2_DUMP") &&
         !std::getenv("STRATA_DF2_GEMM") && !std::getenv("STRATA_DF2_GEMM4");
+    const bool replay_trial = replay && (replay[0] == '0' || replay[0] == '1') && !replay[1] && swift_batch;
+    const bool grid_trial = grid && (grid[0] == '0' || grid[0] == '1') && !grid[1] && swift_batch;
     const char* tail = std::getenv("STRATA_DF2_CONTEXT_TAIL");
     const bool tail_trial = tail && (tail[0] == '0' || tail[0] == '1') && !tail[1];
     const char* probe = std::getenv("STRATA_AB_DECODE_PROBE");
@@ -624,7 +629,7 @@ bool Dflash2Drafter::alloc(std::string& err) {
     const bool topk_trial = topk && (topk[0] == '0' || topk[0] == '1') && !topk[1];
     const bool reuse_trial = reuse && std::strcmp(reuse, "1") == 0;
     const bool prefix_trial = prefix && (prefix[0] == '0' || prefix[0] == '1') && !prefix[1];
-    if ((warm_trial || mask_trial || reuse_trial || topk_trial || prefix_trial || tail_trial || grid_trial) && N_ == 2048) {
+    if ((warm_trial || mask_trial || reuse_trial || topk_trial || prefix_trial || tail_trial || grid_trial || replay_trial) && N_ == 2048) {
         hipDeviceProp_t p{};
         if (hipGetDeviceProperties(&p, device_) != hipSuccess) (void)hipGetLastError();
         else if (p.warpSize == 32 && kernels::gfx_arch_is(p.gcnArchName, "gfx1101")) {
@@ -640,6 +645,8 @@ bool Dflash2Drafter::alloc(std::string& err) {
             context_tail_probe_ = tail_trial && observe;
             context_grid_mode_ = grid_trial ? grid[0] - '0' : -1;
             context_grid_probe_ = grid_trial && observe;
+            deferred_batch_mode_ = replay_trial ? replay[0] - '0' : -1;
+            deferred_batch_probe_ = replay_trial && observe;
         }
     }
 #endif

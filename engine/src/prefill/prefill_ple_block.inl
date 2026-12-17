@@ -1,4 +1,4 @@
-// Shared by chunk-major and layer-major prefill. Only the former can supply direct Q8_0 rows.
+// Shared PLE projection and post-ops for chunk-major and layer-major prefill.
 constexpr uint64_t ple_batch_token_bytes(bool low, bool recompute) {
     constexpr uint64_t hd = strata::kernels::NG_HC_DIM;
     // key, query/normalized, optional gated, value, gates, and one or two half planes.
@@ -10,6 +10,37 @@ constexpr bool ple_batch_budget_ok(uint64_t bytes, bool low, bool recompute) {
     // requiring a full 64 rows at its actual low-plane setting. Both carve their real width.
     return bytes / ple_batch_token_bytes(recompute && low, recompute) >= 64;
 }
+
+// An LM slot carries either the usual FP32 rows or the exact Q8_0
+// image accepted by run_ple_block(). The gather owns its slot until the
+// future completes; the compute stream then owns the upload/consume order.
+struct PleLmTransfer {
+    bool packed = false;
+    size_t groups = 0;
+
+    static constexpr bool request(int mode, bool pinned, int64_t tokens) {
+        return N == 2048 && (mode == 1 || mode == 2) && pinned && tokens >= 64;
+    }
+    static constexpr bool request_groups(int mode, bool pinned, int64_t tokens) {
+        namespace q = strata::kernels::ple_q8_groups;
+        return mode == 2 && request(mode, pinned, tokens) &&
+               uint64_t(tokens) >= q::min_tokens && uint64_t(tokens) <= q::max_tokens;
+    }
+
+    bool bytes(int64_t tokens, size_t& out) const {
+        namespace k = strata::kernels;
+        namespace q = strata::kernels::ple_q8_groups;
+        const size_t stride = packed ? k::PLE_N_HEADS * k::PLE_ROW_BYTES_Q8_0 : N * sizeof(float);
+        if (tokens <= 0 || uint64_t(tokens) > SIZE_MAX / stride) return false;
+        if (groups) {
+            if (!packed || N != 2048 || !q::valid(size_t(tokens), groups)) return false;
+            out = q::payload(size_t(tokens), groups);
+        } else {
+            out = size_t(tokens) * stride;
+        }
+        return true;
+    }
+};
 
 struct PleImageStats {
     int64_t expanded = 0, fused = 0, indexed = 0, tokens = 0;

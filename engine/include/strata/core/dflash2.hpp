@@ -68,7 +68,7 @@ public:
     bool clone_alloc(const Dflash2Drafter& parent, std::string& err);   ///< after the parent's load: streams and buffers (before the expert cache is sized)
     bool clone_bind(const Dflash2Drafter& parent, std::string& err);    ///< after the parent's bind: the shared head, embedding and the draft logits
     /// Copy another drafter's context (ring, tags, token history, epoch) exactly: a request that moves between the solo session and a batch slot.  Same card.
-    bool copy_state_from(Dflash2Drafter& src, std::string& err);
+    bool copy_state_from(Dflash2Drafter& src, std::string& err, bool preserve_source_deferred = false);
     /// A fixed device buffer [kRows][taps][n_embd] on this drafter's card: where a layer split's stages land their taps (Verifier::gather_taps) and the
     /// graphs are captured on it.  Allocated at load.
     float* landing() const { return landing_; }
@@ -80,7 +80,7 @@ public:
     /// rows' taps wait in a pinned host buffer instead (last 2048 positions of one contiguous run, 51 KB a row, allocated at the first deferral); catch_up replays
     /// them through context() (the same kernels, in order, so the ring ends up as if every row had been taken at once) when spare rows return.
     /// defer_rows returns where to write `n` rows of taps for positions pos0 ... (a position that does not follow the held run starts a new one); the caller
-    /// fills them (and waits for the copy) before the next catch_up.
+    /// fills them (and waits for the copy) before the next catch_up. The requested slice must not straddle the ring boundary.
     float* defer_rows(int64_t pos0, int n, std::string& err);
     bool has_deferred() const { return dpend_hi_ > dpend_lo_; }
     int64_t deferred_hi() const { return dpend_hi_; }
@@ -89,6 +89,8 @@ public:
     bool catch_up(int64_t upto, std::string& err);
     void clear_deferred() { dpend_lo_ = dpend_hi_ = 0; }
     int64_t n_catchups = 0, n_catchup_rows = 0, n_deferred_rows = 0;
+    int last_catchup_tile() const { return last_catchup_tile_; } // successful replay, or 0
+    bool supports_deferred_batch() const { return deferred_batch_mode_ >= 0; }
     double ms_catchup = 0;
 
     /// A new request: the ring is empty again.
@@ -263,6 +265,10 @@ private:
     int context_grid_mode_ = -1;
     bool swift_context_grid_enabled() const;
     bool context_grid_probe_ = false;
+    int deferred_batch_mode_ = -1, last_catchup_tile_ = 0;
+    bool deferred_batch_probe_ = false;
+    bool context_impl(const float* taps, int64_t n, int64_t pos0, std::string& err, bool from_deferred);
+    bool stage_deferred(float* taps, int64_t pos0, int rows, std::string& err);
     // Return number of KV projection grids actually issued (excluding short stock tails).
     int batch_context_kv(const int32_t* pos, int rows, const uint8_t* q, const float* scales, bool grid);
     bool context_tail_probe_ = false;

@@ -35,6 +35,10 @@
 #include "strata/kernels/qsa_decode_attn.hpp"
 #include "strata/kernels/fused_gdn.hpp"
 #include "strata/kernels/qsa_select.hpp"
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+#include "strata/kernels/cpu/swift_layout.hpp"
+#include "strata/kernels/gfx_arch.hpp"
+#endif
 #include <algorithm>
 #include <atomic>
 #include <cstdlib>

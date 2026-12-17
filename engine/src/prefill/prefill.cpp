@@ -6,6 +6,7 @@
 #include "strata/prefill/lm_walk_rule.hpp"
 #include "strata/prefill/lm_hc_up_views.hpp"
 #include "strata/prefill/lm_qsa_steps.hpp"
+#include "strata/prefill/lm_residual_slots.hpp"
 #include "strata/prefill/copy_events.hpp"
 #include "strata/prefill/peer_groups.hpp"
 #include "strata/prefill/paged_kv.hpp"

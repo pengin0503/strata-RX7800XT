@@ -102,6 +102,12 @@
                         const float* xsrc = m.mixed;
                         constexpr int kTypeNvfp4Staged = (int) strata::quant::Type::NVFP4;
                         const bool fz_fp4 = fz_staged && mmq_gt == kTypeNvfp4Staged && mmq_dt == kTypeNvfp4Staged && fp4_tc::wanted();
+                        const bool staged_h11p = streamed_h11p_reads_fp16(T * K, kFF, m.H_bytes, fz_staged,
+                            fz_staged && fused::h11p_takes_pair(mmq_gt, mmq_dt), fz_fp4, had_gu || had_d, m.mixed_h != nullptr);
+                        if (swift_ffn_without_f32 && !staged_h11p) {
+                            err = "prefill: Swift staged FP16 MoE route changed after HC";
+                            return false;
+                        }
                         if (fz_staged) {
                             fz_staged_l = true;
                             if (!use_mmq) {   // a fused-only layer (the class default, or STRATA_PF_STAGED_FO=1): said once
@@ -114,8 +120,7 @@
 #endif
                             }
                             if (fz_fp4) fp4_tc::quantize_act(m.mixed, T, N, m.Xq, m.cs);
-                            else if (!(m.mixed_h != nullptr && !had_gu && !had_d &&
-                                       fused::h11p_wanted() && fused::h11p_takes_pair(mmq_gt, mmq_dt)))
+                            else if (!staged_h11p)
                                 fused::quantize_act_native(m.mixed, T, N, m.Xq, m.cs);
                         }
                         if (i8_l) {   // the layer's T tokens as q8_1 rows, once (the grouped kernels' activations)

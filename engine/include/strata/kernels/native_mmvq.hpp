@@ -137,6 +137,10 @@ bool native_q6_k_packed_enabled();
 bool native_q6_k_packed_inplace_enabled();
 bool native_q6_k_pack(const void* weights, int n_in, int n_out, const char* what);
 bool native_q6_k_pack_in_place(void* weights, int n_in, int n_out, const char* what);
+enum class SwiftQ6Pack { Unavailable, Ready, Failure };
+/// Swift-only row layout on Wave32 gfx1101; Failure is fatal after an
+/// in-place launch because the matrix could have been partially written.
+SwiftQ6Pack native_swift_q6_pack_rows(void* weights, int n_in, int n_out, bool act_cache = false);
 void native_q6_k_unpack(const void* weights);
 
 void native_iq4_nl_mmvq(const void* weights, const void* x_q8_1, float* y,

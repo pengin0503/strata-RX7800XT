@@ -8,6 +8,7 @@
 #include "strata/kernels/vhead_bitplane.hpp"
 #include "strata/kernels/head_screen_2bit.hpp"
 #include "strata/kernels/head_screen_math.hpp"
+#include "strata/kernels/swift_q6_pack.hpp"
 #include "strata/kernels/cpu/swift_roster.hpp"
 #include "strata/platform/memory.hpp"
 
@@ -75,12 +76,9 @@ bool env_embed_vram() {
     return s != nullptr && s[0] == '1';
 }
 
-// The 2-bit screen alone is not a Swift fingerprint. Match the split
-// trunk metadata and all native GGUF expert shapes/types, not a filename.
-bool swift_screen_model(const strata::GgufModel& model, int64_t vocab) {
+// Match the trunk metadata and all expert shapes/types, not a filename.
+bool swift_head_model(const strata::GgufModel& model) {
     using namespace strata::kernels;
-    if (vocab != 248320 || !head_screen::swift_route(std::getenv("STRATA_SWIFT_SCREEN_ROUTE"), true,
-            head_screen::enabled(std::getenv("STRATA_HEAD_SCREEN_WAVE_RESCORE")))) return false;
     const auto* arch = model.meta().get("general.architecture");
     const auto* name = model.meta().get("general.name");
     if (!arch || arch->s != "qwen4exp" || !name || name->s != "Swift") return false;
@@ -186,7 +184,7 @@ void NativeHead::unload() {
     n_in_ = n_out_ = 0;
     type_ = -1;
     device_ = -1;
-    pending_q6_inplace_ = false;
+    pending_q6_inplace_ = pending_swift_q6_rows_ = false;
 }
 
 bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int64_t n_out, std::string& err,
@@ -374,13 +372,23 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
         n_out_ = (int) n_out;
         type_ = (int) tensor->type;
         if (want_head_screen_2bit && host_ != nullptr) {
-            const bool swift = swift_screen_model(model, n_out_);
+            namespace screen = strata::kernels::head_screen;
+            const bool swift = strata::kernels::swift_q6_pack::shape(n_in_, n_out_) &&
+                               screen::swift_route(std::getenv("STRATA_SWIFT_SCREEN_ROUTE"), true,
+                                   screen::enabled(std::getenv("STRATA_HEAD_SCREEN_WAVE_RESCORE"))) &&
+                               swift_head_model(model);
             // Build from the same pinned snapshot as the exact rescore instead of
             // traversing the file mapping for a second time.
             head_screen_2bit_ = strata::kernels::head_screen_2bit_create(swift ? host_ : raw, weights_, n_in_, n_out_, swift);
         } else if (type_ == 14 && strata::kernels::native_q6_k_packed_enabled()) {   // STRATA_Q6_PACKED=1
             if (want_q6_inplace && host_ == nullptr) {
                 pending_q6_inplace_ = true;
+#if defined(STRATA_USE_HIP)
+                const char* selftest = std::getenv("STRATA_Q6P_SELFTEST");
+                pending_swift_q6_rows_ = strata::kernels::swift_q6_pack::shape(n_in_, n_out_) &&
+                    strata::kernels::head_screen::enabled(std::getenv("STRATA_SWIFT_Q6_PACK_ROWS")) &&
+                    !(selftest && (*selftest == '1' || *selftest == '2')) && swift_head_model(model);
+#endif
             } else {
                 strata::kernels::native_q6_k_pack(weights_, n_in_, n_out_, "output head");
             }
@@ -421,14 +429,40 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
     }
 }
 
-void NativeHead::finalize_q6_pack() {
-    if (!pending_q6_inplace_ || weights_ == nullptr || host_ != nullptr || type_ != 14) return;
+bool NativeHead::finalize_q6_pack(std::string& err, bool dflash2_raw_head) {
+    if (!pending_q6_inplace_ || weights_ == nullptr || host_ != nullptr || type_ != 14) return true;
     ScopedDev on0(device_);
+    pending_q6_inplace_ = false;
+    if (pending_swift_q6_rows_) {
+        pending_swift_q6_rows_ = false;
+        if (dflash2_raw_head) {
+            // Serve can gather raw subset rows after this point; generate
+            // may already have captured a kernel against the raw view.
+            std::fprintf(stderr, "strata native head: Swift Q6_K row-pack unavailable with DFlash2; retaining GGUF rows\n");
+            return true;
+        }
+        int current = -1;
+        if (cudaGetDevice(&current) != cudaSuccess || current != device_) {
+            err = "native head: unable to select the Swift Q6_K weight device for packing";
+            return false;
+        }
+        using namespace strata::kernels;
+        const bool act_cache = head_screen::enabled(std::getenv("STRATA_SWIFT_Q6_PACK_ACT_CACHE"));
+        switch (native_swift_q6_pack_rows(weights_, n_in_, n_out_, act_cache)) {
+            case SwiftQ6Pack::Ready: return true;
+            case SwiftQ6Pack::Unavailable: break;  // no write; old pack is safe
+            case SwiftQ6Pack::Failure:
+                // No caller can keep a handle to a partly transformed image.
+                unload();
+                err = "native head: Swift Q6_K in-place GPU packing failed; refusing to decode";
+                return false;
+        }
+    }
     if (!strata::kernels::native_q6_k_pack_in_place(weights_, n_in_, n_out_, "output head")) {
-        // Fallback to out-of-place pack if in-place somehow failed
+        // Existing backend fallback.
         strata::kernels::native_q6_k_pack(weights_, n_in_, n_out_, "output head");
     }
-    pending_q6_inplace_ = false;
+    return true;
 }
 
 bool NativeHead::to_host(std::string& err) {

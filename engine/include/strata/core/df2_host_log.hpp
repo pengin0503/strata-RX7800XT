@@ -160,6 +160,15 @@ inline constexpr int64_t df2_first_context_batch(bool logging, int64_t n, int sl
     return logging || n <= slots ? 0 : ((n - slots) / batch) * batch;
 }
 
+// A deferred-tap batch crosses the pinned ring at most once. Callers
+// supply a nonnegative absolute position and 1..ring live rows.
+struct Df2DeferredReplaySpan { int slot, first, second; };
+inline constexpr Df2DeferredReplaySpan df2_deferred_replay_span(int64_t pos, int rows, int ring) {
+    const int slot = (int)(pos % ring);
+    const int first = std::min(rows, ring - slot);
+    return {slot, first, rows - first};
+}
+
 // Only a staging slot that is about to be reused needs its own fence:
 // the terminal stream synchronization already covers both final slots.
 inline constexpr bool df2_log_needs_fence(int64_t remaining, int batch) {

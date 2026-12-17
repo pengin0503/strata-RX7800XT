@@ -133,6 +133,30 @@ void ple_history_advance(float*, const float*, void*) { assert(false); }
 }
 
 int main() {
+    // LM's fixed-size pinned slots keep FP32 as the fallback format.
+    size_t bytes_out = 0;
+    using Lm = PleLmTransfer;
+    for (int mode = -1; mode <= 3; ++mode) for (bool pinned : {false, true}) {
+        for (int t : {0, 1, 63, 64, 513, 4095, 4096, 65536, 65537}) {
+            const bool request = N == 2048 && (mode == 1 || mode == 2) && pinned && t >= 64;
+            assert(Lm::request(mode, pinned, t) == request);
+            assert(Lm::request_groups(mode, pinned, t) == (request && mode == 2 && t >= 4096 && t <= 65536));
+        }
+    }
+    assert((Lm{}).bytes(513, bytes_out) && bytes_out == 513 * N * sizeof(float));
+    assert(!(Lm{}).bytes(0, bytes_out) && !(Lm{}).bytes(-1, bytes_out));
+    assert((Lm{true, 0}).bytes(513, bytes_out) && bytes_out == 513 * k::PLE_N_HEADS * k::PLE_ROW_BYTES_Q8_0);
+    assert(!(Lm{false, 1}).bytes(4096, bytes_out));
+    assert(!(Lm{true, 1}).bytes(63, bytes_out));
+    assert(!(Lm{true, 1}).bytes(4095, bytes_out));
+    assert(!(Lm{true, 7169}).bytes(4096, bytes_out));
+    if constexpr (N == 2048) {
+        assert((Lm{true, 1}).bytes(4096, bytes_out) && bytes_out == 33856);
+        assert((Lm{true, 7168}).bytes(4096, bytes_out) && bytes_out == 7831552);
+    } else {
+        assert(!(Lm{true, 1}).bytes(4096, bytes_out));
+    }
+
     for (bool recompute : {false, true}) {
         assert(ple_batch_token_bytes(true, recompute) - ple_batch_token_bytes(false, recompute) == uint64_t(N) * 2);
         const uint64_t hi_only = 64 * ple_batch_token_bytes(false, recompute);

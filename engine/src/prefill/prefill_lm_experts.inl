@@ -50,6 +50,10 @@
                 (size_t) m.T * K * kFF2 * sizeof(float));
         const bool swift_h11p = h11p_ok && lm_h11p_mode == 1;
         const bool fz_l = swift_h11p || (lb.xa != nullptr && lm_fused_layer(l, m.group_cap > 0));
+        if (!lb.mixed && (mmq_layer || (fz_l && !swift_h11p))) {
+            err = "prefill (layer-major): Swift compact mixed images do not contain FP32 expert input";
+            return false;
+        }
         // a layer MMQ does not take runs run_impl's FP16 path (port, 2026-10-24): each expert dequantized to FP16 once
         // per super-chunk, then per entry its rows' FP16 inputs (lb.mixed_h, the bits run_impl's gather reads) through
         // two FP16 GEMMs into the group's Dm rows; the group's rows are added per token as on the MMQ path

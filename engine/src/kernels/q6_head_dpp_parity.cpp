@@ -4,6 +4,7 @@
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/q6_head_dpp.hpp"
 #include "strata/kernels/q6_head_reduce.hpp"
+#include "strata/kernels/swift_q6_pack.hpp"
 #include "../../tests/head_fixture.hpp"
 
 #include <hip/hip_runtime.h>
@@ -191,12 +192,74 @@ static int wide_parity() {
     return 0;
 }
 
+// Compare production row packing and dispatch to the existing exact
+// global-plane route, not to the different raw RDNA accumulation tree.
+static int row_pack_parity() {
+    using namespace strata::kernels;
+    namespace p = swift_q6_pack;
+    constexpr size_t bytes = size_t(p::vocab) * p::row_bytes;
+    constexpr int cols = kVerifyMaxT;
+    std::vector<uint8_t> weights(bytes), x(cols * 64 * 36);
+    std::mt19937 rng(0x354211);
+    for (auto& v : weights) v = uint8_t(rng());
+    for (size_t i = 208; i < bytes; i += 210) {
+        // finite incl negative scales, signed zero and subnormals.
+        constexpr uint16_t scales[] = {0x0000, 0x8000, 0x0001, 0x8001, 0x3800, 0xbc00, 0x7bff, 0xfbff};
+        const uint16_t d = scales[rng() & 7];
+        std::memcpy(weights.data() + i, &d, 2);
+    }
+    for (auto& v : x) v = uint8_t(rng());
+    for (size_t i = 0; i < x.size(); i += 36) {
+        const uint16_t d = uint16_t((rng() & 0x83ff) | 0x3000);
+        std::memcpy(x.data() + i, &d, 2);
+    }
+    Device<uint8_t> w(bytes + 1024), q(x.size());
+    Device<float> out(size_t(p::vocab) * cols);
+    std::vector<float> ref(out.n), actual(out.n);
+    const std::vector<int> counts{1, 2, 3, 6, cols};
+    hipStream_t stream{};
+    ck(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking));
+    ck(hipMemcpy(w.p, weights.data(), bytes, hipMemcpyHostToDevice));
+    q.upload(x);
+    check(native_swift_q6_pack_rows(w.p + 2, p::width, p::vocab) == SwiftQ6Pack::Unavailable &&
+          native_swift_q6_pack_rows(w.p, p::width, 95324) == SwiftQ6Pack::Unavailable, "unsupported pack must not launch");
+    check(native_q6_k_pack_in_place(w.p, p::width, p::vocab, "global layout fixture"), "global pack failed");
+    std::vector<std::vector<float>> refs;
+    for (int n : counts) {
+        native_q6_k_mmvq(w.p, q.p, out.p, p::width, p::vocab, n, stream);
+        ck(hipStreamSynchronize(stream));
+        out.read(ref);
+        refs.emplace_back(ref.begin(), ref.begin() + size_t(n) * p::vocab);
+    }
+    native_q6_k_unpack(w.p);
+    ck(hipMemcpy(w.p, weights.data(), bytes, hipMemcpyHostToDevice));
+    const char* cache = std::getenv("STRATA_SWIFT_Q6_PACK_ACT_CACHE");
+    check(native_swift_q6_pack_rows(w.p, p::width, p::vocab, cache && !std::strcmp(cache, "1")) ==
+          SwiftQ6Pack::Ready, "row pack failed");
+    check(native_swift_q6_pack_rows(w.p, p::width, p::vocab) == SwiftQ6Pack::Ready, "row pack should be idempotent");
+    for (size_t i = 0; i < counts.size(); ++i) {
+        int n = counts[i];
+        // The interleaved API is allowed after packing, but must route to
+        // the ordinary packed consumer without ever reading the IL image.
+        native_mmvq_il(14, w.p, q.p, nullptr, out.p, p::width, p::vocab, n, stream);
+        ck(hipStreamSynchronize(stream));
+        out.read(actual);
+        check(std::memcmp(actual.data(), refs[i].data(), refs[i].size() * sizeof(float)) == 0,
+              "row packing changed a packed output");
+    }
+    native_q6_k_unpack(w.p);
+    ck(hipStreamDestroy(stream));
+    std::puts("Swift Q6 row-pack: full 248320 vocab, five widths, packed projection bits matched");
+    return 0;
+}
+
 int main(int argc, const char* const* argv) {
     using namespace strata::kernels;
     const bool route = argc == 2 && std::string_view(argv[1]) == "--route";
     const bool reduce = argc == 2 && std::string_view(argv[1]) == "--reduce";
     const bool wide = argc == 2 && std::string_view(argv[1]) == "--wide";
-    check(argc == 1 || route || reduce || wide, "usage: q6_head_dpp_parity [--route|--reduce|--wide]");
+    const bool row_pack = argc == 2 && std::string_view(argv[1]) == "--row-pack";
+    check(argc == 1 || route || reduce || wide || row_pack, "usage: q6_head_dpp_parity [--route|--reduce|--wide|--row-pack]");
     int count = 0;
     const auto ec = hipGetDeviceCount(&count);
     if (ec == hipErrorNoDevice || (ec == hipSuccess && count == 0)) return 77;
@@ -206,6 +269,7 @@ int main(int argc, const char* const* argv) {
     if (!gfx_arch_is(prop.gcnArchName, "gfx1101") || prop.warpSize != 32) return 77;
     if (reduce) return reduce_parity();
     if (wide) return wide_parity();
+    if (row_pack) return row_pack_parity();
     check(setenv("STRATA_RDNA3_Q6K_HEAD_W32", "1", 1) == 0 &&
           setenv("STRATA_RDNA3_Q6K_HEAD_DPP", route ? "1" : "0", 1) == 0 &&
           setenv("STRATA_RDNA3_NT_MOE_LOAD", "1", 1) == 0 &&

@@ -34,9 +34,13 @@
                         // gfx11 native_h11p_kernel reads FP16 layer input (m.mixed_h) directly and never reads m.Xq;
                         // skip the unused per-layer FP32->int8 activation quantization launch ONLY when h11p takes the layer
                         // (WideBatch does not dispatch h11p and always reads m.Xq).
-                        const bool h11p_layer = fused_nat && !wide && !fp4_nat && !fp8_nat && !had_gu && !had_d &&
-                                                m.mixed_h != nullptr && (size_t) (T * K) * (size_t) kFF * 2 <= m.H_bytes &&
-                                                h11p_wanted_now && fused::h11p_takes_pair(mmq_gt, mmq_dt);
+                        const bool h11p_layer = streamed_h11p_reads_fp16(T * K, kFF, m.H_bytes, fused_nat,
+                            h11p_wanted_now && fused::h11p_takes_pair(mmq_gt, mmq_dt), wide || fp4_nat || fp8_nat,
+                            had_gu || had_d, m.mixed_h != nullptr);
+                        if (swift_ffn_without_f32 && !h11p_layer) {
+                            err = "prefill: Swift streamed FP16 input no longer covers routed experts";
+                            return false;
+                        }
                         // the layer's input to NVFP4 (Blackwell w4a4), MXFP8 (Blackwell mxf8f6f4), or int8 once per token
                         if (fp4_nat) fp4_tc::quantize_act(m.mixed, T, N, m.Xq, m.cs);
                         else if (fp8_nat) fp8_mxf_tc::quantize_act(m.mixed, T, N, m.Xq, m.cs);

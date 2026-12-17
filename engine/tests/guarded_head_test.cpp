@@ -1,6 +1,7 @@
 #include "head_fixture.hpp"
 #include "strata/kernels/head_screen_math.hpp"
 #include "strata/kernels/q6_head_reduce.hpp"
+#include "strata/kernels/swift_q6_pack.hpp"
 #include "strata/kernels/guarded_head.hpp"
 #include <cmath>
 #include <cstdio>
@@ -11,6 +12,39 @@ static_assert(g::stripes == head_fixture::stripes);
 #define CHECK(expr) do { if (!(expr)) { std::fprintf(stderr, "failed line %d: %s\n", __LINE__, #expr); return 1; } } while (0)
 
 namespace q = strata::kernels::q6_head_reduce;
+
+// Exercise the production row transpose by comparing all 4 fields of
+// every block against raw GGUF in signed and extreme byte cases.
+static int check_swift_q6_pack() {
+    namespace p = strata::kernels::swift_q6_pack;
+    CHECK(p::shape(2048, 248320));
+    CHECK(!p::shape(2048, 95324) && !p::shape(1024, 248320));
+    int seen[p::row_bytes / 2] = {};
+    for (int i = 0; i < p::row_bytes / 2; ++i) {
+        const int j = p::raw_half(i);
+        CHECK(j >= 0 && j < p::row_bytes / 2 && !seen[j]);
+        seen[j] = 1;
+    }
+    for (uint32_t seed = 0; seed < 2048; ++seed) {
+        uint16_t raw[p::row_bytes / 2], got[p::row_bytes / 2], expected[p::row_bytes / 2];
+        uint32_t rng = seed;
+        for (auto& v : raw) { rng = rng * 1664525u + 1013904223u; v = uint16_t(rng >> 16); }
+        for (int i = 0; i < 8; ++i) {
+            const auto* b = raw + i * 105;
+            std::memcpy(expected + i * 64, b, 128);
+            std::memcpy(expected + 512 + i * 32, b + 64, 64);
+            std::memcpy(expected + 768 + i * 8, b + 96, 16);
+            expected[832 + i] = b[104];
+        }
+        for (int i = 0; i < p::row_bytes / 4; ++i) {
+            const uint32_t v = p::pack_word(i, [&](int j) { return raw[j]; });
+            got[2 * i] = uint16_t(v);
+            got[2 * i + 1] = uint16_t(v >> 16);
+        }
+        CHECK(std::memcmp(got, expected, sizeof got) == 0);
+    }
+    return 0;
+}
 
 static int check_q6_wide() {
     for (int t : {1, 2, 3}) for (int vocab : {65536, 95324, 248320}) {
@@ -319,6 +353,7 @@ static int check_screened_head() {
 }
 
 int main() {
+    if (check_swift_q6_pack()) return 1;
     CHECK(check_screened_head() == 0);
     CHECK(check_q6_wide() == 0);
     CHECK(check_bias() == 0);

@@ -120,6 +120,21 @@ bool g_kv_elastic = false;
 int64_t g_kv_elastic_init = 16384;
 #include "layer_qsa_kv_grow.inl"
 std::vector<std::unique_ptr<ElasticPool>> g_pools;
+
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+bool swift_kv_frontier_enabled(const ModelGeometry& g) {
+    const char* opt = std::getenv("STRATA_SWIFT_KV_FRONTIER");
+    if (!opt || std::strcmp(opt, "1") != 0 ||
+        !strata::kernels::cpu::is_swift_iq3_xxs(strata::kernels::cpu::expert_layout(), g)) return false;
+    int dev = -1;
+    hipDeviceProp_t p{};
+    if (hipGetDevice(&dev) != hipSuccess || hipGetDeviceProperties(&p, dev) != hipSuccess) {
+        (void) hipGetLastError();
+        return false;
+    }
+    return p.warpSize == 32 && strata::kernels::gfx_arch_is(p.gcnArchName, "gfx1101");
+}
+#endif
 }  // namespace
 
 void qsa_set_kv_elastic(bool enabled, int64_t init_cells) {
@@ -139,13 +154,7 @@ int64_t qsa_kv_elastic_need(int64_t cells) {
     const uint64_t G = strata::core::vmm_granularity();
     if (G == 0) return 0;
     int64_t n = 0;
-    for (const auto& p : g_pools) {
-        const int64_t slots = pool_slots(*p, cells);
-        for (size_t a = 0; a < p->off.size(); ++a) {
-            const int64_t c0 = (int64_t) (p->off[a] / G), c1 = c0 + pool_chunks(*p, a, slots);
-            for (int64_t c = c0; c < c1; ++c) n += !p->range.mapped(c);
-        }
-    }
+    for (const auto& p : g_pools) n += pool_need(*p, cells, G);
     return n;
 }
 bool qsa_kv_elastic_grow(int64_t cells, const std::function<strata::core::VmmChunk()>& take) {
@@ -155,26 +164,21 @@ bool qsa_kv_elastic_grow(int64_t cells, const std::function<strata::core::VmmChu
     KvInitStream st_stream;
     for (auto& p : g_pools)
         if (!pool_grow(*p, cells, take, st_stream.s)) return false;
-    return st_stream.sync();
+    if (st_stream.sync()) return true;
+    for (auto& p : g_pools) p->frontier.clear();
+    return false;
 }
 int64_t qsa_kv_elastic_shrink(int64_t cells, const std::function<void(strata::core::VmmChunk)>& give) {
     const uint64_t G = strata::core::vmm_granularity();
     if (G == 0) return 0;
     int64_t n = 0;
-    for (auto& p : g_pools) {
-        const int64_t slots = pool_slots(*p, cells);
-        for (size_t a = 0; a < p->off.size(); ++a) {
-            const int64_t c0 = (int64_t) (p->off[a] / G), c1 = c0 + pool_chunks(*p, a, slots);
-            const int64_t end = a + 1 < p->off.size() ? (int64_t) (p->off[a + 1] / G) : p->range.chunks();
-            for (int64_t c = c1; c < end; ++c)
-                if (const strata::core::VmmChunk h = p->range.unmap(c)) { give(h); ++n; }
-        }
-    }
+    for (auto& p : g_pools) n += pool_shrink(*p, cells, G, give);
     return n;
 }
 uint64_t qsa_kv_elastic_mapped_bytes() {
     uint64_t n = 0;
-    for (const auto& p : g_pools) n += (uint64_t) p->range.mapped_count() * strata::core::vmm_granularity();
+    const uint64_t G = strata::core::vmm_granularity();
+    for (const auto& p : g_pools) n += (uint64_t) pool_mapped_chunks(*p, G) * G;
     return n;
 }
 uint64_t qsa_kv_elastic_full_bytes() {
@@ -326,7 +330,14 @@ static uint64_t qsa_state_init_impl(const ModelGeometry& g, int64_t max_cells, v
         }
         pool->n_slots = p.slots;
         pool->page_size = s.page_size;
-        if (!pool->range.reserve(at) || !pool_grow(*pool, g_kv_elastic_init, [] { return (strata::core::VmmChunk) 0; }, init_stream.s)) {
+        if (!pool->range.reserve(at)) {
+            std::fprintf(stderr, "strata: the elastic K/V could not reserve or map its pools\n");
+            return 0;
+        }
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+        if (full_qsa && swift_kv_frontier_enabled(g)) pool_start_frontier(*pool);
+#endif
+        if (!pool_grow(*pool, g_kv_elastic_init, [] { return (strata::core::VmmChunk) 0; }, init_stream.s)) {
             std::fprintf(stderr, "strata: the elastic K/V could not reserve or map its pools\n");
             return 0;
         }
@@ -536,6 +547,13 @@ static uint64_t qsa_state_init_impl(const ModelGeometry& g, int64_t max_cells, v
     if (!synced) {
         rollback_init();
         return 0;
+    }
+    if (elastic_pushed && !g_pools.back()->frontier.empty()) {
+        const char* probe = std::getenv("STRATA_SWIFT_KV_FRONTIER_PROBE");
+        if (probe && std::strcmp(probe, "1") == 0)
+            std::fprintf(stderr, "strata: Swift elastic KV frontier pool=%d planes=%zu cells=%lld\n",
+                         st.kv_elastic, g_pools.back()->frontier.size(),
+                         (long long) (pool_slots_mapped(*g_pools.back()) * s.page_size));
     }
     return c.used;
 }

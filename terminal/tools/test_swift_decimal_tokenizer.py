@@ -9,12 +9,12 @@ from unittest import mock
 import strata_tokenizer as ST
 
 
-def model(*, pre="qwen4", name="Swift", architecture="qwen4exp", blocks=41, digit_special=False):
-    tokens = list(ST.BYTE_TO_UNICODE.values()) + ["<|im_end|>", "123"]
+def model(*, pre="qwen4", name="Swift", architecture="qwen4exp", blocks=41, digit_special=False, leading=0):
+    tokens = [f"unused{i}@" for i in range(leading)] + list(ST.BYTE_TO_UNICODE.values()) + ["<|im_end|>", "123"]
     types = [1] * len(tokens)
-    types[256] = 3
+    types[leading + 256] = 3
     if digit_special:
-        types[257] = 4
+        types[leading + 257] = 4
     md = {"general.name": name, "general.architecture": architecture,
           "qwen4exp.block_count": blocks, "qwen4exp.nextn_predict_layers": 1,
           "tokenizer.ggml.pre": pre, "tokenizer.ggml.model": "gpt2",
@@ -56,6 +56,30 @@ class SwiftDecimal(unittest.TestCase):
             with mock.patch.object(tok, "_split", side_effect=AssertionError("single-digit regex used")):
                 self.assertEqual(tok.encode(text), want)
                 self.assertEqual(tok.encode_count(text), len(want))
+
+    def test_current_swift_decimal_ids_use_byte_translation(self):
+        tok, ref = model(), model(name="other")
+        text = "9075" * 512
+        want = ref.encode(text, True)
+        self.assertLessEqual(max(want), 255)
+        with mock.patch.object(ST, "map", side_effect=AssertionError("per-digit map used"), create=True):
+            self.assertEqual(tok.encode(text, True), want)
+            self.assertEqual(tok._encode_plain(text), want)
+        wide, wide_ref = model(leading=256), model(leading=256, name="other")
+        wide_ids = wide_ref.encode(text, True)
+        self.assertGreater(min(wide_ids), 255)
+        self.assertEqual(wide.encode(text, True), wide_ids)
+
+    def test_japanese_numeric_payload_uses_grouped_split_without_rewriting_unicode_numbers(self):
+        tok, ref = model(), model(name="other")
+        bits = ("あ", "é", "１２３４５６７８", "٣٤٥٦٧٨٩٠", "Ⅶ", "²", "\u0301", "✨", " ")
+        rng = random.Random(7800)
+        for _ in range(32):
+            text = "1234567890".join("".join(rng.choice(bits) for _ in range(80)) for _ in range(9))
+            want = ref.encode_marked(text, True)
+            with mock.patch.object(tok, "_split", side_effect=AssertionError("single-digit regex used")):
+                self.assertEqual(tok.encode_marked(text, True), want)
+                self.assertEqual(tok.encode_count(text, True), len(want[0]))
 
     def test_swift_marker_round_trips_through_tokenizer_pack_only(self):
         tok = model()

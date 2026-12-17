@@ -101,6 +101,8 @@ void Prefill::lm_release() {
     m.lm.xa = nullptr;
     m.lm.ids = m.lm.tab = nullptr;
     m.lm.S = 0;
+    m.lm.residual_slots_mode = -1;
+    m.lm.no_residual_host = false;
     m.lm.qsa_steps = nullptr;
     m.lm.qsa_steps_probe = false;
     m.lm.hc_ffn_up = nullptr;
@@ -202,9 +204,23 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, int64_t cap) {
         qsa_steps_reuse = qsa_steps_probe && v[0] == '1';
     }
 #endif
+    int swift_mix_mode = -1, residual_slots_mode = -1;
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+    const int request_mix = moe_metadata_mode(std::getenv("STRATA_PF_SWIFT_MIXED_IMAGES"));
+    const int request_slots = moe_metadata_mode(std::getenv("STRATA_PF_SWIFT_LM_RESIDUAL_SLOTS"));
+    if ((request_mix >= 0 || request_slots >= 0) && !split && N == 2048 && K == 8 && kFF == 512 &&
+        moe_metadata_gfx1101() &&
+        strata::kernels::cpu::is_swift_iq3_xxs(strata::kernels::cpu::expert_layout(), g)) {
+        if (swift_lm_mix_elide(true, false, tap_block_input_ && !tap_layers_.empty(), n_mmq > 0, fz))
+            swift_mix_mode = request_mix;
+        if (!lm_force_) residual_slots_mode = request_slots;
+    }
+#endif
+    const bool keep_fp32_mix = swift_mix_mode != 1;
     constexpr uint64_t step_bytes = strata::kernels::kStepCount * sizeof(int32_t);
     const auto dev_bytes = [&](int64_t s, bool r_dev) {
-        const uint64_t per = (uint64_t) (2 * N + HC + 2 * K) * 4 + (uint64_t) N * 2 + (r_dev ? (uint64_t) D * 4 : 0);
+        const uint64_t per = (uint64_t) ((keep_fp32_mix ? 2 : 1) * N + HC + 2 * K) * 4 +
+                             (uint64_t) N * 2 + (r_dev ? (uint64_t) D * 4 : 0);
         return (uint64_t) s * per + (uint64_t) lm_table_ints(s * K, G) * 4 + 4096 +
                (r_dev ? 0 : (uint64_t) m.T * D * 4 + 256) + (fz ? (uint64_t) fused::act_bytes(s, N) + 256 : 0) +
                (qsa_steps_reuse ? uint64_t(s) * step_bytes + 256 : 0);
@@ -255,7 +271,11 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, int64_t cap) {
     if (!grow_host_pinned(lb.idsw_host, lb.idsw_host_n, idsw) || !grow_host_pinned(lb.tab_host, lb.tab_host_n, tab)) {
         why = "no pinned RAM for the routing tables"; return 0;
     }
-    if (!r_dev && !grow_host_pinned(lb.R_host, lb.R_host_n, (size_t) s_use * D)) {
+    // Each of the original slots already has m.T residual rows. If the
+    // maximum super-chunk fits in two slots, no host residual slab is needed.
+    const bool no_residual_host = residual_slots_mode == 1 && strata::prefill::swift_lm_keep_residual_slots(
+        1 + (s_use - 1) / m.T, r_dev, split, !lm_force_);
+    if (!r_dev && !no_residual_host && !grow_host_pinned(lb.R_host, lb.R_host_n, (size_t) s_use * D)) {
         why = "no pinned RAM for the residual rows"; return 0;
     }
     if (lb.dev != nullptr) lm_release();
@@ -287,7 +307,10 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, int64_t cap) {
     lb.dev = d;
     uint8_t* q = (uint8_t*) d;
     auto carve_b = [&](size_t b) { uint8_t* p = q; q += (b + 255) & ~(size_t) 255; return p; };
-    lb.mixed = (float*) carve_b((size_t) s_use * N * 4);
+    lb.mixed = keep_fp32_mix ? (float*) carve_b((size_t) s_use * N * sizeof(float)) : nullptr;
+    if (swift_mix_mode >= 0 && moe_metadata_mode(std::getenv("STRATA_PF_KV_AB_PROBE")) == 1)
+        std::fprintf(stderr, "strata prefill: Swift mixed images mode=%d path=lm rows=%lld bytes=%llu\n",
+                     swift_mix_mode, (long long) s_use, (unsigned long long) s_use * N * sizeof(float));
     lb.acc = (float*) carve_b((size_t) s_use * N * 4);
     lb.mixed_h = (uint16_t*) carve_b((size_t) s_use * N * 2);
     lb.inj = (float*) carve_b((size_t) s_use * HC * 4);
@@ -312,6 +335,8 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, int64_t cap) {
                 return 0;
             }
     lb.r_dev = r_dev;
+    lb.residual_slots_mode = r_dev ? -1 : residual_slots_mode;
+    lb.no_residual_host = no_residual_host;
     lb.S = s_use;
     return s_use;
 }

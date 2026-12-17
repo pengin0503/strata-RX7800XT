@@ -55,6 +55,21 @@ inline bool swift_moe_byte_ids(int64_t tokens, bool swift, bool gfx1101,
            tokens > 0 && tokens <= INT32_MAX / 8;
 }
 
+// Shared by the producer's FP32-store decision and the actual streamed
+// fused consumer. The division also avoids overflowing a large row count.
+inline bool streamed_h11p_reads_fp16(int64_t rows, int64_t n_ff, size_t capacity,
+                                    bool native_fused, bool takes_pair, bool other_consumer,
+                                    bool folded, bool has_fp16) {
+    return native_fused && takes_pair && !other_consumer && !folded && has_fp16 &&
+           rows > 0 && n_ff > 0 && uint64_t(rows) <= capacity / sizeof(uint16_t) / uint64_t(n_ff);
+}
+
+// The layer-major FP16 (and H11P) expert walks only consume mixed_h.
+// MMQ, XA and block-input taps still need the original FP32 image.
+inline bool swift_lm_mix_elide(bool enabled, bool split, bool input_tap, bool has_mmq, bool has_xa) {
+    return enabled && !split && !input_tap && !has_mmq && !has_xa;
+}
+
 // The HIP layer-major path normally has no quantized activation arena.
 // For H11P, Hh (the existing FP16 fallback) is exactly 512 halves per row;
 // the old GU product is dead and can hold the group tables instead.

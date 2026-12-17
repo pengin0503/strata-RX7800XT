@@ -48,6 +48,12 @@
 #else
                     const bool fused_l = (use_mmq && stream_all && no_peer && !lay.native && fused::enabled()) || fused_nat;
 #endif
+                    // If a future dispatch change introduces a consumer of the
+                    // omitted FP32 image, fail before reading an earlier half's data.
+                    if (swift_ffn_without_f32 && stream_all && !fused_nat) {
+                        err = "prefill: Swift streamed FP16 MoE route changed after HC";
+                        return false;
+                    }
                     // The host grouping synchronizes this stream before reading its mapped IDs.
                     // Fused grouping and hook consumers still need the original device buffer.
                     int direct_ids = -1;
@@ -66,7 +72,7 @@
                     // m.ids and the direct mapped view retain their original capacities.
                     // Freeze the representation through grouping, including both tile policies.
 #if defined(STRATA_USE_HIP) && defined(__linux__)
-                    const bool byte_eligible = swift_moe_byte_ids(T, byte_swift, byte_gfx, fused_l,
+                    const bool byte_eligible = swift_moe_byte_ids(T, swift_gfx, byte_gfx, fused_l,
                                                                   direct_ids == 1, byte_observer, byte_peer);
                     const bool byte_ids = byte_eligible && byte_request == 1;
                     if (byte_ids)

@@ -231,6 +231,118 @@ print('prefill  2 tokens in 0.5 ms  ->  4221.60 tok/s  (time to first token 4.4 
 
 
 class SwiftBench(SwiftFiles):
+    def test_r34_swift_lm_prefill_strictly_matches_all_layers_and_bytes(self):
+        gpu = "strata generate: GPU 0: AMD Radeon RX 7800 XT (gfx1101)\n"
+        summary = ("strata prefill: layer-major (layers 0..40): 8192 tokens in "
+                   "1 super-chunk(s) of up to 32768 (R in VRAM, 500 MiB VRAM free before), ...\n")
+        for arm in ('pf-swift-lm-id8', 'pf-swift-lm-gate'):
+            for side, mode in (('A', 0), ('B', 1)):
+                if arm.endswith('id8'):
+                    lines = [f"strata prefill: Swift ID8 mode={mode} path=lm layer={i} rows=8192 bytes={65536*(1 if mode else 4)}"
+                             for i in range(40)]
+                else:
+                    lines = [f"strata prefill: Swift LM gate mode={mode} layer={i} pos=0 rows=8192" for i in range(40)]
+                read = lambda rows, s=summary: bench.swift_lm_evidence(gpu+s+"\n".join(rows), arm, side, 8193)
+                result = read(lines)
+                self.assertEqual(result["rows"], 8192)
+                self.assertEqual(result["layers"], 40)
+                invalid = [lines[1:], lines[1:] + lines[1:2], lines+[lines[1]],
+                           [lines[0].replace("rows=8192", "rows=8191"), *lines[1:]]]
+                if arm.endswith("id8"):
+                    invalid.append([lines[0].replace("path=lm", "path=fused"), *lines[1:]])
+                    invalid.append([lines[0].replace(str(65536*(1 if mode else 4)), "65535"), *lines[1:]])
+                for bad in invalid:
+                    with self.assertRaises(ValueError):
+                        read(bad)
+                with self.assertRaises(ValueError):
+                    read(lines, summary.replace("1 super-chunk", "2 super-chunk"))
+                with self.assertRaises(ValueError):
+                    read(lines, summary.replace("R in VRAM", "R in pinned RAM"))
+
+    def test_r34_swift_lm_dry_run_fixes_full_eight_k_plan(self):
+        options, _ = self.setup_inplace(95324)
+        self.paths["tokens"].write_text("1 " * 8193)
+        argv = self.args + list(options) + ["--expert-cache-slots", "40", "--decode-wall-receipt", "--dry-run", "--max-new", "8"]
+        for arm, flag in bench.SWIFT_LM_ARMS.items():
+            plan, _ = bench.run(bench.parse_args(argv + ["--arm", arm]))
+            self.assertEqual(plan["env"]["A"] | {"STRATA_" + flag: "1"}, plan["env"]["B"])
+            self.assertEqual(plan["commands"]["A"], plan["commands"]["B"])
+            self.assertEqual(plan["env"]["B"]["STRATA_PREFILL_LM_TOKENS"], "8192")
+            cmd = plan["commands"]["A"]
+            self.assertEqual(cmd[cmd.index("--prefill")+1], "8192")
+            self.assertIn("--no-prefill-borrow", cmd)
+        self.paths["tokens"].write_text("1 " * 8192)
+        with self.assertRaisesRegex(ValueError, "8192-row"):
+            bench.run(bench.parse_args(argv + ["--arm", "pf-swift-lm-gate"]))
+
+    def test_r34_mtp_packet_exact_words_and_schedule(self):
+        gpu = "strata generate: GPU 0: AMD Radeon RX 7800 XT (gfx1101)\n"
+        def evidence(mode, mapped, rows, words):
+            return f"strata mtp: prefill packet mode={mode} mapped={mapped} rows={rows} words={words}\n"
+        for arm, mapped in (("mtp-prefill-packet-mapped", 1), ("mtp-prefill-packet-e4", 0)):
+            env_a, env_b = bench.arm_env(arm)
+            self.assertEqual(env_a | {"STRATA_MTP_PREFILL_PACKET":"1"}, env_b)
+            self.assertEqual(env_a["STRATA_MTP_PREFILL_SYNC"], str(mapped))
+            read = lambda side, logs: bench.mtp_prefill_packet_evidence(gpu + logs, side, mapped, 8193)
+            baseline = read("A", evidence(0, mapped, 8192, 172032))
+            winner = read("B", evidence(1, mapped, 8192, 13654))
+            bench.candidate_pair(arm, dict(mtp_prefill_packet=baseline, speculation={}, accepted_per_round=[], draft_sources={}),
+                                dict(mtp_prefill_packet=winner, speculation={}, accepted_per_round=[], draft_sources={}))
+            for invalid in ("", evidence(0, mapped, 8192, 172032), evidence(1, 1-mapped, 8192, 13654),
+                            evidence(1, mapped, 8191, 13653), evidence(1, mapped, 8192, 13653),
+                            evidence(1, mapped, 8192, 13654)*2):
+                with self.subTest(arm=arm, logs=invalid), self.assertRaises(ValueError):
+                    read("B", invalid)
+            self.assertEqual(read("B", evidence(1, mapped, 8192, 13654))["words"], 13654)
+
+    def test_r34_mtp_prefill_packet_is_an_isolated_native_dry_run(self):
+        options, _ = self.setup_inplace(95324)
+        self.paths["tokens"].write_text("1 " * 8193)
+        argv = self.args + list(options) + ["--arm","mtp-prefill-packet-e4", "--expert-cache-slots","40",
+                                                       "--decode-wall-receipt", "--dry-run", "--max-new","8"]
+        plan, _ = bench.run(bench.parse_args(argv))
+        self.assertEqual(plan["commands"]["A"], plan["commands"]["B"])
+        cmd = plan["commands"]["A"]
+        for flag, value in (("--mtp-max-t","3"),("--lookup-max-t","0"),("--suffix-draft","0"),
+                            ("--adapt-swaps","0"),("--pipeline-windows","0"),("--prefill","8192")):
+            self.assertEqual(cmd[cmd.index(flag)+1], value)
+        with self.assertRaisesRegex(ValueError, "nonpaged"):
+            bench.run(bench.parse_args(argv + ["--kv-resident","4096"]))
+
+    def test_r34_dflash_context_exact_grid_coverage_not_mode_echo(self):
+        a, b = bench.arm_env("df2-context-grid")
+        self.assertEqual(a | {"STRATA_DF2_CONTEXT_GRID":"1"}, b)
+        self.assertEqual(a["STRATA_DF2_CONTEXT_TAIL"], "0")
+        self.assertEqual(a["STRATA_DF2_RING_LOG"], "0")
+        prefix = "strata dflash2: context grid "
+        good = prefix + "mode=1 rows=2046 fc=32 kv=160 fused_pos=32 omitted_iota=0"
+        zero = prefix + "mode=0 rows=2046 fc=0 kv=0 fused_pos=0 omitted_iota=0"
+        read = lambda side, log: bench.df2_context_grid_evidence(log, side, 8193)
+        self.assertEqual(read("A", zero)["rows"], read("B", good)["rows"])
+        for bad in ("", good + "\n" + good, good.replace("fc=32","fc=31"),
+                    good.replace("kv=160","kv=155"), good.replace("fused_pos=32","fused_pos=31"),
+                    good.replace("omitted_iota=0","omitted_iota=1"), good.replace("rows=2046","rows=2047")):
+            with self.subTest(log=bad), self.assertRaises(ValueError):
+                read("B", bad)
+        self.assertEqual(bench.df2_context_grid_evidence(prefix + "mode=1 rows=1024 fc=16 kv=80 fused_pos=16 omitted_iota=0",
+                                                       "B", 1025)["rows"], 1024)
+        self.assertTrue(bench.df2_context_grid_evidence(prefix + "mode=1 rows=1025 fc=16 kv=80 fused_pos=17 omitted_iota=0",
+                                                       "B", 1026)["small_tail_fallback"])
+
+    def test_r34_dflash_context_rejects_unmatched_pack_even_if_receipted(self):
+        argv, df2 = self.df2_prefix_args()
+        self.paths["tokens"].write_text("1 " * 1025)
+        args = bench.parse_args(argv + ["--arm","df2-context-grid","--df2-cap","4","--dry-run"])
+        with self.assertRaisesRegex(ValueError, "5-layer Swift"):
+            bench.run(args)
+        df2.write_bytes(self.df2_prefix_pack(layers=5))
+        manifest = json.loads(args.inplace_receipt.read_text())
+        manifest["inputs_sha256"][df2.name] = bench.sha(df2)
+        args.inplace_receipt.write_text(json.dumps(manifest))
+        report, _ = bench.run(args)
+        self.assertEqual(report["commands"]["A"], report["commands"]["B"])
+        self.assertEqual(report["env"]["A"] | {"STRATA_DF2_CONTEXT_GRID": "1"}, report["env"]["B"])
+
     def test_relative_benchmark_executable_uses_the_validated_cwd_file(self):
         args = bench.parse_args(self.args + ["--binary", "./strata"])
         self.assertEqual(bench.command(args, "A")[0], str(Path("strata").absolute()))
@@ -1003,15 +1115,16 @@ class SwiftBench(SwiftFiles):
                 bench.candidate_pair(arm, baseline, read("B", startup + row(1, digest="f01cba9812345679")))
 
     @staticmethod
-    def df2_prefix_pack(*, wrong=None):
+    def df2_prefix_pack(*, wrong=None, layers=1):
         mats = ["fc.weight", "candidate_selector.hidden_projection.weight",
                 "candidate_selector.predecessor_codebook", "candidate_selector.successor_codebook",
-                *("layers.0." + name + ".weight" for name in (
+                *(f"layers.{layer}." + name + ".weight" for layer in range(layers) for name in (
                     "self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj", "self_attn.o_proj",
                     "mlp.gate_proj", "mlp.up_proj", "mlp.down_proj",
                     "attention_conv.kernel_projection", "mlp_conv.kernel_projection"))]
-        lines = ["cfg hidden 2048", "cfg layers 1", "cfg heads 16", "cfg kv_heads 2",
-                 "cfg head_dim 128", "cfg rank 256"]
+        lines = ["cfg hidden 2048", f"cfg layers {layers}", "cfg heads 16", "cfg kv_heads 2",
+                 "cfg head_dim 128", "cfg rank 256", "cfg inter 6144", "cfg vocab 248320",
+                 "cfg taps 4,12,20,28,36"]
         for i, name in enumerate(mats):
             dtype = ("bf16" if "codebook" in name else "q8_0") if name == wrong else "q4_0"
             cols = 256 if "codebook" in name else 32
@@ -2630,8 +2743,8 @@ print(f"strata PLE image: offset=0 tokens=4096 native=1 f16=0 low=0 expanded={3*
         for arm in bench.ARMS.keys() - {"mtp-direct-rows", "mtp-round-chain"}:
             self.stdout.seek(0)
             self.stdout.truncate()
-            if arm in bench.FIXED_T3_ARMS or arm in bench.PINNED_DECODE_ARMS or arm in bench.PFG_ARMS:
-                # Covered by the dedicated pinned-asset subprocess fixtures.
+            if arm in bench.FIXED_T3_ARMS | bench.PINNED_DECODE_ARMS | bench.PFG_ARMS.keys() | bench.SWIFT_LM_ARMS.keys():
+                # Covered by the dedicated pinned-asset fixtures.
                 continue
             opts = ["--dry-run", "--arm", arm]
             if arm == "profile":

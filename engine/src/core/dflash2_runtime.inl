@@ -249,23 +249,66 @@ bool Dflash2Drafter::clone_bind(const Dflash2Drafter& parent, std::string& err) 
     return true;
 }
 
-bool Dflash2Drafter::copy_state_from(Dflash2Drafter& src, std::string& err) {
+bool Dflash2Drafter::copy_state_from(Dflash2Drafter& src, std::string& err, bool preserve_source_deferred) {
     if (src.device_ != device_ || src.L_ != L_ || src.NKV_ != NKV_ || src.N_ != N_) { err = "dflash2: the two drafters are not alike"; return false; }
     if (!src.context_wait(err) || !context_wait(err)) return false;
+    bool swift = false;
+#if defined(STRATA_USE_HIP) && defined(__linux__) && !defined(STRATA_DF2_NO_BIND)
+    swift = std::string_view(kGeometryName) == "q4_lite" && N_ == 2048 && NH_ == 16 &&
+        NKV_ == 2 && HD_ == 128 && L_ == 5 && I_ == 6144 && taps_.size() == 5 && vocab_ == 248320 &&
+        (!bound_ || (standard_embed_ && native_embed() &&
+                     kernels::cpu::is_swift_iq3_xxs(kernels::cpu::expert_layout(), kCompiledGeometry)));
+#endif
+    if (swift && src.has_deferred()) {
+        // A parked slot may have stopped while still waiting for draft
+        // rows. Its pinned taps aren't in its ring or its rewind log yet.
+        // Materialize all resident rows before handing it back to solo
+        // decode. Unlike a draft, a handoff must preserve the oldest row
+        // of a full deferred ring for subsequent checkpoint rewinds.
+        struct DeferredRestore {
+            int64_t& lo;
+            int64_t& hi;
+            int64_t begin, end;
+            bool restore = true;
+            ~DeferredRestore() { if (restore) { lo = begin; hi = end; } }
+        } saved{src.dpend_lo_, src.dpend_hi_, src.dpend_lo_, src.dpend_hi_};
+        if (saved.end - saved.begin == kRing2048 && !src.catch_up(saved.end - 1, err)) return false;
+        if (!src.catch_up(saved.end, err)) return false;
+        // An active checkpoint donor has to keep its final staged tap
+        // even after materializing the ring for the recipient.
+        saved.restore = preserve_source_deferred;
+    }
     const OnDevice on_device(device_);
     if (cudaStreamSynchronize(src.cs_) != cudaSuccess || cudaStreamSynchronize(cs_) != cudaSuccess) { err = "dflash2: sync before a state copy"; return false; }
+    const auto copy_failed = [&](const char* why) {
+        err = why;
+        if (swift) {
+            // Device work may have copied a strict prefix of the rings.
+            // Keep the old host lineage for a rebuild, but neither old
+            // nor incoming device tags may describe that partial copy.
+            (void)cudaStreamSynchronize(cs_);
+            epoch_ = std::max(epoch_, src.epoch_);
+            invalidate_ring();
+        }
+        return false;
+    };
     const size_t ring_bytes = (size_t) kRing * NKV_ * HD_ * 4;
     for (int l = 0; l < L_; ++l)
         if (cudaMemcpyAsync(kring_[l], src.kring_[l], ring_bytes, cudaMemcpyDeviceToDevice, cs_) != cudaSuccess ||
-            cudaMemcpyAsync(vring_[l], src.vring_[l], ring_bytes, cudaMemcpyDeviceToDevice, cs_) != cudaSuccess) { err = "dflash2: ring copy"; return false; }
-    if (cudaMemcpyAsync(tag_, src.tag_, (size_t) kRing * 8, cudaMemcpyDeviceToDevice, cs_) != cudaSuccess) { err = "dflash2: tag copy"; return false; }
-    if (cudaStreamSynchronize(cs_) != cudaSuccess) { err = std::string("dflash2: state copy: ") + cudaGetErrorString(cudaGetLastError()); return false; }
+            cudaMemcpyAsync(vring_[l], src.vring_[l], ring_bytes, cudaMemcpyDeviceToDevice, cs_) != cudaSuccess) return copy_failed("dflash2: ring copy");
+    if (cudaMemcpyAsync(tag_, src.tag_, (size_t) kRing * 8, cudaMemcpyDeviceToDevice, cs_) != cudaSuccess) return copy_failed("dflash2: tag copy");
+    if (cudaStreamSynchronize(cs_) != cudaSuccess) return copy_failed("dflash2: state copy sync");
+    // These destination taps describe its previous conversation. Keeping
+    // them after the epoch/lineage copy could replay them into the new one.
+    if (swift) clear_deferred();
     copy_log_state_from(src);   // history, the log (shared copy-on-write), the tag shadow, the epoch, ring_hi_ and have_ctx_
     return true;
 }
 
 float* Dflash2Drafter::defer_rows(int64_t pos0, int n, std::string& err) {
-    if (pos0 < 0 || n <= 0 || taps_.empty() || N_ <= 0) {
+    if (pos0 < 0 || n <= 0 || taps_.empty() || N_ <= 0 ||
+        pos0 > (std::numeric_limits<int64_t>::max)() - n ||
+        n > kRing2048 - pos0 % kRing2048) {
         err = "dflash2: invalid defer_rows arguments";
         return nullptr;
     }
@@ -289,31 +332,77 @@ float* Dflash2Drafter::defer_rows(int64_t pos0, int n, std::string& err) {
     return dpend_ + (size_t) (pos0 % kRing2048) * (size_t) (taps_.size() * (size_t) N_);
 }
 
+bool Dflash2Drafter::stage_deferred(float* taps, int64_t pos0, int rows, std::string& err) {
+    const size_t row = taps_.size() * (size_t) N_;
+    const auto s = df2_deferred_replay_span(pos0, rows, kRing2048);
+    if (cudaMemcpyAsync(taps, dpend_ + (size_t) s.slot * row, (size_t) s.first * row * sizeof(float),
+                        cudaMemcpyHostToDevice, cs_) != cudaSuccess ||
+        (s.second > 0 && cudaMemcpyAsync(taps + (size_t) s.first * row, dpend_, (size_t) s.second * row * sizeof(float),
+                                         cudaMemcpyHostToDevice, cs_) != cudaSuccess)) {
+        // A wrap can fail after its first DMA was already accepted.
+        // The caller must be able to reuse the pinned ring on return.
+        (void)cudaStreamSynchronize(cs_);
+        err = "dflash2: the deferred rows' upload";
+        return false;
+    }
+    return true;
+}
+
 bool Dflash2Drafter::catch_up(int64_t upto, std::string& err) {
+    last_catchup_tile_ = 0;
     if (!has_deferred()) return true;
     const Clock::time_point t0 = Clock::now();
     const OnDevice on_device(device_);
-    const size_t row = taps_.size() * (size_t) N_;
     int64_t from = std::max<int64_t>(0, std::max<int64_t>(dpend_lo_, upto - 2047));
     upto = std::min<int64_t>(upto, dpend_hi_);
     int64_t replayed = 0;
-    while (from < upto) {
-        const int m = (int) std::min<int64_t>(kRows, upto - from);
+    bool batch = false;
+    bool probe_replay = false;
+#if defined(STRATA_USE_HIP) && defined(__linux__) && !defined(STRATA_DF2_NO_BIND)
+    const char* batch_env = std::getenv("STRATA_DF2_CTX_BATCH");
+    // The unbound case is the GPU ring test; actual serving must use a
+    // native embedding, not a bind_raw callback.
+    const bool eligible = deferred_batch_mode_ >= 0 &&
+        (!bound_ || (standard_embed_ && native_embed() &&
+                     kernels::cpu::is_swift_iq3_xxs(kernels::cpu::expert_layout(), kCompiledGeometry))) &&
+        !prof_ && !(batch_env && batch_env[0] == '0') && upto - from > kRows;
+    if (eligible && deferred_batch_mode_ == 1) {
         if (!context_wait(err)) return false;
-        // Coalesce contiguous rows into 1 (non-wrapping) or 2 (wrap-boundary) H2D copies instead of up to kRows single-row copies
-        const size_t slot0 = (size_t) (from % kRing2048);
-        const int first = std::min(m, (int) (kRing2048 - slot0));
-        const int second = m - first;
-        if (cudaMemcpyAsync(landing_, dpend_ + slot0 * row, (size_t) first * row * sizeof(float), cudaMemcpyHostToDevice, cs_) != cudaSuccess) {
-            err = "dflash2: the deferred rows' upload";
+        // A preflight refusal is a normal fallback, not a caller error.
+        std::string prep_err;
+        if (ensure_ctx_batch(prep_err)) {
+            const size_t bytes = (size_t)CtxBatch::kB * taps_.size() * (size_t)N_ * sizeof(float);
+            if (!ctx_batch_->deferred_landing) {
+                if (cudaMalloc((void**)&ctx_batch_->deferred_landing, bytes) == cudaSuccess)
+                    vram_ += bytes;
+                else {
+                    ctx_batch_->deferred_landing = nullptr;
+                    (void)cudaGetLastError();
+                }
+            }
+            batch = ctx_batch_->deferred_landing != nullptr;
+        }
+    }
+    probe_replay = eligible && deferred_batch_probe_;
+#endif
+    if (batch) {
+        bool ok = false;
+        try { ok = context_impl(ctx_batch_->deferred_landing, upto - from, from, err, true); }
+        catch (const std::exception& e) { err = e.what(); }
+        if (!ok) {
+            // Failure can leave writes and DMA in flight. Don't hand a
+            // partially rebuilt ring back to the next draft.
+            (void)cudaStreamSynchronize(cs_);
+            invalidate_ring();
             return false;
         }
-        if (second > 0 &&
-            cudaMemcpyAsync(landing_ + (size_t) first * row, dpend_, (size_t) second * row * sizeof(float), cudaMemcpyHostToDevice, cs_) != cudaSuccess) {
-            err = "dflash2: the deferred rows' upload";
-            return false;
-        }
-        if (!context(landing_, m, from, err)) return false;   // (waits for the stream, so the next chunk may reuse the landing)
+        replayed = upto - from;
+        from = upto;
+    }
+    while (from < upto) {
+        const int m = (int)std::min<int64_t>(kRows, upto - from);
+        if (!context_wait(err) || !stage_deferred(landing_, from, m, err) ||
+            !context(landing_, m, from, err)) return false;
         from += m;
         replayed += m;
     }
@@ -322,6 +411,10 @@ bool Dflash2Drafter::catch_up(int64_t upto, std::string& err) {
     ++n_catchups;
     n_catchup_rows += replayed;
     ms_catchup += ms_since(t0);
+    if (replayed > 0) last_catchup_tile_ = batch ? CtxBatch::kB : kRows;
+    if (probe_replay)
+        std::fprintf(stderr, "strata dflash2: deferred replay mode=%d rows=%lld tile=%d\n",
+                     deferred_batch_mode_, (long long)replayed, last_catchup_tile_);
     return true;
 }
 
@@ -376,6 +469,10 @@ int Dflash2Drafter::batch_context_kv(const int32_t* pos, int rows, const uint8_t
 }
 
 bool Dflash2Drafter::context(const float* taps, int64_t n, int64_t pos0, std::string& err) {
+    return context_impl(taps, n, pos0, err, false);
+}
+
+bool Dflash2Drafter::context_impl(const float* taps, int64_t n, int64_t pos0, std::string& err, bool from_deferred) {
     if (n <= 0) return true;
     if (taps == nullptr || pos0 < 0) { err = "dflash2: invalid context arguments"; return false; }
     if (!context_wait(err)) return false;
@@ -431,7 +528,16 @@ bool Dflash2Drafter::context(const float* taps, int64_t n, int64_t pos0, std::st
             else ++omitted_iota; // a log-only tile never consumes positions
             dropped_fc += plan.drop_fc;
             if (need_kv) dropped_kv += plan.drop_kv;
-            kernels::df2_quant_rows(taps + (size_t) (r0 + plan.drop_fc) * (size_t) tap_n, tap_n, fc_rows, cb->xqc, cb->xdc, cs_);
+            const float* tile = nullptr;
+            if (from_deferred) {
+                // The previous tile's quant reads precede this upload in
+                // cs_. A pinned-ring wrap needs two ordered segments.
+                if (!stage_deferred(cb->deferred_landing, pos0 + r0 + plan.drop_fc, fc_rows, err)) return false;
+                tile = cb->deferred_landing;
+            } else {
+                tile = taps + (size_t)(r0 + plan.drop_fc) * (size_t)tap_n;
+            }
+            kernels::df2_quant_rows(tile, tap_n, fc_rows, cb->xqc, cb->xdc, cs_);
             fc_grids += CtxBatch::gemm1(cb->fc, cb->fcy, fc_rows, cs_, cb->xqc, cb->xdc, grid);
             kernels::df2_rms_quant(cb->fcy, cb->hidden_norm, nullptr, fc_rows, N_, eps_, cb->xqc, cb->xdc, cs_);
             if (log_on_) {
@@ -477,6 +583,10 @@ bool Dflash2Drafter::context(const float* taps, int64_t n, int64_t pos0, std::st
         have_ctx_ = std::max<int64_t>(have_ctx_, pos0 + n);
         ring_hi_ = std::max<int64_t>(ring_hi_, pos0 + n);
         return true;
+    }
+    if (from_deferred) {
+        err = "dflash2: batched deferred context unavailable";
+        return false;
     }
     for (int64_t r0 = 0; r0 < n; r0 += kRows) {
         const int m = (int) std::min<int64_t>(kRows, n - r0);

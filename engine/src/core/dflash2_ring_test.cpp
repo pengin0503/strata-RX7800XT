@@ -119,6 +119,74 @@ int main(int argc, char** argv) {
         if (!dev && cudaMalloc((void**) &dev, bytes) != cudaSuccess) { std::puts("tap allocation failed"); return false; }
         return true;
     };
+    if (const char* replay = std::getenv("STRATA_DF2_CATCHUP_64"); replay && std::strcmp(replay,"1") == 0) {
+        constexpr int low = 2031, cut = low + 141, hi = cut + 7;
+        int stride = 0;
+        std::vector<float> row, expected;
+        std::vector<int64_t> tags;
+        auto fill = [&](float* out, int pos, int n) {
+            for (int j = 0; j < n; ++j)
+                for (int i = 0; i < stride; ++i)
+                    out[(size_t) j * stride + i] = tap_value(17, pos + j, i);
+        };
+        {
+            // Destroy the oracle before allocating the candidate. A metadata
+            // reset on the same object could leave old correct K/V bytes in
+            // place and hide a missing per-layer write in the candidate.
+            Dflash2Drafter stock;
+            if (!fresh(stock)) return 2;
+            stride = stock.n_taps() * stock.n_embd();
+            row.resize((size_t)8 * stride);
+            for (int p = low; p < cut; p += 8) {
+                const int n = std::min(8, cut - p);
+                fill(row.data(), p, n);
+                if (cudaMemcpy(dev, row.data(), (size_t)n * stride * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess ||
+                    !stock.context(dev, n, p, err)) return 2;
+            }
+            if (!stock.debug_ring(expected, tags, err)) return 2;
+        }
+        Dflash2Drafter d;
+        if (!fresh(d)) return 2;
+        if (!d.supports_deferred_batch()) {
+            std::puts("  64-row replay route unsupported by this drafter or device");
+            cudaFree(dev);
+            return 77;
+        }
+
+        check(d.defer_rows(2047,2,err) == nullptr, "defer_rows refuses a contiguous store across the host ring wrap");
+        err.clear();
+        for (int p=low; p<hi; ++p) {
+            auto* dst = d.defer_rows(p,1,err);
+            if (!dst) return 2;
+            fill(dst,p,1);
+        }
+        if (!d.catch_up(cut,err)) { std::fprintf(stderr,"catch-up: %s\n",err.c_str()); return 2; }
+        int wrong_tag = 0;
+        check(d.last_catchup_tile() == 64, "supported drafter completed the 64-row replay route (not a stock fallback)");
+        check(count_bad(d,expected,low,cut,&wrong_tag) == 0, "batched deferred replay matches stock K/V bytes and position tags across wrap and partial tails");
+        check(d.n_catchup_rows == cut-low && d.has_deferred() && d.deferred_hi() == hi &&
+              d.deferred_row(cut)[0] == tap_value(17,cut,0), "replay stops at the specified position, retaining the deferred suffix");
+        {
+            // Observe the suffix through ordinary context, then transfer
+            // a real deferred source into a receiver holding foreign taps.
+            Dflash2Drafter receiver;
+            if (!fresh(receiver)) return 2;
+            fill(row.data(),cut,hi-cut);
+            if (cudaMemcpy(dev,row.data(),(size_t)(hi-cut)*stride*sizeof(float),cudaMemcpyHostToDevice) != cudaSuccess ||
+                !receiver.context(dev,hi-cut,cut,err)) return 2;
+            std::vector<float> suffix_expected;
+            if (!receiver.debug_ring(suffix_expected,tags,err)) return 2;
+            auto* old = receiver.defer_rows(hi-1,1,err);
+            if (!old) return 2;
+            std::fill_n(old,stride,-0.125f);
+            if (!receiver.copy_state_from(d,err,true)) { std::fprintf(stderr,"handoff: %s\n",err.c_str()); return 2; }
+            check(!receiver.has_deferred(), "receiver cannot replay deferred taps from its old lineage");
+            check(d.has_deferred() && d.deferred_hi() == hi &&
+                  d.deferred_row(hi-1)[0] == tap_value(17,hi-1,0), "active checkpoint lender keeps its own deferred final tap");
+            check(count_bad(receiver,expected,low,cut,&wrong_tag) == 0 &&
+                  count_bad(receiver,suffix_expected,cut,hi,&wrong_tag) == 0, "handed-off ring holds the original context and the deferred source suffix");
+        }
+    }
     std::vector<float> ref;
     std::vector<int64_t> reftags;
     {   // ---- 1 rewind

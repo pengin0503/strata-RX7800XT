@@ -364,17 +364,167 @@ __global__ void native_q6_k_packed_kernel(const int* __restrict__ ql, const int*
     }
 }
 
+#if defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_HIP_GFX906)
+// Row-local reader uses the legacy global-plane arithmetic and reduction
+// order, but differs in address calculations and the lifetime of T1 x.
+template<int NCOLS, bool TS, bool Cached>
+__launch_bounds__(WARPS * WARP, STRATA_MMVQ_MIN_BLOCKS_HIP4)
+__global__ void swift_q6_k_row_packed_kernel(const int* __restrict__ ql, const int* __restrict__ qh,
+                                          const int8_t* __restrict__ sc, const half* __restrict__ dpl,
+                                          const Q81Block* __restrict__ x, float* __restrict__ y,
+                                          int n_out, int row_step) {
+    const int tid = WARP * int(threadIdx.y) + int(threadIdx.x);
+    constexpr int nb = swift_q6_pack::blocks;
+    constexpr int x_stride = swift_q6_pack::width / Q8K;
+    const int iqs = tid % 32;
+    const int bq8_offset = 4 * (iqs / 16) + (iqs % 16) / 8;
+    const int scale_offset = 8 * (iqs / 16) + (iqs % 16) / 4;
+    const int vh_shift = 2 * ((iqs % 16) / 8);
+    const int qh_word = 8 * (iqs / 16) + iqs % 8;
+    __shared__ __align__(16) float partial[2][WARPS - 1][NCOLS][WARP];
+    static_assert(!Cached || NCOLS == 1);
+    constexpr int waves = WARPS * WARP / 32;
+    constexpr int rounds = swift_q6_pack::blocks / waves;
+    static_assert(swift_q6_pack::blocks % waves == 0);
+    struct Act { int u0, u1; half2 d0, d1; };
+    Act act[Cached ? rounds : 1];
+    if constexpr (Cached) {
+#pragma unroll
+        for (int i = 0; i < rounds; ++i) {
+            const auto* xb = x + (tid / 32 + i * waves) * 8 + bq8_offset;
+            act[i] = {reinterpret_cast<const int*>(xb[0].qs)[iqs % 8],
+                      reinterpret_cast<const int*>(xb[2].qs)[iqs % 8], xb[0].ds, xb[2].ds};
+        }
+    }
+    int buf = 0;
+    for (int row = int(blockIdx.x); row < n_out; row += row_step, buf ^= 1) {
+        float tmp[NCOLS] = {};
+        const size_t r = std::size_t(row) * swift_q6_pack::row_bytes;
+        // Keep the even/odd-wave partial accumulation order. The explicit
+        // two-read layout keeps a whole activation tile live at T1 only.
+        auto accum = [&](int kbx, int k) {
+
+            const std::size_t block = kbx;
+            const int vl = STRATA_Q8P_LOAD(ql + r / sizeof(int) + block * 32 + iqs);
+            const int vh = STRATA_Q8P_LOAD(qh + r / sizeof(int) + block * 16 + qh_word) >> vh_shift;
+            const int vi0 = mmvq_sub32_bytes((vl & 0x0f0f0f0f) | ((vh << 4) & 0x30303030));
+            const int vi1 = mmvq_sub32_bytes(((vl >> 4) & 0x0f0f0f0f) | (vh & 0x30303030));
+            const int8_t* scales = sc + r + block * 16 + scale_offset;
+            const int sc0 = scales[0];
+            const int sc1 = scales[4];
+            const float d = __half2float(__ushort_as_half(
+                STRATA_Q8P_LOAD(reinterpret_cast<const uint16_t*>(dpl + r / sizeof(half) + block))));
+            const int kby = kbx * 8;
+#pragma unroll
+            for (int j = 0; j < NCOLS; ++j) {
+                Act a;
+                if constexpr (Cached) a = act[k];
+                else {
+                    const Q81Block* xb = x + std::size_t(j) * x_stride + kby + bq8_offset;
+                    a = {reinterpret_cast<const int*>(xb[0].qs)[iqs % 8],
+                         reinterpret_cast<const int*>(xb[2].qs)[iqs % 8], xb[0].ds, xb[2].ds};
+                }
+                const int u0 = a.u0, u1 = a.u1;
+                const float d80 = __low2float(a.d0);
+                const float d81 = __low2float(a.d1);
+                const float sumf = d80 * (mmvq_dp4a(vi0, u0, 0) * sc0) +
+                                   d81 * (mmvq_dp4a(vi1, u1, 0) * sc1);
+                tmp[j] += d * sumf;
+            }
+        };
+        if constexpr (Cached) {
+#pragma unroll
+            for (int k = 0; k < rounds; ++k) accum(tid / 32 + k * waves, k);
+        } else {
+            for (int kbx = tid / 32; kbx < nb; kbx += waves) accum(kbx, 0);
+        }
+        if (threadIdx.y > 0) {
+#pragma unroll
+            for (int j = 0; j < NCOLS; ++j) partial[buf][threadIdx.y - 1][j][threadIdx.x] = tmp[j];
+        }
+        mmvq_lds_barrier();
+        if constexpr (TS) {
+            if (threadIdx.y == 0) {
+                constexpr int P = s26ts::pow2_ceil(NCOLS);
+                float v[P];
+#pragma unroll
+                for (int j = 0; j < NCOLS; ++j) {
+#pragma unroll
+                    for (int l = 0; l < WARPS - 1; ++l) tmp[j] += partial[buf][l][j][threadIdx.x];
+                    v[j] = tmp[j];
+                }
+#pragma unroll
+                for (int j = NCOLS; j < P; ++j) v[j] = 0.0f;
+                const float sum = s26ts::tsum<P>(v, int(threadIdx.x));
+                const int j = s26ts::tsum_token<P>(int(threadIdx.x));
+                if (int(threadIdx.x) == s26ts::tsum_lane<P>(j) && j < NCOLS) y[std::size_t(j) * n_out + row] = sum;
+            }
+        } else if (threadIdx.y == 0) {
+#pragma unroll
+            for (int j = 0; j < NCOLS; ++j) {
+#pragma unroll
+                for (int l = 0; l < WARPS - 1; ++l) tmp[j] += partial[buf][l][j][threadIdx.x];
+                tmp[j] = warp_sum(tmp[j]);
+                if (threadIdx.x == 0) y[std::size_t(j) * n_out + row] = tmp[j];
+            }
+        }
+    }
+}
+#endif
+
 bool g_q6_bypass = false;
 
-struct Q6Packed { void* base; const int* ql; const int* qh; const int8_t* sc; const half* d; int n_in, n_out; };
+struct Q6Packed {
+    void* base; const int* ql; const int* qh; const int8_t* sc; const half* d;
+    int n_in, n_out;
+    bool swift_rows = false;
+    bool swift_act_cache = false;
+};
 std::unordered_map<const void*, Q6Packed>& q6_packed_registry() {
     static std::unordered_map<const void*, Q6Packed> registry;
     return registry;
 }
 
+#if defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_HIP_GFX906)
+std::atomic<unsigned> swift_q6_row_regs{0};
+#endif
+
+bool has_swift_q6_rows(const void* weights, int type) {
+#if defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_HIP_GFX906)
+    if (type == 14 && swift_q6_row_regs.load(std::memory_order_acquire)) {
+        const auto& registry = q6_packed_registry();
+        const auto it = registry.find(weights);
+        return it != registry.end() && it->second.swift_rows;
+    }
+#endif
+    (void)weights; (void)type;
+    return false;
+}
+
 template<int NCOLS>
 void q6_packed_launch(const Q6Packed& w, const Q81Block* x, float* y, cudaStream_t s) {
     const int grid = (std::min)(w.n_out, q6p_grid());
+#if defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_HIP_GFX906)
+    if (w.swift_rows) {
+        auto submit = [&]<bool Cached>() {
+            if (s26_tsum_on())
+                swift_q6_k_row_packed_kernel<NCOLS, true, Cached><<<unsigned(grid), dim3(WARP, WARPS), 0, s>>>(
+                    w.ql, w.qh, w.sc, w.d, x, y, w.n_out, grid);
+            else
+                swift_q6_k_row_packed_kernel<NCOLS, false, Cached><<<unsigned(grid), dim3(WARP, WARPS), 0, s>>>(
+                    w.ql, w.qh, w.sc, w.d, x, y, w.n_out, grid);
+            strata::dispatch::kernel(strata::dispatch::kHead, Cached ? 67 : 66, 14, w.n_in, w.n_out, NCOLS);
+        };
+        if constexpr (NCOLS == 1) {
+            if (w.swift_act_cache) {
+                submit.template operator()<true>();
+                return;
+            }
+        }
+        submit.template operator()<false>();
+        return;
+    }
+#endif
     if (s26_tsum_on())
         native_q6_k_packed_kernel<NCOLS, true><<<unsigned(grid), dim3(WARP, WARPS), 0, s>>>(w.ql, w.qh, w.sc, w.d, x, y, w.n_in,
                                                                                           w.n_out, grid);
@@ -385,9 +535,13 @@ void q6_packed_launch(const Q6Packed& w, const Q81Block* x, float* y, cudaStream
 
 bool q6_packed_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream) {
     auto& registry = q6_packed_registry();
-    if (registry.empty() || g_q6_bypass || (ncols > 1 && !g_multi_exact)) return false;
+    if (registry.empty()) return false;
     const auto found = registry.find(weights);
-    if (found == registry.end() || found->second.n_in != n_in || found->second.n_out != n_out) return false;
+    if (found == registry.end()) return false;
+    const bool match = found->second.n_in == n_in && found->second.n_out == n_out;
+    if (found->second.swift_rows) {
+        if (!match) throw std::invalid_argument("Swift Q6 row-packed head dimension mismatch");
+    } else if (!match || g_q6_bypass || (ncols > 1 && !g_multi_exact)) return false;
     validate_shape(n_in, ncols, 256);
     validate_pointer(x_q8_1);
     validate_pointer(y);
@@ -735,10 +889,89 @@ bool native_q6_k_pack(const void* weights, int n_in, int n_out, const char* what
     return true;
 }
 
+#if defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_HIP_GFX906)
+namespace {
+constexpr int swift_pack_rows_per_block = 4;
+__global__ __launch_bounds__(128) void swift_q6_pack_rows_kernel(uint32_t* words) {
+    constexpr int nw = swift_q6_pack::row_bytes / 4;
+    static_assert(swift_q6_pack::vocab % swift_pack_rows_per_block == 0);
+    __shared__ uint32_t raw[swift_pack_rows_per_block][nw];
+    const int group = int(threadIdx.x) >> 5, lane = int(threadIdx.x) & 31;
+    auto* dst = words + (blockIdx.x * swift_pack_rows_per_block + group) * nw;
+    // Each row is disjoint. The one barrier freezes all original blocks
+    // in LDS before any lane writes to the same raw/packed allocation.
+    for (int i = lane; i < nw; i += 32) raw[group][i] = dst[i];
+    __syncthreads();
+    for (int i = lane; i < nw; i += 32) {
+        dst[i] = swift_q6_pack::pack_word(i, [&](int j) {
+            return uint16_t(raw[group][j / 2] >> (16 * (j % 2)));
+        });
+    }
+}
+}  // namespace
+#endif
+
+SwiftQ6Pack native_swift_q6_pack_rows(void* weights, int n_in, int n_out, bool act_cache) {
+#if defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_HIP_GFX906)
+    if (!weights || (reinterpret_cast<uintptr_t>(weights) & 15u) ||
+        !swift_q6_pack::shape(n_in, n_out) || !g_multi_exact) return SwiftQ6Pack::Unavailable;
+    int dev = -1;
+    hipDeviceProp_t prop{};
+    if (hipGetDevice(&dev) != hipSuccess || hipGetDeviceProperties(&prop, dev) != hipSuccess) {
+        (void)hipGetLastError();
+        return SwiftQ6Pack::Unavailable;
+    }
+    if (prop.warpSize != 32 || !gfx_arch_is(prop.gcnArchName, "gfx1101")) return SwiftQ6Pack::Unavailable;
+    auto& registry = q6_packed_registry();
+    if (auto it = registry.find(weights); it != registry.end()) {
+        return it->second.swift_rows ? SwiftQ6Pack::Ready : SwiftQ6Pack::Unavailable;
+    }
+    cudaStream_t stream = nullptr;
+    if (cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return SwiftQ6Pack::Unavailable;  // no write yet
+    }
+    auto* base = static_cast<uint8_t*>(weights);
+    // Allocate the dispatch record before touching device bytes. A bad_alloc
+    // here can safely fall back to the unchanged loader.
+    try {
+        registry.emplace(weights, Q6Packed{weights, reinterpret_cast<const int*>(base),
+            reinterpret_cast<const int*>(base + swift_q6_pack::qh_byte),
+            reinterpret_cast<const int8_t*>(base + swift_q6_pack::scale_byte),
+            reinterpret_cast<const half*>(base + swift_q6_pack::d_byte), n_in, n_out, true, act_cache});
+    } catch (const std::bad_alloc&) {
+        (void)cudaStreamDestroy(stream);
+        return SwiftQ6Pack::Unavailable;
+    }
+    swift_q6_pack_rows_kernel<<<unsigned(n_out / swift_pack_rows_per_block), 128, 0, stream>>>(
+        static_cast<uint32_t*>(weights));
+    const bool submitted = cudaGetLastError() == cudaSuccess;
+    const bool complete = cudaStreamSynchronize(stream) == cudaSuccess;
+    (void)cudaStreamDestroy(stream);
+    if (!submitted || !complete) {
+        registry.erase(weights);
+        return SwiftQ6Pack::Failure;  // never fall back to a possibly overwritten GGUF row
+    }
+    // No caller dispatches this view during initialization. Publish only
+    // after the contents and dispatch record are both ready.
+    swift_q6_row_regs.fetch_add(1, std::memory_order_release);
+    std::fprintf(stderr, "strata native head: Swift Q6_K row-pack completed gfx1101\n");
+    if (act_cache)
+        std::fprintf(stderr, "strata native head: Swift Q6_K row-pack activation tile enabled for T=1\n");
+    return SwiftQ6Pack::Ready;
+#else
+    (void)weights; (void)n_in; (void)n_out; (void)act_cache;
+    return SwiftQ6Pack::Unavailable;
+#endif
+}
+
 void native_q6_k_unpack(const void* weights) {
     auto& registry = q6_packed_registry();
     const auto found = registry.find(weights);
     if (found == registry.end()) return;
     if (found->second.base != weights) cudaFree(found->second.base);
+#if defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_HIP_GFX906)
+    if (found->second.swift_rows) swift_q6_row_regs.fetch_sub(1, std::memory_order_release);
+#endif
     registry.erase(found);
 }

@@ -62,7 +62,7 @@ out.chmod(0o700)
             self.assertEqual((self.root/"run.log").read_text().splitlines(), expected)
             for a in argv:
                 self.assertEqual(a[:-3], [
-                    "-std=c++17", "-O2", "-Wall", "-Wextra", "-Werror",
+                    "-std=c++20", "-O2", "-Wall", "-Wextra", "-Werror",
                     "-fsanitize=address,undefined", "-fno-sanitize-recover=undefined",
                     "-fno-omit-frame-pointer", "-I.", "-Iengine/include", "-Iengine/src/mix",
                 ])

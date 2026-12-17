@@ -2,9 +2,9 @@
 
 ## Session 5 Update (2026-12-16) — **`194.44 tok/s` Code / `168.65 tok/s` JA** (100% Bit-Exact, 3-Run Median) via Zero-Spill 2-Bit `head_screen`, Multi-WGP `router_plan`, `72`-Block `rdna_gr_bf16_fused` & DFlash2 Bring-Up
 
-**R32 external ports (not measured):** [Radiance, Plasm, llama.cpp and FlashInfer adaptations](research/SWIFT_EXTERNAL_PORTS_R32_2026_12_17.md#board-gate). Start with isolated GDN FP32 and MoE metadata controls and the DFlash2 mask reuse pair; none are a replacement for the Session 5 measured baseline.
+**R32 external ports (not measured):** Radiance, Plasm, llama.cpp and FlashInfer adaptations (未収録: `research/SWIFT_EXTERNAL_PORTS_R32_2026_12_17.md`). Start with isolated GDN FP32 and MoE metadata controls and the DFlash2 mask reuse pair; none are a replacement for the Session 5 measured baseline.
 
-**Follow-up code (not measured):** [Session 5 optimization and verification notes](research/SWIFT_SESSION5_OPTIMIZATION_FOLLOWUP_2026_12_16.md). [R29 speculative-work budget and matched checks](research/SWIFT_SPEC_WINDOW_WORK_R29_2026_12_16.md). [DFlash2 cap 4/cap 6 matched comparison](research/SWIFT_DF2_PREFIX_AB_R30_2026_12_16.md) covers the new opt-in final-layer active-prefix path, not a measured speedup.
+**Follow-up code (not measured):** Session 5 optimization and verification notes (未収録: `research/SWIFT_SESSION5_OPTIMIZATION_FOLLOWUP_2026_12_16.md`). R29 speculative-work budget and matched checks (未収録: `research/SWIFT_SPEC_WINDOW_WORK_R29_2026_12_16.md`). DFlash2 cap 4/cap 6 matched comparison (未収録: `research/SWIFT_DF2_PREFIX_AB_R30_2026_12_16.md`) covers the new opt-in final-layer active-prefix path, not a measured speedup.
 
 - **Completed (all opt-in, Lean 4 22/22 theorems PASS, CI 8/8 PASS, `SWAP: 0 0`):**
   - Zero-LUT/zero-bank-conflict/zero-spill byte-striped `head_screen_2bit.cu` (`821.2 → 331.7 us` `2.48×`, `maxT=8`, configurable `K=256|512`).
@@ -81,73 +81,73 @@ The separate `STRATA_PF_INJECT4=1` kernel passed the unfused 8K screen and one
 
 > 8つのうち、①と⑥は同じデータ移動の予算で管理するのが効率的です。②の融合・非同期化と⑦の境界変更は、転送・起動・待ちのどれも減らないなら後回し。③は重みの複製ではなく、今回のように使う表現と寿命を分けるのが有効です。⑧は⑤で比較の信頼性が取れてから広げるのがよいです。
 
-実装例：[HC Upの圧縮常駐とPrefill用の一時復元](research/SWIFT_COMPACT_HC_UP_2026_12_16.md#how-the-eight-goals-fit-together)。
+実装例：HC Upの圧縮常駐とPrefill用の一時復元 (未収録: `research/SWIFT_COMPACT_HC_UP_2026_12_16.md`)。
 
 ## Measured Swift follow-up — 2026-12-16
 
-Use the [matched physical A/B plan](research/SWIFT_RX7800XT_MEASURED_FOLLOWUP_2026_12_16.md)
+Use the matched physical A/B plan (未収録: `research/SWIFT_RX7800XT_MEASURED_FOLLOWUP_2026_12_16.md`)
 to isolate true T=1 dense projection pairing, ordered 95K packed MTP at T=3,
 and H11P IQ3 prefill. Code 156.06 / JA 127.67 tok/s were Session 3
 **speculative** records, not the repaired router's baseline. The old
 logit-first route can reproduce those settings but is not FP32-exact.
 Keep the new performance routes opt-in pending physical speed and quality.
 
-The [second hot-path follow-through](research/SWIFT_RX7800XT_HOT_PATHS_R6_2026_12_16.md)
+The second hot-path follow-through (未収録: `research/SWIFT_RX7800XT_HOT_PATHS_R6_2026_12_16.md`)
 adds isolated HC Up, direct MTP rows, GDN register normalization and QSA
 compact-radix comparisons. GPU candidates stay opt-in; start with the
 content-pinned native receipt and recheck each arm separately.
 
 
-The [R7 dataflow and verification follow-up](research/SWIFT_RX7800XT_ARCHITECTURE_R7_2026_12_16.md)
+The R7 dataflow and verification follow-up (未収録: `research/SWIFT_RX7800XT_ARCHITECTURE_R7_2026_12_16.md`)
 separates PCIe pointer publication, BF16 projection dispatch, prefill-to-draft
 input transforms, and late QSA selection. Verify each arm independently
 with the corrected placement and fallback checks.
 
 
-Follow the [R8 boundary-first roadmap](research/SWIFT_RX7800XT_BOUNDARY_REDESIGN_R8_2026_12_16.md):
+Follow the R8 boundary-first roadmap (未収録: `research/SWIFT_RX7800XT_BOUNDARY_REDESIGN_R8_2026_12_16.md`):
 stop microtuning until the physical counters identify a limit, prioritize
 deleting bytes and work, and do not promote a structural arm on synthetic
 or compiler evidence alone.
 
-The [exact HC Up trial](research/SWIFT_EXACT_HC_UP_2026_12_16.md) is an
+The exact HC Up trial (未収録: `research/SWIFT_EXACT_HC_UP_2026_12_16.md`) is an
 ordinary-decode contrast, not a replacement for BF16 elsewhere. Match
 the fixed expert placement before comparing the 170 MiB trial slab.
 Do not infer a physical win from the 150 MiB/token projection reduction.
-The [compact follow-up](research/SWIFT_COMPACT_HC_UP_2026_12_16.md)
+The compact follow-up (未収録: `research/SWIFT_COMPACT_HC_UP_2026_12_16.md`)
 removes the duplicate BF16 Up set, using a single scoped prefill image.
 Keep the separate prefill cost and the unchanged decode parity gates in the
 same experiment before deciding whether the extra capacity is useful.
 
-The [Prefill reuse follow-up](research/SWIFT_PREFILL_REUSE_2026_12_16.md)
+The Prefill reuse follow-up (未収録: `research/SWIFT_PREFILL_REUSE_2026_12_16.md`)
 starts with direct compact S23, immutable QSA step records and pooled
 score inputs. Compare each separately against the same reader and layout.
 
-The [arithmetic-elision follow-up](research/SWIFT_COMPUTE_ELISION_2026_12_16.md)
+The arithmetic-elision follow-up (未収録: `research/SWIFT_COMPUTE_ELISION_2026_12_16.md`)
 isolates dead indexer-query rows in mixed Prefill and repeated GDN state–key
 products in split verification. Check the dispatched rows and exact outputs
 before crediting any change in TTFT or Decode throughput.
 
-The [live-compute follow-up](research/SWIFT_LIVE_COMPUTE_R14_2026_12_16.md)
+The live-compute follow-up (未収録: `research/SWIFT_LIVE_COMPUTE_R14_2026_12_16.md`)
 separates terminal-layer history-only Prefill, shared low-rank HC input,
 and one-shot final commit removal. Check each receipt and exact output
 before any default change.
 
-The [shared-input follow-up](research/SWIFT_SHARED_INPUT_MATH_R15_2026_12_16.md)
+The shared-input follow-up (未収録: `research/SWIFT_SHARED_INPUT_MATH_R15_2026_12_16.md`)
 tests Prefill GDN Gram sharing, the HC fold at T2/T3, and bounded CPU PLE
 key reuse as separate changes. Keep the physical A/B and quality gates.
 
 
-The [repeated-work follow-up](research/SWIFT_REPEATED_WORK_R16_2026_12_16.md)
+The repeated-work follow-up (未収録: `research/SWIFT_REPEATED_WORK_R16_2026_12_16.md`)
 isolates GDN scan decay sharing, HC residual normalization reuse, and
 unused MTP confidence. Keep their A/B runs separate.
 
 
-The [R17 work-removal ledger](research/SWIFT_WORK_REMOVAL_R17_2026_12_16.md)
+The R17 work-removal ledger (未収録: `research/SWIFT_WORK_REMOVAL_R17_2026_12_16.md`)
 keeps each GDN, MoE and HC reuse experiment isolated, and separates
 exact host-side maintenance savings from unmeasured GPU performance.
 
 
-The [R18 work-removal ledger](research/SWIFT_WORK_REMOVAL_R18_2026_12_16.md)
+The R18 work-removal ledger (未収録: `research/SWIFT_WORK_REMOVAL_R18_2026_12_16.md`)
 ties new staged QSA, exact Down reading, MTP projection, and MoE arms
 to independent receipts. Match residency and preserve physical quality
 checks before comparing speed.
@@ -155,18 +155,18 @@ checks before comparing speed.
 
 ## R24 integration follow-through — 2026-12-16
 
-The [consolidation and work-removal ledger](research/SWIFT_CONSOLIDATION_WORK_REMOVAL_2026_12_16.md)
+The consolidation and work-removal ledger (未収録: `research/SWIFT_CONSOLIDATION_WORK_REMOVAL_2026_12_16.md`)
 separates host-verified work reduction from unmeasured gfx1101 candidates.
 For board time, run the isolated GDN, MoE or layer-major KV registered arms
 using pinned assets, not the R19 research backlog or an R22 simulation.
 
-The [Decode route wiring and reuse follow-up](research/SWIFT_DECODE_WIRING_AND_REUSE_2026_12_16.md)
+The Decode route wiring and reuse follow-up (未収録: `research/SWIFT_DECODE_WIRING_AND_REUSE_2026_12_16.md`)
 adds controlled Q6_K full-projection T1 and native Swift T3 MTP arms,
 with positive runtime receipts. Use those registered names, not inherited
 ambient flags, when comparing pinned assets on the board.
 
-The [route inventory](research/SWIFT_ROUTE_INVENTORY.md) and
-[R27 integration ledger](research/SWIFT_ROUTE_REFORM_R27_2026_12_16.md)
+The route inventory (未収録: `research/SWIFT_ROUTE_INVENTORY.md`) and
+R27 integration ledger (未収録: `research/SWIFT_ROUTE_REFORM_R27_2026_12_16.md`)
 show which source-read flags have standalone or short/32K A/B coverage.
 Use the reached-route, exact-logit and matched-placement checks before
 counting a candidate as measured. Fixture-only contracts remain separate.
@@ -290,22 +290,22 @@ Detailed Linux setup guides: [`RX7800XT_WAVE5_AUTO_PIPELINE_GUIDE.md`](RX7800XT_
 
 **Coequal quality objective (owner decision):** actively improve practical target-model quality, not just preserve it. See §3.6 of the linked specification. Reuse the existing experimental loop for precision/quantization recovery, PLE precision, numerical fidelity, target LoRA/distillation and inference-policy experiments. Measure held-out JA/EN, math, code, agent and long-context task outcomes against fixed current Swift and, where available, its high-precision source. Keep the same speed/resource goals and distinguish target capability gains from draft acceptance or logit parity. No quality score or improvement is claimed without evidence.
 
-**2026-12-15 architecture implementation:** use the [matched Swift and true context-ceiling runner](SWIFT_LONG_AB.md) for the unchanged binary first. For the new paths, isolate [single-row shared Q8 fusion](research/RX7800XT_SHARED_Q8_DIRECT_SWIGLU_2026_12_15.md), [MTP lookup handoff](research/SWIFT_MTP_LOOKUP_HANDOFF_2026_12_15.md), [selected-page KV prefill](research/SWIFT_KV_HOT_WINDOW.md#selected-page-prompt-attention-on-gfx1101), and [compact Direct PLE](research/swift_ple_compact_2026_12_15/README.md). The switches remain off without physical evidence. Test [same-size Q8_0 precision recovery](research/swift_ple_q8_fit_2026_12_15.md) as an intentional target change, not execution parity against different bytes. Run [matched held-out task quality](TASK_QUALITY_PAIRED.md) separately from sampled numerical fidelity. Use firmware/driver/cap-consistent same-artifact controls; no new rates, context-capacity result or 24h stability result has been assumed.
+**2026-12-15 architecture implementation:** use the [matched Swift and true context-ceiling runner](SWIFT_LONG_AB.md) for the unchanged binary first. For the new paths, isolate single-row shared Q8 fusion (未収録: `research/RX7800XT_SHARED_Q8_DIRECT_SWIGLU_2026_12_15.md`), [MTP lookup handoff](research/SWIFT_MTP_LOOKUP_HANDOFF_2026_12_15.md), selected-page KV prefill (未収録: `research/SWIFT_KV_HOT_WINDOW.md`), and [compact Direct PLE](research/swift_ple_compact_2026_12_15/README.md). The switches remain off without physical evidence. Test same-size Q8_0 precision recovery (未収録: `research/swift_ple_q8_fit_2026_12_15.md`) as an intentional target change, not execution parity against different bytes. Run [matched held-out task quality](TASK_QUALITY_PAIRED.md) separately from sampled numerical fidelity. Use firmware/driver/cap-consistent same-artifact controls; no new rates, context-capacity result or 24h stability result has been assumed.
 
-**Further structural cuts from c502110:** isolate [recorded GDN commit](research/SWIFT_GDN_RECORDED_COMMIT_2026_12_15.md) and [exact HC Up FP16](research/RX7800XT_HC_UP_EXACT_FP16_2026_12_15.md) separately, including short and late long-decode bins. Test the [QSA score slab and pair-local RoPE](research/RX7800XT_QSA_PREFILL_SCORE_SLAB_2026_12_15.md), [MTP KV-only arena](research/RX7800XT_MTP_KV_ONLY_ARENA_2026_12_15.md), [prefill route grouping](research/SWIFT_GFX1101_PREFILL_ROUTE_LOCAL.md) and [Direct PLE range/queue experiments](research/swift_ple_compact_2026_12_15/README.md) without changing the original performance and quality objectives. Use the [projection-guarded PLE fit](research/swift_ple_projection_fit_2026_12_15.md) as a separate matched-quality target, not an execution parity gate against different weight bytes. Measure real drift, speed and placement before promotion; no target-device scores have been inferred from CPU or compiler results.
+**Further structural cuts from c502110:** isolate recorded GDN commit (未収録: `research/SWIFT_GDN_RECORDED_COMMIT_2026_12_15.md`) and exact HC Up FP16 (未収録: `research/RX7800XT_HC_UP_EXACT_FP16_2026_12_15.md`) separately, including short and late long-decode bins. Test the QSA score slab and pair-local RoPE (未収録: `research/RX7800XT_QSA_PREFILL_SCORE_SLAB_2026_12_15.md`), MTP KV-only arena (未収録: `research/RX7800XT_MTP_KV_ONLY_ARENA_2026_12_15.md`), prefill route grouping (未収録: `research/SWIFT_GFX1101_PREFILL_ROUTE_LOCAL.md`) and [Direct PLE range/queue experiments](research/swift_ple_compact_2026_12_15/README.md) without changing the original performance and quality objectives. Use the projection-guarded PLE fit (未収録: `research/swift_ple_projection_fit_2026_12_15.md`) as a separate matched-quality target, not an execution parity gate against different weight bytes. Measure real drift, speed and placement before promotion; no target-device scores have been inferred from CPU or compiler results.
 
-**Follow-through from 30e5bd8:** test the [Q6_K single-row DPP head](research/RX7800XT_Q6_HEAD_DPP_2026_12_15.md) against the same W32 NT control and [sampled/proposal verifier changes](research/SWIFT_VERIFY_SAMPLE_TAIL_2026_12_15.md) with verified dispatch before looking at speed. Separate [QSA page candidates](research/SWIFT_KV_HOT_WINDOW.md#exact-page-candidate-resolve-on-the-paged-path), [short B staging](research/SWIFT_GFX1101_H11P_SHORT_B.md) and [in-flight Direct PLE joins](research/swift_ple_compact_2026_12_15/README.md). Neither compiler resources, synthetic full-length log receipts nor the [host prompt parser measurements](research/native_prompt_stream_2026_12_15/README.md) certify target inference. The [six-guard PLE refinement](research/swift_ple_projection_refine_2026_12_15/README.md) missed the frozen holdout gate and is not an alternate production encoder.
+**Follow-through from 30e5bd8:** test the Q6_K single-row DPP head (未収録: `research/RX7800XT_Q6_HEAD_DPP_2026_12_15.md`) against the same W32 NT control and sampled/proposal verifier changes (未収録: `research/SWIFT_VERIFY_SAMPLE_TAIL_2026_12_15.md`) with verified dispatch before looking at speed. Separate QSA page candidates (未収録: `research/SWIFT_KV_HOT_WINDOW.md`), short B staging (未収録: `research/SWIFT_GFX1101_H11P_SHORT_B.md`) and [in-flight Direct PLE joins](research/swift_ple_compact_2026_12_15/README.md). Neither compiler resources, synthetic full-length log receipts nor the [host prompt parser measurements](research/native_prompt_stream_2026_12_15/README.md) certify target inference. The [six-guard PLE refinement](research/swift_ple_projection_refine_2026_12_15/README.md) missed the frozen holdout gate and is not an alternate production encoder.
 
-**Follow-through from fc902d6:** test the [paired HC Down](research/RX7800XT_HC_DOWN_PAIRED_CTA_2026_12_15.md), [wide QSA mask replay](research/RX7800XT_QSA_WIDE_MASK_REPLAY_2026_12_15.md), [MTP live attention chunks](research/SWIFT_MTP_LIVE_ATTN_CHUNKS_2026_12_15.md), [shared S23 prefill fusion](research/SWIFT_GFX1101_SHARED_PFG_SWIGLU.md) and [dense Direct PLE](research/swift_ple_compact_2026_12_15/README.md) separately against their matched stock routes on RX 7800 XT. Use the [private native stability runner](SWIFT_NATIVE_STABILITY.md) for a real 24-hour known-answer soak; it does not replace the absolute speed, native context and held-out quality checks. The [Swift chat-effort fix](research/swift_chat_effort_2026_12_15.md) restores the public template's accepted settings without running the model on the cloud.
+**Follow-through from fc902d6:** test the paired HC Down (未収録: `research/RX7800XT_HC_DOWN_PAIRED_CTA_2026_12_15.md`), wide QSA mask replay (未収録: `research/RX7800XT_QSA_WIDE_MASK_REPLAY_2026_12_15.md`), MTP live attention chunks (未収録: `research/SWIFT_MTP_LIVE_ATTN_CHUNKS_2026_12_15.md`), shared S23 prefill fusion (未収録: `research/SWIFT_GFX1101_SHARED_PFG_SWIGLU.md`) and [dense Direct PLE](research/swift_ple_compact_2026_12_15/README.md) separately against their matched stock routes on RX 7800 XT. Use the [private native stability runner](SWIFT_NATIVE_STABILITY.md) for a real 24-hour known-answer soak; it does not replace the absolute speed, native context and held-out quality checks. The Swift chat-effort fix (未収録: `research/swift_chat_effort_2026_12_15.md`) restores the public template's accepted settings without running the model on the cloud.
 
-The [2026-12-14 Swift review follow-up](research/STRATA_SWIFT_POST_REVIEW_FIXES_2026_12_14.md) records the host-verified fixes and the remaining hardware run order. First compare the unchanged Q8_0 Direct default against the prior binary, then isolate streamed KV and PLE cases. Do not reuse historical throughput as a result for this revision.
+The 2026-12-14 Swift review follow-up (未収録: `research/STRATA_SWIFT_POST_REVIEW_FIXES_2026_12_14.md`) records the host-verified fixes and the remaining hardware run order. First compare the unchanged Q8_0 Direct default against the prior binary, then isolate streamed KV and PLE cases. Do not reuse historical throughput as a result for this revision.
 
 1. **Reachable Swift paths, first**: A/B the existing GDN commit, verify/sampler guard, mapped commit/PLE wait and stream overlap options individually. Run the native GGUF executable, not `strata-mix`; reject an arm that produces a flag banner but does not take the expected kernel on the Swift workload.
 2. **Swift-only ports**: Prioritize exact dense projection fusion and draft head execution, then measure suffix-assisted speculation separately. Verify target logits/accepted tokens and measure accepted tokens per second, not just launch or acceptance counts. Keep experiments off by default.
 3. **Quality-sensitive and long-context paths**: Gate adaptive routing and cold KV changes separately against baseline hashes, 32K Needle, memory pressure, and longer contexts before considering adoption. Existing single-format host/GPU paging alone does not prove mixed-format cold KV.
 4. **Model assets**: Build a Swift expert-frequency profile from Swift JA and code runs; do not reuse the older `UD-IQ3_S` frequency table as a candidate. Keep training and hardware changes separate from code A/B.
 
-See the [Swift cross-port design](research/STRATA_SWIFT_Q4LITE_CROSS_PORT_DESIGN_2026_12_13.md) and [measured ledger](RX7800XT_MEASURED_LEDGER.md). Verify the Swift GGUF artifact and `PLE LOADED` with `format=Q8_0`; a `MIX1 LOADED` run is not a Swift measurement. Use matched host, VRAM cap, binary source, prompts, MTP/vocabulary and PLE I/O. Require KLD ≤ 0.006, Needle 3/3, repeatability and no unintended spill before enabling a new default.
+See the Swift cross-port design (未収録: `research/STRATA_SWIFT_Q4LITE_CROSS_PORT_DESIGN_2026_12_13.md`) and [measured ledger](RX7800XT_MEASURED_LEDGER.md). Verify the Swift GGUF artifact and `PLE LOADED` with `format=Q8_0`; a `MIX1 LOADED` run is not a Swift measurement. Use matched host, VRAM cap, binary source, prompts, MTP/vocabulary and PLE I/O. Require KLD ≤ 0.006, Needle 3/3, repeatability and no unintended spill before enabling a new default.
 
 ### Swift experiment branch handoff
 
@@ -313,13 +313,13 @@ Use [the Swift-only A/B runner](SWIFT_Q4LITE_AB.md) on the same GGUF and MTP ass
 
 | Design | Implemented path | What remains |
 |---|---|---|
-| T2-1 | [Packed draft-only Q4_0 head](research/SWIFT_MTP_Q4_PACKED.md), `--mtp-q4 head` + `STRATA_MTP_Q4_PACKED=1` | Measure both generic-Q4 vs packed-Q4 and original-Q6 vs packed-Q4. |
-| T2-2 | [Same-input dense MMVQ](research/SWIFT_DENSE_MMVQ_T2_2.md), `STRATA_FUSE_DENSE_PROJ=1` | Confirm the fused dispatch on Swift; flags that select other kernels can bypass it. |
+| T2-1 | Packed draft-only Q4_0 head (未収録: `research/SWIFT_MTP_Q4_PACKED.md`), `--mtp-q4 head` + `STRATA_MTP_Q4_PACKED=1` | Measure both generic-Q4 vs packed-Q4 and original-Q6 vs packed-Q4. |
+| T2-2 | Same-input dense MMVQ (未収録: `research/SWIFT_DENSE_MMVQ_T2_2.md`), `STRATA_FUSE_DENSE_PROJ=1` | Confirm the fused dispatch on Swift; flags that select other kernels can bypass it. |
 | T2-3 | Native Swift bounded suffix lookup, `STRATA_MTP_AUTOSAM=1` | Compare memory, JA/code acceptance and end-to-end speed. Smaller host working set does not imply higher throughput. |
-| T2-4 | [Adaptive middle-layer Top-K](research/SWIFT_MID_TOPK.md) on the partial-residency device-hit path | Run a separate quality A/B. Fully resident and batched paths are unchanged. |
-| T2-5 | [INT8 QSA hot-window residency](research/SWIFT_KV_HOT_WINDOW.md) | A/B residency separately. Single-request fixed cold prompt pages can use Q4_64; rolling demotion, GGML Q4_0 and serving snapshots are not implemented. |
+| T2-4 | Adaptive middle-layer Top-K (未収録: `research/SWIFT_MID_TOPK.md`) on the partial-residency device-hit path | Run a separate quality A/B. Fully resident and batched paths are unchanged. |
+| T2-5 | INT8 QSA hot-window residency (未収録: `research/SWIFT_KV_HOT_WINDOW.md`) | A/B residency separately. Single-request fixed cold prompt pages can use Q4_64; rolling demotion, GGML Q4_0 and serving snapshots are not implemented. |
 
-T1-6 remains opt-in: the [Swift HIP experiment](research/STRATA_SWIFT_GFX1101_NIBBLE_MIRROR.md) mirrors one 2048×512 gate/up layer and keeps the existing prefill and CPU/PCIe path. It is not an all-layer replacement. T4-4 already reaches Swift's generic FP32 upload path with `STRATA_PLE_COPY_STREAM_GENERIC=1` when the prompt uses chunk-major prefill and the copy buffers are pinned. The compact path is for memory-backed IQ4_NL, not Swift's direct Q8_0 PLE. T4-6 defaults remain off; the new cold-wait-only MALL path needs a fresh controlled A/B against off, not a replay of the previously rejected unrestricted mode. A new Swift expert profile (T4-7) and distilled MTP asset (T4-8) must be produced separately on a suitable machine.
+T1-6 remains opt-in: the Swift HIP experiment (未収録: `research/STRATA_SWIFT_GFX1101_NIBBLE_MIRROR.md`) mirrors one 2048×512 gate/up layer and keeps the existing prefill and CPU/PCIe path. It is not an all-layer replacement. T4-4 already reaches Swift's generic FP32 upload path with `STRATA_PLE_COPY_STREAM_GENERIC=1` when the prompt uses chunk-major prefill and the copy buffers are pinned. The compact path is for memory-backed IQ4_NL, not Swift's direct Q8_0 PLE. T4-6 defaults remain off; the new cold-wait-only MALL path needs a fresh controlled A/B against off, not a replay of the previously rejected unrestricted mode. A new Swift expert profile (T4-7) and distilled MTP asset (T4-8) must be produced separately on a suitable machine.
 
 ## 5. Authoritative References (Verified Links)
 

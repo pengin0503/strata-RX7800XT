@@ -62,12 +62,12 @@ class TestQwen435BSwiftGgufR35(unittest.TestCase):
         self.assertIsNone(re.search(r"__builtin_amdgcn_update_dpp\s*\(\s*0\s*,[^;]*,\s*false\s*\)", quad))
         self.assertIn("kkt_dot_qk_kk_swizzled", chunk)
 
-    def test_lane7_prefill_moe_fused_iq_nt_and_valu(self):
+    def test_lane7_prefill_moe_fused_iq_cached_and_valu(self):
         h11p = (ROOT / "engine/src/prefill/moe_fused_iq_hip_h11p.cuh").read_text(encoding="utf-8")
         disp = (ROOT / "engine/src/prefill/moe_fused_iq_dispatch.cuh").read_text(encoding="utf-8")
         fused = (ROOT / "engine/src/prefill/prefill_run_moe_fused.inl").read_text(encoding="utf-8")
         exec_inl = (ROOT / "engine/src/prefill/prefill_run_moe_exec.inl").read_text(encoding="utf-8")
-        self.assertIn("nh_nt_ld64", h11p)
+        self.assertIn("nh_cached_ld64(bp", h11p)
         self.assertIn("STRATA_HIP_LDS_BARRIER()", h11p)
         self.assertIn("tq_g11_with", disp)
         self.assertIn("layer_ng", fused)

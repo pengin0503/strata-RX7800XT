@@ -359,6 +359,21 @@ class CiHardwareFreeParallelAndChangedOnlyTest(unittest.TestCase):
             encoding="utf-8",
         )
 
+    def test_parallel_unittest_gate_handles_empty_modules_but_not_an_empty_suite(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tests = root / "tests"
+            tests.mkdir()
+            (tests / "test_pytest_only.py").write_text("def test_one(): pass\n")
+            (tests / "test_empty.py").touch()
+            self.assertFalse(self.ci.run_python_unittests_gate(root, jobs=2).ok)
+            (tests / "test_unittest.py").write_text(
+                "import unittest\nclass Checks(unittest.TestCase):\n"
+                "    def test_one(self): self.assertEqual(1, 1)\n")
+            result = self.ci.run_python_unittests_gate(root, jobs=2)
+            self.assertTrue(result.ok, result.message)
+            self.assertEqual(result.metrics["tests_ran"], 1)
+
     def test_parallel_and_serial_preserve_deterministic_gate_order(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

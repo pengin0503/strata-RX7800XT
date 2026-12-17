@@ -20,13 +20,15 @@ class TestQwen435BSwiftGgufR34(unittest.TestCase):
         self.assertIn("f_hc_read(Ly.hc_mlp, true,", spec_inl)
         self.assertIn("/*xr_ready=*/true", spec_inl)
 
-    def test_lane2_router_and_gemv_wave32_nt_and_hoisted_env(self):
+    def test_lane2_router_and_gemv_wave32_cached_and_hoisted_env(self):
         router_cu = (ROOT / "engine/src/q4lite/q4_router.cu").read_text(encoding="utf-8")
         gemv_cu = (ROOT / "engine/src/q4lite/q4_gemv.cu").read_text(encoding="utf-8")
         spec_inl = (ROOT / "engine/src/q4lite/q4_engine_spec.inl").read_text(encoding="utf-8")
         self.assertIn("wave32_reduce_sum_f32", router_cu)
-        self.assertIn("__builtin_nontemporal_load", router_cu)
-        self.assertIn("__builtin_nontemporal_load", gemv_cu)
+        self.assertIn("q4_router_ld_f4(wp +", router_cu)
+        self.assertNotIn("__builtin_nontemporal_load", router_cu)
+        self.assertIn("return *reinterpret_cast<const float4*>(p);", gemv_cu)
+        self.assertNotIn("__builtin_nontemporal_load", gemv_cu)
         self.assertIn("d_router_env, router_n_env", spec_inl)
 
     def test_lane3_moe_vec4_qval_and_k_route_lds_coherence(self):
@@ -72,14 +74,15 @@ class TestQwen435BSwiftGgufR34(unittest.TestCase):
         self.assertIn("has_aio_reaped", df_cpp)
         self.assertIn("SYS_ioprio_set", io_cpp)
 
-    def test_lane8_gfx1101_hip_nt_loads_and_dpp_safety(self):
+    def test_lane8_gfx1101_hip_cached_loads_and_dpp_safety(self):
         for rel in [
             "engine/src/kernels/hip/gfx1101_fused_dequant_gemv.cuh",
             "engine/src/kernels/hip/gfx1101_spec_verify_smallbatch.cuh",
             "engine/src/kernels/hip/hip_unsloth_dp4a.cu",
         ]:
             txt = (ROOT / rel).read_text(encoding="utf-8")
-            self.assertIn("__builtin_nontemporal_load", txt, msg=rel)
+            self.assertIn("return *p;", txt, msg=rel)
+            self.assertNotIn("__builtin_nontemporal_load", txt, msg=rel)
             self.assertIsNone(
                 re.search(r"__builtin_amdgcn_update_dpp\s*\(\s*0\s*,[^;]*,\s*false\s*\)", txt),
                 msg=f"Unsafe DPP old=0, bound_ctrl=false in {rel}",

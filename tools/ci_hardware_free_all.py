@@ -1056,6 +1056,12 @@ def run_python_unittests_gate(
         for key in total_counts:
             total_counts[key] += counts.get(key, 0)
         footers = _RE_UNITTEST_FOOTER.findall(err)
+        # Per-module discovery may encounter pytest-only files. Recent
+        # unittest patch releases return 5 for just that empty module;
+        # the aggregate empty/all-skipped check below still fails closed.
+        if (rc == 5 and counts["tests_ran"] == 0 and not out.strip()
+                and re.fullmatch(r"\s*-+\s*Ran 0 tests? in [\d.]+s\s*NO TESTS RAN\s*", err)):
+            continue
         file_ok = (
             rc == 0
             and bool(footers)

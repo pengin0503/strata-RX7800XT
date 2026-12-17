@@ -10,12 +10,19 @@
 #include "strata/core/mtp_distill.hpp"
 #include "../src/core/verify_logprob_rows.hpp"
 #include "../src/q4lite/q4_sampling.hpp"
+#include <cerrno>
+#include <cctype>
 #include <chrono>
+#include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <limits>
 
 #define STRATA_EC_NO_VMM 1
 namespace strata::core {
+namespace {
+#include "../src/core/expert_cache_lfu_env.inl"
+}
 #include "../src/core/expert_cache_vmm_profile.inl"
 }
 #undef STRATA_EC_NO_VMM

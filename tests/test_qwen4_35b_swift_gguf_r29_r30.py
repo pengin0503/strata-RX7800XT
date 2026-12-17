@@ -125,7 +125,7 @@ class TestQwen435BSwiftGgufR29R30(unittest.TestCase):
         self.assertIn("(N + 511) / 512", ple)
 
         rdna_gr = (ROOT / "engine/src/kernels/cuda/rdna_gr.cu").read_text()
-        self.assertIn("__shared__ __align__(16) float gw[", rdna_gr)
+        self.assertIn("__shared__ alignas(16) float gw[", rdna_gr)
 
     def test_r30_zen5_batch_epoch_hybrid_async_and_verify_spin_hoist(self):
         ne_hdr = (ROOT / "engine/include/strata/kernels/cpu/native_expert.hpp").read_text()

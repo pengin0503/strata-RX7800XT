@@ -209,15 +209,17 @@ class TestExpertCacheEnvHygieneAndStructure(unittest.TestCase):
         assert_env_hygiene(self, {EC_CPP: self.cpp, EC_INL: self.inl})
 
     def test_lfu_guard_env_is_dynamic_and_default_off(self) -> None:
-        self.assertIn('std::getenv("STRATA_EXPERT_CACHE_LFU_GUARD")', self.cpp)
-        self.assertIn("bool expert_cache_lfu_guard_enabled() noexcept", self.cpp)
-        fn_start = self.cpp.index("bool expert_cache_lfu_guard_enabled() noexcept")
-        fn_body = self.cpp[fn_start : fn_start + 700]
+        self.assertIn('#include "expert_cache_lfu_env.inl"', self.cpp)
+        env = read_repo_text("engine/src/core/expert_cache_lfu_env.inl")
+        self.assertIn('std::getenv("STRATA_EXPERT_CACHE_LFU_GUARD")', env)
+        self.assertIn("bool expert_cache_lfu_guard_enabled() noexcept", env)
+        fn_start = env.index("bool expert_cache_lfu_guard_enabled() noexcept")
+        fn_body = env[fn_start : fn_start + 700]
         self.assertIn("if (raw == nullptr || raw[0] == '\\0') return false;", fn_body)
         self.assertIn('if (std::strcmp(raw, "0") == 0) return false;', fn_body)
         self.assertIn('if (std::strcmp(raw, "1") == 0) return true;', fn_body)
-        self.assertIn('std::getenv("STRATA_EXPERT_CACHE_LFU_PIN_MIN")', self.cpp)
-        self.assertIn("std::strtoull(raw, &end, 10)", self.cpp)
+        self.assertIn('std::getenv("STRATA_EXPERT_CACHE_LFU_PIN_MIN")', env)
+        self.assertIn("std::strtoull(raw, &end, 10)", env)
 
     def test_hot_lookup_and_bounded_eviction_structure(self) -> None:
         # Unsigned single-check bounds in slot_of and admit

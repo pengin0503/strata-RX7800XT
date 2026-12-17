@@ -40,7 +40,8 @@ class TestQwen435BSwiftGgufR37(unittest.TestCase):
     def test_lane1_q4lite_elastic_and_tier_efficiency(self):
         el = (ROOT / "engine/src/q4lite/q4_elastic.cu").read_text(encoding="utf-8")
         ti = (ROOT / "engine/src/q4lite/q4_tier.cu").read_text(encoding="utf-8")
-        self.assertIn("__builtin_nontemporal_load", el)
+        self.assertIn("const int e = ridx[i];", el)
+        self.assertNotIn("__builtin_nontemporal_load", el)
         self.assertIn("elastic_safe_cap_mib", el)
         self.assertIn("tier_hip_safe_cap_mib", ti)
         self.assertIn("h_tab_pinned_", ti)
@@ -62,9 +63,9 @@ class TestQwen435BSwiftGgufR37(unittest.TestCase):
     def test_lane4_expert_source_pin_complement_and_adapter(self):
         ad = (ROOT / "engine/src/core/expert_source_adapter.inl").read_text(encoding="utf-8")
         pc = (ROOT / "engine/src/core/expert_source_pin_complement.inl").read_text(encoding="utf-8")
-        self.assertIn("AdapterEnvCache", ad)
+        self.assertIn('d.env.host_zero_hits = adapter_env_nonzero("STRATA_HOST_ZERO_HITS")', ad)
         self.assertNotIn("std::stable_sort", ad)
-        self.assertIn("std::strtol", pc)
+        self.assertIn("parse_env_long(v, parsed)", pc)
 
     def test_lane5_verify_init_session_and_conversation_disk(self):
         vi = (ROOT / "engine/src/core/verify_init.inl").read_text(encoding="utf-8")
@@ -95,7 +96,7 @@ class TestQwen435BSwiftGgufR37(unittest.TestCase):
         iw = (ROOT / "engine/src/kernels/cuda/iq_kernels_stream_ws.cuh").read_text(encoding="utf-8")
         self.assertIn("kv_append_q8_x4_kernel", kq)
         self.assertIn("kv_gather_q8_x16_kernel", kq)
-        self.assertIn("kvs_nt_load_u4", ks)
+        self.assertIn("kvs_load_u4(", ks)
         self.assertIn("fill_i32_vec4", ks)
         self.assertIn("std::strtol", iw)
 

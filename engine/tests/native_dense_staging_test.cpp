@@ -24,7 +24,7 @@ namespace strata::platform {
 uint64_t total_physical_memory() { return 0; }
 void advise_willneed(int, uint64_t, uint64_t) {}
 void advise_willneed(const void* ptr, uint64_t bytes) {
-    if (bytes != 1088) std::abort();
+    if (bytes != 1088 && bytes != strata::kernels::hc_exact_q8::kMatrixBytes) std::abort();
     hints.push_back(*static_cast<const uint8_t*>(ptr));
 }
 } // namespace strata::platform
@@ -415,15 +415,20 @@ int main() {
         CHECK(!compact_table.load(dir.string(), arena.data(), sized, err, &skip, false, &setup));
         CHECK(err == "source is not bit-exact BF16: blk.39.hc_ffn_up.weight");
         CHECK(compact_table.all().empty() && compact_dense.allocated_bytes() == 0);
-        CHECK(staging_mock::copies == prior_copies && staging_mock::sync_device_to_host == prior_readback &&
+        // Successfully proved matrices may have filled the private slab; no
+        // layer or ordinary arena write may escape the rejected transaction.
+        CHECK(staging_mock::copies == prior_copies + h::kMatrices - 1 &&
+              staging_mock::queue.empty() && staging_mock::sync_device_to_host == prior_readback &&
               arena[0] == 0xa5);
         CHECK(mutate(0));
-        auto upload0 = staging_mock::sync_host_to_device;
+        const auto upload0 = staging_mock::copies;
+        const auto sync_upload0 = staging_mock::sync_host_to_device;
         CHECK(compact_table.load(dir.string(), arena.data(), sized, err, &skip, false, &setup));
         CHECK(compact_table.report().arena_bytes == sized && arena[0] == 42 &&
               compact_table.report().hc_up_view_elements() == h::kElements);
         CHECK(compact_dense.allocated_bytes() == h::kSlabBytes &&
-              staging_mock::sync_host_to_device - upload0 == h::kSlabBytes &&
+              staging_mock::copies - upload0 == h::kMatrices + 1 && staging_mock::queue.empty() &&
+              staging_mock::sync_host_to_device == sync_upload0 &&
               staging_mock::sync_device_to_host == prior_readback);
         const auto* start = compact_table.find("blk.0.hc_attn_up.weight")->hc_up_exact_q8;
         CHECK(start != nullptr && !(reinterpret_cast<uintptr_t>(start) & 15u));

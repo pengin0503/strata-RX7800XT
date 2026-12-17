@@ -171,8 +171,9 @@ int main() {
         failed.kv.back().host_transfer = copy.get_future().share();
         copy.set_value(1);
         const auto before = slurp(good);
-        check(!session_file_write(good.string(), failed, id, written, error) &&
-              slurp(good) == before, "failed async host copy cannot replace a valid on-disk session");
+        size_t failed_written = 0;
+        check(!session_file_write(good.string(), failed, id, failed_written, error) &&
+              failed_written == 0 && slurp(good) == before, "failed async host copy cannot replace a valid on-disk session");
         error.clear();
     }
 

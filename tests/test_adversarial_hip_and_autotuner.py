@@ -271,7 +271,9 @@ class TestHipPrototypesAndTreeVerify614MiBGuard(unittest.TestCase):
         for report in (universal, specific):
             self.assertEqual(report["status"], "PASS")
             self.assertEqual(report["p0_findings"], 0)
-        self.assertEqual(universal["files_checked"] + specific["files_checked"], 16)
+        # The universal inventory grows; every new file must still pass the same gate.
+        self.assertGreaterEqual(universal["files_checked"], 11)
+        self.assertEqual(specific["files_checked"], 5)
         self.assertEqual(specific["tier_counts"]["B"], 5)
 
     def test_tier_s_round32_qwen4_leak_is_rejected(self) -> None:

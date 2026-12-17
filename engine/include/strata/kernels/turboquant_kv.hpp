@@ -201,7 +201,7 @@ STRATA_TQ_HD inline void fwht256_inplace(float* x) noexcept {
 // Stages 5..7 (stride 32, 64, 128): 16B-aligned __shared__ (zero bank conflicts)
 // -----------------------------------------------------------------------------
 
-#if defined(__HIP_DEVICE_COMPILE__) || defined(__CUDA_ARCH__)
+#if defined(__HIPCC__) || defined(__CUDACC__)
 
 template <int Stride>
 STRATA_TQ_DEV float wave32_xor_exchange(float val) noexcept {
@@ -209,14 +209,14 @@ STRATA_TQ_DEV float wave32_xor_exchange(float val) noexcept {
     // Safe RDNA3 DPP quad-perm for stride=1 (0xB1) and stride=2 (0x4E) with bound_ctrl=true.
     if constexpr (Stride == 1) {
         const int bits = __float_as_int(val);
-        return __int_as_float(__builtin_amdgcn_mov_dpp(bits, 0xB1, 0xF, 0xF, true));
+        return __int_as_float(__builtin_amdgcn_update_dpp(bits, bits, 0xB1, 0xF, 0xF, true));
     } else if constexpr (Stride == 2) {
         const int bits = __float_as_int(val);
-        return __int_as_float(__builtin_amdgcn_mov_dpp(bits, 0x4E, 0xF, 0xF, true));
+        return __int_as_float(__builtin_amdgcn_update_dpp(bits, bits, 0x4E, 0xF, 0xF, true));
     } else {
         return __shfl_xor(val, Stride, kWave32Size);
     }
-#elif defined(__HIP_DEVICE_COMPILE__)
+#elif defined(__HIPCC__)
     return __shfl_xor(val, Stride, kWave32Size);
 #else
     return __shfl_xor_sync(0xFFFFFFFFu, val, Stride, kWave32Size);
@@ -232,13 +232,13 @@ STRATA_TQ_DEV float wave32_butterfly_stage(float val, int lane) noexcept {
 STRATA_TQ_DEV float wave32_dpp_reduce_sum(float val) noexcept {
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN_WAVEFRONT_SIZE) && (__AMDGCN_WAVEFRONT_SIZE == 32)
     // Safe DPP butterfly reduction with bound_ctrl=true (inactive lanes zero-filled, never undefined).
-    val += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(val), 0xB1, 0xF, 0xF, true));
-    val += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(val), 0x4E, 0xF, 0xF, true));
+    val += wave32_xor_exchange<1>(val);
+    val += wave32_xor_exchange<2>(val);
     val += __shfl_xor(val, 4, kWave32Size);
     val += __shfl_xor(val, 8, kWave32Size);
     val += __shfl_xor(val, 16, kWave32Size);
     return val;
-#elif defined(__HIP_DEVICE_COMPILE__)
+#elif defined(__HIPCC__)
     val += __shfl_xor(val, 1, kWave32Size);
     val += __shfl_xor(val, 2, kWave32Size);
     val += __shfl_xor(val, 4, kWave32Size);
@@ -311,7 +311,7 @@ STRATA_TQ_DEV float rwht256_inverse_wave32_device(
     return val;
 }
 
-#endif  // defined(__HIP_DEVICE_COMPILE__) || defined(__CUDA_ARCH__)
+#endif  // defined(__HIPCC__) || defined(__CUDACC__)
 
 // Host-verifiable exact Wave32 Register-Butterfly FWHT simulator (d = 64, 128, 256).
 // Mirrors the exact Stages 0..4 intra-wave XOR butterfly + Stages 5..7 inter-wave LDS butterfly.

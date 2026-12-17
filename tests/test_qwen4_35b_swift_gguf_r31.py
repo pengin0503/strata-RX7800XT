@@ -35,7 +35,7 @@ class TestRound31QualityWiringAndSlimming(unittest.TestCase):
         for name, slots in (("attn_part_kernel", "32"), ("attn_part_tc_kernel", "32"),
                             ("attn_part_wmma_gfx11_kernel", "q_count")):
             block = dflash.split(name + "(", 1)[1].split("\n}\n", 1)[0]
-            self.assertIn(f"__shared__ __align__(16) float m_s[{slots}], l_s[{slots}], corr_s[{slots}]", block)
+            self.assertIn(f"__shared__ alignas(16) float m_s[{slots}], l_s[{slots}], corr_s[{slots}]", block)
             if slots == "q_count":
                 self.assertIn("constexpr int q_count = HalfQueries ? 16 : 32;", block)
         for rel in [
@@ -115,7 +115,7 @@ class TestRound31QualityWiringAndSlimming(unittest.TestCase):
             ("engine/src/core/expert_cache.cpp", "layer_knapsack_cache_enabled"),
             ("engine/src/core/verify.cpp", "is_mtp_expert_prefetch_enabled"),
             ("engine/src/core/layer_qsa_kv.inl", "kv_elastic_target"),
-            ("engine/src/mix/mix_runtime_decode.inl", "SpecProbConfig::from_env"),
+            ("engine/src/mix/mix_runtime_decode.inl", "pre_env ? *pre_env : DecodeStepEnvSnapshot::capture()"),
             ("terminal/serve/server_parts/core.py", "load_agent_harness_module"),
             ("terminal/serve/server_parts/core.py", "load_entropy_spec_coscheduler_module"),
             ("terminal/serve/server.py", "STRATA_VRAM_LEDGER"),

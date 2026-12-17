@@ -202,8 +202,8 @@ int main() {
     CHECK(arena == Bytes({5,0xcd,0xcd,0xcd,6}) && copies == 2);
     CHECK(load("odd 0 0 0 3 0 5 1 1 0 0 0 0 0 1 4 0 1 0\n", {9,0,60}, 5));
     CHECK(arena == Bytes({9,0,0,128,63}) && copies == 2);
-    // Many small aligned tensors: wrap both 256-byte upload slots repeatedly,
-    // then flush the last partial slot. Source order need not match device order.
+    // Many small aligned tensors coalesce into one upload, even when
+    // source order is the reverse of device order.
     std::string index;
     Bytes packed(32 * 35), reversed;
     for (size_t i = 0; i < packed.size(); ++i) packed[i] = (unsigned char) (i * 13 + i / 32);
@@ -215,27 +215,28 @@ int main() {
     }
     CHECK(load(index, packed, packed.size()));
     std::printf("small tensors: %zu pinned bytes, %zu uploads\n", pinned, copies);
-    CHECK(arena == reversed && pinned == 512 && copies == 5 && queue.empty());
+    CHECK(arena == reversed && pinned == 2 * 1280 && copies == 1 && queue.empty());
     // A large slot plus two contiguous 32 KiB copies reaches the
     // positional-read threshold on Linux. The same boundary tests the
     // transactional upload guarantee when the last byte is unavailable.
-    Bytes grouped(3 * 65536);
+    constexpr size_t full_slot = 1u << 20;
+    Bytes grouped(full_slot + 65536);
     for (size_t i = 0; i < grouped.size(); ++i) grouped[i] = (unsigned char)(i * 19 + i / 307);
     const std::string large_spans =
-        "anchor 0 0 0 131072 0 131072 1 1 0 0 0 0 0 0 0 0 0 0\n"
-        "first 0 0 131072 32768 131072 32768 1 1 0 0 0 0 0 0 0 0 0 0\n"
-        "last 0 0 163840 32768 163840 32768 1 1 0 0 0 0 0 0 0 0 0 0\n";
+        "anchor 0 0 0 1048576 0 1048576 1 1 0 0 0 0 0 0 0 0 0 0\n"
+        "first 0 0 1048576 32768 1048576 32768 1 1 0 0 0 0 0 0 0 0 0 0\n"
+        "last 0 0 1081344 32768 1081344 32768 1 1 0 0 0 0 0 0 0 0 0 0\n";
     CHECK(load(large_spans, grouped, grouped.size()));
     CHECK(arena == grouped && copies == 2 && queue.empty());
 #if !defined(_WIN32)
-    CHECK((hints == Hints{{0, 131072}, {131072, 65536}}));
+    CHECK((hints == Hints{{0, full_slot}}));
 #endif
     grouped.pop_back();
     err.clear();
     CHECK(!load(large_spans, grouped, grouped.size() + 1));
     CHECK(copies == 1 && err.find("short read") != std::string::npos && queue.empty());
-    CHECK(std::equal(grouped.begin(), grouped.begin() + 131072, arena.begin()));
-    CHECK(std::all_of(arena.begin() + 131072, arena.end(), [](auto x) { return x == 0xcd; }));
+    CHECK(std::equal(grouped.begin(), grouped.begin() + full_slot, arena.begin()));
+    CHECK(std::all_of(arena.begin() + full_slot, arena.end(), [](auto x) { return x == 0xcd; }));
 
     // Contiguous arena offsets cannot hide a hole in the source.
     CHECK(load("first 0 0 0 2 0 2 1 1 0 0 0 0 0 0 0 0 0 0\n"
@@ -271,13 +272,13 @@ int main() {
             combined.insert(combined.end(), source.begin() + off, source.begin() + off + 32);
         }
         CHECK(load(alternating, each, combined.size()));
-        CHECK(arena == combined && copies == 4 && pinned == 512 && queue.empty());
+        CHECK(arena == combined && copies == 1 && pinned == 2048 && queue.empty());
 #if !defined(_WIN32)
         CHECK((hints == Hints{{0, 512}, {0, 512}}));
 #endif
         fs::resize_file(dir / "embd.bin", other.size() - 1);
         CHECK(!load(alternating, each, combined.size()));
-        CHECK(copies == 3 && queue.empty() && table.all().empty());
+        CHECK(copies == 0 && queue.empty() && table.all().empty());
     }
     CHECK(fs::remove(dir / "embd.bin"));
 
@@ -296,7 +297,7 @@ int main() {
         CHECK(load("a 0 0 0 32768 0 32768 1 1 0 0 0 0 0 0 0 0 0 0\n"
                    "b 0 0 32768 32768 32768 32768 1 1 0 0 0 0 0 0 0 0 0 0\n"
                    "bf 0 1 65536 262156 65536 131078 65539 1 0 0 0 0 0 0 0 0 0 0\n", input, reference.size()));
-        CHECK(arena == reference && copies == 2 && queue.empty());
+        CHECK(arena == reference && copies == 1 && queue.empty());
     }
     // HC consumes its raw Copy immediately and must not see an unfilled
     // slot. Place a pending plain Copy on each side in one DMA batch.
@@ -329,8 +330,8 @@ int main() {
                 "second 1 0 0 4 4 4 1 1 0 0 0 0 0 0 0 0 0 0\n", src, 8));
     CHECK(!copies && queue.empty() && table.all().empty());
     // A full first slot, in contrast, must drain on second-file failure.
-    CHECK(!load("first 0 0 0 256 0 256 1 1 0 0 0 0 0 0 0 0 0 0\n"
-                "second 1 0 0 4 256 4 1 1 0 0 0 0 0 0 0 0 0 0\n", packed, 260));
+    CHECK(!load("first 0 0 0 1048576 0 1048576 1 1 0 0 0 0 0 0 0 0 0 0\n"
+                "second 1 0 0 4 1048576 4 1 1 0 0 0 0 0 0 0 0 0 0\n", Bytes(full_slot, 19), full_slot + 4));
     CHECK(copies == 1 && queue.empty() && err.find("cannot open") != std::string::npos);
     CHECK(table.all().empty() && table.report().tensors == 0 && !table.find("first"));
     // The arena is large enough for these reads, but a Copy segment is

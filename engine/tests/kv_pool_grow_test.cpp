@@ -53,6 +53,7 @@ bool VmmRange::reserve(uint64_t bytes) {
     assert(bytes == sizeof memory && pending.empty());
     base_ = (uintptr_t) memory;
     h_.assign(bytes / G, 0);
+    mapped_count_ = 0;
     std::memset(memory, 0xab, bytes);
     std::fill_n(writable, 12, false);
     maps = fills = 0;
@@ -60,14 +61,12 @@ bool VmmRange::reserve(uint64_t bytes) {
     return true;
 }
 void VmmRange::release() { assert(pending.empty()); }
-int64_t VmmRange::mapped_count() const {
-    return int64_t(std::count_if(h_.begin(), h_.end(), [](VmmChunk h) { return h != 0; }));
-}
 bool VmmRange::map_one(int64_t i, VmmChunk h) {
     trace.insert(trace.end(), {10, int(i)});
     if (i == fail_map) return false;
     assert(h && !mapped(i));
     h_[i] = h;
+    ++mapped_count_;
     ++maps;
     return true;
 }
@@ -85,6 +84,7 @@ VmmChunk VmmRange::unmap(int64_t i) {
     trace.insert(trace.end(), {40, int(i)});
     if (i == fail_unmap) return 0;
     writable[i] = false;
+    --mapped_count_;
     return std::exchange(h_[i], 0);
 }
 

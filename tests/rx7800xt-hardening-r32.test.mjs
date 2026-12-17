@@ -285,14 +285,15 @@ describe('R32-T5: radix-prefix-cache.mjs hardening & bounded memory', () => {
 });
 
 describe('R32-T5: multitask-governor.mjs hardening & bounded history', () => {
-  it('enforces bounded history cap while keeping the same history array reference', () => {
+  it('enforces bounded history with an ordered snapshot that does not grow in place', () => {
     assert.equal(DEFAULT_MAX_HISTORY_ENTRIES, 512);
     const gov = createMultitaskGovernor({ maxHistoryEntries: 5, recoveryHoldMs: 1000 });
     const histRef = gov.history;
     for (let i = 0; i < 12; i++) {
       gov.evaluate({ nowMs: i * 1000, freeRamGiB: 12, vramUsedGiB: 10, pagefileUsedGiB: 0, ioReadMBps: 0 });
     }
-    assert.equal(gov.history, histRef);
+    assert.deepEqual(histRef, []);
+    assert.notEqual(gov.history, histRef);
     assert.equal(gov.history.length, 5);
     assert.equal(gov.history[0].nowMs, 7000);
     assert.equal(gov.history[4].nowMs, 11000);

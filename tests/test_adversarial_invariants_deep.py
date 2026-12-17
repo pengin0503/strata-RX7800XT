@@ -207,6 +207,14 @@ class TestKldAndPrecisionLocks(unittest.TestCase):
         negative_fixture_lines = {
             "test_r20_pareto_arm_search.py": {'[exact_arm], extra_env={"STRATA_HC_Q8": "1"}'},
             "test_r22_abba_hardware_runner.py": {'"STRATA_HC_Q8": "1",'},
+            "test_rx7800xt_serve_adapter_invariants.py": {
+                'base_env={"STRATA_DRIVE_TEMP": "/tmp/forbidden", "STRATA_HC_Q8": "1"},'},
+            "test_rx7800xt_serve_vision_images_invariants.py": {
+                'base_env={"STRATA_DRIVE_TEMP": "/tmp/bad", "STRATA_HC_Q8": "1", "STRATA_KV_FP8": "1"},'},
+            "test_rx7800xt_serve_vram_pacer_invariants.py": {
+                '{"STRATA_HC_Q8": "1", "STRATA_KV_FP8": "1", "STRATA_DRIVE_TEMP": "/tmp/bad", "KEEP": "yes"},',
+                'vram_ledger.assert_no_forbidden_flags({"STRATA_HC_Q8": "1", "STRATA_KV_FP8": "0"})'},
+
         }
         violations: list[str] = []
         for path in _iter_top_level_tools() + sorted(CONFIGS_DIR.glob("*")):

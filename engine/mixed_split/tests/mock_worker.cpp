@@ -18,9 +18,10 @@ int main(int argc, char** argv) {
         // protect its own API transport. Simulate early loader diagnostics.
         char c = 0;
         const ssize_t n = ::read(STDIN_FILENO, &c, 1);
-        (void)::write(STDOUT_FILENO, "early-stdout\n", 13);
-        (void)::write(STDERR_FILENO, "early-stderr\n", 13);
-        return n == 0 ? 0 : 9;
+        constexpr char out[] = "early-stdout\n", err[] = "early-stderr\n";
+        const ssize_t out_n = ::write(STDOUT_FILENO, out, sizeof(out) - 1);
+        const ssize_t err_n = ::write(STDERR_FILENO, err, sizeof(err) - 1);
+        return n == 0 && out_n == sizeof(out) - 1 && err_n == sizeof(err) - 1 ? 0 : 9;
     }
     if (std::strcmp(mode, "cuda-env") == 0) {
         const char* uuid = std::getenv("CUDA_VISIBLE_DEVICES");

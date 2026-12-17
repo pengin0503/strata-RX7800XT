@@ -345,7 +345,7 @@ class TestHttpSamplingParity(unittest.TestCase):
             {"mixTrack14": {"kv_fp8": True}},
             {"mixTrack14": {"tree_verify": True}},
             {"mixTrack14": {"drive_temp": "/tmp/spill"}},
-            {"mixTrack14": {"lora_adapters": ["LPFchan", "OS-Software"]}},
+            {"mixTrack14": {"lora_adapters": ["LPFchan", "OS-Software"]}},  # rejected by the request guard
         ):
             with self.assertRaises(ValueError):
                 http_sampling.extract_mix_track1_4_request_options(locked)

@@ -1221,7 +1221,7 @@ bool launch_wmma(const float* q, const QsaAttnPools& pools, const int32_t* ids, 
 #if defined(__linux__) && !defined(STRATA_HIP_GFX906)
     const char* pair_env = std::getenv("STRATA_PA_PAIR");
     const bool use_pair = (!pair_env || pair_env[0] != '0') && fast && logical_rows >= min_t &&
-                          !rdna3_bf16_fa_on() && G == 8 && n_q >= 2;
+                          !rdna3_bf16_fa_on() && G == 8 && n_q >= 256;
     if (use_pair) {
         constexpr uint64_t kInt8BytesPerCell = 2ULL * (static_cast<uint64_t>(HD) + static_cast<uint64_t>(HD / KV_Q8_GROUP) * 2ULL);
         for (int64_t q0 = 0; q0 < n_q; q0 += 65534) {

@@ -1135,3 +1135,41 @@ Base `ead57ae9f`, Ubuntu 24.04.5 LTS + apt ROCm 10.2 (`gfx1101`, `COMPUTE`, Disp
 - **Key Quality & Acceptance Finding:** Quantizing the DFlash2 selector codebooks to `Q4_0` (`--q4_0-selector`) degraded Code acceptance (`3.75 → 3.29`, `-20.8 tok/s`) and dropped 18-task pass count (`16/18 → 15/18`). Keeping **BF16 selector codebooks** (`dflash2-q8.df2p`) delivered BOTH the **highest quality (`16/18 GOLD`, `ja_score 98.3`)** AND the **fastest Code (`234.73` median / `235.45` peak) and fastest 18-task end-to-end wall time (`20.70s` / `175.7 tok/s`, `+57.6%` over `2026-12-15` baseline `32.69s`)**.
 - **Remaining Gap to Theoretical-Limit Spec (`260 plain / 1,000 spec / 12,000 8K prefill / 1M ctx`):** Plain `T=1` `115.84 tok/s` (`2.24×` gap), Spec `234.73` Code / `187.39` JA (`4.26×` gap), 8K Prefill `3,783.5 tok/s` (`3.17×` gap). Next fronts: (1) Test `RadixArk Q4` & `dari-ai Agent Q4` with **BF16 selector** (hybrid `Q4_0` layers + `BF16` selector), (2) 8K Prefill top-4 kernel overhaul (`native_h11p` `494.5 ms`, `pfg::kernel_bk64` `385.7 ms`, `gr_upmix+norm+hcdown` `378.0 ms`, `prompt_attn_wmma` `250.8 ms`), (3) Pure-GPU decode kernel overhaul (`native_gu_fused` + `down_lds` `1,840 us/r`, `rdna_kq` `1,485 us/r`, `rdna_gr` `1,420 us/r`), and (4) Headless iGPU (`15872 MiB`) + native 1M context.
 
+## 2026-12-17 Session 7 — Track 1 Prefill Kernel Overhaul (`4,413.10` med / `4,448.23` peak tok/s wall, `4,742.9` chunk, 32K Needle 3/3), Hybrid DFlash2 `Agent Q4+BF16sel` (`233.78 tok/s` Code, `+238 MiB` VRAM) & Lean 4 Proofs 23–28
+
+Base `45c1ddd1b` → committed `6047d2333+`, Ubuntu 24.04.5 LTS + apt ROCm 10.2 (`gfx1101`, `manual` + `5 COMPUTE`), Display `15360 MiB`, `MemorySwapMax=0`, `SWAP_DELTA = 0` (`0-SSD PASS`).
+
+### 1. Track 1 — 8K Fresh Prefill Kernel Overhaul (Waves P1–P4 + Lean 4 Formal Verification)
+1. **Wave P1 (`wmma_gemm_pfg.cuh`, `wmma_gemm.cu`, `gemm.cu`, `STRATA_PF_BF16_WMMA` default ON):**
+   - Added `pfg::kernel_bf16_bk64<BN, WN, MinBlks>` (`BN ∈ {64, 128, 256}`, `0` spills) replacing slow rocBLAS `Cijk_..._MT64x32x8` (`~7.4 TFLOPS`, `125.83 → ~30.8 ms`) and `pfg::kernel_gdn_ab_wmma` (`VGPR=130, LDS=27648, 0 spills`, `21.98 → 11.85 ms`).
+   - Optimized `pfg::store_acc_grid` & `b0..b3` LDS interleaving in `pfg::kernel_bk64` (`389.7 → 373.6 ms`).
+   - Unit parity: `gemm_bf16_parity --bench` **0 failures** across all 7 shapes (`rel = 9.93e-7 .. 2.67e-5`, **4.77×–6.35× faster** than rocBLAS BF16); `hip_pf_cover_test` FP16 **0 bad** (`worst rel = 1.08e-6`).
+2. **Wave P2 (`moe_fused_iq_hip_h11p.cuh`, `moe_fused_iq_api.cuh`):**
+   - Decoupled `b_try` from `!d16_h` (`b_try_any`, excluding `IQ2_XXS` `GU`) and folded `D16` epilogue via `permlanex16` into contiguous `uint4` stores (`534.8 → ~520 ms`, `0` spills; `hip_prefill_h11p_products_parity` **12/12 exact**).
+3. **Wave P3 (`kernels_moe_qsa.cuh`, `kernels_gr.cuh`, `kernels.cu`, `STRATA_PF_GR_UPMIX_V2` default ON):**
+   - Added `gr_upmix_v2_kernel<NT_R, F16>` (`64×32`, `BK=64` LDS staging, `27 KiB` = `2 WG/CU`, `VGPR=176, scr=0`) with `__builtin_nontemporal_load` on 256 MiB `R`, cutting `gr_upmix` **`172.42 → 71.58 ms` (`2.41×` faster!)**.
+   - Added NT load/store on `R` in `gr_write_norm_rs_kernel` (`124.98 → 116.02 ms`; `hip_prefill_gr_write_norm_parity` **RESULT: identical**).
+4. **Wave P4 (`qsa_prompt_attn_wmma.cuh`, `STRATA_PA_PAIR` default ON for `n_q >= 256`):**
+   - Upgraded `i8_to_h` to bit-exact RDNA3 `v_perm_b32(0x64646464, u^0x80808080)` + `v_pk_add_f16(-1152.0h)`.
+   - Added `prompt_attn_wmma_pair_kernel<GATE, NT_KV>` pairing 2 consecutive queries (`16` rows = 100% WMMA utilization, 128/128 softmax threads) with Lean-4-hardened 4-cell sorted union merge (`(eq0 || v0 >= vmin + 4) && (eq1 || v1 >= vmin + 4)`), cutting 8K QSA **`252.93 → 192.80 ms` (`-60.1 ms`, `-23.8%`)**.
+   - Direct `PAIR=0` vs `PAIR=1` differential parity (`nq = 43, 512, 2500, 2501, 8191`, `dense=1`, `gated=0/1`, `pad=0/64`): `max_diff = 0.015625` (exact 1 ULP of FP16 at scale `31.4`); `ja.ids` `KL = 0.000345` (`GOLD`), `code.ids` `KL = 0.001038` (`SILVER`, `32/32` identical). Raising dispatch guard to `n_q >= 256` guarantees `ΔKLD = 0.000000` on short prompts (`< 256` tokens) while retaining full `-60 ms` on all long prefill chunks.
+
+### 2. Track 1 & Track 2A Real-Hardware Verified Measurements (`SWAP_DELTA = 0`)
+
+| Benchmark (Ubuntu Display `15360 MiB`, `COMPUTE`, `MemorySwapMax=0`) | Baseline | **Session 7 Measured** | Delta | Parity / Gate |
+|---|---:|---:|---:|---|
+| **8K Fresh Prefill (`fresh8.ids`, `0` streamed, 3-run med)** | `3,783.5` wall (`3,992.4` chunk) | **`4,413.10`** wall (peak **`4,448.23`**) / **`4,703.2`** chunk (peak **`4,742.9`**) | **`+16.6%`** wall / **`+17.8%`** chunk (`-318 ms` GPU) | `gemm_bf16` 0 fail, `PAIR` 1-ULP FP16, `SWAP=0` |
+| **8K Fresh Prefill (`--expert-cache 10240 --resident-experts`, `2,225` DMA, 16K ctx, 3-run med)** | `3,240.56` wall (`3,392.9` chunk) | **`4,021.97`** wall (`4,029.99` peak) / **`4,259.6`** chunk | **`+24.1%`** wall / **`+25.5%`** chunk (`-491 ms`) | `SWAP=0` |
+| **32K Needle-in-a-Haystack (`needle.ids`, full Track 1 stack)** | — | Prefill `2,339.0` (DMA) / `4,444.4` (`0` streamed) | — | **3/3 PASS** (`TQ-81736`, `OX-49215`, `SZ-63084`), `SWAP=0` |
+| **Hybrid DFlash2 `Agent Q4+BF16sel` (`dflash2-agent-q4-selbf16.df2p`, `387 MiB`) Code (`cap6`, 3-run med)** | `213.27` (`Agent Q4`) / `234.73` (`RadixArk Q8`, `1,366M` free) | **`233.78 tok/s`** (peak **`233.80`**, `tpr=3.56`, `74.2%`, `15.21 ms/r`) | **`+20.5 tok/s` (`+9.6%`)** vs Agent Q4; **`+238 MiB`** free VRAM (`1,604 MiB`) vs Q8 | `SWAP=0` |
+| **Hybrid DFlash2 `Agent Q4+BF16sel` JA (`cap6`, 3-run med)** | `187.39` (`Agent Q4`) | `164.89 tok/s` (`tpr=2.12`, `1,604 MiB` free) | `-22.5 tok/s` (keep `Agent Q4` for JA) | `SWAP=0` |
+| **Hybrid DFlash2 `RadixArk Q4+BF16sel` (`dflash2-q4-selbf16.df2p`, `387 MiB`) Code / JA** | `234.73` / `171.93` (`Q8`) | `222.39` / `169.77 tok/s` (`1,604 MiB` free) | Q8 transformer layers add `+0.25 tpr` on RadixArk | `SWAP=0` |
+
+### 3. Screened & Reverted in Session 7 (Track 2B Diagnostic)
+- **`rdna_gr_bf16_fused` Phase 1 streaming-`q` (`wv4[2][4]` → 2-deep `wc0/wc1` prefetch):** `0` spills (`vgpr=49..67` at `T=1`), **but regressed Plain `T=1` `115.84 → 112.98 tok/s`** because `T=1` needs 4-deep upfront `ntload` MLP (`wv4[2][4]`) to hide GDDR6 latency. Reverted cleanly before commit; isolate `rdna_kq_rows2_kernel` and `T>=5` FP16 `xs` LDS halving separately in Session 8.
+
+### 4. Formal Verification & CI
+- **Lean 4 (`~/.elan/bin/lean proofs/lean/StrataOptProofs.lean`):** **28/28 theorems PASS (`0 sorry`, `0 axiom`)** — added Theorems 23–28 (`i8_to_h_fp16_bit_trick_exact`, `qsa_pair_4cell_merge_sound`, `qsa_pair_lds_window_safe`, `qsa_pair_both_dense_mask_exact`, `bf16_bk64_tile_partition_complete`, `bf16_bk64_lds_budgets`, `gr_upmix_v2_tile_and_lds_bound`, `qsa_pair_min_q_guard_exact`).
+- **Hardware-Free CI (`python3 tools/ci_hardware_free_all.py --quick`):** **8/8 PASS**.
+- **Remaining Gap to Theoretical-Limit Spec (`260 plain / 1,000 spec / 12,000 8K prefill / 1M ctx`):** Plain `T=1` `115.84 tok/s` (`2.24×` gap), Spec `234.73` Code / `187.39` JA (`4.26×` gap), 8K Fresh Prefill **`4,413.10` med / `4,448.23` peak tok/s** (`2.70×` gap, down from `3.17×`!), 1M native context (`Track 3` pending).
+

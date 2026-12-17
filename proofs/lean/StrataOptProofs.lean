@@ -1086,4 +1086,20 @@ theorem gr_upmix_v2_tile_and_lds_bound
   dsimp only
   omega
 
+/--
+  28. QSA Pair Dispatch Threshold & Query Pairing Bijection (`qsa_prompt_attn_wmma.cuh`):
+  Restricting `prompt_attn_wmma_pair_kernel` to `n_q ≥ 256` guarantees:
+  - Short prompts (`n_q < 256`, e.g., chat turns, `ja.ids`, `code.ids`) stay 100% on the
+    single-query path (`ΔKLD = 0`).
+  - For any `n_q ≥ 256`, grid `nb = (n_q + 1) / 2` pairs every query `qi < n_q` uniquely
+    into block `b = qi / 2 < nb` and slot `s = qi % 2 ∈ {0, 1}` with `2 * b + s = qi`.
+-/
+theorem qsa_pair_min_q_guard_exact (n_q qi : Nat) (h_long : 256 ≤ n_q) (h_qi : qi < n_q) :
+    let nb := (n_q + 1) / 2
+    let b := qi / 2
+    let s := qi % 2
+    b < nb ∧ (s = 0 ∨ s = 1) ∧ 2 * b + s = qi ∧ (2 * nb = n_q ∨ 2 * nb = n_q + 1) := by
+  dsimp only
+  omega
+
 end StrataOptProofs

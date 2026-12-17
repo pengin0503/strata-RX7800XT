@@ -41,6 +41,7 @@
 #include "strata/qwen35/expert_info.hpp"
 #include "strata/qwen35/hybrid_fit.hpp"
 #include "q36_kernels.cuh"
+#include "q36_host_alloc.hpp"
 #if defined(STRATA_Q36_CPU_POOL)
 #include "strata/kernels/cpu/native_expert.hpp"
 #include "strata/kernels/cpu/pool.hpp"

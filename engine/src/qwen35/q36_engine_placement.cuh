@@ -399,12 +399,7 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
     bool pinned = host > 0 && pin_safe && cudaHostAlloc((void**) &arena, host, cudaHostAllocDefault) == cudaSuccess;
     if (host > 0 && !pinned) {
         if (pin_safe) (void) cudaGetLastError();
-#if defined(_WIN32)
-        arena = (uint8_t*) std::malloc(host);
-#else
-        void* aligned_arena = nullptr;
-        if (posix_memalign(&aligned_arena, 64, host) == 0) arena = (uint8_t*) aligned_arena;
-#endif
+        arena = static_cast<uint8_t*>(strata::qwen35::host_alloc64(host));
         if (!arena) {
             err = "no host memory for the experts (" + std::to_string(host >> 20) + " MiB)";
             return false;
@@ -529,16 +524,7 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
         CK(cudaHostAlloc((void**) &E.cpu_chk, T_hy * Kp * N * 4, cudaHostAllocDefault));   // rows to compare bit for bit
     if (!alloc_vram((void**) &E.ecpu, T_hy * Kp * N * 4, "expert scratch (E.ecpu)")) return false;
     if (!alloc_vram((void**) &E.d_miss, T_hy * Kp * 4, "expert misses (E.d_miss)")) return false;
-#if defined(_WIN32)
-    E.acts = (uint8_t*) std::malloc(T_hy * C::kNativeActBytes + 64);
-#else
-    void* aligned_acts = nullptr;
-    if (posix_memalign(&aligned_acts, 64, (size_t) T_hy * C::kNativeActBytes + 64) == 0) {
-        E.acts = (uint8_t*) aligned_acts;
-    } else {
-        E.acts = nullptr;
-    }
-#endif
+    E.acts = static_cast<uint8_t*>(strata::qwen35::host_alloc64(T_hy * C::kNativeActBytes + 64));
     if (!E.acts) {
         err = "no host memory for native expert activations";
         return false;

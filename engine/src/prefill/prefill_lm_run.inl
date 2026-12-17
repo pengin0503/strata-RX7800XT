@@ -193,6 +193,24 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
     const bool lm_dense = DenseQsa::enabled(m.device, !m.pp && LB == 0 && LE == L, lm_select_old);
     DenseQsa dense_qsa;
     const bool lm_prompt_attn_old = env_cfg::prompt_attn_old();
+    int lm_page_wave = -1, lm_query_suffix = -1;
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+    const int lm_page_asked = moe_metadata_mode(std::getenv("STRATA_PF_SWIFT_LM_QSA_PAGE_WAVE"));
+    const int lm_suffix_asked = moe_metadata_mode(std::getenv("STRATA_PF_SWIFT_LM_QSA_QUERY_SUFFIX"));
+    if ((lm_page_asked >= 0 || lm_suffix_asked >= 0) && lm_dense && !lm_prompt_attn_old && !m.kv_paged &&
+        !multi && !given_super && !next_ && !hand_in_ && !remote_prefill() && !std::getenv("STRATA_QSA_STAT") &&
+        strata::kernels::cpu::is_swift_iq3_xxs(lay, g) && moe_metadata_gfx1101()) {
+        lm_page_wave = lm_page_asked;
+#if defined(STRATA_WMMA_GFX11)
+        if (!m.f16_io && !m.mixed_bf_lo && !std::getenv("STRATA_COLD_TRACE"))
+            lm_query_suffix = lm_suffix_asked;
+#endif
+    }
+#endif
+    const bool lm_qsa_probe = (lm_page_wave >= 0 || lm_query_suffix >= 0 || lb.qsa_rope_mode >= 0) &&
+        moe_metadata_mode(std::getenv("STRATA_PF_KV_AB_PROBE")) == 1;
+    uint64_t lm_rope_chunks = 0, lm_rope_rows = 0;
+    QsaRopeUse lm_rope_use;
     const bool lm_group_gather = env_cfg::prefill_group_gather();
     const bool lm_stream_ahead = stream_ahead_enabled();
     int lm_csr_mode = -1;
@@ -323,6 +341,9 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
         const std::vector<LmSub>& subs = supers[sci];
         int64_t Sn = 0;
         for (const LmSub& sb : subs) Sn = std::max(Sn, sb.t0 + sb.T);
+        QsaRopeChunk lm_angles;
+        bool try_lm_angles = lb.qsa_rope_angles && !multi && !given_super &&
+            swift_lm_rope_covers(subs, segs[0].pos0, segs[0].n, Sn);
 #if defined(STRATA_HAVE_DFLASH2)
         const int64_t super_pos = segs[0].pos0 + subs[0].c0;
         const int64_t tap_s0 = tap_on ? std::min<int64_t>(Sn, std::max<int64_t>(0, tap_first_ - super_pos)) : Sn;
@@ -594,15 +615,51 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                                               *wikn = need(v, "indexer.k_norm.weight", err);
                         if (!wq || !wk || !wv || !wo || !wik || !wiq || !wqn || !wkn || !wiqn || !wikn) return false;
                         pt.mark(kPfQsa, cs);
-                        if (!native_proj(m.gemm, wk, m.mixed_h, m.Kc, T, v.name("attn_k.weight"), err)) return false;
-                        if (!native_proj(m.gemm, wv, m.mixed_h, m.Vc, T, v.name("attn_v.weight"), err)) return false;
-                        if (!native_proj(m.gemm, wq, m.mixed_h, m.Qf, T, v.name("attn_q.weight"), err)) return false;
-                        if (!bf16_proj(m.gemm, wik, m.mixed_bf, m.idx_raw, T, v.name("indexer.k_proj.weight"), err, 0, m.mixed_bf_lo)) return false;
+                        if (!native_proj(m.gemm, wk, m.mixed_h, m.Kc, T, ProjectionName(v, "attn_k.weight"), err)) return false;
+                        if (!native_proj(m.gemm, wv, m.mixed_h, m.Vc, T, ProjectionName(v, "attn_v.weight"), err)) return false;
+                        if (!native_proj(m.gemm, wq, m.mixed_h, m.Qf, T, ProjectionName(v, "attn_q.weight"), err)) return false;
+                        if (!bf16_proj(m.gemm, wik, m.mixed_bf, m.idx_raw, T, ProjectionName(v, "indexer.k_proj.weight"), err, 0, m.mixed_bf_lo)) return false;
                         const int64_t identity_rows = lm_dense ? qsa_dense_batches(m.score_slab, step_host, T, m.cap) : 0;
                         const bool all_dense = identity_rows == T;
-                        if (!all_dense && !bf16_proj(m.gemm, wiq, m.mixed_bf, m.q_idx, T, v.name("indexer.q_proj.weight"), err, 0, m.mixed_bf_lo)) return false;
+                        auto query = qsa_query_span(p0, T, all_dense ? T : 0, N, kIdxQW);
+                        if (!all_dense) {
+                            bool query_projected = false;
+#if defined(STRATA_USE_HIP) && defined(STRATA_WMMA_GFX11) && defined(__linux__)
+                            const int64_t dead = swift_lm_query_skip(1, T, identity_rows, lm_query_suffix >= 0);
+                            if (dead && m.mixed_bf && m.q_idx && wiq->resident && wiq->data &&
+                                wiq->kind == core::WeightKind::Bf16InF32 && !wiq->hc_fp16 && !wiq->q8_scale &&
+                                wiq->ne0 == N && wiq->ne1 == kIdxQW && wiq->elements == N * kIdxQW &&
+                                wiq->bytes == N * kIdxQW * sizeof(uint16_t)) {
+                                const auto requested = qsa_query_span(p0, T, lm_query_suffix == 1 ? dead : 0, N, kIdxQW);
+                                query_projected = strata_wmma_qsa_query_bf16(m.mixed_bf + requested.x0,
+                                    (const uint16_t*) wiq->data, m.q_idx + requested.q0, requested.rows, cs);
+                                if (query_projected) query = requested;
+                                if (lm_qsa_probe)
+                                    std::fprintf(stderr, "strata prefill: Swift LM QSA suffix mode=%d layer=%lld pos=%lld rows=%lld ran=%d projected=%lld\n",
+                                        lm_query_suffix, (long long) l, (long long) p0, (long long) T,
+                                        int(query_projected), (long long) query.rows);
+                            }
+#endif
+                            if (!query_projected && !bf16_proj(m.gemm, wiq, m.mixed_bf, m.q_idx, T,
+                                    ProjectionName(v, "indexer.q_proj.weight"), err, 0, m.mixed_bf_lo)) return false;
+                        }
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+                        if (try_lm_angles && lm_qsa_fuse_nr) {
+                            try_lm_angles = false;
+                            const int64_t origin = segs[0].pos0 + subs[0].c0;
+                            if (enqueue_qsa_rope_chunk(lb.qsa_rope_angles, origin, Sn, strata::kernels::rope_scaling(), cs)) {
+                                lm_angles = {lb.qsa_rope_angles, origin, Sn};
+                                ++lm_rope_chunks;
+                                lm_rope_rows += uint64_t(Sn);
+                            }
+                        }
+#else
+                        (void) try_lm_angles;
+#endif
                         if (lm_qsa_fuse_nr) {
-                            rms_rope_rows(m.Kc, 512, 256, m.Kc, 512, (const float*) wkn->data, T, 2, 256, EPS, p0, strata::kernels::rope_scaling(), cs);
+                            const auto path = rms_rope_rows(m.Kc, 512, 256, m.Kc, 512, (const float*) wkn->data,
+                                T, 2, 256, EPS, p0, strata::kernels::rope_scaling(), cs, lm_angles);
+                            if (lm_qsa_probe && lb.qsa_rope_mode >= 0) lm_rope_use.note(path, T * 2);
                         } else {
                             rms_rows(m.Kc, (const float*) wkn->data, T * 2, 256, 256, EPS, cs);
                             rope(m.Kc, T, 2, 256, 512, p0, strata::kernels::rope_scaling(), cs);
@@ -627,10 +684,16 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                             pt.mark(kPfQsa, cs);
                         }
                         run_qsa_kv_append(m, st, s, T, p0, staged, cs);
-                        run_qsa_query_prep(m, st, wqn, wiqn, T, p0, cs, qsa_query_span(p0, T, all_dense ? T : 0, N, kIdxQW));
+                        run_qsa_query_prep(m, st, wqn, wiqn, T, p0, cs, query, lm_angles,
+                                           lm_qsa_probe && lb.qsa_rope_mode >= 0 ? &lm_rope_use : nullptr);
                         if (!run_qsa_indexer_append(m, st, s, wikn, T, p0, cs, pt, err, {step_host, step_dev})) return false;
                         pt.mark(kPfQsaSel, cs);
-                        dense_qsa.emit(m, s, step_dev, identity_rows);
+                        const bool wave_eligible = qsa_prefill_wave_requested(lm_page_wave, T, lm_prompt_attn_old) &&
+                            !m.kv_paged && st.kv_int8 && !st.kv_rot && !st.kv_hybrid && !st.kv_q4 &&
+                            !st.host.cold.active() && s.page_size == 4 && s.idx_block == 4 && s.idx_top_k == 2048 &&
+                            m.cap == 2051;
+                        const auto dense_plan = swift_lm_dense_plan(lm_page_wave, T, identity_rows, wave_eligible);
+                        dense_qsa.emit(m, s, step_dev, dense_plan.before());
                         for (int64_t next = identity_rows; next < T;) {
                             const int64_t q0 = next;
                             const auto tile = qsa_score_batch(m.score_slab, step_host, T, q0);
@@ -655,11 +718,27 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                             if (!run_qsa_paged_attn(m, st, s, T, p0, 0, old_attn, lm_qsa_fuse_gate, false, cs, err, {step_host, step_dev})) return false;
                             pt.mark(kPfQsa, cs);
                         } else {
-                            const bool gated = !old_attn && !st.kv_rot && !st.kv_hybrid && lm_qsa_fuse_gate &&
-                                               strata::kernels::qsa_prompt_attn_batch_gated(m.q, pools, m.sel_ids, step_dev, m.cap, s,
-                                                                                            m.Qf, m.attn_h, ZV, T, cs);
-                            if (!gated && (old_attn || !strata::kernels::qsa_prompt_attn_batch(m.q, pools, m.sel_ids, step_dev, m.cap, s,
-                                                                                                m.attn, T, cs)))
+                            const bool gate_asked = !old_attn && !st.kv_rot && !st.kv_hybrid && lm_qsa_fuse_gate;
+                            const bool wave_ran = wave_eligible && strata::kernels::qsa_prompt_attn_page_wave(
+                                m.q, pools, m.sel_ids, step_dev, m.cap, s, gate_asked ? nullptr : m.attn, T, cs,
+                                lm_page_wave, gate_asked ? m.Qf : nullptr, gate_asked ? m.attn_h : nullptr, gate_asked ? ZV : 0);
+                            // The selector slab aliases other temporaries.
+                            // Never send a deferred prefix to stock attention.
+                            dense_qsa.emit(m, s, step_dev, dense_plan.rebuild(wave_ran));
+                            if (wave_eligible && lm_qsa_probe) {
+                                const int64_t omitted = dense_plan.omitted(wave_ran);
+                                uint64_t words = 0;
+                                for (int64_t r = 0; r < omitted; ++r)
+                                    words += uint64_t(step_host[size_t(r) * step_words + strata::kernels::kStepNKv]);
+                                std::fprintf(stderr, "strata prefill: Swift LM QSA page wave mode=%d layer=%lld pos=%lld rows=%lld ran=%d omitted=%lld id_words=%llu\n",
+                                    lm_page_wave, (long long) l, (long long) p0, (long long) T, int(wave_ran),
+                                    (long long) omitted, (unsigned long long) words);
+                            }
+                            const bool gated = gate_asked && (wave_ran ||
+                                strata::kernels::qsa_prompt_attn_batch_gated(m.q, pools, m.sel_ids, step_dev, m.cap, s,
+                                                                           m.Qf, m.attn_h, ZV, T, cs));
+                            if (!wave_ran && !gated && (old_attn ||
+                                !strata::kernels::qsa_prompt_attn_batch(m.q, pools, m.sel_ids, step_dev, m.cap, s, m.attn, T, cs)))
                                 for (int64_t q0 = 0; q0 < T; q0 += m.attn_batch) {
                                     const int64_t nb = std::min(m.attn_batch, T - q0);
                                     strata::kernels::qsa_decode_attn_batch(m.q + q0 * kQW, pools, m.sel_ids + q0 * m.cap,
@@ -670,7 +749,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                             pt.mark(kPfQsa, cs);
                             if (!gated) gate_attn(m.attn, m.Qf, m.attn_h, T, cs);
                         }
-                        if (!native_proj(m.gemm, wo, m.attn_h, m.bo, T, v.name("attn_output.weight"), err)) return false;
+                        if (!native_proj(m.gemm, wo, m.attn_h, m.bo, T, ProjectionName(v, "attn_output.weight"), err)) return false;
                     } else {
                         const core::WeightRef *wr = need(v, "ffn_gate_inp.weight", err),
                                               *wgi = need(v, "ffn_gate_inp_shexp.weight", err),
@@ -679,7 +758,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                                               *wsd = need(v, "ffn_down_shexp.weight", err);
                         if (!wr || !wgi || !wsg || !wsu || !wsd) return false;
                         pt.mark(kPfRouter, cs);
-                        if (!bf16_proj(m.gemm, wr, m.mixed_bf, m.logits, T, v.name("ffn_gate_inp.weight"), err, 0, m.mixed_bf_lo)) return false;
+                        if (!bf16_proj(m.gemm, wr, m.mixed_bf, m.logits, T, ProjectionName(v, "ffn_gate_inp.weight"), err, 0, m.mixed_bf_lo)) return false;
 #if defined(STRATA_USE_HIP) && defined(__linux__)
                         if (lm_byte_ids)
                             moe_route_swift_bytes(m.logits, reinterpret_cast<uint8_t*>(router_ids) + t0 * K,
@@ -689,7 +768,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                             route(m.logits, router_ids + t0 * K, router_weights + t0 * K, T, m.g->n_expert, cs);
                         if (!native_shared_gate_up(m.gemm, wsg, wsu, m.mixed_h, m.sgate, m.sup, m.sh_h,
                                                    T, v, cs, err, l, p0)) return false;
-                        if (!native_proj(m.gemm, wsd, m.sh_h, m.shared, T, v.name("ffn_down_shexp.weight"), err)) return false;
+                        if (!native_proj(m.gemm, wsd, m.sh_h, m.shared, T, ProjectionName(v, "ffn_down_shexp.weight"), err)) return false;
                         if (wgi->kind != core::WeightKind::Bf16InF32) { err = "prefill: shared gate is not BF16"; return false; }
                         m.gemm.bf16(m.mixed_bf, (const uint16_t*) wgi->data, m.sg, T, 1, N);
                         if (m.mixed_bf_lo) m.gemm.bf16(m.mixed_bf_lo, (const uint16_t*) wgi->data, m.sg, T, 1, N, 0, 1.0f);
@@ -778,6 +857,11 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
         std::fprintf(stderr, "strata prefill: Swift MMQ identity mode=%d path=lm launches=%d entries=%zu\n",
                      mmq_identity_mode, int(mmq_identity.written),
                      mmq_identity.written ? mmq_ids_rows(size_t(m.T)) : size_t(0));
+    if (lm_qsa_probe && lb.qsa_rope_mode >= 0)
+        std::fprintf(stderr, "strata prefill: Swift LM QSA RoPE mode=%d scratch=%d supers=%llu produced=%llu heads=%lld reused=%lld\n",
+                     lb.qsa_rope_mode, int(lb.qsa_rope_angles != nullptr),
+                     (unsigned long long) lm_rope_chunks, (unsigned long long) lm_rope_rows,
+                     (long long) lm_rope_use.heads, (long long) lm_rope_use.reused);
     dense_qsa.report();
     report_qsa_score_slab(m.score_slab, qsa_score_tiles, qsa_score_peak_pitch);
     if (m.kv_paged) {

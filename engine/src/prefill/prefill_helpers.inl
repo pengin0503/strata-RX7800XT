@@ -63,12 +63,14 @@ HcReq8ScratchTable& hc_req8_scratch_table() {
     return table;
 }
 ColdTrace g_cold;
-bool native_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* X, float* Y, int64_t T, const std::string& name,
+using ProjectionName = ProjectionLabel<core::LayerView>;
+
+bool native_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* X, float* Y, int64_t T, const ProjectionName& name,
                  std::string& err, int64_t ldy = 0, int64_t ldx = 0, int64_t* pfg_ld = nullptr) {
-    if (!w->native_data) { err = "prefill: " + name + " has no native GGUF blocks (run with --native)"; return false; }
+    if (!w->native_data) { err = "prefill: " + name.diagnostic() + " has no native GGUF blocks (run with --native)"; return false; }
     const bool ct = g_cold.begin();
     gm.native(X, w->native_type, w->native_data, Y, T, w->ne1, w->ne0, ldy, 0.0f, ldx, pfg_ld);
-    if (ct) g_cold.end("native", name, T, w->ne1, w->ne0);
+    if (ct) g_cold.end("native", name.diagnostic(), T, w->ne1, w->ne0);
     return true;
 }
 // Materialize gate/up only on the reference path. Down and the shared
@@ -94,19 +96,19 @@ bool native_shared_gate_up(Gemm& gm, const core::WeightRef* gate, const core::We
         return true;
     }
 #endif
-    if (!native_proj(gm, gate, x, gtmp, t, v.name("ffn_gate_shexp.weight"), err, 0, 0,
+    if (!native_proj(gm, gate, x, gtmp, t, ProjectionName(v, "ffn_gate_shexp.weight"), err, 0, 0,
                      control_ld ? &gate_ld : nullptr)) return false;
-    if (!native_proj(gm, up, x, utmp, t, v.name("ffn_up_shexp.weight"), err, 0, 0,
+    if (!native_proj(gm, up, x, utmp, t, ProjectionName(v, "ffn_up_shexp.weight"), err, 0, 0,
                      control_ld ? &up_ld : nullptr)) return false;
     swiglu_pair(gtmp, utmp, h, t, stream);
     if (control_ld && control_ld == gate_ld && control_ld == up_ld) receipt(0, control_ld);
     return true;
 }
 
-bool bf16_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* X, float* Y, int64_t T, const std::string& name,
+bool bf16_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* X, float* Y, int64_t T, const ProjectionName& name,
                std::string& err, int64_t ldy = 0, const uint16_t* X_lo = nullptr, int64_t ldx = 0,
                void* stream = nullptr, bool x_f16 = false) {
-    if (w->kind != core::WeightKind::Bf16InF32 || !w->data || w->hc_fp16) { err = "prefill: " + name + " is not a resident BF16 tensor"; return false; }
+    if (w->kind != core::WeightKind::Bf16InF32 || !w->data || w->hc_fp16) { err = "prefill: " + name.diagnostic() + " is not a resident BF16 tensor"; return false; }
     const uint16_t* wb = (const uint16_t*) w->data;
     std::unique_lock<std::mutex> scratch_lock;
     if (w->q8_scale != nullptr) {
@@ -137,7 +139,7 @@ bool bf16_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* X, float* Y, 
     }
     const bool ct = g_cold.begin();
     gm.bf16(X, wb, Y, T, w->ne1 > 0 ? w->ne1 : 1, w->ne0, ldy, 0.0f, ldx, x_f16);
-    if (ct) g_cold.end("bf16", name, T, w->ne1, w->ne0);
+    if (ct) g_cold.end("bf16", name.diagnostic(), T, w->ne1, w->ne0);
     if (X_lo) gm.bf16(X_lo, wb, Y, T, w->ne1 > 0 ? w->ne1 : 1, w->ne0, ldy, 1.0f);
     return true;
 }
@@ -436,9 +438,9 @@ bool run_gdn_mixer(ImplT& m, const core::ModelGeometry& g, const core::LayerView
     pt.mark(kPfGdn, cs);
     float* state = gdn_state_base + (size_t) (gdn_index - gdn_ord0) * gdn_floats;
     float* conv = state + (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
-    if (!native_proj(m.gemm, wqkv, m.mixed_h, m.qkv, T, v.name("attn_qkv.weight"), err)) return false;
+    if (!native_proj(m.gemm, wqkv, m.mixed_h, m.qkv, T, ProjectionName(v, "attn_qkv.weight"), err)) return false;
     if ((!kva_state_only || kva_gdn_norm) &&
-        !native_proj(m.gemm, wg, m.mixed_h, m.z, T, v.name("attn_gate.weight"), err)) return false;
+        !native_proj(m.gemm, wg, m.mixed_h, m.z, T, ProjectionName(v, "attn_gate.weight"), err)) return false;
     bool paired_ab = false;
 #if defined(STRATA_USE_HIP) && defined(__linux__)
     if (N == 2048 && HV == 32 && !m.f16_io && !m.mixed_bf_lo &&
@@ -455,8 +457,8 @@ bool run_gdn_mixer(ImplT& m, const core::ModelGeometry& g, const core::LayerView
     }
 #endif
     if (!paired_ab) {
-        if (!bf16_proj(m.gemm, wa, m.mixed_bf, m.ab, T, v.name("ssm_alpha.weight"), err, 2 * HV, m.mixed_bf_lo)) return false;
-        if (!bf16_proj(m.gemm, wb, m.mixed_bf, m.ab + HV, T, v.name("ssm_beta.weight"), err, 2 * HV, m.mixed_bf_lo)) return false;
+        if (!bf16_proj(m.gemm, wa, m.mixed_bf, m.ab, T, ProjectionName(v, "ssm_alpha.weight"), err, 2 * HV, m.mixed_bf_lo)) return false;
+        if (!bf16_proj(m.gemm, wb, m.mixed_bf, m.ab + HV, T, ProjectionName(v, "ssm_beta.weight"), err, 2 * HV, m.mixed_bf_lo)) return false;
     }
     pt.mark(kPfGdnConv, cs);
     const GdnGateWork work{m.ab, (const float*) wdt->data, (const float*) wsa->data, m.gate, m.beta};
@@ -524,7 +526,7 @@ bool run_gdn_mixer(ImplT& m, const core::ModelGeometry& g, const core::LayerView
     }
     pt.mark(kPfGdnOut, cs);
     if (!kva_state_only)
-        if (!native_proj(m.gemm, wo, m.y_h, m.bo, T, v.name("ssm_out.weight"), err, 0, ld_y)) return false;
+        if (!native_proj(m.gemm, wo, m.y_h, m.bo, T, ProjectionName(v, "ssm_out.weight"), err, 0, ld_y)) return false;
     return true;
 }
 

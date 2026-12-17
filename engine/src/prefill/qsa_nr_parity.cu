@@ -1,6 +1,6 @@
 // src/prefill/qsa_nr_parity.cu - the QSA layer's fused norm + rope (rms_rope_rows, STRATA_QSA_FUSE_NR) against the chain it
 // replaces (split_q + rms_rows + rope), compared BIT FOR BIT over the whole output, for the three uses in the prompt path:
-//   query   Qf [T, 24, 512] -> q [T, 24, 256]            (split, norm, rotate)
+//   query   Qf [T, H, 2*D] -> q [T, H, D]            (split, norm, rotate)
 //   key     Kc [T, 2, 256] in place                        (norm, rotate)
 //   indexer q_idx [T, 4, 128] with row stride 512, in place (norm, rotate)
 // Every output element is checked (not a sample), the output buffers are poisoned with NaN first, and T runs through
@@ -58,6 +58,55 @@ size_t diffs(const std::vector<float>& a, const std::vector<float>& b, size_t& f
         }
     }
     return n;
+}
+
+bool legacy_split_gate_parity() {
+    constexpr int64_t H = strata::core::kCompiledGeometry.n_head;
+    constexpr int64_t D = strata::core::kCompiledGeometry.head_dim;
+    constexpr int64_t W = H * D, Guard = 512 * 64;
+    for (const int64_t rows : {1, 3, 7}) for (const int64_t pad : {0, 73}) {
+        const int64_t stride = W + pad;
+        // Allocate enough extra memory that the historical 24-head
+        // overrun on the 16-head profile is caught by canaries, not a hang.
+        std::vector<float> qf(size_t(2 * rows * W + Guard), 17.0f), q0(size_t(rows * W + Guard), -53.0f);
+        std::vector<float> a(size_t(rows * W + Guard), 4.0f);
+        std::vector<uint16_t> out(size_t(rows * stride + Guard), 0x7d5bu);
+        for (int64_t t = 0; t < rows; ++t) for (int64_t h = 0; h < H; ++h)
+            for (int64_t d = 0; d < D; ++d) {
+                const int64_t i = (t * H + h) * D + d;
+                qf[(t * H + h) * 2 * D + d] = float(i % 159) - 75.0f;
+                qf[(t * H + h) * 2 * D + D + d] = 0.0f;
+                if (i % 3 == 0) a[size_t(i)] = -2.0f;
+            }
+        auto* dqf = dalloc<float>(qf.size());
+        auto* da = dalloc<float>(a.size());
+        auto* dq = dalloc<float>(q0.size());
+        auto* dg = dalloc<uint16_t>(out.size());
+        const bool up = ck(cudaMemcpy(dqf, qf.data(), qf.size() * 4, cudaMemcpyHostToDevice), "legacy qf") &&
+            ck(cudaMemcpy(da, a.data(), a.size() * 4, cudaMemcpyHostToDevice), "legacy a") &&
+            ck(cudaMemcpy(dq, q0.data(), q0.size() * 4, cudaMemcpyHostToDevice), "legacy q poison") &&
+            ck(cudaMemcpy(dg, out.data(), out.size() * 2, cudaMemcpyHostToDevice), "legacy gate poison");
+        if (!up) return false;
+        strata::prefill::split_q(dqf, dq, rows, nullptr);
+        strata::prefill::gate_attn(da, dqf, dg, rows, nullptr, pad ? stride : 0);
+        if (!ck(cudaDeviceSynchronize(), "legacy QSA fallback")) return false;
+        const auto q1 = download(dq, q0.size());
+        const auto g1 = download(dg, out.size());
+        (void) cudaFree(dqf); (void) cudaFree(da); (void) cudaFree(dq); (void) cudaFree(dg);
+        for (int64_t t = 0; t < rows; ++t) for (int64_t h = 0; h < H; ++h)
+            for (int64_t d = 0; d < D; ++d) {
+                const int64_t i = (t * H + h) * D + d;
+                q0[size_t(i)] = qf[(t * H + h) * 2 * D + d];
+                // sigmoid(+0) is exactly 1/2: exact FP16 -1 or +2.
+                out[size_t(t * stride + h * D + d)] = i % 3 == 0 ? 0xbc00u : 0x4000u;
+            }
+        if (q1 != q0 || g1 != out) {
+            std::fprintf(stderr, "legacy QSA fallback heads=%lld rows=%lld padding=%lld crossed layout\n",
+                         (long long) H, (long long) rows, (long long) pad);
+            return false;
+        }
+    }
+    return true;
 }
 
 #if defined(STRATA_WMMA_GFX11) && defined(STRATA_USE_HIP) && defined(__linux__)
@@ -319,6 +368,11 @@ int main(int argc, char** argv) {
     if (argc > 1 && std::string(argv[1]) == "--shared-angles") return shared_angles_parity();
     if (argc > 1 && std::string(argv[1]) == "--draft-rows") return draft_rows_parity();
 #endif
+    if (!legacy_split_gate_parity()) return 1;
+    if (argc > 1 && std::string(argv[1]) == "--legacy-layout") {
+        std::puts("QSA legacy fallback layout PASS");
+        return 0;
+    }
     const bool bench = argc > 1 && std::string(argv[1]) == "--bench";
     const bool pair = argc > 1 && std::string(argv[1]) == "--pair-reload";
     if (pair) {
@@ -334,8 +388,11 @@ int main(int argc, char** argv) {
     }
     const strata::kernels::RopeScaling& rs = strata::kernels::rope_scaling();
     const int64_t TMAX = 8191;
+    constexpr int64_t Heads = strata::core::kCompiledGeometry.n_head;
+    constexpr int64_t HeadDim = strata::core::kCompiledGeometry.head_dim;
+    constexpr int64_t W = Heads * HeadDim, Full = 2 * W;
     std::mt19937 rng(12345);
-    std::vector<float> hqf((size_t) TMAX * 24 * 512), hk((size_t) TMAX * 512), hqi((size_t) TMAX * 512), wq(256), wk(256), wi(128);
+    std::vector<float> hqf((size_t) TMAX * Full), hk((size_t) TMAX * 512), hqi((size_t) TMAX * 512), wq(256), wk(256), wi(128);
     fill(hqf, rng, 2.0f);
     fill(hk, rng, 3.0f);
     fill(hqi, rng, 1.5f);
@@ -343,9 +400,9 @@ int main(int argc, char** argv) {
     for (float& x : wk) x = 0.5f + std::abs(std::normal_distribution<float>(0.0f, 1.0f)(rng));
     for (float& x : wi) x = 0.5f + std::abs(std::normal_distribution<float>(0.0f, 1.0f)(rng));
     // a few rows with large and tiny magnitudes, and an all-zero row (rsqrt(eps))
-    for (int d = 0; d < 256; ++d) { hqf[(size_t) 3 * 24 * 512 + 512 * 5 + d] = 0.0f; hqf[(size_t) 4 * 24 * 512 + d] *= 1e4f; hk[(size_t) 7 * 512 + d] *= 1e-6f; }
+    for (int d = 0; d < 256; ++d) { hqf[(size_t) 3 * Full + 512 * 5 + d] = 0.0f; hqf[(size_t) 4 * Full + d] *= 1e4f; hk[(size_t) 7 * 512 + d] *= 1e-6f; }
     float *dqf = dalloc<float>(hqf.size()), *dk0 = dalloc<float>(hk.size()), *dk1 = dalloc<float>(hk.size()),
-          *dq0 = dalloc<float>((size_t) TMAX * 24 * 256), *dq1 = dalloc<float>((size_t) TMAX * 24 * 256),
+          *dq0 = dalloc<float>((size_t) TMAX * W), *dq1 = dalloc<float>((size_t) TMAX * W),
           *di0 = dalloc<float>(hqi.size()), *di1 = dalloc<float>(hqi.size()), *dwq = dalloc<float>(256), *dwk = dalloc<float>(256),
           *dwi = dalloc<float>(128);
     ck(cudaMemcpy(dqf, hqf.data(), hqf.size() * 4, cudaMemcpyHostToDevice), "up");
@@ -359,21 +416,21 @@ int main(int argc, char** argv) {
     for (int64_t T : Ts) {
         for (int64_t p0 : P0s) {
             // old chain
-            ck(cudaMemset(dq0, 0xff, (size_t) T * 24 * 256 * 4), "poison");
-            ck(cudaMemset(dq1, 0xff, (size_t) T * 24 * 256 * 4), "poison");
+            ck(cudaMemset(dq0, 0xff, (size_t) T * W * 4), "poison");
+            ck(cudaMemset(dq1, 0xff, (size_t) T * W * 4), "poison");
             ck(cudaMemcpy(dk0, hk.data(), (size_t) T * 512 * 4, cudaMemcpyHostToDevice), "up");
             ck(cudaMemcpy(dk1, hk.data(), (size_t) T * 512 * 4, cudaMemcpyHostToDevice), "up");
             ck(cudaMemcpy(di0, hqi.data(), (size_t) T * 512 * 4, cudaMemcpyHostToDevice), "up");
             ck(cudaMemcpy(di1, hqi.data(), (size_t) T * 512 * 4, cudaMemcpyHostToDevice), "up");
             split_q(dqf, dq0, T, nullptr);
-            rms_rows(dq0, dwq, T * 24, 256, 256, eps, nullptr);
-            rope(dq0, T, 24, 256, 6144, p0, rs, nullptr);
+            rms_rows(dq0, dwq, T * Heads, HeadDim, HeadDim, eps, nullptr);
+            rope(dq0, T, Heads, HeadDim, W, p0, rs, nullptr);
             rms_rows(dk0, dwk, T * 2, 256, 256, eps, nullptr);
             rope(dk0, T, 2, 256, 512, p0, rs, nullptr);
             rms_rows(di0, dwi, T * 4, 128, 128, eps, nullptr);
             rope(di0, T, 4, 128, 512, p0, rs, nullptr);
             // fused
-            const auto qpath = rms_rope_rows(dqf, 24 * 512, 512, dq1, 6144, dwq, T, 24, 256, eps, p0, rs, nullptr);
+            const auto qpath = rms_rope_rows(dqf, Full, 2 * HeadDim, dq1, W, dwq, T, Heads, HeadDim, eps, p0, rs, nullptr);
             const auto kpath = rms_rope_rows(dk1, 512, 256, dk1, 512, dwk, T, 2, 256, eps, p0, rs, nullptr);
             const auto ipath = rms_rope_rows(di1, 512, 128, di1, 512, dwi, T, 4, 128, eps, p0, rs, nullptr);
             if (pair && (qpath != QsaRopeRowsPath::PairReload || kpath != QsaRopeRowsPath::PairReload ||
@@ -383,11 +440,11 @@ int main(int argc, char** argv) {
             }
             if (!ck(cudaDeviceSynchronize(), "sync")) return 1;
             size_t f0 = 0, f1 = 0, f2 = 0;
-            const size_t nq = diffs(download(dq0, (size_t) T * 24 * 256), download(dq1, (size_t) T * 24 * 256), f0);
+            const size_t nq = diffs(download(dq0, (size_t) T * W), download(dq1, (size_t) T * W), f0);
             const size_t nk = diffs(download(dk0, (size_t) T * 512), download(dk1, (size_t) T * 512), f1);
             const size_t ni = diffs(download(di0, (size_t) T * 512), download(di1, (size_t) T * 512), f2);
             // the poison must be gone everywhere in the fused query output
-            const std::vector<float> q1 = download(dq1, (size_t) T * 24 * 256);
+            const std::vector<float> q1 = download(dq1, (size_t) T * W);
             size_t nan = 0;
             for (float x : q1) nan += x != x;
             const bool ok = nq == 0 && nk == 0 && ni == 0 && nan == 0;
@@ -399,7 +456,7 @@ int main(int argc, char** argv) {
     if (pair) {
         constexpr int64_t H = 16, D = 256, in_ts = 2 * H * D, out_ts = H * D;
         for (const int64_t T : {1, 33, 257, 8191}) {
-            // Swift's own Q layout, not just the 24-head Flash-Next control above.
+            // Explicit Swift 16-head Q layout independent of the build's profile.
             const int64_t p0 = 1048576 - T;
             std::vector<float> h(size_t(T * out_ts));
             for (int64_t j = 0; j < T * H; ++j)
@@ -434,15 +491,15 @@ int main(int argc, char** argv) {
             };
             const float old_ms = time([&] {
                 split_q(dqf, dq0, T, nullptr);
-                rms_rows(dq0, dwq, T * 24, 256, 256, eps, nullptr);
-                rope(dq0, T, 24, 256, 6144, 100, rs, nullptr);
+                rms_rows(dq0, dwq, T * Heads, HeadDim, HeadDim, eps, nullptr);
+                rope(dq0, T, Heads, HeadDim, W, 100, rs, nullptr);
                 rms_rows(dk0, dwk, T * 2, 256, 256, eps, nullptr);
                 rope(dk0, T, 2, 256, 512, 100, rs, nullptr);
                 rms_rows(di0, dwi, T * 4, 128, 128, eps, nullptr);
                 rope(di0, T, 4, 128, 512, 100, rs, nullptr);
             });
             const float new_ms = time([&] {
-                rms_rope_rows(dqf, 24 * 512, 512, dq1, 6144, dwq, T, 24, 256, eps, 100, rs, nullptr);
+                rms_rope_rows(dqf, Full, 2 * HeadDim, dq1, W, dwq, T, Heads, HeadDim, eps, 100, rs, nullptr);
                 rms_rope_rows(dk1, 512, 256, dk1, 512, dwk, T, 2, 256, eps, 100, rs, nullptr);
                 rms_rope_rows(di1, 512, 128, di1, 512, dwi, T, 4, 128, eps, 100, rs, nullptr);
             });

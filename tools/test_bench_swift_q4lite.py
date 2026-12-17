@@ -2182,6 +2182,16 @@ if 'STRATA_SPEC_TRACE' in os.environ:
             with self.assertRaises(ValueError):
                 bench.decode_bins(path, text, 8192, 1024, 40980.0)
 
+    def test_decimal_trace_clock_keeps_exact_grammar_and_integer_ticks(self):
+        for text, us in (("1", 1000), ("000.001", 1), ("1.2", 1200),
+                         ("22.21", 22210), ("1000.999", 1000999)):
+            with self.subTest(text=text):
+                self.assertEqual(bench.trace_round_us(text), us)
+        for bad in ("", "-0.001", "1e1", "1.", "１.２", "1.1.1",
+                    "+1.000", "1_2.000", "00.0001", "0.000"):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                bench.trace_round_us(bad)
+
     def test_equal_printed_trace_totals_cannot_create_a_spurious_slowdown(self):
         path = self.paths["tokens"]
         text = "speculation  3 rounds of 3, drafts accepted 0 of 0 (0.000)"

@@ -78,6 +78,7 @@ struct KvStreamMap {
     int64_t n_blocks = 0;
     int64_t n_slots = 0;
     KvHotConfig hot{};             ///< INT8 only; captured by value, no extra device allocation
+    bool swift_clock = false;      ///< Strict Swift/GFX1101 admission at main QSA state initialization.
 };
 
 inline constexpr int kKvCtlInts = 16;   ///< [0] epoch [1] hand [2] misses [3] overflow; u64 at [4] misses, [6] lookups, [8] calls
@@ -107,7 +108,8 @@ void kv_stream_reset(const KvStreamMap& m, void* stream);
 /// (n_q x (cap / page_size + 2)); a call that cannot sets ctl[3] (see `kv_stream_counters`).
 // strict_qsa_pages is only for the chronological width-limited block top-k
 // when page_size == idx_block == 4. Arbitrary selectors use the default.
-void kv_stream_resolve(const KvStreamMap& m, const QsaAttnPools& slots, const KvHostPools& host, int fmt,
+// Return true when the opt-in Swift clock kernel was issued.
+bool kv_stream_resolve(const KvStreamMap& m, const QsaAttnPools& slots, const KvHostPools& host, int fmt,
                        const int32_t* ids, const int32_t* steps, int64_t n_q, int64_t cap, const QsaShapes& s,
                        void* stream, bool strict_qsa_pages = false);
 
@@ -125,7 +127,7 @@ struct KvResolveGroups {
     int ng = 0;
 };
 
-void kv_stream_resolve_groups(const KvResolveGroups& g, const int32_t* ids, const int32_t* steps, int64_t cap,
+bool kv_stream_resolve_groups(const KvResolveGroups& g, const int32_t* ids, const int32_t* steps, int64_t cap,
                               const QsaShapes& s, void* stream);
 
 /// The static ring table `block -> block % n_slots`.

@@ -245,6 +245,12 @@ public:
     /// written) unless the table is in memory (--ple-io ram / mmap) and IQ4_NL.
     bool gather_raw_iq4nl(const uint32_t* rows, size_t n_tokens, uint8_t* out) const;
 
+    // Separate short-window ABI, selected before graph capture. A true
+    // result publishes only original Q8_0 blocks, never FP32 or CP2.
+    static constexpr size_t kVerifyQ8Tokens = 8;
+    bool verify_q8_eligible() const;
+    bool gather_verify_q8(const uint32_t* rows, size_t n_tokens, uint8_t* out, size_t capacity, std::string& err);
+
     /// Fault injection (Direct mode): every row read completes no earlier than `us` after issue.
     void set_injected_delay_us(double us);
 
@@ -285,6 +291,9 @@ public:
     PleIo mode() const;
 
 private:
+    template<bool WireQ8>
+    bool gather_batch_impl(const uint32_t* rows, size_t n_tokens, void* out, std::string& err, bool* packed_q8,
+                           const uint32_t* next_rows, size_t next_tokens, bool accept_hint, size_t* q8_groups);
     struct Impl;
     Impl* impl_ = nullptr;
 };

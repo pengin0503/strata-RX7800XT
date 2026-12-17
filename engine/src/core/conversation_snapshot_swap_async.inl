@@ -240,17 +240,18 @@ bool conversation_kv_verify(const ConversationKv& image, const QsaState& st, con
         const auto resident = pools(st, true);
         const int64_t end = image.cells / image.page_size;
         if (end > 0) {
-            const int64_t begin = std::max<int64_t>(0, end - st.n_slots);
             for (size_t i = 0; i < 4; ++i) {
                 if (saved[i]->empty()) continue;
                 const size_t page_bytes = saved[i]->size() / size_t(end);
-                for (int64_t page = begin; page < end; ++page)
-                    if (!saved[i]->visit(size_t(page) * page_bytes, page_bytes,
-                            [&](const uint8_t* p, size_t n, size_t at) {
-                                const size_t offset = size_t(page % st.n_slots) * page_bytes + at - size_t(page) * page_bytes;
-                                const void* res_ptr = resident[i] ? static_cast<const uint8_t*>(resident[i]) + offset : nullptr;
-                                return compare(res_ptr, p, n, false);
-                            })) return false;
+                if (!kv_ring_verify_spans(end, st.n_slots, [&](int64_t page, int64_t slot, int64_t rows) {
+                        const size_t start = size_t(page) * page_bytes;
+                        const size_t physical = size_t(slot) * page_bytes;
+                        return saved[i]->visit(start, size_t(rows) * page_bytes, [&](const uint8_t* p, size_t n, size_t at) {
+                            const size_t offset = physical + (at - start);
+                            const void* res_ptr = resident[i] ? static_cast<const uint8_t*>(resident[i]) + offset : nullptr;
+                            return compare(res_ptr, p, n, false);
+                        });
+                    })) return false;
             }
         }
     }

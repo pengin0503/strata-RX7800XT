@@ -127,6 +127,23 @@ namespace strata::core {
 #include "verify_init.inl"
 #include "verify_record.inl"
 #include "verify_capture.inl"
+bool Verifier::packed_ple_window(int T) const {
+    return swift_verify_ple_q8_ && !batch_rec_ && !split_ && T > 0 &&
+           static_cast<size_t>(T) <= strata::kernels::PleTable::kVerifyQ8Tokens;
+}
+
+bool Verifier::gather_ple_window(const uint32_t* rows, int T, std::string& err) {
+    auto& table = *ss_->ple.table;
+    if (!packed_ple_window(T)) return table.gather_batch(rows, static_cast<size_t>(T), h_ple_, err);
+    constexpr size_t stride = strata::kernels::PLE_N_HEADS * strata::kernels::PLE_ROW_BYTES_Q8_0;
+    if (!table.gather_verify_q8(rows, static_cast<size_t>(T), reinterpret_cast<uint8_t*>(h_ple_),
+                                static_cast<size_t>(T) * stride, err)) return false;
+    static std::atomic<bool> logged{false};
+    if (!logged.load(std::memory_order_relaxed) && !logged.exchange(true, std::memory_order_relaxed))
+        std::fprintf(stderr, "strata verify: Swift packed Q8_0 PLE active: %zu bytes/token vs 8192 FP32\n", stride);
+    return true;
+}
+
 bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool, void* user, int32_t* out,
                    std::string& err) {
     const bool measure = spec_measure_;
@@ -240,7 +257,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     if (ple_flag_mode == 1 || (ple_flag_mode == 2 && !graph_launched)) {
         if (do_ple) {
             // Already charged to ms_host by the full staging interval below.
-            if (!ss.ple.table->gather_batch(ple_rows, (size_t) T, h_ple_, err)) return false;
+            if (!gather_ple_window(ple_rows, T, err)) return false;
             std::atomic_thread_fence(std::memory_order_seq_cst);
             strata_store_fence();
         }
@@ -353,7 +370,10 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
             // up before the launch (early_ple_flag_mode)
         } else if (do_ple) {
             const Clock::time_point tp = Clock::now();
-            if (!ss.ple.table->gather_batch(ple_rows, (size_t) T, h_ple_, err)) return false;
+            if (!gather_ple_window(ple_rows, T, err)) {
+                if (packed_ple_window(T)) err += released_note(release_gpu_waits(5000));
+                return false;
+            }
             std::atomic_thread_fence(std::memory_order_seq_cst);
             strata_store_fence();
             verify_write_doorbell(flag, 1);
@@ -481,7 +501,10 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
             // it out of both ms_pool and the PCIe balancer's CPU fit.
             pool_ms = ms_since(b);
             const Clock::time_point tp = Clock::now();
-            if (!ss.ple.table->gather_batch(ple_rows, (size_t) T, h_ple_, err)) return false;
+            if (!gather_ple_window(ple_rows, T, err)) {
+                if (packed_ple_window(T)) err += released_note(release_gpu_waits(5000));
+                return false;
+            }
             std::atomic_thread_fence(std::memory_order_seq_cst);
             strata_store_fence();
             ms_host += ms_since(tp);

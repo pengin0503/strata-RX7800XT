@@ -196,6 +196,37 @@ class EmptyTurnsSwitch(unittest.TestCase):
             self.assertNotEqual(template.render(msgs), clean)
 
 
+    def test_regular_histories_use_one_environment_lookup_and_no_copy(self):
+        from unittest import mock
+        from serve import frontend
+
+        template = ChatTemplate(Path(__file__).with_name("chat_template.jinja"))
+        messages = [{"role": "user" if i % 2 == 0 else "assistant", "content": "こんにちは"}
+                    for i in range(200)]
+        original = frontend.os.environ.get
+        with (mock.patch.object(frontend.os.environ, "get", wraps=original) as getenv,
+              mock.patch.object(template.template, "render", wraps=template.template.render) as render):
+            template.render(messages)
+        self.assertEqual(sum(call.args == ("STRATA_KEEP_EMPTY_TURNS",) for call in getenv.call_args_list), 1)
+        self.assertIs(render.call_args.kwargs["messages"], messages)
+
+    def test_filter_keeps_last_blank_and_does_not_touch_input(self):
+        template = ChatTemplate(Path(__file__).with_name("chat_template.jinja"))
+        messages = [{"role": "user", "content": "a"},
+                    {"role": "assistant", "content": "\u3000\t"},
+                    {"role": "user", "content": "b"},
+                    {"role": "assistant", "content": "a non-empty answer"},
+                    {"role": "assistant", "content": ""}]
+        before = list(messages)
+        from unittest import mock
+
+        with mock.patch.object(template.template, "render", wraps=template.template.render) as render:
+            template.render(messages)
+        kept = render.call_args.kwargs["messages"]
+        self.assertEqual(kept, [messages[i] for i in (0, 2, 3, 4)])
+        self.assertEqual(messages, before)
+
+
 class ForcedCallOpening(unittest.TestCase):
     def test_required_with_one_tool_names_it(self):
         from serve.frontend import forced_call

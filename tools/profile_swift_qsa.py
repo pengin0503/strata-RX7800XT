@@ -24,6 +24,7 @@ bench = suite.bench
 require = bench.require
 CATEGORIES = ("qsa_score", "qsa_topk", "qsa_attn", "kv_append", "other",
               "copy_h2d", "copy_d2h", "copy_d2d", "copy_h2h")
+_EVENT_BITS = {kind: index * 2 for index, kind in enumerate(CATEGORIES)}
 DIRECTIONS = {
     "MEMORY_COPY_HOST_TO_DEVICE": "copy_h2d", "MEMORY_COPY_DEVICE_TO_HOST": "copy_d2h",
     "MEMORY_COPY_DEVICE_TO_DEVICE": "copy_d2d", "MEMORY_COPY_HOST_TO_HOST": "copy_h2h",
@@ -39,33 +40,42 @@ class Timeline:
 
     def add(self, kind, start, end):
         self.calls[kind] += 1
-        index = CATEGORIES.index(kind) * 2
+        index = _EVENT_BITS[kind]
         # 26 timestamp bits + 5 event bits; two 32-bit entries per dispatch.
         self.chunks[start >> 26].append(((start & 0x3ffffff) << 5) | index)
         self.chunks[end >> 26].append(((end & 0x3ffffff) << 5) | index | 1)
 
     def report(self):
-        busy = prev = 0
+        busy = busy_start = last_change = active = 0
         depth = [0] * len(CATEGORIES)
-        total, solo, active = Counter(), Counter(), set()
+        category_start = depth.copy()
+        total, solo = depth.copy(), depth.copy()
         for chunk in sorted(self.chunks):
+            base = chunk << 26
             for event in sorted(self.chunks.pop(chunk)):
-                now, slot = (chunk << 26) + (event >> 5), (event & 31) >> 1
-                if active and now > prev:
-                    dt = now - prev
-                    busy += dt
-                    for k in active:
-                        total[k] += dt
-                        if len(active) == 1:
-                            solo[k] += dt
+                now, slot = base + (event >> 5), (event & 31) >> 1
+                count, previous = depth[slot], active
                 if event & 1:
-                    depth[slot] -= 1
-                    if not depth[slot]:
-                        active.remove(slot)
+                    if not count:
+                        raise ValueError("trace event stop without start")
+                    depth[slot] = count - 1
+                    if count == 1:
+                        total[slot] += now - category_start[slot]
+                        active ^= 1 << slot
                 else:
-                    depth[slot] += 1
-                    active.add(slot)
-                prev = now
+                    depth[slot] = count + 1
+                    if not count:
+                        category_start[slot] = now
+                        active |= 1 << slot
+                if active != previous:
+                    if not previous:
+                        busy_start = now
+                    else:
+                        if not active:
+                            busy += now - busy_start
+                        if previous & (previous - 1) == 0:
+                            solo[previous.bit_length() - 1] += now - last_change
+                    last_change = now
         require(not active, "incomplete event intervals")
         return dict(observed_union_ns=busy, categories={
             k: dict(events=self.calls[k], union_ns=total[i], solo_ns=solo[i])

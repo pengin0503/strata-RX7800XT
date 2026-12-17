@@ -252,6 +252,9 @@ private:
     bool standard_embed_ = false, mask_probe_ = false;
     uint8_t mask_graph_[kRows + 1] = {}, mask_queued_ = 0;
     bool reuse_selector_ = false, probe_selector_ = false;
+    int final_writes_mode_ = -1;
+    bool final_writes_probe_ = false;
+    uint8_t final_writes_graph_[kRows + 1] = {}, final_writes_queued_ = 0;
     uint8_t selector_graph_[kRows + 1] = {}, selector_queued_ = 0;
     bool topk_lane_winners_ = false, topk_probe_ = false;
     uint8_t topk_graph_[kRows + 1] = {}, topk_queued_ = 0;

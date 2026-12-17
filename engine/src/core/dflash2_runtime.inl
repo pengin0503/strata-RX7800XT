@@ -70,6 +70,13 @@ bool Dflash2Drafter::record_block(cudaStream_t cs, std::string& err, bool rope) 
     const Df2CausalPrefix prefix = prefix_mode_ == 1 ? admitted : Df2CausalPrefix{};
     prefix_queued_ = admitted.final_begin ? (uint8_t) (prefix_mode_ + 1) : 0;
     const int B = kRows;
+    const int offset = df2_selector_offset(reuse_selector_, complete, N_, cb->sel_hidden_proj.cols, ndraft_);
+#if defined(STRATA_USE_HIP) && defined(__linux__) && !defined(STRATA_DF2_NO_BIND)
+    const bool final_eligible = final_writes_mode_ >= 0 && complete && !prof_ && standard_embed_ && native_embed() &&
+        !std::getenv("STRATA_DF2_DUMP") && kernels::cpu::is_swift_iq3_xxs(kernels::cpu::expert_layout(), kCompiledGeometry);
+    const bool final_writes = final_eligible && final_writes_mode_ == 1;
+    final_writes_queued_ = final_writes_probe_ && final_eligible ? (!final_writes ? 1 : offset ? 3 : 2) : 0;
+#endif
     if (rope) df2_rope_table_inv(d_meta_ + 8, B, rope_inv_, rt_blk_, cs);
     stamp("df2_rope_table");
     // Plasm's cached mask embedding, scoped to this round: gather the
@@ -128,6 +135,13 @@ bool Dflash2Drafter::record_block(cudaStream_t cs, std::string& err, bool rope) 
         stamp("gemm:mlp.down_proj");
         // the next layer's input norm, or after the last layer the final norm (-> fn_, the rows the head and the selector read)
         const float* next_gamma = last ? cb->final_norm : cb->layers[l + 1].input_layernorm;
+#if defined(STRATA_USE_HIP) && defined(__linux__) && !defined(STRATA_DF2_NO_BIND)
+        if (last && final_writes) {
+            df2_swift_final_rms(mlp_, dyn_ + dyn_half, dyn_cols, lp.base_m + 2 * N_, h_, next_gamma, fn_,
+                                prefix.final_rows(), prefix.final_begin, eps_, offset ? xqp_ : nullptr,
+                                offset ? xdp_ : nullptr, cs);
+        } else
+#endif
         if (small) df2_conv_rms_quant(mlp_, dyn_ + dyn_half, dyn_cols, lp.base_m + 2 * N_, h_, next_gamma,
                                       last ? fn_ : xn_, last ? prefix.final_rows() : B, N_, group_, eps_, xqp_, xdp_, cs,
                                       last ? prefix.final_begin : 0);
@@ -139,7 +153,6 @@ bool Dflash2Drafter::record_block(cudaStream_t cs, std::string& err, bool rope) 
     // df2_gemm may read eight columns; the allocated 5*N_*8 planes
     // cover the discarded ninth row too. The native head uses separate
     // xq_/xil_ bytes. The fork event still dominates both selector inputs.
-    const int offset = df2_selector_offset(reuse_selector_, complete, N_, cb->sel_hidden_proj.cols, ndraft_);
     if (!offset) df2_quant_rows(fn_ + N_, N_, ndraft_, xqp_, xdp_, cs);
     const auto* sel_q = xqp_ + offset;
     const auto* sel_d = xdp_ + offset / 32;
@@ -216,6 +229,7 @@ bool Dflash2Drafter::capture(int n, const float* taps, std::string& err) {
     selector_graph_[n] = selector_queued_;
     topk_graph_[n] = topk_queued_;
     prefix_graph_[n] = prefix_queued_;
+    final_writes_graph_[n] = final_writes_queued_;
     return true;
 }
 
@@ -677,6 +691,7 @@ bool Dflash2Drafter::draft_launch(const float* taps, int n_new, int64_t pos0, in
         selector_queued_ = selector_graph_[n_new];
         topk_queued_ = topk_graph_[n_new];
         prefix_queued_ = prefix_graph_[n_new];
+        final_writes_queued_ = final_writes_graph_[n_new];
     }
     if (timing_) cudaEventRecord(ev_b_, cs_);
     launch_t0_ = t0;
@@ -727,6 +742,13 @@ bool Dflash2Drafter::draft_finish(int32_t* drafts, float* probs, std::string& er
                 word(bits);
             }
         }
+    }
+    if (final_writes_queued_) {
+        static std::atomic<bool> noted[3]{};
+        auto& seen = noted[final_writes_queued_ - 1];
+        if (!seen.load(std::memory_order_relaxed) && !seen.exchange(true, std::memory_order_relaxed))
+            std::fprintf(stderr, "strata dflash2: final writes mode=%d residual=%d planar=%d\n",
+                         final_writes_queued_ != 1, final_writes_queued_ == 1, final_writes_queued_ != 2);
     }
     if (mask_queued_) {
         static std::atomic<bool> noted[3]{};

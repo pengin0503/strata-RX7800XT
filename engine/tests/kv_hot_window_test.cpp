@@ -1,8 +1,10 @@
 #include "strata/kernels/kv_hot_window.hpp"
+#include "strata/core/kv_ring_verify_spans.hpp"
 
 #include <climits>
 #include <cstdio>
 #include <vector>
+#include <random>
 
 using namespace strata::kernels;
 
@@ -53,5 +55,30 @@ int main() {
             for (int count : seen) CHECK(count == 1);
         }
     }
+    std::mt19937 rng(0x52443431u);
+    for (int slots : {1024, 1025, 1366, 2047, 2048, 4097, 4828, 16385, 262144})
+        for (int trial = 0; trial < 20000; ++trial) {
+            const int hand = int(rng() % unsigned(slots));
+            const int offset = int(rng() % 1025);
+            CHECK(kv_clock_advance(hand, offset, slots) == (hand + offset) % slots);
+            CHECK(kv_clock_advance(slots - 1, 1024, slots) == (slots + 1023) % slots);
+        }
+    for (int64_t slots : {1, 2, 7, 16, 127, 257, 513, 4096})
+        for (int step = 0; step < 1000; ++step) {
+            const int64_t end = step == 999 ? INT64_MAX : int64_t(rng() % 524288u);
+            int64_t expected = end > slots ? end - slots : 0, runs = 0;
+            CHECK(strata::core::kv_ring_verify_spans(end, slots, [&](int64_t logical, int64_t physical, int64_t count) {
+                if (logical != expected || count < 1 || count > slots - physical || count > end - logical)
+                    return false;
+                for (int64_t i = 0; i < count; ++i)
+                    if ((logical + i) % slots != physical + i) return false;
+                expected += count;
+                ++runs;
+                return true;
+            }));
+            CHECK(expected == end && runs <= 2);
+        }
+    CHECK(!strata::core::kv_ring_verify_spans(20, 7, [](int64_t, int64_t, int64_t) { return false; }));
+    CHECK(!strata::core::kv_ring_verify_spans(20, 0, [](int64_t, int64_t, int64_t) { return true; }));
     return 0;
 }

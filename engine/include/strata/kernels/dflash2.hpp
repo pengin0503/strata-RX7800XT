@@ -121,6 +121,12 @@ void df2_q4_tile(const void* blocks, void* qs, void* dpl, int n_in, int64_t coun
 /// begin_row is 0 (stock) or 1 (terminal prefix); row 1 still reads the anchor input row.
 void df2_conv_rms_quant(const float* x, const float* dyn, int dyn_stride, const float* base, float* h, const float* gamma, float* xn, int rows, int H, int group,
                         float eps, void* xq, float* xd, void* stream, int begin_row = 0);
+#if (defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)) && defined(__linux__)
+/// Swift terminal 2048/group16 conv + RMS: preserve the exact FN values,
+/// stop storing the dead residual, and emit planar codes only when supplied.
+void df2_swift_final_rms(const float* x, const float* dyn, int dyn_stride, const float* base, float* h, const float* gamma,
+                        float* fn, int rows, int begin, float eps, void* xq, float* xd, void* stream);
+#endif
 /// The block's q (q_heads x 128) and k (k_heads x 128) per row: RMS norm and rope with the table of the block's positions -> qo, ko (row-major).
 void df2_norm_rope_qk(const float* q, const float* k, const float* gq, const float* gk, const float* table, float* qo, float* ko, int rows, int q_heads, int k_heads,
                       float eps, void* stream);

@@ -1471,6 +1471,12 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     target_link_libraries(hip_swift_verify_packet PRIVATE strata_kernels ${_strata_gpu_runtime_target})
     add_test(NAME hip_swift_verify_packet COMMAND hip_swift_verify_packet)
     set_tests_properties(hip_swift_verify_packet PROPERTIES SKIP_RETURN_CODE 77)
+
+    add_executable(hip_swift_resident_plans tests/hip/swift_resident_plans.cpp)
+    target_include_directories(hip_swift_resident_plans PRIVATE ${_strata_gpu_include_directories})
+    target_link_libraries(hip_swift_resident_plans PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+    add_test(NAME hip_swift_resident_plans COMMAND hip_swift_resident_plans)
+    set_tests_properties(hip_swift_resident_plans PROPERTIES SKIP_RETURN_CODE 77)
   endif()
 
 

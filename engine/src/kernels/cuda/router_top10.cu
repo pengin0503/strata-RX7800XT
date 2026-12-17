@@ -1117,4 +1117,30 @@ bool router_top10_resident_plan(const float* logits, int n_tokens, int n_expert,
 #endif
 }
 
+bool try_swift_router_t1_plan(const float* logits, int32_t* ids, float* weights,
+                              int64_t n_expert, int64_t k, const SwiftRouterT1Plan& p, void* stream) {
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+    const auto env = load_router_env_config();
+    if (env.hip_router_old || env.hip_logit_first || env.hip_fast_exp || env.dec_k1 > 0 || env.dec_k2 > 0 ||
+        n_expert != 256 || k != 8 || !logits || !ids || !weights || !stream ||
+        !p.res_layer || !p.cache_base || (!p.slot_off && p.blob <= 0) || !p.plan || p.capx < 8 || !p.plan_err)
+        return false;
+    // NT=32 bypasses the multi-block probability/arrival path and uses
+    // the exact same single-wave FP64 router helper as router_top10().
+    auto launch = [&](auto aligned) {
+        constexpr bool vec4 = decltype(aligned)::value;
+        router_top10_w32_256_resident_plan_kernel<32, vec4, false, false><<<1, 32, 0, (cudaStream_t) stream>>>(
+            logits, 1, 256, 8, ids, weights, p.res_layer, p.cache_base, p.slot_off, p.blob, p.plan,
+            p.capx, p.plan_err, nullptr);
+    };
+    if ((reinterpret_cast<uintptr_t>(logits) & 15u) == 0u) launch(std::true_type{});
+    else launch(std::false_type{});
+    check_launch("swift_router_t1_plan", stream);
+    return true;
+#else
+    (void) logits; (void) ids; (void) weights; (void) n_expert; (void) k; (void) p; (void) stream;
+    return false;
+#endif
+}
+
 }  // namespace strata::kernels

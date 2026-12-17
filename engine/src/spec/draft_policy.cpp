@@ -636,17 +636,25 @@ double DraftPolicy::lookup_rate(int match) const {
 }
 
 double DraftPolicy::cost_ms(int t) const {
+    CostGuess guess;
+    return cost_ms_cached(t, guess);
+}
+
+double DraftPolicy::cost_ms_cached(int t, CostGuess& guess) const {
     t = std::clamp(t, 1, kMaxT);
     if (cost_n_[bk_][t] > 0 && is_valid_ms(cost_[bk_][t])) return cost_[bk_][t];
-    // scale from the measured sizes, weighting each by how often it was seen
-    double num = 0.0, den = 0.0;
-    for (int u = 1; u <= kMaxT; ++u)
-        if (cost_n_[bk_][u] > 0 && is_valid_ms(cost_[bk_][u])) {
-            const double w = std::min(cost_n_[bk_][u], 20.0);
-            num += w * cost_[bk_][u] * kInvShape[u];
-            den += w;
-        }
-    const double res = den > 0.0 ? (num * kShape[t]) / den : kShape[t];
+    if (!guess.ready) {
+        double num = 0.0, den = 0.0;
+        for (int u = 1; u <= kMaxT; ++u)
+            if (cost_n_[bk_][u] > 0 && is_valid_ms(cost_[bk_][u])) {
+                const double w = std::min(cost_n_[bk_][u], 20.0);
+                num += w * cost_[bk_][u] * kInvShape[u];
+                den += w;
+            }
+        guess = {num, den, true};
+    }
+    // Keep multiply then divide; caching num/den would change rounding.
+    const double res = guess.den > 0.0 ? (guess.num * kShape[t]) / guess.den : kShape[t];
     return is_valid_ms(res) ? res : kShape[t];
 }
 
@@ -723,6 +731,11 @@ double DraftPolicy::mtp_tokens(int t) const {
 }
 
 DraftPolicy::Pick DraftPolicy::choose(int t_mtp, int lookup_k, int match, int pad_cap) const {
+    CostGuess guess;
+    return choose_cached(t_mtp, lookup_k, match, pad_cap, guess);
+}
+
+DraftPolicy::Pick DraftPolicy::choose_cached(int t_mtp, int lookup_k, int match, int pad_cap, CostGuess& guess) const {
     Pick p;
     p.t = std::clamp(t_mtp, 1, max_t_);
     if (lookup_k <= 0) return p;
@@ -735,20 +748,21 @@ DraftPolicy::Pick DraftPolicy::choose(int t_mtp, int lookup_k, int match, int pa
             return p;
         }
     }
-    const double c_base = cost_ms(p.t);
+    const int t_full = fit(std::min(lookup_k, max_t_ - 1) + 1);
+    if (t_full <= 1) return p;
+    const double c_base = cost_ms_cached(p.t, guess);
     const double base = is_valid_ms(c_base) ? mtp_tokens(p.t) / c_base : 0.0;
     const double q = lookup_rate(match);
     double e = 1.0, qi = 1.0, best = 0.0;
     int best_t = 0;
-    for (int k = 1; k <= std::min(lookup_k, max_t_ - 1); ++k) {
+    for (int k = 1; k < t_full; ++k) {
         qi *= q;
         e += qi;
         if (!allowed(k + 1)) continue;
-        const double ck = cost_ms(k + 1);
+        const double ck = cost_ms_cached(k + 1, guess);
         const double r = is_valid_ms(ck) ? e / ck : 0.0;
         if (std::isfinite(r) && r > best) { best = r; best_t = k + 1; }
     }
-    const int t_full = fit(std::min(lookup_k, max_t_ - 1) + 1);
     const bool need_probe = !fixed_ && t_full > 1 &&
         (cost_n_[bk_][t_full] - delayed_n_[bk_][t_full] + tried_[bk_][t_full] < kProbes || stale(t_full));
     if (best_t > 0 && best > base * (1.0 + margin_)) {
@@ -768,7 +782,8 @@ DraftPolicy::Pick DraftPolicy::choose(int t_mtp, int lookup_k, int match, int pa
 }
 
 DraftPolicy::Pick DraftPolicy::choose_hybrid(int t_mtp, int lookup_k, int match, bool is_sam, int pad_cap) const {
-    Pick p = choose(t_mtp, lookup_k, match, pad_cap);
+    CostGuess guess;
+    Pick p = choose_cached(t_mtp, lookup_k, match, pad_cap, guess);
     if (p.lookup || !is_sam || lookup_k < 2 || !swift_sam_hybrid_enabled()) return p;
     const int skip_min = swift_sam_hybrid_skip_min(/*is_dflash2=*/false);
     if (match < skip_min) return p;
@@ -776,10 +791,12 @@ DraftPolicy::Pick DraftPolicy::choose_hybrid(int t_mtp, int lookup_k, int match,
     const double q = lookup_rate(match);
     if (q < 0.85) return p;
 
-    const int max_k = std::min(lookup_k, max_t_ - 1);
-    if (max_k < 2) return p;
+    const int limit = std::min(lookup_k, max_t_ - 1);
+    if (limit < 2) return p;  // existing hybrid admission, independent of the allowed sizes
+    const int max_k = fit(limit + 1) - 1;
+    if (max_k <= 0) return p;
 
-    const double c_base = cost_ms(p.t);
+    const double c_base = cost_ms_cached(p.t, guess);
     const double base_rate = is_valid_ms(c_base) ? (mtp_tokens(p.t) / c_base) : 0.0;
     // Bypassing MTP avoids the sequential draft head pass (~10-15% of a short verify round on RX 7800 XT).
     const double bypass_cost_factor = std::clamp(0.88 + 0.04 * (1.0 - task_vocab_scale_), 0.82, 0.96);
@@ -790,7 +807,7 @@ DraftPolicy::Pick DraftPolicy::choose_hybrid(int t_mtp, int lookup_k, int match,
         qi *= q;
         e += qi;
         if (!allowed(k + 1)) continue;
-        const double ck = cost_ms(k + 1) * bypass_cost_factor;
+        const double ck = cost_ms_cached(k + 1, guess) * bypass_cost_factor;
         const double r = is_valid_ms(ck) ? (e / ck) : 0.0;
         if (std::isfinite(r) && r > best_rate) {
             best_rate = r;
@@ -1202,9 +1219,10 @@ void DraftPolicy::observe_probs(const float* p, int n, int accepted) {
 bool DraftPolicy::keep_draft(ChainState& st, int idx, float p, int cap) const {
     if (idx < 0 || idx >= kMaxT - 1) return false;
     cap = std::clamp(cap, 1, max_t_);
+    CostGuess guess;
     if (idx == 0) {
         st = ChainState{};
-        const double c1 = cost_ms(1);
+        const double c1 = cost_ms_cached(1, guess);
         st.best_v = is_valid_ms(c1) ? 1.0 / c1 : 0.0;
     }
     const double a = draft_rate(p);
@@ -1212,7 +1230,7 @@ bool DraftPolicy::keep_draft(ChainState& st, int idx, float p, int cap) const {
     st.e += st.q;
     const int rows = idx + 2;
     if (rows <= cap) {
-        const double cr = cost_ms(rows);
+        const double cr = cost_ms_cached(rows, guess);
         const double v = is_valid_ms(cr) ? st.e / cr : 0.0;
         if (std::isfinite(v) && v > st.best_v * (1.0 + margin_ / 3.0)) {
             st.best_v = v;
@@ -1224,9 +1242,9 @@ bool DraftPolicy::keep_draft(ChainState& st, int idx, float p, int cap) const {
     st.kept = st.best_rows - 1;
     if (rows + 1 > cap) return false;                       // no row left for another draft
     // one or two more drafts, each as likely to hold as this one did, could they beat the best width so far?
-    const double c1 = cost_ms(rows + 1);
+    const double c1 = cost_ms_cached(rows + 1, guess);
     const double v1 = is_valid_ms(c1) ? (st.e + st.q * a) / c1 : 0.0;
-    const double c2 = rows + 2 <= cap ? cost_ms(rows + 2) : 0.0;
+    const double c2 = rows + 2 <= cap ? cost_ms_cached(rows + 2, guess) : 0.0;
     const double v2 = (rows + 2 <= cap && is_valid_ms(c2)) ? (st.e + st.q * a + st.q * a * a) / c2 : 0.0;
     const double vmax = std::max(v1, v2);
     return (std::isfinite(vmax) && vmax > st.best_v * (1.0 + margin_ / 3.0)) || (!fixed_ && cost_n_[bk_][rows + 1] < kProbes && st.q * a >= 0.15);
@@ -1242,24 +1260,26 @@ double DraftPolicy::chain_rate(int match) const {
 
 int DraftPolicy::chain(int t_mtp, double p_mtp, int k_avail, int match) const {
     t_mtp = std::clamp(t_mtp, 1, max_t_);
-    const int kmax = std::min(k_avail, max_t_ - t_mtp);
-    if (kmax <= 0) return 0;
+    const int max_k = std::min(k_avail, max_t_ - t_mtp);
+    if (max_k <= 0) return 0;
+    const int t_full = fit(t_mtp + max_k), k_full = t_full - t_mtp;
+    if (k_full <= 0) return 0;
+    CostGuess guess;
     const double e0 = mtp_tokens(t_mtp);
-    const double c0 = cost_ms(t_mtp);
+    const double c0 = cost_ms_cached(t_mtp, guess);
     const double base = is_valid_ms(c0) ? e0 / c0 : 0.0;
     const double c = chain_rate(match);
     p_mtp = sanitize_prob(p_mtp);
     double gain = 0.0, ci = 1.0, best = 0.0;
     int best_k = 0;
-    for (int k = 1; k <= kmax; ++k) {
+    for (int k = 1; k <= k_full; ++k) {
         ci *= c;
         gain += ci;
         if (!allowed(t_mtp + k)) continue;
-        const double ck = cost_ms(t_mtp + k);
+        const double ck = cost_ms_cached(t_mtp + k, guess);
         const double r = is_valid_ms(ck) ? (e0 + p_mtp * gain) / ck : 0.0;
         if (std::isfinite(r) && r > best) { best = r; best_k = k; }
     }
-    const int t_full = fit(t_mtp + kmax), k_full = t_full - t_mtp;
     if (best_k > 0 && best > base * (1.0 + margin_)) {
         // As choose(): a profitable shorter chain must not keep a stale full size from being measured again.
         if (best_k < k_full && p_mtp * c >= 0.6 && stale(t_full)) return k_full;

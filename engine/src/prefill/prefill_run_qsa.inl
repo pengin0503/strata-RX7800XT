@@ -18,15 +18,15 @@
                                           *wikn = need(v, "indexer.k_norm.weight", err);
                     if (!wq || !wk || !wv || !wo || !wik || !wiq || !wqn || !wkn || !wiqn || !wikn) return false;
                     pt.mark(kPfQsa, cs);
-                    if (!native_proj(m.gemm, wk, m.mixed_h, m.Kc, T, v.name("attn_k.weight"), err)) return false;
-                    if (!native_proj(m.gemm, wv, m.mixed_h, m.Vc, T, v.name("attn_v.weight"), err)) return false;
+                    if (!native_proj(m.gemm, wk, m.mixed_h, m.Kc, T, ProjectionName(v, "attn_k.weight"), err)) return false;
+                    if (!native_proj(m.gemm, wv, m.mixed_h, m.Vc, T, ProjectionName(v, "attn_v.weight"), err)) return false;
                     const bool state_only = kva_state_only || terminal.state_only(l);
                     if (!state_only) {
-                        if (!native_proj(m.gemm, wq, m.mixed_h, m.Qf, T, v.name("attn_q.weight"), err)) return false;
+                        if (!native_proj(m.gemm, wq, m.mixed_h, m.Qf, T, ProjectionName(v, "attn_q.weight"), err)) return false;
                         if (l == terminal.layer) terminal_q = T;
                     }
                     pt.mark(kPfQsaIdxG, cs);   // STRATA_PREFILL_TIMING: "qsa proj" is the k, v and q projections
-                    if (!bf16_proj(m.gemm, wik, m.mixed_bf, m.idx_raw, T, v.name("indexer.k_proj.weight"), err, 0, m.mixed_bf_lo)) return false;
+                    if (!bf16_proj(m.gemm, wik, m.mixed_bf, m.idx_raw, T, ProjectionName(v, "indexer.k_proj.weight"), err, 0, m.mixed_bf_lo)) return false;
                     // Keys always cover the full chunk. For a mixed chunk the
                     // indexer query has no user before the first scored batch.
                     auto query = qsa_query_span(p0, T, dense_qsa_all ? T : 0, N, kIdxQW);
@@ -51,7 +51,7 @@
                         }
 #endif
                         if (!projected && !bf16_proj(m.gemm, wiq, m.mixed_bf, m.q_idx, T,
-                                                     v.name("indexer.q_proj.weight"), err, 0, m.mixed_bf_lo)) return false;
+                                                     ProjectionName(v, "indexer.q_proj.weight"), err, 0, m.mixed_bf_lo)) return false;
                     }
                     pt.mark(kPfQsaPrep, cs);
 #if defined(STRATA_USE_HIP) && defined(__linux__)
@@ -409,6 +409,6 @@
                         pt.mark(kPfQsa, cs);
                         if (!gated) gate_attn(m.attn, m.Qf, m.attn_h, T, m.cs, ld_a);
                     }
-                    if (!native_proj(m.gemm, wo, m.attn_h, m.bo, T, v.name("attn_output.weight"), err, 0, ld_a)) return false;
+                    if (!native_proj(m.gemm, wo, m.attn_h, m.bo, T, ProjectionName(v, "attn_output.weight"), err, 0, ld_a)) return false;
                     ++qsa_index;
                     if (!kv_prefetch_after(l + 1, qsa_index)) return false;

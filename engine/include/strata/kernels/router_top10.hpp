@@ -38,4 +38,19 @@ bool router_top10_resident_plan(const float* logits, int n_tokens, int n_expert,
                                 int32_t* plan, long long capx, uint32_t* plan_err,
                                 uint32_t* arrivals, void* stream);
 
+// Existing Wave32 router, one Swift T1 token, and its all-resident plan.
+struct SwiftRouterT1Plan {
+    const int32_t* res_layer = nullptr;
+    const uint8_t* cache_base = nullptr;
+    const unsigned long long* slot_off = nullptr;
+    long long blob = 0;
+    int32_t* plan = nullptr;
+    long long capx = 0;
+    uint32_t* plan_err = nullptr;
+    bool used = false;
+};
+// False = untouched, caller must use the regular router and plan.
+bool try_swift_router_t1_plan(const float* logits, int32_t* ids, float* weights,
+                              int64_t n_expert, int64_t k, const SwiftRouterT1Plan& plan, void* stream);
+
 }  // namespace strata::kernels

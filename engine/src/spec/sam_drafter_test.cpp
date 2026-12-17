@@ -49,6 +49,19 @@ int main() {
         }
     }
 
+    {
+        const int32_t history[] = {10, 20, 30, 40, 50, 99, 10, 20, 30};
+        SuffixDrafter suffix(3,64,128);
+        suffix.append(history, sizeof(history) / sizeof(history[0]));
+        PromptLookupSource own(suffix);
+        int32_t out[4]{};
+        int match = 0;
+        CHECK(own.propose(nullptr,0,0,2,out,&match) == 2 && match == 3 && out[0] == 40 && out[1] == 50);
+        CHECK(own.propose(nullptr,4,2,2,out,&match) == 2 && match == 3 && out[0] == 40 && out[1] == 50);
+        const int32_t pending[] = {40};
+        CHECK(own.propose(pending,1,1,2,out,&match) == 2 && match == 4 && out[0] == 50 && out[1] == 99);
+    }
+
     unsetenv("STRATA_SWIFT_SAM_HYBRID");
     unsetenv("STRATA_SWIFT_SAM_HYBRID_SKIP_MIN");
 

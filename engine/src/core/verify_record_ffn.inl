@@ -19,7 +19,23 @@
         const bool native_router_batched = dec_batch && n > 1 && w_router != nullptr && native_router_enabled() &&
                                            ((NE == 512 && K == 10) || native_router_256);
         bool fused_router_plan_done = false;
-        if (native_router_batched) {
+        const bool swift_solo = (swift_router_t1_plan_ || swift_resident_plan_mask_) &&
+            !batch_rec_ && !always_publish_ && !rs_on_ && !prof_on_ && !remote_opt_ &&
+            lb_ == 0 && le_ == g.n_layers && next_ == nullptr && hand_in_ == nullptr && hand_out_ == nullptr &&
+            hits_.d_res != nullptr && !(dev_hits && swift_resident_margin_ > 0.f);
+        if (swift_router_t1_plan_ && swift_solo && ar_on() && m_plan_err_ && T == 1 && n == 1) {
+            // Keep the actual T1 projection, PR18 hooks and dynamic router
+            // fallbacks in moe_route; change only the post-projection launch.
+            MoEBuffers mb = ss.moe;
+            mb.logits = logits_ + tb * NE;
+            mb.ids = ids_ + tb * K;
+            mb.weights = w_ + tb * K;
+            SwiftRouterT1Plan plan{hits_.d_res + l * NE, hits_.cache_base, slot_off_d_, (long long) hits_.blob,
+                plan_ + (size_t) grp * (size_t) (plan_i32_ + 16), (long long) max_t_ * K, m_plan_err_};
+            if (!moe_route(wt, g, l, K, mb, mixed_ + tb * N, cs, err, nullptr, &plan)) return false;
+            fused_router_plan_done = plan.used;
+            if (plan.used) strata::dispatch::note("router: Swift T1 resident fused");
+        } else if (native_router_batched) {
             try {
                 if (w_sgi != nullptr)
                     sg_ready = bf16_gemv_fp32_mmvf_multi_aux(mixed_ + tb * N, N, (const uint16_t*) w_router->data,
@@ -108,8 +124,22 @@
                                     (int) g.n_expert, cold_topk_cfg.max_cold_drops, cold_topk_cfg.min_active_experts,
                                     static_cast<float>(cold_topk_cfg.weight_threshold), cs);
         }
+        auto mask_plan = [&](bool all) {
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+            if (swift_resident_plan_mask_ && swift_solo && n >= 4 && n <= 8 &&
+                try_swift_resident_plan_mask(ids_ + tb * K, n * (int) K,
+                    hits_.d_res + l * NE, hits_.cache_base, slot_off_d_, (long long) hits_.blob,
+                    plan_ + (size_t) grp * (size_t) (plan_i32_ + 16), (long long) max_t_ * K, m_plan_err_, all, cs)) {
+                strata::dispatch::note(all ? "router: Swift resident mask groups" : "router: Swift partial-hit mask groups");
+                return true;
+            }
+#else
+            (void) all;
+#endif
+            return false;
+        };
         if (ar_on()) {
-            if (!fused_router_plan_done) {
+            if (!fused_router_plan_done && !mask_plan(true)) {
                 resident_plan(ids_ + tb * K, n * (int) K, (int) K, hits_.d_res + l * g.n_expert, (int) g.n_expert,
                               hits_.cache_base, slot_off_d_, (long long) hits_.blob,
                               plan_ + (size_t) grp * (size_t) (plan_i32_ + 16), (long long) max_t_ * K, nullptr, 0, cs, m_plan_err_);
@@ -126,11 +156,12 @@
                                     plan_ + (size_t) grp * (size_t) (plan_i32_ + 16), (long long) max_t_ * K, cs);
             } else
 #endif
-            if (dev_hits)
-                resident_hits_plan(ids_ + tb * K, n * (int) K, (int) K, hits_.d_res + l * g.n_expert, (int) g.n_expert,
-                                   hits_.cache_base, slot_off_d_, (long long) hits_.blob,
-                                   plan_ + (size_t) grp * (size_t) (plan_i32_ + 16), (long long) max_t_ * K, cs);
-            else if (device_plan_)   // E-6: every routed expert resident: this group's plan without the host
+            if (dev_hits) {
+                if (!mask_plan(false))
+                    resident_hits_plan(ids_ + tb * K, n * (int) K, (int) K, hits_.d_res + l * g.n_expert, (int) g.n_expert,
+                                       hits_.cache_base, slot_off_d_, (long long) hits_.blob,
+                                       plan_ + (size_t) grp * (size_t) (plan_i32_ + 16), (long long) max_t_ * K, cs);
+            } else if (device_plan_)   // E-6: every routed expert resident: this group's plan without the host
                 resident_plan(ids_ + tb * K, n * (int) K, (int) K, hits_.d_res + l * g.n_expert, (int) g.n_expert,
                               hits_.cache_base, slot_off_d_, (long long) hits_.blob,
                               plan_ + (size_t) grp * (size_t) (plan_i32_ + 16), (long long) max_t_ * K, skip_ + grp,

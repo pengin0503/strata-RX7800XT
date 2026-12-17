@@ -169,7 +169,7 @@ int Verifier::service(PoolMultiFn pool, void* user, std::string& err) {
     auto gather_ple = [&]() -> bool {
         if (!fl_ple_) return true;
         const Clock::time_point tp = Clock::now();
-        if (!ss.ple.table->gather_batch(pl_ple_rows_.data(), (size_t) T, h_ple_, err)) {
+        if (!gather_ple_window(pl_ple_rows_.data(), T, err)) {
             err += released_note(release_gpu_waits(5000));
             return false;
         }

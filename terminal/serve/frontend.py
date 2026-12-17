@@ -30,6 +30,7 @@ from pathlib import Path
 
 import jinja2
 import jinja2.ext
+from jinja2 import nodes
 from jinja2.sandbox import ImmutableSandboxedEnvironment
 
 LOGGER = logging.getLogger(__name__)
@@ -58,6 +59,52 @@ class TemplateRequestError(jinja2.exceptions.TemplateError, ValueError):
     client gets a 400 with the template's message instead of a dropped connection (#365)."""
 
 
+def _static_generation_suffix(ast):
+    """Recognize only a final literal prompt branch, independent of the history."""
+    if not ast.body:
+        return None
+    branch = ast.body[-1]
+    if (not isinstance(branch, nodes.If) or branch.else_ or branch.elif_
+            or not isinstance(branch.test, nodes.Name) or branch.test.name != "add_generation_prompt"
+            or not branch.body or not isinstance(branch.body[-1], nodes.If)):
+        return None
+    if any((n is not branch.test and n.name == "add_generation_prompt")
+           or (n.name == "enable_thinking" and n.ctx != "load")
+           or n.name in ("self", "super") for n in ast.find_all(nodes.Name)):
+        return None
+    # An imported/inherited template may read otherwise invisible context.
+    if next(ast.find_all((nodes.Include, nodes.Import, nodes.FromImport, nodes.Extends,
+                          nodes.ContextReference, nodes.DerivedContextReference, nodes.EvalContextModifier)), None) is not None:
+        return None
+    mode = branch.body[-1]
+    if mode.elif_ or not isinstance(mode.test, nodes.And):
+        return None
+    for condition, expected in ((mode.test.left, "defined"), (mode.test.right, "false")):
+        if (not isinstance(condition, nodes.Test) or condition.name != expected or condition.args
+                or condition.kwargs or condition.dyn_args is not None or condition.dyn_kwargs is not None
+                or not isinstance(condition.node, nodes.Name) or condition.node.name != "enable_thinking"):
+            return None
+
+    def literal(body):
+        parts = []
+        for output in body:
+            if not isinstance(output, nodes.Output):
+                return None
+            for value in output.nodes:
+                if isinstance(value, nodes.TemplateData):
+                    parts.append(value.data)
+                elif isinstance(value, nodes.Const) and isinstance(value.value, str):
+                    parts.append(value.value)
+                else:
+                    return None
+        return "".join(parts)
+
+    head, off, on = literal(branch.body[:-1]), literal(mode.body), literal(mode.else_)
+    if head is None or off is None or on is None:
+        return None
+    return head + on, head + off
+
+
 class ChatTemplate:
     """The model's chat template, rendered with the same Jinja settings as transformers' apply_chat_template."""
 
@@ -75,17 +122,36 @@ class ChatTemplate:
         self.source = Path(path).read_text(encoding="utf-8", errors="replace")
         self._is_hy4 = "<tool_calls{}>" in self.source or "<\uff5creasoning_mode" in self.source
         self._is_inkling2 = "<|content_invoke_tool_json|>" in self.source or "tool_declare<|content_xml|>" in self.source
-        self.template = env.from_string(self.source)
+        ast = env.parse(self.source)
+        self._generation_suffix = _static_generation_suffix(ast)
+        self.template = env.from_string(ast)
         self.caps = self._detect_caps()
+
+    def generation_suffix(self, kwargs: dict) -> str | None:
+        tails = self._generation_suffix
+        return None if tails is None else tails[kwargs.get("enable_thinking") is False]
 
     def render(self, messages: list[dict], tools: list[dict] | None = None, add_generation_prompt: bool = True,
                **kwargs) -> str:
         # Do not use completed empty assistant turns as examples for the next reply. Keep the final message.
         # (#843.  STRATA_KEEP_EMPTY_TURNS=1 renders them as before.)
-        messages = [m for i, m in enumerate(messages)
-                    if i == len(messages) - 1 or os.environ.get("STRATA_KEEP_EMPTY_TURNS") == "1" or not (isinstance(m, dict) and m.get("role") == "assistant"
-                                                      and not _text_of(m.get("content")).strip()
-                                                      and not _has_image(m.get("content")) and not m.get("tool_calls"))]
+        if len(messages) > 1 and os.environ.get("STRATA_KEEP_EMPTY_TURNS") != "1":
+            retained = None
+            for i in range(len(messages) - 1):
+                m = messages[i]
+                omit = False
+                if isinstance(m, dict) and m.get("role") == "assistant":
+                    content = m.get("content")
+                    text = _text_of(content)
+                    omit = (not text or text.isspace()) and not _has_image(content) and not m.get("tool_calls")
+                if omit:
+                    if retained is None:
+                        retained = list(messages[:i])
+                elif retained is not None:
+                    retained.append(m)
+            if retained is not None:
+                retained.append(messages[-1])
+                messages = retained
         if self._is_hy4 and kwargs:
             from serve import hy4_dialect
             kwargs = hy4_dialect.template_kwargs(kwargs)

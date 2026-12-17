@@ -30,6 +30,17 @@ double cost(int t) { return 19.0 + 10.5 * (t - 1); }   // ms per round, measured
 int main() {
     std::printf("draft_policy_test\n");
     {
+        DraftPolicy p(16);
+        p.set_sizes((1u << 2) | (1u << 5));
+        const double c[] = {10,10,10,10,10};
+        p.set_fixed_costs(c,5);
+        const auto pick = p.choose(1,15,40);
+        check(pick.lookup && pick.t == 5, "sparse allowed widths: skip disabled wide proposals without changing search");
+        check(p.chain(5,1.0,15,50) == 0, "no allowed width above the MTP base cannot extend a chain");
+        p.set_sizes(0);
+        check(!p.choose(1,15,40).lookup && !p.choose_hybrid(1,15,40,true).lookup, "no allowed lookup width preserves base");
+    }
+    {
         const double table[] = {12, 15, 18};
         DraftPolicy p(3);
         p.observe(false, 1, 0, 0, 17.0);
@@ -1072,6 +1083,13 @@ int main() {
         setenv("STRATA_SWIFT_SAM_HYBRID", "1", 1);
         const auto on_pick = p.choose_hybrid(4, 5, 10, /*is_sam=*/true);
         check(on_pick.lookup && on_pick.t >= 4, "hybrid: strong SAM match bypasses MTP when STRATA_SWIFT_SAM_HYBRID=1");
+        DraftPolicy sparse(8);
+        const double sparse_cost[] = {10.0,30.0};
+        sparse.set_fixed_costs(sparse_cost,2);
+        sparse.set_sizes(1u << 2);
+        const auto single = sparse.choose_hybrid(1,7,40,true);
+        check(!sparse.choose(1,7,40).lookup && single.lookup && single.t == 2,
+              "hybrid: a single allowed two-row window still participates after admission");
         unsetenv("STRATA_SWIFT_SAM_HYBRID");
     }
     std::printf(g_fail ? "FAIL\n" : "PASS\n");

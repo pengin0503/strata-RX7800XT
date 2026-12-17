@@ -335,49 +335,25 @@ __global__ void __launch_bounds__(256) conv_quant_kernel(const float* __restrict
 }
 
 template<int Begin>
-__global__ void __launch_bounds__(1024) conv_rms_quant_kernel(const float* __restrict__ x, const float* __restrict__ dyn, int dyn_stride, const float* __restrict__ base,
-                                                              float* __restrict__ h, const float* __restrict__ gamma, float* __restrict__ xn, int H, int group,
+__global__ void __launch_bounds__(1024) conv_rms_quant_kernel(const float* __restrict__ x, const float* __restrict__ dyn,
+                                                              int dyn_stride, const float* __restrict__ base, float* __restrict__ h,
+                                                              const float* __restrict__ gamma, float* __restrict__ xn, int H, int group,
                                                               float eps, int8_t* __restrict__ xq, float* __restrict__ xd) {
-    const int b = blockIdx.x + Begin;
-    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    const int groups = H / group, nb = H / 32;
-    __shared__ __align__(16) float red[32];
-    float v[3];
-    float ss = 0.0f;
-#pragma unroll
-    for (int j = 0; j < 3; ++j) {
-        const int blk = warp + j * 32;
-        v[j] = 0.0f;
-        if (blk < nb) {
-            const int c = blk * 32 + lane;
-            float acc = 0.0f;
-#pragma unroll
-            for (int o = 0; o < 2; ++o) {
-                if (b - o < 0) continue;
-                const float k = base[o * H + c] + dyn[(size_t) b * dyn_stride + o * groups + c / group];
-                acc = fmaf(k, x[(size_t) (b - o) * H + c], acc);
-            }
-            v[j] = h[(size_t) b * H + c] + acc;
-            h[(size_t) b * H + c] = v[j];
-            ss += v[j] * v[j];
-        }
-    }
-    ss = df2_wave_sum(ss);
-    if (lane == 0) red[warp] = ss;
-    df2_lds_barrier();
-    const float tot = df2_wave_sum(red[lane]);
-    const float scale = rsqrtf(tot / (float) H + eps);
-#pragma unroll
-    for (int j = 0; j < 3; ++j) {
-        const int blk = warp + j * 32;
-        if (blk < nb) {
-            const int c = blk * 32 + lane;
-            const float y = v[j] * scale * gamma[c];
-            if (xn) xn[(size_t) b * H + c] = y;
-            quant_block(y, blk, b, H, xq, xd);
-        }
-    }
+#include "dflash2_conv_rms_body.inl"
 }
+
+#if defined(__HIP_PLATFORM_AMD__) && defined(__linux__)
+template<int Begin, bool Planar>
+__global__ void __launch_bounds__(1024) swift_final_rms_kernel(const float* __restrict__ x, const float* __restrict__ dyn,
+                                                              int dyn_stride, const float* __restrict__ base, float* __restrict__ h,
+                                                              const float* __restrict__ gamma, float* __restrict__ xn,
+                                                              float eps, int8_t* __restrict__ xq, float* __restrict__ xd) {
+    constexpr int H = 2048, group = 16;
+#define STRATA_DF2_TERMINAL_RMS 1
+#include "dflash2_conv_rms_body.inl"
+#undef STRATA_DF2_TERMINAL_RMS
+}
+#endif
 
 __device__ __forceinline__ float df2_norm_rope_elem(float x, float gamma_d, const float* __restrict__ table,
                                                     int r, int d, float eps, float* red, float* y) {
@@ -742,6 +718,24 @@ void df2_conv_rms_quant(const float* x, const float* dyn, int dyn_stride, const 
             x, dyn, dyn_stride, base, h, gamma, xn, H, group, eps, static_cast<int8_t*>(xq), xd);
     check("conv_rms_quant");
 }
+
+#if defined(__HIP_PLATFORM_AMD__) && defined(__linux__)
+void df2_swift_final_rms(const float* x, const float* dyn, int dyn_stride, const float* base, float* h, const float* gamma,
+                        float* fn, int rows, int begin, float eps, void* xq, float* xd, void* stream) {
+    if (begin < 0 || begin > 1 || rows < 1 || rows > kDf2Rows - begin || !fn || ((xq == nullptr) != (xd == nullptr)))
+        throw std::invalid_argument("df2_swift_final_rms: invalid final output span");
+    const auto cs = static_cast<cudaStream_t>(stream);
+    auto* codes = static_cast<int8_t*>(xq);
+    if (begin == 0) {
+        if (codes) swift_final_rms_kernel<0,true><<<rows,1024,0,cs>>>(x,dyn,dyn_stride,base,h,gamma,fn,eps,codes,xd);
+        else swift_final_rms_kernel<0,false><<<rows,1024,0,cs>>>(x,dyn,dyn_stride,base,h,gamma,fn,eps,nullptr,nullptr);
+    } else {
+        if (codes) swift_final_rms_kernel<1,true><<<rows,1024,0,cs>>>(x,dyn,dyn_stride,base,h,gamma,fn,eps,codes,xd);
+        else swift_final_rms_kernel<1,false><<<rows,1024,0,cs>>>(x,dyn,dyn_stride,base,h,gamma,fn,eps,nullptr,nullptr);
+    }
+    check("swift_final_rms");
+}
+#endif
 
 void df2_norm_rope_qk(const float* q, const float* k, const float* gq, const float* gk, const float* table, float* qo, float* ko, int rows, int q_heads, int k_heads,
                       float eps, void* stream) {

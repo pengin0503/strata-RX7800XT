@@ -32,7 +32,7 @@ static void selector(hipStream_t s, std::mt19937& rng) {
     Buffer<uint8_t> q_live(count);
     Buffer<float> d_live(count / 32);
     Buffer<uint8_t> q(count), q_ref(count);
-    Buffer<float> d(count / 32), d_ref(count / 32);
+    Buffer<float> d(count / 32), d_ref(count / 32), h_seed(count), y_final(count);
     auto fill = [&](float* dest, int n, bool zero) {
         std::vector<float> v(n);
         for (auto& f : v) f = zero ? 0.f : float(int(rng() % 8193) - 4096) / 4096.f;
@@ -45,6 +45,7 @@ static void selector(hipStream_t s, std::mt19937& rng) {
         fill(x.ptr, count, trial == 0);
         fill(h.ptr, count, trial == 0);
         HIP(hipMemcpyAsync(h_live.ptr, h.ptr, count * sizeof(float), hipMemcpyDeviceToDevice, s));
+        HIP(hipMemcpyAsync(h_seed.ptr, h.ptr, count * sizeof(float), hipMemcpyDeviceToDevice, s));
         k::df2_conv_rms_quant(x.ptr, dyn.ptr + 256, 512, base.ptr, h.ptr, gamma.ptr,
                               y.ptr, rows, width, 16, 1e-6f, q.ptr, d.ptr, s);
         for (int n = 1; n < rows; ++n) {
@@ -59,7 +60,20 @@ static void selector(hipStream_t s, std::mt19937& rng) {
             };
             equal(q.ptr + off, q_ref.ptr, n * width);
             equal(d.ptr + off / 32, d_ref.ptr, n * width / 32 * sizeof(float));
-            if (n == 1 + trial % 6) {
+            if (n == 1 + trial % 7) {
+                for (const int begin : {0,1}) for (const bool planar : {false,true}) {
+                    const int live = begin ? n : rows;
+                    k::df2_swift_final_rms(x.ptr, dyn.ptr + 256, 512, base.ptr, h_seed.ptr, gamma.ptr,
+                                          y_final.ptr, live, begin, 1e-6f,
+                                          planar ? q_live.ptr : nullptr, planar ? d_live.ptr : nullptr, s);
+                    equal(y.ptr + begin*width, y_final.ptr + begin*width, live*width*sizeof(float));
+                    // The original residual remains intact for every row.
+                    equal(h_seed.ptr, h_live.ptr, count*sizeof(float));
+                    if (planar) {
+                        equal(q.ptr + begin*width, q_live.ptr + begin*width, live*width);
+                        equal(d.ptr + begin*width/32, d_live.ptr + begin*width/32, live*width/32*sizeof(float));
+                    }
+                }
                 // The shortened final norm must still convolve row 1
                 // with the real anchor row 0, not a rebased slice.
                 k::df2_conv_rms_quant(x.ptr, dyn.ptr + 256, 512, base.ptr, h_live.ptr, gamma.ptr,

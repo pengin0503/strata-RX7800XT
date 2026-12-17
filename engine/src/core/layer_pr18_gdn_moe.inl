@@ -572,7 +572,10 @@ q8k_bytes(g.n_embd),
 // x_q8k
 };    uint64_t total = 0;    for (uint64_t v : parts) total += (v + 15) & ~(uint64_t) 15;    return total;}
 uint64_t moe_buffers_init(const ModelGeometry& g, int64_t k, void* base, MoEBuffers& b) {    const uint64_t parts[] = {        (uint64_t) g.n_embd * 2, (uint64_t) g.n_embd * 2, (uint64_t) g.n_expert * 4,        (uint64_t) k * 4, (uint64_t) k * 4, (uint64_t) g.n_embd * 4,        strata::kernels::shared_expert_scratch_bytes(g.n_ff),        (uint64_t) (g.n_embd / 32) * 34, q8k_bytes(g.n_embd),    };    uint8_t* p = (uint8_t*) base;    void* ptr[9];    uint64_t total = 0;    for (int i = 0; i < 9; ++i) {        ptr[i] = p;        const uint64_t al = (parts[i] + 15) & ~(uint64_t) 15;        p += al;        total += al;    }    b.x_bf16 = (uint16_t*) ptr[0];    b.x_f16 = (uint16_t*) ptr[1];    b.logits = (float*) ptr[2];    b.ids = (int*) ptr[3];    b.weights = (float*) ptr[4];    b.shared = (float*) ptr[5];    b.sh_scratch = (float*) ptr[6];    b.x_q8_0 = (uint8_t*) ptr[7];    b.x_q8k = (uint8_t*) ptr[8];    return total;}
-bool moe_route(const WeightTable& tables, const ModelGeometry& g, int64_t layer, int64_t k, const MoEBuffers& b,               const float* x, void* stream, std::string& err, const Doorbell* db) {    using namespace strata::kernels;    const LayerView v(tables, layer);    const WeightRef* w_router = v.get("ffn_gate_inp.weight");    if (w_router == nullptr || w_router->data == nullptr) { err = v.name("ffn_gate_inp.weight") + " is missing"; return false; }    if (!x || g.n_embd <= 0 || g.n_expert <= 0) { err = "moe_route: invalid input or geometry"; return false; }    if (k < 1 || k > 64 || k > g.n_expert) { err = "moe_route: k must be 1..min(64, n_expert)"; return false; }    if (db != nullptr && (!db->d_x_f || !db->d_ids || !db->d_weights || !db->d_seq)) { err = "moe_route: incomplete doorbell device pointers"; return false; }
+bool moe_route(const WeightTable& tables, const ModelGeometry& g, int64_t layer, int64_t k, const MoEBuffers& b,               const float* x, void* stream, std::string& err, const Doorbell* db, strata::kernels::SwiftRouterT1Plan* resident) {
+    using namespace strata::kernels;
+    if (resident) resident->used = false;
+    const LayerView v(tables, layer);    const WeightRef* w_router = v.get("ffn_gate_inp.weight");    if (w_router == nullptr || w_router->data == nullptr) { err = v.name("ffn_gate_inp.weight") + " is missing"; return false; }    if (!x || g.n_embd <= 0 || g.n_expert <= 0) { err = "moe_route: invalid input or geometry"; return false; }    if (k < 1 || k > 64 || k > g.n_expert) { err = "moe_route: k must be 1..min(64, n_expert)"; return false; }    if (db != nullptr && (!db->d_x_f || !db->d_ids || !db->d_weights || !db->d_seq)) { err = "moe_route: incomplete doorbell device pointers"; return false; }
 // ---- the router's activation.  The router's weight is BF16 and that is the one `ref/moe.py` singles out.
 if (!native_bf16_projections) f32_to_bf16_bulk(x, b.x_bf16, g.n_embd, stream);
 // ---- logits = ffn_gate_inp @ bf16(x).  The weight is BF16, so this is `bf16_gemv` and not `s_gemv` -
@@ -595,10 +598,19 @@ if (pr18_unlikely(pr18_flags.remoe_trustkl_router)) {
 }
 // ---- routing: softmax over ALL experts, stable descending argsort with ties by index, gather, renormalise
 // the native fused router is canonical-512x10 only; anything else takes the generic top-k kernel
-if (native_router_enabled() && g.n_expert == 512 && k == 10) {
-    try { native_router_top10(b.logits, b.ids, b.weights, stream); }
-    catch (const std::exception& error) { err = v.name("router") + ": " + error.what(); return false; }
-} else router_top10(b.logits, 1, (int) g.n_expert, (int) k, b.ids, b.weights, stream);
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+const bool fused = resident != nullptr && db == nullptr &&
+    try_swift_router_t1_plan(b.logits, b.ids, b.weights, g.n_expert, k, *resident, stream);
+#else
+constexpr bool fused = false;
+#endif
+if (resident) resident->used = fused;
+if (!fused) {
+    if (native_router_enabled() && g.n_expert == 512 && k == 10) {
+        try { native_router_top10(b.logits, b.ids, b.weights, stream); }
+        catch (const std::exception& error) { err = v.name("router") + ": " + error.what(); return false; }
+    } else router_top10(b.logits, 1, (int) g.n_expert, (int) k, b.ids, b.weights, stream);
+}
 // ---- THE DOORBELL, AND IT IS THE WHOLE POINT OF THE PROTOCOL.  The routed experts' INPUT (`x`) and the
 //      miss list (`ids`, `weights`) are published to the host HERE, before anything that depends on them,
 //      so a CPU pool can start on them while the GPU keeps working.  Both the copy and the ring are

@@ -412,7 +412,7 @@ __global__ void __launch_bounds__(128) qsa_rope_chunk_kernel(QsaRopePair* out, i
 // the query) in ONE pass over a head's row.  The same arithmetic in the same order as the pair: the sum of squares goes
 // through the same block_sum, the scaled value is (s * x) * w as a float (the pair stored it and reloaded it), and a
 // rotated pair is rotated with rope_kernel's own expressions.  What changes is the traffic: the q chain read and wrote
-// the 24 heads' rows four times (split, norm read, norm write, rope read/write), this reads the source once and writes
+// the query heads' rows four times (split, norm read, norm write, rope read/write), this reads the source once and writes
 // the result once, and the rope runs in the block that already holds the row instead of 32-thread blocks.
 // Idea: halo-box/strix-llama.cpp #213 ("fused RMS norm + multi-section RoPE", MIT, The ggml authors); the kernel is ours.
 // in[t * in_ts + h * in_hs + d] -> out[t * out_ts + h * dim + d]; in and out may be the same buffer (a block reads its whole
@@ -471,18 +471,19 @@ __global__ void __launch_bounds__(256) rms_rope_rows_kernel(const float* in, int
         else o[tid] = sv[tid];
     }
 }
+using CompiledQsaLegacy = QsaLegacyLayout<strata::core::kCompiledGeometry.n_head, strata::core::kCompiledGeometry.head_dim>;
+
 __global__ void __launch_bounds__(256, 4) split_q_kernel(const float* __restrict__ qf, float* __restrict__ q, int64_t T) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= T * 24 * 256) return;
-    const int64_t qh = i >> 8, d = i & 255, t = qh / 24, h = qh - t * 24;
-    q[i] = qf[t * 24 * 512 + h * 512 + d];
+    if (i >= CompiledQsaLegacy::elements(T)) return;
+    q[i] = qf[CompiledQsaLegacy::query(i)];
 }
 __global__ void __launch_bounds__(256, 4) gate_attn_kernel(const float* __restrict__ a, const float* __restrict__ qf, uint16_t* __restrict__ o16,
                                  int64_t T, int64_t ld16) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= T * 24 * 256) return;
-    const int64_t qh = i >> 8, d = i & 255, t = qh / 24, h = qh - t * 24;
-    o16[t * ld16 + h * 256 + d] = hf(a[i] * (1.0f / (1.0f + expf(-qf[t * 24 * 512 + h * 512 + 256 + d]))));
+    if (i >= CompiledQsaLegacy::elements(T)) return;
+    o16[CompiledQsaLegacy::output(i, ld16)] =
+        hf(a[i] * (1.0f / (1.0f + expf(-qf[CompiledQsaLegacy::gate(i)]))));
 }
 
 // one block per (token, kv head, 64-value group); 64 threads. KV streaming: the pool page only if the block is

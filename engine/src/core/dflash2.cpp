@@ -622,11 +622,14 @@ bool Dflash2Drafter::alloc(std::string& err) {
     const char* prefix = std::getenv("STRATA_DF2_CAUSAL_PREFIX");
     const char* grid = std::getenv("STRATA_DF2_CONTEXT_GRID");
     const char* replay = std::getenv("STRATA_DF2_CATCHUP_64");
+    const char* final_writes = std::getenv("STRATA_DF2_FINAL_WRITES");
     const bool swift_batch =
         std::string_view(kGeometryName) == "q4_lite" && N_ == 2048 && NKV_ == 2 && NH_ == 16 &&
         L_ == 5 && HD_ == 128 && I_ == 6144 && taps_.size() == 5 && vocab_ == 248320 &&
         !std::getenv("STRATA_DF2_SKIP") && !std::getenv("STRATA_DF2_DUMP") &&
         !std::getenv("STRATA_DF2_GEMM") && !std::getenv("STRATA_DF2_GEMM4");
+    const bool final_writes_trial = final_writes && (final_writes[0] == '0' || final_writes[0] == '1') &&
+        !final_writes[1] && swift_batch && group_ == 16;
     const bool replay_trial = replay && (replay[0] == '0' || replay[0] == '1') && !replay[1] && swift_batch;
     const bool grid_trial = grid && (grid[0] == '0' || grid[0] == '1') && !grid[1] && swift_batch;
     const char* tail = std::getenv("STRATA_DF2_CONTEXT_TAIL");
@@ -637,7 +640,7 @@ bool Dflash2Drafter::alloc(std::string& err) {
     const bool topk_trial = topk && (topk[0] == '0' || topk[0] == '1') && !topk[1];
     const bool reuse_trial = reuse && std::strcmp(reuse, "1") == 0;
     const bool prefix_trial = prefix && (prefix[0] == '0' || prefix[0] == '1') && !prefix[1];
-    if ((warm_trial || mask_trial || reuse_trial || topk_trial || prefix_trial || tail_trial || grid_trial || replay_trial) && N_ == 2048) {
+    if ((warm_trial || mask_trial || reuse_trial || topk_trial || prefix_trial || tail_trial || grid_trial || replay_trial || final_writes_trial) && N_ == 2048) {
         hipDeviceProp_t p{};
         if (hipGetDeviceProperties(&p, device_) != hipSuccess) (void)hipGetLastError();
         else if (p.warpSize == 32 && kernels::gfx_arch_is(p.gcnArchName, "gfx1101")) {
@@ -655,6 +658,8 @@ bool Dflash2Drafter::alloc(std::string& err) {
             context_grid_probe_ = grid_trial && observe;
             deferred_batch_mode_ = replay_trial ? replay[0] - '0' : -1;
             deferred_batch_probe_ = replay_trial && observe;
+            final_writes_mode_ = final_writes_trial ? final_writes[0] - '0' : -1;
+            final_writes_probe_ = final_writes_trial && observe;
         }
     }
 #endif

@@ -12,6 +12,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -196,9 +197,10 @@ __device__ __forceinline__ int block_scan(int v, int* warp_sums, int& total) {
     return excl;
 }
 
-template <bool Hot, bool StrictQsaPages = false>
+template <bool Hot, bool StrictQsaPages = false, bool SwiftClock = false>
 __device__ __forceinline__ void resolve_body(KvStreamMap m, const int32_t* __restrict__ ids,
                                              const int32_t* __restrict__ steps, int n_q, int cap, int page_size) {
+    if constexpr (SwiftClock) page_size = 4;
     __shared__ int s_nmiss, s_lookups, s_cut;
     __shared__ __align__(16) int warp_sums[32];
     const int32_t prior = m.ctl[0];
@@ -255,7 +257,7 @@ __device__ __forceinline__ void resolve_body(KvStreamMap m, const int32_t* __res
         } else {
             // Keep the generic cell walk untouched for decode and other
             // callers: the strict producer's shortcut is prefill-only.
-            const bool ps4 = (page_size == 4);
+            const bool ps4 = page_size == 4;
             for (int i = threadIdx.x; i < width; i += RT) {
                 const int cell = qi[i];
                 if (cell < 0) continue;
@@ -300,7 +302,8 @@ __device__ __forceinline__ void resolve_body(KvStreamMap m, const int32_t* __res
     if constexpr (Hot) window = kv_hot_window(m.hot, live, page_size);
     int got = 0;
     for (int scanned = 0; got < need && scanned < 3 * n; scanned += RT) {
-        const int j = (int) (((long long) hand + threadIdx.x) % n);
+        const int j = SwiftClock ? kv_clock_advance(hand, (int) threadIdx.x, n)
+                                 : (int) (((long long) hand + threadIdx.x) % n);
         const bool mine = m.slot_stamp[j] == epoch;
         const int block = m.slot_block[j];
         bool cand = !mine && (block < 0 || m.slot_ref[j] == 0);
@@ -322,7 +325,7 @@ __device__ __forceinline__ void resolve_body(KvStreamMap m, const int32_t* __res
             m.slot_ref[j] = 0;
         }
         got += total < want ? total : want;
-        hand = (int) (((long long) hand + cut) % n);
+        hand = SwiftClock ? kv_clock_advance(hand, cut, n) : (int) (((long long) hand + cut) % n);
         __syncthreads();
     }
     // 3. re-point the table; the copy kernel fills the slots
@@ -334,7 +337,8 @@ __device__ __forceinline__ void resolve_body(KvStreamMap m, const int32_t* __res
         const int old = m.slot_block[sl];
         if (old >= 0 && old < m.n_blocks) m.page_table[old] = -1;
         m.slot_block[sl] = b;
-        m.slot_stamp[sl] = epoch;
+        if constexpr (!SwiftClock) m.slot_stamp[sl] = epoch;
+        // The sweep already stamped every chosen slot before its final barrier.
         m.slot_ref[sl] = 1;
         m.page_table[b] = sl;
     }
@@ -350,11 +354,11 @@ __device__ __forceinline__ void resolve_body(KvStreamMap m, const int32_t* __res
     }
 }
 
-template <bool Hot, bool StrictQsaPages = false>
+template <bool Hot, bool StrictQsaPages = false, bool SwiftClock = false>
 __global__ void STRATA_KVS_LB(RT, 1) resolve_kernel(KvStreamMap m, const int32_t* __restrict__ ids,
                                                      const int32_t* __restrict__ steps, int n_q, int cap,
                                                      int page_size) {
-    resolve_body<Hot, StrictQsaPages>(m, ids, steps, n_q, cap, page_size);
+    resolve_body<Hot, StrictQsaPages, SwiftClock>(m, ids, steps, n_q, cap, page_size);
 }
 
 // Lean per-kernel parameter structs to stay well within CUDA/HIP 4 KB pass-by-value kernel argument limit.
@@ -376,7 +380,7 @@ struct KvCopyGroups {
 static_assert(sizeof(KvCopyGroups) <= 2048, "gfx1101 4KB kernel param limit");
 
 // One block per distinct streamed slot: resolves all ntok[g] contiguous rows of slot g in a single epoch.
-template <bool Hot>
+template <bool Hot, bool SwiftClock = false>
 __global__ void STRATA_KVS_LB(RT, 1) resolve_groups_kernel(KvResolveMapGroups mg, const int32_t* __restrict__ ids,
                                                             const int32_t* __restrict__ steps, int cap, int page_size) {
     const unsigned g = blockIdx.x;
@@ -384,7 +388,7 @@ __global__ void STRATA_KVS_LB(RT, 1) resolve_groups_kernel(KvResolveMapGroups mg
     const KvStreamMap m = mg.map[g];
     const int first = mg.first[g];
     const int n_q = mg.ntok[g];
-    resolve_body<Hot>(m, ids + (long long) first * cap, steps + (long long) first * kStepCount, n_q, cap, page_size);
+    resolve_body<Hot, false, SwiftClock>(m, ids + (long long) first * cap, steps + (long long) first * kStepCount, n_q, cap, page_size);
 }
 
 // Bit-exact lookup table matching kv_q4_expand(0..15) in kv_cold_q4.hpp (eliminates branch + /7 per nibble).
@@ -575,10 +579,26 @@ void kv_stream_reset(const KvStreamMap& m, void* stream) {
     check("reset");
 }
 
-void kv_stream_resolve(const KvStreamMap& m, const QsaAttnPools& slots, const KvHostPools& host, int fmt,
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+static bool swift_clock_for(const KvStreamMap& m, const QsaShapes& s, int64_t cap) {
+    return m.swift_clock && m.n_slots >= RT && m.n_slots <= m.n_blocks && m.n_blocks <= 262144 &&
+           s.n_head == 16 && s.n_head_kv == 2 && s.head_dim == 256 && s.idx_dim == 128 &&
+           s.idx_top_k == 2048 && s.idx_block == 4 && s.page_size == 4 && cap == 2051;
+}
+static void swift_clock_receipt(bool grouped) {
+    const char* flag = std::getenv("STRATA_SWIFT_KV_CLOCK_PROBE");
+    if (!flag || std::strcmp(flag, "1") != 0) return;
+    static std::atomic<unsigned> seen{0};
+    const unsigned bit = grouped ? 2u : 1u;
+    if (!(seen.fetch_or(bit, std::memory_order_relaxed) & bit))
+        std::fprintf(stderr, "strata: Swift streamed KV clock enqueue route=%s\n", grouped ? "grouped" : "single");
+}
+#endif
+
+bool kv_stream_resolve(const KvStreamMap& m, const QsaAttnPools& slots, const KvHostPools& host, int fmt,
                        const int32_t* ids, const int32_t* steps, int64_t n_q, int64_t cap, const QsaShapes& s,
                        void* stream, bool strict_qsa_pages) {
-    if (n_q <= 0) return;
+    if (n_q <= 0) return false;
     validate_map_ptrs(m, "resolve");
     if (s.n_head_kv <= 0 || s.page_size <= 0 || s.head_dim <= 0 || (s.head_dim % KV_Q8_GROUP) != 0 || cap <= 0) {
         std::fprintf(stderr, "kv_stream: resolve: invalid shapes/cap\n");
@@ -596,9 +616,19 @@ void kv_stream_resolve(const KvStreamMap& m, const QsaAttnPools& slots, const Kv
                              "slot twice\n", (long long) m.n_slots, RT);
         std::exit(1);
     }
+    bool swift_clock = false;
     const bool hot = fmt == kKvInt8 && m.hot.enabled();
 #if defined(STRATA_USE_HIP) && defined(__linux__)
-    if (strict_qsa_pages && s.page_size == 4 && s.idx_block == 4) {
+    swift_clock = swift_clock_for(m, s, cap);
+    if (swift_clock) {
+        const auto launch = [&]<bool Hot, bool Strict>() {
+            resolve_kernel<Hot, Strict, true><<<1, RT, 0, (cudaStream_t) stream>>>(m, ids, steps, (int) n_q, (int) cap, 4);
+        };
+        if (strict_qsa_pages && hot) launch.template operator()<true, true>();
+        else if (strict_qsa_pages) launch.template operator()<false, true>();
+        else if (hot) launch.template operator()<true, false>();
+        else launch.template operator()<false, false>();
+    } else if (strict_qsa_pages && s.page_size == 4 && s.idx_block == 4) {
         if (hot)
             resolve_kernel<true, true><<<1, RT, 0, (cudaStream_t) stream>>>(m, ids, steps, (int) n_q, (int) cap, 4);
         else
@@ -618,11 +648,15 @@ void kv_stream_resolve(const KvStreamMap& m, const QsaAttnPools& slots, const Kv
     copy_kernel<<<96, 128, 0, (cudaStream_t) stream>>>(m, runs_of(slots, host, fmt, s));
 #endif
     check("copy");
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+    if (swift_clock) swift_clock_receipt(false);
+#endif
+    return swift_clock;
 }
 
-void kv_stream_resolve_groups(const KvResolveGroups& g, const int32_t* ids, const int32_t* steps, int64_t cap,
+bool kv_stream_resolve_groups(const KvResolveGroups& g, const int32_t* ids, const int32_t* steps, int64_t cap,
                               const QsaShapes& s, void* stream) {
-    if (g.ng <= 0) return;
+    if (g.ng <= 0) return false;
     if (g.ng > kKvResolveMaxGroups) {
         std::fprintf(stderr, "kv_stream_resolve_groups: ng %d exceeds %d\n", g.ng, kKvResolveMaxGroups);
         std::exit(1);
@@ -639,6 +673,11 @@ void kv_stream_resolve_groups(const KvResolveGroups& g, const int32_t* ids, cons
     KvCopyGroups cg{};
     mg.ng = cg.ng = g.ng;
     bool hot = false;
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+    bool swift_clock = true;
+#else
+    bool swift_clock = false;
+#endif
     for (int i = 0; i < g.ng; ++i) {
         if (g.ntok[i] < 1 || g.map[i].n_slots < RT || !g.map[i].page_table || !g.map[i].ctl ||
             !g.map[i].slot_block || !g.map[i].slot_stamp || !g.map[i].slot_ref ||
@@ -655,6 +694,9 @@ void kv_stream_resolve_groups(const KvResolveGroups& g, const int32_t* ids, cons
             }
         }
         mg.map[i] = g.map[i];
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+        swift_clock = swift_clock && swift_clock_for(mg.map[i], s, cap);
+#endif
         if (g.fmt[i] != kKvInt8) mg.map[i].hot = {};
         hot = hot || mg.map[i].hot.enabled();
         mg.first[i] = g.first[i];
@@ -665,6 +707,14 @@ void kv_stream_resolve_groups(const KvResolveGroups& g, const int32_t* ids, cons
         cg.runs[i] = runs_of(g.slots[i], g.host[i], g.fmt[i], s);
     }
     const cudaStream_t cs = (cudaStream_t) stream;
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+    if (swift_clock) {
+        if (hot)
+            resolve_groups_kernel<true, true><<<(unsigned) g.ng, RT, 0, cs>>>(mg, ids, steps, (int) cap, 4);
+        else
+            resolve_groups_kernel<false, true><<<(unsigned) g.ng, RT, 0, cs>>>(mg, ids, steps, (int) cap, 4);
+    } else
+#endif
     if (hot)
         resolve_groups_kernel<true><<<(unsigned) g.ng, RT, 0, cs>>>(mg, ids, steps, (int) cap, (int) s.page_size);
     else
@@ -677,6 +727,10 @@ void kv_stream_resolve_groups(const KvResolveGroups& g, const int32_t* ids, cons
 #endif
     copy_groups_kernel<<<dim3(copy_x, (unsigned) g.ng), 128, 0, cs>>>(cg);
     check("copy groups");
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+    if (swift_clock) swift_clock_receipt(true);
+#endif
+    return swift_clock;
 }
 
 void kv_ring_table(int32_t* page_table, int64_t n_blocks, int64_t n_slots, void* stream) {

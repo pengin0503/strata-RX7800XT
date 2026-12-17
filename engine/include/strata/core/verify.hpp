@@ -746,6 +746,11 @@ private:
     int32_t* h_pos_ = nullptr;   int32_t* m_pos_ = nullptr;     // T * n_head
     // [0]=n_keep, [1]=n_keep-1, [2..2+max_t-1]=positions. The optional history log appends the window token count.
     int32_t* h_commit_ = nullptr; int32_t* m_commit_ = nullptr;
+    // The per-graph ABI is stable: either FP32 or exact original Q8_0
+    // in the same mapped allocation. Batched records always use FP32.
+    bool swift_verify_ple_q8_ = false;
+    bool packed_ple_window(int T) const;
+    bool gather_ple_window(const uint32_t* rows, int T, std::string& err);
     float* h_ple_ = nullptr;     float* m_ple_ = nullptr;       // T * n_embd
     int32_t* h_out_ = nullptr;   int32_t* m_out_ = nullptr;     // T argmax ids
     // STRATA_TAP_FILE (off by default; nothing is allocated or captured without it): the DFlash2 experiment's hook.
@@ -851,6 +856,8 @@ private:
     int32_t* topk_scratch_ = nullptr;   // qsa_block_topk_long's multi-CTA exchange (STRATA_SELECT_LONG=1 only)
     float *logits_ = nullptr, *w_ = nullptr, *shared_ = nullptr, *parts_ = nullptr, *hit_out_ = nullptr;
     int32_t *ids_ = nullptr, *hit_slot_ = nullptr, *hit_dst_ = nullptr, *hit_count_ = nullptr;
+    bool swift_router_t1_plan_ = false;
+    bool swift_resident_plan_mask_ = false;
     uint32_t* router_plan_arrivals_ = nullptr;                  // one device word per verify group
     int32_t* plan_ = nullptr;                                     // device copy of the plan block
     uint8_t* staging_ = nullptr;                                  // VRAM slots for the PCIe share of the misses

@@ -536,6 +536,73 @@ void prefetched_keys_are_reused(const std::string& dir) {
 }
 
 #if defined(__linux__)
+// Request the exact wire bytes independently of device replay, with
+// wide-enough sentinels to catch a mistaken FP32 write into a raw slab.
+void q8_verify_wire(const std::string& dir) {
+    if (!k::swift_ple_geometry(strata::core::kCompiledGeometry)) return;
+    const auto path = write_format_table(dir, k::ple_format_info(k::PleFormat::Q8_0), 128);
+    if (path.empty()) { CHECK(false, "cannot write verify Q8 table"); return; }
+    constexpr size_t rb = k::PLE_ROW_BYTES_Q8_0, heads = k::PLE_N_HEADS, max_t = 8;
+    std::array<std::array<uint8_t, rb>, 128> wire;
+    {
+        strata::GgufFile g(path);
+        std::fstream f(path, std::ios::binary | std::ios::in | std::ios::out);
+        f.seekp(g.data_start());
+        for (size_t i = 0; i < wire.size(); ++i) {
+            expected_row(uint32_t(i), rb, wire[i].data());
+            for (size_t b = 0; b < rb; b += 34) wire[i][b + 1] &= 0x7b;
+            if (i == 42) { wire[i][0] = 0; wire[i][1] = 0x7c; } // deliberately unsupported non-finite scale
+            f.write(reinterpret_cast<const char*>(wire[i].data()), rb);
+        }
+        CHECK(f.good(), "write verify Q8 scales");
+    }
+    const auto* old = std::getenv("STRATA_R21_PLE_WINDOW_DEDUP");
+    const std::string prior = old ? old : "";
+    const bool had_old = old != nullptr;
+    ::setenv("STRATA_R21_PLE_WINDOW_DEDUP", "1", 1);
+    for (bool worker : {false, true}) {
+        k::PleTable t;
+        k::PleIoOptions io;
+        io.io_thread = worker;
+        io.max_inflight = 2;
+        io.cache_rows = 0;
+        std::string err;
+        CHECK(t.open(path, err, io) && t.verify_q8_eligible(), "verify Q8 open: %s",err.c_str());
+        for (size_t n : {1u, 3u, 8u}) for (unsigned pattern : {0u, 1u, 2u}) {
+            std::array<uint32_t, max_t * heads> ids;
+            for (size_t i = 0; i < n * heads; ++i) ids[i] = uint32_t(i % 8 + (i / 8 % 2 ? i / heads * 11 + 48 : 0));
+            if (n > 1) ids[heads + 1] = UINT32_MAX;
+            if (pattern == 1) t.prefetch_batch(ids.data(), n);
+            if (pattern == 2) {
+                t.prefetch_rows(ids.data());
+                t.prefetch_rows(ids.data() + heads * (n - 1));
+            }
+            std::array<uint8_t, max_t * heads * rb + 2> raw;
+            raw.fill(0x5a);
+            const size_t bytes = n * heads * rb;
+            CHECK(t.gather_verify_q8(ids.data(), n, raw.data() + 1, bytes, err),
+                  "verify Q8 gather T=%zu pattern=%u: %s", n, pattern, err.c_str());
+            for (size_t i = 0; i < n * heads; ++i) {
+                const auto* got = raw.data() + 1 + i * rb;
+                if (ids[i] < wire.size()) CHECK(!std::memcmp(got, wire[ids[i]].data(), rb), "verify Q8 row %zu", i);
+                else CHECK(std::all_of(got, got + rb, [](auto b) { return !b; }), "verify Q8 absent row %zu", i);
+            }
+            CHECK(raw.front() == 0x5a && raw[bytes + 1] == 0x5a, "verify Q8 overran the wire slab");
+            CHECK(!t.gather_verify_q8(ids.data(), n, raw.data() + 1, bytes - 1, err), "accepted undersized Q8 slab");
+        }
+        std::array<uint32_t, heads> nonfinite{};
+        nonfinite[0] = 42;
+        std::array<uint8_t, heads * rb> rejected{};
+        CHECK(!t.gather_verify_q8(nonfinite.data(), 1, rejected.data(), rejected.size(), err) &&
+              err.find("non-finite") != std::string::npos, "silently published non-finite Q8 scale");
+    }
+    if (had_old) ::setenv("STRATA_R21_PLE_WINDOW_DEDUP", prior.c_str(), 1);
+    else ::unsetenv("STRATA_R21_PLE_WINDOW_DEDUP");
+    std::filesystem::remove(path);
+}
+#endif
+
+#if defined(__linux__)
 // Real Q8 reader, not just the planner. Exercise new slots excluded by
 // the admission heuristic, a mixed physical map, and dependency-only
 // slots reused by later calls without issuing empty I/O.
@@ -1284,6 +1351,7 @@ int main(int argc, char** argv) {
         all_formats_round_trip(dir);               // every format of k::ple_formats(), both readers, vs its dequantizer
 #if defined(__linux__)
         incremental_q8_owners(dir);
+        q8_verify_wire(dir);
 #endif
         if (g_fail != 0) return 1;
         const int r90 = selftest(dir, ng::ROW_BYTES);

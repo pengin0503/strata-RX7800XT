@@ -1,6 +1,7 @@
 // src/prefill/kernels.cu - see include/strata/prefill/kernels.hpp.
 // Supports AMD RX 7800 XT (gfx1101, Wave32, 60 CUs, 64 MiB Infinity Cache, ROCm 10.2 / HIP) and NVIDIA CUDA (sm_86 / sm_80+ / sm_70).
 #include "strata/prefill/kernels.hpp"
+#include "strata/prefill/qsa_legacy_layout.hpp"
 #include "strata/prefill/paged_kv.hpp"
 #include "strata/prefill/moe_metadata.hpp"
 #include "strata/prefill/qsa_rope_layout.hpp"
@@ -1384,14 +1385,14 @@ QsaRopeRowsPath rms_rope_rows(const float* in, int64_t in_ts, int64_t in_hs, flo
 
 void split_q(const float* q_full, float* q, int64_t T, void* stream) {
     if (T <= 0) return;
-    split_q_kernel<<<blocks_for(T * 24 * 256), 256, 0, (GpuStream) stream>>>(q_full, q, T);
+    split_q_kernel<<<blocks_for(CompiledQsaLegacy::elements(T)), 256, 0, (GpuStream) stream>>>(q_full, q, T);
     check("split_q");
 }
 
 void gate_attn(const float* attn, const float* q_full, uint16_t* out16, int64_t T, void* stream, int64_t ld16) {
     if (T <= 0) return;
-    gate_attn_kernel<<<blocks_for(T * 24 * 256), 256, 0, (GpuStream) stream>>>(attn, q_full, out16, T,
-                                                                                 ld16 > 0 ? ld16 : 24 * 256);
+    gate_attn_kernel<<<blocks_for(CompiledQsaLegacy::elements(T)), 256, 0, (GpuStream) stream>>>(attn, q_full, out16, T,
+                                                                                 ld16 > 0 ? ld16 : CompiledQsaLegacy::width);
     check("gate_attn");
 }
 

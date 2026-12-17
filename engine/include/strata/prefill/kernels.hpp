@@ -228,9 +228,10 @@ bool enqueue_qsa_rope_chunk(QsaRopePair* out, int64_t pos0, int64_t rows,
 QsaRopeRowsPath rms_rope_rows(const float* in, int64_t in_ts, int64_t in_hs, float* out, int64_t out_ts, const float* w, int64_t T,
                    int64_t heads, int64_t dim, float eps, int64_t pos0, const strata::kernels::RopeScaling& scaling,
                    void* stream, QsaRopeChunk shared_angles = {});
-/// q_full [T, 24, 512] (q | gate per head) -> q [T, 24, 256]
+/// q_full [T, compiled_heads, 2*head_dim] (q | gate per head) -> compact q.
 void split_q(const float* q_full, float* q, int64_t T, void* stream);
-/// attn[t, h, d] *= sigmoid(q_full[t, h, 256 + d]) -> out16 (fp16 bits: the o-projection is quantized)
+/// attn[t, h, d] *= sigmoid(q_full[t, h, head_dim + d]) -> out16 (FP16 bits),
+/// with an optional padded output row stride at least compiled_heads * head_dim.
 void gate_attn(const float* attn, const float* q_full, uint16_t* out16, int64_t T, void* stream, int64_t ld16 = 0);
 
 /// K and V of T consecutive cells (positions pos0..pos0+T-1; K normed and rotated) into the paged pools: FP16

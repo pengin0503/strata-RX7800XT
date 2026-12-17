@@ -105,6 +105,8 @@ void Prefill::lm_release() {
     m.lm.no_residual_host = false;
     m.lm.qsa_steps = nullptr;
     m.lm.qsa_steps_probe = false;
+    m.lm.qsa_rope_angles = nullptr;
+    m.lm.qsa_rope_mode = -1;
     m.lm.hc_ffn_up = nullptr;
     m.lm.hc_up_views_mode = -1;
 }
@@ -306,15 +308,37 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, int64_t cap) {
     constexpr uint64_t hc_view_bytes = (hc_view_elements * sizeof(uint16_t) + 255) & ~uint64_t(255);
     uint64_t hc_extra = strata::prefill::lm_hc_up_view_bytes(hc_views_mode, hc_views_mode >= 0, s_use, m.T,
         hc_view_bytes, bytes, uint64_t(room));
+    int rope_mode = -1;
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+    const int asked_rope = moe_metadata_mode(std::getenv("STRATA_PF_SWIFT_LM_QSA_ROPE"));
+    const char* pair_reload = std::getenv("STRATA_PF_QSA_PAIR_RELOAD");
+    if (asked_rope >= 0 && !split && !lm_force_ && !m.pp && !m.kv_paged && qsa_fuse_nr() &&
+        (!pair_reload || std::strcmp(pair_reload, "1")) && !strata::kernels::mrope_table() &&
+        !strata::kernels::rope_table_for(strata::kernels::rope_scaling()).cos &&
+        moe_metadata_gfx1101() && strata::kernels::cpu::is_swift_iq3_xxs(strata::kernels::cpu::expert_layout(), g))
+        rope_mode = asked_rope;
+#endif
+    uint64_t rope_extra = swift_lm_rope_room(rope_mode, s_use, bytes, hc_extra, uint64_t(room));
     void* d = nullptr;
-    if (cudaMalloc(&d, bytes + hc_extra) != cudaSuccess) {
+    auto allocate = [&](uint64_t n) {
+        if (cudaMalloc(&d, n) == cudaSuccess) return true;
         (void) cudaGetLastError();
-        if (!hc_extra || cudaMalloc(&d, bytes) != cudaSuccess) {
-            (void) cudaGetLastError();
-            why = "the super-chunk's buffers (" + std::to_string(bytes >> 20) + " MiB) do not fit";
-            return 0;
-        }
-        hc_extra = 0;  // Optional scratch must not turn a fitting layer-major walk into a different path.
+        return false;
+    };
+    bool slab_ok = allocate(bytes + hc_extra + rope_extra);
+    // Preserve the base geometry, and give the pre-existing HC option
+    // priority. The new scratch is the first thing to give up.
+    if (!slab_ok && rope_extra) {
+        rope_extra = 0;
+        slab_ok = allocate(bytes + hc_extra);
+    }
+    if (!slab_ok && hc_extra) {
+        hc_extra = 0;
+        slab_ok = allocate(bytes);
+    }
+    if (!slab_ok) {
+        why = "the super-chunk's buffers (" + std::to_string(bytes >> 20) + " MiB) do not fit";
+        return 0;
     }
     lb.dev = d;
     uint8_t* q = (uint8_t*) d;
@@ -337,6 +361,8 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, int64_t cap) {
     lb.qsa_steps_probe = qsa_steps_probe;
     lb.hc_ffn_up = hc_extra ? reinterpret_cast<uint16_t*>(carve_b(hc_extra)) : nullptr;
     lb.hc_up_views_mode = hc_views_mode;
+    lb.qsa_rope_angles = rope_extra ? reinterpret_cast<QsaRopePair*>(carve_b(rope_extra)) : nullptr;
+    lb.qsa_rope_mode = rope_mode;
     for (int b = 0; b < 2; ++b)
         for (cudaEvent_t* e : {&lb.ev_in[b], &lb.ev_done[b], &lb.ev_out[b]})
             if (*e == nullptr && cudaEventCreateWithFlags(e, cudaEventDisableTiming) != cudaSuccess) {

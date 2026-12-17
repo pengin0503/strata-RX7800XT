@@ -471,6 +471,16 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         (void) cudaGetLastError();
     }
 #endif
+    swift_verify_ple_q8_ = false;
+#if defined(__linux__) && defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+    if (env_opt_bool("STRATA_SWIFT_VERIFY_PLE_Q8") == 1 && ss.ple.ready() &&
+        ss.ple.table->verify_q8_eligible() && N == 2048 && lb_ == 0 && le_ == g.n_layers &&
+        !hand_in_ && !hand_out_ && !next_ && !split_ &&
+        strata::kernels::cpu::is_swift_iq3_xxs(strata::kernels::cpu::expert_layout(), g)) {
+        swift_verify_ple_q8_ = is_gfx1101();
+        (void) cudaGetLastError();
+    }
+#endif
     ple_history_log_ = false;
 #if defined(STRATA_USE_HIP) && defined(__linux__)
     if (ss.ple.ready() && ple_stage() && env_opt_bool("STRATA_PLE_HISTORY_LOG") == 1) {
@@ -783,6 +793,19 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         swift_mall_ = is_gfx1101();
         const char* trace = std::getenv("STRATA_SWIFT_MALL_TRACE");
         mall_trace = swift_mall_ && trace && std::strcmp(trace, "1") == 0;
+    }
+#endif
+    swift_router_t1_plan_ = false;
+    swift_resident_plan_mask_ = false;
+#if defined(__linux__) && defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+    const bool t1_plan = env_opt_bool("STRATA_SWIFT_T1_ROUTER_PLAN") == 1;
+    const bool mask_plan = env_opt_bool("STRATA_SWIFT_RESIDENT_PLAN_MASK") == 1;
+    if ((t1_plan || mask_plan) && lb_ == 0 && le_ == g.n_layers &&
+        strata::kernels::cpu::is_swift_iq3_xxs(strata::kernels::cpu::expert_layout(), g)) {
+        const bool eligible = is_gfx1101();
+        swift_router_t1_plan_ = t1_plan && eligible;
+        swift_resident_plan_mask_ = mask_plan && eligible;
+        (void) cudaGetLastError();
     }
 #endif
     const bool need_hcount   = (hflag_out_d_ != nullptr && hcount_d_ == nullptr);

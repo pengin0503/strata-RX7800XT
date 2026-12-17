@@ -8,6 +8,8 @@
 #include "strata/prefill/lm_qsa_steps.hpp"
 #include "strata/prefill/lm_residual_slots.hpp"
 #include "strata/prefill/swift_lm_router_handoff.hpp"
+#include "strata/prefill/swift_lm_qsa.hpp"
+#include "strata/prefill/projection_label.hpp"
 #include "strata/prefill/swift_embedding.hpp"
 #include "strata/prefill/mixed_prefill_handoff.hpp"
 #include "strata/prefill/copy_events.hpp"

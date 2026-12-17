@@ -1,5 +1,7 @@
 """Public rocprofv3 CSV shapes, synthetic clocks/dispatches only."""
+from collections import Counter
 import csv
+import random
 from pathlib import Path
 import tempfile
 import unittest
@@ -87,6 +89,34 @@ class Profile(unittest.TestCase):
         self.assertEqual(result["mtp"]["accepted"], 2)
         self.assertEqual(result["suffix"]["accepted"], 1)
         self.assertEqual(result["verified_rows"], 8)
+
+    def test_activity_transitions_match_brute_union_solo_and_event_counts(self):
+        rng = random.Random(41)
+        for high in (0, (1 << 26) - 120, (1 << 48) - 79):
+            intervals = [(rng.choice(prof.CATEGORIES), high + p, high + q)
+                         for p, q in (sorted((rng.randrange(250), rng.randrange(250)))
+                                      for _ in range(196))]
+            rng.shuffle(intervals)
+            timeline = prof.Timeline()
+            for event in intervals:
+                timeline.add(*event)
+            calls = Counter(kind for kind, _, _ in intervals)
+            union, solo, observed = Counter(), Counter(), 0
+            for time_ns in range(high, high + 250):
+                active = {kind for kind, start, stop in intervals if start <= time_ns < stop}
+                observed += bool(active)
+                union.update(active)
+                if len(active) == 1:
+                    solo.update(active)
+            expected = {kind: {"events": calls[kind], "union_ns": union[kind], "solo_ns": solo[kind]}
+                        for kind in prof.CATEGORIES if calls[kind]}
+            self.assertEqual(timeline.report(), {"observed_union_ns": observed, "categories": expected})
+
+    def test_reversed_interval_fails_at_first_unpaired_stop(self):
+        timeline = prof.Timeline()
+        timeline.add("qsa_attn", 10, 5)
+        with self.assertRaisesRegex(ValueError, "stop without start"):
+            timeline.report()
 
     def test_no_evidence_without_matching_anchors_shapes_and_domains(self):
         for change in (

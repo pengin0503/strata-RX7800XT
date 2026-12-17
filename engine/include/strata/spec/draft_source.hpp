@@ -41,9 +41,13 @@ public:
     void reset() override { d_.reset(); }
     void append(const int32_t* tokens, size_t n) override { d_.append(tokens, n); }
     int propose(const int32_t* tail, int n_tail, int n_pending, int max_k, int32_t* out, int* match) override {
-        n_pending = n_pending < n_tail ? n_pending : n_tail;
-        const int k = d_.propose_after(tail + (n_tail - n_pending), n_pending, max_k, out);
-        *match = k > 0 ? d_.last_match() : 0;
+        const int pending = (tail && n_pending > 0 && n_tail > 0) ?
+            (n_pending < n_tail ? n_pending : n_tail) : 0;
+        // In the committed-only case use the native suffix fast path.
+        // Do not form a pointer from an empty or absent continuation.
+        const int k = pending ? d_.propose_after(tail + (n_tail - pending), pending, max_k, out)
+                              : d_.propose(max_k, out);
+        if (match) *match = k > 0 ? d_.last_match() : 0;
         return k;
     }
 

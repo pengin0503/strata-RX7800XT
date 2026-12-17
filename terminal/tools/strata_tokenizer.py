@@ -23,7 +23,7 @@ if sys.platform == "win32":
 import bisect
 import heapq
 from collections import OrderedDict, deque
-from codecs import charmap_decode
+from codecs import charmap_build, charmap_decode, charmap_encode
 from itertools import islice, zip_longest
 import json
 import os
@@ -56,6 +56,7 @@ BYTE_TO_UNICODE = bytes_to_unicode()
 # A complete 256-character map: the same UTF-8 byte alphabet in a single C pass.
 _BYTE_ALPHABET = "".join(BYTE_TO_UNICODE[b] for b in range(256))
 UNICODE_TO_BYTE = {v: k for k, v in BYTE_TO_UNICODE.items()}
+_BYTE_CODES = charmap_build(_BYTE_ALPHABET)
 
 # The `qwen35` pre-tokenizer, transcribed from the ORACLE rather than from the family resemblance:
 # `.ref/llama.cpp/src/llama-vocab.cpp` L396, `case LLAMA_VOCAB_PRE_TYPE_QWEN35`.  The commented-out line
@@ -293,6 +294,8 @@ class Tokenizer:
         # token containing regex metacharacters (several do: `<|`, `[`, `(`) is matched literally.
         self._always_re = self._alt(always)
         self._special_re = self._alt(list(self.special_tokens))
+        self._always_initial = self._common_initial(always)
+        self._special_initial = self._common_initial(self.special_tokens)
         # Initialize once, rather than allocating a default dict and looking it up
         # through __dict__.setdefault on each encoded segment or decoded token.
         self._piece_ids: dict[str, list[int]] = {}
@@ -520,7 +523,16 @@ class Tokenizer:
             trial[piece] = None
 
     def _piece_ids_miss(self, piece: str) -> list[int]:
-        mapped = charmap_decode(piece.encode("utf-8"), "strict", _BYTE_ALPHABET)[0]
+        if piece.isascii():
+            if len(piece) == 1:
+                mapped = _BYTE_ALPHABET[ord(piece)]
+            elif not piece or (piece.isprintable() and " " not in piece):
+                # Visible ASCII (0x21–0x7e) is already the BPE alphabet.
+                mapped = piece
+            else:
+                mapped = charmap_decode(piece.encode("ascii"), "strict", _BYTE_ALPHABET)[0]
+        else:
+            mapped = charmap_decode(piece.encode("utf-8"), "strict", _BYTE_ALPHABET)[0]
         direct = self.ids.get(mapped) if self.ignore_merges else None
         if direct is not None:
             got = [direct]
@@ -593,6 +605,18 @@ class Tokenizer:
             total += len(got)
         return total
 
+    @staticmethod
+    def _common_initial(literals):
+        initials = {literal[0] for literal in literals if literal}
+        return next(iter(initials)) if len(initials) == 1 else None
+
+    def _skip_special_search(self, text: str, pat, plain) -> bool:
+        if not isinstance(plain, (list, tuple)) or plain:
+            return False
+        initial = (self._special_initial if pat is self._special_re else
+                   self._always_initial if pat is self._always_re else None)
+        return initial is not None and initial not in text
+
     def _encode_matching(self, text: str, pat, plain=(), marks: list | None = None) -> list[int]:
         """Encode `text`, emitting any literal `pat` matches as single tokens and BPE-ing the rest.
 
@@ -613,6 +637,8 @@ class Tokenizer:
             table = self._swift_digit_table
             return list(text.encode("ascii").translate(table) if table is not None
                         else map(digits.__getitem__, text))
+        if self._skip_special_search(text, pat, plain):
+            return self._encode_plain(text)
         out: list[int] = []
         pos = 0
         # Matches arrive in text order. For reusable span sequences, consume each
@@ -666,6 +692,8 @@ class Tokenizer:
                 and (pat is self._always_re or pat is self._special_re)
                 and text.isascii() and text.isdecimal()):
             return len(text)
+        if self._skip_special_search(text, pat, plain):
+            return self._count_plain(text)
         total = 0
         pos = 0
         span_sequence = isinstance(plain, (list, tuple)) and bool(plain)
@@ -708,13 +736,12 @@ class Tokenizer:
                 # the byte alphabet); for Qwen's ASCII specials it is the same bytes the alphabet would give
                 b = cache[i] = self.tokens[i].encode("utf-8")
                 return b
-            raw = bytearray()
-            for ch in self.tokens[i]:
-                v = UNICODE_TO_BYTE.get(ch)
-                if v is None:
-                    raise KeyError("token %d contains a character outside the byte alphabet: %r" % (i, ch))
-                raw.append(v)
-            b = cache[i] = bytes(raw)
+            token = self.tokens[i]
+            try:
+                b = cache[i] = charmap_encode(token, "strict", _BYTE_CODES)[0]
+            except UnicodeEncodeError as exc:
+                ch = token[exc.start]
+                raise KeyError("token %d contains a character outside the byte alphabet: %r" % (i, ch)) from None
         return b
 
     _builtin_token_bytes = token_bytes

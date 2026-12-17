@@ -385,7 +385,7 @@ bool paged_prompt_parity(k::KvStreamMap m, const Pools& ref, const Pools& slots,
 }
 #endif
 
-bool run(int fmt) {
+bool run(int fmt, bool swift_clock = false) {
     const char* name = fmt == k::kKvHybrid ? "k8v4" : fmt == k::kKvQ4 ? "q4_0" : fmt == k::kKvInt8 ? "int8" : "fp16";
     k::QsaShapes s = k::qsa_real_shapes();
     const int64_t N = 40000, n_blocks = (N + 3) / 4, n_slots = 8 * 516 + 700;   // must evict: slots < blocks
@@ -410,6 +410,7 @@ bool run(int fmt) {
     m.miss_block = dalloc<int32_t>(n_slots); m.miss_slot = dalloc<int32_t>(n_slots);
     m.ctl = dalloc<int32_t>(k::kKvCtlInts);
     m.n_blocks = n_blocks; m.n_slots = n_slots;
+    m.swift_clock = swift_clock;
     k::kv_stream_reset(m, nullptr);
 
     float* kc = dalloc<float>(H * D);
@@ -472,9 +473,12 @@ bool run(int fmt) {
             k::KvResolveGroups g{};
             g.ng = 1; g.map[0] = m; g.slots[0] = slots.attn(m.page_table);
             g.host[0] = host.p; g.fmt[0] = fmt; g.ntok[0] = n_q;
-            k::kv_stream_resolve_groups(g, ids, steps, cap, s, nullptr);
+            if (k::kv_stream_resolve_groups(g, ids, steps, cap, s, nullptr) != swift_clock) ++bad;
         } else {
-            k::kv_stream_resolve(m, slots.attn(m.page_table), host.p, fmt, ids, steps, n_q, cap, s, nullptr);
+            // The dense subset is unconditionally valid for strict QSA pages.
+            const bool strict = swift_clock && pos + 1 <= cap;
+            if (k::kv_stream_resolve(m, slots.attn(m.page_table), host.p, fmt, ids, steps, n_q, cap, s, nullptr, strict)
+                    != swift_clock) ++bad;
         }
         k::qsa_decode_attn_batch(q, slots.attn(m.page_table), ids, steps, cap, s, scratch, out_str, n_q, nullptr);
         ck(cudaDeviceSynchronize(), "batch");
@@ -588,6 +592,16 @@ int main() {
     std::printf("kv_stream_parity: streamed vs resident KV, bitwise\n");
     const bool a = run(k::kKvInt8), b = run(k::kKvF16), c = run(k::kKvQ4), d = run(k::kKvHybrid);
     if (!a || !b || !c || !d) ++g_fail;
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+    if (const char* e = std::getenv("STRATA_SWIFT_KV_CLOCK_PARITY"); e && std::strcmp(e, "1") == 0) {
+        cudaDeviceProp prop{};
+        if (cudaGetDeviceProperties(&prop, 0) != cudaSuccess || prop.warpSize != 32 ||
+            !k::gfx_arch_is(prop.gcnArchName, "gfx1101") || k::qsa_real_shapes().n_head != 16) {
+            std::fprintf(stderr, "Swift clock parity requires a q4_lite build on gfx1101\n");
+            ++g_fail;
+        } else if (!run(k::kKvInt8, true)) ++g_fail;
+    }
+#endif
     std::printf(g_fail ? "FAIL\n" : "PASS\n");
     return g_fail ? 1 : 0;
 }

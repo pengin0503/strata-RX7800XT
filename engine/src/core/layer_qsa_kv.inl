@@ -384,6 +384,10 @@ static uint64_t qsa_state_init_impl(const ModelGeometry& g, int64_t max_cells, v
     st.map.n_blocks = pages;
     st.map.n_slots = p.slots;
     if (p.mode == 1) {
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+        st.map.swift_clock = full_qsa &&
+            swift_kv_init_enabled(std::getenv("STRATA_SWIFT_KV_CLOCK"), g);
+#endif
         if (st.kv_int8)
             st.map.hot = strata::kernels::kv_hot_config(std::getenv("STRATA_KV_HOT_RECENT"),
                                                         std::getenv("STRATA_KV_HOT_SINK"));

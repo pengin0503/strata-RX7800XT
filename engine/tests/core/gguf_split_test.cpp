@@ -354,6 +354,34 @@ int main(int argc, char** argv) {
         catch (const std::exception& e) { why = e.what(); }
         check(why.find("in two shards") != std::string::npos, "an unrelated shard cannot introduce a duplicate");
     }
+    {
+        TempDir d;
+        const auto a = d.path / "first.gguf", b = d.path / "second.gguf";
+        const std::vector<std::string> paths{a.string(), b.string()};
+        auto keys = fixture::split_keys(0, 2, 4);
+        keys.push_back(fixture::str("general.architecture", "qwen4exp"));
+        fixture::write(a, keys, {{"first", {8}, F32, 1}, {"second", {8}, F32, 2}});
+        bool duplicate = false;
+        for (bool rev : {false, true}) {
+            fixture::write(b, fixture::split_keys(1, 2, 4), rev
+                ? std::vector<Tensor>{{"second", {8}, F32, 3}, {"first", {8}, F32, 4}}
+                : std::vector<Tensor>{{"output.weight", {8}, F32, 3}, {"output.input_scale", {8}, F32, 4}});
+            try {
+                const auto m = strata::GgufModel::native_preflight(paths);
+                const auto w = strata::GgufModel::native_weights(paths, nullptr);
+                size_t s = 99;
+                check(!rev && m.find("first", &s) != nullptr && s == 0 &&
+                      m.find_input_scale_for("output.weight", &s) && s == 1 &&
+                      w.find("output.weight", &s) != nullptr && s == 1 &&
+                      !w.find("absent", &s) && s == 1,
+                      "two-shard native preflight and weights use exact shard ownership");
+            } catch (const std::exception& e) {
+                duplicate = rev && e.what() == error_of(paths) &&
+                            std::string(e.what()).find("tensor second is in two shards") != std::string::npos;
+            }
+        }
+        check(duplicate, "two-shard native duplicate report keeps second shard's directory order");
+    }
     std::printf(g_fail ? "gguf_split_test: %d FAILED\n" : "gguf_split_test: all passed\n", g_fail);
     return g_fail ? 1 : 0;
 }

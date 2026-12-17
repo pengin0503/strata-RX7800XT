@@ -12,6 +12,7 @@
 #include "strata/kernels/guarded_head.hpp"
 #include "strata/kernels/mtp_pair_layout.hpp"
 #include "strata/kernels/verify_kernels.hpp"
+#include "strata/kernels/swift_resident_plan_mask.hpp"
 #include "strata/core/bw_dense_defaults.hpp"
 #include "strata/core/geometry.hpp"
 #include "strata/core/swift_mid_topk.hpp"
@@ -501,7 +502,7 @@ static_assert(kVerifyMaxT * 10 <= kResidentPlanMax, "resident_plan: one thread p
 // the parallel scan keeps one partial sum per warp in s_wsum[NT / 32] and packs (entries << 16 | groups) in an int
 static_assert(kResidentPlanMax <= 256 && kResidentPlanMax % 32 == 0, "resident_plan: at most 8 warps");
 static_assert(kResidentPlanMax < 32768, "resident_plan: the packed entry count must stay below 2^15");
-template <int NT, bool AllResident, bool Swift>
+template <int NT, bool AllResident, bool Swift, bool MaskGroups = false>
 __device__ __forceinline__ void resident_plan_common(const int32_t* __restrict__ ids, int n, int k,
                                                      const int32_t* __restrict__ res, int n_expert,
                                                      const uint8_t* cache_base, const unsigned long long* slot_off,
@@ -509,13 +510,19 @@ __device__ __forceinline__ void resident_plan_common(const int32_t* __restrict__
                                                      uint32_t* skip, uint32_t ring, volatile uint32_t* plan_err,
                                                      const float* weights) {
     constexpr int NW = NT / 32;
+    static_assert(!MaskGroups || (!Swift && NT == swift_resident::kMaxEntries));
+    __shared__ __align__(16) uint32_t membership[MaskGroups ? swift_resident::kMaskWords : 1];
     __shared__ __align__(16) int32_t s_ids[NT];
     __shared__ __align__(16) int32_t s_excl[NT];
     __shared__ __align__(16) int32_t s_wsum[NW];
     __shared__ int s_bad;
     const int tid = threadIdx.x;
-    if constexpr (AllResident) {
-        if (tid == 0) s_bad = 0;
+    if constexpr (AllResident || MaskGroups) {
+        if constexpr (AllResident) {
+            if (tid == 0) s_bad = 0;
+        }
+        if constexpr (MaskGroups)
+            for (int i = tid; i < swift_resident::kMaskWords; i += NT) membership[i] = 0;
         STRATA_HIP_LDS_BARRIER();
     }
 
@@ -525,13 +532,17 @@ __device__ __forceinline__ void resident_plan_common(const int32_t* __restrict__
         eid = ids[tid];
         const bool dropped = Swift && strata::core::SwiftMidTopK::skip(weights, tid);
         slot = (!dropped && eid >= 0 && eid < n_expert) ? res[eid] : -1;
-        if constexpr (AllResident) {
+        if constexpr (MaskGroups) {
+            if (slot >= 0) atomicOr(&membership[swift_resident::plane_index(eid, tid)],
+                                    swift_resident::member_bit(tid));
+            else if constexpr (AllResident) atomicOr(&s_bad, 1);
+        } else if constexpr (AllResident) {
             s_ids[tid] = eid;
             if (slot < 0) atomicOr(&s_bad, 1);
         } else {
             s_ids[tid] = slot >= 0 ? eid : -1;
         }
-    } else if constexpr (!AllResident) {
+    } else if constexpr (!AllResident && !MaskGroups) {
         s_ids[tid] = -1;
     }
     STRATA_HIP_LDS_BARRIER();
@@ -551,11 +562,18 @@ __device__ __forceinline__ void resident_plan_common(const int32_t* __restrict__
     int count_same = 0;
     const bool hit = (tid < n && (AllResident || slot >= 0));
     if (hit) {
-        for (int j = 0; j < n; ++j) {
-            if (s_ids[j] == eid) {
-                if (j < first_j) first_j = j;
-                if (j < tid) ++rank_in_group;
-                ++count_same;
+        if constexpr (MaskGroups) {
+            const auto x = swift_resident::occurrence(membership[2 * eid], membership[2 * eid + 1], tid);
+            first_j = x.first;
+            rank_in_group = x.rank;
+            count_same = x.count;
+        } else {
+            for (int j = 0; j < n; ++j) {
+                if (s_ids[j] == eid) {
+                    if (j < first_j) first_j = j;
+                    if (j < tid) ++rank_in_group;
+                    ++count_same;
+                }
             }
         }
     }
@@ -622,6 +640,18 @@ __global__ void __launch_bounds__(NT) resident_plan_kernel(const int32_t* __rest
                                      uint32_t ring, volatile uint32_t* plan_err) {
     resident_plan_common<NT, true, false>(ids, n, k, res, n_expert, cache_base, slot_off, blob, pl, capx, skip, ring, plan_err, nullptr);
 }
+
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+template <bool AllResident>
+__global__ void __launch_bounds__(swift_resident::kMaxEntries)
+swift_resident_plan_mask_kernel(const int32_t* ids, int n, const int32_t* res, const uint8_t* cache_base,
+                                const unsigned long long* slot_off, long long blob, int32_t* pl,
+                                long long capx, volatile uint32_t* plan_err) {
+    resident_plan_common<swift_resident::kMaxEntries, AllResident, false, true>(
+        ids, n, swift_resident::kTopK, res, swift_resident::kExperts, cache_base, slot_off,
+        blob, pl, capx, nullptr, 0, plan_err, nullptr);
+}
+#endif
 
 template <int NT, bool Swift>
 __device__ __forceinline__ void resident_hits_plan_impl(const int32_t* __restrict__ ids, int n, int k,
@@ -814,6 +844,22 @@ void resident_plan(const int32_t* ids, int n_entries, int k, const int32_t* res_
             ids, n_entries, k, res_layer, n_expert, cache_base, slot_off, blob, plan, capx, skip, ring, plan_err);
     });
 }
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+bool try_swift_resident_plan_mask(const int32_t* ids, int n_entries, const int32_t* res_layer,
+                                 const uint8_t* cache_base, const unsigned long long* slot_off, long long blob,
+                                 int32_t* plan, long long capx, uint32_t* plan_err, bool all_resident, void* stream) {
+    if (n_entries < 32 || n_entries > swift_resident::kMaxEntries || n_entries % swift_resident::kTopK != 0 ||
+        !ids || !res_layer || !cache_base || (!slot_off && blob <= 0) ||
+        !plan || (all_resident && !plan_err) || capx < n_entries || !stream) return false;
+    if (all_resident) swift_resident_plan_mask_kernel<true><<<1, swift_resident::kMaxEntries, 0, (cudaStream_t) stream>>>(
+        ids, n_entries, res_layer, cache_base, slot_off, blob, plan, capx, plan_err);
+    else swift_resident_plan_mask_kernel<false><<<1, swift_resident::kMaxEntries, 0, (cudaStream_t) stream>>>(
+        ids, n_entries, res_layer, cache_base, slot_off, blob, plan, capx, nullptr);
+    check("swift_resident_plan_mask");
+    return true;
+}
+#endif
+
 void resident_hits_plan(const int32_t* ids, int n_entries, int k, const int32_t* res_layer, int n_expert,
                         const uint8_t* cache_base, const unsigned long long* slot_off, long long blob, int32_t* plan,
                         long long capx, void* stream) {

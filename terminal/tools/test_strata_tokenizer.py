@@ -139,6 +139,46 @@ def conversation_prompts(template, rnd: random.Random) -> list[tuple[str, str]]:
     return out
 
 
+class BulkTokenBytes(unittest.TestCase):
+    def test_full_alphabet_and_exception_contract(self):
+        tk = ST.Tokenizer([ST._BYTE_ALPHABET, "hello", "á猫", "❌", ""], [], [1, 1, 4, 1, 1], pre="qwen4")
+        self.assertEqual(tk.token_bytes(0), bytes(range(256)))
+        self.assertEqual(tk.token_bytes(1), b"hello")
+        self.assertEqual(tk.token_bytes(2), "á猫".encode())
+        self.assertEqual(tk.token_bytes(4), b"")
+        with self.assertRaisesRegex(KeyError, "token 3 contains a character outside the byte alphabet"):
+            tk.token_bytes(3)
+        for index in (-1, 5):
+            with self.assertRaises(IndexError):
+                tk.token_bytes(index)
+
+    def test_ascii_cold_pieces_do_not_remap_identity_bytes(self):
+        from unittest import mock
+
+        tk = byte_tokenizer([])
+        with mock.patch.object(ST, "charmap_decode", wraps=ST.charmap_decode) as mapped:
+            for word in ("", "alpha", "xyz-XYZ~", "x", " ", "\n"):
+                expected = list(word.encode("ascii"))
+                self.assertEqual(tk._piece_ids_miss(word), expected)
+            mapped.assert_not_called()
+            self.assertEqual(tk._piece_ids_miss("café xyz"), list("café xyz".encode()))
+            self.assertEqual(mapped.call_count, 1)
+
+    def test_marker_free_ascii_can_skip_special_regex(self):
+        from unittest import mock
+
+        tk = byte_tokenizer(["<|a|>", "<|and|>"])
+        text = "plain text that contains no special marker"
+        with mock.patch.object(tk, "_special_re", wraps=tk._special_re) as pat:
+            ids, marks = tk.encode_marked(text, True)
+            self.assertEqual(ids, list(text.encode()))
+            self.assertEqual(marks, [])
+            self.assertEqual(tk.encode_count(text, True), len(ids))
+            pat.finditer.assert_not_called()
+            self.assertEqual(tk.encode("<|and|>" + text, True)[0], tk.ids["<|and|>"])
+            pat.finditer.assert_called_once()
+
+
 class Oracle(unittest.TestCase):
     """llama.cpp's own tokenizer test vectors for qwen35."""
 

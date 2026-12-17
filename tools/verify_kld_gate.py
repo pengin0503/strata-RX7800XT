@@ -241,6 +241,8 @@ def _topk_indices(row: Sequence[float], k: int) -> List[int]:
 def _row_divergence(
     base_row: Sequence[float],
     cand_row: Sequence[float],
+    *,
+    base_normalizer: Tuple[float, float, int] | None = None,
 ) -> Tuple[float, bool, float]:
     """Compute (kl, top1_match, max_abs_diff) for one vocab row.
 
@@ -253,7 +255,8 @@ def _row_divergence(
     if n == 0:
         raise ValueError("Logit vector is empty")
 
-    max_base, log_z_base, top1_base = _log_normalizer(base_row)
+    max_base, log_z_base, top1_base = (
+        _log_normalizer(base_row) if base_normalizer is None else base_normalizer)
     max_cand, log_z_cand, top1_cand = _log_normalizer(cand_row)
     max_abs_diff = 0.0
 
@@ -284,11 +287,14 @@ def compute_row_kl(base_row: Sequence[float], cand_row: Sequence[float]) -> floa
 def compute_row_metrics(
     base_row: Sequence[float],
     cand_row: Sequence[float],
+    *,
+    _fixed: Tuple[Tuple[float, float, int], frozenset[int]] | None = None,
 ) -> Tuple[float, bool, float, float]:
     """Compute (kl, top1_match, top5_overlap, max_abs_diff) for one vocab row."""
-    kl, top1_match, max_abs_diff = _row_divergence(base_row, cand_row)
+    kl, top1_match, max_abs_diff = _row_divergence(
+        base_row, cand_row, base_normalizer=_fixed[0] if _fixed is not None else None)
     k = min(5, len(base_row))
-    top5_base = set(_topk_indices(base_row, k))
+    top5_base = set(_topk_indices(base_row, k)) if _fixed is None else _fixed[1]
     top5_cand = set(_topk_indices(cand_row, k))
     top5_overlap = len(top5_base & top5_cand) / float(k)
 
@@ -353,6 +359,21 @@ def worst_grade(grades: Sequence[str]) -> str:
     return max(grades, key=lambda g: GRADE_RANK.get(g, 99))
 
 
+class _FixedBaseline:
+    """Invocation-local evidence from immutable baseline bytes, not candidate rows."""
+
+    def __init__(self, dump: LogitDump):
+        self.dump = dump
+        self.rows: Dict[int, Tuple[Tuple[float, float, int], frozenset[int]]] = {}
+
+    def prepare(self, index: int, row: Sequence[float]):
+        found = self.rows.get(index)
+        if found is None:
+            found = _log_normalizer(row), frozenset(_topk_indices(row, min(5, len(row))))
+            self.rows[index] = found
+        return found
+
+
 def compare_dumps(
     arm_name: str,
     case_name: str,
@@ -360,8 +381,13 @@ def compare_dumps(
     cand_dump: LogitDump,
     gold_max: float = DEFAULT_GOLD_MAX_KL,
     silver_max: float = DEFAULT_SILVER_MAX_KL,
+    *,
+    _fixed: _FixedBaseline | None = None,
 ) -> CaseResult:
     """Compare two loaded LogitDump objects row-by-row."""
+    if _fixed is not None and _fixed.dump is not base_dump:
+        raise ValueError("Prepared baseline does not belong to this dump")
+
     if base_dump.rows != cand_dump.rows or base_dump.vocab_size != cand_dump.vocab_size:
         raise ValueError(
             f"Shape mismatch for {arm_name}/{case_name}: "
@@ -407,9 +433,11 @@ def compare_dumps(
     for r in range(rows):
         start = r * vocab
         end = start + vocab
+        base_row = base_mv[start:end]
         kl, top1_ok, top5_ov, row_max_abs = compute_row_metrics(
-            base_mv[start:end],
+            base_row,
             cand_mv[start:end],
+            _fixed=_fixed.prepare(r, base_row) if _fixed is not None else None,
         )
         kls.append(kl)
         if top1_ok:
@@ -501,16 +529,16 @@ def evaluate_arms(
         raise FileNotFoundError(f"Baseline path not found: {baseline}")
 
     arm_results: List[ArmResult] = []
-    base_cache: Dict[Path, LogitDump] = {}
+    base_cache: Dict[Path, _FixedBaseline] = {}
 
-    def _get_base(p: Path) -> LogitDump:
-        dump = base_cache.get(p)
-        if dump is None:
-            dump = load_logit_dump(p, fmt=fmt, vocab_size=vocab_size)
-            base_cache[p] = dump
-        return dump
+    def _get_base(p: Path) -> _FixedBaseline:
+        prepared = base_cache.get(p)
+        if prepared is None:
+            prepared = _FixedBaseline(load_logit_dump(p, fmt=fmt, vocab_size=vocab_size))
+            base_cache[p] = prepared
+        return prepared
 
-    single_base: Optional[LogitDump] = None
+    single_base: Optional[_FixedBaseline] = None
     base_by_name: Dict[str, Path] = {}
     base_by_stem: Dict[str, Path] = {}
     base_by_prefix: Dict[str, List[Path]] = {}
@@ -537,21 +565,22 @@ def evaluate_arms(
         remaining = set(base_by_name)
         for cf in cand_files:
             if single_base is not None:
-                base_dump = single_base
+                prepared = single_base
             else:
                 bf = _match_candidate_to_baseline(cf, base_by_name, base_by_stem, base_by_prefix)
                 if bf is None:
                     raise FileNotFoundError(
                         f"No matching baseline file in {baseline} for candidate {cf.name}"
                     )
-                base_dump = _get_base(bf)
+                prepared = _get_base(bf)
                 remaining.discard(bf.name)
 
             cases.append(
                 compare_dumps(
                     arm_name=arm_name,
                     case_name=cf.stem,
-                    base_dump=base_dump,
+                    base_dump=prepared.dump,
+                    _fixed=prepared,
                     cand_dump=load_logit_dump(cf, fmt=fmt, vocab_size=vocab_size),
                     gold_max=gold_max,
                     silver_max=silver_max,

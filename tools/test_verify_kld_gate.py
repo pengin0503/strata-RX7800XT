@@ -5,6 +5,7 @@ from pathlib import Path
 import struct
 import tempfile
 import unittest
+from unittest.mock import patch
 
 if __package__:
     from . import verify_kld_gate as kld
@@ -49,6 +50,29 @@ class FixedBaseline(unittest.TestCase):
         (self.base / "ja_r3.logits").write_bytes(raw)
         with self.assertRaisesRegex(ValueError, "ja"):
             evaluate()
+
+    def test_fixed_baseline_calculates_each_rows_normalizer_and_top5_once(self):
+        base = self.base / "typed.bin"
+        values = [[-1., -2., -1., -3., -4., -1.], [8., 4., 0., -4., -8., -12.]]
+        def write(path, rows):
+            path.write_bytes(struct.pack("<ii12f", 6, 2, *rows[0], *rows[1]))
+        write(base, values)
+        candidates = []
+        expected = []
+        for n in (1, 2, 3):
+            p = self.cand / f"arm_{n}.bin"
+            write(p, [[x + .0625 * n * (i + 1) for i, x in enumerate(row)] for row in values])
+            candidates.append((f"arm-{n}", p))
+            expected.append(kld.compare_dumps(f"arm-{n}", p.stem,
+                            kld.load_logit_dump(base), kld.load_logit_dump(p)))
+        with patch.object(kld, "_log_normalizer", wraps=kld._log_normalizer) as norm, \
+             patch.object(kld, "_topk_indices", wraps=kld._topk_indices) as topk:
+            actual = kld.evaluate_arms(base, candidates)
+        self.assertEqual([arm.cases[0] for arm in actual], expected)
+        baseline = {tuple(row) for row in values}
+        for check in (norm, topk):
+            self.assertEqual(sum(tuple(c.args[0]) in baseline for c in check.call_args_list), 2)
+            self.assertEqual(check.call_count, 8)  # two base + six candidate computations
 
     def test_headered_vocab_is_also_checked(self):
         path = self.base / "ja.logits"

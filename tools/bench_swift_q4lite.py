@@ -2864,6 +2864,17 @@ class ModeTrace:
         return result[::-1]
 
 
+def trace_round_us(duration):
+    whole, dot, frac = duration.partition(".")
+    if not (whole.isascii() and whole.isdecimal()
+            and (not dot or (1 <= len(frac) <= 3 and frac.isascii() and frac.isdecimal()))):
+        raise ValueError("invalid trace timing")
+    us = int(whole) * 1000 + (int(frac.ljust(3, "0")) if dot else 0)
+    if not us:
+        raise ValueError("invalid trace timing")
+    return us
+
+
 def decode_bins(path, text, count, step, decode_ms, *, context_left=None, mode_metrics=None,
                 windows=None, plain=False):
     """Single-run native STRATA_SPEC_TRACE, not --serve. Keep each round's full cost
@@ -2875,7 +2886,7 @@ def decode_bins(path, text, count, step, decode_ms, *, context_left=None, mode_m
     mode = ModeTrace(width) if mode_metrics is not None else None
     emitted, rounds, accepted, drafts = 1, 1, 0, 0
     bins = []
-    work = {}
+    work = [None] * (2 * (width + 1))
     # generate.cpp prints %.3f milliseconds. Sum integer microseconds:
     # 10.100 + 20.200 must tie 10.000 + 20.300 even in a zero-tolerance
     # comparison. Only rounds after the first have trace entries.
@@ -2889,10 +2900,8 @@ def decode_bins(path, text, count, step, decode_ms, *, context_left=None, mode_m
             require(emitted < count and 0 <= a < t <= width and sfx in ("0", "1")
                     and (sfx == "1" or t <= 3), "invalid trace window")
             require(not plain or (t == 1 and sfx == "0"), "non-plain dispatch in single-row trace")
-            stamp = re.fullmatch(r"([0-9]+)(?:\.([0-9]{1,3}))?", duration)
-            require(stamp, "invalid trace timing")
-            us = int(stamp[1]) * 1000 + int((stamp[2] or "").ljust(3, "0"))
-            require(us > 0 and len(probs) == width - 1 and all(0 <= float(p) <= 1 for p in probs),
+            us = trace_round_us(duration)
+            require(len(probs) == width - 1 and all(0 <= float(p) <= 1 for p in probs),
                     "invalid trace timing/probability")
             # p = prompt_tokens - 1 + emitted. The last burst can exceed
             # --max-new but the entire verification window must fit.
@@ -2909,29 +2918,40 @@ def decode_bins(path, text, count, step, decode_ms, *, context_left=None, mode_m
             drafts += t - 1
             committed_now = min(a + 1, count - emitted)
             emitted += committed_now
-            key = (t, suffix)
-            group = work.get(key)
+            # A bounded index preserves (width, suffix) output order without
+            # hashing a tuple or doing five string-key lookups per trace row.
+            key = 2 * t + suffix
+            group = work[key]
             if group is None:
-                group = work[key] = dict(rounds=0, committed=0, rejected_rows=0, clipped_rows=0, round_us=0)
-            group["rounds"] += 1
-            group["committed"] += committed_now
-            group["rejected_rows"] += t - a - 1
-            group["clipped_rows"] += a + 1 - committed_now
-            group["round_us"] += us
+                group = work[key] = [0, 0, 0, 0, 0]
+            group[0] += 1
+            group[1] += committed_now
+            group[2] += t - a - 1
+            group[3] += a + 1 - committed_now
+            group[4] += us
             in_bin += 1
             bin_us += us
             elapsed_us += us
             require(elapsed_us <= max_us, "trace exceeds reported decode time")
             if emitted >= boundary:
                 n = emitted - start + 1
-                by_window = [dict(width=w, suffix_tag=suffix, verified_rows=w * g["rounds"], **g)
-                             for (w, suffix), g in sorted(work.items())]
-                account = {k: sum(g[k] for g in by_window)
-                           for k in ("verified_rows", "rejected_rows", "clipped_rows")}
-                require(account["verified_rows"] == n + account["rejected_rows"] + account["clipped_rows"],
-                        "inconsistent verifier row accounting")
-                account["by_window"] = by_window
-                work.clear()
+                by_window = []
+                verified = rejected = clipped = 0
+                for key, g in enumerate(work):
+                    if g is None:
+                        continue
+                    row_width, tag = divmod(key, 2)
+                    work[key] = None
+                    rows = row_width * g[0]
+                    verified += rows
+                    rejected += g[2]
+                    clipped += g[3]
+                    by_window.append(dict(width=row_width, suffix_tag=bool(tag), verified_rows=rows,
+                                          rounds=g[0], committed=g[1], rejected_rows=g[2],
+                                          clipped_rows=g[3], round_us=g[4]))
+                require(verified == n + rejected + clipped, "inconsistent verifier row accounting")
+                account = dict(verified_rows=verified, rejected_rows=rejected,
+                               clipped_rows=clipped, by_window=by_window)
                 bins.append(dict(first_token=start, last_token=emitted, tokens=n,
                                  rounds=in_bin, round_us=bin_us, round_ms=bin_us / 1000,
                                  tok_s=n * 1_000_000 / bin_us, verify_work=account))

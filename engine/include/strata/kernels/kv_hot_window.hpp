@@ -32,6 +32,13 @@ inline KvHotConfig kv_hot_config(const char* recent, const char* sink) {
 #define STRATA_KV_HD
 #endif
 
+// CLOCK lanes and the hand advance by at most one workgroup (1024).
+// Caller proves 0 <= hand < slots, offset <= slots, slots <= INT32_MAX/2.
+STRATA_KV_HD inline constexpr int kv_clock_advance(int hand, int offset, int slots) {
+    const int next = hand + offset;
+    return next < slots ? next : next - slots;
+}
+
 struct KvHotWindow {
     int sink_end = 0;
     int recent_begin = 0;

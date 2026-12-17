@@ -315,6 +315,11 @@ public:
 private:
     static int bucket(int match);
     double mtp_tokens(int t) const;
+    // This is invocation-local: observed or newly calibrated costs never
+    // need an invalidation protocol.
+    struct CostGuess { double num = 0, den = 0; bool ready = false; };
+    double cost_ms_cached(int t, CostGuess& g) const;
+    Pick choose_cached(int t_mtp, int lookup_k, int match, int pad_cap, CostGuess& g) const;
     bool stale(int t) const;               // a size not measured for a long stretch of rounds
 
     int max_t_;

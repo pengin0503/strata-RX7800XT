@@ -954,6 +954,35 @@ class EffortAtTheEnd(unittest.TestCase):
             head = len(self.checkpoint(default, False))                       # all before the answer's turn
             self.assertEqual(ids[:head], default[:head], kw)                 # the same prompt up to the answer
 
+    def test_static_generation_tail_does_not_rerender_requested_history(self):
+        from unittest import mock
+
+        self.svc.effort_end = True
+        template = self.svc.template
+        for kw in ({"reasoning_effort": "low"}, {"reasoning_effort": "medium"}, {"enable_thinking": False}):
+            reference = self.svc.render_prompt(self.CHAT, None, kw)
+            with mock.patch.object(template, "render", wraps=template.render) as render:
+                self.assertEqual(self.svc.render_prompt(self.CHAT, None, kw), reference)
+            self.assertEqual(render.call_count, 2)
+        with self.assertRaises(ValueError):
+            self.svc.render_prompt(self.CHAT, None, {"reasoning_effort": "unsupported"})
+
+    def test_generation_tail_falls_back_when_template_reads_prompt_switch_earlier(self):
+        from tempfile import TemporaryDirectory
+        from unittest import mock
+
+        old = self.svc.template
+        with TemporaryDirectory() as d:
+            path = Path(d) / "custom.jinja"
+            path.write_text("{{ add_generation_prompt }}" + old.source, encoding="utf-8")
+            self.svc.template = template = ChatTemplate(path)
+            self.svc.effort_end = True
+            kw = {"reasoning_effort": "low"}
+            full = template.render(self.CHAT, **kw)
+            with mock.patch.object(template, "render", wraps=template.render) as render:
+                self.assertEqual(self.svc.render_prompt(self.CHAT, None, kw), full)
+            self.assertEqual(render.call_count, 3)
+
     def test_changing_the_effort_keeps_the_conversation(self):
         efforts = [{}, {"reasoning_effort": "low"}, {"enable_thinking": False}, {"reasoning_effort": "medium"}, {}]
         history = len(self.checkpoint(self.ids(self.CHAT, False), False))

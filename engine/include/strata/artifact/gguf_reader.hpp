@@ -576,16 +576,27 @@ class GgufModel {
         }
         validate_split();
         if (shards_.size() == 1) return; // already indexed by GgufFile
+        const auto duplicate = [&](const TensorInfo& t, size_t first, size_t second) {
+            throw std::runtime_error("GGUF: tensor " + t.name + " is in two shards (" +
+                                     shards_[first]->path() + " and " + shards_[second]->path() + ")");
+        };
+        if (use != Use::Full && shards_.size() == 2) {
+            // Native preflight and one-tensor loads have no use for a third
+            // name index. In a two-shard file check exactly the second
+            // directory's candidate names, in the existing error order.
+            const auto& first = *shards_[0];
+            if (!first.tensors().empty())
+                for (const auto& t : shards_[1]->tensors())
+                    if (first.find(t.name)) duplicate(t, 0, 1);
+            return;
+        }
         size_t total_tensors = 0;
         for (const auto& s : shards_) total_tensors += s->tensors().size();
         index_.reserve(total_tensors);
         for (size_t i = 0; i < shards_.size(); ++i)
             for (const auto& t : shards_[i]->tensors()) {
                 const auto ins = index_.emplace(t.name, std::make_pair(i, &t));
-                if (!ins.second)
-                    throw std::runtime_error("GGUF: tensor " + t.name + " is in two shards (" +
-                                             shards_[ins.first->second.first]->path() + " and " +
-                                             shards_[i]->path() + ")");
+                if (!ins.second) duplicate(t, ins.first->second.first, i);
             }
     }
 public:
@@ -614,9 +625,9 @@ public:
     const GgufFile& meta() const { return *shards_[0]; }
     /// The tensor named `name` (its shard index in `*shard`), or nullptr.
     const TensorInfo* find(std::string_view name, size_t* shard = nullptr) const {
-        if (shards_.size() == 1 || reused_) {
-            // The head/embedding each need just one name. Probe the existing per-shard indexes
-            // rather than rebuilding the entire cross-shard index for one lookup.
+        if (index_.empty()) {
+            // Single-shard, validated narrow native loads, and warm
+            // receipts resolve names in their existing shard directories.
             for (size_t i = 0; i < shards_.size(); ++i)
                 if (const auto* t = shards_[i]->find(name)) {
                     if (shard) *shard = i;

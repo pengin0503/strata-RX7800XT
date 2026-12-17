@@ -531,8 +531,9 @@ struct PleTable::Impl {
     // The raw store stays private under mu until every result is decoded.
     // Keep the old inverse map intact: an incremental prefetch may already
     // refer to rows in another slot, and the store can be completely full.
+    template<bool WireQ8>
     bool gather_swift_window(const uint32_t* ids, size_t n, size_t prefetched,
-                             size_t misses, const size_t* matched, float* out, std::string& err) {
+                             size_t misses, const size_t* matched, void* out, std::string& err) {
         constexpr size_t cap = Window::capacity;
         static_assert(cap == 256);
         // Source indices: [0,cap) physical prefetch rows, [cap,2*cap)
@@ -580,13 +581,19 @@ struct PleTable::Impl {
         const auto* prior = prefetches.raw(0, rb);
         for (size_t i = 0; i < n; ++i) {
             const size_t key = source[i];
-            float* dst = out + i * PLE_HEAD_DIM;
-            if (first[key]) {
-                std::memcpy(dst, out + (first[key] - 1) * PLE_HEAD_DIM, PLE_HEAD_DIM * sizeof(float));
-                ++window->decoded_once;
+            const uint8_t* src = key < cap ? prior + key * rb : fresh + (key - cap) * rb;
+            if constexpr (WireQ8) {
+                std::memcpy(static_cast<uint8_t*>(out) + i * rb, src, rb);
             } else {
-                first[key] = uint16_t(i + 1);
-                decode(key < cap ? prior + key * rb : fresh + (key - cap) * rb, dst);
+                auto* floats = static_cast<float*>(out);
+                float* dst = floats + i * PLE_HEAD_DIM;
+                if (first[key]) {
+                    std::memcpy(dst, floats + (first[key] - 1) * PLE_HEAD_DIM, PLE_HEAD_DIM * sizeof(float));
+                    ++window->decoded_once;
+                } else {
+                    first[key] = uint16_t(i + 1);
+                    decode(src, dst);
+                }
             }
         }
         window->saved += window->pending_saved + misses * PLE_N_HEADS - demand;
@@ -703,6 +710,12 @@ struct PleTable::Impl {
         const char* v = std::getenv("STRATA_PLE_CHECK");
         return v != nullptr && std::atoi(v) != 0;
     }
+    bool verify_q8_eligible() const {
+        return swift_ple_geometry(core::kCompiledGeometry) && mode == PleIo::Direct && reader.is_open() &&
+               fmt->id == PleFormat::Q8_0 && dequant == fmt->dequant && rb == PLE_ROW_BYTES_Q8_0 &&
+               !resident_decode && !check_on();
+    }
+
     /// One decoded row (`out160`, from `raw`): when a value is not finite or beyond 1e5 (a real PLE value is orders smaller; the
     /// largest an IQ4_NL row can decode to is 8.3e6), say which row, where, and whether the delivered bytes are the file's.
     void check_row(const char* where, uint32_t row, const uint8_t* raw, const float* out160) const {
@@ -1300,16 +1313,49 @@ size_t plan_q8_groups(const uint32_t* rows, size_t tokens, uint8_t* map, std::un
 
 bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, std::string& err, bool* packed_q8,
                             const uint32_t* next_rows, size_t next_tokens, bool accept_hint, size_t* q8_groups) {
+    return gather_batch_impl<false>(rows, n_tokens, out, err, packed_q8, next_rows, next_tokens, accept_hint, q8_groups);
+}
+
+bool PleTable::verify_q8_eligible() const {
+    std::lock_guard<std::recursive_mutex> lk(impl_->mu);
+    return impl_->verify_q8_eligible();
+}
+
+bool PleTable::gather_verify_q8(const uint32_t* rows, size_t n_tokens, uint8_t* out, size_t capacity, std::string& err) {
+    constexpr size_t per_token = PLE_N_HEADS * PLE_ROW_BYTES_Q8_0;
+    if (n_tokens == 0 || n_tokens > kVerifyQ8Tokens || capacity < n_tokens * per_token) {
+        err = "PleTable: incompatible packed Q8_0 verifier input";
+        return false;
+    }
+    if (!gather_batch_impl<true>(rows, n_tokens, out, err, nullptr, nullptr, 0, false, nullptr)) return false;
+    // Every finite half times a signed byte is exactly representable in
+    // FP32. Do not silently transfer backend-specific NaN payloads.
+    for (size_t b = 0; b < n_tokens * per_token; b += 34)
+        if ((out[b + 1] & 0x7cu) == 0x7cu) {
+            err = "PleTable: non-finite Q8_0 scale; disable STRATA_SWIFT_VERIFY_PLE_Q8";
+            return false;
+        }
+    return true;
+}
+
+template<bool WireQ8>
+bool PleTable::gather_batch_impl(const uint32_t* rows, size_t n_tokens, void* output, std::string& err, bool* packed_q8,
+                                 const uint32_t* next_rows, size_t next_tokens, bool accept_hint, size_t* q8_groups) {
+    auto* out = static_cast<float*>(output);
+    auto* wire = static_cast<uint8_t*>(output);
     if (q8_groups) *q8_groups = 0;
     if (packed_q8) *packed_q8 = false;
     if (n_tokens == 0) return true;
-    if (rows == nullptr || out == nullptr) { err = "PleTable::gather_batch: null buffer"; return false; }
+    if (rows == nullptr || output == nullptr) { err = "PleTable::gather_batch: null buffer"; return false; }
     if (n_tokens > std::numeric_limits<size_t>::max() / PLE_N_HEADS / PLE_HEAD_DIM / sizeof(float)) {
         err = "PleTable::gather_batch: token count overflow";
         return false;
     }
     std::lock_guard<std::recursive_mutex> lk(impl_->mu);
     if (impl_->pending) { err = "PleTable::gather_batch while a token is in flight"; return false; }
+    if constexpr (WireQ8) {
+        if (!impl_->verify_q8_eligible()) { err = "PleTable: incompatible packed Q8_0 verifier input"; return false; }
+    }
     const size_t n = n_tokens * (size_t) PLE_N_HEADS;
     if (impl_->mode == PleIo::Direct) {
         // Speculation can change the chosen window after read-ahead.
@@ -1325,7 +1371,7 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
                 extend && std::strcmp(extend, "1") == 0, matched, used);
             const size_t prefetched = impl_->prefetches.size();
             const bool swift = swift_ple_geometry(core::kCompiledGeometry) && impl_->window &&
-                               !Impl::check_on() && (misses || impl_->window->pending_saved || n_tokens > prefetched);
+                               (WireQ8 || !Impl::check_on()) && (misses || impl_->window->pending_saved || n_tokens > prefetched);
             if (misses < n_tokens || swift) {
                 bool collect_ok = true;
                 for (size_t i = 0; i < prefetched; ++i) {
@@ -1341,7 +1387,7 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
                 impl_->prefetches.clear();
                 if (!collect_ok && !misses) return false;
                 if (collect_ok && swift)
-                    return impl_->gather_swift_window(rows, n, prefetched, misses, matched, out, err);
+                    return impl_->gather_swift_window<WireQ8>(rows, n, prefetched, misses, matched, output, err);
                 if (collect_ok) {
                     uint8_t* missing_raw = nullptr;
                     uint32_t missing_rows[Impl::kMaxPrefetch * PLE_N_HEADS];
@@ -1353,14 +1399,14 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
                                         sizeof(uint32_t) * PLE_N_HEADS);
                             packed += PLE_N_HEADS;
                         }
-                        missing_borrowed = impl_->borrow(missing_rows, packed);
+                        missing_borrowed = !WireQ8 && impl_->borrow(missing_rows, packed);
                         if (!missing_borrowed) {
                             missing_raw = impl_->decode_buffer(packed);
                             const auto ticket = impl_->reader.issue(missing_rows, packed, missing_raw);
                             if (!impl_->reader.collect(ticket, err)) return false;
                         }
                     }
-                    const bool do_check = Impl::check_on();
+                    const bool do_check = !WireQ8 && Impl::check_on();
                     size_t new_slot = 0;
                     bool compact_used = false;
                     for (size_t t = 0; t < n_tokens; ++t) {
@@ -1370,7 +1416,7 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
                                                     "gather_batch (miss)", do_check);
                             continue;
                         }
-                        if (!impl_->window && impl_->resident_decode && matched[t] < prefetched &&
+                        if (!WireQ8 && !impl_->window && impl_->resident_decode && matched[t] < prefetched &&
                             !impl_->prefetches.ticket(matched[t]).id) {
                             impl_->decode_borrowed(impl_->prefetches.key(matched[t]), PLE_N_HEADS,
                                                     out + t * PLE_N_HEADS * PLE_HEAD_DIM,
@@ -1384,13 +1430,20 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
                             for (int h = 0; h < PLE_N_HEADS; ++h) {
                                 const auto* src = impl_->compact_row(matched[t], h);
                                 const size_t i = t * PLE_N_HEADS + h;
-                                impl_->decode(src, out + i * PLE_HEAD_DIM);
-                                if (do_check) impl_->check_row("gather_batch (prefetched)", rows[i], src, out + i * PLE_HEAD_DIM);
+                                if constexpr (WireQ8) std::memcpy(wire + i * impl_->rb, src, impl_->rb);
+                                else {
+                                    impl_->decode(src, out + i * PLE_HEAD_DIM);
+                                    if (do_check) impl_->check_row("gather_batch (prefetched)", rows[i], src, out + i * PLE_HEAD_DIM);
+                                }
                             }
                             continue;
                         }
                         const uint8_t* slot_raw = matched[t] < prefetched ? impl_->prefetches.raw(matched[t], impl_->rb)
                             : missing_raw + new_slot++ * PLE_N_HEADS * impl_->rb;
+                        if constexpr (WireQ8) {
+                            std::memcpy(wire + t * PLE_N_HEADS * impl_->rb, slot_raw, PLE_N_HEADS * impl_->rb);
+                            continue;
+                        }
                         for (int h = 0; h < PLE_N_HEADS; ++h) {
                             if (h + 2 < PLE_N_HEADS) prefetch_row_l1(slot_raw + (size_t) (h + 2) * impl_->rb);
                             impl_->decode(slot_raw + (size_t) h * impl_->rb,
@@ -1414,8 +1467,8 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
         }
         // Both Direct gather arms share the same dequantization loop.
         // Diagnostic check_row mutates check_reports, so never run it in parallel.
-        const bool do_check = Impl::check_on();
-        const char* parallel = std::getenv("STRATA_PLE_DIRECT_PARALLEL_DECODE");
+        const bool do_check = !WireQ8 && Impl::check_on();
+        const char* parallel = WireQ8 ? nullptr : std::getenv("STRATA_PLE_DIRECT_PARALLEL_DECODE");
         const bool use_parallel = parallel && std::strcmp(parallel, "1") == 0 &&
                                   !do_check && impl_->dequant != Impl::decode_cp2;
         auto decode_raw_rows = [&](size_t at, size_t count, const uint8_t* raw) {
@@ -1440,8 +1493,8 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
         // Swift caller supplied a full packed-Q8 destination. In that
         // combination land bounded issues directly into the upload slab.
         constexpr size_t kStreamRows = 4096;
-        const char* streamed = std::getenv("STRATA_PLE_STREAM_GATHER");
-        const bool use_stream = streamed && std::strcmp(streamed, "1") == 0 && n > kStreamRows &&
+        const char* streamed = WireQ8 ? nullptr : std::getenv("STRATA_PLE_STREAM_GATHER");
+        const bool use_stream = !WireQ8 && streamed && std::strcmp(streamed, "1") == 0 && n > kStreamRows &&
                                 n <= UINT32_MAX && !do_check && !impl_->reader.has_ram_table() &&
                                 impl_->dequant != Impl::decode_cp2;
         const bool stream_q8 = use_stream && direct_q8 && swift_ple_geometry(core::kCompiledGeometry);
@@ -1457,7 +1510,7 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
         }
         // Direct Q8_0 RAM_NOPIN and explicitly selected packed CP2 only.
         // Do not replace GPU-packed, parallel or diagnostic consumers.
-        if (impl_->resident_decode && !direct_q8 && !do_check && !(use_parallel && n >= 2048) &&
+        if (!WireQ8 && impl_->resident_decode && !direct_q8 && !do_check && !(use_parallel && n >= 2048) &&
             impl_->reader.decode_resident(rows, n, out, PLE_HEAD_DIM, impl_->rb, impl_->scale, impl_->dequant)) {
             impl_->bytes_read += (uint64_t)n * impl_->rb;
             impl_->resident_rows += n;
@@ -1475,8 +1528,8 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
         }
         std::unique_ptr<uint8_t[]> prompt_raw;
         uint8_t* raw;
-        if (direct_q8) {
-            raw = reinterpret_cast<uint8_t*>(out);
+        if (direct_q8 || (WireQ8 && demand == n)) {
+            raw = wire;
         } else if (n_tokens <= Impl::kMaxPrefetch) {
             raw = impl_->decode_buffer(demand);
         } else {
@@ -1512,6 +1565,17 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
             impl_->bytes_read += (uint64_t) requested * impl_->rb;
             if (q8_groups) *q8_groups = groups;
             *packed_q8 = true;
+            return true;
+        }
+        if constexpr (WireQ8) {
+            // Only a compact first-use plan needs a separate scratch.
+            if (demand < n) {
+                const auto& map = impl_->window->physical;
+                for (size_t i = 0; i < n; ++i)
+                    std::memcpy(wire + i * impl_->rb, raw + map[i] * impl_->rb, impl_->rb);
+                impl_->window->saved += n - demand;
+            }
+            impl_->bytes_read += uint64_t(n) * impl_->rb;
             return true;
         }
         if (demand < n) {

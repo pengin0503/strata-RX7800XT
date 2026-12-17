@@ -6181,7 +6181,7 @@ int main(int argc, char** argv) {
     const bool hc_mtp_requested = exact_env("STRATA_HC_MTP_COMPACT_Q8");
     const auto exact_hc_eligible = [&](bool compact, bool mtp_window = false) {
 #if defined(STRATA_USE_HIP) && defined(__linux__)
-        return !o.serve && o.batch == 0 && split_devs.empty() && split_at.empty() &&
+        return (!o.serve || mtp_window) && o.batch == 0 && split_devs.empty() && split_at.empty() &&
             !multi_gpu && o.peer_device < 0 && !o.vram_elastic && native_pack && !o.keep_canonical &&
             !o.native_dense_gguf.empty() && !o.vision && !hc_q8 && !hc_fp16_requested && !native_hc_q8 &&
             (mtp_window ? o.permits_compact_mtp_window() :

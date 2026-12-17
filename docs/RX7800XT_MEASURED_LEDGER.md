@@ -1109,3 +1109,29 @@ Base `33e1e530b` (34 external commits after `e68bcc443` including R44–R60 and 
 - **CI & Formal Verification:** `~/.elan/bin/lean proofs/lean/StrataOptProofs.lean` (`LEAN_OK`, 22/22 theorems), `python3 tools/ci_hardware_free_all.py --quick` (`8/8 PASS`).
 - **Remaining Gap to Theoretical-Limit Spec (`260 plain / 1,000 spec / 12,000 8K prefill / 1M ctx`):** Plain `T=1` `115.84 tok/s` (`2.24×` gap), Spec `226.83` (peak `230.27`) Code / `174.30` (peak `177.91`) JA (`4.41×` gap), 8K Prefill `3,783.5 tok/s` (`3.17×` gap). Next highest-leverage fronts: (1) Heretic/Agent-matched DFlash2 drafters (`dari-ai/Qwen4-35B-A3B-DFlash2-Agent`, `BlackwellBoy/Qwen4-35B-A3B-BE-DFlash2` to push `tpr` `3.60 → 5.0+` = `300–450+ tok/s`), (2) 8K Prefill top-4 kernels (`native_h11p` `494.5 ms`, `pfg::kernel_bk64` `385.7 ms`, `gr_upmix+norm+hcdown` `378.0 ms`, `prompt_attn_wmma` `250.8 ms`), (3) `server.py` DFlash2 enablement for Qwen4 Swift, and (4) headless iGPU (`15872 MiB`) + native 1M context.
 
+## 2026-12-17 Session 6B — Community DFlash2 Drafter Campaign (`RadixArk Q8`, `dari-ai Agent Q4/Q8`, `BlackwellBoy BE`), `serve/server.py` Swift DFlash2 + `--serve` Compact Q8 HC Up → **`234.73 tok/s` Code / `187.39 tok/s` JA / `154.74 tok/s` 32K Needle / `16/18 GOLD` (`ja_score 98.3`, `175.7 tok/s` End-to-End)**
+
+Base `ead57ae9f`, Ubuntu 24.04.5 LTS + apt ROCm 10.2 (`gfx1101`, `COMPUTE`, Display `15360 MiB`), `MemorySwapMax=0`, `SWAP: 0 0` (`0-SSD PASS`), `10,240/10,240` ALL-RESIDENT (`PCIe 0.00/L`) in CLI and `10,174–10,191` slots in `--serve`.
+
+### 1. Serve & Packaging Changes
+1. **`terminal/strata_control/drafting.py`:** Allowed explicit user-configured `--draft dflash2 --draft-model <existing.df2p>` when `"drafting": "dflash2"`, enabling `serve/server.py` (and Desktop/18-task harness) to run verified Swift Qwen4 DFlash2 packs without falling back to MTP/Plain.
+2. **`engine/src/program/generate.cpp:6184`:** Enabled `STRATA_HC_MTP_COMPACT_Q8=1` (`-150 MiB` VRAM, `T=1..6` fused Compact Q8 HC Up) for single-request `--serve` (`batch == 0`), expanding `--serve` auto expert cache to `10,174–10,191` slots with `734–742 MiB` free VRAM.
+3. **Downloaded & Packed Community DFlash2 Drafters (`~/models/heretic-iq3xxs/`):**
+   - `dari-ai/Qwen4-35B-A3B-DFlash2-Agent` → `dflash2-agent-q4.df2p` (`213 MiB`), `dflash2-agent-q8.df2p` (`515 MiB`)
+   - `BlackwellBoy/Qwen4-35B-A3B-BE-DFlash2` → `dflash2-be-q4.df2p` (`213 MiB`)
+   - `RadixArk/Qwen4-35B-A3B-Dflash2` → `dflash2-q8.df2p` (`515 MiB`, BF16 selector), `dflash2-q8-selq4.df2p` (`341 MiB`, Q4 selector), `dflash2-q4.df2p` (`213 MiB`)
+
+### 2. Real-Hardware 3-Run Median & 18-Task Quality Gate Results (`cap6`, `conf=0.35`, `SWAP: 0 0`)
+
+| Drafter Pack | Code CLI (`10,240`, 3-run med) | JA CLI (`10,240`, 3-run med) | 32K Needle 3/3 | 18-Task Quality (`--serve`) | End-to-End `eff tok/s` (`wall`) |
+|---|---:|---:|---:|---|---:|
+| **`RadixArk Q8` (`dflash2-q8.df2p`, BF16 sel)** | **`234.73 tok/s`** (peak **`235.45`**, `tpr=3.75`, `1366M` free) | `171.93 tok/s` (`tpr=2.32`) | **`132.73 tok/s`** (**3/3 PASS**) | **`16/18 GOLD`** (**`ja_score=98.3`** vs `93.3` base!) | **`175.7 tok/s`** (**`20.70s`**, `+57.6%` vs base) |
+| **`dari-ai Agent Q4` (`dflash2-agent-q4.df2p`)** | `213.27 tok/s` (`tpr=3.12`) | **`187.39 tok/s`** (peak **`187.74`**, `12.86 ms/r`, `tpr=2.42`, `1668M` free) | **`136.91 tok/s`** (**3/3 PASS**) | **`16/18 GOLD`** (**`ja_score=96.7`**) | **`175.3 tok/s`** (`21.32s` / `CQ8 21.06s`) |
+| **`RadixArk Q4` (`dflash2-q4.df2p`)** | **`226.83 tok/s`** (peak **`230.86`**, `tpr=3.60`, `1668M` free) | `170.71` (`conf=0.45`: `174.30`) | **`135.59 tok/s`** (**3/3 PASS**) | **`16/18 GOLD`** (`ja_score=95.0–96.7`) | **`175.7 tok/s`** (`21.21s`, `10,191` slots) |
+| `dari-ai Agent Q8` (`dflash2-agent-q8.df2p`) | `212.35 tok/s` (`tpr=3.28`) | `161.18 tok/s` | — | **`16/18 GOLD`** (`ja_score=96.7`) | `170.2 tok/s` (`20.94s`) |
+| `BlackwellBoy BE Q4` (`dflash2-be-q4.df2p`) | `228.36 tok/s` (`tpr=3.50`) | `156.68` (`cap8: 176.55`) | **`154.74 tok/s`** (**3/3 PASS**, exact `dd47845c8bde`) | `REJECT` (`15/18`, dropped `ja_01_tech_rdna3`, `ja=93.3`) | `168.0 tok/s` (`21.06s`) |
+| `RadixArk Q8-selq4` (`dflash2-q8-selq4.df2p`) | `213.94 tok/s` (`tpr=3.29`, `-20.8 tok/s` vs BF16 sel) | — | — | `REJECT` (`15/18`, dropped `ja_02_daily_miyazaki`, `ja=93.3`) | `175.0 tok/s` (`20.77s`) |
+
+- **Key Quality & Acceptance Finding:** Quantizing the DFlash2 selector codebooks to `Q4_0` (`--q4_0-selector`) degraded Code acceptance (`3.75 → 3.29`, `-20.8 tok/s`) and dropped 18-task pass count (`16/18 → 15/18`). Keeping **BF16 selector codebooks** (`dflash2-q8.df2p`) delivered BOTH the **highest quality (`16/18 GOLD`, `ja_score 98.3`)** AND the **fastest Code (`234.73` median / `235.45` peak) and fastest 18-task end-to-end wall time (`20.70s` / `175.7 tok/s`, `+57.6%` over `2026-12-15` baseline `32.69s`)**.
+- **Remaining Gap to Theoretical-Limit Spec (`260 plain / 1,000 spec / 12,000 8K prefill / 1M ctx`):** Plain `T=1` `115.84 tok/s` (`2.24×` gap), Spec `234.73` Code / `187.39` JA (`4.26×` gap), 8K Prefill `3,783.5 tok/s` (`3.17×` gap). Next fronts: (1) Test `RadixArk Q4` & `dari-ai Agent Q4` with **BF16 selector** (hybrid `Q4_0` layers + `BF16` selector), (2) 8K Prefill top-4 kernel overhaul (`native_h11p` `494.5 ms`, `pfg::kernel_bk64` `385.7 ms`, `gr_upmix+norm+hcdown` `378.0 ms`, `prompt_attn_wmma` `250.8 ms`), (3) Pure-GPU decode kernel overhaul (`native_gu_fused` + `down_lds` `1,840 us/r`, `rdna_kq` `1,485 us/r`, `rdna_gr` `1,420 us/r`), and (4) Headless iGPU (`15872 MiB`) + native 1M context.
+

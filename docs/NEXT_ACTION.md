@@ -1,5 +1,20 @@
 # Next Action — RX 7800 XT (`gfx1101`) Linux Runbook
 
+## Session 6B Update (2026-12-17) — **`234.73 tok/s` Code (`RadixArk Q8`) / `187.39 tok/s` JA (`dari-ai Agent Q4`) / `154.74 tok/s` 32K Needle (`BE`) / `16/18 GOLD` (`ja_score 98.3`, `20.70s` / `175.7 tok/s` End-to-End via `--serve`)**
+
+- **Completed (all `SWAP: 0 0`, Lean 4 22/22 PASS, CI 8/8 PASS):**
+  - Wired explicit Swift Qwen4 DFlash2 packs in `terminal/strata_control/drafting.py` and enabled `STRATA_HC_MTP_COMPACT_Q8=1` (`-150 MiB` VRAM) for single-request `--serve` in `engine/src/program/generate.cpp:6184`.
+  - Downloaded & packed `dari-ai/Qwen4-35B-A3B-DFlash2-Agent` (`Q4`/`Q8`) and `BlackwellBoy/Qwen4-35B-A3B-BE-DFlash2` (`Q4`), plus tested `RadixArk` `Q8` vs `Q8-selq4` vs `Q4`:
+    - **Code 3-Run Median (`RadixArk Q8`, `dflash2-q8.df2p`, `cap6`, `10,240/10,240`)**: **`234.73 tok/s`** (peak **`235.45`**, `tpr=3.75`, `1,366 MiB` free, **`+45.8%`** vs Win11 `161.03`), **32K Needle 3/3 PASS**, **18-Task `16/18 GOLD` (`ja_score=98.3` vs `93.3` base, `20.70s` / `175.7 tok/s` end-to-end = `+57.6%` vs base)**.
+    - **JA 3-Run Median (`dari-ai Agent Q4`, `dflash2-agent-q4.df2p`, `cap6`, `10,240/10,240`)**: **`187.39 tok/s`** (peak **`187.74`**, `12.86 ms/r`, `tpr=2.42`, `1,668 MiB` free, **`+48.2%`** vs Win11 `126.42`), **32K Needle 3/3 PASS**, **18-Task `16/18 GOLD` (`ja_score=96.7`, `21.06s`)**.
+    - **32K Needle Decode Record (`BlackwellBoy BE Q4`)**: **`154.74 tok/s`** (`3/3 PASS`, exact `dd47845c8bde`), **rejected for general use** because 18-task quality dropped to `15/18` (`ja_01_tech_rdna3`).
+    - **Selector Precision Rule:** `--q4_0-selector` dropped Code acceptance (`3.75 → 3.29`, `-20.8 tok/s`) and 18-task pass (`16/18 → 15/18`); prefer **BF16 selector codebooks** for quality & acceptance.
+  - See [Session 6B ledger](RX7800XT_MEASURED_LEDGER.md#2026-12-17-session-6b--community-dflash2-drafter-campaign-radixark-q8-dari-ai-agent-q4q8-blackwellboy-be-serveserverpy-swift-dflash2----serve-compact-q8-hc-up--23473-toks-code--18739-toks-ja--15474-toks-32k-needle--1618-gold-ja_score-983-1757-toks-end-to-end).
+- **Immediate Next Queue (driving toward `260 plain / 1,000 spec / 12,000 8K prefill / 1M ctx` + coequal quality):**
+  1. **8K Fresh Prefill Overhaul (`3,783.5 → 12,000 tok/s`):** Attack `native_h11p` (`494.5 ms`), `pfg::kernel_bk64` (`385.7 ms`), `gr_upmix+norm+hcdown` (`378.0 ms`), and `prompt_attn_wmma` (`250.8 ms`).
+  2. **Pure-GPU Decode Overhaul (`115.84 → 260 plain` / `15.4 → <11 ms/r` at `T=6`):** Attack `native_gu_fused<21>` + `down_lds<21>` (`1,840 us/r`), `rdna_kq_kernel` (`1,485 us/r`), `rdna_gr_bf16_fused<6>` (`1,420 us/r`), plus test `Q4_0 layers + BF16 selector` DFlash2 hybrid pack (`RadixArk` & `Agent`).
+  3. **Headless iGPU (`15872 MiB`) & Native 1M Context:** Reclaim `+512 MiB` display VRAM (allowing `RadixArk Q8` to fit `10,240/10,240` ALL-RESIDENT even in `--serve`!) and verify 96K / 192K / 256K → 1M Needle 3/3.
+
 ## Session 6 Update (2026-12-17) — **`226.83 tok/s` (peak `230.27`) Code / `174.30 tok/s` (peak `177.91`) JA** on DFlash2 Q4 `cap6`, **`194.74` / `167.85` MTP** (`12.18–12.27 ms/r`), **`115.84` Plain T=1**, **`3,783.5` 8K Prefill**, **32K Needle 3/3 PASS**, **18-Task `16/18 GOLD`**
 
 - **Completed (Lean 4 22/22 PASS, CI 8/8 PASS, `SWAP: 0 0`, `10,240/10,240` ALL-RESIDENT, `PCIe 0.00/L`):**

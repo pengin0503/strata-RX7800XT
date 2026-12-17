@@ -1751,6 +1751,9 @@ def apply(cfg: dict[str, Any], *, klass: str = "other", data_dir: str | Path | N
     args = [str(a) for a in cfg.get("args") or []]
     if cfg.get("split_engine_note") and _flag_value(args, "--draft") == "dflash2":   # the all-cards split engine started with DFlash2 as its drafter (split_engine.split_config): its flags are its own, nothing is added or taken out
         return Decision("dflash2", "dflash2")
+    explicit_pack = _flag_value(args, "--draft-model")
+    if normalize(cfg.get("drafting")) == "dflash2" and _flag_value(args, "--draft") == "dflash2" and explicit_pack and Path(explicit_pack).is_file():
+        return Decision("dflash2", "dflash2")
     name = cfg.get("model_name")
     fit = ""
     if not supported_model(name, family):

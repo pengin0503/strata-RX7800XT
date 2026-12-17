@@ -27,6 +27,9 @@
 #include "strata/core/batch_graph_key.hpp"
 #include "strata/core/batch_rows.hpp"
 #include "strata/core/verify_replay.hpp"
+#if defined(STRATA_MIXED_SPLIT)
+#include "strata/core/mixed_verify_front.hpp"
+#endif
 #include "strata/core/host_graph_launch.hpp"
 #include "strata/core/expert_source.hpp"
 #include "strata/core/swift_mid_topk.hpp"
@@ -228,6 +231,16 @@ public:
     /// The next stage: `run` and `commit` continue into it (its pool calls get `next_user`); sampling settings
     /// and `final_R` are the last stage's.
     void set_next(Verifier* next, void* next_user) { next_ = next; next_user_ = next_user; }
+#if defined(STRATA_MIXED_SPLIT)
+    // Serial front-stage seam adapted from civcode/Strata-MixedGPU
+    // 9d80eefab5a8d91d5da55d595a4cebd8b4bc9c35 (MIT). The callback returns
+    // only when its rows are available to this stage. Install before init.
+    struct FrontCalls {
+        std::function<bool(int T, const int32_t* tokens, int64_t pos0, std::string& err)> run;
+        std::function<bool(int n_keep, std::string& err)> commit;
+    };
+    void set_front(FrontCalls calls) { front_ = std::move(calls); }
+#endif
     /// floats per token in a hand-off buffer
     static int64_t handoff_floats(const ModelGeometry& g) { return (int64_t) g.hc * g.n_embd + g.n_embd + g.hc; }
 
@@ -798,6 +811,11 @@ private:
     void set_plan_slot(int grp);
     bool p2p_scatter_ = false;
     bool split_ = false;   // opt-in (--spec-split): exact but slower, see the overlap study
+#if defined(STRATA_MIXED_SPLIT)
+    FrontCalls front_;
+    MixedVerifyPhase front_phase_ = MixedVerifyPhase::Idle;
+    bool has_front() const { return front_.run || front_.commit || front_phase_ != MixedVerifyPhase::Idle; }
+#endif
     std::function<bool(cudaStream_t, std::string&)> pre_launch_;   // set_pre_launch
     int groups_[strata::kernels::kVerifyLongT + 1] = {};
     float* h_ymiss_ = nullptr;   float* m_ymiss_ = nullptr;     // T * k * n_embd

@@ -40,6 +40,21 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
     }
     (void) hipGetDevice(&m.device);
     if (stage_le_ < 0) stage_le_ = g.n_layers;
+#if defined(STRATA_MIXED_SPLIT)
+    remote_lb_ = remote_le_ = -1;
+    if (remote_prefill()) {
+        const auto role = mixed_prefill_stage(stage_lb_, stage_le_, g.n_layers,
+                                              bool(remote_fill_), remote_out_ != nullptr, next_ != nullptr);
+        if (role == MixedPrefillStage::invalid || chunk <= 0 ||
+            !strata::kernels::cpu::is_swift_iq3_xxs(strata::kernels::cpu::expert_layout(), g) ||
+            (remote_out_ && !mixed_prefill_span(0, 1, remote_cap_))) {
+            err = "prefill: invalid Swift mixed-stage layout (one boundary after the PLE layer)";
+            return false;
+        }
+        remote_lb_ = stage_lb_;
+        remote_le_ = stage_le_;
+    } else
+#endif
     if (stage_lb_ < 0 || stage_lb_ >= stage_le_ || stage_le_ > g.n_layers || (stage_le_ < g.n_layers) != (next_ != nullptr)) {
         err = "prefill: the stage's layer range is wrong";
         return false;

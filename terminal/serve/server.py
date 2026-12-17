@@ -944,7 +944,12 @@ class StrataEngine:
     def __init__(self, exe: str, args: list[str], cwd: str | None = None, log: str | None = None,
                  env: dict | None = None, lazy: bool = False, cpus: list[int] | None = None, _attempt: int = 0,
                  retry_args: list[str] | None = None, retry_vram_args: list[str] | None = None,
-                 inkling: bool = False):
+                 inkling: bool = False, drafting_note: str | None = None):
+        # Replicas prepare their arguments before spawning, on a different
+        # thread: an explicit note must not be picked up from another engine.
+        if drafting_note is not None:
+            self._replica_drafting_note = drafting_note
+        local_note = getattr(self, "_replica_drafting_note", None)
         # #6984: the start retries below re-enter this __init__ with ten positional values, and restart() re-enters it
         # from self.spawn: this engine keeps the shape hint it was built with instead of losing it on the way.
         inkling = bool(inkling) or getattr(self, "_shape_inkling", False)
@@ -1129,8 +1134,10 @@ class StrataEngine:
                                      f"(exit code {proc.returncode}); starting it again without a drafter\n")
                 except (OSError, TypeError):
                     pass
-                drafting.remember_note(drafting.SHORT_OF_VRAM)
-                StrataEngine.__init__(self, exe, retry_vram_args, cwd, log, env, lazy, cpus, 0, None, None)
+                if local_note is None:
+                    drafting.remember_note(drafting.SHORT_OF_VRAM)
+                StrataEngine.__init__(self, exe, retry_vram_args, cwd, log, env, lazy, cpus, 0, None, None,
+                                      drafting_note=drafting.SHORT_OF_VRAM if local_note is not None else None)
                 return
             if not timed_out and not short_reason and retry_args and retry_args != list(args):
                 # Auto picked DFlash2 and the engine ended before it was ready (an engine that does not take one of its flags, a drafter file it cannot read...):
@@ -1142,8 +1149,10 @@ class StrataEngine:
                                      f"(exit code {proc.returncode}); starting it again with the MTP\n")
                 except (OSError, TypeError):
                     pass
-                drafting.remember_note(drafting.DIDNT_START)
-                StrataEngine.__init__(self, exe, retry_args, cwd, log, env, lazy, cpus, 0, None, None)
+                if local_note is None:
+                    drafting.remember_note(drafting.DIDNT_START)
+                StrataEngine.__init__(self, exe, retry_args, cwd, log, env, lazy, cpus, 0, None, None,
+                                      drafting_note=drafting.DIDNT_START if local_note is not None else None)
                 return
             why = (f"the engine did not report READY within {ready_window:.0f} s" if timed_out else
                    "the engine exited before it was ready")
@@ -1182,7 +1191,8 @@ class StrataEngine:
                 if left_out:                            # the engine kept DFlash 2 out to keep the model on the card: say it where the person reads the start (Terminal, app log)
                     print(f"[strata] {left_out}", flush=True)
             else:
-                self.info.update(drafting.engine_info(args, start_log_text(log, log_start), drafting.take_note()))
+                self.info.update(drafting.engine_info(args, start_log_text(log, log_start),
+                                                     drafting.take_note() if local_note is None else local_note))
         except (OSError, ValueError, TypeError, KeyError, AttributeError, RuntimeError):
             pass
         self.ended = False                              # READY: alive from here (restart() set it True, #344)
@@ -4811,7 +4821,7 @@ def _apply_rx7800xt_linux_opt_env(env: dict, cfg: dict) -> None:
                 env["STRATA_HIPBLASLT_TUNING"] = str(tuning_file)
 
 
-def child_env(cfg: dict, *, offline: bool = False) -> dict:
+def child_env(cfg: dict, *, offline: bool = False, mixed_replica: bool = False) -> dict:
     """The engine's environment: the CUDA libraries setup installed (pip's nvidia packages, or the toolkit that
     compiled it) first on the library search path."""
     env = arena_env(quiet_crash_env(dict(os.environ)))   # no debugger on a user's machine (ggml's abort path forks gdb); glibc arenas capped (strata_control/childenv.py)
@@ -4862,7 +4872,7 @@ def child_env(cfg: dict, *, offline: bool = False) -> dict:
     if dirs:
         var = "PATH" if os.name == "nt" else "LD_LIBRARY_PATH"
         env[var] = os.pathsep.join(dirs + ([env[var]] if env.get(var) else []))
-    if sys.platform.startswith("linux"):
+    if sys.platform.startswith("linux") and not (mixed_replica and cfg.get("backend") == "cuda"):
         rocm_root = (env.get("ROCM_PATH") or os.environ.get("ROCM_PATH") or "").strip() or "/opt/rocm"
         rocm_dirs = [d for d in (os.path.join(rocm_root, "lib"), os.path.join(rocm_root, "lib64")) if os.path.isdir(d)]
         if rocm_dirs:
@@ -6096,7 +6106,8 @@ class Service:
             self.telemetry = Telemetry(extra=lambda: {"tok_s": self._tok_s(), "tok_s_mean": self._tok_s_mean(),
                                                     "prefill_tok_s_mean": self._prefill_tok_s_mean()},
                                        gpu_index=int(getattr(self, "gpu_index", 0) or 0),
-                                       gpu_indices=getattr(self, "gpu_indices", None),
+                                       gpu_indices=getattr(self, "telemetry_gpu_indices", None) or
+                                                   getattr(self, "gpu_indices", None),
                                        amd=getattr(self, "backend", None) == "hip")
             if getattr(self, "engine", None) is not None and hasattr(self.engine, "gpu_busy"):
                 # #1317 / #6473: the quick frozen-engine check does not end an engine whose GPU is busy (a long prompt
@@ -8864,16 +8875,25 @@ def make_handler(svc: Service):
                               for stage in reported]
                     snapshot["topology"]["selected_devices"] = indices if replica_engines else visibility or indices
                     replica_devices = getattr(svc, "replica_gpu_groups", []) if replica_engines else []
+                    mixed = bool(getattr(svc.engine, "mixed_backends", False)) if replica_engines else False
+                    configured_backends = getattr(svc.engine, "replica_backends", []) if replica_engines else []
                     snapshot["topology"]["replica_devices"] = [
-                        {"replica": i, "devices": list(devices)}
+                        {"replica": i, "devices": list(devices),
+                         **({"backend": configured_backends[i]} if mixed and i < len(configured_backends) else {})}
                         for i, devices in enumerate(replica_devices[:16])]
+                    if mixed:
+                        # "hip:0" and "cuda:0" are not the same device. Do not
+                        # flatten them into the legacy global ordinal space.
+                        snapshot["topology"]["memory_pooling"] = False
                     replica_stages = []
                     for replica, child in enumerate((replica_engines or [])[:16]):
                         child_reported = (list(getattr(child, "terminal_stages", []) or [])
                                           if child.alive() else [])
                         spawn = getattr(child, "spawn", None)
-                        child_env = spawn[4] if isinstance(spawn, tuple) and len(spawn) > 4 else None
-                        child_visibility = visible_device_order(child_env, getattr(svc, "backend", None))
+                        spawn_env = spawn[4] if isinstance(spawn, tuple) and len(spawn) > 4 else None
+                        backend = (configured_backends[replica] if replica < len(configured_backends)
+                                   else getattr(svc, "backend", None))
+                        child_visibility = visible_device_order(spawn_env, backend)
                         configured_cards = (set(replica_devices[replica])
                                             if replica < len(replica_devices) else set())
                         child_stages = []
@@ -8882,7 +8902,8 @@ def make_handler(svc: Service):
                             card = (child_visibility[ordinal]
                                     if type(ordinal) is int and 0 <= ordinal < len(child_visibility) else None)
                             child_stages.append({**stage, "device_index": card if card in configured_cards else None})
-                        replica_stages.append({"replica": replica, "stages": child_stages})
+                        replica_stages.append({"replica": replica, "stages": child_stages,
+                                               **({"backend": backend} if mixed else {})})
                     snapshot["topology"]["replica_stages"] = replica_stages
                     snapshot["topology"]["mode"] = ("layer split (engine reported)" if stages else
                                                      getattr(svc, "terminal_topology_mode", None))
@@ -10279,35 +10300,119 @@ def start_engine_or_fallback(cfg: dict, exe: str, effort_end: list[str] | None, 
     return engine
 
 
-def start_replicas(cfg: dict, groups: list[list[int]], exe: str, effort_end: list[str], lazy: bool,
-                   *, offline: bool = False):
+def _path_from_cfg_dir(exe: str, cfg: dict) -> str:
+    return os.path.abspath(os.path.join(cfg.get("cwd") or ".", exe))
+
+
+def replica_launch_configs(cfg: dict, groups: list[list[int]], exe: str | None):
+    """Resolve all executable identities (and component libraries) before loading any engine."""
+    from serve import replicas as rp
+    if len(groups) < 2 or rp.gpu_groups(cfg) != groups:
+        raise rp.ReplicaConfigError("replica card groups do not match the configuration")
+    mixed = rp.mixed_backends(cfg)
+    identities = set()
+    result = []
+    for i, cards in enumerate(groups):
+        rc = rp.replica_cfg(cfg, i, cards)
+        entries = cfg.get("replicas")
+        declared = entries[i] if isinstance(entries, list) and isinstance(entries[i], dict) else {}
+        explicit = "exe" in declared and declared["exe"] is not None
+        path = rc.get("exe") if explicit or not exe else exe
+        if not isinstance(path, str) or not path.strip() or "\0" in path:
+            raise rp.ReplicaConfigError(f"replica {i} has no valid executable")
+        if mixed and "lib_dirs" in rc:
+            libs = rc["lib_dirs"]
+            if not isinstance(libs, list) or any(not isinstance(d, str) or not d.strip() for d in libs):
+                raise rp.ReplicaConfigError(f"replica {i} lib_dirs must be a list of paths")
+            rc["lib_dirs"] = [_path_from_cfg_dir(d, rc) for d in libs]
+        if explicit:
+            # A child component adds only its own package library paths to
+            # the raw mixed config's shared/explicit directories.
+            if not engine_component.is_reference(path):
+                rc["exe"] = _path_from_cfg_dir(path, rc)
+            rc = with_component_engine(rc)
+            path = rc["exe"]
+        path = _path_from_cfg_dir(path, rc)
+        if explicit or mixed:
+            try:
+                st = Path(path).stat()
+                if not Path(path).is_file() or not os.access(path, os.X_OK):
+                    raise OSError("not executable")
+            except (OSError, ValueError) as e:
+                raise rp.ReplicaConfigError(f"replica {i} executable {path!r}: {e}") from None
+            if mixed:
+                identity = (st.st_dev, st.st_ino)
+                if identity in identities:
+                    raise rp.ReplicaConfigError("mixed replicas need distinct executable files")
+                identities.add(identity)
+                from strata_control import local_engine
+                recorded = local_engine.backend_of(local_engine._build_record(Path(path).resolve().parent))
+                if recorded and recorded != rc["backend"]:
+                    raise rp.ReplicaConfigError(f"replica {i} build records {recorded}, expected {rc['backend']}")
+        rc["exe"] = path
+        result.append((rc, path))
+    return result
+
+
+def start_replicas(cfg: dict, groups: list[list[int]], exe: str | None, effort_end: list[str], lazy: bool,
+                   *, offline: bool = False, batch_telemetry=None, launches=None):
     """Opt-in data-parallel replicas (serve/replicas.py): one StrataEngine per card group, each with its own cards, log
     and CPU cores, started together; the ReplicaEngine in front spreads the requests."""
     from serve import replicas as rp
-    n = len(groups)
+    launches = replica_launch_configs(cfg, groups, exe) if launches is None else launches
+    n = len(launches)
+    mixed = rp.mixed_backends(cfg)
+    try:
+        load = int(cfg.get("replica_load_tokens") or rp.LOAD_TOKENS)
+    except (TypeError, ValueError, OverflowError):
+        raise rp.ReplicaConfigError("replica_load_tokens must be a positive integer") from None
+    if load <= 0:
+        raise rp.ReplicaConfigError("replica_load_tokens must be a positive integer")
+    backends = [rc.get("backend") for rc, _ in launches]
     cpus = rp.cpu_sets(n, cfg.get("replica_cpus") is not False)
-    print(f"[strata] {n} replicas on the cards {' | '.join(','.join(map(str, g)) for g in groups)}"
+    labels = [",".join(map(str, g)) for g in groups]
+    if mixed:
+        labels = [f"{bk}:{label}" for bk, label in zip(backends, labels)]
+    print(f"[strata] {n} replicas on the cards {' | '.join(labels)}"
           f"{' (own CPU cores each)' if cpus else ''}: requests go to the least busy one, a conversation back to its own",
           flush=True)
     engines: list = [None] * n
     errors: list = []
-    arena, arena_note = rp.shared_arena_plan(cfg, n)         # opt-in: one copy of the experts in RAM for all replicas
+    arena, arena_note = (None, "") if mixed else rp.shared_arena_plan(cfg, n)         # opt-in: one copy of the experts in RAM for all replicas
     if arena_note:
         print(f"[strata] {arena_note}", flush=True)
 
+    prepared = []
+    try:
+        for i, (rc, path) in enumerate(launches):
+            if arena:
+                rc = {**rc, "args": list(rc.get("args") or []) + ["--shared-expert-arena", arena]}
+            args = engine_args(rc, path) + effort_end
+            note = drafting.take_note()
+            retry = mtp_retry_args(rc, path, effort_end)
+            retry_vram = nodraft_retry_args(rc, path, effort_end)
+            env = child_env(rc, offline=offline, mixed_replica=mixed)
+            if mixed:
+                for argv in (args, retry, retry_vram):
+                    if argv is not None:
+                        rp.validate_mixed_args(argv)
+                rp.apply_mixed_visibility(env, backends[i], groups[i][0])
+            configure_batch_telemetry_env(env, rc, batch_telemetry)
+            prepared.append((rc, path, args, retry, retry_vram, env, note))
+        warn_budget_over_ram(prepared[0][2])
+    except BaseException:
+        rp.remove_arena(arena)
+        raise
+
     def one(i: int):
-        rc = rp.replica_cfg(cfg, i, groups[i])
-        if arena:
-            rc["args"] = list(rc["args"]) + ["--shared-expert-arena", arena]
+        rc, path, args, retry, retry_vram, env, note = prepared[i]
         try:
-            engines[i] = StrataEngine(exe, engine_args(rc, exe) + effort_end, cwd=rc.get("cwd"), log=rc.get("log"),
-                                      env=child_env(rc, offline=offline), lazy=lazy, cpus=cpus[i] if cpus else None,
-                                      retry_args=mtp_retry_args(rc, exe, effort_end), retry_vram_args=nodraft_retry_args(rc, exe, effort_end),
-                                      inkling=inkling_kind.is_inkling(rc))
+            engines[i] = StrataEngine(path, args, cwd=rc.get("cwd"), log=rc.get("log"),
+                                      env=env, lazy=lazy, cpus=cpus[i] if cpus else None,
+                                      retry_args=retry, retry_vram_args=retry_vram, inkling=inkling_kind.is_inkling(rc),
+                                      drafting_note=note)
         except BaseException as e:        # noqa: BLE001
             errors.append((i, e))
-    rc0 = rp.replica_cfg(cfg, 0, groups[0])
-    warn_budget_over_ram(engine_args(rc0, announce=False) if "args" in rc0 else [])
     if os.environ.get("STRATA_REPLICA_START", "") == "serial":
         for i in range(n):
             one(i)
@@ -10339,10 +10444,12 @@ def start_replicas(cfg: dict, groups: list[list[int]], exe: str, effort_end: lis
         if arena:       # a shared arena that could not be made (no room in /dev/shm, a file of another pack): as before
             print(f"[strata] replica {i} did not start with the shared expert arena ({e}); starting every replica with "
                   "its own copy of the experts instead", flush=True)
-            return start_replicas({**cfg, "replica_shared_arena": False}, groups, exe, effort_end, lazy, offline=offline)
+            return start_replicas({**cfg, "replica_shared_arena": False}, groups, exe, effort_end, lazy, offline=offline,
+                                  batch_telemetry=batch_telemetry, launches=launches)
         raise SystemExit(f"[strata] replica {i} did not start: {e}")
-    load = int(cfg.get("replica_load_tokens") or rp.LOAD_TOKENS)
     eng = rp.ReplicaEngine(engines, load_tokens=load)
+    eng.replica_backends = backends
+    eng.mixed_backends = mixed
     if arena:
         eng.__dict__["arena_file"] = arena
         import atexit
@@ -10819,6 +10926,9 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
             ap.error("--batch-groups conflicts with the saved engine args")
         cfg["args"] = [*cfg["args"], "--batch-groups", a.batch_groups]
     lift_reasoning_effort_arg(cfg)
+    from serve import replicas as rp
+    if rp.mixed_backends(cfg) and (a.replicas is not None or a.gpu is not None):
+        ap.error("a mixed replica config already specifies backend-local GPU groups; do not pass --gpu/--replicas")
     if a.replicas is not None:
         cfg["replicas"] = a.replicas
     if a.split_serve is not None:
@@ -10850,6 +10960,12 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         Server((a.host, a.port), BaseHTTPRequestHandler).server_close()
     except OSError as e:
         ap.error(listen_problem(a.host, a.port, e))
+    if a.engine == "strata":
+        try:
+            groups = rp.gpu_groups(cfg)
+        except rp.ReplicaConfigError as e:
+            raise SystemExit(f"[strata] config {e}") from None
+        mixed = rp.mixed_backends(cfg)
     if cfg:
         _autocorrect_shape_config(cfg)
     if cfg.get("tokenizer"):
@@ -10890,18 +11006,19 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     if a.engine == "strata":
         if not cfg:
             ap.error("--engine strata needs --config")
-        cfg = apply_vision_defaults(with_component_engine(cfg))
+        if not mixed:
+            cfg = apply_vision_defaults(with_component_engine(cfg))
         vision = None
         # The engine's own environment. It carries the offline policy too: an engine that fetched a
         # missing shard or a plugin would break the promise the flag makes.
-        env = child_env(cfg, offline=a.offline)
+        env = {} if mixed else child_env(cfg, offline=a.offline)
         configure_batch_telemetry_env(env, cfg, a.batch_telemetry)
         sampling_defaults = sampling_defaults_from_config(cfg)
         if sampling_defaults:
             pretty = ", ".join(f"{k}={v}" for k, v in sampling_defaults.items())
             print(f"[strata] sampling defaults from the config: {pretty}", flush=True)
         lazy = a.lazy or cfg.get("lazy_load") is True
-        for line in card_roles_lines(cfg):             # the card roles: said first; every card Off stops here, before anything touches a card
+        for line in (() if mixed else card_roles_lines(cfg)): # mixed uses backend-local explicit groups
             print(line, flush=True)
         if cfg.get("vision"):
             elastic = cfg["vision"].get("elastic") is True
@@ -10927,11 +11044,6 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
                             env=vision_env(cfg, env), lazy=lazy)
         print("model unloaded; the first request loads it ..." if lazy else
               "loading the model (the first start takes a minute or two) ...", flush=True)
-        from serve import replicas as rp
-        try:
-            groups = rp.gpu_groups(cfg)
-        except rp.ReplicaConfigError as e:
-            raise SystemExit(f"[strata] config {e}")
         if cfg.get("arch") == "hy4-flash" and groups:
             devices = [card for group in groups for card in group]
             if any(len(group) != 1 for group in groups) or len(set(devices)) != len(devices):
@@ -10941,10 +11053,10 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         note = None if groups else card_note(cfg, env)
         if note:
             print(note, flush=True)
-        arch_line = engine_arch_note(cfg)
+        arch_line = None if mixed else engine_arch_note(cfg)
         if arch_line:
             print(arch_line, flush=True)
-        igpu_line = igpu_split_warning(cfg)
+        igpu_line = None if mixed else igpu_split_warning(cfg)
         if igpu_line:
             print(igpu_line, flush=True)
         if not groups and layer_split_of(cfg):
@@ -10958,17 +11070,26 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
                   flush=True)
         # a relative "exe" is the config's cwd's: Windows' CreateProcess resolves "engine/strata.exe" against nothing
         # it is told about (WinError 2), so it is made absolute here
-        if engine_component.is_reference(cfg["exe"]):      # "component:strata-engine": the engine package for this PC
+        if mixed:
+            exe = None   # the shared HTTP profile need not name a parent engine
+        elif engine_component.is_reference(cfg["exe"]):
             exe = _component_exe(cfg["exe"], cfg)
         else:
-            exe = cfg["exe"] if os.path.isabs(cfg["exe"]) else os.path.abspath(os.path.join(cfg.get("cwd") or ".", cfg["exe"]))
+            exe = _path_from_cfg_dir(cfg["exe"], cfg)
         try:
+            launches = replica_launch_configs(cfg, groups, exe) if groups else None
             silence = engine_silence_s(cfg)             # #481: checked before the (minutes-long) start
             apply_ready_timeout(cfg)
         except ValueError as e:
             raise SystemExit(f"[strata] config {e}")
         try:
-            effort_end = effort_end_args(cfg, exe, tok)  # #458
+            if launches and any(path != exe for _, path in launches):
+                choices = [effort_end_args(rc, path, tok) for rc, path in launches]
+                effort_end = choices[0] if all(choice == choices[0] for choice in choices) else None
+                if effort_end is None and any(choices):
+                    print("[strata] effort stays at the top: the replica engines disagree on trailing role support", flush=True)
+            else:
+                effort_end = effort_end_args(cfg, exe, tok)  # #458
         except ValueError as e:
             raise SystemExit(f"[strata] config {e}")
         from serve import split as split_mod
@@ -10979,7 +11100,8 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         except split_mod.SplitConfigError as e:
             raise SystemExit(f"[strata] config {e}")
         if groups:
-            engine = start_replicas(cfg, groups, exe, effort_end or [], lazy, offline=a.offline)
+            engine = start_replicas(cfg, groups, exe, effort_end or [], lazy, offline=a.offline,
+                                    batch_telemetry=a.batch_telemetry, launches=launches)
         elif split:
             engine = start_split(cfg, split, exe, effort_end or [], lazy, offline=a.offline)
         else:
@@ -11199,10 +11321,15 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     svc.gpu_index = monitored_gpu(gpu_list(cfg), env if a.engine == "strata" else None, cfg.get("backend"))   # the card the engine runs on (#51, #4640)
     svc.gpu_indices = gpu_list(cfg)                     # ... or every card of a layer split (issue #112)
     if a.engine == "strata" and groups:                 # replicas: every card of every group
-        svc.gpu_indices = [c for g in groups for c in g]
-        if svc.gpu_indices:
-            svc.gpu_index = svc.gpu_indices[0]
         svc.replica_gpu_groups = groups
+        if mixed:
+            svc.telemetry_gpu_indices = [(backend, c) for backend, group in zip(engine.replica_backends, groups)
+                                         for c in group]
+            svc.gpu_indices = []  # no unqualified namespace for two vendors
+        else:
+            svc.gpu_indices = [c for g in groups for c in g]
+            if svc.gpu_indices:
+                svc.gpu_index = svc.gpu_indices[0]
     if a.engine == "strata" and split:                  # split serving: the two cards (the prefill card first)
         svc.gpu_indices = [split["prefill_gpu"], split["decode_gpu"]]
         svc.gpu_index = split["decode_gpu"]
@@ -11219,13 +11346,14 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
             print("[strata] Monitor: watching " + ", ".join(
                 f"GPU {c} ({roles.get(c, 'main')})" for c in base) + f" ({numbering})", flush=True)
     svc.terminal_visibility_order = visible_device_order(env, cfg.get("backend")) if a.engine == "strata" else []
-    svc.terminal_topology_mode = ("replicas (configured)" if a.engine == "strata" and groups
+    svc.terminal_topology_mode = ("mixed independent replicas" if a.engine == "strata" and groups and mixed
+                                  else "replicas (configured)" if a.engine == "strata" and groups
                                   else "split serve (configured)" if a.engine == "strata" and split
                                   else "layer split (configured)" if a.engine == "strata" and layer_split_of(cfg)
                                   else "single GPU or CPU" if a.engine == "strata" else "mock")
     svc.terminal_configured_split = (layer_split_value(cfg) if a.engine == "strata" and layer_split_of(cfg)
                                      else None)
-    svc.backend = cfg.get("backend")                    # "hip": the AMD cards' readings come from sysfs (#301)
+    svc.backend = "mixed" if a.engine == "strata" and groups and mixed else cfg.get("backend")  # "hip": the AMD cards' readings come from sysfs (#301)
     if a.config:
         svc.config_path = a.config                      # #564: the web page's Settings view
     if a.config:                                        # the Chat settings shared with other apps, from last time

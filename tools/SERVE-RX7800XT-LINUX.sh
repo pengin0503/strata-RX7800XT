@@ -36,6 +36,9 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
+# shellcheck source=tools/lib/rx7800xt_gpu.sh
+source "${SCRIPT_DIR}/lib/rx7800xt_gpu.sh"
+
 # --- Paths & Defaults ---
 ROCM_PATH="${ROCM_PATH:-/opt/rocm}"
 BUILD_DIR="${REPO_ROOT}/build-gfx1101-linux"
@@ -128,6 +131,9 @@ Server & Runtime Options:
   --config-out PATH     Optional path to write generated run-config JSON (default: mktemp)
   --dry-run             Print resolved environment, JSON config, and launch command without starting
   -h, --help            Show this help message
+
+These RX 7800 XT launchers select the HIP backend. If multiple gfx1101
+boards are present, set STRATA_RX7800XT_GPU_UUID to the GPU UUID from rocminfo.
 
 Examples:
   ./tools/SERVE-RX7800XT-LINUX.sh --profile 256k-coding --dry-run
@@ -311,35 +317,18 @@ PROFILE_DESC=""
 export PATH="${ROCM_PATH}/bin:${PATH}"
 export LD_LIBRARY_PATH="${ROCM_PATH}/lib:${ROCM_PATH}/lib64${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
 
-detect_gfx1101_hip_device() {
-  if [[ -n "${HIP_VISIBLE_DEVICES:-}" ]]; then
-    printf '%s' "${HIP_VISIBLE_DEVICES}"
-    return 0
-  fi
-  if command -v rocminfo >/dev/null 2>&1; then
-    local idx
-    idx="$(rocminfo 2>/dev/null | awk '
-      function flush_agent() {
-        if (in_agent && is_gpu) {
-          if (arch == "gfx1101") { print gpu_idx; found=1; exit 0 }
-          gpu_idx++
-        }
-      }
-      /^[[:space:]]*Agent[[:space:]]+[0-9]+/ { flush_agent(); in_agent=1; is_gpu=0; arch="" }
-      in_agent && /^[[:space:]]*Device Type:[[:space:]]*GPU/ { is_gpu=1 }
-      in_agent && /^[[:space:]]*Name:[[:space:]]*gfx[0-9a-z]+/ { arch=$2 }
-      END { if (!found) flush_agent() }
-    ' || true)"
-    if [[ "${idx}" =~ ^[0-9]+$ ]]; then
-      printf '%s' "${idx}"
-      return 0
-    fi
-  fi
-  printf '0'
-}
+if strata_rx7800xt_discover; then
+  strata_rx7800xt_apply
+  add_env "ROCR_VISIBLE_DEVICES" "${STRATA_RX7800XT_PIN}"
+elif [[ "$DRY_RUN" == 1 && -z "${STRATA_RX7800XT_GPU_UUID:-}" ]]; then
+  # Config preview on a CPU-only host is useful, but never invent "GPU 0".
+  printf '[Preflight] GPU pin unresolved (dry run): %s\n' "$STRATA_RX7800XT_PIN_ERROR" >&2
+else
+  printf '[Preflight] Error: %s\n' "$STRATA_RX7800XT_PIN_ERROR" >&2
+  exit 1
+fi
 
 # Common Linux ROCm base invariants (hardware-safe across all profiles)
-add_env "HIP_VISIBLE_DEVICES" "$(detect_gfx1101_hip_device)"
 add_env "HIP_FORCE_DEV_KERNARG" "${HIP_FORCE_DEV_KERNARG:-1}"
 add_env "HSA_NO_SCRATCH_RECLAIM" "${HSA_NO_SCRATCH_RECLAIM:-1}"
 add_env "STRATA_HIP_SAFE_CAP_MIB" "${HIP_SAFE_CAP_MIB}"
@@ -647,6 +636,7 @@ cfg = {
     "name": f"Qwen4-35B-A3B-RX7800XT-Linux-{profile}",
     "family": "qwen4",
     "arch": "qwen4exp",
+    "backend": "hip",
     "exe": exe,
     "host": host,
     "port": port,

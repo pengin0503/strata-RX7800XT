@@ -4,7 +4,7 @@
 namespace strata::kernels {
 inline constexpr int kQsaMergeOwnerMinChunks = 32;
 
-#if defined(__HIPCC__)
+#if defined(__HIPCC__) || defined(__CUDACC__)
 __host__ __device__ __forceinline__
 #else
 inline
@@ -13,7 +13,7 @@ bool qsa_merge_owner_active(int chunks) {
     return chunks >= kQsaMergeOwnerMinChunks;
 }
 
-#if defined(__HIPCC__)
+#if defined(__HIPCC__) || defined(__CUDACC__)
 __host__ __device__ __forceinline__
 #else
 inline

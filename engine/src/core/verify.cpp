@@ -150,6 +150,22 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     SessionState& ss = *ss_;
     const int64_t max_cells = ss.qsa_states[ss.qsa_primary()].max_cells;
     if (pos0 < 0 || pos0 > max_cells - T) { err = "verify: the window runs past the context"; return false; }
+#if defined(STRATA_MIXED_SPLIT)
+    MixedVerifyStep front_step(front_phase_);
+    if (has_front()) {
+        if (!front_.run || !front_.commit || !swift_mixed_verify_geometry(g) || T != 1 || batch_rec_ ||
+            next_ != nullptr || lb_ < 2 || le_ != g.n_layers || lb_ >= le_ ||
+            ss.layer_lo != lb_ || ss.layer_hi != le_ ||
+            staged_ || prelaunched_ != 0 || hand_in_ == nullptr || hand_out_ != nullptr ||
+            (hflag_in_h_ == nullptr) != (hflag_in_d_ == nullptr) || measure ||
+            !(sampling_.greedy || sampling_.temperature <= 0.0f)) {
+            err = "verify mixed split: requires paired callbacks and a serial Swift T=1 greedy tail";
+            return false;
+        }
+        if (!front_step.begin(MixedVerifyPhase::Idle, err) ||
+            !front_step.invoke([&] { return front_.run(T, tokens, pos0, err); }, "front run", err)) return false;
+    }
+#endif
     // the overlapped split launched this stage's window already: keep the graph variant (#871) chosen for it then,
     // or this thread would serve the window as the other variant
     const bool pre = prelaunched_ == T;
@@ -760,6 +776,12 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     VDBG("window done\n");
     if (megakernel_stall_take()) {
         megakernel_off();
+#if defined(STRATA_MIXED_SPLIT)
+        if (front_step.active()) {
+            err = "verify mixed split: cannot retry after the front stage ran; restart both stages";
+            return false;
+        }
+#endif
         return run(T, tokens, pos0, pool, user, out, err);
     }
     ++windows;
@@ -851,6 +873,9 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
             }
         }
     }
+#if defined(STRATA_MIXED_SPLIT)
+    front_step.finish(MixedVerifyPhase::Ready);
+#endif
     return true;
 }
 

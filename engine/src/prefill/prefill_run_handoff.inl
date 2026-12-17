@@ -27,6 +27,23 @@
         stats_.tokens += T;
         core::progress_at("reading the prompt (batched): finishing the chunk from token", p0);
         pt.mark(kPfStart, cs);
+#if defined(STRATA_MIXED_SPLIT)
+        if (remote_producer) {
+            if (!mixed_prefill_span(c0, T, remote_cap_)) {
+                err = "prefill: Swift mixed-stage output exceeds the shared host buffer";
+                return false;
+            }
+            auto* dst = reinterpret_cast<uint8_t*>(remote_out_) + size_t(c0) * kMixedPrefillRowBytes;
+            if (!pf_copy_ok(cudaMemcpyAsync(dst, m.R, size_t(T) * kMixedPrefillRowBytes,
+                                            cudaMemcpyDeviceToHost, m.cs), err, "mixed prefill D2H") ||
+                !pf_copy_ok(cudaStreamSynchronize(m.cs), err, "mixed prefill D2H fence")) return false;
+            if (kv_compare_chunks)
+                std::fprintf(stderr, "strata prefill: Swift mixed hand-off output pos=%lld rows=%lld bytes=%zu\n",
+                             (long long) p0, (long long) T, size_t(T) * kMixedPrefillRowBytes);
+            if (on_stage_chunk && !on_stage_chunk(p0 + T, err)) return false;
+            continue;
+        }
+#endif
         if (next_ != nullptr) {
             // The current hand-off slot was used two chunks ago.
             float* h = m.hand[hand_buf_];

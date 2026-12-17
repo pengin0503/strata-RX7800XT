@@ -5,6 +5,8 @@
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# shellcheck source=tools/lib/rx7800xt_gpu.sh
+source "${REPO_ROOT}/tools/lib/rx7800xt_gpu.sh"
 RELEASE_DIR="${REPO_ROOT}/app/desktop/src-tauri/target/release"
 APP_BIN="${STRATA_DESKTOP_BIN:-}"
 DRY_RUN=0
@@ -38,6 +40,23 @@ unset GPU_MAX_HW_QUEUES || true
 unset HSA_OVERRIDE_GFX_VERSION || true
 unset STRATA_DRIVE_TEMP || true
 unset PAL_DISABLE_SDMA || true
+
+# Prefer the RX 7800 XT on a mixed AMD/NVIDIA desktop. An explicit
+# alternative backend is still supported; only an explicit AMD UUID
+# makes an unresolved selection fatal for this general desktop launcher.
+backend="${STRATA_ENGINE_BACKEND:-}"
+case "${backend,,}" in
+  ""|hip|amd|rocm|hip-*) WANT_RX7800XT=1 ;;
+  *) WANT_RX7800XT=0 ;;
+esac
+if [[ "$WANT_RX7800XT" == 1 || -n "${STRATA_RX7800XT_GPU_UUID:-}" ]]; then
+  if strata_rx7800xt_discover; then
+    strata_rx7800xt_apply
+  elif [[ -n "${STRATA_RX7800XT_GPU_UUID:-}" ]]; then
+    printf '[strata-desktop-launch] Error: %s\n' "$STRATA_RX7800XT_PIN_ERROR" >&2
+    exit 1
+  fi
+fi
 
 # Detect headless (15872 MiB) vs display (15360 MiB) on RX 7800 XT dGPU (1002:747e) when cap is unset.
 detect_dgpu_safe_cap_mib() {
@@ -183,6 +202,9 @@ fi
 if [[ "${DRY_RUN}" == "1" ]]; then
   echo "[strata-desktop-launch] DRY_RUN=1"
   echo "  APP_BIN=${APP_BIN:-<not-built-yet>}"
+  echo "  STRATA_ENGINE_BACKEND=${STRATA_ENGINE_BACKEND:-<auto>}"
+  echo "  ROCR_VISIBLE_DEVICES=${ROCR_VISIBLE_DEVICES:-<unset>}"
+  echo "  HIP_VISIBLE_DEVICES=${HIP_VISIBLE_DEVICES:-<unset>}"
   echo "  STRATA_OS_PROFILE=${STRATA_OS_PROFILE}"
   echo "  STRATA_HIP_SAFE_CAP_MIB=${STRATA_HIP_SAFE_CAP_MIB}"
   echo "  STRATA_HIP_GRAPH=${STRATA_HIP_GRAPH}"

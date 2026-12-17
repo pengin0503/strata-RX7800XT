@@ -211,6 +211,17 @@ bool Verifier::commit(int n_keep, std::string& err) {
 #endif
     const OnDevice on_device(device_);
     if (n_keep < 1 || n_keep > last_t_) { err = "verify: commit count out of range"; return false; }
+#if defined(STRATA_MIXED_SPLIT)
+    MixedVerifyStep front_step(front_phase_);
+    if (has_front()) {
+        if (!front_.commit || n_keep != 1 || last_t_ != 1 || next_ != nullptr) {
+            err = "verify mixed split: invalid serial commit";
+            return false;
+        }
+        if (!front_step.begin(MixedVerifyPhase::Ready, err) ||
+            !front_step.invoke([&] { return front_.commit(n_keep, err); }, "front commit", err)) return false;
+    }
+#endif
     const Clock::time_point t0 = Clock::now();
     const bool self = last_t_ == 1 && !always_publish_ && one_token_self_commit() && !g_qfuse();
     if (!prepare_verify_commit_words(h_commit_, max_t_, n_keep, last_t_, last_pos0_, self, ple_history_log_)) {
@@ -256,7 +267,11 @@ bool Verifier::commit(int n_keep, std::string& err) {
         // set_commit_async: no wait here - the next window runs on the same stream after it, and the drafter (its own
         // stream) reads only this window's final rows and its own K/V. h_commit_ is next written after the next window's
         // results are read, i.e. after this graph has run.  Everything else waits on commit_done_ (wait_commit).
-        if (!g_commit_async || next_ != nullptr) {
+        if (!g_commit_async || next_ != nullptr
+#if defined(STRATA_MIXED_SPLIT)
+            || front_step.active()  // the next front window must not overtake this commit
+#endif
+        ) {
             const cudaError_t se = cudaStreamSynchronize(cs_);
             if (se != cudaSuccess) { err = std::string("verify: commit: ") + cudaGetErrorString(se); return false; }
         } else {
@@ -271,6 +286,14 @@ bool Verifier::commit(int n_keep, std::string& err) {
     if (ple_stage())   // stages that share one session must advance it once
         advance_verify_ple_history(ss_->ple_prev, last_tokens_, n_keep);
     ms_commit += ms_since(t0);
+#if defined(STRATA_MIXED_SPLIT)
+    if (front_step.active()) {
+        front_step.finish(MixedVerifyPhase::Idle);
+        static std::atomic<bool> reported{false};
+        if (!reported.exchange(true, std::memory_order_relaxed))
+            std::fprintf(stderr, "strata mixed split: committed serial Swift T=1 front + tail\n");
+    }
+#endif
     return next_ == nullptr || next_->commit(n_keep, err);
 }
 
@@ -278,6 +301,10 @@ bool Verifier::commit_deferred() const {
 #if defined(STRATA_GPU_METAL)
     return false;   // the Metal window keeps its own bookkeeping: never dropped
 #else
+#if defined(STRATA_MIXED_SPLIT)
+    // The caller must not drop its own half of a two-stage window.
+    if (has_front()) return false;
+#endif
     if (last_t_ < 1) return false;
     const bool self = last_t_ == 1 && !always_publish_ && one_token_self_commit() && !g_qfuse();   // as commit() above
     return !self && (next_ == nullptr || next_->commit_deferred());

@@ -52,6 +52,11 @@ jobs:
         run: |
           python3 -m unittest -v tools.test_rx7800xt_r19_roofline_triage
           python3 -m unittest discover -s tools -p 'test_r2*.py' -v
+      - name: Mixed GPU configuration and evidence checks
+        run: |
+          PYTHONPATH=tools python3 -m unittest -v tools.test_strata_hetero_vulkan \
+            tools.test_strata_mixed_native_config tools.test_swift_mixed_stage_plan
+          python3 -m unittest discover -s tests -p 'test_swift_mixed_receipts.py' -v
 
   host-cmake:
     name: Swift q4_lite CMake and CTest
@@ -65,6 +70,13 @@ jobs:
             -DSTRATA_GEOMETRY=q4_lite -DSTRATA_ENABLE_KV_FP8=OFF -DCMAKE_BUILD_TYPE=Release
           cmake --build "$RUNNER_TEMP/strata-swift-host" --parallel 2
           ctest --test-dir "$RUNNER_TEMP/strata-swift-host" --no-tests=error --output-on-failure
+      - name: Mixed CUDA/HIP transport and serial-state host tests
+        run: |
+          cmake -S engine/mixed_split -B "$RUNNER_TEMP/strata-mixed-host" -DCMAKE_BUILD_TYPE=Release
+          cmake --build "$RUNNER_TEMP/strata-mixed-host" --parallel 2
+          ctest --test-dir "$RUNNER_TEMP/strata-mixed-host" --no-tests=error --output-on-failure
+          c++ -std=c++20 -O2 -DNDEBUG -Iengine/include engine/tests/core/mixed_verify_front_test.cpp -o "$RUNNER_TEMP/mixed-verify-front"
+          "$RUNNER_TEMP/mixed-verify-front"
 
   host-sanitizers:
     name: Hardware-free C++ sanitizers

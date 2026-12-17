@@ -15,6 +15,9 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
+# shellcheck source=tools/lib/rx7800xt_gpu.sh
+source "${SCRIPT_DIR}/lib/rx7800xt_gpu.sh"
+
 # Defaults (safe by default: --dry-run enabled)
 DRY_RUN=1
 CHECK_ONLY=0
@@ -33,9 +36,6 @@ MOCK_PROC_MOUNTS=""
 MOCK_MEMLOCK=""
 
 # Runtime state populated during detection/preflight
-DETECTED_GPU_INDEX=""
-DETECTED_GPU_SOURCE=""
-DETECTED_GPU_AGENT=""
 DETECTED_DRM_CARD=""
 DETECTED_CONNECTED_OUTPUTS=""
 PREFLIGHT_FAILS=0
@@ -61,6 +61,9 @@ Options:
   --host <addr>                CLI server bind host (default: 127.0.0.1)
   --port <port>                CLI server bind port (default: 8080)
   --repo-root <path>           Override Strata repository root directory
+
+These RX 7800 XT launchers select the HIP backend. If multiple gfx1101
+boards are present, set STRATA_RX7800XT_GPU_UUID to the GPU UUID from rocminfo.
 
 Hardware-free testing options:
   --mock-rocminfo <file>       Use a mock rocminfo output file
@@ -296,142 +299,6 @@ sanitize_environment() {
   export STRATA_LAUNCH_MODE="${MODE}"
 }
 
-# Parse rocminfo output (file or live command) to locate the 0-based GPU index for gfx1101.
-# rocminfo lists CPU agents too (e.g., Agent 1 = CPU, Agent 2 = gfx1101 GPU),
-# while ROCR_VISIBLE_DEVICES / HIP_VISIBLE_DEVICES index GPU agents only (0-based).
-parse_rocminfo_stream() {
-  awk '
-    function flush_agent() {
-      if (in_agent && dev_type == "GPU") {
-        if (tolower(name) == "gfx1101") {
-          printf "%d:%s\n", gpu_idx, agent_label
-          found = 1
-          exit 0
-        }
-        gpu_idx++
-      }
-    }
-    BEGIN {
-      in_agent = 0
-      gpu_idx = 0
-      found = 0
-      agent_label = ""
-      name = ""
-      dev_type = ""
-    }
-    /^[[:space:]]*Agent[[:space:]]+[0-9]+/ {
-      flush_agent()
-      in_agent = 1
-      agent_label = $1 " " $2
-      sub(/:$/, "", agent_label)
-      name = ""
-      dev_type = ""
-      next
-    }
-    in_agent && /^[[:space:]]*Name:[[:space:]]*/ {
-      val = $0
-      sub(/^[[:space:]]*Name:[[:space:]]*/, "", val)
-      sub(/[[:space:]]+$/, "", val)
-      if (name == "") {
-        name = val
-      }
-      next
-    }
-    in_agent && /^[[:space:]]*Device Type:[[:space:]]*/ {
-      val = $0
-      sub(/^[[:space:]]*Device Type:[[:space:]]*/, "", val)
-      sub(/[[:space:]]+$/, "", val)
-      dev_type = val
-      next
-    }
-    END {
-      if (!found) {
-        flush_agent()
-      }
-    }
-  '
-}
-
-# Fallback: detect gfx1101 0-based GPU index from KFD sysfs topology nodes.
-detect_gfx1101_from_kfd_sysfs() {
-  local kfd_root="${1}"
-  local gpu_idx=0
-  local node_dir props simd_count gfx_ver node_name
-
-  if [[ ! -d "${kfd_root}" ]]; then
-    return 1
-  fi
-
-  local -a node_dirs=()
-  while IFS= read -r node_dir; do
-    [[ -n "${node_dir}" ]] && node_dirs+=("${node_dir}")
-  done < <(find "${kfd_root}" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | sort -V)
-
-  for node_dir in "${node_dirs[@]}"; do
-    props="${node_dir}/properties"
-    [[ -r "${props}" ]] || continue
-    simd_count="$(awk '$1 == "simd_count" { print $2; exit }' "${props}")"
-    gfx_ver="$(awk '$1 == "gfx_target_version" { print $2; exit }' "${props}")"
-    if [[ -n "${simd_count}" && "${simd_count}" =~ ^[0-9]+$ && "${simd_count}" -gt 0 ]]; then
-      if [[ "${gfx_ver}" == "110100" || "${gfx_ver}" == "1101" ]]; then
-        node_name="$(basename "${node_dir}")"
-        DETECTED_GPU_INDEX="${gpu_idx}"
-        DETECTED_GPU_SOURCE="sysfs-kfd (${props})"
-        DETECTED_GPU_AGENT="kfd-node-${node_name}"
-        return 0
-      fi
-      gpu_idx=$((gpu_idx + 1))
-    fi
-  done
-  return 1
-}
-
-detect_gfx1101_gpu_index() {
-  local parsed=""
-
-  if [[ -n "${MOCK_ROCMINFO}" ]]; then
-    if [[ ! -r "${MOCK_ROCMINFO}" ]]; then
-      log_fail "Mock rocminfo file not readable: ${MOCK_ROCMINFO}"
-      return 1
-    fi
-    parsed="$(parse_rocminfo_stream < "${MOCK_ROCMINFO}")"
-    if [[ -n "${parsed}" ]]; then
-      DETECTED_GPU_INDEX="${parsed%%:*}"
-      DETECTED_GPU_AGENT="${parsed#*:}"
-      DETECTED_GPU_SOURCE="mock-rocminfo (${MOCK_ROCMINFO})"
-      return 0
-    fi
-    log_fail "gfx1101 (RX 7800 XT) not found in mock rocminfo (${MOCK_ROCMINFO}); refusing to fall back to iGPU."
-    return 1
-  fi
-
-  if [[ -n "${MOCK_KFD_ROOT}" ]]; then
-    if detect_gfx1101_from_kfd_sysfs "${MOCK_KFD_ROOT}"; then
-      return 0
-    fi
-    log_fail "gfx1101 (RX 7800 XT) not found in mock KFD sysfs (${MOCK_KFD_ROOT}); refusing to fall back to iGPU."
-    return 1
-  fi
-
-  if command -v rocminfo >/dev/null 2>&1; then
-    if parsed="$(rocminfo 2>/dev/null | parse_rocminfo_stream)"; then
-      if [[ -n "${parsed}" ]]; then
-        DETECTED_GPU_INDEX="${parsed%%:*}"
-        DETECTED_GPU_AGENT="${parsed#*:}"
-        DETECTED_GPU_SOURCE="rocminfo"
-        return 0
-      fi
-    fi
-  fi
-
-  if detect_gfx1101_from_kfd_sysfs "/sys/class/kfd/kfd/topology/nodes"; then
-    return 0
-  fi
-
-  log_fail "gfx1101 (RX 7800 XT) not detected via rocminfo or KFD sysfs. Verify apt packages amdrocm10.2-gfx1101 and amdrocm-core-sdk10.2-gfx1101 (do NOT use amdgpu-install)."
-  return 1
-}
-
 # Identify the DRM cardX belonging to RX 7800 XT (dGPU) so an attached iGPU monitor
 # does not trigger a false linux_rocm_display detection after migrating display to iGPU.
 find_dgpu_drm_card() {
@@ -504,15 +371,12 @@ detect_dgpu_display_profile() {
 
   if target_card="$(find_dgpu_drm_card "${drm_root}")"; then
     DETECTED_DRM_CARD="${target_card}"
-    while IFS= read -r status_file; do
-      [[ -n "${status_file}" ]] && status_files+=("${status_file}")
-    done < <(find "${drm_root}" -maxdepth 2 -path "${drm_root}/${target_card}-*/status" 2>/dev/null | sort)
+    # Real /sys/class/drm connector entries are directory symlinks.
+    # Expand status directly rather than using find without symlink traversal.
+    status_files=("${drm_root}/${target_card}"-*/status)
   else
-    # Simple mock or minimal DRM tree without device PCI metadata: scan all card*-*/status
     DETECTED_DRM_CARD="all-cards-fallback"
-    while IFS= read -r status_file; do
-      [[ -n "${status_file}" ]] && status_files+=("${status_file}")
-    done < <(find "${drm_root}" -maxdepth 2 -path "${drm_root}/card*-*/status" 2>/dev/null | sort)
+    status_files=("${drm_root}"/card*-*/status)
   fi
 
   for status_file in "${status_files[@]}"; do
@@ -672,10 +536,11 @@ check_display_session() {
 run_preflight_audit() {
   printf '=== Strata Linux Preflight Audit (Ubuntu 24.04.5 LTS / ROCm 10.2) ===\n'
 
-  if detect_gfx1101_gpu_index; then
-    export ROCR_VISIBLE_DEVICES="${DETECTED_GPU_INDEX}"
-    export HIP_VISIBLE_DEVICES="${DETECTED_GPU_INDEX}"
-    log_pass "Pinned gfx1101 (RX 7800 XT): ROCR_VISIBLE_DEVICES=${ROCR_VISIBLE_DEVICES}, HIP_VISIBLE_DEVICES=${HIP_VISIBLE_DEVICES} (${DETECTED_GPU_AGENT} via ${DETECTED_GPU_SOURCE})"
+  if strata_rx7800xt_discover "$MOCK_ROCMINFO" "$MOCK_KFD_ROOT"; then
+    strata_rx7800xt_apply
+    log_pass "Pinned gfx1101 (RX 7800 XT): ROCR_VISIBLE_DEVICES=${ROCR_VISIBLE_DEVICES} (${STRATA_RX7800XT_PIN_AGENT}, unmasked GPU ${STRATA_RX7800XT_PIN_ORDINAL} via ${STRATA_RX7800XT_PIN_SOURCE})"
+  else
+    log_fail "${STRATA_RX7800XT_PIN_ERROR}"
   fi
 
   detect_dgpu_display_profile
@@ -740,7 +605,8 @@ print_dry_run_plan() {
   printf 'MODE=%s\n' "${MODE}"
   printf 'UNSET_VARS=GPU_MAX_HW_QUEUES HSA_OVERRIDE_GFX_VERSION STRATA_DRIVE_TEMP PAL_DISABLE_SDMA\n'
   printf 'ENV ROCR_VISIBLE_DEVICES=%s\n' "${ROCR_VISIBLE_DEVICES}"
-  printf 'ENV HIP_VISIBLE_DEVICES=%s\n' "${HIP_VISIBLE_DEVICES}"
+  printf 'ENV HIP_VISIBLE_DEVICES=%s\n' "${HIP_VISIBLE_DEVICES:-<unset>}"
+  printf 'ENV STRATA_ENGINE_BACKEND=%s\n' "${STRATA_ENGINE_BACKEND}"
   printf 'ENV STRATA_OS_PROFILE=%s\n' "${STRATA_OS_PROFILE}"
   printf 'ENV STRATA_VRAM_CAP_MIB=%s\n' "${STRATA_VRAM_CAP_MIB}"
   printf 'ENV STRATA_HIP_SAFE_CAP_MIB=%s\n' "${STRATA_HIP_SAFE_CAP_MIB}"

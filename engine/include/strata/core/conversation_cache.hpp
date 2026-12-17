@@ -446,7 +446,13 @@ public:
     SavedConversation take(size_t index) {
         SavedConversation out = std::move(entries_.at(index));
         bytes_ -= out.bytes();
+#if defined(STRATA_MIXED_SPLIT)
+        taking_ = true;   // (handed out to be restored: not a drop)
+#endif
         erase(index);
+#if defined(STRATA_MIXED_SPLIT)
+        taking_ = false;
+#endif
         return out;
     }
 
@@ -536,6 +542,9 @@ public:
     // may carry the poison.  Returns how many were parked.
     size_t clear() {
         const size_t n = entries_.size();
+#if defined(STRATA_MIXED_SPLIT)
+        if (on_drop) for (const auto& e : entries_) on_drop(e);
+#endif
         entries_.clear();
         serials_.clear();
         bytes_ = 0;
@@ -626,6 +635,13 @@ public:
         bytes_ += n;
         return true;
     }
+#if defined(STRATA_MIXED_SPLIT)
+
+    // MIXED SPLIT: told of each parked conversation this cache lets go (evicted, superseded or cleared), not of one
+    // take() hands out to be restored.  The front stage drops its copy of it.  (A put this cache refuses never held
+    // the conversation: its caller reports that one.)
+    std::function<void(const SavedConversation&)> on_drop;
+#endif
 
     // Exchange publication must finish every fallible step before removing old entries.
     bool put_exchanged(SavedConversation&& image, size_t held = 0) {
@@ -693,6 +709,9 @@ private:
         return false;
     }
     void erase(size_t index) {
+#if defined(STRATA_MIXED_SPLIT)
+        if (!taking_ && on_drop) on_drop(entries_[index]);
+#endif
         entries_.erase(entries_.begin() + (std::ptrdiff_t) index);
         serials_.erase(serials_.begin() + (std::ptrdiff_t) index);
     }
@@ -700,6 +719,9 @@ private:
     int64_t min_tokens_ = 0;   // --conversation-cache-min-tokens: 0 parks every conversation, whatever its size
     std::deque<SavedConversation> entries_; // least recently active first
     std::deque<uint64_t> serials_;          // entries_[i]'s identity, never reused
+#if defined(STRATA_MIXED_SPLIT)
+    bool taking_ = false;                   // inside take(): its erase is not a drop
+#endif
     uint64_t next_serial_ = 1, guarded_ = 0;
     bool guard_blocked_ = false;
     ConversationKvReuse reuse_;

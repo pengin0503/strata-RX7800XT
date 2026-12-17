@@ -15,6 +15,8 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 LAUNCHER = REPO_ROOT / "tools" / "LAUNCH-STRATA-DESKTOP-LINUX.sh"
+SERVE = REPO_ROOT / "tools" / "SERVE-RX7800XT-LINUX.sh"
+TAURI = REPO_ROOT / "tools" / "LAUNCH-TAURI-DESKTOP-LINUX.sh"
 
 ROCMINFO_AGENT2_DGPU = """\
 ROCk module is loaded
@@ -170,7 +172,7 @@ class TestLaunchStrataDesktopLinux(unittest.TestCase):
         self.assertIn("=== Strata Linux Launch Plan (DRY-RUN) ===", res.stdout)
         self.assertIn("MODE=desktop", res.stdout)
         self.assertIn("ENV ROCR_VISIBLE_DEVICES=0", res.stdout)
-        self.assertIn("ENV HIP_VISIBLE_DEVICES=0", res.stdout)
+        self.assertIn("ENV HIP_VISIBLE_DEVICES=<unset>", res.stdout)
         self.assertIn("ENV STRATA_OS_PROFILE=linux_rocm_display", res.stdout)
         self.assertIn("ENV STRATA_VRAM_CAP_MIB=15360", res.stdout)
         self.assertIn("ENV STRATA_KV_FP8=0", res.stdout)
@@ -183,8 +185,53 @@ class TestLaunchStrataDesktopLinux(unittest.TestCase):
         res = self.run_launcher(["--mock-rocminfo", str(igpu_first)])
         self.assertEqual(res.returncode, 0, msg=res.stderr)
         self.assertIn("ENV ROCR_VISIBLE_DEVICES=1", res.stdout)
-        self.assertIn("ENV HIP_VISIBLE_DEVICES=1", res.stdout)
+        self.assertIn("ENV HIP_VISIBLE_DEVICES=<unset>", res.stdout)
         self.assertIn("Agent 3", res.stdout)
+
+    def test_runtime_uuid_survives_gpu_order_change(self) -> None:
+        for topo in (ROCMINFO_IGPU_FIRST, ROCMINFO_AGENT2_DGPU):
+            with self.subTest(topo=topo):
+                self.rocminfo_file.write_text(topo.replace(
+                    "Name:                    gfx1101",
+                    "Name:                    gfx1101\n  Uuid:                    GPU-3210123412341234",
+                ))
+                res = self.run_launcher()
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertIn("ENV ROCR_VISIBLE_DEVICES=GPU-3210123412341234", res.stdout)
+                self.assertIn("ENV HIP_VISIBLE_DEVICES=<unset>", res.stdout)
+                self.assertIn("ENV STRATA_ENGINE_BACKEND=hip", res.stdout)
+
+    def test_runtime_matches_named_board_not_other_gfx1101(self) -> None:
+        self.rocminfo_file.write_text(ROCMINFO_IGPU_FIRST.replace("gfx1036", "gfx1101").replace(
+            "AMD Radeon Graphics", "AMD Radeon RX 7700 XT"
+        ))
+        res = self.run_launcher()
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("ENV ROCR_VISIBLE_DEVICES=1", res.stdout)
+
+    def test_ambiguous_boards_and_stale_explicit_uuid_fail_closed(self) -> None:
+        self.rocminfo_file.write_text(ROCMINFO_IGPU_FIRST.replace("gfx1036", "gfx1101").replace(
+            "AMD Radeon Graphics", "AMD Radeon RX 7800 XT"
+        ))
+        res = self.run_launcher()
+        self.assertNotEqual(res.returncode, 0)
+        self.assertNotIn("ENV ROCR_VISIBLE_DEVICES", res.stdout)
+        res = self.run_launcher(env_overrides={"STRATA_RX7800XT_GPU_UUID": "GPU-1234567890123456"})
+        self.assertNotEqual(res.returncode, 0)
+        self.assertNotIn("ENV ROCR_VISIBLE_DEVICES", res.stdout)
+
+    def test_explicit_uuid_matches_one_among_two_7800xt(self) -> None:
+        topo = ROCMINFO_IGPU_FIRST.replace("gfx1036", "gfx1101").replace(
+            "AMD Radeon Graphics", "AMD Radeon RX 7800 XT"
+        ).replace("  Device Type:             GPU", "  Uuid: GPU-3210123412341234\n  Device Type:             GPU", 1)
+        self.rocminfo_file.write_text(topo)
+        res = self.run_launcher(env_overrides={"STRATA_RX7800XT_GPU_UUID": "GPU-3210123412341234"})
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("ENV ROCR_VISIBLE_DEVICES=GPU-3210123412341234", res.stdout)
+        self.assertIn("Agent 2", res.stdout)
+        self.rocminfo_file.write_text(topo.replace("Agent 3\n*******", "Agent 3\n*******\n  Uuid: GPU-3210123412341234"))
+        res = self.run_launcher(env_overrides={"STRATA_RX7800XT_GPU_UUID": "GPU-3210123412341234"})
+        self.assertNotEqual(res.returncode, 0)
 
     def test_missing_gfx1101_fails_without_igpu_fallback(self) -> None:
         igpu_only = write_text(self.base / "rocminfo_igpu_only.txt", ROCMINFO_IGPU_ONLY)
@@ -221,7 +268,7 @@ class TestLaunchStrataDesktopLinux(unittest.TestCase):
         )
         self.assertEqual(res.returncode, 0, msg=res.stderr)
         self.assertIn("ENV ROCR_VISIBLE_DEVICES=1", res.stdout)
-        self.assertIn("ENV HIP_VISIBLE_DEVICES=1", res.stdout)
+        self.assertIn("ENV HIP_VISIBLE_DEVICES=<unset>", res.stdout)
         self.assertIn("sysfs-kfd", res.stdout)
 
     def test_headless_dgpu_ignores_igpu_connected_monitor(self) -> None:
@@ -302,6 +349,96 @@ class TestLaunchStrataDesktopLinux(unittest.TestCase):
         self.assertEqual(res_fail.returncode, 1)
         self.assertIn("Models directory not found", res_fail.stderr)
 
+    def test_serve_probes_unmasked_and_starts_with_one_uuid_mask(self) -> None:
+        valid_uuid = "GPU-3210123412341234"
+        self.rocminfo_file.write_text(ROCMINFO_IGPU_FIRST.replace(
+            "Name:                    gfx1101",
+            f"Name:                    gfx1101\n  Uuid: {valid_uuid}",
+        ))
+        rocminfo = write_text(self.base / "rocm" / "bin" / "rocminfo", (
+            "#!/bin/bash\n"
+            "for name in ROCR_VISIBLE_DEVICES HIP_VISIBLE_DEVICES CUDA_VISIBLE_DEVICES GPU_DEVICE_ORDINAL; do\n"
+            "  if [[ -v $name ]]; then exit 42; fi\n"
+            "done\n"
+            'cat "$TEST_ROCMINFO"\n'
+        ))
+        rocminfo.chmod(0o700)
+        probe = write_text(self.base / "python-probe", (
+            f"#!{sys.executable}\n"
+            "import json, os, sys\n"
+            "if sys.argv[1] == '-': os.execv(sys.executable, [sys.executable, *sys.argv[1:]])\n"
+            "keys = ('ROCR_VISIBLE_DEVICES', 'HIP_VISIBLE_DEVICES', 'CUDA_VISIBLE_DEVICES', "
+            "'GPU_DEVICE_ORDINAL', 'STRATA_ENGINE_BACKEND')\n"
+            "with open(sys.argv[4]) as fp: config = json.load(fp)\n"
+            "print(json.dumps({'env': {k: os.environ.get(k) for k in keys}, 'config': config}))\n"
+        ))
+        probe.chmod(0o700)
+        model = write_text(self.models_dir / "model.gguf", "")
+        ple = write_text(self.models_dir / "ple.gguf", "")
+        env = dict(os.environ, ROCR_VISIBLE_DEVICES="1", HIP_VISIBLE_DEVICES="1",
+                   CUDA_VISIBLE_DEVICES="GPU-nvidia", GPU_DEVICE_ORDINAL="1",
+                   STRATA_ENGINE_BACKEND="cuda", TEST_ROCMINFO=str(self.rocminfo_file))
+        env.pop("STRATA_RX7800XT_GPU_UUID", None)
+        cmd = ["bash", str(SERVE), "--baseline", "--rocm-path", str(rocminfo.parent.parent),
+               "--python", str(probe), "--strata-bin", str(probe), "--model", str(model),
+               "--ngram", str(ple), "--config-out", str(self.base / "serve-config.json")]
+        res = subprocess.run(cmd, capture_output=True, text=True, env=env)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        started = json.loads(res.stdout.strip().splitlines()[-1])
+        self.assertEqual(started["env"], {
+            "HIP_VISIBLE_DEVICES": None, "ROCR_VISIBLE_DEVICES": valid_uuid,
+            "CUDA_VISIBLE_DEVICES": None, "GPU_DEVICE_ORDINAL": None, "STRATA_ENGINE_BACKEND": "hip",
+        })
+        self.assertEqual(started["config"]["env"]["ROCR_VISIBLE_DEVICES"], valid_uuid)
+        self.assertNotIn("HIP_VISIBLE_DEVICES", started["config"]["env"])
+        self.assertEqual(started["config"]["backend"], "hip")
+
+        self.rocminfo_file.write_text(ROCMINFO_IGPU_ONLY)
+        res = subprocess.run(cmd, capture_output=True, text=True, env=env)
+        self.assertEqual(res.returncode, 1, res.stderr)
+        self.assertIn("refusing to fall back to iGPU", res.stderr)
+        res = subprocess.run(cmd + ["--dry-run"], capture_output=True, text=True, env=env)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("GPU pin unresolved", res.stderr)
+        self.assertNotIn('"ROCR_VISIBLE_DEVICES"', res.stdout)
+        env["STRATA_RX7800XT_GPU_UUID"] = valid_uuid
+        res = subprocess.run(cmd + ["--dry-run"], capture_output=True, text=True, env=env)
+        self.assertEqual(res.returncode, 1, res.stderr)
+
+    def test_symlinked_drm_connectors_use_display_cap(self) -> None:
+        link = self.drm_root / "card0-DP-1"
+        device = self.base / "devices" / "card0-DP-1"
+        device.parent.mkdir()
+        link.rename(device)
+        link.symlink_to(device, target_is_directory=True)
+        res = self.run_launcher()
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("ENV STRATA_HIP_SAFE_CAP_MIB=15360", res.stdout)
+
+    def test_direct_tauri_prefers_rx7800xt_but_allows_explicit_cuda(self) -> None:
+        self.rocminfo_file.write_text(ROCMINFO_IGPU_FIRST)
+        rocminfo = write_text(self.base / "rocm" / "bin" / "rocminfo",
+                             "#!/bin/bash\ncat \"$TEST_ROCMINFO\"\n")
+        rocminfo.chmod(0o700)
+        env = dict(os.environ, ROCM_PATH=str(rocminfo.parent.parent), TEST_ROCMINFO=str(self.rocminfo_file))
+        for k in ("STRATA_ENGINE_BACKEND", "STRATA_RX7800XT_GPU_UUID", "ROCR_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES"):
+            env.pop(k, None)
+        cmd = ["bash", str(TAURI), "--dry-run"]
+        res = subprocess.run(cmd, capture_output=True, text=True, env=env)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("STRATA_ENGINE_BACKEND=hip", res.stdout)
+        self.assertIn("ROCR_VISIBLE_DEVICES=1", res.stdout)
+        self.assertIn("HIP_VISIBLE_DEVICES=<unset>", res.stdout)
+        env["STRATA_ENGINE_BACKEND"] = "cuda"
+        res = subprocess.run(cmd, capture_output=True, text=True, env=env)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("STRATA_ENGINE_BACKEND=cuda", res.stdout)
+        self.assertIn("ROCR_VISIBLE_DEVICES=<unset>", res.stdout)
+        env["STRATA_RX7800XT_GPU_UUID"] = "GPU-1234567890123456"
+        res = subprocess.run(cmd, capture_output=True, text=True, env=env)
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("gfx1101", res.stderr)
+
     def test_execute_mode_unsets_forbidden_vars_and_sets_invariants_in_child_env(self) -> None:
         probe_script = self.base / "env_probe.py"
         write_text(
@@ -312,7 +449,7 @@ class TestLaunchStrataDesktopLinux(unittest.TestCase):
                 "keys = [\n"
                 "  'GPU_MAX_HW_QUEUES', 'HSA_OVERRIDE_GFX_VERSION',\n"
                 "  'STRATA_DRIVE_TEMP', 'PAL_DISABLE_SDMA',\n"
-                "  'ROCR_VISIBLE_DEVICES', 'HIP_VISIBLE_DEVICES',\n"
+                "  'ROCR_VISIBLE_DEVICES', 'HIP_VISIBLE_DEVICES', 'CUDA_VISIBLE_DEVICES', 'GPU_DEVICE_ORDINAL', 'STRATA_ENGINE_BACKEND',\n"
                 "  'STRATA_OS_PROFILE', 'STRATA_VRAM_CAP_MIB', 'STRATA_HIP_SAFE_CAP_MIB',\n"
                 "  'STRATA_KV_FP8', 'STRATA_HC_Q8', 'STRATA_HIP_GRAPH',\n"
                 "  'STRATA_MODELS_DIR', 'STRATA_LAUNCH_MODE',\n"
@@ -331,6 +468,11 @@ class TestLaunchStrataDesktopLinux(unittest.TestCase):
                     extra_args=["--execute", "--mode", "cli", "--mock-drm-root", str(headless_drm), *graph_args],
                     env_overrides={
                         "STRATA_CLI_CMD": str(probe_script),
+                        "STRATA_ENGINE_BACKEND": "cuda",
+                        "ROCR_VISIBLE_DEVICES": "0,1",
+                        "HIP_VISIBLE_DEVICES": "1",
+                        "CUDA_VISIBLE_DEVICES": "GPU-nvidia",
+                        "GPU_DEVICE_ORDINAL": "1",
                         "GPU_MAX_HW_QUEUES": "8",
                         "HSA_OVERRIDE_GFX_VERSION": "11.0.0",
                         "STRATA_DRIVE_TEMP": "1",
@@ -350,7 +492,10 @@ class TestLaunchStrataDesktopLinux(unittest.TestCase):
                     self.assertIsNone(child_env[forbidden], msg=forbidden)
                 expected = {
                     "ROCR_VISIBLE_DEVICES": "0",
-                    "HIP_VISIBLE_DEVICES": "0",
+                    "HIP_VISIBLE_DEVICES": None,
+                    "CUDA_VISIBLE_DEVICES": None,
+                    "GPU_DEVICE_ORDINAL": None,
+                    "STRATA_ENGINE_BACKEND": "hip",
                     "STRATA_OS_PROFILE": "linux_rocm_headless",
                     "STRATA_VRAM_CAP_MIB": "15872",
                     "STRATA_HIP_SAFE_CAP_MIB": "15872",

@@ -829,6 +829,42 @@ target_link_libraries(strata-plan PRIVATE strata_plan)
 # Only built when a GPU backend is on, so the Phase 1 targets keep working without a toolkit.
 strata_gpu_engine()
 
+# Two processes, each still built with its own existing GPU backend.
+option(STRATA_MIXED_SPLIT "Build the experimental Linux CUDA/HIP inter-process layer split" OFF)
+if(STRATA_MIXED_SPLIT)
+  if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux" OR NOT TARGET strata_engine OR STRATA_HIP_GFX906
+      OR NOT (STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP) OR NOT STRATA_GEOMETRY STREQUAL "q4_lite")
+    message(FATAL_ERROR "STRATA_MIXED_SPLIT requires Linux, q4_lite and one native CUDA or HIP engine")
+  endif()
+  add_subdirectory(mixed_split)
+  target_compile_definitions(strata_engine PUBLIC STRATA_MIXED_SPLIT=1)
+  target_compile_definitions(strata_prefill PUBLIC STRATA_MIXED_SPLIT=1)
+  target_link_libraries(strata_engine PUBLIC strata_mixed_split)
+  target_link_libraries(strata_prefill PUBLIC strata_mixed_split)
+  # A mixed pair must agree on the execution seam, not just the socket
+  # protocol. These source hashes are backend-independent.
+  set(_mixed_seam_files
+    src/program/generate.cpp src/core/verify.cpp src/core/verify_runtime.inl
+    include/strata/core/mixed_verify_front.hpp include/strata/core/verify.hpp
+    src/prefill/prefill.cpp src/prefill/prefill_run.inl src/prefill/prefill_run_chunk_setup.inl
+    include/strata/prefill/prefill.hpp mixed_split/src/front_link.cpp mixed_split/src/worker_process.cpp
+    mixed_split/include/strata/mixed_split/front_link.hpp)
+  set(_mixed_source_id "")
+  foreach(_mixed_file IN LISTS _mixed_seam_files)
+    set(_mixed_path "${CMAKE_CURRENT_SOURCE_DIR}/${_mixed_file}")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_mixed_path}")
+    file(SHA256 "${_mixed_path}" _mixed_file_hash)
+    string(APPEND _mixed_source_id "${_mixed_file_hash};")
+  endforeach()
+  string(SHA256 _mixed_source_digest "${_mixed_source_id}")
+  target_compile_definitions(strata PRIVATE STRATA_MIXED_PORT_ABI_SHA="${_mixed_source_digest}")
+  if(STRATA_BUILD_TESTS)
+    add_executable(mixed_verify_front_test tests/core/mixed_verify_front_test.cpp)
+    target_include_directories(mixed_verify_front_test PRIVATE include)
+    add_test(NAME mixed_verify_front_test COMMAND mixed_verify_front_test)
+  endif()
+endif()
+
 strata_cpu_kernels()
 
 # ---- plan v0.3 P6: the i-quant models' CPU experts (IQ2_XS / IQ3_XXS files) ----

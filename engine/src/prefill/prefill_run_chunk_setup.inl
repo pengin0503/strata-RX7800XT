@@ -3,7 +3,7 @@
         if (should_stop && should_stop()) { err = "cancelled"; return false; }
         // the first stage: end the run before this chunk (every chunk before it is handed on; the caller's drain
         // waits for the later stages to read them)
-        if (c0 > 0 && hand_in_ == nullptr && stop_at_chunk && stop_at_chunk()) {
+        if (c0 > 0 && hand_in_ == nullptr && !remote_consumer && stop_at_chunk && stop_at_chunk()) {
             stopped_at_ = c0;
             break;
         }
@@ -52,6 +52,37 @@
         const auto tsetup = Clock::now();
         // ---- embeddings, broadcast to the four streams - or, in a later stage of a layer split, the rows the
         // previous stage handed on
+#if defined(STRATA_MIXED_SPLIT)
+        if (remote_consumer) {
+            const int64_t cap = remote_cap_ > 0 ? std::min(m.T, remote_cap_) : m.T;
+            if (!mixed_prefill_span(0, T, cap)) {
+                err = "prefill: Swift mixed-stage chunk exceeds the local or shared buffers";
+                return false;
+            }
+            const bool last = T == n - c0;
+            int64_t next_n = 0;
+            if (!last && !stop_at_chunk && remote_cap_ > 0 &&
+                mixed_prefill_ahead_enabled(std::getenv("STRATA_MIXED_PF_AHEAD"))) {
+                const int64_t floor = m.fused_bufs ? stream_all_min() : 0;
+                const int64_t tail = m.fused_bufs ? tail_room() : 0;
+                next_n = mixed_prefill_next_rows(c0, T, n, cap, floor, tail, chunk_len_at);
+            }
+            // PfWait returns only after the front's D2H is complete. Any
+            // read ahead must use the other slot; our H2D must finish before
+            // this iteration lets the producer reuse the present slot.
+            const float* rows = remote_fill_(tokens + c0, T, p0, last, next_n, err);
+            if (!rows) {
+                if (err.empty()) err = "prefill: Swift mixed-stage producer returned no rows";
+                return false;
+            }
+            if (!pf_copy_ok(cudaMemcpyAsync(m.R, rows, size_t(T) * kMixedPrefillRowBytes,
+                                            cudaMemcpyHostToDevice, m.cs), err, "mixed prefill H2D") ||
+                !pf_copy_ok(cudaStreamSynchronize(m.cs), err, "mixed prefill H2D fence")) return false;
+            if (kv_compare_chunks)
+                std::fprintf(stderr, "strata prefill: Swift mixed hand-off input pos=%lld rows=%lld bytes=%zu\n",
+                             (long long) p0, (long long) T, size_t(T) * kMixedPrefillRowBytes);
+        } else
+#endif
         if (hand_in_ != nullptr && hand_ev_ != nullptr && hand_pieces_ > 0) {
             // STRATA_HANDOFF_PIPE: each piece's upload waits on the GPU for its download on the stage before.  The
             // stage before split the chunk it handed on (n rows); one chunk here is all of it, otherwise (a smaller
@@ -93,9 +124,10 @@
         // C-4: the whole chunk's rows in one gather (the same per-element arithmetic as the per-token path, so the
         // same bits); a chunk with picture rows, or a token outside the table, takes the per-token path
         bool batched = false;
-        if (!try_batched_embed_gather(m, g, tokens, c0, T, p0, embd_rows, hand_in_ == nullptr, m.cs, batched, err))
+        const bool embed_local = hand_in_ == nullptr && !remote_consumer;
+        if (!try_batched_embed_gather(m, g, tokens, c0, T, p0, embd_rows, embed_local, m.cs, batched, err))
             return false;
-        for (int64_t t = 0; hand_in_ == nullptr && !batched && t < T;) {
+        for (int64_t t = 0; embed_local && !batched && t < T;) {
             const float* row = embd_rows ? embd_rows[p0 + t] : nullptr;
             if (row) {
                 // #1996: the picture's rows live in the caller's (pageable) memory.  A run of consecutive rows is
@@ -123,7 +155,7 @@
                 ++t;
             }
         }
-        if (hand_in_ == nullptr) gr_broadcast(m.emb, m.R, T, m.cs);
+        if (embed_local) gr_broadcast(m.emb, m.R, T, m.cs);
         // ---- the PLE rows of the whole chunk, one batched SSD request on a thread (see ple_gather).  A later chunk's
         // were read ahead during the previous chunk; the first chunk's are read beside layer 0 - they are needed from
         // layer 1 on, and gathering them here first left the GPU idle for the whole read (~0.4 s of a 32K prompt)
@@ -301,7 +333,7 @@
             bool held = false;
             ~PoolHold() { if (held) g_cpu_pool_busy.store(false, std::memory_order_release); }
         } pool_hold;
-        if (cpu_pool_ != nullptr && run_cpu_share_env != 0.0 && !stream_all && !pipe_chunked &&
+        if (!remote_prefill() && cpu_pool_ != nullptr && run_cpu_share_env != 0.0 && !stream_all && !pipe_chunked &&
             !g_share_blocked.load(std::memory_order_acquire)) {
             bool expect = false;
             pool_hold.held = g_cpu_pool_busy.compare_exchange_strong(expect, true, std::memory_order_acq_rel);

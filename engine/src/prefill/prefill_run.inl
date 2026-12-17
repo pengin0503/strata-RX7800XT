@@ -15,8 +15,32 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
     core::SessionState& ss = *m.ss;
     const auto t_start = Clock::now();
     const int64_t LB = stage_lb_, LE = stage_le_;
+#if defined(STRATA_MIXED_SPLIT)
+    const auto remote_role = mixed_prefill_stage(LB, LE, g.n_layers,
+                                                 bool(remote_fill_), remote_out_ != nullptr, next_ != nullptr);
+    const bool remote_producer = remote_role == MixedPrefillStage::producer;
+    const bool remote_consumer = remote_role == MixedPrefillStage::consumer;
+    if (remote_lb_ >= 0 && ((!remote_out_ && !remote_fill_) || LB != remote_lb_ || LE != remote_le_)) {
+        err = "prefill: the Swift mixed-stage layout changed after initialization";
+        return false;
+    }
+    if (remote_prefill() &&
+        (remote_lb_ != LB || remote_le_ != LE || remote_role == MixedPrefillStage::invalid || hand_in_ || helper_ || m.pp || !tokens ||
+         !strata::kernels::cpu::is_swift_iq3_xxs(strata::kernels::cpu::expert_layout(), g) ||
+         n <= 0 || pos0 < 0 || n > INT64_MAX - pos0 || embd_rows || !tap_layers_.empty() ||
+         (remote_producer && (n > m.T || !mixed_prefill_span(0, n, remote_cap_))))) {
+        err = "prefill: invalid Swift mixed-stage request or hand-off capacity";
+        return false;
+    }
+#else
+    constexpr bool remote_producer = false, remote_consumer = false;
+#endif
     // STRATA_KVA: the approximate-prefix plan of this run, if it qualifies.
     const KvaConfig& kva = kva_config();
+    if (remote_prefill() && (kva.on || kva.capture)) {
+        err = "prefill: Swift mixed stages do not support KVA approximation or capture";
+        return false;
+    }
     const KvaEngine& kva_eng = kva_engine();
     const int64_t kva_suffix = kva.effective_suffix();
     bool kva_routine = false;
@@ -83,8 +107,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
               std::to_string((long long) m.T);
         return false;
     }
-    const int64_t planned_C = forced > 0 ? 0 : plan_chunk(n);
-    const int64_t C = forced > 0 ? forced : planned_C > 0 ? planned_C : m.T;
+    const int64_t planned_C = forced > 0 || remote_producer ? 0 : plan_chunk(n);
+    // On a producer the peer chose this chunk's shape. A narrower local
+    // PLE warm prefix or a pipeline plan must not change that shape.
+    const int64_t C = remote_producer ? n : forced > 0 ? forced : planned_C > 0 ? planned_C : m.T;
     if (planned_C > 0 && C < std::min(n, m.T)) log_plan(n, C, stage_count());
 #if !defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__)
     if (strata::core::sota_prefill_hook_active()) {
@@ -104,7 +130,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
     const bool single_chunk = hand_in_ == nullptr ? (forced > 0 ? forced_single : n <= C) : single_chunk_;
     const bool pipe_chunked = hand_in_ == nullptr ? (forced > 0 ? forced_planned : planned_C > 0 && C < std::min(n, m.T))
                                                   : pipe_chunked_;
-    const bool helped = single_chunk && bind_stage_helper(n);
+    const bool helped = !remote_prefill() && single_chunk && bind_stage_helper(n);
     if (helped) std::swap(m.pp, m.help_pp);
     struct HelpScope {
         Impl& m;
@@ -149,7 +175,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
     const bool ple_group_transfer = ple_q8_image && env_cfg::is_true_token(std::getenv("STRATA_PLE_Q8_GROUPS"));
     const bool ple_direct_q8 = (ple_probe || ple_q8_transfer) && ss.ple.table->mode() == strata::kernels::PleIo::Direct &&
                                std::strcmp(ss.ple.table->format(), "Q8_0") == 0;
-    const int64_t warm_c = ple_on ? ple_warm_chunk() : 0;
+    const int64_t warm_c = ple_on && !remote_producer ? ple_warm_chunk() : 0;
     auto chunk_len_at = [C, n, warm_c](int64_t c0) -> int64_t {
         if (c0 == 0 && warm_c > 0 && warm_c < C && n > warm_c) return std::min(warm_c, n);
         return std::min(C, n - c0);

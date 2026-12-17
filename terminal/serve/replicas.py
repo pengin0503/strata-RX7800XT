@@ -12,6 +12,16 @@ Opt-in, in the run config:
 
 or `serve/server.py --replicas 2`.  Nothing changes without it.
 
+On Linux an explicit HIP + CUDA list can run independent text requests:
+`{"gpus":[0],"backend":"hip","exe":"build-hip/strata"}` and
+`{"gpus":[0],"backend":"cuda","exe":"build-cuda/strata"}`.
+The shared config supplies `cwd`, model, and tokenizer. The indices
+are local to HIP/KFD or CUDA PCI-bus order, not to both cards at once.
+Use a distinct executable for each replica (paths relative to `cwd`;
+backend-resolved component references are also accepted). Each engine
+must fit its own card and host-memory budget. No pooled VRAM, model
+split, cross-vendor peer copy or shared host arena is enabled here.
+
 Routing.  Each request goes to the replica with the lowest cost, cost = prompt tokens the replica would have to read
 again (it holds the start of a conversation in its cache) + LOAD_TOKENS for every request already running there.  A
 conversation's next turn therefore goes back to its replica, until that replica is so much busier than another that
@@ -64,17 +74,100 @@ def _backend_key(raw) -> str:
     return _BACKEND_ALIASES.get(b, b)
 
 
+# In mixed mode these are set by the admission plan, not inherited masks
+# that might intersect HIP's ordinal namespace after ROCR remaps it.
+MIXED_VISIBILITY = frozenset({
+    "HIP_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES", "CUDA_VISIBLE_DEVICES",
+    "CUDA_DEVICE_ORDER", "GPU_DEVICE_ORDINAL", "STRATA_PRIMARY_DEVICE",
+})
+_MIXED_TOPOLOGY_FLAGS = frozenset({
+    "--gpu", "--layer-split", "--split-device", "--peer-device", "--peer-gpu", "--split-skip-if-fits",
+    "--pipeline-devices", "--prefill-pipe", "--shared-expert-arena", "--vision",
+})
+_MIXED_MODEL_FLAGS = frozenset({"--pack", "--native", "--model", "--ple-gguf", "--ple-file", "--model-gguf"})
+
+
+def mixed_backends(cfg: dict) -> bool:
+    spec = cfg.get("replicas")
+    if not isinstance(spec, list) or len(spec) < 2:
+        return False
+    default = _backend_key(cfg.get("backend"))
+    return len({_backend_key(e["backend"]) if isinstance(e, dict) and e.get("backend") is not None else default
+                for e in spec}) > 1
+
+
+def validate_mixed_args(args):
+    if not isinstance(args, list) or any(not isinstance(a, str) for a in args):
+        raise ReplicaConfigError("mixed replica arguments must be a list of strings")
+    if any(a.partition("=")[0] in _MIXED_TOPOLOGY_FLAGS or a.startswith("--expert-cache-device") for a in args):
+        raise ReplicaConfigError("mixed replicas cannot specify peer, split, shared-arena or vision flags")
+
+
+def apply_mixed_visibility(env, backend: str, ordinal: int):
+    """Replace process-local masks with one explicit backend-local hardware ordinal."""
+    for key in MIXED_VISIBILITY:
+        env.pop(key, None)
+    if backend == "hip":
+        env["HIP_VISIBLE_DEVICES"] = str(ordinal)
+    elif backend == "cuda":
+        env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
+        env["CUDA_VISIBLE_DEVICES"] = str(ordinal)
+    else:
+        raise ReplicaConfigError(f"unsupported mixed replica backend: {backend!r}")
+
+
+def _validate_entry_map(entry, key):
+    value = entry.get(key)
+    if value is not None and not isinstance(value, dict):
+        raise ReplicaConfigError(f'replica "{key}" must be an object')
+    return value or {}
+
+
+def _validate_mixed(cfg, spec, groups):
+    if not sys.platform.startswith("linux"):
+        raise ReplicaConfigError("mixed HIP/CUDA replicas currently require Linux")
+    if any(cfg.get(k) for k in ("vision", "split_serve", "split_engine", "layer_split", "gpu_roles",
+                                "hip_ordinal", "replica_shared_arena")):
+        raise ReplicaConfigError("mixed replicas are text-only, with independent device and host memory placement")
+    validate_mixed_args(cfg.get("args"))
+    if cfg.get("user_args") is not None:
+        validate_mixed_args(cfg["user_args"])
+    if MIXED_VISIBILITY.intersection(_validate_entry_map(cfg, "env")):
+        raise ReplicaConfigError("mixed replica config must select cards with gpus, not env masks")
+    for i, (entry, group) in enumerate(zip(spec, groups)):
+        if (not isinstance(entry, dict) or not isinstance(entry.get("backend"), str)
+                or _backend_key(entry["backend"]) not in {"hip", "cuda"}):
+            raise ReplicaConfigError(f"mixed replica {i} needs explicit HIP or CUDA backend")
+        if len(group) != 1:
+            raise ReplicaConfigError(f"mixed replica {i} needs exactly one backend-local GPU ordinal")
+        exe = entry.get("exe")
+        if not isinstance(exe, str) or not exe.strip() or "\0" in exe:
+            raise ReplicaConfigError(f"mixed replica {i} needs an explicit executable path or component reference")
+        if any(key in entry for key in ("gpu_roles", "hip_ordinal", "cwd", "layer_split", "split_serve")):
+            raise ReplicaConfigError(f"mixed replica {i} cannot override cwd or device placement")
+        if MIXED_VISIBILITY.intersection(_validate_entry_map(entry, "env")):
+            raise ReplicaConfigError(f"mixed replica {i} must select its card with gpus, not env masks")
+        args = entry.get("args", [])
+        validate_mixed_args(args)
+        if any(a.partition("=")[0] in _MIXED_MODEL_FLAGS for a in args):
+            raise ReplicaConfigError(f"mixed replica {i} must use the shared model and tokenizer")
+
+
 def gpu_groups(cfg: dict) -> list[list[int]]:
     """The cards of each replica, from the config's "replicas" (see the module doc); [] when there are none or one."""
     spec = cfg.get("replicas")
     if spec is None or spec is False:
         return []
-    cards = _cards(cfg.get("gpu"))
     if isinstance(spec, bool) or (not isinstance(spec, (int, list))):
         raise ReplicaConfigError(f'"replicas" must be a number or a list of {{"gpus": [...]}}, not {spec!r}')
     if isinstance(spec, int):
+        if spec < 0:
+            raise ReplicaConfigError('"replicas" cannot be negative')
         if spec <= 1:
             return []
+        cards = _cards(cfg.get("gpu"))
+        if len(set(cards)) != len(cards):
+            raise ReplicaConfigError(f"a card appears more than once: {cards}")
         if not cards:
             raise ReplicaConfigError(f'"replicas": {spec} needs the "gpu" list to cut into groups (e.g. "gpu": [0, 1, 2, 3])')
         if len(cards) % spec:
@@ -97,6 +190,8 @@ def gpu_groups(cfg: dict) -> list[list[int]]:
         raise ReplicaConfigError(f"a card is in two replicas: {groups}")
     if len(groups) < 2:
         return []
+    if mixed_backends(cfg):
+        _validate_mixed(cfg, spec, groups)
     return groups
 
 
@@ -105,9 +200,12 @@ def _cards(g) -> list[int]:
         return []
     items = g if isinstance(g, (list, tuple)) else str(g).split(",")
     try:
-        return [int(str(x).strip()) for x in items if str(x).strip() != ""]
+        cards = [int(str(x).strip()) for x in items if str(x).strip() != ""]
+        if any(not 0 <= card <= 65535 for card in cards):
+            raise ValueError
+        return cards
     except ValueError:
-        raise ReplicaConfigError(f"cards must be numbers, not {g!r}") from None
+        raise ReplicaConfigError(f"cards must be nonnegative GPU ordinals, not {g!r}") from None
 
 
 ARENA_PREFIX = "strata-replicas-"
@@ -279,9 +377,11 @@ def replica_cfg(cfg: dict, i: int, gpus: list[int]) -> dict:
     c.pop("gpu_roles", None)                   # parent roles belong to the full machine, not a single replica
     c["gpu"] = gpus if len(gpus) > 1 else gpus[0]
     c.pop("hip_ordinal", None)                 # a one-card config's Windows ordinal: not for a group
-    for key in ("backend", "exe", "gpu_order", "gpu_roles"):
+    for key in ("backend", "exe", "gpu_order", "gpu_roles", "lib_dirs"):
         if key in entry and entry[key] is not None:
             c[key] = copy.deepcopy(entry[key])
+    if c.get("backend") is not None:
+        c["backend"] = _backend_key(c["backend"])
     c["log"] = _suffixed(cfg.get("log"), i)
     if cfg.get("expert_profile_save"):
         c["expert_profile_save"] = _suffixed(cfg["expert_profile_save"], i)

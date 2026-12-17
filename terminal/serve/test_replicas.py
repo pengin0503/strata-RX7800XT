@@ -1,6 +1,8 @@
 """Data-parallel replicas (serve/replicas.py): the config, the router, and the real Service over HTTP with two fake
 engines (the fake of test_parallel.py) behind a ReplicaEngine."""
+from concurrent.futures import ThreadPoolExecutor
 import json
+import os
 import sys
 import tempfile
 import threading
@@ -10,6 +12,7 @@ import urllib.request
 from pathlib import Path
 from unittest import mock
 
+from serve import server
 from serve.frontend import ChatTemplate
 from serve.replicas import (BLOCK, ReplicaConfigError, ReplicaEngine, Router, cpu_sets, gpu_groups, remove_arena,
                             replica_cfg, shared_arena_plan, sweep_stale_arenas)
@@ -52,6 +55,169 @@ class Config(unittest.TestCase):
     def test_cpu_sets_off(self):
         self.assertIsNone(cpu_sets(2, enabled=False))
         self.assertIsNone(cpu_sets(1))
+
+
+@unittest.skipUnless(sys.platform.startswith("linux"), "native Linux HIP + CUDA")
+class MixedStartup(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.path = Path(tmp.name)
+        self.cfg = {"cwd": str(self.path), "args": ["--native", "swift.gguf"], "drafting": "off",
+                    "replica_cpus": False, "log": str(self.path / "model.log"),
+                    "replicas": [
+                        {"gpus": [0], "backend": " ROCM ", "exe": "bin/hip-strata",
+                         "env": {"EXAMPLE_BACKEND": "hip"}, "args": ["--hip-only"]},
+                        {"gpus": [0], "backend": "NVIDIA", "exe": "bin/cuda-strata",
+                         "env": {"EXAMPLE_BACKEND": "cuda"}, "args": ["--cuda-only"]},
+                    ]}
+        (self.path / "bin").mkdir()
+        for name in ("hip-strata", "cuda-strata"):
+            exe = self.path / "bin" / name
+            exe.write_text("#!/bin/sh\nexit 0\n")
+            exe.chmod(0o700)
+
+    def call(self, **extra):
+        return server.start_replicas(self.cfg, gpu_groups(self.cfg), "wrong-base-exe", [], False, **extra)
+
+    def test_two_ordinal_zero_children_honor_executables_masks_and_backend(self):
+        calls = {}
+        def capture(exe, args, **kwargs):
+            calls[Path(exe).name] = (exe, args, kwargs)
+            return FakeEngine()
+        with (
+            mock.patch.object(server, "StrataEngine", side_effect=capture),
+            mock.patch.object(server, "drafting_vram_mib", return_value=None),
+            mock.patch.dict(os.environ, {"ROCR_VISIBLE_DEVICES": "8", "HIP_VISIBLE_DEVICES": "7",
+                                         "CUDA_VISIBLE_DEVICES": "9", "STRATA_PRIMARY_DEVICE": "2",
+                                         "GPU_DEVICE_ORDINAL": "3"}),
+        ):
+            eng = self.call(offline=True)
+        self.assertEqual(eng.replica_backends, ["hip", "cuda"])
+        for backend, var in (("hip", "HIP_VISIBLE_DEVICES"), ("cuda", "CUDA_VISIBLE_DEVICES")):
+            exe, args, kwargs = calls[backend + "-strata"]
+            self.assertEqual(Path(exe), self.path / "bin" / (backend + "-strata"))
+            self.assertEqual(kwargs["cwd"], str(self.path))
+            self.assertIn("--" + backend + "-only", args)
+            self.assertIn("swift.gguf", args)
+            self.assertEqual(kwargs["env"]["EXAMPLE_BACKEND"], backend)
+            self.assertEqual(kwargs["env"][var], "0")
+            self.assertEqual(kwargs["env"]["STRATA_OFFLINE"], "1")
+            for key in {"HIP_VISIBLE_DEVICES", "CUDA_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES",
+                        "GPU_DEVICE_ORDINAL", "STRATA_PRIMARY_DEVICE"} - {var}:
+                self.assertNotIn(key, kwargs["env"])
+        self.assertEqual(calls["cuda-strata"][2]["env"]["CUDA_DEVICE_ORDER"], "PCI_BUS_ID")
+
+    def test_config_errors_before_any_spawn(self):
+        import copy
+        changes = [
+            lambda c: c["replicas"][1].pop("exe"),
+            lambda c: c["replicas"][1].update(exe="./bin/hip-strata"),
+            lambda c: c["replicas"][1].update(exe="bin/missing"),
+            lambda c: c["replicas"][1].update(backend="metal"),
+            lambda c: c["replicas"][1].update(gpus=[-1]),
+            lambda c: c["replicas"][1].update(gpus=[0,1]),
+            lambda c: c["replicas"][1].update(env={"CUDA_VISIBLE_DEVICES":"1"}),
+            lambda c: c["replicas"][1].update(args=["--split-device=1"]),
+            lambda c: c.update(user_args=["--gpu", "1"]),
+            lambda c: c["replicas"][1].update(args=["--native","other.gguf"]),
+            lambda c: c.update(vision={"exe": "reader"}),
+        ]
+        baseline = self.cfg
+        for change in changes:
+            with self.subTest(change=change), mock.patch.object(server, "StrataEngine") as spawn:
+                self.cfg = copy.deepcopy(baseline)
+                change(self.cfg)
+                with self.assertRaises((ReplicaConfigError, SystemExit)):
+                    self.call()
+                spawn.assert_not_called()
+
+    def test_component_backend_resolves_before_any_child_and_reuses_per_child_path(self):
+        names = {"hip": "hip-strata", "cuda":"cuda-strata"}
+        for entry in self.cfg["replicas"]:
+            entry["exe"] = "component:strata-engine"
+        def expand(ref, cfg):
+            self.assertEqual(ref, "component:strata-engine")
+            return str(self.path / "bin" / names[cfg["backend"]])
+        with (
+            mock.patch("serve.server_parts.http_api._component_exe", side_effect=expand) as component,
+            mock.patch.object(server, "StrataEngine", side_effect=lambda *a, **k: FakeEngine()) as spawn,
+            mock.patch.object(server, "drafting_vram_mib", return_value=None),
+        ):
+            self.call()
+        self.assertEqual([c.args[1]["backend"] for c in component.call_args_list], ["hip", "cuda"])
+        self.assertCountEqual([Path(c.args[0]).name for c in spawn.call_args_list], list(names.values()))
+
+    def test_real_execs_receive_distinct_environment_and_one_api_spreads_requests(self):
+        for backend, var, foreign in (("hip", "HIP_VISIBLE_DEVICES", "CUDA_VISIBLE_DEVICES"),
+                                      ("cuda", "CUDA_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES")):
+            exe = self.path / "bin" / (backend + "-strata")
+            exe.write_text(f"#!{sys.executable}\nimport os, sys\n"
+                           f"assert os.environ[{var!r}] == '0' and {foreign!r} not in os.environ\n"
+                           "assert 'ROCR_VISIBLE_DEVICES' not in os.environ\n"
+                           f"assert os.environ['EXAMPLE_BACKEND'] == {backend!r}\n"
+                           f"assert {'--' + backend + '-only'!r} in sys.argv\n"
+                           + FAKE_BATCH.replace('else b"ok, done.")', f'else {backend.encode()!r})'))
+        with mock.patch.object(server, "drafting_vram_mib", return_value=None):
+            eng = self.call()
+        self.addCleanup(eng.unload)
+        svc = Service(eng, ByteTokenizer(), ChatTemplate(Path(__file__).parent / "chat_template.jinja"))
+        svc.backend = "mixed"
+        svc.replica_gpu_groups = [[0], [0]]
+        svc.terminal_topology_mode = "mixed independent replicas"
+        for child in eng.engines:
+            child.terminal_stages = [{"stage": 0, "layer_start": 0, "layer_end": 39, "engine_ordinal": 0}]
+        httpd = serve(svc, port=0)
+        self.addCleanup(httpd.server_close)
+        self.addCleanup(httpd.shutdown)
+        base = f"http://127.0.0.1:{httpd.server_address[1]}"
+        barrier = threading.Barrier(2, timeout=5)
+
+        def request(i):
+            barrier.wait()
+            body = json.dumps({"messages": [{"role": "user", "content": f"{i}:"+"x"*1000}],
+                               "max_tokens": 8, "reasoning_effort": "none"}).encode()
+            req = urllib.request.Request(base+"/v1/chat/completions", data=body,
+                                         headers={"Content-Type": "application/json"})
+            with urllib.request.urlopen(req, timeout=15) as response:
+                return json.load(response)["choices"][0]["message"]["content"]
+        with ThreadPoolExecutor(2) as pool:
+            self.assertCountEqual(list(pool.map(request, [0, 1])), ["hip", "cuda"])
+        with urllib.request.urlopen(base+"/v1/telemetry", timeout=10) as response:
+            top = json.load(response)["topology"]
+        self.assertIs(top["memory_pooling"], False)
+        self.assertEqual(top["replica_devices"], [{"replica": 0, "devices": [0], "backend": "hip"},
+                                                   {"replica": 1, "devices": [0], "backend": "cuda"}])
+        self.assertEqual([(row["backend"], row["stages"][0]["device_index"]) for row in top["replica_stages"]],
+                         [("hip", 0), ("cuda", 0)])
+
+    def test_known_mislabeled_build_is_blocked_before_spawn(self):
+        other = self.path / "recorded"
+        other.mkdir()
+        exe = other / "strata"
+        exe.write_text("#!/bin/sh\nexit 0\n")
+        exe.chmod(0o700)
+        (other / "BUILD.json").write_text('{"backend":"rocm"}')
+        self.cfg["replicas"][1]["exe"] = "recorded/strata"
+        with mock.patch.object(server, "StrataEngine") as spawn:
+            with self.assertRaisesRegex(ReplicaConfigError, "build records hip, expected cuda"):
+                self.call()
+            spawn.assert_not_called()
+
+    def test_failed_second_child_closes_the_first(self):
+        first = FakeEngine()
+        first.close = mock.Mock()
+        def spawn(exe, *args, **kwargs):
+            if Path(exe).name == "hip-strata":
+                return first
+            raise RuntimeError("CUDA OOM fixture")
+        with (
+            mock.patch.object(server, "StrataEngine", side_effect=spawn),
+            mock.patch.object(server, "drafting_vram_mib", return_value=None),
+        ):
+            with self.assertRaisesRegex(SystemExit, "replica 1.*CUDA OOM"):
+                self.call()
+        first.close.assert_called_once()
 
 
 class Routing(unittest.TestCase):

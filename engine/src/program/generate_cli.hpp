@@ -227,6 +227,14 @@ struct Options {
     bool short_read_set = false;
     bool prefill_head_alias = false;
     int pipeline_windows = -1;
+#if defined(STRATA_MIXED_SPLIT)
+    // MIXED SPLIT (.ai/SEAM.md): the layers [0, front_layers) run in another process, the `front_exe` engine (a
+    // build for the other make of card), which this one starts with --front-stage.
+    std::string front_exe;                 ///< --front-exe: the other build's strata (absolute path)
+    int front_layers = 0;                  ///< --front-layers K: the front stage runs layers [0, K)
+    std::vector<std::string> front_args;   ///< --front-arg A (repeatable): appended to the front stage's arguments
+    int front_stage = 0;                   ///< --front-stage K: THIS process is the front stage (set by the host)
+#endif
     bool trim_stage_weights = true;
     int trim_stage_flag = -1;
     int suffix_draft = 3;
@@ -414,6 +422,10 @@ inline void usage() {
                  "  --batch N / --slots N  --serve: concurrent decode batch slots\n"
                  "  --batch-mtp          --batch: one MTP proposal per slot (STRATA_BATCH_MTP=1)\n"
                  "  --batch-groups G     --batch with layer split: G pipelined groups\n"
+#if defined(STRATA_MIXED_SPLIT)
+                 "  --front-exe PATH --front-layers K  experimental Swift CUDA prefix / HIP tail; see mixed native config guide\n"
+                 "    One GPU per process, serial text (--serve --spec 1), identical explicit --prefill on both stages.\n"
+#endif
                  "  --pipeline-windows N --serve with layer split: 0 off, 1 short reads, 2 decode overlap\n"
                  "  --trim-stage-weights layer split (default): load only each GPU's own layer dense weights\n"
                  "  --no-trim-stage-weights  layer split: keep all layers' dense weights on every GPU\n"

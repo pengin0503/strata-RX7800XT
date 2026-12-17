@@ -262,11 +262,15 @@ class TestCiHardwareFreeAll(unittest.TestCase):
             ("swift-campaign-tests", "tools.test_bench_swift_q4lite"),
             ("host-python", "unittest discover -s tests -p 'test_*.py' -v"),
             ("host-cmake", "ctest --test-dir"),
-            ("host-sanitizers", "-fsanitize=address,undefined"),
+            ("host-sanitizers", "bash tools/run_hardware_free_sanitizers.sh"),
         ):
             self.assertIn(contract, branches[job])
             self.assertNotIn("needs:", branches[job])
-        self.assertIn("-fno-sanitize-recover=undefined", branches["host-sanitizers"])
+        self.assertNotIn("unittest discover -s tests", branches["swift-campaign-tests"])
+        self.assertEqual(yml.count("unittest discover -s tests"), 1)
+        runner = SCRIPT_PATH.with_name("run_hardware_free_sanitizers.sh").read_text(encoding="utf-8")
+        self.assertIn("-fsanitize=address,undefined", runner)
+        self.assertIn("-fno-sanitize-recover=undefined", runner)
         gate = branches["hardware-free-tests"]
         marker = "      - name: Require all isolated checks\n"
         self.assertIn(marker, gate)

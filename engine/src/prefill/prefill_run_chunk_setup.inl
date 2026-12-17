@@ -123,9 +123,10 @@
         }
         // C-4: the whole chunk's rows in one gather (the same per-element arithmetic as the per-token path, so the
         // same bits); a chunk with picture rows, or a token outside the table, takes the per-token path
-        bool batched = false;
+        bool batched = false, embed_residual = false;
         const bool embed_local = hand_in_ == nullptr && !remote_consumer;
-        if (!try_batched_embed_gather(m, g, tokens, c0, T, p0, embd_rows, embed_local, m.cs, batched, err))
+        if (!try_batched_embed_gather(m, g, tokens, c0, T, p0, embd_rows, embed_local, m.cs, batched,
+                                       embed_residual, swift_embed, err))
             return false;
         for (int64_t t = 0; embed_local && !batched && t < T;) {
             const float* row = embd_rows ? embd_rows[p0 + t] : nullptr;
@@ -155,7 +156,7 @@
                 ++t;
             }
         }
-        if (embed_local) gr_broadcast(m.emb, m.R, T, m.cs);
+        if (embed_local && !embed_residual) gr_broadcast(m.emb, m.R, T, m.cs);
         // ---- the PLE rows of the whole chunk, one batched SSD request on a thread (see ple_gather).  A later chunk's
         // were read ahead during the previous chunk; the first chunk's are read beside layer 0 - they are needed from
         // layer 1 on, and gathering them here first left the GPU idle for the whole read (~0.4 s of a 32K prompt)

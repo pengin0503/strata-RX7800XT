@@ -44,8 +44,10 @@ jobs:
           python3 tools/verify_hip_prototypes.py --dir tools/patches/qwen4_specific_prototypes \
             --enforce-tiers --check-syntax
 
+      # These are workflow-specific. The unified suite below already runs
+      # the universal packer and Day-0 harness with the same Python 3.11.
       - name: Run RX 7800 XT unit tests
-        run: python3 -m unittest tools/test_universal_rx7800xt_packer.py tools/test_day0_universal_eval_harness.py tools/test_rx7800xt_invariants.py
+        run: python3 -m unittest tools/test_rx7800xt_invariants.py
 
       - name: Run hardware-free CI suite
         run: python3 tools/ci_hardware_free_all.py

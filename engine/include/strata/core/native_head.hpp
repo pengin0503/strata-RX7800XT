@@ -124,6 +124,13 @@ public:
               const GgufSplitValidation* prior = nullptr);
     /// Rows for device token ids.
     void gather_dev(const int32_t* tokens, int64_t n_tok, float* out, void* stream) const;
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+    // Prefill's opt-in direct destination, with caller-validated device
+    // IDs (or an anchor descriptor stream for mapped deduplication).
+    bool swift_residual_ready(int64_t rows) const;
+    bool swift_token_valid(int64_t id) const;
+    void gather_swift_residual(const int32_t* tokens, int64_t rows, float* out, bool dedup, void* stream) const;
+#endif
     /// One row for a host token id.
     void gather_one(int64_t token, float* out, void* stream) const;
     uint64_t bytes() const { return bytes_; }

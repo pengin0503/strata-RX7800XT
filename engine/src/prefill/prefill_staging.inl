@@ -702,6 +702,9 @@ struct Prefill::Impl {
     // C-4: the chunk's token ids on the device, for one batched embedding gather
     int32_t* tok_dev = nullptr;
     std::vector<int32_t> tok_host;
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+    std::vector<int32_t> swift_embed_hash;   // mode 2 only; reused across chunks
+#endif
     PinnedUpload tok_up;
     core::PinnedRing up_ring;                // #1996: every other upload of the prompt path whose host side is pageable
     // APR (prism.hadamard): per layer, this device's copies of the gate/up (n_embd) and down (n_ff) sign vectors

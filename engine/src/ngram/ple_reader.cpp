@@ -577,14 +577,20 @@ struct PageIndex {
     }
 };
 
+// Decode tickets have at most 64 requests. Encode input order in the
+// aligned page offset's low bits so sorts preserve page/use order without
+// moving a destination pointer and separate order word with every miss.
+constexpr size_t kStackMisses = 64;
+static_assert(kStackMisses <= PAGE && 2 * PAGE <= UINT16_MAX);
 struct Miss {
-    uint64_t first;
-    uint32_t length;
+    uint64_t page_order;
     uint32_t row;
-    uint32_t in_page;
-    uint32_t order;
-    uint8_t* dst;
+    uint16_t in_page, length;
+
+    uint64_t page() const { return page_order & ~(uint64_t(PAGE) - 1); }
+    size_t order() const { return size_t(page_order % PAGE); }
 };
+static_assert(sizeof(Miss) == 16);
 
 // Optional bookkeeping only. The dense path leases, but does not grow,
 // the existing max_inflight * 8 KiB O_DIRECT slab.
@@ -1094,44 +1100,72 @@ struct PleReader::Impl {
         return head;
     }
 
-    // Immutable resident rows, private output. Publish counts under
-    // the reader lock; preserve the exact existing prefetch policy.
+    // Immutable encoded RAM rows, private output. CP2 and Q8_0
+    // differ only in row width, prefetch policy and the row consumer.
     template<class Consume>
-    void visit_ram(std::unique_lock<std::mutex>& lk, const uint32_t* rows, size_t n, Consume consume) {
-        const uint8_t* ram = ram_table;
-        const uint32_t rb = row_bytes;
+    void visit_resident(std::unique_lock<std::mutex>& lk, const uint32_t* rows, size_t n,
+                        const uint8_t* src, uint32_t stride, size_t ahead, Consume consume) {
+        const uint64_t limit = n_rows;
         const bool was_locked = lk.owns_lock();
         if (was_locked) lk.unlock();
-        const bool pf = ple_prefetch_overlap_on();
-        const size_t lookahead = pf ? ple_prefetch_lookahead() : 0;
-        const size_t lookahead_l2 = lookahead * 2u;
-        if (pf) {
-            const size_t pre = std::min(n, lookahead);
-            for (size_t i = 0; i < pre; ++i) {
-                if (rows[i] < n_rows)
-                    prefetch_row_lines(ram + static_cast<uint64_t>(rows[i]) * rb, rb);
-            }
-        }
+        const auto address = [&](size_t i) { return src + uint64_t(rows[i]) * stride; };
+        if (ahead)
+            for (size_t i = 0; i < std::min(n, ahead); ++i)
+                if (rows[i] < limit) prefetch_row_lines(address(i), stride);
         uint64_t hits = 0;
         for (size_t i = 0; i < n; ++i) {
-            if (pf) {
-                if (i + lookahead < n && rows[i + lookahead] < n_rows) {
-                    prefetch_row_lines(ram + static_cast<uint64_t>(rows[i + lookahead]) * rb, rb);
-                }
-                if (i + lookahead_l2 < n && rows[i + lookahead_l2] < n_rows) {
-                    prefetch_row_lines_l2(ram + static_cast<uint64_t>(rows[i + lookahead_l2]) * rb, rb);
-                }
+            if (ahead) {
+                if (i + ahead < n && rows[i + ahead] < limit)
+                    prefetch_row_lines(address(i + ahead), stride);
+                if (i + 2 * ahead < n && rows[i + 2 * ahead] < limit)
+                    prefetch_row_lines_l2(address(i + 2 * ahead), stride);
             }
-            if (rows[i] >= n_rows) {
-                consume(i, nullptr);
-            } else {
-                consume(i, ram + static_cast<uint64_t>(rows[i]) * rb);
-                ++hits;
-            }
+            const bool valid = rows[i] < limit;
+            consume(i, valid ? address(i) : nullptr);
+            hits += valid;
         }
         if (was_locked) lk.lock();
-        stats.requests += static_cast<uint64_t>(n);
+        stats.requests += n;
         stats.cache_hits += hits;
+    }
+
+    template<class Consume>
+    void visit_ram(std::unique_lock<std::mutex>& lk, const uint32_t* rows, size_t n, Consume consume) {
+        visit_resident(lk, rows, n, ram_table, row_bytes,
+                       ple_prefetch_overlap_on() ? ple_prefetch_lookahead() : 0, consume);
+    }
+
+    // All three Direct planners share the same ordered cache/retired/join
+    // lookup. Only their description of an unsatisfied row differs.
+    template<class MissSink>
+    void visit_direct_misses(const uint32_t* rows, size_t n, uint8_t* dst, bool can_join,
+                             PleFlightJoin::Stage& joined, uint32_t& joined_count, MissSink emit) {
+        const uint32_t rb = row_bytes;
+        size_t i = 0;
+        stats.requests += n;
+        try {
+            for (; i < n; ++i, dst += rb) {
+                const uint32_t row = rows[i];
+                if (row >= n_rows) { std::memset(dst, 0, rb); continue; }
+                if (const uint8_t* hit = cache.find(row)) {
+                    std::memcpy(dst, hit, rb);
+                    ++stats.cache_hits;
+                    continue;
+                }
+                const uint64_t at = table_offset + uint64_t(row) * rb;
+                if (retired_pages && retired_pages->copy_row(at, rb, dst)) {
+                    ++stats.retired_page_hits;
+                    cache.insert(row, dst);
+                    continue;
+                }
+                if (!can_join || !join_row(joined, row, at, dst, joined_count)) emit(i, row, at, dst);
+            }
+        } catch (...) {
+            // A planner allocation can fail. Preserve counts for exactly
+            // the prefix attempted before propagating its rollback.
+            stats.requests -= n - i - 1;
+            throw;
+        }
     }
 
     // Only large cold/mixed gathers use this path. Pack row and original
@@ -1142,29 +1176,14 @@ struct PleReader::Impl {
         const bool can_join = !lookahead_ready && flight_join && flight_join->active();
         const uint32_t rb = row_bytes;
         auto& keys = compact_keys;
-        for (size_t i = 0; i < n; ++i) {
-            uint8_t* const dst = out + i * rb;
-            const uint32_t row = rows[i];
-            ++stats.requests;
-            if (row >= n_rows) { std::memset(dst, 0, rb); continue; }
-            if (const uint8_t* hit = cache.find(row)) {
-                std::memcpy(dst, hit, rb);
-                ++stats.cache_hits;
-                continue;
-            }
-            const uint64_t at = table_offset + static_cast<uint64_t>(row) * rb;
-            if (retired_pages && retired_pages->copy_row(at, rb, dst)) {
-                ++stats.retired_page_hits;
-                cache.insert(row, dst);
-                continue;
-            }
-            if (can_join && join_row(joined, row, at, dst, joined_count)) continue;
+        visit_direct_misses(rows, n, out, can_join, joined, joined_count,
+                            [&](size_t i, uint32_t row, uint64_t, uint8_t*) {
             // Keep array capacities within the same per-ticket ceiling
             // even when an earlier (mostly warm) prompt grew only partway.
             if (keys.size() == keys.capacity())
                 keys.reserve(std::min(n, std::max<size_t>(256, keys.size() * 2)));
             keys.push_back((static_cast<uint64_t>(row) << 32) | i);
-        }
+        });
         if (keys.empty()) { clear_lookahead(); return 0; }
         // Stable radix on the row (monotone in file address). Retain request
         // order within any repeated row. Skip constant digits.
@@ -1911,43 +1930,12 @@ PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_
     if (n > UINT32_MAX) return reject("PleReader: more than UINT32_MAX rows in one issue");
     if (m.lookahead_ready && (!accept_hint || n < 4096 || n > COMPACT_MAX_ROWS)) m.clear_lookahead();
     if (m.cp2_table != nullptr) {
-        const uint8_t* cp2 = m.cp2_table;
-        const uint64_t n_rows = m.n_rows;
-        const uint32_t rb = m.row_bytes;
-        const uint32_t cp2_rb = m.cp2_row_bytes;
-        const uint32_t cp2_dim = m.cp2_dim;
-        // Only immutable rows and the caller's private output below; publish
-        // the statistics under the same lock as the ticket (as for raw RAM).
-        const bool was_locked = lk.owns_lock();
-        if (was_locked) lk.unlock();
-        constexpr size_t kCp2AheadL1 = 8u;
-        constexpr size_t kCp2AheadL2 = 16u;
-        const size_t pre = std::min(n, kCp2AheadL1);
-        for (size_t i = 0; i < pre; ++i) {
-            if (rows[i] < n_rows) {
-                prefetch_row_lines(cp2 + static_cast<uint64_t>(rows[i]) * cp2_rb, cp2_rb);
-            }
-        }
-        uint64_t hits = 0;
-        for (size_t i = 0; i < n; ++i) {
-            if (i + kCp2AheadL1 < n && rows[i + kCp2AheadL1] < n_rows) {
-                prefetch_row_lines(cp2 + static_cast<uint64_t>(rows[i + kCp2AheadL1]) * cp2_rb, cp2_rb);
-            }
-            if (i + kCp2AheadL2 < n && rows[i + kCp2AheadL2] < n_rows) {
-                prefetch_row_lines_l2(cp2 + static_cast<uint64_t>(rows[i + kCp2AheadL2]) * cp2_rb, cp2_rb);
-            }
+        const uint32_t rb = m.row_bytes, dim = m.cp2_dim;
+        m.visit_resident(lk, rows, n, m.cp2_table, m.cp2_row_bytes, 8, [&](size_t i, const uint8_t* src) {
             uint8_t* dst = out_raw + i * rb;
-            if (rows[i] >= n_rows) {
-                std::memset(dst, 0, rb);
-            } else {
-                const uint8_t* src_row = cp2 + static_cast<uint64_t>(rows[i]) * cp2_rb;
-                ple_cp2_dequantize_row(src_row, cp2_dim, reinterpret_cast<float*>(dst));
-                ++hits;
-            }
-        }
-        if (was_locked) lk.lock();
-        m.stats.requests += static_cast<uint64_t>(n);
-        m.stats.cache_hits += hits;
+            if (src) ple_cp2_dequantize_row(src, dim, reinterpret_cast<float*>(dst));
+            else std::memset(dst, 0, rb);
+        });
         return Ticket{id};
     }
     if (m.ram_table != nullptr) {
@@ -1964,7 +1952,6 @@ PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_
     // as before.  Measured, the sort of every miss loses to the hash there when many rows share a page, so the stack path is
     // kept to the size it wins at.  Nothing here outlives the call, so concurrent issuers (they hold m.mu when threaded)
     // share no scratch.
-    constexpr size_t kStackMisses = 64;
     struct PendingUses {
         PleFlightJoin* flight;
         PleFlightJoin::Stage stage{};
@@ -2024,41 +2011,22 @@ PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_
         Miss misses[kStackMisses];
         size_t n_miss = 0;
         const uint32_t rb = m.row_bytes;
-        for (size_t i = 0; i < n; ++i) {
-            uint8_t* dst = out_raw + i * rb;
-            ++m.stats.requests;
-            if (rows[i] >= m.n_rows) {
-                std::memset(dst, 0, rb);
-                continue;
-            }
-            if (const uint8_t* hit = m.cache.find(rows[i])) {
-                std::memcpy(dst, hit, rb);
-                ++m.stats.cache_hits;
-                continue;
-            }
-            const uint64_t at = m.table_offset + (uint64_t) rows[i] * rb;
-            if (m.retired_pages && m.retired_pages->copy_row(at, rb, dst)) {
-                ++m.stats.retired_page_hits;
-                m.cache.insert(rows[i], dst);
-                continue;
-            }
-            if (can_join && m.join_row(joined.stage, rows[i], at, dst, n_joined)) continue;
-            const uint64_t first = at / PAGE * PAGE;
-            const uint32_t length = (uint32_t) ((at + rb - 1) / PAGE * PAGE - first + PAGE);
-            misses[n_miss++] = Miss{first, length, rows[i], (uint32_t) (at - first), (uint32_t) i, dst};
-        }
-        // Sorted by offset: prefill chunks then read the SSD in near-sequential order, and equal pages sit adjacent.
-        if (n_miss > 1) {
+        m.visit_direct_misses(rows, n, out_raw, can_join, joined.stage, n_joined,
+                              [&](size_t i, uint32_t row, uint64_t at, uint8_t*) {
+            const uint16_t in_page = uint16_t(at % PAGE);
+            misses[n_miss++] = Miss{(at - in_page) | i, row, in_page,
+                                    uint16_t(rb + in_page > PAGE ? 2 * PAGE : PAGE)};
+        });
+        if (n_miss > 1)
             std::sort(misses, misses + n_miss, [](const Miss& a, const Miss& b) {
-                return a.first != b.first ? a.first < b.first : a.order < b.order;
+                return a.page_order < b.page_order;
             });
-        }
         for (size_t k = 0; k < n_miss;) {
-            const uint64_t first = misses[k].first;
+            const uint64_t first = misses[k].page();
             size_t end = k + 1;
             uint32_t length = misses[k].length;
-            while (end < n_miss && misses[end].first == first) {
-                length = std::max(length, misses[end].length);
+            while (end < n_miss && misses[end].page() == first) {
+                length = std::max(length, uint32_t(misses[end].length));
                 ++m.stats.dedup_rows;
                 ++end;
             }
@@ -2068,7 +2036,7 @@ PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_
             j.ticket = id;
             j.joinable = joinable;
             j.reserve_uses(end - k);
-            for (; k < end; ++k) j.add_use(Use{misses[k].row, misses[k].in_page, misses[k].dst});
+            for (; k < end; ++k) j.add_use(Use{misses[k].row, misses[k].in_page, out_raw + misses[k].order() * rb});
             queue_page(std::move(j));
         }
     } else if (m.compact_plan && n >= 4096 && n <= COMPACT_MAX_ROWS && !m.compact_ticket) {
@@ -2083,27 +2051,11 @@ PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_
         const bool empty_queue = m.queue.empty() && !m.pair_pages;
         if (empty_queue && jobs.capacity() < m.queue.capacity()) jobs.swap(m.queue);
         const uint32_t rb = m.row_bytes;
-        for (size_t i = 0; i < n; ++i) {
-            uint8_t* dst = out_raw + i * rb;
-            ++m.stats.requests;
-            if (rows[i] >= m.n_rows) {
-                std::memset(dst, 0, rb);
-                continue;
-            }
-            if (const uint8_t* hit = m.cache.find(rows[i])) {
-                std::memcpy(dst, hit, rb);
-                ++m.stats.cache_hits;
-                continue;
-            }
-            const uint64_t at = m.table_offset + (uint64_t) rows[i] * rb;
-            if (m.retired_pages && m.retired_pages->copy_row(at, rb, dst)) {
-                ++m.stats.retired_page_hits;
-                m.cache.insert(rows[i], dst);
-                continue;
-            }
-            if (can_join && m.join_row(joined.stage, rows[i], at, dst, n_joined)) continue;
-            const uint64_t first = at / PAGE * PAGE;
-            const uint32_t length = (uint32_t) ((at + rb - 1) / PAGE * PAGE - first + PAGE);
+        m.visit_direct_misses(rows, n, out_raw, can_join, joined.stage, n_joined,
+                              [&](size_t i, uint32_t row, uint64_t at, uint8_t* dst) {
+            const uint32_t in_page = uint32_t(at % PAGE);
+            const uint64_t first = at - in_page;
+            const uint32_t length = rb + in_page > PAGE ? 2 * PAGE : PAGE;
             if (jobs.empty()) {
                 // A warm prefill may need no I/O at all. Only build/clear
                 // the page index on the first miss, sizing for rows left.
@@ -2115,18 +2067,18 @@ PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_
             if (index != jobs.size()) {
                 Job& j = jobs[index];
                 j.length = std::max(j.length, length);
-                j.add_use(Use{rows[i], (uint32_t) (at - first), dst});
+                j.add_use(Use{row, in_page, dst});
                 ++m.stats.dedup_rows;
-                continue;
+                return;
             }
             Job j;
             j.offset = first;
             j.length = length;
             j.ticket = id;
             j.joinable = joinable;
-            j.add_use(Use{rows[i], (uint32_t) (at - first), dst});
+            j.add_use(Use{row, in_page, dst});
             jobs.push_back(std::move(j));
-        }
+        });
         // Sorted by offset: prefill chunks then read the SSD in near-sequential order.
         auto* order = order_ple_jobs(jobs, by_page.slots, m.indexed_job_order);
         if (empty_queue && (!m.indexed_job_order || jobs.size() > 4096)) {

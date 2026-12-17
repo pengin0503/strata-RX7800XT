@@ -483,6 +483,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
     std::vector<size_t> seq_start;
     std::vector<Stager::Job> stager_jobs;
     int64_t last_warm_T = -1;
+    const int swift_embed = swift_embedding_run_mode(g,
+        !remote_prefill() && !next_ && !hand_in_ && !m.pp && LB == 0 && LE == g.n_layers);
     const char* kv_compare = std::getenv("STRATA_PF_KV_AB_PROBE");
     const bool kv_compare_chunks = kv_compare && std::strcmp(kv_compare, "1") == 0;
 #if defined(STRATA_USE_HIP) && defined(__linux__)

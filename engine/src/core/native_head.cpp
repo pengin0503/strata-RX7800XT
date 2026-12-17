@@ -1,4 +1,5 @@
 #include "strata/core/native_head.hpp"
+#include "strata/prefill/swift_embedding.hpp"
 #include "strata/core/spill_gate.hpp"
 #include "strata/core/run_manifest.hpp"
 #include "strata/artifact/gguf_reader.hpp"
@@ -870,6 +871,22 @@ void NativeEmbed::gather_dev(const int32_t* tokens, int64_t n_tok, float* out, v
     if (dev_ == nullptr || tokens == nullptr || out == nullptr || n_tok <= 0) return;
     strata::kernels::iq_embed_rows(type_, dev_, row_, tokens, n_tok, n_embd_, out, stream);
 }
+
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+bool NativeEmbed::swift_residual_ready(int64_t rows) const {
+    return dev_ && n_embd_ == strata::prefill::kSwiftEmbedCols && rows > 0 && rows <= strata::prefill::kSwiftEmbedMaxRows &&
+           strata::kernels::embed_type_supported(type_) &&
+           row_ == strata::kernels::iq_row_bytes(type_, strata::prefill::kSwiftEmbedCols);
+}
+
+bool NativeEmbed::swift_token_valid(int64_t id) const {
+    return strata::prefill::swift_embed_token(id, n_vocab_);
+}
+
+void NativeEmbed::gather_swift_residual(const int32_t* tokens, int64_t rows, float* out, bool dedup, void* stream) const {
+    strata::kernels::iq_embed_swift_residual(type_, dev_, row_, tokens, rows, out, dedup, stream);
+}
+#endif
 
 void NativeEmbed::gather_one(int64_t token, float* out, void* stream) const {
     if (dev_ == nullptr || out == nullptr || token < 0 || token >= n_vocab_) return;

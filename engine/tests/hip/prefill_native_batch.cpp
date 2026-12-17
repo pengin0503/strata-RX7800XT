@@ -5,6 +5,7 @@
 #include "strata/core/geometry.hpp"
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/kernels/iq_kernels.hpp"
+#include "strata/prefill/swift_embedding.hpp"
 #include "strata/kernels/native_qsa_indexer.hpp"
 #include "strata/kernels/rope_scaling.hpp"
 
@@ -276,9 +277,101 @@ bool embed_case(cudaStream_t stream, int type, int64_t T) {
     return same;
 }
 
+
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+bool swift_residual_case(cudaStream_t stream, int type, int64_t rows) {
+    using namespace strata::prefill;
+    using namespace strata::kernels;
+    constexpr size_t vocab = 47, width = kSwiftEmbedCols, hc = kSwiftEmbedStreams, pad = 4;
+    const size_t row_bytes = iq_row_bytes(type, width), table_bytes = vocab * row_bytes;
+    const size_t n = size_t(rows) * width, out_n = n * hc;
+    if (!row_bytes) return false;
+    void *table_host = nullptr, *table_dev = nullptr;
+    CHECK(cudaHostAlloc(&table_host, table_bytes, cudaHostAllocMapped | cudaHostAllocPortable));
+    CHECK(cudaHostGetDevicePointer(&table_dev, table_host, 0));
+    auto* raw = static_cast<uint8_t*>(table_host);
+    std::mt19937 gen(0x5cd5163u);
+    for (size_t i = 0; i < table_bytes; ++i) raw[i] = uint8_t(gen());
+    const std::array<uint16_t, 12> scales = {
+        0, 0x8000, 1, 0x8001, 0x7c00, 0xfc00, 0x7e00, 0xfe4a, 0x7c04, 0x3c00, 0xbc00, 0x0400
+    };
+    const std::array<uint16_t, 12> bf16 = {
+        0, 0x8000, 1, 0x8001, 0x7f80, 0xff80, 0x7fc0, 0xffca, 0x7f84, 0x3f80, 0xbf80, 0x0080
+    };
+    const size_t stride = type == 14 ? 210 : type == 8 ? 34 : type == 30 ? 2 : type == 20 ? 18 : 110;
+    const size_t scale_offset = type == 14 ? 208 : 0;
+    if (table_bytes % stride != 0) return false;
+    for (size_t i = 0; i < table_bytes / stride; ++i) {
+        const auto word = (type == 30 ? bf16 : scales)[(i + i / 23) % scales.size()];
+        raw[i * stride + scale_offset] = uint8_t(word);
+        raw[i * stride + scale_offset + 1] = uint8_t(word >> 8);
+    }
+    std::vector<int32_t> ids((size_t)rows);
+    for (size_t t = 0; t < ids.size(); ++t) ids[t] = int32_t((t % 17 == 3) ? 0 : (t * 13) % vocab);
+    int32_t* dev_ids = nullptr;
+    float *stock = nullptr, *residual = nullptr;
+    CHECK(cudaMalloc((void**)&dev_ids, ids.size() * sizeof(int32_t)));
+    CHECK(cudaMalloc((void**)&stock, n * sizeof(float)));
+    CHECK(cudaMalloc((void**)&residual, (out_n + 2 * pad) * sizeof(float)));
+    CHECK(cudaMemcpyAsync(dev_ids, ids.data(), ids.size() * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+    iq_embed_rows(type, table_dev, row_bytes, dev_ids, rows, width, stock, stream);
+    std::vector<uint32_t> expected(n), observed(out_n + 2 * pad);
+    CHECK(cudaMemcpyAsync(expected.data(), stock, n * sizeof(float), cudaMemcpyDeviceToHost, stream));
+    CHECK(cudaStreamSynchronize(stream));
+    bool ok = true;
+    for (bool dedup : {false, true}) {
+        auto input = ids;
+        if (dedup) {
+            std::vector<int32_t> hash;
+            if (!swift_embed_plan(input, rows, hash)) {
+                std::fprintf(stderr, "Swift residual fixture could not construct an anchor plan\n");
+                return false;
+            }
+        }
+        CHECK(cudaMemcpyAsync(dev_ids, input.data(), ids.size() * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+        CHECK(cudaMemsetAsync(residual, 0x9c, (out_n + 2 * pad) * sizeof(float), stream));
+        iq_embed_swift_residual(type, table_dev, row_bytes, dev_ids, rows, residual + pad, dedup, stream);
+        CHECK(cudaMemcpyAsync(observed.data(), residual, observed.size() * sizeof(float), cudaMemcpyDeviceToHost, stream));
+        CHECK(cudaStreamSynchronize(stream));
+        for (size_t t = 0; t < ids.size() && ok; ++t)
+            for (size_t h = 0; h < hc && ok; ++h)
+                ok = std::memcmp(expected.data() + t * width, observed.data() + pad + (t * hc + h) * width,
+                                 width * sizeof(float)) == 0;
+        for (size_t j = 0; j < pad && ok; ++j)
+            ok = observed[j] == 0x9c9c9c9cu && observed[out_n + pad + j] == 0x9c9c9c9cu;
+        if (!ok) std::fprintf(stderr, "Swift residual parity mismatch type=%d rows=%lld dedup=%d\n",
+                              type, (long long) rows, int(dedup));
+    }
+    CHECK(cudaFree(dev_ids));
+    CHECK(cudaFree(stock));
+    CHECK(cudaFree(residual));
+    CHECK(cudaFreeHost(table_host));
+    return ok;
+}
+#endif
 } // namespace
 
 int main(int argc, char** argv) {
+    const bool swift_embed = argc > 1 && std::strcmp(argv[1], "--swift-embed") == 0;
+    if (swift_embed) {
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+        int ndev = 0;
+        cudaDeviceProp props{};
+        if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev == 0 ||
+            cudaGetDeviceProperties(&props, 0) != cudaSuccess || props.warpSize != 32 ||
+            !strata::kernels::gfx_arch_is(props.gcnArchName, "gfx1101")) return 77;
+        cudaStream_t s = nullptr;
+        if (cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking) != cudaSuccess) return 2;
+        bool ok = true;
+        for (int type : {8, 14, 20, 21, 30})
+            for (int64_t rows : {1, 17, 63, 513, 4097}) ok = swift_residual_case(s, type, rows) && ok;
+        if (cudaStreamDestroy(s) != cudaSuccess) return 2;
+        std::printf("Native Swift residual embedding: %s\n", ok ? "PASS" : "FAIL");
+        return ok ? 0 : 1;
+#else
+        return 77;
+#endif
+    }
     const bool fuse = argc > 1 && std::strcmp(argv[1], "--index-tail") == 0;
 #if defined(STRATA_USE_HIP) && defined(__linux__)
     if (fuse) {

@@ -91,6 +91,7 @@ if(STRATA_BUILD_HARDWARE_FREE_TESTS)
     generate_adapt_test
     generate_slot_test
     verify_replay_host_test
+    swift_prefill_embedding_test
     mtp_serial_layout_test
     flag_order_host_test
     batch_graph_key_test
@@ -197,6 +198,8 @@ if(STRATA_BUILD_HARDWARE_FREE_TESTS)
           endif()
           target_link_libraries(${_strata_hf_test} PRIVATE strata_hf_mock_weights)
         endif()
+      elseif(_strata_hf_test STREQUAL "swift_prefill_embedding_test")
+        target_compile_features(swift_prefill_embedding_test PRIVATE cxx_std_20)
       elseif(_strata_hf_test STREQUAL "pinned_ring_test")
         target_include_directories(pinned_ring_test BEFORE PRIVATE
           "${_strata_hf_repo_root}/engine/tests/pinned_ring_mock")

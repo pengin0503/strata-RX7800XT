@@ -92,6 +92,20 @@ struct QsaPageWaveCoverage {
     }
 };
 
+// Match the commit consumer to the policy that recorded the replay. In
+// particular, a T=1 self-commit graph has already advanced live GDN/QSA state.
+struct VerifySelfCommitCapture {
+    bool self = false;
+    bool omit_qsa_tail = false;
+};
+
+constexpr VerifySelfCommitCapture verify_self_commit_capture(int T, bool always_publish,
+                                                               bool batch, bool qfuse,
+                                                               bool requested, bool swift_omit) noexcept {
+    const bool self = T == 1 && !always_publish && !batch && !qfuse && requested;
+    return {self, self && swift_omit};
+}
+
 // A graph that writes picks directly leaves its logits lazy on *every* replay.
 // Capture of another shape and eviction do not change the previous result.
 template <typename Exec>
@@ -101,9 +115,10 @@ public:
     // eager capture of a different QSA selector may never be replayed.
     using WideRoute = strata::kernels::q6_head_reduce::WideRoute;
     void remember(Exec exec, bool bitplane, bool folded = false, uint8_t input = 0, WideRoute wide = WideRoute::other,
-                  uint8_t page_wave = 0, uint8_t wide_masks = 0, uint8_t screen = 0) {
-        if (bitplane || folded || wide != WideRoute::other || page_wave || wide_masks || screen)
-            flags_[exec] = {bitplane, folded, folded ? input : uint8_t{0}, wide, page_wave, wide_masks, screen};
+                  uint8_t page_wave = 0, uint8_t wide_masks = 0, uint8_t screen = 0,
+                  VerifySelfCommitCapture commit = {}) {
+        if (bitplane || folded || wide != WideRoute::other || page_wave || wide_masks || screen || commit.self)
+            flags_[exec] = {bitplane, folded, folded ? input : uint8_t{0}, wide, page_wave, wide_masks, screen, commit};
         else forget(exec);
     }
     void forget(Exec exec) { if (!flags_.empty()) flags_.erase(exec); }
@@ -119,9 +134,11 @@ public:
     uint8_t page_wave() const { return current_.page_wave; }
     uint8_t wide_masks() const { return current_.wide_masks; }
     uint8_t screen() const { return current_.screen; }
+    bool self_committed() const { return current_.commit.self; }
+    bool omitted_qsa_tail() const { return current_.commit.omit_qsa_tail; }
     void materialized() const { current_.lazy = false; }
 private:
-    struct Flags { bool lazy = false, folded = false; uint8_t input = 0; WideRoute wide = WideRoute::other; uint8_t page_wave = 0, wide_masks = 0, screen = 0; };
+    struct Flags { bool lazy = false, folded = false; uint8_t input = 0; WideRoute wide = WideRoute::other; uint8_t page_wave = 0, wide_masks = 0, screen = 0; VerifySelfCommitCapture commit{}; };
     std::map<Exec, Flags> flags_;
     mutable Flags current_{};
 };

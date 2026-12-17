@@ -673,7 +673,8 @@ private:
     bool record_window(int T, cudaStream_t cs, bool& bitplane, std::string& err, bool* hc_folded = nullptr,
                        uint8_t* hc_input = nullptr,
                        strata::kernels::q6_head_reduce::WideRoute* q6_wide = nullptr, uint8_t* page_wave = nullptr,
-                       uint8_t* wide_masks = nullptr, uint8_t* head_screen = nullptr);
+                       uint8_t* wide_masks = nullptr, uint8_t* head_screen = nullptr,
+                       VerifySelfCommitCapture* commit_capture = nullptr);
     // #649: STRATA_VERIFY_TRACE=1 - a host event ring (trace_ev) and GPU breadcrumbs: the profiler's stamp points,
     // per layer and token group, written to mapped memory (null when the trace is off)
     void trace_ev(const char* what, int64_t step, int64_t layer, int64_t aux) const;
@@ -839,6 +840,7 @@ private:
     float *z_ = nullptr, *y_ = nullptr, *y_dummy_ = nullptr;
     float *qfull_ = nullptr, *qcur_ = nullptr, *kcur_ = nullptr, *vcur_ = nullptr, *idx_raw_L_ = nullptr;
     float *qidx_ = nullptr, *scores_ = nullptr, *attn_ = nullptr, *attn32_ = nullptr, *attn_scratch_ = nullptr;
+    bool swift_no_qsa_tail_ = false;   // opt-in gfx1101 admission (verify init)
     float* tail_snap_ = nullptr;                              // per QSA layer
     int32_t* sel_ = nullptr;
     int32_t* topk_scratch_ = nullptr;   // qsa_block_topk_long's multi-CTA exchange (STRATA_SELECT_LONG=1 only)

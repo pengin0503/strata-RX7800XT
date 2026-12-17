@@ -255,12 +255,63 @@ inline void dump_final_residuals_64(const float* R_dev, int64_t T, int64_t p0, i
     }
 }
 
+inline int swift_embedding_run_mode(const core::ModelGeometry& g, bool full_stage) {
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+    const int mode = swift_embed_mode(std::getenv("STRATA_PF_SWIFT_EMBED"));
+    if (mode >= 0 && full_stage && N == kSwiftEmbedCols && HC == kSwiftEmbedStreams &&
+        strata::kernels::cpu::is_swift_iq3_xxs(strata::kernels::cpu::expert_layout(), g) && moe_metadata_gfx1101())
+        return mode;
+#else
+    (void) g; (void) full_stage;
+#endif
+    return -1;
+}
+
 template <typename ImplT>
 bool try_batched_embed_gather(ImplT& m, const core::ModelGeometry& g, const int64_t* tokens, int64_t c0, int64_t T,
                               int64_t p0, const float* const* embd_rows, bool allow_batched, cudaStream_t cs,
-                              bool& batched_out, std::string& err) {
+                              bool& batched_out, bool& residual_out, int swift_mode, std::string& err) {
+    residual_out = false;
     bool batched = allow_batched && m.tok_dev != nullptr;
     const core::NativeEmbed* nemb = core::native_embed();
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+    if (swift_mode >= 0 && batched && !embd_rows && m.R && !(uintptr_t(m.R) & 15u) &&
+        nemb && nemb->swift_residual_ready(T) && size_t(T) <= m.tok_host.size()) {
+        if (swift_mode > 0) {
+            for (int64_t t = 0; t < T; ++t) {
+                const int64_t id = tokens[c0 + t];
+                if (!nemb->swift_token_valid(id)) {
+                    err = "prefill: Swift embedding token lies outside its native vocabulary";
+                    return false;
+                }
+                m.tok_host[size_t(t)] = int32_t(id);
+            }
+            const bool mapped = !nemb->in_vram();
+            size_t unique = size_t(T);
+            bool dedup = false;
+            if (swift_mode == 2 && mapped && T >= 512) {
+                unique = swift_embed_plan(m.tok_host, T, m.swift_embed_hash);
+                dedup = swift_embed_use_dedup(T, unique, mapped);
+                if (!dedup) for (int64_t t = 0; t < T; ++t) m.tok_host[size_t(t)] = int32_t(tokens[c0 + t]);
+            }
+            if (!m.tok_up.upload(m.tok_dev, m.tok_host.data(), size_t(T), cs)) {
+                err = "prefill: the Swift embedding descriptor upload failed";
+                return false;
+            }
+            nemb->gather_swift_residual(m.tok_dev, T, m.R, dedup, cs);
+            if (env_cfg::is_true_token(std::getenv("STRATA_PF_KV_AB_PROBE")))
+                std::fprintf(stderr, "strata prefill: Swift embedding requested=%d actual=%d pos=%lld rows=%lld decoded=%zu mapped=%d\n",
+                             swift_mode, dedup ? 2 : 1, (long long) p0, (long long) T, dedup ? unique : size_t(T), int(mapped));
+            batched_out = residual_out = true;
+            return true;
+        }
+        if (env_cfg::is_true_token(std::getenv("STRATA_PF_KV_AB_PROBE")))
+            std::fprintf(stderr, "strata prefill: Swift embedding requested=0 actual=0 pos=%lld rows=%lld decoded=%lld mapped=%d\n",
+                         (long long) p0, (long long) T, (long long) T, int(!nemb->in_vram()));
+    }
+#else
+    (void) swift_mode;
+#endif
     const core::WeightRef* wemb = nemb ? nullptr : m.wt->find("token_embd.weight");
     if (batched && nemb == nullptr &&
         (wemb == nullptr || wemb->codebook_iq4nl || wemb->ne0 != g.n_embd || wemb->group_elems <= 0 ||

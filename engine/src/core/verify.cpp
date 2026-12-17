@@ -22,6 +22,7 @@
 #include "strata/core/verify.hpp"
 #include "verify_logprob_rows.hpp"
 #include "strata/core/verify_roctx.hpp"
+#include "strata/core/verify_residency.hpp"
 #include "strata/core/verify_mapped.hpp"
 #include "strata/core/verify_sample_tail.hpp"
 #include "strata/core/verify_proposal_inputs.hpp"
@@ -53,6 +54,9 @@
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/slot_sample_runs.hpp"
 #include "strata/kernels/cpu/expert_layout.hpp"
+#if defined(__linux__) && defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+#include "strata/kernels/cpu/swift_layout.hpp"
+#endif
 #include "strata/kernels/cpu/hadamard.hpp"
 #include "strata/kernels/bf16_gemv.hpp"
 #include "strata/kernels/mmvf_tile2.hpp"
@@ -806,6 +810,11 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     // Only a successfully completed replay counts. Captured but unused
     // variants, errors and the recursive megakernel retry above do not.
     if (!pre) {
+        if (replay_heads_.omitted_qsa_tail()) {
+            static std::atomic<bool> noted{false};
+            if (!noted.load(std::memory_order_relaxed) && !noted.exchange(true, std::memory_order_relaxed))
+                std::fprintf(stderr, "strata verify: Swift T=1 self-commit omitted 10 QSA tail copies\n");
+        }
         report_qsa_page_wave(T);
         report_qsa_wide_masks(T);
         // A built screen or a captured but unused graph does not prove it ran.

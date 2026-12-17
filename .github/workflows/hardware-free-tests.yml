@@ -25,12 +25,8 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Campaign, queue, and MTP evidence tests
-        run: python3 -m unittest discover -s tests -p 'test_swift_*.py' -v
-      - name: ROCm timeline and measured Roofline tests
-        run: |
-          python3 -m unittest discover -s tests -p 'test_rocm_timeline_summary.py' -v
-          python3 -m unittest discover -s tests -p 'test_rocm_measured_roofline.py' -v
+      # tests/test_swift_*.py and the ROCm evidence tests run in host-python's
+      # full discovery with this exact interpreter. Keep tools/ tests here.
       - name: Swift A/B runner integration tests
         run: |
           python3 -m unittest -v tools.test_bench_swift_q4lite tools.test_capture_swift_profile \
@@ -56,7 +52,6 @@ jobs:
         run: |
           PYTHONPATH=tools python3 -m unittest -v tools.test_strata_hetero_vulkan \
             tools.test_strata_mixed_native_config tools.test_swift_mixed_stage_plan
-          python3 -m unittest discover -s tests -p 'test_swift_mixed_receipts.py' -v
           PYTHONPATH=terminal python3 -m unittest discover -s terminal/tests/terminal -p 'test_upstream_draft_pack_dir.py' -v
 
   host-cmake:
@@ -70,7 +65,7 @@ jobs:
           cmake -S engine -B "$RUNNER_TEMP/strata-swift-host" -DSTRATA_CHECKS_ONLY=HOST \
             -DSTRATA_GEOMETRY=q4_lite -DSTRATA_ENABLE_KV_FP8=OFF -DCMAKE_BUILD_TYPE=Release
           cmake --build "$RUNNER_TEMP/strata-swift-host" --parallel 2
-          ctest --test-dir "$RUNNER_TEMP/strata-swift-host" --no-tests=error --output-on-failure
+          ctest --test-dir "$RUNNER_TEMP/strata-swift-host" --no-tests=error --output-on-failure --parallel 2
       - name: Mixed CUDA/HIP transport and serial-state host tests
         run: |
           cmake -S engine/mixed_split -B "$RUNNER_TEMP/strata-mixed-host" -DCMAKE_BUILD_TYPE=Release
@@ -87,17 +82,7 @@ jobs:
         uses: actions/checkout@v4
       - name: Compile and run C++ unit tests (ASan + UBSan)
         run: |
-          set -euo pipefail
-          mkdir -p /tmp/cpp_tests_bin
-          for src in tests/test_*.cpp; do
-            bin="/tmp/cpp_tests_bin/$(basename "${src%.cpp}")"
-            echo "=== Compiling ${src} ==="
-            g++ -std=c++17 -O2 -Wall -Wextra -Werror \
-              -fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer \
-              -I. -Iengine/include -Iengine/src/mix "${src}" -o "${bin}"
-            echo "=== Running ${bin} ==="
-            "${bin}"
-          done
+          bash tools/run_hardware_free_sanitizers.sh 4 "$RUNNER_TEMP/strata-sanitizers"
 
   hardware-free-tests:
     name: Shell, Python, C++ ASan/UBSan & Schema Checks

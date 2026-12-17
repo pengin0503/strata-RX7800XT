@@ -404,6 +404,42 @@ void unit_tests() {
         check(d.propose(3, out) == 0, "propose after propose_after");
         check(d.propose_after(nullptr, 0, 3, out) == d.propose(3, out), "propose_after with no drafts == propose");
     }
+    {   // Long verified copies with a partial tail and an overlapping
+        // suffix: both match modes must respect the requested output bound.
+        std::vector<int32_t> prefix, following;
+        for (int i = 0; i < 64; ++i) prefix.push_back(50 + i);
+        for (int i = 0; i < 80; ++i) following.push_back(700 + i);
+        const int32_t split_mark = 1700;
+        for (int consensus : {0, 5}) {
+            for (int pending : {0, 1, 4, 32}) {
+                SuffixDrafter d(3, 64, 1024);
+                d.set_consensus(consensus);
+                // Two previous full matches with the same continuation.
+                for (int variant = 0; variant < 2; ++variant) {
+                    d.append(prefix.data(), prefix.size());
+                    d.append(following.data(), following.size());
+                    d.append(split_mark + variant);
+                }
+                d.append(prefix.data(), prefix.size() - pending);
+                for (int cap : {1, 3, 32, 64, 79}) {
+                    int32_t out[81];
+                    std::fill(std::begin(out), std::end(out), -19);
+                    const int n = d.propose_after(prefix.data() + prefix.size() - pending, pending, cap, out);
+                    check(n == cap && d.last_match() == 64 && d.last_source() == 1 &&
+                          std::equal(following.begin(), following.begin() + cap, out) && out[cap] == -19,
+                          "bounded long copy preserves both committed and pending suffix matches");
+                }
+            }
+        }
+        SuffixDrafter periodic(3, 64, 1024);
+        std::vector<int32_t> cycle(96);
+        for (size_t i = 0; i < cycle.size(); ++i) cycle[i] = 500 + i % 16;
+        periodic.append(cycle.data(), cycle.size());
+        int32_t out[64]{};
+        const int n = periodic.propose(64, out);
+        check(n == 16 && periodic.last_match() == 64 && std::equal(out, out + n, cycle.begin()),
+              "overlapping continuation stops at committed history end");
+    }
     for (const int index : {0, 4, 8}) {   // randomized soundness (run under ASan/UBSan in CI-like builds): small vocabularies repeat a lot, tiny tables fill up,
         // propose_after is interleaved; every proposal must be a real earlier continuation of the matched suffix
         const bool shelf = index == 8;

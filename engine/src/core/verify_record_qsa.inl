@@ -136,7 +136,9 @@
                         if (!keep_rows)
                             copy_tail_snapshots(brow_, tb, te, nQall, qi, TS, tail_snap_b_,
                                                 [&](int t) { return slot_ss(t).qsa_states[qi].idx_tail; }, ns);
-                    } else if (grp == 0) {
+                    } else if (grp == 0 && !commit_mode.omit_qsa_tail) {
+                        // A solo self-commit appends the only accepted token
+                        // in-place. Only a replaying commit needs the backup.
                         copy_from_mapped(tail_snap_ + (size_t) qi * TS, st.idx_tail, TS, ns);
                     }
                 };

@@ -150,7 +150,7 @@ inline int vr_env_qil() noexcept {
 
 bool Verifier::record_window(int T, cudaStream_t cs, bool& bitplane, std::string& err, bool* hc_folded, uint8_t* hc_input,
                              strata::kernels::q6_head_reduce::WideRoute* q6_wide, uint8_t* page_wave, uint8_t* wide_masks,
-                             uint8_t* head_screen) {
+                             uint8_t* head_screen, VerifySelfCommitCapture* commit_capture) {
     if (head_screen) *head_screen = 0;
     QsaPageWaveCoverage page_coverage, masks_coverage;
     if (wide_masks) *wide_masks = 0;
@@ -205,7 +205,12 @@ bool Verifier::record_window(int T, cudaStream_t cs, bool& bitplane, std::string
     const bool sh_reuse_enabled = sh_fork && env_default_on("STRATA_SH_Q8_REUSE");
     const int dummy = vr_env_dummy_nodes();
     // Pipelined windows must wait for the host verdict/snapshot fence before mutating state.
-    const bool self_commit = T == 1 && !always_publish_ && !batch_rec_ && !qfuse && one_token_self_commit();   // see Verifier::commit
+    const bool swift_solo = swift_no_qsa_tail_ && lb_ == 0 && le_ == g.n_layers &&
+                            next_ == nullptr && hand_in_ == nullptr && hand_out_ == nullptr;
+    const auto commit_mode = verify_self_commit_capture(T, always_publish_, batch_rec_, qfuse,
+                                                         T == 1 && one_token_self_commit(), swift_solo);
+    if (commit_capture) *commit_capture = commit_mode;
+    const bool self_commit = commit_mode.self;
     const bool dec_batch = vr_env_dec_batch();
     // A batch window's rows that belong to one slot (its token, then its proposals: --batch-mtp, the pipelined groups'
     // drafts) take the solo window's launches over that run: the K/V and indexer appends, the block scores, the top-k,

@@ -4,9 +4,7 @@ void Verifier::refresh_ar() {
     const int64_t ne = g_->n_expert;
     const int32_t* r = h_res_ + lb_ * ne;
     const int64_t n = (le_ < 0 ? g_->n_layers : le_) * ne - lb_ * ne;
-    int32_t lo = 0;
-    for (int64_t i = 0; i < n; ++i) lo = std::min(lo, r[i]);
-    const bool off = lo < 0;
+    const bool off = n > 0 && verify_any_nonresident(r, (size_t) n);
     if (off != ar_off_) {
         ar_off_ = off;
         std::fprintf(stderr, "strata verify: layers [%lld, %lld) %s\n", (long long) lb_, (long long) (le_ < 0 ? g_->n_layers : le_),
@@ -68,11 +66,12 @@ bool Verifier::capture(int T, std::string& err) {
     const bool observe_masks = strata::kernels::qsa_verify_masks_mode(std::getenv("STRATA_VERIFY_QSA_WIDE_MASKS")) >= 0 &&
         env_opt_bool("STRATA_AB_DECODE_PROBE") == 1;
     uint8_t screen = 0;
+    VerifySelfCommitCapture commit_mode;
     const bool observe_screen = env_opt_bool("STRATA_AB_DECODE_PROBE") == 1 &&
                                 strata::kernels::head_screen_2bit_enabled();
     const bool ok = record_window(T, cs_, bitplane, rerr, &hc_folded, &hc_input,
                                   observe_wide ? &wide : nullptr, observe_page ? &page_wave : nullptr,
-                                  observe_masks ? &wide_masks : nullptr, observe_screen ? &screen : nullptr);
+                                  observe_masks ? &wide_masks : nullptr, observe_screen ? &screen : nullptr, &commit_mode);
     if (observe_screen && !screen) screen = kHeadScreenProbeFallback;
     if (observe_masks && !wide_masks) wide_masks = kQsaWideMasksProbeFallback;
     if (observe_wide && wide == strata::kernels::q6_head_reduce::WideRoute::other)
@@ -216,7 +215,7 @@ bool Verifier::capture(int T, std::string& err) {
     const bool made = instantiate_evicting(exec_t, graph, {}, "verify: instantiate: ", err, T, iflags);
     cudaGraphDestroy(graph);
     if (!made) return false;
-    replay_heads_.remember(exec_t, bitplane, hc_folded, hc_input, wide, page_wave, wide_masks, screen);
+    replay_heads_.remember(exec_t, bitplane, hc_folded, hc_input, wide, page_wave, wide_masks, screen, commit_mode);
     const cudaError_t ue = cudaGraphUpload(exec_t, cs_);
     const cudaError_t us = cudaStreamSynchronize(cs_);
     std::fprintf(stderr, "strata verify: captured the %d-token window (upload %s, sync %s) in %.1f ms\n", T,

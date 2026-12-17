@@ -449,6 +449,14 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         return gfx1101_cached != 0;
     };
 #endif
+    swift_no_qsa_tail_ = false;
+#if defined(__linux__) && defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+    if (env_opt_bool("STRATA_SWIFT_QSA_SELF_NO_SNAPSHOT") == 1 &&
+        strata::kernels::cpu::is_swift_iq3_xxs(strata::kernels::cpu::expert_layout(), g)) {
+        swift_no_qsa_tail_ = is_gfx1101();
+        (void) cudaGetLastError();
+    }
+#endif
     ple_history_log_ = false;
 #if defined(STRATA_USE_HIP) && defined(__linux__)
     if (ss.ple.ready() && ple_stage() && env_opt_bool("STRATA_PLE_HISTORY_LOG") == 1) {

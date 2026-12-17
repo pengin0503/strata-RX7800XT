@@ -26,6 +26,8 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
     uint64_t hc_up_restored = 0, hc_up_reused = 0;
     const int64_t L = g.n_layers;
     const int64_t LB = stage_lb_, LE = stage_le_;
+    const int swift_embed = swift_embedding_run_mode(g,
+        !multi && !given_super && !remote_prefill() && !next_ && !hand_in_ && !m.pp && LB == 0 && LE == L);
     if (hand_in_ == nullptr) stopped_at_ = -1;
     strata::kernels::QsaShapes s = core::qsa_shapes(g);
     const uint64_t gdn_floats = (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size +
@@ -404,12 +406,13 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                 float* const acc = lb.acc + t0 * N;
                 if (l == 0) {
                     pt.mark(kPfStart, cs);
-                    bool batched = false;
-                    if (!try_batched_embed_gather(m, g, tokens, c0, T, p0, nullptr, true, cs, batched, err))
+                    bool batched = false, embed_residual = false;
+                    if (!try_batched_embed_gather(m, g, tokens, c0, T, p0, nullptr, true, cs, batched,
+                                                   embed_residual, swift_embed, err))
                         return false;
                     for (int64_t t = 0; !batched && t < T; ++t)
                         if (!core::embed_row(*m.wt, g, tokens[c0 + t], m.emb + t * N, cs, err)) return false;
-                    gr_broadcast(m.emb, m.R, T, cs);
+                    if (!embed_residual) gr_broadcast(m.emb, m.R, T, cs);
                     if (ple_on && !ple_next.valid())
                         ple_next = std::async(std::launch::async, [&ple_gather, &ple_next_err, gi, b = ple_buf] {
                             strata::aux_cpus::pin_current_thread();

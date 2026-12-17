@@ -3,6 +3,7 @@
 #include "strata/core/host_graph_launch.hpp"
 #include "strata/core/alesha_v3_loop.hpp"
 #include "strata/core/verify_replay.hpp"
+#include "strata/core/verify_residency.hpp"
 #include "strata/kernels/qsa_wide_masks.hpp"
 #include "strata/kernels/dflash2.hpp"
 #include "strata/kernels/head_screen_math.hpp"
@@ -18,6 +19,76 @@
 namespace {
 void check(bool ok, const char* what) {
     if (!ok) { std::fprintf(stderr, "FAIL: %s\n", what); std::exit(1); }
+}
+
+void residency_replay() {
+    using namespace strata::core;
+    int cases = 0;
+    for (int n : {0, 1, 7, 8, 9, 15, 16, 23, 24, 31, 32, 33, 64, 127, 255, 256, 257, 10240})
+        for (int off = 0; off < 8; ++off) {
+            std::vector<int32_t> ids(n + off, -1);
+            int32_t* p = n ? ids.data() + off : nullptr;
+            for (int i = 0; i < n; ++i) p[i] = (i * 153241) & INT32_MAX;
+            for (int i = -1; i < n; ++i) {
+                if (i >= 0) p[i] = (i % 2 ? INT32_MIN : -13);
+                check(verify_any_nonresident(p, n) == (i >= 0), "residency scan ignores prefix, preserves every negative marker");
+                if (i >= 0) p[i] = (i * 153241) & INT32_MAX;
+                ++cases;
+            }
+        }
+    check(cases == 91328, "scan all selected offsets and row/stage boundaries");
+}
+
+void self_commit_replay() {
+    using namespace strata::core;
+    VerifyReplayHeads<int> graph;
+    using Wide = VerifyReplayHeads<int>::WideRoute;
+    for (int T : {0, 1, 2, 3, 16}) for (bool publish : {false, true})
+        for (bool batch : {false, true}) for (bool qfuse : {false, true})
+            for (bool requested : {false, true}) for (bool eligible : {false, true}) {
+                const bool self = T == 1 && !publish && !batch && !qfuse && requested;
+                const auto captured = verify_self_commit_capture(T, publish, batch, qfuse, requested, eligible);
+                check(captured.self == self, "window and commit agree about self-commit");
+                check(captured.omit_qsa_tail == (self && eligible), "tail backup elided only on a self-committing replay");
+                graph.remember(81, false, false, 0, Wide::other, 0, 0, 0, captured);
+                graph.remember(82, true);
+                graph.begin(81);
+                check(graph.self_committed() == self && graph.omitted_qsa_tail() == (self && eligible),
+                      "actual replay supplies its own commit and QSA plan");
+                graph.remember(81, false);   // a recapture cannot mutate the in-flight plan
+                check(graph.self_committed() == self, "recapture cannot change an active plan");
+                graph.begin(82);
+                check(!graph.self_committed() && !graph.omitted_qsa_tail() && graph.pending(),
+                      "a different executable cannot inherit the last commit mode");
+                graph.begin(81);
+                check(!graph.self_committed() && !graph.omitted_qsa_tail(),
+                      "an evicted handle cannot inherit self-commit");
+            }
+
+    // Model a live indexer tail (past 3 raw rows) independently of its
+    // explicit backup. Follow partial acceptance and selector changes.
+    for (int start = 0; start < 84; ++start) for (int first = 0; first < 9; ++first) {
+        std::array<int, 3> old{{start - 3, start - 2, start - 1}}, opt = old;
+        int absolute = start;
+        auto append = [](auto& buf, int t) { buf[(unsigned)t % 3] = t * 13 + 1; };
+        for (int trial = 0; trial < 21; ++trial) {
+            const int T = (first + trial) % 3 + 1;
+            const int keep = ((start + trial * 7) % T) + 1;
+            const bool request = (trial & 1) == 0;
+            const auto capture = verify_self_commit_capture(T, false, false, false, request, true);
+            const auto old_snap = old;
+            std::array<int, 3> opt_snap{{-777, -888, -999}};
+            if (!capture.omit_qsa_tail) opt_snap = opt;
+            for (int t = 0; t < T; ++t) { append(old, absolute + t); append(opt, absolute + t); }
+            if (!capture.self) {
+                old = old_snap;
+                opt = opt_snap;
+                for (int t = 0; t < keep; ++t) { append(old, absolute + t); append(opt, absolute + t); }
+            }
+            check(old == opt, "never consume an omitted snapshot on a later rejected window");
+            absolute += keep;
+        }
+    }
 }
 
 void sample_tail_order() {
@@ -414,6 +485,8 @@ void replay() {
 }
 
 int main() {
+    self_commit_replay();
+    residency_replay();
     sample_tail_order();
     proposal_device_inputs();
     launch_guard();

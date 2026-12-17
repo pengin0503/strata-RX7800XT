@@ -730,13 +730,14 @@ int SuffixDrafter::propose_after(const int32_t* extra, int n_extra, int max_k, i
         }
     }
 
-    // Numeric proposals win ties, so a full budget cannot be beaten.
-    if (nn == max_k) {
+    const auto use_number = [&] {
         std::memcpy(out, nb, static_cast<size_t>(nn) * sizeof(int32_t));
         last_match_ = max_match_;
         last_source_ = 2;
         return nn;
-    }
+    };
+    // Numeric proposals win ties, so a full budget cannot be beaten.
+    if (nn == max_k) return use_number();
     int nl = 0;
     bool repeated = false;
     if (safe_extra == 0) {
@@ -758,12 +759,7 @@ int SuffixDrafter::propose_after(const int32_t* extra, int n_extra, int max_k, i
         }
     }
 
-    if (nn > 0 && nn >= nl) {
-        std::memcpy(out, nb, static_cast<size_t>(nn) * sizeof(int32_t));
-        last_match_ = max_match_;
-        last_source_ = 2;
-        return nn;
-    }
+    if (nn > 0 && nn >= nl) return use_number();
     if (nl > 0) last_source_ = 1;
 
     if (shadow_sam_on_ && total > static_cast<size_t>(min_match_) && !(nl >= max_k && last_match_ >= 12)) {

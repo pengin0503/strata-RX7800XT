@@ -223,7 +223,9 @@ bool Verifier::commit(int n_keep, std::string& err) {
     }
 #endif
     const Clock::time_point t0 = Clock::now();
-    const bool self = last_t_ == 1 && !always_publish_ && one_token_self_commit() && !g_qfuse();
+    // A captured graph can outlive a switch change. Its own replay plan
+    // determines whether the live state was advanced, never today's env.
+    const bool self = replay_heads_.self_committed();
     if (!prepare_verify_commit_words(h_commit_, max_t_, n_keep, last_t_, last_pos0_, self, ple_history_log_)) {
         // a one-token window has advanced the state itself (record_window): no commit graph. (Not with STRATA_QFUSE: its windows
         // do not self-commit, see `self_commit` there - skipping the commit here left the GDN state and the indexer tail one token behind.)
@@ -306,7 +308,7 @@ bool Verifier::commit_deferred() const {
     if (has_front()) return false;
 #endif
     if (last_t_ < 1) return false;
-    const bool self = last_t_ == 1 && !always_publish_ && one_token_self_commit() && !g_qfuse();   // as commit() above
+    const bool self = replay_heads_.self_committed();   // as commit() above
     return !self && (next_ == nullptr || next_->commit_deferred());
 #endif
 }

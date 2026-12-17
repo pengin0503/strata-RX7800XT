@@ -5,6 +5,7 @@
 // MIT license, third_party/ggml/LICENSE).  The block structs and codebook grids come from its ggml-common.h,
 // included unchanged.
 #include "strata/kernels/iq_kernels.hpp"
+#include "strata/prefill/swift_embedding.hpp"
 #if !defined(__HIP_PLATFORM_AMD__)
 #include "strata/kernels/nvfp4_decode_sm120.hpp"
 #endif
@@ -194,6 +195,73 @@ void iq_embed_rows(int t, const void* table, size_t row_bytes, const int32_t* to
         t, (const uint8_t*) table, row_bytes, tokens, n_embd, out);
     check("iq_embed_rows");
 }
+
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+namespace {
+// Existing per-format FP32 dequantization, now staged once in CTA LDS.
+// One aligned 16-byte vector is loaded once and stored to four streams.
+constexpr int kEmbedVec = int(strata::prefill::kSwiftEmbedCols / 4);
+__device__ __forceinline__ void swift_embed_broadcast(uint4* out, uint4 v) {
+#pragma unroll
+    for (int h = 0; h < strata::prefill::kSwiftEmbedStreams; ++h) out[h * kEmbedVec] = v;
+}
+
+// A single Wave32 block owns one GGUF superblock; separate dispatch
+// keeps every existing gather and CUDA caller unchanged.
+template<bool Dedup>
+__global__ void __launch_bounds__(32, 4) swift_embed_residual_kernel(
+    int ty, const uint8_t* __restrict__ table, size_t row_bytes,
+    const int32_t* __restrict__ tokens, uint4* __restrict__ out) {
+    const unsigned t = blockIdx.y, b = blockIdx.x, lane = threadIdx.x;
+    const int32_t tok = tokens[t];
+    if constexpr (Dedup) { if (tok < 0) return; }
+    __shared__ __align__(16) float tile[QK_K];
+    dq_dispatch<float>(ty, table + size_t(tok) * row_bytes, b, tile, lane);
+    STRATA_HIP_LDS_BARRIER();
+    auto* dst = out + size_t(t) * strata::prefill::kSwiftEmbedStreams * kEmbedVec + b * (QK_K / 4);
+    const auto* src = reinterpret_cast<const uint4*>(tile);
+#pragma unroll
+    for (unsigned i = lane; i < QK_K / 4; i += 32) swift_embed_broadcast(dst + i, src[i]);
+}
+
+__global__ void __launch_bounds__(128, 4) swift_embed_duplicates_kernel(const int32_t* __restrict__ tokens,
+                                                                      uint4* __restrict__ out) {
+    const unsigned t = blockIdx.x;
+    const int32_t tok = tokens[t];
+    if (tok >= 0) return;
+    constexpr size_t stride = strata::prefill::kSwiftEmbedStreams * kEmbedVec;
+    // This CTA only writes a non-anchor row; grid peers only read anchor
+    // rows, already complete because the first launch used this stream.
+    const auto* src = out + size_t(~tok) * stride;
+    auto* dst = out + size_t(t) * stride;
+#pragma unroll
+    for (unsigned i = threadIdx.x; i < kEmbedVec; i += 128) swift_embed_broadcast(dst + i, src[i]);
+}
+} // namespace
+
+void iq_embed_swift_residual(int t, const void* table, size_t row_bytes, const int32_t* tokens, int64_t rows,
+                            float* out, bool dedup, void* stream) {
+    if (rows <= 0 || rows > strata::prefill::kSwiftEmbedMaxRows || !table || !tokens || !out ||
+        (uintptr_t(out) & 15u) || !embed_type_supported(t) ||
+        row_bytes != iq_row_bytes(t, strata::prefill::kSwiftEmbedCols)) {
+        std::fprintf(stderr, "iq_embed_swift_residual: bad arguments\n");
+        std::exit(1);
+    }
+    const dim3 grid(strata::prefill::kSwiftEmbedCols / QK_K, (unsigned)rows);
+    const auto cs = (cudaStream_t)stream;
+    const auto* src = static_cast<const uint8_t*>(table);
+    auto* dst = reinterpret_cast<uint4*>(out);
+    if (dedup) {
+        swift_embed_residual_kernel<true><<<grid, 32, 0, cs>>>(t, src, row_bytes, tokens, dst);
+        check("iq_embed_swift_residual dedup");
+        swift_embed_duplicates_kernel<<<(unsigned)rows, 128, 0, cs>>>(tokens, dst);
+        check("iq_embed_swift_residual expand");
+    } else {
+        swift_embed_residual_kernel<false><<<grid, 32, 0, cs>>>(t, src, row_bytes, tokens, dst);
+        check("iq_embed_swift_residual");
+    }
+}
+#endif
 
 void iq_dequant_f32(int t, const void* src, int64_t n, float* dst, void* stream) {
     if (n % 256 != 0 || !embed_type_supported(t)) { std::fprintf(stderr, "iq_dequant_f32: bad arguments\n"); std::exit(1); }

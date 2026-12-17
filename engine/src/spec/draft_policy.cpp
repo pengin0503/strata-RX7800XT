@@ -884,7 +884,6 @@ void DraftPolicy::observe(bool lookup, int t, int accepted, int match, double ro
         return;
     }
     t = std::clamp(t, 1, kMaxT);
-    accepted = std::clamp(accepted, 0, t - 1);
     const bool valid_ms = is_valid_ms(round_ms);
     if (learning_ && valid_ms) learner_.add(bk_, t, round_ms, busy_age_);
     if (calib_on_ && valid_ms) calib_add(bk_, t, round_ms, busy_age_);
@@ -894,14 +893,7 @@ void DraftPolicy::observe(bool lookup, int t, int accepted, int match, double ro
         ema_step(cost_[bk_][t], cost_n_[bk_][t], alpha, round_ms);
         last_[bk_][t] = rounds_;
     }
-    rounds_ += 1.0;
-    if (lookup) {
-        const int b = bucket(match);
-        ok_[b] = kDecay * ok_[b] + accepted;
-        bad_[b] = kDecay * bad_[b] + (accepted < t - 1 ? 1.0 : 0.0);
-    } else {
-        ema_step(mtp_tok_[t], mtp_n_[t], kTokAlpha, accepted + 1.0);
-    }
+    record_outcome(lookup, t, accepted, match, false);
 }
 
 // ---- calibration of a fixed table against real requests (see the header)
@@ -1136,12 +1128,17 @@ bool DraftPolicy::calibrate(CostFile& cf, std::string& report) {
 }
 
 void DraftPolicy::observe_committed(bool lookup, int t, int accepted, int match) {
-    t = std::clamp(t, 1, kMaxT);
+    record_outcome(lookup, std::clamp(t, 1, kMaxT), accepted, match, true);
+}
+
+void DraftPolicy::record_outcome(bool lookup, int t, int accepted, int match, bool untimed) {
     accepted = std::clamp(accepted, 0, t - 1);
     rounds_ += 1.0;
     if (lookup) {
-        tried_[bk_][t] += 1.0;
-        last_[bk_][t] = rounds_;   // tried now: not stale within this generation
+        if (untimed) {
+            tried_[bk_][t] += 1.0;
+            last_[bk_][t] = rounds_;   // tried now: not stale within this generation
+        }
         const int b = bucket(match);
         ok_[b] = kDecay * ok_[b] + accepted;
         bad_[b] = kDecay * bad_[b] + (accepted < t - 1 ? 1.0 : 0.0);

@@ -343,6 +343,7 @@ private:
     bool live_saved_ = false;
     std::array<std::array<double, kMaxT + 1>, kCtxBuckets> live_cost_{}, live_n_{};   // the live costs as they were when the table was set
     void calib_add(int bucket, int t, double ms, double age);
+    void record_outcome(bool lookup, int rows, int accepted, int match, bool untimed);
     void apply_table();
     void hold_table();       // back to the live costs (fixed_ off) for the buckets that have a table
     void use_table();        // all sizes calibrated: the table (real costs) decides, fixed_ on

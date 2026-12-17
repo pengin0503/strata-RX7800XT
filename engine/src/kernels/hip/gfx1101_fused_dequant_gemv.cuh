@@ -10,8 +10,8 @@
 //
 // Properties:
 //   - Opt-in only (STRATA_GFX1101_FUSED_GEMV=1, default OFF).
-//   - Non-temporal (MALL-bypassing / dlc) weight loads via __builtin_nontemporal_load;
-//     cached loads for hot activation vectors X (block_q8_1 / float4).
+//   - Standard cached weight loads on RDNA3/gfx1101 (avoids slc=1 non-temporal regression)
+//     paired with cached loads for hot activation vectors X (block_q8_1 / float4).
 //   - Wave32 subwarp layout (SUBWARP in {8, 16, 32}) eliminating idle lanes on short-K
 //     MoE down projections (K=512 -> 0% idle lanes) with zero-LDS DPP reductions.
 //   - Zero-spill VGPR budget (<= 48 VGPRs/thread, __launch_bounds__(256, 4)) via streamed
@@ -86,7 +86,7 @@ inline bool fused_gemv_enabled() noexcept {
 
 #if defined(__HIPCC__) && defined(__HIP_PLATFORM_AMD__)
 // ===========================================================================
-// 1. RDNA3 (gfx1101) Non-Temporal (MALL-Bypass / dlc) & Wave32 Primitives
+// 1. RDNA3 (gfx1101) Cached Load & Wave32 Primitives
 // ===========================================================================
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN_WAVEFRONT_SIZE)
 static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "gfx1101_fused_dequant_gemv.cuh requires Wave32");
@@ -97,17 +97,14 @@ __device__ __forceinline__ void gfx1101_lds_barrier() {
     STRATA_HIP_LDS_BARRIER();
 }
 
+// Standard cached load on RDNA3/gfx1101 (avoids slc=1 non-temporal regression on IQ3_XXS/MMVQ).
 template <typename T>
 __device__ __forceinline__ T nt_ld(const T* p) {
-#if defined(__HIP_DEVICE_COMPILE__)
-    return __builtin_nontemporal_load(p);
-#else
     return *p;
-#endif
 }
 
-// Align-2 safe 32-bit non-temporal load (for 82 B IQ2_S, 98 B IQ3_XXS, 58..262 B S_K blocks).
-// Uses a single 32-bit non-temporal load when 4-byte aligned, else two 16-bit non-temporal loads.
+// Align-2 safe 32-bit cached load (for 82 B IQ2_S, 98 B IQ3_XXS, 58..262 B S_K blocks).
+// Uses a single 32-bit load when 4-byte aligned, else two 16-bit loads.
 __device__ __forceinline__ uint32_t nt_ld_b2_u32(const void* base, int i32) {
     const uint16_t* p16 = static_cast<const uint16_t*>(base) + 2 * i32;
     const uintptr_t addr = reinterpret_cast<uintptr_t>(p16);
@@ -219,6 +216,7 @@ template <>
 struct GgmlFusedTrait<22> {
     static constexpr int qk = 256;
     static constexpr int ipb = 8;
+    static constexpr int ipb_shift = 3;
     static constexpr int lds_u64 = 1024;  // 8 KiB (4 WG/CU -> 32 KiB / 64 KiB LDS)
 
     __device__ static __forceinline__ void init_lds(uint64_t* sgrid, int tid) {
@@ -246,6 +244,7 @@ struct GgmlFusedTrait<22> {
         int sumi0[NC], sumi1[NC];
 #pragma unroll
         for (int c = 0; c < NC; ++c) { sumi0[c] = 0; sumi1[c] = 0; }
+        const std::size_t x_off = static_cast<std::size_t>(kbx * 8 + grp);
 
         // Streamed 4-step decode-dot: zero g[8] array -> saves 14+ VGPRs!
 #pragma unroll
@@ -258,7 +257,7 @@ struct GgmlFusedTrait<22> {
             const int gh          = gfx11_iq_sign_negate(static_cast<uint32_t>(g64 >> 32), s8 >> 4);
 #pragma unroll
             for (int c = 0; c < NC; ++c) {
-                const block_q8_1* bi = X + static_cast<std::size_t>(c) * xb + kbx * 8 + grp;
+                const block_q8_1* bi = X + static_cast<std::size_t>(c) * xb + x_off;
                 const int* q8 = reinterpret_cast<const int*>(bi->qs);
                 const int u0 = q8[2 * j + 0];
                 const int u1 = q8[2 * j + 1];
@@ -271,7 +270,7 @@ struct GgmlFusedTrait<22> {
         }
 #pragma unroll
         for (int c = 0; c < NC; ++c) {
-            const block_q8_1* bi = X + static_cast<std::size_t>(c) * xb + kbx * 8 + grp;
+            const block_q8_1* bi = X + static_cast<std::size_t>(c) * xb + x_off;
             const int sumi = (sumi0[c] * ls0 + sumi1[c] * ls1 + (sumi0[c] + sumi1[c]) / 2) / 4;
             acc[c] = fmaf(d * __low2float(bi->ds), static_cast<float>(sumi), acc[c]);
         }
@@ -283,6 +282,7 @@ template <>
 struct GgmlFusedTrait<18> {
     static constexpr int qk = 256;
     static constexpr int ipb = 8;
+    static constexpr int ipb_shift = 3;
     static constexpr int lds_u64 = 128;  // 1 KiB (256 x uint32_t)
 
     __device__ static __forceinline__ void init_lds(uint64_t* sgrid64, int tid) {
@@ -308,6 +308,7 @@ struct GgmlFusedTrait<18> {
         int sumi[NC];
 #pragma unroll
         for (int c = 0; c < NC; ++c) sumi[c] = 0;
+        const std::size_t x_off = static_cast<std::size_t>(kbx * 8 + grp);
 
         // Streamed 4-step decode-dot: zero g[8] array -> saves 10+ VGPRs!
 #pragma unroll
@@ -321,14 +322,14 @@ struct GgmlFusedTrait<18> {
             const int g1        = gfx11_iq_sign_negate(sgrid[idx1], s8 >> 4);
 #pragma unroll
             for (int c = 0; c < NC; ++c) {
-                const block_q8_1* bi = X + static_cast<std::size_t>(c) * xb + kbx * 8 + grp;
+                const block_q8_1* bi = X + static_cast<std::size_t>(c) * xb + x_off;
                 const int* q8 = reinterpret_cast<const int*>(bi->qs);
                 sumi[c] = gfx11_dp4a(g1, q8[2 * j + 1], gfx11_dp4a(g0, q8[2 * j + 0], sumi[c]));
             }
         }
 #pragma unroll
         for (int c = 0; c < NC; ++c) {
-            const block_q8_1* bi = X + static_cast<std::size_t>(c) * xb + kbx * 8 + grp;
+            const block_q8_1* bi = X + static_cast<std::size_t>(c) * xb + x_off;
             const int s = (ls * sumi[c] + sumi[c] / 2) / 2;
             acc[c] = fmaf(d * __low2float(bi->ds), static_cast<float>(s), acc[c]);
         }
@@ -340,6 +341,7 @@ template <>
 struct GgmlFusedTrait<12> {
     static constexpr int qk = 256;
     static constexpr int ipb = 16;
+    static constexpr int ipb_shift = 4;
     static constexpr int lds_u64 = 1;  // unused
 
     __device__ static __forceinline__ void init_lds(uint64_t*, int) {}
@@ -392,16 +394,16 @@ __global__ void __launch_bounds__(256, 4) gfx1101_ggml_gemv_kernel(
     const block_q8_1* __restrict__ X, float* __restrict__ Y,
     int n_in, int n_out, float global_scale) {
     using T = GgmlFusedTrait<TY>;
-    __shared__ __align__(16) uint64_t sgrid[T::lds_u64];
+    __shared__ alignas(16) uint64_t sgrid[T::lds_u64];
     T::init_lds(sgrid, threadIdx.x);
 
     constexpr int kRowsPerBlock = 256 / SUBWARP;
-    const int sub_id = threadIdx.x / SUBWARP;
-    const int slane  = threadIdx.x & (SUBWARP - 1);
+    const int sub_id = static_cast<int>(threadIdx.x) / SUBWARP;
+    const int slane  = static_cast<int>(threadIdx.x) & (SUBWARP - 1);
     const int row    = static_cast<int>(blockIdx.x) * kRowsPerBlock + sub_id;
     if (row >= n_out) return;
 
-    const int n_items = (n_in / T::qk) * T::ipb;
+    const int n_items = (n_in >> 8) << T::ipb_shift;
     const int xb      = n_in >> 5;
     const uint8_t* wr = W + static_cast<std::size_t>(row) * row_bytes;
 
@@ -411,15 +413,15 @@ __global__ void __launch_bounds__(256, 4) gfx1101_ggml_gemv_kernel(
 
 #pragma unroll 2
     for (int k = slane; k < n_items; k += SUBWARP) {
-        const int kbx = k / T::ipb;
-        const int sub = k % T::ipb;
+        const int kbx = k >> T::ipb_shift;
+        const int sub = k & (T::ipb - 1);
         T::template fused_dot<NC>(wr, kbx, sub, X, xb, sgrid, acc);
     }
 
 #pragma unroll
     for (int c = 0; c < NC; ++c) {
-        const float v = dpp_subwarp_sum<SUBWARP>(acc[c]) * global_scale;
-        if (slane == 0) Y[static_cast<std::size_t>(c) * n_out + row] = v;
+        const float v = dpp_subwarp_sum<SUBWARP>(acc[c]);
+        if (slane == 0) Y[static_cast<std::size_t>(c) * n_out + row] = v * global_scale;
     }
 }
 
@@ -647,7 +649,7 @@ __global__ void __launch_bounds__(256, 4) gfx1101_moe_sk_gemv_kernel(
     int layer_base, const int* __restrict__ idx, int top_k, int rows, int K, int I,
     const void* __restrict__ act, float* __restrict__ out,
     const uint8_t* const* __restrict__ slab_ptrs, const uint32_t* __restrict__ e8p) {
-    __shared__ __align__(16) uint32_t s_tab[512];
+    __shared__ alignas(16) uint32_t s_tab[512];
     const int p    = static_cast<int>(blockIdx.y);
     const int e    = layer_base + idx[p];
     const auto d   = desc[e];

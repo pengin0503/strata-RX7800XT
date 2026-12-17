@@ -1,4 +1,4 @@
-// src/q4lite/q4_tier.cpp - see q4_tier.hpp (CPU side: the expert ranking)
+// src/q4lite/q4_tier.cpp - see q4_tier.hpp (CPU side: expert ranking, 16 GiB VRAM budget & fragmentation-free tier planner)
 // Optimized for Ubuntu 24.04.5 LTS + Ryzen 7 9700X (Zen 5): 0 B SSD write read-only NVMe mmap (O_RDONLY, MADV_HUGEPAGE) with safe fallback.
 #include "strata/q4lite/q4_file.hpp"
 
@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <numeric>
 
 #if defined(__linux__)
@@ -20,6 +21,9 @@
 namespace strata::q4lite {
 
 namespace {
+
+constexpr uint64_t kDefault16GiBHeadroomBytes = 512ull << 20;  // 512 MiB auto headroom for <=16 GiB discrete GPUs when unbudgeted
+constexpr uint64_t kTableGranularityBytes = 4096ull;           // 4 KiB page alignment for d_experts + slab_tab_ VRAM overhead
 
 // Zero-copy read-only NVMe view (0 B SSD write: O_RDONLY | O_CLOEXEC, PROT_READ | MAP_PRIVATE, MADV_HUGEPAGE + MADV_SEQUENTIAL).
 // Falls back cleanly to Q4File::read_tensor() if mmap is unavailable or the tensor is not file-backed.
@@ -79,6 +83,132 @@ struct ReadOnlyTensorView {
 };
 
 }  // namespace
+
+uint64_t compute_effective_vram_budget(const TierBudgetConfig& cfg) noexcept {
+    if (cfg.total_expert_bytes == 0) return 0;
+
+    const uint64_t table_pad = cfg.table_overhead_bytes > 0
+        ? ((cfg.table_overhead_bytes + kTableGranularityBytes - 1ull) & ~(kTableGranularityBytes - 1ull))
+        : 0ull;
+
+    const bool use_frac = std::isfinite(cfg.vram_frac) && cfg.vram_frac >= 0.0;
+    uint64_t budget = use_frac
+        ? static_cast<uint64_t>(std::clamp(cfg.vram_frac, 0.0, 1.0) * static_cast<double>(cfg.total_expert_bytes))
+        : cfg.requested_budget;
+
+    // Enforce explicit HIP/VRAM safe cap (e.g., 15872 MiB headless / 15360 MiB display on RX 7800 XT)
+    // unconditionally—even when vram_frac >= 0—so expert pool + metadata tables never trigger GTT spill or OOM.
+    if (cfg.safe_cap_mib > 0 && cfg.total_vram_bytes > 0) {
+        const uint64_t cap_bytes = cfg.safe_cap_mib << 20;
+        const uint64_t used = cfg.total_vram_bytes > cfg.free_vram_bytes
+            ? (cfg.total_vram_bytes - cfg.free_vram_bytes)
+            : 0ull;
+        uint64_t safe_rem = cap_bytes > used ? (cap_bytes - used) : 0ull;
+        safe_rem = safe_rem > table_pad ? (safe_rem - table_pad) : 0ull;
+        budget = std::min<uint64_t>(budget, safe_rem);
+    }
+
+    // On discrete GPUs, never exceed currently free VRAM minus metadata table overhead and configured headroom.
+    if (!cfg.integrated && cfg.total_vram_bytes > 0) {
+        uint64_t avail = cfg.free_vram_bytes > table_pad ? (cfg.free_vram_bytes - table_pad) : 0ull;
+        uint64_t reserve = cfg.headroom_mib > 0 ? (cfg.headroom_mib << 20) : 0ull;
+        if (reserve == 0 && !use_frac && cfg.requested_budget == ~0ull && cfg.safe_cap_mib == 0 &&
+            cfg.total_vram_bytes <= (16ull << 30)) {
+            reserve = kDefault16GiBHeadroomBytes;
+        }
+        avail = avail > reserve ? (avail - reserve) : 0ull;
+        budget = std::min<uint64_t>(budget, avail);
+    }
+
+    if (budget > cfg.total_expert_bytes) budget = cfg.total_expert_bytes;
+    return budget;
+}
+
+TierPlacementSummary plan_expert_tiers(const std::vector<uint64_t>& slab_bytes,
+                                       const std::vector<uint32_t>& order,
+                                       uint64_t vram_budget,
+                                       uint64_t pinned_ram_cap,
+                                       bool allow_ro_ssd,
+                                       std::vector<uint8_t>& out_tier) {
+    TierPlacementSummary s{};
+    const size_t n = slab_bytes.size();
+    out_tier.assign(n, 1);
+    if (n == 0) return s;
+
+    uint64_t total = 0;
+    uint64_t min_nonzero = std::numeric_limits<uint64_t>::max();
+    bool has_zero_slab = false;
+    for (uint64_t b : slab_bytes) {
+        total += b;
+        if (b > 0) min_nonzero = std::min<uint64_t>(min_nonzero, b);
+        else has_zero_slab = true;
+    }
+    if (min_nonzero == std::numeric_limits<uint64_t>::max()) min_nonzero = 0;
+
+    // Validate permutation; fall back to identity order if caller passed an invalid order.
+    const std::vector<uint32_t>* ord = &order;
+    std::vector<uint32_t> fallback_order;
+    bool order_valid = (order.size() == n);
+    if (order_valid) {
+        std::vector<uint8_t> seen(n, 0);
+        for (uint32_t k : order) {
+            if (k >= n || seen[k]) { order_valid = false; break; }
+            seen[k] = 1;
+        }
+    }
+    if (!order_valid) {
+        fallback_order.resize(n);
+        std::iota(fallback_order.begin(), fallback_order.end(), 0u);
+        ord = &fallback_order;
+    }
+
+    // Tier 0 (VRAM): hottest slabs first with tail-packing to minimize remaining VRAM slack/fragmentation.
+    if (vram_budget >= total) {
+        std::fill(out_tier.begin(), out_tier.end(), 0);
+        s.vram_bytes = total;
+        s.vram_count = static_cast<int>(n);
+    } else if (vram_budget >= min_nonzero || has_zero_slab) {
+        for (uint32_t k : *ord) {
+            const uint64_t b = slab_bytes[k];
+            if (b == 0) {
+                out_tier[k] = 0;
+                ++s.vram_count;
+                continue;
+            }
+            if (s.vram_bytes + b > vram_budget) {
+                if (!has_zero_slab && (vram_budget - s.vram_bytes) < min_nonzero) break;
+                continue;  // tail-pack smaller hot slabs into remaining VRAM headroom
+            }
+            out_tier[k] = 0;
+            s.vram_bytes += b;
+            ++s.vram_count;
+        }
+    }
+
+    // Tier 1 (pinned DDR5 RAM) & optional Tier 2 (Read-Only SSD, 0 B writes).
+    const uint64_t non_vram_bytes = total - s.vram_bytes;
+    if (!allow_ro_ssd || pinned_ram_cap == 0 || non_vram_bytes <= pinned_ram_cap) {
+        s.host_bytes = non_vram_bytes;
+        s.host_count = static_cast<int>(n) - s.vram_count;
+        return s;
+    }
+
+    for (uint32_t k : *ord) {
+        if (out_tier[k] == 0) continue;
+        const uint64_t b = slab_bytes[k];
+        if (s.host_bytes + b <= pinned_ram_cap) {
+            out_tier[k] = 1;
+            s.host_bytes += b;
+            ++s.host_count;
+        } else {
+            out_tier[k] = 2;
+            s.ssd_bytes += b;
+            s.max_ssd_slab_bytes = std::max<uint64_t>(s.max_ssd_slab_bytes, b);
+            ++s.ssd_count;
+        }
+    }
+    return s;
+}
 
 std::string describe_profile(const Q4File& f) {
     std::string r;

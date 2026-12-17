@@ -1,5 +1,6 @@
 // src/quant/dispatch.cpp - kernel lookup: the best kernel of an arithmetic contract that this CPU can run.
 // PR #19 Lane 03 / Pack 4 Lane 9: zero-allocation Zen 5 AVX-512 selection, safe ISA/contract fallback, null/cap guards.
+// R46 Stream 3: O(1) immutable direct-indexed lookup table + zero hot-path std::getenv on satisfied AVX-512 CPUs.
 #include <cstdlib>
 #include <cstring>
 
@@ -11,6 +12,9 @@ namespace strata::quant {
 namespace {
 
 constexpr int kMaxK = 32;
+constexpr int kTypeLutSize = 48;   // covers ggml dense types F32(0)..Q2_0(42); out-of-range falls back cleanly
+constexpr int kArithLutSize = 4;   // Generic(0)..Neon(3)
+constexpr int kIsaLutSize = 5;     // Scalar(0)..Avx512(4)
 
 // Strictly opt-in environment switches (default OFF -> exact baseline behavior, Delta-KLD = 0).
 inline bool env_flag_enabled(const char* name) noexcept {
@@ -82,7 +86,9 @@ int gather(const T (&tables)[N], Type t, Arith a, const K** out, int cap, Type K
 
 template <typename K, typename T, int N>
 const K* select_best(const T (&tables)[N], Type t, Arith a, Isa max_isa, Type K::*field) noexcept {
-    const bool strict_vnni = (max_isa == Isa::Avx512) && strict_zen5_avx512_enabled();
+    const Caps& c = caps();
+    const bool avx512_strict_ok = c.avx512 && c.avx512_vnni && c.avx2 && c.bmi2;
+    const bool strict_vnni = (max_isa == Isa::Avx512) && !avx512_strict_ok && strict_zen5_avx512_enabled();
     const K* best = nullptr;
     for (const T& tb : tables) {
         if (tb.v == nullptr || tb.n <= 0) continue;
@@ -100,6 +106,80 @@ const K* select_best(const T (&tables)[N], Type t, Arith a, Isa max_isa, Type K:
     return best;
 }
 
+template <typename K, typename T, int N>
+void populate_lut(const T (&tables)[N], const K* (&lut)[kTypeLutSize][kArithLutSize][kIsaLutSize], Type K::*field) noexcept {
+    for (const T& tb : tables) {
+        if (tb.v == nullptr || tb.n <= 0) continue;
+        for (int i = 0; i < tb.n; ++i) {
+            const K& k = tb.v[i];
+            if (k.fn == nullptr || !isa_ok(k.isa)) continue;
+            const int ti = static_cast<int>(k.*field);
+            const int ai = static_cast<int>(k.arith);
+            const int ki = static_cast<int>(k.isa);
+            if (ti < 0 || ti >= kTypeLutSize || ai < 0 || ai >= kArithLutSize || ki < 0 || ki >= kIsaLutSize) continue;
+            for (int max_i = ki; max_i < kIsaLutSize; ++max_i) {
+                if (lut[ti][ai][max_i] == nullptr || ki > static_cast<int>(lut[ti][ai][max_i]->isa)) {
+                    lut[ti][ai][max_i] = &k;
+                }
+            }
+        }
+    }
+}
+
+// Purely derived from immutable compile-time kernel tables and immutable CPU caps() (zero std::getenv cached).
+struct DispatchCache {
+    const DotKernel* dot[kTypeLutSize][kArithLutSize][kIsaLutSize]{};
+    const DotX4Kernel* dot_x4[kTypeLutSize][kArithLutSize][kIsaLutSize]{};
+    const ActKernel* act[kTypeLutSize][kArithLutSize][kIsaLutSize]{};
+    bool avx512_strict_satisfied = false;
+};
+
+#if defined(__GNUC__)
+[[gnu::noinline, gnu::cold]]
+#endif
+DispatchCache build_dispatch_cache() noexcept {
+    DispatchCache cache{};
+    const Caps& c = caps();
+    cache.avx512_strict_satisfied = c.avx512 && c.avx512_vnni && c.avx2 && c.bmi2;
+    const DotTable dot_tables[] = {
+#ifdef STRATA_QUANT_X86_TIERS
+        avx512_dot_table(), avx2_dot_table(), avx_dot_table(),
+#endif
+#ifdef STRATA_QUANT_ARM_TIERS
+        neon_dot_table(),
+#endif
+        generic_dot_table(),
+    };
+    populate_lut(dot_tables, cache.dot, &DotKernel::weight);
+#ifdef STRATA_QUANT_X86_TIERS
+    const DotX4Table x4_tables[] = {avx512_dot_x4_table(), avx2_dot_x4_table()};
+    populate_lut(x4_tables, cache.dot_x4, &DotX4Kernel::weight);
+#endif
+    const ActTable act_tables[] = {
+#ifdef STRATA_QUANT_X86_TIERS
+        avx512_act_table(), avx2_act_table(), avx_act_table(),
+#endif
+#ifdef STRATA_QUANT_ARM_TIERS
+        neon_act_table(),
+#endif
+        generic_act_table(),
+    };
+    populate_lut(act_tables, cache.act, &ActKernel::act);
+    return cache;
+}
+
+inline const DispatchCache& dispatch_cache() noexcept {
+    static const DispatchCache cache = build_dispatch_cache();
+    return cache;
+}
+
+inline int effective_isa_idx(Isa max_isa, bool avx512_strict_satisfied) noexcept {
+    if (max_isa == Isa::Avx512 && !avx512_strict_satisfied && strict_zen5_avx512_enabled()) {
+        return static_cast<int>(Isa::Avx2);
+    }
+    return static_cast<int>(max_isa);
+}
+
 int collect_dots(Type w, Arith a, const DotKernel** out, int cap) noexcept {
     // Widest hardware tables listed first for deterministic preference and zero truncation risk.
     const DotTable tables[] = {
@@ -115,6 +195,13 @@ int collect_dots(Type w, Arith a, const DotKernel** out, int cap) noexcept {
 }
 
 const DotKernel* select_dot_for_arith(Type w, Arith a, Isa max_isa) noexcept {
+    const DispatchCache& cache = dispatch_cache();
+    const int ti = static_cast<int>(w);
+    const int ai = static_cast<int>(a);
+    const int ii = effective_isa_idx(max_isa, cache.avx512_strict_satisfied);
+    if (ti >= 0 && ti < kTypeLutSize && ai >= 0 && ai < kArithLutSize && ii >= 0 && ii < kIsaLutSize) [[likely]] {
+        return cache.dot[ti][ai][ii];
+    }
     const DotTable tables[] = {
 #ifdef STRATA_QUANT_X86_TIERS
         avx512_dot_table(), avx2_dot_table(), avx_dot_table(),
@@ -128,6 +215,13 @@ const DotKernel* select_dot_for_arith(Type w, Arith a, Isa max_isa) noexcept {
 }
 
 const ActKernel* select_act_for_arith(Type act, Arith a, Isa max_isa) noexcept {
+    const DispatchCache& cache = dispatch_cache();
+    const int ti = static_cast<int>(act);
+    const int ai = static_cast<int>(a);
+    const int ii = effective_isa_idx(max_isa, cache.avx512_strict_satisfied);
+    if (ti >= 0 && ti < kTypeLutSize && ai >= 0 && ai < kArithLutSize && ii >= 0 && ii < kIsaLutSize) [[likely]] {
+        return cache.act[ti][ai][ii];
+    }
     const ActTable tables[] = {
 #ifdef STRATA_QUANT_X86_TIERS
         avx512_act_table(), avx2_act_table(), avx_act_table(),
@@ -159,6 +253,13 @@ const DotKernel* dot_kernel(Type w, Arith a) noexcept { return dot_kernel(w, a, 
 const DotX4Kernel* dot_x4_kernel(Type w, Arith a, Isa max_isa) noexcept {
     if (dot_x4_disabled()) return nullptr;
 #ifdef STRATA_QUANT_X86_TIERS
+    const DispatchCache& cache = dispatch_cache();
+    const int ti = static_cast<int>(w);
+    const int ai = static_cast<int>(a);
+    const int ii = effective_isa_idx(max_isa, cache.avx512_strict_satisfied);
+    if (ti >= 0 && ti < kTypeLutSize && ai >= 0 && ai < kArithLutSize && ii >= 0 && ii < kIsaLutSize) [[likely]] {
+        return cache.dot_x4[ti][ai][ii];
+    }
     const DotX4Table tables[] = {avx512_dot_x4_table(), avx2_dot_x4_table()};
     return select_best(tables, w, a, max_isa, &DotX4Kernel::weight);
 #else

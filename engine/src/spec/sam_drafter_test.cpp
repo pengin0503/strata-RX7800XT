@@ -5,6 +5,7 @@
 #include "strata/spec/drafter_policy_rx7800xt.hpp"
 #include "strata/spec/suffix_drafter.hpp"
 
+#include <climits>
 #include <cstdio>
 #include <cstdlib>
 #include <random>
@@ -223,6 +224,56 @@ int main() {
         setenv("STRATA_SAM_MAX_TOKENS", "8192", 1);
         CHECK(SamDrafter::env_max_tokens() == 8192);
         unsetenv("STRATA_SAM_MAX_TOKENS");
+    }
+
+    // R46 Stream 6: flat open-addressed overflow table, 64B cache-line State layout,
+    // extreme int32_t token IDs, multi-resize growth, and overflow state cloning/redirection.
+    {
+        if constexpr (sizeof(void*) == 8) {
+            static_assert(sizeof(SamDrafter::State) == 64, "SamDrafter::State must fit in one 64B cache line");
+        }
+        SamDrafter sam(1024, 4096);
+        std::vector<int32_t> seq;
+        // Force root state (0) and repeated hub states to overflow past kInlineCap=4 and trigger multiple resizes (>80 edges),
+        // including boundary int32_t keys (INT32_MIN, -1, 0, INT32_MAX) that must never collide with empty sentinel v=-1.
+        const int32_t hub = INT32_MIN;
+        const int32_t specials[] = {INT32_MIN, -1, 0, 1, INT32_MAX, -42, 42};
+        for (int i = 0; i < 96; ++i) {
+            const int32_t tok = (i < 7) ? specials[i] : (10000 + i * 17);
+            seq.push_back(hub);
+            seq.push_back(tok);
+            seq.push_back(20000 + i);
+        }
+        // Repeat a pattern through an overflowed hub state to trigger clone + redirect_edge on overflow tables.
+        seq.push_back(hub);
+        seq.push_back(INT32_MAX);
+        sam.append(seq.data(), seq.size());
+        CHECK(sam.match_len() >= 2);
+        const auto d = sam.draft(3);
+        CHECK(!d.empty() && d[0] == 20004);
+
+        // Verify direct State copy & move semantics on an overflowed table.
+        SamDrafter::State st;
+        for (int i = 0; i < 40; ++i) {
+            const int32_t k = (i == 0) ? INT32_MIN : (i == 1 ? -1 : (i == 2 ? INT32_MAX : i * 31));
+            CHECK(st.emplace_edge(k, i) == -1);
+        }
+        CHECK(st.find_edge(INT32_MIN) == 0);
+        CHECK(st.find_edge(-1) == 1);
+        CHECK(st.find_edge(INT32_MAX) == 2);
+        CHECK(st.redirect_edge(INT32_MAX, 2, 777));
+        CHECK(!st.redirect_edge(INT32_MAX, 2, 888));
+        SamDrafter::State copied(st);
+        CHECK(copied.find_edge(INT32_MIN) == 0 && copied.find_edge(-1) == 1 && copied.find_edge(INT32_MAX) == 777);
+        SamDrafter::State moved(std::move(copied));
+        CHECK(moved.find_edge(INT32_MAX) == 777 && moved.find_edge(39 * 31) == 39 && copied.find_edge(39 * 31) == -1);
+
+        // Verify swift_sam_hybrid_skip_min_active matches swift_sam_hybrid_skip_min when enabled.
+        setenv("STRATA_SWIFT_SAM_HYBRID", "1", 1);
+        setenv("STRATA_SWIFT_SAM_HYBRID_SKIP_MIN", "7", 1);
+        CHECK(swift_sam_hybrid_skip_min(false) == 7 && swift_sam_hybrid_skip_min_active(false) == 7);
+        unsetenv("STRATA_SWIFT_SAM_HYBRID");
+        unsetenv("STRATA_SWIFT_SAM_HYBRID_SKIP_MIN");
     }
 
     if (g_fails == 0) std::printf("sam_drafter_test: OK\n");

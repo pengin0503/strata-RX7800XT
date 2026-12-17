@@ -29,11 +29,8 @@ namespace strata::q4lite {
 __global__ void __launch_bounds__(128, 4) count_route_kernel(const int* __restrict__ ridx, int n_pairs, int base, int n_exp, float* __restrict__ cnt) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n_pairs) return;
-#if defined(__HIP_PLATFORM_AMD__)
-    const int e = __builtin_nontemporal_load(ridx + i);
-#else
+    // MALL-preserving cached load (avoid slc=1 nontemporal bypass on RDNA3 gfx1101).
     const int e = ridx[i];
-#endif
     if (e >= 0 && e < n_exp) atomicAdd(cnt + base + e, 1.0f);
 }
 

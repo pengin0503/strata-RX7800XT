@@ -56,6 +56,8 @@ public:
     static bool shelf_index_from_env() noexcept;
     /// Dynamic check for `STRATA_SWIFT_SAM_HYBRID` (never static-const cached, never presence-only).
     static bool swift_sam_hybrid_from_env() noexcept;
+    /// Dynamic check for `STRATA_SUFFIX_PREFILL_OVERLAP` (default OFF, shelf 67a74ad5-style chunked prompt ingest).
+    static bool prefill_overlap_from_env() noexcept;
     size_t index_bytes() const { return (table_.capacity() + previous_.capacity()) * sizeof(uint32_t) + auto_sam_.capacity() * sizeof(AutoPair) +
             (shelf2_.capacity() + shelf4_.capacity()) * sizeof(ShelfBucket); }
 
@@ -63,6 +65,12 @@ public:
     /// Begin a request from validated IDs. Reuse only an exact common prefix; a
     /// short edited tail can be undone on the default index. Never index pending drafts.
     void set_prompt(const std::vector<int64_t>& ids);
+    /// Incrementally ingest up to `budget` prompt tokens from `ids[0..prefix_len)` during
+    /// chunked prefill (adapted from kusuriya-labs/shelf 67a74ad5). Calling this across
+    /// monotonically growing prefixes and finishing with `set_prompt(ids)` produces the
+    /// exact same index state and proposals as a single bulk `set_prompt(ids)`.
+    size_t ingest_prompt_prefix(const int64_t* ids, size_t prefix_len,
+                                size_t budget = static_cast<size_t>(-1));
     /// Add tokens to the history (the prompt, then every accepted token).
     void append(const int32_t* tokens, size_t n);
     void append(int32_t token) { append(&token, 1); }
@@ -124,6 +132,7 @@ private:
     bool periodic_ = false;
     bool shelf_probe_ = false;
     bool shelf_repeat_noted_ = false;
+    bool prompt_prefix_active_ = false;
     size_t mask_ = 0;
     int last_match_ = 0;
     int last_source_ = 0;

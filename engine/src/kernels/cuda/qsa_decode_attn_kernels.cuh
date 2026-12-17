@@ -37,6 +37,37 @@ template <bool DPP = false> __device__ __forceinline__ float warp_max_x(float v)
 __device__ __forceinline__ float warp_sum(float v) { return strata::core::wave32_reduce_sum_f32(v); }
 __device__ __forceinline__ float warp_max(float v) { return strata::core::wave32_reduce_max_f32(v); }
 
+// 5-step Wave32 lane-0 sum reduction (bit-exact with warp_sum at lane 0: 16 -> 8 -> 4 -> 2 -> 1).
+// On gfx1101/RDNA3 Wave32, delegates to in-register v_permlanex16_b32 + DPP row_xmask (bound_ctrl=true);
+// on CUDA/Wave64 fallbacks, uses 5-step __shfl_down_sync / __shfl_down.
+__device__ __forceinline__ float warp_sum_down(float v) {
+#if STRATA_HIP_DEVICE_WAVE32
+    return strata::core::wave32_reduce_sum_f32(v);
+#elif defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
+    v += __shfl_down(v, 16, 32);
+    v += __shfl_down(v, 8, 32);
+    v += __shfl_down(v, 4, 32);
+    v += __shfl_down(v, 2, 32);
+    v += __shfl_down(v, 1, 32);
+    return v;
+#else
+    v += __shfl_down_sync(0xffffffffu, v, 16, 32);
+    v += __shfl_down_sync(0xffffffffu, v, 8, 32);
+    v += __shfl_down_sync(0xffffffffu, v, 4, 32);
+    v += __shfl_down_sync(0xffffffffu, v, 2, 32);
+    v += __shfl_down_sync(0xffffffffu, v, 1, 32);
+    return v;
+#endif
+}
+
+__device__ __forceinline__ float wave32_broadcast_lane0_f32(float v) {
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
+    return __shfl(v, 0, 32);
+#else
+    return __shfl_sync(0xffffffffu, v, 0, 32);
+#endif
+}
+
 // STRATA_QSA_DECODE_PERMLANE used to compile two identical butterflies:
 // shfl_x already performs the Wave32 cross-half permutation at M=16.
 // Keep a single specialization and the same CUDA/Wave64 fallbacks.
@@ -368,6 +399,7 @@ __device__ __forceinline__ void stage_q_and_srow(const float* __restrict__ q, co
     if ((HD % 4 == 0) && ((reinterpret_cast<uintptr_t>(q_kvh) & 15u) == 0u)) {
         const float4* q4 = reinterpret_cast<const float4*>(q_kvh);
         constexpr int kHd4 = HD / 4;
+#pragma unroll
         for (int i4 = t; i4 < G * kHd4; i4 += THREADS) {
             const int h = i4 / kHd4;
             const int d = (i4 - h * kHd4) * 4;
@@ -421,9 +453,9 @@ __device__ __forceinline__ void attn_chunk_body(const float* __restrict__ q, Qsa
     part_acc += (size_t) blockIdx.z * (size_t) scratch_stride;
     part_m += (size_t) blockIdx.z * (size_t) scratch_stride;
     part_l += (size_t) blockIdx.z * (size_t) scratch_stride;
-    __shared__ __align__(16) float sq[G][HD];     // 12 KB: this KV head's query heads
-    __shared__ __align__(16) float sp[G][CHUNK + 1];            // +1 stride eliminates 12-way LDS bank conflicts on score writes
-    __shared__ __align__(16) long long srow[CHUNK];             // pool row of each cell (page, kv head, slot)
+    __shared__ alignas(16) float sq[G][HD];     // 12 KB: this KV head's query heads
+    __shared__ alignas(16) float sp[G][CHUNK + 1];            // +1 stride eliminates 12-way LDS bank conflicts on score writes
+    __shared__ alignas(16) long long srow[CHUNK];             // pool row of each cell (page, kv head, slot)
     static_assert(sizeof(sq) + sizeof(sp) + sizeof(srow) <= kGfx1101MaxLdsBytes,
                   "qsa_decode_attn chunk LDS exceeds gfx1101 64 KB/CU");
     const int n_ids = __ldg(step + kStepWidth);
@@ -528,9 +560,9 @@ __global__ void STRATA_QSA_ATTN_LAUNCH_BOUNDS(THREADS, 2) attn_chunk_q8_v3_kerne
     part_acc += (size_t) blockIdx.z * (size_t) scratch_stride;
     part_m += (size_t) blockIdx.z * (size_t) scratch_stride;
     part_l += (size_t) blockIdx.z * (size_t) scratch_stride;
-    __shared__ __align__(16) float sq[G][HD];
-    __shared__ __align__(16) float spt[CHUNK][G];   // cell-major: one cell's 12 heads are 3 float4
-    __shared__ __align__(16) long long srow[CHUNK];
+    __shared__ alignas(16) float sq[G][HD];
+    __shared__ alignas(16) float spt[CHUNK][G];   // cell-major: one cell's 12 heads are 3 float4
+    __shared__ alignas(16) long long srow[CHUNK];
     static_assert(sizeof(sq) + sizeof(spt) + sizeof(srow) <= kGfx1101MaxLdsBytes,
                   "attn_chunk_q8_v3_kernel LDS exceeds gfx1101 64 KB/CU");
     const int n_ids = __ldg(step + kStepWidth);
@@ -580,7 +612,7 @@ __global__ void STRATA_QSA_ATTN_LAUNCH_BOUNDS(THREADS, 2) attn_chunk_q8_v3_kerne
         const float eb = (lane + 32 < n_here && srow[lane + 32] >= 0) ? safe_expf_fast(b - m) : 0.0f;
         spt[lane][h] = ea;
         spt[lane + 32][h] = eb;
-        const float l = warp_sum(ea + eb);
+        const float l = warp_sum_down(ea + eb);
         if (lane == 0) { part_m[slot * G + h] = isfinite(m) ? m : -FLT_MAX; part_l[slot * G + h] = isfinite(l) ? l : 0.0f; }
     }
     STRATA_HIP_LDS_BARRIER();
@@ -626,9 +658,9 @@ __device__ __forceinline__ void attn_chunk_pre75_body(const float* __restrict__ 
     part_acc += (size_t) blockIdx.z * (size_t) scratch_stride;
     part_m += (size_t) blockIdx.z * (size_t) scratch_stride;
     part_l += (size_t) blockIdx.z * (size_t) scratch_stride;
-    __shared__ __align__(16) float sq[G][HD];     // 12 KB: this KV head's query heads (dead once the scores are done)
-    __shared__ __align__(16) float sp[G][CHUNK + 1];            // +1 stride eliminates 12-way LDS bank conflicts on score writes
-    __shared__ __align__(16) long long srow[CHUNK];             // pool row of each cell (page, kv head, slot)
+    __shared__ alignas(16) float sq[G][HD];     // 12 KB: this KV head's query heads (dead once the scores are done)
+    __shared__ alignas(16) float sp[G][CHUNK + 1];            // +1 stride eliminates 12-way LDS bank conflicts on score writes
+    __shared__ alignas(16) long long srow[CHUNK];             // pool row of each cell (page, kv head, slot)
     static_assert(sizeof(sq) + sizeof(sp) + sizeof(srow) <= kGfx1101MaxLdsBytes,
                   "qsa_decode_attn chunk LDS exceeds gfx1101 64 KB/CU");
     // probabilities, cell-major: the value loop reads one cell's 12 as three float4.  They are first written after the
@@ -722,7 +754,7 @@ __device__ __forceinline__ void attn_chunk_pre75_body(const float* __restrict__ 
         const float eb = valid_b ? safe_expf_fast(b - m) : 0.0f;
         spt[lane][h] = ea;
         spt[lane + 32][h] = eb;
-        const float l = warp_sum_x<DPP_>(ea + eb);
+        const float l = warp_sum_down(ea + eb);
         if (lane == 0) { part_m[slot * G + h] = isfinite(m) ? m : -FLT_MAX; part_l[slot * G + h] = isfinite(l) ? l : 0.0f; }
     }
     STRATA_HIP_LDS_BARRIER();

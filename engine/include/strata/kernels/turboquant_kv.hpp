@@ -1,9 +1,11 @@
 #ifndef STRATA_KERNELS_TURBOQUANT_KV_HPP
 #define STRATA_KERNELS_TURBOQUANT_KV_HPP
 // engine/include/strata/kernels/turboquant_kv.hpp
-// PR #14 Package E2: TurboQuant 3.5-bit KV Cache Compression Prototype (C++17 Header-Only)
+// PR #14 Package E2 + R47 Stream D: TurboQuant 3.5-bit KV Cache Compression
 // Target: Qwen4-35B-A3B (10 QSA layers, 2 KV heads, head_dim = 256) on single RX 7800 XT (gfx1101)
 //
+// Ported RDNA3 Wave32 Register-Butterfly FWHT (Stages 0..4 via safe Wave32 DPP bound_ctrl=true
+// & __shfl_xor; Stages 5..7 via 16B-aligned __shared__ with zero LDS bank conflicts).
 // Strictly opt-in (default OFF via STRATA_TURBOQUANT_KV=1), zero `ink_*` modifications.
 
 #include "strata/common/rx7800xt_env_guard.hpp"
@@ -16,8 +18,10 @@
 
 #if defined(__HIPCC__) || defined(__CUDACC__)
 #define STRATA_TQ_HD __host__ __device__
+#define STRATA_TQ_DEV __device__ __forceinline__
 #else
 #define STRATA_TQ_HD
+#define STRATA_TQ_DEV inline
 #endif
 
 namespace strata {
@@ -53,6 +57,8 @@ inline TurboQuantConfig turboquant_config_from_env() noexcept {
 // Architecture & Capacity Constants (Qwen4-35B-A3B / RX 7800 XT gfx1101)
 // -----------------------------------------------------------------------------
 constexpr int kHeadDim = 256;
+constexpr int kWave32Size = 32;
+constexpr int kLdsBanks = 32;
 constexpr int kQwen4QsaLayers = 10;
 constexpr int kQwen4KvHeads = 2;
 constexpr uint64_t kContext1M = 1048576ULL;
@@ -189,6 +195,157 @@ STRATA_TQ_HD inline void fwht256_inplace(float* x) noexcept {
     for (int i = 0; i < kHeadDim; ++i) x[i] *= kInvSqrtHeadDim;
 }
 
+// -----------------------------------------------------------------------------
+// RDNA3 Wave32 Register-Butterfly FWHT & Safe DPP Primitives (bound_ctrl=true)
+// Stages 0..4 (stride 1, 2, 4, 8, 16): intra-wave VGPR butterfly (zero LDS)
+// Stages 5..7 (stride 32, 64, 128): 16B-aligned __shared__ (zero bank conflicts)
+// -----------------------------------------------------------------------------
+
+#if defined(__HIP_DEVICE_COMPILE__) || defined(__CUDA_ARCH__)
+
+template <int Stride>
+STRATA_TQ_DEV float wave32_xor_exchange(float val) noexcept {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN_WAVEFRONT_SIZE) && (__AMDGCN_WAVEFRONT_SIZE == 32)
+    // Safe RDNA3 DPP quad-perm for stride=1 (0xB1) and stride=2 (0x4E) with bound_ctrl=true.
+    if constexpr (Stride == 1) {
+        const int bits = __float_as_int(val);
+        return __int_as_float(__builtin_amdgcn_mov_dpp(bits, 0xB1, 0xF, 0xF, true));
+    } else if constexpr (Stride == 2) {
+        const int bits = __float_as_int(val);
+        return __int_as_float(__builtin_amdgcn_mov_dpp(bits, 0x4E, 0xF, 0xF, true));
+    } else {
+        return __shfl_xor(val, Stride, kWave32Size);
+    }
+#elif defined(__HIP_DEVICE_COMPILE__)
+    return __shfl_xor(val, Stride, kWave32Size);
+#else
+    return __shfl_xor_sync(0xFFFFFFFFu, val, Stride, kWave32Size);
+#endif
+}
+
+template <int Stride>
+STRATA_TQ_DEV float wave32_butterfly_stage(float val, int lane) noexcept {
+    const float partner = wave32_xor_exchange<Stride>(val);
+    return ((lane & Stride) != 0) ? (partner - val) : (val + partner);
+}
+
+STRATA_TQ_DEV float wave32_dpp_reduce_sum(float val) noexcept {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN_WAVEFRONT_SIZE) && (__AMDGCN_WAVEFRONT_SIZE == 32)
+    // Safe DPP butterfly reduction with bound_ctrl=true (inactive lanes zero-filled, never undefined).
+    val += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(val), 0xB1, 0xF, 0xF, true));
+    val += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(val), 0x4E, 0xF, 0xF, true));
+    val += __shfl_xor(val, 4, kWave32Size);
+    val += __shfl_xor(val, 8, kWave32Size);
+    val += __shfl_xor(val, 16, kWave32Size);
+    return val;
+#elif defined(__HIP_DEVICE_COMPILE__)
+    val += __shfl_xor(val, 1, kWave32Size);
+    val += __shfl_xor(val, 2, kWave32Size);
+    val += __shfl_xor(val, 4, kWave32Size);
+    val += __shfl_xor(val, 8, kWave32Size);
+    val += __shfl_xor(val, 16, kWave32Size);
+    return val;
+#else
+    val += __shfl_xor_sync(0xFFFFFFFFu, val, 1, kWave32Size);
+    val += __shfl_xor_sync(0xFFFFFFFFu, val, 2, kWave32Size);
+    val += __shfl_xor_sync(0xFFFFFFFFu, val, 4, kWave32Size);
+    val += __shfl_xor_sync(0xFFFFFFFFu, val, 8, kWave32Size);
+    val += __shfl_xor_sync(0xFFFFFFFFu, val, 16, kWave32Size);
+    return val;
+#endif
+}
+
+// Wave32 Register-Butterfly FWHT for Dim in {64, 128, 256} (1 element per thread, Dim threads/block).
+// `smem` must be 16B-aligned (__shared__ __align__(16) float smem[Dim]).
+// Because inter-wave strides (32, 64, 128) are multiples of 32 LDS banks,
+// lanes 0..31 within each Wave32 map bijectively to banks 0..31 -> ZERO bank conflicts.
+template <int Dim>
+STRATA_TQ_DEV float fwht_wave32_device(float val, float* smem, int tid) noexcept {
+    static_assert(Dim == 64 || Dim == 128 || Dim == 256,
+                  "fwht_wave32_device supports Dim = 64, 128, 256");
+    const int lane = tid & (kWave32Size - 1);
+
+    // Stages 0..4: intra-wave register butterfly (zero LDS traffic)
+    val = wave32_butterfly_stage<1>(val, lane);
+    val = wave32_butterfly_stage<2>(val, lane);
+    val = wave32_butterfly_stage<4>(val, lane);
+    val = wave32_butterfly_stage<8>(val, lane);
+    val = wave32_butterfly_stage<16>(val, lane);
+
+    // Stages 5..7: inter-wave butterfly via 16B-aligned __shared__ (zero bank conflicts)
+    for (int stride = kWave32Size; stride < Dim; stride <<= 1) {
+        smem[tid] = val;
+        __syncthreads();
+        const float partner = smem[tid ^ stride];
+        __syncthreads();
+        val = ((tid & stride) != 0) ? (partner - val) : (val + partner);
+    }
+
+    const float inv_sqrt_d = (Dim == 256) ? 0.0625f : ((Dim == 64) ? 0.125f : 0.08838834764831845f);
+    return val * inv_sqrt_d;
+}
+
+STRATA_TQ_DEV float rwht256_forward_wave32_device(
+    float val,
+    float* smem,
+    int tid,
+    uint32_t seed1 = kRotSeed1,
+    uint32_t seed2 = kRotSeed2) noexcept {
+    val *= det_sign(seed1, tid);
+    val = fwht_wave32_device<kHeadDim>(val, smem, tid);
+    val *= det_sign(seed2, tid);
+    val = fwht_wave32_device<kHeadDim>(val, smem, tid);
+    return val;
+}
+
+STRATA_TQ_DEV float rwht256_inverse_wave32_device(
+    float val,
+    float* smem,
+    int tid,
+    uint32_t seed1 = kRotSeed1,
+    uint32_t seed2 = kRotSeed2) noexcept {
+    val = fwht_wave32_device<kHeadDim>(val, smem, tid);
+    val *= det_sign(seed2, tid);
+    val = fwht_wave32_device<kHeadDim>(val, smem, tid);
+    val *= det_sign(seed1, tid);
+    return val;
+}
+
+#endif  // defined(__HIP_DEVICE_COMPILE__) || defined(__CUDA_ARCH__)
+
+// Host-verifiable exact Wave32 Register-Butterfly FWHT simulator (d = 64, 128, 256).
+// Mirrors the exact Stages 0..4 intra-wave XOR butterfly + Stages 5..7 inter-wave LDS butterfly.
+inline bool fwht_wave32_register_butterfly_sim(float* x, int dim) noexcept {
+    if (!x || (dim != 64 && dim != 128 && dim != 256)) return false;
+    alignas(16) float regs[256];
+    alignas(16) float scratch[256];
+    for (int tid = 0; tid < dim; ++tid) regs[tid] = x[tid];
+
+    // Stages 0..4: intra-wave XOR butterfly (stride 1, 2, 4, 8, 16)
+    for (int stride = 1; stride < kWave32Size; stride <<= 1) {
+        for (int tid = 0; tid < dim; ++tid) {
+            const float v = regs[tid];
+            const float partner = regs[tid ^ stride];
+            scratch[tid] = ((tid & stride) != 0) ? (partner - v) : (v + partner);
+        }
+        for (int tid = 0; tid < dim; ++tid) regs[tid] = scratch[tid];
+    }
+
+    // Stages 5..7: inter-wave 16B-aligned LDS butterfly (stride 32, 64, 128)
+    for (int stride = kWave32Size; stride < dim; stride <<= 1) {
+        for (int tid = 0; tid < dim; ++tid) {
+            const float v = regs[tid];
+            const float partner = regs[tid ^ stride];
+            scratch[tid] = ((tid & stride) != 0) ? (partner - v) : (v + partner);
+        }
+        for (int tid = 0; tid < dim; ++tid) regs[tid] = scratch[tid];
+    }
+
+    const float inv_sqrt_d = 1.0f / std::sqrt(static_cast<float>(dim));
+    for (int tid = 0; tid < dim; ++tid) x[tid] = regs[tid] * inv_sqrt_d;
+    return true;
+}
+
 // Forward orthogonal rotation: y = H * D2 * H * D1 * x
 STRATA_TQ_HD inline void rwht256_forward(
     const float* in,
@@ -286,6 +443,117 @@ struct PreparedQuery256 {
     float q_rot[kHeadDim];
     float q_qjl[kHeadDim];
 };
+
+// -----------------------------------------------------------------------------
+// RDNA3 HIP / CUDA Wave32 Kernels (Strictly opt-in via STRATA_TURBOQUANT_KV)
+// -----------------------------------------------------------------------------
+#if defined(__HIPCC__) || defined(__CUDACC__)
+
+__global__ void turboquant_fwht256_wave32_kernel(
+    const float* __restrict__ src,
+    float* __restrict__ dst,
+    int n_vectors) {
+    const int vec_idx = static_cast<int>(blockIdx.x);
+    if (vec_idx >= n_vectors) return;
+    const int tid = static_cast<int>(threadIdx.x);
+    __shared__ __align__(16) float s_fwht[kHeadDim];
+    const float v = src[vec_idx * kHeadDim + tid];
+    dst[vec_idx * kHeadDim + tid] = fwht_wave32_device<kHeadDim>(v, s_fwht, tid);
+}
+
+__global__ void turboquant_quantize_k256_wave32_kernel(
+    const float* __restrict__ src_k,
+    QuantizedKey256* __restrict__ dst_k,
+    int n_vectors) {
+    const int vec_idx = static_cast<int>(blockIdx.x);
+    if (vec_idx >= n_vectors) return;
+    const int tid = static_cast<int>(threadIdx.x);
+    const int wave_id = tid / kWave32Size;
+    const int lane_id = tid & (kWave32Size - 1);
+
+    __shared__ __align__(16) float s_fwht[kHeadDim];
+    __shared__ __align__(16) float s_wave_sums[kHeadDim / kWave32Size];
+    __shared__ __align__(16) uint8_t s_codes[kHeadDim];
+    __shared__ __align__(16) uint8_t s_signs[kHeadDim];
+
+    const float k_rot = rwht256_forward_wave32_device(
+        src_k[vec_idx * kHeadDim + tid], s_fwht, tid);
+
+    // L2 norm via safe Wave32 DPP reduction + 16B-aligned cross-wave LDS reduction
+    const float w_sq = wave32_dpp_reduce_sum(k_rot * k_rot);
+    if (lane_id == 0) s_wave_sums[wave_id] = w_sq;
+    __syncthreads();
+    float k_norm_sq = 0.0f;
+    for (int w = 0; w < kHeadDim / kWave32Size; ++w) k_norm_sq += s_wave_sums[w];
+    const float k_norm = sqrtf(k_norm_sq);
+
+    if (k_norm <= 1e-12f) {
+        if (tid == 0) std::memset(&dst_k[vec_idx], 0, sizeof(QuantizedKey256));
+        return;
+    }
+
+    const uint16_t k_norm_h = fp32_to_fp16(k_norm);
+    const float k_norm_q = fp16_to_fp32(k_norm_h);
+    const float inv_sigma = (k_norm_q > 1e-12f) ? (kSqrtHeadDim / k_norm_q) : 0.0f;
+    const float sigma = k_norm_q * kInvSqrtHeadDim;
+
+    const uint8_t code = quantize_lloyd_max_3bit(k_rot * inv_sigma);
+    s_codes[tid] = code;
+    const float residual = k_rot - kLloydMax3Centroids[code] * sigma;
+
+    const float rw_sq = wave32_dpp_reduce_sum(residual * residual);
+    if (lane_id == 0) s_wave_sums[wave_id] = rw_sq;
+    __syncthreads();
+    float r_norm_sq = 0.0f;
+    for (int w = 0; w < kHeadDim / kWave32Size; ++w) r_norm_sq += s_wave_sums[w];
+
+    const float r_proj = rwht256_forward_wave32_device(
+        residual, s_fwht, tid, kQjlSeed1, kQjlSeed2) * kSqrtHeadDim;
+    s_signs[tid] = (r_proj >= 0.0f) ? 1u : 0u;
+    __syncthreads();
+
+    // Bank-conflict-free 3-bit packing (32 threads pack 8 codes -> 3 bytes each)
+    if (tid < kHeadDim / 8) {
+        const uint8_t* c = s_codes + tid * 8;
+        uint32_t bits24 = 0u;
+        for (int k = 0; k < 8; ++k) bits24 |= static_cast<uint32_t>(c[k] & 0x7u) << (3 * k);
+        dst_k[vec_idx].codes_3bit[tid * 3 + 0] = static_cast<uint8_t>(bits24 & 0xFFu);
+        dst_k[vec_idx].codes_3bit[tid * 3 + 1] = static_cast<uint8_t>((bits24 >> 8) & 0xFFu);
+        dst_k[vec_idx].codes_3bit[tid * 3 + 2] = static_cast<uint8_t>((bits24 >> 16) & 0xFFu);
+
+        uint8_t mask = 0u;
+        for (int k = 0; k < 8; ++k) mask |= static_cast<uint8_t>((s_signs[tid * 8 + k] & 1u) << k);
+        dst_k[vec_idx].qjl_signs[tid] = mask;
+    }
+    if (tid == 0) {
+        dst_k[vec_idx].k_norm_fp16 = k_norm_h;
+        dst_k[vec_idx].r_norm_fp16 = fp32_to_fp16(sqrtf(r_norm_sq));
+    }
+}
+
+inline bool launch_turboquant_fwht256_wave32(
+    const float* d_src,
+    float* d_dst,
+    int n_vectors,
+    const char* env_override = nullptr) noexcept {
+    if (!turboquant_kv_enabled(env_override) || !d_src || !d_dst || n_vectors <= 0) return false;
+    turboquant_fwht256_wave32_kernel<<<static_cast<unsigned int>(n_vectors), kHeadDim>>>(
+        d_src, d_dst, n_vectors);
+    return true;
+}
+
+inline bool launch_turboquant_quantize_k256_wave32(
+    const float* d_src_k,
+    QuantizedKey256* d_dst_k,
+    int n_vectors,
+    const char* env_override = nullptr) noexcept {
+    if (!turboquant_kv_enabled(env_override) || !d_src_k || !d_dst_k || n_vectors <= 0) return false;
+    turboquant_quantize_k256_wave32_kernel<<<static_cast<unsigned int>(n_vectors), kHeadDim>>>(
+        d_src_k, d_dst_k, n_vectors);
+    return true;
+}
+
+#endif  // defined(__HIPCC__) || defined(__CUDACC__)
 
 // -----------------------------------------------------------------------------
 // Core API: Prepare Q, Quantize K, Unbiased Dot(Q, K), Quantize V, Dequantize V

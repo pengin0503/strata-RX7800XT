@@ -8,7 +8,8 @@ __device__ __forceinline__ void k_group_impl(const int32_t* __restrict__ ids, in
                                              unsigned long long blob, unsigned long long* __restrict__ grp_ptr,
                                              int32_t* __restrict__ grp_start, int32_t* __restrict__ n_groups,
                                              int32_t* __restrict__ ent_dst, int32_t* __restrict__ ent_tok) {
-    __shared__ int cnt[512], off[512];
+    __shared__ alignas(16) int cnt[512];
+    __shared__ alignas(16) int off[512];
     if (n_expert <= 0 || n_expert > 512 || K_ <= 0) {
         if (threadIdx.x == 0) { grp_start[0] = 0; *n_groups = 0; }
         return;
@@ -100,7 +101,8 @@ __global__ void __launch_bounds__(256, 2) k_kv_q4_f16(const int8_t* __restrict__
                             __half* __restrict__ v16, int ctx, int P, int HD, int HKV) {
     // one block per (KV head, cell): the codes are dequantised into shared, rotated back out of the Hadamard basis
     // the store put them in, and written out.  The prompt path's GEMMs then see plain unrotated operands.
-    __shared__ float kb[256], vb[256];
+    __shared__ alignas(16) float kb[256];
+    __shared__ alignas(16) float vb[256];
     if (HD != 256 || P <= 0 || HKV <= 0 || (int64_t) blockIdx.x >= (int64_t) HKV * (int64_t) P) return;   // the rotation is 256 points (the q36 geometry's head_dim)
     const int cell = (int) (blockIdx.x % P), kvh = (int) (blockIdx.x / P);
     const int d = (int) threadIdx.x;
@@ -122,7 +124,7 @@ __global__ void __launch_bounds__(256, 2) k_kv_q4_f16(const int8_t* __restrict__
 /// The prompt's causal softmax: row (h, t) of S (ld floats, P cells) -> softmax(S * scale) over the cells
 /// [0, pos0 + t], 0 past them, as FP16 probabilities (S16, the same row offsets, ld halves).  grid (T, H), block 256.
 __global__ void __launch_bounds__(kThreads, 4) k_attn_softmax16(const float* __restrict__ S, __half* __restrict__ S16, int ld, int T, int P, int pos0, float scale) {
-    __shared__ float sh[kThreads / 32];
+    __shared__ alignas(16) float sh[kThreads / 32];
     const int t = blockIdx.x, h = blockIdx.y;
     const float* row = S + ((size_t) h * T + t) * ld;
     __half* out = S16 + ((size_t) h * T + t) * ld;
@@ -197,8 +199,8 @@ __device__ __forceinline__ void q36_argmax_xor(float& v, int& id) { q36k::wargma
 /// best of their stride into (pv, pi); stage 2 (one block, n = the stage-1 block count) reads those.
 /// RX 7800 XT Wave32 DPP reduction / CUDA warp-shuffle reduction + 1 LDS barrier (8-wave merge in wave 0).
 __global__ void __launch_bounds__(kThreads, 4) k_argmax(const float* __restrict__ x, int n, int32_t* __restrict__ out, float* __restrict__ pv, int32_t* __restrict__ pi, bool stage2) {
-    __shared__ float bv[kThreads / 32];
-    __shared__ int bi[kThreads / 32];
+    __shared__ alignas(16) float bv[kThreads / 32];
+    __shared__ alignas(16) int bi[kThreads / 32];
     // row blockIdx.y: its logits (stage 1, n = the vocabulary) and its kArgBlocks partials
     x += (size_t) blockIdx.y * (stage2 ? 0 : n);
     pv += (size_t) blockIdx.y * 128;
@@ -252,7 +254,8 @@ __global__ void __launch_bounds__(256, 2) k_sgemm_nt(const float* __restrict__ W
     constexpr int BM = 16 * TM, BN = 64, BK = 16;
     const int kb = blockIdx.z * kz, ke = min(K, kb + kz);   // split-K: this block's K range, its own partial
     out += (size_t) blockIdx.z * T * ldo;
-    __shared__ float As[BK][BM + 4], Bs[BK][BN + 4];
+    __shared__ alignas(16) float As[BK][BM + 4];
+    __shared__ alignas(16) float Bs[BK][BN + 4];
     const int tid = threadIdx.x;
     const int m0 = blockIdx.y * BM, n0 = blockIdx.x * BN;
     const int tm = (tid >> 4) * TM, tn = (tid & 15) << 2;
@@ -311,7 +314,7 @@ __global__ void __launch_bounds__(128, 4) k_conv_seq(float* hist, const float* q
                                                   int qk_heads, float eps, int T, bool write,
                                                   float* const* hist_tab = nullptr, const int32_t* slot_rows = nullptr,
                                                   const int32_t* grow0 = nullptr, const int32_t* gcnt = nullptr) {
-    __shared__ float part[4];
+    __shared__ alignas(16) float part[4];
     if (hist_tab) {   // batch rows, grid y = group: group g's history is session slot_rows[g]'s; its rows are
                       // grow0[g] .. + gcnt[g] - 1 (one row at row g when there are no group arrays)
         const int g = blockIdx.y, r0 = grow0 ? grow0[g] : g;
@@ -390,10 +393,11 @@ __global__ void __launch_bounds__(512, 1) k_gdn_seq(float* state, const float* h
         z += (size_t) r * h_v * S;
         if (y) y += (size_t) r * h_v * S;
     }
-    __shared__ float sk[S], sq[S];
-    __shared__ float red_kv[RG][S];
-    __shared__ float red_o[RG][S];
-    __shared__ float wsum[4];   // only rg == 0 (waves 0..3) produces non-zero sq_part
+    __shared__ alignas(16) float sk[S];
+    __shared__ alignas(16) float sq[S];
+    __shared__ alignas(16) float red_kv[RG][S];
+    __shared__ alignas(16) float red_o[RG][S];
+    __shared__ alignas(16) float wsum[4];   // only rg == 0 (waves 0..3) produces non-zero sq_part
     const int head = blockIdx.x, col = threadIdx.x, rg = threadIdx.y, tid = rg * S + col;
     const int qh = head % h_k;
     const int ZV = h_v * S;
@@ -453,9 +457,10 @@ __global__ void __launch_bounds__(512, 1) k_gdn_seq_cols(float* state, const flo
     constexpr int S = 128, NC = S / kGdnColGroups, RG = 16, RPG = S / RG;
     // two barriers per token (was three): sk / sq are double-buffered, and the output sum of token t is done after token t + 1's first
     // barrier, off the chain of the recurrence (red_o is read between that barrier and the next one, written after it)
-    __shared__ float sk[2][S], sq[2][S];
-    __shared__ float red_kv[RG][NC];
-    __shared__ float red_o[RG][NC];
+    __shared__ alignas(16) float sk[2][S];
+    __shared__ alignas(16) float sq[2][S];
+    __shared__ alignas(16) float red_kv[RG][NC];
+    __shared__ alignas(16) float red_o[RG][NC];
     const int head = blockIdx.x, cl = threadIdx.x, rg = threadIdx.y, tid = rg * NC + cl;
     const int col = blockIdx.y * NC + cl;
     const int qh = head % h_k;
@@ -519,7 +524,7 @@ __global__ void __launch_bounds__(512, 1) k_gdn_seq_cols(float* state, const flo
 /// y = rms(o) * gamma * SiLU(z) per (token, V head): grid (HV, T), block 128.
 __global__ void __launch_bounds__(128, 4) k_gdn_norm(const float* __restrict__ o_raw, const float* __restrict__ z, const float* __restrict__ gamma, float eps,
                                                   float* __restrict__ y, int h_v) {
-    __shared__ float part[4];
+    __shared__ alignas(16) float part[4];
     const size_t i = ((size_t) blockIdx.y * h_v + blockIdx.x) * 128 + threadIdx.x;
     const float oc = o_raw[i];
     float sq = oc * oc;

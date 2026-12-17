@@ -85,7 +85,7 @@ __device__ __forceinline__ float warp_xor_f32(float v) {
     if constexpr (O == 16)
         return __int_as_float(__builtin_amdgcn_permlanex16(x, x, 0x76543210u, 0xfedcba98u, false, false));
     else
-        return __int_as_float(__builtin_amdgcn_update_dpp(x, x, 0x160 | O, 0xF, 0xF, false));
+        return __int_as_float(__builtin_amdgcn_update_dpp(x, x, 0x160 | O, 0xF, 0xF, true));
 #else
     return __shfl_xor_sync(kWarpFullMask, v, O);
 #endif
@@ -97,7 +97,7 @@ __device__ __forceinline__ int warp_xor_i32(int v) {
     if constexpr (O == 16)
         return __builtin_amdgcn_permlanex16(v, v, 0x76543210u, 0xfedcba98u, false, false);
     else
-        return __builtin_amdgcn_update_dpp(v, v, 0x160 | O, 0xF, 0xF, false);
+        return __builtin_amdgcn_update_dpp(v, v, 0x160 | O, 0xF, 0xF, true);
 #else
     return __shfl_xor_sync(kWarpFullMask, v, O);
 #endif
@@ -437,11 +437,14 @@ route_tile_place_kernel(const Id* __restrict__ ids, int64_t n, int k, RouteTiles
 
 bool route_tile_requested() {
     // Arena sizing and execution must agree for the lifetime of the process.
-    static const bool on = [] {
+    static std::atomic<int> cached{-1};
+    int c = cached.load(std::memory_order_relaxed);
+    if (c < 0) {
         const char* v = std::getenv("STRATA_PF_ROUTE_LOCAL");
-        return v && v[0] == '1' && v[1] == '\0';
-    }();
-    return on;
+        c = (v != nullptr && v[0] == '1' && v[1] == '\0') ? 1 : 0;
+        cached.store(c, std::memory_order_relaxed);
+    }
+    return c != 0;
 }
 #endif
 
@@ -665,20 +668,9 @@ typedef int w11_i8 __attribute__((ext_vector_type(8)));
 constexpr int W_ROWS = 128;                       // weight rows per work item (GU: 64 features = one H block)
 constexpr int W_THREADS = 256;                    // 8 waves: 4 along the weight rows (32 each) x 2 along the tile (32)
 
-// Non-temporal 16B load for cold expert weight payloads on gfx1101 (preserves 64 MiB MALL for activations/KV).
-__device__ __forceinline__ uint4 nt_load_uint4(const void* p) {
-#if defined(__HIP_DEVICE_COMPILE__) && STRATA_HIP_DEVICE_GFX11 && defined(__has_builtin)
-#if __has_builtin(__builtin_nontemporal_load)
-    const uint64_t* p64 = reinterpret_cast<const uint64_t*>(p);
-    const uint64_t lo = __builtin_nontemporal_load(p64);
-    const uint64_t hi = __builtin_nontemporal_load(p64 + 1);
-    return make_uint4((uint32_t) lo, (uint32_t) (lo >> 32), (uint32_t) hi, (uint32_t) (hi >> 32));
-#else
+// MALL-preserving cached 16B load for expert weight payloads on gfx1101 (avoids slc=1 regression).
+__device__ __forceinline__ uint4 cached_load_uint4(const void* p) {
     return *reinterpret_cast<const uint4*>(p);
-#endif
-#else
-    return *reinterpret_cast<const uint4*>(p);
-#endif
 }
 
 __device__ __forceinline__ w11_i8 wmma_iu8(w11_i4 a, w11_i4 b, w11_i8 c) {
@@ -710,9 +702,11 @@ expert_w11_kernel(const Batch b, const Tables tb, const uint8_t* __restrict__ ac
     const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
     const int wm = wave & 3, wn = wave >> 2, l16 = lane & 15, hi = lane >> 4;
     const int t0 = tb.ts[b.e0], nwork = (tb.ts[b.e1] - t0) * NFB;
+    if (nwork <= (int) blockIdx.x) return;
     for (int w = blockIdx.x; w < nwork; w += gridDim.x) {
         const int2 tl = tb.tiles[t0 + w / NFB];
         const int fb = w % NFB, e = tl.x, row0 = tl.y, nrows = min(kTileRows, tb.off[e + 1] - row0);
+        if (nrows <= 0) continue;
         const uint8_t* blob = b.blob[e - b.e0];
         const int rbase = fb * W_ROWS;
         if (w != blockIdx.x) STRATA_HIP_LDS_BARRIER();            // the previous item is done with srow / wsc / hs
@@ -722,7 +716,7 @@ expert_w11_kernel(const Batch b, const Tables tb, const uint8_t* __restrict__ ac
         }
         {
             const uint4* s4 = reinterpret_cast<const uint4*>(blob + O_SC + (size_t) rbase * NKB * 2);
-            for (int i = tid; i < W_ROWS * NKB / 8; i += W_THREADS) reinterpret_cast<uint4*>(wsc)[i] = nt_load_uint4(s4 + i);
+            for (int i = tid; i < W_ROWS * NKB / 8; i += W_THREADS) reinterpret_cast<uint4*>(wsc)[i] = cached_load_uint4(s4 + i);
         }
         STRATA_HIP_LDS_BARRIER();
         const bool on = 32 * wn < nrows;                          // a wave past the tile's rows only stages
@@ -739,7 +733,7 @@ expert_w11_kernel(const Batch b, const Tables tb, const uint8_t* __restrict__ ac
             float4 bs[2];
             auto fetch = [&](int kb, uint4 (&a)[2], uint4 (&q)[2][4], float4 (&s)[2]) {
 #pragma unroll
-                for (int mt = 0; mt < 2; ++mt) a[mt] = nt_load_uint4(arow[mt] + kb * 16);
+                for (int mt = 0; mt < 2; ++mt) a[mt] = cached_load_uint4(arow[mt] + kb * 16);
 #pragma unroll
                 for (int nt = 0; nt < 2; ++nt) {
                     const uint4* p = reinterpret_cast<const uint4*>(brow[nt] + kb * AB);

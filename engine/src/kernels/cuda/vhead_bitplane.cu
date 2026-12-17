@@ -128,15 +128,9 @@ int lm_head_nt_stream_tristate() noexcept {
 template <typename T>
 __device__ __forceinline__ T vhead_load_scalar_nt(const T* ptr) {
 #if defined(__HIP_DEVICE_COMPILE__)
-#if defined(__has_builtin)
-#if __has_builtin(__builtin_nontemporal_load)
-    return __builtin_nontemporal_load(ptr);
-#else
+    // On RDNA 3 (gfx1101 / 64 MiB MALL), bypass/slc=1 loads regress decode throughput;
+    // use MALL-preserving cached __ldg loads instead.
     return __ldg(ptr);
-#endif
-#else
-    return __ldg(ptr);
-#endif
 #elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 350
     return __ldcs(ptr);
 #else
@@ -154,9 +148,7 @@ template <bool NT>
 __device__ __forceinline__ uint2 vhead_ld_u2(const uint2* ptr) {
     if constexpr (NT) {
 #if defined(__HIP_DEVICE_COMPILE__)
-        // Load as 64-bit integer for Clang __builtin_nontemporal_load compatibility (struct types are rejected).
-        const uint64_t bits = vhead_load_scalar_nt(reinterpret_cast<const uint64_t*>(ptr));
-        return make_uint2(static_cast<uint32_t>(bits & 0xFFFFFFFFull), static_cast<uint32_t>(bits >> 32));
+        return __ldg(ptr);
 #elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 350
         return __ldcs(ptr);
 #else
@@ -412,7 +404,7 @@ __global__ void __launch_bounds__(128, 4) vhead_prep_kernel(const Q81Block* __re
         }
         sq += (double) dx * (double) dx * (double) q_sq;
     }
-    __shared__ __align__(16) double s_red[4];
+    __shared__ alignas(16) double s_red[4];
     const int lane = tid & 31, warp = tid >> 5;
     sq = strata::core::wave32_reduce_sum_f64(sq);
     if (lane == 0) s_red[warp] = sq;
@@ -547,10 +539,10 @@ __global__ void STRATA_VHEAD_STAGE1_LB vhead_stage1_tc_kernel(
 
     // K-chunked 256-elem (8 block_q8_1) shared memory: only ~5.1 KB (T<=8) or ~10.2 KB (T<=16) -> max occupancy!
     __shared__ alignas(16) int8_t s_xq[MAX_T * 256];
-    __shared__ __align__(16) float s_dx[MAX_T * 8];
-    __shared__ __align__(16) float s_xsum[MAX_T * (IS_Q6K ? 16 : 8)];
-    __shared__ __align__(16) float s_xnorm[MAX_T];
-    __shared__ __align__(16) float s_cta_lo[WARPS][MAX_T];
+    __shared__ alignas(16) float s_dx[MAX_T * 8];
+    __shared__ alignas(16) float s_xsum[MAX_T * (IS_Q6K ? 16 : 8)];
+    __shared__ alignas(16) float s_xnorm[MAX_T];
+    __shared__ alignas(16) float s_cta_lo[WARPS][MAX_T];
 
     if (tid < MAX_T) s_xnorm[tid] = tid < T ? x_norm[tid] : 0.0f;
 
@@ -678,11 +670,11 @@ __global__ void STRATA_VHEAD_STAGE1_LB vhead_stage1_wave32_kernel(
     const int tile = (int) blockIdx.x * WARPS + warp;
     const bool tile_valid = tile < n_tiles;
 
-    __shared__ __align__(16) int8_t s_xq[MAX_T * 256];
-    __shared__ __align__(16) float s_dx[MAX_T * 8];
-    __shared__ __align__(16) float s_xsum[MAX_T * (IS_Q6K ? 16 : 8)];
-    __shared__ __align__(16) float s_xnorm[MAX_T];
-    __shared__ __align__(16) float s_cta_lo[WARPS][MAX_T];
+    __shared__ alignas(16) int8_t s_xq[MAX_T * 256];
+    __shared__ alignas(16) float s_dx[MAX_T * 8];
+    __shared__ alignas(16) float s_xsum[MAX_T * (IS_Q6K ? 16 : 8)];
+    __shared__ alignas(16) float s_xnorm[MAX_T];
+    __shared__ alignas(16) float s_cta_lo[WARPS][MAX_T];
 
     if (tid < MAX_T) s_xnorm[tid] = tid < T ? x_norm[tid] : 0.0f;
 
@@ -711,14 +703,16 @@ __global__ void STRATA_VHEAD_STAGE1_LB vhead_stage1_wave32_kernel(
 
         if (tile_valid) {
             if constexpr (!IS_Q6K) {
+                const uint2* hi2_k = hi2_base + (size_t) k_blk0 * 32u;
+                const uint16_t* dt_k = dt_base + (size_t) k_blk0 * 16u;
 #pragma unroll
                 for (int b = 0; b < 8; ++b) {
-                    const uint2 pk = vhead_ld_u2<NT>(hi2_base + (size_t) (k_blk0 + b) * 32u);
+                    const uint2 pk = vhead_ld_u2<NT>(hi2_k + (size_t) b * 32u);
                     const int a0 = (int) unpack_s4x4((uint16_t) (pk.x & 0xFFFFu));
                     const int a1 = (int) unpack_s4x4((uint16_t) (pk.x >> 16));
                     const int a2 = (int) unpack_s4x4((uint16_t) (pk.y & 0xFFFFu));
                     const int a3 = (int) unpack_s4x4((uint16_t) (pk.y >> 16));
-                    const uint16_t* db = dt_base + (size_t) (k_blk0 + b) * 16u;
+                    const uint16_t* db = dt_k + (size_t) b * 16u;
                     const float dw0 = __half2float(__ushort_as_half(vhead_ld<NT>(db + g)));
                     const float dw1 = __half2float(__ushort_as_half(vhead_ld<NT>(db + 8 + g)));
 
@@ -744,15 +738,16 @@ __global__ void STRATA_VHEAD_STAGE1_LB vhead_stage1_wave32_kernel(
                     }
                 }
             } else {
+                const uint32_t* hi1_k = hi1_base + (size_t) (k_blk0 * 2) * 32u;
+                const uint16_t* dt_k = dt_base + (size_t) (k_blk0 * 2) * 16u;
 #pragma unroll
                 for (int sb = 0; sb < 16; ++sb) {
                     const int b = sb >> 1;
                     const int half16 = sb & 1;
-                    const int gsub = k_blk0 * 2 + sb;
-                    const uint32_t pk = vhead_ld<NT>(hi1_base + (size_t) gsub * 32u);
+                    const uint32_t pk = vhead_ld<NT>(hi1_k + (size_t) sb * 32u);
                     const int a0 = (int) unpack_s4x4((uint16_t) (pk & 0xFFFFu));
                     const int a1 = (int) unpack_s4x4((uint16_t) (pk >> 16));
-                    const uint16_t* db = dt_base + (size_t) gsub * 16u;
+                    const uint16_t* db = dt_k + (size_t) sb * 16u;
                     const float dw0 = __half2float(__ushort_as_half(vhead_ld<NT>(db + g)));
                     const float dw1 = __half2float(__ushort_as_half(vhead_ld<NT>(db + 8 + g)));
 

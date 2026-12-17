@@ -28,8 +28,8 @@ void reduce_experts(const float4* __restrict__ parts, const ReduceMeta* __restri
                     float4* __restrict__ sum) {
     const int t = blockIdx.y;
     const int c4 = blockIdx.x * blockDim.x + threadIdx.x;
-    __shared__ int32_t s_row[K];
-    __shared__ float s_weight[K];
+    __shared__ alignas(16) int32_t s_row[K];
+    __shared__ alignas(16) float s_weight[K];
     if (threadIdx.x < K) {
         const int i = t * K + threadIdx.x;
         s_row[threadIdx.x] = meta->row[i];

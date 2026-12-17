@@ -146,7 +146,7 @@ __device__ __forceinline__ void kda_update_hist(const float* __restrict__ proj, 
 __global__ void __launch_bounds__(128, 4) kda_prep_kernel(const float* __restrict__ proj, int ps, const float* __restrict__ qw, const float* __restrict__ kw, const float* __restrict__ vw,
                                 const float* __restrict__ hist, float* __restrict__ qn, float* __restrict__ kn, float* __restrict__ vc, int H, int hd) {
     const int t = blockIdx.x, h = blockIdx.y, C = H * hd, c = h * hd + threadIdx.x;
-    __shared__ float sm[40];
+    __shared__ alignas(16) float sm[40];
     float y[3];
     kda_conv4_silu(proj, ps, qw, kw, vw, hist, t, C, c, y);
     const float qs = block_sum(y[0] * y[0], sm), ks = block_sum(y[1] * y[1], sm);
@@ -172,8 +172,8 @@ __global__ void __launch_bounds__(HD) kda_step_fused_kernel(float* __restrict__ 
                                                             const float* __restrict__ dt_bias, const float* __restrict__ o_norm, float lower_bound, float eps, float* __restrict__ out, int N, int H,
                                                             float* __restrict__ snap, float* __restrict__ ext, int ext_len, const float* __restrict__ bw, const float* __restrict__ hv, int Dm) {
     const int h = blockIdx.x, v = threadIdx.x, C = H * HD, c = h * HD + v;
-    __shared__ float sk[HD], sq[HD], sg[HD];
-    __shared__ float sm[40];
+    __shared__ alignas(16) float sk[HD], sq[HD], sg[HD];
+    __shared__ alignas(16) float sm[40];
     __shared__ float sbeta;
     float s[HD];
     float* Sh = S + static_cast<size_t>(h) * HD * HD;
@@ -237,8 +237,8 @@ __global__ void __launch_bounds__(HD) kda_step_kernel(float* __restrict__ S, con
                                                       const float* __restrict__ A_log, const float* __restrict__ dt_bias, const float* __restrict__ o_norm, float lower_bound,
                                                       float eps, float* __restrict__ out, int N, int H, float* __restrict__ snap) {
     const int h = blockIdx.x, v = threadIdx.x, C = H * HD;
-    __shared__ float sk[HD], sq[HD], sg[HD];
-    __shared__ float sm[40];
+    __shared__ alignas(16) float sk[HD], sq[HD], sg[HD];
+    __shared__ alignas(16) float sm[40];
     float s[HD];
     float* Sh = S + static_cast<size_t>(h) * HD * HD;
 #pragma unroll
@@ -292,7 +292,7 @@ __global__ void __launch_bounds__(HD) kda_chunk_kernel(float* __restrict__ S, co
                                                        float eps, float* __restrict__ out, int N, int H) {
     constexpr int LD = HD + 1;  // row stride: odd, so a column of the [CH][HD] tiles hits distinct banks
     const int h = blockIdx.x, v = threadIdx.x, C = H * HD;
-    extern __shared__ float dyn[];
+    extern __shared__ __align__(16) float dyn[];
     float* k_s = dyn;
     float* q_s = k_s + CH * LD;
     float* G_s = q_s + CH * LD;
@@ -302,7 +302,7 @@ __global__ void __launch_bounds__(HD) kda_chunk_kernel(float* __restrict__ S, co
     float* Aq_s = A_s + CH * CH;
     float* b_s = Aq_s + CH * CH;
     float* eGl = b_s + CH;
-    __shared__ float red[40];
+    __shared__ alignas(16) float red[40];
     float s[HD];
     float* Sh = S + static_cast<size_t>(h) * HD * HD;
 #pragma unroll
@@ -405,7 +405,7 @@ __global__ void __launch_bounds__(HD) kda_chunk_pre_kernel(const float* __restri
     constexpr int LD = HD + 1;
     const int h = blockIdx.x, ci = blockIdx.y, v = threadIdx.x, C = H * HD;
     const int s0 = ci * CH, c = min(CH, N - s0);
-    extern __shared__ float dyn[];
+    extern __shared__ __align__(16) float dyn[];
     float* k_s = dyn;
     float* q_s = k_s + CH * LD;
     float* G_s = q_s + CH * LD;
@@ -474,7 +474,7 @@ __global__ void __launch_bounds__(HD) kda_chunk_seq_kernel(float* __restrict__ S
                                                            float* __restrict__ out, int N, int H, const float* __restrict__ scr) {
     constexpr int LD = HD + 1, NW = HD / 32;
     const int h = blockIdx.x, v = threadIdx.x, C = H * HD, w = v >> 5, lane = v & 31;
-    extern __shared__ float dyn[];
+    extern __shared__ __align__(16) float dyn[];
     float* kE_s = dyn;
     float* qE_s = kE_s + CH * LD;
     float* k_s = qE_s + CH * LD;
@@ -483,7 +483,7 @@ __global__ void __launch_bounds__(HD) kda_chunk_seq_kernel(float* __restrict__ S
     float* Aq_s = A_s + CH * CH;
     float* b_s = Aq_s + CH * CH;
     float* eGl = b_s + CH;
-    __shared__ float parts[CH * NW], ssv[CH];
+    __shared__ alignas(16) float parts[CH * NW], ssv[CH];
     float s[HD];
     float* Sh = S + static_cast<size_t>(h) * HD * HD;
 #pragma unroll
@@ -610,7 +610,7 @@ __global__ void __launch_bounds__(2 * HD) kda_chunk_seq2_kernel(float* __restric
     float* pacc = eGl + HD;     // [CH][HD] partial sums k e^G . S over d < HD / 2
     float* pO = pacc + CH * HD;   // [CH][HD] partial sums q e^G . S
     float* Ush = pO + CH * HD;    // [CH][HD] U of the chunk rows, for the state update of both halves
-    __shared__ float parts[CH * NW], ssv[CH];
+    __shared__ alignas(16) float parts[CH * NW], ssv[CH];
     float s[HH];
     float* Sh = S + static_cast<size_t>(h) * HD * HD;
 #pragma unroll

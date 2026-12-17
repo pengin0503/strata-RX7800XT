@@ -69,7 +69,9 @@
         (void)hipblasSetStream(blas, stream);
 
         const size_t C = static_cast<size_t>(Cmax);
-        const bool use_pf_async_ple = env_flag_enabled("STRATA_MIX_PF_ASYNC_PLE");
+        // Double-buffered host embedding + PLE staging overlap (default ON for multi-chunk prefill;
+        // dynamically opt out via STRATA_MIX_PF_ASYNC_PLE=0). Skip second buffer on single-chunk prefill.
+        const bool use_pf_async_ple = (total_n > Cmax) && env_flag_default_on("STRATA_MIX_PF_ASYNC_PLE");
         const size_t pf_gdn_sc_bytes = strata::q4lite::gdn_scratch_bytes(gdn_shape, Cmax);
         const size_t pf_attn_sc_bytes = strata::q4lite::attn_scratch_bytes(attn_shape, Cmax, max_ctx);
         const size_t pf_x_bf16_elems = std::max(C * kHD, C * kTopK * kD);
@@ -354,7 +356,13 @@
         hipEvent_t ev_h2d[2] = {nullptr, nullptr};
         bool h2d_recorded[2] = {false, false};
         check_hip(hipEventCreateWithFlags(&ev_h2d[0], hipEventDisableTiming), "pf ev_h2d[0]");
-        check_hip(hipEventCreateWithFlags(&ev_h2d[1], hipEventDisableTiming), "pf ev_h2d[1]");
+        if (use_pf_async_ple) {
+            check_hip(hipEventCreateWithFlags(&ev_h2d[1], hipEventDisableTiming), "pf ev_h2d[1]");
+        }
+        hipEvent_t ev_route_d2h = nullptr;
+        if (!use_pf_gpu_router) {
+            check_hip(hipEventCreateWithFlags(&ev_route_d2h, hipEventDisableTiming), "pf ev_route_d2h");
+        }
 
         std::thread prefetch_thr;
         int cur_buf = 0;
@@ -381,8 +389,15 @@
             if (use_pf_async_ple && next_off < total_n) {
                 const int next_n = std::min(Cmax, total_n - next_off);
                 const int next_buf = cur_buf ^ 1;
-                if (h2d_recorded[next_buf]) check_hip(hipEventSynchronize(ev_h2d[next_buf]), "pf wait next h2d");
-                prefetch_thr = std::thread(prep_chunk_host, next_off, next_n, next_buf);
+                const bool wait_next_h2d = h2d_recorded[next_buf];
+                // Wait for the prior H2D from next_buf inside the prefetch worker so the main
+                // thread never stalls before enqueueing the current chunk's GPU layer kernels.
+                prefetch_thr = std::thread([&, next_off, next_n, next_buf, wait_next_h2d]() {
+                    if (wait_next_h2d) {
+                        check_hip(hipEventSynchronize(ev_h2d[next_buf]), "pf wait next h2d");
+                    }
+                    prep_chunk_host(next_off, next_n, next_buf);
+                });
             }
 
             strata::q4lite::gpu::hc_repeat(p_emb, n, kHc, kD, p_h, stream);
@@ -390,6 +405,14 @@
             for (int il = 0; il < kLayers; ++il) {
                 const auto& L = model.layers()[il];
                 if (L.ple.present && has_ple) {
+                    const bool overlap_ple_q = (stream2 != nullptr && ev_fork != nullptr && ev_join != nullptr);
+                    if (overlap_ple_q) {
+                        // Overlap norm_query(p_h) on stream2 with key+value GEMMs + norm_key on stream.
+                        check_hip(hipEventRecord(ev_fork, stream), "pf ple fork");
+                        check_hip(hipStreamWaitEvent(stream2, ev_fork, 0), "pf ple wait fork");
+                        strata::q4lite::gpu::hc_norm(p_h, L.ple.norm_query, n, kHc, kD, kEps, p_ple_qn, stream2);
+                        check_hip(hipEventRecord(ev_join, stream2), "pf ple join");
+                    }
                     if (pf_ws.fused) {
                         strata::kernels::mix_f32_to_f16_f32(p_ple_emb, p_x_bf16, n * L.ple.key.K, stream);
                         strata::kernels::mix_bf16_to_f16_f32(L.ple.key.d_w, p_w_bf16, L.ple.key.N * L.ple.key.K, stream);
@@ -402,7 +425,11 @@
                         strata::q4lite::gpu::hc_norm(p_ple_key, L.ple.norm_key, n, kHc, kD, kEps, p_ple_kn, stream);
                         bf16_gemm(L.ple.value.d_w, p_ple_emb, p_ple_val, n, L.ple.value.N, L.ple.value.K);
                     }
-                    strata::q4lite::gpu::hc_norm(p_h, L.ple.norm_query, n, kHc, kD, kEps, p_ple_qn, stream);
+                    if (overlap_ple_q) {
+                        check_hip(hipStreamWaitEvent(stream, ev_join, 0), "pf ple wait join");
+                    } else {
+                        strata::q4lite::gpu::hc_norm(p_h, L.ple.norm_query, n, kHc, kD, kEps, p_ple_qn, stream);
+                    }
                     strata::q4lite::gpu::ple_gate(p_ple_kn, p_ple_qn, p_ple_val, n, kHc, kD, p_ple_gv, stream);
                     strata::q4lite::gpu::hc_norm(p_ple_gv, L.ple.norm_conv, n, kHc, kD, kEps, p_ple_gvn, stream);
                     strata::q4lite::gpu::ple_conv_add(p_h, p_ple_gv, p_ple_gvn, L.ple.conv, d_ple_hist, d_ple_tmp,
@@ -550,7 +577,8 @@
                     if (!use_pf_combine) {
                         check_hip(hipMemcpyAsync(h_rw_p, p_rw, static_cast<size_t>(M_slots) * sizeof(float), hipMemcpyDeviceToHost, stream), "pf rw D2H");
                     }
-                    check_hip(hipStreamSynchronize(stream), "pf route sync");
+                    check_hip(hipEventRecord(ev_route_d2h, stream), "pf record ev_route_d2h");
+                    check_hip(hipEventSynchronize(ev_route_d2h), "pf wait ev_route_d2h");
 
                     std::memset(exp_cnt, 0, sizeof(exp_cnt));
                     for (int s = 0; s < M_slots; ++s) {
@@ -677,6 +705,7 @@
         }
         check_hip(hipStreamSynchronize(stream), "pf final sync");
 
+        if (ev_route_d2h) (void)hipEventDestroy(ev_route_d2h);
         if (ev_h2d[0]) (void)hipEventDestroy(ev_h2d[0]);
         if (ev_h2d[1]) (void)hipEventDestroy(ev_h2d[1]);
         if (pf_host_arena) (void)hipHostFree(pf_host_arena);

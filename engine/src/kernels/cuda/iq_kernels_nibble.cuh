@@ -438,14 +438,20 @@ int g_nib_variant = -1;   // native_expert_nib_set_variant (the bench / parity);
 // STRATA_NIB_GU_PROTO: unset / 0 = off (the S / P skeleton per format); 1 (or 31) = gu-proto 31 (the activations staged
 // once per two row blocks with 16-byte loads, the production row dot).  Read once.
 int nib_gu_proto_env() {
-    static const int v = [] {
-        const char* e = std::getenv("STRATA_NIB_GU_PROTO");
-        int id = e != nullptr ? std::atoi(e) : 0;
+    static std::atomic<int> cache{-1};
+    int v = cache.load(std::memory_order_relaxed);
+    if (v < 0) {
+        int id = env_int_or("STRATA_NIB_GU_PROTO", 0);
         if (id == 1) id = 31;
         if (id != 31) id = 0;
-        if (id != 0) std::fprintf(stderr, "native_expert_grouped: STRATA_NIB_GU_PROTO: 4-bit gate/up kernel gu-proto %d\n", id);
-        return id;
-    }();
+        int expected = -1;
+        if (cache.compare_exchange_strong(expected, id, std::memory_order_relaxed)) {
+            if (id != 0) std::fprintf(stderr, "native_expert_grouped: STRATA_NIB_GU_PROTO: 4-bit gate/up kernel gu-proto %d\n", id);
+            v = id;
+        } else {
+            v = expected;
+        }
+    }
     return v;
 }
 

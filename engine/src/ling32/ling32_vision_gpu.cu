@@ -43,8 +43,8 @@ constexpr int BM = 64, BN = 64, BK = 16;
 template <bool WBF16>
 __global__ void __launch_bounds__(256, 2) sgemm_kernel(int M, int N, int K, const float* __restrict__ A, int lda, const void* __restrict__ Wp, int ldw, const float* __restrict__ bias, float* __restrict__ C,
                                                        int ldc, int add) {
-    __shared__ float As[BK][BM + 4];
-    __shared__ float Bs[BK][BN + 4];
+    __shared__ alignas(16) float As[BK][BM + 4];
+    __shared__ alignas(16) float Bs[BK][BN + 4];
     const int tid = threadIdx.x, tx = tid & 15, ty = tid >> 4;
     const int m0 = blockIdx.y * BM, n0 = blockIdx.x * BN;
     const int lrow = tid >> 2, lk = (tid & 3) * 4;     // loader: row 0..63, k offset 0 / 4 / 8 / 12
@@ -210,10 +210,10 @@ __global__ void __launch_bounds__(128, 4) rope_kernel(float* __restrict__ qkv, c
 // full attention inside the picture, online softmax; one Wave32 per query row, 8 queries and 64 keys per tile.  hd must be 72 (3 values per lane: dims lane, lane + 32, lane + 64 < 72).
 constexpr int AQ = 8, AK = 64, AHD = 72;
 __global__ void __launch_bounds__(256, 2) attention_kernel(const float* __restrict__ qkv, float* __restrict__ out, int S, int H, int D, float scale) {
-    __shared__ float qs[AQ][AHD];
-    __shared__ float Ks[AK][AHD + 1];
-    __shared__ float Vs[AK][AHD];
-    __shared__ float ps[AQ][AK];
+    __shared__ alignas(16) float qs[AQ][AHD];
+    __shared__ alignas(16) float Ks[AK][AHD + 1];
+    __shared__ alignas(16) float Vs[AK][AHD];
+    __shared__ alignas(16) float ps[AQ][AK];
     const int w = threadIdx.x >> 5, lane = threadIdx.x & 31, hh = blockIdx.y, q = blockIdx.x * AQ + w;
     const size_t rs = static_cast<size_t>(3) * D;
     if (q < S)

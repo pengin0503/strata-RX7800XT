@@ -39,6 +39,7 @@ struct MixMtpDrafter {
     static constexpr int kIShared = 512;
     static constexpr int kV = 248320;
     static constexpr int kMaxN = 8;
+    static constexpr int kEmbedRingSlots = 4;
     static constexpr float kEps = 1e-6f;
 
     struct HcBf16 {
@@ -85,7 +86,9 @@ struct MixMtpDrafter {
     float* d_lg = nullptr;
     float* d_ix_tail_saved = nullptr;
     bool has_saved_tail = false;
+    bool ix_tail_dirty = false;
     bool use_graph = false;
+    bool graphs_gpu_chain_mode = false;
     bool kv_hybrid = false;
     bool kv_cold_q4 = false;
     uint8_t* h_mtp_kv_pinned = nullptr;
@@ -100,6 +103,7 @@ struct MixMtpDrafter {
     bool chain_warmed = false;
     hipGraphExec_t ref_graph[kMaxN + 1] = {};
     bool ref_warmed[kMaxN + 1] = {};
+    const float* ref_bound_d_R[kMaxN + 1] = {};
     hipGraphExec_t ref_nohead_graph[kMaxN + 1] = {};
     bool ref_nohead_warmed[kMaxN + 1] = {};
     int *d_ridx = nullptr, *d_arg = nullptr;
@@ -125,8 +129,10 @@ struct MixMtpDrafter {
 
     float* h_embed_pinned = nullptr;
     int* h_arg_pinned = nullptr;
-    hipEvent_t ev_emb_h2d = nullptr;
-    bool emb_h2d_inflight = false;
+    hipEvent_t ev_emb_ring[kEmbedRingSlots] = {};
+    bool emb_ring_inflight[kEmbedRingSlots] = {};
+    int emb_ring_cursor = 0;
+    hipEvent_t ev_arg_d2h = nullptr;
 
     hipStream_t stream = nullptr;
     const strata::core::Mix1GpuModel* target = nullptr;
@@ -138,6 +144,28 @@ struct MixMtpDrafter {
         uint32_t u = 0;
         std::memcpy(&u, &f, sizeof(uint32_t));
         return static_cast<uint16_t>((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
+    }
+
+    static bool env_opt_in_enabled(const char* name) noexcept {
+        const char* v = std::getenv(name);
+        if (!v || v[0] == '\0') return false;
+        return std::strcmp(v, "1") == 0 || std::strcmp(v, "true") == 0 ||
+               std::strcmp(v, "TRUE") == 0 || std::strcmp(v, "yes") == 0 ||
+               std::strcmp(v, "YES") == 0 || std::strcmp(v, "on") == 0 ||
+               std::strcmp(v, "ON") == 0;
+    }
+
+    static bool env_default_on_enabled(const char* name) noexcept {
+        const char* v = std::getenv(name);
+        if (!v || v[0] == '\0') return true;
+        return !(std::strcmp(v, "0") == 0 || std::strcmp(v, "false") == 0 ||
+                 std::strcmp(v, "FALSE") == 0 || std::strcmp(v, "no") == 0 ||
+                 std::strcmp(v, "NO") == 0 || std::strcmp(v, "off") == 0 ||
+                 std::strcmp(v, "OFF") == 0);
+    }
+
+    static bool gpu_chain_enabled() noexcept {
+        return env_opt_in_enabled("STRATA_MTP_GPU_CHAIN");
     }
 
     static void check(hipError_t e, const char* what) {
@@ -399,17 +427,23 @@ struct MixMtpDrafter {
         }
         strata::q4lite::attn_state_reset(as, ast, stream);
         if (!strata::q4lite::gpu::moe_init(0)) { err = "MTP moe_init failed"; return false; }
-        check(hipHostMalloc(&h_embed_pinned, static_cast<size_t>(kMaxN) * static_cast<size_t>(c.D) * sizeof(float)), "mtp h_embed");
+        check(hipHostMalloc(&h_embed_pinned,
+                            static_cast<size_t>(kEmbedRingSlots) * static_cast<size_t>(kMaxN) * static_cast<size_t>(c.D) * sizeof(float)),
+              "mtp h_embed");
         check(hipHostMalloc(&h_arg_pinned, sizeof(int)), "mtp h_arg");
-        check(hipEventCreateWithFlags(&ev_emb_h2d, hipEventDisableTiming), "mtp ev_emb_h2d");
-        emb_h2d_inflight = false;
+        for (int i = 0; i < kEmbedRingSlots; ++i) {
+            check(hipEventCreateWithFlags(&ev_emb_ring[i], hipEventDisableTiming), "mtp ev_emb_ring");
+            emb_ring_inflight[i] = false;
+        }
+        emb_ring_cursor = 0;
+        check(hipEventCreateWithFlags(&ev_arg_d2h, hipEventDisableTiming), "mtp ev_arg_d2h");
+        ix_tail_dirty = false;
+        graphs_gpu_chain_mode = gpu_chain_enabled();
 
-        const char* env_fr = std::getenv("STRATA_MTP_FRSPEC_48K");
         const char* env_fr_prof = std::getenv("STRATA_MTP_FRSPEC_PROFILE");
         const std::string fr_profile = env_fr_prof ? std::string(env_fr_prof) : std::string("default");
-        use_frspec_48k = !(env_fr && std::atoi(env_fr) == 0);
-        const char* env_q4 = std::getenv("STRATA_MTP_LMHEAD_Q4");
-        use_q4_lmhead = (env_q4 && std::atoi(env_q4) != 0);
+        use_frspec_48k = env_default_on_enabled("STRATA_MTP_FRSPEC_48K");
+        use_q4_lmhead = env_opt_in_enabled("STRATA_MTP_LMHEAD_Q4");
 
         const auto& head = target->lm_head();
         const bool can_q4_head = (head.N > 0 && head.K > 0 && (head.K % 128) == 0 && head.d_codes != nullptr);
@@ -504,8 +538,7 @@ struct MixMtpDrafter {
 
     void add_lora(const uint16_t* d_A, const uint16_t* d_B, int rank, float eff_scale) {
         if (!std::isfinite(eff_scale) || eff_scale == 0.0f || !d_A || !d_B || rank <= 0) return;
-        const char* env_ml = std::getenv("STRATA_MTP_LORA");
-        if (env_ml && std::atoi(env_ml) == 0) return;
+        if (!env_default_on_enabled("STRATA_MTP_LORA")) return;
 
         invalidate_graphs();
         ensure_lora_z(rank);
@@ -525,8 +558,7 @@ struct MixMtpDrafter {
 
     void add_lora_q8_0(const void* d_A_q8, const void* d_B_q8, int rank, float eff_scale) {
         if (!std::isfinite(eff_scale) || eff_scale == 0.0f || !d_A_q8 || !d_B_q8 || rank <= 0) return;
-        const char* env_ml = std::getenv("STRATA_MTP_LORA");
-        if (env_ml && std::atoi(env_ml) == 0) return;
+        if (!env_default_on_enabled("STRATA_MTP_LORA")) return;
 
         invalidate_graphs();
         ensure_lora_z(rank);
@@ -566,11 +598,15 @@ struct MixMtpDrafter {
         if (!loaded) return;
         strata::q4lite::attn_state_reset(as, ast, stream);
         has_saved_tail = false;
+        ix_tail_dirty = false;
+        emb_ring_cursor = 0;
         if (stream) check(hipStreamSynchronize(stream), "mtp reset sync");
+        for (int i = 0; i < kEmbedRingSlots; ++i) emb_ring_inflight[i] = false;
     }
 
     void invalidate_graphs() {
         if (stream) (void)hipStreamSynchronize(stream);
+        for (int i = 0; i < kEmbedRingSlots; ++i) emb_ring_inflight[i] = false;
         auto drop = [](hipGraphExec_t& g) {
             if (g) { (void)hipGraphExecDestroy(g); g = nullptr; }
         };
@@ -579,6 +615,7 @@ struct MixMtpDrafter {
         for (int i = 0; i <= kMaxN; ++i) {
             drop(ref_graph[i]);
             ref_warmed[i] = false;
+            ref_bound_d_R[i] = nullptr;
             drop(ref_nohead_graph[i]);
             ref_nohead_warmed[i] = false;
         }
@@ -592,7 +629,8 @@ struct MixMtpDrafter {
             hw.up, d_t, d_hn, d_x, n, c.hc, c.D, c.hc_rank, stream);
     }
 
-    void enqueue_body(const float* d_R_ptr, int n, bool commit_kv, bool use_dev_pos, int pos0, bool want_next) {
+    void enqueue_body(const float* d_R_ptr, int n, bool commit_kv, bool use_dev_pos, int pos0, bool want_next,
+                      bool skip_rsel = false, bool skip_ix_restore = false, bool include_arg_d2h = false) {
         std::string err;
         const int D = c.D, HD = c.hcD();
         strata::q4lite::gpu::hc_norm(d_E, emb_n, n, 1, D, c.eps, d_en, stream);
@@ -608,14 +646,18 @@ struct MixMtpDrafter {
 
         const size_t tail_bytes = static_cast<size_t>(3) * as.ixd * sizeof(float);
         if (use_dev_pos) {
-            if (commit_kv) check(hipMemcpyAsync(ast.ix_tail, d_ix_tail_saved, tail_bytes, hipMemcpyDeviceToDevice, stream), "mtp restore ix_tail");
+            if (commit_kv && !skip_ix_restore) {
+                check(hipMemcpyAsync(ast.ix_tail, d_ix_tail_saved, tail_bytes, hipMemcpyDeviceToDevice, stream), "mtp restore ix_tail");
+            }
             if (!strata::q4lite::attn_window_dev(as, aw, ast, asc, win, vb, n, d_pq, d_pk, d_pv, d_pix, d_po, stream, err)) {
                 std::fprintf(stderr, "MTP attn_window_dev error: %s\n", err.c_str());
                 std::exit(1);
             }
             if (commit_kv) check(hipMemcpyAsync(d_ix_tail_saved, ast.ix_tail, tail_bytes, hipMemcpyDeviceToDevice, stream), "mtp save ix_tail");
         } else {
-            if (has_saved_tail) check(hipMemcpyAsync(ast.ix_tail, d_ix_tail_saved, tail_bytes, hipMemcpyDeviceToDevice, stream), "mtp restore ix_tail");
+            if (has_saved_tail && !skip_ix_restore) {
+                check(hipMemcpyAsync(ast.ix_tail, d_ix_tail_saved, tail_bytes, hipMemcpyDeviceToDevice, stream), "mtp restore ix_tail");
+            }
             if (!strata::q4lite::attn_run(as, aw, ast, asc, d_pq, d_pk, d_pv, d_pix, n, pos0, d_po, stream, err)) {
                 std::fprintf(stderr, "MTP attn_run error: %s\n", err.c_str());
                 std::exit(1);
@@ -640,7 +682,9 @@ struct MixMtpDrafter {
         strata::q4lite::gpu::moe_dn(sec4, d_experts, 0, d_ridx, n, c.top_k, c.n_exp, D, c.I_moe, d_act, false, d_ye, stream, slab_tab);
         strata::q4lite::gpu::moe_merge_inject(d_ye, d_rw, d_shy, d_sg, d_raw, n, c.top_k, D, c.hc, d_Rm, stream);
 
-        check(hipMemcpyAsync(d_Rsel, d_Rm + static_cast<size_t>(n - 1) * HD, static_cast<size_t>(HD) * sizeof(float), hipMemcpyDeviceToDevice, stream), "mtp Rsel");
+        if (!skip_rsel) {
+            check(hipMemcpyAsync(d_Rsel, d_Rm + static_cast<size_t>(n - 1) * HD, static_cast<size_t>(HD) * sizeof(float), hipMemcpyDeviceToDevice, stream), "mtp Rsel");
+        }
 
         if (want_next) {
             hc_read(fhc, d_Rsel, 1);
@@ -659,6 +703,9 @@ struct MixMtpDrafter {
                 apply_loras(head.N, head.K, false);
                 strata::q4lite::gpu::argmax_rows_q4(d_lg, 1, head.N, d_arg, 16, stream);
             }
+            if (include_arg_d2h) {
+                check(hipMemcpyAsync(h_arg_pinned, d_arg, sizeof(int), hipMemcpyDeviceToHost, stream), "mtp arg d2h");
+            }
         }
     }
 
@@ -676,42 +723,124 @@ struct MixMtpDrafter {
     int step(const float* d_R, const int32_t* host_toks, int n, int pos0, bool commit_kv, bool want_next) {
         if (!loaded || !d_R || !host_toks || n < 1 || n > kMaxN) return 0;
         if (pos0 < 0 || pos0 + n > max_ctx) return -1;
+        const bool gpu_chain = gpu_chain_enabled();
+        if (gpu_chain != graphs_gpu_chain_mode) {
+            invalidate_graphs();
+            graphs_gpu_chain_mode = gpu_chain;
+        }
         const size_t row_d = static_cast<size_t>(c.D), row_hd = static_cast<size_t>(c.hcD());
-        if (emb_h2d_inflight && ev_emb_h2d) {
-            check(hipEventSynchronize(ev_emb_h2d), "mtp wait emb h2d");
-            emb_h2d_inflight = false;
+        const size_t slot_stride = static_cast<size_t>(kMaxN) * row_d;
+
+        int emb_slot = 0;
+        if (gpu_chain) {
+            emb_slot = emb_ring_cursor;
+            emb_ring_cursor = (emb_ring_cursor + 1) % kEmbedRingSlots;
+            if (emb_ring_inflight[emb_slot] && ev_emb_ring[emb_slot]) {
+                const hipError_t q = hipEventQuery(ev_emb_ring[emb_slot]);
+                if (q == hipErrorNotReady) {
+                    check(hipEventSynchronize(ev_emb_ring[emb_slot]), "mtp wait emb ring h2d");
+                } else if (q != hipSuccess) {
+                    check(q, "mtp query emb ring h2d");
+                }
+                emb_ring_inflight[emb_slot] = false;
+            }
+        } else {
+            if (emb_ring_inflight[0] && ev_emb_ring[0]) {
+                check(hipEventSynchronize(ev_emb_ring[0]), "mtp wait emb h2d");
+                emb_ring_inflight[0] = false;
+            }
         }
+
+        float* h_emb_slot = h_embed_pinned + static_cast<size_t>(emb_slot) * slot_stride;
         for (int i = 0; i < n; ++i) {
-            target->embed_row_f32(host_toks[i], h_embed_pinned + static_cast<size_t>(i) * row_d);
+            target->embed_row_f32(host_toks[i], h_emb_slot + static_cast<size_t>(i) * row_d);
         }
-        check(hipMemcpyAsync(d_E, h_embed_pinned, static_cast<size_t>(n) * row_d * sizeof(float), hipMemcpyHostToDevice, stream), "mtp emb h2d");
-        if (ev_emb_h2d) {
-            check(hipEventRecord(ev_emb_h2d, stream), "mtp record emb h2d");
-            emb_h2d_inflight = true;
+        check(hipMemcpyAsync(d_E, h_emb_slot, static_cast<size_t>(n) * row_d * sizeof(float), hipMemcpyHostToDevice, stream), "mtp emb h2d");
+        if ((!gpu_chain || !want_next) && ev_emb_ring[emb_slot]) {
+            check(hipEventRecord(ev_emb_ring[emb_slot], stream), "mtp record emb h2d");
+            emb_ring_inflight[emb_slot] = true;
         }
+
+        bool arg_d2h_enqueued = false;
+        const bool skip_rsel = gpu_chain && !want_next;
 
         if (use_graph && has_saved_tail && !commit_kv && want_next && n == 1 && d_R == d_Rsel) {
             strata::q4lite::attn_win_set_pos(as, win, pos0, 1, stream);
             run_or_capture_graph(chain_graph, chain_warmed, "mtp cgraph", "mtp cgraph launch",
-                                 [&]() { enqueue_body(d_Rsel, 1, false, true, pos0, true); });
+                                 [&]() { enqueue_body(d_Rsel, 1, false, true, pos0, true, false, false, gpu_chain); });
+            arg_d2h_enqueued = gpu_chain;
+            ix_tail_dirty = true;
         } else if (use_graph && has_saved_tail && commit_kv && n >= 1 && n <= kMaxN) {
-            check(hipMemcpyAsync(d_R_in, d_R, static_cast<size_t>(n) * row_hd * sizeof(float), hipMemcpyDeviceToDevice, stream), "mtp R_in");
-            strata::q4lite::attn_win_set_pos(as, win, pos0, n, stream);
-            auto& gr = want_next ? ref_graph[n] : ref_nohead_graph[n];
-            auto& wm = want_next ? ref_warmed[n] : ref_nohead_warmed[n];
-            run_or_capture_graph(gr, wm, want_next ? "mtp rgraph" : "mtp rnhgraph",
-                                 want_next ? "mtp rgraph launch" : "mtp rnhgraph launch",
-                                 [&]() { enqueue_body(d_R_in, n, true, true, pos0, want_next); });
+            if (gpu_chain && want_next) {
+                strata::q4lite::attn_win_set_pos(as, win, pos0, n, stream);
+                if (!ref_warmed[n]) {
+                    ref_bound_d_R[n] = d_R;
+                    enqueue_body(d_R, n, true, true, pos0, true, false, !ix_tail_dirty, true);
+                    ref_warmed[n] = true;
+                    arg_d2h_enqueued = true;
+                } else if (d_R == ref_bound_d_R[n]) {
+                    if (!ref_graph[n]) {
+                        capture_graph_safe(ref_graph[n],
+                                           [&]() { enqueue_body(d_R, n, true, true, pos0, true, false, false, true); },
+                                           "mtp rgraph");
+                    }
+                    check(hipGraphLaunch(ref_graph[n], stream), "mtp rgraph launch");
+                    arg_d2h_enqueued = true;
+                } else {
+                    enqueue_body(d_R, n, true, true, pos0, true, false, !ix_tail_dirty, true);
+                    arg_d2h_enqueued = true;
+                }
+            } else {
+                if (!gpu_chain || d_R != d_R_in) {
+                    check(hipMemcpyAsync(d_R_in, d_R, static_cast<size_t>(n) * row_hd * sizeof(float), hipMemcpyDeviceToDevice, stream), "mtp R_in");
+                }
+                strata::q4lite::attn_win_set_pos(as, win, pos0, n, stream);
+                auto& gr = want_next ? ref_graph[n] : ref_nohead_graph[n];
+                auto& wm = want_next ? ref_warmed[n] : ref_nohead_warmed[n];
+                run_or_capture_graph(gr, wm, want_next ? "mtp rgraph" : "mtp rnhgraph",
+                                     want_next ? "mtp rgraph launch" : "mtp rnhgraph launch",
+                                     [&]() { enqueue_body(d_R_in, n, true, true, pos0, want_next, skip_rsel, false, false); });
+            }
+            ix_tail_dirty = false;
         } else {
             if (!commit_kv) strata::q4lite::attn_win_set_pos(as, win, pos0, n, stream);
-            enqueue_body(d_R, n, commit_kv, !commit_kv, pos0, want_next);
+            const bool skip_ix_restore = gpu_chain && commit_kv && !ix_tail_dirty;
+            enqueue_body(d_R, n, commit_kv, !commit_kv, pos0, want_next, skip_rsel, skip_ix_restore, gpu_chain && want_next);
+            arg_d2h_enqueued = gpu_chain && want_next;
+            ix_tail_dirty = !commit_kv;
         }
 
         if (!want_next) return -1;
-        check(hipMemcpyAsync(h_arg_pinned, d_arg, sizeof(int), hipMemcpyDeviceToHost, stream), "mtp arg d2h");
-        check(hipStreamSynchronize(stream), "mtp step sync");
-        emb_h2d_inflight = false;
+        if (!arg_d2h_enqueued) {
+            check(hipMemcpyAsync(h_arg_pinned, d_arg, sizeof(int), hipMemcpyDeviceToHost, stream), "mtp arg d2h");
+        }
+        if (gpu_chain && ev_arg_d2h) {
+            check(hipEventRecord(ev_arg_d2h, stream), "mtp record arg d2h");
+            check(hipEventSynchronize(ev_arg_d2h), "mtp wait arg d2h");
+        } else {
+            check(hipStreamSynchronize(stream), "mtp step sync");
+        }
+        for (int i = 0; i < kEmbedRingSlots; ++i) emb_ring_inflight[i] = false;
         return *h_arg_pinned;
+    }
+
+    int draft_chain(const float* d_R, const int32_t* host_toks, int n, int pos0, int spec_k, int32_t* out_drafts) {
+        if (!loaded || !d_R || !host_toks || !out_drafts || n < 1 || n > kMaxN || spec_k < 1 || spec_k > kMaxN) {
+            return 0;
+        }
+        if (pos0 < 0 || pos0 + n + spec_k - 1 > max_ctx) return 0;
+        const int d0 = step(d_R, host_toks, n, pos0, /*commit_kv=*/true, /*want_next=*/true);
+        if (d0 < 0) return 0;
+        out_drafts[0] = d0;
+        int produced = 1;
+        for (int j = 1; j < spec_k; ++j) {
+            const int dj = step(last_stream(), &out_drafts[j - 1], 1, pos0 + n + j - 1,
+                                /*commit_kv=*/false, /*want_next=*/true);
+            if (dj < 0) break;
+            out_drafts[j] = dj;
+            ++produced;
+        }
+        return produced;
     }
 
     const float* last_stream() const { return d_Rsel; }
@@ -751,7 +880,10 @@ struct MixMtpDrafter {
         freep(w_f32_arena); freep(w_bf16_arena);
         freep(sec4); freep(d_experts); freep(slab_tab);
         freep(arena);
-        if (ev_emb_h2d) (void)hipEventDestroy(ev_emb_h2d);
+        for (int i = 0; i < kEmbedRingSlots; ++i) {
+            if (ev_emb_ring[i]) { (void)hipEventDestroy(ev_emb_ring[i]); ev_emb_ring[i] = nullptr; }
+        }
+        if (ev_arg_d2h) { (void)hipEventDestroy(ev_arg_d2h); ev_arg_d2h = nullptr; }
         if (h_embed_pinned) (void)hipHostFree(h_embed_pinned);
         if (h_arg_pinned) (void)hipHostFree(h_arg_pinned);
         if (h_mtp_kv_pinned) (void)hipHostFree(h_mtp_kv_pinned);

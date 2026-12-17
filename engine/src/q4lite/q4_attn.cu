@@ -672,6 +672,21 @@ __global__ void __launch_bounds__(32, 1) decode_pos_kernel(int32_t* pos, int32_t
         steps[K::kStepWidth] = min(n_kv, budget + (n_kv - n_bid * ixb));
     }
 }
+
+__global__ void __launch_bounds__(32, 1) decode_pos_inc_kernel(int32_t* __restrict__ pos, int32_t* __restrict__ steps, int budget, int ixb) {
+    if (threadIdx.x != 0) return;
+    const int p = steps[K::kStepPos] + 1;
+#pragma unroll
+    for (int i = 0; i < 16; ++i) {
+        pos[i] = p;
+    }
+    const int n_kv = p + 1;
+    steps[K::kStepPos] = p;
+    steps[K::kStepNKv] = n_kv;
+    const int n_bid = div_pos_fast(n_kv, ixb);
+    steps[K::kStepNBid] = n_bid;
+    steps[K::kStepWidth] = min(n_kv, budget + (n_kv - n_bid * ixb));
+}
 }  // namespace
 
 size_t attn_decode_dev_bytes() { return 128; }
@@ -684,6 +699,11 @@ bool attn_decode_dev_assign(void* base, AttnDecodeDev& o) {
 void attn_decode_set_pos(const AttnShape& s, const AttnDecodeDev& d, int pos, cudaStream_t stream) {
     if (!d.pos || !d.steps) return;
     decode_pos_kernel<<<1, 32, 0, stream>>>(d.pos, d.steps, pos, s.ix_budget, s.ixb);
+}
+
+void attn_decode_inc_pos(const AttnShape& s, const AttnDecodeDev& d, cudaStream_t stream) {
+    if (!d.pos || !d.steps) return;
+    decode_pos_inc_kernel<<<1, 1, 0, stream>>>(d.pos, d.steps, s.ix_budget, s.ixb);
 }
 
 bool attn_decode_dev(const AttnShape& s, const AttnWeights& w, const AttnState& st, AttnScratch& sc, const AttnDecodeDev& d, const float* q_proj, const float* k_proj,

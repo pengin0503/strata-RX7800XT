@@ -353,9 +353,9 @@ bool Hy4EngramReader::fetch_rows_f32(const uint64_t* global_row_ids, size_t n, f
     misses.clear();
     if (misses.capacity() < n) misses.reserve(n);
 
+    stats_.total_lookups += n;
     for (size_t i = 0; i < n; ++i) {
         const uint64_t rid = global_row_ids[i];
-        ++stats_.total_lookups;
         if (const uint8_t* seed_row = find_seed_row_ptr(seed_index_, seed_rows_, rid)) {
             ++stats_.seed_hits;
             decode_raw_row(seed_row, out_f32 + i * HY4_ENGRAM_ROW_DIM);
@@ -423,7 +423,7 @@ bool Hy4EngramReader::fetch_rows_f32(const uint64_t* global_row_ids, size_t n, f
         if (lru_cap_ > 0 && lru_map_.find(m.row_id) == lru_map_.end()) {
             while (lru_ref_[lru_clock_]) {
                 lru_ref_[lru_clock_] = 0;
-                lru_clock_ = (lru_clock_ + 1) % lru_cap_;
+                if (++lru_clock_ == lru_cap_) lru_clock_ = 0;
             }
             const uint32_t slot = static_cast<uint32_t>(lru_clock_);
             if (lru_keys_[slot] != UINT64_MAX) lru_map_.erase(lru_keys_[slot]);
@@ -431,7 +431,7 @@ bool Hy4EngramReader::fetch_rows_f32(const uint64_t* global_row_ids, size_t n, f
             lru_ref_[slot] = 1;
             std::memcpy(lru_data_.data() + static_cast<size_t>(slot) * HY4_ENGRAM_ROW_BYTES, raw_row, HY4_ENGRAM_ROW_BYTES);
             lru_map_.emplace(m.row_id, slot);
-            lru_clock_ = (lru_clock_ + 1) % lru_cap_;
+            if (++lru_clock_ == lru_cap_) lru_clock_ = 0;
         }
     }
     return true;

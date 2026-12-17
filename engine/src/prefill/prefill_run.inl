@@ -294,7 +294,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
     std::vector<int> stage_of; stage_of.reserve(ne_res);
     std::vector<int> job_of; job_of.reserve(ne_res);
 
-    // Hoist per-run_impl dynamic env switches once (zero per-layer/per-half getenv() overhead, zero stale static const caches).
+    // Hoist per-run_impl dynamic env switches once (zero per-layer/per-half/per-GEMM getenv() overhead, zero stale static const caches).
+    const env_cfg::ScopedRunEnv run_env_scope;
     const bool step_sync = env_cfg::pf_step_sync();
     const bool stop_in_chunk = env_cfg::stop_layers();
     const bool kva_gdn_norm = env_cfg::kva_gdn_norm();

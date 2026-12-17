@@ -15,47 +15,17 @@ void check(const char* what) {
 
 __device__ __forceinline__ float bf16f(uint16_t h) { return __uint_as_float((uint32_t) h << 16); }
 
-#if defined(__HIP_PLATFORM_AMD__) && defined(__HIP_DEVICE_COMPILE__)
-#if defined(__has_builtin)
-#if __has_builtin(__builtin_nontemporal_load)
-#define STRATA_DF2_HAS_NT_LOAD 1
-#endif
-#endif
-#endif
-#ifndef STRATA_DF2_HAS_NT_LOAD
-#define STRATA_DF2_HAS_NT_LOAD 0
-#endif
-
-#if STRATA_DF2_HAS_NT_LOAD
-using df2_i32x4 = int32_t __attribute__((ext_vector_type(4)));
-using df2_u32x2 = uint32_t __attribute__((ext_vector_type(2)));
-#endif
-
+// RDNA3 (gfx1101): MALL-preserving cached loads (__ldg) to avoid Infinity Cache bypass regressions.
 __device__ __forceinline__ int4 df2_nt_load_int4(const int4* ptr) {
-#if STRATA_DF2_HAS_NT_LOAD
-    const df2_i32x4 v = __builtin_nontemporal_load(reinterpret_cast<const df2_i32x4*>(ptr));
-    return make_int4(v[0], v[1], v[2], v[3]);
-#else
     return __ldg(ptr);
-#endif
 }
 
 __device__ __forceinline__ uint2 df2_nt_load_uint2(const uint2* ptr) {
-#if STRATA_DF2_HAS_NT_LOAD
-    const df2_u32x2 v = __builtin_nontemporal_load(reinterpret_cast<const df2_u32x2*>(ptr));
-    return make_uint2(v[0], v[1]);
-#else
     return __ldg(ptr);
-#endif
 }
 
 __device__ __forceinline__ float df2_nt_load_half_f32(const __half* ptr) {
-#if STRATA_DF2_HAS_NT_LOAD
-    const uint16_t bits = __builtin_nontemporal_load(reinterpret_cast<const uint16_t*>(ptr));
-    return __half2float(__ushort_as_half(bits));
-#else
     return __half2float(__ldg(ptr));
-#endif
 }
 
 // Unified lock-free atomic per-device property cache (replaces repeated GetDeviceProperties / DeviceGetAttribute queries).
@@ -225,12 +195,12 @@ __global__ void STRATA_DF2_ATTN_BOUNDS attn_part_kernel(const float* __restrict_
                                                        const float* __restrict__ kblk, const float* __restrict__ vblk,
                                                        const int32_t* __restrict__ anchor_pos, int ring_slots, int window, float* __restrict__ part, int variant,
                                                        const int64_t* __restrict__ tag, const int32_t* __restrict__ epoch_ptr, int nh, int nkv, bool causal) {
-    __shared__ __align__(16) float Qs[32 * AS];
-    __shared__ __align__(16) float Ks[32 * AS];   // the K tile, then the V tile
-    __shared__ __align__(16) float Ps[32 * PS];
-    __shared__ __align__(16) float Sc[32 * 33];
-    __shared__ __align__(16) float m_s[32], l_s[32], corr_s[32];
-    __shared__ __align__(16) unsigned char kvalid[32];   // key t of the tile holds the context row it should (ring tags, serve: a ring left by another conversation)
+    __shared__ alignas(16) float Qs[32 * AS];
+    __shared__ alignas(16) float Ks[32 * AS];   // the K tile, then the V tile
+    __shared__ alignas(16) float Ps[32 * PS];
+    __shared__ alignas(16) float Sc[32 * 33];
+    __shared__ alignas(16) float m_s[32], l_s[32], corr_s[32];
+    __shared__ alignas(16) unsigned char kvalid[32];   // key t of the tile holds the context row it should (ring tags, serve: a ring left by another conversation)
     const int qgrp = blockIdx.x, n_qgrp = nh >> 2, kvh = qgrp / (n_qgrp / nkv), chunk = blockIdx.y, tid = threadIdx.x;
     const int s = *anchor_pos;
     const int lo = s - (window - 1) > 0 ? s - (window - 1) : 0;
@@ -425,15 +395,15 @@ __global__ void __launch_bounds__(128, 2) attn_part_wmma_gfx11_kernel(
     const int64_t* __restrict__ tag, const int32_t* __restrict__ epoch_ptr, int nh, int nkv, bool causal) {
 #if STRATA_DF2_WMMA_GFX11
     constexpr int q_count = HalfQueries ? 16 : 32;
-    __shared__ __align__(16) _Float16 Qs[q_count * AS_H];
-    __shared__ __align__(16) union {
+    __shared__ alignas(16) _Float16 Qs[q_count * AS_H];
+    __shared__ alignas(16) union {
         _Float16 Ks[32 * AS_H];
         _Float16 Vt[HD * VS_H];
     } KV;
-    __shared__ __align__(16) _Float16 Ps[q_count * PS_H];
-    __shared__ __align__(16) float Sc[q_count * 33];
-    __shared__ __align__(16) float m_s[q_count], l_s[q_count], corr_s[q_count];
-    __shared__ __align__(16) unsigned char kvalid[32];
+    __shared__ alignas(16) _Float16 Ps[q_count * PS_H];
+    __shared__ alignas(16) float Sc[q_count * 33];
+    __shared__ alignas(16) float m_s[q_count], l_s[q_count], corr_s[q_count];
+    __shared__ alignas(16) unsigned char kvalid[32];
 
     const int qgrp = blockIdx.x, n_qgrp = nh >> 2, kvh = qgrp / (n_qgrp / nkv), chunk = blockIdx.y, tid = threadIdx.x;
     const int wave = tid >> 5, lane = tid & 31, l16 = lane & 15, hi = lane >> 4;
@@ -611,22 +581,17 @@ __global__ void __launch_bounds__(128, 2) attn_part_wmma_gfx11_kernel(
 }
 
 static bool df2_attn_wmma_enabled() {
-    static std::atomic<int> cached{-2};  // -2 uninit, 0 off, 1 force-on, 2 def-on, 3 def-off
-    int st = cached.load(std::memory_order_relaxed);
-    if (st == -2) {
-        const char* v = std::getenv("STRATA_DFLASH_WMMA");
-        if (v != nullptr && v[0] != '\0') {
-            st = (v[0] != '0') ? 1 : 0;
-        } else {
-            const char* off11 = std::getenv("STRATA_GFX11_DEFAULTS");
-            const char* woff11 = std::getenv("STRATA_GFX11_WMMA_DEFAULTS");
-            const bool def_on = !(off11 != nullptr && off11[0] == '0') &&
-                                !(woff11 != nullptr && woff11[0] == '0');
-            st = def_on ? 2 : 3;
+    const char* v = std::getenv("STRATA_DFLASH_WMMA");
+    if (v != nullptr && v[0] != '\0') {
+        if (v[0] == '0') return false;
+    } else {
+        const char* off11 = std::getenv("STRATA_GFX11_DEFAULTS");
+        const char* woff11 = std::getenv("STRATA_GFX11_WMMA_DEFAULTS");
+        if ((off11 != nullptr && off11[0] == '0') ||
+            (woff11 != nullptr && woff11[0] == '0')) {
+            return false;
         }
-        cached.store(st, std::memory_order_relaxed);
     }
-    if (st == 0 || st == 3) return false;
     const Df2DevicePropsEntry* props = df2_current_device_props();
     return props != nullptr && props->is_gfx11_wmma;
 }
@@ -660,15 +625,15 @@ __global__ void __launch_bounds__(128) attn_part_tc_kernel(
     const int32_t* __restrict__ anchor_pos, int ring_slots, int window, float* __restrict__ part, int variant,
     const int64_t* __restrict__ tag, const int32_t* __restrict__ epoch_ptr) {
 #if STRATA_DF2_TC_SM80
-    __shared__ __align__(16) uint16_t Qs[32 * AS16];        // 8,704 B
-    __shared__ __align__(16) union {
+    __shared__ alignas(16) uint16_t Qs[32 * AS16];        // 8,704 B
+    __shared__ alignas(16) union {
         uint16_t K[32 * AS16];                              // 8,704 B: [t][d]
         uint16_t VT[HD * VS16];                             // 9,216 B: [d][t]
     } kv_s;
-    __shared__ __align__(16) uint16_t Ps16[32 * VS16];      // 2,304 B: [qi][t]
-    __shared__ __align__(16) float Sc[32 * 33];                           // 4,224 B
-    __shared__ __align__(16) float m_s[32], l_s[32], corr_s[32];
-    __shared__ __align__(16) unsigned char kvalid[32];
+    __shared__ alignas(16) uint16_t Ps16[32 * VS16];      // 2,304 B: [qi][t]
+    __shared__ alignas(16) float Sc[32 * 33];                           // 4,224 B
+    __shared__ alignas(16) float m_s[32], l_s[32], corr_s[32];
+    __shared__ alignas(16) unsigned char kvalid[32];
 
     const int kvh = blockIdx.x, chunk = blockIdx.y, tid = threadIdx.x;
     const int warp = tid >> 5, lane = tid & 31;
@@ -981,9 +946,13 @@ __device__ __forceinline__ void df2_gemm_core(
         const int4* xv_st = xv + (size_t) st * 32;
         float xs[8];
 #pragma unroll
-        for (int c = 0; c < 8; ++c) xs[c] = __ldg(xd_st + (size_t) c * nb);
+        for (int c = 0; c < 8; ++c) {
+            if (c >= ncols) break;
+            xs[c] = __ldg(xd_st + (size_t) c * nb);
+        }
 #pragma unroll
         for (int c = 0; c < 8; ++c) {
+            if (c >= ncols) break;
             const int4 x = __ldg(xv_st + (size_t) c * xq_col_stride);
             int xsum = 0;
             if constexpr (Q4) {

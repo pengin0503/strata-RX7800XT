@@ -557,6 +557,65 @@ void unit_tests() {
         unsetenv("STRATA_SWIFT_SAM_HYBRID");
         check(!d.should_bypass_mtp(k, false), "unsetting STRATA_SWIFT_SAM_HYBRID disables bypass dynamically");
     }
+    {   // R44 (shelf 67a74ad5 port): chunked prompt prefix ingestion + batched prefetch parity across all 3 index modes
+        unsetenv("STRATA_SUFFIX_PREFILL_OVERLAP");
+        check(!SuffixDrafter::prefill_overlap_from_env(), "STRATA_SUFFIX_PREFILL_OVERLAP defaults OFF");
+        setenv("STRATA_SUFFIX_PREFILL_OVERLAP", "1", 1);
+        check(SuffixDrafter::prefill_overlap_from_env(), "STRATA_SUFFIX_PREFILL_OVERLAP=1 toggles dynamically");
+        unsetenv("STRATA_SUFFIX_PREFILL_OVERLAP");
+
+        struct Mode { int auto_min; bool shelf; };
+        const Mode modes[] = {{0, false}, {4, false}, {0, true}};
+        for (const Mode& mode : modes) {
+            for (size_t n : {size_t{0}, size_t{1}, size_t{3}, size_t{4}, size_t{65}, size_t{2048}, size_t{16384}}) {
+                std::vector<int64_t> prompt(n);
+                for (size_t i = 0; i < n; ++i) prompt[i] = static_cast<int64_t>((i * 131u + 7u) % 4093u);
+                if (n >= 64) {
+                    const size_t src = n - 48;
+                    std::copy_n(prompt.begin() + static_cast<std::ptrdiff_t>(src), 12,
+                                prompt.end() - 12);
+                }
+                SuffixDrafter bulk(3, 64, 32768, mode.auto_min, mode.shelf);
+                bulk.set_prompt(prompt);
+                const int32_t first_gen = n >= 64 ? static_cast<int32_t>(prompt[n - 36]) : 42;
+                bulk.append(first_gen);
+
+                for (size_t width : {size_t{1}, size_t{7}, size_t{64}, size_t{2048}}) {
+                    if (n >= 16384 && width < 64) continue;
+                    SuffixDrafter inc(3, 64, 32768, mode.auto_min, mode.shelf);
+                    for (size_t i = 0; i < n; i += width) {
+                        const size_t end = std::min(n, i + width);
+                        const size_t budget = std::max<size_t>(64u, 4u * (end - i));
+                        inc.ingest_prompt_prefix(prompt.data(), end, budget);
+                    }
+                    inc.set_prompt(prompt);
+                    inc.append(first_gen);
+                    check(inc.history() == bulk.history(), "chunked prompt ingest history matches bulk set_prompt");
+                    int32_t a[16]{}, b[16]{};
+                    const int ka = inc.propose(16, a);
+                    const int kb = bulk.propose(16, b);
+                    check(ka == kb && inc.last_match() == bulk.last_match() &&
+                          inc.last_source() == bulk.last_source() && std::equal(a, a + ka, b),
+                          "chunked prompt ingest proposal matches bulk set_prompt");
+                }
+            }
+            // Cancelled in-flight prompt followed by a different prompt must recover cleanly.
+            SuffixDrafter rec(3, 64, 4096, mode.auto_min, mode.shelf);
+            std::vector<int64_t> p1(1024), p2(512);
+            for (size_t i = 0; i < p1.size(); ++i) p1[i] = static_cast<int64_t>(i % 97);
+            for (size_t i = 0; i < p2.size(); ++i) p2[i] = static_cast<int64_t>((i + 31) % 89);
+            std::copy_n(p2.begin() + 100, 12, p2.end() - 12);
+            rec.ingest_prompt_prefix(p1.data(), 512, 256);
+            rec.ingest_prompt_prefix(p2.data(), 256, 256);
+            rec.set_prompt(p2);
+            SuffixDrafter ref(3, 64, 4096, mode.auto_min, mode.shelf);
+            ref.set_prompt(p2);
+            int32_t a[16]{}, b[16]{};
+            const int ka = rec.propose(16, a), kb = ref.propose(16, b);
+            check(rec.history() == ref.history() && ka == kb && std::equal(a, a + ka, b),
+                  "cancelled chunked prompt recovers identically on new prompt");
+        }
+    }
     std::printf("suffix_drafter unit tests: %s\n", g_fail ? "FAILED" : "OK");
 }
 }  // namespace

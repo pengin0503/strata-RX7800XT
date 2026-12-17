@@ -50,8 +50,16 @@ TDR_COUNT_MAX = 0
 # Verdict Thresholds & Strings
 DEFAULT_PROMOTE_MIN_GAIN_PCT = 0.5
 DEFAULT_ROLLBACK_REGRESSION_PCT = -1.0
+DEFAULT_REPEATS = 3
 DEFAULT_TURNS_PER_TASK = 20
 DEFAULT_TOKENS_PER_TURN = 512
+DEFAULT_CTX = 262144
+
+# --sprint convenience mode (~10x per-pass token cut + 3x repeat cut for rapid RX 7800 XT runs)
+SPRINT_REPEATS = 1
+SPRINT_TURNS_PER_TASK = 4
+SPRINT_TOKENS_PER_TURN = 256
+SPRINT_CTX = 32768
 
 VERDICT_PROMOTE = "PROMOTE"
 VERDICT_HOLD = "HOLD"
@@ -417,6 +425,7 @@ def build_powershell_commands(
     bench_exe: str = r".\build\bin\strata-bench.exe",
     model_path: str = r"K:\Strata\models\Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS.gguf",
     baseline_tag: str = "Base_W9",
+    sprint: bool = False,
 ) -> Dict[str, str]:
     """Emit exact PowerShell 7 command lines for real RX 7800 XT A/B execution."""
     step = STEP_BY_FLAG.get(flag_id)
@@ -429,11 +438,18 @@ def build_powershell_commands(
         "Remove-Item Env:HSA_OVERRIDE_GFX_VERSION -ErrorAction SilentlyContinue"
     )
     reset_all = "; ".join(f"$env:{s.env_var}='0'" for s in PHASE2_LADDER)
-    common = f"& '{bench_exe}' --model '{model_path}' --kv k8v4 --ctx 262144 --baseline '{baseline_tag}'"
+    ctx_val = SPRINT_CTX if sprint else DEFAULT_CTX
+    sprint_flags = (
+        f" --repeats {SPRINT_REPEATS} --turns {SPRINT_TURNS_PER_TASK} --max-tokens {SPRINT_TOKENS_PER_TURN}"
+        if sprint
+        else ""
+    )
+    common = f"& '{bench_exe}' --model '{model_path}' --kv k8v4 --ctx {ctx_val} --baseline '{baseline_tag}'{sprint_flags}"
+    eval_sprint = " --sprint" if sprint else ""
     return {
         "baseline": f"pwsh -NoProfile -Command \"{cleanup}; {reset_all}; {common} --telemetry-hwinfo --json-out 'artifacts\\ab_{baseline_tag}.json'\"",
         "candidate": f"pwsh -NoProfile -Command \"{cleanup}; {reset_all}; $env:{env_var}='1'; {common} --candidate-flag '{env_var}' --telemetry-hwinfo --json-out 'artifacts\\ab_{flag_id}.json'\"",
-        "evaluate": f"pwsh -NoProfile -Command \"Set-Location '{repo_root}'; python tools\\rx7800xt_first_boot_ab.py --baseline-json 'artifacts\\ab_{baseline_tag}.json' --candidate-json 'artifacts\\ab_{flag_id}.json' --step '{flag_id}' --json\"",
+        "evaluate": f"pwsh -NoProfile -Command \"Set-Location '{repo_root}'; python tools\\rx7800xt_first_boot_ab.py --baseline-json 'artifacts\\ab_{baseline_tag}.json' --candidate-json 'artifacts\\ab_{flag_id}.json' --step '{flag_id}'{eval_sprint} --json\"",
     }
 
 
@@ -445,6 +461,7 @@ def build_linux_rocm_commands(
     model_path: str = "~/Strata/models/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS.gguf",
     baseline_tag: str = "Base_W9",
     hip_device: str = "0",
+    sprint: bool = False,
 ) -> Dict[str, str]:
     """Emit bash command lines for Ubuntu 24.04.5 LTS + ROCm 10.2 RX 7800 XT (gfx1101) A/B runs."""
     step = STEP_BY_FLAG.get(flag_id)
@@ -454,11 +471,18 @@ def build_linux_rocm_commands(
         f"export HIP_VISIBLE_DEVICES={hip_device} STRATA_HIP_GRAPH=0 STRATA_KV_FP8=0 STRATA_HC_Q8=0"
     )
     reset_all = " ".join(f"{s.env_var}=0" for s in PHASE2_LADDER)
-    common = f"{bench_exe} --model {model_path} --kv k8v4 --ctx 262144 --baseline {baseline_tag}"
+    ctx_val = SPRINT_CTX if sprint else DEFAULT_CTX
+    sprint_flags = (
+        f" --repeats {SPRINT_REPEATS} --turns {SPRINT_TURNS_PER_TASK} --max-tokens {SPRINT_TOKENS_PER_TURN}"
+        if sprint
+        else ""
+    )
+    common = f"{bench_exe} --model {model_path} --kv k8v4 --ctx {ctx_val} --baseline {baseline_tag}{sprint_flags}"
+    eval_sprint = " --sprint" if sprint else ""
     return {
         "baseline": f"{cleanup} && env {reset_all} {common} --json-out artifacts/ab_{baseline_tag}.json",
         "candidate": f"{cleanup} && env {reset_all} {env_var}=1 {common} --candidate-flag {env_var} --json-out artifacts/ab_{flag_id}.json",
-        "evaluate": f"cd {repo_root} && python3 tools/rx7800xt_first_boot_ab.py --baseline-json artifacts/ab_{baseline_tag}.json --candidate-json artifacts/ab_{flag_id}.json --step {flag_id} --json",
+        "evaluate": f"cd {repo_root} && python3 tools/rx7800xt_first_boot_ab.py --baseline-json artifacts/ab_{baseline_tag}.json --candidate-json artifacts/ab_{flag_id}.json --step {flag_id}{eval_sprint} --json",
     }
 
 
@@ -469,9 +493,10 @@ def evaluate_ab_run(
     *,
     promote_min_gain_pct: float = DEFAULT_PROMOTE_MIN_GAIN_PCT,
     rollback_regression_pct: float = DEFAULT_ROLLBACK_REGRESSION_PCT,
-    turns_per_task: int = DEFAULT_TURNS_PER_TASK,
-    tokens_per_turn: int = DEFAULT_TOKENS_PER_TURN,
+    turns_per_task: Optional[int] = None,
+    tokens_per_turn: Optional[int] = None,
     electricity_rate_jpy_per_kwh: float = ELECTRICITY_RATE_JPY_PER_KWH,
+    sprint: bool = False,
 ) -> ABVerdictReport:
     """Evaluate a candidate A/B run against all RX 7800 XT hard/soft invariants."""
     hard: List[GateViolation] = []
@@ -526,10 +551,12 @@ def evaluate_ab_run(
     hard.extend(check_mutual_exclusion(candidate.active_flags, candidate.env_vars))
 
     # 6. Economics & composite verdict
+    eff_turns = turns_per_task if turns_per_task is not None else (SPRINT_TURNS_PER_TASK if sprint else DEFAULT_TURNS_PER_TASK)
+    eff_tokens = tokens_per_turn if tokens_per_turn is not None else (SPRINT_TOKENS_PER_TURN if sprint else DEFAULT_TOKENS_PER_TURN)
     economics = compute_economics(
         baseline, candidate,
-        turns_per_task=turns_per_task,
-        tokens_per_turn=tokens_per_turn,
+        turns_per_task=eff_turns,
+        tokens_per_turn=eff_tokens,
         electricity_rate_jpy_per_kwh=electricity_rate_jpy_per_kwh,
     )
 
@@ -553,11 +580,11 @@ def evaluate_ab_run(
         economics=economics,
         baseline=baseline,
         candidate=candidate,
-        powershell_commands=build_powershell_commands(flag_id),
+        powershell_commands=build_powershell_commands(flag_id, sprint=sprint),
     )
 
 
-def build_hardware_free_simulation(target_step: Optional[str] = None) -> Dict[str, Any]:
+def build_hardware_free_simulation(target_step: Optional[str] = None, *, sprint: bool = False) -> Dict[str, Any]:
     """Run deterministic hardware-free simulation across the Phase-2 ladder."""
     ladder_valid, ladder_errors = validate_ladder_order(PHASE2_LADDER)
     if target_step:
@@ -592,7 +619,7 @@ def build_hardware_free_simulation(target_step: Optional[str] = None) -> Dict[st
             vgpr_count=108, vram_mib=vram_mib, ram_gib=20.1, t_mem_c=77.5,
             active_flags=(step.flag_id,), env_vars={**base_env, step.env_var: "1"},
         )
-        verdict = evaluate_ab_run(step.flag_id, base_metrics, cand_metrics)
+        verdict = evaluate_ab_run(step.flag_id, base_metrics, cand_metrics, sprint=sprint)
         ab_results.append(verdict.to_dict())
         step_commands[step.flag_id] = verdict.powershell_commands
 
@@ -635,8 +662,20 @@ def build_hardware_free_simulation(target_step: Optional[str] = None) -> Dict[st
         },
         "ladder": [s.to_dict() for s in PHASE2_LADDER],
         "ab_results": ab_results,
+        "run_budget": {
+            "sprint": sprint,
+            "repeats": SPRINT_REPEATS if sprint else DEFAULT_REPEATS,
+            "turns_per_task": SPRINT_TURNS_PER_TASK if sprint else DEFAULT_TURNS_PER_TASK,
+            "tokens_per_turn": SPRINT_TOKENS_PER_TURN if sprint else DEFAULT_TOKENS_PER_TURN,
+            "ctx": SPRINT_CTX if sprint else DEFAULT_CTX,
+            "total_tokens_per_arm": (
+                SPRINT_REPEATS * SPRINT_TURNS_PER_TASK * SPRINT_TOKENS_PER_TURN
+                if sprint
+                else DEFAULT_REPEATS * DEFAULT_TURNS_PER_TASK * DEFAULT_TOKENS_PER_TURN
+            ),
+        },
         "powershell_plan": {
-            "baseline_command": build_powershell_commands(selected_steps[0].flag_id)["baseline"],
+            "baseline_command": build_powershell_commands(selected_steps[0].flag_id, sprint=sprint)["baseline"],
             "step_commands": step_commands,
         },
     }
@@ -673,6 +712,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--baseline-json", type=Path, default=None, help="Path to Base_W9 baseline telemetry JSON file.")
     parser.add_argument("--candidate-json", type=Path, default=None, help="Path to candidate run telemetry JSON file.")
     parser.add_argument("--json-out", type=Path, default=None, help="Atomically write structured JSON output (UTF-8) to this file path.")
+    parser.add_argument("--sprint", action="store_true", help="Rapid physical RX 7800 XT verification mode (~10x per-pass token cut, repeats=1, turns=4, max-tokens=256).")
     return parser
 
 
@@ -703,7 +743,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.baseline_json is not None and args.candidate_json is not None:
         baseline, candidate = _load_metrics_json(args.baseline_json), _load_metrics_json(args.candidate_json)
         flag_id = args.step or (candidate.active_flags[0] if candidate.active_flags else "CUSTOM_CANDIDATE")
-        report = evaluate_ab_run(flag_id, baseline, candidate)
+        report = evaluate_ab_run(flag_id, baseline, candidate, sprint=args.sprint)
         payload = {
             "schema_version": SCHEMA_VERSION, "task_id": TASK_ID, "mode": "evaluate",
             "status": "PASS" if report.verdict == VERDICT_PROMOTE else report.verdict,
@@ -718,7 +758,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 0 if report.verdict != VERDICT_ROLLBACK else 1
 
     mode_name = "hardware_free" if args.hardware_free or not args.dry_run else "dry_run"
-    result = build_hardware_free_simulation(target_step=args.step)
+    result = build_hardware_free_simulation(target_step=args.step, sprint=args.sprint)
     result["mode"] = mode_name
     _write_json(result)
     if args.emit_json:

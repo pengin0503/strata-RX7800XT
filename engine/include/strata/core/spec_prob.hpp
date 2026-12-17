@@ -170,6 +170,27 @@ inline SpecResult spec_verify_row(const SpecP& P, int32_t d, const SpecQ& Q, flo
     const bool accept = pd > 0.0 && (point ? ua < pd : ua * qd < pd);
     if (accept) return {d, 1};
     // the residual over p's support: max(0, p - q) (q = delta at d for a point mass: p without d)
+    // For larger Q supports (qn <= 64), index Q into a 128-byte L1D stack table so residual
+    // lookup is O(n + qn) instead of O(n * qn), preserving exact first-match-wins semantics.
+    constexpr uint32_t kQTabMask = 127u;
+    int8_t q_slot[128];
+    const bool use_q_tab = !point && qn > 8;
+    if (use_q_tab) {
+        std::memset(q_slot, -1, sizeof(q_slot));
+        for (int j = 0; j < qn; ++j) {
+            const int32_t id = Q.id[j];
+            uint32_t h = (static_cast<uint32_t>(id) * 2654435761u) >> 25u;
+            while (true) {
+                const int8_t cur = q_slot[h];
+                if (cur < 0) {
+                    q_slot[h] = static_cast<int8_t>(j);
+                    break;
+                }
+                if (Q.id[cur] == id) break;
+                h = (h + 1u) & kQTabMask;
+            }
+        }
+    }
     double w[kSpecQEntries];
     double sum = 0.0;
     for (int i = 0; i < n; ++i) {
@@ -179,10 +200,24 @@ inline SpecResult spec_verify_row(const SpecP& P, int32_t d, const SpecQ& Q, flo
             wi = P.id[i] == d ? 0.0 : pi;
         } else {
             double qi = 0.0;
-            for (int j = 0; j < qn; ++j) {
-                if (Q.id[j] == P.id[i]) {
-                    qi = detail::sanitize_spec_prob(static_cast<double>(Q.q[j]));
-                    break;
+            if (use_q_tab) {
+                const int32_t pid = P.id[i];
+                uint32_t h = (static_cast<uint32_t>(pid) * 2654435761u) >> 25u;
+                while (true) {
+                    const int8_t cur = q_slot[h];
+                    if (cur < 0) break;
+                    if (Q.id[cur] == pid) {
+                        qi = detail::sanitize_spec_prob(static_cast<double>(Q.q[cur]));
+                        break;
+                    }
+                    h = (h + 1u) & kQTabMask;
+                }
+            } else {
+                for (int j = 0; j < qn; ++j) {
+                    if (Q.id[j] == P.id[i]) {
+                        qi = detail::sanitize_spec_prob(static_cast<double>(Q.q[j]));
+                        break;
+                    }
                 }
             }
             wi = pi - qi;

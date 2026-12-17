@@ -266,8 +266,8 @@ __device__ __forceinline__ void gfx11_lds_barrier() {
 template <int O>
 __device__ __forceinline__ int w32_shfl_xor_i32(int v) {
 #if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
-    if constexpr (O == 16) return __builtin_amdgcn_permlanex16(v, v, 0x76543210u, 0xfedcba98u, false, false);
-    else return __builtin_amdgcn_update_dpp(v, v, 0x160 | O, 0xF, 0xF, false);
+    if constexpr (O == 16) return __builtin_amdgcn_permlanex16(v, v, 0x76543210u, 0xfedcba98u, false, true);
+    else return __builtin_amdgcn_update_dpp(v, v, 0x160 | O, 0xF, 0xF, true);
 #else
     return __shfl_xor(v, O, 32);
 #endif
@@ -282,12 +282,25 @@ __device__ __forceinline__ float w32_shfl_xor_f32(float v) {
 #endif
 }
 
+template <int O>
+__device__ __forceinline__ float w32_shfl_xor_f32_sum(float v) {
+#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
+    if constexpr (O == 16) {
+        return __int_as_float(__builtin_amdgcn_permlanex16(0, __float_as_int(v), 0x76543210u, 0xfedcba98u, false, true));
+    } else {
+        return __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x160 | O, 0xF, 0xF, true));
+    }
+#else
+    return __shfl_xor(v, O, 32);
+#endif
+}
+
 __device__ __forceinline__ float w32_sum_f32(float v) {
-    v += w32_shfl_xor_f32<16>(v);
-    v += w32_shfl_xor_f32<8>(v);
-    v += w32_shfl_xor_f32<4>(v);
-    v += w32_shfl_xor_f32<2>(v);
-    v += w32_shfl_xor_f32<1>(v);
+    v += w32_shfl_xor_f32_sum<16>(v);
+    v += w32_shfl_xor_f32_sum<8>(v);
+    v += w32_shfl_xor_f32_sum<4>(v);
+    v += w32_shfl_xor_f32_sum<2>(v);
+    v += w32_shfl_xor_f32_sum<1>(v);
     return v;
 }
 
@@ -340,30 +353,21 @@ __device__ __forceinline__ void w32_argmax_reduce(float& val, int32_t& idx) {
     step(std::integral_constant<int, 1>{});
 }
 
+// Cached weight loads on RDNA3/gfx1101 (avoids slc=1 non-temporal regression).
 template <typename T>
 __device__ __forceinline__ T nt_ld(const T* p) {
-#if defined(__HIP_DEVICE_COMPILE__) && defined(__HIP_PLATFORM_AMD__)
-    return __builtin_nontemporal_load(p);
-#else
     return *p;
-#endif
 }
 
 __device__ __forceinline__ int nt_ld_b2_i32(const void* ptr, int i32) {
-#if defined(__HIP_DEVICE_COMPILE__) && defined(__HIP_PLATFORM_AMD__)
     const uint16_t* p16 = static_cast<const uint16_t*>(ptr) + 2 * i32;
     const uintptr_t addr = reinterpret_cast<uintptr_t>(p16);
     if ((addr & 3u) == 0u) {
-        return static_cast<int>(__builtin_nontemporal_load(reinterpret_cast<const uint32_t*>(addr)));
+        return static_cast<int>(*reinterpret_cast<const uint32_t*>(addr));
     }
-    const uint32_t lo = __builtin_nontemporal_load(p16);
-    const uint32_t hi = __builtin_nontemporal_load(p16 + 1);
+    const uint32_t lo = p16[0];
+    const uint32_t hi = p16[1];
     return static_cast<int>(lo | (hi << 16));
-#else
-    const uint16_t* p = static_cast<const uint16_t*>(ptr);
-    return static_cast<int>(static_cast<uint32_t>(p[2 * i32]) |
-                            (static_cast<uint32_t>(p[2 * i32 + 1]) << 16));
-#endif
 }
 
 __device__ __forceinline__ void q4k_scale_min(const uint8_t* scales8, int bq8_offset, uint16_t aux[2]) {
@@ -446,8 +450,8 @@ verify_mmvq_q4k_w32_kernel(const uint8_t* __restrict__ W, std::size_t row_bytes,
                            int n_in, int n_out, int out_stride, float global_scale) {
     // 16 q8_1 blocks = 512 elements per tile; SoA stride-10 qs eliminates 2-way LDS bank conflicts
     // (for even b = 2*g, bank = (20*g + q8_sub) mod 32 hits all 32 banks exactly once; <= 3520 B LDS).
-    __shared__ __align__(16) __half2 sx_ds[N_TOK][16];
-    __shared__ __align__(16) int     sx_qs[N_TOK][16][10];
+    __shared__ alignas(16) __half2 sx_ds[N_TOK][16];
+    __shared__ alignas(16) int     sx_qs[N_TOK][16][10];
 
     const int tid  = threadIdx.x;
     const int wave = tid >> 5;
@@ -468,11 +472,10 @@ verify_mmvq_q4k_w32_kernel(const uint8_t* __restrict__ W, std::size_t row_bytes,
     for (int t = 0; t < N_TOK; ++t) { acc0[t] = 0.0f; acc1[t] = 0.0f; }
 
     // Each Wave32 covers 2 superblocks (512 elements) per tile:
-    // lanes 0..15 -> sb_local = 0 (iqs = 2*lane), lanes 16..31 -> sb_local = 1 (iqs = 2*(lane-16))
+    // lanes 0..15 -> sb_local = 0, lanes 16..31 -> sb_local = 1
     const int sb_local = lane >> 4;
-    const int iqs      = (lane & 15) * 2;
-    const int bq8_off  = 2 * ((iqs >> 1) >> 2);
-    const int q8_sub   = (iqs >> 1) & 3;
+    const int bq8_off  = (lane & 12) >> 1;
+    const int q8_sub   = lane & 3;
 
     for (int sb0 = 0; sb0 < n_sb; sb0 += 2) {
         const int sb_rem = (sb0 + 2 <= n_sb) ? 2 : 1;
@@ -538,11 +541,13 @@ verify_mmvq_q4k_w32_kernel(const uint8_t* __restrict__ W, std::size_t row_bytes,
 
 #pragma unroll
     for (int t = 0; t < N_TOK; ++t) {
-        const float y0 = w32_sum_f32(acc0[t]) * global_scale;
-        const float y1 = w32_sum_f32(acc1[t]) * global_scale;
-        if (lane == 0) {
-            if (r0_ok) Y[static_cast<std::size_t>(t) * out_stride + row0]     = y0;
-            if (r1_ok) Y[static_cast<std::size_t>(t) * out_stride + row0 + 1] = y1;
+        if (r0_ok) {
+            const float y0 = w32_sum_f32(acc0[t]);
+            if (lane == 0) Y[static_cast<std::size_t>(t) * out_stride + row0] = y0 * global_scale;
+        }
+        if (r1_ok) {
+            const float y1 = w32_sum_f32(acc1[t]);
+            if (lane == 0) Y[static_cast<std::size_t>(t) * out_stride + row0 + 1] = y1 * global_scale;
         }
     }
 }
@@ -553,8 +558,8 @@ verify_mmvq_q80_w32_kernel(const uint8_t* __restrict__ W, std::size_t row_bytes,
                            const VerifyBlockQ8_1* __restrict__ X, float* __restrict__ Y,
                            int n_in, int n_out, int out_stride, float global_scale) {
     // 8 q8_1 blocks = 256 elements per tile; XOR-swizzled SoA (col ^ (b >> 2)) gives 0 LDS bank conflicts.
-    __shared__ __align__(16) __half2 sx_ds[N_TOK][8];
-    __shared__ __align__(16) int     sx_qs[N_TOK][8][8];
+    __shared__ alignas(16) __half2 sx_ds[N_TOK][8];
+    __shared__ alignas(16) int     sx_qs[N_TOK][8][8];
 
     const int tid  = threadIdx.x;
     const int wave = tid >> 5;
@@ -613,11 +618,13 @@ verify_mmvq_q80_w32_kernel(const uint8_t* __restrict__ W, std::size_t row_bytes,
 
 #pragma unroll
     for (int t = 0; t < N_TOK; ++t) {
-        const float y0 = w32_sum_f32(acc0[t]) * global_scale;
-        const float y1 = w32_sum_f32(acc1[t]) * global_scale;
-        if (lane == 0) {
-            if (r0_ok) Y[static_cast<std::size_t>(t) * out_stride + row0]     = y0;
-            if (r1_ok) Y[static_cast<std::size_t>(t) * out_stride + row0 + 1] = y1;
+        if (r0_ok) {
+            const float y0 = w32_sum_f32(acc0[t]);
+            if (lane == 0) Y[static_cast<std::size_t>(t) * out_stride + row0] = y0 * global_scale;
+        }
+        if (r1_ok) {
+            const float y1 = w32_sum_f32(acc1[t]);
+            if (lane == 0) Y[static_cast<std::size_t>(t) * out_stride + row0 + 1] = y1 * global_scale;
         }
     }
 }
@@ -628,8 +635,8 @@ __global__ void STRATA_VERIFY_SB_LB(256, 2)
 verify_mmvq_s8k_packed_w32_kernel(const int8_t* __restrict__ q, const float* __restrict__ ep,
                                   const VerifyBlockQ8_1* __restrict__ X, float* __restrict__ Y,
                                   int n_in, int n_out, int out_stride) {
-    __shared__ __align__(16) __half2 sx_ds[N_TOK][8];  // 256 elements (1 superblock) per tile, 0 LDS bank conflicts
-    __shared__ __align__(16) int     sx_qs[N_TOK][8][8];
+    __shared__ alignas(16) __half2 sx_ds[N_TOK][8];  // 256 elements (1 superblock) per tile, 0 LDS bank conflicts
+    __shared__ alignas(16) int     sx_qs[N_TOK][8][8];
 
     const int tid  = threadIdx.x;
     const int wave = tid >> 5;
@@ -683,11 +690,13 @@ verify_mmvq_s8k_packed_w32_kernel(const int8_t* __restrict__ q, const float* __r
 
 #pragma unroll
     for (int t = 0; t < N_TOK; ++t) {
-        const float y0 = w32_sum_f32(acc0[t]);
-        const float y1 = w32_sum_f32(acc1[t]);
-        if (lane == 0) {
-            if (r0_ok) Y[static_cast<std::size_t>(t) * out_stride + row0]     = y0;
-            if (r1_ok) Y[static_cast<std::size_t>(t) * out_stride + row0 + 1] = y1;
+        if (r0_ok) {
+            const float y0 = w32_sum_f32(acc0[t]);
+            if (lane == 0) Y[static_cast<std::size_t>(t) * out_stride + row0] = y0;
+        }
+        if (r1_ok) {
+            const float y1 = w32_sum_f32(acc1[t]);
+            if (lane == 0) Y[static_cast<std::size_t>(t) * out_stride + row0 + 1] = y1;
         }
     }
 }
@@ -699,8 +708,8 @@ __global__ void STRATA_VERIFY_SB_LB(256, 2)
 verify_mmvq_s4k_strata_w32_kernel(const uint8_t* __restrict__ W,
                                   const VerifyBlockQ8_1* __restrict__ X, float* __restrict__ Y,
                                   int n_in, int n_out, int out_stride) {
-    __shared__ __align__(16) __half2 sx_ds[N_TOK][8];  // 256 weights per superblock tile, 0 LDS bank conflicts
-    __shared__ __align__(16) int     sx_qs[N_TOK][8][8];
+    __shared__ alignas(16) __half2 sx_ds[N_TOK][8];  // 256 weights per superblock tile, 0 LDS bank conflicts
+    __shared__ alignas(16) int     sx_qs[N_TOK][8][8];
 
     const int tid  = threadIdx.x;
     const int wave = tid >> 5;
@@ -740,18 +749,15 @@ verify_mmvq_s4k_strata_w32_kernel(const uint8_t* __restrict__ W,
             __builtin_memcpy(&d_bits, sbp, 2);
             const float eff_half = 0.5f * __half2float(__ushort_as_half(d_bits)) *
                                    (static_cast<float>(sbp[2 + g]) * (1.0f / 255.0f));
-            // Coalesced non-temporal load of 4 nibble bytes covering weights [lane*8 .. lane*8 + 7]
+            // Coalesced cached load of 4 nibble bytes covering weights [lane*8 .. lane*8 + 7]
+            // Exact SWAR nibble -> int8(2*n - 15) transform (zero stack array, bit-exact).
             const uint32_t raw_nib = static_cast<uint32_t>(nt_ld_b2_i32(sbp + 6 + lane * 4, 0));
-            int8_t wq[8];
-#pragma unroll
-            for (int k = 0; k < 4; ++k) {
-                const uint8_t b = static_cast<uint8_t>((raw_nib >> (8 * k)) & 0xFFu);
-                wq[2 * k + 0] = static_cast<int8_t>(static_cast<int>(b & 0x0Fu) * 2 - 15);
-                wq[2 * k + 1] = static_cast<int8_t>(static_cast<int>(b >> 4)    * 2 - 15);
-            }
-            int w0, w1;
-            __builtin_memcpy(&w0, wq + 0, 4);
-            __builtin_memcpy(&w1, wq + 4, 4);
+            const uint32_t u0 = (raw_nib & 0x0000000Fu) | ((raw_nib & 0x000000F0u) << 4) |
+                                ((raw_nib & 0x00000F00u) << 8) | ((raw_nib & 0x0000F000u) << 12);
+            const uint32_t u1 = ((raw_nib >> 16) & 0x0000000Fu) | (((raw_nib >> 16) & 0x000000F0u) << 4) |
+                                (((raw_nib >> 16) & 0x00000F00u) << 8) | (((raw_nib >> 16) & 0x0000F000u) << 12);
+            const int w0 = static_cast<int>((((u0 << 1) | 0x80808080u) - 0x0F0F0F0Fu) ^ 0x80808080u);
+            const int w1 = static_cast<int>((((u1 << 1) | 0x80808080u) - 0x0F0F0F0Fu) ^ 0x80808080u);
             const int c0 = (sub + 0) ^ (q8_b >> 2);
             const int c1 = (sub + 1) ^ (q8_b >> 2);
 #pragma unroll
@@ -768,11 +774,13 @@ verify_mmvq_s4k_strata_w32_kernel(const uint8_t* __restrict__ W,
 
 #pragma unroll
     for (int t = 0; t < N_TOK; ++t) {
-        const float y0 = w32_sum_f32(acc0[t]);
-        const float y1 = w32_sum_f32(acc1[t]);
-        if (lane == 0) {
-            if (r0_ok) Y[static_cast<std::size_t>(t) * out_stride + row0]     = y0;
-            if (r1_ok) Y[static_cast<std::size_t>(t) * out_stride + row0 + 1] = y1;
+        if (r0_ok) {
+            const float y0 = w32_sum_f32(acc0[t]);
+            if (lane == 0) Y[static_cast<std::size_t>(t) * out_stride + row0] = y0;
+        }
+        if (r1_ok) {
+            const float y1 = w32_sum_f32(acc1[t]);
+            if (lane == 0) Y[static_cast<std::size_t>(t) * out_stride + row0 + 1] = y1;
         }
     }
 }

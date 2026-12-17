@@ -875,10 +875,14 @@ __device__ __forceinline__ void argmax_par_epilogue(float bv, int bi, int row, i
             int i = threadIdx.x < (kArgThr / 32) ? si[threadIdx.x] : 0;
             w32_reduce_argmax8(v, i);
             if (threadIdx.x == 0) {
-                g_arg_v[sl * kArgNb + b] = v;
-                g_arg_i[sl * kArgNb + b] = i;
-                __threadfence();
-                last = atomicAdd(&g_arg_ctr[sl], 1u) == static_cast<unsigned>(nb - 1);
+                if (nb == 1) {
+                    out[row] = i;
+                } else {
+                    g_arg_v[sl * kArgNb + b] = v;
+                    g_arg_i[sl * kArgNb + b] = i;
+                    __threadfence();
+                    last = atomicAdd(&g_arg_ctr[sl], 1u) == static_cast<unsigned>(nb - 1);
+                }
             }
         }
     } else {
@@ -886,12 +890,17 @@ __device__ __forceinline__ void argmax_par_epilogue(float bv, int bi, int row, i
             float v = sv[0];
             int i = si[0];
             for (int w = 1; w < kArgThr / 32; ++w) arg_better(v, i, sv[w], si[w]);
-            g_arg_v[sl * kArgNb + b] = v;
-            g_arg_i[sl * kArgNb + b] = i;
-            __threadfence();
-            last = atomicAdd(&g_arg_ctr[sl], 1u) == static_cast<unsigned>(nb - 1);
+            if (nb == 1) {
+                out[row] = i;
+            } else {
+                g_arg_v[sl * kArgNb + b] = v;
+                g_arg_i[sl * kArgNb + b] = i;
+                __threadfence();
+                last = atomicAdd(&g_arg_ctr[sl], 1u) == static_cast<unsigned>(nb - 1);
+            }
         }
     }
+    if (nb == 1) return;
     glue_lds_barrier();
     if (!last) return;
     __threadfence();
@@ -919,20 +928,45 @@ __global__ void __launch_bounds__(kArgThr, 4) k_argmax_par(const float* __restri
     argmax_par_epilogue<false>(bv, bi, row, b, nb, slot + row, out);
 }
 
-// Opt-in Wave32 vectorized multi-block argmax (STRATA_Q4_SPEC_WAVE32=1): 128-bit float4 loads + Wave32 warp-0 shuffle merge
-__global__ void __launch_bounds__(kArgThr, 4) k_argmax_par_w32(const float* __restrict__ logits, int V4, int per_block4, int* __restrict__ out, int slot) {
+// RDNA3 Wave32 vectorized multi-block argmax (default ON via STRATA_Q4_SPEC_WAVE32):
+// 2x-unrolled 128-bit float4 loads for memory-level parallelism + scalar tail for V % 4 != 0 +
+// 5-step Wave32 butterfly shuffle reduction with exact lowest-index tie-breaking and NaN parity.
+__global__ void __launch_bounds__(kArgThr, 4) k_argmax_par_w32(const float* __restrict__ logits, int V, int per_block4, int* __restrict__ out, int slot) {
     const int row = blockIdx.y, b = blockIdx.x, nb = gridDim.x;
-    const float4* r4 = reinterpret_cast<const float4*>(logits) + static_cast<size_t>(row) * V4;
+    const float* r = logits + static_cast<size_t>(row) * V;
+    const float4* r4 = reinterpret_cast<const float4*>(r);
+    const int V4 = V >> 2;
     const int lo4 = b * per_block4, hi4 = min(V4, lo4 + per_block4);
     float bv = -3.402823466e38f;
     int bi = 0;
-    for (int i4 = lo4 + threadIdx.x; i4 < hi4; i4 += kArgThr) {
+    constexpr int kStride2 = kArgThr * 2;
+    int i4 = lo4 + threadIdx.x;
+    for (; i4 + kArgThr < hi4; i4 += kStride2) {
+        const float4 v0 = r4[i4];
+        const float4 v1 = r4[i4 + kArgThr];
+        const int base0 = i4 << 2;
+        if (v0.x > bv) { bv = v0.x; bi = base0; }
+        if (v0.y > bv) { bv = v0.y; bi = base0 + 1; }
+        if (v0.z > bv) { bv = v0.z; bi = base0 + 2; }
+        if (v0.w > bv) { bv = v0.w; bi = base0 + 3; }
+        const int base1 = (i4 + kArgThr) << 2;
+        if (v1.x > bv) { bv = v1.x; bi = base1; }
+        if (v1.y > bv) { bv = v1.y; bi = base1 + 1; }
+        if (v1.z > bv) { bv = v1.z; bi = base1 + 2; }
+        if (v1.w > bv) { bv = v1.w; bi = base1 + 3; }
+    }
+    for (; i4 < hi4; i4 += kArgThr) {
         const float4 v = r4[i4];
         const int base = i4 << 2;
         if (v.x > bv) { bv = v.x; bi = base; }
         if (v.y > bv) { bv = v.y; bi = base + 1; }
         if (v.z > bv) { bv = v.z; bi = base + 2; }
         if (v.w > bv) { bv = v.w; bi = base + 3; }
+    }
+    if (b == nb - 1) {
+        for (int i = (V4 << 2) + threadIdx.x; i < V; i += kArgThr) {
+            if (r[i] > bv) { bv = r[i]; bi = i; }
+        }
     }
     argmax_par_epilogue<true>(bv, bi, row, b, nb, slot + row, out);
 }
@@ -944,13 +978,17 @@ void argmax_rows_par(const float* logits, int N, int V, int* out, int slot, cuda
         strata::ling32::gpu::argmax_rows(logits, N, V, out, s);
         return;
     }
-    const int nb = min(kArgNb, max(1, (V + 4095) / 4096));
-    if ((V & 3) == 0 && is_aligned16(logits) && spec_wave32_enabled()) {
+    // Every row is 16-byte aligned iff logits is 16-byte aligned and either N == 1 or V % 4 == 0.
+    if (((V & 3) == 0 || N == 1) && is_aligned16(logits) && spec_wave32_enabled()) {
+        // Target 60-64 blocks (full 60-CU saturation on RX 7800 XT) for 152K-250K vocab,
+        // while staying at nb == 1 (zero-atomic fast path) for small draft/screen heads (V <= 2560).
+        const int nb = min(kArgNb, max(1, (V + 2559) / 2560));
         const int V4 = V >> 2;
         const int per_block4 = (V4 + nb - 1) / nb;
-        k_argmax_par_w32<<<dim3(nb, N), kArgThr, 0, s>>>(logits, V4, per_block4, out, slot);
+        k_argmax_par_w32<<<dim3(nb, N), kArgThr, 0, s>>>(logits, V, per_block4, out, slot);
         return;
     }
+    const int nb = min(kArgNb, max(1, (V + 4095) / 4096));
     const int per_block = (V + nb - 1) / nb;
     k_argmax_par<<<dim3(nb, N), kArgThr, 0, s>>>(logits, V, per_block, out, slot);
 }

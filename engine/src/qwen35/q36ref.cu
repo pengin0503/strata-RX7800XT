@@ -156,7 +156,7 @@ __device__ __forceinline__ float q36ref_shfl_xor_f32(float v) {
 #if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
     const int x = __float_as_int(v);
     if constexpr (O == 16) return __int_as_float(__builtin_amdgcn_permlanex16(x, x, 0x76543210u, 0xfedcba98u, false, false));
-    else return __int_as_float(__builtin_amdgcn_update_dpp(x, x, 0x160 | O, 0xF, 0xF, false));
+    else return __int_as_float(__builtin_amdgcn_update_dpp(x, x, 0x160 | O, 0xF, 0xF, true));
 #elif defined(__HIP_PLATFORM_AMD__)
     return __shfl_xor(v, O, 32);
 #else
@@ -211,7 +211,7 @@ __device__ __forceinline__ float block_max(float v, float* sh) {
 template <int T>
 __global__ void __launch_bounds__(kThreads, 4) k_gemv(const uint8_t* W, size_t row_bytes, size_t expert_bytes, const int* ids, int n_in, const float* x,
                        size_t x_stride, float* y, int n_out) {
-    __shared__ float sh[kWarps];
+    __shared__ alignas(16) float sh[kWarps];
     const int o = blockIdx.x, sel = blockIdx.y;
     const int e = ids ? ids[sel] : 0;
     const uint8_t* row = W + (size_t) e * expert_bytes + (size_t) o * row_bytes;
@@ -233,7 +233,7 @@ template <int T> __global__ void __launch_bounds__(kThreads, 4) k_row(const uint
 
 /// y = x / sqrt(mean(x^2) + eps) * w, per group of n (grid = groups); w (length n) may be null.
 __global__ void __launch_bounds__(kThreads, 4) k_rms(const float* x, const float* w, float* y, int n, float eps) {
-    __shared__ float sh[kWarps];
+    __shared__ alignas(16) float sh[kWarps];
     const float* xg = x + (size_t) blockIdx.x * n;
     float* yg = y + (size_t) blockIdx.x * n;
     float s = 0.f;
@@ -262,7 +262,7 @@ __global__ void __launch_bounds__(256, 4) k_conv(const float* qkv, float* state,
 /// One gated delta-rule step per V head (grid = HV, block = D = 128): S[i][j] row i owned by thread i.
 __global__ void __launch_bounds__(kThreads, 4) k_gdn(const float* conv, const float* alpha, const float* dt_bias, const float* ssm_a,
                       const float* beta_raw, float* S, float* out, int HK, int /*HV: the grid*/, int D, float eps) {
-    extern __shared__ float sm[];
+    extern __shared__ __align__(16) float sm[];
     float* q = sm;
     float* k = sm + D;
     float* red = sm + 2 * D;
@@ -299,7 +299,7 @@ __global__ void __launch_bounds__(64, 4) k_gdn_gb(float* alpha, const float* dt_
 
 /// o = rms(o) * w * silu(z), per V head (grid = HV, block = D).
 __global__ void __launch_bounds__(kThreads, 4) k_gated_norm(float* o, const float* w, const float* z, int D, float eps) {
-    __shared__ float sh[kWarps];
+    __shared__ alignas(16) float sh[kWarps];
     float* oh = o + (size_t) blockIdx.x * D;
     const float v = oh[threadIdx.x];
     const float s = block_sum(v * v, sh);
@@ -311,8 +311,8 @@ __global__ void __launch_bounds__(kThreads, 4) k_gated_norm(float* o, const floa
 __global__ void __launch_bounds__(kThreads, 4) k_attn_prep(const float* qg, const float* kx, const float* vx, const float* qw, const float* kw,
                             float* q, float* gate, float* kc, float* vc, int H, int /*HKV: the grid*/, int D, int n_rot, int pos,
                             int ctx, float base, float eps) {
-    __shared__ float sh[kWarps];
-    __shared__ float buf[512];
+    __shared__ alignas(16) float sh[kWarps];
+    __shared__ alignas(16) float buf[512];
     const int head = blockIdx.x;   // 0..H-1: query heads, H..H+HKV-1: key heads
     const bool isq = head < H;
     const float* src = isq ? qg + (size_t) head * 2 * D : kx + (size_t) (head - H) * D;
@@ -344,8 +344,8 @@ __global__ void __launch_bounds__(kThreads, 4) k_attn_prep(const float* qg, cons
 /// softmax(q k^T * scale) v for one query head per block (GQA: KV head = head / (H / HKV)), times sigmoid(gate).
 __global__ void __launch_bounds__(kThreads, 4) k_attn(const float* q, const float* kc, const float* vc, const float* gate, float* out, int H, int HKV,
                        int D, int n_pos, int ctx, float scale) {
-    extern __shared__ float sc[];
-    __shared__ float sh[2 * kWarps];
+    extern __shared__ __align__(16) float sc[];
+    __shared__ alignas(16) float sh[2 * kWarps];
     const int h = blockIdx.x, kvh = h / (H / HKV);
     if (n_pos <= 0) {
         for (int i = threadIdx.x; i < D; i += blockDim.x) out[(size_t) h * D + i] = 0.f;

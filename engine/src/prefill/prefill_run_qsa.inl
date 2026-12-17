@@ -132,6 +132,21 @@
                         (!m.kv_paged || paged_trial) && !tp_on && !st.kv_rot && !st.kv_hybrid && st.kv_int8 && !st.kv_q4;
                     const bool implicit_dense = page_trial && page_wave_mode == 1 && identity_rows > 0;
                     if (!implicit_dense) dense_qsa.emit(m, s, m.steps_dev, identity_rows);
+#if !defined(STRATA_GPU_METAL)
+                    // Opt-in STRATA_QSA_VERIFY_FUSED=1 (default OFF; port of llama-cpp-rdna-boosts PR #510 / c848c26c):
+                    // For small verify-band chunks (scored rows <= 16), route QSA block scoring through the fused
+                    // derived-key warp-row scorer (`qsa_block_scores_rows` in <=4-row bands, falling back to
+                    // `qsa_block_scores(..., active_blocks=-1)` multi-query warp scorer) so each derived pooled
+                    // indexer key block is read ONCE per warp across the verify band without redundant reloads.
+                    // When STRATA_QSA_VERIFY_FUSED=0 (default), the original `qsa_select_tile` path is 100% untouched.
+                    const bool run_qsa_verify_fused = env_cfg::qsa_verify_fused();
+                    const int64_t verify_rows = T - identity_rows;
+                    constexpr int64_t kQsaVerifyBandMax = 16;
+                    const bool use_verify_fused = run_qsa_verify_fused && !old_sel && !tp_on &&
+                                                  verify_rows > 0 && verify_rows <= kQsaVerifyBandMax;
+#else
+                    constexpr bool use_verify_fused = false;
+#endif
                     for (int64_t next = identity_rows; next < T;) {
                         const int64_t t0 = next;
                         const auto tile = qsa_score_batch(m.score_slab, m.steps_host.data(), T, t0);
@@ -154,7 +169,26 @@
                                                                              steps0, nb, m.sel_batch, pitch, s,
                                                                              m.sel_scores, m.attn, tp_bytes, m.cs, active);
 #endif
-                        qsa_select_tile(m, st, s, steps0, t0, nb, pitch, active, old_sel, tp_call);
+                        bool fused_verify_scored = false;
+#if !defined(STRATA_GPU_METAL)
+                        if (use_verify_fused && !tp_call && nb > 0 && nb <= kQsaVerifyBandMax && active <= pitch) {
+                            fused_verify_scored = true;
+                            for (int64_t sub = 0; sub < nb;) {
+                                const int64_t sub_nb = std::min<int64_t>(4, nb - sub);
+                                const float* q_sub = m.q_idx + (t0 + sub) * kIdxQW;
+                                const int32_t* steps_sub = steps0 + sub * strata::kernels::kStepCount;
+                                float* scores_sub = m.sel_scores + sub * pitch;
+                                if (!strata::kernels::qsa_block_scores_rows(st.idx_pooled, st.idx_dead, q_sub,
+                                                                            steps_sub, sub_nb, pitch, s, scores_sub,
+                                                                            m.cs)) {
+                                    strata::kernels::qsa_block_scores(st.idx_pooled, st.idx_dead, q_sub, steps_sub,
+                                                                      sub_nb, pitch, s, scores_sub, m.cs, -1);
+                                }
+                                sub += sub_nb;
+                            }
+                        }
+#endif
+                        qsa_select_tile(m, st, s, steps0, t0, nb, pitch, active, old_sel, tp_call || fused_verify_scored);
 #if !defined(STRATA_GPU_METAL)
                         // STRATA_SELECT_TWO_PASS_CHECK=1 (diagnostic, one GPU): today's scores and ids for the same
                         // queries, compared with the two-pass ones (counts at the prompt's end).  Their buffers are the
@@ -326,9 +360,7 @@
                         PagedQsaWave page_use{page_wave_mode, implicit_dense ? identity_rows : 0, &dense_qsa};
                         if (!run_qsa_paged_attn(m, st, s, T, p0, ld_a, old_attn, run_qsa_fuse_gate, true, cs, err,
                             {m.steps_host.data(), m.steps_dev}, page_trial ? &page_use : nullptr)) return false;
-                        if (page_trial) {
-                            const char* probe = std::getenv("STRATA_PF_KV_AB_PROBE");
-                            if (probe && !std::strcmp(probe, "1"))
+                        if (page_trial && kv_compare_chunks) {
                                 std::fprintf(stderr, "strata prefill: QSA paged wave mode=%d layer=%lld pos=%lld rows=%lld "
                                                      "dense=%lld omitted=%lld groups=%lld ran=%lld covered=%lld gated=%d\n",
                                     page_wave_mode, (long long) l, (long long) p0, (long long) T,
@@ -343,8 +375,7 @@
                             m.q, pools, m.sel_ids, m.steps_dev, m.cap, s, gate_asked ? nullptr : m.attn, T, m.cs,
                             page_wave_mode, gate_asked ? m.Qf : nullptr, gate_asked ? m.attn_h : nullptr, gate_asked ? ld_o : 0);
                         if (page_wave) {
-                            const char* probe = std::getenv("STRATA_PF_KV_AB_PROBE");
-                            if (probe && !std::strcmp(probe, "1"))
+                            if (kv_compare_chunks)
                                 std::fprintf(stderr, "strata prefill: QSA page wave mode=%d layer=%lld pos=%lld rows=%lld "
                                                      "dense=%lld omitted=%lld gated=%d\n",
                                     page_wave_mode, (long long) l, (long long) p0, (long long) T,
@@ -370,9 +401,7 @@
                                 gate_asked ? nullptr : m.attn, T, m.cs, stage_rows_mode,
                                 gate_asked ? m.Qf : nullptr, gate_asked ? m.attn_h : nullptr, gate_asked ? ld_o : 0,
                                 T, &stage_fast);
-                        if (shared_rows) {
-                            const char* probe = std::getenv("STRATA_PF_KV_AB_PROBE");
-                            if (probe && !std::strcmp(probe, "1"))
+                        if (shared_rows && kv_compare_chunks) {
                                 std::fprintf(stderr, "strata prefill: QSA staged rows mode=%d layer=%lld pos=%lld rows=%lld gated=%d fast=%d\n",
                                              stage_rows_mode, (long long) l, (long long) p0, (long long) T,
                                              int(gate_asked), int(stage_fast));

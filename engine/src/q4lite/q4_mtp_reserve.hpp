@@ -10,11 +10,14 @@
 //     RTX 4090 Balanced, chunk 1024: 1350 - 641 = 709; chunk 768: 1175 - 531 = 644; chunk 512: 1050 - 420 = 630; RTX 4060 Ti 16 GB Ultra, chunk 512: 1150 - 420 = 730;
 //     RTX 3060 12 GB Balanced, chunk 256: 1100 - 309 = 791  (that is the weights and experts 457 + graphs and workspace 170 - 335: more on the cards whose experts live in RAM).
 // So: reserve = scratch + KV + 457 + graphs (350 + 0.07 MiB per chunk token above 256) + slots + a safety margin.
+// Opt-in STRATA_MTP_VRAM_TIGHT=1 (default OFF, single 16 GiB RX 7800 XT): Q4Mtp::init aliases phase-disjoint scratch buffers (Pre-FC / HC-read / Attention / MoE-shared / MoE-routed),
+// saving ~55 MiB at chunk 256 and ~220 MiB at chunk 1024 with a tighter 96 MiB safety margin (floor 896 MiB) while preserving bit-exactness.
 #pragma once
 
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <string>
 #include <vector>
 
@@ -26,6 +29,19 @@ constexpr double kMtpGraphsPerTokenMib = 0.07;     // the same, per chunk token 
 constexpr double kMtpSlotMib = 300.0;            // per --parallel slot beyond the first, kept free after the experts (RTX 5090 Ultra, chunk 1024: --parallel 3 needs 1450 - 1600 MiB, --parallel 1 runs with 1000: 225 - 300 per slot)
 constexpr double kMtpMarginMib = 143.0;            // safety margin: the tightest measured card (RTX 3060 / 16 GB RX 7800 XT) keeps ~100 MiB headroom
 
+// Opt-in STRATA_MTP_VRAM_TIGHT=1 constants for single 16 GiB RX 7800 XT (gfx1101) phase-disjoint scratch arena union.
+constexpr double kMtpTightArenaBaseMib = 85.0;          // phase-aliased scratch + KV at chunk 256 / ctx 8192 (~55 MiB below default 140 MiB)
+constexpr double kMtpTightArenaPerChunkMib = 0.2173;    // phase-aliased scratch slope per chunk token above 256 (~0.215 MiB/tok saved vs 0.4323)
+constexpr double kMtpTightArenaFloorMib = 32.0;         // minimum tight arena floor for tiny chunks / contexts
+constexpr double kMtpTightMarginMib = 96.0;             // tightened safety margin on 16 GiB RX 7800 XT
+constexpr double kMtpTightMinReserveMib = 896.0;        // minimum reserve floor when STRATA_MTP_VRAM_TIGHT=1
+
+// Dynamic opt-in check for STRATA_MTP_VRAM_TIGHT (default OFF; never static-cached).
+inline bool q4_mtp_vram_tight_enabled() noexcept {
+    const char* v = std::getenv("STRATA_MTP_VRAM_TIGHT");
+    return v != nullptr && v[0] == '1' && v[1] == '\0';
+}
+
 // MiB of the drafter's scratch + KV (Q4Mtp::init) for a prefill chunk of `chunk` tokens and a context of `ctx` tokens.
 inline constexpr double q4_mtp_arena_mib(int chunk, long long ctx) noexcept {
     const double c = static_cast<double>(chunk > 16 ? chunk : 16);
@@ -33,16 +49,37 @@ inline constexpr double q4_mtp_arena_mib(int chunk, long long ctx) noexcept {
     return 140.0 + 0.4323 * (c - 256.0) + 0.001374 * (x - 8192.0);
 }
 
-// The VRAM reserve (MiB) a start with the MTP drafter needs: never below the old fixed 1000.
-inline uint64_t q4_mtp_reserve_mib(int chunk, long long ctx, int slots = 1) noexcept {
+// MiB of the drafter's phase-aliased scratch + KV when STRATA_MTP_VRAM_TIGHT=1 is active.
+inline constexpr double q4_mtp_arena_mib_tight(int chunk, long long ctx) noexcept {
+    const double c = static_cast<double>(chunk > 16 ? chunk : 16);
+    const double x = static_cast<double>(ctx > 4 ? ctx : 4);
+    const double raw = kMtpTightArenaBaseMib + kMtpTightArenaPerChunkMib * (c - 256.0) + 0.001374 * (x - 8192.0);
+    return raw > kMtpTightArenaFloorMib ? raw : kMtpTightArenaFloorMib;
+}
+
+// Pure-math VRAM reserve (MiB) parameterized by `vram_tight` (false = legacy default >= 1000 MiB, true = STRATA_MTP_VRAM_TIGHT >= 896 MiB).
+inline uint64_t q4_mtp_reserve_mib_for(int chunk, long long ctx, int slots, bool vram_tight) noexcept {
     const double extra_chunk = (chunk > 256 ? static_cast<double>(chunk - 256) : 0.0) * kMtpGraphsPerTokenMib;
-    const double r = std::ceil(q4_mtp_arena_mib(chunk, ctx) + kMtpWeightsMib + kMtpGraphsMib + extra_chunk + kMtpSlotMib * std::max(0, slots - 1) + kMtpMarginMib);
-    return static_cast<uint64_t>(std::max(1000.0, r));
+    const double arena = vram_tight ? q4_mtp_arena_mib_tight(chunk, ctx) : q4_mtp_arena_mib(chunk, ctx);
+    const double margin = vram_tight ? kMtpTightMarginMib : kMtpMarginMib;
+    const double floor_mib = vram_tight ? kMtpTightMinReserveMib : 1000.0;
+    const double r = std::ceil(arena + kMtpWeightsMib + kMtpGraphsMib + extra_chunk + kMtpSlotMib * std::max(0, slots - 1) + margin);
+    return static_cast<uint64_t>(std::max(floor_mib, r));
+}
+
+// The VRAM reserve (MiB) a start with the MTP drafter needs: never below 1000 MiB (or 896 MiB when STRATA_MTP_VRAM_TIGHT=1).
+inline uint64_t q4_mtp_reserve_mib(int chunk, long long ctx, int slots = 1) noexcept {
+    return q4_mtp_reserve_mib_for(chunk, ctx, slots, q4_mtp_vram_tight_enabled());
+}
+
+// Pure-math resident VRAM footprint (MiB) besides the experts, parameterized by `vram_tight`.
+inline uint64_t q4_mtp_resident_mib_for(int chunk, long long ctx, int slots, bool vram_tight) noexcept {
+    return static_cast<uint64_t>(3300.0 + 0.72 * chunk + 350.0 * std::max(0, slots - 1)) + q4_mtp_reserve_mib_for(chunk, ctx, slots, vram_tight);
 }
 
 // What must stay on the card besides the experts: the dense trunk and the engine's own buffers (measured on a 4090: 3273 MiB + 0.72 MiB per chunk token, about 350 MiB per extra slot) plus the reserve.
 inline uint64_t q4_mtp_resident_mib(int chunk, long long ctx, int slots) noexcept {
-    return static_cast<uint64_t>(3300.0 + 0.72 * chunk + 350.0 * std::max(0, slots - 1)) + q4_mtp_reserve_mib(chunk, ctx, slots);
+    return q4_mtp_resident_mib_for(chunk, ctx, slots, q4_mtp_vram_tight_enabled());
 }
 
 struct Q4MtpPlan {
@@ -58,6 +95,7 @@ struct Q4MtpPlan {
 // slots_small_chunk: the tier decodes slower with the drafter, --parallel slots and a chunk above 256 (measured on the Ultra tier, RTX 5090, 100 % of the experts on the card, --parallel 3: decode 193 tok/s
 // at chunk 512 and 1024, 231 at chunk 256 and with one slot at any chunk; Compact and Balanced do not show it).
 inline Q4MtpPlan q4_mtp_plan(uint64_t free_mib, uint64_t model_mib, int chunk, bool chunk_explicit, long long ctx, int slots, uint64_t user_reserve_mib, bool slots_small_chunk = false) {
+    const bool vram_tight = q4_mtp_vram_tight_enabled();
     Q4MtpPlan p;
     p.chunk = chunk;
     p.slots = std::max(1, slots);
@@ -73,7 +111,7 @@ inline Q4MtpPlan q4_mtp_plan(uint64_t free_mib, uint64_t model_mib, int chunk, b
         line("prefill chunk " + std::to_string(p.chunk) + " -> 256 (the model does not fit the card's " + std::to_string(free_mib) + " MiB free memory: a bigger chunk would cost experts on the card)");
         p.chunk = 256;
     }
-    auto fits = [&](int c, int s) noexcept { return free_mib == 0 || q4_mtp_resident_mib(c, ctx, s) <= free_mib; };
+    auto fits = [&](int c, int s) noexcept { return free_mib == 0 || q4_mtp_resident_mib_for(c, ctx, s, vram_tight) <= free_mib; };
     if (!fits(p.chunk, p.slots)) {   // 1. fewer slots
         int s = p.slots;
         while (s > 1 && !fits(p.chunk, s)) --s;
@@ -89,9 +127,9 @@ inline Q4MtpPlan q4_mtp_plan(uint64_t free_mib, uint64_t model_mib, int chunk, b
         p.drop_mtp = true;
         return p;
     }
-    p.reserve_mib = std::max<uint64_t>(user_reserve_mib, q4_mtp_reserve_mib(p.chunk, ctx, p.slots));
+    p.reserve_mib = std::max<uint64_t>(user_reserve_mib, q4_mtp_reserve_mib_for(p.chunk, ctx, p.slots, vram_tight));
     if (p.reserve_mib > user_reserve_mib)
-        line("VRAM reserve " + std::to_string(user_reserve_mib) + " -> " + std::to_string(p.reserve_mib) + " MiB for the MTP drafter (prefill chunk " + std::to_string(p.chunk) + ", context " + std::to_string(ctx) + ", " +
+        line("VRAM reserve " + std::to_string(user_reserve_mib) + " -> " + std::to_string(p.reserve_mib) + " MiB for the MTP drafter" + (vram_tight ? " [tight]" : "") + " (prefill chunk " + std::to_string(p.chunk) + ", context " + std::to_string(ctx) + ", " +
              std::to_string(p.slots) + " slot" + (p.slots > 1 ? "s" : "") + ")");
     return p;
 }

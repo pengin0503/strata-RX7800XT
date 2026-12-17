@@ -184,6 +184,252 @@ uint64_t safe_hip_cap_bytes_if_enabled() noexcept {
     return 0ULL;
 }
 
+// Opt-in frequency-aware hot-expert pin/decay guard (default OFF, dynamic std::getenv).
+// Prevents one-off cold experts from evicting hot experts on 16 GiB RX 7800 XT VRAM,
+// cutting redundant PCIe H2D transfers under Zipfian MoE expert routing.
+bool expert_cache_lfu_guard_enabled() noexcept {
+    const char* raw = std::getenv("STRATA_EXPERT_CACHE_LFU_GUARD");
+    if (raw == nullptr || raw[0] == '\0') return false;
+    if (std::strcmp(raw, "1") == 0) return true;
+    if (std::strcmp(raw, "0") == 0) return false;
+    auto eq_ci = [](const char* a, const char* b) noexcept {
+        while (*a && *b) {
+            if (std::tolower(static_cast<unsigned char>(*a)) !=
+                std::tolower(static_cast<unsigned char>(*b))) return false;
+            ++a; ++b;
+        }
+        return *a == '\0' && *b == '\0';
+    };
+    return eq_ci(raw, "true") || eq_ci(raw, "on") || eq_ci(raw, "yes");
+}
+
+uint32_t expert_cache_lfu_pin_threshold() noexcept {
+    const char* raw = std::getenv("STRATA_EXPERT_CACHE_LFU_PIN_MIN");
+    if (raw == nullptr || raw[0] == '\0' || raw[0] == '-') return 4u;
+    char* end = nullptr;
+    errno = 0;
+    const unsigned long long v = std::strtoull(raw, &end, 10);
+    if (errno == 0 && end != raw && *end == '\0' && v >= 2ULL && v <= 255ULL) {
+        return static_cast<uint32_t>(v);
+    }
+    return 4u;
+}
+
+struct LfuGuardState {
+    static constexpr uint8_t kMaxFreq = 255u;
+    static constexpr uint8_t kMinAdmitFreq = 2u;          // require >= 2 sightings before evicting a resident slot
+    static constexpr uint32_t kVictimProbeCount = 4u;     // O(1) bounded clock-LFU probe (no linear scan)
+    static constexpr uint64_t kRecentProtectTicks = 16u;  // protect slots touched in the active top-K token
+
+    int64_t n_layers = 0;
+    int64_t n_expert = 0;
+    int64_t n_slots = 0;
+    uint64_t tick = 0;
+    uint64_t decay_window = 1024u;
+    uint64_t next_decay_tick = 1024u;
+    uint64_t blocked_cold_evictions = 0;
+    uint64_t guarded_evictions = 0;
+    uint64_t decay_epochs = 0;
+
+    std::vector<uint8_t> freq;          // [n_layers * n_expert] saturating access frequency
+    std::vector<int32_t> slot_owner;    // [n_slots] O(1) reverse map: slot -> flat expert index or -1
+    std::vector<uint64_t> slot_tick;    // [n_slots] last access tick for active-token protection
+    std::vector<int32_t> layer_hand;    // [n_layers] bounded clock-LFU cursor per layer
+    int32_t global_hand = 0;            // bounded clock-LFU cursor for global admission
+
+    void reset(int64_t nl, int64_t ne, int64_t ns) {
+        n_layers = nl;
+        n_expert = ne;
+        n_slots = ns;
+        tick = 0;
+        decay_window = std::max<uint64_t>(256u, static_cast<uint64_t>(ns > 0 ? ns : 1) * 4u);
+        next_decay_tick = decay_window;
+        blocked_cold_evictions = 0;
+        guarded_evictions = 0;
+        decay_epochs = 0;
+        const size_t n_total = (nl > 0 && ne > 0) ? (size_t) nl * (size_t) ne : 0u;
+        freq.assign(n_total, 0u);
+        slot_owner.assign(ns > 0 ? (size_t) ns : 0u, -1);
+        slot_tick.assign(ns > 0 ? (size_t) ns : 0u, 0u);
+        layer_hand.assign(nl > 0 ? (size_t) nl : 0u, 0);
+        global_hand = 0;
+    }
+
+    void backfill_from_residency(const std::vector<int32_t>& residency, int64_t live_slots) noexcept {
+        const size_t cap = std::min<size_t>(slot_owner.size(), live_slots > 0 ? (size_t) live_slots : 0u);
+        for (size_t at = 0; at < residency.size(); ++at) {
+            const int32_t s = residency[at];
+            if (s >= 0 && (size_t) s < cap) {
+                slot_owner[(size_t) s] = static_cast<int32_t>(at);
+                if (at < freq.size() && freq[at] == 0u) freq[at] = 1u;
+            }
+        }
+    }
+
+    void maybe_decay() noexcept {
+        ++tick;
+        if (tick < next_decay_tick) return;
+        next_decay_tick = tick + decay_window;
+        ++decay_epochs;
+        for (uint8_t& f : freq) f >>= 1;
+    }
+
+    uint8_t bump_freq(size_t at) noexcept {
+        if (at >= freq.size()) return 0u;
+        if (freq[at] < kMaxFreq) ++freq[at];
+        return freq[at];
+    }
+
+    void record_hit(size_t at, int32_t slot) noexcept {
+        maybe_decay();
+        bump_freq(at);
+        if (slot >= 0 && (size_t) slot < slot_tick.size()) {
+            slot_tick[(size_t) slot] = tick;
+            if (slot_owner[(size_t) slot] < 0) {
+                slot_owner[(size_t) slot] = static_cast<int32_t>(at);
+            }
+        }
+    }
+
+    void bind_slot(int32_t slot, size_t at) noexcept {
+        if (slot >= 0 && (size_t) slot < slot_owner.size()) {
+            slot_owner[(size_t) slot] = static_cast<int32_t>(at);
+            slot_tick[(size_t) slot] = tick;
+        }
+    }
+
+    // O(k) bounded clock-LFU victim selection in [range_lo, range_hi).
+    // Never linearly scans the full slot arena; never evicts hot-pinned (freq >= pin_min),
+    // warmer/equal, or active-token slots.
+    int32_t pick_eviction_victim(int64_t layer, int64_t range_lo, int64_t range_hi,
+                                 uint8_t candidate_freq, uint32_t pin_min,
+                                 bool require_same_layer) noexcept {
+        if (range_lo < 0 || range_hi <= range_lo || range_hi > n_slots) return -1;
+        const int64_t span = range_hi - range_lo;
+        int32_t& hand = (layer >= 0 && (size_t) layer < layer_hand.size())
+                            ? layer_hand[(size_t) layer]
+                            : global_hand;
+        if (hand < range_lo || hand >= range_hi) hand = static_cast<int32_t>(range_lo);
+
+        const uint32_t probes = static_cast<uint32_t>(std::min<int64_t>(span, kVictimProbeCount));
+        int32_t best_slot = -1;
+        uint8_t best_freq = kMaxFreq;
+        uint64_t best_tick = (std::numeric_limits<uint64_t>::max)();
+
+        for (uint32_t p = 0; p < probes; ++p) {
+            const int32_t s = hand;
+            hand = (hand + 1 < range_hi) ? (hand + 1) : static_cast<int32_t>(range_lo);
+            const int32_t owner = slot_owner[(size_t) s];
+            if (owner < 0 || (size_t) owner >= freq.size()) {
+                return s;  // unowned slot
+            }
+            if (require_same_layer && n_expert > 0 && ((int64_t) owner / n_expert) != layer) {
+                continue;  // heterogeneous sized slots: never evict across layers
+            }
+            if (tick >= slot_tick[(size_t) s] && (tick - slot_tick[(size_t) s]) < kRecentProtectTicks) {
+                continue;  // active-token protection
+            }
+            const uint8_t ofreq = freq[(size_t) owner];
+            if (ofreq >= pin_min) {
+                continue;  // hot-expert pin guard
+            }
+            if (candidate_freq <= ofreq) {
+                continue;  // cold/equal candidate cannot evict warmer resident
+            }
+            if (best_slot < 0 || ofreq < best_freq || (ofreq == best_freq && slot_tick[(size_t) s] < best_tick)) {
+                best_slot = s;
+                best_freq = ofreq;
+                best_tick = slot_tick[(size_t) s];
+            }
+        }
+        if (best_slot < 0) {
+            ++blocked_cold_evictions;
+        } else {
+            ++guarded_evictions;
+        }
+        return best_slot;
+    }
+};
+
+struct LfuGuardEntry {
+    const ExpertCache* owner = nullptr;
+    LfuGuardState state;
+};
+
+struct LfuGuardRegistry {
+    std::mutex mu;
+    std::vector<LfuGuardEntry> entries;
+    std::atomic<bool> any_active{false};
+
+    LfuGuardState* find_locked(const ExpertCache* owner) noexcept {
+        for (auto& e : entries) {
+            if (e.owner == owner) return &e.state;
+        }
+        return nullptr;
+    }
+
+    LfuGuardState* get_or_create_locked(const ExpertCache* owner, int64_t nl, int64_t ne, int64_t ns,
+                                        bool& created_or_reset) {
+        created_or_reset = false;
+        if (auto* st = find_locked(owner)) {
+            if (st->n_layers != nl || st->n_expert != ne || st->n_slots != ns) {
+                st->reset(nl, ne, ns);
+                created_or_reset = true;
+            }
+            return st;
+        }
+        entries.push_back(LfuGuardEntry{owner, LfuGuardState{}});
+        entries.back().state.reset(nl, ne, ns);
+        any_active.store(true, std::memory_order_release);
+        created_or_reset = true;
+        return &entries.back().state;
+    }
+
+    void erase(const ExpertCache* owner) {
+        if (!any_active.load(std::memory_order_acquire)) return;
+        std::lock_guard<std::mutex> lk(mu);
+        for (size_t i = 0; i < entries.size(); ++i) {
+            if (entries[i].owner == owner) {
+                entries[i] = std::move(entries.back());
+                entries.pop_back();
+                break;
+            }
+        }
+        any_active.store(!entries.empty(), std::memory_order_release);
+    }
+};
+
+LfuGuardRegistry& lfu_guard_registry() {
+    static LfuGuardRegistry reg;
+    return reg;
+}
+
+// Single-check slot address + capacity resolver (avoids redundant bounds/offset lookups).
+bool resolve_slot(uint8_t* base, int64_t live_slots, int64_t blob,
+                  const std::vector<uint64_t>& off, int32_t slot,
+                  uint8_t*& dst_out, size_t& cap_out) noexcept {
+    if (base == nullptr || slot < 0 || static_cast<int64_t>(slot) >= live_slots) {
+        dst_out = nullptr;
+        cap_out = 0;
+        return false;
+    }
+    if (!off.empty()) {
+        const size_t idx = static_cast<size_t>(slot);
+        if (idx + 1u >= off.size()) {
+            dst_out = nullptr;
+            cap_out = 0;
+            return false;
+        }
+        const uint64_t start = off[idx];
+        dst_out = base + start;
+        cap_out = static_cast<size_t>(off[idx + 1u] - start);
+        return true;
+    }
+    dst_out = base + static_cast<size_t>(slot) * static_cast<size_t>(blob);
+    cap_out = static_cast<size_t>(blob);
+    return true;
+}
+
 }  // namespace
 
 #if defined(__linux__) && defined(STRATA_USE_HIP)
@@ -536,6 +782,13 @@ bool ExpertCache::open_storage(uint64_t want, int64_t n_slots, int64_t n_layers,
         layer_slot_range(l, lo, hi);
         layer_next_[(size_t) l] = (int32_t) lo;
     }
+    lfu_guard_registry().erase(this);
+    if (expert_cache_lfu_guard_enabled()) {
+        auto& reg = lfu_guard_registry();
+        std::lock_guard<std::mutex> lk(reg.mu);
+        bool created = false;
+        (void) reg.get_or_create_locked(this, n_layers_, n_expert_, slots_, created);
+    }
     return true;
 }
 
@@ -661,6 +914,7 @@ void ExpertCache::close() {
     admitted_ = 0;
     sealed_ = false;
     layer_next_.clear();
+    lfu_guard_registry().erase(this);
 }
 
 /// R4.2g.  Layer `l` owns `[l*q, (l+1)*q)` with `q = slots_ / n_layers_`; the LAST layer takes whatever is
@@ -676,37 +930,111 @@ void ExpertCache::layer_slot_range(int64_t layer, int64_t& lo, int64_t& hi) cons
 }
 
 int32_t ExpertCache::slot_of(int64_t layer, int64_t expert) const {
-    if (layer < 0 || layer >= n_layers_ || expert < 0 || expert >= n_expert_) return kNotResident;
-    const size_t at = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
+    if (static_cast<uint64_t>(layer) >= static_cast<uint64_t>(n_layers_) ||
+        static_cast<uint64_t>(expert) >= static_cast<uint64_t>(n_expert_)) return kNotResident;
+    const size_t at = static_cast<size_t>(layer) * static_cast<size_t>(n_expert_) + static_cast<size_t>(expert);
     if (at >= residency_.size()) return kNotResident;
     const int32_t slot = residency_[at];
     // Deterministic eviction guard: a slot outside [0, live_slots_) is never treated as resident.
-    return (slot >= 0 && slot < live_slots_) ? slot : kNotResident;
+    if (live_slots_ <= 0 || static_cast<uint64_t>(static_cast<int64_t>(slot)) >= static_cast<uint64_t>(live_slots_)) {
+        return kNotResident;
+    }
+    auto& reg = lfu_guard_registry();
+    if (reg.any_active.load(std::memory_order_relaxed)) {
+        std::lock_guard<std::mutex> lk(reg.mu);
+        if (auto* st = reg.find_locked(this)) st->record_hit(at, slot);
+    }
+    return slot;
 }
 
 int32_t ExpertCache::admit(int64_t layer, int64_t expert) {
     if (sealed_ || base_ == nullptr) return kNotResident;   // STRATA_EXPERT_NIBBLE: nothing is admitted (and so filled) after the startup fill
-    if (layer < 0 || layer >= n_layers_ || expert < 0 || expert >= n_expert_) return kNotResident;
-    const size_t at = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
+    if (static_cast<uint64_t>(layer) >= static_cast<uint64_t>(n_layers_) ||
+        static_cast<uint64_t>(expert) >= static_cast<uint64_t>(n_expert_)) return kNotResident;
+    const size_t at = static_cast<size_t>(layer) * static_cast<size_t>(n_expert_) + static_cast<size_t>(expert);
     if (at >= residency_.size()) return kNotResident;
-    if (residency_[at] != kNotResident) {
-        return (residency_[at] >= 0 && residency_[at] < live_slots_) ? residency_[at] : kNotResident;
+    const bool lfu_guard = expert_cache_lfu_guard_enabled();
+    const int32_t existing = residency_[at];
+    if (existing != kNotResident) {
+        if (live_slots_ > 0 && static_cast<uint64_t>(static_cast<int64_t>(existing)) < static_cast<uint64_t>(live_slots_)) {
+            if (lfu_guard) {
+                auto& reg = lfu_guard_registry();
+                std::lock_guard<std::mutex> lk(reg.mu);
+                if (auto* st = reg.find_locked(this)) st->record_hit(at, existing);
+            }
+            return existing;
+        }
+        return kNotResident;
     }
-    // R4.2g: THE PER-LAYER PATH.  Same "no eviction" rule, but the ceiling is this layer's own range rather
-    // than one counter shared by all 48 - which is what confined the measured hit rate to 2.97%.
+
+    if (!lfu_guard) {
+        // R4.2g: THE PER-LAYER PATH.  Same "no eviction" rule, but the ceiling is this layer's own range rather
+        // than one counter shared by all 48 - which is what confined the measured hit rate to 2.97%.
+        if (per_layer_) {
+            if ((size_t) layer >= layer_next_.size()) return kNotResident;
+            int64_t lo = 0, hi = 0;
+            layer_slot_range(layer, lo, hi);
+            const int64_t effective_hi = std::min(hi, live_slots_);
+            if ((int64_t) layer_next_[(size_t) layer] >= effective_hi) return kNotResident;   // this layer's quota is full
+            residency_[at] = layer_next_[(size_t) layer]++;
+            ++admitted_;
+            return residency_[at];
+        }
+        if (next_free_ < 0 || next_free_ >= live_slots_ || next_free_ > (std::numeric_limits<int32_t>::max)()) return kNotResident;   // full: no eviction, deliberately - see the header
+        residency_[at] = (int32_t) next_free_;
+        return (int32_t) next_free_++;
+    }
+
+    // Opt-in STRATA_EXPERT_CACHE_LFU_GUARD=1 path: frequency-aware hot-expert pin/decay guard.
+    auto& reg = lfu_guard_registry();
+    std::lock_guard<std::mutex> lk(reg.mu);
+    bool created = false;
+    LfuGuardState* st = reg.get_or_create_locked(this, n_layers_, n_expert_, slots_, created);
+    if (created && resident() > 0) {
+        st->backfill_from_residency(residency_, live_slots_);
+    }
+    st->maybe_decay();
+    const uint8_t cand_freq = st->bump_freq(at);
+
+    int64_t range_lo = 0;
+    int64_t range_hi = live_slots_;
     if (per_layer_) {
         if ((size_t) layer >= layer_next_.size()) return kNotResident;
         int64_t lo = 0, hi = 0;
         layer_slot_range(layer, lo, hi);
-        const int64_t effective_hi = std::min(hi, live_slots_);
-        if ((int64_t) layer_next_[(size_t) layer] >= effective_hi) return kNotResident;   // this layer's quota is full
-        residency_[at] = layer_next_[(size_t) layer]++;
-        ++admitted_;
-        return residency_[at];
+        range_lo = lo;
+        range_hi = std::min(hi, live_slots_);
+        if ((int64_t) layer_next_[(size_t) layer] < range_hi) {
+            const int32_t slot = layer_next_[(size_t) layer]++;
+            residency_[at] = slot;
+            ++admitted_;
+            st->bind_slot(slot, at);
+            return slot;
+        }
+    } else if (next_free_ >= 0 && next_free_ < live_slots_ && next_free_ <= (std::numeric_limits<int32_t>::max)()) {
+        const int32_t slot = (int32_t) next_free_++;
+        residency_[at] = slot;
+        st->bind_slot(slot, at);
+        return slot;
     }
-    if (next_free_ < 0 || next_free_ >= live_slots_ || next_free_ > (std::numeric_limits<int32_t>::max)()) return kNotResident;   // full: no eviction, deliberately - see the header
-    residency_[at] = (int32_t) next_free_;
-    return (int32_t) next_free_++;
+
+    // Cache range is full: reject one-off cold experts in O(1) without touching VRAM or issuing H2D transfers.
+    if (cand_freq < LfuGuardState::kMinAdmitFreq) {
+        ++st->blocked_cold_evictions;
+        return kNotResident;
+    }
+    const uint32_t pin_min = expert_cache_lfu_pin_threshold();
+    const int32_t victim = st->pick_eviction_victim(
+        layer, range_lo, range_hi, cand_freq, pin_min, !off_.empty());
+    if (victim < 0 || victim >= live_slots_) return kNotResident;
+
+    const int32_t old_at = st->slot_owner[(size_t) victim];
+    if (old_at >= 0 && (size_t) old_at < residency_.size()) {
+        residency_[(size_t) old_at] = kNotResident;
+    }
+    residency_[at] = victim;
+    st->bind_slot(victim, at);
+    return victim;
 }
 
 uint8_t* ExpertCache::device_slot(int32_t slot) {
@@ -735,9 +1063,9 @@ size_t ExpertCache::slot_capacity(int32_t slot) const {
 
 bool ExpertCache::scrub_loan_boundary(int32_t first_lent_slot, std::string& err, void* stream) {
     if (first_lent_slot < 0 || first_lent_slot >= slots_) return true;
-    uint8_t* dst = device_slot(first_lent_slot);
-    const size_t cap = slot_capacity(first_lent_slot);
-    if (dst == nullptr || cap == 0) return true;
+    uint8_t* dst = nullptr;
+    size_t cap = 0;
+    if (!resolve_slot(base_, live_slots_, blob_, off_, first_lent_slot, dst, cap) || cap == 0) return true;
     const size_t pad = std::min<size_t>(512, cap);
     const cudaError_t e = cudaMemsetAsync(dst, 0, pad, (cudaStream_t) stream);
     if (e != cudaSuccess) {
@@ -775,8 +1103,9 @@ bool validate_slot_fill(uint8_t* dst, size_t cap, int32_t slot, int64_t slots,
 
 bool ExpertCache::fill_slot(int32_t slot, const uint8_t* host_blob, void* stream, std::string& err, int64_t bytes) {
     if (sealed_) sealed_write("fill_slot", slot);
-    const size_t cap = slot_capacity(slot);
-    uint8_t* dst = device_slot(slot);
+    uint8_t* dst = nullptr;
+    size_t cap = 0;
+    (void) resolve_slot(base_, live_slots_, blob_, off_, slot, dst, cap);
     size_t n = 0;
     if (!validate_slot_fill(dst, cap, slot, slots_, host_blob, bytes, "fill_slot", n, err)) return false;
     cudaError_t e = cudaMemcpyAsync(dst, host_blob, n, cudaMemcpyHostToDevice,
@@ -794,8 +1123,9 @@ bool ExpertCache::fill_slot(int32_t slot, const uint8_t* host_blob, void* stream
 
 bool ExpertCache::fill_slot_blocking(int32_t slot, const uint8_t* host_blob, std::string& err, int64_t bytes) {
     if (sealed_) sealed_write("fill_slot_blocking", slot);
-    const size_t cap = slot_capacity(slot);
-    uint8_t* dst = device_slot(slot);
+    uint8_t* dst = nullptr;
+    size_t cap = 0;
+    (void) resolve_slot(base_, live_slots_, blob_, off_, slot, dst, cap);
     size_t n = 0;
     if (!validate_slot_fill(dst, cap, slot, slots_, host_blob, bytes, "fill_slot_blocking", n, err)) return false;
 #if defined(STRATA_USE_HIP)
@@ -837,8 +1167,9 @@ bool drain_universal_h2d_if_active(std::string& err) {
 
 bool ExpertCache::fill_slot_queued(int32_t slot, const uint8_t* host_blob, std::string& err, int64_t bytes) {
     if (sealed_) sealed_write("fill_slot_queued", slot);
-    const size_t cap = slot_capacity(slot);
-    uint8_t* dst = device_slot(slot);
+    uint8_t* dst = nullptr;
+    size_t cap = 0;
+    (void) resolve_slot(base_, live_slots_, blob_, off_, slot, dst, cap);
     size_t n = 0;
     if (!validate_slot_fill(dst, cap, slot, slots_, host_blob, bytes, "fill_slot_queued", n, err)) return false;
     const size_t tail_len = (n < cap) ? std::min<size_t>(512, cap - n) : 0;
@@ -863,8 +1194,9 @@ bool ExpertCache::fill_slot_queued(int32_t slot, const uint8_t* host_blob, std::
 
 bool ExpertCache::fill_slot_queued_parts(int32_t slot, const BlobPart* parts, int n, std::string& err) {
     if (sealed_) sealed_write("fill_slot_queued_parts", slot);
-    uint8_t* dst = device_slot(slot);
-    const size_t cap = slot_capacity(slot);
+    uint8_t* dst = nullptr;
+    size_t cap = 0;
+    (void) resolve_slot(base_, live_slots_, blob_, off_, slot, dst, cap);
     if (dst == nullptr || cap == 0 || parts == nullptr || n <= 0) {
         err = "ExpertCache::fill_slot_queued_parts: slot outside the arena or no pieces";
         return false;
@@ -926,8 +1258,10 @@ bool ExpertCache::sync_queued(std::string& err) {
 }
 
 bool ExpertCache::verify_slot(int32_t slot, const uint8_t* host_blob, std::string& err, int64_t bytes) {
-    const uint8_t* src = device_slot(slot);
-    const size_t cap = slot_capacity(slot);
+    uint8_t* dst_tmp = nullptr;
+    size_t cap = 0;
+    (void) resolve_slot(base_, live_slots_, blob_, off_, slot, dst_tmp, cap);
+    const uint8_t* src = dst_tmp;
     if (src == nullptr || cap == 0) {
         err = "ExpertCache::verify_slot: slot outside the arena";
         return false;

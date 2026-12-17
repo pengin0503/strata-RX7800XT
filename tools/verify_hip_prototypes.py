@@ -31,9 +31,11 @@ Pure Python 3.11+ standard library only.
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
 import importlib.util
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -390,6 +392,7 @@ def verify_directory(
     include_hpp: bool = False,
     enforce_tiers: bool = False,
     forbid_new_tier_b: bool = False,
+    jobs: int | None = None,
 ) -> dict[str, Any]:
     """Verify all prototype headers under `target_dir` and return a structured report."""
     dir_violations: list[dict[str, Any]] = []
@@ -456,8 +459,15 @@ def verify_directory(
             )
 
     auditor = load_roofline_auditor(auditor_path)
-    results = [
-        verify_file(
+    default_jobs = min(len(header_files), os.cpu_count() or 4) if header_files else 1
+    effective_jobs = (
+        default_jobs
+        if jobs is None
+        else max(1, min(len(header_files), jobs) if header_files else 1)
+    )
+
+    def _verify_one(hdr: Path) -> dict[str, Any]:
+        return verify_file(
             hdr,
             auditor=auditor,
             check_syntax=check_syntax,
@@ -465,8 +475,12 @@ def verify_directory(
             enforce_tiers=enforce_tiers,
             forbid_new_tier_b=forbid_new_tier_b,
         )
-        for hdr in header_files
-    ]
+
+    if effective_jobs <= 1 or len(header_files) <= 1:
+        results = [_verify_one(hdr) for hdr in header_files]
+    else:
+        with ThreadPoolExecutor(max_workers=effective_jobs) as executor:
+            results = list(executor.map(_verify_one, header_files))
 
     passed_files = sum(1 for r in results if r["passed"])
     failed_files = len(results) - passed_files
@@ -583,7 +597,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         action="store_true",
         help="Enforce the Round 32 Tier B stop-line (fail on new Round 32+ Tier B headers)",
     )
+    parser.add_argument(
+        "-j",
+        "--jobs",
+        type=int,
+        default=None,
+        help="Max parallel worker threads for per-file audit and syntax checks (default: min(files, cpu_count))",
+    )
     args = parser.parse_args(argv)
+    if args.jobs is not None and args.jobs < 1:
+        parser.error("--jobs must be >= 1")
 
     try:
         report = verify_directory(
@@ -594,6 +617,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             include_hpp=args.include_hpp,
             enforce_tiers=args.enforce_tiers,
             forbid_new_tier_b=args.forbid_new_tier_b,
+            jobs=args.jobs,
         )
     except (FileNotFoundError, ImportError) as exc:
         err = {"status": "ERROR", "error": str(exc)}

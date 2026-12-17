@@ -173,6 +173,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
     const strata::kernels::cpu::ExpertLayout& lay = strata::kernels::cpu::expert_layout();
     double ms_attn = 0, ms_experts = 0, ms_host_tables = 0, ms_wait_a = 0;
     const int32_t NEr = strata::prefill::lm_expert_count(g.n_expert, NE);
+    const env_cfg::ScopedRunEnv run_env_scope;
     std::vector<int> pf_job((size_t) NEr, -1);
     const bool pf_on = [] { const char* e = std::getenv("STRATA_LM_PREFETCH"); return e == nullptr || e[0] != '0'; }();
     const bool lm_gr_unfused = gr_unfused();

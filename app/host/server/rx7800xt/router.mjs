@@ -190,6 +190,7 @@ export function createRx7800xtRouter({
   adlxDxgiProvider = null,
   linuxTelemetryProvider = null,
   ultraTelemetryProvider = null,
+  telemetryCacheTtlMs = null,
   tunerController = null,
   optinStorePath = null,
   engineReloadHook = null,
@@ -231,6 +232,18 @@ export function createRx7800xtRouter({
   let voiceInstance = null;
   let prefixCacheInstance = null;
   let governorInstance = null;
+  let linuxTelemetryReader = null;
+  let inFlightHardwareTelemetry = null;
+  let cachedHardwareTelemetry = null;
+  let cachedHardwareTelemetryAt = 0;
+  const hasCustomTelemetryProvider =
+    typeof adlxDxgiProvider === 'function' ||
+    typeof telemetryProvider === 'function' ||
+    typeof linuxTelemetryProvider === 'function';
+  const resolvedTelemetryCacheTtlMs =
+    typeof telemetryCacheTtlMs === 'number' && Number.isFinite(telemetryCacheTtlMs) && telemetryCacheTtlMs >= 0
+      ? telemetryCacheTtlMs
+      : (hasCustomTelemetryProvider ? 0 : 500);
   const voiceEventLog = [];
   const voiceSseHub = createSseHub();
   let activeTelemetrySseClients = 0;
@@ -324,7 +337,7 @@ export function createRx7800xtRouter({
     return { mod, governor: governorInstance };
   }
 
-  async function readHardwareTelemetry() {
+  async function readHardwareTelemetryUncached() {
     if (typeof adlxDxgiProvider === 'function') {
       try {
         const adlx = await adlxDxgiProvider();
@@ -339,9 +352,18 @@ export function createRx7800xtRouter({
     }
     if (typeof linuxTelemetryProvider === 'function' || platform === 'linux') {
       try {
-        const snap = typeof linuxTelemetryProvider === 'function'
-          ? await linuxTelemetryProvider()
-          : await (await loadLinuxTelemetry()).readLinuxRocmTelemetry();
+        let snap;
+        if (typeof linuxTelemetryProvider === 'function') {
+          snap = await linuxTelemetryProvider();
+        } else {
+          const mod = await loadLinuxTelemetry();
+          if (!linuxTelemetryReader && typeof mod.createLinuxRocmTelemetryReader === 'function') {
+            linuxTelemetryReader = mod.createLinuxRocmTelemetryReader();
+          }
+          snap = linuxTelemetryReader && typeof linuxTelemetryReader.readSnapshot === 'function'
+            ? await linuxTelemetryReader.readSnapshot()
+            : await mod.readLinuxRocmTelemetry();
+        }
         if (snap && typeof snap === 'object' && snap.source && snap.source !== 'unavailable') {
           const g = snap.gpu || {};
           return {
@@ -365,6 +387,29 @@ export function createRx7800xtRouter({
       } catch {}
     }
     return { source: 'unavailable', sample: {} };
+  }
+
+  async function readHardwareTelemetry() {
+    if (
+      resolvedTelemetryCacheTtlMs > 0 &&
+      cachedHardwareTelemetry !== null &&
+      (Date.now() - cachedHardwareTelemetryAt) < resolvedTelemetryCacheTtlMs
+    ) {
+      return cachedHardwareTelemetry;
+    }
+    if (inFlightHardwareTelemetry) return inFlightHardwareTelemetry;
+    inFlightHardwareTelemetry = readHardwareTelemetryUncached()
+      .then(result => {
+        if (resolvedTelemetryCacheTtlMs > 0) {
+          cachedHardwareTelemetry = result;
+          cachedHardwareTelemetryAt = Date.now();
+        }
+        return result;
+      })
+      .finally(() => {
+        inFlightHardwareTelemetry = null;
+      });
+    return inFlightHardwareTelemetry;
   }
 
   async function readBodyOr400(req, res) {

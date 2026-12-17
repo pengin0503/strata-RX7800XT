@@ -282,11 +282,17 @@ bool StrataFileReader::read_section(uint32_t section_id, std::vector<uint8_t>& o
         err = "Section " + std::to_string(section_id) + " extends past the end of the file (truncated file?)";
         return false;
     }
-    out.resize(static_cast<size_t>(sec.byte_length));
-    if (sec.byte_length == 0) return true;
+    const size_t needed = static_cast<size_t>(sec.byte_length);
+    if (needed == 0) {
+        out.clear();
+        return true;
+    }
+    // Advise THP before resize() faults pages via zero-initialization.
+    out.reserve(needed);
 #if !defined(_WIN32)
-    advise_hugepage_buffer(out.data(), out.size());
+    advise_hugepage_buffer(out.data(), needed);
 #endif
+    out.resize(needed);
     return read_at(sec.file_offset, out.data(), out.size(), err);
 }
 
@@ -310,10 +316,17 @@ bool StrataFileReader::read_expert_body(size_t dir_index, std::vector<uint8_t>& 
         err = "Expert body extends past EOF";
         return false;
     }
-    out.resize(e.body_bytes);
+    const size_t needed = static_cast<size_t>(e.body_bytes);
+    if (needed == 0) {
+        out.clear();
+        return true;
+    }
+    // Advise THP before resize() faults pages via zero-initialization.
+    out.reserve(needed);
 #if !defined(_WIN32)
-    advise_hugepage_buffer(out.data(), out.size());
+    advise_hugepage_buffer(out.data(), needed);
 #endif
+    out.resize(needed);
     return read_at(abs_off, out.data(), e.body_bytes, err);
 }
 

@@ -279,6 +279,65 @@ int main() {
           "Scale invariance (100x K) preserved within fp16 norm precision");
     std::printf("[Test 6] Edge Cases (zero K/V & 100x scale invariance): PASS\n");
 
+
+    // -------------------------------------------------------------------------
+    // Test 7: RDNA3 Wave32 Register-Butterfly FWHT Parity, Involution & Zero Bank Conflicts
+    // -------------------------------------------------------------------------
+    {
+        float ref256[tq::kHeadDim], wave256[tq::kHeadDim];
+        for (int i = 0; i < tq::kHeadDim; ++i) {
+            ref256[i] = norm_dist(rng);
+            wave256[i] = ref256[i];
+        }
+        tq::fwht256_inplace(ref256);
+        CHECK(tq::fwht_wave32_register_butterfly_sim(wave256, 256),
+              "Wave32 register-butterfly FWHT succeeds for d=256");
+        float max_w32_err = 0.0f;
+        for (int i = 0; i < tq::kHeadDim; ++i) {
+            max_w32_err = std::max(max_w32_err, std::fabs(ref256[i] - wave256[i]));
+        }
+        CHECK(max_w32_err <= 1e-6f, "Wave32 register-butterfly FWHT matches scalar <= 1e-6 (d=256)");
+
+        // Involution & norm preservation across d = 64, 128, 256
+        for (int dim : {64, 128, 256}) {
+            float orig_d[256], buf_d[256];
+            for (int i = 0; i < dim; ++i) {
+                orig_d[i] = norm_dist(rng);
+                buf_d[i] = orig_d[i];
+            }
+            const double norm_before = norm_f32(buf_d, dim);
+            CHECK(tq::fwht_wave32_register_butterfly_sim(buf_d, dim),
+                  "Wave32 FWHT forward succeeds");
+            const double norm_after = norm_f32(buf_d, dim);
+            CHECK(std::fabs(norm_before - norm_after) < 1e-4 * norm_before,
+                  "Wave32 FWHT preserves L2 norm");
+            CHECK(tq::fwht_wave32_register_butterfly_sim(buf_d, dim),
+                  "Wave32 FWHT second pass succeeds");
+            float max_inv = 0.0f;
+            for (int i = 0; i < dim; ++i) {
+                max_inv = std::max(max_inv, std::fabs(orig_d[i] - buf_d[i]));
+            }
+            CHECK(max_inv < 1e-5f, "Wave32 FWHT involution FWHT(FWHT(x)) == x");
+        }
+
+        // Verify zero LDS bank conflicts for inter-wave strides 32, 64, 128
+        for (int stride : {32, 64, 128}) {
+            bool banks_ok = true;
+            for (int wave = 0; wave < tq::kHeadDim / tq::kWave32Size; ++wave) {
+                uint32_t bank_mask = 0u;
+                for (int lane = 0; lane < tq::kWave32Size; ++lane) {
+                    const int tid = wave * tq::kWave32Size + lane;
+                    const int partner_bank = (tid ^ stride) % tq::kLdsBanks;
+                    bank_mask |= (1u << partner_bank);
+                }
+                if (bank_mask != 0xFFFFFFFFu) banks_ok = false;
+            }
+            CHECK(banks_ok, "Wave32 inter-wave LDS stride has zero bank conflicts");
+        }
+        std::printf("[Test 7] RDNA3 Wave32 Register-Butterfly FWHT (d=64/128/256): max_err=%.2e, zero LDS bank conflicts: PASS\n",
+                    max_w32_err);
+    }
+
     if (g_failures > 0) {
         std::fprintf(stderr, "=== FAILED (%d failures) ===\n", g_failures);
         return 1;

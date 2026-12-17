@@ -1,6 +1,7 @@
 // src/q4lite/q4_kv_elastic.cu - see q4_kv_elastic.hpp.
 // Optimized for AMD RX 7800 XT (gfx1101, ROCm 10.2 HIP) + CUDA dual-GPU compatibility: O(1) cached capacity queries,
-// zero per-growth/per-shrink heap allocations, and live dynamic STRATA_Q4_ELASTIC_KEEP env toggle.
+// zero per-growth/per-shrink heap allocations, active-range-only zero/copy (no unused tail memset/memcpy),
+// and live dynamic STRATA_Q4_ELASTIC_KEEP / STRATA_KV_ELASTIC_TRIM env toggles.
 #include "q4_kv_elastic.hpp"
 #include "q4_env.hpp"
 
@@ -30,7 +31,7 @@ struct KvElastic::Impl {
         }
     };
     std::vector<std::unique_ptr<P>> pools;
-    std::vector<unsigned long long> h_scratch;   // reused across ensure() / shrink_to_initial() to avoid per-growth heap allocs
+    std::vector<unsigned long long> h_scratch;   // reused across ensure() / shrink_to_initial() / trim_to_fit() to avoid per-growth heap allocs
     uint64_t gran = 0;
     int64_t cached_cells = 0;
     uint64_t cached_mapped_bytes = 0;
@@ -47,6 +48,36 @@ struct KvElastic::Impl {
         cached_cells = (m == INT64_MAX) ? 0 : m;
         cached_mapped_bytes = mb;
         cached_full_bytes = fb;
+    }
+
+    uint64_t reclaim_above(int64_t target_cells, ChunkPool* src) {
+        if (pools.empty() || gran == 0) return 0;
+        bool any = false;
+        for (const auto& q : pools) {
+            const int64_t keep = std::max<int64_t>(q->init_chunks, q->chunks_for(target_cells, gran));
+            if (q->mapped > keep) {
+                any = true;
+                break;
+            }
+        }
+        if (!any) return 0;
+        cudaDeviceSynchronize();
+        auto& back = h_scratch;
+        back.clear();
+        for (auto& q : pools) {
+            const int64_t keep = std::max<int64_t>(q->init_chunks, q->chunks_for(target_cells, gran));
+            for (int64_t i = q->mapped - 1; i >= keep; --i) {
+                const unsigned long long h = q->range.unmap(i);
+                if (h) back.push_back(h);
+            }
+            q->mapped = std::min(q->mapped, keep);
+        }
+        const uint64_t reclaimed_bytes = static_cast<uint64_t>(back.size()) * gran;
+        recompute_stats();
+        if (src) src->give(back);
+        else for (auto h : back) core::vmm_chunk_free(h);
+        back.clear();
+        return reclaimed_bytes;
     }
 };
 
@@ -92,6 +123,23 @@ uint8_t* KvElastic::pool(int i) const {
 int64_t KvElastic::cells_mapped() const { return p_->cached_cells; }
 uint64_t KvElastic::mapped_bytes() const { return p_->cached_mapped_bytes; }
 uint64_t KvElastic::full_bytes_total() const { return p_->cached_full_bytes; }
+
+uint64_t KvElastic::active_bytes(int64_t active_cells) const {
+    if (!p_ || active_cells <= 0) return 0;
+    const Impl& I = *p_;
+    uint64_t total = 0;
+    for (const auto& q : I.pools) {
+        const uint64_t mapped_b = static_cast<uint64_t>(q->mapped) * I.gran;
+        total += kv_elastic_active_bytes(active_cells, q->per_cell, mapped_b, q->full);
+    }
+    return total;
+}
+
+uint64_t KvElastic::tail_bytes(int64_t active_cells) const {
+    const uint64_t mapped = mapped_bytes();
+    const uint64_t active = active_bytes(active_cells);
+    return mapped > active ? (mapped - active) : 0;
+}
 
 bool KvElastic::ensure(int64_t cells, std::string& err) {
     Impl& I = *p_;
@@ -165,30 +213,78 @@ bool KvElastic::ensure(int64_t cells, std::string& err) {
 }
 
 void KvElastic::shrink_to_initial() {
-    Impl& I = *p_;
+    if (!p_) return;
 #if defined(STRATA_USE_HIP)
     // HIP, #7884: when a context ends the grown KV chunks used to go back to the expert range (src_->give: hipMemMap of the chunk under the experts again).  On the ROCm 7.13 runtime of the hip-rx6000 and hip-rx9070 packages
     // (also 7.10 and 7.12 on gfx103x) the first device operation after that remap faults (illegal memory access, the next request dies).  The chunks now STAY mapped as KV: nothing is handed back and nothing is
     // remapped under the experts, the next growth reuses them, and the experts the KV took stay in pinned RAM (bounded by the largest context used, not by the number of requests).
-    // STRATA_Q4_ELASTIC_KEEP=0 restores the hand-back dynamically (a runtime without the fault, e.g. ROCm 10.2).
-    if (src_ && env_default_on("STRATA_Q4_ELASTIC_KEEP")) return;
+    // STRATA_Q4_ELASTIC_KEEP=0 or opt-in STRATA_KV_ELASTIC_TRIM=1 restores the hand-back dynamically (safe on ROCm 10.2 / gfx1101).
+    if (src_ && env_default_on("STRATA_Q4_ELASTIC_KEEP") && !kv_elastic_trim_enabled()) return;
 #endif
-    bool any = false;
-    for (const auto& q : I.pools) any = any || q->mapped > q->init_chunks;
-    if (!any) return;
-    cudaDeviceSynchronize();
-    auto& back = I.h_scratch;
-    back.clear();
-    for (auto& q : I.pools) {
-        for (int64_t i = q->mapped - 1; i >= q->init_chunks; --i) {
-            const unsigned long long h = q->range.unmap(i);
-            if (h) back.push_back(h);
+    p_->reclaim_above(0, src_);
+}
+
+uint64_t KvElastic::trim_to_fit(int64_t active_cells, bool force) {
+    if (!p_ || p_->pools.empty()) return 0;
+    if (!force && !kv_elastic_trim_enabled()) return 0;
+    return p_->reclaim_above(active_cells > 0 ? active_cells : 0, src_);
+}
+
+uint64_t KvElastic::zero_active_range(int64_t active_cells, cudaStream_t stream) {
+    if (!p_ || active_cells <= 0) return 0;
+    Impl& I = *p_;
+    uint64_t zeroed = 0;
+    for (const auto& q : I.pools) {
+        const uint64_t mapped_b = static_cast<uint64_t>(q->mapped) * I.gran;
+        const uint64_t bytes = kv_elastic_active_bytes(active_cells, q->per_cell, mapped_b, q->full);
+        if (bytes == 0 || !q->range.base()) continue;
+        if (cudaMemsetAsync(q->range.base(), 0, static_cast<size_t>(bytes), stream) == cudaSuccess) {
+            zeroed += bytes;
         }
-        q->mapped = std::min(q->mapped, q->init_chunks);
     }
-    I.recompute_stats();
-    if (src_) src_->give(back);
-    else for (auto h : back) core::vmm_chunk_free(h);
+    return zeroed;
+}
+
+bool KvElastic::copy_active_from(const KvElastic& src, int64_t active_cells, cudaStream_t stream, std::string& err) {
+    if (active_cells <= 0) return true;
+    if (!p_ || !src.p_) { err = "kv_elastic copy_active_from: uninitialized state"; return false; }
+    if (this == &src) return true;
+    Impl& dst_I = *p_;
+    const Impl& src_I = *src.p_;
+    if (dst_I.pools.size() != src_I.pools.size()) {
+        err = "kv_elastic copy_active_from: pool count mismatch";
+        return false;
+    }
+    const int64_t copy_cells = std::min<int64_t>(active_cells, src.cells_mapped());
+    if (copy_cells <= 0) return true;
+    if (!ensure(copy_cells, err)) return false;
+    for (size_t i = 0; i < dst_I.pools.size(); ++i) {
+        const auto& sq = src_I.pools[i];
+        const auto& dq = dst_I.pools[i];
+        if (sq->per_cell != dq->per_cell) {
+            err = "kv_elastic copy_active_from: pool per_cell stride mismatch";
+            return false;
+        }
+        const uint64_t src_mapped_b = static_cast<uint64_t>(sq->mapped) * src_I.gran;
+        const uint64_t dst_mapped_b = static_cast<uint64_t>(dq->mapped) * dst_I.gran;
+        const uint64_t bytes = kv_elastic_active_bytes(
+            copy_cells,
+            dq->per_cell,
+            std::min<uint64_t>(src_mapped_b, dst_mapped_b),
+            std::min<uint64_t>(sq->full, dq->full));
+        if (bytes == 0 || !sq->range.base() || !dq->range.base()) continue;
+        const cudaError_t ce = cudaMemcpyAsync(
+            dq->range.base(), sq->range.base(), static_cast<size_t>(bytes), cudaMemcpyDeviceToDevice, stream);
+        if (ce != cudaSuccess) {
+            err = std::string("kv_elastic copy_active_from: ") + cudaGetErrorString(ce);
+            return false;
+        }
+    }
+    return true;
+}
+
+uint64_t kv_elastic_trim_to_fit(KvElastic& kv, int64_t active_cells, bool force) {
+    return kv.trim_to_fit(active_cells, force);
 }
 
 std::string KvElastic::report() const {

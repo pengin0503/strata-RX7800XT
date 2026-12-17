@@ -2,6 +2,7 @@
 
 #include <cerrno>
 #include <cstring>
+#include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -49,13 +50,25 @@ bool SharedRegion::create(const std::vector<size_t>& slot_bytes, SharedRegion& o
     std::vector<size_t> offsets;
     size_t total = 0;
     if (!layout(slot_bytes, offsets, total, err)) return false;
-    const int fd = ::memfd_create("strata-mixed-split-handoff", MFD_CLOEXEC);
+#ifdef MFD_ALLOW_SEALING
+    int fd = ::memfd_create("strata-mixed-split-handoff", MFD_CLOEXEC | MFD_ALLOW_SEALING);
+    if (fd < 0 && errno == EINVAL)
+        fd = ::memfd_create("strata-mixed-split-handoff", MFD_CLOEXEC);
+#else
+    int fd = ::memfd_create("strata-mixed-split-handoff", MFD_CLOEXEC);
+#endif
     if (fd < 0) { err = std::string("shared region: memfd_create: ") + std::strerror(errno); return false; }
-    if (::ftruncate(fd, (off_t) total) != 0) {
+    int tr_rc = 0;
+    do { tr_rc = ::ftruncate(fd, static_cast<off_t>(total)); } while (tr_rc != 0 && errno == EINTR);
+    if (tr_rc != 0) {
         err = std::string("shared region: ftruncate: ") + std::strerror(errno);
         (void) ::close(fd);
         return false;
     }
+#if defined(F_ADD_SEALS) && defined(F_SEAL_SHRINK) && defined(F_SEAL_GROW) && defined(F_SEAL_SEAL)
+    // Prevent accidental truncation/growth across processes (avoids SIGBUS on GPU DMA or CPU access).
+    (void) ::fcntl(fd, F_ADD_SEALS, F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL);
+#endif
     return adopt(fd, slot_bytes, out, err);
 }
 
@@ -68,7 +81,7 @@ bool SharedRegion::adopt(int fd, const std::vector<size_t>& slot_bytes, SharedRe
         if (fd >= 0) (void) ::close(fd);
         return false;
     }
-    if (::fstat(fd, &st) != 0 || (size_t) st.st_size != total) {
+    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0 || static_cast<size_t>(st.st_size) != total) {
         err = "shared region: the descriptor's size does not match the slot table";
         (void) ::close(fd);
         return false;
@@ -79,6 +92,23 @@ bool SharedRegion::adopt(int fd, const std::vector<size_t>& slot_bytes, SharedRe
         (void) ::close(fd);
         return false;
     }
+    // Hint 2 MiB THP before prefaulting so shmem THP-advise kernels back large
+    // hand-off buffers with hugepages (cutting CPU/IOMMU TLB misses and first-touch
+    // minor page faults during hipHostRegister/cudaHostRegister and PCIe DMA).
+    if (total >= kHugePage) {
+#ifdef MADV_HUGEPAGE
+        (void) ::madvise(p, total, MADV_HUGEPAGE);
+#endif
+    }
+#ifdef MADV_POPULATE_WRITE
+    if (::madvise(p, total, MADV_POPULATE_WRITE) != 0) {
+#ifdef MADV_WILLNEED
+        (void) ::madvise(p, total, MADV_WILLNEED);
+#endif
+    }
+#elif defined(MADV_WILLNEED)
+    (void) ::madvise(p, total, MADV_WILLNEED);
+#endif
     out.release();
     out.fd_ = fd;
     out.base_ = static_cast<uint8_t*>(p);

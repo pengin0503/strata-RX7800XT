@@ -7,7 +7,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -29,9 +29,11 @@ import {
   OPTIN_PRESETS,
   saveOptinFlags,
   loadOptinFlags,
+  normalizeOptinFlagsWithDefaults,
   evaluateAbWinners,
   createOptinAbRunner,
 } from '../server/rx7800xt/optin-control.mjs';
+import { createRx7800xtRouter } from '../server/rx7800xt/router.mjs';
 
 import {
   isLocalModelPath,
@@ -540,4 +542,182 @@ test('a pending reload cannot race a second benchmark or a second apply', async 
   release({reloaded:true});
   assert.equal((await applying).ok,true);
   assert.equal((await runner.start({model:'/models/b.mix'}).done).status,'completed');
+});
+
+function createMockRes() {
+  let statusCode = 200;
+  let body = '';
+  return {
+    headersSent: false,
+    writableEnded: false,
+    destroyed: false,
+    writeHead(code) { statusCode = code; this.headersSent = true; },
+    end(chunk = '') { body += String(chunk); this.writableEnded = true; },
+    get statusCode() { return statusCode; },
+    json() { return JSON.parse(body); },
+  };
+}
+
+test('createRx7800xtRouter reuses Linux telemetry reader, coalesces concurrent probes, and honors short TTL cache', async () => {
+  let readerCreations = 0;
+  let snapshotCalls = 0;
+  let releaseFirst;
+  const firstGate = new Promise(resolve => { releaseFirst = resolve; });
+
+  const handler = createRx7800xtRouter({
+    platform: 'linux',
+    telemetryCacheTtlMs: 250,
+    linuxTelemetryLoader: async () => ({
+      createLinuxRocmTelemetryReader() {
+        readerCreations += 1;
+        return {
+          async readSnapshot() {
+            snapshotCalls += 1;
+            if (snapshotCalls === 1) await firstGate;
+            return {
+              source: 'sysfs',
+              vramCapMiB: 15872,
+              gpu: {
+                powerW: 112,
+                tMemC: 68,
+                junctionTempC: 64,
+                edgeTempC: 52,
+                vramUsedMiB: 8192,
+                gpuBusyPercent: 45,
+                sclkMhz: 2100,
+              },
+            };
+          },
+        };
+      },
+    }),
+  });
+
+  const makeReq = path => ({
+    method: 'GET',
+    url: path,
+    headers: { host: '127.0.0.1:8080' },
+    socket: { remoteAddress: '127.0.0.1' },
+  });
+
+  const resA = createMockRes();
+  const resB = createMockRes();
+  const pA = handler(makeReq('/api/rx7800xt/telemetry'), resA);
+  const pB = handler(makeReq('/api/rx7800xt/ultra/telemetry'), resB);
+  releaseFirst();
+  await Promise.all([pA, pB]);
+
+  assert.equal(resA.statusCode, 200);
+  assert.equal(resB.statusCode, 200);
+  assert.equal(readerCreations, 1, 'must instantiate createLinuxRocmTelemetryReader only once to preserve SMI cooldowns');
+  assert.equal(snapshotCalls, 1, 'concurrent /telemetry and /ultra/telemetry calls must coalesce into one probe');
+
+  // Immediate follow-up within TTL reuses cached snapshot without re-probing sysfs/SMI.
+  const resC = createMockRes();
+  await handler(makeReq('/api/rx7800xt/telemetry'), resC);
+  assert.equal(resC.statusCode, 200);
+  assert.equal(resC.json().vram_global_used_mib, 8192);
+  assert.equal(snapshotCalls, 1, 'follow-up call within telemetryCacheTtlMs must hit cache');
+});
+
+test('createRx7800xtRouter falls back to readLinuxRocmTelemetry when loader stub omits createLinuxRocmTelemetryReader', async () => {
+  let fallbackCalls = 0;
+  const handler = createRx7800xtRouter({
+    platform: 'linux',
+    telemetryCacheTtlMs: 0,
+    linuxTelemetryLoader: async () => ({
+      async readLinuxRocmTelemetry() {
+        fallbackCalls += 1;
+        return {
+          source: 'sysfs',
+          vramCapMiB: 15872,
+          gpu: { powerW: 90, tMemC: 60, vramUsedMiB: 4096 },
+        };
+      },
+    }),
+  });
+
+  const res = createMockRes();
+  await handler({
+    method: 'GET',
+    url: '/api/rx7800xt/telemetry',
+    headers: { host: '127.0.0.1:8080' },
+    socket: { remoteAddress: '127.0.0.1' },
+  }, res);
+  assert.equal(res.statusCode, 200);
+  assert.equal(fallbackCalls, 1);
+  assert.equal(res.json().vram_global_used_mib, 4096);
+});
+
+test('Rx7800XtHeaderPill sameHealth ignores updatedAt and Rx7800XtDrawer pauses A/B polling when document is hidden', () => {
+  const pillSrc = readFileSync(new URL('../src/components/rx7800xt/Rx7800XtHeaderPill.tsx', import.meta.url), 'utf8');
+  const sameHealthMatch = pillSrc.match(/function sameHealth\([\s\S]*?\n\}/);
+  assert.ok(sameHealthMatch, 'sameHealth function must exist in Rx7800XtHeaderPill.tsx');
+  assert.equal(
+    sameHealthMatch[0].includes('updatedAt'),
+    false,
+    'sameHealth must not compare updatedAt (which changes on every /health poll and defeats render deduplication)',
+  );
+
+  const drawerSrc = readFileSync(new URL('../src/components/rx7800xt/Rx7800XtDrawer.tsx', import.meta.url), 'utf8');
+  assert.ok(
+    drawerSrc.includes("document.visibilityState === 'hidden'") && drawerSrc.includes("'visibilitychange'"),
+    'Rx7800XtDrawer A/B status poller must pause when document.visibilityState is hidden',
+  );
+});
+
+test('R44/R47 opt-in flags are wired default-OFF and round-trip cleanly through saveOptinFlags/loadOptinFlags', (t) => {
+  const r47Keys = [
+    'STRATA_SUFFIX_PREFILL_OVERLAP',
+    'STRATA_QSA_VERIFY_FUSED',
+    'STRATA_SPEC_SAMPLING_COUPLING',
+    'STRATA_TURBOQUANT_KV',
+  ];
+
+  const defaults = normalizeOptinFlagsWithDefaults({});
+  for (const key of r47Keys) {
+    assert.ok(OPTIN_FLAG_KEYS.includes(key), `${key} must be registered in OPTIN_FLAG_KEYS`);
+    assert.equal(defaults[key], '0', `${key} must normalize to '0' by default`);
+    assert.equal(OPTIN_PRESETS.safe_default[key], '0', `safe_default.${key} must be '0'`);
+    assert.equal(OPTIN_PRESETS.vram_saver[key], '0', `vram_saver.${key} must be '0'`);
+    assert.equal(OPTIN_PRESETS.max_experimental[key], '1', `max_experimental.${key} must be '1'`);
+  }
+
+  const dir = makeTempDir(t, 'strata-r47-optin-');
+  const storePath = join(dir, 'r47-optin-flags.json');
+
+  const enabled = {
+    STRATA_SUFFIX_PREFILL_OVERLAP: '1',
+    STRATA_QSA_VERIFY_FUSED: '1',
+    STRATA_SPEC_SAMPLING_COUPLING: '0',
+    STRATA_TURBOQUANT_KV: '1',
+  };
+  assert.deepEqual(saveOptinFlags(enabled, storePath), enabled);
+  assert.deepEqual(loadOptinFlags(storePath), enabled);
+
+  const normalized = normalizeOptinFlagsWithDefaults(loadOptinFlags(storePath));
+  assert.equal(normalized.STRATA_SUFFIX_PREFILL_OVERLAP, '1');
+  assert.equal(normalized.STRATA_QSA_VERIFY_FUSED, '1');
+  assert.equal(normalized.STRATA_SPEC_SAMPLING_COUPLING, '0');
+  assert.equal(normalized.STRATA_TURBOQUANT_KV, '1');
+  assert.equal(normalized.STRATA_Q8_INPLACE, '0');
+
+  for (const key of r47Keys) {
+    assert.throws(
+      () => saveOptinFlags({ [key]: 'true' }, storePath),
+      new RegExp(`Invalid value for ${key}`),
+      `must reject non-0/1 value for ${key}`,
+    );
+  }
+
+  // Paired A/B evaluation accepts full 9-key env_overrides from bench_rx7800xt_upstream_optin_ab.py
+  const fullEnv = Object.fromEntries(OPTIN_FLAG_KEYS.map(k => [k, '0']));
+  const r47Report = measured(
+    winner('qsa_verify_fused', 'STRATA_QSA_VERIFY_FUSED', 3.1, {
+      arm: { name: 'qsa_verify_fused', env_overrides: { ...fullEnv, STRATA_QSA_VERIFY_FUSED: '1' } },
+    }),
+  );
+  const evalRes = evaluateAbWinners(r47Report);
+  assert.deepEqual(evalRes.winners, { STRATA_QSA_VERIFY_FUSED: '1' });
+  assert.deepEqual(evalRes.summary.promotedArms, ['qsa_verify_fused']);
 });

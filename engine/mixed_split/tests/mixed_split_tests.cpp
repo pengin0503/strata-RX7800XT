@@ -1129,6 +1129,37 @@ int main(int argc, char** argv) {
     test_worker_lost_and_timeout();
     test_send_deadline_when_worker_stops_reading();
     test_send_coalesced_frame_partial_writes();
+    {   // R44: sustained T=1 decode round-trip reusing serve_loop buffers + optimistic nonblocking I/O
+        Pair s;
+        StubBackend backend;
+        int rc = -1;
+        std::string serr;
+        std::thread worker([&] { rc = serve_front(s.worker, backend, serr); });
+        SharedRegion region;
+        CHECK(make_region(region));
+        RemoteFrontStage front(s.host, 5000);
+        std::string err;
+        CHECK(front.hello(test_identity(), region, err));
+        CHECK(front.session(SessionOp::Reset, 0, 0, err));
+        const int32_t prompt[4] = {10, 20, 30, 40};
+        CHECK(front.prefill(prompt, 4, 0, true, err));
+        for (int step = 0; step < 200; ++step) {
+            const int32_t tok = 100 + step;
+            CHECK(front.run(1, &tok, 4 + step, err));
+            CHECK(static_cast<float*>(region.slot(0))[0] == static_cast<float>(tok) + 0.5f);
+            CHECK(front.commit(1, err));
+        }
+        CHECK(front.shutdown(err));
+        worker.join();
+        CHECK(rc == 0);
+    }
+    {   // R44: zero-timeout recv_frame immediately times out cleanly on empty socket
+        Pair s;
+        Frame f;
+        std::string err;
+        const Recv r = recv_frame(s.host, f, nullptr, 0, err);
+        CHECK(r == Recv::Error && err.find("timed out") != std::string::npos);
+    }
     if (argc > 1) { test_worker_process(argv[1]); test_worker_device_env(argv[1]); test_worker_stdio(argv[1]); test_serial_prefill_process(argv[1]); }
     else std::fprintf(stderr, "note: no mock worker path given; the process tests were skipped\n");
     if (g_failed) {

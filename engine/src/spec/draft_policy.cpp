@@ -785,7 +785,7 @@ DraftPolicy::Pick DraftPolicy::choose_hybrid(int t_mtp, int lookup_k, int match,
     CostGuess guess;
     Pick p = choose_cached(t_mtp, lookup_k, match, pad_cap, guess);
     if (p.lookup || !is_sam || lookup_k < 2 || !swift_sam_hybrid_enabled()) return p;
-    const int skip_min = swift_sam_hybrid_skip_min(/*is_dflash2=*/false);
+    const int skip_min = swift_sam_hybrid_skip_min_active(/*is_dflash2=*/false);
     if (match < skip_min) return p;
 
     const double q = lookup_rate(match);
@@ -1313,6 +1313,46 @@ void DraftPolicy::observe_chain(int t_mtp, int k, int accepted, int match, doubl
     const int b = bucket(match), ok = accepted - (t_mtp - 1);
     cok_[b] = kDecay * cok_[b] + ok;
     cbad_[b] = kDecay * cbad_[b] + (ok < k ? 1.0 : 0.0);
+}
+
+
+// ---------------------------------------------------------------------------------------------------- Batch MTP Arena Safeguard (shelf 95e6ecf6)
+// Uniform auto-arena margin (820 MiB base + 332 MiB runtime headroom = 1152 MiB / 1.125 GiB) and
+// lazy grow-only verify-row bank sizing (grows only when active_verify_rows > allocated_rows, never shrinks).
+
+constexpr size_t kBatchMtpAutoArenaBaseMarginBytes = 820ull * 1024ull * 1024ull;
+constexpr size_t kBatchMtpAutoArenaRuntimeHeadroomBytes = 332ull * 1024ull * 1024ull;
+constexpr size_t kBatchMtpAutoArenaMarginBytes =
+    kBatchMtpAutoArenaBaseMarginBytes + kBatchMtpAutoArenaRuntimeHeadroomBytes;
+
+size_t batch_mtp_auto_arena_margin_bytes() noexcept {
+    return kBatchMtpAutoArenaMarginBytes;
+}
+
+bool batch_mtp_compute_auto_arena_capacity(size_t free_bytes, size_t extra_margin_bytes,
+                                           size_t* out_capacity_bytes) noexcept {
+    if (out_capacity_bytes == nullptr) return false;
+    *out_capacity_bytes = 0u;
+    if (free_bytes == 0u) return false;
+    constexpr size_t kMaxSz = ~size_t{0u};
+    const size_t margin = (extra_margin_bytes <= (kMaxSz - kBatchMtpAutoArenaMarginBytes))
+                              ? (kBatchMtpAutoArenaMarginBytes + extra_margin_bytes)
+                              : kMaxSz;
+    if (extra_margin_bytes != 0u && free_bytes <= margin) return false;
+    const size_t cap = (free_bytes > margin) ? (free_bytes - margin) : (free_bytes / 2u);
+    if (cap == 0u) return false;
+    *out_capacity_bytes = cap;
+    return true;
+}
+
+uint32_t batch_mtp_verify_bank_rows(uint32_t active_verify_rows, uint32_t allocated_rows) noexcept {
+    return active_verify_rows > allocated_rows ? active_verify_rows : allocated_rows;
+}
+
+bool batch_mtp_should_grow_verify_bank(uint32_t active_verify_rows, uint32_t allocated_rows,
+                                       uint32_t max_rows) noexcept {
+    if (active_verify_rows == 0u || active_verify_rows > max_rows) return false;
+    return active_verify_rows > allocated_rows;
 }
 
 }  // namespace strata::spec

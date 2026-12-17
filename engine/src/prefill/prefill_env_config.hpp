@@ -341,6 +341,124 @@ inline int qsa_dump_layer() {
     return e != nullptr ? std::atoi(e) : -1;
 }
 
+// ---- Per-run thread-local env snapshot for hot GEMM / prefill dispatch ----
+// Eliminates thousands of repeated std::getenv() linear scans per prefill chunk while
+// preserving 100% dynamic A/B toggleability between runs and in standalone unit tests
+// (zero static const std::getenv caches).
+struct RunEnvSnapshot {
+    bool wmma_v2 = false;
+    bool wmma_on = false;
+    bool wmma_bf16_on = true;
+    bool pf_gemm_on = false;
+    bool pf_pad_on = false;
+    int64_t pf_switch_min_t = 0;
+    bool dense_mmq_on = false;
+    bool dbg_nan_set = false;
+    bool dbg_nan = false;
+    bool f16_range = false;
+    bool cold_trace = false;
+    bool shared_pfg_on = false;
+    bool shared_pfg_is_zero = false;
+    bool w16_cache_set = false;
+    bool w16_cache_nonzero = false;
+    bool qsa_verify_fused = false;
+};
+
+inline int parse_int_or_zero(const char* v) {
+    if (v == nullptr || v[0] == '\0') return 0;
+    return static_cast<int>(std::strtol(v, nullptr, 10));
+}
+
+inline int64_t parse_i64_or_zero(const char* v) {
+    if (v == nullptr || v[0] == '\0') return 0;
+    return static_cast<int64_t>(std::strtoll(v, nullptr, 10));
+}
+
+inline bool env_bool_default_off(const char* name) {
+    const char* v = raw(name);
+    if (v == nullptr || v[0] == '\0') return false;
+    if (is_false_token(v)) return false;
+    if (is_true_token(v)) return true;
+    return parse_int_or_zero(v) != 0;
+}
+
+inline RunEnvSnapshot capture_run_env() {
+    RunEnvSnapshot s;
+    const char* wmma_v = raw("STRATA_WMMA_GEMM");
+    const bool explicit_off = (wmma_v != nullptr && wmma_v[0] == '0' && wmma_v[1] == '\0');
+    const char* wmma_v2_env = raw("STRATA_WMMA_GEMM_V2");
+    s.wmma_v2 = (wmma_v2_env != nullptr && parse_int_or_zero(wmma_v2_env) > 0);
+    s.wmma_on = (wmma_v != nullptr && wmma_v[0] != '\0' && wmma_v[0] != '0') || s.wmma_v2;
+    if (!s.wmma_on && !explicit_off) {
+        const char* wmma_sw = raw("STRATA_RDNA3_WMMA_SWIZZLE");
+        s.wmma_on = (wmma_sw != nullptr && parse_int_or_zero(wmma_sw) > 0);
+    }
+    const char* bf16_v = raw("STRATA_WMMA_BF16");
+    s.wmma_bf16_on = (bf16_v == nullptr) || (bf16_v[0] != '\0' && bf16_v[0] != '0');
+
+    const char* pf_v = raw("STRATA_PF_GEMM");
+    const char* pad_v = raw("STRATA_PF_PAD");
+    const char* min_v = raw("STRATA_PF_SWITCH_MIN_T");
+    s.pf_gemm_on = (pf_v != nullptr && pf_v[0] == '1');
+    s.pf_pad_on = (pad_v != nullptr && pad_v[0] == '1');
+    s.pf_switch_min_t = parse_i64_or_zero(min_v);
+
+    const char* e_mmq = raw("STRATA_DENSE_MMQ");
+    s.dense_mmq_on = (e_mmq != nullptr && e_mmq[0] == '1');
+
+    const char* nan_v = raw("STRATA_DBG_NAN");
+    s.dbg_nan_set = (nan_v != nullptr);
+    s.dbg_nan = value_default_off(nan_v);
+    s.f16_range = f16_range();
+    s.cold_trace = flag_default_off("STRATA_COLD_TRACE");
+
+    const char* spfg_v = raw("STRATA_PF_SHARED_PFG");
+    s.shared_pfg_on = value_default_off(spfg_v);
+    s.shared_pfg_is_zero = (spfg_v != nullptr && std::strcmp(spfg_v, "0") == 0);
+
+    const char* w16_v = raw("STRATA_PF_W16_CACHE_MIB");
+    s.w16_cache_set = (w16_v != nullptr);
+    s.w16_cache_nonzero = (w16_v != nullptr && std::strcmp(w16_v, "0") != 0);
+
+    s.qsa_verify_fused = env_bool_default_off("STRATA_QSA_VERIFY_FUSED");
+    return s;
+}
+
+inline const RunEnvSnapshot*& active_run_env_slot() {
+    thread_local const RunEnvSnapshot* current = nullptr;
+    return current;
+}
+
+inline const RunEnvSnapshot* active_run_env() {
+    return active_run_env_slot();
+}
+
+// STRATA_QSA_VERIFY_FUSED (default OFF; =1/true enables opt-in fused QSA verify-band
+// warp-row indexer score reuse for small verify chunks T_q <= 16, inspired by
+// stew675/llama-cpp-rdna-boosts PR #510 / commit c848c26c).
+inline bool qsa_verify_fused() {
+    if (const RunEnvSnapshot* s = active_run_env()) return s->qsa_verify_fused;
+    return env_bool_default_off("STRATA_QSA_VERIFY_FUSED");
+}
+
+class ScopedRunEnv {
+public:
+    ScopedRunEnv() : snapshot_(capture_run_env()), prev_(active_run_env_slot()) {
+        active_run_env_slot() = &snapshot_;
+    }
+    ~ScopedRunEnv() {
+        active_run_env_slot() = prev_;
+    }
+    ScopedRunEnv(const ScopedRunEnv&) = delete;
+    ScopedRunEnv& operator=(const ScopedRunEnv&) = delete;
+
+    const RunEnvSnapshot& snapshot() const { return snapshot_; }
+
+private:
+    RunEnvSnapshot snapshot_;
+    const RunEnvSnapshot* prev_;
+};
+
 }  // namespace strata::prefill::env_cfg
 
 #endif  // STRATA_PREFILL_ENV_CONFIG_HPP

@@ -131,7 +131,11 @@ __device__ __forceinline__ float wsum32(float v) {
 #define STRATA_RDNA3_NT_MOE_LOAD 0
 #endif
 
-using u32x4 = __attribute__((__vector_size__(4 * sizeof(uint32_t)))) uint32_t;
+__device__ __forceinline__ uint16_t ld16u(const uint8_t* p) {
+    uint16_t v;
+    __builtin_memcpy(&v, p, sizeof(v));
+    return v;
+}
 
 __device__ __forceinline__ uint32_t ld32u(const uint8_t* p) {
     uint32_t v;
@@ -151,101 +155,31 @@ __device__ __forceinline__ uint4 ld128u(const uint8_t* p) {
     return v;
 }
 
-// RDNA3/RDNA4 (gfx11xx/gfx12xx) nontemporal weight loads (bypasses 64 MiB MALL) including 2-byte aligned
-// 210B Q6_K and 34B Q8_0 offsets, so large matrices like lm_head (415 MB) stream cleanly without evicting
-// activations, scales, or KV cache (Delta-KLD = 0.0).
-template <bool NT = (STRATA_RDNA3_NT_MOE_LOAD != 0)>
+// RDNA3/RDNA4 (gfx11xx/gfx12xx) MALL-preserving cached weight loads so RX 7800 XT's 64 MiB
+// Infinity Cache is utilized without cache-bypass regressions. Alignment-safe for 2-byte aligned
+// 210B Q6_K and 34B Q8_0 offsets (Delta-KLD = 0.0).
+template <bool NT = false>
 __device__ __forceinline__ uint8_t ld8w(const uint8_t* p) {
-#if defined(__HIP_PLATFORM_AMD__) && defined(__HIP_DEVICE_COMPILE__) && (STRATA_HIP_DEVICE_GFX11 || STRATA_HIP_DEVICE_GFX12)
-    if constexpr (NT) {
-        return __builtin_nontemporal_load(p);
-    }
-#endif
     return *p;
 }
 
-template <bool NT = (STRATA_RDNA3_NT_MOE_LOAD != 0)>
+template <bool NT = false>
 __device__ __forceinline__ uint16_t ld16w(const uint8_t* p) {
-#if defined(__HIP_PLATFORM_AMD__) && defined(__HIP_DEVICE_COMPILE__) && (STRATA_HIP_DEVICE_GFX11 || STRATA_HIP_DEVICE_GFX12)
-    if constexpr (NT) {
-        if ((reinterpret_cast<uintptr_t>(p) & 1u) == 0u) {
-            return __builtin_nontemporal_load(reinterpret_cast<const uint16_t*>(p));
-        }
-    }
-#endif
-    uint16_t v;
-    __builtin_memcpy(&v, p, sizeof(v));
-    return v;
+    return ld16u(p);
 }
 
-template <bool NT = (STRATA_RDNA3_NT_MOE_LOAD != 0)>
+template <bool NT = false>
 __device__ __forceinline__ uint32_t ld32w(const uint8_t* p) {
-#if defined(__HIP_PLATFORM_AMD__) && defined(__HIP_DEVICE_COMPILE__) && (STRATA_HIP_DEVICE_GFX11 || STRATA_HIP_DEVICE_GFX12)
-    if constexpr (NT) {
-        const uintptr_t addr = reinterpret_cast<uintptr_t>(p);
-        if ((addr & 3u) == 0u) {
-            return __builtin_nontemporal_load(reinterpret_cast<const uint32_t*>(p));
-        }
-        if ((addr & 1u) == 0u) {
-            const uint32_t lo = __builtin_nontemporal_load(reinterpret_cast<const uint16_t*>(p));
-            const uint32_t hi = __builtin_nontemporal_load(reinterpret_cast<const uint16_t*>(p + 2));
-            return lo | (hi << 16);
-        }
-    }
-#endif
     return ld32u(p);
 }
 
-template <bool NT = (STRATA_RDNA3_NT_MOE_LOAD != 0)>
+template <bool NT = false>
 __device__ __forceinline__ uint64_t ld64w(const uint8_t* p) {
-#if defined(__HIP_PLATFORM_AMD__) && defined(__HIP_DEVICE_COMPILE__) && (STRATA_HIP_DEVICE_GFX11 || STRATA_HIP_DEVICE_GFX12)
-    if constexpr (NT) {
-        const uintptr_t addr = reinterpret_cast<uintptr_t>(p);
-        if ((addr & 7u) == 0u) {
-            return __builtin_nontemporal_load(reinterpret_cast<const uint64_t*>(p));
-        }
-        if ((addr & 3u) == 0u) {
-            const uint64_t lo = __builtin_nontemporal_load(reinterpret_cast<const uint32_t*>(p));
-            const uint64_t hi = __builtin_nontemporal_load(reinterpret_cast<const uint32_t*>(p + 4));
-            return lo | (hi << 32);
-        }
-        if ((addr & 1u) == 0u) {
-            const uint64_t b0 = __builtin_nontemporal_load(reinterpret_cast<const uint16_t*>(p));
-            const uint64_t b1 = __builtin_nontemporal_load(reinterpret_cast<const uint32_t*>(p + 2));
-            const uint64_t b2 = __builtin_nontemporal_load(reinterpret_cast<const uint16_t*>(p + 6));
-            return b0 | (b1 << 16) | (b2 << 48);
-        }
-    }
-#endif
     return ld64u(p);
 }
 
-template <bool NT = (STRATA_RDNA3_NT_MOE_LOAD != 0)>
+template <bool NT = false>
 __device__ __forceinline__ uint4 ld128w(const uint8_t* p) {
-#if defined(__HIP_PLATFORM_AMD__) && defined(__HIP_DEVICE_COMPILE__) && (STRATA_HIP_DEVICE_GFX11 || STRATA_HIP_DEVICE_GFX12)
-    if constexpr (NT) {
-        const uintptr_t addr = reinterpret_cast<uintptr_t>(p);
-        if ((addr & 15u) == 0u) {
-            const u32x4 v = __builtin_nontemporal_load(reinterpret_cast<const u32x4*>(p));
-            return make_uint4(v[0], v[1], v[2], v[3]);
-        }
-        if ((addr & 3u) == 0u) {
-            const auto* p32 = reinterpret_cast<const uint32_t*>(p);
-            return make_uint4(__builtin_nontemporal_load(p32),
-                              __builtin_nontemporal_load(p32 + 1),
-                              __builtin_nontemporal_load(p32 + 2),
-                              __builtin_nontemporal_load(p32 + 3));
-        }
-        if ((addr & 1u) == 0u) {
-            const uint32_t w0 = __builtin_nontemporal_load(reinterpret_cast<const uint16_t*>(p));
-            const uint32_t m0 = __builtin_nontemporal_load(reinterpret_cast<const uint32_t*>(p + 2));
-            const uint32_t m1 = __builtin_nontemporal_load(reinterpret_cast<const uint32_t*>(p + 6));
-            const uint32_t m2 = __builtin_nontemporal_load(reinterpret_cast<const uint32_t*>(p + 10));
-            const uint32_t w1 = __builtin_nontemporal_load(reinterpret_cast<const uint16_t*>(p + 14));
-            return make_uint4(w0 | (m0 << 16), (m0 >> 16) | (m1 << 16), (m1 >> 16) | (m2 << 16), (m2 >> 16) | (w1 << 16));
-        }
-    }
-#endif
     return ld128u(p);
 }
 
@@ -281,27 +215,35 @@ __global__ void STRATA_MMVQ_LAUNCH_BOUNDS(256, 2) rdna_q6k_wide_kernel(
     const int first = (blockIdx.x * 8 + (threadIdx.x >> 5)) * Rows;
     if (first >= n_out) return;
     constexpr int blocks = qr::width / QK;
+    constexpr int xs = qr::width / 32;
     const int qd = (lane >> 2) & 3, hs = 2 * qd, ns = qd >= 2 ? 4 : 0;
+    const int x_byte = (lane & 3) * 8;
+    const int lane_off = lane * 8;
+    const int lane_lo = qr::low_lane(lane);
+    const int lane_hi = qr::high_lane(lane);
+    const int lane_sc = qr::scale_lane(lane);
+    const Q81* x_sb = x + (lane >> 2);
+    const uint8_t* w_base = w + (size_t) first * blocks * BB_Q6K;
     float acc[Rows][NC] = {};
 #pragma unroll 2
-    for (int sb = 0; sb < blocks; ++sb) {
+    for (int sb = 0; sb < blocks; ++sb, x_sb += 8) {
         uint64_t act[NC];
         float scale[NC];
 #pragma unroll
         for (int c = 0; c < NC; ++c) {
-            const Q81* xb = x + c * (qr::width / 32) + sb * 8 + (lane >> 2);
-            act[c] = ld64u(reinterpret_cast<const uint8_t*>(xb->qs) + (lane & 3) * 8);
+            const Q81* xb = x_sb + (size_t) c * xs;
+            act[c] = ld64u(reinterpret_cast<const uint8_t*>(xb->qs) + x_byte);
             scale[c] = __low2float(xb->ds);
         }
 #pragma unroll
         for (int r = 0; r < Rows; ++r) {
-            const auto* b = w + ((first + r) * blocks + sb) * BB_Q6K;
+            const auto* b = w_base + ((size_t) r * blocks + sb) * BB_Q6K;
             using U64A2 = uint64_t __attribute__((aligned(2), may_alias));
             const unsigned long long data = lane < 26 ?
-                __builtin_nontemporal_load(reinterpret_cast<const U64A2*>(b + lane * 8)) : 0;
-            const auto lo = __shfl(data, qr::low_lane(lane), 32);
-            const auto hi = __shfl(data, qr::high_lane(lane), 32);
-            const int sc = qr::scale_byte(__shfl(data, qr::scale_lane(lane), 32), lane);
+                *reinterpret_cast<const U64A2*>(b + lane_off) : 0;
+            const auto lo = __shfl(data, lane_lo, 32);
+            const auto hi = __shfl(data, lane_hi, 32);
+            const int sc = qr::scale_byte(__shfl(data, lane_sc, 32), lane);
             const int w0 = q6k_unpack4(uint32_t(lo), uint32_t(hi), ns, hs);
             const int w1 = q6k_unpack4(uint32_t(lo >> 32), uint32_t(hi >> 32), ns, hs);
             const float d = __half2float(__ushort_as_half(ld16w<false>(b + 208)));
@@ -335,20 +277,19 @@ __global__ void STRATA_MMVQ_LAUNCH_BOUNDS(256, (NC <= 4 ? 2 : 1)) rdna_q6k_kerne
     const int ql_off = n * 64 + (qd & 1) * 32 + l;
     const int qh_off = 128 + n * 32 + l;
     const int sc_off = 192 + n * 8 + (l >> 4) + 2 * qd;
-    const int xb = n * 4 + qd, xi = l >> 2;
+    const int xb = lane >> 2;
     const int hs = 2 * qd, ns = (qd >= 2) ? 4 : 0;
     float acc[NC];
 #pragma unroll
     for (int c = 0; c < NC; ++c) acc[c] = 0.0f;
-    const uint8_t* wr = w + (size_t) row * nsb * BB_Q6K;
+    const uint8_t* b = w + (size_t) row * nsb * BB_Q6K;
+    const Q81* x_sb = x + xb;
 #pragma unroll UNR
-    for (int sb = 0; sb < nsb; ++sb) {
-        const uint8_t* b = wr + (size_t) sb * BB_Q6K;
+    for (int sb = 0; sb < nsb; ++sb, b += BB_Q6K, x_sb += 8) {
         const uint64_t l64 = ld64w<NT>(b + ql_off);
         const uint64_t h64 = ld64w<NT>(b + qh_off);
         const uint32_t l0 = (uint32_t) l64, l1 = (uint32_t) (l64 >> 32);
         const uint32_t h0 = (uint32_t) h64, h1 = (uint32_t) (h64 >> 32);
-        // Keep shared superblock scales cached across the wave; stream ql/qh payload nontemporally.
         const int sc = (int) (int8_t) ld8w<false>(b + sc_off);
         const float d = __half2float(__ushort_as_half(ld16w<false>(b + 208)));
         const int w0 = q6k_unpack4(l0, h0, ns, hs);
@@ -356,8 +297,8 @@ __global__ void STRATA_MMVQ_LAUNCH_BOUNDS(256, (NC <= 4 ? 2 : 1)) rdna_q6k_kerne
         const float ds = d * (float) sc;
 #pragma unroll
         for (int c = 0; c < NC; ++c) {
-            const Q81* xb8 = x + (size_t) c * xs + sb * 8 + xb;
-            const uint64_t q64 = ld64u(reinterpret_cast<const uint8_t*>(xb8->qs) + (xi << 2));
+            const Q81* xb8 = x_sb + (size_t) c * xs;
+            const uint64_t q64 = ld64u(reinterpret_cast<const uint8_t*>(xb8->qs) + l);
             int s = dot4_s8(w0, (int) (uint32_t) q64, 0);
             s = dot4_s8(w1, (int) (uint32_t) (q64 >> 32), s);
             acc[c] = fmaf(ds * __low2float(xb8->ds), (float) s, acc[c]);
@@ -388,15 +329,14 @@ __global__ void STRATA_MMVQ_LAUNCH_BOUNDS(256, (NC <= 4 ? 2 : 1)) rdna_q6k_v2_ke
     float acc[NC];
 #pragma unroll
     for (int c = 0; c < NC; ++c) acc[c] = 0.0f;
-    const uint8_t* wr = w + (size_t) row * nsb * BB_Q6K;
+    const uint8_t* b = w + ((size_t) row * nsb + half_sb) * BB_Q6K;
+    const Q81* x_sb = x + (size_t) half_sb * 8 + xb0;
 #pragma unroll UNR
-    for (int sb = half_sb; sb < nsb; sb += 2) {
-        const uint8_t* b = wr + (size_t) sb * BB_Q6K;
+    for (int sb = half_sb; sb < nsb; sb += 2, b += 2 * BB_Q6K, x_sb += 16) {
         const uint64_t l64 = ld64w<NT>(b + ql_off);
         const uint64_t h64 = ld64w<NT>(b + qh_off);
         const uint32_t l0 = (uint32_t) l64, l1 = (uint32_t) (l64 >> 32);
         const uint32_t h0 = (uint32_t) h64, h1 = (uint32_t) (h64 >> 32);
-        // Keep shared superblock scales cached across the 16-lane half-wave.
         const float d = __half2float(__ushort_as_half(ld16w<false>(b + 208)));
         const float ds0 = d * (float) (int8_t) ld8w<false>(b + sc_off0);
         const float ds2 = d * (float) (int8_t) ld8w<false>(b + sc_off0 + 4);
@@ -406,7 +346,7 @@ __global__ void STRATA_MMVQ_LAUNCH_BOUNDS(256, (NC <= 4 ? 2 : 1)) rdna_q6k_v2_ke
         const int w21 = q6k_unpack4(l1, h1, 4, hs0 + 4);
 #pragma unroll
         for (int c = 0; c < NC; ++c) {
-            const Q81* xb8_0 = x + (size_t) c * xs + sb * 8 + xb0;
+            const Q81* xb8_0 = x_sb + (size_t) c * xs;
             const uint64_t q0 = ld64u(reinterpret_cast<const uint8_t*>(xb8_0->qs) + xi_b);
             int s0 = dot4_s8(w00, (int) (uint32_t) q0, 0);
             s0 = dot4_s8(w01, (int) (uint32_t) (q0 >> 32), s0);
@@ -436,10 +376,10 @@ __device__ __forceinline__ void q6_head_dpp_load(const uint8_t* row, int sb, int
     using Aligned128 = uint32_t __attribute__((ext_vector_type(4), aligned(4)));
     using Aligned64 = uint32_t __attribute__((ext_vector_type(2), aligned(4)));
     const uint8_t* base = row + q::aligned_block(sb);
-    const auto ql_raw = __builtin_nontemporal_load(reinterpret_cast<const Aligned128*>(base + q::ql_offset(lane)));
+    const auto ql_raw = *reinterpret_cast<const Aligned128*>(base + q::ql_offset(lane));
     const uint8_t* hp = base + q::qh_pair_offset(lane);
-    const auto qh_raw = __builtin_nontemporal_load(reinterpret_cast<const Aligned64*>(hp));
-    const uint32_t qh_carry = __builtin_nontemporal_load(reinterpret_cast<const uint32_t*>(hp + 8));
+    const auto qh_raw = *reinterpret_cast<const Aligned64*>(hp);
+    const uint32_t qh_carry = *reinterpret_cast<const uint32_t*>(hp + 8);
 
     // The wave stays full during both fixed passes, irrespective of the
     // partially occupied last workgroup. Keep exchanges convergent.
@@ -489,9 +429,10 @@ __global__ void STRATA_MMVQ_LAUNCH_BOUNDS(256, (NC <= 4 ? 2 : 1)) rdna_q6k_head_
 #pragma unroll
     for (int c = 0; c < NC; ++c) acc[c] = 0.0f;
     const uint8_t* wr = w + (size_t) row * nsb * BB_Q6K;
+    const uint8_t* b = wr + (size_t) sb0 * BB_Q6K;
+    const Q81* x_sb = x + (size_t) sb0 * 8 + xb0;
 #pragma unroll UNR
-    for (int sb = sb0; sb < nsb; sb += 4) {
-        const uint8_t* b = wr + (size_t) sb * BB_Q6K;
+    for (int sb = sb0; sb < nsb; sb += 4, b += 4 * BB_Q6K, x_sb += 32) {
         uint4 l128, h128;
 #if defined(__gfx1101__)
         if constexpr (DppFetch) {
@@ -516,7 +457,7 @@ __global__ void STRATA_MMVQ_LAUNCH_BOUNDS(256, (NC <= 4 ? 2 : 1)) rdna_q6k_head_
         const int w23 = q6k_unpack4(l128.w, h128.w, 4, hs0 + 4);
 #pragma unroll
         for (int c = 0; c < NC; ++c) {
-            const Q81* xb8_0 = x + (size_t) c * xs + sb * 8 + xb0;
+            const Q81* xb8_0 = x_sb + (size_t) c * xs;
             const uint4 q0 = ld128u(reinterpret_cast<const uint8_t*>(xb8_0->qs) + l);
             int s0 = dot4_s8(w00, (int) q0.x, 0);
             s0 = dot4_s8(w01, (int) q0.y, s0);
@@ -566,7 +507,7 @@ __global__ void STRATA_MMVQ_LAUNCH_BOUNDS(256, (NC <= 4 ? 2 : 1)) rdna_kq_kernel
     constexpr int BB_ = KFmt<FMT>::B;
     const int lane = threadIdx.x & 31;
     const int row = blockIdx.x * 8 + (threadIdx.x >> 5);
-    __shared__ __align__(16) uint32_t s_grid[FMT == 21 ? 512 : 1];
+    alignas(16) __shared__ uint32_t s_grid[FMT == 21 ? 512 : 1];
     static_assert(sizeof(s_grid) <= kGfx1101MaxLdsBytes, "rdna_kq_kernel LDS exceeds gfx1101 64 KB/CU");
     if constexpr (FMT == 21) {
         for (int i = threadIdx.x; i < 512; i += blockDim.x) s_grid[i] = iq3s_grid[i];
@@ -574,58 +515,72 @@ __global__ void STRATA_MMVQ_LAUNCH_BOUNDS(256, (NC <= 4 ? 2 : 1)) rdna_kq_kernel
     }
     if (row >= n_out) return;
     const int nsb = n_in / QK, xs = n_in / 32;
-    const int j = lane >> 2, l0 = (lane & 3) * 8;
+    const int j = lane >> 2, l = lane & 3, l0 = l * 8;
+    // Loop-invariant lane offsets and shift counts (bit-exact hoisting).
+    [[maybe_unused]] const int iq3s_qs_off = 2 + 8 * j + 2 * l;
+    [[maybe_unused]] const int iq3s_qh_off = 66 + j;
+    [[maybe_unused]] const int iq3s_sg_off = 74 + 4 * j + l;
+    [[maybe_unused]] const int iq3s_qh_sh1 = 8 - 2 * l;
+    [[maybe_unused]] const int iq3s_qh_sh2 = 7 - 2 * l;
+    [[maybe_unused]] const int iq3s_sc_off = 106 + (j >> 1);
+    const int nibble_sh                    = 4 * (j & 1);
+    [[maybe_unused]] const int iq4xs_hl    = (l0 >= 16) ? 4 : 0;
+    [[maybe_unused]] const int iq4xs_q_off = 8 + 16 * j + (l0 & 15);
+    [[maybe_unused]] const int iq4xs_ls_off = 4 + (j >> 1);
+    [[maybe_unused]] const int iq4xs_sh_sh = 2 * j;
+    [[maybe_unused]] const int kq_q_off    = (FMT == 12 ? 16 : 48) + (j >> 1) * 32 + l0;
+    [[maybe_unused]] const int kq_h_off    = 16 + l0;
+    [[maybe_unused]] const int kq_sc_shift = (j & 3) << 3;
     float acc[NC];
 #pragma unroll
     for (int c = 0; c < NC; ++c) acc[c] = 0.0f;
-    const uint8_t* wr = w + (size_t) row * nsb * BB_;
+    const uint8_t* b = w + (size_t) row * nsb * BB_;
+    const Q81* x_sb = x + j;
 #pragma unroll UNR
-    for (int sb = 0; sb < nsb; ++sb) {
-        const uint8_t* b = wr + (size_t) sb * BB_;
+    for (int sb = 0; sb < nsb; ++sb, b += BB_, x_sb += 8) {
         int w0, w1;
         float f1, f2 = 0.0f;
         if constexpr (FMT == 21) {
-            const int l = lane & 3;
-            const uint16_t qs16 = ld16w<NT>(b + 2 + 8 * j + 2 * l);
-            const int qh = ld8w<NT>(b + 66 + j);
-            const uint32_t sg = ld8w<NT>(b + 74 + 4 * j + l);
-            const uint32_t g1 = s_grid[(qs16 & 0xFFu) | ((qh << (8 - 2 * l)) & 0x100)];
-            const uint32_t g2 = s_grid[(qs16 >> 8) | ((qh << (7 - 2 * l)) & 0x100)];
+            const uint16_t qs16 = ld16w<NT>(b + iq3s_qs_off);
+            const int qh = ld8w<NT>(b + iq3s_qh_off);
+            const uint32_t sg = ld8w<NT>(b + iq3s_sg_off);
+            const uint32_t g1 = s_grid[(qs16 & 0xFFu) | ((qh << iq3s_qh_sh1) & 0x100)];
+            const uint32_t g2 = s_grid[(qs16 >> 8) | ((qh << iq3s_qh_sh2) & 0x100)];
             w0 = neg_by_signbits4(g1, sg & 0x0Fu);
             w1 = neg_by_signbits4(g2, (sg >> 4) & 0x0Fu);
-            // Keep shared superblock scales cached across the wave.
-            const int sc = (ld8w<false>(b + 106 + j / 2) >> (4 * (j & 1))) & 0x0f;
+            const int sc = (ld8w<false>(b + iq3s_sc_off) >> nibble_sh) & 0x0f;
             f1 = __half2float(__ushort_as_half(ld16w<false>(b))) * (float) (1 + 2 * sc);
         } else if constexpr (FMT == 23) {
-            const int hl = l0 >= 16 ? 4 : 0;
-            const uint64_t q64 = ld64w<NT>(b + 8 + 16 * j + (l0 & 15));
+            const uint64_t q64 = ld64w<NT>(b + iq4xs_q_off);
             const uint32_t q0 = (uint32_t) q64, q1 = (uint32_t) (q64 >> 32);
-            w0 = (int) iq4_lut4((q0 >> hl) & 0x0f0f0f0fu);
-            w1 = (int) iq4_lut4((q1 >> hl) & 0x0f0f0f0fu);
-            // Keep shared superblock scales cached across the wave.
+            w0 = (int) iq4_lut4((q0 >> iq4xs_hl) & 0x0f0f0f0fu);
+            w1 = (int) iq4_lut4((q1 >> iq4xs_hl) & 0x0f0f0f0fu);
             const uint16_t sh = ld16w<false>(b + 2);
-            const int ls = ((ld8w<false>(b + 4 + j / 2) >> (4 * (j & 1))) & 0xf) | (((sh >> (2 * j)) & 3) << 4);
+            const int ls = ((ld8w<false>(b + iq4xs_ls_off) >> nibble_sh) & 0xf) | (((sh >> iq4xs_sh_sh) & 3) << 4);
             f1 = __half2float(__ushort_as_half(ld16w<false>(b))) * (float) (ls - 32);
         } else {
-            const int qo = (FMT == 12 ? 16 : 48) + (j >> 1) * 32 + l0, ns = 4 * (j & 1);
-            const uint64_t q64 = ld64w<NT>(b + qo);
-            uint32_t v0 = ((uint32_t) q64 >> ns) & 0x0f0f0f0fu, v1 = ((uint32_t) (q64 >> 32) >> ns) & 0x0f0f0f0fu;
+            const uint64_t q64 = ld64w<NT>(b + kq_q_off);
+            uint32_t v0 = ((uint32_t) q64 >> nibble_sh) & 0x0f0f0f0fu;
+            uint32_t v1 = ((uint32_t) (q64 >> 32) >> nibble_sh) & 0x0f0f0f0fu;
             if constexpr (FMT == 13) {
-                const uint64_t h64 = ld64w<NT>(b + 16 + l0);
+                const uint64_t h64 = ld64w<NT>(b + kq_h_off);
                 v0 |= (((uint32_t) h64 >> j) & 0x01010101u) << 4;
                 v1 |= (((uint32_t) (h64 >> 32) >> j) & 0x01010101u) << 4;
             }
             w0 = (int) v0;
             w1 = (int) v1;
-            // Keep shared superblock scales & d/dmin cached across all 32 lanes.
-            const uint32_t s0 = ld32w<false>(b + 4), s1 = ld32w<false>(b + 8), s2 = ld32w<false>(b + 12);
-            auto sb8 = [&](int k) -> int {
-                const uint32_t wd = k < 4 ? s0 : (k < 8 ? s1 : s2);
-                return (int) ((wd >> (8 * (k & 3))) & 0xffu);
-            };
+            const uint32_t s0 = ld32w<false>(b + 4), s1 = ld32w<false>(b + 8);
+            const uint32_t b0 = (s0 >> kq_sc_shift) & 0xffu;
+            const uint32_t b1 = (s1 >> kq_sc_shift) & 0xffu;
             int sc, m;
-            if (j < 4) { sc = sb8(j) & 63; m = sb8(j + 4) & 63; }
-            else { sc = (sb8(j + 4) & 0xF) | ((sb8(j - 4) >> 6) << 4); m = (sb8(j + 4) >> 4) | ((sb8(j) >> 6) << 4); }
+            if (j < 4) {
+                sc = (int) (b0 & 63u);
+                m = (int) (b1 & 63u);
+            } else {
+                const uint32_t b2 = (ld32w<false>(b + 12) >> kq_sc_shift) & 0xffu;
+                sc = (int) ((b2 & 0x0Fu) | ((b0 >> 6) << 4));
+                m = (int) ((b2 >> 4) | ((b1 >> 6) << 4));
+            }
             const uint32_t dm_raw = ld32w<false>(b);
             const float2 dm = make_float2(__half2float(__ushort_as_half((uint16_t) dm_raw)),
                                           __half2float(__ushort_as_half((uint16_t) (dm_raw >> 16))));
@@ -634,7 +589,7 @@ __global__ void STRATA_MMVQ_LAUNCH_BOUNDS(256, (NC <= 4 ? 2 : 1)) rdna_kq_kernel
         }
 #pragma unroll
         for (int c = 0; c < NC; ++c) {
-            const Q81* xb8 = x + (size_t) c * xs + sb * 8 + j;
+            const Q81* xb8 = x_sb + (size_t) c * xs;
             const uint64_t xq64 = ld64u(reinterpret_cast<const uint8_t*>(xb8->qs) + l0);
             const int xq0 = (int) (uint32_t) xq64, xq1 = (int) (uint32_t) (xq64 >> 32);
             const float d8 = __low2float(xb8->ds);
@@ -672,9 +627,8 @@ void kq_launch_slice_nt(const uint8_t* wb, const Q81* x, float* y, int n_in, int
 }
 
 template <int FMT>
-void kq_launch_slice(const uint8_t* wb, const Q81* x, float* y, int n_in, int n_out, int ncols, cudaStream_t s, bool use_nt) {
-    if (use_nt) kq_launch_slice_nt<FMT, true>(wb, x, y, n_in, n_out, ncols, s);
-    else kq_launch_slice_nt<FMT, false>(wb, x, y, n_in, n_out, ncols, s);
+void kq_launch_slice(const uint8_t* wb, const Q81* x, float* y, int n_in, int n_out, int ncols, cudaStream_t s) {
+    kq_launch_slice_nt<FMT, false>(wb, x, y, n_in, n_out, ncols, s);
 }
 
 // ---- T=8..16 Wave32 INT8 WMMA target-verify GEMM for Q8_0 x Q8_1 (direct __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32) ----
@@ -705,8 +659,8 @@ __global__ void STRATA_MMVQ_LAUNCH_BOUNDS(128, 4) rdna_q80_wmma_t8_kernel(const 
     // Double-buffered LDS with +1 int32 stride padding (9 dwords, gcd(9, 32) == 1):
     // eliminates 4-way bank conflicts AND halves STRATA_HIP_LDS_BARRIER() count from 2 to 1 per K-block (1280 B total LDS).
     constexpr int kSxStride = 9;
-    __shared__ __align__(16) int s_x[2][16][kSxStride];  // [buf][col 0..15][8 int32 + 1 pad]
-    __shared__ __align__(16) float s_xd[2][16];          // [buf][col 0..15] q8_1 scale
+    alignas(16) __shared__ int s_x[2][16][kSxStride];  // [buf][col 0..15][8 int32 + 1 pad]
+    alignas(16) __shared__ float s_xd[2][16];          // [buf][col 0..15] q8_1 scale
     static_assert(sizeof(s_x) + sizeof(s_xd) <= kGfx1101MaxLdsBytes,
                   "rdna_q80_wmma_t8_kernel LDS exceeds gfx1101 64 KB/CU");
 
@@ -714,12 +668,14 @@ __global__ void STRATA_MMVQ_LAUNCH_BOUNDS(128, 4) rdna_q80_wmma_t8_kernel(const 
     const int sc = tid >> 3;
     const int si = tid & 7;
     const int row = row0 + r16;
+    const Q81* x_col = x + (size_t) sc * nb;
+    const Q80* w_row = w + (size_t) row * nb;
 
     for (int blk = 0; blk < nb; ++blk) {
         const int buf = blk & 1;
         // Cooperatively stage ncols x 32 int8 activations + scales into alternating LDS buffer (cached).
         if (sc < ncols) {
-            const Q81* xb = x + (size_t) sc * nb + blk;
+            const Q81* xb = x_col + blk;
             s_x[buf][sc][si] = reinterpret_cast<const int*>(xb->qs)[si];
             if (si == 0) s_xd[buf][sc] = __low2float(xb->ds);
         } else {
@@ -728,11 +684,11 @@ __global__ void STRATA_MMVQ_LAUNCH_BOUNDS(128, 4) rdna_q80_wmma_t8_kernel(const 
         }
         STRATA_HIP_LDS_BARRIER();
 
-        // Load 16 rows x 32 int8 weights for this wave: stream 32B int8 payload nontemporally when NT=true, keep scale cached.
+        // Load 16 rows x 32 int8 weights for this wave via MALL-preserving cached 128-bit loads.
         v4i a0 = {0, 0, 0, 0}, a1 = {0, 0, 0, 0};
         float wd = 0.0f;
         if (row < n_out) {
-            const Q80* wb = w + (size_t) row * nb + blk;
+            const Q80* wb = w_row + blk;
             wd = __half2float(wb->d);
             const auto* q8 = reinterpret_cast<const uint8_t*>(wb->qs);
             const uint4 lo = ld128w<NT>(q8);
@@ -861,17 +817,15 @@ bool rdna_kq_mmvq(int type, const void* w, const void* xq, float* y, int n_in, i
     const uint32_t env_bits = load_rdna_mmvq_env_bits();
     const bool kq_all = (env_bits & kEnvKqAll) != 0u;
     if ((type == 12 || type == 13) && ncols < 4 && !kq_all) return false;
-    const size_t blk_bytes = (type == 12) ? 144u : (type == 13) ? 176u : (type == 23) ? 136u : (type == 21) ? 110u : 0u;
-    const bool use_nt = rdna3_use_nt_weights((size_t) n_out * (size_t) (n_in / QK) * blk_bytes, env_bits);
     for (int c0 = 0; c0 < ncols; c0 += 8) {
         const int nc = (ncols - c0) < 8 ? (ncols - c0) : 8;
         const Q81* xc = x + (size_t) c0 * xs;
         float* yc = y + (size_t) c0 * n_out;
         switch (type) {
-            case 12: kq_launch_slice<12>(wb, xc, yc, n_in, n_out, nc, s, use_nt); break;
-            case 13: kq_launch_slice<13>(wb, xc, yc, n_in, n_out, nc, s, use_nt); break;
-            case 23: kq_launch_slice<23>(wb, xc, yc, n_in, n_out, nc, s, use_nt); break;
-            case 21: kq_launch_slice<21>(wb, xc, yc, n_in, n_out, nc, s, use_nt); break;
+            case 12: kq_launch_slice<12>(wb, xc, yc, n_in, n_out, nc, s); break;
+            case 13: kq_launch_slice<13>(wb, xc, yc, n_in, n_out, nc, s); break;
+            case 23: kq_launch_slice<23>(wb, xc, yc, n_in, n_out, nc, s); break;
+            case 21: kq_launch_slice<21>(wb, xc, yc, n_in, n_out, nc, s); break;
             case 8:
             case 18:
                 if (!strata::kernels::hip_unsloth::hip_unsloth_dp4a_mmvq(type, wb, xc, yc, n_in, n_out, nc, 1.0f, s)) {
@@ -927,8 +881,7 @@ bool rdna_q6k_mmvq(const void* w, const void* xq, float* y, int n_in, int n_out,
         const int nc = (ncols - c0) < 8 ? (ncols - c0) : 8;
         const Q81* xc = x + (size_t) c0 * xs;
         float* yc = y + (size_t) c0 * n_out;
-        if (use_nt) q6k_launch_slice_nt<true>(use_head_w32, use_v2, blocks, nc, s, wb, xc, yc, n_in, n_out);
-        else q6k_launch_slice_nt<false>(use_head_w32, use_v2, blocks, nc, s, wb, xc, yc, n_in, n_out);
+        q6k_launch_slice_nt<false>(use_head_w32, use_v2, blocks, nc, s, wb, xc, yc, n_in, n_out);
     }
     return true;
 }
@@ -942,7 +895,7 @@ bool rdna_q6_head_dpp_mmvq(const void* w, const void* xq, float* y,
     }
     const auto blocks = (static_cast<unsigned>(n_out) + 7) / 8;
     strata::dispatch::kernel(strata::dispatch::kHead, 43, 14, n_in, n_out, 1);
-    rdna_q6k_head_w32_kernel<1, true, 1, true><<<blocks, 256, 0, (cudaStream_t) stream>>>(
+    rdna_q6k_head_w32_kernel<1, false, 1, true><<<blocks, 256, 0, (cudaStream_t) stream>>>(
         static_cast<const uint8_t*>(w), static_cast<const Q81*>(xq), y, n_in, n_out);
     return true;
 }
@@ -957,14 +910,8 @@ bool rdna_q80_wmma_mmvq(const void* w, const void* xq, float* y, int n_in, int n
         return strata::kernels::hip_unsloth::hip_unsloth_wmma_q80_mmvq(w, xq, y, n_in, n_out, ncols, stream);
     }
     const unsigned blocks = (unsigned) ((n_out + 63) / 64);
-    const bool use_nt = rdna3_use_nt_weights((size_t) n_out * (size_t) (n_in / 32) * sizeof(Q80), env_bits);
-    if (use_nt) {
-        rdna_q80_wmma_t8_kernel<true><<<blocks, 128, 0, (cudaStream_t) stream>>>(
-            static_cast<const Q80*>(w), static_cast<const Q81*>(xq), y, n_in, n_out, ncols);
-    } else {
-        rdna_q80_wmma_t8_kernel<false><<<blocks, 128, 0, (cudaStream_t) stream>>>(
-            static_cast<const Q80*>(w), static_cast<const Q81*>(xq), y, n_in, n_out, ncols);
-    }
+    rdna_q80_wmma_t8_kernel<false><<<blocks, 128, 0, (cudaStream_t) stream>>>(
+        static_cast<const Q80*>(w), static_cast<const Q81*>(xq), y, n_in, n_out, ncols);
     return true;
 }
 
@@ -977,15 +924,15 @@ static_assert((qr::parts * guarded_head::stripes) % q6_waves == 0);
 // advances the alignment by two; never issue a misaligned typed load.
 __device__ __forceinline__ uint64_t q6_payload(const uint8_t* p, int sb) {
     if ((sb & 3) == 0)
-        return __builtin_nontemporal_load(reinterpret_cast<const uint64_t*>(p));
+        return *reinterpret_cast<const uint64_t*>(p);
     if ((sb & 1) == 0) {
-        const uint64_t lo = __builtin_nontemporal_load(reinterpret_cast<const uint32_t*>(p));
-        const uint64_t hi = __builtin_nontemporal_load(reinterpret_cast<const uint32_t*>(p + 4));
+        const uint64_t lo = *reinterpret_cast<const uint32_t*>(p);
+        const uint64_t hi = *reinterpret_cast<const uint32_t*>(p + 4);
         return lo | (hi << 32);
     }
-    const uint64_t lo = __builtin_nontemporal_load(reinterpret_cast<const uint16_t*>(p));
-    const uint64_t mid = __builtin_nontemporal_load(reinterpret_cast<const uint32_t*>(p + 2));
-    const uint64_t hi = __builtin_nontemporal_load(reinterpret_cast<const uint16_t*>(p + 6));
+    const uint64_t lo = *reinterpret_cast<const uint16_t*>(p);
+    const uint64_t mid = *reinterpret_cast<const uint32_t*>(p + 2);
+    const uint64_t hi = *reinterpret_cast<const uint16_t*>(p + 6);
     return lo | (mid << 16) | (hi << 48);
 }
 
@@ -1032,13 +979,20 @@ __global__ void STRATA_MMVQ_LAUNCH_BOUNDS(256, 2) q6_head_partial_kernel(
         scale[sb] = __low2float(xb->ds);
         if constexpr (Bias) bias[sb] = qr::activation_bias(tile[sb], dp);
     }
+    [[maybe_unused]] const int owner_off_local = qr::row_owner_offset(lane);
+    [[maybe_unused]] const int owner_off_wide  = qr::owner_offset(lane);
+    [[maybe_unused]] const int lane_lo         = qr::low_lane(lane);
+    [[maybe_unused]] const int lane_hi         = qr::high_lane(lane);
+    [[maybe_unused]] const int lane_sc         = qr::scale_lane(lane);
+    [[maybe_unused]] const int lane_off        = lane * 8;
+    const uint8_t* row_ptr = w + (size_t) start * blocks * BB_Q6K;
     qr::Pick best{__int_as_float(0xff800000), qr::vocab};
 #pragma unroll 1
-    for (int row = start; row < start + Rows; ++row) {
+    for (int row = start; row < start + Rows; ++row, row_ptr += (size_t) blocks * BB_Q6K) {
         float acc = 0.f;
 #pragma unroll
         for (int sb = 0; sb < blocks; ++sb) {
-            const uint8_t* b = w + (row * blocks + sb) * BB_Q6K;
+            const uint8_t* b = row_ptr + (size_t) sb * BB_Q6K;
             // 24 payload owners in either path. Wide uses the same vector
             // request for all signed scales and d (6 bytes of overlap, no
             // overread). All lanes participate in every shuffle.
@@ -1047,9 +1001,8 @@ __global__ void STRATA_MMVQ_LAUNCH_BOUNDS(256, 2) q6_head_partial_kernel(
             uint64_t lo, hi;
             if constexpr (Local) {
                 using U64A2 = uint64_t __attribute__((aligned(2), may_alias));
-                const int offset = qr::row_owner_offset(lane);
-                if (offset >= 0)
-                    payload = __builtin_nontemporal_load(reinterpret_cast<const U64A2*>(b + offset));
+                if (owner_off_local >= 0)
+                    payload = *reinterpret_cast<const U64A2*>(b + owner_off_local);
                 lo = q6_row_broadcast<qr::row_ql>(payload);
                 hi = q6_row_broadcast<qr::row_qh>(payload);
                 const int scale_code = qr::scale_byte(q6_row_broadcast<qr::row_scale>(payload), lane);
@@ -1064,18 +1017,18 @@ __global__ void STRATA_MMVQ_LAUNCH_BOUNDS(256, 2) q6_head_partial_kernel(
             } else if constexpr (Wide) {
                 using U64A2 = uint64_t __attribute__((aligned(2), may_alias));
                 if (lane < 27)
-                    payload = __builtin_nontemporal_load(reinterpret_cast<const U64A2*>(b + qr::owner_offset(lane)));
-                const int scale_code = qr::scale_byte(__shfl(payload, qr::scale_lane(lane), 32), lane);
+                    payload = *reinterpret_cast<const U64A2*>(b + owner_off_wide);
+                const int scale_code = qr::scale_byte(__shfl(payload, lane_sc, 32), lane);
                 const unsigned d16 = __shfl(unsigned(payload >> 48), 26, 32);
                 ds = __half2float(__ushort_as_half(uint16_t(d16))) * float(scale_code);
             } else {
-                if (lane < 24) payload = q6_payload(b + lane * 8, sb);
+                if (lane < 24) payload = q6_payload(b + lane_off, sb);
                 const float d = __half2float(__ushort_as_half(ld16w<false>(b + 208)));
                 ds = d * float(int8_t(ld8w<false>(b + sc)));
             }
             if constexpr (!Local) {
-                lo = __shfl(static_cast<unsigned long long>(payload), qr::low_lane(lane), 32);
-                hi = __shfl(static_cast<unsigned long long>(payload), qr::high_lane(lane), 32);
+                lo = __shfl(static_cast<unsigned long long>(payload), lane_lo, 32);
+                hi = __shfl(static_cast<unsigned long long>(payload), lane_hi, 32);
             }
             int dot;
             if constexpr (Bias) {
@@ -1100,7 +1053,7 @@ __global__ void STRATA_MMVQ_LAUNCH_BOUNDS(256, 2) q6_head_partial_kernel(
 template<int Parts>
 __global__ void STRATA_MMVQ_LAUNCH_BOUNDS(512, 1) q6_head_finish_kernel(
     const float* __restrict__ scratch, int32_t* __restrict__ out, uint32_t* __restrict__ flags) {
-    __shared__ __align__(16) qr::Pick winners[guarded_head::stripes];
+    alignas(16) __shared__ qr::Pick winners[guarded_head::stripes];
     const int stripe = threadIdx.x >> 5, lane = threadIdx.x & 31;
     qr::Pick best{__int_as_float(0xff800000), qr::vocab};
     for (int j = lane; j < Parts; j += 32) {

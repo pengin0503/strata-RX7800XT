@@ -1,7 +1,7 @@
 /**
  * RX 7800 XT (gfx1101, ROCm 10.2) Opt-In Experimental Flags Store & Paired A/B Runner.
  *
- * Manages the 5 opt-in upstream optimization flags (default OFF), atomic JSON persistence,
+ * Manages the opt-in upstream/R44-R47 optimization flags (default OFF), atomic JSON persistence,
  * strict bit-exact + 0-SSD A/B winner evaluation, and safe shell-free execution of
  * `tools/bench_rx7800xt_upstream_optin_ab.py`.
  */
@@ -51,6 +51,38 @@ export const OPTIN_FLAG_SPECS = Object.freeze([
     defaultValue: '0',
     category: 'transfer',
   }),
+  Object.freeze({
+    key: 'STRATA_SUFFIX_PREFILL_OVERLAP',
+    label: 'Suffix Prefill Overlap',
+    pr: 'R44',
+    description: 'Chunked suffix-drafter prompt-prefix overlap',
+    defaultValue: '0',
+    category: 'prefill',
+  }),
+  Object.freeze({
+    key: 'STRATA_QSA_VERIFY_FUSED',
+    label: 'Fused QSA Verify',
+    pr: 'R47',
+    description: 'Fused QSA speculative verify kernel path',
+    defaultValue: '0',
+    category: 'decode',
+  }),
+  Object.freeze({
+    key: 'STRATA_SPEC_SAMPLING_COUPLING',
+    label: 'Speculative Sampling Coupling',
+    pr: 'R47',
+    description: 'Coupled speculative sampling verification path',
+    defaultValue: '0',
+    category: 'decode',
+  }),
+  Object.freeze({
+    key: 'STRATA_TURBOQUANT_KV',
+    label: 'TurboQuant Polar/QJL KV',
+    pr: 'R47',
+    description: 'TurboQuant polar/QJL compressed KV cache',
+    defaultValue: '0',
+    category: 'vram',
+  }),
 ]);
 
 export const OPTIN_FLAG_KEYS = Object.freeze(OPTIN_FLAG_SPECS.map(spec => spec.key));
@@ -63,6 +95,10 @@ export const OPTIN_PRESETS = Object.freeze({
     STRATA_HIP_MMVQ_IL_RDNA3: '0',
     STRATA_HIP_BF16_SHORT_W32: '0',
     STRATA_PCIE_FAST_LINK: '0',
+    STRATA_SUFFIX_PREFILL_OVERLAP: '0',
+    STRATA_QSA_VERIFY_FUSED: '0',
+    STRATA_SPEC_SAMPLING_COUPLING: '0',
+    STRATA_TURBOQUANT_KV: '0',
   }),
   vram_saver: Object.freeze({
     STRATA_Q8_INPLACE: '1',
@@ -70,6 +106,10 @@ export const OPTIN_PRESETS = Object.freeze({
     STRATA_HIP_MMVQ_IL_RDNA3: '0',
     STRATA_HIP_BF16_SHORT_W32: '0',
     STRATA_PCIE_FAST_LINK: '0',
+    STRATA_SUFFIX_PREFILL_OVERLAP: '0',
+    STRATA_QSA_VERIFY_FUSED: '0',
+    STRATA_SPEC_SAMPLING_COUPLING: '0',
+    STRATA_TURBOQUANT_KV: '0',
   }),
   max_experimental: Object.freeze({
     STRATA_Q8_INPLACE: '1',
@@ -77,6 +117,10 @@ export const OPTIN_PRESETS = Object.freeze({
     STRATA_HIP_MMVQ_IL_RDNA3: '1',
     STRATA_HIP_BF16_SHORT_W32: '1',
     STRATA_PCIE_FAST_LINK: '1',
+    STRATA_SUFFIX_PREFILL_OVERLAP: '1',
+    STRATA_QSA_VERIFY_FUSED: '1',
+    STRATA_SPEC_SAMPLING_COUPLING: '1',
+    STRATA_TURBOQUANT_KV: '1',
   }),
 });
 

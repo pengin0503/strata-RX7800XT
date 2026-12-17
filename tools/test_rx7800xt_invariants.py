@@ -423,6 +423,137 @@ class TestForkBugRegressionInvariants(unittest.TestCase):
         self.assertIn("k_moe_direct_w13_situ<true>", self.backend)
         self.assertIn("__builtin_nontemporal_load", self.codecs)
 
+    def test_zero_static_const_getenv_and_raw_atoi_getenv(self):
+        static_getenv_re = re.compile(r"static\s+const\b[^;\n]*\bgetenv\s*\(")
+        raw_atoi_getenv_re = re.compile(r"\batoi\s*\(\s*(?:std::)?getenv\s*\(")
+        violations: list[str] = []
+        for sub in ("engine/src", "engine/include", "engine/mixed_split"):
+            base = ROOT / sub
+            if not base.exists():
+                continue
+            for path in sorted(base.rglob("*")):
+                if path.suffix not in {".c", ".cc", ".cpp", ".cu", ".cuh", ".h", ".hpp", ".inl", ".inc"}:
+                    continue
+                rel = path.relative_to(ROOT).as_posix()
+                for lineno, line in enumerate(path.read_text(encoding="utf-8", errors="ignore").splitlines(), 1):
+                    code = line.split("//", 1)[0]
+                    if "static const char* val(" in code:
+                        continue
+                    if static_getenv_re.search(code):
+                        violations.append(f"static-const-getenv {rel}:{lineno}")
+                    if raw_atoi_getenv_re.search(code):
+                        violations.append(f"raw-atoi-getenv {rel}:{lineno}")
+        self.assertEqual(violations, [], f"Env invariant violations: {violations}")
+
+    def test_r44_suffix_prefill_overlap_default_off_and_wired(self):
+        hpp = (ROOT / "engine/include/strata/spec/suffix_drafter.hpp").read_text(encoding="utf-8")
+        cpp = (ROOT / "engine/src/spec/suffix_drafter.cpp").read_text(encoding="utf-8")
+        gen = (ROOT / "engine/src/program/generate.cpp").read_text(encoding="utf-8")
+        self.assertIn("ingest_prompt_prefix(", hpp)
+        self.assertIn("prefill_overlap_from_env()", hpp)
+        self.assertIn('std::getenv("STRATA_SUFFIX_PREFILL_OVERLAP")', cpp)
+        self.assertIn("sfx.ingest_prompt_prefix(", gen)
+
+
+
+    def test_r45_gumbel_wave32_butterfly_and_mixed_zerocopy(self):
+        sampler = (ROOT / "engine/src/kernels/cuda/sampler.cu").read_text(encoding="utf-8")
+        self.assertIn("shfl_xor_f64", sampler)
+        self.assertIn("for (int i = lane; i < n_keep; i += kWarpSize)", sampler)
+        self.assertIn("ov > bv || (ov == bv && oi < bi)", sampler)
+        self.assertNotIn("bound_ctrl=false", sampler)
+
+        fl_hpp = (ROOT / "engine/mixed_split/include/strata/mixed_split/front_link.hpp").read_text(encoding="utf-8")
+        fl_cpp = (ROOT / "engine/mixed_split/src/front_link.cpp").read_text(encoding="utf-8")
+        self.assertIn("Frame reply_;", fl_hpp)
+        self.assertIn("call_raw(", fl_hpp)
+        self.assertIn("send_frame_raw(", fl_cpp)
+        self.assertIn("call_raw(", fl_cpp)
+        self.assertIn("iovec iov[2]", fl_cpp)
+
+    def test_r47_1to1_optin_wiring_and_hip_prototypes(self):
+        # 1. Verify 1-to-1 wiring between optin-control.mjs and bench_rx7800xt_upstream_optin_ab.py
+        optin_mjs = (ROOT / "app/host/server/rx7800xt/optin-control.mjs").read_text(encoding="utf-8")
+        specs_m = re.search(r"export const OPTIN_FLAG_SPECS = Object\.freeze\(\[(.*?)\]\);", optin_mjs, re.DOTALL)
+        self.assertIsNotNone(specs_m, "OPTIN_FLAG_SPECS not found in optin-control.mjs")
+        spec_blocks = re.findall(r"Object\.freeze\(\{(.*?)\}\)", specs_m.group(1), re.DOTALL)
+        optin_keys: list[str] = []
+        for blk in spec_blocks:
+            km = re.search(r"key:\s*'([A-Z0-9_]+)'", blk)
+            dm = re.search(r"defaultValue:\s*'([01])'", blk)
+            self.assertIsNotNone(km, f"Missing key in OPTIN_FLAG_SPECS entry: {blk}")
+            self.assertIsNotNone(dm, f"Missing defaultValue in OPTIN_FLAG_SPECS entry: {blk}")
+            self.assertEqual(dm.group(1), "0", f"{km.group(1)} must default to '0' in optin-control.mjs")
+            optin_keys.append(km.group(1))
+
+        safe_m = re.search(r"safe_default:\s*Object\.freeze\(\{(.*?)\}\)", optin_mjs, re.DOTALL)
+        self.assertIsNotNone(safe_m, "safe_default preset not found in optin-control.mjs")
+        safe_entries = dict(re.findall(r"([A-Z0-9_]+):\s*'([01])'", safe_m.group(1)))
+        self.assertEqual(set(safe_entries.keys()), set(optin_keys), "safe_default keys must match OPTIN_FLAG_SPECS")
+        for k, v in safe_entries.items():
+            self.assertEqual(v, "0", f"safe_default.{k} must be '0'")
+
+        import sys
+        tools_dir = str(ROOT / "tools")
+        if tools_dir not in sys.path:
+            sys.path.insert(0, tools_dir)
+        import bench_rx7800xt_upstream_optin_ab as bench
+
+        controlled_keys = set(bench.CONTROLLED_ENV_KEYS)
+        self.assertEqual(
+            set(optin_keys),
+            controlled_keys,
+            "1-to-1 mismatch between optin-control.mjs OPTIN_FLAG_SPECS and bench CONTROLLED_ENV_KEYS",
+        )
+        for req_flag in (
+            "STRATA_SUFFIX_PREFILL_OVERLAP",
+            "STRATA_QSA_VERIFY_FUSED",
+            "STRATA_SPEC_SAMPLING_COUPLING",
+            "STRATA_TURBOQUANT_KV",
+        ):
+            self.assertIn(req_flag, controlled_keys, f"{req_flag} missing from CONTROLLED_ENV_KEYS")
+
+        arms = bench.build_arm_specs("build-rocm102-gfx1101/strata-mix")
+        arms_by_name = {a.name: a for a in arms}
+        self.assertIn("baseline", arms_by_name)
+        for k in controlled_keys:
+            self.assertEqual(arms_by_name["baseline"].env_overrides.get(k), "0", f"baseline must set {k}=0")
+        for arm_name, flag in (
+            ("suffix_prefill_overlap", "STRATA_SUFFIX_PREFILL_OVERLAP"),
+            ("qsa_verify_fused", "STRATA_QSA_VERIFY_FUSED"),
+            ("spec_sampling_coupling", "STRATA_SPEC_SAMPLING_COUPLING"),
+            ("turboquant_kv", "STRATA_TURBOQUANT_KV"),
+        ):
+            self.assertIn(arm_name, arms_by_name, f"Missing A/B arm {arm_name}")
+            env = arms_by_name[arm_name].env_overrides
+            self.assertEqual(env.get(flag), "1", f"Arm {arm_name} must enable {flag}=1")
+            for other in controlled_keys - {flag}:
+                self.assertEqual(env.get(other), "0", f"Arm {arm_name} must keep {other}=0")
+
+        # 2. Verify all 11 HIP prototype guard macros default to 0, and check CMakeLists.txt
+        #    once Stream A's rx7800xt_hip_optin_wiring.hpp is integrated.
+        proto_dir = ROOT / "tools" / "patches" / "hip_prototypes"
+        cuh_files = sorted(proto_dir.glob("*.cuh"))
+        self.assertEqual(len(cuh_files), 12, f"Expected 12 HIP prototype .cuh files, found {len(cuh_files)}")
+        guard_macros: list[str] = []
+        for cuh in cuh_files:
+            cuh_text = cuh.read_text(encoding="utf-8")
+            gm = re.search(r"^\s*#define\s+(STRATA_RX7800XT_[A-Z0-9_]+)\s+0\b", cuh_text, re.MULTILINE)
+            self.assertIsNotNone(gm, f"{cuh.name} missing default-OFF #define STRATA_RX7800XT_* 0 guard")
+            guard_macros.append(gm.group(1))
+
+        wiring_hpp = ROOT / "engine" / "include" / "strata" / "kernels" / "rx7800xt_hip_optin_wiring.hpp"
+        if wiring_hpp.is_file():
+            cmake_text = (ROOT / "engine" / "CMakeLists.txt").read_text(encoding="utf-8")
+            wiring_text = wiring_hpp.read_text(encoding="utf-8")
+            for macro in guard_macros:
+                self.assertRegex(
+                    cmake_text,
+                    rf'option\s*\(\s*{re.escape(macro)}\s+"[^"]*"\s+OFF\s*\)',
+                    f"engine/CMakeLists.txt missing option({macro} ... OFF)",
+                )
+                self.assertIn(macro, wiring_text, f"{macro} missing from rx7800xt_hip_optin_wiring.hpp")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -25,7 +25,6 @@ static_assert(H_TILE % 256 == 0, "a staged tile holds whole rounds of 32 chunks:
 
 __global__ void __launch_bounds__(THREADS, 4) gr_norm_split_kernel(GrMulti m) {
     __shared__ __align__(16) float part[WARPS];
-    __shared__ float s_rs;
     const FusedGrArgs& a = m.a[blockIdx.x];
     const int c = blockIdx.y;
     float* xn = m.xn + (size_t) blockIdx.x * D;
@@ -51,14 +50,11 @@ __global__ void __launch_bounds__(THREADS, 4) gr_norm_split_kernel(GrMulti m) {
     const float v = warp_sum(ss);
     if (lane == 0) part[warp] = v;
     gr_lds_barrier();
-    if (t == 0) {
-        float s = 0.0f;
-        for (int w = 0; w < WARPS; ++w) s += part[w];
-        s_rs = rsqrtf(s / (float) N + a.eps);
-        a.rs[c] = s_rs;
-    }
-    gr_lds_barrier();
-    const float rs = s_rs;
+    float s = 0.0f;
+#pragma unroll
+    for (int w = 0; w < WARPS; ++w) s += part[w];
+    const float rs = rsqrtf(s / (float) N + a.eps);
+    if (t == 0) a.rs[c] = rs;
     for (int d = t * 4; d < N; d += THREADS * 4) {
         float4 vx = *reinterpret_cast<const float4*>(xn + c * N + d);
         vx.x *= rs; vx.y *= rs; vx.z *= rs; vx.w *= rs;
@@ -73,7 +69,6 @@ __global__ void __launch_bounds__(THREADS, 4) gr_norm_split_kernel(GrMulti m) {
 // global memory (a write, a barrier, a read: two memory latencies).
 __global__ void __launch_bounds__(THREADS, 4) gr_norm_split_fast_kernel(GrMulti m) {
     __shared__ __align__(16) float part[WARPS];
-    __shared__ float s_rs;
     const FusedGrArgs& a = m.a[blockIdx.x];
     const int c = blockIdx.y;
     float* xn = m.xn + (size_t) blockIdx.x * D;
@@ -112,14 +107,11 @@ __global__ void __launch_bounds__(THREADS, 4) gr_norm_split_fast_kernel(GrMulti 
     const float v = warp_sum(ss);
     if (lane == 0) part[warp] = v;
     gr_lds_barrier();
-    if (t == 0) {
-        float s = 0.0f;
-        for (int w = 0; w < WARPS; ++w) s += part[w];
-        s_rs = rsqrtf(s / (float) N + a.eps);
-        a.rs[c] = s_rs;
-    }
-    gr_lds_barrier();
-    const float rs = s_rs;
+    float s = 0.0f;
+#pragma unroll
+    for (int w = 0; w < WARPS; ++w) s += part[w];
+    const float rs = rsqrtf(s / (float) N + a.eps);
+    if (t == 0) a.rs[c] = rs;
 #pragma unroll
     for (int j = 0; j < KS; ++j)
         if (ok[j])
@@ -823,7 +815,6 @@ constexpr int NQ = D / (THREADS * 4);   // 10 float4 per thread
 static_assert(D % (THREADS * 4) == 0, "whole float4 per thread");
 __global__ void __launch_bounds__(THREADS, 2) gr_norm_fast_kernel(GrMulti m) {
     __shared__ __align__(16) float part[WARPS][HC];
-    __shared__ __align__(16) float s_rs[HC];
     const FusedGrArgs& a = m.a[blockIdx.x];
     float* xn = m.xn + (size_t) blockIdx.x * D;
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
@@ -861,17 +852,31 @@ __global__ void __launch_bounds__(THREADS, 2) gr_norm_fast_kernel(GrMulti m) {
         if (lane == 0) part[warp][c] = v;
     }
     gr_lds_barrier();
-    if (t < HC) {
+    float rs_val[HC];
+#pragma unroll
+    for (int c = 0; c < HC; ++c) {
         float s = 0.0f;
-        for (int w = 0; w < WARPS; ++w) s += part[w][t];
-        s_rs[t] = rsqrtf(s / (float) N + a.eps);
-        a.rs[t] = s_rs[t];
+#pragma unroll
+        for (int w = 0; w < WARPS; ++w) s += part[w][c];
+        rs_val[c] = rsqrtf(s / (float) N + a.eps);
     }
-    gr_lds_barrier();
+    if (t < HC) {
+        float sr = rs_val[0];
+#pragma unroll
+        for (int cc = 1; cc < HC; ++cc) {
+            if (cc == t) sr = rs_val[cc];
+        }
+        a.rs[t] = sr;
+    }
 #pragma unroll
     for (int k = 0; k < NQ; ++k) {
         const int i = t * 4 + k * THREADS * 4;
-        const float sr = s_rs[i / N];
+        const int c = i / N;
+        float sr = rs_val[0];
+#pragma unroll
+        for (int cc = 1; cc < HC; ++cc) {
+            if (cc == c) sr = rs_val[cc];
+        }
         *reinterpret_cast<float4*>(xn + i) = make_float4(r[k].x * sr, r[k].y * sr, r[k].z * sr, r[k].w * sr);
     }
 }

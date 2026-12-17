@@ -61,7 +61,7 @@ __global__ void __launch_bounds__(256) mla_prep_kernel(float* __restrict__ q, co
         }
         return;
     }
-    __shared__ float sm[40];
+    __shared__ alignas(16) float sm[40];
     const float* cr = ckv + static_cast<size_t>(t) * cs;
     float ss = 0.0f;
     for (int i = threadIdx.x; i < kv_lora; i += blockDim.x) ss += cr[i] * cr[i];
@@ -98,7 +98,7 @@ __global__ void __launch_bounds__(256) mla_prep_kernel(float* __restrict__ q, co
         return;
     }
     if (fmt == 0 && emul_lat >= 8) {   // study: Hadamard rotation (blocks of 128 / 512) before the block quantisation; the cache holds the rotated-quantised-unrotated values (the same numbers a rotated query would see)
-        __shared__ float rv[512], rsc[16];
+        __shared__ alignas(16) float rv[512], rsc[16];
         const int n_sh = emul_lat == 8 ? 7 : 9, n = 1 << n_sh, half_n_sh = n_sh - 1, half_n_mask = (1 << half_n_sh) - 1;
         const int bs_sh = emul_lat == 10 ? 7 : 5, bs = 1 << bs_sh;
         for (int i = threadIdx.x; i < kv_lora; i += blockDim.x) rv[i] = cr[i] * r * ln[i];
@@ -177,7 +177,7 @@ __global__ void __launch_bounds__(256) mla_prep_kernel(float* __restrict__ q, co
 // q_abs[t][h][k] = sum_d q_nope[t][h][d] * wk_b[h][d][k].  grid N*H, block 256
 __global__ void __launch_bounds__(128) mla_qabs_kernel(const float* __restrict__ q, const uint16_t* __restrict__ wk, float* __restrict__ qabs, int H, int nope, int rope, int kv_lora) {
     const int th = blockIdx.x, h = th % H;
-    extern __shared__ float qs[];
+    extern __shared__ __align__(16) float qs[];
     if (((nope | rope) & 3) == 0) {
         const float4* q4 = reinterpret_cast<const float4*>(q + static_cast<size_t>(th) * (nope + rope));
         float4* qs4 = reinterpret_cast<float4*>(qs);
@@ -220,11 +220,11 @@ constexpr int kAttBlk = 256;
 __global__ void __launch_bounds__(kAttBlk) mla_attn_kernel(const float* __restrict__ qabs, const float* __restrict__ q, const void* __restrict__ cache, const int* __restrict__ d_pos0, float* __restrict__ ctx, int H,
                                 int nope, int rope, int kv_lora, float scale, int cache_f32) {
     const int t = blockIdx.x, h = blockIdx.y, th = t * H + h, W = kv_lora + rope, L = *d_pos0 + t + 1;
-    extern __shared__ float sh[];
+    extern __shared__ __align__(16) float sh[];
     float* qa = sh;
     float* qp = sh + kv_lora;
     float* pr = sh + kv_lora + rope;
-    __shared__ float sm[40];
+    __shared__ alignas(16) float sm[40];
     if (((kv_lora | nope | rope) & 3) == 0) {
         const float4* qabs4 = reinterpret_cast<const float4*>(qabs + static_cast<size_t>(th) * kv_lora);
         float4* qa4 = reinterpret_cast<float4*>(qa);
@@ -296,7 +296,7 @@ __global__ void __launch_bounds__(128) mla_out_kernel(const float* __restrict__ 
                                int kv_lora) {
     const int t = blockIdx.x, h = blockIdx.y, th = t * H + h;
     const int rows_per = (vhead + gridDim.z - 1) / gridDim.z, v0 = blockIdx.z * rows_per, v1 = min(vhead, v0 + rows_per);   // the rows of a head split over blockIdx.z
-    extern __shared__ float cs[];
+    extern __shared__ __align__(16) float cs[];
     const bool vec8 = (kv_lora & 7) == 0;
     if (vec8) {
         const float4* ctx4 = reinterpret_cast<const float4*>(ctx + static_cast<size_t>(th) * kv_lora);
@@ -344,14 +344,14 @@ __global__ void __launch_bounds__(256) alflb_par_kernel(const float* __restrict_
                                                         int top_n, float scale, int do_w, int* __restrict__ out_idx, float* __restrict__ out_w) {
     if (E <= 0 || n_group <= 0 || n_group > 16 || E < n_group || (E % n_group) != 0 || topk_group <= 0 || topk_group > n_group || top_n <= 0 || top_n > 64) return;
     const int t = blockIdx.x, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, nwarp = blockDim.x >> 5;
-    extern __shared__ float sh[];
+    extern __shared__ __align__(16) float sh[];
     float* sig = sh;                    // [E]
     float* sc = sh + E;                 // [E]
     float* scc = sh + 2 * E;            // [ncand] scores of the candidates
     int* eid = reinterpret_cast<int*>(sh + 3 * E);   // [ncand] their expert ids
-    __shared__ float gscore[16];
-    __shared__ int gkeep[16], glist[16];
-    __shared__ int chosen[64];
+    __shared__ alignas(16) float gscore[16];
+    __shared__ alignas(16) int gkeep[16], glist[16];
+    __shared__ alignas(16) int chosen[64];
     const float* lg = logits + static_cast<size_t>(t) * E;
     for (int e = tid; e < E; e += blockDim.x) {
         const float z = lg[e] + (add_bias ? add_bias[e] : 0.0f);
@@ -422,10 +422,10 @@ __global__ void __launch_bounds__(256) router_fused_kernel(const float* x, const
                                                            const float* __restrict__ sel_bias, float* rlog, unsigned int* counter, int topk_group, float scale, int* out_idx,
                                                            float* out_w) {
     __shared__ __align__(16) float ys[RF_D];
-    __shared__ float part[33];
-    __shared__ float sig[RF_E], sc[RF_E];
-    __shared__ float gscore[8], cv[8][8];
-    __shared__ int ci[8][8], chosen[8];
+    __shared__ alignas(16) float part[33];
+    __shared__ alignas(16) float sig[RF_E], sc[RF_E];
+    __shared__ alignas(16) float gscore[8], cv[8][8];
+    __shared__ alignas(16) int ci[8][8], chosen[8];
     __shared__ int keep_mask, s_last;
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const int row = blockIdx.x * 8 + warp;
@@ -554,13 +554,13 @@ __global__ void __launch_bounds__(32) alflb_kernel(const float* __restrict__ log
                              int top_n, float scale, int do_w, int* __restrict__ out_idx, float* __restrict__ out_w) {
     if (E <= 0 || n_group <= 0 || n_group > 16 || E < n_group || (E % n_group) != 0 || topk_group <= 0 || topk_group > n_group || top_n <= 0 || top_n > 64) return;
     const int t = blockIdx.x, lane = threadIdx.x;
-    extern __shared__ float sh[];
+    extern __shared__ __align__(16) float sh[];
     float* sig = sh;
     float* sc = sh + E;
     unsigned char* flag = reinterpret_cast<unsigned char*>(sh + 2 * E);  // 1 = selectable, 2 = chosen
-    __shared__ float gscore[16];
-    __shared__ int gkeep[16];
-    __shared__ int chosen[64];
+    __shared__ alignas(16) float gscore[16];
+    __shared__ alignas(16) int gkeep[16];
+    __shared__ alignas(16) int chosen[64];
     const float* lg = logits + static_cast<size_t>(t) * E;
     for (int e = lane; e < E; e += 32) {
         const float z = lg[e] + (add_bias ? add_bias[e] : 0.0f);

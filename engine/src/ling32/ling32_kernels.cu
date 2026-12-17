@@ -13,13 +13,28 @@
 #include <atomic>
 #include <map>
 #include <mutex>
+#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
+#include <limits>
 
 namespace strata::ling32::gpu {
-int g_w2_nt = [] { const char* e = std::getenv("STRATA_L32_W2_NT"); return e ? std::atoi(e) : 0; }();
-int g_w2_pack = [] { const char* e = std::getenv("STRATA_L32_W2_PACK"); return e ? std::atoi(e) : -1; }();   // AMD trunk GEMM from a coalesced repack of the S8 weights: 1 on, 0 off, -1 = by the device (on for gfx12)
-int g_w2_etn = [] { const char* e = std::getenv("STRATA_L32_W2_ETN"); return e ? std::atoi(e) : 0; }();
+static int l32k_parse_env_int(const char* name, int fallback) {
+    const char* e = std::getenv(name);
+    if (!e || !e[0]) return fallback;
+    errno = 0;
+    char* endp = nullptr;
+    const long v = std::strtol(e, &endp, 10);
+    if (errno != 0 || endp == e || *endp != '\0' ||
+        v < std::numeric_limits<int>::min() || v > std::numeric_limits<int>::max()) {
+        return fallback;
+    }
+    return static_cast<int>(v);
+}
+
+int g_w2_nt = l32k_parse_env_int("STRATA_L32_W2_NT", 0);
+int g_w2_pack = l32k_parse_env_int("STRATA_L32_W2_PACK", -1);   // AMD trunk GEMM from a coalesced repack of the S8 weights: 1 on, 0 off, -1 = by the device (on for gfx12)
+int g_w2_etn = l32k_parse_env_int("STRATA_L32_W2_ETN", 0);
 
 namespace {
 
@@ -190,7 +205,7 @@ __global__ void __launch_bounds__(256, 4) rmsnorm_kernel(const float* __restrict
     float* yr = y + static_cast<size_t>(blockIdx.x) * D;
     float ss = 0.0f;
     for (int i = threadIdx.x; i < D; i += blockDim.x) ss += xr[i] * xr[i];
-    __shared__ float part[32];
+    __shared__ alignas(16) float part[32];
     ss = warp_sum32(ss);
     if ((threadIdx.x & 31) == 0) part[threadIdx.x >> 5] = ss;
     l32k_lds_barrier();

@@ -29,10 +29,62 @@ __device__ __forceinline__ void df2_lds_barrier() {
     STRATA_HIP_LDS_BARRIER();
 }
 
-inline int df2_env_int(const char* name, int def) {
+inline int df2_parse_env_int(const char* name, int def) noexcept {
     const char* e = std::getenv(name);
-    return (e && e[0]) ? std::atoi(e) : def;
+    if (e == nullptr || e[0] == '\0') return def;
+    char* end = nullptr;
+    const long parsed = std::strtol(e, &end, 10);
+    if (end == e) return def;
+    if (parsed > 2147483647L) return 2147483647;
+    if (parsed < -2147483647L - 1L) return (-2147483647 - 1);
+    return static_cast<int>(parsed);
 }
+
+inline int df2_env_gemm4() noexcept {
+    static std::atomic<int> cache{-2147483647 - 1};
+    int v = cache.load(std::memory_order_relaxed);
+    if (v == (-2147483647 - 1)) {
+        v = df2_parse_env_int("STRATA_DF2_GEMM4", 0);
+        if (v == (-2147483647 - 1)) v = 0;
+        cache.store(v, std::memory_order_relaxed);
+    }
+    return v;
+}
+
+inline int df2_env_gemm() noexcept {
+    static std::atomic<int> cache{-2147483647 - 1};
+    int v = cache.load(std::memory_order_relaxed);
+    if (v == (-2147483647 - 1)) {
+        v = df2_parse_env_int("STRATA_DF2_GEMM", 1);
+        if (v == (-2147483647 - 1)) v = 1;
+        cache.store(v, std::memory_order_relaxed);
+    }
+    return v;
+}
+
+#if !defined(__HIPCC__)
+inline bool df2_env_attn_tc_ok() noexcept {
+    static std::atomic<int> cache{-1};
+    int v = cache.load(std::memory_order_relaxed);
+    if (v < 0) {
+        const char* e = std::getenv("STRATA_DF2_ATTN_TC");
+        v = !(e && e[0] == '0') ? 1 : 0;
+        cache.store(v, std::memory_order_relaxed);
+    }
+    return v != 0;
+}
+
+inline bool df2_env_gemm_tc_ok() noexcept {
+    static std::atomic<int> cache{-1};
+    int v = cache.load(std::memory_order_relaxed);
+    if (v < 0) {
+        const char* e = std::getenv("STRATA_DF2_GEMM_TC");
+        v = (e != nullptr && e[0] != '\0' && e[0] != '0') ? 1 : 0;
+        cache.store(v, std::memory_order_relaxed);
+    }
+    return v != 0;
+}
+#endif
 
 #if STRATA_DF2_TC_SM80
 __device__ __forceinline__ void df2_mma_s8_m16n8k32(int32_t (&d)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
@@ -685,8 +737,7 @@ void df2_attention(const float* q, const float* kring, const float* vring, const
         check("attn_part_wmma_gfx11");
     } else
 #elif !defined(__HIPCC__)
-    const char* tc_env = std::getenv("STRATA_DF2_ATTN_TC");
-    const bool tc_env_ok = !(tc_env && tc_env[0] == '0');
+    const bool tc_env_ok = df2_env_attn_tc_ok();
     const Df2DevicePropsEntry* props = tc_env_ok ? df2_current_device_props() : nullptr;
     if (props != nullptr && props->cc_major >= 8 && nh == 32 && nkv == 8) {
         attn_part_tc_kernel<<<dim3(kDf2Kv, kDf2MaxChunks), 128, 0, (cudaStream_t) stream>>>(q, kring, vring, kblk, vblk, anchor_pos, ring_slots, window, part, g_attn_variant, tag, epoch);
@@ -862,8 +913,7 @@ void df2_gemm(const Df2Mat* mats, int n, const void* xq, const float* xd, int n_
         return;
     }
 #if !defined(__HIPCC__)
-    const char* tc_gemm_e = std::getenv("STRATA_DF2_GEMM_TC");
-    const bool tc_gemm_env_ok = tc_gemm_e != nullptr && tc_gemm_e[0] != '\0' && tc_gemm_e[0] != '0';
+    const bool tc_gemm_env_ok = df2_env_gemm_tc_ok();
     const Df2DevicePropsEntry* props = tc_gemm_env_ok ? df2_current_device_props() : nullptr;
     if (props != nullptr && props->cc_major >= 8 && g_gemm_variant == 0 && ncols >= 2 && rows >= 1024 && (rows & 15) == 0) {
         if (mats[0].q4) {
@@ -877,7 +927,7 @@ void df2_gemm(const Df2Mat* mats, int n, const void* xq, const float* xd, int n_
     }
 #endif
     if (mats[0].q4) {
-        const int tune4 = df2_env_int("STRATA_DF2_GEMM4", 0);
+        const int tune4 = df2_env_gemm4();
         const int v4 = g_gemm_variant != 0 ? g_gemm_variant : tune4 >= 10 ? tune4 : tune4 != 0 ? 1 : DF2_Q4_AUTO(rows);
 #define DF2_ROWS4_CASE(V, W, R, U) case V: gemm4_rows_kernel<W, R, U><<<(rows / 8) * (8 / R) / W, W * 32, 0, st>>>(segs, xqp, xd, n_in, ncols); break;
         switch (v4) {
@@ -903,7 +953,7 @@ void df2_gemm(const Df2Mat* mats, int n, const void* xq, const float* xd, int n_
         check("gemm4");
         return;
     }
-    const int tune = df2_env_int("STRATA_DF2_GEMM", 1);
+    const int tune = df2_env_gemm();
     const int variant = g_gemm_variant != 0 ? g_gemm_variant
                         : tune == 0         ? (rows % 32 == 0 ? 1 : 2)
                         : rows <= 1024      ? 20

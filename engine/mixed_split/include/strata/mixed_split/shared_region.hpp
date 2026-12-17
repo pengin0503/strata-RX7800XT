@@ -18,6 +18,7 @@ namespace strata::mixed_split {
 class SharedRegion {
 public:
     static constexpr size_t kPage = 4096;
+    static constexpr size_t kHugePage = size_t(2) << 20;
     static constexpr size_t kMaxSlots = 32;
     static constexpr size_t kMaxBytes = size_t(1) << 32;
 
@@ -44,6 +45,7 @@ public:
     void* slot(size_t i) { return base_ + offsets_.at(i); }
     const void* slot(size_t i) const { return base_ + offsets_.at(i); }
     void* base() { return base_; }
+    const void* base() const { return base_; }
 
 private:
     int fd_ = -1;

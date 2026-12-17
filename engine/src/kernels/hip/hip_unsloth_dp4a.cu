@@ -49,15 +49,11 @@ __device__ __forceinline__ float hip_wsum8(float v) {
 #endif
 }
 
-// Non-temporal (MALL-bypassing) streaming weight load helpers for RDNA3/gfx1101.
-// Streaming weight matrices bypass L1/L2/MALL while activations (X/sh), KV, and block scales stay cached.
+// Cached streaming weight load helpers for RDNA3/gfx1101.
+// Avoids slc=1 non-temporal loads which regress quantized MMVQ / IQ3_XXS on RDNA3.
 template <typename T>
 __device__ __forceinline__ T hip_nt_ld(const T* p) {
-#if defined(__HIP_DEVICE_COMPILE__) && defined(__HIP_PLATFORM_AMD__)
-    return __builtin_nontemporal_load(p);
-#else
     return *p;
-#endif
 }
 
 __device__ __forceinline__ int hip_nt_ld_b4(const void* ptr, int i32) {
@@ -65,18 +61,14 @@ __device__ __forceinline__ int hip_nt_ld_b4(const void* ptr, int i32) {
 }
 
 __device__ __forceinline__ int hip_nt_ld_b2(const void* ptr, int i32) {
-#if defined(__HIP_DEVICE_COMPILE__) && defined(__HIP_PLATFORM_AMD__)
     const uint16_t* p16 = static_cast<const uint16_t*>(ptr) + 2 * i32;
     const uintptr_t addr = reinterpret_cast<uintptr_t>(p16);
     if ((addr & 3u) == 0u) {
-        return static_cast<int>(__builtin_nontemporal_load(reinterpret_cast<const uint32_t*>(addr)));
+        return static_cast<int>(*reinterpret_cast<const uint32_t*>(addr));
     }
-    const uint32_t lo = __builtin_nontemporal_load(p16);
-    const uint32_t hi = __builtin_nontemporal_load(p16 + 1);
+    const uint32_t lo = p16[0];
+    const uint32_t hi = p16[1];
     return static_cast<int>(lo | (hi << 16));
-#else
-    return hip_ld_b2(ptr, i32);
-#endif
 }
 
 // Branchless 6-bit scale/min extraction for Q4_K / Q5_K
@@ -380,7 +372,7 @@ __global__ void STRATA_DP4A_LAUNCH_BOUNDS(256, (NC <= 4 ? 2 : 1)) hip_dp4a_mmvq_
     const block_q8_1* __restrict__ X, float* __restrict__ Y,
     int n_in, int n_out, float global_scale) {
     using S = HipSplit<TY>;
-    __shared__ __align__(16) uint32_t sgrid[S::has_grid ? 256 : 1];
+    __shared__ alignas(16) uint32_t sgrid[S::has_grid ? 256 : 1];
     if constexpr (S::has_grid) {
         sgrid[threadIdx.x] = iq3xxs_grid[threadIdx.x];
         hip_lds_barrier();
@@ -402,11 +394,12 @@ __global__ void STRATA_DP4A_LAUNCH_BOUNDS(256, (NC <= 4 ? 2 : 1)) hip_dp4a_mmvq_
 
     for (int k = lane; k < n_items; k += 32) {
         const int kbx = k >> S::ipb_shift;
+        const int kbx_q8 = kbx << (S::qk_shift - 5);
         const int iqs = S::step * (k & (S::ipb - 1));
         const typename S::W rw = S::load(wr, kbx, iqs, S::has_grid ? sgrid : nullptr);
 #pragma unroll
         for (int c = 0; c < NC; ++c) {
-            const block_q8_1* xk = X + static_cast<std::size_t>(c) * xb + kbx * (S::qk >> 5);
+            const block_q8_1* xk = X + static_cast<std::size_t>(c) * xb + kbx_q8;
             if constexpr (USE_DSY && (TY == 12 || TY == 13))
                 acc[c] += S::apply_dsy(rw, xk, iqs);
             else
@@ -416,8 +409,8 @@ __global__ void STRATA_DP4A_LAUNCH_BOUNDS(256, (NC <= 4 ? 2 : 1)) hip_dp4a_mmvq_
 
 #pragma unroll
     for (int c = 0; c < NC; ++c) {
-        const float v = hip_wsum32(acc[c]) * global_scale;
-        if (lane == 0) Y[static_cast<std::size_t>(c) * n_out + row] = v;
+        const float v = hip_wsum32(acc[c]);
+        if (lane == 0) Y[static_cast<std::size_t>(c) * n_out + row] = v * global_scale;
     }
 }
 
@@ -428,7 +421,7 @@ __global__ void STRATA_DP4A_LAUNCH_BOUNDS(256, 2) hip_dp4a_mmvq_r2_kernel(
     const block_q8_1* __restrict__ X, float* __restrict__ Y,
     int n_in, int n_out, float global_scale) {
     using S = HipSplit<TY>;
-    __shared__ __align__(16) uint32_t sgrid[S::has_grid ? 256 : 1];
+    __shared__ alignas(16) uint32_t sgrid[S::has_grid ? 256 : 1];
     if constexpr (S::has_grid) {
         sgrid[threadIdx.x] = iq3xxs_grid[threadIdx.x];
         hip_lds_barrier();
@@ -464,11 +457,11 @@ __global__ void STRATA_DP4A_LAUNCH_BOUNDS(256, 2) hip_dp4a_mmvq_r2_kernel(
             }
         }
     }
-    const float v0 = hip_wsum32(acc0) * global_scale;
-    if (lane == 0) Y[row0] = v0;
+    const float v0 = hip_wsum32(acc0);
+    if (lane == 0) Y[row0] = v0 * global_scale;
     if (has_r1) {
-        const float v1 = hip_wsum32(acc1) * global_scale;
-        if (lane == 0) Y[row0 + 1] = v1;
+        const float v1 = hip_wsum32(acc1);
+        if (lane == 0) Y[row0 + 1] = v1 * global_scale;
     }
 }
 
@@ -549,8 +542,8 @@ __global__ void STRATA_DP4A_LAUNCH_BOUNDS(256, 2) hip_exp8_gu_fused_kernel(
     HipExpertLayout L,
     block_q8_1* __restrict__ hq) {
     using S = HipSplit<TG>;
-    __shared__ __align__(16) uint32_t sgrid[S::has_grid ? 256 : 1];
-    __shared__ __align__(16) float res[kLdsNt][RES_STRIDE];
+    __shared__ alignas(16) uint32_t sgrid[S::has_grid ? 256 : 1];
+    __shared__ alignas(16) float res[kLdsNt][RES_STRIDE];
     extern __shared__ __align__(16) int sx_raw[];
 
     const int tid = threadIdx.x;
@@ -576,8 +569,15 @@ __global__ void STRATA_DP4A_LAUNCH_BOUNDS(256, 2) hip_exp8_gu_fused_kernel(
 
         const auto* blob = reinterpret_cast<const uint8_t*>(grp_ptr[g]);
         if (!blob) continue;
-        const float s_gate = (TG == 40 && L.tail_off != 0u) ? reinterpret_cast<const float*>(blob + L.tail_off)[0] : 1.0f;
-        const float s_up   = (TG == 40 && L.tail_off != 0u) ? reinterpret_cast<const float*>(blob + L.tail_off)[1] : 1.0f;
+        float s_gate = 1.0f;
+        float s_up   = 1.0f;
+        if constexpr (TG == 40) {
+            if (L.tail_off != 0u) {
+                const auto* tail = reinterpret_cast<const float*>(blob + L.tail_off);
+                s_gate = tail[0];
+                s_up   = tail[1];
+            }
+        }
 
         auto wrow = [&](int i) -> const uint8_t* {
             return blob + (i < 32 ? std::size_t(0) : L.up_off) + static_cast<std::size_t>(r0 + (i & 31)) * L.gu_row;
@@ -606,12 +606,13 @@ __global__ void STRATA_DP4A_LAUNCH_BOUNDS(256, 2) hip_exp8_gu_fused_kernel(
                     for (int j = 0; j < NTC; ++j) { s0[j] = 0.0f; s1[j] = 0.0f; }
                     for (int k = lane; k < n_items; k += 32) {
                         const int kbx = k >> S::ipb_shift;
+                        const int kbx_q8 = kbx << (S::qk_shift - 5);
                         const int iqs = S::step * (k & (S::ipb - 1));
                         const typename S::W rw0 = S::load(w0, kbx, iqs, S::has_grid ? sgrid : nullptr);
                         const typename S::W rw1 = S::load(w1, kbx, iqs, S::has_grid ? sgrid : nullptr);
 #pragma unroll
                         for (int j = 0; j < NTC; ++j) {
-                            const block_q8_1* xk = sx + static_cast<std::size_t>(j) * xb + kbx * (S::qk >> 5);
+                            const block_q8_1* xk = sx + static_cast<std::size_t>(j) * xb + kbx_q8;
                             s0[j] += S::apply(rw0, xk, iqs);
                             s1[j] += S::apply(rw1, xk, iqs);
                         }
@@ -628,8 +629,8 @@ __global__ void STRATA_DP4A_LAUNCH_BOUNDS(256, 2) hip_exp8_gu_fused_kernel(
 
             hip_lds_barrier();
             if (warp < cn) {
-                const float gg = res[warp][lane] * s_gate;
-                const float uu = res[warp][32 + lane] * s_up;
+                const float gg = (TG == 40) ? (res[warp][lane] * s_gate) : res[warp][lane];
+                const float uu = (TG == 40) ? (res[warp][32 + lane] * s_up) : res[warp][32 + lane];
                 const float xi = (gg / (1.0f + __expf(-gg))) * uu;
                 const float amax = hip_wmax32(fabsf(xi));
                 const float sum = hip_wsum32(xi);
@@ -659,7 +660,7 @@ __global__ void STRATA_DP4A_LAUNCH_BOUNDS(256, 2) hip_down_lds_kernel(
     HipExpertLayout L,
     float* __restrict__ out) {
     using S = HipSplit<TD>;
-    __shared__ __align__(16) uint32_t sgrid[S::has_grid ? 256 : 1];
+    __shared__ alignas(16) uint32_t sgrid[S::has_grid ? 256 : 1];
     extern __shared__ __align__(16) int sh_raw[];
 
     const int tid = threadIdx.x;
@@ -711,11 +712,12 @@ __global__ void STRATA_DP4A_LAUNCH_BOUNDS(256, 2) hip_down_lds_kernel(
                         for (int j = 0; j < NTC; ++j) s[j] = 0.0f;
                         for (int k = slane; k < n_items; k += 8) {
                             const int kbx = k >> S::ipb_shift;
+                            const int kbx_q8 = kbx << (S::qk_shift - 5);
                             const int iqs = S::step * (k & (S::ipb - 1));
                             const typename S::W rw = S::load(w, kbx, iqs, S::has_grid ? sgrid : nullptr);
 #pragma unroll
                             for (int j = 0; j < NTC; ++j) {
-                                const block_q8_1* xk = sh + static_cast<std::size_t>(j) * hb + kbx * (S::qk >> 5);
+                                const block_q8_1* xk = sh + static_cast<std::size_t>(j) * hb + kbx_q8;
                                 s[j] += S::apply(rw, xk, iqs);
                             }
                         }
@@ -744,29 +746,30 @@ __global__ void STRATA_DP4A_LAUNCH_BOUNDS(256, 2) hip_down_lds_kernel(
                         for (int j = 0; j < NTC; ++j) { s0[j] = 0.0f; s1[j] = 0.0f; }
                         for (int k = lane; k < n_items; k += 32) {
                             const int kbx = k >> S::ipb_shift;
+                            const int kbx_q8 = kbx << (S::qk_shift - 5);
                             const int iqs = S::step * (k & (S::ipb - 1));
                             const typename S::W rw0 = S::load(w0, kbx, iqs, S::has_grid ? sgrid : nullptr);
 #pragma unroll
                             for (int j = 0; j < NTC; ++j) {
-                                const block_q8_1* xk = sh + static_cast<std::size_t>(j) * hb + kbx * (S::qk >> 5);
+                                const block_q8_1* xk = sh + static_cast<std::size_t>(j) * hb + kbx_q8;
                                 s0[j] += S::apply(rw0, xk, iqs);
                             }
                             if (two) {
                                 const typename S::W rw1 = S::load(w1, kbx, iqs, S::has_grid ? sgrid : nullptr);
 #pragma unroll
                                 for (int j = 0; j < NTC; ++j) {
-                                    const block_q8_1* xk = sh + static_cast<std::size_t>(j) * hb + kbx * (S::qk >> 5);
+                                    const block_q8_1* xk = sh + static_cast<std::size_t>(j) * hb + kbx_q8;
                                     s1[j] += S::apply(rw1, xk, iqs);
                                 }
                             }
                         }
 #pragma unroll
                         for (int j = 0; j < NTC; ++j) {
-                            const float a = hip_wsum32(s0[j]) * sd;
-                            if (lane == 0) out[static_cast<std::size_t>(ent_dst[c0 + j]) * L.n_embd + r0] = a;
+                            const float a = hip_wsum32(s0[j]);
+                            if (lane == 0) out[static_cast<std::size_t>(ent_dst[c0 + j]) * L.n_embd + r0] = a * sd;
                             if (two) {
-                                const float b = hip_wsum32(s1[j]) * sd;
-                                if (lane == 0) out[static_cast<std::size_t>(ent_dst[c0 + j]) * L.n_embd + r1] = b;
+                                const float b = hip_wsum32(s1[j]);
+                                if (lane == 0) out[static_cast<std::size_t>(ent_dst[c0 + j]) * L.n_embd + r1] = b * sd;
                             }
                         }
                     };

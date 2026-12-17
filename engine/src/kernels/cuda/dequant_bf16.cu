@@ -226,7 +226,55 @@ __device__ __forceinline__ uint64_t ld8(const uint8_t* p) {   // 8 bytes at a 2-
 template <int TYPE, typename T>
 __device__ __forceinline__ void wide8(const uint8_t* row_blocks, int gi_in_row, int piece, T* v) {
     const int l0 = 8 * piece;
-    if constexpr (TYPE == 12) {                                    // Q4_K: d dmin scales[12] qs[128]
+    if constexpr (TYPE == 2) {                                     // Q4_0: d qs[16] (18 B)
+        const uint8_t* b = row_blocks + (size_t) gi_in_row * 18;
+        const float d = h2f(b);
+        const uint64_t qs = ld8(b + 2 + 8 * (piece & 1));
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const int lb = (int) (qs >> (8 * k)) & 0xFF;
+            put(v, k, (float) ((piece >= 2 ? (lb >> 4) : (lb & 0x0F)) - 8) * d);
+        }
+    } else if constexpr (TYPE == 6) {                              // Q5_0: d qh[4] qs[16] (22 B)
+        const uint8_t* b = row_blocks + (size_t) gi_in_row * 22;
+        const float d = h2f(b);
+        const uint16_t* qhp = reinterpret_cast<const uint16_t*>(b + 2);
+        const uint32_t qh = (uint32_t) __ldg(qhp) | ((uint32_t) __ldg(qhp + 1) << 16);
+        const uint64_t qs = ld8(b + 6 + 8 * (piece & 1));
+        const int j0 = 8 * (piece & 1);
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const int j = j0 + k;
+            const int lb = (int) (qs >> (8 * k)) & 0xFF;
+            const int nib = piece >= 2 ? (lb >> 4) : (lb & 0x0F);
+            const int xh = piece >= 2 ? ((int) (qh >> (j + 12)) & 0x10) : (((int) (qh >> j) << 4) & 0x10);
+            put(v, k, (float) ((nib | xh) - 16) * d);
+        }
+    } else if constexpr (TYPE == 7) {                              // Q5_1: d m qh[4] qs[16] (24 B)
+        const uint8_t* b = row_blocks + (size_t) gi_in_row * 24;
+        const float d = h2f(b), m = h2f(b + 2);
+        const uint16_t* qhp = reinterpret_cast<const uint16_t*>(b + 4);
+        const uint32_t qh = (uint32_t) __ldg(qhp) | ((uint32_t) __ldg(qhp + 1) << 16);
+        const uint64_t qs = ld8(b + 8 + 8 * (piece & 1));
+        const int j0 = 8 * (piece & 1);
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const int j = j0 + k;
+            const int lb = (int) (qs >> (8 * k)) & 0xFF;
+            const int nib = piece >= 2 ? (lb >> 4) : (lb & 15);
+            const int xh = ((int) (qh >> (piece >= 2 ? (j + 16) : j)) & 1) << 4;
+            put(v, k, (float) (nib | xh) * d + m);
+        }
+    } else if constexpr (TYPE == 20) {                             // IQ4_NL: d qs[16] (18 B)
+        const uint8_t* b = row_blocks + (size_t) gi_in_row * 18;
+        const float d = h2f(b);
+        const uint64_t qs = ld8(b + 2 + 8 * (piece & 1));
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const int lb = (int) (qs >> (8 * k)) & 0xFF;
+            put(v, k, d * (float) kv_iq4nl[piece >= 2 ? (lb >> 4) : (lb & 0xf)]);
+        }
+    } else if constexpr (TYPE == 12) {                                    // Q4_K: d dmin scales[12] qs[128]
         const uint8_t* b = row_blocks + (size_t) (gi_in_row / 8) * 144;
         const int gi = gi_in_row % 8, j64 = gi / 2, hi = gi % 2;
         const float d = h2f(b), dmin = h2f(b + 2);
@@ -296,12 +344,15 @@ __global__ void STRATA_DEQ_LAUNCH_BOUNDS(256, 4) dequant_wide_kernel(const uint8
 #pragma unroll
     for (int k = 0; k < (int) (8 * sizeof(T) / 16); ++k) o[k] = ((const uint4*) v)[k];
 }
-bool wide_type(int type) { return type == 12 || type == 13 || type == 14 || type == 23; }
+bool wide_type(int type) {
+    return type == 2 || type == 6 || type == 7 || type == 12 || type == 13 || type == 14 || type == 20 || type == 23;
+}
 std::atomic<int> g_dequant_wide{-1};   // dequant_set_wide (the parity test); -1 = STRATA_DEQUANT_WIDE, else the card's default
 #if defined(__HIPCC__)
 bool hip_dequant_wide_env() {
     const char* v = std::getenv("STRATA_HIP_DEQUANT_WIDE");
-    return v != nullptr && v[0] == '1';
+    if (v != nullptr && v[0] != '\0') return std::atoi(v) != 0;
+    return true;  // RDNA3 (gfx1101) Wave32: default ON for coalesced 16-byte uint4 stores
 }
 #endif
 bool dequant_wide_on() {
@@ -481,9 +532,13 @@ void launch(int type, const void* blocks, int64_t row0, int64_t rows, int64_t co
         const unsigned wgrid = (unsigned) ((4 * total + 255) / 256);
 #define STRATA_DQW(TY) dequant_wide_kernel<TY, T><<<wgrid, 256, 0, st>>>(p, row_bytes, row0, (uint32_t) rows, (uint32_t) gpr, ld, out); break
         switch (type) {
+        case 2: STRATA_DQW(2);
+        case 6: STRATA_DQW(6);
+        case 7: STRATA_DQW(7);
         case 12: STRATA_DQW(12);
         case 13: STRATA_DQW(13);
         case 14: STRATA_DQW(14);
+        case 20: STRATA_DQW(20);
         case 23: STRATA_DQW(23);
         }
 #undef STRATA_DQW

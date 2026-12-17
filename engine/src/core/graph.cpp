@@ -106,6 +106,15 @@ bool CapturedGraph::end_unchecked(void* stream, std::string& err) {
                                 : (err = "end: cudaGraphInstantiate returned null exec", false);
     }
 
+#if defined(__HIP_PLATFORM_AMD__) || defined(STRATA_USE_HIP) || (defined(CUDART_VERSION) && CUDART_VERSION >= 11010)
+    // Pre-upload the instantiated executable graph onto the capture stream (mapped to hipGraphUpload
+    // on ROCm) so the first replay avoids lazy device-side upload stalls. Upload is a warmup only:
+    // if it fails (e.g. under VRAM pressure), clear the sticky runtime error so first launch uploads it.
+    if (cudaGraphUpload(exec_, (cudaStream_t) stream) != cudaSuccess) {
+        (void) cudaGetLastError();
+    }
+#endif
+
     e = cudaEventCreateWithFlags(&done_, cudaEventDisableTiming);
     if (e != cudaSuccess || done_ == nullptr) {
         reset();

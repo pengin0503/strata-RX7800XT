@@ -86,7 +86,7 @@ bool q8_inplace_on() {
 #if !defined(__HIPCC__)
 int q8_inplace_min_out() {
     const char* e = std::getenv("STRATA_Q8_INPLACE_MIN_OUT");
-    const int n = (e && !mmvq_env_disabled(e)) ? std::atoi(e) : 0;
+    const int n = (e && !mmvq_env_disabled(e)) ? mmvq_parse_env_int(e, 0) : 0;
     return n >= 1 ? n : 640;
 }
 #include "q8_sm60.cuh"
@@ -94,10 +94,10 @@ int q8_inplace_min_out() {
 
 // ============================ STRATA_Q8_PACKED=1: the packed Q8_0 decode layout (opt-in) ============================
 //
-// Lossless load-time repack of a Q8_0 matrix into aligned qs + d planes, read with streaming non-temporal loads.
+// Lossless load-time repack of a Q8_0 matrix into aligned qs + d planes, read with MALL-preserving cached loads on RDNA3.
 // Every output is BITWISE equal to native_small_mmvq_kernel / native_mmvq_multi_kernel<SmallTraits<Q80Block, 8>, NC, 4, 1>.
 #if defined(__HIPCC__)
-#define STRATA_Q8P_LOAD(p) __builtin_nontemporal_load(p)
+#define STRATA_Q8P_LOAD(p) (*(p))
 #else
 #define STRATA_Q8P_LOAD(p) __ldcs(p)
 #endif
@@ -112,22 +112,24 @@ __global__ void native_q8_0_packed_kernel(const int8_t* __restrict__ qs, const h
     const int tid = WARP * int(threadIdx.y) + int(threadIdx.x);
     const int nb = n_in / 32;
     const int kqs = 2 * (tid % 4);
-    __shared__ __align__(16) float partial[2][WARPS - 1][NCOLS][WARP];
+    __shared__ alignas(16) float partial[2][WARPS - 1][NCOLS][WARP];
     int buf = 0;
     for (int row = int(blockIdx.x); row < n_out; row += row_step, buf ^= 1) {
         float tmp[NCOLS] = {};
+        const std::size_t row_base = std::size_t(row) * nb;
+        const int8_t* row_qs = qs + row_base * 32;
+        const half* row_dpl = dpl + row_base;
         for (int kbx = tid / 4; kbx < nb; kbx += 2 * WARPS * WARP / 8) {
-            const std::size_t block = std::size_t(row) * nb + kbx;
-            const int* p = reinterpret_cast<const int*>(qs + block * 32) + kqs;
+            const int* p = reinterpret_cast<const int*>(row_qs + std::size_t(kbx) * 32) + kqs;
 #if defined(__HIPCC__)
             const uint64_t v64 = STRATA_Q8P_LOAD(reinterpret_cast<const uint64_t*>(p));
             const int v0 = static_cast<int>(static_cast<uint32_t>(v64));
             const int v1 = static_cast<int>(static_cast<uint32_t>(v64 >> 32));
-            const float d0 = __half2float(__ushort_as_half(STRATA_Q8P_LOAD(reinterpret_cast<const uint16_t*>(dpl + block))));
+            const float d0 = __half2float(__ushort_as_half(STRATA_Q8P_LOAD(reinterpret_cast<const uint16_t*>(row_dpl + kbx))));
 #else
             const int v0 = STRATA_Q8P_LOAD(p);
             const int v1 = STRATA_Q8P_LOAD(p + 1);
-            const float d0 = dpl[block];
+            const float d0 = row_dpl[kbx];
 #endif
 #pragma unroll
             for (int j = 0; j < NCOLS; ++j) {
@@ -180,11 +182,13 @@ std::unordered_map<const void*, Q8Packed>& q8_packed_registry() {
 
 template<int NCOLS>
 void q8_packed_launch(const Q8Packed& w, const Q81Block* x, float* y, cudaStream_t s) {
+    if (w.n_in <= 0 || w.n_out <= 0) return;
     const bool persist = w.n_in <= Q8P_PERSIST_MAX_IN;
     const char* e_grid = std::getenv("STRATA_Q8P_GRID");
-    const int v_grid = (e_grid && !mmvq_env_disabled(e_grid)) ? std::atoi(e_grid) : 0;
+    const int v_grid = (e_grid && !mmvq_env_disabled(e_grid)) ? mmvq_parse_env_int(e_grid, 0) : 0;
     const int q8p_grid = v_grid > 0 ? v_grid : (dev_class() == 4 ? 720 : Q8P_PERSIST_GRID);
     const int grid = persist ? (std::min)(w.n_out, q8p_grid) : w.n_out;
+    if (grid <= 0) return;
     if (s26_tsum_on())
         native_q8_0_packed_kernel<NCOLS, true><<<unsigned(grid), dim3(WARP, WARPS), 0, s>>>(w.qs, w.d, x, y, w.n_in, w.n_out,
                                                                                           persist ? grid : w.n_out);
@@ -282,7 +286,7 @@ int g_q6p_grid_override = 0;   // the self-test's grid sweep (STRATA_Q6P_SELFTES
 int q6p_grid() {
     if (g_q6p_grid_override > 0) return g_q6p_grid_override;
     const char* v = std::getenv("STRATA_Q6P_GRID");
-    const int g = (v && !mmvq_env_disabled(v)) ? std::atoi(v) : 0;
+    const int g = (v && !mmvq_env_disabled(v)) ? mmvq_parse_env_int(v, 0) : 0;
     return g > 0 ? g : (dev_class() == 4 ? 720 : 640);
 }
 
@@ -300,23 +304,27 @@ __global__ void native_q6_k_packed_kernel(const int* __restrict__ ql, const int*
     const int scale_offset = 8 * (iqs / 16) + (iqs % 16) / 4;
     const int vh_shift = 2 * ((iqs % 16) / 8);
     const int qh_word = 8 * (iqs / 16) + iqs % 8;
-    __shared__ __align__(16) float partial[2][WARPS - 1][NCOLS][WARP];
+    __shared__ alignas(16) float partial[2][WARPS - 1][NCOLS][WARP];
     int buf = 0;
     for (int row = int(blockIdx.x); row < n_out; row += row_step, buf ^= 1) {
         float tmp[NCOLS] = {};
+        const std::size_t row_base = std::size_t(row) * nb;
+        const int* row_ql = ql + row_base * 32 + iqs;
+        const int* row_qh = qh + row_base * 16 + qh_word;
+        const int8_t* row_sc = sc + row_base * 16 + scale_offset;
+        const half* row_dpl = dpl + row_base;
         for (int kbx = tid / 32; kbx < nb; kbx += WARPS * WARP / 32) {
-            const std::size_t block = std::size_t(row) * nb + kbx;
-            const int vl = STRATA_Q8P_LOAD(ql + block * 32 + iqs);
-            const int vh = STRATA_Q8P_LOAD(qh + block * 16 + qh_word) >> vh_shift;
+            const int vl = STRATA_Q8P_LOAD(row_ql + std::size_t(kbx) * 32);
+            const int vh = STRATA_Q8P_LOAD(row_qh + std::size_t(kbx) * 16) >> vh_shift;
             const int vi0 = mmvq_sub32_bytes((vl & 0x0f0f0f0f) | ((vh << 4) & 0x30303030));
             const int vi1 = mmvq_sub32_bytes(((vl >> 4) & 0x0f0f0f0f) | (vh & 0x30303030));
-            const int8_t* scales = sc + block * 16 + scale_offset;
+            const int8_t* scales = row_sc + std::size_t(kbx) * 16;
             const int sc0 = scales[0];
             const int sc1 = scales[4];
 #if defined(__HIPCC__)
-            const float d = __half2float(__ushort_as_half(STRATA_Q8P_LOAD(reinterpret_cast<const uint16_t*>(dpl + block))));
+            const float d = __half2float(__ushort_as_half(STRATA_Q8P_LOAD(reinterpret_cast<const uint16_t*>(row_dpl + kbx))));
 #else
-            const float d = dpl[block];
+            const float d = row_dpl[kbx];
 #endif
             const int kby = kbx * 8;
 #pragma unroll
@@ -381,7 +389,7 @@ __global__ void swift_q6_k_row_packed_kernel(const int* __restrict__ ql, const i
     const int scale_offset = 8 * (iqs / 16) + (iqs % 16) / 4;
     const int vh_shift = 2 * ((iqs % 16) / 8);
     const int qh_word = 8 * (iqs / 16) + iqs % 8;
-    __shared__ __align__(16) float partial[2][WARPS - 1][NCOLS][WARP];
+    __shared__ alignas(16) float partial[2][WARPS - 1][NCOLS][WARP];
     static_assert(!Cached || NCOLS == 1);
     constexpr int waves = WARPS * WARP / 32;
     constexpr int rounds = swift_q6_pack::blocks / waves;
@@ -400,20 +408,23 @@ __global__ void swift_q6_k_row_packed_kernel(const int* __restrict__ ql, const i
     for (int row = int(blockIdx.x); row < n_out; row += row_step, buf ^= 1) {
         float tmp[NCOLS] = {};
         const size_t r = std::size_t(row) * swift_q6_pack::row_bytes;
+        const int* row_ql = ql + r / sizeof(int) + iqs;
+        const int* row_qh = qh + r / sizeof(int) + qh_word;
+        const int8_t* row_sc = sc + r + scale_offset;
+        const half* row_dpl = dpl + r / sizeof(half);
         // Keep the even/odd-wave partial accumulation order. The explicit
         // two-read layout keeps a whole activation tile live at T1 only.
         auto accum = [&](int kbx, int k) {
-
             const std::size_t block = kbx;
-            const int vl = STRATA_Q8P_LOAD(ql + r / sizeof(int) + block * 32 + iqs);
-            const int vh = STRATA_Q8P_LOAD(qh + r / sizeof(int) + block * 16 + qh_word) >> vh_shift;
+            const int vl = STRATA_Q8P_LOAD(row_ql + block * 32);
+            const int vh = STRATA_Q8P_LOAD(row_qh + block * 16) >> vh_shift;
             const int vi0 = mmvq_sub32_bytes((vl & 0x0f0f0f0f) | ((vh << 4) & 0x30303030));
             const int vi1 = mmvq_sub32_bytes(((vl >> 4) & 0x0f0f0f0f) | (vh & 0x30303030));
-            const int8_t* scales = sc + r + block * 16 + scale_offset;
+            const int8_t* scales = row_sc + block * 16;
             const int sc0 = scales[0];
             const int sc1 = scales[4];
             const float d = __half2float(__ushort_as_half(
-                STRATA_Q8P_LOAD(reinterpret_cast<const uint16_t*>(dpl + r / sizeof(half) + block))));
+                STRATA_Q8P_LOAD(reinterpret_cast<const uint16_t*>(row_dpl + block))));
             const int kby = kbx * 8;
 #pragma unroll
             for (int j = 0; j < NCOLS; ++j) {
@@ -503,7 +514,9 @@ bool has_swift_q6_rows(const void* weights, int type) {
 
 template<int NCOLS>
 void q6_packed_launch(const Q6Packed& w, const Q81Block* x, float* y, cudaStream_t s) {
+    if (w.n_in <= 0 || w.n_out <= 0) return;
     const int grid = (std::min)(w.n_out, q6p_grid());
+    if (grid <= 0) return;
 #if defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_HIP_GFX906)
     if (w.swift_rows) {
         auto submit = [&]<bool Cached>() {
@@ -895,7 +908,7 @@ constexpr int swift_pack_rows_per_block = 4;
 __global__ __launch_bounds__(128) void swift_q6_pack_rows_kernel(uint32_t* words) {
     constexpr int nw = swift_q6_pack::row_bytes / 4;
     static_assert(swift_q6_pack::vocab % swift_pack_rows_per_block == 0);
-    __shared__ __align__(16) uint32_t raw[swift_pack_rows_per_block][nw];
+    __shared__ alignas(16) uint32_t raw[swift_pack_rows_per_block][nw];
     const int group = int(threadIdx.x) >> 5, lane = int(threadIdx.x) & 31;
     auto* dst = words + (blockIdx.x * swift_pack_rows_per_block + group) * nw;
     // Each row is disjoint. The one barrier freezes all original blocks

@@ -9,6 +9,64 @@ struct ElasticPool {
     std::vector<int64_t> frontier;
 };
 
+// Dynamic opt-in gate (default OFF) for RX 7800 XT 16 GiB VRAM-aware tight KV growth.
+// Never cached in a static const and never parsed via raw atoi(getenv(...)).
+[[maybe_unused]] bool kv_grow_tight_enabled() {
+    const char* v = std::getenv("STRATA_KV_GROW_TIGHT");
+    if (v == nullptr || v[0] == '\0') return false;
+    return std::strcmp(v, "1") == 0 ||
+           std::strcmp(v, "true") == 0 || std::strcmp(v, "TRUE") == 0 ||
+           std::strcmp(v, "on") == 0 || std::strcmp(v, "ON") == 0 ||
+           std::strcmp(v, "yes") == 0 || std::strcmp(v, "YES") == 0;
+}
+
+// Step-wise VRAM-aware growth target for 16 GiB RX 7800 XT (STRATA_KV_GROW_TIGHT=1).
+// Avoids wasteful 2x jumps past 64K/128K (e.g. 64K -> 80K -> 96K -> 112K -> 128K
+// with +16K steps, and 128K -> 160K -> 192K -> 224K -> 256K with +32K steps, capped
+// by 1.25x headroom above 64K and clamped by max_cells). Always satisfies >= needed_cells
+// (up to max_cells) and aligns cleanly to page_size without signed overflow.
+[[maybe_unused]] int64_t kv_grow_tight_target_cells(int64_t current_cells, int64_t needed_cells,
+                                                    int64_t max_cells, int64_t page_size) {
+    if (max_cells <= 0) return 0;
+    const int64_t ps = page_size > 0 ? page_size : 1;
+    const int64_t cur = std::min<int64_t>(max_cells, std::max<int64_t>(0, current_cells));
+    const int64_t req = std::min<int64_t>(max_cells, std::max<int64_t>(0, needed_cells));
+    if (req <= 0) return std::min<int64_t>(max_cells, ps);
+    if (cur >= req) return cur;
+
+    constexpr int64_t kTightStepTiny   = 4096;   // <= 16K
+    constexpr int64_t kTightStepMedium = 16384;  // 16K..128K (+16K; 64K -> 80K = 1.25x)
+    constexpr int64_t kTightStepLarge  = 32768;  // > 128K    (+32K; 128K -> 160K = 1.25x)
+
+    int64_t step = (req <= 16384) ? kTightStepTiny
+                 : (req <= 131072 ? kTightStepMedium : kTightStepLarge);
+    if (cur >= 65536) {
+        const int64_t quarter = cur / 4;
+        if (quarter > 0 && quarter < step) step = quarter;
+    }
+    if (step > max_cells) step = max_cells;
+    if (step < ps) step = ps;
+    const int64_t step_pages = (step - 1) / ps + 1;
+    step = (step_pages > max_cells / ps) ? max_cells : step_pages * ps;
+
+    const int64_t blocks = (req - 1) / step + 1;
+    int64_t target = (blocks > max_cells / step) ? max_cells : blocks * step;
+    if (target < req) target = req;
+    const int64_t pages = (target - 1) / ps + 1;
+    target = (pages > max_cells / ps) ? max_cells : pages * ps;
+    return std::min<int64_t>(max_cells, target);
+}
+
+// Compute exact active-range byte span for copying/zeroing KV slots without touching
+// unallocated or unused tail slots past active_slots.
+[[maybe_unused]] constexpr size_t kv_active_copy_bytes(int64_t active_slots, int64_t total_slots,
+                                                       uint64_t bytes_per_slot) {
+    if (active_slots <= 0 || total_slots <= 0 || bytes_per_slot == 0) return 0;
+    const uint64_t clamped = (uint64_t) (active_slots < total_slots ? active_slots : total_slots);
+    if (clamped > (uint64_t) SIZE_MAX / bytes_per_slot) return SIZE_MAX;
+    return (size_t) (clamped * bytes_per_slot);
+}
+
 int64_t pool_chunks(const ElasticPool& p, size_t a, int64_t slots, uint64_t G) {
     if (G == 0 || slots <= 0 || a >= p.per_slot.size()) return 0;
     return (int64_t) (((uint64_t) slots * p.per_slot[a] + G - 1) / G);
@@ -41,6 +99,19 @@ int64_t pool_slots_mapped(const ElasticPool& p) {
     }
     return slots;
 }
+int64_t pool_target_slots(const ElasticPool& p, int64_t cells) {
+    if (!kv_grow_tight_enabled() || p.page_size <= 0 || p.n_slots <= 0)
+        return pool_slots(p, cells);
+    const int64_t max_cells = (p.n_slots > INT64_MAX / p.page_size)
+                                  ? INT64_MAX
+                                  : p.n_slots * p.page_size;
+    const int64_t mapped_slots = pool_slots_mapped(p);
+    const int64_t cur_cells = (mapped_slots > INT64_MAX / p.page_size)
+                                  ? max_cells
+                                  : mapped_slots * p.page_size;
+    const int64_t target_cells = kv_grow_tight_target_cells(cur_cells, cells, max_cells, p.page_size);
+    return pool_slots(p, target_cells);
+}
 int64_t pool_mapped_chunks(const ElasticPool& p, uint64_t G) {
     if (p.frontier.empty() || G == 0) return p.range.mapped_count();
     int64_t n = 0;
@@ -49,7 +120,7 @@ int64_t pool_mapped_chunks(const ElasticPool& p, uint64_t G) {
 }
 
 int64_t pool_need(const ElasticPool& p, int64_t cells, uint64_t G) {
-    const int64_t slots = pool_slots(p, cells);
+    const int64_t slots = pool_target_slots(p, cells);
     int64_t n = 0;
     for (size_t a = 0; a < p.off.size(); ++a) {
         const int64_t c0 = (int64_t) (p.off[a] / G), c1 = c0 + pool_chunks(p, a, slots, G);
@@ -80,7 +151,8 @@ int64_t pool_shrink(ElasticPool& p, int64_t cells, uint64_t G,
 bool pool_grow(ElasticPool& p, int64_t cells, const std::function<strata::core::VmmChunk()>& take, cudaStream_t stream) {
     const uint64_t G = strata::core::vmm_granularity();
     if (G == 0) return false;
-    const int64_t slots = pool_slots(p, cells);
+    const int64_t slots = pool_target_slots(p, cells);
+    if (slots <= 0) return true;
     struct Runs {
         struct Run { int64_t lo, hi; };
         std::vector<Run> span;
@@ -98,6 +170,8 @@ bool pool_grow(ElasticPool& p, int64_t cells, const std::function<strata::core::
     // Strata 0.2.30, 5173db096: on HIP, writing the K scales before the
     // adjacent V scales were mapped could fault despite successful map/access.
     // Defer all writes for this pool. Keep our stream and coalesced fills.
+    // Only newly mapped tail chunks in `fresh.span` are zeroed; previously live
+    // active chunks are never overwritten or redundantly cleared.
     auto zero_fresh = [&]() {
         for (size_t i = 0; i < fresh.span.size(); ++i) {
             const auto [lo, hi] = fresh.span[i];
@@ -121,12 +195,20 @@ bool pool_grow(ElasticPool& p, int64_t cells, const std::function<strata::core::
         const int64_t c0 = (int64_t) (p.off[a] / G), c1 = c0 + pool_chunks(p, a, slots, G);
         const int64_t had = fresh.chunks;
         const bool tracked = !p.frontier.empty();
-        const int64_t start = tracked ? p.frontier[a] : c0;
-        if (tracked) fresh.add(start, c1);
-        else for (int64_t c = start; c < c1; ++c)
-            if (!p.range.mapped(c)) fresh.add(c, c + 1);
+        int64_t map_start = tracked ? p.frontier[a] : c1;
+        if (tracked) {
+            if (c1 <= map_start) continue;
+            fresh.add(map_start, c1);
+        } else {
+            for (int64_t c = c0; c < c1; ++c) {
+                if (!p.range.mapped(c)) {
+                    if (c < map_start) map_start = c;
+                    fresh.add(c, c + 1);
+                }
+            }
+        }
         if (fresh.chunks == had) continue;
-        if (!p.range.map_range(start, c1, take)) {
+        if (!p.range.map_range(map_start, c1, take)) {
             p.frontier.clear();
             std::fprintf(stderr, "strata: the elastic K/V could not map %lld chunks (the driver has no VRAM left)\n",
                          (long long) (fresh.chunks - had));
@@ -136,8 +218,8 @@ bool pool_grow(ElasticPool& p, int64_t cells, const std::function<strata::core::
             thread_local Runs committed;
             committed.reset();
             for (const auto [lo, hi] : fresh.span) {
-                committed.add(lo, std::min(start, hi));
-                for (int64_t c = std::max(lo, start); c < hi; ++c)
+                committed.add(lo, std::min(map_start, hi));
+                for (int64_t c = std::max(lo, map_start); c < hi; ++c)
                     if (p.range.mapped(c)) committed.add(c, c + 1);
             }
             std::swap(fresh, committed);

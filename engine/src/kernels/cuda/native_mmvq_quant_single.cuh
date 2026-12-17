@@ -302,8 +302,8 @@ __global__ void native_swiglu_quantize_q8_1_vec4_kernel(const float* __restrict_
     if (sub == 0) y[blk].ds = q8_1_ds(d, sum);
 }
 
-// Q3_K/Q6_K/small-block align-2 and non-temporal weight payload loaders (gfx11/gfx12 RDNA3/4).
-// Keeps activation vectors and small shared scales cached while streaming cold weight payloads NT.
+// Q3_K/Q6_K/small-block align-2 and MALL-preserving cached weight loaders (gfx11/gfx12 RDNA3/4).
+// On RDNA3 (RX 7800 XT, 64 MiB MALL), slc=1 streaming loads regress decode bandwidth; keep cached loads.
 __device__ __forceinline__ int load_int_b2(const void* ptr, int i32) {
 #if defined(__HIPCC__) && (STRATA_HIP_DEVICE_GFX11 || STRATA_HIP_DEVICE_GFX12)
     int value;
@@ -331,59 +331,26 @@ __device__ __forceinline__ uint64_t load_u64_b2(const void* ptr, int i32) {
 
 template <bool NT>
 __device__ __forceinline__ int load_int_b2_nt(const void* ptr, int i32) {
-#if defined(__HIP_DEVICE_COMPILE__) && (STRATA_HIP_DEVICE_GFX11 || STRATA_HIP_DEVICE_GFX12)
-    if constexpr (NT) {
-        using i32_a2 = int __attribute__((aligned(2)));
-        return __builtin_nontemporal_load(
-            reinterpret_cast<const i32_a2*>(static_cast<const uint8_t*>(ptr) + 4 * i32));
-    }
-#endif
     return load_int_b2(ptr, i32);
 }
 
 template <bool NT>
 __device__ __forceinline__ uint64_t load_u64_b2_nt(const void* ptr, int i32) {
-#if defined(__HIP_DEVICE_COMPILE__) && (STRATA_HIP_DEVICE_GFX11 || STRATA_HIP_DEVICE_GFX12)
-    if constexpr (NT) {
-        using u64_a2 = uint64_t __attribute__((aligned(2)));
-        return __builtin_nontemporal_load(
-            reinterpret_cast<const u64_a2*>(static_cast<const uint8_t*>(ptr) + 4 * i32));
-    }
-#endif
     return load_u64_b2(ptr, i32);
 }
 
 template <bool NT>
 __device__ __forceinline__ float load_half_nt(const half* ptr) {
-#if defined(__HIP_DEVICE_COMPILE__) && (STRATA_HIP_DEVICE_GFX11 || STRATA_HIP_DEVICE_GFX12)
-    if constexpr (NT) {
-        return __half2float(__ushort_as_half(
-            __builtin_nontemporal_load(reinterpret_cast<const uint16_t*>(ptr))));
-    }
-#endif
     return __half2float(*ptr);
 }
 
 template <bool NT>
 __device__ __forceinline__ half2 load_half2_nt(const half2* ptr) {
-#if defined(__HIP_DEVICE_COMPILE__) && (STRATA_HIP_DEVICE_GFX11 || STRATA_HIP_DEVICE_GFX12)
-    if constexpr (NT) {
-        const uint32_t bits = __builtin_nontemporal_load(reinterpret_cast<const uint32_t*>(ptr));
-        half2 h;
-        __builtin_memcpy(&h, &bits, sizeof(half2));
-        return h;
-    }
-#endif
     return *ptr;
 }
 
 template <bool NT>
 __device__ __forceinline__ int load_int_aligned_nt(const int* ptr) {
-#if defined(__HIP_DEVICE_COMPILE__) && (STRATA_HIP_DEVICE_GFX11 || STRATA_HIP_DEVICE_GFX12)
-    if constexpr (NT) {
-        return __builtin_nontemporal_load(ptr);
-    }
-#endif
     return *ptr;
 }
 
@@ -463,10 +430,10 @@ __global__ void native_q5_k_mmvq_kernel(const Q5KBlock* __restrict__ w,
     const int tid = WARP * int(threadIdx.y) + int(threadIdx.x);
     const int row0 = ROWS * int(blockIdx.x);
     const int blocks_per_row = n_in / QK;
+    const int kqs = VDR * (tid % (QI / VDR));
     float tmp[ROWS] = {};
     for (int kbx = tid / (QI / VDR); kbx < blocks_per_row; kbx += BLOCKS_PER_ITER) {
         const int kby = kbx * (QK / Q8K);
-        const int kqs = VDR * (tid % (QI / VDR));
 #pragma unroll
         for (int i = 0; i < ROWS; ++i) {
             if (row0 + i < n_out) {
@@ -475,7 +442,7 @@ __global__ void native_q5_k_mmvq_kernel(const Q5KBlock* __restrict__ w,
             }
         }
     }
-    __shared__ __align__(16) float partial[WARPS - 1][ROWS][WARP];
+    __shared__ alignas(16) float partial[WARPS - 1][ROWS][WARP];
     if (threadIdx.y > 0) {
 #pragma unroll
         for (int i = 0; i < ROWS; ++i) partial[threadIdx.y - 1][i][threadIdx.x] = tmp[i];
@@ -527,10 +494,10 @@ __global__ void native_q2_0_mmvq_kernel(const Q20Block* __restrict__ w,
     const int tid = WARP * int(threadIdx.y) + int(threadIdx.x);
     const int row0 = ROWS * int(blockIdx.x);
     const int blocks_per_row = n_in / 64;
+    const int kqs = tid % 2;
     float tmp[ROWS] = {};
     for (int kbx = tid / 2; kbx < blocks_per_row; kbx += BLOCKS_PER_ITER) {
         const int kby = kbx * 2;
-        const int kqs = tid % 2;
 #pragma unroll
         for (int i = 0; i < ROWS; ++i) {
             if (row0 + i < n_out) {
@@ -539,7 +506,7 @@ __global__ void native_q2_0_mmvq_kernel(const Q20Block* __restrict__ w,
             }
         }
     }
-    __shared__ __align__(16) float partial[WARPS - 1][ROWS][WARP];
+    __shared__ alignas(16) float partial[WARPS - 1][ROWS][WARP];
     if (threadIdx.y > 0) {
 #pragma unroll
         for (int i = 0; i < ROWS; ++i) partial[threadIdx.y - 1][i][threadIdx.x] = tmp[i];
@@ -607,10 +574,10 @@ __global__ void native_q3_k_mmvq_kernel(const Q3KBlock* __restrict__ w,
     const int tid = WARP * int(threadIdx.y) + int(threadIdx.x);
     const int row0 = ROWS * int(blockIdx.x);
     const int blocks_per_row = n_in / 256;
+    const int kqs = tid % 16;
     float tmp[ROWS] = {};
     for (int kbx = tid / 16; kbx < blocks_per_row; kbx += BLOCKS_PER_ITER) {
         const int kby = kbx * 8;
-        const int kqs = tid % 16;
 #pragma unroll
         for (int i = 0; i < ROWS; ++i) {
             if (row0 + i < n_out) {
@@ -619,7 +586,7 @@ __global__ void native_q3_k_mmvq_kernel(const Q3KBlock* __restrict__ w,
             }
         }
     }
-    __shared__ __align__(16) float partial[WARPS - 1][ROWS][WARP];
+    __shared__ alignas(16) float partial[WARPS - 1][ROWS][WARP];
     if (threadIdx.y > 0) {
 #pragma unroll
         for (int i = 0; i < ROWS; ++i) partial[threadIdx.y - 1][i][threadIdx.x] = tmp[i];
@@ -678,20 +645,22 @@ __device__ __forceinline__ float iq4_xs_q8_dot(const IQ4XSBlock* __restrict__ w,
         load_u64_b2_nt<NT>(w->qs, iqs),
         load_u64_b2_nt<NT>(w->qs, iqs + 2),
     };
+    const Q81Block* x_sub = x + (iqs / 4);
+    const int* q8_ptr = reinterpret_cast<const int*>(x_sub->qs);
     int sumi = 0;
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
         const int aux_q4 = static_cast<int>(static_cast<uint32_t>(q64[j >> 1] >> (32 * (j & 1))));
         const int2 v = iq4_table_lookup(aux_q4);
-        const int u0 = reinterpret_cast<const int*>(x[iqs / 4].qs)[j];
-        const int u1 = reinterpret_cast<const int*>(x[iqs / 4].qs)[j + 4];
+        const int u0 = q8_ptr[j];
+        const int u1 = q8_ptr[j + 4];
         sumi = mmvq_dp4a(v.x, u0, sumi);
         sumi = mmvq_dp4a(v.y, u1, sumi);
     }
     const int ls = ((w->scales_l[iqs / 8] >> (iqs & 0x04)) & 0x0f) |
                    (((w->scales_h >> (iqs / 2)) & 0x03) << 4);
     sumi *= ls - 32;
-    const float d = __half2float(w->d) * __low2float(x[iqs / 4].ds);
+    const float d = __half2float(w->d) * __low2float(x_sub->ds);
     return d * sumi;
 }
 
@@ -706,10 +675,10 @@ __global__ void native_iq4_xs_mmvq_kernel(const IQ4XSBlock* __restrict__ w,
     const int tid = WARP * int(threadIdx.y) + int(threadIdx.x);
     const int row0 = ROWS * int(blockIdx.x);
     const int blocks_per_row = n_in / 256;
+    const int kqs = 4 * (tid % 8);
     float tmp[ROWS] = {};
     for (int kbx = tid / 8; kbx < blocks_per_row; kbx += BLOCKS_PER_ITER) {
         const int kby = kbx * 8;
-        const int kqs = 4 * (tid % 8);
 #pragma unroll
         for (int i = 0; i < ROWS; ++i) {
             if (row0 + i < n_out) {
@@ -718,7 +687,7 @@ __global__ void native_iq4_xs_mmvq_kernel(const IQ4XSBlock* __restrict__ w,
             }
         }
     }
-    __shared__ __align__(16) float partial[WARPS - 1][ROWS][WARP];
+    __shared__ alignas(16) float partial[WARPS - 1][ROWS][WARP];
     if (threadIdx.y > 0) {
 #pragma unroll
         for (int i = 0; i < ROWS; ++i) partial[threadIdx.y - 1][i][threadIdx.x] = tmp[i];
@@ -801,10 +770,10 @@ __global__ void native_q4_k_mmvq_kernel(const Q4KBlock* __restrict__ w,
     const int tid = WARP * int(threadIdx.y) + int(threadIdx.x);
     const int row0 = ROWS * int(blockIdx.x);
     const int blocks_per_row = n_in / QK;
+    const int kqs = VDR * (tid % (QI / VDR));
     float tmp[ROWS] = {};
     for (int kbx = tid / (QI / VDR); kbx < blocks_per_row; kbx += BLOCKS_PER_ITER) {
         const int kby = kbx * (QK / Q8K);
-        const int kqs = VDR * (tid % (QI / VDR));
 #pragma unroll
         for (int i = 0; i < ROWS; ++i) {
             if (row0 + i < n_out) {
@@ -813,7 +782,7 @@ __global__ void native_q4_k_mmvq_kernel(const Q4KBlock* __restrict__ w,
             }
         }
     }
-    __shared__ __align__(16) float partial[WARPS - 1][ROWS][WARP];
+    __shared__ alignas(16) float partial[WARPS - 1][ROWS][WARP];
     if (threadIdx.y > 0) {
 #pragma unroll
         for (int i = 0; i < ROWS; ++i) partial[threadIdx.y - 1][i][threadIdx.x] = tmp[i];
@@ -934,10 +903,10 @@ __global__ void native_q6_k_mmvq_kernel(const Q6KBlock* __restrict__ w,
     const int tid = WARP * int(threadIdx.y) + int(threadIdx.x);
     const int row0 = ROWS * int(blockIdx.x);
     const int blocks_per_row = n_in / 256;
+    const int kqs = tid % 32;
     float tmp[ROWS] = {};
     for (int kbx = tid / 32; kbx < blocks_per_row; kbx += BLOCKS_PER_ITER) {
         const int kby = kbx * 8;
-        const int kqs = tid % 32;
 #pragma unroll
         for (int i = 0; i < ROWS; ++i) {
             if (row0 + i < n_out) {
@@ -946,7 +915,7 @@ __global__ void native_q6_k_mmvq_kernel(const Q6KBlock* __restrict__ w,
             }
         }
     }
-    __shared__ __align__(16) float partial[WARPS - 1][ROWS][WARP];
+    __shared__ alignas(16) float partial[WARPS - 1][ROWS][WARP];
     if (threadIdx.y > 0) {
 #pragma unroll
         for (int i = 0; i < ROWS; ++i) partial[threadIdx.y - 1][i][threadIdx.x] = tmp[i];
@@ -1058,9 +1027,9 @@ __global__ void native_small_mmvq_kernel(const Weight* __restrict__ w,
     const int tid = WARP * int(threadIdx.y) + int(threadIdx.x);
     const int row0 = ROWS * int(blockIdx.x);
     const int blocks_per_row = n_in / 32;
+    const int kqs = 2 * (tid % (Qi / 2));
     float tmp[ROWS] = {};
     for (int kbx = tid / (Qi / 2); kbx < blocks_per_row; kbx += BLOCKS_PER_ITER) {
-        const int kqs = 2 * (tid % (Qi / 2));
 #pragma unroll
         for (int i = 0; i < ROWS; ++i) {
             if (!SmallK || row0 + i < n_out) {
@@ -1069,7 +1038,7 @@ __global__ void native_small_mmvq_kernel(const Weight* __restrict__ w,
             }
         }
     }
-    __shared__ __align__(16) float partial[WARPS - 1][ROWS][WARP];
+    __shared__ alignas(16) float partial[WARPS - 1][ROWS][WARP];
     if (threadIdx.y > 0) {
 #pragma unroll
         for (int i = 0; i < ROWS; ++i) partial[threadIdx.y - 1][i][threadIdx.x] = tmp[i];

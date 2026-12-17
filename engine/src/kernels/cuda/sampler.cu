@@ -76,6 +76,17 @@ __device__ __forceinline__ float shfl_xor_f32(float x) {
     return strata::core::wave32_shfl_xor_f32<M>(x);
 }
 
+template <int M>
+__device__ __forceinline__ double shfl_xor_f64(double x) {
+    int w[2];
+    __builtin_memcpy(w, &x, sizeof(double));
+    w[0] = shfl_xor_i32<M>(w[0]);
+    w[1] = shfl_xor_i32<M>(w[1]);
+    double out;
+    __builtin_memcpy(&out, w, sizeof(double));
+    return out;
+}
+
 __device__ __forceinline__ bool warp_any_nonzero(unsigned v) {
 #if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
     return __ballot(v != 0u) != 0ull;
@@ -168,15 +179,10 @@ __device__ __forceinline__ float philox_uniform(uint64_t seed, uint64_t counter)
     return (float) (c0 >> 8) * (1.0f / 16777216.0f);
 }
 
-// Gumbel-max coupling (`STRATA_SPEC_GUMBEL=1`): support-invariant draw keyed by (seed, counter, token).
+// Gumbel-max coupling (`STRATA_SPEC_GUMBEL=1` / `STRATA_SPEC_SAMPLING_COUPLING=1`):
+// support-invariant draw keyed by (seed, sample_index + step, 0, token_id).
 __device__ __forceinline__ double gumbel_exp(uint64_t seed, uint64_t counter, uint32_t token) {
-    uint64_t z = seed ^ (counter * 0x9E3779B97F4A7C15ull) ^ ((uint64_t) token * 0xD1B54A32D192ED03ull);
-    z += 0x9E3779B97F4A7C15ull;
-    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
-    z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
-    z ^= z >> 31;
-    const double u = ((double) (z >> 11) + 0.5) * (1.0 / 9007199254740992.0);
-    return -log(u);
+    return strata::core::gumbel_coupling_exp(seed, counter, 0ull, token);
 }
 
 // apply_penalties in sampler_penalty_count.inl guards p.penalty_repeat > 0.0f against zero-repeat division.
@@ -419,23 +425,38 @@ __device__ void sampled_tail_warp(const int* sel_ids, const float* sel_logit, in
                                   const int32_t* __restrict__ sub_to_id = nullptr) {
     const int lane = (int) (threadIdx.x & (kWarpSize - 1));
     const int n_keep = sampled_probs_warp(sel_logit, k, p, ex);
+    if (p.gumbel) {
+        // R45: evaluate Gumbel-max across all 32 lanes and reduce via XOR butterfly
+        // with lowest-index tie-break (bit-exact with the serial `r > best` loop).
+        double best = -1.0;
+        int best_i = n_keep > 0 ? n_keep - 1 : 0;
+        for (int i = lane; i < n_keep; i += kWarpSize) {
+            const int id = sub_to_id != nullptr ? sub_to_id[sel_ids[i]] : sel_ids[i];
+            const double r = ex[i] / strata::core::gumbel_coupling_exp(p.seed, p.counter, (uint64_t) t, (uint32_t) id);
+            if (r > best) { best = r; best_i = i; }
+        }
+        auto take_best = [](double& bv, int& bi, double ov, int oi) {
+            if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+        };
+        take_best(best, best_i, shfl_xor_f64<16>(best), shfl_xor_i32<16>(best_i));
+        take_best(best, best_i, shfl_xor_f64<8>(best),  shfl_xor_i32<8>(best_i));
+        take_best(best, best_i, shfl_xor_f64<4>(best),  shfl_xor_i32<4>(best_i));
+        take_best(best, best_i, shfl_xor_f64<2>(best),  shfl_xor_i32<2>(best_i));
+        take_best(best, best_i, shfl_xor_f64<1>(best),  shfl_xor_i32<1>(best_i));
+        if (lane == 0) {
+            out[t] = sel_ids[best_i];
+            if constexpr (kProb) *prob_out = n_keep > 0 ? (float) ex[best_i] : 1.0f;
+        }
+        return;
+    }
     if (lane == 0) {
         int pi = n_keep > 0 ? n_keep - 1 : 0;
         int pick = sel_ids[pi];
-        if (p.gumbel) {
-            double best = -1.0;
-            for (int i = 0; i < n_keep; ++i) {
-                const int id = sub_to_id != nullptr ? sub_to_id[sel_ids[i]] : sel_ids[i];
-                const double r = ex[i] / gumbel_exp(p.seed, p.counter + (uint64_t) t, (uint32_t) id);
-                if (r > best) { best = r; pick = sel_ids[i]; pi = i; }
-            }
-        } else {
-            const float u = philox_uniform(p.seed, p.counter + (uint64_t) t);
-            double cum = 0.0;
-            for (int i = 0; i < n_keep; ++i) {
-                cum += ex[i];
-                if ((double) u < cum) { pick = sel_ids[i]; pi = i; break; }
-            }
+        const float u = philox_uniform(p.seed, p.counter + (uint64_t) t);
+        double cum = 0.0;
+        for (int i = 0; i < n_keep; ++i) {
+            cum += ex[i];
+            if ((double) u < cum) { pick = sel_ids[i]; pi = i; break; }
         }
         out[t] = pick;
         if constexpr (kProb) *prob_out = n_keep > 0 ? (float) ex[pi] : 1.0f;
@@ -830,12 +851,19 @@ sampler_split_merge_kernel(const int2* __restrict__ cand, int n_blocks, int n_vo
 // ---- COUPLED DRAFT SAMPLING ----
 __global__ void STRATA_SAMPLER_LAUNCH_BOUNDS(256, 2)
 coupled_stage_kernel(const SamplerParams* __restrict__ mp, const int* __restrict__ mh,
-                     SamplerParams* __restrict__ dp, int* __restrict__ ring, int cap, int gumbel) {
+                     SamplerParams* __restrict__ dp, int* __restrict__ ring, int cap, int gumbel,
+                     int coupling_on) {
     const volatile int* s = (const volatile int*) mp;
     int* d = (int*) dp;
     for (int i = threadIdx.x; i < (int) (sizeof(SamplerParams) / sizeof(int)); i += blockDim.x) d[i] = s[i];
     __syncthreads();
-    if (threadIdx.x == 0) dp->gumbel = gumbel != 0;
+    if (threadIdx.x == 0) {
+        const bool coupled_eligible =
+            (coupling_on != 0) && !dp->greedy &&
+            strata::core::spec_sampling_coupling_eligible_core(
+                dp->top_k, dp->temperature, strata::core::sampler_params_has_penalties(*dp));
+        dp->gumbel = (gumbel != 0) || coupled_eligible;
+    }
     const int h = strata::core::coupled_hist_len(((const volatile SamplerParams*) mp)->penalty_last_n, cap);
     const volatile int* vh = (const volatile int*) mh;
     for (int i = cap - h + (int) threadIdx.x; i < cap; i += blockDim.x) ring[i] = vh[i];
@@ -1065,6 +1093,10 @@ bool gumbel_env() {
     return strata::core::coupled_gumbel_env();
 }
 
+bool gumbel_enabled_for(const SamplerParams& p) {
+    return p.gumbel || gumbel_env() || strata::core::spec_sampling_coupling_active(p);
+}
+
 SampledPath sampled_path() {
     return env_flag("STRATA_OLD_SAMPLER")         ? SampledPath::Old
            : env_flag("STRATA_SAMPLER_ONE_BLOCK") ? SampledPath::OneBlock
@@ -1283,7 +1315,7 @@ SampleTailSubmit try_enqueue_sample_tail(const float* logits, int rows, int voca
         !(params.temperature > 0.0f) || !std::isfinite(params.temperature) ||
         (params.penalty_last_n > 0 && (!history || stride <= 0))) return SampleTailSubmit::Deferred;
     SamplerParams p = params;
-    if (!p.gumbel) p.gumbel = gumbel_env();
+    p.gumbel = gumbel_enabled_for(p);
     auto result = SampleTailSubmit::Deferred;
     (void) launch_split(logits, rows, vocab, history, stride, p, out, stream, sampled_path(), &result);
     return result;
@@ -1295,7 +1327,7 @@ bool try_sample_slot_run(const float* logits, int rows, int vocab, const int* hi
         !(params.temperature > 0.0f) || !std::isfinite(params.temperature) ||
         (params.penalty_last_n > 0 && (!history || stride <= 0))) return false;
     SamplerParams p = params;
-    p.gumbel = p.gumbel || gumbel_env();
+    p.gumbel = gumbel_enabled_for(p);
     if (!launch_split(logits, rows, vocab, history, stride, p, out, stream, sampled_path())) return false;
     check_launch("sample_tokens");
     return true;
@@ -1335,7 +1367,7 @@ void sample_tokens(const float* logits, int n_tokens, int n_vocab, const int* hi
         }
 #endif
     } else {
-        if (!p.gumbel) p.gumbel = gumbel_env();
+        p.gumbel = gumbel_enabled_for(p);
         const SampledPath path = sampled_path();
         if (path == SampledPath::Old) {
             sampler_kernel<<<(unsigned) n_tokens, 1024, shmem, (cudaStream_t) stream>>>(
@@ -1356,8 +1388,9 @@ size_t coupled_draft_scratch_bytes(int nv) {
 
 void coupled_draft_stage(const SamplerParams* mapped_params, const int32_t* mapped_hist, SamplerParams* params,
                          int32_t* ring, int cap, void* stream) {
-    coupled_stage_kernel<<<1, 256, 0, (cudaStream_t) stream>>>(mapped_params, mapped_hist, params, ring, cap,
-                                                               gumbel_env() ? 1 : 0);
+    coupled_stage_kernel<<<1, 256, 0, (cudaStream_t) stream>>>(
+        mapped_params, mapped_hist, params, ring, cap,
+        gumbel_env() ? 1 : 0, strata::core::spec_sampling_coupling_env() ? 1 : 0);
     check_launch("coupled_draft_stage");
 }
 

@@ -326,6 +326,306 @@ inline void dequant_block_iq4_nl_fast(const uint8_t* block, float* out, const De
 #endif
 }
 
+// Fast Zen 5 AVX-512F / AVX2 / safe-scalar Q4_K super-block dequantizer (256 elems, 144 bytes).
+inline void dequant_block_q4_K_fast(const uint8_t* block, float* out, const DequantSafeOptions& opts,
+                                    bool& had_nonfinite) noexcept {
+    const float d = safe_fp16_to_fp32_impl(strata::read_u16(block), opts, had_nonfinite);
+    const float mn = safe_fp16_to_fp32_impl(strata::read_u16(block + 2), opts, had_nonfinite);
+    const uint8_t* scales = block + 4;
+    const uint8_t* q = block + 16;
+    float* y = out;
+    int is = 0;
+#if defined(__AVX512F__)
+    const __m512i mask0f = _mm512_set1_epi32(0x0F);
+    for (int j = 0; j < 256; j += 64) {
+        uint8_t sc = 0, m = 0;
+        strata::get_scale_min_k4(is + 0, scales, sc, m);
+        const __m512 vd1 = _mm512_set1_ps(d * static_cast<float>(sc));
+        const __m512 vm1 = _mm512_set1_ps(mn * static_cast<float>(m));
+        strata::get_scale_min_k4(is + 1, scales, sc, m);
+        const __m512 vd2 = _mm512_set1_ps(d * static_cast<float>(sc));
+        const __m512 vm2 = _mm512_set1_ps(mn * static_cast<float>(m));
+        const __m512i q0 = _mm512_cvtepu8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(q)));
+        const __m512i q1 = _mm512_cvtepu8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(q + 16)));
+        _mm512_storeu_ps(y + 0,  _mm512_sub_ps(_mm512_mul_ps(vd1, _mm512_cvtepi32_ps(_mm512_and_si512(q0, mask0f))), vm1));
+        _mm512_storeu_ps(y + 16, _mm512_sub_ps(_mm512_mul_ps(vd1, _mm512_cvtepi32_ps(_mm512_and_si512(q1, mask0f))), vm1));
+        _mm512_storeu_ps(y + 32, _mm512_sub_ps(_mm512_mul_ps(vd2, _mm512_cvtepi32_ps(_mm512_srli_epi32(q0, 4))), vm2));
+        _mm512_storeu_ps(y + 48, _mm512_sub_ps(_mm512_mul_ps(vd2, _mm512_cvtepi32_ps(_mm512_srli_epi32(q1, 4))), vm2));
+        y += 64;
+        q += 32;
+        is += 2;
+    }
+#elif defined(__AVX2__)
+    const __m256i mask0f = _mm256_set1_epi32(0x0F);
+    for (int j = 0; j < 256; j += 64) {
+        uint8_t sc = 0, m = 0;
+        strata::get_scale_min_k4(is + 0, scales, sc, m);
+        const __m256 vd1 = _mm256_set1_ps(d * static_cast<float>(sc));
+        const __m256 vm1 = _mm256_set1_ps(mn * static_cast<float>(m));
+        strata::get_scale_min_k4(is + 1, scales, sc, m);
+        const __m256 vd2 = _mm256_set1_ps(d * static_cast<float>(sc));
+        const __m256 vm2 = _mm256_set1_ps(mn * static_cast<float>(m));
+        for (int l = 0; l < 32; l += 8) {
+            const __m256i q8 = _mm256_cvtepu8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(q + l)));
+            _mm256_storeu_ps(y + l,      _mm256_sub_ps(_mm256_mul_ps(vd1, _mm256_cvtepi32_ps(_mm256_and_si256(q8, mask0f))), vm1));
+            _mm256_storeu_ps(y + 32 + l, _mm256_sub_ps(_mm256_mul_ps(vd2, _mm256_cvtepi32_ps(_mm256_srli_epi32(q8, 4))), vm2));
+        }
+        y += 64;
+        q += 32;
+        is += 2;
+    }
+#else
+    for (int j = 0; j < 256; j += 64) {
+        uint8_t sc = 0, m = 0;
+        strata::get_scale_min_k4(is + 0, scales, sc, m);
+        const float d1 = d * static_cast<float>(sc), m1 = mn * static_cast<float>(m);
+        strata::get_scale_min_k4(is + 1, scales, sc, m);
+        const float d2 = d * static_cast<float>(sc), m2 = mn * static_cast<float>(m);
+        for (int l = 0; l < 32; ++l) y[l] = d1 * static_cast<float>(q[l] & 0x0Fu) - m1;
+        for (int l = 0; l < 32; ++l) y[32 + l] = d2 * static_cast<float>(q[l] >> 4u) - m2;
+        y += 64;
+        q += 32;
+        is += 2;
+    }
+#endif
+}
+
+// Fast Zen 5 AVX-512F / AVX2 / safe-scalar Q5_K super-block dequantizer (256 elems, 176 bytes).
+inline void dequant_block_q5_K_fast(const uint8_t* block, float* out, const DequantSafeOptions& opts,
+                                    bool& had_nonfinite) noexcept {
+    const float d = safe_fp16_to_fp32_impl(strata::read_u16(block), opts, had_nonfinite);
+    const float mn = safe_fp16_to_fp32_impl(strata::read_u16(block + 2), opts, had_nonfinite);
+    const uint8_t* scales = block + 4;
+    const uint8_t* qh = block + 16;
+    const uint8_t* ql = block + 48;
+    float* y = out;
+    int is = 0;
+    uint8_t u1 = 1, u2 = 2;
+#if defined(__AVX512F__)
+    const __m512i mask0f = _mm512_set1_epi32(0x0F);
+    const __m512i bit4 = _mm512_set1_epi32(16);
+    const __m512i qh0 = _mm512_cvtepu8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(qh)));
+    const __m512i qh1 = _mm512_cvtepu8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(qh + 16)));
+    for (int j = 0; j < 256; j += 64) {
+        uint8_t sc = 0, m = 0;
+        strata::get_scale_min_k4(is + 0, scales, sc, m);
+        const __m512 vd1 = _mm512_set1_ps(d * static_cast<float>(sc));
+        const __m512 vm1 = _mm512_set1_ps(mn * static_cast<float>(m));
+        strata::get_scale_min_k4(is + 1, scales, sc, m);
+        const __m512 vd2 = _mm512_set1_ps(d * static_cast<float>(sc));
+        const __m512 vm2 = _mm512_set1_ps(mn * static_cast<float>(m));
+        const __m512i vu1 = _mm512_set1_epi32(static_cast<int>(u1));
+        const __m512i vu2 = _mm512_set1_epi32(static_cast<int>(u2));
+        const __m512i q0 = _mm512_cvtepu8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(ql)));
+        const __m512i q1 = _mm512_cvtepu8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(ql + 16)));
+        const __m512i lo0 = _mm512_and_si512(q0, mask0f);
+        const __m512i lo1 = _mm512_and_si512(q1, mask0f);
+        const __m512i hi0 = _mm512_srli_epi32(q0, 4);
+        const __m512i hi1 = _mm512_srli_epi32(q1, 4);
+        const __m512i x0 = _mm512_mask_or_epi32(lo0, _mm512_test_epi32_mask(qh0, vu1), lo0, bit4);
+        const __m512i x1 = _mm512_mask_or_epi32(lo1, _mm512_test_epi32_mask(qh1, vu1), lo1, bit4);
+        const __m512i x2 = _mm512_mask_or_epi32(hi0, _mm512_test_epi32_mask(qh0, vu2), hi0, bit4);
+        const __m512i x3 = _mm512_mask_or_epi32(hi1, _mm512_test_epi32_mask(qh1, vu2), hi1, bit4);
+        _mm512_storeu_ps(y + 0,  _mm512_sub_ps(_mm512_mul_ps(vd1, _mm512_cvtepi32_ps(x0)), vm1));
+        _mm512_storeu_ps(y + 16, _mm512_sub_ps(_mm512_mul_ps(vd1, _mm512_cvtepi32_ps(x1)), vm1));
+        _mm512_storeu_ps(y + 32, _mm512_sub_ps(_mm512_mul_ps(vd2, _mm512_cvtepi32_ps(x2)), vm2));
+        _mm512_storeu_ps(y + 48, _mm512_sub_ps(_mm512_mul_ps(vd2, _mm512_cvtepi32_ps(x3)), vm2));
+        y += 64;
+        ql += 32;
+        is += 2;
+        u1 = static_cast<uint8_t>(u1 << 2u);
+        u2 = static_cast<uint8_t>(u2 << 2u);
+    }
+#elif defined(__AVX2__)
+    const __m256i mask0f = _mm256_set1_epi32(0x0F);
+    const __m256i bit4 = _mm256_set1_epi32(16);
+    const __m256i vzero = _mm256_setzero_si256();
+    for (int j = 0; j < 256; j += 64) {
+        uint8_t sc = 0, m = 0;
+        strata::get_scale_min_k4(is + 0, scales, sc, m);
+        const __m256 vd1 = _mm256_set1_ps(d * static_cast<float>(sc));
+        const __m256 vm1 = _mm256_set1_ps(mn * static_cast<float>(m));
+        strata::get_scale_min_k4(is + 1, scales, sc, m);
+        const __m256 vd2 = _mm256_set1_ps(d * static_cast<float>(sc));
+        const __m256 vm2 = _mm256_set1_ps(mn * static_cast<float>(m));
+        const __m256i vu1 = _mm256_set1_epi32(static_cast<int>(u1));
+        const __m256i vu2 = _mm256_set1_epi32(static_cast<int>(u2));
+        for (int l = 0; l < 32; l += 8) {
+            const __m256i q8 = _mm256_cvtepu8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(ql + l)));
+            const __m256i h8 = _mm256_cvtepu8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(qh + l)));
+            const __m256i hb1 = _mm256_andnot_si256(_mm256_cmpeq_epi32(_mm256_and_si256(h8, vu1), vzero), bit4);
+            const __m256i hb2 = _mm256_andnot_si256(_mm256_cmpeq_epi32(_mm256_and_si256(h8, vu2), vzero), bit4);
+            const __m256i x0 = _mm256_or_si256(_mm256_and_si256(q8, mask0f), hb1);
+            const __m256i x1 = _mm256_or_si256(_mm256_srli_epi32(q8, 4), hb2);
+            _mm256_storeu_ps(y + l,      _mm256_sub_ps(_mm256_mul_ps(vd1, _mm256_cvtepi32_ps(x0)), vm1));
+            _mm256_storeu_ps(y + 32 + l, _mm256_sub_ps(_mm256_mul_ps(vd2, _mm256_cvtepi32_ps(x1)), vm2));
+        }
+        y += 64;
+        ql += 32;
+        is += 2;
+        u1 = static_cast<uint8_t>(u1 << 2u);
+        u2 = static_cast<uint8_t>(u2 << 2u);
+    }
+#else
+    for (int j = 0; j < 256; j += 64) {
+        uint8_t sc = 0, m = 0;
+        strata::get_scale_min_k4(is + 0, scales, sc, m);
+        const float d1 = d * static_cast<float>(sc), m1 = mn * static_cast<float>(m);
+        strata::get_scale_min_k4(is + 1, scales, sc, m);
+        const float d2 = d * static_cast<float>(sc), m2 = mn * static_cast<float>(m);
+        for (int l = 0; l < 32; ++l) y[l] = d1 * static_cast<float>((ql[l] & 0x0Fu) + ((qh[l] & u1) ? 16u : 0u)) - m1;
+        for (int l = 0; l < 32; ++l) y[32 + l] = d2 * static_cast<float>((ql[l] >> 4u) + ((qh[l] & u2) ? 16u : 0u)) - m2;
+        y += 64;
+        ql += 32;
+        is += 2;
+        u1 = static_cast<uint8_t>(u1 << 2u);
+        u2 = static_cast<uint8_t>(u2 << 2u);
+    }
+#endif
+}
+
+// Fast Zen 5 AVX-512F / AVX2 / safe-scalar Q6_K super-block dequantizer (256 elems, 210 bytes).
+inline void dequant_block_q6_K_fast(const uint8_t* block, float* out, const DequantSafeOptions& opts,
+                                    bool& had_nonfinite) noexcept {
+    const uint8_t* ql = block;
+    const uint8_t* qh = block + 128;
+    const int8_t* sc = reinterpret_cast<const int8_t*>(block + 192);
+    const float d = safe_fp16_to_fp32_impl(strata::read_u16(block + 208), opts, had_nonfinite);
+    float* y = out;
+#if defined(__AVX512F__)
+    const __m512i mask0f = _mm512_set1_epi32(0x0F);
+    const __m512i mask03 = _mm512_set1_epi32(0x03);
+    const __m512i bias32 = _mm512_set1_epi32(32);
+    for (int n = 0; n < 256; n += 128) {
+        for (int is = 0; is < 2; ++is) {
+            const int off = is * 16;
+            const __m512i l0 = _mm512_cvtepu8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(ql + off)));
+            const __m512i l1 = _mm512_cvtepu8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(ql + off + 32)));
+            const __m512i h0 = _mm512_cvtepu8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(qh + off)));
+            const __m512i q1 = _mm512_sub_epi32(_mm512_or_si512(_mm512_and_si512(l0, mask0f), _mm512_slli_epi32(_mm512_and_si512(h0, mask03), 4)), bias32);
+            const __m512i q2 = _mm512_sub_epi32(_mm512_or_si512(_mm512_and_si512(l1, mask0f), _mm512_slli_epi32(_mm512_and_si512(_mm512_srli_epi32(h0, 2), mask03), 4)), bias32);
+            const __m512i q3 = _mm512_sub_epi32(_mm512_or_si512(_mm512_srli_epi32(l0, 4),     _mm512_slli_epi32(_mm512_and_si512(_mm512_srli_epi32(h0, 4), mask03), 4)), bias32);
+            const __m512i q4 = _mm512_sub_epi32(_mm512_or_si512(_mm512_srli_epi32(l1, 4),     _mm512_slli_epi32(_mm512_and_si512(_mm512_srli_epi32(h0, 6), mask03), 4)), bias32);
+            const __m512 s0 = _mm512_set1_ps(d * static_cast<float>(sc[is + 0]));
+            const __m512 s2 = _mm512_set1_ps(d * static_cast<float>(sc[is + 2]));
+            const __m512 s4 = _mm512_set1_ps(d * static_cast<float>(sc[is + 4]));
+            const __m512 s6 = _mm512_set1_ps(d * static_cast<float>(sc[is + 6]));
+            _mm512_storeu_ps(y + off + 0,  _mm512_mul_ps(s0, _mm512_cvtepi32_ps(q1)));
+            _mm512_storeu_ps(y + off + 32, _mm512_mul_ps(s2, _mm512_cvtepi32_ps(q2)));
+            _mm512_storeu_ps(y + off + 64, _mm512_mul_ps(s4, _mm512_cvtepi32_ps(q3)));
+            _mm512_storeu_ps(y + off + 96, _mm512_mul_ps(s6, _mm512_cvtepi32_ps(q4)));
+        }
+        y += 128;
+        ql += 64;
+        qh += 32;
+        sc += 8;
+    }
+#elif defined(__AVX2__)
+    const __m256i mask0f = _mm256_set1_epi32(0x0F);
+    const __m256i mask03 = _mm256_set1_epi32(0x03);
+    const __m256i bias32 = _mm256_set1_epi32(32);
+    for (int n = 0; n < 256; n += 128) {
+        for (int is = 0; is < 2; ++is) {
+            const __m256 s0 = _mm256_set1_ps(d * static_cast<float>(sc[is + 0]));
+            const __m256 s2 = _mm256_set1_ps(d * static_cast<float>(sc[is + 2]));
+            const __m256 s4 = _mm256_set1_ps(d * static_cast<float>(sc[is + 4]));
+            const __m256 s6 = _mm256_set1_ps(d * static_cast<float>(sc[is + 6]));
+            for (int sub = 0; sub < 16; sub += 8) {
+                const int off = is * 16 + sub;
+                const __m256i l0 = _mm256_cvtepu8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(ql + off)));
+                const __m256i l1 = _mm256_cvtepu8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(ql + off + 32)));
+                const __m256i h0 = _mm256_cvtepu8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(qh + off)));
+                const __m256i q1 = _mm256_sub_epi32(_mm256_or_si256(_mm256_and_si256(l0, mask0f), _mm256_slli_epi32(_mm256_and_si256(h0, mask03), 4)), bias32);
+                const __m256i q2 = _mm256_sub_epi32(_mm256_or_si256(_mm256_and_si256(l1, mask0f), _mm256_slli_epi32(_mm256_and_si256(_mm256_srli_epi32(h0, 2), mask03), 4)), bias32);
+                const __m256i q3 = _mm256_sub_epi32(_mm256_or_si256(_mm256_srli_epi32(l0, 4),     _mm256_slli_epi32(_mm256_and_si256(_mm256_srli_epi32(h0, 4), mask03), 4)), bias32);
+                const __m256i q4 = _mm256_sub_epi32(_mm256_or_si256(_mm256_srli_epi32(l1, 4),     _mm256_slli_epi32(_mm256_and_si256(_mm256_srli_epi32(h0, 6), mask03), 4)), bias32);
+                _mm256_storeu_ps(y + off + 0,  _mm256_mul_ps(s0, _mm256_cvtepi32_ps(q1)));
+                _mm256_storeu_ps(y + off + 32, _mm256_mul_ps(s2, _mm256_cvtepi32_ps(q2)));
+                _mm256_storeu_ps(y + off + 64, _mm256_mul_ps(s4, _mm256_cvtepi32_ps(q3)));
+                _mm256_storeu_ps(y + off + 96, _mm256_mul_ps(s6, _mm256_cvtepi32_ps(q4)));
+            }
+        }
+        y += 128;
+        ql += 64;
+        qh += 32;
+        sc += 8;
+    }
+#else
+    for (int n = 0; n < 256; n += 128) {
+        for (int is = 0; is < 2; ++is) {
+            const float s0 = d * static_cast<float>(sc[is + 0]);
+            const float s2 = d * static_cast<float>(sc[is + 2]);
+            const float s4 = d * static_cast<float>(sc[is + 4]);
+            const float s6 = d * static_cast<float>(sc[is + 6]);
+            for (int k = 0; k < 16; ++k) {
+                const int l = is * 16 + k;
+                const int q1 = static_cast<int>((ql[l + 0] & 0x0Fu) | (((qh[l] >> 0u) & 3u) << 4u)) - 32;
+                const int q2 = static_cast<int>((ql[l + 32] & 0x0Fu) | (((qh[l] >> 2u) & 3u) << 4u)) - 32;
+                const int q3 = static_cast<int>((ql[l + 0] >> 4u) | (((qh[l] >> 4u) & 3u) << 4u)) - 32;
+                const int q4 = static_cast<int>((ql[l + 32] >> 4u) | (((qh[l] >> 6u) & 3u) << 4u)) - 32;
+                y[l + 0] = s0 * static_cast<float>(q1);
+                y[l + 32] = s2 * static_cast<float>(q2);
+                y[l + 64] = s4 * static_cast<float>(q3);
+                y[l + 96] = s6 * static_cast<float>(q4);
+            }
+        }
+        y += 128;
+        ql += 64;
+        qh += 32;
+        sc += 8;
+    }
+#endif
+}
+
+// Fast Zen 5 AVX-512F / AVX2 / safe-scalar IQ4_XS super-block dequantizer (256 elems, 136 bytes).
+inline void dequant_block_iq4_xs_fast(const uint8_t* block, float* out, const DequantSafeOptions& opts,
+                                      bool& had_nonfinite) noexcept {
+    const float d = safe_fp16_to_fp32_impl(strata::read_u16(block), opts, had_nonfinite);
+    const uint16_t scales_h = strata::read_u16(block + 2);
+    const uint8_t* scales_l = block + 4;
+    const uint8_t* qs = block + 8;
+    float* y = out;
+#if defined(__AVX2__)
+    const __m256i lut256 = _mm256_broadcastsi128_si256(
+        _mm_loadu_si128(reinterpret_cast<const __m128i*>(strata::kvalues_iq4nl)));
+    const __m256i mask256 = _mm256_set1_epi8(0x0F);
+    for (int ib = 0; ib < 8; ++ib) {
+        const int ls = ((scales_l[ib / 2] >> (4 * (ib % 2))) & 0x0F) | (((scales_h >> (2 * ib)) & 3) << 4);
+        const float dl = d * static_cast<float>(ls - 32);
+        const __m128i codes = _mm_loadu_si128(reinterpret_cast<const __m128i*>(qs));
+        const __m256i idx = _mm256_and_si256(
+            _mm256_inserti128_si256(_mm256_castsi128_si256(codes), _mm_srli_epi16(codes, 4), 1), mask256);
+        const __m256i vals = _mm256_shuffle_epi8(lut256, idx);
+        const __m128i lo_i8 = _mm256_castsi256_si128(vals);
+        const __m128i hi_i8 = _mm256_extracti128_si256(vals, 1);
+#if defined(__AVX512F__)
+        const __m512 scale = _mm512_set1_ps(dl);
+        _mm512_storeu_ps(y,      _mm512_mul_ps(scale, _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(lo_i8))));
+        _mm512_storeu_ps(y + 16, _mm512_mul_ps(scale, _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(hi_i8))));
+#else
+        const __m256 scale = _mm256_set1_ps(dl);
+        _mm256_storeu_ps(y,      _mm256_mul_ps(scale, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(lo_i8))));
+        _mm256_storeu_ps(y + 8,  _mm256_mul_ps(scale, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(lo_i8, 8)))));
+        _mm256_storeu_ps(y + 16, _mm256_mul_ps(scale, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(hi_i8))));
+        _mm256_storeu_ps(y + 24, _mm256_mul_ps(scale, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(hi_i8, 8)))));
+#endif
+        y += 32;
+        qs += 16;
+    }
+#else
+    for (int ib = 0; ib < 8; ++ib) {
+        const int ls = ((scales_l[ib / 2] >> (4 * (ib % 2))) & 0x0F) | (((scales_h >> (2 * ib)) & 3) << 4);
+        const float dl = d * static_cast<float>(ls - 32);
+        for (int j = 0; j < 16; ++j) {
+            y[j + 0] = dl * static_cast<float>(strata::kvalues_iq4nl[qs[j] & 0x0Fu]);
+            y[j + 16] = dl * static_cast<float>(strata::kvalues_iq4nl[qs[j] >> 4u]);
+        }
+        y += 32;
+        qs += 16;
+    }
+#endif
+}
+
 template <size_t BlockBytes, size_t BlockElems, size_t L2Dist, typename Fn>
 inline void dequant_blocks(const uint8_t* src, float* dst, size_t nblocks, Fn&& fn) noexcept {
     const uint8_t* sp = src;
@@ -496,13 +796,19 @@ DequantStatus dequantize_row_safe(int32_t ggml_type,
             dequant_blocks<110, 256, 6>(src, dst, nblocks, strata::dequantize_q3_K);
             break;
         case 12:  // Q4_K
-            dequant_blocks<144, 256, 6>(src, dst, nblocks, strata::dequantize_q4_K);
+            dequant_blocks<144, 256, 6>(src, dst, nblocks, [&](const uint8_t* s, float* d) {
+                dequant_block_q4_K_fast(s, d, opts, had_nonfinite);
+            });
             break;
         case 13:  // Q5_K
-            dequant_blocks<176, 256, 6>(src, dst, nblocks, strata::dequantize_q5_K);
+            dequant_blocks<176, 256, 6>(src, dst, nblocks, [&](const uint8_t* s, float* d) {
+                dequant_block_q5_K_fast(s, d, opts, had_nonfinite);
+            });
             break;
         case 14:  // Q6_K
-            dequant_blocks<210, 256, 6>(src, dst, nblocks, strata::dequantize_q6_K);
+            dequant_blocks<210, 256, 6>(src, dst, nblocks, [&](const uint8_t* s, float* d) {
+                dequant_block_q6_K_fast(s, d, opts, had_nonfinite);
+            });
             break;
         case 20:  // IQ4_NL
             dequant_blocks<18, 32, 8>(src, dst, nblocks, [&](const uint8_t* s, float* d) {
@@ -510,7 +816,9 @@ DequantStatus dequantize_row_safe(int32_t ggml_type,
             });
             break;
         case 23:  // IQ4_XS
-            dequant_blocks<136, 256, 6>(src, dst, nblocks, strata::dequantize_iq4_xs);
+            dequant_blocks<136, 256, 6>(src, dst, nblocks, [&](const uint8_t* s, float* d) {
+                dequant_block_iq4_xs_fast(s, d, opts, had_nonfinite);
+            });
             break;
         default:
             return DequantStatus::UnsupportedType;

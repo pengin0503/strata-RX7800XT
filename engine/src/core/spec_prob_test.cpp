@@ -437,6 +437,104 @@ int main() {
                    "proposal::rowkind all 4 kinds");
     }
 
+    // R46 Stream 6: bit-exact parity of O(n + qn) stack hash index in spec_verify_row
+    // against an O(n * qn) reference across full 64-entry supports, extreme int32_t IDs, and duplicate Q IDs.
+    {
+        auto ref_verify_row = [](const SpecP& P, int32_t d, const SpecQ& Q, float u_accept, float u_resid) -> SpecResult {
+            if (P.n <= 0 || P.id == nullptr || P.p == nullptr) return {-1, 0};
+            const int n = P.n < kSpecQEntries ? P.n : kSpecQEntries;
+            const double ua = detail::sanitize_spec_u(u_accept);
+            double pd = 0.0;
+            for (int i = 0; i < n; ++i) {
+                if (P.id[i] == d) { pd = detail::sanitize_spec_prob(P.p[i]); break; }
+            }
+            double qd = -1.0;
+            const int qn = (Q.n >= 0 && Q.id != nullptr && Q.q != nullptr)
+                               ? (Q.n < kSpecQEntries ? Q.n : kSpecQEntries)
+                               : -1;
+            if (qn >= 0) {
+                for (int i = 0; i < qn; ++i) {
+                    if (Q.id[i] == d) {
+                        const double qv = detail::sanitize_spec_prob(static_cast<double>(Q.q[i]));
+                        qd = qv > 0.0 ? qv : -1.0;
+                        break;
+                    }
+                }
+            }
+            const bool point = !(qd > 0.0);
+            if (pd > 0.0 && (point ? ua < pd : ua * qd < pd)) return {d, 1};
+            double w[kSpecQEntries];
+            double sum = 0.0;
+            for (int i = 0; i < n; ++i) {
+                const double pi = detail::sanitize_spec_prob(P.p[i]);
+                double wi = 0.0;
+                if (point) {
+                    wi = P.id[i] == d ? 0.0 : pi;
+                } else {
+                    double qi = 0.0;
+                    for (int j = 0; j < qn; ++j) {
+                        if (Q.id[j] == P.id[i]) {
+                            qi = detail::sanitize_spec_prob(static_cast<double>(Q.q[j]));
+                            break;
+                        }
+                    }
+                    wi = pi - qi;
+                    if (wi < 0.0) wi = 0.0;
+                }
+                w[i] = wi;
+                sum += wi;
+            }
+            if (!std::isfinite(sum) || !(sum > 0.0)) {
+                if (pd > 0.0) return {d, 1};
+                return {spec_sample(SpecP{P.id, P.p, n}, u_resid), 0};
+            }
+            return {spec_pick(SpecP{P.id, P.p, n}, w, sum, u_resid), 0};
+        };
+
+        std::mt19937_64 rng(0x524636ULL);
+        bool all_exact = true;
+        for (int trial = 0; trial < 2000; ++trial) {
+            const int pn = 1 + static_cast<int>(rng() % kSpecQEntries);
+            const int qn = (trial % 5 == 0) ? kSpecQEntries : (1 + static_cast<int>(rng() % kSpecQEntries));
+            int32_t pid[kSpecQEntries], qid[kSpecQEntries];
+            double pp[kSpecQEntries];
+            float qq[kSpecQEntries];
+            double psum = 0.0, qsum = 0.0;
+            for (int i = 0; i < pn; ++i) {
+                pid[i] = (i == 0 && (trial & 1)) ? std::numeric_limits<int32_t>::min()
+                       : (i == 1 && (trial & 2)) ? std::numeric_limits<int32_t>::max()
+                       : (i == 2 && (trial & 4)) ? -1
+                                                 : static_cast<int32_t>((rng() % 96) - 8);
+                pp[i] = 0.01 + static_cast<double>(rng() % 1000);
+                psum += pp[i];
+            }
+            for (int i = 0; i < pn; ++i) pp[i] /= psum;
+            for (int j = 0; j < qn; ++j) {
+                // Intentionally allow occasional duplicate Q IDs to verify first-match-wins parity.
+                qid[j] = (j < pn && (rng() & 1)) ? pid[j] : static_cast<int32_t>((rng() % 96) - 8);
+                qq[j] = 0.01f + static_cast<float>(rng() % 1000);
+                qsum += static_cast<double>(qq[j]);
+            }
+            for (int j = 0; j < qn; ++j) qq[j] = static_cast<float>(static_cast<double>(qq[j]) / qsum);
+
+            const SpecP P{pid, pp, pn};
+            const SpecQ Q{qid, qq, qn};
+            const int32_t d = qid[rng() % static_cast<size_t>(qn)];
+            const float ua = uni(rng);
+            const float ur = uni(rng);
+            const SpecResult got = spec_verify_row(P, d, Q, ua, ur);
+            const SpecResult exp = ref_verify_row(P, d, Q, ua, ur);
+            if (got.token != exp.token || got.accepted != exp.accepted) {
+                all_exact = false;
+                break;
+            }
+        }
+        ++g_cases;
+        if (!all_exact) ++g_fail;
+        std::printf("  %-4s spec_verify_row O(n+qn) stack hash bit-exact parity (2000 trials, up to 64x64)\n",
+                    all_exact ? "ok" : "FAIL");
+    }
+
     std::printf("spec_prob_test: %d cases, %d failed\n", g_cases, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

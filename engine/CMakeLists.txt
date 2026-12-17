@@ -278,6 +278,64 @@ if(STRATA_GFX1101_NIBBLE_MIRROR)
   add_compile_definitions(STRATA_HIP_NIBBLE_MIRROR=1)
 endif()
 option(STRATA_GFX1101_NIBBLE_PARITY "Build the standalone RX 7800 XT expert-slot parity probe (not engine support)" OFF)
+
+# RX 7800 XT (gfx1101) opt-in HIP prototype kernel switches (strictly default OFF).
+# Single-point wiring header: include/strata/kernels/rx7800xt_hip_optin_wiring.hpp
+# Prototypes live in ../tools/patches/hip_prototypes/*.cuh and are added to the include path only when enabled.
+option(STRATA_RX7800XT_D256_WMMA_FA "Opt-in: RX 7800 XT (gfx1101) D=256 Wave32 WMMA FlashAttention prototype" OFF)
+option(STRATA_RX7800XT_FRSPEC48K_MTP "Opt-in: RX 7800 XT (gfx1101) FR-Spec 48K MALL-resident MTP draft head prototype" OFF)
+option(STRATA_RX7800XT_GDN_SPECLA_BOLE "Opt-in: RX 7800 XT (gfx1101) GDN SpecLA + BOLE linear-attention prototype" OFF)
+option(STRATA_RX7800XT_GROUPED_WMMA_PREFILL "Opt-in: RX 7800 XT (gfx1101) Grouped Wave32 WMMA MoE prefill prototype" OFF)
+option(STRATA_RX7800XT_HC_FUSION_SAMPLE "Opt-in: RX 7800 XT (gfx1101) Hyper-Connection fusion + Wave32 sampler prototype" OFF)
+option(STRATA_RX7800XT_LINUX_ROCM_KFD_FASTPATH "Opt-in: RX 7800 XT (gfx1101) Linux ROCm KFD + MALL/DLC fast-path prototype" OFF)
+option(STRATA_RX7800XT_MALL_DLC_MOE "Opt-in: RX 7800 XT (gfx1101) MALL/DLC cache-policy MoE buffer-load prototype" OFF)
+option(STRATA_RX7800XT_OCTAVE_K3V4 "Opt-in: RX 7800 XT (gfx1101) Octave K3/V4 248-byte KV compression prototype" OFF)
+option(STRATA_RX7800XT_POOLED_QSA_INDEXER "Opt-in: RX 7800 XT (gfx1101) Pooled r=4 QSA sparse-attention indexer prototype" OFF)
+option(STRATA_RX7800XT_QSA_UDOT8_FA "Opt-in: RX 7800 XT (gfx1101) QSA v_dot8_u32_u4 Wave32 FlashAttention prototype" OFF)
+option(STRATA_RX7800XT_TURBOQUANT_POLAR_QJL "Opt-in: RX 7800 XT (gfx1101) TurboQuant PolarQuant + QJL KV prototype" OFF)
+option(STRATA_RX7800XT_GPU_AUTONOMOUS_DECODE "Opt-in: RX 7800 XT (gfx1101) GPU-autonomous zero-CPU-sync decode prototype" OFF)
+option(STRATA_QSA_VERIFY_FUSED "Opt-in: enable fused QSA verify path (default OFF)" OFF)
+option(STRATA_SPEC_SAMPLING_COUPLING "Opt-in: enable speculative sampling coupling (default OFF)" OFF)
+
+set(_strata_rx7800xt_optin_macros
+  STRATA_RX7800XT_D256_WMMA_FA
+  STRATA_RX7800XT_FRSPEC48K_MTP
+  STRATA_RX7800XT_GDN_SPECLA_BOLE
+  STRATA_RX7800XT_GROUPED_WMMA_PREFILL
+  STRATA_RX7800XT_HC_FUSION_SAMPLE
+  STRATA_RX7800XT_LINUX_ROCM_KFD_FASTPATH
+  STRATA_RX7800XT_MALL_DLC_MOE
+  STRATA_RX7800XT_OCTAVE_K3V4
+  STRATA_RX7800XT_POOLED_QSA_INDEXER
+  STRATA_RX7800XT_QSA_UDOT8_FA
+  STRATA_RX7800XT_TURBOQUANT_POLAR_QJL
+  STRATA_RX7800XT_GPU_AUTONOMOUS_DECODE
+)
+set(_strata_rx7800xt_any_optin OFF)
+set(_strata_rx7800xt_enabled_list "")
+foreach(_rx_opt IN LISTS _strata_rx7800xt_optin_macros)
+  if(${_rx_opt})
+    add_compile_definitions(${_rx_opt}=1)
+    set(_strata_rx7800xt_any_optin ON)
+    list(APPEND _strata_rx7800xt_enabled_list "${_rx_opt}")
+  else()
+    add_compile_definitions(${_rx_opt}=0)
+  endif()
+endforeach()
+if(_strata_rx7800xt_any_optin)
+  include_directories("${CMAKE_CURRENT_SOURCE_DIR}/../tools/patches/hip_prototypes")
+  message(STATUS "Strata: RX 7800 XT opt-in HIP prototypes enabled (${_strata_rx7800xt_enabled_list})")
+endif()
+if(STRATA_QSA_VERIFY_FUSED)
+  add_compile_definitions(STRATA_QSA_VERIFY_FUSED=1)
+else()
+  add_compile_definitions(STRATA_QSA_VERIFY_FUSED=0)
+endif()
+if(STRATA_SPEC_SAMPLING_COUPLING)
+  add_compile_definitions(STRATA_SPEC_SAMPLING_COUPLING=1)
+else()
+  add_compile_definitions(STRATA_SPEC_SAMPLING_COUPLING=0)
+endif()
 # Own-stack phase 2: the CPU expert pool's dot products, activation quantizers and the --mtp-q4 requantizer come from the Strata quant layer
 # (src/quant, no ggml-cpu in the pool) instead of ggml-cpu's type traits.  OFF keeps the ggml path, selectable for two releases.  Default ON on x86 (AVX /
 # AVX2 tiers) and on arm64 (the NEON tier: bit-exact against ggml-cpu's NEON dots, tests/quant/run_oracle.sh and pool_rows_bench on the Spark and the Mac,
@@ -1158,6 +1216,30 @@ if(STRATA_BUILD_TESTS)
       add_test(NAME ${_strata_pr_test} COMMAND ${_strata_pr_test} WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/..")
     endif()
   endforeach()
+  # R47 Stream A: RX 7800 XT (gfx1101) HIP opt-in wiring + ScriptGuard smoke test (C++20, no GPU)
+  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/rx7800xt_hip_optin_wiring_test.cpp" AND NOT TARGET rx7800xt_hip_optin_wiring_test)
+    add_executable(rx7800xt_hip_optin_wiring_test "tests/rx7800xt_hip_optin_wiring_test.cpp")
+    target_include_directories(rx7800xt_hip_optin_wiring_test PRIVATE
+      "${CMAKE_CURRENT_SOURCE_DIR}/include"
+    )
+    target_compile_features(rx7800xt_hip_optin_wiring_test PRIVATE cxx_std_20)
+    set_target_properties(rx7800xt_hip_optin_wiring_test PROPERTIES CXX_EXTENSIONS OFF)
+    target_compile_definitions(rx7800xt_hip_optin_wiring_test PRIVATE
+      $<$<BOOL:${WIN32}>:_CRT_SECURE_NO_WARNINGS>
+    )
+    target_compile_options(rx7800xt_hip_optin_wiring_test PRIVATE
+      "$<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CXX_COMPILER_ID:MSVC>>:/W4;/utf-8;/permissive->"
+      "$<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CXX_COMPILER_ID:Clang>,$<BOOL:${MSVC}>>:/W4;/utf-8>"
+      "$<$<AND:$<COMPILE_LANGUAGE:CXX>,$<NOT:$<BOOL:${MSVC}>>>:-Wall;-Wextra>"
+    )
+    if(STRATA_WERROR)
+      target_compile_options(rx7800xt_hip_optin_wiring_test PRIVATE
+        $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<BOOL:${MSVC}>>:/WX>
+        $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<NOT:$<BOOL:${MSVC}>>>:-Werror>
+      )
+    endif()
+    add_test(NAME rx7800xt_hip_optin_wiring_test COMMAND rx7800xt_hip_optin_wiring_test WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/..")
+  endif()
   # Breakthrough Phase B/C/E/F & Waves O-Y host C++17 tests in tests/core/
   set(_strata_wave_core_tests
     qsa_photon_residual_test

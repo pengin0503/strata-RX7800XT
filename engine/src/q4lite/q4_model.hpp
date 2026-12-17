@@ -13,6 +13,7 @@
 
 #include <cuda_runtime.h>
 
+#include <atomic>
 #include <cstdint>
 #include <cstdlib>
 #include <string>
@@ -70,15 +71,37 @@ struct Layer {
 
 // out[t][r] = W_row(r) . x_t for an S_K matrix.  N == 1 reads the packed copy of an S8_K matrix when the model built one (Ling's gemv_s8p1: aligned wide loads, bit-identical to gemv_sk).
 std::unordered_set<const uint8_t*>& s8f_skip();   // q4_model.cu
+// Lock-free atomic cache for STRATA_Q4_D_S8F and STRATA_Q4_D_WIN (refreshed on GpuModel::load() or explicit refresh;
+// zero per-projection std::getenv in gemv_dense, zero static-const getenv caching).
+inline std::atomic<uint8_t>& d_gemv_env_cache() noexcept {
+    static std::atomic<uint8_t> bits{0u};
+    return bits;
+}
+inline uint8_t d_gemv_env_refresh() noexcept {
+    const char* s8f = std::getenv("STRATA_Q4_D_S8F");
+    const char* win = std::getenv("STRATA_Q4_D_WIN");
+    const uint8_t s8f_bit = (!(s8f && s8f[0] == '0')) ? 2u : 0u;
+    const uint8_t win_mode = (win && win[0] == '0') ? 0u : ((win && win[0] == '1') ? 2u : 1u);
+    const uint8_t b = static_cast<uint8_t>(1u | s8f_bit | (win_mode << 2u));
+    d_gemv_env_cache().store(b, std::memory_order_release);
+    return b;
+}
+inline uint8_t d_gemv_env_bits() noexcept {
+    const uint8_t b = d_gemv_env_cache().load(std::memory_order_acquire);
+    return (b & 1u) != 0u ? b : d_gemv_env_refresh();
+}
 // STRATA_Q4_D_S8F (default on, 0 = off): the decode GEMVs read the file form of the S8_K matrices (no packed copy needed; q4_gemv.cu gemv_s8f)
-inline bool d_s8f_on() { const char* e = std::getenv("STRATA_Q4_D_S8F"); return !(e && e[0] == '0'); }   // default ON (STRATA_Q4_D_S8F=0 off): only matrices without a packed copy use it
+inline bool d_s8f_on() noexcept { return (d_gemv_env_bits() & 2u) != 0u; }   // default ON (STRATA_Q4_D_S8F=0 off): only matrices without a packed copy use it
 // STRATA_Q4_D_WIN=1: windows of 5..16 tokens (a speculative verify of K up to 15 drafts) run on the same GEMV as 1..4 (the per-token arithmetic is identical for every N) instead of Ling's generic gemv_sk
 inline bool g_win_gemv = false;   // set by the engine while it builds / runs a verify window (STRATA_Q4_D_WIN=0 keeps Ling's generic GEMV for windows of 5..16)
-inline int d_gemv_nmax() { const char* e = std::getenv("STRATA_Q4_D_WIN"); const int on = (e && e[0] == '0') ? 0 : ((e && e[0] == '1') ? 2 : 1); return (on == 2 || (on == 1 && g_win_gemv)) ? 16 : 4; }
+inline int d_gemv_nmax() noexcept {
+    const int on = static_cast<int>((d_gemv_env_bits() >> 2u) & 3u);
+    return (on == 2 || (on == 1 && g_win_gemv)) ? 16 : 4;
+}
 inline void gemv_dense(const DevMat& m, const float* x, int N, float* out, int out_stride, cudaStream_t s) {
     const int nmax = d_gemv_nmax();
     if (N <= nmax && m.qp && m.ep) gpu::gemv_s8_split(m.qp, m.ep, m.rows, m.cols, x, N, out, out_stride, s);
-    else if (N <= nmax && m.code == 8 && m.p && (m.cols & 255) == 0 && d_s8f_on() && !(N <= 4 && s8f_skip().count(m.p))) gpu::gemv_s8f(m.p, m.rows, m.cols, x, N, out, out_stride, s);
+    else if (N <= nmax && m.code == 8 && m.p && (m.cols & 255) == 0 && d_s8f_on() && !(N <= 4 && !s8f_skip().empty() && s8f_skip().count(m.p))) gpu::gemv_s8f(m.p, m.rows, m.cols, x, N, out, out_stride, s);
     else if (N > 1 && gpu::g_dense_tc_min_n > 0 && N >= gpu::g_dense_tc_min_n && gpu::dense_gemm(m.p, m.code, m.rows, m.cols, m.qp, m.ep, x, N, out, out_stride, s)) return;   // prefill batches: tensor cores (q4_prefill.hpp)
     else ling32::gpu::gemv_sk(m.p, m.code, m.rows, m.cols, x, false, N, out, out_stride, false, s);
 }

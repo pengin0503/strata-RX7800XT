@@ -101,23 +101,43 @@ std::vector<std::pair<int32_t, int32_t>> rank_learned_profile(int64_t n_layers, 
             if (pr == INT64_MAX) pr = (int64_t) r;
         }
     }
-    std::vector<int64_t> order(n);
-    for (size_t i = 0; i < n; ++i) order[i] = (int64_t) i;
-    auto res = [&](int64_t i) { return (size_t) i < resident.size() && resident[(size_t) i] != 0; };
-    auto ht = [&](int64_t i) {
-        if ((size_t) i >= heat.size()) return 0.0;
-        const double v = heat[(size_t) i];
-        return std::isfinite(v) ? v : -std::numeric_limits<double>::infinity();
+    const bool lfu_guard = expert_cache_lfu_guard_enabled();
+    const double pin_min = lfu_guard ? static_cast<double>(expert_cache_lfu_pin_threshold()) : 0.0;
+    struct ProfileSortKey {
+        uint8_t tier;
+        double heat;
+        int64_t prior;
+        int32_t layer;
+        int32_t expert;
     };
-    std::stable_sort(order.begin(), order.end(), [&](int64_t a, int64_t b) {
-        if (res(a) != res(b)) return res(a);
-        if (ht(a) != ht(b)) return ht(a) > ht(b);
-        if (prior_rank[(size_t) a] != prior_rank[(size_t) b]) return prior_rank[(size_t) a] < prior_rank[(size_t) b];
-        return a < b;
+    std::vector<ProfileSortKey> keys;
+    keys.reserve(n);
+    for (int64_t l = 0; l < n_layers; ++l) {
+        const size_t row = (size_t) l * (size_t) n_expert;
+        for (int64_t e = 0; e < n_expert; ++e) {
+            const size_t idx = row + (size_t) e;
+            const bool is_res = idx < resident.size() && resident[idx] != 0;
+            double h = 0.0;
+            if (idx < heat.size()) {
+                const double v = heat[idx];
+                h = std::isfinite(v) ? v : -std::numeric_limits<double>::infinity();
+            }
+            const uint8_t tier = lfu_guard
+                                     ? (h >= pin_min ? 2u : ((is_res && h > 0.0) ? 1u : 0u))
+                                     : (is_res ? 1u : 0u);
+            keys.push_back(ProfileSortKey{tier, h, prior_rank[idx], (int32_t) l, (int32_t) e});
+        }
+    }
+    std::sort(keys.begin(), keys.end(), [](const ProfileSortKey& a, const ProfileSortKey& b) {
+        if (a.tier != b.tier) return a.tier > b.tier;
+        if (a.heat != b.heat) return a.heat > b.heat;
+        if (a.prior != b.prior) return a.prior < b.prior;
+        if (a.layer != b.layer) return a.layer < b.layer;
+        return a.expert < b.expert;
     });
-    std::vector<std::pair<int32_t, int32_t>> ranked(n);
-    for (size_t r = 0; r < n; ++r)
-        ranked[r] = {(int32_t) (order[r] / n_expert), (int32_t) (order[r] % n_expert)};
+    std::vector<std::pair<int32_t, int32_t>> ranked;
+    ranked.reserve(n);
+    for (const auto& k : keys) ranked.emplace_back(k.layer, k.expert);
     return ranked;
 }
 
@@ -351,8 +371,10 @@ void ExpertCache::release_segmented() {
 
 int64_t ExpertCache::mapped_bytes() const {
     if (segs_.empty()) return base_ != nullptr ? full_bytes() : 0;
-    int64_t b = 0;
     const size_t limit = std::min<size_t>((size_t) std::max<int64_t>(0, mapped_segs_), seg_size_.size());
+    if (limit == 0) return 0;
+    if (seg_ > 0) return static_cast<int64_t>(limit - 1) * seg_ + seg_size_[limit - 1];
+    int64_t b = 0;
     for (size_t i = 0; i < limit; ++i) b += seg_size_[i];
     return b;
 }
@@ -376,8 +398,18 @@ bool ExpertCache::shrink(int64_t keep_bytes, std::string& err) {
 #else
     const Vmm& v = vmm();
     const int64_t clamped_keep = keep_bytes > 0 ? keep_bytes : 0;
-    int64_t keep = 0, at = 0;   // the segments [0, keep) hold the first keep_bytes
-    while (keep < (int64_t) segs_.size() && at < clamped_keep) at += seg_size_[(size_t) keep++];
+    const int64_t n_segs = (int64_t) segs_.size();
+    int64_t keep = 0;   // the segments [0, keep) hold the first keep_bytes
+    if (clamped_keep > 0) {
+        if (seg_ > 0) {
+            const int64_t q = clamped_keep / seg_;
+            const int64_t r = clamped_keep % seg_;
+            keep = (q >= n_segs) ? n_segs : std::min<int64_t>(n_segs, q + (r > 0 ? 1 : 0));
+        } else {
+            int64_t at = 0;
+            while (keep < n_segs && at < clamped_keep) at += seg_size_[(size_t) keep++];
+        }
+    }
     if (keep >= mapped_segs_) return true;
     if (cudaDeviceSynchronize() != cudaSuccess) {
         err = std::string("the device failed before the cache shrank: ") + cudaGetErrorString(cudaGetLastError());

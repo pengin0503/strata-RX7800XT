@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include "q4_env.hpp"
 
 namespace strata::q4lite {
@@ -18,6 +19,8 @@ namespace {
 
 constexpr int S = 128;       // head dim == the kernels' compile-time state size
 constexpr int kWarp = 32;    // reduction width (the kernels below only need a power of two <= 32)
+constexpr int kWarpsPerBlock = S / kWarp;
+static_assert(kWarpsPerBlock == 4, "S / kWarp must equal 4 for aligned float4 LDS partial loads");
 constexpr float kEps = 1e-6f;
 
 #if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && (!defined(__AMDGCN_WAVEFRONT_SIZE) || __AMDGCN_WAVEFRONT_SIZE == 32) && \
@@ -28,12 +31,13 @@ constexpr float kEps = 1e-6f;
 #define STRATA_Q4_GDN_DPP_W32 0
 #endif
 
+// Zero-fill DPP XOR shuffle (bound_ctrl=true, old=0) so inactive lanes contribute 0.0f in sum reductions.
 template <int M>
 __device__ __forceinline__ float gdn_shfl_xor_f32(float v) {
 #if STRATA_Q4_GDN_DPP_W32
     const int x = __float_as_int(v);
     if constexpr (M == 16) return __int_as_float(__builtin_amdgcn_permlanex16(x, x, 0x76543210u, 0xfedcba98u, false, false));
-    else return __int_as_float(__builtin_amdgcn_update_dpp(x, x, 0x160 | M, 0xF, 0xF, false));
+    else return __int_as_float(__builtin_amdgcn_update_dpp(0, x, 0x160 | M, 0xF, 0xF, true));
 #elif defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN_WAVEFRONT_SIZE) && (__AMDGCN_WAVEFRONT_SIZE == 64)
     return __shfl_xor(v, M, 32);
 #else
@@ -50,6 +54,18 @@ __device__ __forceinline__ float gdn_w32_reduce_sum(float v) {
     return v;
 }
 
+__device__ __forceinline__ float4 gdn_load_f4_safe(const float* __restrict__ p) {
+    if ((reinterpret_cast<uintptr_t>(p) & 15u) == 0u) {
+        return *reinterpret_cast<const float4*>(p);
+    }
+    return make_float4(p[0], p[1], p[2], p[3]);
+}
+
+__device__ __forceinline__ float gdn_sum_part4(const float* __restrict__ part) {
+    const float4 pv = *reinterpret_cast<const float4*>(part);
+    return ((pv.x + pv.y) + pv.z) + pv.w;
+}
+
 // ssm_a = -exp(A_log)
 __global__ void __launch_bounds__(128, 4) ssm_a_kernel(const float* __restrict__ A_log, float* __restrict__ out, int n) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -64,6 +80,30 @@ __global__ void __launch_bounds__(32, 8) gates_decode_w32_kernel(const float* __
     const float sp = v > 20.0f ? v : log1pf(expf(v));
     gate[h] = sp * ssm_a[h];
     beta[h] = 1.0f / (1.0f + expf(-b[h]));
+}
+
+__global__ void __launch_bounds__(128, 4) gates_hv32_vec4_kernel(const float* __restrict__ a, const float* __restrict__ b, const float* __restrict__ dt,
+                                                                 const float* __restrict__ ssm_a, float* __restrict__ gate, float* __restrict__ beta, int total4) {
+    const int i4 = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i4 >= total4) return;
+    const int h4 = i4 & 7;
+    const float4 av = reinterpret_cast<const float4*>(a)[i4];
+    const float4 bv = reinterpret_cast<const float4*>(b)[i4];
+    const float4 dtv = reinterpret_cast<const float4*>(dt)[h4];
+    const float4 sav = reinterpret_cast<const float4*>(ssm_a)[h4];
+    auto eval_gate = [](float a_val, float dt_val, float sa_val) -> float {
+        const float v = a_val + dt_val;
+        const float sp = v > 20.0f ? v : log1pf(expf(v));
+        return sp * sa_val;
+    };
+    auto eval_beta = [](float b_val) -> float {
+        return 1.0f / (1.0f + expf(-b_val));
+    };
+    reinterpret_cast<float4*>(gate)[i4] = make_float4(
+        eval_gate(av.x, dtv.x, sav.x), eval_gate(av.y, dtv.y, sav.y),
+        eval_gate(av.z, dtv.z, sav.z), eval_gate(av.w, dtv.w, sav.w));
+    reinterpret_cast<float4*>(beta)[i4] = make_float4(
+        eval_beta(bv.x), eval_beta(bv.y), eval_beta(bv.z), eval_beta(bv.w));
 }
 
 __global__ void __launch_bounds__(128, 4) gates_hv32_kernel(const float* __restrict__ a, const float* __restrict__ b, const float* __restrict__ dt,
@@ -93,16 +133,24 @@ __global__ void __launch_bounds__(128, 4) gates_kernel(const float* __restrict__
 // History is read, NOT written (conv_hist_kernel does that after every block has read it).
 __global__ void __launch_bounds__(S, 4) conv_l2_kernel(const float* __restrict__ hist, const float* __restrict__ qkv, const float* __restrict__ w,
                                                     float* __restrict__ h, int C, int qk_heads, float eps) {
-    __shared__ __align__(16) float part[S / kWarp];
+    __shared__ alignas(16) float part[kWarpsPerBlock];
     const int t = blockIdx.x;
     const int c = blockIdx.y * S + threadIdx.x;
     float x[4];
+    if (t >= 3) {
+        const size_t base = (size_t) (t - 3) * C + c;
+        x[0] = qkv[base];
+        x[1] = qkv[base + (size_t) C];
+        x[2] = qkv[base + (size_t) 2 * C];
+        x[3] = qkv[base + (size_t) 3 * C];
+    } else {
 #pragma unroll
-    for (int k = 0; k < 4; ++k) {
-        const int j = t - 3 + k;   // index into the new inputs; negative: the history (j + 3 is its slot)
-        x[k] = j >= 0 ? qkv[(size_t) j * C + c] : hist[(size_t) c * 3 + (j + 3)];
+        for (int k = 0; k < 4; ++k) {
+            const int j = t - 3 + k;   // index into the new inputs; negative: the history (j + 3 is its slot)
+            x[k] = j >= 0 ? qkv[(size_t) j * C + c] : hist[(size_t) c * 3 + (j + 3)];
+        }
     }
-    const float4 wv = reinterpret_cast<const float4*>(w)[c];
+    const float4 wv = gdn_load_f4_safe(w + (size_t) c * 4);
     const float sum = x[0] * wv.x + x[1] * wv.y + x[2] * wv.z + x[3] * wv.w;
     float y = sum / (1.0f + expf(-sum));
     if ((int) blockIdx.y < qk_heads) {
@@ -110,9 +158,7 @@ __global__ void __launch_bounds__(S, 4) conv_l2_kernel(const float* __restrict__
         sq = gdn_w32_reduce_sum(sq);
         if ((threadIdx.x & (kWarp - 1)) == 0) part[threadIdx.x >> 5] = sq;
         STRATA_HIP_LDS_BARRIER();
-        float ss = 0.0f;
-#pragma unroll
-        for (int i = 0; i < S / kWarp; ++i) ss += part[i];
+        const float ss = gdn_sum_part4(part);
         y *= rsqrtf(ss + eps);
     }
     h[(size_t) t * C + c] = y;
@@ -121,25 +167,33 @@ __global__ void __launch_bounds__(S, 4) conv_l2_kernel(const float* __restrict__
 // Opt-in temporal-tiled conv_l2 kernel (STRATA_Q4_CONV_TILE=8|16|32|64, default 0=OFF).
 // Each block processes CONV_TILE consecutive tokens using a 4-tap sliding register window
 // so qkv is read once per token instead of 4x (target 16K prefill: 373 ms -> ~85 ms, dKLD=0.0).
-// Loop bounds and (blockIdx.y < qk_heads) are block-uniform so all __syncthreads() are safe.
+// Loop bounds and (blockIdx.y < qk_heads) are block-uniform so all barriers are safe.
 template <int CONV_TILE>
 __global__ void __launch_bounds__(S, 4) conv_l2_temporal_tiled_kernel(
     const float* __restrict__ hist, const float* __restrict__ qkv, const float* __restrict__ w,
     float* __restrict__ h, int N, int C, int qk_heads, float eps) {
-    __shared__ __align__(16) float part[2][S / kWarp];
+    __shared__ alignas(16) float part[2][kWarpsPerBlock];
     const int t0 = (int) blockIdx.x * CONV_TILE;
     const int t_end = t0 + CONV_TILE < N ? t0 + CONV_TILE : N;
     const int c = (int) blockIdx.y * S + (int) threadIdx.x;
 
-    const float4 wv = reinterpret_cast<const float4*>(w)[c];
+    const float4 wv = gdn_load_f4_safe(w + (size_t) c * 4);
     const float w0 = wv.x, w1 = wv.y, w2 = wv.z, w3 = wv.w;
 
-    auto load_at = [&](int j) -> float {
-        return j >= 0 ? qkv[(size_t) j * C + c] : hist[(size_t) c * 3 + (j + 3)];
-    };
-    float x0 = load_at(t0 - 3);
-    float x1 = load_at(t0 - 2);
-    float x2 = load_at(t0 - 1);
+    float x0, x1, x2;
+    if (t0 >= 3) {
+        const size_t base = (size_t) (t0 - 3) * C + c;
+        x0 = qkv[base];
+        x1 = qkv[base + (size_t) C];
+        x2 = qkv[base + (size_t) 2 * C];
+    } else {
+        auto load_at = [&](int j) -> float {
+            return j >= 0 ? qkv[(size_t) j * C + c] : hist[(size_t) c * 3 + (j + 3)];
+        };
+        x0 = load_at(t0 - 3);
+        x1 = load_at(t0 - 2);
+        x2 = load_at(t0 - 1);
+    }
 
     const bool do_l2 = ((int) blockIdx.y < qk_heads);
     int parity = 0;
@@ -156,9 +210,7 @@ __global__ void __launch_bounds__(S, 4) conv_l2_temporal_tiled_kernel(
             sq = gdn_w32_reduce_sum(sq);
             if ((threadIdx.x & (kWarp - 1)) == 0) part[parity][threadIdx.x >> 5] = sq;
             STRATA_HIP_LDS_BARRIER();
-            float ss = 0.0f;
-#pragma unroll
-            for (int i = 0; i < S / kWarp; ++i) ss += part[parity][i];
+            const float ss = gdn_sum_part4(part[parity]);
             y *= rsqrtf(ss + eps);
         }
         h[(size_t) t * C + c] = y;
@@ -182,18 +234,19 @@ __global__ void __launch_bounds__(128, 4) conv_hist_kernel(float* __restrict__ h
 // y[r] = oc[r] * rsqrt(mean(oc[r]^2) + eps) * gamma * sigmoid(z[r]) for rows of S (one block of S threads per row)
 __global__ void __launch_bounds__(S, 4) out_norm_kernel(const float* __restrict__ oc, const float* __restrict__ z, const float* __restrict__ gamma,
                                                      float* __restrict__ y, float eps) {
-    __shared__ __align__(16) float part[S / kWarp];
+    __shared__ alignas(16) float part[kWarpsPerBlock];
     const size_t row = blockIdx.x;
-    const float o = oc[row * S + threadIdx.x];
+    const size_t idx = row * S + threadIdx.x;
+    const float o = oc[idx];
+    // Issue z and gamma VMEM loads before the LDS-only barrier so they overlap with Wave32 DPP reduction.
+    const float zz = z[idx];
+    const float g = gamma[threadIdx.x];
     float sq = o * o;
     sq = gdn_w32_reduce_sum(sq);
     if ((threadIdx.x & (kWarp - 1)) == 0) part[threadIdx.x >> 5] = sq;
     STRATA_HIP_LDS_BARRIER();
-    float ss = 0.0f;
-#pragma unroll
-    for (int i = 0; i < S / kWarp; ++i) ss += part[i];
-    const float zz = z[row * S + threadIdx.x];
-    y[row * S + threadIdx.x] = o * rsqrtf(ss / (float) S + eps) * gamma[threadIdx.x] * (1.0f / (1.0f + expf(-zz)));
+    const float ss = gdn_sum_part4(part);
+    y[idx] = o * rsqrtf(ss * (1.0f / (float) S) + eps) * g * (1.0f / (1.0f + expf(-zz)));
 }
 
 bool fail(std::string& err, const char* what) {
@@ -215,12 +268,20 @@ bool shape_ok(const GdnShape& s, std::string& err) {
     return true;
 }
 inline size_t al16(size_t x) { return (x + 15) & ~size_t(15); }
+inline bool is_al16(const void* p) { return (reinterpret_cast<uintptr_t>(p) & 15u) == 0u; }
 
 void gates(const GdnShape& s, const GdnWeights& w, const float* a, const float* b, float* gate, float* beta, int N, cudaStream_t st) {
     const int total = N * s.hv;
     if (s.hv == 32) {
         if (N == 1) {
             gates_decode_w32_kernel<<<1, 32, 0, st>>>(a, b, w.dt_bias, w.ssm_a, gate, beta);
+            return;
+        }
+        if (total >= 128 && (total & 3) == 0 &&
+            is_al16(a) && is_al16(b) && is_al16(w.dt_bias) && is_al16(w.ssm_a) && is_al16(gate) && is_al16(beta)) {
+            const int total4 = total >> 2;
+            const int blk = total4 < 128 ? total4 : 128;
+            gates_hv32_vec4_kernel<<<(total4 + blk - 1) / blk, blk, 0, st>>>(a, b, w.dt_bias, w.ssm_a, gate, beta, total4);
             return;
         }
         const int blk = total < 128 ? total : 128;

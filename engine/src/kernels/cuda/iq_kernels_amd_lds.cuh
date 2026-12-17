@@ -91,7 +91,7 @@ __global__ void STRATA_AMD_EXP_BOUNDS native_gu_amd_kernel(const unsigned long l
         (is_up ? up : gate)[(size_t) e * L.n_ff + (is_up ? row - (int) L.n_ff : row)] = v;
     };
     if constexpr (MODE == 1) {
-        __shared__ __align__(16) float s_w64[4][2];
+        __shared__ alignas(16) float s_w64[4][2];
         const int lane = threadIdx.x & 63, rslot = threadIdx.x >> 6, row = blockIdx.x * 4 + rslot;
         const bool valid = row < nrow;
         const uint8_t* wr = valid ? wrow(row) : nullptr;
@@ -142,7 +142,7 @@ __global__ void STRATA_AMD_EXP_BOUNDS native_down_amd_kernel(const unsigned long
     const int e0 = grp_start[g], e1 = grp_start[g + 1];
     const int nrow = (int) L.n_embd;
     if constexpr (MODE == 1) {
-        __shared__ __align__(16) float s_w64[4][2];
+        __shared__ alignas(16) float s_w64[4][2];
         const int lane = threadIdx.x & 63, rslot = threadIdx.x >> 6, r = blockIdx.x * 4 + rslot;
         const bool valid = r < nrow;
         const uint8_t* wr = valid ? (blob + L.down_off + (size_t) r * L.d_row) : nullptr;
@@ -199,28 +199,18 @@ template<> struct GridOf<40> { using T = uint32_t; static constexpr int N = 1; _
 // SG = 1 (mode 6): the signs without byte-SIMD ops, which gfx906 lacks (strata_vcmpne4 / strata_vsub4 unpack to
 // ~12 word ops each).  m = the sign nibble as 0x00/0xff bytes; (g ^ m) is g or -g-1 per byte, so
 // dp4a(g ^ m, u) - dp4a(m, u) = sum(s g u) exactly - the same integers, the same floats.
-// Streaming quantized weight-payload nontemporal loads on AMD HIP (bypasses 64 MiB MALL on RX 7800 XT
-// so expert sweeps do not evict hot KV cache / block_q8_1 activations / grids / scales; bit-exact, Delta-KLD = 0.0).
+// MALL-preserving cached quantized weight loads on AMD HIP (RX 7800 XT gfx1101, 64 MiB MALL):
+// avoids nontemporal cache-bypass regression (-10% to -13% tg128 on RDNA 3);
+// uses single 32-bit cached load when 4-byte aligned, bit-exact (Delta-KLD = 0.0).
 __device__ __forceinline__ uint32_t iq_amd_nt_b2(const void* x, int i32) {
-#if defined(__HIP_PLATFORM_AMD__) && defined(__HIP_DEVICE_COMPILE__)
     const uint8_t* p = static_cast<const uint8_t*>(x) + static_cast<size_t>(i32) * 4u;
     if ((reinterpret_cast<uintptr_t>(p) & 3u) == 0u) {
-        return __builtin_nontemporal_load(reinterpret_cast<const uint32_t*>(p));
+        return *reinterpret_cast<const uint32_t*>(p);
     }
-    const uint16_t* p16 = reinterpret_cast<const uint16_t*>(p);
-    const uint32_t lo = __builtin_nontemporal_load(p16 + 0);
-    const uint32_t hi = __builtin_nontemporal_load(p16 + 1);
-    return lo | (hi << 16);
-#else
     return static_cast<uint32_t>(get_int_b2(x, i32));
-#endif
 }
 __device__ __forceinline__ uint8_t iq_amd_nt_u8(const uint8_t* p) {
-#if defined(__HIP_PLATFORM_AMD__) && defined(__HIP_DEVICE_COMPILE__)
-    return __builtin_nontemporal_load(p);
-#else
     return *p;
-#endif
 }
 
 __device__ __forceinline__ int nib_mask(uint32_t n) {
@@ -234,8 +224,9 @@ template<int SG> struct DotG<22, SG> { __device__ static __forceinline__ float f
     const uint32_t qs_u32 = iq_amd_nt_b2(bq2->qs, iqs / 2);
     const int qh = static_cast<int>(iq_amd_nt_u8(&bq2->qh[iqs / 2]));
     const uint32_t signs_u32 = iq_amd_nt_b2(bq2->qs, QK_K / 32 + iqs / 2);
-    const int ls0 = bq2->scales[iqs / 2] & 0x0F;
-    const int ls1 = bq2->scales[iqs / 2] >> 4;
+    const uint8_t sc = bq2->scales[iqs / 2];
+    const int ls0 = sc & 0x0F;
+    const int ls1 = sc >> 4;
     int sumi0 = 0, sumi1 = 0;
 #pragma unroll
     for (int l0 = 0; l0 < 8; l0 += 2) {
@@ -386,8 +377,9 @@ template<int SG> struct DotG<17, SG> { __device__ static __forceinline__ float f
     const block_iq2_xs* bq2 = (const block_iq2_xs*) vbq + kbx;
     const int2 q2_packed = make_int2(static_cast<int>(iq_amd_nt_b2(bq2->qs, iqs + 0)), static_cast<int>(iq_amd_nt_b2(bq2->qs, iqs + 1)));
     const uint16_t* q2 = (const uint16_t*) &q2_packed;
-    const int ls0 = bq2->scales[iqs / 2] & 0x0F;
-    const int ls1 = bq2->scales[iqs / 2] >> 4;
+    const uint8_t sc = bq2->scales[iqs / 2];
+    const int ls0 = sc & 0x0F;
+    const int ls1 = sc >> 4;
     int sumi0 = 0, sumi1 = 0;
 #pragma unroll
     for (int l0 = 0; l0 < 8; l0 += 2) {

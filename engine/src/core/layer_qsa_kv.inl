@@ -120,6 +120,7 @@ bool g_kv_elastic = false;
 int64_t g_kv_elastic_init = 16384;
 #include "layer_qsa_kv_grow.inl"
 std::vector<std::unique_ptr<ElasticPool>> g_pools;
+std::atomic<uint64_t> g_kv_elastic_grow_epoch{0};
 
 #if defined(STRATA_USE_HIP) && defined(__linux__)
 bool swift_kv_init_enabled(const char* opt, const ModelGeometry& g) {
@@ -170,7 +171,12 @@ bool qsa_kv_elastic_grow(int64_t cells, const std::function<strata::core::VmmChu
     KvInitStream st_stream;
     for (auto& p : g_pools)
         if (!pool_grow(*p, cells, take, st_stream.s)) return false;
-    if (st_stream.sync()) return true;
+    if (st_stream.sync()) {
+        // VMM virtual base pointers stay fixed across physical chunk maps, keeping
+        // TokenGraph pointer signatures valid while tracking completed grow epochs.
+        g_kv_elastic_grow_epoch.fetch_add(1, std::memory_order_relaxed);
+        return true;
+    }
     for (auto& p : g_pools) p->frontier.clear();
     return false;
 }
@@ -179,6 +185,7 @@ int64_t qsa_kv_elastic_shrink(int64_t cells, const std::function<void(strata::co
     if (G == 0) return 0;
     int64_t n = 0;
     for (auto& p : g_pools) n += pool_shrink(*p, cells, G, give);
+    if (n > 0) g_kv_elastic_grow_epoch.fetch_add(1, std::memory_order_relaxed);
     return n;
 }
 uint64_t qsa_kv_elastic_mapped_bytes() {
@@ -341,7 +348,10 @@ static uint64_t qsa_state_init_impl(const ModelGeometry& g, int64_t max_cells, v
             return 0;
         }
 #if defined(STRATA_USE_HIP) && defined(__linux__)
-        if (full_qsa && swift_kv_init_enabled(std::getenv("STRATA_SWIFT_KV_FRONTIER"), g)) pool_start_frontier(*pool);
+        if (full_qsa && (kv_grow_tight_enabled() || swift_kv_init_enabled(std::getenv("STRATA_SWIFT_KV_FRONTIER"), g)))
+            pool_start_frontier(*pool);
+#else
+        if (full_qsa && kv_grow_tight_enabled()) pool_start_frontier(*pool);
 #endif
         if (!pool_grow(*pool, g_kv_elastic_init, [] { return (strata::core::VmmChunk) 0; }, init_stream.s)) {
             std::fprintf(stderr, "strata: the elastic K/V could not reserve or map its pools\n");
@@ -606,10 +616,13 @@ void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream) {
     const QsaShapes s = qsa_shapes(g);
     cudaStream_t cs = (cudaStream_t) stream;
     // an elastic state zeroes what is mapped (the rest is zeroed when it is mapped)
-    const int64_t live_slots = (st.kv_elastic >= 0 && (size_t) st.kv_elastic < g_pools.size())
+    const bool is_elastic = (st.kv_elastic >= 0 && (size_t) st.kv_elastic < g_pools.size());
+    const int64_t live_slots = is_elastic
                                    ? pool_slots_mapped(*g_pools[(size_t) st.kv_elastic])
                                    : st.n_slots;
-    const size_t rows = (size_t) live_slots * s.n_head_kv * s.page_size;
+    const uint64_t slot_rows = (uint64_t) s.n_head_kv * (uint64_t) s.page_size;
+    const uint64_t scale_row = (uint64_t) (s.head_dim / strata::kernels::KV_Q8_GROUP) * 2u;
+    const uint64_t q4_row = strata::kernels::kv_q4_bytes_per_head((int) s.head_dim);
     bool coalesce = false;
 #if defined(STRATA_USE_HIP) && defined(__linux__)
     coalesce = st.kv_mode == 0 && st.idx_pooled_rows > 0 &&
@@ -617,26 +630,39 @@ void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream) {
 #endif
     size_t cleared_kv = 0, cleared_index = 0;
     if (st.kv_hybrid) {
-        cudaMemsetAsync(st.k_q, 0, rows * s.head_dim, cs);
-        cudaMemsetAsync(st.k_scale, 0, rows * (s.head_dim / strata::kernels::KV_Q8_GROUP) * 2, cs);
-        cudaMemsetAsync(st.v_q4, 0, rows * strata::kernels::kv_q4_bytes_per_head((int) s.head_dim), cs);
+        const size_t kq_bytes = kv_active_copy_bytes(live_slots, st.n_slots, slot_rows * (uint64_t) s.head_dim);
+        const size_t ks_bytes = kv_active_copy_bytes(live_slots, st.n_slots, slot_rows * scale_row);
+        const size_t vq_bytes = kv_active_copy_bytes(live_slots, st.n_slots, slot_rows * q4_row);
+        if (kq_bytes > 0) cudaMemsetAsync(st.k_q, 0, kq_bytes, cs);
+        if (ks_bytes > 0) cudaMemsetAsync(st.k_scale, 0, ks_bytes, cs);
+        if (vq_bytes > 0) cudaMemsetAsync(st.v_q4, 0, vq_bytes, cs);
     } else if (st.kv_q4) {
-        cudaMemsetAsync(st.k_q4, 0, rows * strata::kernels::kv_q4_bytes_per_head((int) s.head_dim), cs);
-        cudaMemsetAsync(st.v_q4, 0, rows * strata::kernels::kv_q4_bytes_per_head((int) s.head_dim), cs);
+        const size_t q4_bytes = kv_active_copy_bytes(live_slots, st.n_slots, slot_rows * q4_row);
+        if (q4_bytes > 0) {
+            cudaMemsetAsync(st.k_q4, 0, q4_bytes, cs);
+            cudaMemsetAsync(st.v_q4, 0, q4_bytes, cs);
+        }
     } else if (st.kv_int8) {
-        cudaMemsetAsync(st.k_q, 0, rows * s.head_dim, cs);
-        cudaMemsetAsync(st.v_q, 0, rows * s.head_dim, cs);
-        cudaMemsetAsync(st.k_scale, 0, rows * (s.head_dim / strata::kernels::KV_Q8_GROUP) * 2, cs);
-        cudaMemsetAsync(st.v_scale, 0, rows * (s.head_dim / strata::kernels::KV_Q8_GROUP) * 2, cs);
+        const size_t q8_bytes = kv_active_copy_bytes(live_slots, st.n_slots, slot_rows * (uint64_t) s.head_dim);
+        const size_t sc_bytes = kv_active_copy_bytes(live_slots, st.n_slots, slot_rows * scale_row);
+        if (q8_bytes > 0) {
+            cudaMemsetAsync(st.k_q, 0, q8_bytes, cs);
+            cudaMemsetAsync(st.v_q, 0, q8_bytes, cs);
+        }
+        if (sc_bytes > 0) {
+            cudaMemsetAsync(st.k_scale, 0, sc_bytes, cs);
+            cudaMemsetAsync(st.v_scale, 0, sc_bytes, cs);
+        }
     } else {
-        const size_t bytes = rows * s.head_dim * sizeof(uint16_t);
+        const size_t bytes = kv_active_copy_bytes(live_slots, st.n_slots,
+                                                  slot_rows * (uint64_t) s.head_dim * sizeof(uint16_t));
         size_t span = 0;
-        if (coalesce && st.kv_elastic < 0 &&
+        if (bytes > 0 && coalesce && st.kv_elastic < 0 &&
             kv_clear_range((uintptr_t) st.k_pool, bytes, (uintptr_t) st.v_pool, bytes, span)) {
             if (cudaMemsetAsync(st.k_pool, 0, span, cs) == cudaSuccess) cleared_kv = span;
             else (void) cudaGetLastError();
         }
-        if (!cleared_kv) {
+        if (bytes > 0 && !cleared_kv) {
             cudaMemsetAsync(st.k_pool, 0, bytes, cs);
             cudaMemsetAsync(st.v_pool, 0, bytes, cs);
         }
@@ -648,9 +674,18 @@ void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream) {
     if (st.idx_pooled_rows > 0) {
         const size_t tail = (size_t) (s.idx_block - 1) * s.idx_dim * sizeof(float);
         const size_t dead = (size_t) s.idx_dim * sizeof(float);
-        const size_t pooled = (size_t) st.idx_pooled_rows * s.idx_dim * sizeof(float);
+        int64_t active_pooled_rows = st.idx_pooled_rows;
+        if (is_elastic && kv_grow_tight_enabled() && s.idx_block > 0 && s.page_size > 0) {
+            const int64_t live_cells = (live_slots > INT64_MAX / s.page_size)
+                                           ? INT64_MAX
+                                           : std::max<int64_t>(0, live_slots) * s.page_size;
+            active_pooled_rows = std::min<int64_t>(st.idx_pooled_rows, live_cells / s.idx_block + 2);
+        }
+        const size_t pooled = kv_active_copy_bytes(active_pooled_rows, st.idx_pooled_rows,
+                                                   (uint64_t) s.idx_dim * sizeof(float));
         size_t prefix = 0, span = 0;
-        if (coalesce && st.idx_pooled == st.idx_pooled_allocation && st.idx_pooled_allocation_bytes == pooled &&
+        if (coalesce && active_pooled_rows == st.idx_pooled_rows &&
+            st.idx_pooled == st.idx_pooled_allocation && st.idx_pooled_allocation_bytes == pooled &&
             kv_clear_range((uintptr_t) st.idx_tail, tail, (uintptr_t) st.idx_dead, dead, prefix) &&
             kv_clear_range((uintptr_t) st.idx_tail, prefix, (uintptr_t) st.idx_pooled, pooled, span)) {
             if (cudaMemsetAsync(st.idx_tail, 0, span, cs) == cudaSuccess) cleared_index = span;
@@ -659,7 +694,7 @@ void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream) {
         if (!cleared_index) {
             cudaMemsetAsync(st.idx_tail, 0, tail, cs);
             cudaMemsetAsync(st.idx_dead, 0, dead, cs);
-            cudaMemsetAsync(st.idx_pooled, 0, pooled, cs);
+            if (pooled > 0) cudaMemsetAsync(st.idx_pooled, 0, pooled, cs);
         }
     }
     if (cleared_kv || cleared_index) {

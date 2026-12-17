@@ -8,10 +8,12 @@
 #include <cuda_fp16.h>
 
 #include <algorithm>
+#include <cerrno>
 #include <cfloat>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <limits>
 
 // AMD only (kda_chunk_seq2_kernel): prevents VGPR-spilling load hoisting across unrolled steps.
 #if defined(STRATA_USE_HIP)
@@ -228,7 +230,7 @@ __global__ void __launch_bounds__(256, 2) moe_combine_norm_kernel(float* __restr
         xv[n] = v;
         ss += v * v;
     }
-    __shared__ float part[32];
+    __shared__ alignas(16) float part[32];
     ss = warp_sum(ss);
     if ((threadIdx.x & 31) == 0) part[threadIdx.x >> 5] = ss;
     l32_lds_barrier();
@@ -259,8 +261,8 @@ __global__ void __launch_bounds__(256, 4) argmax_kernel(const float* __restrict_
     int bi = 0;
     for (int i = threadIdx.x; i < V; i += blockDim.x)
         if (r[i] > bv) { bv = r[i]; bi = i; }
-    __shared__ float sv[32];
-    __shared__ int si[32];
+    __shared__ alignas(16) float sv[32];
+    __shared__ alignas(16) int si[32];
     warp_argmax(bv, bi);
     if ((threadIdx.x & 31) == 0) { sv[threadIdx.x >> 5] = bv; si[threadIdx.x >> 5] = bi; }
     l32_lds_barrier();
@@ -291,15 +293,28 @@ void kda_step_fused(float* S, const float* proj, int ps, const float* qw, const 
     else { std::fprintf(stderr, "ling32: KDA head dim %d is not built (64, 128)\n", hd); std::abort(); }
 }
 
+static int l32_parse_env_int(const char* name, int fallback) {
+    const char* e = std::getenv(name);
+    if (!e || !e[0]) return fallback;
+    errno = 0;
+    char* endp = nullptr;
+    const long v = std::strtol(e, &endp, 10);
+    if (errno != 0 || endp == e || *endp != '\0' ||
+        v < std::numeric_limits<int>::min() || v > std::numeric_limits<int>::max()) {
+        return fallback;
+    }
+    return static_cast<int>(v);
+}
+
 int g_kda_chunk_force = 0;
 // the two-threads-per-column chunk walk (kda_chunk_seq2_kernel): on by default on AMD, where the one-thread form spills; STRATA_L32_KDA_SEQ2=0 / 1 forces it off / on
 static bool kda_seq2_on() {
-    if (const char* e = std::getenv("STRATA_L32_KDA_SEQ2")) return std::atoi(e) != 0;
 #if defined(STRATA_USE_HIP)
-    return true;
+    constexpr int kDefault = 1;
 #else
-    return false;
+    constexpr int kDefault = 0;
 #endif
+    return l32_parse_env_int("STRATA_L32_KDA_SEQ2", kDefault) != 0;
 }
 
 void kda_step(float* S, const float* qn, const float* kn, const float* vc, const float* f_raw, int fs, const float* g_raw, int gs, const float* beta_raw, const float* A_log,
@@ -455,13 +470,12 @@ int g_alflb_ref = 0;   // 1: always the one-warp reference kernel (tests)
 // the lookahead lists (top_n > 8) on the parallel kernel: +5% decode on an R9700 (HIP), -1.3..-2% on an RTX 5090 (CUDA, same ids; the one-block kernel competes with the main stream there), so it defaults
 // on for HIP only; STRATA_L32_ALFLB_LOOKAHEAD=0/1 overrides
 static int alflb_look_default() {
-    const char* e = std::getenv("STRATA_L32_ALFLB_LOOKAHEAD");
-    if (e && e[0]) return std::atoi(e) != 0;
 #if defined(STRATA_USE_HIP)
-    return 1;
+    constexpr int kDefault = 1;
 #else
-    return 0;
+    constexpr int kDefault = 0;
 #endif
+    return l32_parse_env_int("STRATA_L32_ALFLB_LOOKAHEAD", kDefault) != 0 ? 1 : 0;
 }
 int g_alflb_look = alflb_look_default();
 
@@ -539,8 +553,7 @@ void moe_experts_fused(const uint8_t* sec4, const ExpertDesc* desc, int layer_ba
         sms[dev & 63].store(n, std::memory_order_relaxed);
     }
     const int units = top_k * ((2 * I + 6 * L32_FUSED_R - 1) / (6 * L32_FUSED_R)) + top_k * ((D + 6 * L32_FUSED_R - 1) / (6 * L32_FUSED_R));
-    const char* e = std::getenv("L32_FUSED_BLK");
-    const int mult = std::clamp(e ? std::atoi(e) : 4, 1, 64);
+    const int mult = std::clamp(l32_parse_env_int("L32_FUSED_BLK", 4), 1, 64);
     const int blocks = std::max(1, std::min(units, mult * n));
     moe_experts_fused_kernel<<<blocks, 192, 0, s>>>(sec4, desc, layer_base, idx, top_k, D, I, act_in, lim, post_silu ? 1 : 0, gu, ye, ctr, slab_ptrs);
 }

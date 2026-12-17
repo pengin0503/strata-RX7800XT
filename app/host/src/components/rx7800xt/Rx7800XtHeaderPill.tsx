@@ -98,7 +98,6 @@ function sameHealth(a: Rx7800XtHealth | null, b: Rx7800XtHealth): boolean {
     && a.sdmaInflight === b.sdmaInflight
     && a.tMemC === b.tMemC
     && a.jpyPer1MOut === b.jpyPer1MOut
-    && a.updatedAt === b.updatedAt
   );
 }
 

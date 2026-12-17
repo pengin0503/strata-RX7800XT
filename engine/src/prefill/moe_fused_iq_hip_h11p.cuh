@@ -50,37 +50,37 @@ __device__ __forceinline__ nh_h16 nh_ld(const _Float16* p) {
     return __builtin_bit_cast(nh_h16, t);
 }
 
-// Non-temporal streaming loads for large IQ3_XXS / IQ3_S expert weight payloads (qs + signs) on gfx1101.
-// Preserves 2-byte GGUF block alignment safety (BS = 98 / 110) with zero UB while bypassing L0/L1/MALL
-// so activations, block scales (d/qh/scales), and iq3xxs_grid stay hot in cache during 16K-32K MoE prefill.
-__device__ __forceinline__ uint32_t nh_nt_ld32(const uint8_t* p) {
+// MALL-preserving cached loads for IQ3_XXS / IQ3_S expert weight payloads (qs + signs) on gfx1101.
+// Preserves 2-byte GGUF block alignment safety (BS = 98 / 110) with zero UB while keeping
+// expert weights eligible for GL1/GL2/MALL (64 MiB) reuse across routed prefill tiles.
+__device__ __forceinline__ uint32_t nh_cached_ld32(const uint8_t* p) {
 #if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
     if (((uintptr_t) p & 3u) == 0u) {
-        return __builtin_nontemporal_load(reinterpret_cast<const uint32_t*>(p));
+        return *reinterpret_cast<const uint32_t*>(p);
     }
     const uint16_t* p16 = reinterpret_cast<const uint16_t*>(p);
-    const uint32_t lo = __builtin_nontemporal_load(p16);
-    const uint32_t hi = __builtin_nontemporal_load(p16 + 1);
+    const uint32_t lo = p16[0];
+    const uint32_t hi = p16[1];
     return lo | (hi << 16);
 #else
     return ld32(p);
 #endif
 }
-__device__ __forceinline__ uint2 nh_nt_ld64(const uint8_t* p) {
+__device__ __forceinline__ uint2 nh_cached_ld64(const uint8_t* p) {
 #if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
     const uintptr_t a = (uintptr_t) p;
     if ((a & 7u) == 0u) {
-        const uint64_t v = __builtin_nontemporal_load(reinterpret_cast<const uint64_t*>(p));
+        const uint64_t v = *reinterpret_cast<const uint64_t*>(p);
         return make_uint2((uint32_t) v, (uint32_t) (v >> 32));
     }
     if ((a & 3u) == 0u) {
         const uint32_t* p32 = reinterpret_cast<const uint32_t*>(p);
-        return make_uint2(__builtin_nontemporal_load(p32), __builtin_nontemporal_load(p32 + 1));
+        return make_uint2(p32[0], p32[1]);
     }
-    // 2-byte aligned (a % 4 == 2): p + 2 is 4-byte aligned -> 3 aligned NT loads instead of 4.
-    const uint32_t h0 = __builtin_nontemporal_load(reinterpret_cast<const uint16_t*>(p));
-    const uint32_t mid = __builtin_nontemporal_load(reinterpret_cast<const uint32_t*>(p + 2));
-    const uint32_t h3 = __builtin_nontemporal_load(reinterpret_cast<const uint16_t*>(p + 6));
+    // 2-byte aligned (a % 4 == 2): p + 2 is 4-byte aligned -> 3 aligned cached loads instead of 4.
+    const uint32_t h0 = *reinterpret_cast<const uint16_t*>(p);
+    const uint32_t mid = *reinterpret_cast<const uint32_t*>(p + 2);
+    const uint32_t h3 = *reinterpret_cast<const uint16_t*>(p + 6);
     return make_uint2(h0 | (mid << 16), (mid >> 16) | (h3 << 16));
 #else
     return ld64(p);
@@ -95,18 +95,18 @@ __device__ __forceinline__ void nh_load_unit(const uint8_t* bp, int ib, uint32_t
         else
             h11p_iq3_wide_unit<T == T_IQ3_S>(bp, ib, w);
     } else if constexpr (T == T_IQ3_XXS) {
-        // Stream qs (64B) + signs (32B) non-temporally; keep block scale d cached in L1/L2/MALL.
-        const uint2 q01 = nh_nt_ld64(bp + 2 + 8 * ib);
+        // Load qs (64B) + signs (32B) via MALL-preserving cached loads; keep block scale d cached in L1/L2/MALL.
+        const uint2 q01 = nh_cached_ld64(bp + 2 + 8 * ib);
         w[0] = q01.x;
         w[1] = q01.y;
-        w[2] = nh_nt_ld32(bp + 66 + 4 * ib);
+        w[2] = nh_cached_ld32(bp + 66 + 4 * ib);
         w[3] = ld16(bp);
     } else if constexpr (T == T_IQ3_S) {
-        // Stream qs (64B) + signs (32B) non-temporally; keep d, qh, and scales cached in L1/L2/MALL.
-        const uint2 q01 = nh_nt_ld64(bp + 2 + 8 * ib);
+        // Load qs (64B) + signs (32B) via MALL-preserving cached loads; keep d, qh, and scales cached in L1/L2/MALL.
+        const uint2 q01 = nh_cached_ld64(bp + 2 + 8 * ib);
         w[0] = q01.x;
         w[1] = q01.y;
-        w[2] = nh_nt_ld32(bp + 74 + 4 * ib);
+        w[2] = nh_cached_ld32(bp + 74 + 4 * ib);
         w[3] = ld16(bp) | ((uint32_t) bp[66 + ib] << 16) |
                ((uint32_t) ((bp[106 + ib / 2] >> (4 * (ib & 1))) & 15) << 24);
     } else {
@@ -246,6 +246,8 @@ native_h11p_kernel(const Batch b, const NativeGeom geo, const Tables tb, const _
     __shared__ __align__(16) int spp[kMaxBatch + 1];
     static_assert(sizeof(smem) + sizeof(sgrid) + sizeof(ssign) + sizeof(spp) <= 65536u,
                   "native_h11p_kernel LDS exceeds gfx1101 64 KiB/CU budget");
+    const int ne = b.e1 - b.e0;
+    if (ne <= 0 || ne > kMaxBatch) return;
     const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
     const int wm = wave & 3, wn = wave >> 2, l16 = lane & 15, hi = lane >> 4;
     if constexpr (grid_bytes(WT) > 0) {
@@ -264,8 +266,6 @@ native_h11p_kernel(const Batch b, const NativeGeom geo, const Tables tb, const _
     if constexpr (SGN > 1) {
         for (int i = tid; i < SGN; i += NTH) ssign[i] = sign_entry(i, SGN == 128);
     }
-    const int ne = b.e1 - b.e0;
-    if (ne <= 0 || ne > kMaxBatch) return;
     if constexpr (PAIR_PREFIX) {
         if (tid == 0) spp[0] = 0;
         if (tid < ne) spp[tid + 1] = h11p_local_pair_prefix(tb.cnt, b.e0, b.e0 + tid);
@@ -289,6 +289,7 @@ native_h11p_kernel(const Batch b, const NativeGeom geo, const Tables tb, const _
     STRATA_HIP_LDS_BARRIER();
     const int ur = tid >> 1, uj = tid & 1;
     const int nwork = spp[ne] * NFB;
+    if (nwork <= (int) blockIdx.x) return;
     constexpr bool GU256 = (WT != T_Q2_0 && WT != T_Q8_0 && WT != T_NVFP4 && WT != T_IQ4_NL && WT != T_Q5_0 && WT != T_Q5_1);
     for (int w = blockIdx.x; w < nwork; w += gridDim.x) {
         const int p = w / NFB, fb = w % NFB;
@@ -300,6 +301,7 @@ native_h11p_kernel(const Batch b, const NativeGeom geo, const Tables tb, const _
         const int t = tb.ts[b.e0 + lo] + 2 * (p - spp[lo]);
         const int2 tl = tb.tiles[t];
         const int e = tl.x, row0 = tl.y, nrows = min(TP, tb.off[e + 1] - row0);
+        if (nrows <= 0) continue;
         const uint8_t* blob = b.blob[e - b.e0];
         float t_gate = 1.0f, t_up = 1.0f, t_down = 1.0f;
         if constexpr (WT == T_NVFP4) {

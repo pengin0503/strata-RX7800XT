@@ -30,6 +30,8 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
+#include <climits>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -40,13 +42,29 @@
 namespace strata::kernels {
 namespace {
 
+inline int vk_parse_env_int(const char* name, int def) noexcept {
+    const char* v = std::getenv(name);
+    if (v == nullptr || v[0] == '\0') return def;
+    errno = 0;
+    char* end = nullptr;
+    const long parsed = std::strtol(v, &end, 10);
+    if (end == v) return def;
+    if (errno == ERANGE || parsed > INT_MAX) return INT_MAX;
+    if (parsed < INT_MIN) return INT_MIN;
+    return static_cast<int>(parsed);
+}
 inline bool env_eq1(const char* name) {
     const char* v = std::getenv(name);
     return v != nullptr && v[0] == '1' && v[1] == '\0';
 }
 inline int env_tristate(const char* name) {
     const char* v = std::getenv(name);
-    return v != nullptr ? (std::atoi(v) != 0 ? 1 : 0) : -1;
+    if (v == nullptr) return -1;
+    errno = 0;
+    char* end = nullptr;
+    const long parsed = std::strtol(v, &end, 10);
+    if (end == v) return 0;
+    return parsed != 0 ? 1 : 0;
 }
 
 void check(const char* what) {
@@ -104,47 +122,19 @@ __device__ __forceinline__ int vk_warp_scan_inclusive_i32(int v, int lane) {
 #define STRATA_VK_LAUNCH_BOUNDS(MAX_T, MIN_B) __launch_bounds__((MAX_T))
 #endif
 
-#if defined(__HIP_PLATFORM_AMD__) && defined(__HIP_DEVICE_COMPILE__)
-#if defined(__has_builtin)
-#if __has_builtin(__builtin_nontemporal_load)
-#define STRATA_VK_HAS_NT_LOAD 1
-#endif
-#endif
-#endif
-#ifndef STRATA_VK_HAS_NT_LOAD
-#define STRATA_VK_HAS_NT_LOAD 0
-#endif
-
-#if STRATA_VK_HAS_NT_LOAD
-using vk_u32x4 = uint32_t __attribute__((ext_vector_type(4)));
-#endif
-
+// RDNA3 (gfx1101): MALL-preserving cached loads (__ldg) to avoid Infinity Cache bypass regressions.
 template <typename T>
 __device__ __forceinline__ T vk_nt_load(const T* ptr) {
-#if STRATA_VK_HAS_NT_LOAD
-    return __builtin_nontemporal_load(ptr);
-#else
     return __ldg(ptr);
-#endif
 }
 
 template <>
 __device__ __forceinline__ uint4 vk_nt_load<uint4>(const uint4* ptr) {
-#if STRATA_VK_HAS_NT_LOAD
-    const vk_u32x4 v = __builtin_nontemporal_load(reinterpret_cast<const vk_u32x4*>(ptr));
-    return make_uint4(v[0], v[1], v[2], v[3]);
-#else
     return __ldg(ptr);
-#endif
 }
 
 __device__ __forceinline__ float vk_nt_load_half_f32(const __half* ptr) {
-#if STRATA_VK_HAS_NT_LOAD
-    const uint16_t bits = __builtin_nontemporal_load(reinterpret_cast<const uint16_t*>(ptr));
-    return __half2float(__ushort_as_half(bits));
-#else
     return __half2float(__ldg(ptr));
-#endif
 }
 
 }  // namespace
@@ -511,10 +501,10 @@ __device__ __forceinline__ void resident_plan_common(const int32_t* __restrict__
                                                      const float* weights) {
     constexpr int NW = NT / 32;
     static_assert(!MaskGroups || (!Swift && NT == swift_resident::kMaxEntries));
-    __shared__ __align__(16) uint32_t membership[MaskGroups ? swift_resident::kMaskWords : 1];
-    __shared__ __align__(16) int32_t s_ids[NT];
-    __shared__ __align__(16) int32_t s_excl[NT];
-    __shared__ __align__(16) int32_t s_wsum[NW];
+    __shared__ alignas(16) uint32_t membership[MaskGroups ? swift_resident::kMaskWords : 1];
+    __shared__ alignas(16) int32_t s_ids[NT];
+    __shared__ alignas(16) int32_t s_excl[NT];
+    __shared__ alignas(16) int32_t s_wsum[NW];
     __shared__ int s_bad;
     const int tid = threadIdx.x;
     if constexpr (AllResident || MaskGroups) {
@@ -689,8 +679,8 @@ template <int NT>
 __global__ void __launch_bounds__(NT) route_tail_renorm_kernel(const int32_t* __restrict__ ids, float* __restrict__ w,
                                                                const int32_t* __restrict__ res, int n_tok, int k,
                                                                int n_expert, int tail_rank) {
-    __shared__ __align__(16) int32_t s_ids[NT];
-    __shared__ __align__(16) uint8_t s_skip[NT];
+    __shared__ alignas(16) int32_t s_ids[NT];
+    __shared__ alignas(16) uint8_t s_skip[NT];
     const int tid = threadIdx.x;
     const int n = n_tok * k;
 
@@ -718,17 +708,27 @@ __global__ void __launch_bounds__(NT) route_tail_renorm_kernel(const int32_t* __
     STRATA_HIP_LDS_BARRIER();
 
     if (tid < n_tok) {
+        float* const row_w = w + tid * k;
+        const uint8_t* const row_skip = s_skip + tid * k;
+        float w_reg[32];
+        const bool use_reg = (k <= 32);
         float orig_sum = 0.0f;
         float kept_sum = 0.0f;
         for (int r = 0; r < k; ++r) {
-            const float wr = w[tid * k + r];
+            const float wr = row_w[r];
+            if (use_reg) w_reg[r] = wr;
             orig_sum += wr;
-            if (!s_skip[tid * k + r]) kept_sum += wr;
+            if (!row_skip[r]) kept_sum += wr;
         }
         if (kept_sum > 0.0f && kept_sum < orig_sum) {
             const float scale = orig_sum / kept_sum;
             for (int r = 0; r < k; ++r) {
-                w[tid * k + r] = s_skip[tid * k + r] ? 0.0f : (w[tid * k + r] * scale);
+                if (row_skip[r]) {
+                    row_w[r] = 0.0f;
+                } else {
+                    const float wr = use_reg ? w_reg[r] : row_w[r];
+                    row_w[r] = wr * scale;
+                }
             }
         }
     }
@@ -744,17 +744,26 @@ __global__ void __launch_bounds__(32) route_cold_dynamic_topk_kernel(int32_t* __
     if (t >= n_tok || k <= 0 || k > 32 || max_cold_drops <= 0) return;
     int32_t* row_ids = ids + t * k;
     float* row_w = w + t * k;
+    // Single global read pass into VGPRs (eliminates O(allowed * k) redundant global reads of ids, w, res).
+    int32_t l_ids[32];
+    float l_w[32];
+    uint32_t active_mask = 0u;
+    uint32_t cold_mask = 0u;
     float orig_sum = 0.0f;
     int active = 0;
     for (int r = 0; r < k; ++r) {
         const int32_t eid = row_ids[r];
         const float wr = row_w[r];
+        l_ids[r] = eid;
+        l_w[r] = wr;
         if (eid >= 0 && eid < n_expert && wr > 0.0f) {
             orig_sum += wr;
             ++active;
+            active_mask |= (1u << r);
+            if (res[eid] < 0) cold_mask |= (1u << r);   // VRAM-resident hot experts (res[eid] >= 0) are NEVER pruned
         }
     }
-    if (orig_sum <= 0.0f || active <= min_active_experts) return;
+    if (orig_sum <= 0.0f || active <= min_active_experts || cold_mask == 0u) return;
     const int allowed = (active - min_active_experts) < max_cold_drops ? (active - min_active_experts) : max_cold_drops;
     const float thresh_abs = weight_threshold * orig_sum;
     uint32_t dropped_mask = 0u;
@@ -763,13 +772,12 @@ __global__ void __launch_bounds__(32) route_cold_dynamic_topk_kernel(int32_t* __
         int best_r = -1;
         float best_w = 0.0f;
         int32_t best_id = 0;
+        const uint32_t cand_mask = cold_mask & ~dropped_mask;
         for (int r = 0; r < k; ++r) {
-            if ((dropped_mask >> r) & 1u) continue;
-            const int32_t eid = row_ids[r];
-            if (eid < 0 || eid >= n_expert) continue;
-            if (res[eid] >= 0) continue;   // VRAM-resident hot expert: NEVER prune
-            const float wr = row_w[r];
-            if (wr <= 0.0f || wr >= thresh_abs) continue;
+            if (((cand_mask >> r) & 1u) == 0u) continue;
+            const float wr = l_w[r];
+            if (wr >= thresh_abs) continue;
+            const int32_t eid = l_ids[r];
             if (best_r < 0 || wr < best_w || (wr == best_w && eid < best_id)) {
                 best_r = r;
                 best_w = wr;
@@ -786,15 +794,16 @@ __global__ void __launch_bounds__(32) route_cold_dynamic_topk_kernel(int32_t* __
         if ((dropped_mask >> r) & 1u) {
             row_ids[r] = -1;
             row_w[r] = 0.0f;
-        } else if (row_ids[r] >= 0 && row_ids[r] < n_expert && row_w[r] > 0.0f) {
-            kept_sum += row_w[r];
+        } else if ((active_mask >> r) & 1u) {
+            kept_sum += l_w[r];
         }
     }
     if (kept_sum > 0.0f) {
         const float scale = orig_sum / kept_sum;
+        const uint32_t kept_mask = active_mask & ~dropped_mask;
         for (int r = 0; r < k; ++r) {
-            if (!((dropped_mask >> r) & 1u) && row_ids[r] >= 0 && row_ids[r] < n_expert && row_w[r] > 0.0f) {
-                row_w[r] *= scale;
+            if ((kept_mask >> r) & 1u) {
+                row_w[r] = l_w[r] * scale;
             }
         }
     }
@@ -1040,8 +1049,7 @@ __global__ void __launch_bounds__(128, 4) swift_mall_cold_kernel(
 
 namespace {
 inline int env_l2_pf_blocks() {
-    const char* s = std::getenv("STRATA_L2_PF_BLOCKS");
-    return s != nullptr ? std::max(1, std::min(std::atoi(s), 64)) : 8;
+    return std::max(1, std::min(vk_parse_env_int("STRATA_L2_PF_BLOCKS", 8), 64));
 }
 }  // namespace
 
@@ -1066,8 +1074,7 @@ void l2_prefetch_ranges(const L2PrefetchSet& set, void* stream) {
     if (total == 0) return;
     const unsigned blocks = (unsigned) env_l2_pf_blocks();
 #if defined(__HIPCC__)
-    const char* l2_pf_str = std::getenv("STRATA_L2_PF");
-    const int l2_pf_mode = l2_pf_str != nullptr ? std::atoi(l2_pf_str) : 0;
+    const int l2_pf_mode = vk_parse_env_int("STRATA_L2_PF", 0);
     if (l2_pf_mode == 2) {
         l2_prefetch_coalesced_kernel<<<blocks, 128, 0, (cudaStream_t) stream>>>(s);
         check("l2_prefetch_ranges");
@@ -1246,8 +1253,7 @@ bool pdl_launch_ok(const void* kernel, cudaStream_t stream) {
     // every node the next captured node will depend on is a kernel (CUDA allows a programmatic edge only between two
     // kernel nodes): never after a memcpy, memset, host or event node.  A join of branches gives several kernels, a
     // programmatic edge from each; STRATA_DF_PDL=2 allows a single predecessor only.
-    const char* pdl_env = std::getenv("STRATA_DF_PDL");
-    const int mode = pdl_env ? std::atoi(pdl_env) : 1;
+    const int mode = vk_parse_env_int("STRATA_DF_PDL", 1);
     cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
     const cudaGraphNode_t* deps = nullptr;
     const cudaGraphEdgeData* edges = nullptr;

@@ -105,8 +105,7 @@ uint32_t hc_resolve_env_flags() {
         int dev = 0;
         if (cudaGetDevice(&dev) == cudaSuccess && hc_dev_is_warp32(dev)) flags |= kHcEnvWave32;
     }
-    const char* d_hc = std::getenv("STRATA_Q4_D_HC");
-    if (d_hc && d_hc[0] == '1') flags |= kHcEnvTwoLaunch;
+    if (env_starts_one("STRATA_Q4_D_HC")) flags |= kHcEnvTwoLaunch;
 #else
     const char* d_hc = std::getenv("STRATA_Q4_D_HC");
     if (d_hc && d_hc[0] == '0') {

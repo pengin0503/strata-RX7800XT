@@ -37,7 +37,7 @@ template <int O>
 __device__ __forceinline__ int wshfl_xor_i32(int v) {
 #if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
     if constexpr (O == 16) return __builtin_amdgcn_permlanex16(v, v, 0x76543210u, 0xfedcba98u, false, false);
-    else return __builtin_amdgcn_update_dpp(v, v, 0x160 | O, 0xF, 0xF, false);
+    else return __builtin_amdgcn_update_dpp(v, v, 0x160 | O, 0xF, 0xF, true);
 #else
     return __shfl_xor_sync(kQ36WarpFullMask, v, O, 32);
 #endif
@@ -181,7 +181,7 @@ __device__ __forceinline__ void q8_row_dot(const uint8_t* __restrict__ w, const 
 
 /// y[c][row] = W[row] . x[c], NC columns, 8 rows (warps) per 256-thread block.
 template <int NC, int NJ, bool PK>
-__global__ void __launch_bounds__(256) k_q8_rows(const uint8_t* __restrict__ w, const half* __restrict__ dpl,
+__global__ void __launch_bounds__(256, 2) k_q8_rows(const uint8_t* __restrict__ w, const half* __restrict__ dpl,
                                                  const QB* __restrict__ x, float* __restrict__ y, int nb, int n_out) {
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int stride = gridDim.x * (blockDim.x >> 5);   // a grid-stride loop over the rows (see launch_q8_rows)
@@ -214,10 +214,11 @@ inline void launch_q8_rows(const void* w, const half* dpl, const void* x, float*
 /// block, warp w computing gate row and up row 32 b + w, then warp 0 applying native_swiglu_quantize_q8_1_kernel's body to
 /// the 32 pairs.  Column c of the h image is at hq + c * (n_out / 32).  n_out % 32 == 0.
 template <int NC, int NJ, bool PK>
-__global__ void __launch_bounds__(1024) k_sh_gu(const uint8_t* __restrict__ wg, const half* __restrict__ dg, const uint8_t* __restrict__ wu,
+__global__ void __launch_bounds__(1024, 1) k_sh_gu(const uint8_t* __restrict__ wg, const half* __restrict__ dg, const uint8_t* __restrict__ wu,
                                                 const half* __restrict__ du, const QB* __restrict__ x, QB* __restrict__ hq,
                                                 int nb, int n_out) {
-    __shared__ float g[NC][32], u[NC][32];
+    __shared__ alignas(16) float g[NC][32];
+    __shared__ alignas(16) float u[NC][32];
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int row = (blockIdx.x << 5) + warp;
     float rg[NC], ru[NC];
@@ -246,8 +247,8 @@ __global__ void __launch_bounds__(1024) k_sh_gu(const uint8_t* __restrict__ wg, 
 }
 
 /// k_add_rms (x += y; h = rms(x) * w, one block of 256 per row) and the q8_1 image of h in the same launch.
-__global__ void __launch_bounds__(256) k_add_rms_q(float* x, const float* y, const float* w, float* h, QB* hq, int n, float eps) {
-    __shared__ float sh[256];
+__global__ void __launch_bounds__(256, 4) k_add_rms_q(float* x, const float* y, const float* w, float* h, QB* hq, int n, float eps) {
+    __shared__ alignas(16) float sh[256];
     if (n <= 0) return;
     float* xr = x + (size_t) blockIdx.x * n;
     const float* yr = y + (size_t) blockIdx.x * n;
@@ -277,12 +278,12 @@ __global__ void __launch_bounds__(256) k_add_rms_q(float* x, const float* y, con
 /// (the elements' loads in parallel), the squares summed per old thread (element t, t + 256, ... in order) and the
 /// 256-wide tree as before: the same bits.  x += sum_k w_k part_k (+ gate * shared); h = rms(x) * wn; with hq the q8_1
 /// image of h as well (the next layer's input).
-__global__ void __launch_bounds__(1024) k_moe_out_small(float* x, const float* parts, const int32_t* prow, const float* wts,
+__global__ void __launch_bounds__(1024, 1) k_moe_out_small(float* x, const float* parts, const int32_t* prow, const float* wts,
                                                         int K_, const float* shared, const float* sgate, int sg_stride,
                                                         const float* wn, float* h, int n, float eps, QB* hq = nullptr) {
-    __shared__ float vv[2048];
-    __shared__ float sh[256];
-    __shared__ const float* pk[16];
+    __shared__ alignas(16) float vv[2048];
+    __shared__ alignas(16) float sh[256];
+    __shared__ alignas(16) const float* pk[16];
     if (K_ <= 0 || K_ > 16 || n <= 0 || n > 2048) return;
     const int t = blockIdx.x;
     float* xr = x + (size_t) t * n;
@@ -364,10 +365,10 @@ __device__ __forceinline__ void group_small_body(const int32_t* ids_src, int n_e
 /// parallel instead of one thread walking all the experts; the same group / entry arrays.  HY: only the entries whose
 /// expert has a VRAM slot (slot_of >= 0), the group's blob at blobs + slot * blob.
 template <bool HY>
-__global__ void __launch_bounds__(64) k_group_small(const int32_t* ids, int n_ent, int n_expert, int K_, const int32_t* slot_of, const uint8_t* blobs,
+__global__ void __launch_bounds__(64, 4) k_group_small(const int32_t* ids, int n_ent, int n_expert, int K_, const int32_t* slot_of, const uint8_t* blobs,
                               unsigned long long blob, unsigned long long* grp_ptr, int32_t* grp_start, int32_t* n_groups,
                               int32_t* ent_dst, int32_t* ent_tok) {
-    __shared__ int sid[64];
+    __shared__ alignas(16) int sid[64];
     if (n_ent < 0 || n_ent > 64 || K_ <= 0 || n_expert <= 0) return;
     group_small_body<HY>(ids, n_ent, n_expert, K_, threadIdx.x, slot_of, blobs, blob, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, sid);
 }
@@ -375,13 +376,14 @@ __global__ void __launch_bounds__(64) k_group_small(const int32_t* ids, int n_en
 /// route_topk<256, 8> (native_router.cu, copied: the same expressions) for n_tok <= 8 tokens (one warp each) and, in the same
 /// launch, k_group_small's grouping of the picks.  block (32, 8).  HY as k_group_small.
 template <bool HY>
-__global__ void __launch_bounds__(256) k_route_group(const float* __restrict__ logits, int32_t* __restrict__ ids,
+__global__ void __launch_bounds__(256, 2) k_route_group(const float* __restrict__ logits, int32_t* __restrict__ ids,
                                                      float* __restrict__ weights, int n_tok, int ld, const int32_t* slot_of,
                                                      const uint8_t* blobs, unsigned long long blob,
                                                      unsigned long long* grp_ptr, int32_t* grp_start, int32_t* n_groups,
                                                      int32_t* ent_dst, int32_t* ent_tok) {
     constexpr int NE = 256, K = 8, V = NE / 32;
-    __shared__ int sids[64], sid[64];
+    __shared__ alignas(16) int sids[64];
+    __shared__ alignas(16) int sid[64];
     if (n_tok < 0 || n_tok > 8) return;
     const int tk = threadIdx.y;
     const int lane = threadIdx.x;

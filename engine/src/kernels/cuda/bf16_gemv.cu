@@ -1,6 +1,7 @@
 // src/kernels/cuda/bf16_gemv.cu - the BF16 GEMV.  See the header for why it is not `s_gemv`.
 #include "strata/kernels/bf16_gemv.hpp"
 
+#include "strata/core/hip_wave32_primitives.cuh"
 #include "strata/kernels/bf16_bits.hpp"
 
 #include <cuda_runtime.h>
@@ -22,31 +23,27 @@ __device__ __forceinline__ bool is_aligned_16(const void* p) {
     return (reinterpret_cast<uintptr_t>(p) & 15u) == 0u;
 }
 
+__device__ __forceinline__ bool is_aligned_4(const void* p) {
+    return (reinterpret_cast<uintptr_t>(p) & 3u) == 0u;
+}
+
+// 5-step Wave32 descending butterfly reduction (16 -> 8 -> 4 -> 2 -> 1), zero Wave64 waste on gfx1101.
 __device__ __forceinline__ float warp_sum_f32(float v) {
-#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
-    v += __int_as_float(__builtin_amdgcn_permlanex16(__float_as_int(v), __float_as_int(v), 0x76543210u, 0xfedcba98u, false, false));
-    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x168, 0xF, 0xF, true));
-    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x164, 0xF, 0xF, true));
-    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x162, 0xF, 0xF, true));
-    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x161, 0xF, 0xF, true));
-    return v;
-#else
-#pragma unroll
-    for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(0xFFFFFFFFu, v, off);
-    return v;
-#endif
+    return strata::core::wave32_reduce_sum_f32(v);
 }
 
 #if defined(__HIP_PLATFORM_AMD__)
+__device__ __forceinline__ float dot_bf16_u32(uint32_t xv, uint32_t wv, float acc) {
+    acc += __uint_as_float(xv << 16) * __uint_as_float(wv << 16);
+    acc += __uint_as_float(xv & 0xFFFF0000u) * __uint_as_float(wv & 0xFFFF0000u);
+    return acc;
+}
+
 __device__ __forceinline__ float dot_bf16_u4(uint4 xv, uint4 wv, float acc) {
-    acc += __uint_as_float(xv.x << 16) * __uint_as_float(wv.x << 16);
-    acc += __uint_as_float(xv.x & 0xFFFF0000u) * __uint_as_float(wv.x & 0xFFFF0000u);
-    acc += __uint_as_float(xv.y << 16) * __uint_as_float(wv.y << 16);
-    acc += __uint_as_float(xv.y & 0xFFFF0000u) * __uint_as_float(wv.y & 0xFFFF0000u);
-    acc += __uint_as_float(xv.z << 16) * __uint_as_float(wv.z << 16);
-    acc += __uint_as_float(xv.z & 0xFFFF0000u) * __uint_as_float(wv.z & 0xFFFF0000u);
-    acc += __uint_as_float(xv.w << 16) * __uint_as_float(wv.w << 16);
-    acc += __uint_as_float(xv.w & 0xFFFF0000u) * __uint_as_float(wv.w & 0xFFFF0000u);
+    acc = dot_bf16_u32(xv.x, wv.x, acc);
+    acc = dot_bf16_u32(xv.y, wv.y, acc);
+    acc = dot_bf16_u32(xv.z, wv.z, acc);
+    acc = dot_bf16_u32(xv.w, wv.w, acc);
     return acc;
 }
 #endif
@@ -71,8 +68,8 @@ bool hip_bf16_short_w32_enabled() {
 }
 
 /// Opt-in Wave32 1-warp-per-row zero-LDS kernel for short BF16 rows (64 < n_in <= 512, even n_in).
-/// Ported from ggml-org/llama.cpp PR #34392 (commit 1f073164): 8 rows/block (256 threads),
-/// uint32_t (2x BF16) vectorized loads, exact FP32 accumulation, pure Wave32 __shfl_xor_sync reduction.
+/// 8 rows/block (256 threads), 128-bit uint4 coalesced loads when 16B-aligned (with safe tail guard)
+/// and uint32_t (2x BF16) fallback, exact FP32 accumulation, 5-step Wave32 butterfly DPP reduction.
 template <int NW>
 __global__ void __launch_bounds__(THREADS, 4) bf16_gemv_short_w32_kernel(
         const uint16_t* __restrict__ x, const uint16_t* __restrict__ w,
@@ -84,26 +81,47 @@ __global__ void __launch_bounds__(THREADS, 4) bf16_gemv_short_w32_kernel(
     const long long row = static_cast<long long>(blockIdx.x) * rows_per_block + warp_id;
     if (row >= n_out) return;
 
-    const long long n_in2 = n_in >> 1;
-    const uint32_t* x2 = reinterpret_cast<const uint32_t*>(x);
-    const uint32_t* r2 = reinterpret_cast<const uint32_t*>(w + row * n_in);
-
+    const uint16_t* row_ptr = w + row * n_in;
     float acc = 0.0f;
+#if defined(__HIP_PLATFORM_AMD__)
+    if (n_in >= 8 && is_aligned_16(x) && is_aligned_16(row_ptr)) {
+        constexpr int NW4 = (NW + 3) >> 2;  // 1..2 for NW in 2..8 (n_in <= 512)
+        const long long n8 = n_in >> 3;
+        const uint4* x4 = reinterpret_cast<const uint4*>(x);
+        const uint4* r4 = reinterpret_cast<const uint4*>(row_ptr);
 #pragma unroll
-    for (int k = 0; k < NW; ++k) {
-        const long long col2 = static_cast<long long>(k) * kWarpSize + lane;
-        if (col2 < n_in2) {
-            const uint32_t xv = x2[col2];
-            const uint32_t wv = r2[col2];
-            acc += __uint_as_float(xv << 16) * __uint_as_float(wv << 16);
-            acc += __uint_as_float(xv & 0xFFFF0000u) * __uint_as_float(wv & 0xFFFF0000u);
+        for (int k = 0; k < NW4; ++k) {
+            const long long col8 = static_cast<long long>(k) * kWarpSize + lane;
+            if (col8 < n8) {
+                acc = dot_bf16_u4(x4[col8], r4[col8], acc);
+            }
+        }
+        const long long tail_start2 = n8 << 2;
+        const long long n_in2 = n_in >> 1;
+        if (tail_start2 + lane < n_in2) {
+            const uint32_t* x2 = reinterpret_cast<const uint32_t*>(x);
+            const uint32_t* r2 = reinterpret_cast<const uint32_t*>(row_ptr);
+            acc = dot_bf16_u32(x2[tail_start2 + lane], r2[tail_start2 + lane], acc);
+        }
+    } else
+#endif
+    {
+        const long long n_in2 = n_in >> 1;
+        const uint32_t* x2 = reinterpret_cast<const uint32_t*>(x);
+        const uint32_t* r2 = reinterpret_cast<const uint32_t*>(row_ptr);
+#pragma unroll
+        for (int k = 0; k < NW; ++k) {
+            const long long col2 = static_cast<long long>(k) * kWarpSize + lane;
+            if (col2 < n_in2) {
+                const uint32_t xv = x2[col2];
+                const uint32_t wv = r2[col2];
+                acc += __uint_as_float(xv << 16) * __uint_as_float(wv << 16);
+                acc += __uint_as_float(xv & 0xFFFF0000u) * __uint_as_float(wv & 0xFFFF0000u);
+            }
         }
     }
 
-#pragma unroll
-    for (int off = kWarpSize >> 1; off > 0; off >>= 1) {
-        acc += __shfl_xor_sync(0xFFFFFFFFu, acc, off);
-    }
+    acc = warp_sum_f32(acc);
     if (lane == 0) y[row] = acc;
 }
 #endif
@@ -118,12 +136,26 @@ __global__ void __launch_bounds__(THREADS, 4) bf16_gemv_warp_kernel(const uint16
     const uint16_t* row = w + o * n_in;
     float acc = 0.0f;
 #if defined(__HIP_PLATFORM_AMD__)
-    if ((n_in & 7) == 0 && is_aligned_16(x) && is_aligned_16(row)) {
+    if (n_in >= 8 && is_aligned_16(x) && is_aligned_16(row)) {
         const long long n8 = n_in >> 3;
         const uint4* x4 = reinterpret_cast<const uint4*>(x);
         const uint4* r4 = reinterpret_cast<const uint4*>(row);
         for (long long i = lane; i < n8; i += 32) {
             acc = dot_bf16_u4(x4[i], r4[i], acc);
+        }
+        const long long tail_start = n8 << 3;
+        if (tail_start + lane < n_in) {
+            acc += f32_from_bf16(x[tail_start + lane]) * f32_from_bf16(row[tail_start + lane]);
+        }
+    } else if (n_in >= 2 && is_aligned_4(x) && is_aligned_4(row)) {
+        const long long n2 = n_in >> 1;
+        const uint32_t* x2 = reinterpret_cast<const uint32_t*>(x);
+        const uint32_t* r2 = reinterpret_cast<const uint32_t*>(row);
+        for (long long i = lane; i < n2; i += 32) {
+            acc = dot_bf16_u32(x2[i], r2[i], acc);
+        }
+        if ((n_in & 1) != 0 && lane == 0) {
+            acc += f32_from_bf16(x[n_in - 1]) * f32_from_bf16(row[n_in - 1]);
         }
     } else
 #endif
@@ -145,12 +177,26 @@ __global__ void __launch_bounds__(1024, 1) bf16_gemv_split_kernel(const uint16_t
     const uint16_t* row = w + o * n_in;
     float acc = 0.0f;
 #if defined(__HIP_PLATFORM_AMD__)
-    if ((n_in & 7) == 0 && is_aligned_16(x) && is_aligned_16(row)) {
+    if (n_in >= 8 && is_aligned_16(x) && is_aligned_16(row)) {
         const long long n8 = n_in >> 3;
         const uint4* x4 = reinterpret_cast<const uint4*>(x);
         const uint4* r4 = reinterpret_cast<const uint4*>(row);
         for (long long i = t; i < n8; i += tpr) {
             acc = dot_bf16_u4(x4[i], r4[i], acc);
+        }
+        const long long tail_start = n8 << 3;
+        for (long long i = tail_start + t; i < n_in; i += tpr) {
+            acc += f32_from_bf16(x[i]) * f32_from_bf16(row[i]);
+        }
+    } else if (n_in >= 2 && is_aligned_4(x) && is_aligned_4(row)) {
+        const long long n2 = n_in >> 1;
+        const uint32_t* x2 = reinterpret_cast<const uint32_t*>(x);
+        const uint32_t* r2 = reinterpret_cast<const uint32_t*>(row);
+        for (long long i = t; i < n2; i += tpr) {
+            acc = dot_bf16_u32(x2[i], r2[i], acc);
+        }
+        if ((n_in & 1) != 0 && t == 0) {
+            acc += f32_from_bf16(x[n_in - 1]) * f32_from_bf16(row[n_in - 1]);
         }
     } else
 #endif
@@ -162,14 +208,23 @@ __global__ void __launch_bounds__(1024, 1) bf16_gemv_split_kernel(const uint16_t
     const int lane = t & 31;
     const int wid = t >> 5;
     const int nwarps = tpr >> 5;
-    if (nwarps <= 1) {
+    if (nwarps == 0) {
+        // tpr is a power of two < 32: reduce only active lanes in the single Wave32.
+        if (tpr >= 16) acc += strata::core::wave32_shfl_xor_f32_sum<8>(acc);
+        if (tpr >= 8)  acc += strata::core::wave32_shfl_xor_f32_sum<4>(acc);
+        if (tpr >= 4)  acc += strata::core::wave32_shfl_xor_f32_sum<2>(acc);
+        if (tpr >= 2)  acc += strata::core::wave32_shfl_xor_f32_sum<1>(acc);
+        if (t == 0) y[o] = acc;
+        return;
+    }
+    if (nwarps == 1) {
         acc = warp_sum_f32(acc);
         if (t == 0) y[o] = acc;
         return;
     }
     acc = warp_sum_f32(acc);
     if (lane == 0) scratch[wid] = acc;
-    __syncthreads();
+    STRATA_HIP_LDS_BARRIER();
     if (wid == 0) {
         float v = (lane < nwarps) ? scratch[lane] : 0.0f;
         v = warp_sum_f32(v);
@@ -198,19 +253,60 @@ __global__ void __launch_bounds__(THREADS, 4) bf16_gemv_pair_warp_kernel(const u
     const long long n_out = n_out1 > n_out2 ? n_out1 : n_out2;
     if (o >= n_out) return;
     const int run1 = o < n_out1, run2 = o < n_out2;
-    const uint16_t* r1 = w1 + o * n_in;
-    const uint16_t* r2 = w2 + o * n_in;
+    const uint16_t* r1 = run1 ? (w1 + o * n_in) : nullptr;
+    const uint16_t* r2 = run2 ? (w2 + o * n_in) : nullptr;
     float acc1 = 0.0f, acc2 = 0.0f;
 #if defined(__HIP_PLATFORM_AMD__)
-    if ((n_in & 7) == 0 && is_aligned_16(x) && (!run1 || is_aligned_16(r1)) && (!run2 || is_aligned_16(r2))) {
+    if (n_in >= 8 && is_aligned_16(x) && (!run1 || is_aligned_16(r1)) && (!run2 || is_aligned_16(r2))) {
         const long long n8 = n_in >> 3;
         const uint4* x4 = reinterpret_cast<const uint4*>(x);
         const uint4* r1_4 = reinterpret_cast<const uint4*>(r1);
         const uint4* r2_4 = reinterpret_cast<const uint4*>(r2);
-        for (long long i = lane; i < n8; i += 32) {
-            const uint4 xv = x4[i];
-            if (run1) acc1 = dot_bf16_u4(xv, r1_4[i], acc1);
-            if (run2) acc2 = dot_bf16_u4(xv, r2_4[i], acc2);
+        if (run1 && run2) {
+            for (long long i = lane; i < n8; i += 32) {
+                const uint4 xv = x4[i];
+                acc1 = dot_bf16_u4(xv, r1_4[i], acc1);
+                acc2 = dot_bf16_u4(xv, r2_4[i], acc2);
+            }
+        } else if (run1) {
+            for (long long i = lane; i < n8; i += 32) {
+                acc1 = dot_bf16_u4(x4[i], r1_4[i], acc1);
+            }
+        } else {
+            for (long long i = lane; i < n8; i += 32) {
+                acc2 = dot_bf16_u4(x4[i], r2_4[i], acc2);
+            }
+        }
+        const long long tail_start = n8 << 3;
+        if (tail_start + lane < n_in) {
+            const float xv = f32_from_bf16(x[tail_start + lane]);
+            if (run1) acc1 += xv * f32_from_bf16(r1[tail_start + lane]);
+            if (run2) acc2 += xv * f32_from_bf16(r2[tail_start + lane]);
+        }
+    } else if (n_in >= 2 && is_aligned_4(x) && (!run1 || is_aligned_4(r1)) && (!run2 || is_aligned_4(r2))) {
+        const long long n2 = n_in >> 1;
+        const uint32_t* x2 = reinterpret_cast<const uint32_t*>(x);
+        const uint32_t* r1_2 = reinterpret_cast<const uint32_t*>(r1);
+        const uint32_t* r2_2 = reinterpret_cast<const uint32_t*>(r2);
+        if (run1 && run2) {
+            for (long long i = lane; i < n2; i += 32) {
+                const uint32_t xv = x2[i];
+                acc1 = dot_bf16_u32(xv, r1_2[i], acc1);
+                acc2 = dot_bf16_u32(xv, r2_2[i], acc2);
+            }
+        } else if (run1) {
+            for (long long i = lane; i < n2; i += 32) {
+                acc1 = dot_bf16_u32(x2[i], r1_2[i], acc1);
+            }
+        } else {
+            for (long long i = lane; i < n2; i += 32) {
+                acc2 = dot_bf16_u32(x2[i], r2_2[i], acc2);
+            }
+        }
+        if ((n_in & 1) != 0 && lane == 0) {
+            const float xv = f32_from_bf16(x[n_in - 1]);
+            if (run1) acc1 += xv * f32_from_bf16(r1[n_in - 1]);
+            if (run2) acc2 += xv * f32_from_bf16(r2[n_in - 1]);
         }
     } else
 #endif

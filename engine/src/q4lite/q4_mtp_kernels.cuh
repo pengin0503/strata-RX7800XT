@@ -34,6 +34,11 @@ inline bool mtp_wave32_enabled() {
     return mtp_dev_is_warp32(dev);
 }
 
+// Opt-in 16 GiB RX 7800 XT tight MTP VRAM mode (default OFF; dynamic env lookup, never static-cached).
+inline bool mtp_vram_tight_enabled() {
+    return env_is_one("STRATA_MTP_VRAM_TIGHT");
+}
+
 inline bool is_aligned16(const void* ptr) {
     return (reinterpret_cast<uintptr_t>(ptr) & 15u) == 0u;
 }
@@ -42,9 +47,10 @@ __device__ __forceinline__ void mtp_lds_barrier() {
     STRATA_HIP_LDS_BARRIER();
 }
 
-__device__ __forceinline__ float mtp_nt_f32(const float* p) {
-#if defined(__HIP_PLATFORM_AMD__) && defined(__HIP_DEVICE_COMPILE__)
-    return __builtin_nontemporal_load(p);
+// Cached global read for small resident weights (w_up <= 2 MiB stays hot in RX 7800 XT 64 MiB MALL; avoids slc=1 nontemporal bypass).
+__device__ __forceinline__ float mtp_cached_f32(const float* p) {
+#if defined(__CUDA_ARCH__) && !defined(__HIP_PLATFORM_AMD__)
+    return __ldg(p);
 #else
     return *p;
 #endif
@@ -55,25 +61,43 @@ __device__ __forceinline__ float mtp_warp32_reduce_sum(float v) {
     return strata::core::wave32_reduce_sum_f32(v);
 }
 
+// 2-stage Wave32 block-256 RMS inverse: 8 wave partials -> Wave 0 DPP sum -> single rsqrtf -> uniform LDS broadcast from sh[0].
+__device__ __forceinline__ float mtp_block256_rms_inv_w32(float acc, float* sh, float inv_dim, float eps) {
+    acc = mtp_warp32_reduce_sum(acc);
+    if ((threadIdx.x & 31) == 0) sh[threadIdx.x >> 5] = acc;
+    mtp_lds_barrier();
+    if (threadIdx.x < 32) {
+        float w = (threadIdx.x < 8) ? sh[threadIdx.x] : 0.0f;
+        w = mtp_warp32_reduce_sum(w);
+        if (threadIdx.x == 0) sh[0] = rsqrtf(w * inv_dim + eps);
+    }
+    mtp_lds_barrier();
+    return sh[0];
+}
+
 // ---- small kernels
 // out[r][i] = x[r][i] * rsqrt(mean_i x[r][i]^2 + eps) * w[i]   (w = 1 + raw weight; one block per row, any dim)
 __global__ void __launch_bounds__(256, 4) rms_rows_kernel(const float* __restrict__ x, const float* __restrict__ w, int dim, float eps, float* __restrict__ out) {
-    __shared__ __align__(16) float sh[8];
+    alignas(16) __shared__ float sh[8];
     const float* xr = x + static_cast<size_t>(blockIdx.x) * dim;
     float acc = 0.0f;
     for (int i = threadIdx.x; i < dim; i += blockDim.x) acc += xr[i] * xr[i];
     acc = mtp_warp32_reduce_sum(acc);
     if ((threadIdx.x & 31) == 0) sh[threadIdx.x >> 5] = acc;
     mtp_lds_barrier();
-    float tot = 0.0f;
-    for (int i = 0; i < (blockDim.x >> 5); ++i) tot += sh[i];
-    const float inv = rsqrtf(tot / static_cast<float>(dim) + eps);
+    if (threadIdx.x == 0) {
+        float tot = 0.0f;
+        for (int i = 0; i < (blockDim.x >> 5); ++i) tot += sh[i];
+        sh[0] = rsqrtf(tot / static_cast<float>(dim) + eps);
+    }
+    mtp_lds_barrier();
+    const float inv = sh[0];
     float* o = out + static_cast<size_t>(blockIdx.x) * dim;
     for (int i = threadIdx.x; i < dim; i += blockDim.x) o[i] = xr[i] * inv * w[i];
 }
 // Opt-in Wave32 vectorized RMSNorm (STRATA_Q4_MTP_WAVE32=1): 128-bit float4 I/O; single-pass register-cached for dim == 2048 (zero local-array spills).
 __global__ void __launch_bounds__(256, 4) rms_rows_w32_kernel(const float* __restrict__ x, const float* __restrict__ w, int dim, float eps, float* __restrict__ out) {
-    __shared__ __align__(16) float sh[8];
+    alignas(16) __shared__ float sh[8];
     const float4* x4 = reinterpret_cast<const float4*>(x + static_cast<size_t>(blockIdx.x) * dim);
     const float4* w4 = reinterpret_cast<const float4*>(w);
     float4* o4 = reinterpret_cast<float4*>(out + static_cast<size_t>(blockIdx.x) * dim);
@@ -81,15 +105,9 @@ __global__ void __launch_bounds__(256, 4) rms_rows_w32_kernel(const float* __res
     if (dim == 2048) {
         const float4 v0 = x4[threadIdx.x];
         const float4 v1 = x4[threadIdx.x + 256];
-        float acc = (v0.x * v0.x + v0.y * v0.y) + (v0.z * v0.z + v0.w * v0.w)
-                  + (v1.x * v1.x + v1.y * v1.y) + (v1.z * v1.z + v1.w * v1.w);
-        acc = mtp_warp32_reduce_sum(acc);
-        if ((threadIdx.x & 31) == 0) sh[threadIdx.x >> 5] = acc;
-        mtp_lds_barrier();
-        float tot = 0.0f;
-#pragma unroll
-        for (int i = 0; i < 8; ++i) tot += sh[i];
-        const float inv = rsqrtf(tot * (1.0f / 2048.0f) + eps);
+        const float acc = (v0.x * v0.x + v0.y * v0.y) + (v0.z * v0.z + v0.w * v0.w)
+                        + (v1.x * v1.x + v1.y * v1.y) + (v1.z * v1.z + v1.w * v1.w);
+        const float inv = mtp_block256_rms_inv_w32(acc, sh, 1.0f / 2048.0f, eps);
         const float4 ww0 = w4[threadIdx.x];
         const float4 ww1 = w4[threadIdx.x + 256];
         o4[threadIdx.x] = make_float4(v0.x * inv * ww0.x, v0.y * inv * ww0.y, v0.z * inv * ww0.z, v0.w * inv * ww0.w);
@@ -104,13 +122,7 @@ __global__ void __launch_bounds__(256, 4) rms_rows_w32_kernel(const float* __res
             vx[k] = x4[threadIdx.x + k * 256];
             acc += (vx[k].x * vx[k].x + vx[k].y * vx[k].y) + (vx[k].z * vx[k].z + vx[k].w * vx[k].w);
         }
-        acc = mtp_warp32_reduce_sum(acc);
-        if ((threadIdx.x & 31) == 0) sh[threadIdx.x >> 5] = acc;
-        mtp_lds_barrier();
-        float tot = 0.0f;
-#pragma unroll
-        for (int i = 0; i < 8; ++i) tot += sh[i];
-        const float inv = rsqrtf(tot * (1.0f / 8192.0f) + eps);
+        const float inv = mtp_block256_rms_inv_w32(acc, sh, 1.0f / 8192.0f, eps);
 #pragma unroll
         for (int k = 0; k < 8; ++k) {
             const float4 ww = w4[threadIdx.x + k * 256];
@@ -123,13 +135,7 @@ __global__ void __launch_bounds__(256, 4) rms_rows_w32_kernel(const float* __res
         const float4 v = x4[i];
         acc += (v.x * v.x + v.y * v.y) + (v.z * v.z + v.w * v.w);
     }
-    acc = mtp_warp32_reduce_sum(acc);
-    if ((threadIdx.x & 31) == 0) sh[threadIdx.x >> 5] = acc;
-    mtp_lds_barrier();
-    float tot = 0.0f;
-#pragma unroll
-    for (int i = 0; i < 8; ++i) tot += sh[i];
-    const float inv = rsqrtf(tot / static_cast<float>(dim) + eps);
+    const float inv = mtp_block256_rms_inv_w32(acc, sh, 1.0f / static_cast<float>(dim), eps);
     for (int i = threadIdx.x; i < dim4; i += 256) {
         const float4 v = x4[i];
         const float4 ww = w4[i];
@@ -184,8 +190,8 @@ __global__ void __launch_bounds__(256, 4) swiglu_w32_kernel(const float* __restr
 __global__ void __launch_bounds__(256, 4) hc_up_mix_f32_w32_kernel(
     const float* __restrict__ w_up, const float* __restrict__ t_in, const float* __restrict__ hn,
     int hc, int D, int hc_rank, float* __restrict__ xout) {
-    __shared__ __align__(16) float st[256];
-    __shared__ __align__(16) float s_out[8];
+    alignas(16) __shared__ float st[256];
+    alignas(16) __shared__ float s_out[8];
     const int tok = blockIdx.y;
     const float inv_hc = 1.0f / static_cast<float>(hc);
     const float* t_row = t_in + static_cast<size_t>(tok) * hc_rank;
@@ -200,12 +206,27 @@ __global__ void __launch_bounds__(256, 4) hc_up_mix_f32_w32_kernel(
     const int d = d0 + wid;
     if (d < D) {
         const size_t tok_hd = static_cast<size_t>(tok) * hc * D;
+        const bool vec4_rank = (hc_rank & 3) == 0;
+        const int r4_end = hc_rank >> 2;
+        const float4* st4 = reinterpret_cast<const float4*>(st);
         float mix = 0.0f;
         for (int c = 0; c < hc; ++c) {
             const size_t row = static_cast<size_t>(c) * D + d;
             const float* w_row = w_up + row * hc_rank;
             float uv = 0.0f;
-            for (int r = lane; r < hc_rank; r += 32) uv += mtp_nt_f32(w_row + r) * st[r];
+            if (vec4_rank && ((reinterpret_cast<uintptr_t>(w_row) & 15u) == 0u)) {
+                const float4* w4 = reinterpret_cast<const float4*>(w_row);
+                for (int r4 = lane; r4 < r4_end; r4 += 32) {
+                    const float4 wv = w4[r4];
+                    const float4 sv = st4[r4];
+                    uv = fmaf(wv.x, sv.x, uv);
+                    uv = fmaf(wv.y, sv.y, uv);
+                    uv = fmaf(wv.z, sv.z, uv);
+                    uv = fmaf(wv.w, sv.w, uv);
+                }
+            } else {
+                for (int r = lane; r < hc_rank; r += 32) uv = fmaf(mtp_cached_f32(w_row + r), st[r], uv);
+            }
             uv = mtp_warp32_reduce_sum(uv);
             if (lane == 0) {
                 const float sig = 1.0f / (1.0f + expf(-uv));
@@ -322,7 +343,9 @@ struct Q4Mtp::Impl {
     cudaGraphExec_t gstep[9] = {nullptr}, gref[17] = {nullptr}, gref_t[17] = {nullptr};
     int gstate_ref_t[17] = {0};
     int tail = 0;                   // --mtp-tail T: refresh only the last T kept rows of a window (0 = all rows, as before)
-    float* d_Rtail = nullptr;       // [T][hc*D] the tail rows
+    int tail_cap = 0;               // allocated row capacity of d_Rtail
+    bool vram_tight = false;        // opt-in STRATA_MTP_VRAM_TIGHT=1 (phase-disjoint scratch union)
+    float* d_Rtail = nullptr;       // [tail_cap][hc*D] the tail rows
     int* d_aux = nullptr;           // [2]: position of the first tail row, rows kept among the T
     int gstate_step[9] = {0}, gstate_ref[17] = {0};
 
@@ -504,14 +527,36 @@ bool Q4Mtp::init(const GpuModel& target, const EngineOptions& eo, cudaStream_t s
     I.as.ixh = c.ix_heads; I.as.ixd = c.ix_dim; I.as.ixb = c.ix_group; I.as.ix_budget = c.ix_budget;
     const size_t M = I.M, D = c.D, HD = c.hcD();
     auto al = [](size_t x) { return (x + 255) & ~size_t(255); };
+    const bool vram_tight = mtp_vram_tight_enabled();
+    I.vram_tight = vram_tight;
     const size_t fl[] = {M * D, M * D, M * D, M * D, M * HD, M * HD, M * HD, M * HD, M * HD, M * c.hc_rank, M * c.hc, M * D, M * D, M * D,
                          M * 2 * c.q_dim(), M * c.kv_dim(), M * c.kv_dim(), M * I.as.ix_width(), M * c.q_dim(), M * c.n_exp, M * c.top_k, M * c.I_shared, M * c.I_shared, M * c.I_shared,
                          M * D, M, M * c.top_k * 2 * c.I_moe, M * c.top_k * c.I_moe, M * c.top_k * D, static_cast<size_t>(c.V), D};
     float** fp[] = {&I.E, &I.Ex, &I.en, &I.e2, &I.HN, &I.H2, &I.Rm, &I.hn, &I.u, &I.t, &I.raw, &I.x, &I.y, &I.xr, &I.pq, &I.pk, &I.pv, &I.pix, &I.po, &I.rlog, &I.rw, &I.shg, &I.shu, &I.sha,
                     &I.shy, &I.sg, &I.gu, &I.act, &I.ye, &I.lg, &I.xlast};
     static_assert(sizeof(fl) / sizeof(fl[0]) == sizeof(fp) / sizeof(fp[0]), "scratch table");
-    size_t total = al(M * 4) * 2 + al(M * c.top_k * 4) + al(32 * sizeof(int));   // d_ids, d_arg, ridx, moe_ctr
-    for (size_t n : fl) total += al(n * 4);
+    // Phase-disjoint scratch union sizes for STRATA_MTP_VRAM_TIGHT=1 (single stream, bit-exact, all 256B-aligned):
+    //   P1 (Pre-FC):     E, Ex, en, e2, HN, H2
+    //   P2 (HC-read):    hn, u, t
+    //   P3 (Attention):  pq, pk, pv, pix, po
+    //   P4a (MoE-sh):    rlog, shg, shu, sha
+    //   P4b (MoE-route): gu, act, ye
+    const size_t tight_persist_fl[] = {M * HD, M * c.hc, M * D, M * D, M * D, M * c.top_k, M * D, M, static_cast<size_t>(c.V), D};
+    float** tight_persist_fp[] = {&I.Rm, &I.raw, &I.x, &I.y, &I.xr, &I.rw, &I.shy, &I.sg, &I.lg, &I.xlast};
+    static_assert(sizeof(tight_persist_fl) / sizeof(tight_persist_fl[0]) == sizeof(tight_persist_fp) / sizeof(tight_persist_fp[0]), "tight persist table");
+    const size_t p1_bytes = al(M * D * 4) * 4 + al(M * HD * 4) * 2;
+    const size_t p2_bytes = al(M * HD * 4) * 2 + al(M * c.hc_rank * 4);
+    const size_t p3_bytes = al(M * 2 * c.q_dim() * 4) + al(M * c.kv_dim() * 4) * 2 + al(M * I.as.ix_width() * 4) + al(M * c.q_dim() * 4);
+    const size_t p4a_bytes = al(M * c.n_exp * 4) + al(M * c.I_shared * 4) * 3;
+    const size_t p4b_bytes = al(M * c.top_k * 2 * c.I_moe * 4) + al(M * c.top_k * c.I_moe * 4) + al(M * c.top_k * D * 4);
+    const size_t union_bytes = std::max({p1_bytes, p2_bytes, p3_bytes, p4a_bytes, p4b_bytes});
+    size_t total = al(M * 4) + al(vram_tight ? sizeof(int) : M * 4) + al(M * c.top_k * 4) + al(32 * sizeof(int));   // d_ids, d_arg, ridx, moe_ctr
+    if (vram_tight) {
+        for (size_t n : tight_persist_fl) total += al(n * 4);
+        total += union_bytes;
+    } else {
+        for (size_t n : fl) total += al(n * 4);
+    }
     const int kv_fmt_was = attn_kv_format();
     const bool q4_draft_kv_fp16 = env_starts_one("STRATA_DRAFT_KV_FP16");
     struct KvFmtGuard {
@@ -568,10 +613,29 @@ bool Q4Mtp::init(const GpuModel& target, const EngineOptions& eo, cudaStream_t s
     uint8_t* p = static_cast<uint8_t*>(I.arena);
     auto take = [&](size_t b) { uint8_t* r = p; p += al(b); return static_cast<void*>(r); };
     I.d_ids = static_cast<int*>(take(M * 4));
-    I.d_arg = static_cast<int*>(take(M * 4));
+    I.d_arg = static_cast<int*>(take(vram_tight ? sizeof(int) : M * 4));
     I.ridx = static_cast<int*>(take(M * c.top_k * 4));
     I.moe_ctr = static_cast<int*>(take(32 * sizeof(int)));
-    for (size_t i = 0; i < sizeof(fl) / sizeof(fl[0]); ++i) *fp[i] = static_cast<float*>(take(fl[i] * 4));
+    if (vram_tight) {
+        for (size_t i = 0; i < sizeof(tight_persist_fl) / sizeof(tight_persist_fl[0]); ++i) {
+            *tight_persist_fp[i] = static_cast<float*>(take(tight_persist_fl[i] * 4));
+        }
+        uint8_t* const ubase = static_cast<uint8_t*>(take(union_bytes));
+        auto assign_phase = [&](std::initializer_list<std::pair<float**, size_t>> bufs) {
+            uint8_t* q = ubase;
+            for (const auto& kv : bufs) {
+                *kv.first = reinterpret_cast<float*>(q);
+                q += al(kv.second * 4);
+            }
+        };
+        assign_phase({{&I.E, M * D}, {&I.Ex, M * D}, {&I.en, M * D}, {&I.e2, M * D}, {&I.HN, M * HD}, {&I.H2, M * HD}});
+        assign_phase({{&I.hn, M * HD}, {&I.u, M * HD}, {&I.t, M * c.hc_rank}});
+        assign_phase({{&I.pq, M * 2 * c.q_dim()}, {&I.pk, M * c.kv_dim()}, {&I.pv, M * c.kv_dim()}, {&I.pix, M * I.as.ix_width()}, {&I.po, M * c.q_dim()}});
+        assign_phase({{&I.rlog, M * c.n_exp}, {&I.shg, M * c.I_shared}, {&I.shu, M * c.I_shared}, {&I.sha, M * c.I_shared}});
+        assign_phase({{&I.gu, M * c.top_k * 2 * c.I_moe}, {&I.act, M * c.top_k * c.I_moe}, {&I.ye, M * c.top_k * D}});
+    } else {
+        for (size_t i = 0; i < sizeof(fl) / sizeof(fl[0]); ++i) *fp[i] = static_cast<float*>(take(fl[i] * 4));
+    }
     if (!attn_scratch_assign(I.as, I.M, I.max_ctx, take(asc_b), I.asc)) { err = "MTP attn scratch"; return fail_init(); }
     bool ast_ok = false;
     if (I.use_kv_el) {
@@ -624,6 +688,8 @@ void Q4Mtp::destroy() {
     for (int& v : I.gstate_ref_t) v = 0;
     if (I.d_Rtail) { cudaFree(I.d_Rtail); I.d_Rtail = nullptr; }
     I.tail = 0;
+    I.tail_cap = 0;
+    I.vram_tight = false;
     for (int& v : I.gstate_step) v = 0;
     for (int& v : I.gstate_ref) v = 0;
     if (I.ev_ids_done) { cudaEventDestroy(I.ev_ids_done); I.ev_ids_done = nullptr; }
@@ -663,13 +729,14 @@ void Q4Mtp::reset() {
 uint64_t Q4Mtp::bytes() const { return p_->warena_bytes + p_->expert_bytes + p_->arena_bytes + (p_->use_kv_el ? p_->kv_el.mapped_bytes() : 0); }
 std::string Q4Mtp::report() const {
     char b[256];
+    const char* tight_tag = p_->vram_tight ? " [tight]" : "";
     if (p_->use_kv_el) {
-        std::snprintf(b, sizeof b, "MTP: weights %.0f MiB (fp32), experts %.0f MiB, scratch %.0f MiB + KV %.0f/%.0f MiB (elastic), load %.1f s",
-                      p_->warena_bytes / 1048576.0, p_->expert_bytes / 1048576.0, p_->arena_bytes / 1048576.0,
+        std::snprintf(b, sizeof b, "MTP: weights %.0f MiB (fp32), experts %.0f MiB, scratch %.0f MiB%s + KV %.0f/%.0f MiB (elastic), load %.1f s",
+                      p_->warena_bytes / 1048576.0, p_->expert_bytes / 1048576.0, p_->arena_bytes / 1048576.0, tight_tag,
                       p_->kv_el.mapped_bytes() / 1048576.0, p_->kv_el.full_bytes_total() / 1048576.0, p_->load_seconds);
     } else {
-        std::snprintf(b, sizeof b, "MTP: weights %.0f MiB (fp32), experts %.0f MiB, scratch + KV %.0f MiB, load %.1f s",
-                      p_->warena_bytes / 1048576.0, p_->expert_bytes / 1048576.0, p_->arena_bytes / 1048576.0, p_->load_seconds);
+        std::snprintf(b, sizeof b, "MTP: weights %.0f MiB (fp32), experts %.0f MiB, scratch + KV %.0f MiB%s, load %.1f s",
+                      p_->warena_bytes / 1048576.0, p_->expert_bytes / 1048576.0, p_->arena_bytes / 1048576.0, tight_tag, p_->load_seconds);
     }
     return b;
 }

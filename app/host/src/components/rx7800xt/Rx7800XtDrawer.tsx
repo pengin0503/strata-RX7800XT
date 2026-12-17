@@ -648,15 +648,44 @@ export function Rx7800XtDrawer({
 
   useEffect(() => {
     if (!open || tab !== 'tune' || !abRunning) return;
-    const ac = new AbortController();
-    const pollStatus = async () => {
-      await loadAbStatus(ac.signal);
-      if (!ac.signal.aborted) id = window.setTimeout(pollStatus, 3000);
+    let active = false;
+    let ac: AbortController | null = null;
+    let id: number | null = null;
+    const clearTimer = () => {
+      if (id !== null) {
+        window.clearTimeout(id);
+        id = null;
+      }
     };
-    let id = window.setTimeout(pollStatus, 3000);
+    const pollStatus = async () => {
+      if (!active) return;
+      ac?.abort();
+      const nextAc = new AbortController();
+      ac = nextAc;
+      await loadAbStatus(nextAc.signal);
+      if (active && ac === nextAc && !nextAc.signal.aborted) {
+        id = window.setTimeout(pollStatus, 3000);
+      }
+    };
+    const start = (immediate: boolean) => {
+      if (active) return;
+      active = true;
+      if (immediate) void pollStatus();
+      else id = window.setTimeout(pollStatus, 3000);
+    };
+    const stop = () => {
+      active = false;
+      clearTimer();
+      ac?.abort();
+      ac = null;
+    };
+    const hasDoc = typeof document !== 'undefined';
+    const onVis = () => (hasDoc && document.visibilityState === 'hidden' ? stop() : start(true));
+    if (!hasDoc || document.visibilityState !== 'hidden') start(false);
+    if (hasDoc) document.addEventListener('visibilitychange', onVis);
     return () => {
-      window.clearTimeout(id);
-      ac.abort();
+      if (hasDoc) document.removeEventListener('visibilitychange', onVis);
+      stop();
     };
   }, [open, tab, abRunning, loadAbStatus]);
 

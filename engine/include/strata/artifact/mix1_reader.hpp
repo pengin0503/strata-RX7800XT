@@ -11,6 +11,7 @@
 #include <cstring>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -173,6 +174,9 @@ public:
             ::close(fd);
             throw std::runtime_error("Mix1Reader: mmap failed");
         }
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+        if (size_ >= (2u << 20)) (void)madvise(p, size_, MADV_HUGEPAGE);
+#endif
         fd_ = fd;
         base_ = static_cast<const uint8_t*>(p);
 #endif
@@ -206,10 +210,10 @@ public:
         quant_.clear();
         recipe_.clear();
         created_by_.clear();
+        by_name_.clear();
         entries_.clear();
         encodings_.clear();
         profile_.clear();
-        by_name_.clear();
         vocab_tokens_.clear();
         vocab_bos_ = -1;
         vocab_eos_ = 248046;
@@ -233,7 +237,7 @@ public:
     int32_t vocab_eot() const { return vocab_eot_; }
     int32_t vocab_pad() const { return vocab_pad_; }
 
-    const Mix1Entry* find(const std::string& name) const {
+    const Mix1Entry* find(std::string_view name) const {
         auto it = by_name_.find(name);
         return it == by_name_.end() ? nullptr : &entries_[it->second];
     }
@@ -262,8 +266,8 @@ private:
     }
 
     static std::string fixed_str(const uint8_t* p, size_t n) {
-        size_t len = 0;
-        while (len < n && p[len] != 0) ++len;
+        const void* nul = std::memchr(p, 0, n);
+        const size_t len = nul ? static_cast<size_t>(static_cast<const uint8_t*>(nul) - p) : n;
         return std::string(reinterpret_cast<const char*>(p), len);
     }
 
@@ -273,9 +277,9 @@ private:
         }
         const uint8_t* s = base_ + str_off_ + rel_off;
         const size_t max_len = (size_t)(str_bytes_ - rel_off);
-        size_t len = 0;
-        while (len < max_len && s[len] != 0) ++len;
-        if (len == max_len) throw std::runtime_error("Mix1Reader: unterminated string");
+        const void* nul = std::memchr(s, 0, max_len);
+        if (!nul) throw std::runtime_error("Mix1Reader: unterminated string");
+        const size_t len = static_cast<size_t>(static_cast<const uint8_t*>(nul) - s);
         return std::string(reinterpret_cast<const char*>(s), len);
     }
 
@@ -390,7 +394,7 @@ private:
                 e.planes[p].offset = read_at<uint64_t>(pb + 0);
                 e.planes[p].nbytes = read_at<uint64_t>(pb + 8);
             }
-            by_name_.emplace(e.name, i);
+            by_name_.emplace(std::string_view(e.name), i);
         }
 
         // Parse vocab (section 5)
@@ -456,7 +460,8 @@ private:
     std::vector<Mix1Encoding> encodings_;
     std::vector<Mix1Entry> entries_;
     std::vector<Mix1ProfileEntry> profile_;
-    std::unordered_map<std::string, uint64_t> by_name_;
+    // Views remain bound to entries_[i].name (entries_ is sized once before insertion and cleared after by_name_).
+    std::unordered_map<std::string_view, uint64_t> by_name_;
     std::vector<std::string> vocab_tokens_;
     int32_t vocab_bos_ = -1;
     int32_t vocab_eos_ = 248046;

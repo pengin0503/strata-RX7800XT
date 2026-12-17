@@ -23,10 +23,13 @@
 #include <cstdlib>
 
 #include "q4_env.hpp"
+#include "q4_mtp_reserve.hpp"
 #include <cstring>
 #include <functional>
+#include <initializer_list>
 #include <map>
 #include <random>
+#include <utility>
 
 #include "q4_mtp_kernels.cuh"
 
@@ -52,7 +55,13 @@ bool Q4Mtp::load_screen(const Q4File& f, std::string& err) {
         if (I.screen_buf) { cudaFree(I.screen_buf); I.screen_buf = nullptr; }
         if (I.d_screen_idx) { cudaFree(I.d_screen_idx); I.d_screen_idx = nullptr; }
         if (I.d_screen_ids) { cudaFree(I.d_screen_ids); I.d_screen_ids = nullptr; }
+        I.use_screen = false;
+        I.screen_rows = 0;
     };
+    if (I.screen_buf || I.d_screen_idx || I.d_screen_ids) {
+        if (I.s) (void)cudaStreamSynchronize(I.s);
+        cleanup_screen();
+    }
     std::vector<uint8_t> raw;
     if (!f.read_tensor(*ti, 2, raw, err)) return false;
     if (!cu_ok(cudaMalloc(reinterpret_cast<void**>(&I.d_screen_ids), raw.size()), "screen ids", err) ||
@@ -153,13 +162,27 @@ bool Q4Mtp::set_tail(int T, std::string& err) {
     Impl& I = *p_;
     if (!I.arena) { err = "Q4Mtp::set_tail before init"; return false; }
     if (T < 0 || T > 8) { err = "--mtp-tail: 0..8"; return false; }
-    if (T > 0 && I.d_Rtail == nullptr && !cu_ok(cudaMalloc(reinterpret_cast<void**>(&I.d_Rtail), static_cast<size_t>(8) * I.c.hcD() * sizeof(float)), "MTP tail rows", err)) return false;
-    if (I.tail != T) {
+    const bool tight = I.vram_tight || q4_mtp_vram_tight_enabled();
+    const int need_cap = (T > 0) ? (tight ? T : 8) : 0;
+    if (I.tail != T || (need_cap > I.tail_cap) || (T == 0 && tight && I.d_Rtail != nullptr)) {
         if (I.s) (void)cudaStreamSynchronize(I.s);
         for (int n = 0; n < 17; ++n) {
             if (I.gref_t[n]) { cudaGraphExecDestroy(I.gref_t[n]); I.gref_t[n] = nullptr; }
             I.gstate_ref_t[n] = 0;
         }
+    }
+    if (T == 0 && tight && I.d_Rtail != nullptr) {
+        cudaFree(I.d_Rtail);
+        I.d_Rtail = nullptr;
+        I.tail_cap = 0;
+    } else if (T > 0 && (I.d_Rtail == nullptr || need_cap > I.tail_cap)) {
+        if (I.d_Rtail != nullptr) {
+            cudaFree(I.d_Rtail);
+            I.d_Rtail = nullptr;
+            I.tail_cap = 0;
+        }
+        if (!cu_ok(cudaMalloc(reinterpret_cast<void**>(&I.d_Rtail), static_cast<size_t>(need_cap) * I.c.hcD() * sizeof(float)), "MTP tail rows", err)) return false;
+        I.tail_cap = need_cap;
     }
     I.tail = T;
     return true;

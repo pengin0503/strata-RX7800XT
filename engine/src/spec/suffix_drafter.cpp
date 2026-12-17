@@ -395,6 +395,11 @@ bool SuffixDrafter::shelf_index_from_env() noexcept {
     return s && std::strcmp(s, "1") == 0;
 }
 
+bool SuffixDrafter::prefill_overlap_from_env() noexcept {
+    const char* s = std::getenv("STRATA_SUFFIX_PREFILL_OVERLAP");
+    return s && std::strcmp(s, "1") == 0;
+}
+
 SuffixDrafter::SuffixDrafter(int min_match, int max_match, size_t capacity_tokens, int auto_sam_min, bool shelf_index)
     : min_match_(std::max(min_match, auto_sam_min > 0 ? std::clamp(auto_sam_min, 4, 64) : 3)),
       max_match_(std::max(min_match_, max_match)) {
@@ -513,6 +518,7 @@ void SuffixDrafter::reset() {
     last_match_ = 0;
     last_source_ = 0;
     shelf_repeat_noted_ = false;
+    prompt_prefix_active_ = false;
     sam_synced_ = 0;
     if (sam_holder_.use_count() > 1) sam_holder_.reset();
     else if (sam_holder_) sam_holder_->sam.reset();
@@ -569,7 +575,46 @@ SuffixDrafter::CandidateView SuffixDrafter::candidates(int32_t a, int32_t b, int
     return {pair.pos, pair.pos[1] ? 2 : pair.pos[0] ? 1 : 0};
 }
 
+size_t SuffixDrafter::ingest_prompt_prefix(const int64_t* ids, size_t prefix_len, size_t budget) {
+    if (ids == nullptr || prefix_len == 0 || budget == 0) return 0;
+    if (prompt_prefix_active_) {
+        // Fast path for monotonically growing chunks of the same in-flight prompt.
+        // Boundary checks catch an unexpected prompt switch after cancellation.
+        if (hist_.size() > prefix_len ||
+            (!hist_.empty() && (hist_.front() != static_cast<int32_t>(ids[0]) ||
+                                hist_.back() != static_cast<int32_t>(ids[hist_.size() - 1])))) {
+            prompt_prefix_active_ = false;
+        }
+    }
+    if (!prompt_prefix_active_) {
+        const size_t common = prefix_len < hist_.size() - hist_.size() / 2 ? 0 : static_cast<size_t>(
+            std::mismatch(hist_.begin(), hist_.end(), ids, ids + prefix_len).first - hist_.begin());
+        if (common < hist_.size()) {
+            if (!table_.empty() && !sam_holder_ && hist_.size() <= table_.size() &&
+                common >= hist_.size() - common) {
+                for (size_t end = hist_.size(); end > std::max<size_t>(2, common);) {
+                    --end;
+                    *find_head(key_at(end)) = previous_[end];
+                }
+                previous_.resize(common);
+                hist_.resize(common);
+                shelf_repeat_noted_ = false;
+            } else {
+                reset();
+            }
+        }
+        last_match_ = last_source_ = 0;
+        prompt_prefix_active_ = true;
+    }
+    const size_t keep = hist_.size();
+    if (keep >= prefix_len) return 0;
+    const size_t take = std::min(prefix_len - keep, budget);
+    append_ids(ids + keep, take);
+    return take;
+}
+
 void SuffixDrafter::set_prompt(const std::vector<int64_t>& ids) {
+    prompt_prefix_active_ = false;
     const size_t common = ids.size() < hist_.size() - hist_.size() / 2 ? 0 : static_cast<size_t>(
         std::mismatch(hist_.begin(), hist_.end(), ids.begin(), ids.end()).first - hist_.begin());
     if (common < hist_.size()) {
@@ -597,6 +642,7 @@ void SuffixDrafter::set_prompt(const std::vector<int64_t>& ids) {
 }
 
 void SuffixDrafter::append(const int32_t* tokens, size_t n) {
+    prompt_prefix_active_ = false;
     append_ids(tokens, n);
 }
 
@@ -639,7 +685,24 @@ void SuffixDrafter::append_ids(const T* tokens, size_t n) {
         return;
     }
     if (!auto_sam_.empty()) {
-        for (size_t end = std::max<size_t>(first, 4); end < hist_.size() && end <= UINT32_MAX; ++end) {
+        size_t end = std::max<size_t>(first, 4);
+#if defined(__GNUC__) || defined(__clang__)
+        constexpr size_t kGroup = 32;
+        for (; end + kGroup <= hist_.size() && end <= UINT32_MAX - (kGroup - 1); end += kGroup) {
+            size_t idxs[kGroup];
+            for (size_t k = 0; k < kGroup; ++k) {
+                const size_t e = end + k;
+                idxs[k] = quad_key(hist_[e - 4], hist_[e - 3], hist_[e - 2], hist_[e - 1]) & mask_;
+                __builtin_prefetch(auto_sam_.data() + idxs[k], 1, 2);
+            }
+            for (size_t k = 0; k < kGroup; ++k) {
+                AutoPair& pair = auto_sam_[idxs[k]];
+                pair.pos[1] = pair.pos[0];
+                pair.pos[0] = static_cast<uint32_t>(end + k - 1);
+            }
+        }
+#endif
+        for (; end < hist_.size() && end <= UINT32_MAX; ++end) {
             // Publish an occurrence only once its successor is committed.
             // Both ways stay available for older hits; no speculative mutation
             // (including propose_after), hence no rollback on rejection.
@@ -650,17 +713,40 @@ void SuffixDrafter::append_ids(const T* tokens, size_t n) {
         return;
     }
     if (!shelf2_.empty()) {
-        for (size_t end = std::max<size_t>(first, 3); end < hist_.size() && end <= UINT32_MAX; ++end) {
+        constexpr size_t mask = kShelfBuckets - 1;
+        const auto publish = [](ShelfBucket& bucket, size_t p) {
+            for (int w = WAYS - 1; w > 0; --w) bucket.pos[w] = bucket.pos[w - 1];
+            bucket.pos[0] = static_cast<uint32_t>(p);
+        };
+        size_t end = std::max<size_t>(first, 3);
+        if (end == 3 && end < hist_.size()) {
+            publish(shelf2_[quad_key(0, 0, hist_[1], hist_[2]) & mask], 2);
+            ++end;
+        }
+#if defined(__GNUC__) || defined(__clang__)
+        constexpr size_t kGroup = 32;
+        for (; end + kGroup <= hist_.size() && end <= UINT32_MAX - (kGroup - 1); end += kGroup) {
+            size_t idx2[kGroup], idx4[kGroup];
+            for (size_t k = 0; k < kGroup; ++k) {
+                const size_t p = end + k - 1;
+                idx2[k] = quad_key(0, 0, hist_[p - 1], hist_[p]) & mask;
+                idx4[k] = quad_key(hist_[p - 3], hist_[p - 2], hist_[p - 1], hist_[p]) & mask;
+                __builtin_prefetch(shelf2_.data() + idx2[k], 1, 2);
+                __builtin_prefetch(shelf4_.data() + idx4[k], 1, 2);
+            }
+            for (size_t k = 0; k < kGroup; ++k) {
+                const size_t p = end + k - 1;
+                publish(shelf2_[idx2[k]], p);
+                publish(shelf4_[idx4[k]], p);
+            }
+        }
+#endif
+        for (; end < hist_.size() && end <= UINT32_MAX; ++end) {
             // Only index completed ends; reserving a way for the live
             // suffix would evict an older candidate with a real successor.
             const size_t p = end - 1;
-            constexpr size_t mask = kShelfBuckets - 1;
-            const auto publish = [p](ShelfBucket& bucket) {
-                for (int w = WAYS - 1; w > 0; --w) bucket.pos[w] = bucket.pos[w - 1];
-                bucket.pos[0] = static_cast<uint32_t>(p);
-            };
-            publish(shelf2_[quad_key(0, 0, hist_[p - 1], hist_[p]) & mask]);
-            if (p >= 3) publish(shelf4_[quad_key(hist_[p - 3], hist_[p - 2], hist_[p - 1], hist_[p]) & mask]);
+            publish(shelf2_[quad_key(0, 0, hist_[p - 1], hist_[p]) & mask], p);
+            if (p >= 3) publish(shelf4_[quad_key(hist_[p - 3], hist_[p - 2], hist_[p - 1], hist_[p]) & mask], p);
         }
     }
 }

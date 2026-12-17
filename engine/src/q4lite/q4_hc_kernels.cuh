@@ -7,40 +7,50 @@ namespace {
 
 #define Q4_HC_LDS_BARRIER() STRATA_HIP_LDS_BARRIER()
 
-#if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
-static __device__ __forceinline__ float q4_hc_ldcg_f32(const float* p) {
-    return __builtin_nontemporal_load(p);
+// RDNA3 (gfx1101): standard MALL/L2-cached loads preserve 64 MiB Infinity Cache residency.
+static __device__ __forceinline__ float q4_hc_ld_f32(const float* p) {
+    return *p;
 }
-static __device__ __forceinline__ uint2 q4_hc_ldcg_u2(const uint2* p) {
-    // Clang __builtin_nontemporal_load requires a scalar/vector pointer (not struct uint2).
-    const uint64_t raw = __builtin_nontemporal_load(reinterpret_cast<const uint64_t*>(p));
-    return make_uint2(static_cast<uint32_t>(raw), static_cast<uint32_t>(raw >> 32));
+static __device__ __forceinline__ uint2 q4_hc_ld_u2(const uint2* p) {
+    return *p;
 }
-static __device__ __forceinline__ uint32_t q4_hc_nt_u16(uintptr_t a) {
-    return static_cast<uint32_t>(__builtin_nontemporal_load(reinterpret_cast<const uint16_t*>(a)));
-}
-static __device__ __forceinline__ uint32_t q4_hc_nt_u32(uintptr_t a) {
-    return __builtin_nontemporal_load(reinterpret_cast<const uint32_t*>(a));
-}
-#define Q4_HC_NT_F32(p) q4_hc_ldcg_f32(p)
-#define Q4_HC_NT_U2(p)  q4_hc_ldcg_u2(p)
-#else
-static __device__ __forceinline__ uint32_t q4_hc_nt_u16(uintptr_t a) {
+static __device__ __forceinline__ uint32_t q4_hc_ld_u16(uintptr_t a) {
     return static_cast<uint32_t>(*reinterpret_cast<const uint16_t*>(a));
 }
-static __device__ __forceinline__ uint32_t q4_hc_nt_u32(uintptr_t a) {
+static __device__ __forceinline__ uint32_t q4_hc_ld_u32(uintptr_t a) {
     return *reinterpret_cast<const uint32_t*>(a);
 }
-#define Q4_HC_NT_F32(p) (*(p))
-#define Q4_HC_NT_U2(p)  (*(p))
-#endif
+#define Q4_HC_LD_F32(p) q4_hc_ld_f32(p)
+#define Q4_HC_LD_U2(p)  q4_hc_ld_u2(p)
+
+static __device__ __forceinline__ bool hc_is_aligned16(const void* p) {
+    return (reinterpret_cast<uintptr_t>(p) & 15u) == 0u;
+}
+
+static __device__ __forceinline__ float4 hc_load_f4(const float* p, bool aligned16) {
+    if (aligned16) {
+        return *reinterpret_cast<const float4*>(p);
+    }
+    return make_float4(p[0], p[1], p[2], p[3]);
+}
+
+static __device__ __forceinline__ void hc_store_f4(float* p, float4 v, bool aligned16) {
+    if (aligned16) {
+        *reinterpret_cast<float4*>(p) = v;
+    } else {
+        p[0] = v.x;
+        p[1] = v.y;
+        p[2] = v.z;
+        p[3] = v.w;
+    }
+}
 
 template <int L>
 static __device__ __forceinline__ float hc_quad_bcast(float v) {
     static_assert(L >= 0 && L <= 3, "quad broadcast lane must be 0..3");
 #if defined(__HIP_PLATFORM_AMD__) && defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
     constexpr int kCtrl = (L << 6) | (L << 4) | (L << 2) | L;
-    return __int_as_float(__builtin_amdgcn_update_dpp(__float_as_int(v), __float_as_int(v), kCtrl, 0xF, 0xF, false));
+    return __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), kCtrl, 0xF, 0xF, true));
 #elif defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN_WAVEFRONT_SIZE) && (__AMDGCN_WAVEFRONT_SIZE == 64)
     return __shfl(v, L, 4);
 #else
@@ -62,7 +72,8 @@ __device__ __forceinline__ float sigmoidf_(float x) { return 1.0f / (1.0f + expf
 __device__ __forceinline__ float siluf_(float x) { return x / (1.0f + expf(-x)); }
 
 static __device__ __forceinline__ void hc_trot_fwht(const float* t, float inv_hc, int warp, int lane, float* trot) {
-    const float4 tv = reinterpret_cast<const float4*>(t)[warp * 32 + lane];
+    const bool t_vec4 = hc_is_aligned16(t);
+    const float4 tv = hc_load_f4(t + (warp * 32 + lane) * 4, t_vec4);
     float v[4] = {siluf_(tv.x * inv_hc), siluf_(tv.y * inv_hc), siluf_(tv.z * inv_hc), siluf_(tv.w * inv_hc)};
     dk::fwht128_warp(v, lane);
     const int base = warp * 128 + lane * 4;
@@ -89,39 +100,73 @@ static __device__ __forceinline__ float hc_dot8_s8_vec(uint32_t w0, uint32_t w1,
     return s;
 }
 
-// grid (hc, N), block 256: one group of D = 2048 values per block (D must be 2048: 8 warps x 2 slices x 128)
+// grid (hc, N), block 256: one group of D values per block (fast single-read register-cached path for D == 2048; tail-safe fallback for arbitrary/odd D)
 __global__ void __launch_bounds__(256, 4) k_hc_norm_rot(const float* __restrict__ h, const float* __restrict__ w, int hc, int D, float eps, float* __restrict__ hn, float* __restrict__ rot) {
-    __shared__ __align__(16) float sh[8];
-    __shared__ __align__(16) float tile[2048];
+    __shared__ alignas(16) float sh[8];
+    __shared__ alignas(16) float tile[2048];
     const size_t base = (static_cast<size_t>(blockIdx.y) * hc + blockIdx.x) * D;
     const size_t wb = static_cast<size_t>(blockIdx.x) * D;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const bool rot_vec4 = hc_is_aligned16(rot + base);
+
+    if (D == 2048) {
+        // Cache h in 8 VGPRs/thread so Pass 2 eliminates the redundant global read of h (0-ULP identical summation order).
+        float hv[8];
+        float ss = 0.0f;
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const float v = h[base + threadIdx.x + 256 * k];
+            hv[k] = v;
+            ss += v * v;
+        }
+        ss = hc_warp_sum(ss);
+        if (lane == 0) sh[warp] = ss;
+        Q4_HC_LDS_BARRIER();
+        float tot = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) tot += sh[i];   // fixed order
+        const float r = rsqrtf(tot / 2048.0f + eps);
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const int d = threadIdx.x + 256 * k;
+            const float v = __fmul_rn(__fmul_rn(hv[k], r), __fadd_rn(1.0f, w[wb + d]));
+            hn[base + d] = v;
+            tile[hc_lds_swiz(d)] = v;
+        }
+        Q4_HC_LDS_BARRIER();
+        for (int sl = warp; sl < 16; sl += 8) {
+            const int off = sl * 128 + lane * 4;
+            float v[4];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) v[i] = tile[hc_lds_swiz(off + i)];
+            dk::fwht128_warp(v, lane);
+            hc_store_f4(rot + base + off, make_float4(v[0], v[1], v[2], v[3]), rot_vec4);
+        }
+        return;
+    }
+
     float ss = 0.0f;
     for (int d = threadIdx.x; d < D; d += blockDim.x) { const float v = h[base + d]; ss += v * v; }
     ss = hc_warp_sum(ss);
-    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     if (lane == 0) sh[warp] = ss;
     Q4_HC_LDS_BARRIER();
     float tot = 0.0f;
     for (int i = 0; i < (blockDim.x >> 5); ++i) tot += sh[i];   // fixed order
     const float r = rsqrtf(tot / static_cast<float>(D) + eps);
     for (int d = threadIdx.x; d < D; d += blockDim.x) {
-        const float v = h[base + d] * r * (1.0f + w[wb + d]);
+        const float v = __fmul_rn(__fmul_rn(h[base + d], r), __fadd_rn(1.0f, w[wb + d]));
         hn[base + d] = v;
-        tile[hc_lds_swiz(d)] = v;
+        if (d < 2048) tile[hc_lds_swiz(d)] = v;
     }
-    Q4_HC_LDS_BARRIER();
-    const bool rot_vec4 = (reinterpret_cast<uintptr_t>(rot + base) & 15u) == 0u;
-    for (int sl = warp; sl < D / 128; sl += (blockDim.x >> 5)) {
-        const int off = sl * 128 + lane * 4;
-        float v[4];
+    if (D <= 2048 && (D & 127) == 0) {
+        Q4_HC_LDS_BARRIER();
+        for (int sl = warp; sl < D / 128; sl += (blockDim.x >> 5)) {
+            const int off = sl * 128 + lane * 4;
+            float v[4];
 #pragma unroll
-        for (int i = 0; i < 4; ++i) v[i] = tile[hc_lds_swiz(off + i)];
-        dk::fwht128_warp(v, lane);
-        if (rot_vec4) {
-            *reinterpret_cast<float4*>(rot + base + off) = make_float4(v[0], v[1], v[2], v[3]);
-        } else {
-#pragma unroll
-            for (int i = 0; i < 4; ++i) rot[base + off + i] = v[i];
+            for (int i = 0; i < 4; ++i) v[i] = tile[hc_lds_swiz(off + i)];
+            dk::fwht128_warp(v, lane);
+            hc_store_f4(rot + base + off, make_float4(v[0], v[1], v[2], v[3]), rot_vec4);
         }
     }
 }
@@ -141,18 +186,19 @@ static __device__ __forceinline__ void s8_split2_impl(const int8_t* __restrict__
     for (int t = 0; t < NT; ++t) acc[t] = 0.0f;
 #pragma unroll 4
     for (int sb = warp; sb < nsb; sb += 4) {
-        const float eff = Q4_HC_NT_F32(er + sb * 4 + g);
-        const uint2 w = Q4_HC_NT_U2(reinterpret_cast<const uint2*>(qr + sb * 256 + idx0));
+        const float eff = Q4_HC_LD_F32(er + sb * 4 + g);
+        const uint2 w = Q4_HC_LD_U2(reinterpret_cast<const uint2*>(qr + sb * 256 + idx0));
 #pragma unroll
         for (int t = 0; t < NT; ++t) {
-            const float4* xp = reinterpret_cast<const float4*>(x + static_cast<size_t>(t) * K + sb * 256 + idx0);
-            acc[t] += eff * hc_dot8_s8_vec(w.x, w.y, xp[0], xp[1]);
+            const float* xp = x + static_cast<size_t>(t) * K + sb * 256 + idx0;
+            const bool x_vec4 = hc_is_aligned16(xp);
+            acc[t] += eff * hc_dot8_s8_vec(w.x, w.y, hc_load_f4(xp, x_vec4), hc_load_f4(xp + 4, x_vec4));
         }
     }
 #pragma unroll
     for (int t = 0; t < NT; ++t)
         acc[t] = hc_warp_sum(acc[t]);
-    __shared__ __align__(16) float part[4][NT];
+    __shared__ alignas(16) float part[4][NT];
 #pragma unroll
     for (int t = 0; t < NT; ++t)
         if (lane == 0) part[warp][t] = acc[t];
@@ -172,8 +218,8 @@ __global__ void __launch_bounds__(128, 4) k_s8_split2(const int8_t* __restrict__
 // grid (D / 2, N), block 256 (8 warps = 2 output positions d x 4 branches c).  t [N][rank = 256] (the down GEMV output).  up: packed S8_K [hc * D rows, K = rank = 256].
 __global__ void __launch_bounds__(256, 4) k_hc_up_mix(const float* __restrict__ t_all, const int8_t* __restrict__ qu, const float* __restrict__ epu, const float* __restrict__ hn_all, int hc, int D, float inv_hc,
                                                    float* __restrict__ x_all) {
-    __shared__ __align__(16) float trot[256];
-    __shared__ __align__(16) float part[8];
+    __shared__ alignas(16) float trot[256];
+    __shared__ alignas(16) float part[8];
     const int tok = blockIdx.y;
     const float* t = t_all + static_cast<size_t>(tok) * 256;
     const float* hn = hn_all + static_cast<size_t>(tok) * hc * D;
@@ -185,8 +231,8 @@ __global__ void __launch_bounds__(256, 4) k_hc_up_mix(const float* __restrict__ 
     const int d = blockIdx.x * 2 + dloc;
     const int row = c * D + d;
     const int g = lane >> 3, idx0 = g * 64 + (lane & 7) * 8;
-    const float eff = Q4_HC_NT_F32(epu + static_cast<size_t>(row) * 4 + g);
-    const uint2 w = Q4_HC_NT_U2(reinterpret_cast<const uint2*>(qu + static_cast<size_t>(row) * 256 + idx0));
+    const float eff = Q4_HC_LD_F32(epu + static_cast<size_t>(row) * 4 + g);
+    const uint2 w = Q4_HC_LD_U2(reinterpret_cast<const uint2*>(qu + static_cast<size_t>(row) * 256 + idx0));
     float acc = eff * hc_dot8_s8_trot(w.x, w.y, trot, idx0);
     acc = hc_warp_sum(acc);
     if (lane == 0) part[warp] = sigmoidf_(acc) * hn[static_cast<size_t>(c) * D + d];
@@ -208,8 +254,8 @@ static __device__ __forceinline__ void hc_up_mix_dpb_impl(
     int hc, int D, float inv_hc, float* __restrict__ x) {
     if constexpr (VEC4_OUT) static_assert(DPB == 4, "VEC4_OUT requires DPB == 4 for float4 output store");
     constexpr int IT = DPB / 2;
-    __shared__ __align__(16) float trot[256];
-    __shared__ __align__(16) float part[DPB * 4];
+    __shared__ alignas(16) float trot[256];
+    __shared__ alignas(16) float part[DPB * 4];
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int c = warp & 3, pj = warp >> 2;
     const int g = lane >> 3, idx0 = g * 64 + (lane & 7) * 8;
@@ -220,8 +266,8 @@ static __device__ __forceinline__ void hc_up_mix_dpb_impl(
     for (int it = 0; it < IT; ++it) {   // the weight rows do not depend on trot: issue their loads before the FWHT
         const int d = blockIdx.x * DPB + it * 2 + pj;
         const int row = c * D + d;
-        eff[it] = q4_hc_ldcg_f32(epu + static_cast<size_t>(row) * 4 + g);
-        wq[it] = q4_hc_ldcg_u2(reinterpret_cast<const uint2*>(qu + static_cast<size_t>(row) * 256 + idx0));
+        eff[it] = q4_hc_ld_f32(epu + static_cast<size_t>(row) * 4 + g);
+        wq[it] = q4_hc_ld_u2(reinterpret_cast<const uint2*>(qu + static_cast<size_t>(row) * 256 + idx0));
         if constexpr (RECOMPUTE_HN) {
             hv[it] = (lane == 0)
                 ? __fmul_rn(__fmul_rn(hn_or_h[static_cast<size_t>(c) * D + d], rc),
@@ -253,7 +299,7 @@ static __device__ __forceinline__ void hc_up_mix_dpb_impl(
             const float x1 = hc_quad_bcast<1>(val);
             const float x2 = hc_quad_bcast<2>(val);
             const float x3 = hc_quad_bcast<3>(val);
-            if (lane == 0) *reinterpret_cast<float4*>(x + blockIdx.x * 4) = make_float4(x0, x1, x2, x3);
+            if (lane == 0) hc_store_f4(x + blockIdx.x * 4, make_float4(x0, x1, x2, x3), hc_is_aligned16(x));
         }
     } else {
         if (threadIdx.x < DPB) {
@@ -290,20 +336,26 @@ __global__ void __launch_bounds__(256, 4) k_hc_up_mix_r_m(
 __global__ void __launch_bounds__(256, 4) k_hc_norm_rot_w32(
     const float* __restrict__ h, const float* __restrict__ w, int hc, int D, float eps,
     float* __restrict__ hn, float* __restrict__ rot) {
-    __shared__ __align__(16) float sh[8];
+    __shared__ alignas(16) float sh[8];
     const size_t base = (static_cast<size_t>(blockIdx.y) * hc + blockIdx.x) * D;
     const size_t wb = static_cast<size_t>(blockIdx.x) * D;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int sl0 = warp, sl1 = warp + 8;
-    const float4* h4 = reinterpret_cast<const float4*>(h + base);
-    const float4* w4 = reinterpret_cast<const float4*>(w + wb);
-    float4* hn4 = reinterpret_cast<float4*>(hn + base);
-    float4* rot4 = reinterpret_cast<float4*>(rot + base);
+    const float* hb = h + base;
+    const float* wbase = w + wb;
+    float* hnb = hn + base;
+    float* rotb = rot + base;
+    const bool h_vec4 = hc_is_aligned16(hb);
+    const bool w_vec4 = hc_is_aligned16(wbase);
+    const bool hn_vec4 = hc_is_aligned16(hnb);
+    const bool rot_vec4 = hc_is_aligned16(rotb);
+    const int off0 = (sl0 * 32 + lane) * 4;
+    const int off1 = (sl1 * 32 + lane) * 4;
 
-    const float4 h0 = h4[sl0 * 32 + lane];
-    const float4 h1 = h4[sl1 * 32 + lane];
-    const float4 w0 = w4[sl0 * 32 + lane];
-    const float4 w1 = w4[sl1 * 32 + lane];
+    const float4 h0 = hc_load_f4(hb + off0, h_vec4);
+    const float4 h1 = hc_load_f4(hb + off1, h_vec4);
+    const float4 w0 = hc_load_f4(wbase + off0, w_vec4);
+    const float4 w1 = hc_load_f4(wbase + off1, w_vec4);
 
     float ss = (h0.x * h0.x + h0.y * h0.y) + (h0.z * h0.z + h0.w * h0.w) +
                (h1.x * h1.x + h1.y * h1.y) + (h1.z * h1.z + h1.w * h1.w);
@@ -322,9 +374,9 @@ __global__ void __launch_bounds__(256, 4) k_hc_norm_rot_w32(
             __fmul_rn(__fmul_rn(h0.z, r), __fadd_rn(1.0f, w0.z)),
             __fmul_rn(__fmul_rn(h0.w, r), __fadd_rn(1.0f, w0.w)),
         };
-        hn4[sl0 * 32 + lane] = make_float4(v0[0], v0[1], v0[2], v0[3]);
+        hc_store_f4(hnb + off0, make_float4(v0[0], v0[1], v0[2], v0[3]), hn_vec4);
         dk::fwht128_warp(v0, lane);
-        rot4[sl0 * 32 + lane] = make_float4(v0[0], v0[1], v0[2], v0[3]);
+        hc_store_f4(rotb + off0, make_float4(v0[0], v0[1], v0[2], v0[3]), rot_vec4);
     }
     {
         float v1[4] = {
@@ -333,13 +385,13 @@ __global__ void __launch_bounds__(256, 4) k_hc_norm_rot_w32(
             __fmul_rn(__fmul_rn(h1.z, r), __fadd_rn(1.0f, w1.z)),
             __fmul_rn(__fmul_rn(h1.w, r), __fadd_rn(1.0f, w1.w)),
         };
-        hn4[sl1 * 32 + lane] = make_float4(v1[0], v1[1], v1[2], v1[3]);
+        hc_store_f4(hnb + off1, make_float4(v1[0], v1[1], v1[2], v1[3]), hn_vec4);
         dk::fwht128_warp(v1, lane);
-        rot4[sl1 * 32 + lane] = make_float4(v1[0], v1[1], v1[2], v1[3]);
+        hc_store_f4(rotb + off1, make_float4(v1[0], v1[1], v1[2], v1[3]), rot_vec4);
     }
 }
 
-// Wave32 k_s8_split2 (NT = 1..4): delegates to shared s8_split2_impl (non-temporal loads + WGP-safe LDS barrier).
+// Wave32 k_s8_split2 (NT = 1..4): delegates to shared s8_split2_impl (MALL-cached loads + WGP-safe LDS barrier).
 template <int NT>
 __global__ void __launch_bounds__(128, 4) k_s8_split2_w32(
     const int8_t* __restrict__ qa, const float* __restrict__ epa, int rows_a,
@@ -352,7 +404,7 @@ __global__ void __launch_bounds__(128, 4) k_s8_split2_w32(
 // - Streams hv/nw 1 float4 at a time instead of holding hv[16]+nw[16] (128 VGPRs -> 8 VGPRs, zero spills).
 // - Exact 32 KiB LDS (reuses rot[0..3] for partial sum -> 2 blocks/CU = 8 waves/CU in 64 KiB CU LDS).
 // - XOR-swizzled LDS eliminates 4-way FWHT write and 8-way GEMV read bank conflicts with 0 extra bytes.
-// - Non-temporal streaming loads for packed S8_K weights/scales keep h and norm_w hot in L1/L2.
+// - MALL-cached streaming loads for packed S8_K weights/scales keep h and norm_w hot in L1/L2.
 // - Register-only Wave32 RMS reduction (no __syncwarp, no 64-read LDS round-trip).
 __global__ void __launch_bounds__(128, 2) k_hc_nd_w32(
     const int8_t* __restrict__ qa, const float* __restrict__ epa, int rows_a,
@@ -360,7 +412,7 @@ __global__ void __launch_bounds__(128, 2) k_hc_nd_w32(
     const float* __restrict__ h, const float* __restrict__ w, float eps,
     float* __restrict__ out_a, float* __restrict__ out_b, float* __restrict__ rstd_out) {
     constexpr int D = 2048, K = 8192;
-    __shared__ __align__(16) float rot[K];
+    __shared__ alignas(16) float rot[K];
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const bool isb = static_cast<int>(blockIdx.x) >= rows_a;
     const int row = isb ? blockIdx.x - rows_a : blockIdx.x;
@@ -373,19 +425,21 @@ __global__ void __launch_bounds__(128, 2) k_hc_nd_w32(
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
         const int sb = warp + 4 * i;
-        ev[i] = q4_hc_ldcg_f32(er + sb * 4 + g);
-        wv[i] = q4_hc_ldcg_u2(reinterpret_cast<const uint2*>(qr + sb * 256 + idx0));
+        ev[i] = q4_hc_ld_f32(er + sb * 4 + g);
+        wv[i] = q4_hc_ld_u2(reinterpret_cast<const uint2*>(qr + sb * 256 + idx0));
     }
 
-    const float4* hg4 = reinterpret_cast<const float4*>(h + static_cast<size_t>(warp) * D);
-    const float4* wg4 = reinterpret_cast<const float4*>(w + static_cast<size_t>(warp) * D);
+    const float* hg = h + static_cast<size_t>(warp) * D;
+    const float* wg = w + static_cast<size_t>(warp) * D;
+    const bool h_vec4 = hc_is_aligned16(hg);
+    const bool w_vec4 = hc_is_aligned16(wg);
     float* mine = rot + warp * D;
     float ss = 0.0f;
 #pragma unroll 4
     for (int sl = 0; sl < 16; ++sl) {
-        const float4 hv = hg4[sl * 32 + lane];
-        ss += (hv.x * hv.x + hv.y * hv.y) + (hv.z * hv.z + hv.w * hv.w);
         const int base = sl * 128 + lane * 4;
+        const float4 hv = hc_load_f4(hg + base, h_vec4);
+        ss += (hv.x * hv.x + hv.y * hv.y) + (hv.z * hv.z + hv.w * hv.w);
         mine[hc_lds_swiz(base + 0)] = hv.x;
         mine[hc_lds_swiz(base + 1)] = hv.y;
         mine[hc_lds_swiz(base + 2)] = hv.z;
@@ -398,7 +452,7 @@ __global__ void __launch_bounds__(128, 2) k_hc_nd_w32(
 #pragma unroll 2
     for (int sl = 0; sl < 16; ++sl) {
         const int base = sl * 128 + lane * 4;
-        const float4 nw = wg4[sl * 32 + lane];
+        const float4 nw = hc_load_f4(wg + base, w_vec4);
         float v[4] = {
             __fmul_rn(__fmul_rn(mine[hc_lds_swiz(base + 0)], r), __fadd_rn(1.0f, nw.x)),
             __fmul_rn(__fmul_rn(mine[hc_lds_swiz(base + 1)], r), __fadd_rn(1.0f, nw.y)),
@@ -426,7 +480,7 @@ __global__ void __launch_bounds__(128, 2) k_hc_nd_w32(
     if (threadIdx.x == 0) (isb ? out_b : out_a)[row] = ((rot[0] + rot[1]) + rot[2]) + rot[3];
 }
 
-// Wave32 k_hc_up_mix (3-launch path, DPB=4): non-temporal weight loads, XOR-swizzled trot, WGP-safe LDS barriers, float4 output store.
+// Wave32 k_hc_up_mix (3-launch path, DPB=4): MALL-cached weight loads, XOR-swizzled trot, WGP-safe LDS barriers, float4 output store.
 template <int DPB>
 __global__ void __launch_bounds__(256, 4) k_hc_up_mix_w32(
     const float* __restrict__ t_all, const int8_t* __restrict__ qu, const float* __restrict__ epu,
@@ -437,7 +491,7 @@ __global__ void __launch_bounds__(256, 4) k_hc_up_mix_w32(
                                          hc, D, inv_hc, x_all + static_cast<size_t>(tok) * D);
 }
 
-// Wave32 2-launch companion for k_hc_nd_w32 (DPB=4): non-temporal weight loads, XOR-swizzled trot, on-the-fly hn, float4 output store.
+// Wave32 2-launch companion for k_hc_nd_w32 (DPB=4): MALL-cached weight loads, XOR-swizzled trot, on-the-fly hn, float4 output store.
 template <int DPB>
 __global__ void __launch_bounds__(256, 4) k_hc_up_mix_r_w32(
     const float* __restrict__ t, const int8_t* __restrict__ qu, const float* __restrict__ epu,
@@ -454,7 +508,7 @@ __global__ void __launch_bounds__(256, 4) k_hc_up_mix_r_w32(
 __global__ void __launch_bounds__(128, 2) k_hc_nd(const int8_t* __restrict__ qa, const float* __restrict__ epa, int rows_a, const int8_t* __restrict__ qb, const float* __restrict__ epb, const float* __restrict__ h,
                                                 const float* __restrict__ w, float eps, float* __restrict__ out_a, float* __restrict__ out_b, float* __restrict__ rstd_out) {
     constexpr int D = 2048, K = 8192;
-    __shared__ __align__(16) float rot[K];   // exact 32 KiB LDS (reuses rot[0..3] for warp reduction -> 2 blocks/CU on gfx1101)
+    __shared__ alignas(16) float rot[K];   // exact 32 KiB LDS (reuses rot[0..3] for warp reduction -> 2 blocks/CU on gfx1101)
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const bool isb = static_cast<int>(blockIdx.x) >= rows_a;
     const int row = isb ? blockIdx.x - rows_a : blockIdx.x;
@@ -466,15 +520,21 @@ __global__ void __launch_bounds__(128, 2) k_hc_nd(const int8_t* __restrict__ qa,
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
         const int sb = warp + 4 * i;
-        ev[i] = Q4_HC_NT_F32(er + sb * 4 + g);
-        wv[i] = Q4_HC_NT_U2(reinterpret_cast<const uint2*>(qr + sb * 256 + idx0));
+        ev[i] = Q4_HC_LD_F32(er + sb * 4 + g);
+        wv[i] = Q4_HC_LD_U2(reinterpret_cast<const uint2*>(qr + sb * 256 + idx0));
     }
     dk::pdl_trigger();   // STRATA_Q4_D_PDL: k_hc_up_mix_r (launched with the programmatic attribute) may start once every block of this grid is here; it waits for our completion before it reads t / rstd
-    const float4* hg4 = reinterpret_cast<const float4*>(h + static_cast<size_t>(warp) * D);
-    const float4* wg4 = reinterpret_cast<const float4*>(w + static_cast<size_t>(warp) * D);
+    const float* hg = h + static_cast<size_t>(warp) * D;
+    const float* wg = w + static_cast<size_t>(warp) * D;
+    const bool h_vec4 = hc_is_aligned16(hg);
+    const bool w_vec4 = hc_is_aligned16(wg);
     float4 hv[16], nw[16];
 #pragma unroll
-    for (int sl = 0; sl < 16; ++sl) { hv[sl] = hg4[sl * 32 + lane]; nw[sl] = wg4[sl * 32 + lane]; }
+    for (int sl = 0; sl < 16; ++sl) {
+        const int base = sl * 128 + lane * 4;
+        hv[sl] = hc_load_f4(hg + base, h_vec4);
+        nw[sl] = hc_load_f4(wg + base, w_vec4);
+    }
     float* mine = rot + warp * D;
 #pragma unroll
     for (int sl = 0; sl < 16; ++sl) *reinterpret_cast<float4*>(mine + sl * 128 + lane * 4) = hv[sl];
@@ -516,8 +576,8 @@ __global__ void __launch_bounds__(128, 2) k_hc_nd(const int8_t* __restrict__ qa,
 // k_hc_up_mix reading hn as h * rstd * (1 + w) (the same float operations that formed hn), for k_hc_nd
 __global__ void __launch_bounds__(256, 4) k_hc_up_mix_r(const float* __restrict__ t_all, const int8_t* __restrict__ qu, const float* __restrict__ epu, const float* __restrict__ h, const float* __restrict__ w,
                                                      const float* __restrict__ rstd, int hc, int D, float inv_hc, float* __restrict__ x_all) {
-    __shared__ __align__(16) float trot[256];
-    __shared__ __align__(16) float part[8];
+    __shared__ alignas(16) float trot[256];
+    __shared__ alignas(16) float part[8];
     const float* t = t_all;
     float* x = x_all;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
@@ -525,8 +585,8 @@ __global__ void __launch_bounds__(256, 4) k_hc_up_mix_r(const float* __restrict_
     const int d = blockIdx.x * 2 + dloc;
     const int row = c * D + d;
     const int g = lane >> 3, idx0 = g * 64 + (lane & 7) * 8;
-    const float eff = Q4_HC_NT_F32(epu + static_cast<size_t>(row) * 4 + g);   // the weight loads first
-    const uint2 wq = Q4_HC_NT_U2(reinterpret_cast<const uint2*>(qu + static_cast<size_t>(row) * 256 + idx0));
+    const float eff = Q4_HC_LD_F32(epu + static_cast<size_t>(row) * 4 + g);   // the weight loads first
+    const uint2 wq = Q4_HC_LD_U2(reinterpret_cast<const uint2*>(qu + static_cast<size_t>(row) * 256 + idx0));
     dk::pdl_wait();   // t and rstd come from k_hc_nd (the weight loads above do not depend on it)
     float hnv = 0.0f;
     if (lane == 0) hnv = __fmul_rn(__fmul_rn(h[static_cast<size_t>(c) * D + d], rstd[c]), __fadd_rn(1.0f, w[static_cast<size_t>(c) * D + d]));
@@ -551,14 +611,14 @@ __device__ __forceinline__ void ld_s8f(const uint8_t* sbp, int g, int idx0, uint
     const uintptr_t a = reinterpret_cast<uintptr_t>(sbp + 6 + idx0);
     if (a & 2) {
         // Read strictly [a .. a+7] (16b + aligned 32b + 16b) so idx0 == 248 never reads 2 bytes past the 262-byte superblock.
-        const uint32_t lo16 = q4_hc_nt_u16(a);
-        const uint32_t mid32 = q4_hc_nt_u32(a + 2);
-        const uint32_t hi16 = q4_hc_nt_u16(a + 6);
+        const uint32_t lo16 = q4_hc_ld_u16(a);
+        const uint32_t mid32 = q4_hc_ld_u32(a + 2);
+        const uint32_t hi16 = q4_hc_ld_u16(a + 6);
         ww[0] = lo16 | (mid32 << 16);
         ww[1] = (mid32 >> 16) | (hi16 << 16);
     } else {
-        ww[0] = q4_hc_nt_u32(a);
-        ww[1] = q4_hc_nt_u32(a + 4);
+        ww[0] = q4_hc_ld_u32(a);
+        ww[1] = q4_hc_ld_u32(a + 4);
     }
 }
 
@@ -574,19 +634,20 @@ __global__ void __launch_bounds__(128, 4) k_s8_split2f(const uint8_t* __restrict
         uint32_t ww[2];
         float eff;
         ld_s8f(wr + static_cast<size_t>(sb) * 262, g, idx0, ww, eff);
-        const float4* xp = reinterpret_cast<const float4*>(x + sb * 256 + idx0);
-        acc += eff * hc_dot8_s8_vec(ww[0], ww[1], xp[0], xp[1]);
+        const float* xp = x + sb * 256 + idx0;
+        const bool x_vec4 = hc_is_aligned16(xp);
+        acc += eff * hc_dot8_s8_vec(ww[0], ww[1], hc_load_f4(xp, x_vec4), hc_load_f4(xp + 4, x_vec4));
     }
     acc = hc_warp_sum(acc);
-    __shared__ __align__(16) float part[4];
+    __shared__ alignas(16) float part[4];
     if (lane == 0) part[warp] = acc;
     Q4_HC_LDS_BARRIER();
     if (threadIdx.x == 0) (isb ? out_b : out_a)[row] = ((part[0] + part[1]) + part[2]) + part[3];
 }
 
 __global__ void __launch_bounds__(256, 4) k_hc_up_mix_f(const float* __restrict__ t, const uint8_t* __restrict__ wu, const float* __restrict__ hn, int hc, int D, float inv_hc, float* __restrict__ x) {
-    __shared__ __align__(16) float trot[256];
-    __shared__ __align__(16) float part[8];
+    __shared__ alignas(16) float trot[256];
+    __shared__ alignas(16) float part[8];
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     if (warp < 2) hc_trot_fwht(t, inv_hc, warp, lane, trot);
     Q4_HC_LDS_BARRIER();
@@ -626,8 +687,8 @@ static __device__ __forceinline__ void hc_up_mix_fwht_impl(
     float* __restrict__ x, float* __restrict__ xr) {
     static_assert(BLOCK_WARPS == 8 || BLOCK_WARPS == 16, "BLOCK_WARPS must divide 128 (8 or 16)");
     constexpr int POS_PER_WARP = 128 / BLOCK_WARPS;
-    __shared__ __align__(16) float trot[256];
-    __shared__ __align__(16) float x_tile[128];
+    __shared__ alignas(16) float trot[256];
+    __shared__ alignas(16) float x_tile[128];
 
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
@@ -648,8 +709,8 @@ static __device__ __forceinline__ void hc_up_mix_fwht_impl(
                 ld_s8f(wu + row * 262, g, idx0, ww, eff_first[c]);
                 w_first[c] = make_uint2(ww[0], ww[1]);
             } else {
-                eff_first[c] = Q4_HC_NT_F32(epu + row * 4 + g);
-                w_first[c] = Q4_HC_NT_U2(reinterpret_cast<const uint2*>(qu + row * 256 + idx0));
+                eff_first[c] = Q4_HC_LD_F32(epu + row * 4 + g);
+                w_first[c] = Q4_HC_LD_U2(reinterpret_cast<const uint2*>(qu + row * 256 + idx0));
             }
         }
     }
@@ -709,8 +770,8 @@ static __device__ __forceinline__ void hc_up_mix_fwht_impl(
                 ld_s8f(wu + row * 262, g, idx0, ww, eff);
                 acc = eff * hc_dot8_s8_trot(ww[0], ww[1], trot, idx0);
             } else {
-                const float eff = Q4_HC_NT_F32(epu + row * 4 + g);
-                const uint2 w = Q4_HC_NT_U2(reinterpret_cast<const uint2*>(qu + row * 256 + idx0));
+                const float eff = Q4_HC_LD_F32(epu + row * 4 + g);
+                const uint2 w = Q4_HC_LD_U2(reinterpret_cast<const uint2*>(qu + row * 256 + idx0));
                 acc = eff * hc_dot8_s8_trot(w.x, w.y, trot, idx0);
             }
             acc = hc_warp_sum(acc);
@@ -734,20 +795,10 @@ static __device__ __forceinline__ void hc_up_mix_fwht_impl(
 #pragma unroll
         for (int i = 0; i < 4; ++i) v[i] = x_tile[hc_lds_swiz(lane * 4 + i)];
         float* xp = x + d_base + lane * 4;
-        if ((reinterpret_cast<uintptr_t>(xp) & 15u) == 0u) {
-            *reinterpret_cast<float4*>(xp) = make_float4(v[0], v[1], v[2], v[3]);
-        } else {
-#pragma unroll
-            for (int i = 0; i < 4; ++i) xp[i] = v[i];
-        }
+        hc_store_f4(xp, make_float4(v[0], v[1], v[2], v[3]), hc_is_aligned16(xp));
         dk::fwht128_warp(v, lane);
         float* xrp = xr + d_base + lane * 4;
-        if ((reinterpret_cast<uintptr_t>(xrp) & 15u) == 0u) {
-            *reinterpret_cast<float4*>(xrp) = make_float4(v[0], v[1], v[2], v[3]);
-        } else {
-#pragma unroll
-            for (int i = 0; i < 4; ++i) xrp[i] = v[i];
-        }
+        hc_store_f4(xrp, make_float4(v[0], v[1], v[2], v[3]), hc_is_aligned16(xrp));
     }
 }
 
@@ -811,13 +862,14 @@ __global__ void __launch_bounds__(128, 2) k_s8_split2_nt(const int8_t* __restric
         float eff[RB];
 #pragma unroll
         for (int r = 0; r < RB; ++r) {
-            eff[r] = Q4_HC_NT_F32(ep + static_cast<size_t>(row0 + r) * (K >> 6) + sb * 4 + g);
-            w[r] = Q4_HC_NT_U2(reinterpret_cast<const uint2*>(q + static_cast<size_t>(row0 + r) * K + sb * 256 + idx0));
+            eff[r] = Q4_HC_LD_F32(ep + static_cast<size_t>(row0 + r) * (K >> 6) + sb * 4 + g);
+            w[r] = Q4_HC_LD_U2(reinterpret_cast<const uint2*>(q + static_cast<size_t>(row0 + r) * K + sb * 256 + idx0));
         }
 #pragma unroll
         for (int t = 0; t < NT; ++t) {
-            const float4* xp = reinterpret_cast<const float4*>(x + static_cast<size_t>(t) * K + sb * 256 + idx0);
-            const float4 xa = xp[0], xb = xp[1];
+            const float* xp = x + static_cast<size_t>(t) * K + sb * 256 + idx0;
+            const bool x_vec4 = hc_is_aligned16(xp);
+            const float4 xa = hc_load_f4(xp, x_vec4), xb = hc_load_f4(xp + 4, x_vec4);
 #pragma unroll
             for (int r = 0; r < RB; ++r)
                 acc[r][t] += eff[r] * hc_dot8_s8_vec(w[r].x, w[r].y, xa, xb);
@@ -828,7 +880,7 @@ __global__ void __launch_bounds__(128, 2) k_s8_split2_nt(const int8_t* __restric
 #pragma unroll
         for (int t = 0; t < NT; ++t)
             acc[r][t] = hc_warp_sum(acc[r][t]);
-    __shared__ __align__(16) float part[4][RB][NT];
+    __shared__ alignas(16) float part[4][RB][NT];
 #pragma unroll
     for (int r = 0; r < RB; ++r)
 #pragma unroll
@@ -845,8 +897,8 @@ __global__ void __launch_bounds__(128, 2) k_s8_split2_nt(const int8_t* __restric
 template <int NT>
 __global__ void __launch_bounds__(256, 2) k_hc_up_mix_n(const float* __restrict__ t_all, const int8_t* __restrict__ qu, const float* __restrict__ epu, const float* __restrict__ hn_all, int hc, int D,
                                                      float inv_hc, float* __restrict__ x_all) {
-    __shared__ __align__(16) float trot[NT][256];
-    __shared__ __align__(16) float part[NT][8];
+    __shared__ alignas(16) float trot[NT][256];
+    __shared__ alignas(16) float part[NT][8];
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     if (warp < 2) {   // silu(t / hc) then FWHT-128 of each half, per token
 #pragma unroll
@@ -858,8 +910,8 @@ __global__ void __launch_bounds__(256, 2) k_hc_up_mix_n(const float* __restrict_
     const int d = blockIdx.x * 2 + dloc;
     const int row = c * D + d;
     const int g = lane >> 3, idx0 = g * 64 + (lane & 7) * 8;
-    const float eff = Q4_HC_NT_F32(epu + static_cast<size_t>(row) * 4 + g);
-    const uint2 w = Q4_HC_NT_U2(reinterpret_cast<const uint2*>(qu + static_cast<size_t>(row) * 256 + idx0));
+    const float eff = Q4_HC_LD_F32(epu + static_cast<size_t>(row) * 4 + g);
+    const uint2 w = Q4_HC_LD_U2(reinterpret_cast<const uint2*>(qu + static_cast<size_t>(row) * 256 + idx0));
 #pragma unroll
     for (int tk = 0; tk < NT; ++tk) {
         float acc = eff * hc_dot8_s8_trot(w.x, w.y, trot[tk], idx0);

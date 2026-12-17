@@ -86,7 +86,12 @@ def build_exe(raw: str, backend: str) -> Path:
         require(values.get(key) == value, f"{backend} build must have {key}={value}: {cache}")
     key, arch = ("CMAKE_HIP_ARCHITECTURES", "gfx1101") if backend == "hip" else ("CMAKE_CUDA_ARCHITECTURES", "86")
     configured = next((v for k, v in values.items() if k.startswith(key + ":")), "")
-    archs = [part.removesuffix("-real").removesuffix("-virtual") for part in configured.split(";")]
+    archs = [
+        (part.strip().split(":", 1)[0] if backend == "hip" else part.strip())
+        .removesuffix("-real").removesuffix("-virtual")
+        for part in configured.split(";")
+        if part.strip()
+    ]
     require(arch in archs, f"{backend} build must explicitly include {arch}: {cache}")
     return exe
 
@@ -361,10 +366,19 @@ def convert(base: Path, hip: Path, cuda: Path, cut: int, amd: str, nv: str, port
 def write_new(path: Path, payload: str) -> None:
     # O_EXCL protects existing configs, including aliases/symlinks. This is
     # called only on explicitly requested output, after all checks passed.
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_CLOEXEC", 0)
+    fd = os.open(path, flags, 0o600)
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f = os.fdopen(fd, "w", encoding="utf-8")
+    except BaseException:
+        os.close(fd)
+        path.unlink(missing_ok=True)
+        raise
+    try:
+        with f:
             f.write(payload)
+            f.flush()
+            os.fsync(f.fileno())
     except BaseException:
         path.unlink(missing_ok=True)
         raise

@@ -69,11 +69,8 @@ __device__ __forceinline__ float block_sumf(float v, float* scratch) {
     if (lane == 0) scratch[warp] = v;
     STRATA_HIP_LDS_BARRIER();
     const int nw = ((int) blockDim.x + 31) >> 5;
-    v = (threadIdx.x < nw) ? scratch[threadIdx.x] : 0.0f;
-    if (warp == 0) v = warp_sumf(v);
-    if (threadIdx.x == 0) scratch[0] = v;
-    STRATA_HIP_LDS_BARRIER();
-    return scratch[0];
+    v = (lane < nw) ? scratch[lane] : 0.0f;
+    return warp_sumf(v);
 }
 
 __device__ __forceinline__ float dot_bf16_vec8(uint4 wv, const float* __restrict__ xp) {
@@ -341,7 +338,7 @@ inline bool no_multi_gr() {
     const int state = strata::common::detail::env_flag_tristate("STRATA_NO_MULTI_GR");
     if (state >= 0) return state == 1;
     const char* v = std::getenv("STRATA_NO_MULTI_GR");
-    return (v != nullptr && v[0] != '\0') ? (std::atoi(v) != 0) : false;
+    return (v != nullptr && v[0] != '\0') ? (std::strtol(v, nullptr, 10) != 0) : false;
 }
 
 }  // namespace

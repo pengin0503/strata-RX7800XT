@@ -1,8 +1,10 @@
 // src/kernels/cuda/kv_stream.cu - see include/strata/kernels/kv_stream.hpp.
 // PR #19 Lane 02: hardened async H2D/D2H ring invariants without HIP Graphs, 64-bit byte-offset safety
 // for 1M context (Qwen4-35B-A3B & Qwen4-27B Dense), miss-list OOB protection, and Wave32 mask portability.
-// R37 Lane 08: non-temporal 128-bit/64-bit streaming loads for cold host KV pages (zero 64 MiB MALL pollution),
-// Wave32 DPP lookup aggregation (32x fewer LDS atomics), and vectorized int4 reset stores.
+// R37 Lane 08: vectorized 128-bit/64-bit loads for host KV pages, Wave32 DPP lookup aggregation
+// (32x fewer LDS atomics), and vectorized int4 reset stores.
+// R51 Stream 3: replace RDNA3 P0 nontemporal loads with MALL-preserving cached loads, alignas(16) LDS,
+// and skip zero-length / redundant self-copy KV page writes cleanly.
 #include "strata/kernels/kv_stream.hpp"
 #include "strata/core/hip_wave32_primitives.cuh"
 #include "strata/kernels/kv_q4.hpp"
@@ -34,28 +36,11 @@ constexpr unsigned int kWarpFullMask = 0xffffffffu;
 static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "kv_stream.cu requires Wave32 (gfx1101)");
 #endif
 
-#if defined(__HIP_PLATFORM_AMD__) && defined(__HIP_DEVICE_COMPILE__)
-#if defined(__has_builtin)
-#if __has_builtin(__builtin_nontemporal_load)
-#define STRATA_KVS_HAS_NT_LOAD 1
-#endif
-#endif
-#endif
-#ifndef STRATA_KVS_HAS_NT_LOAD
-#define STRATA_KVS_HAS_NT_LOAD 0
-#endif
-
-#if STRATA_KVS_HAS_NT_LOAD
-using kvs_u32x4 = uint32_t __attribute__((ext_vector_type(4)));
-using kvs_u32x2 = uint32_t __attribute__((ext_vector_type(2)));
-#endif
-
-// Non-temporal streaming loads for read-once cold host KV pages over PCIe so long-context
-// page streaming never allocates or evicts hot weights in gfx1101's 64 MiB MALL.
-__device__ __forceinline__ uint4 kvs_nt_load_u4(const uint4* ptr) {
-#if STRATA_KVS_HAS_NT_LOAD
-    const kvs_u32x4 v = __builtin_nontemporal_load(reinterpret_cast<const kvs_u32x4*>(ptr));
-    return make_uint4(v[0], v[1], v[2], v[3]);
+// Vectorized MALL-preserving cached loads for host KV pages on gfx1101 (__ldg, zero RDNA 3
+// nontemporal cache-bypass regressions) with __ldcs on CUDA sm_86+.
+__device__ __forceinline__ uint4 kvs_load_u4(const uint4* ptr) {
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIP_DEVICE_COMPILE__)
+    return __ldg(ptr);
 #elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 350
     return __ldcs(ptr);
 #else
@@ -63,10 +48,9 @@ __device__ __forceinline__ uint4 kvs_nt_load_u4(const uint4* ptr) {
 #endif
 }
 
-__device__ __forceinline__ uint2 kvs_nt_load_u2(const uint2* ptr) {
-#if STRATA_KVS_HAS_NT_LOAD
-    const kvs_u32x2 v = __builtin_nontemporal_load(reinterpret_cast<const kvs_u32x2*>(ptr));
-    return make_uint2(v[0], v[1]);
+__device__ __forceinline__ uint2 kvs_load_u2(const uint2* ptr) {
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIP_DEVICE_COMPILE__)
+    return __ldg(ptr);
 #elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 350
     return __ldcs(ptr);
 #else
@@ -74,9 +58,9 @@ __device__ __forceinline__ uint2 kvs_nt_load_u2(const uint2* ptr) {
 #endif
 }
 
-__device__ __forceinline__ uint32_t kvs_nt_load_u32(const uint32_t* ptr) {
-#if STRATA_KVS_HAS_NT_LOAD
-    return __builtin_nontemporal_load(ptr);
+__device__ __forceinline__ uint32_t kvs_load_u32(const uint32_t* ptr) {
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIP_DEVICE_COMPILE__)
+    return __ldg(ptr);
 #elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 350
     return __ldcs(ptr);
 #else
@@ -84,9 +68,9 @@ __device__ __forceinline__ uint32_t kvs_nt_load_u32(const uint32_t* ptr) {
 #endif
 }
 
-__device__ __forceinline__ uint8_t kvs_nt_load_u8(const uint8_t* ptr) {
-#if STRATA_KVS_HAS_NT_LOAD
-    return __builtin_nontemporal_load(ptr);
+__device__ __forceinline__ uint8_t kvs_load_u8(const uint8_t* ptr) {
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIP_DEVICE_COMPILE__)
+    return __ldg(ptr);
 #elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 350
     return __ldcs(ptr);
 #else
@@ -202,7 +186,7 @@ __device__ __forceinline__ void resolve_body(KvStreamMap m, const int32_t* __res
                                              const int32_t* __restrict__ steps, int n_q, int cap, int page_size) {
     if constexpr (SwiftClock) page_size = 4;
     __shared__ int s_nmiss, s_lookups, s_cut;
-    __shared__ __align__(16) int warp_sums[32];
+    __shared__ alignas(16) int warp_sums[32];
     const int32_t prior = m.ctl[0];
     const int32_t epoch = kv_epoch_successor(prior);
     if (kv_epoch_needs_clear(prior)) {
@@ -407,7 +391,7 @@ __device__ __forceinline__ uint32_t kv_q4_expand4_u32(uint32_t nib4) {
 
 // All runs remain aligned at page boundaries. A packed K or V page reads half the original
 // bytes; expand directly to the INT8 reader layout. Scale runs have no packing or displacement.
-// All host source reads use non-temporal streaming loads to avoid polluting 64 MiB MALL on gfx1101.
+// All host source reads use vectorized MALL-preserving cached loads on gfx1101.
 __device__ __forceinline__ void copy_page(const Runs& r, long long b, long long sl) {
     for (int a = 0; a < r.n; ++a) {
         if (r.src[a] == nullptr || r.dst[a] == nullptr || r.len[a] <= 0) continue;
@@ -421,11 +405,11 @@ __device__ __forceinline__ void copy_page(const Runs& r, long long b, long long 
                 const uint8_t* src_p = r.src[a] + offset;
                 if ((len & 15u) == 0 && (reinterpret_cast<uintptr_t>(src_p) & 7u) == 0 &&
                     (reinterpret_cast<uintptr_t>(out) & 15u) == 0) {
-                    // Widened 8B NT PCIe read -> 16B coalesced VRAM store (1 iteration/thread for 2048B pages @ 128T).
+                    // Widened 8B cached PCIe read -> 16B coalesced VRAM store (1 iteration/thread for 2048B pages @ 128T).
                     const auto* src = reinterpret_cast<const uint2*>(src_p);
                     auto* dst = reinterpret_cast<uint4*>(out);
                     for (unsigned i = threadIdx.x; i < len / 16; i += blockDim.x) {
-                        const uint2 w = kvs_nt_load_u2(src + i);
+                        const uint2 w = kvs_load_u2(src + i);
                         uint4 v;
                         v.x = kv_q4_expand4_u32(w.x);
                         v.y = kv_q4_expand4_u32(w.x >> 16);
@@ -438,7 +422,7 @@ __device__ __forceinline__ void copy_page(const Runs& r, long long b, long long 
                     const auto* src = reinterpret_cast<const uint32_t*>(src_p);
                     auto* dst = reinterpret_cast<uint64_t*>(out);
                     for (unsigned i = threadIdx.x; i < len / 8; i += blockDim.x) {
-                        const uint32_t word = kvs_nt_load_u32(src + i);
+                        const uint32_t word = kvs_load_u32(src + i);
                         const uint32_t lo = kv_q4_expand4_u32(word);
                         const uint32_t hi = kv_q4_expand4_u32(word >> 16);
                         dst[i] = uint64_t(lo) | (uint64_t(hi) << 32);
@@ -447,7 +431,7 @@ __device__ __forceinline__ void copy_page(const Runs& r, long long b, long long 
                     // The x2 append path permits two-byte-aligned subpools.
                     // Neither a 32-bit load nor a 64-bit store is safe there.
                     for (unsigned i = threadIdx.x; i < len / 2; i += blockDim.x) {
-                        const uint8_t pair = kvs_nt_load_u8(src_p + i);
+                        const uint8_t pair = kvs_load_u8(src_p + i);
                         out[2 * i] = uint8_t(kv_q4_expand(pair & 15));
                         out[2 * i + 1] = uint8_t(kv_q4_expand(pair >> 4));
                     }
@@ -456,24 +440,25 @@ __device__ __forceinline__ void copy_page(const Runs& r, long long b, long long 
             }
         }
         const uint8_t* src_b = r.src[a] + offset;
+        if (src_b == out) continue;
         const uintptr_t align_bits = reinterpret_cast<uintptr_t>(src_b) | reinterpret_cast<uintptr_t>(out);
         if ((align_bits & 15u) == 0u) {
             const auto* src = reinterpret_cast<const uint4*>(src_b);
             auto* dst = reinterpret_cast<uint4*>(out);
             const unsigned n16 = len >> 4;
 #pragma unroll 4
-            for (unsigned i = threadIdx.x; i < n16; i += blockDim.x) dst[i] = kvs_nt_load_u4(src + i);
+            for (unsigned i = threadIdx.x; i < n16; i += blockDim.x) dst[i] = kvs_load_u4(src + i);
             const unsigned tail_off = n16 << 4;
-            for (unsigned i = tail_off + threadIdx.x; i < len; i += blockDim.x) out[i] = kvs_nt_load_u8(src_b + i);
+            for (unsigned i = tail_off + threadIdx.x; i < len; i += blockDim.x) out[i] = kvs_load_u8(src_b + i);
         } else if ((align_bits & 3u) == 0u) {
             const auto* src = reinterpret_cast<const uint32_t*>(src_b);
             auto* dst = reinterpret_cast<uint32_t*>(out);
             const unsigned n4 = len >> 2;
-            for (unsigned i = threadIdx.x; i < n4; i += blockDim.x) dst[i] = kvs_nt_load_u32(src + i);
+            for (unsigned i = threadIdx.x; i < n4; i += blockDim.x) dst[i] = kvs_load_u32(src + i);
             const unsigned tail_off = n4 << 2;
-            for (unsigned i = tail_off + threadIdx.x; i < len; i += blockDim.x) out[i] = kvs_nt_load_u8(src_b + i);
+            for (unsigned i = tail_off + threadIdx.x; i < len; i += blockDim.x) out[i] = kvs_load_u8(src_b + i);
         } else {
-            for (unsigned i = threadIdx.x; i < len; i += blockDim.x) out[i] = kvs_nt_load_u8(src_b + i);
+            for (unsigned i = threadIdx.x; i < len; i += blockDim.x) out[i] = kvs_load_u8(src_b + i);
         }
     }
 }
@@ -505,6 +490,7 @@ __global__ void STRATA_KVS_LB(128, 4) copy_groups_kernel(KvCopyGroups cg) {
 // One block per missed block (grid-stride): copy its runs from the host copy into its slot, 16 B per thread.
 __global__ void STRATA_KVS_LB(128, 4) copy_kernel(KvStreamMap m, Runs r) {
     const int need = m.ctl[2];
+    if (need <= 0) return;
     for (int k = blockIdx.x; k < need; k += gridDim.x) {
         const long long b = m.miss_block[k], sl = m.miss_slot[k];
         if (b < 0 || sl < 0) continue;
@@ -776,8 +762,10 @@ void kv_ring_restore(const QsaAttnPools& slots, const KvHostPools& host, int fmt
         for (int a = 0; a < r.n; ++a) {
             if (r.src[a] == nullptr || r.dst[a] == nullptr || r.len[a] <= 0) continue;
             const size_t len64 = (size_t) r.len[a];
-            if (cudaMemcpyAsync(r.dst[a] + (size_t) sl * len64, r.src[a] + (size_t) b * len64,
-                                (size_t) run * len64, cudaMemcpyDefault, cs) != cudaSuccess)
+            uint8_t* const dst_p = r.dst[a] + (size_t) sl * len64;
+            const uint8_t* const src_p = r.src[a] + (size_t) b * len64;
+            if (dst_p == src_p) continue;
+            if (cudaMemcpyAsync(dst_p, src_p, (size_t) run * len64, cudaMemcpyDefault, cs) != cudaSuccess)
                 check("ring restore");
         }
         b += run;
@@ -796,7 +784,7 @@ void kv_stage_from_host(const QsaAttnPools& stage, const KvHostPools& host, int 
         return;
     }
     for (int a = 0; a < r.n; ++a) {
-        if (r.src[a] == nullptr || r.dst[a] == nullptr || r.len[a] <= 0) continue;
+        if (r.src[a] == nullptr || r.dst[a] == nullptr || r.len[a] <= 0 || r.dst[a] == r.src[a]) continue;
         const size_t bytes = (size_t) n_blocks * (size_t) r.len[a];
         if (cudaMemcpyAsync(r.dst[a], r.src[a], bytes, cudaMemcpyDefault, cs) != cudaSuccess)
             check("stage");
@@ -819,7 +807,7 @@ void kv_unstage_to_host(const QsaAttnPools& stage, const KvHostPools& host, int 
     }
     const Runs r = runs_of(stage, host, fmt, s);   // src: the host copy, dst: the staging pool (identity layout both)
     for (int a = 0; a < r.n; ++a) {
-        if (r.src[a] == nullptr || r.dst[a] == nullptr || r.len[a] <= 0) continue;
+        if (r.src[a] == nullptr || r.dst[a] == nullptr || r.len[a] <= 0 || r.dst[a] == r.src[a]) continue;
         const size_t len64 = (size_t) r.len[a];
         const size_t off = (size_t) b0 * len64;
         const size_t bytes = (size_t) (b1 - b0) * len64;

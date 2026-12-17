@@ -23222,6 +23222,12 @@ int main(int argc, char** argv) {
                     cancelled = true;   // stopped while reading the prompt: refill the lent slots below, then DONE cancel
                     break;
                 }
+                if (lookup_enabled && max_new != 1 && to > at &&
+                    strata::spec::SuffixDrafter::prefill_overlap_from_env()) {
+                    const size_t chunk_rows = static_cast<size_t>(to - at);
+                    sfx.ingest_prompt_prefix(ids.data(), static_cast<size_t>(to),
+                                             std::max<size_t>(4096u, 4u * chunk_rows));
+                }
                 at = to;
                 if ((to == turn_at || to == root_at || to == message_at || to == pin_at) &&
                     !checkpoint_at(to, nullptr, to == message_at && to != turn_at && to != root_at && to != pin_at)) {   // the tail kind leaves first

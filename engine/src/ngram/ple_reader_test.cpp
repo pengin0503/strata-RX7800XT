@@ -12,6 +12,7 @@
 #include "strata/kernels/ngram.hpp"
 #include "strata/ngram/ple_reader.hpp"
 #include "strata/platform/direct_file.hpp"
+#include "zen5_avx512_table_lookup.hpp"
 
 #include <algorithm>
 #include <array>
@@ -1152,7 +1153,89 @@ void verifier_ple_window_keys() {
     }
 }
 
+// Bit-exact 0-ULP parity for Zen 5 AVX-512 branchless FP8 E4M3 decoder and hoisted
+// gather_dequant_ram_table dispatcher across all TableFormats, tail dims, and OOB rows.
+void zen5_avx512_table_lookup_parity() {
+    using namespace strata::ngram::zen5;
+    // 1. Exhaustive 256-entry FP8 E4M3FN check (signed zeros, subnormals, NaN guards, normal range)
+    //    across multiple scales and both full-vector (256) and tail-masked (19) dimensions.
+    alignas(64) uint8_t all_fp8[256];
+    for (uint32_t i = 0; i < 256u; ++i) all_fp8[i] = static_cast<uint8_t>(i);
+    for (float sc : {1.0f, -0.75f, 0.0f, 3.5f}) {
+        for (uint32_t dim : {256u, 19u, 1u, 160u}) {
+            TableDesc d{};
+            d.base = all_fp8;
+            d.n_rows = 256u / dim;
+            d.row_dim = dim;
+            d.row_bytes = dim;
+            d.format = TableFormat::F8_E4M3;
+            d.table_scale = sc;
+            const size_t n_req = static_cast<size_t>(d.n_rows) + 1u;  // +1 OOB row
+            std::vector<uint32_t> ids(n_req);
+            for (size_t i = 0; i < n_req; ++i) ids[i] = static_cast<uint32_t>(i);
+            std::vector<float> ref(n_req * dim, -1.0f), got(n_req * dim, -2.0f);
+            gather_dequant_ram_table(d, ids.data(), n_req, ref.data(), true, 4u);
+            gather_dequant_ram_table(d, ids.data(), n_req, got.data(), false, 4u);
+            const ParityResult pr = compare_bit_exact(ref.data(), got.data(), ref.size());
+            CHECK(pr.bit_exact, "zen5 FP8 E4M3 parity failed (dim=%u scale=%g first_bad=%zu max_ulp=%u)",
+                  dim, (double) sc, pr.first_bad_idx, pr.max_ulp_diff);
+        }
+    }
+    // 2. All TableFormats through hoisted gather_dequant_ram_table (including OOB and non-unit post-scale)
+    struct FmtCase { TableFormat fmt; uint32_t dim; uint32_t rb; float scale; };
+    const FmtCase cases[] = {
+        {TableFormat::IQ4_NL,        160u,  90u, 1.0f},
+        {TableFormat::IQ4_NL,        160u,  90u, 0.5f},
+        {TableFormat::Q4_0,          160u,  90u, 1.0f},
+        {TableFormat::Q5_0,          160u, 110u, 1.0f},
+        {TableFormat::Q5_1,          160u, 120u, 1.0f},
+        {TableFormat::Q8_0,          160u, 170u, 1.0f},
+        {TableFormat::F8_E4M3,       160u, 160u, 0.75f},
+        {TableFormat::ENGRAM_I8_F32,  96u, 100u, 1.0f},
+        {TableFormat::BF16,          160u, 320u, 1.0f},
+        {TableFormat::BF16,           19u,  38u, 1.25f},
+    };
+    std::mt19937 rng(0x5EED512u);
+    for (const FmtCase& c : cases) {
+        constexpr uint32_t kRows = 24;
+        std::vector<uint8_t> table(static_cast<size_t>(kRows) * c.rb);
+        for (uint8_t& b : table) b = static_cast<uint8_t>(rng() & 0xFFu);
+        // Keep fp16/f32 scales finite so NaN payload differences never obscure parity checks
+        for (uint32_t r = 0; r < kRows; ++r) {
+            uint8_t* row = table.data() + static_cast<size_t>(r) * c.rb;
+            if (c.fmt == TableFormat::ENGRAM_I8_F32) {
+                const float s = (r % 2 == 0 ? 1.0f : -1.0f) * (0.125f + 0.03125f * static_cast<float>(r));
+                std::memcpy(row, &s, 4);
+            } else if (c.fmt == TableFormat::BF16) {
+                for (uint32_t j = 0; j < c.dim; ++j) row[j * 2 + 1] &= 0x7Bu;
+            } else if (c.fmt != TableFormat::F8_E4M3) {
+                const uint32_t blk_b = c.rb / (c.dim / 32u);
+                for (uint32_t b = 0; b < c.dim / 32u; ++b) {
+                    row[b * blk_b + 1] &= 0x7Bu;
+                    if (c.fmt == TableFormat::Q5_1) row[b * blk_b + 3] &= 0x7Bu;
+                }
+            }
+        }
+        TableDesc d{};
+        d.base = table.data();
+        d.n_rows = kRows;
+        d.row_dim = c.dim;
+        d.row_bytes = c.rb;
+        d.format = c.fmt;
+        d.table_scale = c.scale;
+        std::vector<uint32_t> ids = {0, 7, kRows - 1, kRows, 3, 15, 2, 19, kRows + 5, 1, 11, 23, 4, 8, 12, 16, 20, 6};
+        std::vector<float> ref(ids.size() * c.dim, -3.0f), got(ids.size() * c.dim, -4.0f);
+        gather_dequant_ram_table(d, ids.data(), ids.size(), ref.data(), true, 8u);
+        gather_dequant_ram_table(d, ids.data(), ids.size(), got.data(), false, 8u);
+        const ParityResult pr = compare_bit_exact(ref.data(), got.data(), ref.size());
+        CHECK(pr.bit_exact, "zen5 gather_dequant parity failed (fmt=%u dim=%u first_bad=%zu max_ulp=%u)",
+              static_cast<unsigned>(c.fmt), c.dim, pr.first_bad_idx, pr.max_ulp_diff);
+    }
+    if (g_fail == 0) std::printf("zen5 AVX-512 FP8 E4M3 & hoisted gather_dequant bit-exact parity: OK\n");
+}
+
 void all_formats_round_trip(const std::string& dir) {
+    zen5_avx512_table_lookup_parity();
     contiguous_keys_match_ordered_oracle();
     verifier_ple_window_keys();
     ple_files_are_told_from_model_shards(dir);     // #6026: which --ple-gguf files stay out of the dense shard list
@@ -1351,6 +1434,23 @@ int selftest(const std::string& dir, uint32_t rb) {
         std::this_thread::sleep_for(std::chrono::milliseconds(150));
         CHECK(rd.snapshot().keepalive_reads == 0, "keep-alive without the worker thread");
     }
+#if defined(__linux__)
+    // Verify RAM_NOPIN cached-at-open prefetch toggle (OFF vs ON with lookahead=4) produces bit-exact rows.
+    for (const char* overlap : {"0", "1"}) {
+        const PleTestEnv nopin("STRATA_PLE_RAM_NOPIN", "1"),
+                         pref("STRATA_PLE_PREFETCH_OVERLAP", overlap),
+                         ahead("STRATA_PLE_PREFETCH_LOOKAHEAD", "4");
+        ng::PleReader rd;
+        std::string err;
+        CHECK(rd.open(path, HEADER, N, 16, 0, err, false, rb), "ram_nopin open (overlap=%s): %s", overlap, err.c_str());
+        if (rd.has_ram_table()) {
+            std::vector<uint32_t> batch(64);
+            for (auto& r : batch) r = rng() % N;
+            batch[7] = N + 3;  // out-of-range row must zero-fill
+            check_rows(rd, batch, N, rb, "ram_nopin prefetch");
+        }
+    }
+#endif
     std::filesystem::remove(path);
     std::printf("ple_reader selftest (row_bytes=%u): %s\n", rb, g_fail ? "FAILED" : "OK");
     return g_fail ? 1 : 0;

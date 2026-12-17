@@ -68,18 +68,24 @@ __device__ __forceinline__ void doorbell_signal_seq(uint32_t* seq) {
 }
 
 __device__ __forceinline__ void copy_vec_block(const float* __restrict__ x, float* x_out, int n) {
-    if ((n & 3) == 0 && ((uintptr_t) x & 15u) == 0u && ((uintptr_t) x_out & 15u) == 0u) {
+    if (n >= 4 && ((uintptr_t) x & 15u) == 0u && ((uintptr_t) x_out & 15u) == 0u) {
         const float4* x4 = reinterpret_cast<const float4*>(x);
         float4* xo4 = reinterpret_cast<float4*>(x_out);
         const int n4 = n >> 2;
         for (int i = threadIdx.x; i < n4; i += blockDim.x) xo4[i] = x4[i];
+        const int tail0 = n4 << 2;
+        for (int i = tail0 + (int) threadIdx.x; i < n; i += blockDim.x) x_out[i] = x[i];
     } else {
         for (int i = threadIdx.x; i < n; i += blockDim.x) x_out[i] = x[i];
     }
 }
 
+inline bool ptrs_aligned_16(const void* a, const void* b) {
+    return a != nullptr && b != nullptr && ((uintptr_t) a & 15u) == 0u && ((uintptr_t) b & 15u) == 0u;
+}
+
 inline bool is_aligned_f4(const void* a, const void* b, int64_t n) {
-    return a != nullptr && b != nullptr && (n & 3) == 0 && ((uintptr_t) a & 15u) == 0u && ((uintptr_t) b & 15u) == 0u;
+    return (n & 3) == 0 && ptrs_aligned_16(a, b);
 }
 
 inline void require_aligned_f4(const char* what, const void* a, const void* b, int64_t n) {
@@ -122,7 +128,7 @@ inline bool universal_fused_act_enabled() {
     return eq_ci(e, "1") || eq_ci(e, "true") || eq_ci(e, "yes") || eq_ci(e, "on");
 }
 
-__global__ void STRATA_EW_LAUNCH_BOUNDS(THREADS, 2)
+__global__ void STRATA_EW_LAUNCH_BOUNDS(THREADS, 4)
 embedding_gather_kernel(const uint8_t* __restrict__ codes, const float* __restrict__ scales,
                         const float* __restrict__ offsets, int64_t n, int code_bits, int code_bias,
                         int group_elems, float* __restrict__ out) {
@@ -136,13 +142,68 @@ embedding_gather_kernel(const uint8_t* __restrict__ codes, const float* __restri
     out[i] = __fadd_rn(product, offsets ? offsets[group] : 0.0f);
 }
 
+__global__ void STRATA_EW_LAUNCH_BOUNDS(THREADS, 4)
+embedding_gather_f4_kernel(const uint8_t* __restrict__ codes, const float* __restrict__ scales,
+                           const float* __restrict__ offsets, int64_t n, int code_bits, int code_bias,
+                           int group_elems, float* __restrict__ out) {
+    const int64_t n4 = n >> 2;
+    const int64_t i4 = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i4 < n4) {
+        const int64_t base = i4 << 2;
+        const int64_t group = base / group_elems;
+        const float sc = __ldg(scales + group);
+        const float off = offsets ? __ldg(offsets + group) : 0.0f;
+        int c0 = 0, c1 = 0, c2 = 0, c3 = 0;
+        if (code_bits == 4) {
+            const uint8_t b0 = __ldg(codes + (i4 << 1));
+            const uint8_t b1 = __ldg(codes + (i4 << 1) + 1);
+            c0 = b0 & 0x0F;
+            c1 = b0 >> 4;
+            c2 = b1 & 0x0F;
+            c3 = b1 >> 4;
+        } else if (code_bits == 2) {
+            const uint8_t b0 = __ldg(codes + i4);
+            c0 = b0 & 3;
+            c1 = (b0 >> 2) & 3;
+            c2 = (b0 >> 4) & 3;
+            c3 = (b0 >> 6) & 3;
+        } else if (code_bits == 8) {
+            c0 = __ldg(codes + base);
+            c1 = __ldg(codes + base + 1);
+            c2 = __ldg(codes + base + 2);
+            c3 = __ldg(codes + base + 3);
+        } else {
+            const uint8_t b0 = __ldg(codes + (i4 >> 1));
+            const int sh = (int) ((i4 & 1) << 2);
+            c0 = (b0 >> sh) & 1;
+            c1 = (b0 >> (sh + 1)) & 1;
+            c2 = (b0 >> (sh + 2)) & 1;
+            c3 = (b0 >> (sh + 3)) & 1;
+        }
+        reinterpret_cast<float4*>(out)[i4] = make_float4(
+            __fadd_rn(__fmul_rn((float) (c0 + code_bias), sc), off),
+            __fadd_rn(__fmul_rn((float) (c1 + code_bias), sc), off),
+            __fadd_rn(__fmul_rn((float) (c2 + code_bias), sc), off),
+            __fadd_rn(__fmul_rn((float) (c3 + code_bias), sc), off));
+    } else if (i4 == n4) {
+        const int per_byte = 8 / code_bits;
+        const unsigned mask = (1u << code_bits) - 1u;
+        for (int64_t j = n4 << 2; j < n; ++j) {
+            const int code = (__ldg(codes + j / per_byte) >> ((j % per_byte) * code_bits)) & mask;
+            const int64_t group = j / group_elems;
+            const float product = __fmul_rn((float) (code + code_bias), __ldg(scales + group));
+            out[j] = __fadd_rn(product, offsets ? __ldg(offsets + group) : 0.0f);
+        }
+    }
+}
+
 __device__ __forceinline__ float softplus_dev(float x) {
     if (isnan(x)) return x;
     if (!isfinite(x)) return x > 0.0f ? x : 0.0f;
     return x > 20.0f ? x : log1pf(expf(x));
 }
 
-__global__ void STRATA_EW_LAUNCH_BOUNDS(THREADS, 2)
+__global__ void STRATA_EW_LAUNCH_BOUNDS(THREADS, 4)
 gdn_gate_kernel(const float* __restrict__ alpha, const float* __restrict__ dt,
                 const float* __restrict__ ssm_a, float* __restrict__ gate, int64_t n, int64_t h_v) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
@@ -162,36 +223,45 @@ gdn_gate_f4_kernel(const float4* __restrict__ alpha, const float4* __restrict__ 
                           softplus_dev(a.z + d.z) * s.z, softplus_dev(a.w + d.w) * s.w);
 }
 
-__global__ void STRATA_EW_LAUNCH_BOUNDS(THREADS, 2)
+__global__ void STRATA_EW_LAUNCH_BOUNDS(THREADS, 4)
 scale_kernel(float* __restrict__ x, int64_t n, float s) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) x[i] *= s;
 }
 
 __global__ void STRATA_EW_LAUNCH_BOUNDS(THREADS, 4)
-scale_f4_kernel(float4* __restrict__ x, int64_t n4, float s) {
+scale_f4_kernel(float* __restrict__ x, int64_t n, float s) {
+    const int64_t n4 = n >> 2;
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n4) {
-        float4 v = x[i];
+        float4* x4 = reinterpret_cast<float4*>(x);
+        float4 v = x4[i];
         v.x *= s; v.y *= s; v.z *= s; v.w *= s;
-        x[i] = v;
+        x4[i] = v;
+    } else if (i == n4) {
+        for (int64_t j = n4 << 2; j < n; ++j) x[j] *= s;
     }
 }
 
-__global__ void STRATA_EW_LAUNCH_BOUNDS(THREADS, 2)
+__global__ void STRATA_EW_LAUNCH_BOUNDS(THREADS, 4)
 add_kernel(float* __restrict__ dst, const float* __restrict__ src, int64_t n) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) dst[i] += src[i];
 }
 
 __global__ void STRATA_EW_LAUNCH_BOUNDS(THREADS, 4)
-add_f4_kernel(float4* __restrict__ dst, const float4* __restrict__ src, int64_t n4) {
+add_f4_kernel(float* __restrict__ dst, const float* __restrict__ src, int64_t n) {
+    const int64_t n4 = n >> 2;
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n4) {
-        float4 d = dst[i];
-        const float4 s = src[i];
+        float4* d4 = reinterpret_cast<float4*>(dst);
+        const float4* s4 = reinterpret_cast<const float4*>(src);
+        float4 d = d4[i];
+        const float4 s = s4[i];
         d.x += s.x; d.y += s.y; d.z += s.z; d.w += s.w;
-        dst[i] = d;
+        d4[i] = d;
+    } else if (i == n4) {
+        for (int64_t j = n4 << 2; j < n; ++j) dst[j] += src[j];
     }
 }
 
@@ -210,12 +280,16 @@ to_half16_kernel(const float* __restrict__ x, uint16_t* __restrict__ y, int64_t 
 
 template <bool Bf16>
 __global__ void STRATA_EW_LAUNCH_BOUNDS(THREADS, 4)
-to_half16_f4_kernel(const float4* __restrict__ x, uint2* __restrict__ y, int64_t n4) {
+to_half16_f4_kernel(const float* __restrict__ x, uint16_t* __restrict__ y, int64_t n) {
+    const int64_t n4 = n >> 2;
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n4) {
-        const float4 v = x[i];
-        y[i] = make_uint2((uint32_t) convert_half16<Bf16>(v.x) | ((uint32_t) convert_half16<Bf16>(v.y) << 16),
-                          (uint32_t) convert_half16<Bf16>(v.z) | ((uint32_t) convert_half16<Bf16>(v.w) << 16));
+        const float4 v = reinterpret_cast<const float4*>(x)[i];
+        reinterpret_cast<uint2*>(y)[i] = make_uint2(
+            (uint32_t) convert_half16<Bf16>(v.x) | ((uint32_t) convert_half16<Bf16>(v.y) << 16),
+            (uint32_t) convert_half16<Bf16>(v.z) | ((uint32_t) convert_half16<Bf16>(v.w) << 16));
+    } else if (i == n4) {
+        for (int64_t j = n4 << 2; j < n; ++j) y[j] = convert_half16<Bf16>(x[j]);
     }
 }
 
@@ -242,11 +316,16 @@ silu_kernel(float* __restrict__ x, int64_t n) {
 
 template <bool Fast>
 __global__ void STRATA_EW_LAUNCH_BOUNDS(THREADS, Fast ? 4 : 2)
-silu_f4_kernel(float4* __restrict__ x, int64_t n4) {
+silu_f4_kernel(float* __restrict__ x, int64_t n) {
+    const int64_t n4 = n >> 2;
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= n4) return;
-    const float4 v = x[i];
-    x[i] = make_float4(silu_op<Fast>(v.x), silu_op<Fast>(v.y), silu_op<Fast>(v.z), silu_op<Fast>(v.w));
+    if (i < n4) {
+        float4* x4 = reinterpret_cast<float4*>(x);
+        const float4 v = x4[i];
+        x4[i] = make_float4(silu_op<Fast>(v.x), silu_op<Fast>(v.y), silu_op<Fast>(v.z), silu_op<Fast>(v.w));
+    } else if (i == n4) {
+        for (int64_t j = n4 << 2; j < n; ++j) x[j] = silu_op<Fast>(x[j]);
+    }
 }
 
 __device__ __forceinline__ float rms_inv_from_acc(float acc, float cols_f, float eps, int lane) {
@@ -462,6 +541,18 @@ copy_i32_from_mapped_kernel(int32_t* __restrict__ dst, const volatile int32_t* s
         dst[i] = src[i];
 }
 
+__global__ void STRATA_EW_LAUNCH_BOUNDS(128, 4)
+copy_i32_from_mapped_u4_kernel(int32_t* __restrict__ dst, const volatile int32_t* src, int64_t n) {
+    const int64_t n4 = n >> 2;
+    const int64_t tid = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const int64_t stride = (int64_t) gridDim.x * blockDim.x;
+    const volatile uint4* s4 = reinterpret_cast<const volatile uint4*>(src);
+    uint4* d4 = reinterpret_cast<uint4*>(dst);
+    for (int64_t i = tid; i < n4; i += stride) d4[i] = const_cast<const uint4*>(s4)[i];
+    const int64_t tail0 = n4 << 2;
+    for (int64_t i = tail0 + tid; i < n; i += stride) dst[i] = src[i];
+}
+
 #if defined(STRATA_USE_HIP) && defined(__linux__)
 __global__ void STRATA_EW_LAUNCH_BOUNDS(32, 4)
 copy_swift_verify_packet_kernel(SwiftVerifyPositions layout,
@@ -481,9 +572,15 @@ copy_swift_verify_packet_kernel(SwiftVerifyPositions layout,
 struct MappedCopies { MappedCopy c[8]; };
 
 __device__ __forceinline__ void copy_mapped_range(MappedCopy c, int64_t i0, int64_t st) {
-    if ((c.words & 3) == 0 && ((uintptr_t) c.dst & 15u) == 0u && ((uintptr_t) c.src & 15u) == 0u) {
+    if (c.words >= 4 && ((uintptr_t) c.dst & 15u) == 0u && ((uintptr_t) c.src & 15u) == 0u) {
         const volatile float4* s = (const volatile float4*) c.src;
-        for (int64_t i = i0; i < (c.words >> 2); i += st) ((float4*) c.dst)[i] = const_cast<const float4*>(s)[i];
+        const int64_t n4 = c.words >> 2;
+        for (int64_t i = i0; i < n4; i += st) ((float4*) c.dst)[i] = const_cast<const float4*>(s)[i];
+        const int64_t tail0 = n4 << 2;
+        if (tail0 < c.words) {
+            const volatile int32_t* stail = (const volatile int32_t*) c.src;
+            for (int64_t i = tail0 + i0; i < c.words; i += st) ((int32_t*) c.dst)[i] = stail[i];
+        }
     } else {
         const volatile int32_t* s = (const volatile int32_t*) c.src;
         for (int64_t i = i0; i < c.words; i += st) ((int32_t*) c.dst)[i] = s[i];
@@ -513,9 +610,9 @@ copy_from_mapped_multi_kernel(MappedCopies a, MappedGrid grid) {
 template <bool Bf16>
 void f32_to_half16_bulk_impl(const char* what, const float* x, uint16_t* y, int64_t n, void* stream) {
     if (n <= 0) return;
-    if ((n & 3) == 0 && ((uintptr_t) x & 15u) == 0u && ((uintptr_t) y & 7u) == 0u) {
-        const int64_t n4 = n >> 2;
-        to_half16_f4_kernel<Bf16><<<grid_for(n4), THREADS, 0, (cudaStream_t) stream>>>((const float4*) x, (uint2*) y, n4);
+    if (n >= 4 && x != nullptr && y != nullptr && ((uintptr_t) x & 15u) == 0u && ((uintptr_t) y & 7u) == 0u) {
+        const int64_t work = (n >> 2) + ((n & 3) ? 1 : 0);
+        to_half16_f4_kernel<Bf16><<<grid_for(work), THREADS, 0, (cudaStream_t) stream>>>(x, y, n);
     } else {
         to_half16_kernel<Bf16><<<grid_for(n), THREADS, 0, (cudaStream_t) stream>>>(x, y, n);
     }
@@ -528,8 +625,14 @@ void embedding_gather(const uint8_t* codes, const float* scales, const float* of
                       int64_t n, int code_bits, int code_bias, int group_elems,
                       float* out, void* stream) {
     if (n <= 0 || code_bits <= 0 || code_bits > 8 || (8 % code_bits) != 0 || group_elems <= 0) return;
-    embedding_gather_kernel<<<grid_for(n), THREADS, 0, (cudaStream_t) stream>>>(
-        codes, scales, offsets, n, code_bits, code_bias, group_elems, out);
+    if (n >= 4 && out != nullptr && ((uintptr_t) out & 15u) == 0u && (group_elems & 3) == 0) {
+        const int64_t work = (n >> 2) + ((n & 3) ? 1 : 0);
+        embedding_gather_f4_kernel<<<grid_for(work), THREADS, 0, (cudaStream_t) stream>>>(
+            codes, scales, offsets, n, code_bits, code_bias, group_elems, out);
+    } else {
+        embedding_gather_kernel<<<grid_for(n), THREADS, 0, (cudaStream_t) stream>>>(
+            codes, scales, offsets, n, code_bits, code_bias, group_elems, out);
+    }
     check_launch("embedding_gather");
 }
 
@@ -549,9 +652,9 @@ void gdn_gate(const float* alpha, const float* dt, const float* ssm_a, float* ga
 
 void scale_inplace(float* x, int64_t n, float s, void* stream) {
     if (n <= 0) return;
-    if (is_aligned_f4(x, x, n)) {
-        const int64_t n4 = n >> 2;
-        scale_f4_kernel<<<grid_for(n4), THREADS, 0, (cudaStream_t) stream>>>((float4*) x, n4, s);
+    if (n >= 4 && ptrs_aligned_16(x, x)) {
+        const int64_t work = (n >> 2) + ((n & 3) ? 1 : 0);
+        scale_f4_kernel<<<grid_for(work), THREADS, 0, (cudaStream_t) stream>>>(x, n, s);
     } else {
         scale_kernel<<<grid_for(n), THREADS, 0, (cudaStream_t) stream>>>(x, n, s);
     }
@@ -560,9 +663,9 @@ void scale_inplace(float* x, int64_t n, float s, void* stream) {
 
 void add_inplace(float* dst, const float* src, int64_t n, void* stream) {
     if (n <= 0) return;
-    if (is_aligned_f4(dst, src, n)) {
-        const int64_t n4 = n >> 2;
-        add_f4_kernel<<<grid_for(n4), THREADS, 0, (cudaStream_t) stream>>>((float4*) dst, (const float4*) src, n4);
+    if (n >= 4 && ptrs_aligned_16(dst, src)) {
+        const int64_t work = (n >> 2) + ((n & 3) ? 1 : 0);
+        add_f4_kernel<<<grid_for(work), THREADS, 0, (cudaStream_t) stream>>>(dst, src, n);
     } else {
         add_kernel<<<grid_for(n), THREADS, 0, (cudaStream_t) stream>>>(dst, src, n);
     }
@@ -580,10 +683,10 @@ void f32_to_bf16_bulk(const float* x, uint16_t* y, int64_t n, void* stream) {
 void silu_inplace(float* x, int64_t n, void* stream) {
     if (n <= 0) return;
     const bool fast_act = universal_fused_act_enabled();
-    if (is_aligned_f4(x, x, n)) {
-        const int64_t n4 = n >> 2;
-        if (fast_act) silu_f4_kernel<true><<<grid_for(n4), THREADS, 0, (cudaStream_t) stream>>>((float4*) x, n4);
-        else silu_f4_kernel<false><<<grid_for(n4), THREADS, 0, (cudaStream_t) stream>>>((float4*) x, n4);
+    if (n >= 4 && ptrs_aligned_16(x, x)) {
+        const int64_t work = (n >> 2) + ((n & 3) ? 1 : 0);
+        if (fast_act) silu_f4_kernel<true><<<grid_for(work), THREADS, 0, (cudaStream_t) stream>>>(x, n);
+        else silu_f4_kernel<false><<<grid_for(work), THREADS, 0, (cudaStream_t) stream>>>(x, n);
     } else {
         if (fast_act) silu_kernel<true><<<grid_for(n), THREADS, 0, (cudaStream_t) stream>>>(x, n);
         else silu_kernel<false><<<grid_for(n), THREADS, 0, (cudaStream_t) stream>>>(x, n);
@@ -669,9 +772,16 @@ void doorbell_publish_res(const float* x, const int32_t* ids, const int32_t* d_r
 
 void copy_i32_from_mapped(int32_t* dst, const int32_t* src, int64_t n, void* stream) {
     if (n <= 0) return;
-    const unsigned bx = (unsigned) ((n + 127) / 128 < kRx7800XtMaxGrid ? (n + 127) / 128 : kRx7800XtMaxGrid);
-    copy_i32_from_mapped_kernel<<<bx < 1 ? 1 : bx, 128, 0, (cudaStream_t) stream>>>(
-        dst, (const volatile int32_t*) src, n);
+    if (n >= 4 && ptrs_aligned_16(dst, src)) {
+        const int64_t n4 = (n + 3) >> 2;
+        const unsigned bx = (unsigned) ((n4 + 127) / 128 < kRx7800XtMaxGrid ? (n4 + 127) / 128 : kRx7800XtMaxGrid);
+        copy_i32_from_mapped_u4_kernel<<<bx < 1 ? 1 : bx, 128, 0, (cudaStream_t) stream>>>(
+            dst, (const volatile int32_t*) src, n);
+    } else {
+        const unsigned bx = (unsigned) ((n + 127) / 128 < kRx7800XtMaxGrid ? (n + 127) / 128 : kRx7800XtMaxGrid);
+        copy_i32_from_mapped_kernel<<<bx < 1 ? 1 : bx, 128, 0, (cudaStream_t) stream>>>(
+            dst, (const volatile int32_t*) src, n);
+    }
     check_launch("copy_i32_from_mapped");
 }
 

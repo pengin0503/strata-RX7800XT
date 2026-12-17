@@ -1,14 +1,18 @@
 #include "strata/mixed_split/worker_process.hpp"
 
+#include <algorithm>
 #include <cerrno>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
+#include <limits>
+#include <poll.h>
 #include <spawn.h>
 #include <string_view>
 #include <sys/socket.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <thread>
 #include <unistd.h>
@@ -43,11 +47,31 @@ bool is_gpu_filter(std::string_view env) {
            key == "CUDA_VISIBLE_DEVICES" || key == "CUDA_DEVICE_ORDER";
 }
 
+struct ScopedPidFd {
+    int fd = -1;
+    explicit ScopedPidFd(pid_t pid) noexcept {
+#ifdef SYS_pidfd_open
+        fd = static_cast<int>(::syscall(SYS_pidfd_open, pid, 0u));
+#else
+        (void) pid;
+#endif
+    }
+    ~ScopedPidFd() noexcept { close(); }
+    ScopedPidFd(const ScopedPidFd&) = delete;
+    ScopedPidFd& operator=(const ScopedPidFd&) = delete;
+    void close() noexcept {
+        if (fd >= 0) {
+            (void) ::close(fd);
+            fd = -1;
+        }
+    }
+};
+
 }  // namespace
 
 WorkerProcess::WorkerProcess(WorkerProcess&& o) noexcept
     : fd_(o.fd_), pid_(o.pid_), drain_ms_(o.drain_ms_), reaped_(o.reaped_), status_(o.status_) {
-    o.fd_ = -1; o.pid_ = -1; o.reaped_ = false;
+    o.fd_ = -1; o.pid_ = -1; o.drain_ms_ = 0; o.reaped_ = false; o.status_ = 0;
 }
 
 WorkerProcess& WorkerProcess::operator=(WorkerProcess&& o) noexcept {
@@ -58,7 +82,7 @@ WorkerProcess& WorkerProcess::operator=(WorkerProcess&& o) noexcept {
         }
         close_socket();
         fd_ = o.fd_; pid_ = o.pid_; drain_ms_ = o.drain_ms_; reaped_ = o.reaped_; status_ = o.status_;
-        o.fd_ = -1; o.pid_ = -1; o.reaped_ = false;
+        o.fd_ = -1; o.pid_ = -1; o.drain_ms_ = 0; o.reaped_ = false; o.status_ = 0;
     }
     return *this;
 }
@@ -138,6 +162,7 @@ bool WorkerProcess::launch(const std::string& exe, const std::vector<std::string
     (void) ::posix_spawn_file_actions_destroy(&fa);
     if (rc != 0) return fail("worker: cannot start " + exe + ": " + std::strerror(rc));
     (void) ::close(pair[1]);
+    out.close_socket();
     out.fd_ = pair[0];
     out.pid_ = pid;
     out.drain_ms_ = drain_ms;
@@ -163,19 +188,39 @@ bool WorkerProcess::finish(std::string& err) {
     err.clear();
     close_socket();   // the worker's serve loop ends on this
     if (pid_ <= 0) return true;
-    const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(drain_ms_);
     int code = -1;
-    while (!ended(&code)) {
-        if (std::chrono::steady_clock::now() >= until) {
-            err = "the front stage worker is still running after " + std::to_string(drain_ms_) +
-                  " ms; it was not signalled, PID " + std::to_string((long) pid_);
-            return false;
+    if (!ended(&code)) {
+        const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(drain_ms_);
+        ScopedPidFd pfd(pid_);
+        int polls = 0;
+        while (!ended(&code)) {
+            const auto now = std::chrono::steady_clock::now();
+            if (now >= until) {
+                err = "the front stage worker is still running after " + std::to_string(drain_ms_) +
+                      " ms; it was not signalled, PID " + std::to_string((long) pid_);
+                return false;
+            }
+            const auto rem_ms = std::chrono::duration_cast<std::chrono::milliseconds>(until - now).count();
+            if (pfd.fd >= 0) {
+                const int wait_ms = static_cast<int>(
+                    std::min<long long>(std::max<long long>(rem_ms, 1), std::numeric_limits<int>::max()));
+                struct pollfd pf{pfd.fd, POLLIN, 0};
+                const int pr = ::poll(&pf, 1, wait_ms);
+                if (pr < 0 && errno != EINTR) pfd.close();   // fall back to bounded sleep
+            } else {
+                const long long step_ms = polls < 5 ? 1 : 5;
+                ++polls;
+                std::this_thread::sleep_for(std::chrono::milliseconds(std::min<long long>(step_ms, std::max<long long>(rem_ms, 1))));
+            }
         }
-        std::this_thread::sleep_for(std::chrono::milliseconds(5));
     }
     if (code != 0) {
-        err = code < 0 ? "the front stage worker ended abnormally"
-                       : "the front stage worker ended with exit code " + std::to_string(code);
+        if (code < 0 && status_ != -1 && WIFSIGNALED(status_)) {
+            err = "the front stage worker ended abnormally (signal " + std::to_string(WTERMSIG(status_)) + ")";
+        } else {
+            err = code < 0 ? "the front stage worker ended abnormally"
+                           : "the front stage worker ended with exit code " + std::to_string(code);
+        }
         return false;
     }
     return true;

@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
 import json
 import math
@@ -54,6 +55,47 @@ EXPECTED_WARM_STATE_LUT_BYTES: int = 448
 DEFAULT_GATE_TIMEOUT_SEC: int = 120
 DEFAULT_TEST_TIMEOUT_SEC: int = 300
 MAX_SUBPROCESS_OUTPUT_BYTES: int = 4 * 1024 * 1024
+
+ALWAYS_RUN_GATE_IDS: frozenset[str] = frozenset({"untouched_dirs"})
+GATE_WATCHED_PATHS: dict[str, tuple[str, ...]] = {
+    "hip_prototypes": (
+        "tools/verify_hip_prototypes.py",
+        "tools/audit_rdna3_roofline.py",
+        "tools/patches/hip_prototypes/",
+    ),
+    "rdna3_roofline": (
+        "tools/audit_rdna3_roofline.py",
+        "tools/patches/",
+    ),
+    "vram_ram_packer_512k": (
+        "tools/vram_ram_packer_512k.py",
+    ),
+    "frontier_200b_gate": (
+        "tools/frontier_200b_benchmark_gate.py",
+    ),
+    "spec_curvek_sam": (
+        "tools/spec_curvek_sam.py",
+    ),
+    "universal_packer_tests": (
+        "tools/test_universal_rx7800xt_packer.py",
+        "tools/universal_rx7800xt_packer.py",
+        "tools/vram_ram_packer_512k.py",
+    ),
+    "day0_eval_harness_tests": (
+        "tools/test_day0_universal_eval_harness.py",
+        "tools/day0_universal_eval_harness.py",
+    ),
+    "python_unittests": (
+        "tests/",
+        "tools/",
+    ),
+    "node_esm_tests": (
+        "tests/",
+        "desktop/",
+        "package.json",
+        "package-lock.json",
+    ),
+}
 
 _RE_UNITTEST_SEP = re.compile(r"(?m)^={40,}\s*$")
 _RE_UNITTEST_FOOTER = re.compile(
@@ -1006,11 +1048,57 @@ def run_node_esm_tests_gate(
     )
 
 
+def _detect_changed_paths(repo_root: Path, *, timeout_sec: int = 30) -> set[str] | None:
+    """Return normalized POSIX paths changed in git working tree/index, or None if unavailable."""
+    if not (repo_root / ".git").exists():
+        return None
+    changed: set[str] = set()
+    diff_rc, diff_out, _, _, diff_err = _run_subprocess(
+        ["git", "diff", "--name-only"], cwd=repo_root, timeout_sec=timeout_sec
+    )
+    if diff_err is not None or diff_rc != 0:
+        return None
+    for line in diff_out.splitlines():
+        norm = line.strip().replace("\\", "/").lstrip("./")
+        if norm:
+            changed.add(norm)
+    for extra_cmd in (
+        ["git", "diff", "--cached", "--name-only"],
+        ["git", "ls-files", "--others", "--exclude-standard"],
+    ):
+        rc, out, _, _, err = _run_subprocess(extra_cmd, cwd=repo_root, timeout_sec=timeout_sec)
+        if err is None and rc == 0:
+            for line in out.splitlines():
+                norm = line.strip().replace("\\", "/").lstrip("./")
+                if norm:
+                    changed.add(norm)
+    return changed
+
+
+def _gate_matches_changed_paths(gate_id: str, changed_paths: set[str]) -> bool:
+    """Return True if `gate_id` must execute given `changed_paths`."""
+    if gate_id in ALWAYS_RUN_GATE_IDS:
+        return True
+    watched = GATE_WATCHED_PATHS.get(gate_id)
+    if watched is None:
+        return True
+    for path in changed_paths:
+        for pattern in watched:
+            if pattern.endswith("/"):
+                if path.startswith(pattern) or path == pattern.rstrip("/"):
+                    return True
+            elif path == pattern:
+                return True
+    return False
+
+
 def run_all_gates(
     repo_root: Path,
     *,
     quick: bool = False,
     strict: bool = False,
+    jobs: int | None = None,
+    changed_only: bool = False,
     gate_timeout_sec: int = DEFAULT_GATE_TIMEOUT_SEC,
     test_timeout_sec: int = DEFAULT_TEST_TIMEOUT_SEC,
 ) -> dict[str, Any]:
@@ -1018,18 +1106,53 @@ def run_all_gates(
     resolved_root = repo_root.resolve()
     t0 = time.perf_counter()
 
-    gates: list[GateResult] = [
-        run_hip_prototypes_gate(resolved_root, strict=strict, timeout_sec=gate_timeout_sec),
-        run_rdna3_roofline_gate(resolved_root, strict=strict, timeout_sec=gate_timeout_sec),
-        run_vram_ram_packer_gate(resolved_root, strict=strict, timeout_sec=gate_timeout_sec),
-        run_frontier_200b_gate(resolved_root, strict=strict, timeout_sec=gate_timeout_sec),
-        run_spec_curvek_sam_gate(resolved_root, strict=strict, timeout_sec=gate_timeout_sec),
-        run_untouched_dirs_gate(resolved_root, strict=strict),
-        run_universal_packer_tests_gate(resolved_root, strict=strict, timeout_sec=gate_timeout_sec),
-        run_day0_eval_harness_tests_gate(resolved_root, strict=strict, timeout_sec=gate_timeout_sec),
-        run_python_unittests_gate(resolved_root, quick=quick, strict=strict, timeout_sec=test_timeout_sec),
-        run_node_esm_tests_gate(resolved_root, quick=quick, strict=strict, timeout_sec=test_timeout_sec),
+    default_jobs = min(8, os.cpu_count() or 4)
+    effective_jobs = default_jobs if jobs is None else max(1, jobs)
+    changed_paths = (
+        _detect_changed_paths(resolved_root, timeout_sec=min(30, gate_timeout_sec))
+        if changed_only
+        else None
+    )
+
+    gate_specs: list[tuple[str, str, Any]] = [
+        ("hip_prototypes", "HIP Prototype Unified Gate", lambda: run_hip_prototypes_gate(resolved_root, strict=strict, timeout_sec=gate_timeout_sec)),
+        ("rdna3_roofline", "RDNA 3 Roofline Static Audit", lambda: run_rdna3_roofline_gate(resolved_root, strict=strict, timeout_sec=gate_timeout_sec)),
+        ("vram_ram_packer_512k", "512K 0-SSD VRAM/RAM Packer Invariant Check", lambda: run_vram_ram_packer_gate(resolved_root, strict=strict, timeout_sec=gate_timeout_sec)),
+        ("frontier_200b_gate", "Sub-200B Frontier Pareto Quality Gate", lambda: run_frontier_200b_gate(resolved_root, strict=strict, timeout_sec=gate_timeout_sec)),
+        ("spec_curvek_sam", "Speculative CurveK/SAM Invariant Check", lambda: run_spec_curvek_sam_gate(resolved_root, strict=strict, timeout_sec=gate_timeout_sec)),
+        ("untouched_dirs", "Overlay Isolation and Inkling Freeze", lambda: run_untouched_dirs_gate(resolved_root, strict=strict)),
+        ("universal_packer_tests", "Universal RX 7800 XT Packer Unittests", lambda: run_universal_packer_tests_gate(resolved_root, strict=strict, timeout_sec=gate_timeout_sec)),
+        ("day0_eval_harness_tests", "Day-0 Universal Eval Harness Unittests", lambda: run_day0_eval_harness_tests_gate(resolved_root, strict=strict, timeout_sec=gate_timeout_sec)),
+        ("python_unittests", "Python Unittest Suite", lambda: run_python_unittests_gate(resolved_root, quick=quick, strict=strict, timeout_sec=test_timeout_sec)),
+        ("node_esm_tests", "Node ESM Test Suite", lambda: run_node_esm_tests_gate(resolved_root, quick=quick, strict=strict, timeout_sec=test_timeout_sec)),
     ]
+
+    results_by_idx: list[GateResult | None] = [None] * len(gate_specs)
+    runnable: list[tuple[int, Any]] = []
+    for idx, (gate_id, gate_name, fn) in enumerate(gate_specs):
+        if changed_paths is not None and not _gate_matches_changed_paths(gate_id, changed_paths):
+            results_by_idx[idx] = _skipped_gate(
+                gate_id,
+                gate_name,
+                "SKIPPED (unchanged)",
+                metrics={
+                    "skipped_reason": "unchanged",
+                    "watched_paths": list(GATE_WATCHED_PATHS.get(gate_id, ())),
+                },
+            )
+        else:
+            runnable.append((idx, fn))
+
+    if effective_jobs <= 1 or len(runnable) <= 1:
+        for idx, fn in runnable:
+            results_by_idx[idx] = fn()
+    else:
+        with ThreadPoolExecutor(max_workers=min(effective_jobs, len(runnable))) as executor:
+            executed = list(executor.map(lambda item: item[1](), runnable))
+        for (idx, _), res in zip(runnable, executed):
+            results_by_idx[idx] = res
+
+    gates: list[GateResult] = [g for g in results_by_idx if g is not None]
 
     total_elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
     passed = sum(1 for g in gates if g.status == "PASS")
@@ -1042,7 +1165,12 @@ def run_all_gates(
         "status": "PASS" if overall_ok else "FAIL",
         "ok": overall_ok,
         "repo_root": str(resolved_root),
-        "mode": {"quick": quick, "strict": strict},
+        "mode": {
+            "quick": quick,
+            "strict": strict,
+            "jobs": effective_jobs,
+            "changed_only": changed_only,
+        },
         "elapsed_ms": total_elapsed_ms,
         "summary": {
             "total": len(gates),
@@ -1116,11 +1244,27 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Enable strict enforcement (require all 9 HIP prototypes, enforce Tier S/A/B metadata, fail on P1, require dominate-all, require Round 32 tool unittests)",
     )
+    parser.add_argument(
+        "-j",
+        "--jobs",
+        type=int,
+        default=None,
+        help="Max parallel CI gate worker threads (default: min(8, cpu_count); 1 for serial execution)",
+    )
+    parser.add_argument(
+        "--changed-only",
+        action="store_true",
+        help="Inspect git diff --name-only and skip unrelated gates whose watched paths did not change (untouched_dirs always runs)",
+    )
     return parser
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    args = build_arg_parser().parse_args(argv)
+    parser = build_arg_parser()
+    args = parser.parse_args(argv)
+    if args.jobs is not None and args.jobs < 1:
+        parser.error("--jobs must be >= 1")
+    effective_jobs = min(8, os.cpu_count() or 4) if args.jobs is None else args.jobs
     repo_root: Path = args.repo_root
     if not repo_root.exists() or not repo_root.is_dir():
         err_report = {
@@ -1128,7 +1272,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             "status": "FAIL",
             "ok": False,
             "repo_root": str(repo_root),
-            "mode": {"quick": args.quick, "strict": args.strict},
+            "mode": {
+                "quick": args.quick,
+                "strict": args.strict,
+                "jobs": effective_jobs,
+                "changed_only": args.changed_only,
+            },
             "elapsed_ms": 0.0,
             "summary": {"total": 0, "passed": 0, "failed": 1, "skipped": 0, "missing_gates": 0},
             "gates": [],
@@ -1142,7 +1291,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(f"Error: {err_report['error']}", file=sys.stderr)
         return 1
 
-    report = run_all_gates(repo_root, quick=args.quick, strict=args.strict)
+    report = run_all_gates(
+        repo_root,
+        quick=args.quick,
+        strict=args.strict,
+        jobs=args.jobs,
+        changed_only=args.changed_only,
+    )
     if args.json_out is not None:
         _write_json_out(args.json_out, report)
     print(json.dumps(report, indent=2, ensure_ascii=False, allow_nan=False) if args.as_json else format_human_report(report))

@@ -119,10 +119,11 @@ __global__ void __launch_bounds__(CH, 4) gdn_chunk_cumsum_kernel(
     const int tid = threadIdx.x;
     const int lane = tid & (kWarpSize - 1);
     const int wave = tid >> 5;
+    if ((int) blockIdx.x * CH >= ntok) return;
     const int lt = blockIdx.x * CH + tid;
     const float raw = lt < ntok ? __ldg(gate + (size_t) lt * HV + h) : 0.0f;
     float val = gdn_wave32_inclusive_scan(gdn_sanitize_finite(raw), lane);
-    __shared__ float wave0_total;
+    __shared__ alignas(16) float wave0_total;
     if (tid == kWarpSize - 1) wave0_total = val;
     STRATA_HIP_LDS_BARRIER();
     if (wave == 1) val += wave0_total;
@@ -439,7 +440,7 @@ __global__ void __launch_bounds__(128) gdn_chunk_wmma_kernel(float* __restrict__
                                                              const float* __restrict__ gcum, int nchunks) {
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700
     namespace wmma = ::nvcuda::wmma;
-    extern __shared__ __align__(1024) unsigned char smem[];
+    extern __shared__ __align__(16) unsigned char smem[];
     __half* Ks = (__half*) smem;                                   // [CH][S]
     __half* Qs = Ks + CH * S;                                      // [CH][S]
     __half* W16 = Qs + CH * S;                                     // [S][NS]
@@ -702,12 +703,20 @@ int gdn_chunk_cc() {
 #endif
 #endif
 
+int parse_env_int(const char* name, int fallback) {
+    const char* v = std::getenv(name);
+    if (v == nullptr || v[0] == '\0') return fallback;
+    char* end = nullptr;
+    const long parsed = std::strtol(v, &end, 10);
+    if (end == v) return fallback;
+    return (int) parsed;
+}
+
 }  // namespace
 
 bool gdn_chunk_available() {
 #if defined(__HIPCC__)
-    const char* v = std::getenv("STRATA_GDN_CHUNK");
-    const int mode = (v && *v) ? std::atoi(v) : 2;
+    const int mode = parse_env_int("STRATA_GDN_CHUNK", 2);
     return mode == 1 || mode == 2;
 #elif !defined(STRATA_EXPERIMENTAL_SM60)
     return false;
@@ -729,8 +738,7 @@ void gdn_chunk_recurrence(float* state, const float* h, const float* gate, const
     }
 #if !defined(__HIPCC__)
     const bool wmma_ok = gdn_chunk_cc_of(dev) == 70;
-    const char* forced_v = wmma_ok ? std::getenv("STRATA_GDN_CHUNK") : nullptr;
-    const int forced = forced_v && *forced_v ? std::atoi(forced_v) : -1;
+    const int forced = wmma_ok ? parse_env_int("STRATA_GDN_CHUNK", -1) : -1;
 #else
     const bool wmma_ok = false;
     const int forced = -1;

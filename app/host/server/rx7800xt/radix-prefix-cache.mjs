@@ -107,6 +107,196 @@ function commonTokenPrefixLength(a, b, bOffset = 0) {
   return i;
 }
 
+function toUtf8Buffer(piece) {
+  if (piece === null || piece === undefined) return null;
+  if (Buffer.isBuffer(piece)) return piece;
+  if (piece instanceof Uint8Array) return Buffer.from(piece.buffer, piece.byteOffset, piece.byteLength);
+  if (typeof piece === 'string') return Buffer.from(piece, 'utf8');
+  return null;
+}
+
+function defaultIsMediaToken(token) {
+  return token === null || token === undefined || token === -1;
+}
+
+function resolveTextReuseDefault() {
+  const raw = typeof process !== 'undefined' && process?.env ? process.env.STRATA_SERVER_TEXT_REUSE : undefined;
+  if (raw === undefined || raw === null || raw === '') return true;
+  const norm = String(raw).trim().toLowerCase();
+  return !(norm === '0' || norm === 'false' || norm === 'off' || norm === 'no');
+}
+
+/**
+ * Deterministic cached-token splice for re-tokenized re-sent turns
+ * (port of stew675/llama-cpp-rdna-boosts PR #512 / commit 6f5a5e76 `server-text-reuse`).
+ *
+ * When a generated assistant turn is sent back as text and canonically re-tokenized,
+ * BPE boundaries or trailing turn-boundary whitespace may split differently even though
+ * the UTF-8 bytes are identical (e.g. `["chunk","Z","Near"]` vs `["chunk","ZN","ear"]`).
+ * Walking UTF-8 bytes from the exact token-ID common prefix `p`, this function splices
+ * the cached tokens up to the last byte offset that lands on an incoming token boundary,
+ * preserving exact token-ID prefixes while strictly enforcing:
+ *  - Special tokens (`isSpecialToken` / `specialTokens`) must match by exact ID at the same byte offset.
+ *  - Media placeholders inside `[0, p)` are preserved; any media token after `p` aborts cleanly.
+ *  - Invalid/undecodable tokens never throw and fall back to unspliced incoming tokens.
+ */
+export function spliceReTokenizedPrefix(cachedTokens, incomingTokens, options = {}) {
+  const cached = Array.isArray(cachedTokens) ? cachedTokens : [];
+  const incoming = Array.isArray(incomingTokens) ? incomingTokens : [];
+  const safeOpts = options && typeof options === 'object' ? options : {};
+  const {
+    decodeToken = null,
+    cachedPieces = null,
+    incomingPieces = null,
+    isSpecialToken = null,
+    specialTokens = null,
+    isMediaToken = defaultIsMediaToken,
+    enabled = true,
+    commonPrefixLen = null,
+  } = safeOpts;
+
+  const p =
+    Number.isInteger(commonPrefixLen) && commonPrefixLen >= 0
+      ? Math.min(commonPrefixLen, cached.length, incoming.length)
+      : commonTokenPrefixLength(cached, incoming, 0);
+
+  const noSplice = (reason) => ({
+    spliced: false,
+    reason,
+    tokens: incoming.slice(),
+    originalPrefixLen: p,
+    splicedPrefixLen: p,
+    incomingResumeIndex: p,
+    reusedTokens: 0,
+    originalLength: incoming.length,
+    splicedLength: incoming.length,
+    matchedBytes: 0,
+  });
+
+  if (!enabled) return noSplice('disabled');
+  if (p >= cached.length || p >= incoming.length) return noSplice('no_divergence');
+
+  const hasDecoder = typeof decodeToken === 'function';
+  const hasPieces = Array.isArray(cachedPieces) && Array.isArray(incomingPieces);
+  if (!hasDecoder && !hasPieces) return noSplice('no_decoder');
+
+  const checkMedia = typeof isMediaToken === 'function' ? isMediaToken : defaultIsMediaToken;
+  for (let i = p; i < cached.length; i++) {
+    if (checkMedia(cached[i])) return noSplice('media_after_prefix');
+  }
+  for (let i = p; i < incoming.length; i++) {
+    if (checkMedia(incoming[i])) return noSplice('media_after_prefix');
+  }
+
+  const specialSet = specialTokens instanceof Set ? specialTokens : null;
+  const checkSpecial = (tok) => {
+    if (specialSet && specialSet.has(tok)) return true;
+    if (typeof isSpecialToken === 'function') return Boolean(isSpecialToken(tok));
+    return false;
+  };
+
+  const getIncomingPiece = (idx) => {
+    try {
+      if (hasPieces && idx < incomingPieces.length) return toUtf8Buffer(incomingPieces[idx]);
+      if (hasDecoder) return toUtf8Buffer(decodeToken(incoming[idx]));
+      return null;
+    } catch {
+      return null;
+    }
+  };
+
+  const getCachedPiece = (idx) => {
+    try {
+      if (hasPieces && idx < cachedPieces.length) return toUtf8Buffer(cachedPieces[idx]);
+      if (hasDecoder) return toUtf8Buffer(decodeToken(cached[idx]));
+      return null;
+    } catch {
+      return null;
+    }
+  };
+
+  // Decode incoming tail [p, incoming.length) into contiguous UTF-8 bytes + boundary map.
+  const tailChunks = [];
+  const startOf = new Map(); // byteOffset -> incoming index
+  const specialAt = []; // sorted byte offsets of special tokens in incoming tail
+  let tailByteLen = 0;
+
+  for (let i = p; i < incoming.length; i++) {
+    const buf = getIncomingPiece(i);
+    if (buf === null) return noSplice('undecodable_token');
+    startOf.set(tailByteLen, i);
+    if (checkSpecial(incoming[i])) {
+      specialAt.push(tailByteLen);
+    }
+    tailChunks.push(buf);
+    tailByteLen += buf.length;
+  }
+
+  const tailBuf = Buffer.concat(tailChunks, tailByteLen);
+
+  let off = 0;
+  let q = p;
+  let j = p;
+  let matchedBytes = 0;
+  let s = 0;
+
+  for (let i = p; i < cached.length; i++) {
+    const piece = getCachedPiece(i);
+    if (piece === null || piece.length === 0) break;
+    if (off + piece.length > tailBuf.length) break;
+
+    let bytesMatch = true;
+    for (let k = 0; k < piece.length; k++) {
+      if (tailBuf[off + k] !== piece[k]) {
+        bytesMatch = false;
+        break;
+      }
+    }
+    if (!bytesMatch) break;
+
+    while (s < specialAt.length && specialAt[s] < off) {
+      s++;
+    }
+
+    // Special token on either side must match by exact token ID at the exact same byte offset.
+    const newSpecialInside = s < specialAt.length && specialAt[s] < off + piece.length;
+    if (checkSpecial(cached[i]) || newSpecialInside) {
+      const incomingIdx = startOf.get(off);
+      if (incomingIdx === undefined || incoming[incomingIdx] !== cached[i]) {
+        break;
+      }
+    }
+
+    off += piece.length;
+    const nextIncomingIdx = startOf.get(off);
+    if (nextIncomingIdx !== undefined) {
+      q = i + 1;
+      j = nextIncomingIdx;
+      matchedBytes = off;
+    } else if (off === tailBuf.length) {
+      q = i + 1;
+      j = incoming.length;
+      matchedBytes = off;
+    }
+  }
+
+  if (q <= p) return noSplice('no_aligned_boundary');
+
+  const splicedTokens = cached.slice(0, q).concat(incoming.slice(j));
+  return {
+    spliced: true,
+    reason: 'spliced',
+    tokens: splicedTokens,
+    originalPrefixLen: p,
+    splicedPrefixLen: q,
+    incomingResumeIndex: j,
+    reusedTokens: q - p,
+    originalLength: incoming.length,
+    splicedLength: splicedTokens.length,
+    matchedBytes,
+  };
+}
+
 /**
  * SGLang RadixAttention-inspired CPU RadixTree.
  * Supports:
@@ -1042,6 +1232,11 @@ export class RadixPrefixCache {
     toolCompactionOptions = {},
     extraVolatilePatterns = [],
     maxSessions = DEFAULT_MAX_SESSIONS,
+    enableTextReuse = undefined,
+    decodeToken = null,
+    isSpecialToken = null,
+    specialTokens = null,
+    isMediaToken = defaultIsMediaToken,
   } = {}) {
     this.envFingerprint = resolveEnvFingerprintString(envFingerprint);
     this._maxSessions = parsePositiveInt(maxSessions, DEFAULT_MAX_SESSIONS);
@@ -1067,6 +1262,13 @@ export class RadixPrefixCache {
     this._cacheBustCount = 0;
     this._volatileDeferredTotal = 0;
     this._requestsProcessed = 0;
+    this._enableTextReuse = enableTextReuse === undefined ? null : Boolean(enableTextReuse);
+    this._decodeToken = typeof decodeToken === 'function' ? decodeToken : null;
+    this._isSpecialToken = typeof isSpecialToken === 'function' ? isSpecialToken : null;
+    this._specialTokens = specialTokens instanceof Set ? specialTokens : null;
+    this._isMediaToken = typeof isMediaToken === 'function' ? isMediaToken : defaultIsMediaToken;
+    this._textReuseSpliceCount = 0;
+    this._textReuseRecoveredTokens = 0;
   }
 
   /**
@@ -1096,6 +1298,12 @@ export class RadixPrefixCache {
       pin = false,
       estimatedSnapBytes = 0,
       recordSnap = true,
+      textReuse = undefined,
+      decodeToken = null,
+      tokenPieces = null,
+      isSpecialToken = null,
+      specialTokens = null,
+      isMediaToken = null,
     } = opts && typeof opts === 'object' ? opts : {};
     const sid = String(sessionId ?? 'default').trim() || 'default';
     const normalized = normalizePromptRequest(request, {
@@ -1105,13 +1313,48 @@ export class RadixPrefixCache {
       extraVolatilePatterns: this._extraVolatilePatterns,
     });
 
-    const tokens = Array.isArray(prefixTokens)
+    const rawTokens = Array.isArray(prefixTokens)
       ? prefixTokens
       : deterministicTokenize(normalized.canonicalPrefixText);
 
-    const lcp = this.tree.matchPrefix(tokens, { touch: true, lock: false });
+    let tokens = rawTokens;
+    let lcp = this.tree.matchPrefix(tokens, { touch: true, lock: false });
 
     const prev = this._sessionLastTokens.get(sid);
+    const useTextReuse =
+      textReuse !== undefined
+        ? Boolean(textReuse)
+        : this._enableTextReuse !== null
+          ? this._enableTextReuse
+          : resolveTextReuseDefault();
+    const activeDecoder = typeof decodeToken === 'function' ? decodeToken : this._decodeToken;
+    const canSplice =
+      useTextReuse &&
+      prev &&
+      Array.isArray(prev.tokens) &&
+      prev.tokens.length > 0 &&
+      lcp.matchedTokens < Math.min(prev.tokenLength, tokens.length) &&
+      (activeDecoder !== null || (Array.isArray(prev.pieces) && Array.isArray(tokenPieces)));
+
+    let textReuseResult = null;
+    if (canSplice) {
+      textReuseResult = spliceReTokenizedPrefix(prev.tokens, tokens, {
+        decodeToken: activeDecoder,
+        cachedPieces: prev.pieces ?? null,
+        incomingPieces: Array.isArray(tokenPieces) ? tokenPieces : null,
+        isSpecialToken: typeof isSpecialToken === 'function' ? isSpecialToken : this._isSpecialToken,
+        specialTokens: specialTokens instanceof Set ? specialTokens : this._specialTokens,
+        isMediaToken: typeof isMediaToken === 'function' ? isMediaToken : this._isMediaToken,
+        enabled: true,
+      });
+      if (textReuseResult.spliced) {
+        tokens = textReuseResult.tokens;
+        lcp = this.tree.matchPrefix(tokens, { touch: true, lock: false });
+        this._textReuseSpliceCount += 1;
+        this._textReuseRecoveredTokens += textReuseResult.reusedTokens;
+      }
+    }
+
     let cacheBusted = false;
     let missReason = 'none';
     const expectedReusable = prev ? Math.min(prev.tokenLength, tokens.length) : lcp.matchedTokens;
@@ -1149,8 +1392,20 @@ export class RadixPrefixCache {
         this._sessionLastTokens.delete(oldestSid);
       }
     }
+    let effectivePieces = null;
+    if (Array.isArray(tokenPieces)) {
+      if (textReuseResult?.spliced && Array.isArray(prev?.pieces)) {
+        effectivePieces = prev.pieces
+          .slice(0, textReuseResult.splicedPrefixLen)
+          .concat(tokenPieces.slice(textReuseResult.incomingResumeIndex));
+      } else {
+        effectivePieces = tokenPieces.slice();
+      }
+    }
     this._sessionLastTokens.set(sid, {
       tokenLength: tokens.length,
+      tokens: tokens.slice(),
+      pieces: effectivePieces,
       systemHash: normalized.systemPromptHash,
       toolsHash: normalized.toolsHash,
     });
@@ -1179,6 +1434,7 @@ export class RadixPrefixCache {
       node: insertRes.node,
       cacheBusted,
       missReason,
+      textReuse: textReuseResult,
       snapDecision,
       release: (() => {
         let released = false;
@@ -1209,6 +1465,8 @@ export class RadixPrefixCache {
       tokenCacheHitRate,
       reusablePrefixHitRate,
       cacheBustCount: this._cacheBustCount,
+      textReuseSpliceCount: this._textReuseSpliceCount,
+      textReuseRecoveredTokens: this._textReuseRecoveredTokens,
       volatileDeferredTotal: this._volatileDeferredTotal,
       guard: this.sessionGuard.stats(),
       compactor: this.compactor.stats(),

@@ -15,7 +15,6 @@
 #include <cstdlib>
 #include <cstring>
 #include <memory>
-#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -37,11 +36,10 @@ inline bool swift_sam_hybrid_enabled() noexcept {
     return std::strcmp(buf, "on") == 0 || std::strcmp(buf, "true") == 0;
 }
 
-/// Dynamic skip threshold for SAM/Suffix bypass of neural drafting (`STRATA_SWIFT_SAM_HYBRID_SKIP_MIN`, 2..32).
-/// Defaults to 4 for MTP and 6 for DFlash2.
-inline int swift_sam_hybrid_skip_min(bool is_dflash2) noexcept {
+/// Dynamic skip threshold parser when the caller already verified `swift_sam_hybrid_enabled()` is true.
+/// Avoids a redundant second `std::getenv("STRATA_SWIFT_SAM_HYBRID")` scan on every verify round.
+inline int swift_sam_hybrid_skip_min_active(bool is_dflash2) noexcept {
     const int dflt = is_dflash2 ? 6 : 4;
-    if (!swift_sam_hybrid_enabled()) return dflt;
     const char* s = std::getenv("STRATA_SWIFT_SAM_HYBRID_SKIP_MIN");
     if (s == nullptr || s[0] == '\0') return dflt;
     int v = 0;
@@ -50,21 +48,36 @@ inline int swift_sam_hybrid_skip_min(bool is_dflash2) noexcept {
     return (res.ec == std::errc{} && res.ptr == end && v >= 2 && v <= 32) ? v : dflt;
 }
 
+/// Dynamic skip threshold for SAM/Suffix bypass of neural drafting (`STRATA_SWIFT_SAM_HYBRID_SKIP_MIN`, 2..32).
+/// Defaults to 4 for MTP and 6 for DFlash2.
+inline int swift_sam_hybrid_skip_min(bool is_dflash2) noexcept {
+    if (!swift_sam_hybrid_enabled()) return is_dflash2 ? 6 : 4;
+    return swift_sam_hybrid_skip_min_active(is_dflash2);
+}
+
 /// Online O(1)-amortized Suffix Automaton over token IDs (no hash eviction; bounded sliding rebuild for 32GB RAM safety).
 /// Cache-optimized with a 4-entry inline edge table per state (>95% of states allocate zero heap memory for transitions).
 class SamDrafter {
 public:
     struct State {
         static constexpr int kInlineCap = 4;
+        static constexpr uint8_t kInitOverflowLog2 = 4;  // 16-slot flat open-addressed table (128B)
+
+        struct EdgeEntry {
+            int32_t k;
+            int v;  // -1 = empty slot (valid SAM state indices are always >= 0)
+        };
 
         int link = -1;
         int len = 0;
         int last_pos = -1;
         int prev_pos = -1;
-        uint8_t n_inline = 0;
         int32_t inline_k[kInlineCap] = {};
         int inline_v[kInlineCap] = {};
-        std::unique_ptr<std::unordered_map<int32_t, int>> overflow;
+        std::unique_ptr<EdgeEntry[]> overflow;
+        uint8_t n_inline = 0;
+        uint8_t overflow_log2 = 0;
+        uint32_t overflow_count = 0;
 
         State() = default;
         State(int lnk, int l, int lp, int pp) noexcept
@@ -75,13 +88,17 @@ public:
               len(o.len),
               last_pos(o.last_pos),
               prev_pos(o.prev_pos),
-              n_inline(o.n_inline) {
+              n_inline(o.n_inline),
+              overflow_log2(o.overflow_log2),
+              overflow_count(o.overflow_count) {
             for (int i = 0; i < kInlineCap; ++i) {
                 inline_k[i] = o.inline_k[i];
                 inline_v[i] = o.inline_v[i];
             }
-            if (o.overflow) {
-                overflow = std::make_unique<std::unordered_map<int32_t, int>>(*o.overflow);
+            if (o.overflow && o.overflow_log2 > 0) {
+                const size_t cap = size_t{1} << o.overflow_log2;
+                overflow = std::make_unique<EdgeEntry[]>(cap);
+                std::memcpy(overflow.get(), o.overflow.get(), cap * sizeof(EdgeEntry));
             }
         }
 
@@ -96,24 +113,99 @@ public:
                 inline_k[i] = o.inline_k[i];
                 inline_v[i] = o.inline_v[i];
             }
-            if (o.overflow) {
-                overflow = std::make_unique<std::unordered_map<int32_t, int>>(*o.overflow);
+            if (o.overflow && o.overflow_log2 > 0) {
+                const size_t cap = size_t{1} << o.overflow_log2;
+                overflow = std::make_unique<EdgeEntry[]>(cap);
+                std::memcpy(overflow.get(), o.overflow.get(), cap * sizeof(EdgeEntry));
+                overflow_log2 = o.overflow_log2;
+                overflow_count = o.overflow_count;
             } else {
                 overflow.reset();
+                overflow_log2 = 0;
+                overflow_count = 0;
             }
             return *this;
         }
 
-        State(State&&) noexcept = default;
-        State& operator=(State&&) noexcept = default;
+        State(State&& o) noexcept
+            : link(o.link),
+              len(o.len),
+              last_pos(o.last_pos),
+              prev_pos(o.prev_pos),
+              overflow(std::move(o.overflow)),
+              n_inline(o.n_inline),
+              overflow_log2(o.overflow_log2),
+              overflow_count(o.overflow_count) {
+            for (int i = 0; i < kInlineCap; ++i) {
+                inline_k[i] = o.inline_k[i];
+                inline_v[i] = o.inline_v[i];
+            }
+            o.overflow_log2 = 0;
+            o.overflow_count = 0;
+        }
+
+        State& operator=(State&& o) noexcept {
+            if (this == &o) return *this;
+            link = o.link;
+            len = o.len;
+            last_pos = o.last_pos;
+            prev_pos = o.prev_pos;
+            for (int i = 0; i < kInlineCap; ++i) {
+                inline_k[i] = o.inline_k[i];
+                inline_v[i] = o.inline_v[i];
+            }
+            overflow = std::move(o.overflow);
+            n_inline = o.n_inline;
+            overflow_log2 = o.overflow_log2;
+            overflow_count = o.overflow_count;
+            o.overflow_log2 = 0;
+            o.overflow_count = 0;
+            return *this;
+        }
+
+        static inline size_t overflow_slot(int32_t tok, uint8_t log2_cap) noexcept {
+            const uint32_t h = static_cast<uint32_t>(tok) * 2654435761u;
+            return static_cast<size_t>(h >> (32u - log2_cap));
+        }
+
+        static std::unique_ptr<EdgeEntry[]> alloc_overflow(uint8_t log2_cap) {
+            const size_t cap = size_t{1} << log2_cap;
+            auto tbl = std::make_unique<EdgeEntry[]>(cap);
+            std::memset(tbl.get(), 0xff, cap * sizeof(EdgeEntry));
+            return tbl;
+        }
+
+        void grow_overflow() {
+            const uint8_t new_log2 = static_cast<uint8_t>(overflow_log2 + 1u);
+            auto next = alloc_overflow(new_log2);
+            const size_t old_cap = size_t{1} << overflow_log2;
+            const size_t new_mask = (size_t{1} << new_log2) - 1u;
+            const EdgeEntry* old_tbl = overflow.get();
+            EdgeEntry* new_tbl = next.get();
+            for (size_t i = 0; i < old_cap; ++i) {
+                if (old_tbl[i].v < 0) continue;
+                size_t idx = overflow_slot(old_tbl[i].k, new_log2);
+                while (new_tbl[idx].v >= 0) idx = (idx + 1u) & new_mask;
+                new_tbl[idx] = old_tbl[i];
+            }
+            overflow = std::move(next);
+            overflow_log2 = new_log2;
+        }
 
         inline int find_edge(int32_t tok) const noexcept {
             for (uint8_t i = 0; i < n_inline; ++i) {
                 if (inline_k[i] == tok) return inline_v[i];
             }
             if (overflow) [[unlikely]] {
-                const auto it = overflow->find(tok);
-                if (it != overflow->end()) return it->second;
+                const size_t mask = (size_t{1} << overflow_log2) - 1u;
+                size_t idx = overflow_slot(tok, overflow_log2);
+                const EdgeEntry* tbl = overflow.get();
+                while (true) {
+                    const int v = tbl[idx].v;
+                    if (v < 0) return -1;
+                    if (tbl[idx].k == tok) return v;
+                    idx = (idx + 1u) & mask;
+                }
             }
             return -1;
         }
@@ -124,8 +216,26 @@ public:
                 if (inline_k[i] == tok) return inline_v[i];
             }
             if (overflow) [[unlikely]] {
-                auto [it, inserted] = overflow->emplace(tok, target);
-                return inserted ? -1 : it->second;
+                size_t cap = size_t{1} << overflow_log2;
+                size_t mask = cap - 1u;
+                size_t idx = overflow_slot(tok, overflow_log2);
+                EdgeEntry* tbl = overflow.get();
+                while (true) {
+                    const int v = tbl[idx].v;
+                    if (v < 0) break;
+                    if (tbl[idx].k == tok) return v;
+                    idx = (idx + 1u) & mask;
+                }
+                if (static_cast<size_t>(overflow_count + 1u) * 4u > cap * 3u) [[unlikely]] {
+                    grow_overflow();
+                    mask = (size_t{1} << overflow_log2) - 1u;
+                    idx = overflow_slot(tok, overflow_log2);
+                    tbl = overflow.get();
+                    while (tbl[idx].v >= 0) idx = (idx + 1u) & mask;
+                }
+                tbl[idx] = EdgeEntry{tok, target};
+                ++overflow_count;
+                return -1;
             }
             if (n_inline < kInlineCap) {
                 inline_k[n_inline] = tok;
@@ -133,9 +243,10 @@ public:
                 ++n_inline;
                 return -1;
             }
-            overflow = std::make_unique<std::unordered_map<int32_t, int>>();
-            overflow->reserve(8);
-            overflow->emplace(tok, target);
+            overflow = alloc_overflow(kInitOverflowLog2);
+            overflow_log2 = kInitOverflowLog2;
+            overflow_count = 1u;
+            overflow[overflow_slot(tok, kInitOverflowLog2)] = EdgeEntry{tok, target};
             return -1;
         }
 
@@ -149,10 +260,19 @@ public:
                 }
             }
             if (overflow) [[unlikely]] {
-                auto it = overflow->find(tok);
-                if (it == overflow->end() || it->second != old_target) return false;
-                it->second = new_target;
-                return true;
+                const size_t mask = (size_t{1} << overflow_log2) - 1u;
+                size_t idx = overflow_slot(tok, overflow_log2);
+                EdgeEntry* tbl = overflow.get();
+                while (true) {
+                    const int v = tbl[idx].v;
+                    if (v < 0) return false;
+                    if (tbl[idx].k == tok) {
+                        if (v != old_target) return false;
+                        tbl[idx].v = new_target;
+                        return true;
+                    }
+                    idx = (idx + 1u) & mask;
+                }
             }
             return false;
         }
@@ -183,6 +303,10 @@ public:
 
     void append(const int32_t* toks, size_t n) {
         if (!toks || n == 0) return;
+        const size_t target_toks = std::min(tokens_.size() + n, max_tokens_);
+        if (tokens_.capacity() < target_toks) tokens_.reserve(target_toks);
+        const size_t target_states = target_toks * 2 + 1;
+        if (states_.capacity() < target_states) states_.reserve(target_states);
         for (size_t i = 0; i < n; ++i) extend(toks[i]);
     }
 
@@ -385,13 +509,14 @@ inline HybridDraftDecision evaluate_sam_hybrid(int match_len, int draft_len, int
     HybridDraftDecision d;
     d.draft_len = std::max(0, draft_len);
     d.match_len = std::max(0, match_len);
-    d.skip_threshold = swift_sam_hybrid_skip_min(is_dflash2);
+    const bool hybrid_on = swift_sam_hybrid_enabled();
+    d.skip_threshold = hybrid_on ? swift_sam_hybrid_skip_min_active(is_dflash2) : (is_dflash2 ? 6 : 4);
     const int eff_min = std::max(1, min_match);
     if (d.draft_len <= 0 || d.match_len < eff_min) {
         d.mode = HybridDraftMode::MtpOnly;
         return d;
     }
-    if (swift_sam_hybrid_enabled() &&
+    if (hybrid_on &&
         d.match_len >= d.skip_threshold &&
         d.draft_len >= std::max(1, min_bypass_drafts)) {
         d.mode = HybridDraftMode::BypassMtp;

@@ -94,13 +94,10 @@ __global__ void __launch_bounds__(THREADS, 2) cvec_kernel(float* __restrict__ R,
         dot = cvec_warp_sum_f32(dot);
         if ((threadIdx.x & 31) == 0) part[threadIdx.x >> 5] = dot;
         __syncthreads();
-        if (threadIdx.x < 32) {
-            float p = threadIdx.x < THREADS / 32 ? part[threadIdx.x] : 0.0f;
-            p = cvec_warp_sum_f32(p);
-            if (threadIdx.x == 0) part[0] = p;
-        }
-        __syncthreads();
-        dot = part[0] * s;   // s (h . v)
+        const int lane = threadIdx.x & 31;
+        float p = lane < THREADS / 32 ? part[lane] : 0.0f;
+        p = cvec_warp_sum_f32(p);
+        dot = p * s;   // s (h . v)
     }
 #pragma unroll
     for (int k = 0; k < MAXK; ++k) {

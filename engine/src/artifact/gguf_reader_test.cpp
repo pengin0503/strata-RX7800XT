@@ -18,6 +18,7 @@
 // alignment), so the test needs neither gguf-py nor a shard.  The file is closed before it is removed:
 // on Windows an open mapping keeps it.
 #include "strata/artifact/gguf_reader.hpp"
+#include "strata/artifact/mix1_reader.hpp"
 
 #include <cstdint>
 #include <cstdio>
@@ -227,6 +228,105 @@ int main() {
             try { read_value(cut, MetaType::ARRAY); } catch (const std::runtime_error&) { refused = true; }
             check(refused, "the discarded tail is still checked for truncation");
         }
+    }
+    {
+        // Synthetic minimal MIX1 v1 container verifying zero-copy string_view lookup,
+        // memchr-based fixed_str/str_at parsing, and safe close/reopen lifecycle.
+        using namespace strata::artifact;
+        std::vector<uint8_t> strtab;
+        auto add_str = [&](const char* s) -> uint64_t {
+            const uint64_t off = strtab.size();
+            const size_t len = std::strlen(s);
+            strtab.insert(strtab.end(), reinterpret_cast<const uint8_t*>(s), reinterpret_cast<const uint8_t*>(s) + len + 1);
+            return off;
+        };
+        const uint64_t off_arch = add_str("qwen4exp");
+        const uint64_t off_model = add_str("synthetic-mix1");
+        const uint64_t off_quant = add_str("mix-s");
+        const uint64_t off_recipe = add_str("r46");
+        const uint64_t off_by = add_str("unit-test");
+        const uint64_t off_t0 = add_str("blk.0.ffn_gate_up.weight.long_non_sso_name");
+        const uint64_t off_t1 = add_str("blk.0.ffn_down.weight.long_non_sso_name");
+        const uint64_t off_q = add_str("mad1");
+        const uint64_t off_opt = add_str("");
+
+        const uint64_t str_off = kMix1HeaderSize;
+        const uint64_t enc_off = str_off + strtab.size();
+        const uint64_t dir_off = enc_off + kMix1EncSize;
+        const uint64_t pl_off = dir_off + 2 * kMix1EntrySize;
+        const uint64_t data_off = pl_off + 2 * kMix1PlaneSize;
+        const uint64_t total_size = data_off + 64;
+
+        std::vector<uint8_t> b(static_cast<size_t>(total_size), 0);
+        auto put_at = [&](uint64_t off, auto v) {
+            std::memcpy(b.data() + off, &v, sizeof(v));
+        };
+        put_at(0, kMix1Magic);
+        put_at(4, kMix1Version);
+        put_at(8, total_size);
+        put_at(16, off_arch);
+        put_at(24, off_model);
+        put_at(32, off_quant);
+        put_at(40, off_recipe);
+        put_at(48, off_by);
+        // Sections: 0=str, 2=dir, 3=plane, 4=enc, 7=data
+        put_at(56 + 0 * 16, str_off);  put_at(56 + 0 * 16 + 8, static_cast<uint64_t>(strtab.size()));
+        put_at(56 + 2 * 16, dir_off);  put_at(56 + 2 * 16 + 8, uint64_t{2});
+        put_at(56 + 3 * 16, pl_off);   put_at(56 + 3 * 16 + 8, uint64_t{2});
+        put_at(56 + 4 * 16, enc_off);  put_at(56 + 4 * 16 + 8, uint64_t{1});
+        put_at(56 + 7 * 16, data_off); put_at(56 + 7 * 16 + 8, uint64_t{64});
+        std::memcpy(b.data() + str_off, strtab.data(), strtab.size());
+
+        // Encoding 0: 1 plane "codes"
+        std::memcpy(b.data() + enc_off, "mix.mad1", 8);
+        std::memcpy(b.data() + enc_off + 24, "fwht128", 7);
+        put_at(enc_off + 48, int32_t{1});
+        std::memcpy(b.data() + enc_off + 56, "codes", 5);
+        put_at(enc_off + 56 + 24, uint32_t{19});
+
+        // Two directory entries + plane spans
+        const uint64_t name_offs[2] = {off_t0, off_t1};
+        for (uint64_t i = 0; i < 2; ++i) {
+            const uint64_t eb = dir_off + i * kMix1EntrySize;
+            put_at(eb + 0, name_offs[i]);
+            put_at(eb + 8, off_q);
+            put_at(eb + 16, off_opt);
+            put_at(eb + 24, uint32_t{0});   // enc_index
+            put_at(eb + 28, uint32_t{2});   // rank
+            put_at(eb + 32, int64_t{4});    // shape[0]
+            put_at(eb + 40, int64_t{8});    // shape[1]
+            put_at(eb + 80, int32_t{0});    // layer
+            put_at(eb + 84, int32_t{0});    // expert
+            put_at(eb + 88, static_cast<int32_t>(i));
+            put_at(eb + 92, uint32_t{1});   // n_pl
+            put_at(eb + 96, i);             // pfirst
+            put_at(eb + 104, data_off + i * 32);
+            put_at(eb + 112, uint64_t{32});
+            const uint64_t pb = pl_off + i * kMix1PlaneSize;
+            put_at(pb + 0, data_off + i * 32);
+            put_at(pb + 8, uint64_t{32});
+        }
+
+        const auto mpath = std::filesystem::temp_directory_path() / "strata_mix1_reader_test.mix";
+        std::ofstream(mpath, std::ios::binary).write(reinterpret_cast<const char*>(b.data()), static_cast<std::streamsize>(b.size()));
+        std::string err;
+        bool ok = false;
+        try {
+            Mix1Reader r(mpath.string());
+            const auto* e0 = r.find("blk.0.ffn_gate_up.weight.long_non_sso_name");
+            const auto* e1 = r.find(std::string_view("blk.0.ffn_down.weight.long_non_sso_name"));
+            const auto* miss = r.find("blk.99.missing");
+            uint64_t pbytes = 0;
+            const uint8_t* ptr = e0 ? r.plane_ptr(*e0, "codes", &pbytes) : nullptr;
+            ok = r.arch_id() == "qwen4exp" && r.encodings().size() == 1 &&
+                 r.encodings()[0].scheme == "mix.mad1" && e0 != nullptr && e1 != nullptr &&
+                 miss == nullptr && ptr != nullptr && pbytes == 32;
+            r.close();
+        } catch (const std::exception& e) {
+            err = e.what();
+        }
+        std::filesystem::remove(mpath);
+        check(err.empty() && ok, "Mix1Reader zero-copy string_view find() and memchr string parsing");
     }
     std::printf(g_fail ? "gguf_reader_test: %d FAILED\n" : "gguf_reader_test: all passed\n", g_fail);
     return g_fail ? 1 : 0;

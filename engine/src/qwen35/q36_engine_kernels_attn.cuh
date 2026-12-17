@@ -67,19 +67,19 @@ __device__ __forceinline__ void fwht256_row(float* b) {
 #if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
     // Intra-wave stages h = 1, 2, 4, 8 via in-register DPP row_xmask
     {
-        const float p = __int_as_float(__builtin_amdgcn_update_dpp(__float_as_int(v), __float_as_int(v), 0x161, 0xF, 0xF, false));
+        const float p = __int_as_float(__builtin_amdgcn_update_dpp(__float_as_int(v), __float_as_int(v), 0x161, 0xF, 0xF, true));
         v = (i & 1) ? (p - v) : (v + p);
     }
     {
-        const float p = __int_as_float(__builtin_amdgcn_update_dpp(__float_as_int(v), __float_as_int(v), 0x162, 0xF, 0xF, false));
+        const float p = __int_as_float(__builtin_amdgcn_update_dpp(__float_as_int(v), __float_as_int(v), 0x162, 0xF, 0xF, true));
         v = (i & 2) ? (p - v) : (v + p);
     }
     {
-        const float p = __int_as_float(__builtin_amdgcn_update_dpp(__float_as_int(v), __float_as_int(v), 0x164, 0xF, 0xF, false));
+        const float p = __int_as_float(__builtin_amdgcn_update_dpp(__float_as_int(v), __float_as_int(v), 0x164, 0xF, 0xF, true));
         v = (i & 4) ? (p - v) : (v + p);
     }
     {
-        const float p = __int_as_float(__builtin_amdgcn_update_dpp(__float_as_int(v), __float_as_int(v), 0x168, 0xF, 0xF, false));
+        const float p = __int_as_float(__builtin_amdgcn_update_dpp(__float_as_int(v), __float_as_int(v), 0x168, 0xF, 0xF, true));
         v = (i & 8) ? (p - v) : (v + p);
     }
     // Intra-wave stage h = 16 via v_permlanex16_b32
@@ -118,17 +118,17 @@ __device__ __forceinline__ void rms_row_impl(const float* xr, const float* w, fl
 }
 /// y[r] = rms(x[r]) * w, one block per row of n.
 __global__ void __launch_bounds__(kThreads, 4) k_rms(const float* x, const float* w, float* y, int n, float eps) {
-    __shared__ float sh[kThreads / 32];
+    __shared__ alignas(16) float sh[kThreads / 32];
     rms_row_impl(x + (size_t) blockIdx.x * n, w, y + (size_t) blockIdx.x * n, n, eps, sh);
 }
 /// out[r * ld_out + i] = rms(x[r * ldx + ..]) * w (one block per row of n): a norm into a slice of a wider row.
 __global__ void __launch_bounds__(kThreads, 4) k_rms_ld(const float* x, int ldx, const float* w, float* out, int ld_out, int n, float eps) {
-    __shared__ float sh[kThreads / 32];
+    __shared__ alignas(16) float sh[kThreads / 32];
     rms_row_impl(x + (size_t) blockIdx.x * ldx, w, out + (size_t) blockIdx.x * ld_out, n, eps, sh);
 }
 /// x[r] += y[r]; h[r] = rms(x[r]) * w (one block per row of n): the residual add and the next norm in one launch.
 __global__ void __launch_bounds__(kThreads, 4) k_add_rms(float* x, const float* y, const float* w, float* h, int n, float eps) {
-    __shared__ float sh[kThreads / 32];
+    __shared__ alignas(16) float sh[kThreads / 32];
     float* xr = x + (size_t) blockIdx.x * n;
     const float* yr = y + (size_t) blockIdx.x * n;
     float* hr = h + (size_t) blockIdx.x * n;
@@ -149,8 +149,8 @@ __global__ void __launch_bounds__(kThreads, 4) k_moe_out(float* x, const float* 
                           const float* shared, const float* sgate, int sg_stride, const float* wn, float* h, int n,
                           float eps) {
     if (K_ <= 0 || K_ > 16) return;
-    __shared__ float sh[kThreads / 32];
-    __shared__ const float* pk[16];
+    __shared__ alignas(16) float sh[kThreads / 32];
+    __shared__ alignas(16) const float* pk[16];
     const int t = blockIdx.x;
     float* xr = x + (size_t) t * n;
     if (threadIdx.x < K_)   // pick k's row: t * K + k, or its sorted row (`prow`, the prompt's MMQ order)
@@ -290,7 +290,8 @@ __global__ void __launch_bounds__(kThreads, 4) k_attn_prep(const float* qg, cons
                             float* q, float* gate, float* kc, float* vc, int H, int HKV, int HD, int n_rot,
                             const int32_t* pos0, int ctx, float base, float eps, const int32_t* rdelta,
                             const int32_t* mtab, RowSel rs) {
-    __shared__ float sh[kThreads / 32], buf[256];
+    __shared__ alignas(16) float sh[kThreads / 32];
+    __shared__ alignas(16) float buf[256];
     int pos = 0;
     float v = 0.f;
     if (attn_prep_common(qg, kx, qw, kw, q, gate, H, HKV, HD, n_rot, pos0, base, eps, rdelta, mtab, rs, sh, buf, pos, v)) return;
@@ -309,7 +310,8 @@ __global__ void __launch_bounds__(kThreads, 4) k_attn_prep_h(const float* qg, co
                               float* q, float* gate, __half* kc, __half* vc, int H, int HKV, int HD, int n_rot,
                               const int32_t* pos0, int ctx, float base, float eps, const int32_t* rdelta,
                               const int32_t* mtab, RowSel rs) {
-    __shared__ float sh[kThreads / 32], buf[256];
+    __shared__ alignas(16) float sh[kThreads / 32];
+    __shared__ alignas(16) float buf[256];
     int pos = 0;
     float v = 0.f;
     if (attn_prep_common(qg, kx, qw, kw, q, gate, H, HKV, HD, n_rot, pos0, base, eps, rdelta, mtab, rs, sh, buf, pos, v)) return;
@@ -328,7 +330,8 @@ __global__ void __launch_bounds__(kThreads, 4) k_attn_prep_q8(const float* qg, c
                                float* q, float* gate, int8_t* kc, int8_t* vc, float* ksc, float* vsc, int H, int HKV,
                                int HD, int n_rot, const int32_t* pos0, int ctx, float base, float eps,
                                const int32_t* rdelta, const int32_t* mtab, RowSel rs) {
-    __shared__ float sh[kThreads / 32], buf[256];
+    __shared__ alignas(16) float sh[kThreads / 32];
+    __shared__ alignas(16) float buf[256];
     int pos = 0;
     float v = 0.f;
     if (attn_prep_common(qg, kx, qw, kw, q, gate, H, HKV, HD, n_rot, pos0, base, eps, rdelta, mtab, rs, sh, buf, pos, v)) return;
@@ -357,7 +360,10 @@ __global__ void __launch_bounds__(kThreads, 2) k_attn_prep_q4(const float* qg, c
                                float* q, float* gate, int8_t* kc, int8_t* vc, __half* ksc, __half* vsc, int H, int HKV,
                                int HD, int n_rot, const int32_t* pos0, int ctx, float base, float eps,
                                const int32_t* rdelta, const int32_t* mtab, RowSel rs) {
-    __shared__ float sh[kThreads / 32], buf[256], kb[256], vb[256];
+    __shared__ alignas(16) float sh[kThreads / 32];
+    __shared__ alignas(16) float buf[256];
+    __shared__ alignas(16) float kb[256];
+    __shared__ alignas(16) float vb[256];
     int pos = 0;
     float v = 0.f;
     if (attn_prep_common(qg, kx, qw, kw, q, gate, H, HKV, HD, n_rot, pos0, base, eps, rdelta, mtab, rs, sh, buf, pos, v)) return;
@@ -391,7 +397,9 @@ __global__ void __launch_bounds__(kThreads, 2) k_attn_prep_q4(const float* qg, c
 __global__ void __launch_bounds__(kChunkCells, 2) k_attn_part(const float* q, const float* kc, const float* vc, const int32_t* pos0, int t0, int H,
                             int HKV, int ctx, float scale, int n_chunk, float* pacc, float* pm, float* pl, RowSel rs) {
     constexpr int HD = 256;
-    __shared__ float qs[HD], sc[kChunkCells], sh[kThreads / 32];
+    __shared__ alignas(16) float qs[HD];
+    __shared__ alignas(16) float sc[kChunkCells];
+    __shared__ alignas(16) float sh[kThreads / 32];
     const int c = blockIdx.x, row = blockIdx.y;
     const int qrow = row / H, t = t0 + qrow, h = row - qrow * H, kvh = h / (H / HKV);
     const int npos = (rs.cell ? rs.cell[t] : *pos0 + t) + 1;
@@ -440,7 +448,9 @@ __global__ void __launch_bounds__(kChunkCells, 2) k_attn_part(const float* q, co
 __global__ void __launch_bounds__(kChunkCells, 2) k_attn_part16(const float* q, const __half* kc, const __half* vc, const int32_t* pos0, int t0, int H,
                               int HKV, int ctx, float scale, int n_chunk, float* pacc, float* pm, float* pl, RowSel rs) {
     constexpr int HD = 256;
-    __shared__ float qs[HD], sc[kChunkCells], sh[kThreads / 32];
+    __shared__ alignas(16) float qs[HD];
+    __shared__ alignas(16) float sc[kChunkCells];
+    __shared__ alignas(16) float sh[kThreads / 32];
     const int c = blockIdx.x, row = blockIdx.y;
     const int qrow = row / H, t = t0 + qrow, h = row - qrow * H, kvh = h / (H / HKV);
     const int npos = (rs.cell ? rs.cell[t] : *pos0 + t) + 1;
@@ -490,7 +500,9 @@ __global__ void __launch_bounds__(kChunkCells, 2) k_attn_part8(const float* q, c
                              const int32_t* pos0, int t0, int H, int HKV, int ctx, float scale, int n_chunk,
                              float* pacc, float* pm, float* pl, RowSel rs) {
     constexpr int HD = 256;
-    __shared__ float qs[HD], sc[kChunkCells], sh[kThreads / 32];
+    __shared__ alignas(16) float qs[HD];
+    __shared__ alignas(16) float sc[kChunkCells];
+    __shared__ alignas(16) float sh[kThreads / 32];
     const int c = blockIdx.x, row = blockIdx.y;
     const int qrow = row / H, t = t0 + qrow, h = row - qrow * H, kvh = h / (H / HKV);
     const int npos = (rs.cell ? rs.cell[t] : *pos0 + t) + 1;
@@ -544,7 +556,10 @@ __global__ void __launch_bounds__(kChunkCells, 2) k_attn_part4(const float* q, c
                              const int32_t* pos0, int t0, int H, int HKV, int ctx, float scale, int n_chunk,
                              float* pacc, float* pm, float* pl, RowSel rs) {
     constexpr int HD = 256;
-    __shared__ float qs[HD], sc[kChunkCells], sh[kThreads / 32], ob[HD];
+    __shared__ alignas(16) float qs[HD];
+    __shared__ alignas(16) float sc[kChunkCells];
+    __shared__ alignas(16) float sh[kThreads / 32];
+    __shared__ alignas(16) float ob[HD];
     const int c = blockIdx.x, row = blockIdx.y;
     const int qrow = row / H, t = t0 + qrow, h = row - qrow * H, kvh = h / (H / HKV);
     const int npos = (rs.cell ? rs.cell[t] : *pos0 + t) + 1;

@@ -29,12 +29,23 @@ bool tc8_split(GroupWork& w, const float* x, size_t n_rows, int K, int ns, cudaS
     return true;
 }
 
+#if defined(STRATA_USE_HIP)
+// Lock-free atomic cache for STRATA_Q4_PF_I8_DIRX (safe strtol via env_int, zero per-layer/per-code getenv).
+inline int tc8_use_dirx() noexcept {
+    static std::atomic<int> g_use_dx{-1};
+    int v = g_use_dx.load(std::memory_order_acquire);
+    if (v < 0) {
+        v = (env_int("STRATA_Q4_PF_I8_DIRX", 1) != 0) ? 1 : 0;
+        g_use_dx.store(v, std::memory_order_release);
+    }
+    return v;
+}
+#endif
+
 template <bool DN, int NS, int TN, int C>
 void tc8_run(const TcArgs& a) {
 #if defined(STRATA_USE_HIP)
-    const char* dx_env = std::getenv("STRATA_Q4_PF_I8_DIRX");
-    const int use_dx = (dx_env && dx_env[0] != '\0') ? std::atoi(dx_env) : 1;   // 0: the LDS tile instead of the register-direct kernel
-    if (use_dx) {
+    if (tc8_use_dirx() != 0) {
         const GroupWork& wd = *a.w;
         const int max_tiles_d = std::min(wd.max_tiles, a.P / TN + wd.n_exp + 1);
         const dim3 grid_d((a.rows + 127) / 128, max_tiles_d);

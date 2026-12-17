@@ -36,14 +36,25 @@
             std::fprintf(stderr, "strata prefill: Swift ID8 mode=%d path=lm layer=%lld rows=%lld bytes=%zu\n",
                          lm_byte_mode, (long long) l, (long long) Sn, id_bytes);
         const auto* ids8 = reinterpret_cast<const uint8_t*>(idsw);
-        auto id_at = [&](size_t i) -> int32_t { return byte_ids ? ids8[i] : idsw[i]; };
         const float* w_h = (const float*) (idsw + rows);
         auto& cnt = lm_cnt; cnt.assign((size_t) NEr, 0);
         auto& off = lm_off; off.resize((size_t) NEr + 1); off[0] = 0;
-        for (int64_t i = 0; i < rows; ++i) {
-            const int32_t e = id_at((size_t) i);
-            if (e < 0 || e >= NEr) { err = "prefill (layer-major): routed id out of range"; return false; }
-            ++cnt[(size_t) e];
+        if (byte_ids) {
+            if (NEr >= 256) {
+                for (int64_t i = 0; i < rows; ++i) ++cnt[ids8[(size_t) i]];
+            } else {
+                for (int64_t i = 0; i < rows; ++i) {
+                    const int32_t e = ids8[(size_t) i];
+                    if (e >= NEr) { err = "prefill (layer-major): routed id out of range"; return false; }
+                    ++cnt[(size_t) e];
+                }
+            }
+        } else {
+            for (int64_t i = 0; i < rows; ++i) {
+                const int32_t e = idsw[(size_t) i];
+                if (e < 0 || e >= NEr) { err = "prefill (layer-major): routed id out of range"; return false; }
+                ++cnt[(size_t) e];
+            }
         }
         if (on_routes && !strata::prefill::observe_lm_routes(idsw, Sn, K, byte_ids, subs, lm_route_words,
                 [&](const int32_t* ids, int64_t words) { on_routes(l, ids, words); })) {
@@ -105,6 +116,7 @@
             for (size_t u = 0; u < uniq.size(); ++u) {
                 const int32_t e = uniq[u];
                 if (resident(e) || m.src->pinned(l, e)) continue;
+                if (js.empty()) js.reserve(uniq.size());
                 job_of[u] = (int) js.size();
                 if (m.src->transient(l, e)) {
                     js.push_back({nullptr, (size_t) lay.blob_bytes(l), m.src, (int32_t) l, e});
@@ -128,17 +140,14 @@
         auto& row_w = lm_row_w;
         if (!device_weights) row_w.resize((size_t) rows);
         {
-            auto& fill = lm_fill; fill.assign(off.begin(), off.end() - 1);
+            auto& fill = lm_fill;
             if (device_weights) {
                 // Keep the original rank until CSR placement, no extra staging slab.
-                for (int32_t i = 0; i < rows; ++i) row_tok[fill[id_at(i)]++] = i;
+                if (byte_ids) detail::mmq_lm_scatter_route_idx(ids8, (int32_t) rows, off, fill, row_tok);
+                else detail::mmq_lm_scatter_route_idx(idsw, (int32_t) rows, off, fill, row_tok);
             } else {
-                for (int64_t i = 0; i < rows; ++i) {
-                    const int32_t e = id_at((size_t) i);
-                    const int32_t p = fill[(size_t) e]++;
-                    row_tok[p] = (int32_t) (i / K);
-                    row_w[(size_t) p] = w_h[(size_t) i];
-                }
+                if (byte_ids) detail::mmq_lm_scatter_rows(ids8, w_h, Sn, (int32_t) K, off, fill, row_tok, row_w.data());
+                else detail::mmq_lm_scatter_rows(idsw, w_h, Sn, (int32_t) K, off, fill, row_tok, row_w.data());
             }
         }
         auto& ents = lm_ents; ents.clear();
@@ -220,7 +229,7 @@
                 if (slot[(size_t) t] < 0) { slot[(size_t) t] = (int32_t) nu; ut[nu] = t; uo[nu] = 0; ++nu; }
                 ++uo[slot[(size_t) t]];
             }
-            fillp.assign((size_t) nu, 0);
+            if (fillp.size() < (size_t) nu) fillp.resize((size_t) nu);
             for (int64_t i = 0, acc_n = 0; i < nu; ++i) { const int32_t c = uo[i]; uo[i] = (int32_t) acc_n; fillp[(size_t) i] = (int32_t) acc_n; acc_n += c; }
             uo[nu] = gp.nr;
             for (int32_t r = 0; r < gp.nr; ++r) {

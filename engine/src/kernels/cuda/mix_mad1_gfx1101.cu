@@ -52,7 +52,7 @@ __device__ __forceinline__ float wave32_dpp_xor_f32(float v) {
     } else {
         static_assert(Off == 1 || Off == 2 || Off == 4 || Off == 8,
                       "wave32_dpp_xor_f32 offset must be in {1,2,4,8,16}");
-        return __int_as_float(__builtin_amdgcn_update_dpp(iv, iv, 0x160 | Off, 0xf, 0xf, false));
+        return __int_as_float(__builtin_amdgcn_update_dpp(0, iv, 0x160 | Off, 0xf, 0xf, true));
     }
 }
 
@@ -93,7 +93,11 @@ __device__ __forceinline__ float bf16x8_dot_f32(uint4 w, float4 xa, float4 xb, f
 
 inline bool env_mix_flag(const char* name, bool default_on) {
     const char* v = std::getenv(name);
-    return default_on ? !(v && std::atoi(v) == 0) : (v && std::atoi(v) != 0);
+    if (v == nullptr || v[0] == '\0') return default_on;
+    char* end = nullptr;
+    const long parsed = std::strtol(v, &end, 10);
+    if (end == v || *end != '\0') return default_on;
+    return parsed != 0;
 }
 
 inline bool env_mix_dpp_reduce() { return env_mix_flag("STRATA_MIX_DPP_REDUCE", true); }
@@ -281,6 +285,10 @@ __device__ __forceinline__ void mix_mad1_chunk_device(
 
     const float* f32_scale = GROUP_BF16_SCALE ? nullptr : static_cast<const float*>(scale_ptr);
     const uint16_t* bf16_scale = GROUP_BF16_SCALE ? static_cast<const uint16_t*>(scale_ptr) : nullptr;
+    const float4* x4_rot = reinterpret_cast<const float4*>(x_rot) + lane;
+    const uint8_t* chunk_codes = codes + static_cast<size_t>(chunk_base) * row_bytes;
+    const uint16_t* chunk_bf16_scale =
+        GROUP_BF16_SCALE ? (bf16_scale + static_cast<size_t>(chunk_base) * nkb) : nullptr;
 
     float row_acc[CHUNK_ROWS];
 #pragma unroll
@@ -288,7 +296,7 @@ __device__ __forceinline__ void mix_mad1_chunk_device(
 
     for (int blk_k = wave_id; blk_k < nkb; blk_k += NUM_WAVES) {
         const size_t blk_byte_off = static_cast<size_t>(blk_k) * kBlkBytes;
-        const float4 xv = reinterpret_cast<const float4*>(x_rot + blk_k * kBlockK)[lane];
+        const float4 xv = x4_rot[static_cast<size_t>(blk_k) * 32u];
         const float x0 = xv.x, x1 = xv.y, x2 = xv.z, x3 = xv.w;
 
         uint32_t s0 = 0, s1 = 0, s2 = 0, s3 = 0;
@@ -303,10 +311,10 @@ __device__ __forceinline__ void mix_mad1_chunk_device(
             s3 = ((s3 << B) | ((c4 >> (3 * B)) & kCodeMask)) & kStateMask;
         }
 
+        const uint8_t* rp = chunk_codes + blk_byte_off;
+        const uint16_t* gs_ptr = GROUP_BF16_SCALE ? (chunk_bf16_scale + blk_k) : nullptr;
 #pragma unroll
-        for (int r = 0; r < CHUNK_ROWS; ++r) {
-            const int row = chunk_base + r;
-            const uint8_t* rp = codes + static_cast<size_t>(row) * row_bytes + blk_byte_off;
+        for (int r = 0; r < CHUNK_ROWS; ++r, rp += row_bytes) {
             const uint32_t c4 = load_4codes<B>(rp, lane);
 
             s0 = ((s0 << B) | ((c4 >> (0 * B)) & kCodeMask)) & kStateMask;
@@ -320,7 +328,8 @@ __device__ __forceinline__ void mix_mad1_chunk_device(
             acc = fmaf(mad1_decode_q(s3, mad_a, mad_b), x3, acc);
 
             if constexpr (GROUP_BF16_SCALE) {
-                const float gs = bf16_to_f32(bf16_scale[static_cast<size_t>(row) * nkb + blk_k]);
+                const float gs = bf16_to_f32(*gs_ptr);
+                gs_ptr += nkb;
                 row_acc[r] = fmaf(acc, gs, row_acc[r]);
             } else {
                 row_acc[r] += acc;
@@ -374,7 +383,7 @@ mix_mad1_gemv_v2_kernel(
     uint32_t mad_a,
     uint32_t mad_b) {
     constexpr int kSmemStride = CHUNK_ROWS + 1;  // odd stride -> zero LDS bank conflicts
-    __shared__ __align__(16) float smem[NUM_WAVES][kSmemStride];
+    __shared__ alignas(16) float smem[NUM_WAVES][kSmemStride];
     const int chunk_base = blockIdx.x * CHUNK_ROWS;
     const int tid = threadIdx.x;
     float val = 0.0f;
@@ -421,7 +430,7 @@ moe_batched_gate_up_kernel(
     int n_embd,
     uint32_t mad_a,
     uint32_t mad_b) {
-    __shared__ __align__(16) float smem[8][kChunkRows + 1];
+    __shared__ alignas(16) float smem[8][kChunkRows + 1];
     const int chunk_base = blockIdx.x * kChunkRows;
     const int slot = blockIdx.y;
     const int tid = threadIdx.x;
@@ -449,7 +458,7 @@ moe_batched_down_combine_kernel(
     int n_ff,
     uint32_t mad_a,
     uint32_t mad_b) {
-    __shared__ __align__(16) float smem[4][kChunkRows + 1];
+    __shared__ alignas(16) float smem[4][kChunkRows + 1];
     const int chunk_base = blockIdx.x * kChunkRows;
     const int tid = threadIdx.x;
 
@@ -489,17 +498,18 @@ mix_i8_bf16g_gemv_kernel(
     if (row >= N) return;
 
     const int nkb = K >> 7;
-    const uint32_t* row_c4 = reinterpret_cast<const uint32_t*>(codes + static_cast<size_t>(row) * K);
+    const uint32_t* row_c4 = reinterpret_cast<const uint32_t*>(codes + static_cast<size_t>(row) * K) + lane;
     const uint16_t* row_s = scale_bf16 + static_cast<size_t>(row) * nkb;
+    const float4* x4 = reinterpret_cast<const float4*>(x) + lane;
 
     float sum = 0.0f;
     for (int blk = 0; blk < nkb; ++blk) {
-        const uint32_t packed = __builtin_nontemporal_load(&row_c4[blk * 32 + lane]);
+        const uint32_t packed = __ldg(row_c4 + blk * 32);
         const int8_t c0 = static_cast<int8_t>(packed & 0xFFu);
         const int8_t c1 = static_cast<int8_t>((packed >> 8) & 0xFFu);
         const int8_t c2 = static_cast<int8_t>((packed >> 16) & 0xFFu);
         const int8_t c3 = static_cast<int8_t>((packed >> 24) & 0xFFu);
-        const float4 xv = reinterpret_cast<const float4*>(x + blk * kBlockK)[lane];
+        const float4 xv = x4[blk * 32];
 
         float acc = static_cast<float>(c0) * xv.x;
         acc = fmaf(static_cast<float>(c1), xv.y, acc);
@@ -529,13 +539,11 @@ mix_bf16_gemv_kernel(
 
     float sum = 0.0f;
     if ((K & 7) == 0) {
-        using u32x4 = uint32_t __attribute__((ext_vector_type(4)));
-        const u32x4* row_w8 = reinterpret_cast<const u32x4*>(w_bf16 + static_cast<size_t>(row) * K);
+        const uint4* row_w8 = reinterpret_cast<const uint4*>(w_bf16 + static_cast<size_t>(row) * K);
         const float4* x4 = reinterpret_cast<const float4*>(x);
         const int k8 = K >> 3;
         for (int i = lane; i < k8; i += 32) {
-            const u32x4 wv = __builtin_nontemporal_load(&row_w8[i]);
-            sum = bf16x8_dot_f32(make_uint4(wv[0], wv[1], wv[2], wv[3]), x4[i * 2], x4[i * 2 + 1], sum);
+            sum = bf16x8_dot_f32(__ldg(&row_w8[i]), x4[i * 2], x4[i * 2 + 1], sum);
         }
     } else if ((K & 3) == 0) {
         const uint2* row_w4 = reinterpret_cast<const uint2*>(w_bf16 + static_cast<size_t>(row) * K);
@@ -612,7 +620,7 @@ mix_hc_up_mix_bf16_kernel(
     int hc,
     int D,
     int hc_rank) {
-    __shared__ __align__(16) float s_acc[4];
+    __shared__ alignas(16) float s_acc[4];
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
     const int lane = tid & 31;

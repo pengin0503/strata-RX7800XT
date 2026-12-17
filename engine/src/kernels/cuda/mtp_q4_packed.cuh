@@ -2,45 +2,22 @@
 namespace mtp_q4_packed {
 namespace {
 
-typedef uint32_t u32x4 __attribute__((ext_vector_type(4)));
-
-inline bool nt_load_enabled() {
-    if (const char* v = std::getenv("STRATA_MTP_Q4_PACKED_NT"); v != nullptr && *v != '\0') {
-        return std::atoi(v) != 0;
-    }
-    return true;
-}
-
 inline bool two_row_enabled() {
     if (const char* v = std::getenv("STRATA_MTP_Q4_PACKED_2ROW"); v != nullptr && *v != '\0') {
-        return std::atoi(v) != 0;
+        char* end = nullptr;
+        const long parsed = std::strtol(v, &end, 10);
+        return end != v && parsed != 0;
     }
     return true;
 }
 
-template <bool NT>
+// RDNA3 (gfx1101): MALL-preserving cached loads (__ldg) to avoid Infinity Cache bypass regressions.
 __device__ __forceinline__ uint4 load_u32x4(const uint4* p) {
-#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__))
-    if constexpr (NT) {
-        const u32x4 v = __builtin_nontemporal_load(reinterpret_cast<const u32x4*>(p));
-        return make_uint4(v[0], v[1], v[2], v[3]);
-    }
-#endif
-    return *p;
+    return __ldg(p);
 }
 
-template <bool NT>
 __device__ __forceinline__ void load_scales4(const void* p, float (&sc)[4]) {
-    uint64_t raw;
-#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__))
-    if constexpr (NT) {
-        raw = __builtin_nontemporal_load(reinterpret_cast<const uint64_t*>(p));
-    } else {
-        raw = *reinterpret_cast<const uint64_t*>(p);
-    }
-#else
-    raw = *reinterpret_cast<const uint64_t*>(p);
-#endif
+    const uint64_t raw = __ldg(reinterpret_cast<const uint64_t*>(p));
     half2 h01, h23;
     const uint32_t lo = static_cast<uint32_t>(raw);
     const uint32_t hi = static_cast<uint32_t>(raw >> 32);
@@ -56,18 +33,17 @@ __device__ __forceinline__ void load_scales4(const void* p, float (&sc)[4]) {
 
 // Compute one packed row dot-product using register-cached Q8_1 activations.
 // Preserves the exact 2048-wide single-column Q4_0 VDR=2 correction and reduction order.
-template <bool NT>
 __device__ __forceinline__ float dot_packed_row(const uint8_t* __restrict__ base,
                                                 int lane, int b,
                                                 const int (&u0)[4], const int (&u1)[4],
                                                 const int (&u4)[4], const int (&u5)[4],
                                                 const float2 (&ds)[4]) {
     const auto* q = reinterpret_cast<const uint4*>(base) + lane;
-    const uint4 q01 = load_u32x4<NT>(q + 0);
-    const uint4 q23 = load_u32x4<NT>(q + 32);
+    const uint4 q01 = load_u32x4(q + 0);
+    const uint4 q23 = load_u32x4(q + 32);
     const uint32_t words[8] = {q01.x, q01.y, q01.z, q01.w, q23.x, q23.y, q23.z, q23.w};
     float sc[4];
-    load_scales4<NT>(base + 1024 + 8 * b, sc);
+    load_scales4(base + 1024 + 8 * b, sc);
     float acc = 0.0f;
 #pragma unroll
     for (int g = 0; g < 4; ++g) {
@@ -103,8 +79,7 @@ __device__ __forceinline__ void load_q81_groups(const Q81Block* __restrict__ xb,
     }
 }
 
-// One Wave32 per draft token row (fallback / A/B baseline with NT + vectorized scales).
-template <bool NT>
+// One Wave32 per draft token row (MALL-preserving cached loads + vectorized scales).
 __launch_bounds__(128, 4)
 __global__ void native_q4_0_packed_mtp_1row_kernel(const uint8_t* __restrict__ packed,
                                                    const Q81Block* __restrict__ x,
@@ -115,12 +90,11 @@ __global__ void native_q4_0_packed_mtp_1row_kernel(const uint8_t* __restrict__ p
     int u0[4], u1[4], u4[4], u5[4];
     float2 ds[4];
     load_q81_groups(x + std::size_t(blockIdx.y) * blocks + b, iqs, u0, u1, u4, u5, ds);
-    const float acc = dot_packed_row<NT>(packed + std::size_t(row) * row_bytes, lane, b, u0, u1, u4, u5, ds);
+    const float acc = dot_packed_row(packed + std::size_t(row) * row_bytes, lane, b, u0, u1, u4, u5, ds);
     if (lane == 0) y[std::size_t(blockIdx.y) * rows + row] = acc;
 }
 
 // Two rows per Wave32: caches Q8_1 activations in VGPRs once and reuses across 2 consecutive rows.
-template <bool NT>
 __launch_bounds__(128, 4)
 __global__ void native_q4_0_packed_mtp_2row_kernel(const uint8_t* __restrict__ packed,
                                                    const Q81Block* __restrict__ x,
@@ -131,11 +105,11 @@ __global__ void native_q4_0_packed_mtp_2row_kernel(const uint8_t* __restrict__ p
     int u0[4], u1[4], u4[4], u5[4];
     float2 ds[4];
     load_q81_groups(x + std::size_t(blockIdx.y) * blocks + b, iqs, u0, u1, u4, u5, ds);
-    const float acc0 = dot_packed_row<NT>(packed + std::size_t(row0) * row_bytes, lane, b, u0, u1, u4, u5, ds);
+    const float acc0 = dot_packed_row(packed + std::size_t(row0) * row_bytes, lane, b, u0, u1, u4, u5, ds);
     if (lane == 0) y[std::size_t(blockIdx.y) * rows + row0] = acc0;
     const int row1 = row0 + 1;
     if (row1 < rows) {
-        const float acc1 = dot_packed_row<NT>(packed + std::size_t(row1) * row_bytes, lane, b, u0, u1, u4, u5, ds);
+        const float acc1 = dot_packed_row(packed + std::size_t(row1) * row_bytes, lane, b, u0, u1, u4, u5, ds);
         if (lane == 0) y[std::size_t(blockIdx.y) * rows + row1] = acc1;
     }
 }
@@ -144,7 +118,7 @@ __global__ void native_q4_0_packed_mtp_2row_kernel(const uint8_t* __restrict__ p
 // Reuses DraftHead2Row-compatible 64-slot scratch (768 B/col), zero atomics, zero head_logits_ traffic.
 constexpr int kPackedArgMaxBlocks = 64;
 
-struct PackedArgRow {
+struct alignas(16) PackedArgRow {
     float max_val[kPackedArgMaxBlocks];
     int32_t max_idx[kPackedArgMaxBlocks];
     float sum_exp[kPackedArgMaxBlocks];
@@ -182,49 +156,37 @@ __device__ __forceinline__ void packed_arg_selected(float& bv, int32_t& bi, floa
     }
 }
 
-template <int kMaxOff = 16, bool NeedProb = true>
-__device__ __forceinline__ void packed_arg_warp_reduce(float& bv, int32_t& bi, float& bs, int32_t none) {
-    if constexpr (kMaxOff >= 16) {
-        packed_arg_selected<NeedProb>(bv, bi, bs,
-                           mmvq_shfl_xor_f32<16>(bv),
-                           static_cast<int32_t>(mmvq_shfl_xor_u32<16>(static_cast<unsigned int>(bi))),
-                           mmvq_shfl_xor_f32<16>(bs), none);
-    }
-    if constexpr (kMaxOff >= 8) {
-        packed_arg_selected<NeedProb>(bv, bi, bs,
-                           mmvq_shfl_xor_f32<8>(bv),
-                           static_cast<int32_t>(mmvq_shfl_xor_u32<8>(static_cast<unsigned int>(bi))),
-                           mmvq_shfl_xor_f32<8>(bs), none);
-    }
-    if constexpr (kMaxOff >= 4) {
-        packed_arg_selected<NeedProb>(bv, bi, bs,
-                           mmvq_shfl_xor_f32<4>(bv),
-                           static_cast<int32_t>(mmvq_shfl_xor_u32<4>(static_cast<unsigned int>(bi))),
-                           mmvq_shfl_xor_f32<4>(bs), none);
-    }
-    if constexpr (kMaxOff >= 2) {
-        packed_arg_selected<NeedProb>(bv, bi, bs,
-                           mmvq_shfl_xor_f32<2>(bv),
-                           static_cast<int32_t>(mmvq_shfl_xor_u32<2>(static_cast<unsigned int>(bi))),
-                           mmvq_shfl_xor_f32<2>(bs), none);
-    }
-    if constexpr (kMaxOff >= 1) {
-        packed_arg_selected<NeedProb>(bv, bi, bs,
-                           mmvq_shfl_xor_f32<1>(bv),
-                           static_cast<int32_t>(mmvq_shfl_xor_u32<1>(static_cast<unsigned int>(bi))),
-                           mmvq_shfl_xor_f32<1>(bs), none);
+template <int Off, bool NeedProb>
+__device__ __forceinline__ void packed_arg_warp_step(float& bv, int32_t& bi, float& bs, int32_t none) {
+    const float ov = mmvq_shfl_xor_f32<Off>(bv);
+    const int32_t oi = static_cast<int32_t>(mmvq_shfl_xor_u32<Off>(static_cast<unsigned int>(bi)));
+    if constexpr (NeedProb) {
+        const float os = mmvq_shfl_xor_f32<Off>(bs);
+        packed_arg_combine(bv, bi, bs, ov, oi, os, none);
+    } else if (better_id(bv, bi, ov, oi, none)) {
+        bv = ov;
+        bi = oi;
     }
 }
 
-template <bool NT, bool NeedProb>
+template <int kMaxOff = 16, bool NeedProb = true>
+__device__ __forceinline__ void packed_arg_warp_reduce(float& bv, int32_t& bi, float& bs, int32_t none) {
+    if constexpr (kMaxOff >= 16) packed_arg_warp_step<16, NeedProb>(bv, bi, bs, none);
+    if constexpr (kMaxOff >= 8) packed_arg_warp_step<8, NeedProb>(bv, bi, bs, none);
+    if constexpr (kMaxOff >= 4) packed_arg_warp_step<4, NeedProb>(bv, bi, bs, none);
+    if constexpr (kMaxOff >= 2) packed_arg_warp_step<2, NeedProb>(bv, bi, bs, none);
+    if constexpr (kMaxOff >= 1) packed_arg_warp_step<1, NeedProb>(bv, bi, bs, none);
+}
+
+template <bool NeedProb>
 __launch_bounds__(256, 2)
 __global__ void native_q4_0_packed_mtp_argmax_pass1_kernel(const uint8_t* __restrict__ packed,
                                                            const Q81Block* __restrict__ x,
                                                            int rows, PackedArgRow* __restrict__ scratch) {
     constexpr int kWarps = 8;
-    __shared__ __align__(16) float sm[kWarps];
-    __shared__ __align__(16) int32_t si[kWarps];
-    __shared__ __align__(16) float ss[kWarps];
+    __shared__ alignas(16) float sm[kWarps];
+    __shared__ alignas(16) int32_t si[kWarps];
+    __shared__ alignas(16) float ss[kWarps];
 
     const int lane = int(threadIdx.x);
     const int warp = int(threadIdx.y);
@@ -245,7 +207,7 @@ __global__ void native_q4_0_packed_mtp_argmax_pass1_kernel(const uint8_t* __rest
 
     const int stride = nb * kWarps;
     for (int row = b_idx * kWarps + warp; row < rows; row += stride) {
-        const float val = dot_packed_row<NT>(packed + std::size_t(row) * row_bytes, lane, b, u0, u1, u4, u5, ds);
+        const float val = dot_packed_row(packed + std::size_t(row) * row_bytes, lane, b, u0, u1, u4, u5, ds);
         if (lane == 0) {
             if constexpr (!NeedProb) {
                 if (better_id(bv, bi, val, row, rows)) {
@@ -323,7 +285,6 @@ __global__ void native_q4_0_packed_mtp_argmax_pass2_kernel(const PackedArgRow* _
 // The fused pass ties an entire 95K projection to 512 waves. Keep reuse of
 // Q8_1 across a short tile, but let the projection saturate the device
 // independently of the softmax grid. No changes to the dot or its FP order.
-template <bool NT>
 __launch_bounds__(128, 4)
 __global__ void packed_mtp_tile_kernel(const uint8_t* __restrict__ packed, const Q81Block* __restrict__ x,
                                        int rows, float* __restrict__ logits) {
@@ -337,7 +298,7 @@ __global__ void packed_mtp_tile_kernel(const uint8_t* __restrict__ packed, const
     for (int j = 0; j < tile_rows; ++j) {
         const int row = first + j;
         if (row >= rows) break;
-        const float v = dot_packed_row<NT>(packed + std::size_t(row) * row_bytes, lane, b, u0, u1, u4, u5, ds);
+        const float v = dot_packed_row(packed + std::size_t(row) * row_bytes, lane, b, u0, u1, u4, u5, ds);
         if (lane == 0) logits[row] = v;
     }
 }
@@ -350,7 +311,7 @@ __global__ void packed_mtp_ordered_kernel(const float* __restrict__ logits, int 
                                           const int32_t* __restrict__ dvocab, int32_t* __restrict__ out_ids,
                                           float* __restrict__ out_probs) {
     static_assert(ordered_chains == kPackedArgMaxBlocks * 8 && ordered_chain_width == 8);
-    __shared__ PackedArgRow r;
+    __shared__ alignas(16) PackedArgRow r;
     const int tid = int(threadIdx.x);
     float bv = __int_as_float(0xff800000);
     int32_t bi = rows;
@@ -393,24 +354,15 @@ void project(const uint8_t* packed, const void* xq, float* y, int rows, int cols
     validate_pointer(xq);
     validate_pointer(y);
     validate_stream(stream);
-    const bool use_nt = nt_load_enabled();
     const bool use_2row = two_row_enabled() && rows >= 2;
     auto cs = static_cast<cudaStream_t>(stream);
     const auto* xq_ptr = static_cast<const Q81Block*>(xq);
     if (use_2row) {
         const dim3 grid((unsigned(rows) + 7u) / 8u, unsigned(cols));
-        if (use_nt) {
-            native_q4_0_packed_mtp_2row_kernel<true><<<grid, dim3(32, 4), 0, cs>>>(packed, xq_ptr, y, rows);
-        } else {
-            native_q4_0_packed_mtp_2row_kernel<false><<<grid, dim3(32, 4), 0, cs>>>(packed, xq_ptr, y, rows);
-        }
+        native_q4_0_packed_mtp_2row_kernel<<<grid, dim3(32, 4), 0, cs>>>(packed, xq_ptr, y, rows);
     } else {
         const dim3 grid((unsigned(rows) + 3u) / 4u, unsigned(cols));
-        if (use_nt) {
-            native_q4_0_packed_mtp_1row_kernel<true><<<grid, dim3(32, 4), 0, cs>>>(packed, xq_ptr, y, rows);
-        } else {
-            native_q4_0_packed_mtp_1row_kernel<false><<<grid, dim3(32, 4), 0, cs>>>(packed, xq_ptr, y, rows);
-        }
+        native_q4_0_packed_mtp_1row_kernel<<<grid, dim3(32, 4), 0, cs>>>(packed, xq_ptr, y, rows);
     }
     launch_check();
 }
@@ -426,18 +378,13 @@ void project_argmax_prob(const uint8_t* packed, const void* xq, int rows, int co
     validate_pointer(scratch);
     validate_pointer(out_ids);
     validate_stream(stream);
-    const bool use_nt = nt_load_enabled();
     const int nb = std::min(kPackedArgMaxBlocks, std::max(1, (rows + 7) / 8));
     auto cs = static_cast<cudaStream_t>(stream);
     const auto* xq_ptr = static_cast<const Q81Block*>(xq);
     auto* sc_ptr = static_cast<PackedArgRow*>(scratch);
     const dim3 grid{static_cast<unsigned>(nb), static_cast<unsigned>(cols)};
     auto launch = [&]<bool NeedProb>() {
-        if (use_nt) {
-            native_q4_0_packed_mtp_argmax_pass1_kernel<true, NeedProb><<<grid, dim3(32, 8), 0, cs>>>(packed, xq_ptr, rows, sc_ptr);
-        } else {
-            native_q4_0_packed_mtp_argmax_pass1_kernel<false, NeedProb><<<grid, dim3(32, 8), 0, cs>>>(packed, xq_ptr, rows, sc_ptr);
-        }
+        native_q4_0_packed_mtp_argmax_pass1_kernel<NeedProb><<<grid, dim3(32, 8), 0, cs>>>(packed, xq_ptr, rows, sc_ptr);
         launch_check();
         native_q4_0_packed_mtp_argmax_pass2_kernel<NeedProb><<<unsigned(cols), 32, 0, cs>>>(sc_ptr, nb, rows, dvocab, out_ids, out_probs);
         launch_check();
@@ -460,10 +407,7 @@ void project_ordered_argmax_prob(const uint8_t* packed, const void* xq, int rows
     const auto* xq_ptr = static_cast<const Q81Block*>(xq);
     const dim3 threads(32, tile_waves);
     const unsigned grid = ordered_blocks(rows);
-    if (nt_load_enabled())
-        packed_mtp_tile_kernel<true><<<grid, threads, 0, cs>>>(packed, xq_ptr, rows, logits);
-    else
-        packed_mtp_tile_kernel<false><<<grid, threads, 0, cs>>>(packed, xq_ptr, rows, logits);
+    packed_mtp_tile_kernel<<<grid, threads, 0, cs>>>(packed, xq_ptr, rows, logits);
     launch_check();
     packed_mtp_ordered_kernel<<<1, ordered_chains, 0, cs>>>(logits, rows, dvocab, out_ids, out_probs);
     launch_check();

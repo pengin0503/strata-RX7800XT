@@ -56,8 +56,8 @@ __global__ void __launch_bounds__(128) gdn_conv_l2_h16_kernel(const float* __res
     float v0 = input(t0 - 3), v1 = input(t0 - 2), v2 = input(t0 - 1);
     const float w0 = w[c * 4], w1 = w[c * 4 + 1], w2 = w[c * 4 + 2], w3 = w[c * 4 + 3];
     const bool norm = blockIdx.x < 2 * HK;   // q and k heads; v channels are not normalised
-    __shared__ float part[16][4];
-    __shared__ float inv[ConvNormOnce ? 16 : 1];
+    __shared__ alignas(16) float part[16][4];
+    __shared__ alignas(16) float inv[ConvNormOnce ? 16 : 1];
     for (int64_t tb = t0; tb < t1; tb += 16) {
         const int n = (int) (t1 - tb < 16 ? t1 - tb : 16);
         float val[16];
@@ -198,10 +198,13 @@ __global__ void __launch_bounds__(32 * GW_VPK) gdn_w12_prep_kernel(const float* 
                                                                 const float* __restrict__ gate,
                                                                 const float* __restrict__ beta, _Float16* __restrict__ tp,
                                                                 int64_t T) {
-    __shared__ float sa[GW_VPK][GW_CK * GW_CK], sg[GW_VPK][GW_CK], sb[GW_VPK][GW_CK];
+    __shared__ alignas(16) float sa[GW_VPK][GW_CK * GW_CK];
+    __shared__ alignas(16) float sg[GW_VPK][GW_CK];
+    __shared__ alignas(16) float sb[GW_VPK][GW_CK];
     const int qh = blockIdx.x, ch = blockIdx.y, w = threadIdx.x >> 5, l = threadIdx.x & 31, c = l & 15, hi = l >> 4;
     const int vh = qh + w * HK;
     const int64_t t0 = (int64_t) ch * GW_CK;
+    if (t0 >= T) return;
     gw_f8 kk = {}, qk = {};   // k_t.k_i and q_t.k_i (lane: column i = c, rows t = 8 * hi + v)
     {
         const bool ok = t0 + c < T;   // past the end: zero rows
@@ -306,7 +309,10 @@ __global__ void __launch_bounds__(GW_NW * 32) gdn_w12_scan_kernel(float* __restr
     __shared__ __attribute__((aligned(16))) _Float16 sk[GW_CK * GW_KP], sq[GW_CK * GW_KP], skt[S * GW_CK],
         stp[2 * GW_CK * GW_CK];
     __shared__ __attribute__((aligned(16))) float sv[GW_CK * S], so[GW_CK * S], sn[GW_CK * GW_NW];
-    __shared__ float sg[GW_CK], sb[GW_CK], sgam[S];
+    __shared__ alignas(16) float sg[GW_CK];
+    __shared__ alignas(16) float sb[GW_CK];
+    __shared__ alignas(16) float sgam[S];
+    if (T <= 0) return;
     const _Float16 *st_ = stp, *sp_ = stp + GW_CK * GW_CK;   // T, P
     const int vh = blockIdx.x, qh = vh % HK, w = threadIdx.x >> 5, l = threadIdx.x & 31, c = l & 15, hi = l >> 4;
     const int col = 16 * w + c;

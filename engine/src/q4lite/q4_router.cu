@@ -45,42 +45,19 @@ inline bool q4_router_env_bf16() {
     return q4_router_env_cached(cache, "STRATA_Q4_BF16_ROUTER", false);
 }
 
+// Cross-workgroup coherent load for freshly written logits (hits L2/MALL without slc=1 eviction on RDNA3).
 #if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
-static __device__ __forceinline__ float q4_router_ldcg(const float* p) { return __builtin_nontemporal_load(p); }   // HIP has no __ldcg: a cache-global load
+static __device__ __forceinline__ float q4_router_ldcg(const float* p) {
+    return *reinterpret_cast<const volatile float*>(p);
+}
 #else
 static __device__ __forceinline__ float q4_router_ldcg(const float* p) { return __ldcg(p); }
 #endif
 
-// Streaming non-temporal weight loads on AMD HIP (avoids polluting L0/L1/MALL so x stays hot across all E rows); bit-exact.
-__device__ __forceinline__ float4 q4_router_nt_f4(const float4* p) {
-#if defined(__HIP_PLATFORM_AMD__)
-    using f32x4 = float __attribute__((ext_vector_type(4)));
-    const f32x4 v = __builtin_nontemporal_load(reinterpret_cast<const f32x4*>(p));
-    return make_float4(v[0], v[1], v[2], v[3]);
-#else
-    return *p;
-#endif
-}
-
-__device__ __forceinline__ uint2 q4_router_nt_u2(const uint2* p) {
-#if defined(__HIP_PLATFORM_AMD__)
-    using u32x2 = uint32_t __attribute__((ext_vector_type(2)));
-    const u32x2 v = __builtin_nontemporal_load(reinterpret_cast<const u32x2*>(p));
-    return make_uint2(v[0], v[1]);
-#else
-    return *p;
-#endif
-}
-
-__device__ __forceinline__ uint4 q4_router_nt_u4(const uint4* p) {
-#if defined(__HIP_PLATFORM_AMD__)
-    using u32x4 = uint32_t __attribute__((ext_vector_type(4)));
-    const u32x4 v = __builtin_nontemporal_load(reinterpret_cast<const u32x4*>(p));
-    return make_uint4(v[0], v[1], v[2], v[3]);
-#else
-    return *p;
-#endif
-}
+// Cached 128-bit/64-bit vector weight loads (keeps compact router weights resident in RDNA3 64 MiB MALL).
+__device__ __forceinline__ float4 q4_router_ld_f4(const float4* p) { return *p; }
+__device__ __forceinline__ uint2 q4_router_ld_u2(const uint2* p) { return *p; }
+__device__ __forceinline__ uint4 q4_router_ld_u4(const uint4* p) { return *p; }
 
 __device__ __forceinline__ void router_lds_barrier() {
     STRATA_HIP_LDS_BARRIER();
@@ -97,7 +74,7 @@ __device__ __forceinline__ int router_shfl_xor_i32(int v) {
 }
 
 __device__ __forceinline__ int router_shfl_bcast0_i32(int v) {
-#if STRATA_HIP_DEVICE_WAVE32
+#if STRATA_HIP_DEVICE_WAVE32 || STRATA_HIP_DEVICE_GFX11 || STRATA_HIP_DEVICE_GFX12
     return __builtin_amdgcn_readlane(v, 0);
 #elif defined(__HIP_DEVICE_COMPILE__)
     return __shfl(v, 0, 32);
@@ -121,6 +98,7 @@ __device__ __forceinline__ void warp_argmax_step(float& mv, int& mi) {
     if (ov > mv || (ov == mv && oi < mi)) { mv = ov; mi = oi; }
 }
 
+// 5-step Wave32 register butterfly argmax (16 -> 8 -> 4 -> 2 -> 1), lowest expert ID wins exact ties.
 __device__ __forceinline__ void warp_argmax(float& mv, int& mi) {
     warp_argmax_step<16>(mv, mi);
     warp_argmax_step<8>(mv, mi);
@@ -137,116 +115,101 @@ __device__ __forceinline__ float4 unpack_bf16x4(uint2 a) {
         __uint_as_float(a.y & 0xFFFF0000u));
 }
 
-#if defined(__HIP_DEVICE_COMPILE__)
-// One Wave32 owns one token. Keep the existing strided softmax reduction order.
-// Each rank stays in its destination lane until the final coalesced stores.
-__device__ __forceinline__ void wave_topk(float (&p)[8], int E, int top_k, int norm_topk,
-                                          int lane, int* idx, float* weights, int32_t* s_idx_out = nullptr) {
-#pragma unroll
-    for (int i = 0; i < 8; ++i)
-        if (32 * i + lane >= E) p[i] = -1.0f;
-
-    float sum = 0.0f, weight = 0.0f;
+// Single-pass in-register Wave32 Top-K selection:
+//  - One scan over p[0..MAX_CHUNKS-1] finds each lane's (max_val, min_tied_id).
+//  - One 5-step Wave32 register butterfly argmax selects the global winner (halving serial shuffle depth
+//    and eliminating the redundant second value-match scan over p[]).
+//  - Lane-guarded mask-out touches only the owning lane (skipped on the final k == top_k - 1).
+//  - Each rank stays in its destination lane until the final coalesced stores (zero chosen[]/cidx[] spills).
+template <int MAX_CHUNKS>
+__device__ __forceinline__ void wave_topk_inreg(
+    float (&p)[MAX_CHUNKS], int E, int top_k, int norm_topk, int lane,
+    int* __restrict__ idx, float* __restrict__ weights,
+    int32_t* s_idx_out, int s_idx_rem) {
+    float sum = 0.0f;
+    float weight = 0.0f;
     int id = 0;
     for (int k = 0; k < top_k; ++k) {
-        float local = p[0];
+        float bv = -1.0f;
+        int bi = 0x7fffffff;
 #pragma unroll
-        for (int i = 1; i < 8; ++i) local = fmaxf(local, p[i]);
-        float best = warp_max(local);
-        // Ties are ordered by expert ID, not lane. Reduce the first matching
-        // ID in each lane, including when every probability rounded to zero.
-        int winner = 0x7fffffff;
+        for (int i = 0; i < MAX_CHUNKS; ++i) {
+            const float v = p[i];
+            if (v > bv) {
+                bv = v;
+                bi = (i << 5) + lane;
+            }
+        }
+        warp_argmax(bv, bi);
+        if (bv < 0.0f || bi >= E) {
+            bi = 0;
+            bv = 0.0f;
+        }
+        if (lane == k) {
+            id = bi;
+            weight = bv;
+        }
+        sum += bv;
+        if (k + 1 < top_k && (bi & 31) == lane) {
+            const int chunk = bi >> 5;
 #pragma unroll
-        for (int i = 7; i >= 0; --i)
-            if (p[i] == best) winner = 32 * i + lane;
-        winner = min(winner, router_shfl_xor_i32<16>(winner));
-        winner = min(winner, router_shfl_xor_i32<8>(winner));
-        winner = min(winner, router_shfl_xor_i32<4>(winner));
-        winner = min(winner, router_shfl_xor_i32<2>(winner));
-        winner = min(winner, router_shfl_xor_i32<1>(winner));
-        if (best < 0.0f || winner >= E) { winner = 0; best = 0.0f; }
-        if (lane == k) { id = winner; weight = best; }
-        sum += best;
-#pragma unroll
-        for (int i = 0; i < 8; ++i)
-            if (32 * i + lane == winner) p[i] = -1.0f;
+            for (int i = 0; i < MAX_CHUNKS; ++i) {
+                if (i == chunk) p[i] = -1.0f;
+            }
+        }
     }
     if (lane < top_k) {
         idx[lane] = id;
-        if (s_idx_out != nullptr) s_idx_out[lane] = id;
-        weights[lane] = norm_topk && sum > 0.0f && isfinite(sum) ? weight / sum : weight;
+        if (s_idx_out != nullptr && lane < s_idx_rem) s_idx_out[lane] = id;
+        weights[lane] = (norm_topk && sum > 0.0f && isfinite(sum)) ? (weight / sum) : weight;
     }
 }
-#endif
 
-// Softmax over E (E <= 256 -> 8 per lane), then top-k with the lowest index winning ties.
+// Softmax over E (E <= 32 * MAX_CHUNKS, up to 512), then in-register Wave32 top-k with lowest index winning ties.
+// Keeps exact strided FP32 exp/sum reduction order and division for 0-ULP parity.
+template <int MAX_CHUNKS>
 __device__ __forceinline__ void router_softmax_topk_warp(
     const float* __restrict__ ltok, int E, int top_k, int norm_topk, int lane,
     int* __restrict__ oidx, float* __restrict__ ow,
     int32_t* s_ids_dst, int s_ids_rem, unsigned int* __restrict__ ctr, bool reset_ctr) {
-    float p[8];
+    float p[MAX_CHUNKS];
     float m = -INFINITY;
 #pragma unroll
-    for (int i = 0; i < 8; ++i) {
-        p[i] = (i * 32 + lane < E) ? q4_router_ldcg(ltok + i * 32 + lane) : -INFINITY;
+    for (int i = 0; i < MAX_CHUNKS; ++i) {
+        const int e = (i << 5) + lane;
+        p[i] = (e < E) ? q4_router_ldcg(ltok + e) : -INFINITY;
         m = fmaxf(m, p[i]);
     }
     m = warp_max(m);
     float ssum = 0.0f;
 #pragma unroll
-    for (int i = 0; i < 8; ++i) {
+    for (int i = 0; i < MAX_CHUNKS; ++i) {
+        const int e = (i << 5) + lane;
         const float lv = p[i];
-        p[i] = (i * 32 + lane < E && isfinite(lv) && isfinite(m)) ? expf(lv - m) : 0.0f;
+        p[i] = (e < E && isfinite(lv) && isfinite(m)) ? expf(lv - m) : 0.0f;
         ssum += p[i];
     }
     ssum = warp_sum(ssum);
+    const bool valid_sum = (ssum > 0.0f && isfinite(ssum));
 #pragma unroll
-    for (int i = 0; i < 8; ++i) {
-        const float pv = (ssum > 0.0f && isfinite(ssum)) ? (p[i] / ssum) : 0.0f;
-        p[i] = isfinite(pv) ? pv : 0.0f;
+    for (int i = 0; i < MAX_CHUNKS; ++i) {
+        if ((i << 5) + lane < E) {
+            const float pv = valid_sum ? (p[i] / ssum) : 0.0f;
+            p[i] = isfinite(pv) ? pv : 0.0f;
+        } else {
+            p[i] = -1.0f;
+        }
     }
-#if defined(__HIP_DEVICE_COMPILE__)
-    wave_topk(p, E, top_k, norm_topk, lane, oidx, ow,
-              (s_ids_dst != nullptr && top_k <= s_ids_rem) ? s_ids_dst : nullptr);
+    wave_topk_inreg<MAX_CHUNKS>(p, E, top_k, norm_topk, lane, oidx, ow, s_ids_dst, s_ids_rem);
     if (reset_ctr && lane == 0) *ctr = 0;
-#else
-    float chosen[16];
-    int cidx[16];
-    float csum = 0.0f;
-    for (int k = 0; k < top_k; ++k) {
-        float bv = -1.0f;
-        int bi = 0x7fffffff;
-#pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            const int e = i * 32 + lane;
-            if (e < E && p[i] > bv) { bv = p[i]; bi = e; }
-        }
-        float mv = bv;
-        int mi = bi;
-        warp_argmax(mv, mi);
-        if (mi < 0 || mi >= E || !isfinite(mv)) { mi = (k < E ? k : 0); mv = 0.0f; }
-        chosen[k] = mv;
-        cidx[k] = mi;
-        csum += mv;
-        if ((mi & 31) == lane) p[mi >> 5] = -1.0f;
-    }
-    if (lane == 0) {
-        for (int k = 0; k < top_k; ++k) {
-            oidx[k] = cidx[k];
-            ow[k] = (norm_topk && csum > 0.0f && isfinite(csum)) ? (chosen[k] / csum) : chosen[k];
-            if (s_ids_dst != nullptr && k < s_ids_rem) s_ids_dst[k] = cidx[k];
-        }
-        if (reset_ctr) *ctr = 0;
-    }
-#endif
 }
 
 __device__ __forceinline__ void router_build_dedup_plan(
     int tid, int NT, int top_k, int32_t* s_ids, uint8_t* s_rep, void* __restrict__ dedup_plan) {
-    const int M = min(NT * top_k, 40);
+    const int M = min(NT * top_k, kRouterDedupMaxSlots);
     if (tid < 64 && tid >= M) s_ids[tid] = -1;
     router_lds_barrier();
-#if STRATA_HIP_DEVICE_WAVE32 || (!defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__))
+    // Single-wave ballot+popc path for M <= 32 (zero s_rep LDS round-trip, zero second barrier).
     if (M <= 32) {
         if (tid < 32) {
             const int32_t my_eid = (tid < M) ? s_ids[tid] : -1;
@@ -259,8 +222,9 @@ __device__ __forceinline__ void router_build_dedup_plan(
                     }
                 }
             }
-#if STRATA_HIP_DEVICE_WAVE32
-            const uint32_t rep_mask = static_cast<uint32_t>(__ballot(is_rep));
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
+            const uint32_t rep_mask = strata::core::wave32_ballot_segment(
+                static_cast<uint64_t>(__ballot(is_rep)), warpSize, 0u);
 #else
             const uint32_t rep_mask = __ballot_sync(0xFFFFFFFFu, is_rep);
 #endif
@@ -292,7 +256,6 @@ __device__ __forceinline__ void router_build_dedup_plan(
         }
         return;
     }
-#endif
     if (tid < 64) {
         const int32_t my_eid = (tid < M) ? s_ids[tid] : -1;
         bool is_rep = (tid < M && my_eid >= 0);
@@ -355,7 +318,7 @@ __device__ __forceinline__ float row_dot(const float* __restrict__ w, const floa
             float4 a[4], b[4];
 #pragma unroll
             for (int k = 0; k < 4; ++k) {
-                a[k] = q4_router_nt_f4(wp + lane + 32 * (base + k));
+                a[k] = q4_router_ld_f4(wp + lane + 32 * (base + k));
                 b[k] = xp[lane + 32 * (base + k)];
             }
 #pragma unroll
@@ -374,7 +337,7 @@ __device__ __forceinline__ float row_dot(const float* __restrict__ w, const floa
     }
 #endif
     for (int i = lane; i < (D >> 2); i += 32) {
-        const float4 a = q4_router_nt_f4(wp + i), b = xp[i];
+        const float4 a = q4_router_ld_f4(wp + i), b = xp[i];
         acc += a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w;
     }
     return warp_sum(acc);
@@ -397,7 +360,7 @@ __device__ __forceinline__ float row_dot(const uint16_t* __restrict__ w, const f
             float4 b[4];
 #pragma unroll
             for (int k = 0; k < 4; ++k) {
-                a[k] = q4_router_nt_u2(wp + lane + 32 * (base + k));
+                a[k] = q4_router_ld_u2(wp + lane + 32 * (base + k));
                 b[k] = xp[lane + 32 * (base + k)];
             }
 #pragma unroll
@@ -426,7 +389,7 @@ __device__ __forceinline__ float row_dot(const uint16_t* __restrict__ w, const f
     }
 #endif
     for (int i = lane; i < (D >> 2); i += 32) {
-        const float4 wf = unpack_bf16x4(q4_router_nt_u2(wp + i));
+        const float4 wf = unpack_bf16x4(q4_router_ld_u2(wp + i));
         const float4 b = xp[i];
         acc += wf.x * b.x + wf.y * b.y + wf.z * b.z + wf.w * b.w;
     }
@@ -446,8 +409,8 @@ __device__ __forceinline__ void row_dot_router_n(const float* __restrict__ w, co
 #if defined(__HIP_DEVICE_COMPILE__)
     if ((D & 255) == 0) {
         for (int i = lane; i < d4; i += 64) {
-            const float4 a0 = q4_router_nt_f4(wp + i);
-            const float4 a1 = q4_router_nt_f4(wp + i + 32);
+            const float4 a0 = q4_router_ld_f4(wp + i);
+            const float4 a1 = q4_router_ld_f4(wp + i + 32);
 #pragma unroll
             for (int t = 0; t < NT; ++t) {
                 const float4 b0 = xp[t][i];
@@ -460,7 +423,7 @@ __device__ __forceinline__ void row_dot_router_n(const float* __restrict__ w, co
     }
 #endif
     for (int i = lane; i < d4; i += 32) {
-        const float4 a = q4_router_nt_f4(wp + i);
+        const float4 a = q4_router_ld_f4(wp + i);
 #pragma unroll
         for (int t = 0; t < NT; ++t) {
             const float4 b = xp[t][i];
@@ -475,7 +438,7 @@ __device__ __forceinline__ void row_dot_router_n(const uint16_t* __restrict__ w,
 #pragma unroll
     for (int t = 0; t < NT; ++t) acc[t] = 0.0f;
     for (int i = lane; i < (D >> 3); i += 32) {
-        const uint4 a = q4_router_nt_u4(wp + i);
+        const uint4 a = q4_router_ld_u4(wp + i);
         const float4 w03 = unpack_bf16x4(make_uint2(a.x, a.y));
         const float4 w47 = unpack_bf16x4(make_uint2(a.z, a.w));
 #pragma unroll
@@ -513,8 +476,8 @@ __device__ __forceinline__ void row_dot_pair_n(const uint16_t* __restrict__ w, c
 #if defined(__HIP_DEVICE_COMPILE__)
     if ((D & 255) == 0) {
         for (int i = lane; i < d4; i += 64) {
-            const uint2 a0 = q4_router_nt_u2(wp + i);
-            const uint2 a1 = q4_router_nt_u2(wp + i + 32);
+            const uint2 a0 = q4_router_ld_u2(wp + i);
+            const uint2 a1 = q4_router_ld_u2(wp + i + 32);
             const float4 wf0 = unpack_bf16x4(a0);
             const float4 wf1 = unpack_bf16x4(a1);
 #pragma unroll
@@ -529,7 +492,7 @@ __device__ __forceinline__ void row_dot_pair_n(const uint16_t* __restrict__ w, c
     }
 #endif
     for (int i = lane; i < d4; i += 32) {
-        const float4 wf = unpack_bf16x4(q4_router_nt_u2(wp + i));
+        const float4 wf = unpack_bf16x4(q4_router_ld_u2(wp + i));
 #pragma unroll
         for (int t = 0; t < NT; ++t) {
             const float4 b = xp[t][i];
@@ -540,8 +503,8 @@ __device__ __forceinline__ void row_dot_pair_n(const uint16_t* __restrict__ w, c
 
 // grid E / 8 + 1 blocks of 256 threads (8 warps): warp (b, w) computes row b * 8 + w; the extra last block computes the shared-expert gate dot in its warp 0.
 // Zero LDS, zero second barrier: sgw block exits without touching ctr; warps 1..7 exit after __syncthreads(); warp 0 broadcasts ticket result in-register.
-template <typename WType>
-__global__ void __launch_bounds__(256, 4) k_router(
+template <typename WType, int MAX_CHUNKS>
+__global__ void __launch_bounds__(256, MAX_CHUNKS <= 8 ? 4 : 2) k_router(
     const WType* __restrict__ gate, const float* __restrict__ x, const WType* __restrict__ sgw,
     int E, int D, int top_k, int norm_topk,
     float* __restrict__ logits, float* __restrict__ sg, int* __restrict__ out_idx, float* __restrict__ out_w,
@@ -582,7 +545,7 @@ __global__ void __launch_bounds__(256, 4) k_router(
     }
     if (!last) return;
     __threadfence();
-    router_softmax_topk_warp(logits, E, top_k, norm_topk, lane, out_idx, out_w, nullptr, 0, ctr, reset_ctr);
+    router_softmax_topk_warp<MAX_CHUNKS>(logits, E, top_k, norm_topk, lane, out_idx, out_w, nullptr, 0, ctr, reset_ctr);
 }
 
 // rows_each rows of A then rows_each rows of B (both [rows_each, D]) against the same x; out_a / out_b [rows_each].  grid (2 * rows_each + 7) / 8, 256 threads.
@@ -600,15 +563,15 @@ __global__ void __launch_bounds__(256, 4) k_gemv_pair(
     if (lane == 0) (isb ? out_b : out_a)[static_cast<size_t>(tok) * rows_each + row] = v;
 }
 
-template <typename WType, int NT>
+template <typename WType, int NT, int MAX_CHUNKS>
 __global__ void __launch_bounds__(256, 2) k_router_n(
     const WType* __restrict__ gate, const float* __restrict__ x, const WType* __restrict__ sgw,
     int E, int D, int top_k, int norm_topk,
     float* __restrict__ logits, float* __restrict__ sg, int* __restrict__ out_idx, float* __restrict__ out_w,
     unsigned int* __restrict__ ctr, void* __restrict__ dedup_plan) {
     __shared__ int is_last;
-    __shared__ __align__(16) int32_t s_ids[64];
-    __shared__ __align__(16) uint8_t s_rep[64];
+    alignas(16) __shared__ int32_t s_ids[64];
+    alignas(16) __shared__ uint8_t s_rep[64];
     const int tid = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5, lane = tid & 31;
     const unsigned n_logit_blocks = static_cast<unsigned>(E >> 3);
@@ -644,9 +607,9 @@ __global__ void __launch_bounds__(256, 2) k_router_n(
     if (warp < NT) {
         const int tok = warp;
         const int base = tok * top_k;
-        int32_t* s_dst = (dedup_plan != nullptr && base < 40) ? (s_ids + base) : nullptr;
-        const int s_rem = (s_dst != nullptr) ? (40 - base) : 0;
-        router_softmax_topk_warp(
+        int32_t* s_dst = (dedup_plan != nullptr && base < kRouterDedupMaxSlots) ? (s_ids + base) : nullptr;
+        const int s_rem = (s_dst != nullptr) ? (kRouterDedupMaxSlots - base) : 0;
+        router_softmax_topk_warp<MAX_CHUNKS>(
             logits + static_cast<size_t>(tok) * E, E, top_k, norm_topk, lane,
             out_idx + base, out_w + base, s_dst, s_rem, ctr, use_ctr && tok == 0);
     }
@@ -685,7 +648,7 @@ __global__ void __launch_bounds__(128, 4) k_gemv_bf16(const uint16_t* __restrict
 #pragma unroll
     for (int t = 0; t < NT; ++t) acc[t] = 0.0f;
     for (int i = lane; i < (D >> 2); i += 32) {
-        const float4 wf = unpack_bf16x4(q4_router_nt_u2(wr + i));
+        const float4 wf = unpack_bf16x4(q4_router_ld_u2(wr + i));
 #pragma unroll
         for (int t = 0; t < NT; ++t) {
             if (t0 + t < N) {
@@ -717,7 +680,7 @@ __global__ void __launch_bounds__(128, 4) k_gemv_bf16_rows(const uint16_t* __res
     for (int i = lane; i < (D >> 2); i += 32) {
         float4 wf[NR];
 #pragma unroll
-        for (int r = 0; r < NR; ++r) wf[r] = unpack_bf16x4(q4_router_nt_u2(wr[r] + i));
+        for (int r = 0; r < NR; ++r) wf[r] = unpack_bf16x4(q4_router_ld_u2(wr[r] + i));
 #pragma unroll
         for (int t = 0; t < NT; ++t) {
             if (t0 + t >= N) break;
@@ -735,6 +698,22 @@ __global__ void __launch_bounds__(128, 4) k_gemv_bf16_rows(const uint16_t* __res
         }
 }
 
+template <typename WType, int MAX_CHUNKS>
+void launch_router_n_chunks(
+    const WType* gate, const float* x, const WType* sgw, int E, int D, int top_k, int ntk, int N,
+    float* logits, float* sg, int* idx, float* w, unsigned int* ctr, void* dp, int gx, cudaStream_t s) {
+    switch (N) {
+    case 2: k_router_n<WType, 2, MAX_CHUNKS><<<gx, 256, 0, s>>>(gate, x, sgw, E, D, top_k, ntk, logits, sg, idx, w, ctr, dp); return;
+    case 3: k_router_n<WType, 3, MAX_CHUNKS><<<gx, 256, 0, s>>>(gate, x, sgw, E, D, top_k, ntk, logits, sg, idx, w, ctr, dp); return;
+    case 4: k_router_n<WType, 4, MAX_CHUNKS><<<gx, 256, 0, s>>>(gate, x, sgw, E, D, top_k, ntk, logits, sg, idx, w, ctr, dp); return;
+    case 5: k_router_n<WType, 5, MAX_CHUNKS><<<gx, 256, 0, s>>>(gate, x, sgw, E, D, top_k, ntk, logits, sg, idx, w, ctr, dp); return;
+    case 6: k_router_n<WType, 6, MAX_CHUNKS><<<gx, 256, 0, s>>>(gate, x, sgw, E, D, top_k, ntk, logits, sg, idx, w, ctr, dp); return;
+    case 7: k_router_n<WType, 7, MAX_CHUNKS><<<gx, 256, 0, s>>>(gate, x, sgw, E, D, top_k, ntk, logits, sg, idx, w, ctr, dp); return;
+    case 8: k_router_n<WType, 8, MAX_CHUNKS><<<gx, 256, 0, s>>>(gate, x, sgw, E, D, top_k, ntk, logits, sg, idx, w, ctr, dp); return;
+    default: return;
+    }
+}
+
 template <typename WType>
 void launch_router_fused(
     const WType* gate, const float* x, const WType* sgw, int E, int D, int top_k, bool norm_topk, int N,
@@ -743,20 +722,27 @@ void launch_router_fused(
     const bool fast = (fast_router >= 0) ? (fast_router != 0) : q4_router_env_d_router();
     const int ntk = norm_topk ? 1 : 0;
     const int gx = (E >> 3) + 1;
-    void* dp = (dedup_plan != nullptr && N * top_k <= 40) ? dedup_plan : nullptr;
+    void* dp = (dedup_plan != nullptr && N * top_k <= kRouterDedupMaxSlots) ? dedup_plan : nullptr;
+    const int chunks = router_softmax_chunks(E);
     if (fast && N >= 2 && N <= 8 && ((router_n >= 0) ? (router_n != 0) : q4_router_env_router_n())) {
-        switch (N) {
-        case 2: k_router_n<WType, 2><<<gx, 256, 0, s>>>(gate, x, sgw, E, D, top_k, ntk, logits, sg, idx, w, ctr, dp); return;
-        case 3: k_router_n<WType, 3><<<gx, 256, 0, s>>>(gate, x, sgw, E, D, top_k, ntk, logits, sg, idx, w, ctr, dp); return;
-        case 4: k_router_n<WType, 4><<<gx, 256, 0, s>>>(gate, x, sgw, E, D, top_k, ntk, logits, sg, idx, w, ctr, dp); return;
-        case 5: k_router_n<WType, 5><<<gx, 256, 0, s>>>(gate, x, sgw, E, D, top_k, ntk, logits, sg, idx, w, ctr, dp); return;
-        case 6: k_router_n<WType, 6><<<gx, 256, 0, s>>>(gate, x, sgw, E, D, top_k, ntk, logits, sg, idx, w, ctr, dp); return;
-        case 7: k_router_n<WType, 7><<<gx, 256, 0, s>>>(gate, x, sgw, E, D, top_k, ntk, logits, sg, idx, w, ctr, dp); return;
-        case 8: k_router_n<WType, 8><<<gx, 256, 0, s>>>(gate, x, sgw, E, D, top_k, ntk, logits, sg, idx, w, ctr, dp); return;
-        default: break;
+        if (chunks <= 4) {
+            launch_router_n_chunks<WType, 4>(gate, x, sgw, E, D, top_k, ntk, N, logits, sg, idx, w, ctr, dp, gx, s);
+        } else if (chunks <= 8) {
+            launch_router_n_chunks<WType, 8>(gate, x, sgw, E, D, top_k, ntk, N, logits, sg, idx, w, ctr, dp, gx, s);
+        } else {
+            launch_router_n_chunks<WType, 16>(gate, x, sgw, E, D, top_k, ntk, N, logits, sg, idx, w, ctr, dp, gx, s);
         }
+        return;
     }
-    k_router<WType><<<dim3(gx, N), 256, 0, s>>>(gate, x, sgw, E, D, top_k, ntk, logits, sg, idx, w, ctr, fast);
+    if (chunks <= 2) {
+        k_router<WType, 2><<<dim3(gx, N), 256, 0, s>>>(gate, x, sgw, E, D, top_k, ntk, logits, sg, idx, w, ctr, fast);
+    } else if (chunks <= 4) {
+        k_router<WType, 4><<<dim3(gx, N), 256, 0, s>>>(gate, x, sgw, E, D, top_k, ntk, logits, sg, idx, w, ctr, fast);
+    } else if (chunks <= 8) {
+        k_router<WType, 8><<<dim3(gx, N), 256, 0, s>>>(gate, x, sgw, E, D, top_k, ntk, logits, sg, idx, w, ctr, fast);
+    } else {
+        k_router<WType, 16><<<dim3(gx, N), 256, 0, s>>>(gate, x, sgw, E, D, top_k, ntk, logits, sg, idx, w, ctr, fast);
+    }
 }
 
 template <typename WType>
@@ -783,10 +769,12 @@ void launch_gemv_pair(
 
 }  // namespace
 
-bool router_fused_ok(int E, int D, int top_k, int N) { return E > 0 && E % 8 == 0 && E <= 256 && D % 128 == 0 && top_k <= 16 && N >= 1 && N <= 16; }   // one ticket per token row (ctr[tok]): the engine allocates 32
+bool router_fused_ok(int E, int D, int top_k, int N) {
+    return router_fused_shape_ok(E, D, top_k, N);
+}
 
 bool router_fused_builds_dedup_plan(int N, int top_k, int fast_router, int router_n) {
-    if (N < 2 || N > 8 || top_k <= 0 || N * top_k > 40) return false;
+    if (N < 2 || N > 8 || top_k <= 0 || N * top_k > kRouterDedupMaxSlots) return false;
     const bool fast = (fast_router >= 0) ? (fast_router != 0) : q4_router_env_d_router();
     const bool rn = (router_n >= 0) ? (router_n != 0) : q4_router_env_router_n();
     return fast && rn;

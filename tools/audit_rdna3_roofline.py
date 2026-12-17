@@ -626,6 +626,11 @@ _RE_FORBIDDEN_CDNA_SDOT8 = re.compile(r"\b(?:v_dot8_i32_i4|__builtin_amdgcn_sdot
 _RE_FORBIDDEN_GLOBAL_LOAD_LDS = re.compile(r"\bglobal_load_lds\b")
 _RE_FORBIDDEN_WAVE64 = re.compile(r"-mwavefrontsize64\b")
 _RE_FORBIDDEN_HC_Q8 = re.compile(r"\bSTRATA_HC_Q8\s*=\s*1\b")
+_RE_DPP_BOUND_CTRL_FALSE = re.compile(r"\bbound_ctrl\s*[:=]\s*(?:false|0)\b", re.IGNORECASE)
+_RE_MOV_DPP_BOUND_CTRL_FALSE = re.compile(
+    r"\b__builtin_amdgcn_mov_dpp\s*\((?:[^();]|\([^()]*\))*,\s*(?:false|0)\s*\)",
+    re.IGNORECASE,
+)
 
 # (regex, rule_id, severity, fixed_symbol_or_None, message_fmt, remediation)
 _LINE_HAZARD_RULES: tuple[tuple[re.Pattern[str], str, str, str | None, str, str], ...] = (
@@ -668,6 +673,11 @@ _LINE_HAZARD_RULES: tuple[tuple[re.Pattern[str], str, str, str | None, str, str]
         _RE_FORBIDDEN_HC_Q8, "GFX1101_FORBIDDEN_HC_Q8", "P0", "STRATA_HC_Q8=1",
         "STRATA_HC_Q8=1 degrades Qwen4 reasoning (13/15 -> 8/15) on gfx11 (#8345)",
         "Explicitly set STRATA_HC_Q8=0",
+    ),
+    (
+        _RE_DPP_BOUND_CTRL_FALSE, "GFX1101_DPP_BOUND_CTRL_FALSE", "P0", None,
+        "DPP {sym} leaves inactive/OOB lanes undefined on gfx1101",
+        "Set bound_ctrl=true (or bound_ctrl:1 in inline asm) or use __builtin_amdgcn_update_dpp with an explicit safe old operand",
     ),
 )
 
@@ -823,6 +833,17 @@ def audit_source_text(
         findings.append(AuditFinding(
             "GFX1101_SHARED_UNALIGNED_16B", sev, filename, last_line, symbol, msg,
             f"{match.group('linkage')}__shared__ __align__(16) {decl_type} {symbol}{match.group('dims')};",
+        ))
+
+    dpp_last_pos, dpp_last_line = 0, 1
+    for match in _RE_MOV_DPP_BOUND_CTRL_FALSE.finditer(cleaned):
+        start = match.start()
+        dpp_last_line += cleaned.count("\n", dpp_last_pos, start)
+        dpp_last_pos = start
+        findings.append(AuditFinding(
+            "GFX1101_DPP_BOUND_CTRL_FALSE", "P0", filename, dpp_last_line, "__builtin_amdgcn_mov_dpp(..., false)",
+            "__builtin_amdgcn_mov_dpp with bound_ctrl=false/0 leaves inactive/OOB lanes undefined on gfx1101",
+            "Pass bound_ctrl=true (1) to __builtin_amdgcn_mov_dpp or switch to __builtin_amdgcn_update_dpp with an explicit safe old operand",
         ))
 
     findings.sort(key=lambda f: (SEVERITY_ORDER[f.severity], f.line, f.rule_id))

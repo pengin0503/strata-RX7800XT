@@ -83,6 +83,72 @@
         "STRATA_ENABLE_THINLTO": "ON",
         "STRATA_ENABLE_SCCACHE": "ON"
       }
+    },
+    {
+      "name": "hip-linux-gfx1101-zen5-sprint",
+      "displayName": "Linux RX 7800 XT (gfx1101) + Zen 5 Ultra-Fast Incremental Sprint",
+      "description": "Ubuntu 24.04.5 LTS / ROCm 10.2 ultra-fast incremental dev/bench build for RX 7800 XT (single-arch gfx1101) + Zen 5: Ninja, sccache, no ThinLTO, STRATA_HIP_FAST_BUILD (-fno-gpu-rdc, -parallel-jobs=4, lld, offload-compress), building only the strata target.",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/${presetName}",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "STRATA_ENABLE_HIP": "ON",
+        "STRATA_ENABLE_CUDA": "OFF",
+        "STRATA_PORTABLE": "OFF",
+        "STRATA_BUILD_TESTS": "OFF",
+        "STRATA_BUILD_INKLING": "OFF",
+        "STRATA_BUILD_INKLING2": "OFF",
+        "CMAKE_HIP_ARCHITECTURES": "gfx1101",
+        "STRATA_HOST_ZEN5": "ON",
+        "STRATA_ENABLE_SCCACHE": "ON",
+        "STRATA_ENABLE_THINLTO": "OFF",
+        "STRATA_HIP_FAST_BUILD": "ON"
+      }
+    },
+    {
+      "name": "hip-linux-gfx1101-zen5-release",
+      "displayName": "Linux RX 7800 XT (gfx1101) + Zen 5 Peak-Performance Release",
+      "description": "Ubuntu 24.04.5 LTS / ROCm 10.2 full peak-performance release build for RX 7800 XT (single-arch gfx1101) + Zen 5 with ThinLTO, sccache, and RDNA3 fast codegen.",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/${presetName}",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "STRATA_ENABLE_HIP": "ON",
+        "STRATA_ENABLE_CUDA": "OFF",
+        "STRATA_PORTABLE": "OFF",
+        "STRATA_BUILD_TESTS": "OFF",
+        "STRATA_BUILD_INKLING": "OFF",
+        "STRATA_BUILD_INKLING2": "OFF",
+        "CMAKE_HIP_ARCHITECTURES": "gfx1101",
+        "STRATA_HOST_ZEN5": "ON",
+        "STRATA_HIP_GFX1101_FAST_CODEGEN": "ON",
+        "STRATA_ENABLE_THINLTO": "ON",
+        "STRATA_ENABLE_SCCACHE": "ON",
+        "STRATA_HIP_FAST_BUILD": "OFF"
+      }
+    },
+    {
+      "name": "hip-linux-gfx1101-zen5-mixed",
+      "displayName": "Linux RX 7800 XT (gfx1101) + RTX 3060 MixedGPU (q4_lite)",
+      "description": "Ubuntu 24.04.5 LTS / ROCm 10.2 experimental RX 7800 XT + RTX 3060 MixedGPU inter-process split build (STRATA_MIXED_SPLIT=ON, STRATA_GEOMETRY=q4_lite) with Zen 5 host codegen, sccache, and fast incremental HIP compilation.",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/${presetName}",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "STRATA_ENABLE_HIP": "ON",
+        "STRATA_ENABLE_CUDA": "OFF",
+        "STRATA_PORTABLE": "OFF",
+        "STRATA_MIXED_SPLIT": "ON",
+        "STRATA_GEOMETRY": "q4_lite",
+        "STRATA_BUILD_TESTS": "OFF",
+        "STRATA_BUILD_INKLING": "OFF",
+        "STRATA_BUILD_INKLING2": "OFF",
+        "CMAKE_HIP_ARCHITECTURES": "gfx1101",
+        "STRATA_HOST_ZEN5": "ON",
+        "STRATA_ENABLE_SCCACHE": "ON",
+        "STRATA_ENABLE_THINLTO": "OFF",
+        "STRATA_HIP_FAST_BUILD": "ON"
+      }
     }
   ],
   "buildPresets": [
@@ -115,6 +181,30 @@
     {
       "name": "hip-win11-gfx1101-zen5",
       "configurePreset": "hip-win11-gfx1101-zen5",
+      "targets": [
+        "strata"
+      ],
+      "jobs": 0
+    },
+    {
+      "name": "hip-linux-gfx1101-zen5-sprint",
+      "configurePreset": "hip-linux-gfx1101-zen5-sprint",
+      "targets": [
+        "strata"
+      ],
+      "jobs": 0
+    },
+    {
+      "name": "hip-linux-gfx1101-zen5-release",
+      "configurePreset": "hip-linux-gfx1101-zen5-release",
+      "targets": [
+        "strata"
+      ],
+      "jobs": 0
+    },
+    {
+      "name": "hip-linux-gfx1101-zen5-mixed",
+      "configurePreset": "hip-linux-gfx1101-zen5-mixed",
       "targets": [
         "strata"
       ],

@@ -9,29 +9,23 @@ void check(const char* what) {
 // ---------------------------------------------------------------- llama.cpp helpers (vecdotq.cuh)
 __device__ __forceinline__ int get_int_b2(const void* x, const int& i32) {
     const uint16_t* x16 = (const uint16_t*) x;
-    int x32 = x16[2 * i32 + 0] << 0;
+    int x32 = x16[2 * i32 + 0];
     x32 |= x16[2 * i32 + 1] << 16;
     return x32;
 }
 #ifndef STRATA_RDNA3_NT_MOE_LOAD
 #define STRATA_RDNA3_NT_MOE_LOAD 0
 #endif
-// Opt-in RDNA3 (gfx1100..gfx1102) nontemporal MoE weight load (slc=1 dlc=1, bypasses 64 MiB MALL) for IQ3_XXS;
-// supports both compile-time STRATA_RDNA3_NT_MOE_LOAD and runtime std::getenv A/B dispatch, Delta-KLD = 0.0.
+// MALL-preserving cached weight loads for RDNA3 (RX 7800 XT gfx1101, 64 MiB MALL):
+// avoids nontemporal cache-bypass regression (-10% to -13% IQ3_XXS tg128 on RDNA 3);
+// uses single 32-bit cached load when 4-byte aligned, bit-exact (Delta-KLD = 0.0).
 template<bool NT = (STRATA_RDNA3_NT_MOE_LOAD != 0)>
 __device__ __forceinline__ int get_int_b2_nt_t(const void* x, const int& i32) {
-#if defined(__HIP_PLATFORM_AMD__) && defined(__HIP_DEVICE_COMPILE__) &&     (defined(__GFX11__) || defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) ||      defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__))
-    if constexpr (NT) {
-        const uint8_t* p = static_cast<const uint8_t*>(x) + static_cast<size_t>(i32) * 4u;
-        if ((reinterpret_cast<uintptr_t>(p) & 3u) == 0u) {
-            return static_cast<int>(__builtin_nontemporal_load(reinterpret_cast<const uint32_t*>(p)));
-        }
-        const uint16_t* p16 = reinterpret_cast<const uint16_t*>(p);
-        const uint32_t lo = __builtin_nontemporal_load(p16 + 0);
-        const uint32_t hi = __builtin_nontemporal_load(p16 + 1);
-        return static_cast<int>(lo | (hi << 16));
+    (void) NT;
+    const uint8_t* p = static_cast<const uint8_t*>(x) + static_cast<size_t>(i32) * 4u;
+    if ((reinterpret_cast<uintptr_t>(p) & 3u) == 0u) {
+        return *reinterpret_cast<const int*>(p);
     }
-#endif
     return get_int_b2(x, i32);
 }
 __device__ __forceinline__ int get_int_b2_nt(const void* x, const int& i32) {
@@ -40,29 +34,17 @@ __device__ __forceinline__ int get_int_b2_nt(const void* x, const int& i32) {
 __device__ __forceinline__ int get_int_b4(const void* x, const int& i32) { return ((const int*) x)[i32]; }
 template<bool NT = true>
 __device__ __forceinline__ int get_int_b4_nt_t(const void* x, const int& i32) {
-#if defined(__HIP_PLATFORM_AMD__) && defined(__HIP_DEVICE_COMPILE__) &&     (defined(__GFX11__) || defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) ||      defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__))
-    if constexpr (NT) {
-        return __builtin_nontemporal_load(reinterpret_cast<const int*>(x) + i32);
-    }
-#endif
+    (void) NT;
     return get_int_b4(x, i32);
 }
 template<bool NT = true>
 __device__ __forceinline__ uint16_t get_u16_nt_t(const uint16_t* p) {
-#if defined(__HIP_PLATFORM_AMD__) && defined(__HIP_DEVICE_COMPILE__) &&     (defined(__GFX11__) || defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) ||      defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__))
-    if constexpr (NT) {
-        return __builtin_nontemporal_load(p);
-    }
-#endif
+    (void) NT;
     return *p;
 }
 template<bool NT = true>
 __device__ __forceinline__ uint8_t get_u8_nt_t(const uint8_t* p) {
-#if defined(__HIP_PLATFORM_AMD__) && defined(__HIP_DEVICE_COMPILE__) &&     (defined(__GFX11__) || defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) ||      defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__))
-    if constexpr (NT) {
-        return __builtin_nontemporal_load(p);
-    }
-#endif
+    (void) NT;
     return *p;
 }
 __device__ __forceinline__ uint32_t unpack_ksigns(const uint8_t v) {
@@ -171,7 +153,7 @@ __device__ __forceinline__ float vec_dot_q2_0_q8_1(const void* __restrict__ vbq,
         const int qx = static_cast<int>(__builtin_amdgcn_perm(0x020100FFu, 0x020100FFu, sx));
         const int qy = static_cast<int>(__builtin_amdgcn_perm(0x020100FFu, 0x020100FFu, sy));
 #else
-        const int qe = __byte_perm(0x020100FF, 0x020100FF, q >> 0);
+        const int qe = __byte_perm(0x020100FF, 0x020100FF, q);
         const int qo = __byte_perm(0x020100FF, 0x020100FF, q >> 2);
         const int qx = __byte_perm(qe, qo, 0x5140);
         const int qy = __byte_perm(qe, qo, 0x7362);
@@ -378,7 +360,7 @@ __device__ __forceinline__ float vec_dot_iq1_m_q8_1(const void* __restrict__ vbq
     for (int l0 = 0; l0 < 8; l0 += 2) {
         const int qhl = get_u8_nt_t<true>(bq1->qh + 2 * iqs + l0 / 4) >> (4 * ((l0 / 2) % 2));
         const int grid = iq1s_grid_gpu[qs[l0 / 2] | ((qhl & 0x07) << 8)];
-        const int grid0 = (grid >> 0) & 0x0F0F0F0F;
+        const int grid0 = grid & 0x0F0F0F0F;
         const int grid1 = (grid >> 4) & 0x0F0F0F0F;
         const int u0 = get_int_b4(bq8_1[iqs].qs, l0 + 0);
         const int u1 = get_int_b4(bq8_1[iqs].qs, l0 + 1);
@@ -395,7 +377,7 @@ __device__ __forceinline__ float vec_dot_iq1_m_q8_1(const void* __restrict__ vbq
     scale.u16 = (sc[0] >> 12) | ((sc[1] >> 8) & 0x00F0) | ((sc[2] >> 4) & 0x0F00) | (sc[3] & 0xF000);
     const float d = __half2float(scale.f16) * __low2float(bq8_1[iqs].ds);
     const int tmp = sc[iqs / 2] >> (6 * (iqs % 2));
-    const int sc0 = 2 * ((tmp >> 0) & 0x07) + 1;
+    const int sc0 = 2 * (tmp & 0x07) + 1;
     const int sc1 = 2 * ((tmp >> 3) & 0x07) + 1;
     return d * ((sumi[0] + sumf[0]) * sc0 + (sumi[1] + sumf[1]) * sc1);
 }
@@ -492,7 +474,7 @@ __device__ __forceinline__ void k_scale_min(const uint8_t* scales8, int bq8_offs
     const uint32_t s2 = scales[jm + 2];
     const uint32_t s4 = scales[jm + 4];
     const uint32_t hi = (uint32_t) -(int32_t) (j >= 2);
-    aux[0] = (uint16_t) (((s0 & 0x3f3f) & ~hi) | ((((s4 >> 0) & 0x0f0f) | ((s0 & 0xc0c0) >> 2)) & hi));
+    aux[0] = (uint16_t) (((s0 & 0x3f3f) & ~hi) | (((s4 & 0x0f0f) | ((s0 & 0xc0c0) >> 2)) & hi));
     aux[1] = (uint16_t) (((s2 & 0x3f3f) & ~hi) | ((((s4 >> 4) & 0x0f0f) | ((s2 & 0xc0c0) >> 2)) & hi));
 }
 __device__ __forceinline__ float vec_dot_q4_K_q8_1(const void* __restrict__ vbq, const block_q8_1* __restrict__ bq8_1,
@@ -569,10 +551,10 @@ __device__ __forceinline__ float vec_dot_q5_0_q8_1(const void* __restrict__ vbq,
         const int vh = qh_all >> (4 * (iqs + i));
         const int u0 = get_int_b4(bq8_1->qs, iqs + i), u1 = get_int_b4(bq8_1->qs, iqs + i + QI5_0);
 #if defined(__HIP_PLATFORM_AMD__)
-        const int vi0 = ((vl >> 0) & 0x0F0F0F0F) | iq_q5_vh_spread(static_cast<uint32_t>(vh));
+        const int vi0 = (vl & 0x0F0F0F0F) | iq_q5_vh_spread(static_cast<uint32_t>(vh));
         const int vi1 = ((vl >> 4) & 0x0F0F0F0F) | iq_q5_vh_spread(static_cast<uint32_t>(vh) >> 16);
 #else
-        int vi0 = (vl >> 0) & 0x0F0F0F0F;
+        int vi0 = vl & 0x0F0F0F0F;
         vi0 |= (vh << 4) & 0x00000010;
         vi0 |= (vh << 11) & 0x00001000;
         vi0 |= (vh << 18) & 0x00100000;
@@ -610,7 +592,7 @@ __device__ __forceinline__ float vec_dot_q4_0_q8_1(const void* __restrict__ vbq,
 #pragma unroll
     for (int i = 0; i < VDR_Q4_0; ++i) {
         const int v = get_int_b2_nt_t<true>(bq4->qs, iqs + i);
-        sumi = ggml_cuda_dp4a(q4_0_centred((v >> 0) & 0x0F0F0F0F), get_int_b4(bq8_1->qs, iqs + i), sumi);
+        sumi = ggml_cuda_dp4a(q4_0_centred(v & 0x0F0F0F0F), get_int_b4(bq8_1->qs, iqs + i), sumi);
         sumi = ggml_cuda_dp4a(q4_0_centred((v >> 4) & 0x0F0F0F0F), get_int_b4(bq8_1->qs, iqs + i + QI4_0), sumi);
     }
     return __half2float(bq4->d) * __low2float(bq8_1->ds) * sumi;
@@ -625,7 +607,7 @@ __device__ __forceinline__ float vec_dot_q4_1_q8_1(const void* __restrict__ vbq,
     for (int i = 0; i < VDR_Q4_1; ++i) {
         const int v = get_int_b4_nt_t<true>(bq4_1->qs, iqs + i);
         const int u0 = get_int_b4(bq8_1->qs, iqs + i), u1 = get_int_b4(bq8_1->qs, iqs + i + QI4_1);
-        sumi = ggml_cuda_dp4a((v >> 0) & 0x0F0F0F0F, u0, sumi);
+        sumi = ggml_cuda_dp4a(v & 0x0F0F0F0F, u0, sumi);
         sumi = ggml_cuda_dp4a((v >> 4) & 0x0F0F0F0F, u1, sumi);
         sumu = ggml_cuda_dp4a(0x01010101, u1, ggml_cuda_dp4a(0x01010101, u0, sumu));
     }
@@ -644,10 +626,10 @@ __device__ __forceinline__ float vec_dot_q5_1_q8_1(const void* __restrict__ vbq,
         const int vh = qh_all >> (4 * (iqs + i));
         const int u0 = get_int_b4(bq8_1->qs, iqs + i), u1 = get_int_b4(bq8_1->qs, iqs + i + QI5_1);
 #if defined(__HIP_PLATFORM_AMD__)
-        const int vi0 = ((vl >> 0) & 0x0F0F0F0F) | iq_q5_vh_spread(static_cast<uint32_t>(vh));
+        const int vi0 = (vl & 0x0F0F0F0F) | iq_q5_vh_spread(static_cast<uint32_t>(vh));
         const int vi1 = ((vl >> 4) & 0x0F0F0F0F) | iq_q5_vh_spread(static_cast<uint32_t>(vh) >> 16);
 #else
-        int vi0 = (vl >> 0) & 0x0F0F0F0F;
+        int vi0 = vl & 0x0F0F0F0F;
         vi0 |= (vh << 4) & 0x00000010;
         vi0 |= (vh << 11) & 0x00001000;
         vi0 |= (vh << 18) & 0x00100000;
@@ -749,7 +731,7 @@ __device__ __forceinline__ float vec_dot_q2_K_q8_1(const void* __restrict__ vbq,
 }
 // Q3_K (ggml type 11, 110 B / 256 values): 8 calls of 32 values (iqs in 0..7 = two 16-value sub-blocks with 6-bit signed scales).
 __device__ __forceinline__ int q3_k_scale_at(const uint8_t* __restrict__ scales, int is) {
-    const int us = is < 4  ? ((scales[is] & 0xF) | (((scales[is + 8] >> 0) & 3) << 4)) :
+    const int us = is < 4  ? ((scales[is] & 0xF) | ((scales[is + 8] & 3) << 4)) :
                    is < 8  ? ((scales[is] & 0xF) | (((scales[is + 4] >> 2) & 3) << 4)) :
                    is < 12 ? ((scales[is - 8] >> 4) | (((scales[is] >> 4) & 3) << 4)) :
                              ((scales[is - 8] >> 4) | (((scales[is - 4] >> 6) & 3) << 4));

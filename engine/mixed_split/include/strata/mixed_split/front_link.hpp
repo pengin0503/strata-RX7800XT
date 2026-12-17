@@ -134,6 +134,9 @@ private:
     bool greeted_ = false;
     bool broken_ = false;
     std::string broken_why_;
+    Frame reply_;
+    bool call_raw(Op op, int64_t a, int64_t b, int64_t c,
+                  const void* payload, size_t payload_len, int pass_fd, std::string& err);
     bool call(Frame& req, int pass_fd, std::string& err);
 };
 

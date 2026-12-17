@@ -9,6 +9,10 @@ ROCm 10.2) upstream optimizations in a single 1-command paired A/B run:
   - STRATA_Q8_INPLACE=1 (PR #9013)
   - STRATA_HIP_BF16_SHORT_W32=1 (llama.cpp PR #34392)
   - STRATA_HIP_MMVQ_IL_RDNA3=1 (llama.cpp PR #34732)
+  - STRATA_SUFFIX_PREFILL_OVERLAP=1 (R44)
+  - STRATA_QSA_VERIFY_FUSED=1 (R47)
+  - STRATA_SPEC_SAMPLING_COUPLING=1 (R47)
+  - STRATA_TURBOQUANT_KV=1 (R47)
   - Optional Wave32 kernel build (-DSTRATA_HIP_WAVE32_KERNELS=ON via --wave32-engine)
 
 Hard gates enforced on every arm and run:
@@ -54,6 +58,10 @@ CONTROLLED_ENV_KEYS: Tuple[str, ...] = (
     "STRATA_Q8_INPLACE",
     "STRATA_HIP_BF16_SHORT_W32",
     "STRATA_HIP_MMVQ_IL_RDNA3",
+    "STRATA_SUFFIX_PREFILL_OVERLAP",
+    "STRATA_QSA_VERIFY_FUSED",
+    "STRATA_SPEC_SAMPLING_COUPLING",
+    "STRATA_TURBOQUANT_KV",
 )
 # Forbidden env vars stripped from subprocesses to preserve strict 0-SSD
 FORBIDDEN_ENV_KEYS: Tuple[str, ...] = ("STRATA_DRIVE_TEMP",)
@@ -67,6 +75,28 @@ DEFAULT_IDS = "1,2,3"
 DEFAULT_TIMEOUT_S = 600.0
 DEFAULT_MIN_GAIN_PCT = 0.5
 DEFAULT_MAX_REGRESSION_PCT = -1.0
+DEFAULT_PRUNE_REGRESS_PCT = 1.5
+
+SPRINT_RUNS = 1
+SPRINT_MAX_TOKENS = 32
+SPRINT_TIMEOUT_S = 60.0
+
+PRESET_ARMS: Dict[str, Optional[Tuple[str, ...]]] = {
+    "all": None,
+    "sprint": (
+        "baseline",
+        "qsa_verify_fused",
+        "spec_sampling_coupling",
+        "q8_inplace",
+    ),
+    "r47": (
+        "baseline",
+        "suffix_prefill_overlap",
+        "qsa_verify_fused",
+        "spec_sampling_coupling",
+        "turboquant_kv",
+    ),
+}
 
 VERDICT_BASELINE = "BASELINE"
 VERDICT_PROMOTE = "PROMOTE"
@@ -199,6 +229,9 @@ class ArmSummary:
     zero_ssd_ok: bool
     verdict: str
     gate_failures: Tuple[str, ...] = field(default_factory=tuple)
+    pruned_early: bool = False
+    prune_reason: Optional[str] = None
+    resumed: bool = False
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -223,6 +256,9 @@ class ArmSummary:
             "zero_ssd_ok": self.zero_ssd_ok,
             "verdict": self.verdict,
             "gate_failures": list(self.gate_failures),
+            "pruned_early": self.pruned_early,
+            "prune_reason": self.prune_reason,
+            "resumed": self.resumed,
         }
 
 
@@ -342,7 +378,9 @@ def build_arm_specs(engine: str, wave32_engine: Optional[str] = None) -> List[Ar
             name="baseline",
             description=(
                 "Baseline (STRATA_HIP_MMVQ_IL=0, STRATA_PCIE_FAST_LINK=0, "
-                "STRATA_Q8_INPLACE=0, STRATA_HIP_BF16_SHORT_W32=0, STRATA_HIP_MMVQ_IL_RDNA3=0)"
+                "STRATA_Q8_INPLACE=0, STRATA_HIP_BF16_SHORT_W32=0, STRATA_HIP_MMVQ_IL_RDNA3=0, "
+                "STRATA_SUFFIX_PREFILL_OVERLAP=0, STRATA_QSA_VERIFY_FUSED=0, "
+                "STRATA_SPEC_SAMPLING_COUPLING=0, STRATA_TURBOQUANT_KV=0)"
             ),
             env_overrides=_base_env_overrides(),
             engine_path=engine,
@@ -400,6 +438,46 @@ def build_arm_specs(engine: str, wave32_engine: Optional[str] = None) -> List[Ar
             engine_path=engine,
             wave32_kernels_build=False,
         ),
+        ArmSpec(
+            name="suffix_prefill_overlap",
+            description=(
+                "Opt-in chunked suffix-drafter prompt-prefix overlap "
+                "(STRATA_SUFFIX_PREFILL_OVERLAP=1, R44)"
+            ),
+            env_overrides=_base_env_overrides(STRATA_SUFFIX_PREFILL_OVERLAP="1"),
+            engine_path=engine,
+            wave32_kernels_build=False,
+        ),
+        ArmSpec(
+            name="qsa_verify_fused",
+            description=(
+                "Opt-in fused QSA speculative verify kernel "
+                "(STRATA_QSA_VERIFY_FUSED=1, R47)"
+            ),
+            env_overrides=_base_env_overrides(STRATA_QSA_VERIFY_FUSED="1"),
+            engine_path=engine,
+            wave32_kernels_build=False,
+        ),
+        ArmSpec(
+            name="spec_sampling_coupling",
+            description=(
+                "Opt-in speculative sampling coupling "
+                "(STRATA_SPEC_SAMPLING_COUPLING=1, R47)"
+            ),
+            env_overrides=_base_env_overrides(STRATA_SPEC_SAMPLING_COUPLING="1"),
+            engine_path=engine,
+            wave32_kernels_build=False,
+        ),
+        ArmSpec(
+            name="turboquant_kv",
+            description=(
+                "Opt-in TurboQuant polar/QJL compressed KV cache "
+                "(STRATA_TURBOQUANT_KV=1, R47)"
+            ),
+            env_overrides=_base_env_overrides(STRATA_TURBOQUANT_KV="1"),
+            engine_path=engine,
+            wave32_kernels_build=False,
+        ),
     ]
 
     if wave32_engine:
@@ -426,6 +504,113 @@ def build_arm_specs(engine: str, wave32_engine: Optional[str] = None) -> List[Ar
         )
 
     return arms
+
+
+def select_arm_specs(
+    all_arms: Sequence[ArmSpec],
+    *,
+    preset_arms: str = "all",
+    arms_csv: Optional[str] = None,
+) -> List[ArmSpec]:
+    """Filter build_arm_specs output by --arms CSV or --preset-arms preset.
+
+    Always preserves baseline as the first arm when filtering.
+    """
+    arms_by_name: Dict[str, ArmSpec] = {a.name: a for a in all_arms}
+    baseline_arms = [a for a in all_arms if a.is_baseline]
+    if len(baseline_arms) != 1:
+        raise ValueError("Exactly one baseline arm is required.")
+    baseline_name = baseline_arms[0].name
+
+    if arms_csv is not None and arms_csv.strip():
+        requested = [tok.strip() for tok in arms_csv.split(",") if tok.strip()]
+        unknown = [name for name in requested if name not in arms_by_name]
+        if unknown:
+            valid = ", ".join(arms_by_name.keys())
+            raise ValueError(f"Unknown arm name(s): {', '.join(unknown)}. Valid arms: {valid}")
+        ordered_names: List[str] = [baseline_name]
+        for name in requested:
+            if name not in ordered_names:
+                ordered_names.append(name)
+        return [arms_by_name[name] for name in ordered_names]
+
+    if preset_arms not in PRESET_ARMS:
+        valid_presets = ", ".join(PRESET_ARMS.keys())
+        raise ValueError(f"Unknown preset_arms {preset_arms!r}. Valid presets: {valid_presets}")
+
+    preset_names = PRESET_ARMS[preset_arms]
+    if preset_names is None:
+        return list(all_arms)
+
+    selected: List[ArmSpec] = []
+    for name in preset_names:
+        if name in arms_by_name:
+            selected.append(arms_by_name[name])
+    return selected
+
+
+def _observation_from_dict(raw: Mapping[str, Any]) -> RunObservation:
+    vm_raw = raw.get("vmstat") or {}
+    vm = VmstatDelta(
+        pswpin_delta=int(vm_raw.get("pswpin_delta", 0)),
+        pswpout_delta=int(vm_raw.get("pswpout_delta", 0)),
+        pgmajfault_delta=int(vm_raw.get("pgmajfault_delta", 0)),
+    )
+    return RunObservation(
+        arm_name=str(raw["arm_name"]),
+        run_index=int(raw["run_index"]),
+        returncode=int(raw["returncode"]),
+        wall_ms=float(raw.get("wall_ms", 0.0)),
+        decode_tok_s=float(raw["decode_tok_s"]) if raw.get("decode_tok_s") is not None else None,
+        prefill_tok_s=float(raw["prefill_tok_s"]) if raw.get("prefill_tok_s") is not None else None,
+        output_sha256=str(raw.get("output_sha256", "")),
+        vmstat=vm,
+        command=tuple(str(c) for c in (raw.get("command") or ())),
+        env_overrides={str(k): str(v) for k, v in (raw.get("env_overrides") or {}).items()},
+        stderr_tail=str(raw.get("stderr_tail", "")),
+    )
+
+
+def load_resumable_observations(
+    resume_path: Path,
+    arms: Sequence[ArmSpec],
+    *,
+    required_runs: int,
+    allow_pruned: bool = False,
+) -> Tuple[Dict[str, List[RunObservation]], Dict[str, str]]:
+    """Load already-completed arms with matching env_overrides from a prior JSON report."""
+    payload = json.loads(resume_path.read_text(encoding="utf-8"))
+    raw_obs = payload.get("observations") or []
+
+    prior_pruned: Dict[str, str] = {}
+    summary = payload.get("summary") or {}
+    for arm_row in summary.get("arms") or []:
+        arm_info = arm_row.get("arm") or {}
+        arm_name = arm_info.get("name")
+        if arm_name and arm_row.get("pruned_early"):
+            prior_pruned[str(arm_name)] = str(arm_row.get("prune_reason") or "RESUMED_PRUNED_EARLY")
+
+    resumed_obs: Dict[str, List[RunObservation]] = {}
+    resumed_pruned: Dict[str, str] = {}
+
+    for arm in arms:
+        expected_env = dict(arm.env_overrides)
+        matched: List[RunObservation] = []
+        for item in raw_obs:
+            if item.get("arm_name") != arm.name:
+                continue
+            item_env = {str(k): str(v) for k, v in (item.get("env_overrides") or {}).items()}
+            if item_env != expected_env:
+                continue
+            matched.append(_observation_from_dict(item))
+        matched.sort(key=lambda o: o.run_index)
+        if len(matched) >= required_runs:
+            resumed_obs[arm.name] = matched[:required_runs]
+        elif allow_pruned and arm.name in prior_pruned and len(matched) >= 1:
+            resumed_obs[arm.name] = matched
+            resumed_pruned[arm.name] = prior_pruned[arm.name]
+
+    return resumed_obs, resumed_pruned
 
 
 def build_engine_command(
@@ -472,14 +657,18 @@ def build_paired_schedule(
     ids_file: Optional[str] = None,
     prompt: Optional[str] = None,
     extra_args: Sequence[str] = (),
+    skip_arms: Sequence[str] = (),
 ) -> List[Dict[str, Any]]:
     """Build an interleaved paired execution schedule (run 1: all arms, run 2: all arms, ...)."""
     if runs < 1:
         raise ValueError(f"runs must be >= 1, got {runs}")
+    skip_set = set(skip_arms)
     schedule: List[Dict[str, Any]] = []
     step_id = 0
     for run_index in range(1, runs + 1):
         for arm in arms:
+            if arm.name in skip_set:
+                continue
             step_id += 1
             cmd = build_engine_command(
                 arm.engine_path,
@@ -522,8 +711,12 @@ def aggregate_ab_results(
     *,
     min_gain_pct: float = DEFAULT_MIN_GAIN_PCT,
     max_regression_pct: float = DEFAULT_MAX_REGRESSION_PCT,
+    pruned_arms: Optional[Mapping[str, str]] = None,
+    resumed_arms: Optional[Sequence[str]] = None,
 ) -> Dict[str, Any]:
     """Aggregate paired run observations, compute median tok/s deltas, and evaluate hard gates."""
+    pruned_map: Dict[str, str] = dict(pruned_arms) if pruned_arms else {}
+    resumed_set = set(resumed_arms or ())
     by_arm: Dict[str, List[RunObservation]] = {arm.name: [] for arm in arms}
     for obs in observations:
         if obs.arm_name not in by_arm:
@@ -647,6 +840,9 @@ def aggregate_ab_results(
                 zero_ssd_ok=zero_ssd_ok,
                 verdict=verdict,
                 gate_failures=tuple(gate_failures),
+                pruned_early=arm.name in pruned_map,
+                prune_reason=pruned_map.get(arm.name),
+                resumed=arm.name in resumed_set,
             )
         )
 
@@ -664,6 +860,8 @@ def aggregate_ab_results(
         "all_bit_exact": all_bit_exact,
         "all_zero_ssd": all_zero_ssd,
         "all_gates_passed": all_gates_passed,
+        "pruned_arms": dict(pruned_map),
+        "resumed_arms": sorted(resumed_set),
         "arms": [s.to_dict() for s in summaries],
     }
 
@@ -685,6 +883,32 @@ def _default_subprocess_runner(
     return proc.returncode, proc.stdout, proc.stderr, elapsed_ms
 
 
+def _evaluate_early_prune_reason(
+    obs: RunObservation,
+    *,
+    baseline_ref_hash: Optional[str],
+    baseline_ref_decode: Optional[float],
+    prune_regress_pct: float,
+) -> Optional[str]:
+    """Return a non-empty prune reason if run 1 of a candidate arm should be pruned early."""
+    reasons: List[str] = []
+    if obs.returncode != 0:
+        reasons.append(f"NONZERO_EXIT_CODE:{obs.returncode}")
+    if not obs.vmstat.zero_ssd_ok:
+        reasons.append(
+            f"ZERO_SSD_VIOLATION:pswpin={obs.vmstat.pswpin_delta},pswpout={obs.vmstat.pswpout_delta}"
+        )
+    if baseline_ref_hash is not None and obs.output_sha256 != baseline_ref_hash:
+        reasons.append("BIT_EXACT_MISMATCH")
+    if obs.decode_tok_s is None:
+        reasons.append("MISSING_DECODE_TOK_S")
+    elif baseline_ref_decode is not None and baseline_ref_decode > 0.0:
+        delta_pct = ((obs.decode_tok_s - baseline_ref_decode) / baseline_ref_decode) * 100.0
+        if delta_pct < -abs(prune_regress_pct):
+            reasons.append(f"DECODE_REGRESSION:{delta_pct:.2f}%<-{abs(prune_regress_pct):.2f}%")
+    return ";".join(reasons) if reasons else None
+
+
 def execute_paired_ab(
     arms: Sequence[ArmSpec],
     *,
@@ -699,14 +923,42 @@ def execute_paired_ab(
     vmstat_path: Path = Path("/proc/vmstat"),
     runner: Optional[Callable[[Sequence[str], Mapping[str, str], float], Tuple[int, str, str, float]]] = None,
     vmstat_reader: Optional[Callable[[Path], VmstatSnapshot]] = None,
+    early_prune: bool = False,
+    prune_regress_pct: float = DEFAULT_PRUNE_REGRESS_PCT,
+    resumed_observations: Optional[Mapping[str, Sequence[RunObservation]]] = None,
+    pruned_arms_out: Optional[Dict[str, str]] = None,
 ) -> List[RunObservation]:
     """Execute the paired A/B schedule and return per-run observations."""
     exec_fn = runner or _default_subprocess_runner
     read_vm = vmstat_reader or read_vmstat
+    resumed_map = resumed_observations or {}
+
+    pruned_arms: Dict[str, str] = {}
+    baseline_ref_hash: Optional[str] = None
+    baseline_ref_decode: Optional[float] = None
+
+    for arm in arms:
+        if arm.is_baseline and arm.name in resumed_map:
+            base_res = resumed_map[arm.name]
+            base_hashes = tuple(dict.fromkeys(o.output_sha256 for o in base_res if o.output_sha256))
+            if len(base_hashes) == 1:
+                baseline_ref_hash = base_hashes[0]
+            base_dec = [o.decode_tok_s for o in base_res if o.decode_tok_s is not None]
+            if base_dec:
+                baseline_ref_decode = statistics.median(base_dec)
+            break
 
     observations: List[RunObservation] = []
     for run_index in range(1, runs + 1):
         for arm in arms:
+            if arm.name in resumed_map:
+                prior_list = resumed_map[arm.name]
+                if run_index - 1 < len(prior_list):
+                    observations.append(prior_list[run_index - 1])
+                continue
+            if arm.name in pruned_arms:
+                continue
+
             cmd = build_engine_command(
                 arm.engine_path,
                 model_path,
@@ -730,21 +982,38 @@ def execute_paired_ab(
             out_hash = compute_output_sha256(stdout) if rc == 0 else ""
             stderr_tail = "\n".join(stderr.splitlines()[-10:]) if stderr else ""
 
-            observations.append(
-                RunObservation(
-                    arm_name=arm.name,
-                    run_index=run_index,
-                    returncode=rc,
-                    wall_ms=wall_ms,
-                    decode_tok_s=metrics["decode_tok_s"],
-                    prefill_tok_s=metrics["prefill_tok_s"],
-                    output_sha256=out_hash,
-                    vmstat=vm_delta,
-                    command=cmd,
-                    env_overrides=dict(arm.env_overrides),
-                    stderr_tail=stderr_tail,
-                )
+            obs = RunObservation(
+                arm_name=arm.name,
+                run_index=run_index,
+                returncode=rc,
+                wall_ms=wall_ms,
+                decode_tok_s=metrics["decode_tok_s"],
+                prefill_tok_s=metrics["prefill_tok_s"],
+                output_sha256=out_hash,
+                vmstat=vm_delta,
+                command=cmd,
+                env_overrides=dict(arm.env_overrides),
+                stderr_tail=stderr_tail,
             )
+            observations.append(obs)
+
+            if arm.is_baseline and run_index == 1:
+                if obs.returncode == 0 and obs.output_sha256:
+                    baseline_ref_hash = obs.output_sha256
+                if obs.decode_tok_s is not None:
+                    baseline_ref_decode = obs.decode_tok_s
+            elif not arm.is_baseline and early_prune and runs > 1 and run_index == 1:
+                reason = _evaluate_early_prune_reason(
+                    obs,
+                    baseline_ref_hash=baseline_ref_hash,
+                    baseline_ref_decode=baseline_ref_decode,
+                    prune_regress_pct=prune_regress_pct,
+                )
+                if reason is not None:
+                    pruned_arms[arm.name] = reason
+
+    if pruned_arms_out is not None:
+        pruned_arms_out.update(pruned_arms)
     return observations
 
 
@@ -789,6 +1058,14 @@ def build_dry_run_report(
     prompt: Optional[str],
     extra_args: Sequence[str],
     vmstat_path: Path,
+    timeout_s: float = DEFAULT_TIMEOUT_S,
+    sprint: bool = False,
+    preset_arms: str = "all",
+    arms_filter: Optional[str] = None,
+    early_prune: bool = False,
+    prune_regress_pct: float = DEFAULT_PRUNE_REGRESS_PCT,
+    resume_path: Optional[str] = None,
+    resumed_arms: Sequence[str] = (),
 ) -> Dict[str, Any]:
     """Produce a complete hardware-free dry-run plan report."""
     schedule = build_paired_schedule(
@@ -800,6 +1077,7 @@ def build_dry_run_report(
         ids_file=ids_file,
         prompt=prompt,
         extra_args=extra_args,
+        skip_arms=resumed_arms,
     )
     return {
         "schema_version": SCHEMA_VERSION,
@@ -811,6 +1089,13 @@ def build_dry_run_report(
             "wave32_engine": wave32_engine_path,
             "runs": runs,
             "max_tokens": max_tokens,
+            "timeout_s": timeout_s,
+            "sprint": sprint,
+            "preset_arms": preset_arms,
+            "arms_filter": arms_filter,
+            "early_prune": early_prune,
+            "prune_regress_pct": prune_regress_pct,
+            "resume": resume_path,
             "ids": ids,
             "ids_file": ids_file,
             "prompt": prompt,
@@ -825,6 +1110,7 @@ def build_dry_run_report(
             "forbidden_env_stripped": list(FORBIDDEN_ENV_KEYS),
         },
         "arms": [a.to_dict() for a in arms],
+        "resumed_arms": list(resumed_arms),
         "paired_schedule": schedule,
         "total_invocations": len(schedule),
     }
@@ -860,13 +1146,21 @@ def _print_summary_table(report: Mapping[str, Any]) -> None:
         delta_pct = arm_row["decode_tok_s_delta_pct"]
         med_str = f"{med:.2f}" if med is not None else "N/A"
         dp_str = f"{delta_pct:+.2f}%" if delta_pct is not None else "N/A"
+        tags: List[str] = []
+        if arm_row.get("pruned_early"):
+            tags.append("PRUNED_EARLY")
+        if arm_row.get("resumed"):
+            tags.append("RESUMED")
+        tag_str = f" [{' '.join(tags)}]" if tags else ""
         print(
             f"  {name:<28} | median={med_str:>8} tok/s ({dp_str:>8}) | "
             f"bit_exact={str(arm_row['bit_exact_ok']):<5} | "
             f"0-SSD={str(arm_row['zero_ssd_ok']):<5} "
             f"(in={arm_row['pswpin_delta_total']},out={arm_row['pswpout_delta_total']}) | "
-            f"verdict={arm_row['verdict']}"
+            f"verdict={arm_row['verdict']}{tag_str}"
         )
+        if arm_row.get("prune_reason"):
+            print(f"    prune_reason: {arm_row['prune_reason']}")
         if arm_row["gate_failures"]:
             print(f"    gate_failures: {', '.join(arm_row['gate_failures'])}")
 
@@ -877,7 +1171,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
             "Paired A/B benchmark harness for RX 7800 XT (gfx1101, ROCm 10.2) opt-in upstream "
             "optimizations (STRATA_HIP_MMVQ_IL=1, STRATA_PCIE_FAST_LINK=1, "
             "STRATA_Q8_INPLACE=1, STRATA_HIP_BF16_SHORT_W32=1, "
-            "STRATA_HIP_MMVQ_IL_RDNA3=1, -DSTRATA_HIP_WAVE32_KERNELS=ON) "
+            "STRATA_HIP_MMVQ_IL_RDNA3=1, STRATA_SUFFIX_PREFILL_OVERLAP=1, "
+            "STRATA_QSA_VERIFY_FUSED=1, STRATA_SPEC_SAMPLING_COUPLING=1, "
+            "STRATA_TURBOQUANT_KV=1, -DSTRATA_HIP_WAVE32_KERNELS=ON) "
             "with bit-exact SHA-256 and 0-SSD gating."
         )
     )
@@ -902,14 +1198,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--runs",
         type=int,
-        default=DEFAULT_RUNS,
-        help=f"Number of paired repetitions per arm (default: {DEFAULT_RUNS}).",
+        default=None,
+        help=f"Number of paired repetitions per arm (default: {DEFAULT_RUNS}, or {SPRINT_RUNS} with --sprint).",
     )
     parser.add_argument(
         "--max-tokens",
         type=int,
-        default=DEFAULT_MAX_TOKENS,
-        help=f"Max tokens to generate per run (default: {DEFAULT_MAX_TOKENS}).",
+        default=None,
+        help=f"Max tokens to generate per run (default: {DEFAULT_MAX_TOKENS}, or {SPRINT_MAX_TOKENS} with --sprint).",
     )
     parser.add_argument(
         "--ids",
@@ -935,8 +1231,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--timeout-s",
         type=float,
-        default=DEFAULT_TIMEOUT_S,
-        help=f"Per-run subprocess timeout in seconds (default: {DEFAULT_TIMEOUT_S}).",
+        default=None,
+        help=f"Per-run subprocess timeout in seconds (default: {DEFAULT_TIMEOUT_S}, or {SPRINT_TIMEOUT_S} with --sprint).",
     )
     parser.add_argument(
         "--vmstat-path",
@@ -967,6 +1263,50 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Print and write the paired A/B plan without executing engine binaries or reading /proc/vmstat.",
     )
+    parser.add_argument(
+        "--sprint",
+        action="store_true",
+        help=(
+            f"1/10th physical-machine time mode: sets runs={SPRINT_RUNS}, max_tokens={SPRINT_MAX_TOKENS}, "
+            f"timeout_s={SPRINT_TIMEOUT_S}, enables --early-prune, and defaults --preset-arms to sprint "
+            "(unless explicitly overridden)."
+        ),
+    )
+    parser.add_argument(
+        "--preset-arms",
+        choices=("all", "sprint", "r47"),
+        default=None,
+        help=(
+            "Predefined arm subset: all (all 11 arms, default), "
+            "sprint (baseline + qsa_verify_fused, spec_sampling_coupling, q8_inplace), "
+            "or r47 (baseline + 4 R44/R47 arms)."
+        ),
+    )
+    parser.add_argument(
+        "--arms",
+        default=None,
+        help="Comma-separated list of arm names to benchmark (baseline is always included; overrides --preset-arms).",
+    )
+    parser.add_argument(
+        "--early-prune",
+        action="store_true",
+        help=(
+            "When runs > 1, skip remaining runs for any candidate arm whose run 1 fails bit-exact, "
+            "triggers SSD spill, exits non-zero, or regresses decode tok/s beyond --prune-regress-pct."
+        ),
+    )
+    parser.add_argument(
+        "--prune-regress-pct",
+        type=float,
+        default=DEFAULT_PRUNE_REGRESS_PCT,
+        help=f"Decode tok/s regression %% threshold for --early-prune (default: {DEFAULT_PRUNE_REGRESS_PCT}).",
+    )
+    parser.add_argument(
+        "--resume",
+        type=Path,
+        default=None,
+        help="Path to a prior JSON report; skip re-running already-completed arms whose env matches.",
+    )
     return parser
 
 
@@ -979,16 +1319,54 @@ def main(
     parser = build_arg_parser()
     args = parser.parse_args(argv)
 
-    if args.runs < 1:
+    sprint_mode = bool(args.sprint)
+    runs = args.runs if args.runs is not None else (SPRINT_RUNS if sprint_mode else DEFAULT_RUNS)
+    max_tokens = (
+        args.max_tokens if args.max_tokens is not None else (SPRINT_MAX_TOKENS if sprint_mode else DEFAULT_MAX_TOKENS)
+    )
+    timeout_s = (
+        args.timeout_s if args.timeout_s is not None else (SPRINT_TIMEOUT_S if sprint_mode else DEFAULT_TIMEOUT_S)
+    )
+    early_prune = bool(args.early_prune or sprint_mode)
+    preset_arms = (
+        args.preset_arms
+        if args.preset_arms is not None
+        else ("sprint" if (sprint_mode and not args.arms) else "all")
+    )
+
+    if runs < 1:
         parser.error("--runs must be >= 1")
-    if args.max_tokens < 1:
+    if max_tokens < 1:
         parser.error("--max-tokens must be >= 1")
+    if timeout_s <= 0:
+        parser.error("--timeout-s must be > 0")
+    if args.prune_regress_pct < 0:
+        parser.error("--prune-regress-pct must be >= 0")
 
     model_path = args.model or ("/path/to/model.mix" if args.dry_run else "")
     if not args.dry_run and not model_path:
         parser.error("--model is required when --dry-run is not set")
 
-    arms = build_arm_specs(args.engine, wave32_engine=args.wave32_engine)
+    all_arms = build_arm_specs(args.engine, wave32_engine=args.wave32_engine)
+    try:
+        arms = select_arm_specs(all_arms, preset_arms=preset_arms, arms_csv=args.arms)
+    except ValueError as exc:
+        parser.error(str(exc))
+
+    resumed_obs: Dict[str, List[RunObservation]] = {}
+    pruned_arms: Dict[str, str] = {}
+    if args.resume is not None:
+        if not args.resume.is_file():
+            parser.error(f"--resume file not found: {args.resume}")
+        resumed_obs, resumed_pruned = load_resumable_observations(
+            args.resume,
+            arms,
+            required_runs=runs,
+            allow_pruned=early_prune,
+        )
+        pruned_arms.update(resumed_pruned)
+
+    resumed_arm_names = sorted(resumed_obs.keys())
 
     if args.dry_run:
         report = build_dry_run_report(
@@ -996,13 +1374,21 @@ def main(
             model_path=model_path,
             engine_path=args.engine,
             wave32_engine_path=args.wave32_engine,
-            runs=args.runs,
-            max_tokens=args.max_tokens,
+            runs=runs,
+            max_tokens=max_tokens,
             ids=args.ids,
             ids_file=args.ids_file,
             prompt=args.prompt,
             extra_args=args.extra_arg,
             vmstat_path=args.vmstat_path,
+            timeout_s=timeout_s,
+            sprint=sprint_mode,
+            preset_arms=preset_arms,
+            arms_filter=args.arms,
+            early_prune=early_prune,
+            prune_regress_pct=args.prune_regress_pct,
+            resume_path=str(args.resume) if args.resume else None,
+            resumed_arms=resumed_arm_names,
         )
         if args.out_json:
             write_json_atomic(args.out_json, report)
@@ -1012,22 +1398,28 @@ def main(
     observations = execute_paired_ab(
         arms,
         model_path=model_path,
-        runs=args.runs,
-        max_tokens=args.max_tokens,
+        runs=runs,
+        max_tokens=max_tokens,
         ids=args.ids,
         ids_file=args.ids_file,
         prompt=args.prompt,
         extra_args=args.extra_arg,
-        timeout_s=args.timeout_s,
+        timeout_s=timeout_s,
         vmstat_path=args.vmstat_path,
         runner=runner,
         vmstat_reader=vmstat_reader,
+        early_prune=early_prune,
+        prune_regress_pct=args.prune_regress_pct,
+        resumed_observations=resumed_obs,
+        pruned_arms_out=pruned_arms,
     )
     summary = aggregate_ab_results(
         arms,
         observations,
         min_gain_pct=args.min_gain_pct,
         max_regression_pct=args.max_regression_pct,
+        pruned_arms=pruned_arms,
+        resumed_arms=resumed_arm_names,
     )
     report = {
         "schema_version": SCHEMA_VERSION,
@@ -1037,8 +1429,15 @@ def main(
             "model": model_path,
             "engine": args.engine,
             "wave32_engine": args.wave32_engine,
-            "runs": args.runs,
-            "max_tokens": args.max_tokens,
+            "runs": runs,
+            "max_tokens": max_tokens,
+            "timeout_s": timeout_s,
+            "sprint": sprint_mode,
+            "preset_arms": preset_arms,
+            "arms_filter": args.arms,
+            "early_prune": early_prune,
+            "prune_regress_pct": args.prune_regress_pct,
+            "resume": str(args.resume) if args.resume else None,
             "ids": args.ids,
             "ids_file": args.ids_file,
             "prompt": args.prompt,

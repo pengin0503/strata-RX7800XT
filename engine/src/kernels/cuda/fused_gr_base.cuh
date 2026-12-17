@@ -139,29 +139,30 @@ __device__ __forceinline__ float dot8q(const uint32_t a, const uint32_t b, const
 /// STRATA_HC_REQ8: the chunk at element `e` (a multiple of 8) of a matrix - bf16 `wb`, or (Q8 and `sq` non-null)
 /// int8 codes with scales `sq`, packed into the same uint4 register as 8 int8 codes in .x/.y and the 32-value block's
 /// scale in .z.  Q8 is a template parameter: the BF16 instantiations compile exactly as before.
-#if defined(__HIP_DEVICE_COMPILE__) && (STRATA_HIP_DEVICE_GFX11 || STRATA_HIP_DEVICE_GFX12)
-using fgr_u32x4 = unsigned int __attribute__((ext_vector_type(4)));
-using fgr_u32x2 = unsigned int __attribute__((ext_vector_type(2)));
-#endif
-
-// Non-temporal 128-bit/64-bit cold weight loaders on RDNA3/4 (gfx11/gfx12) to keep 64 MiB MALL clean
-// for activations, residual streams, and small scale tensors; falls back to __ldg on CUDA/other targets.
-__device__ __forceinline__ uint4 gr_ldw_nt_u4(const uint4* p) {
-#if defined(__HIP_DEVICE_COMPILE__) && (STRATA_HIP_DEVICE_GFX11 || STRATA_HIP_DEVICE_GFX12)
-    const fgr_u32x4 v = __builtin_nontemporal_load(reinterpret_cast<const fgr_u32x4*>(p));
-    return make_uint4(v.x, v.y, v.z, v.w);
+// RDNA3/RDNA4-safe 128-bit/64-bit weight loaders: standard cached vector loads on HIP/AMD
+// (avoiding non-temporal L2/MALL bypass thrashing on gfx1101) and __ldg on CUDA targets.
+__device__ __forceinline__ uint4 gr_ldw_cached_u4(const uint4* p) {
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
+    return *p;
 #else
     return __ldg(p);
 #endif
 }
 
-__device__ __forceinline__ uint2 gr_ldw_nt_u2(const uint2* p) {
-#if defined(__HIP_DEVICE_COMPILE__) && (STRATA_HIP_DEVICE_GFX11 || STRATA_HIP_DEVICE_GFX12)
-    const fgr_u32x2 v = __builtin_nontemporal_load(reinterpret_cast<const fgr_u32x2*>(p));
-    return make_uint2(v.x, v.y);
+__device__ __forceinline__ uint2 gr_ldw_cached_u2(const uint2* p) {
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
+    return *p;
 #else
     return __ldg(p);
 #endif
+}
+
+__device__ __forceinline__ uint4 gr_ldw_nt_u4(const uint4* p) {
+    return gr_ldw_cached_u4(p);
+}
+
+__device__ __forceinline__ uint2 gr_ldw_nt_u2(const uint2* p) {
+    return gr_ldw_cached_u2(p);
 }
 
 template <bool Q8>
@@ -186,7 +187,7 @@ __device__ __forceinline__ float dotw(const bool q8, const uint4 w, const float*
 // 48 KB a static allocation may take (Flash-Next: 40 KB), dynamic (opted in at the launch) beyond (hidden 3072 and up).
 constexpr bool kDownDynXn = (size_t) D * 4 + 512 > 48 * 1024;
 __device__ __forceinline__ void gr_norm_stream_block(
-        const FusedGrArgs& a, float* xn, float (&part)[WARPS][HC], float (&s_rs)[HC],
+        const FusedGrArgs& a, float* xn, float (&part)[WARPS][HC],
         int t, int lane, int warp, bool write_rs) {
     const float gw_lane = (a.apply && lane < HC) ? 2.0f * sigmoidf_(a.inj_prev[lane] / (float) HC) : 0.0f;
     float gw[HC];
@@ -218,18 +219,32 @@ __device__ __forceinline__ void gr_norm_stream_block(
         if (lane == 0) part[warp][c] = v;
     }
     gr_lds_barrier();
-    if (t < HC) {
+    float rs_val[HC];
+#pragma unroll
+    for (int c = 0; c < HC; ++c) {
         float s = 0.0f;
-        for (int w = 0; w < WARPS; ++w) s += part[w][t];
-        s_rs[t] = rsqrtf(s / (float) N + a.eps);
-        if (write_rs) a.rs[t] = s_rs[t];
+#pragma unroll
+        for (int w = 0; w < WARPS; ++w) s += part[w][c];
+        rs_val[c] = rsqrtf(s / (float) N + a.eps);
     }
-    gr_lds_barrier();
+    if (write_rs && t < HC) {
+        float sr = rs_val[0];
+#pragma unroll
+        for (int cc = 1; cc < HC; ++cc) {
+            if (cc == t) sr = rs_val[cc];
+        }
+        a.rs[t] = sr;
+    }
 #pragma unroll
     for (int it = 0; it < kIters; ++it) {
         const int i = t * 4 + it * (THREADS * 4);
         if (i >= D) break;
-        const float sr = s_rs[i / N];
+        const int c = i / N;
+        float sr = rs_val[0];
+#pragma unroll
+        for (int cc = 1; cc < HC; ++cc) {
+            if (cc == c) sr = rs_val[cc];
+        }
         *reinterpret_cast<float4*>(xn + i) =
             make_float4(reg[it].x * sr, reg[it].y * sr, reg[it].z * sr, reg[it].w * sr);
     }
@@ -241,10 +256,9 @@ __global__ void __launch_bounds__(THREADS, 1) gr_down_kernel(FusedGrArgs a) {
     extern __shared__ __align__(16) float xn_dyn[];
     float* const xn = kDownDynXn ? xn_dyn : xn_static;
     __shared__ __align__(16) float part[WARPS][HC];
-    __shared__ __align__(16) float s_rs[HC];
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
     // 1. R' * w_norm into shared memory, and the per-stream sums of squares of R'.
-    gr_norm_stream_block(a, xn, part, s_rs, t, lane, warp, blockIdx.x == 0);
+    gr_norm_stream_block(a, xn, part, t, lane, warp, blockIdx.x == 0);
     gr_lds_barrier();
     // 2. one warp per output row: 10240 bf16 = 1280 chunks of 8, 40 per lane.
     const bool inject_block = blockIdx.x == DOWN_BLOCKS;
@@ -390,11 +404,10 @@ __device__ __forceinline__ void gr_q8_tail(const GrMulti& m, int d0) { gr_q8_tai
 // Step 1 of `gr_down_kernel`, one block per token, same threads and reduction order: rs[t] and xn[t] to global.
 __global__ void __launch_bounds__(THREADS, 4) gr_norm_multi_kernel(GrMulti m) {
     __shared__ __align__(16) float part[WARPS][HC];
-    __shared__ __align__(16) float s_rs[HC];
     const FusedGrArgs& a = m.a[blockIdx.x];
     float* xn = m.xn + (size_t) blockIdx.x * D;
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
-    gr_norm_stream_block(a, xn, part, s_rs, t, lane, warp, true);
+    gr_norm_stream_block(a, xn, part, t, lane, warp, true);
 }
 
 // Step 2 of `gr_down_kernel` for T tokens.  One warp per row (so each lane accumulates the same chunks in the

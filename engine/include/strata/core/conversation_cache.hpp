@@ -11,6 +11,10 @@
 #include <charconv>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
+#if defined(__x86_64__) || defined(_M_X64)
+#include <immintrin.h>
+#endif
 #include <deque>
 #include <functional>
 #include <future>
@@ -26,6 +30,252 @@
 #endif
 
 namespace strata::core {
+
+namespace detail {
+
+inline int conversation_simd_level() noexcept {
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
+    static const int level = []() noexcept -> int {
+        __builtin_cpu_init();
+        if (__builtin_cpu_supports("avx512f")) return 2;
+        if (__builtin_cpu_supports("avx2")) return 1;
+        return 0;
+    }();
+    return level;
+#else
+    return 0;
+#endif
+}
+
+inline uint64_t first_token_hash64(int64_t tok) noexcept {
+    uint64_t x = static_cast<uint64_t>(tok) + 0x9e3779b97f4a7c15ull;
+    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ull;
+    x = (x ^ (x >> 27)) * 0x94d049bb133111ebull;
+    return x ^ (x >> 31);
+}
+
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
+__attribute__((target("avx512f")))
+inline size_t fast_lcp_i32_avx512(const int32_t* a, const int32_t* b, size_t n) noexcept {
+    size_t i = 0;
+    for (; i + 64 <= n; i += 64) {
+        const __mmask16 m0 = _mm512_cmpneq_epi32_mask(
+            _mm512_loadu_si512(reinterpret_cast<const void*>(a + i)),
+            _mm512_loadu_si512(reinterpret_cast<const void*>(b + i)));
+        const __mmask16 m1 = _mm512_cmpneq_epi32_mask(
+            _mm512_loadu_si512(reinterpret_cast<const void*>(a + i + 16)),
+            _mm512_loadu_si512(reinterpret_cast<const void*>(b + i + 16)));
+        const __mmask16 m2 = _mm512_cmpneq_epi32_mask(
+            _mm512_loadu_si512(reinterpret_cast<const void*>(a + i + 32)),
+            _mm512_loadu_si512(reinterpret_cast<const void*>(b + i + 32)));
+        const __mmask16 m3 = _mm512_cmpneq_epi32_mask(
+            _mm512_loadu_si512(reinterpret_cast<const void*>(a + i + 48)),
+            _mm512_loadu_si512(reinterpret_cast<const void*>(b + i + 48)));
+        if ((m0 | m1 | m2 | m3) != 0) {
+            if (m0) return i + static_cast<size_t>(__builtin_ctz(static_cast<unsigned>(m0)));
+            if (m1) return i + 16u + static_cast<size_t>(__builtin_ctz(static_cast<unsigned>(m1)));
+            if (m2) return i + 32u + static_cast<size_t>(__builtin_ctz(static_cast<unsigned>(m2)));
+            return i + 48u + static_cast<size_t>(__builtin_ctz(static_cast<unsigned>(m3)));
+        }
+    }
+    for (; i + 16 <= n; i += 16) {
+        const __m512i va = _mm512_loadu_si512(reinterpret_cast<const void*>(a + i));
+        const __m512i vb = _mm512_loadu_si512(reinterpret_cast<const void*>(b + i));
+        const __mmask16 m = _mm512_cmpneq_epi32_mask(va, vb);
+        if (m != 0) return i + static_cast<size_t>(__builtin_ctz(static_cast<unsigned>(m)));
+    }
+    while (i < n && a[i] == b[i]) ++i;
+    return i;
+}
+
+__attribute__((target("avx2")))
+inline size_t fast_lcp_i32_avx2(const int32_t* a, const int32_t* b, size_t n) noexcept {
+    size_t i = 0;
+    for (; i + 16 <= n; i += 16) {
+        const __m256i va0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(a + i));
+        const __m256i vb0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b + i));
+        const __m256i eq0 = _mm256_cmpeq_epi32(va0, vb0);
+        const __m256i va1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(a + i + 8));
+        const __m256i vb1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b + i + 8));
+        const __m256i eq1 = _mm256_cmpeq_epi32(va1, vb1);
+        if (_mm256_movemask_epi8(_mm256_and_si256(eq0, eq1)) != -1) {
+            const uint32_t m0 = ~static_cast<uint32_t>(_mm256_movemask_epi8(eq0));
+            if (m0 != 0) return i + (static_cast<size_t>(__builtin_ctz(m0)) >> 2);
+            const uint32_t m1 = ~static_cast<uint32_t>(_mm256_movemask_epi8(eq1));
+            return i + 8u + (static_cast<size_t>(__builtin_ctz(m1)) >> 2);
+        }
+    }
+    for (; i + 8 <= n; i += 8) {
+        const __m256i va = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(a + i));
+        const __m256i vb = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b + i));
+        const uint32_t m = ~static_cast<uint32_t>(_mm256_movemask_epi8(_mm256_cmpeq_epi32(va, vb)));
+        if (m != 0) return i + (static_cast<size_t>(__builtin_ctz(m)) >> 2);
+    }
+    while (i < n && a[i] == b[i]) ++i;
+    return i;
+}
+
+__attribute__((target("avx512f")))
+inline size_t fast_lcp_i32_i64_avx512(const int32_t* a, const int64_t* b, size_t n) noexcept {
+    size_t i = 0;
+    for (; i + 32 <= n; i += 32) {
+        const __mmask8 m0 = _mm512_cmpneq_epi64_mask(
+            _mm512_maskz_cvtepi32_epi64(static_cast<__mmask8>(0xFFu), _mm256_loadu_si256(reinterpret_cast<const __m256i*>(a + i))),
+            _mm512_loadu_si512(reinterpret_cast<const void*>(b + i)));
+        const __mmask8 m1 = _mm512_cmpneq_epi64_mask(
+            _mm512_maskz_cvtepi32_epi64(static_cast<__mmask8>(0xFFu), _mm256_loadu_si256(reinterpret_cast<const __m256i*>(a + i + 8))),
+            _mm512_loadu_si512(reinterpret_cast<const void*>(b + i + 8)));
+        const __mmask8 m2 = _mm512_cmpneq_epi64_mask(
+            _mm512_maskz_cvtepi32_epi64(static_cast<__mmask8>(0xFFu), _mm256_loadu_si256(reinterpret_cast<const __m256i*>(a + i + 16))),
+            _mm512_loadu_si512(reinterpret_cast<const void*>(b + i + 16)));
+        const __mmask8 m3 = _mm512_cmpneq_epi64_mask(
+            _mm512_maskz_cvtepi32_epi64(static_cast<__mmask8>(0xFFu), _mm256_loadu_si256(reinterpret_cast<const __m256i*>(a + i + 24))),
+            _mm512_loadu_si512(reinterpret_cast<const void*>(b + i + 24)));
+        if ((m0 | m1 | m2 | m3) != 0) {
+            if (m0) return i + static_cast<size_t>(__builtin_ctz(static_cast<unsigned>(m0)));
+            if (m1) return i + 8u + static_cast<size_t>(__builtin_ctz(static_cast<unsigned>(m1)));
+            if (m2) return i + 16u + static_cast<size_t>(__builtin_ctz(static_cast<unsigned>(m2)));
+            return i + 24u + static_cast<size_t>(__builtin_ctz(static_cast<unsigned>(m3)));
+        }
+    }
+    for (; i + 8 <= n; i += 8) {
+        const __m512i va = _mm512_maskz_cvtepi32_epi64(static_cast<__mmask8>(0xFFu), _mm256_loadu_si256(reinterpret_cast<const __m256i*>(a + i)));
+        const __m512i vb = _mm512_loadu_si512(reinterpret_cast<const void*>(b + i));
+        const __mmask8 m = _mm512_cmpneq_epi64_mask(va, vb);
+        if (m != 0) return i + static_cast<size_t>(__builtin_ctz(static_cast<unsigned>(m)));
+    }
+    while (i < n && static_cast<int64_t>(a[i]) == b[i]) ++i;
+    return i;
+}
+
+__attribute__((target("avx2")))
+inline size_t fast_lcp_i32_i64_avx2(const int32_t* a, const int64_t* b, size_t n) noexcept {
+    size_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        const __m256i va0 = _mm256_cvtepi32_epi64(_mm_loadu_si128(reinterpret_cast<const __m128i*>(a + i)));
+        const __m256i vb0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b + i));
+        const __m256i eq0 = _mm256_cmpeq_epi64(va0, vb0);
+        const __m256i va1 = _mm256_cvtepi32_epi64(_mm_loadu_si128(reinterpret_cast<const __m128i*>(a + i + 4)));
+        const __m256i vb1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b + i + 4));
+        const __m256i eq1 = _mm256_cmpeq_epi64(va1, vb1);
+        if (_mm256_movemask_epi8(_mm256_and_si256(eq0, eq1)) != -1) {
+            const uint32_t m0 = ~static_cast<uint32_t>(_mm256_movemask_epi8(eq0));
+            if (m0 != 0) return i + (static_cast<size_t>(__builtin_ctz(m0)) >> 3);
+            const uint32_t m1 = ~static_cast<uint32_t>(_mm256_movemask_epi8(eq1));
+            return i + 4u + (static_cast<size_t>(__builtin_ctz(m1)) >> 3);
+        }
+    }
+    for (; i + 4 <= n; i += 4) {
+        const __m256i va = _mm256_cvtepi32_epi64(_mm_loadu_si128(reinterpret_cast<const __m128i*>(a + i)));
+        const __m256i vb = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b + i));
+        const uint32_t m = ~static_cast<uint32_t>(_mm256_movemask_epi8(_mm256_cmpeq_epi64(va, vb)));
+        if (m != 0) return i + (static_cast<size_t>(__builtin_ctz(m)) >> 3);
+    }
+    while (i < n && static_cast<int64_t>(a[i]) == b[i]) ++i;
+    return i;
+}
+#endif
+
+inline size_t fast_lcp_i32_scalar64(const int32_t* a, const int32_t* b, size_t n) noexcept {
+    size_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        uint64_t a0, b0, a1, b1, a2, b2, a3, b3;
+        std::memcpy(&a0, a + i, 8);     std::memcpy(&b0, b + i, 8);
+        std::memcpy(&a1, a + i + 2, 8); std::memcpy(&b1, b + i + 2, 8);
+        std::memcpy(&a2, a + i + 4, 8); std::memcpy(&b2, b + i + 4, 8);
+        std::memcpy(&a3, a + i + 6, 8); std::memcpy(&b3, b + i + 6, 8);
+        if (((a0 ^ b0) | (a1 ^ b1) | (a2 ^ b2) | (a3 ^ b3)) != 0) break;
+    }
+    while (i < n && a[i] == b[i]) ++i;
+    return i;
+}
+
+inline size_t fast_lcp_i32_i64_scalar64(const int32_t* a, const int64_t* b, size_t n) noexcept {
+    size_t i = 0;
+    for (; i + 4 <= n; i += 4) {
+        const uint64_t d0 = static_cast<uint64_t>(static_cast<int64_t>(a[i])) ^ static_cast<uint64_t>(b[i]);
+        const uint64_t d1 = static_cast<uint64_t>(static_cast<int64_t>(a[i + 1])) ^ static_cast<uint64_t>(b[i + 1]);
+        const uint64_t d2 = static_cast<uint64_t>(static_cast<int64_t>(a[i + 2])) ^ static_cast<uint64_t>(b[i + 2]);
+        const uint64_t d3 = static_cast<uint64_t>(static_cast<int64_t>(a[i + 3])) ^ static_cast<uint64_t>(b[i + 3]);
+        if ((d0 | d1 | d2 | d3) != 0) break;
+    }
+    while (i < n && static_cast<int64_t>(a[i]) == b[i]) ++i;
+    return i;
+}
+
+template<class Token>
+inline size_t fast_token_prefix_length(const int32_t* a, const Token* b, size_t n) noexcept {
+    if constexpr (std::is_same_v<Token, int32_t>) {
+        const size_t head = std::min(n, size_t{4});
+        size_t i = 0;
+        while (i < head && a[i] == b[i]) ++i;
+        if (i != head || i == n) return i;
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
+        const int lvl = conversation_simd_level();
+        if (lvl >= 2) return i + fast_lcp_i32_avx512(a + i, b + i, n - i);
+        if (lvl >= 1) return i + fast_lcp_i32_avx2(a + i, b + i, n - i);
+#endif
+        return i + fast_lcp_i32_scalar64(a + i, b + i, n - i);
+    } else if constexpr (std::is_same_v<Token, int64_t>) {
+        const size_t head = std::min(n, size_t{4});
+        size_t i = 0;
+        while (i < head && static_cast<int64_t>(a[i]) == b[i]) ++i;
+        if (i != head || i == n) return i;
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
+        const int lvl = conversation_simd_level();
+        if (lvl >= 2) return i + fast_lcp_i32_i64_avx512(a + i, b + i, n - i);
+        if (lvl >= 1) return i + fast_lcp_i32_i64_avx2(a + i, b + i, n - i);
+#endif
+        return i + fast_lcp_i32_i64_scalar64(a + i, b + i, n - i);
+    } else {
+        return token_prefix_length(a, b, n);
+    }
+}
+
+template<class Token>
+inline size_t fast_token_prefix_length(const std::vector<int32_t>& a, const std::vector<Token>& b, size_t n) {
+    if constexpr (std::is_same_v<Token, int32_t> || std::is_same_v<Token, int64_t>) {
+        return fast_token_prefix_length(a.data(), b.data(), n);
+    } else {
+        return token_prefix_length(a, b, n);
+    }
+}
+
+template<class Token>
+inline bool fast_token_prefix_equal(const std::vector<int32_t>& a, const std::vector<Token>& b, size_t n) {
+    if (n == 0) return true;
+    if constexpr (std::is_same_v<Token, int32_t> || std::is_same_v<Token, int64_t>) {
+        return fast_token_prefix_length(a.data(), b.data(), n) == n;
+    } else {
+        return token_prefix_equal(a, b, n);
+    }
+}
+
+// O(1) multi-point pre-filter: rejects endpoint and interior divergences before full SIMD scan.
+// Never truncates int64_t tokens and never produces false negatives.
+template<class Token>
+inline bool probe_points_match(const std::vector<int32_t>& a, const std::vector<Token>& b, size_t n) noexcept {
+    if constexpr (std::is_same_v<Token, int32_t> || std::is_same_v<Token, int64_t>) {
+        if (static_cast<int64_t>(a[0]) != static_cast<int64_t>(b[0])) return false;
+        if (static_cast<int64_t>(a[n - 1]) != static_cast<int64_t>(b[n - 1])) return false;
+        if (n >= 4) {
+            const size_t mid = n >> 1;
+            const size_t q1 = n >> 2;
+            if (static_cast<int64_t>(a[mid]) != static_cast<int64_t>(b[mid])) return false;
+            if (static_cast<int64_t>(a[q1]) != static_cast<int64_t>(b[q1])) return false;
+            if (n >= 8) {
+                const size_t q3 = n - 1 - q1;
+                if (static_cast<int64_t>(a[q3]) != static_cast<int64_t>(b[q3])) return false;
+            }
+        }
+        return true;
+    } else {
+        return a.front() == b.front() && a[n - 1] == b[n - 1];
+    }
+}
+
+} // namespace detail
+
 
 /// Release free glibc heap pages back to the OS via malloc_trim(0); returns false on other allocators.
 inline bool release_free_heap() {
@@ -209,7 +459,9 @@ inline std::vector<ConversationCheckpoint> conversation_checkpoints_prefixing(
     std::vector<ConversationCheckpoint> out;
     if (image) return out;
     for (const ConversationCheckpoint& c : checks)
-        if (c.ids.size() < live.size() && std::equal(c.ids.begin(), c.ids.end(), live.begin()))
+        if (c.ids.size() < live.size() &&
+            (c.ids.empty() || (detail::probe_points_match(c.ids, live, c.ids.size()) &&
+                               detail::fast_token_prefix_equal(c.ids, live, c.ids.size()))))
             out.push_back(c);
     return out;
 }
@@ -255,7 +507,7 @@ bool conversation_covers(const ConversationCheckpoint& c, const std::vector<Toke
                          const std::vector<ConversationImageKey>& images) {
     const size_t n = ids.size();
     if (n == 0 || c.ids.size() < n) return false;
-    if (token_prefix_length(c.ids, ids, n) != n) return false;
+    if (!detail::probe_points_match(c.ids, ids, n) || !detail::fast_token_prefix_equal(c.ids, ids, n)) return false;
     size_t j = 0;
     for (const auto& image : c.imgs) {
         if (image.start >= (int64_t) n) continue;
@@ -269,7 +521,7 @@ bool conversation_covers(const ConversationCheckpoint& c, const std::vector<Toke
 template<class Token>
 bool conversation_prefix_possible(const ConversationCheckpoint& c, const std::vector<Token>& prompt) {
     const size_t n = c.ids.size();
-    return n && n < prompt.size() && c.ids.front() == prompt.front() && c.ids.back() == prompt[n - 1];
+    return n && n < prompt.size() && detail::probe_points_match(c.ids, prompt, n);
 }
 
 template<class Token>
@@ -277,7 +529,7 @@ int64_t conversation_prefix(const ConversationCheckpoint& c, const std::vector<T
                             const std::vector<ConversationImageKey>& images) {
     const size_t n = c.ids.size();
     // The last prompt token always starts the next verify window.
-    if (!conversation_prefix_possible(c, prompt) || !token_prefix_equal(c.ids, prompt, n)) return 0;
+    if (!conversation_prefix_possible(c, prompt) || !detail::fast_token_prefix_equal(c.ids, prompt, n)) return 0;
     size_t j = 0;
     for (const auto& image : images) {
         if (image.start >= (int64_t) n) continue;
@@ -395,7 +647,7 @@ public:
     ConversationKvReuse take_reuse_for(const std::vector<Token>& live) {
         ConversationKvReuse r = std::exchange(reuse_, {});
         const int64_t n = std::min<int64_t>((int64_t) r.ids.size(), (int64_t) live.size());
-        const int64_t same = n > 0 ? (int64_t) token_prefix_length(r.ids, live, (size_t) n) : 0;
+        const int64_t same = n > 0 ? (int64_t) detail::fast_token_prefix_length(r.ids, live, (size_t) n) : 0;
         r.unchanged_tokens = std::min(r.unchanged_tokens, same);
         for (auto& st : r.stages) st.unchanged_tokens = std::min(st.unchanged_tokens, same);
         if (r.unchanged_tokens <= 0) return {};
@@ -422,6 +674,9 @@ public:
         // An already active session/slot of equal length wins before either.
         int64_t floor = std::max<int64_t>(0, floor_tokens);
         if (prompt.empty() || (size_t) floor >= prompt.size() - 1) return best;
+        if constexpr (std::is_same_v<Token, int32_t> || std::is_same_v<Token, int64_t>) {
+            if (!may_have_first_token(static_cast<int64_t>(prompt.front()), cvec)) return best;
+        }
         for (size_t i = entries_.size(); i-- > 0;) {
             const auto& e = entries_[i];
             if (e.cvec != cvec) continue;
@@ -443,6 +698,10 @@ public:
     /// same pictures, same steering): see conversation_covers.  Read-only; no LRU effect.
     template<class Token>
     bool holds(const std::vector<Token>& ids, const std::vector<ConversationImageKey>& images, bool cvec) const {
+        if (ids.empty()) return false;
+        if constexpr (std::is_same_v<Token, int32_t> || std::is_same_v<Token, int64_t>) {
+            if (!may_have_first_token(static_cast<int64_t>(ids.front()), cvec)) return false;
+        }
         for (const auto& e : entries_) {
             if (e.cvec != cvec) continue;
             if (conversation_covers(e.live, ids, images)) return true;
@@ -556,6 +815,8 @@ public:
 #endif
         entries_.clear();
         serials_.clear();
+        first_tok_bloom_[0].fill(0);
+        first_tok_bloom_[1].fill(0);
         bytes_ = 0;
         reuse_ = {};
         return n;
@@ -568,7 +829,7 @@ public:
     bool live_extended_by(const SavedConversation& e, const std::vector<int32_t>& ids,
                           const std::vector<ConversationImageKey>& images) const {
         const size_t n = e.live.ids.size();
-        if (n == 0 || n > ids.size() || e.pinned() || !std::equal(e.live.ids.begin(), e.live.ids.end(), ids.begin())) return false;
+        if (n == 0 || n > ids.size() || e.pinned() || !detail::probe_points_match(e.live.ids, ids, n) || !detail::fast_token_prefix_equal(e.live.ids, ids, n)) return false;
         size_t within = 0;
         for (const auto& m : images) if (m.start < (int64_t) n) ++within;
         if (within != e.live.imgs.size()) return false;
@@ -641,6 +902,7 @@ public:
         if (!make_room(n, held)) return false;
         entries_.push_back(std::move(image));
         serials_.push_back(next_serial_++);
+        index_entry_first_tokens(entries_.back());
         bytes_ += n;
         return true;
     }
@@ -673,6 +935,7 @@ public:
         }
         drop_superseded(staged.live.ids, staged.live.imgs, staged.checkpoints, staged.cvec);
         entries_.back() = std::move(staged);
+        index_entry_first_tokens(entries_.back());
         ++next_serial_;
         bytes_ += n;
         return true;
@@ -688,12 +951,18 @@ private:
             if (!deepest || c.ids.size() > deepest->ids.size()) deepest = &c;
         return deepest;
     }
+    static bool ids_equal_fast(const std::vector<int32_t>& a, const std::vector<int32_t>& b) noexcept {
+        const size_t n = a.size();
+        if (n != b.size()) return false;
+        if (n == 0) return true;
+        return detail::probe_points_match(a, b, n) && detail::fast_token_prefix_equal(a, b, n);
+    }
     static bool checkpoint_held(const ConversationCheckpoint& c, const std::vector<int32_t>& ids,
                                 const std::vector<ConversationImageKey>& images,
                                 const std::vector<ConversationCheckpoint>& checkpoints) {
-        if (c.ids == ids && c.imgs == images) return true;
+        if (ids_equal_fast(c.ids, ids) && c.imgs == images) return true;
         for (const auto& k : checkpoints)
-            if (k.ids == c.ids && k.imgs == c.imgs) return true;
+            if (ids_equal_fast(k.ids, c.ids) && k.imgs == c.imgs) return true;
         return false;
     }
     // gives the pool's idle bytes back as far as images + idle + `incoming` would pass the budget (images alone never
@@ -717,17 +986,44 @@ private:
         }
         return false;
     }
+    void add_first_token_bit(int64_t tok, bool cvec) noexcept {
+        const uint64_t h = detail::first_token_hash64(tok);
+        auto& bits = first_tok_bloom_[cvec ? 1u : 0u];
+        bits[(h >> 6) & 7u] |= (uint64_t{1} << (h & 63u));
+        const uint64_t h2 = h >> 16;
+        bits[(h2 >> 6) & 7u] |= (uint64_t{1} << (h2 & 63u));
+    }
+    bool may_have_first_token(int64_t tok, bool cvec) const noexcept {
+        const uint64_t h = detail::first_token_hash64(tok);
+        const auto& bits = first_tok_bloom_[cvec ? 1u : 0u];
+        if ((bits[(h >> 6) & 7u] & (uint64_t{1} << (h & 63u))) == 0) return false;
+        const uint64_t h2 = h >> 16;
+        return (bits[(h2 >> 6) & 7u] & (uint64_t{1} << (h2 & 63u))) != 0;
+    }
+    void index_entry_first_tokens(const SavedConversation& e) noexcept {
+        if (!e.live.ids.empty()) add_first_token_bit(static_cast<int64_t>(e.live.ids.front()), e.cvec);
+        for (const auto& c : e.checkpoints) {
+            if (!c.ids.empty()) add_first_token_bit(static_cast<int64_t>(c.ids.front()), e.cvec);
+        }
+    }
+    void rebuild_first_token_filter() noexcept {
+        first_tok_bloom_[0].fill(0);
+        first_tok_bloom_[1].fill(0);
+        for (const auto& e : entries_) index_entry_first_tokens(e);
+    }
     void erase(size_t index) {
 #if defined(STRATA_MIXED_SPLIT)
         if (!taking_ && on_drop) on_drop(entries_[index]);
 #endif
         entries_.erase(entries_.begin() + (std::ptrdiff_t) index);
         serials_.erase(serials_.begin() + (std::ptrdiff_t) index);
+        rebuild_first_token_filter();
     }
     size_t budget_ = 0, slots_ = 0, bytes_ = 0, evictions_ = 0, superseded_ = 0, borrowed_ = 0;
     int64_t min_tokens_ = 0;   // --conversation-cache-min-tokens: 0 parks every conversation, whatever its size
     std::deque<SavedConversation> entries_; // least recently active first
     std::deque<uint64_t> serials_;          // entries_[i]'s identity, never reused
+    std::array<std::array<uint64_t, 8>, 2> first_tok_bloom_{}; // O(1) zero-alloc first-token pre-filter per cvec
 #if defined(STRATA_MIXED_SPLIT)
     bool taking_ = false;                   // inside take(): its erase is not a drop
 #endif

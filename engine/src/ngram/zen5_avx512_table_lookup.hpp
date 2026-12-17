@@ -528,19 +528,37 @@ inline void dequant_row_bf16_avx512(const uint8_t* __restrict row, uint32_t dim,
     }
 }
 
+// Pure-AVX-512 branchless FP8 E4M3FN -> FP32 (0-ULP bit-exact parity with fp8_e4m3_lut, zero LUT/stack spill).
+STRATA_ZEN5_AVX512_TARGET
+inline __m512 fp8_e4m3_x16_to_f32_avx512(__m128i raw16) noexcept {
+    const __m512i v    = _mm512_cvtepu8_epi32(raw16);
+    const __m512i sign = _mm512_slli_epi32(_mm512_and_si512(v, _mm512_set1_epi32(0x80)), 24);
+    const __m512i mag  = _mm512_and_si512(v, _mm512_set1_epi32(0x7F));
+    // Normal (e in 1..15, not NaN): FP32 exp = (e - 7) + 127 = e + 120, man = m << 20.
+    const __m512i norm = _mm512_slli_epi32(_mm512_add_epi32(mag, _mm512_set1_epi32(120 << 3)), 20);
+    const __mmask16 is_sub = _mm512_cmplt_epu32_mask(mag, _mm512_set1_epi32(8));
+    const __mmask16 is_nan = _mm512_cmpeq_epi32_mask(mag, _mm512_set1_epi32(0x7F));
+    // Subnormal / zero (e == 0 -> mag in 0..7): exact mag * 2^-9.
+    const __m512i sub_bits = _mm512_castps_si512(
+        _mm512_mul_ps(_mm512_cvtepi32_ps(mag), _mm512_set1_ps(1.0f / 512.0f)));
+    __m512i res = _mm512_mask_blend_epi32(is_sub, norm, sub_bits);
+    res = _mm512_maskz_mov_epi32(static_cast<__mmask16>(~is_nan), res);
+    return _mm512_castsi512_ps(_mm512_or_si512(res, sign));
+}
+
 STRATA_ZEN5_AVX512_TARGET
 inline void dequant_row_f8_e4m3_avx512(const uint8_t* __restrict row, uint32_t dim, float scale, float* __restrict out) noexcept {
-    const auto& lut = fp8_e4m3_lut();
     const __m512 vs = _mm512_set1_ps(scale);
     uint32_t j = 0;
-    // Unrolled L1D LUT loads + 512-bit multiply (avoids Zen 5 vgatherdps uop penalty)
-    alignas(64) float tmp[16];
     for (; j + 16u <= dim; j += 16u) {
-        for (int k = 0; k < 16; ++k) tmp[k] = lut[row[j + static_cast<uint32_t>(k)]];
-        _mm512_storeu_ps(out + j, _mm512_mul_ps(_mm512_load_ps(tmp), vs));
+        const __m128i raw16 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(row + j));
+        _mm512_storeu_ps(out + j, _mm512_mul_ps(fp8_e4m3_x16_to_f32_avx512(raw16), vs));
     }
-    for (; j < dim; ++j) {
-        out[j] = lut[row[j]] * scale;
+    const uint32_t rem = dim - j;
+    if (rem > 0u) {
+        const __mmask16 mask = static_cast<__mmask16>((1u << rem) - 1u);
+        const __m128i raw16 = _mm_maskz_loadu_epi8(mask, row + j);
+        _mm512_mask_storeu_ps(out + j, mask, _mm512_mul_ps(fp8_e4m3_x16_to_f32_avx512(raw16), vs));
     }
 }
 
@@ -620,6 +638,86 @@ inline void prefetch_row_t1(const uint8_t* ptr, uint32_t row_bytes) noexcept {
 #endif
 }
 
+#if STRATA_ZEN5_X86
+// Single-entry AVX-512 batch loop: switches on TableFormat ONCE per batch and inlines
+// every dequant_row_*_avx512 kernel inside the same target("avx512...") region.
+template <TableFormat Fmt, typename RowIndexT>
+STRATA_ZEN5_AVX512_TARGET
+inline void gather_dequant_ram_table_avx512_fmt(
+    const uint8_t* __restrict base,
+    uint64_t table_rows,
+    uint32_t dim,
+    uint32_t rb,
+    float scale,
+    const RowIndexT* __restrict row_ids,
+    size_t n_rows,
+    float* __restrict out_f32,
+    size_t ahead) noexcept {
+    const size_t row_f32_bytes = static_cast<size_t>(dim) * sizeof(float);
+    const size_t ahead_l2 = ahead * 2u;
+    const bool apply_post_scale = (Fmt != TableFormat::F8_E4M3 && Fmt != TableFormat::ENGRAM_I8_F32 && scale != 1.0f);
+    for (size_t i = 0; i < n_rows; ++i) {
+        if (ahead > 0u) {
+            if (i + ahead < n_rows) {
+                const uint64_t next_rid = static_cast<uint64_t>(row_ids[i + ahead]);
+                if (next_rid < table_rows) {
+                    prefetch_row_t0(base + next_rid * static_cast<uint64_t>(rb), rb);
+                }
+            }
+            if (i + ahead_l2 < n_rows) {
+                const uint64_t far_rid = static_cast<uint64_t>(row_ids[i + ahead_l2]);
+                if (far_rid < table_rows) {
+                    prefetch_row_t1(base + far_rid * static_cast<uint64_t>(rb), rb);
+                }
+            }
+        }
+        float* const dst = out_f32 + i * static_cast<size_t>(dim);
+        const uint64_t rid = static_cast<uint64_t>(row_ids[i]);
+        if (rid >= table_rows) {
+            std::memset(dst, 0, row_f32_bytes);
+            continue;
+        }
+        const uint8_t* const src = base + rid * static_cast<uint64_t>(rb);
+        if constexpr (Fmt == TableFormat::IQ4_NL)             dequant_row_iq4nl_avx512(src, dim, dst);
+        else if constexpr (Fmt == TableFormat::Q4_0)          dequant_row_q4_0_avx512(src, dim, dst);
+        else if constexpr (Fmt == TableFormat::Q5_0)          dequant_row_q5_0_avx512(src, dim, dst);
+        else if constexpr (Fmt == TableFormat::Q5_1)          dequant_row_q5_1_avx512(src, dim, dst);
+        else if constexpr (Fmt == TableFormat::Q8_0)          dequant_row_q8_0_avx512(src, dim, dst);
+        else if constexpr (Fmt == TableFormat::F8_E4M3)       dequant_row_f8_e4m3_avx512(src, dim, scale, dst);
+        else if constexpr (Fmt == TableFormat::ENGRAM_I8_F32) dequant_row_engram_i8_avx512(src, dim, dst);
+        else if constexpr (Fmt == TableFormat::BF16)          dequant_row_bf16_avx512(src, dim, dst);
+        if (apply_post_scale) {
+            scale_row_avx512(dst, dim, scale);
+        }
+    }
+}
+
+template <typename RowIndexT>
+STRATA_ZEN5_AVX512_TARGET
+inline void gather_dequant_ram_table_avx512(
+    const uint8_t* __restrict base,
+    uint64_t table_rows,
+    uint32_t dim,
+    uint32_t rb,
+    TableFormat fmt,
+    float scale,
+    const RowIndexT* __restrict row_ids,
+    size_t n_rows,
+    float* __restrict out_f32,
+    size_t ahead) noexcept {
+    switch (fmt) {
+        case TableFormat::IQ4_NL:        gather_dequant_ram_table_avx512_fmt<TableFormat::IQ4_NL>(base, table_rows, dim, rb, scale, row_ids, n_rows, out_f32, ahead); break;
+        case TableFormat::Q4_0:          gather_dequant_ram_table_avx512_fmt<TableFormat::Q4_0>(base, table_rows, dim, rb, scale, row_ids, n_rows, out_f32, ahead); break;
+        case TableFormat::Q5_0:          gather_dequant_ram_table_avx512_fmt<TableFormat::Q5_0>(base, table_rows, dim, rb, scale, row_ids, n_rows, out_f32, ahead); break;
+        case TableFormat::Q5_1:          gather_dequant_ram_table_avx512_fmt<TableFormat::Q5_1>(base, table_rows, dim, rb, scale, row_ids, n_rows, out_f32, ahead); break;
+        case TableFormat::Q8_0:          gather_dequant_ram_table_avx512_fmt<TableFormat::Q8_0>(base, table_rows, dim, rb, scale, row_ids, n_rows, out_f32, ahead); break;
+        case TableFormat::F8_E4M3:       gather_dequant_ram_table_avx512_fmt<TableFormat::F8_E4M3>(base, table_rows, dim, rb, scale, row_ids, n_rows, out_f32, ahead); break;
+        case TableFormat::ENGRAM_I8_F32: gather_dequant_ram_table_avx512_fmt<TableFormat::ENGRAM_I8_F32>(base, table_rows, dim, rb, scale, row_ids, n_rows, out_f32, ahead); break;
+        case TableFormat::BF16:          gather_dequant_ram_table_avx512_fmt<TableFormat::BF16>(base, table_rows, dim, rb, scale, row_ids, n_rows, out_f32, ahead); break;
+    }
+}
+#endif
+
 /// Universal gather + dequant directly from a RAM-resident table into `out_f32`
 /// (e.g., a 64-byte-aligned pinned staging buffer for RX 7800 XT CP-DMA).
 /// Supports uint32_t (Qwen4 PLE) or uint64_t (DeepSeek / Hy4 Engram) row indices.
@@ -669,6 +767,12 @@ inline void gather_dequant_ram_table(
     const bool use_avx512 = false;
 #endif
 
+#if STRATA_ZEN5_X86
+    if (use_avx512) {
+        gather_dequant_ram_table_avx512(base, table_rows, dim, rb, fmt, scale, row_ids, n_rows, out_f32, ahead);
+        return;
+    }
+#endif
     const size_t ahead_l2 = ahead * 2u;
     for (size_t i = 0; i < n_rows; ++i) {
         if (ahead > 0u) {
@@ -692,12 +796,6 @@ inline void gather_dequant_ram_table(
             continue;
         }
         const uint8_t* const src = base + rid * static_cast<uint64_t>(rb);
-#if STRATA_ZEN5_X86
-        if (use_avx512) {
-            dequant_row_avx512(src, dim, fmt, scale, dst);
-            continue;
-        }
-#endif
         dequant_row_scalar(src, dim, fmt, scale, dst);
     }
 }

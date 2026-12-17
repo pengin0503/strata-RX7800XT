@@ -12,9 +12,9 @@
 #ifdef STRATA_USE_HIP
 #include "wmma_gemm.h"
 #endif
+#include "prefill_env_config.hpp"
 #if defined(STRATA_WMMA_GFX11)
 #include "strata/prefill/shared_pfg.hpp"
-#include "prefill_env_config.hpp"
 #endif
 
 #include <cublas_v2.h>
@@ -446,8 +446,11 @@ struct WmmaEnvFlags {
     bool wmma_v2;
     bool wmma_on;
 };
-// Dynamic std::getenv for A/B switches (never static-cached).
+// Dynamic per-run snapshot (or fresh std::getenv outside ScopedRunEnv; never static-cached).
 WmmaEnvFlags wmma_gemm_flags() {
+    if (const auto* snap = strata::prefill::env_cfg::active_run_env()) {
+        return {snap->wmma_v2, snap->wmma_on};
+    }
     const char* wmma_v = std::getenv("STRATA_WMMA_GEMM");
     const bool explicit_off = (wmma_v && wmma_v[0] == '0' && wmma_v[1] == '\0');
     const char* wmma_v2_env = std::getenv("STRATA_WMMA_GEMM_V2");
@@ -465,6 +468,9 @@ struct PfGemmEnv {
     int64_t min_t;
 };
 PfGemmEnv pf_gemm_env() {
+    if (const auto* snap = strata::prefill::env_cfg::active_run_env()) {
+        return {snap->pf_gemm_on, snap->pf_pad_on, snap->pf_switch_min_t};
+    }
     const char* pf_v = std::getenv("STRATA_PF_GEMM");
     const char* pad_v = std::getenv("STRATA_PF_PAD");
     const char* min_v = std::getenv("STRATA_PF_SWITCH_MIN_T");
@@ -515,8 +521,14 @@ void Gemm::bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64
     if (!f16_io_ && !x_f16 && ldx == 0 && T >= 16 && (beta == 0.0f || beta == 1.0f)) {
         const WmmaEnvFlags wf = wmma_gemm_flags();
         if (wf.wmma_on) {
-            const char* bf16_v = std::getenv("STRATA_WMMA_BF16");
-            const bool bf16_on = !bf16_v || (bf16_v[0] != 0 && bf16_v[0] != '0');
+            const auto* snap = strata::prefill::env_cfg::active_run_env();
+            bool bf16_on = true;
+            if (snap != nullptr) {
+                bf16_on = snap->wmma_bf16_on;
+            } else {
+                const char* bf16_v = std::getenv("STRATA_WMMA_BF16");
+                bf16_on = !bf16_v || (bf16_v[0] != 0 && bf16_v[0] != '0');
+            }
             if (bf16_on && strata_wmma_gemm_bf16(X, W, Y, T, N, K, ldy, beta, stream_)) {
                 return;
             }
@@ -764,8 +776,14 @@ bool Gemm::native_mmq(const uint16_t* X, int type, const void* W, float* Y, int6
     if (type == 8 && strata::kernels::native_q8_0_is_inplace(W)) return false;
     namespace mmq = strata::prefill::mmq;
     constexpr int64_t kRows = 1024, kMaxK = 8192;
-    const char* e_mmq = std::getenv("STRATA_DENSE_MMQ");
-    const bool enabled = (e_mmq != nullptr && e_mmq[0] == '1');
+    const auto* snap = strata::prefill::env_cfg::active_run_env();
+    bool enabled = false;
+    if (snap != nullptr) {
+        enabled = snap->dense_mmq_on;
+    } else {
+        const char* e_mmq = std::getenv("STRATA_DENSE_MMQ");
+        enabled = (e_mmq != nullptr && e_mmq[0] == '1');
+    }
     if (!enabled || mmq_failed_ || !mmq::built() || !mmq::fits(type, N)) return false;
     // K must be a multiple of 256: llama.cpp's MMQ loads the weights in 256-value K chunks, and the
     // chunk past a partial row reads past the row (the next row's bytes - or, for the last weight
@@ -840,7 +858,8 @@ void Gemm::f16_inplace(const uint16_t* X, const uint16_t* W, float* Y, int64_t T
                         CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT),
            "cublasGemmEx f16 out");
     }
-    const bool dbg_nan = std::getenv("STRATA_DBG_NAN") != nullptr;
+    const auto* snap = strata::prefill::env_cfg::active_run_env();
+    const bool dbg_nan = snap != nullptr ? snap->dbg_nan_set : (std::getenv("STRATA_DBG_NAN") != nullptr);
     widen_rows_f16<<<(unsigned) T, 256, 0, (cudaStream_t) stream_>>>(Y, N, ldy, dbg_nan ? 1 : 0);
     if (dbg_nan) {   // debug only: a sync per GEMM
         unsigned long long bad = 0, zero_count = 0;
@@ -861,16 +880,31 @@ bool Gemm::native_shared_pfg(const uint16_t* x, const void* gate, const void* up
                              int64_t t, int64_t n, int64_t k, int64_t* eligible_ld) {
     if (eligible_ld) *eligible_ld = 0;
 #if defined(STRATA_USE_HIP) && defined(STRATA_WMMA_GFX11) && !defined(STRATA_PREFILL_MMQ)
-    const bool enabled = env_cfg::flag_default_off("STRATA_PF_SHARED_PFG");
-    const char* setting = eligible_ld && !enabled ? std::getenv("STRATA_PF_SHARED_PFG") : nullptr;
-    const bool control = setting && std::strcmp(setting, "0") == 0;
+    const auto* snap = env_cfg::active_run_env();
+    const bool enabled = snap != nullptr ? snap->shared_pfg_on : env_cfg::flag_default_off("STRATA_PF_SHARED_PFG");
+    bool control = false;
+    if (eligible_ld && !enabled) {
+        if (snap != nullptr) {
+            control = snap->shared_pfg_is_zero;
+        } else {
+            const char* setting = std::getenv("STRATA_PF_SHARED_PFG");
+            control = setting != nullptr && std::strcmp(setting, "0") == 0;
+        }
+    }
     if (t < shared_pfg::kMinTokens || (!enabled && !control)) return false;
     const PfGemmEnv pf = pf_gemm_env();
-    if (!pf.pf_on || t < pf.min_t || wmma_gemm_flags().wmma_v2 || f16_io_ || side_scratch_ ||
-        env_cfg::f16_range() || env_cfg::dbg_nan() || env_cfg::flag_default_off("STRATA_COLD_TRACE")) return false;
+    const bool diag_on = snap != nullptr
+        ? (snap->f16_range || snap->dbg_nan || snap->cold_trace)
+        : (env_cfg::f16_range() || env_cfg::dbg_nan() || env_cfg::flag_default_off("STRATA_COLD_TRACE"));
+    if (!pf.pf_on || t < pf.min_t || wmma_gemm_flags().wmma_v2 || f16_io_ || side_scratch_ || diag_on) return false;
     // Preserve a caller's weight-cache policy and all non-S23 dispatches.
-    const char* cache = std::getenv("STRATA_PF_W16_CACHE_MIB");
-    if (w16_budget_ > 0 || (cache ? std::strcmp(cache, "0") != 0 : w16_auto_default_().load())) return false;
+    const bool cache_on = snap != nullptr
+        ? (snap->w16_cache_set ? snap->w16_cache_nonzero : w16_auto_default_().load())
+        : ([&]() {
+            const char* cache = std::getenv("STRATA_PF_W16_CACHE_MIB");
+            return cache != nullptr ? std::strcmp(cache, "0") != 0 : w16_auto_default_().load();
+          }());
+    if (w16_budget_ > 0 || cache_on) return false;
     if (!shared_pfg::shape(t, n, k, scratch_elems_, pf.pad_on) || !x || !gate || !up || !h || !scratch_ ||
         ((reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(scratch_)) & 15u) != 0u ||
         ((reinterpret_cast<uintptr_t>(gate) | reinterpret_cast<uintptr_t>(up) | reinterpret_cast<uintptr_t>(h)) & 1u) != 0u ||

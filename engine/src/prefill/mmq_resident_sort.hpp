@@ -132,6 +132,36 @@ inline void mmq_scatter_rows(const Id* ids, int64_t tokens, int32_t k,
     }
 }
 
+// Layer-major host row scatter (with host-side route weights): token-major traversal
+// eliminates per-route 64-bit integer division (`i / k`) and per-element `byte_ids` branching.
+template<class Id>
+inline void mmq_lm_scatter_rows(const Id* ids, const float* weights, int64_t tokens, int32_t k,
+                                const std::vector<int32_t>& off, std::vector<int32_t>& fill,
+                                int32_t* row_tok, float* row_w) {
+    fill.assign(off.begin(), off.end() - 1);
+    size_t i = 0;
+    for (int64_t token = 0; token < tokens; ++token) {
+        const int32_t tok = static_cast<int32_t>(token);
+        for (int32_t rank = 0; rank < k; ++rank, ++i) {
+            const int32_t p = fill[static_cast<size_t>(ids[i])]++;
+            row_tok[p] = tok;
+            row_w[static_cast<size_t>(p)] = weights[i];
+        }
+    }
+}
+
+// Layer-major host route-index scatter (device-weights mode): monomorphized on Id type
+// to eliminate per-element `byte_ids` branching.
+template<class Id>
+inline void mmq_lm_scatter_route_idx(const Id* ids, int32_t routes,
+                                     const std::vector<int32_t>& off, std::vector<int32_t>& fill,
+                                     int32_t* row_tok) {
+    fill.assign(off.begin(), off.end() - 1);
+    for (int32_t i = 0; i < routes; ++i) {
+        row_tok[fill[static_cast<size_t>(ids[i])]++] = i;
+    }
+}
+
 // Single-device GPU-only host grouping. The inverse permutation is
 // reconstructed on the device, never staged. Keep each increment sequenced
 // even for repeated routed IDs. Avoid writing through a uint16_t alias.

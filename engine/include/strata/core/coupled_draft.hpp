@@ -41,6 +41,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -55,6 +56,9 @@ namespace strata::core {
 
 /// The longest penalty window the coupled drafter mirrors (serve's kPenaltyWindowCap).
 inline constexpr int kCoupledHistCap = 4096;
+
+/// Homogeneous-scope upper bound for deterministic Gumbel-Max speculative sampling coupling (shelf 25938e73).
+inline constexpr int kSpecSamplingCouplingMaxTopK = 64;
 
 namespace detail {
 inline std::atomic<int>& coupled_draft_override() noexcept {
@@ -78,6 +82,10 @@ inline bool coupled_env_truthy(const char* name) noexcept {
     };
     return lower_eq(e, "true") || lower_eq(e, "on") || lower_eq(e, "yes");
 }
+
+STRATA_COUPLED_HD inline bool is_finite_positive_f32(float v) noexcept {
+    return (v == v) && (v > 0.0f) && (v <= 3.402823466e+38f);
+}
 }  // namespace detail
 
 inline bool coupled_draft_env_raw() noexcept {
@@ -93,6 +101,16 @@ inline bool spec_prob_env() noexcept {
 /// STRATA_SPEC_GUMBEL=1: Gumbel-max coupled draw (read dynamically, never presence-only).
 inline bool coupled_gumbel_env() noexcept {
     return detail::coupled_env_truthy("STRATA_SPEC_GUMBEL");
+}
+
+/// STRATA_SPEC_SAMPLING_COUPLING=1: opt-in homogeneous-scope deterministic Gumbel-Max speculative sampling coupling
+/// (default OFF; parsed dynamically via std::strtol with no static cache).
+inline bool spec_sampling_coupling_env() noexcept {
+    const char* e = std::getenv("STRATA_SPEC_SAMPLING_COUPLING");
+    if (e == nullptr || e[0] == '\0') return false;
+    char* end = nullptr;
+    const long v = std::strtol(e, &end, 10);
+    return (end != e && *end == '\0' && v == 1L);
 }
 
 /// STRATA_SWIFT_DYN_SPEC_DEPTH=1: Swift dynamic speculative depth K (1..6) toggle (read dynamically).
@@ -114,6 +132,116 @@ inline void set_coupled_draft(bool on) noexcept {
 
 inline void reset_coupled_draft_override() noexcept {
     detail::coupled_draft_override().store(-1, std::memory_order_relaxed);
+}
+
+/// Homogeneous-scope policy classifier for deterministic Gumbel-Max speculative sampling coupling (shelf 25938e73).
+enum class SpecSamplingCouplingMode : uint8_t {
+    Off = 0,
+    GumbelMax = 1,
+};
+
+struct SpecSamplingCouplingPolicy {
+    SpecSamplingCouplingMode mode = SpecSamplingCouplingMode::Off;
+    bool eligible = false;
+    int uniform_top_k = 0;
+
+    STRATA_COUPLED_HD constexpr bool active() const noexcept {
+        return eligible && mode == SpecSamplingCouplingMode::GumbelMax;
+    }
+};
+
+/// Device/host predicate for homogeneous-scope Gumbel-Max coupling eligibility independent of env var:
+/// eligible iff stochastic (finite temp > 0), 1 <= top_k <= 64, and no DRY/DFA/penalty distortion.
+STRATA_COUPLED_HD inline bool spec_sampling_coupling_eligible_core(int top_k, float temp,
+                                                                   bool has_penalties) noexcept {
+    if (has_penalties) return false;
+    if (!detail::is_finite_positive_f32(temp)) return false;
+    return top_k >= 1 && top_k <= kSpecSamplingCouplingMaxTopK;
+}
+
+/// Host predicate combining opt-in env gate (STRATA_SPEC_SAMPLING_COUPLING=1) and scope eligibility.
+inline bool spec_sampling_coupling_eligible(int top_k, float temp, bool has_penalties) noexcept {
+    return spec_sampling_coupling_env() && spec_sampling_coupling_eligible_core(top_k, temp, has_penalties);
+}
+
+/// Classify a single request under STRATA_SPEC_SAMPLING_COUPLING.
+inline SpecSamplingCouplingPolicy classify_spec_sampling_coupling(int top_k, float temp,
+                                                                  bool has_penalties) noexcept {
+    SpecSamplingCouplingPolicy pol{};
+    if (!spec_sampling_coupling_env()) return pol;
+    pol.mode = SpecSamplingCouplingMode::GumbelMax;
+    if (spec_sampling_coupling_eligible_core(top_k, temp, has_penalties)) {
+        pol.eligible = true;
+        pol.uniform_top_k = top_k;
+    }
+    return pol;
+}
+
+/// Classify a homogeneous batch: all slots must be stochastic, penalty-free, and share the same top_k in [1, 64].
+inline SpecSamplingCouplingPolicy classify_spec_sampling_coupling_batch(const int* top_ks, const float* temps,
+                                                                        const bool* has_penalties,
+                                                                        int count) noexcept {
+    SpecSamplingCouplingPolicy pol{};
+    if (!spec_sampling_coupling_env() || count <= 0 || top_ks == nullptr || temps == nullptr) return pol;
+    pol.mode = SpecSamplingCouplingMode::GumbelMax;
+    const int k0 = top_ks[0];
+    for (int i = 0; i < count; ++i) {
+        const bool pen = (has_penalties != nullptr) ? has_penalties[i] : false;
+        if (!spec_sampling_coupling_eligible_core(top_ks[i], temps[i], pen) || top_ks[i] != k0) {
+            return pol;
+        }
+    }
+    pol.eligible = true;
+    pol.uniform_top_k = k0;
+    return pol;
+}
+
+/// Returns true if SamplerParams applies any repeat/freq/presence penalty or logit_bias distortion.
+STRATA_COUPLED_HD inline bool sampler_params_has_penalties(const strata::kernels::SamplerParams& p) noexcept {
+    const bool pen_window =
+        (p.penalty_last_n > 0) &&
+        (p.penalty_repeat != 1.0f || p.penalty_freq != 0.0f || p.penalty_present != 0.0f);
+    return pen_window || (p.logit_bias != nullptr);
+}
+
+/// Host helper: true iff STRATA_SPEC_SAMPLING_COUPLING=1 and `p` is within the homogeneous coupling scope.
+inline bool spec_sampling_coupling_active(const strata::kernels::SamplerParams& p) noexcept {
+    if (p.greedy) return false;
+    return spec_sampling_coupling_eligible(p.top_k, p.temperature, sampler_params_has_penalties(p));
+}
+
+/// Deterministic 4-tuple Gumbel-Max noise key derivation: (seed, sample_index + step, attempt, token_id).
+/// For attempt == 0, bit-exact with sampler.cu's `gumbel_exp(seed, counter, token)` and compatible with the
+/// R45 Wave32 parallel Gumbel-Max butterfly reduction.
+STRATA_COUPLED_HD inline uint64_t gumbel_coupling_key(uint64_t seed, uint64_t sample_index, uint64_t step,
+                                                      uint32_t attempt, uint32_t token_id) noexcept {
+    const uint64_t counter = sample_index + step;
+    uint64_t z = seed ^ (counter * 0x9E3779B97F4A7C15ull) ^
+                 (static_cast<uint64_t>(attempt) * 0xBF58476D1CE4E5B9ull) ^
+                 (static_cast<uint64_t>(token_id) * 0xD1B54A32D192ED03ull);
+    z += 0x9E3779B97F4A7C15ull;
+    z = (z ^ (z >> 30u)) * 0xBF58476D1CE4E5B9ull;
+    z = (z ^ (z >> 27u)) * 0x94D049BB133111EBull;
+    return z ^ (z >> 31u);
+}
+
+/// Open-interval 53-bit uniform U in (0, 1) from (seed, sample_index + step, 0, token_id).
+STRATA_COUPLED_HD inline double gumbel_coupling_uniform(uint64_t seed, uint64_t sample_index, uint64_t step,
+                                                        uint32_t token_id) noexcept {
+    const uint64_t z = gumbel_coupling_key(seed, sample_index, step, 0u, token_id);
+    return (static_cast<double>(z >> 11u) + 0.5) * (1.0 / 9007199254740992.0);
+}
+
+/// Exponential E ~ Exp(1) = -log(U) keyed by (seed, sample_index + step, 0, token_id).
+/// For any categorical distribution p, argmax_i (p_i / E_i) is exact-unbiased (Delta-KLD = 0.0).
+STRATA_COUPLED_HD inline double gumbel_coupling_exp(uint64_t seed, uint64_t sample_index, uint64_t step,
+                                                    uint32_t token_id) noexcept {
+    const double u = gumbel_coupling_uniform(seed, sample_index, step, token_id);
+#if defined(__CUDACC__) || defined(__HIPCC__)
+    return -::log(u);
+#else
+    return -std::log(u);
+#endif
 }
 
 /// The MTP cell of chain step j after a window at `p` with `a` drafts accepted (draft() runs step j there).

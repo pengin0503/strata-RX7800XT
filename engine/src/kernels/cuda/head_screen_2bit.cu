@@ -6,6 +6,7 @@
 #include "strata/kernels/head_screen_math.hpp"
 #include "head_screen_parity.hpp"
 #include "strata/kernels/gfx_arch.hpp"
+#include "strata/core/hip_wave32_primitives.cuh"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -59,7 +60,13 @@ inline int head_screen_topk_config() {
     int v = cache.load(std::memory_order_relaxed);
     if (v < 0) {
         const char* e = std::getenv("STRATA_HEAD_SCREEN_TOPK");
-        v = (e && std::atoi(e) >= 512) ? 512 : 256;
+        long parsed = 0;
+        if (e != nullptr && e[0] != '\0') {
+            char* end = nullptr;
+            const long val = std::strtol(e, &end, 10);
+            if (end != e) parsed = val;
+        }
+        v = (parsed >= 512L) ? 512 : 256;
         cache.store(v, std::memory_order_relaxed);
     }
     return v;
@@ -134,15 +141,21 @@ inline void dequant_q6k_block(const Q6KBlockLocal& b, float out[256]) {
 }
 
 __device__ __forceinline__ float warp_sum32(float v) {
-#if defined(__HIPCC__)
-    v += __shfl_xor(v, 16, 32);
-    v += __shfl_xor(v, 8, 32);
+    // Bit-exact descending butterfly (16 -> 8 -> 4 -> 2 -> 1): v_permlanex16_b32 + safe GFX11/12 DPP
+    // (old=0, bound_ctrl=true) on Wave32, eliminating 5 ds_bpermute_b32 LDS round-trips per row.
+    return ::strata::core::wave32_reduce_sum_f32(v);
+}
+
+__device__ __forceinline__ int hs_dpp_sum_i32_8(int v) {
+#if STRATA_HIP_DEVICE_WAVE32 && (STRATA_HIP_DEVICE_GFX11 || STRATA_HIP_DEVICE_GFX12)
+    v += __builtin_amdgcn_update_dpp(0, v, 0x164, 0xF, 0xF, true);
+    v += __builtin_amdgcn_update_dpp(0, v, 0x162, 0xF, 0xF, true);
+    v += __builtin_amdgcn_update_dpp(0, v, 0x161, 0xF, 0xF, true);
+#elif defined(__HIPCC__)
     v += __shfl_xor(v, 4, 32);
     v += __shfl_xor(v, 2, 32);
     v += __shfl_xor(v, 1, 32);
 #else
-    v += __shfl_xor_sync(0xffffffffu, v, 16);
-    v += __shfl_xor_sync(0xffffffffu, v, 8);
     v += __shfl_xor_sync(0xffffffffu, v, 4);
     v += __shfl_xor_sync(0xffffffffu, v, 2);
     v += __shfl_xor_sync(0xffffffffu, v, 1);
@@ -151,7 +164,7 @@ __device__ __forceinline__ float warp_sum32(float v) {
 }
 
 __device__ __forceinline__ int dp4a_local(int a, int b, int c) {
-#if defined(__HIPCC__) && defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__)
+#if defined(__HIPCC__) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__))
     return __builtin_amdgcn_sudot4(true, a, true, b, c, false);
 #elif defined(__HIPCC__)
     return __builtin_amdgcn_sdot4(a, b, c, false);
@@ -168,19 +181,17 @@ __device__ __forceinline__ int dp4a_local(int a, int b, int c) {
 #endif
 }
 
-#if defined(__HIP_PLATFORM_AMD__)
-typedef unsigned int hs_u32x4 __attribute__((ext_vector_type(4)));
-__device__ __forceinline__ uint4 hs_ntload_u4(const uint4* p) {
-    const hs_u32x4 v = __builtin_nontemporal_load(reinterpret_cast<const hs_u32x4*>(p));
-    return make_uint4(v.x, v.y, v.z, v.w);
-}
-__device__ __forceinline__ uint16_t hs_ntload_u16(const uint16_t* p) {
-    return __builtin_nontemporal_load(p);
-}
+// RDNA3-safe weight/scale loaders: standard cached loads on HIP/AMD
+// (avoiding non-temporal L2/MALL bypass thrashing on gfx1101) and __ldg on CUDA targets.
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
+__device__ __forceinline__ uint4 hs_load_cached_u4(const uint4* p) { return *p; }
+__device__ __forceinline__ uint16_t hs_load_cached_u16(const uint16_t* p) { return *p; }
 #else
-__device__ __forceinline__ uint4 hs_ntload_u4(const uint4* p) { return __ldg(p); }
-__device__ __forceinline__ uint16_t hs_ntload_u16(const uint16_t* p) { return __ldg(p); }
+__device__ __forceinline__ uint4 hs_load_cached_u4(const uint4* p) { return __ldg(p); }
+__device__ __forceinline__ uint16_t hs_load_cached_u16(const uint16_t* p) { return __ldg(p); }
 #endif
+__device__ __forceinline__ uint4 hs_ntload_u4(const uint4* p) { return hs_load_cached_u4(p); }
+__device__ __forceinline__ uint16_t hs_ntload_u16(const uint16_t* p) { return hs_load_cached_u16(p); }
 
 // Stage 1: Zero-LUT, zero-bank-conflict 2-bit vocabulary screen for n_in = 2048 (32 groups of 64 = 64 Q8_1 blocks).
 // Weights are byte-striped 2-bit codes q in {0,1,2,3} representing symmetric levels (2*q - 3) in {-3,-1,+1,+3}.
@@ -253,11 +264,8 @@ head_screen_2bit_p1_kernel(const uint4* __restrict__ codes,
             s_xqs[t][word + 8][slot] = x1;
             int sx0 = dp4a_local(0x01010101, x0, 0);
             int sx1 = dp4a_local(0x01010101, x1, 0);
-#pragma unroll
-            for (int delta = 4; delta > 0; delta >>= 1) {
-                sx0 += __shfl_xor(sx0, delta, 32);
-                sx1 += __shfl_xor(sx1, delta, 32);
-            }
+            sx0 = hs_dpp_sum_i32_8(sx0);
+            sx1 = hs_dpp_sum_i32_8(sx1);
             if (word == 0) {
                 const float d0 = __low2float(__ldg(&xt[0].ds));
                 const float d1 = __low2float(__ldg(&xt[1].ds));
@@ -266,7 +274,7 @@ head_screen_2bit_p1_kernel(const uint4* __restrict__ codes,
                 params[t][2][group] = -3.0f * fmaf((float)sx0, d0, (float)sx1 * d1);
             }
         }
-        __syncthreads();
+        STRATA_HIP_LDS_BARRIER();
 #pragma unroll
         for (int t = 0; t < T; ++t) {
             d0_2[t] = params[t][0][lane];
@@ -292,7 +300,7 @@ head_screen_2bit_p1_kernel(const uint4* __restrict__ codes,
                 s_xqs[t][kk][ln] = __ldg(reinterpret_cast<const int*>(xt[blk].qs) + w);
             }
         }
-        __syncthreads();
+        STRATA_HIP_LDS_BARRIER();
 #pragma unroll
         for (int t = 0; t < T; ++t) {
             const Q81BlockLocal* xt0 = x_q8_1 + (size_t)t * 64u + blk0;
@@ -431,7 +439,7 @@ head_screen_2bit_p1_kernel(const uint4* __restrict__ codes,
             s_b2_s[t][warp] = best2_s[t]; s_b2_i[t][warp] = best2_i[t];
         }
     }
-    __syncthreads();
+    STRATA_HIP_LDS_BARRIER();
 
     if (tid < T) {
         const int t = tid;
@@ -548,7 +556,7 @@ head_rescore_q6k_kernel(const uint8_t* __restrict__ q6k_rows,
     } else {
         __shared__ __align__(16) float s_w[2];
         if ((tid & 31) == 0) s_w[tid >> 5] = even;
-        __syncthreads();
+        STRATA_HIP_LDS_BARRIER();
         if (tid == 0) top_scores[(size_t)t * (size_t)top_k + cand] = s_w[0] + s_w[1];
     }
 }
@@ -622,9 +630,10 @@ swift_screen_rescore_kernel(const uint8_t* __restrict__ rows, const Q81BlockLoca
 // All 256 lanes carry a valid candidate (K=256 or 512), so no dummy
 // candidate can win a tie. A wave-local butterfly plus one cross-wave
 // exchange replaces the 256-way LDS tree, preserving the same comparison.
+template <int StartDelta = 16>
 __device__ __forceinline__ head_screen::Winner screen_wave_max(head_screen::Winner a) {
 #pragma unroll
-    for (int delta = 16; delta; delta >>= 1) {
+    for (int delta = StartDelta; delta; delta >>= 1) {
         const head_screen::Winner b = {
             __shfl_xor(a.score, delta, 32),
             __shfl_xor(a.id, delta, 32),
@@ -655,10 +664,10 @@ head_rescore_wave_pick(const float* __restrict__ top_scores,
     __shared__ __align__(16) head_screen::Winner winners[8];
     best = screen_wave_max(best);
     if (lane == 0) winners[wave] = best;
-    __syncthreads();
+    STRATA_HIP_LDS_BARRIER();
     if (wave == 0) {
-        // Four copies of the same eight winners; max and OR are idempotent.
-        best = screen_wave_max(winners[lane & 7]);
+        // Four copies of the same eight winners; 8-lane butterfly (4 -> 2 -> 1) suffices.
+        best = screen_wave_max<4>(winners[lane & 7]);
         if (lane == 0) {
             out_tokens[t] = best.id;
             if (nf_flags && nf_blocks > 0) nf_flags[(size_t)t * nf_blocks] = best.bad;

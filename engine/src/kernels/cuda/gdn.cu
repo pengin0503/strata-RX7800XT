@@ -38,8 +38,8 @@ __device__ __forceinline__ double shfl_xor_f64(double v) {
         halves[0] = __builtin_amdgcn_permlanex16(halves[0], halves[0], 0x76543210u, 0xfedcba98u, false, false);
         halves[1] = __builtin_amdgcn_permlanex16(halves[1], halves[1], 0x76543210u, 0xfedcba98u, false, false);
     } else {
-        halves[0] = __builtin_amdgcn_update_dpp(halves[0], halves[0], 0x160 | O, 0xF, 0xF, false);
-        halves[1] = __builtin_amdgcn_update_dpp(halves[1], halves[1], 0x160 | O, 0xF, 0xF, false);
+        halves[0] = __builtin_amdgcn_update_dpp(0, halves[0], 0x160 | O, 0xF, 0xF, true);
+        halves[1] = __builtin_amdgcn_update_dpp(0, halves[1], 0x160 | O, 0xF, 0xF, true);
     }
     double out;
     __builtin_memcpy(&out, halves, sizeof(double));

@@ -92,10 +92,11 @@ __device__ void dq_iq1_m(const void* vx, int64_t ibs, dst_t* yy, int tid) {
     scale.u16 = (sc[0] >> 12) | ((sc[1] >> 8) & 0x00f0) | ((sc[2] >> 4) & 0x0f00) | (sc[3] & 0xf000);
     const int64_t ib16 = 2 * ib + il / 2;
     const float d = (float) scale.f16 * (2 * ((sc[ib16 / 4] >> 3 * (ib16 % 4)) & 0x7) + 1);
-    const float delta = x[ibs].qh[2 * ib + il / 2] & (0x08 << 4 * (il % 2)) ? -1 - IQ1M_DELTA : -1 + IQ1M_DELTA;
+    const uint8_t qhb = x[ibs].qh[2 * ib + il / 2];
+    const float delta = qhb & (0x08 << 4 * (il % 2)) ? -1 - IQ1M_DELTA : -1 + IQ1M_DELTA;
     uint32_t grid32[2];
     const int8_t* q = (const int8_t*) grid32;
-    grid32[0] = iq1s_grid_gpu[x[ibs].qs[4 * ib + il] | (((x[ibs].qh[2 * ib + il / 2] >> 4 * (il % 2)) & 7) << 8)];
+    grid32[0] = iq1s_grid_gpu[x[ibs].qs[4 * ib + il] | (((qhb >> 4 * (il % 2)) & 7) << 8)];
     grid32[1] = (grid32[0] >> 4) & 0x0f0f0f0f;
     grid32[0] &= 0x0f0f0f0f;
     for (int j = 0; j < 8; ++j) y[j] = cvt<dst_t>(d * (q[j] + delta));
@@ -121,14 +122,15 @@ __device__ void dq_q2_k(const void* vx, int64_t ibs, dst_t* yy, int tid) {
     const float d = __low2float(x->dm), dmin = __high2float(x->dm);
     const int n = tid >> 4, il = tid & 15;
     const uint8_t* q = x->qs + 32 * n;
+    const uint8_t q0 = q[il + 0], q1 = q[il + 16];
     for (int j = 0; j < 4; ++j) {
         const int shift = 2 * j;
         const uint8_t sc0 = x->scales[8 * n + 2 * j + 0];
         const uint8_t sc1 = x->scales[8 * n + 2 * j + 1];
         const float dl0 = d * (sc0 & 0xF), ml0 = dmin * (sc0 >> 4);
         const float dl1 = d * (sc1 & 0xF), ml1 = dmin * (sc1 >> 4);
-        yy[128 * n + 32 * j + il + 0]  = cvt<dst_t>(dl0 * (float) ((q[il + 0]  >> shift) & 3) - ml0);
-        yy[128 * n + 32 * j + il + 16] = cvt<dst_t>(dl1 * (float) ((q[il + 16] >> shift) & 3) - ml1);
+        yy[128 * n + 32 * j + il + 0]  = cvt<dst_t>(dl0 * (float) ((q0 >> shift) & 3) - ml0);
+        yy[128 * n + 32 * j + il + 16] = cvt<dst_t>(dl1 * (float) ((q1 >> shift) & 3) - ml1);
     }
 }
 // Q3_K (the Q2_0 file's token_embd): llama.cpp's dequantize_block_q3_K, its 64 threads folded onto 32
@@ -142,9 +144,9 @@ __device__ void dq_q3_k(const void* vx, int64_t ibs, dst_t* yy, int tid) {
         const uint8_t m = (uint8_t) (1 << (4 * n + j));
         const int is = 8 * n + 2 * j + is0;
         const int shift = 2 * j;
-        const int8_t us = is < 4  ? (int8_t) ((x->scales[is - 0] & 0xF) | (((x->scales[is + 8] >> 0) & 3) << 4)) :
-                          is < 8  ? (int8_t) ((x->scales[is - 0] & 0xF) | (((x->scales[is + 4] >> 2) & 3) << 4)) :
-                          is < 12 ? (int8_t) ((x->scales[is - 8] >> 4) | (((x->scales[is + 0] >> 4) & 3) << 4)) :
+        const int8_t us = is < 4  ? (int8_t) ((x->scales[is] & 0xF) | ((x->scales[is + 8] & 3) << 4)) :
+                          is < 8  ? (int8_t) ((x->scales[is] & 0xF) | (((x->scales[is + 4] >> 2) & 3) << 4)) :
+                          is < 12 ? (int8_t) ((x->scales[is - 8] >> 4) | (((x->scales[is] >> 4) & 3) << 4)) :
                                     (int8_t) ((x->scales[is - 8] >> 4) | (((x->scales[is - 4] >> 6) & 3) << 4));
         const float dl = (float) x->d * (us - 32);
         dst_t* y = yy + 128 * n + 32 * j;
@@ -322,7 +324,7 @@ __device__ void dq_q6_k(const void* vx, int64_t ibs, dst_t* yy, int tid) {
         const uint8_t* ql = x[ibs].ql + 64 * ip + il;
         const uint8_t qh = x[ibs].qh[32 * ip + il];
         const int8_t* sc = x[ibs].scales + is;
-        y[0]  = cvt<dst_t>(d * sc[0] * ((int8_t) ((ql[0]  & 0xF) | (((qh >> 0) & 3) << 4)) - 32));
+        y[0]  = cvt<dst_t>(d * sc[0] * ((int8_t) ((ql[0]  & 0xF) | ((qh & 3) << 4)) - 32));
         y[32] = cvt<dst_t>(d * sc[2] * ((int8_t) ((ql[32] & 0xF) | (((qh >> 2) & 3) << 4)) - 32));
         y[64] = cvt<dst_t>(d * sc[4] * ((int8_t) ((ql[0]  >> 4) | (((qh >> 4) & 3) << 4)) - 32));
         y[96] = cvt<dst_t>(d * sc[6] * ((int8_t) ((ql[32] >> 4) | (((qh >> 6) & 3) << 4)) - 32));
@@ -705,17 +707,19 @@ void launch_mmvq(const uint8_t* W, size_t rb, const block_q8_1* X, float* y, int
 // Bitwise equal to native_gu_multi_kernel / native_down_multi_kernel (S26 harness, real UD-IQ4_XS expert blobs, T 1-3,
 // memcmp of every output): each row's lane sums and warp_sum are the same; a warp interleaves RPW rows (more loads in
 // flight) and reads the chunk's activation rows from LDS and, for IQ3_S, the grid table from LDS (the same values).
-#if defined(__HIPCC__)
-#define STRATA_NT_LOAD(p) __builtin_nontemporal_load(p)
-#else   // (opt-in S26 kernels, AMD-tuned: a CUDA build compiles them with plain loads)
+// MALL-preserving cached load on RX 7800 XT (gfx1101, 64 MiB MALL): avoids nontemporal cache-bypass
+// regression (-10% to -13% IQ3_XXS tg128 on RDNA 3); bit-exact (Delta-KLD = 0.0).
 #define STRATA_NT_LOAD(p) (*(p))
-#endif
 template<bool NT> __device__ __forceinline__ int ld16i(const uint16_t* p) {
     if constexpr (NT) return (int) STRATA_NT_LOAD(p); else return (int) *p;
 }
 template<bool NT> __device__ __forceinline__ int ldb2(const void* x, int i32) {
+    const uint8_t* p = static_cast<const uint8_t*>(x) + static_cast<size_t>(i32) * 4u;
+    if ((reinterpret_cast<uintptr_t>(p) & 3u) == 0u) {
+        return *reinterpret_cast<const int*>(p);
+    }
     const uint16_t* x16 = (const uint16_t*) x;
-    int x32 = ld16i<NT>(x16 + 2 * i32 + 0) << 0;
+    int x32 = ld16i<NT>(x16 + 2 * i32 + 0);
     x32 |= ld16i<NT>(x16 + 2 * i32 + 1) << 16;
     return x32;
 }
@@ -820,8 +824,8 @@ __global__ void __launch_bounds__(256, 2) s26_gu_l_kernel(const unsigned long lo
                                                        const int32_t* __restrict__ ent_tok,
                                                        const block_q8_1* __restrict__ xq, NativeExpertLayout L,
                                                        float* __restrict__ gate, float* __restrict__ up) {
-    __shared__ __align__(16) uint32_t s_grid[LT ? 512 : 1];
-    __shared__ __align__(16) block_q8_1 s_x[LX ? GRP_NC * S26_XMAX : 1];
+    __shared__ alignas(16) uint32_t s_grid[LT ? 512 : 1];
+    __shared__ alignas(16) block_q8_1 s_x[LX ? GRP_NC * S26_XMAX : 1];
     const int g = blockIdx.y;
     if (g >= *n_groups) return;
     if constexpr (LT)
@@ -916,7 +920,7 @@ __global__ void __launch_bounds__(256, 2) s26_down_l_kernel(const unsigned long 
                                                          const int32_t* __restrict__ ent_dst,
                                                          const block_q8_1* __restrict__ hq, NativeExpertLayout L,
                                                          float* __restrict__ out) {
-    __shared__ __align__(16) block_q8_1 s_h[LX ? GRP_NC * S26_HMAX : 1];
+    __shared__ alignas(16) block_q8_1 s_h[LX ? GRP_NC * S26_HMAX : 1];
     const int g = blockIdx.y;
     if (g >= *n_groups) return;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;

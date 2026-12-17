@@ -2,7 +2,9 @@
 // PR #19 Lane 02: hardened scale clamping against zero/subnormal/NaN/Inf, Wave32 coalesced loads &
 // ROCm 10.2 (gfx1101) 64-bit warp-mask portability without HIP Graphs.
 // R37 Lane 08: vectorized float4/uint4 loads/stores, 2-groups-per-Wave32 DPP append, 16-wide & 8-wide
-// gather on gfx1101, non-temporal cold KV loads & host-mirror NT stores, lock-free atomic env cache.
+// gather on gfx1101, lock-free atomic env cache.
+// R51 Stream 3: eliminate RDNA3 P0 nontemporal load/store hazards in favor of MALL-preserving cached
+// loads/stores on gfx1101, and skip non-resident/no-host KV writes and zero-length gathers early.
 #include "strata/kernels/kv_q8.hpp"
 #include "strata/kernels/f16_bits.hpp"
 #include "strata/kernels/kv_mall_hint.hpp"
@@ -31,37 +33,15 @@ namespace {
 constexpr float kQ8Fp16MinSubnormal = 5.960464477539063e-8f;
 constexpr float kQ8Fp16MaxFinite    = 515.5f;    // 127 * 515.5 == 65468.5 <= 65504 (max finite fp16 on dequant)
 
-#if defined(__HIP_PLATFORM_AMD__) && defined(__HIP_DEVICE_COMPILE__)
-#if defined(__has_builtin)
-#if __has_builtin(__builtin_nontemporal_load)
-#define STRATA_KVQ8_HAS_NT_LOAD 1
-#endif
-#if __has_builtin(__builtin_nontemporal_store)
-#define STRATA_KVQ8_HAS_NT_STORE 1
-#endif
-#endif
-#endif
-#ifndef STRATA_KVQ8_HAS_NT_LOAD
-#define STRATA_KVQ8_HAS_NT_LOAD 0
-#endif
-#ifndef STRATA_KVQ8_HAS_NT_STORE
-#define STRATA_KVQ8_HAS_NT_STORE 0
-#endif
-
-#if STRATA_KVQ8_HAS_NT_LOAD
-using kvq8_u32x4 = uint32_t __attribute__((ext_vector_type(4)));
-using kvq8_u32x2 = uint32_t __attribute__((ext_vector_type(2)));
-#endif
-
-// Single-instruction 128-bit / 64-bit non-temporal loads on gfx1101 (global_load_b128/b64 slc)
-// and __ldcs on CUDA sm_86 so cold KV gathers do not evict hot model weights from 64 MiB MALL.
+// Single-instruction 128-bit / 64-bit cached loads on gfx1101 (MALL-preserving __ldg, zero
+// nontemporal cache-bypass regressions on RDNA 3) and optional __ldcs on CUDA sm_86+.
 template <bool NT>
 __device__ __forceinline__ uint4 kvq8_load_u4(const uint4* ptr) {
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIP_DEVICE_COMPILE__)
+    return __ldg(ptr);
+#else
     if constexpr (NT) {
-#if STRATA_KVQ8_HAS_NT_LOAD
-        const kvq8_u32x4 v = __builtin_nontemporal_load(reinterpret_cast<const kvq8_u32x4*>(ptr));
-        return make_uint4(v[0], v[1], v[2], v[3]);
-#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 350
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 350
         return __ldcs(ptr);
 #else
         return kv_load_u4<true>(ptr);
@@ -69,15 +49,16 @@ __device__ __forceinline__ uint4 kvq8_load_u4(const uint4* ptr) {
     } else {
         return __ldg(ptr);
     }
+#endif
 }
 
 template <bool NT>
 __device__ __forceinline__ uint2 kvq8_load_u2(const uint2* ptr) {
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIP_DEVICE_COMPILE__)
+    return __ldg(ptr);
+#else
     if constexpr (NT) {
-#if STRATA_KVQ8_HAS_NT_LOAD
-        const kvq8_u32x2 v = __builtin_nontemporal_load(reinterpret_cast<const kvq8_u32x2*>(ptr));
-        return make_uint2(v[0], v[1]);
-#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 350
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 350
         return __ldcs(ptr);
 #else
         return kv_load_u2<true>(ptr);
@@ -85,16 +66,13 @@ __device__ __forceinline__ uint2 kvq8_load_u2(const uint2* ptr) {
     } else {
         return __ldg(ptr);
     }
+#endif
 }
 
-// Non-temporal store helper for write-only PCIe host mirror buffers (avoids MALL write-allocate).
+// MALL-preserving cached store helper for host mirror buffers (avoids RDNA 3 nontemporal store hazard).
 template <typename T>
-__device__ __forceinline__ void kvq8_nt_store(T* ptr, T val) {
-#if STRATA_KVQ8_HAS_NT_STORE
-    __builtin_nontemporal_store(val, ptr);
-#else
+__device__ __forceinline__ void kvq8_store_cached(T* ptr, T val) {
     *ptr = val;
-#endif
 }
 
 void check(const char* what) {
@@ -148,17 +126,15 @@ bool q8_gather_wide_enabled() noexcept {
 }
 
 // Cold-KV MALL policy for kv_gather_q8_step:
-// - Hot sets (<= 52 MiB safe cap): always cached (__ldg) so active KV stays in 64 MiB MALL.
-// - Cold sets (> 52 MiB): on gfx1101 (__HIP_PLATFORM_AMD__), default ON to prevent long-context
-//   KV gathers from evicting hot weights from 64 MiB MALL unless STRATA_UNIVERSAL_KV_MALL_HINT=0;
-//   on CUDA, follows kv_mall_stream_nt(kv_bytes).
+// - On gfx1101 (__HIP_PLATFORM_AMD__): always use MALL-preserving cached loads (false) to avoid
+//   RDNA 3 nontemporal cache-bypass regressions.
+// - On CUDA: follows kv_mall_stream_nt(kv_bytes) above the 52 MiB safe cap.
 bool kv_q8_nt_stream_on(uint64_t kv_bytes) noexcept {
-    if (kv_bytes <= kUniversalKvMallSafeCapBytes) return false;
 #if defined(__HIP_PLATFORM_AMD__)
-    const char* e = std::getenv(kEnvUniversalKvMallHint);
-    if (e == nullptr || e[0] == '\0') return true;
-    return !(e[0] == '0' || e[0] == 'f' || e[0] == 'F' || e[0] == 'n' || e[0] == 'N');
+    (void) kv_bytes;
+    return false;
 #else
+    if (kv_bytes <= kUniversalKvMallSafeCapBytes) return false;
     return kv_mall_stream_nt(kv_bytes);
 #endif
 }
@@ -182,8 +158,16 @@ kv_append_q8_kernel(int8_t* __restrict__ k_q, int8_t* __restrict__ v_q,
     }
     const long long pos = (long long) __ldg(step + kStepPos);
     if (pos < 0) return;
-    const int h = blockIdx.x, g = blockIdx.y, t = threadIdx.x;
     const bool is_v = MULTI ? (blockIdx.z & 1) == 1 : blockIdx.z == 1;
+    const bool ps4 = (page_size == 4);
+    const long long pos_blk = ps4 ? (pos >> 2) : (pos / page_size);
+    const long long pos_off = ps4 ? (pos & 3) : (pos % page_size);
+    const long long page = (long long) __ldg(table + pos_blk);
+    int8_t* const hq = is_v ? host.v_q : host.k_q;
+    uint16_t* const hs = is_v ? host.v_scale : host.k_scale;
+    const bool write_host = (hq != nullptr && (host.cold.active() || hs != nullptr));
+    if (page < 0 && !write_host) return;
+    const int h = blockIdx.x, g = blockIdx.y, t = threadIdx.x;
     const int groups = head_dim / KV_Q8_GROUP;
     const float* src = is_v ? vcur : kcur;
     const size_t base = (size_t) h * head_dim + (size_t) g * KV_Q8_GROUP + (size_t) (t << 1);
@@ -197,31 +181,25 @@ kv_append_q8_kernel(int8_t* __restrict__ k_q, int8_t* __restrict__ v_q,
     const bool valid_sf = (sf > 0.0f && isfinite(sf));
     int8_t c0 = quantize_q8_elem(x0, sf, valid_sf);
     int8_t c1 = quantize_q8_elem(x1, sf, valid_sf);
-    const bool ps4 = (page_size == 4);
-    const long long pos_blk = ps4 ? (pos >> 2) : (pos / page_size);
-    const long long pos_off = ps4 ? (pos & 3) : (pos % page_size);
     const long long host_row = (pos_blk * kv_heads + h) * page_size + pos_off;
-    int8_t* hq = is_v ? host.v_q : host.k_q;
-    uint16_t* hs = is_v ? host.v_scale : host.k_scale;
     // A cold write rounds once for BOTH the host and live slot. Pack (c0, c1) in-register (zero shuffle).
     if (host.cold.active() && hq != nullptr) {
         const uint64_t off = (uint64_t) host_row * head_dim + (uint64_t) g * KV_Q8_GROUP + (uint64_t) (t << 1);
         if (host.cold.contains(off)) {
             const int n0 = kv_q4_nibble(c0);
             const int n1 = kv_q4_nibble(c1);
-            kvq8_nt_store(reinterpret_cast<uint8_t*>(hq) + host.cold.offset(off), kv_q4_pair(n0, n1));
+            kvq8_store_cached(reinterpret_cast<uint8_t*>(hq) + host.cold.offset(off), kv_q4_pair(n0, n1));
             c0 = kv_q4_expand(n0);
             c1 = kv_q4_expand(n1);
         } else {
             const uint16_t raw2 = static_cast<uint16_t>(static_cast<uint8_t>(c0)) |
                                   static_cast<uint16_t>(static_cast<uint16_t>(static_cast<uint8_t>(c1)) << 8);
-            kvq8_nt_store(reinterpret_cast<uint16_t*>(hq + host.cold.offset(off)), raw2);
+            kvq8_store_cached(reinterpret_cast<uint16_t*>(hq + host.cold.offset(off)), raw2);
         }
     }
     const uint16_t packed = static_cast<uint16_t>(static_cast<uint8_t>(c0)) |
                             static_cast<uint16_t>(static_cast<uint16_t>(static_cast<uint8_t>(c1)) << 8);
     // KV streaming: mirror to the VRAM page only if the block is resident
-    const long long page = (long long) __ldg(table + pos_blk);
     if (page >= 0) {
         const long long row = (page * kv_heads + h) * page_size + pos_off;
         reinterpret_cast<uint16_t*>((is_v ? v_q : k_q) + row * head_dim + g * KV_Q8_GROUP)[t] = packed;
@@ -229,9 +207,9 @@ kv_append_q8_kernel(int8_t* __restrict__ k_q, int8_t* __restrict__ v_q,
     }
     if (hq != nullptr && hs != nullptr) {
         if (!host.cold.active()) {
-            kvq8_nt_store(reinterpret_cast<uint16_t*>(hq + host_row * head_dim + g * KV_Q8_GROUP) + t, packed);
+            kvq8_store_cached(reinterpret_cast<uint16_t*>(hq + host_row * head_dim + g * KV_Q8_GROUP) + t, packed);
         }
-        if (t == 0) kvq8_nt_store(hs + host_row * groups + g, sbits);
+        if (t == 0) kvq8_store_cached(hs + host_row * groups + g, sbits);
     }
 }
 
@@ -254,12 +232,20 @@ kv_append_q8_x4_kernel(int8_t* __restrict__ k_q, int8_t* __restrict__ v_q,
     }
     const long long pos = (long long) __ldg(step + kStepPos);
     if (pos < 0) return;
+    const bool is_v = MULTI ? (blockIdx.z & 1) == 1 : blockIdx.z == 1;
+    const bool ps4 = (page_size == 4);
+    const long long pos_blk = ps4 ? (pos >> 2) : (pos / page_size);
+    const long long pos_off = ps4 ? (pos & 3) : (pos % page_size);
+    const long long page = (long long) __ldg(table + pos_blk);
+    int8_t* const hq = is_v ? host.v_q : host.k_q;
+    uint16_t* const hs = is_v ? host.v_scale : host.k_scale;
+    const bool write_host = (hq != nullptr && (host.cold.active() || hs != nullptr));
+    if (page < 0 && !write_host) return;
     const int h = blockIdx.x;
     const int t = threadIdx.x;
     const int sub_g = t >> 4;          // 0 for lanes 0..15, 1 for lanes 16..31
     const int lane16 = t & 15;         // 0..15 within each 64-value group
     const int g = (blockIdx.y << 1) + sub_g;
-    const bool is_v = MULTI ? (blockIdx.z & 1) == 1 : blockIdx.z == 1;
     const int groups = head_dim / KV_Q8_GROUP;
     const float* src = is_v ? vcur : kcur;
     const size_t base = (size_t) h * head_dim + (size_t) g * KV_Q8_GROUP + (size_t) (lane16 << 2);
@@ -281,12 +267,7 @@ kv_append_q8_x4_kernel(int8_t* __restrict__ k_q, int8_t* __restrict__ v_q,
     int8_t c1 = quantize_q8_elem(x1, sf, valid_sf);
     int8_t c2 = quantize_q8_elem(x2, sf, valid_sf);
     int8_t c3 = quantize_q8_elem(x3, sf, valid_sf);
-    const bool ps4 = (page_size == 4);
-    const long long pos_blk = ps4 ? (pos >> 2) : (pos / page_size);
-    const long long pos_off = ps4 ? (pos & 3) : (pos % page_size);
     const long long host_row = (pos_blk * kv_heads + h) * page_size + pos_off;
-    int8_t* hq = is_v ? host.v_q : host.k_q;
-    uint16_t* hs = is_v ? host.v_scale : host.k_scale;
     if (host.cold.active() && hq != nullptr) {
         const uint64_t off = (uint64_t) host_row * head_dim + (uint64_t) g * KV_Q8_GROUP + (uint64_t) (lane16 << 2);
         if (host.cold.contains(off)) {
@@ -294,7 +275,7 @@ kv_append_q8_x4_kernel(int8_t* __restrict__ k_q, int8_t* __restrict__ v_q,
             const int n2 = kv_q4_nibble(c2), n3 = kv_q4_nibble(c3);
             const uint16_t pair2 = static_cast<uint16_t>(kv_q4_pair(n0, n1)) |
                                    static_cast<uint16_t>(static_cast<uint16_t>(kv_q4_pair(n2, n3)) << 8);
-            kvq8_nt_store(reinterpret_cast<uint16_t*>(reinterpret_cast<uint8_t*>(hq) + host.cold.offset(off)), pair2);
+            kvq8_store_cached(reinterpret_cast<uint16_t*>(reinterpret_cast<uint8_t*>(hq) + host.cold.offset(off)), pair2);
             c0 = kv_q4_expand(n0);
             c1 = kv_q4_expand(n1);
             c2 = kv_q4_expand(n2);
@@ -304,14 +285,13 @@ kv_append_q8_x4_kernel(int8_t* __restrict__ k_q, int8_t* __restrict__ v_q,
                                   (static_cast<uint32_t>(static_cast<uint8_t>(c1)) << 8) |
                                   (static_cast<uint32_t>(static_cast<uint8_t>(c2)) << 16) |
                                   (static_cast<uint32_t>(static_cast<uint8_t>(c3)) << 24);
-            kvq8_nt_store(reinterpret_cast<uint32_t*>(hq + host.cold.offset(off)), raw4);
+            kvq8_store_cached(reinterpret_cast<uint32_t*>(hq + host.cold.offset(off)), raw4);
         }
     }
     const uint32_t packed4 = static_cast<uint32_t>(static_cast<uint8_t>(c0)) |
                              (static_cast<uint32_t>(static_cast<uint8_t>(c1)) << 8) |
                              (static_cast<uint32_t>(static_cast<uint8_t>(c2)) << 16) |
                              (static_cast<uint32_t>(static_cast<uint8_t>(c3)) << 24);
-    const long long page = (long long) __ldg(table + pos_blk);
     if (page >= 0) {
         const long long row = (page * kv_heads + h) * page_size + pos_off;
         reinterpret_cast<uint32_t*>((is_v ? v_q : k_q) + row * head_dim + g * KV_Q8_GROUP)[lane16] = packed4;
@@ -319,9 +299,9 @@ kv_append_q8_x4_kernel(int8_t* __restrict__ k_q, int8_t* __restrict__ v_q,
     }
     if (hq != nullptr && hs != nullptr) {
         if (!host.cold.active()) {
-            kvq8_nt_store(reinterpret_cast<uint32_t*>(hq + host_row * head_dim + g * KV_Q8_GROUP) + lane16, packed4);
+            kvq8_store_cached(reinterpret_cast<uint32_t*>(hq + host_row * head_dim + g * KV_Q8_GROUP) + lane16, packed4);
         }
-        if (lane16 == 0) kvq8_nt_store(hs + host_row * groups + g, sbits);
+        if (lane16 == 0) kvq8_store_cached(hs + host_row * groups + g, sbits);
     }
 }
 
@@ -334,6 +314,7 @@ kv_gather_q8_kernel(const int8_t* __restrict__ k_q, const int8_t* __restrict__ v
                     const int32_t* __restrict__ step, int kv_heads, int head_dim, int page_size,
                     uint16_t* __restrict__ k_scratch, uint16_t* __restrict__ v_scratch) {
     const long long n_ids = (long long) __ldg(step + kStepWidth);
+    if (n_ids <= 0) return;
     const int per = head_dim / 4;
     const long long total = n_ids * kv_heads * per;
     const long long i = blockIdx.x * (long long) blockDim.x + threadIdx.x;
@@ -373,7 +354,7 @@ __device__ __forceinline__ uint32_t q8_pair_to_f16x2(const int8_t* c, float s) {
     return (uint32_t) f16_from_f32((float) c[0] * s) | ((uint32_t) f16_from_f32((float) c[1] * s) << 16);
 }
 
-// One thread = 8 consecutive values of one cell and head: 8-byte uint2 load (NT on cold KV) and 16-byte uint4 store.
+// One thread = 8 consecutive values of one cell and head: 8-byte uint2 load (MALL-preserving cached on gfx1101) and 16-byte uint4 store.
 // Bitwise identical to the 4-wide kernel: all 8 values share one 64-value group scale.
 template <bool NT_STREAM = false>
 __global__ void __launch_bounds__(256, 2)
@@ -383,6 +364,7 @@ kv_gather_q8_wide_kernel(const int8_t* __restrict__ k_q, const int8_t* __restric
                          const int32_t* __restrict__ step, int kv_heads, int head_dim, int page_size,
                          uint16_t* __restrict__ k_scratch, uint16_t* __restrict__ v_scratch) {
     const long long n_ids = (long long) __ldg(step + kStepWidth);
+    if (n_ids <= 0) return;
     const int per = head_dim / 8;
     const long long total = n_ids * kv_heads * per;
     const long long i = blockIdx.x * (long long) blockDim.x + threadIdx.x;
@@ -418,7 +400,7 @@ kv_gather_q8_wide_kernel(const int8_t* __restrict__ k_q, const int8_t* __restric
 }
 
 // R37 Lane 08: One thread = 16 consecutive values of one cell and head:
-// single 16-byte uint4 load (global_load_b128, NT on cold KV) + two 16-byte uint4 stores (global_store_b128).
+// single 16-byte uint4 load (global_load_b128, MALL-preserving cached on gfx1101) + two 16-byte uint4 stores (global_store_b128).
 // Cuts ids/table/scale loads and launched blocks by 4x vs 4-wide (2x vs 8-wide); bit-exact Delta-KLD = 0.0.
 template <bool NT_STREAM = false>
 __global__ void __launch_bounds__(256, 2)
@@ -428,6 +410,7 @@ kv_gather_q8_x16_kernel(const int8_t* __restrict__ k_q, const int8_t* __restrict
                         const int32_t* __restrict__ step, int kv_heads, int head_dim, int page_size,
                         uint16_t* __restrict__ k_scratch, uint16_t* __restrict__ v_scratch) {
     const long long n_ids = (long long) __ldg(step + kStepWidth);
+    if (n_ids <= 0) return;
     const int per = head_dim / 16;
     const long long total = n_ids * kv_heads * per;
     const long long i = blockIdx.x * (long long) blockDim.x + threadIdx.x;

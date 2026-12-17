@@ -233,15 +233,16 @@ kv_append_q4_kernel(uint8_t* __restrict__ k_q4, uint8_t* __restrict__ v_q4,
     const bool is_v = v_only || ((blockIdx.z % (unsigned) planes) == 1u);
     const long long pos = (long long) __ldg(step + (long long) step_idx * step_stride + kStepPos);
     if (pos < 0) return;
+    long long pg_idx, pg_off, page;
+    q4_page_loc(pos, page_size, table, pg_idx, pg_off, page);
+    uint8_t* const hq4 = is_v ? host.v_q4 : host.k_q4;
+    if (page < 0 && hq4 == nullptr) return;
     const int h = blockIdx.x, b = blockIdx.y, t = threadIdx.x;
     const float* src = is_v ? vcur : kcur;
     const float x = __ldg(src + (long long) step_idx * kv_heads * head_dim + h * head_dim + b * QK4_0 + t);
     uint8_t byte;
     const uint16_t d = use_tq4 ? q4_tq4_group(x, byte) : q4_group(x, byte);
-    long long pg_idx, pg_off, page;
-    q4_page_loc(pos, page_size, table, pg_idx, pg_off, page);
     if (page >= 0) q4_store(is_v ? v_q4 : k_q4, (page * kv_heads + h) * page_size + pg_off, b, t, d, byte);
-    uint8_t* const hq4 = is_v ? host.v_q4 : host.k_q4;
     if (hq4 != nullptr) q4_store(hq4, (pg_idx * kv_heads + h) * page_size + pg_off, b, t, d, byte);
 }
 
@@ -255,18 +256,19 @@ kv_append_q4_batch_kernel(uint8_t* __restrict__ k_q4, uint8_t* __restrict__ v_q4
     const long long t = blockIdx.x;
     const long long pos = pos0 + t;
     if (pos < 0) return;
-    const int h = blockIdx.y, b = blockIdx.z, th = threadIdx.x;
     const bool is_v = is_v_grid != 0;
+    long long pg_idx, pg_off, page;
+    q4_page_loc(pos, page_size, table, pg_idx, pg_off, page);
+    uint8_t* const hq4 = is_v ? host.v_q4 : host.k_q4;
+    uint8_t* const sq4 = is_v ? stage.v_q4 : stage.k_q4;
+    if (page < 0 && hq4 == nullptr && sq4 == nullptr) return;
+    const int h = blockIdx.y, b = blockIdx.z, th = threadIdx.x;
     const float* src = is_v ? V : K;
     const float x = __ldg(src + t * (kv_heads * head_dim) + h * head_dim + b * QK4_0 + th);
     uint8_t byte;
     const uint16_t d = use_tq4 ? q4_tq4_group(x, byte) : q4_group(x, byte);
-    long long pg_idx, pg_off, page;
-    q4_page_loc(pos, page_size, table, pg_idx, pg_off, page);
     const long long row_id = (pg_idx * kv_heads + h) * page_size + pg_off;
     if (page >= 0) q4_store(is_v ? v_q4 : k_q4, (page * kv_heads + h) * page_size + pg_off, b, th, d, byte);
-    uint8_t* const hq4 = is_v ? host.v_q4 : host.k_q4;
-    uint8_t* const sq4 = is_v ? stage.v_q4 : stage.k_q4;
     if (hq4 != nullptr) q4_store(hq4, row_id, b, th, d, byte);
     if (sq4 != nullptr) q4_store(sq4, row_id, b, th, d, byte);
 }
@@ -279,6 +281,7 @@ kv_gather_q4_kernel(const uint8_t* __restrict__ k_q4, const uint8_t* __restrict_
                     const int32_t* __restrict__ step, int kv_heads, int head_dim, int page_size,
                     uint16_t* __restrict__ k_scratch, uint16_t* __restrict__ v_scratch, bool use_tq4_v) {
     const long long n_ids = (long long) __ldg(step + kStepWidth);
+    if (n_ids <= 0) return;
     const int blocks_per_head = head_dim / QK4_0;                        // 8
     const int bytes_per_head = blocks_per_head * (int) sizeof(block_q4_0);    // 144
     const long long total_blocks = n_ids * kv_heads * blocks_per_head;

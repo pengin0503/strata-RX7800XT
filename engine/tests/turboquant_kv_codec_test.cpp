@@ -482,6 +482,184 @@ void test_adversarial_regressions() {
         "dequant_v_packed rejects Inf overflow with inverse_rotate=false");
 }
 
+
+void test_simd_vs_scalar_parity() {
+  const TurboQuantSimdIsa isa = detect_turboquant_simd_isa();
+  std::cout << "[INFO] Detected host SIMD ISA: "
+            << (isa == TurboQuantSimdIsa::AVX512F ? "AVX-512F"
+                : (isa == TurboQuantSimdIsa::AVX2_FMA ? "AVX2+FMA" : "SCALAR"))
+            << "\n";
+
+  std::mt19937 rng(20261217u);
+  std::normal_distribution<float> dist(0.0f, 1.5f);
+
+  for (int dim : {64, 128, 256}) {
+    std::vector<float> orig(static_cast<std::size_t>(dim));
+    for (float& v : orig) v = dist(rng);
+
+    std::vector<float> ref_fwht = orig;
+    check(fwht_inplace_scalar(ref_fwht.data(), dim),
+          "fwht_inplace_scalar succeeds for dim=" + std::to_string(dim));
+
+    std::vector<float> disp_fwht = orig;
+    check(fwht_inplace(disp_fwht.data(), dim),
+          "fwht_inplace dispatched succeeds for dim=" + std::to_string(dim));
+
+    float max_disp_diff = 0.0f;
+    for (int i = 0; i < dim; ++i) {
+      max_disp_diff = std::max(max_disp_diff,
+                               std::fabs(ref_fwht[static_cast<std::size_t>(i)] -
+                                         disp_fwht[static_cast<std::size_t>(i)]));
+    }
+    check(max_disp_diff <= 1e-6f,
+          "Dispatched FWHT vs scalar parity <= 1e-6 for dim=" + std::to_string(dim) +
+              " (got " + std::to_string(max_disp_diff) + ")");
+
+    // Involution on dispatched path
+    std::vector<float> inv_fwht = disp_fwht;
+    check(fwht_inplace(inv_fwht.data(), dim),
+          "Second dispatched FWHT succeeds for dim=" + std::to_string(dim));
+    float max_inv_diff = 0.0f;
+    for (int i = 0; i < dim; ++i) {
+      max_inv_diff = std::max(max_inv_diff,
+                              std::fabs(inv_fwht[static_cast<std::size_t>(i)] -
+                                        orig[static_cast<std::size_t>(i)]));
+    }
+    check(max_inv_diff <= 1e-5f,
+          "Dispatched FWHT involution FWHT(FWHT(x)) == x for dim=" + std::to_string(dim));
+
+#if STRATA_TQ_X86_SIMD
+    if (isa == TurboQuantSimdIsa::AVX2_FMA || isa == TurboQuantSimdIsa::AVX512F) {
+      // Explicitly test AVX2+FMA fast paths
+      std::vector<float> avx2_fwht = orig;
+      check(fwht_inplace_avx2(avx2_fwht.data(), dim),
+            "fwht_inplace_avx2 succeeds for dim=" + std::to_string(dim));
+      float d_avx2 = 0.0f;
+      for (int i = 0; i < dim; ++i) {
+        d_avx2 = std::max(d_avx2, std::fabs(ref_fwht[static_cast<std::size_t>(i)] -
+                                            avx2_fwht[static_cast<std::size_t>(i)]));
+      }
+      check(d_avx2 <= 1e-6f, "AVX2 FWHT vs scalar <= 1e-6 for dim=" + std::to_string(dim));
+
+      // Lloyd-Max 3-bit & 4-bit quant/dequant parity (AVX2 vs scalar)
+      std::vector<uint8_t> idx3_s(static_cast<std::size_t>(dim)), idx3_a2(static_cast<std::size_t>(dim));
+      std::vector<uint8_t> idx4_s(static_cast<std::size_t>(dim)), idx4_a2(static_cast<std::size_t>(dim));
+      quantize_lloyd_3bit_block_scalar(orig.data(), 0.75f, idx3_s.data(), dim);
+      quantize_lloyd_3bit_block_avx2(orig.data(), 0.75f, idx3_a2.data(), dim);
+      quantize_lloyd_4bit_block_scalar(orig.data(), 0.75f, idx4_s.data(), dim);
+      quantize_lloyd_4bit_block_avx2(orig.data(), 0.75f, idx4_a2.data(), dim);
+      check(idx3_s == idx3_a2, "AVX2 3-bit Lloyd-Max indices exact match for dim=" + std::to_string(dim));
+      check(idx4_s == idx4_a2, "AVX2 4-bit Lloyd-Max indices exact match for dim=" + std::to_string(dim));
+
+      std::vector<float> dq3_s(static_cast<std::size_t>(dim)), dq3_a2(static_cast<std::size_t>(dim));
+      std::vector<float> dq4_s(static_cast<std::size_t>(dim)), dq4_a2(static_cast<std::size_t>(dim));
+      dequant_lloyd_3bit_block_scalar(idx3_s.data(), 1.33f, dq3_s.data(), dim);
+      dequant_lloyd_3bit_block_avx2(idx3_s.data(), 1.33f, dq3_a2.data(), dim);
+      dequant_lloyd_4bit_block_scalar(idx4_s.data(), 1.33f, dq4_s.data(), dim);
+      dequant_lloyd_4bit_block_avx2(idx4_s.data(), 1.33f, dq4_a2.data(), dim);
+      float dq3_diff = 0.0f, dq4_diff = 0.0f;
+      for (int i = 0; i < dim; ++i) {
+        dq3_diff = std::max(dq3_diff, std::fabs(dq3_s[static_cast<std::size_t>(i)] - dq3_a2[static_cast<std::size_t>(i)]));
+        dq4_diff = std::max(dq4_diff, std::fabs(dq4_s[static_cast<std::size_t>(i)] - dq4_a2[static_cast<std::size_t>(i)]));
+      }
+      check(dq3_diff <= 1e-6f && dq4_diff <= 1e-6f,
+            "AVX2 3/4-bit Lloyd-Max dequant <= 1e-6 for dim=" + std::to_string(dim));
+
+      // QJL sign-packing & 1-bit residual inner-product parity (AVX2 vs scalar)
+      std::vector<uint8_t> sgn_s(static_cast<std::size_t>(dim / 8)), sgn_a2(static_cast<std::size_t>(dim / 8));
+      qjl_pack_signs_scalar(orig.data(), sgn_s.data(), dim);
+      qjl_pack_signs_avx2(orig.data(), sgn_a2.data(), dim);
+      check(sgn_s == sgn_a2, "AVX2 qjl_pack_signs exact match for dim=" + std::to_string(dim));
+
+      const float qjl_s = dot_qjl_1bit_residual_scalar(ref_fwht.data(), sgn_s.data(), 2.5f, dim);
+      const float qjl_a2 = dot_qjl_1bit_residual_avx2(ref_fwht.data(), sgn_s.data(), 2.5f, dim);
+      check(std::fabs(qjl_s - qjl_a2) <= 1e-6f * (std::fabs(qjl_s) + 1.0f),
+            "AVX2 dot_qjl_1bit_residual <= 1e-6 parity for dim=" + std::to_string(dim));
+    }
+
+    if (isa == TurboQuantSimdIsa::AVX512F) {
+      std::vector<float> avx512_fwht = orig;
+      check(fwht_inplace_avx512f(avx512_fwht.data(), dim),
+            "fwht_inplace_avx512f succeeds for dim=" + std::to_string(dim));
+      float d_512 = 0.0f;
+      for (int i = 0; i < dim; ++i) {
+        d_512 = std::max(d_512, std::fabs(ref_fwht[static_cast<std::size_t>(i)] -
+                                          avx512_fwht[static_cast<std::size_t>(i)]));
+      }
+      check(d_512 <= 1e-6f, "AVX-512F FWHT vs scalar <= 1e-6 for dim=" + std::to_string(dim));
+
+      std::vector<uint8_t> idx3_s(static_cast<std::size_t>(dim)), idx3_512(static_cast<std::size_t>(dim));
+      std::vector<uint8_t> idx4_s(static_cast<std::size_t>(dim)), idx4_512(static_cast<std::size_t>(dim));
+      quantize_lloyd_3bit_block_scalar(orig.data(), 0.75f, idx3_s.data(), dim);
+      quantize_lloyd_3bit_block_avx512f(orig.data(), 0.75f, idx3_512.data(), dim);
+      quantize_lloyd_4bit_block_scalar(orig.data(), 0.75f, idx4_s.data(), dim);
+      quantize_lloyd_4bit_block_avx512f(orig.data(), 0.75f, idx4_512.data(), dim);
+      check(idx3_s == idx3_512, "AVX-512F 3-bit Lloyd-Max indices exact match for dim=" + std::to_string(dim));
+      check(idx4_s == idx4_512, "AVX-512F 4-bit Lloyd-Max indices exact match for dim=" + std::to_string(dim));
+
+      std::vector<float> dq3_s(static_cast<std::size_t>(dim)), dq3_512(static_cast<std::size_t>(dim));
+      std::vector<float> dq4_s(static_cast<std::size_t>(dim)), dq4_512(static_cast<std::size_t>(dim));
+      dequant_lloyd_3bit_block_scalar(idx3_s.data(), 1.33f, dq3_s.data(), dim);
+      dequant_lloyd_3bit_block_avx512f(idx3_s.data(), 1.33f, dq3_512.data(), dim);
+      dequant_lloyd_4bit_block_scalar(idx4_s.data(), 1.33f, dq4_s.data(), dim);
+      dequant_lloyd_4bit_block_avx512f(idx4_s.data(), 1.33f, dq4_512.data(), dim);
+      float dq3_diff = 0.0f, dq4_diff = 0.0f;
+      for (int i = 0; i < dim; ++i) {
+        dq3_diff = std::max(dq3_diff, std::fabs(dq3_s[static_cast<std::size_t>(i)] - dq3_512[static_cast<std::size_t>(i)]));
+        dq4_diff = std::max(dq4_diff, std::fabs(dq4_s[static_cast<std::size_t>(i)] - dq4_512[static_cast<std::size_t>(i)]));
+      }
+      check(dq3_diff <= 1e-6f && dq4_diff <= 1e-6f,
+            "AVX-512F 3/4-bit Lloyd-Max dequant <= 1e-6 for dim=" + std::to_string(dim));
+
+      std::vector<uint8_t> sgn_s(static_cast<std::size_t>(dim / 8)), sgn_512(static_cast<std::size_t>(dim / 8));
+      qjl_pack_signs_scalar(orig.data(), sgn_s.data(), dim);
+      qjl_pack_signs_avx512f(orig.data(), sgn_512.data(), dim);
+      check(sgn_s == sgn_512, "AVX-512F qjl_pack_signs exact match for dim=" + std::to_string(dim));
+
+      const float qjl_s = dot_qjl_1bit_residual_scalar(ref_fwht.data(), sgn_s.data(), 2.5f, dim);
+      const float qjl_512 = dot_qjl_1bit_residual_avx512f(ref_fwht.data(), sgn_s.data(), 2.5f, dim);
+      check(std::fabs(qjl_s - qjl_512) <= 1e-6f * (std::fabs(qjl_s) + 1.0f),
+            "AVX-512F dot_qjl_1bit_residual <= 1e-6 parity for dim=" + std::to_string(dim));
+    }
+#endif
+  }
+}
+
+void test_qjl_unbiased_inner_product_all_dims() {
+  std::mt19937 rng(780047u);
+  std::normal_distribution<float> dist(0.0f, 1.0f);
+  constexpr int kPairs = 500;
+
+  for (int dim : {64, 128, 256}) {
+    double sum_true = 0.0, sum_tq = 0.0, sum_mse = 0.0;
+    for (int p = 0; p < kPairs; ++p) {
+      std::vector<float> q(static_cast<std::size_t>(dim));
+      std::vector<float> k(static_cast<std::size_t>(dim));
+      for (int i = 0; i < dim; ++i) {
+        q[static_cast<std::size_t>(i)] = dist(rng);
+        k[static_cast<std::size_t>(i)] = 0.7f * q[static_cast<std::size_t>(i)] + 0.7141428f * dist(rng);
+      }
+      PreparedQueryTurboQuant pq{};
+      QuantizedKeyTurboQuant3Qjl qk{};
+      if (!prepare_query_turboquant(q.data(), dim, pq) ||
+          !quantize_k_turboquant_3bit_qjl(k.data(), dim, qk)) {
+        check(false, "TurboQuant 3-bit+QJL prepare/quantize failed");
+        return;
+      }
+      sum_true += dot_f32(q, k);
+      sum_tq += static_cast<double>(dot_turboquant_3bit_qjl_unbiased(pq, qk));
+      sum_mse += static_cast<double>(dot_turboquant_3bit_mse_only(pq, qk));
+    }
+    const double rel_bias_tq = (sum_tq - sum_true) / sum_true;
+    const double rel_bias_mse = (sum_mse - sum_true) / sum_true;
+    check(std::fabs(rel_bias_tq) < 0.02,
+          "QJL 1-bit residual unbiased estimator rel_bias < 2% for dim=" + std::to_string(dim) +
+              " (got " + std::to_string(rel_bias_tq * 100.0) + "%)");
+    check(std::fabs(rel_bias_tq) < std::fabs(rel_bias_mse),
+          "QJL residual reduces shrinkage bias vs 3-bit MSE-only for dim=" + std::to_string(dim));
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -494,6 +672,8 @@ int main() {
   test_value_lloyd_max_3bit_and_4bit();
   test_attention_sink_tier_policy_and_compression_ratio();
   test_adversarial_regressions();
+  test_simd_vs_scalar_parity();
+  test_qjl_unbiased_inner_product_all_dims();
 
   std::cout << "\nSummary: PASSED=" << g_passed << " FAILED=" << g_failed << "\n";
   return (g_failed == 0) ? 0 : 1;

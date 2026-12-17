@@ -73,66 +73,11 @@ __device__ __forceinline__ int q4_dp4a(int a, int b, int c) {
 __device__ __forceinline__ float warp_sum(float v) { return strata::core::wave32_reduce_sum_f32(v); }
 __device__ __forceinline__ float warp_max(float v) { return strata::core::wave32_reduce_max_f32(v); }
 __device__ __forceinline__ uint32_t ld16(const uint8_t* p) { return *reinterpret_cast<const uint16_t*>(p); }
-#if defined(__HIP_PLATFORM_AMD__) && defined(__HIP_DEVICE_COMPILE__)
-// Non-temporal streaming loads for cold expert weight payloads on gfx1101 (preserves 64 MiB MALL for activations/scales/KV).
-__device__ __forceinline__ uint32_t q4_nt_u8(const uint8_t* p) {
-    return static_cast<uint32_t>(__builtin_nontemporal_load(p));
+// Early-skip predicate for invalid (eid < 0) or zero-weight (w == 0.0f) routed expert slots.
+// Preserves NaN weights (NaN != 0.0f is true) and skips both +0.0f and -0.0f bit-exactly.
+__device__ __forceinline__ bool q4_moe_slot_active(int eid, const float* weights, int slot) {
+    return (eid >= 0) && (!weights || weights[slot] != 0.0f);
 }
-__device__ __forceinline__ uint32_t q4_nt_u16(const uint8_t* p) {
-    return static_cast<uint32_t>(__builtin_nontemporal_load(reinterpret_cast<const uint16_t*>(p)));
-}
-__device__ __forceinline__ uint32_t q4_nt_u32(const uint8_t* p) {
-    return __builtin_nontemporal_load(reinterpret_cast<const uint32_t*>(p));
-}
-template <int C>
-__device__ __forceinline__ void q4_nt_load_w8(const uint8_t* pl, int idx0, uint32_t& w0, uint32_t& w1) {
-    if constexpr (C == 8) {
-        const uintptr_t a = reinterpret_cast<uintptr_t>(pl + idx0);
-        if (a & 2u) {
-            const uint32_t lo16 = q4_nt_u16(pl + idx0);
-            const uint32_t mid32 = q4_nt_u32(pl + idx0 + 2);
-            const uint32_t hi16 = q4_nt_u16(pl + idx0 + 6);
-            w0 = lo16 | (mid32 << 16);
-            w1 = (mid32 >> 16) | (hi16 << 16);
-        } else {
-            w0 = q4_nt_u32(pl + idx0);
-            w1 = q4_nt_u32(pl + idx0 + 4);
-        }
-    } else if constexpr (C == 2 || C == 3) {
-        const int nb2 = idx0 >> 2;
-        const uint32_t c01 = q4_nt_u16(pl + nb2);
-        const uint32_t c0 = c01 & 0xFFu, c1 = c01 >> 8;
-        uint32_t a = (c0 & 3u) | (((c0 >> 2) & 3u) << 8) | (((c0 >> 4) & 3u) << 16) | (((c0 >> 6) & 3u) << 24);
-        uint32_t b = (c1 & 3u) | (((c1 >> 2) & 3u) << 8) | (((c1 >> 4) & 3u) << 16) | (((c1 >> 6) & 3u) << 24);
-        if constexpr (C == 3) {
-            const uint32_t hb = q4_nt_u8(pl + 64 + (idx0 >> 3));
-            a |= ((hb & 1u) << 2) | (((hb >> 1) & 1u) << 10) | (((hb >> 2) & 1u) << 18) | (((hb >> 3) & 1u) << 26);
-            b |= (((hb >> 4) & 1u) << 2) | (((hb >> 5) & 1u) << 10) | (((hb >> 6) & 1u) << 18) | (((hb >> 7) & 1u) << 26);
-        }
-        w0 = a;
-        w1 = b;
-    } else {
-        const int nb = idx0 >> 1;
-        const uint32_t b01 = q4_nt_u16(pl + nb);
-        const uint32_t b23 = q4_nt_u16(pl + nb + 2);
-        const uint32_t b0 = b01 & 0xFFu, b1 = b01 >> 8, b2 = b23 & 0xFFu, b3 = b23 >> 8;
-        uint32_t a = (b0 & 0xFu) | ((b0 >> 4) << 8) | ((b1 & 0xFu) << 16) | ((b1 >> 4) << 24);
-        uint32_t b = (b2 & 0xFu) | ((b2 >> 4) << 8) | ((b3 & 0xFu) << 16) | ((b3 >> 4) << 24);
-        if constexpr (C == 5) {
-            const uint32_t hb = q4_nt_u8(pl + 128 + (idx0 >> 3));
-            a |= ((hb & 1u) << 4) | (((hb >> 1) & 1u) << 12) | (((hb >> 2) & 1u) << 20) | (((hb >> 3) & 1u) << 28);
-            b |= (((hb >> 4) & 1u) << 4) | (((hb >> 5) & 1u) << 12) | (((hb >> 6) & 1u) << 20) | (((hb >> 7) & 1u) << 28);
-        } else if constexpr (C == 6) {
-            const uint32_t h01 = q4_nt_u16(pl + 128 + (idx0 >> 2));
-            const uint32_t h0 = h01 & 0xFFu, h1 = h01 >> 8;
-            a |= ((h0 & 3u) << 4) | (((h0 >> 2) & 3u) << 12) | (((h0 >> 4) & 3u) << 20) | (((h0 >> 6) & 3u) << 28);
-            b |= ((h1 & 3u) << 4) | (((h1 >> 2) & 3u) << 12) | (((h1 >> 4) & 3u) << 20) | (((h1 >> 6) & 3u) << 28);
-        }
-        w0 = a;
-        w1 = b;
-    }
-}
-#endif
 __device__ __forceinline__ uint32_t swar_sub4(uint32_t x, uint32_t y) {   // per-byte x - y modulo 256
     return ((x | 0x80808080u) - (y & 0x7F7F7F7Fu)) ^ ((x ^ ~y) & 0x80808080u);
 }
@@ -195,11 +140,7 @@ __device__ __forceinline__ void fill_tab(uint32_t* s_tab, const uint32_t* e8p, i
 template <int C>
 __device__ __forceinline__ void unpack8(const uint8_t* blk, int lane, const uint32_t* tab, uint32_t& w0, uint32_t& w1) {
     if constexpr (C == 7) {
-#if defined(__HIP_PLATFORM_AMD__) && defined(__HIP_DEVICE_COMPILE__)
-        const uint32_t v = q4_nt_u16(blk + 6 + 2 * lane);
-#else
         const uint32_t v = ld16(blk + 6 + 2 * lane);
-#endif
         const uint32_t idx = v & 0xFFu, sg = v >> 8;
         const uint32_t m0 = tab[idx * 2], m1 = tab[idx * 2 + 1];
         const uint32_t n0 = (((sg & 15u) * 0x00204081u) & 0x01010101u) * 255u;
@@ -209,13 +150,7 @@ __device__ __forceinline__ void unpack8(const uint8_t* blk, int lane, const uint
     } else if constexpr (C == 1) {
         const uint8_t* pl = blk + 6;
         const int p = 8 * lane, k0 = p / 5, o = p - 5 * k0;   // weights p .. p+7 sit in payload bytes k0 .. k0+2, starting at trit o of byte k0
-#if defined(__HIP_PLATFORM_AMD__) && defined(__HIP_DEVICE_COMPILE__)
-        const int b0 = static_cast<int>(q4_nt_u8(pl + k0));
-        const int b1 = static_cast<int>(q4_nt_u8(pl + k0 + 1));
-        const int b2 = static_cast<int>(q4_nt_u8(pl + k0 + 2));
-#else
         const int b0 = pl[k0], b1 = pl[k0 + 1], b2 = pl[k0 + 2];
-#endif
         const uint64_t u0 = static_cast<uint64_t>(tab[2 * b0]) | (static_cast<uint64_t>(tab[2 * b0 + 1]) << 32);
         const uint64_t u1 = static_cast<uint64_t>(tab[2 * b1]) | (static_cast<uint64_t>(tab[2 * b1 + 1]) << 32);
         const uint64_t u2 = static_cast<uint64_t>(tab[2 * b2]) | (static_cast<uint64_t>(tab[2 * b2 + 1]) << 32);
@@ -225,14 +160,10 @@ __device__ __forceinline__ void unpack8(const uint8_t* blk, int lane, const uint
         w0 = static_cast<uint32_t>(win);
         w1 = static_cast<uint32_t>(win >> 32);
     } else {
-#if defined(__HIP_PLATFORM_AMD__) && defined(__HIP_DEVICE_COMPILE__)
-        q4_nt_load_w8<C>(blk + 6, 8 * lane, w0, w1);
-#else
         uint32_t w[2];
         dk::load_w8<C>(blk + 6, 8 * lane, w);
         w0 = w[0];
         w1 = w[1];
-#endif
     }
 }
 
@@ -325,10 +256,13 @@ __device__ __forceinline__ void row_dot(const uint8_t* const (&rowp)[RB], int ns
 // DN = false: gu[p][r] = W_gu(row r) . act[token], rows = 2I, K = D;  DN = true: ye[p][r] = W_dn(row r) . act[p], rows = D, K = I
 template <bool DN, bool Q8>
 __global__ void Q4_MOE_LB_GEMV k_gemv(const uint8_t* __restrict__ sec4, const ExpertDesc* __restrict__ desc, int layer_base, const int* __restrict__ idx, int top_k, int rows, int K, int I,
-                                              const void* __restrict__ act, float* __restrict__ out, const uint8_t* const* __restrict__ slab_ptrs, const uint32_t* __restrict__ e8p) {
-    __shared__ __align__(16) uint32_t s_tab[512];
+                                              const void* __restrict__ act, float* __restrict__ out, const uint8_t* const* __restrict__ slab_ptrs, const uint32_t* __restrict__ e8p,
+                                              const float* __restrict__ weights = nullptr) {
+    __shared__ alignas(16) uint32_t s_tab[512];
     const int p = blockIdx.y, lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
-    const int e = layer_base + idx[p];
+    const int eid = idx[p];
+    if (!q4_moe_slot_active(eid, weights, p)) return;   // invalid or zero-weight expert slot; uniform for the block
+    const int e = layer_base + eid;
     const ExpertDesc d = desc[e];
     const uint8_t* slab = slab_ptrs ? slab_ptrs[e] : sec4 + d.off;
     if (!slab) return;   // another pass of the layer (tiering); uniform for the block
@@ -340,6 +274,7 @@ __global__ void Q4_MOE_LB_GEMV k_gemv(const uint8_t* __restrict__ sec4, const Ex
     dispatch_code(code, [&](auto cc) {
         constexpr int C = decltype(cc)::value;
         fill_tab<C>(s_tab, e8p, threadIdx.x, blockDim.x);
+        if (row0 >= rows) return;   // tail warp past output rows; skip redundant weight loads and GEMV
         const int nsb = K >> 8;
         const uint8_t* rp[kRB];
 #pragma unroll
@@ -376,9 +311,12 @@ __global__ void Q4_MOE_LB_GEMV k_gemv(const uint8_t* __restrict__ sec4, const Ex
 // pair p: a = swiglu(gu[p]) / S_xd[e] -> FWHT-128 -> Q8_1 (or float).  grid P, block (I / 128) * 32
 template <bool Q8>
 __global__ void __launch_bounds__(1024, 1) k_act(const uint8_t* __restrict__ sec4, const ExpertDesc* __restrict__ desc, int layer_base, const int* __restrict__ idx, const float* __restrict__ gu, int I, float lim, int post_silu,
-                      void* __restrict__ out, const uint8_t* const* __restrict__ slab_ptrs) {
+                      void* __restrict__ out, const uint8_t* const* __restrict__ slab_ptrs, const float* __restrict__ weights = nullptr) {
     const int p = blockIdx.x, lane = threadIdx.x & 31, b = threadIdx.x >> 5;
-    const uint8_t* slab = slab_ptrs ? slab_ptrs[layer_base + idx[p]] : sec4 + desc[layer_base + idx[p]].off;
+    const int eid = idx[p];
+    if (!q4_moe_slot_active(eid, weights, p)) return;   // invalid or zero-weight expert slot; uniform for the block
+    const int e = layer_base + eid;
+    const uint8_t* slab = slab_ptrs ? slab_ptrs[e] : sec4 + desc[e].off;
     if (!slab) return;
     const __half* sxd = reinterpret_cast<const __half*>(slab);
     const float* g = gu + static_cast<size_t>(p) * 2 * I;
@@ -419,10 +357,10 @@ __device__ __forceinline__ void ensure_tab(int& kind, uint32_t* s_tab, const uin
 
 __global__ void Q4_MOE_LB_FUSED k_fused(const uint8_t* __restrict__ sec4, const ExpertDesc* __restrict__ desc, int layer_base, const int* __restrict__ idx, int top_k, int D, int I,
                                                const float* __restrict__ act_in, float lim, int post_silu, float* gu, float* __restrict__ ye, int* ctr, const uint8_t* const* __restrict__ slab_ptrs,
-                                               const uint32_t* __restrict__ e8p) {
-    __shared__ __align__(16) float act_s[1024];
-    __shared__ __align__(16) uint32_t s_tab[512];
-    __shared__ __align__(16) int s_unit[2];
+                                               const uint32_t* __restrict__ e8p, const float* __restrict__ weights = nullptr) {
+    __shared__ alignas(16) float act_s[1024];
+    __shared__ alignas(16) uint32_t s_tab[512];
+    __shared__ alignas(16) int s_unit[2];
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, nw = blockDim.x >> 5, nt = blockDim.x;
     const int per_unit = nw * kFRB;
     const int rows1 = 2 * I, u1 = (rows1 + per_unit - 1) / per_unit, u2 = (D + per_unit - 1) / per_unit;
@@ -436,53 +374,64 @@ __global__ void Q4_MOE_LB_FUSED k_fused(const uint8_t* __restrict__ sec4, const 
         if (u >= n1 + n2) break;
         if (u < n1) {   // gate/up rows of expert slot p
             const int p = u / u1, rbase = ((u % u1) * nw + warp) * kFRB;
-            const ExpertDesc d = desc[layer_base + idx[p]];
-            const uint8_t* slab = slab_ptrs ? slab_ptrs[layer_base + idx[p]] : sec4 + d.off;
+            const int eid = idx[p];
+            const uint8_t* slab = nullptr;
+            ExpertDesc d{};
+            if (q4_moe_slot_active(eid, weights, p)) {
+                const int e = layer_base + eid;
+                d = desc[e];
+                slab = slab_ptrs ? slab_ptrs[e] : sec4 + d.off;
+            }
             if (slab) {
                 dispatch_code(d.gu_code, [&](auto cc) {
                     constexpr int C = decltype(cc)::value;
                     ensure_tab<C>(tab_kind, s_tab, e8p, tid, nt);
-                    const int nsb = D >> 8;
-                    const uint8_t* rp[kFRB];
+                    if (rbase < rows1) {
+                        const int nsb = D >> 8;
+                        const uint8_t* rp[kFRB];
 #pragma unroll
-                    for (int r = 0; r < kFRB; ++r) rp[r] = slab + 2 * I + static_cast<size_t>(min(rbase + r, rows1 - 1)) * nsb * sb_bytes(C);
-                    float acc[kFRB][1];
-                    const void* ap[1] = {act_in};
-                    row_dot<C, false, kFRB, 1>(rp, nsb, ap, 1, lane, s_tab, acc);
-                    if (lane == 0) {
-                        if constexpr (kFRB == 4) {
-                            if (rbase + 3 < rows1) {
-                                *reinterpret_cast<float4*>(gu + static_cast<size_t>(p) * rows1 + rbase) = make_float4(acc[0][0], acc[1][0], acc[2][0], acc[3][0]);
+                        for (int r = 0; r < kFRB; ++r) rp[r] = slab + 2 * I + static_cast<size_t>(min(rbase + r, rows1 - 1)) * nsb * sb_bytes(C);
+                        float acc[kFRB][1];
+                        const void* ap[1] = {act_in};
+                        row_dot<C, false, kFRB, 1>(rp, nsb, ap, 1, lane, s_tab, acc);
+                        if (lane == 0) {
+                            if constexpr (kFRB == 4) {
+                                if (rbase + 3 < rows1) {
+                                    *reinterpret_cast<float4*>(gu + static_cast<size_t>(p) * rows1 + rbase) = make_float4(acc[0][0], acc[1][0], acc[2][0], acc[3][0]);
+                                } else {
+#pragma unroll
+                                    for (int r = 0; r < kFRB; ++r)
+                                        if (rbase + r < rows1) gu[static_cast<size_t>(p) * rows1 + rbase + r] = acc[r][0];
+                                }
+                            } else if constexpr (kFRB == 2) {
+                                if (rbase + 1 < rows1) {
+                                    *reinterpret_cast<float2*>(gu + static_cast<size_t>(p) * rows1 + rbase) = make_float2(acc[0][0], acc[1][0]);
+                                } else {
+#pragma unroll
+                                    for (int r = 0; r < kFRB; ++r)
+                                        if (rbase + r < rows1) gu[static_cast<size_t>(p) * rows1 + rbase + r] = acc[r][0];
+                                }
                             } else {
 #pragma unroll
                                 for (int r = 0; r < kFRB; ++r)
                                     if (rbase + r < rows1) gu[static_cast<size_t>(p) * rows1 + rbase + r] = acc[r][0];
                             }
-                        } else if constexpr (kFRB == 2) {
-                            if (rbase + 1 < rows1) {
-                                *reinterpret_cast<float2*>(gu + static_cast<size_t>(p) * rows1 + rbase) = make_float2(acc[0][0], acc[1][0]);
-                            } else {
-#pragma unroll
-                                for (int r = 0; r < kFRB; ++r)
-                                    if (rbase + r < rows1) gu[static_cast<size_t>(p) * rows1 + rbase + r] = acc[r][0];
-                            }
-                        } else {
-#pragma unroll
-                            for (int r = 0; r < kFRB; ++r)
-                                if (rbase + r < rows1) gu[static_cast<size_t>(p) * rows1 + rbase + r] = acc[r][0];
                         }
                     }
                 });
             }
             __syncthreads();
             if (tid == 0) {
-                __threadfence();
+                if (slab) __threadfence();
                 atomicAdd(&ctr[2 + p], 1);
             }
         } else {   // down rows of expert slot p
             const int v = u - n1, p = v / u2, rbase = ((v % u2) * nw + warp) * kFRB;
-            const ExpertDesc d = desc[layer_base + idx[p]];
-            const uint8_t* slab = slab_ptrs ? slab_ptrs[layer_base + idx[p]] : sec4 + d.off;
+            const int eid = idx[p];
+            if (!q4_moe_slot_active(eid, weights, p)) continue;
+            const int e = layer_base + eid;
+            const ExpertDesc d = desc[e];
+            const uint8_t* slab = slab_ptrs ? slab_ptrs[e] : sec4 + d.off;
             if (!slab) continue;
             if (cur != p) {   // the activation vector of this expert: wait for its gate/up rows, then the arithmetic of k_act
                 if (tid == 0) {
@@ -518,34 +467,36 @@ __global__ void Q4_MOE_LB_FUSED k_fused(const uint8_t* __restrict__ sec4, const 
             dispatch_code(d.dn_code, [&](auto cc) {
                 constexpr int C = decltype(cc)::value;
                 ensure_tab<C>(tab_kind, s_tab, e8p, tid, nt);
-                const int nsb = I >> 8;
-                const uint8_t* rp[kFRB];
+                if (rbase < D) {
+                    const int nsb = I >> 8;
+                    const uint8_t* rp[kFRB];
 #pragma unroll
-                for (int r = 0; r < kFRB; ++r) rp[r] = slab + d.dn_off + static_cast<size_t>(min(rbase + r, D - 1)) * nsb * sb_bytes(C);
-                float acc[kFRB][1];
-                const void* ap[1] = {act_s};
-                row_dot<C, false, kFRB, 1>(rp, nsb, ap, 1, lane, s_tab, acc);
-                if (lane == 0) {
-                    if constexpr (kFRB == 4) {
-                        if (rbase + 3 < D) {
-                            *reinterpret_cast<float4*>(ye + static_cast<size_t>(p) * D + rbase) = make_float4(acc[0][0], acc[1][0], acc[2][0], acc[3][0]);
+                    for (int r = 0; r < kFRB; ++r) rp[r] = slab + d.dn_off + static_cast<size_t>(min(rbase + r, D - 1)) * nsb * sb_bytes(C);
+                    float acc[kFRB][1];
+                    const void* ap[1] = {act_s};
+                    row_dot<C, false, kFRB, 1>(rp, nsb, ap, 1, lane, s_tab, acc);
+                    if (lane == 0) {
+                        if constexpr (kFRB == 4) {
+                            if (rbase + 3 < D) {
+                                *reinterpret_cast<float4*>(ye + static_cast<size_t>(p) * D + rbase) = make_float4(acc[0][0], acc[1][0], acc[2][0], acc[3][0]);
+                            } else {
+#pragma unroll
+                                for (int r = 0; r < kFRB; ++r)
+                                    if (rbase + r < D) ye[static_cast<size_t>(p) * D + rbase + r] = acc[r][0];
+                            }
+                        } else if constexpr (kFRB == 2) {
+                            if (rbase + 1 < D) {
+                                *reinterpret_cast<float2*>(ye + static_cast<size_t>(p) * D + rbase) = make_float2(acc[0][0], acc[1][0]);
+                            } else {
+#pragma unroll
+                                for (int r = 0; r < kFRB; ++r)
+                                    if (rbase + r < D) ye[static_cast<size_t>(p) * D + rbase + r] = acc[r][0];
+                            }
                         } else {
 #pragma unroll
                             for (int r = 0; r < kFRB; ++r)
                                 if (rbase + r < D) ye[static_cast<size_t>(p) * D + rbase + r] = acc[r][0];
                         }
-                    } else if constexpr (kFRB == 2) {
-                        if (rbase + 1 < D) {
-                            *reinterpret_cast<float2*>(ye + static_cast<size_t>(p) * D + rbase) = make_float2(acc[0][0], acc[1][0]);
-                        } else {
-#pragma unroll
-                            for (int r = 0; r < kFRB; ++r)
-                                if (rbase + r < D) ye[static_cast<size_t>(p) * D + rbase + r] = acc[r][0];
-                        }
-                    } else {
-#pragma unroll
-                        for (int r = 0; r < kFRB; ++r)
-                            if (rbase + r < D) ye[static_cast<size_t>(p) * D + rbase + r] = acc[r][0];
                     }
                 }
             });
@@ -565,7 +516,8 @@ __global__ void Q4_MOE_LB_FUSED k_fused(const uint8_t* __restrict__ sec4, const 
 
 // ---------------------------------------------------------------------------------------------------------------------------------------------- grouped by expert
 // one block: sort the pairs by expert (counting sort), list the tiles of up to kGNT pairs
-__global__ void __launch_bounds__(1024, 1) k_route(const int* __restrict__ idx, int P, int E, int* perm, int* tile_e, int* tile_j, int* exp_start, int* exp_cnt, int* ntiles, int tn) {
+__global__ void __launch_bounds__(1024, 1) k_route(const int* __restrict__ idx, int P, int E, int* perm, int* tile_e, int* tile_j, int* exp_start, int* exp_cnt, int* ntiles, int tn,
+                                                   const float* __restrict__ weights = nullptr) {
     extern __shared__ __align__(16) int sm[];   // cnt[E], cur[E]
     int* cnt = sm;
     int* cur = sm + E;
@@ -573,7 +525,7 @@ __global__ void __launch_bounds__(1024, 1) k_route(const int* __restrict__ idx, 
     Q4_MOE_LDS_BARRIER();
     for (int p = threadIdx.x; p < P; p += blockDim.x) {
         const int e = idx[p];
-        if (static_cast<unsigned>(e) < static_cast<unsigned>(E)) atomicAdd(&cnt[e], 1);
+        if (static_cast<unsigned>(e) < static_cast<unsigned>(E) && (!weights || weights[p] != 0.0f)) atomicAdd(&cnt[e], 1);
     }
     Q4_MOE_LDS_BARRIER();
     if (threadIdx.x == 0) {
@@ -595,7 +547,7 @@ __global__ void __launch_bounds__(1024, 1) k_route(const int* __restrict__ idx, 
     Q4_MOE_LDS_BARRIER();
     for (int p = threadIdx.x; p < P; p += blockDim.x) {
         const int e = idx[p];
-        if (static_cast<unsigned>(e) < static_cast<unsigned>(E)) perm[cnt[e] + atomicAdd(&cur[e], 1)] = p;
+        if (static_cast<unsigned>(e) < static_cast<unsigned>(E) && (!weights || weights[p] != 0.0f)) perm[cnt[e] + atomicAdd(&cur[e], 1)] = p;
     }
 }
 
@@ -605,16 +557,18 @@ __global__ void Q4_MOE_LB_GROUPED k_grouped(const uint8_t* __restrict__ sec4, co
                                                  const int* __restrict__ perm, const int* __restrict__ tile_e, const int* __restrict__ tile_j, const int* __restrict__ exp_start,
                                                  const int* __restrict__ exp_cnt, const int* __restrict__ ntiles, int top_k, int rows, int K, int I, const float* __restrict__ act,
                                                  float* __restrict__ out, const uint32_t* __restrict__ e8p) {
-    __shared__ __align__(16) uint32_t s_tab[512];
+    __shared__ alignas(16) uint32_t s_tab[512];
     const int tile = blockIdx.y;
     if (tile >= ntiles[0]) return;
     const int e = tile_e[tile], j = tile_j[tile];
+    if (e < 0) return;
     const int e_glob = layer_base + e;
     const ExpertDesc d = desc[e_glob];
     const uint8_t* slab = slab_ptrs ? slab_ptrs[e_glob] : sec4 + d.off;
     if (!slab) return;
     const int start = exp_start[e] + j * kGNT;
     const int cnt = min(kGNT, exp_cnt[e] - j * kGNT);
+    if (cnt <= 0) return;
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     const void* ap[kGNT];
     int pp[kGNT];
@@ -629,6 +583,7 @@ __global__ void Q4_MOE_LB_GROUPED k_grouped(const uint8_t* __restrict__ sec4, co
     dispatch_code(code, [&](auto cc) {
         constexpr int C = decltype(cc)::value;
         fill_tab<C>(s_tab, e8p, threadIdx.x, blockDim.x);
+        if (row0 >= rows) return;   // tail warp past output rows; skip redundant weight loads and GEMV
         const int nsb = K >> 8;
         const uint8_t* rp[kGRB];
 #pragma unroll
@@ -840,18 +795,23 @@ __device__ __forceinline__ void tc_body(uint8_t* smem, const uint8_t* wbase, int
             for (int i = 0; i < 8; ++i) eff[i] = aok[i] ? Dh[i] * div255(abase[i][static_cast<size_t>(sb) * SBB + 2 + g]) * kHalfScale : 0.0f;
 #pragma unroll
             for (int q = 0; q < NQ; ++q) {
-                const float c0 = Sx[q * 16 + (lane & 15)];
+                if (q * 16 < nt) {   // block-uniform: skip unused 16-token groups
+                    const float c0 = Sx[q * 16 + (lane & 15)];
 #pragma unroll
-                for (int i = 0; i < 8; ++i) tot[q][i] = fmaf(eff[i] * c0, cg[q][i], tot[q][i]);
+                    for (int i = 0; i < 8; ++i) tot[q][i] = fmaf(eff[i] * c0, cg[q][i], tot[q][i]);
+                }
             }
             Q4_MOE_LDS_BARRIER();   // the weight and activation tiles are free again
             if (gi + 1 < sb1 * 4) store_x();
         }
     }
 #pragma unroll
-    for (int q = 0; q < NQ; ++q)
+    for (int q = 0; q < NQ; ++q) {
+        if (q * 16 < nt) {
 #pragma unroll
-        for (int i = 0; i < 8; ++i) Cb[(q * 16 + (lane & 15)) * kTcCl + arow[i]] = tot[q][i];
+            for (int i = 0; i < 8; ++i) Cb[(q * 16 + (lane & 15)) * kTcCl + arow[i]] = tot[q][i];
+        }
+    }
     Q4_MOE_LDS_BARRIER();
     static_assert(kTcM == 64 && (kTcCl & 3) == 0, "tc_body: kTcM must be 64 and kTcCl a multiple of 4");
     const bool vec4_ok = ((out_stride & 3) == 0) && ((reinterpret_cast<uintptr_t>(out) & 15u) == 0u);
@@ -1050,11 +1010,13 @@ __global__ void Q4_MOE_LB_TC k_tc(const uint8_t* __restrict__ sec4, const Expert
     const int tile = blockIdx.y;
     if (tile >= ntiles[0]) return;
     const int e = tile_e[tile], j = tile_j[tile];
+    if (e < 0) return;
     const ExpertDesc d = desc[layer_base + e];
     if ((DN ? d.dn_code : d.gu_code) != C) return;
     const uint8_t* slab = slab_ptrs ? slab_ptrs[layer_base + e] : sec4 + d.off;
     if (!slab) return;
     const int first = exp_start[e] + j * TN, nt = min(TN, exp_cnt[e] - j * TN);
+    if (nt <= 0) return;
     tc_body<C, DN, MODE, TN>(smem, slab + (DN ? d.dn_off : 2 * I), rows, K, 0, K >> 8, perm + first, 0, nt, top_k, xh, xl, xm, xs, out, rows, e8p);
 #endif
 }

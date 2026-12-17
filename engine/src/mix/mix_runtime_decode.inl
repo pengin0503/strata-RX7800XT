@@ -593,8 +593,58 @@
         if (!h_logits_out) return;
         prepare_single_token_inputs(token_id);
         const DecodeStepEnvSnapshot step_env = DecodeStepEnvSnapshot::capture();
-        enqueue_40l_body(/*use_dev_pos=*/false, /*want_next=*/true, &step_env);
+        if (use_graph) {
+            strata::q4lite::attn_decode_set_pos(attn_shape, attn_dec_dev, pos, stream);
+            run_or_capture_bucketed_graph(/*mode_tag=*/0, /*batch_n=*/1, pos + 1, step_env,
+                                          decode_warmed, decode_graph_exec, decode_graph_sig,
+                                          [&]() { enqueue_40l_body(/*use_dev_pos=*/true, /*want_next=*/true, &step_env); }, "graph");
+        } else {
+            enqueue_40l_body(/*use_dev_pos=*/false, /*want_next=*/true, &step_env);
+        }
         ++pos;
         check_hip(hipMemcpyAsync(h_logits_out, d_logits, static_cast<size_t>(kV) * sizeof(float), hipMemcpyDeviceToHost, stream), "step_logits D2H");
         check_hip(hipStreamSynchronize(stream), "step_logits sync");
+    }
+
+    static bool gpu_autonomous_decode_enabled() noexcept {
+        return env_flag_enabled("STRATA_GPU_AUTONOMOUS_DECODE");
+    }
+
+    int step_greedy_burst(int32_t first_token_id, int max_steps, int32_t eos_id, int32_t* out_tokens) {
+        if (max_steps <= 0 || !out_tokens) return 0;
+        if (!gpu_autonomous_decode_enabled() || has_ple || !use_graph) {
+            int produced = 0;
+            int32_t cur = first_token_id;
+            for (int s = 0; s < max_steps; ++s) {
+                const int32_t next_tok = step(cur, /*want_next=*/true, /*debug=*/false);
+                out_tokens[produced++] = next_tok;
+                cur = next_tok;
+                if (eos_id >= 0 && next_tok == eos_id) break;
+            }
+            return produced;
+        }
+
+        // Capture DecodeStepEnvSnapshot once per burst and advance device decode pos in-place via attn_decode_inc_pos.
+        const DecodeStepEnvSnapshot step_env = DecodeStepEnvSnapshot::capture();
+        int produced = 0;
+        int32_t cur = first_token_id;
+        for (int s = 0; s < max_steps; ++s) {
+            prepare_single_token_inputs(cur);
+            if (s == 0) {
+                strata::q4lite::attn_decode_set_pos(attn_shape, attn_dec_dev, pos, stream);
+            } else {
+                strata::q4lite::attn_decode_inc_pos(attn_shape, attn_dec_dev, stream);
+            }
+            run_or_capture_bucketed_graph(/*mode_tag=*/0, /*batch_n=*/1, pos + 1, step_env,
+                                          decode_warmed, decode_graph_exec, decode_graph_sig,
+                                          [&]() { enqueue_40l_body(/*use_dev_pos=*/true, /*want_next=*/true, &step_env); }, "graph");
+            ++pos;
+            check_hip(hipMemcpyAsync(h_argmax_pinned, d_argmax, sizeof(int), hipMemcpyDeviceToHost, stream), "argmax D2H");
+            check_hip(hipStreamSynchronize(stream), "burst graph step sync");
+            const int32_t next_tok = *h_argmax_pinned;
+            out_tokens[produced++] = next_tok;
+            cur = next_tok;
+            if (eos_id >= 0 && next_tok == eos_id) break;
+        }
+        return produced;
     }

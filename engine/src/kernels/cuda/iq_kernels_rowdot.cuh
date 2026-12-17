@@ -9,14 +9,10 @@ static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "iq_kernels_rowdot.cuh requires Wav
 
 template<int O>
 __device__ __forceinline__ float iq_shfl_xor_f32(float v) {
-#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
-    if constexpr (O == 16)
-        return __int_as_float(__builtin_amdgcn_permlanex16(__float_as_int(v), __float_as_int(v), 0x76543210u, 0xfedcba98u, false, false));
-    else
-        return __int_as_float(__builtin_amdgcn_update_dpp(__float_as_int(v), __float_as_int(v), 0x160 + O, 0xF, 0xF, false));
-#else
-    return __shfl_xor_sync(0xffffffffu, v, O);
-#endif
+    // Safe Wave32 butterfly XOR: permlanex16 (O==16) + GFX11/12 DPP (old=0, bound_ctrl=true),
+    // ds_swizzle on RDNA1/2, __shfl_xor on Wave64, __shfl_xor_sync on CUDA.
+    // Exact for both sum reductions and non-negative fabsf() max reductions.
+    return ::strata::core::wave32_shfl_xor_f32_sum<O>(v);
 }
 template<int START_OFF>
 __device__ __forceinline__ float iq_dpp_sum_f32(float v) {
@@ -38,11 +34,20 @@ __device__ __forceinline__ float iq_dpp_max_f32(float v) {
 }
 template<int O>
 __device__ __forceinline__ uint32_t iq_shfl_xor_u32(uint32_t v) {
-#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
-    if constexpr (O == 16)
+#if STRATA_HIP_DEVICE_WAVE32
+    if constexpr (O == 16) {
         return (uint32_t) __builtin_amdgcn_permlanex16((int) v, (int) v, 0x76543210u, 0xfedcba98u, false, false);
-    else
-        return (uint32_t) __builtin_amdgcn_update_dpp((int) v, (int) v, 0x160 + O, 0xF, 0xF, false);
+    } else if constexpr (O == 1 || O == 2 || O == 4 || O == 8) {
+#if STRATA_HIP_DEVICE_GFX11 || STRATA_HIP_DEVICE_GFX12
+        return (uint32_t) __builtin_amdgcn_update_dpp(0, (int) v, 0x160 | O, 0xF, 0xF, true);
+#else
+        return (uint32_t) __builtin_amdgcn_ds_swizzle((int) v, ::strata::core::kWave32DsSwizzleXorPattern<O>);
+#endif
+    } else {
+        return (uint32_t) __shfl_xor((int) v, O, 32);
+    }
+#elif defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
+    return (uint32_t) __shfl_xor((int) v, O, 32);
 #else
     return __shfl_xor_sync(0xffffffffu, v, O);
 #endif

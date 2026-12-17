@@ -57,7 +57,7 @@ constexpr std::size_t kGfx1101MaxLdsBytes = 65536u;
 static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "qsa_decode_attn RDNA3/RDNA4 path requires Wave32");
 #endif
 
-#if defined(__gfx1101__)
+#if defined(__gfx1101__) || STRATA_HIP_DEVICE_GFX11 || STRATA_HIP_DEVICE_GFX12
 #define STRATA_QSA_ATTN_LAUNCH_BOUNDS(MAX_T, MIN_B) __launch_bounds__((MAX_T), (MIN_B))
 #else
 #define STRATA_QSA_ATTN_LAUNCH_BOUNDS(MAX_T, MIN_B) __launch_bounds__((MAX_T))
@@ -98,8 +98,12 @@ __global__ void STRATA_QSA_ATTN_LAUNCH_BOUNDS(HD, 4) attn_merge_kernel(const flo
     const int h = blockIdx.x;                 // global query head
     const int kvh = h / G, hl = h % G;
     const int d = threadIdx.x;
+    const int lane = d & 31;
     float M = -FLT_MAX;
-    for (int c = 0; c < n_chunks; ++c) M = fmaxf(M, __ldg(part_m + ((size_t) kvh * (size_t) n_chunks + (size_t) c) * G + hl));
+    for (int c = lane; c < n_chunks; c += 32) {
+        M = fmaxf(M, __ldg(part_m + ((size_t) kvh * (size_t) n_chunks + (size_t) c) * G + hl));
+    }
+    M = warp_max(M);
     float L = 0.0f, acc = 0.0f;
     for (int c = 0; c < n_chunks; ++c) {
         const size_t slot = (size_t) kvh * (size_t) n_chunks + (size_t) c;
@@ -162,9 +166,9 @@ attn_merge_v2_kernel(const float* __restrict__ part_acc,
     const float* pl = part_l + base;
     const float4* pa4 = reinterpret_cast<const float4*>(part_acc + base * HD) + t;
 
-    __shared__ __align__(16) float sm_w[kMergeThreads];
-    __shared__ __align__(16) float sm_l[kMergeThreads];
-    __shared__ __align__(16) float sm_wave[2];
+    __shared__ alignas(16) float sm_w[kMergeThreads];
+    __shared__ alignas(16) float sm_l[kMergeThreads];
+    __shared__ alignas(16) float sm_wave[2];
     static_assert(sizeof(sm_w) + sizeof(sm_l) + sizeof(sm_wave) <= kGfx1101MaxLdsBytes,
                   "attn_merge_v2_kernel LDS exceeds gfx1101 64 KB/CU");
 
@@ -197,11 +201,27 @@ attn_merge_v2_kernel(const float* __restrict__ part_acc,
         for (int k = 0; k < k_full; k += U) {
             float4 aa[U];
             float ww[U], ll[U];
+            if constexpr (U % 4 == 0) {
 #pragma unroll
-            for (int u = 0; u < U; ++u) {
-                ww[u] = sm_w[k + u];
-                if (!owner) ll[u] = sm_l[k + u];
-                aa[u] = __ldg(pa4 + (size_t) (c0 + k + u) * G * kHd4);
+                for (int q4 = 0; q4 < U / 4; ++q4) {
+                    const float4 w4 = *reinterpret_cast<const float4*>(&sm_w[k + 4 * q4]);
+                    ww[4 * q4 + 0] = w4.x; ww[4 * q4 + 1] = w4.y;
+                    ww[4 * q4 + 2] = w4.z; ww[4 * q4 + 3] = w4.w;
+                    if (!owner) {
+                        const float4 l4 = *reinterpret_cast<const float4*>(&sm_l[k + 4 * q4]);
+                        ll[4 * q4 + 0] = l4.x; ll[4 * q4 + 1] = l4.y;
+                        ll[4 * q4 + 2] = l4.z; ll[4 * q4 + 3] = l4.w;
+                    }
+                }
+#pragma unroll
+                for (int u = 0; u < U; ++u) aa[u] = __ldg(pa4 + (size_t) (c0 + k + u) * G * kHd4);
+            } else {
+#pragma unroll
+                for (int u = 0; u < U; ++u) {
+                    ww[u] = sm_w[k + u];
+                    if (!owner) ll[u] = sm_l[k + u];
+                    aa[u] = __ldg(pa4 + (size_t) (c0 + k + u) * G * kHd4);
+                }
             }
 #pragma unroll
             for (int u = 0; u < U; ++u) {
@@ -228,7 +248,7 @@ attn_merge_v2_kernel(const float* __restrict__ part_acc,
         if (c0 + kMergeThreads < n_act) STRATA_HIP_LDS_BARRIER();
     }
 
-    if (owner) L = __shfl_sync(0xffffffffu, L, 0, 32);
+    if (owner) L = wave32_broadcast_lane0_f32(L);
     const bool ok = (L > 0.0f && isfinite(L));
     const float4 out = ok ? make_float4(acc.x / L, acc.y / L, acc.z / L, acc.w / L)
                           : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
@@ -780,7 +800,7 @@ bool try_mtp_attn_live_chunks(const float* q, const QsaAttnPools& pools, const i
                               float* scratch, float* attn, void* stream, int* observed) {
     if (observed) *observed = -1;
 #if defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_HIP_GFX906)
-    static const bool enabled = env_is_1("STRATA_MTP_ATTN_LIVE_CHUNKS");
+    const bool enabled = env_is_1("STRATA_MTP_ATTN_LIVE_CHUNKS");
     const char* flag = observed ? std::getenv("STRATA_MTP_ATTN_LIVE_CHUNKS") : nullptr;
     const int mode_trial = observed ? (flag && (flag[0] == '0' || flag[0] == '1') && !flag[1] ? flag[0]-'0' : -1)
                                    : enabled ? 1 : -1;
@@ -811,7 +831,7 @@ bool try_mtp_attn_live_chunks(const float* q, const QsaAttnPools& pools, const i
     launch_merge_batch(step, cap, s, scratch, attn, 1, /*v2=*/1, st);
     check_attn_cuda("mtp_attn_live_chunks");
     if (observed) *observed = 1;
-    static const bool trace = env_is_1("STRATA_MTP_ATTN_LIVE_CHUNKS_TRACE");
+    const bool trace = env_is_1("STRATA_MTP_ATTN_LIVE_CHUNKS_TRACE");
     static std::atomic<bool> reported{false};
     if (trace && !reported.exchange(true, std::memory_order_relaxed))
         std::fprintf(stderr, "strata mtp: live attention chunks active grid=%d heads=%lld cap=%lld\n",

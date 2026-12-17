@@ -51,7 +51,7 @@ __global__ void __launch_bounds__(128, 4) k_fwht128(const float* __restrict__ x,
 }
 
 __global__ void __launch_bounds__(32, 4) k_debug_decode(int code, const uint8_t* __restrict__ blocks, float* __restrict__ out, const uint32_t* __restrict__ e8p) {
-    __shared__ __align__(16) uint32_t s_tab[512];
+    __shared__ alignas(16) uint32_t s_tab[512];
     const int lane = threadIdx.x;
     dispatch_code(code, [&](auto cc) {
         constexpr int C = decltype(cc)::value;
@@ -70,11 +70,12 @@ __global__ void __launch_bounds__(256, 2) k_div255(float* out) { out[threadIdx.x
 
 template <bool Q8>
 __global__ void __launch_bounds__(128, 4) k_debug_dot(int code, const uint8_t* __restrict__ W, int rows, int K, const void* __restrict__ act, float* __restrict__ out, const uint32_t* __restrict__ e8p) {
-    __shared__ __align__(16) uint32_t s_tab[512];
+    __shared__ alignas(16) uint32_t s_tab[512];
     const int lane = threadIdx.x & 31, row = blockIdx.x * 4 + (threadIdx.x >> 5);
     dispatch_code(code, [&](auto cc) {
         constexpr int C = decltype(cc)::value;
         fill_tab<C>(s_tab, e8p, threadIdx.x, blockDim.x);
+        if (row >= rows) return;
         const int nsb = K >> 8;
         const uint8_t* rp[1] = {W + static_cast<size_t>(min(row, rows - 1)) * nsb * sb_bytes(C)};
         float acc[1][1];
@@ -139,12 +140,14 @@ bool moe_init(int device) {
 
 void fwht128(const float* x, float* y, int M, int K, cudaStream_t s) {
     const int n128 = M * (K / 128);
+    if (n128 <= 0) return;
     k_fwht128<<<(n128 + 3) / 4, 128, 0, s>>>(x, y, n128);
 }
 
 void quant_q8(const float* x, Q8Blk* out, int M, int K, bool fwht, cudaStream_t s) {
     // K % 128 == 0 for every matrix of this model
     const int n128 = M * (K >> 7);
+    if (n128 <= 0) return;
     if (fwht) k_quant_q8<true><<<(n128 + 3) / 4, 128, 0, s>>>(x, out, n128);
     else k_quant_q8<false><<<(n128 + 3) / 4, 128, 0, s>>>(x, out, n128);
 }
@@ -152,6 +155,7 @@ void quant_q8(const float* x, Q8Blk* out, int M, int K, bool fwht, cudaStream_t 
 void moe_gu(const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const int* idx, int N, int top_k, int E, int D, int I, const void* act, bool act_q8, float* gu, cudaStream_t s,
             const uint8_t* const* slab_ptrs) {
     (void)E;
+    if (N <= 0 || top_k <= 0 || I <= 0) return;
     const dim3 grid((2 * I + 4 * kRB - 1) / (4 * kRB), N * top_k);
     if (act_q8) k_gemv<false, true><<<grid, 128, 0, s>>>(sec4, desc, layer_base, idx, top_k, 2 * I, D, I, act, gu, slab_ptrs, e8p_dev());
     else k_gemv<false, false><<<grid, 128, 0, s>>>(sec4, desc, layer_base, idx, top_k, 2 * I, D, I, act, gu, slab_ptrs, e8p_dev());
@@ -159,6 +163,7 @@ void moe_gu(const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const i
 
 void moe_act(const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const int* idx, const float* gu, int N, int top_k, int I, float lim, bool post_silu, void* out, bool out_q8,
              cudaStream_t s, const uint8_t* const* slab_ptrs) {
+    if (N <= 0 || top_k <= 0 || I <= 0) return;
     if (out_q8) k_act<true><<<N * top_k, (I / 128) * 32, 0, s>>>(sec4, desc, layer_base, idx, gu, I, lim, post_silu ? 1 : 0, out, slab_ptrs);
     else k_act<false><<<N * top_k, (I / 128) * 32, 0, s>>>(sec4, desc, layer_base, idx, gu, I, lim, post_silu ? 1 : 0, out, slab_ptrs);
 }
@@ -166,6 +171,7 @@ void moe_act(const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const 
 void moe_dn(const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const int* idx, int N, int top_k, int E, int D, int I, const void* act, bool act_q8, float* ye, cudaStream_t s,
             const uint8_t* const* slab_ptrs) {
     (void)E;
+    if (N <= 0 || top_k <= 0 || D <= 0) return;
     const dim3 grid((D + 4 * kRB - 1) / (4 * kRB), N * top_k);
     if (act_q8) k_gemv<true, true><<<grid, 128, 0, s>>>(sec4, desc, layer_base, idx, top_k, D, I, I, act, ye, slab_ptrs, e8p_dev());
     else k_gemv<true, false><<<grid, 128, 0, s>>>(sec4, desc, layer_base, idx, top_k, D, I, I, act, ye, slab_ptrs, e8p_dev());
@@ -219,6 +225,7 @@ void grouped_route(const GroupWork& w, const int* idx, int P, cudaStream_t s) {
 
 void grouped_gu(const GroupWork& w, const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const uint8_t* const* slab_ptrs, int P, int top_k, int D, int I, const float* x, float* gu,
                 cudaStream_t s) {
+    if (P <= 0 || I <= 0) return;
     const int max_tiles = std::min(w.max_tiles, P / kGNT + w.n_exp + 1);
     const dim3 grid((2 * I + 4 * kGRB - 1) / (4 * kGRB), max_tiles);
     k_grouped<false><<<grid, 128, 0, s>>>(sec4, desc, layer_base, slab_ptrs, w.perm, w.tile_e, w.tile_j, w.exp_start, w.exp_cnt, w.ntiles, top_k, 2 * I, D, I, x, gu, e8p_dev());
@@ -226,6 +233,7 @@ void grouped_gu(const GroupWork& w, const uint8_t* sec4, const ExpertDesc* desc,
 
 void grouped_dn(const GroupWork& w, const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const uint8_t* const* slab_ptrs, int P, int top_k, int D, int I, const float* act, float* ye,
                 cudaStream_t s) {
+    if (P <= 0 || D <= 0) return;
     const int max_tiles = std::min(w.max_tiles, P / kGNT + w.n_exp + 1);
     const dim3 grid((D + 4 * kGRB - 1) / (4 * kGRB), max_tiles);
     k_grouped<true><<<grid, 128, 0, s>>>(sec4, desc, layer_base, slab_ptrs, w.perm, w.tile_e, w.tile_j, w.exp_start, w.exp_cnt, w.ntiles, top_k, D, I, I, act, ye, e8p_dev());
@@ -389,6 +397,7 @@ __global__ void __launch_bounds__(256, 4) k_swiglu_mul_f4(const float4* __restri
 }
 }  // namespace
 void swiglu_mul(const float* g, const float* u, float* out, size_t n, cudaStream_t s) {
+    if (n == 0) return;
     if ((n & 3u) == 0 && ((reinterpret_cast<uintptr_t>(g) | reinterpret_cast<uintptr_t>(u) | reinterpret_cast<uintptr_t>(out)) & 15u) == 0) {
         const size_t n4 = n >> 2;
         k_swiglu_mul_f4<<<static_cast<unsigned>((n4 + 255) / 256), 256, 0, s>>>(reinterpret_cast<const float4*>(g), reinterpret_cast<const float4*>(u), reinterpret_cast<float4*>(out), n4);
@@ -499,7 +508,7 @@ void dense_mode(int mode, int tn, const uint8_t* W, int rows, int K, int N, cons
 
 // R <= 8 rows of a packed S8_K matrix, one warp per token, fp32 arithmetic on the float activations
 template <int R>
-__global__ void __launch_bounds__(128) k_s8_rows_tok(const int8_t* __restrict__ q, const float* __restrict__ ep, int K, int N, const float* __restrict__ x, float* __restrict__ out, int out_stride) {
+__global__ void __launch_bounds__(128, 4) k_s8_rows_tok(const int8_t* __restrict__ q, const float* __restrict__ ep, int K, int N, const float* __restrict__ x, float* __restrict__ out, int out_stride) {
     const int t = blockIdx.x * 4 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
     if (t >= N) return;
     const int nsb = K >> 8, g = lane >> 3, idx0 = g * 64 + (lane & 7) * 8;

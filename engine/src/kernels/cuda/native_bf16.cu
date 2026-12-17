@@ -95,7 +95,7 @@ __global__ void __launch_bounds__(BLOCK_SIZE, (BLOCK_SIZE <= 128 ? 4 : 2)) bf16_
     const uint16_t* row = w + (size_t) blockIdx.x * n_in;
     const uint32_t* weights2 = reinterpret_cast<const uint32_t*>(row);
     const float2* inputs2 = reinterpret_cast<const float2*>(x);
-    __shared__ __align__(16) float partials[NW];
+    __shared__ alignas(16) float partials[NW];
     float acc = 0.0f;
     if (BLOCK_SIZE == 256 && fast != 0 && n_in == 2560) {
         // STRATA_SMALL_UNR bit 0: the router-shaped single-column read, five passes of one weight pair each (all in range), constant
@@ -151,11 +151,7 @@ __global__ void __launch_bounds__(BLOCK_SIZE, (BLOCK_SIZE <= 128 ? 4 : 2)) bf16_
 
 template <bool NT_LOAD>
 __device__ __forceinline__ uint32_t bf16_ld_w32(const uint32_t* p) {
-#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__))
-    if constexpr (NT_LOAD) {
-        return __builtin_nontemporal_load(p);
-    }
-#endif
+    // RDNA3 (gfx1101): preserve 64 MiB MALL residency via cached loads (avoid slc=1 regression).
     return __ldg(p);
 }
 
@@ -170,9 +166,13 @@ __global__ void __launch_bounds__(128, 4) bf16_mmvf_wave_kernel(const float* __r
     const int row = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
     if (row >= n_out) return;
     const uint32_t* w2 = reinterpret_cast<const uint32_t*>(w + (size_t) row * n_in);
+    const float2* xk_base[NT];
     float v[NT];
 #pragma unroll
-    for (int k = 0; k < NT; ++k) v[k] = 0.0f;
+    for (int k = 0; k < NT; ++k) {
+        v[k] = 0.0f;
+        xk_base[k] = (EXACT_T || k < n_tok) ? reinterpret_cast<const float2*>(x + (size_t) k * ldx) : nullptr;
+    }
 #pragma unroll
     for (int vw = 0; vw < 8; ++vw) {
         uint32_t wv[NIT];
@@ -181,7 +181,7 @@ __global__ void __launch_bounds__(128, 4) bf16_mmvf_wave_kernel(const float* __r
 #pragma unroll
         for (int k = 0; k < NT; ++k) {
             if (!EXACT_T && k >= n_tok) continue;
-            const float2* xk = reinterpret_cast<const float2*>(x + (size_t) k * ldx);
+            const float2* xk = xk_base[k];
             float a = 0.0f;
 #pragma unroll
             for (int q = 0; q < NIT; ++q) {
@@ -213,7 +213,7 @@ __global__ void __launch_bounds__(BLOCK_SIZE, (BLOCK_SIZE <= 128 ? 4 : 2)) bf16_
     const int t = threadIdx.x;
     const uint16_t* row = w + (size_t) blockIdx.x * n_in;
     const uint32_t* weights2 = reinterpret_cast<const uint32_t*>(row);
-    __shared__ __align__(16) float partials[NT][NW];
+    __shared__ alignas(16) float partials[NT][NW];
     float acc[NT];
 #pragma unroll
     for (int k = 0; k < NT; ++k) acc[k] = 0.0f;
@@ -340,21 +340,27 @@ __global__ void __launch_bounds__(BLOCK_SIZE, (BLOCK_SIZE <= 128 ? 2 : 1)) bf16_
     if constexpr (AUX) {
         if (blockIdx.x == gridDim.x - 1) { w = w_aux; y = y_aux; ldy = ldy_aux; n_out = 1; o0 = 0; }
     }
-    __shared__ __align__(16) float partials[RPB][NT][NW];
+    __shared__ alignas(16) float partials[RPB][NT][NW];
     float acc[RPB][NT];
 #pragma unroll
     for (int r = 0; r < RPB; ++r)
 #pragma unroll
         for (int k = 0; k < NT; ++k) acc[r][k] = 0.0f;
+    const float2* x_rows[NT];
+#pragma unroll
+    for (int k = 0; k < NT; ++k) x_rows[k] = (k < n_tok) ? reinterpret_cast<const float2*>(x + (size_t) k * ldx) : nullptr;
+    const uint32_t* w_rows[RPB];
+#pragma unroll
+    for (int r = 0; r < RPB; ++r) w_rows[r] = (o0 + r < n_out) ? reinterpret_cast<const uint32_t*>(w + (size_t) (o0 + r) * n_in) : nullptr;
     for (int pair = t; pair < n_in / 2; pair += BLOCK_SIZE) {
         float2 in[NT];
 #pragma unroll
         for (int k = 0; k < NT; ++k)
-            if (k < n_tok) in[k] = __ldg(reinterpret_cast<const float2*>(x + (size_t) k * ldx) + pair);
+            if (k < n_tok) in[k] = __ldg(x_rows[k] + pair);
         uint32_t wv[RPB];
 #pragma unroll
         for (int r = 0; r < RPB; ++r) {
-            wv[r] = (o0 + r < n_out) ? __ldg(reinterpret_cast<const uint32_t*>(w + (size_t) (o0 + r) * n_in) + pair) : 0u;
+            wv[r] = w_rows[r] ? __ldg(w_rows[r] + pair) : 0u;
         }
 #pragma unroll
         for (int r = 0; r < RPB; ++r) {
@@ -447,6 +453,7 @@ void launch_rows_cfg(unsigned grid, const float* x, int64_t ldx, const uint16_t*
 template <int B>
 void launch_rows(const float* x, int64_t ldx, const uint16_t* w, float* y, int64_t ldy, int n_in, int n_out, int n_tok,
                  cudaStream_t st, const uint16_t* w_aux = nullptr, float* y_aux = nullptr, int64_t ldy_aux = 0) {
+    if (n_in <= 0 || n_out <= 0 || n_tok <= 0) return;
     constexpr int RPB = 4;
     const unsigned nb = (unsigned) ((n_out + RPB - 1) / RPB);
     const bool ts = mmvf_tsum_on();
@@ -503,10 +510,17 @@ void mmvf_chk_report() {
     std::fprintf(stderr, "strata mmvf check: %llu accumulators compared, %llu differ; first: block %llu thread %llu n_in %llu fast %08llx plain %08llx\n", h[0], h[1], h[2], h[3], h[4], h[5], h[6]);
 }
 // BW-DENSE STRATA_SMALL_UNR bit 0: see bf16_f32_mmvf_multi_kernel (bw_dense_defaults.hpp: on for a 12.0 card, else off; the variable wins)
+inline int bf16_parse_env_int(const char* v, int default_val) {
+    if (!v || v[0] == '\0') return default_val;
+    char* end = nullptr;
+    const long parsed = std::strtol(v, &end, 10);
+    if (end == v) return default_val;
+    return static_cast<int>(parsed);
+}
 int mmvf_fast_bit() {
     const char* e = std::getenv("STRATA_SMALL_UNR");
     if (!e || e[0] == '\0' || strata::common::detail::env_flag_tristate("STRATA_SMALL_UNR") == 0) return 0;
-    return std::atoi(e) & 1;
+    return bf16_parse_env_int(e, 0) & 1;
 }
 // AMD-Q STRATA_MMVF_CHECK=1 (with the switch on): the kernel also computes the plain read and counts the accumulators that differ (2 = check mode)
 int mmvf_fast() {
@@ -531,6 +545,7 @@ bool mmvf_wave_on() {
 }
 template <int NIT, bool NT_LOAD>
 void wave_launch_nit_nt(const float* x, int64_t ldx, const uint16_t* w, float* y, int64_t ldy, int n_in, int n_out, int n_tok, cudaStream_t st) {
+    if (n_in <= 0 || n_out <= 0 || n_tok <= 0) return;
     const unsigned blocks = (unsigned) ((n_out + 3) / 4);
     switch (n_tok) {
         case 1: bf16_mmvf_wave_kernel<NIT, 1, true, NT_LOAD><<<blocks, 128, 0, st>>>(x, ldx, w, y, ldy, n_in, n_out, n_tok); break;
@@ -583,7 +598,7 @@ mmvf_tile2_kernel(const float2* __restrict__ x, const uint32_t* w, float* y,
             acc[k].y = mmvf_tile2::dot(b, v.x, v.y, acc[k].y);
         }
     }
-    __shared__ __align__(16) float2 partials[T][8];
+    __shared__ alignas(16) float2 partials[T][8];
 #pragma unroll
     for (int k = 0; k < T; ++k) {
         const float a = mmvf_warp_sum(acc[k].x), b = mmvf_warp_sum(acc[k].y);
@@ -782,6 +797,7 @@ void bf16_gemv_fp32_mmvf(const float* x, const uint16_t* w, float* y,
 
 void bf16_gemv_fp32_mmvf_cols(const float* x, const uint16_t* w, float* y, int64_t n_in, int64_t n_out, int ncols,
                               void* stream) {
+    if (ncols <= 0 || n_in <= 0 || n_out <= 0) return;
     // columns contiguous: the existing multi-row kernel (weight read once, each output bitwise its one-row call),
     // up to 8 rows per launch
     for (int c0 = 0; c0 < ncols; c0 += 8) {

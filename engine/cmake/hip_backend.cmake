@@ -290,6 +290,40 @@ if(STRATA_HIP_GFX1101_FAST_CODEGEN)
   message(STATUS "Strata HIP: RDNA3 (gfx1101) fast codegen enabled (Wave32 + offload-compress + DPP combine)")
 endif()
 
+option(STRATA_HIP_FAST_BUILD "Opt-in: fast incremental gfx1101 HIP compilation (-parallel-jobs, lld, offload-compress, no RDC)" OFF)
+if(STRATA_HIP_FAST_BUILD AND UNIX AND NOT APPLE)
+  set(_strata_hip_fast_flags "-fno-gpu-rdc")
+  target_compile_options(strata_hip_runtime INTERFACE
+    "$<$<COMPILE_LANGUAGE:HIP>:-fno-gpu-rdc>")
+  if(NOT STRATA_HIP_GFX1101_FAST_CODEGEN)
+    target_compile_options(strata_hip_runtime INTERFACE
+      "$<$<COMPILE_LANGUAGE:HIP>:--offload-compress>")
+    list(APPEND _strata_hip_fast_flags "--offload-compress")
+  endif()
+  include(CheckCompilerFlag)
+  check_compiler_flag(HIP "-parallel-jobs=4" STRATA_HIP_HAS_PARALLEL_JOBS)
+  if(STRATA_HIP_HAS_PARALLEL_JOBS)
+    target_compile_options(strata_hip_runtime INTERFACE
+      "$<$<COMPILE_LANGUAGE:HIP>:-parallel-jobs=4>")
+    list(APPEND _strata_hip_fast_flags "-parallel-jobs=4")
+  endif()
+  set(_strata_lld_hints "")
+  if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+    foreach(_root IN LISTS _strata_rocm_roots)
+      list(APPEND _strata_lld_hints "${_root}/llvm/bin" "${_root}/bin")
+    endforeach()
+  endif()
+  find_program(STRATA_HIP_LLD_EXECUTABLE NAMES ld.lld HINTS ${_strata_lld_hints})
+  if(STRATA_HIP_LLD_EXECUTABLE)
+    target_link_options(strata_hip_runtime INTERFACE "-fuse-ld=lld")
+    list(APPEND _strata_hip_fast_flags "-fuse-ld=lld (${STRATA_HIP_LLD_EXECUTABLE})")
+  else()
+    message(STATUS "Strata HIP: STRATA_HIP_FAST_BUILD=ON but ld.lld not found; using default linker")
+  endif()
+  string(JOIN ", " _strata_hip_fast_desc ${_strata_hip_fast_flags})
+  message(STATUS "Strata HIP: STRATA_HIP_FAST_BUILD=ON (${_strata_hip_fast_desc})")
+endif()
+
 # CMake does not infer HIP from Strata's existing CUDA-shaped .cu suffixes.
 file(GLOB_RECURSE _strata_hip_sources CONFIGURE_DEPENDS
   "${CMAKE_CURRENT_SOURCE_DIR}/src/*.cu"

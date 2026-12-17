@@ -11,6 +11,9 @@
 static long fail_after = -1;
 static bool count_allocations = false;
 static size_t allocation_count = 0;
+#if defined(__GNUC__) && !defined(__clang__)
+__attribute__((noinline))
+#endif
 void* operator new(std::size_t n) {
     if (count_allocations) ++allocation_count;
     if (fail_after == 0) throw std::bad_alloc();
@@ -18,7 +21,13 @@ void* operator new(std::size_t n) {
     if (void* p = std::malloc(n ? n : 1)) return p;
     throw std::bad_alloc();
 }
+#if defined(__GNUC__) && !defined(__clang__)
+__attribute__((noinline))
+#endif
 void operator delete(void* p) noexcept { std::free(p); }
+#if defined(__GNUC__) && !defined(__clang__)
+__attribute__((noinline))
+#endif
 void operator delete(void* p, std::size_t) noexcept { std::free(p); }
 
 using namespace strata::core;
@@ -298,7 +307,106 @@ static void checked_prefix_lookup() {
           "long exact mixed-width coverage matches");
 }
 
+static void simd_lcp_and_prefilter_parity() {
+    // Exhaustive LCP parity across lengths 0..135 for both int32_t and int64_t prompts
+    // covering every SIMD lane/unroll boundary (4, 8, 16, 32, 64, 128).
+    for (size_t n = 0; n <= 135; ++n) {
+        std::vector<int32_t> a32(n);
+        std::vector<int32_t> b32(n);
+        std::vector<int64_t> b64(n);
+        for (size_t i = 0; i < n; ++i) {
+            const int32_t v = static_cast<int32_t>((i & 1u) ? -static_cast<int32_t>(i + 1) : static_cast<int32_t>(i * 3 + 7));
+            a32[i] = v;
+            b32[i] = v;
+            b64[i] = static_cast<int64_t>(v);
+        }
+        check(detail::fast_token_prefix_length(a32, b32, n) == n, "SIMD LCP i32 full match");
+        check(detail::fast_token_prefix_length(a32, b64, n) == n, "SIMD LCP i32/i64 full match");
+        check(detail::fast_token_prefix_equal(a32, b32, n), "SIMD equal i32 full match");
+        check(detail::fast_token_prefix_equal(a32, b64, n), "SIMD equal i32/i64 full match");
+        check(detail::fast_lcp_i32_scalar64(a32.data(), b32.data(), n) == n, "scalar64 LCP i32 full match");
+        check(detail::fast_lcp_i32_i64_scalar64(a32.data(), b64.data(), n) == n, "scalar64 LCP i32/i64 full match");
+
+        // Test mismatch at every single position including sign-extension and high-32-bit int64 diffs
+        for (size_t pos = 0; pos < n; ++pos) {
+            const int32_t saved32 = b32[pos];
+            const int64_t saved64 = b64[pos];
+            b32[pos] = saved32 ^ 1;
+            check(detail::fast_token_prefix_length(a32, b32, n) == pos, "SIMD LCP i32 exact mismatch index");
+            check(!detail::fast_token_prefix_equal(a32, b32, n), "SIMD equal i32 detects mismatch");
+            check(detail::fast_lcp_i32_scalar64(a32.data(), b32.data(), n) == pos, "scalar64 LCP i32 exact mismatch");
+            b32[pos] = saved32;
+
+            // High-bit only difference in int64_t (must never be truncated to int32_t!)
+            b64[pos] = saved64 ^ (int64_t{1} << 32);
+            check(detail::fast_token_prefix_length(a32, b64, n) == pos, "SIMD LCP i32/i64 detects high-bit mismatch");
+            check(!detail::fast_token_prefix_equal(a32, b64, n), "SIMD equal i32/i64 detects high-bit mismatch");
+            check(detail::fast_lcp_i32_i64_scalar64(a32.data(), b64.data(), n) == pos, "scalar64 LCP i32/i64 high-bit");
+            b64[pos] = saved64;
+        }
+    }
+
+    // Large 128K multi-turn context test with shared <bos>/<eos> endpoints, mid-context divergence,
+    // zero lookup allocations, and Bloom filter consistency across put/take/evict/clear.
+    {
+        constexpr size_t N = 131072;
+        ConversationCache cache(size_t(1) << 28, 16);
+        std::vector<int32_t> base(N);
+        for (size_t i = 0; i < N; ++i) base[i] = static_cast<int32_t>((i * 13 + 5) % 65536);
+        base.front() = 151644;
+        base.back() = 151645;
+
+        for (int c = 0; c < 6; ++c) {
+            SavedConversation s;
+            s.live.ids = base;
+            if (c == 0) s.live.ids[N / 4] ^= 1;
+            else if (c == 1) s.live.ids[N / 2] ^= 1;
+            else if (c == 2) s.live.ids[N - 1 - (N / 4)] ^= 1;
+            else if (c == 3) s.live.ids[N - 2] ^= 1; // passes all 5 O(1) probes, caught by SIMD scan!
+            else if (c == 5) s.live.ids[0] = 200001; // distinct first token
+            s.cvec = true;
+            check(cache.put(std::move(s)), "128K park");
+        }
+
+        std::vector<int64_t> prompt(base.begin(), base.end());
+        prompt.push_back(77);
+
+        allocation_count = 0; count_allocations = true;
+        const auto hit = cache.best(prompt, {}, true);
+        const bool held = cache.holds(base, {}, true);
+        count_allocations = false;
+        check(allocation_count == 0, "128K best() and holds() perform zero heap allocations");
+        check(hit.tokens == static_cast<int64_t>(N) && hit.live, "128K exact match found despite decoys");
+        check(held, "128K holds() matches parked live state");
+
+        // Distinct first token miss (rejected in O(1) by Bloom filter)
+        std::vector<int64_t> miss_prompt(16, 999999);
+        allocation_count = 0; count_allocations = true;
+        const auto miss = cache.best(miss_prompt, {}, true);
+        const bool miss_held = cache.holds(miss_prompt, {}, true);
+        count_allocations = false;
+        check(allocation_count == 0 && miss.tokens == 0 && !miss_held, "Bloom filter O(1) miss");
+
+        // Take the matching entry and verify Bloom filter rebuilds without losing remaining entries
+        auto taken = cache.take(hit.index);
+        check(taken.live.ids.size() == N, "taken 128K entry intact");
+        check(cache.best(prompt, {}, true).tokens == 0, "no match after taking only exact 128K entry");
+
+        // Entry c=5 with first token 200001 must still be findable after erase/rebuild!
+        std::vector<int64_t> prompt5(base.begin(), base.end());
+        prompt5[0] = 200001;
+        prompt5.push_back(88);
+        check(cache.best(prompt5, {}, true).tokens == static_cast<int64_t>(N),
+              "Bloom filter rebuild after take() preserves remaining entries");
+
+        // Evict and clear
+        check(cache.clear() == 5, "clear drops remaining 5 entries");
+        check(cache.best(prompt5, {}, true).tokens == 0, "cleared Bloom filter returns 0");
+    }
+}
+
 int main() {
+    simd_lcp_and_prefilter_parity();
     checked_prefix_lookup();
     publication_allocation_failures();
     pool_reclaim_allocation_failure();

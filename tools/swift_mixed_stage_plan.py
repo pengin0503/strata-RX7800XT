@@ -198,21 +198,28 @@ def _unique_fields(pairs):
     return d
 
 
+def _reject_nonfinite(value: str):
+    raise InvalidPlan(f"non-finite JSON number: {value}")
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("input", type=Path, help="audited stage-accounting JSON; read only")
     opts = parser.parse_args(argv)
     try:
+        if not opts.input.is_file():
+            raise InvalidPlan(f"not a regular file: {opts.input}")
         with opts.input.open("rb") as source:
             raw = source.read(MAX_INPUT_BYTES + 1)
         if len(raw) > MAX_INPUT_BYTES:
             raise InvalidPlan("input exceeds the 1 MiB planning manifest limit")
-        result = plan(json.loads(raw, object_pairs_hook=_unique_fields))
+        result = plan(json.loads(raw.decode("utf-8-sig"), object_pairs_hook=_unique_fields,
+                                 parse_constant=_reject_nonfinite))
     except (OSError, ValueError, RecursionError) as ex:
         print(json.dumps({"schema": SCHEMA, "status": "invalid_input", "error": str(ex),
-                          "native_mixed_execution": False}, ensure_ascii=True))
+                          "native_mixed_execution": False}, ensure_ascii=True, allow_nan=False))
         return 2
-    print(json.dumps(result, indent=2, ensure_ascii=True))
+    print(json.dumps(result, indent=2, ensure_ascii=True, allow_nan=False))
     return 0 if result["status"] == "capacity_fit" else 3
 
 

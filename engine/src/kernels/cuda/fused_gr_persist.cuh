@@ -7,7 +7,7 @@
 
 void fused_gr_persist_init() {
     const char* v = std::getenv("STRATA_HC_PERSIST");
-    if (v == nullptr || std::atoi(v) == 0) return;
+    if (v == nullptr || std::strtol(v, nullptr, 10) == 0) return;
     static std::atomic<bool> logged{false};
     if (!logged.exchange(true, std::memory_order_relaxed)) {
         std::fprintf(stderr, "strata hc: STRATA_HC_PERSIST is off on gfx1101 (no s_memrealtime; default RDNA3 read active)\n");

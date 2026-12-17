@@ -470,6 +470,18 @@ bool native_expert_expdec_takes(const NativeExpertLayout& L, bool& gu, bool& dow
     return gu || down;
 }
 
+namespace {
+bool iq_cached_env_eq1(std::atomic<int>& cache, const char* name) noexcept {
+    int v = cache.load(std::memory_order_relaxed);
+    if (v < 0) {
+        v = env_eq1(name) ? 1 : 0;
+        cache.store(v, std::memory_order_relaxed);
+    }
+    return v != 0;
+}
+
+}  // namespace
+
 #if STRATA_EXP_LAYOUTS
 namespace {
 bool iq3_parse_env_bool(const char* name, bool fallback) noexcept {
@@ -487,17 +499,27 @@ bool iq3_parse_env_bool(const char* name, bool fallback) noexcept {
     return fallback;
 }
 bool iq3_swar_neg_runtime() noexcept {
-    return iq3_parse_env_bool("STRATA_IQ3_SWAR_NEG", STRATA_IQ3_SWAR_NEG != 0);
+    static std::atomic<int> cache{-1};
+    int v = cache.load(std::memory_order_relaxed);
+    if (v < 0) {
+        v = iq3_parse_env_bool("STRATA_IQ3_SWAR_NEG", STRATA_IQ3_SWAR_NEG != 0) ? 1 : 0;
+        cache.store(v, std::memory_order_relaxed);
+    }
+    return v != 0;
 }
 bool iq3_nt_load_runtime() noexcept {
     return iq3_parse_env_bool("STRATA_RDNA3_NT_MOE_LOAD", STRATA_RDNA3_NT_MOE_LOAD != 0);
 }
 int iq3_lds_occ_runtime() noexcept {
-    const char* e = std::getenv("STRATA_IQ3_LDS_OCC");
-    if (!e || e[0] == '\0' || e[1] != '\0') return 2;
-    if (e[0] == '3') return 3;
-    if (e[0] == '4') return 4;
-    return 2;
+    static std::atomic<int> cache{-1};
+    int v = cache.load(std::memory_order_relaxed);
+    if (v < 0) {
+        const char* e = std::getenv("STRATA_IQ3_LDS_OCC");
+        v = (e && e[0] == '3' && e[1] == '\0') ? 3 :
+            (e && e[0] == '4' && e[1] == '\0') ? 4 : 2;
+        cache.store(v, std::memory_order_relaxed);
+    }
+    return v;
 }
 
 template<typename LaunchFn>
@@ -524,11 +546,41 @@ void dispatch_iq3xxs_flags(LaunchFn&& fn) {
 }
 
 int gu_fused_occ_runtime() noexcept {
-    const char* e = std::getenv("STRATA_GU_FUSED_OCC");
-    if (!e || e[0] == '\0' || e[1] != '\0') return 2;
-    if (e[0] == '3') return 3;
-    if (e[0] == '4') return 4;
-    return 2;
+    static std::atomic<int> cache{-1};
+    int v = cache.load(std::memory_order_relaxed);
+    if (v < 0) {
+        const char* e = std::getenv("STRATA_GU_FUSED_OCC");
+        v = (e && e[0] == '3' && e[1] == '\0') ? 3 :
+            (e && e[0] == '4' && e[1] == '\0') ? 4 : 2;
+        cache.store(v, std::memory_order_relaxed);
+    }
+    return v;
+}
+
+int exp_mode_dec_runtime() noexcept {
+    static std::atomic<int> cache{-2147483647 - 1};
+    int v = cache.load(std::memory_order_relaxed);
+    if (v == (-2147483647 - 1)) {
+        v = env_int_or("STRATA_EXP_MODE_DEC", 0);
+        if (v == (-2147483647 - 1)) v = 0;
+        cache.store(v, std::memory_order_relaxed);
+    }
+    return v;
+}
+
+bool down_lds_n16_runtime() noexcept {
+    static std::atomic<int> cache{-1};
+    int v = cache.load(std::memory_order_relaxed);
+    if (v < 0) {
+        const char* e = std::getenv("STRATA_DOWN_LDS_N16");
+#if defined(__HIP_PLATFORM_AMD__)
+        v = (e == nullptr || e[0] != '0') ? 1 : 0;
+#else
+        v = (e != nullptr && e[0] == '1' && e[1] == '\0') ? 1 : 0;
+#endif
+        cache.store(v, std::memory_order_relaxed);
+    }
+    return v != 0;
 }
 
 template<int TG>
@@ -614,10 +666,12 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
 #endif
     // STRATA_EXPERT_NIBBLE (nib_layout): only the gate/up step below takes another kernel (launch_gu_nib, in place of
     // launch_gu); SwiGLU, the q8_1 quantization and the down rows (GGUF, at L.down_off) are the layout's own
-    const bool v2 = env_eq1("STRATA_EXPERT_V2");
+    static std::atomic<int> v2_cache{-1};
+    static std::atomic<int> tsum_cache{-1};
+    const bool v2 = iq_cached_env_eq1(v2_cache, "STRATA_EXPERT_V2");
     if (v2 && !nib_layout(L) && L.had_block == 0 && L.tail_off == 0 && L.gu_type == 21 && L.d_type == 20 && L.n_embd == 2560 && L.n_ff == 640) {   // S26: see s26_gu_l_kernel
         // S26 STRATA_TSUM=1: the sums as one transposed butterfly per warp (s26_tsum.cuh; bitwise the same values)
-        const bool ts = env_eq1("STRATA_TSUM");
+        const bool ts = iq_cached_env_eq1(tsum_cache, "STRATA_TSUM");
         // (+ down rows' items spread evenly over the lanes, one load group: bitwise, harness 1.09-1.12x vs 1.03-1.06x;
         // the same for gate / up was 0.6-0.8x)
         if (ts) s26_launch_l<true, true, 4, 4, true, true, true, 1>(L, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, X, gate, up, h,
@@ -631,15 +685,13 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     // MODEL-UPDATE: on by default on gfx12 (every output the old kernels' bits; R9700, UD-Q4_K_XL decode, 5 interleaved
     // pairs: story +1.2% 5/5, code +0.8% 5/5, after 6K +0.2% 4/5) and, since round 0215, on Windows gfx1151 (below);
     // STRATA_EXPERT_V2K=0 turns it off, =1 turns it on elsewhere (not measured on other cards)
-    const bool v2k = [] {
-        const char* v = std::getenv("STRATA_EXPERT_V2K");
-        return v != nullptr && v[0] == '1';
-    }();
+    static std::atomic<int> v2k_cache{-1};
+    const bool v2k = iq_cached_env_eq1(v2k_cache, "STRATA_EXPERT_V2K");
     // Qwen3.6-35B-A3B (n_embd 2048, n_ff 512, Q4_K / Q5_K gate+up, Q5_K down): the same kernels, the geometry only sizes the grid
     const bool q36geo = L.n_embd == 2048 && L.n_ff == 512 && L.d_type == 13;
     if (v2k && L.had_block == 0 && L.tail_off == 0 && (L.gu_type == 12 || L.gu_type == 13) &&
         (((L.d_type == 7 || L.d_type == 8) && L.n_embd == 2560 && L.n_ff == 640) || q36geo)) {
-        const bool ts = env_eq1("STRATA_TSUM");
+        const bool ts = iq_cached_env_eq1(tsum_cache, "STRATA_TSUM");
         const long long nh = (long long) cap_entries * L.n_ff;
 #define STRATA_V2K(G, D) s27_launch_ts<G, D>(ts, L, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, X, gate, up, h, hq, out, nh)
         if (q36geo) {
@@ -676,12 +728,13 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
 #if STRATA_EXP_LAYOUTS
     // STRATA_EXP_MODE_DEC (opt-in, default 0): apply an EXP_MODE (e.g. 7) only on decode/verify windows (cap_entries <= 64)
     // so large prefill chunks keep the fast default path.
-    const int exp_mode_dec = env_int_or("STRATA_EXP_MODE_DEC", 0);
+    const int exp_mode_dec = exp_mode_dec_runtime();
     const int em_raw = (exp_mode_dec > 0 && cap_entries <= 64) ? exp_mode_dec : exp_mode();
     const int em0 = (grid_groups > 0 && grid_groups < cap_groups) ? 0 : em_raw;
 #endif
 #if STRATA_EXP_LAYOUTS
-    const bool exp8_dyn_nt = env_eq1("STRATA_EXP8_DYN_LDS_NT");
+    static std::atomic<int> exp8_dyn_nt_cache{-1};
+    const bool exp8_dyn_nt = iq_cached_env_eq1(exp8_dyn_nt_cache, "STRATA_EXP8_DYN_LDS_NT");
     const int lds_nt = exp8_dyn_nt ? (cap_entries <= 10 ? 1 : (cap_entries <= 24 ? 2 : LDS_NT)) : LDS_NT;
     const bool fused_gu = !nib_layout(L) && L.had_block == 0 && em0 == 8 && L.n_embd <= 4096 &&
                           ((kExpLds16 && L.gu_type == 16) || L.gu_type == 17 || L.gu_type == 18 || L.gu_type == 20 ||
@@ -863,14 +916,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     if ((em0d == 7 || em0d == 8) && lds_down_ok) {
         const dim3 gl((unsigned) ((L.n_embd + LDS_RB - 1) / LDS_RB), (unsigned) cap_groups);
         const size_t sh = (size_t) lds_nt * (size_t) (L.n_ff / 32) * sizeof(block_q8_1);
-        const bool use_n16_split = [] {
-            const char* v = std::getenv("STRATA_DOWN_LDS_N16");
-#if defined(__HIP_PLATFORM_AMD__)
-            return v == nullptr || v[0] != '0';
-#else
-            return v != nullptr && v[0] == '1' && v[1] == '\0';
-#endif
-        }();
+        const bool use_n16_split = down_lds_n16_runtime();
         if (use_n16_split && L.n_ff == 512 && !g_qwen4_subwarp &&
             (L.d_type == 16 || L.d_type == 17 || L.d_type == 18 || L.d_type == 21 || L.d_type == 22)) {
             switch (L.d_type) {

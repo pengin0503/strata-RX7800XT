@@ -324,6 +324,7 @@ std::unordered_set<const uint8_t*>& s8f_skip() { static std::unordered_set<const
 
 bool GpuModel::load(const Q4File& f, const LoadOptions& opt, std::string& err) {
     release();
+    d_gemv_env_refresh();
     const auto t0 = std::chrono::steady_clock::now();
     cfg = f.cfg();
     if (cudaSetDevice(opt.device) != cudaSuccess) { err = "cudaSetDevice failed"; return false; }

@@ -443,6 +443,17 @@ struct RowCache {
         }
         return mask;
     }
+    void prefetch_set(uint32_t row) const noexcept {
+        if (sets == 0 || row == EMPTY) return;
+        const size_t base = set_index(row) * WAYS;
+#if STRATA_PLE_X86
+        _mm_prefetch(reinterpret_cast<const char*>(&keys[base]), _MM_HINT_T0);
+#elif defined(__GNUC__) || defined(__clang__)
+        __builtin_prefetch(&keys[base], 0, 3);
+#else
+        (void) base;
+#endif
+    }
     const uint8_t* find(uint32_t row, bool touch = true) const {
         if (sets == 0 || row == EMPTY) return nullptr;
         const size_t s = set_index(row);
@@ -621,6 +632,7 @@ struct PleReader::Impl {
     uint8_t* slab = nullptr;              // max_inflight slots of 2 pages
     // STRATA_PLE_RAM_NOPIN=1 (opt-in, default OFF): full table resident in non-pinned RAM (0 B SSD I/O during inference).
     uint8_t* ram_table = nullptr;
+    size_t ram_prefetch_ahead = 0;        // cached at open() from STRATA_PLE_PREFETCH_OVERLAP / _LOOKAHEAD
     // STRATA_PLE_CP2_PATH=<file.ple2> (opt-in, default OFF): 2-bit CP2 table resident in non-pinned RAM (0 B SSD I/O).
     uint8_t* cp2_table = nullptr;
     uint32_t cp2_dim = 0;
@@ -1107,20 +1119,26 @@ struct PleReader::Impl {
         const bool was_locked = lk.owns_lock();
         if (was_locked) lk.unlock();
         const auto address = [&](size_t i) { return src + uint64_t(rows[i]) * stride; };
-        if (ahead)
+        uint64_t hits = 0;
+        if (ahead == 0) {
+            for (size_t i = 0; i < n; ++i) {
+                const bool valid = rows[i] < limit;
+                consume(i, valid ? address(i) : nullptr);
+                hits += valid;
+            }
+        } else {
             for (size_t i = 0; i < std::min(n, ahead); ++i)
                 if (rows[i] < limit) prefetch_row_lines(address(i), stride);
-        uint64_t hits = 0;
-        for (size_t i = 0; i < n; ++i) {
-            if (ahead) {
+            const size_t ahead2 = ahead * 2;
+            for (size_t i = 0; i < n; ++i) {
                 if (i + ahead < n && rows[i + ahead] < limit)
                     prefetch_row_lines(address(i + ahead), stride);
-                if (i + 2 * ahead < n && rows[i + 2 * ahead] < limit)
-                    prefetch_row_lines_l2(address(i + 2 * ahead), stride);
+                if (i + ahead2 < n && rows[i + ahead2] < limit)
+                    prefetch_row_lines_l2(address(i + ahead2), stride);
+                const bool valid = rows[i] < limit;
+                consume(i, valid ? address(i) : nullptr);
+                hits += valid;
             }
-            const bool valid = rows[i] < limit;
-            consume(i, valid ? address(i) : nullptr);
-            hits += valid;
         }
         if (was_locked) lk.lock();
         stats.requests += n;
@@ -1129,8 +1147,7 @@ struct PleReader::Impl {
 
     template<class Consume>
     void visit_ram(std::unique_lock<std::mutex>& lk, const uint32_t* rows, size_t n, Consume consume) {
-        visit_resident(lk, rows, n, ram_table, row_bytes,
-                       ple_prefetch_overlap_on() ? ple_prefetch_lookahead() : 0, consume);
+        visit_resident(lk, rows, n, ram_table, row_bytes, ram_prefetch_ahead, consume);
     }
 
     // All three Direct planners share the same ordered cache/retired/join
@@ -1141,8 +1158,20 @@ struct PleReader::Impl {
         const uint32_t rb = row_bytes;
         size_t i = 0;
         stats.requests += n;
+        constexpr size_t kCachePrefetchAhead = 4;
+        const bool prefetch_cache = cache.sets != 0 && n > 1;
+        if (prefetch_cache) {
+            const size_t pre = std::min(n, kCachePrefetchAhead);
+            for (size_t p = 0; p < pre; ++p) {
+                if (rows[p] < n_rows) cache.prefetch_set(rows[p]);
+            }
+        }
         try {
             for (; i < n; ++i, dst += rb) {
+                if (prefetch_cache && i + kCachePrefetchAhead < n) {
+                    const uint32_t next_row = rows[i + kCachePrefetchAhead];
+                    if (next_row < n_rows) cache.prefetch_set(next_row);
+                }
                 const uint32_t row = rows[i];
                 if (row >= n_rows) { std::memset(dst, 0, rb); continue; }
                 if (const uint8_t* hit = cache.find(row)) {
@@ -1484,6 +1513,7 @@ bool PleReader::open(const std::string& path, uint64_t table_offset, uint64_t n_
     impl_->n_rows = n_rows;
     impl_->max_inflight = max_inflight;
     impl_->shared = io_thread;
+    impl_->ram_prefetch_ahead = ple_prefetch_overlap_on() ? ple_prefetch_lookahead() : 0;
     if (impl_->tickets.capacity() < 64) impl_->tickets.reserve(64);
     if (impl_->queue.capacity() < 64) impl_->queue.reserve(64);
     // close() has already cleared the cursor and keepalive/worker state.
@@ -1823,6 +1853,7 @@ void PleReader::close() {
     m.slab = nullptr;
     free_nopin_ram(m.ram_table);
     m.ram_table = nullptr;
+    m.ram_prefetch_ahead = 0;
     free_nopin_ram(m.cp2_table);
     m.cp2_table = nullptr;
     m.cp2_dim = 0;

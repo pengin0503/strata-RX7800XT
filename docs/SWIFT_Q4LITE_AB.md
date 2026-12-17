@@ -406,6 +406,9 @@ I/O counters and quality on the actual device.
 
 ## T4-7: collect a Swift candidate before measuring
 
+For an offline expert map, equal-domain ranking, and held-out coverage by slot
+budget, see [Swift expert placement](SWIFT_EXPERT_PLACEMENT.md).
+
 Use the validated Bash `common` array above. Provide at least one Japanese and one
 code training prompt plus separate held-out cases. All three input flags are repeatable.
 The output directory must be new. Example:

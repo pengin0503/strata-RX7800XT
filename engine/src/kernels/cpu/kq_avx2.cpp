@@ -351,10 +351,10 @@ void dot_rows(int type, const uint8_t* row, int n, const void* const* act, int n
 
 namespace {
 template <int M>
-void bf16_rows_dot_tile(const uint16_t* w, int rows, int cols, const float* x0, int t0, float* out) {
-    const float* x1 = x0 + cols;
-    const float* x2 = x1 + cols;
-    const float* x3 = x2 + cols;
+void bf16_rows_dot_tile(const uint16_t* w, int rows, int cols, const float* x0, float* out, int stride) {
+    const float* x1 = M > 1 ? x0 + cols : x0;
+    const float* x2 = M > 2 ? x1 + cols : x1;
+    const float* x3 = M > 3 ? x2 + cols : x2;
     for (int r = 0; r < rows; ++r) {
         const uint16_t* wr = w + (size_t) r * (size_t) cols;
         if (r + 1 < rows) _mm_prefetch((const char*) (wr + cols), _MM_HINT_T0);
@@ -379,31 +379,36 @@ void bf16_rows_dot_tile(const uint16_t* w, int rows, int cols, const float* x0, 
             if constexpr (M > 2) s2 += f * x2[c];
             if constexpr (M > 3) s3 += f * x3[c];
         }
-        out[(size_t) (t0 + 0) * (size_t) rows + (size_t) r] = s0;
-        if constexpr (M > 1) out[(size_t) (t0 + 1) * (size_t) rows + (size_t) r] = s1;
-        if constexpr (M > 2) out[(size_t) (t0 + 2) * (size_t) rows + (size_t) r] = s2;
-        if constexpr (M > 3) out[(size_t) (t0 + 3) * (size_t) rows + (size_t) r] = s3;
+        out[(size_t) 0 * (size_t) stride + (size_t) r] = s0;
+        if constexpr (M > 1) out[(size_t) 1 * (size_t) stride + (size_t) r] = s1;
+        if constexpr (M > 2) out[(size_t) 2 * (size_t) stride + (size_t) r] = s2;
+        if constexpr (M > 3) out[(size_t) 3 * (size_t) stride + (size_t) r] = s3;
     }
 }
 }  // namespace
 
-void bf16_rows_dot_multi(const uint16_t* w, int rows, int cols, const float* x, int nt, float* out) {
-    if (!w || !x || !out || rows <= 0 || cols <= 0 || nt <= 0) return;
+void bf16_rows_dot_multi_strided(const uint16_t* w, int rows, int cols, const float* x, int nt, float* out, int stride) {
+    if (!w || !x || !out || rows <= 0 || cols <= 0 || nt <= 0 || stride < rows) return;
     for (int t0 = 0; t0 < nt; t0 += 4) {
         const int m = nt - t0 < 4 ? nt - t0 : 4;
         const float* x0 = x + (size_t) t0 * (size_t) cols;
+        float* dest = out + (size_t) t0 * (size_t) stride;
         switch (m) {
-            case 1: bf16_rows_dot_tile<1>(w, rows, cols, x0, t0, out); break;
-            case 2: bf16_rows_dot_tile<2>(w, rows, cols, x0, t0, out); break;
-            case 3: bf16_rows_dot_tile<3>(w, rows, cols, x0, t0, out); break;
-            default: bf16_rows_dot_tile<4>(w, rows, cols, x0, t0, out); break;
+            case 1: bf16_rows_dot_tile<1>(w, rows, cols, x0, dest, stride); break;
+            case 2: bf16_rows_dot_tile<2>(w, rows, cols, x0, dest, stride); break;
+            case 3: bf16_rows_dot_tile<3>(w, rows, cols, x0, dest, stride); break;
+            default: bf16_rows_dot_tile<4>(w, rows, cols, x0, dest, stride); break;
         }
     }
 }
 
+void bf16_rows_dot_multi(const uint16_t* w, int rows, int cols, const float* x, int nt, float* out) {
+    bf16_rows_dot_multi_strided(w, rows, cols, x, nt, out, rows);
+}
+
 void bf16_rows_dot(const uint16_t* w, int rows, int cols, const float* x, float* out) {
     if (!w || !x || !out || rows <= 0 || cols <= 0) return;
-    bf16_rows_dot_tile<1>(w, rows, cols, x, 0, out);
+    bf16_rows_dot_tile<1>(w, rows, cols, x, out, rows);
 }
 
 // 2-row Q4_K activation reuse in YMM registers: loads each Q8_K superblock (q8l/q8h + bsums) once for two rows,

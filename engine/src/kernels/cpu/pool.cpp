@@ -798,13 +798,17 @@ void ExpertPool::wait_parked(const char* what) {
     if (n_ <= 0) return;
     hstate_.store(kWaitParked, std::memory_order_relaxed);
     if (diag_pool_on()) hstate_ms_.store(now_ms(), std::memory_order_relaxed);
-    if (pf_inflight_)   // a prefetch still reading stops at its next check; the batch below must not wait for it
+    if (pf_inflight_) {
         pf_abort_.store(true, std::memory_order_release);
+        // A late worker may still be parked without having seen this epoch.
+        // Retire the old head even when the caller decides not to start a
+        // replacement batch (e.g. all of the next layer is resident).
+        const uint32_t old_epoch = epoch_.load(std::memory_order_relaxed);
+        head_.store(pack_head(old_epoch, 0, 0), std::memory_order_release);
+    }
     struct PfEnd {
         ExpertPool* p;
-        ~PfEnd() {
-            if (p->pf_inflight_) { p->pf_inflight_ = false; p->pf_abort_.store(false, std::memory_order_relaxed); }
-        }
+        ~PfEnd() { p->pf_inflight_ = false; }
     } pf_end{this};
     uint32_t spins = 0;
     bool have_t0 = false;

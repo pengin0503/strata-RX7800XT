@@ -1,6 +1,7 @@
 // src/core/expert_source.cpp - the adapter.  See the header for the three clauses of the contract.
 #include "strata/core/expert_source.hpp"
 #include "strata/core/expert_plan_rows.hpp"
+#include "strata/core/expert_dispatch_work.hpp"
 #include "strata/core/expert_activation.hpp"
 #include "strata/core/swift_mid_topk.hpp"
 #include "strata/core/expert_nibble.hpp"

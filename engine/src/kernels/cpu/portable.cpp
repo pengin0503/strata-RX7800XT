@@ -97,7 +97,7 @@ void act_quant_q8_1_zen5(const float* x, ActQ& a) noexcept {
 }
 
 __attribute__((target("avx512f,avx512bw,avx512vl")))
-void bf16_rows_dot_multi_zen5(const uint16_t* w, int rows, int cols, const float* x, int nt, float* out) noexcept {
+void bf16_rows_dot_multi_zen5(const uint16_t* w, int rows, int cols, const float* x, int nt, float* out, int stride) noexcept {
     for (int r = 0; r < rows; ++r) {
         const uint16_t* wr = w + (size_t) r * (size_t) cols;
         if (r + 1 < rows) _mm_prefetch(reinterpret_cast<const char*>(w + (size_t) (r + 1) * (size_t) cols), _MM_HINT_T1);
@@ -121,7 +121,7 @@ void bf16_rows_dot_multi_zen5(const uint16_t* w, int rows, int cols, const float
             }
             float s = _mm512_reduce_add_ps(_mm512_add_ps(acc0, acc1));
             for (; c < cols; ++c) s += bf16f(wr[c]) * xt[c];
-            out[(size_t) t * (size_t) rows + (size_t) r] = s;
+            out[(size_t) t * (size_t) stride + (size_t) r] = s;
         }
     }
 }
@@ -173,11 +173,11 @@ void bf16_rows_dot(const uint16_t* w, int rows, int cols, const float* x, float*
     bf16_rows_dot_multi(w, rows, cols, x, 1, out);
 }
 
-void bf16_rows_dot_multi(const uint16_t* w, int rows, int cols, const float* x, int nt, float* out) {
-    if (!w || !x || !out || rows <= 0 || cols <= 0 || nt <= 0) return;
+void bf16_rows_dot_multi_strided(const uint16_t* w, int rows, int cols, const float* x, int nt, float* out, int stride) {
+    if (!w || !x || !out || rows <= 0 || cols <= 0 || nt <= 0 || stride < rows) return;
 #if defined(STRATA_PORTABLE_ZEN5)
     if (portable_avx512_ok()) {
-        bf16_rows_dot_multi_zen5(w, rows, cols, x, nt, out);
+        bf16_rows_dot_multi_zen5(w, rows, cols, x, nt, out, stride);
         return;
     }
 #endif
@@ -199,9 +199,13 @@ void bf16_rows_dot_multi(const uint16_t* w, int rows, int cols, const float* x, 
             s = vaddvq_f32(vaddq_f32(acc0, acc1));
 #endif
             for (; c < cols; ++c) s += bf16f(wr[c]) * xt[c];
-            out[(size_t) t * (size_t) rows + (size_t) r] = s;
+            out[(size_t) t * (size_t) stride + (size_t) r] = s;
         }
     }
+}
+
+void bf16_rows_dot_multi(const uint16_t* w, int rows, int cols, const float* x, int nt, float* out) {
+    bf16_rows_dot_multi_strided(w, rows, cols, x, nt, out, rows);
 }
 
 // x86-only kernel stubs (referenced by shared code behind x86 ISA feature checks).

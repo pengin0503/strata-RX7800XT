@@ -78,6 +78,10 @@ jobs:
           "$RUNNER_TEMP/swift-routing-writer"
           c++ -std=c++20 -O2 -DNDEBUG -Iengine/include engine/tests/core/expert_plan_rows_test.cpp -o "$RUNNER_TEMP/swift-plan-rows"
           "$RUNNER_TEMP/swift-plan-rows"
+          c++ -std=c++20 -O2 -DNDEBUG -Iengine/include engine/tests/core/expert_dispatch_work_test.cpp -o "$RUNNER_TEMP/expert-dispatch-work"
+          "$RUNNER_TEMP/expert-dispatch-work"
+          c++ -std=c++20 -O2 -DNDEBUG -pthread -Iengine/include engine/tests/core/l3_prefetch_pick_test.cpp -o "$RUNNER_TEMP/l3-prefetch-pick"
+          "$RUNNER_TEMP/l3-prefetch-pick"
 
   host-sanitizers:
     name: Hardware-free C++ sanitizers

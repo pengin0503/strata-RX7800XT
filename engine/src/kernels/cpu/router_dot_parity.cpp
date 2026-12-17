@@ -63,7 +63,22 @@ int main() {
     };
     std::printf("router_dot_parity: %s (avx2 %d, avx %d)\n", cpu::cpu_name().c_str(), (int) cpu::cpu_avx2_ok(),
                 (int) cpu::cpu_avx1_ok());
-    if (cpu::cpu_avx2_ok()) run("avx2", cpu::bf16_rows_dot_multi);
+    if (cpu::cpu_avx2_ok()) {
+        run("avx2", cpu::bf16_rows_dot_multi);
+        // Store a partial worker slice directly into a larger token-major matrix.
+        for (int nt = 1; nt <= MAXT; ++nt) for (int cols : {8, 9, 31, 2560}) {
+            constexpr int rows = 19, start = 6, stride = 31;
+            std::vector<float> packed((size_t) nt * rows), strided((size_t) nt * stride, -321.25f);
+            cpu::bf16_rows_dot_multi(w.data(), rows, cols, x.data(), nt, packed.data());
+            cpu::bf16_rows_dot_multi_strided(w.data(), rows, cols, x.data(), nt, strided.data() + start, stride);
+            for (int t = 0; t < nt; ++t) {
+                const float* row = strided.data() + (size_t) t * stride;
+                if (std::memcmp(row + start, packed.data() + (size_t) t * rows, rows * sizeof(float)) != 0) ++failures;
+                for (int c = 0; c < stride; ++c)
+                    if ((c < start || c >= start + rows) && row[c] != -321.25f) ++failures;
+            }
+        }
+    }
     if (cpu::cpu_avx1_ok()) run("avx", cpu::bf16_rows_dot_multi_avx1);
     std::printf("router_dot_parity: %d failures\n", failures);
     return failures == 0 ? 0 : 1;

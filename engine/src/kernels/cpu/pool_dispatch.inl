@@ -420,6 +420,7 @@ void ExpertPool::prefetch_next(const L3Prefetch& q, const float* x, const int32_
     if (!static_slices_ || n_ <= 0 || q.router == nullptr || q.nt <= 0 || q.top <= 0 ||
         q.n_expert <= 0 || q.n_embd <= 0 || q.k <= 0 || !q.blob || x == nullptr || res_row == nullptr) return;
     wait_parked("before a prefetch");
+    if (std::none_of(res_row, res_row + q.n_expert, [](int32_t slot) { return slot < 0; })) return;
     pfq_ = q;
     const size_t nx = (size_t) q.nt * (size_t) q.n_embd;
     pf_x_.resize(nx);
@@ -427,7 +428,8 @@ void ExpertPool::prefetch_next(const L3Prefetch& q, const float* x, const int32_
     pf_res_.resize((size_t) q.n_expert);
     if (q.n_expert > 0) std::memcpy(pf_res_.data(), res_row, (size_t) q.n_expert * sizeof(int32_t));
     pf_logits_.resize((size_t) q.nt * (size_t) q.n_expert);
-    pf_arrive_.store(0, std::memory_order_relaxed);
+    pf_picks_.reset();
+    pf_abort_.store(false, std::memory_order_relaxed);
     mode_ = 9;
     njobs_ = n_;
     per_worker_ = true;
@@ -439,35 +441,29 @@ void ExpertPool::prefetch_task(int j) {
     const L3Prefetch& q = pfq_;
     const int W = n_;
     auto stop = [&] { return pf_abort_.load(std::memory_order_acquire); };
+    if (stop()) return;
     // 1. this worker's experts of the router: logits [t][e] for e in [e0, e1)
     const int e0 = (int) ((int64_t) q.n_expert * j / W);
     const int e1 = (int) ((int64_t) q.n_expert * (j + 1) / W);
     const int ne = e1 - e0;
     if (ne > 0) {
-        const size_t tmp_need = (size_t) ne * (size_t) (std::min)(8, q.nt);
-        alignas(64) float stack_tmp[1024];
-        thread_local std::vector<float> heap_tmp;
-        float* tmp_ptr = stack_tmp;
-        if (tmp_need > 1024) {
-            heap_tmp.resize(tmp_need);
-            tmp_ptr = heap_tmp.data();
-        }
         for (int t0 = 0; t0 < q.nt; t0 += 8) {
             if (stop()) return;
             const int nt = (std::min)(8, q.nt - t0);
             const uint16_t* rw = q.router + (size_t) e0 * (size_t) q.n_embd;
             const float* rx = pf_x_.data() + (size_t) t0 * (size_t) q.n_embd;
+            float* logits = pf_logits_.data() + (size_t) t0 * (size_t) q.n_expert + (size_t) e0;
             bool done_simd = false;
 #if defined(STRATA_NATIVE_EXPERTS)
             if (cpu_avx2_ok()) {
-                bf16_rows_dot_multi(rw, ne, q.n_embd, rx, nt, tmp_ptr);
+                bf16_rows_dot_multi_strided(rw, ne, q.n_embd, rx, nt, logits, q.n_expert);
                 done_simd = true;
             }
 #endif
             if (!done_simd) {
                 for (int t = 0; t < nt; ++t) {
                     const float* xt = rx + (size_t) t * (size_t) q.n_embd;
-                    float* ot = tmp_ptr + (size_t) t * (size_t) ne;
+                    float* ot = logits + (size_t) t * (size_t) q.n_expert;
                     for (int r = 0; r < ne; ++r) {
                         const uint16_t* wr = rw + (size_t) r * (size_t) q.n_embd;
                         float s = 0.0f;
@@ -481,59 +477,36 @@ void ExpertPool::prefetch_task(int j) {
                     }
                 }
             }
-            for (int t = 0; t < nt; ++t)
-                std::memcpy(pf_logits_.data() + (size_t) (t0 + t) * (size_t) q.n_expert + (size_t) e0,
-                            tmp_ptr + (size_t) t * (size_t) ne, (size_t) ne * sizeof(float));
         }
     }
-    // 2. every worker's logits are in
-    pf_arrive_.fetch_add(1, std::memory_order_acq_rel);
+    // A single worker matches the old votes and publishes the exact same
+    // selected blobs. Otherwise every worker re-sorted all tokens again.
+    if (pf_picks_.arrive_last(W)) {
+        alignas(64) int32_t stack_order[512];
+        alignas(64) int32_t stack_votes[512];
+        thread_local std::vector<int32_t> overflow;
+        int32_t* order = stack_order;
+        int32_t* votes = stack_votes;
+        if (q.n_expert > 512) {
+            overflow.resize((size_t) q.n_expert * 2);
+            order = overflow.data();
+            votes = order + q.n_expert;
+        }
+        int picks[detail::kPrefetchMaxPicks];
+        const int np = stop() ? 0 : detail::l3_prefetch_picks(pf_logits_.data(), pf_res_.data(), q.n_expert, q.nt,
+                                                           q.k, q.top, order, votes, picks);
+        int blobs = 0;
+        for (int p = 0; p < np && !stop(); ++p)
+            if (const auto* blob = q.blob(picks[p])) pf_picks_.blobs[(size_t) blobs++] = blob;
+        pf_picks_.publish(blobs);
+    }
+    int np;
     uint32_t pf_spins = 0;
-    while (pf_arrive_.load(std::memory_order_acquire) < W) {
+    while ((np = pf_picks_.ready()) < 0) {
         if (stop()) return;
         pool_dispatch_spin_pause(pf_spins);
     }
-    // 3. the same picks on every worker: votes (k - rank) of the tokens' top k, experts not in VRAM, the best `top`
-    alignas(64) int32_t stack_order[512];
-    alignas(64) int32_t stack_votes[512];
-    thread_local std::vector<int32_t> heap_order;
-    thread_local std::vector<int32_t> heap_votes;
-    int32_t* order_ptr = stack_order;
-    int32_t* votes_ptr = stack_votes;
-    if (q.n_expert > 512) {
-        heap_order.resize((size_t) q.n_expert);
-        heap_votes.resize((size_t) q.n_expert);
-        order_ptr = heap_order.data();
-        votes_ptr = heap_votes.data();
-    }
-    std::memset(votes_ptr, 0, (size_t) q.n_expert * sizeof(int32_t));
-    const int k = (std::min)(q.k, q.n_expert);
-    for (int t = 0; t < q.nt; ++t) {
-        const float* lt = pf_logits_.data() + (size_t) t * (size_t) q.n_expert;
-        for (int e = 0; e < q.n_expert; ++e) order_ptr[e] = e;
-        std::partial_sort(order_ptr, order_ptr + k, order_ptr + q.n_expert, [&](int32_t a, int32_t b) {
-            const float la = lt[(size_t) a], lb = lt[(size_t) b];
-            const bool a_nan = std::isnan(la), b_nan = std::isnan(lb);
-            if (a_nan != b_nan) return !a_nan;
-            if (a_nan) return a < b;
-            return la > lb || (la == lb && a < b);
-        });
-        for (int r = 0; r < k; ++r) {
-            const int32_t ex = order_ptr[r];
-            if (pf_res_[(size_t) ex] < 0) votes_ptr[ex] += k - r;
-        }
-    }
-    alignas(64) int picks[16];
-    int np = 0;
-    const int top = (std::min)(q.top, 16);
-    for (int p = 0; p < top; ++p) {
-        int best = -1;
-        for (int e = 0; e < q.n_expert; ++e)
-            if (votes_ptr[e] > 0 && (best < 0 || votes_ptr[e] > votes_ptr[best])) best = e;
-        if (best < 0) break;
-        picks[np++] = best;
-        votes_ptr[best] = 0;
-    }
+    if (stop() || np == 0) return;
     // 4. read this worker's slices of the picked blobs: the gate and up rows [ff*j/W, ff*(j+1)/W), the down rows
     // [embd*j/W, embd*(j+1)/W) - exactly the rows the static phases give this worker
     const NativeFmt& f = q.fmt;
@@ -553,8 +526,7 @@ void ExpertPool::prefetch_task(int j) {
         return true;
     };
     for (int p = 0; p < np; ++p) {
-        const uint8_t* b = q.blob(picks[p]);
-        if (b == nullptr) continue;
+        const uint8_t* b = pf_picks_.blobs[(size_t) p];
         if (!touch(b + (size_t) g0 * f.gu_row, (size_t) (g1 - g0) * f.gu_row)) break;
         if (!touch(b + f.up_off + (size_t) g0 * f.gu_row, (size_t) (g1 - g0) * f.gu_row)) break;
         if (!touch(b + f.down_off + (size_t) d0 * f.d_row, (size_t) (d1 - d0) * f.d_row)) break;

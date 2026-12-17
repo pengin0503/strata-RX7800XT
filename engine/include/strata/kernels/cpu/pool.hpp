@@ -27,6 +27,7 @@
 // batch, whose description the host cannot change until that job's `done` has landed.
 #pragma once
 
+#include "strata/kernels/cpu/l3_prefetch_pick.hpp"
 #include "strata/kernels/cpu/expert.hpp"
 #include "strata/kernels/cpu/native_expert.hpp"
 #include "strata/kernels/cpu/pool_plan.hpp"
@@ -263,11 +264,12 @@ public:
         const uint16_t* router = nullptr;
         int n_embd = 0, n_expert = 0, nt = 0, k = 0, top = 0;
         NativeFmt fmt;
+        // Resolves one stable source pointer per pick; the workers only read its slices.
         std::function<const uint8_t*(int)> blob;
     };
     /// Publishes the prefetch and returns at once: every worker computes its share of the router's logits on `x`
-    /// (nt x n_embd, copied), all of them pick the same `top` experts not in VRAM (`res_row[e] >= 0`) by their votes
-    /// over the tokens' top k, and each reads its static slices of those blobs.  The next batch of any kind stops it.
+    /// (nt x n_embd, copied), the last worker selects the nonresident experts and resolves each blob once,
+    /// then all workers read their static slices. The next batch of any kind stops it.
     void prefetch_next(const L3Prefetch& q, const float* x, const int32_t* res_row);
     /// run_split_multi's phases, accumulated ms: gate/up rows, the intermediate quantization, down rows.
     double ms_multi_gu = 0, ms_multi_q = 0, ms_multi_down = 0;
@@ -319,7 +321,7 @@ private:
     bool per_worker_ = false;      // this batch's tasks are per worker (written before the publish, read after it)
     bool pf_inflight_ = false;     // a prefetch batch was published and has not been waited for (host only)
     std::atomic<bool> pf_abort_{false};
-    std::atomic<int> pf_arrive_{0};
+    detail::L3PrefetchPublication pf_picks_;
     L3Prefetch pfq_;
     std::vector<float> pf_x_, pf_logits_;
     std::vector<int32_t> pf_res_;

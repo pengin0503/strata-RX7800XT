@@ -8,6 +8,7 @@
 #include "strata/kernels/swift_mall_cold.hpp"
 #include "strata/core/per_device_flag.hpp"
 #include "strata/core/sm120_series.hpp"
+#include "strata/core/sm75_series.hpp"
 #include "strata/core/defaults_026.hpp"
 #include "strata/core/device_hits_plan.hpp"
 #include "strata/core/cold_dynamic_topk.hpp"

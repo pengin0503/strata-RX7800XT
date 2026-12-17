@@ -1065,8 +1065,7 @@ struct MixedSplitGpuSpan {
     }
 };
 inline bool mixed_split_timing() {
-    static const bool on = std::getenv("STRATA_SPLIT_TIMING") != nullptr;
-    return on;
+    return std::getenv("STRATA_SPLIT_TIMING") != nullptr;
 }
 
 /// The host's end of the front link: the worker process, the shared hand-off memory and the calls the first local

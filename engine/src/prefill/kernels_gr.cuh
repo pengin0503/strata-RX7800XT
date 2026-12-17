@@ -205,11 +205,24 @@ __global__ void __launch_bounds__(256) gr_write_norm_rs_kernel(float* __restrict
             int k = 0;
 #pragma unroll
             for (int d4 = threadIdx.x; d4 < N4; d4 += 256, ++k) {
+#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__))
+                typedef uint32_t gr_u4 __attribute__((ext_vector_type(4)));
+                const gr_u4 ru = __builtin_nontemporal_load(reinterpret_cast<const gr_u4*>(r4 + d4));
+                const float4 rv = make_float4(__uint_as_float(ru[0]), __uint_as_float(ru[1]),
+                                              __uint_as_float(ru[2]), __uint_as_float(ru[3]));
+#else
                 const float4 rv = r4[d4];
+#endif
                 const float4 bv = bo4[d4];
                 const float4 xv = make_float4(fmaf(bv.x, sc, rv.x), fmaf(bv.y, sc, rv.y),
                                               fmaf(bv.z, sc, rv.z), fmaf(bv.w, sc, rv.w));
+#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__))
+                const gr_u4 xu = {__float_as_uint(xv.x), __float_as_uint(xv.y),
+                                  __float_as_uint(xv.z), __float_as_uint(xv.w)};
+                __builtin_nontemporal_store(xu, reinterpret_cast<gr_u4*>(r4 + d4));
+#else
                 r4[d4] = xv;
+#endif
                 v[k] = xv;
                 reinterpret_cast<float4*>(xs)[d4] = xv;
             }

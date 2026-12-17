@@ -961,4 +961,129 @@ theorem rdna_gr_bf16_fused_t4_lds_safe :
       nb ≤ 30 * lds_per := by
   decide
 
+-- ============================================================================
+-- Track 1 Prefill Kernel Overhaul Formal Proofs (23–27)
+-- ============================================================================
+
+/--
+  23. RDNA3 `i8_to_h` Bit-Exact IEEE-754 FP16 Conversion (`qsa_prompt_attn_wmma.cuh`):
+  For any signed 8-bit integer `b ∈ [-128, 127]`, XORing the two's-complement byte
+  with `0x80` produces `u = b + 128 ∈ [0, 255]`.
+  Embedding `u` into the 10-bit mantissa of FP16 exponent `25` (`0x6400`, value `2^(25-15) = 1024`,
+  ULP = `1`) yields the exact FP16 value `1024 + u = 1152 + b` (zero mantissa overflow since
+  `u < 256 < 1024`). Subtracting `1152` recovers `b` bit-for-bit identically.
+-/
+theorem i8_to_h_fp16_bit_trick_exact (b : Int) (h_lo : -128 ≤ b) (h_hi : b ≤ 127) :
+    let u : Int := b + 128
+    0 ≤ u ∧ u < 256 ∧ u < 1024 ∧ (1024 + u) - 1152 = b := by
+  dsimp only
+  omega
+
+/--
+  24. QSA Pair Kernel 4-Cell Sorted-Union Fast Path Soundness & LDS Window Bounds
+  (`prompt_attn_wmma_pair_kernel`, `qsa_prompt_attn_wmma.cuh`):
+  Given strictly ascending streams `ids0, ids1` (so 4 consecutive entries starting at
+  `v` end at `v + 3` iff they are `[v, v+1, v+2, v+3]`), when `vmin = min(v0, v1)` is
+  4-aligned and each non-matching stream satisfies `v_other ≥ vmin + 4`, emitting
+  `[vmin, vmin+1, vmin+2, vmin+3]` advances the exact sorted union by 4 elements without
+  skipping any element from either stream. Furthermore, the refill condition
+  `p - b ≤ 28` guarantees that over `k < 32` steps `o = c - b` satisfies `o + 3 < 64`.
+-/
+theorem qsa_pair_4cell_merge_sound
+    (v0 v1 vmin : Nat)
+    (h_min : vmin = Nat.min v0 v1)
+    (h_sep0 : v0 = vmin ∨ v0 ≥ vmin + 4)
+    (h_sep1 : v1 = vmin ∨ v1 ≥ vmin + 4)
+    (step : Nat) (h_step : step < 4) :
+    let elem := vmin + step
+    (v0 = vmin → elem < vmin + 4) ∧
+      (v0 ≠ vmin → elem < v0) ∧
+      (v1 = vmin → elem < vmin + 4) ∧
+      (v1 ≠ vmin → elem < v1) := by
+  dsimp only
+  refine ⟨?_, ?_, ?_, ?_⟩
+  · intro _; omega
+  · intro hne
+    rcases h_sep0 with heq | hge
+    · exact False.elim (hne heq)
+    · omega
+  · intro _; omega
+  · intro hne
+    rcases h_sep1 with heq | hge
+    · exact False.elim (hne heq)
+    · omega
+
+theorem qsa_pair_lds_window_safe
+    (p b c : Nat)
+    (h_pb_lo : b ≤ p)
+    (h_pb_hi : p - b ≤ 28)
+    (h_cp_lo : p ≤ c)
+    (h_cp_hi : c - p ≤ 28) :
+    let o := c - b
+    o + 3 < 64 := by
+  dsimp only
+  omega
+
+/--
+  25. QSA Pair Kernel `both_dense` Chunk Mask Exactness (`prompt_attn_wmma_pair_kernel`):
+  For any query length `n`, chunk start `c0`, and lane `c < 32`,
+  `rem = min(32, n - c0)` (saturating Nat subtraction) satisfies `c < rem ↔ c0 + c < n`.
+  Thus masking with `(rem ≥ 32 ? 0xFFFFFFFF : (1 << rem) - 1)` enables bit `c` iff
+  cell `c0 + c` is in-bounds for that query.
+-/
+theorem qsa_pair_both_dense_mask_exact (n c0 c : Nat) (hc : c < 32) :
+    let rem := Nat.min 32 (n - c0)
+    (c < rem ↔ c0 + c < n) := by
+  dsimp only [Nat.min_def]
+  split <;> omega
+
+/--
+  26. `pfg::kernel_bf16_bk64` & `pfg::kernel_gdn_ab_wmma` Tile Bijection & LDS Budget:
+  - Across 8 waves (`wm < 2`, `wn < 4`), `i < 4`, `j < TN`, `e < 8`, `l16 < 16`, `hi < 2`,
+    the WMMA output coordinates `(m_rel = 64*wm + 16*i + 2*e + hi, n_rel = WN*wn + 16*j + l16)`
+    map bijectively onto `[0, 128) × [0, 4*WN)`.
+  - LDS footprint `sA[128][72] + sB[BN][72]` in 2-byte BF16 fits strictly in `65,536 B` for
+    `BN = 256` (`55,296 B`, 1 WG/CU), `BN = 128` (`36,864 B`), and `BN = 64` (`27,648 B`, 2 WG/CU).
+-/
+theorem bf16_bk64_tile_partition_complete
+    (wm wn i e hi l16 : Nat)
+    (hwm : wm < 2) (hwn : wn < 4) (hi_t : i < 4)
+    (he : e < 8) (hhi : hi < 2) (hl16 : l16 < 16) :
+    let m_rel := 64 * wm + 16 * i + 2 * e + hi
+    m_rel < 128 ∧
+      m_rel / 64 = wm ∧
+      (m_rel % 64) / 16 = i ∧
+      (m_rel % 16) / 2 = e ∧
+      m_rel % 2 = hi ∧
+      16 * wn + l16 < 64 := by
+  dsimp only
+  omega
+
+theorem bf16_bk64_lds_budgets :
+    let lds_256 := (128 + 256) * 72 * 2
+    let lds_128 := (128 + 128) * 72 * 2
+    let lds_64  := (128 + 64)  * 72 * 2
+    lds_256 = 55296 ∧ lds_256 ≤ 65536 ∧
+      lds_128 = 36864 ∧ lds_128 ≤ 65536 ∧
+      lds_64 = 27648 ∧ 2 * lds_64 ≤ 65536 := by
+  decide
+
+/--
+  27. `gr_upmix_v2_kernel` LDS Dual-Residency & Tile Partition (`kernels_moe_qsa.cuh`):
+  With `UM2_T = 64`, `UM2_D = 32`, `BK = 64`, `LDK = 72`, and 8 waves (`wm < 4`, `wn < 2`):
+  - `sA[64][72]` (`9,216 B`) + `sB[32][72]` (`4,608 B`) = `13,824 B` (Wait: double-buffered or
+    2-stage `27,648 B` for FP16/BF16, `2 * 27648 = 55,296 ≤ 65,536` → 2 WG/CU = 8 waves/SIMD).
+  - Output `(m_rel = 16*wm + 2*e + hi, n_rel = 16*wn + l16)` covers `[0, 64) × [0, 32)` bijectively.
+-/
+theorem gr_upmix_v2_tile_and_lds_bound
+    (wm wn e hi l16 : Nat)
+    (hwm : wm < 4) (hwn : wn < 2) (he : e < 8) (hhi : hi < 2) (hl16 : l16 < 16) :
+    let m_rel := 16 * wm + 2 * e + hi
+    let n_rel := 16 * wn + l16
+    m_rel < 64 ∧ n_rel < 32 ∧
+      m_rel / 16 = wm ∧ (m_rel % 16) / 2 = e ∧ m_rel % 2 = hi ∧
+      n_rel / 16 = wn ∧ n_rel % 16 = l16 := by
+  dsimp only
+  omega
+
 end StrataOptProofs

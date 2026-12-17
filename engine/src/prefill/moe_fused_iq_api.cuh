@@ -514,13 +514,14 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
             g_dm16_used = d16_h;
 #if !defined(STRATA_FUSED_GEO_N_EMBD)  // the Q36 copy never supplies h11p inputs
             const bool short_b = pf_iq_env_h11p_b_short();
-            const bool b_try = short_b && d.g1101 && !d16_h && n >= 32768;
+            const bool b_try_any = short_b && d.g1101 && n >= 32768;
+            const bool b_try = b_try_any && !d16_h;
             const bool wide_iq3 = pf_iq_env_h11p_iq3_wide();
             unsigned wide_products = 0, short_products = 0, fold_products = 0, tail_products = 0, prefix_products = 0;
             unsigned scale_products = 0;
             int fold = -1, b_tail_zero = -1, reuse_scale = -1;
 #if defined(__linux__)
-            if (b_try && wide_iq3 && kMoeEmbd == 2048 && kMoeFF == 512 &&
+            if (b_try_any && wide_iq3 && kMoeEmbd == 2048 && kMoeFF == 512 &&
                 (g.gu_type == T_IQ3_XXS || g.gu_type == T_IQ3_S) &&
                 (g.d_type == T_IQ3_XXS || g.d_type == T_IQ3_S)) {
                 reuse_scale = (int) pf_iq_parse_env_ll("STRATA_PF_H11P_IQ3_SCALE_REUSE", -1, 0, 1);
@@ -559,7 +560,7 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
                 // which the direct B stage removes or avoids private scratch.
                 if constexpr (T == T_IQ2_XXS || T == T_IQ2_XS || T == T_IQ2_S ||
                               T == T_IQ3_XXS || T == T_IQ3_S) {
-                    if (b_try) {
+                    if (b_try || (GU && b_try_any && (T != T_IQ2_XXS))) {
                         // Keep the short-B gate intact, including gfx1101, row
                         // count and FP32-down; change only the IQ3 payload reader.
                         if constexpr (T == T_IQ3_XXS || T == T_IQ3_S) {
@@ -625,6 +626,34 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
                             b, g, tb, GU ? x16 : h16, src, GU ? h16 : nullptr, GU ? nullptr : dm);
                         short_products |= GU ? 1u : 2u;
                         return;
+                    }
+                    if constexpr (!GU) {
+                        if (d16_h && b_try_any) {
+                            if constexpr (T == T_IQ3_XXS || T == T_IQ3_S) {
+                                if (reuse_scale == 1) {
+                                    const unsigned grid = (unsigned) std::min<int64_t>(
+                                        items, (int64_t) d.sms * nh_blocks_wgp<T, false, true, true, true, false, false, true>());
+                                    native_h11p_kernel<T, false, true, true, true, false, false, false, true><<<grid, NW_THREADS, 0, s>>>(
+                                        b, g, tb, h16, src, nullptr, dm);
+                                    scale_products |= 2u; short_products |= 2u; wide_products |= 2u;
+                                    return;
+                                }
+                                if (wide_iq3) {
+                                    const unsigned grid = (unsigned) std::min<int64_t>(
+                                        items, (int64_t) d.sms * nh_blocks_wgp<T, false, true, true, true>());
+                                    native_h11p_kernel<T, false, true, true, true><<<grid, NW_THREADS, 0, s>>>(
+                                        b, g, tb, h16, src, nullptr, dm);
+                                    short_products |= 2u; wide_products |= 2u;
+                                    return;
+                                }
+                            }
+                            const unsigned grid = (unsigned) std::min<int64_t>(
+                                items, (int64_t) d.sms * nh_blocks_wgp<T, false, true, true>());
+                            native_h11p_kernel<T, false, true, true><<<grid, NW_THREADS, 0, s>>>(
+                                b, g, tb, h16, src, nullptr, dm);
+                            short_products |= 2u;
+                            return;
+                        }
                     }
                 }
 #endif

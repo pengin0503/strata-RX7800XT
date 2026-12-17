@@ -60,6 +60,14 @@ bool strata_pf_hcdown_exact_bf16(const uint16_t* X, int64_t ldx, const uint16_t*
                                  int64_t K, void* stream = nullptr);
 bool strata_pf_gemm_f16_ld(const uint16_t* X, int64_t ldx, const uint16_t* W, int64_t ldw, float* Y, int64_t T,
                            int64_t N, int64_t K, int64_t ldy, float beta, void* stream = nullptr);
+/// RDNA3 (gfx1101) BF16 WMMA PFG GEMM: replaces slow rocBLAS MT64x32x8 BF16 fallbacks (router, QSA indexer, PLE).
+#if defined(STRATA_USE_HIP)
+bool strata_pf_gemm_bf16_ld(const uint16_t* X, int64_t ldx, const uint16_t* W, int64_t ldw, float* Y, int64_t T,
+                            int64_t N, int64_t K, int64_t ldy, float beta, void* stream = nullptr);
+#else
+inline bool strata_pf_gemm_bf16_ld(const uint16_t*, int64_t, const uint16_t*, int64_t, float*, int64_t,
+                                   int64_t, int64_t, int64_t, float, void* = nullptr) { return false; }
+#endif
 /// True when the products above can run on the current device (the gfx11 matrix cores).  Host code that pads an
 /// activation's row stride for them (STRATA_PF_PAD, prefill.cpp) must ask this first: on another card no kernel takes
 /// a padded X, and Gemm::native would have to copy the rows unpadded.

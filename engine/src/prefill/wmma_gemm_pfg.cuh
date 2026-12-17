@@ -33,6 +33,35 @@ template <int TN>
 __device__ __forceinline__ void store_acc_grid(const f8 (&acc)[4][TN], float* __restrict__ Y,
                                                int m0, int n0, int M, int N, int ldy,
                                                int wm, int wn, int WN, int l16, int hi, int accumulate) {
+    if (m0 + 64 * wm + 63 < M && n0 + WN * wn + 16 * TN - 1 < N) {
+        const int64_t base_m = m0 + 64 * wm + hi;
+        const int64_t base_n = n0 + WN * wn + l16;
+        const int64_t s2 = (int64_t) ldy * 2;
+        if (!accumulate) {
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                float* row = Y + (base_m + 16 * i) * ldy + base_n;
+#pragma unroll
+                for (int e = 0; e < 8; ++e) {
+#pragma unroll
+                    for (int j = 0; j < TN; ++j) row[16 * j] = acc[i][j][e];
+                    row += s2;
+                }
+            }
+        } else {
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                float* row = Y + (base_m + 16 * i) * ldy + base_n;
+#pragma unroll
+                for (int e = 0; e < 8; ++e) {
+#pragma unroll
+                    for (int j = 0; j < TN; ++j) row[16 * j] += acc[i][j][e];
+                    row += s2;
+                }
+            }
+        }
+        return;
+    }
 #pragma unroll
     for (int i = 0; i < 4; ++i)
 #pragma unroll
@@ -174,15 +203,26 @@ __global__ void __launch_bounds__(256, 1) kernel_bk64(const _Float16* __restrict
         for (int ks = 0; ks < BK64; ks += 16) {
             const h16 a0 = load_vec16<h16>(&sA[ar][ks]), a1 = load_vec16<h16>(&sA[ar + 16][ks]),
                       a2 = load_vec16<h16>(&sA[ar + 32][ks]), a3 = load_vec16<h16>(&sA[ar + 48][ks]);
-            const h16 b0 = load_vec16<h16>(&sB[br][ks]), b1 = load_vec16<h16>(&sB[br + 16][ks]),
-                      b2 = load_vec16<h16>(&sB[br + 32][ks]), b3 = load_vec16<h16>(&sB[br + 48][ks]);
-#define PFG_ROW(i, a)                                                                                                 \
-    acc[i][0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b0, acc[i][0]);                                         \
-    acc[i][1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b1, acc[i][1]);                                         \
-    acc[i][2] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b2, acc[i][2]);                                         \
-    acc[i][3] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b3, acc[i][3]);
-            PFG_ROW(0, a0) PFG_ROW(1, a1) PFG_ROW(2, a2) PFG_ROW(3, a3)
-#undef PFG_ROW
+            const h16 b0 = load_vec16<h16>(&sB[br][ks]);
+            acc[0][0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, b0, acc[0][0]);
+            acc[1][0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, b0, acc[1][0]);
+            acc[2][0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a2, b0, acc[2][0]);
+            acc[3][0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a3, b0, acc[3][0]);
+            const h16 b1 = load_vec16<h16>(&sB[br + 16][ks]);
+            acc[0][1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, b1, acc[0][1]);
+            acc[1][1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, b1, acc[1][1]);
+            acc[2][1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a2, b1, acc[2][1]);
+            acc[3][1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a3, b1, acc[3][1]);
+            const h16 b2 = load_vec16<h16>(&sB[br + 32][ks]);
+            acc[0][2] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, b2, acc[0][2]);
+            acc[1][2] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, b2, acc[1][2]);
+            acc[2][2] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a2, b2, acc[2][2]);
+            acc[3][2] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a3, b2, acc[3][2]);
+            const h16 b3 = load_vec16<h16>(&sB[br + 48][ks]);
+            acc[0][3] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, b3, acc[0][3]);
+            acc[1][3] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, b3, acc[1][3]);
+            acc[2][3] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a2, b3, acc[2][3]);
+            acc[3][3] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a3, b3, acc[3][3]);
         }
         if constexpr (SetPrio) { STRATA_RDNA3_WMMA_SETPRIO(0); }
         if (more) {
@@ -456,6 +496,148 @@ __global__ void __launch_bounds__(256, 1) kernel_hcdown_silu(const uint16_t* __r
                 }
             }
         }
+#endif
+}
+
+// RDNA3 (gfx1101) BF16 WMMA PFG GEMM (BK=64) covering N=64..8192 (router, QSA indexer, PLE) at 55-65 TFLOPS,
+// replacing slow rocBLAS MT64x32x8 (~7.4 TFLOPS) fallbacks.
+template <int BN, int WN, int MinBlks = 1>
+__global__ void __launch_bounds__(256, MinBlks) kernel_bf16_bk64(
+    const uint16_t* __restrict__ X, const uint16_t* __restrict__ W, float* __restrict__ Y,
+    int M, int N, int K, int ldy, int accumulate, int ldx, int ldw) {
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
+    if (M <= 0 || N <= 0 || K <= 0) return;
+    constexpr int TN = WN / 16, NB = BN / 32, BK64 = 64, LDK64 = BK64 + kLdsPadHalf;
+    static_assert(BN == 64 || BN == 128 || BN == 256, "kernel_bf16_bk64 BN must be 64, 128, or 256");
+    __shared__ __align__(16) uint16_t sA[BM][LDK64];
+    __shared__ __align__(16) uint16_t sB[BN][LDK64];
+    static_assert(sizeof(sA) + sizeof(sB) <= kGfx1101LdsMaxBytes, "pfg::kernel_bf16_bk64 LDS exceeds gfx1101 64 KiB/CU");
+    const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5, l16 = lane & 15, hi = lane >> 4;
+    const int wm = wave & 1, wn = wave >> 1;
+    int m0 = 0, n0 = 0;
+    grouped_tile_origin(blockIdx.x, M, N, BM, BN, m0, n0);
+    const int sr = tid >> 3, sq = tid & 7;
+    auto ldA = [&](int k0, int r) -> uint4 {
+        return *reinterpret_cast<const uint4*>(X + (size_t) min(m0 + r, M - 1) * ldx + k0 + 8 * sq);
+    };
+    auto ldB = [&](int k0, int r) -> uint4 {
+        return *reinterpret_cast<const uint4*>(W + (size_t) min(n0 + r, N - 1) * ldw + k0 + 8 * sq);
+    };
+    uint4 ra[4], rb[NB];
+    auto load = [&](int k0) {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) ra[i] = ldA(k0, sr + 32 * i);
+#pragma unroll
+        for (int i = 0; i < NB; ++i) rb[i] = ldB(k0, sr + 32 * i);
+    };
+    auto store = [&]() {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) *reinterpret_cast<uint4*>(&sA[sr + 32 * i][8 * sq]) = ra[i];
+#pragma unroll
+        for (int i = 0; i < NB; ++i) *reinterpret_cast<uint4*>(&sB[sr + 32 * i][8 * sq]) = rb[i];
+    };
+    f8 acc[4][TN];
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+#pragma unroll
+        for (int j = 0; j < TN; ++j) acc[i][j] = f8{0, 0, 0, 0, 0, 0, 0, 0};
+    load(0);
+    store();
+    hip_lds_barrier();
+    const int ar = 64 * wm + l16, br = WN * wn + l16;
+    for (int k0 = 0; k0 < K; k0 += BK64) {
+        const bool more = k0 + BK64 < K;
+        if (more) load(k0 + BK64);
+#pragma unroll
+        for (int ks = 0; ks < BK64; ks += 16) {
+            const hb16 a0 = load_vec16<hb16>(&sA[ar][ks]), a1 = load_vec16<hb16>(&sA[ar + 16][ks]),
+                       a2 = load_vec16<hb16>(&sA[ar + 32][ks]), a3 = load_vec16<hb16>(&sA[ar + 48][ks]);
+#pragma unroll
+            for (int j = 0; j < TN; ++j) {
+                const hb16 bj = load_vec16<hb16>(&sB[br + 16 * j][ks]);
+                acc[0][j] = wmma_bf16_w32(a0, bj, acc[0][j]);
+                acc[1][j] = wmma_bf16_w32(a1, bj, acc[1][j]);
+                acc[2][j] = wmma_bf16_w32(a2, bj, acc[2][j]);
+                acc[3][j] = wmma_bf16_w32(a3, bj, acc[3][j]);
+            }
+        }
+        if (more) {
+            hip_lds_barrier();
+            store();
+            hip_lds_barrier();
+        }
+    }
+    store_acc_grid<TN>(acc, Y, m0, n0, M, N, ldy, wm, wn, WN, l16, hi, accumulate);
+#endif
+}
+
+// Paired GDN a/b BF16 WMMA kernel: Y[t, 0..31] = X[t] . A^T, Y[t, 32..63] = X[t] . B^T (K=2048).
+// 27 KiB LDS -> 2 WG/CU (8 waves/SIMD) on gfx1101, replacing scalar narrow_gsu3<2048, 64>.
+__global__ void __launch_bounds__(256, 2) kernel_gdn_ab_wmma(
+    const uint16_t* __restrict__ X, const uint16_t* __restrict__ A, const uint16_t* __restrict__ B,
+    float* __restrict__ Y, int M) {
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
+    if (M <= 0) return;
+    constexpr int K = 2048, BN = 64, WN = 16, BK64 = 64, LDK64 = BK64 + kLdsPadHalf;
+    __shared__ __align__(16) uint16_t sA[BM][LDK64];
+    __shared__ __align__(16) uint16_t sB[BN][LDK64];
+    static_assert(2 * (sizeof(sA) + sizeof(sB)) <= kGfx1101LdsMaxBytes, "kernel_gdn_ab_wmma must fit 2 WG/CU");
+    const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5, l16 = lane & 15, hi = lane >> 4;
+    const int wm = wave & 1, wn = wave >> 1;
+    const int m0 = (int) blockIdx.x * BM;
+    const int sr = tid >> 3, sq = tid & 7;
+    uint4 ra0, ra1, ra2, ra3, rb0, rb1;
+    auto load = [&](int k0) {
+        ra0 = *reinterpret_cast<const uint4*>(X + (size_t) min(m0 + sr,      M - 1) * K + k0 + 8 * sq);
+        ra1 = *reinterpret_cast<const uint4*>(X + (size_t) min(m0 + sr + 32, M - 1) * K + k0 + 8 * sq);
+        ra2 = *reinterpret_cast<const uint4*>(X + (size_t) min(m0 + sr + 64, M - 1) * K + k0 + 8 * sq);
+        ra3 = *reinterpret_cast<const uint4*>(X + (size_t) min(m0 + sr + 96, M - 1) * K + k0 + 8 * sq);
+        rb0 = *reinterpret_cast<const uint4*>(A + (size_t) sr * K + k0 + 8 * sq);
+        rb1 = *reinterpret_cast<const uint4*>(B + (size_t) sr * K + k0 + 8 * sq);
+    };
+    auto store = [&]() {
+        *reinterpret_cast<uint4*>(&sA[sr][8 * sq])      = ra0;
+        *reinterpret_cast<uint4*>(&sA[sr + 32][8 * sq]) = ra1;
+        *reinterpret_cast<uint4*>(&sA[sr + 64][8 * sq]) = ra2;
+        *reinterpret_cast<uint4*>(&sA[sr + 96][8 * sq]) = ra3;
+        *reinterpret_cast<uint4*>(&sB[sr][8 * sq])      = rb0;
+        *reinterpret_cast<uint4*>(&sB[sr + 32][8 * sq]) = rb1;
+    };
+    f8 acc[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) acc[i] = f8{0, 0, 0, 0, 0, 0, 0, 0};
+    load(0);
+    store();
+    hip_lds_barrier();
+    const int ar = 64 * wm + l16, br = WN * wn + l16;
+    for (int k0 = 0; k0 < K; k0 += BK64) {
+        const bool more = k0 + BK64 < K;
+        if (more) load(k0 + BK64);
+#pragma unroll
+        for (int ks = 0; ks < BK64; ks += 16) {
+            const hb16 b0 = load_vec16<hb16>(&sB[br][ks]);
+            const hb16 a0 = load_vec16<hb16>(&sA[ar][ks]),      a1 = load_vec16<hb16>(&sA[ar + 16][ks]),
+                       a2 = load_vec16<hb16>(&sA[ar + 32][ks]), a3 = load_vec16<hb16>(&sA[ar + 48][ks]);
+            acc[0] = wmma_bf16_w32(a0, b0, acc[0]);
+            acc[1] = wmma_bf16_w32(a1, b0, acc[1]);
+            acc[2] = wmma_bf16_w32(a2, b0, acc[2]);
+            acc[3] = wmma_bf16_w32(a3, b0, acc[3]);
+        }
+        if (more) {
+            hip_lds_barrier();
+            store();
+            hip_lds_barrier();
+        }
+    }
+    const int n = WN * wn + l16;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+#pragma unroll
+        for (int e = 0; e < 8; ++e) {
+            const int m = m0 + 64 * wm + 16 * i + 2 * e + hi;
+            if (m < M) Y[(size_t) m * 64 + n] = acc[i][e];
+        }
+    }
 #endif
 }
 }  // namespace pfg

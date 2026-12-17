@@ -712,6 +712,123 @@ __global__ void __launch_bounds__(512) gr_upmix_kernel(
         if constexpr (!Planar) break;
     }
 }
+
+// Wave P3 (STRATA_PF_GR_UPMIX_V2, default ON on gfx1101, =0 disables):
+// High-occupancy RDNA3 gr_upmix kernel: 256 threads (8 waves: 4 token waves x 2 D-waves),
+// 64 tokens x 32 columns x 4 streams, BK=64 LDS staging for BOTH lo16 (sA) and wu (sB) = 27 KiB LDS
+// (2 WG/CU = 4 WG/WGP = 8 waves/SIMD vs old 222-VGPR WG=512 4 waves/SIMD), 100% coalesced 128B lo16/wu/R
+// loads, and nontemporal R loads to preserve 64 MiB MALL residency for lo16/wu.
+constexpr int UM2_T = 64, UM2_D = 32, UM2_BK = 64, UM2_LD = UM2_BK + 8;
+template <bool NT_R, bool F16>
+__global__ void __launch_bounds__(256, 2) gr_upmix_v2_kernel(
+        const uint16_t* __restrict__ lo16, const uint16_t* __restrict__ wu,
+        const float* __restrict__ R, const float* __restrict__ rs, const float* __restrict__ w,
+        float* __restrict__ mixed, uint16_t* __restrict__ mixed16, uint16_t* __restrict__ mixed_h, int64_t T) {
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
+    static_assert(UM2_D == 32 && LR % UM2_BK == 0, "gr_upmix_v2_kernel geometry");
+    __shared__ __align__(16) uint16_t sA[UM2_T][UM2_LD];
+    __shared__ __align__(16) uint16_t sB[HC * UM2_D][UM2_LD];
+    static_assert(2 * (sizeof(sA) + sizeof(sB)) <= 65536u, "gr_upmix_v2_kernel must fit 2 WG/CU");
+    const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5, l16 = lane & 15, hi = lane >> 4;
+    const int wm = wave >> 1;  // 0..3 (16 tokens each = 64 tokens)
+    const int wn = wave & 1;   // 0..1 (16 cols each = 32 cols)
+    const int64_t t_base = (int64_t) blockIdx.y * UM2_T;
+    const int d0 = (int) blockIdx.x * UM2_D;
+    const int sr = tid >> 3;   // 0..31
+    const int sq = tid & 7;    // 0..7 (8 uint16 = 16B per thread, 128B per 8 threads)
+
+    const int64_t ta0 = min(t_base + sr,      T - 1);
+    const int64_t ta1 = min(t_base + sr + 32, T - 1);
+    const uint16_t* a_p0 = lo16 + ta0 * LR + 8 * sq;
+    const uint16_t* a_p1 = lo16 + ta1 * LR + 8 * sq;
+    const uint16_t* b_p0 = wu + (size_t) (0 * N + d0 + sr) * LR + 8 * sq;
+    const uint16_t* b_p1 = wu + (size_t) (1 * N + d0 + sr) * LR + 8 * sq;
+    const uint16_t* b_p2 = wu + (size_t) (2 * N + d0 + sr) * LR + 8 * sq;
+    const uint16_t* b_p3 = wu + (size_t) (3 * N + d0 + sr) * LR + 8 * sq;
+
+    auto load_stage = [&](int k0, uint4& ra0, uint4& ra1, uint4& rb0, uint4& rb1, uint4& rb2, uint4& rb3) {
+        ra0 = *reinterpret_cast<const uint4*>(a_p0 + k0);
+        ra1 = *reinterpret_cast<const uint4*>(a_p1 + k0);
+        rb0 = um_image(*reinterpret_cast<const uint4*>(b_p0 + k0), F16);
+        rb1 = um_image(*reinterpret_cast<const uint4*>(b_p1 + k0), F16);
+        rb2 = um_image(*reinterpret_cast<const uint4*>(b_p2 + k0), F16);
+        rb3 = um_image(*reinterpret_cast<const uint4*>(b_p3 + k0), F16);
+    };
+    auto store_stage = [&](uint4 ra0, uint4 ra1, uint4 rb0, uint4 rb1, uint4 rb2, uint4 rb3) {
+        *reinterpret_cast<uint4*>(&sA[sr][8 * sq])          = ra0;
+        *reinterpret_cast<uint4*>(&sA[sr + 32][8 * sq])     = ra1;
+        *reinterpret_cast<uint4*>(&sB[0 * 32 + sr][8 * sq]) = rb0;
+        *reinterpret_cast<uint4*>(&sB[1 * 32 + sr][8 * sq]) = rb1;
+        *reinterpret_cast<uint4*>(&sB[2 * 32 + sr][8 * sq]) = rb2;
+        *reinterpret_cast<uint4*>(&sB[3 * 32 + sr][8 * sq]) = rb3;
+    };
+
+    uint4 ra0, ra1, rb0, rb1, rb2, rb3;
+    load_stage(0, ra0, ra1, rb0, rb1, rb2, rb3);
+    store_stage(ra0, ra1, rb0, rb1, rb2, rb3);
+    qsa_lds_barrier();
+
+    um_f8 acc0 = um_f8{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    um_f8 acc1 = um_f8{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    um_f8 acc2 = um_f8{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    um_f8 acc3 = um_f8{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+
+    const int ar = 16 * wm + l16;
+    const int br = 16 * wn + l16;
+#pragma unroll 1
+    for (int k0 = 0; k0 < LR; k0 += UM2_BK) {
+        const bool more = k0 + UM2_BK < LR;
+        if (more) load_stage(k0 + UM2_BK, ra0, ra1, rb0, rb1, rb2, rb3);
+#pragma unroll 1
+        for (int ks = 0; ks < UM2_BK; ks += 16) {
+            if constexpr (F16) {
+                const um_h16 a = um_frag_h(&sA[ar][ks]);
+                acc0 = um_wmma_h(a, um_frag_h(&sB[0 * 32 + br][ks]), acc0);
+                acc1 = um_wmma_h(a, um_frag_h(&sB[1 * 32 + br][ks]), acc1);
+                acc2 = um_wmma_h(a, um_frag_h(&sB[2 * 32 + br][ks]), acc2);
+                acc3 = um_wmma_h(a, um_frag_h(&sB[3 * 32 + br][ks]), acc3);
+            } else {
+                const um_b16 a = um_frag(&sA[ar][ks]);
+                acc0 = um_wmma(a, um_frag(&sB[0 * 32 + br][ks]), acc0);
+                acc1 = um_wmma(a, um_frag(&sB[1 * 32 + br][ks]), acc1);
+                acc2 = um_wmma(a, um_frag(&sB[2 * 32 + br][ks]), acc2);
+                acc3 = um_wmma(a, um_frag(&sB[3 * 32 + br][ks]), acc3);
+            }
+        }
+        if (more) {
+            qsa_lds_barrier();
+            store_stage(ra0, ra1, rb0, rb1, rb2, rb3);
+            qsa_lds_barrier();
+        }
+    }
+
+    const int d = d0 + 16 * wn + l16;
+    const int64_t t0 = t_base + 16 * wm;
+    const float w0 = w[(size_t) 0 * N + d];
+    const float w1 = w[(size_t) 1 * N + d];
+    const float w2 = w[(size_t) 2 * N + d];
+    const float w3 = w[(size_t) 3 * N + d];
+#pragma unroll 1
+    for (int i = 0; i < 8; ++i) {
+        const int64_t t = t0 + 2 * i + hi;
+        if (t >= T) continue;
+        const float* rb = R + t * D + d;
+        const float* rsb = rs + t * HC;
+        const float r0 = NT_R ? __builtin_nontemporal_load(rb + 0 * N) : rb[0 * N];
+        const float r1 = NT_R ? __builtin_nontemporal_load(rb + 1 * N) : rb[1 * N];
+        const float r2 = NT_R ? __builtin_nontemporal_load(rb + 2 * N) : rb[2 * N];
+        const float r3 = NT_R ? __builtin_nontemporal_load(rb + 3 * N) : rb[3 * N];
+        float s = fmaf(r0 * rsb[0] * w0, sigm(acc0[i]), 0.0f);
+        s = fmaf(r1 * rsb[1] * w1, sigm(acc1[i]), s);
+        s = fmaf(r2 * rsb[2] * w2, sigm(acc2[i]), s);
+        s = fmaf(r3 * rsb[3] * w3, sigm(acc3[i]), s);
+        s = gr_div_hc(s);
+        if (mixed) mixed[t * N + d] = s;
+        if (mixed16) mixed16[t * N + d] = act16(s);
+        if (mixed_h) mixed_h[t * N + d] = hf(s);
+    }
+#endif
+}
 #endif
 #if !defined(__HIPCC__)
 // S23 on CUDA (sm_80+ / sm_86; opt-in STRATA_HC_UPMIX=1): hyper-connection read up-projection + gr_mix_r epilogue.

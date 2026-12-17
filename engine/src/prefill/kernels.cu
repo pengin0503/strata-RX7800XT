@@ -181,12 +181,20 @@ bool kv_append_paged_dma(const float* K, const float* V, int64_t T, int64_t pos0
 }
 #endif
 
+#if defined(__HIPCC__)
+static std::atomic<int> g_act_f16_host[64]{};
+#endif
+
 void set_act_f16(bool on) {
 #if !defined(__HIPCC__)
     (void) on;   // CUDA: the activation image is always BF16
     return;
 #else
     const int v = on ? 1 : 0;
+    int dev = 0;
+    if (hipGetDevice(&dev) == hipSuccess && dev >= 0 && dev < 64) {
+        g_act_f16_host[dev].store(v, std::memory_order_relaxed);
+    }
     if (hipMemcpyToSymbol(HIP_SYMBOL(g_act_f16), &v, sizeof v) != hipSuccess) {
         std::fprintf(stderr, "prefill: setting the FP16 activation image failed: %s\n", hipGetErrorString(hipGetLastError()));
         std::exit(1);
@@ -361,6 +369,24 @@ bool gr_upmix(const uint16_t* lo16, const uint16_t* w_up, const float* R, const 
         return hipGetDeviceProperties(&p, d) == hipSuccess && strata::kernels::gfx_arch_is_gfx11_wmma(p.gcnArchName);
     });
     if (!gfx11) return false;
+    const char* v2_env = std::getenv("STRATA_PF_GR_UPMIX_V2");
+    const bool use_v2 = (!v2_env || v2_env[0] != '0') && (N % UM2_D == 0) && (LR % UM2_BK == 0) &&
+                        (((reinterpret_cast<uintptr_t>(lo16) | reinterpret_cast<uintptr_t>(w_up)) & 15u) == 0u);
+    if (use_v2) {
+        const dim3 grid(N / UM2_D, (unsigned) ((T + UM2_T - 1) / UM2_T));
+        const bool nt_r = !(v2_env && v2_env[0] == '2');
+        // Track host-side f16_io state matching set_act_f16()
+        const bool f16_act = (dev >= 0 && dev < 64) && g_act_f16_host[dev].load(std::memory_order_relaxed) != 0;
+        if (f16_act) {
+            if (nt_r) gr_upmix_v2_kernel<true, true><<<grid, 256, 0, (GpuStream) stream>>>(lo16, w_up, R, rs, w_norm, mixed, mixed16, mixed_h, T);
+            else      gr_upmix_v2_kernel<false, true><<<grid, 256, 0, (GpuStream) stream>>>(lo16, w_up, R, rs, w_norm, mixed, mixed16, mixed_h, T);
+        } else {
+            if (nt_r) gr_upmix_v2_kernel<true, false><<<grid, 256, 0, (GpuStream) stream>>>(lo16, w_up, R, rs, w_norm, mixed, mixed16, mixed_h, T);
+            else      gr_upmix_v2_kernel<false, false><<<grid, 256, 0, (GpuStream) stream>>>(lo16, w_up, R, rs, w_norm, mixed, mixed16, mixed_h, T);
+        }
+        check("gr_upmix_v2");
+        return true;
+    }
     if (rdna3_wmma_swizzle_enabled()) {
         gr_upmix_kernel<true><<<dim3(N / UM_D, (unsigned) ((T + UM_T - 1) / UM_T)), 512, 0, (GpuStream) stream>>>(
             lo16, w_up, R, rs, w_norm, mixed, mixed16, mixed_h, T);

@@ -543,6 +543,12 @@ void Gemm::bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64
             return;
         }
     }
+    // RDNA3 (gfx1101) BF16 WMMA PFG GEMM (STRATA_PF_BF16_WMMA, default ON, =0 disables):
+    // replaces slow rocBLAS MT64x32x8 (~7.4 TFLOPS) on router / QSA indexer / PLE BF16 GEMMs.
+    if (!f16_io_ && !x_f16 && T >= 64 && N >= 64 && K >= 64 && (K % 64) == 0 && (beta == 0.0f || beta == 1.0f) &&
+        strata_pf_gemm_bf16_ld(X, ldx > 0 ? ldx : K, W, K, Y, T, N, K, ldy, beta, stream_)) {
+        return;
+    }
 #endif
 #if defined(__HIPCC__)
     if (f16_io_) {   // X is the FP16 image (set_act_f16); W goes through the dequantization scratch as FP16

@@ -518,22 +518,39 @@ native_h11p_kernel(const Batch b, const NativeGeom geo, const Tables tb, const _
             }
         } else {
             if (on) {
-#pragma unroll
-                for (int mt = 0; mt < 2; ++mt)
+                if constexpr (D16) {
+                    // Fold even/odd half-wave pairs across mt=0/1 so every lane emits two contiguous 16B uint4 stores
+                    // (16 _Float16 values) instead of 8 strided 2B scalar stores per tile. Bit-exact to scalar D16.
 #pragma unroll
                     for (int nt = 0; nt < 4; ++nt) {
                         if (64 * wn + 16 * nt >= nrows) break;      // wave-uniform skip of empty 16-row columns
+                        uint32_t hw[8];
+#pragma unroll
+                        for (int i = 0; i < 8; ++i) {
+                            const auto p = h11p_fold_pair(acc[0][nt][i], acc[1][nt][i], hi, [](float x) {
+                                return __int_as_float(__builtin_amdgcn_permlanex16(
+                                    __float_as_int(x), __float_as_int(x), 0x76543210u, 0xfedcba98u, false, false));
+                            });
+                            float ve = p.even, vo = p.odd;
+                            if constexpr (WT == T_NVFP4) { ve *= t_down; vo *= t_down; }
+                            hw[i] = nh_pack(nh_clamp_f16(ve), nh_clamp_f16(vo));
+                        }
                         const int r = 64 * wn + 16 * nt + l16;
                         if (r < nrows) {
-                            if constexpr (D16) {
-                                _Float16* d16p = reinterpret_cast<_Float16*>(dm) + (size_t) (row0 + r) * kMoeEmbd + rbase + 32 * wm + 16 * mt + hi;
+                            uint4* dst = reinterpret_cast<uint4*>(
+                                reinterpret_cast<_Float16*>(dm) + (size_t) (row0 + r) * kMoeEmbd + rbase + 32 * wm + 16 * hi);
+                            dst[0] = make_uint4(hw[0], hw[1], hw[2], hw[3]);
+                            dst[1] = make_uint4(hw[4], hw[5], hw[6], hw[7]);
+                        }
+                    }
+                } else {
 #pragma unroll
-                                for (int i = 0; i < 8; ++i) {
-                                    float v = acc[mt][nt][i];
-                                    if constexpr (WT == T_NVFP4) v *= t_down;
-                                    d16p[2 * i] = (_Float16) nh_clamp_f16(v);
-                                }
-                            } else {
+                    for (int mt = 0; mt < 2; ++mt)
+#pragma unroll
+                        for (int nt = 0; nt < 4; ++nt) {
+                            if (64 * wn + 16 * nt >= nrows) break;      // wave-uniform skip of empty 16-row columns
+                            const int r = 64 * wn + 16 * nt + l16;
+                            if (r < nrows) {
                                 float* d = dm + (size_t) (row0 + r) * kMoeEmbd + rbase + 32 * wm + 16 * mt + hi;
 #pragma unroll
                                 for (int i = 0; i < 8; ++i) {
@@ -543,7 +560,7 @@ native_h11p_kernel(const Batch b, const NativeGeom geo, const Tables tb, const _
                                 }
                             }
                         }
-                    }
+                }
             }
         }
     }

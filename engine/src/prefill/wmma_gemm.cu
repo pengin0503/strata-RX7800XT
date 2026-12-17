@@ -677,6 +677,15 @@ bool strata_pf_inject4_bf16(const uint16_t* X, int64_t ldx, const uint16_t* W, f
 bool strata_pf_gdn_ab_bf16(const uint16_t* X, const uint16_t* A, const uint16_t* B,
                            float* Y, int64_t T, void* stream) {
     if (!X || !A || !B || !Y || T < 64 || T > (1 << 20) || !strata_wmma_gfx11_device(true)) return false;
+    const char* wmma_env = std::getenv("STRATA_PF_BF16_WMMA");
+    const bool use_wmma = (!wmma_env || wmma_env[0] != '0') &&
+                          (((reinterpret_cast<uintptr_t>(X) | reinterpret_cast<uintptr_t>(A) |
+                             reinterpret_cast<uintptr_t>(B)) & 15u) == 0u);
+    if (use_wmma) {
+        // Forward-declared in pfg below; dispatched via helper at bottom of file.
+        extern bool strata_pf_gdn_ab_wmma_launch(const uint16_t*, const uint16_t*, const uint16_t*, float*, int64_t, void*);
+        if (strata_pf_gdn_ab_wmma_launch(X, A, B, Y, T, stream)) return true;
+    }
     narrow_gsu3<2048, 64><<<(unsigned)(2 * T), 128, 0, static_cast<hipStream_t>(stream)>>>(
         X, 2048, A, B, Y, (int)T);
     return hipGetLastError() == hipSuccess;
@@ -871,6 +880,48 @@ bool strata_pf_gemm_f16_ld(const uint16_t* X, int64_t ldx, const uint16_t* W, in
     return hipGetLastError() == hipSuccess;
 }
 
+bool strata_pf_gdn_ab_wmma_launch(const uint16_t* X, const uint16_t* A, const uint16_t* B,
+                                  float* Y, int64_t T, void* stream) {
+    const unsigned grid = (unsigned) ((T + pfg::BM - 1) / pfg::BM);
+    pfg::kernel_gdn_ab_wmma<<<grid, 256, 0, static_cast<hipStream_t>(stream)>>>(X, A, B, Y, (int) T);
+    return hipGetLastError() == hipSuccess;
+}
+
+bool strata_pf_gemm_bf16_ld(const uint16_t* X, int64_t ldx, const uint16_t* W, int64_t ldw, float* Y, int64_t T,
+                            int64_t N, int64_t K, int64_t ldy, float beta, void* stream) {
+    const char* env = std::getenv("STRATA_PF_BF16_WMMA");
+    if (env && env[0] == '0') return false;
+    if (!X || !W || !Y || T < 64 || N < 64 || K < 64 || (K % 64) != 0) return false;
+    if (((reinterpret_cast<uintptr_t>(X) | reinterpret_cast<uintptr_t>(W)) & 15u) != 0u) return false;
+    if (beta != 0.0f && beta != 1.0f) return false;
+    if (ldy <= 0) ldy = N;
+    if (ldx <= 0) ldx = K;
+    if (ldw <= 0) ldw = K;
+    if (ldx < K || ldw < K || (ldx % 8) != 0 || (ldw % 8) != 0 || ldx > (1LL << 30) || ldw > (1LL << 30)) return false;
+    if (ldy < N || ldy > (1LL << 30) || T > (1LL << 30) || N > (1LL << 30) || K > (1LL << 30)) return false;
+    if (!strata_wmma_gfx11_device()) return false;
+    hipStream_t s = static_cast<hipStream_t>(stream);
+    const int acc = beta == 1.0f ? 1 : 0;
+    const int64_t mt = (T + pfg::BM - 1) / pfg::BM;
+    if (N >= 1024) {
+        const int64_t grid64 = mt * ((N + 255) / 256);
+        if (grid64 <= 0 || grid64 > 0xFFFFFFFFLL) return false;
+        pfg::kernel_bf16_bk64<256, 64, 1><<<(unsigned) grid64, 256, 0, s>>>(
+            X, W, Y, (int) T, (int) N, (int) K, (int) ldy, acc, (int) ldx, (int) ldw);
+    } else if (N >= 128) {
+        const int64_t grid64 = mt * ((N + 127) / 128);
+        if (grid64 <= 0 || grid64 > 0xFFFFFFFFLL) return false;
+        pfg::kernel_bf16_bk64<128, 32, 1><<<(unsigned) grid64, 256, 0, s>>>(
+            X, W, Y, (int) T, (int) N, (int) K, (int) ldy, acc, (int) ldx, (int) ldw);
+    } else {
+        const int64_t grid64 = mt * ((N + 63) / 64);
+        if (grid64 <= 0 || grid64 > 0xFFFFFFFFLL) return false;
+        pfg::kernel_bf16_bk64<64, 16, 2><<<(unsigned) grid64, 256, 0, s>>>(
+            X, W, Y, (int) T, (int) N, (int) K, (int) ldy, acc, (int) ldx, (int) ldw);
+    }
+    return hipGetLastError() == hipSuccess;
+}
+
 #else
 // Non-GFX11 compilation fallback (forwards to RDNA4 gfx12 Wave32 WMMA when built with HIP)
 bool strata_pf_gemm_f16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy,
@@ -890,6 +941,10 @@ bool strata_pf_gemm_f16_ld(const uint16_t* X, int64_t ldx, const uint16_t* W, in
     (void) X; (void) ldx; (void) W; (void) ldw; (void) Y; (void) T; (void) N; (void) K; (void) ldy; (void) beta; (void) stream;
     return false;
 #endif
+}
+bool strata_pf_gemm_bf16_ld(const uint16_t*, int64_t, const uint16_t*, int64_t, float*, int64_t,
+                            int64_t, int64_t, int64_t, float, void*) {
+    return false;
 }
 bool strata_pf_padded_gemm_available() {
 #if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)

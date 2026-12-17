@@ -43,6 +43,19 @@ class ExpertSearch(unittest.TestCase):
         self.assertEqual(a["holdout"]["ja"]["gain_visits"], 960)
         self.assertEqual(len(make_profile.read_profile(out / "candidate.strp", n_expert=256, n_layer=40)), 10240)
 
+    def test_deduplicates_identical_replays_and_fits_only_the_winner_again(self):
+        from unittest.mock import patch
+        _, cases = search.read_manifest(self.manifest)
+        prior, _ = search.placement.read_baseline(self.base)
+        with patch.object(search, "curves", wraps=search.curves) as replay, \
+                patch.object(search, "ranks", wraps=search.ranks) as ranking:
+            result, candidate = search.search(prior, cases, 32)
+        self.assertEqual(len(result["development"]), 100)
+        self.assertLess(result["unique_development_placements"], 100)
+        self.assertLess(replay.call_count, 42)  # two full five-policy folds plus finalist holdout
+        self.assertEqual(ranking.call_args.kwargs["policies"], (result["selection"]["policy"],))
+        self.assertIsNotNone(candidate)
+
     def test_holdout_can_veto_but_cannot_select_or_change_ranking(self):
         a = self.run_search(self.root / "one")
         trace(self.root / "code-3", 24, 4)

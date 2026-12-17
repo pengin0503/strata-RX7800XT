@@ -126,21 +126,31 @@ def ordered(pairs):
     return out
 
 
-def ranks(baseline, training):
+def ranks(baseline, training, *, policies=POLICIES):
     traces = list(training.values())
-    domain_counts = [merged(t) for t in traces]
-    domain_visits = [sum(s.visits for s in t) for t in traces]
-    equal_domain, pooled, equal_trace, support, central = ([] for _ in POLICIES)
+    needs_domain = any(p in ("equal-domain", "pooled", "repeat-support", "median-domain") for p in policies)
+    domain_counts = [merged(t) for t in traces] if needs_domain else []
+    domain_visits = [sum(s.visits for s in t) for t in traces] if needs_domain else []
+    scores = {p: [] for p in policies}
+    needs_normalized = any(p in scores for p in ("equal-domain", "repeat-support", "median-domain"))
     for i in range(PAIRS):
-        normalized = [d[i] / n for d, n in zip(domain_counts, domain_visits, strict=True)]
-        eq = fsum(normalized)
-        equal_domain.append(eq)
-        pooled.append(sum(d[i] for d in domain_counts))
-        equal_trace.append(fsum(fsum(s.counts[i] / s.visits for s in t) / len(t) for t in traces))
-        support.append((fsum(sum(s.counts[i] > 0 for s in t) / len(t) for t in traces), eq))
-        central.append((median(normalized), eq))
-    return {p: [sorted(layer, key=s.__getitem__, reverse=True) for layer in baseline]
-            for p, s in zip(POLICIES, (equal_domain, pooled, equal_trace, support, central), strict=True)}
+        if needs_normalized:
+            normalized = [d[i] / n for d, n in zip(domain_counts, domain_visits, strict=True)]
+            eq = fsum(normalized)
+        if "equal-domain" in scores:
+            scores["equal-domain"].append(eq)
+        if "pooled" in scores:
+            scores["pooled"].append(sum(d[i] for d in domain_counts))
+        if "equal-trace" in scores:
+            scores["equal-trace"].append(
+                fsum(fsum(s.counts[i] / s.visits for s in t) / len(t) for t in traces))
+        if "repeat-support" in scores:
+            scores["repeat-support"].append(
+                (fsum(sum(s.counts[i] > 0 for s in t) / len(t) for t in traces), eq))
+        if "median-domain" in scores:
+            scores["median-domain"].append((median(normalized), eq))
+    return {p: [sorted(layer, key=score.__getitem__, reverse=True) for layer in baseline]
+            for p, score in scores.items()}
 
 
 def curves(rank, counts, budgets):
@@ -179,16 +189,27 @@ def search(baseline, domains, chosen_budget):
             train[d] = [s for i, s in enumerate(traces["train"]) if i % n_folds != fold]
             validation[d] = merged([s for i, s in enumerate(traces["train"]) if i % n_folds == fold])
         rank = ranks(base, train)
+        # Different scoring rules often produce the exact same ranking.
+        # Keep separate receipts, but compute each identical trace replay
+        # and each vector of per-budget fingerprints only once per fold.
+        groups = {}
         for p, layers in rank.items():
-            for h, k in zip(fingerprints[p], budgets, strict=True):
-                h.update(bytes(e % EXPERTS for layer in layers for e in sorted(layer[:k])))
+            key = tuple(map(tuple, layers))
+            groups.setdefault(key, []).append(p)
+        for layers, names in groups.items():
+            for i, k in enumerate(budgets):
+                selected = bytes(e % EXPERTS for layer in layers for e in sorted(layer[:k]))
+                for p in names:
+                    fingerprints[p][i].update(selected)
         for d, counts in validation.items():
             total[d] += sum(counts)
             for i, v in enumerate(curves(base, counts, budgets)):
                 base_hits[d][i] += v
-            for p, layers in rank.items():
-                for i, v in enumerate(curves(layers, counts, budgets)):
-                    hits[p][d][i] += v
+            for layers, names in groups.items():
+                values = curves(layers, counts, budgets)
+                for p in names:
+                    for i, v in enumerate(values):
+                        hits[p][d][i] += v
     dev, chosen, best = [], None, None
     for i, k in enumerate(budgets):
         for p in POLICIES:
@@ -207,7 +228,8 @@ def search(baseline, domains, chosen_budget):
         return report, None
     # Only the predetermined budget and winning development policy see
     # holdout. A failed holdout never promotes a runner-up.
-    final = ranks(base, {d: v["train"] for d, v in domains.items()})[chosen["policy"]]
+    policy = chosen["policy"]
+    final = ranks(base, {d: v["train"] for d, v in domains.items()}, policies=(policy,))[policy]
     validation = {d: merged(v["holdout"]) for d, v in domains.items()}
     report["holdout"] = summary({d: curves(base, v, [chosen_budget])[0] for d, v in validation.items()},
                                 {d: curves(final, v, [chosen_budget])[0] for d, v in validation.items()},

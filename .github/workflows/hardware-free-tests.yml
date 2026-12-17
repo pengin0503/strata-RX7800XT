@@ -29,7 +29,7 @@ jobs:
       # full discovery with this exact interpreter. Keep tools/ tests here.
       - name: Swift A/B runner integration tests
         run: |
-          python3 -m unittest -v tools.test_bench_swift_q4lite tools.test_capture_swift_profile \
+          python3 -m unittest -v tools.test_bench_swift_q4lite tools.test_capture_swift_profile tools.test_capture_swift_routes \
             tools.test_swift_compute_profile tools.test_swift_vram_profile tools.test_verify_kld_gate tools.test_task_quality_harness
           python3 -m unittest discover -s terminal/tools -p 'test_swift_expert*.py' -v
 

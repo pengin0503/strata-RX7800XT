@@ -96,6 +96,26 @@ bool tied_profile_ranking() {
     CHECK(rank_learned_profile(2, 3, {}, {0, 0, 7}, prior).front() == (std::pair<int32_t, int32_t>{0, 2}));
     return true;
 }
+bool sparse_profile_ranking() {
+    std::string err;
+    const Ranking prior{{1, 2}, {0, 1}, {0, 1}, {-1, 0}, {0, 0}, {1, 9}};
+    // Positives, signed zero, missing heat and nonfinite values span the
+    // same primary tier. The only equal-key ordering is prior then index.
+    std::vector<double> heat(1024, 0.0);
+    heat[1] = 3;
+    heat[2] = -4;
+    heat[3] = -0.0;
+    heat[4] = std::numeric_limits<double>::quiet_NaN();
+    heat[5] = std::numeric_limits<double>::infinity();
+    const auto r = rank_learned_profile(4, 256, {}, heat, prior);
+    CHECK(r.size() == 1024 && (r.front() == std::pair<int32_t, int32_t>{0, 1}));
+    CHECK((r[1] == std::pair<int32_t, int32_t>{1, 2}) &&
+          (r[2] == std::pair<int32_t, int32_t>{0, 0}));
+    CHECK((r[1021] == std::pair<int32_t, int32_t>{0, 2}) &&
+          (r[1022] == std::pair<int32_t, int32_t>{0, 4}) &&
+          (r[1023] == std::pair<int32_t, int32_t>{0, 5}));
+    return true;
+}
 bool distill_checks(const std::string& path) {
     using namespace strata::core::mtp_distill;
     constexpr size_t rows = 2051; // two full chunks plus a tail
@@ -507,7 +527,7 @@ int main() {
         ("strata-native-core-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     if (!fs::create_directory(dir)) return 1;
     const auto path = (dir / "test.bin").string();
-    const bool ok = profile_checks(path) && tied_profile_ranking() && distill_checks(path) && score_checks() && fixed_t3_checks() && mtp_unused_prob_checks() && window_checks() && q4_sampling_checks() && mtp_lookup_handoff_checks() &&
+    const bool ok = profile_checks(path) && tied_profile_ranking() && sparse_profile_ranking() && distill_checks(path) && score_checks() && fixed_t3_checks() && mtp_unused_prob_checks() && window_checks() && q4_sampling_checks() && mtp_lookup_handoff_checks() &&
                     mtp_lookup_replay_checks() && wide_lookup_chain_checks() && terminal_commit_checks();
     fs::remove_all(dir);
     return ok ? 0 : 1;

@@ -138,7 +138,14 @@ std::vector<std::pair<int32_t, int32_t>> rank_learned_profile(int64_t n_layers, 
         hot.insert(hot.end(), cold.begin(), cold.end());
         return hot;
     }
-    std::vector<int64_t> prior_rank(n, INT64_MAX);
+    // Most experts may still be untouched long after adaptation starts.
+    // Admit the zero-bucket path only for a predominantly untouched roster;
+    // a warm/dense roster stops the probe after the first n/8 nonzero keys.
+    size_t active = 0;
+    const bool sparse_heat = n >= 256 &&
+        std::none_of(heat.begin(), heat.begin() + explicit_heat,
+                     [&](double v) { return v != 0.0 && ++active > n / 8; });
+    std::vector<int64_t> prior_rank(prior.empty() ? 0 : n, INT64_MAX);
     for (size_t r = 0; r < prior.size(); ++r) {
         const auto [l, e] = prior[r];
         if (l >= 0 && l < n_layers && e >= 0 && e < n_expert) {
@@ -154,21 +161,21 @@ std::vector<std::pair<int32_t, int32_t>> rank_learned_profile(int64_t n_layers, 
         int32_t expert;
     };
     std::vector<ProfileSortKey> keys;
-    keys.reserve(n);
+    keys.reserve(sparse_heat ? active : n);
+    const auto heat_at = [&](size_t idx) { return idx < explicit_heat ? heat[idx] : 0.0; };
+    const auto prior_at = [&](size_t idx) { return prior_rank.empty() ? INT64_MAX : prior_rank[idx]; };
     for (int64_t l = 0; l < n_layers; ++l) {
         const size_t row = (size_t) l * (size_t) n_expert;
         for (int64_t e = 0; e < n_expert; ++e) {
             const size_t idx = row + (size_t) e;
             const bool is_res = idx < resident.size() && resident[idx] != 0;
-            double h = 0.0;
-            if (idx < heat.size()) {
-                const double v = heat[idx];
-                h = std::isfinite(v) ? v : -std::numeric_limits<double>::infinity();
-            }
+            double h = heat_at(idx);
+            if (sparse_heat && h == 0.0) continue;
+            if (!std::isfinite(h)) h = -std::numeric_limits<double>::infinity();
             const uint8_t tier = lfu_guard
                                      ? (h >= pin_min ? 2u : ((is_res && h > 0.0) ? 1u : 0u))
                                      : (is_res ? 1u : 0u);
-            keys.push_back(ProfileSortKey{tier, h, prior_rank[idx], (int32_t) l, (int32_t) e});
+            keys.push_back(ProfileSortKey{tier, h, prior_at(idx), (int32_t) l, (int32_t) e});
         }
     }
     std::sort(keys.begin(), keys.end(), [](const ProfileSortKey& a, const ProfileSortKey& b) {
@@ -180,7 +187,37 @@ std::vector<std::pair<int32_t, int32_t>> rank_learned_profile(int64_t n_layers, 
     });
     std::vector<std::pair<int32_t, int32_t>> ranked;
     ranked.reserve(n);
-    for (const auto& k : keys) ranked.emplace_back(k.layer, k.expert);
+    if (!sparse_heat) {
+        for (const auto& k : keys) ranked.emplace_back(k.layer, k.expert);
+        return ranked;
+    }
+    std::vector<std::pair<int32_t, int32_t>> zeros[2];
+    const auto add_zero = [&](int64_t l, int64_t e) {
+        const size_t idx = (size_t) l * (size_t) n_expert + (size_t) e;
+        if (heat_at(idx) != 0.0) return;
+        const int tier = !lfu_guard && idx < resident.size() && resident[idx] ? 1 : 0;
+        zeros[tier].emplace_back((int32_t) l, (int32_t) e);
+    };
+    for (size_t r = 0; r < prior.size(); ++r) {
+        const auto [l, e] = prior[r];
+        if (l >= 0 && l < n_layers && e >= 0 && e < n_expert &&
+            prior_at((size_t) l * (size_t) n_expert + (size_t) e) == (int64_t) r) add_zero(l, e);
+    }
+    for (int64_t l = 0; l < n_layers; ++l)
+        for (int64_t e = 0; e < n_expert; ++e)
+            if (prior_at((size_t) l * (size_t) n_expert + (size_t) e) == INT64_MAX) add_zero(l, e);
+    auto k = keys.begin();
+    for (int tier = 2; tier >= 0; --tier) {
+        while (k != keys.end() && k->tier == tier && k->heat > 0.0) {
+            ranked.emplace_back(k->layer, k->expert);
+            ++k;
+        }
+        if (tier < 2) ranked.insert(ranked.end(), zeros[tier].begin(), zeros[tier].end());
+        while (k != keys.end() && k->tier == tier) {
+            ranked.emplace_back(k->layer, k->expert);
+            ++k;
+        }
+    }
     return ranked;
 }
 

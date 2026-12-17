@@ -24,8 +24,8 @@ def stamp(s):
     return s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns
 
 
-def read_trace(path):
-    counts = [0] * PAIRS
+def read_trace(path, *, count_hits=True):
+    counts = [0] * PAIRS if count_hits else []
     rows = [0] * LAYERS
     digest = hashlib.sha256()
     with path.open("rb") as f:
@@ -40,9 +40,10 @@ def read_trace(path):
                 if not 0 <= layer < LAYERS or top != TOP or len(set(ids)) != TOP or min(ids) < 0 or max(ids) >= EXPERTS:
                     raise ValueError(f"{path}: invalid Swift layer, top-K, or expert ID")
                 rows[layer] += 1
-                base = layer * EXPERTS
-                for expert in ids:
-                    counts[base + expert] += 1
+                if count_hits:
+                    base = layer * EXPERTS
+                    for expert in ids:
+                        counts[base + expert] += 1
         if stamp(info) != stamp(os.fstat(f.fileno())) or stamp(info) != stamp(path.stat()):
             raise ValueError(f"{path}: trace changed during analysis")
     if not rows[0] or any(count != rows[0] for count in rows):

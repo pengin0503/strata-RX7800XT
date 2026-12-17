@@ -132,3 +132,58 @@ validation scratch; sparse or large rosters retain the prior sort checks.
 The Python tools also check the baseline file length before reading its
 80 KiB profile, so pointing them at the GGUF by mistake does not allocate
 space for the model.
+
+## Automated board capture
+
+Use the same pinned native assets as the A/B runner (the shared preflight
+also verifies the declared MTP/vocabulary files; capture does not launch
+the drafter). Create a corpus JSON whose values are Swift token ID file
+paths, relative to that JSON:
+
+```json
+{
+  "ja": {"train": ["ja-1.ids", "ja-2.ids"], "holdout": ["ja-3.ids"]},
+  "code": {"train": ["code-1.ids", "code-2.ids"], "holdout": ["code-3.ids"]},
+  "long_reasoning": {"train": ["think-1.ids", "think-2.ids"], "holdout": ["think-3.ids"]}
+}
+```
+
+With the [A/B asset flags](SWIFT_Q4LITE_AB.md#repeat-the-measured-layout-swift-heretic-comparison)
+in `common`, run:
+
+```bash
+python3 tools/capture_swift_routes.py "${common[@]}" \
+  --corpus /data/Swift-Heretic/route-corpus.json --expert-cache-slots 2560 \
+  --max-new 256 --out results/swift-capture --dry-run
+```
+
+Remove `--dry-run` on the target GPU. Dry run checks inputs but creates
+no directory and does not start inference. The collector uses a fixed
+one-shot T1 decode with the host routing log enabled, pins assets, copies
+normalized input IDs, checks explicit GPU/slot receipts, and requires
+exactly one route row per layer per generated token. It rejects a partial
+trace even if the recorded layers are internally balanced, and publishes
+`routes.json` only after the entire corpus succeeds. The runner keeps
+individual logs in the fresh output directory for diagnosis; it never
+updates the baseline or counts these instrumented runs as timings. Use
+the resulting manifest with the offline search above.
+
+## Implementation changes, not search-condition counts
+
+This pass made seven independent changes. The sweep's parameter combinations,
+fixtures, documentation and CI registration are **not** counted as code
+improvements.
+
+1. Sort only nonzero-heat experts in predominantly cold learned profiles;
+   merge untouched experts in their exact previous order.
+2. Do not allocate a full prior-rank array if there is no prior profile.
+3. Capture a pinned, validated corpus in one command and publish only a
+   complete search-ready manifest, instead of stitching logs manually.
+4. Reject duplicate or invalid prompts before scanning large GGUF assets.
+5. Validate capture receipts without recalculating per-expert hit counters.
+6. Reuse fold simulations and fingerprints when policies give identical
+   placements.
+7. Refit only the selected ranking policy for the final holdout.
+
+CPU comparisons and fake-engine capture are validations of those paths
+only. They do not establish RX 7800 XT throughput or model quality.

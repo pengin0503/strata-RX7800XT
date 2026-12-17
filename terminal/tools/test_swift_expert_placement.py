@@ -61,6 +61,17 @@ class SwiftExpertPlacement(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "byte sizes"):
             placement.analyze(self.base, sets, [8], sizes[:-1])
 
+    def test_receipt_only_read_retains_validation_and_digest(self):
+        p = trace(self.root / "trace", 32, 2)
+        counts, full = placement.read_trace(p)
+        empty, receipt = placement.read_trace(p, count_hits=False)
+        self.assertEqual(empty, [])
+        self.assertEqual(full, receipt)
+        self.assertEqual(sum(counts), 640)
+        p.write_bytes(p.read_bytes()[:-72])
+        with self.assertRaises(ValueError):
+            placement.read_trace(p, count_hits=False)
+
     def test_strp_reader_does_not_read_an_entire_unexpected_asset(self):
         from unittest.mock import patch
         with patch.object(Path, "read_bytes", side_effect=AssertionError("unbounded STRP read")):

@@ -105,8 +105,7 @@
             strata::q4lite::KvPoolSpec hot_specs[4], cold_specs[4];
             const int n_hot_pools = strata::q4lite::attn_kv_pool_specs(attn_shape, max_ctx, hot_specs);
             if (n_hot_pools < 0 || n_hot_pools > 4) {
-                std::fprintf(stderr, "ERROR: invalid hot KV pool count %d
-", n_hot_pools);
+                std::fprintf(stderr, "ERROR: invalid hot KV pool count %d\n", n_hot_pools);
                 std::exit(1);
             }
             size_t hot_layer_bytes = 0, hot_offs[4] = {0, 0, 0, 0};
@@ -118,8 +117,7 @@
             const int n_cold_pools = strata::q4lite::attn_kv_pool_specs(attn_shape, max_ctx, cold_specs);
             if (n_cold_pools < 0 || n_cold_pools > 4) {
                 strata::q4lite::attn_set_kv_format(hot_fmt);
-                std::fprintf(stderr, "ERROR: invalid cold KV pool count %d
-", n_cold_pools);
+                std::fprintf(stderr, "ERROR: invalid cold KV pool count %d\n", n_cold_pools);
                 std::exit(1);
             }
             size_t cold_layer_bytes = 0, cold_offs[4] = {0, 0, 0, 0};

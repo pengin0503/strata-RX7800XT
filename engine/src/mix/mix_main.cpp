@@ -23,6 +23,7 @@
 #include "mix_l2_pf.hpp"
 #include "mix_prefill_workspace.hpp"
 #include "mix_mtp_drafter.hpp"
+#include "mix_spec_prob.hpp"
 #include "mix_track1_4_runtime_facade.hpp"
 
 #include <hip/hip_runtime.h>
@@ -748,7 +749,6 @@ struct MixRuntime {
     }
 
 #include "mix_runtime_init.inl"
-#include "mix_spec_prob.hpp"
 #include "mix_runtime_decode.inl"
 #include "mix_runtime_prefill.inl"
 

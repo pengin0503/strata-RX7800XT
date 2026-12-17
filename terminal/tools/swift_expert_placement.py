@@ -51,10 +51,19 @@ def read_trace(path):
 
 
 def read_baseline(path):
-    blob = path.read_bytes()
-    if len(blob) != 24 + 8 * PAIRS or struct.unpack_from("<4s5I", blob) != (
-            b"STRP", 1, LAYERS, EXPERTS, PAIRS, PAIRS):
-        raise ValueError("baseline must be a full 40×256 native STRP v1 ranking")
+    size = 24 + 8 * PAIRS
+    bad = "baseline must be a full 40×256 native STRP v1 ranking"
+    info = path.stat()
+    if not stat.S_ISREG(info.st_mode) or info.st_size != size:
+        raise ValueError(bad)
+    with path.open("rb") as f:
+        if stamp(info) != stamp(os.fstat(f.fileno())):
+            raise ValueError("baseline changed before reading")
+        blob = f.read(size + 1)
+        if stamp(info) != stamp(path.stat()) or stamp(info) != stamp(os.fstat(f.fileno())):
+            raise ValueError("baseline changed during reading")
+    if len(blob) != size or struct.unpack_from("<4s5I", blob) != (b"STRP", 1, LAYERS, EXPERTS, PAIRS, PAIRS):
+        raise ValueError(bad)
     pairs = list(struct.iter_unpack("<HH", blob[24:24 + 4 * PAIRS]))
     inverse = struct.unpack_from(f"<{PAIRS}i", blob, 24 + 4 * PAIRS)
     for rank, (layer, expert) in enumerate(pairs):

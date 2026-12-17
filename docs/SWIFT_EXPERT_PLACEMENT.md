@@ -79,3 +79,56 @@ change rounding, even though all weights are retained. Keep the original
 profile if quality regresses, or if an offline gain does not repeat on the
 board. At 256 slots per layer, both full profiles already cover every
 expert and a reordering cannot improve their steady-state route coverage.
+
+## Screen 100 configurations without tuning on holdout
+
+When there are at least two training traces from each domain, use the
+separate search tool. Decide the hardware budget first: `--budget 64` is
+2,560 slots over 40 layers, not a tuning result.
+
+```bash
+python3 terminal/tools/swift_expert_search.py \
+  --manifest routes/manifest.json --baseline /data/Swift-Heretic/expert-profile.bin \
+  --check-model /data/Swift-Heretic/trunk40.gguf \
+  --budget 64 --out results/swift-placement-search
+```
+
+The development grid is five ranking rules at 20 fixed uniform budgets
+(100 configurations); an off-grid requested budget adds five. The
+rules are equal-domain frequency, pooled frequency, equal-trace frequency
+within domains, support across independent captures, and median-domain
+frequency. Development uses up to five deterministic folds of the
+**training** traces. The report includes duplicate placement detection:
+identical resident sets at the same budget are not distinct solutions.
+
+Only a policy at the preselected budget can win. A winner must improve the
+mean development-domain coverage without a decline in any domain; order
+by worst-domain gain, then mean. The tool fits that one policy on all
+training traces and screens it once on holdout. If it loses a holdout
+domain, or makes no gain, no STRP is emitted and no runner-up is tried.
+Do not use a rejected holdout repeatedly to tune the rules. A surviving
+STRP is still only a physical A/B candidate.
+
+Trace list entries can also be objects such as
+`{"path":"case.trace","prompt_ids":"case.ids","rows_per_layer":256}`.
+The search normalizes and hashes the supplied token IDs so reformatting
+an identical prompt cannot pass as an independent example. A supplied
+`rows_per_layer` must agree with the trace even if a truncated capture
+happened to end on a full-layer boundary. A caller can also supply an
+already normalized `prompt_ids_sha256` (little-endian uint32 IDs);
+`search.json` distinguishes a declared hash from a checked file.
+`--check-model` verifies one model file against the manifest once, outside
+timing. None of these checks prove that a trace file was made from its
+declared inputs; preserve the capture logs.
+
+The online learned-profile sorting path also skips comparison sorting
+when all heat values tie, preserving the same placement order: residency
+tier first, then first occurrence in the prior profile, then layer/expert
+order. Nonuniform heat still uses the original ordering.
+
+At startup, dense STRP rosters validate duplicate IDs with a bounded
+bitmap instead of sorting. A full Swift roster takes 1,280 bytes of
+validation scratch; sparse or large rosters retain the prior sort checks.
+The Python tools also check the baseline file length before reading its
+80 KiB profile, so pointing them at the GGUF by mistake does not allocate
+space for the model.

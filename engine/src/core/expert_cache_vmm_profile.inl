@@ -55,9 +55,9 @@ bool read_expert_profile(const std::string& path, int64_t n_layers, int64_t n_ex
         err = "read_expert_profile: ranked pair count exceeds model expert count";
         return false;
     }
-    // Decode into a candidate and commit both outputs together. The pairs
-    // are uint16 LE fields; sorting the packed words after decoding checks
-    // uniqueness without a second map proportional to the model dimensions.
+    // Decode into a candidate and commit both outputs together. A full
+    // 40x256 Swift roster needs 1.25 KiB of scratch to validate uniqueness
+    // while decoding; keep sort-based validation for sparse/large rosters.
     std::vector<uint32_t> raw(n_ranked);
     if (n_ranked > 0 && std::fread(raw.data(), sizeof(uint32_t), n_ranked, fc.f) != n_ranked) {
         err = "read_expert_profile: the ranked list is truncated";
@@ -65,6 +65,9 @@ bool read_expert_profile(const std::string& path, int64_t n_layers, int64_t n_ex
     }
     std::vector<std::pair<int32_t, int32_t>> candidate;
     candidate.reserve(n_ranked);
+    const uint64_t roster = (uint64_t) n_layers * (uint64_t) n_expert;
+    const bool use_seen = roster <= (uint64_t{1} << 20) && uint64_t(n_ranked) * 4 >= roster;
+    std::vector<uint8_t> seen(use_seen ? (size_t)((roster + 7) / 8) : 0, 0);
     for (uint32_t i = 0; i < n_ranked; ++i) {
         const int32_t l = (int32_t) (raw[i] & 0xffffu), e = (int32_t) (raw[i] >> 16);
         if (l >= n_layers || e >= n_expert) {
@@ -74,12 +77,23 @@ bool read_expert_profile(const std::string& path, int64_t n_layers, int64_t n_ex
             err = buf;
             return false;
         }
+        if (use_seen) {
+            const size_t flat = (size_t) l * (size_t) n_expert + (size_t) e;
+            const uint8_t bit = uint8_t(1u << (flat % 8));
+            if (seen[flat / 8] & bit) {
+                err = "read_expert_profile: duplicate ranked pair";
+                return false;
+            }
+            seen[flat / 8] |= bit;
+        }
         candidate.emplace_back(l, e);
     }
-    std::sort(raw.begin(), raw.end());
-    if (std::adjacent_find(raw.begin(), raw.end()) != raw.end()) {
-        err = "read_expert_profile: duplicate ranked pair";
-        return false;
+    if (!use_seen) {
+        std::sort(raw.begin(), raw.end());
+        if (std::adjacent_find(raw.begin(), raw.end()) != raw.end()) {
+            err = "read_expert_profile: duplicate ranked pair";
+            return false;
+        }
     }
     ranked.swap(candidate);
     slots = (int64_t) want;
@@ -93,6 +107,37 @@ std::vector<std::pair<int32_t, int32_t>> rank_learned_profile(int64_t n_layers, 
     if (n_layers <= 0 || n_expert <= 0) return {};
     if ((uint64_t) n_layers > (std::numeric_limits<size_t>::max)() / (uint64_t) n_expert) return {};
     const size_t n = (size_t) ((uint64_t) n_layers * (uint64_t) n_expert);
+    const bool lfu_guard = expert_cache_lfu_guard_enabled();
+    const double pin_min = lfu_guard ? static_cast<double>(expert_cache_lfu_pin_threshold()) : 0.0;
+    // Cold and uniformly heated snapshots have no heat tie to sort.
+    // The old ordering is exactly (tier, first prior position, layer, expert).
+    // Split the prior and then the unseen rows in encounter order.
+    const double common_heat = heat.empty() ? 0.0 : heat.front();
+    const size_t explicit_heat = std::min(heat.size(), n);
+    if (std::isfinite(common_heat) && (explicit_heat == n || common_heat == 0.0) &&
+        std::all_of(heat.begin(), heat.begin() + explicit_heat, [common_heat](double h) { return h == common_heat; })) {
+        const bool split_on_residency = !lfu_guard || (common_heat > 0.0 && common_heat < pin_min);
+        std::vector<uint8_t> seen(prior.empty() ? 0 : n, 0);
+        std::vector<std::pair<int32_t, int32_t>> hot, cold;
+        cold.reserve(n);
+        auto visit = [&](int64_t l, int64_t e) {
+            const size_t idx = (size_t) l * (size_t) n_expert + (size_t) e;
+            if (!seen.empty()) {
+                if (seen[idx]) return;
+                seen[idx] = 1;
+            }
+            auto& bucket = split_on_residency && idx < resident.size() && resident[idx] ? hot : cold;
+            bucket.emplace_back((int32_t) l, (int32_t) e);
+        };
+        for (const auto& [l, e] : prior)
+            if (l >= 0 && l < n_layers && e >= 0 && e < n_expert) visit(l, e);
+        for (int64_t l = 0; l < n_layers; ++l)
+            for (int64_t e = 0; e < n_expert; ++e) visit(l, e);
+        if (hot.empty()) return cold;
+        hot.reserve(n);
+        hot.insert(hot.end(), cold.begin(), cold.end());
+        return hot;
+    }
     std::vector<int64_t> prior_rank(n, INT64_MAX);
     for (size_t r = 0; r < prior.size(); ++r) {
         const auto [l, e] = prior[r];
@@ -101,8 +146,6 @@ std::vector<std::pair<int32_t, int32_t>> rank_learned_profile(int64_t n_layers, 
             if (pr == INT64_MAX) pr = (int64_t) r;
         }
     }
-    const bool lfu_guard = expert_cache_lfu_guard_enabled();
-    const double pin_min = lfu_guard ? static_cast<double>(expert_cache_lfu_pin_threshold()) : 0.0;
     struct ProfileSortKey {
         uint8_t tier;
         double heat;

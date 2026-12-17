@@ -56,6 +56,44 @@ bool profile_checks(const std::string& path) {
         CHECK(!read_expert_profile(path, 2, 2, ranked, slots, err));
         CHECK(ranked == original && slots == 3);
     }
+    // Sparse rosters use the sorted fallback, dense Swift rosters use
+    // the bitmap. Both must leave previous outputs intact on rejection.
+    for (const int experts : {8, 256}) {
+        const Ranking expected{{0, 0}, {0, 1}};
+        CHECK(write_expert_profile(path, 1, experts, expected, err));
+        CHECK(read_expert_profile(path, 1, experts, ranked, slots, err));
+        CHECK(ranked == expected && slots == 2);
+        auto* f = std::fopen(path.c_str(), "r+b");
+        CHECK(f && !std::fseek(f, 24 + 4, SEEK_SET));
+        const uint16_t row[2] = {};
+        CHECK(std::fwrite(row, 2, 2, f) == 2 && !std::fclose(f));
+        CHECK(!read_expert_profile(path, 1, experts, ranked, slots, err));
+        CHECK(err == "read_expert_profile: duplicate ranked pair" && ranked == expected && slots == 2);
+    }
+    return true;
+}
+bool tied_profile_ranking() {
+    std::string err;
+    const Ranking prior{{1, 2}, {0, 1}, {0, 1}, {-1, 0}, {0, 0}, {1, 9}};
+    const Ranking first{{1, 2}, {0, 1}, {0, 0}, {0, 2}, {1, 0}, {1, 1}};
+    for (const auto& heat : {std::vector<double>{}, std::vector<double>(3, -0.0),
+                             std::vector<double>(6, 6.0)}) {
+        CHECK(rank_learned_profile(2, 3, {}, heat, prior) == first);
+    }
+    // Residency is the primary key when LFU is OFF. Check both buckets,
+    // including prior duplicates and a short non-resident tail.
+#if !defined(_WIN32)
+    CHECK(setenv("STRATA_EXPERT_CACHE_LFU_GUARD", "0", 1) == 0);
+    CHECK(rank_learned_profile(2, 3, {0, 1, 1, 0}, {}, prior) ==
+          (Ranking{{0, 1}, {0, 2}, {1, 2}, {0, 0}, {1, 0}, {1, 1}}));
+    CHECK(setenv("STRATA_EXPERT_CACHE_LFU_GUARD", "1", 1) == 0);
+    CHECK(rank_learned_profile(2, 3, {0, 1, 1, 0}, {}, prior) == first);
+    CHECK(rank_learned_profile(2, 3, {0, 1, 1, 0}, std::vector<double>(6, 1.0), prior) ==
+          (Ranking{{0, 1}, {0, 2}, {1, 2}, {0, 0}, {1, 0}, {1, 1}}));
+    CHECK(unsetenv("STRATA_EXPERT_CACHE_LFU_GUARD") == 0);
+#endif
+    // A single unequal finite value must still beat the prior rank.
+    CHECK(rank_learned_profile(2, 3, {}, {0, 0, 7}, prior).front() == (std::pair<int32_t, int32_t>{0, 2}));
     return true;
 }
 bool distill_checks(const std::string& path) {
@@ -469,7 +507,7 @@ int main() {
         ("strata-native-core-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     if (!fs::create_directory(dir)) return 1;
     const auto path = (dir / "test.bin").string();
-    const bool ok = profile_checks(path) && distill_checks(path) && score_checks() && fixed_t3_checks() && mtp_unused_prob_checks() && window_checks() && q4_sampling_checks() && mtp_lookup_handoff_checks() &&
+    const bool ok = profile_checks(path) && tied_profile_ranking() && distill_checks(path) && score_checks() && fixed_t3_checks() && mtp_unused_prob_checks() && window_checks() && q4_sampling_checks() && mtp_lookup_handoff_checks() &&
                     mtp_lookup_replay_checks() && wide_lookup_chain_checks() && terminal_commit_checks();
     fs::remove_all(dir);
     return ok ? 0 : 1;
